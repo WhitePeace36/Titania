@@ -722,7 +722,7 @@ int main(int argc, char **argv)
     ULONG msz = 0, msz_in = 0;
     CHECK_HR(CoGetMarshalSizeMax(&msz, &IID_ITestCallback, (IUnknown *)&callback, MSHCTX_LOCAL, NULL, MSHLFLAGS_NORMAL), S_OK);
     CHECK_HR(CoGetMarshalSizeMax(&msz_in, &IID_ITestCallback, (IUnknown *)&callback, MSHCTX_INPROC, NULL, MSHLFLAGS_NORMAL), S_OK);
-    CHECK(msz > 48 && msz_in == 48 + 16);   /* an object reference for another process; a cookie within this one */
+    CHECK(msz > 48 && msz_in == 216);   /* an object reference for another process; Windows 11's fixed in-process bound */
     CHECK_HR(CreateStreamOnHGlobal(NULL, TRUE, &ms), S_OK);
     CHECK_HR(CoMarshalInterface(ms, &IID_ITestCallback, (IUnknown *)&callback, MSHCTX_LOCAL, NULL, MSHLFLAGS_NORMAL), S_OK);
     LARGE_INTEGER zero = { 0 };

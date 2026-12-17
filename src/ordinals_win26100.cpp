@@ -57,7 +57,7 @@ static WINAPI void ord_s32_PathSetDlgItemPathW(HWND a, int b, const WCHAR *c) { 
 static WINAPI BOOL ord_s32_PathStripToRootW(WCHAR *a) { auto fn = TT_BUILTIN_FN("shlwapi", PathStripToRootW, BOOL, WCHAR *); return fn ? fn(a) : FALSE; }
 static WINAPI WCHAR * ord_s32_PathGetArgsW(const WCHAR *a) { auto fn = TT_BUILTIN_FN("shlwapi", PathGetArgsW, WCHAR *, const WCHAR *); return fn ? fn(a) : nullptr; }
 static WINAPI BOOL ord_s32_PathQuoteSpacesW(WCHAR *a) { auto fn = TT_BUILTIN_FN("shlwapi", PathQuoteSpacesW, BOOL, WCHAR *); return fn ? fn(a) : FALSE; }
-static WINAPI void ord_s32_PathUnquoteSpacesW(WCHAR *a) { if (auto fn = TT_BUILTIN_FN("shlwapi", PathUnquoteSpacesW, void, WCHAR *)) fn(a); }
+static WINAPI BOOL ord_s32_PathUnquoteSpacesW(WCHAR *a) { auto fn = TT_BUILTIN_FN("shlwapi", PathUnquoteSpacesW, BOOL, WCHAR *); return fn ? fn(a) : FALSE; }
 static WINAPI int ord_s32_PathGetDriveNumberW(const WCHAR *a) { auto fn = TT_BUILTIN_FN("shlwapi", PathGetDriveNumberW, int, const WCHAR *); return fn ? fn(a) : -1; }
 static WINAPI BOOL ord_s32_Win32CreateDirectory(const WCHAR *a, void *b) { auto fn = TT_BUILTIN_FN("kernel32", CreateDirectoryW, BOOL, const WCHAR *, void *); return fn ? fn(a, b) : FALSE; }
 static WINAPI BOOL ord_s32_Win32RemoveDirectory(const WCHAR *a) { auto fn = TT_BUILTIN_FN("kernel32", RemoveDirectoryW, BOOL, const WCHAR *); return fn ? fn(a) : FALSE; }

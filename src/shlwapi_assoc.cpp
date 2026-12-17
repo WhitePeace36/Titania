@@ -12,6 +12,8 @@
 #include "shlwapi_int.h"
 #include <vector>
 
+extern "C" WINAPI void tt_RaiseException(DWORD code, DWORD flags, DWORD n, const ULONG_PTR *args);
+
 using namespace shl;
 
 namespace {
@@ -133,6 +135,9 @@ struct QueryAssociations final : tt::Com<QueryAssociations, IQueryAssociations_>
     wstr progid_name;
     wstr exe_name;             /* ASSOCF_INIT_BYEXENAME: the application's file name */
     wstr ext;                  /* the extension the association was named by */
+    bool inited = false;       /* a successful Init happened: GetString reads state Windows only has after one */
+    bool named = false;        /* the key the type was named by exists (not only a fallback class) */
+    bool from_api = false;     /* used by AssocQueryString*, not handed out as an object */
 
     ~QueryAssociations() { reset(); }
     void reset()
@@ -146,8 +151,10 @@ struct QueryAssociations final : tt::Com<QueryAssociations, IQueryAssociations_>
 
     HRESULT WINAPI Init(DWORD flags, const WCHAR *assoc, HANDLE key, HWND) override
     {
+        /* invalid arguments keep what an earlier Init set up (Win11 26100); "" names nothing */
+        if (assoc ? !*assoc : !key) return E_INVALIDARG;
         reset();
-        if (assoc && !*assoc) return S_OK;   /* "" names nothing (not HKCR itself) */
+        inited = true;
         if (assoc) {
             if (flags & ASSOCF_INIT_BYEXENAME) {
                 /* "notepad.exe" or a path to it: HKCR\Applications\<file name> */
@@ -170,6 +177,7 @@ struct QueryAssociations final : tt::Com<QueryAssociations, IQueryAssociations_>
                     if (have && (progid = open_key(HKCR, name.c_str()))) progid_name = name;
                 }
             }
+            named = source != nullptr;
             /* the fallbacks for a type nothing registered */
             if (!source && flags & ASSOCF_INIT_DEFAULTTOSTAR) { source = progid = open_key(HKCR, "*"); progid_name = L<WCHAR>("*"); }
             if (!source && flags & ASSOCF_INIT_DEFAULTTOFOLDER) { source = progid = open_key(HKCR, "Folder"); progid_name = L<WCHAR>("Folder"); }
@@ -182,8 +190,9 @@ struct QueryAssociations final : tt::Com<QueryAssociations, IQueryAssociations_>
             }
             return S_OK;   /* an unknown type is not an error until something is asked for (Windows) */
         }
-        if (key) { source = progid = open_key(key, (const WCHAR *)nullptr); return S_OK; }
-        return E_INVALIDARG;
+        source = progid = open_key(key, (const WCHAR *)nullptr);
+        named = source != nullptr;
+        return S_OK;
     }
 
     /* the keys values are looked up in: the ProgID first, then the key the type was named by */
@@ -301,6 +310,8 @@ struct QueryAssociations final : tt::Com<QueryAssociations, IQueryAssociations_>
 
     HRESULT WINAPI GetString(DWORD flags, int str, const WCHAR *extra, WCHAR *out, DWORD *len) override
     {
+        /* Win11 26100 dereferences the state an Init sets up: before one, it faults */
+        if (!inited) { ULONG_PTR info[2] = { 0, 0 }; tt_RaiseException(0xC0000005u, 0, 2, info); return E_UNEXPECTED_; }
         if (!len) return out ? E_INVALIDARG : E_UNEXPECTED_;
         if (str < STR_COMMAND || str >= STR_MAX) return E_INVALIDARG;
         if (out && *len > 0 && tt_mem_writable(out, sizeof(WCHAR))) out[0] = 0;
@@ -318,8 +329,10 @@ struct QueryAssociations final : tt::Com<QueryAssociations, IQueryAssociations_>
                 else r.clear();
             }
             if (r.empty() && !str_value(progid, (const WCHAR *)nullptr, r)) {
-                /* a type without a name: "EXT File", as Explorer shows it */
+                /* a type without a name: "EXT File", as Explorer shows it, through AssocQueryString only; the object
+                 * has no name for it (Win11 26100: HRESULT_FROM_WIN32(ERROR_NOT_FOUND)) */
                 if (ext.size() < 2) hr = E_NO_ASSOC;
+                else if (!from_api) hr = (HRESULT)0x80070490;
                 else {
                     r = ext.substr(1);
                     SHL_API("user32", CharUpperBuffW, DWORD, WCHAR *, DWORD)(r.data(), (DWORD)r.size());
@@ -395,7 +408,8 @@ struct QueryAssociations final : tt::Com<QueryAssociations, IQueryAssociations_>
         case STR_INFOTIP: if (!find_str("InfoTip", r)) hr = E_NO_ASSOC; break;
         case STR_QUICKTIP: if (!find_str("QuickTip", r)) hr = E_NO_ASSOC; break;
         case STR_TILEINFO: if (!find_str("TileInfo", r)) hr = E_NO_ASSOC; break;
-        case STR_CONTENTTYPE: if (!str_value(source, "Content Type", r)) hr = E_NO_ASSOC; break;
+        /* a registered type without the value: ERROR_FILE_NOT_FOUND (Win11 26100: txtfile) */
+        case STR_CONTENTTYPE: if (!str_value(source, "Content Type", r)) hr = named ? E_NOT_FOUND_FILE : E_NO_ASSOC; break;
         case STR_DEFAULTICON:
             if (!str_value_at(progid, "DefaultIcon", nullptr, r) && !(source != progid && str_value_at(source, "DefaultIcon", nullptr, r))) hr = E_NO_ASSOC;
             break;
@@ -562,7 +576,8 @@ static WINAPI HRESULT tt_AssocCreate(GUID clsid, const GUID *iid, void **out)
     if (!out) return E_INVALIDARG;
     *out = nullptr;
     if (!iid) return E_INVALIDARG;
-    if (clsid != CLSID_QueryAssociations_) return CLASS_E_CLASSNOTAVAILABLE_;
+    /* Win11 26100 also takes IID_IQueryAssociations as the class (older SDK samples pass it) */
+    if (clsid != CLSID_QueryAssociations_ && clsid != IID_IQueryAssociations_) return CLASS_E_CLASSNOTAVAILABLE_;
     return create_qa(*iid, out);
 }
 
@@ -570,6 +585,7 @@ static WINAPI HRESULT tt_AssocCreate(GUID clsid, const GUID *iid, void **out)
 template <class F> static HRESULT with_assoc(DWORD flags, const WCHAR *assoc, HANDLE key, F &&f)
 {
     QueryAssociations *q = new QueryAssociations;
+    q->from_api = true;
     HRESULT hr = q->Init(flags, assoc, key, nullptr);
     if (SUCCEEDED(hr)) hr = f(q);
     q->Release();

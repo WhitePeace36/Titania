@@ -195,7 +195,7 @@ void *installed_coder(const char *set, DWORD enc, const char *type);   /* CryptI
 const char *oid_from_algid(DWORD algid);
 DWORD algid_from_oid(const char *oid);
 const char *rdn_short_name(const char *oid);   /* "CN", "O", ... or nullptr */
-std::vector<WCHAR> name_to_str(const BLOB &name, DWORD type, DWORD *decode_err = nullptr);   /* CertNameToStrW; *decode_err: why the blob did not decode */
+std::vector<WCHAR> name_to_str(const BLOB &name, DWORD type, size_t cap = SIZE_MAX, DWORD *err = nullptr);   /* CertNameToStrW */
 
 /* ---- certificate contexts for other modules ---- */
 const CERT_CONTEXT *cert_create(const BYTE *der, size_t n);   /* a new context outside any store */

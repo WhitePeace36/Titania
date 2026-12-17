@@ -9,6 +9,7 @@
 #include <openssl/hmac.h>
 #include <pthread.h>
 #include <string.h>
+#include <map>
 #include <unordered_map>
 #include <unordered_set>
 #include <new>
@@ -115,16 +116,19 @@ static bool oid_list_contains(const USAGE &u, const char *oid)
     return false;
 }
 
-/* ---- Key Identifier property store ---- */
+/* ---- Key Identifier property store (Win11 26100): per identifier its properties in Windows' order (a replaced value
+ * moves to the end), sorted like the registry keys. An identifier stays, maybe empty, until CRYPT_KEYID_DELETE_FLAG
+ * removes it. A property id 0 leaves the stored list unreadable (later calls: CRYPT_E_FILE_ERROR), as on Windows. */
 pthread_mutex_t keyid_lock = PTHREAD_MUTEX_INITIALIZER;
-struct keyid_key {
-    DWORD flags;
-    std::string id_hex;
-    DWORD prop_id;
-    bool operator==(const keyid_key &o) const { return flags == o.flags && prop_id == o.prop_id && id_hex == o.id_hex; }
-};
-struct keyid_entry { keyid_key k; std::vector<BYTE> data; };
-std::vector<keyid_entry> g_keyid_props;
+struct keyid_prop { DWORD id; std::vector<BYTE> data; };
+typedef std::pair<DWORD, std::string> keyid_name;   /* (store location flags, identifier in hex) */
+std::map<keyid_name, std::vector<keyid_prop>> g_keyids;
+constexpr DWORD KEYID_DELETE = 0x10, KEYID_SET_NEW = 0x2000;   /* CRYPT_KEYID_DELETE_FLAG, CRYPT_KEYID_SET_NEW_FLAG */
+bool keyid_corrupt(const std::vector<keyid_prop> &v)
+{
+    for (const auto &p : v) if (!p.id) return true;
+    return false;
+}
 
 /* ---- LRU Cache ---- */
 constexpr DWORD LRU_SUPPRESS_REMOVAL_NOTIFICATION_ = 0x1u;
@@ -626,10 +630,13 @@ static WINAPI BOOL tt_CryptFindCertificateKeyProvInfo(const CERT_CONTEXT *cert, 
 
 /* ================================================================== CryptSetKeyIdentifierProperty */
 
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 static WINAPI BOOL tt_CryptSetKeyIdentifierProperty(const BLOB *key_id, DWORD prop_id, DWORD flags,
                                                     const WCHAR *computer, void *reserved, const void *data)
 {
-    if (reserved || !key_id || !tt_mem_readable(key_id, sizeof(BLOB)) ||
+    /* Win11 26100 reads the identifier unchecked: a NULL one faults */
+    if (!key_id) { ULONG_PTR info[2] = { 0, 0 }; tt_RaiseException(0xC0000005u, 0, 2, info); return FALSE; }
+    if (reserved || !tt_mem_readable(key_id, sizeof(BLOB)) ||
         key_id->cbData == 0 || key_id->cbData > 1024 || !key_id->pbData ||
         !tt_mem_readable(key_id->pbData, key_id->cbData))
         return fail(E_INVALIDARG_);
@@ -644,7 +651,7 @@ static WINAPI BOOL tt_CryptSetKeyIdentifierProperty(const BLOB *key_id, DWORD pr
         id_hex.push_back(hx[key_id->pbData[i] >> 4]);
         id_hex.push_back(hx[key_id->pbData[i] & 15]);
     }
-    keyid_key k{ flags & 0x00FF0000u, id_hex, prop_id };
+    keyid_name k{ flags & 0x00FF0000u, id_hex };
 
     /* Registry persistence path under SystemCertificates\Keys\<id_hex> */
     HANDLE reg_root = (flags & CERT_SYS_STORE_LOCAL_MACHINE_)
@@ -652,25 +659,34 @@ static WINAPI BOOL tt_CryptSetKeyIdentifierProperty(const BLOB *key_id, DWORD pr
     std::vector<WCHAR> wsub = u2w("Software\\Microsoft\\SystemCertificates\\Keys\\" + id_hex);
     std::vector<WCHAR> wval = u2w("Prop_" + std::to_string(prop_id));
 
-    if (!data) {
+    typedef LONG (WINAPI *rc_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
+    typedef LONG (WINAPI *rd_t)(HANDLE, const WCHAR *);
+    typedef LONG (WINAPI *cl_t)(HANDLE);
+    auto rclose = api<cl_t>("advapi32", "RegCloseKey");
+    if (flags & KEYID_DELETE) {   /* the identifier with all its properties; it must exist */
         {
             tt::ScopedLock lk(keyid_lock);
-            for (size_t i = 0; i < g_keyid_props.size(); i++) {
-                if (g_keyid_props[i].k == k) {
-                    g_keyid_props.erase(g_keyid_props.begin() + (long)i);
-                    break;
-                }
-            }
+            auto it = g_keyids.find(k);
+            if (it == g_keyids.end()) return fail(ERROR_FILE_NOT_FOUND);
+            g_keyids.erase(it);
         }
-        typedef LONG (WINAPI *ro_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
-        typedef LONG (WINAPI *rd_t)(HANDLE, const WCHAR *);
-        typedef LONG (WINAPI *cl_t)(HANDLE);
-        auto ropen = api<ro_t>("advapi32", "RegOpenKeyExW");
+        auto rdel = api<rd_t>("advapi32", "RegDeleteKeyW");
+        if (rdel) rdel(reg_root, wsub.data());
+        return TRUE;
+    }
+    if (!data) {   /* one property; an unknown identifier is created empty (Win11 26100) */
+        {
+            tt::ScopedLock lk(keyid_lock);
+            auto &props = g_keyids[k];
+            if (keyid_corrupt(props)) return fail(E_FILE_ERROR);
+            for (size_t i = 0; i < props.size(); i++)
+                if (props[i].id == prop_id) { props.erase(props.begin() + (long)i); break; }
+        }
+        auto rcreate = api<rc_t>("advapi32", "RegCreateKeyExW");
         auto rdelv = api<rd_t>("advapi32", "RegDeleteValueW");
-        auto rclose = api<cl_t>("advapi32", "RegCloseKey");
-        if (ropen && rdelv && rclose) {
+        if (rcreate && rdelv && rclose) {
             HANDLE hk = nullptr;
-            if (ropen(reg_root, wsub.data(), 0, 0x20006, &hk) == 0 && hk) {
+            if (rcreate(reg_root, wsub.data(), 0, nullptr, 0, 0x20006, nullptr, &hk, nullptr) == 0 && hk) {
                 rdelv(hk, wval.data());
                 rclose(hk);
             }
@@ -725,18 +741,20 @@ static WINAPI BOOL tt_CryptSetKeyIdentifierProperty(const BLOB *key_id, DWORD pr
 
     {
         tt::ScopedLock lk(keyid_lock);
-        bool updated = false;
-        for (auto &e : g_keyid_props) {
-            if (e.k == k) { e.data = payload; updated = true; break; }
+        auto it = g_keyids.find(k);
+        if (it != g_keyids.end() && keyid_corrupt(it->second)) return fail(E_FILE_ERROR);
+        auto &props = g_keyids[k];
+        for (size_t i = 0; i < props.size(); i++) {
+            if (props[i].id != prop_id) continue;
+            if (flags & KEYID_SET_NEW) return fail(E_EXISTS);
+            props.erase(props.begin() + (long)i);   /* a replaced value moves to the end */
+            break;
         }
-        if (!updated) g_keyid_props.push_back({ std::move(k), payload });
+        props.push_back({ prop_id, payload });
     }
-    typedef LONG (WINAPI *rc_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
     typedef LONG (WINAPI *rs_t)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
-    typedef LONG (WINAPI *cl_t)(HANDLE);
     auto rcreate = api<rc_t>("advapi32", "RegCreateKeyExW");
     auto rset = api<rs_t>("advapi32", "RegSetValueExW");
-    auto rclose = api<cl_t>("advapi32", "RegCloseKey");
     /* handle properties (HCRYPTPROV, KEY_CONTEXT, NCRYPT_KEY_HANDLE) are process-local: never persist them */
     bool local = prop_id == 1 || prop_id == 5 || prop_id == 78 || prop_id == 79;
     if (!local && rcreate && rset && rclose) {
@@ -2089,15 +2107,18 @@ static WINAPI BOOL tt_CryptGetKeyIdentifierProperty(const BLOB *key_id, DWORD pr
         return fail(ERROR_INVALID_PARAMETER);
     if (key_id->cbData && (!key_id->pbData || !tt_mem_readable(key_id->pbData, key_id->cbData)))
         return fail(ERROR_INVALID_PARAMETER);
-    keyid_key k{ flags & 0x00FF0000u, hex_blob(key_id), prop_id };
+    keyid_name k{ flags & 0x00FF0000u, hex_blob(key_id) };
     std::vector<BYTE> found;
     bool hit = false;
+    DWORD err = ERROR_FILE_NOT_FOUND;   /* no such identifier (Win11 26100) */
     pthread_mutex_lock(&keyid_lock);
-    for (const auto &e : g_keyid_props) {
-        if (e.k == k) { found = e.data; hit = true; break; }
+    auto it = g_keyids.find(k);
+    if (it != g_keyids.end()) {
+        err = keyid_corrupt(it->second) ? E_FILE_ERROR : E_NOT_FOUND;
+        for (const auto &p : it->second) if (err == E_NOT_FOUND && p.id == prop_id) { found = p.data; hit = true; break; }
     }
     pthread_mutex_unlock(&keyid_lock);
-    if (!hit) return fail(E_NOT_FOUND);
+    if (!hit) { *cb = 0; return fail(err); }
     if (prop_id == 2 /* CERT_KEY_PROV_INFO_PROP_ID */) {
         DWORD need = 0;
         if (!kpi_out(found, nullptr, &need)) return FALSE;
@@ -2117,45 +2138,60 @@ static WINAPI BOOL tt_CryptEnumKeyIdentifierProperties(const BLOB *key_id, DWORD
                                                        const WCHAR *computer, void *reserved, void *arg,
                                                        BOOL (WINAPI *cb)(const BLOB *, DWORD, void *, void *, DWORD, DWORD *, void **, DWORD *))
 {
-    (void)reserved;
+    (void)reserved; (void)computer;
     if (!cb) return fail(ERROR_INVALID_PARAMETER);
-    std::string filter_hex;
+    keyid_name one{ flags & 0x00FF0000u, std::string() };
     if (key_id) {
         if (!tt_mem_readable(key_id, sizeof *key_id)) return fail(ERROR_INVALID_PARAMETER);
         if (key_id->cbData && (!key_id->pbData || !tt_mem_readable(key_id->pbData, key_id->cbData)))
             return fail(ERROR_INVALID_PARAMETER);
-        filter_hex = hex_blob(key_id);
+        one.second = hex_blob(key_id);
     }
-    std::vector<keyid_entry> snap;
+    /* one call per identifier with all its properties, or with only prop_id (identifiers without it are skipped) */
+    std::vector<std::pair<std::string, std::vector<keyid_prop>>> snap;
     pthread_mutex_lock(&keyid_lock);
-    for (const auto &e : g_keyid_props) {
-        if (!filter_hex.empty() && e.k.id_hex != filter_hex) continue;
-        if (prop_id && e.k.prop_id != prop_id) continue;
-        snap.push_back(e);
+    auto take = [&](const std::string &hex, const std::vector<keyid_prop> &props) {
+        std::vector<keyid_prop> sel;
+        for (const auto &p : props) if (!prop_id || p.id == prop_id) sel.push_back(p);
+        if (!prop_id || !sel.empty()) snap.emplace_back(hex, std::move(sel));
+    };
+    if (key_id) {
+        auto it = g_keyids.find(one);
+        DWORD err = it == g_keyids.end() ? ERROR_FILE_NOT_FOUND : keyid_corrupt(it->second) ? E_FILE_ERROR : 0;
+        if (err) { pthread_mutex_unlock(&keyid_lock); return fail(err); }
+        take(it->first.second, it->second);
+    } else {
+        for (const auto &e : g_keyids)
+            if (e.first.first == one.first && !keyid_corrupt(e.second)) take(e.first.second, e.second);
     }
     pthread_mutex_unlock(&keyid_lock);
     for (auto &e : snap) {
         std::vector<BYTE> raw;
-        raw.reserve(e.k.id_hex.size() / 2);
-        for (size_t i = 0; i + 1 < e.k.id_hex.size(); i += 2) {
+        raw.reserve(e.first.size() / 2);
+        for (size_t i = 0; i + 1 < e.first.size(); i += 2) {
             unsigned v = 0;
-            sscanf(e.k.id_hex.c_str() + i, "%2x", &v);
+            sscanf(e.first.c_str() + i, "%2x", &v);
             raw.push_back((BYTE)v);
         }
         BLOB kb{ (DWORD)raw.size(), raw.data() };
-        DWORD pid = e.k.prop_id;
-        std::vector<BYTE> kpi;   /* prop 2: the callback sees a CRYPT_KEY_PROV_INFO, not the stored form */
-        if (pid == 2) {
-            DWORD n = 0;
-            if (!kpi_out(e.data, nullptr, &n)) continue;
-            kpi.resize(n);
-            if (!kpi_out(e.data, kpi.data(), &n)) continue;
+        std::vector<DWORD> ids, lens;
+        std::vector<void *> datas;
+        for (auto &p : e.second) {
+            if (p.id == 2) {   /* the callback sees a CRYPT_KEY_PROV_INFO, not the stored form; it stays in p.data */
+                std::vector<BYTE> kpi;
+                DWORD n = 0;
+                if (!kpi_out(p.data, nullptr, &n)) continue;
+                kpi.resize(n);
+                if (!kpi_out(p.data, kpi.data(), &n)) continue;
+                p.data.swap(kpi);
+            }
+            ids.push_back(p.id);
+            datas.push_back(p.data.empty() ? nullptr : p.data.data());
+            lens.push_back((DWORD)p.data.size());
         }
-        std::vector<BYTE> &d = pid == 2 ? kpi : e.data;
-        void *pdata = d.empty() ? nullptr : d.data();
-        DWORD dlen = (DWORD)d.size();
+        if (ids.empty() && !e.second.empty()) continue;   /* only an unreadable prop 2 was selected */
         /* PFN_CRYPT_ENUM_KEYID_PROP: (id, flags, pvReserved, pvArg, ...) (bug: arg went in pvReserved, the computer name in pvArg) */
-        if (!cb(&kb, flags, nullptr, arg, 1, &pid, &pdata, &dlen)) break;
+        if (!cb(&kb, flags, nullptr, arg, (DWORD)ids.size(), ids.data(), datas.data(), lens.data())) break;
     }
     return TRUE;
 }

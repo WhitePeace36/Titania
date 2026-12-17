@@ -2749,12 +2749,12 @@ bool needs_quotes(const std::vector<WCHAR> &w)
 void append_str(std::vector<WCHAR> &o, const char *s) { while (*s) o.push_back((WCHAR)*s++); }
 }
 namespace cr {
-std::vector<WCHAR> name_to_str(const BLOB &name, DWORD type, DWORD *decode_err)
+std::vector<WCHAR> name_to_str(const BLOB &name, DWORD type, size_t cap, DWORD *err_out)
 {
     std::vector<WCHAR> o;
     DWORD err = 0;
     NAME_INFO *ni = name.pbData ? (NAME_INFO *)decode_alloc(x509_type(7), name.pbData, name.cbData, &err) : nullptr;
-    if (!ni) { if (decode_err) *decode_err = err; return o; }
+    if (!ni) { if (err_out) *err_out = err; return o; }
     DWORD fmt = type & 0xFFFF;
     const char *sep = (type & STR_SEMICOLON) ? "; " : (type & STR_CRLF) ? "\r\n" : ", ";
     const char *plus = (type & STR_NO_PLUS) ? " " : " + ";
@@ -2765,10 +2765,15 @@ std::vector<WCHAR> name_to_str(const BLOB &name, DWORD type, DWORD *decode_err)
         for (DWORD k = 0; k < r.cRDNAttr; k++) {
             const RDN_ATTR &a = r.rgRDNAttr[k];
             if (k) append_str(o, plus);
-            if (fmt == STR_OID) { append_str(o, a.pszObjId); o.push_back('='); }
+            /* an attribute name that does not fit what is left of cap is left out whole, the rest is cut
+             * (Win11 26100, 6 characters: "2.5.4.3=\"Quoted, Name\"" -> "=\"Quo") */
+            auto key = [&](const char *pre, const char *s) {
+                if (o.size() + strlen(pre) + strlen(s) <= cap) { append_str(o, pre); append_str(o, s); }
+            };
+            if (fmt == STR_OID) { key("", a.pszObjId); o.push_back('='); }
             else if (fmt == STR_X500) {
                 const char *sn = rdn_short_name(a.pszObjId);
-                if (sn) append_str(o, sn); else { append_str(o, "OID."); append_str(o, a.pszObjId); }
+                if (sn) key("", sn); else key("OID.", a.pszObjId);
                 o.push_back('=');
             }
             std::vector<WCHAR> v = value_text(a.dwValueType, a.Value);
@@ -2802,18 +2807,19 @@ static DWORD out_astr(const std::vector<WCHAR> &s, char *out, DWORD cch)
     memcpy(out, a.data(), n); out[n] = 0;
     return n + 1;
 }
-/* the name as text; an unknown encoding type: no decoder (ERROR_FILE_NOT_FOUND), the empty string */
-static std::vector<WCHAR> name_text(DWORD enc, const BLOB *name, DWORD type)
+/* the name as text (cut to fit cap characters, see name_to_str); an unknown encoding type: no decoder
+ * (ERROR_FILE_NOT_FOUND), a name that does not decode: the decoder's error (CRYPT_E_ASN1_EOD), the empty string */
+static std::vector<WCHAR> name_text(DWORD enc, const BLOB *name, DWORD type, size_t cap = SIZE_MAX)
 {
     if ((enc & 0xFFFF) != 1 /* X509_ASN_ENCODING */) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return {}; }
-    DWORD err = 0;   /* a blob that does not decode: the empty string and the decoder's error (Win11 26100) */
-    std::vector<WCHAR> s = name ? name_to_str(*name, type, &err) : std::vector<WCHAR>();
+    DWORD err = 0;
+    std::vector<WCHAR> s = name ? name_to_str(*name, type, cap, &err) : std::vector<WCHAR>();
     tt_set_last_error(err);
     return s;
 }
 static WINAPI DWORD tt_CertNameToStrW(DWORD enc, const BLOB *name, DWORD type, WCHAR *out, DWORD cch)
 {
-    return out_wstr(name_text(enc, name, type), out, cch);
+    return out_wstr(name_text(enc, name, type, out && cch ? cch - 1 : SIZE_MAX), out, cch);
 }
 static WINAPI DWORD tt_CertNameToStrA(DWORD enc, const BLOB *name, DWORD type, char *out, DWORD cch)
 {
@@ -2865,7 +2871,8 @@ static BOOL str_to_name(DWORD enc, const WCHAR *x500, DWORD type, BYTE *out, DWO
 {
     (void)enc;
     if (err_at) *err_at = nullptr;
-    if (!x500 || !len) return fail(ERROR_INVALID_PARAMETER);
+    if (!len) return fail(ERROR_INVALID_PARAMETER);
+    if (!x500) x500 = (const WCHAR *)u"";   /* Win11 26100: a NULL string is the empty name */
     DWORD fmt = type & 0xFFFF;
     if (fmt == STR_SIMPLE && *x500) return fail(E_INVALIDARG_);   /* Win11 26100: CERT_SIMPLE_NAME_STR cannot be parsed back (but "" is an empty name) */
     struct item { std::string oid; std::vector<WCHAR> val; bool plus; bool quoted; };
@@ -2902,9 +2909,9 @@ static BOOL str_to_name(DWORD enc, const WCHAR *x500, DWORD type, BYTE *out, DWO
         std::vector<WCHAR> val;
         bool quoted = *p == '"' && !(type & STR_NO_QUOTING);
         if (quoted) {
-            const WCHAR *qs = p++;
+            const WCHAR *open = p++;
             for (;;) {
-                if (!*p) { if (err_at) *err_at = qs; return fail(E_INVALID_X500); }   /* unterminated: at the opening quote */
+                if (!*p) { if (err_at) *err_at = open; return fail(E_INVALID_X500); }   /* at the opening quote (Win11 26100) */
                 if (*p == '"') { if (p[1] == '"') { val.push_back('"'); p += 2; continue; } p++; break; }
                 val.push_back(*p++);
             }

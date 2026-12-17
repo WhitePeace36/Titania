@@ -113,7 +113,7 @@ static void test_marshal(void)
     ULARGE_INTEGER end; LARGE_INTEGER z = { 0 };
     IStream_Seek(st, z, STREAM_SEEK_CUR, &end);
     ULONG max = 0;
-    CHECK(CoGetMarshalSizeMax(&max, &IID_ITest, (IUnknown *)&obj, MSHCTX_INPROC, NULL, MSHLFLAGS_NORMAL) == S_OK && max >= end.QuadPart && max == 48 + 16);
+    CHECK(CoGetMarshalSizeMax(&max, &IID_ITest, (IUnknown *)&obj, MSHCTX_INPROC, NULL, MSHLFLAGS_NORMAL) == S_OK && max >= end.QuadPart && max == 216);   /* Windows 11 26100 bound */
     CHECK(CoGetMarshalSizeMax(&max, &IID_ITest, NULL, MSHCTX_INPROC, NULL, MSHLFLAGS_NORMAL) == E_INVALIDARG);
     rewind_stream(st);
     CHECK(CoUnmarshalInterface(st, &IID_ITest, &out) == S_OK && out == &obj && obj.refs == 2);   /* the marshal's reference moved to out */
@@ -133,7 +133,7 @@ static void test_marshal(void)
     rewind_stream(st);
     CHECK(CoUnmarshalInterface(st, &IID_ITest, &out) == CO_E_OBJNOTCONNECTED);
     rewind_stream(st);
-    CHECK(CoReleaseMarshalData(st) == CO_E_OBJNOTCONNECTED);
+    CHECK(CoReleaseMarshalData(st) == S_OK && obj.refs == 1);   /* Windows 11: stale data releases as a no-op */
     /* CoDisconnectObject drops table entries */
     rewind_stream(st);
     CHECK(CoMarshalInterface(st, &IID_ITest, (IUnknown *)&obj, MSHCTX_INPROC, NULL, MSHLFLAGS_TABLESTRONG) == S_OK && obj.refs == 2);

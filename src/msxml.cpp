@@ -745,6 +745,7 @@ template <class I> struct NodeImpl : I {
         if (ty != XML_ATTRIBUTE_NODE) s = normalize_xml_lf(s);
         LOCK;
         xmlChar *esc = node->type == XML_ATTRIBUTE_NODE ? xmlEncodeSpecialChars(node->doc, X(s)) : NULL;
+        drop_children_locked(node);
         xmlNodeSetContent(node, esc ? esc : X(s));
         xmlFree(esc);
         return S_OK;
@@ -855,6 +856,7 @@ template <class I> struct NodeImpl : I {
         if (node->type == XML_COMMENT_NODE && (s.find("--") != std::string::npos || (!s.empty() && s.back() == '-')))
             return E_INVALIDARG;
         if (node->type != XML_ATTRIBUTE_NODE) s = normalize_xml_lf(s);
+        drop_children_locked(node);
         if (node->type == XML_ELEMENT_NODE || node->type == XML_ATTRIBUTE_NODE) {
             xmlChar *esc = xmlEncodeSpecialChars(node->doc, X(s));
             xmlNodeSetContent(node, esc); xmlFree(esc);
@@ -890,7 +892,7 @@ template <class I> struct NodeImpl : I {
         if (node->type != XML_ELEMENT_NODE) return E_FAIL;
         xmlNsPtr ns = xmlSearchNsByHref(node->doc, node, (const xmlChar *)"urn:schemas-microsoft-com:datatypes");
         if (!ns) ns = xmlNewNs(node, (const xmlChar *)"urn:schemas-microsoft-com:datatypes", (const xmlChar *)"dt");
-        xmlSetNsProp(node, ns, (const xmlChar *)"dt", X(utf8(t)));
+        set_ns_attr_locked(ns, (const xmlChar *)"dt", X(utf8(t)));
         return S_OK;
     }
     HRESULT WINAPI get_xml(BSTR *out) override;
@@ -962,6 +964,8 @@ template <class I> struct NodeImpl : I {
     void detach(xmlNodePtr c);
     void track_detached(xmlNodePtr c);
     void untrack_detached(xmlNodePtr c);
+    void drop_children_locked(xmlNodePtr p);
+    xmlAttrPtr set_ns_attr_locked(xmlNsPtr ns, const xmlChar *name, const xmlChar *v);
 };
 
 struct IConnectionPoint_ : IUnknown {
@@ -1748,9 +1752,50 @@ template <class I> void NodeImpl<I>::destroy(SiteBox **, IUnknown **, IUnknown *
     *drop_doc = doc;
     delete this;
 }
+/* n, one of its attributes or a descendant has a COM wrapper (iterative: libxml2 trees can be very deep) */
+static bool subtree_wrapped(xmlNodePtr n)
+{
+    for (xmlNodePtr c = n; c;) {
+        if (c->_private) return true;
+        if (c->type == XML_ELEMENT_NODE)
+            for (xmlAttrPtr a = c->properties; a; a = a->next) {
+                if (a->_private) return true;
+                for (xmlNodePtr t = a->children; t; t = t->next) if (t->_private) return true;
+            }
+        /* an entity reference's children are the entity's own nodes, not part of this subtree */
+        if (c->children && c->type != XML_ENTITY_REF_NODE) { c = c->children; continue; }
+        while (c != n && !c->next) c = c->parent;
+        if (c == n) return false;
+        c = c->next;
+    }
+    return false;
+}
+/* Frees p's children the way xmlNodeSetContent/xmlSetNsProp would, except subtrees a COM wrapper still points
+ * into: those are detached and freed with the document (bug: freed under live wrappers, a use-after-free). */
+static void drop_children(Document *d, xmlNodePtr p)
+{
+    if (p->type != XML_ELEMENT_NODE && p->type != XML_ATTRIBUTE_NODE && p->type != XML_DOCUMENT_FRAG_NODE) return;
+    for (xmlNodePtr c = p->children; c;) {
+        xmlNodePtr nx = c->next;
+        xmlUnlinkNode(c);
+        if (subtree_wrapped(c)) d->detached.insert(c); else xmlFreeNode(c);
+        c = nx;
+    }
+}
 template <class I> void NodeImpl<I>::track_detached(xmlNodePtr c) { if (c) doc->detached.insert(c); }
 template <class I> void NodeImpl<I>::untrack_detached(xmlNodePtr c) { if (c) doc->erase_detached(c); }
 template <class I> void NodeImpl<I>::detach(xmlNodePtr c) { xmlUnlinkNode(c); track_detached(c); }
+template <class I> void NodeImpl<I>::drop_children_locked(xmlNodePtr p) { drop_children(doc, p); }
+/* xmlSetNsProp, but an existing attribute's old value goes through drop_children_locked */
+template <class I> xmlAttrPtr NodeImpl<I>::set_ns_attr_locked(xmlNsPtr ns, const xmlChar *name, const xmlChar *v)
+{
+    xmlAttrPtr a = xmlHasNsProp(node, name, ns ? ns->href : NULL);
+    if (!a || a->type != XML_ATTRIBUTE_NODE) return xmlSetNsProp(node, ns, name, v);
+    a->ns = ns;
+    drop_children_locked((xmlNodePtr)a);
+    xmlNodeAddContent((xmlNodePtr)a, v);
+    return a;
+}
 
 static NodeImpl<IXMLDOMNode> *unwrap_impl_locked(IXMLDOMNode *n);
 static void rebind_subtree(xmlNodePtr n, Document *new_doc, std::vector<Document *> &old_docs)
@@ -1956,13 +2001,13 @@ struct Element : NodeImpl<IXMLDOMElement> {
         if (c != std::string::npos) {
             xmlNsPtr ns = xmlSearchNs(node->doc, node, X(n.substr(0, c)));
             if (ns) {
-                xmlAttrPtr sa = xmlSetNsProp(node, ns, X(n.substr(c + 1)), X(v));
+                xmlAttrPtr sa = this->set_ns_attr_locked(ns, X(n.substr(c + 1)), X(v));
                 if (sa && doc) doc->set_attrs.insert(sa);
                 return S_OK;
             }
         }
         xmlAttrPtr a = find_attr(node, n);
-        if (a) { xmlNodeSetContent((xmlNodePtr)a, NULL); xmlNodeAddContent((xmlNodePtr)a, X(v)); }
+        if (a) { this->drop_children_locked((xmlNodePtr)a); xmlNodeAddContent((xmlNodePtr)a, X(v)); }
         else a = xmlSetProp(node, X(n), X(v));
         if (a && doc) doc->set_attrs.insert(a);
         return S_OK;
@@ -1972,7 +2017,7 @@ struct Element : NodeImpl<IXMLDOMElement> {
         LOCK;
         xmlAttrPtr a = find_attr(node, utf8(name));
         if (!a) return S_FALSE;
-        if (a->_private) { xmlUnlinkNode((xmlNodePtr)a); track_detached((xmlNodePtr)a); }
+        if (subtree_wrapped((xmlNodePtr)a)) { xmlUnlinkNode((xmlNodePtr)a); track_detached((xmlNodePtr)a); }
         else { if (doc) doc->set_attrs.erase(a); xmlRemoveProp(a); }
         return S_OK;
     }
@@ -2377,7 +2422,7 @@ static xmlAttrPtr make_cached_attr_raw_locked(Document *d, xmlNodePtr owner_key,
             bool same_val = cur && strcmp((const char *)cur, val.c_str()) == 0;
             if (cur) xmlFree(cur);
             if (!same_val) {
-                xmlNodeSetContent((xmlNodePtr)e.second, NULL);
+                drop_children(d, (xmlNodePtr)e.second);
                 if (!val.empty()) xmlNodeAddContent((xmlNodePtr)e.second, X(val));
             }
             return e.second;
@@ -3805,13 +3850,15 @@ template <class I> HRESULT WINAPI NodeImpl<I>::put_nodeTypedValue(VARIANT v)
             o += b64c[x >> 18]; o += b64c[(x >> 12) & 63]; o += i + 1 < n ? b64c[(x >> 6) & 63] : '='; o += i + 2 < n ? b64c[x & 63] : '=';
         } else { char b[3]; for (size_t i = 0; i < n; i++) { snprintf(b, sizeof b, "%02x", d[i]); o += b; } }
         LOCK;
+        drop_children_locked(node);
         xmlNodeSetContent(node, X(o));
         return S_OK;
     }
-    if (dt == "boolean" && v.vt == VT_BOOL) { LOCK; xmlNodeSetContent(node, (const xmlChar *)(v.boolVal ? "1" : "0")); return S_OK; }
+    if (dt == "boolean" && v.vt == VT_BOOL) { LOCK; drop_children_locked(node); xmlNodeSetContent(node, (const xmlChar *)(v.boolVal ? "1" : "0")); return S_OK; }
     std::string s = variant_string(v);   /* outside msx_lock */
     LOCK;
     xmlChar *esc = xmlEncodeSpecialChars(node->doc, X(s));
+    drop_children_locked(node);
     xmlNodeSetContent(node, esc); xmlFree(esc);
     return S_OK;
 }

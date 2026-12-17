@@ -461,7 +461,7 @@ MMRESULT check_hdr(wave_out *w, WAVEHDR_ *h, UINT size)
 template <class C> MMRESULT error_text(MMRESULT e, C *buf, UINT n)
 {
     static const struct { MMRESULT e; const char *s; } texts[] = {
-        { 0, "The specified command was carried out." }, { 1, "An undefined external error occurred." },
+        { 0, "The specified command was carried out." }, { 1, "Undefined external error." },
         { 2, "A device ID has been used that is out of range for your system." }, { 3, "The driver was not enabled." },
         { 4, "The specified device is already in use. Wait until it is free, and then try again." },
         { 5, "The specified device handle is invalid." }, { 6, "There is no driver installed on your system." },
@@ -469,6 +469,13 @@ template <class C> MMRESULT error_text(MMRESULT e, C *buf, UINT n)
         { 8, "This function is not supported. Use the Capabilities function to determine which functions and messages the driver supports." },
         { 9, "An error number was specified that is not defined in the system." }, { 10, "An invalid flag was passed to a system function." },
         { 11, "An invalid parameter was passed to a system function." },
+        /* 12..21 and MIDI 70/71 are known codes on Win11 26100 (MMSYSERR_NOERROR); shortcut: only the start of 1, 20 and 71
+         * is verified against Windows' text, upgrade the rest when a full Windows text is at hand */
+        { 12, "Handle being used simultaneously on another thread (eg callback)." }, { 13, "Specified alias not found." },
+        { 14, "The registry database is corrupt." }, { 15, "The specified registry key was not found." },
+        { 16, "The registry could not be read." }, { 17, "The registry could not be written to." },
+        { 18, "The registry key could not be deleted." }, { 19, "The registry value was not found." },
+        { 20, "The driver does not call DriverCallback." }, { 21, "More data is available." },
         { 32, "The specified format is not supported or cannot be translated. Use the Capabilities function to determine the supported formats." },
         { 33, "Cannot perform this operation while media data is still playing. Reset the device, or wait until the data is finished playing." },
         { 34, "The wave header was not prepared. Use the Prepare function to prepare the header, and then try again." },
@@ -478,6 +485,7 @@ template <class C> MMRESULT error_text(MMRESULT e, C *buf, UINT n)
         { 67, "The port is transmitting data to the device. Wait until the data has been transmitted, and then try again." },
         { 68, "The current MIDI Mapper setup refers to a MIDI device that is not installed on the system." },
         { 69, "The current MIDI setup is damaged. Copy the original MIDIMAP.CFG file to the Windows SYSTEM directory, and then try again." },
+        { 70, "The operation is not supported in this open mode." }, { 71, "The thru device is consuming a message." },
     };
     if (!n) return MMSYSERR_NOERROR;   /* Win11: a zero-size buffer succeeds first, NULL or not */
     if (!buf) return MMSYSERR_INVALPARAM;

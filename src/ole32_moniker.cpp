@@ -1279,7 +1279,13 @@ HRESULT make_composite(IMoniker *a, IMoniker *b, IMoniker **out)
     while (!l.empty() && !r.empty()) {
         IMoniker *c = nullptr;
         HRESULT hr = l.back()->ComposeWith(r.front(), TRUE, &c);
-        if (hr == MK_E_NEEDGENERIC || hr < 0) break;
+        if (hr == MK_E_NEEDGENERIC) break;
+        if (hr < 0) {   /* Windows fails the whole composition (file + absolute file: MK_E_SYNTAX) */
+            for (IMoniker *m : l) m->Release();
+            for (IMoniker *m : r) m->Release();
+            *out = nullptr;
+            return hr;
+        }
         l.back()->Release(); l.pop_back();
         r.front()->Release(); r.erase(r.begin());
         if (c) {

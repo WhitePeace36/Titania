@@ -1849,8 +1849,13 @@ static WINAPI int tt_LCMapStringEx(const WCHAR *loc, DWORD flags, const WCHAR *s
         if (!tt_peek_u32(v, &sz)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
         if (sz != 12 && sz != 32) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
     }
-    const tt_nls_locale *l = name_or_transient(loc);
-    return l ? lcmap(l, flags, s, sl, d, dl) : 0;
+    /* Windows 11: kana and width mappings are locale-independent and accept any locale name */
+    constexpr DWORD kana_width = LCMAP_HIRAGANA | LCMAP_KATAKANA | LCMAP_HALFWIDTH | LCMAP_FULLWIDTH;
+    const tt_nls_locale *l = tt_nls_from_name(loc);
+    if (!l) l = from_bcp47_transient(loc);
+    if (!l && flags && !(flags & ~kana_width)) l = tt_nls_invariant();
+    if (!l) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    return lcmap(l, flags, s, sl, d, dl);
 }
 static WINAPI int tt_LCMapStringW(DWORD lcid, DWORD flags, const WCHAR *s, int sl, WCHAR *d, int dl)
 {

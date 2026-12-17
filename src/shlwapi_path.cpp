@@ -182,13 +182,15 @@ template <class C> static void strip_path(C *p)
     C *f = find_file_name(p);
     if (f != p) { size_t n = slen(f); for (size_t i = 0; i <= n; i++) p[i] = f[i]; }
 }
-template <class C> static void unquote_spaces(C *p)
+/* TRUE when the quotes were removed (Win10+: BOOL, before: void) */
+template <class C> static BOOL unquote_spaces(C *p)
 {
-    if (!p || *p != '"') return;
+    if (!p || *p != '"') return FALSE;
     size_t n = slen(p) - 1;                          /* index of the last character */
-    if (p[n] != '"') return;
+    if (p[n] != '"') return FALSE;
     p[n] = 0;
     for (size_t i = 0; i < n; i++) p[i] = p[i + 1];
+    return TRUE;
 }
 template <class C> static BOOL quote_spaces(C *p)
 {
@@ -448,6 +450,7 @@ template <class C> static HRESULT match_spec_ex(const C *name, const C *spec, DW
 {
     if (!name && !spec) return S_FALSE;
     if (!name || !spec) return E_INVALIDARG;
+    if (flags & ~(DWORD)(PMSF_MULTIPLE | PMSF_DONT_STRIP_SPACES)) return S_FALSE;   /* unknown flags match nothing (Win11 26100) */
     if (!*spec) return S_OK;   /* an empty spec matches everything (Windows 10.0.26100) */
     if (!(flags & PMSF_MULTIPLE)) {
         if (!(flags & PMSF_DONT_STRIP_SPACES)) while (*spec == ' ') spec++;
@@ -494,14 +497,13 @@ template <class C> static int parse_icon_location(C *p)
     int idx = 0;
     C *comma = srchr(p, ',');
     if (comma) {
+        /* the last comma always ends the path; the index is StrToInt's: no leading blanks ("x.dll, 42" is 0, Win11 26100) */
+        *comma = 0;
         const C *d = comma + 1;
-        while (*d == ' ') d++;
         bool neg = *d == '-'; if (neg) d++;
-        if (*d >= '0' && *d <= '9') {
-            for (; *d >= '0' && *d <= '9'; d++) idx = idx * 10 + (*d - '0');
-            if (neg) idx = -idx;
-            *comma = 0;
-        }
+        unsigned u = 0;   /* wraps like StrToInt, no signed overflow */
+        for (; *d >= '0' && *d <= '9'; d++) u = u * 10 + (unsigned)(*d - '0');
+        idx = (int)(neg ? 0u - u : u);
     }
     unquote_spaces(p);
     remove_blanks(p);
@@ -811,8 +813,8 @@ static WINAPI void tt_PathRemoveExtensionA(char *p) { remove_extension(p); }
 static WINAPI void tt_PathRemoveExtensionW(WCHAR *p) { remove_extension(p); }
 static WINAPI void tt_PathStripPathA(char *p) { strip_path(p); }
 static WINAPI void tt_PathStripPathW(WCHAR *p) { strip_path(p); }
-static WINAPI void tt_PathUnquoteSpacesA(char *p) { unquote_spaces(p); }
-static WINAPI void tt_PathUnquoteSpacesW(WCHAR *p) { unquote_spaces(p); }
+static WINAPI BOOL tt_PathUnquoteSpacesA(char *p) { return unquote_spaces(p); }
+static WINAPI BOOL tt_PathUnquoteSpacesW(WCHAR *p) { return unquote_spaces(p); }
 static WINAPI BOOL tt_PathQuoteSpacesA(char *p) { return quote_spaces(p); }
 static WINAPI BOOL tt_PathQuoteSpacesW(WCHAR *p) { return quote_spaces(p); }
 static WINAPI void tt_PathRemoveBlanksA(char *p) { remove_blanks(p); }

@@ -505,7 +505,9 @@ public:
     HRESULT WINAPI GetMarshalSizeMax(const GUID &, void *, DWORD ctx, void *, DWORD, DWORD *size) override
     {
         if (!size) return E_POINTER;
-        *size = cross_process(ctx) ? sizeof(RemoteData) : sizeof(StdData);
+        /* Windows 11 reports a fixed 216-byte in-process OBJREF bound (header + 168) for every flag. */
+        static_assert(sizeof(StdData) <= 216 - 48, "in-process data fits the Windows bound");
+        *size = cross_process(ctx) ? sizeof(RemoteData) : 216 - 48;
         return S_OK;
     }
     HRESULT WINAPI MarshalInterface(IStream_ *st, const GUID &iid, void *pv, DWORD ctx, void *, DWORD flags) override
@@ -741,7 +743,7 @@ public:
                 hr = S_OK;
                 goto found;
             }
-            return CO_E_OBJNOTCONNECTED;
+            return S_OK;   /* Windows: data of a released or disconnected object releases nothing and succeeds */
         }
     found:
         if (release) {

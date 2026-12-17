@@ -2675,3 +2675,17 @@ src/ordinals_win26100.cpp ^(wave_861|combase_proxy_554|combase_winrt_co_557|wave
 src/shell32_ui.cpp        ^(p3_shell32_444|shelllink|filedlg|oledrag|wave_1031_stub_burn_w2)\b
 src/shell_ext.cpp         ^(p3_shell32_444|wave_1031_stub_burn_w2)\b
 src/builtin_programs.cpp  ^wave_912\b
+# Wave 1030: Win11 26100 Sweep 80 parity + MSXML detached-child UAF (Audit #34)
+tests/wave_1030_sweep80_msxml.c ^wave_1030_sweep80_msxml\b
+src/msxml.cpp             ^(msxml|redist_msxml|wave_1030_sweep80_msxml)\b
+src/crypt32_ext.cpp       ^(crypt32|p3_sec_442|wave_1030_sweep80_msxml)\b
+src/crypt_asn1.cpp        ^(crypt32|wave_1030_sweep80_msxml)\b
+src/crypt_int.h           ^(crypt32|wave_1030_sweep80_msxml)\b
+src/shlwapi_assoc.cpp     ^(shlwapi|wave_953|wave_1030_sweep80_msxml)\b
+src/shlwapi_path.cpp      ^(shlwapi|wave_1030_sweep80_msxml)\b
+src/ordinals_win26100.cpp ^(shlwapi|wave_1030_sweep80_msxml)\b
+src/winmm_mci.cpp         ^(mci|winmm|wave_1030_sweep80_msxml)\b
+src/winmm_wave.cpp        ^(winmm|midi|wave_1030_sweep80_msxml)\b
+src/marshal.cpp           ^(marshal|comlocal|wave_1030_sweep80_msxml)\b
+src/ole32_moniker.cpp     ^(storage|ole_wave1_573|wave_904|wave_1030_sweep80_msxml)\b
+src/nls.cpp               ^(kernelext|wave_1030_sweep80_msxml)\b
