@@ -33,11 +33,12 @@ static int fails;
 
 /* ---- 1, 2: ICMP ---- */
 static LONG apc_calls;
-static ULONG_PTR apc_status, apc_info;
+static ULONG apc_status;
+static ULONG_PTR apc_info;
 static void NTAPI on_echo(PVOID ctx, PIO_STATUS_BLOCK iosb, ULONG reserved)
 {
     (void)reserved;
-    if (ctx == (PVOID)0x1091) { apc_status = (ULONG_PTR)iosb->Status; apc_info = iosb->Information; apc_calls++; }
+    if (ctx == (PVOID)0x1091) { apc_status = (ULONG)iosb->Status; apc_info = iosb->Information; apc_calls++; }
 }
 static void test_icmp4(void)
 {

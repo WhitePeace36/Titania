@@ -827,7 +827,7 @@ static WINAPI DWORD tt_GetBestInterfaceEx(const void *dst, DWORD *idx)
         if (a6->sin6_scope_id && !ll && !mc) return ERR_INVALID_PARAMETER;
         if (ll && !a6->sin6_scope_id)   /* no link named: Windows takes any link-local route; the host cannot connect() without one */
             for (const ifc &i : interfaces()) {
-                if (i.flags & IFF_LOOPBACK) continue;
+                if ((i.flags & IFF_LOOPBACK) || !(i.flags & IFF_UP)) continue;
                 for (const uaddr &u : i.v6) {
                     const uint8_t *b = ((const sockaddr_in6 *)&u.a)->sin6_addr.s6_addr;
                     if (b[0] == 0xFE && (b[1] & 0xC0) == 0x80) { a6->sin6_scope_id = i.index; break; }
