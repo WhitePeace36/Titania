@@ -15,7 +15,8 @@ system DLLs only) as a Windows oracle (Blueprint #19).
   replay_go.py replay RESULTS [--arch x64 x86] [-j 4] [--timeout 60] [--batch-timeout 600] [--out DIR] [--only RE]
       the same binaries from a fetched win-probe-results tree under build/titania (x64) and build32/titania (x86),
       in a bwrap sandbox (host / read-only, homes hidden, private PID/IPC/network namespaces: loopback only), each
-      worker with its own prefix (and so its own TEMP), HOME and XDG_RUNTIME_DIR. Writes DIR/titania_go_<arch>.tsv,
+      worker with its own prefix (and so its own TEMP), HOME and XDG_RUNTIME_DIR; the binaries and goroot/ are bound
+      read-only, each run gets a fresh writable copy of goroot/ as on Windows. Writes DIR/titania_go_<arch>.tsv,
       DIR/diff_go_<arch>.md and DIR/logs/<arch>/<binary>/{_batch<N>,<Test>}.txt.
   replay_go.py selftest
 
@@ -32,9 +33,10 @@ timed out"); exit_code that of the process the status came from; note: "solo[: .
 skip reason, the first error or the crash line (none for a PASS).
 Fetch first:
   git fetch REMOTE win-probe-results && mkdir R && git archive FETCH_HEAD go | tar -x -C R
-(RESULTS is R: R/go/go_win26100_<arch>.tsv, R/go/bin/<arch>/<binary>.exe and R/go/bin/<arch>/goroot/).
+(RESULTS is R: R/go/go_win26100_<arch>.tsv, R/go/bin/<arch>/<binary>.exe and R/go/goroot/: publish keeps the
+arch-independent goroot/ once).
 """
-import argparse, itertools, os, platform, queue, re, shutil, signal, subprocess, sys, tempfile, time
+import argparse, itertools, math, os, platform, queue, re, shutil, signal, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -71,6 +73,7 @@ FRAME = re.compile(r'(?<!\x1b)\x16(?:=== (RUN|PAUSE|CONT|NAME) +(\S*)|--- (PASS|
                    r'|(PASS|FAIL)$)')
 TIMED_OUT = re.compile(r'^panic: test timed out after ', re.M)
 CAUSE = re.compile(r'^(?:panic: |fatal error: |Exception 0x|runtime: |unexpected fault address).*$', re.M)
+MAX_LOG = 64 << 20  # a run's output beyond this is killed (an endless print must not fill the disk)
 MAX_RE = 12000      # -test.run length per batch (Windows' command line is 32767; os is ~7500)
 
 
@@ -99,6 +102,7 @@ def parse(text):
     test's first error (^O), else its first output line; done: the last framing line is the final PASS/FAIL"""
     results, started, errs, firsts, cur, done = {}, [], {}, {}, None, False
     for line in text.split('\n'):
+        line = line.rstrip('\r')     # (PASS|FAIL)$ must see the end of a CRLF line
         m = FRAME.search(line)
         out = line[:m.start()] if m else line
         if cur and clean(out):
@@ -111,7 +115,7 @@ def parse(text):
         if m.group(1):
             top = m.group(2).split('/')[0]
             cur = top or None
-            if m.group(1) == 'RUN' and m.group(2) == top and top not in started:
+            if m.group(1) == 'RUN' and top and m.group(2) == top and top not in started:
                 started.append(top)
         elif m.group(3) and m.group(4) in started and m.group(4) not in results:
             results[m.group(4)] = (m.group(3), float(m.group(5)))
@@ -127,7 +131,7 @@ def solo_status(text, code, killed, name):
 
 def crash_note(text, notes, name):
     m = CAUSE.search(text)
-    lines = [clean(l) for l in text.split('\n') if clean(l) and not FRAME.search(l)]
+    lines = [clean(l) for l in text.split('\n') if clean(l) and not FRAME.search(l.rstrip('\r'))]
     return clean(m.group(0)) if m else notes.get(name) or (lines[-1] if lines else '(no output)')
 
 
@@ -159,7 +163,8 @@ def test_binary(b, names, launch, logs):
                              log))
         done = done and not killed
         left = [t for t in take if t not in results]
-        if not done and not results and not started:     # the process died before its first test: so would each
+        # the process died before its first test of TAKE (none, or only a name it was not asked for): so would each
+        if not done and not any(t in results or t in started for t in take):
             print('%s: batch %d started no test (exit %s%s): %s' % (b, batch, code, ', killed' if killed else '',
                                                                     crash_note(text, {}, '')), flush=True)
             rows += [('%s::%s' % (b, t), 'FAIL', code, 'no test started: ' + crash_note(text, {}, ''),
@@ -207,12 +212,12 @@ def run(cmd, cwd, log, timeout, env=None, idle=None):
             now, s = time.monotonic(), os.fstat(f.fileno()).st_size
             if s != size:
                 size, last = s, now
-            if now - start > timeout or (idle and now - last > idle):
+            if now - start > timeout or (idle and now - last > idle) or s > MAX_LOG:
                 kill(p)
                 code, killed = p.wait(), True
                 break
     with open(log, 'rb') as f:
-        return code, killed, f.read(64 << 20).decode('utf-8', 'replace')
+        return code, killed, f.read(MAX_LOG).decode('utf-8', 'replace')
 
 
 def rmtree(path):
@@ -364,7 +369,7 @@ def cmd_windows(a):
     # no go command and no GO* variable: testenv's go build / GOROOT tests skip as they do under Titania
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith('GO')}
     env['PATH'] = os.pathsep.join(p for p in env.get('PATH', '').split(os.pathsep)
-                                  if p and not os.path.isfile(os.path.join(p, 'go.exe')))
+                                  if p and not os.path.isfile(os.path.join(p.strip('"'), 'go.exe')))
     temp = os.environ.get('RUNNER_TEMP') or os.environ.get('TEMP') or bindir
     tests = {}
     for b in PACKAGES:
@@ -411,7 +416,7 @@ def cmd_windows(a):
 
 
 def timeout_args(a, solo):
-    return ['-test.timeout', '%ds' % (a.timeout if solo else a.batch_timeout)]
+    return ['-test.timeout', '%ds' % max(1, math.ceil(a.timeout if solo else a.batch_timeout))]   # never 0s: no limit
 
 
 def limits(a, solo):
@@ -429,9 +434,10 @@ def print_rows(b, rows):
 
 # ---- Titania replay ----
 
-def sandbox(bwrap, homes, titania, slot, cwd, exe, args):
-    """the bwrap command for one titania run of EXE in CWD (relative to SLOT); SLOT, the worker's directory, is its
-    HOME, XDG_RUNTIME_DIR and prefix parent, seen as BOX (short: Titania's sockets must fit sun_path)"""
+def sandbox(bwrap, homes, titania, slot, bindir, goroot, cwd, exe, args):
+    """the bwrap command for one titania run of EXE in CWD (relative to BOX); SLOT, the worker's directory, is its
+    HOME, XDG_RUNTIME_DIR and prefix parent, seen as BOX (short: Titania's sockets must fit sun_path); BINDIR and
+    GOROOT are shared by every worker, read-only at BOX/bin and BOX/goroot"""
     from gen.wtest.run import TITANIA_ENV
     env = {**TITANIA_ENV, 'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'HOME': BOX, 'XDG_RUNTIME_DIR': BOX,
            'TITANIA_PREFIX': BOX + '/pfx', 'TMPDIR': BOX + '/tmp', 'TITANIA_VCREDIST': '0',
@@ -444,7 +450,8 @@ def sandbox(bwrap, homes, titania, slot, cwd, exe, args):
            '--tmpfs', '/run']
     for h in homes:
         cmd += ['--tmpfs', h]
-    cmd += ['--ro-bind', tdir, tdir, '--bind', slot, BOX, '--unshare-pid', '--unshare-ipc', '--unshare-net',
+    cmd += ['--ro-bind', tdir, tdir, '--bind', slot, BOX, '--ro-bind', bindir, BOX + '/bin', '--ro-bind', goroot,
+            BOX + '/goroot', '--unshare-pid', '--unshare-ipc', '--unshare-net',
             '--die-with-parent', '--new-session', '--chdir', os.path.join(BOX, cwd), '--clearenv',
             '--unsetenv', 'WAYLAND_DISPLAY', '--unsetenv', 'XDG_RUNTIME_DIR']
     for k, v in env.items():
@@ -493,7 +500,8 @@ def report(arch, header, oracle, rows, listed, logdir):
 
 def replay_arch(a, arch, bwrap, scope, homes):
     tsv = os.path.join(a.results, 'go', 'go_win26100_%s.tsv' % arch)
-    bindir = os.path.join(a.results, 'go', 'bin', arch)
+    bindir = os.path.realpath(os.path.join(a.results, 'go', 'bin', arch))
+    goroot = os.path.realpath(os.path.join(a.results, 'go', 'goroot'))
     titania = os.path.realpath(getattr(a, 'titania_' + arch) or os.path.join(ROOT, TITANIA[arch]))
     for p in (tsv, titania):
         if not os.path.isfile(p):
@@ -505,7 +513,7 @@ def replay_arch(a, arch, bwrap, scope, homes):
         return
     exes = sorted(by_binary(oracle))
     for b in exes:
-        for p in (os.path.join(bindir, b + '.exe'), pkgdir(os.path.join(bindir, 'goroot'), b)):
+        for p in (os.path.join(bindir, b + '.exe'), pkgdir(goroot, b)):
             if not os.path.exists(p):
                 print('%s: skipped, no %s' % (arch, p), flush=True)
                 return
@@ -514,26 +522,26 @@ def replay_arch(a, arch, bwrap, scope, homes):
     logs = os.path.join(out, 'logs', arch)
     for b in exes:
         os.makedirs(os.path.join(logs, b), exist_ok=True)
-    # one slot per worker: our own directory, rebuilt each run (rmtree does not follow the prefix's symlinks)
+    # one slot per worker: our own directory, rebuilt each run (rmtree does not follow the prefix's symlinks);
+    # bin/ and goroot/ are mount points for the shared read-only trees
     slots = queue.Queue()
     for i in range(a.jobs):
         slot = os.path.join(out, 'work', '%s-w%d' % (arch, i))
         rmtree(slot)
-        shutil.copytree(bindir, os.path.join(slot, 'bin'))
-        for d in ('pfx', 'tmp', 'run'):
+        for d in ('pfx', 'tmp', 'run', 'bin', 'goroot'):
             os.makedirs(os.path.join(slot, d), exist_ok=True)
         slots.put(slot)
 
     def warm(slot):     # creates the worker's prefix outside any test's timeout
-        run(scope + sandbox(bwrap, homes, titania, slot, pkgdir('bin/goroot', exes[0], '/'), exes[0],
+        run(scope + sandbox(bwrap, homes, titania, slot, bindir, goroot, pkgdir('goroot', exes[0], '/'), exes[0],
                             ['-test.list', '.*']), slot,
             os.path.join(logs, '_warm_%s.txt' % os.path.basename(slot)), 300)
 
     def list_one(b):
         slot = slots.get()
         try:
-            code, killed, text = run(scope + sandbox(bwrap, homes, titania, slot, pkgdir('bin/goroot', b, '/'), b,
-                                                     ['-test.list', '.*']),
+            code, killed, text = run(scope + sandbox(bwrap, homes, titania, slot, bindir, goroot,
+                                                     pkgdir('goroot', b, '/'), b, ['-test.list', '.*']),
                                      slot, os.path.join(logs, b, '_list.txt'), 120)
         finally:
             slots.put(slot)
@@ -551,9 +559,9 @@ def replay_arch(a, arch, bwrap, scope, homes):
             wd = os.path.join(slot, 'run', b)
 
             def launch(args, log, solo):
-                fresh_copy(os.path.join(slot, 'bin', 'goroot'), wd)
+                fresh_copy(goroot, wd)     # writable, as the Windows run's copy: a test may write beside its sources
                 t, idle = limits(a, solo)
-                r = run(scope + sandbox(bwrap, homes, titania, slot, pkgdir('run/' + b, b, '/'), b,
+                r = run(scope + sandbox(bwrap, homes, titania, slot, bindir, goroot, pkgdir('run/' + b, b, '/'), b,
                                         FLAGS + args + timeout_args(a, solo)), pkgdir(wd, b), log, t, None, idle)
                 rmtree(wd)
                 return r
@@ -636,7 +644,8 @@ def cmd_selftest(_):
     assert started == ['TestA', 'TestSub', 'TestP1', 'TestP2', 'TestSkip', 'TestHang', 'TestZ', 'FuzzF', 'Example']
     assert notes['TestSkip'] == 'fake_test.go:17: skipping test: reason' and notes['TestP2'] == 'fake_test.go:16: bad'
     assert notes['TestA'] == 'fake_test.go:10: --- PASS: TestCrash (0.00s)' and notes['TestZ'] == 'no newline'
-    assert parse(FULL.replace('\n', '\r\n'))[0] == res and not parse(FULL.rsplit(V + 'FAIL', 1)[0])[3]
+    crlf = parse(FULL.replace('\n', '\r\n'))
+    assert crlf[0] == res and crlf[1] == started and crlf[3] and not parse(FULL.rsplit(V + 'FAIL', 1)[0])[3]
     res, started, notes, done = parse(CRASH)
     assert res == {'TestSkip': ('SKIP', 0.0), 'TestCrash': ('FAIL', 0.0)} and not done
     assert solo_status(CRASH, 2, False, 'TestCrash') == 'FAIL' and solo_status(HANG, 2, False, 'TestHang') == 'TIMEOUT'
@@ -644,10 +653,13 @@ def cmd_selftest(_):
     assert solo_status(CRASH, 0, False, 'TestSkip') == 'SKIP' and solo_status(FULL, 0, False, 'TestA') == 'PASS'
     assert solo_status(FULL, 1, False, 'TestA') == 'FAIL' and solo_status('', 0, False, 'TestA') == 'FAIL'
     assert solo_status(FULL, 0, False, 'TestX') == 'FAIL'
+    for t, want in ((0.5, '1s'), (60, '60s'), (59.2, '60s')):     # -test.timeout 0s would mean no limit
+        assert timeout_args(argparse.Namespace(timeout=t, batch_timeout=t), True)[1] == want, t
     assert crash_note(CRASH, notes, 'TestCrash').startswith('panic: runtime error: invalid memory address')
     assert crash_note('a\nlast\n\n', {}, 'T') == 'last' and crash_note('', {}, 'T') == '(no output)'
     assert crash_note(HANG, {}, 'T') == 'panic: test timed out after 1s'
     assert crash_note(V + '=== RUN   TestExit\n', {}, 'TestExit') == '(no output)'
+    assert crash_note('last\r\n' + V + 'PASS\r\n', {}, 'T') == 'last'
     # test_binary's fallback: batch 1 dies in TestHang (TestP1/TestP2 paused, TestSkip passed, TestZ not started);
     # the started ones run alone, TestZ in batch 2, which exits cleanly without TestQ's result: TestQ alone
     calls = []
@@ -679,6 +691,16 @@ def cmd_selftest(_):
     calls.clear()
     rows = test_binary('go_net', ['TestA', 'TestB'], lambda *x: calls.append(x) or (2, False, 'fatal error: x\n'), 'l')
     assert len(calls) == 1 and [r[1:4] for r in rows] == [('FAIL', 2, 'no test started: fatal error: x')] * 2
+    # a batch that starts only a test it was not asked for, or an empty name, then dies: one batch, never a loop
+    def junk_batch(*x):
+        calls.append(x)
+        assert len(calls) < 3, 'test_binary loops on %r' % junk
+        return 2, False, junk + 'fatal error: x\n'
+    other = V + '=== RUN   Other\n'
+    for junk in (other, V + '=== RUN   \n', other + V + '--- PASS: Other (0.00s)\n'):
+        calls.clear()
+        rows = test_binary('go_net', ['TestA', 'TestB'], junk_batch, 'l')
+        assert len(calls) == 1 and [r[1:4] for r in rows] == [('FAIL', 2, 'no test started: fatal error: x')] * 2
     # a long list: several batches, each -test.run within MAX_RE
     calls.clear()
     many = ['Test%s%04d' % ('x' * 40, i) for i in range(600)]
@@ -755,13 +777,18 @@ def cmd_selftest(_):
         assert not os.path.lexists(k) and os.path.isfile(os.path.join(d, 'keep', 'g'))
     if os.path.isfile(os.path.join(ROOT, 'gen', 'wtest', 'run.py')):     # a full checkout (CI has tools/win_probe)
         sys.path.insert(0, ROOT)
-        cmd = sandbox('bwrap', ['/home/u'], '/r/build/titania', '/o/w', 'run/go_os', 'go_os', ['-test.list', '.*'])
+        cmd = sandbox('bwrap', ['/home/u'], '/r/build/titania', '/o/w', '/R/bin/x64', '/R/goroot', 'run/go_os',
+                      'go_os', ['-test.list', '.*'])
         assert cmd[cmd.index('--tmpfs', cmd.index('/run')) + 1] == '/home/u' and '--unshare-net' in cmd
         assert cmd.index('/home/u') < cmd.index('--ro-bind', 3) and cmd[-4:] == [
             '/r/build/titania', BOX + '/bin/go_os.exe', '-test.list', '.*']
         assert 'titania-no-such-server' in cmd and '--clearenv' in cmd and '/dev/shm' in cmd
         assert cmd[cmd.index('TITANIA_VCREDIST') + 1] == '0' and cmd[1:4] == ['--ro-bind', '/', '/']
         assert cmd[cmd.index('--chdir') + 1] == BOX + '/run/go_os' and cmd[cmd.index('--bind') + 1] == '/o/w'
+        # the shared trees: read-only, mounted over the worker's BOX after it
+        i = cmd.index('/R/bin/x64')
+        assert cmd[i - 1:i + 5] == ['--ro-bind', '/R/bin/x64', BOX + '/bin', '--ro-bind', '/R/goroot', BOX + '/goroot']
+        assert cmd.index('--bind') < i
         wf = os.path.join(ROOT, '.github', 'workflows', 'win-probe-go.yml')
         with open(wf, encoding='utf-8') as f:
             y = f.read()

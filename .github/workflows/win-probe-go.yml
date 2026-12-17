@@ -6,9 +6,10 @@
 # loopback), CreateProcessW with PROC_THREAD_ATTRIBUTE_HANDLE_LIST and pipes, files, links, junctions, locking,
 # mmap, env, and the system certificate store (crypto/x509). The packages are replay_go.py's PACKAGES; each binary
 # runs as `go test -json -short` would, from a copy of its package directory (see replay_go.py's docstring).
-# publish: everything under go/ in win-probe-results: go_win26100_<arch>.tsv, the exact binaries and their package
-# directories in bin/<arch>/ (with VERSION.txt and SHA256SUMS) and the tail of each build log; every other file
-# there stays as it is.
+# publish: everything under go/ in win-probe-results: go_win26100_<arch>.tsv, the exact binaries in bin/<arch>/ (with
+# VERSION.txt and SHA256SUMS: `cd go && sha256sum -c bin/<arch>/SHA256SUMS` checks them and the goroot/ they ran
+# with), their package directories once in goroot/ (the same for both arches) and the tail of each build log; every
+# other file there stays as it is.
 # Titania replays the same binaries: tools/win_probe/replay_go.py replay RESULTS (see its docstring).
 # Go is pinned below: update it on purpose (results and binaries change together; the same Go builds the same bytes).
 name: win-probe-go
@@ -102,11 +103,13 @@ jobs:
                   tsv="res/go/go_win26100_$arch.tsv"
                   # only an arch whose run wrote its TSV replaces its files; otherwise the last results stay
                   [ -f "$tsv" ] && [ -f "res/go/bin/$arch/VERSION.txt" ] || continue
-                  rm -rf "${dst:?}/bin/$arch"
+                  rm -rf "${dst:?}/bin/$arch" "$dst/goroot"
                   cp -r "res/go/bin/$arch" "$dst/bin/"
-                  (cd "$dst/bin/$arch" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0r sha256sum > SHA256SUMS)
+                  # goroot/ holds sources only, the same for both arches: stored once, beside bin/
+                  mv "$dst/bin/$arch/goroot" "$dst/goroot"
+                  (cd "$dst" && find "bin/$arch" goroot -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0r sha256sum > "bin/$arch/SHA256SUMS")
                   cp "$tsv" "$dst/"
-                  echo "Go stdlib $arch: $(grep -vc '^#' "$tsv") rows, $(du -sh "$dst/bin/$arch" | cut -f1)"
+                  echo "Go stdlib $arch: $(grep -vc '^#' "$tsv") rows, $(du -sh "$dst/bin/$arch" | cut -f1) (goroot/ $(du -sh "$dst/goroot" | cut -f1))"
                   n=$((n + 1))
               done
               [ "$n" -gt 0 ] || [ "$logs" -gt 0 ] || { echo "::warning title=publish::no Go stdlib results"; exit 0; }
