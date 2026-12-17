@@ -2445,7 +2445,10 @@ static WINAPI ULONG tt_NtUserGetAtomName(WORD atom, UNICODE_STRING *name)
         u"OleClipboardPersistOnFlush", u"MoreOlePrivateData",
         u"AdditionalFGBoostProp",
         u"Button", u"Edit", u"Static", u"ListBox", u"ScrollBar", u"ComboBox",
+        u"MDIClient", u"ComboLBox", u"DDEMLEvent", u"DDEMLMom", u"DMGClass", u"DDEMLAnsiClient",
+        u"DDEMLUnicodeClient", u"DDEMLAnsiServer", u"DDEMLUnicodeServer", u"IME",
     };
+    static_assert(sizeof(pinned_user_atoms) / sizeof(*pinned_user_atoms) == 0xC027u - 0xC000u, "0xC001..0xC027");
     UNICODE_STRING u{};
     if (!name || !w32_read_val(name, &u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if (u.MaximumLength < sizeof(WCHAR)) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
@@ -2461,7 +2464,7 @@ static WINAPI ULONG tt_NtUserGetAtomName(WORD atom, UNICODE_STRING *name)
         tmp[dn] = 0;
         n = (size_t)dn;
         found = true;
-    } else if (atom >= 0xC001u && atom <= 0xC01Du) {
+    } else if (atom >= 0xC001u && atom <= 0xC027u) {
         const char16_t *p = pinned_user_atoms[atom - 0xC001u];
         while (p[n] && n < 255) { tmp[n] = (WCHAR)p[n]; n++; }
         tmp[n] = 0;

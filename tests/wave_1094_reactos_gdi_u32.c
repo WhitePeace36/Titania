@@ -11,11 +11,13 @@
  *   5. GetDIBColorTable of a mono DDB (the default 1x1 one too): black and white.
  *   6. SetDIBits of a 1 bpp DIB into a mono DDB: two-tone whatever the table (white, blue or black over black).
  *   7. GetRandomRgn: an unknown code into a valid region is 0, the error untouched.
- *   8. Class atoms: MDIClient, ComboLBox and IME take Windows' consecutive atoms 0xC01E, 0xC01F, 0xC027.
+ *   8. Class atoms: MDIClient, ComboLBox and IME take Windows' consecutive atoms 0xC01E, 0xC01F, 0xC027;
+ *      NtUserGetAtomName names them.
  *   9. RegisterClassEx: a module's local class over its own global one is allowed and found first.
  *  10. ScrollDC: a bad or deleted update region fails.
  *  11. Dialogs: DefDlgProc makes a window with DLGWINDOWEXTRA a #32770 (RealGetWindowClass), not one without;
- *      a DefDlgProc class without the extra bytes makes no window.
+ *      a DefDlgProc class without the extra bytes makes no window; DefDlgProc on a window without them fails
+ *      with ERROR_WINDOW_NOT_DIALOG and keeps its bytes.
  *  12. GetKeyState inside a WH_KEYBOARD hook already has the key's new state.
  */
 #define WIN32_LEAN_AND_MEAN
@@ -255,6 +257,22 @@ static void test_class_atoms(void)
     CHECK(GetClassInfoW(NULL, (LPCWSTR)(ULONG_PTR)0xC01E, &wc) && !lstrcmpiW(wc.lpszClassName, L"MDIClient"), "by atom");
     UINT msg = RegisterWindowMessageW(L"Wave1094 message");
     CHECK(msg >= 0xC028, "a registered message is no class atom: %#x", msg);
+
+    /* win32u!NtUserGetAtomName names the pinned class atoms up to 0xC027 */
+    typedef struct { USHORT Length, MaximumLength; PWSTR Buffer; } us_t;
+    ULONG (WINAPI *get_atom)(WORD, us_t *) = (void *)GetProcAddress(LoadLibraryA("win32u.dll"), "NtUserGetAtomName");
+    CHECK(get_atom != NULL, "NtUserGetAtomName");
+    if (!get_atom) return;
+    static const struct { WORD atom; const WCHAR *name; } pinned[] = {
+        { 0xC01E, L"MDIClient" }, { 0xC01F, L"ComboLBox" }, { 0xC022, L"DMGClass" },
+        { 0xC026, L"DDEMLUnicodeServer" }, { 0xC027, L"IME" },
+    };
+    for (size_t i = 0; i < sizeof pinned / sizeof *pinned; i++) {
+        WCHAR buf[64] = {0};
+        us_t us = { 0, sizeof buf, buf };
+        ULONG n = get_atom(pinned[i].atom, &us);
+        CHECK(n == (ULONG)lstrlenW(pinned[i].name) && !lstrcmpW(buf, pinned[i].name), "atom %#x: %lu %ls", pinned[i].atom, n, buf);
+    }
 }
 
 /* ------------------------------------------------------------------ 9. RegisterClassEx local over global */
@@ -336,6 +354,23 @@ static void test_dialog_classes(void)
     CHECK(h == NULL, "DefDlgProc class without DLGWINDOWEXTRA makes no window");
     if (h) DestroyWindow(h);
     UnregisterClassA("W1094DlgProcNoExtra", GetModuleHandleA(NULL));
+
+    /* DefDlgProc on a window with fewer extra bytes: ERROR_WINDOW_NOT_DIALOG, and its bytes are no DWLP_* slots */
+    WNDCLASSW wc = { 0, DefWindowProcW, 0, 16, GetModuleHandleW(NULL), NULL, NULL, NULL, NULL, L"W1094Extra16" };
+    CHECK(RegisterClassW(&wc) != 0, "register W1094Extra16");
+    h = CreateWindowExW(0, wc.lpszClassName, L"", WS_POPUP, 0, 0, 100, 100, NULL, NULL, wc.hInstance, NULL);
+    CHECK(h != NULL, "extra 16");
+    for (int off = 0; off < 16; off += (int)sizeof(LONG_PTR)) SetWindowLongPtrW(h, off, (LONG_PTR)0x5A5A5A00 + off);
+    SetLastError(0);
+    LRESULT r = DefDlgProcW(h, DM_SETDEFID, IDCANCEL, 0);
+    CHECK(r == 0 && GetLastError() == 1420 /* ERROR_WINDOW_NOT_DIALOG */, "DefDlgProcW: %ld gle %lu", (long)r, GetLastError());
+    SetLastError(0);
+    r = DefDlgProcA(h, WM_NULL, 0, 0);
+    CHECK(r == 0 && GetLastError() == 1420, "DefDlgProcA: %ld gle %lu", (long)r, GetLastError());
+    for (int off = 0; off < 16; off += (int)sizeof(LONG_PTR))
+        CHECK(GetWindowLongPtrW(h, off) == (LONG_PTR)0x5A5A5A00 + off, "extra byte %d kept: %#lx", off, (unsigned long)GetWindowLongPtrW(h, off));
+    CHECK(RealGetWindowClassA(h, buf, sizeof buf) && !strcmp(buf, "W1094Extra16"), "no dialog: %s", buf);
+    DestroyWindow(h); UnregisterClassW(wc.lpszClassName, wc.hInstance);
 }
 
 /* ------------------------------------------------------------------ 12. GetKeyState in a WH_KEYBOARD hook */

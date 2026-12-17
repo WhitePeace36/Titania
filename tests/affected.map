@@ -3194,7 +3194,7 @@ src/gdi_region.cpp        ^wave_1094_reactos_gdi_u32\b
 src/gdi_text.cpp          ^wave_1094_reactos_gdi_u32\b
 src/scrollbar.cpp         ^wave_1094_reactos_gdi_u32\b
 src/user32.cpp            ^wave_1094_reactos_gdi_u32\b
-src/user32_window.cpp     ^wave_1094_reactos_gdi_u32\b
 src/user32_msg.cpp        ^(wave_1094_reactos_gdi_u32|user32_hooks)\b
 src/dialog.cpp            ^wave_1094_reactos_gdi_u32\b
 src/atom.cpp              ^wave_1094_reactos_gdi_u32\b
+src/win32u_ext.cpp        ^wave_1094_reactos_gdi_u32\b

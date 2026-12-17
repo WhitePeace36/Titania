@@ -808,9 +808,12 @@ static LRESULT def_dlg_proc(HWND h, UINT m, WPARAM wp, LPARAM lp, bool ansi)
 {
     if (!is_window(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
     tt_window *tw = tt_window_get(h);
-    /* any message makes a window with the dialog's extra bytes a dialog (RealGetWindowClass: #32770, Win11) */
-    if (tw && tw->wnd_extra >= DLGWINDOWEXTRA) tt_set_real_class(h, "#32770");
-    if (tw && !tw->is_dialog) { tw->is_dialog = true; tw->dlgproc_unicode = !ansi; }
+    /* ValidateDialogPwnd: a window without the dialog's extra bytes is no dialog (its own bytes are not
+     * DWLP_MSGRESULT/DWLP_DLGPROC); WM_NCCREATE then fails and no window is made. Any message makes one with them
+     * a #32770 (RealGetWindowClass, Win11) */
+    if (!tw || tw->wnd_extra < DLGWINDOWEXTRA) { tt_set_last_error(1420 /* ERROR_WINDOW_NOT_DIALOG */); return 0; }
+    tt_set_real_class(h, "#32770");
+    if (!tw->is_dialog) { tw->is_dialog = true; tw->dlgproc_unicode = !ansi; }
     dlg_ref dr = info(h);
     extern void *tt_dlgproc_raw(HWND h);
     DLGPROC p = (DLGPROC)tt_dlgproc_raw(h);
