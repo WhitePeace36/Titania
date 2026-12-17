@@ -138,6 +138,7 @@ struct module_info {
     bool loaded_syms = false;
     bool loaded_pdb_syms = false;
     bool has_tpi = false;
+    bool pdb_x86 = false;              /* the PDB is i386 (DBI machine 0x14C): its publics carry C decoration */
     std::string pdb_path;
     std::vector<sym> syms;             /* sorted by address */
     std::unordered_map<ULONG, pdb_type> types;
@@ -252,6 +253,7 @@ void load_pdb(sym_process *p, module_info &mi);
 void load_symbols(sym_process *p, module_info &mi)
 {
     if (mi.loaded_syms) return;
+    if (mi.slm_flags & 4 /* SLMFLAG_NO_SYMBOLS */) { mi.loaded_syms = true; return; }
     if (!(mi.slm_flags & 1 /* SLMFLAG_VIRTUAL */)) load_pdb(p, mi);
     if (mi.loaded_syms) return;
     mi.loaded_syms = true;
@@ -278,6 +280,29 @@ void load_symbols(sym_process *p, module_info &mi)
         }
     }
     std::sort(mi.syms.begin(), mi.syms.end(), [](const sym &a, const sym &b) { return a.addr < b.addr; });
+}
+/* the name a symbol is reported under: PDB publics are kept decorated and SYMOPT_UNDNAME applies when read, so
+ * SymSetOptions also changes loaded modules (Windows). An MSVC C++ name becomes its name only; on i386 the C
+ * decoration (_x, _x@N, @x@N) goes too. Exports and added symbols keep their name. */
+std::string sym_display_name(const sym &s, const module_info &m, DWORD options)
+{
+    if (!(options & 0x00000002u /* SYMOPT_UNDNAME */) || s.tag != 10 || (s.flags & 0x1200u /* EXPORT|VIRTUAL */) || s.name.size() < 2)
+        return s.name;
+    if (s.name[0] == '?') {
+        typedef char *(CDECL *und_t)(char *, const char *, int, void *, void *, unsigned short);
+        static const und_t und = (und_t)tt_builtin_lookup("msvcrt", "__unDName");
+        char buf[2048];
+        buf[sizeof buf - 1] = 0;
+        DWORD gle = tt_get_last_error();   /* a successful lookup leaves the last error alone */
+        bool ok = und && und(buf, s.name.c_str(), (int)sizeof buf - 1, nullptr, nullptr, 0x1000 /* UNDNAME_NAME_ONLY */);
+        tt_set_last_error(gle);
+        return ok ? std::string(buf, strnlen(buf, sizeof buf)) : s.name;
+    }
+    if (!m.pdb_x86 || (s.name[0] != '_' && s.name[0] != '@')) return s.name;
+    std::string n = s.name.substr(1);
+    size_t at = n.rfind('@');
+    if (at != std::string::npos && at && at + 1 < n.size() && n.find_first_not_of("0123456789", at + 1) == std::string::npos) n.resize(at);
+    return n;
 }
 module_info *module_at(sym_process *p, DWORD64 addr)
 {
@@ -329,7 +354,7 @@ bool lookup(sym_process *p, DWORD64 addr, std::string *name, DWORD64 *start, DWO
     auto it = std::upper_bound(m->syms.begin(), m->syms.end(), addr, [](DWORD64 a, const sym &s) { return a < s.addr; });
     if (it == m->syms.begin()) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return false; }
     --it;
-    *name = it->name; *start = it->addr; *modbase = m->base;
+    *name = sym_display_name(*it, *m, p->options); *start = it->addr; *modbase = m->base;
     if (sym_idx) *sym_idx = (ULONG)(it - m->syms.begin()) + 1;
     if (hit) *hit = &*it;
     return true;
@@ -652,7 +677,7 @@ template <class C> struct IMAGEHLP_MODULE_T {
 static_assert(sizeof(IMAGEHLP_MODULE_T<char>) == 572, "IMAGEHLP_MODULE");
 static_assert(sizeof(IMAGEHLP_MODULE_T<WCHAR>) == 1116, "IMAGEHLP_MODULEW");
 void put(char *d, const std::string &s, size_t n) { snprintf(d, n, "%s", s.c_str()); }
-void put(WCHAR *d, const std::string &s, size_t n) { tt_utf8_to_utf16(s.c_str(), -1, d, (int)n); }
+void put(WCHAR *d, const std::string &s, size_t n) { if (tt_utf8_to_utf16(s.c_str(), -1, d, (int)n) < 0 && n) d[n - 1] = 0; }   /* truncated: still terminated */
 template <class C> BOOL module_info_t(HANDLE process, DWORD64 addr, IMAGEHLP_MODULE64_T<C> *mi)
 {
     if (!mi) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
@@ -795,7 +820,7 @@ template <class C> static BOOL sym_from_index(HANDLE process, ULONG64 base, DWOR
     load_symbols(p, *m);
     if (!index || index > m->syms.size()) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
     const sym &s = m->syms[index - 1];
-    return fill_symbol(si, s.name, s.addr, m->base, index, s.size, s.flags, s.tag) ? TRUE : FALSE;
+    return fill_symbol(si, sym_display_name(s, *m, p->options), s.addr, m->base, index, s.size, s.flags, s.tag) ? TRUE : FALSE;
 }
 static WINAPI BOOL tt_SymFromIndex(HANDLE process, ULONG64 base, DWORD index, SYMBOL_INFO_T<char> *si) { return sym_from_index(process, base, index, si); }
 static WINAPI BOOL tt_SymFromIndexW(HANDLE process, ULONG64 base, DWORD index, SYMBOL_INFO_T<WCHAR> *si) { return sym_from_index(process, base, index, si); }
@@ -807,7 +832,7 @@ template <class C> static BOOL sym_from_inline(HANDLE process, DWORD64 addr, ULO
 static WINAPI BOOL tt_SymFromInlineContext(HANDLE process, DWORD64 addr, ULONG inline_ctx, DWORD64 *disp, SYMBOL_INFO_T<char> *si) { return sym_from_inline(process, addr, inline_ctx, disp, si); }
 static WINAPI BOOL tt_SymFromInlineContextW(HANDLE process, DWORD64 addr, ULONG inline_ctx, DWORD64 *disp, SYMBOL_INFO_T<WCHAR> *si) { return sym_from_inline(process, addr, inline_ctx, disp, si); }
 static BOOL find_by_name(HANDLE process, const char *spec, std::string *name, DWORD64 *addr, DWORD64 *modbase,
-                         ULONG *sym_idx = nullptr, DWORD *sym_size = nullptr, DWORD *sym_flags = nullptr)
+                         ULONG *sym_idx = nullptr, DWORD *sym_size = nullptr, DWORD *sym_flags = nullptr, DWORD *sym_tag = nullptr)
 {
     tt::ScopedLock l(sym_lock);
     sym_process *p = find_proc(process);
@@ -824,14 +849,17 @@ static BOOL find_by_name(HANDLE process, const char *spec, std::string *name, DW
             else resolve_module_debug_info(p, m);
         }
         load_symbols(p, m);
-        for (size_t i = 0; i < m.syms.size(); i++)
-            if (m.syms[i].name == fn) {
-                *name = m.syms[i].name; *addr = m.syms[i].addr; *modbase = m.base;
+        for (size_t i = 0; i < m.syms.size(); i++) {
+            std::string dn = sym_display_name(m.syms[i], m, p->options);
+            if (dn == fn) {
+                *name = std::move(dn); *addr = m.syms[i].addr; *modbase = m.base;
                 if (sym_idx) *sym_idx = (ULONG)(i + 1);
                 if (sym_size) *sym_size = m.syms[i].size;
                 if (sym_flags) *sym_flags = m.syms[i].flags;
+                if (sym_tag) *sym_tag = m.syms[i].tag;
                 return TRUE;
             }
+        }
     }
     if (!mod.empty() && is_self(process)) {                            /* builtin DLLs: their exports by name */
         std::string dll = mod + ".dll";
@@ -844,6 +872,7 @@ static BOOL find_by_name(HANDLE process, const char *spec, std::string *name, DW
             if (sym_idx) *sym_idx = 0;
             if (sym_size) *sym_size = 0;
             if (sym_flags) *sym_flags = 0x200;
+            if (sym_tag) *sym_tag = 10;
             return TRUE;
         }
     }
@@ -853,8 +882,8 @@ static BOOL find_by_name(HANDLE process, const char *spec, std::string *name, DW
 static WINAPI BOOL tt_SymFromName(HANDLE process, const char *spec, SYMBOL_INFO_T<char> *si)
 {
     if (!si || !spec) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    std::string n; DWORD64 a, b; ULONG idx = 0; DWORD sz = 0, fl = 0x200;
-    return find_by_name(process, spec, &n, &a, &b, &idx, &sz, &fl) && fill_symbol(si, n, a, b, idx, sz, fl);
+    std::string n; DWORD64 a, b; ULONG idx = 0; DWORD sz = 0, fl = 0x200, tag = 10;
+    return find_by_name(process, spec, &n, &a, &b, &idx, &sz, &fl, &tag) && fill_symbol(si, n, a, b, idx, sz, fl, tag);
 }
 static WINAPI BOOL tt_SymFromNameW(HANDLE process, const WCHAR *spec, SYMBOL_INFO_T<WCHAR> *si)
 {
@@ -864,8 +893,8 @@ static WINAPI BOOL tt_SymFromNameW(HANDLE process, const WCHAR *spec, SYMBOL_INF
     }
     if (!si || !spec) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     tt::U8 u(spec);
-    std::string n; DWORD64 a, b; ULONG idx = 0; DWORD sz = 0, fl = 0x200;
-    return find_by_name(process, u.c_str(), &n, &a, &b, &idx, &sz, &fl) && fill_symbol(si, n, a, b, idx, sz, fl);
+    std::string n; DWORD64 a, b; ULONG idx = 0; DWORD sz = 0, fl = 0x200, tag = 10;
+    return find_by_name(process, u.c_str(), &n, &a, &b, &idx, &sz, &fl, &tag) && fill_symbol(si, n, a, b, idx, sz, fl, tag);
 }
 namespace {
 struct IMAGEHLP_SYMBOL64_ { DWORD SizeOfStruct; DWORD64 Address; DWORD Size, Flags, MaxNameLength; char Name[1]; };
@@ -884,8 +913,8 @@ static WINAPI BOOL tt_SymGetSymFromAddr64(HANDLE process, DWORD64 addr, DWORD64 
     sym_process *p = find_proc(process);
     if (!p) return FALSE;
     if (!s) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    std::string name; DWORD64 start, base;
-    if (!lookup(p, addr, &name, &start, &base) || !fill_sym64(s, name, start)) return FALSE;
+    std::string name; DWORD64 start, base; const sym *hit = nullptr;
+    if (!lookup(p, addr, &name, &start, &base, nullptr, &hit) || !(hit ? fill_sym64(s, name, start, hit->size, hit->flags) : fill_sym64(s, name, start))) return FALSE;
     if (disp) *disp = addr - start;
     return TRUE;
 }
@@ -913,13 +942,13 @@ bool sym_step(HANDLE process, DWORD64 cur_addr, bool next, std::string *name, DW
     if (next) {
         auto it = std::upper_bound(m->syms.begin(), m->syms.end(), cur_addr, [](DWORD64 a, const sym &s) { return a < s.addr; });
         if (it == m->syms.end()) { tt_set_last_error(ERROR_NOT_FOUND_); return false; }
-        *name = it->name; *out_addr = it->addr;
+        *name = sym_display_name(*it, *m, p->options); *out_addr = it->addr;
         return true;
     } else {
         auto it = std::lower_bound(m->syms.begin(), m->syms.end(), cur_addr, [](const sym &s, DWORD64 a) { return s.addr < a; });
         if (it == m->syms.begin()) { tt_set_last_error(ERROR_NOT_FOUND_); return false; }
         --it;
-        *name = it->name; *out_addr = it->addr;
+        *name = sym_display_name(*it, *m, p->options); *out_addr = it->addr;
         return true;
     }
 }
@@ -931,8 +960,8 @@ static WINAPI BOOL tt_SymGetSymFromAddr(HANDLE process, DWORD addr, DWORD *disp,
     sym_process *p = find_proc(process);
     if (!p) return FALSE;
     if (s->SizeOfStruct < sizeof(IMAGEHLP_SYMBOL_) - 1) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    std::string name; DWORD64 start, base;
-    if (!lookup(p, addr, &name, &start, &base) || !fill_sym32(s, name, start)) return FALSE;
+    std::string name; DWORD64 start, base; const sym *hit = nullptr;
+    if (!lookup(p, addr, &name, &start, &base, nullptr, &hit) || !(hit ? fill_sym32(s, name, start, hit->size, hit->flags) : fill_sym32(s, name, start))) return FALSE;
     if (disp) *disp = (DWORD)(addr - start);
     return TRUE;
 }
@@ -1000,8 +1029,12 @@ template <class C> static BOOL enum_symbols(HANDLE process, DWORD64 base, const 
             if (base && mod.base != base) continue;
             if (!base && !wild_match(modpat.c_str(), mod.name.c_str())) continue;
             load_symbols(p, mod);
-            for (size_t i = 0; i < mod.syms.size(); i++)
-                if (wild_match(fnpat.c_str(), mod.syms[i].name.c_str())) hits.push_back({ mod.syms[i], mod.base, (ULONG)(i + 1) });
+            for (size_t i = 0; i < mod.syms.size(); i++) {
+                std::string dn = sym_display_name(mod.syms[i], mod, p->options);
+                if (!wild_match(fnpat.c_str(), dn.c_str())) continue;
+                hits.push_back({ mod.syms[i], mod.base, (ULONG)(i + 1) });
+                hits.back().s.name = std::move(dn);
+            }
         }
     }
     struct { SYMBOL_INFO_T<C> si; C extra[512]; } buf;
@@ -1484,7 +1517,8 @@ bool resolve_primitive_type(ULONG tid, pdb_type &out)
 bool read_msf_stream(const uint8_t *file, size_t file_sz, uint32_t block_size, uint32_t num_blocks,
                      uint32_t stream_size, const std::vector<uint32_t> &blocks, std::vector<uint8_t> &out, size_t max_bytes)
 {
-    if (stream_size == 0xFFFFFFFFu || stream_size == 0 || stream_size > max_bytes) return false;
+    /* a stream larger than the file would need aliased blocks: a crafted PDB amplifying its size */
+    if (stream_size == 0xFFFFFFFFu || stream_size == 0 || stream_size > max_bytes || stream_size > file_sz) return false;
     out.resize(stream_size);
     size_t written = 0;
     for (uint32_t blk : blocks) {
@@ -1833,23 +1867,7 @@ void parse_tpi_stream(const std::vector<uint8_t> &tpi, module_info &mi)
     }
 }
 
-/* an S_PUB32 name under SYMOPT_UNDNAME (Windows): an MSVC C++ name becomes its name only; on i386 the C decoration
- * (_cdecl, _stdcall@N, @fastcall@N) goes too */
-std::string pdb_public_name(const char *n, size_t len, bool undname, bool x86)
-{
-    std::string s(n, len);
-    if (!undname || s.size() < 2) return s;
-    if (s[0] == '?') {
-        char buf[2048];
-        return tt_UnDecorateSymbolName(s.c_str(), buf, sizeof buf, 0x1000 /* UNDNAME_NAME_ONLY */) ? std::string(buf) : s;
-    }
-    if (!x86 || (s[0] != '_' && s[0] != '@')) return s;
-    s.erase(0, 1);
-    size_t at = s.rfind('@');
-    if (at != std::string::npos && at && at + 1 < s.size() && s.find_first_not_of("0123456789", at + 1) == std::string::npos) s.resize(at);
-    return s;
-}
-bool parse_pdb_file(const char *unix_path, module_info &mi, bool undname)
+bool parse_pdb_file(const char *unix_path, module_info &mi)
 {
     int fd = open(unix_path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
@@ -2070,9 +2088,7 @@ bool parse_pdb_file(const char *unix_path, module_info &mi, bool undname)
                             const uint8_t *nm = r + name_at;
                             const uint8_t *nul = (const uint8_t *)memchr(nm, 0, rn - name_at);
                             if (!nul || nul == nm || !seg || seg > sec_rvas.size()) continue;
-                            std::string name = tag == 10 ? pdb_public_name((const char *)nm, (size_t)(nul - nm), undname, dbi_machine == 0x14Cu)
-                                                         : std::string((const char *)nm, (size_t)(nul - nm));
-                            psyms.push_back({ mi.base + sec_rvas[seg - 1] + soff, std::move(name), size, flags, tag });
+                            psyms.push_back({ mi.base + sec_rvas[seg - 1] + soff, std::string((const char *)nm, (size_t)(nul - nm)), size, flags, tag });
                         }
                     };
                     if (symrec_stream < nstreams) {
@@ -2106,7 +2122,8 @@ bool parse_pdb_file(const char *unix_path, module_info &mi, bool undname)
                             if (mod_stream >= nstreams || (!c13_sz && sym_sz <= 4) || mod_done[mod_stream]) continue;
                             mod_done[mod_stream] = true;
                             std::vector<uint8_t> ms;
-                            if (!read_msf_stream(file, fsz, block_size, num_blocks, ssizes[mod_stream], sblocks[mod_stream], ms, 32u * 1024u * 1024u))
+                            if (!read_msf_stream(file, fsz, block_size, num_blocks, ssizes[mod_stream], sblocks[mod_stream], ms,
+                                                 std::min<size_t>(fsz - mod_bytes, 32u * 1024u * 1024u)))
                                 continue;
                             if ((mod_bytes += ms.size()) > fsz) break;
                             scan_syms(ms.data(), 4 /* CV_SIGNATURE_C13 */, std::min<size_t>(sym_sz, ms.size()));
@@ -2219,7 +2236,7 @@ bool parse_pdb_file(const char *unix_path, module_info &mi, bool undname)
                         w++;
                     }
                     psyms.resize(w);
-                    if (!psyms.empty() && !mi.loaded_syms) { mi.syms = std::move(psyms); mi.loaded_syms = true; }
+                    if (!psyms.empty() && !mi.loaded_syms) { mi.syms = std::move(psyms); mi.loaded_syms = true; mi.pdb_x86 = dbi_machine == 0x14Cu; }
                 }
             }
         }
@@ -2324,9 +2341,16 @@ void load_pdb(sym_process *p, module_info &mi)
         DWORD cage = 0;
         uint8_t cguid[16];
         bool match = !need_match || (u && read_pdb_sig_info(u, nullptr, &cage, cguid) && !memcmp(cguid, rsds_guid, 16) && cage == rsds_age);
-        bool parsed = u && match && parse_pdb_file(u, mi, (p->options & 0x00000002u /* SYMOPT_UNDNAME */) != 0);
+        bool parsed = u && match && parse_pdb_file(u, mi);
         free(u);
-        if (parsed) { mi.pdb_path = win_cand; return; }
+        if (parsed) {
+            mi.pdb_path = win_cand;
+            /* the module is loaded now (Windows: SymPdb); a deferred one gets its image/CodeView info as in find_by_name */
+            if (mi.deferred) { mi.deferred = false; resolve_module_debug_info(p, mi); }
+            if (mi.loaded_pdb.empty()) mi.loaded_pdb = win_cand;
+            mi.sym_type = 3 /* SymPdb */;
+            return;
+        }
     }
 }
 
@@ -3960,6 +3984,7 @@ static WINAPI BOOL tt_SymEnumerateSymbols64(HANDLE process, DWORD64 base,
         if (!m) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return FALSE; }
         load_symbols(p, *m);
         hits = m->syms;
+        for (auto &s : hits) s.name = sym_display_name(s, *m, p->options);
     }
     for (const auto &s : hits) if (!cb(s.name.c_str(), s.addr, s.size, ctx)) break;
     return TRUE;
@@ -3979,6 +4004,7 @@ static WINAPI BOOL tt_SymEnumerateSymbols(HANDLE process, ULONG base,
         if (!m) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return FALSE; }
         load_symbols(p, *m);
         hits = m->syms;
+        for (auto &s : hits) s.name = sym_display_name(s, *m, p->options);
     }
     for (const auto &s : hits) if (!cb(s.name.c_str(), (ULONG)s.addr, s.size, ctx)) break;
     return TRUE;
@@ -4010,8 +4036,9 @@ static BOOL sym_search_t(HANDLE process, ULONG64 base, DWORD index, DWORD sym_ta
                     if (index && sidx != index) continue;
                     if (address && s.addr != address) continue;
                     if (sym_tag && s.tag != sym_tag) continue;
-                    if (mask && *mask && !sym_match_impl(s.name.c_str(), mask, case_sens)) continue;
-                    hits.push_back({ m.base, s.addr, sidx, 0, s.size, s.flags, s.tag, s.name });
+                    std::string dn = sym_display_name(s, m, p->options);
+                    if (mask && *mask && !sym_match_impl(dn.c_str(), mask, case_sens)) continue;
+                    hits.push_back({ m.base, s.addr, sidx, 0, s.size, s.flags, s.tag, std::move(dn) });
                 }
             }
             if (all_items || (sym_tag && sym_tag != 10 && sym_tag != 5)) {
@@ -6086,7 +6113,7 @@ static BOOL delete_symbol_impl(HANDLE process, ULONG64 base, const std::string *
         load_symbols(p, m);
         for (auto it = m.syms.begin(); it != m.syms.end();) {
             bool match_addr = (addr != 0 && it->addr == addr);
-            bool match_name = (name && !name->empty() && strcasecmp(it->name.c_str(), name->c_str()) == 0);
+            bool match_name = (name && !name->empty() && strcasecmp(sym_display_name(*it, m, p->options).c_str(), name->c_str()) == 0);
             if ((addr && name && !name->empty()) ? (match_addr && match_name) : (match_addr || match_name)) {
                 it = m.syms.erase(it);
                 removed = true;
@@ -6154,7 +6181,7 @@ template <class C>
 static BOOL enum_symbols_for_addr_t(HANDLE process, DWORD64 addr, enum_sym_cb<C> cb, void *ctx)
 {
     if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    struct hit { uint64_t modbase; uint64_t saddr; ULONG idx; ULONG size; DWORD flags; std::string name; };
+    struct hit { uint64_t modbase; uint64_t saddr; ULONG idx; ULONG size; DWORD flags; DWORD tag; std::string name; };
     std::vector<hit> hits;
     {
         tt::ScopedLock l(sym_lock);
@@ -6166,12 +6193,12 @@ static BOOL enum_symbols_for_addr_t(HANDLE process, DWORD64 addr, enum_sym_cb<C>
         for (size_t i = 0; i < m->syms.size(); i++) {
             const sym &s = m->syms[i];
             if (s.addr == addr || (s.addr <= addr && s.size > 0 && addr < s.addr + s.size))
-                hits.push_back({ m->base, s.addr, (ULONG)(i + 1), s.size, s.flags, s.name });
+                hits.push_back({ m->base, s.addr, (ULONG)(i + 1), s.size, s.flags, s.tag, sym_display_name(s, *m, p->options) });
         }
         if (hits.empty()) {
-            std::string n; DWORD64 sa = 0, mb = 0; ULONG idx = 0;
-            if (lookup(p, addr, &n, &sa, &mb, &idx))
-                hits.push_back({ mb, sa, idx, 0, 0, n });
+            std::string n; DWORD64 sa = 0, mb = 0; ULONG idx = 0; const sym *hs = nullptr;
+            if (lookup(p, addr, &n, &sa, &mb, &idx, &hs))
+                hits.push_back({ mb, sa, idx, hs ? hs->size : 0, hs ? hs->flags : 0, hs ? hs->tag : 10u, n });
         }
     }
     struct { SYMBOL_INFO_T<C> si; C extra[512]; } buf;
@@ -6185,7 +6212,7 @@ static BOOL enum_symbols_for_addr_t(HANDLE process, DWORD64 addr, enum_sym_cb<C>
         buf.si.Flags = h.flags;
         buf.si.Value = h.saddr;
         buf.si.Address = h.saddr;
-        buf.si.Tag = 5; /* SymTagFunction */
+        buf.si.Tag = h.tag;
         buf.si.NameLen = (ULONG)std::min<size_t>(h.name.size(), 511u);
         put(buf.si.Name, h.name, 512);
         if (!cb(&buf.si, h.size, ctx)) break;
@@ -6211,6 +6238,7 @@ static WINAPI BOOL tt_SymEnumerateSymbolsW64(HANDLE process, DWORD64 base,
         if (!m) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return FALSE; }
         load_symbols(p, *m);
         hits = m->syms;
+        for (auto &s : hits) s.name = sym_display_name(s, *m, p->options);
     }
     for (const auto &s : hits) {
         tt::U16 w(s.name.c_str());
@@ -6233,6 +6261,7 @@ static WINAPI BOOL tt_SymEnumerateSymbolsW(HANDLE process, ULONG base,
         if (!m) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return FALSE; }
         load_symbols(p, *m);
         hits = m->syms;
+        for (auto &s : hits) s.name = sym_display_name(s, *m, p->options);
     }
     for (const auto &s : hits) {
         tt::U16 w(s.name.c_str());
@@ -6809,7 +6838,7 @@ static BOOL sym_step_info_t(HANDLE process, SYMBOL_INFO_T<C> *si, bool next)
     ULONG in_index = si->Index, max_n = si->MaxNameLen;
     size_t idx = 0;
     DWORD64 mod_base = 0, sym_addr = 0;
-    ULONG sym_size = 0, sym_flags = 0;
+    ULONG sym_size = 0, sym_flags = 0, sym_tag = 10;
     std::string sym_name;
     {
         tt::ScopedLock l(sym_lock);
@@ -6840,7 +6869,8 @@ static BOOL sym_step_info_t(HANDLE process, SYMBOL_INFO_T<C> *si, bool next)
         sym_addr = s.addr;
         sym_size = s.size;
         sym_flags = s.flags;
-        sym_name = s.name;
+        sym_tag = s.tag;
+        sym_name = sym_display_name(s, *m, p->options);
     }
     if (max_n > 0) {
         size_t slen = 0;
@@ -6867,7 +6897,7 @@ static BOOL sym_step_info_t(HANDLE process, SYMBOL_INFO_T<C> *si, bool next)
     si->Flags = sym_flags;
     si->Value = sym_addr;
     si->Address = sym_addr;
-    si->Tag = 5;
+    si->Tag = sym_tag;
     si->NameLen = (ULONG)sym_name.size();
     if (max_n > 0) put(si->Name, sym_name, max_n);
     return TRUE;

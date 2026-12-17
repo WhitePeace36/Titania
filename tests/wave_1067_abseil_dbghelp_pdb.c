@@ -232,11 +232,33 @@ static void test_symbols(const char *exe, BOOL undname)
     CHECK(si && !strcmp(NAME, "nons") && (BYTE)NAME[5] == 0xcc, "MaxNameLen 5: %s", si ? NAME : "(fail)");
     si = from_addr(g_proc, BASE + 0x1010, &disp, 1);
     CHECK(si && !NAME[0] && (BYTE)NAME[1] == 0xcc, "MaxNameLen 1");
+    /* the wide form terminates a cut name too (bug: MaxNameLen characters were written without a terminator) */
+    struct { SYMBOL_INFOW si; WCHAR more[16]; } wb;
+    WCHAR *wname = (WCHAR *)((char *)&wb + offsetof(SYMBOL_INFOW, Name));
+    memset(&wb, 0xcc, sizeof wb);
+    wb.si.SizeOfStruct = sizeof(SYMBOL_INFOW); wb.si.MaxNameLen = 5;
+    CHECK(SymFromAddrW(g_proc, BASE + 0x1010, &disp, &wb.si) && !wcscmp(wname, L"nons") && wname[5] == 0xcccc,
+          "SymFromAddrW MaxNameLen 5: %lu", GetLastError());
+
+    /* SYMOPT_UNDNAME switched after the PDB is loaded applies at once (bug: publics were undecorated at load) */
+    DWORD opts = SymGetOptions();
+    const char *cxx_now = undname ? "?pubonly@Foo@@SAXH@Z" : "Foo::pubonly";
+    SymSetOptions(opts ^ SYMOPT_UNDNAME);
+    CHECK(!strcmp(name_at(g_proc, BASE + 0x1080), cxx_now), "toggled C++ public: %s", name_at(g_proc, BASE + 0x1080));
+#ifndef _WIN64
+    CHECK(!strcmp(name_at(g_proc, BASE + 0x10C0), undname ? "_stdpub@8" : "stdpub"), "toggled stdcall public: %s", name_at(g_proc, BASE + 0x10C0));
+#endif
+    memset(&g_buf, 0, sizeof g_buf);
+    g_buf.si.SizeOfStruct = sizeof(SYMBOL_INFO); g_buf.si.MaxNameLen = MAX_SYM_NAME;
+    CHECK(SymFromName(g_proc, cxx_now, &g_buf.si) && g_buf.si.Address == BASE + 0x1080 && g_buf.si.Tag == 10, "SymFromName toggled %s", cxx_now);
+    SymSetOptions(opts);
+    CHECK(!strcmp(name_at(g_proc, BASE + 0x1080), undname ? "Foo::pubonly" : "?pubonly@Foo@@SAXH@Z"), "restored C++ public: %s", name_at(g_proc, BASE + 0x1080));
 
     /* by name: functions and publics, a public in an unknown section is not a symbol */
     memset(&g_buf, 0, sizeof g_buf);
     g_buf.si.SizeOfStruct = sizeof(SYMBOL_INFO); g_buf.si.MaxNameLen = MAX_SYM_NAME;
-    CHECK(SymFromName(g_proc, "static_func", &g_buf.si) && g_buf.si.Address == BASE + 0x1030, "SymFromName static_func");
+    CHECK(SymFromName(g_proc, "static_func", &g_buf.si) && g_buf.si.Address == BASE + 0x1030 && g_buf.si.Tag == 5 && g_buf.si.Size == 0x08,
+          "SymFromName static_func: tag %lu size %lu", g_buf.si.Tag, g_buf.si.Size);
     CHECK(!SymFromName(g_proc, "bad_seg", &g_buf.si), "SymFromName bad_seg");
 
     /* misuse: a wrong SizeOfStruct, an address before the first symbol, outside any module */
