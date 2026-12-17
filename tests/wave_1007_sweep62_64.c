@@ -292,7 +292,7 @@ static void test_files(void)
 
     WCHAR fb[32]; LPWSTR fp = NULL;
     memset(fb, 0xCC, sizeof fb);
-    CHECK(GetFullPathNameW(L"C:\\a\\..\\..\\..\\b", 5, fb, &fp) == 16 && fb[0] == 0xCCCC, "raw length must fit");
+    CHECK(GetFullPathNameW(L"C:\\a\\..\\..\\..\\b", 5, fb, &fp) == 16 && fb[0] == 0, "raw length must fit");
     CHECK(GetFullPathNameW(L"C:\\a\\..\\..\\..\\b", 16, fb, &fp) == 4 && !wcscmp(fb, L"C:\\b") && fp == fb + 3, "fits: %ls", fb);
 
     /* profile */

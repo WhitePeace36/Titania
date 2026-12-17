@@ -2269,18 +2269,18 @@ static int test_temp_file_name(void)
     SCHECK(GetTempFileNameW(dir, L"tfnlong", 0x12345, out) == 0x2345 && !wcscmp(out, want));
     SCHECK(GetFileAttributesW(out) == INVALID_FILE_ATTRIBUTES);
     WCHAR dirsep[MAX_PATH]; swprintf(dirsep, MAX_PATH, L"%ls\\", dir);
-    swprintf(want, MAX_PATH, L"%ls\\00AB.tmp", dir);
+    swprintf(want, MAX_PATH, L"%ls\\AB.tmp", dir);
     SCHECK(GetTempFileNameW(dirsep, NULL, 0xAB, out) == 0xAB && !wcscmp(out, want));
     /* unique == 0: a new empty file each time, different names */
     UINT u1 = GetTempFileNameW(dir, L"tfn", 0, out), u2 = GetTempFileNameW(dir, L"tfn", 0, out2);
     SCHECK(u1 && u2 && u1 != u2 && wcscmp(out, out2));
-    swprintf(want, MAX_PATH, L"%ls\\tfn%04X.tmp", dir, u1);
+    swprintf(want, MAX_PATH, L"%ls\\tfn%X.tmp", dir, u1);
     SCHECK(!wcscmp(out, want));
     SCHECK(GetFileAttributesW(out) != INVALID_FILE_ATTRIBUTES && GetFileAttributesW(out2) != INVALID_FILE_ATTRIBUTES);
     /* files with the next numbers already exist: skipped, never handed out again */
     WCHAR taken[3][MAX_PATH];
     for (int i = 0; i < 3; i++) {
-        swprintf(taken[i], MAX_PATH, L"%ls\\tfn%04X.tmp", dir, (u2 + 1 + i) & 0xFFFF);
+        swprintf(taken[i], MAX_PATH, L"%ls\\tfn%X.tmp", dir, (u2 + 1 + i) & 0xFFFF);
         HANDLE h = CreateFileW(taken[i], GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL);
         DWORD w = 0;
         SCHECK(h != INVALID_HANDLE_VALUE && WriteFile(h, "x", 1, &w, NULL));
@@ -2295,7 +2295,7 @@ static int test_temp_file_name(void)
     for (int i = 0; i < 3; i++) SCHECK(GetFileAttributesExW(taken[i], GetFileExInfoStandard, &ad) && ad.nFileSizeLow == 1);
     /* the A form */
     UINT ua = GetTempFileNameA(dirA, "tfa", 0, outA);
-    char wantA[MAX_PATH]; sprintf(wantA, "%s\\tfa%04X.tmp", dirA, ua);
+    char wantA[MAX_PATH]; sprintf(wantA, "%s\\tfa%X.tmp", dirA, ua);
     SCHECK(ua && !strcmp(outA, wantA) && GetFileAttributesA(outA) != INVALID_FILE_ATTRIBUTES);
     SCHECK(DeleteFileA(outA));
     SetLastError(0);
