@@ -584,7 +584,8 @@ bool serve(int c, bool need_pidfd)
             if (!addr && hi && hi < (uint64_t)tt_max_app_address()) {
                 p = tt_virtual_alloc_placed((SIZE_T)q.size, q.type | 0x2000 /* MEM_RESERVE */, q.prot, 0x10000, (uintptr_t)hi, 0);
                 if (p == (void *)-1) p = tt_virtual_alloc(addr, (SIZE_T)q.size, q.type, q.prot, &err);   /* no pools: anywhere, checked below */
-                else if (!p) err = ERROR_NOT_ENOUGH_MEMORY;
+                else if (!p) err = errno == EINVAL ? ERROR_INVALID_PARAMETER : errno == ENOTSUP ? ERROR_NOT_SUPPORTED :
+                                   errno == EPERM ? 1314 /* ERROR_PRIVILEGE_NOT_HELD */ : ERROR_NOT_ENOUGH_MEMORY;
             } else p = tt_virtual_alloc(addr, (SIZE_T)q.size, q.type, q.prot, &err);
             if (p && hi && (uint64_t)(uintptr_t)p + q.size - 1 > hi) {   /* above what the caller can use */
                 if (!addr) tt_virtual_free(p, 0, 0x8000 /* MEM_RELEASE */);

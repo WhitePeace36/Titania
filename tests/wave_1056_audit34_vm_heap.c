@@ -2,7 +2,10 @@
  *   - VirtualAlloc2(MEM_REPLACE_PLACEHOLDER | MEM_COMMIT | MEM_WRITE_WATCH): the committed pages are watched (bug: the
  *     userfaultfd watch was registered on the placeholder's mapping, which the commit then replaced: no write was
  *     ever reported)
- *   - MEM_PHYSICAL takes MEM_RESERVE and no other values: MEM_WRITE_WATCH fails with ERROR_INVALID_PARAMETER
+ *   - MEM_PHYSICAL takes MEM_RESERVE and no other values: MEM_WRITE_WATCH fails with ERROR_INVALID_PARAMETER, also
+ *     for allocations placed by NtAllocateVirtualMemory's zero_bits or VirtualAlloc2's address requirements (bug: that
+ *     path checked no type: MEM_PHYSICAL with MEM_WRITE_WATCH or MEM_COMMIT succeeded, MEM_LARGE_PAGES without
+ *     SeLockMemoryPrivilege too)
  *   - a heap block's user value (RtlSetUserValueHeap) goes with the block when LocalFree/GlobalFree frees it and
  *     moves with it when LocalReAlloc moves it (bug: only HeapFree/HeapReAlloc did; the next block at the address
  *     inherited the value)
@@ -74,6 +77,46 @@ static void test_physical_write_watch(void)
     if (p) CHECK(VirtualFree(p, 0, MEM_RELEASE), "release");
 }
 
+typedef LONG (WINAPI *ntalloc_t)(HANDLE, void **, ULONG_PTR, SIZE_T *, ULONG, ULONG);
+typedef struct { void *lowest, *highest; SIZE_T alignment; } addr_req_t;              /* MEM_ADDRESS_REQUIREMENTS */
+typedef struct { DWORD64 type; union { DWORD64 u64; void *ptr; } v; } ext_param_t;     /* MEM_EXTENDED_PARAMETER */
+_Static_assert(sizeof(ext_param_t) == 16, "MEM_EXTENDED_PARAMETER");
+
+/* allocations placed inside limits take the same type checks as VirtualAlloc */
+static void test_physical_constrained(void)
+{
+    ntalloc_t nt_alloc = (ntalloc_t)(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtAllocateVirtualMemory");
+    va2_t va2 = (va2_t)(void *)GetProcAddress(GetModuleHandleA("kernelbase.dll"), "VirtualAlloc2");
+    CHECK(nt_alloc && va2, "NtAllocateVirtualMemory, VirtualAlloc2");
+    if (!nt_alloc || !va2) return;
+    void *b = NULL; SIZE_T sz = 0x10000;
+    LONG st = nt_alloc(GetCurrentProcess(), &b, 1, &sz, MEM_RESERVE | MEM_PHYSICAL | MEM_WRITE_WATCH, PAGE_READWRITE);
+    CHECK(st == (LONG)0xC000000D && !b, "zero_bits 1, MEM_PHYSICAL | MEM_WRITE_WATCH: 0x%lx", (unsigned long)st);
+    b = NULL; sz = 0x10000;
+    st = nt_alloc(GetCurrentProcess(), &b, 1, &sz, MEM_RESERVE | MEM_COMMIT | MEM_PHYSICAL, PAGE_READWRITE);
+    CHECK(st == (LONG)0xC000000D && !b, "zero_bits 1, MEM_PHYSICAL | MEM_COMMIT: 0x%lx", (unsigned long)st);
+    b = NULL; sz = 0x200000;
+    st = nt_alloc(GetCurrentProcess(), &b, 1, &sz, MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES, PAGE_READWRITE);
+    CHECK(st == (LONG)0xC0000061 && !b, "zero_bits 1, MEM_LARGE_PAGES without the privilege: 0x%lx", (unsigned long)st);
+    b = NULL; sz = 0x200000;
+    st = nt_alloc(GetCurrentProcess(), &b, 0, &sz, MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES, PAGE_READWRITE);
+    CHECK(st == (LONG)0xC0000061 && !b, "MEM_LARGE_PAGES without the privilege: 0x%lx", (unsigned long)st);
+    b = NULL; sz = 0x10000;
+    st = nt_alloc(GetCurrentProcess(), &b, 1, &sz, MEM_RESERVE | MEM_PHYSICAL, PAGE_READWRITE);
+    CHECK(st == 0 && b && (ULONG_PTR)b + sz - 1 <= 0x7FFFFFFF, "zero_bits 1, MEM_PHYSICAL alone: 0x%lx %p", (unsigned long)st, b);
+    if (!st && b) CHECK(VirtualFree(b, 0, MEM_RELEASE), "release");
+
+    addr_req_t req = { NULL, (void *)(ULONG_PTR)0x7FFFFFFF, 0 };
+    ext_param_t ep = { 1 /* MemExtendedParameterAddressRequirements */, { 0 } };
+    ep.v.ptr = &req;
+    SetLastError(0xdeadbeef);
+    CHECK(!va2(GetCurrentProcess(), NULL, 0x10000, MEM_RESERVE | MEM_PHYSICAL | MEM_WRITE_WATCH, PAGE_READWRITE, &ep, 1) &&
+          GetLastError() == ERROR_INVALID_PARAMETER, "VirtualAlloc2 requirements, MEM_PHYSICAL | MEM_WRITE_WATCH");
+    void *p = va2(GetCurrentProcess(), NULL, 0x10000, MEM_RESERVE | MEM_PHYSICAL, PAGE_READWRITE, &ep, 1);
+    CHECK(p && (ULONG_PTR)p + 0xFFFF <= 0x7FFFFFFF, "VirtualAlloc2 requirements, MEM_PHYSICAL alone: %p", p);
+    if (p) CHECK(VirtualFree(p, 0, MEM_RELEASE), "release");
+}
+
 typedef BOOLEAN (WINAPI *set_uv_t)(HANDLE, ULONG, void *, void *);
 typedef BOOLEAN (WINAPI *get_ui_t)(HANDLE, ULONG, void *, void **, ULONG *);
 
@@ -117,6 +160,7 @@ int main(void)
 {
     test_placeholder_write_watch();
     test_physical_write_watch();
+    test_physical_constrained();
     test_heap_user_value();
     if (g_fail) { printf("WAVE_1056 FAILED (%d)\n", g_fail); return 1; }
     printf("WAVE_1056 OK\n");
