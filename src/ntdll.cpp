@@ -2122,9 +2122,23 @@ static WINAPI NTSTATUS_ tt_NtFlushBuffersFile(HANDLE h, IOSB *io)
 /* ================================================================== system, process, thread */
 
 static NTSTATUS_ sysinfo_handles(bool ext, void *buf, ULONG len, ULONG *ret);
+static NTSTATUS_ process_handle_snapshot(void *buf, ULONG len, ULONG *ret);
 
+/* SystemLocksInformation (12), SystemPoolTagInformation (22), SystemBigPoolInformation (66): lists of kernel objects
+ * Titania has none of: a count of 0 in the structure with its one-entry array (bug: STATUS_INFO_LENGTH_MISMATCH at any
+ * size, so a caller growing its buffer to the ReturnLength looped forever) */
+static NTSTATUS_ empty_kernel_list_impl(int cls, void *buf, ULONG len, ULONG *ret)
+{
+    /* RTL_PROCESS_LOCKS, SYSTEM_POOLTAG_INFORMATION, SYSTEM_BIGPOOL_INFORMATION */
+    ULONG n = cls == 12 ? (TT_64 ? 56u : 40u) : cls == 22 ? (TT_64 ? 48u : 32u) : (TT_64 ? 32u : 16u);
+    if (ret) memcpy(ret, &n, sizeof n);
+    if (len < n || !buf) return ST_INFO_LENGTH_MISMATCH;
+    memset(buf, 0, n);
+    return ST_SUCCESS;
+}
 static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, bool probe_guest = true)
 {
+    auto empty_kernel_list = [&](int c) { return empty_kernel_list_impl(c, buf, len, ret); };
     if (probe_guest && ret) {
         NTSTATUS pst = 0;
         if (!tt_probe_write_range(ret, sizeof(ULONG), &pst)) return (NTSTATUS_)pst;
@@ -2206,14 +2220,14 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
         if (cls == 51) {
             if (len >= 128u) {
                 if (NTSTATUS_ s = probe_early(len)) return s;
-                memset(buf, 0, 128); return ST_SUCCESS;
+                memset(buf, 0, 128); set_rl(0u); return ST_SUCCESS;
             }
             return ST_INFO_LENGTH_MISMATCH;
         }
         if (cls == 13) { if (len) set_rl(4u); else set_rl(0u); return ST_NOT_IMPLEMENTED; }
         if (cls == 17) { if (len < 16u) { set_rl(16u); return ST_INFO_LENGTH_MISMATCH; } set_rl(0u); return ST_UNSUCCESSFUL; }
         if (cls == 42) {
-            if (len == 4u) return ST_NO_MEMORY;
+            if (len && len <= 4u) return ST_NO_MEMORY;   /* (Win11 26100: 1 and 4) */
             if (len >= 128u) {
                 if (NTSTATUS_ s = probe_early(len)) return s;
                 memset(buf, 0, 128); set_rl(128u); return ST_SUCCESS;
@@ -2266,6 +2280,7 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
             set_rl(128u); return ST_INFO_LENGTH_MISMATCH;
         case 5:
             if ((cls == 18 || cls == 144) && len >= 128u && buf) { memset(buf, 0, 128); set_rl(128u); return ST_SUCCESS; }
+            if (cls == 12 || cls == 22 || cls == 66) return empty_kernel_list(cls);
             if (buf && len >= 16u) memset(buf, 0, 16);
             set_rl(128u); return ST_INFO_LENGTH_MISMATCH;
         case 6: case 7:
@@ -2294,7 +2309,14 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
         case 22: set_rl(len ? 128u : 0u); return ST_INFO_LENGTH_MISMATCH;
         case 23: set_rl(0u); return (NTSTATUS_)0x80430006;
         case 24: set_rl(0u); return (NTSTATUS_)0xC00000F0;   /* STATUS_INVALID_PARAMETER_2 */
-        case 25: set_rl(24u); return ST_INFO_LENGTH_MISMATCH;
+        case 25: {   /* SystemDeviceInformation: exactly SYSTEM_DEVICE_INFORMATION (disks, floppies, CD-ROMs, tapes,
+                      * serial and parallel ports); the disks Titania reports, none of the others */
+            set_rl(24u);
+            if (len != 24u || !buf) return ST_INFO_LENGTH_MISMATCH;
+            ULONG d[6] = { (ULONG)tt_fp::physical_disks().size(), 0, 0, 0, 0, 0 };
+            memcpy(buf, d, sizeof d);
+            return ST_SUCCESS;
+        }
         case 26: if (len < 48u || !buf) { set_rl(48u); return ST_INFO_LENGTH_MISMATCH; } memset(buf, 0, 48); set_rl(48u); return ST_SUCCESS;
         case 27: if (len < 4u || !buf) { set_rl(4u); return ST_INFO_LENGTH_MISMATCH; } memset(buf, 0, 4); set_rl(4u); return ST_SUCCESS;
         case 29: set_rl(0u); return ST_INVALID_PARAMETER;
@@ -2302,13 +2324,16 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
         case 31:
             switch (cls) {
             case 17: if (len < 16u) { set_rl(16u); return ST_INFO_LENGTH_MISMATCH; } set_rl(0u); return ST_UNSUCCESSFUL;
-            case 31: if (!len) { set_rl(0u); return ST_INVALID_PARAMETER; } set_rl(128u); return ST_INFO_LENGTH_MISMATCH;
+            case 31: if (len < 4u) { set_rl(0u); return ST_INVALID_PARAMETER; } set_rl(128u); return ST_INFO_LENGTH_MISMATCH;
             case 45: if (len >= 16u && buf) { memset(buf, 0, 16); set_rl(16u); } else set_rl(0u); return ST_SUCCESS;
             case 53:
                 if (len < 16u) { set_rl(16u); return ST_INFO_LENGTH_MISMATCH; }
                 if (len == 16u) { if (!TT_64) { set_rl(0u); return ST_SUCCESS; } return (NTSTATUS_)0x80000002; }
-                set_rl(TT_64 ? 128u : 0u); return ST_INFO_LENGTH_MISMATCH;
-            case 66: if (len >= 16u && buf) { memset(buf, 0, 16); set_rl(128u); } return ST_INFO_LENGTH_MISMATCH;
+                if (TT_64) set_rl(128u);   /* (WoW64 leaves it) */
+                return ST_INFO_LENGTH_MISMATCH;
+            case 66:   /* WoW64: ReturnLength untouched while the buffer is short */
+                if (TT_64 || len >= 16u) return empty_kernel_list(cls);
+                return ST_INFO_LENGTH_MISMATCH;
             case 67: if (len < 16u) return ST_INFO_LENGTH_MISMATCH; set_rl(0u); return ST_INVALID_INFO_CLASS;
             case 68: if (len < 16u) { set_rl(16u); return ST_INFO_LENGTH_MISMATCH; } set_rl(0u); return ST_INVALID_INFO_CLASS;
             case 79: if (!TT_64) return len ? ST_INVALID_PARAMETER : ST_ACCESS_VIOLATION; set_rl(0u); return ST_INFO_LENGTH_MISMATCH;
@@ -2958,7 +2983,7 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
      * 21=ZERO8_NORL, 22=ZERO8_RL. */
 #if TT_64
     static const uint8_t qip_tbl[121] = {
-        /*   0 */  1,  1,  1,  1,  1,  0,  0,  1,  0,  0,  8,  0,  1,  0,  2,  9,
+        /*   0 */  1,  1,  1,  1,  1,  0,  0,  1,  0,  0,  8,  0,  1,  0,  1,  9,
         /*  16 */  0,  0,  1,  5,  1,  1,  1,  1,  1,  0,  1,  1,  7,  1,  1,  1,
         /*  32 */ 16,  1,  1,  0,  1,  1,  1,  1,  0,  0, 18,  1, 19,  5,  5,  1,
         /*  48 */  0,  1, 20, 20,  1,  0,  6, 21,  0,  0,  1,  6,  1,  1,  0,  0,
@@ -2969,7 +2994,7 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
     };
 #else
     static const uint8_t qip_tbl[121] = {
-        /*   0 */  1,  1,  1,  1,  1,  0,  0,  1,  0,  0,  8,  0,  1,  0,  4,  9,
+        /*   0 */  1,  1,  1,  1,  1,  0,  0,  1,  0,  0,  8,  0,  1,  0,  1,  9,
         /*  16 */  0,  0,  1,  5,  1,  0,  1,  1,  1,  0,  1,  1,  7,  1,  1,  1,
         /*  32 */ 16,  1,  1,  0,  1,  1,  1,  1,  0,  0,  9,  1, 19,  5,  5,  1,
         /*  48 */  0,  0, 20, 20,  1,  0,  6,  0,  0,  0,  1,  6,  1,  1,  0,  0,
@@ -2999,7 +3024,8 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
             if (len != 4u) expect = 4u; break;
         case 20: if (len != 4u && len != 8u) expect = 4u; break;
         case 21: if (len != (ULONG)sizeof(ULONG_PTR)) expect = (ULONG)sizeof(ULONG_PTR); break;
-        case 18: if (len != 2u && len != 1u) expect = 2u; break;
+        case 18: if (len != 2u) expect = 2u; break;   /* (ReturnLength untouched) */
+        case 14: if (len != 9u * (ULONG)sizeof(SIZE_T)) expect = 9u * (ULONG)sizeof(SIZE_T); break;
         case 31:
             if (!TT_64 && h != (HANDLE)(LONG_PTR)-1) {
                 tt::Ref r;
@@ -3101,11 +3127,9 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
             }
             if (cls == 51) {
                 if (!TT_64 && !self_process(h)) return (NTSTATUS_)0xC0000231;
-                if (!TT_64) { set_rl(128u); return ST_INFO_LENGTH_MISMATCH; }
                 if (!self_process(h)) { set_rl(8u); return ST_SUCCESS; }
-                set_rl(128u);
                 if (NTSTATUS_ s = probe_out(len)) return s;
-                memset(buf, 0, 8); return ST_INFO_LENGTH_MISMATCH;
+                return process_handle_snapshot(buf, len, ret);
             }
             if (cls == 85) {
                 if (!self_process(h)) return ST_NOT_SUPPORTED;
@@ -3123,7 +3147,7 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
             else if (!TT_64) {
                 /* WoW64 writes back its thunked ReturnLength on length mismatch */
                 ULONG w = 0;
-                if (cls == 7 || cls == 30) { w = 0xFFFFFFFCu; memcpy(ret, &w, sizeof w); }
+                if (cls == 7 || cls == 30 || cls == 14) { w = 0xFFFFFFFCu; memcpy(ret, &w, sizeof w); }
                 else if (cls == 37) { w = 0xFFFFFFF0u; memcpy(ret, &w, sizeof w); }
                 else if (cls == 4 || cls == 23 || cls == 38) { w = 0u; memcpy(ret, &w, sizeof w); }
             }
@@ -3386,6 +3410,15 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         *(ULONG *)b = (self_process(h) ? k32<UINT (WINAPI *)(void)>("kernel32", "GetErrorMode")() : 0) ^ 1u;
         return ST_SUCCESS;
     }
+    case 14: {   /* ProcessPooledUsageAndLimits: POOLED_USAGE_AND_LIMITS; no pool charged (Titania has no kernel pool), the
+                  * commit of the VM counters, no quota limits (Windows' default quota block) */
+        SIZE_T v[11] = {};   /* VM_COUNTERS: PagefileUsage [9], PeakPagefileUsage [10] */
+        if (NTSTATUS_ st = nt_query_info_process(h, 3, v, sizeof v, nullptr, false)) return st;
+        const SIZE_T o[9] = { 0, 0, (SIZE_T)-1, 0, 0, (SIZE_T)-1, v[10], v[9], (SIZE_T)-1 };
+        memcpy(b, o, sizeof o);
+        if (ret) memcpy(ret, &len, sizeof len);
+        return ST_SUCCESS;
+    }
     case 34: { if (!exact(4)) return ST_INFO_LENGTH_MISMATCH; *(ULONG *)b = 0x1 | 0x8; return ST_SUCCESS; }   /* ProcessExecuteFlags: DEP on, permanent */
     case 39: case 77: case 97: {   /* ProcessPagePriority, ProcessPowerThrottlingState, ProcessLeapSecondInformation: this
                                     * process's or another's (tt_process_info_serve); one that does not answer: the defaults */
@@ -3431,8 +3464,12 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         }
         std::vector<HANDLE> hs(65536);
         int n = tt_handle_enum(hs.data(), (int)hs.size(), false);
-        if (!need((ULONG)n * 4)) return ST_INFO_LENGTH_MISMATCH;
-        for (int i = 0; i < n; i++) ((ULONG *)b)[i] = (ULONG)(uintptr_t)hs[i];
+        if (!b) return ST_ACCESS_VIOLATION;
+        /* as many as fit, ReturnLength what was written (Windows 11 26100: success with a 4-byte buffer; Chromium's
+         * sandbox sizes its buffer from the handle count for that reason) */
+        ULONG cnt = n > 0 ? std::min((ULONG)n, len / 4) : 0;
+        for (ULONG i = 0; i < cnt; i++) { ULONG v = (ULONG)(uintptr_t)hs[i]; memcpy(b + 4 * i, &v, 4); }
+        if (ret) { ULONG w = cnt * 4; memcpy(ret, &w, sizeof w); }
         return ST_SUCCESS;
     }
     case 36: {   /* ProcessCookie: Win11 10.0.26100 allows self and remote handles with PROCESS_QUERY_INFORMATION */
@@ -3548,6 +3585,7 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
     case 61: { if (!need(1)) return ST_INFO_LENGTH_MISMATCH; b[0] = 0; return ST_SUCCESS; }   /* ProcessProtectionInformation: PS_PROTECTION, no process is protected */
     case 75: { if (!exact(4)) return ST_INFO_LENGTH_MISMATCH; ULONG v = 0; memcpy(b, &v, 4); return ST_SUCCESS; }   /* ProcessSubsystemInformation: SubsystemInformationTypeWin32 */
     case 47: {   /* ProcessGroupInformation: the processor groups (USHORT) the process has threads in: group 0 */
+        if (len & 1) return ST_INVALID_PARAMETER;   /* not a USHORT array (Win11 26100: ReturnLength untouched) */
         if (!need(2)) return ST_BUFFER_TOO_SMALL;
         b[0] = b[1] = 0;
         return ST_SUCCESS;
@@ -4842,6 +4880,45 @@ static ULONG handle_granted_access(HANDLE h, const tt_object *o)
     }
     return granted;
 }
+/* this process's handles: value, object, granted access, ObjectTypes index, attributes */
+struct hrec { HANDLE h; void *obj; ULONG access; USHORT type_idx; BYTE attrs; };
+static std::vector<hrec> live_handles()
+{
+    std::vector<hrec> live;
+    int nh = tt_handle_enum(NULL, 0, false);
+    if (nh > 0) {
+        std::vector<HANDLE> hs((size_t)nh + 16);
+        int got = tt_handle_enum(hs.data(), (int)hs.size(), false);
+        live.reserve((size_t)got);
+        for (int i = 0; i < got; i++) {
+            tt::Ref r = tt::handle(hs[i], 0);
+            if (!r) continue;
+            int idx = find_obj_type_index(object_type_name(r.get()));
+            live.push_back({ hs[i], r.get(), handle_granted_access(hs[i], r.get()),
+                             (USHORT)(idx >= 0 ? idx + 2 : 0), tt_handle_flags(hs[i]) });
+        }
+    }
+    return live;
+}
+/* ProcessHandleInformation (51), this process: PROCESS_HANDLE_SNAPSHOT_INFORMATION (buf probed by the caller) */
+static NTSTATUS_ process_handle_snapshot(void *buf, ULONG len, ULONG *ret)
+{
+    struct PHTE { HANDLE HandleValue; ULONG_PTR HandleCount, PointerCount; ULONG GrantedAccess, ObjectTypeIndex, HandleAttributes, Reserved; };
+    struct PHSI { ULONG_PTR NumberOfHandles, Reserved; PHTE Handles[1]; };
+    static_assert(sizeof(PHTE) == (TT_64 ? 40 : 28) && offsetof(PHSI, Handles) == (TT_64 ? 16 : 8), "PROCESS_HANDLE_SNAPSHOT_INFORMATION");
+    std::vector<hrec> live = live_handles();
+    ULONG total = (ULONG)offsetof(PHSI, Handles) + (ULONG)sizeof(PHTE) * (ULONG)live.size();
+    if (ret) memcpy(ret, &total, sizeof total);
+    if (!buf || len < total) return ST_INFO_LENGTH_MISMATCH;
+    uint8_t *b = (uint8_t *)buf;
+    ULONG_PTR hdr[2] = { (ULONG_PTR)live.size(), 0 };
+    memcpy(b, hdr, sizeof hdr);
+    for (size_t i = 0; i < live.size(); i++) {
+        PHTE e = { live[i].h, 1, 1, live[i].access, live[i].type_idx, live[i].attrs, 0 };   /* (counts: this handle's) */
+        memcpy(b + offsetof(PHSI, Handles) + i * sizeof e, &e, sizeof e);
+    }
+    return ST_SUCCESS;
+}
 /* SystemHandleInformation (16) and SystemExtendedHandleInformation (64): real live handles in this process. */
 static NTSTATUS_ sysinfo_handles(bool ext, void *buf, ULONG len, ULONG *ret)
 {
@@ -4883,21 +4960,7 @@ static NTSTATUS_ sysinfo_handles(bool ext, void *buf, ULONG len, ULONG *ret)
     if (ret && !tt_probe_write_range(ret, sizeof *ret, &pst)) return (NTSTATUS_)pst;
     if (len && !tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst;
 
-    struct hrec { HANDLE h; void *obj; ULONG access; USHORT type_idx; BYTE attrs; };
-    std::vector<hrec> live;
-    int nh = tt_handle_enum(NULL, 0, false);
-    if (nh > 0) {
-        std::vector<HANDLE> hs((size_t)nh + 16);
-        int got = tt_handle_enum(hs.data(), (int)hs.size(), false);
-        live.reserve((size_t)got);
-        for (int i = 0; i < got; i++) {
-            tt::Ref r = tt::handle(hs[i], 0);
-            if (!r) continue;
-            int idx = find_obj_type_index(object_type_name(r.get()));
-            live.push_back({ hs[i], r.get(), handle_granted_access(hs[i], r.get()),
-                             (USHORT)(idx >= 0 ? idx + 2 : 0), tt_handle_flags(hs[i]) });
-        }
-    }
+    std::vector<hrec> live = live_handles();
     ULONG hdr = ext ? (ULONG)offsetof(SYS_HANDLE_INFO_EX_, Handles) : (ULONG)offsetof(SYS_HANDLE_INFO_, Handles);
     ULONG esz = ext ? (ULONG)sizeof(SYS_HANDLE_ENTRY_EX_) : (ULONG)sizeof(SYS_HANDLE_ENTRY_);
     ULONG total = hdr + esz * (ULONG)live.size();
@@ -5089,18 +5152,22 @@ static NTSTATUS_ nt_query_object(HANDLE h, int cls, void *buf, ULONG len, ULONG 
                 else s += w[i] == 2 ? u'\\' : w[i];   /* (2: DIR_SEP, ntdll_obj.cpp) */
         }
         ULONG head = cls == 2 ? (ULONG)sizeof(OBJECT_TYPE_INFO_) : (ULONG)sizeof(UNICODE_STRING);
-        ULONG raw_total = head + (ULONG)(s.size() + 1) * 2;
+        /* an unnamed object: the UNICODE_STRING alone, no terminator (Win11 26100: 16 / 8 bytes) */
+        ULONG text = cls == 1 && s.empty() ? 0u : (ULONG)(s.size() + 1) * 2;
+        ULONG raw_total = head + text;
         ULONG total = (cls == 2 && TT_64) ? ((raw_total + 7u) & ~7u) : raw_total;
-        ULONG fail_rl = (cls == 2 && !TT_64) ? (((104u + (ULONG)(s.size() + 1) * 2 + 7u) & ~7u) - 8u) : total;
-        if (len < raw_total || !b) {
+        /* type information needs the 64-bit size rounded to 8 (WoW64: less the 8 bytes the structure shrinks by), though
+         * a 32-bit caller is told the unrounded size on success (Win11 26100 state oracle, wave 930) */
+        ULONG fail_rl = (cls == 2 && !TT_64) ? (((104u + text + 7u) & ~7u) - 8u) : total;
+        if (len < fail_rl || !b) {
             if (ret) memcpy(ret, &fail_rl, sizeof fail_rl);
-            if (!TT_64 && cls == 1 && b && len >= sizeof(UNICODE_STRING)) return ST_BUFFER_OVERFLOW;
+            if (!TT_64 && cls == 1 && b && len >= sizeof(UNICODE_STRING) && o && o->type == TT_OBJ_FILE) return ST_BUFFER_OVERFLOW;
             return ST_INFO_LENGTH_MISMATCH;
         }
         if (ret) memcpy(ret, &total, sizeof total);
         if (!TT_64 && (cls == 1 || cls == 2) && !tt_probe_write_range(b, len, &pst)) return (NTSTATUS_)pst;
         memset(b, 0, head);
-        WCHAR *p = (WCHAR *)(b + head); memcpy(p, s.c_str(), (s.size() + 1) * 2);
+        WCHAR *p = (WCHAR *)(b + head); memcpy(p, s.c_str(), text);
         if (cls == 2) {
             OBJECT_TYPE_INFO_ oti = {};
             oti.TypeName.Length = (USHORT)(s.size() * 2);
@@ -5122,7 +5189,7 @@ static NTSTATUS_ nt_query_object(HANDLE h, int cls, void *buf, ULONG len, ULONG 
         } else {
             UNICODE_STRING u = {};
             u.Length = (USHORT)(s.size() * 2);
-            u.MaximumLength = (USHORT)(s.size() * 2 + 2);
+            u.MaximumLength = (USHORT)text;
             u.Buffer = s.empty() ? NULL : p;
             memcpy(b, &u, sizeof u);
         }
@@ -5530,7 +5597,7 @@ static NTSTATUS_ nt_query_virtual_memory(HANDLE p, const void *base, int cls, vo
     case 0: case 8: min_len = sizeof(MBI_); break;
     case 1:         min_len = sizeof(ULONG_PTR); break;
     case 2:         min_len = 0; break;
-    case 3: case 7: min_len = offsetof(MRI, PartitionId); break;
+    case 3: case 7: min_len = TT_64 ? offsetof(MRI, CommitSize) : sizeof(MRI); break;   /* (WoW64: the whole structure) */
     case 4:         min_len = 2 * sizeof(void *); break;
     case 5:         if (!TT_64) valid_cls = false; else min_len = sizeof(SIZE_T); break;
     case 6:         min_len = sizeof(MII); break;
@@ -5578,7 +5645,7 @@ static NTSTATUS_ nt_query_virtual_memory(HANDLE p, const void *base, int cls, vo
     if (TT_64 && cls == 14) return ST_INVALID_PARAMETER;
 
     auto put_mri = [&](const MRI &o) -> NTSTATUS_ {
-        SIZE_T n = len >= sizeof(MRI) ? sizeof(MRI) : len - (len - offsetof(MRI, PartitionId)) % sizeof(ULONG_PTR);
+        SIZE_T n = len >= sizeof(MRI) ? sizeof(MRI) : len - len % sizeof(ULONG_PTR);   /* the whole fields that fit */
         if (!TT_64) if (NTSTATUS_ pst = probe_out()) return pst;
         memcpy(buf, &o, n);
         if (ret) memcpy(ret, &n, sizeof n);

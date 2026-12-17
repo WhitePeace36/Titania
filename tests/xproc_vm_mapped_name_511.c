@@ -10,7 +10,7 @@
 
 typedef LONG NTSTATUS;
 typedef struct { USHORT Length, MaximumLength; WCHAR *Buffer; } USTR;
-typedef struct { void *AllocationBase; ULONG AllocationProtect, RegionType; SIZE_T RegionSize, CommitSize; } MRI;
+typedef struct { void *AllocationBase; ULONG AllocationProtect, RegionType; SIZE_T RegionSize, CommitSize; ULONG_PTR PartitionId, NodePreference; } MRI;
 typedef struct { void *VirtualAddress; SIZE_T NumberOfBytes; } MEM_RANGE;
 typedef struct { void *VirtualAddress; ULONG_PTR VirtualAttributes; } WS_EX;
 typedef struct {
@@ -286,7 +286,7 @@ int main(int argc, char **argv)
         /* 6. Remote cls=3 (MemoryRegionInformation) */
         MRI mri;
         memset(&mri, 0xCC, sizeof mri);
-        st = pQVM(hChild, (BYTE *)c_priv + 0x5000, 3, &mri, sizeof mri - 1, &ret);
+        st = pQVM(hChild, (BYTE *)c_priv + 0x5000, 3, &mri, sizeof(void *) == 8 ? 0x17 : sizeof mri - 1, &ret);   /* (x64: from RegionSize on) */
         CHECK(st == ST_INFO_LENGTH_MISMATCH, "remote cls=3 short buf -> STATUS_INFO_LENGTH_MISMATCH (got 0x%lx)", (unsigned long)st);
 
         ret = 0;

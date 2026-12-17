@@ -380,6 +380,7 @@ const std_svc builtins[] = {
     { "Null", "Null", 0x01, 1, true, "System32\\drivers\\null.sys" },
     { "Tcpip", "TCP/IP Protocol Driver", 0x01, 0, true, "System32\\drivers\\tcpip.sys" },
     { "volmgr", "Volume Manager Driver", 0x01, 0, true, "System32\\drivers\\volmgr.sys" },
+    { "MountMgr", "Mount Point Manager", 0x01, 0, true, "System32\\drivers\\mountmgr.sys" },
     { "Serial", "Serial port driver", 0x01, 3, false, "System32\\drivers\\serial.sys" },
     { "cdfs", "CD/DVD File System Reader", 0x02, 3, false, "System32\\drivers\\cdfs.sys" },
 };

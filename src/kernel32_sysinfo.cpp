@@ -75,12 +75,19 @@ __attribute__((noinline)) static uint64_t compute_processor_features(void)
     if ((c >> 13) & 1) m |= 1ull << 14;                    /* CMPXCHG16B */
     if (osxsave) m |= 1ull << 17;                          /* XSAVE enabled */
     m |= 1ull << 23;                                       /* FASTFAIL */
+    if ((c >> 30) & 1) m |= 1ull << 28;                    /* RDRAND */
+    if (__get_cpuid_max(0x80000000u, NULL) >= 0x80000001u) {
+        unsigned ea, eb, ec, ed; __cpuid(0x80000001u, ea, eb, ec, ed);
+        if ((ed >> 27) & 1) m |= 1ull << 32;               /* RDTSCP */
+    }
+    if ((c7 >> 22) & 1) m |= 1ull << 33;                   /* RDPID */
     if ((c >> 9) & 1) m |= 1ull << 36;                     /* SSSE3 */
     if ((c >> 19) & 1) m |= 1ull << 37;                    /* SSE4_1 */
     if ((c >> 20) & 1) m |= 1ull << 38;                    /* SSE4_2 */
     if (ymm && ((c >> 28) & 1)) m |= 1ull << 39;           /* AVX */
     if (ymm && ((b7 >> 5) & 1)) m |= 1ull << 40;           /* AVX2 */
     if (zmm && ((b7 >> 16) & 1)) m |= 1ull << 41;          /* AVX512F */
+    if ((b7 >> 9) & 1) m |= 1ull << 42;                    /* ERMS */
     __atomic_store_n(&proc_feature_mask, m, __ATOMIC_RELEASE);
     return m;
 }

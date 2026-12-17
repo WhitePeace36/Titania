@@ -2333,3 +2333,14 @@ src/quartz.cpp            ^(amstream|dshow|dshow_conf_600)\b
 src/dshow_source.cpp      ^amstream\b
 src/dshow_base.cpp        ^amstream\b
 src/ddraw.cpp             ^amstream\b
+tests/wave_1005_state_oracle.c ^wave_1005_state_oracle\b
+gen/skeleton.txt          ^(registry|skeleton|regenv|wave_1005_state_oracle)\b
+gen/gen_skeleton.py       ^(registry|skeleton|wave_1005_state_oracle)\b
+src/registry.cpp          ^(registry|skeleton|regenv|wave_1005_state_oracle)\b
+src/services.cpp          ^(services|skeleton|wave_1005_state_oracle)\b
+src/ntdll_obj.cpp         ^(ntdll|wave_1005_state_oracle)\b
+src/ntdll_sysinfo.cpp     ^(ntdll|wave_1005_state_oracle)\b
+src/ntdll.cpp             ^(ntdll|process|vm|xproc_vm_mapped_name_511|wave_930|wave_1005_state_oracle)\b
+src/kernel32_sysinfo.cpp  ^(kernelext|wave_1005_state_oracle)\b
+src/process.cpp           ^(process|threads|wave_1005_state_oracle)\b
+src/wmi.cpp               ^(wmi|fingerprint|wave_1005_state_oracle)\b

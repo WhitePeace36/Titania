@@ -119,14 +119,15 @@ NTSTATUS processor_info(void *buf, ULONG len, ULONG *ret, USHORT arch)
     return ST_SUCCESS;
 }
 
-/* SYSTEM_PERFORMANCE_INFORMATION: 312 bytes (Win7) .. 376 bytes (0x178, Win10/11); report 0x178 on short buffer */
+/* SYSTEM_PERFORMANCE_INFORMATION: 312 bytes (Win7) .. 376 bytes (0x178, Win10/11); report 0x178 on short buffer, what
+ * was written (up to 0x178) on success (Win11 26100: not 312 for a 328-byte buffer) */
 NTSTATUS performance_info(void *buf, ULONG len, ULONG *ret)
 {
     if (len < 312) {
         if (ret) { ULONG need = 0x178; memcpy(ret, &need, sizeof need); }
         return ST_INFO_LENGTH_MISMATCH;
     }
-    ULONG size = len >= 0x178 ? 0x178 : len >= 344 ? 344 : 312;
+    ULONG size = len >= 0x178 ? 0x178 : len;
     if (ret) memcpy(ret, &size, sizeof size);
     uint8_t *b = (uint8_t *)buf;
     memset(b, 0, size);
@@ -209,6 +210,7 @@ static const kmod_desc k_sys_modules[] = {
     { "\\SystemRoot\\System32\\drivers\\ACPI.sys",         0x000cc000u },
     { "\\SystemRoot\\System32\\drivers\\pci.sys",          0x00075000u },
     { "\\SystemRoot\\System32\\drivers\\volmgr.sys",       0x00018000u },
+    { "\\SystemRoot\\System32\\drivers\\mountmgr.sys",     0x0001d000u },
     { "\\SystemRoot\\System32\\drivers\\partmgr.sys",      0x0002d000u },
     { "\\SystemRoot\\System32\\drivers\\disk.sys",         0x00017000u },
     { "\\SystemRoot\\System32\\drivers\\ntfs.sys",         0x002d8000u },
@@ -297,11 +299,17 @@ NTSTATUS process_id_info(void *buf, ULONG len, ULONG *ret)
     struct PII { HANDLE ProcessId; UNICODE_STRING ImageName; };
     ULONG sz = sizeof(PII);
 #if !TT_64
-    /* WoW64 whNtQuerySystemInformation(88) probes buf before checking length and returns STATUS_INVALID_PARAMETER. */
+    /* WoW64 whNtQuerySystemInformation(88) reads the structure before it checks the length: no buffer is an access
+     * violation, the Idle process (0) STATUS_INVALID_CID (Win11 26100 state oracle: lengths 1, 4, 65536), any other
+     * length STATUS_INVALID_PARAMETER */
     if (!buf) return (NTSTATUS)0xC0000005u;
     if (len != sizeof(PII)) {
+        NTSTATUS pst = 0;
+        HANDLE pid0 = nullptr;
+        if (!tt_probe_read_range(buf, sizeof pid0, &pst)) return pst;
+        memcpy(&pid0, buf, sizeof pid0);
         if (ret) memcpy(ret, &sz, sizeof sz);
-        return ST_INVALID_PARAMETER;
+        return pid0 ? ST_INVALID_PARAMETER : ST_INVALID_CID;
     }
 #else
     if (len != sizeof(PII) || !buf) {
@@ -347,10 +355,12 @@ NTSTATUS process_id_info(void *buf, ULONG len, ULONG *ret)
 /* SYSTEM_BOOT_ENVIRONMENT_INFORMATION { GUID BootIdentifier; FIRMWARE_TYPE FirmwareType; ULONGLONG BootFlags; } */
 NTSTATUS boot_environment(void *buf, ULONG len, ULONG *ret)
 {
-    if (ret) *ret = 32;
-    if (len < 32) return ST_INFO_LENGTH_MISMATCH;
-    uint8_t *b = (uint8_t *)buf;
-    memset(b, 0, 32);
+    /* SYSTEM_BOOT_ENVIRONMENT_INFORMATION (32 bytes): x64 takes it up to FirmwareType (20 bytes) and writes what fits;
+     * WoW64 wants all of it (Win11 26100) */
+    const ULONG min = TT_64 ? 20 : 32, n = len < 32 ? len : 32;
+    if (ret) *ret = len < min ? 32 : n;
+    if (len < min) return ST_INFO_LENGTH_MISMATCH;
+    uint8_t b[32] = {};
     char id[64];
     if (read_line("/proc/sys/kernel/random/boot_id", id, sizeof id)) {   /* 8-4-4-4-12 hex, like a GUID */
         unsigned d1, d2, d3, x[8];
@@ -360,6 +370,7 @@ NTSTATUS boot_environment(void *buf, ULONG len, ULONG *ret)
         }
     }
     *(ULONG *)(b + 16) = access("/sys/firmware/efi", F_OK) == 0 ? 2 /* FirmwareTypeUefi */ : 1 /* FirmwareTypeBios */;
+    memcpy(buf, b, n);
     return ST_SUCCESS;
 }
 /* SYSTEM_SECUREBOOT_INFORMATION { BOOLEAN SecureBootEnabled, SecureBootCapable; } */

@@ -2272,6 +2272,7 @@ run "wave_1001_sweep53_54 (Wave 1001: Win11 26100 Sweep 53/54 parity for WinHTTP
 run "wave_1002_ntlm_cab (Wave 1002: NTLM fails honestly against non-loopback servers; cabinet names read in blocks)" "WAVE_1002 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_1002_ntlm_cab.exe
 run "wave_1002_sweep57_58 (Wave 1002: Win11 26100 parity, Sweep Packs 57/58)" "WAVE_1002 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_1002_sweep57_58.exe
 run "wave_1003_sweep55_56 (Wave 1003: Win11 26100 Sweep 55/56 parity: DDE, clipboard, printing, GDI paths, d3dcompiler, RPC, IDN, console, psapi/toolhelp)" "WAVE_1003 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_1003_sweep55_56.exe
+run "wave_1005_state_oracle (Wave 1005: Win11 26100 system-state parity: registry defaults, object namespace, KUSER PF, TEB, info-class sizes, WMI datetimes)" "WAVE_1005 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_1005_state_oracle.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

@@ -1707,6 +1707,7 @@ void seed_skeleton(Key *tk)
         if (has(k, name.c_str())) continue;
         if (e.type == REG_DWORD) { uint32_t d; memcpy(&d, e.data, 4); set_dword(k, name.c_str(), d); }
         else if (e.type == REG_BINARY) { std::string b = skeleton_binary(e); set_binary(k, name.c_str(), b.data(), b.size()); }
+        else if (e.type == REG_MULTI_SZ) set_sz(k, name.c_str(), std::string(e.data, e.len), REG_MULTI_SZ);   /* (its NULs; set_sz ends the list) */
         else set_sz(k, name.c_str(), tt_skeleton_expand(e.data), e.type);
     }
     set_sz(tk, u"Skeleton", stamp);
@@ -2038,7 +2039,12 @@ void seed_defaults()
     walk(m, u"Software\\Microsoft\\Windows NT\\CurrentVersion\\AeDebug", true);
     walk(m, u"Software\\Wow6432Node\\Microsoft\\Windows NT\\CurrentVersion\\Perflib\\009", true);
     walk(m, u"Software\\Wow6432Node\\Microsoft\\Windows NT\\CurrentVersion\\Perflib\\CurrentLanguage", true);
-    walk(cs001, u"Control\\Session Manager\\Environment", true);
+    {   /* NUMBER_OF_PROCESSORS: the host's logical processors, as Windows writes it at boot (rewritten only when it changed) */
+        Key *env = walk(cs001, u"Control\\Session Manager\\Environment", true);
+        long n = sysconf(_SC_NPROCESSORS_ONLN);
+        std::string want = std::to_string(n > 0 ? n : 1), have;
+        if (!get_sz(env, u"NUMBER_OF_PROCESSORS", &have) || have != want) set_sz(env, u"NUMBER_OF_PROCESSORS", want);
+    }
     walk(cs001, u"Hardware Profiles\\Current\\Software", true);   /* HKEY_CURRENT_CONFIG */
     /* FIPS mode off, as BCryptGetFipsAlgorithmMode reports (Vista+ location) */
     Key *fips = walk(cs001, u"Control\\Lsa\\FipsAlgorithmPolicy", true);
@@ -4022,7 +4028,12 @@ bool tt_reg_skeleton_check(void (*report)(const tt_skel_entry &e, int state, con
         if (e.len == 1 && e.data[0] == '*') { report(e, TT_SKEL_OK, ""); continue; }   /* any (a dword 42 is 2A 00 00 00, len 4) */
         std::string have;
         bool same;
-        if (e.type == REG_BINARY) {
+        if (e.type == REG_MULTI_SZ) {
+            u16 want = utf16(std::string(e.data, e.len));
+            want += u'\0';
+            same = v.type == REG_MULTI_SZ && v.data.size() == want.size() * 2 && !memcmp(v.data.data(), want.data(), v.data.size());
+            have = "multi" + std::string(v.type != REG_MULTI_SZ ? " (type " + std::to_string(v.type) + ")" : "");
+        } else if (e.type == REG_BINARY) {
             std::string want = skeleton_binary(e);
             same = v.type == REG_BINARY && v.data.size() == want.size() && !memcmp(v.data.data(), want.data(), want.size());
             char hx[4];

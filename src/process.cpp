@@ -764,6 +764,10 @@ static tt_thread *thread_alloc(void)
     *(void **)(t->teb + (TT_64 ? 0x20 : 0x10)) = (void *)(uintptr_t)0x1e00;   /* NT_TIB.Version / FiberData */
     *(void **)(t->teb + TEB_TlsExpansionSlots) = exp;
     *(void **)(t->teb + TEB_ReservedForOle) = NULL;   /* a pooled block may hold the last thread's */
+    /* StaticUnicodeString: empty, its buffer the TEB's StaticUnicodeBuffer[261] (MaximumLength 522), as Windows sets it */
+    *(uint16_t *)(t->teb + (TT_64 ? 0x1258 : 0xBF8)) = 0;
+    *(uint16_t *)(t->teb + (TT_64 ? 0x125A : 0xBFA)) = 522;
+    *(void **)(t->teb + (TT_64 ? 0x1260 : 0xBFC)) = t->teb + (TT_64 ? 0x1268 : 0xC00);
     *(tt_thread **)(t->teb + 0x1FF8) = t;
     t->exit_code = STILL_ACTIVE;
     t->refs = 1;   /* the host thread's */

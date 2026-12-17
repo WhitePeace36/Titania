@@ -13,7 +13,8 @@
 #   file  PATH [< CONTENT]          CONTENT: a block "content NAME" ... "end" below (lines get CRLF)
 #   key   HIVE\PATH
 #   value HIVE\PATH | NAME | TYPE | DATA    NAME "(default)" is the default value; TYPE sz, expand, dword;
-#                                           binary (only with DATA "*"); DATA "*": any value (only checked)
+#                                           binary (only with DATA "*"); multi (REG_MULTI_SZ: strings separated
+#                                           by "\0"); DATA "*": any value (only checked)
 # A trailing "@owner" says who creates the entry instead of the skeleton code (the check still lists it):
 #   @seed   existing Titania code (prefix_init, registry seed_defaults, builtin program stubs): must be there
 #   @216    a pending topic (system32 DLL files)
@@ -426,6 +427,12 @@ key HKLM\SOFTWARE\Microsoft\Rpc
 key HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting
 key HKLM\SOFTWARE\Policies\Microsoft
 key HKLM\SOFTWARE\RegisteredApplications
+# file types Windows registers for its own programs (src/shell_ext.cpp runs .bat/.exe itself, whatever the class says)
+value HKLM\SOFTWARE\Classes\.bat | (default) | sz | batfile
+value HKLM\SOFTWARE\Classes\.dll | (default) | sz | dllfile
+value HKLM\SOFTWARE\Classes\.dll | Content Type | sz | application/x-msdownload
+value HKLM\SOFTWARE\Classes\batfile | (default) | sz | Windows Batch File
+value HKLM\SOFTWARE\Classes\dllfile | (default) | sz | Application extension
 
 # ---------------------------------------------------------------- HKLM\SYSTEM
 value HKLM\SYSTEM\CurrentControlSet\Control\ComputerName\ComputerName | ComputerName | sz | * @seed
@@ -444,35 +451,71 @@ value HKLM\SYSTEM\CurrentControlSet\Control\Nls\Language | InstallLanguage | sz 
 value HKLM\SYSTEM\CurrentControlSet\Control\Nls\Locale | (default) | sz | * @seed
 key HKLM\SYSTEM\CurrentControlSet\Control\Print\Printers
 value HKLM\SYSTEM\CurrentControlSet\Control\ProductOptions | ProductType | sz | WinNT
+value HKLM\SYSTEM\CurrentControlSet\Control\ProductOptions | ProductSuite | multi | Terminal Server
 key HKLM\SYSTEM\CurrentControlSet\Control\SecurityProviders
+# Session Manager: its own values and subkeys as a fresh Windows 11 has them (smss reads them at boot; programs only look)
+value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager | BootExecute | multi | autocheck autochk *
+value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager | CriticalSectionTimeout | dword | 2592000
+value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager | GlobalFlag | dword | 0
+value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager | NumberOfInitialSessions | dword | 2
+value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager | ObjectDirectories | multi | \Windows\0\RPC Control
+value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager | ProtectionMode | dword | 1
+key HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\AppCompatCache
+key HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Configuration Manager
+value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\DOS Devices | AUX | sz | \DosDevices\COM1
+value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\DOS Devices | MAILSLOT | sz | \Device\MailSlot
+value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\DOS Devices | NUL | sz | \Device\Null
+value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\DOS Devices | PIPE | sz | \Device\NamedPipe
+value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\DOS Devices | PRN | sz | \DosDevices\LPT1
+key HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Executive
+key HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\I/O System
+key HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Power
+key HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Quota System
+value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\SubSystems | Debug | expand |
+value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\SubSystems | Kmode | expand | \SystemRoot\System32\win32k.sys
+value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\SubSystems | Required | multi | Debug\0Windows
+value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\SubSystems | Windows | expand | %SystemRoot%\system32\csrss.exe ObjectDirectory=\Windows SharedSection=1024,20480,768 Windows=On SubSystemType=Windows ServerDll=basesrv,1 ServerDll=winsrv:UserServerDllInitialization,3 ServerDll=sxssrv,4 ProfileControl=Off MaxRequestThreads=16
 value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment | ComSpec | expand | %SystemRoot%\system32\cmd.exe
 value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment | DriverData | sz | C:\windows\System32\Drivers\DriverData
 value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment | OS | sz | Windows_NT
-# Path: Windows' default is %SystemRoot%\system32;%SystemRoot%;...\Wbem;...\WindowsPowerShell\v1.0\;...\OpenSSH\. Titania builds a
-# process's PATH itself and appends the registry's Path (what installers add): the default would add folders without programs
-value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment | Path | expand | * @gap
+# NUMBER_OF_PROCESSORS: the host's, rewritten by src/registry.cpp seed_defaults when it changes (Windows: at boot).
+# Path: Windows' default; a process's PATH gets the folders it lacks (src/process.cpp tt_registry_environment)
+value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment | NUMBER_OF_PROCESSORS | sz | * @seed
+value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment | Path | expand | %SystemRoot%\system32;%SystemRoot%;%SystemRoot%\System32\Wbem;%SYSTEMROOT%\System32\WindowsPowerShell\v1.0\;%SYSTEMROOT%\System32\OpenSSH\
 value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment | PATHEXT | sz | .COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC
 value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment | PROCESSOR_ARCHITECTURE | sz | AMD64
 value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment | PSModulePath | expand | %ProgramFiles%\WindowsPowerShell\Modules;%SystemRoot%\system32\WindowsPowerShell\v1.0\Modules
 value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment | TEMP | expand | %SystemRoot%\TEMP
 value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment | TMP | expand | %SystemRoot%\TEMP
+value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment | USERNAME | sz | SYSTEM
 value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment | windir | expand | %SystemRoot%
-# KnownDLLs: a partial list (the common ones; Windows 10 also has clbcatq, gdiplus, IMAGEHLP, MSCTF, NORMALIZ, NSI,
-# PSAPI, SECHOST, Setupapi, wow64*, ...)
+# KnownDLLs: Windows 11's list without the wow64* and ARM entries (no kernel32: Windows 11 26100 has none either);
+# the \KnownDlls object directory (src/ntdll_obj.cpp known_dlls) has these sections
 value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs | advapi32 | sz | advapi32.dll
+value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs | clbcatq | sz | clbcatq.dll
 value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs | combase | sz | combase.dll
 value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs | COMDLG32 | sz | COMDLG32.dll
+value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs | DifxApi | sz | difxapi.dll
 value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs | DllDirectory | expand | %SystemRoot%\system32
 value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs | DllDirectory32 | expand | %SystemRoot%\syswow64
 value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs | gdi32 | sz | gdi32.dll
+value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs | gdiplus | sz | gdiplus.dll
+value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs | IMAGEHLP | sz | IMAGEHLP.dll
 value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs | IMM32 | sz | IMM32.dll
+value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs | MSCTF | sz | MSCTF.dll
 value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs | MSVCRT | sz | MSVCRT.dll
+value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs | NORMALIZ | sz | NORMALIZ.dll
+value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs | NSI | sz | NSI.dll
 value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs | ole32 | sz | ole32.dll
 value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs | OLEAUT32 | sz | OLEAUT32.dll
+value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs | PSAPI | sz | PSAPI.DLL
 value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs | rpcrt4 | sz | rpcrt4.dll
+value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs | sechost | sz | sechost.dll
+value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs | Setupapi | sz | Setupapi.dll
 value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs | SHELL32 | sz | SHELL32.dll
 value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs | SHLWAPI | sz | SHLWAPI.dll
 value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs | user32 | sz | user32.dll
+value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs | WLDAP32 | sz | WLDAP32.dll
 value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs | WS2_32 | sz | WS2_32.dll
 key HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management
 # kernel: on every Windows (anti-cheats open it); obcaseinsensitive: object names compare without case (the default)
@@ -487,9 +530,31 @@ value HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation | DynamicDayligh
 key HKLM\SYSTEM\CurrentControlSet\Control\Video
 value HKLM\SYSTEM\CurrentControlSet\Control\Windows | CSDVersion | dword | 0
 key HKLM\SYSTEM\CurrentControlSet\Hardware Profiles\Current @seed
+# kernel drivers, as the service control manager reports them (src/services.cpp builtins; src/ntdll_sysinfo.cpp k_sys_modules)
+value HKLM\SYSTEM\CurrentControlSet\Services\Afd | DisplayName | sz | Ancillary Function Driver for Winsock
+value HKLM\SYSTEM\CurrentControlSet\Services\Afd | ErrorControl | dword | 1
+value HKLM\SYSTEM\CurrentControlSet\Services\Afd | ImagePath | expand | System32\drivers\afd.sys
+value HKLM\SYSTEM\CurrentControlSet\Services\Afd | Start | dword | 1
+value HKLM\SYSTEM\CurrentControlSet\Services\Afd | Type | dword | 1
+key HKLM\SYSTEM\CurrentControlSet\Services\Afd\Parameters
+value HKLM\SYSTEM\CurrentControlSet\Services\MountMgr | DisplayName | sz | Mount Point Manager
+value HKLM\SYSTEM\CurrentControlSet\Services\MountMgr | ErrorControl | dword | 1
+value HKLM\SYSTEM\CurrentControlSet\Services\MountMgr | ImagePath | expand | System32\drivers\mountmgr.sys
+value HKLM\SYSTEM\CurrentControlSet\Services\MountMgr | Start | dword | 0
+value HKLM\SYSTEM\CurrentControlSet\Services\MountMgr | Type | dword | 1
+value HKLM\SYSTEM\CurrentControlSet\Services\Null | ErrorControl | dword | 1
+value HKLM\SYSTEM\CurrentControlSet\Services\Null | Start | dword | 1
+value HKLM\SYSTEM\CurrentControlSet\Services\Null | Type | dword | 1
+value HKLM\SYSTEM\CurrentControlSet\Services\Tcpip | DisplayName | sz | TCP/IP Protocol Driver
+value HKLM\SYSTEM\CurrentControlSet\Services\Tcpip | ErrorControl | dword | 1
+value HKLM\SYSTEM\CurrentControlSet\Services\Tcpip | ImagePath | expand | System32\drivers\tcpip.sys
+value HKLM\SYSTEM\CurrentControlSet\Services\Tcpip | Start | dword | 0
+value HKLM\SYSTEM\CurrentControlSet\Services\Tcpip | Type | dword | 1
+key HKLM\SYSTEM\CurrentControlSet\Services\Dhcp\Parameters
 key HKLM\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters @seed
 key HKLM\SYSTEM\CurrentControlSet\Services\EventLog\Application
 key HKLM\SYSTEM\CurrentControlSet\Services\EventLog\System
+key HKLM\SYSTEM\CurrentControlSet\Services\Winmgmt\Parameters
 value HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters | Hostname | sz | * @seed
 # Services: the standard services Titania's service control manager reports (src/services.cpp builtins; keep the two
 # in step): their keys as a fresh Windows has them, for programs that read Start/ImagePath instead of asking the SCM
@@ -622,7 +687,65 @@ value HKCU\Control Panel\International\Geo | Name | sz | * @seed
 key HKCU\Control Panel\Accessibility
 key HKCU\Control Panel\Cursors
 key HKCU\Control Panel\Keyboard
-key HKCU\Control Panel\Mouse
+# Control Panel: Windows 11's defaults, the values SystemParametersInfo, GetSysColor (src/gdi_misc.cpp sys_colors: keep
+# in step), GetDoubleClickTime and GetCaretBlinkTime report (src/user32_display.cpp spi_*)
+value HKCU\Control Panel\Colors | Scrollbar | sz | 200 200 200
+value HKCU\Control Panel\Colors | Background | sz | 0 0 0
+value HKCU\Control Panel\Colors | ActiveTitle | sz | 153 180 209
+value HKCU\Control Panel\Colors | InactiveTitle | sz | 191 205 219
+value HKCU\Control Panel\Colors | Menu | sz | 240 240 240
+value HKCU\Control Panel\Colors | Window | sz | 255 255 255
+value HKCU\Control Panel\Colors | WindowFrame | sz | 100 100 100
+value HKCU\Control Panel\Colors | MenuText | sz | 0 0 0
+value HKCU\Control Panel\Colors | WindowText | sz | 0 0 0
+value HKCU\Control Panel\Colors | TitleText | sz | 0 0 0
+value HKCU\Control Panel\Colors | ActiveBorder | sz | 180 180 180
+value HKCU\Control Panel\Colors | InactiveBorder | sz | 244 247 252
+value HKCU\Control Panel\Colors | AppWorkspace | sz | 171 171 171
+value HKCU\Control Panel\Colors | Hilight | sz | 0 120 215
+value HKCU\Control Panel\Colors | HilightText | sz | 255 255 255
+value HKCU\Control Panel\Colors | ButtonFace | sz | 240 240 240
+value HKCU\Control Panel\Colors | ButtonShadow | sz | 160 160 160
+value HKCU\Control Panel\Colors | GrayText | sz | 109 109 109
+value HKCU\Control Panel\Colors | ButtonText | sz | 0 0 0
+value HKCU\Control Panel\Colors | InactiveTitleText | sz | 0 0 0
+value HKCU\Control Panel\Colors | ButtonHilight | sz | 255 255 255
+value HKCU\Control Panel\Colors | ButtonDkShadow | sz | 105 105 105
+value HKCU\Control Panel\Colors | ButtonLight | sz | 227 227 227
+value HKCU\Control Panel\Colors | InfoText | sz | 0 0 0
+value HKCU\Control Panel\Colors | InfoWindow | sz | 255 255 225
+value HKCU\Control Panel\Colors | ButtonAlternateFace | sz | 181 181 181
+value HKCU\Control Panel\Colors | HotTrackingColor | sz | 0 102 204
+value HKCU\Control Panel\Colors | GradientActiveTitle | sz | 185 209 234
+value HKCU\Control Panel\Colors | GradientInactiveTitle | sz | 215 228 242
+value HKCU\Control Panel\Colors | MenuHilight | sz | 51 153 255
+value HKCU\Control Panel\Colors | MenuBar | sz | 240 240 240
+value HKCU\Control Panel\Desktop | CursorBlinkRate | sz | 530
+value HKCU\Control Panel\Desktop | DragFullWindows | sz | 1
+value HKCU\Control Panel\Desktop | DragHeight | sz | 4
+value HKCU\Control Panel\Desktop | DragWidth | sz | 4
+value HKCU\Control Panel\Desktop | FontSmoothing | sz | 2
+value HKCU\Control Panel\Desktop | FontSmoothingGamma | dword | 0
+value HKCU\Control Panel\Desktop | FontSmoothingOrientation | dword | 1
+value HKCU\Control Panel\Desktop | FontSmoothingType | dword | 2
+value HKCU\Control Panel\Desktop | MenuShowDelay | sz | 400
+value HKCU\Control Panel\Desktop | UserPreferencesMask | binary | 9e 1e 07 80 12 00 00 00
+value HKCU\Control Panel\Desktop | WheelScrollChars | sz | 3
+value HKCU\Control Panel\Desktop | WheelScrollLines | sz | 3
+key HKCU\Control Panel\Desktop\WindowMetrics
+value HKCU\Control Panel\Mouse | DoubleClickHeight | sz | 4
+value HKCU\Control Panel\Mouse | DoubleClickSpeed | sz | 500
+value HKCU\Control Panel\Mouse | DoubleClickWidth | sz | 4
+value HKCU\Control Panel\Mouse | MouseHoverHeight | sz | 4
+value HKCU\Control Panel\Mouse | MouseHoverTime | sz | 400
+value HKCU\Control Panel\Mouse | MouseHoverWidth | sz | 4
+value HKCU\Control Panel\Mouse | MouseSensitivity | sz | 10
+value HKCU\Control Panel\Mouse | MouseSpeed | sz | 1
+value HKCU\Control Panel\Mouse | MouseThreshold1 | sz | 6
+value HKCU\Control Panel\Mouse | MouseThreshold2 | sz | 10
+value HKCU\Control Panel\Mouse | MouseTrails | sz | 0
+value HKCU\Control Panel\Mouse | SnapToDefaultButton | sz | 0
+value HKCU\Control Panel\Mouse | SwapMouseButtons | sz | 0
 value HKCU\Environment | Path | expand | * @gap
 value HKCU\Environment | TEMP | expand | %USERPROFILE%\AppData\Local\Temp
 value HKCU\Environment | TMP | expand | %USERPROFILE%\AppData\Local\Temp

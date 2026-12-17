@@ -544,7 +544,7 @@ static void collect(const std::string &cls, std::vector<object> &out)
         add_s(o, "Description", dmi("bios_version"));
         add_null(o, "BuildNumber", CIM_STRING);
         add_s(o, "SerialNumber", serial_or("product_serial", "bios"));
-        add_s(o, "ReleaseDate", wmi_date(dmi("bios_date")));
+        add_s(o, "ReleaseDate", wmi_date(dmi("bios_date")), CIM_DATETIME);
         add_i(o, "SMBIOSMajorVersion", 3, CIM_UINT16); add_i(o, "SMBIOSMinorVersion", 0, CIM_UINT16);   /* as the RSMB table below */
         add_b(o, "PrimaryBIOS", true);
         add_s(o, "Status", "OK");
@@ -604,8 +604,8 @@ static void collect(const std::string &cls, std::vector<object> &out)
         /* the prefix's ProductId and install time (registry, seeded once: src/fingerprint.cpp) and the host's boot */
         std::string pid = reg_nt_sz(u"ProductId");
         add_s(o, "SerialNumber", pid.empty() ? tt_fp::product_id() : pid);
-        add_s(o, "InstallDate", cim_time(reg_nt_dword(u"InstallDate")));
-        add_s(o, "LastBootUpTime", cim_time(boot_time()));
+        add_s(o, "InstallDate", cim_time(reg_nt_dword(u"InstallDate")), CIM_DATETIME);
+        add_s(o, "LastBootUpTime", cim_time(boot_time()), CIM_DATETIME);
         add_s(o, "Locale", "0409");
         add_s(o, "CountryCode", "1");
         add_s(o, "CodeSet", "1252");
@@ -864,7 +864,7 @@ static void collect(const std::string &cls, std::vector<object> &out)
             char pnp[96]; snprintf(pnp, sizeof pnp, "PCI\\VEN_%04X&DEV_%04X&SUBSYS_00000000&REV_00\\%s", v, dv, tt_fp::gpu_instance(i).c_str());
             add_s(o, "PNPDeviceID", pnp);
             add_s(o, "DriverVersion", "31.0.101.0");
-            add_s(o, "DriverDate", "20240101000000.000000-000");
+            add_s(o, "DriverDate", "20240101000000.000000-000", CIM_DATETIME);
             add_i(o, "AdapterRAM", vram >= 0xFFFFFFFFull ? 0xFFF00000ll : (long long)vram);
             tt_monitor *m = tt_wl_monitor(0);
             int hz = (m && m->refresh_mhz > 0) ? (m->refresh_mhz + 500) / 1000 : 60;

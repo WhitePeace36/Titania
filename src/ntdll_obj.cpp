@@ -117,6 +117,27 @@ enum dir_id {
     DIR_KNOWNDLLS32 = 18,
     DIR_BNOLINKS = 19,
     DIR_DRIVER = 20,
+    DIR_OBJTYPES = 21, DIR_FILESYSTEM, DIR_CALLBACK, DIR_KERNELOBJECTS, DIR_WINDOWS, DIR_RPC_CONTROL,
+};
+/* the root's other directories Windows always has (empty here but \ObjectTypes: nothing of Titania lives in them) */
+static const struct { int id; const char16_t *name; } sys_dirs[] = {
+    { DIR_CALLBACK, u"Callback" }, { DIR_FILESYSTEM, u"FileSystem" }, { DIR_KERNELOBJECTS, u"KernelObjects" },
+    { DIR_OBJTYPES, u"ObjectTypes" }, { DIR_RPC_CONTROL, u"RPC Control" }, { DIR_WINDOWS, u"Windows" },
+};
+/* \ObjectTypes: the object types of Windows 11 26100 (a Type object each) */
+static const char16_t *const object_types[] = {
+    u"Type", u"Directory", u"SymbolicLink", u"Token", u"Job", u"Process", u"Thread", u"Partition", u"UserApcReserve",
+    u"IoCompletionReserve", u"ActivityReference", u"ProcessStateChange", u"ThreadStateChange", u"CpuPartition",
+    u"PsSiloContextPaged", u"PsSiloContextNonPaged", u"DebugObject", u"Event", u"Mutant", u"Callback", u"Semaphore",
+    u"Timer", u"IRTimer", u"Profile", u"KeyedEvent", u"WindowStation", u"Desktop", u"Composition", u"RawInputManager",
+    u"CoreMessaging", u"ActivationObject", u"TpWorkerFactory", u"Adapter", u"Controller", u"Device", u"Driver",
+    u"IoCompletion", u"WaitCompletionPacket", u"File", u"IoRing", u"TmTm", u"TmTx", u"TmRm", u"TmEn", u"Section",
+    u"Session", u"Key", u"RegistryTransaction", u"DmaAdapter", u"ALPC Port", u"EnergyTracker", u"PowerRequest",
+    u"WmiGuid", u"EtwRegistration", u"EtwSessionDemuxEntry", u"EtwConsumer", u"CoverageSampler", u"PcwObject",
+    u"FilterConnectionPort", u"FilterCommunicationPort", u"NdisCmState", u"DxgkSharedResource",
+    u"DxgkSharedKeyedMutexObject", u"DxgkSharedSyncObject", u"DxgkSharedSwapChainObject", u"DxgkDisplayManagerObject",
+    u"DxgkCurrentDxgProcessObject", u"DxgkSharedProtectedSessionObject", u"DxgkSharedBundleObject",
+    u"DxgkCompositionObject", u"VRegConfigurationContext",
 };
 
 static const char *const known_dlls[] = {
@@ -777,6 +798,7 @@ static bool dir_id_path(int id, std::u16string &out)
     case DIR_BNOLINKS:          out = u"\\Sessions\\BNOLINKS"; return true;
     case DIR_DRIVER:            out = u"\\Driver"; return true;
     default: {
+        for (const auto &d : sys_dirs) if (d.id == id) { out = u"\\"; out += d.name; return true; }
         if (id < 100) return false;
         int root = 0;
         std::u16string sub;
@@ -863,6 +885,10 @@ static std::vector<ns_entry> dir_entries(int dir)
         add_dir(u"KnownDlls32", DIR_KNOWNDLLS32);
         add_dir(u"Sessions", DIR_SESSIONS);
         add_dir(u"??", DIR_DOSDEVICES);
+        for (const auto &d : sys_dirs) add_dir(d.name, d.id);
+        break;
+    case DIR_OBJTYPES:
+        for (const char16_t *t : object_types) out.push_back({ t, u"Type", {}, -99 });
         break;
     case DIR_KNOWNDLLS:
     case DIR_KNOWNDLLS32:
@@ -893,6 +919,8 @@ static std::vector<ns_entry> dir_entries(int dir)
         add_link(u"NUL", u"\\Device\\Null");
         add_link(u"Nsi", u"\\Device\\Nsi");
         add_link(u"CON", u"\\Device\\ConDrv\\Console");
+        add_link(u"CONIN$", u"\\Device\\ConDrv\\CurrentIn");
+        add_link(u"CONOUT$", u"\\Device\\ConDrv\\CurrentOut");
         add_link(u"PIPE", u"\\Device\\NamedPipe");
         add_link(u"MAILSLOT", u"\\Device\\MailSlot");
         for (auto &dk : tt_fp::physical_disks()) {
@@ -918,7 +946,9 @@ static std::vector<ns_entry> dir_entries(int dir)
                 if (!dup) { seen.push_back(leaf); add_dev(u16_ascii(leaf)); }
             }
         }
+        add_dev(u"KsecDD");
         add_dev(u"MailSlot");
+        add_dev(u"MountPointManager");
         add_dev(u"NamedPipe");
         add_dev(u"Nsi");
         add_dev(u"Null");

@@ -3257,7 +3257,7 @@ static void test_remote_vm(void)
     for (ULONG i = 0; i < rl / 4; i++) if (tab[i] == (ULONG)(ULONG_PTR)ev) found = 1;
     CHECK(found);
     rl = 0;
-    CHECK(nqip(GetCurrentProcess(), 58, tab, 4, &rl) == (LONG)0xC0000004 && rl == c1 * 4);   /* STATUS_INFO_LENGTH_MISMATCH */
+    CHECK(nqip(GetCurrentProcess(), 58, tab, 4, &rl) == 0 && rl == 4);   /* as many as fit (Win11 26100 state oracle) */
     CloseHandle(ev);
     CHECK(GetProcessHandleCount(GetCurrentProcess(), &c1) && c1 == c0);
     SetLastError(0xdead);

@@ -14,7 +14,7 @@ import re
 import sys
 
 KINDS = {'dir': 0, 'file': 1, 'key': 2, 'value': 3}
-TYPES = {'sz': 1, 'expand': 2, 'binary': 3, 'dword': 4}
+TYPES = {'sz': 1, 'expand': 2, 'binary': 3, 'dword': 4, 'multi': 7}
 OWNERS = {'seed', '216', 'redist', 'gap'}
 PLACEHOLDERS = {'{USER}', '{SID}'}
 BAD_CHARS = set('<>:"|?[]/')
@@ -189,6 +189,8 @@ def main():
             blob = bytes([v & 255, (v >> 8) & 255, (v >> 16) & 255, v >> 24])
         elif kind == 3 and typ == 3 and data not in ('*', '{SIDBIN}'):
             blob = bytes(int(x, 16) for x in data.split())
+        elif kind == 3 and typ == 7 and data != '*':
+            blob = data.replace('\\0', '\0').encode('utf-8') + b'\0'   # "A\0B" -> A NUL B NUL (the final NUL: set_sz)
         else:
             blob = data.encode('utf-8')
         rows.append('    { %d, %d, %s, %s, %s, %d, %s },' % (kind, typ, cstr(path.encode()), cstr(name.encode()),
