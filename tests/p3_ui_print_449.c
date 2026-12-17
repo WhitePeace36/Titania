@@ -462,6 +462,50 @@ static void test_winspool_ext(void)
     }
 }
 
+/* printui's printer windows (SHInvokePrinterCommand's actions), winspool's Win3.x DeviceMode and spoolss's
+ * GetClientUserHandle. The dialogs themselves are modal; only the paths that fail before one opens run here. */
+static void test_printer_windows(void)
+{
+    typedef void (WINAPI *v_t)(HWND, LPCWSTR, INT, LPARAM);
+    typedef void (WINAPI *dm_t)(HWND, HANDLE, LPSTR, LPSTR);
+    typedef HKEY (WINAPI *gcuh_t)(REGSAM);
+    HMODULE hpui = LoadLibraryA("printui.dll"), hws = LoadLibraryA("winspool.drv"), hspl = LoadLibraryA("spoolss.dll");
+    CHECK(hpui && hws && hspl);
+    if (!hpui || !hws || !hspl) return;
+    v_t props = (v_t)GetProcAddress(hpui, "vPrinterPropPages"), defs = (v_t)GetProcAddress(hpui, "vDocumentDefaults");
+    v_t queue = (v_t)GetProcAddress(hpui, "vQueueCreate"), server = (v_t)GetProcAddress(hpui, "vServerPropPages");
+    dm_t devmode = (dm_t)GetProcAddress(hws, "DeviceMode"), devmode_uc = (dm_t)GetProcAddress(hws, "DEVICEMODE");
+    gcuh_t gcuh = (gcuh_t)GetProcAddress(hspl, "GetClientUserHandle");
+    CHECK(props && defs && queue && server && devmode && devmode_uc && gcuh);
+    if (!props || !defs || !queue || !server || !devmode || !devmode_uc || !gcuh) return;
+#define LAST_IS(call, e) (SetLastError(0xdeadbeef), (call), GetLastError() == (e))
+    CHECK(LAST_IS(props(NULL, L"No Such Printer 1234", SW_SHOW, 0), ERROR_INVALID_PRINTER_NAME));
+    CHECK(LAST_IS(defs(NULL, L"No Such Printer 1234", SW_SHOW, 0), ERROR_INVALID_PRINTER_NAME));
+    CHECK(LAST_IS(props(NULL, NULL, SW_SHOW, 0), ERROR_INVALID_PARAMETER));
+    CHECK(LAST_IS(defs(NULL, L"", SW_SHOW, 0), ERROR_INVALID_PARAMETER));
+    CHECK(LAST_IS(props(NULL, (LPCWSTR)(uintptr_t)0x1000, SW_SHOW, 0), ERROR_INVALID_PARAMETER));
+    CHECK(LAST_IS(queue(NULL, L"Microsoft Print to PDF", SW_SHOW, 0), ERROR_NOT_SUPPORTED));
+    CHECK(LAST_IS(server(NULL, NULL, SW_SHOW, 0), ERROR_NOT_SUPPORTED));
+    CHECK(LAST_IS(devmode(NULL, NULL, (LPSTR)"No Such Printer 1234", (LPSTR)"LPT1:"), ERROR_INVALID_PRINTER_NAME));
+    CHECK(LAST_IS(devmode(NULL, NULL, NULL, NULL), ERROR_INVALID_PRINTER_NAME));
+    CHECK(LAST_IS(devmode_uc(NULL, NULL, (LPSTR)"No Such Printer 1234", NULL), ERROR_INVALID_PRINTER_NAME));
+#undef LAST_IS
+
+    /* a key of its own on the user's hive: what it writes, HKEY_CURRENT_USER reads */
+    HKEY k = gcuh(KEY_READ | KEY_WRITE), sub = NULL;
+    CHECK(k != NULL && k != HKEY_CURRENT_USER);
+    if (!k) return;
+    DWORD v = 0x12345678, got = 0, cb = sizeof got;
+    CHECK(RegCreateKeyExW(k, L"Software\\TitaniaTest\\GetClientUserHandle", 0, NULL, 0, KEY_WRITE, NULL, &sub, NULL) == ERROR_SUCCESS);
+    if (sub) { CHECK(RegSetValueExW(sub, L"v", 0, REG_DWORD, (const BYTE *)&v, sizeof v) == ERROR_SUCCESS); RegCloseKey(sub); }
+    CHECK(RegGetValueW(HKEY_CURRENT_USER, L"Software\\TitaniaTest\\GetClientUserHandle", L"v", RRF_RT_REG_DWORD, NULL, &got, &cb) == ERROR_SUCCESS && got == v);
+    CHECK(RegDeleteTreeW(k, L"Software\\TitaniaTest") == ERROR_SUCCESS);
+    CHECK(RegCloseKey(k) == ERROR_SUCCESS);
+    HKEY ro = gcuh(KEY_READ);   /* the access asked for is the handle's */
+    CHECK(ro != NULL && RegSetValueExW(ro, L"TitaniaTestGcuh", 0, REG_DWORD, (const BYTE *)&v, sizeof v) == ERROR_ACCESS_DENIED);
+    if (ro) RegCloseKey(ro);
+}
+
 /* ================================================================== 3. prntvpt */
 
 /* Rogue IStream for H1 regression test: lies about *pcbRead > cb */
@@ -1121,6 +1165,7 @@ int main(void)
 {
     test_all_exports();
     test_winspool_ext();
+    test_printer_windows();
     test_prntvpt();
     test_t2embed_fontsub();
     test_wing32();

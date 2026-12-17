@@ -3557,7 +3557,17 @@ static WINAPI BOOL spl_UnloadDriver(HANDLE h) { return spl_refcnt_unload_driver(
 static WINAPI BOOL spl_UnloadDriverFile(HANDLE h) { return spl_refcnt_unload_driver((HMODULE)h, FALSE); }
 static WINAPI BOOL spl_SplDriverUnloadComplete(LPCWSTR driver_file) { (void)driver_file; return TRUE; }
 static WINAPI BOOL spl_SplStartPhase2Init(void) { ensure_spooler_defaults(); return TRUE; }
-static WINAPI HANDLE spl_GetClientUserHandle(DWORD access) { (void)access; return (HANDLE)(ULONG_PTR)1; }
+/* the calling user's HKEY_CURRENT_USER as a key of its own (RegCloseKey); NULL with the registry's error */
+static WINAPI HANDLE spl_GetClientUserHandle(DWORD access)
+{
+    typedef LONG (WINAPI *rocu_t)(DWORD, HANDLE *);
+    static void *slot_;
+    auto rocu = (rocu_t)tt_cached_builtin(&slot_, "advapi32", "RegOpenCurrentUser");
+    HANDLE key = nullptr;
+    LONG e = rocu ? rocu(access, &key) : (LONG)ERR_NOT_SUPPORTED_;
+    if (e) { tt_set_last_error((DWORD)e); return nullptr; }
+    return key;
+}
 static WINAPI void *spl_DbgGetPointers(void) { return nullptr; }
 static WINAPI BOOL spl_SetAllocFailCount(HANDLE h, DWORD num_alloc, DWORD fail_count, DWORD flags, DWORD reserved)
 {
@@ -4049,10 +4059,21 @@ static WINAPI BOOL pui_bPrinterSetup(HWND hwnd, UINT action, UINT cch, LPWSTR na
     (void)hwnd; (void)action; (void)cch; (void)name; (void)out_cch; (void)server;
     tt_set_last_error(ERR_CANCELLED_); return FALSE;
 }
-static WINAPI void pui_vDocumentDefaults(HWND hwnd, LPCWSTR prn, INT cmd, LPARAM lp) { (void)hwnd; (void)prn; (void)cmd; (void)lp; }
-static WINAPI void pui_vPrinterPropPages(HWND hwnd, LPCWSTR prn, INT cmd, LPARAM lp) { (void)hwnd; (void)prn; (void)cmd; (void)lp; }
-static WINAPI void pui_vQueueCreate(HWND hwnd, LPCWSTR prn, INT cmd, LPARAM lp) { (void)hwnd; (void)prn; (void)cmd; (void)lp; }
-static WINAPI void pui_vServerPropPages(HWND hwnd, LPCWSTR srv, INT cmd, LPARAM lp) { (void)hwnd; (void)srv; (void)cmd; (void)lp; }
+/* the printer windows SHInvokePrinterCommand's PRINTACTION_* open on Windows (shell32 calls these); Titania keeps
+ * them in shell32, so these hand the action back. A failure is in the last error (an unknown printer:
+ * ERROR_INVALID_PRINTER_NAME; no queue window or server sheet yet: ERROR_NOT_SUPPORTED). */
+static void pui_printer_action(HWND hwnd, UINT action, LPCWSTR prn)
+{
+    typedef BOOL (WINAPI *ipc_t)(HWND, UINT, LPCWSTR, LPCWSTR, BOOL);
+    static void *slot_;
+    auto ipc = (ipc_t)tt_cached_builtin(&slot_, "shell32", "SHInvokePrinterCommandW");
+    if (!ipc) { tt_set_last_error(ERR_NOT_SUPPORTED_); return; }
+    ipc(hwnd, action, prn, nullptr, TRUE);
+}
+static WINAPI void pui_vDocumentDefaults(HWND hwnd, LPCWSTR prn, INT cmd, LPARAM lp) { (void)cmd; (void)lp; pui_printer_action(hwnd, 6 /* PRINTACTION_DOCUMENTDEFAULTS */, prn); }
+static WINAPI void pui_vPrinterPropPages(HWND hwnd, LPCWSTR prn, INT cmd, LPARAM lp) { (void)cmd; (void)lp; pui_printer_action(hwnd, 1 /* PRINTACTION_PROPERTIES */, prn); }
+static WINAPI void pui_vQueueCreate(HWND hwnd, LPCWSTR prn, INT cmd, LPARAM lp) { (void)cmd; (void)lp; pui_printer_action(hwnd, 0 /* PRINTACTION_OPEN */, prn); }
+static WINAPI void pui_vServerPropPages(HWND hwnd, LPCWSTR srv, INT cmd, LPARAM lp) { (void)cmd; (void)lp; pui_printer_action(hwnd, 7 /* PRINTACTION_SERVERPROPERTIES */, srv); }
 
 /* ================================================================== Win26100 winspool.drv extended exports */
 
@@ -4080,9 +4101,19 @@ static WINAPI LONG tt_AdvancedSetupDialog(HWND hwnd, HANDLE hinst, void *dm_in, 
     return 1 /* IDOK */;
 }
 
-static WINAPI void tt_DeviceMode(HWND hwnd, HANDLE hmod, LPSTR dev, LPSTR out)
+/* Win3.x printer setup: the printer's properties dialog, whose OK stores its default DEVMODE (ExtDeviceMode with
+ * DM_PROMPT | DM_UPDATE). A failure is in the last error. */
+static WINAPI void tt_DeviceMode(HWND hwnd, HANDLE hmod, LPSTR dev, LPSTR port)
 {
-    (void)hwnd; (void)hmod; (void)dev; (void)out;
+    (void)hmod; (void)port;
+    auto open = ws_drv_fn<BOOL (WINAPI *)(LPSTR, HANDLE *, void *)>("OpenPrinterA");
+    HANDLE hp = nullptr;
+    if (!dev) { tt_set_last_error(ERR_INVALID_PRN_NAME_); return; }   /* not the print server */
+    if (!open || !open(dev, &hp, nullptr) || !hp) return;
+    BOOL ok = tt_PrinterProperties(hwnd, hp);
+    DWORD e = tt_get_last_error();
+    spl_ClosePrinter(hp);
+    if (!ok) tt_set_last_error(e);
 }
 
 static WINAPI BOOL tt_AddPrinterConnection2W(HWND hwnd, LPCWSTR name, DWORD level, void *info)
