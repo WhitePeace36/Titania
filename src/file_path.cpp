@@ -327,6 +327,12 @@ BOOL tt_dir_create_w(const WCHAR *p, void *sa) { char *a = tt_w2u(p, -1); BOOL r
 static WINAPI BOOL tt_CreateDirectoryW(LPCWSTR p, void *sa) { return tt_dir_create_w(p, sa); }
 static WINAPI BOOL tt_CreateDirectoryExW(LPCWSTR t, LPCWSTR p, void *sa) { (void)t; return tt_CreateDirectoryW(p, sa); }
 
+/* "\\.\", also written with '/' ("//./nul": Windows normalises a local device path's separators) */
+static inline bool local_device_prefix(const char *p)
+{
+    auto sep = [](char c) { return c == '\\' || c == '/'; };
+    return sep(p[0]) && sep(p[1]) && p[2] == '.' && sep(p[3]);
+}
 /* a device has the attributes of an empty file (Windows: FILE_ATTRIBUTE_ARCHIVE, size 0, no times); 0: not one */
 static int device_attrs(const char *wpath)
 {
@@ -340,7 +346,7 @@ static WINAPI DWORD u8_GetFileAttributes(LPCSTR p)
 {
     if (!p || !*p) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_FILE_ATTRIBUTES; }
     if (int k = device_attrs(p)) return k == TT_PATH_DEVICE ? FILE_ATTRIBUTE_ARCHIVE : INVALID_FILE_ATTRIBUTES;
-    if (!strncmp(p, "\\\\.\\", 4) && !strchr(p + 4, '\\') && !strchr(p + 4, '/')) {
+    if (local_device_prefix(p) && !strchr(p + 4, '\\') && !strchr(p + 4, '/')) {
         char dev[8];
         if (tt_path_device(p + 4, dev) == TT_PATH_DEVICE) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_FILE_ATTRIBUTES; }
     }
@@ -401,7 +407,7 @@ static WINAPI BOOL u8_GetFileAttributesEx(LPCSTR p, int lvl, WIN32_FILE_ATTRIBUT
         if (k == TT_PATH_DEVICE) tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!strncmp(p, "\\\\.\\", 4) && !strchr(p + 4, '\\') && !strchr(p + 4, '/')) {
+    if (local_device_prefix(p) && !strchr(p + 4, '\\') && !strchr(p + 4, '/')) {
         char dev[8];
         if (tt_path_device(p + 4, dev) == TT_PATH_DEVICE) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     }
@@ -1595,7 +1601,16 @@ static tt_object *find_open(const char *wpat)
     char tmp[PATH_MAX]; snprintf(tmp, sizeof tmp, "%s", wpat);
     char *sep = strrchr(tmp, '\\'); char *sep2 = strrchr(tmp, '/'); if (sep2 > sep) sep = sep2;
     const char *pat; char dir[PATH_MAX];
-    if (sep) { *sep = 0; pat = sep + 1; snprintf(dir, sizeof dir, "%s", tmp[0] ? tmp : "\\"); if (strlen(dir) == 2 && dir[1] == ':') strcat(dir, "\\"); }
+    /* "\x" is in the current drive's root, "C:x" in drive C:'s current directory (bug: the host's / and ".") */
+    if (sep && sep == tmp) {
+        char *cw = tt_cwd_get();
+        bool drv = cw && isalpha((unsigned char)cw[0]) && cw[1] == ':';
+        snprintf(dir, sizeof dir, "%c:\\", drv ? cw[0] : 'C');
+        free(cw);
+        pat = sep + 1;
+    }
+    else if (sep) { *sep = 0; pat = sep + 1; snprintf(dir, sizeof dir, "%s", tmp); if (strlen(dir) == 2 && dir[1] == ':') strcat(dir, "\\"); }
+    else if (isalpha((unsigned char)tmp[0]) && tmp[1] == ':') { pat = tmp + 2; snprintf(dir, sizeof dir, "%c:", tmp[0]); }
     else { pat = tmp; snprintf(dir, sizeof dir, "."); }
     char *ud = tt_win_to_unix(dir);
     DIR *d = opendir(ud);

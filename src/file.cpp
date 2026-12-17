@@ -17,6 +17,9 @@
 static HANDLE std_handles[3];
 static bool std_handles_set[3];
 static pthread_mutex_t std_handles_lock = PTHREAD_MUTEX_INITIALIZER;
+/* a child's inherited std pipe (spawn.cpp) whose copy is also the host's fd 0-2: closing the handle drops that
+ * copy too, or the other end never sees the pipe close (Go's os tests: the parent read stdout to EOF forever) */
+static tt_object *std_host_twin[3];
 static pthread_mutex_t mode_extra_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<tt_object *, DWORD> *mode_extra_map;
 static uint32_t mode_extra_count = 0;
@@ -63,6 +66,14 @@ extern bool tt_mailslot_read_nt(tt_object *o, tt_object *ev, void *iosb, void *b
 void tt_file_object_destroy(tt_object *o)
 {
     if (o->type == TT_OBJ_FILE) {
+        for (int i = 0; i < 3; i++)   /* (while its fd is open: fd i is checked to still be that pipe) */
+            if (__builtin_expect(__atomic_load_n(&std_host_twin[i], __ATOMIC_RELAXED) == o, 0)) {
+                __atomic_store_n(&std_host_twin[i], (tt_object *)nullptr, __ATOMIC_RELAXED);
+                struct stat a, b;
+                int n = !fstat(o->u.file.fd, &a) && !fstat(i, &b) && a.st_dev == b.st_dev && a.st_ino == b.st_ino
+                        ? open("/dev/null", O_RDWR | O_CLOEXEC) : -1;
+                if (n >= 0) { dup2(n, i); close(n); }
+            }
         extern void tt_pipe_release(tt_object *o);
         if (o->u.file.fd < 0 && tt_mailslot_any()) tt_mailslot_destroy_obj(o);
         if (o->u.file.watch) tt_dirwatch_destroy(o);
@@ -129,9 +140,17 @@ HANDLE tt_std_handle(int fd)
 void tt_std_handle_adopt(int i, HANDLE h)
 {
     if (i < 0 || i > 2) return;
-    tt::ScopedLock l(std_handles_lock);
-    std_handles[i] = h;
-    std_handles_set[i] = true;
+    {
+        tt::ScopedLock l(std_handles_lock);
+        std_handles[i] = h;
+        std_handles_set[i] = true;
+    }
+    tt::Ref o = tt::handle(h, TT_OBJ_FILE);
+    struct stat a, b;
+    if (o && o->u.file.fd > 2 && !fstat(o->u.file.fd, &a) && (S_ISFIFO(a.st_mode) || S_ISSOCK(a.st_mode)) && !fstat(i, &b)
+        && a.st_dev == b.st_dev && a.st_ino == b.st_ino
+        && (fcntl(o->u.file.fd, F_GETFL) & O_ACCMODE) == (fcntl(i, F_GETFL) & O_ACCMODE))   /* the same end of that pipe */
+        __atomic_store_n(&std_host_twin[i], o.get(), __ATOMIC_RELAXED);
 }
 
 static WINAPI HANDLE tt_GetStdHandle(DWORD n)
@@ -267,6 +286,17 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
     /* a successful open reports 0 (ERROR_ALREADY_EXISTS where the path below says so), device opens (NUL, console,
      * pipes, mailslots, HID, COM, disks) included: Windows sets it after every NtCreateFile success */
     tt_set_last_error(0);
+    /* "//./nul", "\/.\pipe\x", "//?/C:": a local device path whose prefix has a '/' is normalised to '\' as Windows'
+     * RtlDosPathNameToNtPathName does (only "\\?\" exactly is taken verbatim). Bug: only "\\.\" was a device prefix,
+     * Go's os.DevNull test opened "//./nul" as a file. shortcut: "." and ".." are not collapsed, and a "\\.\" name
+     * keeps its '/' (CreateNamedPipe does not normalise either, so both ends of a pipe name it alike). */
+    std::string devpath;
+    auto sep = [](char c) { return c == '\\' || c == '/'; };
+    if (wpath && sep(wpath[0]) && sep(wpath[1]) && (wpath[2] == '.' || wpath[2] == '?') && sep(wpath[3]) && memchr(wpath, '/', 4)) {
+        devpath = wpath;
+        for (char &c : devpath) if (c == '/') c = '\\';
+        wpath = devpath.c_str();
+    }
     /* a DOS device name ("NUL", "C:\\dir\\nul", "CON", "COM1:", "CONIN$"; Windows 11 rules, rtl_path.cpp), the same
      * name GetFullPathName gives. (Bug: only bare "NUL" was known, so CreateFile("C:\\dir\\nul"), "CON" or "nul:"
      * made host files while GetFullPathName named the device.) */

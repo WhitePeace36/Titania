@@ -573,9 +573,10 @@ char *tt_win_to_unix(const char *win)
         free_tmp();
         return out;
     }
-    /* "C:foo": relative to drive C:'s current directory (the process's, or the "=C:" variable's, else the root), as
-       RtlGetFullPathName_U resolves it (bug: taken as "C:\foo") */
-    if (s == tmp && isalpha((unsigned char)s[0]) && s[1] == ':' && s[2] && s[2] != '/') {
+    /* "C:foo" and "C:": relative to drive C:'s current directory (the process's, or the "=C:" variable's, else the
+       root), as RtlGetFullPathName_U resolves it (bug: taken as "C:\foo"; "C:" as the root, Go's os.Open of a
+       volume name listed C:\ instead of the current directory) */
+    if (s == tmp && isalpha((unsigned char)s[0]) && s[1] == ':' && s[2] != '/') {
         extern WCHAR *tt_rtl_full_alloc(const WCHAR *name, size_t *file_off, size_t *raw);   /* rtl_path.cpp */
         WCHAR *w = tt_u2w(win, -1);
         size_t fo;
