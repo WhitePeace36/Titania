@@ -85,10 +85,11 @@ static void test_updown(void)
     printf("  UpDown with an ANSI EDIT buddy\n");
     HWND p = CreateWindowExA(0, "STATIC", "p", WS_POPUP, 0, 0, 200, 100, NULL, NULL, NULL, NULL);
     HWND e = CreateWindowExA(0, "EDIT", "0", WS_CHILD | WS_VISIBLE, 0, 0, 60, 20, p, NULL, NULL, NULL);
-    HWND ud = CreateWindowExA(0, UPDOWN_CLASSA, NULL, WS_CHILD | WS_VISIBLE | UDS_SETBUDDYINT, 60, 0, 16, 20, p, NULL, NULL, NULL);
+    HWND ud = CreateWindowExA(0, UPDOWN_CLASSA, NULL, WS_CHILD | WS_VISIBLE | UDS_SETBUDDYINT | UDS_ARROWKEYS, 60, 0, 16, 20, p, NULL, NULL, NULL);
     CHECK(p && e && ud, "windows %p %p %p", (void *)p, (void *)e, (void *)ud);
     if (!p || !e || !ud) { if (p) DestroyWindow(p); return; }
     SendMessageA(ud, UDM_SETBUDDY, (WPARAM)e, 0);
+    CHECK(IsWindowUnicode(e), "UpDown subclasses its ANSI buddy as Unicode");
     CHECK((HWND)SendMessageA(ud, UDM_GETBUDDY, 0, 0) == e, "UDM_GETBUDDY");
     SendMessageA(ud, UDM_SETRANGE32, 0, 100);
     SendMessageA(ud, UDM_SETPOS, 0, MAKELPARAM(51, 0));
