@@ -68,6 +68,7 @@ jobs:
           if ($p.ExitCode) { Get-Content "$dl\msi.log" -Tail 40; throw "msiexec /a test.msi: exit $($p.ExitCode)" }
           $d = "out\cpython\bin\$a"
           $log = "out\cpython\package_cpython_$a.log"
+          New-Item -ItemType Directory -Force -Path "out\cpython" | Out-Null   # Tee-Object creates no directories
           python -I tools/win_probe/replay_cpython.py payload "$dl\embed" "$dl\msi" $d 2>&1 | Tee-Object -FilePath $log
           if ($LASTEXITCODE) { throw "replay_cpython.py payload failed" }
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * `
@@ -124,43 +125,60 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          rc=0; git ls-remote --exit-code origin refs/heads/win-probe-results >/dev/null || rc=$?
-          [ "$rc" = 0 ] || [ "$rc" = 2 ] || { echo "::error::git ls-remote failed ($rc)"; exit 1; }
-          tree="$RUNNER_TEMP/tree" base=
-          mkdir -p "$tree"
-          if [ "$rc" = 0 ]; then
-              git fetch -q --depth=1 origin win-probe-results
-              base=$(git rev-parse FETCH_HEAD)
-              git archive "$base" | tar -x -C "$tree"
-          fi
-          dst="$tree/cpython"
-          mkdir -p "$dst/bin"
-          n=0
-          logs=0
-          for arch in x64 x86; do
-              if [ -f "res/cpython/package_cpython_$arch.log" ]; then
-                  tail -n 120 "res/cpython/package_cpython_$arch.log" > "$dst/package_cpython_$arch.log"
-                  logs=$((logs + 1))
+          # the lease fails when the tip moved after our fetch (a run outside this concurrency group, a
+          # flaky remote): fetch, merge and push again; set -e holds inside the subshell, not under || or &&
+          for attempt in 1 2 3 4 5; do
+              set +e
+              (
+              set -euo pipefail
+              rc=0; git ls-remote --exit-code origin refs/heads/win-probe-results >/dev/null || rc=$?
+              [ "$rc" = 0 ] || [ "$rc" = 2 ] || { echo "::error::git ls-remote failed ($rc)"; exit 1; }
+              tree="$RUNNER_TEMP/tree" base=
+              rm -rf "$tree"
+              mkdir -p "$tree"
+              if [ "$rc" = 0 ]; then
+                  git fetch -q --depth=1 origin win-probe-results
+                  base=$(git rev-parse FETCH_HEAD)
+                  git archive "$base" | tar -x -C "$tree"
               fi
-              tsv="res/cpython/cpython_win26100_$arch.tsv"
-              # only an arch whose run wrote its TSV replaces its files; otherwise the last results stay
-              [ -f "$tsv" ] && [ -f "res/cpython/bin/$arch/VERSION.txt" ] || continue
-              rm -rf "${dst:?}/bin/$arch"
-              cp -r "res/cpython/bin/$arch" "$dst/bin/"
-              # the run's bytecode (compileall): each side compiles its own copy
-              find "$dst/bin/$arch" -name __pycache__ -type d -prune -exec rm -rf {} +
-              (cd "$dst/bin/$arch" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0r sha256sum > SHA256SUMS)
-              cp "$tsv" "$dst/"
-              echo "CPython $arch: $(grep -vc '^#' "$tsv") rows, $(du -sh "$dst/bin/$arch" | cut -f1)"
-              n=$((n + 1))
+              dst="$tree/cpython"
+              mkdir -p "$dst/bin"
+              n=0
+              logs=0
+              for arch in x64 x86; do
+                  if [ -f "res/cpython/package_cpython_$arch.log" ]; then
+                      tail -n 120 "res/cpython/package_cpython_$arch.log" > "$dst/package_cpython_$arch.log"
+                      logs=$((logs + 1))
+                  fi
+                  tsv="res/cpython/cpython_win26100_$arch.tsv"
+                  # only an arch whose run wrote its TSV replaces its files; otherwise the last results stay
+                  [ -f "$tsv" ] && [ -f "res/cpython/bin/$arch/VERSION.txt" ] || continue
+                  rm -rf "${dst:?}/bin/$arch"
+                  cp -r "res/cpython/bin/$arch" "$dst/bin/"
+                  # the run's bytecode (compileall): each side compiles its own copy
+                  find "$dst/bin/$arch" -name __pycache__ -type d -prune -exec rm -rf {} +
+                  (cd "$dst/bin/$arch" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0r sha256sum > SHA256SUMS)
+                  cp "$tsv" "$dst/"
+                  echo "CPython $arch: $(grep -vc '^#' "$tsv") rows, $(du -sh "$dst/bin/$arch" | cut -f1)"
+                  n=$((n + 1))
+              done
+              [ "$n" -gt 0 ] || [ "$logs" -gt 0 ] || { echo "::warning title=publish::no CPython results"; exit 0; }
+              # the merged tree in an index of its own (the checkout's stays as it is)
+              export GIT_INDEX_FILE="$RUNNER_TEMP/win-probe-cpython.index"
+              rm -f "$GIT_INDEX_FILE"
+              (cd "$tree" && git --git-dir="$GITHUB_WORKSPACE/.git" --work-tree=. add -A .)
+              new=$(git write-tree)
+              if [ -n "$base" ] && [ "$new" = "$(git rev-parse "$base^{tree}")" ]; then echo "no change"; exit 0; fi
+              commit=$(git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+                  commit-tree "$new" -m "win-probe CPython results for $GITHUB_SHA (run $GITHUB_RUN_ID)")
+              # the lease: never replace a tip someone pushed after our fetch (or create over one that appeared)
+              git push --force-with-lease="refs/heads/win-probe-results:$base" origin "$commit:refs/heads/win-probe-results"
+              )
+              rc=$?
+              set -e
+              [ "$rc" != 0 ] || exit 0
+              echo "::warning title=publish::attempt $attempt failed ($rc)"
+              [ "$attempt" = 5 ] || sleep $((attempt * 3))
           done
-          [ "$n" -gt 0 ] || [ "$logs" -gt 0 ] || { echo "::warning title=publish::no CPython results"; exit 0; }
-          # the merged tree in an index of its own (the checkout's stays as it is)
-          export GIT_INDEX_FILE="$RUNNER_TEMP/win-probe-cpython.index"
-          (cd "$tree" && git --git-dir="$GITHUB_WORKSPACE/.git" --work-tree=. add -A .)
-          new=$(git write-tree)
-          if [ -n "$base" ] && [ "$new" = "$(git rev-parse "$base^{tree}")" ]; then echo "no change"; exit 0; fi
-          commit=$(git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
-              commit-tree "$new" -m "win-probe CPython results for $GITHUB_SHA (run $GITHUB_RUN_ID)")
-          # the lease: never replace a tip someone pushed after our fetch (or create over one that appeared)
-          git push --force-with-lease="refs/heads/win-probe-results:$base" origin "$commit:refs/heads/win-probe-results"
+          echo "::error::publish failed 5 times"
+          exit 1
