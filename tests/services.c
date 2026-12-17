@@ -957,7 +957,7 @@ static int autostart_mode(int check)
         for (int i = 0; i < 3; i++) remove_svc(scm, auto_run[i]);
         for (size_t i = 0; i < sizeof auto_never / sizeof *auto_never; i++) remove_svc(scm, auto_never[i]);
         CloseServiceHandle(scm);
-        if (!fails) printf("SERVICES AUTOSTART OK\n");
+        if (!fails) printf("SERVICES AUTOAGAIN OK\n");
         return fails != 0;
     }
     for (int i = 0; i < 3; i++) {   /* no StartService: the svchost.exe this process's start brought up starts them */
