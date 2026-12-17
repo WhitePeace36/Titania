@@ -3036,3 +3036,7 @@ src/security_access.cpp   ^wave_1066_sweep85_86_core\b
 src/security_sd.cpp       ^wave_1066_sweep85_86_core\b
 src/kernel32_ext.cpp      ^wave_1066_sweep85_86_core\b
 src/wer.cpp               ^wave_1066_sweep85_86_core\b
+# wave_1085: Wine kernel32:locale burn-down: EnumSystemLocales flags, neutral locales, locale ANSI code pages, IDN labels
+tests/wave_1085_wine_conf_nls_locale.c ^wave_1085_wine_conf_nls_locale\b
+src/nls.cpp               ^wave_1085_wine_conf_nls_locale\b
+src/normaliz.cpp          ^wave_1085_wine_conf_nls_locale\b
