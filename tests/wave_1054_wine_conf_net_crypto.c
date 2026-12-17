@@ -8,6 +8,10 @@
  *   (sock.c test_connecting_socket; bug: WSAEALREADY / WSAENOTCONN).
  *   AF_UNIX: sun_path is a Windows path (absolute, relative, longer on the host than sun_path); getsockname and
  *   getpeername give it back as written (bug: the string was a host path, "C:\..." a file in the host's cwd).
+ *   Two AF_UNIX sockets on the same name in two long directories each report their own path (bug: both went through
+ *   /proc/self/fd/<n>/<name> with the same reused descriptor number and came back as the later one).
+ *   A non-blocking connect() that fails with nobody waiting for it: getpeername WSAENOTCONN and ConnectEx connects
+ *   (bug: the stale connecting state named the old target and failed ConnectEx with WSAEINVAL).
  */
 #define _WIN32_WINNT 0x0A00
 #define WIN32_LEAN_AND_MEAN
@@ -218,6 +222,32 @@ static void test_connecting_socket(void)
     closesocket(c3);
 }
 
+/* a refused non-blocking connect() nobody waits for (no select or event): once it has failed getpeername is
+ * WSAENOTCONN, and ConnectEx starts a new connection (Windows takes ~1-2 s to give up on a refused port) */
+static void test_unwatched_failed_connect(void)
+{
+    struct sockaddr_in dead, la, pa;
+    SOCKET l2 = tcp_listener(&dead, 1);
+    closesocket(l2);
+    SOCKET l = tcp_listener(&la, 1), c = bound_tcp();
+    LPFN_CONNECTEX cx = get_connectex(c);
+    CHECK(connect(c, (struct sockaddr *)&dead, sizeof dead) == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK, "connect: %d", WSAGetLastError());
+    int n = sizeof pa, rc = 0, i;
+    for (i = 0; i < 100 && !(rc = getpeername(c, (struct sockaddr *)&pa, &n)); i++) { Sleep(50); n = sizeof pa; }   /* names the target while connecting */
+    CHECK(rc == SOCKET_ERROR && WSAGetLastError() == WSAENOTCONN, "getpeername after unwatched failure: rc %d err %d", rc, WSAGetLastError());
+    OVERLAPPED ov = { 0 };
+    DWORD sent = 0, fl = 0;
+    ov.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+    BOOL ok = cx && cx(c, (struct sockaddr *)&la, sizeof la, NULL, 0, &sent, &ov);
+    CHECK(ok || WSAGetLastError() == ERROR_IO_PENDING, "ConnectEx after unwatched failure: %d", WSAGetLastError());
+    CHECK(WaitForSingleObject(ov.hEvent, 2000) == WAIT_OBJECT_0 && WSAGetOverlappedResult(c, &ov, &sent, FALSE, &fl), "ConnectEx result: %d", WSAGetLastError());
+    n = sizeof pa;
+    CHECK(!setsockopt(c, SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT, NULL, 0) && !getpeername(c, (struct sockaddr *)&pa, &n) && pa.sin_port == la.sin_port,
+          "getpeername after ConnectEx: %d", WSAGetLastError());
+    CloseHandle(ov.hEvent);
+    closesocket(c); closesocket(l);
+}
+
 /* bind, listen, connect, accept on path; the names come back as written */
 static void unix_roundtrip(const char *path)
 {
@@ -269,6 +299,40 @@ static void test_afunix(void)
     CHECK(strlen(p) < 108, "long path %u", (unsigned)strlen(p));
     unix_roundtrip(p);
     RemoveDirectoryA(dir);
+    /* the same name in two such directories, both bound at once: each socket reports its own path */
+    char d2[2][160], p2[2][200];
+    SOCKET l2[2], c2[2], s2[2];
+    for (int i = 0; i < 2; i++) {
+        snprintf(d2[i], sizeof d2[i], "%sw1054%c_%.*s", tmp, 'a' + i, k > 1 ? k - 1 : 1, "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd");
+        CreateDirectoryA(d2[i], NULL);
+        snprintf(p2[i], sizeof p2[i], "%s\\l.sk", d2[i]);
+        DeleteFileA(p2[i]);
+        UN_ADDR b = { AF_UNIX };
+        strcpy(b.sun_path, p2[i]);
+        l2[i] = socket(AF_UNIX, SOCK_STREAM, 0);
+        CHECK(!bind(l2[i], (struct sockaddr *)&b, sizeof b) && !listen(l2[i], 1), "%s: bind %d", p2[i], WSAGetLastError());
+    }
+    for (int i = 0; i < 2; i++) {
+        UN_ADDR b = { AF_UNIX }, o;
+        strcpy(b.sun_path, p2[i]);
+        c2[i] = socket(AF_UNIX, SOCK_STREAM, 0);
+        CHECK(!connect(c2[i], (struct sockaddr *)&b, sizeof b), "%s: connect %d", p2[i], WSAGetLastError());
+        s2[i] = accept(l2[i], NULL, NULL);
+        int n = sizeof o;
+        memset(&o, 0x55, sizeof o);
+        CHECK(!getsockname(l2[i], (struct sockaddr *)&o, &n) && !strcmp(o.sun_path, p2[i]) && n == (int)(sizeof(o.sun_family) + strlen(p2[i]) + 1),
+              "two dirs: getsockname %d %s (want %s)", n, o.sun_path, p2[i]);
+        n = sizeof o;
+        memset(&o, 0x55, sizeof o);
+        CHECK(!getpeername(c2[i], (struct sockaddr *)&o, &n) && n == (int)sizeof o && !memcmp(o.sun_path, b.sun_path, sizeof b.sun_path),
+              "two dirs: getpeername %d %s (want %s)", n, o.sun_path, p2[i]);
+        n = sizeof o;
+        CHECK(s2[i] != INVALID_SOCKET && !getsockname(s2[i], (struct sockaddr *)&o, &n) && !strcmp(o.sun_path, p2[i]), "two dirs: accepted getsockname %s (want %s)", o.sun_path, p2[i]);
+    }
+    for (int i = 0; i < 2; i++) {
+        closesocket(s2[i]); closesocket(c2[i]); closesocket(l2[i]);
+        DeleteFileA(p2[i]); RemoveDirectoryA(d2[i]);
+    }
     /* misuse: a directory that does not exist */
     UN_ADDR a = { AF_UNIX };
     snprintf(a.sun_path, sizeof a.sun_path, "%sno_such_dir_1054\\x.sock", tmp);
@@ -285,6 +349,7 @@ int main(void)
     test_zero_len_sockopts();
     test_link_local_bind();
     test_connecting_socket();
+    test_unwatched_failed_connect();
     test_afunix();
     WSACleanup();
     if (!g_fail) printf("WAVE_1054 OK\n");

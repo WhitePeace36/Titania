@@ -161,9 +161,11 @@ uint32_t tt_ws2::link_local_zone(const in6_addr &a, uint32_t want)
 /* AF_UNIX: Windows puts a Windows path into sun_path (relative to the current directory, "C:\...", "\??\C:\...");
  * bind and connect use its host path (bug: the string itself, a file named "C:\users\..." in the host's current
  * directory), through /proc/self/fd/<dir>/<name> when that does not fit sun_path. The names getsockname, getpeername
- * and accept report go back to the path as this process bound it (a leaf lock only: the reactor, a thread without
- * a TEB, reports AcceptEx addresses under the socket lock).
- * shortcut: a name another process bound comes back as its host path; tt_unix_to_win when a program needs it */
+ * and accept report go back to the Windows path: the socket's own record (bound name, inherited by accepted sockets;
+ * connect target) first, else the one this process bound to that host path. /proc/self/fd paths stay out of that
+ * map (bug: a reused descriptor number gave another directory's socket the same host name). un_lock is a leaf lock:
+ * the reactor, a thread without a TEB, reports AcceptEx addresses under the socket lock.
+ * shortcut: a name another process bound, or a peer's /proc/self/fd one, comes back as its host path; tt_unix_to_win when a program needs it */
 static pthread_mutex_t un_lock = PTHREAD_MUTEX_INITIALIZER;
 struct un_name { std::string host, win; };
 static std::deque<un_name> &un_names() { static auto *d = new std::deque<un_name>(); return *d; }   /* (un_lock) */
@@ -174,6 +176,8 @@ int tt_ws2::un_path_in(sockaddr_storage &ss, socklen_t &n, un_host *h)
     size_t plen = n > off ? strnlen(w->sun_path, std::min((size_t)n - off, sizeof w->sun_path - 1)) : 0;
     if (!plen) return 0;   /* unnamed (autobind) or abstract: as given */
     memcpy(h->win, w->sun_path, plen);
+    h->win[plen] = 0;
+    memset(&h->a, 0, sizeof h->a);
     char *u = tt_win_to_unix(h->win);
     if (!u) return WSAEINVAL;
     size_t ul = strlen(u);
@@ -195,16 +199,22 @@ int tt_ws2::un_path_in(sockaddr_storage &ss, socklen_t &n, un_host *h)
     n = h->len;
     return 0;
 }
-void tt_ws2::un_path_bound(const un_host &h)
+void tt_ws2::un_path_set(tt_sock *s, const un_host &h, bool peer)
 {
-    if (!h.win[0]) return;
     tt::ScopedLock l(un_lock);
+    (peer ? s->un_peer : s->un_name) = h.win;
+    if (peer || !h.win[0] || h.dirfd >= 0) return;
     std::deque<un_name> &d = un_names();
     for (auto it = d.begin(); it != d.end(); ++it) if (it->host == h.a.sun_path) { d.erase(it); break; }
     if (d.size() >= 64) d.pop_front();   /* shortcut: the latest 64 names; older ones come back as their host path */
     d.push_back({ h.a.sun_path, h.win });
 }
-static __attribute__((noinline)) bool un_path_out(const sockaddr_storage *a, socklen_t *alen, sockaddr_storage *out)
+void tt_ws2::un_name_inherit(tt_sock *to, const tt_sock *from)
+{
+    tt::ScopedLock l(un_lock);
+    to->un_name = from->un_name;
+}
+static __attribute__((noinline)) bool un_path_out(const sockaddr_storage *a, socklen_t *alen, sockaddr_storage *out, const std::string *own, bool whole)
 {
     const auto *h = (const sockaddr_un *)a;
     const size_t off = offsetof(sockaddr_un, sun_path);
@@ -212,22 +222,23 @@ static __attribute__((noinline)) bool un_path_out(const sockaddr_storage *a, soc
     std::string win;
     {
         tt::ScopedLock l(un_lock);
-        for (const un_name &e : un_names()) if (e.host == host) win = e.win;
+        if (own) win = *own;
+        if (win.empty()) for (const un_name &e : un_names()) if (e.host == host) win = e.win;
     }
     if (win.empty() || win.size() >= sizeof h->sun_path) return false;
     memset(out, 0, sizeof *out);
     auto *o = (sockaddr_un *)out;
     o->sun_family = AF_UNIX;
     memcpy(o->sun_path, win.c_str(), win.size() + 1);
-    if (*alen < (socklen_t)sizeof(sockaddr_un)) *alen = (socklen_t)(off + win.size() + 1);   /* (a caller asking for the whole structure keeps it) */
+    *alen = (socklen_t)(whole ? sizeof(sockaddr_un) : off + win.size() + 1);   /* (getpeername: the whole structure) */
     return true;
 }
-void tt_ws2::addr_out(const sockaddr_storage *a, socklen_t alen, void *wa, int *wlen)
+void tt_ws2::addr_out(const sockaddr_storage *a, socklen_t alen, void *wa, int *wlen, const std::string *un_own, bool un_whole)
 {
     if (!wa || !wlen) return;
     sockaddr_storage un;
     if (__builtin_expect(a->ss_family == AF_UNIX, 0) && alen > (socklen_t)offsetof(sockaddr_un, sun_path) &&
-        ((const sockaddr_un *)a)->sun_path[0] && un_path_out(a, &alen, &un)) a = &un;
+        ((const sockaddr_un *)a)->sun_path[0] && un_path_out(a, &alen, &un, un_own, un_whole)) a = &un;
     int cur = 0;
     if (!tt_poke_copy(&cur, wlen, sizeof cur) || cur < 0) return;
     size_t n = alen < (socklen_t)cur ? (size_t)alen : (size_t)cur;
@@ -656,11 +667,11 @@ int tt_ws2::update_interest(tt_sock *s)
 
 /* ---- overlapped operations */
 
-static void put_addr_block(char *p, DWORD space, const sockaddr_storage *a, socklen_t l)
+static void put_addr_block(char *p, DWORD space, const sockaddr_storage *a, socklen_t l, const std::string *un_own = nullptr)
 {
     if (space < 4) return;
     int wl = (int)space - 4;
-    addr_out(a, l, p + 4, &wl);
+    addr_out(a, l, p + 4, &wl, un_own);
     tt_poke_copy(p, &wl, 4);   /* GetAcceptExSockaddrs reads the length back */
 }
 /* ---- control messages (WSARecvMsg/WSASendMsg): Windows' WSACMSGHDR { SIZE_T len; INT level, type; }
@@ -1318,7 +1329,8 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
         as->peer = peer; as->peer_len = pl;
         as->afd_mute = 0;
         as->family = s->family; as->type = s->type; as->proto = s->proto;
-        put_addr_block(op->abuf + op->rlen, op->llen, &local, ll);
+        if (s->family == AF_UNIX) un_name_inherit(as, s);   /* its local name: the listener's */
+        put_addr_block(op->abuf + op->rlen, op->llen, &local, ll, &s->un_name);
         put_addr_block(op->abuf + op->rlen + op->llen, op->rmlen, &peer, pl);
         op->accepted = true;
         reenable_locked(s, WS_FD_ACCEPT, true, true);
@@ -2557,6 +2569,7 @@ void tt_ws2::set_state(tt_sock *s, int state)
     __atomic_store_n(&s->state, state, __ATOMIC_RELEASE);
     s->afd_mute = 0;
     if (state == ST_CONNECTED) s->connected_at = time(nullptr);
+    else if (state == ST_FRESH) s->peer_len = 0;   /* (a connect() given up or disconnected: no target for getpeername) */
     update_interest(s);
     pthread_mutex_unlock(&s->m);
 }

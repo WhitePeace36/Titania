@@ -84,6 +84,7 @@ static WINAPI BOOL tt_ConnectEx(SOCKET h, const void *name, int namelen, void *s
     if (!user_writable(ov, sizeof *ov)) { set_wsa(WSAEFAULT); return FALSE; }
     __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE);
     if (r.s->state == ST_LISTENING || __atomic_load_n(&r.s->accept_pending, __ATOMIC_ACQUIRE)) { set_wsa(WSAEINVAL); return FALSE; }
+    settle_connect(r.s, r.fd);   /* a connect() that ended unwatched is not under way any more */
     if (r.s->state == ST_CONNECTED) { set_wsa(WSAEISCONN); return FALSE; }
     /* ConnectEx needs a bound socket and no connect() or ConnectEx under way (bug: WSAEALREADY) */
     if (r.s->state == ST_CONNECTING || unbound(r.s, r.fd)) { set_wsa(WSAEINVAL); return FALSE; }
@@ -133,6 +134,7 @@ static WINAPI BOOL tt_ConnectEx(SOCKET h, const void *name, int namelen, void *s
         if (e == EISCONN) complete_connecting(r.s);
         errno = e; fail(); return FALSE;   /* a wrong argument or state: no completion */
     }
+    if (ss.ss_family == AF_UNIX) un_path_set(r.s, uh, true);
     set_state(r.s, ST_CONNECTING);
     sock_op *op = new_op(r.o.get(), ov, nullptr);
     op->kind = OP_CONNECT;
