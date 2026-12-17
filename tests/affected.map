@@ -2920,3 +2920,7 @@ tests/wave_1058_audit35_com_oleaut.c ^wave_1058_audit35_com_oleaut\b
 src/com_runtime.cpp       ^(comrt|com_conformance_586|comlocal|wave_1058_audit35_com_oleaut)\b
 src/oleaut32.cpp          ^(oleaut32|p3_com_oleaut_451|wave_1058_audit35_com_oleaut)\b
 src/oleaut32_typelib.cpp  ^(typelib|oleaut32|wave_1058_audit35_com_oleaut)\b
+# wave_1060: Audit #36: registry handles on a full handle table, RtlCreateUnicodeString length limit
+tests/wave_1060_audit36_ntdll_reg.c ^wave_1060_audit36_ntdll_reg\b
+src/registry.cpp          ^wave_1060_audit36_ntdll_reg\b
+src/ntdll.cpp             ^wave_1060_audit36_ntdll_reg\b

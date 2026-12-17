@@ -510,6 +510,7 @@ NTSTATUS_ reg_status(LONG e)
     case 1018: return (NTSTATUS_)0xC000017C;   /* ERROR_KEY_DELETED */
     case 1021: return (NTSTATUS_)0xC0000181;   /* ERROR_CHILD_MUST_BE_VOLATILE */
     case 206: return (NTSTATUS_)0xC0000106;    /* ERROR_FILENAME_EXCED_RANGE: STATUS_NAME_TOO_LONG (key depth limit) */
+    case 1450: return (NTSTATUS_)0xC000009A;   /* ERROR_NO_SYSTEM_RESOURCES: STATUS_INSUFFICIENT_RESOURCES (a full handle table) */
     default: return ST_UNSUCCESSFUL;
     }
 }
@@ -6777,6 +6778,7 @@ static WINAPI NTSTATUS_ tt_RtlFormatCurrentUserKeyPath(UNICODE_STRING *out)
     if (!out) return ST_INVALID_PARAMETER;
     std::u16string s = u"\\REGISTRY\\USER\\" + wide(user_sid_string());
     WCHAR *b = (WCHAR *)tt_heap_alloc((s.size() + 1) * 2, false);
+    if (!b) return ST_NO_MEMORY;
     memcpy(b, s.c_str(), (s.size() + 1) * 2);
     out->Length = (USHORT)(s.size() * 2); out->MaximumLength = (USHORT)(s.size() * 2 + 2); out->Buffer = b;
     return ST_SUCCESS;
@@ -6805,6 +6807,7 @@ static WINAPI BOOLEAN tt_RtlCreateUnicodeString(UNICODE_STRING *s, const WCHAR *
     if (!s) return FALSE;
     if (!src) { s->Length = 0; s->MaximumLength = 0; s->Buffer = NULL; return TRUE; }
     size_t n = tt_wcslen(src);
+    if ((n + 1) * 2 > 0xFFFE) return FALSE;   /* UNICODE_STRING_MAX_BYTES (Windows; bug: Length/MaximumLength wrapped) */
     WCHAR *b = (WCHAR *)tt_heap_alloc((n + 1) * 2, false);
     if (!b) return FALSE;
     memcpy(b, src, (n + 1) * 2);

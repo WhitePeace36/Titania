@@ -2293,7 +2293,9 @@ HANDLE new_handle(Key *k, int view = NATIVE_VIEW, DWORD access = 0)
     tt_object *o = tt_object_new(TT_OBJ_KEY);
     o->u.key.node = k;
     o->u.key.view = view;
-    return tt_handle_alloc_access(o, access);
+    HANDLE h = tt_handle_alloc_access(o, access);
+    if (!h) tt_object_release(o);   /* a full handle table: nullptr, the caller's ERROR_NO_SYSTEM_RESOURCES (Windows: STATUS_INSUFFICIENT_RESOURCES; bug: leaked, success with no handle) */
+    return h;
 }
 /* a key opened through HKEY_CLASSES_ROOT: its value has bit 1 set ((h & 3) == 2, Windows; Wine's
  * test_classesroot_mask), the tag bits every handle lookup ignores */
@@ -2307,6 +2309,7 @@ HANDLE new_cr_handle(Key *user, Key *mach, int view, DWORD access = 0)
     o->u.key.cr_user = user != nullptr;   /* the half it is opened on: the user's when it has one */
     o->u.key.cr_gen = key_births;
     HANDLE h = tt_handle_alloc_access(o, access);
+    if (!h) tt_object_release(o);
     return h ? (HANDLE)((uintptr_t)h | 2) : h;
 }
 
@@ -3045,7 +3048,7 @@ LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out,
         if (!*sub && !create) {
             if (LONG e = grant(p, false, &g)) { *out = nullptr; return e; }
             *out = cr.on ? new_cr_handle(cr.user, cr.mach, view, g) : new_handle(p, view, g);
-            return ERROR_SUCCESS;
+            return *out ? ERROR_SUCCESS : ERROR_NO_SYSTEM_RESOURCES;
         }
     }
     if (!create && (!sub || !*sub) && is_predefined(parent)) { *out = parent; return ERROR_SUCCESS; }
@@ -3063,7 +3066,7 @@ LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out,
             if (LONG e = grant(u ? u : m, false, &g)) { *out = nullptr; return e; }
             if (disp) *disp = 2 /* REG_OPENED_EXISTING_KEY */;
             *out = new_cr_handle(u, m, view, g);
-            return ERROR_SUCCESS;
+            return *out ? ERROR_SUCCESS : ERROR_NO_SYSTEM_RESOURCES;
         }
         if (!create) { *out = nullptr; return ERROR_FILE_NOT_FOUND; }
         bool user = existing_depth(cr.user, sub, view) > existing_depth(cr.mach, sub, view);
@@ -3072,7 +3075,7 @@ LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out,
         if (r) { *out = nullptr; return r; }
         if (disp) *disp = created ? 1 /* REG_CREATED_NEW_KEY */ : 2 /* REG_OPENED_EXISTING_KEY */;
         *out = user ? new_cr_handle(k, nullptr, view, g) : new_cr_handle(nullptr, k, view, g);
-        return ERROR_SUCCESS;
+        return *out ? ERROR_SUCCESS : ERROR_NO_SYSTEM_RESOURCES;
     }
     r = find_key(p, sub, view, create, opt, &k, &created, true, parent, init_sd, init_sd_dyn, cls);
     if (r == ERROR_CHILD_MUST_BE_VOLATILE && k && disp) *disp = 2;   /* the existing parent's (Windows) */
@@ -3099,7 +3102,7 @@ LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out,
         }
     }
     *out = new_handle(k, view, g);
-    return ERROR_SUCCESS;
+    return *out ? ERROR_SUCCESS : ERROR_NO_SYSTEM_RESOURCES;
 }
 bool is_performance(HANDLE h);
 LONG performance_key(HANDLE h, LONG text);
@@ -3945,7 +3948,7 @@ LONG load_app_key(const char16_t *file, HANDLE *out, DWORD options, DWORD reserv
     if (path.empty()) return ERROR_PATH_NOT_FOUND;
     tt::ScopedLock l(reg.lock);
     ensure_loaded();
-    for (auto &m : mounts) if (!m.root->parent && m.file == path && !m.root->deleted) { *out = new_handle(m.root); return ERROR_SUCCESS; }
+    for (auto &m : mounts) if (!m.root->parent && m.file == path && !m.root->deleted) { *out = new_handle(m.root); return *out ? ERROR_SUCCESS : ERROR_NO_SYSTEM_RESOURCES; }
     Key *root = new Key;
     root->name = u"AppKey";
     bool saw_sd = false, saw_link = false;
@@ -3959,7 +3962,7 @@ LONG load_app_key(const char16_t *file, HANDLE *out, DWORD options, DWORD reserv
     if (saw_link) __atomic_store_n(&have_links, true, __ATOMIC_RELEASE);
     mounts.push_back({ root, path, false });
     *out = new_handle(root);
-    return ERROR_SUCCESS;
+    return *out ? ERROR_SUCCESS : ERROR_NO_SYSTEM_RESOURCES;
 }
 
 LONG replace_key(HANDLE h, const char16_t *sub, const char16_t *newfile, const char16_t *oldfile)
@@ -4239,7 +4242,7 @@ LONG tt_reg_enum_open(HANDLE h, DWORD index, HANDLE *out)
     if (LONG e = need(h, k, KEY_ENUM)) return e;
     Key *const *c = merged_at(k->children, cr.on && cr.mach ? &cr.mach->children : nullptr, index);
     if (!c) return ERROR_NO_MORE_ITEMS;
-    return (*out = new_handle(*c, view)) ? ERROR_SUCCESS : ERROR_NOT_ENOUGH_MEMORY;
+    return (*out = new_handle(*c, view)) ? ERROR_SUCCESS : ERROR_NO_SYSTEM_RESOURCES;
 }
 /* a counted name as the calls here take it (NAME_NUL) */
 void tt_reg_counted_name(u16 *n) { *n = path_of(*n); }
@@ -4672,7 +4675,7 @@ LONG tt_reg_open_top(DWORD sam, HANDLE *out)
     tt::ScopedLock l(reg.lock);
     refresh_all();
     if (top_key.children.empty()) make_top();
-    return (*out = new_handle(&top_key, NATIVE_VIEW, 0x20019 /* KEY_READ */)) ? ERROR_SUCCESS : ERROR_NOT_ENOUGH_MEMORY;
+    return (*out = new_handle(&top_key, NATIVE_VIEW, 0x20019 /* KEY_READ */)) ? ERROR_SUCCESS : ERROR_NO_SYSTEM_RESOURCES;
 }
 /* RegCreateKeyEx's SECURITY_ATTRIBUTES: the inherit flag, and a new key keeps the descriptor */
 static LONG create_key_sa(HANDLE k, const char16_t *sub, const u16 &cls, DWORD opt, DWORD sam, void *sa, HANDLE *out, DWORD *disp)
