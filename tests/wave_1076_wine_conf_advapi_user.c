@@ -163,6 +163,14 @@ static void test_message_windows(void)
     SetLastError(SENTINEL);
     CHECK(!IsWindowVisible(root) && GetLastError() == SENTINEL, "root not visible gle=%lu", GetLastError());
     CHECK(IsWindowEnabled(root), "root enabled");
+    HWND mchild = CreateWindowExA(0, "w1076", "w1076 message child", WS_CHILD | WS_VISIBLE, 0, 0, 10, 10,
+                                  HWND_MESSAGE, NULL, GetModuleHandleA(NULL), NULL);
+    CHECK(mchild && !IsWindowVisible(mchild), "WS_CHILD message window not visible %p", mchild);
+    if (mchild) DestroyWindow(mchild);
+    UINT rl = RealGetWindowClassA(root, cls, sizeof cls);
+    CHECK(rl == 7 && !strcmp(cls, "Message"), "RealGetWindowClassA root %u '%s' gle=%lu", rl, cls, GetLastError());
+    rl = RealGetWindowClassW(root, wcls, 32);
+    CHECK(rl == 7 && !wcscmp(wcls, L"Message"), "RealGetWindowClassW root %u gle=%lu", rl, GetLastError());
 
     static const struct { int off; LONG_PTR want; DWORD err; } t[] = {
         { GWLP_USERDATA, 0, 0 }, { GWL_STYLE, WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN, 0 }, { GWL_EXSTYLE, 0, 0 },
@@ -178,6 +186,9 @@ static void test_message_windows(void)
     CHECK(ds == (LONG)(WS_POPUP | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN) && GetLastError() == SENTINEL, "desktop style %lx", ds);
     SetLastError(SENTINEL);
     CHECK(!GetWindowLongPtrW(GetDesktopWindow(), GWLP_WNDPROC) && GetLastError() == ERROR_ACCESS_DENIED, "desktop wndproc gle=%lu", GetLastError());
+    /* GWL_STYLE through GetWindowLongPtr is zero-extended on x64 (WS_POPUP is bit 31) */
+    CHECK((ULONG_PTR)GetWindowLongPtrW(top, GWL_STYLE) == (DWORD)GetWindowLongW(top, GWL_STYLE), "popup style zero-extended");
+    CHECK((ULONG_PTR)GetWindowLongPtrA(GetDesktopWindow(), GWL_STYLE) == (DWORD)ds, "desktop style zero-extended");
 #ifdef _WIN64
     SetLastError(SENTINEL);
     CHECK(!GetWindowLongA(root, GWLP_HINSTANCE) && GetLastError() == ERROR_INVALID_INDEX, "32-bit GWLP_HINSTANCE gle=%lu", GetLastError());

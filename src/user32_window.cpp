@@ -466,8 +466,8 @@ void tt_user_bind_popup_parent(HWND h, HWND tool_hwnd)
 bool tt_user32::shown_on_screen(const tt_window *w)
 {
     for (int d = 0; w && d < 64; d++) {
-        if (!w->visible || w->no_redraw) return false;
-        if (!(tt_is_child(w))) return !w->message_only;   /* the message root is never visible (IsWindowVisible: FALSE) */
+        if (!w->visible || w->no_redraw || w->message_only) return false;   /* under the message root: never visible */
+        if (!(tt_is_child(w))) return true;
         w = tt_window_get(w->parent);
     }
     return w == nullptr || w->visible;

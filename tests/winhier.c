@@ -74,7 +74,8 @@ static void test_enum(void)
     CHECK(FindWindowExW(A, NULL, L"static", L"c2") == C2);
     CHECK(FindWindowExA(A, D, "static", NULL) == NULL);
     CHECK(FindWindowExA(HWND_MESSAGE, NULL, "WinHierMsgOnly", NULL) == M);
-    CHECK(FindWindowA("WinHierMsgOnly", NULL) == NULL);             /* message-only windows are not top-level */
+    CHECK(FindWindowA("WinHierMsgOnly", NULL) == M);                /* after the top-level ones (Win11 26100) */
+    CHECK(FindWindowExA(GetDesktopWindow(), NULL, "WinHierMsgOnly", NULL) == NULL);   /* desktop children only */
     CHECK(FindWindowA("WinHierTest", "A") == A);
     CHECK(FindWindowExA(NULL, B, "WinHierTest", NULL) == A);        /* after B in z-order */
     CHECK(FindWindowExA(GetDesktopWindow(), NULL, "WinHierTest", "B") == B);

@@ -592,8 +592,10 @@ static int msg_child(HWND h)
     CHECK(FindWindowExW(NULL, h, L"XwTestClass", NULL) == NULL);  /* nothing after it */
     CHECK(FindWindowW(L"XwTestClass", L"other title") == NULL);
     CHECK(FindWindowExW(HWND_MESSAGE, NULL, L"XwTestClass", NULL) == NULL);   /* not message-only */
-    CHECK(FindWindowExW(HWND_MESSAGE, NULL, L"XwMsgOnly", NULL) != NULL);     /* the parent's message-only one */
-    CHECK(FindWindowW(L"XwMsgOnly", NULL) == NULL);                          /* FindWindow skips them */
+    HWND mo = FindWindowExW(HWND_MESSAGE, NULL, L"XwMsgOnly", NULL);
+    CHECK(mo != NULL);                                                       /* the parent's message-only one */
+    CHECK(FindWindowW(L"XwMsgOnly", NULL) == mo);                            /* after the top-level ones (Win11 26100) */
+    CHECK(FindWindowExW(GetDesktopWindow(), NULL, L"XwMsgOnly", NULL) == NULL);   /* desktop children only */
     LPARAM e[2] = { (LPARAM)h, 0 }; CHECK(EnumWindows(find_kid, (LPARAM)e) && e[1]);
     DWORD pid; DWORD tid = GetWindowThreadProcessId(h, &pid);
     e[1] = 0; CHECK(EnumThreadWindows(tid, find_kid, (LPARAM)e) && e[1]);

@@ -903,8 +903,8 @@ static LONG_PTR get_window_long(HWND h, int idx, size_t size, bool unicode = tru
         if (foreign(h, &xi)) {
             if (size < sizeof(LONG_PTR) && ptr_only_window_index(idx)) { tt_set_last_error(ERROR_INVALID_INDEX); return 0; }
             switch (idx) {
-            case GWL_STYLE: return (LONG)xi.style;
-            case GWL_EXSTYLE: return (LONG)xi.exstyle;
+            case GWL_STYLE: return (DWORD)xi.style;
+            case GWL_EXSTYLE: return (DWORD)xi.exstyle;
             case GWLP_HWNDPARENT: return (LONG_PTR)(xi.parent ? xi.parent : xi.owner);
             case GWL_ID: return (LONG_PTR)xi.id;
             case GWLP_USERDATA: return (LONG_PTR)xi.userdata;
@@ -916,7 +916,7 @@ static LONG_PTR get_window_long(HWND h, int idx, size_t size, bool unicode = tru
         if (desk || h == HWND_FROM_INDEX(MESSAGE_INDEX)) {   /* the desktop and the message root: popups of no one, no procedure of ours */
             if (size < sizeof(LONG_PTR) && ptr_only_window_index(idx)) { tt_set_last_error(ERROR_INVALID_INDEX); return 0; }
             switch (idx) {
-            case GWL_STYLE: return (LONG)(WS_POPUP | 0x04000000 /* WS_CLIPSIBLINGS */ | 0x02000000 /* WS_CLIPCHILDREN */ | (desk ? WS_VISIBLE : 0));
+            case GWL_STYLE: return (DWORD)(WS_POPUP | 0x04000000 /* WS_CLIPSIBLINGS */ | 0x02000000 /* WS_CLIPCHILDREN */ | (desk ? WS_VISIBLE : 0));
             case GWL_EXSTYLE: case GWLP_HWNDPARENT: case GWL_ID: case GWLP_USERDATA: case GWLP_HINSTANCE: return 0;
             default: tt_set_last_error(idx >= 0 ? ERROR_INVALID_INDEX : ERROR_ACCESS_DENIED); return 0;
             }
@@ -929,8 +929,8 @@ static LONG_PTR get_window_long(HWND h, int idx, size_t size, bool unicode = tru
     case GWLP_HINSTANCE: return (LONG_PTR)w->inst;
     case GWLP_HWNDPARENT: return (LONG_PTR)(w->parent ? w->parent : w->owner);
     case GWL_ID: return w->id;
-    case GWL_STYLE: return (LONG)w->style;
-    case GWL_EXSTYLE: return (LONG)w->exstyle;
+    case GWL_STYLE: return (DWORD)w->style;   /* zero-extended on x64 like Windows (WS_POPUP is bit 31) */
+    case GWL_EXSTYLE: return (DWORD)w->exstyle;
     case GWLP_USERDATA: return w->userdata;
     case -2: return (LONG_PTR)(w->cls && w->cls->atom ? w->cls->atom : 1);   /* internal Win11 win32k window header slots */
     case -1: return (LONG_PTR)(w->style | 1u);
