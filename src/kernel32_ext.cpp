@@ -442,7 +442,11 @@ static WINAPI DWORD tt_SearchPathA(const char *path, const char *file, const cha
     if (!len || !buf) return (DWORD)wide_to_ansi(w, (int)n, NULL, 0);
     DWORD saved = tt_get_last_error();
     int r = wide_to_ansi(w, (int)n, buf, (int)(len > 0x7FFFFFFFu ? 0x7FFFFFFFu : len));
-    if (!r) { tt_set_last_error(saved); return (DWORD)wide_to_ansi(w, (int)n, NULL, 0); }
+    if (!r) {
+        if (tt_get_last_error() != ERROR_INSUFFICIENT_BUFFER) return 0;   /* out of memory: not a size */
+        tt_set_last_error(saved);
+        return (DWORD)wide_to_ansi(w, (int)n, NULL, 0);
+    }
     if (part) { char *s = strrchr(buf, '\\'); *part = s ? s + 1 : buf; }
     return (DWORD)r - 1;
 }

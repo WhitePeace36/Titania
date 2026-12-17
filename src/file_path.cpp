@@ -903,7 +903,9 @@ static WINAPI DWORD tt_GetFullPathNameA(LPCSTR in, DWORD n, LPSTR buf, LPSTR *fi
     if (!tt_safe_cstrnlen(in, 32768, &in_len)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     if (!in_len) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return 0; }
     tt::AU u(in, tt_file_cp());
-    WCHAR *fpw = NULL, *w = tt_u2w(u, -1), *f = w ? full_path_w(w, &fpw) : NULL;
+    WCHAR *fpw = NULL, *w = tt_u2w(u, -1);
+    if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    WCHAR *f = full_path_w(w, &fpw);
     free(w);
     if (!f) return 0;
     /* the ANSI function goes through a MAX_PATH buffer on Windows (LongPathsEnabled is 0 by default, also for a
@@ -912,7 +914,8 @@ static WINAPI DWORD tt_GetFullPathNameA(LPCSTR in, DWORD n, LPSTR buf, LPSTR *fi
     bool has_file = fpw != NULL;
     char *full = tt_w2u(f, -1);
     free(f);
-    DWORD r = full ? copy_out_a(full, buf, n) : 0;
+    if (!full) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    DWORD r = copy_out_a(full, buf, n);
     free(full);
     if (file && r && r < n) {
         char *s = NULL;
@@ -2075,11 +2078,13 @@ static WINAPI UINT tt_GetTempFileNameA(LPCSTR dir, LPCSTR pre, UINT unique, LPST
     UINT r = u16_GetTempFileName(dw, pw, unique, o, &created);
     if (!r) return 0;
     char *u = tt_w2u(o, -1);
+    DWORD cl = u ? copy_out_a(u, out, MAX_PATH) : 0;
     /* a multi-byte code page can make the ANSI name longer than MAX_PATH: fail, never a cut name */
-    if (!u || copy_out_a(u, out, MAX_PATH) >= MAX_PATH) {
+    if (!cl || cl >= MAX_PATH) {
         if (created && u) u8_DeleteFile(u);
         free(u);
-        tt_set_last_error(111 /* ERROR_BUFFER_OVERFLOW */);
+        /* after DeleteFile, which would overwrite it */
+        tt_set_last_error(!cl ? ERROR_NOT_ENOUGH_MEMORY : 111 /* ERROR_BUFFER_OVERFLOW */);
         return 0;
     }
     free(u);
