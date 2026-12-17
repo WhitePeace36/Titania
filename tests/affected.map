@@ -2924,3 +2924,16 @@ src/oleaut32_typelib.cpp  ^(typelib|oleaut32|wave_1058_audit35_com_oleaut)\b
 tests/wave_1060_audit36_ntdll_reg.c ^wave_1060_audit36_ntdll_reg\b
 src/registry.cpp          ^wave_1060_audit36_ntdll_reg\b
 src/ntdll.cpp             ^wave_1060_audit36_ntdll_reg\b
+# wave_1066: Win11 26100 Sweep 85/86: sparse/reparse/volume, pipes on files, temp path, disk free, ACE flags, token dup, WER
+tests/wave_1066_sweep85_86_core.c ^wave_1066_sweep85_86_core\b
+src/misc.cpp              ^wave_1066_sweep85_86_core\b
+src/file.cpp              ^wave_1066_sweep85_86_core\b
+src/file_reparse.cpp      ^wave_1066_sweep85_86_core\b
+src/file_path.cpp         ^wave_1066_sweep85_86_core\b
+src/shell_fileop.cpp      ^wave_1066_sweep85_86_core\b
+src/pipe.cpp              ^wave_1066_sweep85_86_core\b
+src/security.cpp          ^wave_1066_sweep85_86_core\b
+src/security_access.cpp   ^wave_1066_sweep85_86_core\b
+src/security_sd.cpp       ^wave_1066_sweep85_86_core\b
+src/kernel32_ext.cpp      ^wave_1066_sweep85_86_core\b
+src/wer.cpp               ^wave_1066_sweep85_86_core\b

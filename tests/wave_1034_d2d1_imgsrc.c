@@ -26,7 +26,6 @@ static int failures, checks;
 #define COUNT(a) ((int)(sizeof(a) / sizeof *(a)))
 #define WRONG_FACTORY ((HRESULT)0x88990012)
 #define WRONG_RESOURCE_DOMAIN ((HRESULT)0x88990015)
-#define UNSUPPORTED_PIXEL_FORMAT ((HRESULT)0x88982F80)
 
 DEFINE_GUID(IID_DC2, 0x394ea6a3, 0x0c34, 0x4321, 0x95, 0x0b, 0x6c, 0xa2, 0x0f, 0x0b, 0xe6, 0xc7);
 DEFINE_GUID(IID_ImageSource, 0xc9b664e5, 0x74a1, 0x4378, 0x9a, 0xc2, 0xee, 0xfc, 0x37, 0xa3, 0xf4, 0xd8);
@@ -152,10 +151,10 @@ static void test_dxgi_args(ID3D11Texture2D *tex)
     ok(create(dc, &s, 1, 0, 2, &is) == E_INVALIDARG && !is, "a bad option");
     is = GARBAGE;
     HRESULT hr = create(dc, two, 2, 0, 0, &is);
-    ok(hr == UNSUPPORTED_PIXEL_FORMAT && !is, "two RGB surfaces are no planar image: %#lx", hr);
+    ok(hr == E_INVALIDARG && !is, "two RGB surfaces are no planar image (Win11): %#lx", hr);
     is = GARBAGE;
     hr = create(dc, &s, 1, 1 /* RGB_FULL_G10_NONE_P709 */, 0, &is);
-    ok(hr == UNSUPPORTED_PIXEL_FORMAT && !is, "8-bit sRGB pixels in a linear colour space: %#lx", hr);
+    ok(hr == E_INVALIDARG && !is, "8-bit sRGB pixels in a linear colour space (Win11): %#lx", hr);
     is = GARBAGE;
     hr = create(dc, &s, 1, 0, 1 /* LOW_QUALITY_PRIMARY_CONVERSION */, &is);
     ok(hr == S_OK && is && is != GARBAGE, "LOW_QUALITY_PRIMARY_CONVERSION: %#lx", hr);

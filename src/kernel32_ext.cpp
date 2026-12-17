@@ -3040,7 +3040,7 @@ static WINAPI LONG tt_WerSetFlags(DWORD f) { __atomic_store_n(&wer_flags, f, __A
 /* the calling process only: another process's flags live in its own memory */
 static WINAPI LONG tt_WerGetFlags(HANDLE p, DWORD *f)
 {
-    if (!f || !tt_mem_writable(f, sizeof(*f))) return wer_invalidarg;
+    if (!p || !f || !tt_mem_writable(f, sizeof(*f))) return wer_invalidarg;
     typedef DWORD (WINAPI *gpid_t)(HANDLE);
     static void *gpid_slot_; gpid_t const gpid = (gpid_t)tt_cached_builtin(&gpid_slot_, "kernel32", "GetProcessId");
     if (p != (HANDLE)(LONG_PTR)-1) {
@@ -3064,7 +3064,7 @@ static WINAPI LONG tt_WerUnregisterMemoryBlock(void *p)
 /* type: WerRegFileTypeUserDocument 1, WerRegFileTypeOther 2; flags: WER_FILE_DELETE_WHEN_DONE 1, ANONYMOUS_DATA 2, COMPRESSED 4 */
 static WINAPI LONG tt_WerRegisterFile(const WCHAR *f, int t, DWORD fl)
 {
-    if (!f || !*f || tt_wcslen(f) >= MAX_PATH || t < 1 || t > 2 || (fl & ~7u)) return wer_invalidarg;
+    if (!f || tt_wcslen(f) >= MAX_PATH || t < 1 || t > 2 || (fl & ~7u)) return wer_invalidarg;   /* "" is taken (Win11) */
     return wer_add(wer_regs, 512, { nullptr, 0, (const char16_t *)f, nullptr }, wer_same_file);
 }
 static WINAPI LONG tt_WerUnregisterFile(const WCHAR *f)

@@ -2587,7 +2587,9 @@ static int test_reparse_points(void)
         SetLastError(0xdeadbeef);
         RPCHECK(!rp_get(h, rp, 7, &got) && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
         SetLastError(0xdeadbeef);
-        RPCHECK(!rp_get(h, rp, 12, &got) && GetLastError() == ERROR_MORE_DATA && got == 12 && *(ULONG *)rp == 0xA000000C);
+        RPCHECK(!rp_get(h, rp, 12, &got) && GetLastError() == ERROR_INSUFFICIENT_BUFFER);   /* under sizeof(REPARSE_DATA_BUFFER) (Win11) */
+        SetLastError(0xdeadbeef);
+        RPCHECK(!rp_get(h, rp, 24, &got) && GetLastError() == ERROR_MORE_DATA && got == 24 && *(ULONG *)rp == 0xA000000C);
         RPCHECK(rp_get(h, rp, sizeof rp, &got) && got == 20 + 2 * 2 * 9 && *(ULONG *)rp == 0xA000000C && *(USHORT *)(rp + 4) == got - 8 &&
                 *(ULONG *)(rp + 16) == 1 /* SYMLINK_FLAG_RELATIVE */ && *(USHORT *)(rp + 10) == 18 && *(USHORT *)(rp + 14) == 18 &&
                 !memcmp(rp + 20 + *(USHORT *)(rp + 8), L"..\\rp_out", 18) && !memcmp(rp + 20 + *(USHORT *)(rp + 12), L"..\\rp_out", 18));
@@ -2602,7 +2604,7 @@ static int test_reparse_points(void)
         typedef LONG (WINAPI *fsc_fn)(HANDLE, HANDLE, void *, void *, IOSB *, ULONG, void *, ULONG, void *, ULONG);
         fsc_fn fsc = (fsc_fn)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtFsControlFile");
         HANDLE ev = CreateEventA(NULL, TRUE, FALSE, NULL);
-        RPCHECK(fsc && fsc(h, ev, NULL, NULL, &io, 0x900A8, NULL, 0, rp, 12) == (LONG)0x80000005 && io.Information == 12 && WaitForSingleObject(ev, 0) == WAIT_OBJECT_0);
+        RPCHECK(fsc && fsc(h, ev, NULL, NULL, &io, 0x900A8, NULL, 0, rp, 24) == (LONG)0x80000005 && io.Information == 24 && WaitForSingleObject(ev, 0) == WAIT_OBJECT_0);
         CloseHandle(ev);
         CloseHandle(h);
     }

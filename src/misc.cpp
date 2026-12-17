@@ -1829,7 +1829,10 @@ static DWORD fd_dosattrib(int fd)
 {
     char v[32];
     ssize_t n = fgetxattr(fd, "user.DOSATTRIB", v, sizeof v - 1);
-    if (n <= 0) return 0;
+    if (n <= 0) {   /* none stored: a file is ARCHIVE (attrs_from_stat; bug: FSCTL_SET_SPARSE dropped it) */
+        struct stat st;
+        return !fstat(fd, &st) && S_ISDIR(st.st_mode) ? 0 : 0x20;
+    }
     v[n] = 0;
     return (DWORD)strtoul(v, nullptr, 0);
 }
@@ -1866,6 +1869,30 @@ static bool allocated_ranges(int fd, int64_t off, int64_t len, BYTE *out, DWORD 
     }
     close(sfd);
     return ok;
+}
+/* GetCompressedFileSize of a sparse file: the bytes QUERY_ALLOCATED_RANGES reports (whole 64 KB units, within the
+ * file); -1 when fd is not a sparse file */
+int64_t tt_sparse_allocated(int fd)
+{
+    struct stat st;
+    if (!(fd_dosattrib(fd) & 0x200) || fstat(fd, &st)) return -1;
+    char path[40];
+    snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
+    int sfd = open(path, O_RDONLY | O_CLOEXEC);   /* its own file offset for the seeks */
+    if (sfd < 0) return -1;
+    int64_t sum = 0, done = 0;
+    for (int64_t pos = 0; pos < st.st_size;) {
+        off_t d = lseek(sfd, pos, SEEK_DATA);
+        if (d < 0 || d >= st.st_size) break;
+        off_t hole = lseek(sfd, d, SEEK_HOLE);
+        if (hole < 0) hole = st.st_size;
+        int64_t a = std::max<int64_t>((int64_t)d & ~(int64_t)0xFFFF, done);
+        int64_t b = std::min<int64_t>(((int64_t)hole + 0xFFFF) & ~(int64_t)0xFFFF, st.st_size);
+        if (b > a) { sum += b - a; done = b; }
+        pos = hole;
+    }
+    close(sfd);
+    return sum;
 }
 /* File-system FSCTLs shared by DeviceIoControl and NtFsControlFile (when NtFsControlFile is hooked and chains).
  * Returns true if the code was handled (setting *st_out and *info_out), false to fall through. */
@@ -1914,22 +1941,33 @@ bool tt_file_fsctl(tt_object *f, ULONG c, const void *i, ULONG in, void *o, ULON
         struct stat st;
         if (fstat(f->u.file.fd, &st)) return ret((NTSTATUS)(0xC0070000u | tt_errno_to_win(errno)));
         int64_t off = z[0], beyond = std::min<int64_t>(z[1], st.st_size);
-        if (off < beyond) {
-            int64_t len = beyond - off;
-            if (fallocate(f->u.file.fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)off, (off_t)len) != 0) {
-                int fe = errno;
-                if (fe != EOPNOTSUPP && fe != ENOSYS && fe != EINVAL) return ret((NTSTATUS)(0xC0070000u | tt_errno_to_win(fe)));
-                static const BYTE zeros[65536] = {};
-                int64_t pos = off;
-                while (pos < beyond) {
-                    size_t chunk = (size_t)std::min<int64_t>(beyond - pos, (int64_t)sizeof zeros);
-                    ssize_t w;
-                    do w = pwrite(f->u.file.fd, zeros, chunk, (off_t)pos); while (w < 0 && errno == EINTR);
-                    if (w <= 0) return ret((NTSTATUS)(0xC0070000u | tt_errno_to_win(w < 0 ? errno : EIO)));
-                    pos += w;
-                }
+        int fd = f->u.file.fd;
+        auto write_zeros = [fd](int64_t pos, int64_t end) -> int {
+            static const BYTE zeros[65536] = {};
+            while (pos < end) {
+                size_t chunk = (size_t)std::min<int64_t>(end - pos, (int64_t)sizeof zeros);
+                ssize_t w;
+                do w = pwrite(fd, zeros, chunk, (off_t)pos); while (w < 0 && errno == EINTR);
+                if (w <= 0) return w < 0 ? errno : EIO;
+                pos += w;
             }
+            return 0;
+        };
+        /* NTFS frees only the whole 64 KB allocation units of a sparse file and writes zeros into the rest of the
+         * range (allocating it: QUERY_ALLOCATED_RANGES then lists that unit); a file that is not sparse is zeroed */
+        bool sparse = fd_dosattrib(fd) & 0x200;
+        int64_t a = sparse ? (off + 0xFFFF) & ~(int64_t)0xFFFF : off, b = sparse ? beyond & ~(int64_t)0xFFFF : beyond;
+        int e = 0;
+        if (off < beyond && a >= b) e = write_zeros(off, beyond);
+        else if (off < beyond) {
+            if (fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)a, (off_t)(b - a)) != 0) {
+                e = errno;
+                if (e == EOPNOTSUPP || e == ENOSYS || e == EINVAL) e = write_zeros(a, b);
+            }
+            if (!e) e = write_zeros(off, a);
+            if (!e) e = write_zeros(b, beyond);
         }
+        if (e) return ret((NTSTATUS)(0xC0070000u | tt_errno_to_win(e)));
         return ret(0, 0);
     }
     if (plain && c == 0x940CF) {   /* FSCTL_QUERY_ALLOCATED_RANGES: FILE_ALLOCATED_RANGE_BUFFER in, an array of them out */

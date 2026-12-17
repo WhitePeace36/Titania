@@ -646,7 +646,7 @@ static void test_tdh(void)
     /* Manifest from memory & payload filters */
     const char fake_xml[] = "<instrumentationManifest/>";
     CHECK(pLoadMem(NULL, 10) == ERROR_INVALID_PARAMETER);
-    CHECK(pLoadMem(fake_xml, sizeof fake_xml) == ERROR_SUCCESS);
+    CHECK(pLoadMem(fake_xml, sizeof fake_xml) == 1465 /* ERROR_XML_PARSE_ERROR: binary manifests only (Win11) */);
 
     EVENT_DESCRIPTOR pf_ed; EventDescCreate(&pf_ed, 1, 0, 0, 4, 0, 0, 0);
     payload_pred_t pred = { (WCHAR *)L"FieldA", 0, (WCHAR *)L"Value1" };

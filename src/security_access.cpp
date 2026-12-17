@@ -1403,7 +1403,7 @@ bool lsa_read_rights_for_sid(const std::u16string &subkey, std::vector<std::u16s
 /* ------------------------------------------------------------------ the ntdll token calls (they were unresolved: 0 = success, nothing done) */
 
 typedef LONG NTSTATUS_S;
-/* NtDuplicateToken: the level comes from OBJECT_ATTRIBUTES.SecurityQualityOfService (none: anonymous) */
+/* NtDuplicateToken: the level comes from OBJECT_ATTRIBUTES.SecurityQualityOfService (none: the source's, else anonymous) */
 struct obj_attrs_ { ULONG Length; void *root, *name; ULONG attrs; void *sd, *qos; };
 static WINAPI NTSTATUS_S tt_NtDuplicateToken(HANDLE src, DWORD access, obj_attrs_ *oa, BOOLEAN effective, int type, HANDLE *out)
 {
@@ -1425,10 +1425,13 @@ static WINAPI NTSTATUS_S tt_NtDuplicateToken(HANDLE src, DWORD access, obj_attrs
             level = (int)qos[1];   /* SECURITY_QUALITY_OF_SERVICE { Length, ImpersonationLevel, ... } */
         }
     }
+    if (type != 1 && type != 2) return (NTSTATUS_S)0xC000000D;   /* before the source handle (Win11) */
     {
         DWORD err = 0;
         token *chk = token_of(src, 0x2 /* TOKEN_DUPLICATE */, &err);
         if (!chk) return token_err_to_nt(src, err);
+        /* no SQOS: an impersonation token keeps its level (Win11; bug: it became anonymous) */
+        if (!(has_oa && local_oa.qos) && (chk->kind >> 8 & 0xFF) == 2) level = (int)(chk->kind & 0xFF);
         token_unref(chk);
     }
     /* the new token is an object created with these attributes (ObCreateObject), after the source handle */

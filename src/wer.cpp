@@ -28,7 +28,7 @@ constexpr LONG WER_E_ENVVAR_NOT_FOUND     = (LONG)0x800700CBu; /* HRESULT_FROM_W
 constexpr LONG WER_E_LENGTH_EXCEEDED_     = (LONG)0x80070503u; /* HRESULT_FROM_WIN32(ERROR_PARAMETER_QUOTA_EXCEEDED) */
 constexpr LONG WER_E_OUTOFMEMORY_         = (LONG)0x8007000Eu;
 constexpr LONG WER_E_NO_MORE_FILES_       = (LONG)0x80070012u; /* HRESULT_FROM_WIN32(ERROR_NO_MORE_FILES) */
-constexpr LONG WER_E_FILE_NOT_FOUND_      = (LONG)0x80070002u;
+constexpr LONG WER_E_PATH_NOT_FOUND_      = (LONG)0x80070003u;   /* no such report folder (Win11) */
 constexpr LONG WER_E_INSUFFICIENT_BUFFER_ = (LONG)0x8007007Au; /* HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) */
 
 constexpr size_t WER_MAX_EVENT_NAME_LEN    = 64;
@@ -483,6 +483,8 @@ static WINAPI LONG tt_WerReportCreate(const WCHAR *pwzEventType, int repType,
         }
         if (!tt_mem_readable(pReportInformation, sz)) return bad();
     }
+    /* 64 characters pass the length check but not the copy into WCHAR[64] (Win11: STRSAFE_E_INSUFFICIENT_BUFFER) */
+    if (ev.size() == WER_MAX_EVENT_NAME_LEN) return (LONG)0x8007007Au;
 
     auto rep = std::make_shared<WerReport>();
     rep->event_type = std::move(ev);
@@ -569,7 +571,8 @@ static WINAPI LONG tt_WerReportAddFile(HANDLE hReportHandle, const WCHAR *pwzPat
     if (dwFileFlags & ~WER_FILE_ALLOWED_FLAGS) return WER_E_INVALIDARG;
 
     size_t len = 0;
-    if (!tt_safe_wcsnlen(pwzPath, 32768, &len) || len == 0) return WER_E_INVALIDARG;
+    if (!tt_safe_wcsnlen(pwzPath, 32768, &len)) return WER_E_INVALIDARG;
+    if (!len) return (LONG)0x8007007Bu;   /* HRESULT_FROM_WIN32(ERROR_INVALID_NAME) (Win11) */
 
     WerFileEntry entry;
     entry.path.assign((const char16_t *)pwzPath, len);
@@ -956,7 +959,8 @@ static WINAPI LONG tt_WerStoreOpen(DWORD repStoreType, HANDLE *phReportStore)
     static const DWORD internal_type[E_STORE_INVALID_] = { 1, 0, 3, 2 };
     if (!phReportStore || !tt_mem_writable(phReportStore, sizeof(HANDLE))) return WER_E_INVALIDARG;
     *phReportStore = nullptr;
-    if (repStoreType >= E_STORE_INVALID_) return WER_E_INVALIDARG;
+    /* Win11 opens only the machine stores here: the user stores are E_INVALIDARG (WerpOpenUser* still open them) */
+    if (repStoreType >= E_STORE_INVALID_ || repStoreType < 2 /* E_STORE_MACHINE_ARCHIVE */) return WER_E_INVALIDARG;
     return open_wer_store(internal_type[repStoreType], phReportStore);
 }
 
@@ -981,7 +985,7 @@ static LONG store_next_key(HANDLE hReportStore, const WCHAR **ppszReportKey, boo
     if (have) key = st->keys[st->key_pos++];
     pthread_mutex_unlock(&wer_table_lock);
     if (!started) return store_next_key(hReportStore, ppszReportKey, true);   /* Next before First: from the start */
-    if (!have) return WER_E_NO_MORE_FILES_;
+    if (!have) return restart ? WER_S_OK : WER_E_NO_MORE_FILES_;   /* an empty store: First is S_OK with no key (Win11) */
     WCHAR *out = wer_out_string(key);
     if (!out) return WER_E_OUTOFMEMORY_;
     *ppszReportKey = out;
@@ -1014,7 +1018,7 @@ static LONG store_query_metadata(HANDLE hReportStore, const WCHAR *pszReportKey,
     if (!st || !out || !tt_mem_writable(out, out_size) || !read_report_key(pszReportKey, key)) return WER_E_INVALIDARG;
     std::string dir = store_report_dir(st, key);
     std::unordered_map<std::string, std::u16string> kv;
-    if (dir.empty() || !parse_report_wer(report_wer_path(dir), kv)) return WER_E_FILE_NOT_FOUND_;
+    if (dir.empty() || !parse_report_wer(report_wer_path(dir), kv)) return WER_E_PATH_NOT_FOUND_;
     const std::u16string none;
     auto get = [&](const char *k) -> const std::u16string & { auto it = kv.find(k); return it == kv.end() ? none : it->second; };
 
@@ -1123,7 +1127,7 @@ static WINAPI LONG tt_WerStoreUploadReport(HANDLE hReportStore, const WCHAR *psz
     std::string key;
     if (!st || !read_report_key(pszReportKey, key)) return WER_E_INVALIDARG;
     if (pSubmitResult && !tt_mem_writable(pSubmitResult, sizeof(int))) return WER_E_INVALIDARG;
-    if (store_report_dir(st, key).empty()) return WER_E_FILE_NOT_FOUND_;
+    if (store_report_dir(st, key).empty()) return WER_E_PATH_NOT_FOUND_;
     if (pSubmitResult) *pSubmitResult = WER_SUBMIT_DISABLED_;
     return WER_S_OK;
 }
