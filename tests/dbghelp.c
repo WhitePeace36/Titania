@@ -204,8 +204,13 @@ static void test_walk(void)
     CHECK(nframes >= 4);
     char n0[64] = "", n1[64] = "", n2[64] = "", n3[64] = "";
     name_at(frames[0], n0, sizeof n0); name_at(frames[1], n1, sizeof n1); name_at(frames[2], n2, sizeof n2); name_at(frames[3], n3, sizeof n3);
-    if (strcmp(n0, "dbg_walk_c") || strcmp(n1, "dbg_walk_b") || strcmp(n2, "dbg_walk_a")) printf("  walk: %s %s %s %s\n", n0, n1, n2, n3);
-    CHECK(!strcmp(n0, "dbg_walk_c") && !strcmp(n1, "dbg_walk_b") && !strcmp(n2, "dbg_walk_a"));
+#ifdef _WIN64
+    int walk_ok = !strcmp(n0, "dbg_walk_c") && !strcmp(n1, "dbg_walk_b") && !strcmp(n2, "dbg_walk_a");
+#else   /* i386 RtlCaptureContext reports the caller's caller (EBP chain), like Windows */
+    int walk_ok = !strcmp(n0, "dbg_walk_b") && !strcmp(n1, "dbg_walk_a");
+#endif
+    if (!walk_ok) printf("  walk: %s %s %s %s\n", n0, n1, n2, n3);
+    CHECK(walk_ok);
     STACKFRAME64 f; memset(&f, 0, sizeof f);
     CONTEXT c = captured;
     SetLastError(0xdeadbeef);

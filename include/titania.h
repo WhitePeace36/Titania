@@ -1022,6 +1022,14 @@ static inline bool tt_safe_cwcsnlen(const WCHAR *p, size_t max_chars, size_t *le
     return true;
 }
 #define TT_X(n) { #n, (void *)tt_##n }
+/* A CRT export that calls the program back (qsort's comparator), which may throw through it: on x64 the export is seh_asm.S's
+ * SEH_PASS stub around name##_body, which keeps the caller's context for the exception walk (tt_seh_host_call_enter);
+ * i386 walks the fs:[0] chain, host frames are no obstacle there. */
+#if TT_64
+#define TT_SEH_PASS_API(ret, name, args) extern "C" CDECL ret name args; extern "C" CDECL ret name##_body args; CDECL ret name##_body args
+#else
+#define TT_SEH_PASS_API(ret, name, args) static CDECL ret name args
+#endif
 #define TT_EXPORTS(dllname, tag, ...)                                                     \
     static const tt_export tt_exp_##tag[] = { __VA_ARGS__ };                                 \
     static tt_export_table tt_tab_##tag = { dllname, tt_exp_##tag,                           \
@@ -1945,7 +1953,10 @@ const uint8_t *tt_xstate_ymm_in(const CONTEXT *c, uint8_t *out, NTSTATUS *st);  
 uint8_t *tt_fx_ymmh(uint8_t *fx, bool write);                            /* a signal frame's AVX area */
 uint8_t *tt_uc_ymmh(void *uc, bool write);                               /* ... of a ucontext (seh.cpp, seh32.cpp) */
 void tt_xstate_fault(CONTEXT *c, uint8_t *xs, const uint8_t *ymmh);      /* a fault's context: CONTEXT_XSTATE */
+const uint8_t *tt_xstate_raise_ymmh(uint8_t *buf);                      /* a raise's live YMM upper halves (256 B), NULL: no AVX */
+void tt_xstate_raise(CONTEXT *c, const uint8_t *ymmh);                   /* a raise's context: CONTEXT_XSTATE behind it */
 void tt_ymmh_save(uint8_t *p);                                           /* the live registers */
+extern "C" WINAPI void tt_capture_context_self(CONTEXT *c);             /* seh_asm.S: as if it returned (RtlCaptureContext i386: the caller's caller) */
 void tt_ymmh_load(const uint8_t *p);
 #ifdef __x86_64__
 void tt_self_context_init(tt_self_context *self);

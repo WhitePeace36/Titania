@@ -843,10 +843,8 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
             std::reverse(list.begin(), list.end());   /* tt_threads is LIFO: creation order, as PssWalkSnapshot's */
 
             DWORD my_tid = tt_thread_has_teb() ? tt_thread_id(tt_current()) : 0;
-            typedef void (WINAPI *rcap_t)(CONTEXT *);
             typedef HANDLE (WINAPI *ot_t)(DWORD, BOOL, DWORD);
             typedef BOOL (WINAPI *gtc_t)(HANDLE, CONTEXT *);
-            K32(rcap, rcap_t, "RtlCaptureContext");
             K32(ot, ot_t, "OpenThread");
             K32(gtc, gtc_t, "GetThreadContext");
             for (const auto &ti : list) {
@@ -866,8 +864,8 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
                     memset(&c, 0, sizeof c);
                     c.ContextFlags = ctx_flags ? ctx_flags : (TT_64 ? 0x0010001Fu : 0x0001001Fu);
                     bool ctx_ok = false;
-                    if (ti.tid == my_tid && rcap) {
-                        rcap(&c);
+                    if (ti.tid == my_tid) {
+                        tt_capture_context_self(&c);
                         ctx_ok = true;
                     } else if (ot && gtc) {
                         HANDLE ht = ot(0x0008 /* THREAD_GET_CONTEXT */, FALSE, ti.tid);

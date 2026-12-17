@@ -5405,7 +5405,7 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
             if (id == self_tid) {
                 alignas(16) CONTEXT c = {};
                 c.ContextFlags = TT_64 ? 0x10001Fu : 0x1003Fu;
-                api<void (WINAPI *)(CONTEXT *)>("kernel32", "RtlCaptureContext")(&c);
+                tt_capture_context_self(&c);
                 c.ContextFlags |= TT_64 ? 0x10001Fu : 0x1003Fu;     /* CONTEXT_ALL */
                 t.ctx = c;
             } else {

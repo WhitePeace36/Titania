@@ -2213,7 +2213,7 @@ BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set, tt_self_context *self, tt
         extern void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags);
         CONTEXT now;
         const CONTEXT *src = self ? &self->ctx : &now;
-        if (!self) ((void (WINAPI *)(CONTEXT *))tt_builtin_lookup("kernel32", "RtlCaptureContext"))(&now);
+        if (!self) tt_capture_context_self(&now);
         if ((f & CONTEXT_ARCH) == CONTEXT_ARCH) tt_context_copy(c, src, f & ~(DWORD)0x50 /* debug: below; no XSTATE part */);
         c->ContextFlags = f | CONTEXT_ARCH;
         if ((f & (CONTEXT_ARCH | 0x10)) == (CONTEXT_ARCH | 0x10)) tt_dr_get(t, c);

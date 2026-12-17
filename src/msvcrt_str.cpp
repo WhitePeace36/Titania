@@ -595,15 +595,15 @@ static bool qs_args_ok(const void *b, size_t n, size_t sz, bool f)
     crt_einval();
     return false;
 }
-static CDECL void tt_qsort(void *b, size_t n, size_t sz, cmp_fn f)
+TT_SEH_PASS_API(void, tt_qsort, (void *b, size_t n, size_t sz, cmp_fn f))
 {
     if (qs_args_ok(b, n, sz, f)) qs_sort((char *)b, n, sz, [f](const void *x, const void *y) { return f(x, y); });
 }
-static CDECL void tt_qsort_s(void *b, size_t n, size_t sz, cmp_s_fn f, void *ctx)
+TT_SEH_PASS_API(void, tt_qsort_s, (void *b, size_t n, size_t sz, cmp_s_fn f, void *ctx))
 {
     if (qs_args_ok(b, n, sz, f)) qs_sort((char *)b, n, sz, [f, ctx](const void *x, const void *y) { return f(ctx, x, y); });
 }
-static CDECL void *tt_bsearch(const void *k, const void *b, size_t n, size_t sz, cmp_fn f)
+TT_SEH_PASS_API(void *, tt_bsearch, (const void *k, const void *b, size_t n, size_t sz, cmp_fn f))
 {
     size_t lo = 0, hi = n;
     while (lo < hi) { size_t mid = (lo + hi) / 2; const void *e = (const char *)b + mid * sz; int c = f(k, e); if (!c) return (void *)e; if (c < 0) hi = mid; else lo = mid + 1; }

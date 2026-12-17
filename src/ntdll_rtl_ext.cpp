@@ -1530,6 +1530,20 @@ void tt_xstate_fault(CONTEXT *c, uint8_t *xs, const uint8_t *ymmh)
     ex->All = { -(LONG)sizeof(CONTEXT), (ULONG)sizeof(CONTEXT) + (ULONG)ex->XState.Offset + kXsFull };
     c->ContextFlags |= kXState;
 }
+/* RaiseException & co. (Win11: 0x10004f on x64, 0x1007f under WOW64): the context NtRaiseException hands the dispatcher has
+ * its XSTATE too. The raise's entry (seh_asm.S, cxx_throw.cpp) leaves room for the CONTEXT_EX and the XSTATE behind
+ * the CONTEXT. The upper halves are taken first thing: host code (glibc's AVX string functions) clears them. */
+const uint8_t *tt_xstate_raise_ymmh(uint8_t *buf)
+{
+    if (!(tt_xstate_flags() & TT_XS_AVX)) return nullptr;
+    tt_ymmh_save(buf);
+    if (!TT_64) for (int i = 128; i < 256; i++) buf[i] = 0;   /* YMM8-15: none in 32-bit code */
+    return buf;
+}
+void tt_xstate_raise(CONTEXT *c, const uint8_t *ymmh)
+{
+    tt_xstate_fault(c, (uint8_t *)(((uintptr_t)(c + 1) + sizeof(CONTEXT_EX_) + 63) & ~(uintptr_t)63), ymmh);
+}
 /* the live upper halves of YMM0-15 (YMM0-7 in 32-bit code); only with TT_XS_AVX. No host code may run between a
  * load and the return to the program: glibc's AVX string functions end with vzeroupper. */
 #ifdef __x86_64__

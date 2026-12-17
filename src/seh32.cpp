@@ -683,6 +683,8 @@ static void capture_extra_context32(CONTEXT *ctx)
 }
 extern "C" void __attribute__((noreturn)) tt_raise_exception_impl32(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args, CONTEXT *ctx)
 {
+    alignas(16) uint8_t ymmh[256];
+    tt_xstate_raise(ctx, tt_xstate_raise_ymmh(ymmh));
     capture_extra_context32(ctx);
     /* raised from inside RaiseException, as on Windows, not from the caller: the context is at kernelbase's
      * "leave; ret 16" in an ebp frame below the return address (bug: ExceptionAddress was the caller's; the .NET Framework's
@@ -708,6 +710,8 @@ extern "C" void __attribute__((noreturn)) tt_raise_exception_impl32(DWORD code, 
 }
 extern "C" void __attribute__((noreturn)) tt_rtl_raise_impl32(EXCEPTION_RECORD *rec, CONTEXT *ctx)
 {
+    alignas(16) uint8_t ymmh[256];
+    tt_xstate_raise(ctx, tt_xstate_raise_ymmh(ymmh));
     capture_extra_context32(ctx);
     if (!rec->ExceptionAddress) rec->ExceptionAddress = (void *)(uintptr_t)ctx->Eip;
     dispatch_exception(rec, ctx);
@@ -794,7 +798,8 @@ void tt_ucontext_to_context(const void *ucv, CONTEXT *c)
     c->Esp = g[REG_ESP]; c->Ebp = g[REG_EBP]; c->Esi = g[REG_ESI]; c->Edi = g[REG_EDI];
     c->Eip = g[REG_EIP]; c->EFlags = g[REG_EFL];
     c->SegCs = g[REG_CS] & 0xffff; c->SegSs = g[REG_SS] & 0xffff; c->SegDs = g[REG_DS] & 0xffff;
-    c->SegEs = g[REG_ES] & 0xffff; c->SegFs = g[REG_FS] & 0xffff; c->SegGs = g[REG_GS] & 0xffff;
+    /* FS/GS: Windows' (WOW64 TEB 0x53, data 0x2b), not the host's TLS selectors (0x6b, 0x63); nothing loads them back */
+    c->SegEs = g[REG_ES] & 0xffff; c->SegFs = 0x53; c->SegGs = 0x2b;
     if (uc->uc_mcontext.fpregs) {
         const uint8_t *fp = (const uint8_t *)uc->uc_mcontext.fpregs;
         memcpy(&c->FloatSave, fp, 108);                       /* the FSAVE part */

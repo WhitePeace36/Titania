@@ -2426,3 +2426,17 @@ src/setupapi_inf.cpp      ^(setupapi|setupapi_and_stubs_477|wave_1012_audit15_18
 src/shell_ext.cpp         ^(p3_shell_443|shelllink|wave_1012_audit15_18)\b
 src/ole32_ext.cpp         ^(com_conformance_586|ole_wave1_573|oledrag|wave_1012_audit15_18)\b
 src/d2d1_target.cpp       ^(d2d1|d2d1_effect|wave_1012_audit15_18)\b
+# Wave 1006: Win11 26100 trap parity (far unwind saves, raise XSTATE, noncontinuable, RtlCaptureContext, qsort SEH pass-through, VEH depth)
+tests/wave_1006_trap_seh.c ^wave_1006_trap_seh\b
+src/seh.cpp               ^(wave_1006_trap_seh|seh|seh_parity_577|seh_noaccess_unwind_509|hostfault|privinsn_570|cxx|msvceh\w*|cxxeh\w*)\b
+src/seh32.cpp             ^(wave_1006_trap_seh|seh|seh_parity_577|hostfault|privinsn_570|cxx)\b
+src/seh_asm.S             ^(wave_1006_trap_seh|seh|seh32|seh_parity_577|hostfault|cxx|msvceh\w*|cxxeh\w*|crt|ntdll|syscall|vm|dbghelp|ac_probes_527|wave_845|instrcb)\b
+src/cxx_throw.cpp         ^(wave_1006_trap_seh|cxx|msvceh\w*|crt)\b
+src/msvcrt_str.cpp        ^(wave_1006_trap_seh|crt|crtext|crtconf)\b
+src/msvcrt.cpp            ^(wave_1006_trap_seh)\b
+src/msvcrt_extra.cpp      ^(wave_1006_trap_seh)\b
+src/ntdll_rtl_ext.cpp     ^(wave_1006_trap_seh|wave_847)\b
+src/process_suspend.cpp   ^(wave_1006_trap_seh|process|debugapi)\b
+src/debugapi.cpp          ^(wave_1006_trap_seh|debugapi)\b
+src/dbghelp.cpp           ^(wave_1006_trap_seh|dbghelp)\b
+src/kernel32_ext.cpp      ^(wave_1006_trap_seh|kernelext)\b

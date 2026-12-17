@@ -56,7 +56,7 @@ __asm__(".macro CXXTHROW_SAVE_REGS\n\t"
         ".endm\n"
         ".text\n\t.globl tt_cxxthrow_entry\n\t.type tt_cxxthrow_entry,@function\n"
         "tt_cxxthrow_entry:\n\t"
-        "pushq %rbp\n\tmovq %rsp, %rbp\n\tandq $-16, %rsp\n\tsubq $0x500, %rsp\n\t"
+        "pushq %rbp\n\tmovq %rsp, %rbp\n\tandq $-16, %rsp\n\tsubq $0x6a0, %rsp\n\t"   /* room for the XSTATE (tt_xstate_raise) */
         "movq %rax, %r11\n\t"
         "leaq 0x30(%rsp), %rax\n\t"
         "CXXTHROW_SAVE_REGS\n\t"

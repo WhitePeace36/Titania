@@ -748,13 +748,13 @@ static CDECL intptr_t tt__get_heap_handle(void)
     }
     return (intptr_t)h;
 }
-static CDECL void *tt__lfind(const void *key, const void *base, unsigned *num, unsigned width, int (CDECL *cmp)(const void *, const void *))
+TT_SEH_PASS_API(void *, tt__lfind, (const void *key, const void *base, unsigned *num, unsigned width, int (CDECL *cmp)(const void *, const void *)))
 {
     if (!key || !num || !cmp || (*num && !base) || !width) return invalid(EINVAL_), nullptr;
     for (unsigned i = 0; i < *num; i++) { const char *e = (const char *)base + (size_t)i * width; if (!cmp(key, e)) return (void *)e; }
     return nullptr;
 }
-static CDECL void *tt__lsearch(const void *key, void *base, unsigned *num, unsigned width, int (CDECL *cmp)(const void *, const void *))
+TT_SEH_PASS_API(void *, tt__lsearch, (const void *key, void *base, unsigned *num, unsigned width, int (CDECL *cmp)(const void *, const void *)))
 {
     void *r = tt__lfind(key, base, num, width, cmp);
     if (r || !num || !base || !key) return r;
@@ -764,8 +764,8 @@ static CDECL void *tt__lsearch(const void *key, void *base, unsigned *num, unsig
     return e;
 }
 
-static CDECL void *tt__lsearch_s(const void *key, void *base, unsigned *num, size_t width,
-                                  int (CDECL *cmp)(void *, const void *, const void *), void *ctx)
+TT_SEH_PASS_API(void *, tt__lsearch_s, (const void *key, void *base, unsigned *num, size_t width,
+                                         int (CDECL *cmp)(void *, const void *, const void *), void *ctx))
 {
     if (!key || !base || !num || !width || !cmp) {
         tt_crt_invalid_parameter();

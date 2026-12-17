@@ -27,16 +27,22 @@
     stmxcsr 0x34(%rax)
     movl $0x10000f, 0x30(%rax)
     movw %cs, 0x38(%rax)
+    movl $0x002b002b, 0x3a(%rax)       /* SegDs, SegEs, SegFs, SegGs: Windows' (RtlCaptureContext) */
+    movl $0x002b0053, 0x3e(%rax)
     movw %ss, 0x42(%rax)
     pushfq
     popq %r10
     movl %r10d, 0x44(%rax)
 .endm
 
-/* void RtlCaptureContext(CONTEXT *ctx) -- context of the caller, as if RtlCaptureContext returned */
+/* void RtlCaptureContext(CONTEXT *ctx) -- context of the caller, as if RtlCaptureContext returned (the runtime's
+ * own capture, tt_capture_context_self, is the same on x64; i386 differs) */
     .globl tt_RtlCaptureContext
     .type tt_RtlCaptureContext, @function
+    .globl tt_capture_context_self
+    .type tt_capture_context_self, @function
 tt_RtlCaptureContext:
+tt_capture_context_self:
     pushfq
     movq %rax, 0x78(%rcx)
     movq %rcx, 0x80(%rcx)
@@ -57,13 +63,11 @@ tt_RtlCaptureContext:
     movq %r15, 0xf0(%rcx)
     movq 8(%rsp), %rax
     movq %rax, 0xf8(%rcx)
-    popq %rax
+    movq (%rsp), %rax
     movl %eax, 0x44(%rcx)
     movw %cs, 0x38(%rcx)
-    movw %ds, 0x3a(%rcx)
-    movw %es, 0x3c(%rcx)
-    movw %fs, 0x3e(%rcx)
-    movw %gs, 0x40(%rcx)
+    movl $0x002b002b, 0x3a(%rcx)       /* SegDs, SegEs: Windows' selectors (Linux' are 0 here; nothing loads them back) */
+    movl $0x002b0053, 0x3e(%rcx)       /* SegFs, SegGs */
     movw %ss, 0x42(%rcx)
     testb $15, %cl
     jnz 1f
@@ -93,6 +97,7 @@ tt_RtlCaptureContext:
     stmxcsr 0x34(%rcx)
     movl $0x10000f, 0x30(%rcx)
     movq 0x78(%rcx), %rax
+    addq $8, %rsp                      /* the flags slot last, as Windows': the caller gets the flags of this add */
     ret
 
 /* void RtlRestoreContext(CONTEXT *ctx, EXCEPTION_RECORD *rec) -- never returns */
@@ -346,7 +351,7 @@ tt_RaiseException:
     movq %rsp, %rbp
     .cfi_def_cfa_register %rbp
     andq $-16, %rsp
-    subq $0x500, %rsp
+    subq $0x6a0, %rsp                  /* CONTEXT at 0x30, its CONTEXT_EX and XSTATE behind it (tt_xstate_raise) */
     leaq 0x30(%rsp), %rax
     SAVE_REGS
     movq (%rbp), %r10
@@ -402,7 +407,7 @@ tt__CxxThrowException:
     pushq %rbp
     movq %rsp, %rbp
     andq $-16, %rsp
-    subq $0x500, %rsp
+    subq $0x6a0, %rsp                  /* CONTEXT at 0x30, its CONTEXT_EX and XSTATE behind it (tt_xstate_raise) */
     leaq 0x30(%rsp), %rax
     SAVE_REGS
     movq (%rbp), %r10
@@ -417,6 +422,62 @@ tt__CxxThrowException:
     popq %rbp
     ret
 
+/* TT_SEH_PASS_API exports (titania.h): the caller's context (as RaiseException's) goes on the dispatcher stack while
+ * <name>_body runs (tt_seh_host_call_enter), so an exception from the program's callback walks on into the caller. Up to
+ * six arguments (5 and 6 copied from the caller's frame, unused ones harmlessly); the return value in rax. */
+.macro SEH_PASS name
+    .globl \name
+    .type \name, @function
+\name:
+    .cfi_startproc
+    pushq %rbp
+    .cfi_def_cfa_offset 16
+    .cfi_offset %rbp, -16
+    movq %rsp, %rbp
+    .cfi_def_cfa_register %rbp
+    andq $-16, %rsp
+    subq $0x510, %rsp                  /* home, arguments 5-6, depth, result; the CONTEXT at 0x40 */
+    leaq 0x40(%rsp), %rax
+    SAVE_REGS
+    movq (%rbp), %r10
+    movq %r10, 0xa0(%rax)
+    leaq 16(%rbp), %r10
+    movq %r10, 0x98(%rax)
+    movq 8(%rbp), %r10
+    movq %r10, 0xf8(%rax)
+    movq %rax, %rcx
+    call tt_seh_host_call_enter
+    movl %eax, 0x30(%rsp)
+    leaq 0x40(%rsp), %rax
+    movq 0x80(%rax), %rcx
+    movq 0x88(%rax), %rdx
+    movq 0xb8(%rax), %r8
+    movq 0xc0(%rax), %r9
+    movq 0x30(%rbp), %r10
+    movq %r10, 0x20(%rsp)
+    movq 0x38(%rbp), %r10
+    movq %r10, 0x28(%rsp)
+    call \name\()_body
+    movq %rax, 0x38(%rsp)
+    movl 0x30(%rsp), %ecx
+    call tt_seh_host_call_leave
+    movq 0x38(%rsp), %rax
+    movq %rbp, %rsp
+    popq %rbp
+    .cfi_def_cfa %rsp, 8
+    ret
+    .cfi_endproc
+    .size \name, .-\name
+.endm
+SEH_PASS tt_qsort
+SEH_PASS tt_qsort_s
+SEH_PASS tt_bsearch
+SEH_PASS tt_bsearch_s
+SEH_PASS tt__lfind
+SEH_PASS tt__lfind_s
+SEH_PASS tt__lsearch
+SEH_PASS tt__lsearch_s
+
 /* void RtlRaiseException(EXCEPTION_RECORD *rec) */
     .globl tt_RtlRaiseException
     .type tt_RtlRaiseException, @function
@@ -428,7 +489,7 @@ tt_RtlRaiseException:
     movq %rsp, %rbp
     .cfi_def_cfa_register %rbp
     andq $-16, %rsp
-    subq $0x500, %rsp
+    subq $0x6a0, %rsp                  /* CONTEXT at 0x30, its CONTEXT_EX and XSTATE behind it (tt_xstate_raise) */
     leaq 0x30(%rsp), %rax
     SAVE_REGS
     movq (%rbp), %r10
@@ -891,19 +952,22 @@ tt_manual_builtin_tramp:
     movl %ebp, 0xb4(%eax)
     pushfl
     popl 0xc0(%eax)
-    xorl %ecx, %ecx
+    movl $0, %ecx                      /* (not xorl: RtlCaptureContext leaves the caller's flags alone, as Windows') */
     movw %cs, %cx;  movl %ecx, 0xbc(%eax)
     movw %ss, %cx;  movl %ecx, 0xc8(%eax)
     movw %ds, %cx;  movl %ecx, 0x98(%eax)
     movw %es, %cx;  movl %ecx, 0x94(%eax)
-    movw %fs, %cx;  movl %ecx, 0x90(%eax)
-    movw %gs, %cx;  movl %ecx, 0x8c(%eax)
+    /* Windows' TEB and data selectors (WOW64: 0x53, 0x2b), not the host's TLS ones (0x6b, 0x63): nothing loads a
+     * CONTEXT's FS/GS back, GetThreadSelectorEntry knows 0x53 */
+    movl $0x53, 0x90(%eax)
+    movl $0x2b, 0x8c(%eax)
 .endm
 
-/* void WINAPI RtlCaptureContext(CONTEXT *) */
-    .globl tt_RtlCaptureContext
-    .type tt_RtlCaptureContext, @function
-tt_RtlCaptureContext:
+/* void WINAPI tt_capture_context_self(CONTEXT *): the runtime's own capture, as if it returned to its caller
+ * (GetThreadContext of the current thread, StackWalk's: host callers keep no EBP frame) */
+    .globl tt_capture_context_self
+    .type tt_capture_context_self, @function
+tt_capture_context_self:
     pushl %eax
     movl 8(%esp), %eax
     movl %ecx, 0xac(%eax)
@@ -917,6 +981,25 @@ tt_RtlCaptureContext:
     leal 12(%esp), %edx
     movl %edx, 0xc4(%eax)              /* Esp after "ret 4" */
     movl 0xa8(%eax), %edx
+    popl %eax
+    ret $4
+
+/* void WINAPI RtlCaptureContext(CONTEXT *): Windows' i386 one reports the caller's caller through the caller's EBP
+ * frame (Ebp [ebp], Eip [ebp+4], Esp ebp+8; Win11 WOW64), and leaves the flags alone */
+    .globl tt_RtlCaptureContext
+    .type tt_RtlCaptureContext, @function
+tt_RtlCaptureContext:
+    pushl %eax
+    movl 8(%esp), %eax
+    movl %ecx, 0xac(%eax)
+    popl %ecx                          /* the caller's eax */
+    movl %ecx, 0xb0(%eax)
+    pushl %ecx
+    SAVE32
+    movl 0(%ebp), %ecx;  movl %ecx, 0xb4(%eax)
+    movl 4(%ebp), %ecx;  movl %ecx, 0xb8(%eax)
+    leal 8(%ebp), %ecx;  movl %ecx, 0xc4(%eax)
+    movl 0xac(%eax), %ecx              /* restore ecx */
     popl %eax
     ret $4
 
@@ -1012,8 +1095,9 @@ tt_restore_context32:
     popfl
     ret
 
-/* a CONTEXT on the stack for the stdcall entries below: 0x2d0 bytes (0x2cc rounded) */
-#define CTX 0x2d0
+/* a CONTEXT on the stack for the stdcall entries below, with room behind it for its CONTEXT_EX and XSTATE (a raise's,
+ * tt_xstate_raise: up to 0x460) and the saved ebp at CTX-4 (tt_raise_exception_impl32) */
+#define CTX 0x470
 
 /* void WINAPI RaiseException(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args) */
     .globl tt_RaiseException

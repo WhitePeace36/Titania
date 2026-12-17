@@ -723,7 +723,8 @@ static PEXCEPTION_ROUTINE virtual_unwind(DWORD type, DWORD64 base, DWORD64 pc, R
             case 5: {
                 if (i + 2 >= (int)ncodes) return NULL;
                 DWORD off32 = 0; memcpy(&off32, &codes[i + 1], 4);
-                if (!restore_int(ctx, ptrs, c.OpInfo, (DWORD64 *)(frame + off32))) return NULL;
+                /* Win11 26100 restores the register but leaves its IntegerContext pointer unset (SAVE_XMM128_FAR sets its own) */
+                if (!restore_int(ctx, NULL, c.OpInfo, (DWORD64 *)(frame + off32))) return NULL;
                 break;
             }
             case 8:
@@ -1375,7 +1376,7 @@ static WINAPI LONG tt_UnhandledExceptionFilter(EXCEPTION_POINTERS *ep)
 /* Snapshot handler pointers+ids under veh_lock, then refcount each node around its call without holding
  * veh_lock across guest code. Unlinks only when refs drops to 0 (matching Win11 RtlpRemoveVectoredHandler);
  * re-verifies {v, id} under veh_lock on release so a concurrent double-remove cannot UAF. */
-static LONG call_veh(veh *head, EXCEPTION_RECORD *rec, CONTEXT *ctx)
+static __attribute__((noinline)) LONG call_veh(veh *head, EXCEPTION_RECORD *rec, CONTEXT *ctx)
 {
     if (__atomic_load_n(&head->flink, __ATOMIC_ACQUIRE) == head) return 0;
     struct entry { veh *v; uint64_t id; };
@@ -1785,198 +1786,173 @@ bool __attribute__((noinline)) tt_seh_guard(void (*fn)(void *), void *arg, tt_se
 
 static void pe_frames(CONTEXT ctx, char *line, int *len, int cap);
 /* host_resume: the program frame above the host code that raises (host_raise_caller) */
-static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 = false, bool retriable = false, CONTEXT *host_resume = NULL)
+/* the dispatch's trace lines (TITANIA_DEBUG): out of dispatch_exception's frame, which the vectored handlers run below */
+static __attribute__((noinline, cold)) void log_dispatch(EXCEPTION_RECORD *rec, CONTEXT *orig)
 {
-    tt_exc_bt_guard bt_guard(orig, (uintptr_t)__builtin_frame_address(0),
-                             TEB_FIELD(ULONG_PTR, TEB_StackLimit), TEB_FIELD(ULONG_PTR, TEB_StackBase));
-    /* The program's handlers run from here. A fault inside one of Titania's no-suspend regions (a bad pointer
-     * handed to an API) must not leave the counter raised while they run, or for the life of the thread when
-     * one of them unwinds: SuspendThread then never really stopped this thread again. It goes back up only
-     * when a handler continues the faulting code. */
-    struct { int count, blocked; } region = { tt_nosuspend, tt_ns_blocked };
-    tt_nosuspend = tt_ns_blocked = 0;
-    CONTEXT *resume = host_resume;   /* (the record lies behind the context in the fault's frame only) */
-    if (__builtin_expect(host_fault_ctx != NULL, 0)) {
-        if (host_fault_ctx == orig && (uint8_t *)rec == (uint8_t *)orig + FAULT_FRAME_REC) resume = host_fault_resume;
-        host_fault_ctx = NULL;
-    }
-    if (region.count && tt_suspend_pending) tt_nosuspend_leave_slow();
-    /* (not OutputDebugString's own: debug_string logs the text; W+A calls in turn defeated the repeat suppression) */
-    const bool shown = tt_debug && rec->ExceptionCode != 0x40010006 && rec->ExceptionCode != 0x4001000A && tt_exc_log_this(rec);   /* (a repeat's walk lines go with its first lines) */
-    if (shown) {
-        tt::module_loc loc = tt::locate_module_by_addr(rec->ExceptionAddress);
-        char where[224] = "";
-        char by[128]; raise_caller(rec, orig, by, sizeof by);
-        if (loc.found) snprintf(where, sizeof where, " (%s+%#llx%s)", loc.name, (unsigned long long)((uint8_t *)rec->ExceptionAddress - loc.base), by);
-        if (rec->ExceptionCode == 0xC0000005 && rec->NumberParameters >= 2)
-            tt_log("dispatching exception %#x at %p%s, %s %#llx\n", rec->ExceptionCode, rec->ExceptionAddress, where,
-                   rec->ExceptionInformation[0] == 1 ? "write to" : rec->ExceptionInformation[0] == 8 ? "execute at" : "read of",
-                   (unsigned long long)rec->ExceptionInformation[1]);
-        else tt_log("dispatching exception %#x at %p%s\n", rec->ExceptionCode, rec->ExceptionAddress, where);
-        tt_seh_log_details(rec);
-        if (tt_debug >= 2 && rec->ExceptionCode == 0xC0000005 && rec->NumberParameters >= 2 && rec->ExceptionInformation[0] == 8) {
-            static int dumped_exec_av;
-            if (!__atomic_exchange_n(&dumped_exec_av, 1, __ATOMIC_RELAXED)) {
-                const uint8_t *k = (const uint8_t *)__atomic_load_n(&tt_instr_kued, __ATOMIC_ACQUIRE);
-                uint8_t b[16] = { 0 };
-                bool ok = k != NULL;
-                for (int i = 0; ok && i < 16; i++) ok = tt_peek_u8(k + i, &b[i]);
-                uint64_t wow_val = 0;
-                const void *wow_slot = NULL;
-                bool wow_ok = false;
-                if (ok && b[0] == 0xFC && b[1] == 0x48 && b[2] == 0x8B && b[3] == 0x05) {
-                    int32_t disp = 0;
-                    memcpy(&disp, b + 4, 4);
-                    wow_slot = k + 8 + (intptr_t)disp;
-                    int64_t tmp = 0;
-                    if (tt_peek_i64(wow_slot, &tmp)) { wow_val = (uint64_t)tmp; wow_ok = true; }
-                }
-                tt_log("  first exec AV: kued=%p [%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x] Wow64PrepareForException@%p=%#llx(ok=%d)\n",
-                       (const void *)k, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15],
-                       wow_slot, (unsigned long long)wow_val, (int)wow_ok);
+    tt::module_loc loc = tt::locate_module_by_addr(rec->ExceptionAddress);
+    char where[224] = "";
+    char by[128]; raise_caller(rec, orig, by, sizeof by);
+    if (loc.found) snprintf(where, sizeof where, " (%s+%#llx%s)", loc.name, (unsigned long long)((uint8_t *)rec->ExceptionAddress - loc.base), by);
+    if (rec->ExceptionCode == 0xC0000005 && rec->NumberParameters >= 2)
+        tt_log("dispatching exception %#x at %p%s, %s %#llx\n", rec->ExceptionCode, rec->ExceptionAddress, where,
+               rec->ExceptionInformation[0] == 1 ? "write to" : rec->ExceptionInformation[0] == 8 ? "execute at" : "read of",
+               (unsigned long long)rec->ExceptionInformation[1]);
+    else tt_log("dispatching exception %#x at %p%s\n", rec->ExceptionCode, rec->ExceptionAddress, where);
+    tt_seh_log_details(rec);
+    if (tt_debug >= 2 && rec->ExceptionCode == 0xC0000005 && rec->NumberParameters >= 2 && rec->ExceptionInformation[0] == 8) {
+        static int dumped_exec_av;
+        if (!__atomic_exchange_n(&dumped_exec_av, 1, __ATOMIC_RELAXED)) {
+            const uint8_t *k = (const uint8_t *)__atomic_load_n(&tt_instr_kued, __ATOMIC_ACQUIRE);
+            uint8_t b[16] = { 0 };
+            bool ok = k != NULL;
+            for (int i = 0; ok && i < 16; i++) ok = tt_peek_u8(k + i, &b[i]);
+            uint64_t wow_val = 0;
+            const void *wow_slot = NULL;
+            bool wow_ok = false;
+            if (ok && b[0] == 0xFC && b[1] == 0x48 && b[2] == 0x8B && b[3] == 0x05) {
+                int32_t disp = 0;
+                memcpy(&disp, b + 4, 4);
+                wow_slot = k + 8 + (intptr_t)disp;
+                int64_t tmp = 0;
+                if (tt_peek_i64(wow_slot, &tmp)) { wow_val = (uint64_t)tmp; wow_ok = true; }
             }
-        }
-        if (tt_debug >= 2 && rec->ExceptionCode == 0xC0000005 && rec->NumberParameters >= 2 &&
-            rec->ExceptionInformation[0] == 8 && rec->ExceptionInformation[1] == 0) {
-            uint64_t ret = 0;
-            bool ret_ok = tt_seh_safe_read((uintptr_t)orig->Rsp, &ret, sizeof ret);
-            char caller_buf[160] = "?";
-            if (ret_ok) {
-                tt::module_loc cm = tt::locate_module_by_addr((void *)(uintptr_t)ret);
-                if (cm.found)
-                    snprintf(caller_buf, sizeof caller_buf, "%s+%#llx (%#llx)",
-                             cm.name, (unsigned long long)(ret - (uint64_t)(uintptr_t)cm.base), (unsigned long long)ret);
-                else
-                    snprintf(caller_buf, sizeof caller_buf, "%#llx", (unsigned long long)ret);
-            }
-            uint8_t pre[16] = {};
-            size_t pre_n = 0;
-            if (ret_ok && ret >= 16) {
-                if (tt_seh_safe_read((uintptr_t)(ret - 16), pre, 16)) {
-                    pre_n = 16;
-                } else {
-                    size_t off = (size_t)(ret & 4095u);
-                    if (off > 0 && off < 16 && tt_seh_safe_read((uintptr_t)(ret - off), pre, off))
-                        pre_n = off;
-                }
-            }
-            char pre_buf[64] = "";
-            int plen = 0;
-            for (size_t i = 0; i < pre_n && plen < (int)sizeof pre_buf - 4; i++)
-                plen += snprintf(pre_buf + plen, sizeof pre_buf - plen, "%s%02x", i ? " " : "", pre[i]);
-            tt_log("  exec@0 caller=%s pre16=[%s] rax=%#llx rcx=%#llx rdx=%#llx r8=%#llx r9=%#llx rbx=%#llx rsi=%#llx rdi=%#llx rsp=%#llx\n",
-                   caller_buf, pre_buf,
-                   (unsigned long long)orig->Rax, (unsigned long long)orig->Rcx, (unsigned long long)orig->Rdx,
-                   (unsigned long long)orig->R8, (unsigned long long)orig->R9, (unsigned long long)orig->Rbx,
-                   (unsigned long long)orig->Rsi, (unsigned long long)orig->Rdi, (unsigned long long)orig->Rsp);
-            uint8_t pre48[48] = {};
-            size_t p48_n = 0;
-            if (ret_ok && ret >= 48) {
-                if (tt_seh_safe_read((uintptr_t)(ret - 48), pre48, 48)) p48_n = 48;
-                else {
-                    size_t off = (size_t)(ret & 4095u);
-                    if (off > 0 && off < 48 && tt_seh_safe_read((uintptr_t)(ret - off), pre48, off)) p48_n = off;
-                }
-            }
-            if (p48_n > pre_n) {
-                char p48_buf[160] = "";
-                int l48 = 0;
-                for (size_t i = 0; i < p48_n && l48 < (int)sizeof p48_buf - 4; i++)
-                    l48 += snprintf(p48_buf + l48, sizeof p48_buf - l48, "%s%02x", i ? " " : "", pre48[i]);
-                tt_log("  exec@0 pre%zu=[%s]\n", p48_n, p48_buf);
-            }
-            auto log_mem64 = [](const char *tag, uint64_t addr, const uint8_t *b, size_t n) {
-                char hx[196] = "", asc[68] = "", u16[36] = "";
-                int hl = 0;
-                for (size_t i = 0; i < n && hl < (int)sizeof hx - 4; i++)
-                    hl += snprintf(hx + hl, sizeof hx - hl, "%s%02x", i ? " " : "", b[i]);
-                for (size_t i = 0; i < n && i < 64; i++)
-                    asc[i] = (b[i] >= 0x20 && b[i] < 0x7f) ? (char)b[i] : '.';
-                size_t un = 0;
-                for (size_t i = 0; i + 1 < n && un < 32; i += 2) {
-                    uint16_t ch = (uint16_t)(b[i] | ((uint16_t)b[i + 1] << 8));
-                    if (!ch) break;
-                    u16[un++] = (ch >= 0x20 && ch < 0x7f) ? (char)ch : '.';
-                }
-                tt_log("  exec@0 %s[%#llx]: hex=[%s] ascii=\"%s\" u16=\"%s\"\n",
-                       tag, (unsigned long long)addr, hx, asc, u16);
-            };
-            if (orig->Rcx >= 0x10000u) {
-                uint8_t rb[64] = {};
-                size_t rn = 0;
-                if (tt_seh_safe_read((uintptr_t)orig->Rcx, rb, sizeof rb)) rn = sizeof rb;
-                else {
-                    size_t rem = 4096u - (size_t)(orig->Rcx & 4095u);
-                    if (rem > 0 && rem < sizeof rb && tt_seh_safe_read((uintptr_t)orig->Rcx, rb, rem)) rn = rem;
-                }
-                if (rn) {
-                    log_mem64("rcx", orig->Rcx, rb, rn);
-                    uint64_t p0 = 0;
-                    if (rn >= 8) memcpy(&p0, rb, 8);
-                    if (p0 >= 0x10000u && p0 < 0x0000800000000000ull) {
-                        uint8_t pb[64] = {};
-                        if (tt_seh_safe_read((uintptr_t)p0, pb, sizeof pb))
-                            log_mem64("*rcx", p0, pb, sizeof pb);
-                    }
-                }
-            }
-            if (ret_ok && ret >= 0x10000u) {
-                uint8_t post[16] = {};
-                if (tt_seh_safe_read((uintptr_t)ret, post, sizeof post)) {
-                    char post_buf[64] = "";
-                    int pl = 0;
-                    for (size_t i = 0; i < sizeof post && pl < (int)sizeof post_buf - 4; i++)
-                        pl += snprintf(post_buf + pl, sizeof post_buf - pl, "%s%02x", i ? " " : "", post[i]);
-                    tt_log("  exec@0 post16=[%s]\n", post_buf);
-                }
-            }
-        }
-        if (rec->ExceptionCode == 0xC0000005 && rec->NumberParameters >= 2 && rec->ExceptionInformation[0] == 8) {
-            static int dumped_exec_av_icb;
-            if (__atomic_load_n(&tt_instr_callback, __ATOMIC_ACQUIRE) &&
-                !__atomic_exchange_n(&dumped_exec_av_icb, 1, __ATOMIC_RELAXED))
-                log_exec_av_diag("first-post-icb", rec);
-        }
-        if (rec->ExceptionCode == 0xe06d7363u && tt_debug >= 2)
-            tt_log("  cxx exception last_error=%u\n", (unsigned)tt_get_last_error());
-        if (rec->ExceptionCode == 0x80000003 || (rec->ExceptionCode & 0xF0000000) == 0xC0000000 || getenv("TITANIA_RELAY")) {   /* breakpoints and errors: where from */
-            char line[1024]; int len = snprintf(line, sizeof line, "  stack:");
-            pe_frames(*orig, line, &len, (int)sizeof line);
-            tt_log("%s\n", line);
-            extern void tt_relay_dump(int n);
-            static int dumps;   /* breakpoints and writes to NULL (Chromium's CHECK crashes): the calls that led there */
-            bool deliberate = rec->ExceptionCode == 0x80000003 || (rec->ExceptionCode == 0xC0000005 && rec->NumberParameters >= 2 && rec->ExceptionInformation[0] == 1 && rec->ExceptionInformation[1] == 0);
-            if (rec->ExceptionCode != 0x406d1388u && (deliberate || getenv("TITANIA_RELAY")) && __atomic_fetch_add(&dumps, 1, __ATOMIC_RELAXED) < 4) tt_relay_dump(200);
-        }
-        if (rec->ExceptionCode == 0xC0000005) {   /* likely callers: module addresses on the stack (PAGE_GUARD-safe) */
-            char line[512]; int len = 0, found = 0;
-            for (int i = 0; i < 96 && found < 8; i++) {
-                uintptr_t addr = (uintptr_t)orig->Rsp + (uintptr_t)i * 8;
-                size_t w = 0;
-                if (addr < (uintptr_t)orig->Rsp || !tt_seh_safe_read(addr, &w, sizeof w)) break;
-                tt::module_loc cm = tt::locate_module_by_addr((void *)w);
-                if (!cm.found || cm.builtin) continue;
-                len += snprintf(line + len, sizeof line - len, " %s+%#llx", cm.name, (unsigned long long)(w - (DWORD64)cm.base));
-                found++;
-                if (len > 440) break;
-            }
-            if (found) tt_log("  stack:%s\n", line);
+            tt_log("  first exec AV: kued=%p [%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x] Wow64PrepareForException@%p=%#llx(ok=%d)\n",
+                   (const void *)k, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15],
+                   wow_slot, (unsigned long long)wow_val, (int)wow_ok);
         }
     }
-    DWORD64 orig_rip = orig->Rip, orig_rsp = orig->Rsp;
-    /* a debugger's first chance, before the vectored handlers (KiDispatchException); DBG_CONTINUE goes on at the context */
-    if (tt_dbg_on && tt_dbg_exception(rec, orig, true, int3)) {
-        tt_nosuspend = region.count; tt_ns_blocked = region.blocked;
-        if (retriable_continue(orig, retriable, orig_rip, orig_rsp)) return;
-        bt_guard.pop();
-        tt_RtlRestoreContext(orig, NULL);
+    if (tt_debug >= 2 && rec->ExceptionCode == 0xC0000005 && rec->NumberParameters >= 2 &&
+        rec->ExceptionInformation[0] == 8 && rec->ExceptionInformation[1] == 0) {
+        uint64_t ret = 0;
+        bool ret_ok = tt_seh_safe_read((uintptr_t)orig->Rsp, &ret, sizeof ret);
+        char caller_buf[160] = "?";
+        if (ret_ok) {
+            tt::module_loc cm = tt::locate_module_by_addr((void *)(uintptr_t)ret);
+            if (cm.found)
+                snprintf(caller_buf, sizeof caller_buf, "%s+%#llx (%#llx)",
+                         cm.name, (unsigned long long)(ret - (uint64_t)(uintptr_t)cm.base), (unsigned long long)ret);
+            else
+                snprintf(caller_buf, sizeof caller_buf, "%#llx", (unsigned long long)ret);
+        }
+        uint8_t pre[16] = {};
+        size_t pre_n = 0;
+        if (ret_ok && ret >= 16) {
+            if (tt_seh_safe_read((uintptr_t)(ret - 16), pre, 16)) {
+                pre_n = 16;
+            } else {
+                size_t off = (size_t)(ret & 4095u);
+                if (off > 0 && off < 16 && tt_seh_safe_read((uintptr_t)(ret - off), pre, off))
+                    pre_n = off;
+            }
+        }
+        char pre_buf[64] = "";
+        int plen = 0;
+        for (size_t i = 0; i < pre_n && plen < (int)sizeof pre_buf - 4; i++)
+            plen += snprintf(pre_buf + plen, sizeof pre_buf - plen, "%s%02x", i ? " " : "", pre[i]);
+        tt_log("  exec@0 caller=%s pre16=[%s] rax=%#llx rcx=%#llx rdx=%#llx r8=%#llx r9=%#llx rbx=%#llx rsi=%#llx rdi=%#llx rsp=%#llx\n",
+               caller_buf, pre_buf,
+               (unsigned long long)orig->Rax, (unsigned long long)orig->Rcx, (unsigned long long)orig->Rdx,
+               (unsigned long long)orig->R8, (unsigned long long)orig->R9, (unsigned long long)orig->Rbx,
+               (unsigned long long)orig->Rsi, (unsigned long long)orig->Rdi, (unsigned long long)orig->Rsp);
+        uint8_t pre48[48] = {};
+        size_t p48_n = 0;
+        if (ret_ok && ret >= 48) {
+            if (tt_seh_safe_read((uintptr_t)(ret - 48), pre48, 48)) p48_n = 48;
+            else {
+                size_t off = (size_t)(ret & 4095u);
+                if (off > 0 && off < 48 && tt_seh_safe_read((uintptr_t)(ret - off), pre48, off)) p48_n = off;
+            }
+        }
+        if (p48_n > pre_n) {
+            char p48_buf[160] = "";
+            int l48 = 0;
+            for (size_t i = 0; i < p48_n && l48 < (int)sizeof p48_buf - 4; i++)
+                l48 += snprintf(p48_buf + l48, sizeof p48_buf - l48, "%s%02x", i ? " " : "", pre48[i]);
+            tt_log("  exec@0 pre%zu=[%s]\n", p48_n, p48_buf);
+        }
+        auto log_mem64 = [](const char *tag, uint64_t addr, const uint8_t *b, size_t n) {
+            char hx[196] = "", asc[68] = "", u16[36] = "";
+            int hl = 0;
+            for (size_t i = 0; i < n && hl < (int)sizeof hx - 4; i++)
+                hl += snprintf(hx + hl, sizeof hx - hl, "%s%02x", i ? " " : "", b[i]);
+            for (size_t i = 0; i < n && i < 64; i++)
+                asc[i] = (b[i] >= 0x20 && b[i] < 0x7f) ? (char)b[i] : '.';
+            size_t un = 0;
+            for (size_t i = 0; i + 1 < n && un < 32; i += 2) {
+                uint16_t ch = (uint16_t)(b[i] | ((uint16_t)b[i + 1] << 8));
+                if (!ch) break;
+                u16[un++] = (ch >= 0x20 && ch < 0x7f) ? (char)ch : '.';
+            }
+            tt_log("  exec@0 %s[%#llx]: hex=[%s] ascii=\"%s\" u16=\"%s\"\n",
+                   tag, (unsigned long long)addr, hx, asc, u16);
+        };
+        if (orig->Rcx >= 0x10000u) {
+            uint8_t rb[64] = {};
+            size_t rn = 0;
+            if (tt_seh_safe_read((uintptr_t)orig->Rcx, rb, sizeof rb)) rn = sizeof rb;
+            else {
+                size_t rem = 4096u - (size_t)(orig->Rcx & 4095u);
+                if (rem > 0 && rem < sizeof rb && tt_seh_safe_read((uintptr_t)orig->Rcx, rb, rem)) rn = rem;
+            }
+            if (rn) {
+                log_mem64("rcx", orig->Rcx, rb, rn);
+                uint64_t p0 = 0;
+                if (rn >= 8) memcpy(&p0, rb, 8);
+                if (p0 >= 0x10000u && p0 < 0x0000800000000000ull) {
+                    uint8_t pb[64] = {};
+                    if (tt_seh_safe_read((uintptr_t)p0, pb, sizeof pb))
+                        log_mem64("*rcx", p0, pb, sizeof pb);
+                }
+            }
+        }
+        if (ret_ok && ret >= 0x10000u) {
+            uint8_t post[16] = {};
+            if (tt_seh_safe_read((uintptr_t)ret, post, sizeof post)) {
+                char post_buf[64] = "";
+                int pl = 0;
+                for (size_t i = 0; i < sizeof post && pl < (int)sizeof post_buf - 4; i++)
+                    pl += snprintf(post_buf + pl, sizeof post_buf - pl, "%s%02x", i ? " " : "", post[i]);
+                tt_log("  exec@0 post16=[%s]\n", post_buf);
+            }
+        }
     }
-    if (call_veh(&veh_list, rec, orig) == -1) {
-        call_veh(&vch_list, rec, orig); tt_nosuspend = region.count; tt_ns_blocked = region.blocked;
-        if (retriable_continue(orig, retriable, orig_rip, orig_rsp)) return;
-        bt_guard.pop();
-        continue_execution(orig, rec);
+    if (rec->ExceptionCode == 0xC0000005 && rec->NumberParameters >= 2 && rec->ExceptionInformation[0] == 8) {
+        static int dumped_exec_av_icb;
+        if (__atomic_load_n(&tt_instr_callback, __ATOMIC_ACQUIRE) &&
+            !__atomic_exchange_n(&dumped_exec_av_icb, 1, __ATOMIC_RELAXED))
+            log_exec_av_diag("first-post-icb", rec);
     }
+    if (rec->ExceptionCode == 0xe06d7363u && tt_debug >= 2)
+        tt_log("  cxx exception last_error=%u\n", (unsigned)tt_get_last_error());
+    if (rec->ExceptionCode == 0x80000003 || (rec->ExceptionCode & 0xF0000000) == 0xC0000000 || getenv("TITANIA_RELAY")) {   /* breakpoints and errors: where from */
+        char line[1024]; int len = snprintf(line, sizeof line, "  stack:");
+        pe_frames(*orig, line, &len, (int)sizeof line);
+        tt_log("%s\n", line);
+        extern void tt_relay_dump(int n);
+        static int dumps;   /* breakpoints and writes to NULL (Chromium's CHECK crashes): the calls that led there */
+        bool deliberate = rec->ExceptionCode == 0x80000003 || (rec->ExceptionCode == 0xC0000005 && rec->NumberParameters >= 2 && rec->ExceptionInformation[0] == 1 && rec->ExceptionInformation[1] == 0);
+        if (rec->ExceptionCode != 0x406d1388u && (deliberate || getenv("TITANIA_RELAY")) && __atomic_fetch_add(&dumps, 1, __ATOMIC_RELAXED) < 4) tt_relay_dump(200);
+    }
+    if (rec->ExceptionCode == 0xC0000005) {   /* likely callers: module addresses on the stack (PAGE_GUARD-safe) */
+        char line[512]; int len = 0, found = 0;
+        for (int i = 0; i < 96 && found < 8; i++) {
+            uintptr_t addr = (uintptr_t)orig->Rsp + (uintptr_t)i * 8;
+            size_t w = 0;
+            if (addr < (uintptr_t)orig->Rsp || !tt_seh_safe_read(addr, &w, sizeof w)) break;
+            tt::module_loc cm = tt::locate_module_by_addr((void *)w);
+            if (!cm.found || cm.builtin) continue;
+            len += snprintf(line + len, sizeof line - len, " %s+%#llx", cm.name, (unsigned long long)(w - (DWORD64)cm.base));
+            found++;
+            if (len > 440) break;
+        }
+        if (found) tt_log("  stack:%s\n", line);
+    }
+}
+/* phase 1's frame walk, after the vectored handlers: its contexts (several KB) are not yet on the stack while those run */
+struct nosuspend_region { int count, blocked; };
+static __attribute__((noinline)) void dispatch_frames(EXCEPTION_RECORD *rec, CONTEXT *orig, CONTEXT *resume, nosuspend_region region, bool retriable,
+                                                     bool shown, DWORD64 orig_rip, DWORD64 orig_rsp, tt_exc_bt_guard &bt_guard)
+{
     int level = ddepth;
     if (resume && ddepth < MAX_NEST) dstack[ddepth++] = resume;   /* dropped with the frames below it (RtlRestoreContext) */
     int start = ddepth;   /* (a guard's phase 2 goes from the fault through 'resume', as nested walks do) */
@@ -1998,6 +1974,8 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
     if (resume) {
         if (seh_guard *g = guard_for(rec, orig, orig->Rsp, level, region.count, resume)) guard_catch(g, rec, orig, level);
         ctx = *resume;
+        /* contexts kept in the host frames it skips (a TT_SEH_PASS_API export's caller: 'resume' again) are behind it */
+        while (level > 0 && on_this_stack((uintptr_t)dstack_ctx(level - 1)) && (uintptr_t)dstack_ctx(level - 1) < ctx.Rsp) level--;
     }
     DISPATCHER_CONTEXT *collided = NULL;   /* a running unwind's frame comes next */
     DWORD64 nested_limit = 0;              /* highest NestedFrame EstablisherFrame (EXCEPTION_NESTED_CALL scope) */
@@ -2035,7 +2013,8 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
             df.nested_in = false;
             if (r == ExceptionContinueExecution) { tt_nosuspend = region.count; tt_ns_blocked = region.blocked;
                 if (rec->ExceptionFlags & EXCEPTION_NONCONTINUABLE) {
-                    EXCEPTION_RECORD nr = { (DWORD)STATUS_NONCONTINUABLE_EXCEPTION, EXCEPTION_NONCONTINUABLE, rec, rec->ExceptionAddress, 0, { 0 } };
+                    /* Win11 x64 raises it afresh (RtlRaiseStatus): software-originated, no nested record (x86 keeps one) */
+                    EXCEPTION_RECORD nr = { (DWORD)STATUS_NONCONTINUABLE_EXCEPTION, EXCEPTION_NONCONTINUABLE | 0x80u, NULL, rec->ExceptionAddress, 0, { 0 } };
                     ddepth = level;
                     tt_RtlRaiseException(&nr);
                 }
@@ -2098,6 +2077,44 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
     ddepth = level;
     unhandled(rec, orig, region.count, region.blocked, retriable, orig_rip, orig_rsp);
 }
+/* Runs on the faulting thread's stack, as Windows' KiUserExceptionDispatcher does: the vectored handlers get as little of
+ * it below the fault as there (Go keeps 4 KB under each goroutine's stack guard for that and throws "exception dispatched
+ * below goroutine stack bottom" past it; bug: the walk's contexts made this frame 7 KB). The walk is dispatch_frames. */
+static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 = false, bool retriable = false, CONTEXT *host_resume = NULL)
+{
+    tt_exc_bt_guard bt_guard(orig, (uintptr_t)__builtin_frame_address(0),
+                             TEB_FIELD(ULONG_PTR, TEB_StackLimit), TEB_FIELD(ULONG_PTR, TEB_StackBase));
+    /* The program's handlers run from here. A fault inside one of Titania's no-suspend regions (a bad pointer
+     * handed to an API) must not leave the counter raised while they run, or for the life of the thread when
+     * one of them unwinds: SuspendThread then never really stopped this thread again. It goes back up only
+     * when a handler continues the faulting code. */
+    nosuspend_region region = { tt_nosuspend, tt_ns_blocked };
+    tt_nosuspend = tt_ns_blocked = 0;
+    CONTEXT *resume = host_resume;   /* (the record lies behind the context in the fault's frame only) */
+    if (__builtin_expect(host_fault_ctx != NULL, 0)) {
+        if (host_fault_ctx == orig && (uint8_t *)rec == (uint8_t *)orig + FAULT_FRAME_REC) resume = host_fault_resume;
+        host_fault_ctx = NULL;
+    }
+    if (region.count && tt_suspend_pending) tt_nosuspend_leave_slow();
+    /* (not OutputDebugString's own: debug_string logs the text; W+A calls in turn defeated the repeat suppression) */
+    const bool shown = tt_debug && rec->ExceptionCode != 0x40010006 && rec->ExceptionCode != 0x4001000A && tt_exc_log_this(rec);   /* (a repeat's walk lines go with its first lines) */
+    if (shown) log_dispatch(rec, orig);
+    DWORD64 orig_rip = orig->Rip, orig_rsp = orig->Rsp;
+    /* a debugger's first chance, before the vectored handlers (KiDispatchException); DBG_CONTINUE goes on at the context */
+    if (tt_dbg_on && tt_dbg_exception(rec, orig, true, int3)) {
+        tt_nosuspend = region.count; tt_ns_blocked = region.blocked;
+        if (retriable_continue(orig, retriable, orig_rip, orig_rsp)) return;
+        bt_guard.pop();
+        tt_RtlRestoreContext(orig, NULL);
+    }
+    if (call_veh(&veh_list, rec, orig) == -1) {
+        call_veh(&vch_list, rec, orig); tt_nosuspend = region.count; tt_ns_blocked = region.blocked;
+        if (retriable_continue(orig, retriable, orig_rip, orig_rsp)) return;
+        bt_guard.pop();
+        continue_execution(orig, rec);
+    }
+    dispatch_frames(rec, orig, resume, region, retriable, shown, orig_rip, orig_rsp, bt_guard);
+}
 
 static void capture_debug_context(CONTEXT *ctx)
 {
@@ -2129,6 +2146,17 @@ static __attribute__((noinline, cold)) bool host_raise_caller(DWORD code, const 
     tt_unwind_guard = outer;
     return found;
 }
+/* TT_SEH_PASS_API's stubs (seh_asm.S SEH_PASS): the program's context at its call of the export goes on the dispatcher
+ * stack while the export runs, so a walk that meets the export's host frames goes on in the program's frame that called
+ * it, as Windows' walks on through ucrtbase (bug: a C++ exception thrown by qsort's comparator found no catch, the
+ * CRT called terminate()). An unwind that leaves drops it with the frames below it (RtlRestoreContext). */
+extern "C" WINAPI int tt_seh_host_call_enter(CONTEXT *caller)
+{
+    int d = ddepth;
+    if (ddepth < MAX_NEST) dstack[ddepth++] = caller;
+    return d;
+}
+extern "C" WINAPI void tt_seh_host_call_leave(int depth) { ddepth = depth; }
 struct tt_apc_dstack_guard { int prev_ddepth; CONTEXT *prev_continue_ctx; CONTEXT caller; };
 extern "C" __attribute__((visibility("hidden"))) void tt_seh_apc_enter(tt_apc_dstack_guard *g)
 {
@@ -2154,8 +2182,10 @@ extern "C" __attribute__((visibility("hidden"))) void tt_seh_apc_leave(tt_apc_ds
 }
 extern "C" WINAPI void tt_raise_exception_impl(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args, CONTEXT *ctx)
 {
+    alignas(16) uint8_t ymmh_buf[256];
+    const uint8_t *ymmh = tt_xstate_raise_ymmh(ymmh_buf);
     CONTEXT caller, *resume = host_exec_code(ctx->Rip) && host_raise_caller(code, ctx, &caller) ? &caller : NULL;
-    capture_debug_context(ctx);
+    tt_xstate_raise(ctx, ymmh);   /* no debug registers: Win11 x64 hands a raise's context over without them */
     /* raised from inside RaiseException, as on Windows, not from the caller: the context is at kernelbase's "ret"
      * with the return address on the stack (bug: ExceptionAddress was the caller's, and the .NET Framework took a
      * managed fault that clr.dll re-raises for a fault of its own and failed fast on every NullReferenceException) */
@@ -2184,8 +2214,10 @@ extern "C" WINAPI void tt_raise_exception_retriable(DWORD code, DWORD flags, DWO
 
 extern "C" WINAPI void tt_rtl_raise_impl(EXCEPTION_RECORD *rec, CONTEXT *ctx)
 {
+    alignas(16) uint8_t ymmh_buf[256];
+    const uint8_t *ymmh = tt_xstate_raise_ymmh(ymmh_buf);
     CONTEXT caller, *resume = host_exec_code(ctx->Rip) && host_raise_caller(rec->ExceptionCode, ctx, &caller) ? &caller : NULL;
-    capture_debug_context(ctx);
+    tt_xstate_raise(ctx, ymmh);
     if (!rec->ExceptionAddress) rec->ExceptionAddress = (void *)ctx->Rip;
     dispatch_exception(rec, ctx, false, false, resume);
 }

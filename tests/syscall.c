@@ -11,6 +11,12 @@
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
 #define CHECKX(v, want) do { ULONG_PTR v_ = (ULONG_PTR)(v), w_ = (ULONG_PTR)(want); if (v_ != w_) { printf("FAIL line %d: %s = %#lx, want %#lx\n", __LINE__, #v, (unsigned long)v_, (unsigned long)w_); fails++; } } while (0)
+#ifdef __i386__
+/* i386 RtlCaptureContext reports the caller's caller (EBP chain, like Windows): the resume-after-capture tests
+ * capture through this framed helper so a continue lands right after the call (noipa: callers assume a full clobber) */
+__attribute__((noipa, optimize("no-omit-frame-pointer"))) static void capture_here(CONTEXT *c) { RtlCaptureContext(c); }
+#define RtlCaptureContext capture_here
+#endif
 
 typedef LONG NTSTATUS;
 #define ST_SUCCESS 0

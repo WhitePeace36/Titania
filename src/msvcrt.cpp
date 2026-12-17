@@ -1090,14 +1090,14 @@ static CDECL double tt__y1(double x) { return bessel2(x, y1(x)); }
 static CDECL double tt__yn(int n, double x) { return bessel2(x, yn(n, x)); }
 /* the _s searches: the comparison gets the context first; NULL arguments are invalid parameters */
 typedef int (CDECL *cmp_ctx_fn)(void *, const void *, const void *);
-static CDECL void *tt_bsearch_s(const void *k, const void *b, size_t n, size_t sz, cmp_ctx_fn f, void *ctx)
+TT_SEH_PASS_API(void *, tt_bsearch_s, (const void *k, const void *b, size_t n, size_t sz, cmp_ctx_fn f, void *ctx))
 {
     if (!k || !f || (n && (!b || !sz))) { tt_crt_invalid_parameter(); errno = EINVAL; return NULL; }
     size_t lo = 0, hi = n;
     while (lo < hi) { size_t mid = lo + (hi - lo) / 2; const void *e = (const char *)b + mid * sz; int c = f(ctx, k, e); if (!c) return (void *)e; if (c < 0) hi = mid; else lo = mid + 1; }
     return NULL;
 }
-static CDECL void *tt__lfind_s(const void *k, const void *b, unsigned *num, size_t sz, cmp_ctx_fn f, void *ctx)
+TT_SEH_PASS_API(void *, tt__lfind_s, (const void *k, const void *b, unsigned *num, size_t sz, cmp_ctx_fn f, void *ctx))
 {
     if (!k || !num || !f || !sz || (*num && !b)) { tt_crt_invalid_parameter(); errno = EINVAL; return NULL; }
     for (unsigned i = 0; i < *num; i++) { const char *e = (const char *)b + (size_t)i * sz; if (!f(ctx, k, e)) return (void *)e; }

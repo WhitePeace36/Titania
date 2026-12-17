@@ -513,9 +513,7 @@ uint32_t send_event(dbg_msg *m, CONTEXT *ctx, int img_fd = -1, bool *delivered =
 void capture(CONTEXT *c)
 {
     memset(c, 0, sizeof *c);
-    typedef void (WINAPI *cap_t)(CONTEXT *);
-    static void *slot; cap_t cap = (cap_t)tt_cached_builtin(&slot, "kernel32", "RtlCaptureContext");
-    if (cap) cap(c);
+    tt_capture_context_self(c);
 }
 static void *ntdll_export(const char *name)
 {

@@ -1684,7 +1684,8 @@ static int seh_context_parity_364(void)
         }
     }
 
-    /* H5: ucontext_to_context, RaiseException, RtlRaiseException populate Dr0-Dr7 & CONTEXT_DEBUG_REGISTERS */
+    /* H5: a fault's context carries Dr0-Dr7 & CONTEXT_DEBUG_REGISTERS; RaiseException's and RtlRaiseException's do not
+     * (Win11 26100 x64: 0x10004f, tools/win_probe/trap raise.*) */
     {
         CONTEXT dr;
         memset(&dr, 0, sizeof dr);
@@ -1707,8 +1708,7 @@ static int seh_context_parity_364(void)
         /* (b) RaiseException */
         h5_seen_flags = 0; h5_seen_dr0 = h5_seen_dr1 = h5_seen_dr7 = 0; h5_mode = 2;
         __try { RaiseException(0xE0003645u, 0, 0, NULL); } __except (EXCEPTION_EXECUTE_HANDLER) { }
-        if ((h5_seen_flags & CONTEXT_DEBUG_REGISTERS) != CONTEXT_DEBUG_REGISTERS ||
-            h5_seen_dr0 != (DWORD64)(ULONG_PTR)&h5_var0 || h5_seen_dr1 != (DWORD64)(ULONG_PTR)&h5_var1 || h5_seen_dr7 != 0x5) {
+        if (!h5_seen_flags || (h5_seen_flags & 0x10) /* CONTEXT_DEBUG_REGISTERS */) {
             printf("H5(b) RaiseException FAIL: flags=%#lx dr0=%#llx dr1=%#llx dr7=%#llx\n",
                    h5_seen_flags, (unsigned long long)h5_seen_dr0, (unsigned long long)h5_seen_dr1, (unsigned long long)h5_seen_dr7);
             ok = 0;
@@ -1719,8 +1719,7 @@ static int seh_context_parity_364(void)
         memset(&rrec, 0, sizeof rrec);
         rrec.ExceptionCode = 0xE0003646u;
         __try { pRtlRaiseException(&rrec); } __except (EXCEPTION_EXECUTE_HANDLER) { }
-        if ((h5_seen_flags & CONTEXT_DEBUG_REGISTERS) != CONTEXT_DEBUG_REGISTERS ||
-            h5_seen_dr0 != (DWORD64)(ULONG_PTR)&h5_var0 || h5_seen_dr1 != (DWORD64)(ULONG_PTR)&h5_var1 || h5_seen_dr7 != 0x5) {
+        if (!h5_seen_flags || (h5_seen_flags & 0x10) /* CONTEXT_DEBUG_REGISTERS */) {
             printf("H5(c) RtlRaiseException FAIL: flags=%#lx dr0=%#llx dr1=%#llx dr7=%#llx\n",
                    h5_seen_flags, (unsigned long long)h5_seen_dr0, (unsigned long long)h5_seen_dr1, (unsigned long long)h5_seen_dr7);
             ok = 0;
