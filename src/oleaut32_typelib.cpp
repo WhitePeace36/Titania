@@ -434,6 +434,9 @@ bool Reader::parse()
 }
 
 /* ------------------------------------------------------------------ files */
+/* the largest real type libraries (Office, VB) are a few MB; the cap also bounds the TYPEDESC memo (2x its segment),
+ * so a crafted huge library fails with TYPE_E_CANTLOADLIBRARY instead of aborting an i386 process on bad_alloc */
+constexpr size_t MAX_TLB_BYTES = 32u << 20;
 HRESULT read_file(const WCHAR *path, std::vector<uint8_t> &out)
 {
     char *u = tt_w2u(path, -1);
@@ -443,9 +446,9 @@ HRESULT read_file(const WCHAR *path, std::vector<uint8_t> &out)
     FILE *fp = fopen(unix_path, "rbe");
     free(unix_path);
     if (!fp) return TYPE_E_CANTLOADLIBRARY;
-    /* review 110-2 F10: sized by fstat (one allocation, no growth to 256 MB); no type library is that big */
+    /* review 110-2 F10: sized by fstat (one allocation, no growth) */
     struct stat st;
-    bool ok = !fstat(fileno(fp), &st) && S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size <= (256 << 20);
+    bool ok = !fstat(fileno(fp), &st) && S_ISREG(st.st_mode) && st.st_size > 0 && (uint64_t)st.st_size <= MAX_TLB_BYTES;
     if (ok) {
         out.resize((size_t)st.st_size);
         size_t got = fread(out.data(), 1, out.size(), fp);
@@ -468,7 +471,7 @@ HRESULT read_resource(const WCHAR *path, int res, std::vector<uint8_t> &out)
         DWORD sz = fn<DWORD (WINAPI *)(HMODULE, void *)>("kernel32", "SizeofResource")(m, r);
         void *h = fn<void *(WINAPI *)(HMODULE, void *)>("kernel32", "LoadResource")(m, r);
         const uint8_t *p = (const uint8_t *)fn<void *(WINAPI *)(void *)>("kernel32", "LockResource")(h);
-        if (p && sz) out.assign(p, p + sz);
+        if (p && sz && sz <= MAX_TLB_BYTES) out.assign(p, p + sz);
     }
     fn<BOOL (WINAPI *)(HMODULE)>("kernel32", "FreeLibrary")(m);
     return out.empty() ? TYPE_E_CANTLOADLIBRARY : S_OK;

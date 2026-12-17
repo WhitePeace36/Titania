@@ -2313,6 +2313,74 @@ static void test_pdh_413(void)
 }
 
 /* Synthetic MSF 7.00 PDB with Stream 1 (GUID + age + /names), Stream 3 (DBI), Stream 4 (/names), Stream 5 (Module C13 lines) */
+/* a module image in memory only (no file, no sections): headers at 0x80, 64 KiB */
+static BYTE *fake_image(void)
+{
+    BYTE *m = (BYTE *)VirtualAlloc(NULL, 0x10000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!m) return NULL;
+    m[0] = 'M'; m[1] = 'Z'; *(LONG *)(m + 0x3C) = 0x80;
+    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(m + 0x80);
+    nt->Signature = IMAGE_NT_SIGNATURE;
+#ifdef _WIN64
+    nt->FileHeader.Machine = IMAGE_FILE_MACHINE_AMD64;
+#else
+    nt->FileHeader.Machine = IMAGE_FILE_MACHINE_I386;
+#endif
+    nt->FileHeader.SizeOfOptionalHeader = sizeof nt->OptionalHeader;
+    nt->OptionalHeader.Magic = IMAGE_NT_OPTIONAL_HDR_MAGIC;
+    nt->OptionalHeader.SizeOfImage = 0x10000;
+    nt->OptionalHeader.NumberOfRvaAndSizes = 16;
+    return m;
+}
+/* a module whose RSDS record names a PDB with this GUID and age */
+static BYTE *fake_image_rsds(const GUID *guid, DWORD age)
+{
+    BYTE *m = fake_image();
+    if (!m) return NULL;
+    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(m + 0x80);
+    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG].VirtualAddress = 0x2000;
+    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG].Size = sizeof(IMAGE_DEBUG_DIRECTORY);
+    IMAGE_DEBUG_DIRECTORY *dd = (IMAGE_DEBUG_DIRECTORY *)(m + 0x2000);
+    static const char name[] = "tt_lines_413.pdb";
+    dd->Type = IMAGE_DEBUG_TYPE_CODEVIEW;
+    dd->AddressOfRawData = 0x2100;
+    dd->SizeOfData = 24 + sizeof name;
+    memcpy(m + 0x2100, "RSDS", 4);
+    memcpy(m + 0x2104, guid, 16);
+    memcpy(m + 0x2114, &age, 4);
+    memcpy(m + 0x2118, name, sizeof name);
+    return m;
+}
+/* SymFromAddr on modules whose export table points outside the image or at an unterminated name (packed or
+ * protected modules; the loader does not check it): FALSE (bug: the walk read off the image under the symbol lock) */
+static void test_bad_eat(void)
+{
+    for (int k = 0; k < 4; k++) {
+        BYTE *m = fake_image();
+        CHECK(m != NULL);
+        if (!m) return;
+        IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(m + 0x80);
+        nt->OptionalHeader.DataDirectory[0].VirtualAddress = 0x1000;
+        nt->OptionalHeader.DataDirectory[0].Size = 0x40;
+        IMAGE_EXPORT_DIRECTORY *ed = (IMAGE_EXPORT_DIRECTORY *)(m + 0x1000);
+        ed->NumberOfFunctions = 1; ed->NumberOfNames = 1;
+        ed->AddressOfFunctions = 0x1100; ed->AddressOfNames = 0x1104; ed->AddressOfNameOrdinals = 0x1108;
+        *(DWORD *)(m + 0x1100) = 0x3000;
+        *(DWORD *)(m + 0x1104) = 0x1110;
+        strcpy((char *)m + 0x1110, "tt_eat_fn");
+        if (k == 0) ed->NumberOfNames = 0x10000000;                     /* name and ordinal arrays far past the image */
+        if (k == 1) ed->AddressOfFunctions = 0xFFFFFFF0u;               /* wraps */
+        if (k == 2) *(DWORD *)(m + 0x1104) = 0xFFFFFF00u;               /* a name outside the image */
+        if (k == 3) memset(m + 0x1110, 'A', 0x10000 - 0x1110);          /* a name unterminated to the image end */
+        DWORD64 base = (DWORD64)(ULONG_PTR)m, disp = 0;
+        CHECK(SymLoadModuleEx(proc, NULL, NULL, "tt_bad_eat", base, 0x10000, NULL, SLMFLAG_VIRTUAL) == base);
+        char sbuf[sizeof(SYMBOL_INFO) + 64]; SYMBOL_INFO *ps = (SYMBOL_INFO *)sbuf;
+        memset(sbuf, 0, sizeof sbuf); ps->SizeOfStruct = sizeof *ps; ps->MaxNameLen = 64;
+        CHECK(!SymFromAddr(proc, base + 0x3004, &disp, ps));
+        CHECK(SymUnloadModule64(proc, base));
+        VirtualFree(m, 0, MEM_RELEASE);
+    }
+}
 static BOOL write_test_pdb_lines_413(const char *path, const GUID *guid, DWORD age)
 {
     BYTE *img = (BYTE *)calloc(10, 4096);
@@ -2802,6 +2870,27 @@ static void test_dbghelp_413(void)
 
     CHECK(SymUnloadModule64(proc, base));
 
+    /* a module whose RSDS GUID/age differ from the PDB gets no lines from it, unless SYMOPT_LOAD_ANYTHING
+     * (bug: load_pdb took the first MSF file it found, so crash dumps showed another build's lines) */
+    for (int k = 0; k < 4; k++) {
+        BOOL match = k == 0, anything = k == 3;
+        BYTE *m = fake_image_rsds(k == 0 || k == 2 ? &pdb_guid : &wrong_guid, k == 2 ? 4 : 3);   /* 2: another age */
+        CHECK(m != NULL);
+        if (!m) break;
+        DWORD opts = SymGetOptions();
+        if (anything) SymSetOptions(opts | SYMOPT_LOAD_ANYTHING);
+        DWORD64 mb = (DWORD64)(ULONG_PTR)m;
+        CHECK(SymLoadModule64(proc, NULL, pdb1, "tt_rsds", mb, 0x10000) == mb);
+        IMAGEHLP_LINE64 ml = { sizeof(ml) };
+        DWORD md = 0;
+        BOOL got = SymGetLineFromAddr64(proc, mb + 0x1104, &md, &ml);
+        CHECK(got == (match || anything));
+        if (got) CHECK(ml.LineNumber == 10);
+        CHECK(SymUnloadModule64(proc, mb));
+        SymSetOptions(opts);
+        VirtualFree(m, 0, MEM_RELEASE);
+    }
+
     /* Cleanup temp files and directories */
     DeleteFileA(pdb1); DeleteFileA(pdb2);
     DeleteFileA(f1); DeleteFileA(f2);
@@ -2923,6 +3012,7 @@ int main(void)
     test_pdh_413();
     test_dbghelp_413();
     test_dbghelp_816();
+    test_bad_eat();
     /* one SymCleanup per SymInitialize (test_symbols initialises twice; Windows 10.0.26100) */
     CHECK(SymCleanup(proc));
     SetLastError(0xdeadbeef);

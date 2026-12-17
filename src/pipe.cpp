@@ -1513,6 +1513,16 @@ static WINAPI BOOL tt_GetNamedPipeClientComputerNameA(HANDLE h, char *name, ULON
 /* PeekNamedPipe: bytes in the pipe (all messages), what fits of the first message (message pipes)
  * or of everything (byte pipes), and the bytes left of that message (byte pipes: 0 minus what was
  * read, as Windows reports it). A closed writer with nothing left is ERROR_BROKEN_PIPE. */
+/* caller buffers are written fault-safe (under p->rl a fault would leave the lock held): a bad one is ERROR_NOACCESS */
+static BOOL peek_out(bool buf_fault, DWORD *read, DWORD got, DWORD *avail, DWORD av, DWORD *left, DWORD lf)
+{
+    if (buf_fault || (read && !tt_poke_copy(read, &got, sizeof got)) || (avail && !tt_poke_copy(avail, &av, sizeof av)) ||
+        (left && !tt_poke_copy(left, &lf, sizeof lf))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
+    return TRUE;
+}
 static BOOL peek_pipe(tt_object *o, tt_pipe *p, void *buf, DWORD n, DWORD *read, DWORD *avail, DWORD *left)
 {
     if (p->server && slot_state(p) != S_CONNECTED && __atomic_load_n(&o->u.file.fd, __ATOMIC_ACQUIRE) < 0) { tt_set_last_error(ERROR_BAD_PIPE_); return FALSE; }
@@ -1525,6 +1535,7 @@ static BOOL peek_pipe(tt_object *o, tt_pipe *p, void *buf, DWORD n, DWORD *read,
     int q = 0;
     if (ioctl(fd, FIONREAD, &q) < 0) q = 0;
     DWORD lft = (DWORD)p->left_size(), total = lft + (DWORD)q, msg = 0, got = 0;
+    bool bad = false;
     if (!total) {
         struct pollfd pf = { fd, POLLIN | POLLRDHUP, 0 };
         if (poll(&pf, 1, 0) == 1 && (pf.revents & (POLLHUP | POLLRDHUP))) {
@@ -1537,16 +1548,14 @@ static BOOL peek_pipe(tt_object *o, tt_pipe *p, void *buf, DWORD n, DWORD *read,
         if (lft) msg = lft;
         else if (q) { ssize_t sz = recv(fd, NULL, 0, MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT); msg = sz > 0 ? (DWORD)sz : 0; }
         DWORD want = buf ? (n < msg ? n : msg) : 0;
-        if (want && lft) { memcpy(buf, p->left.data() + p->loff, want); got = want; }
-        else if (want) { ssize_t r = recv(fd, buf, want, MSG_PEEK | MSG_DONTWAIT); got = r > 0 ? (DWORD)r : 0; }
+        if (want && lft) { if (tt_poke_copy(buf, p->left.data() + p->loff, want)) got = want; else bad = true; }
+        else if (want) { ssize_t r = recv(fd, buf, want, MSG_PEEK | MSG_DONTWAIT); got = r > 0 ? (DWORD)r : 0; if (r < 0 && errno == EFAULT) bad = true; }
     } else if (buf && n && q) {
         ssize_t r = recv(fd, buf, n, MSG_PEEK | MSG_DONTWAIT);
         got = r > 0 ? (DWORD)r : 0;
+        if (r < 0 && errno == EFAULT) bad = true;
     }
-    if (read) *read = got;
-    if (avail) *avail = total;
-    if (left) *left = msg - got;
-    return TRUE;
+    return peek_out(bad, read, got, avail, total, left, msg - got);
 }
 /* an anonymous pipe or another fd: bytes available, peeked without consuming (tee) */
 static BOOL peek_fd(tt_object *o, void *buf, DWORD n, DWORD *read, DWORD *avail, DWORD *left)
@@ -1564,20 +1573,18 @@ static BOOL peek_fd(tt_object *o, void *buf, DWORD n, DWORD *read, DWORD *avail,
         if (poll(&pf, 1, 0) == 1 && (pf.revents & POLLHUP)) { tt_set_last_error(ERROR_BROKEN_PIPE_); return FALSE; }
     }
     DWORD got = 0;
+    bool bad = false;
     if (buf && n && a && S_ISFIFO(st.st_mode)) {
         int t[2];
         if (!pipe2(t, O_CLOEXEC | O_NONBLOCK)) {
             DWORD want = n < (DWORD)a ? n : (DWORD)a;
             fcntl(t[1], F_SETPIPE_SZ, (int)(want < (1u << 20) ? want : (1u << 20)));   /* best effort: room for all of it */
             ssize_t c = tee(fd, t[1], want, SPLICE_F_NONBLOCK);
-            if (c > 0) { ssize_t k = ::read(t[0], buf, (size_t)c); got = k > 0 ? (DWORD)k : 0; }
+            if (c > 0) { ssize_t k = ::read(t[0], buf, (size_t)c); got = k > 0 ? (DWORD)k : 0; if (k < 0 && errno == EFAULT) bad = true; }
             close(t[0]); close(t[1]);
         }
     }
-    if (read) *read = got;
-    if (avail) *avail = (DWORD)a;
-    if (left) *left = 0;
-    return TRUE;
+    return peek_out(bad, read, got, avail, (DWORD)a, left, 0);
 }
 static WINAPI BOOL tt_PeekNamedPipe(HANDLE h, void *buf, DWORD n, DWORD *read, DWORD *avail, DWORD *left)
 {

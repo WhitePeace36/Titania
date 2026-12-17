@@ -3224,6 +3224,26 @@ int main(int argc, char **argv)
         CHECK(swscanf(L"\x20ac", L"%ls", ws) == 1 && ws[0] == 0x20AC);
         CHECK(swscanf(L"", L"%d", &a) == EOF);
         CHECK(swscanf(L"narrow", L"%hs", ns) == 1 && !strcmp(ns, "narrow"));             /* %hs stores narrow */
+        /* a wide format char above 0xFF is no float conversion (bug: strchr truncated U+0165 to 'e', so it took
+         * a vararg and stored a float through it) */
+        float fv = -1.0f;
+        CHECK(swscanf(L"1.5", L"%\x0165", &fv) != 1 && fv == -1.0f);
+        /* %n stores through its size prefix (bug: always a 4-byte int: %hhn/%hn overflowed the object,
+         * %lln/%I64n left the upper half) */
+        unsigned char n8[4] = { 0xAA, 0xAA, 0xAA, 0xAA };
+        short n16[3] = { 0x5555, 0x5555, 0x5555 };
+        long long n64 = -1, i64 = -1; size_t nz = (size_t)-1; n = -1;
+        sscanf("ab", "%*c%hhn", &n8[1]);
+        CHECK(n8[0] == 0xAA && n8[1] == 1 && n8[2] == 0xAA && n8[3] == 0xAA);
+        sscanf("abc", "%*2c%hn", &n16[1]);
+        CHECK(n16[0] == 0x5555 && n16[1] == 2 && n16[2] == 0x5555);
+        CHECK(sscanf("abc", "%*s%n", &n) == 0 && n == 3);
+        sscanf("abcd", "%*s%lln", &n64);
+        CHECK(n64 == 4);                                                                 /* upper 32 bits zeroed */
+        sscanf("abcde", "%*s%I64n", &i64);
+        CHECK(i64 == 5);
+        sscanf("abcdef", "%*s%zn", &nz);
+        CHECK(nz == 6);
         FILE *f = fopen("scan.txt", "w"); fputs("5 6.25 word", f); fclose(f);
         f = fopen("scan.txt", "r"); float fl = 0;
         CHECK(fscanf(f, "%d %f %15s", &a, &fl, s) == 3 && a == 5 && fl == 6.25f && !strcmp(s, "word"));
@@ -3329,10 +3349,52 @@ int main(int argc, char **argv)
             CHECK(!wcscmp(d, L"C:") && !wcscmp(dir, L"\\dir\\sub\\") && !wcscmp(fn, L"file.tar") && !wcscmp(ext, L".gz"));
             CHECK(wsplit_s(L"C:\\dir\\averyveryverylongname.txt", d, 3, dir, 64, fn, 4, ext, 16) == ERANGE && fn[0] == 0);
             CHECK(wmake_s(out, 128, L"D", L"\\x", L"name", L"txt") == 0 && !wcscmp(out, L"D:\\x\\name.txt"));
+            CHECK(wsplit_s(L"C:\\x.y", NULL, 3, dir, 64, fn, 64, ext, 16) == EINVAL && dir[0] == 0);   /* buffer NULL, size not */
             CHECK(wmake_s(out, 4, L"D", L"\\x", L"name", L"txt") == ERANGE && out[0] == 0);
             char *t1 = tempnam_(NULL, "tt"), *t2 = tempnam_(NULL, "tt");
             CHECK(t1 && t2 && strcmp(t1, t2) && strstr(t1, "tt"));
             free(t1); free(t2);
+        }
+    }
+
+    /* ---- _splitpath_s / _splitpath: every size checked (bug: all four ignored, so a long name overflowed the
+       caller's buffer), NULL path EINVAL, outputs emptied on failure, DBCS trail bytes are no separator ---- */
+    {
+        int (*split_s)(const char *, char *, size_t, char *, size_t, char *, size_t, char *, size_t) = crt("_splitpath_s");
+        void (*split)(const char *, char *, char *, char *, char *) = crt("_splitpath");
+        void *(__cdecl *set_ip)(void *) = crt("_set_invalid_parameter_handler");
+        int (__cdecl *setmbcp)(int) = crt("_setmbcp");
+        int (__cdecl *getmbcp)(void) = crt("_getmbcp");
+        if (split_s && split && set_ip && setmbcp && getmbcp) {
+            void *old_ip = set_ip((void *)count_ip);
+            struct { char d[3], dir[16], f[8], canary[16], e[8]; } b;
+            CHECK(split_s("C:\\d\\file.txt", b.d, 3, b.dir, 16, b.f, 8, b.e, 8) == 0);
+            CHECK(!strcmp(b.d, "C:") && !strcmp(b.dir, "\\d\\") && !strcmp(b.f, "file") && !strcmp(b.e, ".txt"));
+            memset(&b, 'Z', sizeof b);
+            ip_calls = 0; errno = 0;
+            CHECK(split_s("C:\\d\\averyverylongname.txt", b.d, 3, b.dir, 16, b.f, 8, b.e, 8) == ERANGE && errno == ERANGE && ip_calls == 1);
+            CHECK(!b.d[0] && !b.dir[0] && !b.f[0] && !b.e[0]);
+            int intact = 1;
+            for (size_t i = 0; i < sizeof b.canary; i++) intact &= b.canary[i] == 'Z';
+            CHECK(intact);                                                               /* no overflow past f[8] */
+            CHECK(split_s("C:\\d\\x.longext", b.d, 3, b.dir, 16, b.f, 8, b.e, 4) == ERANGE && !b.e[0]);
+            CHECK(split_s("C:\\a_long_directory\\x", b.d, 3, b.dir, 16, b.f, 8, b.e, 8) == ERANGE && !b.dir[0]);
+            CHECK(split_s("C:x", b.d, 2, b.dir, 16, b.f, 8, b.e, 8) == ERANGE && !b.f[0]);
+            ip_calls = 0; errno = 0;
+            CHECK(split_s(NULL, b.d, 3, b.dir, 16, b.f, 8, b.e, 8) == EINVAL && errno == EINVAL && ip_calls == 1 && !b.d[0]);
+            CHECK(split_s("x.y", NULL, 3, b.dir, 16, b.f, 8, b.e, 8) == EINVAL);           /* NULL buffer, non-zero size */
+            CHECK(split_s("x.y", b.d, 3, b.dir, 16, b.f, 0, b.e, 8) == EINVAL);            /* buffer with size 0 */
+            CHECK(split_s("C:\\d\\n.e", NULL, 0, NULL, 0, b.f, 8, NULL, 0) == 0 && !strcmp(b.f, "n"));
+            char dir[256], fname[256], ext[256];
+            split("C:\\p\\q.r", NULL, dir, fname, ext);
+            CHECK(!strcmp(dir, "\\p\\") && !strcmp(fname, "q") && !strcmp(ext, ".r"));
+            int old_cp = getmbcp();
+            if (setmbcp(932) == 0) {                                                     /* 0x95 0x5C: one DBCS char */
+                CHECK(split_s("C:\\d\\\x95\x5c.txt", b.d, 3, b.dir, 16, b.f, 8, b.e, 8) == 0);
+                CHECK(!strcmp(b.dir, "\\d\\") && !strcmp(b.f, "\x95\x5c") && !strcmp(b.e, ".txt"));
+                setmbcp(old_cp);
+            }
+            set_ip(old_ip);
         }
     }
 

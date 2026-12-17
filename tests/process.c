@@ -5219,6 +5219,30 @@ static void test_create_times(void)
     CHECK(me && c1 && me <= c1 && (!c2 || c2 == c1));
 }
 
+/* STARTUPINFO.lpReserved2 (the CRT's inherited descriptors) is copied into the child: a bad pointer is
+ * FALSE + ERROR_NOACCESS before anything starts (bug: an unprobed memcpy mid-spawn faulted and leaked the fds) */
+static void test_bad_reserved2(void)
+{
+    WCHAR exe[MAX_PATH], cmd[MAX_PATH + 32];
+    GetModuleFileNameW(NULL, exe, MAX_PATH);
+    swprintf(cmd, MAX_PATH + 32, L"\"%ls\" ctime %lu", exe, GetCurrentProcessId());
+    STARTUPINFOW si = { sizeof si }; PROCESS_INFORMATION pi = { 0 };
+    si.cbReserved2 = 64; si.lpReserved2 = (BYTE *)1;
+    SetLastError(0);
+    BOOL ok = CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+    CHECK(!ok && GetLastError() == ERROR_NOACCESS);
+    if (ok) { WaitForSingleObject(pi.hProcess, 20000); CloseHandle(pi.hThread); CloseHandle(pi.hProcess); }
+    /* a readable block: the child starts (a count of 0 descriptors) */
+    BYTE r2[64] = { 0 };
+    si.lpReserved2 = r2;
+    CHECK(CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi));
+    if (pi.hProcess) {
+        DWORD code = 99;
+        CHECK(WaitForSingleObject(pi.hProcess, 20000) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &code) && code == 0);
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    }
+}
+
 int wmain(int argc, wchar_t **argv)
 {
     if (argc > 2 && !wcscmp(argv[1], L"ctime")) return ctime_child(wcstoul(argv[2], NULL, 10));
@@ -5725,6 +5749,7 @@ int wmain(int argc, wchar_t **argv)
     test_relative_exe_with_cwd();
     test_parent_sysinfo_toolhelp();
     test_create_times();
+    test_bad_reserved2();
 
     if (!fails) printf("PROCESS OK\n");
     return fails;

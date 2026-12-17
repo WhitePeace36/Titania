@@ -515,7 +515,7 @@ static void fix_dxbc_sig_masks(ID3DBlob_ *blob)
             return true;
         }
         if (op.type == 5 /* IMM64 */) {
-            uint32_t cnt = (num_comp == 1) ? 2u : (num_comp == 2 ? 8u : 0u);
+            uint32_t cnt = (num_comp == 1) ? 2u : (num_comp == 2 ? 4u : 0u);   /* 4 components = a dvec2: 2 doubles */
             if (cur + cnt > end) return false;
             cur += cnt;
             return true;

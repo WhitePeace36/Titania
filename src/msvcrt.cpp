@@ -1139,24 +1139,6 @@ static CDECL char *tt__fullpath(char *b, const char *p, size_t n)
     tt_heap_free(w);
     return b;
 }
-extern "C" bool tt_crt_mb_lead(unsigned char c);
-static CDECL void tt__splitpath(const char *path, char *drv, char *dir, char *fn, char *ext)
-{
-    const char *p = path, *d = NULL, *e = NULL;
-    if (path[0] && path[1] == ':') { if (drv) { drv[0] = path[0]; drv[1] = ':'; drv[2] = 0; } p += 2; } else if (drv) drv[0] = 0;
-    for (const char *c = p; *c; c++) {
-        if (tt_crt_mb_lead((unsigned char)*c) && c[1]) { c++; continue; }
-        if (*c == '\\' || *c == '/') d = c;
-        if (*c == '.') e = c;
-    }
-    if (e && d && e < d) e = NULL;
-    const char *fs = d ? d + 1 : p;
-    if (dir) { size_t l = (size_t)(fs - p); memcpy(dir, p, l); dir[l] = 0; }
-    if (fn) { size_t l = e ? (size_t)(e - fs) : strlen(fs); memcpy(fn, fs, l); fn[l] = 0; }
-    if (ext) strcpy(ext, e ? e : "");
-}
-static CDECL int tt__splitpath_s(const char *p, char *d, size_t dn, char *di, size_t din, char *f, size_t fn, char *e, size_t en)
-{ (void)dn; (void)din; (void)fn; (void)en; tt__splitpath(p, d, di, f, e); return 0; }
 
 /* C++ operator new/delete (mingw libstdc++ is static; MSVC programs use msvcp/vcruntime) */
 static CDECL void *tt__Znwm(size_t n) { return tt_heap_alloc(n ? n : 1, false); }
@@ -1253,7 +1235,7 @@ TT_EXPORTS("msvcrt", crt, TT_X(_set_new_handler), TT_X(_query_new_handler),
     TT_X(_wcsnset), TT_X(_strnset_s), TT_X(_wcsnset_s), TT_X(_wcsset_s), TT_X(_cabs), TT_X(_j0), TT_X(_j1), TT_X(_jn), TT_X(_y0), TT_X(_y1),
     TT_X(_yn), TT_X(bsearch_s), TT_X(_lfind_s), TT_X(_byteswap_ushort), TT_X(_byteswap_ulong), TT_X(_byteswap_uint64), TT_X(_getpid), TT_X(_getdrive),
     TT_X(_getdrives), TT_X(__threadhandle), TT_X(__threadid),
-    TT_X(_sleep), TT_X(_fullpath), TT_X(_splitpath), TT_X(_splitpath_s), TT_X(_Znwm), TT_X(_ZdlPv), { "__initenv", (void *)&crt_initenv },
+    TT_X(_sleep), TT_X(_fullpath), TT_X(_Znwm), TT_X(_ZdlPv), { "__initenv", (void *)&crt_initenv },
     { "__winitenv", (void *)&crt_winitenv }, { "_environ", (void *)&crt_environ }, { "_wenviron", (void *)&crt_wenviron },
     { "__argc", (void *)&crt_argc }, { "__argv", (void *)&crt_argv }, { "__wargv", (void *)&crt_wargv }, { "_acmdln", (void *)&crt_acmdln },
     { "_wcmdln", (void *)&crt_wcmdln }, { "_dummy_p", (void *)tt___p__dummy })

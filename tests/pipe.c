@@ -172,6 +172,10 @@ static void test_peek_anonymous(void)
     CHECK(PeekNamedPipe(r, buf, 4, &got, &avail, &left) && got == 4 && avail == 8 && left == 0 && !memcmp(buf, "peek", 4));
     memset(buf, 0, sizeof buf);
     CHECK(PeekNamedPipe(r, buf, sizeof buf, &got, &avail, NULL) && got == 8 && avail == 8 && !memcmp(buf, "peekaboo", 8));
+    SetLastError(0);
+    CHECK(!PeekNamedPipe(r, (void *)1, 4, &got, &avail, NULL) && GetLastError() == ERROR_NOACCESS);   /* a bad buffer */
+    SetLastError(0);
+    CHECK(!PeekNamedPipe(r, buf, 4, &got, (DWORD *)1, NULL) && GetLastError() == ERROR_NOACCESS);
     memset(buf, 0, sizeof buf);
     CHECK(ReadFile(r, buf, sizeof buf, &n, NULL) && n == 8 && !memcmp(buf, "peekaboo", 8));   /* still all there */
     /* failing cases: a bad handle; the writer gone and the pipe drained */
@@ -607,6 +611,17 @@ static void test_message_reads(void)
     SetLastError(0);
     CHECK(!ReadFile(s, b, 4, &n, NULL) && GetLastError() == ERROR_MORE_DATA && n == 4 && !memcmp(b, "0123", 4));
     CHECK(PeekNamedPipe(s, NULL, 0, NULL, &avail, &left) && avail == 6 && left == 6);
+    /* bad caller pointers while a message part is left over: FALSE + ERROR_NOACCESS and the pipe stays usable
+     * (bug: an unprobed memcpy under the read lock; a fault there left the lock held) */
+    SetLastError(0);
+    CHECK(!PeekNamedPipe(s, (void *)1, 4, &n, &avail, &left) && GetLastError() == ERROR_NOACCESS);
+    SetLastError(0);
+    CHECK(!PeekNamedPipe(s, b, 4, (DWORD *)1, &avail, &left) && GetLastError() == ERROR_NOACCESS);
+    SetLastError(0);
+    CHECK(!PeekNamedPipe(s, NULL, 0, NULL, (DWORD *)1, NULL) && GetLastError() == ERROR_NOACCESS);
+    SetLastError(0);
+    CHECK(!PeekNamedPipe(s, NULL, 0, NULL, NULL, (DWORD *)1) && GetLastError() == ERROR_NOACCESS);
+    CHECK(PeekNamedPipe(s, b, 4, &n, &avail, &left) && n == 4 && avail == 6 && left == 2 && !memcmp(b, "4567", 4));
     SetLastError(0);
     CHECK(!ReadFile(s, b, 4, &n, NULL) && GetLastError() == ERROR_MORE_DATA && n == 4 && !memcmp(b, "4567", 4));
     CHECK(ReadFile(s, b, sizeof b, &n, NULL) && n == 2 && !memcmp(b, "89", 2));

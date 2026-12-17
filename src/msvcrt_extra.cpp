@@ -117,25 +117,46 @@ static CDECL int tt__futime64(int fd, const utimbuf64_ *t) { return tt_crt_futim
 static CDECL int tt__futime32(int fd, const utimbuf32_ *t) { utimbuf64_ b; if (t) { b.actime = t->actime; b.modtime = t->modtime; } return tt__futime64(fd, t ? &b : nullptr); }
 
 /* ================================================================== paths */
+extern "C" bool tt_crt_mb_lead(unsigned char c);   /* msvcrt_mbcs.cpp */
+/* UCRT's _splitpath_s: a buffer and its size are both set or both NULL/0 (else EINVAL), a part that does not fit
+ * is ERANGE, and on any failure every output buffer is emptied */
 template <class C> static int split_path(const C *path, C *drive, size_t dn, C *dir, size_t dirn, C *fname, size_t fn, C *ext, size_t en)
 {
-    if (!path || (drive && !dn) || (dir && !dirn) || (fname && !fn) || (ext && !en)) return EINVAL_;
+    auto clear = [&] { if (drive && dn) *drive = 0; if (dir && dirn) *dir = 0; if (fname && fn) *fname = 0; if (ext && en) *ext = 0; };
+    if (!path || !drive != !dn || !dir != !dirn || !fname != !fn || !ext != !en) return clear(), EINVAL_;
     const C *p = path, *end = path;
     while (*end) end++;
     auto put = [](C *dst, size_t n, const C *a, const C *b) { if (!dst) return true; if ((size_t)(b - a) + 1 > n) { return false; } size_t i = 0; for (; a < b; a++) dst[i++] = *a; dst[i] = 0; return true; };
     const C *d0 = p;
     if (end - p >= 2 && p[1] == ':') p += 2;
     const C *last_sep = nullptr, *dot = nullptr;
-    for (const C *q = p; q < end; q++) { if (*q == '\\' || *q == '/') last_sep = q; }
+    for (const C *q = p; q < end; q++) {
+        if constexpr (std::is_same_v<C, char>)
+            if (q + 1 < end && tt_crt_mb_lead((unsigned char)*q)) { q++; continue; }   /* a DBCS trail byte may be '\\' */
+        if (*q == '\\' || *q == '/') { last_sep = q; dot = nullptr; }
+        else if (*q == '.') dot = q;
+    }
     const C *name = last_sep ? last_sep + 1 : p;
-    for (const C *q = name; q < end; q++) if (*q == '.') dot = q;
     bool ok = put(drive, dn, d0, p) && put(dir, dirn, p, name) && put(fname, fn, name, dot ? dot : end) && put(ext, en, dot ? dot : end, end);
-    if (!ok) { if (drive) *drive = 0; if (dir) *dir = 0; if (fname) *fname = 0; if (ext) *ext = 0; return ERANGE_; }
+    if (!ok) return clear(), ERANGE_;
     return 0;
 }
-static CDECL void tt__wsplitpath(const WCHAR *p, WCHAR *d, WCHAR *dir, WCHAR *f, WCHAR *e) { if (split_path(p, d, 3, dir, 256, f, 256, e, 256)) invalid(EINVAL_); }
+/* _splitpath: UCRT's, the _s form with the _MAX_DRIVE/_MAX_DIR/_MAX_FNAME/_MAX_EXT sizes */
+template <class C> static void split_path_max(const C *p, C *d, C *dir, C *f, C *e)
+{
+    if (int r = split_path(p, d, d ? 3 : 0, dir, dir ? 256 : 0, f, f ? 256 : 0, e, e ? 256 : 0)) invalid(r);
+}
+template <class C> static int split_path_s(const C *p, C *d, size_t dn, C *dir, size_t dirn, C *f, size_t fn, C *e, size_t en)
+{
+    int r = split_path(p, d, dn, dir, dirn, f, fn, e, en);
+    return r ? invalid(r) : 0;
+}
+static CDECL void tt__wsplitpath(const WCHAR *p, WCHAR *d, WCHAR *dir, WCHAR *f, WCHAR *e) { split_path_max(p, d, dir, f, e); }
 static CDECL int tt__wsplitpath_s(const WCHAR *p, WCHAR *d, size_t dn, WCHAR *dir, size_t dirn, WCHAR *f, size_t fn, WCHAR *e, size_t en)
-{ int r = split_path(p, d, dn, dir, dirn, f, fn, e, en); return r ? invalid(r) : 0; }
+{ return split_path_s(p, d, dn, dir, dirn, f, fn, e, en); }
+static CDECL void tt__splitpath(const char *p, char *d, char *dir, char *f, char *e) { split_path_max(p, d, dir, f, e); }
+static CDECL int tt__splitpath_s(const char *p, char *d, size_t dn, char *dir, size_t dirn, char *f, size_t fn, char *e, size_t en)
+{ return split_path_s(p, d, dn, dir, dirn, f, fn, e, en); }
 template <class C> static int make_path(C *buf, size_t n, const C *drive, const C *dir, const C *fname, const C *ext)
 {
     if (!buf || !n) return EINVAL_;
@@ -931,7 +952,7 @@ TT_EXPORTS("msvcrt", msvcrt_extra,
     TT_X(_fstat32), TT_X(_fstat), TT_X(_utime64), TT_X(_utime32), TT_X(_wutime32), TT_X(_futime64), TT_X(_futime32),
     { "_utime", TT_64 ? (void *)tt__utime64 : (void *)tt__utime32 }, { "utime", TT_64 ? (void *)tt__utime64 : (void *)tt__utime32 }, { "_wutime", TT_64 ? (void *)tt__wutime64 : (void *)tt__wutime32 },
     { "_futime", TT_64 ? (void *)tt__futime64 : (void *)tt__futime32 },
-    TT_X(_wutime64), TT_X(_wsplitpath), TT_X(_wsplitpath_s), TT_X(_makepath_s), TT_X(_wmakepath_s), TT_X(_makepath), TT_X(_wmakepath), TT_X(_searchenv), TT_X(_searchenv_s),
+    TT_X(_wutime64), TT_X(_wsplitpath), TT_X(_wsplitpath_s), TT_X(_splitpath), TT_X(_splitpath_s), TT_X(_makepath_s), TT_X(_wmakepath_s), TT_X(_makepath), TT_X(_wmakepath), TT_X(_searchenv), TT_X(_searchenv_s),
     TT_X(_wsearchenv), TT_X(_wsearchenv_s), TT_X(_get_heap_handle), TT_X(_tempnam), TT_X(_wtempnam),
     TT_X(tmpnam), TT_X(tmpnam_s), TT_X(_wtmpnam), TT_X(_wtmpnam_s), TT_X(_mktemp), TT_X(_wmktemp), TT_X(_mktemp_s),
     TT_X(_wmktemp_s), TT_X(_ftime64), TT_X(_ftime64_s), TT_X(_ftime32), TT_X(_ftime32_s),

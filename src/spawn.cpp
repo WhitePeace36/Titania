@@ -1937,6 +1937,8 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
             opt.std_handles[2] = si->hStdError;
         }
         if (si->cbReserved2 && si->lpReserved2) {
+            /* copied into the child's shared page mid-spawn: a bad pointer must fail here, before fds and the memfd exist */
+            if (!tt_mem_readable(si->lpReserved2, si->cbReserved2)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
             opt.reserved2 = si->lpReserved2;
             opt.reserved2_size = si->cbReserved2;
         }

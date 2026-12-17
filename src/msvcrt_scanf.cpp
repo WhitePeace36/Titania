@@ -74,6 +74,18 @@ bool in_set(const set_t &s, int c)
     return hit != s.neg;
 }
 
+/* integer conversions and %n store through the size their prefix names */
+void store_int(void *dst, int size, uint64_t v)
+{
+    switch (size) {
+    case 1: *(short *)dst = (short)v; break;
+    case 2: *(char *)dst = (char)v; break;
+    case 4: *(uint64_t *)dst = v; break;
+    case 5: *(ULONG_PTR *)dst = (ULONG_PTR)v; break;
+    default: *(int *)dst = (int)v; break;                /* int and long are 32-bit */
+    }
+}
+
 template <class C, class Src>
 int scan(Src &in, const C *fmt, args_cursor &ap, bool wide_fn, uint64_t opt)
 {
@@ -125,10 +137,11 @@ int scan(Src &in, const C *fmt, args_cursor &ap, bool wide_fn, uint64_t opt)
         int type = uch(*f);
         if (!type) break;
         if (type == 'n') {
-            if (!suppress) { int *p = (int *)ap.ptr(); *p = (int)in.pos; }
+            if (!suppress) store_int(ap.ptr(), size, in.pos);
             continue;
         }
-        if ((opt & SCANF_NO_FLOAT) && strchr("eEfFgGaA", type)) return assigned;
+        bool flt = type < 0x80 && strchr("eEfFgGaA", type);   /* (a wide format char above 0xFF is no float, bug: truncated) */
+        if ((opt & SCANF_NO_FLOAT) && flt) return assigned;
         /* text conversions */
         if (type == 's' || type == 'c' || type == '[' || type == 'S' || type == 'C') {
             bool wide_store;
@@ -190,7 +203,7 @@ int scan(Src &in, const C *fmt, args_cursor &ap, bool wide_fn, uint64_t opt)
         std::string num;
         auto take = [&](int ch) { num += (char)ch; c = num.size() < width ? in.get() : EOF_; };
         auto done = [&]() { if (c != EOF_ || num.size() < width) in.unget(c); };
-        if (strchr("eEfFgGaA", type) && type) {
+        if (flt) {
             if (c == '+' || c == '-') take(c);
             int hexf = 0;
             if (!(opt & SCANF_MSVCRT) && c == '0' && num.size() < width) { take(c); if ((c == 'x' || c == 'X') && num.size() < width) { take(c); hexf = 1; } }
@@ -247,15 +260,7 @@ int scan(Src &in, const C *fmt, args_cursor &ap, bool wide_fn, uint64_t opt)
         conversions++;
         if (suppress) continue;
         if (neg) v = (uint64_t)(-(int64_t)v);
-        void *dst = ap.ptr();
-        if (type == 'p') size = 5;
-        switch (size) {
-        case 1: *(short *)dst = (short)v; break;
-        case 2: *(char *)dst = (char)v; break;
-        case 4: *(uint64_t *)dst = v; break;
-        case 5: *(ULONG_PTR *)dst = (ULONG_PTR)v; break;
-        default: *(int *)dst = (int)v; break;                /* int and long are 32-bit */
-        }
+        store_int(ap.ptr(), type == 'p' ? 5 : size, v);
         assigned++;
     }
     return assigned;

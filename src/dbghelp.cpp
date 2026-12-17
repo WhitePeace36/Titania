@@ -250,8 +250,14 @@ void load_symbols(module_info &mi)
     mi.loaded_syms = true;
     DWORD size = 0;
     const IMAGE_EXPORT_DIRECTORY *ed = (const IMAGE_EXPORT_DIRECTORY *)dir_data((void *)mi.base, 0, &size);
-    if (ed) {
-        const uint8_t *b = (const uint8_t *)mi.base;
+    const uint8_t *b = (const uint8_t *)mi.base;
+    /* the loader does not validate export tables (packed/protected modules): every array and name must lie in
+     * the image and be readable, else the module's exports are skipped instead of faulting under sym_lock */
+    auto in_image = [&](DWORD rva, uint64_t bytes) {
+        return (uint64_t)rva + bytes <= mi.size && (!bytes || tt_mem_readable(b + rva, (size_t)bytes));
+    };
+    if (ed && in_image(ed->AddressOfFunctions, 4ull * ed->NumberOfFunctions) &&
+        in_image(ed->AddressOfNames, 4ull * ed->NumberOfNames) && in_image(ed->AddressOfNameOrdinals, 2ull * ed->NumberOfNames)) {
         const DWORD *funcs = (const DWORD *)(b + ed->AddressOfFunctions), *names = (const DWORD *)(b + ed->AddressOfNames);
         const WORD *ords = (const WORD *)(b + ed->AddressOfNameOrdinals);
         DWORD lo = (DWORD)((const uint8_t *)ed - b), hi = lo + size;
@@ -259,7 +265,9 @@ void load_symbols(module_info &mi)
             if (ords[i] >= ed->NumberOfFunctions) continue;
             DWORD rva = funcs[ords[i]];
             if (!rva || rva >= mi.size || (rva >= lo && rva < hi)) continue;   /* forwarders or out-of-image */
-            mi.syms.push_back({ mi.base + rva, (const char *)(b + names[i]) });
+            size_t len = 0;
+            if (names[i] >= mi.size || !tt_safe_cstrnlen((const char *)(b + names[i]), std::min<size_t>(mi.size - names[i], 4096), &len)) continue;
+            mi.syms.push_back({ mi.base + rva, std::string((const char *)(b + names[i]), len) });
         }
     }
     std::sort(mi.syms.begin(), mi.syms.end(), [](const sym &a, const sym &b) { return a.addr < b.addr; });
@@ -1012,6 +1020,7 @@ static WINAPI BOOL tt_SymEnumSymbolsW(HANDLE process, DWORD64 base, const WCHAR 
 }
 namespace {
 void load_pdb(sym_process *p, module_info &mi);
+bool read_pdb_sig_info(const char *unix_path, DWORD *out_sig, DWORD *out_age, uint8_t out_guid[16]);
 bool paths_match_srcsrv(const std::string &entry, const std::string &query);
 bool read_guest_cstr(const char *p, size_t max_len, std::string &out);
 bool read_guest_wstr(const WCHAR *p, size_t max_len, std::string &out);
@@ -1900,7 +1909,7 @@ bool parse_pdb_file(const char *unix_path, module_info &mi)
                                     const void *nul = memchr(names + koff, 0, max_len);
                                     if (nul) {
                                         const char *nm = (const char *)(names + koff);
-                                        if (!strcasecmp(nm, "srcsrv")) {
+                                        if (!strcasecmp(nm, "srcsrv") && srcsrv_stream == 0xFFFFFFFFu) {   /* first entry only (crafted repeats) */
                                             srcsrv_stream = vsid;
                                             std::vector<uint8_t> ss;
                                             if (read_msf_stream(file, fsz, block_size, num_blocks, ssizes[vsid], sblocks[vsid], ss, 4u * 1024u * 1024u))
@@ -2008,6 +2017,10 @@ bool parse_pdb_file(const char *unix_path, module_info &mi)
                     if (!__builtin_add_overflow((size_t)64, (size_t)mod_info_sz, &mod_end) && mod_end <= s3.size()) {
                         size_t mp = 64;
                         constexpr size_t MAX_TOTAL_LINES = 500000u;
+                        /* a crafted DBI can name one stream (itself one repeated block) from every module record:
+                         * parse each stream once, and never copy more than the file holds in total */
+                        std::vector<bool> mod_done(nstreams);
+                        size_t mod_bytes = 0;
                         for (size_t mcnt = 0; mcnt < 4096 && mp + 64 <= mod_end && mi.lines.size() < MAX_TOTAL_LINES; mcnt++) {
                             uint16_t mod_stream = 0xFFFFu;
                             uint32_t sym_sz = 0, c11_sz = 0, c13_sz = 0;
@@ -2022,10 +2035,12 @@ bool parse_pdb_file(const char *unix_path, module_info &mi)
                             no = (no + 3u) & ~(size_t)3u;
                             mp = no;
 
-                            if (mod_stream >= nstreams || !c13_sz) continue;
+                            if (mod_stream >= nstreams || !c13_sz || mod_done[mod_stream]) continue;
+                            mod_done[mod_stream] = true;
                             std::vector<uint8_t> ms;
                             if (!read_msf_stream(file, fsz, block_size, num_blocks, ssizes[mod_stream], sblocks[mod_stream], ms, 32u * 1024u * 1024u))
                                 continue;
+                            if ((mod_bytes += ms.size()) > fsz) break;
                             size_t c13_off = 0, c13_end = 0;
                             if (__builtin_add_overflow((size_t)sym_sz, (size_t)c11_sz, &c13_off) ||
                                 __builtin_add_overflow(c13_off, (size_t)c13_sz, &c13_end) ||
@@ -2156,6 +2171,9 @@ void load_pdb(sym_process *p, module_info &mi)
     mi.loaded_pdb_syms = true;
     std::vector<std::string> cands;
     if (ends_with_pdb(mi.image)) cands.push_back(mi.image);
+    bool has_rsds = false;
+    uint8_t rsds_guid[16] = {};
+    DWORD rsds_age = 0;
 
     /* Extract RSDS PDB path from PE debug directory when base is a readable PE image */
     if (!mi.builtin && mi.base && mi.base <= (DWORD64)UINTPTR_MAX && tt_mem_readable((void *)(uintptr_t)mi.base, 0x40)) {
@@ -2171,6 +2189,9 @@ void load_pdb(sym_process *p, module_info &mi)
                 if (dd[k].Type == 2 /* CODEVIEW */ && dd[k].AddressOfRawData && dd[k].SizeOfData > 24 && dd[k].SizeOfData < 4096) {
                     const uint8_t *cv = (const uint8_t *)(uintptr_t)mi.base + dd[k].AddressOfRawData;
                     if (tt_mem_readable(cv, dd[k].SizeOfData) && memcmp(cv, "RSDS", 4) == 0) {
+                        has_rsds = true;
+                        memcpy(rsds_guid, cv + 4, 16);
+                        memcpy(&rsds_age, cv + 20, 4);
                         size_t max_n = dd[k].SizeOfData - 24;
                         const void *nul = memchr(cv + 24, 0, max_n);
                         size_t plen = nul ? (size_t)((const uint8_t *)nul - (cv + 24)) : max_n;
@@ -2206,9 +2227,14 @@ void load_pdb(sym_process *p, module_info &mi)
             cands.push_back(mi.image.substr(0, dot) + ".pdb");
     }
 
+    /* like resolve_module_debug_info: a PDB from another build is used only without RSDS or under SYMOPT_LOAD_ANYTHING */
+    bool need_match = has_rsds && !(p->options & 0x00000040u /* SYMOPT_LOAD_ANYTHING */);
     for (const std::string &win_cand : cands) {
         char *u = tt_win_to_unix(win_cand.c_str());
-        bool parsed = u && parse_pdb_file(u, mi);
+        DWORD cage = 0;
+        uint8_t cguid[16];
+        bool match = !need_match || (u && read_pdb_sig_info(u, nullptr, &cage, cguid) && !memcmp(cguid, rsds_guid, 16) && cage == rsds_age);
+        bool parsed = u && match && parse_pdb_file(u, mi);
         free(u);
         if (parsed) { mi.pdb_path = win_cand; return; }
     }
