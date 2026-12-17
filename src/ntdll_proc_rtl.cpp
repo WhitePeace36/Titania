@@ -1792,8 +1792,7 @@ static WINAPI NTSTATUS tt_RtlGetImageFileMachines(const WCHAR *path, USHORT *mac
 
 static WINAPI void tt_RtlCaptureContext2(CONTEXT *ctx)
 {
-    PAPI(fn, "ntdll", RtlCaptureContext, WINAPI void (*RtlCaptureContext_t)(CONTEXT *));
-    if (fn && ctx) fn(ctx);
+    if (ctx) tt_capture_context_self(ctx);   /* capture-here: the export walks i386 EBP, and this host frame has none */
 }
 
 static WINAPI void tt_RtlXSave(void *area, ULONG64 mask) { (void)area; (void)mask; }

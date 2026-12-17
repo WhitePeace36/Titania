@@ -4,7 +4,8 @@
  *   x64: continuing a noncontinuable exception raises STATUS_NONCONTINUABLE_EXCEPTION afresh (0x81, no nested record)
  *   RtlCaptureContext: Windows' selectors; x64 leaves the flags of its "add rsp" (ZF clear), i386 the caller's flags
  *   and reports the caller's caller through the EBP chain; i386 fault contexts carry FS 0x53 / GS 0x2b
- *   x64 qsort & co.: an exception from the program's comparator walks through the CRT into the program's handler
+ *   x64 qsort & co.: an exception from the program's comparator walks through the CRT into the program's handler,
+ *   also from a nested sort, and a fault of the CRT itself (bad array) unwinds the caller's frames once
  *   the vectored handlers run on the faulting stack, less than 4 KB below the fault (Go's goroutine stack budget)
  */
 #define _WIN32_WINNT 0x0A00
@@ -235,10 +236,11 @@ __asm__(".text\n.globl pass_call\n.def pass_call; .scl 2; .type 32; .endef\n.seh
         "3:\taddq $56, %rsp\n\tpopq %r12\n\tpopq %rdi\n\tpopq %rsi\n\tpopq %rbx\n\tret\n\t.seh_endproc\n");
 static CONTEXT pass_scratch;
 static int pass_seen;
+static DWORD pass_code = 0xE0071002u;
 EXCEPTION_DISPOSITION pass_h(EXCEPTION_RECORD *rec, void *frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc)
 {
     (void)ctx;
-    if ((rec->ExceptionFlags & EXCEPTION_UNWINDING) || rec->ExceptionCode != 0xE0071002u) return ExceptionContinueSearch;
+    if ((rec->ExceptionFlags & EXCEPTION_UNWINDING) || rec->ExceptionCode != pass_code) return ExceptionContinueSearch;
     pass_seen++;
     RtlUnwindEx(frame, pass_resume, rec, NULL, &pass_scratch, dc->HistoryTable);
     return ExceptionContinueSearch;
@@ -246,9 +248,53 @@ EXCEPTION_DISPOSITION pass_h(EXCEPTION_RECORD *rec, void *frame, CONTEXT *ctx, D
 static int __cdecl cmp_raise(const void *a, const void *b) { (void)a; (void)b; RaiseException(0xE0071002u, 0, 0, NULL); return 0; }
 static int __cdecl cmp_raise_s(void *c, const void *a, const void *b) { (void)c; (void)a; (void)b; RaiseException(0xE0071002u, 0, 0, NULL); return 0; }
 static int __cdecl cmp_int(const void *a, const void *b) { return *(const int *)a - *(const int *)b; }
+static int __cdecl cmp_neg(const void *a, const void *b) { (void)a; (void)b; return -1; }   /* the sort swaps: the CRT writes */
+typedef void (__cdecl *qsort_fn)(void *, size_t, size_t, int (__cdecl *)(const void *, const void *));
+static qsort_fn g_qs;
+/* nested: the outer sort's comparator sorts again, and the inner comparator raises */
+static int __cdecl cmp_nest(const void *a, const void *b)
+{
+    (void)a; (void)b;
+    int in[4] = { 3, 1, 2, 0 };
+    g_qs(in, 4, sizeof(int), cmp_raise);
+    return 0;
+}
+/* fin_cmp: an outer sort's comparator under an unwind (__finally) handler; fin_body sorts a bad array, so the
+ * CRT itself faults. The caller's handler must run once (phase 1) and the __finally once (phase 2). */
+static int fin_seen;
+int fin_body(void) { g_qs((void *)0x10, 4, sizeof(int), cmp_neg); return 0; }
+EXCEPTION_DISPOSITION fin_h(EXCEPTION_RECORD *rec, void *frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc)
+{
+    (void)frame; (void)ctx; (void)dc;
+    if (rec->ExceptionFlags & EXCEPTION_UNWINDING) fin_seen++;
+    return ExceptionContinueSearch;
+}
+int fin_cmp(const void *a, const void *b);
+__asm__(".text\n.globl fin_cmp\n.def fin_cmp; .scl 2; .type 32; .endef\n.seh_proc fin_cmp\nfin_cmp:\n"
+        "\tsubq $40, %rsp\n\t.seh_stackalloc 40\n\t.seh_endprologue\n\t.seh_handler fin_h, @unwind\n"
+        "\tcall fin_body\n\tnop\n\taddq $40, %rsp\n\tret\n\t.seh_endproc\n");
+static void test_crt_nesting(const char *dll)
+{
+    g_qs = (qsort_fn)(void *)gp(dll, "qsort");
+    if (!g_qs) return;
+    int arr[4] = { 3, 1, 2, 0 };
+    ULONG_PTR a[6] = { (ULONG_PTR)arr, 4, sizeof(int), (ULONG_PTR)cmp_nest };
+    pass_seen = 0;
+    int r = pass_call((void *)g_qs, a);
+    CHECK(r == 1 && pass_seen == 1, "%s: nested qsort, inner comparator raises: result %d, handler %d (1, 1)", dll, r, pass_seen);
+    /* a bad array: the AV is the CRT's, the walk goes from the comparator's frames up through the outer sort */
+    a[3] = (ULONG_PTR)fin_cmp;
+    pass_seen = fin_seen = 0;
+    pass_code = 0xC0000005u;
+    r = pass_call((void *)g_qs, a);
+    pass_code = 0xE0071002u;
+    CHECK(r == 1 && pass_seen == 1 && fin_seen == 1, "%s: qsort of a bad array: result %d, handler %d, __finally %d (1, 1, 1)", dll, r, pass_seen, fin_seen);
+}
 static void test_through_crt(const char *dll)
 {
     static const char *const names[] = { "qsort", "qsort_s", "bsearch", "bsearch_s", "_lfind", "_lfind_s", "_lsearch", "_lsearch_s" };
+    /* 70 rounds: more caught throws than the dispatcher's 64 nesting entries, so a leaked entry shows */
+    for (int rep = 0, fails = g_fail; rep < 70 && fails == g_fail; rep++)
     for (int i = 0; i < 8; i++) {
         void *fn = (void *)gp(dll, names[i]);
         if (!fn) continue;
@@ -262,7 +308,7 @@ static void test_through_crt(const char *dll)
         else { a[0] = (ULONG_PTR)&key; a[1] = (ULONG_PTR)arr; a[2] = (ULONG_PTR)&num; a[3] = sizeof(int); a[4] = (ULONG_PTR)cmp; a[5] = 0x1234; }
         pass_seen = 0;
         int r = pass_call(fn, a);
-        CHECK(r == 1 && pass_seen == 1, "%s!%s: comparator's exception: result %d, handler %d (1, 1: caught above the CRT, registers kept)", dll, names[i], r, pass_seen);
+        CHECK(r == 1 && pass_seen == 1, "%s!%s: comparator's exception (round %d): result %d, handler %d (1, 1: caught above the CRT, registers kept)", dll, names[i], rep, r, pass_seen);
     }
     /* and the plain path still sorts and returns */
     void (__cdecl *qs)(void *, size_t, size_t, int (__cdecl *)(const void *, const void *)) =
@@ -288,6 +334,8 @@ int main(void)
 #ifdef _WIN64
     test_unwind_far();
     test_noncontinuable();
+    test_crt_nesting("msvcrt.dll");
+    test_crt_nesting("ucrtbase.dll");
     test_through_crt("msvcrt.dll");
     test_through_crt("ucrtbase.dll");
 #endif

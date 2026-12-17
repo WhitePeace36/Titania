@@ -2248,13 +2248,23 @@ extern "C" WINAPI void tt_rtl_unwind_impl(void *end_frame, void *target_ip, EXCE
     int level = ddepth;
     DISPATCHER_CONTEXT *collided = NULL;   /* the unwind this one collided with: its frame comes next */
     bool reached = false, tried_host = false;
+    /* A plain (tag-0) entry resumes a program frame: as phase 1, entries kept below its Rsp are behind it (a host fault
+     * in a TT_SEH_PASS_API export: 'resume', then the stub's copy of the same caller). Bug: the caller's frames were
+     * unwound twice, running its __finally blocks and destructors again. */
+    auto pop = [&] {
+        --level;
+        *context = *dstack_ctx(level);
+        collided = dstack_dc(level);
+        if (!((uintptr_t)dstack[level] & 3))
+            while (level > 0 && on_this_stack((uintptr_t)dstack_ctx(level - 1)) && (uintptr_t)dstack_ctx(level - 1) < context->Rsp) level--;
+    };
     for (size_t steps = walk_limit(); steps; steps--) {
         DISPATCHER_CONTEXT dc = { 0 };
         CONTEXT next;
         bool ok_ = unwind_step(UNW_FLAG_UHANDLER, context, &next, &dc);
         if (tt_debug > 1 && !tt_exc_suppressed(rec)) tt_log("  p2 pc=%#llx ok=%d frame=%#llx target=%p level=%d\n", (unsigned long long)context->Rip, ok_, (unsigned long long)dc.EstablisherFrame, end_frame, level);
         if (!ok_) {
-            if (level > 0) { --level; *context = *dstack_ctx(level); collided = dstack_dc(level); continue; }
+            if (level > 0) { pop(); continue; }
             CONTEXT caller;
             if (!tried_host && host_exec_code(context->Rip) && host_raise_caller(0, context, &caller)) {
                 tried_host = true;
@@ -2331,7 +2341,7 @@ extern "C" WINAPI void tt_rtl_unwind_impl(void *end_frame, void *target_ip, EXCE
         }
         if (dc.EstablisherFrame == (DWORD64)end_frame) { reached = true; break; }
         if (!next.Rip) {
-            if (level > 0) { --level; *context = *dstack_ctx(level); collided = dstack_dc(level); continue; }
+            if (level > 0) { pop(); continue; }
             unwind_longjmp_lost(rec, retval);
             tt_log("RtlUnwindEx: target frame %p not found on the stack\n", end_frame);
             tt_exit_process((int)STATUS_INVALID_UNWIND_TARGET);

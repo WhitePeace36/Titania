@@ -756,7 +756,7 @@ TT_SEH_PASS_API(void *, tt__lfind, (const void *key, const void *base, unsigned 
 }
 TT_SEH_PASS_API(void *, tt__lsearch, (const void *key, void *base, unsigned *num, unsigned width, int (CDECL *cmp)(const void *, const void *)))
 {
-    void *r = tt__lfind(key, base, num, width, cmp);
+    void *r = TT_SEH_PASS_BODY(tt__lfind)(key, base, num, width, cmp);
     if (r || !num || !base || !key) return r;
     char *e = (char *)base + (size_t)*num * width;
     memcpy(e, key, width);

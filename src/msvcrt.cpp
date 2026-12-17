@@ -720,7 +720,8 @@ static CDECL BOOL tt___crtIsPackagedApp(void)
     UINT32 n = 0;
     return f && f(&n, nullptr) != 15700 /* APPMODEL_ERROR_NO_PACKAGE */;
 }
-static CDECL void tt___crtCaptureCurrentContext(void *ctx) { ((void (WINAPI *)(void *))tt_builtin_lookup("kernel32", "RtlCaptureContext"))(ctx); }
+/* capture-here: the export walks i386 EBP, and this host frame has none */
+static CDECL void tt___crtCaptureCurrentContext(void *ctx) { tt_capture_context_self((CONTEXT *)ctx); }
 static CDECL void tt___crt_debugger_hook(int reserved) { (void)reserved; }
 static CDECL size_t tt___strncnt(const char *s, size_t n) { size_t i = 0; while (i < n && s[i]) i++; return i; }
 static CDECL int tt_wmemmove_s(WCHAR *d, size_t dn, const WCHAR *s, size_t n)

@@ -1027,8 +1027,10 @@ static inline bool tt_safe_cwcsnlen(const WCHAR *p, size_t max_chars, size_t *le
  * i386 walks the fs:[0] chain, host frames are no obstacle there. */
 #if TT_64
 #define TT_SEH_PASS_API(ret, name, args) extern "C" CDECL ret name args; extern "C" CDECL ret name##_body args; CDECL ret name##_body args
+#define TT_SEH_PASS_BODY(name) name##_body   /* one such export calling another: the stub's context is already kept */
 #else
 #define TT_SEH_PASS_API(ret, name, args) static CDECL ret name args
+#define TT_SEH_PASS_BODY(name) name
 #endif
 #define TT_EXPORTS(dllname, tag, ...)                                                     \
     static const tt_export tt_exp_##tag[] = { __VA_ARGS__ };                                 \
