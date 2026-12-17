@@ -39,6 +39,8 @@ static void NTAPI apc3_fn(ULONG_PTR a, ULONG_PTR b, ULONG_PTR c) { g_apc3_sum = 
 
 typedef LONG (NTAPI *NTQIP)(HANDLE, ULONG, PVOID, ULONG, PULONG);
 typedef LONG (NTAPI *NTQAT)(HANDLE, PVOID, ULONG_PTR, ULONG_PTR, ULONG_PTR);
+typedef LONG (NTAPI *NTQATX)(HANDLE, HANDLE, PVOID, ULONG_PTR, ULONG_PTR, ULONG_PTR);
+typedef LONG (NTAPI *NTARO)(HANDLE *, PVOID, ULONG);
 typedef struct { LONG ExitStatus; PVOID Peb; ULONG_PTR Affinity; LONG Prio; ULONG_PTR Pid, ParentPid; } PBI;
 
 static FARPROC sym(const char *dll, const char *fn) { HMODULE m = GetModuleHandleA(dll); return m ? GetProcAddress(m, fn) : NULL; }
@@ -108,6 +110,22 @@ static int role(int argc, char **argv)
         PROCESS_INFORMATION g;
         BOOL in = FALSE;
         if (!spawn(&g, "exit 0", CREATE_SUSPENDED | (DWORD)strtoul(argv[1], NULL, 16), FALSE, NULL)) return (int)(TAG | (GetLastError() & 0xFFFF) << 12);
+        IsProcessInJob(g.hProcess, (HANDLE)(ULONG_PTR)strtoul(argv[2], NULL, 16), &in);
+        TerminateProcess(g.hProcess, 0);
+        finish(&g, 5000);
+        return (int)(TAG | 0x100 | (in ? 1 : 0));
+    }
+    if (!strcmp(r, "pbrk")) {   /* spawn a suspended grandchild whose PARENT_PROCESS is <process>: in <job> */
+        HANDLE par = (HANDLE)(ULONG_PTR)strtoul(argv[1], NULL, 16);
+        STARTUPINFOEXA six;
+        PROCESS_INFORMATION g;
+        BOOL in = FALSE, ok;
+        memset(&six, 0, sizeof six);
+        six.lpAttributeList = attrs(PROC_THREAD_ATTRIBUTE_PARENT_PROCESS, &par, sizeof par);
+        ok = six.lpAttributeList && spawn(&g, "exit 0", CREATE_SUSPENDED, FALSE, &six);
+        DWORD e = GetLastError();
+        attrs_free(six.lpAttributeList);
+        if (!ok) return (int)(TAG | (e & 0xFFFF) << 12);
         IsProcessInJob(g.hProcess, (HANDLE)(ULONG_PTR)strtoul(argv[2], NULL, 16), &in);
         TerminateProcess(g.hProcess, 0);
         finish(&g, 5000);
@@ -189,6 +207,32 @@ static void test_early_apc(void)
     c = finish(&pi, 10000);
     CHECK(c == (TAG | 0x30000 | 0x1234), "TLS callback, the APCs in order, then main: 0x%lx", c);
     (void)me;
+}
+/* NtQueueApcThreadEx with a reserve object on a suspended child (bug: the APC carried a pointer into the parent's heap,
+ * the child called it and crashed, the reserve stayed busy). Windows runs it early-bird; Titania refuses it
+ * (STATUS_NOT_SUPPORTED). Either way the child runs cleanly and the reserve is free again afterwards. */
+static void test_early_apc_reserve(void)
+{
+    NTQATX qx = (NTQATX)(void *)sym("ntdll.dll", "NtQueueApcThreadEx");
+    NTARO aro = (NTARO)(void *)sym("ntdll.dll", "NtAllocateReserveObject");
+    PROCESS_INFORMATION pi;
+    HANDLE res = NULL;
+    LONG st;
+    DWORD c;
+    if (!qx || !aro || aro(&res, NULL, 0 /* UserApc */)) { CHECK(0, "reserve object"); return; }
+    if (!spawn(&pi, "apc", CREATE_SUSPENDED, FALSE, NULL)) { CHECK(0, "suspended spawn"); CloseHandle(res); return; }
+    st = qx(pi.hThread, res, (PVOID)apc3_fn, 1, 2, 3);
+    CHECK(st == 0 || st == (LONG)0xC00000BB /* STATUS_NOT_SUPPORTED */, "reserve APC on a suspended child: 0x%lx", (unsigned long)st);
+    ResumeThread(pi.hThread);
+    c = finish(&pi, 10000);
+    if (st == 0) CHECK(c == (TAG | 0x20000 | 0x1023), "TLS callback, the reserve APC, then main: 0x%lx", c);
+    else CHECK(c == (TAG | 0x1002), "no APC ran in the child, no crash: 0x%lx", c);
+    g_apc3_sum = 0;
+    st = qx(GetCurrentThread(), res, (PVOID)apc3_fn, 4, 5, 6);
+    CHECK(st == 0, "the reserve is free again: 0x%lx", (unsigned long)st);
+    if (!st) SleepEx(0, TRUE);
+    CHECK(g_apc3_sum == 15, "the local reserve APC ran: %lu", (unsigned long)g_apc3_sum);
+    CloseHandle(res);
 }
 
 static void test_debug_stop(void)
@@ -287,6 +331,29 @@ static void test_jobs(void)
     CloseHandle(port);
     CloseHandle(j);
 }
+/* a member's child whose PARENT_PROCESS is another member of the job: Windows puts it in its parent's jobs, so it stays in
+ * the job (bug: the job's holder took only the sender's own children, this one left the job) */
+static void test_job_parent_attr(void)
+{
+    HANDLE j = job(0, 0, NULL);
+    PROCESS_INFORMATION s, b;
+    char args[64];
+    DWORD c;
+    if (!spawn(&s, "sleep", CREATE_SUSPENDED, FALSE, NULL)) { CHECK(0, "sibling spawn"); CloseHandle(j); return; }
+    CHECK(AssignProcessToJobObject(j, s.hProcess), "assign sibling");
+    ResumeThread(s.hThread);
+    SetHandleInformation(s.hProcess, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+    snprintf(args, sizeof args, "pbrk %lx %lx", (unsigned long)(ULONG_PTR)s.hProcess, (unsigned long)(ULONG_PTR)j);
+    if (spawn(&b, args, CREATE_SUSPENDED, TRUE, NULL)) {
+        CHECK(AssignProcessToJobObject(j, b.hProcess), "assign");
+        ResumeThread(b.hThread);
+        c = finish(&b, 10000);
+        CHECK(c == (TAG | 0x101), "PARENT_PROCESS is a member: the child is in the job: 0x%lx", c);
+    }
+    TerminateProcess(s.hProcess, 0);
+    finish(&s, 5000);
+    CloseHandle(j);
+}
 
 static void imp_case(const char *what, DWORD sqos, BOOL before_ok, DWORD level)
 {
@@ -319,8 +386,10 @@ int main(int argc, char **argv)
     test_console();
     test_parent_attr();
     test_early_apc();
+    test_early_apc_reserve();
     test_debug_stop();
     test_jobs();
+    test_job_parent_attr();
     imp_case("default (dynamic)", 0, FALSE, SecurityImpersonation);
     imp_case("identification (static)", SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, TRUE, SecurityIdentification);
     imp_case("identification (dynamic)", SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION | SECURITY_CONTEXT_TRACKING, FALSE, SecurityIdentification);

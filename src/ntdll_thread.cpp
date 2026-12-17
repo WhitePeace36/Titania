@@ -725,6 +725,8 @@ static NTSTATUS queue_apc_with_reserve(HANDLE h, HANDLE reserve, bool special, v
         DWORD e = tt_spawn_queue_start_apc(r.get(), fn, a1, a2, a3, false);
         return !e ? ST_SUCCESS : e == 31 ? (NTSTATUS)0xC0000001u /* STATUS_UNSUCCESSFUL */ : e == ERROR_NOT_ENOUGH_MEMORY ? ST_NO_MEMORY : ST_NOT_SUPPORTED;
     }
+    /* a reserve object's apc3 lives in this process's heap and cannot travel to the child's early-bird slot */
+    if (res && !r->u.thread.t) return ST_NOT_SUPPORTED;
     if (res && __atomic_exchange_n(&res->nt_busy, 1u, __ATOMIC_ACQ_REL) != 0)
         return (NTSTATUS)0xC00000F0u /* STATUS_INVALID_PARAMETER_2 */;
     apc3 *a = (apc3 *)malloc(sizeof *a);

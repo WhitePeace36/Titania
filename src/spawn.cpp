@@ -3502,11 +3502,25 @@ static TT_TRACE_NI WINAPI HANDLE tt_OpenJobObjectW(DWORD access, BOOL inherit, c
 static TT_TRACE_NI WINAPI HANDLE tt_OpenJobObjectA(DWORD access, BOOL inherit, const char *name)
 { tt::A16 n(name); HANDLE h = open_job(access, inherit, n); TRACE_JOB("OpenJobObjectA", n, access, h, false); return h; }
 static DWORD spawn_job_error(NTSTATUS st) { return job_error(st); }
+DWORD tt_hbroker_job(pid_t holder, uint32_t id, pid_t child, uint32_t flags, uint32_t *out);   /* hbroker.cpp */
+enum { JOB_IN, JOB_OUT, JOB_DENIED, JOB_QUOTA };   /* tt_job_serve's answers */
 static NTSTATUS spawn_validate_jobs(const std::vector<HANDLE> &job_list, bool breakaway)
 {
     if (breakaway) {
-        tt::ScopedLock l(job_lock);
-        if (!self_jobs.empty() && !(self_jobs.back()->limit_flags & 0x1800u /* BREAKAWAY_OK | SILENT_BREAKAWAY_OK */))
+        bool local;
+        {
+            tt::ScopedLock l(job_lock);
+            if (!self_jobs.empty() && !(self_jobs.back()->limit_flags & 0x1800u /* BREAKAWAY_OK | SILENT_BREAKAWAY_OK */))
+                return J_ACCESS_DENIED;
+            local = !self_jobs.empty();
+        }
+        /* innermost job held by another process: ask it before the child exists, as Windows refuses before creating it
+         * (held_jobs_assign asks again after the spawn; a holder that does not answer is decided there) */
+        const tt_spawn_shared *sh = tt_spawn_info;
+        uint32_t n = sh ? __atomic_load_n(&sh->job_n, __ATOMIC_ACQUIRE) : 0;
+        if (n > 4) n = 4;
+        uint32_t out = JOB_OUT;
+        if (!local && n && !tt_hbroker_job((pid_t)sh->job_owner[n - 1], sh->job_id[n - 1], 0, 1 | 2 | 4 | 8, &out) && out == JOB_DENIED)
             return J_ACCESS_DENIED;
     }
     for (HANDLE jh : job_list) {
@@ -3516,8 +3530,6 @@ static NTSTATUS spawn_validate_jobs(const std::vector<HANDLE> &job_list, bool br
     }
     return J_SUCCESS;
 }
-DWORD tt_hbroker_job(pid_t holder, uint32_t id, pid_t child, uint32_t flags, uint32_t *out);   /* hbroker.cpp */
-enum { JOB_IN, JOB_OUT, JOB_DENIED, JOB_QUOTA };   /* tt_job_serve's answers */
 /* the jobs other processes hold that we are in (our creator assigned us), inner -> outer: each holder applies its
  * breakaway rules and limits and takes the child in (tt_job_serve), as Windows puts a member's child in its jobs */
 static NTSTATUS held_jobs_assign(tt_object *o, bool breakaway, bool skipping, bool innermost)
@@ -3527,6 +3539,8 @@ static NTSTATUS held_jobs_assign(tt_object *o, bool breakaway, bool skipping, bo
     if (n > 4) n = 4;
     for (uint32_t i = n; i-- > 0;) {
         uint32_t fl = (breakaway ? 1u : 0u) | (skipping ? 2u : 0u) | (innermost && i == n - 1 ? 4u : 0u), out = JOB_OUT;
+        /* shortcut: any broker failure counts as "holder gone" (a stopped/stuck holder lets the child out of its job after
+         * up to ~10 s); Windows' kernel never asks the holder. Upgrade: a pidfd-checked retry while the holder lives */
         if (tt_hbroker_job((pid_t)sh->job_owner[i], sh->job_id[i], o->u.process.pid, fl, &out)) continue;   /* its holder is gone, the job with it */
         if (out == JOB_DENIED) return J_ACCESS_DENIED;
         if (out == JOB_QUOTA) return (NTSTATUS)0xC0000044u /* STATUS_QUOTA_EXCEEDED */;
@@ -3585,8 +3599,14 @@ static tt_object *member_object(pid_t pid)
     monitor_add(o);
     return o;
 }
+static bool job_live_member_locked(const job *j, pid_t pid)
+{
+    for (tt_object *m : j->procs) if (m->u.process.pid == pid && !__atomic_load_n(&m->u.process.exited, __ATOMIC_ACQUIRE)) return true;
+    return false;
+}
 /* HB_JOB (the broker's native thread): `sender`, a running member of our job `id`, created `child`. flags 1: it asks to break
- * away, 2: no job inside this one took the child, 4: this is its innermost job. *out: JOB_IN (the child is in the job now),
+ * away, 2: no job inside this one took the child, 4: this is its innermost job, 8: only the breakaway answer, before the
+ * child exists (no child, no limit check). *out: JOB_IN (the child is in the job now),
  * JOB_OUT (it broke away, BREAKAWAY_OK / SILENT_BREAKAWAY_OK, or no such job or member: a job that ended keeps no one),
  * JOB_DENIED (CREATE_BREAKAWAY_FROM_JOB, no breakaway allowed), JOB_QUOTA (the active process limit,
  * JOB_OBJECT_MSG_ACTIVE_PROCESS_LIMIT posted), as Windows decides at the child's creation. Always 0 (the answer is *out). */
@@ -3596,18 +3616,22 @@ DWORD tt_job_serve(uint32_t id, uint32_t flags, pid_t child, pid_t sender, uint3
     {   /* decided before the child is looked at: one that ended at once is refused all the same */
         tt::ScopedLock l(job_lock);
         job *j = job_find_locked(id);
-        bool member = false;
-        if (j && !j->owner) for (tt_object *m : j->procs) member |= m->u.process.pid == sender && !__atomic_load_n(&m->u.process.exited, __ATOMIC_ACQUIRE);
-        if (!member) return 0;
+        if (!j || j->owner || !job_live_member_locked(j, sender)) return 0;
         if ((flags & 2) && ((j->limit_flags & 0x1000u /* SILENT_BREAKAWAY_OK */) || ((flags & 1) && (j->limit_flags & 0x0800u /* BREAKAWAY_OK */)))) return 0;
         if ((flags & 5) == 5) { *out = JOB_DENIED; return 0; }
+        if (flags & 8) { *out = JOB_IN; return 0; }
         if (job_active_limit_hit_locked(j)) { job_post(j, JOB_MSG_ACTIVE_PROCESS_LIMIT, 0); *out = JOB_QUOTA; return 0; }
     }
     tt_object *c = member_object(child);   /* (not under job_lock: it takes the process list's) */
     if (!c) return 0;   /* gone already: nothing to count */
-    if (c->u.process.ppid == sender) {   /* only a member's own child */
+    {   /* the limit again with the attach (one lock): our own spawns may have attached a process meanwhile */
         tt::ScopedLock l(job_lock);
-        if (job *j = job_find_locked(id)) { job_attach_locked(j, c); *out = JOB_IN; }
+        job *j = job_find_locked(id);
+        /* a member's own child, or one it gave a PARENT_PROCESS that is a member too (Windows: the parent's jobs) */
+        if (j && (c->u.process.ppid == sender || job_live_member_locked(j, c->u.process.ppid))) {
+            if (job_active_limit_hit_locked(j)) { job_post(j, JOB_MSG_ACTIVE_PROCESS_LIMIT, 0); *out = JOB_QUOTA; }
+            else { job_attach_locked(j, c); *out = JOB_IN; }
+        }
     }
     tt_object_release(c);
     return 0;
