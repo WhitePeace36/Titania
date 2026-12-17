@@ -413,20 +413,20 @@ public:
         for (;;) {
             if (cmds_.empty()) {
                 bool ticking = playing_ && timeupdate_timer_;
-                struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+                struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
                 long ms = ticking ? 250 : 1000;
                 ts.tv_sec += ms / 1000; ts.tv_nsec += (ms % 1000) * 1000000L;
                 if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
                 bool scrub_wait = scrub_ && scrub_started_ && !scrub_done_;
                 if (scrub_wait) {
-                    struct timespec now; clock_gettime(CLOCK_REALTIME, &now);
+                    struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
                     if (now.tv_sec > scrub_deadline_.tv_sec || (now.tv_sec == scrub_deadline_.tv_sec && now.tv_nsec >= scrub_deadline_.tv_nsec)) {
                         cmds_.push_back({ C_SCRUB_TIMEOUT, gen_, (LONGLONG)scrub_seq_, nullptr });
                         continue;
                     }
                     if (scrub_deadline_.tv_sec < ts.tv_sec || (scrub_deadline_.tv_sec == ts.tv_sec && scrub_deadline_.tv_nsec < ts.tv_nsec)) ts = scrub_deadline_;
                 }
-                int r = pthread_cond_timedwait(&cond_, &lock_, &ts);
+                int r = pthread_cond_clockwait(&cond_, &lock_, CLOCK_MONOTONIC, &ts);
                 if (r && cmds_.empty() && playing_ && !shutdown_) {
                     double now = current_time_locked();
                     bool marker = !isnan(marker_) && now >= marker_;
@@ -959,7 +959,7 @@ public:
                 if (scrub) {
                     scrub_started_ = true;
                     if (!scrub_done_ && has_video_ && mode_ == MODE_FRAME_SERVER) {   /* on_sample finishes it, or the worker's timeout */
-                        clock_gettime(CLOCK_REALTIME, &scrub_deadline_);
+                        clock_gettime(CLOCK_MONOTONIC, &scrub_deadline_);
                         scrub_deadline_.tv_nsec += SCRUB_TIMEOUT_MS * 1000000L;
                         if (scrub_deadline_.tv_nsec >= 1000000000) { scrub_deadline_.tv_sec++; scrub_deadline_.tv_nsec -= 1000000000; }
                         pthread_cond_broadcast(&cond_);

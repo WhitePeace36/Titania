@@ -1089,12 +1089,12 @@ public:
         }
         pthread_mutex_lock(&lock_);
         struct timespec until;
-        clock_gettime(CLOCK_REALTIME, &until);
+        clock_gettime(CLOCK_MONOTONIC, &until);
         until.tv_sec += 10;
         for (;;) {
             bool all = true;
             for (auto *s : streams_) all = all && s->marker_seen;
-            if (all || pthread_cond_timedwait(&cond_, &lock_, &until)) break;
+            if (all || pthread_cond_clockwait(&cond_, &lock_, CLOCK_MONOTONIC, &until)) break;
         }
         pthread_mutex_unlock(&lock_);
         IMFFinalizableMediaSink_ *fin = nullptr;

@@ -14026,13 +14026,13 @@ public:
             while (speaking_) pthread_cond_wait(&cv_, &mu_);
         } else if (speaking_) {
             struct timespec ts{};
-            clock_gettime(CLOCK_REALTIME, &ts);
+            clock_gettime(CLOCK_MONOTONIC, &ts);
             uint64_t add_ns = (uint64_t)msTimeout * 1000000ull;
             uint64_t tot_ns = (uint64_t)ts.tv_nsec + add_ns;
             ts.tv_sec += (time_t)(tot_ns / 1000000000ull);
             ts.tv_nsec = (long)(tot_ns % 1000000000ull);
             while (speaking_) {
-                int rc = pthread_cond_timedwait(&cv_, &mu_, &ts);
+                int rc = pthread_cond_clockwait(&cv_, &mu_, CLOCK_MONOTONIC, &ts);
                 if (rc != 0 && rc != EINTR) break;
             }
         }

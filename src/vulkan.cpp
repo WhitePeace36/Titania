@@ -3372,24 +3372,27 @@ static __attribute__((noinline, cold)) bool wsi_window_gone(const VkSwapchainKHR
 }
 /* the present of such a swapchain: its waits still run and its present fences still signal (Vulkan
  * spec: a present that fails with VK_ERROR_SURFACE_LOST_KHR is still enqueued). shortcut: a present
- * of several swapchains with one dead loses them all; DXVK and VKD3D-Proton present one at a time. */
-static __attribute__((noinline, cold)) VkResult wsi_lost_present(VkQueue q, const VkPresentInfoKHR *pi)
+ * of several swapchains with one dead loses them all; DXVK and VKD3D-Proton present one at a time.
+ * sems_waited: a submission already consumed the wait semaphores (only the present fences are left). */
+static __attribute__((noinline, cold)) VkResult wsi_lost_present(VkQueue q, const VkPresentInfoKHR *pi, bool sems_waited = false,
+                                                                 VkResult r = VK_ERROR_SURFACE_LOST_KHR)
 {
     if (!pi || pi->swapchainCount > 64u || pi->waitSemaphoreCount > 65536u) return VK_ERROR_OUT_OF_HOST_MEMORY;
     const VkSwapchainPresentFenceInfoKHR *pf = NULL;
     for (const VkBaseInStructure *x = (const VkBaseInStructure *)pi->pNext; x; x = x->pNext)
         if (x->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR) pf = (const VkSwapchainPresentFenceInfoKHR *)x;
-    std::vector<VkPipelineStageFlags> stages(pi->waitSemaphoreCount, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    uint32_t ns = sems_waited ? 0 : pi->waitSemaphoreCount;
+    std::vector<VkPipelineStageFlags> stages(ns, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
     PFN_vkQueueSubmit submit = __atomic_load_n(&tt_real_vkQueueSubmit, __ATOMIC_ACQUIRE);
     uint32_t nf = pf && pf->pFences ? pf->swapchainCount : 0;
-    for (uint32_t j = 0; j == 0 || j < nf; j++) {
-        VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, j ? 0 : pi->waitSemaphoreCount, j ? NULL : pi->pWaitSemaphores, j ? NULL : stages.data() };
+    for (uint32_t j = 0; j < nf || (j == 0 && ns); j++) {
+        VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, j ? 0 : ns, j ? NULL : pi->pWaitSemaphores, j ? NULL : stages.data() };
         if (submit) submit(q, 1, &si, j < nf ? pf->pFences[j] : VK_NULL_HANDLE);
     }
-    if (pi->pResults) for (uint32_t i = 0; i < pi->swapchainCount; i++) pi->pResults[i] = VK_ERROR_SURFACE_LOST_KHR;
-    TT_TRACE("vkQueuePresentKHR: the window of swapchain %#llx was destroyed -> VK_ERROR_SURFACE_LOST_KHR\n",
-             pi->swapchainCount ? (unsigned long long)pi->pSwapchains[0] : 0ull);
-    return VK_ERROR_SURFACE_LOST_KHR;
+    if (pi->pResults) for (uint32_t i = 0; i < pi->swapchainCount; i++) pi->pResults[i] = r;
+    TT_TRACE("vkQueuePresentKHR: swapchain %#llx is lost (window destroyed or present fence wait failed) -> %d\n",
+             pi->swapchainCount ? (unsigned long long)pi->pSwapchains[0] : 0ull, (int)r);
+    return r;
 }
 /* TITANIA_DEBUG: the first VK_SUBOPTIMAL_KHR and error results of presents (and acquires) on this process's windows: VK_SUBOPTIMAL_KHR
  * or VK_ERROR_OUT_OF_DATE_KHR is Mesa's WSI asking for a new swapchain, so a recreation loop shows whether it starts there */
@@ -4412,10 +4415,12 @@ static __attribute__((noinline, cold)) VkResult remote_queue_present(VkQueue q, 
         for (uint32_t i = 0; i < pi->waitSemaphoreCount; i++) stages_stack[i] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     }
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, pi->waitSemaphoreCount, pi->pWaitSemaphores, stages };
-    {   /* lost after a failed fence wait below: the fence may still be pending and must not be submitted again */
+    bool lost;
+    {   /* lost (owner gone, or a failed fence wait below: the fence may still be pending and must not be submitted again) */
         tt::ScopedLock l(first->mu);
-        if (first->lost) return wsi_present_result(pi, VK_ERROR_SURFACE_LOST_KHR);
+        lost = first->lost;
     }
+    if (lost) return wsi_present_result(pi, wsi_lost_present(q, pi));
     VkResult res = __atomic_load_n(&tt_real_vkQueueSubmit, __ATOMIC_ACQUIRE)(q, 1, &si, first->fence);
     if (res != VK_SUCCESS) return res;
     int sync_file = -1;   /* -1: the rendering is done */
@@ -4426,9 +4431,11 @@ static __attribute__((noinline, cold)) VkResult remote_queue_present(VkQueue q, 
     if (cpu_wait) {
         VkResult wr = __atomic_load_n(&tt_real_vkWaitForFences, __ATOMIC_ACQUIRE)(dev, 1, &first->fence, VK_TRUE, 10000000000ull);
         if (wr != VK_SUCCESS) {   /* still pending (GPU hang) or device lost: a reset or the next submit with it is invalid */
-            tt::ScopedLock l(first->mu);
-            first->lost = true; pthread_cond_broadcast(&first->cv);
-            return wsi_present_result(pi, wr == VK_ERROR_DEVICE_LOST ? VK_ERROR_DEVICE_LOST : VK_ERROR_SURFACE_LOST_KHR);
+            {
+                tt::ScopedLock l(first->mu);
+                first->lost = true; pthread_cond_broadcast(&first->cv);
+            }   /* the semaphores were waited by the submit above; the present fences still have to signal */
+            return wsi_present_result(pi, wsi_lost_present(q, pi, true, wr == VK_ERROR_DEVICE_LOST ? VK_ERROR_DEVICE_LOST : VK_ERROR_SURFACE_LOST_KHR));
         }
         __atomic_load_n(&tt_real_vkResetFences, __ATOMIC_ACQUIRE)(dev, 1, &first->fence);
     }

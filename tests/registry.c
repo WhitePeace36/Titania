@@ -2749,6 +2749,18 @@ static void test_depth_limit(void)
     if (!RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\TitaniaDepthSrc\\x\\y", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &src, NULL)) RegCloseKey(src);
     if (!RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\TitaniaDepthSrc", 0, KEY_ALL_ACCESS, &src)) {
         CHECK(RegCopyTreeW(src, NULL, k) == ERROR_FILENAME_EXCED_RANGE, "depth: RegCopyTree past the limit");
+        /* RegRestoreKey of a tree that does not fit: refused before the key is cleared (bug: its value was
+         * deleted, then the restore failed halfway) */
+        WCHAR tmp[MAX_PATH], file[MAX_PATH];
+        GetTempPathW(MAX_PATH, tmp);
+        swprintf(file, MAX_PATH, L"%lstitania_depth.hiv", tmp);
+        DeleteFileW(file);
+        CHECK(RegSaveKeyW(src, file, NULL) == 0, "depth: save the source tree");
+        LONG rr = RegRestoreKeyW(k, file, 0);
+        CHECK(rr == ERROR_FILENAME_EXCED_RANGE, "depth: RegRestoreKey past the limit (%ld)", rr);
+        DWORD got = 0, gl = sizeof got;
+        CHECK(RegQueryValueExW(k, L"v", NULL, NULL, (BYTE *)&got, &gl) == 0 && got == 7, "depth: refused restore kept the key's value");
+        DeleteFileW(file);
         RegCloseKey(src);
     }
     RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\TitaniaDepthSrc"); RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\TitaniaDepthSrc");

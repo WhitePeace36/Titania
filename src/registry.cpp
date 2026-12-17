@@ -3576,6 +3576,13 @@ void set_class(Key *k, const u16 &cls)
     record(OP_CLASS, k, &v);
 }
 void set_link(Key *k) { k->link = true; __atomic_store_n(&have_links, true, __ATOMIC_RELEASE); record(OP_LINK, k); }
+/* levels of subkeys below k (a loaded tree is bounded by REG_MAX_DEPTH, so is the recursion) */
+static size_t tree_depth(const Key *k)
+{
+    size_t d = 0;
+    for (auto &c : k->children) d = std::max(d, 1 + tree_depth(c.second));
+    return d;
+}
 /* false: a subkey would pass the depth limit (left out) */
 bool copy_into(Key *dst, const Key *src, bool vol)
 {
@@ -3776,7 +3783,10 @@ LONG restore_key(HANDLE h, const char16_t *file, DWORD flags)
     {
         Txn t(k->hive);
         if (k == &reg.machine) drop_closed(&tree);
-        if (!k->deleted) { clear_key(k); ok = copy_into(k, &tree, flags & 1 /* REG_WHOLE_HIVE_VOLATILE */); }
+        if (!k->deleted) {   /* the depth limit before clear_key: a refused restore keeps the key's data */
+            ok = k->depth + tree_depth(&tree) <= REG_MAX_DEPTH;
+            if (ok) { clear_key(k); ok = copy_into(k, &tree, flags & 1 /* REG_WHOLE_HIVE_VOLATILE */); }
+        }
     }
     destroy_children(&tree);
     return k->deleted ? ERROR_KEY_DELETED : ok ? ERROR_SUCCESS : ERROR_FILENAME_EXCED_RANGE;
@@ -3797,6 +3807,7 @@ LONG load_key(HANDLE h, const char16_t *sub, const char16_t *file)
     Key *parent = key_of(h);
     Txn t(parent->hive);
     if (walk(parent, sub, false)) { destroy_children(&tree); return ERROR_ALREADY_EXISTS; }
+    if (parent->depth + 1 + tree_depth(&tree) > REG_MAX_DEPTH) { destroy_children(&tree); return ERROR_FILENAME_EXCED_RANGE; }
     Key *root = walk(parent, sub, true, nullptr, true);
     copy_into(root, &tree, true);
     destroy_children(&tree);
