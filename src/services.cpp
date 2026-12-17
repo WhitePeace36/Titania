@@ -68,6 +68,7 @@ template <class F> static F adv(const char *n) { return (F)tt_builtin_lookup("ad
 
 uint64_t tt_proc_start(pid_t pid);   /* hbroker.cpp: /proc/<pid>/stat's start time, 0: gone */
 static DWORD shared_host_pid(const char *group_cmd, bool wait);
+static DWORD host_pid(int g, bool wait);   /* -1: services.exe */
 namespace {
 std::string w8(const WCHAR *w, int n = -1) { if (!w) return ""; char *s = tt_w2u(w, n); std::string r = s ? s : ""; free(s); return r; }
 /* the A functions: their strings are in the ANSI code page, Titania keeps UTF-8 */
@@ -1367,10 +1368,11 @@ bool tt_service_demand_start(const char *name, const std::vector<std::string> &a
     write_atomic(args_path(name), a);
     pid_t pid;
     char *exe = nullptr;
+    DWORD parent = host_pid(-1, true);   /* services.exe's child, as on Windows (up before it: it names its parent at its start) */
     int r = spawn_service_host(builtins[b].host, builtins[b].name, fd, -1, &pid, &exe);
     if (!r) {
         tt::U16 cmd(builtins[b].host);
-        tt_proclist_register_child(pid, 0, exe, cmd.c_str(), true);
+        tt_proclist_register_child(pid, 0, exe, cmd.c_str(), true, parent);
     }
     free(exe);
     status st; st.type = builtins[b].type; st.state = r ? SVC_STOPPED : SVC_START_PENDING; st.wait = r ? 0 : 30000; st.pid = r ? 0 : (DWORD)pid;
@@ -1402,7 +1404,10 @@ bool tt_service_demand_start(const char *name, const std::vector<std::string> &a
  * names it ("pid start"). Every host also inherits svchost.lock shared, so an exclusive flock on it waits for all of
  * them to end (tests). Bug: one exclusive svchost.lock for all hosts; each ends on its own after the session
  * (tt_svchost_main), so one still ending held it while another's group had no host, and its services reported pid 0 all
- * next session. */
+ * next session.
+ * Host -1 is services.exe (services.lock, services.pid), the hosts' parent as on Windows and Proton, started before
+ * them; its own parent is System (Windows: wininit.exe, which Titania has not). Bug: every svchost.exe listed with
+ * ParentProcessId 0 and no services.exe in any process list (AION 2 NCGuard's Win32_Process sweep). */
 struct host_groups { const char *cmd[NBUILTIN]; int n; };
 static const host_groups &shared_hosts()
 {
@@ -1418,83 +1423,121 @@ static const host_groups &shared_hosts()
     }();
     return g;
 }
-/* the group's name ("netsvcs"): the host's TITANIA_SERVICE */
-static std::string host_group_name(const char *cmd)
+static const char SERVICES_EXE[] = "C:\\windows\\system32\\services.exe";
+/* services.exe's parent: System, while the list has it (not when a sandbox's own pid 4 is a program) */
+static DWORD services_parent(void) { return tt_system_process(4) ? 4u : 0u; }
+static const char *host_cmd(int g) { return g < 0 ? SERVICES_EXE : shared_hosts().cmd[g]; }
+static std::string host_file(int g, const char *ext) { return (g < 0 ? std::string("services") : "svchost-" + std::to_string(g)) + ext; }
+/* the host's TITANIA_SERVICE: its group's name ("netsvcs"), services.exe's "services" */
+static std::string host_name(int g)
 {
-    const char *k = strstr(cmd, " -k ");
+    if (g < 0) return "services";
+    const char *k = strstr(host_cmd(g), " -k ");
     if (!k) return "";
     k += 4;
     return std::string(k, strcspn(k, " "));
 }
-/* the host svchost-<g>.pid names, if that process lives (0: none, gone, or not yet written) */
-static DWORD group_host_listed(int g)
+/* the host the pid file names, if that process lives (0: none, gone, or not yet written) */
+static DWORD host_listed(int g)
 {
-    char f[32]; snprintf(f, sizeof f, "/svchost-%d.pid", g);
-    std::string t = read_text(dir() + f);
+    std::string t = read_text(dir() + "/" + host_file(g, ".pid"));
     unsigned long pid = 0; unsigned long long start = 0;
     if (sscanf(t.c_str(), "%lu %llu", &pid, &start) < 2) return 0;
     return pid && start && tt_proc_start((pid_t)pid) == start ? (DWORD)pid : 0;
 }
-/* starts group g's host with its group lock fd (held); 0: not started (*failed: no svchost.exe to run) */
-static DWORD start_group_host(int g, int fd, bool *failed)
+/* starts host g with its lock fd (held); 0: not started (*failed: no program to run) */
+static DWORD start_host(int g, int fd, bool *failed)
 {
-    const char *hc = shared_hosts().cmd[g];
+    const char *hc = host_cmd(g);
+    DWORD parent = g < 0 ? services_parent() : host_pid(-1, true);   /* (before the host: it names its parent at its start) */
     int all = open_lock("svchost.lock");
     if (all < 0) return 0;
     /* (not blocking: held exclusively only by a waiter for the hosts' end; a host then just is not waited for) */
     flock(all, LOCK_SH | LOCK_NB);
     pid_t child; char *exe = nullptr;
-    int r = spawn_service_host(hc, host_group_name(hc).c_str(), fd, all, &child, &exe);
+    int r = spawn_service_host(hc, host_name(g).c_str(), fd, all, &child, &exe);
     close(all);   /* (the host's descriptor keeps it) */
-    if (r) { tt_log("svchost: cannot start the service host %s (%s)\n", hc, strerror(r)); *failed = true; return 0; }
+    if (r) { tt_log("cannot start the service host %s (%s)\n", hc, strerror(r)); *failed = true; return 0; }
     tt::U16 cmd(hc);
-    tt_proclist_register_child(child, 0, exe, cmd.c_str(), true);   /* listed before anybody knows its id */
+    tt_proclist_register_child(child, 0, exe, cmd.c_str(), true, parent);   /* listed before anybody knows its id */
     free(exe);
-    char f[32], e[64];
-    snprintf(f, sizeof f, "/svchost-%d.pid", g);
+    char e[64];
     snprintf(e, sizeof e, "%u %llu\n", (unsigned)child, (unsigned long long)tt_proc_start(child));
-    write_atomic(dir() + f, e);
+    write_atomic(dir() + "/" + host_file(g, ".pid"), e);
     reap_later(child);
     return (DWORD)child;
+}
+/* host g's pid, started when none runs; wait: up to 1 s for another process's start */
+static DWORD host_pid(int g, bool wait)
+{
+    /* services.exe's and the groups' (that order: a group's start asks for services.exe under the groups') */
+    static pthread_mutex_t mu[2] = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER };
+    static DWORD pid[NBUILTIN + 1]; static uint64_t start[NBUILTIN + 1], retry_at[NBUILTIN + 1]; static bool failed[2];   /* services.exe's, svchost.exe's */
+    const int i = g + 1;
+    tt::ScopedLock l(mu[g >= 0]);
+    if (pid[i] && start[i] && tt_proc_start((pid_t)pid[i]) == start[i]) return pid[i];
+    /* (no retry from a process whose start failed: no program to run) */
+    if (failed[g >= 0] || !tt_prefix) return 0;
+    /* a lookup that found no host (its pid file never validated) is not repeated for 5 s: each one waits up to 1 s, and
+     * EnumServicesStatusEx asks once per service (rev-829) */
+    if (tt_monotonic_100ns() < retry_at[i]) return 0;
+    int fd = open_lock(host_file(g, ".lock"));
+    if (fd < 0) return 0;
+    DWORD got = 0;
+    for (int k = 0; k < (wait ? 100 : 1); k++) {   /* another process may be starting it: its pid file comes right after the lock */
+        if (!flock(fd, LOCK_EX | LOCK_NB)) { got = start_host(g, fd, &failed[g >= 0]); break; }
+        if ((got = host_listed(g)) || !wait) break;
+        usleep(10000);
+    }
+    close(fd);   /* (the host's descriptor keeps the lock) */
+    pid[i] = got; start[i] = got ? tt_proc_start((pid_t)got) : 0;
+    if (!got && wait) retry_at[i] = tt_monotonic_100ns() + 5 * 10000000ull;   /* (no wait: a lost start race is no failed lookup) */
+    return got;
 }
 static DWORD shared_host_pid(const char *group_cmd, bool wait)
 {
     const host_groups &hs = shared_hosts();
     int g = 0;
     while (g < hs.n && strcasecmp(hs.cmd[g], group_cmd)) g++;
-    if (g == hs.n) return 0;
-    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    static DWORD pid[NBUILTIN]; static uint64_t start[NBUILTIN], retry_at[NBUILTIN]; static bool failed;
-    tt::ScopedLock l(mu);
-    if (pid[g] && start[g] && tt_proc_start((pid_t)pid[g]) == start[g]) return pid[g];
-    if (failed || !tt_prefix) return 0;   /* (no retry from a process whose start failed: no svchost.exe to run) */
-    /* a lookup that found no host (its pid file never validated) is not repeated for 5 s: each one waits up to 1 s, and
-     * EnumServicesStatusEx asks once per service (rev-829) */
-    if (tt_monotonic_100ns() < retry_at[g]) return 0;
-    char f[32]; snprintf(f, sizeof f, "svchost-%d.lock", g);
-    int fd = open_lock(f);
-    if (fd < 0) return 0;
-    DWORD got = 0;
-    for (int i = 0; i < (wait ? 100 : 1); i++) {   /* another process may be starting it: its pid file comes right after the lock */
-        if (!flock(fd, LOCK_EX | LOCK_NB)) { got = start_group_host(g, fd, &failed); break; }
-        if ((got = group_host_listed(g)) || !wait) break;
-        usleep(10000);
-    }
-    close(fd);   /* (the host's descriptor keeps the lock) */
-    pid[g] = got; start[g] = got ? tt_proc_start((pid_t)got) : 0;
-    if (!got && wait) retry_at[g] = tt_monotonic_100ns() + 5 * 10000000ull;   /* (no wait: a lost start race is no failed lookup) */
-    return got;
+    return g < hs.n ? host_pid(g, wait) : 0;
+}
+/* proclist.cpp: the parent a service host names itself (no CreateProcess made it): services.exe's, System for services.exe */
+DWORD tt_services_host_parent(void)
+{
+    if (!tt_service_name) return 0;
+    return !strcmp(tt_service_name, "services") ? services_parent() : host_listed(-1);
+}
+/* services.exe (builtin program, as host_pid starts it): the session-0 process the service hosts are children of (Titania's
+ * SCM itself is a library in every process). It holds services.lock (fd 3) and svchost.lock shared (fd 4) and ends with
+ * the session, as the hosts do (tt_svchost_main): 3 s after the last user-session process. */
+int tt_services_main(void)
+{
+    /* only with services.lock at fd 3 (a program's child with the marker in its environment has not): no second one */
+    struct stat a, l;
+    const char *lfd = getenv("TITANIA_SERVICE_LOCKFD");
+    if (!tt_service_name || strcmp(tt_service_name, "services") || !lfd || atoi(lfd) != 3 || !tt_prefix || fstat(3, &a) ||
+        stat((dir() + "/services.lock").c_str(), &l) || a.st_dev != l.st_dev || a.st_ino != l.st_ino)
+        return 1;
+    unsetenv("TITANIA_SERVICE_LOCKFD"); tt_env_set("TITANIA_SERVICE_LOCKFD", nullptr);
+    fcntl(3, F_SETFD, FD_CLOEXEC); fcntl(4, F_SETFD, FD_CLOEXEC);
+    auto session_alive = [] {
+        for (const tt_procinfo &p : tt_proclist()) if (p.pid != (DWORD)getpid() && p.session) return true;
+        return false;
+    };
+    for (int idle = 0; idle < 3; idle = session_alive() ? 0 : idle + 1) sleep(1);
+    return 0;
 }
 /* Process start (process.cpp, before any DllMain or entry point): Windows' always-running services are up before any
  * program of the session, so their hosts are in every process list a program takes. Bug: started by the first service
  * query, it appeared mid-run although its CreateTime (proclist.cpp session0_create_time) predates the program and the
  * lists that lacked it, as a hidden process does (AION 2 NCGuard: Win32_Service in its sweep, E0000015 at the next scan).
- * Every group's (a missing or crashed one started again). Cost once they run: per group an open, a flock and a pid
- * file read. */
+ * services.exe first, then every group's (a missing or crashed one started again). Cost once they run: per host an open,
+ * a flock and a pid file read. */
 void tt_services_process_start(void)
 {
     if (tt_service_name || tt_session0) return;
-    for (int g = 0; g < shared_hosts().n; g++) shared_host_pid(shared_hosts().cmd[g], false);   /* (no wait for pids it does not need) */
+    host_pid(-1, false);
+    for (int g = 0; g < shared_hosts().n; g++) host_pid(g, false);   /* (no wait for pids it does not need) */
 }
 extern bool tt_sched_running(void) __attribute__((weak));   /* taskschd_engine.cpp */
 static bool sched_running(void) { return tt_sched_running && tt_sched_running(); }

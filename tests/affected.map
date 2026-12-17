@@ -2983,3 +2983,9 @@ src/crypt_keys.cpp        ^(crypt32|wave_1061_wine_conf_crypt32)\b
 src/crypt32.cpp           ^(crypt32|wave_1061_wine_conf_crypt32)\b
 src/cryptnet.cpp          ^(wintrust_cryptnet|wave_1061_wine_conf_crypt32)\b
 src/crypt_msg.cpp         ^(crypt32|authenticode|wave_1061_wine_conf_crypt32)\b
+# wave_1075: services.exe the svchost.exe hosts' parent, ExecutablePath folding, Win32_VideoController/PhysicalMemory parity
+tests/wave_1075_aion2_services_wmi.c ^wave_1075_aion2_services_wmi\b
+src/services.cpp          ^(services|tasksched|fingerprint|wave_926|wave_1048_mmdevices_svchost|wave_1075_aion2_services_wmi)\b
+src/proclist.cpp          ^(process|services|wmi|wave_926|wave_1048_mmdevices_svchost|wave_1075_aion2_services_wmi)\b
+src/builtin_programs.cpp  ^(builtinprog|services|wave_1075_aion2_services_wmi)\b
+src/wmi.cpp               ^(wmi|fingerprint|wave_1048_mmdevices_svchost|wave_1075_aion2_services_wmi)\b

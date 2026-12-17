@@ -995,8 +995,8 @@ static int svchost_listed(HANDLE snap, DWORD pid)
         if (pe.th32ProcessID == pid && !_wcsicmp(pe.szExeFile, L"svchost.exe")) return 1;
     return 0;
 }
-/* the running standard services report the PID of a real process, the shared svchost.exe: listed by Toolhelp with no
- * parent, opened, its image \svchost.exe (bug: invented PIDs, 900 + 4n, that no process had) */
+/* the running standard services report the PID of a real process, the shared svchost.exe: listed by Toolhelp as
+ * services.exe's child, opened, its image \svchost.exe (bug: invented PIDs, 900 + 4n, that no process had) */
 static void test_service_pids(SC_HANDLE scm)
 {
     DWORD need = 0, cnt = 0, checked = 0;
@@ -1004,14 +1004,24 @@ static void test_service_pids(SC_HANDLE scm)
     ENUM_SERVICE_STATUS_PROCESSW *e = (ENUM_SERVICE_STATUS_PROCESSW *)malloc(need);
     CHECK(e && EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_ACTIVE, (BYTE *)e, need, &need, &cnt, NULL, NULL));
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    DWORD scm_pid = 0;   /* system32's services.exe (this test's own program and its service have that name too) */
+    PROCESSENTRY32W se = { sizeof se };
+    for (BOOL ok = Process32FirstW(snap, &se); ok; ok = Process32NextW(snap, &se)) {
+        if (_wcsicmp(se.szExeFile, L"services.exe")) continue;
+        HANDLE sh = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, se.th32ProcessID);
+        WCHAR si[MAX_PATH]; DWORD sl = MAX_PATH;
+        if (sh && QueryFullProcessImageNameW(sh, 0, si, &sl) && !_wcsicmp(si, L"C:\\windows\\system32\\services.exe")) scm_pid = se.th32ProcessID;
+        if (sh) CloseHandle(sh);
+    }
+    CHECK(scm_pid != 0);
     for (DWORD i = 0; e && i < cnt; i++) {
         DWORD pid = e[i].ServiceStatusProcess.dwProcessId;
         PROCESSENTRY32W pe = { sizeof pe }; int listed = 0;
         for (BOOL ok = Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe))
             if (pe.th32ProcessID == pid && !_wcsicmp(pe.szExeFile, L"svchost.exe")) {
                 listed++;
-                /* services.exe's child on Windows, never ours (rev-829: listed as the child of the program that queried first) */
-                if (pe.th32ParentProcessID != 0) { printf("FAIL service %ls: svchost.exe parent %lu (ours %lu), want 0\n", e[i].lpServiceName, pe.th32ParentProcessID, GetCurrentProcessId()); fails++; }
+                /* services.exe's child, as on Windows, never ours (rev-829: listed as the child of the program that queried first) */
+                if (pe.th32ParentProcessID != scm_pid) { printf("FAIL service %ls: svchost.exe parent %lu (ours %lu), want services.exe %lu\n", e[i].lpServiceName, pe.th32ParentProcessID, GetCurrentProcessId(), scm_pid); fails++; }
             }
         HANDLE ph = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
         WCHAR img[MAX_PATH]; DWORD il = MAX_PATH;
