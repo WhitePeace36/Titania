@@ -1521,58 +1521,6 @@ static WINAPI int tt_SheGetCurDrive(void)
     WCHAR c = cwd[0] >= 'a' && cwd[0] <= 'z' ? (WCHAR)(cwd[0] - 32) : cwd[0];
     return c >= 'A' && c <= 'Z' ? c - 'A' : -1;
 }
-/* SheRemoveQuotes: a leading quote and its closing quote are removed in place (text after the closing quote
- * is dropped, as the command-line parser it serves expects); the string comes back */
-template <class C> static C *remove_quotes(C *s)
-{
-    size_t len = 0;
-    if (!s || !tt_safe_strnlen(s, sizeof(C), 32768, &len) || len >= 32768 || !tt_mem_writable(s, (len + 1) * sizeof(C))) return s;
-    if (s[0] != '"') return s;
-    size_t i = 1;
-    for (; s[i] && s[i] != '"'; i++) s[i - 1] = s[i];
-    s[i - 1] = 0;
-    return s;
-}
-static WINAPI WCHAR *tt_SheRemoveQuotesW(WCHAR *s) { return remove_quotes(s); }
-static WINAPI char *tt_SheRemoveQuotesA(char *s) { return remove_quotes(s); }
-/* SheShortenPath: the path in place as its 8.3 short form (bShorten) or its long form; the result is written
- * when it fits where the old one was or in a MAX_PATH buffer. FALSE when the file is not found or it does not fit. */
-static bool shorten_path(wstr &p, BOOL shorten)
-{
-    WCHAR out[MAX_PATH];
-    auto sp = TT_BUILTIN_FN("kernel32", GetShortPathNameW, DWORD, const WCHAR *, WCHAR *, DWORD);
-    auto lp = TT_BUILTIN_FN("kernel32", GetLongPathNameW, DWORD, const WCHAR *, WCHAR *, DWORD);
-    auto fn = shorten ? sp : lp;
-    DWORD n = fn ? fn(p.c_str(), out, MAX_PATH) : 0;
-    if (!n || n >= MAX_PATH) return false;
-    p.assign(out, n);
-    return true;
-}
-static WINAPI BOOL tt_SheShortenPathW(WCHAR *path, BOOL shorten)
-{
-    wstr p;
-    if (!safe_read_w(path, p, MAX_PATH) || p.size() >= MAX_PATH) return FALSE;
-    size_t old = p.size();
-    if (!shorten_path(p, shorten)) return FALSE;
-    if (p.size() > old && !tt_mem_writable(path, MAX_PATH * sizeof(WCHAR))) return FALSE;
-    if (!tt_mem_writable(path, (p.size() + 1) * sizeof(WCHAR))) return FALSE;
-    memcpy(path, p.c_str(), (p.size() + 1) * sizeof(WCHAR));
-    return TRUE;
-}
-static WINAPI BOOL tt_SheShortenPathA(char *path, BOOL shorten)
-{
-    std::string a;
-    if (!safe_read_a(path, a, MAX_PATH) || a.size() >= MAX_PATH) return FALSE;
-    wstr p = acp_to_wstr(a.c_str());
-    if (!shorten_path(p, shorten)) return FALSE;
-    char out[MAX_PATH * 2];
-    if (!wstr_to_acp_buf(p, out, sizeof out)) return FALSE;
-    size_t n = strlen(out);
-    if (n >= MAX_PATH || (n > a.size() && !tt_mem_writable(path, MAX_PATH)) || !tt_mem_writable(path, n + 1)) return FALSE;
-    memcpy(path, out, n + 1);
-    return TRUE;
-}
-
 /* SHInitRestricted (#244): starts SHRestricted over (Titania reads the policy keys on every call, nothing is
  * cached); a key other than the policy root ("...\CurrentVersion\Policies" or "Policy") is refused */
 static WINAPI BOOL tt_SHInitRestricted(const void *unused, const WCHAR *key)
@@ -1841,8 +1789,9 @@ TT_EXPORTS("shell32", shell32_fs,
     TT_X(DriveType), TT_X(RealDriveType), TT_X(IsNetDrive),
     TT_X(IsLFNDrive), TT_X(IsLFNDriveA), TT_X(IsLFNDriveW),
     TT_X(SheChangeDirA), TT_X(SheChangeDirW), TT_X(SheChangeDirExW), TT_X(SheSetCurDrive), TT_X(SheGetDirA), TT_X(SheGetDirW),
-    TT_X(SheChangeDirExA), TT_X(SheGetCurDrive), TT_X(SheRemoveQuotesA), TT_X(SheRemoveQuotesW), TT_X(SheShortenPathA), TT_X(SheShortenPathW),
-    TT_X(SHInitRestricted), TT_X(PathIsTemporaryW), TT_X(LinkWindow_RegisterClass), TT_X(LinkWindow_UnregisterClass),
+    TT_X(SheChangeDirExA), TT_X(SheGetCurDrive),
+    /* Win11 26100 has no SheRemoveQuotes/SheShortenPath, and PathIsTemporaryW only by ordinal */
+    TT_X(SHInitRestricted), { "#714", (void *)tt_PathIsTemporaryW }, TT_X(LinkWindow_RegisterClass), TT_X(LinkWindow_UnregisterClass),
     TT_X(Win32DeleteFile), TT_X(SHIsFileAvailableOffline),
     TT_X(PathCleanupSpec), TT_X(PathGetShortPath), TT_X(PathIsExe),
     TT_X(PathIsSlowA), TT_X(PathIsSlowW), TT_X(SHGetDriveMedia), TT_X(StgMakeUniqueName),

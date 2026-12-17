@@ -1,13 +1,13 @@
 /* Wave 1036, stub burn-down wave 4: shlwapi / comctl32 / shell32 / uxtheme / oleaut32 exports that were stubs.
- *  1. shlwapi #258-#265: SHRegisterWaitForSingleObject runs its callback, SHUnregisterWait; SHCreateTimerQueue,
- *     SHChangeTimerQueueTimer, SHCancelTimerQueueTimer, SHDeleteTimerQueue; NULL handles fail.
+ *  1. shlwapi #258-#265: SHRegisterWaitForSingleObject runs its callback, SHUnregisterWait; SHChangeTimerQueueTimer,
+ *     SHCancelTimerQueueTimer; NULL handles fail (#261/#262 are gone on Win11 26100: tests/wave_1071_sweep85_sh_mf.c).
  *  2. shlwapi #186 SHSimulateDrop (DragEnter, then Drop or DragLeave), #190 IUnknown_HandleIRestrict (IRestrict
  *     through IServiceProvider), #195 SHIsExpandableFolder (IQueryInfo flags), #279/#363 SHInvokeDefaultCommand /
  *     SHInvokeCommand (the default item's offset, a string verb, an unreadable verb); objects are released.
  *  3. shlwapi #291/#292 SHMessageBoxCheckExA/W: a suppressed dialog returns iRet; unreadable strings give -1.
  *  4. comctl32 #382 SmoothScrollWindow (scroll function, ScrollWindowEx, wrong dwSize) and #414 MirrorIcon (pixels).
  *  5. oleaut32 SysAddRefString / SysReleaseString: a pinned BSTR survives SysFreeString.
- *  6. shell32: SheGetCurDrive, SheChangeDirExA, SheRemoveQuotesA/W, SheShortenPathA/W, #244 SHInitRestricted,
+ *  6. shell32: SheGetCurDrive, SheChangeDirExA, #244 SHInitRestricted,
  *     #714 PathIsTemporaryW, #258/#259 LinkWindow_RegisterClass / UnregisterClass.
  *  7. uxtheme #1 QueryThemeServices, #29 CheckThemeSignature, #104 RefreshImmersiveColorPolicyState.
  *  8. i386: every export pops exactly its stdcall arguments.
@@ -136,12 +136,10 @@ static void test_timers(void)
 {
     HANDLE (WINAPI *reg)(HANDLE, WAITORTIMERCALLBACK, void *, DWORD, const char *, DWORD) = (void *)ord(shlwapi, 258);
     BOOL (WINAPI *unreg)(HANDLE) = (void *)ord(shlwapi, 259);
-    HANDLE (WINAPI *create_q)(void) = (void *)ord(shlwapi, 261);
-    BOOL (WINAPI *delete_q)(HANDLE) = (void *)ord(shlwapi, 262);
     BOOL (WINAPI *change)(HANDLE, HANDLE, DWORD, DWORD) = (void *)ord(shlwapi, 264);
     BOOL (WINAPI *cancel)(HANDLE, HANDLE) = (void *)ord(shlwapi, 265);
-    CHECK(reg && unreg && create_q && delete_q && change && cancel);
-    if (!reg || !unreg || !create_q || !delete_q || !change || !cancel) return;
+    CHECK(reg && unreg && change && cancel);
+    if (!reg || !unreg || !change || !cancel) return;
 
     HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL), done = CreateEventW(NULL, TRUE, FALSE, NULL);
     HANDLE w = reg(ev, wait_cb, done, INFINITE, NULL, 0x08 /* TPS_LONGEXECTIME */);
@@ -157,7 +155,7 @@ static void test_timers(void)
     CHECK(!unreg(NULL));
     CHECK(GetLastError() == ERROR_INVALID_HANDLE);
 
-    HANDLE q = create_q();
+    HANDLE q = CreateTimerQueue();
     CHECK(q != NULL);
     HANDLE t = NULL;
     CHECK(q && CreateTimerQueueTimer(&t, q, timer_cb, NULL, 60000, 0, 0));
@@ -169,10 +167,7 @@ static void test_timers(void)
     CHECK(!change(q, NULL, 1, 0));
     CHECK(GetLastError() == ERROR_INVALID_PARAMETER);
     CHECK(!cancel(q, NULL));
-    if (q) CHECK(delete_q(q));
-    SetLastError(0);
-    CHECK(!delete_q(NULL));
-    CHECK(GetLastError() == ERROR_INVALID_HANDLE);
+    if (q) CHECK(DeleteTimerQueueEx(q, NULL) || GetLastError() == ERROR_IO_PENDING);
     CloseHandle(ev);
     CloseHandle(done);
 }
@@ -188,8 +183,8 @@ static void test_com_helpers(void)
     CHECK(sim_drop && irestrict && expandable && invoke_default && invoke);
     if (!sim_drop || !irestrict || !expandable || !invoke_default || !invoke) return;
 
-    /* SHSimulateDrop: accepted -> Drop's HRESULT (S_FALSE here); refused -> DragLeave, S_FALSE;
-     * failed DragEnter -> returns DragEnter's HRESULT without calling Drop or DragLeave */
+    /* SHSimulateDrop: accepted -> Drop's HRESULT (S_FALSE here); refused -> DragLeave, TRUE (S_FALSE);
+     * DragEnter's HRESULT is ignored (Win11 26100): the effect it leaves decides */
     POINTL pt = { 3, 4 };
     DWORD eff = DROPEFFECT_COPY;
     enter_hr = S_OK;
@@ -201,8 +196,8 @@ static void test_com_helpers(void)
     CHECK(dt_enters == 2 && dt_drops == 1 && dt_leaves == 1 && dt_pt.x == 0 && dt_pt.y == 0);
     enter_hr = E_FAIL;
     enter_effect = DROPEFFECT_COPY;
-    CHECK(sim_drop(&drop_target, NULL, 0, NULL, NULL) == E_FAIL);
-    CHECK(dt_enters == 3 && dt_drops == 1 && dt_leaves == 1);
+    CHECK(sim_drop(&drop_target, NULL, 0, NULL, NULL) == S_FALSE);
+    CHECK(dt_enters == 3 && dt_drops == 2 && dt_leaves == 1);
     enter_hr = S_OK;
     CHECK(sim_drop(NULL, NULL, 0, NULL, NULL) == E_INVALIDARG);
     CHECK(sim_drop(&drop_target, NULL, 0, (POINTL *)noaccess, NULL) == E_INVALIDARG);   /* unreadable point: no calls */
@@ -216,8 +211,7 @@ static void test_com_helpers(void)
     res = 0xdead;
     CHECK(FAILED(irestrict(&plain, &iid_query_info, 7, NULL, &res)));
     CHECK(plain.refs == 1);
-    CHECK(irestrict(NULL, &iid_query_info, 7, NULL, &res) == E_INVALIDARG);
-    CHECK(irestrict(&provider, &iid_query_info, 7, NULL, NULL) == E_INVALIDARG);
+    CHECK(irestrict(NULL, &iid_query_info, 7, NULL, &res) == E_NOTIMPL);   /* a NULL result faults: wave_1071 */
 
     /* SHIsExpandableFolder */
     CHECK(expandable(NULL, child_pidl) == E_INVALIDARG);
@@ -396,16 +390,12 @@ static void test_shell32(void)
 {
     int (WINAPI *get_drive)(void) = (void *)GetProcAddress(shell32, "SheGetCurDrive");
     DWORD (WINAPI *chdir_ex)(char *) = (void *)GetProcAddress(shell32, "SheChangeDirExA");
-    WCHAR *(WINAPI *unquote_w)(WCHAR *) = (void *)GetProcAddress(shell32, "SheRemoveQuotesW");
-    char *(WINAPI *unquote_a)(char *) = (void *)GetProcAddress(shell32, "SheRemoveQuotesA");
-    BOOL (WINAPI *shorten_w)(WCHAR *, BOOL) = (void *)GetProcAddress(shell32, "SheShortenPathW");
-    BOOL (WINAPI *shorten_a)(char *, BOOL) = (void *)GetProcAddress(shell32, "SheShortenPathA");
     BOOL (WINAPI *init_restricted)(const void *, const WCHAR *) = (void *)ord(shell32, 244);
     BOOL (WINAPI *is_temp)(const WCHAR *) = (void *)ord(shell32, 714);
     BOOL (WINAPI *link_reg)(void) = (void *)ord(shell32, 258);
     BOOL (WINAPI *link_unreg)(void) = (void *)ord(shell32, 259);
-    CHECK(get_drive && chdir_ex && unquote_w && unquote_a && shorten_w && shorten_a && init_restricted && is_temp && link_reg && link_unreg);
-    if (!get_drive || !chdir_ex || !unquote_w || !unquote_a || !shorten_w || !shorten_a || !init_restricted || !is_temp || !link_reg || !link_unreg) return;
+    CHECK(get_drive && chdir_ex && init_restricted && is_temp && link_reg && link_unreg);
+    if (!get_drive || !chdir_ex || !init_restricted || !is_temp || !link_reg || !link_unreg) return;
 
     WCHAR cwd[MAX_PATH], tmp[MAX_PATH];
     char tmpa[MAX_PATH], now[MAX_PATH];
@@ -420,33 +410,13 @@ static void test_shell32(void)
     CHECK(chdir_ex((char *)"Q:\\wave1036\\no\\such\\dir") != 0);
     SetCurrentDirectoryW(cwd);
 
-    WCHAR qw[] = L"\"a b\" c";
-    CHECK(unquote_w(qw) == qw && !wcscmp(qw, L"a b"));
-    WCHAR nq[] = L"plain";
-    CHECK(unquote_w(nq) == nq && !wcscmp(nq, L"plain"));
-    char qa[] = "\"open";
-    CHECK(unquote_a(qa) == qa && !strcmp(qa, "open"));
-    CHECK(unquote_w(NULL) == NULL);
-
-    WCHAR file[MAX_PATH], buf[MAX_PATH], want[MAX_PATH];
+    WCHAR file[MAX_PATH];
     swprintf(file, MAX_PATH, L"%lswave1036 long file name.txt", tmp);
     HANDLE f = CreateFileW(file, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
     CHECK(f != INVALID_HANDLE_VALUE);
     CloseHandle(f);
-    wcscpy(buf, file);
-    CHECK(GetShortPathNameW(file, want, MAX_PATH) > 0);
-    CHECK(shorten_w(buf, TRUE) && !wcscmp(buf, want));
-    CHECK(shorten_w(buf, FALSE));
-    WCHAR lng[MAX_PATH];
-    CHECK(GetLongPathNameW(want, lng, MAX_PATH) > 0 && !wcscmp(buf, lng));
-    char bufa[MAX_PATH];
-    CHECK(WideCharToMultiByte(CP_ACP, 0, file, -1, bufa, MAX_PATH, NULL, NULL) > 0);
-    CHECK(shorten_a(bufa, TRUE) && shorten_a(bufa, FALSE) && GetFileAttributesA(bufa) != INVALID_FILE_ATTRIBUTES);
     WCHAR missing[MAX_PATH];
     swprintf(missing, MAX_PATH, L"%lswave1036 no such file.txt", tmp);
-    CHECK(!shorten_w(missing, TRUE));
-    CHECK(!shorten_w(NULL, TRUE));
-    CHECK(!shorten_a(NULL, FALSE));
 
     CHECK(is_temp(file));
     CHECK(is_temp(missing));   /* under the temporary directory, existing or not */
@@ -490,26 +460,22 @@ static void test_uxtheme(void)
 #ifdef __i386__
 static void test_i386_arity(void)
 {
-    static WCHAR wbuf[8];
-    static char abuf[8];
     static const struct { HMODULE *mod; int ord; const char *name; int n; } calls[] = {
         { &shlwapi, 186, NULL, 5 }, { &shlwapi, 190, NULL, 5 }, { &shlwapi, 195, NULL, 2 }, { &shlwapi, 258, NULL, 6 },
-        { &shlwapi, 259, NULL, 1 }, { &shlwapi, 261, NULL, 0 }, { &shlwapi, 262, NULL, 1 }, { &shlwapi, 264, NULL, 4 },
+        { &shlwapi, 259, NULL, 1 }, { &shlwapi, 264, NULL, 4 },
         { &shlwapi, 265, NULL, 2 }, { &shlwapi, 279, NULL, 3 }, { &shlwapi, 363, NULL, 4 }, { &shlwapi, 291, NULL, 7 },
         { &shlwapi, 292, NULL, 7 },
         { &comctl32, 382, NULL, 1 }, { &comctl32, 414, NULL, 2 },
         { &shell32, 244, NULL, 2 }, { &shell32, 258, NULL, 0 }, { &shell32, 259, NULL, 0 }, { &shell32, 714, NULL, 1 },
-        { &shell32, 0, "SheGetCurDrive", 0 }, { &shell32, 0, "SheRemoveQuotesW", 1 }, { &shell32, 0, "SheRemoveQuotesA", 1 },
-        { &shell32, 0, "SheShortenPathW", 2 }, { &shell32, 0, "SheShortenPathA", 2 }, { &shell32, 0, "SheChangeDirExA", 1 },
+        { &shell32, 0, "SheGetCurDrive", 0 }, { &shell32, 0, "SheChangeDirExA", 1 },
         { &uxtheme, 1, NULL, 0 }, { &uxtheme, 29, NULL, 1 }, { &uxtheme, 104, NULL, 0 },
         { &oleaut32, 0, "SysAddRefString", 1 }, { &oleaut32, 0, "SysReleaseString", 1 },
     };
-    BOOL (WINAPI *delete_q)(HANDLE) = (void *)ord(shlwapi, 262);
+    static DWORD res;
     for (unsigned i = 0; i < sizeof calls / sizeof *calls; i++) {
         unsigned args[8] = { 0 }, eax = 0;
         if (calls[i].ord == 291 || calls[i].ord == 292) args[6] = 5;   /* a resource ID as value name: -1 at once */
-        if (calls[i].name && !strcmp(calls[i].name, "SheRemoveQuotesW")) args[0] = (unsigned)(ULONG_PTR)wbuf;
-        if (calls[i].name && !strcmp(calls[i].name, "SheRemoveQuotesA")) args[0] = (unsigned)(ULONG_PTR)abuf;
+        if (calls[i].mod == &shlwapi && calls[i].ord == 190) args[4] = (unsigned)(ULONG_PTR)&res;   /* NULL result faults */
         if (calls[i].name && !strcmp(calls[i].name, "SheChangeDirExA")) args[0] = (unsigned)(ULONG_PTR)".";
         FARPROC fn = calls[i].name ? GetProcAddress(*calls[i].mod, calls[i].name) : ord(*calls[i].mod, calls[i].ord);
         CHECK(fn != NULL);
@@ -517,7 +483,6 @@ static void test_i386_arity(void)
         int drift = abi32_esp_drift((const void *)fn, args, calls[i].n, 0, &eax);
         if (drift) printf("%s %d drift %d bytes\n", calls[i].name ? calls[i].name : "ordinal", calls[i].ord, drift);
         CHECK(drift == 0);
-        if (calls[i].mod == &shlwapi && calls[i].ord == 261 && eax && delete_q) CHECK(delete_q((HANDLE)(ULONG_PTR)eax));
     }
 }
 #endif

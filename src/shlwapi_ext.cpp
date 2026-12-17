@@ -1281,7 +1281,8 @@ static WINAPI HANDLE tt_SHSetTimerQueueTimer(HANDLE queue, void *cb, void *ctx, 
     return timer;
 }
 
-/* shlwapi #258-#265: the shell's thread-pool wrappers are the kernel32 timer-queue and wait calls (the
+/* shlwapi #258-#265 (Win11 26100 has no #261 SHCreateTimerQueue / #262 SHDeleteTimerQueue any more): the
+ * shell's thread-pool wrappers are the kernel32 timer-queue and wait calls (the
  * library name is a pin for the callback's DLL, which the kernel pool does not need). Cancelling and
  * unregistering do not wait for a running callback (it may be the caller): ERROR_IO_PENDING is success. */
 static WINAPI HANDLE tt_SHRegisterWaitForSingleObject(HANDLE obj, void *cb, void *ctx, DWORD ms, const char * /*lib*/, DWORD flags)
@@ -1297,12 +1298,6 @@ static WINAPI HANDLE tt_SHRegisterWaitForSingleObject(HANDLE obj, void *cb, void
 static WINAPI BOOL tt_SHUnregisterWait(HANDLE wait)
 {
     if (K32(UnregisterWaitEx, BOOL, HANDLE, HANDLE)(wait, nullptr)) return TRUE;
-    return tt_get_last_error() == ERROR_IO_PENDING;
-}
-static WINAPI HANDLE tt_SHCreateTimerQueue(void) { return K32(CreateTimerQueue, HANDLE)(); }
-static WINAPI BOOL tt_SHDeleteTimerQueue(HANDLE queue)
-{
-    if (K32(DeleteTimerQueueEx, BOOL, HANDLE, HANDLE)(queue, nullptr)) return TRUE;
     return tt_get_last_error() == ERROR_IO_PENDING;
 }
 static WINAPI BOOL tt_SHChangeTimerQueueTimer(HANDLE queue, HANDLE timer, DWORD due, DWORD period)
@@ -1838,8 +1833,8 @@ TT_EXPORTS("shlwapi", shlwapi_ext,
     TT_X(SHRegisterValidateTemplate), TT_X(SHLoadRegUIStringW),
     TT_X(SHAboutInfoA), TT_X(SHAboutInfoW), TT_X(SHTruncateString),
     TT_X(SHGetCurColorRes), TT_X(SHWaitForSendMessageThread), TT_X(SHDefWindowProc),
-    TT_X(SHSetTimerQueueTimer), TT_X(SHRegisterWaitForSingleObject), TT_X(SHUnregisterWait), TT_X(SHCreateTimerQueue),
-    TT_X(SHDeleteTimerQueue), TT_X(SHChangeTimerQueueTimer), TT_X(SHCancelTimerQueueTimer), TT_X(CreateAllAccessSecurityAttributes),
+    TT_X(SHSetTimerQueueTimer), TT_X(SHRegisterWaitForSingleObject), TT_X(SHUnregisterWait), TT_X(SHChangeTimerQueueTimer),
+    TT_X(SHCancelTimerQueueTimer), TT_X(CreateAllAccessSecurityAttributes),
     TT_X(SHChangeNotifyWrap), TT_X(SHFlushSFCacheWrap),
     TT_X(SHGetWebFolderFilePathA), TT_X(SHGetWebFolderFilePathW), TT_X(FixSlashesAndColonW),
     TT_X(SHGetMachineInfo), TT_X(SHGetAppCompatFlags), TT_X(ZoneComputePaneSize),

@@ -3059,3 +3059,10 @@ src/wmi.cpp               ^(wmi|fingerprint|wave_1048_mmdevices_svchost|wave_107
 tests/wave_1077_tokio_mio_afd_pipe.c ^wave_1077_tokio_mio_afd_pipe\b
 src/ws2_32_sock.cpp       ^wave_1077_tokio_mio_afd_pipe\b
 src/pipe.cpp              ^wave_1077_tokio_mio_afd_pipe\b
+# wave_1071: sweep85 Win11 26100 parity (shell32/shlwapi exports and #186/#190, MF byte streams and MFValidateMediaTypeSize)
+tests/wave_1071_sweep85_sh_mf.c ^wave_1071_sweep85_sh_mf\b
+src/shell32_fs.cpp        ^(wave_1036_stub_burn_w4|wave_1071_sweep85_sh_mf)\b
+src/shlwapi_com.cpp       ^(wave_1036_stub_burn_w4|wave_1071_sweep85_sh_mf)\b
+src/shlwapi_ext.cpp       ^(wave_1036_stub_burn_w4|wave_1071_sweep85_sh_mf)\b
+src/mfsource.cpp          ^(mfplat|mfsession|wave_1037_p1_media_install|wave_1071_sweep85_sh_mf)\b
+src/mfformat.cpp          ^(mfplat|wave_1071_sweep85_sh_mf)\b

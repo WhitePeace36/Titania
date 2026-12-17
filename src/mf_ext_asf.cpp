@@ -2597,11 +2597,11 @@ public:
     {
         (void)flags;
         tt::ScopedLock l(lock_);
-        LONGLONG from = origin == 0 ? 0 : origin == 1 ? (LONGLONG)pos_ : -1;
-        if (from < 0) return E_INVALIDARG;
-        LONGLONG to;
-        if (__builtin_add_overflow(from, offset, &to) || to < 0 || (QWORD)to > ~0ull - base_) return E_INVALIDARG;
-        pos_ = (QWORD)to;
+        QWORD from = origin == 0 ? 0 : pos_;   /* pos_ <= ~0ull - base_ always */
+        if ((origin != 0 && origin != 1)
+            || (offset < 0 && (QWORD)-(offset + 1) >= from)
+            || (offset > 0 && (QWORD)offset > ~0ull - base_ - from)) return E_INVALIDARG;
+        pos_ = from + (QWORD)offset;
         if (pos) *pos = pos_;
         return S_OK;
     }
