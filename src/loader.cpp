@@ -410,10 +410,11 @@ void *tt_loader::module_base_by_addr(const void *addr)
  * first access (review 73b M1: built eagerly it cost every 32-bit process ~2.5 ms and 210 KB): the
  * pages are reserved PROT_NONE, and the first read faults into tt_lazy_export_dir (seh32.cpp's fault
  * handler; VirtualQuery, VirtualProtect, IsBadReadPtr and ReadProcessMemory build it first too).
- * The 5 base DLLs (ntdll, kernel32, kernelbase, win32u, user32) keep full fixed spans and .rsrc/body
- * pages; all other builtin DLLs with exportable code symbols expose compact page-rounded PE export
- * directories scanning their own tables (plus explicit Windows table aliases) without group pollution,
- * while API sets and builtins without code exports stay header-only. Each code export's RVA points to a
+ * The 5 base DLLs (ntdll, kernel32, kernelbase, win32u, user32) keep full fixed spans and body pages;
+ * every builtin DLL but an API set has an .rsrc (RT_VERSION); all other builtin DLLs with exportable code
+ * symbols expose compact page-rounded PE export directories scanning their own tables (plus explicit
+ * Windows table aliases) without group pollution, while API sets and builtins without code exports have
+ * no sections but that .rsrc. Each code export's RVA points to a
  * 32-byte hookable in-image .text thunk (14-byte plain prologue + FF 25 indirect jump through the image's
  * .data function table, relocated via .reloc on i386; syscall stubs and ntdll/kernel32 body pages on
  * base DLLs) so manual PE EAT walks, GetProcAddress, and imports return the exact same MEM_IMAGE address.
@@ -899,7 +900,7 @@ static void dir_sort(const tt_export **ex, size_t *pos, size_t n)
  *          ntdll nt_body entry thunks, x64 kernel32 GetProcAddress body
  *   .rdata (Section[1]): export directory + strings + x64 4-byte leaf UNWIND_INFO
  *   .pdata (Section[2], x64): sorted RUNTIME_FUNCTION table covering every .text entry
- *   .rsrc  (base DLLs): RT_MESSAGETABLE + RT_VERSION
+ *   .rsrc  (all but API sets): RT_VERSION, user32's RT_STRING, ntdll/kernelbase/kernel32's RT_MESSAGETABLE
  *   .reloc (i386): HIGHLOW base relocations for .text thunks & nt_body
  *   .data  (last): ntdll/kernel32/win32u body pointer & data page + thunk function pointer table
  * The 5 base DLLs keep full fixed spans; non-base builtins use tight page-rounded spans proportional to export count. */
@@ -2511,8 +2512,9 @@ static std::vector<uint8_t> user32_button_strings()
     }
     return b;
 }
-/* Build a real PE .rsrc section for a base builtin DLL (RT_STRING for user32, RT_MESSAGETABLE for
- * ntdll/kernelbase/kernel32 + RT_VERSION for all base builtins), identical in memory and tt_builtin_image_file.
+/* Build a real PE .rsrc section for a builtin DLL (RT_STRING for user32, RT_MESSAGETABLE for ntdll/kernelbase/kernel32,
+ * RT_VERSION for every one: protectors read VS_VERSION_INFO of system DLLs mapped AS_IMAGE_RESOURCE, AION 2's NCGuard),
+ * identical in memory and tt_builtin_image_file.
  * Types and names in ascending id order, as the resource directory needs. Never called in a signal handler. */
 static std::vector<uint8_t> builtin_rsrc_build(const char *lname, uint32_t rsrc_rva)
 {
@@ -2524,7 +2526,7 @@ static std::vector<uint8_t> builtin_rsrc_build(const char *lname, uint32_t rsrc_
     }
     std::vector<uint8_t> mt = tt_builtin_messagetable(lname);
     if (!mt.empty()) items.push_back({ 11 /* RT_MESSAGETABLE */, 1, std::move(mt) });
-    std::string dll = std::string(lname) + ".dll";
+    std::string dll = std::string(lname) + (lname_has_ext(lname) ? "" : ".dll");
     std::vector<uint8_t> ver = tt_version_synth(dll.c_str());
     if (!ver.empty()) items.push_back({ 16 /* RT_VERSION */, 1, std::move(ver) });
     if (items.empty()) return {};
@@ -2569,14 +2571,30 @@ static std::vector<uint8_t> builtin_rsrc_build(const char *lname, uint32_t rsrc_
     return rs;
 }
 
+/* an .rsrc of rsrc_size bytes at L.rsrc_rva, then (export directory) .reloc, .data and its table */
+static void layout_rsrc(builtin_layout &L, uint32_t rsrc_size)
+{
+    L.rsrc_size = rsrc_size;
+    L.rsrc_span = (rsrc_size + 0xFFFu) & ~0xFFFu;
+    L.size = (size_t)L.rsrc_rva + L.rsrc_span;
+    if (!L.dir) return;
+    if (L.reloc_span != 0) {
+        L.reloc_rva = (uint32_t)L.size;
+        L.size += L.reloc_span;
+    }
+    L.data_rva = (uint32_t)L.size;
+    L.table_rva = L.data_rva + ((L.body || L.nt_body || L.w32_data || L.u32_data || (TT_64 && L.raise)) ? 0x1000u : 0u);
+    L.size = (size_t)L.table_rva + L.table_span;
+}
 /* The layout of a builtin's image, the same in memory and in its system32/SysWOW64 file (tt_builtin_image_file).
- * API sets and builtins without exportable code symbols stay header-only (4 KiB). All other builtins follow real
+ * API sets stay header-only (4 KiB); builtins without exportable code symbols are their header page and an .rsrc
+ * (RT_VERSION) at 0x1000. All other builtins follow real
  * Windows PE section order:
  *   .text  (Section[0], RVA 0x1000, BaseOfCode = 0x1000): export thunks, x64 syscall stubs, kernelbase RaiseException,
  *          ntdll nt_body, x64 kernel32 GetProcAddress body
  *   .rdata (Section[1]): export directory + strings + x64 leaf UNWIND_INFO
  *   .pdata (Section[2], x64): sorted RUNTIME_FUNCTION table
- *   .rsrc  (base DLLs): RT_MESSAGETABLE + RT_VERSION
+ *   .rsrc  (all but API sets): RT_VERSION, user32's RT_STRING, ntdll/kernelbase/kernel32's RT_MESSAGETABLE
  *   .reloc (i386): HIGHLOW relocations for .text thunks & nt_body
  *   .data  (last): ntdll/kernel32/win32u body pointer/data page + thunk function pointer table */
 static builtin_layout layout_of(const char *lname, bool dir_slot, uint32_t rsrc_size = 0)
@@ -2594,7 +2612,7 @@ static builtin_layout layout_of(const char *lname, bool dir_slot, uint32_t rsrc_
         if (lazy_dir_measure(lname, &dir_span, &thunk_span, &pdata_span, &L.table_span, &L.reloc_span))
             L.dir = true;
     }
-    if (!L.dir) { L.size = 0x1000; return L; }
+    if (!L.dir) { L.rsrc_rva = 0x1000; layout_rsrc(L, rsrc_size); return L; }   /* the header page [+ .rsrc] */
     L.size = LAZY_TEXT_AT;
     L.raise = !strcmp(lname, "kernelbase");
     L.nt_body = !strcmp(lname, "ntdll");
@@ -2635,16 +2653,17 @@ static builtin_layout layout_of(const char *lname, bool dir_slot, uint32_t rsrc_
         L.size += L.pdata_span;
     }
     L.rsrc_rva = (uint32_t)L.size;
-    L.rsrc_size = rsrc_size;
-    L.rsrc_span = (rsrc_size + 0xFFFu) & ~0xFFFu;
-    L.size += L.rsrc_span;
-    if (L.reloc_span != 0) {
-        L.reloc_rva = (uint32_t)L.size;
-        L.size += L.reloc_span;
+    layout_rsrc(L, rsrc_size);
+    return L;
+}
+/* the layout and .rsrc of a builtin (every one but an API set): built at its RVA, then the sections after it placed */
+static builtin_layout layout_with_rsrc(const char *lname, bool dir_slot, std::vector<uint8_t> &rsrc)
+{
+    builtin_layout L = layout_of(lname, dir_slot);
+    if (!is_apiset_name(lname)) {
+        rsrc = builtin_rsrc_build(lname, L.rsrc_rva);
+        layout_rsrc(L, (uint32_t)rsrc.size());
     }
-    L.data_rva = (uint32_t)L.size;
-    L.table_rva = L.data_rva + ((L.body || L.nt_body || L.w32_data || L.u32_data || (TT_64 && L.raise)) ? 0x1000u : 0u);
-    L.size = (size_t)L.table_rva + L.table_span;
     return L;
 }
 #ifdef __x86_64__
@@ -3016,7 +3035,6 @@ static void builtin_headers(uint8_t *b, const builtin_layout &L, uint64_t image_
         nt->OptionalHeader.DataDirectory[DIR_IMPORT].VirtualAddress = TT_BUILTIN_HEADERS_SIZE - 32u;
         nt->OptionalHeader.DataDirectory[DIR_IMPORT].Size = 20;
     }
-    if (!L.dir) return;
     IMAGE_SECTION_HEADER *sec = (IMAGE_SECTION_HEADER *)(void *)((uint8_t *)&nt->OptionalHeader + sizeof(IMAGE_OPTIONAL_HEADER_N));
     auto add = [&](const char *name, uint32_t rva, uint32_t vsize, uint32_t raw_size, uint32_t chars, bool raw) {
         IMAGE_SECTION_HEADER &h = sec[nt->FileHeader.NumberOfSections++];
@@ -3024,6 +3042,15 @@ static void builtin_headers(uint8_t *b, const builtin_layout &L, uint64_t image_
         h.VirtualAddress = rva; h.VirtualSize = vsize; h.Characteristics = chars;
         if (raw) { h.PointerToRawData = rva; h.SizeOfRawData = raw_size; }
     };
+    if (L.rsrc_size) {
+        nt->OptionalHeader.DataDirectory[DIR_RESOURCE].VirtualAddress = L.rsrc_rva;
+        nt->OptionalHeader.DataDirectory[DIR_RESOURCE].Size = L.rsrc_size;
+    }
+    if (!L.dir) {   /* a header page, and a DLL's .rsrc */
+        if (L.rsrc_span) add(".rsrc", L.rsrc_rva, L.rsrc_size, L.rsrc_span, 0x40000040 /* initialized data, read */, true);
+        nt->OptionalHeader.SizeOfInitializedData = L.rsrc_span;
+        return;
+    }
     /* Windows PE section order: .text (Section[0] at 0x1000, BaseOfCode=0x1000), .rdata, .pdata (x64),
      * .rsrc, .reloc (i386), .data. */
     uint32_t code_at = LAZY_TEXT_AT;
@@ -3056,10 +3083,6 @@ static void builtin_headers(uint8_t *b, const builtin_layout &L, uint64_t image_
     if (L.pdata_span) {
         nt->OptionalHeader.DataDirectory[DIR_EXCEPTION].VirtualAddress = L.pdata_rva;
         nt->OptionalHeader.DataDirectory[DIR_EXCEPTION].Size = L.pdata_span;
-    }
-    if (L.rsrc_size) {
-        nt->OptionalHeader.DataDirectory[DIR_RESOURCE].VirtualAddress = L.rsrc_rva;
-        nt->OptionalHeader.DataDirectory[DIR_RESOURCE].Size = L.rsrc_size;
     }
     if (L.reloc_rva) {
         nt->OptionalHeader.DataDirectory[DIR_BASERELOC].VirtualAddress = L.reloc_rva;
@@ -3112,20 +3135,16 @@ static void raise_page_code(uint8_t *at, uint32_t raise_rva, uint32_t data_rva)
  * .text thunks (relocated via .reloc on i386), ntdll's stubs/body, .rsrc and kernelbase's page match memory;
  * the thunks' table (.data) is not on disk on i386; on x86-64 it is, with TT_MANUAL_BUILTIN_SENTINEL in each slot a thunk
  * or ntdll's/kernel32's body jumps through and zeros (sparse) elsewhere, so a copy mapped by hand faults into
- * tt_manual_builtin_fault instead of jumping to 0. Other builtins: their header page. */
+ * tt_manual_builtin_fault instead of jumping to 0. Other builtins: their header page (and .rsrc). */
 bool tt_builtin_image_file(const char *lname, std::vector<uint8_t> &out)
 {
     if (!strcmp(lname, "win32u")) tt_win32u_init();
-    builtin_layout L = layout_of(lname, true);
     std::vector<uint8_t> rsrc;
-    if (L.dir && is_base_dll(lname)) {
-        rsrc = builtin_rsrc_build(lname, L.rsrc_rva);
-        L = layout_of(lname, true, (uint32_t)rsrc.size());
-    }
+    builtin_layout L = layout_with_rsrc(lname, true, rsrc);
 #ifdef __x86_64__
-    size_t fsize = !L.dir ? 0x1000 : L.size;
+    size_t fsize = L.size;
 #else
-    size_t fsize = !L.dir ? 0x1000 : L.data_rva ? L.data_rva : L.size;
+    size_t fsize = L.data_rva ? L.data_rva : L.size;
 #endif
     out.assign(fsize, 0);
     const uint64_t image_base = TT_64 ? 0x180000000ull : 0x10000000ull;
@@ -3175,8 +3194,8 @@ bool tt_builtin_image_file(const char *lname, std::vector<uint8_t> &out)
 #endif
         if (L.raise) raise_page_code(b + L.raise_rva, L.raise_rva, L.data_rva);
         if (L.u32_data) u32_kcb_code(b + L.u32_kcb_rva);
-        if (!rsrc.empty()) memcpy(b + L.rsrc_rva, rsrc.data(), rsrc.size());
     }
+    if (!rsrc.empty()) memcpy(b + L.rsrc_rva, rsrc.data(), rsrc.size());
     /* Standard Windows PE CheckSum (16-bit fold-with-carry + file size; CheckSum field is 0 while summing). */
     uint32_t sum = 0;
     pe_sum_at(sum, 0, b, fsize);
@@ -3711,12 +3730,8 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
     m->builtin = true;
     m->builtin_group = builtin_group(lname_noext);
     bool dir_slot = lazy_dir_count < (int)LAZY_DIR_MAX && strlen(lname_noext) < sizeof(lazy_dir::lname);
-    builtin_layout L = layout_of(lname_noext, dir_slot);
     std::vector<uint8_t> rsrc;
-    if (L.dir && is_base_dll(lname_noext)) {
-        rsrc = builtin_rsrc_build(lname_noext, L.rsrc_rva);
-        L = layout_of(lname_noext, true, (uint32_t)rsrc.size());
-    }
+    builtin_layout L = layout_with_rsrc(lname_noext, dir_slot, rsrc);
     bool dir = L.dir;
     m->size = L.size;
     const uint64_t preferred_base = TT_64 ? 0x180000000ull : 0x10000000ull;
@@ -3736,6 +3751,13 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
     extern void tt_memory_register_flags(void *base, size_t size, DWORD prot, DWORD type, void *alloc_base, uint8_t flags);
     tt_memory_register_flags(m->base, m->size, 0x02 /* PAGE_READONLY */, 0x1000000 /* MEM_IMAGE */, m->base, 4);
     uint32_t disk_sum = 0;
+    if (L.rsrc_span) {
+        uint8_t *rs = m->base + L.rsrc_rva;
+        mprotect(rs, L.rsrc_span, PROT_READ | PROT_WRITE);
+        memcpy(rs, rsrc.data(), rsrc.size());
+        pe_sum_at(disk_sum, L.rsrc_rva, rsrc.data(), rsrc.size());
+        mprotect(rs, L.rsrc_span, PROT_READ);
+    }
     if (dir) {   /* .text [0x1000, L.text_end) is executable; x86-64 .data [L.data_rva, end) is read/write */
         tt_memory_register_flags(m->base + LAZY_TEXT_AT, L.text_end - LAZY_TEXT_AT, 0x20 /* PAGE_EXECUTE_READ */, 0x1000000, m->base, 4);
 #ifdef __x86_64__
@@ -3914,15 +3936,6 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             __atomic_store_n(&k32_body, at, __ATOMIC_RELEASE);
         }
 #endif
-        if (L.rsrc_span) {
-            uint8_t *rs = m->base + L.rsrc_rva;
-            mprotect(rs, L.rsrc_span, PROT_READ | PROT_WRITE);
-            if (!rsrc.empty()) {
-                memcpy(rs, rsrc.data(), rsrc.size());
-                pe_sum_at(disk_sum, L.rsrc_rva, rsrc.data(), rsrc.size());
-            }
-            mprotect(rs, L.rsrc_span, PROT_READ);
-        }
         lazy_dir &d = lazy_dirs[lazy_dir_count];
         d.base = m->base;
         d.table = m->base + L.table_rva;
@@ -3967,7 +3980,7 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
         builtin_nt(hdr_disk)->OptionalHeader.ImageBase = (PE_ULONG_PTR)preferred_base;
         builtin_nt(hdr_disk)->OptionalHeader.CheckSum = 0;
         pe_sum_at(disk_sum, 0, hdr_disk, sizeof hdr_disk);
-        builtin_nt(m->base)->OptionalHeader.CheckSum = pe_checksum_finalize(disk_sum, 0x1000);
+        builtin_nt(m->base)->OptionalHeader.CheckSum = pe_checksum_finalize(disk_sum, L.size);
     }
     mprotect(m->base, 0x1000, PROT_READ);
     char wp[MAX_PATH];
@@ -5298,8 +5311,8 @@ static void relay_print(const char *const *picked, const uint32_t *reps, int npi
     bool wrote_any = false;
     for (int i = npicked; i > 0; i--) {
         const char *nm = picked[i - 1];
-        uint64_t calls = 1 + (reps ? reps[i - 1] : 0);
-        while (i > 1 && picked[i - 2] == nm) { i--; calls += 1 + (reps ? reps[i - 1] : 0); }
+        uint64_t calls = 1ULL + (reps ? reps[i - 1] : 0);
+        while (i > 1 && picked[i - 2] == nm) { i--; calls += 1ULL + (reps ? reps[i - 1] : 0); }
         size_t nlen = strlen(nm) + 24;   /* (and " (x<calls>)") */
         if (len > 2 && len + 1 + nlen >= sizeof line) {
             relay_write_line(fd, caller_tid, line, len);
@@ -5489,7 +5502,7 @@ void tt_log_stack_callers(const char *what)
     if (!tt_thread_has_teb()) return;
     uintptr_t lo = TEB_FIELD(uintptr_t, TEB_StackLimit), hi = TEB_FIELD(uintptr_t, TEB_StackBase);
     uintptr_t sp = (uintptr_t)__builtin_frame_address(0) & ~(uintptr_t)(sizeof(void *) - 1);
-    if (sp < lo || sp >= hi) return;   /* not on the TEB's stack (a signal or system call stack) */
+    if (!lo || sp < lo || sp >= hi) return;   /* not on the TEB's stack (a signal or system call stack) */
     exec_ranges x;
     std::string line = what;
     stack_callers((const void *const *)sp, (hi - sp) / sizeof(void *), x, line);

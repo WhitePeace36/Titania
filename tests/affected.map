@@ -3277,3 +3277,8 @@ src/devenum.cpp           ^(setupapi|display|wave_1075_aion2_services_wmi|wave_1
 src/wmi.cpp               ^(wmi|apiset_parity_447|wave_1075_aion2_services_wmi|wave_1103_aion2_hw_setupdi_smbios)\b
 src/display.cpp           ^(display|wave_1103_aion2_hw_setupdi_smbios)\b
 src/version.cpp           ^(fingerprint|builtinprog|wave_1103_aion2_hw_setupdi_smbios)\b
+# wave_1112: RT_VERSION in the .rsrc of every builtin DLL but an API set (AION 2 NCGuard: LoadLibraryEx 0x22 + VS_VERSION_INFO);
+# loader.cpp/seh.cpp are FULL: these name the tests for a `tests/affected.py --files` run of them
+tests/wave_1112_aion2_builtin_rsrc.c ^wave_1112_aion2_builtin_rsrc\b
+src/loader.cpp            ^(wave_1112_aion2_builtin_rsrc|wave_1100_arc_aoe3_callsite_diag|manual_map_builtin_525|addrspace|rtl|formatmsg|shell_ui_611|export_parity|eat_sparse_\w+)\b
+src/seh.cpp               ^wave_1100_arc_aoe3_callsite_diag\b

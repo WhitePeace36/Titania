@@ -2869,6 +2869,9 @@ static void log_icb_fault(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, const
     const uintptr_t kb = (uintptr_t)__atomic_load_n(&tt_kb_nt_call_pc, __ATOMIC_ACQUIRE);
     for (int depth = 0; depth < 8; depth++) {
         DISPATCHER_CONTEXT dc = {};
+        DWORD64 fb; bool fk;
+        /* a return address at its function's EndAddress (a call to a noreturn function last): the call's .pdata entry */
+        if (!lookup_entry(c.Rip, &fb, &fk, false) && lookup_entry(c.Rip - 1, &fb, &fk, false)) c.Rip--;
         if (!unwind_step(UNW_FLAG_NHANDLER, &c, &next, &dc, false) || !next.Rip || next.Rsp <= c.Rsp) break;
         c = next;
         if (!depth) {
