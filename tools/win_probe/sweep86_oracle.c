@@ -1486,6 +1486,7 @@ static int (WINAPI *p_WSAGetLastError)(void);
 
 static struct {
     SOCKET u4a, u4b, u6, uo, tl, tc, ts;
+    u_long tcp_pending; /* bytes sent on tc not yet received on ts */
     USHORT closed_port; /* network order */
     HANDLE ev;
     char big[70000], rb[70000];
@@ -1547,12 +1548,12 @@ static char from_class(const BYTE *sa)
     return p == port_of(S4.u4a) ? 'a' : p == port_of(S4.u4b) ? 'b' : p == port_of(S4.uo) ? 'o' : p == port_of(S4.u6) ? '6' : '?';
 }
 
-/* Drain a UDP socket (first datagram may take up to ms to arrive); count + size hash. */
+/* Drain a UDP socket (first datagram may take up to ms to arrive, later ones 15 ms); count + size hash. */
 static void udp_drain(SOCKET s, long ms, char *o, size_t on)
 {
     int n = 0;
     uint32_t h = 2166136261u;
-    while (n < 16 && sel_read(s, n ? 0 : ms) > 0) {
+    while (n < 16 && sel_read(s, n ? 15 : ms) > 0) {
         BYTE from[128];
         int fl = sizeof(from);
         int rc = p_recvfrom(s, S4.rb, sizeof(S4.rb), 0, (struct sockaddr *)from, &fl);
@@ -1561,6 +1562,14 @@ static void udp_drain(SOCKET s, long ms, char *o, size_t on)
         n++;
     }
     snprintf(o, on, "drain%d,%08lX", n, H(h));
+}
+
+/* Loopback delivery is asynchronous: poll FIONREAD (up to ~200 ms) until want bytes are queued. */
+static void fionread_wait(SOCKET s, u_long want)
+{
+    u_long av = 0;
+    DWORD t0 = GetTickCount();
+    while (p_ioctlsocket(s, (long)SW_FIONREAD, &av) == 0 && av < want && GetTickCount() - t0 < 200) Sleep(1);
 }
 
 static void ws_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d, char *v, size_t vn)
@@ -1632,6 +1641,7 @@ static void ws_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
         ov.hEvent = S4.ev;
         ResetEvent(S4.ev);
         int ovl = (c & 3) != 0;
+        udp_drain(S4.u4b, 20, x1, sizeof(x1)); /* stale datagrams from earlier steps would skew the drain below */
         int rc = p_WSASendTo(S4.uo, &wb, 1, &sent, 0, (struct sockaddr *)&sa, sizeof(sa), ovl ? &ov : NULL, NULL), e = wsa_e(rc);
         char res[48] = "-";
         if (ovl && (rc == 0 || e == WSA_IO_PENDING)) {
@@ -1640,6 +1650,7 @@ static void ws_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
             snprintf(res, sizeof(res), "%d/%d,n%lu", g, g ? 0 : p_WSAGetLastError(), H(g ? sent : 0));
         }
         udp_drain(S4.u4b, 150, x1, sizeof(x1));
+        if (ovl && e == WSA_IO_PENDING) rc = e = 0; /* inline vs pending AFD completion is timing, not behaviour */
         snprintf(v, vn, "wsasendto:%lu,ov%d:%d/%d:%s:%s", H(wb.len), ovl, rc, e, res, x1);
     } else if (op == 5 || op == 6) {
         static const int kOpt[12][2] = { { SOL_SOCKET, SO_TYPE }, { SOL_SOCKET, SO_ERROR }, { SOL_SOCKET, SO_MAX_MSG_SIZE },
@@ -1698,6 +1709,7 @@ static void ws_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
         int n = kN[b % 4], cnt = 1 + (int)(c % 3);
         sin4(&sa, SW_LOOP4, port_of(t));
         for (int i = 0; i < cnt; i++) p_sendto(t, S4.big, n, 0, (struct sockaddr *)&sa, sizeof(sa));
+        fionread_wait(t, (u_long)(cnt * n));
         int sel = sel_read(t, 500);
         u_long avail = 0xDEAD;
         int rc = p_ioctlsocket(t, (long)SW_FIONREAD, &avail), e = wsa_e(rc);
@@ -1710,6 +1722,7 @@ static void ws_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
         sk_close(&S4.ts);
         sk_close(&S4.tc);
         sk_close(&S4.tl);
+        S4.tcp_pending = 0;
         S4.tl = p_socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         S4.tc = p_socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if (S4.tl == INVALID_SOCKET || S4.tc == INVALID_SOCKET) { snprintf(v, vn, "tcp:nosock"); return; }
@@ -1730,16 +1743,19 @@ static void ws_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
             static const int kN[3] = { 0, 1, 1000 };
             rc = p_send(S4.tc, S4.big, kN[c % 3], 0);
             e = wsa_e(rc);
+            if (rc > 0) S4.tcp_pending += (u_long)rc;
             snprintf(v, vn, "tcpop:send%d:%d/%d", kN[c % 3], rc, e);
         } else if (k == 1 || k == 3) {
             if (k == 3) { rc = p_shutdown(S4.tc, SD_SEND); e = wsa_e(rc); }
+            fionread_wait(S4.ts, S4.tcp_pending);
             int sel = sel_read(S4.ts, 200);
             int rr = sel > 0 ? p_recv(S4.ts, S4.rb, 4096, 0) : -2, er = rr == SOCKET_ERROR ? p_WSAGetLastError() : 0;
+            if (rr > 0) S4.tcp_pending -= (u_long)rr < S4.tcp_pending ? (u_long)rr : S4.tcp_pending;
             snprintf(v, vn, "tcpop:%s%d/%d:sel%d:recv%d/%d:%08lX", k == 3 ? "shut" : "recv", rc, e, sel, rr, er,
                      H(rr > 0 ? afnv(S4.rb, (size_t)rr) : 0));
         } else if (k == 2) {
             u_long av = 0xDEAD;
-            sel_read(S4.ts, 100);
+            fionread_wait(S4.ts, S4.tcp_pending);
             rc = p_ioctlsocket(S4.ts, (long)SW_FIONREAD, &av);
             e = wsa_e(rc);
             snprintf(v, vn, "tcpop:fionread:%d/%d:%lu", rc, e, H(av));
@@ -1781,7 +1797,7 @@ static void ws_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
     } else if (op == 13) {
         /* ICMP port unreachable on loopback: reported as WSAECONNRESET unless SIO_UDP_CONNRESET is off */
         struct sockaddr_in sa;
-        udp_drain(S4.u4b, 0, x1, sizeof(x1));
+        udp_drain(S4.u4b, 20, x1, sizeof(x1));
         sin4(&sa, SW_LOOP4, S4.closed_port);
         int rs = p_sendto(S4.u4b, S4.big, 4, 0, (struct sockaddr *)&sa, sizeof(sa)), es = wsa_e(rs);
         int sel = sel_read(S4.u4b, 300);

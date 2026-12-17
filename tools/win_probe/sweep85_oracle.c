@@ -29,7 +29,7 @@
  *                                    service provider), #261/#262 SHCreate/DeleteTimerQueue, PathIsTemporaryW,
  *                                    shell32 SheRemoveQuotesW/SheShortenPathW, comctl32 #382 SmoothScrollWindow (pack
  *                                    scroll callback) and #414 MirrorIcon, oleaut32 SysAddRefString/SysReleaseString,
- *                                    urlmon #108 IsProtectedModeURL / #111 IsInternetESCEnabledLocal, uxtheme
+ *                                    urlmon #111 IsProtectedModeURL / #108 IsInternetESCEnabledLocal, uxtheme
  *                                    #1 QueryThemeServices / #29 CheckThemeSignature
  *
  * Static imports: ONLY kernel32.dll + CRT (all other DLLs via LoadLibraryA/GetProcAddress). Every step reseeds from
@@ -916,7 +916,7 @@ typedef struct { DWORD dwSize; HANDLE hProcess; WCHAR wzConsentKey[64]; WCHAR wz
                  WCHAR wzApplicationName[128]; WCHAR wzApplicationPath[MAX_PATH]; WCHAR wzDescription[512];
                  HWND hwndParent; } SW_WERINFO;
 typedef struct { WCHAR Name[129]; WCHAR Value[260]; } SW_WERPARAM;
-typedef struct { WCHAR EventName[64]; SW_WERPARAM Parameters[10]; } SW_WERSIG;
+typedef struct { WCHAR EventName[65]; SW_WERPARAM Parameters[10]; } SW_WERSIG;
 /* WER_REPORT_METADATA_V3; V1 and V2 are prefixes of it. */
 typedef struct {
     SW_WERSIG Signature;
@@ -1047,6 +1047,7 @@ static void wer_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d
         WCHAR self[MAX_PATH + 1];
         int pk = (int)(a % 4), ft = (int)(b % 11);
         DWORD fl = (DWORD)(c % 4);
+        if (pk == 3) fl &= ~1u; /* never WER_FILE_DELETE_WHEN_DONE on the running oracle exe */
         DWORD gn = GetModuleFileNameW(NULL, self, MAX_PATH);
         self[gn < MAX_PATH ? gn : MAX_PATH] = 0;
         PCWSTR path = pk == 0 ? NULL : pk == 1 ? L"" : pk == 2 ? L"C:\\sw85_no_such_dir\\wer.txt" : self;
@@ -2091,8 +2092,8 @@ static void fuzz_sh_ord_ui(void)
     LOADORD(mc, p_SmoothScrollWindow, 382);
     LOADORD(mc, p_MirrorIcon, 414);
     LOAD(mo, SysAddRefString); LOAD(mo, SysReleaseString); LOAD(mo, SysAllocString); LOAD(mo, SysFreeString); LOAD(mo, SysStringLen);
-    LOADORD(mu, p_IsProtectedModeURL, 108);
-    LOADORD(mu, p_IsInternetESCEnabledLocal, 111);
+    LOADORD(mu, p_IsProtectedModeURL, 111);
+    LOADORD(mu, p_IsInternetESCEnabledLocal, 108);
     LOADORD(mx, p_QueryThemeServices, 1);
     LOADORD(mx, p_CheckThemeSignature, 29);
     LOAD(mus, CreateWindowExW); LOAD(mus, DestroyWindow); LOAD(mus, CreateIconIndirect); LOAD(mus, GetIconInfo); LOAD(mus, DestroyIcon);
