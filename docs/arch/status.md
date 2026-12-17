@@ -104,7 +104,7 @@
   sets), LockRegion (returns STG_E_INVALIDFUNCTION as for docfiles), OLE links (OleCreateLink*).
   Two deny-none writers committing at the same moment are not locked against each other (Windows
   uses range locks); the header check catches only commits that finished first.
-- **Windows Services (`services.cpp`)**: standard Windows services (`Winmgmt`, `RpcSs`, `EventLog`, `Audiosrv`, `Schedule`, etc.) plus real installed user-mode services (`CreateService`, MSI `InstallServices`/`StartServices`/`StopServices`/`DeleteServices`, `sc.exe`). Config persists in `<prefix>/services/<name>.conf` and `HKLM\SYSTEM\CurrentControlSet\Services`; `StartService` spawns the service's Windows `.exe` with `TITANIA_SERVICE=<name>`, `StartServiceCtrlDispatcher` runs `ServiceMain`, `ControlService` dispatches to `HandlerEx` over a private Unix socket, and `SetServiceStatus`/`QueryServiceStatusEx` share live state across processes. Caveat: `SERVICE_AUTO_START` user services do not auto-boot on prefix startup (they start when `StartService` / MSI `StartServices` / `sc start` is called), and `.sys` kernel/filesystem drivers cannot be loaded in user space.
+- **Windows Services (`services.cpp`)**: standard Windows services (`Winmgmt`, `RpcSs`, `EventLog`, `Audiosrv`, `Schedule`, etc.) plus real installed user-mode services (`CreateService`, MSI `InstallServices`/`StartServices`/`StopServices`/`DeleteServices`, `sc.exe`). Config persists in `<prefix>/services/<name>.conf` and `HKLM\SYSTEM\CurrentControlSet\Services`; `StartService` spawns the service's Windows `.exe` with `TITANIA_SERVICE=<name>`, `StartServiceCtrlDispatcher` runs `ServiceMain`, `ControlService` dispatches to `HandlerEx` over a private Unix socket, and `SetServiceStatus`/`QueryServiceStatusEx` share live state across processes. `SERVICE_AUTO_START` Win32 services start at a prefix session's boot (the session's shared `svchost.exe`, once per session, in the background): dependencies (`DependOnService`) first, `DelayedAutoStart` ones 120 s later; a cycle (refused by `CreateService`/`ChangeServiceConfig` with `ERROR_CIRCULAR_DEPENDENCY`), a failed dependency, drivers and `svchost.exe` images are not started; `TITANIA_NO_AUTOSTART_SERVICES=1` turns it off. Caveat: `.sys` kernel/filesystem drivers cannot be loaded in user space.
 - **DirectStorage**: Microsoft's own `dstorage.dll`/`dstoragecore.dll` (1.2.3 and 1.4.0, shipped
   beside the game) on Titania's file I/O and VKD3D-Proton, which decompresses GDeflate on the GPU
   (metacommand); the CPU fallback works too. Even on Windows 11 24H2 (`10.0.26100`), IoRing is not
@@ -140,15 +140,14 @@
   other processes").
 
 **Not yet implemented** (priority order for running real games and desktop apps):
-1. Auto-starting installed `SERVICE_AUTO_START` user services at prefix session boot (services currently start when explicitly launched via `StartService` / MSI `StartServices` / `sc start`).
-2. comctl32 list view groups and DirectWrite/D2D1 features (sprite batches, SVG, ink, image sources) WPF / paint.net may need.
-3. PipeWire route volume for hardware sinks (volume is the node's `Props` today).
-4. 32-bit: ray tracing and descriptor-heap extensions (union selectors in the Vulkan conversion).
-5. GL in child windows at their offset, `WGL_ARB_pbuffer`.
-6. Cross-process windows, the rest: custom cursor images and IME over an embedded child, GDI on
+1. comctl32 list view groups and DirectWrite/D2D1 features (sprite batches, SVG, ink, image sources) WPF / paint.net may need.
+2. PipeWire route volume for hardware sinks (volume is the node's `Props` today).
+3. 32-bit: ray tracing and descriptor-heap extensions (union selectors in the Vulkan conversion).
+4. GL in child windows at their offset, `WGL_ARB_pbuffer`.
+5. Cross-process windows, the rest: custom cursor images and IME over an embedded child, GDI on
    another process's window; DirectComposition effects, animations and cross-process surfaces
    (`CreateSurfaceFromHandle`, WebView2's visual hosting); see [COMPAT.md](../COMPAT.md).
-7. Host-frame DWARF unwinding ([process.md](process.md)), ntsync backend ([sync.md](sync.md)), libdecor fallback for
+6. Host-frame DWARF unwinding ([process.md](process.md)), ntsync backend ([sync.md](sync.md)), libdecor fallback for
    decorations on GNOME, Windows 11 IoRing APIs.
-8. Display validation beyond the test VM's GCN1 GPU: VRR/FreeSync (amdgpu has none for GCN1),
+7. Display validation beyond the test VM's GCN1 GPU: VRR/FreeSync (amdgpu has none for GCN1),
    refresh rates above DisplayPort 1.2's 144 Hz at 1440p, HDR.

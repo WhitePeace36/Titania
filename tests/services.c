@@ -877,6 +877,102 @@ static void test_coremessaging_service(SC_HANDLE scm)
     CloseServiceHandle(svc);
 }
 
+/* ---- SERVICE_AUTO_START at a session's boot (run_tests.sh, a fresh prefix): "autoinstall" installs them, then (its
+ * session over) "autocheck" finds the right ones running without any StartService. A before B (B depends on A); C and D
+ * depend on each other (a cycle: neither starts, nothing hangs; the API refuses one with ERROR_CIRCULAR_DEPENDENCY, so
+ * run_tests.sh edits C's stored configuration, as one an older Titania accepted); Z, last in the pass, shows it went past them;
+ * not started: a delayed one (120 s later), a demand-start one, an svchost.exe image (no ServiceDll host), a missing
+ * image (tried, fails). */
+#define AUTO_A L"TitaniaAutoA"
+#define AUTO_B L"TitaniaAutoB"
+static const WCHAR *const auto_never[] = { L"TitaniaAutoC", L"TitaniaAutoD", L"TitaniaAutoM", L"TitaniaAutoN", L"TitaniaAutoS", L"TitaniaAutoX" };
+static const WCHAR *const auto_run[] = { AUTO_A, AUTO_B, L"TitaniaAutoZ" };
+static void WINAPI auto_main(DWORD argc, WCHAR **argv)
+{
+    sh = RegisterServiceCtrlHandlerExW(argc ? argv[0] : L"", handler, NULL);
+    stop_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (argc && !_wcsicmp(argv[0], AUTO_B)) {   /* its dependency already runs */
+        SC_HANDLE m = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT), a = m ? OpenServiceW(m, AUTO_A, SERVICE_QUERY_STATUS) : NULL;
+        SERVICE_STATUS st = { 0 };
+        BOOL ok = a && QueryServiceStatus(a, &st) && st.dwCurrentState == SERVICE_RUNNING;
+        if (a) CloseServiceHandle(a);
+        if (m) CloseServiceHandle(m);
+        if (!ok) { ss.dwWin32ExitCode = ERROR_SERVICE_SPECIFIC_ERROR; ss.dwServiceSpecificExitCode = 1; report(SERVICE_STOPPED); return; }
+    }
+    report(SERVICE_RUNNING);
+    WaitForSingleObject(stop_ev, INFINITE);
+    report(SERVICE_STOPPED);
+}
+static void auto_install(SC_HANDLE scm, const WCHAR *name, const WCHAR *image, DWORD start, const WCHAR *deps)
+{
+    WCHAR self[MAX_PATH], cmd[MAX_PATH + 32];
+    if (!image) { GetModuleFileNameW(NULL, self, MAX_PATH); swprintf(cmd, MAX_PATH + 32, L"\"%ls\" autosvc", self); image = cmd; }
+    SC_HANDLE h = CreateServiceW(scm, name, name, SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, start, SERVICE_ERROR_NORMAL, image, NULL, NULL, deps, NULL, NULL);
+    CHECK(h != NULL);
+    if (h && !wcscmp(name, L"TitaniaAutoX")) { SERVICE_DELAYED_AUTO_START_INFO d = { TRUE }; CHECK(ChangeServiceConfig2W(h, SERVICE_CONFIG_DELAYED_AUTO_START_INFO, &d)); }
+    if (h) CloseServiceHandle(h);
+}
+static int autostart_mode(int check)
+{
+    SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_ALL_ACCESS), h;
+    CHECK(scm != NULL);
+    if (!scm) return 1;
+    SERVICE_STATUS_PROCESS sp; DWORD need;
+    if (!check) {
+        WCHAR self[MAX_PATH], cmd[MAX_PATH + 32];
+        GetModuleFileNameW(NULL, self, MAX_PATH); swprintf(cmd, MAX_PATH + 32, L"\"%ls\" autosvc", self);
+        auto_install(scm, AUTO_B, NULL, SERVICE_AUTO_START, AUTO_A L"\0");   /* (installed before its dependency) */
+        SetLastError(0xdeadbeef);   /* A depending on B: a cycle */
+        CHECK(!CreateServiceW(scm, AUTO_A, NULL, SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL, cmd, NULL, NULL,
+                              AUTO_B L"\0", NULL, NULL) && GetLastError() == ERROR_CIRCULAR_DEPENDENCY);
+        auto_install(scm, AUTO_A, NULL, SERVICE_AUTO_START, NULL);
+        auto_install(scm, L"TitaniaAutoC", NULL, SERVICE_AUTO_START, NULL);
+        auto_install(scm, L"TitaniaAutoD", NULL, SERVICE_AUTO_START, L"TitaniaAutoC\0");
+        h = OpenServiceW(scm, L"TitaniaAutoC", SERVICE_CHANGE_CONFIG | SERVICE_QUERY_CONFIG);
+        BYTE buf[4096]; QUERY_SERVICE_CONFIGW *qc = (QUERY_SERVICE_CONFIGW *)buf;
+        SetLastError(0xdeadbeef);   /* C depending on D, which depends on C; refused, nothing changed */
+        CHECK(h && !ChangeServiceConfigW(h, SERVICE_NO_CHANGE, SERVICE_DISABLED, SERVICE_NO_CHANGE, NULL, NULL, NULL, L"+Group\0TitaniaAutoD\0", NULL, NULL, NULL) &&
+              GetLastError() == ERROR_CIRCULAR_DEPENDENCY);
+        CHECK(h && QueryServiceConfigW(h, qc, sizeof buf, &need) && qc->dwStartType == SERVICE_AUTO_START && !qc->lpDependencies[0]);
+        if (h) CloseServiceHandle(h);
+        auto_install(scm, L"TitaniaAutoM", L"C:\\no\\such\\service.exe", SERVICE_AUTO_START, NULL);
+        auto_install(scm, L"TitaniaAutoN", NULL, SERVICE_DEMAND_START, NULL);
+        auto_install(scm, L"TitaniaAutoS", L"C:\\Windows\\System32\\svchost.exe -k netsvcs -p", SERVICE_AUTO_START, NULL);
+        auto_install(scm, L"TitaniaAutoX", NULL, SERVICE_AUTO_START, NULL);
+        auto_install(scm, L"TitaniaAutoZ", NULL, SERVICE_AUTO_START, NULL);
+        /* installing starts nothing: the session's boot is over */
+        for (int i = 0; i < 3; i++) {
+            h = OpenServiceW(scm, auto_run[i], SERVICE_QUERY_STATUS);
+            CHECK(h && wait_state(h, SERVICE_STOPPED) == SERVICE_STOPPED);
+            if (h) CloseServiceHandle(h);
+        }
+        CloseServiceHandle(scm);
+        if (!fails) printf("SERVICES AUTOINSTALL OK\n");
+        return fails != 0;
+    }
+    for (int i = 0; i < 3; i++) {   /* no StartService: the svchost.exe this process's start brought up starts them */
+        h = OpenServiceW(scm, auto_run[i], SERVICE_QUERY_STATUS);
+        DWORD s = 0;
+        for (int t = 0; h && t < 3 && (s = wait_state(h, SERVICE_RUNNING)) != SERVICE_RUNNING; t++) {}   /* (up to 30 s) */
+        CHECK(s == SERVICE_RUNNING);
+        if (s != SERVICE_RUNNING) printf("  %ls: state %lu\n", auto_run[i], s);
+        CHECK(h && QueryServiceStatusEx(h, SC_STATUS_PROCESS_INFO, (BYTE *)&sp, sizeof sp, &need) && sp.dwProcessId);
+        if (h) CloseServiceHandle(h);
+    }
+    for (size_t i = 0; i < sizeof auto_never / sizeof *auto_never; i++) {
+        h = OpenServiceW(scm, auto_never[i], SERVICE_QUERY_STATUS);
+        SERVICE_STATUS st = { 0 };
+        CHECK(h && QueryServiceStatus(h, &st) && st.dwCurrentState == SERVICE_STOPPED);
+        if (st.dwCurrentState != SERVICE_STOPPED) printf("  %ls: state %lu\n", auto_never[i], st.dwCurrentState);
+        if (h) CloseServiceHandle(h);
+    }
+    for (int i = 0; i < 3; i++) remove_svc(scm, auto_run[i]);
+    for (size_t i = 0; i < sizeof auto_never / sizeof *auto_never; i++) remove_svc(scm, auto_never[i]);
+    CloseServiceHandle(scm);
+    if (!fails) printf("SERVICES AUTOSTART OK\n");
+    return fails != 0;
+}
+
 static HANDLE start_snap;   /* the processes before any service call (main) */
 static int svchost_listed(HANDLE snap, DWORD pid)
 {
@@ -945,6 +1041,12 @@ int main(int argc, char **argv)
         if (m) CloseServiceHandle(m);
         return !ok;
     }
+    if (argc > 1 && !strcmp(argv[1], "autosvc")) {
+        SERVICE_TABLE_ENTRYW table[] = { { (WCHAR *)L"", auto_main }, { NULL, NULL } };
+        return StartServiceCtrlDispatcherW(table) ? 0 : 1;
+    }
+    if (argc > 1 && !strcmp(argv[1], "autoinstall")) return autostart_mode(0);
+    if (argc > 1 && !strcmp(argv[1], "autocheck")) return autostart_mode(1);
     if (argc > 1 && !strcmp(argv[1], "cmsvc")) {
         SERVICE_TABLE_ENTRYW table[] = { { (WCHAR *)NAME_CM, cm_main }, { NULL, NULL } };
         return StartServiceCtrlDispatcherW(table) ? 0 : 1;

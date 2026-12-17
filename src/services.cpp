@@ -421,6 +421,17 @@ void write_atomic(const std::string &path, const std::string &data)
 }
 std::string escape(const std::string &s) { std::string r; for (char c : s) { if (c == '\n') r += "\\n"; else if (c == '\\') r += "\\\\"; else r += c; } return r; }
 std::string unescape(const std::string &s) { std::string r; for (size_t i = 0; i < s.size(); i++) { if (s[i] == '\\' && i + 1 < s.size()) { r += s[i + 1] == 'n' ? '\n' : s[i + 1]; i++; } else r += s[i]; } return r; }
+/* a config's dependencies (DependOnService, stored ';'-separated; "+name": a load order group) */
+std::vector<std::string> dep_list(const std::string &deps)
+{
+    std::vector<std::string> r;
+    for (size_t pos = 0, semi; pos < deps.size(); pos = semi + 1) {
+        semi = deps.find(';', pos);
+        if (semi == std::string::npos) semi = deps.size();
+        if (semi > pos) r.push_back(deps.substr(pos, semi - pos));
+    }
+    return r;
+}
 bool load_config(const std::string &name, config &c)
 {
     FILE *f = fopen(conf_path(name).c_str(), "re");
@@ -907,6 +918,25 @@ static WINAPI HANDLE tt_OpenServiceA(HANDLE scm, const char *name, DWORD access)
 }
 static std::string multi_sz(const WCHAR *p) { std::string r; while (p && *p) { r += w8(p) + ";"; p += tt_wcslen(p) + 1; } return r; }
 static std::string multi_sz_a(const char *p) { std::string r; while (p && *p) { r += a8(p) + ";"; p += strlen(p) + 1; } return r; }
+/* deps lead back to the service `name` (directly or through other services' dependencies) */
+static bool deps_reach(const std::string &deps, const std::string &name, std::set<std::string> &seen)
+{
+    for (const std::string &d : dep_list(deps)) {
+        if (d[0] == '+') continue;
+        if (!strcasecmp(d.c_str(), name.c_str())) return true;
+        config c;
+        if (seen.insert(lower(d)).second && load_config(d, c) && deps_reach(c.deps, name, seen)) return true;
+    }
+    return false;
+}
+/* ERROR_CIRCULAR_DEPENDENCY, as Windows' CreateService and ChangeServiceConfig (bug: accepted; a cycle no SCM can start) */
+static bool deps_circular(const std::string &deps, const std::string &name)
+{
+    std::set<std::string> seen;
+    if (!deps_reach(deps, name, seen)) return false;
+    tt_set_last_error(1059 /* ERROR_CIRCULAR_DEPENDENCY */);
+    return true;
+}
 static HANDLE create_service(HANDLE scm, config c, DWORD access)
 {
     if (!is_scm(scm)) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
@@ -941,6 +971,7 @@ static HANDLE create_service(HANDLE scm, config c, DWORD access)
             return NULL;
         }
     }
+    if (deps_circular(c.deps, c.name)) return NULL;
     if (c.display.empty()) c.display = c.name;
     save_config(c);
     status init_st; init_st.type = c.type;
@@ -1176,6 +1207,7 @@ static BOOL change_config(HANDLE h, DWORD type, DWORD start, DWORD error, const 
         std::string cb = canon_driver_path(c.binary);
         if (!cb.empty()) new_binary = cb;
     }
+    if (deps && deps_circular(*deps, c.name)) return FALSE;
     c.type = new_type;
     c.start = new_start;
     c.error = new_error;
@@ -1259,7 +1291,7 @@ static bool keep_env(const char *e)
                                         "TITANIA_DLL_PATH=", "TITANIA_WINE_DLLS=", "TITANIA_DLLOVERRIDES=", "TITANIA_BUNDLED=", "TITANIA_PROTON=",
                                         "TITANIA_VCREDIST=", "TITANIA_UAC=", "TITANIA_DEBUG=", "TITANIA_LOG=", "TITANIA_STRICT=",
                                         "TITANIA_USERNAME=", "TITANIA_LOCALE=", "TITANIA_UI_LANGUAGE=", "TITANIA_ACP=",
-                                        "TITANIA_IMAGE_CACHE", "TITANIA_SCHED_STDERR=", "TITANIA_TEST_HOOKS=" };
+                                        "TITANIA_IMAGE_CACHE", "TITANIA_SCHED_STDERR=", "TITANIA_TEST_HOOKS=", "TITANIA_NO_AUTOSTART_SERVICES=" };
     for (const char *k : keep) if (!strncmp(e, k, strlen(k))) return true;
     return false;
 }
@@ -1605,6 +1637,60 @@ static std::vector<std::string> installed(void)
     closedir(d);
     std::sort(r.begin(), r.end(), [](const std::string &a, const std::string &b) { return strcasecmp(a.c_str(), b.c_str()) < 0; });
     return r;
+}
+
+/* ---- SERVICE_AUTO_START: the boot of a prefix session ----
+ * Windows' SCM starts the auto-start services at boot, each after its dependencies (DependOnService) have reported
+ * SERVICE_RUNNING; delayed ones (DelayedAutoStart) about 120 s later. Here a session's boot is the shared svchost.exe's
+ * start (tt_svchost_main): one per prefix session (svchost.lock), a session-0 process no program waits for and that no
+ * service process starts a session through. Only installed Win32 services (CreateService: a .conf) are candidates, not
+ * the standard ones (no process of their own) or drivers; an image that is svchost.exe is not run either (Titania's
+ * svchost hosts no ServiceDll). A service in a dependency cycle (Windows: ERROR_CIRCULAR_DEPENDENCY) or whose dependency
+ * failed or is not installed (ERROR_SERVICE_DEPENDENCY_FAIL / _DELETED) is not started. Started as StartService starts
+ * a service (its process, token and lifetime: running until stopped). TITANIA_NO_AUTOSTART_SERVICES=1 turns it off. */
+enum { AS_NEW, AS_VISITING, AS_RUNNING, AS_FAILED };
+static bool autostart(const std::string &name, std::map<std::string, int> &mark, HANDLE scm)
+{
+    int &m = mark[lower(name)];   /* (map references stay valid across inserts) */
+    if (m != AS_NEW) return m == AS_RUNNING;   /* AS_VISITING: a cycle */
+    m = AS_VISITING;
+    config c;
+    bool ok = load_config(name, c) && c.start != 4 && (c.type & 0x30) && !is_driver_type(c.type);
+    for (const std::string &dep : ok ? dep_list(c.deps) : std::vector<std::string>()) {
+        /* shortcut: a group (+name) or a standard service counts as running (they have no process here), start them
+         * if a program ever needs one to be really up */
+        if (dep[0] != '+' && find_builtin(dep) < 0 && !(ok = autostart(dep, mark, scm))) break;
+    }
+    if (ok && read_status(c.name).state == SVC_STOPPED) {
+        if (lower(c.binary).find("svchost.exe") != std::string::npos) ok = false;
+        else {
+            HANDLE h = open_service(scm, c.name, 0x14 /* SERVICE_START | SERVICE_QUERY_STATUS */);
+            ok = h && start_service(h, {});
+            if (h) tt_CloseServiceHandle(h);
+            /* dependents start once it runs (start_service returns when its dispatcher has connected) */
+            status s = read_status(c.name);
+            for (int i = 0; ok && s.state == SVC_START_PENDING && i < 300; i++) { usleep(100000); s = read_status(c.name); }
+            ok = ok && s.state == SVC_RUNNING;
+        }
+        TT_TRACE("auto-start %s: %s\n", c.name.c_str(), ok ? "running" : "not started");
+    }
+    m = ok ? AS_RUNNING : AS_FAILED;
+    return ok;
+}
+/* the auto-start services (delayed: the DelayedAutoStart ones); called by the session's shared svchost.exe */
+void tt_services_autostart(bool delayed)
+{
+    const char *off = getenv("TITANIA_NO_AUTOSTART_SERVICES");
+    if (!tt_prefix || (off && *off && strcmp(off, "0"))) return;
+    std::map<std::string, int> mark;
+    tt_scm_system = true;   /* the SCM itself starts them, whatever the services' descriptors grant (this thread only) */
+    HANDLE scm = open_scm(1 /* SC_MANAGER_CONNECT */);
+    for (const std::string &n : scm ? installed() : std::vector<std::string>()) {
+        config c;
+        if (load_config(n, c) && c.start == 2 && (c.delayed != 0) == delayed) autostart(n, mark, scm);
+    }
+    if (scm) tt_CloseServiceHandle(scm);
+    tt_scm_system = false;
 }
 template <class C> static BOOL name_lookup(HANDLE scm, const C *raw_in, C *out, DWORD *len, bool display)
 {
@@ -2122,14 +2208,7 @@ template <class C> static BOOL enum_dependent_services(HANDLE h, DWORD state, BY
         config c;
         if (!load_config(n, c) || c.deps.empty()) continue;
         bool depends = false;
-        size_t pos = 0;
-        while (pos < c.deps.size()) {
-            size_t semi = c.deps.find(';', pos);
-            std::string dep = c.deps.substr(pos, semi == std::string::npos ? std::string::npos : semi - pos);
-            if (!dep.empty() && lower(dep) == target_l) { depends = true; break; }
-            if (semi == std::string::npos) break;
-            pos = semi + 1;
-        }
+        for (const std::string &dep : dep_list(c.deps)) if (lower(dep) == target_l) { depends = true; break; }
         if (!depends) continue;
         view v;
         if (!view_of(svc_handle{ n, -1 }, v)) continue;

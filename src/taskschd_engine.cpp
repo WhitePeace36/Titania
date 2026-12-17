@@ -35,6 +35,7 @@ bool tt_service_demand_start(const char *name, const std::vector<std::string> &a
 bool tt_hb_peer_ok(int sock);                 /* hbroker.cpp */
 const char *tt_rt_dir(void);
 void tt_token_elevate_process(void);          /* security.cpp */
+void tt_services_autostart(bool delayed);     /* services.cpp */
 
 using namespace ts;
 
@@ -704,7 +705,15 @@ int tt_svchost_main(void)
         int nul = open("/dev/null", O_RDWR | O_CLOEXEC);
         if (nul >= 0 && !getenv("TITANIA_SCHED_STDERR")) { dup2(nul, 0); dup2(nul, 1); dup2(nul, 2); }
         if (nul > 2) close(nul);
-        for (int idle = 0; idle < 3; ) { sleep(1); idle = session_alive() ? 0 : idle + 1; }
+        /* the session's boot: its auto-start services (services.cpp); not for a host a service's query started while no
+         * program runs (it would end at once, and the next query would start them again) */
+        bool boot = session_alive();
+        if (boot) tt_services_autostart(false);
+        for (int idle = 0, up = 0; idle < 3; up++) {
+            sleep(1);
+            idle = session_alive() ? 0 : idle + 1;
+            if (boot && up == 120 && !idle) tt_services_autostart(true);   /* DelayedAutoStart: Windows' 120 s */
+        }
         return 0;
     }
     /* only as started by tt_service_demand_start: the service name, -s Schedule and its start lock */
