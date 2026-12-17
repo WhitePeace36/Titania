@@ -245,7 +245,7 @@ static WINAPI BOOL tt_CryptBinaryToStringW(const BYTE *d, DWORD n, DWORD flags, 
     /* CRYPT_STRING_BINARY copies raw bytes (no UTF-16 widening, no NUL terminator); *cch is byte count. */
     if (type == 2 /* CRYPT_STRING_BINARY */) {
         if (!out) { *cch = n; return TRUE; }
-        if (*cch < n) { *cch = n; tt_set_last_error(ERROR_MORE_DATA); return FALSE; }
+        if (*cch < n) { tt_set_last_error(ERROR_MORE_DATA); return FALSE; }   /* *cch unchanged (Win11 26100) */
         if (n) memcpy(out, d, n);
         *cch = n;
         return TRUE;
@@ -258,7 +258,8 @@ static WINAPI BOOL tt_CryptBinaryToStringW(const BYTE *d, DWORD n, DWORD flags, 
         return FALSE;
     }
     if (*cch < need) {
-        if (type != 4 && type != 0xa && type != 0xc && *cch + 1 == need) *cch = need;   /* as the A form */
+        /* Win11 26100: only the base64 forms report the size one short; the hex forms leave *cch */
+        if (type != 4 && type != 5 && type != 0xa && type != 0xb && type != 0xc && *cch + 1 == need) *cch = need;
         tt_set_last_error(ERROR_MORE_DATA);
         return FALSE;
     }
@@ -374,7 +375,7 @@ static BOOL string_to_binary(const std::string &s, bool wide, DWORD flags, BYTE 
             if (decode_hex_direct(s.data(), s.size(), wide, 4, nullptr, &probe_cb, nullptr, nullptr))
                 return decode_hex_direct(s.data(), s.size(), wide, 4, out, cb, skip, used);
             if (parse_hex_dump(5, v)) { tt_set_last_error(ERROR_INVALID_DATA); ok = true; resolved = 5; }
-            else return FALSE;
+            else { if (!out) *cb = 0; return FALSE; }
         }
         break;
     }
@@ -388,14 +389,18 @@ static BOOL string_to_binary(const std::string &s, bool wide, DWORD flags, BYTE 
         tt_set_last_error(ERROR_INVALID_DATA);
         return FALSE;
     }
-    if (!ok) { tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }
+    if (!ok) { if (!out) *cb = 0; tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }   /* size query zeroes *pcb (Win11 26100) */
     if (!out) {
         *cb = (DWORD)v.size();
         if (skip) *skip = skip_pos;
         if (used) *used = resolved;
         return TRUE;
     }
-    if (*cb < v.size()) { tt_set_last_error(ERROR_MORE_DATA); return FALSE; }
+    if (*cb < v.size()) {
+        /* CRYPT_STRING_ANY falls on to the raw-bytes form, which the W form refuses (Win11 26100) */
+        tt_set_last_error(type == 7 && wide ? 1784 /* ERROR_INVALID_USER_BUFFER */ : ERROR_MORE_DATA);
+        return FALSE;
+    }
     if (!v.empty()) memcpy(out, v.data(), v.size());
     *cb = (DWORD)v.size();
     if (skip) *skip = skip_pos;

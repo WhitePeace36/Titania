@@ -774,7 +774,9 @@ struct RT {
     void pop_clip()
     {
         if (list) { record([&] { return list->pop(ListOp::PUSH_CLIP); }); return; }
-        if (clips.empty() || clips.back().layer) { set_error(D2DERR_POP_CALL_DID_NOT_MATCH_PUSH); return; }
+        /* nothing pushed: unbalanced; a layer on top: the wrong pop (Win11 26100) */
+        if (clips.empty()) { set_error(D2DERR_PUSH_POP_UNBALANCED); return; }
+        if (clips.back().layer) { set_error(D2DERR_POP_CALL_DID_NOT_MATCH_PUSH); return; }
         clips.pop_back();
     }
     void push_layer(const D2D1_LAYER_PARAMETERS *lp, ID2D1Layer *layer, UINT blend_ = 0);
@@ -786,6 +788,11 @@ struct RT {
     HRESULT end_draw(D2D1_TAG *t1, D2D1_TAG *t2);
     HRESULT flush(D2D1_TAG *t1, D2D1_TAG *t2)
     {
+        if (!drawing) {   /* outside BeginDraw/EndDraw (Win11 26100); the error state is untouched */
+            if (t1) *t1 = 0;
+            if (t2) *t2 = 0;
+            return D2DERR_WRONG_STATE;
+        }
         leave();
         d3d::flush(dev->ctx);
         HRESULT hr = error;
@@ -892,7 +899,8 @@ void RT::unwind_layer(ClipEntry &e, bool composite)
 void RT::pop_layer()
 {
     if (list) { record([&] { return list->pop(ListOp::PUSH_LAYER); }); return; }
-    if (clips.empty() || !clips.back().layer) { set_error(D2DERR_POP_CALL_DID_NOT_MATCH_PUSH); return; }
+    if (clips.empty()) { set_error(D2DERR_PUSH_POP_UNBALANCED); return; }   /* as pop_clip */
+    if (!clips.back().layer) { set_error(D2DERR_POP_CALL_DID_NOT_MATCH_PUSH); return; }
     ClipEntry e = std::move(clips.back());
     clips.pop_back();
     unwind_layer(e, drawing);

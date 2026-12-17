@@ -281,6 +281,8 @@ public:
     }
     HRESULT WINAPI DisconnectOutput(DWORD out) override
     {
+        DWORD n; GetOutputCount(&n);
+        if (out >= n) return E_INVALIDARG;   /* past the outputs (Win11 26100); an unconnected one: not found */
         if (out >= outputs_.size() || !outputs_[out].node) return MF_E_NOT_FOUND;
         disconnect_output(out);
         return S_OK;

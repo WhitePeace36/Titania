@@ -251,7 +251,11 @@ HRESULT tt_mf_create_presentation_descriptor(DWORD n, IMFStreamDescriptor_ **sds
 static WINAPI HRESULT tt_MFCreateStreamDescriptor(DWORD id, DWORD n, IMFMediaType_ **types, IMFStreamDescriptor_ **out)
 { return tt_mf_create_stream_descriptor(id, n, types, out); }
 static WINAPI HRESULT tt_MFCreatePresentationDescriptor(DWORD n, IMFStreamDescriptor_ **sds, IMFPresentationDescriptor_ **out)
-{ return tt_mf_create_presentation_descriptor(n, sds, out); }
+{
+    /* an application may create one without streams (Win11 26100); the runtime's own sources still need one */
+    if (!n && out) { *out = new (std::nothrow) PresentationDescriptor(0, nullptr); return *out ? S_OK : E_OUTOFMEMORY; }
+    return tt_mf_create_presentation_descriptor(n, sds, out);
+}
 
 /* ================================================================== file byte streams */
 

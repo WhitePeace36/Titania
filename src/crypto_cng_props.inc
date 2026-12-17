@@ -360,7 +360,8 @@ NTSTATUS_ set_key_property(cng_key *k, const WCHAR *prop, const BYTE *in, ULONG 
     }
     if (is(prop, "ChainingMode")) {
         int m = in ? mode_from(prop_str(in, cb)) : -1;
-        if (m < 0 || !(k->d->modes & MB(m))) return ST_NOT_SUPPORTED;
+        if (m < 0) return ST_INVALID_PARAMETER;   /* no mode name at all (Win11 26100); a known one the cipher lacks: not supported */
+        if (!(k->d->modes & MB(m))) return ST_NOT_SUPPORTED;
         if (k->mode != m) chains_clear(k);   /* a new mode ends the chained messages */
         k->mode = m;
         return ST_OK;
@@ -424,7 +425,8 @@ NTSTATUS_ set_alg_property(cng_alg *a, const WCHAR *prop, const BYTE *in, ULONG 
     if (is(prop, "ChainingMode")) {
         if (d->cls != CLS_CIPHER) return ST_NOT_SUPPORTED;
         int m = in ? mode_from(prop_str(in, cb)) : -1;
-        if (m < 0 || !(d->modes & MB(m))) return ST_NOT_SUPPORTED;
+        if (m < 0) return ST_INVALID_PARAMETER;   /* as on a key */
+        if (!(d->modes & MB(m))) return ST_NOT_SUPPORTED;
         a->mode.store(m);
         return ST_OK;
     }

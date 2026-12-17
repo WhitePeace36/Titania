@@ -897,8 +897,9 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
                 if (wrap && !c.ws && j > start && w + c.width > line_max() + eps) {
                     if (fd.wrap == 4 /* CHARACTER */) end = j;
                     else if (last_break >= (int)start) end = (UINT32)last_break + 1;
-                    /* WHOLE_WORD, or (Win11) not even one cluster fits: the word stays whole */
-                    else if (fd.wrap == 3 || cl[start].width > line_max() + eps) {
+                    /* WHOLE_WORD, or (Win11) trimming is on and not even one cluster fits: the word stays whole;
+                       untrimmed, a box narrower than one cluster gets one cluster per line */
+                    else if (fd.wrap == 3 || (fd.trim.granularity && cl[start].width > line_max() + eps)) {
                         UINT32 k = j;
                         while (k < n && !cl[k].can_wrap && !cl[k].newline) k++;
                         end = k < n ? k + 1 : n;

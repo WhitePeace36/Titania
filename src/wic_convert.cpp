@@ -519,7 +519,8 @@ static void swz32_rows(int sid, const BYTE *src, size_t ss, int did, BYTE *dst, 
     bool s_pm = sid == PFI_PBGRA || sid == PFI_PRGBA, s_alpha = s_pm || sid == PFI_BGRA || sid == PFI_RGBA;
     bool d_pm = did == PFI_PBGRA || did == PFI_PRGBA, d_alpha = d_pm || did == PFI_BGRA || did == PFI_RGBA;
     bool premul = d_pm && !s_pm && s_alpha, unpremul = s_pm && d_alpha && !d_pm;
-    bool force_a = !d_alpha || !s_alpha;
+    /* straight alpha into BGR/RGB keeps the fourth byte as it is (Win11 26100); premultiplied or no alpha: 255 */
+    bool force_a = !s_alpha || (!d_alpha && s_pm);
     for (UINT y = 0; y < h; y++, src += ss, dst += ds) {
         const BYTE *s = src; BYTE *d = dst; UINT x = 0;
         if (premul) {

@@ -50,7 +50,7 @@ public:
         gpal.clear(); has_gpal = false; dec_ext.clear(); fx.clear();
         const BYTE *p = data->p; size_t n = data->n;
         if (n < 6 || (memcmp(p, "GIF87a", 6) && memcmp(p, "GIF89a", 6))) return WINCODEC_ERR_UNKNOWNIMAGEFORMAT;
-        if (n < 13) return WINCODEC_ERR_BADHEADER;
+        if (n < 13) return WINCODEC_ERR_STREAMREAD;   /* the screen descriptor cannot be read (Win11 26100) */
         BYTE packed = p[10];
         BYTE par = p[12];
         double gdx = 96.0, gdy = 96.0;
@@ -256,7 +256,8 @@ public:
         const BYTE *p = data->p; size_t n = data->n;
         if (n < 6) return WINCODEC_ERR_STREAMREAD;
         unsigned count = le16(p + 4);
-        if (!count || n < 6 + 16 * (size_t)count) return WINCODEC_ERR_BADIMAGE;
+        if (!count) return WINCODEC_ERR_UNKNOWNIMAGEFORMAT;   /* no images: not an icon (Win11 26100) */
+        if (n < 6 + 16 * (size_t)count) return WINCODEC_ERR_BADIMAGE;
         for (unsigned i = 0; i < count; i++) {
             const BYTE *e = p + 6 + 16 * i;
             wic_frame_info f;

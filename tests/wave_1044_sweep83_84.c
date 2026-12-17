@@ -560,8 +560,9 @@ static void test_dwrite(void)
                                         16.0f, L"en-us", &fmt) != S_OK) { CHECK(0, "format"); IDWriteFactory_Release(f); return; }
     DWRITE_LINE_METRICS lm[8];
     UINT32 n = 0;
-    /* WRAP: a word of which not even one cluster fits the width stays whole */
+    /* WRAP with character trimming: a word of which not even one cluster fits the width stays whole */
     IDWriteTextLayout *l = dw_layout(f, fmt, L"AV WA To T", 4.0f, 1000.0f);
+    if (l) { DWRITE_TRIMMING ct = { DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 }; IDWriteTextLayout_SetTrimming(l, &ct, NULL); }
     CHECK(l && IDWriteTextLayout_GetLineMetrics(l, lm, 8, &n) == S_OK && n == 4, "narrow lines %u", n);
     /* reading and flow along one axis: the outputs are cleared */
     if (l) {

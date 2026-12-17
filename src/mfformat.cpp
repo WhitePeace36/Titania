@@ -737,16 +737,31 @@ static WINAPI HRESULT tt_MFCreateVideoMediaType(const MFVIDEOFORMAT_ *f, IMFMedi
 
 struct __attribute__((packed)) WAVEFORMATEX_hdr { WORD tag, channels; DWORD rate, bytes; WORD align, bits, extra; };
 static_assert(sizeof(WAVEFORMATEX_hdr) == 18, "WAVEFORMATEX_hdr size");
+/* MFInitMediaTypeFromWaveFormatEx for a format of n bytes: the export wants a whole WAVEFORMATEX whose cbSize
+ * fits (Win11 26100), so a 16-byte PCMWAVEFORMAT or a cbSize past the block goes in with cbSize 0 */
+static HRESULT init_from_wfx(IMFMediaType_ *t, const void *f, UINT n)
+{
+    typedef HRESULT (WINAPI *init_t)(IMFMediaType_ *, const void *, UINT);
+    static const init_t init = (init_t)tt_builtin_lookup("mfplat", "MFInitMediaTypeFromWaveFormatEx");
+    if (!init) return E_FAIL;
+    WAVEFORMATEX_hdr h = {};
+    if (n >= sizeof h) {
+        memcpy(&h, f, sizeof h);
+        if (sizeof h + h.extra <= n) return init(t, f, n);
+        h.extra = 0;
+        return init(t, &h, sizeof h);
+    }
+    memcpy(&h, f, n < 16 ? n : 16);
+    return init(t, &h, sizeof h);
+}
 static WINAPI HRESULT tt_MFCreateAudioMediaType(const WAVEFORMATEX_hdr *wfx, IMFMediaType_ **out)
 {
     if (!out || !wfx) return E_INVALIDARG;
-    typedef HRESULT (WINAPI *init_t)(IMFMediaType_ *, const void *, UINT);
-    static init_t init = (init_t)tt_builtin_lookup("mfplat", "MFInitMediaTypeFromWaveFormatEx");
     IMFMediaType_ *t = nullptr;
     HRESULT hr = tt_mf_create_media_type(&t);
     if (hr < 0) return hr;
     /* PCM callers often leave cbSize as garbage or pass a 16-byte PCMWAVEFORMAT: it has no extra bytes */
-    if ((hr = init(t, wfx, wfx->tag == 1 /* WAVE_FORMAT_PCM */ ? 16 : 18 + wfx->extra)) < 0) { t->Release(); return hr; }
+    if ((hr = init_from_wfx(t, wfx, wfx->tag == 1 /* WAVE_FORMAT_PCM */ ? 16 : 18 + wfx->extra)) < 0) { t->Release(); return hr; }
     *out = t;   /* answers IMFAudioMediaType */
     return S_OK;
 }
@@ -1452,9 +1467,7 @@ static WINAPI HRESULT tt_MFInitMediaTypeFromAMMediaType(IMFMediaType_ *t, const 
         else return MF_E_INVALIDMEDIATYPE;   /* a format block this major type does not take */
     } else if (am->majortype == MFMediaType_Audio) {
         if (ft == FORMAT_WaveFormatEx && n >= 16 /* PCMWAVEFORMAT */) {
-            typedef HRESULT (WINAPI *init_t)(IMFMediaType_ *, const void *, UINT);
-            static init_t init = (init_t)tt_builtin_lookup("mfplat", "MFInitMediaTypeFromWaveFormatEx");
-            hr = init(t, f, n);
+            hr = init_from_wfx(t, f, n);
         } else if (ft == GUID{}) {   /* no format block: the types alone */
             t->DeleteAllItems();
             Setter s{ t };
@@ -1519,16 +1532,12 @@ static WINAPI HRESULT tt_MFCreateMediaTypeFromRepresentation(GUID repr, void *da
             memcpy(&extra, (const BYTE *)data + 16, sizeof extra);
             sz = (UINT)(18u + extra);
         }
-        typedef HRESULT (WINAPI *init_t)(IMFMediaType_ *, const void *, UINT);
-        static const init_t init = (init_t)tt_builtin_lookup("mfplat", "MFInitMediaTypeFromWaveFormatEx");
-        if (!init) {
-            hr = E_FAIL;
-        } else if (((uintptr_t)data & 3) != 0) {
+        if (((uintptr_t)data & 3) != 0) {
             std::vector<uint64_t> aligned((sz + 7) / 8);
             memcpy(aligned.data(), data, sz);
-            hr = init(t, aligned.data(), sz);
+            hr = init_from_wfx(t, aligned.data(), sz);
         } else {
-            hr = init(t, data, sz);
+            hr = init_from_wfx(t, data, sz);
         }
     } else {   /* FORMAT_MFVideoFormat */
         DWORD sz = 0;

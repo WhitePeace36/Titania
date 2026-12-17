@@ -424,7 +424,7 @@ static void test_converter(void)
     CHECKHR(convert(&GUID_WICPixelFormat32bppBGRA, bgra, 1, 1, 4, &GUID_WICPixelFormat24bppBGR, out, 4, NULL), S_OK);
     CHECK(out[0] == 200 && out[1] == 100 && out[2] == 50);
     CHECKHR(convert(&GUID_WICPixelFormat32bppBGRA, bgra, 1, 1, 4, &GUID_WICPixelFormat32bppBGR, out, 4, NULL), S_OK);
-    CHECK(out[0] == 200 && out[3] == 255);
+    CHECK(out[0] == 200 && out[3] == 128);   /* the alpha byte stays (Win11 26100) */
     /* colour -> gray: Y on the stored values as linear, then sRGB-encoded */
     BYTE rgbw[16] = { 0, 0, 255, 255, 0, 255, 0, 255, 255, 0, 0, 255, 255, 255, 255, 255 };
     CHECKHR(convert(&GUID_WICPixelFormat32bppBGRA, rgbw, 4, 1, 16, &GUID_WICPixelFormat8bppGray, out, 4, NULL), S_OK);
@@ -642,7 +642,8 @@ static void test_transforms(void)
         IWICBitmapScaler_GetSize(s, &w, &h); CHECK(w == 8 && h == 6);
         DWORD big[48];
         CHECKHR(IWICBitmapScaler_CopyPixels(s, NULL, 32, sizeof big, (BYTE *)big), S_OK);
-        CHECK(big[0] == 0xff102030 && big[47] == 0x80a0b0c0);   /* corners keep their colour */
+        /* corners keep their colour; nearest neighbour goes through 32bppPBGRA like Windows (Win11 26100) */
+        CHECK(big[0] == 0xff102030 && big[47] == (m ? 0x80a0b0c0 : 0x809fafbf));
         IWICBitmapScaler_Release(s);
     }
     /* clipper */
@@ -880,7 +881,7 @@ static void test_encoder_errors(void)
     CHECKHR(IWICBitmapFrameEncode_Initialize(f, bag), S_OK);
     CHECKHR(IWICBitmapFrameEncode_Initialize(f, bag), WINCODEC_ERR_WRONGSTATE);
     BYTE px[16] = { 0 };
-    CHECKHR(IWICBitmapFrameEncode_WritePixels(f, 1, 8, 8, px), WINCODEC_ERR_WRONGSTATE);
+    CHECKHR(IWICBitmapFrameEncode_WritePixels(f, 1, 8, 8, px), WINCODEC_ERR_NOTINITIALIZED);   /* no size yet (Win11 26100) */
     CHECKHR(IWICBitmapFrameEncode_SetSize(f, 0, 2), E_INVALIDARG);
     CHECKHR(IWICBitmapFrameEncode_SetSize(f, 2, 2), S_OK);
     GUID g = GUID_WICPixelFormat32bppPBGRA;

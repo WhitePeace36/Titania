@@ -613,7 +613,7 @@ static void test_paths_layers(ID2D1RenderTarget *rt, ID3D11Texture2D *tex)
     ID2D1RenderTarget_SetTags(rt, 9, 10);
     D2D1_TAG t1 = 0, t2 = 0;
     hr = ID2D1RenderTarget_EndDraw(rt, &t1, &t2);
-    ok(hr == D2DERR_POP_CALL_DID_NOT_MATCH_PUSH && t1 == 7 && t2 == 8, "pop without push: %#lx %llu %llu", hr, (unsigned long long)t1, (unsigned long long)t2);
+    ok(hr == D2DERR_PUSH_POP_UNBALANCED && t1 == 7 && t2 == 8, "pop without push: %#lx %llu %llu", hr, (unsigned long long)t1, (unsigned long long)t2);
     D2D1_TAG g1, g2;
     ID2D1RenderTarget_GetTags(rt, &g1, &g2);
     ok(g1 == 9 && g2 == 10, "GetTags");
@@ -2230,7 +2230,7 @@ static void test_command_list(void)
     ID2D1RenderTarget_BeginDraw(rt);
     ID2D1RenderTarget_PopAxisAlignedClip(rt);
     hr = end(rt);
-    ok(hr == D2DERR_POP_CALL_DID_NOT_MATCH_PUSH, "pop without push: %#lx", hr);
+    ok(hr == D2DERR_PUSH_POP_UNBALANCED, "pop without push: %#lx", hr);   /* Win11 26100 */
     ID2D1RenderTarget_BeginDraw(rt);
     ID2D1RenderTarget_PushAxisAlignedClip(rt, &one, D2D1_ANTIALIAS_MODE_ALIASED);
     ID2D1RenderTarget_PopLayer(rt);

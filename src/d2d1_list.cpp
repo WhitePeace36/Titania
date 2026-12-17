@@ -319,7 +319,8 @@ HRESULT CommandList::push_layer(const D2D1_LAYER_PARAMETERS &p, ID2D1Layer *laye
 }
 HRESULT CommandList::pop(UINT32 push)
 {
-    if (open.empty() || open.back() != push) return D2DERR_POP_CALL_DID_NOT_MATCH_PUSH;
+    if (open.empty()) return D2DERR_PUSH_POP_UNBALANCED;   /* as on a target */
+    if (open.back() != push) return D2DERR_POP_CALL_DID_NOT_MATCH_PUSH;
     open.pop_back();
     add(push == ListOp::PUSH_CLIP ? ListOp::POP_CLIP : ListOp::POP_LAYER);
     return S_OK;

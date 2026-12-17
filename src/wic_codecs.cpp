@@ -1238,7 +1238,9 @@ public:
     HRESULT WINAPI SetThumbnail(IWICBitmapSource_ *s) override { if (!s) return E_INVALIDARG; return WINCODEC_ERR_UNSUPPORTEDOPERATION; }
     HRESULT WINAPI WritePixels(UINT lines, UINT stride, UINT size, BYTE *px) override
     {
-        if (!f->initialized || !f->w || !f->pf || f->committed) return WINCODEC_ERR_WRONGSTATE;
+        if (!f->initialized || f->committed) return WINCODEC_ERR_WRONGSTATE;
+        if (!f->w) return WINCODEC_ERR_NOTINITIALIZED;   /* before SetSize (Win11 26100) */
+        if (!f->pf) return WINCODEC_ERR_WRONGSTATE;
         if (!px && lines) return E_INVALIDARG;
         if (f->lines + (uint64_t)lines > f->h) return WINCODEC_ERR_CODECTOOMANYSCANLINES;
         uint64_t rb64 = ((uint64_t)f->pf->bpp * f->w + 7) / 8;
@@ -1300,7 +1302,9 @@ public:
     }
     HRESULT WINAPI Commit() override
     {
-        if (!f->initialized || f->committed || !f->pf || !f->h) return WINCODEC_ERR_WRONGSTATE;
+        if (!f->initialized || f->committed) return WINCODEC_ERR_WRONGSTATE;
+        if (!f->w && !f->lines) { f->committed = true; return S_OK; }   /* nothing sized or written: Win11 26100 commits it */
+        if (!f->pf || !f->h) return WINCODEC_ERR_WRONGSTATE;
         if (f->unexpected_size || f->lines != f->h) return (f->unexpected_size || f->lines) ? (HRESULT)0x88982f8fu /* WINCODEC_ERR_UNEXPECTEDSIZE */ : WINCODEC_ERR_WRONGSTATE;
         if ((f->pf->flags & PF_INDEXED) && !f->has_pal) return WINCODEC_ERR_PALETTEUNAVAILABLE;
         f->committed = true;
@@ -1373,7 +1377,8 @@ public:
         if (!stream) return WINCODEC_ERR_NOTINITIALIZED;
         if (committed) return WINCODEC_ERR_WRONGSTATE;
         if (frames.empty()) return WINCODEC_ERR_FRAMEMISSING;
-        for (const auto &fr : frames) if (!fr->committed) return WINCODEC_ERR_FRAMEMISSING;
+        /* a frame not committed: wrong state (Win11 26100); one committed without a size has nothing to write */
+        for (const auto &fr : frames) if (!fr->committed || !fr->w || !fr->pf) return WINCODEC_ERR_WRONGSTATE;
         std::vector<BYTE> out;
         HRESULT hr = kind->write_multi ? kind->write_multi(out, frames, global_pal) : kind->write(out, *frames[0]);
         if (FAILED(hr)) return hr;
@@ -1626,6 +1631,7 @@ static const GUID *bmp_negotiate(const GUID &g, IPropertyBag2_ *bag)
     for (const GUID *d : direct) if (*d == g) return d;
     if (g == GUID_WICPixelFormatBlackWhite) return &GUID_WICPixelFormat1bppIndexed;
     if (g == GUID_WICPixelFormat2bppIndexed) return &GUID_WICPixelFormat4bppIndexed;
+    if (g == GUID_WICPixelFormat8bppGray) return &GUID_WICPixelFormat8bppIndexed;   /* Win11 26100 */
     const wic_pf *pf = wic_pf_find(g);
     return pf && (pf->flags & PF_ALPHA) ? &GUID_WICPixelFormat32bppBGR : &GUID_WICPixelFormat24bppBGR;
 }

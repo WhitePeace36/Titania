@@ -3255,3 +3255,19 @@ tests/wave_1109_sweep88_ws2_sock_udp.c ^wave_1109_sweep88_ws2_sock_udp\b
 src/ws2_32.cpp            ^wave_1109_sweep88_ws2_sock_udp\b
 src/ws2_32_sock.cpp       ^wave_1109_sweep88_ws2_sock_udp\b
 src/ws2_32_internal.h     ^wave_1109_sweep88_ws2_sock_udp\b
+# wave_1097: Sweep 87 (crypt32/CNG/D2D1/WIC/MF/DirectWrite) Win11 26100 parity
+tests/wave_1097_sweep87_gfx_mf_cng.c ^wave_1097_sweep87_gfx_mf_cng\b
+src/crypt_msg.cpp         ^(crypt32|wave_1061_wine_conf_crypt32|wave_1097_sweep87_gfx_mf_cng)\b
+src/crypto_cng_props.inc  ^(bcrypt|wave_1097_sweep87_gfx_mf_cng)\b
+src/d2d1_target.cpp       ^(d2d1|wave_1097_sweep87_gfx_mf_cng)\b
+src/d2d1_list.cpp         ^(d2d1|wave_1097_sweep87_gfx_mf_cng)\b
+src/wic.cpp               ^(wic|wic_conf_603|wave_1081_audit43_dx_gfx_safety|wave_1097_sweep87_gfx_mf_cng)\b
+src/wic_codecs.cpp        ^(wic|wic_conf_603|wave_1081_audit43_dx_gfx_safety|wave_1097_sweep87_gfx_mf_cng)\b
+src/wic_convert.cpp       ^(wic|wic_conf_603|wave_1097_sweep87_gfx_mf_cng)\b
+src/wic_formats.cpp       ^(wic|wic_conf_603|wave_1097_sweep87_gfx_mf_cng)\b
+src/mfplat.cpp            ^(mfplat|wave_1009_sweep59_60|wave_955|wave_1097_sweep87_gfx_mf_cng)\b
+src/mfformat.cpp          ^(mfplat|wave_1071_sweep85_sh_mf|wave_1097_sweep87_gfx_mf_cng)\b
+src/mfsession.cpp         ^(mfsession|wave_1097_sweep87_gfx_mf_cng)\b
+src/mfsource.cpp          ^(mfplat|mfsession|wave_865|wave_1037_p1_media_install|wave_1071_sweep85_sh_mf|wave_1097_sweep87_gfx_mf_cng)\b
+src/dwrite.cpp            ^(dwrite|dwrite2|dwrite3|wave_1097_sweep87_gfx_mf_cng)\b
+src/dwrite_layout.cpp     ^(dwrite|wave_1009_sweep59_60|wave_1033_dwrite_textlayout123|wave_1044_sweep83_84|wave_1097_sweep87_gfx_mf_cng)\b

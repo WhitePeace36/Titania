@@ -837,7 +837,7 @@ static void test_format_bounds(void)
         IMFMediaType *mt16 = NULL;
         CHECK(MFCreateMediaType(&mt16) == S_OK);
         if (mt16) {
-            CHECK(MFInitMediaTypeFromWaveFormatEx(mt16, w16, 16) == S_OK);
+            CHECK(MFInitMediaTypeFromWaveFormatEx(mt16, w16, 16) == E_INVALIDARG);   /* not a whole WAVEFORMATEX (Win11 26100) */
             CHECK(IMFMediaType_GetItem(mt16, &MF_MT_USER_DATA, NULL) == MF_E_ATTRIBUTENOTFOUND);
             IMFMediaType_Release(mt16);
         }

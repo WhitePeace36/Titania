@@ -575,8 +575,9 @@ public:
         BOOL v;
         {
             tt::ScopedLock l(lock);
+            /* an empty palette (new, or custom with no colours) counts as gray (Win11 26100) */
             v = type == WICBitmapPaletteTypeFixedBW || type == WICBitmapPaletteTypeFixedGray4 || type == WICBitmapPaletteTypeFixedGray16 ||
-                type == WICBitmapPaletteTypeFixedGray256;
+                type == WICBitmapPaletteTypeFixedGray256 || (type == WICBitmapPaletteTypeCustom && colors.empty());
         }
         *r = v;
         return S_OK;
@@ -766,7 +767,8 @@ public:
     {
         if (!p) return E_INVALIDARG;
         tt::ScopedLock l(lock);
-        if (!has_pal) return WINCODEC_ERR_PALETTEUNAVAILABLE;
+        /* an indexed bitmap always has a palette, empty until set (Win11 26100) */
+        if (!has_pal && !(pf->flags & PF_INDEXED)) return WINCODEC_ERR_PALETTEUNAVAILABLE;
         return wic_palette_set(p, pal.data(), (UINT)pal.size(), pal_type);
     }
     HRESULT WINAPI CopyPixels(const WICRect *rc, UINT st, UINT size, BYTE *buf) override
@@ -1147,6 +1149,16 @@ public:
         }
         return false;
     }
+    /* Windows scales straight-alpha 32bpp through 32bppPBGRA: colours are premultiplied (rounded) and divided
+     * back (truncated), so a translucent pixel's colour changes even with nearest neighbour (Win11 26100) */
+    static void unpremul_roundtrip(BYTE *d, UINT n)
+    {
+        for (UINT i = 0; i < n; i++, d += 4) {
+            unsigned a = d[3];
+            if (a == 255) continue;
+            for (int c = 0; c < 3; c++) d[c] = a ? (BYTE)((d[c] * a + 127) / 255 * 255 / a) : 0;
+        }
+    }
     HRESULT scale_from(const SourceCache &sc, wic_buf &dst_out, UINT &dst_stride) const
     {
         uint64_t ostride64 = (((uint64_t)pf->bpp * w + 31) / 32) * 4;
@@ -1167,6 +1179,7 @@ public:
                 const BYTE *s = sc.px.p + (size_t)sy * sc.stride; BYTE *d = dst_out.p + (size_t)y * dst_stride;
                 if (pf->bpp == 32) for (UINT x = 0; x < w; x++) memcpy(d + 4 * x, s + 4 * xs[x], 4);
                 else for (UINT x = 0; x < w; x++) copy_bits(s, xs[x], d, x, pf->bpp);
+                if (pf->id == PFI_BGRA || pf->id == PFI_RGBA) unpremul_roundtrip(d, w);
             }
             return S_OK;
         }

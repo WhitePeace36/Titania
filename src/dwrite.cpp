@@ -925,6 +925,7 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace3> {
     {
         if (!out || !size || !ctx || !exists) return E_INVALIDARG;
         *out = NULL; *size = 0; *ctx = NULL; *exists = FALSE;
+        if (!tag) return S_OK;   /* FreeType's tag 0 is the whole file, not a table */
         FT_ULong ft_tag = ((tag & 0xFF) << 24) | ((tag & 0xFF00) << 8) | ((tag >> 8) & 0xFF00) | (tag >> 24);   /* DWRITE_MAKE_OPENTYPE_TAG is little-endian */
         uint8_t *buf = nullptr;
         FT_ULong len = 0;
@@ -1007,8 +1008,8 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace3> {
     }
     HRESULT WINAPI GetGdiCompatibleGlyphMetrics(FLOAT em, FLOAT ppd, const DWRITE_MATRIX_ *t, BOOL natural, const UINT16 *glyphs, UINT32 n, DWRITE_GLYPH_METRICS_ *m, BOOL sideways) override
     {
-        GdiWidth gdi;
-        if (!gdi.init(this, em, ppd, t, natural)) return E_INVALIDARG;
+        GdiWidth gdi;   /* Win11: em 0 fails here (GetGdiCompatibleGlyphAdvances accepts it) */
+        if (!(em > 0) || !gdi.init(this, em, ppd, t, natural)) return E_INVALIDARG;
         HRESULT hr = GetDesignGlyphMetrics(glyphs, n, m, sideways);
         if (hr) return hr;
         for (UINT32 i = 0; i < n; i++) {   /* GetGdiCompatibleGlyphAdvances' advance; the black box keeps its size and place */

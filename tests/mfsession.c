@@ -466,7 +466,8 @@ static void test_descriptors(void)
 
     CHECK(MFCreateStreamDescriptor(4, 1, types, &sd2) == S_OK);
     IMFStreamDescriptor *sds[2] = { sd, sd2 };
-    CHECK(MFCreatePresentationDescriptor(0, sds, &pd) == E_INVALIDARG);
+    CHECK(MFCreatePresentationDescriptor(0, sds, &pd) == S_OK && pd);   /* no streams is fine (Win11 26100) */
+    if (pd) { CHECK(IMFPresentationDescriptor_GetStreamDescriptorCount(pd, &n) == S_OK && n == 0); IMFPresentationDescriptor_Release(pd); pd = NULL; }
     CHECK(MFCreatePresentationDescriptor(2, sds, &pd) == S_OK);
     CHECK(IMFPresentationDescriptor_GetStreamDescriptorCount(pd, &n) == S_OK && n == 2);
     CHECK(IMFPresentationDescriptor_GetStreamDescriptorByIndex(pd, 1, &sel, &got) == S_OK && !sel && got == sd2);   /* deselected at first */

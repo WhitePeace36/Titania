@@ -79,10 +79,16 @@ public:
     }
     HRESULT WINAPI IsEqual(IMFMediaType_ *other, DWORD *flags) override
     {
-        if (!other || !flags) return E_POINTER;
-        *flags = 0;
+        if (!flags) return E_POINTER;
         GUID a, b;
-        if (GetGUID(MF_MT_MAJOR_TYPE, &a) < 0 || other->GetGUID(MF_MT_MAJOR_TYPE, &b) < 0) return E_INVALIDARG;
+        if (GetGUID(MF_MT_MAJOR_TYPE, &a) < 0) {   /* Win11: no major type here -> S_FALSE, flags untouched; NULL other -> E_INVALIDARG */
+            if (other) return S_FALSE;
+            *flags = 0;
+            return E_INVALIDARG;
+        }
+        if (!other) return E_POINTER;   /* Windows faults here */
+        *flags = 0;
+        if (other->GetGUID(MF_MT_MAJOR_TYPE, &b) < 0) return E_INVALIDARG;
         if (guid_eq(a, b)) *flags |= 1;   /* MF_MEDIATYPE_EQUAL_MAJOR_TYPES */
         bool sa = GetGUID(MF_MT_SUBTYPE, &a) >= 0, sb = other->GetGUID(MF_MT_SUBTYPE, &b) >= 0;
         if (sa == sb && (!sa || guid_eq(a, b))) *flags |= 2;   /* FORMAT_TYPES */
@@ -675,8 +681,8 @@ class EventQueue final : public tt::Com<EventQueue, IMFMediaEventQueue_> {
 public:
     ~EventQueue()
     {
-        for (auto *e : events_) e->Release();
-        for (auto &p : completed_) p.second->Release();
+        for (auto *e : events_) if (e) e->Release();
+        for (auto &p : completed_) if (p.second) p.second->Release();
         if (waiting_) waiting_->Release();
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFMediaEventQueue }); }
@@ -751,8 +757,8 @@ public:
     }
     HRESULT WINAPI QueueEvent(IMFMediaEvent_ *ev) override
     {
-        if (!ev) return E_POINTER;
-        ev->AddRef();
+        /* NULL is queued as it is: GetEvent hands it back with S_OK (Win11 26100) */
+        if (ev) ev->AddRef();
         IMFAsyncResult_ *r = nullptr;
         IMFMediaEvent_ *ov = nullptr;
         bool shut = false;
@@ -766,7 +772,7 @@ public:
             }
         }
         if (ov) ov->Release();
-        if (shut) { ev->Release(); return MF_E_SHUTDOWN; }
+        if (shut) { if (ev) ev->Release(); return MF_E_SHUTDOWN; }
         if (r) tt_rtwq_invoke_callback_take(r);
         return S_OK;
     }
@@ -801,7 +807,7 @@ public:
             in_flight_ = nullptr; in_flight_cb_ = nullptr; in_flight_state_ = nullptr;
             pthread_cond_broadcast(&c_);
         }
-        for (auto *e : drop) e->Release();
+        for (auto *e : drop) if (e) e->Release();
         if (r) { r->SetStatus(MF_E_SHUTDOWN); tt_rtwq_invoke_callback_take(r); }
         return S_OK;
     }
@@ -922,7 +928,9 @@ const GUID media_subtype_base = { 0, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0
 static WINAPI HRESULT tt_MFInitMediaTypeFromWaveFormatEx(IMFMediaType_ *type, const WAVEFORMATEX_ *wfx, UINT size)
 {
     if (!type) return E_POINTER;
-    if (!wfx || size < sizeof(WAVEFORMATEX_) - 2 || !tt_mem_readable(wfx, sizeof(WAVEFORMATEX_) - 2)) return E_INVALIDARG;
+    /* a whole WAVEFORMATEX (no 16-byte PCMWAVEFORMAT) whose cbSize fits in size (Win11 26100) */
+    if (!wfx || size < sizeof(WAVEFORMATEX_) || !tt_mem_readable(wfx, sizeof(WAVEFORMATEX_)) || wfx->cbSize > size - sizeof(WAVEFORMATEX_))
+        return E_INVALIDARG;
     if (!tt_mem_readable(type, sizeof(void *)) || !tt_mem_readable(*(void *const *)type, 36 * sizeof(void *))) return E_INVALIDARG;
     GUID sub = media_subtype_base;
     sub.d1 = wfx->wFormatTag;
@@ -936,19 +944,19 @@ static WINAPI HRESULT tt_MFInitMediaTypeFromWaveFormatEx(IMFMediaType_ *type, co
     type->SetGUID(MF_MT_SUBTYPE, sub);
     type->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, wfx->nChannels);
     type->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, wfx->nSamplesPerSec);
-    type->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, wfx->nAvgBytesPerSec);
-    type->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, wfx->nBlockAlign);
+    /* zero rates, alignments and sizes and valid bits equal to the sample size are left out (Win11 26100) */
+    if (wfx->nAvgBytesPerSec) type->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, wfx->nAvgBytesPerSec);
+    if (wfx->nBlockAlign) type->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, wfx->nBlockAlign);
     if (wfx->wBitsPerSample) type->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, wfx->wBitsPerSample);
     if (ext) {
         const WAVEFORMATEXTENSIBLE_ *x = (const WAVEFORMATEXTENSIBLE_ *)wfx;
-        type->SetUINT32(MF_MT_AUDIO_VALID_BITS_PER_SAMPLE, x->wValidBitsPerSample);
+        if (x->wValidBitsPerSample && x->wValidBitsPerSample != wfx->wBitsPerSample)
+            type->SetUINT32(MF_MT_AUDIO_VALID_BITS_PER_SAMPLE, x->wValidBitsPerSample);
         type->SetUINT32(MF_MT_AUDIO_CHANNEL_MASK, x->dwChannelMask);
     } else type->SetUINT32(MF_MT_AUDIO_PREFER_WAVEFORMATEX, 1);
     if (guid_eq(sub, MFAudioFormat_PCM) || guid_eq(sub, MFAudioFormat_Float)) type->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
-    size_t extra = ext ? sizeof(WAVEFORMATEXTENSIBLE_) - sizeof(WAVEFORMATEX_)
-                       : (size >= sizeof(WAVEFORMATEX_) && tt_mem_readable(wfx, sizeof(WAVEFORMATEX_)) ? wfx->cbSize : 0);
-    if (!ext && extra && size >= sizeof(WAVEFORMATEX_) + extra && tt_mem_readable((const BYTE *)(wfx + 1), extra))
-        type->SetBlob(MF_MT_USER_DATA, (const BYTE *)(wfx + 1), (UINT)extra);
+    size_t extra = ext ? 0 : wfx->cbSize;
+    if (extra && tt_mem_readable((const BYTE *)(wfx + 1), extra)) type->SetBlob(MF_MT_USER_DATA, (const BYTE *)(wfx + 1), (UINT)extra);
     return S_OK;
 }
 static WINAPI HRESULT tt_MFCreateWaveFormatExFromMFMediaType(IMFMediaType_ *type, WAVEFORMATEX_ **out, UINT *size, UINT flags)
@@ -967,7 +975,12 @@ static WINAPI HRESULT tt_MFCreateWaveFormatExFromMFMediaType(IMFMediaType_ *type
     type->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &bits);
     if (type->GetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, &align) < 0) align = ch * bits / 8;
     if (type->GetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, &bytes) < 0) bytes = align * rate;
-    bool extensible = (flags & 1 /* MFWaveFormatExConvertFlag_ForceExtensible */) || ch > 2 || type->GetUINT32(MF_MT_AUDIO_CHANNEL_MASK, &mask) >= 0;
+    /* WAVEFORMATEXTENSIBLE only when asked or needed: more than two channels, a mask other than the plain
+     * mono/stereo one, or valid bits other than the sample size (Win11 26100: a stereo PCM type is a WAVEFORMATEX) */
+    bool has_mask = type->GetUINT32(MF_MT_AUDIO_CHANNEL_MASK, &mask) >= 0;
+    bool has_valid = type->GetUINT32(MF_MT_AUDIO_VALID_BITS_PER_SAMPLE, &valid) >= 0;
+    bool extensible = (flags & 1 /* MFWaveFormatExConvertFlag_ForceExtensible */) || ch > 2 ||
+                      (has_mask && mask != (ch == 1 ? 0x4u : 0x3u)) || (has_valid && valid != bits);
     if (!memcmp(&sub.d2, &media_subtype_base.d2, sizeof(GUID) - 4) && sub.d1 > 0xFFFF) extensible = true;
     UINT user = 0;
     type->GetBlobSize(MF_MT_USER_DATA, &user);
@@ -980,7 +993,7 @@ static WINAPI HRESULT tt_MFCreateWaveFormatExFromMFMediaType(IMFMediaType_ *type
     if (extensible) {
         WAVEFORMATEXTENSIBLE_ *x = (WAVEFORMATEXTENSIBLE_ *)w;
         w->wFormatTag = 0xFFFE; w->cbSize = sizeof(WAVEFORMATEXTENSIBLE_) - sizeof(WAVEFORMATEX_);
-        x->wValidBitsPerSample = (WORD)(type->GetUINT32(MF_MT_AUDIO_VALID_BITS_PER_SAMPLE, &valid) >= 0 ? valid : bits);
+        x->wValidBitsPerSample = (WORD)(has_valid ? valid : bits);
         if (!mask) mask = ch == 1 ? 0x4 : ch == 2 ? 0x3 : ch == 6 ? 0x3F : ch == 8 ? 0x63F : (1u << ch) - 1;
         x->dwChannelMask = mask;
         memcpy((BYTE *)w + offsetof(WAVEFORMATEXTENSIBLE_, SubFormat), &sub, sizeof sub);
