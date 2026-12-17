@@ -139,12 +139,50 @@ void signed_hash(msg_t *m, const BYTE *d, size_t n)
 }
 bytes len_hdr(BYTE tag, size_t n) { bytes o{ tag }; der_len(o, n); return o; }
 const bytes EOC2 = { 0, 0 };
+/* the SignedData elements after encapContentInfo */
+bytes signed_tail(msg_t *m)
+{
+    bytes t;
+    if (!m->certs.empty()) append(t, set_of(m->certs, 0xA0));
+    if (!m->crls.empty()) append(t, set_of(m->crls, 0xA1));
+    std::vector<bytes> sis;
+    for (auto &s : m->signers) sis.push_back(signer_der(s));
+    append(t, set_of(sis));
+    return t;
+}
+/* streamed signed with cbContent known: DER throughout, its lengths from cbContent (as Win11 writes it).
+ * shortcut: only without signers (their signatures are sized at the final update); signers keep the
+ * indefinite form until the signature length is computed up front. */
+bytes signed_definite_header(msg_t *m)
+{
+    bool det = m->flags & F_DETACHED;
+    size_t c = det ? 0 : m->si.cbContent;
+    bytes oid = oid_der(inner_is_data(m) ? OID_DATA : m->inner), x;
+    if (!det) {
+        bool octs = inner_is_data(m) || (m->flags & F_CMS_ENCAP);
+        bytes os = octs ? len_hdr(0x04, c) : bytes();
+        x = len_hdr(0xA0, os.size() + c); append(x, os);
+    }
+    bytes encap = len_hdr(0x30, oid.size() + x.size() + c); append(encap, oid); append(encap, x);
+    bytes pre = der_int(signed_version(m)); append(pre, set_of(std::vector<bytes>()));
+    size_t sd_len = pre.size() + encap.size() + c + signed_tail(m).size();
+    bytes h = len_hdr(0x30, sd_len); append(h, pre); append(h, encap);
+    if (m->flags & F_BARE) return h;
+    size_t sd_total = h.size() - pre.size() - encap.size() + sd_len;
+    bytes a0 = len_hdr(0xA0, sd_total), toid = der_oid(type_oid(m->type));
+    bytes ci = len_hdr(0x30, toid.size() + a0.size() + sd_total); append(ci, toid); append(ci, a0); append(ci, h);
+    return ci;
+}
 /* streamed signed / enveloped encoding: everything up to the content */
 bool stream_header(msg_t *m)
 {
     m->header_out = true;
     bool bare = m->flags & F_BARE, det = m->flags & F_DETACHED;
     bool definite = m->si.cbContent != INDEFINITE;
+    if (m->type == M_SIGNED && definite && m->signers.empty() && m->si.cbContent <= 0x7FFFFFFF) {
+        m->definite_out = true;
+        return emit(m, signed_definite_header(m));
+    }
     bytes h;
     if (!bare) { h = { 0x30, 0x80 }; append(h, der_oid(type_oid(m->type))); h.push_back(0xA0); h.push_back(0x80); }
     if (m->type == M_SIGNED) {
@@ -154,7 +192,7 @@ bool stream_header(msg_t *m)
         for (auto &s : m->signers) algs.push_back(algid_der(s.hash));
         append(h, set_of(algs));
         bytes oid = oid_der(inner_is_data(m) ? OID_DATA : m->inner);
-        if (det) { append(h, der_wrap(0x30, oid)); }
+        if (det) { h.push_back(0x30); h.push_back(0x80); append(h, oid); }   /* indefinite too (Win11) */
         else {
             h.push_back(0x30); h.push_back(0x80); append(h, oid);
             h.push_back(0xA0); h.push_back(0x80);
@@ -191,17 +229,15 @@ bool stream_trailer(msg_t *m)
 {
     bool bare = m->flags & F_BARE, det = m->flags & F_DETACHED;
     bytes t;
+    if (m->type == M_SIGNED && m->definite_out) return emit(m, signed_tail(m), true);
     if (m->type == M_SIGNED) {
         if (!det) {
             bool octs = inner_is_data(m) || (m->flags & F_CMS_ENCAP);
             if (octs && m->si.cbContent == INDEFINITE) append(t, EOC2);   /* 24 80 */
-            append(t, EOC2); append(t, EOC2);                              /* A0 80, 30 80 */
+            append(t, EOC2);                                               /* A0 80 */
         }
-        if (!m->certs.empty()) append(t, set_of(m->certs, 0xA0));
-        if (!m->crls.empty()) append(t, set_of(m->crls, 0xA1));
-        std::vector<bytes> sis;
-        for (auto &s : m->signers) sis.push_back(signer_der(s));
-        append(t, set_of(sis));
+        append(t, EOC2);                                                   /* encapContentInfo */
+        append(t, signed_tail(m));
         append(t, EOC2);   /* SignedData */
     } else {
         bytes out;
@@ -490,6 +526,11 @@ bool encode_update(msg_t *m, const BYTE *d, DWORD n, BOOL final)
         return TRUE;
     case M_SIGNED: {
         if (!m->streamed && !det && !final) return fail(E_MSG_ERROR);
+        /* Win11: content of an explicitly named inner type (szOID_RSA_data too) must be one encoded element */
+        if (!m->streamed && !det && !m->inner.empty() && !(m->flags & F_CMS_ENCAP)) {
+            tlv t; DWORD e = 0;
+            if (!der_read(d, n, t, &e) || t.total != n) { m->st = S_FINAL; return fail(E_UNEXPECTED_ENCODING); }
+        }
         if (m->streamed && !m->header_out && !stream_header(m)) { m->st = S_FINAL; return FALSE; }
         signed_hash(m, d, n);
         if (m->streamed) { if (!stream_piece(m, d, n)) { m->st = S_FINAL; return FALSE; } }
@@ -521,10 +562,11 @@ void decode_finish(msg_t *m)
 {
     if (m->type == M_SIGNED || m->type == M_HASHED) content_end(m);
 }
-/* Reset mutable decoder fields after a failed final update without touching magic, refs, or open options. */
+/* Reset mutable decoder fields after a failed final update without touching magic, refs, or open options.
+ * The type the failed update read stays: Win11 reports it (CMSG_TYPE_PARAM) until another update reads one. */
 void reset_decoder_state(msg_t *m)
 {
-    m->type = m->open_type; m->st = S_INIT;
+    m->st = S_INIT; m->bad_oid = false;
     m->inner.clear(); m->content.clear(); m->header_out = false;
     m->hash_alg = {};
     if (m->hash.c) { EVP_MD_CTX_free(m->hash.c); m->hash.c = nullptr; }

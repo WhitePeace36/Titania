@@ -1776,6 +1776,7 @@ struct mailslot_core {
 struct mailslot_handle {
     mailslot_core *core;
     bool is_server;
+    bool can_read = false;   /* client opened with read access (GENERIC_READ/ALL, FILE_READ_DATA, MAXIMUM_ALLOWED) */
 };
 
 static pthread_mutex_t g_mailslot_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -2001,7 +2002,7 @@ HANDLE tt_mailslot_open_client(const char *subname, DWORD acc, DWORD share, DWOR
         return INVALID_HANDLE_VALUE;
     }
     tt_object *o = tt_object_new(TT_OBJ_FILE);
-    mailslot_handle *mh = new (std::nothrow) mailslot_handle{ c, false };
+    mailslot_handle *mh = new (std::nothrow) mailslot_handle{ c, false, (acc & 0x92000001u) != 0 };
     if (!o || !mh) {
         delete mh;
         if (o) tt_object_release(o);
@@ -2030,7 +2031,8 @@ namespace {
 static NTSTATUS mailslot_read_core(tt_object *o, mailslot_handle *mh, mailslot_core *c, void *buf, ULONG len,
                                    DWORD *done, bool nt, void *iosb_ptr, tt_object *ev)
 {
-    if (!mh->is_server) return (NTSTATUS)0xC000000D; /* STATUS_INVALID_PARAMETER */
+    /* a client is never read; Windows' access check comes first: a write-only client is ACCESS_DENIED (Win11) */
+    if (!mh->is_server) return mh->can_read ? (NTSTATUS)0xC000000D /* STATUS_INVALID_PARAMETER */ : (NTSTATUS)0xC0000022;
     if (nt && ev) tt_event_reset(ev);
     pthread_mutex_lock(&c->mu);
     if (c->msgs.empty()) {

@@ -13,6 +13,7 @@
 namespace {
 
 constexpr size_t MAX_CCH = 0x8000, MAX_PATH_ = 260;
+constexpr size_t STRSAFE_MAX_CCH = 0x7FFFFFFF;            /* the Ex backslash functions take any strsafe size (Win11) */
 constexpr HRESULT E_INSUFFICIENT = (HRESULT)0x8007007A;   /* HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) */
 constexpr HRESULT E_RANGE = (HRESULT)0x800700CE;          /* HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE) */
 enum : ULONG {
@@ -264,6 +265,7 @@ static WINAPI HRESULT tt_PathCchCanonicalizeEx(WCHAR *out, size_t cch, const WCH
     WStr r;
     size_t peak = 0;
     HRESULT hr = canonicalize(in, flags, r, &peak);
+    if (hr == E_RANGE && cch <= MAX_PATH_) hr = E_INSUFFICIENT;   /* a buffer this small overflows first (Win11) */
     if (failed(hr)) { out[0] = 0; return hr; }
     if (peak + 1 > cch) { out[0] = 0; return E_INSUFFICIENT; }
     return copy_out(r, out, cch);
@@ -284,6 +286,7 @@ static WINAPI HRESULT tt_PathCchCombineEx(WCHAR *out, size_t cch, const WCHAR *p
     if (!out || !cch || cch > MAX_CCH) return E_INVALIDARG;
     WStr r;
     HRESULT hr = combine(p1, p2, flags, r);
+    if (hr == E_RANGE && cch <= MAX_PATH_) hr = E_INSUFFICIENT;
     if (failed(hr)) { out[0] = 0; return hr; }
     return copy_out(r, out, cch);
 }
@@ -315,7 +318,7 @@ static WINAPI HRESULT tt_PathCchAddBackslashEx(WCHAR *path, size_t cch, WCHAR **
 {
     if (end) *end = NULL;
     if (remaining) *remaining = 0;
-    if (!path || cch > MAX_CCH) return E_INVALIDARG;
+    if (!path || cch > STRSAFE_MAX_CCH) return E_INVALIDARG;
     if (!cch) return E_INSUFFICIENT;
     size_t n = wnlen(path, cch);
     if (n == cch) return E_INSUFFICIENT;
@@ -332,11 +335,14 @@ static WINAPI HRESULT tt_PathCchRemoveBackslashEx(WCHAR *path, size_t cch, WCHAR
 {
     if (end) *end = NULL;
     if (remaining) *remaining = 0;
-    if (!path || !cch || cch > MAX_CCH) return E_INVALIDARG;
+    if (!path || !cch || cch > STRSAFE_MAX_CCH) return E_INVALIDARG;
     size_t n = wnlen(path, cch);
     if (n == cch) return E_INVALIDARG;
     HRESULT hr = S_FALSE;
-    if (n && path[n - 1] == '\\' && !backslash_root(path, n)) { path[--n] = 0; hr = S_OK; }
+    if (n && path[n - 1] == '\\') {
+        if (!backslash_root(path, n)) { path[--n] = 0; hr = S_OK; }
+        else n--;                                          /* a root keeps its '\'; *end points at it (Win11) */
+    }
     if (end) *end = path + n;
     if (remaining) *remaining = cch - n;
     return hr;
@@ -439,6 +445,7 @@ static WINAPI HRESULT tt_PathCchStripToRoot(WCHAR *path, size_t cch)
 static WINAPI HRESULT tt_PathCchStripPrefix(WCHAR *path, size_t cch)
 {
     if (!path || !cch || cch > MAX_CCH) return E_INVALIDARG;
+    if (!is_prefixed_unc(path) && !is_prefixed_disk(path)) return S_FALSE;   /* no length check then (Win11) */
     size_t n = wnlen(path, cch);
     if (n == cch) return E_INVALIDARG;
     if (is_prefixed_unc(path)) {                           /* \\?\UNC\server -> \\server */

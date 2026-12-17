@@ -24,7 +24,8 @@ constexpr DWORD E_MSG_ERROR = 0x80091001, E_UNKNOWN_ALGO = 0x80091002, E_INVALID
                 E_ALREADY_DECRYPTED = 0x80091009, E_NOT_DECRYPTED = 0x8009100A, E_RECIPIENT_NOT_FOUND = 0x8009100B,
                 E_CONTROL_TYPE = 0x8009100C, E_SIGNER_NOT_FOUND = 0x8009100E, E_ATTRIBUTES_MISSING = 0x8009100F,
                 E_STREAM_NOT_READY = 0x80091010, E_STREAM_INSUFFICIENT = 0x80091011, E_NO_TRUSTED_SIGNER = 0x8009202B,
-                STATUS_ACCESS_VIOLATION_ = 0xC0000005, NTE_BAD_HASH_STATE_ = 0x8009000C;
+                STATUS_ACCESS_VIOLATION_ = 0xC0000005, NTE_BAD_HASH_STATE_ = 0x8009000C, E_UNEXPECTED_ENCODING = 0x80091005,
+                ERROR_INVALID_DATA_ = 13;
 const char OID_DATA[] = "1.2.840.113549.1.7.1", OID_SIGNED[] = "1.2.840.113549.1.7.2", OID_ENVELOPED[] = "1.2.840.113549.1.7.3",
            OID_DIGESTED[] = "1.2.840.113549.1.7.5", OID_CONTENT_TYPE[] = "1.2.840.113549.1.9.3", OID_MESSAGE_DIGEST[] = "1.2.840.113549.1.9.4",
            OID_RSA[] = "1.2.840.113549.1.1.1", OID_RSA_OAEP[] = "1.2.840.113549.1.1.7", OID_EC_PUBLIC[] = "1.2.840.10045.2.1",
@@ -139,6 +140,7 @@ struct msg_t {
     std::string inner;             /* inner content type */
     bytes content;                 /* the (decoded / to be encoded) content */
     bool header_out = false;       /* streamed encoding: header written */
+    bool definite_out = false;     /* streamed encoding: DER lengths from cbContent, no end-of-contents */
     /* hashed */
     algid_t hash_alg; hasher hash; bytes digest; DWORD version = 0;
     /* signed */
@@ -162,6 +164,7 @@ struct msg_t {
     size_t abs = 0, encap_start = 0; bool had_ci = false;   /* offsets into raw (non-streamed) */
     std::vector<frame> stack; bool started = false, done = false, content_seen = false, content_ended = false;
     bool has_content = false;      /* the message carries content (not detached) */
+    bool bad_oid = false;          /* ContentInfo of an unknown type: failed once its content is seen (Windows order) */
 
     ~msg_t()
     {

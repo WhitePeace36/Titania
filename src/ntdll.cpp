@@ -887,11 +887,13 @@ static void fill_basic(const struct stat &st, const struct timespec &birth, cons
     b->Creation = to_ft(birth); b->Access = to_ft(st.st_atim); b->Write = to_ft(st.st_mtim); b->Change = to_ft(st.st_ctim);
     b->Attributes = attrs_of(st, path); b->pad = 0;
 }
+/* NumberOfLinks: NTFS counts a directory's one name, not Unix's "." and subdirectory ".." links (Win11) */
+static ULONG nt_links(const struct stat &st) { return S_ISDIR(st.st_mode) ? 1u : (ULONG)st.st_nlink; }
 static void fill_standard(const struct stat &st, bool delete_pending, FSTANDARD *s)
 {
     s->AllocationSize = (int64_t)st.st_blocks * 512; s->EndOfFile = S_ISDIR(st.st_mode) ? 0 : st.st_size;
     /* a delete-pending name no longer counts (NTFS; Sweep 54 xproc_share) */
-    s->NumberOfLinks = (ULONG)st.st_nlink - (delete_pending && st.st_nlink ? 1u : 0u); s->DeletePending = delete_pending; s->Directory = S_ISDIR(st.st_mode); s->pad = 0;
+    s->NumberOfLinks = nt_links(st) - (delete_pending && st.st_nlink ? 1u : 0u); s->DeletePending = delete_pending; s->Directory = S_ISDIR(st.st_mode); s->pad = 0;
 }
 /* FILE_NETWORK_OPEN_INFORMATION (56 bytes): a directory has no size (NTFS; review 258 L2: st_size, 4096 on ext4) */
 static void fill_network_open(const struct stat &st, const FBASIC &bi, uint8_t *b)
@@ -1028,7 +1030,7 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationByName(OBJECT_ATTRIBUTES_ *oa, IOSB
             lx.EndOfFile = dir ? 0 : (int64_t)sb.st_size;
             lx.FileAttributes = bi.Attributes;
             lx.ReparseTag = rp ? TT_REPARSE_TAG_SYMLINK : 0;
-            lx.NumberOfLinks = (ULONG)sb.st_nlink;
+            lx.NumberOfLinks = nt_links(sb);
             lx.EffectiveAccess = 0x001F01FFu; /* FILE_ALL_ACCESS */
             lx.LxFlags = 0x7u; /* HAS_UID | HAS_GID | HAS_MODE */
             lx.LxUid = (ULONG)sb.st_uid;
@@ -1384,7 +1386,7 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
     case 54: {                                                                                          /* FileStandardLinkInformation */
         if (!need(12)) return io->Status;
         memset(b, 0, 12);
-        ULONG nl = fi.st.st_nlink ? (ULONG)fi.st.st_nlink : 1u;
+        ULONG nl = fi.st.st_nlink ? nt_links(fi.st) : 1u;
         bool dp = tt_share_delete_pending(o.get(), fi.st.st_nlink);
         ((ULONG *)b)[0] = nl - (dp && fi.st.st_nlink ? 1u : 0u); ((ULONG *)b)[1] = nl;   /* accessible: without the delete-pending name */
         b[8] = dp ? 1 : 0;
@@ -1411,7 +1413,7 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
         *(int64_t *)(b + 48) = (int64_t)fi.st.st_size;
         *(ULONG *)(b + 56) = bi.Attributes | fi.reparse;
         *(ULONG *)(b + 60) = fi.reparse ? TT_REPARSE_TAG_SYMLINK : 0;
-        *(ULONG *)(b + 64) = fi.st.st_nlink ? (ULONG)fi.st.st_nlink : 1u;
+        *(ULONG *)(b + 64) = fi.st.st_nlink ? nt_links(fi.st) : 1u;
         *(ULONG *)(b + 68) = handle_granted_access(h, o.get());
         break;
     }
@@ -1540,6 +1542,15 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
         extern NTSTATUS tt_share_set_disposition(tt_object *o, ULONG flags);
         NTSTATUS_ s = tt_share_set_disposition(o.get(), dflags);
         if (s) return io->Status = s;
+        break;
+    }
+    case 16: {                                                                                                                 /* FileModeInformation */
+        /* only WRITE_THROUGH, SEQUENTIAL_ONLY and one SYNCHRONOUS_IO bit, which must match how the handle was opened
+         * (Win11 IopSetModeInformation): a synchronous handle needs a sync bit, an overlapped one none */
+        ULONG m = 0; memcpy(&m, b, 4);
+        if ((m & ~0x36u) || (m & 0x30u) == 0x30u || ((m & 0x30u) != 0) == (bool)o->u.file.overlapped) return io->Status = ST_INVALID_PARAMETER;
+        /* shortcut: WRITE_THROUGH/SEQUENTIAL_ONLY/ALERT are accepted but not stored (file.cpp's mode extras only add);
+         * store them if a program reads FileModeInformation back after changing it */
         break;
     }
     case 43: {                                                                                                                 /* FileIoPriorityHintInformation */

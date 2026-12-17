@@ -1255,25 +1255,9 @@ static WINAPI HRESULT tt_VarDecRound(const DECIMAL_ *pdecIn, int cDecimals, DECI
 static HRESULT dec_add_sub(const DECIMAL_ *a, const DECIMAL_ *b, bool subtract, DECIMAL_ *out)
 {
     if (!dec_valid(a) || !dec_valid(b) || !out) return E_INVALIDARG;
+    /* zero operands take the general path too: Win11 aligns their scale (0.0000 - -1 = 1.0000) and keeps the signs */
     bool aneg = dec_is_neg(a);
     bool bneg = dec_is_neg(b) ^ subtract;
-    if (dec_is_zero(a) && dec_is_zero(b)) {
-        memset(out, 0, sizeof *out);
-        out->scale = a->scale > b->scale ? a->scale : b->scale;
-        return S_OK;
-    }
-    if (dec_is_zero(a)) {
-        *out = *b;
-        out->wReserved = 0;
-        out->sign = bneg ? 0x80 : 0;
-        return S_OK;
-    }
-    if (dec_is_zero(b)) {
-        *out = *a;
-        out->wReserved = 0;
-        out->sign = aneg ? 0x80 : 0;
-        return S_OK;
-    }
 
     u192 ma = u192::from_dec(*a);
     u192 mb = u192::from_dec(*b);
@@ -1293,11 +1277,13 @@ static HRESULT dec_add_sub(const DECIMAL_ *a, const DECIMAL_ *b, bool subtract, 
     } else {
         int c = ma.cmp(mb);
         if (c == 0) {
+            /* a zero sum: the sign of the operand with the larger scale; with equal scales the left one's (x64)
+             * or the right one's (x86) */
             bool zneg = (a->scale != b->scale) ? (a->scale > b->scale ? bneg : aneg)
 #if defined(__i386__)
                                                : bneg;
 #else
-                                               : false;
+                                               : aneg;
 #endif
             return dec_pack(res, sc, zneg, out);
         } else if (c > 0) {
@@ -1326,7 +1312,7 @@ static WINAPI HRESULT tt_VarDecMul(const DECIMAL_ *pdecLeft, const DECIMAL_ *pde
     int sc = pdecLeft->scale + pdecRight->scale;
     if (dec_is_zero(pdecLeft) || dec_is_zero(pdecRight)) {
         u192 z;
-        return dec_pack(z, sc > 28 ? 28 : sc, false, pdecResult);
+        return dec_pack(z, sc > 28 ? 28 : sc, neg, pdecResult);   /* Win11 keeps the sign of a zero product */
     }
     u192 prod = u192::mul96(*pdecLeft, *pdecRight);
     return dec_pack(prod, sc, neg, pdecResult);
@@ -1339,6 +1325,7 @@ static WINAPI HRESULT tt_VarDecDiv(const DECIMAL_ *pdecLeft, const DECIMAL_ *pde
     if (dec_is_zero(pdecRight)) return DISP_E_DIVBYZERO;
     if (dec_is_zero(pdecLeft)) {
         memset(pdecResult, 0, sizeof *pdecResult);
+        if (dec_is_neg(pdecLeft) != dec_is_neg(pdecRight)) pdecResult->sign = 0x80;   /* signed zero, as Win11 */
         return S_OK;
     }
 
@@ -1616,6 +1603,9 @@ static WINAPI HRESULT tt_VarR8Round(double dblIn, int cDecimals, double *pdblRes
         return S_OK;
     }
     *pdblResult = bank_round(scaled) / scale;
+#if !defined(__i386__)
+    *pdblResult += 0.0;   /* x64 Win11 rounds -0.0 to +0.0; x86 keeps the sign */
+#endif
     return S_OK;
 }
 

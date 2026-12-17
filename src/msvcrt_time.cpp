@@ -350,12 +350,18 @@ static CDECL int64_t tt__mktime64(ms_tm *t) { return crt_mktime(t, MAX_TIME64, t
 static CDECL int32_t tt__mktime32(ms_tm *t) { return (int32_t)crt_mktime(t, MAX_TIME32, true); }
 static CDECL int64_t tt__mkgmtime64(ms_tm *t) { return crt_mktime(t, MAX_TIME64, false); }
 static CDECL int32_t tt__mkgmtime32(ms_tm *t) { return (int32_t)crt_mktime(t, MAX_TIME32, false); }
-static CDECL int64_t ucrt__mktime64(ms_tm *t) { return crt_mktime(t, UCRT_GMTIME64_MAX, true); }
+/* the UCRT's common_mktime fails out-of-range dates with errno EINVAL, the fields untouched (Win11) */
+static CDECL int64_t ucrt__mktime64(ms_tm *t)
+{
+    int64_t r = crt_mktime(t, UCRT_GMTIME64_MAX, true);
+    if (r == -1) errno = EINVAL;
+    return r;
+}
 static CDECL int64_t ucrt__mkgmtime64(ms_tm *t)
 {
     if (!t) { crt_einval(); return -1; }
     int64_t r = fields_to_utc(t);
-    if (r < UCRT_GMTIME_MIN || r > UCRT_GMTIME64_MAX) return -1;
+    if (r < UCRT_GMTIME_MIN || r > UCRT_GMTIME64_MAX) { errno = EINVAL; return -1; }
     ms_tm n;
     gm_breakdown(r, &n);
     if (r < 0) n.tm_wday = (int)((r / 86400 + 4) % 7);

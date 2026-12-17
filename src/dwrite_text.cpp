@@ -5,11 +5,13 @@
  *    join the surrounding run, paired brackets take the script of their opening bracket, characters
  *    whose Script_Extensions include the run's script stay in it. Controls and line/paragraph
  *    separators are runs of their own with DWRITE_SCRIPT_SHAPES_NO_VISUAL. The script value is
- *    ICU's UScriptCode (opaque to callers; GetGlyphs maps it to the OpenType script).
+ *    ICU's UScriptCode (opaque to callers; GetGlyphs maps it to the OpenType script), except that
+ *    runs of only weak characters are 0 and no-visual runs 1: Windows' Unknown (Zzzz) and Common (Zyyy).
  *  - AnalyzeBidi: resolved levels from ICU's UAX #9 implementation, explicit levels from the
  *    embedding/override/isolate controls (rules X1-X8).
- *  - AnalyzeLineBreakpoints: ICU's line break iterator (UAX #14, with the locale's tailoring).
- *  - AnalyzeNumberSubstitution: the source's substitution ranges, passed to the sink.
+ *  - AnalyzeLineBreakpoints: ICU's line break iterator (UAX #14, with the locale's tailoring); range
+ *    edges next to more text are NEUTRAL (Windows takes no context from outside the range).
+ *  - AnalyzeNumberSubstitution: only the ASCII digit runs the source's substitution changes (as Windows).
  *  - GetGlyphs/GetGlyphPlacements: HarfBuzz when the host has it (loaded at run time like usp10's,
  *    so Arabic joining, Indic reordering, ligatures, marks, kerning and the caller's features work);
  *    without it (or for a face the program implements) the font's cmap with mirroring for RTL runs,
@@ -506,8 +508,8 @@ bool feature_args_ok(const DWRITE_TYPOGRAPHIC_FEATURES_ **features, const UINT32
     return true;
 }
 
-/* replace ASCII digits with the substitution's native digits; the native zero when any was replaced */
-char16_t substitute_digits(ws &text, IDWriteNumberSubstitution *subst, int script)
+/* the native zero that replaces ASCII digits in a run of this script, 0 for none */
+char16_t subst_zero(IDWriteNumberSubstitution *subst, int script)
 {
     auto ns = our_subst(subst);
     if (!ns) return 0;
@@ -518,6 +520,13 @@ char16_t substitute_digits(ws &text, IDWriteNumberSubstitution *subst, int scrip
         UErrorCode err = U_ZERO_ERROR;
         if (uscript_getScript(zero, &err) != script) return 0;
     }
+    return zero;
+}
+/* replace ASCII digits with the substitution's native digits; the native zero when any was replaced */
+char16_t substitute_digits(ws &text, IDWriteNumberSubstitution *subst, int script)
+{
+    char16_t zero = subst_zero(subst, script);
+    if (!zero) return 0;
     bool any = false;
     for (char16_t &c : text) if (c >= u'0' && c <= u'9') { c = (char16_t)(zero + (c - u'0')); any = true; }
     return any ? zero : 0;
@@ -604,15 +613,22 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
     HRESULT WINAPI AnalyzeNumberSubstitution(IDWriteTextAnalysisSource *src, UINT32 pos, UINT32 len, IDWriteTextAnalysisSink *sink) override
     {
         if (!src || !sink) return E_INVALIDARG;
-        UINT32 end = pos + len < pos ? UINT32_MAX : pos + len;
-        for (UINT32 p = pos; p < end;) {
-            UINT32 n = 0; IDWriteNumberSubstitution *s = NULL;
-            HRESULT hr = src->GetNumberSubstitution(p, &n, &s);
-            if (FAILED(hr)) return hr;
-            if (!n) { if (s) s->Release(); break; }
-            UINT32 m = std::min(n, end - p);
-            if (s) { hr = sink->SetNumberSubstitution(p, m, s); s->Release(); if (FAILED(hr)) return hr; }
-            p += m;
+        if (!len) return S_OK;
+        /* Windows reports only the ASCII digit runs whose digits the substitution replaces (as GetGlyphs would) */
+        ws t = dwrite_fetch_text(src, pos, len);
+        for (const ScriptRun &r : script_runs(t.data(), (UINT32)t.size())) {
+            for (UINT32 i = r.start, end = r.start + r.len; i < end;) {
+                if (t[i] < u'0' || t[i] > u'9') { i++; continue; }
+                UINT32 n = 0; IDWriteNumberSubstitution *s = NULL;
+                HRESULT hr = src->GetNumberSubstitution(pos + i, &n, &s);
+                if (FAILED(hr)) return hr;
+                UINT32 j = i + 1;
+                while (j < end && j - i < n && t[j] >= u'0' && t[j] <= u'9') j++;
+                if (s && subst_zero(s, r.script)) hr = sink->SetNumberSubstitution(pos + i, j - i, s);
+                if (s) s->Release();
+                if (FAILED(hr)) return hr;
+                i = j;
+            }
         }
         return S_OK;
     }
@@ -632,7 +648,7 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
             bp[i] = {};
             bp[i].breakConditionBefore = DWRITE_BREAK_MAY_NOT;   /* the first character too, as on Windows */
             bp[i].breakConditionAfter = DWRITE_BREAK_MAY_NOT;
-            bp[i].isWhitespace = u_hasBinaryProperty(c, UCHAR_WHITE_SPACE) && c != 0xA0 && c != 0x2007 && c != 0x202F;
+            bp[i].isWhitespace = u_hasBinaryProperty(c, UCHAR_WHITE_SPACE);   /* no-break spaces too (Win11) */
             bp[i].isSoftHyphen = c == 0xAD;
         }
         std::string loc = icu_locale(locale_at(src, pos));
@@ -645,6 +661,11 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
             if ((UINT32)b < n) bp[b].breakConditionBefore = cond;
         }
         ubrk_close(bi);
+        /* Windows: an edge of the range with more text beyond it has no condition of its own */
+        if (pos) bp[0].breakConditionBefore = DWRITE_BREAK_NEUTRAL;
+        const WCHAR *more = NULL; UINT32 more_n = 0;
+        if (n == len && pos + n > pos && !FAILED(src->GetTextAtPosition(pos + n, &more, &more_n)) && more && more_n)
+            bp[n - 1].breakConditionAfter = DWRITE_BREAK_NEUTRAL;
         return sink->SetLineBreakpoints(pos, n, bp.data());
     }
 
@@ -849,16 +870,8 @@ HRESULT dwrite_create_number_substitution(int method, const WCHAR *locale, BOOL 
     if (method < 0 || method > 4) return E_INVALIDARG;
     /* NONE ignores the locale (NULL and unknown tags are valid on Windows) */
     if (method != 2 /* NONE */ && !locale) return E_INVALIDARG;
+    /* Win11 accepts any other locale name, "" and unknown tags too (they get no native digits) */
     std::string tag = locale ? utf8(locale) : std::string();
-    if (method != 2 /* NONE */) {
-        /* the locale must name a known language */
-        std::string loc = icu_locale(tag);
-        char lang[ULOC_LANG_CAPACITY] = "";
-        UErrorCode err = U_ZERO_ERROR;
-        uloc_getLanguage(loc.c_str(), lang, sizeof lang, &err);
-        const char *iso3 = U_SUCCESS(err) && lang[0] ? uloc_getISO3Language(lang) : "";
-        if (!iso3 || !iso3[0]) return E_INVALIDARG;
-    }
     auto *s = new NumberSubst();
     s->method = method; s->locale = tag; s->ignore = ignore;
     *out = static_cast<IDWriteNumberSubstitution *>(s);

@@ -2491,3 +2491,19 @@ tests/wave_1014_abi_loader.c ^wave_1014_abi_loader\b
 tests/wave_1014_dll.c     ^wave_1014_abi_loader\b
 src/msvcrt*.cpp           ^(p3_crt_456|wave_1014_abi_loader)\b
 src/user32_display.cpp    ^wave_1014_abi_loader\b
+# wave_1015: Win11 26100 parity for Sweep Packs 69 and 70
+tests/wave_1015_sweep69_70.c ^wave_1015_sweep69_70\b
+src/dwrite_text.cpp       ^(dwrite|text_msi_wmi_609|wave_1015_sweep69_70)\b
+src/dwrite_analysis.cpp   ^(dwrite|wave_1015_sweep69_70)\b
+src/oleaut32_var.cpp      ^(oleaut32|p3_com_oleaut_451|wave_947|wave_1015_sweep69_70)\b
+src/crypt_cmsg.cpp        ^(crypt32|wave_1015_sweep69_70)\b
+src/crypt_cmsg_encode.cpp ^(crypt32|wave_1015_sweep69_70)\b
+src/crypt_cmsg_param.cpp  ^(crypt32|wave_1015_sweep69_70)\b
+src/crypt_cmsg_internal.h ^(crypt32|wave_1015_sweep69_70)\b
+src/menu.cpp              ^(user32ext|nonclient|user32_docgaps|wave_1015_sweep69_70)\b
+src/user32_ext.cpp        ^(user32ext|ansicompat|wave_859b|wave_1015_sweep69_70)\b
+src/gdi_dc.cpp            ^(gdi|wave_1015_sweep69_70)\b
+src/pathcch.cpp           ^(pathcch|shlwapi|wave_1015_sweep69_70)\b
+src/ws2_32_sock.cpp       ^(sockets|sockmsg|sockext|sockrobust|wave_841|wave_933|wave_1015_sweep69_70)\b
+src/kernel32_p3_ext.cpp   ^(p3_kernel_453|wave_880b|wave_1015_sweep69_70)\b
+src/msvcrt_time.cpp       ^(crtconf|crtext|wave_945|wave_1015_sweep69_70)\b

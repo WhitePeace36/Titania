@@ -631,16 +631,22 @@ static void test_text_analysis(IDWriteFactory *f, IDWriteFontCollection *coll, I
     CHECK(IDWriteFactory_CreateNumberSubstitution(f, DWRITE_NUMBER_SUBSTITUTION_METHOD_NONE, L"en-us", FALSE, &ns) == S_OK && ns);
     CHECK(IDWriteFactory_CreateNumberSubstitution(f, DWRITE_NUMBER_SUBSTITUTION_METHOD_NONE, L"dummy", FALSE, &ns2) == S_OK && ns2);
     if (ns2) IDWriteNumberSubstitution_Release(ns2);
-    ns2 = (IDWriteNumberSubstitution *)(INT_PTR)1;
-    CHECK(IDWriteFactory_CreateNumberSubstitution(f, DWRITE_NUMBER_SUBSTITUTION_METHOD_CONTEXTUAL, L"dummy", FALSE, &ns2) == E_INVALIDARG && !ns2);
+    /* Win11 26100 takes an unknown locale for every method (Sweep 69 dwrite_ana) */
+    CHECK(IDWriteFactory_CreateNumberSubstitution(f, DWRITE_NUMBER_SUBSTITUTION_METHOD_CONTEXTUAL, L"dummy", FALSE, &ns2) == S_OK && ns2);
+    if (ns2) { IDWriteNumberSubstitution_Release(ns2); ns2 = NULL; }
     CHECK(IDWriteFactory_CreateNumberSubstitution(f, DWRITE_NUMBER_SUBSTITUTION_METHOD_TRADITIONAL + 1, L"en-us", FALSE, &ns2) == E_INVALIDARG);
     CHECK(IDWriteFactory_CreateNumberSubstitution(f, DWRITE_NUMBER_SUBSTITUTION_METHOD_CONTEXTUAL, NULL, FALSE, &ns2) == E_INVALIDARG);
     CHECK(IDWriteFactory_CreateNumberSubstitution(f, DWRITE_NUMBER_SUBSTITUTION_METHOD_NONE, NULL, FALSE, &ns2) == S_OK && ns2);
     if (ns2) { IDWriteNumberSubstitution_Release(ns2); ns2 = NULL; }
     CHECK(IDWriteFactory_CreateNumberSubstitution(f, DWRITE_NUMBER_SUBSTITUTION_METHOD_NONE, L"en-us", FALSE, NULL) == E_INVALIDARG);
-    /* AnalyzeNumberSubstitution reports the source's ranges */
+    /* AnalyzeNumberSubstitution reports only digit runs the substitution changes (Win11 26100): none with METHOD_NONE */
     set_text(L"abc 123"); src_subst = ns; nsubst_calls = 0;
-    CHECK(IDWriteTextAnalyzer_AnalyzeNumberSubstitution(a, &source, 2, 3, &asink) == S_OK && nsubst_calls == 1 && subst_pos == 2 && subst_len == 3 && subst_seen == ns);
+    CHECK(IDWriteTextAnalyzer_AnalyzeNumberSubstitution(a, &source, 2, 3, &asink) == S_OK && nsubst_calls == 0);
+    IDWriteNumberSubstitution *nat = NULL;
+    CHECK(IDWriteFactory_CreateNumberSubstitution(f, DWRITE_NUMBER_SUBSTITUTION_METHOD_NATIONAL, L"ar-eg", FALSE, &nat) == S_OK && nat);
+    src_subst = nat; nsubst_calls = 0;
+    CHECK(IDWriteTextAnalyzer_AnalyzeNumberSubstitution(a, &source, 0, src_len, &asink) == S_OK && nsubst_calls == 1 && subst_pos == 4 && subst_len == 3 && subst_seen == nat);
+    if (nat) IDWriteNumberSubstitution_Release(nat);
     src_subst = NULL; nsubst_calls = 0;
     CHECK(IDWriteTextAnalyzer_AnalyzeNumberSubstitution(a, &source, 0, src_len, &asink) == S_OK && nsubst_calls == 0);
     if (ns) IDWriteNumberSubstitution_Release(ns);

@@ -219,7 +219,12 @@ BOOL encode_get_param(msg_t *m, DWORD type, DWORD index, void *buf, DWORD *len)
 BOOL decode_get_param(msg_t *m, DWORD type, DWORD index, void *buf, DWORD *len)
 {
     if (type == P_TYPE) return dword_out(m->type, buf, len);
-    if (!m->started || (!m->done && !m->streamed)) return fail(E_INVALID_MSG_TYPE);   /* nothing decoded yet */
+    if (!m->started || (!m->done && !m->streamed)) {   /* nothing decoded yet */
+        /* Win11 faults reading the missing content of a data or digested message; a signed one has none */
+        if (type == P_CONTENT && (m->type == M_DATA || m->type == M_HASHED)) return fail(STATUS_ACCESS_VIOLATION_);
+        if (type == P_CONTENT && m->type == M_SIGNED) return fail(ERROR_INVALID_DATA_);
+        return fail(E_INVALID_MSG_TYPE);
+    }
     if (!m->done) {   /* streamed and not complete: what has been decoded so far */
         bool ready = m->type == M_ENVELOPED ? m->have_recipients && type != P_UNPROTECTED_ATTR && (type != P_ENVELOPE_ALG || m->have_ce) : false;
         if (!ready && type != P_INNER) return fail(E_STREAM_NOT_READY);
@@ -520,6 +525,7 @@ static WINAPI BOOL tt_CryptMsgControl(void *h, DWORD flags, DWORD ctrl, const vo
         if (m->type != M_HASHED) return fail(E_INVALID_MSG_TYPE);
         if (!m->done) return fail(STATUS_ACCESS_VIOLATION_);   /* Windows faults on an empty message */
         if (!m->hash.c) return fail(NTE_BAD_ALGID_);
+        if (m->hash.final().size() != m->digest.size()) return FALSE;   /* Win11 sets no error for a digest of another size */
         if (m->hash.final() != m->digest) return fail(E_HASH_VALUE);
         return TRUE;
     case 2: {   /* CMSG_CTRL_DECRYPT */

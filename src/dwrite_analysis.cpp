@@ -225,6 +225,10 @@ const ScriptInfo *script_info(UINT16 script)
             for (size_t i = 0; name && i < sizeof SCRIPTS / sizeof *SCRIPTS; i++)
                 if (!strcmp(SCRIPTS[i].iso, name)) { v[sc] = (INT16)i; break; }
         }
+        /* Windows' script ids 0 and 1 are Unknown and Common: AnalyzeScript reports runs of only Common
+         * characters as 0 (USCRIPT_COMMON) and no-visual runs as 1 (USCRIPT_INHERITED), as Windows does */
+        v[USCRIPT_COMMON] = 0;
+        v[USCRIPT_INHERITED] = 1;
         return v;
     }();
     if (script < index.size()) return &SCRIPTS[index[script]];

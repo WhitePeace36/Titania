@@ -137,7 +137,8 @@ static WINAPI HANDLE tt_LoadAcceleratorsA(HINSTANCE inst, LPCSTR name)
 }
 static WINAPI HANDLE tt_CreateAcceleratorTableW(const ACCEL_ *a, int n)
 {
-    if (!a || n <= 0 || n > 32767) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (n <= 0 || n > 32767) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (!a) return nullptr;   /* Win11: NULL with a valid count fails without an error code */
     if (!tt_mem_readable(a, (size_t)n * sizeof(ACCEL_))) { tt_set_last_error(ERROR_NOACCESS); return nullptr; }
     std::vector<ACCEL_> v(a, a + n);
     for (ACCEL_ &e : v) e.fVirt &= 0x7Fu;

@@ -587,7 +587,8 @@ bool element(msg_t *m, role parent, unsigned index, const tlv &t)
     switch (parent) {
     case R_CI:
         if (index != 0 || t.tag != 0x06) return fail(E_ASN1_BADTAG);
-        return set_type_from_oid(m, oid_decode(t.v, t.len));
+        if (!set_type_from_oid(m, oid_decode(t.v, t.len))) m->bad_oid = true;   /* reported after the [0] is checked */
+        return true;
     case R_SD:
         if (index == 0) {
             if (t.tag != 0x02 || t.len > 4) return fail(E_ASN1_BADTAG);
@@ -697,7 +698,7 @@ char child_kind(msg_t *m, role parent, unsigned index, BYTE tag, role *r)
     switch (parent) {
     case R_TOP:
         if (index) return 'x';
-        if (!m->type) { if (tag != 0x30) return 'x'; *r = R_CI; return 'd'; }
+        if (!m->open_type) { if (tag != 0x30) return 'x'; *r = R_CI; return 'd'; }   /* (a failed update may have left a type) */
         [[fallthrough]];   /* a typed message is its bare content */
     case R_CI_X:
         if (parent == R_CI_X && index) return 'x';
@@ -761,7 +762,10 @@ bool frame_end(msg_t *m, const frame &f)
     /* the elements a SEQUENCE cannot do without (f.index: how many children came) */
     unsigned need = 0;
     switch (f.r) {
-    case R_CI: case R_SD: need = f.r == R_CI ? 2 : 3; break;   /* contentType + content; version, digestAlgorithms, encapContentInfo */
+    case R_CI: case R_SD:   /* contentType + content; version, digestAlgorithms, encapContentInfo */
+        if (f.r == R_CI && m->bad_oid) return fail(E_INVALID_MSG_TYPE);
+        need = f.r == R_CI ? 2 : 3;
+        break;
     case R_CI_X: case R_ENCAP_X: case R_DCI_X: case R_ENCAP: case R_DCI: need = 1; break;
     case R_ECI: need = 2; break;
     case R_DD: need = 4; break;
@@ -823,7 +827,11 @@ bool walk(msg_t *m, bool final)
         }
         BYTE tag; size_t hl, len; bool indef;
         int h = ber_header(p, avail, &tag, &hl, &len, &indef, &err);
-        if (h < 0) return fail(err);
+        if (h < 0) {
+            role rr;   /* Windows checks the tag before the length */
+            if (err == E_ASN1_CORRUPT && child_kind(m, f.r, f.index, p[0], &rr) == 'x') err = E_ASN1_BADTAG;
+            return fail(err);
+        }
         if (!h) break;
         /* lengths up to 2^32 - 1: compared without adding (32-bit size_t) */
         if (!f.indef && f.r != R_TOP && !indef && (hl > f.left || len > f.left - hl)) return fail(E_ASN1_CORRUPT);
@@ -858,6 +866,8 @@ bool walk(msg_t *m, bool final)
         }
         if (r == R_ENCAP) m->encap_start = m->abs - hl;
         if (r == R_CI) m->had_ci = true;
+        if (r == R_CI_X && !indef && !len) return fail(E_ASN1_CORRUPT);   /* an empty [0] EXPLICIT */
+        if (r == R_CI_X && m->bad_oid) return fail(E_INVALID_MSG_TYPE);
         if (m->stack.size() > 32) return fail(E_ASN1_CORRUPT);   /* chunks in chunks in chunks...: no unbounded nesting */
         m->stack.push_back(frame{ r, indef, len, 0 });
     }

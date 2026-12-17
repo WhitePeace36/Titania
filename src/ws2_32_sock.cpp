@@ -638,7 +638,7 @@ static const sockopt_desc k_sol_opts[] = {
     { 0x0020,  SO_BROADCAST,  K_INT,     OF_USER | OF_TYPE_PREPROBE | OF_UDP_ONLY | OF_TYPE_NOP | OF_GET_BOOL | OF_SOL_BOOL }, /* SO_BROADCAST */
     { 0x0080,  SO_LINGER,     K_LINGER,  OF_USER | OF_TCP_ONLY | OF_TYPE_NOP | OF_GET_DWORD },                           /* SO_LINGER */
     { ~0x0080, SO_LINGER,     K_SPECIAL, OF_USER | OF_TCP_ONLY | OF_TYPE_NOP | OF_GET_BOOL | OF_SOL_BOOL },              /* SO_DONTLINGER */
-    { 0x0100,  SO_OOBINLINE,  K_INT,     OF_USER | OF_GET_BOOL | OF_SOL_BOOL },                                          /* SO_OOBINLINE */
+    { 0x0100,  SO_OOBINLINE,  K_INT,     OF_USER | OF_TCP_ONLY | OF_TYPE_NOP | OF_GET_BOOL | OF_SOL_BOOL },             /* SO_OOBINLINE: no urgent data on UDP */
     { 0x1001,  SO_SNDBUF,     K_INT,     OF_USER | OF_GET_DWORD },                                                       /* SO_SNDBUF */
     { 0x1002,  SO_RCVBUF,     K_INT,     OF_USER | OF_GET_DWORD },                                                       /* SO_RCVBUF */
     { 0x1005,  0,             K_TIMEO,   OF_USER | OF_GET_DWORD },                                                       /* SO_SNDTIMEO */
@@ -800,6 +800,14 @@ static bool sockopt_type_mismatch(const sockopt_desc *d, int type)
     return false;
 }
 static uint32_t emu_key(int level, int opt) { return ((uint32_t)level << 16) ^ (uint32_t)opt; }
+/* an IPv6 socket without dual-stack (Windows' default): it has no IPv4 TTL */
+static bool v6_only(const tt_sock *s, int fd)
+{
+    if (s->family != AF_INET6) return false;
+    int on = 1; socklen_t n = sizeof on;
+    return getsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &on, &n) || on;
+}
+static bool is_ttl_opt(int level, int opt) { return (level == 0 || level == 41) && opt == 4; }   /* IP_TTL, IPV6_UNICAST_HOPS */
 static bool emu_find(tt_sock *s, int level, int opt, int *v)
 {
     tt::ScopedLock l(s->m);
@@ -902,6 +910,8 @@ static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int le
             set_wsa(WSAEINVAL); return SOCKET_ERROR;
         }
     }
+    /* Win11: IP_TTL on an IPv6-only socket is WSAEINVAL (getsockopt reads back the hop limit) */
+    if (level == 0 && opt == 4 && v6_only(r.s, s)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     int ho = d->ho, kind = d->kind;
     bool v6_emu = (level == 41 && r.s->family == AF_INET);
     bool sol_bool = (d->flags & OF_SOL_BOOL) != 0;
@@ -910,7 +920,8 @@ static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int le
     int v = 0;
     if (len <= 0) {
         if (sol_bool || (kind == K_RAW && len == 0)) {
-            v = 0;
+            /* Win11 still takes a BOOL's first byte when optlen is 0 */
+            v = sol_bool && !len && user_readable(val, 1) ? *(const unsigned char *)val != 0 : 0;
         } else if (len < 0 && level == 0xFFFF && !byte_bool && (dword_only || opt == 0x0080 /* SO_LINGER */)) {
             return 0; /* Windows ignores negative optlen on SOL_SOCKET 4-byte options (sock.c:1596) */
         } else {
@@ -960,8 +971,12 @@ static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int le
     case K_INT:
         if (hl == SOL_SOCKET && ho == SO_ERROR) { emu_set(r.s, 0xFFFF, 0x1007, v); return 0; }
         if (hl == IPPROTO_IP && ho == IP_TOS && (v < 0 || v > 255)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
-        if ((hl == IPPROTO_IP && ho == IP_TTL) || (hl == IPPROTO_IPV6 && ho == IPV6_UNICAST_HOPS)) {
-            if (v == 0) v = -1;   /* Windows accepts TTL/hops 0; Linux rejects 0 with EINVAL */
+        if (is_ttl_opt(level, opt)) {
+            bool def = v == 0;
+            if (def) v = -1;   /* Windows accepts TTL/hops 0; Linux rejects 0 with EINVAL */
+            if (sso(s, hl, ho, &v, sizeof v)) return SOCKET_ERROR;
+            emu_set(r.s, level, opt, !def);   /* set: getsockopt reports the host value instead of Windows' default */
+            return 0;
         }
         if (hl == IPPROTO_IPV6 && ho == IPV6_MULTICAST_LOOP) v = v != 0;
         if (hl == SOL_SOCKET && (ho == SO_SNDBUF || ho == SO_RCVBUF)) {
@@ -1126,6 +1141,7 @@ static int getsockopt_impl(SOCKET h, int level, int opt, char *val, int *len)
         }
         return put_val(ev);
     }
+    if (level == 0 && opt == 4 && v6_only(r.s, s)) { level = 41; hl = IPPROTO_IPV6; ho = IPV6_UNICAST_HOPS; }   /* IP_TTL: the hop limit */
     int v = 0;
     switch (kind) {
     case K_TIMEO: return put_val((int)(opt == 0x1005 ? r.s->snd_ms : r.s->rcv_ms));
@@ -1181,6 +1197,8 @@ static int getsockopt_impl(SOCKET h, int level, int opt, char *val, int *len)
         } else if (host_int(hl, ho, &v)) return SOCKET_ERROR;
         if (ho == SO_TYPE && hl == SOL_SOCKET) v = r.s->type;
         if (hl == SOL_SOCKET && (ho == SO_RCVBUF || ho == SO_SNDBUF) && !emu_find(r.s, level, opt, &v)) v = 65536;
+        int set = 0;
+        if (is_ttl_opt(level, opt) && !(emu_find(r.s, level, opt, &set) && set)) v = 128;   /* Windows' DefaultTTL, Linux's is 64 */
         return put_val(v);
     }
     }
@@ -1189,7 +1207,7 @@ static int getsockopt_impl(SOCKET h, int level, int opt, char *val, int *len)
     case 0x0004: if (host_int(SOL_SOCKET, SO_REUSEADDR, &v)) return SOCKET_ERROR; return put_val(v != 0);
     case ~0x0004: return put_val(emu_get(r.s, 0xFFFF, ~0x0004) != 0);
     case ~0x0080: { struct linger l; socklen_t n = sizeof l; if (getsockopt(s, SOL_SOCKET, SO_LINGER, &l, &n)) return fail(); return put_val(!l.l_onoff); }
-    case 0x2003: return put_val(r.s->type == SOCK_STREAM ? -1 : 65507);   /* SO_MAX_MSG_SIZE */
+    case 0x2003: return put_val(r.s->type == SOCK_STREAM ? -1 : r.s->family == AF_INET6 ? 65527 : 65507);   /* SO_MAX_MSG_SIZE: 65535 - UDP (- IPv4) header */
     case 0x7009: case 0x700A: return put_val(r.s->type == SOCK_STREAM ? 0 : 65467);   /* SO_MAXDG, SO_MAXPATHDG */
     case 0x700C: return put_val(r.s->type == SOCK_STREAM && r.s->state == ST_CONNECTED ? (int)(time(nullptr) - r.s->connected_at) : -1);   /* SO_CONNECT_TIME */
     case 0x2005: {   /* SO_PROTOCOL_INFOW: does not overwrite *len on short buffer */
@@ -1252,7 +1270,14 @@ WINAPI int tt_ws2::tt_ioctlsocket(SOCKET h, LONG cmd, ULONG *arg)
         r.s->nonblock = *arg != 0;
         set_wsa(0);
         return 0;
-    case FIONREAD_W: { int n = 0; if (ioctl(r.fd, FIONREAD, &n)) return fail(); *arg = (ULONG)n; set_wsa(0); return 0; }
+    case FIONREAD_W: {
+        int n = 0, rb = 0;
+        if (ioctl(r.fd, FIONREAD, &n)) return fail();
+        /* a datagram socket reports no more than the SO_RCVBUF the program set (Win11: 1 for a 155-byte datagram
+         * with SO_RCVBUF 1) */
+        if (r.s->type == SOCK_DGRAM && n > 0 && emu_find(r.s, 0xFFFF, 0x1002, &rb) && rb > 0 && n > rb) n = rb;
+        *arg = (ULONG)n; set_wsa(0); return 0;
+    }
     case SIOCATMARK_W: {   /* TRUE: no OOB data waiting (bug: it returned Linux's "at the mark", FALSE without any OOB data) */
         if (r.s->type != SOCK_STREAM) { *arg = 1; set_wsa(0); return 0; }
         __atomic_store_n(&r.s->oob_used, true, __ATOMIC_RELAXED);

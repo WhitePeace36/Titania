@@ -3560,8 +3560,9 @@ static void test_cmsg_controls(PCCERT_CONTEXT leaf, PCCERT_CONTEXT inter)
     static const BYTE bad_signed[] = { 0x30, 0x0f, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02, 0xa0, 0x02, 0x04, 0x00 };
     h = CryptMsgOpenToDecode(ENC, 0, 0, 0, NULL, NULL);
     CHECKERR(CryptMsgUpdate(h, bad_signed, sizeof bad_signed, TRUE), CRYPT_E_ASN1_BADTAG);   /* signed, but no SignedData in it */
-    /* bug: the reset kept the type the failed update had read, so the next message was taken as bare signed content */
-    CHECK(param_dword(h, CMSG_TYPE_PARAM) == 0);
+    /* Win11 keeps the type the failed update read; the next message is still a whole ContentInfo (bug: it was taken
+     * as bare signed content) */
+    CHECK(param_dword(h, CMSG_TYPE_PARAM) == CMSG_SIGNED);
     CHECK(CryptMsgUpdate(h, data_msg, sizeof data_msg, TRUE) && param_dword(h, CMSG_TYPE_PARAM) == CMSG_DATA);
     CryptMsgClose(h);
     h = CryptMsgOpenToDecode(ENC, 0, CMSG_SIGNED, 0, NULL, NULL);

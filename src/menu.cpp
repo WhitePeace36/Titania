@@ -459,8 +459,12 @@ static WINAPI BOOL tt_CheckMenuRadioItem(HMENU h, UINT first, UINT last, UINT ch
     tt::ScopedLock l(menu_lock);
     menu *o = nullptr; int kf = 0;
     bool bypos = (flags & MF_BYPOSITION_) != 0;
+    /* FALSE with an item of [first, last] missing: ERROR_MENU_ITEM_NOT_FOUND; FALSE with check outside the range:
+     * no error (Win11) */
+    auto not_found = [] { tt_set_last_error(1456 /* ERROR_MENU_ITEM_NOT_FOUND */); return FALSE; };
     if (bypos) {
-        if (first > last || first >= m->items.size()) return FALSE;
+        if (first > last) return FALSE;
+        if (first >= m->items.size()) return not_found();
         size_t end = std::min((size_t)last, m->items.size() - 1);
         bool checked = false;
         for (size_t k = first; k <= end; k++) {
@@ -469,12 +473,13 @@ static WINAPI BOOL tt_CheckMenuRadioItem(HMENU h, UINT first, UINT last, UINT ch
             if (k == check) { i.state |= 8; i.type |= 0x200; /* MFT_RADIOCHECK */ checked = true; }
             else i.state &= ~8u;
         }
-        return checked ? TRUE : FALSE;
+        if (checked) return TRUE;
+        return last >= m->items.size() ? not_found() : FALSE;
     }
     if (first > last) return FALSE;
     /* MF_BYCOMMAND: locate the menu containing first (or any item in [first, last] if first isn't exact) */
     if (!find_item(m.get(), first, false, &o, &kf)) {
-        if (!find_item(m.get(), check, false, &o, &kf)) return FALSE;
+        if (!find_item(m.get(), check, false, &o, &kf)) return not_found();
     }
     bool checked = false;
     for (item &i : o->items) {
@@ -484,17 +489,32 @@ static WINAPI BOOL tt_CheckMenuRadioItem(HMENU h, UINT first, UINT last, UINT ch
             else i.state &= ~8u;
         }
     }
-    return checked ? TRUE : FALSE;
+    if (checked) return TRUE;
+    if ((size_t)(last - first) >= o->items.size()) return not_found();   /* more IDs than items: one is missing */
+    for (UINT id = first;; id++) {
+        bool found = false;
+        for (const item &i : o->items) if (i.id == id) { found = true; break; }
+        if (!found) return not_found();
+        if (id == last) break;
+    }
+    return FALSE;
+}
+/* failure (Win11): an empty buffer, ERROR_INVALID_PARAMETER for a bad menu, ERROR_MENU_ITEM_NOT_FOUND for a bad item */
+template <class C> static int menu_string_fail(C *buf, int n, DWORD err)
+{
+    if (buf && n > 0) buf[0] = 0;
+    tt_set_last_error(err);
+    return 0;
 }
 static WINAPI int tt_GetMenuStringW(HMENU h, UINT pos, LPWSTR buf, int n, UINT flags)
 {
     MenuRef m = get_menu(h);
-    if (!m) return 0;
+    if (!m) return menu_string_fail(buf, n, ERROR_INVALID_PARAMETER);
     std::u16string text;
     {
         tt::ScopedLock l(menu_lock);
         item *i = find_item(m.get(), pos, flags & MF_BYPOSITION_);
-        if (!i) return 0;
+        if (!i) return menu_string_fail(buf, n, 1456 /* ERROR_MENU_ITEM_NOT_FOUND */);
         text = i->text;
     }
     int len = (int)text.size();
@@ -604,6 +624,10 @@ static bool set_info_prep(menu *owner, item *i, const MiiPrep &p)
     if (f & MIIM_DATA_) i->data = mi->dwItemData;
     if (f & MIIM_BITMAP_) i->bmp = mi->hbmpItem;
     if (!i->has_text && !(i->type & MF_OWNERDRAW_) && !i->bmp) i->type |= MF_SEPARATOR_;   /* nothing to show: a separator, as on Windows */
+    if (i->type & MF_SEPARATOR_) {   /* a separator is grayed and disabled, never radio-checked or right-justified (Win11) */
+        i->type &= ~(0x200u /* MFT_RADIOCHECK */ | 0x4000u /* MFT_RIGHTJUSTIFY */);
+        i->state |= 3u;
+    }
     owner->laid_out = false;
     return true;
 }
@@ -2266,12 +2290,12 @@ static WINAPI BOOL tt_SetMenuItemBitmaps(HMENU h, UINT pos, UINT flags, HANDLE u
 static WINAPI int tt_GetMenuStringA(HMENU h, UINT pos, LPSTR buf, int n, UINT flags)
 {
     MenuRef m = get_menu(h);
-    if (!m) return 0;
+    if (!m) return menu_string_fail(buf, n, ERROR_INVALID_PARAMETER);
     std::u16string text;
     {
         tt::ScopedLock l(menu_lock);
         item *i = find_item(m.get(), pos, flags & MF_BYPOSITION_);
-        if (!i) return 0;
+        if (!i) return menu_string_fail(buf, n, 1456 /* ERROR_MENU_ITEM_NOT_FOUND */);
         text = i->text;
     }
     tt::A8 s((const WCHAR *)text.c_str());
