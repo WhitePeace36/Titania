@@ -2136,6 +2136,7 @@ HRESULT EvrDisplay::RepaintVideo()
 HRESULT EvrDisplay::GetCurrentImage(BITMAPINFOHEADER_ *bih, BYTE **dib, DWORD *size, LONGLONG *time)
 {
     if (!bih || !dib || !size) return E_POINTER;
+    *dib = nullptr; *size = 0;
     if (bih->biSize != sizeof *bih) return E_INVALIDARG;
     tt::ScopedLock l(r->frame_lock_);
     if (r->frame_.empty()) return E_FAIL;
@@ -2528,6 +2529,7 @@ public:
     {
         reclaim(false);
         WAVEHDR_ *h = (WAVEHDR_ *)malloc(sizeof *h + n);
+        if (!h) return;
         memset(h, 0, sizeof *h);
         h->lpData = (char *)(h + 1);
         memcpy(h->lpData, p, n);

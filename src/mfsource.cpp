@@ -2195,10 +2195,17 @@ class SourceResolver final : public tt::Com<SourceResolver, IMFSourceResolver_> 
     {
         if (cancel) *cancel = nullptr;
         if (!cb) return E_POINTER;
-        ResolverResult *res = new ResolverResult;
+        ResolverResult *res = new (std::nothrow) ResolverResult;
+        if (!res) return E_OUTOFMEMORY;
         WCHAR *copy = nullptr;
-        if (url) { size_t n = (tt_wcslen(url) + 1) * sizeof(WCHAR); copy = (WCHAR *)malloc(n); memcpy(copy, url, n); }
-        Job *j = new Job{ this, copy, bs, props, flags, res, cb, state };
+        if (url) {
+            size_t n = (tt_wcslen(url) + 1) * sizeof(WCHAR);
+            copy = (WCHAR *)malloc(n);
+            if (!copy) { res->Release(); return E_OUTOFMEMORY; }
+            memcpy(copy, url, n);
+        }
+        Job *j = new (std::nothrow) Job{ this, copy, bs, props, flags, res, cb, state };
+        if (!j) { free(copy); res->Release(); return E_OUTOFMEMORY; }
         AddRef(); cb->AddRef(); if (state) state->AddRef(); if (bs) bs->AddRef(); if (props) props->AddRef();
         if (cancel) { *cancel = res; res->AddRef(); }
         tt_mf_queue_work(run, j);
