@@ -10,13 +10,15 @@ DIR holds the exact binaries .github/workflows/win-upstream.yml built and ran: b
 win-upstream-results branch (gen/winoracle/replay.py fetch --branch win-upstream-results --out DIR). On Windows
 they run natively; elsewhere under build/titania (x64) or build32/titania (x86) in gen/wtest/run.py's bwrap sandbox
 (replay.py's sandbox_cmd). Each program runs alone, in a fresh empty directory, with a watchdog of --timeout s.
-TSV: "#oracle v2 suite=S arch=A os=V", then key<TAB>PASS|FAIL|SKIP|CRASH|TIMEOUT<TAB>-<TAB>-<TAB>detail. A PASS
+TSV: "#upstream-oracle v1 suite=S arch=A os=V" (its own header: gen/winoracle/replay.py rejects it, its statuses
+differ), then key<TAB>PASS|FAIL|SKIP|CRASH|TIMEOUT<TAB>-<TAB>-<TAB>detail. A PASS
 row's detail is "-" or deterministic (diff compares it); otherwise it is the first line that says what went wrong.
   go:     go.<pkg>.<Test[/sub]> from -test.v, <pkg> from the exe name (os_exec.test.exe: os_exec); go.<pkg>.@exit
   sqlite: sqlite.speedtest1[-wal].<step> and .verify (result hash), sqlite.vfs.<case>
           (tools/win_probe/upstream/sqlite_vfs_oracle.c), sqlite.mptest.<script>; <program>.@exit for each run
 diff: BUG = Windows PASS and Titania not PASS (or no row, or another PASS detail); PASS; WIN_FAIL = Windows did not
-pass (not actionable). Exit 0: a work queue, not a gate. run-* exit 1 when a program did not start.
+pass (not actionable). Exit 0: a work queue, not a gate. run-* exit 1 without writing the TSV (and remove an old
+one) when a program did not start, so a partial run never replaces complete results.
 """
 import argparse, os, platform, re, shutil, subprocess, sys, tempfile, time
 
@@ -26,6 +28,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, HERE)
 from run_winetest import kill_tree, windows_setup    # noqa: E402
 
+HEADER = '#upstream-oracle v1'
 LOG_MAX = 64 << 20    # bytes: a program that prints more is stopped, as by the timeout
 STATUSES = ('PASS', 'FAIL', 'SKIP', 'CRASH', 'TIMEOUT')
 NOT_REACHED = 'not reached: the binary timed out'
@@ -202,14 +205,16 @@ def run_suite(a, suite, jobs):
         rows += got
         print('%s: exit %s%s, %.1f s, %s' % (label, code, ' (timeout)' if timed_out else '', time.time() - start,
               ' '.join('%s=%d' % (s, n) for s in STATUSES for n in [sum(r[1] == s for r in got)] if n)), flush=True)
+    if missing:     # e.g. Defender quarantined an exe: fail, and publish no TSV that lacks its rows
+        if os.path.exists(a.out):
+            os.remove(a.out)
+        sys.exit('%d programs did not start, no TSV written: %s' % (len(missing), ' '.join(missing)))
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     with open(a.out, 'w', newline='\n') as f:
-        f.write('#oracle v2 suite=%s arch=%s os=%s\n' % (suite, a.arch,
+        f.write('%s suite=%s arch=%s os=%s\n' % (HEADER, suite, a.arch,
                 platform.version() if os.name == 'nt' else 'titania'))
         f.writelines('%s\t%s\t-\t-\t%s\n' % r for r in rows)
     print('%s: %d rows -> %s' % (suite, len(rows), a.out))
-    if missing:     # e.g. Defender quarantined an exe: the job must not look green
-        sys.exit('%d programs did not start: %s' % (len(missing), ' '.join(missing)))
 
 
 def cmd_run_go(a):
@@ -242,6 +247,8 @@ def load(path):
     """-> {key: (status, detail)} in file order"""
     rows = {}
     with open(path, errors='replace') as f:
+        if not f.readline().startswith(HEADER + ' '):
+            sys.exit('%s: not a run_upstream.py TSV (no "%s" header)' % (path, HEADER))
         for line in f:
             c = line.rstrip('\r\n').split('\t')
             if not line.startswith('#') and len(c) >= 2:
@@ -379,8 +386,26 @@ def selftest():
     with tempfile.TemporaryDirectory() as tmp:
         tsv = os.path.join(tmp, 'w.tsv')
         with open(tsv, 'w') as f:
-            f.write('#oracle v2 suite=go arch=x64 os=10.0.26100\ngo.os.A\tPASS\t-\t-\t-\ngo.os.B\tSKIP\t-\t-\twhy\n')
+            f.write(HEADER + ' suite=go arch=x64 os=10.0.26100\ngo.os.A\tPASS\t-\t-\t-\ngo.os.B\tSKIP\t-\t-\twhy\n')
         assert load(tsv) == {'go.os.A': ('PASS', '-'), 'go.os.B': ('SKIP', 'why')}
+        with open(tsv, 'w') as f:     # a win-probe TSV: other statuses
+            f.write('#oracle v2 suite=go arch=x64 os=10.0.26100\ngo.os.A\tOK\t-\t-\t-\n')
+        try:
+            load(tsv)
+            raise AssertionError('a win-probe TSV loaded')
+        except SystemExit:
+            pass
+        # a program that did not start: exit 1, no TSV, and the old one is gone (it would be published or diffed)
+        g = globals()
+        saved, g['host'] = g['host'], lambda a, d: (None, None, None)
+        try:
+            run_suite(argparse.Namespace(dir=tmp, arch='x64', logs=tmp, out=tsv, timeout=10), 'go',
+                      [('gone', 'gone.test.exe', [], None)])
+            raise AssertionError('run_suite went on without gone.test.exe')
+        except SystemExit as e:
+            assert 'gone' in str(e) and not os.path.exists(tsv), e
+        finally:
+            g['host'] = saved
         log = os.path.join(tmp, 'p.log')
         py = [sys.executable, '-I', '-c']
         assert run_prog(py + ['import os, sys; print(os.listdir(".")); sys.exit(3)'], log, 10) == (3, False)

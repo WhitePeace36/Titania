@@ -17,6 +17,7 @@ permissions:
   contents: read
 env:
   GO_VERSION: '1.27.5'
+  GO_SHA256: 'd32fac0b088b92c35df5c230fd5e8a71f3b68c5196c5c53dd349cbcb989e1847'   # go1.27.5.windows-amd64.zip, go.dev/dl/?mode=json
   GO_PKGS: 'os os/exec path/filepath sync time syscall internal/poll net runtime'
   SQLITE_URL: 'https://www.sqlite.org/2024'
   SQLITE_VERSION: '3470200'    # 3.47.2
@@ -40,11 +41,20 @@ jobs:
       - name: run_upstream.py selftest
         run: python -I tools/win_probe/run_upstream.py selftest
 
-      - if: matrix.suite == 'go'
-        uses: actions/setup-go@v5
-        with:
-          go-version: ${{ env.GO_VERSION }}
-          cache: false
+      # the windows-amd64 toolchain, SHA-256 pinned; it builds 386 too (GOARCH below)
+      - name: Go toolchain
+        if: matrix.suite == 'go'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $z = "go$env:GO_VERSION.windows-amd64.zip"
+          Invoke-WebRequest -Uri "https://go.dev/dl/$z" -OutFile "$env:RUNNER_TEMP\$z"
+          $h = (Get-FileHash "$env:RUNNER_TEMP\$z" -Algorithm SHA256).Hash
+          if ($h -ne $env:GO_SHA256) { throw "${z}: SHA-256 $h, pinned $env:GO_SHA256" }
+          Expand-Archive "$env:RUNNER_TEMP\$z" -DestinationPath $env:RUNNER_TEMP
+          "GOROOT=$env:RUNNER_TEMP\go" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "$env:RUNNER_TEMP\go\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
       - name: go test -c
         if: matrix.suite == 'go'
         shell: pwsh
@@ -52,6 +62,7 @@ jobs:
           GOOS: windows
           GOARCH: ${{ matrix.arch == 'x64' && 'amd64' || '386' }}
           CGO_ENABLED: '0'
+          GOTOOLCHAIN: local    # the pinned toolchain builds, never one go downloads itself
         run: |
           $dir = "out/bin/go/${{ matrix.arch }}"
           New-Item -ItemType Directory -Force -Path $dir | Out-Null

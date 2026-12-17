@@ -109,11 +109,12 @@ static HANDLE spawn(const char *op, int n)
 }
 
 /* runs `count` children OP 0..count-1 to completion; codes[i] = exit code, or 0x10000 + GetLastError() when one
- * did not start, or WAIT_TIMEOUT when they did not finish (then they are terminated). -> 1 when all exited 0 */
+ * did not start, or WAIT_TIMEOUT when the wait timed out or failed (then they are terminated and reaped).
+ * -> 1 when all exited 0 */
 static int run_children(const char *op, int count, DWORD *codes)
 {
     HANDLE h[KIDS];
-    int who[KIDS], i, started = 0, ok = 1;
+    int who[KIDS], i, started = 0, ok = 1, done;
     DWORD w;
     for (i = 0; i < count; i++) {
         HANDLE p = spawn(op, i);
@@ -125,12 +126,17 @@ static int run_children(const char *op, int count, DWORD *codes)
             who[started++] = i;
         }
     }
-    w = started ? WaitForMultipleObjects(started, h, TRUE, CHILD_WAIT_MS) : WAIT_OBJECT_0;
+    w = started ? WaitForMultipleObjects((DWORD)started, h, TRUE, CHILD_WAIT_MS) : WAIT_OBJECT_0;
+    done = w - WAIT_OBJECT_0 < (DWORD)started;
     for (i = 0; i < started; i++) {
         DWORD *code = &codes[who[i]];
-        if (w == WAIT_TIMEOUT)
+        if (!done) {
+            /* TerminateProcess is asynchronous: wait until the child is gone, so it no longer holds vfs.db open or
+             * locked when the next case deletes it */
             TerminateProcess(h[i], WAIT_TIMEOUT);
-        if (w == WAIT_TIMEOUT || !GetExitCodeProcess(h[i], code))
+            WaitForSingleObject(h[i], 10000);
+        }
+        if (!done || !GetExitCodeProcess(h[i], code))
             *code = WAIT_TIMEOUT;
         ok &= *code == 0;
         CloseHandle(h[i]);
@@ -152,8 +158,13 @@ static sqlite3 *setup(const char *mode, char *detail)
     char sql[64], got[32];
     sqlite3 *db;
     size_t i;
-    for (i = 0; i < sizeof(files) / sizeof(*files); i++)
-        DeleteFileA(files[i]);
+    for (i = 0; i < sizeof(files) / sizeof(*files); i++) {
+        /* a file left by an earlier case (a child that could not be killed) would fail this case misleadingly */
+        if (!DeleteFileA(files[i]) && GetLastError() != ERROR_FILE_NOT_FOUND) {
+            sqlite3_snprintf(DETAIL, detail, "setup failed: DeleteFileA(%s): error %lu", files[i], GetLastError());
+            return NULL;
+        }
+    }
     db = open_db(20000);
     if (!db) {
         sqlite3_snprintf(DETAIL, detail, "open failed");
