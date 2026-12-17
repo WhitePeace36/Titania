@@ -3198,3 +3198,9 @@ src/user32_msg.cpp        ^(wave_1094_reactos_gdi_u32|user32_hooks)\b
 src/dialog.cpp            ^wave_1094_reactos_gdi_u32\b
 src/atom.cpp              ^wave_1094_reactos_gdi_u32\b
 src/win32u_ext.cpp        ^wave_1094_reactos_gdi_u32\b
+# wave_1098: sweep88 VarFormat Empty/rounding, VarMod UI4, VAR_VALIDDATE, VarDecFromStr bad flags; sync handles take no IOCP
+tests/wave_1098_sweep88_console_ole_iocp.c ^wave_1098_sweep88_console_ole_iocp\b
+src/oleaut32.cpp          ^(oleaut32|wave_1098_sweep88_console_ole_iocp)\b
+src/oleaut32_ext.cpp      ^(oleaut32|wave_1098_sweep88_console_ole_iocp)\b
+src/oleaut32_var.cpp      ^(oleaut32|wave_1098_sweep88_console_ole_iocp)\b
+src/iocp.cpp              ^(iocp|kernelext|wave_1098_sweep88_console_ole_iocp)\b

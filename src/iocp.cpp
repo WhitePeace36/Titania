@@ -468,12 +468,18 @@ bool tt_iocp_replace(tt_object *f, tt_object *port_obj, ULONG_PTR key)
  * port reference leaked) */
 extern bool tt_http_queue_is(const tt_object *o);
 extern bool tt_http_queue_cancel(tt_object *o, void *ov, tt_thread *only);
+/* a file opened for synchronous I/O (no FILE_FLAG_OVERLAPPED) takes no port: Windows fails the association with
+ * ERROR_INVALID_PARAMETER, as NtSetInformationFile(FileCompletionInformation) does. asyncio's proactor relies on it to
+ * reject such handles (bug: bound, its overlapped ReadFile then blocked for good). \Device\Afd handles carry a socket
+ * and are asynchronous */
+static bool iocp_sync_file(const tt_object *f) { return f->type == TT_OBJ_FILE && !f->u.file.overlapped && !f->u.file.sock; }
 /* binds a file or socket handle to port with key, as CreateIoCompletionPort does: 0, or the error (an invalid
- * handle, one bound to a port already) */
+ * handle, a synchronous one, one bound to a port already) */
 DWORD tt_iocp_bind(HANDLE file, tt_object *port_obj, ULONG_PTR key)
 {
     tt::Ref f = file && file != (HANDLE)(LONG_PTR)-1 ? tt::handle(file, 0) : tt::Ref();
     if (!f || (f->type != TT_OBJ_FILE && f->type != TT_OBJ_SOCKET && !tt_http_queue_is(f.get()))) return ERROR_INVALID_HANDLE;
+    if (iocp_sync_file(f.get())) return ERROR_INVALID_PARAMETER;
     pthread_mutex_lock(&bind_lock);
     DWORD err = 0;
     if (__atomic_load_n(&f->port, __ATOMIC_ACQUIRE)) err = ERROR_INVALID_PARAMETER;
@@ -582,6 +588,7 @@ static WINAPI HANDLE tt_CreateIoCompletionPort(HANDLE file, HANDLE existing, ULO
     }
     tt::Ref f = tt::handle(file, 0);
     if (!f || (f->type != TT_OBJ_FILE && f->type != TT_OBJ_SOCKET && !tt_http_queue_is(f.get()))) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
+    if (iocp_sync_file(f.get())) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     HANDLE ret = existing;
     tt_object *p;
     pthread_mutex_lock(&bind_lock);

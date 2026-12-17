@@ -1021,9 +1021,10 @@ static void test_threadpool_io(void)
         CHECK(bind_calls == 2 && bind_err == ERROR_HANDLE_EOF && bind_bytes == 0 && bind_ov == &ov);
     }
     CloseHandle(f);
-    /* a handle without FILE_FLAG_OVERLAPPED binds too */
+    /* a handle without FILE_FLAG_OVERLAPPED takes no port (Windows; Wine's kernel32 file tests, CreateFile2) */
     f = CreateFileA(tp_name("iocp_bind2"), GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
-    CHECK(f != INVALID_HANDLE_VALUE && BindIoCompletionCallback(f, bind_cb, 0));
+    CHECK(f != INVALID_HANDLE_VALUE);
+    SetLastError(0xdeadbeef); CHECK(!BindIoCompletionCallback(f, bind_cb, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
     CloseHandle(f);
     CloseHandle(tp_sem);
 }

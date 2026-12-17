@@ -610,7 +610,9 @@ extern "C" WINAPI HRESULT tt_VariantChangeTypeEx(VARIANT *dst, const VARIANT *sr
      * ("&HFFFF" is I2 -1, "(5)" is -5, "$5" a number, "0x10" and "true" are none) */
     bool num_target = (vt >= VT_I2 && vt <= VT_R8) || (vt >= VT_I1 && vt <= VT_UINT);
     if (s.vt == VT_BSTR && num_target) {
-        hr = tt_ole_num_from_str(s.bstrVal, lcid, flags, vt == VT_INT ? (VARTYPE)VT_I4 : vt == VT_UINT ? (VARTYPE)VT_UI4 : vt, &r);
+        /* only the low VARIANT_* bits reach the parser: Windows maps them to VAR_* flags, so an unknown wFlags bit
+         * never fails its locale lookup */
+        hr = tt_ole_num_from_str(s.bstrVal, lcid, flags & 0x3FFu, vt == VT_INT ? (VARTYPE)VT_I4 : vt == VT_UINT ? (VARTYPE)VT_UI4 : vt, &r);
         r.vt = vt;
         vt = VT_EMPTY;   /* done: skip the switch */
     }

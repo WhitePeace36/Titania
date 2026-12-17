@@ -5255,19 +5255,17 @@ static void test_gap_files(void)
     CloseHandle(f);
 
     /* review 251 L6: the handle must be overlapped (as Windows; Wine's kernel32 file tests): a synchronous handle fails at
-     * once, also at the end of the file, and queues nothing to its port. Bug: it was taken and its read at the end failed
-     * with ERROR_HANDLE_EOF and still posted a STATUS_END_OF_FILE packet */
+     * once, also at the end of the file. Bug: it was taken and its read at the end failed with ERROR_HANDLE_EOF and still
+     * posted a STATUS_END_OF_FILE packet. It takes no port either (ERROR_INVALID_PARAMETER), so nothing can be queued */
     f = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_NO_BUFFERING | FILE_FLAG_DELETE_ON_CLOSE, NULL);
     CHECK(f != INVALID_HANDLE_VALUE);
-    port = CreateIoCompletionPort(f, NULL, 252, 0);
-    CHECK(port != NULL);
+    SetLastError(0xdeadbeef);
+    CHECK(CreateIoCompletionPort(f, NULL, 252, 0) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
     seg[0].Buffer = PtrToPtr64(mem); seg[1].Buffer = NULL;
     memset(&ov, 0, sizeof ov);
     SetLastError(0xdeadbeef); CHECK(!pReadFileScatter(f, seg, 4096, NULL, &ov) && GetLastError() == ERROR_INVALID_PARAMETER);
     SetLastError(0xdeadbeef); CHECK(!pWriteFileGather(f, seg, 4096, NULL, &ov) && GetLastError() == ERROR_INVALID_PARAMETER);
     CHECK(GetFileSizeEx(f, &size) && size.QuadPart == 0);
-    CHECK(!GetQueuedCompletionStatus(port, &n, &key, &pov, 100) && GetLastError() == WAIT_TIMEOUT && pov == NULL);
-    CloseHandle(port);
     CloseHandle(f);
     VirtualFree(mem, 0, MEM_RELEASE);
 }

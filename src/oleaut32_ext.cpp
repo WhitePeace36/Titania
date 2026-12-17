@@ -149,12 +149,22 @@ static WINAPI HRESULT tt_VarDateFromUdateEx(UDATE_ *pudateIn, LCID lcid, ULONG d
     if (!pudateIn || !pdateOut) return E_INVALIDARG;
     const SYSTEMTIME_ &st = pudateIn->st;
 
+    /* VAR_VALIDDATE: no rollover, every field in its range (Win11 26100: day 0 or month 13 is E_INVALIDARG) */
+    const bool valid_only = (dwFlags & 4 /* VAR_VALIDDATE */) != 0;
+    if (valid_only && (st.wHour > 23 || st.wMinute > 59 || st.wSecond > 59)) return E_INVALIDARG;
+
     long base_days = 0;
     long extra_days = 0;
     if (!(dwFlags & 1 /* VAR_TIMEVALUEONLY */)) {
         long year = (short)st.wYear;
         if (year > 9999 || year < -9999) return E_INVALIDARG;
         if (year < 100) year += (year <= 49) ? 2000 : 1900;   /* Windows 1903+ two-digit cutoff; negative years roll back from 2000 */
+        if (valid_only) {
+            static const unsigned char mdays[12] = { 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+            if (st.wMonth < 1 || st.wMonth > 12 || st.wDay < 1 || st.wDay > mdays[st.wMonth - 1] ||
+                (st.wMonth == 2 && st.wDay == 29 && !is_leap(year)))
+                return E_INVALIDARG;
+        }
 
         /* Windows allows signed month/day/hour/minute/second rollover in VarDateFromUdate */
         long m0 = (long)(short)st.wMonth - 1;
@@ -313,6 +323,41 @@ std::string fmt_fixed_double(double v, int prec)
     std::string out((size_t)need + 1, '\0');
     snprintf(&out[0], out.size(), "%.*f", prec, v);
     out.resize((size_t)need);
+    return out;
+}
+
+/* v >= 0 with prec fraction digits as VarFormat does: from the 15 significant digits VarBstrFromR8 gives, rounding
+ * half away from zero (12.5 -> "13", 1.005 -> "1.01"), not printf's binary round-half-even */
+static std::string fmt_fixed_r8(double v, int prec)
+{
+    if (prec < 0) prec = 0;
+    if (prec > 99) prec = 99;
+    char e15[40];
+    snprintf(e15, sizeof e15, "%.14e", v);
+    const char *ep = strchr(e15, 'e');
+    if (!ep || !isfinite(v)) return fmt_fixed_double(v, prec);
+    long ex = strtol(ep + 1, nullptr, 10);   /* the place of d[0]: 10^ex */
+    std::string d(1, e15[0]);
+    d.append(e15 + 2, (size_t)(ep - e15 - 2));
+    long keep = ex + 1 + prec;               /* digits left of the rounding place */
+    if (keep < 0) d.clear();
+    else if (keep < (long)d.size()) {
+        bool up = d[(size_t)keep] >= '5';
+        d.resize((size_t)keep);
+        for (long i = keep - 1; up && i >= 0; i--) {
+            if (d[(size_t)i] == '9') d[(size_t)i] = '0';
+            else { d[(size_t)i]++; up = false; }
+        }
+        if (up) { d.insert(d.begin(), '1'); ex++; }
+    }
+    auto at = [&](long i) { return i >= 0 && i < (long)d.size() ? d[(size_t)i] : '0'; };
+    std::string out;
+    for (long i = 0; i <= ex; i++) out.push_back(at(i));
+    if (out.empty()) out.push_back('0');
+    if (prec) {
+        out.push_back('.');
+        for (long i = ex + 1; i <= ex + prec; i++) out.push_back(at(i));
+    }
     return out;
 }
 
@@ -611,14 +656,14 @@ HRESULT format_num_pattern(double val, const WCHAR *fmt, LCID lcid, BSTR *out)
     std::string raw;
     if (has_exp && v != 0.0) {
         expo = (int)floor(log10(v)) + 1 - n_int;
-        raw = fmt_fixed_double(v / pow(10.0, expo), n_frac);
+        raw = fmt_fixed_r8(v / pow(10.0, expo), n_frac);
         size_t idig = raw.find('.') == std::string::npos ? raw.size() : raw.find('.');
         if (n_int ? (int)idig > n_int : raw[0] != '0') {   /* rounding carried into one more digit: 9.99 -> 10.0 */
             expo++;
-            raw = fmt_fixed_double(v / pow(10.0, expo), n_frac);
+            raw = fmt_fixed_r8(v / pow(10.0, expo), n_frac);
         }
     } else {
-        raw = fmt_fixed_double(v, n_frac);
+        raw = fmt_fixed_r8(v, n_frac);
     }
     size_t dot = raw.find('.');
     std::string ip = dot == std::string::npos ? raw : raw.substr(0, dot);
@@ -912,6 +957,11 @@ static WINAPI HRESULT tt_VarFormatFromTokens(VARIANT *pvarIn, WCHAR *pstrFormat,
     }
     /* numbers also take formats of literals only ("pos";"neg") */
     if (has_num_spec || (!has_str_spec && !has_date_spec && (pvarIn->vt & 0xfff) != VT_BSTR)) {
+        /* Empty is no number: an empty string, not the zero section (Win11 26100) */
+        if (pvarIn->vt == VT_EMPTY) {
+            *pbstrOut = tt_SysAllocStringLen(nullptr, 0);
+            return *pbstrOut ? S_OK : E_OUTOFMEMORY;
+        }
         VARIANT rv; tt_VariantInit(&rv);
         HRESULT hr = tt_VariantChangeTypeEx(&rv, pvarIn, lcid, 0, VT_R8);
         if (hr < 0) return hr;

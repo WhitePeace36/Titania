@@ -625,7 +625,9 @@ static HRESULT parse_num_from_str_core(const WCHAR *strIn, LCID lcid, ULONG dwFl
     pnumprs->nPwr10 = 0;
 
     DWORD no_override = (dwFlags & VARIANT_NOUSEROVERRIDE) ? 0x80000000u : 0u;
-    auto gli = oa_api<int (WINAPI *)(LCID, DWORD, WCHAR *, int)>("kernel32", "GetLocaleInfoW");
+    /* flags Windows' locale lookup rejects leave the default characters: "123.45" is 123.45 even in German
+     * (Win11 26100, the ERROR_INVALID_PARAMETER of tt_VarParseNumFromStr) */
+    auto gli = (dwFlags & ~0xD00003FFu) ? nullptr : oa_api<int (WINAPI *)(LCID, DWORD, WCHAR *, int)>("kernel32", "GetLocaleInfoW");
     auto loc_char = [&](DWORD lctype, WCHAR fallback) -> WCHAR {
         WCHAR b[16] = {};
         if (!gli) return fallback;
@@ -2758,7 +2760,12 @@ static WINAPI HRESULT tt_VarMod(VARIANT *pvarLeft, VARIANT *pvarRight, VARIANT *
     hr = var_to_i8(&l, &il);
     if (hr >= 0) hr = var_to_i8(&r, &ir);
     bool use_i8 = (l.vt == VT_I8 || r.vt == VT_I8 || l.vt == VT_UI8 || r.vt == VT_UI8);
-    /* without an 8-byte operand both become VT_I4 first: a CY or R8 beyond it overflows (Win11 26100) */
+    /* without an 8-byte operand both become VT_I4 first: a CY or R8 beyond it overflows, a UI4/UINT gives its bits
+     * as an I4 like in VarIdiv (Win11 26100: 2.5 Mod 4000000000UL = 2 as VT_I4) */
+    if (!use_i8) {
+        if (l.vt == VT_UI4 || l.vt == VT_UINT) il = (int32_t)il;
+        if (r.vt == VT_UI4 || r.vt == VT_UINT) ir = (int32_t)ir;
+    }
     if (hr >= 0 && !use_i8 && (il < INT32_MIN || il > INT32_MAX || ir < INT32_MIN || ir > INT32_MAX)) hr = DISP_E_OVERFLOW;
     if (hr >= 0) {
         if (ir == 0) hr = DISP_E_DIVBYZERO;
