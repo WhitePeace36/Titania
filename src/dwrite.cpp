@@ -734,6 +734,16 @@ struct GdiWidth {
     }
 };
 
+/* a loaded glyph's vertical metrics in design units: the font's vmtx (FreeType's), else the em box of the
+ * ascent and descent with the origin at the ascent, as Windows synthesises them. vorg_y is y-up from the baseline. */
+struct VMetrics { INT32 advance, tsb, vorg_y; };
+VMetrics vertical_metrics(FT_Face f, const DWRITE_FONT_METRICS_ &fm)
+{
+    const FT_Glyph_Metrics &gm = f->glyph->metrics;
+    if (FT_HAS_VERTICAL(f)) return { (INT32)gm.vertAdvance, (INT32)gm.vertBearingY, (INT32)(gm.vertBearingY + gm.horiBearingY) };
+    return { (INT32)(fm.ascent + fm.descent), (INT32)(fm.ascent - gm.horiBearingY), (INT32)fm.ascent };
+}
+
 /* ---- font faces ---- */
 /* private: answers with the FontFace itself, so the text parts tell our faces from the program's */
 TT_GUID(IID_TitaniaFontFace, 0x7469746e, 0x6466, 0x6163, 0x65, 0x00, 0x64, 0x77, 0x72, 0x69, 0x74, 0x65);
@@ -848,7 +858,7 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace3> {
     UINT16 WINAPI GetGlyphCount() override { tt::ScopedLock l(data->lock); return (UINT16)data->face->num_glyphs; }
     HRESULT WINAPI GetDesignGlyphMetrics(const UINT16 *glyphs, UINT32 n, DWRITE_GLYPH_METRICS_ *m, BOOL sideways) override
     {
-        (void)sideways;
+        (void)sideways;   /* the vertical fields are always filled; sideways only matters to oblique simulation */
         if (!glyphs || !m) return E_INVALIDARG;
         if (!n) return S_OK;
         DWRITE_FONT_METRICS_ fm; GetMetrics(&fm);
@@ -868,9 +878,10 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace3> {
                     mout[i].leftSideBearing = (INT32)gm.horiBearingX;
                     mout[i].advanceWidth = (UINT32)gm.horiAdvance;
                     mout[i].rightSideBearing = (INT32)(gm.horiAdvance - gm.horiBearingX - gm.width);
-                    mout[i].verticalOriginY = fm.ascent;
-                    mout[i].advanceHeight = (UINT32)(fm.ascent + fm.descent);
-                    mout[i].topSideBearing = (INT32)(fm.ascent - gm.horiBearingY);
+                    VMetrics v = vertical_metrics(f, fm);
+                    mout[i].verticalOriginY = v.vorg_y;
+                    mout[i].advanceHeight = (UINT32)v.advance;
+                    mout[i].topSideBearing = v.tsb;
                     mout[i].bottomSideBearing = (INT32)(mout[i].advanceHeight - mout[i].topSideBearing - gm.height);
                 }
             }
@@ -1031,8 +1042,9 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace3> {
                 for (UINT32 i = 0; i < k; i++) {
                     FT_Fixed a = 0;
                     /* sideways glyphs advance by their height, as GetDesignGlyphMetrics reports it */
-                    if (sideways) aout[i] = gin[i] < data->face->num_glyphs ? fm.ascent + fm.descent : 0;
-                    else aout[i] = FT_Get_Advance(data->face, gin[i], FT_LOAD_NO_SCALE | FT_LOAD_NO_HINTING | FT_LOAD_IGNORE_TRANSFORM, &a) ? 0 : (INT32)a;
+                    if (sideways && !FT_HAS_VERTICAL(data->face)) aout[i] = gin[i] < data->face->num_glyphs ? fm.ascent + fm.descent : 0;
+                    else aout[i] = FT_Get_Advance(data->face, gin[i], FT_LOAD_NO_SCALE | FT_LOAD_NO_HINTING | FT_LOAD_IGNORE_TRANSFORM |
+                                                  (sideways ? FT_LOAD_VERTICAL_LAYOUT : 0), &a) ? 0 : (INT32)a;
                 }
             }
             memcpy(advances + off, aout, (size_t)k * sizeof(INT32));
@@ -1183,8 +1195,13 @@ struct OutlineOp {
     enum Kind : uint8_t { BEGIN, END, LINE, BEZIER_OP } kind;
     POINT2F p1, p2, p3;
 };
-struct OutlineCtx { std::vector<OutlineOp> *ops; FLOAT scale, ox, oy; bool open; POINT2F last; };
-POINT2F pt_of(const OutlineCtx *c, const FT_Vector *v) { return { c->ox + v->x * c->scale, c->oy - v->y * c->scale }; }
+/* sideways: the glyph turns a quarter left about its vertical origin (vx, vy, design units), which sits at (ox, oy) */
+struct OutlineCtx { std::vector<OutlineOp> *ops; FLOAT scale, ox, oy; bool open; POINT2F last; bool side; FLOAT vx, vy; };
+POINT2F pt_of(const OutlineCtx *c, const FT_Vector *v)
+{
+    if (c->side) return { c->ox + (c->vy - v->y) * c->scale, c->oy - (v->x - c->vx) * c->scale };
+    return { c->ox + v->x * c->scale, c->oy - v->y * c->scale };
+}
 int ol_move(const FT_Vector *to, void *u)
 {
     OutlineCtx *c = (OutlineCtx *)u;
@@ -1221,9 +1238,9 @@ int ol_cubic(const FT_Vector *c1, const FT_Vector *c2, const FT_Vector *to, void
 }
 HRESULT WINAPI FontFace::GetGlyphRunOutline(FLOAT em, const UINT16 *glyphs, const FLOAT *adv, const DWRITE_GLYPH_OFFSET_ *offs, UINT32 n, BOOL sideways, BOOL rtl, IDWriteGeometrySink *sink)
 {
-    (void)sideways;
     if (!sink || (n && !glyphs)) return E_INVALIDARG;
     if (n > DWRITE_MAX_GLYPHS) return E_OUTOFMEMORY;
+    DWRITE_FONT_METRICS_ fm; GetMetrics(&fm);
     sink->SetFillMode(1 /* D2D1_FILL_MODE_WINDING */);
     std::vector<OutlineOp> ops;
     FLOAT pen = 0;
@@ -1243,12 +1260,14 @@ HRESULT WINAPI FontFace::GetGlyphRunOutline(FLOAT em, const UINT16 *glyphs, cons
             FT_Outline_Funcs fn = { ol_move, ol_line, ol_conic, ol_cubic, 0, 0 };
             for (UINT32 i = 0; i < k; i++) {
                 if (FT_Load_Glyph(f, gin[i], FT_LOAD_NO_SCALE | FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP)) continue;
-                FLOAT advance = adv ? ain[i] : f->glyph->metrics.horiAdvance * scale;
+                VMetrics v = sideways ? vertical_metrics(f, fm) : VMetrics{};
+                FLOAT advance = adv ? ain[i] : (sideways ? v.advance : f->glyph->metrics.horiAdvance) * scale;
                 if (rtl) pen -= advance;
                 if (f->glyph->format == FT_GLYPH_FORMAT_OUTLINE) {
                     if (sims & 1) FT_Outline_Embolden(&f->glyph->outline, f->units_per_EM / 24);   /* DWRITE_FONT_SIMULATIONS_BOLD */
                     if (sims & 2) { FT_Matrix sl = { 0x10000, DWRITE_OBLIQUE_SLANT, 0, 0x10000 }; FT_Outline_Transform(&f->glyph->outline, &sl); }   /* OBLIQUE: ~12 degrees */
-                    OutlineCtx c = { &ops, scale, pen + (offs ? oin[i].advanceOffset * (rtl ? -1.f : 1.f) : 0), offs ? -oin[i].ascenderOffset : 0, false, { 0, 0 } };
+                    OutlineCtx c = { &ops, scale, pen + (offs ? oin[i].advanceOffset * (rtl ? -1.f : 1.f) : 0), offs ? -oin[i].ascenderOffset : 0, false, { 0, 0 },
+                                     sideways != 0, f->glyph->metrics.horiAdvance / 2.f, (FLOAT)v.vorg_y };
                     FT_Outline_Decompose(&f->glyph->outline, &fn, &c);
                     if (c.open) ops.push_back({ OutlineOp::END, {}, {}, {} });
                 }
@@ -1868,6 +1887,11 @@ HRESULT build_analysis(const DWRITE_GLYPH_RUN_ *run, FLOAT ppd, const DWRITE_MAT
     FT_F26Dot6 char_sz = (FT_F26Dot6)lround(px * 64);
     if (char_sz <= 0) { *out = a; return S_OK; }
     FT_Matrix fm = { (FT_Fixed)lround(m.m11 * 65536), (FT_Fixed)lround(-m.m21 * 65536), (FT_Fixed)lround(-m.m12 * 65536), (FT_Fixed)lround(m.m22 * 65536) };
+    /* sideways glyphs turn a quarter left (y-up: (x, y) -> (-y, x)) about their vertical origin */
+    bool side = run->isSideways;
+    if (side) fm = { fm.xy, -fm.xx, fm.yy, -fm.yx };
+    DWRITE_FONT_METRICS_ fmet; ff->GetMetrics(&fmet);
+    FLOAT unit = run->fontEmSize / (fmet.designUnitsPerEm ? fmet.designUnitsPerEm : 2048);
     bool first = true;
     FLOAT pen = 0;
     bool rtl = run->bidiLevel & 1;
@@ -1875,11 +1899,13 @@ HRESULT build_analysis(const DWRITE_GLYPH_RUN_ *run, FLOAT ppd, const DWRITE_MAT
     UINT16 gin[CHUNK];
     FLOAT ain[CHUNK];
     DWRITE_GLYPH_OFFSET_ oin[CHUNK];
+    DWRITE_GLYPH_METRICS_ gmet[CHUNK];
     for (UINT32 off = 0, k = 0; off < run->glyphCount; off += k) {
         k = std::min(CHUNK, run->glyphCount - off);
         memcpy(gin, run->glyphIndices + off, (size_t)k * sizeof(UINT16));
         memcpy(ain, advances + off, (size_t)k * sizeof(FLOAT));
         if (run->glyphOffsets) memcpy(oin, run->glyphOffsets + off, (size_t)k * sizeof(DWRITE_GLYPH_OFFSET_));
+        if (side && ff->GetDesignGlyphMetrics(gin, k, gmet, TRUE)) memset(gmet, 0, sizeof gmet);   /* before the face lock: it takes it */
         tt::ScopedLock l(ff->data->lock);
         FT_Face f = ff->data->face;
         FT_Set_Char_Size(f, 0, char_sz, 72, 72);
@@ -1888,6 +1914,7 @@ HRESULT build_analysis(const DWRITE_GLYPH_RUN_ *run, FLOAT ppd, const DWRITE_MAT
             if (rtl) pen -= advance;
             FLOAT gx = ox + pen + (run->glyphOffsets ? oin[i].advanceOffset * (rtl ? -1.f : 1.f) : 0);
             FLOAT gy = oy - (run->glyphOffsets ? oin[i].ascenderOffset : 0);
+            if (side) { gx += (FLOAT)gmet[i].verticalOriginY * unit; gy += gmet[i].advanceWidth * unit / 2; }   /* the glyph's own origin */
             /* device position of the glyph origin, split into whole pixels and a 26.6 remainder */
             double dx = (gx * m.m11 + gy * m.m21) * ppd + m.dx, dy = (gx * m.m12 + gy * m.m22) * ppd + m.dy;
             double ix = floor(dx), iy = floor(dy);

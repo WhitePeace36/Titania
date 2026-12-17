@@ -158,6 +158,16 @@ struct IDWriteTextRenderer : IDWritePixelSnapping {
     virtual HRESULT WINAPI DrawStrikethrough(void *ctx, FLOAT x, FLOAT y, const DWRITE_STRIKETHROUGH *s, tt::IUnknown *effect) = 0;
     virtual HRESULT WINAPI DrawInlineObject(void *ctx, FLOAT x, FLOAT y, IDWriteInlineObject *o, BOOL sideways, BOOL rtl, tt::IUnknown *effect) = 0;
 };
+/* dwrite_2.h: vertical text; angle is a DWRITE_GLYPH_ORIENTATION_ANGLE */
+struct IDWriteTextRenderer1 : IDWriteTextRenderer {
+    virtual HRESULT WINAPI DrawGlyphRun(void *ctx, FLOAT x, FLOAT y, UINT32 angle, UINT32 mode, const DWRITE_GLYPH_RUN *run,
+                                        const DWRITE_GLYPH_RUN_DESCRIPTION *desc, tt::IUnknown *effect) = 0;
+    virtual HRESULT WINAPI DrawUnderline(void *ctx, FLOAT x, FLOAT y, UINT32 angle, const DWRITE_UNDERLINE *u, tt::IUnknown *effect) = 0;
+    virtual HRESULT WINAPI DrawStrikethrough(void *ctx, FLOAT x, FLOAT y, UINT32 angle, const DWRITE_STRIKETHROUGH *s, tt::IUnknown *effect) = 0;
+    virtual HRESULT WINAPI DrawInlineObject(void *ctx, FLOAT x, FLOAT y, UINT32 angle, IDWriteInlineObject *o, BOOL sideways, BOOL rtl, tt::IUnknown *effect) = 0;
+    using IDWriteTextRenderer::DrawGlyphRun; using IDWriteTextRenderer::DrawUnderline;
+    using IDWriteTextRenderer::DrawStrikethrough; using IDWriteTextRenderer::DrawInlineObject;
+};
 struct IDWriteTextFormat : tt::IUnknown {};
 struct IDWriteTextLayout : tt::IUnknown {};   /* Draw is slot 58 (IDWriteTextFormat's 25 methods, then the layout's) */
 

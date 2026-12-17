@@ -1061,12 +1061,13 @@ HRESULT RT::end_draw(D2D1_TAG *t1, D2D1_TAG *t2)
 }
 
 /* ---- text: IDWriteTextLayout::Draw calls back into this renderer ---- */
-struct TextRenderer final : tt::Com<TextRenderer, IDWriteTextRenderer> {
+struct TextRenderer final : tt::Com<TextRenderer, IDWriteTextRenderer1> {
     RT *rt;
     ID2D1Brush *brush;
     UINT32 options;
     TextRenderer(RT *r, ID2D1Brush *b, UINT32 o) : rt(r), brush(b), options(o) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWritePixelSnapping_, &IID_IDWriteTextRenderer_ }); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    { return qi(iid, out, { &IID_IDWritePixelSnapping_, &IID_IDWriteTextRenderer_, &IID_IDWriteTextRenderer1_ }); }
     HRESULT WINAPI IsPixelSnappingDisabled(void *, BOOL *d) override { if (!d) return E_INVALIDARG; *d = !!(options & D2D1_DRAW_TEXT_OPTIONS_NO_SNAP); return S_OK; }
     HRESULT WINAPI GetCurrentTransform(void *, DWRITE_MATRIX *m) override
     {
@@ -1099,6 +1100,31 @@ struct TextRenderer final : tt::Com<TextRenderer, IDWriteTextRenderer> {
         if (!o) return E_INVALIDARG;
         return o->Draw(ctx, this, x, y, sideways, rtl, effect);
     }
+    /* IDWriteTextRenderer1 (vertical text): draws turned about the origin as IDWriteTextAnalyzer2::GetGlyphOrientationTransform
+     * says (sideways glyph runs a quarter further) */
+    template <class F> HRESULT turned(UINT32 angle, BOOL sideways, FLOAT x, FLOAT y, F draw)
+    {
+        static const Mat rot[4] = { { 1, 0, 0, 1, 0, 0 }, { 0, 1, -1, 0, 0, 0 }, { -1, 0, 0, -1, 0, 0 }, { 0, -1, 1, 0, 0, 0 } };
+        if (angle > 3) return E_INVALIDARG;
+        Mat m = rot[(angle + (sideways ? 1 : 0)) & 3], saved = rt->xf;
+        m._31 = x - (m._11 * x + m._21 * y); m._32 = y - (m._12 * x + m._22 * y);
+        rt->xf = mul(m, saved);
+        draw();
+        rt->xf = saved;
+        return S_OK;
+    }
+    HRESULT WINAPI DrawGlyphRun(void *ctx, FLOAT x, FLOAT y, UINT32 angle, UINT32 measuring, const DWRITE_GLYPH_RUN *run,
+                                const DWRITE_GLYPH_RUN_DESCRIPTION *desc, tt::IUnknown *effect) override
+    {
+        if (!run) return E_INVALIDARG;
+        return turned(angle, run->isSideways, x, y, [&] { DrawGlyphRun(ctx, x, y, measuring, run, desc, effect); });
+    }
+    HRESULT WINAPI DrawUnderline(void *ctx, FLOAT x, FLOAT y, UINT32 angle, const DWRITE_UNDERLINE *u, tt::IUnknown *effect) override
+    { return turned(angle, FALSE, x, y, [&] { DrawUnderline(ctx, x, y, u, effect); }); }
+    HRESULT WINAPI DrawStrikethrough(void *ctx, FLOAT x, FLOAT y, UINT32 angle, const DWRITE_STRIKETHROUGH *s, tt::IUnknown *effect) override
+    { return turned(angle, FALSE, x, y, [&] { DrawStrikethrough(ctx, x, y, s, effect); }); }
+    HRESULT WINAPI DrawInlineObject(void *ctx, FLOAT x, FLOAT y, UINT32, IDWriteInlineObject *o, BOOL sideways, BOOL rtl, tt::IUnknown *effect) override
+    { return DrawInlineObject(ctx, x, y, o, sideways, rtl, effect); }
 };
 void RT::draw_text_layout(D2D1_POINT_2F origin, IDWriteTextLayout *layout, ID2D1Brush *b, UINT32 options)
 {

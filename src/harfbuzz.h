@@ -19,6 +19,8 @@ struct tt_hb_api {
     decltype(&hb_font_set_scale) font_set_scale;
     decltype(&hb_font_get_face) font_get_face;
     decltype(&hb_font_get_glyph_h_advance) font_get_glyph_h_advance;
+    decltype(&hb_font_get_glyph_v_advance) font_get_glyph_v_advance;
+    decltype(&hb_font_get_glyph_v_origin) font_get_glyph_v_origin;
     decltype(&hb_buffer_create) buffer_create;
     decltype(&hb_buffer_destroy) buffer_destroy;
     decltype(&hb_buffer_add_utf16) buffer_add_utf16;

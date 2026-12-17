@@ -18,10 +18,13 @@
  *    one glyph per code point and clusters on ICU's grapheme boundaries. Glyphs are in logical
  *    order for RTL runs too, the cluster map points to the first glyph of each cluster. Placements
  *    reuse the GPOS result GetGlyphs computed for the same glyphs (a small cache, else shaped again).
+ *    Sideways runs (vertical text) shape top to bottom: HarfBuzz's TTB direction (vert/vrt2, vertical GPOS),
+ *    else the font's vertical glyph variants; they advance by the vertical metrics (vmtx, else the em box of
+ *    ascent and descent), offsets along the run and towards the glyphs' right side.
  *  - Number substitution replaces ASCII digits with the locale's native digits (ICU numbering
  *    systems): NATIONAL/TRADITIONAL always, CONTEXTUAL/FROM_CULTURE inside runs of the digits'
  *    script.
- * IDWriteTextAnalyzer1/2: src/dwrite_analysis.cpp. Not yet: vertical (sideways) shaping.
+ * IDWriteTextAnalyzer1/2: src/dwrite_analysis.cpp.
  */
 #include "dwrite.h"
 #include FT_TRUETYPE_TABLES_H
@@ -272,13 +275,14 @@ struct Typography final : tt::Com<Typography, IDWriteTypography> {
 struct Shaped {
     std::vector<UINT16> glyphs;        /* logical order */
     std::vector<UINT32> cluster;       /* first character of the glyph's cluster */
-    std::vector<int32_t> adv, dx, dy;  /* design units; dx along the advance, dy up */
+    std::vector<int32_t> adv, dx, dy;  /* design units; dx along the advance, dy up (sideways: towards the glyph's right) */
     std::vector<uint8_t> mark, unsafe; /* GDEF mark class; HarfBuzz unsafe-to-break */
-    bool positioned = false;           /* adv/dx/dy hold GPOS results */
+    bool positioned = false;           /* adv/dx/dy hold GPOS results (sideways: adv is GPOS' change of the vertical advance) */
 };
 struct ShapeArgs {
     const char16_t *text; UINT32 len; bool rtl; int script; std::string lang;
     const DWRITE_TYPOGRAPHIC_FEATURES_ *const *features; const UINT32 *feature_lens; UINT32 feature_ranges;
+    bool sideways;
 };
 
 int ot_script_of(int script)
@@ -294,7 +298,8 @@ bool hb_shape_run(FaceData *d, const ShapeArgs &a, Shaped &out)
     hb_font_t *font = hb_font_of(d);
     hb_buffer_t *b = hb.buffer_create();
     hb.buffer_add_utf16(b, (const uint16_t *)a.text, (int)a.len, 0, (int)a.len);
-    hb.buffer_set_direction(b, a.rtl ? HB_DIRECTION_RTL : HB_DIRECTION_LTR);
+    bool rev = a.rtl && !a.sideways;   /* HarfBuzz's RTL output is in visual order; TTB's is logical */
+    hb.buffer_set_direction(b, a.sideways ? HB_DIRECTION_TTB : a.rtl ? HB_DIRECTION_RTL : HB_DIRECTION_LTR);
     hb.buffer_set_flags(b, (hb_buffer_flags_t)(HB_BUFFER_FLAG_BOT | HB_BUFFER_FLAG_EOT | HB_BUFFER_FLAG_PRESERVE_DEFAULT_IGNORABLES));
     hb.buffer_set_cluster_level(b, HB_BUFFER_CLUSTER_LEVEL_MONOTONE_GRAPHEMES);
     if (int tag = ot_script_of(a.script)) hb.buffer_set_script(b, hb.script_from_iso15924_tag((hb_tag_t)tag));
@@ -317,12 +322,22 @@ bool hb_shape_run(FaceData *d, const ShapeArgs &a, Shaped &out)
     bool gdef = hb.ot_layout_has_glyph_classes(face);
     out.glyphs.resize(n); out.cluster.resize(n); out.adv.resize(n); out.dx.resize(n); out.dy.resize(n); out.mark.resize(n); out.unsafe.resize(n);
     for (unsigned k = 0; k < n; k++) {
-        unsigned v = a.rtl ? n - 1 - k : k;   /* HarfBuzz's RTL output is in visual order */
+        unsigned v = rev ? n - 1 - k : k;
         out.glyphs[k] = (UINT16)gi[v].codepoint;
         out.cluster[k] = gi[v].cluster;
-        out.adv[k] = gp[v].x_advance;
-        out.dx[k] = a.rtl ? -gp[v].x_offset : gp[v].x_offset;
-        out.dy[k] = gp[v].y_offset;
+        if (a.sideways) {
+            /* HarfBuzz (y up) places the horizontal origin relative to the vertical one: add that back to get GPOS'
+             * own offsets; the advance keeps only GPOS' change, place() adds the font's vertical advance */
+            hb_position_t ox = 0, oy = 0;
+            hb.font_get_glyph_v_origin(font, gi[v].codepoint, &ox, &oy);
+            out.adv[k] = hb.font_get_glyph_v_advance(font, gi[v].codepoint) - gp[v].y_advance;
+            out.dx[k] = -(gp[v].y_offset + oy);
+            out.dy[k] = gp[v].x_offset + ox;
+        } else {
+            out.adv[k] = gp[v].x_advance;
+            out.dx[k] = a.rtl ? -gp[v].x_offset : gp[v].x_offset;
+            out.dy[k] = gp[v].y_offset;
+        }
         out.mark[k] = gdef && hb.ot_layout_get_glyph_class(face, gi[v].codepoint) == HB_OT_LAYOUT_GLYPH_CLASS_MARK;
         out.unsafe[k] = (gi[v].mask & HB_GLYPH_FLAG_UNSAFE_TO_BREAK) != 0;
     }
@@ -368,6 +383,13 @@ HRESULT simple_shape(IDWriteFontFace *face, const ShapeArgs &a, Shaped &out)
     out.glyphs.resize(cps.size());
     HRESULT hr = cps.empty() ? S_OK : face->GetGlyphIndices(cps.data(), (UINT32)cps.size(), out.glyphs.data());
     if (hr) return hr;
+    if (a.sideways && !cps.empty()) {   /* the font's vertical forms (vert/vrt2), when it is an IDWriteFontFace1 */
+        void *p = NULL;
+        if (face->QueryInterface(IID_IDWriteFontFace1, &p) == S_OK && p) {
+            tt::ComPtr<IDWriteFontFace1> f1(static_cast<IDWriteFontFace1 *>(p));
+            f1->GetVerticalGlyphVariants((UINT32)out.glyphs.size(), out.glyphs.data(), out.glyphs.data());
+        }
+    }
     /* grapheme clusters */
     std::vector<UINT32> cluster_of(a.len, 0);
     if (UBreakIterator *bi = dwrite_char_breaks((const WCHAR *)a.text, a.len)) {
@@ -440,7 +462,7 @@ uint64_t shape_key(const ShapeArgs &a)
     uint64_t h = 1469598103934665603ull;
     auto mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ull; };
     for (UINT32 i = 0; i < a.len; i++) mix(a.text[i]);
-    mix(a.len); mix(a.rtl); mix((uint64_t)a.script);
+    mix(a.len); mix(a.rtl); mix((uint64_t)a.script); mix(a.sideways);
     for (char c : a.lang) mix((uint8_t)c);
     for (UINT32 r = 0; r < a.feature_ranges; r++) {
         mix(a.feature_lens[r] | 1ull << 40);
@@ -674,13 +696,12 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
         UINT32 feature_ranges, UINT32 max_glyphs, UINT16 *clusters, DWRITE_SHAPING_TEXT_PROPERTIES_ *text_props, UINT16 *glyphs,
         DWRITE_SHAPING_GLYPH_PROPERTIES_ *glyph_props, UINT32 *glyph_count) override
     {
-        (void)sideways;
         if (!text || !len || !face || !sa || !clusters || !text_props || !glyphs || !glyph_props || !glyph_count ||
             !feature_args_ok(features, feature_lens, feature_ranges))
             return E_INVALIDARG;
         ws t;
         if (!dwrite_copy_text(t, text, len)) return E_OUTOFMEMORY;
-        ShapeArgs a = { t.data(), len, rtl != 0, sa->script, utf8(locale), features, feature_lens, feature_ranges };
+        ShapeArgs a = { t.data(), len, rtl != 0, sa->script, utf8(locale), features, feature_lens, feature_ranges, sideways != 0 };
         uint64_t key = shape_key(a);   /* of the text as given: GetGlyphPlacements gets that text */
         char16_t zero = substitute_digits(t, subst, sa->script);
         std::shared_ptr<Shaped> sp = std::make_shared<Shaped>();
@@ -765,7 +786,7 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
 
     /* placements in design units (advances along the run, offsets) */
     HRESULT place(const WCHAR *text, UINT32 len, const UINT16 *glyphs, const DWRITE_SHAPING_GLYPH_PROPERTIES_ *props, UINT32 n, IDWriteFontFace *face,
-        BOOL rtl, const DWRITE_SCRIPT_ANALYSIS_ *sa, const WCHAR *locale, const DWRITE_TYPOGRAPHIC_FEATURES_ **features, const UINT32 *feature_lens,
+        BOOL sideways, BOOL rtl, const DWRITE_SCRIPT_ANALYSIS_ *sa, const WCHAR *locale, const DWRITE_TYPOGRAPHIC_FEATURES_ **features, const UINT32 *feature_lens,
         UINT32 feature_ranges, std::vector<int32_t> &adv, std::vector<int32_t> &dx, std::vector<int32_t> &dy, UINT32 *upem)
     {
         if (n > DWRITE_MAX_GLYPHS) return E_OUTOFMEMORY;
@@ -773,7 +794,7 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
         *upem = fm.designUnitsPerEm ? fm.designUnitsPerEm : 2048;
         if (!n) { adv.clear(); dx.clear(); dy.clear(); return S_OK; }
         adv.assign(n, 0); dx.assign(n, 0); dy.assign(n, 0);
-        ShapeArgs a = { (const char16_t *)text, len, rtl != 0, sa->script, utf8(locale), features, feature_lens, feature_ranges };
+        ShapeArgs a = { (const char16_t *)text, len, rtl != 0, sa->script, utf8(locale), features, feature_lens, feature_ranges, sideways != 0 };
         std::shared_ptr<const Shaped> hit;
         Shaped s;
         const Shaped *use = nullptr;
@@ -794,11 +815,12 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
         }
         if (use && use->positioned) {
             adv = use->adv; dx = use->dx; dy = use->dy;
-        } else {
+        }
+        if (!(use && use->positioned) || sideways) {   /* sideways: the vertical advance, plus GPOS' change of it */
             std::vector<DWRITE_GLYPH_METRICS_> gm(n);
-            HRESULT hr = face->GetDesignGlyphMetrics(glyphs, n, gm.data(), FALSE);
+            HRESULT hr = face->GetDesignGlyphMetrics(glyphs, n, gm.data(), sideways);
             if (hr) return hr;
-            for (UINT32 g = 0; g < n; g++) adv[g] = (int32_t)gm[g].advanceWidth;
+            for (UINT32 g = 0; g < n; g++) adv[g] += (int32_t)(sideways ? gm[g].advanceHeight : gm[g].advanceWidth);
         }
         for (UINT32 g = 0; g < n; g++) if (props[g].isZeroWidthSpace) adv[g] = 0;
         return S_OK;
@@ -809,11 +831,11 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
         BOOL sideways, BOOL rtl, const DWRITE_SCRIPT_ANALYSIS_ *sa, const WCHAR *locale, const DWRITE_TYPOGRAPHIC_FEATURES_ **features,
         const UINT32 *feature_lens, UINT32 feature_ranges, FLOAT *advances, DWRITE_GLYPH_OFFSET_ *offsets) override
     {
-        (void)sideways; (void)clusters; (void)text_props;
+        (void)clusters; (void)text_props;
         if (!text || !glyphs || !glyph_props || !face || !sa || !advances || !offsets || !feature_args_ok(features, feature_lens, feature_ranges))
             return E_INVALIDARG;
         std::vector<int32_t> adv, dx, dy; UINT32 upem;
-        HRESULT hr = place(text, len, glyphs, glyph_props, glyph_count, face, rtl, sa, locale, features, feature_lens, feature_ranges, adv, dx, dy, &upem);
+        HRESULT hr = place(text, len, glyphs, glyph_props, glyph_count, face, sideways, rtl, sa, locale, features, feature_lens, feature_ranges, adv, dx, dy, &upem);
         if (hr) return hr;
         FLOAT scale = em / upem;
         for (UINT32 g = 0; g < glyph_count; g++) {
@@ -829,11 +851,11 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
         const WCHAR *locale, const DWRITE_TYPOGRAPHIC_FEATURES_ **features, const UINT32 *feature_lens, UINT32 feature_ranges,
         FLOAT *advances, DWRITE_GLYPH_OFFSET_ *offsets) override
     {
-        (void)sideways; (void)clusters; (void)text_props;
+        (void)clusters; (void)text_props;
         if (!text || !glyphs || !glyph_props || !face || !sa || !advances || !offsets || !feature_args_ok(features, feature_lens, feature_ranges))
             return E_INVALIDARG;
         std::vector<int32_t> adv, dx, dy; UINT32 upem;
-        HRESULT hr = place(text, len, glyphs, glyph_props, glyph_count, face, rtl, sa, locale, features, feature_lens, feature_ranges, adv, dx, dy, &upem);
+        HRESULT hr = place(text, len, glyphs, glyph_props, glyph_count, face, sideways, rtl, sa, locale, features, feature_lens, feature_ranges, adv, dx, dy, &upem);
         if (hr) return hr;
         /* device pixels per DIP along the baseline */
         double s = ppd;

@@ -9,8 +9,12 @@
  *  - GetBaseline: the font's BASE table (OpenType coordinates are y-up: horizontal values turn y-down like the metrics
  *    DirectWrite reports, vertical ones are measured from the em box's left edge as stored). Without one, and when
  *    simulation is allowed, values from the font metrics; *exists stays FALSE for those.
- *  - AnalyzeVerticalGlyphOrientation: STACKED ranges stay upright; DEFAULT ranges rotate the characters whose UAX #50
- *    vertical orientation is R (ICU) sideways. Upright runs are set left to right (an even bidi level).
+ *  - AnalyzeVerticalGlyphOrientation: the orientation of glyphs in vertical paragraphs (TOP_TO_BOTTOM): STACKED ranges
+ *    stay upright; DEFAULT ranges turn the characters whose UAX #50 vertical orientation is R (ICU) a quarter right.
+ *    Upright glyphs are a sideways glyph run (DWRITE_GLYPH_RUN::isSideways: vertical metrics) at angle 0, turned
+ *    ones a normal run at 90 degrees: GetGlyphOrientationTransform turns both runs' baselines downwards. Upright
+ *    runs are reordered left to right (an even bidi level) but still shaped RTL in RTL text. BOTTOM_TO_TOP
+ *    paragraphs turn everything a quarter left (270 degrees, as on a book's spine); horizontal ones stay at 0.
  *  - GetScriptProperties: Windows' table (ISO 15924 code and number, cluster lookahead, justification character,
  *    writing-system flags; the data is Wine's), found by the script's ISO 15924 code.
  *  - GetTextComplexity: a run of characters from scripts that need no shaping, or of characters that do.
@@ -563,23 +567,25 @@ HRESULT WINAPI DWriteTextAnalyzer2::AnalyzeVerticalGlyphOrientation(IDWriteTextA
     std::u16string t = dwrite_fetch_text(src, pos, len);
     const UChar *text = (const UChar *)t.data();
     UINT32 n = (UINT32)t.size();
+    int reading = src->GetParagraphReadingDirection();
+    bool ttb = reading == 2 /* TOP_TO_BOTTOM */, btt = reading == 3 /* BOTTOM_TO_TOP */;
     for (UINT32 i = 0; i < n;) {
         UINT32 range = 0; int orientation = 0; UINT8 level = 0;
         HRESULT hr = src->GetVerticalGlyphOrientation(pos + i, &range, &orientation, &level);
         if (FAILED(hr)) return hr;
         UINT32 end = range && range < n - i ? i + range : n;
         UINT8 upright_level = (level & 1) ? (UINT8)std::min(level + 1, 126) : level;
-        /* reads the character at k and moves past it */
-        auto rotated = [&](UINT32 &k) {
+        /* reads the character at k and moves past it: does it stand upright in a top-to-bottom line? */
+        auto upright = [&](UINT32 &k) {
             UChar32 c; U16_NEXT(text, k, end, c);
-            return orientation != 1 /* STACKED */ && u_getIntPropertyValue(c, UCHAR_VERTICAL_ORIENTATION) == U_VO_ROTATED;
+            return ttb && (orientation == 1 /* STACKED */ || u_getIntPropertyValue(c, UCHAR_VERTICAL_ORIENTATION) != U_VO_ROTATED);
         };
         while (i < end) {
             UINT32 start = i;
-            bool sideways = rotated(i);
-            for (UINT32 k = i; k < end && rotated(k) == sideways; ) i = k;
-            hr = sink->SetGlyphOrientation(pos + start, i - start, 0 /* ANGLE_0_DEGREES */, sideways ? level : upright_level, sideways,
-                                           sideways && (level & 1));
+            bool up = upright(i);
+            for (UINT32 k = i; k < end && upright(k) == up; ) i = k;
+            int angle = up || !(ttb || btt) ? 0 : ttb ? 1 /* 90 */ : 3 /* 270 */;
+            hr = sink->SetGlyphOrientation(pos + start, i - start, angle, up ? upright_level : level, up, level & 1);
             if (FAILED(hr)) return hr;
         }
     }

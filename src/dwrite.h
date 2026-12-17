@@ -33,6 +33,7 @@ typedef struct { DWORD dwLowDateTime, dwHighDateTime; } FILETIME;
 #define DWRITE_E_FILENOTFOUND ((HRESULT)0x88985003)
 #define DWRITE_E_ALREADYREGISTERED ((HRESULT)0x88985006)
 #define DWRITE_E_NOCOLOR ((HRESULT)0x8898500C)
+#define DWRITE_E_FLOWDIRECTIONCONFLICTS ((HRESULT)0x8898500B)   /* reading and flow directions not perpendicular */
 #define E_NOT_SUFFICIENT_BUFFER_ ((HRESULT)0x8007007A)
 #define E_NOT_VALID_STATE_ ((HRESULT)0x8007139F)   /* HRESULT_FROM_WIN32(ERROR_INVALID_STATE) */
 
@@ -753,6 +754,29 @@ struct IDWriteTextFormat : tt::IUnknown {
     virtual FLOAT WINAPI GetFontSize() = 0;
     virtual UINT32 WINAPI GetLocaleNameLength() = 0;
     virtual HRESULT WINAPI GetLocaleName(WCHAR *name, UINT32 size) = 0;
+};
+TT_GUID(IID_IDWriteTextFormat1, 0x5f174b49, 0x0d8b, 0x4cfb, 0x8b, 0xca, 0xf1, 0xcc, 0xe9, 0xd0, 0x6c, 0x67);
+TT_GUID(IID_IDWriteTextRenderer1, 0xd3e0e934, 0x22a0, 0x427e, 0xaa, 0xe4, 0x7d, 0x95, 0x74, 0xb5, 0x9d, 0xb1);
+/* dwrite_2.h; orientation: DWRITE_VERTICAL_GLYPH_ORIENTATION, alignment: DWRITE_OPTICAL_ALIGNMENT */
+struct IDWriteTextFormat1 : IDWriteTextFormat {
+    virtual HRESULT WINAPI SetVerticalGlyphOrientation(int orientation) = 0;
+    virtual int WINAPI GetVerticalGlyphOrientation() = 0;
+    virtual HRESULT WINAPI SetLastLineWrapping(BOOL wrap) = 0;
+    virtual BOOL WINAPI GetLastLineWrapping() = 0;
+    virtual HRESULT WINAPI SetOpticalAlignment(int alignment) = 0;
+    virtual int WINAPI GetOpticalAlignment() = 0;
+    virtual HRESULT WINAPI SetFontFallback(IDWriteFontFallback *fallback) = 0;
+    virtual HRESULT WINAPI GetFontFallback(IDWriteFontFallback **fallback) = 0;
+};
+/* implemented by the caller: global scope (see CLAUDE.md, devirtualisation). angle: DWRITE_GLYPH_ORIENTATION_ANGLE */
+struct IDWriteTextRenderer1 : IDWriteTextRenderer {
+    virtual HRESULT WINAPI DrawGlyphRun(void *ctx, FLOAT x, FLOAT y, int angle, int mode, const DWRITE_GLYPH_RUN_ *run, const DWRITE_GLYPH_RUN_DESCRIPTION_ *desc,
+                                        tt::IUnknown *effect) = 0;
+    virtual HRESULT WINAPI DrawUnderline(void *ctx, FLOAT x, FLOAT y, int angle, const DWRITE_UNDERLINE_ *u, tt::IUnknown *effect) = 0;
+    virtual HRESULT WINAPI DrawStrikethrough(void *ctx, FLOAT x, FLOAT y, int angle, const DWRITE_STRIKETHROUGH_ *s, tt::IUnknown *effect) = 0;
+    virtual HRESULT WINAPI DrawInlineObject(void *ctx, FLOAT x, FLOAT y, int angle, IDWriteInlineObject *o, BOOL sideways, BOOL rtl, tt::IUnknown *effect) = 0;
+    using IDWriteTextRenderer::DrawGlyphRun; using IDWriteTextRenderer::DrawUnderline;
+    using IDWriteTextRenderer::DrawStrikethrough; using IDWriteTextRenderer::DrawInlineObject;
 };
 /* the per-position getters overload the format's (separate vtable slots, as in the SDK) */
 struct IDWriteTextLayout : IDWriteTextFormat {

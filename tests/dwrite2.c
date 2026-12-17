@@ -9,6 +9,7 @@
 #include <string.h>
 #include <math.h>
 #include <windows.h>
+#include <d2d1.h>
 #include <dwrite_3.h>
 
 static int fails;
@@ -635,7 +636,8 @@ static HRESULT STDMETHODCALLTYPE s1_qi(IDWriteTextAnalysisSource1 *s, REFIID r, 
 static ULONG STDMETHODCALLTYPE s1_ref(IDWriteTextAnalysisSource1 *s) { (void)s; return 1; }
 static HRESULT STDMETHODCALLTYPE s1_at(IDWriteTextAnalysisSource1 *s, UINT32 p, const WCHAR **t, UINT32 *n) { (void)s; return src_at(&source, p, t, n); }
 static HRESULT STDMETHODCALLTYPE s1_before(IDWriteTextAnalysisSource1 *s, UINT32 p, const WCHAR **t, UINT32 *n) { (void)s; return src_before(&source, p, t, n); }
-static DWRITE_READING_DIRECTION STDMETHODCALLTYPE s1_dir(IDWriteTextAnalysisSource1 *s) { (void)s; return DWRITE_READING_DIRECTION_TOP_TO_BOTTOM; }
+static DWRITE_READING_DIRECTION s1_reading = DWRITE_READING_DIRECTION_TOP_TO_BOTTOM;
+static DWRITE_READING_DIRECTION STDMETHODCALLTYPE s1_dir(IDWriteTextAnalysisSource1 *s) { (void)s; return s1_reading; }
 static HRESULT STDMETHODCALLTYPE s1_loc(IDWriteTextAnalysisSource1 *s, UINT32 p, UINT32 *n, const WCHAR **l) { (void)s; return src_loc(&source, p, n, l); }
 static HRESULT STDMETHODCALLTYPE s1_num(IDWriteTextAnalysisSource1 *s, UINT32 p, UINT32 *n, IDWriteNumberSubstitution **ns) { (void)s; return src_num(&source, p, n, ns); }
 static HRESULT STDMETHODCALLTYPE s1_vert(IDWriteTextAnalysisSource1 *s, UINT32 p, UINT32 *n, DWRITE_VERTICAL_GLYPH_ORIENTATION *o, UINT8 *level)
@@ -666,8 +668,11 @@ static int orient(IDWriteTextAnalyzer2 *an, const WCHAR *t)
     HRESULT hr = IDWriteTextAnalyzer2_AnalyzeVerticalGlyphOrientation(an, &source1, 0, src_len, &sink1);
     return hr == S_OK ? o_count : -1;
 }
-static BOOL is_run(int i, UINT32 pos, UINT32 len, UINT8 level, BOOL side, BOOL rtl)
-{ return o_runs[i].pos == pos && o_runs[i].len == len && o_runs[i].angle == DWRITE_GLYPH_ORIENTATION_ANGLE_0_DEGREES && o_runs[i].level == level && o_runs[i].sideways == side && o_runs[i].rtl == rtl; }
+static BOOL is_run(int i, UINT32 pos, UINT32 len, DWRITE_GLYPH_ORIENTATION_ANGLE angle, UINT8 level, BOOL side, BOOL rtl)
+{ return o_runs[i].pos == pos && o_runs[i].len == len && o_runs[i].angle == angle && o_runs[i].level == level && o_runs[i].sideways == side && o_runs[i].rtl == rtl; }
+#define A0 DWRITE_GLYPH_ORIENTATION_ANGLE_0_DEGREES
+#define A90 DWRITE_GLYPH_ORIENTATION_ANGLE_90_DEGREES
+#define A270 DWRITE_GLYPH_ORIENTATION_ANGLE_270_DEGREES
 
 /* a font table written front to back; offsets are patched in when their target is placed */
 typedef struct { BYTE b[1024]; UINT n; } Buf;
@@ -812,21 +817,34 @@ static void test_analyzer(IDWriteFactory2 *f, const BYTE *src, UINT64 size, IDWr
     m.m11 = 5;
     CHECK(IDWriteTextAnalyzer1_GetGlyphOrientationTransform(a1, 4, FALSE, &m) == E_INVALIDARG && is_matrix(&m, 0, 0, 0, 0, 0, 0));
     CHECK(IDWriteTextAnalyzer2_GetGlyphOrientationTransform(an, DWRITE_GLYPH_ORIENTATION_ANGLE_90_DEGREES, FALSE, 10, 20, &m) == S_OK && is_matrix(&m, 0, 1, -1, 0, 30, 10));
+    CHECK(IDWriteTextAnalyzer2_GetGlyphOrientationTransform(an, DWRITE_GLYPH_ORIENTATION_ANGLE_180_DEGREES, TRUE, 10, 20, &m) == S_OK && is_matrix(&m, 0, -1, 1, 0, -10, 30));
+    CHECK(IDWriteTextAnalyzer2_GetGlyphOrientationTransform(an, DWRITE_GLYPH_ORIENTATION_ANGLE_180_DEGREES, FALSE, 10, 20, &m) == S_OK && is_matrix(&m, -1, 0, 0, -1, 20, 40));
     CHECK(IDWriteTextAnalyzer2_GetGlyphOrientationTransform(an, DWRITE_GLYPH_ORIENTATION_ANGLE_0_DEGREES, FALSE, 10, 20, &m) == S_OK && is_matrix(&m, 1, 0, 0, 1, 0, 0));
     CHECK(IDWriteTextAnalyzer2_GetGlyphOrientationTransform(an, DWRITE_GLYPH_ORIENTATION_ANGLE_0_DEGREES, FALSE, 10, 20, NULL) == E_INVALIDARG);
     /* no turn, no shift: an unusable origin does not leak NaN into an upright glyph's matrix */
     CHECK(IDWriteTextAnalyzer2_GetGlyphOrientationTransform(an, DWRITE_GLYPH_ORIENTATION_ANGLE_270_DEGREES, TRUE, INFINITY, NAN, &m) == S_OK && is_matrix(&m, 1, 0, 0, 1, 0, 0));
 
-    /* vertical orientation: R characters lie sideways, the rest stand; STACKED stands; upright runs read left to right */
+    /* vertical orientation (top to bottom): R characters turn a quarter right (a normal run at 90 degrees), the rest stand
+     * (a sideways run, vertical metrics, at 0); STACKED stands; upright runs are reordered left to right but shaped RTL */
     v_first = v_second = DWRITE_VERTICAL_GLYPH_ORIENTATION_DEFAULT; v_split = 0xFFFFFFFF; v_level = 0; o_fail = S_OK;
-    CHECK(orient(an, L"a\x4E00" L"bc") == 3 && is_run(0, 0, 1, 0, TRUE, FALSE) && is_run(1, 1, 1, 0, FALSE, FALSE) && is_run(2, 2, 2, 0, TRUE, FALSE));
-    CHECK(orient(an, L"\xD840\xDC00" L"a") == 2 && is_run(0, 0, 2, 0, FALSE, FALSE) && is_run(1, 2, 1, 0, TRUE, FALSE));
+    CHECK(orient(an, L"a\x4E00" L"bc") == 3 && is_run(0, 0, 1, A90, 0, FALSE, FALSE) && is_run(1, 1, 1, A0, 0, TRUE, FALSE) && is_run(2, 2, 2, A90, 0, FALSE, FALSE));
+    CHECK(orient(an, L"\xD840\xDC00" L"a") == 2 && is_run(0, 0, 2, A0, 0, TRUE, FALSE) && is_run(1, 2, 1, A90, 0, FALSE, FALSE));
+    CHECK(orient(an, L"a\x00A9" L"1") == 3 && is_run(1, 1, 1, A0, 0, TRUE, FALSE) && is_run(2, 2, 1, A90, 0, FALSE, FALSE));   /* (c) is U */
     v_level = 1;
-    CHECK(orient(an, L"a\x4E00") == 2 && is_run(0, 0, 1, 1, TRUE, TRUE) && is_run(1, 1, 1, 2, FALSE, FALSE));
+    CHECK(orient(an, L"a\x4E00") == 2 && is_run(0, 0, 1, A90, 1, FALSE, TRUE) && is_run(1, 1, 1, A0, 2, TRUE, TRUE));
     v_first = v_second = DWRITE_VERTICAL_GLYPH_ORIENTATION_STACKED;
-    CHECK(orient(an, L"ab") == 1 && is_run(0, 0, 2, 2, FALSE, FALSE));
+    CHECK(orient(an, L"ab") == 1 && is_run(0, 0, 2, A0, 2, TRUE, TRUE));
     v_first = DWRITE_VERTICAL_GLYPH_ORIENTATION_DEFAULT; v_split = 1; v_level = 0;
-    CHECK(orient(an, L"ab") == 2 && is_run(0, 0, 1, 0, TRUE, FALSE) && is_run(1, 1, 1, 0, FALSE, FALSE));
+    CHECK(orient(an, L"ab") == 2 && is_run(0, 0, 1, A90, 0, FALSE, FALSE) && is_run(1, 1, 1, A0, 0, TRUE, FALSE));
+    /* bottom to top: everything turns a quarter left; horizontal paragraphs: everything at 0, never sideways */
+    v_split = 0xFFFFFFFF; v_first = v_second = DWRITE_VERTICAL_GLYPH_ORIENTATION_DEFAULT;
+    s1_reading = DWRITE_READING_DIRECTION_BOTTOM_TO_TOP;
+    CHECK(orient(an, L"a\x4E00" L"b") == 1 && is_run(0, 0, 3, A270, 0, FALSE, FALSE));
+    s1_reading = DWRITE_READING_DIRECTION_LEFT_TO_RIGHT;
+    CHECK(orient(an, L"a\x4E00" L"b") == 1 && is_run(0, 0, 3, A0, 0, FALSE, FALSE));
+    v_first = v_second = DWRITE_VERTICAL_GLYPH_ORIENTATION_STACKED;
+    CHECK(orient(an, L"ab") == 1 && is_run(0, 0, 2, A0, 0, FALSE, FALSE));
+    s1_reading = DWRITE_READING_DIRECTION_TOP_TO_BOTTOM; v_first = v_second = DWRITE_VERTICAL_GLYPH_ORIENTATION_DEFAULT;
     v_split = 0xFFFFFFFF; o_fail = E_FAIL; src_text = L"a\x4E00"; src_len = 2; o_count = 0;
     CHECK(IDWriteTextAnalyzer2_AnalyzeVerticalGlyphOrientation(an, &source1, 0, 2, &sink1) == E_FAIL && o_count == 1);
     o_fail = S_OK; o_count = 0;
@@ -1080,6 +1098,248 @@ static void exercise(IDWriteFactory2 *f, IDWriteFontFace2 *face)
     }
 }
 
+
+/* ---- vertical text: vertical metrics, sideways shaping and outlines, vertical layouts */
+#define FLOW_CONFLICTS ((HRESULT)0x8898500B)   /* DWRITE_E_FLOWDIRECTIONCONFLICTS */
+static const BYTE *sfnt_table(const BYTE *src, const char *tag, UINT *len)
+{
+    for (UINT i = 0; i < r16(src + 4); i++) if (!memcmp(src + 12 + 16 * i, tag, 4)) { *len = r32(src + 12 + 16 * i + 12); return src + r32(src + 12 + 16 * i + 8); }
+    return NULL;
+}
+/* the ink's box of an outline */
+static FLOAT ol_x0, ol_y0, ol_x1, ol_y1; static int ol_points;
+static void ol_add(D2D1_POINT_2F p)
+{
+    if (!ol_points++) { ol_x0 = ol_x1 = p.x; ol_y0 = ol_y1 = p.y; return; }
+    ol_x0 = fminf(ol_x0, p.x); ol_x1 = fmaxf(ol_x1, p.x); ol_y0 = fminf(ol_y0, p.y); ol_y1 = fmaxf(ol_y1, p.y);
+}
+static HRESULT STDMETHODCALLTYPE ol_qi(IUnknown *s, REFIID r, void **o) { (void)r; *o = s; return S_OK; }
+static ULONG STDMETHODCALLTYPE ol_ref(IUnknown *s) { (void)s; return 1; }
+static void STDMETHODCALLTYPE ol_fill(ID2D1SimplifiedGeometrySink *s, D2D1_FILL_MODE m) { (void)s; (void)m; }
+static void STDMETHODCALLTYPE ol_flags(ID2D1SimplifiedGeometrySink *s, D2D1_PATH_SEGMENT f) { (void)s; (void)f; }
+static void STDMETHODCALLTYPE ol_begin(ID2D1SimplifiedGeometrySink *s, D2D1_POINT_2F p, D2D1_FIGURE_BEGIN b) { (void)s; (void)b; ol_add(p); }
+static void STDMETHODCALLTYPE ol_lines(ID2D1SimplifiedGeometrySink *s, const D2D1_POINT_2F *p, UINT n) { (void)s; for (UINT i = 0; i < n; i++) ol_add(p[i]); }
+static void STDMETHODCALLTYPE ol_beziers(ID2D1SimplifiedGeometrySink *s, const D2D1_BEZIER_SEGMENT *b, UINT n) { (void)s; for (UINT i = 0; i < n; i++) ol_add(b[i].point3); }
+static void STDMETHODCALLTYPE ol_end(ID2D1SimplifiedGeometrySink *s, D2D1_FIGURE_END e) { (void)s; (void)e; }
+static HRESULT STDMETHODCALLTYPE ol_close(ID2D1SimplifiedGeometrySink *s) { (void)s; return S_OK; }
+static ID2D1SimplifiedGeometrySinkVtbl ol_vtbl = { ol_qi, ol_ref, ol_ref, ol_fill, ol_flags, ol_begin, ol_lines, ol_beziers, ol_end, ol_close };
+static ID2D1SimplifiedGeometrySink ol_sink = { &ol_vtbl };
+
+/* a renderer recording what IDWriteTextLayout::Draw hands it (IDWriteTextRenderer1 when r1_on) */
+typedef struct { FLOAT x, y; int angle; BOOL sideways, r1; UINT32 count, pos; } DrawCall;
+static DrawCall calls[16]; static int ncalls; static BOOL r1_on;
+static HRESULT STDMETHODCALLTYPE tr_qi(IDWriteTextRenderer1 *r, REFIID iid, void **o)
+{
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IDWritePixelSnapping) || IsEqualIID(iid, &IID_IDWriteTextRenderer) ||
+        (r1_on && IsEqualIID(iid, &IID_IDWriteTextRenderer1))) { *o = r; return S_OK; }
+    *o = NULL; return E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE tr_ref(IDWriteTextRenderer1 *r) { (void)r; return 1; }
+static HRESULT STDMETHODCALLTYPE tr_snap(IDWriteTextRenderer1 *r, void *c, BOOL *d) { (void)r; (void)c; *d = TRUE; return S_OK; }
+static HRESULT STDMETHODCALLTYPE tr_xf(IDWriteTextRenderer1 *r, void *c, DWRITE_MATRIX *m) { (void)r; (void)c; DWRITE_MATRIX i = { 1, 0, 0, 1, 0, 0 }; *m = i; return S_OK; }
+static HRESULT STDMETHODCALLTYPE tr_ppd(IDWriteTextRenderer1 *r, void *c, FLOAT *p) { (void)r; (void)c; *p = 1; return S_OK; }
+static void record(FLOAT x, FLOAT y, int angle, const DWRITE_GLYPH_RUN *run, const DWRITE_GLYPH_RUN_DESCRIPTION *d, BOOL r1)
+{ if (ncalls < 16) { DrawCall c = { x, y, angle, run->isSideways, r1, run->glyphCount, d->textPosition }; calls[ncalls++] = c; } }
+static HRESULT STDMETHODCALLTYPE tr_glyphs(IDWriteTextRenderer1 *r, void *c, FLOAT x, FLOAT y, DWRITE_MEASURING_MODE m, const DWRITE_GLYPH_RUN *run,
+    const DWRITE_GLYPH_RUN_DESCRIPTION *d, IUnknown *e) { (void)r; (void)c; (void)m; (void)e; record(x, y, -1, run, d, FALSE); return S_OK; }
+static HRESULT STDMETHODCALLTYPE tr_ul(IDWriteTextRenderer1 *r, void *c, FLOAT x, FLOAT y, const DWRITE_UNDERLINE *u, IUnknown *e) { (void)r; (void)c; (void)x; (void)y; (void)u; (void)e; return S_OK; }
+static HRESULT STDMETHODCALLTYPE tr_st(IDWriteTextRenderer1 *r, void *c, FLOAT x, FLOAT y, const DWRITE_STRIKETHROUGH *s, IUnknown *e) { (void)r; (void)c; (void)x; (void)y; (void)s; (void)e; return S_OK; }
+static HRESULT STDMETHODCALLTYPE tr_obj(IDWriteTextRenderer1 *r, void *c, FLOAT x, FLOAT y, IDWriteInlineObject *o, BOOL sw, BOOL rtl, IUnknown *e)
+{ (void)r; (void)c; (void)x; (void)y; (void)o; (void)sw; (void)rtl; (void)e; return S_OK; }
+static HRESULT STDMETHODCALLTYPE tr1_glyphs(IDWriteTextRenderer1 *r, void *c, FLOAT x, FLOAT y, DWRITE_GLYPH_ORIENTATION_ANGLE a, DWRITE_MEASURING_MODE m,
+    const DWRITE_GLYPH_RUN *run, const DWRITE_GLYPH_RUN_DESCRIPTION *d, IUnknown *e) { (void)r; (void)c; (void)m; (void)e; record(x, y, (int)a, run, d, TRUE); return S_OK; }
+static HRESULT STDMETHODCALLTYPE tr1_ul(IDWriteTextRenderer1 *r, void *c, FLOAT x, FLOAT y, DWRITE_GLYPH_ORIENTATION_ANGLE a, const DWRITE_UNDERLINE *u, IUnknown *e)
+{ (void)r; (void)c; (void)x; (void)y; (void)a; (void)u; (void)e; return S_OK; }
+static HRESULT STDMETHODCALLTYPE tr1_st(IDWriteTextRenderer1 *r, void *c, FLOAT x, FLOAT y, DWRITE_GLYPH_ORIENTATION_ANGLE a, const DWRITE_STRIKETHROUGH *s, IUnknown *e)
+{ (void)r; (void)c; (void)x; (void)y; (void)a; (void)s; (void)e; return S_OK; }
+static HRESULT STDMETHODCALLTYPE tr1_obj(IDWriteTextRenderer1 *r, void *c, FLOAT x, FLOAT y, DWRITE_GLYPH_ORIENTATION_ANGLE a, IDWriteInlineObject *o, BOOL sw, BOOL rtl, IUnknown *e)
+{ (void)r; (void)c; (void)x; (void)y; (void)a; (void)o; (void)sw; (void)rtl; (void)e; return S_OK; }
+static IDWriteTextRenderer1Vtbl tr_vtbl = { tr_qi, tr_ref, tr_ref, tr_snap, tr_xf, tr_ppd, tr_glyphs, tr_ul, tr_st, tr_obj, tr1_glyphs, tr1_ul, tr1_st, tr1_obj };
+static IDWriteTextRenderer1 recorder = { &tr_vtbl };
+static int draw(IDWriteTextLayout *l, BOOL r1) { ncalls = 0; r1_on = r1; return IDWriteTextLayout_Draw(l, NULL, (IDWriteTextRenderer *)&recorder, 0, 0) == S_OK ? ncalls : -1; }
+
+static void test_vertical(IDWriteFactory2 *f, const BYTE *src, UINT64 size, IDWriteFontFace2 *plain)
+{
+    UINT mlen = 0; const BYTE *maxp = sfnt_table(src, "maxp", &mlen);
+    CHECK(maxp && mlen >= 6);
+    if (!maxp || mlen < 6) return;
+    UINT ng = r16(maxp + 4);
+    /* vhea + vmtx: every glyph advances 1500 down, 100 from the vertical origin to its top; GSUB: DFLT 'vert' turns A, B into A+3, B+3 */
+    BYTE vhea[36]; memset(vhea, 0, sizeof vhea); w32(vhea, 0x11000); w16(vhea + 4, 1000); w16(vhea + 6, 0x10000 - 1000); w16(vhea + 10, 1500); w16(vhea + 34, 1);
+    BYTE *vmtx = calloc(1, 4 + 2 * ng); w16(vmtx, 1500); w16(vmtx + 2, 100);
+    for (UINT i = 1; i < ng; i++) w16(vmtx + 2 + 2 * i, 100);
+    BYTE gsub[70]; memset(gsub, 0, sizeof gsub);
+    w32(gsub, 0x10000); w16(gsub + 4, 10); w16(gsub + 6, 30); w16(gsub + 8, 44);
+    w16(gsub + 10, 1); memcpy(gsub + 12, "DFLT", 4); w16(gsub + 16, 8);                 /* script list: DFLT at 18 */
+    w16(gsub + 18, 4); w16(gsub + 24, 0xFFFF); w16(gsub + 26, 1); w16(gsub + 28, 0);  /* default language system: feature 0 */
+    w16(gsub + 30, 1); memcpy(gsub + 32, "vert", 4); w16(gsub + 36, 8); w16(gsub + 40, 1); w16(gsub + 42, 0);
+    w16(gsub + 44, 1); w16(gsub + 46, 4);                                              /* lookup 0 at 48 */
+    w16(gsub + 48, 1); w16(gsub + 52, 1); w16(gsub + 54, 8);
+    w16(gsub + 56, 1); w16(gsub + 58, 6); w16(gsub + 60, 3);                           /* single substitution, delta 3 */
+    w16(gsub + 62, 1); w16(gsub + 64, 2); w16(gsub + 66, gA); w16(gsub + 68, gB);
+    Table add[3] = { { "vhea", vhea, sizeof vhea, 0 }, { "vmtx", vmtx, 4 + 2 * ng, 0 }, { "GSUB", gsub, sizeof gsub, 0 } };
+    UINT n = 0; BYTE *made = build_font(src, size, add, 3, &n);
+    IDWriteFontFace2 *vf = memory_face(f, made, n, DWRITE_FONT_SIMULATIONS_NONE);
+    CHECK(vf);
+    if (!vf) { free(made); free(vmtx); return; }
+    DWRITE_FONT_METRICS1 fm; IDWriteFontFace1_GetMetrics((IDWriteFontFace1 *)vf, &fm);
+    FLOAT em = fm.designUnitsPerEm;   /* an em size of design units: placements come out in design units */
+
+    /* vertical metrics: the font's vmtx; without one the em box of ascent and descent */
+    DWRITE_GLYPH_METRICS gm, pm; INT32 adv = 0;
+    CHECK(IDWriteFontFace2_GetDesignGlyphMetrics(vf, &gA, 1, &gm, TRUE) == S_OK && gm.advanceHeight == 1500 && gm.topSideBearing == 100);
+    CHECK(IDWriteFontFace2_GetDesignGlyphMetrics(plain, &gA, 1, &pm, FALSE) == S_OK && pm.advanceHeight == fm.ascent + fm.descent && pm.verticalOriginY == (INT32)fm.ascent);
+    CHECK(gm.verticalOriginY == 100 + ((INT32)fm.ascent - pm.topSideBearing) && gm.advanceWidth == pm.advanceWidth);   /* tsb + the glyph's top */
+    CHECK(gm.bottomSideBearing == 1500 - 100 - ((INT32)pm.advanceHeight - pm.topSideBearing - pm.bottomSideBearing));
+    CHECK(IDWriteFontFace2_GetDesignGlyphAdvances(vf, 1, &gA, &adv, TRUE) == S_OK && adv == 1500);
+    CHECK(IDWriteFontFace2_GetDesignGlyphAdvances(vf, 1, &gA, &adv, FALSE) == S_OK && adv == (INT32)pm.advanceWidth);
+    CHECK(IDWriteFontFace2_GetGdiCompatibleGlyphAdvances(vf, em, 1, NULL, FALSE, TRUE, 1, &gA, &adv) == S_OK && adv == 1500);
+
+    /* sideways shaping: the vertical forms, vertical advances; not sideways: the nominal glyphs */
+    IDWriteTextAnalyzer *a0 = NULL; IDWriteTextAnalyzer1 *an = NULL;
+    CHECK(IDWriteFactory2_CreateTextAnalyzer(f, &a0) == S_OK && a0);
+    if (a0) IDWriteTextAnalyzer_QueryInterface(a0, &IID_IDWriteTextAnalyzer1, (void **)&an);
+    if (an) {
+        DWRITE_SCRIPT_ANALYSIS sa = script_of((IDWriteTextAnalyzer2 *)an, L"AB");
+        for (int side = 0; side < 2; side++) {
+            UINT16 cl[2], g[8]; DWRITE_SHAPING_TEXT_PROPERTIES tp[2]; DWRITE_SHAPING_GLYPH_PROPERTIES gp[8]; UINT32 count = 0;
+            FLOAT av[8]; DWRITE_GLYPH_OFFSET off[8];
+            CHECK(IDWriteTextAnalyzer1_GetGlyphs(an, L"AB", 2, (IDWriteFontFace *)vf, side, FALSE, &sa, NULL, NULL, NULL, NULL, 0, 8, cl, tp, g, gp, &count) == S_OK && count == 2);
+            CHECK(g[0] == (side ? gA + 3 : gA) && g[1] == (side ? gB + 3 : gB) && cl[0] == 0 && cl[1] == 1);
+            CHECK(IDWriteTextAnalyzer1_GetGlyphPlacements(an, L"AB", cl, tp, 2, g, gp, count, (IDWriteFontFace *)vf, em, side, FALSE, &sa, NULL, NULL, NULL, 0, av, off) == S_OK);
+            UINT16 gb = gB; DWRITE_GLYPH_METRICS bm; IDWriteFontFace2_GetDesignGlyphMetrics(vf, &gb, 1, &bm, FALSE);
+            CHECK(side ? av[0] == 1500 && av[1] == 1500 : av[0] == pm.advanceWidth && av[1] == bm.advanceWidth);
+            CHECK(off[0].advanceOffset == 0 && off[0].ascenderOffset == 0 && off[1].advanceOffset == 0 && off[1].ascenderOffset == 0);
+            CHECK(IDWriteTextAnalyzer1_GetGdiCompatibleGlyphPlacements(an, L"AB", cl, tp, 2, g, gp, count, (IDWriteFontFace *)vf, em, 1, NULL, FALSE, side, FALSE, &sa,
+                                                                       NULL, NULL, NULL, 0, av, off) == S_OK && (!side || av[0] == 1500));
+            /* RTL sideways runs (stacked Arabic): logical order */
+            CHECK(IDWriteTextAnalyzer1_GetGlyphs(an, L"AB", 2, (IDWriteFontFace *)vf, side, TRUE, &sa, NULL, NULL, NULL, NULL, 0, 8, cl, tp, g, gp, &count) == S_OK && count == 2
+                  && cl[0] == 0 && cl[1] == 1 && (!side || (g[0] == gA + 3 && g[1] == gB + 3)));
+        }
+        /* a face without vertical forms keeps its glyphs */
+        UINT16 cl[1], g[4]; DWRITE_SHAPING_TEXT_PROPERTIES tp[1]; DWRITE_SHAPING_GLYPH_PROPERTIES gp[4]; UINT32 count = 0;
+        CHECK(IDWriteTextAnalyzer1_GetGlyphs(an, L"A", 1, (IDWriteFontFace *)plain, TRUE, FALSE, &sa, NULL, NULL, NULL, NULL, 0, 4, cl, tp, g, gp, &count) == S_OK && count == 1 && g[0] == gA);
+        IDWriteTextAnalyzer1_Release(an);
+    }
+    if (a0) IDWriteTextAnalyzer_Release(a0);
+
+    /* sideways outlines and bitmaps: a hyphen (wide, flat) stands up, centred on the baseline, below its origin */
+    UINT16 hy = glyph_of(vf, '-'); FLOAT hadv = 40;
+    for (int side = 0; side < 2; side++) {
+        ol_points = 0;
+        CHECK(IDWriteFontFace2_GetGlyphRunOutline(vf, 40, &hy, side ? NULL : &hadv, NULL, 1, side, FALSE, &ol_sink) == S_OK && ol_points > 2);
+        if (side) CHECK(ol_y1 - ol_y0 > ol_x1 - ol_x0 && ol_y0 < 0 && ol_y1 > 0 && ol_x0 > 0);
+        else CHECK(ol_x1 - ol_x0 > ol_y1 - ol_y0 && ol_y1 < 0);
+        DWRITE_GLYPH_RUN run = { (IDWriteFontFace *)vf, 40, 1, &hy, NULL, NULL, side, 0 }; IDWriteGlyphRunAnalysis *ga = NULL; RECT b = { 0, 0, 0, 0 };
+        CHECK(IDWriteFactory2_CreateGlyphRunAnalysis(f, &run, NULL, DWRITE_RENDERING_MODE_NATURAL, DWRITE_MEASURING_MODE_NATURAL, DWRITE_GRID_FIT_MODE_DEFAULT,
+                                                     DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE, 0, 0, &ga) == S_OK && ga);
+        if (ga) {
+            CHECK(IDWriteGlyphRunAnalysis_GetAlphaTextureBounds(ga, DWRITE_TEXTURE_ALIASED_1x1, &b) == S_OK);
+            if (side) CHECK(b.bottom - b.top > b.right - b.left && b.top < 0 && b.bottom > 0 && b.left >= 0);
+            else CHECK(b.right - b.left > b.bottom - b.top && b.bottom <= 0);
+            IDWriteGlyphRunAnalysis_Release(ga);
+        }
+    }
+    IDWriteFontFace2_Release(vf);
+    free(made); free(vmtx);
+
+    /* layouts: top-to-bottom lines, flowing right to left, are the horizontal ones turned onto the page */
+    IDWriteTextFormat *fmt = NULL; IDWriteTextFormat1 *fmt1 = NULL; IDWriteTextLayout *h = NULL, *v = NULL;
+    CHECK(IDWriteFactory2_CreateTextFormat(f, L"Arial", NULL, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 20, L"en-us", &fmt) == S_OK);
+    if (!fmt) return;
+    CHECK(IDWriteTextFormat_QueryInterface(fmt, &IID_IDWriteTextFormat1, (void **)&fmt1) == S_OK && fmt1);
+    CHECK(IDWriteFactory2_CreateTextLayout(f, L"ab", 2, fmt, 300, 200, &h) == S_OK && h);
+    CHECK(IDWriteTextFormat_SetReadingDirection(fmt, DWRITE_READING_DIRECTION_TOP_TO_BOTTOM) == S_OK);
+    CHECK(IDWriteFactory2_CreateTextLayout(f, L"ab\x00A9", 3, fmt, 300, 200, &v) == S_OK && v);   /* the conflict shows when laying out */
+    DWRITE_TEXT_METRICS hm, vm; DWRITE_LINE_METRICS lm[2]; UINT32 lines = 0;
+    CHECK(IDWriteTextLayout_GetMetrics(v, &vm) == FLOW_CONFLICTS && draw(v, TRUE) == -1);
+    CHECK(IDWriteTextLayout_SetFlowDirection(v, DWRITE_FLOW_DIRECTION_RIGHT_TO_LEFT) == S_OK);
+    CHECK(IDWriteTextLayout_GetMetrics(h, &hm) == S_OK && IDWriteTextLayout_GetMetrics(v, &vm) == S_OK);
+    CHECK(IDWriteTextLayout_GetLineMetrics(v, lm, 2, &lines) == S_OK && lines == 1);
+    DWRITE_FONT_METRICS1 am; IDWriteFontFace1_GetMetrics((IDWriteFontFace1 *)plain, &am);   /* Arial's; (c) advances by ascent + descent */
+    CHECK(fabsf(vm.height - hm.width - (am.ascent + am.descent) * 20.f / am.designUnitsPerEm) < 0.01f && fabsf(vm.width - lm[0].height) < 0.01f
+          && vm.top == 0 && fabsf(vm.left + vm.width - 300) < 0.01f);
+    CHECK(vm.layoutWidth == 300 && vm.layoutHeight == 200 && vm.lineCount == 1);
+    /* Draw: 'ab' turned (90 degrees, a normal run), (c) upright (a sideways run at 0), down the right edge */
+    CHECK(draw(v, TRUE) == 2 && calls[0].r1 && calls[0].angle == DWRITE_GLYPH_ORIENTATION_ANGLE_90_DEGREES && !calls[0].sideways && calls[0].pos == 0 && calls[0].count == 2
+          && calls[0].y == 0 && calls[0].x < 300 && calls[0].x > 300 - lm[0].height);
+    CHECK(calls[1].angle == DWRITE_GLYPH_ORIENTATION_ANGLE_0_DEGREES && calls[1].sideways && calls[1].pos == 2 && calls[1].y > 0 && calls[1].y < vm.height
+          && fabsf(calls[1].x - (300 - lm[0].baseline)) < 0.01f);
+    CHECK(draw(v, FALSE) == 2 && !calls[0].r1 && calls[0].sideways == FALSE && calls[1].sideways);   /* a plain renderer gets the runs */
+    /* hit testing on the page */
+    BOOL trail = TRUE, inside = FALSE; DWRITE_HIT_TEST_METRICS ht; FLOAT px = 0, py = 0;
+    CHECK(IDWriteTextLayout_HitTestPoint(v, 300 - lm[0].height / 2, 1, &trail, &inside, &ht) == S_OK && inside && !trail && ht.textPosition == 0
+          && fabsf(ht.width - lm[0].height) < 0.01f && ht.top == 0 && ht.height > 0 && fabsf(ht.left - vm.left) < 0.01f);
+    CHECK(IDWriteTextLayout_HitTestTextPosition(v, 2, FALSE, &px, &py, &ht) == S_OK && ht.textPosition == 2 && py == ht.top && px == ht.left && py > 0
+          && fabsf(ht.width - lm[0].height) < 0.01f);
+    UINT32 nr = 0;
+    CHECK(IDWriteTextLayout_HitTestTextRange(v, 0, 3, 0, 0, &ht, 1, &nr) == S_OK && nr == 1 && ht.top == 0 && fabsf(ht.height - vm.height) < 0.01f);
+    /* bottom to top, flowing left to right: up the left edge, turned a quarter left */
+    CHECK(IDWriteTextLayout_SetReadingDirection(v, DWRITE_READING_DIRECTION_BOTTOM_TO_TOP) == S_OK && IDWriteTextLayout_GetMetrics(v, &vm) == FLOW_CONFLICTS);
+    CHECK(IDWriteTextLayout_SetFlowDirection(v, DWRITE_FLOW_DIRECTION_LEFT_TO_RIGHT) == S_OK && IDWriteTextLayout_GetMetrics(v, &vm) == S_OK && vm.left == 0
+          && fabsf(vm.top + vm.height - 200) < 0.01f);
+    CHECK(draw(v, TRUE) == 1 && calls[0].angle == DWRITE_GLYPH_ORIENTATION_ANGLE_270_DEGREES && !calls[0].sideways && calls[0].y == 200 && calls[0].x > 0);
+    /* horizontal lines must not flow sideways either */
+    CHECK(IDWriteTextLayout_SetReadingDirection(v, DWRITE_READING_DIRECTION_LEFT_TO_RIGHT) == S_OK && IDWriteTextLayout_GetMetrics(v, &vm) == FLOW_CONFLICTS);
+    IDWriteTextLayout_Release(v); v = NULL;
+
+    /* IDWriteTextFormat1 on formats and layouts: STACKED stands everything up */
+    IDWriteFontFallback *fb = BAD, *sys = NULL;
+    CHECK(IDWriteTextFormat1_GetVerticalGlyphOrientation(fmt1) == DWRITE_VERTICAL_GLYPH_ORIENTATION_DEFAULT && IDWriteTextFormat1_GetLastLineWrapping(fmt1)
+          && IDWriteTextFormat1_GetOpticalAlignment(fmt1) == DWRITE_OPTICAL_ALIGNMENT_NONE);
+    CHECK(IDWriteTextFormat1_SetVerticalGlyphOrientation(fmt1, DWRITE_VERTICAL_GLYPH_ORIENTATION_STACKED + 1) == E_INVALIDARG);
+    CHECK(IDWriteTextFormat1_SetOpticalAlignment(fmt1, DWRITE_OPTICAL_ALIGNMENT_NO_SIDE_BEARINGS + 1) == E_INVALIDARG);
+    CHECK(IDWriteTextFormat1_GetFontFallback(fmt1, &fb) == S_OK && !fb && IDWriteTextFormat1_GetFontFallback(fmt1, NULL) == E_INVALIDARG);
+    CHECK(IDWriteFactory2_GetSystemFontFallback(f, &sys) == S_OK && sys);
+    CHECK(IDWriteTextFormat1_SetFontFallback(fmt1, sys) == S_OK && IDWriteTextFormat1_GetFontFallback(fmt1, &fb) == S_OK && fb == sys);
+    if (fb && fb != BAD) IDWriteFontFallback_Release(fb);
+    CHECK(IDWriteTextFormat1_SetFontFallback(fmt1, NULL) == S_OK && IDWriteTextFormat1_GetFontFallback(fmt1, &fb) == S_OK && !fb);
+    CHECK(IDWriteTextFormat1_SetVerticalGlyphOrientation(fmt1, DWRITE_VERTICAL_GLYPH_ORIENTATION_STACKED) == S_OK
+          && IDWriteTextFormat1_SetFontFallback(fmt1, sys) == S_OK && IDWriteTextFormat_SetFlowDirection(fmt, DWRITE_FLOW_DIRECTION_RIGHT_TO_LEFT) == S_OK);
+    CHECK(IDWriteFactory2_CreateTextLayout(f, L"ab", 2, fmt, 300, 200, &v) == S_OK && v);
+    if (v) {
+        IDWriteTextFormat1 *lf1 = NULL; IDWriteFontFallback *lfb = NULL;
+        CHECK(IDWriteTextLayout_QueryInterface(v, &IID_IDWriteTextFormat1, (void **)&lf1) == S_OK && lf1 && (void *)lf1 != (void *)v);
+        if (lf1) {
+            CHECK(IDWriteTextFormat1_GetVerticalGlyphOrientation(lf1) == DWRITE_VERTICAL_GLYPH_ORIENTATION_STACKED);
+            CHECK(IDWriteTextFormat1_GetFontFallback(lf1, &lfb) == S_OK && lfb == sys);
+            if (lfb) IDWriteFontFallback_Release(lfb);
+            CHECK(IDWriteTextFormat1_GetReadingDirection(lf1) == DWRITE_READING_DIRECTION_TOP_TO_BOTTOM);   /* the format's methods, second vtable */
+            CHECK(draw(v, TRUE) == 1 && calls[0].sideways && calls[0].angle == DWRITE_GLYPH_ORIENTATION_ANGLE_0_DEGREES && calls[0].count == 2);
+            CHECK(IDWriteTextFormat1_SetVerticalGlyphOrientation(lf1, DWRITE_VERTICAL_GLYPH_ORIENTATION_DEFAULT) == S_OK);
+            CHECK(draw(v, TRUE) == 1 && !calls[0].sideways && calls[0].angle == DWRITE_GLYPH_ORIENTATION_ANGLE_90_DEGREES);
+            IUnknown *u1 = NULL, *u2 = NULL;   /* one object */
+            CHECK(IDWriteTextFormat1_QueryInterface(lf1, &IID_IUnknown, (void **)&u1) == S_OK && IDWriteTextLayout_QueryInterface(v, &IID_IUnknown, (void **)&u2) == S_OK && u1 == u2);
+            if (u1) IUnknown_Release(u1);
+            if (u2) IUnknown_Release(u2);
+            IDWriteTextFormat1_Release(lf1);
+        }
+        IDWriteTextLayout_Release(v);
+    }
+    if (sys) IDWriteFontFallback_Release(sys);
+
+    /* last-line wrapping off: the last line that fits takes the rest of its paragraph */
+    CHECK(IDWriteTextFormat_SetReadingDirection(fmt, DWRITE_READING_DIRECTION_LEFT_TO_RIGHT) == S_OK && IDWriteTextFormat_SetFlowDirection(fmt, DWRITE_FLOW_DIRECTION_TOP_TO_BOTTOM) == S_OK);
+    CHECK(IDWriteFactory2_CreateTextLayout(f, L"aaaa bbbb cccc dddd\neeee", 24, fmt, 60, 50, &v) == S_OK && v);
+    if (v) {
+        IDWriteTextFormat1 *lf1 = NULL; DWRITE_LINE_METRICS lms[8];
+        IDWriteTextLayout_QueryInterface(v, &IID_IDWriteTextFormat1, (void **)&lf1);
+        CHECK(IDWriteTextLayout_GetLineMetrics(v, lms, 8, &lines) == S_OK && lines == 5);
+        CHECK(lf1 && IDWriteTextFormat1_SetLastLineWrapping(lf1, FALSE) == S_OK && !IDWriteTextFormat1_GetLastLineWrapping(lf1));
+        CHECK(IDWriteTextLayout_GetLineMetrics(v, lms, 8, &lines) == S_OK && lines == 3 && lms[1].length == 15 && lms[2].length == 4);   /* 50 DIPs fit two lines */
+        /* optical alignment: the first glyph's left side bearing goes */
+        DWRITE_HIT_TEST_METRICS h0, h1; FLOAT x, y;
+        CHECK(IDWriteTextLayout_HitTestTextPosition(v, 0, FALSE, &x, &y, &h0) == S_OK);
+        CHECK(IDWriteTextFormat1_SetOpticalAlignment(lf1, DWRITE_OPTICAL_ALIGNMENT_NO_SIDE_BEARINGS) == S_OK && IDWriteTextLayout_HitTestTextPosition(v, 0, FALSE, &x, &y, &h1) == S_OK);
+        CHECK(h1.left < h0.left && h0.left == 0);
+        if (lf1) IDWriteTextFormat1_Release(lf1);
+        IDWriteTextLayout_Release(v);
+    }
+    IDWriteTextLayout_Release(h);
+    IDWriteTextFormat1_Release(fmt1);
+    IDWriteTextFormat_Release(fmt);
+}
+
 int main(void)
 {
     IDWriteFactory2 *f = NULL; IDWriteFactory *f0 = NULL; IDWriteFactory1 *f1 = NULL; IUnknown *f3 = BAD;
@@ -1192,6 +1452,7 @@ int main(void)
         char hb_env[4] = "";
         GetEnvironmentVariableA("TITANIA_TEST_HARFBUZZ", hb_env, sizeof hb_env);   /* the runner: HarfBuzz for this architecture */
         test_analyzer(f, src, size, plain, !strcmp(hb_env, "1"));
+        test_vertical(f, src, size, plain);
 
         /* damaged tables: any answer, no crash and no endless loop */
         UINT seed = 516; int opened = 0;
