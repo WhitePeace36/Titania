@@ -282,6 +282,9 @@ static bool is_key_prop(const std::string &cls, const std::string &name)
     if (ieq(cls, "MSSmBios_RawSMBiosTables") || ieq(cls, "WmiMonitorID") ||
         ieq(cls, "WmiMonitorBasicDisplayParams") || ieq(cls, "MSAcpi_ThermalZoneTemperature"))
         return ieq(name, "InstanceName");
+    if (ieq(cls, "Win32_DiskDriveToDiskPartition") || ieq(cls, "Win32_LogicalDiskToPartition"))
+        return ieq(name, "Antecedent") || ieq(name, "Dependent");
+    if (ieq(cls, "Win32_NetworkAdapterSetting")) return ieq(name, "Element") || ieq(name, "Setting");
     return false;
 }
 
@@ -1362,6 +1365,50 @@ static void collect(const std::string &cls, std::vector<object> &out)
         add_i(o, "DaylightBias", tzi.DaylightBias, CIM_SINT32);
         add_null(o, "SettingID", CIM_STRING);
         out.push_back(std::move(o));
+    } else if (ieq(cls, "Win32_DiskDriveToDiskPartition") || ieq(cls, "Win32_LogicalDiskToPartition") ||
+               ieq(cls, "Win32_NetworkAdapterSetting")) {
+        /* association instances for a plain SELECT, pairing the endpoints as run_assoc does; the references are
+         * full object paths in lower-case root\cimv2, as Windows returns them */
+        auto ref = [](const object &e) { return "\\\\" + hostname_upper() + "\\root\\cimv2:" + make_relpath(e); };
+        auto emit_assoc = [&](const char *ac, const char *an, const object &a, const char *dn, const object &d) -> object & {
+            object o; o.cls = ac;
+            add_s(o, an, ref(a), CIM_REFERENCE);
+            add_s(o, dn, ref(d), CIM_REFERENCE);
+            out.push_back(std::move(o));
+            return out.back();
+        };
+        std::vector<object> as, bs;
+        if (ieq(cls, "Win32_DiskDriveToDiskPartition")) {
+            collect("Win32_DiskDrive", as); collect("Win32_DiskPartition", bs);
+            for (const object &d : as)
+                for (const object &p : bs) {
+                    const prop *idx = find_prop(d, "Index"), *di = find_prop(p, "DiskIndex");
+                    if (idx && di && idx->n == di->n) emit_assoc("Win32_DiskDriveToDiskPartition", "Antecedent", d, "Dependent", p);
+                }
+        } else if (ieq(cls, "Win32_LogicalDiskToPartition")) {
+            collect("Win32_DiskPartition", as); collect("Win32_LogicalDisk", bs);
+            const object *part = as.empty() ? nullptr : &as[0];   /* C: sits on Disk #0, Partition #0 (run_assoc) */
+            for (const object &p : as) {
+                const prop *di = find_prop(p, "DiskIndex"), *pi = find_prop(p, "Index");
+                if (di && pi && di->n == 0 && pi->n == 0) { part = &p; break; }
+            }
+            if (part) {
+                const prop *off = find_prop(*part, "StartingOffset"), *sz = find_prop(*part, "Size");
+                unsigned long long start = off ? (unsigned long long)off->n : 0, size = sz ? (unsigned long long)sz->n : 0;
+                for (const object &ld : bs) {
+                    object &o = emit_assoc("Win32_LogicalDiskToPartition", "Antecedent", *part, "Dependent", ld);
+                    add_u64(o, "StartingAddress", start);
+                    add_u64(o, "EndingAddress", size ? start + size - 1 : start);
+                }
+            }
+        } else {
+            collect("Win32_NetworkAdapter", as); collect("Win32_NetworkAdapterConfiguration", bs);
+            for (const object &a : as)
+                for (const object &c : bs) {
+                    const prop *ai = find_prop(a, "Index"), *ci = find_prop(c, "Index");
+                    if (ai && ci && ai->n == ci->n) emit_assoc("Win32_NetworkAdapterSetting", "Element", a, "Setting", c);
+                }
+        }
     } else if (ieq(cls, "Win32_StartupCommand") ||
                ieq(cls, "Win32_QuickFixEngineering") || ieq(cls, "Win32_Battery") || ieq(cls, "Win32_PnPSignedDriver") ||
                ieq(cls, "Win32_MotherboardDevice") || ieq(cls, "Win32_USBController") || ieq(cls, "Win32_USBHub") ||

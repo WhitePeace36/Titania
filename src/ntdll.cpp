@@ -6323,9 +6323,35 @@ static NTSTATUS_ nt_query_value_key_impl(HANDLE k, const UNICODE_STRING *name, i
     if (e) return reg_status(e);
     return value_info(cls, stored_name, type, data, buf, len, ret);
 }
+/* TITANIA_DEBUG=2: the program's own value reads and their outcome, so a value it misses shows up (as trace_open_key) */
+static __attribute__((noinline, cold)) void trace_query_value(HANDLE k, const UNICODE_STRING *name, int cls, NTSTATUS_ st, const void *ra)
+{
+    const void *caller = tt_sud_unwrap_caller(ra);
+    if (tt_code_is_titania(caller)) return;
+    thread_local uint32_t count;
+    if (count++ >= 2000) return;
+    DWORD saved_err = tt_get_last_error();
+    extern LONG tt_reg_key_names(HANDLE h, std::u16string *name, std::u16string *cls, std::u16string *path, int *hive, uint64_t *time);
+    void tt_code_name(const void *pc, char *out, size_t n);
+    char c[96];
+    tt_code_name(caller, c, sizeof c);
+    NTSTATUS pst = 0;
+    std::u16string vn, kn, kc, kp;
+    int hive = 3;
+    if (name && !tt_probe_unicode_string(name, vn, &pst)) vn = u"?";
+    if (tt_reg_key_names(k, &kn, &kc, &kp, &hive, NULL)) { hive = 3; kp = u"?"; }
+    static const char *const roots[] = { "HKLM", "HKCU", "HKU", "", "\\REGISTRY" };
+    std::string ks = utf8(kp), vs = utf8(vn);
+    if (ks.size() > 260) { ks.resize(257); ks += "..."; }
+    if (vs.size() > 260) { vs.resize(257); vs += "..."; }
+    tt_log("NtQueryValueKey(%p %s%s, name=%s, class=%d) -> 0x%x from %s\n", k, roots[(unsigned)hive < 5 ? hive : 3], ks.c_str(), vs.c_str(), cls, (unsigned)st, c);
+    tt_set_last_error(saved_err);
+}
 static WINAPI NTSTATUS_ tt_NtQueryValueKey(HANDLE k, UNICODE_STRING *name, int cls, void *buf, ULONG len, ULONG *ret)
 {
-    return nt_query_value_key_impl(k, name, cls, buf, len, ret, true);
+    NTSTATUS_ st = nt_query_value_key_impl(k, name, cls, buf, len, ret, true);
+    if (__builtin_expect(tt_debug >= 2, 0)) trace_query_value(k, name, cls, st, __builtin_return_address(0));
+    return st;
 }
 /* NtQueryLicenseValue: a value of the license policy, which Windows keeps as one blob in
  * HKLM\SYSTEM\CurrentControlSet\Control\ProductOptions "ProductPolicy": a header { total size, size of
