@@ -538,7 +538,7 @@ struct reader {
         PF &f = st.pf;
         if (IS("pard")) {
             flush();
-            f = base_pf;
+            f = PF();   /* RTF's defaults, not the control's (Windows: \pard in an ES_CENTER control gives PFA_LEFT) */
             st.intbl = false;
             return;
         }

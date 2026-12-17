@@ -613,7 +613,10 @@ static void test_charformat(void)
     memset(&cf, 0, sizeof cf); cf.cbSize = sizeof cf;
     SendMessageW(h, EM_SETSEL, 1, 3);
     SendMessageW(h, EM_GETCHARFORMAT, SCF_SELECTION, (LPARAM)&cf);
-    CHECK((cf.dwEffects & CFE_BOLD) && cf.crTextColor == RGB(1, 2, 3) && cf.yHeight == 400 && !lstrcmpW(cf.szFaceName, L"Courier New") && cf.wWeight == FW_BOLD);
+    /* Windows fills the C++ CHARFORMAT2W: wWeight at offset 92, 2 bytes after mingw's C struct field */
+    WORD weight;
+    memcpy(&weight, (BYTE *)&cf + 92, sizeof weight);
+    CHECK((cf.dwEffects & CFE_BOLD) && cf.crTextColor == RGB(1, 2, 3) && cf.yHeight == 400 && !lstrcmpW(cf.szFaceName, L"Courier New") && weight == FW_BOLD);
     SendMessageW(h, EM_SETSEL, 6, 11);
     SendMessageW(h, EM_GETCHARFORMAT, SCF_SELECTION, (LPARAM)&cf);
     CHECK(!(cf.dwEffects & CFE_BOLD) && (cf.dwEffects & CFE_AUTOCOLOR));

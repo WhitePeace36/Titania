@@ -3036,3 +3036,7 @@ src/security_access.cpp   ^wave_1066_sweep85_86_core\b
 src/security_sd.cpp       ^wave_1066_sweep85_86_core\b
 src/kernel32_ext.cpp      ^wave_1066_sweep85_86_core\b
 src/wer.cpp               ^wave_1066_sweep85_86_core\b
+# wave_1089: Wine riched20:editor vs Win11 26100 (CHARFORMAT2 layout, insertion format, undo/modify, text mode, options, Enter/dialog keys, notifications, \pard)
+tests/wave_1089_wine_conf_richedit_usp10.c ^wave_1089_wine_conf_richedit_usp10\b
+src/richedit.cpp          ^(richedit|wave_918|wave_974|wave_1089_wine_conf_richedit_usp10)\b
+src/richedit_rtf.cpp      ^(richedit|wave_918|wave_1089_wine_conf_richedit_usp10)\b
