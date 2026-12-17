@@ -49,8 +49,11 @@ jobs:
           cmake -S nj -B njb -A $plat -DBUILD_TESTING=ON -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded `
             -Dgtest_force_shared_crt=OFF -DCMAKE_DISABLE_FIND_PACKAGE_GTest=ON -DCMAKE_POLICY_VERSION_MINIMUM=3.5
           if ($LASTEXITCODE) { throw "cmake configure failed" }
+          $env:_CL_ = '/WX-'
           cmake --build njb --config Release --target ninja_test --parallel
-          if ($LASTEXITCODE) { throw "cmake build failed" }
+          $buildRc = $LASTEXITCODE
+          Remove-Item Env:_CL_ -ErrorAction SilentlyContinue
+          if ($buildRc) { throw "cmake build failed" }
           $d = "out\bin\ninja\${{ matrix.arch }}"
           New-Item -ItemType Directory -Force -Path $d | Out-Null
           Copy-Item njb\Release\ninja_test.exe $d
@@ -59,6 +62,7 @@ jobs:
             -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           $dumpbin = (Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -Last 1).FullName
           $deps = & $dumpbin /nologo /dependents "$d\ninja_test.exe" | Out-String
+          if ($LASTEXITCODE -or $deps -notmatch '(?i)kernel32\.dll') { throw "dumpbin failed:`n$deps" }
           if ($deps -match '(?i)vcruntime|msvcp|ucrtbase|api-ms-win-crt') { throw "not /MT static:`n$deps" }
           "ninja $env:NINJA_TAG ($env:NINJA_COMMIT), googletest 1.10.0, CMake Release, MSVC /MT, -A $plat`n$deps" |
             Out-File -Encoding utf8 "$d\VERSION.txt"
