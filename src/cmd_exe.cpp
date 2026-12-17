@@ -808,11 +808,13 @@ ws find_program(const ws &name)
     ws r = try_in(name);
     if (!r.empty()) return r;
     ws path = env(u"PATH");
+    /* a ';' inside quotes is part of the directory, and every quote goes (`"a;b"`, `a";"b`: Go's SplitList tests) */
     for (size_t b = 0; b <= path.size(); ) {
-        size_t e = path.find(u';', b);
-        if (e == ws::npos) e = path.size();
-        ws d = unquote(path.substr(b, e - b));
-        b = e + 1;
+        ws d;
+        bool q = false;
+        for (; b < path.size() && (q || path[b] != u';'); b++)
+            if (path[b] == u'"') q = !q; else d += path[b];
+        b++;
         if (d.empty()) continue;
         if (d.back() != '\\') d += u'\\';
         r = try_in(d + name);
@@ -2095,6 +2097,7 @@ int cmd_main()
     bool strip_s = false;
     while (i < s.size()) {
         while (i < s.size() && is_sp(s[i])) i++;
+        if (i + 2 < s.size() && s[i] == '"' && s[i + 1] == '/') i++;   /* a quoted switch: Go's `cmd "/c exit 88"` */
         if (i + 1 >= s.size() || s[i] != '/') break;
         char16_t o = lc(s[i + 1]);
         size_t e = i + 2;
