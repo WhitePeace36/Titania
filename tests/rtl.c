@@ -675,7 +675,7 @@ static void test_ldr(void)
     CHECK(pLdrFindResource_U(GetModuleHandleA("kernel32.dll"), &ri, 3, &p) == (NTSTATUS)0xC000008A);   /* kernel32 has .rsrc (RT_VERSION/RT_MESSAGETABLE), not RT_RCDATA */
     {
         HMODULE ver_mod = LoadLibraryA("version.dll");
-        CHECK(ver_mod != NULL && pLdrFindResource_U(ver_mod, &ri, 3, &p) == (NTSTATUS)0xC0000089);   /* header-only builtin: no .rsrc */
+        CHECK(ver_mod != NULL && pLdrFindResource_U(ver_mod, &ri, 3, &p) == (NTSTATUS)0xC000008A);   /* builtin has .rsrc (RT_VERSION), not RT_RCDATA */
         if (ver_mod) FreeLibrary(ver_mod);
     }
     /* Topic 340: base builtins (ntdll, kernelbase, kernel32, win32u, user32) carry real PE .rsrc sections */
