@@ -19,6 +19,8 @@
  *     object succeeds.
  *   - k32_nls2: LCMapStringEx kana/width mappings accept an unknown locale name.
  *   - MSXML: nodes a script still holds survive put_text/put_value/setAttribute/removeAttribute of a parent.
+ * Regressions: Enum of all properties hands property 2 over as a real CRYPT_KEY_PROV_INFO; AssocCreateForClasses
+ * returns an Init'ed object (GetString must not fault); setAttribute/put_value of a DTD ID move nodeFromID.
  */
 #define COBJMACROS
 #include <windows.h>
@@ -26,6 +28,7 @@
 #include <objbase.h>
 #include <wincrypt.h>
 #include <shlwapi.h>
+#include <shellapi.h>
 #include <mmsystem.h>
 #include <msxml6.h>
 #include <stdio.h>
@@ -41,12 +44,20 @@ static int g_fail = 0;
 } while (0)
 
 /* ------------------------------------------------------------------ cert_name */
-static int g_enum_calls, g_enum_props;
+static int g_enum_calls, g_enum_props, g_enum_kpi;
 static BOOL WINAPI kid_cb(const CRYPT_HASH_BLOB *kid, DWORD flags, void *res, void *arg, DWORD n, DWORD *ids, void **data, DWORD *lens)
 {
-    (void)kid; (void)flags; (void)res; (void)arg; (void)ids; (void)data; (void)lens;
+    (void)kid; (void)flags; (void)res; (void)arg;
     g_enum_calls++;
     g_enum_props += (int)n;
+    for (DWORD i = 0; i < n; i++) {
+        if (ids[i] != CERT_KEY_PROV_INFO_PROP_ID) continue;
+        /* the stored form converted, its pointers valid (not the flat blob) */
+        const CRYPT_KEY_PROV_INFO *k = (const CRYPT_KEY_PROV_INFO *)data[i];
+        if (k && lens[i] >= sizeof *k && k->pwszContainerName && !wcscmp(k->pwszContainerName, L"C1030") &&
+            k->pwszProvName && !wcscmp(k->pwszProvName, L"P1030") && k->dwKeySpec == AT_KEYEXCHANGE)
+            g_enum_kpi++;
+    }
     return TRUE;
 }
 
@@ -95,6 +106,11 @@ static void test_keyid(void)
     g_enum_calls = g_enum_props = 0;
     CHECK(CryptEnumKeyIdentifierProperties(&kb, 0x8002, 0, NULL, NULL, NULL, kid_cb) && g_enum_calls == 1 && g_enum_props == 1,
           "enum one property: %d/%d", g_enum_calls, g_enum_props);
+    CRYPT_KEY_PROV_INFO kpi = { (LPWSTR)L"C1030", (LPWSTR)L"P1030", PROV_RSA_FULL, 0, 0, NULL, AT_KEYEXCHANGE };
+    CHECK(CryptSetKeyIdentifierProperty(&kb, CERT_KEY_PROV_INFO_PROP_ID, 0, NULL, NULL, &kpi), "set KEY_PROV_INFO");
+    g_enum_calls = g_enum_props = g_enum_kpi = 0;
+    CHECK(CryptEnumKeyIdentifierProperties(&kb, 0, 0, NULL, NULL, NULL, kid_cb) && g_enum_calls == 1 && g_enum_props == 3 &&
+          g_enum_kpi == 1, "enum all: KEY_PROV_INFO as a struct: %d/%d/%d", g_enum_calls, g_enum_props, g_enum_kpi);
 
     /* property id 0 corrupts the id: later sets fail, DELETE_FLAG still removes it */
     CHECK(CryptSetKeyIdentifierProperty(&kb, 0, 0, NULL, NULL, &v1), "property 0");
@@ -189,6 +205,20 @@ static void test_assoc(void)
     CHECK(AssocQueryStringW(0, ASSOCSTR_FRIENDLYDOCNAME, L".nonexistent-tt1030", NULL, out, &cch) == S_OK &&
           !wcscmp(out, L"NONEXISTENT-TT1030 File"), "AssocQueryString keeps the EXT File name");
     q->lpVtbl->Release(q);
+
+    /* AssocCreateForClasses hands out an object set up from the class: GetString answers (bug: it faulted) */
+    HKEY txt = NULL;
+    CHECK(RegOpenKeyExW(HKEY_CLASSES_ROOT, L".txt", 0, KEY_READ, &txt) == ERROR_SUCCESS, "HKCR\\.txt");
+    ASSOCIATIONELEMENT el = { ASSOCCLASS_SHELL_KEY, txt, NULL };
+    q = NULL;
+    CHECK(AssocCreateForClasses(&el, 1, &iid_qa, (void **)&q) == S_OK && q, "AssocCreateForClasses");
+    if (q) {
+        cch = MAX_PATH;
+        CHECK(q->lpVtbl->GetString(q, 0, ASSOCSTR_CONTENTTYPE, NULL, out, &cch) == S_OK && !wcscmp(out, L"text/plain"),
+              "AssocCreateForClasses: content type '%ls'", out);
+        q->lpVtbl->Release(q);
+    }
+    if (txt) RegCloseKey(txt);
 }
 
 /* ------------------------------------------------------------------ winmm_aux */
@@ -352,6 +382,69 @@ static void test_msxml_uaf(void)
     IXMLDOMDocument2_Release(d);
 }
 
+/* a DTD ID follows setAttribute (plain and prefixed) and put_value (bug: nodeFromID kept the old value) */
+static int found_id(IXMLDOMDocument2 *d, const WCHAR *id)
+{
+    IXMLDOMNode *n = NULL;
+    BSTR b = SysAllocString(id);
+    IXMLDOMDocument2_nodeFromID(d, b, &n);
+    SysFreeString(b);
+    if (n) IXMLDOMNode_Release(n);
+    return n != NULL;
+}
+static void set_attr(IXMLDOMElement *e, const WCHAR *name, const WCHAR *val)
+{
+    BSTR n = SysAllocString(name);
+    VARIANT v;
+    V_VT(&v) = VT_BSTR;
+    V_BSTR(&v) = SysAllocString(val);
+    CHECK(IXMLDOMElement_setAttribute(e, n, v) == S_OK, "setAttribute %ls", name);
+    VariantClear(&v);
+    SysFreeString(n);
+}
+static void test_msxml_id(void)
+{
+    IXMLDOMDocument2 *d = NULL;
+    VARIANT_BOOL ok = VARIANT_FALSE;
+    if (CoCreateInstance(&CLSID_DOMDocument60, NULL, CLSCTX_INPROC_SERVER, &IID_IXMLDOMDocument2, (void **)&d) != S_OK || !d) {
+        CHECK(0, "DOMDocument60");
+        return;
+    }
+    BSTR pn = SysAllocString(L"ProhibitDTD");
+    VARIANT f;
+    V_VT(&f) = VT_BOOL;
+    V_BOOL(&f) = VARIANT_FALSE;
+    CHECK(IXMLDOMDocument2_setProperty(d, pn, f) == S_OK, "ProhibitDTD off");
+    SysFreeString(pn);
+    BSTR xml = SysAllocString(L"<!DOCTYPE r [<!ATTLIST r id ID #IMPLIED p:id ID #IMPLIED>]>"
+                              L"<r xmlns:p='urn:p' id='a' p:id='c'/>");
+    CHECK(IXMLDOMDocument2_loadXML(d, xml, &ok) == S_OK && ok == VARIANT_TRUE, "loadXML with a DTD");
+    SysFreeString(xml);
+    IXMLDOMElement *r = NULL;
+    IXMLDOMDocument2_get_documentElement(d, &r);
+    if (!r) { CHECK(0, "root"); IXMLDOMDocument2_Release(d); return; }
+    CHECK(found_id(d, L"a") && found_id(d, L"c"), "IDs from the parse");
+    set_attr(r, L"id", L"b");
+    CHECK(found_id(d, L"b") && !found_id(d, L"a"), "plain setAttribute moves the ID");
+    set_attr(r, L"p:id", L"d");
+    CHECK(found_id(d, L"d") && !found_id(d, L"c"), "prefixed setAttribute moves the ID");
+    BSTR idn = SysAllocString(L"id");
+    IXMLDOMAttribute *at = NULL;
+    CHECK(IXMLDOMElement_getAttributeNode(r, idn, &at) == S_OK && at, "id attribute");
+    SysFreeString(idn);
+    if (at) {
+        VARIANT v;
+        V_VT(&v) = VT_BSTR;
+        V_BSTR(&v) = SysAllocString(L"e");
+        CHECK(IXMLDOMAttribute_put_value(at, v) == S_OK, "put_value");
+        VariantClear(&v);
+        CHECK(found_id(d, L"e") && !found_id(d, L"b"), "put_value moves the ID");
+        IXMLDOMAttribute_Release(at);
+    }
+    IXMLDOMElement_Release(r);
+    IXMLDOMDocument2_Release(d);
+}
+
 int main(void)
 {
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
@@ -363,6 +456,7 @@ int main(void)
     test_ole();
     test_lcmap();
     test_msxml_uaf();
+    test_msxml_id();
     CoUninitialize();
     if (g_fail) { printf("WAVE_1030 FAILED (%d)\n", g_fail); return 1; }
     printf("WAVE_1030 OK\n");

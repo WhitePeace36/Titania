@@ -2689,3 +2689,6 @@ src/winmm_wave.cpp        ^(winmm|midi|wave_1030_sweep80_msxml)\b
 src/marshal.cpp           ^(marshal|comlocal|wave_1030_sweep80_msxml)\b
 src/ole32_moniker.cpp     ^(storage|ole_wave1_573|wave_904|wave_1030_sweep80_msxml)\b
 src/nls.cpp               ^(kernelext|wave_1030_sweep80_msxml)\b
+src/shell_ext.cpp         ^(p3_shell_443|wave_1030_sweep80_msxml)\b
+src/shell32_pidl.cpp      ^(shellns_590|p3_shell32_444|wave_1030_sweep80_msxml)\b
+src/shell32_ns.h          ^(shellns_590|p3_shell32_444|wave_1030_sweep80_msxml)\b

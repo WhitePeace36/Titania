@@ -735,9 +735,17 @@ public:
             return hr;
         }
         if (bhid == BHID_AssociationArray_s32) {
-            auto ac = TT_BUILTIN_FN("shlwapi", AssocCreate, HRESULT, GUID, const GUID *, void **);
-            static const GUID CLSID_QueryAssociations_s32 = { 0xa07034fd, 0x6caa, 0x4954, { 0xac, 0x3f, 0x97, 0xa2, 0x72, 0x16, 0xf9, 0x8a } };
-            return ac ? ac(CLSID_QueryAssociations_s32, &riid, ppv) : E_NOTIMPL;
+            /* set up from the item: a file by its extension (else *), a directory, anything else a folder */
+            const tt_shell::Loc &l = loc();
+            wstr cls = (const WCHAR *)u"Folder";
+            DWORD flags = 0x8 /* ASSOCF_INIT_DEFAULTTOFOLDER */;
+            if (l.kind == tt_shell::Ns::Fs && l.dir) cls = (const WCHAR *)u"Directory";
+            else if (l.kind == tt_shell::Ns::Fs) {
+                size_t dot = l.path.find_last_of((const WCHAR *)u".\\");
+                cls = dot != wstr::npos && l.path[dot] == '.' ? l.path.substr(dot) : wstr((const WCHAR *)u"*");
+                flags = 0x4 /* ASSOCF_INIT_DEFAULTTOSTAR */;
+            }
+            return tt_assoc_create_inited(flags, cls.c_str(), nullptr, riid, ppv);
         }
         if (bhid == BHID_LinkTargetItem_s32 || bhid == BHID_EnumAssocHandlers_s32) return E_NOINTERFACE;
         if (bhid == BHID_ThumbnailHandler_s32) return E_INVALIDARG;

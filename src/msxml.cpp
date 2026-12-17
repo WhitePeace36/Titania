@@ -745,8 +745,7 @@ template <class I> struct NodeImpl : I {
         if (ty != XML_ATTRIBUTE_NODE) s = normalize_xml_lf(s);
         LOCK;
         xmlChar *esc = node->type == XML_ATTRIBUTE_NODE ? xmlEncodeSpecialChars(node->doc, X(s)) : NULL;
-        drop_children_locked(node);
-        xmlNodeSetContent(node, esc ? esc : X(s));
+        set_content_locked(node, esc ? esc : X(s), true);
         xmlFree(esc);
         return S_OK;
     }
@@ -856,11 +855,10 @@ template <class I> struct NodeImpl : I {
         if (node->type == XML_COMMENT_NODE && (s.find("--") != std::string::npos || (!s.empty() && s.back() == '-')))
             return E_INVALIDARG;
         if (node->type != XML_ATTRIBUTE_NODE) s = normalize_xml_lf(s);
-        drop_children_locked(node);
         if (node->type == XML_ELEMENT_NODE || node->type == XML_ATTRIBUTE_NODE) {
             xmlChar *esc = xmlEncodeSpecialChars(node->doc, X(s));
-            xmlNodeSetContent(node, esc); xmlFree(esc);
-        } else xmlNodeSetContent(node, X(s));
+            set_content_locked(node, esc, true); xmlFree(esc);
+        } else set_content_locked(node, X(s), true);
         return S_OK;
     }
     HRESULT WINAPI get_specified(VARIANT_BOOL *out) override { if (out) *out = VARIANT_TRUE; return S_OK; }
@@ -966,6 +964,7 @@ template <class I> struct NodeImpl : I {
     void untrack_detached(xmlNodePtr c);
     void drop_children_locked(xmlNodePtr p);
     xmlAttrPtr set_ns_attr_locked(xmlNsPtr ns, const xmlChar *name, const xmlChar *v);
+    void set_content_locked(xmlNodePtr n, const xmlChar *v, bool parse);
 };
 
 struct IConnectionPoint_ : IUnknown {
@@ -1792,9 +1791,23 @@ template <class I> xmlAttrPtr NodeImpl<I>::set_ns_attr_locked(xmlNsPtr ns, const
     xmlAttrPtr a = xmlHasNsProp(node, name, ns ? ns->href : NULL);
     if (!a || a->type != XML_ATTRIBUTE_NODE) return xmlSetNsProp(node, ns, name, v);
     a->ns = ns;
-    drop_children_locked((xmlNodePtr)a);
-    xmlNodeAddContent((xmlNodePtr)a, v);
+    set_content_locked((xmlNodePtr)a, v, false);
     return a;
+}
+/* n's new content (parse: entity references in v are read, as xmlNodeSetContent does): the old children go
+ * through drop_children_locked, and a DTD ID attribute moves to the new value in the ID table (as xmlSetNsProp
+ * does; bug: nodeFromID kept finding the old value) */
+template <class I> void NodeImpl<I>::set_content_locked(xmlNodePtr n, const xmlChar *v, bool parse)
+{
+    xmlAttrPtr id = n->type == XML_ATTRIBUTE_NODE && ((xmlAttrPtr)n)->atype == XML_ATTRIBUTE_ID ? (xmlAttrPtr)n : NULL;
+    if (id) xmlRemoveID(n->doc, id);
+    drop_children_locked(n);
+    if (parse) xmlNodeSetContent(n, v); else xmlNodeAddContent(n, v);
+    if (id) {
+        xmlChar *s = xmlNodeGetContent(n);
+        if (s) xmlAddID(NULL, n->doc, s, id);
+        xmlFree(s);
+    }
 }
 
 static NodeImpl<IXMLDOMNode> *unwrap_impl_locked(IXMLDOMNode *n);
@@ -2007,7 +2020,7 @@ struct Element : NodeImpl<IXMLDOMElement> {
             }
         }
         xmlAttrPtr a = find_attr(node, n);
-        if (a) { this->drop_children_locked((xmlNodePtr)a); xmlNodeAddContent((xmlNodePtr)a, X(v)); }
+        if (a) this->set_content_locked((xmlNodePtr)a, X(v), false);
         else a = xmlSetProp(node, X(n), X(v));
         if (a && doc) doc->set_attrs.insert(a);
         return S_OK;
@@ -3850,16 +3863,14 @@ template <class I> HRESULT WINAPI NodeImpl<I>::put_nodeTypedValue(VARIANT v)
             o += b64c[x >> 18]; o += b64c[(x >> 12) & 63]; o += i + 1 < n ? b64c[(x >> 6) & 63] : '='; o += i + 2 < n ? b64c[x & 63] : '=';
         } else { char b[3]; for (size_t i = 0; i < n; i++) { snprintf(b, sizeof b, "%02x", d[i]); o += b; } }
         LOCK;
-        drop_children_locked(node);
-        xmlNodeSetContent(node, X(o));
+        set_content_locked(node, X(o), true);
         return S_OK;
     }
-    if (dt == "boolean" && v.vt == VT_BOOL) { LOCK; drop_children_locked(node); xmlNodeSetContent(node, (const xmlChar *)(v.boolVal ? "1" : "0")); return S_OK; }
+    if (dt == "boolean" && v.vt == VT_BOOL) { LOCK; set_content_locked(node, (const xmlChar *)(v.boolVal ? "1" : "0"), true); return S_OK; }
     std::string s = variant_string(v);   /* outside msx_lock */
     LOCK;
     xmlChar *esc = xmlEncodeSpecialChars(node->doc, X(s));
-    drop_children_locked(node);
-    xmlNodeSetContent(node, esc); xmlFree(esc);
+    set_content_locked(node, esc, true); xmlFree(esc);
     return S_OK;
 }
 

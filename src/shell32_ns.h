@@ -237,6 +237,9 @@ struct IDataObject_s32 : tt::IUnknown {
     virtual HRESULT WINAPI EnumDAdvise(void **ppenumAdvise) = 0;
 };
 
+/* a QueryAssociations object Init'ed with (flags, assoc, key), as IID iid (shlwapi_assoc.cpp) */
+HRESULT tt_assoc_create_inited(DWORD flags, const WCHAR *assoc, HANDLE key, const GUID &iid, void **out);
+
 /* ------------------------------------------------------------------ the namespace (shell32_folder.cpp) */
 
 namespace tt_shell {

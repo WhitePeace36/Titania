@@ -591,6 +591,16 @@ template <class F> static HRESULT with_assoc(DWORD flags, const WCHAR *assoc, HA
     q->Release();
     return hr;
 }
+/* AssocCreateForClasses / IShellItem::BindToHandler(BHID_AssociationArray) hand out an object already set up
+ * (Windows); with nothing usable to set it up from, GetString answers "no association" instead of faulting */
+HRESULT tt_assoc_create_inited(DWORD flags, const WCHAR *assoc, HANDLE key, const GUID &iid, void **out)
+{
+    QueryAssociations *q = new QueryAssociations;
+    if (FAILED(q->Init(flags, assoc, key, nullptr))) q->inited = true;
+    HRESULT hr = q->QueryInterface(iid, out);
+    q->Release();
+    return hr;
+}
 static WINAPI HRESULT tt_AssocQueryStringW(DWORD flags, int str, const WCHAR *assoc, const WCHAR *extra, WCHAR *out, DWORD *len)
 {
     if (!assoc || !*assoc) return E_INVALIDARG;

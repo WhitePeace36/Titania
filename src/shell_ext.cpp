@@ -5659,9 +5659,30 @@ static WINAPI HRESULT tt_AssocCreateForClasses(const void *rgClasses, ULONG cCla
     if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
     *ppv = nullptr;
     if ((cClasses && !rgClasses) || !riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
-    auto ac = (HRESULT (WINAPI *)(GUID, const GUID *, void **))tt_builtin_lookup("shlwapi", "AssocCreate");
-    static constexpr GUID kClsidQueryAssoc = { 0xa07034fd, 0x6caa, 0x4954, { 0xac, 0x3f, 0x97, 0xa2, 0x72, 0x16, 0xf9, 0x8a } };
-    return ac ? ac(kClsidQueryAssoc, riid, ppv) : E_NOTIMPL;
+    /* ASSOCIATIONELEMENT. shortcut: only the first element is asked, not each in order; upgrade when a program
+     * needs a later one to answer */
+    struct Elem { int ac; HANDLE key; const WCHAR *cls; } e{};
+    if (cClasses) {
+        if (!tt_mem_readable(rgClasses, sizeof e)) return E_INVALIDARG;
+        memcpy(&e, rgClasses, sizeof e);
+    }
+    size_t n = 0;
+    bool str = e.cls && tt_safe_cwcsnlen(e.cls, 32768, &n) && n < 32768;
+    DWORD flags = 0;
+    const WCHAR *assoc = nullptr;
+    HANDLE key = nullptr;
+    wstr sys;
+    switch (e.ac) {
+    case 0: case 1: case 3: case 5: key = e.key; break;   /* SHELL_KEY, PROGID_KEY, CLSID_KEY, APP_KEY */
+    case 8: assoc = (const WCHAR *)u"Folder"; break;
+    case 9: assoc = (const WCHAR *)u"*"; break;
+    case 7:   /* SYSTEMEXT_STR: HKCR\SystemFileAssociations\<ext> */
+        if (str) { sys = (const WCHAR *)u"SystemFileAssociations\\"; sys += e.cls; assoc = sys.c_str(); }
+        break;
+    case 6: flags = 0x2 /* ASSOCF_INIT_BYEXENAME */; [[fallthrough]];
+    default: if (str) assoc = e.cls; break;   /* PROGID_STR, CLSID_STR, APP_STR, FIXED_PROGID_STR, PROTOCOL_STR */
+    }
+    return tt_assoc_create_inited(flags, assoc, key, *riid, ppv);
 }
 static WINAPI HRESULT tt_AssocElemCreateForKey(const GUID *clsid, const WCHAR *pszKey, const GUID *riid, void **ppv)
 {
