@@ -1641,14 +1641,25 @@ static std::vector<std::string> installed(void)
 
 /* ---- SERVICE_AUTO_START: the boot of a prefix session ----
  * Windows' SCM starts the auto-start services at boot, each after its dependencies (DependOnService) have reported
- * SERVICE_RUNNING; delayed ones (DelayedAutoStart) about 120 s later. Here a session's boot is the shared svchost.exe's
- * start (tt_svchost_main): one per prefix session (svchost.lock), a session-0 process no program waits for and that no
- * service process starts a session through. Only installed Win32 services (CreateService: a .conf) are candidates, not
- * the standard ones (no process of their own) or drivers; an image that is svchost.exe is not run either (Titania's
+ * SERVICE_RUNNING; delayed ones (DelayedAutoStart) about 120 s later. Here the boot is the first prefix session since the
+ * host booted (taskschd_engine.cpp first_since; delayed: 120 s into a session), run by its shared svchost.exe
+ * (tt_svchost_main): one per prefix session (svchost.lock), a session-0 process no program waits for and that no service
+ * process starts a session through. Only installed Win32 services (CreateService: a .conf) are candidates, not the
+ * standard ones (no process of their own) or drivers; an image that is svchost.exe is not run either (Titania's
  * svchost hosts no ServiceDll). A service in a dependency cycle (Windows: ERROR_CIRCULAR_DEPENDENCY) or whose dependency
  * failed or is not installed (ERROR_SERVICE_DEPENDENCY_FAIL / _DELETED) is not started. Started as StartService starts
  * a service (its process, token and lifetime: running until stopped). TITANIA_NO_AUTOSTART_SERVICES=1 turns it off. */
 enum { AS_NEW, AS_VISITING, AS_RUNNING, AS_FAILED };
+/* the program a service's command line runs is svchost.exe: its file name (quoted, or up to the first space), not a
+ * substring (mysvchost.exe, an argument naming svchost.exe); CreateProcess adds a missing .exe */
+static bool runs_svchost(const std::string &cmd)
+{
+    size_t b = cmd[0] == '"', e = cmd.find(b ? '"' : ' ', b);
+    std::string img = cmd.substr(b, e == std::string::npos ? std::string::npos : e - b);
+    size_t sl = img.find_last_of("\\/");
+    if (sl != std::string::npos) img.erase(0, sl + 1);
+    return !strcasecmp(img.c_str(), "svchost.exe") || !strcasecmp(img.c_str(), "svchost");
+}
 static bool autostart(const std::string &name, std::map<std::string, int> &mark, HANDLE scm)
 {
     int &m = mark[lower(name)];   /* (map references stay valid across inserts) */
@@ -1662,7 +1673,7 @@ static bool autostart(const std::string &name, std::map<std::string, int> &mark,
         if (dep[0] != '+' && find_builtin(dep) < 0 && !(ok = autostart(dep, mark, scm))) break;
     }
     if (ok && read_status(c.name).state == SVC_STOPPED) {
-        if (lower(c.binary).find("svchost.exe") != std::string::npos) ok = false;
+        if (runs_svchost(c.binary)) ok = false;
         else {
             HANDLE h = open_service(scm, c.name, 0x14 /* SERVICE_START | SERVICE_QUERY_STATUS */);
             ok = h && start_service(h, {});
@@ -1680,8 +1691,7 @@ static bool autostart(const std::string &name, std::map<std::string, int> &mark,
 /* the auto-start services (delayed: the DelayedAutoStart ones); called by the session's shared svchost.exe */
 void tt_services_autostart(bool delayed)
 {
-    const char *off = getenv("TITANIA_NO_AUTOSTART_SERVICES");
-    if (!tt_prefix || (off && *off && strcmp(off, "0"))) return;
+    if (!tt_prefix) return;
     std::map<std::string, int> mark;
     tt_scm_system = true;   /* the SCM itself starts them, whatever the services' descriptors grant (this thread only) */
     HANDLE scm = open_scm(1 /* SC_MANAGER_CONNECT */);

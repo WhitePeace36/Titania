@@ -705,14 +705,17 @@ int tt_svchost_main(void)
         int nul = open("/dev/null", O_RDWR | O_CLOEXEC);
         if (nul >= 0 && !getenv("TITANIA_SCHED_STDERR")) { dup2(nul, 0); dup2(nul, 1); dup2(nul, 2); }
         if (nul > 2) close(nul);
-        /* the session's boot: its auto-start services (services.cpp); not for a host a service's query started while no
-         * program runs (it would end at once, and the next query would start them again) */
-        bool boot = session_alive();
-        if (boot) tt_services_autostart(false);
+        /* the boot's auto-start services (services.cpp), once per host boot as Windows' SCM (not at every session: a
+         * service the user stopped or that stopped itself, an updater, stays stopped), as soon as a program runs (not
+         * for a service's status query alone); DelayedAutoStart ones 120 s into a session, once per boot as well */
+        const char *off_env = getenv("TITANIA_NO_AUTOSTART_SERVICES");
+        bool off = !tt_prefix || (off_env && *off_env && strcmp(off_env, "0")), booted = off, delayed = off;
         for (int idle = 0, up = 0; idle < 3; up++) {
+            bool alive = session_alive();
+            if (alive && !booted) { booted = true; if (first_since("autostart-booted", boot_id())) tt_services_autostart(false); }
+            if (alive && !delayed && up >= 120) { delayed = true; if (first_since("autostart-delayed", boot_id())) tt_services_autostart(true); }
+            idle = alive ? 0 : idle + 1;
             sleep(1);
-            idle = session_alive() ? 0 : idle + 1;
-            if (boot && up == 120 && !idle) tt_services_autostart(true);   /* DelayedAutoStart: Windows' 120 s */
         }
         return 0;
     }

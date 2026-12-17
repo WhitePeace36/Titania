@@ -878,7 +878,8 @@ static void test_coremessaging_service(SC_HANDLE scm)
 }
 
 /* ---- SERVICE_AUTO_START at a session's boot (run_tests.sh, a fresh prefix): "autoinstall" installs them, then (its
- * session over) "autocheck" finds the right ones running without any StartService. A before B (B depends on A); C and D
+ * session over; its svchost.exe started nothing: TITANIA_NO_AUTOSTART_SERVICES=1) "autocheck" finds the right ones
+ * running without any StartService and stops them; "autoagain", a later session of the same boot, finds them stopped. A before B (B depends on A); C and D
  * depend on each other (a cycle: neither starts, nothing hangs; the API refuses one with ERROR_CIRCULAR_DEPENDENCY, so
  * run_tests.sh edits C's stored configuration, as one an older Titania accepted); Z, last in the pass, shows it went past them;
  * not started: a delayed one (120 s later), a demand-start one, an svchost.exe image (no ServiceDll host), a missing
@@ -940,14 +941,23 @@ static int autostart_mode(int check)
         auto_install(scm, L"TitaniaAutoS", L"C:\\Windows\\System32\\svchost.exe -k netsvcs -p", SERVICE_AUTO_START, NULL);
         auto_install(scm, L"TitaniaAutoX", NULL, SERVICE_AUTO_START, NULL);
         auto_install(scm, L"TitaniaAutoZ", NULL, SERVICE_AUTO_START, NULL);
-        /* installing starts nothing: the session's boot is over */
-        for (int i = 0; i < 3; i++) {
-            h = OpenServiceW(scm, auto_run[i], SERVICE_QUERY_STATUS);
-            CHECK(h && wait_state(h, SERVICE_STOPPED) == SERVICE_STOPPED);
-            if (h) CloseServiceHandle(h);
-        }
         CloseServiceHandle(scm);
         if (!fails) printf("SERVICES AUTOINSTALL OK\n");
+        return fails != 0;
+    }
+    if (check == 2) {   /* a later session of the same boot: the ones stopped stay stopped (bug: started at every session) */
+        Sleep(3000);
+        for (int i = 0; i < 3; i++) {
+            h = OpenServiceW(scm, auto_run[i], SERVICE_QUERY_STATUS);
+            SERVICE_STATUS st = { 0 };
+            CHECK(h && QueryServiceStatus(h, &st) && st.dwCurrentState == SERVICE_STOPPED);
+            if (st.dwCurrentState != SERVICE_STOPPED) printf("  %ls: state %lu\n", auto_run[i], st.dwCurrentState);
+            if (h) CloseServiceHandle(h);
+        }
+        for (int i = 0; i < 3; i++) remove_svc(scm, auto_run[i]);
+        for (size_t i = 0; i < sizeof auto_never / sizeof *auto_never; i++) remove_svc(scm, auto_never[i]);
+        CloseServiceHandle(scm);
+        if (!fails) printf("SERVICES AUTOSTART OK\n");
         return fails != 0;
     }
     for (int i = 0; i < 3; i++) {   /* no StartService: the svchost.exe this process's start brought up starts them */
@@ -966,10 +976,14 @@ static int autostart_mode(int check)
         if (st.dwCurrentState != SERVICE_STOPPED) printf("  %ls: state %lu\n", auto_never[i], st.dwCurrentState);
         if (h) CloseServiceHandle(h);
     }
-    for (int i = 0; i < 3; i++) remove_svc(scm, auto_run[i]);
-    for (size_t i = 0; i < sizeof auto_never / sizeof *auto_never; i++) remove_svc(scm, auto_never[i]);
+    for (int i = 0; i < 3; i++) {   /* stopped, as by the user or by themselves */
+        h = OpenServiceW(scm, auto_run[i], SERVICE_STOP | SERVICE_QUERY_STATUS);
+        SERVICE_STATUS st;
+        CHECK(h && ControlService(h, SERVICE_CONTROL_STOP, &st) && wait_state(h, SERVICE_STOPPED) == SERVICE_STOPPED);
+        if (h) CloseServiceHandle(h);
+    }
     CloseServiceHandle(scm);
-    if (!fails) printf("SERVICES AUTOSTART OK\n");
+    if (!fails) printf("SERVICES AUTOCHECK OK\n");
     return fails != 0;
 }
 
@@ -1047,6 +1061,7 @@ int main(int argc, char **argv)
     }
     if (argc > 1 && !strcmp(argv[1], "autoinstall")) return autostart_mode(0);
     if (argc > 1 && !strcmp(argv[1], "autocheck")) return autostart_mode(1);
+    if (argc > 1 && !strcmp(argv[1], "autoagain")) return autostart_mode(2);
     if (argc > 1 && !strcmp(argv[1], "cmsvc")) {
         SERVICE_TABLE_ENTRYW table[] = { { (WCHAR *)NAME_CM, cm_main }, { NULL, NULL } };
         return StartServiceCtrlDispatcherW(table) ? 0 : 1;
