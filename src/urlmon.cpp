@@ -4424,12 +4424,19 @@ public:
 
 /* ================================================================== URL Moniker & IBinding */
 
+/* a download's temp file: deleted when the last stream reading it goes */
+struct SpillFile {
+    std::u16string path;
+    ~SpillFile() { if (auto df = api<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "DeleteFileW")) df((const WCHAR *)path.c_str()); }
+};
+
 class UrlBindStream final : public tt::Com<UrlBindStream, IStream_um> {
     IStream_um *inner_;
     std::u16string cache_name_;
+    std::shared_ptr<SpillFile> spill_;   /* destroyed after ~UrlBindStream released inner_: closed before deleted */
 public:
-    explicit UrlBindStream(IStream_um *inner, std::u16string cache_name = {})
-        : inner_(inner), cache_name_(std::move(cache_name)) {}
+    explicit UrlBindStream(IStream_um *inner, std::u16string cache_name = {}, std::shared_ptr<SpillFile> spill = {})
+        : inner_(inner), cache_name_(std::move(cache_name)), spill_(std::move(spill)) {}
     ~UrlBindStream() { if (inner_) inner_->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IStream_, &IID_ISequentialStream_ }); }
     HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) override
@@ -4484,7 +4491,7 @@ public:
         IStream_um *c = nullptr;
         HRESULT hr = inner_->Clone(&c);
         if (FAILED(hr) || !c) return FAILED(hr) ? hr : E_OUTOFMEMORY_;
-        auto *w = new (std::nothrow) UrlBindStream(c, cache_name_);
+        auto *w = new (std::nothrow) UrlBindStream(c, cache_name_, spill_);
         if (!w) { c->Release(); return E_OUTOFMEMORY_; }
         *ppstm = w;
         return S_OK;
@@ -4604,6 +4611,91 @@ static IStream_um *build_stream_from_bytes(const std::vector<BYTE> &body, const 
     if (!stm) { raw->Release(); return nullptr; }
     return stm;
 }
+
+/* progress and OnDataAvailable sizes are 32-bit: a larger body reports the maximum */
+static ULONG ulong_size(ULONGLONG n) { return (ULONG)std::min<ULONGLONG>(n, 0xFFFFFFFFu); }
+
+/* a read-only stream on a file, for bodies too big for memory; *size gets the file's size */
+static IStream_um *open_file_stream(const std::u16string &path, const std::u16string &cache_name, std::shared_ptr<SpillFile> spill, ULONGLONG *size)
+{
+    auto shc = api<HRESULT (WINAPI *)(const WCHAR *, DWORD, DWORD, BOOL, IStream_um *, IStream_um **)>("shlwapi", "SHCreateStreamOnFileEx");
+    IStream_um *raw = nullptr;
+    if (path.empty() || !shc || FAILED(shc((const WCHAR *)path.c_str(), 0x40 /* STGM_READ | STGM_SHARE_DENY_NONE */, 0x80, FALSE, nullptr, &raw)) || !raw)
+        return nullptr;
+    STATSTG_um st{};
+    if (FAILED(raw->Stat(&st, 1 /* STATFLAG_NONAME */))) { raw->Release(); return nullptr; }
+    *size = st.cbSize;
+    IStream_um *stm = new (std::nothrow) UrlBindStream(raw, cache_name, std::move(spill));
+    if (!stm) raw->Release();
+    return stm;
+}
+
+/* A download body: in memory up to 16 MiB, then in a temp file (Windows also streams downloads from a file),
+   so a large download is neither truncated nor held in memory */
+class SpillBody {
+    static constexpr size_t MEM_MAX = 16u << 20;
+    std::vector<BYTE> mem_;
+    std::shared_ptr<SpillFile> file_;
+    HANDLE h_ = (HANDLE)(LONG_PTR)-1;
+    ULONGLONG size_ = 0;
+    bool write(const BYTE *p, size_t n)
+    {
+        auto wf = api<BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *)>("kernel32", "WriteFile");
+        while (n) {
+            DWORD part = (DWORD)std::min<size_t>(n, 1u << 30), wr = 0;
+            if (!wf || !wf(h_, p, part, &wr, nullptr) || wr != part) return false;
+            p += part; n -= part;
+        }
+        return true;
+    }
+    bool spill()
+    {
+        auto gtp = api<DWORD (WINAPI *)(DWORD, WCHAR *)>("kernel32", "GetTempPathW");
+        auto gtf = api<UINT (WINAPI *)(const WCHAR *, const WCHAR *, UINT, WCHAR *)>("kernel32", "GetTempFileNameW");
+        auto cf = api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
+        WCHAR dir[260], name[260];
+        DWORD n = gtp ? gtp(260, dir) : 0;
+        if (!n || n >= 260 || !gtf || !cf || !gtf(dir, (const WCHAR *)u"url", 0, name)) return false;
+        auto f = std::make_shared<SpillFile>();
+        f->path = (const char16_t *)name;   /* GetTempFileNameW created it: ~SpillFile deletes it */
+        h_ = cf(name, 0x40000000u /* GENERIC_WRITE */, 1 /* FILE_SHARE_READ */, nullptr, 2 /* CREATE_ALWAYS */, 0x100 /* FILE_ATTRIBUTE_TEMPORARY */, nullptr);
+        if (h_ == (HANDLE)(LONG_PTR)-1) return false;
+        file_ = std::move(f);
+        if (!write(mem_.data(), mem_.size())) return false;
+        std::vector<BYTE>().swap(mem_);
+        return true;
+    }
+    void close()
+    {
+        if (h_ == (HANDLE)(LONG_PTR)-1) return;
+        if (auto ch = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")) ch(h_);
+        h_ = (HANDLE)(LONG_PTR)-1;
+    }
+public:
+    SpillBody() = default;
+    SpillBody(const SpillBody &) = delete;
+    SpillBody &operator=(const SpillBody &) = delete;
+    ~SpillBody() { close(); }
+    ULONGLONG size() const { return size_; }
+    /* false: the temp file could not be created or written (disk full) */
+    bool append(const BYTE *p, DWORD n)
+    {
+        if (!file_ && mem_.size() + n > MEM_MAX && !spill()) return false;
+        if (file_) { if (!write(p, n)) return false; }
+        else mem_.insert(mem_.end(), p, p + n);
+        size_ += n;
+        return true;
+    }
+    IStream_um *make_stream()
+    {
+        if (!file_) return build_stream_from_bytes(mem_);
+        close();
+        ULONGLONG sz = 0;
+        IStream_um *stm = open_file_stream(file_->path, {}, file_, &sz);
+        if (stm && sz != size_) { stm->Release(); return nullptr; }
+        return stm;
+    }
+};
 
 static bool read_file_to_vec(const std::u16string &path, std::vector<BYTE> &out)
 {
@@ -4841,9 +4933,16 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
     IStream_um *build_delivery_stream(DWORD *out_sz)
     {
         std::vector<BYTE> file_bytes;
-        if (!(bindf_ & 1u /* BINDF_ASYNCHRONOUS */) && !cache_file_.empty() && read_file_to_vec(cache_file_, file_bytes)) {
-            if (out_sz) *out_sz = (DWORD)file_bytes.size();
-            return build_stream_from_bytes(file_bytes, cache_file_);
+        if (!(bindf_ & 1u /* BINDF_ASYNCHRONOUS */) && !cache_file_.empty()) {
+            if (read_file_to_vec(cache_file_, file_bytes)) {
+                if (out_sz) *out_sz = (DWORD)file_bytes.size();
+                return build_stream_from_bytes(file_bytes, cache_file_);
+            }
+            ULONGLONG fsz = 0;   /* over 64 MiB: stream the cache file itself */
+            if (IStream_um *fs = open_file_stream(cache_file_, cache_file_, {}, &fsz)) {
+                if (out_sz) *out_sz = (DWORD)std::min<ULONGLONG>(fsz, 0xFFFFFFFFu);
+                return fs;
+            }
         }
         if (out_sz) *out_sz = (DWORD)body_.size();
         return build_stream_from_bytes(body_, cache_file_);
@@ -4947,15 +5046,23 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
         }
         BYTE chunk[4096];
         HRESULT rhr = S_OK;
+        bool overflow = false;
         for (int iters = 0; iters < 16384 && proto_ && !stopped_; iters++) {
             ULONG got = 0;
             rhr = proto_->Read(chunk, sizeof chunk, &got);
-            if (got > 0 && got <= sizeof(chunk) && body_.size() <= 0x4000000u - got)
+            if (got > 0 && got <= sizeof(chunk)) {
+                if (body_.size() > 0x4000000u - got) { overflow = true; break; }
                 body_.insert(body_.end(), chunk, chunk + got);
+            }
             if (rhr == (HRESULT)0x8000000A /* E_PENDING */ || rhr == S_FALSE || FAILED(rhr) || got == 0 || got > sizeof(chunk))
                 break;
         }
         if (stopped_) return;
+        if (overflow) {   /* the body is delivered whole from memory: past 64 MiB the bind fails, never a truncated success */
+            if (proto_ && !aborted_) { aborted_ = true; proto_->Abort(E_OUTOFMEMORY_, 0); }
+            if (!stopped_) exec_result(E_OUTOFMEMORY_, std::u16string());
+            return;
+        }
         bool is_last = (rhr == S_FALSE) || ((bscf & 0x4u) != 0);
         if (obj_mode_) {
             if (!obj_started_) {
@@ -5770,26 +5877,34 @@ public:
             }
             DWORD hi = 0;
             DWORD lo = gfs(hFile, &hi);
-            if (hi != 0 || lo > 0x4000000) { ch(hFile); if (bsc) bsc->Release(); return E_OUTOFMEMORY_; }
-            HANDLE hMem = ga(0x0002 /* GMEM_MOVEABLE */, lo ? lo : 1);
-            if (!hMem) { ch(hFile); if (bsc) bsc->Release(); return E_OUTOFMEMORY_; }
             DWORD got = 0;
-            BOOL ok = TRUE;
-            if (lo > 0) {
-                void *ptr = gl(hMem);
-                if (!ptr) { gf(hMem); ch(hFile); if (bsc) bsc->Release(); return E_OUTOFMEMORY_; }
-                ok = rf(hFile, ptr, lo, &got, nullptr);
-                gu(hMem);
-            }
-            ch(hFile);
-            if (!ok) { gf(hMem); if (bsc) bsc->Release(); return INET_E_RESOURCE_NOT_FOUND_; }
+            IStream_um *stm = nullptr;
+            if (hi != 0 || lo > 0x4000000) {   /* too big for memory: stream the file itself */
+                ch(hFile);
+                ULONGLONG fsz = 0;
+                stm = open_file_stream(dos, {}, {}, &fsz);
+                if (!stm) { if (bsc) bsc->Release(); return E_OUTOFMEMORY_; }
+                got = ulong_size(fsz);
+            } else {
+                HANDLE hMem = ga(0x0002 /* GMEM_MOVEABLE */, lo ? lo : 1);
+                if (!hMem) { ch(hFile); if (bsc) bsc->Release(); return E_OUTOFMEMORY_; }
+                BOOL ok = TRUE;
+                if (lo > 0) {
+                    void *ptr = gl(hMem);
+                    if (!ptr) { gf(hMem); ch(hFile); if (bsc) bsc->Release(); return E_OUTOFMEMORY_; }
+                    ok = rf(hFile, ptr, lo, &got, nullptr);
+                    gu(hMem);
+                }
+                ch(hFile);
+                if (!ok) { gf(hMem); if (bsc) bsc->Release(); return INET_E_RESOURCE_NOT_FOUND_; }
 
-            IStream_um *raw_stm = nullptr;
-            HRESULT hr = csh(hMem, TRUE, &raw_stm);
-            if (FAILED(hr) || !raw_stm) { gf(hMem); if (bsc) bsc->Release(); return FAILED(hr) ? hr : E_OUTOFMEMORY_; }
-            if (lo == 0 || got != lo) raw_stm->SetSize(got);
-            IStream_um *stm = new (std::nothrow) UrlBindStream(raw_stm);
-            if (!stm) { raw_stm->Release(); if (bsc) bsc->Release(); return E_OUTOFMEMORY_; }
+                IStream_um *raw_stm = nullptr;
+                HRESULT hr = csh(hMem, TRUE, &raw_stm);
+                if (FAILED(hr) || !raw_stm) { gf(hMem); if (bsc) bsc->Release(); return FAILED(hr) ? hr : E_OUTOFMEMORY_; }
+                if (lo == 0 || got != lo) raw_stm->SetSize(got);
+                stm = new (std::nothrow) UrlBindStream(raw_stm);
+                if (!stm) { raw_stm->Release(); if (bsc) bsc->Release(); return E_OUTOFMEMORY_; }
+            }
 
             /* Notify registered IBindStatusCallback strictly outside any locks */
             if (bsc) {
@@ -5850,12 +5965,7 @@ public:
             auto hquery = api<BOOL (WINAPI *)(HANDLE, DWORD, void *, DWORD *, DWORD *)>("wininet", "HttpQueryInfoW");
             auto iread = api<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *)>("wininet", "InternetReadFile");
             auto iclose = api<BOOL (WINAPI *)(HANDLE)>("wininet", "InternetCloseHandle");
-            auto ga = api<HANDLE (WINAPI *)(UINT, SIZE_T)>("kernel32", "GlobalAlloc");
-            auto gl = api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock");
-            auto gu = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock");
-            auto gf = api<HANDLE (WINAPI *)(HANDLE)>("kernel32", "GlobalFree");
-            auto csh = api<HRESULT (WINAPI *)(HANDLE, BOOL, IStream_um **)>("ole32", "CreateStreamOnHGlobal");
-            if (!iopen || !iopenurl || !iread || !iclose || !ga || !gl || !gu || !gf || !csh) {
+            if (!iopen || !iopenurl || !iread || !iclose) {
                 if (bsc) bsc->Release();
                 return INET_E_CANNOT_CONNECT_;
             }
@@ -5929,8 +6039,7 @@ public:
                 }
             }
 
-            constexpr size_t MAX_HTTP_BYTES = 0x4000000; /* 64 MiB */
-            std::vector<BYTE> body;
+            SpillBody body;   /* large bodies go to a temp file: no size cap */
             BYTE chunk[16384];
             bool aborted = false;
             bool overflow = false;
@@ -5942,14 +6051,12 @@ public:
                     break;
                 }
                 if (got == 0) break;
-                size_t next_sz = 0;
-                if (!tt::checked_add(body.size(), (size_t)got, &next_sz) || next_sz > MAX_HTTP_BYTES) {
+                if (got > sizeof chunk || !body.append(chunk, got)) {
                     overflow = true;
                     break;
                 }
-                body.insert(body.end(), chunk, chunk + got);
                 if (bsc) {
-                    bsc->OnProgress((ULONG)body.size(), 0, 5 /* BINDSTATUS_DOWNLOADINGDATA */, (const WCHAR *)url_str.c_str());
+                    bsc->OnProgress(ulong_size(body.size()), 0, 5 /* BINDSTATUS_DOWNLOADINGDATA */, (const WCHAR *)url_str.c_str());
                     if (bind->is_aborted()) { aborted = true; break; }
                 }
             }
@@ -5967,47 +6074,8 @@ public:
                 return err;
             }
 
-            HANDLE hMem = ga(0x0002 /* GMEM_MOVEABLE */, body.empty() ? 1 : body.size());
-            if (!hMem) {
-                if (bsc) {
-                    bind->set_result(proto_clsid, (DWORD)E_OUTOFMEMORY_);
-                    bsc->OnStopBinding(E_OUTOFMEMORY_, nullptr);
-                    bind->Release();
-                    bsc->Release();
-                }
-                return E_OUTOFMEMORY_;
-            }
-            if (!body.empty()) {
-                void *ptr = gl(hMem);
-                if (!ptr) {
-                    gf(hMem);
-                    if (bsc) {
-                        bind->set_result(proto_clsid, (DWORD)E_OUTOFMEMORY_);
-                        bsc->OnStopBinding(E_OUTOFMEMORY_, nullptr);
-                        bind->Release();
-                        bsc->Release();
-                    }
-                    return E_OUTOFMEMORY_;
-                }
-                memcpy(ptr, body.data(), body.size());
-                gu(hMem);
-            }
-            IStream_um *raw_stm = nullptr;
-            HRESULT hr = csh(hMem, TRUE, &raw_stm);
-            if (FAILED(hr) || !raw_stm) {
-                gf(hMem);
-                if (bsc) {
-                    bind->set_result(proto_clsid, (DWORD)(FAILED(hr) ? hr : E_OUTOFMEMORY_));
-                    bsc->OnStopBinding(FAILED(hr) ? hr : E_OUTOFMEMORY_, nullptr);
-                    bind->Release();
-                    bsc->Release();
-                }
-                return FAILED(hr) ? hr : E_OUTOFMEMORY_;
-            }
-            if (body.empty()) raw_stm->SetSize(0);
-            IStream_um *stm = new (std::nothrow) UrlBindStream(raw_stm);
+            IStream_um *stm = body.make_stream();
             if (!stm) {
-                raw_stm->Release();
                 if (bsc) {
                     bind->set_result(proto_clsid, (DWORD)E_OUTOFMEMORY_);
                     bsc->OnStopBinding(E_OUTOFMEMORY_, nullptr);
@@ -6017,7 +6085,7 @@ public:
                 return E_OUTOFMEMORY_;
             }
             if (bsc) {
-                bsc->OnProgress((ULONG)body.size(), (ULONG)body.size(), 6 /* BINDSTATUS_ENDDOWNLOADDATA */, (const WCHAR *)url_str.c_str());
+                bsc->OnProgress(ulong_size(body.size()), ulong_size(body.size()), 6 /* BINDSTATUS_ENDDOWNLOADDATA */, (const WCHAR *)url_str.c_str());
                 if (bind->is_aborted()) {
                     bind->set_result(proto_clsid, (DWORD)0x80004004);
                     bsc->OnStopBinding((HRESULT)0x80004004, nullptr);
@@ -6031,7 +6099,7 @@ public:
                 STGMEDIUM_ stg = {};
                 stg.tymed = TYMED_ISTREAM_;
                 stg.h = stm;
-                bsc->OnDataAvailable(0x1 | 0x4 | 0x8, (DWORD)body.size(), &fe, &stg);
+                bsc->OnDataAvailable(0x1 | 0x4 | 0x8, ulong_size(body.size()), &fe, &stg);
                 bind->set_result(GUID{}, S_OK);
                 bsc->OnStopBinding(S_OK, nullptr);
                 bind->Release();

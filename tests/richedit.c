@@ -1000,6 +1000,12 @@ static void test_limits_undo_options(void)
     int num = 0, den = 0;
     CHECK(SendMessageA(h, EM_GETZOOM, (WPARAM)&num, (LPARAM)&den) == TRUE && num == 2 && den == 1);
     CHECK(SendMessageA(h, EM_SETZOOM, 65, 1) == FALSE);
+    /* regression: num/den >= 2^25 overflowed the 64x range check in 32-bit int */
+    CHECK(SendMessageA(h, EM_SETZOOM, 1 << 26, 1 << 25) == TRUE);
+    CHECK(SendMessageA(h, EM_GETZOOM, (WPARAM)&num, (LPARAM)&den) == TRUE && num == 1 << 26 && den == 1 << 25);
+    CHECK(SendMessageA(h, EM_SETZOOM, 0x7fffffff, 1 << 25) == TRUE);
+    SendMessageA(h, WM_SETTEXT, 0, (LPARAM)"zoom");   /* layout with a 2^31 numerator */
+    CHECK(SendMessageA(h, EM_SETZOOM, 0x7fffffff, 1 << 24) == FALSE);
     CHECK(SendMessageA(h, EM_SETZOOM, 0, 0) == TRUE);
     /* EM_SETTEXTMODE: only while empty */
     CHECK(SendMessageA(h, EM_SETTEXTMODE, TM_PLAINTEXT, 0) != 0);

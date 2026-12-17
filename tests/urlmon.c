@@ -5,6 +5,7 @@
 #include <initguid.h>
 #include <stdio.h>
 #include <string.h>
+#include <winsock2.h>
 #include <windows.h>
 #include <shlwapi.h>
 #include <urlmon.h>
@@ -1427,6 +1428,106 @@ static void test_downloads_streams_and_stubs(void)
     }
 }
 
+/* ------------------------------------------------------------------ audit 12: downloads over 64 MiB */
+
+/* bodies past 64 MiB were silently cut off and the bind still returned S_OK; a loopback HTTP server
+ * streams BIG_SIZE pattern bytes to each of two connections */
+#define BIG_SIZE (68u << 20)
+static SOCKET big_srv = INVALID_SOCKET;
+static BYTE big_byte(unsigned x) { return (BYTE)(x ^ (x >> 9) ^ (x >> 17)); }
+static DWORD WINAPI big_http_thread(void *arg)
+{
+    static char buf[65536];
+    for (int conn = 0; conn < 2; conn++) {
+        SOCKET c = accept(big_srv, NULL, NULL);
+        if (c == INVALID_SOCKET) return 1;
+        char req[4096]; int got = 0;
+        while (got < (int)sizeof req - 1) {
+            int n = recv(c, req + got, (int)sizeof req - 1 - got, 0);
+            if (n <= 0) break;
+            got += n; req[got] = 0;
+            if (strstr(req, "\r\n\r\n")) break;
+        }
+        int hl = sprintf(buf, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: %u\r\nConnection: close\r\n\r\n", BIG_SIZE);
+        send(c, buf, hl, 0);
+        for (unsigned off = 0; off < BIG_SIZE; ) {
+            unsigned n = BIG_SIZE - off < sizeof buf ? BIG_SIZE - off : (unsigned)sizeof buf;
+            for (unsigned i = 0; i < n; i++) buf[i] = (char)big_byte(off + i);
+            int sent = send(c, buf, (int)n, 0);
+            if (sent <= 0) break;
+            off += (unsigned)sent;
+        }
+        shutdown(c, SD_SEND);
+        closesocket(c);
+    }
+    (void)arg;
+    return 0;
+}
+static int count_spill_files(void)   /* the temp files a large download spills to */
+{
+    WCHAR pat[MAX_PATH]; WIN32_FIND_DATAW fd; int n = 0;
+    GetTempPathW(MAX_PATH, pat); lstrcatW(pat, L"url*.tmp");
+    HANDLE f = FindFirstFileW(pat, &fd);
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    do n++; while (FindNextFileW(f, &fd));
+    FindClose(f);
+    return n;
+}
+/* reads s to its end, checks the pattern; the byte count */
+static unsigned read_big(IStream *s, HANDLE f)
+{
+    static BYTE buf[65536];
+    unsigned total = 0, bad = 0;
+    for (;;) {
+        ULONG rd = 0; DWORD frd = 0;
+        if (s) { if (FAILED(IStream_Read(s, buf, sizeof buf, &rd))) break; }
+        else { if (!ReadFile(f, buf, sizeof buf, &frd, NULL)) break; rd = frd; }
+        if (!rd) break;
+        for (ULONG i = 0; i < rd; i++) if (buf[i] != big_byte(total + i)) bad++;
+        total += rd;
+    }
+    return bad ? 0 : total;
+}
+static void test_large_download(void)
+{
+    WSADATA wsa;
+    CHECK(WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+    big_srv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    struct sockaddr_in a = { 0 }; int alen = sizeof a;
+    a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    CHECK(big_srv != INVALID_SOCKET && !bind(big_srv, (struct sockaddr *)&a, sizeof a) && !listen(big_srv, 4) &&
+          !getsockname(big_srv, (struct sockaddr *)&a, &alen));
+    HANDLE th = CreateThread(NULL, 0, big_http_thread, NULL, 0, NULL);
+    CHECK(th != NULL);
+    WCHAR url[64], dst[MAX_PATH];
+    swprintf(url, 64, L"http://127.0.0.1:%u/big.bin", (unsigned)ntohs(a.sin_port));
+    GetTempPathW(MAX_PATH, dst); lstrcatW(dst, L"urlmon_big.bin");
+    int spills = count_spill_files();
+    DWORD t0 = GetTickCount();
+    /* URLDownloadToFileW: the whole body, byte for byte */
+    CHECK(URLDownloadToFileW(NULL, url, dst, 0, NULL) == S_OK);
+    HANDLE f = CreateFileW(dst, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(f != INVALID_HANDLE_VALUE);
+    if (f != INVALID_HANDLE_VALUE) { CHECK(GetFileSize(f, NULL) == BIG_SIZE && read_big(NULL, f) == BIG_SIZE); CloseHandle(f); }
+    DeleteFileW(dst);
+    CHECK(count_spill_files() == spills);   /* the spill file went with the stream */
+    /* URLOpenBlockingStreamW hands out the spilled stream itself; releasing it deletes the file */
+    IStream *s = NULL;
+    CHECK(URLOpenBlockingStreamW(NULL, url, &s, 0, NULL) == S_OK && s);
+    if (s) {
+        STATSTG st = { 0 };
+        CHECK(SUCCEEDED(IStream_Stat(s, &st, STATFLAG_NONAME)) && st.cbSize.QuadPart == BIG_SIZE);
+        CHECK(read_big(s, NULL) == BIG_SIZE);
+        IStream_Release(s);
+    }
+    CHECK(count_spill_files() == spills);
+    printf("urlmon: two %u MiB loopback downloads in %lu ms\n", BIG_SIZE >> 20, (unsigned long)(GetTickCount() - t0));
+    CHECK(WaitForSingleObject(th, 10000) == WAIT_OBJECT_0);
+    CloseHandle(th);
+    closesocket(big_srv);
+    WSACleanup();
+}
+
 int main(void)
 {
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
@@ -1445,6 +1546,7 @@ int main(void)
     test_misc_urlmon();
     test_review_regressions();
     test_downloads_streams_and_stubs();
+    test_large_download();
     CoUninitialize();
     if (!fails) printf("URLMON OK\n");
     return fails;

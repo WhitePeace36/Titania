@@ -284,12 +284,17 @@ bool expand_parents(treeview *t, node *n)
     bool any = false;
     std::vector<node *> chain;
     for (node *p = n->parent; p && p->parent; p = p->parent) chain.push_back(p);
-    for (auto it = chain.rbegin(); it != chain.rend(); ++it) if (!expanded(*it)) { expand(t, *it, 2, false); any = true; }
+    for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+        /* TVN_ITEMEXPANDING handlers often delete and re-add children: the chain (and n) may be gone */
+        if (t->dead || !item_of(t, n) || !item_of(t, *it)) return any;
+        if (!expanded(*it)) { expand(t, *it, 2, false); any = true; }
+    }
     return any;
 }
 void ensure_visible(treeview *t, node *n)
 {
     expand_parents(t, n);
+    if (t->dead || !item_of(t, n)) return;
     int r = row_of(t, n), pp = rows_visible(t);
     if (r < 0) return;
     if (r < t->top) scroll_to(t, r, t->xoff);
@@ -302,7 +307,7 @@ bool expand(treeview *t, node *n, UINT how, bool user)
     UINT op = how & 3;
     if (op == 3) op = expanded(n) ? 1 : 2;
     if (op != 1 && op != 2) return false;
-    if (op == 2 && !has_children(t, n)) return false;
+    if (op == 2 && (!has_children(t, n) || t->dead || !item_of(t, n))) return false;   /* TVN_GETDISPINFO may delete n */
     if (op == 2 && expanded(n) && !(how & 0x4000)) return true;
     if (op == 1 && !expanded(n) && !(how & 0x8000)) return true;
     bool tell = user || !(n->state & TVIS_EXPANDEDONCE);   /* TVM_EXPAND notifies until the item was expanded once */
@@ -350,7 +355,11 @@ bool select(treeview *t, node *n, UINT cause)
     if (t->sel && item_of(t, t->sel)) t->sel->state &= ~(UINT)TVIS_SELECTED;
     node *old = t->sel;
     t->sel = n;
-    if (n) { n->state |= TVIS_SELECTED; ensure_visible(t, n); }
+    if (n) {
+        n->state |= TVIS_SELECTED; ensure_visible(t, n);
+        if (t->dead) return true;
+        if (!item_of(t, n)) { n = nullptr; memset(&nm.itemNew, 0, sizeof nm.itemNew); }   /* deleted by a TVN_ITEMEXPANDING handler; delete_node moved t->sel */
+    }
     fill_tvitem(&nm.itemOld, old && item_of(t, old) ? old : nullptr); fill_tvitem(&nm.itemNew, n);
     if (!old || !item_of(t, old)) memset(&nm.itemOld, 0, sizeof nm.itemOld);
     tv_notify(t, &nm.hdr, (int)code(t, TVN_SELCHANGED));
@@ -368,7 +377,7 @@ bool select(treeview *t, node *n, UINT cause)
                 p = parent;
             }
         }
-        if (!(sr & 2 /* TVNRET_SKIPNEW */) && n && item_of(t, n) && !expanded(n) && has_children(t, n)) {
+        if (!(sr & 2 /* TVNRET_SKIPNEW */) && n && item_of(t, n) && !expanded(n) && has_children(t, n) && !t->dead && item_of(t, n)) {
             expand(t, n, 2, true);
             if (t->dead) return true;
         }
@@ -592,8 +601,13 @@ node *hittest(treeview *t, POINT pt, UINT *flags)
     if (row < 0 || row >= (int)v.size()) { *flags = TVHT_NOWHERE; return nullptr; }
     node *n = v[(size_t)row];
     int x = item_x(t, n);
-    RECT tr = text_rect(t, n, row);
-    if (pt.x < x) *flags = (pt.x >= x - t->indent && (tv_style(t) & TVS_HASBUTTONS) && has_children(t, n) && (n->parent != &t->root || root_lines(t))) ? TVHT_ONITEMBUTTON : TVHT_ONITEMINDENT;
+    RECT tr = text_rect(t, n, row);   /* TVN_GETDISPINFO here and in has_children may delete n */
+    if (t->dead || !item_of(t, n)) { *flags = TVHT_NOWHERE; return nullptr; }
+    if (pt.x < x) {
+        bool btn = pt.x >= x - t->indent && (tv_style(t) & TVS_HASBUTTONS) && has_children(t, n);
+        if (t->dead || !item_of(t, n)) { *flags = TVHT_NOWHERE; return nullptr; }
+        *flags = btn && (n->parent != &t->root || root_lines(t)) ? TVHT_ONITEMBUTTON : TVHT_ONITEMINDENT;
+    }
     else if (pt.x < x + state_w(t)) *flags = TVHT_ONITEMSTATEICON;
     else if (pt.x < x + state_w(t) + image_w(t)) *flags = TVHT_ONITEMICON;
     else if (pt.x < tr.right) *flags = TVHT_ONITEMLABEL;
@@ -662,7 +676,10 @@ void paint(treeview *t, HDC dc)
             for (node *a = n->parent; a && a->parent && (a->parent != &t->root || root_lines(t)); a = a->parent)
                 if (a->parent->kids.back() != a) { int ax = item_x(t, a) - t->indent / 2; dotted(g, ax, y, ax, y + h, lc); }
         }
-        if ((st & TVS_HASBUTTONS) && has_children(t, n) && (!top_level || root_lines(t))) {   /* the +/- box */
+        bool kids = (st & TVS_HASBUTTONS) && (!top_level || root_lines(t)) && has_children(t, n);
+        if (t->dead) break;
+        if (!item_of(t, n)) continue;
+        if (kids) {   /* the +/- box */
             int bx = x - t->indent / 2;
             RECT b = { bx - 4, mid - 4, bx + 5, mid + 5 };
             g.fill_color(b, bk);

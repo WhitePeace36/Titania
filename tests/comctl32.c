@@ -2458,6 +2458,177 @@ static void test_topic_402_reentrant_destroy(void)
     DestroyWindow(rp);
 }
 
+/* ------------------------------------------------------------------ audit 14: program code that changes a
+ * control from inside its notifications (PropertySheet, TreeView, ListView) */
+
+static int ra_dispinfo, ra_delete_on_dispinfo, ra_bad_handle, ra_selchanged, ra_page_inits[400];
+static LRESULT CALLBACK ra_parent_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (m == WM_NOTIFYFORMAT && l == NF_QUERY) return NFR_UNICODE;
+    if (m != WM_NOTIFY) return DefWindowProcW(h, m, w, l);
+    NMHDR *nm = (NMHDR *)l;
+    switch ((int)nm->code) {
+    case LVN_GETDISPINFOW: {
+        NMLVDISPINFOW *di = (NMLVDISPINFOW *)l;
+        ra_dispinfo++;
+        if ((di->item.mask & LVIF_TEXT) && di->item.pszText) swprintf(di->item.pszText, di->item.cchTextMax, L"item %d", di->item.iItem);
+        if (ra_delete_on_dispinfo) { ra_delete_on_dispinfo = 0; SendMessageW(nm->hwndFrom, LVM_DELETEALLITEMS, 0, 0); }
+        return 0;
+    }
+    case TVN_ITEMEXPANDINGW: {   /* the usual "refresh the children on expand": A's subtree is rebuilt */
+        NMTREEVIEWW *tv = (NMTREEVIEWW *)l;
+        TVITEMW it = { TVIF_PARAM }; it.hItem = tv->itemNew.hItem;
+        if (!TreeView_GetItem(nm->hwndFrom, &it)) { ra_bad_handle++; return 0; }
+        if (tv->action == TVE_EXPAND && it.lParam == 1) {
+            HTREEITEM k;
+            while ((k = TreeView_GetChild(nm->hwndFrom, tv->itemNew.hItem))) TreeView_DeleteItem(nm->hwndFrom, k);
+            HTREEITEM b = tv_add(nm->hwndFrom, tv->itemNew.hItem, TVI_LAST, L"B2", 20);
+            HTREEITEM c = tv_add(nm->hwndFrom, b, TVI_LAST, L"C2", 30);
+            tv_add(nm->hwndFrom, c, TVI_LAST, L"D2", 40);
+        }
+        return 0;
+    }
+    case TVN_SELCHANGEDW: {
+        NMTREEVIEWW *tv = (NMTREEVIEWW *)l;
+        TVITEMW it = { TVIF_PARAM }; it.hItem = tv->itemNew.hItem;
+        ra_selchanged++;
+        if (it.hItem && !TreeView_GetItem(nm->hwndFrom, &it)) ra_bad_handle++;   /* a freed item */
+        return 0;
+    }
+    }
+    return 0;
+}
+/* page 100 adds three pages from its WM_INITDIALOG, 200 removes itself, 300 destroys the sheet */
+static INT_PTR CALLBACK ra_page_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    (void)w;
+    if (m != WM_INITDIALOG) return FALSE;
+    int n = (int)((PROPSHEETPAGEW *)l)->lParam;
+    SetWindowLongPtrW(h, DWLP_USER, n);
+    if (n >= 0 && n < 400) ra_page_inits[n]++;
+    HWND sheet = GetParent(h);
+    if (n == 100) {
+        for (int i = 1; i <= 3; i++) {
+            bigpage bp; fill_page(&bp, 100 + i, L"Added"); bp.psp.pfnDlgProc = ra_page_proc;
+            HPROPSHEETPAGE hp = CreatePropertySheetPageW(&bp.psp);
+            CHECK(hp && SendMessageW(sheet, PSM_ADDPAGE, 0, (LPARAM)hp));
+        }
+    } else if (n == 200) SendMessageW(sheet, PSM_REMOVEPAGE, 0, 0);
+    else if (n == 300) DestroyWindow(sheet);
+    return TRUE;
+}
+static int ra_page_count(HWND sheet) { int n = 0; while (SendMessageW(sheet, PSM_INDEXTOPAGE, n, 0)) n++; return n; }
+static HWND ra_sheet(HWND parent, DWORD flags, bigpage *pages, int n, INT_PTR *ret)
+{
+    PROPSHEETHEADERW h = { sizeof h };
+    h.dwFlags = PSH_PROPSHEETPAGE | flags; h.hwndParent = parent; h.pszCaption = L"Reentrant"; h.nPages = n; h.ppsp = &pages[0].psp;
+    *ret = PropertySheetW(&h);
+    return (HWND)*ret;
+}
+
+static void test_audit14_reentrancy(void)
+{
+    WNDCLASSW wc = { 0, ra_parent_proc, 0, 0, GetModuleHandleW(NULL), NULL, NULL, NULL, NULL, L"Audit14Parent" };
+    RegisterClassW(&wc);
+    HWND rp = CreateWindowExW(0, L"Audit14Parent", L"rp", WS_OVERLAPPEDWINDOW, 0, 0, 500, 400, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    CHECK(rp != NULL);
+    INT_PTR ret;
+
+    /* 1. a wizard whose first page adds the other pages from its WM_INITDIALOG: the page vector reallocates
+     * while the sheet creates that page (it wrote the page's HWND into freed memory, then made a second one) */
+    bigpage first; fill_page(&first, 100, L"First"); first.psp.pfnDlgProc = ra_page_proc;
+    memset(ra_page_inits, 0, sizeof ra_page_inits);
+    HWND wiz = ra_sheet(rp, PSH_WIZARD | PSH_MODELESS, &first, 1, &ret);
+    CHECK(wiz != NULL && IsWindow(wiz));
+    HWND cur = (HWND)SendMessageW(wiz, PSM_GETCURRENTPAGEHWND, 0, 0);
+    CHECK(ra_page_inits[100] == 1 && ra_page_count(wiz) == 4);
+    CHECK(cur && GetWindowLongPtrW(cur, DWLP_USER) == 100 && (HWND)SendMessageW(wiz, PSM_INDEXTOHWND, 0, 0) == cur);
+    CHECK(SendMessageW(wiz, PSM_INDEXTOHWND, 1, 0) == 0 && SendMessageW(wiz, PSM_INDEXTOHWND, 3, 0) == 0);   /* not created yet */
+    SendMessageW(wiz, PSM_PRESSBUTTON, PSBTN_NEXT, 0);
+    cur = (HWND)SendMessageW(wiz, PSM_GETCURRENTPAGEHWND, 0, 0);
+    CHECK(cur && GetWindowLongPtrW(cur, DWLP_USER) == 101 && SendMessageW(wiz, PSM_HWNDTOINDEX, (WPARAM)cur, 0) == 1);
+    DestroyWindow(wiz);
+
+    /* 2. a page that removes itself from its WM_INITDIALOG: the next page is shown in its place */
+    bigpage two[2]; fill_page(&two[0], 200, L"Gone"); fill_page(&two[1], 1, L"Stays");
+    two[0].psp.pfnDlgProc = two[1].psp.pfnDlgProc = ra_page_proc;
+    HWND sheet = ra_sheet(rp, PSH_MODELESS, two, 2, &ret);
+    CHECK(sheet != NULL && IsWindow(sheet) && ra_page_count(sheet) == 1);
+    cur = (HWND)SendMessageW(sheet, PSM_GETCURRENTPAGEHWND, 0, 0);
+    CHECK(cur && IsWindow(cur) && GetWindowLongPtrW(cur, DWLP_USER) == 1 && (HWND)SendMessageW(sheet, PSM_INDEXTOHWND, 0, 0) == cur);
+    DestroyWindow(sheet);
+
+    /* 3. a modeless sheet destroyed while it is created: freed once (WM_NCDESTROY and the failure path both
+     * deleted it), every page released once */
+    fill_page(&two[0], 300, L"Killer"); fill_page(&two[1], 1, L"Other");
+    two[0].psp.pfnDlgProc = two[1].psp.pfnDlgProc = ra_page_proc;
+    ps_cb_release = 0;
+    ra_sheet(rp, PSH_MODELESS, two, 2, &ret);
+    CHECK((ret == -1 || ret == 0) && ps_cb_release == 2);
+    /* the same for a modal sheet: no hang, the owner is enabled again */
+    ps_cb_release = 0;
+    ra_sheet(rp, 0, two, 2, &ret);
+    CHECK(ret <= 0 && ps_cb_release == 2 && IsWindowEnabled(rp));
+
+    /* 4. TreeView: TVM_SELECTITEM / TVM_ENSUREVISIBLE on a deep item while TVN_ITEMEXPANDING of an ancestor
+     * deletes and re-adds the subtree: no freed item in later notifications */
+    HWND tv = CreateWindowExW(0, WC_TREEVIEWW, L"", WS_CHILD | WS_VISIBLE | TVS_HASBUTTONS | TVS_HASLINES, 0, 0, 200, 200, rp, (HMENU)14, NULL, NULL);
+    CHECK(tv != NULL);
+    HTREEITEM A = tv_add(tv, TVI_ROOT, TVI_LAST, L"A", 1), B = tv_add(tv, A, TVI_LAST, L"B", 2);
+    HTREEITEM C = tv_add(tv, B, TVI_LAST, L"C", 3), D = tv_add(tv, C, TVI_LAST, L"D", 4);
+    CHECK(A && B && C && D);
+    ra_bad_handle = ra_selchanged = 0;
+    TreeView_SelectItem(tv, D);
+    CHECK(ra_bad_handle == 0 && ra_selchanged >= 1 && TreeView_GetCount(tv) == 4);
+    HTREEITEM sel = TreeView_GetSelection(tv);
+    TVITEMW ti = { TVIF_PARAM }; ti.hItem = sel;
+    CHECK(!sel || TreeView_GetItem(tv, &ti));
+    HTREEITEM D2 = TreeView_GetChild(tv, TreeView_GetChild(tv, TreeView_GetChild(tv, A)));
+    CHECK(D2 != NULL && TreeView_Expand(tv, A, TVE_COLLAPSE | TVE_COLLAPSERESET));   /* notifies again on the next expand */
+    CHECK(TreeView_GetChild(tv, A) == NULL);
+    B = tv_add(tv, A, TVI_LAST, L"B", 2); C = tv_add(tv, B, TVI_LAST, L"C", 3); D = tv_add(tv, C, TVI_LAST, L"D", 4);
+    ra_bad_handle = 0;
+    TreeView_EnsureVisible(tv, D);
+    CHECK(ra_bad_handle == 0 && TreeView_GetCount(tv) == 4);
+    DestroyWindow(tv);
+
+    /* 5. ListView: an owner-data list in list view measures its column width once (it sent up to 2000
+     * LVN_GETDISPINFO per item rectangle: ~600k per paint), and re-measures after LVM_REDRAWITEMS */
+    HWND lv = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | LVS_LIST | LVS_OWNERDATA, 0, 0, 400, 300, rp, (HMENU)15, NULL, NULL);
+    CHECK(lv != NULL);
+    ListView_SetItemCountEx(lv, 100000, 0);
+    HDC sdc = GetDC(lv), mdc = CreateCompatibleDC(sdc);
+    HBITMAP bm = CreateCompatibleBitmap(sdc, 400, 300), obm = (HBITMAP)SelectObject(mdc, bm);
+    ra_dispinfo = 0;
+    DWORD t0 = GetTickCount();
+    SendMessageW(lv, WM_PRINTCLIENT, (WPARAM)mdc, PRF_CLIENT);
+    RECT r;
+    for (int i = 0; i < 50; i++) CHECK(ListView_GetItemRect(lv, i, &r, LVIR_BOUNDS));
+    DWORD dt = GetTickCount() - t0;
+    printf("audit14: owner-data list paint + 50 item rects: %d LVN_GETDISPINFO, %lu ms\n", ra_dispinfo, (unsigned long)dt);
+    CHECK(ra_dispinfo > 0 && ra_dispinfo < 3000);
+    CHECK(dt < 500);   /* the uncached width took seconds; generous for loaded test machines */
+    ra_dispinfo = 0;
+    CHECK(ListView_RedrawItems(lv, 0, 0) && ListView_GetItemRect(lv, 0, &r, LVIR_BOUNDS) && ra_dispinfo >= 2000);
+    ra_dispinfo = 0;
+    CHECK(ListView_GetItemRect(lv, 1, &r, LVIR_BOUNDS) && ra_dispinfo == 0);
+    SelectObject(mdc, obm); DeleteObject(bm); DeleteDC(mdc); ReleaseDC(lv, sdc);
+    DestroyWindow(lv);
+
+    /* 6. ListView: LVN_GETDISPINFO empties a small-icon list while the control measures it */
+    lv = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | LVS_SMALLICON, 0, 0, 300, 200, rp, (HMENU)16, NULL, NULL);
+    CHECK(lv != NULL);
+    for (int round = 0; round < 2; round++) {
+        for (int i = 0; i < 8; i++) { LVITEMW it = { LVIF_TEXT }; it.iItem = i; it.pszText = LPSTR_TEXTCALLBACKW; ListView_InsertItem(lv, &it); }
+        ra_delete_on_dispinfo = 1;
+        if (round == 0) { r.left = LVIR_BOUNDS; SendMessageW(lv, LVM_GETITEMRECT, 5, (LPARAM)&r); }
+        else SendMessageW(lv, LVM_GETVIEWRECT, 0, (LPARAM)&r);
+        CHECK(!ra_delete_on_dispinfo && ListView_GetItemCount(lv) == 0);
+    }
+    DestroyWindow(lv);
+    DestroyWindow(rp);
+}
+
 int main(void)
 {
     INITCOMMONCONTROLSEX icc = { sizeof icc, ICC_WIN95_CLASSES | ICC_STANDARD_CLASSES };
@@ -2831,6 +3002,7 @@ int main(void)
     }
 
     test_topic_402_reentrant_destroy();
+    test_audit14_reentrancy();
 
     /* ordinal-only imports resolve */
     HMODULE cc = GetModuleHandleW(L"comctl32.dll");

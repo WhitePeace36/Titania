@@ -537,8 +537,11 @@ int small_w(listview *v) { SIZE s = il_size(v->il[1]); return s.cx ? s.cx + 2 : 
 int list_col_width(listview *v)
 {
     if (v->list_cx) return v->list_cx;
-    bool can_cache = !owner_data(v);
-    if (can_cache && v->cached_list_cx >= 0) return v->cached_list_cx;
+    /* owner-data lists are cached too (else each bounds() sends up to 2000 LVN_GETDISPINFO): their programs
+       report changes with LVM_SETITEMCOUNT, LVM_REDRAWITEMS and LVM_UPDATE, which clear the cache */
+    bool can_cache = true;
+    if (v->cached_list_cx >= 0) return v->cached_list_cx;
+    v->cached_list_cx = -2;   /* measuring: a callback below that clears the cache (-1) keeps this result out */
     int w = 0, n = count(v), lim = n < 2000 ? n : 2000;
     if (lim > 0) {
         window_dc d(v->hwnd, false);
@@ -558,7 +561,7 @@ int list_col_width(listview *v)
         }
     }
     int res = w + small_w(v) + state_w(v) + 12;
-    if (can_cache) v->cached_list_cx = res;
+    if (v->cached_list_cx == -2) v->cached_list_cx = can_cache ? res : -1;
     return res;
 }
 SIZE icon_spacing(listview *v) { SIZE s = il_size(v->il[0]); int cx = s.cx > 32 ? s.cx + 43 : 75, cy = s.cy > 32 ? s.cy + 43 : 75; (void)v; return { cx, cy }; }
@@ -572,13 +575,13 @@ RECT bounds(listview *v, int i)
     case LV_LIST: { int rows = rows_per_column(v), cw = list_col_width(v), rh = row_height(v); int c = i / rows - v->top, r = i % rows; return { c * cw, r * rh, c * cw + cw, r * rh + rh }; }
     case LV_SMALLICON: {
         int cw = list_col_width(v), rh = row_height(v), per = cells_per_row(v, cw);
-        if (!owner_data(v) && v->items[(size_t)i].placed) { POINT p = v->items[(size_t)i].pos; return { p.x - v->xoff, p.y - v->yoff, p.x - v->xoff + cw, p.y - v->yoff + rh }; }
+        if (!owner_data(v) && valid(v, i) && v->items[(size_t)i].placed) { POINT p = v->items[(size_t)i].pos;   /* LVN_GETDISPINFO may shrink the list */ return { p.x - v->xoff, p.y - v->yoff, p.x - v->xoff + cw, p.y - v->yoff + rh }; }
         return { (i % per) * cw - v->xoff, (i / per) * rh - v->yoff, (i % per) * cw + cw - v->xoff, (i / per) * rh + rh - v->yoff };
     }
     default: {
         SIZE sp = icon_spacing(v); int per = cells_per_row(v, sp.cx);
         POINT p = { (i % per) * sp.cx, (i / per) * sp.cy };
-        if (!owner_data(v) && v->items[(size_t)i].placed) p = v->items[(size_t)i].pos;
+        if (!owner_data(v) && valid(v, i) && v->items[(size_t)i].placed) p = v->items[(size_t)i].pos;
         return { p.x - v->xoff, p.y - v->yoff, p.x - v->xoff + sp.cx, p.y - v->yoff + sp.cy };
     }
     }
@@ -678,6 +681,7 @@ int hittest(listview *v, POINT pt, UINT *flags, int *sub, bool subitem_msg = fal
                 if (k && pt.x >= s.left && pt.x < s.right) { *sub = (int)k; break; }
             }
         }
+        if (v->dead || !valid(v, i)) break;   /* bounds() callbacks shrank the list */
         return i;
     }
     *flags = LVHT_NOWHERE;
@@ -727,6 +731,7 @@ void update_scroll(listview *v)
         bool od = owner_data(v);
         if (view(v) == LV_SMALLICON) {
             int cw = list_col_width(v), rh = row_height(v), per = cells_per_row(v, cw);
+            n = count(v);   /* LVN_GETDISPINFO may have shrunk the list */
             for (int i = 0; i < n; i++) {
                 int rx, by;
                 if (!od && v->items[(size_t)i].placed) { rx = v->items[(size_t)i].pos.x + cw; by = v->items[(size_t)i].pos.y + rh; }
@@ -926,6 +931,7 @@ int insert_item(listview *v, const LVITEMW_ *li, bool ansi)
         while (at < n) { int c = ci_compare(it.text, v->items[(size_t)at].text); if (desc ? c > 0 : c < 0) break; at++; }
     }
     v->items.insert(v->items.begin() + at, it);
+    if (v->cached_list_cx == -2) v->cached_list_cx = -1;   /* inserted while list_col_width measures */
     if (v->cached_list_cx >= 0) {
         int vw = view(v);
         if (!v->redraw || (vw != LV_LIST && vw != LV_SMALLICON) || it.cb || (at < 2000 && v->items.size() > 2000)) v->cached_list_cx = -1;
@@ -1234,9 +1240,10 @@ void paint_item(listview *v, HDC dc, int i, bool cd_items)
     NMLVCUSTOMDRAW_ cd = {};
     LRESULT r = 0;
     if (cd_items) {
+        cd.nmcd.lItemlParam = owner_data(v) ? 0 : v->items[(size_t)i].lparam;   /* before bounds(): its LVN_GETDISPINFO may shrink the list */
         cd.nmcd.dwDrawStage = 0x10001 /* CDDS_ITEMPREPAINT */; cd.nmcd.hdc = dc; cd.nmcd.rc = bounds(v, i); cd.nmcd.dwItemSpec = (DWORD_PTR)i;
         cd.nmcd.uItemState = ((st & LVIS_SELECTED) ? 1 /* CDIS_SELECTED */ : 0) | ((st & LVIS_FOCUSED) && v->focused ? 0x10 /* CDIS_FOCUS */ : 0);
-        cd.nmcd.lItemlParam = owner_data(v) ? 0 : v->items[(size_t)i].lparam;
+        if (v->dead || !valid(v, i)) return;
         cd.clrText = CLR_DEFAULT_; cd.clrTextBk = CLR_DEFAULT_;
         r = lv_notify(v, &cd.nmcd.hdr, NM_CUSTOMDRAW);
         if (v->dead || !valid(v, i) || (r & 4 /* CDRF_SKIPDEFAULT */)) return;
@@ -1344,6 +1351,7 @@ void paint(listview *v, HDC dc, bool erase_bk = true)
         for (int i = first; i < last; i++) {
             if (v->dead || !valid(v, i)) break;
             RECT b = bounds(v, i);
+            if (v->dead || !valid(v, i)) break;
             if (b.bottom <= c.top || b.top >= c.bottom) continue;
             if ((b.right > b.left) && (b.right <= c.left || b.left >= c.right)) continue;
             paint_item(v, dc, i, (r & 0x20 /* CDRF_NOTIFYITEMDRAW */) != 0);
@@ -1524,7 +1532,7 @@ int set_view(listview *v, int nv)
     SetWindowLongPtrW_(v->hwnd, -16, (LONG_PTR)((s & ~(DWORD)LVS_TYPEMASK) | (DWORD)nv));
     return 1;
 }
-void style_changed(listview *v) { v->top = 0; v->xoff = v->yoff = 0; if (view(v) == LV_REPORT) { ensure_header(v); if (v->dead) return; } layout_header(v); update_scroll(v); redraw(v); }
+void style_changed(listview *v) { v->cached_list_cx = -1; v->top = 0; v->xoff = v->yoff = 0; if (view(v) == LV_REPORT) { ensure_header(v); if (v->dead) return; } layout_header(v); update_scroll(v); redraw(v); }
 
 /* the sort callbacks are application code (CALLBACK) */
 typedef int (WINAPI *compare_t)(LPARAM, LPARAM, LPARAM);
@@ -1745,7 +1753,7 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         else scroll_to(v, 0, v->xoff + dx, v->yoff + dy);
         return TRUE;
     }
-    case 0x1015: if ((int)wp > (int)lp) return FALSE; redraw(v); return TRUE;                 /* LVM_REDRAWITEMS */
+    case 0x1015: if ((int)wp > (int)lp) return FALSE; if (owner_data(v)) v->cached_list_cx = -1; redraw(v); return TRUE;                 /* LVM_REDRAWITEMS */
     case 0x1016: if (!owner_data(v)) for (lv_item &it : v->items) it.placed = false; update_scroll(v); redraw(v); return TRUE;   /* LVM_ARRANGE */
     case 0x1018: return (LRESULT)v->edit;                                                      /* LVM_GETEDITCONTROL */
     case 0x1017: case 0x1076: return (LRESULT)edit_label(v, (int)wp);                           /* LVM_EDITLABELA/W: -1 cancels */
@@ -1837,6 +1845,7 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         bool od = owner_data(v);
         if (vw == LV_SMALLICON) {
             int cw = list_col_width(v), rh = row_height(v), per = cells_per_row(v, cw);
+            n = count(v);   /* LVN_GETDISPINFO may have shrunk the list */
             for (int i = 0; i < n; i++) {
                 int xl, yt;
                 if (!od && v->items[(size_t)i].placed) { xl = v->items[(size_t)i].pos.x - v->xoff; yt = v->items[(size_t)i].pos.y - v->yoff; }
@@ -1865,7 +1874,7 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (!lp || !tt_mem_writable((void *)lp, sizeof(POINT)) || view(v) == LV_REPORT || view(v) == LV_LIST) return FALSE;
         *(POINT *)lp = { -v->xoff, -v->yoff };
         return TRUE;
-    case 0x102A: if (!valid(v, (int)wp)) return FALSE; redraw(v); return TRUE;                 /* LVM_UPDATE */
+    case 0x102A: if (!valid(v, (int)wp)) return FALSE; if (owner_data(v)) v->cached_list_cx = -1; redraw(v); return TRUE;                 /* LVM_UPDATE */
     case 0x102B: {                                                                             /* LVM_SETITEMSTATE (-1: all) */
         const LVITEMW_ *li = (const LVITEMW_ *)lp;
         if (!li) return FALSE;
@@ -1939,7 +1948,7 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (!owner_data(v)) { v->items.reserve(std::min<size_t>(wp, 0x10000)); return TRUE; }   /* a hint: never std::terminate on a huge count */
         int n = (int)wp, prev = v->od_count;
         if (n < 0 || n > 100000000) return FALSE;   /* od_state holds a UINT per item; shortcut: 400 MB may still abort on i386, store states sparsely to upgrade */
-        v->od_count = n; v->od_state.resize((size_t)n, (v->ex & LVS_EX_CHECKBOXES) ? 0x1000u : 0u);
+        v->od_count = n; v->cached_list_cx = -1; v->od_state.resize((size_t)n, (v->ex & LVS_EX_CHECKBOXES) ? 0x1000u : 0u);
         if (v->focus >= n) v->focus = -1;
         if (v->mark >= n) v->mark = -1;
         if (n > prev) hd_winevent(h, 0x8000 /* EVENT_OBJECT_CREATE */, n);

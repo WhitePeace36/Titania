@@ -397,7 +397,10 @@ std::u16string range_text(re *e, int from, int to, bool use_crlf, bool final_mar
 int twips_to_px(re *e, long t)
 {
     long long v = (long long)t * e->dpi;
-    if (e->zoom_num > 0 && e->zoom_den > 0) v = v * e->zoom_num / e->zoom_den;
+    if (e->zoom_num > 0 && e->zoom_den > 0) {
+        long long m;  // num can reach 2^31; the ratio is capped at 64, so dividing first cannot overflow
+        v = __builtin_mul_overflow(v, (long long)e->zoom_num, &m) ? v / e->zoom_den * e->zoom_num : m / e->zoom_den;
+    }
     return (int)(v >= 0 ? (v + 720) / 1440 : (v - 720) / 1440);
 }
 void free_fonts(re *e)
@@ -2530,7 +2533,7 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
         if (num == 0 && den == 0) { e->zoom_num = e->zoom_den = 0; }
         else {
             if (num <= 0 || den <= 0) return FALSE;
-            if (num * 64 < den || num > den * 64) return FALSE;
+            if ((int64_t)num * 64 < den || num > (int64_t)den * 64) return FALSE;
             e->zoom_num = num; e->zoom_den = den;
         }
         free_fonts(e); relayout(e); invalidate(h);
@@ -3489,7 +3492,7 @@ HRESULT RE_THISCALL ts_TxSendMessage(re_ITextServices *iface, UINT msg, WPARAM w
     case EM_SETZOOM_: {
         int num = (int)wp, den = (int)lp;
         if (num == 0 && den == 0) { e->zoom_num = e->zoom_den = 0; res = TRUE; }
-        else if (num > 0 && den > 0 && num * 64 >= den && num <= den * 64) { e->zoom_num = num; e->zoom_den = den; res = TRUE; }
+        else if (num > 0 && den > 0 && (int64_t)num * 64 >= den && num <= (int64_t)den * 64) { e->zoom_num = num; e->zoom_den = den; res = TRUE; }
         else res = FALSE;
         if (res) { free_fonts(e); e->dirty = true; }
         break;
