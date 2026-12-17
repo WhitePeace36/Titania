@@ -1432,6 +1432,31 @@ static void test_iocp_parity_371(void)
     VirtualFree(guard, 0, MEM_RELEASE);
 }
 
+/* The packet ring grows by doubling with the port lock held (bug: an unchecked allocation; a failed one now fails
+ * the post with ERROR_NO_SYSTEM_RESOURCES / STATUS_INSUFFICIENT_RESOURCES instead of crashing the poster). Growth
+ * with the head wrapped around keeps every packet, in order. */
+static void test_ring_growth(void)
+{
+    HANDLE p = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
+    CHECK(p != NULL);
+    if (!p) return;
+    ULONG_PTR next_post = 0, next_get = 0;
+    int bad = 0, failed = 0;
+    for (int round = 0; round < 2000; round++) {   /* 50 in, 30 out: the head moves while the ring doubles */
+        for (int i = 0; i < 50; i++, next_post++) if (!PostQueuedCompletionStatus(p, (DWORD)next_post, next_post, (OVERLAPPED *)(next_post * 8))) failed++;
+        for (int i = 0; i < 30; i++, next_get++) {
+            DWORD b; ULONG_PTR k; OVERLAPPED *o;
+            if (!GetQueuedCompletionStatus(p, &b, &k, &o, 0) || k != next_get || b != (DWORD)next_get || o != (OVERLAPPED *)(next_get * 8)) bad++;
+        }
+    }
+    OVERLAPPED_ENTRY e[256]; ULONG n;
+    while (next_get < next_post && GetQueuedCompletionStatusEx(p, e, 256, &n, 0, FALSE))
+        for (ULONG i = 0; i < n; i++, next_get++) if (e[i].lpCompletionKey != next_get) bad++;
+    CHECK(!failed && !bad && next_get == next_post);
+    DWORD b; ULONG_PTR k; OVERLAPPED *o;
+    CHECK(!GetQueuedCompletionStatus(p, &b, &k, &o, 0) && GetLastError() == WAIT_TIMEOUT);
+    CloseHandle(p);
+}
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "tpio")) { test_threadpool_io(); test_threadpool_io_lows(); if (!fails) printf("IOCP TPIO OK\n"); return fails != 0; }
@@ -1613,6 +1638,7 @@ int main(int argc, char **argv)
     test_async_files();
     test_tmpfs_files();
     test_iocp_parity_371();
+    test_ring_growth();
     if (!fails) printf("IOCP OK\n");
     return fails;
 }

@@ -200,16 +200,25 @@ TT_AI void port_unlock(port *p)
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
     if (__builtin_expect(--tt_nosuspend == 0 && tt_suspend_pending, 0)) ms_nosuspend_slow();
 }
-/* lock held */
-WINAPI __attribute__((noinline, cold)) void ring_grow(port *p)
+/* lock held; false: no memory for a bigger ring (Windows: the post fails with STATUS_INSUFFICIENT_RESOURCES) */
+WINAPI __attribute__((noinline, cold)) bool ring_grow(port *p)
 {
     uint32_t nc = p->cap ? p->cap * 2 : 64;
-    packet *n = (packet *)malloc(nc * sizeof *n);
+    size_t len;
+    if (nc <= p->cap || __builtin_mul_overflow((size_t)nc, sizeof(packet), &len)) return false;
+    packet *n = (packet *)malloc(len);
+    if (!n) return false;
     for (uint32_t i = 0; i < p->count; i++) n[i] = p->ring[(p->head + i) & (p->cap - 1)];
     free(p->ring);
     p->ring = n; p->cap = nc; p->head = 0;
+    return true;
 }
-TT_AI void ring_push(port *p, const packet &pk) { if (__builtin_expect(p->count == p->cap, 0)) ring_grow(p); p->ring[(p->head + p->count++) & (p->cap - 1)] = pk; }
+TT_AI bool ring_push(port *p, const packet &pk)
+{
+    if (__builtin_expect(p->count == p->cap, 0) && !ring_grow(p)) return false;
+    p->ring[(p->head + p->count++) & (p->cap - 1)] = pk;
+    return true;
+}
 TT_AI size_t ring_take(port *p, packet *out, size_t max)
 {
     size_t n = 0;
@@ -334,21 +343,22 @@ WINAPI TT_NOSP int port_remove(port *p, packet *out, size_t max, size_t *got, DW
 }
 /* an APC ended an alertable wait: run the queued APCs without touching user_alerted */
 WINAPI __attribute__((noinline, cold)) void run_apcs_now(void) { tt_run_apcs(); }
-WINAPI TT_NOSP bool iocp_post_wcp_ms(tt_object *o, ULONG_PTR key, void *ov, DWORD status, ULONG_PTR bytes, uint64_t wcp_tag)
+/* 1: queued in the ring, 0: handed to a waiting thread (or the sink, or no port), -1: no memory to queue it */
+WINAPI TT_NOSP int iocp_post_wcp_ms(tt_object *o, ULONG_PTR key, void *ov, DWORD status, ULONG_PTR bytes, uint64_t wcp_tag)
 {
     port *p = port_of(o);
-    if (__builtin_expect(!p, 0)) return false;
-    if (__builtin_expect(p->sink != NULL, 0)) { ms_call_sink(p, key, ov, status, bytes); return false; }
+    if (__builtin_expect(!p, 0)) return 0;
+    if (__builtin_expect(p->sink != NULL, 0)) { ms_call_sink(p, key, ov, status, bytes); return 0; }
     packet pk = { key, ov, status, bytes, wcp_tag };
     port_lock(p);
     waiter *w = p->waiters;
     if (!w) {
-        ring_push(p, pk);
+        if (__builtin_expect(!ring_push(p, pk), 0)) { port_unlock(p); return -1; }
         publish_count(p);
         bool first = p->count == 1;
         port_unlock(p);
         if (first) ms_obj_wake_port(o);   /* threads waiting on the port object */
-        return true;
+        return 1;
     }
     p->waiters = w->next;
     tt_thread *t = w->t;   /* w lives on the waiter's stack: gone once it sees the state */
@@ -358,13 +368,13 @@ WINAPI TT_NOSP bool iocp_post_wcp_ms(tt_object *o, ULONG_PTR key, void *ov, DWOR
     port_unlock(p);
     wake_thread(t);
     iocp_thread_unref(t);
-    return false;
+    return 0;
 }
 }
 
 bool tt_iocp_post_wcp(tt_object *o, ULONG_PTR key, void *ov, DWORD status, ULONG_PTR bytes, uint64_t wcp_tag)
 {
-    return iocp_post_wcp_ms(o, key, ov, status, bytes, wcp_tag);
+    return iocp_post_wcp_ms(o, key, ov, status, bytes, wcp_tag) > 0;
 }
 void tt_iocp_post(tt_object *o, ULONG_PTR key, void *ov, DWORD status, ULONG_PTR bytes)
 {
@@ -633,8 +643,9 @@ static WINAPI TT_NOSP BOOL tt_PostQueuedCompletionStatus(HANDLE h, DWORD bytes, 
         iocp_oref_drop(o);
         return FALSE;
     }
-    iocp_post_wcp_ms(o, key, ov, 0, bytes, 0);
+    int r = iocp_post_wcp_ms(o, key, ov, 0, bytes, 0);
     iocp_oref_drop(o);
+    if (__builtin_expect(r < 0, 0)) { tt_set_last_error(ERROR_NO_SYSTEM_RESOURCES); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_SetFileCompletionNotificationModes(HANDLE h, UCHAR flags)
@@ -1666,9 +1677,9 @@ static WINAPI TT_NOSP LONG tt_NtSetIoCompletion(HANDLE h, ULONG_PTR key, void *c
 {
     tt_object *o = NULL;
     if (LONG err = iocp_ref_ms(h, 0x2 /* IO_COMPLETION_MODIFY_STATE */, &o)) return err;
-    iocp_post_wcp_ms(o, key, ctx, (DWORD)status, info, 0);
+    int r = iocp_post_wcp_ms(o, key, ctx, (DWORD)status, info, 0);
     iocp_oref_drop(o);
-    return 0;
+    return r < 0 ? (LONG)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */ : 0;
 }
 static WINAPI TT_NOSP LONG tt_NtRemoveIoCompletion(HANDLE h, ULONG_PTR *key, void **ctx, IOSB_ *io, LONGLONG *timeout)
 {
