@@ -647,6 +647,7 @@ void destroy_none(void *p) { (void)p; }
 HANDLE new_handle(int kind, void *data, void (*destroy)(void *))
 {
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+    if (!o) { destroy(data); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }   /* (as the release below would) */
     o->u.custom.kind = kind; o->u.custom.destroy = destroy; o->u.custom.data = data;
     HANDLE h = tt_handle_alloc(o);   /* handle table full: destroy(data) runs (destroy_svc drops g_open_refs) */
     if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); }
@@ -852,6 +853,7 @@ static HANDLE open_scm(DWORD access)
         return NULL;
     }
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+    if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     o->u.custom.kind = 'M'; o->u.custom.destroy = destroy_none; o->u.custom.data = nullptr;
     HANDLE h = tt_handle_alloc_access(o, granted);
     if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); }

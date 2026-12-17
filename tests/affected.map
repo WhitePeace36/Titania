@@ -3079,3 +3079,7 @@ src/oleaut32_num.cpp      ^(oleaut32|wave_1073_wine_conf_ole_rpc)\b
 src/oleaut32_var.cpp      ^(oleaut32|wave_1073_wine_conf_ole_rpc)\b
 src/ole32_ole.cpp         ^(comrt|com_conformance_586|wave_1073_wine_conf_ole_rpc)\b
 src/com_runtime.cpp       ^(comrt|com_conformance_586|comlocal|marshal|wave_1073_wine_conf_ole_rpc)\b
+# wave_1092: Deep Audit #45: file_obj, SCM/service handles, tt_thread_object_new out of memory (sync.cpp stays FULL)
+tests/wave_1092_audit45_file_sync.c ^wave_1092_audit45_file_sync\b
+src/file.cpp              ^wave_1092_audit45_file_sync\b
+src/services.cpp          ^wave_1092_audit45_file_sync\b
