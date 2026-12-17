@@ -3117,3 +3117,8 @@ src/ntdll.cpp             ^(ntdll|debugapi|wave_1076_audit41_objnew_oom)\b
 # wave_1079: Audit #42: TITANIA_XINPUT=0 also hides the pads from XInputGetKeystroke
 tests/wave_1079_audit42_wsi_input.c ^wave_1079_audit42_wsi_input\b
 src/xinput.cpp            ^wave_1079_audit42_wsi_input\b
+# wave_1081: Deep Audit #43: WIC palette/colour-context and D2D1 dash counts past the caller's array, WIC encoder frame calloc
+tests/wave_1081_audit43_dx_gfx_safety.c ^wave_1081_audit43_dx_gfx_safety\b
+src/wic.cpp               ^(wic|wic_conf_603|wave_1081_audit43_dx_gfx_safety)\b
+src/wic_codecs.cpp        ^(wic|wic_conf_603|wave_1081_audit43_dx_gfx_safety)\b
+src/d2d1_geom.cpp         ^(d2d1|d2d1_geom|d2d1_svg|wave_1081_audit43_dx_gfx_safety)\b
