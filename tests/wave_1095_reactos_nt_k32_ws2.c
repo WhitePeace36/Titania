@@ -92,10 +92,15 @@ static void find_files(const WCHAR *windir)
     CHECK(FindFirstFileW(L".", &fd) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND);
     SetLastError(0xdeadbeef);
     CHECK(FindFirstFileW(L"..", &fd) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND);
+    SetLastError(0xdeadbeef);
+    CHECK(FindFirstFileW(L"C:.", &fd) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND);
 
     CHECK(SetCurrentDirectoryW(windir));
     h = FindFirstFileW(L".", &fd);   /* not a root: the directory itself */
     CHECK(h != INVALID_HANDLE_VALUE);
+    if (h != INVALID_HANDLE_VALUE) FindClose(h);
+    h = FindFirstFileW(L"C:.", &fd);   /* drive-relative: the current directory of C: */
+    CHECK(h != INVALID_HANDLE_VALUE && !lstrcmpiW(fd.cFileName, wcsrchr(windir, '\\') + 1));
     if (h != INVALID_HANDLE_VALUE) FindClose(h);
 
     swprintf(p, MAX_PATH + 8, L"%ls\\nul", windir);
@@ -126,8 +131,8 @@ static void curdir(const WCHAR *windir)
     char a[MAX_PATH];
     GetCurrentDirectoryW(MAX_PATH, old);
     CHECK(SetCurrentDirectoryW(L"C:\\"));
-    CHECK(SetCurrentDirectoryW(L"c:\\"));   /* the same directory: the string stays */
-    CHECK(GetCurrentDirectoryW(MAX_PATH, b) == 3 && !wcscmp(b, L"C:\\"));
+    CHECK(SetCurrentDirectoryW(L"c:\\"));   /* the same directory: still as given (Win11 26100) */
+    CHECK(GetCurrentDirectoryW(MAX_PATH, b) == 3 && !wcscmp(b, L"c:\\"));
     CHECK(SetCurrentDirectoryW(windir));
     CHECK(SetCurrentDirectoryW(L"c:\\"));   /* another one: as given */
     CHECK(GetCurrentDirectoryW(MAX_PATH, b) == 3 && !wcscmp(b, L"c:\\"));
@@ -168,7 +173,7 @@ static void raising(void)
     g_code = 0;
     if (!setjmp(g_jmp)) { g_catch = 1; type(NULL); g_catch = 0; }
     CHECK(g_code == EXCEPTION_ACCESS_VIOLATION);
-    CHECK(type(L"C:\\x") == 3 /* RtlPathTypeDriveAbsolute */);
+    CHECK(type(L"C:\\x") == 2 /* RtlPathTypeDriveAbsolute */);
 }
 
 static void rtl_paths(void)
@@ -241,6 +246,10 @@ static void winsock(void)
     sa.sin_family = AF_INET;
     sa.sin_addr.s_addr = INADDR_BROADCAST;
     CHECK(bind(s, (struct sockaddr *)&sa, sizeof sa) == SOCKET_ERROR && WSAGetLastError() == WSAEADDRNOTAVAIL);
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    CHECK(bind(s, (struct sockaddr *)&sa, sizeof sa) == 0);
+    sa.sin_addr.s_addr = INADDR_BROADCAST;   /* already bound: WSAEINVAL comes first */
+    CHECK(bind(s, (struct sockaddr *)&sa, sizeof sa) == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL);
     closesocket(s);
     WSACleanup();
 

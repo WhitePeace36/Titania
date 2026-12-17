@@ -1514,7 +1514,7 @@ static void test_rtl_path(void)
         ULONG r = isdev(devs[i].p);
         if (r != MAKELONG(devs[i].len, devs[i].pos)) { printf("FAIL RtlIsDosDeviceName_U(%ls) = (%u,%u), want (%u,%u)\n", devs[i].p, HIWORD(r), LOWORD(r), devs[i].pos, devs[i].len); fails++; }
     }
-    CHECK(isdev(NULL) == 0 && ptype(NULL) == 0);
+    CHECK(isdev(NULL) == 0);   /* RtlDetermineDosPathNameType_U(NULL) raises an AV on Win11 (wave_1095) */
 
     WCHAR old[MAX_PATH], buf[MAX_PATH], *fp;
     GetCurrentDirectoryW(MAX_PATH, old);

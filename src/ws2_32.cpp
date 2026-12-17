@@ -337,7 +337,9 @@ static WINAPI int tt_WSAStartup(WORD ver, WS_WSADATA *d)
     if (!d) return WSAEFAULT;
     /* the legacy (1.x) functions work while any WSAStartup asked for 1.x: 1.1 then 2.2 keeps them (Win11) */
     auto rank = [](WORD v) { return (v & 0xFF) << 8 | v >> 8; };
-    if (__atomic_fetch_add(&wsa_started, 1, __ATOMIC_RELAXED) <= 0 || rank(agreed) < rank(wsa_version)) wsa_version = agreed;
+    WORD v = __atomic_load_n(&wsa_version, __ATOMIC_RELAXED);   /* 2.2 (the top) until a start agrees on less */
+    while (rank(agreed) < rank(v) && !__atomic_compare_exchange_n(&wsa_version, &v, agreed, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+    __atomic_fetch_add(&wsa_started, 1, __ATOMIC_RELAXED);
     set_wsa(0);
     return 0;
 }
@@ -348,7 +350,7 @@ static WINAPI int tt_WSACleanup(void)
     int n = __atomic_load_n(&wsa_started, __ATOMIC_RELAXED);
     do if (n <= 0) { set_wsa(WSANOTINITIALISED); return SOCKET_ERROR; }
     while (!__atomic_compare_exchange_n(&wsa_started, &n, n - 1, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
-    if (n == 1) close_all_sockets();
+    if (n == 1) { __atomic_store_n(&wsa_version, (WORD)0x0202, __ATOMIC_RELAXED); close_all_sockets(); }
     set_wsa(0);
     return 0;
 }
@@ -2149,7 +2151,7 @@ void tt_sock_destroy(tt_object *o)
 
 __thread FARPROC tt_ws2::blocking_hook;
 __thread bool tt_ws2::in_blocking, tt_ws2::cancel_blocking;
-bool tt_ws2::winsock2_caller() { return (BYTE)wsa_version >= 2; }
+bool tt_ws2::winsock2_caller() { return (BYTE)__atomic_load_n(&wsa_version, __ATOMIC_RELAXED) >= 2; }
 static pthread_mutex_t adopt_lock = PTHREAD_MUTEX_INITIALIZER;
 tt_sock *tt_ws2::sock_new(tt_object *o, int family, int type, int proto)
 {

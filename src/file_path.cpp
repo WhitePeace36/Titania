@@ -720,10 +720,8 @@ static WINAPI BOOL u8_SetCurrentDirectory(LPCSTR p)
     if (r && full[0] && full[1] == ':') {
         size_t l = strlen(full);
         while (l > 3 && full[l - 1] == '\\') full[--l] = 0;
-        char host[PATH_MAX], cur[PATH_MAX * 2];
-        /* the same directory in another case keeps the current string (Win11) */
-        bool same = u8_GetCurrentDirectory(sizeof cur, cur) - 1 < sizeof cur - 1 && !strcasecmp(cur, full);
-        if (!same && getcwd(host, sizeof host)) tt_cwd_set(full, host);
+        char host[PATH_MAX];
+        if (getcwd(host, sizeof host)) tt_cwd_set(full, host);   /* also the same directory in another case (Win11 26100) */
     }
     if (r) tt_cwd_publish();
     return r;
@@ -1788,7 +1786,7 @@ static tt_object *find_open(const char *wpat)
      * C:\Windows finds "Windows"; "." in C:\ is the root "C:\", whose empty name matches nothing: ERROR_FILE_NOT_FOUND);
      * a "\\" without a server is no name */
     const char *last = wpat;
-    for (const char *q = wpat; *q; q++) if (*q == '\\' || *q == '/') last = q + 1;
+    for (const char *q = wpat; *q; q++) if (*q == '\\' || *q == '/' || (*q == ':' && q == wpat + 1)) last = q + 1;
     char resolved[PATH_MAX];
     if ((isalpha((unsigned char)wpat[0]) && wpat[1] == ':' && !wpat[2]) || !strcmp(last, ".") || !strcmp(last, "..")) {
         full_path(wpat, resolved, sizeof resolved);

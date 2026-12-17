@@ -762,6 +762,8 @@ $(BUILD)/tests/wave_1002_ntlm_cab.exe: tests/wave_1002_ntlm_cab.c | $(BUILD)/tes
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS) -lcabinet -lsecur32
 $(BUILD)/tests/wave_1090_wine_conf_crypto_trust_sec.exe: tests/wave_1090_wine_conf_crypto_trust_sec.c | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS) -lsecur32 -lbcrypt
+$(BUILD)/tests/wave_1095_reactos_nt_k32_ws2.exe: tests/wave_1095_reactos_nt_k32_ws2.c | $(BUILD)/tests
+	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS) -lntdll
 $(BUILD)/tests/wave_999.exe: tests/wave_999.c | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS) -lole32 -luuid -luser32 -lgdi32
 $(BUILD)/tests/wave_1003_sweep55_56.exe: tests/wave_1003_sweep55_56.c | $(BUILD)/tests
