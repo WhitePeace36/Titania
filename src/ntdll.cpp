@@ -48,6 +48,8 @@ extern void *tt_ntdll_svc_thread_start(void);        /* loader.cpp */
 int tt_stat_birth(int dirfd, const char *path, int flags, struct stat *st, struct timespec *birth);   /* file.cpp */
 int64_t tt_unix_ft64(const struct timespec *ts);   /* file.cpp */
 time_t tt_time_sat(int64_t s);   /* file.cpp: i386 saturates, never wraps */
+ULONG tt_link_tag(const char *path);   /* file_path.cpp: a reparse link's tag (Windows-made: its own) */
+DWORD tt_link_reparse(const char *path, const struct stat *ls, int kind, struct stat *st, ULONG *tag);   /* file_path.cpp */
 extern "C" DWORD tt_file_attrs_from_stat(const struct stat *st, const char *path);   /* file.cpp */
 extern "C" DWORD tt_file_get_mode_flags(tt_object *o);   /* file.cpp */
 extern "C" bool tt_lazy_export_dir(const void *addr, size_t len);   /* loader.cpp */
@@ -1008,6 +1010,7 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationByName(OBJECT_ATTRIBUTES_ *oa, IOSB
         if (tt_share_path_delete_pending(sb.st_dev, sb.st_ino)) { free(up); return (NTSTATUS_)0xC0000056; }
         FBASIC bi; fill_basic(sb, birth, up, &bi);
         bi.Attributes |= rp;
+        ULONG tag = rp ? tt_link_tag(up) : 0;
         free(up);
 
         if (cls == 4) {
@@ -1029,7 +1032,7 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationByName(OBJECT_ATTRIBUTES_ *oa, IOSB
             lx.AllocationSize = dir ? 0 : (int64_t)sb.st_blocks * 512;
             lx.EndOfFile = dir ? 0 : (int64_t)sb.st_size;
             lx.FileAttributes = bi.Attributes;
-            lx.ReparseTag = rp ? TT_REPARSE_TAG_SYMLINK : 0;
+            lx.ReparseTag = tag;
             lx.NumberOfLinks = nt_links(sb);
             lx.EffectiveAccess = 0x001F01FFu; /* FILE_ALL_ACCESS */
             lx.LxFlags = 0x7u; /* HAS_UID | HAS_GID | HAS_MODE */
@@ -1099,9 +1102,9 @@ static WINAPI NTSTATUS_ tt_NtDeleteFile(OBJECT_ATTRIBUTES_ *oa)
         return ST_CANNOT_DELETE;
     }
     bool is_dir = S_ISDIR(sb.st_mode);
-    if (S_ISLNK(sb.st_mode)) {
-        struct stat tgt;
-        is_dir = !stat(up, &tgt) && S_ISDIR(tgt.st_mode);
+    if (S_ISLNK(sb.st_mode)) {   /* a link: the kind Windows sees (a Windows-made one: the kind it was made as) */
+        struct stat tgt; DWORD rp;
+        is_dir = !tt_stat_win(up, &tgt, &rp, nullptr) && S_ISDIR(tgt.st_mode);
     }
     extern DWORD tt_share_delete_path(const char *path, bool dir);
     DWORD err = tt_share_delete_path(up, is_dir);
@@ -1356,7 +1359,7 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
         fill_network_open(fi.st, bi, b);
         break;
     }
-    case 35: if (!need(8)) return io->Status; ((ULONG *)b)[0] = attrs_of(fi.st, fi.path) | fi.reparse; ((ULONG *)b)[1] = fi.reparse ? TT_REPARSE_TAG_SYMLINK : 0; break; /* FileAttributeTagInformation */
+    case 35: if (!need(8)) return io->Status; ((ULONG *)b)[0] = attrs_of(fi.st, fi.path) | fi.reparse; ((ULONG *)b)[1] = fi.reparse ? tt_link_tag(fi.path.c_str()) : 0; break; /* FileAttributeTagInformation */
     case 41: if (!need(4)) return io->Status; *(ULONG *)b = __atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE) & 3u; break; /* FileIoCompletionNotificationInformation */
     case 43: if (!need(4)) return io->Status; *(ULONG *)b = 2 /* IoPriorityNormal */; break;            /* FileIoPriorityHintInformation */
     case 46: {                                                                                          /* FileHardLinkInformation */
@@ -1412,7 +1415,7 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
         *(int64_t *)(b + 40) = (int64_t)((fi.st.st_size + 4095) & ~4095LL);
         *(int64_t *)(b + 48) = (int64_t)fi.st.st_size;
         *(ULONG *)(b + 56) = bi.Attributes | fi.reparse;
-        *(ULONG *)(b + 60) = fi.reparse ? TT_REPARSE_TAG_SYMLINK : 0;
+        *(ULONG *)(b + 60) = fi.reparse ? tt_link_tag(fi.path.c_str()) : 0;
         *(ULONG *)(b + 64) = fi.st.st_nlink ? nt_links(fi.st) : 1u;
         *(ULONG *)(b + 68) = handle_granted_access(h, o.get());
         break;
@@ -1935,8 +1938,8 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
         std::string full = std::string(dirp.get()) + "/" + name;
         struct stat st; struct timespec birth;
         if (tt_stat_birth(AT_FDCWD, full.c_str(), AT_SYMLINK_NOFOLLOW, &st, &birth)) { memset(&st, 0, sizeof st); birth = st.st_ctim; }
-        ULONG rp = 0;   /* a directory or dangling symlink: REPARSE_POINT, its tag in EaSize; other links: their target (file_path.cpp) */
-        if (S_ISLNK(st.st_mode)) { int k = tt_link_kind(full.c_str(), &st, &birth); rp = k == TT_LINK_DIR || k == TT_LINK_DANGLING ? 0x400 : 0; }
+        ULONG rp = 0, tag = 0;   /* a directory, dangling or Windows-made symlink: REPARSE_POINT, its tag in EaSize; other links: their target (file_path.cpp) */
+        if (S_ISLNK(st.st_mode)) { struct stat ls = st; rp = tt_link_reparse(full.c_str(), &ls, tt_link_kind(full.c_str(), &st, &birth), &st, &tag); }
         if (cls == 12) { *(ULONG *)(e + 4) = 0; *(ULONG *)(e + 8) = nbytes; memcpy(e + 12, wn.data(), nbytes); return; }
         FBASIC bi; fill_basic(st, birth, full, &bi);
         *(ULONG *)(e + 4) = 0;
@@ -1945,7 +1948,7 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
         *(int64_t *)(e + 48) = (int64_t)st.st_blocks * 512;
         *(ULONG *)(e + 56) = bi.Attributes | rp;
         *(ULONG *)(e + 60) = nbytes;
-        if (rp && cls != 1) *(ULONG *)(e + (cls == 60 ? 68 : 64)) = TT_REPARSE_TAG_SYMLINK;   /* EaSize (60: ReparsePointTag): the reparse tag */
+        if (rp && cls != 1) *(ULONG *)(e + (cls == 60 ? 68 : 64)) = tag;   /* EaSize (60: ReparsePointTag): the reparse tag */
         if (cls == 3 || cls == 37) {
             std::string sn = make_short_name(name);
             if (!sn.empty() && sn.size() <= 12) {

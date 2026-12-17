@@ -79,6 +79,14 @@ void unix_to_ft(const struct timespec *ts, FILETIME *ft);
 } // namespace tt_file
 /* stat with the file's creation time (statx btime, else the older of mtime and ctime); defined in file.cpp */
 int tt_stat_birth(int dirfd, const char *path, int flags, struct stat *st, struct timespec *birth);
+/* Windows-made links (CreateSymbolicLink, FSCTL_SET_REPARSE_POINT): their tag and kind, kept on the parent directory
+ * (file_path.cpp, also used by share.cpp, ntdll.cpp, kernel32_ext.cpp, shell_fileop.cpp, which declare them) */
+ULONG tt_link_mark_get(const char *path, const struct stat *ls, bool *dir);
+void tt_link_mark_set(const char *path, ULONG tag, bool dir);
+void tt_link_mark_drop(const char *path, const struct stat *ls);
+void tt_link_mark_copy(const char *from, const struct stat *ls, const char *to, bool move);
+ULONG tt_link_tag(const char *path);
+DWORD tt_link_reparse(const char *path, const struct stat *ls, int kind, struct stat *st, ULONG *tag);
 int64_t tt_unix_ft64(const struct timespec *ts);   /* a Unix time as a FILETIME, clamped to 0..INT64_MAX */
 time_t tt_time_sat(int64_t s);   /* seconds in time_t: i386 saturates to 1901..2038, never wraps */
 namespace tt_file {

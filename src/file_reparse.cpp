@@ -2,8 +2,9 @@
  * (FILE_FLAG_OPEN_REPARSE_POINT, file.cpp open_link) as a symbolic link's REPARSE_DATA_BUFFER; FSCTL_SET_REPARSE_POINT
  * turns an empty directory or file into a link (IO_REPARSE_TAG_SYMLINK or _MOUNT_POINT, a junction); FSCTL_DELETE_
  * REPARSE_POINT turns a link back into an empty directory or file. Every change replaces a name with another; nothing
- * is ever removed behind a link (Z: is the host's /). A link reads back as IO_REPARSE_TAG_SYMLINK, also one made as a
- * junction: a host symlink keeps no tag. Other tags (third-party data) are not supported. */
+ * is ever removed behind a link (Z: is the host's /). A link reads back with the tag it was made with (a mark on its
+ * directory, file_path.cpp tt_link_mark_get); a host link as IO_REPARSE_TAG_SYMLINK. Other tags (third-party data) are
+ * not supported. */
 #include "file_internal.h"
 #include <string>
 
@@ -76,6 +77,9 @@ NTSTATUS get_reparse(tt_object *o, ULONG inl, void *out, ULONG outl, ULONG *ret)
     ssize_t n = readlinkat(o->u.file.fd, "", t, sizeof t - 1);
     if (n <= 0) return n == 0 ? ST_NOT_REPARSE : errno_status(errno);
     t[n] = 0;
+    tt::Malloc<char> fp(tt_file_path_dup(o));
+    struct stat ls;
+    bool junction = t[0] == '/' && fp && !fstat(o->u.file.fd, &ls) && tt_link_mark_get(fp, &ls, nullptr) == TAG_MOUNT_POINT;
     std::u16string print, sub;
     ULONG flags = 0;
     if (t[0] == '/') {   /* absolute: the Windows path it names ("Z:\..." outside the drives) */
@@ -88,16 +92,25 @@ NTSTATUS get_reparse(tt_object *o, ULONG inl, void *out, ULONG outl, ULONG *ret)
         print = sub = u16(t);
         flags = 1;   /* SYMLINK_FLAG_RELATIVE */
     }
-    ULONG names = (ULONG)(print.size() + sub.size()) * 2, data = 12 + names, total = 8 + data;
+    /* a junction as mklink /J makes it: SubstituteName then PrintName, each NUL-terminated, no Flags; a symlink as
+     * CreateSymbolicLink does: PrintName then SubstituteName */
+    ULONG ps = (ULONG)print.size() * 2, ss = (ULONG)sub.size() * 2;
+    ULONG names = ps + ss + (junction ? 4 : 0), fixed = junction ? 8 : 12, data = fixed + names, total = 8 + data;
     if (data > 0xFFFF) return ST_DATA_INVALID;
     std::string buf(total, '\0');
     uint8_t *b = (uint8_t *)&buf[0];
-    wr32(b, TAG_SYMLINK); wr16(b + 4, (uint16_t)data); wr16(b + 6, 0);
-    wr16(b + 8, (uint16_t)(print.size() * 2)); wr16(b + 10, (uint16_t)(sub.size() * 2));   /* SubstituteName after PrintName */
-    wr16(b + 12, 0); wr16(b + 14, (uint16_t)(print.size() * 2));
-    wr32(b + 16, flags);
-    memcpy(b + 20, print.data(), print.size() * 2);
-    memcpy(b + 20 + print.size() * 2, sub.data(), sub.size() * 2);
+    wr32(b, junction ? TAG_MOUNT_POINT : TAG_SYMLINK); wr16(b + 4, (uint16_t)data); wr16(b + 6, 0);
+    if (junction) {
+        wr16(b + 8, 0); wr16(b + 10, (uint16_t)ss); wr16(b + 12, (uint16_t)(ss + 2)); wr16(b + 14, (uint16_t)ps);
+        memcpy(b + 16, sub.data(), ss);
+        memcpy(b + 16 + ss + 2, print.data(), ps);
+    } else {
+        wr16(b + 8, (uint16_t)ps); wr16(b + 10, (uint16_t)ss);   /* SubstituteName after PrintName */
+        wr16(b + 12, 0); wr16(b + 14, (uint16_t)ps);
+        wr32(b + 16, flags);
+        memcpy(b + 20, print.data(), ps);
+        memcpy(b + 20 + ps, sub.data(), ss);
+    }
     ULONG c = total < outl ? total : outl;
     memcpy(out, b, c);
     *ret = c;
@@ -174,6 +187,7 @@ NTSTATUS set_reparse(tt_object *o, const void *in, ULONG inl)
         unlink(tmp.c_str());
         return errno_status(e);
     }
+    tt_link_mark_set(path.c_str(), tag, dir);
     return rebind(o, path, open(path.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC), true, dir);
 }
 
@@ -190,6 +204,10 @@ NTSTATUS delete_reparse(tt_object *o, const void *in, ULONG inl)
     if (o->u.file.access && !(o->u.file.access & (2 | 0x100))) return ST_ACCESS_DENIED_;
     std::string path;
     if (!tt_handle_name(o, &path)) return ST_NAME_NOT_FOUND;
+    struct stat ls;
+    if (fstat(o->u.file.fd, &ls)) return errno_status(errno);
+    ULONG made = tt_link_mark_get(path.c_str(), &ls, nullptr);
+    if (made && made != tag) return ST_TAG_MISMATCH;   /* a junction is no symlink, nor the other way round */
     bool dir = (tt_file_link_stat(o, nullptr) & 0x10) != 0;
     if (dir) {   /* the link goes, an empty directory takes its name (rename cannot put a directory over a link; Linux has no
                   * inode-checked unlink, so a name swapped in after tt_handle_name's check would go: a short window) */
@@ -198,6 +216,7 @@ NTSTATUS delete_reparse(tt_object *o, const void *in, ULONG inl)
         if (n <= 0) return n == 0 ? ST_NOT_REPARSE : errno_status(errno);
         t[n] = 0;
         if (unlink(path.c_str())) return errno_status(errno);
+        tt_link_mark_drop(path.c_str(), &ls);
         if (mkdir(path.c_str(), 0755)) { int e = errno; if (symlink(t, path.c_str())) {} return errno_status(e); }   /* the link back */
         return rebind(o, path, open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC), false, true);
     }
@@ -205,6 +224,7 @@ NTSTATUS delete_reparse(tt_object *o, const void *in, ULONG inl)
     int fd = open(tmp.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
     if (fd < 0) return errno_status(errno);
     if (rename(tmp.c_str(), path.c_str())) { int e = errno; close(fd); unlink(tmp.c_str()); return errno_status(e); }
+    tt_link_mark_drop(path.c_str(), &ls);
     return rebind(o, path, fd, false, false);
 }
 } // namespace

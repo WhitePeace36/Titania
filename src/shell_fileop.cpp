@@ -18,6 +18,7 @@
 #include <time.h>
 #include <string>
 #include <vector>
+void tt_link_mark_copy(const char *from, const struct stat *ls, const char *to, bool move);   /* file_path.cpp */
 
 template <class F> static F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
 extern bool tt_drive_root_path(const char *u);   /* file_path.cpp */
@@ -805,6 +806,7 @@ static DWORD copy_link(op_state &o, const ws &src, ws target, bool replace)
         }
     }
     if (symlink(link_text(o, us, ut, buf).c_str(), ut.c_str())) return fail(o, target, tt_errno_to_win(errno));
+    tt_link_mark_copy(us.c_str(), nullptr, ut.c_str(), false);   /* a Windows-made link's copy is one too */
     return 0;
 }
 static DWORD copy_dir(op_state &o, const ws &src, DWORD a, ws target, bool top)

@@ -319,11 +319,13 @@ static WINAPI BOOL tt_CreateHardLinkA(const char *link, const char *target, void
 {
     WCHAR *l = tt_acp2w(link, -1), *t = tt_acp2w(target, -1); BOOL r = tt_CreateHardLinkW(l, t, sa); free(l); free(t); return r;
 }
+void tt_link_mark_set(const char *path, ULONG tag, bool dir);   /* file_path.cpp */
 /* relative targets stay relative (with '/' separators); absolute ones are translated */
 static WINAPI BOOLEAN tt_CreateSymbolicLinkW(const WCHAR *link, const WCHAR *target, DWORD flags)
 {
-    /* SYMBOLIC_LINK_FLAG_DIRECTORY: POSIX symlinks are untyped (a link reads back as what its target is);
-     * SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE: links need no privilege here. Any other bit: ERROR_INVALID_PARAMETER. */
+    /* SYMBOLIC_LINK_FLAG_DIRECTORY: the link is a directory symlink, also while its target is missing or a file (a mark
+     * on its directory: POSIX symlinks are untyped); SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE: links need no
+     * privilege here. Any other bit: ERROR_INVALID_PARAMETER. */
     if (!link || !target || (flags & ~3u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* bug: a NULL target crashed */
     if (!target[0] || !link[0]) { tt_set_last_error(!link[0] ? ERROR_PATH_NOT_FOUND : ERROR_INVALID_PARAMETER); return FALSE; }
     bool rooted = (target[0] == '\\' || target[0] == '/') && target[1] != '\\' && target[1] != '/';
@@ -349,6 +351,7 @@ static WINAPI BOOLEAN tt_CreateSymbolicLinkW(const WCHAR *link, const WCHAR *tar
     else { t = tu; for (char *p = t; *p; p++) if (*p == '\\') *p = '/'; }
     if (!t) { free(l); tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
     int r = symlink(t, l), e = errno;
+    if (!r) tt_link_mark_set(l, TT_REPARSE_TAG_SYMLINK, flags & 1);
     free(l); free(t);
     if (r) { tt_set_last_error(e == EEXIST ? ERROR_ALREADY_EXISTS : tt_errno_to_win(e)); return FALSE; }
     return TRUE;

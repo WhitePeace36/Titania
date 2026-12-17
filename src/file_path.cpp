@@ -195,7 +195,7 @@ static void ads_unlink_children(const char *base_unix)
 #define PATH_API_A(name, body) static WINAPI BOOL u8_##name(LPCSTR p) { char *u = tt_win_to_unix(p); BOOL r = body; free(u); return r; }
 #define PATH_API_W(name) static WINAPI BOOL tt_##name##W(LPCWSTR p) { char *a = tt_w2u(p, -1); BOOL r = u8_##name(a); free(a); return r; }
 
-static int stat_win(const char *u, struct stat *st, DWORD *rp, struct timespec *birth = nullptr, bool *is_link = nullptr);
+static int stat_win(const char *u, struct stat *st, DWORD *rp, struct timespec *birth = nullptr);
 /* share.cpp's view of attributes and directories */
 DWORD tt_file_attributes(const struct stat *st, const char *path) { return attrs_from_stat(st, path); }
 bool tt_dir_is_empty(const char *path)
@@ -361,10 +361,9 @@ static WINAPI DWORD u8_GetFileAttributes(LPCSTR p)
     }
     char *u = nullptr;
     if (DWORD err = tt_ads_resolve_unix(p, &u, nullptr, nullptr)) { tt_set_last_error(err); return INVALID_FILE_ATTRIBUTES; }
-    struct stat st; DWORD rp; bool is_file_link = false;
-    if (stat_win(u, &st, &rp, nullptr, &is_file_link) != 0) { tt_set_last_error(tt_path_error(u, errno)); free(u); return INVALID_FILE_ATTRIBUTES; }
+    struct stat st; DWORD rp;
+    if (stat_win(u, &st, &rp) != 0) { tt_set_last_error(tt_path_error(u, errno)); free(u); return INVALID_FILE_ATTRIBUTES; }
     if (tt_share_path_delete_pending(st.st_dev, st.st_ino)) { free(u); tt_set_last_error(ERROR_ACCESS_DENIED); return INVALID_FILE_ATTRIBUTES; }   /* STATUS_DELETE_PENDING */
-    if (is_file_link && !rp && !S_ISDIR(st.st_mode)) rp = 0x400 /* FILE_ATTRIBUTE_REPARSE_POINT */;
     DWORD a = attrs_from_stat(&st, u) | rp;
     free(u);
     return a;
@@ -1345,24 +1344,130 @@ int tt_link_kind(const char *path, struct stat *st, struct timespec *birth)
     const char *b = strrchr(path, '/');
     return case_alias_target(path, b ? b + 1 : path) || tt_prefix_link(path) ? TT_LINK_PLAIN : TT_LINK_DIR;
 }
-/* the attributes a link of that kind adds: REPARSE_POINT for directory and dangling links */
-static inline DWORD link_reparse(int kind) { return kind == TT_LINK_DIR || kind == TT_LINK_DANGLING ? 0x400 : 0; }
-/* stat as Windows sees the last component (GetFileAttributes, NtQueryAttributesFile): a directory or dangling symlink
- * keeps 0x400 in *rp. One lstat for anything but a link. */
-static int stat_win(const char *u, struct stat *st, DWORD *rp, struct timespec *birth, bool *is_link)
+/* Windows-made links (CreateSymbolicLink, FSCTL_SET_REPARSE_POINT, mklink /J) keep the tag and kind (file or directory)
+ * Windows gives them: a file symlink is REPARSE_POINT of size 0, a junction IO_REPARSE_TAG_MOUNT_POINT, a dangling
+ * directory link a directory. Linux refuses user.* xattrs on a symlink (EPERM), so the mark is on the parent directory:
+ * user.titania.reparse.<link inode> = { tag, flags (1: directory), the link's mtime }. A rename keeps a link's inode and
+ * mtime (tt_link_mark_copy moves the mark to another directory); a mark whose inode went to another link has another
+ * mtime and is ignored. Unmarked links (host installs, dosdevices, a file system without user xattrs) stay as
+ * tt_link_kind says. */
+namespace {
+struct link_mark { uint32_t tag, flags; int64_t mtime_ns; };
+static_assert(sizeof(link_mark) == 16, "the on-disk mark is the same for i386 and x64");
+constexpr char MARK_PREFIX[] = "user.titania.reparse.";
+constexpr ULONG TAG_MOUNT_POINT = 0xA0000003u;
+/* the parent directory of path; name: the mark's xattr name for the link ls */
+std::string mark_key(const char *path, const struct stat *ls, char *name, size_t n)
+{
+    snprintf(name, n, "%s%llx", MARK_PREFIX, (unsigned long long)ls->st_ino);
+    const char *sl = strrchr(path, '/');
+    return sl ? std::string(path, sl == path ? 1 : (size_t)(sl - path)) : std::string(".");
+}
+int64_t mtime_ns(const struct stat *ls) { return (int64_t)ls->st_mtim.tv_sec * 1000000000 + ls->st_mtim.tv_nsec; }
+/* a full xattr space (ENOSPC, E2BIG): drop the marks of links no longer in dir */
+void mark_gc(const char *dir)
+{
+    ssize_t n = listxattr(dir, nullptr, 0);
+    if (n <= 0 || n > (1 << 20)) return;
+    std::vector<char> names((size_t)n);
+    n = listxattr(dir, names.data(), names.size());
+    if (n <= 0) return;
+    std::vector<ino_t> links;
+    if (DIR *d = opendir(dir)) {
+        while (struct dirent *e = readdir(d)) if (e->d_type == DT_LNK || e->d_type == DT_UNKNOWN) links.push_back(e->d_ino);
+        closedir(d);
+    } else return;
+    for (const char *k = names.data(); k < names.data() + n; k += strlen(k) + 1) {
+        if (strncmp(k, MARK_PREFIX, sizeof MARK_PREFIX - 1)) continue;
+        ino_t ino = (ino_t)strtoull(k + sizeof MARK_PREFIX - 1, nullptr, 16);
+        if (std::find(links.begin(), links.end(), ino) == links.end()) removexattr(dir, k);
+    }
+}
+} // namespace
+/* the tag of a Windows-made link (ls: its lstat, NULL to lstat path), 0 for any other; *dir (optional): its kind */
+ULONG tt_link_mark_get(const char *path, const struct stat *ls, bool *dir)
+{
+    struct stat own;
+    if (!ls) { if (lstat(path, &own)) return 0; ls = &own; }
+    if (!S_ISLNK(ls->st_mode)) return 0;
+    char name[64]; link_mark m;
+    std::string parent = mark_key(path, ls, name, sizeof name);
+    if (getxattr(parent.c_str(), name, &m, sizeof m) != (ssize_t)sizeof m || m.mtime_ns != mtime_ns(ls)) return 0;
+    if (m.tag != TT_REPARSE_TAG_SYMLINK && m.tag != TAG_MOUNT_POINT) return 0;
+    if (dir) *dir = m.tag == TAG_MOUNT_POINT || (m.flags & 1);
+    return m.tag;
+}
+/* marks the link at path as Windows made it; a failure leaves it a host link (logged) */
+void tt_link_mark_set(const char *path, ULONG tag, bool dir)
+{
+    struct stat ls;
+    if (lstat(path, &ls) || !S_ISLNK(ls.st_mode)) return;
+    char name[64];
+    std::string parent = mark_key(path, &ls, name, sizeof name);
+    link_mark m = { tag, dir ? 1u : 0u, mtime_ns(&ls) };
+    int r = setxattr(parent.c_str(), name, &m, sizeof m, 0);
+    if (r && (errno == ENOSPC || errno == E2BIG)) { mark_gc(parent.c_str()); r = setxattr(parent.c_str(), name, &m, sizeof m, 0); }
+    if (r) TT_TRACE("reparse mark on %s: %s (stays a host link)\n", path, strerror(errno));
+}
+/* the link at path (ls: its lstat, NULL to lstat path) goes: its mark too */
+void tt_link_mark_drop(const char *path, const struct stat *ls)
+{
+    struct stat own;
+    if (!ls) { if (lstat(path, &own)) return; ls = &own; }
+    if (!S_ISLNK(ls->st_mode)) return;
+    char name[64];
+    std::string parent = mark_key(path, ls, name, sizeof name);
+    removexattr(parent.c_str(), name);
+}
+/* the link from (ls: its lstat before a rename) is now also (copy) or only (move: renamed) the link to: its mark follows */
+void tt_link_mark_copy(const char *from, const struct stat *ls, const char *to, bool move)
+{
+    bool dir = false;
+    ULONG tag = tt_link_mark_get(from, ls, &dir);
+    if (!tag) return;
+    if (move) {
+        char a[64], b[64]; struct stat pa, pb;
+        std::string fp = mark_key(from, ls, a, sizeof a), tp = mark_key(to, ls, b, sizeof b);
+        if (!stat(fp.c_str(), &pa) && !stat(tp.c_str(), &pb) && pa.st_dev == pb.st_dev && pa.st_ino == pb.st_ino) return;   /* one directory: the mark stays */
+    }
+    tt_link_mark_set(to, tag, dir);
+    if (move) tt_link_mark_drop(from, ls);
+}
+/* the reparse tag of a link Windows sees as a reparse point (a link opened as itself, a directory or dangling one) */
+ULONG tt_link_tag(const char *path)
+{
+    ULONG t = path ? tt_link_mark_get(path, nullptr, nullptr) : 0;
+    return t ? t : TT_REPARSE_TAG_SYMLINK;
+}
+/* a link (ls: its lstat; kind and *st from tt_link_kind) as Windows lists it: REPARSE_POINT for a directory, dangling or
+ * Windows-made link, else 0 (a host file link is its file). A Windows-made link is the kind it was made as: *st a
+ * directory, or a file of size 0. *tag (optional): the reparse tag, 0 for none. */
+DWORD tt_link_reparse(const char *path, const struct stat *ls, int kind, struct stat *st, ULONG *tag)
+{
+    bool dir = false;
+    ULONG t = kind == TT_LINK_NONE || kind == TT_LINK_PLAIN ? 0 : tt_link_mark_get(path, ls, &dir);   /* prefix folders stay plain */
+    if (t) {
+        st->st_mode = (dir ? S_IFDIR : S_IFREG) | (st->st_mode & 07777);
+        if (!dir) st->st_size = st->st_blocks = 0;
+    } else if (kind == TT_LINK_DIR || kind == TT_LINK_DANGLING) t = TT_REPARSE_TAG_SYMLINK;
+    if (tag) *tag = t;
+    return t ? 0x400 : 0;
+}
+/* stat as Windows sees the last component (GetFileAttributes, NtQueryAttributesFile): a directory, dangling or
+ * Windows-made symlink keeps 0x400 in *rp. One lstat for anything but a link. */
+static int stat_win(const char *u, struct stat *st, DWORD *rp, struct timespec *birth)
 {
     *rp = 0;
-    if (is_link) *is_link = false;
     if (tt_stat_birth(AT_FDCWD, u, AT_SYMLINK_NOFOLLOW, st, birth)) return -1;
     if (!S_ISLNK(st->st_mode)) return 0;
-    if (is_link) *is_link = true;
+    struct stat ls = *st;
     int k = tt_link_kind(u, st, birth);
     if (k == TT_LINK_NONE) { errno = ENOENT; return -1; }   /* removed meanwhile */
-    *rp = link_reparse(k);
+    *rp = tt_link_reparse(u, &ls, k, st, nullptr);
     return 0;
 }
-int tt_stat_win(const char *u, struct stat *st, DWORD *rp, struct timespec *birth) { return stat_win(u, st, rp, birth, nullptr); }
-static __thread DWORD find_reparse;   /* the entry find_next returned: 0x400 for a directory symlink */
+int tt_stat_win(const char *u, struct stat *st, DWORD *rp, struct timespec *birth) { return stat_win(u, st, rp, birth); }
+static __thread ULONG find_tag;   /* the entry find_next returned: its reparse tag, 0 for none */
 static __thread struct timespec find_birth;   /* the creation time of find_next's entry */
 static __thread bool find_is_pipe;            /* true when find_next returned a \\.\pipe\ entry */
 struct find_pipe_item { std::string name; uint32_t cur_inst; };
@@ -1488,10 +1593,13 @@ static void find_entry(tt_object *o, const char *d_name, unsigned char d_type, c
 {
     snprintf(name, n, "%s", d_name);
     char full[PATH_MAX]; snprintf(full, sizeof full, "%s/%s", o->u.find.dirpath, d_name);
-    find_reparse = 0;
+    find_tag = 0;
     if (d_type == DT_LNK || d_type == DT_UNKNOWN) {
         if (tt_stat_birth(AT_FDCWD, full, AT_SYMLINK_NOFOLLOW, st, &find_birth)) { memset(st, 0, sizeof *st); find_birth = st->st_ctim; }
-        else if (S_ISLNK(st->st_mode)) find_reparse = link_reparse(tt_link_kind(full, st, &find_birth));   /* a dangling one: the link */
+        else if (S_ISLNK(st->st_mode)) {   /* a dangling one: the link */
+            struct stat ls = *st;
+            tt_link_reparse(full, &ls, tt_link_kind(full, st, &find_birth), st, &find_tag);
+        }
     } else if (tt_stat_birth(AT_FDCWD, full, 0, st, &find_birth) != 0) { memset(st, 0, sizeof *st); find_birth = st->st_ctim; }
     snprintf(find_full_path, sizeof find_full_path, "%s", full);
 }
@@ -1509,7 +1617,7 @@ static bool find_next(tt_object *o, char *name, size_t n, struct stat *st)
                 memset(st, 0, sizeof *st);
                 st->st_size = (off_t)item.cur_inst;
                 find_full_path[0] = 0;
-                find_reparse = 0;
+                find_tag = 0;
                 find_is_pipe = true;
                 return true;
             }
@@ -1548,7 +1656,7 @@ static void fill_find_meta(WIN32_FIND_DATAA *fd, const char *name, const struct 
         return;
     }
     fd->dwFileAttributes = attrs_from_stat(st, name, find_full_path);
-    if (find_full_path[0] && find_reparse) { fd->dwFileAttributes |= find_reparse; fd->dwReserved0 = 0xA000000C; /* IO_REPARSE_TAG_SYMLINK */ }
+    if (find_full_path[0] && find_tag) { fd->dwFileAttributes |= 0x400 /* REPARSE_POINT */; fd->dwReserved0 = find_tag; }
     unix_to_ft(find_full_path[0] ? &find_birth : &st->st_ctim, &fd->ftCreationTime); unix_to_ft(&st->st_atim, &fd->ftLastAccessTime); unix_to_ft(&st->st_mtim, &fd->ftLastWriteTime);
     uint64_t sz = S_ISDIR(st->st_mode) ? 0 : (uint64_t)st->st_size;
     fd->nFileSizeHigh = (DWORD)(sz >> 32); fd->nFileSizeLow = (DWORD)sz;

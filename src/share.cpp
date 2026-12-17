@@ -34,6 +34,10 @@
 #include <unistd.h>
 #include <string>
 #include <vector>
+/* the marks of Windows-made links (file_path.cpp) */
+ULONG tt_link_mark_get(const char *path, const struct stat *ls, bool *dir);
+void tt_link_mark_drop(const char *path, const struct stat *ls);
+void tt_link_mark_copy(const char *from, const struct stat *ls, const char *to, bool move);
 
 namespace {
 enum { B_GUARD = 0, B_ACC = 1, B_DENY = 4, B_OPEN = 7, B_IMAGE = 8, NB = 9 };
@@ -215,6 +219,7 @@ int remove_name(const char *path, dev_t dev, ino_t ino)
     if (st.st_dev != dev || st.st_ino != ino) return ENOENT;
     int r = S_ISDIR(st.st_mode) ? rmdir(path) : unlink(path);
     if (r) return errno;
+    tt_link_mark_drop(path, &st);
     tt_shortcuts_changed_unix(path);
     return 0;
 }
@@ -253,7 +258,10 @@ static int remove_link(tt_object *o)
     if (!link_name(o, &n)) return ENOENT;
     if (tt_drive_root_path(n.c_str())) return EACCES;   /* a drive's dosdevices link stays, as for a delete by path */
     if (o->u.file.link == TT_FILE_VIA_PLAIN && !tt_dir_is_empty(n.c_str())) return ENOTEMPTY;   /* a plain folder to Windows */
+    struct stat ls;
+    if (lstat(n.c_str(), &ls)) return errno;
     if (unlink(n.c_str())) return errno;
+    tt_link_mark_drop(n.c_str(), &ls);
     tt_shortcuts_changed_unix(n.c_str());
     return 0;
 }
@@ -495,7 +503,9 @@ DWORD tt_share_delete_path(const char *path, bool dir)
     bool is_dir = S_ISDIR(st.st_mode);
     if (S_ISLNK(st.st_mode)) {   /* a directory symlink: RemoveDirectory removes the link (never the target's contents), DeleteFile refuses it, as Windows */
         struct stat t;
-        is_dir = !stat(path, &t) && S_ISDIR(t.st_mode);
+        int k = tt_link_kind(path, &t, nullptr);
+        is_dir = k != TT_LINK_NONE && S_ISDIR(t.st_mode);
+        if (k != TT_LINK_PLAIN) tt_link_mark_get(path, &st, &is_dir);   /* a Windows-made link: the kind it was made as */
     }
     if (dir != is_dir) return dir ? ERROR_DIRECTORY_ : ERROR_ACCESS_DENIED;
     if (!S_ISLNK(st.st_mode) && readonly_file(st, path)) return ERROR_ACCESS_DENIED;   /* a link has no read-only attribute of its own (its target's is the target's) */
@@ -597,7 +607,11 @@ NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG f
             }
         } else if (rename(src, dst)) st = errno == EXDEV ? (NTSTATUS)0xC00000D4 /* NOT_SAME_DEVICE */ : errno == ENOTEMPTY || errno == EEXIST ? ST_ACCESS_DENIED
                                  : errno == EACCES || errno == EPERM ? ST_ACCESS_DENIED : (NTSTATUS)0xC000003A;
-        else { tt_shortcuts_changed_unix(src); tt_shortcuts_changed_unix(dst); }
+        else {
+            if (target && !one_file) tt_link_mark_drop(dst, &ds);   /* a replaced link's mark goes with it */
+            if (S_ISLNK(ss.st_mode)) tt_link_mark_copy(src, &ss, dst, true);   /* a Windows-made link stays one in another directory */
+            tt_shortcuts_changed_unix(src); tt_shortcuts_changed_unix(dst);
+        }
     }
     if (ed) release_no_evict(ed);
     if (es) release_no_evict(es);

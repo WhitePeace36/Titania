@@ -1301,6 +1301,29 @@ int b_ren(const ws &rest, const IO &io)
     return rc;
 }
 
+/* a junction as Windows' mklink makes one: a new directory that FSCTL_SET_REPARSE_POINT turns into an
+ * IO_REPARSE_TAG_MOUNT_POINT (bug: it was a directory symlink, so the tag Go's os tests check was IO_REPARSE_TAG_SYMLINK) */
+DWORD make_junction(const ws &link, const ws &target)   /* 0, or the error */
+{
+    if (!CreateDirectoryW_()(W(link), nullptr)) return GetLastError_()();
+    ws sub = u"\\??\\" + target;
+    size_t sl = sub.size() * 2, pl = target.size() * 2, data = 8 + sl + 2 + pl + 2;
+    HANDLE h = data <= 0xFFFF ? CreateFileW_()(W(link), 0x40000000 /* GENERIC_WRITE */, 0, nullptr, 3 /* OPEN_EXISTING */,
+                                               0x02200000 /* FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS */, nullptr)
+                                : INVALID_HANDLE_VALUE;
+    DWORD e = h == INVALID_HANDLE_VALUE ? (data > 0xFFFF ? 4392u /* ERROR_INVALID_REPARSE_DATA */ : GetLastError_()()) : 0;
+    if (!e) {
+        std::vector<uint8_t> b(8 + data, 0);   /* REPARSE_DATA_BUFFER: SubstituteName, then PrintName, each NUL-terminated */
+        uint32_t tag = 0xA0000003u; uint16_t v[6] = { (uint16_t)data, 0, 0, (uint16_t)sl, (uint16_t)(sl + 2), (uint16_t)pl };
+        memcpy(&b[0], &tag, 4); memcpy(&b[4], v, sizeof v);
+        memcpy(&b[16], sub.data(), sl); memcpy(&b[16 + sl + 2], target.data(), pl);
+        DWORD got;
+        if (!DeviceIoControl_()(h, 0x900A4 /* FSCTL_SET_REPARSE_POINT */, b.data(), (DWORD)b.size(), nullptr, 0, &got, nullptr)) e = GetLastError_()();
+        CloseHandle_()(h);
+    }
+    if (e) RemoveDirectoryW_()(W(link));
+    return e;
+}
 /* mklink [/D | /H | /J] link target: a symbolic link (/D: to a directory), a hard link, or a junction, whose target
  * is always a full path (bug: "not supported", Go's os tests make their junctions this way) */
 int b_mklink(const ws &rest, const IO &io)
@@ -1318,10 +1341,12 @@ int b_mklink(const ws &rest, const IO &io)
     if (ops.size() != 2) return syntax_error(io);
     const ws &link = ops[0];
     ws target = kind == 'J' ? full_path(ops[1]) : ops[1];
+    DWORD je = 0;
     bool ok = kind == 'H' ? CreateHardLinkW_()(W(link), W(target), nullptr) != 0
-                          : CreateSymbolicLinkW_()(W(link), W(target), (kind == 'D' || kind == 'J' ? 1u : 0u) | 2u /* ALLOW_UNPRIVILEGED_CREATE */) != 0;
+            : kind == 'J' ? !(je = make_junction(link, target))
+                          : CreateSymbolicLinkW_()(W(link), W(target), (kind == 'D' ? 1u : 0u) | 2u /* ALLOW_UNPRIVILEGED_CREATE */) != 0;
     if (!ok) {
-        DWORD e = GetLastError_()();
+        DWORD e = je ? je : GetLastError_()();
         fail(io, e == 183 || e == 80 ? u"Cannot create a file when that file already exists.\n" : e == 3 ? u"The system cannot find the path specified.\n"
                  : e == 2 ? u"The system cannot find the file specified.\n" : u"Access is denied.\n");
         return 1;

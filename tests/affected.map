@@ -2699,3 +2699,15 @@ src/dwrite.h              ^(dwrite|dwrite2|dwrite3|wave_1033_dwrite_textlayout12
 # wave_1034: Direct2D DXGI and transformed image sources (src/d2d1_ink.cpp; drawn through the effect and bitmap paths)
 tests/wave_1034_d2d1_imgsrc.c ^wave_1034_d2d1_imgsrc\b
 src/d2d1*                 ^wave_1034_d2d1_imgsrc\b
+# wave_1032: Windows-made symlinks and junctions keep their reparse tag and kind (parent-directory xattr marks)
+tests/wave_1032_reparse_symlink_junction.c ^wave_1032_reparse_symlink_junction\b
+src/file_path.cpp         ^(files|kernelext|wave_851|wave_1011_go_upstream|wave_1032_reparse_symlink_junction)\b
+src/file_reparse.cpp      ^(files|core_ntdll_614|wave_848|wave_1011_go_upstream|wave_1032_reparse_symlink_junction)\b
+src/file.cpp              ^(files|wave_1032_reparse_symlink_junction)\b
+src/file_internal.h       ^(files|wave_1032_reparse_symlink_junction)\b
+src/share.cpp             ^(files|cmdexe|wave_1032_reparse_symlink_junction)\b
+src/ntdll.cpp             ^(files|wave_1032_reparse_symlink_junction)\b
+src/kernel32_ext.cpp      ^(files|kernelext|wave_851|wave_1032_reparse_symlink_junction)\b
+src/cmd_exe.cpp           ^(cmdexe|wave_1011_go_upstream|wave_1032_reparse_symlink_junction)\b
+src/cli_internal.h        ^(cmdexe|regexe|wave_1032_reparse_symlink_junction)\b
+src/shell_fileop.cpp      ^(shfileop|wave_1032_reparse_symlink_junction)\b

@@ -2455,7 +2455,8 @@ static int test_temp_file_name(void)
 
 /* a directory symlink is a reparse point, as on Windows (DIRECTORY | REPARSE_POINT, tag IO_REPARSE_TAG_SYMLINK), so
  * recursive deletes do not enter it (bug: it looked like a plain directory; rd /s emptied the target);
- * RemoveDirectory removes the link only, DeleteFile refuses it. A file symlink stays its target's file. */
+ * RemoveDirectory removes the link only, DeleteFile refuses it. A file symlink CreateSymbolicLink made is a reparse point of
+ * size 0 (ARCHIVE | REPARSE_POINT), as on Windows; a host's file link stays its target's file (file_path.cpp). */
 static int test_dir_symlink(void)
 {
     int fails = 0;
@@ -2469,7 +2470,7 @@ static int test_dir_symlink(void)
     LCHECK(a != INVALID_FILE_ATTRIBUTES && (a & 0x410) == 0x410);
     WIN32_FILE_ATTRIBUTE_DATA ad;
     LCHECK(GetFileAttributesExA("sl_tree\\lnk", GetFileExInfoStandard, &ad) && (ad.dwFileAttributes & 0x410) == 0x410);
-    LCHECK(GetFileAttributesExA("sl_tree\\f.lnk", GetFileExInfoStandard, &ad) && !(ad.dwFileAttributes & 0x410) && ad.nFileSizeLow == 4);
+    LCHECK(GetFileAttributesExA("sl_tree\\f.lnk", GetFileExInfoStandard, &ad) && ad.dwFileAttributes == 0x420 && ad.nFileSizeLow == 0);
     LCHECK((GetFileAttributesA("sl_tree\\lnk\\keep.txt") & 0x410) == 0);   /* through the link: the file */
     WIN32_FIND_DATAA fd; int seen = 0;
     HANDLE f = FindFirstFileA("sl_tree\\*", &fd);
@@ -2477,7 +2478,7 @@ static int test_dir_symlink(void)
     if (f != INVALID_HANDLE_VALUE) {
         do {
             if (!strcmp(fd.cFileName, "lnk")) { seen++; LCHECK((fd.dwFileAttributes & 0x410) == 0x410 && fd.dwReserved0 == 0xA000000C); }
-            if (!strcmp(fd.cFileName, "f.lnk")) { seen++; LCHECK(!(fd.dwFileAttributes & 0x410) && fd.nFileSizeLow == 4); }
+            if (!strcmp(fd.cFileName, "f.lnk")) { seen++; LCHECK(fd.dwFileAttributes == 0x420 && fd.dwReserved0 == 0xA000000C && fd.nFileSizeLow == 0); }
         } while (FindNextFileA(f, &fd));
         FindClose(f);
     }
@@ -2493,7 +2494,7 @@ static int test_dir_symlink(void)
             for (BYTE *p = (BYTE *)buf;;) {
                 ULONG next = *(ULONG *)p, len = *(ULONG *)(p + 60);
                 if (len == 6 && !memcmp(p + 104, L"lnk", 6)) { seen++; LCHECK((*(ULONG *)(p + 56) & 0x410) == 0x410 && *(ULONG *)(p + 64) == 0xA000000C); }
-                if (len == 10 && !memcmp(p + 104, L"f.lnk", 10)) { seen++; LCHECK(!(*(ULONG *)(p + 56) & 0x400) && *(LONGLONG *)(p + 40) == 4); }
+                if (len == 10 && !memcmp(p + 104, L"f.lnk", 10)) { seen++; LCHECK(*(ULONG *)(p + 56) == 0x420 && *(ULONG *)(p + 64) == 0xA000000C && *(LONGLONG *)(p + 40) == 0); }
                 if (!next) break;
                 p += next;
             }
@@ -2636,8 +2637,16 @@ static int test_reparse_points(void)
         RPCHECK(rp_get(h, rp, sizeof rp, &got) && !memcmp(rp + 20 + *(USHORT *)(rp + 12), L"..\\nowhere", 20));
         CloseHandle(h);
     }
-    /* a file link is its file, also with FILE_FLAG_OPEN_REPARSE_POINT (file_path.cpp tt_link_kind) */
-    h = CreateFileA("rp_tree\\flnk", GENERIC_READ, 7, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    /* a file link CreateSymbolicLink made opens as itself with FILE_FLAG_OPEN_REPARSE_POINT, as on Windows; followed, it
+     * is its file */
+    h = CreateFileA("rp_tree\\flnk", FILE_READ_ATTRIBUTES, 7, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    RPCHECK(h != INVALID_HANDLE_VALUE);
+    if (h != INVALID_HANDLE_VALUE) {
+        RPCHECK(GetFileInformationByHandleEx(h, FileAttributeTagInfo, &ti, sizeof ti) && ti.FileAttributes == 0x420 && ti.ReparseTag == 0xA000000C);
+        RPCHECK(rp_get(h, rp, sizeof rp, &got) && *(ULONG *)(rp + 16) == 1 && !memcmp(rp + 20 + *(USHORT *)(rp + 12), L"..\\rp_out\\keep.txt", 36));
+        CloseHandle(h);
+    }
+    h = CreateFileA("rp_tree\\flnk", GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL);
     RPCHECK(h != INVALID_HANDLE_VALUE);
     if (h != INVALID_HANDLE_VALUE) {
         char b4[8] = { 0 }; DWORD r;
@@ -2721,7 +2730,7 @@ static int test_reparse_points(void)
         RPCHECK(SetFileInformationByHandle(h, FileRenameInfo, &rn, sizeof rn));
         CloseHandle(h);
     }
-    RPCHECK(GetFileAttributesA("rp_tree\\flnk2") == INVALID_FILE_ATTRIBUTES && GetFileAttributesExA("rp_tree\\flnk3", GetFileExInfoStandard, &ad) && ad.nFileSizeLow == 4 && KEPT());
+    RPCHECK(GetFileAttributesA("rp_tree\\flnk2") == INVALID_FILE_ATTRIBUTES && GetFileAttributesExA("rp_tree\\flnk3", GetFileExInfoStandard, &ad) && ad.dwFileAttributes == 0x420 && KEPT());
     RPCHECK(MoveFileA("rp_tree\\abs", "rp_tree\\abs2") && GetFileAttributesA("rp_tree\\abs2") == 0x410 && KEPT());
 
     /* FSCTL_SET_REPARSE_POINT: a junction on an empty directory, a relative symlink on an empty file */
@@ -2751,7 +2760,7 @@ static int test_reparse_points(void)
     RPCHECK(DeviceIoControl(h, 0x900A4, rp, len, NULL, 0, &got, NULL));
     RPCHECK(GetFileInformationByHandleEx(h, FileAttributeTagInfo, &ti, sizeof ti) && ti.ReparseTag == 0xA000000C);   /* the handle is the link now */
     CloseHandle(h);
-    RPCHECK(GetFileAttributesExA("rp_tree\\sf", GetFileExInfoStandard, &ad) && ad.nFileSizeLow == 4 && !(ad.dwFileAttributes & 0x400));
+    RPCHECK(GetFileAttributesExA("rp_tree\\sf", GetFileExInfoStandard, &ad) && !ad.nFileSizeLow && ad.dwFileAttributes == 0x420);   /* a symlink, as made */
     h = CreateFileA("rp_tree\\junc", GENERIC_WRITE, 7, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
     len = rp_mount(rp, L"rp_out", 0xA0000003, 0);   /* a junction's target is an NT path */
     SetLastError(0xdeadbeef);
