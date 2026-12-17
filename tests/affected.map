@@ -2835,3 +2835,8 @@ src/urlmon.cpp            ^(urlmon|wave_1040_sweep81_82)\b
 src/gdi_text.cpp          ^(gdi|gdifont|wave_1040_sweep81_82)\b
 src/gdi.cpp               ^(gdi|wave_1040_sweep81_82)\b
 src/metafile.cpp          ^(gdi|gdi_font_emf_558|wave_1040_sweep81_82)\b
+# wave_1056: Deep Audit #34 (VM placeholder write watch, MEM_PHYSICAL flags, heap user values)
+tests/wave_1056_audit34_vm_heap.c ^wave_1056_audit34_vm_heap\b
+src/kernel32_vm.cpp       ^(vm|kernelext|wave_1056_audit34_vm_heap)\b
+src/kernel32_heap.cpp     ^(heapexec|p3_ntdll_452|wave_1056_audit34_vm_heap)\b
+src/writewatch.cpp        ^(kernelext|wave_1056_audit34_vm_heap)\b

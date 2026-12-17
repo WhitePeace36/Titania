@@ -2206,6 +2206,9 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
     /* MEM_WRITE_WATCH (src/writewatch.cpp) only with a new reservation; under WoW64 a MEM_COMMIT without an address
      * is one too (Win11 26100: x86 VirtualAlloc(NULL, MEM_COMMIT | MEM_WRITE_WATCH) succeeds, x64 fails) */
     if ((type & 0x200000) && !(type & MEM_RESERVE) && (TT_64 || addr)) { *err = (ERROR_INVALID_PARAMETER); return NULL; }
+    /* MEM_PHYSICAL: "with MEM_RESERVE and no other values" (documented), so no MEM_WRITE_WATCH (bug: accepted; the AWE
+     * remaps replace the mappings, the watch went with them and GetWriteWatch failed) */
+    if ((type & 0x400000) && (type & 0x200000)) { *err = ERROR_INVALID_PARAMETER; return NULL; }
     /* MEM_LARGE_PAGES (0x20000000): with MEM_PHYSICAL allows MEM_RESERVE[|MEM_COMMIT] and 64 KiB alignment;
      * without MEM_PHYSICAL requires MEM_RESERVE|MEM_COMMIT, 2 MiB alignment, and SeLockMemoryPrivilege. */
     if (type & MEM_LARGE_PAGES) {
@@ -2232,15 +2235,16 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
             mem_lock_leave(); *err = 487 /* ERROR_INVALID_ADDRESS */; return NULL;
         }
         extern bool tt_write_watch_add(void *base, size_t size);
-        extern void tt_write_watch_remove(void *base);
-        if ((type & 0x200000) && !tt_write_watch_add(a, size)) {
-            mem_lock_leave(); *err = 50 /* ERROR_NOT_SUPPORTED */; return NULL;
+        auto placeholder_again = [&] { mmap(a, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0); };
+        if ((type & MEM_COMMIT) && mmap(a, size, win_to_prot(prot), MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
+            placeholder_again();   /* MAP_FIXED may have dropped the placeholder's reservation */
+            mem_lock_leave(); *err = ERROR_NOT_ENOUGH_MEMORY; return NULL;
         }
-        if (type & MEM_COMMIT) {
-            if (mmap(a, size, win_to_prot(prot), MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
-                if (type & 0x200000) tt_write_watch_remove(a);
-                mem_lock_leave(); *err = ERROR_NOT_ENOUGH_MEMORY; return NULL;
-            }
+        /* after the commit's mmap: a new mapping drops the userfaultfd registration of the old one (bug: registered
+         * first, the committed pages were never watched and GetWriteWatch reported no writes) */
+        if ((type & 0x200000) && !tt_write_watch_add(a, size)) {
+            if (type & MEM_COMMIT) placeholder_again();
+            mem_lock_leave(); *err = 50 /* ERROR_NOT_SUPPORTED */; return NULL;
         }
         n->r.flags = 8;   /* replaced placeholder: MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER may revert it */
         n->r.alloc_prot = prot;
