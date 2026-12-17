@@ -1277,7 +1277,7 @@ static void test_cabinet_lzms_interop(pfn_CreateCompressor pCreateC, pfn_Compres
         u = 0;
         BOOL ok = pDecompress(hd, bomb, sizeof(bomb), got, sizeof(got), &u);
         DWORD gle = GetLastError();
-        CHECK(!ok && gle == ERROR_BAD_COMPRESSION_BUFFER);   /* 256 MiB is within the limit: the junk block is the error */
+        CHECK(!ok && gle == ERROR_INSUFFICIENT_BUFFER && u == huge); /* buffer mode sizes from the header before decoding */
     }
 out:
     if (hc) CHECK(pCloseC(hc));
