@@ -1,0 +1,166 @@
+# CPython's own Win32 OS-layer regression tests on real Windows 11 (windows-latest, 10.0.26100), one process per test
+# class (chunks of at most 40 methods), 4 at a time (Blueprint #17). The runtime is python.org's official embeddable
+# build (python.exe, python3XX.dll, the stdlib zip, vcruntime140*.dll, MSVC PE binaries, no installer) plus the same
+# release's test.msi (Lib/test and the _testcapi/_ctypes_test extension modules), both pinned by SHA256 below and
+# trimmed by tools/win_probe/replay_cpython.py payload to what the selected tests import or read (its MODULES:
+# test_ntpath, test_os, test_winreg, test_mmap, test_subprocess, test_socket, test_ctypes, test_select(ors),
+# test_threading, test_multiprocessing_spawn's process tests, the OS-facing test_asyncio modules).
+# publish: everything under cpython/ in win-probe-results: cpython_win26100_<arch>.tsv, the exact payload in
+# bin/<arch>/ (with SHA256SUMS and VERSION.txt) and the tail of each packaging log; every other file stays as it is.
+# Titania replays the same payload: tools/win_probe/replay_cpython.py replay RESULTS (see its docstring).
+# Update CPY_VERSION and all four hashes together, on purpose (results and payload change together); the embeddable
+# zips' hashes are on the release page (python.org/downloads/release/python-3XXYY/), test.msi's are ours.
+name: win-probe-cpython
+on:
+  push:
+    branches:
+      - 'win-probe/cpython-os'
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  CPY_VERSION: '3.13.17'
+  EMBED_SHA256_X64: '9e35319bffedab8b36ad44d8f377cb4f1733bcec257a0b6d04d94f01486ddb38'
+  EMBED_SHA256_X86: '4afd37bc88ed1391209a4c58deb902cd0741a476692412b23d340aff6e9285e7'
+  TESTMSI_SHA256_X64: 'f7518cbeb6fd5d4e094f992e29cfc6ea4048f9845fa45fecc2c5290fec6be5ca'
+  TESTMSI_SHA256_X86: '72d101e119900cfc7c7e6f306b40fb9cd56d568fe3704374d03cda6d05659248'
+
+jobs:
+  run:
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, x86]
+    name: CPython ${{ matrix.arch }}
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tools/win_probe
+      - name: replay_cpython.py selftest
+        run: python -I tools/win_probe/replay_cpython.py selftest
+
+      - name: fetch, verify and package CPython
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $a = '${{ matrix.arch }}'
+          $pa = if ($a -eq 'x64') { 'amd64' } else { 'win32' }
+          $base = "https://www.python.org/ftp/python/$env:CPY_VERSION"
+          $dl = Join-Path $env:RUNNER_TEMP 'cpdl'
+          New-Item -ItemType Directory -Force -Path $dl | Out-Null
+          $files = @(
+            @{ Url = "$base/python-$env:CPY_VERSION-embed-$pa.zip"; Out = "$dl\embed.zip"
+               Sha = [Environment]::GetEnvironmentVariable("EMBED_SHA256_$($a.ToUpper())") },
+            @{ Url = "$base/$pa/test.msi"; Out = "$dl\test.msi"
+               Sha = [Environment]::GetEnvironmentVariable("TESTMSI_SHA256_$($a.ToUpper())") })
+          foreach ($f in $files) {
+            curl.exe -fsSL --retry 3 -o $f.Out $f.Url
+            if ($LASTEXITCODE) { throw "download $($f.Url) failed" }
+            $h = (Get-FileHash -Algorithm SHA256 $f.Out).Hash.ToLower()
+            if (-not $f.Sha -or $h -ne $f.Sha) { throw "$($f.Url): SHA256 $h, pinned '$($f.Sha)'" }
+          }
+          Expand-Archive -Path "$dl\embed.zip" -DestinationPath "$dl\embed"
+          # an administrative install only unpacks (TARGETDIR\Lib\test, TARGETDIR\DLLs): nothing is installed
+          $p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList @('/a', "`"$dl\test.msi`"", '/qn',
+            "TARGETDIR=`"$dl\msi`"", '/l*v', "`"$dl\msi.log`"")
+          if ($p.ExitCode) { Get-Content "$dl\msi.log" -Tail 40; throw "msiexec /a test.msi: exit $($p.ExitCode)" }
+          $d = "out\cpython\bin\$a"
+          $log = "out\cpython\package_cpython_$a.log"
+          python -I tools/win_probe/replay_cpython.py payload "$dl\embed" "$dl\msi" $d 2>&1 | Tee-Object -FilePath $log
+          if ($LASTEXITCODE) { throw "replay_cpython.py payload failed" }
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * `
+            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dumpbin = (Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -Last 1).FullName
+          # self-contained: every import is an api set, a System32 DLL or shipped here; the VC runtime is the shipped one
+          $all = ''
+          foreach ($pe in Get-ChildItem $d -File | Where-Object { $_.Extension -in '.exe', '.dll', '.pyd' }) {
+            $deps = & $dumpbin /nologo /dependents $pe.FullName | Out-String
+            if ($LASTEXITCODE) { throw "dumpbin $($pe.Name) failed:`n$deps" }
+            $dlls = [regex]::Matches($deps, '(?im)^\s+(\S+\.dll)\s*$') | ForEach-Object { $_.Groups[1].Value }
+            $bad = $dlls | Where-Object { $_ -notmatch '^(api|ext)-ms-' -and -not (Test-Path (Join-Path $d $_)) -and
+              ($_ -match '^(vcruntime|msvcp)' -or -not (Test-Path (Join-Path $env:SystemRoot "System32\$_"))) }
+            if ($bad) { throw "$($pe.Name) imports what neither Windows nor the payload ships: $($bad -join ', ')`n$deps" }
+            $all += "=== $($pe.Name): $($dlls -join ' ')`n"
+          }
+          if ($all -notmatch '(?m)^=== python\.exe: .*python3\d+\.dll') { throw "python.exe does not import python3XX.dll:`n$all" }
+          Add-Content -Path $log -Value "`n=== dumpbin /dependents ===`n$all"
+          $mb = (Get-ChildItem $d -Recurse -File | Measure-Object Length -Sum).Sum / 1MB
+          Add-Content -Path $log -Value ("bin/${a}: {0:N1} MB" -f $mb)
+          ("CPython ${env:CPY_VERSION}: python-${env:CPY_VERSION}-embed-$pa.zip ($($files[0].Sha)) + $pa/test.msi " +
+            "($($files[1].Sha)) from $base, trimmed by replay_cpython.py payload`n$all") |
+            Out-File -Encoding utf8 "$d\VERSION.txt"
+
+      - name: replay_cpython.py windows
+        run: python -I tools/win_probe/replay_cpython.py windows out/cpython/bin/${{ matrix.arch }} --out out/cpython/cpython_win26100_${{ matrix.arch }}.tsv --logs out/logs/${{ matrix.arch }} --jobs 4 --timeout 120
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cpython-${{ matrix.arch }}
+          path: out/
+          retention-days: 14
+          if-no-files-found: ignore
+
+  publish:
+    needs: run
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # the group win-probe.yml's publish uses: both rewrite win-probe-results, one after the other
+    concurrency:
+      group: win-probe-publish
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: cpython-*
+          path: res
+          merge-multiple: true
+      - name: CPython results and payload into win-probe-results
+        shell: bash
+        run: |
+          set -euo pipefail
+          rc=0; git ls-remote --exit-code origin refs/heads/win-probe-results >/dev/null || rc=$?
+          [ "$rc" = 0 ] || [ "$rc" = 2 ] || { echo "::error::git ls-remote failed ($rc)"; exit 1; }
+          tree="$RUNNER_TEMP/tree" base=
+          mkdir -p "$tree"
+          if [ "$rc" = 0 ]; then
+              git fetch -q --depth=1 origin win-probe-results
+              base=$(git rev-parse FETCH_HEAD)
+              git archive "$base" | tar -x -C "$tree"
+          fi
+          dst="$tree/cpython"
+          mkdir -p "$dst/bin"
+          n=0
+          logs=0
+          for arch in x64 x86; do
+              if [ -f "res/cpython/package_cpython_$arch.log" ]; then
+                  tail -n 120 "res/cpython/package_cpython_$arch.log" > "$dst/package_cpython_$arch.log"
+                  logs=$((logs + 1))
+              fi
+              tsv="res/cpython/cpython_win26100_$arch.tsv"
+              # only an arch whose run wrote its TSV replaces its files; otherwise the last results stay
+              [ -f "$tsv" ] && [ -f "res/cpython/bin/$arch/VERSION.txt" ] || continue
+              rm -rf "${dst:?}/bin/$arch"
+              cp -r "res/cpython/bin/$arch" "$dst/bin/"
+              # the run's bytecode (compileall): each side compiles its own copy
+              find "$dst/bin/$arch" -name __pycache__ -type d -prune -exec rm -rf {} +
+              (cd "$dst/bin/$arch" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0r sha256sum > SHA256SUMS)
+              cp "$tsv" "$dst/"
+              echo "CPython $arch: $(grep -vc '^#' "$tsv") rows, $(du -sh "$dst/bin/$arch" | cut -f1)"
+              n=$((n + 1))
+          done
+          [ "$n" -gt 0 ] || [ "$logs" -gt 0 ] || { echo "::warning title=publish::no CPython results"; exit 0; }
+          # the merged tree in an index of its own (the checkout's stays as it is)
+          export GIT_INDEX_FILE="$RUNNER_TEMP/win-probe-cpython.index"
+          (cd "$tree" && git --git-dir="$GITHUB_WORKSPACE/.git" --work-tree=. add -A .)
+          new=$(git write-tree)
+          if [ -n "$base" ] && [ "$new" = "$(git rev-parse "$base^{tree}")" ]; then echo "no change"; exit 0; fi
+          commit=$(git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit-tree "$new" -m "win-probe CPython results for $GITHUB_SHA (run $GITHUB_RUN_ID)")
+          # the lease: never replace a tip someone pushed after our fetch (or create over one that appeared)
+          git push --force-with-lease="refs/heads/win-probe-results:$base" origin "$commit:refs/heads/win-probe-results"
