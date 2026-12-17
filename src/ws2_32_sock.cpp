@@ -1579,7 +1579,8 @@ WINAPI int tt_ws2::tt_WSAPoll(WSAPOLLFD *fds, ULONG n, int timeout)
         short re = 0, h = p[i].revents;
         bool pre_invalid = (p[i].fd < 0);
         if (pre_invalid) {
-            re |= WP_NVAL;
+            /* a mixed set keeps INVALID_SOCKET as a quiet slot (only the all-invalid case is Win11-verified, above) */
+            if (fds[i].fd != INVALID_SOCKET || (fds[i].events & ~(WP_RDNORM | WP_RDBAND | WP_WRNORM))) re |= WP_NVAL;
         } else if (gone[i]) {
             re |= WP_NVAL;   /* closed during the poll too (Wine sock.c test_poll) */
         } else {

@@ -1987,7 +1987,8 @@ static bool eval_expr(const object &o, const expr *root)
     return res;
 }
 static bool matches(const object &o, const std::unique_ptr<expr> &where) { return eval_expr(o, where.get()); }
-/* WHERE on a property the class does not have: WBEM_E_INVALID_QUERY (Win11 26100); classes without instances are not checked */
+/* Key of an object path the class does not have (Win11 26100: WBEM_E_INVALID_OBJECT_PATH). Only for object paths:
+   Titania's instances lack part of the Windows schema, so a WHERE in a query must not be rejected by this. */
 static const char *unknown_where_prop(const expr *root, const std::vector<object> &all)
 {
     if (!root || all.empty()) return nullptr;
@@ -3645,7 +3646,7 @@ class Services final : public tt::Com<Services, IWbemServices> {
         }
         return S_OK;
     }
-    HRESULT run_objects(const query &q, std::vector<object> &out)
+    HRESULT run_objects(const query &q, std::vector<object> &out, bool check_keys = false)
     {
         if (q.is_assoc) return run_assoc(q, out);
         std::vector<object> all;
@@ -3683,7 +3684,7 @@ class Services final : public tt::Com<Services, IWbemServices> {
             return WBEM_E_INVALID_CLASS;
         }
         if (all.size() == 1 && all[0].cls.empty()) { TT_TRACE("wmi: unknown class %s\n", q.cls.c_str()); return WBEM_E_INVALID_CLASS; }
-        if (const char *bad = unknown_where_prop(q.where.get(), all)) { TT_TRACE("wmi: %s has no property %s\n", q.cls.c_str(), bad); return WBEM_E_INVALID_QUERY; }
+        if (const char *bad = check_keys ? unknown_where_prop(q.where.get(), all) : nullptr) { TT_TRACE("wmi: %s has no property %s\n", q.cls.c_str(), bad); return WBEM_E_INVALID_QUERY; }
         for (auto &o : all) {
             o.ns = ns_;
             if (!matches(o, q.where)) continue;
@@ -3809,7 +3810,7 @@ class Services final : public tt::Com<Services, IWbemServices> {
             }
         }
         std::vector<object> objs;
-        HRESULT hr = run_objects(q, objs);
+        HRESULT hr = run_objects(q, objs, true);
         if (hr == WBEM_E_INVALID_CLASS) return WBEM_E_NOT_FOUND;
         if (hr == WBEM_E_INVALID_QUERY) return WBEM_E_INVALID_OBJECT_PATH;   /* a key the class does not have */
         if (hr != S_OK) return hr;

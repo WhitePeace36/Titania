@@ -7,7 +7,7 @@
  *     properties and PROPAGATED for its CIM superclasses'; Win32_Process has HandleCount (uint32);
  *     __SUPERCLASS / InheritsFrom follow the CIM derivation; GetObject with a key the class does not have is
  *     WBEM_E_INVALID_OBJECT_PATH, with an unknown namespace WBEM_E_INVALID_NAMESPACE; ExecQuery with a WHERE
- *     on an unknown property is WBEM_E_INVALID_QUERY.
+ *     on a real but unmodelled property (WorkingSetSize) still succeeds.
  *   - dwrite_lay: HitTestPoint past a line's hard break hits the break, not trailing, length 1 (CR of CRLF
  *     too); HitTestTextRange of an empty range is one caret metric of length 0.
  *   - wic_codec: NearestNeighbor takes source pixel ceil((x + 1) * sw / dw) - 1; colour -> 8bppGray is
@@ -161,11 +161,12 @@ static void test_wmi(void)
     if (o) IWbemClassObject_Release(o);
 
     BSTR wql = SysAllocString(L"WQL");
-    BSTR q = SysAllocString(L"SELECT * FROM Win32_Process WHERE NoSuchProp = 1");
-    IEnumWbemClassObject *en = (IEnumWbemClassObject *)(ULONG_PTR)1;
+    /* a WHERE on a real (CIM_Process) property must not fail the query */
+    BSTR q = SysAllocString(L"SELECT * FROM Win32_Process WHERE WorkingSetSize > 0");
+    IEnumWbemClassObject *en = NULL;
     hr = IWbemServices_ExecQuery(svc, wql, q, WBEM_FLAG_FORWARD_ONLY, NULL, &en);
-    CHECK(hr == WBEM_E_INVALID_QUERY && !en, "WHERE unknown property hr=%08lx", (unsigned long)hr);
-    if (hr == S_OK && en) IEnumWbemClassObject_Release(en);
+    CHECK(hr == S_OK && en, "WHERE WorkingSetSize hr=%08lx", (unsigned long)hr);
+    if (en) IEnumWbemClassObject_Release(en);
     SysFreeString(q);
     WCHAR qs[128];
     wsprintfW(qs, L"SELECT Name,ProcessId,HandleCount FROM Win32_Process WHERE ProcessId = %lu", GetCurrentProcessId());
