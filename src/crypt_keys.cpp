@@ -416,8 +416,19 @@ static WINAPI void *tt_PFXImportCertStore(BLOB *b, const WCHAR *pw, DWORD flags)
         bool cng = (flags & 0x300) || !EVP_PKEY_is_a(key, "RSA");
         std::vector<WCHAR> cont = u2w(guid_name());
         DWORD err = 0;
-        if (flags & 0x8000 /* PKCS12_NO_PERSIST_KEY */) {
-            /* the key lives only in this process: an NCrypt key handle on the certificate */
+        if ((flags & 0x8000 /* PKCS12_NO_PERSIST_KEY */) && !cng) {
+            /* the key lives only in this process: an ephemeral CryptoAPI key (CRYPT_VERIFYCONTEXT) as AT_KEYEXCHANGE in
+             * the certificate's CERT_KEY_CONTEXT, which owns the provider (Windows; Wine's store.c) */
+            ULONG_PTR prov = 0;
+            if (api<acquire_t>("advapi32", "CryptAcquireContextW")(&prov, nullptr, nullptr, 24 /* PROV_RSA_AES */, 0xF0000000 /* CRYPT_VERIFYCONTEXT */) &&
+                capi_import_pkey(prov, key, 1 /* AT_KEYEXCHANGE */, exportable, &err)) {
+                KEY_CONTEXT kc = { sizeof kc, prov, 1 };
+                if (api<setprop_t>("crypt32", "CertSetCertificateContextProperty")(lc, 5 /* CERT_KEY_CONTEXT_PROP_ID */, 0, &kc)) prov = 0;
+                else { err = tt_get_last_error(); ok = FALSE; }
+            } else ok = FALSE;
+            if (prov) api<release_t>("advapi32", "CryptReleaseContext")(prov, 0);
+        } else if (flags & 0x8000 /* PKCS12_NO_PERSIST_KEY */) {
+            /* CNG asked for (or not RSA): an NCrypt key handle on the certificate */
             ULONG_PTR prov = 0, nk = 0;
             typedef LONG (WINAPI *open_t)(ULONG_PTR *, const WCHAR *, DWORD);
             typedef LONG (WINAPI *imp_t)(ULONG_PTR, ULONG_PTR, const WCHAR *, void *, ULONG_PTR *, BYTE *, DWORD, DWORD);

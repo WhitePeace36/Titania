@@ -34,6 +34,7 @@
 #include <unordered_set>
 #include <new>
 #include <errno.h>
+#include <dirent.h>
 
 using namespace cr;
 
@@ -96,6 +97,7 @@ struct store {
     uint64_t next_seq = 1;
     std::vector<sibling> sibs;
     HANDLE hkey = nullptr;                 /* SK_REG */
+    std::string cert_dir;                  /* SK_REG: CurrentUser\My's certificates are files here (unix path) */
     std::string path; HANDLE hfile = nullptr; bool commit = false, dirty = false; int file_fmt = 0;   /* SK_FILE: 0 serialized, 1 PKCS#7 */
     bool readonly = false, permanent = false, tls_trust = false;
     DWORD access = 0;                      /* CERT_ACCESS_STATE_PROP_ID bits for its contexts */
@@ -661,12 +663,64 @@ HANDLE reg_child(HANDLE k, const char *name, bool create)
 }
 std::string hex_upper(const BYTE *d, size_t n) { static const char hx[] = "0123456789ABCDEF"; std::string s; for (size_t i = 0; i < n; i++) { s += hx[d[i] >> 4]; s += hx[d[i] & 15]; } return s; }
 void set_prop_raw(cprops *p, DWORD id, const BYTE *d, size_t n);
+bool read_unix(const std::string &path, std::vector<BYTE> &out, bool regular_only = false);
+bool write_unix(const std::string &path, const std::vector<BYTE> &d);
+std::string unix_of(const std::string &win);
+/* CurrentUser\My keeps its certificates as files, each the serialized element the registry would hold under its
+ * SHA-1 (Windows: %APPDATA%\Microsoft\SystemCertificates\My\Certificates; its CRLs and CTLs stay in the registry) */
+std::string my_cert_dir(bool create)
+{
+    char *a = tt_env_get("APPDATA");
+    std::string d = a && *a ? unix_of(a) : std::string();
+    free(a);
+    if (d.empty()) return d;
+    for (const char *part : { "Microsoft", "SystemCertificates", "My", "Certificates" }) {
+        d += '/'; d += part;
+        if (create) mkdir(d.c_str(), 0755);   /* read-only opens leave the profile untouched */
+    }
+    return d;
+}
+/* a certificate file's name: its SHA-1 in hex */
+bool is_sha1_name(const char *n)
+{
+    if (strlen(n) != 40) return false;
+    for (int i = 0; i < 40; i++) if (!isxdigit((unsigned char)n[i])) return false;
+    return true;
+}
+/* CERT_STORE_DELETE_FLAG on CurrentUser\My: its certificate files go with the registry key (links and other
+ * strangers in the directory stay) */
+void my_cert_files_delete()
+{
+    std::string d = my_cert_dir(false);
+    DIR *dir = d.empty() ? nullptr : opendir(d.c_str());
+    if (!dir) return;
+    while (dirent *e = readdir(dir)) {
+        struct stat st;
+        if (is_sha1_name(e->d_name) && !fstatat(dirfd(dir), e->d_name, &st, AT_SYMLINK_NOFOLLOW) && S_ISREG(st.st_mode))
+            unlinkat(dirfd(dir), e->d_name, 0);
+    }
+    closedir(dir);
+}
+void reg_delete_key(store *s, context *c)
+{
+    HANDLE sub = reg_child(s->hkey, reg_sub(c->d->type), false);
+    if (!sub) return;
+    std::vector<WCHAR> w = u2w(hex_upper(data_sha1(c->d), 20));
+    api<reg_delete_tree_t>("advapi32", "RegDeleteTreeW")(sub, w.data());
+    api<LONG (WINAPI *)(HANDLE, const WCHAR *)>("advapi32", "RegDeleteKeyW")(sub, w.data());
+    api<reg_close_t>("advapi32", "RegCloseKey")(sub);
+}
 void reg_write_ctx(store *s, context *c)
 {
-    HANDLE sub = reg_child(s->hkey, reg_sub(c->d->type), true);
-    if (!sub) return;
     /* Windows caches CERT_HASH_PROP_ID on contexts persisted to a registry store */
     set_prop_raw(c->p, 3, data_sha1(c->d), 20);
+    if (!s->cert_dir.empty() && c->d->type == CT_CERT) {
+        std::vector<BYTE> blob; serialize_ctx(c, false, blob);
+        if (write_unix(s->cert_dir + "/" + hex_upper(data_sha1(c->d), 20), blob)) reg_delete_key(s, c);   /* moved off an older registry copy */
+        return;
+    }
+    HANDLE sub = reg_child(s->hkey, reg_sub(c->d->type), true);
+    if (!sub) return;
     HANDLE k = reg_child(sub, hex_upper(data_sha1(c->d), 20).c_str(), true);
     if (k) {
         std::vector<BYTE> blob; serialize_ctx(c, false, blob);
@@ -678,12 +732,8 @@ void reg_write_ctx(store *s, context *c)
 }
 void reg_delete_ctx(store *s, context *c)
 {
-    HANDLE sub = reg_child(s->hkey, reg_sub(c->d->type), false);
-    if (!sub) return;
-    std::vector<WCHAR> w = u2w(hex_upper(data_sha1(c->d), 20));
-    api<reg_delete_tree_t>("advapi32", "RegDeleteTreeW")(sub, w.data());
-    api<LONG (WINAPI *)(HANDLE, const WCHAR *)>("advapi32", "RegDeleteKeyW")(sub, w.data());
-    api<reg_close_t>("advapi32", "RegCloseKey")(sub);
+    if (!s->cert_dir.empty() && c->d->type == CT_CERT) unlink((s->cert_dir + "/" + hex_upper(data_sha1(c->d), 20)).c_str());
+    reg_delete_key(s, c);
 }
 void add_loaded(store *s, cdata *d, std::vector<prop> &props)
 {
@@ -695,42 +745,60 @@ void add_loaded(store *s, cdata *d, std::vector<prop> &props)
     props_release(p); data_release(d);
     ctx_release(out);
 }
+/* one persisted element, named by its SHA-1: kept when it is of type t and its own hash property agrees */
+void load_element(store *s, ctype t, const BYTE *blob, size_t size, const std::string &key_hex)
+{
+    ctype et; cdata *d = nullptr; std::vector<prop> props; DWORD err;
+    if (!parse_element(blob, size, nullptr, &et, &d, props, &err) || et != t) { if (d) data_release(d); return; }
+    for (auto &pr : props)
+        if (pr.id == 3 && strcasecmp(hex_upper(pr.v.data(), pr.v.size()).c_str(), key_hex.c_str()) != 0) { data_release(d); return; }
+    add_loaded(s, d, props);
+}
 void reg_load(store *s)
 {
+    std::vector<std::string> from_files;   /* uppercase SHA-1s: a leftover registry copy of one is not loaded twice */
+    if (!s->cert_dir.empty())
+        if (DIR *dir = opendir(s->cert_dir.c_str())) {
+            while (dirent *e = readdir(dir)) {
+                std::vector<BYTE> blob;
+                /* regular files only: a FIFO must not hang the open, nor a link pull in a file from elsewhere */
+                if (!is_sha1_name(e->d_name) || !read_unix(s->cert_dir + "/" + e->d_name, blob, true)) continue;
+                load_element(s, CT_CERT, blob.data(), blob.size(), e->d_name);
+                std::string u = e->d_name;
+                for (char &ch : u) ch = (char)toupper((unsigned char)ch);
+                from_files.push_back(u);
+            }
+            closedir(dir);
+        }
     for (ctype t : { CT_CERT, CT_CRL, CT_CTL }) {
         HANDLE sub = reg_child(s->hkey, reg_sub(t), false);
         if (!sub) continue;
         for (DWORD i = 0;; i++) {
             WCHAR name[256]; DWORD nl = 256;
             if (api<reg_enum_t>("advapi32", "RegEnumKeyExW")(sub, i, name, &nl, nullptr, nullptr, nullptr, nullptr)) break;
+            if (t == CT_CERT && !from_files.empty()) {
+                std::string u = w2u(name);
+                for (char &ch : u) ch = (char)toupper((unsigned char)ch);
+                if (std::find(from_files.begin(), from_files.end(), u) != from_files.end()) continue;
+            }
             HANDLE k = nullptr;
             if (api<reg_open_t>("advapi32", "RegOpenKeyExW")(sub, name, 0, 0x20019, &k)) continue;
             std::vector<WCHAR> vn = u2w("Blob");
             DWORD type = 0, size = 0;
             if (!api<reg_query_t>("advapi32", "RegQueryValueExW")(k, vn.data(), nullptr, &type, nullptr, &size) && size) {
                 std::vector<BYTE> blob(size);
-                if (!api<reg_query_t>("advapi32", "RegQueryValueExW")(k, vn.data(), nullptr, &type, blob.data(), &size)) {
-                    ctype et; cdata *d; std::vector<prop> props; DWORD err;
-                    if (parse_element(blob.data(), size, nullptr, &et, &d, props, &err) && et == t) {
-                        std::string key_hex = w2u(name);
-                        bool hash_ok = true;
-                        for (auto &pr : props)
-                            if (pr.id == 3 && strcasecmp(hex_upper(pr.v.data(), pr.v.size()).c_str(), key_hex.c_str()) != 0)
-                                hash_ok = false;
-                        if (hash_ok) add_loaded(s, d, props);
-                        else data_release(d);
-                    } else if (d) data_release(d);
-                }
+                if (!api<reg_query_t>("advapi32", "RegQueryValueExW")(k, vn.data(), nullptr, &type, blob.data(), &size))
+                    load_element(s, t, blob.data(), size, w2u(name));
             }
             api<reg_close_t>("advapi32", "RegCloseKey")(k);
         }
         api<reg_close_t>("advapi32", "RegCloseKey")(sub);
     }
 }
-store *reg_store(HANDLE key, DWORD flags)
+store *reg_store(HANDLE key, DWORD flags, const std::string &cert_dir = std::string())
 {
     store *s = new store();
-    s->kind = SK_REG; s->flags = flags; s->readonly = flags & OPEN_READONLY;
+    s->kind = SK_REG; s->flags = flags; s->readonly = flags & OPEN_READONLY; s->cert_dir = cert_dir;
     /* our own handle: the caller may close theirs */
     HANDLE dup = nullptr;
     WCHAR empty = 0;
@@ -889,12 +957,13 @@ std::vector<BYTE> store_serialized(store *s)
 }
 
 /* ================================================================== file stores */
-bool read_unix(const std::string &path, std::vector<BYTE> &out)
+/* regular_only: no symlink, FIFO or device (a program-controlled directory) */
+bool read_unix(const std::string &path, std::vector<BYTE> &out, bool regular_only)
 {
-    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | (regular_only ? O_NOFOLLOW | O_NONBLOCK : 0));
     if (fd < 0) return false;
     struct stat st;
-    if (fstat(fd, &st) || st.st_size > (1 << 30)) { close(fd); return false; }
+    if (fstat(fd, &st) || st.st_size > (1 << 30) || (regular_only && !S_ISREG(st.st_mode))) { close(fd); return false; }
     out.resize((size_t)st.st_size);
     size_t got = 0;
     while (got < out.size()) {
@@ -1009,7 +1078,7 @@ store *physical_store(DWORD loc, const std::string &name, DWORD flags, DWORD *er
     /* the machine's store, unelevated: opened for reading (Windows; adding to it then fails with ERROR_ACCESS_DENIED) */
     if (r == 5 /* ERROR_ACCESS_DENIED */ && !(flags & OPEN_READONLY)) r = api<reg_open_t>("advapi32", "RegOpenKeyExW")(loc_root(loc), w.data(), 0, 0x20019, &k);
     if (r) { *err = (DWORD)r; return nullptr; }
-    store *s = reg_store(k, flags);
+    store *s = reg_store(k, flags, loc == LOC_CU && cn == "MY" ? my_cert_dir(!(flags & OPEN_READONLY)) : std::string());
     api<reg_close_t>("advapi32", "RegCloseKey")(k);
     if (s) {
         s->access |= loc == LOC_LM ? 6 : 2;   /* CERT_ACCESS_STATE_SYSTEM_STORE_FLAG (+ LM_SYSTEM_STORE_FLAG) */
@@ -1060,21 +1129,24 @@ void coll_add(store *coll, store *sib, DWORD flags, DWORD prio)
     while (it != coll->sibs.end() && it->prio >= prio) ++it;   /* higher priority first, then in order of adding */
     coll->sibs.insert(it, sb);
 }
+/* CERT_STORE_DELETE_FLAG on a system store (name canonical): its key, and CurrentUser\My's certificate files */
+void system_store_delete(DWORD loc, const std::string &name, DWORD *err)
+{
+    std::vector<WCHAR> w = u2w(std::string(loc_path(loc)) + name);
+    LONG r = api<reg_delete_tree_t>("advapi32", "RegDeleteTreeW")(loc_root(loc), w.data());
+    if (!r) api<LONG (WINAPI *)(HANDLE, const WCHAR *)>("advapi32", "RegDeleteKeyW")(loc_root(loc), w.data());
+    if (loc == LOC_CU && name == "MY") my_cert_files_delete();
+    *err = r ? (DWORD)r : 0;
+    physical_forget(loc, name);
+    trust_changed();
+    if (is_tls_trust_name(name)) tls_trust_changed();
+}
 /* a system store: the physical stores of its location as one collection */
 store *system_store(DWORD loc, const std::string &name0, DWORD flags, DWORD *err)
 {
     if (!loc) loc = LOC_CU;
     std::string name = canon_name(name0);
-    if (flags & OPEN_DELETE) {
-        std::vector<WCHAR> w = u2w(std::string(loc_path(loc)) + name);
-        LONG r = api<reg_delete_tree_t>("advapi32", "RegDeleteTreeW")(loc_root(loc), w.data());
-        if (!r) api<LONG (WINAPI *)(HANDLE, const WCHAR *)>("advapi32", "RegDeleteKeyW")(loc_root(loc), w.data());
-        *err = r ? (DWORD)r : 0;
-        physical_forget(loc, name);
-        trust_changed();
-        if (is_tls_trust_name(name)) tls_trust_changed();
-        return nullptr;
-    }
+    if (flags & OPEN_DELETE) { system_store_delete(loc, name, err); return nullptr; }
     store *coll = collection_new();
     coll->flags = flags;
     coll->readonly = (flags & OPEN_READONLY) != 0;
@@ -1159,15 +1231,7 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
             }
         }
         if (is_sys_reg) {
-            if (flags & OPEN_DELETE) {
-                std::vector<WCHAR> w = u2w(std::string(loc_path(loc)) + canon_name(name));
-                LONG r = api<reg_delete_tree_t>("advapi32", "RegDeleteTreeW")(loc_root(loc), w.data());
-                if (!r) api<LONG (WINAPI *)(HANDLE, const WCHAR *)>("advapi32", "RegDeleteKeyW")(loc_root(loc), w.data());
-                *err = r ? (DWORD)r : 0;
-                physical_forget(loc, canon_name(name));
-                trust_changed();
-                return nullptr;
-            }
+            if (flags & OPEN_DELETE) { system_store_delete(loc, canon_name(name), err); return nullptr; }
             return physical_store(loc, name, flags & ~0x00FF0000u, err);
         }
         return system_store(loc, name, flags & ~0x00FF0000u, err);

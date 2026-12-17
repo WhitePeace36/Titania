@@ -2386,8 +2386,8 @@ static WINAPI BOOL tt_CryptDecodeObjectEx(DWORD enc, const char *type, const BYT
         if (len) *len = 0;
         return fail(ERROR_FILE_NOT_FOUND);
     }
-    if (!d || !n) { if (len) *len = 0; return fail(E_ASN1_EOD); }
-    if (!tt_mem_readable(d, n)) { if (len) *len = 0; return fail(E_ACCESS_VIOLATION); }
+    if (!n) { if (len) *len = 0; return fail(E_ASN1_EOD); }
+    if (!d || !tt_mem_readable(d, n)) { if (len) *len = 0; return fail(E_ACCESS_VIOLATION); }   /* NULL with a length: AV, as Windows */
     size_t need = 0; DWORD err = 0;
     if (!run_decoder(cd, d, n, flags, nullptr, 0, &need, &err)) {
         if (tt_debug) {

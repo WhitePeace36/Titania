@@ -2976,3 +2976,10 @@ src/wic_codecs.cpp        ^wave_1063_wine_conf_http_wic\b
 src/winhttp.cpp           ^wave_1063_wine_conf_http_wic\b
 src/wininet.cpp           ^wave_1063_wine_conf_http_wic\b
 src/http.cpp              ^wave_1063_wine_conf_http_wic\b
+tests/wave_1061_wine_conf_crypt32.c ^wave_1061_wine_conf_crypt32\b
+src/crypt_chain.cpp       ^(crypt32|authenticode|wave_1061_wine_conf_crypt32)\b
+src/crypt_asn1.cpp        ^(crypt32|wave_1061_wine_conf_crypt32)\b
+src/crypt_keys.cpp        ^(crypt32|wave_1061_wine_conf_crypt32)\b
+src/crypt32.cpp           ^(crypt32|wave_1061_wine_conf_crypt32)\b
+src/cryptnet.cpp          ^(wintrust_cryptnet|wave_1061_wine_conf_crypt32)\b
+src/crypt_msg.cpp         ^(crypt32|authenticode|wave_1061_wine_conf_crypt32)\b
