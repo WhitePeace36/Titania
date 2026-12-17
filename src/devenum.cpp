@@ -102,6 +102,10 @@ static const GUID GUID_DEVINTERFACE_DISPLAY_ADAPTER = { 0x5b45201d, 0xf2f2, 0x4f
 static const GUID GUID_DISPLAY_DEVICE_ARRIVAL = { 0x1ca05180, 0xa699, 0x450a, { 0x9a, 0x0c, 0xde, 0x4f, 0xbe, 0x3d, 0xdd, 0x89 } };
 static const GUID GUID_MONITORCLASS = { 0x4d36e96e, 0xe325, 0x11ce, { 0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18 } };
 static const GUID GUID_DISPLAYCLASS = { 0x4d36e968, 0xe325, 0x11ce, { 0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18 } };
+static const GUID GUID_DISKDRIVE = { 0x4d36e967, 0xe325, 0x11ce, { 0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18 } };
+static const GUID GUID_NETCLASS = { 0x4d36e972, 0xe325, 0x11ce, { 0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18 } };
+static const GUID GUID_DEVINTERFACE_DISK = { 0x53f56307, 0xb6bf, 0x11d0, { 0x94, 0xf2, 0x00, 0xa0, 0xc9, 0x1e, 0xfb, 0x8b } };
+static const GUID GUID_DEVINTERFACE_NET = { 0xcac88484, 0x7515, 0x4c03, { 0x82, 0xe6, 0x71, 0xa8, 0x7a, 0xba, 0xc3, 0x61 } };
 static const GUID GUID_BUS_PCI = { 0xc8ebdfb0, 0xb510, 0x11d0, { 0x80, 0xe5, 0x00, 0xa0, 0xc9, 0x25, 0x42, 0xe3 } };
 static const GUID DEVPKEY_MONITOR = { 0xca085853, 0x16ce, 0x48aa, { 0xb1, 0x14, 0xde, 0x9c, 0x72, 0x33, 0x42, 0x23 } };     /* 1 GPU LUID, 2 output ID */
 static const GUID GUID_BUS_USB = { 0x9d7debbc, 0xc85d, 0x11d1, { 0x9e, 0xb4, 0x00, 0x60, 0x08, 0xc3, 0xa1, 0x9a } };
@@ -122,7 +126,7 @@ static const GUID DEVPKEY_DRIVER     = { 0xa8b865dd, 0x2e3d, 0x4094, { 0xad, 0x9
 
 static const GUID *const builtin_iface_classes[] = {
     &GUID_DEVINTERFACE_HID, &GUID_DEVINTERFACE_XUSB, &GUID_DEVINTERFACE_MONITOR, &GUID_DEVINTERFACE_DISPLAY_ADAPTER,
-    &GUID_DISPLAY_DEVICE_ARRIVAL,
+    &GUID_DISPLAY_DEVICE_ARRIVAL, &GUID_DEVINTERFACE_DISK, &GUID_DEVINTERFACE_NET,
 };
 
 static bool guid_eq(const GUID &a, const GUID &b) { return !memcmp(&a, &b, sizeof a); }
@@ -187,14 +191,16 @@ static const struct { const char *name; GUID guid; const char *desc; } classes[]
     { "Monitor", GUID_MONITORCLASS, "Monitors" },
     { "Display", GUID_DISPLAYCLASS, "Display adapters" },
     { "XnaComposite", GUID_XNACOMPOSITE, "Xbox 360 Peripherals" },
-    { "Net", { 0x4D36E972u, 0xE325, 0x11CE, { 0xBF, 0xC1, 0x08, 0x00, 0x2B, 0xE1, 0x03, 0x18 } }, "Network adapters" },
-    { "DiskDrive", { 0x4D36E967u, 0xE325, 0x11CE, { 0xBF, 0xC1, 0x08, 0x00, 0x2B, 0xE1, 0x03, 0x18 } }, "Disk drives" },
+    { "Net", GUID_NETCLASS, "Network adapters" },
+    { "DiskDrive", GUID_DISKDRIVE, "Disk drives" },
 };
 
 /* ================================================================== device nodes */
 
 namespace {
-enum Kind { K_ROOT, K_USBDEV, K_USBIF, K_BT, K_BUS, K_HID, K_ADAPTER, K_MONITOR, K_XUSB, K_CUSTOM };
+enum Kind { K_ROOT, K_USBDEV, K_USBIF, K_BT, K_BUS, K_HID, K_ADAPTER, K_MONITOR, K_XUSB, K_DISK, K_NET, K_CUSTOM };
+/* K_DISK, K_NET: what the device is, as of the last scan */
+struct HwInfo { std::string desc, mfg, service, friendly; GUID cls{}, bus{}; std::vector<std::string> hwids, compat; };
 struct Node {
     std::string id; int parent; Kind kind; int dev, coll; bool present; bool notified;   /* notified: what the watcher last reported */
     std::shared_ptr<const tt_display_mon> mon;          /* K_MONITOR: immutable snapshot as of the last scan (kept for phantoms) */
@@ -206,6 +212,7 @@ struct Node {
     bool removed = false;         /* true after SetupDiRemoveDevice on K_CUSTOM: ID may be recreated */
     bool disabled = false;        /* true after SetupDiChangeState(DICS_DISABLE) */
     bool seeded_reg = false;      /* true once built-in Enum/Class registry keys are seeded */
+    std::shared_ptr<const HwInfo> hw;   /* K_DISK, K_NET */
 };
 struct CustomIface {
     int ni;
@@ -219,7 +226,7 @@ constexpr ULONG_PTR CUSTOM_IFACE_TAG = 0x40000000u;
 const GUID *iface_class(Kind k)
 {
     return k == K_HID ? &GUID_DEVINTERFACE_HID : k == K_MONITOR ? &GUID_DEVINTERFACE_MONITOR : k == K_ADAPTER ? &GUID_DEVINTERFACE_DISPLAY_ADAPTER :
-           k == K_XUSB ? &GUID_DEVINTERFACE_XUSB : nullptr;
+           k == K_XUSB ? &GUID_DEVINTERFACE_XUSB : k == K_DISK ? &GUID_DEVINTERFACE_DISK : k == K_NET ? &GUID_DEVINTERFACE_NET : nullptr;
 }
 /* XInput pads are listed (K_XUSB) once a program asked for the XUSB interface class: listing them starts
  * XInput's input thread, which programs that only want HID devices or monitors do not need */
@@ -275,6 +282,14 @@ int add_node_locked(const std::string &id, int parent, Kind k, int dev, int coll
     return (int)nodes.size() - 1;
 }
 uint32_t fnv(const char *s) { uint32_t h = 2166136261u; for (; *s; s++) h = (h ^ (uint8_t)*s) * 16777619u; return h; }
+/* Windows' inbox driver of a class (input.inf, monitor.inf, disk.inf, display.inf): 6-21-2006, the build's version */
+tt_display_driver inbox_driver(const char *inf)
+{
+    return { "Microsoft", "", inf, "10.0." TT_WIN_BUILD_STR ".1", "6-21-2006", "20060621000000.000000-000", 127953216000000000ULL,
+             ((uint64_t)TT_WIN_MAJOR << 48) | ((uint64_t)TT_WIN_MINOR << 32) | ((uint64_t)TT_WIN_BUILD << 16) | 1 };
+}
+/* the published name of a third-party driver package ("oem<n>.inf", the number its install order gave it): stable per driver */
+std::string oem_inf(const std::string &driver) { return fmt("oem%u.inf", 2 + fnv(driver.c_str()) % 40u); }
 /* the hidraw device an input device belongs to (its sysfs directory is below the HID device's), or -1 */
 int hid_of_input(const char *syspath, int n)
 {
@@ -326,6 +341,36 @@ std::string pad_position(const tt_joy_info &j)
 
 void seed_builtin_nodes();
 pthread_mutex_t seed_lock = PTHREAD_MUTEX_INITIALIZER;
+/* a disk as Windows' disk.inf node names it; the hardware IDs from the SCSI inquiry data (vendor 8, product 16, revision 4
+ * characters, blanks as '_'). shortcut: Linux has an NVMe disk's whole model, not stornvme's translated product field */
+HwInfo disk_hw(const tt_fp::disk &d)
+{
+    auto field = [](const std::string &v, size_t n) {
+        std::string r = v.substr(0, n);
+        r.resize(n, ' ');
+        for (char &c : r) if ((unsigned char)c <= ' ' || (unsigned char)c > '~' || c == ',' || c == '\\') c = '_';
+        return r;
+    };
+    std::string v = field(d.vendor, 8), p = field(d.model, 16), r = field(d.firmware, 4);
+    HwInfo h;
+    h.desc = "Disk drive"; h.mfg = "(Standard disk drives)"; h.service = "disk"; h.friendly = d.model;
+    h.cls = GUID_DISKDRIVE;
+    h.hwids = { "SCSI\\Disk" + v + p + r, "SCSI\\Disk" + v + p, "SCSI\\Disk" + v, "SCSI\\" + v + p + r[0], v + p + r[0], "GenDisk" };
+    h.compat = { "SCSI\\Disk", "SCSI\\RAW" };
+    return h;
+}
+/* a physical network adapter (tt_devenum_nic): its bus IDs without the instance part, without and with the revision */
+HwInfo nic_hw(const tt_devenum_nic_info &n)
+{
+    HwInfo h;
+    h.desc = n.desc; h.mfg = n.mfg; h.service = n.service; h.cls = GUID_NETCLASS;
+    h.bus = n.instance_id.compare(0, 4, "USB\\") ? GUID_BUS_PCI : GUID_BUS_USB;
+    std::string hw = n.instance_id.substr(0, n.instance_id.rfind('\\'));
+    size_t rev = hw.find("&REV_");
+    h.hwids = { hw };
+    if (rev != std::string::npos) h.hwids.push_back(hw.substr(0, rev));
+    return h;
+}
 /* rescan and bring the tree up to date (cached via watcher inotify dirty gen, or 50 ms TTL when watcher isn't running) */
 void sync_nodes(bool force = false)
 {
@@ -357,6 +402,18 @@ void sync_nodes(bool force = false)
         pads.resize(16);
         pads.resize((size_t)std::min(tt_joy_list(pads.data(), 16), 16));
     }
+    /* the disks (as Win32_DiskDrive numbers them) and physical network adapters (as Win32_NetworkAdapter names them) */
+    std::vector<std::pair<std::string, HwInfo>> hw_nodes[2];
+    for (const tt_fp::disk &dk : tt_fp::physical_disks())
+        hw_nodes[0].push_back({ tt_devenum_disk_id(dk.vendor, dk.model, dk.name), disk_hw(dk) });
+    if (DIR *nd = opendir(tt_fp::host_path("/sys/class/net").c_str())) {
+        tt_devenum_nic_info ni;
+        while (dirent *e = readdir(nd))
+            if (e->d_name[0] != '.' && tt_devenum_nic(e->d_name, ni)) hw_nodes[1].push_back({ ni.instance_id, nic_hw(ni) });
+        closedir(nd);
+    }
+    std::vector<tt_display_adapter> ads;
+    tt_display_adapters(ads);
     std::vector<char> ig((size_t)(n > 0 ? n : 0));   /* the HID device is an XInput pad's */
     for (auto &j : pads) {
         int di = hid_of_input(j.syspath, n);
@@ -418,21 +475,28 @@ void sync_nodes(bool force = false)
             ni = add_node_locked(fmt("USB\\VID_%04X&PID_%04X\\6&%08X&0&1", j.vendor, j.product, fnv((pad_position(j) + "/xusb").c_str())), 0, K_XUSB, (int)j.id, -1);
         nodes[ni].joy = std::make_shared<const tt_joy_info>(j);
     }
-    /* the display adapter and its monitors */
-    tt_display_adapter ad;
-    tt_display_adapter_info(&ad);
-    int an = add_node_locked(tt_display_adapter_id(ad), 0, K_ADAPTER, -1, -1);
-    nodes[an].adapter = std::make_shared<const tt_display_adapter>(ad);
-    bool has_arrival = false;
-    for (const auto &ci : custom_ifaces)
-        if (ci.ni == an && guid_eq(ci.cls, GUID_DISPLAY_DEVICE_ARRIVAL) && ci.ref.empty()) { has_arrival = true; break; }
-    if (!has_arrival) custom_ifaces.push_back({ an, GUID_DISPLAY_DEVICE_ARRIVAL, "", true });
-    for (int i = 0; i < tt_wl_monitor_count(); i++) {
+    /* every display adapter Win32_VideoController and DXGI list (bug: the first only), the monitors on the first */
+    int first_an = -1;
+    for (const tt_display_adapter &ad : ads) {
+        int an = add_node_locked(tt_display_adapter_id(ad), 0, K_ADAPTER, -1, -1);
+        nodes[an].adapter = std::make_shared<const tt_display_adapter>(ad);
+        if (first_an < 0) first_an = an;
+        bool has_arrival = false;
+        for (const auto &ci : custom_ifaces)
+            if (ci.ni == an && guid_eq(ci.cls, GUID_DISPLAY_DEVICE_ARRIVAL) && ci.ref.empty()) { has_arrival = true; break; }
+        if (!has_arrival) custom_ifaces.push_back({ an, GUID_DISPLAY_DEVICE_ARRIVAL, "", true });
+    }
+    for (int i = 0; i < tt_wl_monitor_count() && first_an >= 0; i++) {
         tt_display_mon m;
         tt_display_monitor(i, &m);
-        int mn = add_node_locked(tt_display_monitor_id(m), an, K_MONITOR, i, -1);
+        int mn = add_node_locked(tt_display_monitor_id(m), first_an, K_MONITOR, i, -1);
         nodes[mn].mon = std::make_shared<const tt_display_mon>(m);
     }
+    for (int k = 0; k < 2; k++)
+        for (auto &h : hw_nodes[k]) {
+            int hn = add_node_locked(h.first, 0, k ? K_NET : K_DISK, -1, -1);
+            nodes[hn].hw = std::make_shared<const HwInfo>(std::move(h.second));
+        }
     for (size_t i = 1; i < nodes.size(); i++) {
         if (nodes[i].kind != K_CUSTOM && nodes[i].registered && !nodes[i].seeded_reg) {
             need_seed = true;
@@ -790,10 +854,17 @@ void node_info(const Node &n, Info &i)
     if (n.kind == K_ADAPTER && n.adapter) {
         const tt_display_adapter &a = *n.adapter;
         std::string v = fmt("PCI\\VEN_%04X", a.ven), vd = v + fmt("&DEV_%04X", a.dev), cc = fmt("&CC_%06X", a.cls), cc4 = fmt("&CC_%04X", a.cls >> 8);
-        i.desc = a.name; i.mfg = a.vendor; i.bus_desc = a.name; i.bus = GUID_BUS_PCI;
+        i.desc = a.name; i.mfg = tt_display_driver_of(a).mfg; i.bus_desc = a.name; i.bus = GUID_BUS_PCI;
         i.cls = GUID_DISPLAYCLASS; i.cls_name = "Display";
         i.hwids = { tt_display_adapter_hwid(a), vd + fmt("&SUBSYS_%04X%04X", a.sdev, a.sven), vd + cc, vd + cc4 };
         i.compat = { vd + fmt("&REV_%02X", a.rev), vd, v + cc, v + cc4, v, fmt("PCI\\CC_%06X", a.cls), fmt("PCI\\CC_%04X", a.cls >> 8) };
+        return;
+    }
+    if ((n.kind == K_DISK || n.kind == K_NET) && n.hw) {
+        const HwInfo &h = *n.hw;
+        i.desc = h.desc; i.mfg = h.mfg; i.service = h.service; i.bus_desc = h.friendly; i.bus = h.bus;
+        i.cls = h.cls; i.cls_name = n.kind == K_DISK ? "DiskDrive" : "Net";
+        i.hwids = h.hwids; i.compat = h.compat;
         return;
     }
     if (n.kind == K_MONITOR && n.mon) {
@@ -892,6 +963,18 @@ void node_info(const Node &n, Info &i)
     }
 }
 
+/* the driver in a node's driver key: an adapter's its GPU's (tt_display_driver_of), a network adapter's its vendor's,
+ * any other Windows' inbox driver of its class */
+tt_display_driver node_driver(const Node &n)
+{
+    if (n.kind == K_ADAPTER && n.adapter) return tt_display_driver_of(*n.adapter);
+    tt_display_driver d = inbox_driver(n.kind == K_ADAPTER ? "display.inf" : n.kind == K_MONITOR ? "monitor.inf" : n.kind == K_DISK ? "disk.inf" : "input.inf");
+    if (n.kind == K_NET && n.hw) {   /* shortcut: Linux does not know the Windows driver's version and date: the inbox ones */
+        if (!n.hw->mfg.empty()) d.provider = n.hw->mfg;
+        d.inf = oem_inf(n.hw->service);
+    }
+    return d;
+}
 /* the node's number among the nodes of its setup class: its driver key (...\\Class\\{class}\\NNNN) */
 int class_ordinal(int ni)
 {
@@ -934,13 +1017,13 @@ void seed_builtin_nodes()
         if (!inf.desc.empty()) write_sz(ep, "DeviceDesc", inf.desc);
         if (!inf.mfg.empty()) write_sz(ep, "Mfg", inf.mfg);
         std::string dp = "SYSTEM\\ControlSet001\\Control\\Class\\" + drv;
-        write_sz(dp, "DriverDate", "6-21-2006");
-        uint64_t ft = 127953216000000000ULL;
-        reg_write_val(HKEY_LOCAL_MACHINE_, dp, "DriverDateData", 3 /* REG_BINARY */, (const BYTE *)&ft, 8);
-        write_sz(dp, "DriverVersion", "10.0.26100.1");
+        tt_display_driver dd = node_driver(nd);
+        write_sz(dp, "DriverDate", dd.date);
+        reg_write_val(HKEY_LOCAL_MACHINE_, dp, "DriverDateData", 3 /* REG_BINARY */, (const BYTE *)&dd.date_ft, 8);
+        write_sz(dp, "DriverVersion", dd.version);
         write_sz(dp, "DriverDesc", inf.desc.empty() ? "Generic Device" : inf.desc);
-        write_sz(dp, "ProviderName", "Microsoft");
-        write_sz(dp, "InfPath", nd.kind == K_ADAPTER ? "display.inf" : nd.kind == K_MONITOR ? "monitor.inf" : "input.inf");
+        write_sz(dp, "ProviderName", dd.provider);
+        write_sz(dp, "InfPath", dd.inf);
     }
     tt::ScopedLock l(nodes_lock);
     for (const auto &entry : pending)
@@ -1167,7 +1250,10 @@ bool node_prop_impl(const Node &n, int ni, const DEVPROPKEY &k, Prop &p, bool ch
         case 11: if (n.kind == K_CUSTOM) return false; prop_wstr(p, guid_str(i.cls) + fmt("\\%04d", class_ordinal(ni))); return true;
         case 12: if (n.kind == K_ROOT || n.kind == K_CUSTOM) return false; prop_val(p, DEVPROP_TYPE_UINT32, (ULONG)0); return true;
         case 13: if (i.mfg.empty()) return false; prop_wstr(p, i.mfg); return true;
-        case 14: if (n.kind != K_MONITOR || !n.mon || !n.mon->name[0]) return false; prop_wstr(p, n.mon->name); return true;   /* FriendlyName: the EDID name */
+        case 14:   /* FriendlyName: a monitor's EDID name, a disk's model */
+            if (n.kind == K_DISK && n.hw && !n.hw->friendly.empty()) { prop_wstr(p, n.hw->friendly); return true; }
+            if (n.kind != K_MONITOR || !n.mon || !n.mon->name[0]) return false;
+            prop_wstr(p, n.mon->name); return true;
         case 16: if (n.kind == K_ROOT || n.kind == K_CUSTOM) return false; prop_wstr(p, fmt("\\Device\\%08x", ni + 1)); return true;
         case 17: if (n.kind == K_ROOT || n.kind == K_CUSTOM) return false; prop_val(p, DEVPROP_TYPE_UINT32, (ULONG)0); return true;
         case 21: if (n.kind == K_ROOT || n.kind == K_CUSTOM) return false; prop_val(p, DEVPROP_TYPE_GUID, i.bus); return true;
@@ -1242,19 +1328,20 @@ bool node_prop_impl(const Node &n, int ni, const DEVPROPKEY &k, Prop &p, bool ch
             }
             prop_wstr(p, def); return true;
         };
+        tt_display_driver drv = node_driver(n);
         switch (k.pid) {
         case 2: {
-            uint64_t ft = 127953216000000000ULL; /* 2006-06-21 00:00:00 UTC (exact multiple of 864000000000) */
+            uint64_t ft = drv.date_ft;
             DWORD rt = 0; std::vector<uint8_t> rv;
             if (reg_read_val(HKEY_LOCAL_MACHINE_, drv_key, "DriverDateData", &rt, rv) && rv.size() == 8)
                 memcpy(&ft, rv.data(), 8);
             prop_val(p, DEVPROP_TYPE_FILETIME, ft);
             return true;
         }
-        case 3: return read_drv_str("DriverVersion", "10.0.26100.1");
+        case 3: return read_drv_str("DriverVersion", drv.version);
         case 4: return read_drv_str("DriverDesc", i.desc.empty() ? "Generic Device" : i.desc);
-        case 5: return read_drv_str("InfPath", n.kind == K_ADAPTER ? "display.inf" : n.kind == K_MONITOR ? "monitor.inf" : "input.inf");
-        case 9: return read_drv_str("ProviderName", "Microsoft");
+        case 5: return read_drv_str("InfPath", drv.inf);
+        case 9: return read_drv_str("ProviderName", drv.provider);
         }
         return false;
     }
@@ -1717,6 +1804,65 @@ DWORD class_reg_prop_set(const GUID &cls, DWORD spcrp, const BYTE *buf, DWORD si
     return (DWORD)reg_write_val(HKEY_LOCAL_MACHINE_, class_reg_key_path(cls, false), sp->name, sp->reg_type, d.data(), (DWORD)d.size());
 }
 }   /* namespace */
+
+/* The vendor's driver for an AMD, NVIDIA or Intel GPU, with the version D3DKMT and DXCore report (TT_DISPLAY_DRIVER_VERSION);
+ * any other GPU has what Windows gives a GPU without its vendor's driver, the inbox Microsoft Basic Display Adapter driver.
+ * Bug: every GPU had that inbox driver's metadata (display.inf, 6-21-2006), on Windows the mark of a VM or a GPU without driver */
+tt_display_driver tt_display_driver_of(const tt_display_adapter &a)
+{
+    static const struct { uint16_t ven; const char *name; } vendors[] = {
+        { 0x1002, "Advanced Micro Devices, Inc." }, { 0x10DE, "NVIDIA" }, { 0x8086, "Intel Corporation" } };
+    const uint64_t v = TT_DISPLAY_DRIVER_VERSION;
+    for (const auto &x : vendors)
+        if (a.pci && a.ven == x.ven)   /* the date: TT_DISPLAY_DRIVER_VERSION's, a WDDM 3.x driver's */
+            return { x.name, x.name, oem_inf(x.name), fmt("%u.%u.%u.%u", (unsigned)(v >> 48), (unsigned)(v >> 32) & 0xFFFF, (unsigned)(v >> 16) & 0xFFFF, (unsigned)v & 0xFFFF),
+                     "10-1-2024", "20241001000000.000000-000", 133722144000000000ULL /* 2024-10-01 */, v };
+    tt_display_driver d = inbox_driver("display.inf");
+    d.mfg = "(Standard display types)";
+    return d;
+}
+/* "SCSI\DISK&VEN_<vendor>&PROD_<model>\<instance>", upper case and blanks as '_' as Windows' instance IDs have them */
+std::string tt_devenum_disk_id(const std::string &vendor, const std::string &model, const std::string &block)
+{
+    std::string id = "VEN_" + vendor + "&PROD_" + model;
+    for (char &c : id) c = (unsigned char)c <= ' ' || (unsigned char)c > '~' || c == ',' || c == '\\' ? '_' : (char)toupper((unsigned char)c);
+    return "SCSI\\DISK&" + id + "\\" + tt_fp::disk_instance(block);
+}
+/* a physical adapter (a device below /sys/class/net/<ifname> and a MAC address): its PCI function's IDs (a virtio NIC's device is
+ * its child: device/..) or USB device's, the pci.ids names, the Linux driver as its service */
+bool tt_devenum_nic(const std::string &ifname, tt_devenum_nic_info &out)
+{
+    std::string base = "/sys/class/net/" + ifname;
+    char *rp = realpath(tt_fp::host_path((base + "/device").c_str()).c_str(), nullptr);
+    if (!rp) return false;
+    free(rp);
+    std::string mac = tt_fp::read_line(base + "/address");
+    if (mac.empty() || mac == "00:00:00:00:00:00") return false;
+    auto hex = [&](const std::string &f) { return (unsigned)strtoul(tt_fp::read_line(base + f).c_str(), nullptr, 16) & 0xFFFF; };
+    unsigned ven = 0, dev = 0;
+    std::string id = "PCI\\VEN_8086&DEV_0000";   /* neither (a platform device) */
+    for (const char *d : { "/device/", "/device/../" }) {
+        std::string ds = d;
+        if (tt_fp::read_line(base + ds + "subsystem_vendor").empty()) continue;
+        ven = hex(ds + "vendor"); dev = hex(ds + "device");
+        id = fmt("PCI\\VEN_%04X&DEV_%04X&SUBSYS_%04X%04X&REV_%02X", ven, dev, hex(ds + "subsystem_device"), hex(ds + "subsystem_vendor"), hex(ds + "revision") & 0xFF);
+        break;
+    }
+    if (!ven && !tt_fp::read_line(base + "/device/../idVendor").empty())
+        id = fmt("USB\\VID_%04X&PID_%04X", hex("/device/../idVendor"), hex("/device/../idProduct"));
+    out.instance_id = id + "\\" + tt_fp::hex(tt_fp::machine_hash(ifname.c_str()), 8);
+    char vn[128] = "", dn[128] = "";
+    if (ven) tt_pci_names((uint16_t)ven, (uint16_t)dev, vn, sizeof vn, dn, sizeof dn);
+    out.mfg = vn;
+    out.desc = *dn ? dn : !ifname.compare(0, 2, "wl") ? "Wireless Network Adapter" : "Ethernet Adapter";
+    out.service.clear();
+    if (char *drv = realpath(tt_fp::host_path((base + "/device/driver").c_str()).c_str(), nullptr)) {
+        const char *sl = strrchr(drv, '/');
+        out.service = sl ? sl + 1 : drv;
+        free(drv);
+    }
+    return true;
+}
 
 std::string tt_devenum_iface_path(const std::string &id)
 {
@@ -4505,7 +4651,15 @@ static WINAPI BOOL tt_SetupDiBuildDriverInfoList(HANDLE h, SP_DEVINFO_DATA *dev,
             else if (guid_eq(info.cls, GUID_DISPLAYCLASS)) inf_file = "C:\\windows\\inf\\display.inf";
             else if (guid_eq(info.cls, GUID_USBCLASS)) inf_file = "C:\\windows\\inf\\usb.inf";
         }
-        vec.push_back({ type, info.desc.empty() ? "Generic Device" : info.desc, info.mfg, "Microsoft",
+        std::string provider = "Microsoft";
+        if (nd.kind == K_ADAPTER || nd.kind == K_DISK || nd.kind == K_NET) {   /* the driver its driver key names */
+            tt_display_driver drv = node_driver(nd);
+            if (drv_path.empty()) inf_file = "C:\\windows\\inf\\" + drv.inf;
+            provider = drv.provider;
+            ft = { (DWORD)drv.date_ft, (DWORD)(drv.date_ft >> 32) };
+            ver = drv.version_num;
+        }
+        vec.push_back({ type, info.desc.empty() ? "Generic Device" : info.desc, info.mfg, provider,
                         sect, inf_file, info.hwids, info.compat, ft, ver });
     } else if (!dev && ref->has_cls && !scanned_drv_dir) {
         for (auto &c : classes)

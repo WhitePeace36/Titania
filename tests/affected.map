@@ -3271,3 +3271,9 @@ src/mfsession.cpp         ^(mfsession|wave_1097_sweep87_gfx_mf_cng)\b
 src/mfsource.cpp          ^(mfplat|mfsession|wave_865|wave_1037_p1_media_install|wave_1071_sweep85_sh_mf|wave_1097_sweep87_gfx_mf_cng)\b
 src/dwrite.cpp            ^(dwrite|dwrite2|dwrite3|wave_1097_sweep87_gfx_mf_cng)\b
 src/dwrite_layout.cpp     ^(dwrite|wave_1009_sweep59_60|wave_1033_dwrite_textlayout123|wave_1044_sweep83_84|wave_1097_sweep87_gfx_mf_cng)\b
+# wave_1103: AION 2 hardware parity: SetupDi display/disk/net = WMI, vendor GPU driver metadata, SMBIOS 16/17, services.exe version
+tests/wave_1103_aion2_hw_setupdi_smbios.c ^wave_1103_aion2_hw_setupdi_smbios\b
+src/devenum.cpp           ^(setupapi|display|wave_1075_aion2_services_wmi|wave_1103_aion2_hw_setupdi_smbios)\b
+src/wmi.cpp               ^(wmi|apiset_parity_447|wave_1075_aion2_services_wmi|wave_1103_aion2_hw_setupdi_smbios)\b
+src/display.cpp           ^(display|wave_1103_aion2_hw_setupdi_smbios)\b
+src/version.cpp           ^(fingerprint|builtinprog|wave_1103_aion2_hw_setupdi_smbios)\b

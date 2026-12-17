@@ -248,10 +248,17 @@ std::string description(const std::string &lfile)
         { "netapi32.dll", "Net Win32 API DLL" }, { "mpr.dll", "Multiple Provider Router DLL" }, { "gdiplus.dll", "Microsoft GDI+" },
         { "urlmon.dll", "OLE32 Extensions for Win32" }, { "oleaut32.dll", "OLEAUT32.DLL" },
         { "mscoree.dll", "Microsoft .NET Runtime Execution Engine" },
+        { "wldap32.dll", "Win32 LDAP API DLL" }, { "win32u.dll", "Win32u" },
+        { "wtsapi32.dll", "Windows Remote Desktop Session Host Server SDK APIs" }, { "kernel.appcore.dll", "AppModel API Host" },
+        { "uiautomationcore.dll", "Microsoft UI Automation Core" }, { "cfgmgr32.dll", "Configuration Manager DLL" },
+        { "windows.storage.dll", "Microsoft WinRT Storage API" }, { "shcore.dll", "SHCORE" },
+        { "cryptsp.dll", "Cryptographic Service Provider API" }, { "normaliz.dll", "Unicode Normalization DLL" },
         /* the builtin programs' stubs (builtin_programs.cpp) */
         { "msiexec.exe", "Windows\u00AE installer" }, { "regsvr32.exe", "Microsoft(C) Register Server" },
         { "netsh.exe", "Network Command Shell" }, { "explorer.exe", "Windows Explorer" },
         { "svchost.exe", "Host Process for Windows Services" }, { "schtasks.exe", "Task Scheduler Configuration Tool" },
+        { "services.exe", "Services and Controller app" }, { "regedit.exe", "Registry Editor" },
+        { "reg.exe", "Registry Console Tool" }, { "cmd.exe", "Windows Command Processor" }, { "attrib.exe", "Attribute Utility" },
         /* native kernel OS images (builtin_programs.cpp) */
         { "ntoskrnl.exe", "NT Kernel & System" }, { "hal.dll", "Hardware Abstraction Layer DLL" },
     };

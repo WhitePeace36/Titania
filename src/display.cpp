@@ -341,6 +341,7 @@ static void scan_adapters(std::vector<tt_display_adapter> &out);
 /* The list is rebuilt only when the monitor topology changes (bug: a full DRM/sysfs/EDID scan per call, and
  * D3DKMTQueryStatistics, EnumDisplayDevices & co. are polled by overlays); vram_used stays live. shortcut: a GPU
  * hotplugged without a monitor change (an eGPU without a display) shows after the next monitor change. */
+void tt_pci_names(uint16_t ven, uint16_t dev, char *vname, size_t vn, char *dname, size_t dn) { pci_names(ven, dev, vname, vn, dname, dn); }
 void tt_display_adapters(std::vector<tt_display_adapter> &out)
 {
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;

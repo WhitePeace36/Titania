@@ -64,6 +64,20 @@ std::string tt_display_adapter_hwid(const tt_display_adapter &a);   /* the first
 std::string tt_devenum_iface_path(const std::string &instance_id);
 int tt_devenum_driver_index(const std::string &instance_id);
 void tt_devenum_kick(void);
+/* devenum.cpp: the driver an adapter's driver key (Control\Class\{4d36e968-...}\NNNN) and Win32_VideoController name */
+struct tt_display_driver {
+    std::string provider, mfg, inf, version;  /* ProviderName, Mfg (AdapterCompatibility), InfPath (InfFilename), DriverVersion */
+    std::string date, cim_date;               /* DriverDate "M-D-YYYY" and as CIM_DATETIME */
+    uint64_t date_ft, version_num;            /* DriverDateData (FILETIME), the version as major.minor.build.rev words */
+};
+tt_display_driver tt_display_driver_of(const tt_display_adapter &a);
+/* devenum.cpp: a physical network adapter's and a disk's device as SetupDi lists them and WMI names them
+ * (Win32_NetworkAdapter*, Win32_DiskDrive); tt_devenum_nic: false for a virtual adapter */
+struct tt_devenum_nic_info { std::string instance_id, desc, mfg, service; };
+bool tt_devenum_nic(const std::string &ifname, tt_devenum_nic_info &out);
+std::string tt_devenum_disk_id(const std::string &vendor, const std::string &model, const std::string &block);
+/* display.cpp: vendor and device names from pci.ids ("" when unknown) */
+void tt_pci_names(uint16_t ven, uint16_t dev, char *vname, size_t vn, char *dname, size_t dn);
 
 /* d3dkmt.cpp <-> spawn.cpp: cross-process NT handle bundle export/import for TT_OBJ_CUSTOM (TT_KMT_NT_KIND). */
 inline constexpr int TT_KMT_NT_KIND = 0x4B4D5453; /* "KMTS" */

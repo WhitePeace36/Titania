@@ -582,6 +582,27 @@ static std::vector<dimm> memory_devices()
     r.erase(std::remove_if(r.begin(), r.end(), [](const dimm &d) { return !d.size; }), r.end());
     return r;
 }
+/* the modules Win32_PhysicalMemory and SMBIOS type 17 report alike: memory_devices() (bug: Manufacturer and PartNumber
+ * always "", a sandbox's sign), without them one module of all memory; what a module does not say: "Unknown" strings,
+ * Windows' default locators, a serial from the machine id, 3200 MT/s */
+static std::vector<dimm> memory_modules(uint64_t total)
+{
+    std::vector<dimm> ds = memory_devices();
+    if (ds.empty()) ds.push_back({});
+    for (size_t i = 0; i < ds.size(); i++) {
+        dimm &d = ds[i];
+        std::string n = std::to_string(i);
+        if (!d.size) d.size = total;
+        if (d.mfg.empty()) d.mfg = "Unknown";
+        if (d.part.empty()) d.part = "Unknown";
+        if (d.serial.empty()) d.serial = hexs(machine_hash(i ? ("ram" + n).c_str() : "ram"), 8);
+        if (d.bank.empty()) d.bank = "BANK " + n;
+        if (d.locator.empty()) d.locator = "DIMM " + n;
+        if (!d.speed) d.speed = 3200;
+        if (!d.conf_speed) d.conf_speed = d.speed;
+    }
+    return ds;
+}
 /* SMBIOS type 17's memory type by dmidecode's name (Win32_PhysicalMemory.SMBIOSMemoryType); 26 (DDR4) when unknown */
 static int smbios_memory_type(const std::string &t)
 {
@@ -589,6 +610,30 @@ static int smbios_memory_type(const std::string &t)
         { "DDR", 18 }, { "DDR2", 19 }, { "DDR3", 24 }, { "DDR4", 26 }, { "LPDDR3", 29 }, { "LPDDR4", 30 }, { "DDR5", 34 }, { "LPDDR5", 35 } };
     for (const auto &x : types) if (t == x.name) return x.v;
     return 26;
+}
+/* the present devices of a setup class by instance ID, as SetupDi lists them (devenum.cpp) */
+static std::vector<std::string> class_instances(const GUID &cls)
+{
+    struct devinfo { DWORD cb; GUID cls; DWORD inst; ULONG_PTR res; };
+    typedef HANDLE (WINAPI *gcd_t)(const GUID *, LPCWSTR, HANDLE, DWORD);
+    typedef BOOL (WINAPI *edi_t)(HANDLE, DWORD, devinfo *);
+    typedef BOOL (WINAPI *gid_t)(HANDLE, devinfo *, LPWSTR, DWORD, DWORD *);
+    typedef BOOL (WINAPI *dil_t)(HANDLE);
+    std::vector<std::string> r;
+    auto gcd = (gcd_t)tt_builtin_lookup("setupapi", "SetupDiGetClassDevsW");
+    auto edi = (edi_t)tt_builtin_lookup("setupapi", "SetupDiEnumDeviceInfo");
+    auto gid = (gid_t)tt_builtin_lookup("setupapi", "SetupDiGetDeviceInstanceIdW");
+    auto dil = (dil_t)tt_builtin_lookup("setupapi", "SetupDiDestroyDeviceInfoList");
+    if (!gcd || !edi || !gid || !dil) return r;
+    HANDLE h = gcd(&cls, nullptr, nullptr, 2 /* DIGCF_PRESENT */);
+    if (h == INVALID_HANDLE_VALUE) return r;
+    devinfo d;
+    for (DWORD i = 0; d.cb = sizeof d, edi(h, i, &d); i++) {
+        WCHAR id[512];
+        if (gid(h, &d, id, 512, nullptr)) { tt::U8 u(id); if (u.c_str()) r.push_back(u.c_str()); }
+    }
+    dil(h);
+    return r;
 }
 /* the monitor's instance ID as SetupDi and EnumDisplayDevices name it (display.cpp) */
 static std::string monitor_instance(int i)
@@ -793,7 +838,7 @@ static void collect(const std::string &cls, std::vector<object> &out)
                 add_s(o, "FirmwareRevision", dk.firmware);
                 add_s(o, "InterfaceType", dk.bus == 7 ? "USB" : nvme ? "SCSI" : "IDE");
                 add_s(o, "MediaType", dk.removable ? "Removable Media" : "Fixed hard disk media");
-                add_s(o, "PNPDeviceID", std::string(nvme ? "SCSI\\DISK&VEN_NVME&PROD_" : "SCSI\\DISK&VEN_&PROD_") + model + "\\" + tt_fp::disk_instance(n));
+                add_s(o, "PNPDeviceID", tt_devenum_disk_id(dk.vendor, model, n));   /* SetupDi's DiskDrive node */
                 add_s(o, "Manufacturer", "(Standard disk drives)");
                 add_u64(o, "Size", size);
                 add_i(o, "Index", idx);
@@ -872,7 +917,12 @@ static void collect(const std::string &cls, std::vector<object> &out)
             bool up = tt_fp::read_line(base + "/operstate") == "up";
             for (auto &c : mac) c = (char)toupper((unsigned char)c);
             bool wifi = !n.compare(0, 2, "wl");
-            std::string desc = wifi ? "Wireless Network Adapter" : "Ethernet Adapter";
+            /* a physical adapter as SetupDi has it (devenum.cpp: pci.ids name, Linux driver; bug: "Ethernet Adapter" and
+             * Intel's e1dexpress for every one) */
+            tt_devenum_nic_info hw;
+            if (physical && !tt_devenum_nic(n, hw)) physical = false;
+            std::string desc = physical ? hw.desc : wifi ? "Wireless Network Adapter" : "Ethernet Adapter";
+            std::string service = physical ? hw.service : "e1i65x64";
             std::string conn_id = wifi
                 ? (++wifi_idx == 1 ? std::string("Wi-Fi") : "Wi-Fi " + std::to_string(wifi_idx))
                 : (++eth_idx == 1 ? std::string("Ethernet") : "Ethernet " + std::to_string(eth_idx));
@@ -883,6 +933,7 @@ static void collect(const std::string &cls, std::vector<object> &out)
             add_s(o, "Caption", cap + desc);
             add_i(o, "Index", idx);
             add_i(o, "InterfaceIndex", idx);
+            add_s(o, "ServiceName", service);
             unsigned char g[16]; tt_fp::adapter_guid(n, g);   /* GetAdaptersAddresses' AdapterName (was a GUID of its own) */
             add_s(o, "SettingID", tt_fp::guid_string(g));
             if (o.cls == "Win32_NetworkAdapter") {
@@ -891,19 +942,8 @@ static void collect(const std::string &cls, std::vector<object> &out)
                 add_s(o, "NetConnectionID", conn_id);
                 add_s(o, "DeviceID", std::to_string(idx));
                 add_s(o, "GUID", tt_fp::guid_string(g));
-                /* a PCI adapter's own IDs, the function's (a virtio NIC's device is its child: device/..), as SetupDi
-                 * names it (bug: VEN_8086&DEV_0000 for every one); one without them (a fake host's, USB) as before */
-                std::string pci = "PCI\\VEN_8086&DEV_0000";
-                if (physical) for (const char *d : { "/device/", "/device/../" }) {
-                    auto hex = [&](const char *f) { return strtoul(tt_fp::read_line(base + d + f).c_str(), nullptr, 16); };
-                    if (tt_fp::read_line(base + d + "subsystem_vendor").empty()) continue;
-                    char b[96];
-                    snprintf(b, sizeof b, "PCI\\VEN_%04lX&DEV_%04lX&SUBSYS_%04lX%04lX&REV_%02lX", hex("vendor") & 0xFFFF, hex("device") & 0xFFFF,
-                             hex("subsystem_device") & 0xFFFF, hex("subsystem_vendor") & 0xFFFF, hex("revision") & 0xFF);
-                    pci = b;
-                    break;
-                }
-                add_s(o, "PNPDeviceID", physical ? pci + "\\" + hexs(machine_hash(n.c_str()), 8) : "ROOT\\NET\\0000");
+                add_s(o, "PNPDeviceID", physical ? hw.instance_id : "ROOT\\NET\\0000");
+                if (physical && !hw.mfg.empty()) add_s(o, "Manufacturer", hw.mfg);
                 add_s(o, "AdapterType", "Ethernet 802.3");
                 add_i(o, "AdapterTypeId", 0, CIM_UINT16);
                 add_b(o, "PhysicalAdapter", physical);
@@ -913,7 +953,6 @@ static void collect(const std::string &cls, std::vector<object> &out)
             } else {
                 add_b(o, "IPEnabled", up);
                 add_b(o, "DHCPEnabled", true);
-                add_s(o, "ServiceName", physical ? "e1dexpress" : "e1i65x64");
                 std::vector<std::string> ips;
                 if (ifas) {
                     auto add_ip = [&](const char *s) {
@@ -991,16 +1030,18 @@ static void collect(const std::string &cls, std::vector<object> &out)
         int hz = (m && m->refresh_mhz > 0) ? (m->refresh_mhz + 500) / 1000 : 60;
         if (hz <= 0) hz = 60;
         for (const tt_display_adapter &a : ads) {
+            tt_display_driver drv = tt_display_driver_of(a);   /* what its driver key in devenum.cpp has */
             object o; o.cls = "Win32_VideoController";
             add_s(o, "Name", a.name);
             add_s(o, "Caption", a.name);
             add_s(o, "Description", a.name);
             add_s(o, "VideoProcessor", a.name);
-            add_s(o, "AdapterCompatibility", a.vendor);
+            add_s(o, "AdapterCompatibility", drv.mfg);
             add_s(o, "DeviceID", "VideoController" + std::to_string(out.size() + 1));
             add_s(o, "PNPDeviceID", tt_display_adapter_id(a));
-            add_s(o, "DriverVersion", "10.0.26100.1");                                  /* devenum.cpp's DriverVersion */
-            add_s(o, "DriverDate", "20060621000000.000000-000", CIM_DATETIME);           /* and DriverDateData */
+            add_s(o, "DriverVersion", drv.version);
+            add_s(o, "DriverDate", drv.cim_date, CIM_DATETIME);
+            add_s(o, "InfFilename", drv.inf);
             add_i(o, "AdapterRAM", a.vram_total >= 0xFFFFFFFFull ? 0xFFF00000ll : (long long)a.vram_total);
             add_i(o, "CurrentHorizontalResolution", m ? m->logical_w : 1920);
             add_i(o, "CurrentVerticalResolution", m ? m->logical_h : 1080);
@@ -1017,10 +1058,8 @@ static void collect(const std::string &cls, std::vector<object> &out)
             out.push_back(o);
         }
     } else if (ieq(cls, "Win32_PhysicalMemory")) {
-        /* each module as SMBIOS has it (bug: Manufacturer and PartNumber always "", a sandbox's sign); without the table
-         * one module of all memory, its strings "Unknown" */
-        std::vector<dimm> ds = memory_devices();
-        if (ds.empty()) ds.push_back({});
+        /* each module as SMBIOS type 17 has it (smbios_table) */
+        std::vector<dimm> ds = memory_modules(total);
         for (size_t i = 0; i < ds.size(); i++) {
             const dimm &d = ds[i];
             std::string n = std::to_string(i);
@@ -1031,14 +1070,14 @@ static void collect(const std::string &cls, std::vector<object> &out)
             add_s(o, "Description", "Physical Memory");
             add_null(o, "Status", CIM_STRING);
             add_null(o, "Version", CIM_STRING);
-            add_u64(o, "Capacity", d.size ? d.size : total);
-            add_s(o, "Manufacturer", d.mfg.empty() ? "Unknown" : d.mfg);
-            add_s(o, "PartNumber", d.part.empty() ? "Unknown" : d.part);
-            add_s(o, "SerialNumber", d.serial.empty() ? hexs(machine_hash(i ? ("ram" + n).c_str() : "ram"), 8) : d.serial);
-            add_s(o, "BankLabel", d.bank.empty() ? "BANK " + n : d.bank);
-            add_s(o, "DeviceLocator", d.locator.empty() ? "DIMM " + n : d.locator);
-            add_i(o, "Speed", d.speed ? d.speed : 3200);
-            add_i(o, "ConfiguredClockSpeed", d.conf_speed ? d.conf_speed : d.speed ? d.speed : 3200);
+            add_u64(o, "Capacity", d.size);
+            add_s(o, "Manufacturer", d.mfg);
+            add_s(o, "PartNumber", d.part);
+            add_s(o, "SerialNumber", d.serial);
+            add_s(o, "BankLabel", d.bank);
+            add_s(o, "DeviceLocator", d.locator);
+            add_i(o, "Speed", d.speed);
+            add_i(o, "ConfiguredClockSpeed", d.conf_speed);
             add_i(o, "MemoryType", 0, CIM_UINT16);
             add_i(o, "SMBIOSMemoryType", smbios_memory_type(d.type));
             add_i(o, "FormFactor", d.form == "SODIMM" ? 12 : 8, CIM_UINT16);
@@ -1079,50 +1118,62 @@ static void collect(const std::string &cls, std::vector<object> &out)
             out.push_back(o);
         }
     } else if (ieq(cls, "Win32_PointingDevice")) {
+        /* each mouse SetupDi has (bug: one made-up Microsoft mouse); without one (no HID mouse readable) that one, as before */
+        static const GUID mouse_class = { 0x4d36e96f, 0xe325, 0x11ce, { 0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18 } };
+        std::vector<std::string> ids = class_instances(mouse_class);
+        if (ids.empty()) ids.push_back("HID\\VID_045E&PID_00CB\\6&1A2B3C4D&0&0000");
         std::string comp = hostname_upper();
-        object o; o.cls = "Win32_PointingDevice";
-        add_s(o, "Name", "HID-compliant mouse");
-        add_s(o, "Caption", "HID-compliant mouse");
-        add_s(o, "Description", "HID-compliant mouse");
-        add_s(o, "HardwareType", "HID-compliant mouse");
-        add_s(o, "Manufacturer", "Microsoft");
-        add_s(o, "DeviceID", "HID\\VID_045E&PID_00CB\\6&1A2B3C4D&0&0000");
-        add_s(o, "PNPDeviceID", "HID\\VID_045E&PID_00CB\\6&1A2B3C4D&0&0000");
-        add_s(o, "Status", "OK");
-        add_i(o, "Availability", 3, CIM_UINT16);
-        add_i(o, "ConfigManagerErrorCode", 0);
-        add_b(o, "ConfigManagerUserConfig", false);
-        add_i(o, "DeviceInterface", 162, CIM_UINT16);
-        add_i(o, "PointingType", 2, CIM_UINT16);
-        add_i(o, "NumberOfButtons", 3, CIM_UINT8);
-        add_i(o, "Handedness", 2, CIM_UINT16);
-        add_b(o, "IsLocked", false);
-        add_b(o, "PowerManagementSupported", false);
-        add_i(o, "SampleRate", 125);
-        add_s(o, "SystemName", comp);
-        add_s(o, "CreationClassName", "Win32_PointingDevice");
-        add_s(o, "SystemCreationClassName", "Win32_ComputerSystem");
-        out.push_back(o);
+        for (const std::string &id : ids) {
+            object o; o.cls = "Win32_PointingDevice";
+            add_s(o, "Name", "HID-compliant mouse");
+            add_s(o, "Caption", "HID-compliant mouse");
+            add_s(o, "Description", "HID-compliant mouse");
+            add_s(o, "HardwareType", "HID-compliant mouse");
+            add_s(o, "Manufacturer", "Microsoft");
+            add_s(o, "DeviceID", id);
+            add_s(o, "PNPDeviceID", id);
+            add_s(o, "Status", "OK");
+            add_i(o, "Availability", 3, CIM_UINT16);
+            add_i(o, "ConfigManagerErrorCode", 0);
+            add_b(o, "ConfigManagerUserConfig", false);
+            add_i(o, "DeviceInterface", 162, CIM_UINT16);
+            add_i(o, "PointingType", 2, CIM_UINT16);
+            add_i(o, "NumberOfButtons", 3, CIM_UINT8);
+            add_i(o, "Handedness", 2, CIM_UINT16);
+            add_b(o, "IsLocked", false);
+            add_b(o, "PowerManagementSupported", false);
+            add_i(o, "SampleRate", 125);
+            add_s(o, "SystemName", comp);
+            add_s(o, "CreationClassName", "Win32_PointingDevice");
+            add_s(o, "SystemCreationClassName", "Win32_ComputerSystem");
+            out.push_back(o);
+        }
     } else if (ieq(cls, "Win32_Keyboard")) {
+        /* each keyboard SetupDi has, as Win32_PointingDevice */
+        static const GUID keyboard_class = { 0x4d36e96b, 0xe325, 0x11ce, { 0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18 } };
+        std::vector<std::string> ids = class_instances(keyboard_class);
+        if (ids.empty()) ids.push_back("HID\\VID_045E&PID_0750\\6&1A2B3C4D&0&0000");
         std::string comp = hostname_upper();
-        object o; o.cls = "Win32_Keyboard";
-        add_s(o, "Name", "Enhanced (101- or 102-key)");
-        add_s(o, "Caption", "Enhanced (101- or 102-key)");
-        add_s(o, "Description", "HID Keyboard Device");
-        add_s(o, "DeviceID", "HID\\VID_045E&PID_0750\\6&1A2B3C4D&0&0000");
-        add_s(o, "PNPDeviceID", "HID\\VID_045E&PID_0750\\6&1A2B3C4D&0&0000");
-        add_s(o, "Layout", "00000409");
-        add_i(o, "NumberOfFunctionKeys", 12, CIM_UINT16);
-        add_s(o, "Status", "OK");
-        add_i(o, "Availability", 3, CIM_UINT16);
-        add_i(o, "ConfigManagerErrorCode", 0);
-        add_b(o, "ConfigManagerUserConfig", false);
-        add_b(o, "IsLocked", false);
-        add_b(o, "PowerManagementSupported", false);
-        add_s(o, "SystemName", comp);
-        add_s(o, "CreationClassName", "Win32_Keyboard");
-        add_s(o, "SystemCreationClassName", "Win32_ComputerSystem");
-        out.push_back(o);
+        for (const std::string &id : ids) {
+            object o; o.cls = "Win32_Keyboard";
+            add_s(o, "Name", "Enhanced (101- or 102-key)");
+            add_s(o, "Caption", "Enhanced (101- or 102-key)");
+            add_s(o, "Description", "HID Keyboard Device");
+            add_s(o, "DeviceID", id);
+            add_s(o, "PNPDeviceID", id);
+            add_s(o, "Layout", "00000409");
+            add_i(o, "NumberOfFunctionKeys", 12, CIM_UINT16);
+            add_s(o, "Status", "OK");
+            add_i(o, "Availability", 3, CIM_UINT16);
+            add_i(o, "ConfigManagerErrorCode", 0);
+            add_b(o, "ConfigManagerUserConfig", false);
+            add_b(o, "IsLocked", false);
+            add_b(o, "PowerManagementSupported", false);
+            add_s(o, "SystemName", comp);
+            add_s(o, "CreationClassName", "Win32_Keyboard");
+            add_s(o, "SystemCreationClassName", "Win32_ComputerSystem");
+            out.push_back(o);
+        }
     } else if (ieq(cls, "Win32_SystemEnclosure")) {
         object o; o.cls = "Win32_SystemEnclosure";
         int ct = atoi(dmi("chassis_type").c_str());
@@ -5349,7 +5400,8 @@ TT_EXPORTS("wbemprox", wbemprox,
 
 /* The raw table is readable only by root (/sys/firmware/dmi/tables/DMI), so the structures are built
  * from /sys/class/dmi/id like the WMI classes above (same serials and UUID): BIOS (0), system (1),
- * baseboard (2), chassis (3), processor (4), end (127), SMBIOS 3.0, behind the RawSMBIOSData header.
+ * baseboard (2), chassis (3), processor (4), memory array (16) and its modules (17, Win32_PhysicalMemory's),
+ * end (127), SMBIOS 3.0, behind the RawSMBIOSData header.
  * Bug: GetSystemFirmwareTable was a stub returning 0, so programs that build a hardware id from
  * SMBIOS (4Classic's TClient sends the system UUID at login) got an empty value. */
 namespace {
@@ -5379,6 +5431,7 @@ unsigned char str_ref(std::vector<std::string> &strs, const std::string &s)
     return n;
 }
 void put16(std::vector<unsigned char> &f, size_t o, unsigned v) { f[o] = (unsigned char)v; f[o + 1] = (unsigned char)(v >> 8); }
+void put32(std::vector<unsigned char> &f, size_t o, uint32_t v) { put16(f, o, v & 0xFFFF); put16(f, o + 2, v >> 16); }
 std::vector<unsigned char> smbios_table()
 {
     smbios_builder b;
@@ -5470,6 +5523,42 @@ std::vector<unsigned char> smbios_table()
         put16(f, 0x26, ch);
         put16(f, 0x2A, nc); put16(f, 0x2C, nc); put16(f, 0x2E, nt);
         b.add(f, s);
+    }
+    {   /* type 16: the memory array, and type 17 for each module in it (bug: neither, while Win32_PhysicalMemory had modules) */
+        tt_mem mem; tt_mem_snapshot(&mem);
+        std::vector<dimm> ds = memory_modules(mem.total);
+        uint64_t sum = 0;
+        for (const dimm &d : ds) sum += d.size;
+        std::vector<unsigned char> f(0x17, 0);
+        f[0] = 16;
+        f[4] = 3; f[5] = 3; f[6] = 3;   /* system board, system memory, no error correction */
+        uint64_t kb = sum >> 10;
+        put32(f, 7, kb < 0x80000000ull ? (uint32_t)kb : 0x80000000u);   /* else in the extended maximum capacity */
+        put16(f, 0x0B, 0xFFFE);          /* no error information */
+        put16(f, 0x0D, (unsigned)std::min<size_t>(ds.size(), 0xFFFF));
+        if (kb >= 0x80000000ull) for (int i = 0; i < 8; i++) f[0x0F + i] = (unsigned char)(sum >> (8 * i));
+        WORD array = b.add(f, {});
+        for (const dimm &d : ds) {
+            std::vector<unsigned char> m(0x28, 0); std::vector<std::string> s;
+            m[0] = 17;
+            put16(m, 4, array);
+            put16(m, 6, 0xFFFE);
+            put16(m, 8, 64); put16(m, 0x0A, 64);   /* total and data width */
+            uint64_t mb = d.size >> 20;
+            put16(m, 0x0C, mb < 0x7FFF ? (unsigned)mb : 0x7FFF);   /* else in the extended size */
+            if (mb >= 0x7FFF) put32(m, 0x1C, (uint32_t)std::min<uint64_t>(mb, 0x7FFFFFFF));
+            m[0x0E] = d.form == "SODIMM" ? 0x0D : 0x09;
+            m[0x10] = str_ref(s, d.locator);
+            m[0x11] = str_ref(s, d.bank);
+            m[0x12] = (unsigned char)smbios_memory_type(d.type);
+            put16(m, 0x13, 0x0080);   /* synchronous */
+            put16(m, 0x15, std::min(d.speed, 0xFFFEu));
+            m[0x17] = str_ref(s, d.mfg);
+            m[0x18] = str_ref(s, d.serial);
+            m[0x1A] = str_ref(s, d.part);
+            put16(m, 0x20, std::min(d.conf_speed, 0xFFFEu));
+            b.add(m, s);
+        }
     }
     {   /* type 127: end of table */
         std::vector<unsigned char> f(4, 0); f[0] = 127;
