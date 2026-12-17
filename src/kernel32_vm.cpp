@@ -1703,6 +1703,62 @@ static void *map_aligned(void *hint, size_t size, int prot, int flags_extra)
     return al;
 }
 
+#ifdef __i386__
+/* A large-address-aware 32-bit program may use all 4 GiB, but Windows (WOW64) hands memory out bottom-up: it lies
+ * below 2 GiB until that is full. Linux places top-down from 0xF7xxxxxx, so every VirtualAlloc and heap block was
+ * above 2 GiB, which code that keeps a pointer in 31 bits does not survive (mio puts a named pipe's token, a tokio
+ * pointer, into the completion key as token << 1 | 1: tokio's named-pipe tests crashed on the cut-off address).
+ * The next free 64 KiB-aligned gap below 2 GiB (next fit, then once more from the bottom); NULL: none there (the
+ * kernel places it). At most 4096 mappings looked at per call (out of budget: the next call goes on from there);
+ * after a full scan found nothing, the next 64 requests as large go to the kernel at once (a program that has filled
+ * the low 2 GiB does not pay a scan per allocation) until a VM free below 2 GiB (vm_low_freed). mem_lock held.
+ * shortcut: without PROCMAP_QUERY (kernels before 6.11) the kernel places it; parse /proc/self/maps if that matters. */
+static uintptr_t vm_low_next = 0x10000;
+static unsigned vm_low_skip; static uintptr_t vm_low_miss;
+static uintptr_t vm_exe_lo, vm_exe_hi;   /* the program's image at its preferred base (tt_address_space_init): Windows maps it
+                                          * before anything else, so what the runtime allocates first must not take it */
+static void *map_low(size_t size, int prot)
+{
+    constexpr uintptr_t top = 0x80000000u;
+    uintptr_t span = up64k(size);
+    if (tt_max_app_address() < top || span < size || span > top - 0x10000) return NULL;   /* not large-address-aware: below 2 GiB already */
+    if (vm_low_skip && span >= vm_low_miss) { vm_low_skip--; return NULL; }
+    int budget = 4096;
+    for (int pass = 0; pass < 2; pass++) {
+        uintptr_t a = pass ? 0x10000 : vm_low_next, stop = pass ? vm_low_next : top;
+        while (a < stop && span <= top - a && budget-- > 0) {
+            if (a < vm_exe_hi && a + span > vm_exe_lo) { a = up64k(vm_exe_hi); continue; }
+            tt_host_vma_info v;
+            int r = tt_host_vma(a, true, &v);
+            if (r < 0) return NULL;
+            if (!r || v.lo >= a + span) {   /* [a, a + span) is free */
+                void *p = mmap((void *)a, size, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE | MAP_NORESERVE, -1, 0);
+                if (p == (void *)a) { vm_low_next = a + span; return p; }
+                if (p != MAP_FAILED) { munmap(p, size); return NULL; }   /* a kernel without MAP_FIXED_NOREPLACE */
+                if (errno != EEXIST) return NULL;
+                continue;   /* a host thread mapped there meanwhile: look again */
+            }
+            if (v.hi >= top) break;
+            a = up64k(v.hi);
+        }
+        if (budget < 0) {   /* not a full scan (bug: it tripped the skip, and with many low mappings no request was ever placed low again) */
+            vm_low_next = a < top ? a : 0x10000;
+            return NULL;
+        }
+    }
+    vm_low_skip = 64; vm_low_miss = span;
+    return NULL;
+}
+#endif
+/* [lo, ...) was freed: map_low may find room below 2 GiB again. mem_lock held. */
+static inline void vm_low_freed(uintptr_t lo)
+{
+#ifdef __i386__
+    if (lo < 0x80000000u) vm_low_skip = 0;
+#else
+    (void)lo;
+#endif
+}
 /* Anonymous private memory for the program, mem_lock held: size bytes (pages) at addr (a 64 KiB boundary), or,
  * without one, placed inside [lo, hi] on an align boundary. An allocation owns the rest of its last 64 KiB
  * unit, as on Windows. NULL: errno is EEXIST when the address is taken, else ENOMEM. */
@@ -1736,6 +1792,9 @@ static void *vm_map_locked(void *addr, size_t size, int prot, bool top_down, uin
             return (void *)a;
         }
     }
+#ifdef __i386__
+    if (!a && !top_down && !bounded) if (void *p = map_low(size, prot)) return p;
+#endif
     return map_aligned(addr, size, prot, 0);   /* no pools, or an address outside them: wherever the kernel has room */
 }
 /* give memory from vm_map_locked back (all of it). anon: nothing but the anonymous memory of vm_map_locked was
@@ -1757,6 +1816,7 @@ static bool region_overlaps_locked(uintptr_t lo, uintptr_t hi)
 static void vm_release_subrange_locked(uint8_t *a, size_t sz, bool anon)
 {
     uintptr_t lo = (uintptr_t)a, hi = lo + sz;
+    vm_low_freed(lo);
     uintptr_t u_lo = lo & ~(uintptr_t)0xFFFFu, u_hi = up64k(hi);
     /* O(1) fast paths: outside every pool, or inside one pool with no surviving region in its 64 KiB units */
     int pool = vm_npool ? vm_pool_of(u_lo, u_hi) : -1;
@@ -1797,6 +1857,7 @@ static void vm_release_subrange_locked(uint8_t *a, size_t sz, bool anon)
 static void vm_unmap_locked(void *addr, size_t size, bool anon = false)
 {
     uintptr_t a = (uintptr_t)addr, e = up64k(a + size);
+    vm_low_freed(a);
     if (vm_npool && vm_pool_of(a, e) >= 0) {
         /* A free range of a pool must be a fresh reservation: vm_map_locked only changes its protection. Bug: a
          * failed re-reservation (ENOMEM: the kernel's limit on the number of mappings, when the range has to be cut
@@ -4381,12 +4442,18 @@ void tt_address_space_init(const char *exe, char **argv)
     leave_legacy_layout(argv);
     const char *force = getenv("PROTON_FORCE_LARGE_ADDRESS_AWARE");
     bool laa = force && *force && strcmp(force, "0");
-    int fd = laa ? -1 : open(exe, O_RDONLY | O_CLOEXEC);
+    int fd = open(exe, O_RDONLY | O_CLOEXEC);
     if (fd >= 0) {
         uint8_t h[0x40]; uint32_t pe = 0; uint8_t fh[24];
         if (pread_eintr(fd, h, sizeof h, 0) == (ssize_t)sizeof h && h[0] == 'M' && h[1] == 'Z' && (pe = *(uint32_t *)(h + 0x3C), true) &&
-            pread_eintr(fd, fh, sizeof fh, pe) == (ssize_t)sizeof fh && !memcmp(fh, "PE\0\0", 4))
-            laa = *(uint16_t *)(fh + 4 + 18) & 0x20;   /* IMAGE_FILE_LARGE_ADDRESS_AWARE */
+            pread_eintr(fd, fh, sizeof fh, pe) == (ssize_t)sizeof fh && !memcmp(fh, "PE\0\0", 4)) {
+            laa = laa || (*(uint16_t *)(fh + 4 + 18) & 0x20);   /* IMAGE_FILE_LARGE_ADDRESS_AWARE */
+            uint32_t base = 0, size = 0;   /* ImageBase, SizeOfImage (PE32 optional header +28, +56) */
+            if (pread_eintr(fd, &base, 4, (off_t)pe + 24 + 28) == 4 && pread_eintr(fd, &size, 4, (off_t)pe + 24 + 56) == 4 &&
+                base >= 0x10000u && size && size <= 0x80000000u - base) {
+                vm_exe_lo = base; vm_exe_hi = up64k((uintptr_t)base + size);
+            }
+        }
         /* a GUI program: most engines load their renderer through a DLL of their own or by name, which the
          * program's import table does not show */
         uint16_t subsystem = 0;

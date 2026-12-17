@@ -100,7 +100,10 @@ process and its children always see each other.
 - **Address space of 32-bit programs**: without `IMAGE_FILE_LARGE_ADDRESS_AWARE` the upper 2 GiB of the
   process are reserved before anything is mapped for the program (`tt_address_space_init`), so the
   kernel places every mapping (heaps, stacks, images, views, driver buffers) below 0x7FFF0000;
-  large-address-aware programs (and `PROTON_FORCE_LARGE_ADDRESS_AWARE`) get all 4 GiB.
+  large-address-aware programs (and `PROTON_FORCE_LARGE_ADDRESS_AWARE`) get all 4 GiB, but, as on Windows, memory
+  the runtime places for them (VirtualAlloc, the heap, views; not `MEM_TOP_DOWN`) goes bottom-up below 2 GiB first
+  (`map_low`: next fit via `PROCMAP_QUERY`, the EXE's image range kept free) and above only when that is full: code
+  that keeps pointers in 31 bits (mio's named-pipe completion keys) breaks on 0xF2xxxxxx addresses.
 - **Address space of 64-bit programs** (`kernel32_vm.cpp`, `tt_address_space_init`): Windows places memory
   bottom-up, so data of a 64-bit program lies low (below 4 GiB, or from a random start at 1-2 TB when the
   executable is linked `/HIGHENTROPYVA`); only `MEM_TOP_DOWN` memory and relocated images lie at the top.

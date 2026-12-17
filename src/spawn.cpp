@@ -242,6 +242,7 @@ static constexpr uint32_t TT_SPAWN_STD_EXPLICIT = 2048u; /* 1024 is TT_SPAWN_PAR
 static constexpr uint32_t TT_INH_HFLAGS_PRESENT = 1u << 26;
 
 void tt_std_handle_adopt(int i, HANDLE h);   /* file.cpp */
+void tt_pipe_shared(tt_object *o);           /* pipe.cpp */
 static void job_export_state(const void *data, uint64_t *a, uint64_t *b);
 static tt_object *job_import_state(uint64_t a, uint64_t b);
 /* *fd_out is -2 on false when the object could be exported but its fd not copied (out of descriptors) */
@@ -1215,8 +1216,9 @@ int fd_of(HANDLE h)
     if (h == (HANDLE)(LONG_PTR)-10 || h == (HANDLE)(LONG_PTR)-11 || h == (HANDLE)(LONG_PTR)-12) h = tt_std_handle(-(int)(LONG_PTR)h - 10);
     tt::Ref o = tt::handle(h, 0);
     if (!o) return -1;
-    if (o->type == TT_OBJ_FILE) return o->u.file.fd;
-    return -1;
+    if (o->type != TT_OBJ_FILE) return -1;
+    if (o->u.file.pipe) tt_pipe_shared(o.get());   /* the child's standard handle shares the socket */
+    return o->u.file.fd;
 }
 ws env_block_of_parent()
 {

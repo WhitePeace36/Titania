@@ -44,6 +44,7 @@ typedef void (WINAPI *completion_t)(DWORD, DWORD, void *);
 constexpr DWORD ST_PENDING = 0x103, ST_CANCELLED = 0xC0000120, ST_END_OF_FILE = 0xC0000011;
 
 void *tt_uring_reaper(void *);
+void tt_cancel_finishing(bool begin);   /* iocp.cpp */
 
 namespace {
 struct op {
@@ -291,15 +292,18 @@ void *tt_uring_reaper(void *)
                         if (sr == SUBMIT_OK) continue;
                         if (sr != SUBMIT_CANCELLED && __builtin_expect(tt_debug >= 2, 0))
                             TT_TRACE("uring: poll re-arm submit failed fd=%d -> STATUS_INSUFFICIENT_RESOURCES\n", x->fd);
-                        status = sr == SUBMIT_CANCELLED ? ST_CANCELLED : 0xC000009A;   /* STATUS_INSUFFICIENT_RESOURCES */
+                        status = sr == SUBMIT_CANCELLED ? __atomic_load_n(&x->cancel_status, __ATOMIC_RELAXED) : 0xC000009A;   /* STATUS_INSUFFICIENT_RESOURCES */
                     }
                 }
+                bool cancelled;
                 {
                     tt::ScopedLock l(lock);
                     erase_pending_locked(x);
+                    if ((cancelled = __atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE))) tt_cancel_finishing(true);
                 }
                 finish(x, status, bytes);
                 if (x->done) x->done(x->ctx);
+                if (cancelled) tt_cancel_finishing(false);   /* (iocp.cpp's cancel_wait) */
                 tt_object_release(x->o);
                 delete x;
                 continue;
@@ -467,10 +471,12 @@ bool tt_uring_poll(HANDLE h, tt_object *o, void *ovp, int fd, short events, comp
         pending.emplace(x->id, x);
         sr = submit_locked(IORING_OP_POLL_ADD, fd, 0, 0, 0, x->id, (unsigned)events, x);
         if (sr != SUBMIT_OK) erase_pending_locked(x);
+        if (sr == SUBMIT_CANCELLED) tt_cancel_finishing(true);   /* cancelled during the SQ-full backoff: cancel_wait waits for it */
     }
     if (sr == SUBMIT_CANCELLED) {
-        finish(x, ST_CANCELLED, 0);
+        finish(x, __atomic_load_n(&x->cancel_status, __ATOMIC_RELAXED), 0);
         if (x->done) x->done(x->ctx);
+        tt_cancel_finishing(false);
         tt_object_release(o); delete x;
         return true;
     }
@@ -485,6 +491,16 @@ bool tt_uring_poll(HANDLE h, tt_object *o, void *ovp, int fd, short events, comp
     return true;
 }
 
+/* iocp.cpp's cancel_wait: a cancelled request of the object (only: issued by that thread) that has not completed yet */
+bool tt_uring_cancel_busy(tt_object *o, void *ov, tt_thread *only)
+{
+    if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) <= 0) return false;
+    tt::ScopedLock l(lock);
+    for (auto &kv : pending)
+        if (op *x = kv.second; x->o == o && (!ov || x->ov == ov) && (!only || x->issuer == only->serial) && __atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE))
+            return true;
+    return false;
+}
 /* CancelIo/CancelIoEx: true if a pending request of the object matched (only: issued by that thread) */
 bool tt_uring_cancel(HANDLE h, tt_object *o, void *ov, tt_thread *only, DWORD status)
 {

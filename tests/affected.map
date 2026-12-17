@@ -3079,3 +3079,10 @@ src/oleaut32_num.cpp      ^(oleaut32|wave_1073_wine_conf_ole_rpc)\b
 src/oleaut32_var.cpp      ^(oleaut32|wave_1073_wine_conf_ole_rpc)\b
 src/ole32_ole.cpp         ^(comrt|com_conformance_586|wave_1073_wine_conf_ole_rpc)\b
 src/com_runtime.cpp       ^(comrt|com_conformance_586|comlocal|marshal|wave_1073_wine_conf_ole_rpc)\b
+# wave_1080: mio/tokio named pipes on i386: low placement for large-address-aware programs, synchronous pipe cancel, disconnect at last close
+tests/wave_1080_tokio_x86_namedpipe.c ^wave_1080_tokio_x86_namedpipe\b
+src/kernel32_vm.cpp       ^(addrspace|wave_1080_tokio_x86_namedpipe)\b
+src/iocp.cpp              ^(iocp|pipe|wave_1080_tokio_x86_namedpipe)\b
+src/uring.cpp             ^wave_1080_tokio_x86_namedpipe\b
+src/pipe.cpp              ^(pipe|wave_1080_tokio_x86_namedpipe)\b
+src/spawn.cpp             ^(process|wave_1080_tokio_x86_namedpipe)\b
