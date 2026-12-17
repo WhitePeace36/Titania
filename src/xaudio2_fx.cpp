@@ -31,6 +31,7 @@ public:
     {
         if (!out) return E_POINTER;
         auto *p = (XAPO_REGISTRATION_PROPERTIES *)tt_heap_alloc(sizeof(XAPO_REGISTRATION_PROPERTIES), true);
+        if (!p) { *out = nullptr; return E_OUTOFMEMORY; }
         p->clsid = clsid_;
         for (int i = 0; name_[i] && i < 255; i++) p->FriendlyName[i] = (WCHAR)name_[i];
         p->MajorVersion = 1; p->Flags = flags_;

@@ -1893,6 +1893,7 @@ HRESULT WindowlessControl::GetCurrentImage(BYTE **dib)
     tt::ScopedLock l(r->frame_lock_);
     if (r->frame_.empty()) { *dib = nullptr; return E_FAIL; }
     BYTE *p = (BYTE *)co_alloc(r->dib_size());
+    if (!p) { *dib = nullptr; return E_OUTOFMEMORY; }
     r->make_dib(p);
     *dib = p;
     return S_OK;
@@ -2139,6 +2140,7 @@ HRESULT EvrDisplay::GetCurrentImage(BITMAPINFOHEADER_ *bih, BYTE **dib, DWORD *s
     tt::ScopedLock l(r->frame_lock_);
     if (r->frame_.empty()) return E_FAIL;
     BYTE *p = (BYTE *)co_alloc(r->dib_size());
+    if (!p) return E_OUTOFMEMORY;
     r->make_dib(p);
     memcpy(bih, p, sizeof *bih);
     *size = (DWORD)(r->dib_size() - sizeof *bih);

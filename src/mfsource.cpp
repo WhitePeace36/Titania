@@ -474,6 +474,9 @@ constexpr HRESULT MF_E_UNEXPECTED_ = (HRESULT)0xC00D36BB, MF_E_OPERATION_CANCELL
 /* MFCreateMFByteStreamOnStream: the IStream's position is the byte stream's, set before every call */
 class StreamByteStream final : public tt::Com<StreamByteStream, IMFByteStream_> {
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+    /* the IStream has one position: Seek + Read/Write + the pos_ update are one step, or concurrent
+     * (Begin)Read calls read the same bytes twice. Recursive like Windows' critical section. Taken before lock_. */
+    pthread_mutex_t io_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
     IStream_ *s_;
     QWORD pos_ = 0;
     StreamAttrs attrs_{ this };
@@ -583,20 +586,22 @@ public:
         if (!buf || (n && !tt_mem_writable(buf, n))) return E_INVALIDARG;
         if (got && !tt_mem_writable(got, sizeof(*got))) return E_POINTER;
         AddRef();
+        pthread_mutex_lock(&io_);
         QWORD pos = 0;
         { tt::ScopedLock l(lock_); pos = pos_; }
         ULONG done = 0;
         HRESULT hr = s_->Seek((int64_t)pos, 0 /* STREAM_SEEK_SET */, nullptr);
         if (hr >= 0) hr = s_->Read(buf, n, &done);
+        if (hr >= 0) {
+            if (done > n) done = n;
+            tt::ScopedLock l(lock_);
+            if (pos_ == pos) pos_ = pos + done;
+        }
+        pthread_mutex_unlock(&io_);
         if (hr < 0) {
             Release();
             if (got) *got = 0;
             return hr;
-        }
-        if (done > n) done = n;
-        {
-            tt::ScopedLock l(lock_);
-            if (pos_ == pos) pos_ = pos + done;
         }
         Release();
         if (got) *got = done;
@@ -619,20 +624,22 @@ public:
         if (!buf || (n && !tt_mem_readable(buf, n))) return E_INVALIDARG;
         if (written && !tt_mem_writable(written, sizeof(*written))) return E_POINTER;
         AddRef();
+        pthread_mutex_lock(&io_);
         QWORD pos = 0;
         { tt::ScopedLock l(lock_); pos = pos_; }
         ULONG done = 0;
         HRESULT hr = s_->Seek((int64_t)pos, 0 /* STREAM_SEEK_SET */, nullptr);
         if (hr >= 0) hr = s_->Write(buf, n, &done);
+        if (hr >= 0) {
+            if (done > n) done = n;
+            tt::ScopedLock l(lock_);
+            if (pos_ == pos) pos_ = pos + done;
+        }
+        pthread_mutex_unlock(&io_);
         if (hr < 0) {
             Release();
             if (written) *written = 0;
             return hr;
-        }
-        if (done > n) done = n;
-        {
-            tt::ScopedLock l(lock_);
-            if (pos_ == pos) pos_ = pos + done;
         }
         Release();
         if (written) *written = done;

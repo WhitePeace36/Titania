@@ -1872,11 +1872,12 @@ struct mixer {
     MixerEvents *events = nullptr; /* with a callback */
 };
 mixer *mixer_handles[64];
-mixer *mixer_from_handle(HANDLE h)
+/* the device ID of an open mixer handle, copied under the lock: mixerClose deletes the mixer right after */
+bool mixer_handle_id(HANDLE h, UINT *id)
 {
     tt::ScopedLock l(handles_lock);
-    for (auto *m : mixer_handles) if (m && (HANDLE)m == h) return m;
-    return nullptr;
+    for (auto *m : mixer_handles) if (m && (HANDLE)m == h) { *id = m->id; return true; }
+    return false;
 }
 
 HRESULT WINAPI MixerEvents::OnSimpleVolumeChanged(float v, BOOL mute, const GUID *)
@@ -1903,7 +1904,7 @@ MMRESULT mixer_id(HANDLE obj, DWORD flags, UINT *out)
         if (v < n) { *out = (UINT)v; return MMSYSERR_NOERROR; }
         [[fallthrough]];
     case MIXER_OBJECTF_HANDLE | OBJ_MIXER:
-        if (mixer *m = mixer_from_handle(obj)) { *out = m->id; return m->id < n ? MMSYSERR_NOERROR : MMSYSERR_NODRIVER; }
+        if (mixer_handle_id(obj, out)) return *out < n ? MMSYSERR_NOERROR : MMSYSERR_NODRIVER;
         return (flags & MIXER_OBJECTF_HANDLE) ? MMSYSERR_INVALHANDLE : MMSYSERR_BADDEVICEID;
     case OBJ_WAVEOUT:
         if ((UINT)v == WAVE_MAPPER) v = default_id(eRender_);
@@ -1971,7 +1972,7 @@ static WINAPI MMRESULT tt_mixerGetDevCapsW(UINT_PTR id, MIXERCAPSW_ *caps, UINT 
     if (!caps) return MMSYSERR_INVALPARAM;
     UINT nout, n = mixer_count(&nout), m;
     if (id < n) m = (UINT)id;
-    else if (mixer *h = mixer_from_handle((HANDLE)id)) m = h->id;   /* a handle stands for its device */
+    else if (mixer_handle_id((HANDLE)id, &m)) {}   /* a handle stands for its device */
     else return MMSYSERR_BADDEVICEID;
     if (m >= n) return MMSYSERR_NODRIVER;
     MIXERCAPSW_ c = {};
@@ -2308,7 +2309,8 @@ static WINAPI MMRESULT tt_mixerSetControlDetails(HANDLE obj, MIXERCONTROLDETAILS
 static WINAPI DWORD tt_mixerMessage(HANDLE h, UINT msg, DWORD_PTR a, DWORD_PTR b)
 {
     (void)msg; (void)a; (void)b;
-    if (!mixer_from_handle(h) && (UINT_PTR)h >= mixer_count(nullptr)) return MMSYSERR_INVALHANDLE;
+    UINT id;
+    if (!mixer_handle_id(h, &id) && (UINT_PTR)h >= mixer_count(nullptr)) return MMSYSERR_INVALHANDLE;
     return MMSYSERR_NOTSUPPORTED;   /* no driver-specific messages */
 }
 

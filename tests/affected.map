@@ -2868,3 +2868,10 @@ tests/wave_1052_bdo_focus_input.c ^wave_1052_bdo_focus_input
 src/clipboard.cpp         ^(clipboard|wave_1053_clip_shm_bridge)\b
 src/wayland_clipboard.cpp ^wave_1053_clip_shm_bridge\b
 tests/wave_1053_clip_shm_bridge.c ^(wave_1053_clip_shm_bridge\b|clipboard with a native)
+# wave_1064: audit 38 (audio & media): mixer handle lookups under the lock, IMFByteStream-on-IStream I/O serialised, CoTaskMemAlloc checks
+tests/wave_1064_audit38_audio_media.c ^wave_1064_audit38_audio_media\b
+src/winmm_wave.cpp        ^wave_1064_audit38_audio_media\b
+src/mfsource.cpp          ^(mfplat|wave_1064_audit38_audio_media)\b
+src/mftransform.cpp       ^(mfsession|wave_1064_audit38_audio_media)\b
+src/xaudio2_fx.cpp        ^(xaudio2|wave_1064_audit38_audio_media)\b
+src/xaudio2_hrtf.cpp      ^(xaudio2|wave_1064_audit38_audio_media)\b
