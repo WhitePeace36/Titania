@@ -1038,7 +1038,7 @@ static WINAPI HRESULT tt_SafeArrayGetUBound(SAFEARRAY *psa, UINT dim, LONG *out)
     if (!psa || !out) return E_INVALIDARG;
     if (!dim || dim > psa->cDims) return DISP_E_BADINDEX;
     const SAFEARRAYBOUND &b = psa->rgsabound[psa->cDims - dim];
-    *out = b.lLbound + (LONG)b.cElements - 1;
+    *out = (LONG)((ULONG)b.lLbound + b.cElements - 1);   /* wraps as Windows' LONG + ULONG (was signed overflow) */
     return S_OK;
 }
 static WINAPI HRESULT tt_SafeArrayGetLBound(SAFEARRAY *psa, UINT dim, LONG *out)

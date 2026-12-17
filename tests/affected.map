@@ -2915,3 +2915,8 @@ src/shlwapi_com.cpp       ^(shlwapi|wave_1055_stub_burn_w5)\b
 src/shlwapi_misc.cpp      ^(shlwapi|wave_1055_stub_burn_w5)\b
 src/shlwapi_ext.cpp       ^wave_1055_stub_burn_w5\b
 src/oleaut32.cpp          ^wave_1055_stub_burn_w5\b
+# wave_1058: Deep Audit #35 (COM activation, OLE Automation, type libraries)
+tests/wave_1058_audit35_com_oleaut.c ^wave_1058_audit35_com_oleaut\b
+src/com_runtime.cpp       ^(comrt|com_conformance_586|comlocal|wave_1058_audit35_com_oleaut)\b
+src/oleaut32.cpp          ^(oleaut32|p3_com_oleaut_451|wave_1058_audit35_com_oleaut)\b
+src/oleaut32_typelib.cpp  ^(typelib|oleaut32|wave_1058_audit35_com_oleaut)\b

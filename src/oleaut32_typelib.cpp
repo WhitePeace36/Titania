@@ -1618,7 +1618,8 @@ bool unk_of(const VARIANT *v, tt::IUnknown **u)
     case VT_UNKNOWN: case VT_DISPATCH: *u = v->punkVal; return true;
     case VT_UNKNOWN | VT_BYREF: case VT_DISPATCH | VT_BYREF: *u = v->byref ? *(tt::IUnknown **)v->byref : nullptr; return true;
     case VT_EMPTY: case VT_NULL: *u = nullptr; return true;
-    case VT_VARIANT | VT_BYREF: return v->pvarVal && unk_of(v->pvarVal, u);
+    /* one level, as VariantCopyInd (bug: a by-ref variant pointing at itself recursed until the stack overflowed) */
+    case VT_VARIANT | VT_BYREF: return v->pvarVal && v->pvarVal->vt != (VT_VARIANT | VT_BYREF) && unk_of(v->pvarVal, u);
     }
     return false;
 }

@@ -764,11 +764,14 @@ static HRESULT create_instance(const GUID &clsid, tt::IUnknown *outer, DWORD ctx
 {
     IClassFactory *cf = nullptr;
     HRESULT hr = tt_co_get_class_object(clsid, ctx, IID_IClassFactory, (void **)&cf);
-    if (hr) return hr;
+    if (hr < 0 || !cf) return hr < 0 ? hr : E_NOINTERFACE;
     hr = cf->CreateInstance(outer, iid, out);
     cf->Release();
-    if (hr && out) *out = nullptr;
-    return hr;
+    /* a success code (S_FALSE) with an object is success (bug: the object was dropped unreleased and S_FALSE returned
+     * with a NULL pointer; a factory's S_FALSE leaked the factory); a success without one fails instead of crashing */
+    if (hr >= 0 && *out) return S_OK;
+    *out = nullptr;
+    return hr < 0 ? hr : E_NOINTERFACE;
 }
 static WINAPI HRESULT tt_CoCreateInstance(const GUID *clsid, tt::IUnknown *outer, DWORD ctx, const GUID *iid, void **out)
 {
@@ -1256,6 +1259,7 @@ RunningObjectTable the_rot;
 WCHAR *active_name(const GUID &clsid)
 {
     char b[48]; WCHAR *w = (WCHAR *)tt_heap_alloc(48 * sizeof(WCHAR), false);
+    if (!w) return nullptr;
     snprintf(b, sizeof b, "!{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", clsid.d1, clsid.d2, clsid.d3,
              clsid.d4[0], clsid.d4[1], clsid.d4[2], clsid.d4[3], clsid.d4[4], clsid.d4[5], clsid.d4[6], clsid.d4[7]);
     for (int i = 0;; i++) { w[i] = (WCHAR)b[i]; if (!b[i]) break; }
@@ -1281,7 +1285,9 @@ static WINAPI HRESULT tt_RegisterActiveObject(tt::IUnknown *obj, const GUID *cls
     *reg = 0;
     tt::IUnknown *u = nullptr;   /* the object's identity is registered, as Windows does */
     if (obj->QueryInterface(IID_IUnknown, (void **)&u) < 0 || !u) return E_NOINTERFACE;
-    HRESULT hr = rot_register(flags & 1 /* ACTIVEOBJECT_WEAK */ ? 0 : 1, u, nullptr, active_name(*clsid), reg);
+    WCHAR *n = active_name(*clsid);
+    if (!n) { u->Release(); return E_OUTOFMEMORY; }
+    HRESULT hr = rot_register(flags & 1 /* ACTIVEOBJECT_WEAK */ ? 0 : 1, u, nullptr, n, reg);
     u->Release();
     return hr == MK_S_MONIKERALREADYREGISTERED ? S_OK : hr;
 }
@@ -1299,6 +1305,7 @@ static WINAPI HRESULT tt_GetActiveObject(const GUID *clsid, void *reserved, tt::
     if (!clsid) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; }
     if (tt_com_apartment() < 0) return CO_E_NOTINITIALIZED;
     WCHAR *n = active_name(*clsid);
+    if (!n) return E_OUTOFMEMORY;
     HRESULT hr = rot_get(nullptr, n, out);
     tt_heap_free(n);
     return hr;
