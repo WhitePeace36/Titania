@@ -50,7 +50,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path out | Out-Null
           cmake -S nj -B njb -A $plat -DBUILD_TESTING=ON -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded `
             -DCMAKE_POLICY_DEFAULT_CMP0091=NEW -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=OFF `
-            -Dgtest_force_shared_crt=OFF -DCMAKE_DISABLE_FIND_PACKAGE_GTest=ON -DCMAKE_POLICY_VERSION_MINIMUM=3.5 2>&1 |
+            -Dgtest_force_shared_crt=OFF -DCMAKE_DISABLE_FIND_PACKAGE_GTest=ON "-DCMAKE_POLICY_VERSION_MINIMUM=3.5" 2>&1 |
             Tee-Object -FilePath "out\build_ninja_${{ matrix.arch }}.log"
           if ($LASTEXITCODE) { throw "cmake configure failed" }
           $env:_CL_ = '/WX-'
