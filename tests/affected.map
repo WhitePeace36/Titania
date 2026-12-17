@@ -2788,3 +2788,9 @@ src/threadpool.cpp        ^wave_1043_wine_conf_k32\b
 src/spawn.cpp             ^wave_1043_wine_conf_k32\b
 src/sync.cpp              ^wave_1043_wine_conf_k32\b
 src/pipe.cpp              ^wave_1043_wine_conf_k32\b
+tests/wave_1046_exit_small_stack.c ^wave_1046_exit_small_stack\b
+src/process_thread.cpp    ^(process|threads|wave_834|wave_1046_exit_small_stack)\b
+src/seh.cpp               ^(hostfault|wave_1006_trap_seh|wave_1046_exit_small_stack)\b
+src/seh32.cpp             ^(hostfault|wave_1006_trap_seh|wave_1046_exit_small_stack)\b
+src/registry.cpp          ^(registry|wave_1046_exit_small_stack)\b
+src/shortcuts.cpp         ^(shortcuts|shelllink|wave_1046_exit_small_stack)\b

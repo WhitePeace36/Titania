@@ -396,22 +396,22 @@ HRESULT wic_stream_bytes(IStream_ *s, std::shared_ptr<wic_bytes> &out, bool exac
      * as without a size (stream_data_incomplete). */
     uint64_t size = 0;
     if (stream_length(s, &size) && size) b->own.reserve((size_t)std::min<uint64_t>(size, 64u << 20));
-    BYTE tmp[65536];
+    std::vector<BYTE> tmp(65536);
     bool lazy = false;
     for (;;) {
-        ULONG got = 0, ask = sizeof tmp;
+        ULONG got = 0, ask = tmp.size();
         if (size) {
             uint64_t left = size > b->own.size() ? size - b->own.size() : 0;
             if (!left && (exact_size || !stream_data_incomplete(b->own.data(), b->own.size()))) break;
             if (!left) { size = 0; lazy = true; continue; }
             if (left < ask) ask = (ULONG)left;
         }
-        HRESULT hr = s->Read(tmp, ask, &got);
+        HRESULT hr = s->Read(tmp.data(), ask, &got);
         if (got > ask) got = ask;   /* a stream that reports more than it was asked for */
         if (FAILED(hr) && lazy) break;   /* past the claimed size: an error is the end */
         if (FAILED(hr)) return hr;
         if (!got) break;
-        b->own.insert(b->own.end(), tmp, tmp + got);
+        b->own.insert(b->own.end(), tmp.data(), tmp.data() + got);
         if (hr == S_FALSE) break;
     }
     b->p = b->own.data(); b->n = b->own.size();

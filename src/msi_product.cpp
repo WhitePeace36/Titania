@@ -366,12 +366,12 @@ static ustr fetch_url(const ustr &base, const ustr &name, bool &downloaded)
             std::string u = unix_path(wz(file));
             int fd = u.empty() ? -1 : open(u.c_str(), O_WRONLY | O_TRUNC | O_CLOEXEC);
             bool ok = fd >= 0;
-            char buf[65536];
+            std::vector<char> buf(65536);
             DWORD n = 0;
-            while (ok && rd(h, buf, sizeof buf, &n) && n) {
+            while (ok && rd(h, buf.data(), buf.size(), &n) && n) {
                 size_t off = 0;
                 while (off < n) {
-                    ssize_t w = write(fd, buf + off, n - off);
+                    ssize_t w = write(fd, buf.data() + off, n - off);
                     if (w < 0) { if (errno == EINTR) continue; ok = false; break; }
                     if (w == 0) { ok = false; break; }
                     off += (size_t)w;
@@ -2071,15 +2071,15 @@ static WINAPI UINT tt_MsiGetFileHashW(const WCHAR *path, DWORD opts, MSIFILEHASH
     if (fd < 0) return ERROR_FILE_NOT_FOUND;
     EVP_MD_CTX *c = EVP_MD_CTX_new();
     EVP_DigestInit_ex(c, EVP_md5(), nullptr);
-    uint8_t b[65536];
+    std::vector<uint8_t> b(65536);
     ssize_t n;
     uint64_t total = 0;
     for (;;) {
-        n = read(fd, b, sizeof b);
+        n = read(fd, b.data(), b.size());
         if (n < 0) { if (errno == EINTR) continue; break; }
         if (n == 0) break;
         total += (uint64_t)n;
-        EVP_DigestUpdate(c, b, (size_t)n);
+        EVP_DigestUpdate(c, b.data(), (size_t)n);
     }
     close(fd);
     unsigned char md[16]; unsigned ml = 0;

@@ -712,13 +712,13 @@ struct Stream final : IStream_ {
             }
         }
         if (!dst) return (HRESULT)0x80030009; /* STG_E_INVALIDPOINTER */
-        uint64_t total = 0, written = 0; BYTE buf[65536];
+        uint64_t total = 0, written = 0; std::vector<BYTE> buf(65536);
         HRESULT hr = S_OK;
         while (total < n) {
-            ULONG want = (ULONG)(n - total < sizeof buf ? n - total : sizeof buf), got = 0, put_ = 0;
-            Read(buf, want, &got);
+            ULONG want = (ULONG)(n - total < buf.size() ? n - total : buf.size()), got = 0, put_ = 0;
+            Read(buf.data(), want, &got);
             if (!got) break;
-            hr = dst->Write(buf, got, &put_);
+            hr = dst->Write(buf.data(), got, &put_);
             total += got;
             written += put_;
             if (hr < 0 || got < want) break;

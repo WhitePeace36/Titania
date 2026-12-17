@@ -1411,8 +1411,8 @@ static WINAPI BOOL tt_ScheduleJob(HANDLE hp, DWORD id)
         if (!in) { tt_set_last_error(ERROR_FILE_NOT_FOUND_); return FALSE; }
         tt_print_job *j = tt_print_job_start(h->p.name.c_str(), &h->dm, nullptr, nullptr, true);
         bool ok = j != nullptr;
-        char b[65536]; size_t n;
-        while (ok && (n = fread(b, 1, sizeof(b), in)) > 0) ok = tt_print_job_write(j, b, n);
+        std::vector<char> b(65536); size_t n;
+        while (ok && (n = fread(b.data(), 1, b.size(), in)) > 0) ok = tt_print_job_write(j, b.data(), n);
         fclose(in); unlink(spl.c_str());
         if (!j) return FALSE;
         if (!ok) { DWORD e = tt_get_last_error(); tt_print_job_abort(j); tt_set_last_error(e); return FALSE; }

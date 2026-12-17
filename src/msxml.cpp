@@ -543,8 +543,8 @@ FILE *open_url(std::string u)
 }
 static std::string read_all(FILE *f)
 {
-    std::string bytes; char buf[65536]; size_t n;
-    while ((n = fread(buf, 1, sizeof buf, f)) > 0) bytes.append(buf, n);
+    std::string bytes; std::vector<char> buf(65536); size_t n;
+    while ((n = fread(buf.data(), 1, buf.size(), f)) > 0) bytes.append(buf.data(), n);
     fclose(f);
     return bytes;
 }
@@ -6254,13 +6254,13 @@ HRESULT tt_msxml_read_stream(IUnknown *u, std::string *out)
             if (!left) left = ~0ull;   /* a hint of 0 (or already past it): read on */
         }
     }
-    char buf[65536];
+    std::vector<char> buf(65536);
     while (left) {
-        ULONG want = left < sizeof buf ? (ULONG)left : (ULONG)sizeof buf, got = 0;
-        HRESULT hr = st->Read(buf, want, &got);
+        ULONG want = left < buf.size() ? (ULONG)left : (ULONG)buf.size(), got = 0;
+        HRESULT hr = st->Read(buf.data(), want, &got);
         if (hr < 0 || !got) break;
         if (got > want) got = want;   /* a stream that reports more than it was asked for */
-        out->append(buf, got);
+        out->append(buf.data(), got);
         if (hr == S_FALSE) break;
         if (left != ~0ull && !(left -= got) && !exact) left = ~0ull;   /* past a Stat hint: on to the real end */
     }

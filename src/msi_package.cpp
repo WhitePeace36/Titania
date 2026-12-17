@@ -1211,16 +1211,16 @@ static UINT install_medium(Package *p, const InstallJob &job)
         unlink(tmp.c_str());
         int wfd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
         if (wfd < 0) { int e = errno; close(rfd); errno = e; return false; }
-        uint8_t chunk[65536];
+        std::vector<uint8_t> chunk(65536);
         bool ok_cp = true;
         int err = 0;
         for (;;) {
-            ssize_t r = read(rfd, chunk, sizeof chunk);
+            ssize_t r = read(rfd, chunk.data(), chunk.size());
             if (r == 0) break;
             if (r < 0) { if (errno == EINTR) continue; err = errno; ok_cp = false; break; }
             size_t done = 0;
             while (done < (size_t)r) {
-                ssize_t w = write(wfd, chunk + done, (size_t)r - done);
+                ssize_t w = write(wfd, chunk.data() + done, (size_t)r - done);
                 if (w < 0) { if (errno == EINTR) continue; err = errno; ok_cp = false; break; }
                 if (w == 0) { err = EIO; ok_cp = false; break; }
                 done += (size_t)w;
@@ -1492,9 +1492,9 @@ static NetAsmInfo net_asm_info(const ustr &file)
     FILE *f = u.empty() ? nullptr : fopen(u.c_str(), "rbe");
     if (!f) return r;
     std::vector<uint8_t> d;
-    uint8_t buf[65536];
+    std::vector<uint8_t> buf(65536);
     size_t n;
-    while ((n = fread(buf, 1, sizeof buf, f)) > 0 && d.size() < (64u << 20)) d.insert(d.end(), buf, buf + n);
+    while ((n = fread(buf.data(), 1, buf.size(), f)) > 0 && d.size() < (64u << 20)) d.insert(d.end(), buf.data(), buf.data() + n);
     fclose(f);
     auto rd16 = [&](size_t o) -> uint32_t { return o <= d.size() && d.size() - o >= 2 ? (uint32_t)(d[o] | d[o + 1] << 8) : 0; };
     auto rd32 = [&](size_t o) -> uint32_t { return o <= d.size() && d.size() - o >= 4 ? (uint32_t)(d[o] | d[o + 1] << 8 | d[o + 2] << 16 | (uint32_t)d[o + 3] << 24) : 0; };

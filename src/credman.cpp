@@ -213,12 +213,12 @@ bool file_load(const std::string &path, std::vector<cred_rec> *out)
     out->clear();
     int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) return errno == ENOENT;
-    std::string data; char buf[65536]; ssize_t k;
+    std::string data; std::vector<char> buf(65536); ssize_t k;
     for (;;) {
-        k = read(fd, buf, sizeof buf);
+        k = read(fd, buf.data(), buf.size());
         if (k < 0 && errno == EINTR) continue;
         if (k <= 0) break;
-        data.append(buf, (size_t)k);
+        data.append(buf.data(), (size_t)k);
     }
     close(fd);
     if (data.empty()) return true;

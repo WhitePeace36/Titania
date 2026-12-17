@@ -99,13 +99,13 @@ struct FileStream final : IStream_ {
     HRESULT WINAPI CopyTo(IStream_ *dst, uint64_t n, uint64_t *rd, uint64_t *wr) override
     {
         uint64_t in = 0, out = 0;
-        BYTE buf[65536];
+        std::vector<BYTE> buf(65536);
         HRESULT hr = S_OK;
         while (in < n && dst) {
-            ULONG want = (ULONG)(n - in < sizeof buf ? n - in : sizeof buf), got = 0, put_ = 0;
-            if (FAILED(hr = Read(buf, want, &got)) || !got) break;
+            ULONG want = (ULONG)(n - in < buf.size() ? n - in : buf.size()), got = 0, put_ = 0;
+            if (FAILED(hr = Read(buf.data(), want, &got)) || !got) break;
             in += got;
-            if (FAILED(hr = dst->Write(buf, got, &put_))) break;
+            if (FAILED(hr = dst->Write(buf.data(), got, &put_))) break;
             out += put_;
             if (put_ < got) break;
         }

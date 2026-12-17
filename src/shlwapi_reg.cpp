@@ -299,14 +299,14 @@ static WINAPI LONG tt_SHEnumValueW(HANDLE k, DWORD i, WCHAR *name, DWORD *nlen, 
 static WINAPI LONG tt_SHEnumValueA(HANDLE k, DWORD i, char *name, DWORD *nlen, DWORD *t, void *d, DWORD *dlen)
 {
     if (!k) return ERROR_INVALID_PARAMETER_;
-    WCHAR w[16384]; DWORD n = 16384, type = 0, dn = 0;
-    LONG r = reg_enum_value(k, i, w, &n, &type, nullptr, &dn);
+    std::vector<WCHAR> w(16384); DWORD n = 16384, type = 0, dn = 0;
+    LONG r = reg_enum_value(k, i, w.data(), &n, &type, nullptr, &dn);
     if (r) return r;
     std::vector<BYTE> data((size_t)dn + 2, 0);
     n = 16384;
-    if ((r = reg_enum_value(k, i, w, &n, &type, data.data(), &dn))) return r;
+    if ((r = reg_enum_value(k, i, w.data(), &n, &type, data.data(), &dn))) return r;
     if (name || nlen) {
-        std::string a = to_a(w);
+        std::string a = to_a(w.data());
         if (!name || !nlen) return ERROR_INVALID_PARAMETER_;
         if (a.size() >= *nlen) { *nlen = (DWORD)a.size() + 1; return ERROR_MORE_DATA_; }
         put(name, a.c_str(), a.size(), *nlen);

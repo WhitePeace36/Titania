@@ -475,12 +475,12 @@ static bool pwrite_exact(int fd, uint64_t off, const void *buf, size_t len)
 
 static bool copy_fd_range(int src_fd, uint64_t src_off, int dst_fd, uint64_t dst_off, uint64_t len)
 {
-    uint8_t buf[65536];
+    std::vector<uint8_t> buf(65536);
     uint64_t done = 0;
     while (done < len) {
-        size_t chunk = (size_t)std::min<uint64_t>(sizeof buf, len - done);
-        if (!pread_exact(src_fd, src_off + done, buf, chunk)) return false;
-        if (!pwrite_exact(dst_fd, dst_off + done, buf, chunk)) return false;
+        size_t chunk = (size_t)std::min<uint64_t>(buf.size(), len - done);
+        if (!pread_exact(src_fd, src_off + done, buf.data(), chunk)) return false;
+        if (!pwrite_exact(dst_fd, dst_off + done, buf.data(), chunk)) return false;
         done += chunk;
     }
     return true;

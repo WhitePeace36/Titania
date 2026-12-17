@@ -213,6 +213,15 @@ static WINAPI void tt_RtlSetUnhandledExceptionFilter(veh_fn f) { __atomic_store_
  * stayed 1 and every later call skipped the filter). The dispatcher's unhandled path goes through the same
  * guard (bug: it called the filter directly, so a filter calling UnhandledExceptionFilter ran twice). */
 extern "C" volatile int tt_process_exiting;   /* process_thread.cpp */
+/* A fault, after the runtime's own fix-ups (guard pages, stack growth, peeks), while the process ends (set by
+ * tt_exit_process: after DLL_PROCESS_DETACH, or at NtTerminateProcess): Windows has ended every other thread by then,
+ * so it goes to no handler of the program and kills nothing by signal. The exiting thread ends with its claimed code,
+ * any other one parks until it does. (Bug: Black Ops 4's racing threads and its smashed teardown went through VEH and
+ * KiUserExceptionDispatcher into a storm of recursive host faults, then a fatal SIGSEGV.) */
+static inline void exit_fault_park(void)
+{
+    if (__builtin_expect(__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE) != 0, 0)) tt_exit_process((int)0xC0000005);
+}
 static __thread uintptr_t top_filter_frame;   /* the running filter call's frame, 0: none */
 static __thread veh_fn top_filter_fn;         /* currently-executing top-level filter pointer */
 static __thread int top_filter_depth;         /* same-filter re-entrancy depth */
@@ -1378,6 +1387,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
          * access violation, as Windows raises it inside the system DLL, with the real context; the handlers are on
          * the thread's frame chain, no host frame to step (seh.cpp has the x64 side). Bug: the process died of the
          * signal, silently. Anything else in host code is the end: never silent, then the default action. */
+        exit_fault_park();
         const char *fatal = pe_thread && (sig == SIGSEGV || sig == SIGBUS) ? tt_host_fault_fatal(si, (uintptr_t)g[REG_ESP]) : NULL;
         if (pe_thread && (sig == SIGSEGV || sig == SIGBUS)) log_host_fault32(sig, si, pc, fatal);   /* never silent (seh.cpp) */
         if (!pe_thread || (sig != SIGSEGV && sig != SIGBUS) || fatal) {
@@ -1386,6 +1396,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
             return;
         }
     }
+    exit_fault_park();
     /* __fastfail: "int 0x29" is a #GP (SI_KERNEL) whose error code names the gate (0x29 << 3 | IDT). The code is read
      * only to confirm, fault-safe (bug: a plain read of an execute fault's pc faulted inside this handler and the
      * process died instead of getting STATUS_ACCESS_VIOLATION). */

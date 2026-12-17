@@ -493,10 +493,10 @@ bool read_file(const ustr &win, std::string &out, DWORD &err)
     struct stat st;
     if (fstat(fd, &st) || !S_ISREG(st.st_mode)) { close(fd); err = 5 /* ERROR_ACCESS_DENIED */; return false; }
     if (st.st_size > (off_t)MAX_INF_SIZE) { close(fd); err = ERR_NOT_ENOUGH_MEMORY; return false; }
-    char b[65536]; ssize_t r;
+    std::vector<char> b(65536); ssize_t r;
     out.clear();
     for (;;) {
-        r = read(fd, b, sizeof b);
+        r = read(fd, b.data(), b.size());
         if (r < 0) {
             if (errno == EINTR) continue;
             int e2 = errno;
@@ -506,7 +506,7 @@ bool read_file(const ustr &win, std::string &out, DWORD &err)
         }
         if (r == 0) break;
         if (out.size() + (size_t)r > MAX_INF_SIZE) { close(fd); err = ERR_NOT_ENOUGH_MEMORY; return false; }   /* grew meanwhile */
-        out.append(b, (size_t)r);
+        out.append(b.data(), (size_t)r);
     }
     close(fd);
     return true;

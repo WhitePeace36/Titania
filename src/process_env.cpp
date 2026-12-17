@@ -760,14 +760,14 @@ static bool migrate_copy(int from, const char *name, int to, mode_t mode)
     int out = openat(to, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode & 0777);
     if (out < 0) { close(in); return false; }
     bool ok = true;
-    char b[65536];
+    std::vector<char> b(65536);
     ssize_t r;
     for (;;) {
-        r = read(in, b, sizeof b);
+        r = read(in, b.data(), b.size());
         if (r < 0 && errno == EINTR) continue;
         if (r <= 0) break;
         for (ssize_t o = 0; o < r; ) {
-            ssize_t w = write(out, b + o, (size_t)(r - o));
+            ssize_t w = write(out, b.data() + o, (size_t)(r - o));
             if (w < 0 && errno == EINTR) continue;
             if (w <= 0) { ok = false; break; }
             o += w;

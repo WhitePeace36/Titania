@@ -64,13 +64,13 @@ bool read_file(const std::string &p, std::string &out, size_t max = 16u << 20)
     int fd = open(p.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
     out.clear();
-    char b[65536];
+    std::vector<char> b(65536);
     ssize_t n;
     for (;;) {
-        n = read(fd, b, sizeof b);
+        n = read(fd, b.data(), b.size());
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) break;
-        out.append(b, (size_t)n);
+        out.append(b.data(), (size_t)n);
         if (out.size() > max) break;
     }
     close(fd);

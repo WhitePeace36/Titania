@@ -919,8 +919,8 @@ typedef DWORD (WINAPI *seek_t)(HANDLE, LONG, LONG *, DWORD);
 bool read_handle(HANDLE h, std::vector<BYTE> &out)
 {
     out.clear();
-    BYTE buf[65536]; DWORD got;
-    while (api<rw_t>("kernel32", "ReadFile")(h, buf, sizeof buf, &got, nullptr) && got) out.insert(out.end(), buf, buf + got);
+    std::vector<BYTE> buf(65536); DWORD got;
+    while (api<rw_t>("kernel32", "ReadFile")(h, buf.data(), buf.size(), &got, nullptr) && got) out.insert(out.end(), buf.data(), buf.data() + got);
     return true;
 }
 bool write_handle(HANDLE h, const std::vector<BYTE> &d, bool rewrite)

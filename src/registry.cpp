@@ -821,9 +821,9 @@ size_t apply_records(Key *root, const char *buf, size_t len, bool live)
 std::string read_from(int fd, off_t off)
 {
     std::string s;
-    char b[65536];
+    std::vector<char> b(65536);
     ssize_t n;
-    while ((n = pread(fd, b, sizeof b, off)) > 0 || (n < 0 && errno == EINTR)) if (n > 0) { s.append(b, (size_t)n); off += n; }
+    while ((n = pread(fd, b.data(), b.size(), off)) > 0 || (n < 0 && errno == EINTR)) if (n > 0) { s.append(b.data(), (size_t)n); off += n; }
     return s;
 }
 /* delete the volatile keys of a tree built from a log of an earlier boot */
@@ -4413,12 +4413,12 @@ static bool log_has_changes(int hive)
     if (fd < 0) return false;
     struct stat st;
     std::string s;
-    char b[65536];
+    std::vector<char> b(65536);
     ssize_t n;
     size_t base = std::string::npos;
     if (!fstat(fd, &st))
-        while (base == std::string::npos && ((n = pread(fd, b, sizeof b, (off_t)s.size())) > 0 || (n < 0 && errno == EINTR)))
-            if (n > 0) { s.append(b, (size_t)n); base = s.find("\n#\n", s.size() > (size_t)n + 2 ? s.size() - (size_t)n - 2 : 0); }
+        while (base == std::string::npos && ((n = pread(fd, b.data(), b.size(), (off_t)s.size())) > 0 || (n < 0 && errno == EINTR)))
+            if (n > 0) { s.append(b.data(), (size_t)n); base = s.find("\n#\n", s.size() > (size_t)n + 2 ? s.size() - (size_t)n - 2 : 0); }
     close(fd);
     if (base != std::string::npos) return (size_t)st.st_size > base + 3;
     size_t nl = s.find('\n');

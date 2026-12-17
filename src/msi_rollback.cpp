@@ -162,13 +162,13 @@ static bool copy_file(const std::string &from, const std::string &to, mode_t mod
     if (in < 0) return false;
     int out = open(to.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode & 07777);
     bool ok = out >= 0;
-    char buf[65536];
+    std::vector<char> buf(65536);
     while (ok) {
-        ssize_t n = read(in, buf, sizeof buf);
+        ssize_t n = read(in, buf.data(), buf.size());
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) { ok = n == 0; break; }
         for (ssize_t done = 0; ok && done < n;) {
-            ssize_t w = write(out, buf + done, (size_t)(n - done));
+            ssize_t w = write(out, buf.data() + done, (size_t)(n - done));
             if (w < 0 && errno == EINTR) continue;
             if (w <= 0) ok = false;
             else done += w;

@@ -1198,6 +1198,15 @@ static WINAPI void tt_RtlSetUnhandledExceptionFilter(veh_fn f) { __atomic_store_
  * stayed 1 and every later call skipped the filter). The dispatcher's unhandled path goes through the same
  * guard (bug: it called the filter directly, so a filter calling UnhandledExceptionFilter ran twice). */
 extern "C" volatile int tt_process_exiting;   /* process_thread.cpp */
+/* A fault, after the runtime's own fix-ups (guard pages, stack growth, peeks), while the process ends (set by
+ * tt_exit_process: after DLL_PROCESS_DETACH, or at NtTerminateProcess): Windows has ended every other thread by then,
+ * so it goes to no handler of the program and kills nothing by signal. The exiting thread ends with its claimed code,
+ * any other one parks until it does. (Bug: Black Ops 4's racing threads and its smashed teardown went through VEH and
+ * KiUserExceptionDispatcher into a storm of recursive host faults, then a fatal SIGSEGV.) */
+static inline void exit_fault_park(void)
+{
+    if (__builtin_expect(__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE) != 0, 0)) tt_exit_process((int)0xC0000005);
+}
 static __thread uintptr_t top_filter_frame;   /* the running filter call's frame, 0: none */
 static __thread veh_fn top_filter_fn;         /* currently-executing top-level filter pointer */
 static __thread int top_filter_depth;         /* same-filter re-entrancy depth */
@@ -3074,6 +3083,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         /* a host library's handler of its own faults (recorded by syscall.cpp's sigaction: Titania's stays first) */
         extern bool tt_signal_host_chain(int sig, siginfo_t *si, void *ucv);
         if (tt_signal_host_chain(sig, si, ucv)) return;
+        exit_fault_park();
         /* A memory fault of the runtime's code on a program thread: mostly a bad pointer the program handed to an
          * API, or a bad callback Titania called. Windows raises the access violation inside the system DLL and the
          * program's handlers see it, so it is dispatched as any fault of the program, with the real context (a handler
@@ -3086,6 +3096,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
             return;
         }
     }
+    exit_fault_park();
     /* the same for a call of the runtime's that landed in the program's memory that cannot run (a bad callback): the
      * program's fault at that address, but the frames below it are host frames */
     size_t host_ret = 0;   /* (non-zero below only when this path made it a host fault) */

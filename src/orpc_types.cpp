@@ -1220,8 +1220,8 @@ bool read_file(const WCHAR *path, std::vector<uint8_t> &out)
     FILE *fp = fopen(unix_path, "rbe");
     free(unix_path);
     if (!fp) return false;
-    uint8_t buf[65536]; size_t n;
-    while ((n = fread(buf, 1, sizeof buf, fp)) > 0 && out.size() < (64u << 20)) out.insert(out.end(), buf, buf + n);
+    std::vector<uint8_t> buf(65536); size_t n;
+    while ((n = fread(buf.data(), 1, buf.size(), fp)) > 0 && out.size() < (64u << 20)) out.insert(out.end(), buf.data(), buf.data() + n);
     fclose(fp);
     return !out.empty();
 }

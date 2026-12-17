@@ -6416,18 +6416,18 @@ static NTSTATUS_ nt_enumerate_value_key_impl(HANDLE k, ULONG index, int cls, voi
     if (cls < 0 || cls > 2) return ST_INVALID_PARAMETER;
     if (NTSTATUS_ st = key_ref(k)) return st;
     FN(rev, "advapi32", RegEnumValueW, LONG (WINAPI *RegEnumValueW_t)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, DWORD *, BYTE *, DWORD *));
-    WCHAR name[16384]; DWORD nl = 16384, type = 0, size = 0;
-    LONG e = rev(k, index, name, &nl, NULL, &type, NULL, &size);
+    std::vector<WCHAR> name(16384); DWORD nl = 16384, type = 0, size = 0;
+    LONG e = rev(k, index, name.data(), &nl, NULL, &type, NULL, &size);
     if (e) return reg_status(e);
     std::vector<BYTE> data;
     do {
         data.resize(size + 1);
         size = (DWORD)data.size(); nl = 16384;
-        e = rev(k, index, name, &nl, NULL, &type, data.data(), &size);
+        e = rev(k, index, name.data(), &nl, NULL, &type, data.data(), &size);
     } while (e == 234);
     if (e) return reg_status(e);
     data.resize(size);
-    return value_info(cls, std::u16string((const char16_t *)name, nl), type, data, buf, len, ret);
+    return value_info(cls, std::u16string((const char16_t *)name.data(), nl), type, data, buf, len, ret);
 }
 static WINAPI NTSTATUS_ tt_NtEnumerateValueKey(HANDLE k, ULONG index, int cls, void *buf, ULONG len, ULONG *ret)
 {
@@ -6719,8 +6719,8 @@ static NTSTATUS_ copy_file_data(HANDLE from, HANDLE to)
 {
     FN(rf, "kernel32", ReadFile, BOOL (WINAPI *ReadFile_t)(HANDLE, void *, DWORD, DWORD *, void *));
     FN(wf, "kernel32", WriteFile, BOOL (WINAPI *WriteFile_t)(HANDLE, const void *, DWORD, DWORD *, void *));
-    char b[65536]; DWORD got, put;
-    while (rf(from, b, sizeof b, &got, NULL) && got) if (!wf(to, b, got, &put, NULL) || put != got) return win32_to_status(tt_get_last_error());
+    std::vector<char> b(65536); DWORD got, put;
+    while (rf(from, b.data(), b.size(), &got, NULL) && got) if (!wf(to, b.data(), got, &put, NULL) || put != got) return win32_to_status(tt_get_last_error());
     return ST_SUCCESS;
 }
 static WINAPI NTSTATUS_ tt_NtSaveKey(HANDLE k, HANDLE file)

@@ -604,10 +604,10 @@ static UINT record_set_stream(DWORD h, UINT i, const char *upath, bool reset)
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return ERROR_INVALID_DATA; }
     if (st.st_size < 0 || (uint64_t)st.st_size > MAX_STREAM_BYTES) { close(fd); return 14 /* ERROR_OUTOFMEMORY */; }
     auto b = std::make_shared<Blob>();
-    char buf[65536];
+    std::vector<char> buf(65536);
     ssize_t n;
     for (;;) {
-        n = read(fd, buf, sizeof buf);
+        n = read(fd, buf.data(), buf.size());
         if (n < 0) {
             if (errno == EINTR) continue;
             close(fd);
@@ -615,7 +615,7 @@ static UINT record_set_stream(DWORD h, UINT i, const char *upath, bool reset)
         }
         if (n == 0) break;
         if ((size_t)n > MAX_STREAM_BYTES - b->data.size()) { close(fd); return 14 /* ERROR_OUTOFMEMORY */; }
-        b->data.insert(b->data.end(), buf, buf + n);
+        b->data.insert(b->data.end(), buf.data(), buf.data() + n);
     }
     close(fd);
     Field f; f.k = Field::STREAM; f.blob = b;

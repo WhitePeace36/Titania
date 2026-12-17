@@ -702,8 +702,8 @@ bool read_file(const WCHAR *file, bytes *out)
     FILE *f = p ? fopen(p, "rbe") : nullptr;
     free(p);
     if (!f) return false;
-    uint8_t buf[65536]; size_t n;
-    while ((n = fread(buf, 1, sizeof buf, f)) > 0) out->insert(out->end(), buf, buf + n);
+    std::vector<uint8_t> buf(65536); size_t n;
+    while ((n = fread(buf.data(), 1, buf.size(), f)) > 0) out->insert(out->end(), buf.data(), buf.data() + n);
     fclose(f);
     return true;
 }

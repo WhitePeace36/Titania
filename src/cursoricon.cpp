@@ -603,8 +603,8 @@ HANDLE tt_cursoricon_load(HINSTANCE inst, LPCWSTR name, UINT type, int cx, int c
             tt_set_last_error(ERROR_FILE_NOT_FOUND_); return nullptr;
         }
         std::vector<BYTE> buf;
-        BYTE tmp[65536]; size_t got;
-        while ((got = fread(tmp, 1, sizeof tmp, f)) > 0 && buf.size() < 16 * 1024 * 1024) buf.insert(buf.end(), tmp, tmp + got);
+        std::vector<BYTE> tmp(65536); size_t got;
+        while ((got = fread(tmp.data(), 1, tmp.size(), f)) > 0 && buf.size() < 16 * 1024 * 1024) buf.insert(buf.end(), tmp.data(), tmp.data() + got);
         fclose(f);
         tt_set_last_error(0);
         HICON h = from_file_data(buf.data(), buf.size(), icon, cx, cy, flags);

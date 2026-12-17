@@ -546,6 +546,22 @@ extern "C" volatile int tt_process_exiting;
 volatile int tt_process_exiting;
 static pid_t exit_tid;
 static int exit_code_claimed;
+[[noreturn, gnu::noipa]] static void exit_teardown(int code);
+/* The teardown runs on a stack of its own: the caller's may be anything the program made (a small heap block it
+ * pivoted to, a fiber, an overflowed stack), and the registry save, CRT flush and logging need more than that. (Bug:
+ * Black Ops 4 called NtTerminateProcess on a small heap block; the teardown's frames ran 66 KiB below it into live
+ * heap, a zeroed return address and a storm of host faults followed.) In .bss: no memory until touched, nothing to
+ * fail in an out-of-memory exit. Only the thread that won exit_tid gets here. */
+[[noreturn, gnu::noinline, gnu::noipa]] static void exit_on_own_stack(int code)
+{
+    alignas(16) static char stack[256 * 1024];
+#ifdef __x86_64__
+    __asm__ volatile("movq %0, %%rsp\n\tcall *%1" : : "r"(stack + sizeof stack), "r"(exit_teardown), "D"(code) : "memory");
+#else
+    __asm__ volatile("movl %0, %%esp\n\tsubl $12, %%esp\n\tpushl %2\n\tcall *%1" : : "r"(stack + sizeof stack), "r"(exit_teardown), "r"(code) : "memory");
+#endif
+    __builtin_unreachable();
+}
 void tt_exit_process(int code)
 {
     pid_t me = (pid_t)syscall(SYS_gettid), prev = 0;
@@ -561,6 +577,10 @@ void tt_exit_process(int code)
     __atomic_store_n(&exit_code_claimed, code, __ATOMIC_RELEASE);
     __atomic_store_n(&tt_process_exiting, 1, __ATOMIC_RELEASE);
     if (tt_spawn_info) tt_spawn_claim_exit(tt_spawn_info, (uint32_t)code);   /* claim early so racing threads cannot overwrite with 0xc0000005 */
+    exit_on_own_stack(code);
+}
+static void exit_teardown(int code)
+{
     if (tt_dbg_on) tt_dbg_process_exit((DWORD)code);   /* EXIT_PROCESS_DEBUG_EVENT: the debugger sees it before the process ends */
     shutdown_watchdog_arm((UINT)code, false);
     tt_timer_rundown(NULL);   /* the process's threads end: its timers with a completion routine stop everywhere */

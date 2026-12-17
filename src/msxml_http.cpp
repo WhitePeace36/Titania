@@ -666,12 +666,12 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     /* the body to the end; S_OK or the transfer's error */
     HRESULT read_body(tt_http_req *r, std::string &data)
     {
-        char buf[65536];
+        std::vector<char> buf(65536);
         for (;;) {
-            long n = tt_http_read(r, buf, sizeof buf, true);
+            long n = tt_http_read(r, buf.data(), buf.size(), true);
             if (n < 0) return send_error(r->err);
             if (!n) return S_OK;
-            data.append(buf, (size_t)n);
+            data.append(buf.data(), (size_t)n);
         }
     }
     HRESULT WINAPI send(VARIANT b) override

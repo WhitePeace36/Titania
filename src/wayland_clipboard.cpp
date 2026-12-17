@@ -261,7 +261,7 @@ static bool read_answer(int fd, std::string &out, int timeout_ms)
 {
     const size_t cap = sizeof(void *) == 8 ? (size_t)512 << 20 : (size_t)128 << 20, step = (size_t)16 << 20;
     const int64_t end = mono_ns() + (int64_t)timeout_ms * 1000000;
-    char buf[65536];
+    std::vector<char> buf(65536);
     out.clear();
     for (;;) {
         int64_t left = (end - mono_ns()) / 1000000;
@@ -269,13 +269,13 @@ static bool read_answer(int fd, std::string &out, int timeout_ms)
         int r = left > 0 ? poll(&pf, 1, (int)left) : 0;
         if (r < 0 && errno == EINTR) continue;
         if (r <= 0) break;   /* the owner does not answer in time */
-        ssize_t n = read(fd, buf, sizeof buf);
+        ssize_t n = read(fd, buf.data(), buf.size());
         if (n < 0 && errno == EINTR) continue;
         if (n == 0) { close(fd); return true; }
         if (n < 0 || out.size() + (size_t)n > cap) break;
         /* past 16 MiB grow in steps, not by doubling: no allocation far past the cap (bad_alloc aborts, 32-bit) */
         if (out.size() + (size_t)n > out.capacity() && out.size() >= step) out.reserve(out.size() + step);
-        out.append(buf, (size_t)n);
+        out.append(buf.data(), (size_t)n);
     }
     close(fd);
     out.clear();
