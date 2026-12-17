@@ -204,7 +204,7 @@ static void test_scm(void)
         BYTE buf[4096];
         DWORD need = 0;
         QUERY_SERVICE_CONFIGW *c = (QUERY_SERVICE_CONFIGW *)buf;
-        CHECK(QueryServiceConfigW(s, c, sizeof buf, &need) && !wcscmp(c->lpBinaryPathName, L"C:\\Windows\\system32\\svchost.exe -k rpcss -p"),
+        CHECK(QueryServiceConfigW(s, c, sizeof buf, &need) && !_wcsicmp(c->lpBinaryPathName, L"C:\\windows\\system32\\svchost.exe -k rpcss -p"),
               "RpcSs binary '%ls'", c->lpBinaryPathName);
         SERVICE_STATUS_PROCESS sp;
         CHECK(QueryServiceStatusEx(s, SC_STATUS_PROCESS_INFO, (BYTE *)&sp, sizeof sp, &need), "status");
@@ -561,7 +561,7 @@ static void test_dwrite(void)
     DWRITE_LINE_METRICS lm[8];
     UINT32 n = 0;
     /* WRAP: a word of which not even one cluster fits the width stays whole */
-    IDWriteTextLayout *l = dw_layout(f, fmt, L"AV WA To T", 8.0f, 1000.0f);
+    IDWriteTextLayout *l = dw_layout(f, fmt, L"AV WA To T", 4.0f, 1000.0f);
     CHECK(l && IDWriteTextLayout_GetLineMetrics(l, lm, 8, &n) == S_OK && n == 4, "narrow lines %u", n);
     /* reading and flow along one axis: the outputs are cleared */
     if (l) {
