@@ -36,7 +36,7 @@ static void *gp(const char *dll, const char *name)
 
 #ifdef __i386__
 #define BALANCED(fn, ...) do { \
-    unsigned a_[] = { 0, __VA_ARGS__ }; \
+    unsigned a_[] = { 0, ##__VA_ARGS__ }; \
     CHECK(abi32_esp_drift((const void *)(fn), a_ + 1, (int)(sizeof a_ / sizeof a_[0]) - 1, 0, NULL) == 0, "i386 stack balance: " #fn); \
 } while (0)
 #else
@@ -393,6 +393,12 @@ static void test_stream_on_bytestream(void)
     mv.QuadPart = 0;
     CHECK(IStream_Seek(s, mv, 3, &np) == STG_E_INVALIDFUNCTION_, "Seek bad origin");
     CHECK(IStream_Seek(s, mv, STREAM_SEEK_END, &np) == S_OK && np.QuadPart == 11, "Seek END");
+    IMFByteStream_SetCurrentPosition(bs, ~(QWORD)0 - 1);
+    mv.QuadPart = 2;
+    CHECK(IStream_Seek(s, mv, STREAM_SEEK_CUR, &np) == STG_E_INVALIDFUNCTION_, "Seek CUR past 2^64");
+    IMFByteStream_SetCurrentPosition(bs, 11);
+    CHECK(IStream_Read(s, (void *)(ULONG_PTR)1, 4, &n) == STG_E_INVALIDPOINTER, "Read into a bad buffer");
+    CHECK(IStream_Write(s, (const void *)(ULONG_PTR)1, 4, &n) == STG_E_INVALIDPOINTER, "Write from a bad buffer");
     STATSTG st;
     memset(&st, 0x55, sizeof st);
     CHECK(IStream_Stat(s, &st, STATFLAG_NONAME) == S_OK && st.cbSize.QuadPart == 11 && st.type == STGTY_STREAM && !st.pwcsName
@@ -422,6 +428,7 @@ static void test_stream_on_bytestream(void)
         memset(buf, 0, sizeof buf);
         CHECK(IStream_Read(mem, buf, sizeof buf, &n) == S_OK && n == 4 && !memcmp(buf, "hell", 4), "copied bytes");
         CHECK(IStream_CopyTo(s, NULL, cb, &rd, &wr) == STG_E_INVALIDPOINTER, "CopyTo NULL");
+        CHECK(IStream_CopyTo(s, (IStream *)(ULONG_PTR)1, cb, &rd, &wr) == STG_E_INVALIDPOINTER, "CopyTo a bad stream");
         IStream_Release(mem);
     }
     void *q = NULL;
@@ -484,6 +491,11 @@ static void test_local_handlers(void)
     CHECK(has_bs(&b) == S_OK && b, "a byte stream handler now");
     CHECK(is_mime(L"VIDEO/X-TT1037", &b) == S_OK && b, "its MIME type, any case");
     CHECK(is_mime(L"video/x-tt", &b) == S_OK && !b, "another MIME type");
+    CHECK(reg_bs(L".tt1037b", NULL, act) == S_OK, "register an extension-only byte stream handler");
+    b = TRUE;
+    CHECK(is_mime(L"", &b) == S_OK && !b, "an empty MIME type names no handler");
+    b = TRUE;
+    CHECK(is_sc(L":", &b) == S_OK && !b, "an empty scheme names no handler");
     IMFActivate_Release(act);
     BALANCED(has_bs, 0);
     BALANCED(has_sc, 0);
@@ -505,7 +517,7 @@ static void test_clear_local_mfts(void)
     CHECK(clr() == S_OK, "MFClearLocalMFTs");
     CHECK(unreg(clsid) == (HRESULT)0x80070490, "cleared: HRESULT_FROM_WIN32(ERROR_NOT_FOUND)");
     CHECK(clr() == S_OK, "nothing to clear");
-    BALANCED(clr, 0);
+    BALANCED(clr);
 }
 
 static void test_mf(void)
@@ -531,6 +543,9 @@ static void test_sfc(void)
     GetSystemDirectoryW(sys, MAX_PATH);
     swprintf(k32, MAX_PATH + 16, L"%ls\\kernel32.dll", sys);
     CHECK(isprot(NULL, k32), "%ls is protected", k32);
+    WCHAR k32x[MAX_PATH + 20];
+    swprintf(k32x, MAX_PATH + 20, L"\\\\?\\%ls", k32);
+    CHECK(isprot(NULL, k32x), "%ls (extended-length) is protected", k32x);
     SetLastError(0xdeadbeef);
     CHECK(!isprot(NULL, L"C:\\windows\\system32\\tt1037-no-such.dll") && GetLastError() == ERROR_FILE_NOT_FOUND, "a missing system file");
     GetTempPathW(MAX_PATH, tmpd);

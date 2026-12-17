@@ -2493,9 +2493,11 @@ bool wrp_protected(const ustr &path)
     WCHAR full[MAX_PATH_];
     DWORD n = k32<DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **)>("GetFullPathNameW")(wc(path), MAX_PATH_, full, nullptr);
     if (!n || n >= MAX_PATH_) return false;
-    ustr f((const char16_t *)full, n), root = fold(win_dir()) + u"\\";
+    /* an extended-length name (\\?\C:\...) is the same file: compare and resolve it without the prefix */
+    const WCHAR *w = n >= 4 && !memcmp(full, u"\\\\?\\", 4 * sizeof(WCHAR)) ? full + 4 : full;
+    ustr f((const char16_t *)w, n - (DWORD)(w - full)), root = fold(win_dir()) + u"\\";
     if (fold(f).compare(0, root.size(), root) != 0) return false;
-    tt::U8 u8(full);
+    tt::U8 u8(w);
     char *u = u8.c_str() ? tt_win_to_unix(u8.c_str()) : nullptr;
     bool r = u && tt_builtin_stub_file(u);
     free(u);

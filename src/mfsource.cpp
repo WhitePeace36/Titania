@@ -713,7 +713,7 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IStream_, &IID_ISequentialStream_mf }); }
     HRESULT WINAPI Read(void *buf, ULONG n, ULONG *got) override
     {
-        if (!buf || (got && !tt_mem_writable(got, sizeof *got))) return STG_E_INVALIDPOINTER_;
+        if (!buf || (n && !tt_mem_writable(buf, n)) || (got && !tt_mem_writable(got, sizeof *got))) return STG_E_INVALIDPOINTER_;
         ULONG done = 0;
         HRESULT hr = bs_->Read((BYTE *)buf, n, &done);
         if (got) *got = hr < 0 ? 0 : done;
@@ -721,15 +721,25 @@ public:
     }
     HRESULT WINAPI Write(const void *buf, ULONG n, ULONG *written) override
     {
-        if (!buf || (written && !tt_mem_writable(written, sizeof *written))) return STG_E_INVALIDPOINTER_;
+        if (!buf || (n && !tt_mem_readable(buf, n)) || (written && !tt_mem_writable(written, sizeof *written)))
+            return STG_E_INVALIDPOINTER_;
         ULONG done = 0;
         HRESULT hr = bs_->Write((const BYTE *)buf, n, &done);
         if (written) *written = hr < 0 ? 0 : done;
         return hr < 0 ? hr : S_OK;
     }
+    /* Seek, Stat and CopyTo make several byte-stream calls: hold a reference so a callback that drops the last one
+     * cannot free this object midway (as StreamByteStream does) */
     HRESULT WINAPI Seek(int64_t move, DWORD origin, uint64_t *newpos) override
     {
         if (newpos && !tt_mem_writable(newpos, sizeof *newpos)) return STG_E_INVALIDPOINTER_;
+        AddRef();
+        HRESULT hr = seek(move, origin, newpos);
+        Release();
+        return hr;
+    }
+    HRESULT seek(int64_t move, DWORD origin, uint64_t *newpos)
+    {
         QWORD base = 0;
         HRESULT hr = S_OK;
         if (origin == 1 /* STREAM_SEEK_CUR */) hr = bs_->GetCurrentPosition(&base);
@@ -737,6 +747,7 @@ public:
         else if (origin != 0 /* STREAM_SEEK_SET */) return STG_E_INVALIDFUNCTION_;
         if (hr < 0) return hr;
         if (move < 0 && (QWORD)-(move + 1) >= base) return STG_E_INVALIDFUNCTION_;   /* before the start */
+        if (move > 0 && (QWORD)move > UINT64_MAX - base) return STG_E_INVALIDFUNCTION_;   /* past 2^64 */
         QWORD pos = base + (QWORD)move;
         hr = bs_->SetCurrentPosition(pos);
         if (hr < 0) return hr;
@@ -746,8 +757,10 @@ public:
     HRESULT WINAPI SetSize(uint64_t size) override { return bs_->SetLength(size); }
     HRESULT WINAPI CopyTo(IStream_ *dst, uint64_t cb, uint64_t *read, uint64_t *written) override
     {
-        if (!dst || (read && !tt_mem_writable(read, sizeof *read)) || (written && !tt_mem_writable(written, sizeof *written)))
+        if (!dst || !tt_mem_readable(dst, sizeof(void *)) || (read && !tt_mem_writable(read, sizeof *read))
+            || (written && !tt_mem_writable(written, sizeof *written)))
             return STG_E_INVALIDPOINTER_;
+        AddRef();
         BYTE chunk[16384];
         uint64_t total_r = 0, total_w = 0;
         HRESULT hr = S_OK;
@@ -760,6 +773,7 @@ public:
             total_w += put;
             if (hr < 0 || put < got) break;
         }
+        Release();
         if (read) *read = total_r;
         if (written) *written = total_w;
         return hr < 0 ? hr : S_OK;
@@ -773,8 +787,10 @@ public:
         if (!st || !tt_mem_writable(st, sizeof *st)) return STG_E_INVALIDPOINTER_;
         DWORD caps = 0;
         QWORD len = 0;
+        AddRef();
         HRESULT hr = bs_->GetCapabilities(&caps);
         if (hr >= 0) hr = bs_->GetLength(&len);
+        Release();
         if (hr < 0) return hr;
         memset(st, 0, sizeof *st);
         st->type = 2 /* STGTY_STREAM */;
@@ -2279,6 +2295,7 @@ static WINAPI HRESULT tt_MFIsLocallyRegisteredMimeType(const WCHAR *mime, BOOL *
     *reg = FALSE;
     size_t n = 0;
     if (!mime || !tt_safe_cwcsnlen(mime, 4096, &n)) return E_POINTER;
+    if (!n) return S_OK;   /* an extension-only handler has no MIME type: "" names none */
     tt::ScopedLock l(local_handlers_lock);
     for (const auto &h : local_bytestream_handlers)
         if (wstr_ieq(h.mime.data(), h.mime.size(), mime, n)) { *reg = TRUE; break; }
@@ -2291,6 +2308,7 @@ static WINAPI HRESULT tt_MFIsLocallyRegisteredSchemeHandler(const WCHAR *scheme,
     size_t n = 0;
     if (!scheme || !tt_safe_cwcsnlen(scheme, 4096, &n)) return E_POINTER;
     if (n && scheme[n - 1] == ':') n--;   /* registered without the colon */
+    if (!n) return S_OK;
     tt::ScopedLock l(local_handlers_lock);
     for (const auto &h : local_scheme_handlers)
         if (wstr_ieq(h.scheme.data(), h.scheme.size(), scheme, n)) { *reg = TRUE; break; }

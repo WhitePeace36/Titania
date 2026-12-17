@@ -2838,6 +2838,7 @@ static UINT install_missing_file(const ustr &code, const ustr &file)
     if (db->open(pkg, 0, ustr())) return E_INSTALL_PACKAGE_OPEN_FAILED;
     size_t s = file.find_last_of(u"\\/");
     ustr name = s == ustr::npos ? file : file.substr(s + 1);
+    if (name.empty()) return ERROR_INVALID_PARAMETER;   /* a directory ("dir\\") names no file */
     std::vector<Ptr<Record>> files, fcs;
     if (db->run(u"SELECT `FileName`, `Component_` FROM `File`", nullptr, &files)) return ERROR_FILE_NOT_FOUND;
     ustr comp;
@@ -2884,6 +2885,10 @@ static UINT notify_sid_change(const ustr &old_sid, const ustr &new_sid)
     if (ieq(old_sid, new_sid)) return ERROR_SUCCESS;
     static const char16_t *const parents[] = { u"Software\\Microsoft\\Windows\\CurrentVersion\\Installer\\UserData",
                                                u"Software\\Microsoft\\Windows\\CurrentVersion\\Installer\\Managed" };
+    /* check every parent before renaming any: a taken new SID must not leave the data half moved */
+    for (const char16_t *parent : parents)
+        if (reg_key_exists(reg_root(2), ustr(parent) + u"\\" + old_sid) && reg_key_exists(reg_root(2), ustr(parent) + u"\\" + new_sid))
+            return E_FUNCTION_FAILED;
     for (const char16_t *parent : parents) {
         if (!reg_key_exists(reg_root(2), ustr(parent) + u"\\" + old_sid)) continue;
         HKEY_ h = nullptr;
