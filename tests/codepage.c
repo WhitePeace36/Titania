@@ -534,7 +534,7 @@ static void test_acp_sweep(UINT cp)
         /* InternetCreateUrlA: the host back in the ANSI code page */
         URL_COMPONENTSA uc; memset(&uc, 0, sizeof uc); uc.dwStructSize = sizeof uc;
         char host[16]; snprintf(host, sizeof host, "h%s", uniA);
-        uc.lpszScheme = "http"; uc.lpszHostName = host; uc.lpszUrlPath = "/p";
+        uc.lpszScheme = "http"; uc.lpszHostName = host; uc.lpszUrlPath = "/p"; uc.nPort = INTERNET_DEFAULT_HTTP_PORT;
         n = sizeof a;
         CHECK(InternetCreateUrlA(&uc, 0, a, &n));
         char want[64]; snprintf(want, sizeof want, "http://%s/p", host);

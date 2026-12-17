@@ -272,6 +272,7 @@ static void test_inet(void)
     canon(L"HTTP://HOST.TEST:80/", ICU_ENCODE_SPACES_ONLY, L"http://host.test/");
     canon(L"file://C:\\dir\\f.txt", 0, L"file://C:\\dir\\f.txt");
     canon(L"http://host.test/\x00fc", ICU_ENCODE_PERCENT, L"http://host.test/%FC");
+    canon(L"http://host.test/caf%C3%A9", ICU_DECODE, L"http://host.test/caf%C3%A9");   /* decoded bytes are not refolded */
     canon(L"http://host.test/a/./b/../c d?e f#g h", ICU_ENCODE_SPACES_ONLY, L"http://host.test/a/c%20d?e%20f#g%20h");
 
     /* ICU_DECODE fails a short buffer like ICU_ESCAPE does: scheme and port are filled in */

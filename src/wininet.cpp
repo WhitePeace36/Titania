@@ -2950,6 +2950,12 @@ static std::string latin1_bytes(const std::string &u)
 static std::string canonical_url(const std::string &in, DWORD f, bool wide = false)
 {
     std::string s = in;
+    /* fold before ICU_DECODE so its bytes stay bytes ("%C3%A9" decodes and re-escapes as "%C3%A9", like the A version);
+     * the fragment is not escaped and keeps UTF-8 */
+    if (wide && !(f & (0x20000000u /* ICU_NO_ENCODE */ | 0x04000000u /* ICU_ENCODE_SPACES_ONLY */))) {
+        size_t h = s.find('#');
+        s = latin1_bytes(s.substr(0, h)) + (h == std::string::npos ? std::string() : s.substr(h));
+    }
     while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n')) s.pop_back();
     s = canonical_authority(s);
     if (!(f & 0x08000000u /* ICU_NO_META */)) s = drop_dot_segments(s);
@@ -2987,7 +2993,6 @@ static std::string canonical_url(const std::string &in, DWORD f, bool wide = fal
         for (char c : head + frag) { if (c == ' ') t += "%20"; else t += c; }
         return t;
     }
-    if (wide) head = latin1_bytes(head);
     if (!strncasecmp(head.c_str(), "file:", 5)) {   /* a file URL keeps its backslashes ("file://C:\\dir\\f.txt", Win11 26100) */
         std::string t;
         for (size_t a = 0;;) {
