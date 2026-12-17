@@ -5430,7 +5430,7 @@ static WINAPI LRESULT tt_SendNotifyEx(HWND to, HWND from, UINT code, PNMHDR_ *hd
 /* SetPathWordBreakProc (#384): an edit control's word breaks at path separators ('\\', '/', '.', ' '). WB_LEFT / WB_RIGHT
  * look from the character before / after the caret, so Ctrl+Left/Right never stays on a separator. */
 static bool path_delim(WCHAR c) { return c == u'\\' || c == u'/' || c == u'.' || c == u' '; }
-static WINAPI int path_word_break(LPWSTR s, int cur, int len, int code)
+int WINAPI tt_path_word_break(LPWSTR s, int cur, int len, int code)   /* the Edit control calls it with WCHARs (stdctrls.cpp) */
 {
     if (!s || len <= 0) return 0;
     if (code == 2 /* WB_ISDELIMITER */) return cur >= 0 && cur < len && path_delim(s[cur]);
@@ -5438,13 +5438,13 @@ static WINAPI int path_word_break(LPWSTR s, int cur, int len, int code)
         for (int i = (cur < len ? cur : len) - 1; i >= 0; i--) if (path_delim(s[i])) return i;
         return 0;
     }
-    for (int i = cur < 0 ? 0 : cur + 1; i < len; i++) if (path_delim(s[i])) return i;
+    for (int i = cur < 0 ? 0 : cur >= len ? len : cur + 1; i < len; i++) if (path_delim(s[i])) return i;
     return len;
 }
 static WINAPI LRESULT tt_SetPathWordBreakProc(HWND hwnd, BOOL set)
 {
     static auto send = u32<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("SendMessageW");
-    return send ? send(hwnd, 0x00D0 /* EM_SETWORDBREAKPROC */, 0, set ? (LPARAM)path_word_break : 0) : 0;
+    return send ? send(hwnd, 0x00D0 /* EM_SETWORDBREAKPROC */, 0, set ? (LPARAM)tt_path_word_break : 0) : 0;
 }
 
 static WINAPI BOOL tt_comctl32_ord_stub(void) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }

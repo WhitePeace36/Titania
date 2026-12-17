@@ -110,9 +110,110 @@ static void test_comctl32_notify(HMODULE cc)
         CHECK(p(t, 0, 8, WB_RIGHT) == 2 && p(t, 3, 8, WB_RIGHT) == 5 && p(t, 6, 8, WB_RIGHT) == 8, "WB_RIGHT");
         CHECK(p(t, 4, 8, WB_LEFT) == 2 && p(t, 7, 8, WB_LEFT) == 5, "WB_LEFT");
         CHECK(p(t, 2, 8, WB_RIGHT) == 5 && p(t, 5, 8, WB_LEFT) == 2, "Ctrl+Left/Right do not stay on a separator");
+        CHECK(p(t, 0x7FFFFFFF, 8, WB_RIGHT) == 8 && p(t, 8, 8, WB_RIGHT) == 8 && p(t, 0x7FFFFFFF, 8, WB_LEFT) == 5,
+              "caret past the end");
     }
     path_wb(edit, FALSE);
     CHECK(SendMessageW(edit, EM_GETWORDBREAKPROC, 0, 0) == 0, "SetPathWordBreakProc(FALSE) removes it");
+out:
+    if (parent) DestroyWindow(parent);
+}
+
+/* Ctrl+Left/Right on an Edit control asks its word-break procedure (WB_LEFT / WB_RIGHT) */
+static HWND g_wb_edit;
+static int g_wb_cur, g_wb_len, g_wb_code, g_wb_calls, g_wb_mode;
+static char g_wb_text[8];
+static int CALLBACK edit_break_w(LPWSTR s, int cur, int len, int code)
+{
+    g_wb_cur = cur; g_wb_len = len; g_wb_code = code; g_wb_calls++;
+    if (g_wb_mode == 1) { SetWindowTextW(g_wb_edit, L""); return 40; }   /* empties the edit, answers a stale offset */
+    if (g_wb_mode == 2) { DestroyWindow(g_wb_edit); return 40; }         /* destroys the edit */
+    return code == WB_RIGHT ? 3 : 1;
+}
+static int CALLBACK edit_break_a(LPSTR s, int cur, int len, int code)
+{
+    g_wb_cur = cur; g_wb_len = len; g_wb_code = code; g_wb_calls++;
+    memcpy(g_wb_text, s, len < 7 ? len : 7);
+    return code == WB_RIGHT ? 4 : 0;
+}
+static void ctrl_key(HWND e, UINT vk)
+{
+    BYTE ks[256], old[256];
+    GetKeyboardState(old);
+    memcpy(ks, old, sizeof ks);
+    ks[VK_CONTROL] = 0x80;
+    SetKeyboardState(ks);
+    SendMessageW(e, WM_KEYDOWN, vk, 1);
+    SetKeyboardState(old);
+}
+static DWORD caret_of(HWND e) { DWORD a = 0, b = 0; SendMessageW(e, EM_GETSEL, (WPARAM)&a, (LPARAM)&b); return b; }
+
+static void test_edit_wordbreak(HMODULE cc)
+{
+    LRESULT (WINAPI *path_wb)(HWND, BOOL) = (void *)ord(cc, 384);
+    HWND parent = CreateWindowExW(0, L"wave1026_parent", L"", WS_OVERLAPPED, 0, 0, 200, 100, NULL, NULL, NULL, NULL);
+    HWND e = CreateWindowExW(0, L"Edit", L"abcdef ghij", WS_CHILD, 0, 0, 150, 20, parent, (HMENU)90, NULL, NULL);
+    CHECK(parent && e && path_wb, "edit windows");
+    if (!parent || !e || !path_wb) goto out;
+    g_wb_edit = e;
+
+    SendMessageW(e, EM_SETWORDBREAKPROC, 0, (LPARAM)edit_break_w);
+    SendMessageW(e, EM_SETSEL, 2, 2);
+    g_wb_calls = 0;
+    ctrl_key(e, VK_RIGHT);
+    CHECK(g_wb_calls == 1 && g_wb_code == WB_RIGHT && g_wb_cur == 2 && g_wb_len == 11 && caret_of(e) == 3,
+          "Ctrl+Right asks WB_RIGHT (%d %d %d %d, caret %lu)", g_wb_calls, g_wb_code, g_wb_cur, g_wb_len, caret_of(e));
+    SendMessageW(e, EM_SETSEL, 5, 5);
+    ctrl_key(e, VK_LEFT);
+    CHECK(g_wb_code == WB_LEFT && g_wb_cur == 5 && caret_of(e) == 1, "Ctrl+Left asks WB_LEFT (caret %lu)", caret_of(e));
+
+    /* the procedure empties the edit and returns an offset into the old text: the caret stays inside the new text */
+    WCHAR big[101];
+    for (int i = 0; i < 100; i++) big[i] = L'a' + i % 26;
+    big[100] = 0;
+    SetWindowTextW(e, big);
+    SendMessageW(e, EM_SETSEL, 10, 10);
+    g_wb_mode = 1;
+    ctrl_key(e, VK_RIGHT);
+    g_wb_mode = 0;
+    CHECK(GetWindowTextLengthW(e) == 0 && caret_of(e) == 0, "SetWindowText in the procedure (caret %lu)", caret_of(e));
+
+    /* comctl32's path procedure on a Unicode and an ANSI user32 edit: always gets WCHARs */
+    SetWindowTextW(e, L"ab\\cd.ef");
+    path_wb(e, TRUE);
+    SendMessageW(e, EM_SETSEL, 0, 0);
+    ctrl_key(e, VK_RIGHT);
+    CHECK(caret_of(e) == 2, "path procedure Ctrl+Right (caret %lu)", caret_of(e));
+    ctrl_key(e, VK_RIGHT);
+    CHECK(caret_of(e) == 5, "path procedure Ctrl+Right again (caret %lu)", caret_of(e));
+    HWND ea = CreateWindowExA(0, "Edit", "ab\\cd.ef", WS_CHILD, 0, 30, 150, 20, parent, (HMENU)91, NULL, NULL);
+    CHECK(ea && !IsWindowUnicode(ea), "ANSI edit");
+    if (ea) {
+        path_wb(ea, TRUE);
+        SendMessageA(ea, EM_SETSEL, 0, 0);
+        ctrl_key(ea, VK_RIGHT);
+        CHECK(caret_of(ea) == 2, "path procedure on an ANSI edit (caret %lu)", caret_of(ea));
+        SendMessageA(ea, EM_SETSEL, 8, 8);
+        ctrl_key(ea, VK_LEFT);
+        CHECK(caret_of(ea) == 5, "path procedure Ctrl+Left on an ANSI edit (caret %lu)", caret_of(ea));
+        /* a program's procedure on an ANSI user32 edit gets the line in the ANSI code page */
+        SendMessageA(ea, EM_SETWORDBREAKPROC, 0, (LPARAM)edit_break_a);
+        SetWindowTextA(ea, "xyz abc");
+        SendMessageA(ea, EM_SETSEL, 1, 1);
+        memset(g_wb_text, 0, sizeof g_wb_text);
+        ctrl_key(ea, VK_RIGHT);
+        CHECK(g_wb_cur == 1 && g_wb_len == 7 && !memcmp(g_wb_text, "xyz abc", 7) && caret_of(ea) == 4,
+              "ANSI procedure (%d %d '%s', caret %lu)", g_wb_cur, g_wb_len, g_wb_text, caret_of(ea));
+    }
+
+    /* the procedure destroys the edit: no crash, the window is gone */
+    SendMessageW(e, EM_SETWORDBREAKPROC, 0, (LPARAM)edit_break_w);
+    SetWindowTextW(e, big);
+    SendMessageW(e, EM_SETSEL, 10, 10);
+    g_wb_mode = 2;
+    ctrl_key(e, VK_LEFT);
+    g_wb_mode = 0;
+    CHECK(!IsWindow(e), "DestroyWindow in the procedure");
 out:
     if (parent) DestroyWindow(parent);
 }
@@ -309,6 +410,7 @@ int main(void)
     HMODULE cc = LoadLibraryA("comctl32.dll");
     CHECK(cc != NULL, "comctl32");
     test_comctl32_notify(cc);
+    test_edit_wordbreak(cc);
     test_comctl32_wraps(cc);
     test_shlwapi();
     test_wininet();

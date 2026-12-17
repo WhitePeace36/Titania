@@ -24,6 +24,8 @@
 #include <wctype.h>
 
 extern "C" void tt_set_real_class(HWND, const char *);
+int WINAPI tt_path_word_break(LPWSTR s, int cur, int len, int code);   /* comctl32.cpp: SetPathWordBreakProc */
+
 namespace {
 
 #define LOWORD_(l) ((WORD)((ULONG_PTR)(l) & 0xFFFF))
@@ -1127,9 +1129,10 @@ bool is_word(char16_t c) { return c == u'_' || (tt_ctype1(c) & 0x104) /* C1_ALPH
 int word_left(const std::u16string &t, int p) { while (p > 0 && !is_word(t[p - 1])) p--; while (p > 0 && is_word(t[p - 1])) p--; return p; }
 int word_right(const std::u16string &t, int p) { int n = (int)t.size(); while (p < n && is_word(t[p])) p++; while (p < n && !is_word(t[p])) p++; return p; }
 /* Ctrl+Left/Right: with an EM_SETWORDBREAKPROC procedure Windows asks it (WB_LEFT 0 / WB_RIGHT 1) about the caret's
- * line, passing that line and the caret's offset in it; an ANSI window's procedure gets the line in the ANSI code
- * page. At the line's start (end) the caret moves to the previous line's end (the next line's start). */
-int edit_word_move(HWND h, edit *e, int c, bool left)
+ * line, passing that line and the caret's offset in it, in the edit's own text form (EM_GETHANDLE's): an ANSI user32
+ * edit's procedure gets the line in the ANSI code page. comctl32's SetPathWordBreakProc procedure reads WCHARs, so it
+ * always gets them. At the line's start (end) the caret moves to the previous line's end (the next line's start). */
+int edit_word_move(HWND, edit *e, int c, bool left)
 {
     if (!e->wordbreak) return left ? word_left(e->text, c) : word_right(e->text, c);
     auto ls = line_starts(e->text);
@@ -1138,16 +1141,21 @@ int edit_word_move(HWND h, edit *e, int c, bool left)
     if (!left && c >= st + len) return ln + 1 < (int)ls.size() ? ls[ln + 1] : (int)e->text.size();
     std::u16string line = e->text.substr((size_t)st, (size_t)len);
     int r;
-    tt_window *w = tt_window_get(h);
-    if (w && w->unicode) {
+    if (e->hloc_unicode || e->wordbreak == (void *)tt_path_word_break) {
         r = ((int (WINAPI *)(WCHAR *, int, int, int))e->wordbreak)((WCHAR *)line.data(), c - st, len, left ? 0 : 1);
     } else {
-        char *a = tt_w2acp((const WCHAR *)line.c_str(), len);
-        if (!a) return left ? word_left(e->text, c) : word_right(e->text, c);
-        r = ((int (WINAPI *)(char *, int, int, int))e->wordbreak)(a, c - st, (int)strlen(a), left ? 0 : 1);
-        free(a);
+        /* offsets are bytes there: map the caret in and the answer back (DBCS code pages) */
+        char *a = tt_w2acp((const WCHAR *)line.c_str(), len), *pre = tt_w2acp((const WCHAR *)line.c_str(), c - st);
+        if (!a || !pre) { free(a); free(pre); return left ? word_left(e->text, c) : word_right(e->text, c); }
+        int alen = (int)strlen(a);
+        r = ((int (WINAPI *)(char *, int, int, int))e->wordbreak)(a, (int)strlen(pre), alen, left ? 0 : 1);
+        WCHAR *u = r > 0 ? tt_acp2w(a, r < alen ? r : alen) : nullptr;
+        if (r > 0) r = u ? (int)tt_wcslen(u) : 0;
+        free(u); free(pre); free(a);
     }
-    return st + (r < 0 ? 0 : r > len ? len : r);
+    /* the procedure may have changed the text (SetWindowText) or destroyed the window: stay inside the current text */
+    int sz = e->dead ? 0 : (int)e->text.size(), p = st + (r < 0 ? 0 : r > len ? len : r);
+    return p > sz ? sz : p;
 }
 
 void clipboard_set(HWND h, const std::u16string &s)
@@ -1241,10 +1249,10 @@ void edit_key(HWND h, edit *e, WPARAM vk)
     auto ls = line_starts(e->text);
     switch (vk) {
     case 0x25: c = ctrl ? edit_word_move(h, e, c, true) : (!shift && sel_lo(e) != sel_hi(e)) ? sel_lo(e) : c > 0 ? c - 1 : 0;   /* VK_LEFT */
-        if (c > 0 && c < n && e->text[c - 1] == u'\r' && e->text[c] == u'\n') c--;
+        if (c > 0 && c < (int)e->text.size() && e->text[c - 1] == u'\r' && e->text[c] == u'\n') c--;
         break;
     case 0x27: c = ctrl ? edit_word_move(h, e, c, false) : (!shift && sel_lo(e) != sel_hi(e)) ? sel_hi(e) : c < n ? c + 1 : n;  /* VK_RIGHT */
-        if (c > 0 && c < n && e->text[c - 1] == u'\r' && e->text[c] == u'\n') c++;
+        if (c > 0 && c < (int)e->text.size() && e->text[c - 1] == u'\r' && e->text[c] == u'\n') c++;
         break;
     case 0x24: c = ctrl || !ml ? 0 : ls[line_of(ls, c)]; break;                                                        /* VK_HOME */
     case 0x23: c = ctrl || !ml ? n : line_end(e->text, ls, line_of(ls, c)); break;                                     /* VK_END */
