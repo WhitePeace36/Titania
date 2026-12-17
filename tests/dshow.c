@@ -2915,6 +2915,130 @@ static void test_msvfw32(void)
     FreeLibrary(mod);
 }
 
+/* ------------------------------------------------------------------ AVI Decompressor and its VfW codec */
+/* a codec that counts what the AVI Decompressor sends it and checks the input header it is given: the
+ * format block's own header with its 16 bytes of codec data behind it (bug: a 40-byte stack copy, so codecs
+ * read stack bytes up to biSize; and ICOpen/BEGIN/END/ICClose around every frame, so inter-frame codecs
+ * lost their reference frames) */
+#define AVIDEC_EXTRA 16
+static int g_ad_opens, g_ad_closes, g_ad_begins, g_ad_ends, g_ad_frames, g_ad_bad_hdr;
+static BOOL avidec_hdr_ok(const BITMAPINFOHEADER *bi)
+{
+    if (!bi || bi->biSize != sizeof(BITMAPINFOHEADER) + AVIDEC_EXTRA) return FALSE;
+    const BYTE *x = (const BYTE *)bi + sizeof(BITMAPINFOHEADER);
+    for (int i = 0; i < AVIDEC_EXTRA; i++) if (x[i] != (BYTE)(0xA0 + i)) return FALSE;
+    return TRUE;
+}
+static LRESULT CALLBACK avidec_drvproc(DWORD_PTR id, HDRVR hdrvr, UINT msg, LPARAM lp1, LPARAM lp2)
+{
+    (void)id; (void)hdrvr;
+    switch (msg) {
+    case DRV_LOAD: case DRV_ENABLE: case DRV_DISABLE: case DRV_FREE: return 1;
+    case DRV_OPEN: g_ad_opens++; return (LRESULT)0x5678;
+    case DRV_CLOSE: g_ad_closes++; return 1;
+    case ICM_DECOMPRESS_QUERY:
+        return lp1 && ((BITMAPINFOHEADER *)lp1)->biCompression == mmioFOURCC('t','t','v','2') ? ICERR_OK : ICERR_BADFORMAT;
+    case ICM_DECOMPRESS_BEGIN:
+        g_ad_begins++;
+        if (!avidec_hdr_ok((BITMAPINFOHEADER *)lp1)) g_ad_bad_hdr++;
+        return ICERR_OK;
+    case ICM_DECOMPRESS: {
+        ICDECOMPRESS *icd = (ICDECOMPRESS *)lp1;
+        g_ad_frames++;
+        if (!icd || !avidec_hdr_ok(icd->lpbiInput) || icd->lpbiInput->biSizeImage != 100) g_ad_bad_hdr++;
+        return ICERR_OK;
+    }
+    case ICM_DECOMPRESS_END: g_ad_ends++; return ICERR_OK;
+    }
+    return ICERR_UNSUPPORTED;
+}
+static void test_avidec_codec(void)
+{
+    HMODULE mod = LoadLibraryA("msvfw32.dll");
+    BOOL (WINAPI *fn_ICInstall)(DWORD, DWORD, LPARAM, LPSTR, UINT) = mod ? (void *)GetProcAddress(mod, "ICInstall") : NULL;
+    BOOL (WINAPI *fn_ICRemove)(DWORD, DWORD, UINT) = mod ? (void *)GetProcAddress(mod, "ICRemove") : NULL;
+    CHECK(fn_ICInstall && fn_ICRemove);
+    if (!fn_ICInstall || !fn_ICRemove) return;
+    CHECK(fn_ICInstall(ICTYPE_VIDEO, mmioFOURCC('t','t','v','2'), (LPARAM)avidec_drvproc, "AVIDec test", ICINSTALL_FUNCTION));
+    IGraphBuilder *g = NULL;
+    CHECK_HR(CoCreateInstance(&CLSID_FilterGraph, NULL, CLSCTX_INPROC_SERVER, &IID_IGraphBuilder, (void **)&g), S_OK);
+    IBaseFilter *dec = new_filter(&CLSID_AVIDec), *nr = new_filter(&CLSID_NullRenderer);
+    if (!g || !dec || !nr) goto done;
+    CHECK_HR(IGraphBuilder_AddFilter(g, dec, L"dec"), S_OK);
+    CHECK_HR(IGraphBuilder_AddFilter(g, nr, L"null"), S_OK);
+    IPin *in = find_pin(dec, PINDIR_INPUT, 0), *out = find_pin(dec, PINDIR_OUTPUT, 0), *nin = find_pin(nr, PINDIR_INPUT, 0);
+    IMemInputPin *mi = NULL;
+    CHECK(in && out && nin && IPin_QueryInterface(in, &IID_IMemInputPin, (void **)&mi) == S_OK);
+    struct { VIDEOINFOHEADER v; BYTE extra[AVIDEC_EXTRA]; } fmt;
+    memset(&fmt, 0, sizeof fmt);
+    fmt.v.bmiHeader.biSize = sizeof(BITMAPINFOHEADER) + AVIDEC_EXTRA;
+    fmt.v.bmiHeader.biWidth = 64; fmt.v.bmiHeader.biHeight = 48; fmt.v.bmiHeader.biPlanes = 1;
+    fmt.v.bmiHeader.biBitCount = 24; fmt.v.bmiHeader.biCompression = mmioFOURCC('t','t','v','2');
+    for (int i = 0; i < AVIDEC_EXTRA; i++) fmt.extra[i] = (BYTE)(0xA0 + i);
+    GUID sub = { mmioFOURCC('t','t','v','2'), 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
+    AM_MEDIA_TYPE mt;
+    memset(&mt, 0, sizeof mt);
+    mt.majortype = MEDIATYPE_Video; mt.subtype = sub; mt.formattype = FORMAT_VideoInfo;
+    mt.cbFormat = sizeof fmt; mt.pbFormat = (BYTE *)&fmt;
+    IPin mock_out = { &ds_mock_pin_vtbl };
+    if (in && out && nin && mi) {
+        /* biSize past the format block (a crafted strf): refused, the codec never reads behind the block */
+        fmt.v.bmiHeader.biSize = 0x10000;
+        CHECK_HR(IPin_QueryAccept(in, &mt), S_FALSE);
+        CHECK(FAILED(IPin_ReceiveConnection(in, &mock_out, &mt)));
+        mt.cbFormat = sizeof(VIDEOINFOHEADER);   /* the header alone, its biSize claims 16 bytes more */
+        fmt.v.bmiHeader.biSize = sizeof(BITMAPINFOHEADER) + AVIDEC_EXTRA;
+        CHECK_HR(IPin_QueryAccept(in, &mt), S_FALSE);
+        mt.cbFormat = sizeof fmt;
+        CHECK_HR(IPin_QueryAccept(in, &mt), S_OK);
+        CHECK_HR(IPin_ReceiveConnection(in, &mock_out, &mt), S_OK);
+        CHECK_HR(IGraphBuilder_ConnectDirect(g, out, nin, NULL), S_OK);
+        IMemAllocator *alloc = NULL;
+        ALLOCATOR_PROPERTIES req = { 2, 4096, 1, 0 }, act;
+        CHECK_HR(CoCreateInstance(&CLSID_MemoryAllocator, NULL, CLSCTX_INPROC_SERVER, &IID_IMemAllocator, (void **)&alloc), S_OK);
+        if (alloc) {
+            CHECK_HR(IMemAllocator_SetProperties(alloc, &req, &act), S_OK);
+            CHECK_HR(IMemAllocator_Commit(alloc), S_OK);
+            CHECK_HR(IMemInputPin_NotifyAllocator(mi, alloc, FALSE), S_OK);
+            for (int run = 0; run < 2; run++) {
+                CHECK_HR(IMemAllocator_Commit(alloc), S_OK);
+                CHECK_HR(IBaseFilter_Run(nr, 0), S_OK);
+                CHECK_HR(IBaseFilter_Run(dec, 0), S_OK);
+                int opens = g_ad_opens, begins = g_ad_begins, ends = g_ad_ends, closes = g_ad_closes, frames = g_ad_frames;
+                for (int f = 0; f < 5; f++) {
+                    IMediaSample *smp = NULL;
+                    CHECK_HR(IMemAllocator_GetBuffer(alloc, &smp, NULL, NULL, 0), S_OK);
+                    if (!smp) break;
+                    IMediaSample_SetActualDataLength(smp, 100);
+                    IMediaSample_SetSyncPoint(smp, f == 0);
+                    CHECK_HR(IMemInputPin_Receive(mi, smp), S_OK);
+                    IMediaSample_Release(smp);
+                }
+                /* one codec instance for the whole stream: decoder state carries across frames */
+                CHECK(g_ad_frames - frames == 5);
+                CHECK(g_ad_opens - opens == 1 && g_ad_begins - begins == 1);
+                CHECK(g_ad_ends == ends && g_ad_closes == closes);
+                CHECK_HR(IBaseFilter_Stop(dec), S_OK);
+                CHECK(g_ad_ends - ends == 1 && g_ad_closes - closes == 1);   /* Stop ends and closes it */
+                CHECK_HR(IBaseFilter_Stop(nr), S_OK);
+            }
+            CHECK(g_ad_bad_hdr == 0);
+            IMemAllocator_Decommit(alloc);
+            IMemAllocator_Release(alloc);
+        }
+        IPin_Disconnect(in);
+    }
+    if (mi) IMemInputPin_Release(mi);
+    if (in) IPin_Release(in);
+    if (out) IPin_Release(out);
+    if (nin) IPin_Release(nin);
+done:
+    if (g) IGraphBuilder_Release(g);
+    if (dec) IBaseFilter_Release(dec);
+    if (nr) IBaseFilter_Release(nr);
+    CHECK(fn_ICRemove(ICTYPE_VIDEO, mmioFOURCC('t','t','v','2'), 0));
+}
+
 int main(int argc, char **argv)
 {
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
@@ -2939,6 +3063,7 @@ int main(int argc, char **argv)
         test_filters();
         test_msdmo();
         test_msvfw32();
+        test_avidec_codec();
         if (!fails) printf("DSHOW OK\n");
     }
     CoUninitialize();

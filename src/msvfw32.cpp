@@ -385,6 +385,8 @@ static bool dib_stride(int32_t width, uint16_t bpp, size_t *out_stride)
 static bool dib_dims(const BITMAPINFOHEADER_ *bi, uint32_t *out_w, uint32_t *out_h, bool *out_topdown = nullptr)
 {
     if (!bi || !tt_mem_readable(bi, sizeof(BITMAPINFOHEADER_)) || bi->biSize < sizeof(BITMAPINFOHEADER_) || bi->biSize > 65536u) return false;
+    /* codecs read extradata up to biSize (ffmpeg extradata, palettes): a direct ICSendMessage caller may lie */
+    if (bi->biSize > sizeof(BITMAPINFOHEADER_) && !tt_mem_readable(bi, bi->biSize)) return false;
     if (bi->biWidth <= 0 || (uint32_t)bi->biWidth > MAX_DIB_DIM) return false;
     int64_t h64 = bi->biHeight;
     if (h64 == 0) return false;
@@ -452,7 +454,9 @@ static size_t dib_header_bytes(const BITMAPINFOHEADER_ *bi)
 static const RGBQUAD_ *dib_colors(const BITMAPINFOHEADER_ *bi)
 {
     if (!bi || bi->biSize < sizeof(BITMAPINFOHEADER_)) return nullptr;
-    return (const RGBQUAD_ *)((const uint8_t *)bi + bi->biSize);
+    const RGBQUAD_ *q = (const RGBQUAD_ *)((const uint8_t *)bi + bi->biSize);
+    uint32_t n = dib_color_count(bi);
+    return n && tt_mem_readable(q, (size_t)n * sizeof(RGBQUAD_)) ? q : nullptr;
 }
 
 static uint32_t mask_extract_8(uint32_t val, uint32_t mask)
@@ -1991,6 +1995,7 @@ static HANDLE create_palette_from_dib(const BITMAPINFOHEADER_ *bi)
     uint32_t n = dib_color_count(bi);
     if (n == 0) return nullptr;
     const RGBQUAD_ *q = dib_colors(bi);
+    if (!q) return nullptr;
     std::vector<uint8_t> buf(sizeof(LOGPALETTE_) + (size_t)(n - 1u) * sizeof(PALETTEENTRY_));
     auto *lp = (LOGPALETTE_ *)buf.data();
     lp->palVersion = 0x0300;

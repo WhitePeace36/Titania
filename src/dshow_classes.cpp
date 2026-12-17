@@ -3124,6 +3124,32 @@ static inline bool has_nontrivial_rects(const VIDEOINFOHEADER_ &v)
             v.rcTarget.left || v.rcTarget.top || v.rcTarget.right || v.rcTarget.bottom);
 }
 
+/* The BITMAPINFOHEADER of a VideoInfo format block plus what a VfW codec reads behind it: biSize bytes (codec
+ * extradata) from the block, palette/bitfield masks zero-padded if the block lacks them (dib_header_bytes in
+ * msvfw32). False when biSize does not fit in cbFormat (malformed strf), so codecs never read past the block. */
+static bool vfw_format_copy(const AM_MEDIA_TYPE *mt, std::vector<BYTE> &out)
+{
+    constexpr size_t off = offsetof(VIDEOINFOHEADER_, bmiHeader);
+    if (!mt || mt->formattype != FORMAT_VideoInfo || !mt->pbFormat || mt->cbFormat < sizeof(VIDEOINFOHEADER_) ||
+        !tt_mem_readable(mt->pbFormat, mt->cbFormat))
+        return false;
+    size_t avail = mt->cbFormat - off;
+    BITMAPINFOHEADER_ bi;
+    memcpy(&bi, mt->pbFormat + off, sizeof(bi));
+    if (bi.biSize < sizeof(bi) || bi.biSize > avail || bi.biSize > 65536u) return false;
+    size_t extra = 0;
+    if (bi.biBitCount && bi.biBitCount <= 8)
+        extra = (bi.biClrUsed ? (bi.biClrUsed > 256u ? 256u : bi.biClrUsed) : 1u << bi.biBitCount) * 4u;
+    else if (bi.biCompression == 3 /* BI_BITFIELDS */ && bi.biSize == sizeof(bi))
+        extra = 12;
+    else if (bi.biClrUsed <= 256u)
+        extra = bi.biClrUsed * 4u;
+    size_t need = bi.biSize + extra;
+    out.assign(mt->pbFormat + off, mt->pbFormat + off + (need < avail ? need : avail));
+    out.resize(need);
+    return true;
+}
+
 static bool vfw_decompress_query_ex(DWORD fcc, const BITMAPINFOHEADER_ *in_bih, const VIDEOINFOHEADER_ *out_vh)
 {
     typedef void *(WINAPI *icopen_t)(DWORD, DWORD, UINT);
@@ -3275,11 +3301,12 @@ public:
                 !tt_mem_readable(mt->pbFormat, sizeof(VIDEOINFOHEADER_)))
                 return S_FALSE;
             if (!is_fourcc_guid(mt->subtype)) return S_FALSE;
-            VIDEOINFOHEADER_ vih{};
-            memcpy(&vih, mt->pbFormat, sizeof(vih));
-            DWORD fcc = vih.bmiHeader.biCompression ? vih.bmiHeader.biCompression : mt->subtype.d1;
+            std::vector<BYTE> bih;
+            if (!vfw_format_copy(mt, bih)) return S_FALSE;
+            const auto *bi = (const BITMAPINFOHEADER_ *)bih.data();
+            DWORD fcc = bi->biCompression ? bi->biCompression : mt->subtype.d1;
             if (!fcc || fcc == 3) return S_FALSE;
-            return vfw_decompress_query(fcc, &vih.bmiHeader, nullptr) ? S_OK : S_FALSE;
+            return vfw_decompress_query(fcc, bi, nullptr) ? S_OK : S_FALSE;
         }
         if (in_fmt_kind_ == 4) {
             if (mt->formattype != FORMAT_VideoInfo || !mt->pbFormat || mt->cbFormat < sizeof(VIDEOINFOHEADER_) ||
@@ -3295,11 +3322,11 @@ public:
                     auto fn_send = (icsend_t)tt_builtin_lookup("msvfw32", "ICSendMessage");
                     auto fn_close = (icclose_t)tt_builtin_lookup("msvfw32", "ICClose");
                     if (fn_open && fn_send && fn_close) {
-                        VIDEOINFOHEADER_ vih{};
-                        memcpy(&vih, mt->pbFormat, sizeof(vih));
+                        std::vector<BYTE> bih;
+                        if (!vfw_format_copy(mt, bih)) return S_FALSE;
                         void *hic = fn_open(0x63646976u /* 'vidc' */, fcc, 1 /* ICMODE_COMPRESS */);
                         if (!hic) return S_FALSE;
-                        LONG_PTR res = fn_send(hic, 0x4006u /* ICM_COMPRESS_QUERY */, (uintptr_t)&vih.bmiHeader, 0);
+                        LONG_PTR res = fn_send(hic, 0x4006u /* ICM_COMPRESS_QUERY */, (uintptr_t)bih.data(), 0);
                         fn_close(hic);
                         if (res != 0) return S_FALSE;
                     }
@@ -3747,9 +3774,10 @@ public:
                 return S_FALSE;
             AM_MEDIA_TYPE in_mt{};
             if (in_pin_->ConnectionMediaType(&in_mt) < 0) return S_FALSE;
-            const BITMAPINFOHEADER_ *ib = ds::mt_bih(&in_mt);
+            std::vector<BYTE> bih;
             bool ok = false;
-            if (ib) {
+            if (vfw_format_copy(&in_mt, bih)) {
+                const auto *ib = (const BITMAPINFOHEADER_ *)bih.data();
                 DWORD fcc = ib->biCompression ? ib->biCompression : in_mt.subtype.d1;
                 VIDEOINFOHEADER_ ov{};
                 memcpy(&ov, mt->pbFormat, sizeof(ov));
@@ -4140,9 +4168,8 @@ public:
                     AM_MEDIA_TYPE *t = nullptr;
                     ULONG got = 0;
                     if (em->Next(1, &t, &got) == S_OK && got == 1 && t) {
-                        ds::mt_copy(mt, t);
+                        hr = ds::mt_copy(mt, t);
                         ds::mt_delete(t);
-                        hr = S_OK;
                     }
                 }
                 em->Release();
@@ -4439,6 +4466,71 @@ public:
     bool need_keyframe_ = false;
     REFERENCE_TIME stream_pts_ = 0;
     std::shared_ptr<ColorConvState> color_state_;
+    /* AVI Decompressor: the VfW codec stays open from the first sample until Stop/disconnect/destroy so
+     * inter-frame codecs keep their reference frames. vfw_mu_ is a leaf lock held only around codec calls. */
+    typedef LONG_PTR (WINAPI *vfw_send_t)(void *, UINT, uintptr_t, uintptr_t);
+    typedef LONG_PTR (WINAPI *vfw_close_t)(void *);
+    pthread_mutex_t vfw_mu_ = PTHREAD_MUTEX_INITIALIZER;
+    void *vfw_hic_ = nullptr;
+    vfw_send_t vfw_send_ = nullptr;
+    vfw_close_t vfw_close_ = nullptr;
+    bool vfw_ex_ = false;               /* ICM_DECOMPRESSEX_* (source/target rects) instead of ICM_DECOMPRESS_* */
+    std::vector<BYTE> vfw_in_;          /* input header + extradata/palette; biSizeImage set per frame */
+    VIDEOINFOHEADER_ vfw_out_{};
+    ICDECOMPRESSEX_DS vfw_ex_desc(DWORD flags, const void *src, void *dst) const
+    {
+        ICDECOMPRESSEX_DS ex{};
+        ex.dwFlags = flags;
+        ex.lpbiSrc = (const BITMAPINFOHEADER_ *)vfw_in_.data();
+        ex.lpSrc = src;
+        ex.lpbiDst = &vfw_out_.bmiHeader;
+        ex.lpDst = dst;
+        ex.xDst = vfw_out_.rcTarget.left;
+        ex.yDst = vfw_out_.rcTarget.top;
+        ex.dxDst = vfw_out_.rcTarget.right - vfw_out_.rcTarget.left;
+        ex.dyDst = vfw_out_.rcTarget.bottom - vfw_out_.rcTarget.top;
+        ex.xSrc = vfw_out_.rcSource.left;
+        ex.ySrc = vfw_out_.rcSource.top;
+        ex.dxSrc = vfw_out_.rcSource.right - vfw_out_.rcSource.left;
+        ex.dySrc = vfw_out_.rcSource.bottom - vfw_out_.rcSource.top;
+        return ex;
+    }
+    void vfw_close_locked()
+    {
+        if (!vfw_hic_) return;
+        vfw_send_(vfw_hic_, vfw_ex_ ? 0x403fu /* ICM_DECOMPRESSEX_END */ : 0x400eu /* ICM_DECOMPRESS_END */, 0, 0);
+        vfw_close_(vfw_hic_);
+        vfw_hic_ = nullptr;
+    }
+    void vfw_close()
+    {
+        pthread_mutex_lock(&vfw_mu_);
+        vfw_close_locked();
+        pthread_mutex_unlock(&vfw_mu_);
+    }
+    /* stream start: validated copy of the input format, ICOpen + DECOMPRESS(EX)_BEGIN once */
+    bool vfw_open_locked(const VIDEOINFOHEADER_ &out)
+    {
+        typedef void *(WINAPI *icopen_t)(DWORD, DWORD, UINT);
+        if (state_ == State_Stopped || !in_ || !vfw_format_copy(&in_->mt_, vfw_in_)) return false;
+        auto fn_open = (icopen_t)tt_builtin_lookup("msvfw32", "ICOpen");
+        vfw_send_ = (vfw_send_t)tt_builtin_lookup("msvfw32", "ICSendMessage");
+        vfw_close_ = (vfw_close_t)tt_builtin_lookup("msvfw32", "ICClose");
+        const auto *bi = (const BITMAPINFOHEADER_ *)vfw_in_.data();
+        DWORD fcc = bi->biCompression ? bi->biCompression : in_->mt_.subtype.d1;
+        if (!fn_open || !vfw_send_ || !vfw_close_ || !fcc) return false;
+        vfw_hic_ = fn_open(0x63646976u /* 'vidc' */, fcc, 2 /* ICMODE_DECOMPRESS */);
+        if (!vfw_hic_) return false;
+        vfw_out_ = out;
+        vfw_ex_ = has_nontrivial_rects(out);
+        if (vfw_ex_) {
+            ICDECOMPRESSEX_DS ex = vfw_ex_desc(0, nullptr, nullptr);
+            vfw_send_(vfw_hic_, 0x403cu /* ICM_DECOMPRESSEX_BEGIN */, (uintptr_t)&ex, sizeof(ex));
+        } else {
+            vfw_send_(vfw_hic_, 0x400cu /* ICM_DECOMPRESS_BEGIN */, (uintptr_t)bi, (uintptr_t)&vfw_out_.bmiHeader);
+        }
+        return true;
+    }
     void clear_color_pending()
     {
         std::shared_ptr<ColorConvState> st;
@@ -4591,6 +4683,7 @@ public:
     }
     void destroy() override
     {
+        vfw_close();
         detach_color_alloc();
         clear_color_pending();
         if (clsid_ == CLSID_AudioRecord) {
@@ -4614,7 +4707,9 @@ public:
         flushing_ = false;
         need_keyframe_ = false;
         stream_pts_ = 0;
-        return SafeBaseFilter::Stop();
+        HRESULT hr = SafeBaseFilter::Stop();
+        vfw_close();   /* after state_ is Stopped: a Receive in flight can no longer reopen the codec */
+        return hr;
     }
     HRESULT on_pause() override
     {
@@ -4881,15 +4976,9 @@ public:
             BYTE *src_p = nullptr, *dst_p = nullptr;
             LONG src_len = s->GetActualDataLength();
             LONG dst_cap = out_s->GetSize();
-            BITMAPINFOHEADER_ in_bih{}, in_bih_frame{};
             VIDEOINFOHEADER_ out_vh{};
-            if (in_) {
-                if (const BITMAPINFOHEADER_ *ib = ds::mt_bih(&in_->mt_)) in_bih = *ib;
-            }
             if (op->mt_.pbFormat && op->mt_.cbFormat >= sizeof(VIDEOINFOHEADER_))
                 memcpy(&out_vh, op->mt_.pbFormat, sizeof(out_vh));
-            in_bih_frame = in_bih;
-            in_bih_frame.biSizeImage = (DWORD)(src_len > 0 ? src_len : 0);
             LONG out_len = out_vh.bmiHeader.biSizeImage > 0 ? (LONG)out_vh.bmiHeader.biSizeImage : (LONG)op->mt_.lSampleSize;
             if (out_len > dst_cap) out_len = dst_cap;
             bool is_preroll = (s->IsPreroll() == S_OK);
@@ -4897,59 +4986,34 @@ public:
             bool is_disc = (s->IsDiscontinuity() == S_OK);
             if (is_disc && !is_sync) need_keyframe_ = true;
             if (s->GetPointer(&src_p) >= 0 && out_s->GetPointer(&dst_p) >= 0 && src_p && dst_p) {
-                typedef void *(WINAPI *icopen_t)(DWORD, DWORD, UINT);
-                typedef LONG_PTR (WINAPI *icsend_t)(void *, UINT, uintptr_t, uintptr_t);
-                typedef LONG_PTR (WINAPI *icclose_t)(void *);
-                auto fn_open = (icopen_t)tt_builtin_lookup("msvfw32", "ICOpen");
-                auto fn_send = (icsend_t)tt_builtin_lookup("msvfw32", "ICSendMessage");
-                auto fn_close = (icclose_t)tt_builtin_lookup("msvfw32", "ICClose");
-                DWORD fcc = in_bih.biCompression ? in_bih.biCompression : (in_ ? in_->mt_.subtype.d1 : 0);
-                if (fn_open && fn_send && fn_close && fcc) {
-                    void *hic = fn_open(0x63646976u /* 'vidc' */, fcc, 2 /* ICMODE_DECOMPRESS */);
-                    if (hic) {
-                        DWORD flags = is_sync ? 0 : 0x08000000u /* ICDECOMPRESS_NOTKEYFRAME */;
-                        if (is_preroll) flags |= 0x20000000u /* ICDECOMPRESS_PREROLL */;
-                        if (has_nontrivial_rects(out_vh)) {
-                            ICDECOMPRESSEX_DS ex{};
-                            ex.dwFlags = 0;
-                            ex.lpbiSrc = &in_bih;
-                            ex.lpbiDst = &out_vh.bmiHeader;
-                            ex.xDst = out_vh.rcTarget.left;
-                            ex.yDst = out_vh.rcTarget.top;
-                            ex.dxDst = out_vh.rcTarget.right - out_vh.rcTarget.left;
-                            ex.dyDst = out_vh.rcTarget.bottom - out_vh.rcTarget.top;
-                            ex.xSrc = out_vh.rcSource.left;
-                            ex.ySrc = out_vh.rcSource.top;
-                            ex.dxSrc = out_vh.rcSource.right - out_vh.rcSource.left;
-                            ex.dySrc = out_vh.rcSource.bottom - out_vh.rcSource.top;
-                            fn_send(hic, 0x403cu /* ICM_DECOMPRESSEX_BEGIN */, (uintptr_t)&ex, sizeof(ex));
-                            ex.dwFlags = flags;
-                            ex.lpbiSrc = &in_bih_frame;
-                            ex.lpSrc = src_p;
-                            ex.lpDst = dst_p;
-                            fn_send(hic, 0x403eu /* ICM_DECOMPRESSEX */, (uintptr_t)&ex, sizeof(ex));
-                            fn_send(hic, 0x403fu /* ICM_DECOMPRESSEX_END */, 0, 0);
-                        } else {
-                            struct {
-                                DWORD dwFlags;
-                                const BITMAPINFOHEADER_ *lpbiInput;
-                                const void *lpInput;
-                                const BITMAPINFOHEADER_ *lpbiOutput;
-                                void *lpOutput;
-                                DWORD ckid;
-                            } icd{};
-                            icd.dwFlags = flags;
-                            icd.lpbiInput = &in_bih_frame;
-                            icd.lpInput = src_p;
-                            icd.lpbiOutput = &out_vh.bmiHeader;
-                            icd.lpOutput = dst_p;
-                            fn_send(hic, 0x400cu /* ICM_DECOMPRESS_BEGIN */, (uintptr_t)&in_bih, (uintptr_t)&out_vh.bmiHeader);
-                            fn_send(hic, 0x400du /* ICM_DECOMPRESS */, (uintptr_t)&icd, sizeof(icd));
-                            fn_send(hic, 0x400eu /* ICM_DECOMPRESS_END */, 0, 0);
-                        }
-                        fn_close(hic);
+                DWORD flags = is_sync ? 0 : 0x08000000u /* ICDECOMPRESS_NOTKEYFRAME */;
+                if (is_preroll) flags |= 0x20000000u /* ICDECOMPRESS_PREROLL */;
+                pthread_mutex_lock(&vfw_mu_);
+                /* a dynamic output format change restarts the codec with the new target */
+                if (vfw_hic_ && memcmp(&vfw_out_, &out_vh, sizeof(out_vh))) vfw_close_locked();
+                if (vfw_hic_ || vfw_open_locked(out_vh)) {
+                    ((BITMAPINFOHEADER_ *)vfw_in_.data())->biSizeImage = (DWORD)(src_len > 0 ? src_len : 0);
+                    if (vfw_ex_) {
+                        ICDECOMPRESSEX_DS ex = vfw_ex_desc(flags, src_p, dst_p);
+                        vfw_send_(vfw_hic_, 0x403eu /* ICM_DECOMPRESSEX */, (uintptr_t)&ex, sizeof(ex));
+                    } else {
+                        struct {
+                            DWORD dwFlags;
+                            const BITMAPINFOHEADER_ *lpbiInput;
+                            const void *lpInput;
+                            const BITMAPINFOHEADER_ *lpbiOutput;
+                            void *lpOutput;
+                            DWORD ckid;
+                        } icd{};
+                        icd.dwFlags = flags;
+                        icd.lpbiInput = (const BITMAPINFOHEADER_ *)vfw_in_.data();
+                        icd.lpInput = src_p;
+                        icd.lpbiOutput = &vfw_out_.bmiHeader;
+                        icd.lpOutput = dst_p;
+                        vfw_send_(vfw_hic_, 0x400du /* ICM_DECOMPRESS */, (uintptr_t)&icd, sizeof(icd));
                     }
                 }
+                pthread_mutex_unlock(&vfw_mu_);
             }
             if (is_preroll || (need_keyframe_ && !is_sync)) {
                 out_s->Release();
@@ -5186,6 +5250,7 @@ HRESULT GenericInPin::on_connect(IPin_ *)
 }
 void GenericInPin::on_disconnect()
 {
+    if (in_fmt_kind_ == 1) static_cast<TransformFilter *>(filter_)->vfw_close();
     if (in_fmt_kind_ == 2) {
         auto *tf = static_cast<TransformFilter *>(filter_);
         tf->detach_color_alloc();
@@ -5371,8 +5436,7 @@ public:
     {
         if (!mt || !tt_mem_writable(mt, sizeof(*mt))) return E_POINTER;
         if (i < 0 || (size_t)i >= types_.size()) return VFW_S_NO_MORE_ITEMS;
-        ds::mt_copy(mt, &types_[(size_t)i]);
-        return S_OK;
+        return ds::mt_copy(mt, &types_[(size_t)i]);
     }
     void buffer_props(ALLOCATOR_PROPERTIES *p) override
     {
@@ -5435,6 +5499,7 @@ public:
                 if (pin->ConnectionMediaType(&mt) >= 0 || pin->get_type(0, &mt) == S_OK) {
                     *media_type = ds::mt_dup(&mt);
                     ds::mt_free(&mt);
+                    if (!*media_type) return E_OUTOFMEMORY;
                 }
             }
             if (flags) *flags = 1;
