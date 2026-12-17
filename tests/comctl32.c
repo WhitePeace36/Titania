@@ -2074,7 +2074,7 @@ static void test_tab(void)
 
 typedef struct { HWND page; int code; LPARAM lp; } psnote;
 static psnote psn_log[256]; static int npsn;
-static int ps_refuse_kill, ps_apply_ret, ps_querycancel, ps_setactive_ret[4], ps_cb_addref, ps_cb_release, ps_cb_create, ps_sheet_cb[4];
+static int ps_refuse_kill, ps_apply_ret, ps_querycancel, ps_setactive_ret[4], ps_cb_addref, ps_cb_release, ps_cb_create, ps_refuse_create, ps_sheet_cb[4];
 static LPARAM ps_init_lparam[4]; static DWORD ps_init_extra[4];
 static int ps_press_on_init = -1;
 static int page_no(HWND page) { return (int)GetWindowLongPtrW(page, DWLP_USER); }
@@ -2107,7 +2107,7 @@ static UINT CALLBACK ps_page_cb(HWND h, UINT msg, PROPSHEETPAGEW *psp)
     (void)h; (void)psp;
     if (msg == PSPCB_ADDREF) ps_cb_addref++;
     else if (msg == PSPCB_RELEASE) ps_cb_release++;
-    else if (msg == PSPCB_CREATE) ps_cb_create++;
+    else if (msg == PSPCB_CREATE) { ps_cb_create++; return !ps_refuse_create; }
     return 1;
 }
 static int CALLBACK ps_sheet_callback(HWND h, UINT msg, LPARAM l)
@@ -2228,6 +2228,9 @@ static void test_propsheet(void)
     CHECK(d2 && d3 && d2 != d3 && GetParent(d2) == sheet && GetParent(d3) == sheet);
     SendMessageW(sheet, PSM_REMOVEPAGE, 3, 0);
     CHECK(!IsWindow(d3) && IsWindow(d2));
+    ps_refuse_create = 1;   /* a failed duplicate add drops its own slot, not the first copy */
+    CHECK(!SendMessageW(sheet, PSM_ADDPAGE, 0, (LPARAM)hd) && IsWindow(d2) && SendMessageW(tab, TCM_GETITEMCOUNT, 0, 0) == 3);
+    ps_refuse_create = 0;
     SendMessageW(sheet, PSM_REMOVEPAGE, 2, 0);
     CHECK(!IsWindow(d2) && SendMessageW(tab, TCM_GETITEMCOUNT, 0, 0) == 2);
     /* Cancel: PSN_QUERYCANCEL may refuse, else PSN_RESET; then the current page handle is NULL */

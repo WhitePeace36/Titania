@@ -263,6 +263,15 @@ SIZE max_page_size(sheet *s)
     return { r.right, r.bottom };
 }
 
+/* slot i if it still holds pg without a window, else the first such slot: the same HPROPSHEETPAGE may sit in the
+   sheet twice, so a first-match lookup would hit the other copy */
+int bare_slot(sheet *s, page *pg, int i)
+{
+    if (i >= 0 && i < (int)s->pages.size() && s->pages[(size_t)i].pg == pg && !s->pages[(size_t)i].hwnd) return i;
+    for (size_t j = 0; j < s->pages.size(); j++) if (s->pages[j].pg == pg && !s->pages[j].hwnd) return (int)j;
+    return -1;
+}
+
 /* PSPCB_CREATE and the page's WM_INITDIALOG run program code that may add or remove pages (the vector
    reallocates, slots shift, pg may be freed): no reference into s->pages is held across them */
 HWND create_page_window(sheet *s, int i)
@@ -294,10 +303,7 @@ HWND create_page_window(sheet *s, int i)
     else { UI("user32", CreateDialogIndirectParamW, HWND (WINAPI *)(HINSTANCE, const void *, HWND, DLGPROC_, LPARAM));
            h = CreateDialogIndirectParamW_(p->hInstance, copy.data(), s->hwnd, (DLGPROC_)p->pfnDlgProc, (LPARAM)p); }
     if (!h) return nullptr;
-    /* slot i if it still holds pg, else the first windowless slot that does: the same HPROPSHEETPAGE may sit in
-       the sheet twice, and overwriting a slot's hwnd would orphan its window */
-    int k = i < (int)s->pages.size() && s->pages[(size_t)i].pg == pg && !s->pages[(size_t)i].hwnd ? i : -1;
-    for (size_t j = 0; k < 0 && j < s->pages.size(); j++) if (s->pages[j].pg == pg && !s->pages[j].hwnd) k = (int)j;
+    int k = bare_slot(s, pg, i);   /* overwriting another slot's hwnd would orphan its window */
     if (k < 0) {   /* removed meanwhile (the creating guard keeps nested calls from making a second window) */
         UI("user32", DestroyWindow, BOOL (WINAPI *)(HWND));
         DestroyWindow_(h);
@@ -360,7 +366,7 @@ bool set_cur_sel(sheet *s, int i, bool notify_kill)
     for (int guard = 0; guard < 64; guard++) {
         if ((i = page_index(s, pg)) < 0 || creating(s, pg)) return false;   /* asked from the page's own creation */
         if (!create_page_window(s, i)) {
-            remove_page(s, page_index(s, pg));
+            remove_page(s, bare_slot(s, pg, i));   /* the failed slot, not a duplicate that has its window */
             return true;
         }
         if ((i = page_index(s, pg)) < 0) return false;
@@ -499,7 +505,8 @@ void remove_page(sheet *s, int i)
     UI("user32", DestroyWindow, BOOL (WINAPI *)(HWND));
     page *pg = s->pages[(size_t)i].pg;
     if (i == s->active && s->pages.size() > 1) set_cur_sel(s, i + 1 < (int)s->pages.size() ? i + 1 : i - 1, false);
-    if ((i = page_index(s, pg)) < 0) return;   /* the program removed it while the sheet switched away */
+    if (i >= (int)s->pages.size() || s->pages[(size_t)i].pg != pg) i = page_index(s, pg);   /* slots shifted */
+    if (i < 0) return;   /* the program removed it while the sheet switched away */
     sheet_page sp = s->pages[(size_t)i];
     s->pages.erase(s->pages.begin() + i);   /* out of the sheet before the page's WM_DESTROY runs program code */
     if (s->tab) send(s->tab, 0x1308 /* TCM_DELETEITEM */, (WPARAM)i, 0);
@@ -721,7 +728,7 @@ INT_PTR sheet_msg(sheet *s, HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (s->active >= at) s->active++;
         add_tab(s, at);   /* the sheet is consistent before the page's creation runs program code */
         if ((pg->p()->dwFlags & 0x0400 /* PSP_PREMATURE */) && !create_page_window(s, at)) {
-            int k = page_index(s, pg);
+            int k = bare_slot(s, pg, at);   /* the failed slot, not a duplicate that has its window */
             /* k < 0: the program removed it meanwhile, which already destroyed it (pg may be a new page by now) */
             if (k >= 0) { s->pages[(size_t)k].own = false; remove_page(s, k); if (!caller_hpsp) destroy_page(pg); }
             return result(FALSE);
