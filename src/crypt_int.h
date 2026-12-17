@@ -207,6 +207,8 @@ std::vector<const CERT_CONTEXT *> store_certs(void *store);    /* references the
 void cert_free(const CERT_CONTEXT *c);
 void store_close(void *s);
 bool cert_get_prop(const CERT_CONTEXT *c, DWORD id, std::vector<BYTE> &out);
+bool kpi_flatten(const KEY_PROV_INFO *k, std::vector<BYTE> &o);            /* CRYPT_KEY_PROV_INFO -> stored (offset) form */
+BOOL kpi_out(const std::vector<BYTE> &v, void *out, DWORD *len);        /* stored form -> CRYPT_KEY_PROV_INFO in (out, len) */
 bool ssl_name_matches(const CERT_CONTEXT *c, const std::string &host);   /* the SSL policy's host check (SAN, else CN) */
 X509_CRL *crl_x509(const CRL_CONTEXT *c);
 std::vector<const CRL_CONTEXT *> store_crls(void *store);

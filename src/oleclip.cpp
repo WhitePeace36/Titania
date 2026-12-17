@@ -164,10 +164,16 @@ HANDLE copy_global(HANDLE h)
     if (d) GlobalUnlock_(r);
     return r;
 }
+/* a CF_METAFILEPICT block holds a metafile handle: a copy gets its own metafile (bug: copy_global shared it between
+ * two owners that each delete it, so the clipboard or the program was left with a dead or reused hMF) */
+HANDLE copy_mfpict(HANDLE h) { return api<HANDLE (WINAPI *)(HANDLE, WORD, UINT)>("ole32", "OleDuplicateData")(h, CF_METAFILEPICT_, 0); }
 void free_clip_handle(DWORD tymed, HANDLE h)
 {
     if (!h) return;
-    if (tymed == TYMED_GDI_) {
+    if (tymed == TYMED_MFPICT_) {   /* its metafile, then the block */
+        STGMEDIUM_ m = { TYMED_MFPICT_, h, nullptr };
+        api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(&m);
+    } else if (tymed == TYMED_GDI_) {
         if (auto fn = api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject")) fn(h);
     } else if (tymed == TYMED_ENHMF_) {
         if (auto fn = api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteEnhMetaFile")) fn(h);
@@ -230,7 +236,7 @@ HANDLE medium_to_clip(UINT cf, STGMEDIUM_ &m)
     case TYMED_GDI_:
         if (cf == CF_BITMAP_) h = api<HANDLE (WINAPI *)(HANDLE, UINT, int, int, UINT)>("user32", "CopyImage")(m.h, 0 /* IMAGE_BITMAP */, 0, 0, 0);
         break;
-    case TYMED_MFPICT_: h = copy_global(m.h); break;
+    case TYMED_MFPICT_: h = copy_mfpict(m.h); break;
     case TYMED_ENHMF_: {
         auto cemf = api<HANDLE (WINAPI *)(HANDLE, const WCHAR *)>("gdi32", "CopyEnhMetaFileW");
         h = cemf ? cemf(m.h, nullptr) : nullptr;
@@ -496,6 +502,7 @@ public:
         if (h) {
             if (ty == TYMED_GDI_) r = api<HANDLE (WINAPI *)(HANDLE, UINT, int, int, UINT)>("user32", "CopyImage")(h, 0, 0, 0, 0);
             else if (ty == TYMED_ENHMF_) { auto c = api<HANDLE (WINAPI *)(HANDLE, const WCHAR *)>("gdi32", "CopyEnhMetaFileW"); r = c ? c(h, nullptr) : nullptr; }
+            else if (ty == TYMED_MFPICT_) r = copy_mfpict(h);
             else r = copy_global(h);
         }
         CloseClipboard_();
@@ -605,7 +612,7 @@ public:
         BOOL rel = release;
         DWORD orig_tymed = m->tymed;
         if (orig_tymed == TYMED_HGLOBAL_ || orig_tymed == TYMED_MFPICT_) {
-            h = copy_global(m->h);
+            h = orig_tymed == TYMED_MFPICT_ ? copy_mfpict(m->h) : copy_global(m->h);
             if (!h) return E_OUTOFMEMORY;
         } else {
             if (!rel) return E_NOTIMPL;

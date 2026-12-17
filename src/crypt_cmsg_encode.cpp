@@ -19,7 +19,7 @@ bytes hashed_bare(msg_t *m)
     bytes ci = oid_der(m->st != S_INIT ? OID_DATA : "");   /* Windows: the OID only after an update */
     if (!(m->flags & F_DETACHED) && !m->content.empty()) der_put(ci, 0xA0, octets_der(m->content.data(), m->content.size()));
     der_put(v, 0x30, ci);
-    der_put(v, 0x04, m->st == S_FINAL ? m->hash.final() : bytes());
+    der_put(v, 0x04, m->st == S_FINAL ? m->hash_final() : bytes());
     return der_wrap(0x30, v);
 }
 bool inner_is_data(msg_t *m) { return m->inner.empty() || m->inner == OID_DATA; }

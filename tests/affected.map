@@ -2570,3 +2570,19 @@ src/fiber.cpp             ^(fiber|wave_1023_go_upstream_v2)\b
 src/file.cpp              ^(files|pipe|process|wave_1023_go_upstream_v2)\b
 src/file_path.cpp         ^(files|wave_1023_go_upstream_v2)\b
 src/cmd_exe.cpp           ^(cmdexe|wave_1023_go_upstream_v2)\b
+# wave_1025: Deep Audits #27/#28
+tests/wave_1025_audit27_28.c ^wave_1025_audit27_28\b
+src/crypt32.cpp           ^(crypt32|p3_sec_442|wave_1025_audit27_28)\b
+src/crypt32_ext.cpp       ^(crypt32|p3_sec_442|wave_1025_audit27_28)\b
+src/crypto.cpp            ^(ntdll_ext_433|wave_1025_audit27_28)\b
+src/crypt_chain.cpp       ^(crypt32|authenticode|wave_1025_audit27_28)\b
+src/cryptnet.cpp          ^(wintrust_cryptnet|wave_1025_audit27_28)\b
+src/crypt_cmsg.cpp        ^(crypt32|wave_1025_audit27_28)\b
+src/crypt_cmsg_encode.cpp ^(crypt32|wave_1025_audit27_28)\b
+src/crypt_cmsg_param.cpp  ^(crypt32|wave_1025_audit27_28)\b
+src/crypt_cmsg_internal.h ^(crypt32|wave_1025_audit27_28)\b
+src/crypt_asn1.cpp        ^(crypt32|wave_1025_audit27_28)\b
+src/security.cpp          ^(security|wave_1025_audit27_28)\b
+src/credman.cpp           ^(credman|wave_1025_audit27_28)\b
+src/oleclip.cpp           ^(clipboard|oledrag|wave_1025_audit27_28)\b
+src/shell_ext.cpp         ^(p3_shell_443|wave_1025_audit27_28)\b

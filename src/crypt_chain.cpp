@@ -182,21 +182,38 @@ DWORD self_signed_status(const CERT_CONTEXT *c)
     if (!m) return 0;
     return m | I_SELF_SIGNED;
 }
+/* the possible issuers of subject (issuer_match != 0), key-identifier matches first, at most MAX_CANDS: each costs a
+ * signature check, and a crafted PKCS #7 can carry thousands of certificates with the same subject name (CPU DoS) */
 std::vector<const CERT_CONTEXT *> candidates(const CERT_CONTEXT *subject, const std::vector<void *> &stores)
 {
-    std::vector<const CERT_CONTEXT *> v;
+    constexpr size_t MAX_SEEN = 256, MAX_CANDS = 16;
+    std::vector<const CERT_CONTEXT *> key, name;
     typedef const CERT_CONTEXT *(WINAPI *find_t)(void *, DWORD, DWORD, DWORD, const void *, const CERT_CONTEXT *);
     find_t find = api<find_t>("crypt32", "CertFindCertificateInStore");
+    auto dup = api<const CERT_CONTEXT *(WINAPI *)(const CERT_CONTEXT *)>("crypt32", "CertDuplicateCertificateContext");
     for (void *s : stores) {
         if (!s) continue;
         const CERT_CONTEXT *c = nullptr;
-        while ((c = find(s, 1, 0, (2u << 16) | 7 /* CERT_FIND_SUBJECT_NAME */, &subject->pCertInfo->Issuer, c))) {
-            bool dup = false;
-            for (auto *x : v) if (cert_same(x, c)) dup = true;
-            if (!dup) v.push_back(api<const CERT_CONTEXT *(WINAPI *)(const CERT_CONTEXT *)>("crypt32", "CertDuplicateCertificateContext")(c));
+        size_t seen = 0;   /* per store: a flooded additional store never hides the root stores */
+        while (key.size() < MAX_CANDS && seen < MAX_SEEN &&
+               (c = find(s, 1, 0, (2u << 16) | 7 /* CERT_FIND_SUBJECT_NAME */, &subject->pCertInfo->Issuer, c))) {
+            seen++;
+            DWORD m = issuer_match(subject, c);
+            if (!m) continue;
+            bool same = false;
+            for (auto *x : key) if (cert_same(x, c)) same = true;
+            for (auto *x : name) if (cert_same(x, c)) same = true;
+            if (same) continue;
+            if (m != I_NAME) key.push_back(dup(c));
+            else if (name.size() < MAX_CANDS) name.push_back(dup(c));
         }
+        if (c) cert_free(c);   /* stopped early: the find's own reference */
     }
-    return v;
+    for (auto *c : name) {
+        if (key.size() < MAX_CANDS) key.push_back(c);
+        else cert_free(c);
+    }
+    return key;
 }
 const char *const supported_critical[] = { "2.5.29.15", "2.5.29.19", "2.5.29.10", "2.5.29.17", "2.5.29.18", "2.5.29.30", "2.5.29.32",
     "2.5.29.37", "2.5.29.35", "2.5.29.14", "1.3.6.1.4.1.311.21.10", "1.3.6.1.4.1.311.21.7", "1.3.6.1.4.1.311.10.2",
@@ -654,12 +671,13 @@ rev_result check_revocation(const CERT_CONTEXT *c, const CERT_CONTEXT *issuer, c
     rev_result r;
     if (!issuer) { r.error = has_rev_pointers(c) ? E_REVOCATION_OFFLINE : E_NO_REVOCATION_CHECK; return r; }
     bool found_crl = false;
+    int sig_budget = 16;   /* signature checks: a crafted message may carry thousands of CRLs of one issuer name */
     for (void *s : stores) {
         if (!s) continue;
         for (const CRL_CONTEXT *crl : store_crls(s)) {
             const CRL_INFO *ci = crl->pCrlInfo;
             DWORD err;
-            if (!r.checked && name_eq(ci->Issuer, issuer->pCertInfo->Subject) &&
+            if (!r.checked && sig_budget > 0 && name_eq(ci->Issuer, issuer->pCertInfo->Subject) && sig_budget-- &&
                 verify_signed_blob(crl->pbCrlEncoded, crl->cbCrlEncoded, &issuer->pCertInfo->SubjectPublicKeyInfo, &err)) {
                 bool fresh = !ft64(ci->NextUpdate) || when <= ft64(ci->NextUpdate);
                 if (fresh) {
@@ -716,6 +734,8 @@ chain_holder *build_chain(engine *e, const CERT_CONTEXT *leaf, uint64_t when, vo
     auto sig_ok = [&](const CERT_CONTEXT *subj, const CERT_CONTEXT *iss) {
         auto same = [](const std::vector<BYTE> &v, const CERT_CONTEXT *c) { return v.size() == c->cbCertEncoded && !memcmp(v.data(), c->pbCertEncoded, v.size()); };
         for (auto &m : memo) if (same(m.s, subj) && same(m.i, iss)) return m.ok;
+        /* a total budget over all steps and retries (a real path needs a handful): past it no issuer verifies */
+        if (memo.size() >= 128) return false;
         bool ok = cr_sig_ok(subj, iss);
         memo.push_back({ std::vector<BYTE>(subj->pbCertEncoded, subj->pbCertEncoded + subj->cbCertEncoded),
                          std::vector<BYTE>(iss->pbCertEncoded, iss->pbCertEncoded + iss->cbCertEncoded), ok });

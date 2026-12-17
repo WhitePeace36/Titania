@@ -125,7 +125,9 @@ enum role : BYTE {
     R_ED, R_ECI, R_ECONT, R_EPRIM,                   /* EnvelopedData, EncryptedContentInfo, encrypted octets */
     R_DD, R_DCI, R_DCI_X,                            /* DigestedData */
 };
-struct frame { role r; bool indef; size_t left; unsigned index; };
+/* scan: how far an indefinite-length child being captured whole was found complete (its children), so the next
+ * update resumes there instead of re-parsing it from its start (quadratic for a large message fed in pieces) */
+struct frame { role r; bool indef; size_t left; unsigned index; size_t scan = 0; };
 
 enum state_t { S_INIT, S_UPDATED, S_DATA_FINAL, S_FINAL };
 
@@ -165,6 +167,9 @@ struct msg_t {
     std::vector<frame> stack; bool started = false, done = false, content_seen = false, content_ended = false;
     bool has_content = false;      /* the message carries content (not detached) */
     bool bad_oid = false;          /* ContentInfo of an unknown type: failed once its content is seen (Windows order) */
+    /* digests finished on demand by CryptMsgGetParam/Control, which threads may call at once on one message */
+    pthread_mutex_t lazy_lock = PTHREAD_MUTEX_INITIALIZER;
+    const bytes &hash_final() { tt::ScopedLock l(lazy_lock); return hash.final(); }
 
     ~msg_t()
     {

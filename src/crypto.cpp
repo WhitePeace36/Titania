@@ -16,6 +16,7 @@
 #include <openssl/evp.h>
 #include <openssl/core_names.h>
 #include <openssl/rand.h>
+#include <openssl/hmac.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 #include <openssl/pem.h>
@@ -2402,60 +2403,69 @@ static WINAPI NTSTATUS_ tt_SystemFunction005(const sf_ustring *in, const sf_ustr
     return ST_OK;
 }
 
-bool tt_sha256(const void *data, size_t n, uint8_t out[32]);
+bool tt_dpapi_key(unsigned char key[32], bool reload);   /* crypt_msg.cpp: the prefix's 0600 per-user DPAPI key */
 
+/* RtlEncryptMemory/RtlDecryptMemory: a block mode (equal blocks may show, never the XOR of two plaintexts), AES-256-CBC
+ * when the length is a multiple of 16, else 3DES-CBC for the API's 8-byte granularity. SAME_PROCESS keys are random per
+ * process; CROSS_PROCESS, SAME_LOGON and FOR_SYSTEM come from the DPAPI key, as CryptProtectMemory's do. */
 namespace {
 struct mem_crypt_key {
     BYTE key[32];
+    BYTE des[24];
     BYTE iv[16];
 };
 
-const mem_crypt_key &mem_crypt_scope_key(ULONG flags)
+void mem_crypt_subkeys(mem_crypt_key &k)
+{
+    BYTE h[32]; unsigned l = 32;
+    HMAC(EVP_sha256(), k.key, 32, (const unsigned char *)"3des", 4, h, &l);
+    memcpy(k.des, h, sizeof k.des);
+    HMAC(EVP_sha256(), k.key, 32, (const unsigned char *)"iv", 2, h, &l);
+    memcpy(k.iv, h, sizeof k.iv);
+    OPENSSL_cleanse(h, sizeof h);
+}
+
+bool mem_crypt_scope_key(ULONG flags, mem_crypt_key &k)
 {
     static const mem_crypt_key same_proc = [] {
-        mem_crypt_key k{};
-        if (getrandom(k.key, sizeof k.key, 0) != (ssize_t)sizeof k.key)
-            RAND_bytes(k.key, (int)sizeof k.key);
-        if (getrandom(k.iv, sizeof k.iv, 0) != (ssize_t)sizeof k.iv)
-            RAND_bytes(k.iv, (int)sizeof k.iv);
-        return k;
+        mem_crypt_key r{};
+        if (getrandom(r.key, sizeof r.key, 0) != (ssize_t)sizeof r.key)
+            RAND_bytes(r.key, (int)sizeof r.key);
+        mem_crypt_subkeys(r);
+        return r;
     }();
-    auto derive = [](const char *tag) -> mem_crypt_key {
-        mem_crypt_key k{};
-        uid_t uid = getuid();
-        const char *pfx = tt_prefix;
-        std::string seed = std::string("titania-memcrypt-v1:") + tag + ":" + std::to_string(uid) + ":" + (pfx ? pfx : "");
-        tt_sha256(seed.data(), seed.size(), k.key);
-        std::string ivseed = seed + ":iv";
-        BYTE h[32];
-        tt_sha256(ivseed.data(), ivseed.size(), h);
-        memcpy(k.iv, h, sizeof k.iv);
-        explicit_bzero(h, sizeof h);
-        return k;
-    };
-    if (flags == 0) return same_proc;
-    static const mem_crypt_key cross_proc = derive("cross-process");
-    static const mem_crypt_key same_logon = derive("same-logon");
-    static const mem_crypt_key for_system = derive("for-system");
-    if (flags == 1) return cross_proc;
-    if (flags == 2) return same_logon;
-    return for_system;
+    if (flags == 0) { k = same_proc; return true; }
+    unsigned char base[32]; unsigned l = 32;
+    if (!tt_dpapi_key(base, false)) return false;
+    const char *label = flags == 1 ? "RtlEncryptMemory cross-process" : flags == 2 ? "RtlEncryptMemory same-logon"
+                                                                                    : "RtlEncryptMemory for-system";
+    HMAC(EVP_sha256(), base, 32, (const unsigned char *)label, strlen(label), k.key, &l);
+    OPENSSL_cleanse(base, sizeof base);
+    mem_crypt_subkeys(k);
+    return true;
 }
 
 NTSTATUS_ mem_crypt_run(void *memory, ULONG length, ULONG flags, bool enc)
 {
-    constexpr NTSTATUS_ ST_ACCESS_VIOLATION_ = (NTSTATUS_)0xC0000005;
+    constexpr NTSTATUS_ ST_ACCESS_VIOLATION_ = (NTSTATUS_)0xC0000005, ST_ACCESS_DENIED_ = (NTSTATUS_)0xC0000022;
     if (flags != 0 && flags != 1 && flags != 2 && flags != 4) return ST_INVALID_PARAMETER;
     if ((length & 7u) != 0) return ST_INVALID_PARAMETER;
     if (!length) return ST_OK;
     if (!memory || !tt_mem_writable(memory, length)) return ST_ACCESS_VIOLATION_;
 
-    const mem_crypt_key &k = mem_crypt_scope_key(flags);
+    /* 3DES-CBC is in OpenSSL's default provider; cipher_fetch falls back to the legacy one should that change */
+    static EVP_CIPHER *const des3 = cr::cipher_fetch("DES-EDE3-CBC");
+    bool aes = (length & 15u) == 0;
+    if (!aes && !des3) return ST_UNSUCCESSFUL;
+    mem_crypt_key k;
+    if (!mem_crypt_scope_key(flags, k)) return ST_ACCESS_DENIED_;
     EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
-    if (!ctx) return ST_NO_MEMORY;
-    bool ok = EVP_CipherInit_ex2(ctx, EVP_aes_256_cfb128(), k.key, k.iv, enc ? 1 : 0, nullptr) == 1;
+    if (!ctx) { OPENSSL_cleanse(&k, sizeof k); return ST_NO_MEMORY; }
+    bool ok = EVP_CipherInit_ex2(ctx, aes ? EVP_aes_256_cbc() : des3, aes ? k.key : k.des, k.iv, enc ? 1 : 0, nullptr) == 1 &&
+              EVP_CIPHER_CTX_set_padding(ctx, 0) == 1;
+    OPENSSL_cleanse(&k, sizeof k);
     BYTE *p = (BYTE *)memory;
-    BYTE buf[4096];
+    BYTE buf[4096];   /* a multiple of both block sizes: CBC chains across chunks */
     ULONG off = 0;
     while (ok && off < length) {
         ULONG chunk = length - off;

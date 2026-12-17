@@ -1049,9 +1049,10 @@ static WINAPI BOOL tt_SetTokenInformation(HANDLE t, int cls, void *info, DWORD l
         sid_buf u = user_sid(), ba = make_sid(5, { 32, 544 });
         if (cls == 4) {
             /* the owner: the user, or a group the token holds with SE_GROUP_OWNER (enabled Administrators) */
+            tt::ScopedLock l(tk->lock);   /* the token's state read and written under its own lock */
             bool admins = sid_eq(local_sid.b, ba.b) && tk->elevated && !(tk->deny_only & (1u << 8));
             if (!sid_eq(local_sid.b, u.b) && !admins) { tt_set_last_error(ERROR_INVALID_OWNER_); return FALSE; }
-            tt::ScopedLock l(tk->lock); tk->owner_admins = admins;
+            tk->owner_admins = admins;
             return TRUE;
         }
         group_def g[MAX_GROUPS]; int n = token_groups(tk.t, g); bool ok = sid_eq(local_sid.b, u.b);
@@ -1362,6 +1363,7 @@ static WINAPI BOOL tt_AllocateAndInitializeSid(const BYTE *auth, BYTE count, DWO
     if (!auth || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (count > 8) { tt_set_last_error(ERROR_INVALID_SID); return FALSE; }
     BYTE *s = (BYTE *)tt_heap_alloc(8 + 4 * count, true);
+    if (!s) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     s[0] = 1; s[1] = count; memcpy(s + 2, auth, 6);
     DWORD v[8] = { s0, s1, s2, s3, s4, s5, s6, s7 };
     memcpy(s + 8, v, 4 * count);
@@ -1447,7 +1449,7 @@ static WINAPI BOOL tt_CreateWellKnownSid(int type, const void *domain, void *sid
     sid_buf b;
     bool found = false;
     if (DWORD rid = account_rid(type)) {
-        /* needs the domain SID (S-1-5-21-...); Windows takes its prefix up to four sub-authorities */
+        /* needs the domain SID (S-1-5-21-...): all its sub-authorities (at most 14), then the account RID */
         const BYTE *d = (const BYTE *)domain;
         if (!sid_valid(d) || d[1] < 1 || d[1] > 14) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         memcpy(b.b, d, sid_len(d));

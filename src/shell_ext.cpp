@@ -780,47 +780,63 @@ static WINAPI HINSTANCE tt_ShellExecuteA(HWND h, LPCSTR op, LPCSTR file, LPCSTR 
 /* ------------------------------------------------------------------ shell32: the rest */
 
 /* HDROP: an HGLOBAL with DROPFILES { pFiles, pt, fNC, fWide } and the double-NUL path list */
-static std::vector<std::u16string> drop_files(HANDLE drop, POINT *pt, BOOL *nc)
+/* an HDROP (DROPFILES and its list): walks to entry 'want' only, decoding just that one into *file (bug: every call
+ * decoded the whole list, so the usual count-then-each-file loop was quadratic); returns want + 1 when it is there,
+ * else the number of entries (want ~0u: the count) */
+static UINT drop_files(HANDLE drop, UINT want, std::u16string *file, POINT *pt, BOOL *nc)
 {
-    std::vector<std::u16string> out;
+    UINT k = 0;
     typedef void *(WINAPI *gl_t)(HANDLE); typedef BOOL (WINAPI *gu_t)(HANDLE); typedef SIZE_T (WINAPI *gs_t)(HANDLE);
     const BYTE *p = drop ? (const BYTE *)k32<gl_t>("GlobalLock")(drop) : nullptr;
-    if (!p) return out;
+    if (!p) return 0;
     SIZE_T size = k32<gs_t>("GlobalSize")(drop);
-    if (size < 20) { k32<gu_t>("GlobalUnlock")(drop); return out; }
+    if (size < 20) { k32<gu_t>("GlobalUnlock")(drop); return 0; }
     DWORD off; LONG x, y; BOOL fnc, wide;
     memcpy(&off, p, 4); memcpy(&x, p + 4, 4); memcpy(&y, p + 8, 4); memcpy(&fnc, p + 12, 4); memcpy(&wide, p + 16, 4);
     if (pt) { pt->x = x; pt->y = y; }
     if (nc) *nc = fnc;
     if (off >= 20 && off < size) {
-        for (SIZE_T o = off; o < size;) {
-            std::u16string f;
-            if (wide) { while (o + 1 < size && (p[o] || p[o + 1])) { f += (char16_t)(p[o] | p[o + 1] << 8); o += 2; } o += 2; }
-            else { std::string a; while (o < size && p[o]) a += (char)p[o++]; o++; tt::A16 w(a.c_str()); f = (const char16_t *)w.c_str(); }
-            if (f.empty()) break;
-            out.push_back(f);
+        for (SIZE_T o = off; o < size; k++) {
+            bool hit = k == want, empty;
+            if (wide) {
+                empty = !(o + 1 < size && (p[o] || p[o + 1]));
+                std::u16string f;
+                while (o + 1 < size && (p[o] || p[o + 1])) { if (hit) f += (char16_t)(p[o] | p[o + 1] << 8); o += 2; }
+                o += 2;
+                if (hit && file) *file = std::move(f);
+            } else {
+                empty = !p[o];
+                std::string a;
+                while (o < size && p[o]) { if (hit) a += (char)p[o]; o++; }
+                o++;
+                if (hit && file) { tt::A16 w(a.c_str()); *file = (const char16_t *)w.c_str(); empty = file->empty(); }
+            }
+            if (empty) break;
+            if (hit) { k++; break; }
         }
     }
     k32<gu_t>("GlobalUnlock")(drop);
-    return out;
+    return k;
 }
 /* DragQueryFile: 0xFFFFFFFF counts the files; no buffer gives the length of file i, else it is copied */
 static WINAPI UINT tt_DragQueryFileW(HANDLE drop, UINT i, LPWSTR buf, UINT n)
 {
-    std::vector<std::u16string> f = drop_files(drop, nullptr, nullptr);
-    if (i == 0xFFFFFFFF) return (UINT)f.size();
-    if (i >= f.size()) return 0;
-    if (!buf || !n) return (UINT)f[i].size();
-    UINT k = (UINT)f[i].size() < n - 1 ? (UINT)f[i].size() : n - 1;
-    memcpy(buf, f[i].data(), k * 2); buf[k] = 0;
+    std::u16string f;
+    UINT c = drop_files(drop, i, &f, nullptr, nullptr);
+    if (i == 0xFFFFFFFF) return c;
+    if (i >= c) return 0;
+    if (!buf || !n) return (UINT)f.size();
+    UINT k = (UINT)f.size() < n - 1 ? (UINT)f.size() : n - 1;
+    memcpy(buf, f.data(), k * 2); buf[k] = 0;
     return k;
 }
 static WINAPI UINT tt_DragQueryFileA(HANDLE drop, UINT i, LPSTR buf, UINT n)
 {
-    std::vector<std::u16string> f = drop_files(drop, nullptr, nullptr);
-    if (i == 0xFFFFFFFF) return (UINT)f.size();
-    if (i >= f.size()) return 0;
-    tt::A8 a((const WCHAR *)f[i].c_str());
+    std::u16string f;
+    UINT c = drop_files(drop, i, &f, nullptr, nullptr);
+    if (i == 0xFFFFFFFF) return c;
+    if (i >= c) return 0;
+    tt::A8 a((const WCHAR *)f.c_str());
     UINT len = (UINT)strlen(a.c_str());
     if (!buf || !n) return len;
     UINT k = len < n - 1 ? len : n - 1;
@@ -833,7 +849,7 @@ static WINAPI BOOL tt_DragQueryPoint(HANDLE drop, POINT *pt)
     BOOL nc = TRUE;
     POINT p = { 0, 0 };
     if (!drop) return FALSE;
-    drop_files(drop, &p, &nc);
+    drop_files(drop, 0, nullptr, &p, &nc);
     if (pt) *pt = p;
     return !nc;
 }

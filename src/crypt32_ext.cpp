@@ -689,23 +689,12 @@ static WINAPI BOOL tt_CryptSetKeyIdentifierProperty(const BLOB *key_id, DWORD pr
         if (kpi.cProvParam > 256) return fail(E_INVALIDARG_);
         if (kpi.cProvParam > 0 && (!kpi.rgProvParam || !tt_mem_readable(kpi.rgProvParam, kpi.cProvParam * sizeof(KEY_PROV_PARAM))))
             return fail(E_INVALIDARG_);
-        auto push_u32 = [&](DWORD v) {
-            const BYTE *p = (const BYTE *)&v;
-            payload.insert(payload.end(), p, p + 4);
-        };
-        push_u32(kpi.dwProvType);
-        push_u32(kpi.dwFlags);
-        push_u32(kpi.dwKeySpec);
-        push_u32(kpi.pwszContainerName ? (DWORD)((clen + 1) * 2) : 0u);
-        push_u32(kpi.pwszProvName ? (DWORD)((plen + 1) * 2) : 0u);
-        if (kpi.pwszContainerName) {
-            const BYTE *p = (const BYTE *)kpi.pwszContainerName;
-            payload.insert(payload.end(), p, p + (clen + 1) * 2);
-        }
-        if (kpi.pwszProvName) {
-            const BYTE *p = (const BYTE *)kpi.pwszProvName;
-            payload.insert(payload.end(), p, p + (plen + 1) * 2);
-        }
+        for (DWORD i = 0; i < kpi.cProvParam; i++)
+            if (kpi.rgProvParam[i].cbData > 65536 ||
+                (kpi.rgProvParam[i].cbData && !tt_mem_readable(kpi.rgProvParam[i].pbData, kpi.rgProvParam[i].cbData)))
+                return fail(E_INVALIDARG_);
+        /* the same stored form as the certificate property, so Get/Enum hand back a real CRYPT_KEY_PROV_INFO */
+        if (!kpi_flatten(&kpi, payload)) return fail(E_INVALIDARG_);
     } else if (prop_id == 1 /* CERT_KEY_PROV_HANDLE_PROP_ID */ ||
                prop_id == 78 /* CERT_NCRYPT_KEY_HANDLE_PROP_ID */ ||
                prop_id == 79 /* CERT_HCRYPTPROV_OR_NCRYPT_KEY_HANDLE_PROP_ID */) {
@@ -748,7 +737,9 @@ static WINAPI BOOL tt_CryptSetKeyIdentifierProperty(const BLOB *key_id, DWORD pr
     auto rcreate = api<rc_t>("advapi32", "RegCreateKeyExW");
     auto rset = api<rs_t>("advapi32", "RegSetValueExW");
     auto rclose = api<cl_t>("advapi32", "RegCloseKey");
-    if (rcreate && rset && rclose) {
+    /* handle properties (HCRYPTPROV, KEY_CONTEXT, NCRYPT_KEY_HANDLE) are process-local: never persist them */
+    bool local = prop_id == 1 || prop_id == 5 || prop_id == 78 || prop_id == 79;
+    if (!local && rcreate && rset && rclose) {
         HANDLE hk = nullptr;
         if (rcreate(reg_root, wsub.data(), 0, nullptr, 0, 0x20006, nullptr, &hk, nullptr) == 0 && hk) {
             rset(hk, wval.data(), 0, 3 /* REG_BINARY */, payload.empty() ? (const BYTE *)"" : payload.data(), (DWORD)payload.size());
@@ -2107,6 +2098,12 @@ static WINAPI BOOL tt_CryptGetKeyIdentifierProperty(const BLOB *key_id, DWORD pr
     }
     pthread_mutex_unlock(&keyid_lock);
     if (!hit) return fail(E_NOT_FOUND);
+    if (prop_id == 2 /* CERT_KEY_PROV_INFO_PROP_ID */) {
+        DWORD need = 0;
+        if (!kpi_out(found, nullptr, &need)) return FALSE;
+        if (data && *cb >= need && !tt_mem_writable(data, need)) return fail(ERROR_INVALID_PARAMETER);
+        return kpi_out(found, data, cb);
+    }
     if (!data) { *cb = (DWORD)found.size(); return TRUE; }
     if (*cb < found.size()) { *cb = (DWORD)found.size(); return fail(ERROR_MORE_DATA); }
     if (!found.empty()) {
@@ -2118,7 +2115,7 @@ static WINAPI BOOL tt_CryptGetKeyIdentifierProperty(const BLOB *key_id, DWORD pr
 }
 static WINAPI BOOL tt_CryptEnumKeyIdentifierProperties(const BLOB *key_id, DWORD prop_id, DWORD flags,
                                                        const WCHAR *computer, void *reserved, void *arg,
-                                                       BOOL (WINAPI *cb)(const BLOB *, DWORD, void *, const WCHAR *, DWORD, DWORD *, void **, DWORD *))
+                                                       BOOL (WINAPI *cb)(const BLOB *, DWORD, void *, void *, DWORD, DWORD *, void **, DWORD *))
 {
     (void)reserved;
     if (!cb) return fail(ERROR_INVALID_PARAMETER);
@@ -2147,9 +2144,18 @@ static WINAPI BOOL tt_CryptEnumKeyIdentifierProperties(const BLOB *key_id, DWORD
         }
         BLOB kb{ (DWORD)raw.size(), raw.data() };
         DWORD pid = e.k.prop_id;
-        void *pdata = e.data.empty() ? nullptr : e.data.data();
-        DWORD dlen = (DWORD)e.data.size();
-        if (!cb(&kb, flags, arg, computer, 1, &pid, &pdata, &dlen)) break;
+        std::vector<BYTE> kpi;   /* prop 2: the callback sees a CRYPT_KEY_PROV_INFO, not the stored form */
+        if (pid == 2) {
+            DWORD n = 0;
+            if (!kpi_out(e.data, nullptr, &n)) continue;
+            kpi.resize(n);
+            if (!kpi_out(e.data, kpi.data(), &n)) continue;
+        }
+        std::vector<BYTE> &d = pid == 2 ? kpi : e.data;
+        void *pdata = d.empty() ? nullptr : d.data();
+        DWORD dlen = (DWORD)d.size();
+        /* PFN_CRYPT_ENUM_KEYID_PROP: (id, flags, pvReserved, pvArg, ...) (bug: arg went in pvReserved, the computer name in pvArg) */
+        if (!cb(&kb, flags, nullptr, arg, 1, &pid, &pdata, &dlen)) break;
     }
     return TRUE;
 }

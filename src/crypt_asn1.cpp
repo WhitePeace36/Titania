@@ -267,6 +267,8 @@ bool d_time(dctx &c, const tlv &t, FT *out)
     if (mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || sec > 59) return c.fail(E_ASN1_CORRUPT);
     /* Windows adds the offset (Wine's tests against Windows: "161000-0115" is 14:55) */
     int64_t secs = days_from_civil(y, (unsigned)mo, (unsigned)d) * 86400 + h * 3600 + mi * 60 + sec + off * 60;
+    /* before the FILETIME epoch (year 0000...): no FILETIME (bug: wrapped into the far future, an always-valid certificate) */
+    if (y < 1601 || secs < 0) return c.fail(E_ASN1_BADTAG);
     if (out) *out = ft_of((uint64_t)secs * 10000000ull + (uint64_t)ms * 10000ull);
     return true;
 }

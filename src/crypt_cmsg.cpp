@@ -843,8 +843,19 @@ bool walk(msg_t *m, bool final)
         }
         if (kind == 'c') {
             tlv t;
-            if (indef) {
-                if (!der_read(p, avail, t, &err)) { if (err == E_ASN1_EOD) break; return fail(err); }
+            if (indef) {   /* children up to the end-of-contents, from where the last update got */
+                size_t at = f.scan ? f.scan : hl;
+                bool more = false;
+                for (;;) {
+                    if (avail - at < 2) { more = true; break; }
+                    if (!p[at]) { if (p[at + 1]) return fail(E_ASN1_CORRUPT); break; }   /* 00 xx: a broken end-of-contents */
+                    tlv c;
+                    if (!der_read(p + at, avail - at, c, &err)) { if (err == E_ASN1_EOD) { more = true; break; } return fail(err); }
+                    at += c.total;
+                }
+                if (more) { f.scan = at; break; }
+                f.scan = 0;
+                t.start = p; t.tag = tag; t.v = p + hl; t.len = at - hl; t.total = at + 2;
             } else {
                 if (len > avail - hl) break;
                 t.start = p; t.tag = tag; t.v = p + hl; t.len = len; t.total = hl + len;

@@ -637,8 +637,9 @@ const CERT_CONTEXT *find_issuer_in_store(const CERT_CONTEXT *cert, void *store)
     auto pcmp = (cmp_t)tt_builtin_lookup("crypt32", "CertCompareCertificateName");
     if (!pcmp) return nullptr;
     const CERT_CONTEXT *found = nullptr;
+    int sig_budget = 16;   /* signature checks: a store may hold thousands of certificates of one subject name */
     for (const CERT_CONTEXT *cand : store_certs(store)) {
-        if (!found && cand && cand->pCertInfo && pcmp(1, &cert->pCertInfo->Issuer, &cand->pCertInfo->Subject)) {
+        if (!found && sig_budget > 0 && cand && cand->pCertInfo && pcmp(1, &cert->pCertInfo->Issuer, &cand->pCertInfo->Subject) && sig_budget--) {
             DWORD verr = 0;
             if (verify_signed_blob(cert->pbCertEncoded, cert->cbCertEncoded, &cand->pCertInfo->SubjectPublicKeyInfo, &verr))
                 found = cand;

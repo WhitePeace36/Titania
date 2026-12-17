@@ -1581,7 +1581,8 @@ static WINAPI BOOL tt_CertDeleteCRLFromStore(const CRL_CONTEXT *c) { return dele
 static WINAPI BOOL tt_CertDeleteCTLFromStore(const CTL_CONTEXT *c) { return delete_ctx(CT_CTL, c); }
 
 /* ================================================================== properties */
-namespace {
+namespace cr {
+/* the stored (offset) form of a CRYPT_KEY_PROV_INFO, shared with the key-identifier properties */
 struct store_kpi { DWORD container, prov, type, flags, nparam, params, keyspec; };
 struct store_kpp { DWORD param, data, cb, flags; };
 bool kpi_flatten(const KEY_PROV_INFO *k, std::vector<BYTE> &o)
@@ -1649,6 +1650,8 @@ BOOL kpi_out(const std::vector<BYTE> &v, void *out, DWORD *len)
         return pk.pos;
     });
 }
+} // namespace cr
+namespace {
 void md_of(const BYTE *d, size_t n, const EVP_MD *md, std::vector<BYTE> &out) { BYTE h[EVP_MAX_MD_SIZE]; unsigned l = 0; EVP_Digest(d, n, h, &l, md, NULL); out.assign(h, h + l); }
 bool find_prop(cprops *p, DWORD id, std::vector<BYTE> &out)
 {

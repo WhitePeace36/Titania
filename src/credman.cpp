@@ -672,7 +672,6 @@ template <class C> BOOL cred_write(const CREDENTIAL_<C> *in, DWORD flags)
     if (in->CredentialBlobSize && !in->CredentialBlob) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     /* the size bound is in the RPC interface to LSA: its stub rejects a bigger blob */
     if (in->CredentialBlobSize > CRED_MAX_CREDENTIAL_BLOB_SIZE) { tt_set_last_error(1783 /* RPC_X_BAD_STUB_DATA */); return FALSE; }
-    if (in->CredentialBlobSize) r.blob.assign((const char *)in->CredentialBlob, in->CredentialBlobSize);
     if (in->AttributeCount > CRED_MAX_ATTRIBUTES || (in->AttributeCount && !in->Attributes)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     for (DWORD i = 0; i < in->AttributeCount; i++) {
         const CRED_ATTRIBUTE_<C> &a = in->Attributes[i];
@@ -682,17 +681,23 @@ template <class C> BOOL cred_write(const CREDENTIAL_<C> *in, DWORD flags)
         r.attrs.push_back(x);
     }
     if (DWORD e = validate(r, flags)) { tt_set_last_error(e); return FALSE; }
+    /* the secret only past every check: each path from here cleanses it */
+    if (in->CredentialBlobSize) r.blob.assign((const char *)in->CredentialBlob, in->CredentialBlobSize);
     r.written = now_ft();
     tt::ScopedLock l(cred_lock);
     DWORD err = 0;
     if (flags & CRED_PRESERVE_CREDENTIAL_BLOB) {
         std::vector<cred_rec> old;
         std::string key = key_of(r.type, r.target);
-        if (!store_list(&key, &old, &err)) { tt_set_last_error(err); return FALSE; }
-        r.blob = old.empty() ? std::string() : old[0].blob;
+        bool listed = store_list(&key, &old, &err);
+        OPENSSL_cleanse(r.blob.data(), r.blob.size());   /* the caller's blob gives way to the stored one */
+        r.blob = listed && !old.empty() ? old[0].blob : std::string();
+        for (cred_rec &x : old) OPENSSL_cleanse(x.blob.data(), x.blob.size());
+        if (!listed) { tt_set_last_error(err); return FALSE; }
     }
-    if (!store_put(r, &err)) { tt_set_last_error(err); return FALSE; }
+    bool put = store_put(r, &err);
     OPENSSL_cleanse(r.blob.data(), r.blob.size());
+    if (!put) { tt_set_last_error(err); return FALSE; }
     tt_set_last_error(0);
     return TRUE;
 }
