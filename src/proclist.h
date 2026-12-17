@@ -47,7 +47,7 @@ DWORD tt_process_session(DWORD pid);                        /* its Windows sessi
 
 /* what a process writes about itself */
 void tt_proclist_register(void);
-void tt_proclist_register_child(pid_t pid, DWORD tid, const char *unix_exe, const WCHAR *cmdline, bool session0);
+void tt_proclist_register_child(pid_t pid, DWORD tid, const char *unix_exe, const WCHAR *cmdline, bool session0, DWORD parent = 0);   /* parent 0: us */
 void tt_proclist_unregister(void);
 void tt_proclist_thread_add(DWORD tid);
 void tt_proclist_thread_remove(DWORD tid);

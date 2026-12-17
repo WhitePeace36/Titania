@@ -56,13 +56,15 @@ extern int tt_async_io(HANDLE h, tt_object *o, void *ov, void *buf, DWORD n, boo
 namespace {
 constexpr int NSLOTS = 256;
 enum { S_FREE, S_LISTENING, S_CONNECTED, S_DISCONNECTED };
-struct ns_slot { uint32_t state, server_pid, client_pid, open_mode; uint64_t gen, disc_gen; uint32_t out_size, in_size, sock_id, accepting /* atomic: the server's overlapped ConnectNamedPipe operations not completed yet */; uint64_t s_wr, c_rd, c_wr, s_rd; };
+struct ns_slot { uint32_t state, server_pid, client_pid, open_mode; uint64_t gen, disc_gen; uint32_t out_size, in_size, sock_id, accepting /* atomic: the server's overlapped ConnectNamedPipe operations not completed yet */; uint64_t s_wr, c_rd, c_wr, s_rd;
+                 uint32_t c_sqos /* the client's SECURITY_QUALITY_OF_SERVICE: level | SQOS_STATIC */, spare; };
 struct ns_page { uint32_t magic, seq, max_inst, pipe_mode, timeout, nslots /* slots ever used */; uint64_t next_gen; char name[256]; ns_slot slots[NSLOTS]; };
-static_assert(sizeof(ns_slot) == 80 && offsetof(ns_slot, gen) == 16 && offsetof(ns_slot, out_size) == 32 &&
+static_assert(sizeof(ns_slot) == 88 && offsetof(ns_slot, gen) == 16 && offsetof(ns_slot, out_size) == 32 &&
               offsetof(ns_slot, s_wr) == 48 &&
               offsetof(ns_page, next_gen) == 24 && offsetof(ns_page, name) == 32 &&
-              offsetof(ns_page, slots) == 288 && sizeof(ns_page) == 288 + NSLOTS * 80, "one layout for 32- and 64-bit processes");
-constexpr uint32_t NS_MAGIC = 0x54504E34;   /* "TPN4" */
+              offsetof(ns_page, slots) == 288 && sizeof(ns_page) == 288 + NSLOTS * 88, "one layout for 32- and 64-bit processes");
+constexpr uint32_t NS_MAGIC = 0x54504E35;   /* "TPN5" */
+constexpr uint32_t SQOS_STATIC = 0x100;   /* c_sqos: static context tracking, captured at open */
 constexpr DWORD ERROR_PIPE_BUSY_ = 231, ERROR_NO_DATA_ = 232, ERROR_PIPE_NOT_CONNECTED_ = 233, ERROR_PIPE_CONNECTED_ = 535,
                 ERROR_PIPE_LISTENING_ = 536, ERROR_BROKEN_PIPE_ = 109, ERROR_BAD_PIPE_ = 230, ERROR_SEM_TIMEOUT_ = 121,
                 ERROR_INVALID_NAME_ = 123, ERROR_NOT_FOUND_ = 1168, ERROR_INVALID_FUNCTION_ = 1;
@@ -1134,6 +1136,8 @@ HANDLE tt_pipe_open_client(const char *name, DWORD access, DWORD flags)
         ns_slot *sl = &pg->slots[slot];
         pending = __atomic_load_n(&sl->accepting, __ATOMIC_ACQUIRE);
         gen = ++pg->next_gen;
+        /* CreateFile's SECURITY_SQOS_PRESENT flags; without them SecurityImpersonation, dynamic tracking */
+        sl->c_sqos = flags & 0x00100000u ? (flags >> 16 & 3) | (flags & 0x00040000u /* SECURITY_CONTEXT_TRACKING */ ? 0 : SQOS_STATIC) : 2;
         sl->state = S_CONNECTED;
         __atomic_store_n(&sl->gen, gen, __ATOMIC_RELEASE);
         sl->client_pid = (uint32_t)getpid();
@@ -1696,15 +1700,20 @@ static WINAPI BOOL tt_CallNamedPipeA(const char *name, void *in, DWORD in_len, v
  * receiver listens on a socket of its own and points the slot at it. A connected end travels as its
  * socket. Flags 8: message pipe, 32: server end. The path is
  * "<namespace base>\n<slot>\n<connection>\n<read mode>\n<pipe name>". */
-bool tt_pipe_can_impersonate(tt_object *o)
+/* the client's impersonation level for ImpersonateNamedPipeClient, or -1: a client with static tracking gave its
+ * context at open, a dynamic one (the default) with its data, so until the server read some there is none (Windows) */
+int tt_pipe_client_imp_level(tt_object *o)
 {
     tt_pipe *p = o && o->type == TT_OBJ_FILE ? o->u.file.pipe : nullptr;
-    if (!p || !p->server) return false;
+    if (!p || !p->server) return -1;
     ns_slot *sl = slot_of(p);
-    if (!sl || __atomic_load_n(&sl->state, __ATOMIC_ACQUIRE) != S_CONNECTED) return false;
+    if (!sl || __atomic_load_n(&sl->state, __ATOMIC_ACQUIRE) != S_CONNECTED) return -1;
     uint64_t g = __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE);
-    return g != 0 && (__atomic_load_n(&p->read_gen, __ATOMIC_ACQUIRE) == g ||
-                      __atomic_load_n(&sl->s_rd, __ATOMIC_ACQUIRE) > 0);
+    uint32_t q = __atomic_load_n(&sl->c_sqos, __ATOMIC_ACQUIRE);
+    if (g == 0) return -1;
+    if (!(q & SQOS_STATIC) && __atomic_load_n(&p->read_gen, __ATOMIC_ACQUIRE) != g &&
+        __atomic_load_n(&sl->s_rd, __ATOMIC_ACQUIRE) == 0) return -1;
+    return (int)(q & 3);
 }
 
 bool tt_pipe_inherit_info(tt_object *o, int *fd, std::string *path, uint32_t *flags)

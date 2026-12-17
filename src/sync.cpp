@@ -2160,7 +2160,11 @@ static WINAPI DWORD tt_QueueUserAPC(void (WINAPI *fn)(ULONG_PTR), HANDLE th, ULO
     tt::Ref o = tt::handle(th, TT_OBJ_THREAD);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
     if (!tt_process_access_ok(th, 0x10 /* THREAD_SET_CONTEXT */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return 0; }
-    if (!o->u.thread.t) { tt_set_last_error(ERROR_NOT_SUPPORTED); return 0; }   /* a child's primary thread: no APCs into another process */
+    if (!o->u.thread.t) {   /* another process's thread: only a child's primary thread before it starts (early-bird) */
+        extern DWORD tt_spawn_queue_start_apc(tt_object *t, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3, bool user);
+        if (DWORD e = tt_spawn_queue_start_apc(o.get(), (void *)fn, arg, 0, 0, true)) { tt_set_last_error(e); return 0; }
+        return 1;
+    }
     if (o->u.thread.t->finished) { tt_set_last_error(31 /* ERROR_GEN_FAILURE */); return 0; }   /* STATUS_UNSUCCESSFUL */
     if (!tt_queue_apc(o->u.thread.t, fn, arg)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     return 1;

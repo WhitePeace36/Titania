@@ -11,3 +11,4 @@
 #   - Media Foundation (mfplat codecs, MFStartup) when the Server Media Foundation feature is missing
 #   - Store / AppX package queries for inbox client apps that Server does not ship
 # key-glob	reason
+proc.ipc.ids_mod4	design, not SKU: a Windows PID/TID is the Linux pid/tid (getpid, pidfd_open, waitpid, kill, the handle broker socket per pid and /proc all key on it); Linux ids are not multiples of 4 and a translated id space would break cross-process signals, waits and IPC

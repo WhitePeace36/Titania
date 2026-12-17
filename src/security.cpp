@@ -636,15 +636,16 @@ static WINAPI BOOL tt_ImpersonateAnonymousToken(HANDLE th)
     set_thread_token(thr, k);
     return TRUE;
 }
-/* the client of a named pipe runs as the same user: its token is the process's, impersonated;
- * Windows rejects ImpersonateNamedPipeClient with ERROR_CANNOT_IMPERSONATE until the server has read from the client. */
+/* the client of a named pipe runs as the same user: its token is the process's, impersonated at the client's
+ * SECURITY_QUALITY_OF_SERVICE level; ERROR_CANNOT_IMPERSONATE while the pipe holds no client context. */
 static WINAPI BOOL tt_ImpersonateNamedPipeClient(HANDLE pipe)
 {
     tt::Ref r = tt::handle(pipe, TT_OBJ_FILE);
     if (!r || !r->u.file.pipe) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    extern bool tt_pipe_can_impersonate(tt_object *o);
-    if (!tt_pipe_can_impersonate(r.get())) { tt_set_last_error(1368 /* ERROR_CANNOT_IMPERSONATE */); return FALSE; }
-    set_thread_token(tt_current(), token_copy(process_token(), imp_kind(2)));
+    extern int tt_pipe_client_imp_level(tt_object *o);
+    int level = tt_pipe_client_imp_level(r.get());
+    if (level < 0) { tt_set_last_error(1368 /* ERROR_CANNOT_IMPERSONATE */); return FALSE; }
+    set_thread_token(tt_current(), token_copy(process_token(), imp_kind(level)));
     return TRUE;
 }
 /* the default DACL of a token: the user (or its owner) and SYSTEM full access, the logon session read

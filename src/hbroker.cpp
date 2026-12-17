@@ -59,13 +59,14 @@ uintptr_t tt_max_app_address(void);   /* kernel32.cpp */
 extern bool tt_xembed_asked(uint32_t child, uint32_t parent);   /* xembed.cpp */
 extern bool tt_xembed_wants_redirect(uint32_t parent);           /* xwindow.cpp */
 DWORD tt_dbg_serve(int op, uint32_t arg, int fd, pid_t sender, uint32_t *out);   /* debugapi.cpp */
+DWORD tt_job_serve(uint32_t id, uint32_t flags, pid_t child, pid_t sender, uint32_t *out);   /* spawn.cpp */
 DWORD tt_ntstatus_to_dos_error(NTSTATUS s);                                       /* kernel32.cpp */
 ULONG tt_vm_region_type(const void *addr, DWORD type);                            /* kernel32_ext.cpp */
 int tt_virtual_query_region(const void *, void **, DWORD *, DWORD *, SIZE_T *, SIZE_T *); /* kernel32_vm.cpp */
 
 int tt_hb_test_winask_delay;   /* test hook (TitaniaXembedTest -5): ms our listener waits before answering HB_WINASK */
 namespace {
-enum { HB_PUT = 1, HB_GET = 2, HB_CLOSE = 3, HB_WININFO = 4, HB_WINPRESENT = 5, HB_WINMSG = 6, HB_THREAD = 7, HB_WINEMBED = 8, HB_VM = 9, HB_WINASK = 10, HB_TTHREAD = 11, HB_DEBUG = 12 };
+enum { HB_PUT = 1, HB_GET = 2, HB_CLOSE = 3, HB_WININFO = 4, HB_WINPRESENT = 5, HB_WINMSG = 6, HB_THREAD = 7, HB_WINEMBED = 8, HB_VM = 9, HB_WINASK = 10, HB_TTHREAD = 11, HB_DEBUG = 12, HB_JOB = 13 };
 /* HB_TTHREAD: m.handle the call (TT_MT_*), m.flags the thread id, m.access the CONTEXT's machine; hb_tt in m.path (the answer:
  * INFO's tt_rthread_info, LIST's entries with their count in r.handle) */
 struct hb_tt { uint32_t il, arg; };
@@ -528,6 +529,11 @@ bool serve(int c, bool need_pidfd)
         r.handle = out;
         break;
     }
+    case HB_JOB:   /* a member of one of our jobs created a process (spawn.cpp checks the sender is a member, its parent) */
+        if (fd >= 0) close(fd);
+        fd = -1;
+        r.status = (int32_t)tt_job_serve(m.handle, m.flags, (pid_t)m.access, sender, &r.handle);
+        break;
     case HB_VM: {
         /* any Titania process of the user (its rights are checked on its side, by its process handle, as Windows checks
          * the handle; review 145 F3), not one of a lower integrity level than ours (the sender's claimed level, capped
@@ -1321,6 +1327,18 @@ DWORD tt_hbroker_debug(pid_t pid, int op, uint32_t arg, int fd, uint32_t *out)
     if (rfd >= 0) close(rfd);
     if (err) return err == ERROR_INVALID_HANDLE || err == 109 ? ERROR_ACCESS_DENIED : err;
     if (out) *out = r.handle;
+    return 0;
+}
+/* our new child `child` and the job `id` the process `holder` holds, which we are in (flags: spawn.cpp tt_job_serve): 0 and
+ * *out 0 (in it) or 1 (broke away), else a Win32 error */
+DWORD tt_hbroker_job(pid_t holder, uint32_t id, pid_t child, uint32_t flags, uint32_t *out)
+{
+    hb_msg m = {}; m.op = HB_JOB; m.handle = id; m.flags = flags; m.access = (uint32_t)child;
+    hb_msg r; int rfd;
+    DWORD err = (DWORD)call(holder, m, -1, &r, &rfd);
+    if (rfd >= 0) close(rfd);
+    if (err) return err;
+    *out = r.handle;
     return 0;
 }
 /* a memory call in process pid (TT_VM_*, include/titania.h) */

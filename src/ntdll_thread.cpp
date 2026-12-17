@@ -720,6 +720,11 @@ static NTSTATUS queue_apc_with_reserve(HANDLE h, HANDLE reserve, bool special, v
         if (__atomic_load_n(&r->u.thread.t->finished, __ATOMIC_ACQUIRE))
             return (NTSTATUS)0xC0000001u /* STATUS_UNSUCCESSFUL */;
     }
+    if (!special && !res && !r->u.thread.t) {   /* a child's primary thread before it starts: an early-bird APC (spawn.cpp) */
+        extern DWORD tt_spawn_queue_start_apc(tt_object *t, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3, bool user);
+        DWORD e = tt_spawn_queue_start_apc(r.get(), fn, a1, a2, a3, false);
+        return !e ? ST_SUCCESS : e == 31 ? (NTSTATUS)0xC0000001u /* STATUS_UNSUCCESSFUL */ : e == ERROR_NOT_ENOUGH_MEMORY ? ST_NO_MEMORY : ST_NOT_SUPPORTED;
+    }
     if (res && __atomic_exchange_n(&res->nt_busy, 1u, __ATOMIC_ACQ_REL) != 0)
         return (NTSTATUS)0xC00000F0u /* STATUS_INVALID_PARAMETER_2 */;
     apc3 *a = (apc3 *)malloc(sizeof *a);

@@ -712,8 +712,8 @@ static void test_attach(void)
     CHECK(cp && bp && done && dlls > 0);
     Sleep(50);   /* (the child notices IsDebuggerPresent) */
     CHECK(DebugActiveProcessStop(pi.dwProcessId));
-    SetLastError(0xdeadbeef);
-    CHECK(!DebugActiveProcessStop(pi.dwProcessId) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);   /* a live process this debugger no longer debugs (Win11 26100) */
+    CHECK(!DebugActiveProcessStop(pi.dwProcessId) && GetLastError() == ERROR_ACCESS_DENIED);
     b = TRUE;
     for (int i = 0; i < 100 && CheckRemoteDebuggerPresent(pi.hProcess, &b) && b; i++) Sleep(10);
     CHECK(!b);
@@ -907,7 +907,7 @@ static DWORD hostile_ev(DEBUG_EVENT *ev, void *p)
     if (is_ods(ev, "forged")) {   /* the victim was not taken as a debuggee (bug: it was) */
         h->forged = TRUE;
         SetLastError(0xdeadbeef);
-        CHECK(!DebugActiveProcessStop(h->victim) && GetLastError() == ERROR_INVALID_PARAMETER);
+        CHECK(!DebugActiveProcessStop(h->victim) && GetLastError() == ERROR_ACCESS_DENIED);
     }
     if (ev->dwDebugEventCode == EXCEPTION_DEBUG_EVENT && ev->u.Exception.ExceptionRecord.ExceptionCode == 0xE0000010) {
         h->nparams = TRUE;

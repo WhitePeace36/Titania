@@ -146,7 +146,13 @@ int recv_rec(int fd, dbg_msg *m, int *got_fd, int flags = 0)
     alignas(cmsghdr) char ctl[CMSG_SPACE(4 * sizeof(int))];
     h.msg_control = ctl; h.msg_controllen = sizeof ctl;
     ssize_t r;
-    do r = recvmsg(fd, &h, MSG_CMSG_CLOEXEC | flags); while (r < 0 && errno == EINTR);
+    /* a peer that closed with records of ours unread makes the next recv ECONNRESET (Linux) though what it sent first is
+     * still queued: read on (bug: DebugActiveProcessStop's DETACH was lost, the debuggee took it for a dead debugger) */
+    for (bool reset = false;;) {
+        r = recvmsg(fd, &h, MSG_CMSG_CLOEXEC | flags);
+        if (r >= 0 || (errno != EINTR && (errno != ECONNRESET || reset))) break;
+        reset |= errno == ECONNRESET;
+    }
     for (cmsghdr *c = r > 0 ? CMSG_FIRSTHDR(&h) : NULL; c; c = CMSG_NXTHDR(&h, c)) {
         if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
         size_t n = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
@@ -1913,17 +1919,22 @@ static WINAPI BOOL tt_DebugActiveProcess(DWORD pid)
     if (st != DBG_ST_SUCCESS) { tt_set_last_error(win32_from_dbg_nt(st)); return FALSE; }
     return TRUE;
 }
+/* Windows' order: the process (no such id: ERROR_INVALID_PARAMETER), the thread's debug object (none: ERROR_INVALID_HANDLE),
+ * then NtRemoveProcessDebug (a process this debugger does not debug, itself too: ERROR_ACCESS_DENIED) */
 static WINAPI BOOL tt_DebugActiveProcessStop(DWORD pid)
 {
+    HANDLE hp = tt_spawn_open(pid);
+    if (!hp) return FALSE;   /* (the last error is set) */
+    tt_handle_close(hp);
     tt::Ref dr;
     debug_object *d = nullptr;
     if (dbg_obj_ref(tt_DbgUiGetThreadDebugObject(), DBG_PROCESS_ASSIGN, dr, &d) != DBG_ST_SUCCESS) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        tt_set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
     }
     pthread_mutex_lock(&d->mu);
     target *t = find_target_locked(d, pid);
-    if (!t) { pthread_mutex_unlock(&d->mu); tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!t) { pthread_mutex_unlock(&d->mu); tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     dbg_msg m = {}; m.op = DBGM_DETACH;
     if (!t->hung) send_rec(t->fd, m, -1, true);
     drop_from_obj_locked(d, t);

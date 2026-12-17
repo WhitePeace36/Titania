@@ -240,12 +240,12 @@ void tt_proclist_register(void)
  * list nor open it: a launcher's service opening the game it was just told about). The child's own entry replaces this
  * one; this one never replaces the child's. A child that never gets as far leaves an entry of a dead process, which the
  * next listing removes. */
-void tt_proclist_register_child(pid_t pid, DWORD tid, const char *unix_exe, const WCHAR *cmdline, bool session0)
+void tt_proclist_register_child(pid_t pid, DWORD tid, const char *unix_exe, const WCHAR *cmdline, bool session0, DWORD parent)
 {
     std::string f = entry_file((DWORD)pid);
     if (f.empty()) return;   /* (ended already, or no directory) */
     /* a session-0 service host (from user session, or tid == 0 from spawn_service_host): no parent (spawn.cpp tt_parent_pid) */
-    DWORD ppid = session0 && (!tt_session0 || !tid) ? 0u : (DWORD)getpid();
+    DWORD ppid = session0 && (!tt_session0 || !tid) ? 0u : parent ? parent : (DWORD)getpid();
     tt_procinfo p{ (DWORD)pid, ppid, one_line(tt_unix_to_win(unix_exe)), one_line(cmdline ? tt_w2u(cmdline, -1) : nullptr) };
     p.main_tid = tid;
     p.session = session0 ? 0 : 1;

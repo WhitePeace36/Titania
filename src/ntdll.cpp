@@ -679,7 +679,13 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
                 extern HANDLE tt_file_create_sa(const char *n, DWORD a, DWORD s, const void *sa, DWORD d, DWORD f, bool strict_trunc);
                 std::string w = "\\\\.\\pipe\\" + pipe;
                 struct { DWORD n; void *sd; BOOL inherit; } sa = { sizeof sa, NULL, (oac.Attributes & 2) != 0 };
-                h = tt_file_create_sa(w.c_str(), access, share, &sa, 3, (opts & 0x30) ? 0 : 0x40000000 /* FILE_FLAG_OVERLAPPED */, false);
+                DWORD f = (opts & 0x30) ? 0 : 0x40000000 /* FILE_FLAG_OVERLAPPED */;
+                if (const BYTE *q = (const BYTE *)oac.SecurityQualityOfService) {   /* back to CreateFile's SECURITY_SQOS_* flags */
+                    if (!tt_probe_read_range(q, 12 /* SECURITY_QUALITY_OF_SERVICE */, &pst)) return io->Status = (NTSTATUS_)pst;
+                    DWORD level; memcpy(&level, q + 4, 4);
+                    f |= 0x00100000u | (level & 3) << 16 | (q[8] ? 0x00040000u : 0) | (q[9] ? 0x00080000u : 0);
+                }
+                h = tt_file_create_sa(w.c_str(), access, share, &sa, 3, f, false);
                 if (h == (HANDLE)(LONG_PTR)-1) {
                     DWORD e = tt_get_last_error();
                     return io->Status = e == 231 ? (NTSTATUS_)0xC00000AC /* PIPE_NOT_AVAILABLE */ : e == 2 ? ST_OBJECT_NAME_NOT_FOUND : win32_to_status(e);

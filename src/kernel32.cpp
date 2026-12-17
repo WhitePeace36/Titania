@@ -1000,7 +1000,7 @@ static bool console_has_tty(void)
            tt_console_tty_kind(tt_std_handle(2)) != 0;
 }
 /* a console program (IMAGE_SUBSYSTEM_WINDOWS_CUI) has a console from its start, redirected stdio or not, unless its
- * creator started it without one (DETACHED_PROCESS / CREATE_NO_WINDOW); a GUI program only with a terminal as stdio
+ * creator started it without one (DETACHED_PROCESS; CREATE_NO_WINDOW gives one without a window); a GUI program only with a terminal as stdio
  * or once it allocates or attaches one (its host SIGINT is the default end, kernel32_more.cpp ctrl_signal) */
 static bool console_from_start(void)
 {

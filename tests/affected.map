@@ -2344,3 +2344,13 @@ src/ntdll.cpp             ^(ntdll|process|vm|xproc_vm_mapped_name_511|wave_930|w
 src/kernel32_sysinfo.cpp  ^(kernelext|wave_1005_state_oracle)\b
 src/process.cpp           ^(process|threads|wave_1005_state_oracle)\b
 src/wmi.cpp               ^(wmi|fingerprint|wave_1005_state_oracle)\b
+tests/wave_1004_proc_oracle.c ^wave_1004_proc_oracle\b
+src/spawn.cpp             ^(process|debugapi|wave_1004_proc_oracle)\b
+src/debugapi.cpp          ^(debugapi|wave_1004_proc_oracle)\b
+src/pipe.cpp              ^(pipe|security|wave_1004_proc_oracle)\b
+src/security.cpp          ^(security|pipe|wave_1004_proc_oracle)\b
+src/file.cpp              ^(files|pipe|wave_1004_proc_oracle)\b
+src/codepage.cpp          ^(codepage|codepage_siblings_553|console|wave_1004_proc_oracle)\b
+src/process.cpp           ^(process|wave_1004_proc_oracle)\b
+src/proclist.cpp          ^wave_1004_proc_oracle\b
+src/proclist.h            ^(process|procscope_581|wave_1004_proc_oracle)\b

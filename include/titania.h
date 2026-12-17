@@ -1708,10 +1708,21 @@ struct tt_spawn_shared {
     uint32_t token_off, token_size;
     uint32_t imp_off, imp_cap, imp_size;
     uint32_t std_inherit[3];                  /* with TT_SPAWN_HAS_STD: the inherited handles that are the child's std handles (0: none) */
+    uint32_t attr_ppid;                       /* with TT_SPAWN_PARENT_ATTR: PROC_THREAD_ATTRIBUTE_PARENT_PROCESS's process, the parent it reports */
+    /* with TT_SPAWN_MAIN_THREAD: APCs the parent queued to the primary thread before it started (early-bird), run after the DLL
+     * initialisation: apc_n entries { routine, arg1, arg2, arg3 } (bit i of apc_user: QueueUserAPC's, one argument);
+     * TT_SPAWN_APC_TAKEN in apc_n once the thread started and took them */
+    uint32_t apc_n, apc_user;
+    uint64_t apc[8][4];
+    /* the jobs this process is in, outer -> inner, as (holder process, the job's id there): written by our creator as it
+     * assigns us (or the job holder's broker), read by our CreateProcess, which asks each holder (HB_JOB) */
+    uint32_t job_n, job_owner[4], job_id[4];
 };
+#define TT_SPAWN_APC_TAKEN 0x80000000u
 static_assert(offsetof(struct tt_spawn_shared, main_teb) == 88 && offsetof(struct tt_spawn_shared, ctx) == 96 &&
               offsetof(struct tt_spawn_shared, main_peb) == 1376 && offsetof(struct tt_spawn_shared, main_seq) == 1384 &&
-              offsetof(struct tt_spawn_shared, imp_size) == 1404, "tt_spawn_shared: one layout for both runtimes");
+              offsetof(struct tt_spawn_shared, imp_size) == 1404 && offsetof(struct tt_spawn_shared, apc) == 1432,
+              "tt_spawn_shared: one layout for both runtimes");
 #define TT_WL_TOKEN_MAX 512                   /* longest xdg_activation token taken from or handed to a launcher (wayland_surface.cpp) */
 void *tt_wl_child_token_begin(void);   /* CreateProcess, as it starts: ask for a focus token for the child (NULL: not asked) */
 bool tt_wl_child_token_end(void *h, char *buf, size_t cap);   /* collect it (or the unused launcher token); buf NULL: give up; false: none */
@@ -1725,8 +1736,9 @@ bool tt_wl_child_token_end(void *h, char *buf, size_t cap);   /* collect it (or 
 #define TT_SPAWN_DEBUG 32                     /* created with DEBUG_PROCESS / DEBUG_ONLY_THIS_PROCESS: waits for its debugger's port */
 #define TT_SPAWN_DEBUG_ONLY_THIS 64           /* DEBUG_ONLY_THIS_PROCESS: its own children are not debugged with it */
 #define TT_SPAWN_SESSION0 128                 /* a session-0 parent's child without CreateProcessAsUser's token: session 0 too */
-#define TT_SPAWN_NO_CONSOLE 256               /* DETACHED_PROCESS / CREATE_NO_WINDOW: a console program starts without our console */
+#define TT_SPAWN_NO_CONSOLE 256               /* DETACHED_PROCESS: a console program starts without a console */
 #define TT_SPAWN_HAS_STD 512                  /* the parent's page has std_inherit */
+#define TT_SPAWN_PARENT_ATTR 1024             /* attr_ppid is the reported parent (InheritedFromUniqueProcessId), not the creator */
 /* access tokens across CreateProcess (security.cpp): the blob of the token a child starts with (CreateProcessAsUser's,
  * else ours when it is restricted; 0: the default token), and the child's side */
 uint32_t tt_spawn_token_blob(uint8_t *buf, uint32_t cap);

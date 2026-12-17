@@ -529,7 +529,7 @@ static __attribute__((noinline)) WINAPI HANDLE create_file_via_nt(void *fn, cons
         return INVALID_HANDLE_VALUE;
     }
     struct oa_t { ULONG Length; HANDLE RootDirectory; UNICODE_STRING *ObjectName; ULONG Attributes; void *SecurityDescriptor, *SecurityQualityOfService; };
-    struct sc_t { HANDLE h; IO_STATUS_BLOCK_ io; oa_t oa; UNICODE_STRING nt_name; };
+    struct sc_t { HANDLE h; IO_STATUS_BLOCK_ io; oa_t oa; UNICODE_STRING nt_name; struct { DWORD len, level; BYTE track, eff, pad[2]; } sqos; };
     tt::GuestScratch<sc_t> sc;
     if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     typedef NTSTATUS (WINAPI *d2n_t)(const WCHAR *, UNICODE_STRING *, WCHAR **, void *);
@@ -564,6 +564,10 @@ static __attribute__((noinline)) WINAPI HANDLE create_file_via_nt(void *fn, cons
     bool sa_ok = sa && tt_mem_readable(sa, sizeof(sa_t));
     sc->oa.Attributes = 0x40u /* OBJ_CASE_INSENSITIVE */ | ((sa_ok && tt_sa_inherit(sa)) ? 2u /* OBJ_INHERIT */ : 0u);
     if (sa_ok) sc->oa.SecurityDescriptor = ((const sa_t *)sa)->sd;
+    if (flags & 0x00100000u /* SECURITY_SQOS_PRESENT: the pipe client's impersonation level (pipe.cpp) */) {
+        sc->sqos = { 12, flags >> 16 & 3, (BYTE)(flags & 0x00040000u ? 1 : 0), (BYTE)(flags & 0x00080000u ? 1 : 0), {} };
+        sc->oa.SecurityQualityOfService = &sc->sqos;
+    }
     NTSTATUS st = ((nt_cf_t)fn)(&sc->h, nt_acc, &sc->oa, &sc->io, NULL, flags & 0x7FFFu, share, nt_disps[disp], opts, NULL, 0);
     fus(&sc->nt_name);
     if (st < 0) { tt_set_last_nt_error(st); return INVALID_HANDLE_VALUE; }

@@ -49,8 +49,23 @@ tt_spawn_shared *tt_spawn_info;
 static size_t spawn_info_mapped;
 static uint32_t initial_ppid; static uint64_t initial_ppid_start;   /* who started us, and its start time */
 static uint64_t parent_start;   /* the creator's (tt_spawn_info->parent_pid's) start time: its identity with its pid */
+/* PROC_THREAD_ATTRIBUTE_PARENT_PROCESS: the process a child is created as if by (pseudo handle -1: us, *pid 0) */
+static NTSTATUS parent_attr_pid(HANDLE parent, DWORD *pid)
+{
+    *pid = 0;
+    if (parent == (HANDLE)(LONG_PTR)-1) return 0;
+    if (tt_is_pseudo_handle(parent)) return (NTSTATUS)0xC0000024;   /* STATUS_OBJECT_TYPE_MISMATCH */
+    tt::Ref r = tt::handle(parent, 0);
+    if (!r) return (NTSTATUS)0xC0000008;   /* STATUS_INVALID_HANDLE */
+    if (r->type != TT_OBJ_PROCESS) return (NTSTATUS)0xC0000024;
+    if (!tt_process_access_ok(parent, 0x0080u /* PROCESS_CREATE_PROCESS */)) return (NTSTATUS)0xC0000022;   /* STATUS_ACCESS_DENIED */
+    if (r->u.process.pid != getpid()) *pid = (DWORD)r->u.process.pid;
+    return 0;
+}
+/* who we report as our parent (InheritedFromUniqueProcessId); trust decisions use tt_spawn_info->parent_pid, the creator */
 uint32_t tt_parent_pid(void)
 {
+    if (tt_spawn_info && (tt_spawn_info->flags & TT_SPAWN_PARENT_ATTR)) return tt_spawn_info->attr_ppid;
     if (tt_spawn_info && tt_spawn_info->parent_pid) return tt_spawn_info->parent_pid;
     /* a session-0 process no CreateProcess started: a service host the SCM ran (services.cpp spawn_service_host), on
      * Windows services.exe's child, never the program whose call started it (rev-829: svchost.exe listed as the game's) */
@@ -795,6 +810,24 @@ bool tt_spawn_main_try_resume(void)
     }
     return false;
 }
+static uint32_t start_apc_n;   /* the early-bird APCs the primary thread took at its start (tt_spawn_run_start_apcs) */
+/* the primary thread, after the DLL initialisation and before the entry point: the APCs queued to it while it waited
+ * suspended run now, as Windows delivers them (ntdll's NtTestAlert at the end of LdrInitializeThunk) */
+void tt_spawn_run_start_apcs(void)
+{
+    if (!start_apc_n) return;
+    const tt_spawn_shared *sh = tt_spawn_info;
+    typedef NTSTATUS (WINAPI *qat_t)(HANDLE, void *, ULONG_PTR, ULONG_PTR, ULONG_PTR);
+    qat_t qat = (qat_t)tt_builtin_lookup("ntdll", "NtQueueApcThread");
+    for (uint32_t i = 0; i < start_apc_n && i < 8; i++) {
+        void *fn = (void *)(uintptr_t)sh->apc[i][0];
+        ULONG_PTR a1 = (ULONG_PTR)sh->apc[i][1], a2 = (ULONG_PTR)sh->apc[i][2], a3 = (ULONG_PTR)sh->apc[i][3];
+        if (sh->apc_user & (1u << i)) tt_queue_apc(tt_current(), (void (WINAPI *)(ULONG_PTR))fn, a1);
+        else if (qat) qat((HANDLE)(LONG_PTR)-2, fn, a1, a2, a3);
+    }
+    start_apc_n = 0;
+    tt_run_apcs();
+}
 bool tt_spawn_child_wait_resume(const CONTEXT *init, CONTEXT *start)
 {
     if (!tt_spawn_info) return false;
@@ -819,6 +852,7 @@ bool tt_spawn_child_wait_resume(const CONTEXT *init, CONTEXT *start)
     if (!__atomic_compare_exchange_n(&sh->main_state, &st, TT_MAIN_RUNNING, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
         for (;;) pause();   /* TerminateThread came first: the parent kills the process */
     futex(&sh->main_state, FUTEX_WAKE, INT32_MAX);
+    start_apc_n = __atomic_exchange_n(&sh->apc_n, TT_SPAWN_APC_TAKEN, __ATOMIC_ACQ_REL) & 0xFu;   /* no more early-bird APCs */
     if (!__atomic_load_n(&sh->ctx_dirty, __ATOMIC_ACQUIRE)) return false;
     memcpy(start, sh->ctx, sizeof *start);
     return true;
@@ -1259,6 +1293,7 @@ struct spawn_opts {
     bool inherit = false;
     bool has_handle_list = false;
     std::vector<HANDLE> handle_list;
+    DWORD attr_ppid = 0;   /* PROC_THREAD_ATTRIBUTE_PARENT_PROCESS's process: the child's InheritedFromUniqueProcessId (0: us) */
     bool suspended = false;
     bool proc_suspended = false;
     bool new_group = false;
@@ -1343,6 +1378,12 @@ void tt_spawn_apply_startup(RTL_USER_PROCESS_PARAMETERS *pp)
 
 static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
 {
+    if (opt.has_handle_list) {   /* a handle twice in PROC_THREAD_ATTRIBUTE_HANDLE_LIST: ERROR_INVALID_PARAMETER (Win11 26100) */
+        std::vector<HANDLE> l = opt.handle_list;
+        for (HANDLE &h : l) h = tt_handle_untag(h);
+        std::sort(l.begin(), l.end());
+        if (std::adjacent_find(l.begin(), l.end()) != l.end()) return ERROR_INVALID_PARAMETER;
+    }
     /* Windows resolves the executable image relative to the caller's current directory, never
      * lpCurrentDirectory. Canonicalize a relative opt.exe to an absolute path here (preserving
      * symlinks, matching tt_unix_to_win) before tt_anticheat_launcher, eos_bootstrapper auto-cwd,
@@ -1587,8 +1628,9 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
      * child's, Ctrl+C starts disabled there); else it joins ours. The Ctrl+C-ignored state is inherited. */
     sh->ctrl_group = opt.new_group ? 0 : tt_console_ctrl_group();
     sh->parent_pid = (uint32_t)getpid();
+    if (opt.attr_ppid) { sh->attr_ppid = opt.attr_ppid; sh->flags |= TT_SPAWN_PARENT_ATTR; }
     if (opt.new_group || tt_ctrl_c_ignored()) sh->flags |= TT_SPAWN_CTRL_C_OFF;
-    if (opt.no_window_or_detached) sh->flags |= TT_SPAWN_NO_CONSOLE;
+    if (opt.detached) sh->flags |= TT_SPAWN_NO_CONSOLE;   /* CREATE_NO_WINDOW: a console without a window (Windows) */
     memcpy(sh->std_inherit, std_inherit, sizeof std_inherit);
     sh->flags |= TT_SPAWN_HAS_STD | (std_explicit ? TT_SPAWN_STD_EXPLICIT : 0u);
     uint32_t paths_base = inh_off + (uint32_t)(inh.size() * sizeof(tt_inherit_entry));
@@ -1726,7 +1768,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
     tt_object *o = process_object(pid);
     o->u.process.pidfd = pfd; o->u.process.shared = sh;
     o->u.process.image = tt_unix_to_win(opt.exe.c_str());
-    o->u.process.status = STILL_ACTIVE_; o->u.process.ppid = getpid();
+    o->u.process.status = STILL_ACTIVE_; o->u.process.ppid = opt.attr_ppid ? (pid_t)opt.attr_ppid : getpid();
     o->u.process.ctrl_group = opt.new_group ? (uint32_t)pid : tt_console_ctrl_group();
     o->u.process.ctrl_console = opt.ctrl_console;
     process_object_list(o);
@@ -1743,7 +1785,8 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
         else { DWORD c = o->u.process.status; tt_obj_unlock(o); rthread_signal(t, c); }
     }
     t->u.thread.tid = main_tid_wait(o);
-    tt_proclist_register_child(pid, t->u.thread.tid, opt.exe.c_str(), (const WCHAR *)opt.cmd.c_str(), (sh->flags & TT_SPAWN_SESSION0) != 0);
+    tt_proclist_register_child(pid, t->u.thread.tid, opt.exe.c_str(), (const WCHAR *)opt.cmd.c_str(), (sh->flags & TT_SPAWN_SESSION0) != 0,
+                               opt.attr_ppid ? opt.attr_ppid : (DWORD)getpid());
     if (!__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE) && o->u.process.pidfd >= 0 && !pidfd_readable(o->u.process.pidfd, 0)) {
         uint8_t w = probe_pid_wow64(pid);
         if (w && !pidfd_readable(o->u.process.pidfd, 0)) __atomic_store_n(&o->u.process.wow64, w, __ATOMIC_RELEASE);
@@ -1884,6 +1927,14 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
                             }
                             opt.handle_list.push_back(lh);
                         }
+                    } else if (al->a[i].attr == 0x20000 /* PROC_THREAD_ATTRIBUTE_PARENT_PROCESS */) {
+                        HANDLE ph;
+                        if (al->a[i].size != sizeof ph || !al->a[i].value || !tt_mem_readable(al->a[i].value, sizeof ph)) {
+                            tt_set_last_error(ERROR_INVALID_PARAMETER);
+                            return FALSE;
+                        }
+                        memcpy(&ph, al->a[i].value, sizeof ph);
+                        if (NTSTATUS st = parent_attr_pid(ph, &opt.attr_ppid)) { tt_set_last_nt_error(st); return FALSE; }
                     } else if (al->a[i].attr == 0x2000D /* PROC_THREAD_ATTRIBUTE_JOB_LIST */) {
                         SIZE_T cnt = al->a[i].size / sizeof(HANDLE);
                         if (cnt && cnt <= 4096 && al->a[i].value && tt_mem_readable(al->a[i].value, cnt * sizeof(HANDLE))) {
@@ -2001,6 +2052,24 @@ static bool rthread_gone(tt_object *t)
 /* the main thread has left TT_MAIN_STARTING (it is at its start wait or beyond), or the process is gone */
 static uint32_t proc_state_wait(tt_object *p);
 static uint32_t rthread_state_wait(tt_object *t) { return proc_state_wait(t->u.thread.proc); }
+static pthread_mutex_t start_apc_lock = PTHREAD_MUTEX_INITIALIZER;   /* our writers of a child's apc[] (only its creator has the page) */
+/* QueueUserAPC (user) / NtQueueApcThread on a child's primary thread that has not started: an early-bird APC, kept in the
+ * shared page until the thread starts (tt_spawn_run_start_apcs). 0 or a Win32 error; a thread that runs already:
+ * ERROR_NOT_SUPPORTED (no APCs into another process's running thread) */
+DWORD tt_spawn_queue_start_apc(tt_object *t, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3, bool user)
+{
+    tt_spawn_shared *sh = !t->u.thread.byid && t->u.thread.proc ? t->u.thread.proc->u.process.shared : nullptr;
+    if (!sh || !(sh->flags & TT_SPAWN_MAIN_THREAD)) return 50 /* ERROR_NOT_SUPPORTED */;
+    if (rthread_gone(t)) return 31 /* ERROR_GEN_FAILURE: STATUS_UNSUCCESSFUL, as for an ended thread of ours */;
+    if (rthread_state_wait(t) != TT_MAIN_READY) return 50;
+    tt::ScopedLock l(start_apc_lock);
+    uint32_t n = __atomic_load_n(&sh->apc_n, __ATOMIC_ACQUIRE);
+    if (n & TT_SPAWN_APC_TAKEN) return 50;
+    if (n >= 8) return ERROR_NOT_ENOUGH_MEMORY;   /* shortcut: 8 early-bird APCs per thread; a real queue if a program needs more */
+    sh->apc[n][0] = (uint64_t)(uintptr_t)fn; sh->apc[n][1] = a1; sh->apc[n][2] = a2; sh->apc[n][3] = a3;
+    if (user) sh->apc_user |= 1u << n; else sh->apc_user &= ~(1u << n);
+    return __atomic_compare_exchange_n(&sh->apc_n, &n, n + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) ? 0 : 50;   /* (it started meanwhile) */
+}
 /* the memory calls on a child of ours (ReadProcessMemory, VirtualAllocEx, ...): its address space is set up (the image
  * and the DLLs it imports mapped, as Windows has the image and ntdll when CreateProcess returns) once its primary
  * thread waits at its start or runs. Chromium's sandbox patches the suspended child's ntdll right away. */
@@ -2583,7 +2652,8 @@ namespace {
 struct job { std::vector<tt_object *> procs; std::vector<pid_t> member_pids; bool has_self = false, bound = false; DWORD limit_flags = 0, active_process_limit = 0, ui = 0, end_of_job_action = 0; tt_object *port = NULL; ULONG_PTR key = 0; uint32_t id = 0, parent_id = 0; DWORD total = 0;
              /* recorded limits, read back as set (Win11 26100): PriorityClass (NORMAL until set), memory limits, CPU rate */
              DWORD priority_class = 0x20, cpu_flags = 0, cpu_rate = 0; ULONG_PTR proc_mem = 0, job_mem = 0;
-             std::vector<tt_object *> term_kill;   /* members TerminateJobObject ended: their end posts no EXIT_PROCESS */ };
+             std::vector<tt_object *> term_kill;   /* members TerminateJobObject ended: their end posts no EXIT_PROCESS */
+             pid_t owner = 0; uint32_t owner_id = 0;   /* an inherited or duplicated handle's job: the process that holds it, its id there */ };
 std::vector<job *> all_jobs;   /* under job_lock */
 std::vector<job *> self_jobs;  /* parent jobs this process belongs to, outer -> inner; under job_lock */
 uint32_t job_serial;           /* under job_lock */
@@ -2613,7 +2683,9 @@ static void job_export_state(const void *data, uint64_t *a, uint64_t *b)
     const job *j = (const job *)data;
     tt::ScopedLock l(job_lock);
     *a = ((uint64_t)j->limit_flags << 32) | (uint64_t)j->active_process_limit;
-    *b = (uint64_t)j->ui << 32;
+    /* ui (JOB_OBJECT_UILIMIT_*, 8 bits), the job's identity: who holds it and its id there (24 bits: job_serial) */
+    uint32_t owner = j->owner ? (uint32_t)j->owner : (uint32_t)getpid(), id = j->owner ? j->owner_id : j->id;
+    *b = (uint64_t)(j->ui & 0xFF) << 56 | (uint64_t)(id & 0xFFFFFF) << 32 | owner;
 }
 static tt_object *job_import_state(uint64_t a, uint64_t b)
 {
@@ -2623,7 +2695,8 @@ static tt_object *job_import_state(uint64_t a, uint64_t b)
     if (!j) { tt_object_release(o); return NULL; }
     j->limit_flags = (DWORD)(a >> 32);
     j->active_process_limit = (DWORD)a;
-    j->ui = (DWORD)(b >> 32);
+    j->ui = (DWORD)(b >> 56);
+    j->owner = (pid_t)(uint32_t)b; j->owner_id = (uint32_t)(b >> 32) & 0xFFFFFF;
     {
         tt::ScopedLock l(job_lock);
         j->id = ++job_serial;
@@ -2909,6 +2982,27 @@ NTSTATUS job_plan_assign_locked(job *j, uint32_t cur, std::vector<job *> &attach
     if (cur && job_is_ancestor_locked(j->id, cur)) return J_SUCCESS;
     return J_ACCESS_DENIED;
 }
+/* the job's identity across processes: (the process that holds it, its id there) */
+pid_t job_holder(const job *j) { return j->owner ? j->owner : getpid(); }
+uint32_t job_hid(const job *j) { return j->owner ? j->owner_id : j->id; }
+bool job_chain_has(const tt_spawn_shared *sh, const job *j)
+{
+    uint32_t n = sh ? __atomic_load_n(&sh->job_n, __ATOMIC_ACQUIRE) : 0;
+    for (uint32_t i = 0; i < n && i < 4; i++) if (sh->job_owner[i] == (uint32_t)job_holder(j) && sh->job_id[i] == job_hid(j)) return true;
+    return false;
+}
+/* a child of ours (its page) is in the job: its own CreateProcess asks the job's holder (HB_JOB). Only its creator writes
+ * the page (job_lock held), the child reads job_n first. */
+void job_chain_add_locked(tt_object *o, pid_t holder, uint32_t id)
+{
+    tt_spawn_shared *sh = o->u.process.shared;
+    if (!sh) return;
+    uint32_t n = __atomic_load_n(&sh->job_n, __ATOMIC_ACQUIRE);
+    for (uint32_t i = 0; i < n && i < 4; i++) if (sh->job_owner[i] == (uint32_t)holder && sh->job_id[i] == id) return;
+    if (n >= 4) return;   /* shortcut: 4 nested jobs per process; a fifth one's holder is not told about the process's children */
+    sh->job_owner[n] = (uint32_t)holder; sh->job_id[n] = id;
+    __atomic_store_n(&sh->job_n, n + 1, __ATOMIC_RELEASE);
+}
 /* attach child process object `o` to job `j` (job_lock held) */
 void job_attach_locked(job *j, tt_object *o)
 {
@@ -2920,6 +3014,7 @@ void job_attach_locked(job *j, tt_object *o)
     j->member_pids.push_back(o->u.process.pid);
     j->total++;
     job_post(j, JOB_MSG_NEW_PROCESS, (ULONG_PTR)o->u.process.pid);
+    job_chain_add_locked(o, job_holder(j), job_hid(j));
     tt_obj_lock(o);   /* the monitor sets exited under the object lock, then reports to the jobs */
     bool gone = o->u.process.exited;
     if (!gone) j->procs.push_back(o);
@@ -3014,10 +3109,13 @@ NTSTATUS job_contains(HANDLE ph, HANDLE jh)
     }
     tt::ScopedLock l(job_lock);
     bool in = false;
-    if (ph == (HANDLE)(LONG_PTR)-1 || tt_process_is_self(p.get())) in = j ? j->has_self : self_in_any_job();
-    else if (!j) in = p->u.process.job_id != 0;   /* also once it has ended */
+    /* (also the jobs another process holds: ours from our creator, a child's as we created it (job_chain_add_locked)) */
+    const tt_spawn_shared *own = tt_spawn_info;
+    if (ph == (HANDLE)(LONG_PTR)-1 || tt_process_is_self(p.get()))
+        in = j ? j->has_self || job_chain_has(own, j) : self_in_any_job() || (own && __atomic_load_n(&own->job_n, __ATOMIC_ACQUIRE));
+    else if (!j) in = p->u.process.job_id != 0 || (p->u.process.shared && __atomic_load_n(&p->u.process.shared->job_n, __ATOMIC_ACQUIRE));   /* also once it has ended */
     else {
-        in = p->u.process.job_id == j->id;
+        in = p->u.process.job_id == j->id || job_chain_has(p->u.process.shared, j);
         if (!in && p->u.process.job_id != 0) for (pid_t mp : j->member_pids) if (mp == p->u.process.pid) { in = true; break; }
     }
     return in ? J_PROCESS_IN_JOB : J_PROCESS_NOT_IN_JOB;
@@ -3418,9 +3516,31 @@ static NTSTATUS spawn_validate_jobs(const std::vector<HANDLE> &job_list, bool br
     }
     return J_SUCCESS;
 }
+DWORD tt_hbroker_job(pid_t holder, uint32_t id, pid_t child, uint32_t flags, uint32_t *out);   /* hbroker.cpp */
+enum { JOB_IN, JOB_OUT, JOB_DENIED, JOB_QUOTA };   /* tt_job_serve's answers */
+/* the jobs other processes hold that we are in (our creator assigned us), inner -> outer: each holder applies its
+ * breakaway rules and limits and takes the child in (tt_job_serve), as Windows puts a member's child in its jobs */
+static NTSTATUS held_jobs_assign(tt_object *o, bool breakaway, bool skipping, bool innermost)
+{
+    const tt_spawn_shared *sh = tt_spawn_info;
+    uint32_t n = sh ? __atomic_load_n(&sh->job_n, __ATOMIC_ACQUIRE) : 0;
+    if (n > 4) n = 4;
+    for (uint32_t i = n; i-- > 0;) {
+        uint32_t fl = (breakaway ? 1u : 0u) | (skipping ? 2u : 0u) | (innermost && i == n - 1 ? 4u : 0u), out = JOB_OUT;
+        if (tt_hbroker_job((pid_t)sh->job_owner[i], sh->job_id[i], o->u.process.pid, fl, &out)) continue;   /* its holder is gone, the job with it */
+        if (out == JOB_DENIED) return J_ACCESS_DENIED;
+        if (out == JOB_QUOTA) return (NTSTATUS)0xC0000044u /* STATUS_QUOTA_EXCEEDED */;
+        if (out != JOB_IN) continue;   /* broke away from it */
+        skipping = false;
+        tt::ScopedLock l(job_lock);
+        job_chain_add_locked(o, (pid_t)sh->job_owner[i], sh->job_id[i]);
+    }
+    return J_SUCCESS;
+}
 static NTSTATUS spawn_assign_jobs(HANDLE hproc, const std::vector<HANDLE> &job_list, bool breakaway)
 {
     tt::Ref proc_ref = tt::handle(hproc, TT_OBJ_PROCESS);
+    bool skipping = true, innermost = true;
     if (proc_ref) {
         tt_object *o = proc_ref.get();
         tt::ScopedLock l(job_lock);
@@ -3439,13 +3559,59 @@ static NTSTATUS spawn_assign_jobs(HANDLE hproc, const std::vector<HANDLE> &job_l
             }
         for (size_t idx = 0; idx < keep; idx++)
             job_attach_locked(self_jobs[idx], o);
+        skipping = keep == 0; innermost = self_jobs.empty();
     }
+    if (proc_ref) if (NTSTATUS st = held_jobs_assign(proc_ref.get(), breakaway, skipping, innermost)) return st;
     for (HANDLE jh : job_list) {
         if (NTSTATUS st = job_assign(jh, hproc, false)) return st;
     }
     return J_SUCCESS;
 }
 
+/* the object of process pid with a reference (watched by the monitor: its end reaches the jobs), or NULL. No last error:
+ * the handle broker's native thread calls it */
+static tt_object *member_object(pid_t pid)
+{
+    if (tt_object *o = find_process((DWORD)pid, false)) return o;
+    tt_procinfo pi{};
+    if (!tt_procinfo_of((DWORD)pid, pi)) return nullptr;   /* a Titania process of the prefix only */
+    int fd = pidfd_open(pid);
+    if (fd < 0) return nullptr;
+    tt_object *o = process_object(pid);
+    o->u.process.pidfd = fd; o->u.process.status = STILL_ACTIVE_; o->u.process.ppid = (pid_t)pi.ppid;
+    o->u.process.wow64 = pi.wow64;
+    if (!pi.image.empty()) o->u.process.image = strdup(pi.image.c_str());
+    process_object_list(o);
+    monitor_add(o);
+    return o;
+}
+/* HB_JOB (the broker's native thread): `sender`, a running member of our job `id`, created `child`. flags 1: it asks to break
+ * away, 2: no job inside this one took the child, 4: this is its innermost job. *out: JOB_IN (the child is in the job now),
+ * JOB_OUT (it broke away, BREAKAWAY_OK / SILENT_BREAKAWAY_OK, or no such job or member: a job that ended keeps no one),
+ * JOB_DENIED (CREATE_BREAKAWAY_FROM_JOB, no breakaway allowed), JOB_QUOTA (the active process limit,
+ * JOB_OBJECT_MSG_ACTIVE_PROCESS_LIMIT posted), as Windows decides at the child's creation. Always 0 (the answer is *out). */
+DWORD tt_job_serve(uint32_t id, uint32_t flags, pid_t child, pid_t sender, uint32_t *out)
+{
+    *out = JOB_OUT;
+    {   /* decided before the child is looked at: one that ended at once is refused all the same */
+        tt::ScopedLock l(job_lock);
+        job *j = job_find_locked(id);
+        bool member = false;
+        if (j && !j->owner) for (tt_object *m : j->procs) member |= m->u.process.pid == sender && !__atomic_load_n(&m->u.process.exited, __ATOMIC_ACQUIRE);
+        if (!member) return 0;
+        if ((flags & 2) && ((j->limit_flags & 0x1000u /* SILENT_BREAKAWAY_OK */) || ((flags & 1) && (j->limit_flags & 0x0800u /* BREAKAWAY_OK */)))) return 0;
+        if ((flags & 5) == 5) { *out = JOB_DENIED; return 0; }
+        if (job_active_limit_hit_locked(j)) { job_post(j, JOB_MSG_ACTIVE_PROCESS_LIMIT, 0); *out = JOB_QUOTA; return 0; }
+    }
+    tt_object *c = member_object(child);   /* (not under job_lock: it takes the process list's) */
+    if (!c) return 0;   /* gone already: nothing to count */
+    if (c->u.process.ppid == sender) {   /* only a member's own child */
+        tt::ScopedLock l(job_lock);
+        if (job *j = job_find_locked(id)) { job_attach_locked(j, c); *out = JOB_IN; }
+    }
+    tt_object_release(c);
+    return 0;
+}
 static WINAPI BOOL tt_AssignProcessToJobObject(HANDLE jh, HANDLE ph) { return job_bool(job_assign(jh, ph)); }
 static WINAPI BOOL tt_IsProcessInJob(HANDLE ph, HANDLE jh, BOOL *result)
 {
@@ -4181,6 +4347,7 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
         return pst;
 
     bool has_image_name = false, has_parent = false, has_token = false, has_debug = false;
+    DWORD parent_pid = 0;
     bool has_std_info = false, has_req_machine = false, has_handle_list_attr = false;
     ws nt_image_name;
     HANDLE token_handle = nullptr, debug_handle = nullptr;
@@ -4229,14 +4396,7 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
         case UP_ATTR_PARENT_PROCESS: {
             if (has_parent) return UP_INVALID_PARAMETER;
             if (a.Size != sizeof(HANDLE)) return UP_INFO_LENGTH_MISMATCH;
-            HANDLE parent = (HANDLE)a.Value;
-            if (parent != (HANDLE)(LONG_PTR)-1) {
-                if (tt_is_pseudo_handle(parent)) return UP_OBJECT_TYPE_MISMATCH;
-                tt::Ref r = tt::handle(parent, 0);
-                if (!r) return UP_INVALID_HANDLE;
-                if (r->type != TT_OBJ_PROCESS) return UP_OBJECT_TYPE_MISMATCH;
-                if (!tt_process_access_ok(parent, 0x0080u /* PROCESS_CREATE_PROCESS */)) return UP_ACCESS_DENIED;
-            }
+            if (NTSTATUS st = parent_attr_pid((HANDLE)a.Value, &parent_pid)) return st;
             has_parent = true;
             break;
         }
@@ -4388,6 +4548,7 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
     opt.inherit = (ProcessFlags & UP_PROC_INHERIT_HANDLES) != 0;
     opt.has_handle_list = has_handle_list;
     opt.handle_list = std::move(handle_list);
+    opt.attr_ppid = parent_pid;
     opt.suspended = (ThreadFlags & UP_THR_CREATE_SUSPENDED) != 0;
     opt.proc_suspended = (ProcessFlags & UP_PROC_SUSPENDED) != 0;
     opt.debug_port = debug_handle;
