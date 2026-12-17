@@ -719,6 +719,7 @@ typedef struct tt_image_proc_table {
 } tt_image_proc_table;
 void tt_register_image_procs(tt_image_proc_table *t);
 bool tt_fd_fill(int fd, size_t size);   /* ftruncate to at least size with every page there: no SIGBUS when tmpfs is full (file_lock.cpp) */
+int tt_file_grow(int fd, uint64_t from, uint64_t to);   /* a file of size from grown to to, its space allocated: 0 or an errno (file_lock.cpp) */
 #ifdef __cplusplus
 extern "C"
 #endif

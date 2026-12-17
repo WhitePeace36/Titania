@@ -394,12 +394,8 @@ static HANDLE create_file_mapping_u8(HANDLE file, void *sa, DWORD prot, DWORD hi
         if (fd < 0) { tt_set_last_error(tt_errno_to_win(errno)); free(pn); return NULL; }
         if (!size) size = st.st_size;
         else if (size > (uint64_t)st.st_size) {
-            /* the new tail's space allocated, as Windows does: a hole would be a SIGBUS at a write through a view when
-             * the disk is full (ERROR_DISK_FULL); a file system without fallocate keeps the hole */
-            int e;
-            do e = posix_fallocate(fd, st.st_size, (off_t)(size - (uint64_t)st.st_size)); while (e == EINTR);
-            if (e == EOPNOTSUPP || e == EINVAL) { do e = ftruncate(fd, (off_t)size) ? errno : 0; while (e == EINTR); }
-            if (e) {
+            /* the new tail's space allocated, as Windows does (tt_file_grow; a full disk: ERROR_DISK_FULL) */
+            if (int e = tt_file_grow(fd, (uint64_t)st.st_size, size)) {
                 /* growing the file through a handle without write access: ERROR_ACCESS_DENIED, as Windows (bug: the
                  * section kept the size, its views past the end of the file took the program down when touched) */
                 close(fd);

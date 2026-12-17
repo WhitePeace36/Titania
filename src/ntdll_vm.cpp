@@ -946,15 +946,8 @@ static WINAPI NTSTATUS tt_NtExtendSection(HANDLE sec, LARGE_INTEGER *new_size)
         return ST_SECTION_NOT_EXTENDED;
     }
     if (st.st_size < 0 || (uint64_t)st.st_size < (uint64_t)req_sz) {
-        /* the new tail's space allocated, as Windows does at extend time: a hole (ftruncate) would be a SIGBUS at a
-         * write through a view when the disk is full; a file system without fallocate keeps the hole */
-        off_t from = st.st_size < 0 ? 0 : st.st_size;
-        int e;
-        do e = posix_fallocate(o->u.mapping.fd, from, (off_t)req_sz - from); while (e == EINTR);
-        if (e == EOPNOTSUPP || e == EINVAL) {
-            do e = ftruncate(o->u.mapping.fd, (off_t)req_sz) ? errno : 0; while (e == EINTR);
-        }
-        if (e) {
+        /* the new tail's space allocated at extend time, as Windows does (tt_file_grow) */
+        if (int e = tt_file_grow(o->u.mapping.fd, st.st_size < 0 ? 0 : (uint64_t)st.st_size, (uint64_t)req_sz)) {
             tt_obj_unlock(o.get());
             return e == ENOSPC || e == EFBIG ? (NTSTATUS)0xC000007F /* STATUS_DISK_FULL */ : e == ENOMEM ? ST_NO_MEMORY : ST_SECTION_NOT_EXTENDED;
         }
@@ -2004,9 +1997,7 @@ bool awe_ensure_fd_locked(uint64_t need_slots)
         uint64_t new_cap = std::max(need_slots, g_awe_capacity_pages ? g_awe_capacity_pages * 2 : (uint64_t)64);
         if (new_cap > (uint64_t)(256 * 1024)) return false;
         /* the pages allocated now (AllocateUserPhysicalPages' are physical): a hole would be a SIGBUS when tmpfs is full */
-        int e;
-        do e = posix_fallocate(g_awe_fd, (off_t)(g_awe_capacity_pages * 4096ull), (off_t)((new_cap - g_awe_capacity_pages) * 4096ull)); while (e == EINTR);
-        if (e) return false;
+        if (tt_file_grow(g_awe_fd, g_awe_capacity_pages * 4096ull, new_cap * 4096ull)) return false;
         auto &slots = awe_free_slots();
         for (uint64_t s = g_awe_capacity_pages; s < new_cap; s++)
             slots.push_back(s);

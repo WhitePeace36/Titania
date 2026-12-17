@@ -2326,6 +2326,18 @@ typedef void (WINAPI *termination_fn)(BOOLEAN, DWORD64);
 
 extern "C" void tt_cxx_check_marks(const EXCEPTION_RECORD *rec, ULONG64 frame);   /* cxx_eh64.cpp */
 extern "C" void tt_cxx_destroy_thrown(const EXCEPTION_RECORD *rec);
+/* compilers (clang) split one __try into several records, one per code range, all with its handler and jump target: the
+ * target lies in this __try when any record of it holds the target (MS CRT chandler.c) */
+static bool target_in_scope(SCOPE_TABLE *t, DWORD count, DWORD64 target, DWORD hnd, DWORD jmp)
+{
+    for (DWORD j = 0; j < count; j++) {
+        DWORD beg = 0, end = 0, h = 0, k = 0;
+        if (!tt_peek_u32(&t->ScopeRecord[j].BeginAddress, &beg) || !tt_peek_u32(&t->ScopeRecord[j].EndAddress, &end) ||
+            !tt_peek_u32(&t->ScopeRecord[j].HandlerAddress, &h) || !tt_peek_u32(&t->ScopeRecord[j].JumpTarget, &k)) return false;
+        if (target >= beg && target < end && h == hnd && k == jmp) return true;
+    }
+    return false;
+}
 /* crt: the C runtime's export, which destroys a C++ exception object before it unwinds to an __except; ntdll's does not */
 static EXCEPTION_DISPOSITION c_specific_handler(EXCEPTION_RECORD *rec, void *frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc, bool crt)
 {
@@ -2353,7 +2365,7 @@ static EXCEPTION_DISPOSITION c_specific_handler(EXCEPTION_RECORD *rec, void *fra
             if (pc < beg || pc >= end) continue;
             /* the target lies in this scope (a longjmp or RtlUnwindEx back into the __try): it and the scopes around it
              * stay (Windows' chandler; bug: the __finally ran here and again when the __try ended) */
-            if ((rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND) && ((target >= beg && target < end) || (jmp && target == jmp))) break;
+            if ((rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND) && ((jmp && target == jmp) || target_in_scope(t, count, target, hnd, jmp))) break;
             if (jmp) continue;
             dc->ScopeIndex = i + 1;
             ((termination_fn)(base + hnd))(TRUE, (DWORD64)frame);

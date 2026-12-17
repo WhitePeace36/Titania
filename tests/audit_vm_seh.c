@@ -9,7 +9,8 @@
  *   ERROR_INVALID_ADDRESS, the process lives.
  * - NtExtendSection and CreateFileMapping past the end of a file allocate the new tail (AllocationSize, bug: a hole,
  *   a SIGBUS at a write through a view on a full disk); a write through a view there reaches the file; a size the
- *   disk cannot hold: STATUS_DISK_FULL / ERROR_DISK_FULL (bug: STATUS_NO_MEMORY), the file as it was.
+ *   disk cannot hold: STATUS_DISK_FULL / ERROR_DISK_FULL (bug: STATUS_NO_MEMORY), the file as it was; more than the
+ *   disk has free: the same with nothing allocated (bug: ext4 filled the disk and grew the file first).
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -208,6 +209,13 @@ static void unmap_while_growing(void)
 
 /* ---- the file's new tail is allocated ---- */
 #define BIG (1ll << 50)   /* 1 PiB: more than the disk holds */
+/* 1 GiB more than the disk has free (under ext4's 16 TiB file limit, so not EFBIG): NTFS checks the space first, ext4
+ * would fill the disk and grow the file before its ENOSPC (bug); 0 when the free space is unknown */
+static LONGLONG beyond_free(void)
+{
+    ULARGE_INTEGER avail;
+    return GetDiskFreeSpaceExW(tmpdir, &avail, NULL, NULL) && avail.QuadPart ? (LONGLONG)avail.QuadPart + (1ll << 30) : 0;
+}
 static void extend_section(void)
 {
     WCHAR path[MAX_PATH];
@@ -234,6 +242,11 @@ static void extend_section(void)
     st = NtES(s, &ns);
     CHECK(st == (NTSTATUS)0xC000007F, "NtExtendSection(1 PiB): STATUS_DISK_FULL %#lx", st);
     CHECK(file_size(f) == 1 << 20, "the file as it was: %lld", file_size(f));
+    if ((ns.QuadPart = beyond_free())) {
+        st = NtES(s, &ns);
+        CHECK(st == (NTSTATUS)0xC000007F, "NtExtendSection(free + 1 GiB): STATUS_DISK_FULL %#lx", st);
+        CHECK(file_size(f) == 1 << 20 && alloc_size(f) < 2 << 20, "nothing allocated: %lld %lld", file_size(f), alloc_size(f));
+    }
     ns.QuadPart = 4096;   /* smaller: nothing to do, the section's size back */
     CHECK(NtES(s, &ns) == 0 && ns.QuadPart == 1 << 20, "NtExtendSection(smaller): %lld", ns.QuadPart);
     CloseHandle(s);
@@ -258,6 +271,14 @@ static void create_mapping_grows(void)
     CHECK(m == NULL && GetLastError() == ERROR_DISK_FULL, "CreateFileMapping(1 PiB): ERROR_DISK_FULL");
     if (m) CloseHandle(m);
     CHECK(file_size(f) == 1 << 20, "the file as it was: %lld", file_size(f));
+    LONGLONG over = beyond_free();
+    if (over) {
+        SetLastError(0);
+        m = CreateFileMappingW(f, NULL, PAGE_READWRITE, (DWORD)(over >> 32), (DWORD)over, NULL);
+        CHECK(m == NULL && GetLastError() == ERROR_DISK_FULL, "CreateFileMapping(free + 1 GiB): ERROR_DISK_FULL %lu", GetLastError());
+        if (m) CloseHandle(m);
+        CHECK(file_size(f) == 1 << 20 && alloc_size(f) < 2 << 20, "nothing allocated: %lld %lld", file_size(f), alloc_size(f));
+    }
     /* a read-only handle cannot grow the file: ERROR_ACCESS_DENIED, as before */
     HANDLE ro = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
     CHECK(ro != INVALID_HANDLE_VALUE, "CreateFileW(read-only)");

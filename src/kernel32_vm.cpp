@@ -1479,10 +1479,8 @@ static DWORD rview_grow_file(int fd, uint64_t want)
 {
     struct stat st;
     if (fstat(fd, &st)) return tt_errno_to_win(errno);
-    if ((uint64_t)st.st_size >= want) return 0;
-    if (want > (uint64_t)INT64_MAX) return 112 /* ERROR_DISK_FULL */;
-    int e;
-    do e = posix_fallocate(fd, st.st_size, (off_t)(want - (uint64_t)st.st_size)); while (e == EINTR);
+    if (st.st_size < 0 || (uint64_t)st.st_size >= want) return 0;
+    int e = tt_file_grow(fd, (uint64_t)st.st_size, want);
     return !e ? 0 : e == ENOSPC || e == EFBIG ? 112 /* ERROR_DISK_FULL */ : tt_errno_to_win(e);
 }
 /* a view [base, base+size) of a SEC_RESERVE section (sec: tt_memory_section_new), mapped PROT_NONE at off with the

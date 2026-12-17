@@ -1,6 +1,8 @@
 /* file_lock.cpp: byte-range locks (LockFile/LockFileEx, NtLockFile), the session hint page (split from file.cpp) */
 #include "file_internal.h"
 #include "nt_io.h"
+#include <sys/vfs.h>
+#include <limits>
 
 /* ---- byte-range locks (LockFile/LockFileEx, NtLockFile) with Windows' rules, kept process-wide per file (device
  * and inode) so they hold across every handle of the process:
@@ -156,6 +158,30 @@ bool tt_fd_fill(int fd, size_t size)
     do e = posix_fallocate(fd, 0, (off_t)size); while (e == EINTR);
     if (e) { errno = e; return false; }
     return true;
+}
+/* A file of size from grown to to with the tail's space allocated, as Windows extends a section or file mapping: a hole
+ * would be a SIGBUS at a write through a view when the disk is full. 0 or an errno (ENOSPC/EFBIG: the disk is full).
+ * The free space is checked first, as NTFS does: ext4 grows the file chunk by chunk and fills the disk before its
+ * ENOSPC. Linux fallocate, not posix_fallocate: glibc emulates the latter with a pread+pwrite per block (FUSE, NFS);
+ * such a file system gets a sparse ftruncate instead. */
+int tt_file_grow(int fd, uint64_t from, uint64_t to)
+{
+    if (to <= from) return 0;
+    if (to > (uint64_t)std::numeric_limits<off_t>::max()) return EFBIG;
+    struct statfs sf;
+    uint64_t avail;
+    /* (f_blocks 0: no limit known, as a tmpfs without size= or a memfd reports) */
+    if (!fstatfs(fd, &sf) && sf.f_blocks && (sf.f_frsize ? sf.f_frsize : sf.f_bsize) &&
+        !__builtin_mul_overflow((uint64_t)sf.f_bavail, (uint64_t)sf.f_bsize, &avail) && avail < to - from)
+        return ENOSPC;
+    int e;
+    do e = fallocate(fd, 0, (off_t)from, (off_t)(to - from)) ? errno : 0; while (e == EINTR);
+    if (e != EOPNOTSUPP && e != ENOSYS && e != EINVAL) return e;
+    /* (never shrink a file another thread or process has grown past to meanwhile) */
+    struct stat st;
+    if (!fstat(fd, &st) && st.st_size >= (off_t)to) return 0;
+    do e = ftruncate(fd, (off_t)to) ? errno : 0; while (e == EINTR);
+    return e;
 }
 /* a session page in /dev/shm (also user32's input word): ours only (no link, our uid, no group or other bits) and
  * at least one page long, else NULL: another user's file could otherwise be zeroed (no cross-process
