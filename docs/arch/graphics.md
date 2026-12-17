@@ -193,7 +193,7 @@ the factory. The effects framework and the shader compiler entry points return `
   GCN1 test machine (the test uses a fake device). The driver's own shader intrinsics
   (`IAmdExtD3DShaderIntrinsics`) answer `E_NOTIMPL`.
 
-## Direct2D (`src/d2d1.cpp`, `src/d2d1_target.cpp`, `src/d2d1_list.cpp`, `src/d2d1_internal.h`, `src/d2d1_geom.cpp`, `src/d2d1_clip.cpp`, `src/d2d1_mesh.cpp`, `src/d2d1_effect.cpp`, `src/d2d1_effect_render.cpp`, `src/d2d1_shaders.hlsl`, `src/d2d1_effects.hlsl`)
+## Direct2D (`src/d2d1.cpp`, `src/d2d1_target.cpp`, `src/d2d1_list.cpp`, `src/d2d1_internal.h`, `src/d2d1_geom.cpp`, `src/d2d1_clip.cpp`, `src/d2d1_mesh.cpp`, `src/d2d1_ink.cpp`, `src/d2d1_effect.cpp`, `src/d2d1_effect_render.cpp`, `src/d2d1_shaders.hlsl`, `src/d2d1_effects.hlsl`)
 
 d2d1.dll is a builtin on Direct3D 11 (DXVK). Geometry is done on the CPU, pixels on the GPU:
 - **Geometry** (`d2d1_geom.cpp`): paths (lines, Beziers, SVG-style arcs split into cubics of at
@@ -214,6 +214,12 @@ d2d1.dll is a builtin on Direct3D 11 (DXVK). Geometry is done on the CPU, pixels
 - **Meshes** (`d2d1_mesh.cpp`): `FillMesh` needs the aliased mode (`D2DERR_WRONG_STATE` otherwise). The
   triangles are counted per pixel on the CPU; where n of them overlap the brush is blended n times, as
   Direct3D would. Not cached.
+- **Ink, sprite batches, WIC image sources** (`d2d1_ink.cpp`): `ID2D1Ink`/`ID2D1InkStyle` are drawn by sweeping the nib
+  (round or square, under the style's transform) along the flattened Beziers, one convex hull per step, filled nonzero; ink or a
+  style of another factory is `D2DERR_WRONG_FACTORY` at `EndDraw`. `ID2D1SpriteBatch` sprites are drawn one by one as bitmaps,
+  times their colour (needs the aliased mode, `D2DERR_WRONG_STATE` otherwise). `ID2D1DeviceContext2::CreateImageSourceFromWic`
+  decodes the whole source into one cached bitmap (no tiles), which everything that draws images uses. Command lists record
+  ink and sprites. Tested in `tests/d2d1_ink.c`.
 - **Fast paths**: axis-aligned rectangles, rounded rectangles and ellipses (under scale and
   translation) skip the mask: the pixel shader computes their coverage from a distance to the
   outline (aliased: pixel centres, top-left rule). Masks of `ID2D1Geometry` fills and strokes are
@@ -252,7 +258,7 @@ d2d1.dll is a builtin on Direct3D 11 (DXVK). Geometry is done on the CPU, pixels
   drawing. Brushes are copied, everything else is referenced, and state is recorded when a draw finds it changed. `Stream` replays into the
   application's `ID2D1CommandSink` (blend modes a sink version lacks fall back to source over). `DrawImage` plays the list back on the
   context, straight onto the target, or through a layer when it clears, blends or is composited with another mode; composite modes are
-  blend states of that layer. An error while recording stays in the list: `Close`, `Stream` and drawing it return it. Image bounds come from a third sink that measures. Ink, sprites and metafiles are not recorded.
+  blend states of that layer. An error while recording stays in the list: `Close`, `Stream` and drawing it return it. Image bounds come from a third sink that measures. Metafiles are not recorded.
 - **Image brushes**: the whole of a bitmap is a bitmap brush. Any other source rectangle, and command lists, are drawn into a tile texture
   first (`RT::image_tile`), by a context of the render target's own in the same batch, and the sampler extends that.
 - **Colour contexts** hold a colour space or an ICC profile and are kept by bitmaps; only the colour management effect converts with them.
@@ -274,10 +280,10 @@ d2d1.dll is a builtin on Direct3D 11 (DXVK). Geometry is done on the CPU, pixels
   like Windows; `FlushDeviceContexts` submits the device's batch. `BlendImage` draws the image (placed as `DrawImage` places it) into a
   texture of its pixel box, copies the target's box into another and writes the Blend effect of the two back over the box
   (`BOUNDED_SOURCE_COPY`); into a command list it is `E_NOTIMPL`. Colour contexts from a DXGI colour space (RGB ones only) or a simple
-  profile have no ICC profile. Not made yet (`E_NOTIMPL`, out pointer cleared; drawing a foreign one is `E_INVALIDARG` at `EndDraw`): ink,
-  gradient meshes, image sources, 3D lookup tables, transformed image sources, sprite batches, SVG glyph styles and documents, colour bitmap
+  profile have no ICC profile. Not made yet (`E_NOTIMPL`, out pointer cleared; drawing a foreign one is `E_INVALIDARG` at `EndDraw`):
+  gradient meshes, DXGI image sources, 3D lookup tables, transformed image sources, SVG glyph styles and documents, colour bitmap
   and SVG glyph images (DirectWrite has no glyph images, so those runs draw nothing). Tested in `tests/d2d1_factory7.c`.
-- Not implemented (FIXME, E_NOTIMPL): effects, printing, SVG, ink. Grayscale antialiasing only (no ClearType). Tested in `tests/d2d1.c`.
+- Not implemented (FIXME, E_NOTIMPL): effects, printing, SVG. Grayscale antialiasing only (no ClearType). Tested in `tests/d2d1.c`.
 
 ## GDI (`src/gdi.cpp`, `src/gdi_draw.cpp`, `src/gdi_text.cpp`)
 

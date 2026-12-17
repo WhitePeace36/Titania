@@ -377,6 +377,36 @@ static void test_ink_drawing(void)
     begin(0, 0, 0, D2D1_ANTIALIAS_MODE_ALIASED);
     draw(dc, a, (ID2D1Brush *)white, white);
     ok(finish() == E_INVALIDARG, "DrawInk with a brush for a style");
+
+    /* ink and styles of another factory */
+    ID2D1Factory *f2 = NULL;
+    IWICBitmap *wb2 = NULL;
+    ID2D1RenderTarget *rt2 = NULL;
+    void *dc2 = NULL, *ink2 = NULL, *style2 = NULL;
+    D2D1_RENDER_TARGET_PROPERTIES p = { D2D1_RENDER_TARGET_TYPE_DEFAULT, { DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED }, 96, 96, 0, 0 };
+    INK_POINT start = { 4, 16, 2 };
+    INK_STYLE_PROPS sp = { 0, { { { 1, 0, 0, 1, 0, 0 } } } };
+    hr = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &IID_ID2D1Factory, NULL, (void **)&f2);
+    if (SUCCEEDED(hr)) hr = IWICImagingFactory_CreateBitmap(wf, W, W, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &wb2);
+    if (SUCCEEDED(hr)) hr = ID2D1Factory_CreateWicBitmapRenderTarget(f2, wb2, &p, &rt2);
+    if (SUCCEEDED(hr)) hr = QI(rt2, &IID_DC3, &dc2);
+    if (SUCCEEDED(hr)) hr = ((create_ink_t)SLOT(dc2, CREATE_INK))(dc2, &start, &ink2);
+    if (SUCCEEDED(hr)) hr = ((create_ink_t)SLOT(dc2, CREATE_INK_STYLE))(dc2, &sp, &style2);
+    ok(hr == S_OK && ink2 && style2, "another factory's ink: %#lx", hr);
+    if (ink2 && style2) {
+        begin(0, 0, 0, D2D1_ANTIALIAS_MODE_ALIASED);
+        draw(dc, ink2, (ID2D1Brush *)white, NULL);
+        ok((hr = finish()) == D2DERR_WRONG_FACTORY, "DrawInk of another factory's ink: %#lx", hr);
+        begin(0, 0, 0, D2D1_ANTIALIAS_MODE_ALIASED);
+        draw(dc, a, (ID2D1Brush *)white, style2);
+        ok((hr = finish()) == D2DERR_WRONG_FACTORY, "DrawInk with another factory's style: %#lx", hr);
+    }
+    if (style2) REL(style2);
+    if (ink2) REL(ink2);
+    if (dc2) REL(dc2);
+    if (rt2) ID2D1RenderTarget_Release(rt2);
+    if (wb2) IWICBitmap_Release(wb2);
+    if (f2) ID2D1Factory_Release(f2);
     REL(square); REL(dot); REL(a); REL(b);
 }
 
