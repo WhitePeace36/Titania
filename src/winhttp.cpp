@@ -101,6 +101,7 @@ struct whandle {
     tt_http_req *req = nullptr;
     tt_http_worker *worker = nullptr;
     bool ws_upgrade = false;                              /* request: WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET */
+    bool received = false;   /* request: WinHttpReceiveResponse got the headers; cleared by the next send (__atomic) */
     struct wsock *ws = nullptr;                           /* socket handle (WinHttpWebSocketCompleteUpgrade) */
     std::atomic<int> ws_busy{ 0 };
     ~whandle() {
@@ -1106,6 +1107,7 @@ static bool start(whandle *h, const void *opt, DWORD optlen, DWORD total)
     pthread_mutex_lock(&r->start_mu);
     if (__atomic_load_n(&h->closed, __ATOMIC_SEQ_CST)) { pthread_mutex_unlock(&r->start_mu); tt_set_last_error(ERROR_WINHTTP(17) /* OPERATION_CANCELLED */); return false; }
     tt_http_stop(r);
+    __atomic_store_n(&h->received, false, __ATOMIC_RELEASE);
     whandle *s = session_of(h);
     r->method = h->verb; r->url = h->url;
     if (s) {
@@ -1266,6 +1268,7 @@ static WINAPI BOOL tt_WinHttpReceiveResponse(void *r, void *reserved)
     if (!h->async) {
         notify(h.get(), 0x40 /* RECEIVING_RESPONSE */, nullptr, 0);
         if (!tt_http_wait_headers(h->req)) { tt_set_last_error(map_err(tt_http_get_err(h->req))); return FALSE; }
+        __atomic_store_n(&h->received, true, __ATOMIC_RELEASE);
         DWORD n = (DWORD)tt_http_raw_size(h->req);
         notify(h.get(), 0x80 /* RESPONSE_RECEIVED */, &n, sizeof n);
         return TRUE;
@@ -1274,6 +1277,7 @@ static WINAPI BOOL tt_WinHttpReceiveResponse(void *r, void *reserved)
     if (!post_job(hp, [hp] {
         notify(hp, 0x40 /* RECEIVING_RESPONSE */, nullptr, 0);
         if (!tt_http_wait_headers(hp->req)) { fail_async(hp, 1 /* API_RECEIVE_RESPONSE */, map_err(tt_http_get_err(hp->req))); return; }
+        __atomic_store_n(&hp->received, true, __ATOMIC_RELEASE);
         DWORD n = (DWORD)tt_http_raw_size(hp->req);
         notify(hp, 0x80 /* RESPONSE_RECEIVED */, &n, sizeof n);
         if (!__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) notify(hp, 0x20000 /* HEADERS_AVAILABLE */, nullptr, 0);
@@ -1283,9 +1287,11 @@ static WINAPI BOOL tt_WinHttpReceiveResponse(void *r, void *reserved)
     }
     return TRUE;
 }
+/* Windows: response calls fail until WinHttpReceiveResponse got the headers, even if they already arrived */
+static bool response_received(whandle *h) { return h->req && __atomic_load_n(&h->received, __ATOMIC_ACQUIRE); }
 static bool have_response(whandle *h)
 {
-    if (!h->req || !tt_http_is_started(h->req) || !tt_http_headers_done(h->req)) { tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_STATE); return false; }
+    if (!response_received(h)) { tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_STATE); return false; }
     return true;
 }
 static thread_local int winhttp_cb_depth = 0;
@@ -1496,7 +1502,7 @@ static WINAPI BOOL tt_WinHttpQueryAuthSchemes(void *r, DWORD *supported, DWORD *
     href h = get(r, K_REQUEST);
     if (!h) return FALSE;
     if (!supported || !first || !target) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!h->req || !tt_http_is_started(h->req) || !tt_http_headers_done(h->req)) {
+    if (!response_received(h.get())) {
         tt_set_last_error(4317 /* ERROR_INVALID_OPERATION */);
         return FALSE;
     }
@@ -2331,7 +2337,7 @@ static WINAPI void *tt_WinHttpWebSocketCompleteUpgrade(void *r, DWORD_PTR ctx)
     if (!h) return nullptr;
     /* an upgrade request never sent: ERROR_INVALID_OPERATION, as Windows (oracle p14.net.winhttp.ws_upgrade_unsent) */
     if (h->ws_upgrade && (!h->req || !tt_http_is_started(h->req))) { tt_set_last_error(4317 /* ERROR_INVALID_OPERATION */); return nullptr; }
-    if (!h->ws_upgrade || !h->req || !tt_http_is_started(h->req) || !tt_http_headers_done(h->req) || tt_http_status(h->req) != 101) { tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_STATE); return nullptr; }
+    if (!h->ws_upgrade || !response_received(h.get()) || tt_http_status(h->req) != 101) { tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_STATE); return nullptr; }
     tt_ws_conn *c = tt_ws_take(h->req);
     if (!c) { tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_STATE); return nullptr; }
     wsock *ws = new (std::nothrow) wsock;
@@ -3304,7 +3310,7 @@ static WINAPI void *tt_WinHttpProtocolCompleteUpgrade(void *req, DWORD_PTR ctx)
 {
     href h = get(req, K_REQUEST);
     if (!h) return nullptr;
-    if (!h->req || !tt_http_is_started(h->req) || !tt_http_headers_done(h->req) || tt_http_status(h->req) != 101) {
+    if (!response_received(h.get()) || tt_http_status(h->req) != 101) {
         tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_STATE); return nullptr;
     }
     tt_ws_conn *c = tt_ws_take(h->req);

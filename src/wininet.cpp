@@ -289,6 +289,7 @@ struct inet {
     std::string host, user, pass; WORD port = 0; DWORD service = 3; /* connect */
     std::string verb, url; bool secure = false;                     /* request */
     std::atomic<bool> send_ex_failed{false};
+    std::atomic<bool> received{false};   /* request: HttpSendRequest / HttpEndRequest got the headers; cleared by the next send */
     std::vector<std::pair<std::string, std::string>> headers;
     tt_http_req *req = nullptr;
     tt_http_worker *worker = nullptr;
@@ -510,6 +511,7 @@ bool start(inet *h, const std::string &extra_headers, const void *body, DWORD bo
         pthread_mutex_unlock(&h->mu);
     }
     tt_http_stop(r);
+    h->received.store(false, std::memory_order_release);
     inet *s = session_of(h);
     r->method = h->verb; r->url = h->url;
     {
@@ -608,6 +610,7 @@ DWORD finish_send(inet *h)
     bool sent = tt_http_wait_sent(h->req, h->req->upload_total);
     if (sent) { DWORD n = (DWORD)tt_http_up_sent(h->req); notify(h, 31 /* REQUEST_SENT */, &n, sizeof n); notify(h, 40 /* RECEIVING_RESPONSE */, nullptr, 0); }
     if (!tt_http_wait_headers(h->req)) return map_err(tt_http_get_err(h->req));
+    h->received.store(true, std::memory_order_release);
     sec_cache_record(h->req);
     DWORD n = (DWORD)tt_http_raw_size(h->req);
     notify(h, 41 /* RESPONSE_RECEIVED */, &n, sizeof n);
@@ -1358,6 +1361,7 @@ static BOOL end_request(void *r)
         if (!tt_http_wait_sent(hp->req, hp->req->upload_total)) return map_err(tt_http_get_err(hp->req));
         notify(hp, 40 /* RECEIVING_RESPONSE */, nullptr, 0);
         if (!tt_http_wait_headers(hp->req)) return map_err(tt_http_get_err(hp->req));
+        hp->received.store(true, std::memory_order_release);
         sec_cache_record(hp->req);
         DWORD n = (DWORD)tt_http_raw_size(hp->req);
         notify(hp, 41 /* RESPONSE_RECEIVED */, &n, sizeof n);
@@ -1617,8 +1621,8 @@ template <class C> static BOOL query_info(void *r, DWORD level, void *buf, DWORD
     href h = get(r, K_REQUEST);
     if (!h) return FALSE;
     bool reqh = level & 0x80000000u;
-    if (!reqh && (level & 0xFFFF) == 19 /* HTTP_QUERY_STATUS_CODE */ &&
-        (!h->req || !tt_http_is_started(h->req) || !tt_http_headers_done(h->req))) {
+    bool received = h->req && h->received.load(std::memory_order_acquire);   /* not just arrived on the wire */
+    if (!reqh && (level & 0xFFFF) == 19 /* HTTP_QUERY_STATUS_CODE */ && !received) {
         if ((len && !tt_mem_writable(len, sizeof *len)) || (index && !tt_mem_writable(index, sizeof *index))) {
             tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
         }
@@ -1637,7 +1641,7 @@ template <class C> static BOOL query_info(void *r, DWORD level, void *buf, DWORD
         }
         return ok;
     }
-    if (!reqh && (!h->req || !tt_http_is_started(h->req) || !tt_http_headers_done(h->req))) { tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_STATE); return FALSE; }
+    if (!reqh && !received) { tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_STATE); return FALSE; }
     std::string custom;
     if ((level & 0xFFFF) == 0xFFFF && buf) custom = sizeof(C) == 1 ? araw((const char *)buf) : u8((const WCHAR *)buf);
     tt_http_req tmp;
@@ -8135,7 +8139,7 @@ static WINAPI void *tt_HttpWebSocketCompleteUpgrade(void *req, DWORD_PTR ctx)
     href h = get(req);
     if (!h) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
     if (!h->req) { tt_set_last_error(12018u /* ERROR_INTERNET_INCORRECT_HANDLE_TYPE */); return nullptr; }
-    if (!tt_http_is_started(h->req) || !tt_http_headers_done(h->req) || tt_http_status(h->req) != 101) {
+    if (!h->received.load(std::memory_order_acquire) || tt_http_status(h->req) != 101) {
         tt_set_last_error(12019u /* ERROR_INTERNET_INCORRECT_HANDLE_STATE */); return nullptr;
     }
     tt_ws_conn *c = tt_ws_take(h->req);

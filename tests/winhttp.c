@@ -180,7 +180,82 @@ static void sync_tests(void)
     CHECK(!ok && GetLastError() == ERROR_WINHTTP_CANNOT_CONNECT, "refused");
     WinHttpCloseHandle(r);
     WinHttpCloseHandle(c);
+
+    /* Windows: response calls fail with INCORRECT_HANDLE_STATE until WinHttpReceiveResponse, even once the
+     * loopback server's headers have arrived (Titania raced on the wire state) */
+    c = WinHttpConnect(s, L"127.0.0.1", port, 0);
+    r = get(c, L"GET", L"/hello");
+    for (int pass = 0; pass < 2; pass++) {   /* the second send on the same handle clears the received state */
+        CHECK(WinHttpSendRequest(r, NULL, 0, NULL, 0, 0, 0), "pre-receive send %d", pass);
+        Sleep(200);
+        DWORD code = 0, clen = sizeof code, n = 7;
+        SetLastError(0);
+        CHECK(!WinHttpQueryHeaders(r, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &code, &clen, WINHTTP_NO_HEADER_INDEX) &&
+              GetLastError() == ERROR_WINHTTP_INCORRECT_HANDLE_STATE, "pre-receive QueryHeaders %d", pass);
+        SetLastError(0);
+        CHECK(!WinHttpQueryDataAvailable(r, &n) && GetLastError() == ERROR_WINHTTP_INCORRECT_HANDLE_STATE, "pre-receive QueryDataAvailable %d", pass);
+        SetLastError(0);
+        CHECK(!WinHttpReadData(r, buf, sizeof buf, &n) && GetLastError() == ERROR_WINHTTP_INCORRECT_HANDLE_STATE, "pre-receive ReadData %d", pass);
+        clen = sizeof wbuf;   /* request headers need no response */
+        CHECK(WinHttpQueryHeaders(r, WINHTTP_QUERY_RAW_HEADERS_CRLF | WINHTTP_QUERY_FLAG_REQUEST_HEADERS, WINHTTP_HEADER_NAME_BY_INDEX, wbuf, &clen, WINHTTP_NO_HEADER_INDEX) ||
+              GetLastError() == ERROR_INSUFFICIENT_BUFFER, "pre-receive request headers %d", pass);
+        CHECK(WinHttpReceiveResponse(r, NULL) && status_of(r) == 200, "receive after pre-receive calls %d", pass);
+        CHECK(read_body(r, buf, sizeof buf) == 11 && !strcmp(buf, "hello world"), "body after pre-receive calls %d '%s'", pass, buf);
+    }
+    WinHttpCloseHandle(r);
+    WinHttpCloseHandle(c);
     WinHttpCloseHandle(s);
+}
+
+/* async: response calls before WinHttpReceiveResponse fail; inside HEADERS_AVAILABLE they work */
+struct pre_ctx { HANDLE done; DWORD err[3], status, avail, fail; };
+static void CALLBACK pre_cb(HINTERNET h, DWORD_PTR ctx, DWORD status, LPVOID info, DWORD len)
+{
+    struct pre_ctx *p = (struct pre_ctx *)ctx;
+    DWORD code = 0, clen = sizeof code, n = 0;
+    char b[64];
+    if (!p) return;
+    switch (status) {
+    case WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE:
+        Sleep(200);   /* the response headers are on the wire by now */
+        p->err[0] = WinHttpQueryHeaders(h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &code, &clen, WINHTTP_NO_HEADER_INDEX) ? 0 : GetLastError();
+        p->err[1] = WinHttpQueryDataAvailable(h, &n) ? 0 : GetLastError();
+        p->err[2] = WinHttpReadData(h, b, sizeof b, &n) ? 0 : GetLastError();
+        if (!WinHttpReceiveResponse(h, NULL)) { p->fail = GetLastError(); SetEvent(p->done); }
+        break;
+    case WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE:
+        p->status = status_of(h);
+        if (!WinHttpQueryDataAvailable(h, NULL)) { p->fail = GetLastError(); SetEvent(p->done); }
+        break;
+    case WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE:
+        p->avail = *(DWORD *)info;
+        SetEvent(p->done);
+        break;
+    case WINHTTP_CALLBACK_STATUS_REQUEST_ERROR:
+        p->fail = ((WINHTTP_ASYNC_RESULT *)info)->dwError;
+        SetEvent(p->done);
+        break;
+    }
+}
+static void pre_receive_async_test(void)
+{
+    struct pre_ctx p;
+    memset(&p, 0, sizeof p);
+    p.done = CreateEventA(NULL, FALSE, FALSE, NULL);
+    HINTERNET s = WinHttpOpen(L"TitaniaTest/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, WINHTTP_FLAG_ASYNC);
+    HINTERNET c = WinHttpConnect(s, L"127.0.0.1", port, 0);
+    HINTERNET r = get(c, L"GET", L"/hello");
+    WinHttpSetStatusCallback(r, pre_cb, WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS, 0);
+    CHECK(WinHttpSendRequest(r, NULL, 0, NULL, 0, 0, (DWORD_PTR)&p), "pre-receive async send");
+    CHECK(WaitForSingleObject(p.done, 15000) == WAIT_OBJECT_0, "pre-receive async timed out");
+    for (int i = 0; i < 3; i++)
+        CHECK(p.err[i] == ERROR_WINHTTP_INCORRECT_HANDLE_STATE, "pre-receive async call %d: %lu", i, p.err[i]);
+    CHECK(!p.fail && p.status == 200 && p.avail > 0, "async HEADERS_AVAILABLE: fail %lu status %lu avail %lu", p.fail, p.status, p.avail);
+    WinHttpSetStatusCallback(r, NULL, 0, 0);
+    WinHttpCloseHandle(r);
+    WinHttpCloseHandle(c);
+    WinHttpCloseHandle(s);
+    CloseHandle(p.done);
 }
 
 /* async: a state machine driven by callbacks, the way Chromium-less HTTP clients use WinHTTP */
@@ -1777,6 +1852,7 @@ int main(int argc, char **argv)
     port = (INTERNET_PORT)atoi(argv[1]);
     sync_tests();
     async_tests();
+    pre_receive_async_test();
     close_latency_test();
     url_tests();
     proxy_tests();

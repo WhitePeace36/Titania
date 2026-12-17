@@ -96,6 +96,95 @@ static const unload_event *find_unload(const WCHAR *name, void *base)
     return hit;
 }
 
+/* PEB->Ldr: is h on the load (0), memory (1) or initialization (2) order list? Each entry starts with the three
+ * link pairs, then DllBase. */
+static int on_ldr_list(HMODULE h, int which)
+{
+    BYTE *teb = (BYTE *)NtCurrentTeb();
+    BYTE *peb = *(BYTE **)(teb + (sizeof(void *) == 8 ? 0x60 : 0x30));
+    LIST_ENTRY *head = (LIST_ENTRY *)(*(BYTE **)(peb + (sizeof(void *) == 8 ? 0x18 : 0x0C)) + (sizeof(void *) == 8 ? 0x10 : 0x0C)) + which;
+    int n = 0;
+    for (LIST_ENTRY *e = head->Flink; e != head && n < 4096; e = e->Flink, n++)
+        if (*(void **)(e - which + 3) == (void *)h) return 1;
+    return 0;
+}
+static void cyc_log(const char *ev)
+{
+    char v[512] = "";
+    DWORD n = GetEnvironmentVariableA("TT_CYC_LOG", v, sizeof v);
+    if (n >= sizeof v - 32) return;
+    strcat(v, ev);
+    SetEnvironmentVariableA("TT_CYC_LOG", v);
+}
+static const char *cyc_get(void)
+{
+    static char v[512];
+    v[0] = 0;
+    GetEnvironmentVariableA("TT_CYC_LOG", v, sizeof v);
+    return v;
+}
+typedef struct { USHORT Length, MaximumLength; WCHAR *Buffer; } ustr_;
+typedef struct { ULONG Flags; const ustr_ *FullDllName, *BaseDllName; void *DllBase; ULONG SizeOfImage; } ldr_notif_;
+static void CALLBACK cyc_notify(ULONG reason, const void *data, void *ctx)
+{
+    const ldr_notif_ *d = (const ldr_notif_ *)data;
+    (void)ctx;
+    if (reason != 2 /* LDR_DLL_NOTIFICATION_REASON_UNLOADED */ || !d->BaseDllName || d->BaseDllName->Length < 12 * 2 ||
+        _wcsnicmp(d->BaseDllName->Buffer, L"unload_cyc_", 11))
+        return;
+    char ev[32];
+    sprintf(ev, "%c.ntf%s ", (char)d->BaseDllName->Buffer[11], *(WORD *)d->DllBase == 0x5A4D ? "" : "-unmapped");
+    cyc_log(ev);
+}
+/* both DETACHes before either UNLOADED notification (Windows unloads a cycle as one DDAG node), the image still mapped */
+static int cyc_unloaded_as_unit(const char *log)
+{
+    const char *da = strstr(log, "a.dm0 "), *db = strstr(log, "b.dm0 "), *na = strstr(log, "a.ntf "), *nb = strstr(log, "b.ntf ");
+    return da && db && na && nb && da < na && da < nb && db < na && db < nb && strlen(log) == 24;
+}
+/* bug: a.dll and b.dll importing each other each held the other loaded, so FreeLibrary leaked both;
+ * bug: a DONT_RESOLVE_DLL_REFERENCES module was put on the initialization order list without a DllMain run */
+static void cycle_tests(void)
+{
+    typedef LONG (WINAPI *reg_t)(ULONG, void (CALLBACK *)(ULONG, const void *, void *), void *, void **);
+    typedef LONG (WINAPI *unreg_t)(void *);
+    typedef int (*fn_t)(void);
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    reg_t reg = (reg_t)GetProcAddress(nt, "LdrRegisterDllNotification");
+    unreg_t unreg = (unreg_t)GetProcAddress(nt, "LdrUnregisterDllNotification");
+    SetEnvironmentVariableA("TT_CYC_LOG", NULL);
+    HMODULE a = LoadLibraryExA("unload_cyc_a.dll", NULL, DONT_RESOLVE_DLL_REFERENCES);
+    CHECK(a && !GetModuleHandleA("unload_cyc_b.dll") && !*cyc_get());
+    CHECK(on_ldr_list(a, 0) && on_ldr_list(a, 1) && !on_ldr_list(a, 2));
+    CHECK(FreeLibrary(a) && !GetModuleHandleA("unload_cyc_a.dll") && !*cyc_get());
+
+    void *cookie = NULL;
+    CHECK(reg && unreg && reg(0, cyc_notify, NULL, &cookie) == 0);
+    a = LoadLibraryA("unload_cyc_a.dll");
+    HMODULE b = GetModuleHandleA("unload_cyc_b.dll");
+    CHECK(a && b && on_ldr_list(a, 2) && on_ldr_list(b, 2) && !strcmp(cyc_get(), "b.dm1 a.dm1 "));
+    fn_t call = a ? (fn_t)GetProcAddress(a, "cyc_call") : NULL;
+    CHECK(call && call() == 11);
+    SetEnvironmentVariableA("TT_CYC_LOG", NULL);
+    CHECK(FreeLibrary(a) && !GetModuleHandleA("unload_cyc_a.dll") && !GetModuleHandleA("unload_cyc_b.dll"));
+    CHECK(cyc_unloaded_as_unit(cyc_get()));
+    if (!cyc_unloaded_as_unit(cyc_get())) printf("cycle unload: %s\n", cyc_get());
+
+    /* a reference from outside on b keeps both; its release frees the cycle */
+    a = LoadLibraryA("unload_cyc_a.dll");
+    b = LoadLibraryA("unload_cyc_b.dll");
+    SetEnvironmentVariableA("TT_CYC_LOG", NULL);
+    call = a ? (fn_t)GetProcAddress(a, "cyc_call") : NULL;   /* the image may be mapped elsewhere now */
+    CHECK(a && b && FreeLibrary(a) && GetModuleHandleA("unload_cyc_a.dll") == a && GetModuleHandleA("unload_cyc_b.dll") == b && !*cyc_get());
+    CHECK(call && call() == 11);
+    CHECK(FreeLibrary(b) && !GetModuleHandleA("unload_cyc_a.dll") && !GetModuleHandleA("unload_cyc_b.dll"));
+    CHECK(cyc_unloaded_as_unit(cyc_get()));
+    if (!cyc_unloaded_as_unit(cyc_get())) printf("cycle unload via b: %s\n", cyc_get());
+    SetLastError(0);
+    CHECK(!FreeLibrary(b) && GetLastError() == ERROR_MOD_NOT_FOUND);
+    CHECK(unreg && unreg(cookie) == 0);
+}
+
 int main(void)
 {
     typedef int (*fn_t)(void);
@@ -286,6 +375,8 @@ int main(void)
         }
     }
 #endif
+
+    cycle_tests();
 
     /* failures */
     SetLastError(0);

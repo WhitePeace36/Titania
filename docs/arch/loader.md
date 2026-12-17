@@ -69,6 +69,13 @@ resolves imports, applies section protections, and handles:
   `include/titania.h`), as Windows' lookups take LdrpModuleDatatableLock rather than the loader
   lock; FreeLibrary frees a module struct only after the read sections that might see it end.
   `TITANIA_LOADER_POISON=1` poisons freed structs instead (tests/unload.c).
+- **Unloading.** A module holds one reference per import descriptor and per forwarder target; it unloads
+  at count 0. DLLs that import each other (a cycle) would keep each other loaded, so FreeLibrary (and
+  every reference an unload gives back) runs trial deletion over the native modules the released one
+  reaches: a set held only from inside unloads as one unit, as Windows' single DDAG node for a cycle:
+  every member's DLL_PROCESS_DETACH (reverse initialisation order) before the first
+  `LDR_DLL_NOTIFICATION_REASON_UNLOADED` and unmap. `DONT_RESOLVE_DLL_REFERENCES` modules are never
+  initialised and stay off InInitializationOrderModuleList.
 - **Builtin lookups** (GetProcAddress, import binding) go through a lock-free memo of the final
   answer per `dll!name`; ordinals only resolve in their own DLL's tables.
 - **Test hooks** (the `Titania*` exports of kernel32, user32, dwmapi, ole32, imm32, dcomp; msvcrt on i386) exist only with

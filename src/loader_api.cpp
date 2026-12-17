@@ -323,13 +323,11 @@ static WINAPI void tt_RtlGetUnloadEventTraceEx(ULONG **size, ULONG **count, void
     if (trace) *trace = &unload_events_ptr;
 }
 
-/* the last reference is gone: DLL_PROCESS_DETACH (TLS callbacks, DllMain), then the module leaves the
- * lists, releases the DLLs it imports, gives back its TLS slot and is unmapped (loader lock held) */
-static void unload_module(tt_module *m)
+extern bool tt_memory_view_info(const void *base, DWORD *type_out, size_t *size_out);   /* kernel32_vm.cpp */
+/* DLL_PROCESS_DETACH (TLS callbacks, DllMain) of an attached module whose image is still there */
+static void detach_module(tt_module *m)
 {
-    __atomic_store_n(&m->unloading, true, __ATOMIC_RELEASE);
     TT_TRACE("unloading %s\n", m->name);
-    extern bool tt_memory_view_info(const void *base, DWORD *type_out, size_t *size_out);
     DWORD vtype = 0;
     size_t vsize = 0;
     bool has_view = tt_memory_view_info(m->base, &vtype, &vsize);
@@ -340,11 +338,61 @@ static void unload_module(tt_module *m)
         if (tt_module_entry(m)) call_dllmain(m, DLL_PROCESS_DETACH, NULL);
         loader_mirror_leave();
     }
+}
+/* the DLLs m holds a reference on through its import directory (one per descriptor, as resolve_imports took
+ * them), read with probes from a view of vsize bytes: the program may have changed or unmapped its image */
+static void import_refs(tt_module *m, size_t vsize, const pe_unload_info &pe, std::vector<tt_module *> &out)
+{
+    if (!pe.ok || !m->imports_bound || !pe.imp_va || !pe.imp_size || pe.imp_va >= vsize) return;
+    size_t imp_limit = vsize;
+    if ((uint64_t)pe.imp_va + pe.imp_size < imp_limit) imp_limit = (size_t)pe.imp_va + pe.imp_size;
+    for (size_t off = pe.imp_va; off + sizeof(IMAGE_IMPORT_DESCRIPTOR) <= imp_limit; off += sizeof(IMAGE_IMPORT_DESCRIPTOR)) {
+        uint32_t name_rva = 0, first_thunk = 0;
+        if (!tt_peek_u32(m->base + off + offsetof(IMAGE_IMPORT_DESCRIPTOR, Name), &name_rva) ||
+            !tt_peek_u32(m->base + off + offsetof(IMAGE_IMPORT_DESCRIPTOR, FirstThunk), &first_thunk))
+            break;
+        if (!name_rva || !first_thunk || name_rva >= vsize) break;
+        char dllbuf[260];
+        size_t maxlen = vsize - name_rva;
+        if (maxlen > sizeof dllbuf) maxlen = sizeof dllbuf;
+        size_t len = 0;
+        bool nul = false;
+        while (len < maxlen) {
+            uint8_t ch = 0;
+            if (!tt_peek_u8(m->base + name_rva + len, &ch)) break;
+            dllbuf[len++] = (char)ch;
+            if (!ch) { nul = true; break; }
+        }
+        if (!nul) break;
+        tt_module *dep = find_live_module_by_name_locked(import_dll_name(m, dllbuf));
+        if (dep && dep != m) out.push_back(dep);
+    }
+}
+/* every reference unloading m gives back: its imports and its forwarders' targets */
+static void module_refs(tt_module *m, std::vector<tt_module *> &out)
+{
+    DWORD vtype = 0;
+    size_t vsize = 0;
+    if (tt_memory_view_info(m->base, &vtype, &vsize)) import_refs(m, vsize, read_pe_unload_info(m->base, vsize), out);
+    out.insert(out.end(), m->fwd_deps, m->fwd_deps + m->nfwd_deps);
+}
+static void release_and_collect(tt_module *m);
+
+/* after the detach: the module leaves the lists, gives back its TLS slot and is unmapped, then releases what it held
+ * outside its unit (the members are going too, possibly freed already) */
+static void finish_unload(tt_module *m, const std::vector<tt_module *> &unit)
+{
     notify_dll(m, 2 /* LDR_DLL_NOTIFICATION_REASON_UNLOADED */);
     module_unlink(m);
-    has_view = tt_memory_view_info(m->base, &vtype, &vsize);
+    DWORD vtype = 0;
+    size_t vsize = 0;
+    bool has_view = tt_memory_view_info(m->base, &vtype, &vsize);
     pe_unload_info pe = has_view ? read_pe_unload_info(m->base, vsize) : pe_unload_info{};
     record_unload(m, pe);
+    std::vector<tt_module *> deps;   /* the unit's members are unloading: no name lookup finds them */
+    if (has_view) import_refs(m, vsize, pe, deps);
+    for (int i = 0; i < m->nfwd_deps; i++)
+        if (std::find(unit.begin(), unit.end(), m->fwd_deps[i]) == unit.end()) deps.push_back(m->fwd_deps[i]);
     modlist_synchronize();   /* no lookup can still see m */
     /* Synchronize TLS slot teardown under tls_lock BEFORE freeing m or unmapping its .tls section,
      * so concurrent tt_tls_alloc_for_thread cannot read freed m or unmapped image memory. */
@@ -367,32 +415,7 @@ static void unload_module(tt_module *m)
     if (poison < 0) poison = getenv("TITANIA_LOADER_POISON") ? 1 : 0;
     if (poison) memset((void *)m, 0xA5, sizeof *m);
     else free(m);
-    if (pe.ok && c.imports_bound && pe.imp_va && pe.imp_size && pe.imp_va < vsize) {   /* only what resolve_imports took a reference on */
-        size_t imp_limit = vsize;
-        if ((uint64_t)pe.imp_va + pe.imp_size < imp_limit) imp_limit = (size_t)pe.imp_va + pe.imp_size;
-        for (size_t off = pe.imp_va; off + sizeof(IMAGE_IMPORT_DESCRIPTOR) <= imp_limit; off += sizeof(IMAGE_IMPORT_DESCRIPTOR)) {
-            uint32_t name_rva = 0, first_thunk = 0;
-            if (!tt_peek_u32(c.base + off + offsetof(IMAGE_IMPORT_DESCRIPTOR, Name), &name_rva) ||
-                !tt_peek_u32(c.base + off + offsetof(IMAGE_IMPORT_DESCRIPTOR, FirstThunk), &first_thunk))
-                break;
-            if (!name_rva || !first_thunk || name_rva >= vsize) break;
-            char dllbuf[260];
-            size_t maxlen = vsize - name_rva;
-            if (maxlen > sizeof dllbuf) maxlen = sizeof dllbuf;
-            size_t len = 0;
-            bool nul = false;
-            while (len < maxlen) {
-                uint8_t ch = 0;
-                if (!tt_peek_u8(c.base + name_rva + len, &ch)) break;
-                dllbuf[len++] = (char)ch;
-                if (!ch) { nul = true; break; }
-            }
-            if (!nul) break;
-            tt_module *dep = find_live_module_by_name_locked(import_dll_name(&c, dllbuf));
-            if (dep && dep != m) release_module(dep);
-        }
-    }
-    for (int i = 0; i < c.nfwd_deps; i++) release_module(c.fwd_deps[i]);
+    for (tt_module *dep : deps) release_and_collect(dep);
     free(c.fwd_deps);
     /* Match Windows LdrUnloadDll -> NtUnmapViewOfSection(NtCurrentProcess(), DllBase): unmap whatever
      * MEM_IMAGE or remapped MEM_MAPPED view starts at c.base (using its actual size, dropping the image
@@ -404,6 +427,70 @@ static void unload_module(tt_module *m)
     free(c.ldr);
     free(c.unix_path);
     free(c.win_path);
+}
+/* the last references are gone: one module, or a cycle of DLLs that import each other (Windows condenses it into one
+ * DDAG node). As for a node: every member's DLL_PROCESS_DETACH, dependents first, before any of them is unmapped;
+ * each then sends LDR_DLL_NOTIFICATION_REASON_UNLOADED (after its DETACH, before the unmap). Loader lock held. */
+static void unload_unit(std::vector<tt_module *> &unit)
+{
+    for (tt_module *m : unit) __atomic_store_n(&m->unloading, true, __ATOMIC_RELEASE);
+    if (unit.size() > 1) reverse_init_order(unit);
+    for (tt_module *m : unit) detach_module(m);
+    for (tt_module *m : unit) finish_unload(m, unit);
+}
+static void unload_module(tt_module *m)
+{
+    std::vector<tt_module *> unit{ m };
+    unload_unit(unit);
+}
+/* m may be referenced only by DLLs it imports itself, directly or not: a.dll and b.dll importing each other keep
+ * each other's count above 0 forever (bug: FreeLibrary leaked both). Trial deletion over the native modules m
+ * reaches: a count above the references from inside that set keeps its module, and all that module reaches, loaded;
+ * the rest is a garbage cycle and unloads as one unit. */
+static bool collectable(const tt_module *m)   /* not while a load still initialises it (Windows: a node ready to run) */
+{
+    return !m->builtin && !m->pinned && m != tt_main_module && !module_dying(m) && !m->attaching && (m->initialized || m->init_failed);
+}
+static void collect_cycle(tt_module *m)
+{
+    if (!collectable(m)) return;
+    std::vector<tt_module *> set{ m };
+    std::vector<std::vector<int>> edges;   /* edges[i]: indexes in set of the references set[i] holds */
+    std::vector<int> inner{ 0 };           /* references each member gets from inside the set */
+    for (size_t i = 0; i < set.size(); i++) {
+        std::vector<tt_module *> deps;
+        module_refs(set[i], deps);
+        edges.emplace_back();
+        for (tt_module *d : deps) {
+            if (!collectable(d)) continue;
+            size_t j = std::find(set.begin(), set.end(), d) - set.begin();
+            if (j == set.size()) { set.push_back(d); inner.push_back(0); }
+            inner[j]++;
+            edges[i].push_back((int)j);
+        }
+    }
+    if (!inner[0]) return;   /* nothing m reaches holds m: no cycle through it */
+    std::vector<char> live(set.size(), 0);
+    std::vector<int> work;
+    for (size_t i = 0; i < set.size(); i++)   /* != rather than >: a count below the inner references is not ours to judge */
+        if (set[i]->refcount != inner[i]) { live[i] = 1; work.push_back((int)i); }
+    while (!work.empty()) {
+        int i = work.back();
+        work.pop_back();
+        for (int j : edges[i]) if (!live[j]) { live[j] = 1; work.push_back(j); }
+    }
+    if (live[0]) return;
+    std::vector<tt_module *> unit;
+    for (size_t i = 0; i < set.size(); i++) if (!live[i]) unit.push_back(set[i]);
+    TT_TRACE("%s: %zu modules hold only each other, unloading them\n", m->name, unit.size());
+    unload_unit(unit);
+}
+/* a reference given back by FreeLibrary or an unload: the module goes at 0, or with the cycle that alone still holds it */
+static void release_and_collect(tt_module *m)
+{
+    bool stays = collectable(m) && m->refcount > 1;   /* decided before: at 0 the release frees m */
+    release_module(m);
+    if (stays) collect_cycle(m);
 }
 void tt_loader::release_module(tt_module *m)
 {
@@ -428,7 +515,7 @@ BOOL tt_free_library(HMODULE h)
     pthread_mutex_lock(&tt_loader_lock);
     tt_module *m = tt::find_module_by_addr_locked(h);
     if (!m || m->base != (uint8_t *)h) { pthread_mutex_unlock(&tt_loader_lock); tt_set_last_error(ERROR_MOD_NOT_FOUND); return FALSE; }
-    release_module(m);
+    release_and_collect(m);
     pthread_mutex_unlock(&tt_loader_lock);
     return TRUE;
 }

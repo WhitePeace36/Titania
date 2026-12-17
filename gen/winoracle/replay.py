@@ -8,7 +8,7 @@
   replay.py selftest
 
 fetch unpacks the win-probe-results tip into ~/.cache/titania-winoracle/<sha>/ (and points "latest" at it).
-run starts bin/<suite>/<arch>/<suite>_<arch>.exe (or --exe, e.g. a MinGW build) under build/titania (x64) or
+run starts bin/<suite>/<arch>/<suite>_<arch>.exe, <suite>_oracle.exe or the directory's only .exe (or --exe, e.g. a MinGW build) under build/titania (x64) or
 build32/titania (x86) in gen/wtest/run.py's bwrap sandbox; the TSV ends with "#titania exit=N timeout=0|1".
 Rows: v1 "key val err extra" or v2 "key status ret err detail" (after "#oracle v2 ..."); "#" lines, INFO rows and
 rows Windows skipped (SKIP:...) are not compared. A divergence is EXC_DIFF (status), RET, ERR or DETAIL, in that
@@ -210,8 +210,13 @@ def find(results, name):
 
 
 def exe_of(results, suite, arch):
-    p = os.path.join(results, 'bin', suite, arch, '%s_%s.exe' % (suite, arch))
-    return p if os.path.isfile(p) else None
+    """win-probe.yml names it <suite>_<arch>.exe or <suite>_oracle.exe; else the directory's only .exe"""
+    d = os.path.join(results, 'bin', suite, arch)
+    for name in ('%s_%s.exe' % (suite, arch), '%s_oracle.exe' % suite):
+        if os.path.isfile(os.path.join(d, name)):
+            return os.path.join(d, name)
+    exes = sorted(Path(d).glob('*.exe')) if os.path.isdir(d) else []
+    return str(exes[0]) if len(exes) == 1 and exes[0].is_file() else None
 
 
 def cmd_fetch(a):
@@ -262,7 +267,7 @@ def run_one(suite, arch, results, titania=None, exe=None, timeout=120, out=None,
     """-> the Titania TSV written, None when there is no binary to run"""
     exe = exe or exe_of(results, suite, arch)
     if not exe:
-        print('%s %s: no %s_%s.exe in %s/bin and no --exe' % (suite, arch, suite, arch, results))
+        print('%s %s: no oracle .exe in %s/bin/%s/%s and no --exe' % (suite, arch, results, suite, arch))
         return None
     titania = titania or os.path.join(ROOT, TITANIA[arch])
     if not os.access(titania, os.X_OK):
@@ -393,6 +398,15 @@ def cmd_selftest(_):
             raise AssertionError('a rule without a reason must be refused')
         except SystemExit:
             pass
+        # exe_of: <suite>_<arch>.exe, <suite>_oracle.exe, else the only .exe; none or several: None
+        for suite, name in (('trap', 'trap_x64.exe'), ('loader', 'loader_oracle.exe'), ('odd', 'probe.exe')):
+            os.makedirs(os.path.join(d, 'r', 'bin', suite, 'x64'))
+            want = put('r/bin/%s/x64/%s' % (suite, name), '')
+            if suite != 'odd':
+                put('r/bin/%s/x64/helper.exe' % suite, '')     # a DLL host beside it does not confuse the pick
+            assert exe_of(os.path.join(d, 'r'), suite, 'x64') == want, (suite, exe_of(os.path.join(d, 'r'), suite, 'x64'))
+        put('r/bin/odd/x64/other.exe', '')
+        assert exe_of(os.path.join(d, 'r'), 'odd', 'x64') is None and exe_of(os.path.join(d, 'r'), 'none', 'x86') is None
         # run: the oracle gets no extra argv, display and sound stay private
         if shutil.which('bwrap'):
             os.mkdir(os.path.join(d, 'bin'))

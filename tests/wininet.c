@@ -100,6 +100,13 @@ static void sync_tests(HINTERNET s)
     CHECK(HttpSendRequestExA(r, &ib, NULL, 0, 0), "HttpSendRequestEx");
     DWORD w;
     CHECK(InternetWriteFile(r, "01234", 5, &w) && w == 5 && InternetWriteFile(r, "56789", 5, &w), "InternetWriteFile");
+    /* the whole body is sent and the server has answered, but the response is the handle's only after HttpEndRequest
+     * (bug: HttpQueryInfo raced on the headers arriving) */
+    Sleep(200);
+    len = sizeof buf;
+    SetLastError(0);
+    CHECK(!HttpQueryInfoA(r, HTTP_QUERY_CUSTOM, strcpy(buf, "X-Method"), &len, NULL) && GetLastError() == ERROR_INTERNET_INCORRECT_HANDLE_STATE,
+          "HttpQueryInfo before HttpEndRequest");
     CHECK(HttpEndRequestA(r, NULL, 0, 0), "HttpEndRequest");
     len = sizeof buf;
     CHECK(HttpQueryInfoA(r, HTTP_QUERY_CUSTOM, strcpy(buf, "X-Method"), &len, NULL) && !strcmp(buf, "PUT"), "PUT method '%s'", buf);

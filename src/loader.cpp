@@ -214,6 +214,23 @@ void tt_loader::module_unlink(tt_module *m)
     }
 }
 
+/* v (modules unloaded together) in reverse InInitializationOrderModuleList order, dependents first; those not on
+ * the list after them. The list is the program's to change: read with probes, bounded. */
+void tt_loader::reverse_init_order(std::vector<tt_module *> &v)
+{
+    std::vector<tt_module *> out;
+    LIST_ENTRY *head = ldr_data ? &ldr_data->InInitializationOrderModuleList : NULL;
+    void *cur = NULL;
+    bool ok = head && tt_peek_ptr(&head->Blink, &cur);
+    for (int steps = 0; ok && cur && cur != head && out.size() < v.size() && steps < 4096; steps++) {
+        for (tt_module *m : v)
+            if (m->ldr && cur == &m->ldr->InInitializationOrderLinks && std::find(out.begin(), out.end(), m) == out.end()) out.push_back(m);
+        ok = tt_peek_ptr(&((LIST_ENTRY *)cur)->Blink, &cur);
+    }
+    for (tt_module *m : v) if (std::find(out.begin(), out.end(), m) == out.end()) out.push_back(m);
+    v.swap(out);
+}
+
 /* Is addr in the image of a module of the program's (not a builtin's)? For the stop handler (process.cpp): a read
  * section without a no-suspend region, async-signal-safe, never blocks. */
 bool tt_pe_code_addr(uintptr_t addr)
@@ -4539,6 +4556,9 @@ tt_module *tt_load_library(const char *name, DWORD *err)
             /* DONT_RESOLVE_DLL_REFERENCES: no imports, TLS or DllMain, also not when it is loaded again later (Windows) */
             m->exe_as_library = !(nth->FileHeader.Characteristics & 0x2000 /* IMAGE_FILE_DLL */) || coreclr_il_image(m) || no_resolve;
             if (m->exe_as_library) m->entry = NULL;
+            /* nothing to initialise, ever: init_module_rec leaves it off InInitializationOrderModuleList and without
+             * LDRP_PROCESS_ATTACH_CALLED (Windows; bug: it joined the list with no DllMain run) */
+            if (no_resolve) m->initialized = true;
             module_link(m);
             bool skip_imports = m->exe_as_library || steam_redirect(m, path);   /* Proton's lsteamclient bridge for the Windows Steam client */
             DWORD ierr = ERROR_MOD_NOT_FOUND, pre = 0;
