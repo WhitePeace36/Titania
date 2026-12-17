@@ -396,18 +396,18 @@ static const struct { ATOM atom; const char16_t *name; } pinned_sys_classes[] = 
 };
 /* system classes the process unregistered (UnregisterClass finds them as global classes: Win11 26100) are not
  * registered again on first use; win_lock */
-static WCHAR sys_unregistered[8][32];
+static WCHAR sys_unregistered[24][32];
 static int n_sys_unregistered;
 static bool sys_class_unregistered(const WCHAR *name)
 {
     for (int i = 0; i < n_sys_unregistered; i++) if (!wcscmp_ci(sys_unregistered[i], name)) return true;
     return false;
 }
-/* the classes win32k implements itself (scroll bars, menus, the desktop, ...): no process can unregister them; user32's
- * own (Button, Edit, #32770, ...) are global classes it may */
+/* the classes win32k implements itself (menus, the desktop, ...): no process can unregister them; user32's
+ * own (Button, Edit, ScrollBar, #32770, ...) are global classes it may (Win11 26100) */
 static bool server_class(const WCHAR *name)
 {
-    for (const char16_t *s : { u"scrollbar", u"#32768", u"#32769", u"#32771", u"#32772", u"message" })
+    for (const char16_t *s : { u"#32768", u"#32769", u"#32771", u"#32772", u"message" })
         if (!wcscmp_ci(name, (const WCHAR *)s)) return true;
     return false;
 }
@@ -614,7 +614,7 @@ static BOOL unregister_class(const void *name, HINSTANCE inst, bool unicode)
         if (__atomic_load_n(&w->thread->finished, __ATOMIC_ACQUIRE)) orphan = true;
         else err = 1412 /* ERROR_CLASS_HAS_WINDOWS */;
     }
-    if (!err && c->system && n_sys_unregistered < 8) {
+    if (!err && c->system && n_sys_unregistered < 24) {
         memcpy(sys_unregistered[n_sys_unregistered], c->name, sizeof sys_unregistered[0] - sizeof(WCHAR));
         sys_unregistered[n_sys_unregistered++][31] = 0;
     }

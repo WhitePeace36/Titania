@@ -3394,3 +3394,8 @@ src/redist_dotnet.cpp     ^wave_1127_memfd_exec_shortread_siblings\b
 tests/wave_1129_ci_werror_iphlpapi_actctx.c ^wave_1129_ci_werror_iphlpapi_actctx\b
 src/iphlpapi.cpp          ^(iphlpapi|wave_1129_ci_werror_iphlpapi_actctx)\b
 src/actctx.cpp            ^(sxs|compat|wave_1129_ci_werror_iphlpapi_actctx)\b
+# wave_1123: ReactOS gdi32:CreateFontIndirect, user32:RegisterClassEx ScrollBar, imm32 stale ime_event race
+tests/wave_1123_reactos_font_regclass_imm.c ^wave_1123_reactos_font_regclass_imm\b
+src/gdi_text.cpp          ^(gdifont|gdi|wave_1123_reactos_font_regclass_imm)\b
+src/user32.cpp            ^(window|user32_585|wave_1020_sweep73_74|wave_1123_reactos_font_regclass_imm)\b
+src/imm.cpp               ^(ime|msgqueue|wave_1123_reactos_font_regclass_imm)\b

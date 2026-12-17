@@ -178,7 +178,7 @@ static void test_unregister_system_class(void)
     SetLastError(0);
     CHECK(!GetClassInfoExW(NULL, L"#32770", &info) && GetLastError() == ERROR_CLASS_DOES_NOT_EXIST, "no system #32770 left");
     SetLastError(0);
-    CHECK(!UnregisterClassW(L"ScrollBar", NULL) && GetLastError() == ERROR_CLASS_DOES_NOT_EXIST, "ScrollBar is win32k's");
+    CHECK(!UnregisterClassW(L"#32768", NULL) && GetLastError() == ERROR_CLASS_DOES_NOT_EXIST, "#32768 is win32k's");
 }
 
 /* ------------------------------------------------------------------ sip_cat */

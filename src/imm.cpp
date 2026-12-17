@@ -268,13 +268,17 @@ void composition_changed(HWND h, imc *c, bool had_result)
     else if (send_gone) send(h, WM_IME_COMPOSITION, 0, 0);   /* the composition went away */
     if (end) send(h, WM_IME_ENDCOMPOSITION, 0, 0);
 }
+/* bumped on focus/context/open-status changes and app composition edits so an input-ordered
+ * ime_event held back behind a skipped key/button message during filtered PeekMessage is dropped
+ * rather than replaying stale preedit/commit/deletions after focus bounced or composition reset */
+uint64_t ime_state_gen;
 /* one text-input "done": preedit (cursor range in UTF-16 units, -1 hidden), commit, deletions */
-struct ime_event { HWND target; std::u16string preedit, commit; int cbegin, cend; unsigned del_before, del_after; };
+struct ime_event { HWND target; uint64_t gen; std::u16string preedit, commit; int cbegin, cend; unsigned del_before, del_after; };
 void apply(void *p)
 {
     ime_event *e = (ime_event *)p;
     HWND h = e->target;
-    if (h && tt_window_get(h)) {
+    if (h && tt_window_get(h) && focus_window() == h && __atomic_load_n(&ime_state_gen, __ATOMIC_ACQUIRE) == e->gen) {
         /* deletions first, characters with them, and the rest of the event (commit, preedit) only
          * after the program retrieved them: a second call in the order of input runs after the posted
          * keys (bug: the Backspace's WM_CHAR came after the commit and deleted the new text; then, for a
@@ -313,10 +317,11 @@ void apply(void *p)
 /* text-input-v3 (event thread) or the test hook: what the input method did in one "done" */
 void tt_imm_on_text_input(const char16_t *preedit, int cbegin, int cend, const char16_t *commit, unsigned del_before, unsigned del_after)
 {
+    uint64_t gen = __atomic_load_n(&ime_state_gen, __ATOMIC_ACQUIRE);
     HWND target = focus_window();   /* GetFocus only reads user32's focus variable: safe on the event thread */
     tt_window *w = tt_window_get(target);
     if (!w || !w->thread) return;
-    ime_event *e = new ime_event{ target, preedit ? preedit : u"", commit ? commit : u"", cbegin, cend, del_before, del_after };
+    ime_event *e = new ime_event{ target, gen, preedit ? preedit : u"", commit ? commit : u"", cbegin, cend, del_before, del_after };
     /* in the order of input: text committed after a key that is still queued comes after that key */
     if (!tt_post_thread_call_input(w->thread, apply, e)) delete e;
 }
@@ -339,6 +344,7 @@ void tt_imm_window_destroyed(void) { if (tt_com_imm_entered() && !tt_imm_thread_
 /* user32's SetFocus: WM_IME_SETCONTEXT to both windows; text-input follows the new focus */
 void tt_imm_focus_changed(HWND old_focus, HWND new_focus)
 {
+    __atomic_add_fetch(&ime_state_gen, 1, __ATOMIC_RELEASE);
     if (old_focus && tt_window_get(old_focus) && window_ctx(old_focus)) send_notify(old_focus, WM_IME_SETCONTEXT, FALSE, (LPARAM)ISC_SHOWUIALL);
     imc_ref c = new_focus ? window_ctx(new_focus) : imc_ref();
     bool open = false;
@@ -517,6 +523,7 @@ static WINAPI BOOL tt_ImmSetOpenStatus(void *himc, BOOL open)
         c->open = open != 0;
         if (!c->open && c->composing) { c->comp.clear(); was_composing = true; }
     }
+    __atomic_add_fetch(&ime_state_gen, 1, __ATOMIC_RELEASE);
     HWND h = owner_of(c.get());
     if (h) {
         if (was_composing) composition_changed(h, c.get(), false);
@@ -713,6 +720,7 @@ static BOOL set_comp(void *himc, DWORD index, const void *comp, DWORD clen, bool
         tt::ScopedLock l(imm_lock);
         c->comp = s; c->cursor = (int)s.size(); c->target_begin = c->target_end = -1; c->delta = 0;
     }
+    __atomic_add_fetch(&ime_state_gen, 1, __ATOMIC_RELEASE);
     composition_changed(owner_of(c.get()), c.get(), false);
     return TRUE;
 }
@@ -744,6 +752,7 @@ static WINAPI BOOL tt_ImmNotifyIME(void *himc, DWORD action, DWORD index, DWORD 
     case CPS_CONVERT: case CPS_REVERT: return FALSE;   /* the input method converts, not the program */
     default: return FALSE;
     }
+    __atomic_add_fetch(&ime_state_gen, 1, __ATOMIC_RELEASE);
     composition_changed(h, c.get(), had_result);
     if (h) {   /* the input method starts over too */
         tt_window *top = tt_window_get(api<HWND (WINAPI *)(HWND, UINT)>("user32", "GetAncestor")(h, 2));

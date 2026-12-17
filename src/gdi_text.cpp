@@ -525,6 +525,9 @@ void release_face(gdi_face *f)
     impl_done(f->main);
     delete f;
 }
+DWORD codepage_bits(FT_Face face);
+uint32_t charset_bit_for(BYTE cs);
+bool find_file_for_charset(BYTE charset, uint32_t need_bit, int weight, bool italic, int pitch, std::string *path, int *index);
 /* a LOGFONT at a DC scale -> a new reference to its face */
 gdi_face *realize(const LOGFONTW_ &lf, double sy, double sx)
 {
@@ -536,6 +539,19 @@ gdi_face *realize(const LOGFONTW_ &lf, double sy, double sx)
     if (want.empty()) want = name.c_str();
     if (find_file(want, lf.lfWeight, lf.lfItalic, lf.lfPitchAndFamily, &path, &index, &mem)) file = open_file(path, index, mem);
     if (!file && find_file("sans-serif", lf.lfWeight, lf.lfItalic, 0, &path, &index, &mem)) file = open_file(path, index, mem);
+    /* unnamed font with an explicit charset: pick an installed face that covers it (Windows font mapper) */
+    if (want.empty() && lf.lfCharSet != 1 /* DEFAULT_CHARSET */) {
+        uint32_t need_bit = charset_bit_for(lf.lfCharSet);
+        if (need_bit && (!file || !(codepage_bits(file->face) & need_bit))) {
+            std::string cpath; int cidx = 0;
+            if (find_file_for_charset(lf.lfCharSet, need_bit, lf.lfWeight, lf.lfItalic != 0, lf.lfPitchAndFamily, &cpath, &cidx)) {
+                if (ft_file *cf = open_file(cpath, cidx, nullptr)) {
+                    if (file) release_file(file);
+                    file = cf;
+                }
+            }
+        }
+    }
     if (!file) return nullptr;
     FT_Face face = file->face;
     /* lfHeight < 0: the em size; > 0: the cell height (ascent + descent); 0: a default */
@@ -847,7 +863,8 @@ typedef struct {
     BYTE tmItalic, tmUnderlined, tmStruckOut, tmPitchAndFamily, tmCharSet;
 } TEXTMETRICW_;
 static_assert(sizeof(TEXTMETRICW_) == 60, "TEXTMETRICW layout");
-static BYTE realized_charset(gdi_face *f, BYTE requested);
+static bool virtual_symbol_font(gdi_face *f, const LOGFONTW_ &lf);
+static BYTE realized_charset(gdi_face *f, const LOGFONTW_ &lf);
 namespace { BYTE family_bits(FT_Face face); }
 static bool is_raster_bitmap_face(const WCHAR *face, bool *is_fixed)
 {
@@ -892,7 +909,7 @@ static void fill_metrics(gdi_dc *dc, gdi_font *font, gdi_face *f, TEXTMETRICW_ *
     } else {
         tm->tmPitchAndFamily = (BYTE)(family | (fixed ? 0 : 1 /* TMPF_FIXED_PITCH means variable */) | 2 /* TMPF_VECTOR */ | 4 /* TMPF_TRUETYPE */);
     }
-    tm->tmCharSet = realized_charset(f, font->lf.lfCharSet);
+    tm->tmCharSet = realized_charset(f, font->lf);
 }
 static bool dc_font(HDC h, gdi_dc **dc, gdi_font **font, gdi_face **face, bool set_err = true)
 {
@@ -1279,8 +1296,12 @@ static WINAPI int tt_GetTextCharsetInfo(HDC h, void *sig, DWORD flags)
     if (sig_ok) memset(sig, 0, 24);
     if (!dc_font(h, &dc, &font, &f)) return 1 /* DEFAULT_CHARSET */;
     if (sig && !sig_ok) return 1 /* DEFAULT_CHARSET */;
-    if (sig_ok) { DWORD s[6]; font_signature(f->main.face, s); memcpy(sig, s, 24); }
-    return realized_charset(f, font->lf.lfCharSet);
+    if (sig_ok) {
+        DWORD s[6]; font_signature(f->main.face, s);
+        if (virtual_symbol_font(f, font->lf)) { s[4] = 0x80000000u; s[5] = 0; }
+        memcpy(sig, s, 24);
+    }
+    return realized_charset(f, font->lf);
 }
 static WINAPI int tt_GetTextCharset(HDC h) { return tt_GetTextCharsetInfo(h, nullptr, 0); }
 /* GetKerningPairs: the format 0 subtables of the 'kern' table (GDI ignores GPOS kerning), glyphs mapped
@@ -1909,6 +1930,7 @@ namespace {
 struct enum_face {
     std::string style, full, lfull, path; int index = 0;
     int weight = 400; bool italic = false;
+    bool symbol_only = false;
     bool done = false, ok = false;
     ENUMLOGFONTEXW_ elf; NEWTEXTMETRICEXW_ ntm;
 };
@@ -1973,6 +1995,19 @@ void build_enum_list()
         add(p.family, style, style == "Regular" ? p.family : p.family + " " + style, p.path, p.index, p.weight, p.italic);
     }
     for (const host_face &h : host_faces()) add(h.family, h.style, h.full, h.path, h.index, h.weight, h.italic);
+    /* Marlett is a built-in Windows TrueType symbol font (always present in EnumFontFamilies/SYMBOL_CHARSET) */
+    if (by_name.find("marlett") == by_name.end()) {
+        std::string bp; int bi = 0;
+        for (const char *cand : { "liberation sans", "dejavu sans" }) {
+            auto it = by_name.find(cand);
+            if (it != by_name.end() && !enum_families[it->second].faces.empty()) { bp = enum_families[it->second].faces[0].path; bi = enum_families[it->second].faces[0].index; break; }
+        }
+        if (bp.empty()) for (const enum_family &fam : enum_families) if (!fam.faces.empty()) { bp = fam.faces[0].path; bi = fam.faces[0].index; break; }
+        if (!bp.empty()) {
+            add("Marlett", "Regular", "Marlett", bp, bi, 400, false);
+            enum_families[by_name["marlett"]].faces[0].symbol_only = true;
+        }
+    }
     std::sort(enum_families.begin(), enum_families.end(), [](const enum_family &a, const enum_family &b) { return a.lname < b.lname; });
     for (enum_family &f : enum_families)
         std::stable_sort(f.faces.begin(), f.faces.end(), [](const enum_face &a, const enum_face &b) { return style_order(a) < style_order(b); });
@@ -2045,8 +2080,13 @@ bool enum_data(enum_face &e, const std::string &family)
     e.ntm.ntmSizeEM = (UINT)upem; e.ntm.ntmCellHeight = (UINT)cell;
     e.ntm.ntmAvgWidth = os2 && os2->xAvgCharWidth > 0 ? (UINT)os2->xAvgCharWidth : (UINT)(upem / 2);
     if (os2) { e.ntm.fsUsb[0] = (DWORD)os2->ulUnicodeRange1; e.ntm.fsUsb[1] = (DWORD)os2->ulUnicodeRange2; e.ntm.fsUsb[2] = (DWORD)os2->ulUnicodeRange3; e.ntm.fsUsb[3] = (DWORD)os2->ulUnicodeRange4; }
-    e.ntm.fsCsb[0] = codepage_bits(face);
-    if (os2 && os2->version >= 1) e.ntm.fsCsb[1] = (DWORD)os2->ulCodePageRange2;
+    if (e.symbol_only) {
+        e.ntm.fsCsb[0] = 0x80000000u;
+        e.ntm.fsCsb[1] = 0;
+    } else {
+        e.ntm.fsCsb[0] = codepage_bits(face);
+        if (os2 && os2->version >= 1) e.ntm.fsCsb[1] = (DWORD)os2->ulCodePageRange2;
+    }
     LOGFONTW_ &lf = e.elf.elfLogFont;
     lf.lfHeight = tm.tmHeight; lf.lfWidth = tm.tmAveCharWidth; lf.lfWeight = tm.tmWeight; lf.lfItalic = tm.tmItalic;
     lf.lfOutPrecision = 3 /* OUT_STROKE_PRECIS */; lf.lfClipPrecision = 2 /* CLIP_STROKE_PRECIS */; lf.lfQuality = 1 /* DRAFT_QUALITY */;
@@ -2069,16 +2109,98 @@ const charset_bit charset_bits[] = {
     { 0, 0, u"Western" }, { 1, 238, u"Central European" }, { 2, 204, u"Cyrillic" }, { 3, 161, u"Greek" }, { 4, 162, u"Turkish" },
     { 5, 177, u"Hebrew" }, { 6, 178, u"Arabic" }, { 7, 186, u"Baltic" }, { 8, 163, u"Vietnamese" }, { 16, 222, u"Thai" },
     { 17, 128, u"Japanese" }, { 18, 134, u"CHINESE_GB2312" }, { 19, 129, u"Hangul" }, { 20, 136, u"CHINESE_BIG5" },
-    { 21, 130, u"Hangul(Johab)" }, { 31, 2, u"Symbol" },
+    { 21, 130, u"Hangul(Johab)" }, { 30, 255, u"OEM/DOS" }, { 31, 2, u"Symbol" },
 };
+uint32_t charset_bit_for(BYTE cs)
+{
+    for (const charset_bit &c : charset_bits) if (c.charset == cs) return 1u << c.bit;
+    return 0;
+}
+const char *fc_lang_for(BYTE cs)
+{
+    switch (cs) {
+    case 128: return "ja"; case 134: return "zh-cn"; case 136: return "zh-tw";
+    case 129: case 130: return "ko"; case 222: return "th"; case 177: return "he";
+    case 178: return "ar"; case 161: return "el"; case 204: return "ru";
+    case 162: return "tr"; case 163: return "vi"; case 186: return "lt"; case 238: return "pl";
+    default: return nullptr;
+    }
+}
+struct cs_match { bool ok; std::string path; int index; };
+std::unordered_map<uint64_t, cs_match> charset_matches;
+unsigned charset_matches_gen;
+bool find_file_for_charset(BYTE charset, uint32_t need_bit, int weight, bool italic, int pitch, std::string *path, int *index)
+{
+    if (charset_matches_gen != font_generation) { charset_matches.clear(); charset_matches_gen = font_generation; }
+    uint64_t key = (uint64_t)charset | ((uint64_t)(weight & 0xFFFF) << 8) | ((uint64_t)(italic ? 1 : 0) << 24) | ((uint64_t)(pitch & 3) << 25);
+    auto it = charset_matches.find(key);
+    if (it != charset_matches.end()) {
+        if (!it->second.ok) return false;
+        *path = it->second.path; *index = it->second.index;
+        return true;
+    }
+    cs_match res = { false, {}, 0 };
+    if (const char *lang = fc_lang_for(charset)) {
+        FcPattern *pat = FcPatternCreate();
+        FcPatternAddString(pat, FC_FAMILY, (const FcChar8 *)generic_for(pitch));
+        FcPatternAddString(pat, FC_LANG, (const FcChar8 *)lang);
+        FcPatternAddInteger(pat, FC_WEIGHT, fc_weight(weight));
+        FcPatternAddInteger(pat, FC_SLANT, italic ? FC_SLANT_ITALIC : FC_SLANT_ROMAN);
+        if ((pitch & 3) == 1) FcPatternAddInteger(pat, FC_SPACING, FC_MONO);
+        FcPatternAddBool(pat, FC_SCALABLE, FcTrue);
+        FcConfigSubstitute(nullptr, pat, FcMatchPattern);
+        FcDefaultSubstitute(pat);
+        FcResult r;
+        if (FcPattern *m = FcFontMatch(nullptr, pat, &r)) {
+            FcChar8 *fp = nullptr; int fi = 0;
+            if (FcPatternGetString(m, FC_FILE, 0, &fp) == FcResultMatch) {
+                FcPatternGetInteger(m, FC_INDEX, 0, &fi);
+                if (ft_file *f = open_file((const char *)fp, fi, nullptr)) {
+                    TT_OS2 *os2 = (TT_OS2 *)FT_Get_Sfnt_Table(f->face, FT_SFNT_OS2);
+                    int w = os2 ? os2->usWeightClass : (f->face->style_flags & FT_STYLE_FLAG_BOLD ? 700 : 400);
+                    if ((codepage_bits(f->face) & need_bit) && (weight != 0 || w <= 500)) {
+                        res = { true, (const char *)fp, fi };
+                    }
+                    release_file(f);
+                }
+            }
+            FcPatternDestroy(m);
+        }
+        FcPatternDestroy(pat);
+    }
+    if (!res.ok) {
+        build_enum_list();
+        int want_w = weight ? weight : 400, best_score = INT_MAX;
+        for (enum_family &fam : enum_families) {
+            for (enum_face &e : fam.faces) {
+                if (e.symbol_only && need_bit != 0x80000000u) continue;
+                if (!enum_data(e, fam.name) || !(e.ntm.fsCsb[0] & need_bit)) continue;
+                bool is_fixed = !(e.ntm.tm.tmPitchAndFamily & 1);
+                int score = ((!weight && e.weight > 500) ? 20000 : 0) +
+                            (((pitch & 3) == 1 && !is_fixed) || ((pitch & 3) == 2 && is_fixed) ? 10000 : 0) +
+                            (e.italic != italic ? 2000 : 0) + abs(e.weight - want_w);
+                if (score < best_score) {
+                    best_score = score;
+                    res = { true, e.path, e.index };
+                    if (score == 0) break;
+                }
+            }
+            if (best_score == 0) break;
+        }
+    }
+    if (charset_matches.size() >= max_matches) charset_matches.clear();
+    charset_matches.emplace(key, res);
+    if (!res.ok) return false;
+    *path = res.path; *index = res.index;
+    return true;
+}
 struct enum_entry { ENUMLOGFONTEXW_ elf; NEWTEXTMETRICEXW_ ntm; };
 /* a face once per charset it has (DEFAULT_CHARSET: all, else only that one; ex = false: the first) */
 void push_charsets(std::vector<enum_entry> &out, const enum_face &e, int want, bool ex, const std::string *rename)
 {
     enum_entry en = { e.elf, e.ntm };
-    if (rename) {   /* a core Windows family reported under its own name */
+    if (rename) {   /* a FontSubstitutes alias: lfFaceName is the requested alias, elfFullName stays the target's */
         tt_utf8_to_utf16(rename->c_str(), -1, en.elf.elfLogFont.lfFaceName, 32); en.elf.elfLogFont.lfFaceName[31] = 0;
-        tt_utf8_to_utf16(rename->c_str(), -1, en.elf.elfFullName, 64); en.elf.elfFullName[63] = 0;
     }
     DWORD csb = e.ntm.fsCsb[0], known = 0;
     auto emit = [&](BYTE charset, const char16_t *script) {
@@ -2104,10 +2226,23 @@ bool valid_charset_filter(int cs)
     return false;
 }
 }
+static bool is_symbol_family(const std::string &l)
+{
+    return l == "marlett" || l == "symbol" || l == "wingdings" || l == "wingdings 2" || l == "wingdings 3" || l == "webdings";
+}
+/* a Windows symbol face (Marlett, Symbol, ...) or unnamed SYMBOL_CHARSET backed by a host font without OS/2 bit 31 */
+static bool virtual_symbol_font(gdi_face *f, const LOGFONTW_ &lf)
+{
+    if (codepage_bits(f->main.face) & 0x80000000u) return false;
+    if (!lf.lfFaceName[0]) return lf.lfCharSet == 2 /* SYMBOL_CHARSET */;
+    return is_symbol_family(lower(tt::U8(lf.lfFaceName).c_str()));
+}
 /* the charset a font is realized with: the requested one when the face has it, DEFAULT_CHARSET: ANSI
  * when the face has it, else the face's first charset (OEM when it has none) */
-static BYTE realized_charset(gdi_face *f, BYTE requested)
+static BYTE realized_charset(gdi_face *f, const LOGFONTW_ &lf)
 {
+    if (virtual_symbol_font(f, lf)) return 2 /* SYMBOL_CHARSET */;
+    BYTE requested = lf.lfCharSet;
     DWORD csb = codepage_bits(f->main.face);
     if (!csb) return 255;
     if (requested != 1) for (const charset_bit &c : charset_bits) if (c.charset == requested && (csb & (1u << c.bit))) return requested;
@@ -2178,26 +2313,45 @@ static int enum_fonts(HDC h, const LOGFONTW_ *want, font_enum_w fn, LPARAM l, bo
                 if (enum_data(e, fam.name)) push_charsets(out, e, charset, ex, nullptr);
             }
         }
-        /* metric-compatible Windows core fonts (Arial, Courier New, Times New Roman, Tahoma, etc.):
-         * report under their own name when requested directly; do not fabricate unmapped CJK/symbol families */
-        if (!filter.empty() && !matched && metric_family(filter) != nullptr) {
-            tt::U8 name(want->lfFaceName);
-            auto it = core_faces.find(filter);
-            if (it == core_faces.end()) {
+        /* metric-compatible Windows core fonts (Arial, Courier New, Times New Roman, Tahoma, etc.) and
+         * FontSubstitutes aliases (MS Shell Dlg -> Microsoft Sans Serif, MS Shell Dlg 2 -> Tahoma):
+         * report under their requested name when queried directly, never during wildcard enumeration */
+        if (!filter.empty() && !matched) {
+            auto get_core_faces = [&](const std::string &lkey, const std::string &display_name) -> const std::vector<enum_face> & {
+                auto it = core_faces.find(lkey);
+                if (it != core_faces.end()) return it->second;
                 std::vector<enum_face> faces;
                 std::string path; int index = 0; mem_font *mem = nullptr;
                 for (int k = 0; k < 4; k++) {
                     bool bold = k & 2, italic = k & 1;
-                    if (!find_file(name.c_str(), bold ? 700 : 400, italic, 0, &path, &index, &mem) || mem) continue;
+                    if (!find_file(display_name, bold ? 700 : 400, italic, 0, &path, &index, &mem) || mem) continue;
                     enum_face e; e.path = path; e.index = index; e.weight = bold ? 700 : 400; e.italic = italic;
-                    e.style = bold ? (italic ? "Bold Italic" : "Bold") : (italic ? "Italic" : "Regular"); e.full = name.c_str();
+                    e.style = bold ? (italic ? "Bold Italic" : "Bold") : (italic ? "Italic" : "Regular"); e.full = display_name;
                     if (k == 2) e.full += " Bold"; else if (k == 1) e.full += " Italic"; else if (k == 3) e.full += " Bold Italic";
-                    if (enum_data(e, name.c_str())) faces.push_back(e);
+                    if (enum_data(e, display_name)) faces.push_back(e);
                 }
-                it = core_faces.emplace(filter, faces).first;
+                return core_faces.emplace(lkey, std::move(faces)).first->second;
+            };
+            tt::U8 name(want->lfFaceName);
+            if (metric_family(filter) != nullptr) {
+                for (const enum_face &e : get_core_faces(filter, name.c_str())) push_charsets(out, e, charset, ex, nullptr);
+            } else {
+                int sub_cs = -1;
+                std::string sub = substitute(name.c_str(), charset, &sub_cs);
+                if (!sub.empty()) {
+                    std::string lsub = lower(sub), orig = name.c_str();
+                    int eff_cs = sub_cs >= 0 ? sub_cs : charset;
+                    bool sub_matched = false;
+                    for (enum_family &fam : enum_families) {
+                        if (fam.lname != lsub) continue;
+                        sub_matched = true;
+                        for (enum_face &e : fam.faces) if (enum_data(e, fam.name)) push_charsets(out, e, eff_cs, ex, &orig);
+                    }
+                    if (!sub_matched && metric_family(lsub) != nullptr)
+                        for (const enum_face &e : get_core_faces(lsub, sub)) push_charsets(out, e, eff_cs, ex, &orig);
+                } else TT_TRACE("EnumFontFamilies: no font family \"%s\"\n", filter.c_str());
             }
-            for (const enum_face &e : it->second) push_charsets(out, e, charset, ex, nullptr);
-        } else if (!filter.empty() && !matched) TT_TRACE("EnumFontFamilies: no font family \"%s\"\n", filter.c_str());
+        }
     }
     int r = 1;
     for (const enum_entry &e : out) {
