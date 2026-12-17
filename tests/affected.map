@@ -3184,3 +3184,17 @@ src/toolbar.cpp           ^(comctl32|comctl32_conf_602|wave_892|wave_868|wave_10
 src/propsheet.cpp         ^(comctl32|comctl32_conf_602|wave_892|wave_859|wave_1093_wine_conf_comctl32)\b
 tests/wave_1087_wine_conf_quartz.c ^wave_1087_wine_conf_quartz\b
 src/quartz.cpp            ^wave_1087_wine_conf_quartz\b
+# wave_1094: ReactOS apitests gdi32/user32 passing on Win11 26100 (regions, transforms, font GetObject, mono DIBs, class atoms, dialogs, key state in hooks)
+tests/wave_1094_reactos_gdi_u32.c ^wave_1094_reactos_gdi_u32\b
+src/gdi.h                 ^wave_1094_reactos_gdi_u32\b
+src/gdi.cpp               ^wave_1094_reactos_gdi_u32\b
+src/gdi_dc.cpp            ^wave_1094_reactos_gdi_u32\b
+src/gdi_misc.cpp          ^wave_1094_reactos_gdi_u32\b
+src/gdi_region.cpp        ^wave_1094_reactos_gdi_u32\b
+src/gdi_text.cpp          ^wave_1094_reactos_gdi_u32\b
+src/scrollbar.cpp         ^wave_1094_reactos_gdi_u32\b
+src/user32.cpp            ^wave_1094_reactos_gdi_u32\b
+src/user32_window.cpp     ^wave_1094_reactos_gdi_u32\b
+src/user32_msg.cpp        ^(wave_1094_reactos_gdi_u32|user32_hooks)\b
+src/dialog.cpp            ^wave_1094_reactos_gdi_u32\b
+src/atom.cpp              ^wave_1094_reactos_gdi_u32\b

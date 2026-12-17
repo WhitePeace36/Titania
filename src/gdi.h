@@ -87,6 +87,7 @@ typedef struct { LONG lfHeight, lfWidth, lfEscapement, lfOrientation, lfWeight; 
 struct gdi_font : gdi_obj {
     LOGFONTW_ lf = {};                 /* lfFaceName always terminated, for matching */
     WCHAR face_last = 0;               /* lfFaceName[31] as given: GetObjectW and EMF records return it (Win11) */
+    WCHAR elf_names[128] = {};         /* elfFullName[64], elfStyle[32], elfScript[32] from CreateFontIndirectEx: GetObject returns them */
     struct gdi_face *face = nullptr;   /* gdi_text.cpp: resolved lazily */
 };
 

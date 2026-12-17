@@ -615,6 +615,8 @@ static WINAPI BOOL tt_ScrollDC(HDC dc, int dx, int dy, const RECT *scroll, const
         (upd && !tt_mem_writable(upd, sizeof(RECT)))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     RECT box;
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    UI("gdi32", GetObjectType, DWORD (WINAPI *)(HANDLE));
+    if (rgn && GetObjectType_(rgn) != 8 /* OBJ_REGION */) return FALSE;   /* a bad or deleted region: nothing moves (Win11) */
     if (GetClipBox_(dc, &box) == 0 /* ERROR */) return FALSE;
     if (box.left > box.right) std::swap(box.left, box.right);
     if (box.top > box.bottom) std::swap(box.top, box.bottom);

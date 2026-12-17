@@ -349,12 +349,14 @@ tt_class *tt_user32::find_class(const class_key &k, bool any)
     }
     return global ? global : system ? system : any ? other : NULL;
 }
-/* a class this one could not be told from: another module's, or a system class, may have the name; the same
- * module's class of either kind, and for a global one any global one (Win11 26100) */
+/* a class this one could not be told from: another module's, or a system class, may have the name; for a
+ * local one the same module's local one, for a global one the same module's of either kind and any global one
+ * (Win11 26100: a module's local class over its own global one is allowed and found first) */
 static bool class_taken(const class_key &k, bool global, bool system)   /* win_lock held */
 {
     for (tt_class *c = classes; c; c = c->next)
-        if (c->system == system && class_named(c, k) && (system || same_module(c->inst, k.inst) || (global && c->global))) return true;
+        if (c->system == system && class_named(c, k) &&
+            (system || (same_module(c->inst, k.inst) && (global || !c->global)) || (global && c->global))) return true;
     return false;
 }
 
@@ -384,9 +386,13 @@ static const WCHAR *unversion_class_name(const WCHAR *name)
     }
     return (has_dot && *p == '!' && p[1]) ? (p + 1) : nullptr;
 }
+/* Windows registers its control classes at boot with consecutive atoms (RealGetWindowClass apitest, Win11) */
 static const struct { ATOM atom; const char16_t *name; } pinned_sys_classes[] = {
     { 0xC018, u"Button" }, { 0xC019, u"Edit" }, { 0xC01A, u"Static" },
     { 0xC01B, u"ListBox" }, { 0xC01C, u"ScrollBar" }, { 0xC01D, u"ComboBox" },
+    { 0xC01E, u"MDIClient" }, { 0xC01F, u"ComboLBox" }, { 0xC020, u"DDEMLEvent" }, { 0xC021, u"DDEMLMom" },
+    { 0xC022, u"DMGClass" }, { 0xC023, u"DDEMLAnsiClient" }, { 0xC024, u"DDEMLUnicodeClient" },
+    { 0xC025, u"DDEMLAnsiServer" }, { 0xC026, u"DDEMLUnicodeServer" }, { 0xC027, u"IME" },
 };
 /* system classes the process unregistered (UnregisterClass finds them as global classes: Win11 26100) are not
  * registered again on first use; win_lock */
@@ -415,8 +421,8 @@ tt_class *tt_user32::find_or_system_class(const class_key &k, bool any, tt_class
         return c;
     };
     if (tt_class *c = find(false)) return c;
-    if (k.atom >= 0xC018 && k.atom <= 0xC01D)
-        return find_or_system_class(class_key((const WCHAR *)pinned_sys_classes[k.atom - 0xC018].name, true, k.inst), any, copy);
+    for (const auto &p : pinned_sys_classes)
+        if (k.atom && k.atom == p.atom) return find_or_system_class(class_key((const WCHAR *)p.name, true, k.inst), any, copy);
     if (const WCHAR *base = unversion_class_name(k.name))
         return find_or_system_class(class_key(base, true, k.inst), any, copy);
     const WCHAR *n = k.name;
@@ -488,7 +494,7 @@ static bool class_set_menu(tt_class *c, const void *name, bool unicode)
 /* Unregistered classes, taken again by the next registration (registering and unregistering in a loop leaked them).
  * Their structs stay classes for good: a window being destroyed or a walk without win_lock may still look at one. */
 static tt_class *class_pool;
-static ATOM class_atom_last = 0xDFFF;   /* dynamic class atoms occupy 0xE000..0xFFFF (disjoint from pinned 0xC001..0xC01D and user atoms 0xC01E..0xDFFF); win_lock */
+static ATOM class_atom_last = 0xDFFF;   /* dynamic class atoms occupy 0xE000..0xFFFF (disjoint from pinned 0xC001..0xC027 and user atoms 0xC028..0xDFFF); win_lock */
 static unsigned class_serial;
 /* a struct for a class of that name, its atom set; NULL: no memory or no atom left. A name keeps its atom while
  * anything remembers it (next_atom++ wrapped to 0, "failed", after 16384 registrations). win_lock held */

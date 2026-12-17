@@ -53,6 +53,7 @@ typedef LONG NTST;
 #define ST_MORE_ENTRIES          ((NTST)0x00000105)   /* internal: a string atom */
 
 #define MAXINTATOM_ 0xC000
+#define USER_ATOM_FIRST 0x28u   /* the user table starts at 0xC028: 0xC001..0xC027 are the formats and classes user32 registers at boot */
 #define MAX_ATOM_LEN 255
 #define MAX_ATOMS 0x4000
 
@@ -444,7 +445,7 @@ static NTST shared_add(int which, const WCHAR *name, size_t len, ATOM_ *atom)
     const char16_t *n = (const char16_t *)name;
     uint32_t h = name_hash(n, len);
     shared_lock l(f);
-    uint32_t first = which == 1 ? 0x1Eu : 0u;
+    uint32_t first = which == 1 ? USER_ATOM_FIRST : 0u;
     int i = shared_lookup(t, first, n, len, h);
     if (i >= 0) {
         shared_entry &e = t->e[i];
@@ -475,7 +476,7 @@ static NTST shared_find(int which, const WCHAR *name, size_t len, ATOM_ *atom)
     if (!f) return ST_OBJECT_NAME_NOT_FOUND;
     const char16_t *n = (const char16_t *)name;
     shared_lock l(f);
-    int i = shared_lookup(&f->t[which], which == 1 ? 0x1Eu : 0u, n, len, name_hash(n, len));
+    int i = shared_lookup(&f->t[which], which == 1 ? USER_ATOM_FIRST : 0u, n, len, name_hash(n, len));
     if (i < 0) return ST_OBJECT_NAME_NOT_FOUND;
     *atom = (ATOM_)(MAXINTATOM_ + i);
     return ST_SUCCESS;
@@ -487,7 +488,7 @@ static NTST shared_delete(int which, ATOM_ a)
     shared_file *f = shared_map();
     if (!f) return ST_INVALID_HANDLE;
     shared_lock l(f);
-    shared_entry *e = shared_slot(&f->t[which], which == 1 ? 0x1Eu : 0u, a);
+    shared_entry *e = shared_slot(&f->t[which], which == 1 ? USER_ATOM_FIRST : 0u, a);
     if (!e) return ST_INVALID_HANDLE;
     if (e->pinned) return ST_WAS_LOCKED;
     __atomic_store_n(&e->refs, e->refs - 1, __ATOMIC_RELEASE);
@@ -499,7 +500,7 @@ static bool shared_info(int which, ATOM_ a, char16_t *name, size_t *len, ULONG *
     shared_file *f = shared_map();
     if (!f) return false;
     shared_lock l(f);
-    shared_entry *e = shared_slot(&f->t[which], which == 1 ? 0x1Eu : 0u, a);
+    shared_entry *e = shared_slot(&f->t[which], which == 1 ? USER_ATOM_FIRST : 0u, a);
     if (!e) return false;
     *len = e->len < 256 ? e->len : 255;
     memcpy(name, e->name, *len * 2);

@@ -244,6 +244,10 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
         if (tt_debug) { class_key k(cls_name, unicode); TT_TRACE("CreateWindow: no class %s\n", tt::U8(k.name).c_str()); }
         tt_set_last_error(1407 /* ERROR_CANNOT_FIND_WND_CLASS */); return NULL;
     }
+    /* a dialog class (DefDlgProc its procedure) without the dialog's DLGWINDOWEXTRA bytes makes no window (Win11;
+     * shortcut: its last error is unverified and left alone) */
+    if (cls_now.wnd_extra < 30 && (is_builtin_proc((const void *)cls_now.proc, tt_defdlgproc_w) || is_builtin_proc((const void *)cls_now.proc, tt_defdlgproc_a)))
+        return NULL;
     if ((style & (WS_CHILD | WS_POPUP)) == WS_CHILD && !parent) { tt_set_last_error(1406 /* ERROR_TLW_WITH_WSCHILD */); return NULL; }
     /* a window that is no child takes a menu: a value that is none fails (Windows) */
     if (menu && !tt_is_child_style(style) && !::tt_menu_valid(menu)) { tt_set_last_error(1401 /* ERROR_INVALID_MENU_HANDLE */); return NULL; }

@@ -771,7 +771,8 @@ void gdi_font_destroy(gdi_font *f)
 
 /* ------------------------------------------------------------------ fonts */
 
-static WINAPI HGDIOBJ tt_CreateFontIndirectW(const LOGFONTW_ *lf)
+/* names: the ENUMLOGFONTEXW tail (elfFullName, elfStyle, elfScript) of CreateFontIndirectEx, or null */
+static HGDIOBJ create_font(const LOGFONTW_ *lf, const WCHAR *names)
 {
     if (!lf) return nullptr;
     tt_builtin_lookup("gdi32", "GetStockObject");
@@ -780,8 +781,10 @@ static WINAPI HGDIOBJ tt_CreateFontIndirectW(const LOGFONTW_ *lf)
     f->type = G_FONT; f->lf = *lf;
     f->face_last = f->lf.lfFaceName[31];
     f->lf.lfFaceName[31] = 0;
+    if (names) memcpy(f->elf_names, names, sizeof f->elf_names);   /* kept as given, unterminated too (Win11) */
     return gdi_add(f);
 }
+static WINAPI HGDIOBJ tt_CreateFontIndirectW(const LOGFONTW_ *lf) { return create_font(lf, nullptr); }
 typedef struct { LONG l[5]; BYTE b[8]; char face[32]; } LOGFONTA_;
 static LOGFONTW_ lf_from_a(const LOGFONTA_ *a)
 {
@@ -800,8 +803,25 @@ static WINAPI HGDIOBJ tt_CreateFontIndirectA(const LOGFONTA_ *lf)
     LOGFONTW_ w = lf_from_a(lf);
     return tt_CreateFontIndirectW(&w);
 }
-static WINAPI HGDIOBJ tt_CreateFontIndirectExW(const void *elf) { return tt_CreateFontIndirectW((const LOGFONTW_ *)elf); }   /* ENUMLOGFONTEXDVW starts with a LOGFONTW */
-static WINAPI HGDIOBJ tt_CreateFontIndirectExA(const void *elf) { return tt_CreateFontIndirectA((const LOGFONTA_ *)elf); }   /* ENUMLOGFONTEXDVA starts with a LOGFONTA */
+/* ENUMLOGFONTEXDVW/A: LOGFONT, elfFullName[64], elfStyle[32], elfScript[32], DESIGNVECTOR */
+static WINAPI HGDIOBJ tt_CreateFontIndirectExW(const void *elf)
+{
+    return elf ? create_font((const LOGFONTW_ *)elf, (const WCHAR *)((const char *)elf + sizeof(LOGFONTW_))) : nullptr;
+}
+static WINAPI HGDIOBJ tt_CreateFontIndirectExA(const void *elf)
+{
+    if (!elf) return nullptr;
+    const char *a = (const char *)elf + sizeof(LOGFONTA_);
+    WCHAR names[128] = {};
+    static const int caps[3] = { 64, 32, 32 };
+    for (int i = 0, off = 0; i < 3; off += caps[i++]) {   /* the ANSI names, terminated like lfFaceName */
+        size_t len = strnlen(a + off, (size_t)caps[i]);
+        if (len) tt_acp_to_utf16(a + off, (int)len, names + off, caps[i]);
+        names[off + caps[i] - 1] = 0;
+    }
+    LOGFONTW_ w = lf_from_a((const LOGFONTA_ *)elf);
+    return create_font(&w, names);
+}
 static WINAPI HGDIOBJ tt_CreateFontW(int h, int w, int esc, int orient, int weight, DWORD italic, DWORD underline, DWORD strike, DWORD charset,
                                     DWORD outprec, DWORD clipprec, DWORD quality, DWORD pitch, LPCWSTR face)
 {

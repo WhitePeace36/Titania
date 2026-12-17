@@ -299,7 +299,8 @@ WINAPI UINT tt_gdi::tt_GetDIBColorTable(HDC h, UINT start, UINT n, uint8_t *out)
     if (!n || !out) return 0;
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
-    if (dc->kind != 0 || !dc->surface || !dc->surface->dib || dc->surface->bpp > 8) return 0;
+    /* a mono DDB (the default 1x1 one too) has the black and white table (Win11) */
+    if (dc->kind != 0 || !dc->surface || (!dc->surface->dib && dc->surface->bpp != 1) || dc->surface->bpp > 8) return 0;
     UINT c = 0;
     for (; c < n && start + c < (UINT)dc->surface->ncolors; c++) {
         uint32_t p = dc->surface->pal[start + c];

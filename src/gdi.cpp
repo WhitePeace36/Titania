@@ -899,6 +899,15 @@ void tt_gdi::dib_to_view(const dib_info &d, const void *bits, gdi_bitmap *out)
     memcpy(out->pal, d.pal, sizeof out->pal); out->ncolors = d.ncolors;
     memcpy(out->masks, d.masks, sizeof out->masks); out->bitfields = d.bitfields;
 }
+/* a 1 bpp DIB into a mono DDB stays two-tone rather than matching colours (Win11: white, blue or black
+ * over black all gave white for entry 0): the brighter entry becomes white, entry 0 on a tie */
+static void mono_dib_to_ddb(gdi_bitmap *view, const gdi_bitmap *b)
+{
+    if (b->bpp != 1 || b->dib || view->bpp != 1 || view->ncolors < 2) return;
+    auto lum = [](uint32_t c) { return (c & 0xFF) + ((c >> 8) & 0xFF) + ((c >> 16) & 0xFF); };
+    bool keep = lum(view->pal[1]) > lum(view->pal[0]);
+    view->pal[0] = keep ? 0 : 0xFFFFFF; view->pal[1] = keep ? 0xFFFFFF : 0;
+}
 static bool dib_view(const BIH *bi, UINT usage, gdi_dc *dc, const void *bits, gdi_bitmap *out)
 {
     dib_info d;
@@ -994,6 +1003,7 @@ static WINAPI HGDIOBJ tt_CreateDIBitmap(HDC hdc, const BIH *bih, DWORD init, con
             gdi_bitmap view;
             gdi_bitmap *b = static_cast<gdi_bitmap *>(gdi_get(hb, G_BITMAP));
             if (b && b != default_bitmap && dib_view(bi, usage, gdi_get_dc(hdc), bits, &view)) {
+                mono_dib_to_ddb(&view, b);
                 int cw = std::min(view.w, b->w), ch = std::min(view.h, b->h);
                 if (cw > 0 && ch > 0) {
                     uint32_t *row = (size_t)cw <= SIZE_MAX / sizeof(uint32_t) ? (uint32_t *)calloc((size_t)cw, sizeof(uint32_t)) : nullptr;
@@ -1238,6 +1248,7 @@ static WINAPI int tt_SetDIBits(HDC hdc, HGDIOBJ hb, UINT start, UINT n, const vo
     if (d.h > 0) { lines = std::min<long long>(lines, H - start); if (lines <= 0) return 0; off = 0; }
     else off = H - lines - start;
     gdi_bitmap view; dib_to_view(d, bits, &view);
+    mono_dib_to_ddb(&view, b);
     view.pitch = d.stride;   /* the buffer holds 'lines' rows; walk them in memory order */
     /* the row buffer holds the copied width (biWidth 0x7FFFFFFF aborted on i386, zero-filled 8 GB on
      * x64), and only the buffer rows that land on the bitmap are visited (a top-down DIB with
@@ -1397,25 +1408,34 @@ static int get_object(HGDIOBJ h, int n, void *out, bool ansi)
         return 2;
     }
     case G_FONT: {
+        /* Win11 returns ENUMLOGFONTEXDVW (no design axes): W up to its 356 bytes, A the whole
+         * ENUMLOGFONTEXDVA when it fits, else up to EXTLOGFONTA's 192 */
         gdi_font *f = static_cast<gdi_font *>(o);
-        if (ansi) {
-            struct { LONG l[5]; BYTE b[8]; char face[32]; } la = {};
-            memcpy(&la, &f->lf, 28);
-            tt_utf16_to_acp(f->lf.lfFaceName, -1, la.face, 31);   /* LOGFONTA: the ANSI code page */
-            if (!out) return sizeof la;
-            if (n <= 0) return 0;
-            uint8_t ext[192] = {};   /* EXTLOGFONTA */
-            memcpy(ext, &la, sizeof la);
-            int c = std::min(n, (int)sizeof ext);
-            if (!tt_mem_writable(out, (size_t)c)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
-            memcpy(out, ext, (size_t)c); return c;
-        }
-        if (!out) return sizeof(LOGFONTW_);
+        if (!out) return ansi ? 60 : (int)sizeof(LOGFONTW_);
         if (n <= 0) return 0;
-        uint8_t ext[320] = {};       /* EXTLOGFONTW */
-        memcpy(ext, &f->lf, sizeof(LOGFONTW_));
-        memcpy(ext + offsetof(LOGFONTW_, lfFaceName) + 31 * sizeof(WCHAR), &f->face_last, sizeof(WCHAR));   /* a 32-char face, unterminated */
-        int c = std::min(n, (int)sizeof ext);
+        uint8_t ext[356] = {};
+        int full;
+        if (ansi) {
+            memcpy(ext, &f->lf, 28);
+            WCHAR face[32]; memcpy(face, f->lf.lfFaceName, sizeof face); face[31] = f->face_last;
+            static const int offs[4] = { 0, 32, 96, 128 }, caps[4] = { 32, 64, 32, 32 };   /* face, full, style, script */
+            for (int i = 0; i < 4; i++) {
+                const WCHAR *w = i ? f->elf_names + offs[i] - 32 : face;
+                int len = 0;
+                while (len < caps[i] && (i == 0 || w[len])) len++;   /* the face converts all 32 chars, unterminated too (Win11) */
+                char tmp[2 * 64] = {};
+                if (len) tt_utf16_to_acp(w, len, tmp, (int)sizeof tmp);
+                memcpy(ext + 28 + offs[i], tmp, (size_t)caps[i]);
+                if (i) ext[28 + offs[i] + caps[i] - 1] = 0;
+            }
+            full = n >= 260 ? 260 : 192;
+        } else {
+            memcpy(ext, &f->lf, sizeof(LOGFONTW_));
+            memcpy(ext + offsetof(LOGFONTW_, lfFaceName) + 31 * sizeof(WCHAR), &f->face_last, sizeof(WCHAR));   /* a 32-char face, unterminated */
+            memcpy(ext + sizeof(LOGFONTW_), f->elf_names, sizeof f->elf_names);
+            full = 356;
+        }
+        int c = std::min(n, full);
         if (!tt_mem_writable(out, (size_t)c)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
         memcpy(out, ext, (size_t)c); return c;
     }

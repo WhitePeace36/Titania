@@ -868,6 +868,61 @@ static int msg_button(UINT msg, WPARAM wp)
     }
     return 0;
 }
+/* the thread's key state (GetKeyState) follows input as it is removed, before the WH_KEYBOARD hook sees it
+ * (Win11: a hook's GetKeyState(VK_MENU) has Alt down for its key-down, up for its key-up) */
+static __attribute__((noinline)) void sync_keys_from_input(const MSG *m, uint16_t src)
+{
+    struct tt_msgq *dq = my_queue();
+    if (src && dq != &dead_queue) {
+        if (m->message == WM_KEYDOWN || m->message == 0x0104 /* WM_SYSKEYDOWN */ ||
+            m->message == WM_KEYUP || m->message == 0x0105 /* WM_SYSKEYUP */) {
+            bool down = (m->message == WM_KEYDOWN || m->message == 0x0104);
+            uint8_t vk = (uint8_t)(m->wParam & 0xFF);
+            auto upd = [&](uint8_t k) {
+                if (down) {
+                    bool was = (dq->sync_keys[k] & 0x80) != 0;
+                    dq->sync_keys[k] |= 0x80;
+                    if (!was && !(m->lParam & 0x40000000) && (k == 0x14 || k == 0x90 || k == 0x91))
+                        dq->sync_keys[k] ^= 1;
+                } else {
+                    dq->sync_keys[k] &= (uint8_t)~0x80;
+                }
+            };
+            if (vk == 0x10 || vk == 0x11 || vk == 0x12) {
+                uint8_t sc = (uint8_t)((m->lParam >> 16) & 0xFF);
+                bool ext = (m->lParam & (1L << 24)) != 0;
+                uint8_t lvk = vk == 0x10 ? 0xA0 : vk == 0x11 ? 0xA2 : 0xA4;
+                uint8_t side;
+                if (vk == 0x10) {
+                    if (sc == 0x36) side = 0xA1;
+                    else if (sc == 0x2A) side = 0xA0;
+                    else {
+                        bool r_async = (__atomic_load_n(&key_state[0xA1], __ATOMIC_RELAXED) & 0x80) != 0;
+                        bool r_sync = (dq->sync_keys[0xA1] & 0x80) != 0;
+                        side = (r_async == down && r_sync != down) ? 0xA1 : 0xA0;
+                    }
+                } else {
+                    side = ext ? (uint8_t)(lvk + 1) : lvk;
+                }
+                upd(side);
+                /* the other side changed with no message for it (released while another window had the focus):
+                 * its state now, as GetKeyState would pull it (bug: a stale side kept the generic key down) */
+                uint8_t other = side == lvk ? (uint8_t)(lvk + 1) : lvk;
+                uint64_t oseq = __atomic_load_n(&key_async_seq[other], __ATOMIC_ACQUIRE);
+                if (__atomic_load_n(&dq->sync_key_seq[other], __ATOMIC_ACQUIRE) != oseq) {
+                    dq->sync_keys[other] = __atomic_load_n(&key_state[other], __ATOMIC_RELAXED);
+                    __atomic_store_n(&dq->sync_key_seq[other], oseq, __ATOMIC_RELEASE);
+                }
+                if ((dq->sync_keys[lvk] | dq->sync_keys[lvk + 1]) & 0x80) dq->sync_keys[vk] |= 0x80;
+                else dq->sync_keys[vk] &= (uint8_t)~0x80;
+            } else {
+                upd(vk);
+            }
+        } else if (int b = msg_button(m->message, m->wParam)) {
+            if (b > 0) dq->sync_keys[b] |= 0x80; else dq->sync_keys[-b] &= (uint8_t)~0x80;
+        }
+    }
+}
 static WINAPI __attribute__((noinline)) BOOL peek_message_w_slow(MSG *dst, HWND h, UINT a, UINT b, UINT flags)
 {
     if (__builtin_expect(h != NULL, 0) && !msg_hwnd_valid(h)) {
@@ -890,59 +945,10 @@ static WINAPI __attribute__((noinline)) BOOL peek_message_w_slow(MSG *dst, HWND 
         if (hw && !hit_test_input(m, flags & PM_REMOVE, src, extra)) { if (!(flags & PM_REMOVE)) drop_input(&seen); continue; }   /* nowhere to go, or a WH_MOUSE hook: dropped */
         uint32_t hooks = __atomic_load_n(&hook_mask, __ATOMIC_RELAXED) & (HOOK_BIT(WH_GETMESSAGE_) | HOOK_BIT(WH_KEYBOARD_) | HOOK_BIT(WH_MOUSE_));
         /* (src: input, not a message a program posted) */
+        if (flags & PM_REMOVE) sync_keys_from_input(m, src);
         if (__builtin_expect(hooks, 0) && src && !hw && input_hook_eats(m, flags & PM_REMOVE, extra)) { if (!(flags & PM_REMOVE)) drop_input(&seen); continue; }
         if (flags & PM_REMOVE) {
             last_msg_time = m->time; last_msg_pt = m->pt; last_msg_extra = extra; msg_src_stash(m, src);
-            struct tt_msgq *dq = my_queue();
-            if (src && dq != &dead_queue) {
-                if (m->message == WM_KEYDOWN || m->message == 0x0104 /* WM_SYSKEYDOWN */ ||
-                    m->message == WM_KEYUP || m->message == 0x0105 /* WM_SYSKEYUP */) {
-                    bool down = (m->message == WM_KEYDOWN || m->message == 0x0104);
-                    uint8_t vk = (uint8_t)(m->wParam & 0xFF);
-                    auto upd = [&](uint8_t k) {
-                        if (down) {
-                            bool was = (dq->sync_keys[k] & 0x80) != 0;
-                            dq->sync_keys[k] |= 0x80;
-                            if (!was && !(m->lParam & 0x40000000) && (k == 0x14 || k == 0x90 || k == 0x91))
-                                dq->sync_keys[k] ^= 1;
-                        } else {
-                            dq->sync_keys[k] &= (uint8_t)~0x80;
-                        }
-                    };
-                    if (vk == 0x10 || vk == 0x11 || vk == 0x12) {
-                        uint8_t sc = (uint8_t)((m->lParam >> 16) & 0xFF);
-                        bool ext = (m->lParam & (1L << 24)) != 0;
-                        uint8_t lvk = vk == 0x10 ? 0xA0 : vk == 0x11 ? 0xA2 : 0xA4;
-                        uint8_t side;
-                        if (vk == 0x10) {
-                            if (sc == 0x36) side = 0xA1;
-                            else if (sc == 0x2A) side = 0xA0;
-                            else {
-                                bool r_async = (__atomic_load_n(&key_state[0xA1], __ATOMIC_RELAXED) & 0x80) != 0;
-                                bool r_sync = (dq->sync_keys[0xA1] & 0x80) != 0;
-                                side = (r_async == down && r_sync != down) ? 0xA1 : 0xA0;
-                            }
-                        } else {
-                            side = ext ? (uint8_t)(lvk + 1) : lvk;
-                        }
-                        upd(side);
-                        /* the other side changed with no message for it (released while another window had the focus):
-                         * its state now, as GetKeyState would pull it (bug: a stale side kept the generic key down) */
-                        uint8_t other = side == lvk ? (uint8_t)(lvk + 1) : lvk;
-                        uint64_t oseq = __atomic_load_n(&key_async_seq[other], __ATOMIC_ACQUIRE);
-                        if (__atomic_load_n(&dq->sync_key_seq[other], __ATOMIC_ACQUIRE) != oseq) {
-                            dq->sync_keys[other] = __atomic_load_n(&key_state[other], __ATOMIC_RELAXED);
-                            __atomic_store_n(&dq->sync_key_seq[other], oseq, __ATOMIC_RELEASE);
-                        }
-                        if ((dq->sync_keys[lvk] | dq->sync_keys[lvk + 1]) & 0x80) dq->sync_keys[vk] |= 0x80;
-                        else dq->sync_keys[vk] &= (uint8_t)~0x80;
-                    } else {
-                        upd(vk);
-                    }
-                } else if (int b = msg_button(m->message, m->wParam)) {
-                    if (b > 0) dq->sync_keys[b] |= 0x80; else dq->sync_keys[-b] &= (uint8_t)~0x80;
-                }
-            }
         }
         if (__builtin_expect(hooks, 0)) call_hooks(WH_GETMESSAGE_, 0 /* HC_ACTION */, flags & PM_REMOVE, (LPARAM)m);   /* it may change the message */
         if (__builtin_expect(!dst, 0)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }   /* the message is gone all the same */

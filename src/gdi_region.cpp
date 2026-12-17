@@ -252,7 +252,14 @@ static WINAPI BOOL tt_RectInRegion(HGDIOBJ h, const RECT *rc)
     if (b.y1 == b.y2 && b.y2 < INT_MAX) b.y2++;
     return pixman_region32_contains_rectangle(&r->r, &b) != PIXMAN_REGION_OUT;
 }
-static WINAPI BOOL tt_EqualRgn(HGDIOBJ a, HGDIOBJ b) { gdi_guard g; gdi_region *x = get_region(a), *y = get_region(b); return x && y && pixman_region32_equal(&x->r, &y->r); }
+static WINAPI BOOL tt_EqualRgn(HGDIOBJ a, HGDIOBJ b)
+{
+    gdi_guard g; gdi_region *x = get_region(a), *y = get_region(b);
+    if (!x || !y) return FALSE;
+    /* empty regions are equal whatever extents pixman left them (an empty RGN_AND keeps one) */
+    bool ex = !pixman_region32_not_empty(&x->r), ey = !pixman_region32_not_empty(&y->r);
+    return ex || ey ? ex && ey : pixman_region32_equal(&x->r, &y->r);
+}
 typedef struct { DWORD dwSize, iType, nCount, nRgnSize; RECT rcBound; } RGNDATAHEADER_;
 static WINAPI DWORD tt_GetRegionData(HGDIOBJ h, DWORD size, void *out)
 {
@@ -524,8 +531,8 @@ static WINAPI int tt_GetRandomRgn(HDC h, HGDIOBJ rgn, INT which)
             pixman_region32_init_rect(&r->r, dc->vis.left, dc->vis.top, (unsigned)(dc->vis.right - dc->vis.left), (unsigned)(dc->vis.bottom - dc->vis.top));
         }
         return 1;
-    default:
-        return -1;
+    default:   /* an unknown code into a valid region: 0, the error untouched (Win11) */
+        return r ? 0 : -1;
     }
 }
 static WINAPI int tt_GetClipRgn(HDC h, HGDIOBJ rgn)

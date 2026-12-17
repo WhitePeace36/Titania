@@ -457,8 +457,6 @@ bool returns_directly(UINT m)
 
 LRESULT dialog_default(HWND h, UINT m, WPARAM wp, LPARAM lp, bool ansi)
 {
-    if (m == 0x0081 /* WM_NCCREATE */ || m == 0x0001 /* WM_CREATE */ || m == 0x0000 /* WM_NULL */)
-        tt_set_real_class(h, "#32770");
     FN("user32", LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM), DefWindowProcW);
     FN("user32", LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM), DefWindowProcA);
     dlg_ref dr = info(h);
@@ -809,8 +807,10 @@ const void *find_template(HINSTANCE inst, LPCWSTR name, bool ansi_name, size_t *
 static LRESULT def_dlg_proc(HWND h, UINT m, WPARAM wp, LPARAM lp, bool ansi)
 {
     if (!is_window(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
-    if (m == 0 || m == 0x0081 /* WM_NCCREATE */ || m == 0x0001 /* WM_CREATE */) tt_set_real_class(h, "#32770");
-    if (tt_window *tw = tt_window_get(h); tw && !tw->is_dialog) { tw->is_dialog = true; tw->dlgproc_unicode = !ansi; }
+    tt_window *tw = tt_window_get(h);
+    /* any message makes a window with the dialog's extra bytes a dialog (RealGetWindowClass: #32770, Win11) */
+    if (tw && tw->wnd_extra >= DLGWINDOWEXTRA) tt_set_real_class(h, "#32770");
+    if (tw && !tw->is_dialog) { tw->is_dialog = true; tw->dlgproc_unicode = !ansi; }
     dlg_ref dr = info(h);
     extern void *tt_dlgproc_raw(HWND h);
     DLGPROC p = (DLGPROC)tt_dlgproc_raw(h);

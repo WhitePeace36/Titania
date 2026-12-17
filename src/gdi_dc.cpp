@@ -629,7 +629,10 @@ static bool valid_xform(const gdi_xform &m)
 {
     if (!std::isfinite(m.m11) || !std::isfinite(m.m12) || !std::isfinite(m.m21) ||
         !std::isfinite(m.m22) || !std::isfinite(m.dx) || !std::isfinite(m.dy)) return false;
-    double det = m.m11 * m.m22 - m.m12 * m.m21;
+    /* Win11 rounds the two products to float precision but not range: 0.9999999 * 1.0000001 against 1 * 1
+     * is singular, a 1.2e-38 diagonal is not */
+    auto prod = [](double a, double b) { int e; double f = std::frexp(a * b, &e); return std::ldexp((double)(float)f, e); };
+    double det = prod(m.m11, m.m22) - prod(m.m12, m.m21);
     return std::isfinite(det) && det != 0;
 }
 static WINAPI BOOL tt_SetWorldTransform(HDC h, const XFORM_ *x)
@@ -641,17 +644,19 @@ static WINAPI BOOL tt_SetWorldTransform(HDC h, const XFORM_ *x)
     dc->s.world = t;
     return TRUE;
 }
+/* an offset term: a zero offset adds nothing, even through an INF/NaN factor (Win11 CombineTransform) */
+static double off_term(double d, double m) { return d ? d * m : 0; }
 static gdi_xform mul(const gdi_xform &a, const gdi_xform &b)   /* a then b */
 {
     gdi_xform r;
     if (!a.m12 && !a.m21 && !b.m12 && !b.m21) {   /* two scales: Windows' fast path, the off-diagonal stays +0 */
         r.m11 = a.m11 * b.m11; r.m12 = 0; r.m21 = 0; r.m22 = a.m22 * b.m22;
-        r.dx = a.dx * b.m11 + b.dx; r.dy = a.dy * b.m22 + b.dy;
+        r.dx = off_term(a.dx, b.m11) + b.dx; r.dy = off_term(a.dy, b.m22) + b.dy;
         return r;
     }
     r.m11 = a.m11 * b.m11 + a.m12 * b.m21; r.m12 = a.m11 * b.m12 + a.m12 * b.m22;
     r.m21 = a.m21 * b.m11 + a.m22 * b.m21; r.m22 = a.m21 * b.m12 + a.m22 * b.m22;
-    r.dx = a.dx * b.m11 + a.dy * b.m21 + b.dx; r.dy = a.dx * b.m12 + a.dy * b.m22 + b.dy;
+    r.dx = off_term(a.dx, b.m11) + off_term(a.dy, b.m21) + b.dx; r.dy = off_term(a.dx, b.m12) + off_term(a.dy, b.m22) + b.dy;
     return r;
 }
 static WINAPI BOOL tt_ModifyWorldTransform(HDC h, const XFORM_ *x, DWORD mode)
@@ -670,6 +675,8 @@ static WINAPI BOOL tt_ModifyWorldTransform(HDC h, const XFORM_ *x, DWORD mode)
 static WINAPI BOOL tt_CombineTransform(XFORM_ *out, const XFORM_ *a, const XFORM_ *b)
 {
     if (!out || !a || !b || !tt_mem_writable(out, sizeof *out) || !tt_mem_readable(a, sizeof *a) || !tt_mem_readable(b, sizeof *b)) return FALSE;
+    /* Win11 (x64 and WOW64) fails a first offset of 2^32 or more; the second one and the matrix are not limited */
+    if (std::fabs(a->eDx) >= 4294967296.0 || std::fabs(a->eDy) >= 4294967296.0) return FALSE;
     gdi_xform r = mul({ a->eM11, a->eM12, a->eM21, a->eM22, a->eDx, a->eDy }, { b->eM11, b->eM12, b->eM21, b->eM22, b->eDx, b->eDy });
     *out = { (float)r.m11, (float)r.m12, (float)r.m21, (float)r.m22, (float)r.dx, (float)r.dy };
     return TRUE;
