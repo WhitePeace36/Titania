@@ -85,7 +85,8 @@ static WINAPI BOOL tt_ConnectEx(SOCKET h, const void *name, int namelen, void *s
     __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE);
     if (r.s->state == ST_LISTENING || __atomic_load_n(&r.s->accept_pending, __ATOMIC_ACQUIRE)) { set_wsa(WSAEINVAL); return FALSE; }
     if (r.s->state == ST_CONNECTED) { set_wsa(WSAEISCONN); return FALSE; }
-    if (unbound(r.s, r.fd)) { set_wsa(WSAEINVAL); return FALSE; }   /* ConnectEx needs a bound socket */
+    /* ConnectEx needs a bound socket and no connect() or ConnectEx under way (bug: WSAEALREADY) */
+    if (r.s->state == ST_CONNECTING || unbound(r.s, r.fd)) { set_wsa(WSAEINVAL); return FALSE; }
     if (sendlen && (!sendbuf || !user_readable(sendbuf, sendlen))) { set_wsa(WSAEFAULT); return FALSE; }
     char *sbuf = nullptr;
     if (sendbuf && sendlen) {
@@ -93,6 +94,8 @@ static WINAPI BOOL tt_ConnectEx(SOCKET h, const void *name, int namelen, void *s
         if (!tt_poke_copy(sbuf, sendbuf, sendlen)) { free(sbuf); set_wsa(WSAEFAULT); return FALSE; }
     }
     sockaddr_storage ss; socklen_t n = addr_in(name, namelen, &ss);
+    un_host uh;
+    if (ss.ss_family == AF_UNIX) if (int e = un_path_in(ss, n, &uh)) { free(sbuf); set_wsa(e); return FALSE; }
     if (__atomic_load_n(&r.s->state, __ATOMIC_ACQUIRE) == ST_FRESH) {
         pthread_mutex_lock(&r.s->m);
         __atomic_store_n(&r.s->errs[4], 0, __ATOMIC_RELEASE); r.s->connect_err = 0; r.s->peek_err = 0;

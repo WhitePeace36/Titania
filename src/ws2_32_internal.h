@@ -22,6 +22,7 @@
 #include <sys/syscall.h>
 #include <sys/sendfile.h>
 #include <sys/uio.h>
+#include <sys/un.h>
 #include <linux/errqueue.h>
 #include <linux/futex.h>
 #include <ifaddrs.h>
@@ -274,6 +275,12 @@ void abort_waiters_locked(tt_sock *s);
 bool addr_buf_ok(void *wa, int *wlen, int family);
 socklen_t addr_in(const void *wa, int len, sockaddr_storage *out);
 void addr_out(const sockaddr_storage *a, socklen_t alen, void *wa, int *wlen);
+/* AF_UNIX: un_path_in turns the Windows path in ss's sun_path into its host path, in place (h->dirfd: held open
+ * while bind/connect resolve /proc/self/fd/<dirfd>/<name>); 0 or a WSA error. un_path_bound records the bound name */
+struct un_host { sockaddr_un a = {}; socklen_t len = 0; int dirfd = -1; char win[sizeof a.sun_path] = {}; ~un_host() { if (dirfd >= 0) close(dirfd); } };
+int un_path_in(sockaddr_storage &ss, socklen_t &n, un_host *h);
+uint32_t link_local_zone(const in6_addr &a, uint32_t want);   /* 0: no interface (with zone want) has it */
+void un_path_bound(const un_host &h);
 int host_connect(int fd, const sockaddr *a, socklen_t n);
 int sock_connect(tt_sock *s, int fd, const sockaddr *a, socklen_t n);
 tt_sock *adopt(tt_object *o);

@@ -574,7 +574,8 @@ static void winsock_extras(void)
     struct sockaddr_in loc, rem; DWORD ll = sizeof loc, rml = sizeof rem;
     struct timeval tv = { 5, 0 };
     CHECK(WSAConnectByNameA(cc, "127.0.0.1", ps, &ll, (struct sockaddr *)&loc, &rml, (struct sockaddr *)&rem, &tv, NULL));
-    CHECK(rem.sin_port == la.sin_port && rem.sin_addr.s_addr == htonl(INADDR_LOOPBACK) && loc.sin_family == AF_INET && loc.sin_port != 0);
+    /* the local address only: Windows reports port 0 (Wine sock.c test_WSAConnectByName) */
+    CHECK(rem.sin_port == la.sin_port && rem.sin_addr.s_addr == htonl(INADDR_LOOPBACK) && loc.sin_family == AF_INET && loc.sin_port == 0 && loc.sin_addr.s_addr == htonl(INADDR_LOOPBACK));
     SOCKET sc = accept(l2, NULL, NULL);
     CHECK(WSASendDisconnect(cc, NULL) == 0);
     CHECK(recv(sc, b, sizeof b, 0) == 0);   /* the peer sees the end of the stream */

@@ -2326,6 +2326,7 @@ run "wave_1047_aoe3de_bcast_seh: TITANIA_DEBUG #UD ring log throttle (9 sites x 
   n=\$(grep -c 'dispatching exception 0xc000001d' wave1047ud.out); [ \$n -ge 9 ] && [ \$n -le 72 ] || ok=0
   grep -q 'exception 0xc000001d at .* repeated 128 times (identical lines suppressed)' wave1047ud.out || ok=0
   [ \$ok = 1 ] && echo 'WAVE_1047 UD LOG OK' || { echo 'dispatch lines:' \$n; tail -40 wave1047ud.out; }; rm -f wave1047ud.out"
+run "wave_1054_wine_conf_net_crypto (Wave 1054: Wine ws2_32:sock: WSAConnectByName/ByList local port 0, zero-length IP_RTHDR/IPV6_HOPOPTS/IPV6_RTHDR, IPv6 link-local bind zones checked before the host's bind, getpeername/connect/ConnectEx while connecting, AF_UNIX sun_path as a Windows path)" "WAVE_1054 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_1054_wine_conf_net_crypto.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

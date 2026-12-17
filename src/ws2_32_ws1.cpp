@@ -211,7 +211,13 @@ static BOOL connect_by_name(SOCKET h, const char *node, const char *service, DWO
     freeaddrinfo(res);
     if (!ok) { set_wsa(err); return FALSE; }
     set_connected(r.s);
-    if (laddr && llen) { sockaddr_storage ss; socklen_t sl = sizeof ss; getsockname(r.fd, (sockaddr *)&ss, &sl); int n = (int)*llen; addr_out(&ss, sl, laddr, &n); *llen = (DWORD)n; }
+    if (laddr && llen) {
+        sockaddr_storage ss = {}; socklen_t sl = sizeof ss; getsockname(r.fd, (sockaddr *)&ss, &sl);
+        /* Windows reports only the local address: its port is 0 (Wine sock.c test_WSAConnectByName) */
+        if (ss.ss_family == AF_INET) ((sockaddr_in *)&ss)->sin_port = 0;
+        else if (ss.ss_family == AF_INET6) ((sockaddr_in6 *)&ss)->sin6_port = 0;
+        int n = (int)*llen; addr_out(&ss, sl, laddr, &n); *llen = (DWORD)n;
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_WSAConnectByNameA(SOCKET h, const char *node, const char *service, DWORD *llen, void *laddr, DWORD *rlen, void *raddr, const WS_TIMEVAL *tv, void *reserved)
@@ -1685,7 +1691,11 @@ static WINAPI BOOL tt_WSAConnectByList(SOCKET s, WS_SOCKADDR_LIST *list, DWORD *
         if (fn_conn(s, sa, sl) == 0) {
             if (llen && laddr && user_writable(llen, sizeof *llen) && *llen > 0 && user_writable(laddr, *llen) && fn_gsn) {
                 int ln = (int)*llen;
-                if (fn_gsn(s, laddr, &ln) == 0) *llen = (DWORD)ln;
+                if (fn_gsn(s, laddr, &ln) == 0) {
+                    *llen = (DWORD)ln;
+                    uint16_t fam = 0; memcpy(&fam, laddr, sizeof fam);
+                    if (ln >= 4 && (fam == AF_INET || fam == WS_AF_INET6)) memset((char *)laddr + 2, 0, 2);   /* the local address only: port 0, as WSAConnectByName */
+                }
             }
             if (rlen && raddr && user_writable(rlen, sizeof *rlen) && *rlen > 0 && user_writable(raddr, *rlen) && fn_gpn) {
                 int rn = (int)*rlen;

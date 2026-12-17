@@ -379,11 +379,19 @@ static NTSTATUS afd_bind(sref &r, const BYTE *in, ULONG inl, void *out, ULONG ou
     if (outl < (ULONG)need) return STATUS_INVALID_PARAMETER;
     sockaddr_storage ss;
     socklen_t n = addr_in(in + 4, (int)inl - 4, &ss);
+    un_host uh;
+    if (ss.ss_family == AF_UNIX && un_path_in(ss, n, &uh)) return (NTSTATUS)0xC0000141;   /* STATUS_INVALID_ADDRESS */
+    auto *a6 = (sockaddr_in6 *)&ss;   /* a link-local zone no interface has: checked first, as bind() does */
+    if (ss.ss_family == AF_INET6 && IN6_IS_ADDR_LINKLOCAL(&a6->sin6_addr) && unbound(r.s, r.fd) && !(a6->sin6_scope_id = link_local_zone(a6->sin6_addr, a6->sin6_scope_id))) {
+        *completes = true;
+        return (NTSTATUS)0xC0000207;   /* STATUS_INVALID_ADDRESS_COMPONENT (WSAEADDRNOTAVAIL) */
+    }
     int e = bind(r.fd, (sockaddr *)&ss, n) ? errno : 0;
     if (e == EINVAL) return (NTSTATUS)0xC0000238;   /* STATUS_ADDRESS_ALREADY_ASSOCIATED */
     *completes = true;
     if (e) return (NTSTATUS)(e == EADDRINUSE ? 0xC0000043 /* STATUS_SHARING_VIOLATION */ : e == EADDRNOTAVAIL ? 0xC0000207 /* STATUS_INVALID_ADDRESS_COMPONENT */ : errno_status(e));
     mark_bound(r.s, r.fd);
+    if (ss.ss_family == AF_UNIX) un_path_bound(uh);
     socklen_t l = sizeof ss;
     if (!getsockname(r.fd, (sockaddr *)&ss, &l)) {
         char b[sizeof ss]; int bl = sizeof b;

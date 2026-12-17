@@ -2801,3 +2801,11 @@ src/ws2_32_sock.cpp       ^wave_1047_aoe3de_bcast_seh\b
 src/ws2_32_ext.cpp        ^wave_1047_aoe3de_bcast_seh\b
 src/ws2_32_internal.h     ^wave_1047_aoe3de_bcast_seh\b
 src/iphlpapi.cpp          ^wave_1047_aoe3de_bcast_seh\b
+# wave_1054: Wine ws2_32:sock conformance: WSAConnectByName/List local port 0, zero-length IP_RTHDR/IPV6_HOPOPTS, link-local bind zones, connect/ConnectEx under way, AF_UNIX Windows paths
+tests/wave_1054_wine_conf_net_crypto.c ^wave_1054_wine_conf_net_crypto\b
+src/ws2_32.cpp            ^wave_1054_wine_conf_net_crypto\b
+src/ws2_32_sock.cpp       ^wave_1054_wine_conf_net_crypto\b
+src/ws2_32_ext.cpp        ^wave_1054_wine_conf_net_crypto\b
+src/ws2_32_ws1.cpp        ^wave_1054_wine_conf_net_crypto\b
+src/ws2_32_afd.cpp        ^wave_1054_wine_conf_net_crypto\b
+src/ws2_32_internal.h     ^wave_1054_wine_conf_net_crypto\b
