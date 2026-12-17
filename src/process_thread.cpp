@@ -546,7 +546,7 @@ extern "C" volatile int tt_process_exiting;
 volatile int tt_process_exiting;
 static pid_t exit_tid;
 static int exit_code_claimed;
-[[noreturn, gnu::noipa]] static void exit_teardown(int code);
+[[noreturn, gnu::noipa, gnu::no_sanitize_address]] static void exit_teardown(int code);
 /* The teardown runs on a stack of its own: the caller's may be anything the program made (a small heap block it
  * pivoted to, a fiber, an overflowed stack), and the registry save, CRT flush and logging need more than that. (Bug:
  * Black Ops 4 called NtTerminateProcess on a small heap block; the teardown's frames ran 66 KiB below it into live

@@ -36,11 +36,12 @@ static LONG CALLBACK race_veh(EXCEPTION_POINTERS *ep)
 static DWORD WINAPI race_thread(void *bad)
 {
     for (;;) {
+        void *p = bad;
         int v;
 #ifdef _WIN64
-        __asm__ volatile("movl (%%rax), %0" : "=r"(v) : "a"(bad) : "memory");
+        __asm__ volatile("movl (%%rax), %0" : "=r"(v), "+a"(p) : : "memory");
 #else
-        __asm__ volatile("movl (%%eax), %0" : "=r"(v) : "a"(bad) : "memory");
+        __asm__ volatile("movl (%%eax), %0" : "=r"(v), "+a"(p) : : "memory");
 #endif
         (void)v;
     }
