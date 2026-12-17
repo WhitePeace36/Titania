@@ -641,8 +641,8 @@ void tt_ext_notify_printer_change(const WCHAR *printer, DWORD change_bits)
 
 static BOOL add_form_impl(HANDLE hp, DWORD level, const void *pForm, bool wide)
 {
+    if (level != 1 && level != 2) { tt_set_last_error(ERR_INVALID_LEVEL_); return FALSE; }   /* before the handle (Win11 26100) */
     if (!tt_ws_is_valid_handle(hp, nullptr, nullptr, nullptr)) return FALSE;
-    if (level != 1 && level != 2) { tt_set_last_error(ERR_INVALID_LEVEL_); return FALSE; }
     NTSTATUS st = 0;
     if (!pForm || !tt_probe_read_range(pForm, sizeof(form_info_1_), &st)) {
         tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
@@ -1161,7 +1161,8 @@ static BOOL get_spool_dir_impl(const WCHAR *server, const WCHAR *env, DWORD leve
         tt_set_last_error(bad_name ? 123u /* ERROR_INVALID_NAME */ : ERR_INVALID_PRN_NAME_);
         return FALSE;
     }
-    const char16_t *valid_env = tt_ws_validate_env(env, false);
+    /* NULL/"" names the spooler's own (native x64) environment, also for a WOW64 caller (Win11 26100) */
+    const char16_t *valid_env = (env && *env) ? tt_ws_validate_env(env, false) : u"Windows x64";
     if (!valid_env) return FALSE;
     tt_wstr dir = w_of(u"C:\\Windows\\system32\\spool\\") + w_of(sub) + w_of(u"\\") + env_arch_subdir(valid_env);
     if (wide) {

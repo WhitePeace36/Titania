@@ -885,7 +885,7 @@ static WINAPI int tt_wglDescribePixelFormat(HDC dc, int i, UINT n, PFD *p)
 }
 static WINAPI int tt_wglChoosePixelFormat(HDC dc, const PFD *want)
 {
-    (void)dc;
+    if (!valid_dc(dc)) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }   /* as DescribePixelFormat (Win11 26100) */
     if (!gl_ready() || !want) return 0;
     int best = 0, best_score = 1 << 30;
     for (size_t i = 0; i < fmts.size(); i++) {

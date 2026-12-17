@@ -747,10 +747,13 @@ BOOL print_dlg(PRINTDLG_ *pd, bool wide)
 
 /* ================================================================== PrintDlgEx */
 
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 HRESULT print_dlg_ex(PRINTDLGEX_ *pd, bool wide)
 {
     tt_comdlg_set_error(0);
-    if (!pd || pd->lStructSize != sizeof(PRINTDLGEX_)) return E_INVALIDARG_;
+    /* Win11 26100: NULL faults reading lStructSize; a wrong size is E_INVALIDARG with CDERR_STRUCTSIZE */
+    if (!pd) { ULONG_PTR info[2] = { 0, 0 }; tt_RaiseException(0xC0000005u, 0, 2, info); return E_INVALIDARG_; }
+    if (pd->lStructSize != sizeof(PRINTDLGEX_)) { tt_comdlg_set_error(CDERR_STRUCTSIZE); return E_INVALIDARG_; }
     DWORD f = pd->Flags;
     UI("user32", IsWindow, BOOL (WINAPI *)(HWND));
     UI("user32", GetDesktopWindow, HWND (WINAPI *)(void));

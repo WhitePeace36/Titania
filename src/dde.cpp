@@ -15,6 +15,7 @@
 #include "nls.h"
 #include "user.h"
 #include <pthread.h>
+#include <unistd.h>
 #include <wctype.h>
 #include <algorithm>
 #include <memory>
@@ -249,6 +250,7 @@ struct DdeInstance {
     bool filter_on = false;
     UINT cb_state = EC_ENABLEALL_;
     UINT last_error = DMLERR_NO_ERROR_;
+    pid_t tid = 0; /* creating thread: target of errors that name no valid instance */
     bool uninitializing = false;
     HWND srv_hwnd = nullptr;
     std::vector<HANDLE> services;
@@ -303,9 +305,27 @@ static DdeInstance *find_inst_locked(DWORD id)
     return it->second.get();
 }
 
+/* Windows: an error with no valid instance to charge (bad idInst, bad HDDEDATA) lands on every
+ * instance the calling thread created. */
+static void set_thread_err_locked(UINT err)
+{
+    pid_t tid = gettid();
+    for (auto &kv : instances)
+        if (kv.second && !kv.second->uninitializing && kv.second->tid == tid) kv.second->last_error = err;
+}
+
 static void set_inst_err_locked(DWORD id, UINT err)
 {
     if (DdeInstance *in = find_inst_locked(id)) in->last_error = err;
+    else set_thread_err_locked(err);
+}
+
+/* Entry-point instance lookup: an invalid idInst fails with DMLERR_INVALIDPARAMETER. */
+static DdeInstance *find_inst_or_err_locked(DWORD id)
+{
+    DdeInstance *in = find_inst_locked(id);
+    if (!in) set_thread_err_locked(DMLERR_INVALIDPARAMETER_);
+    return in;
 }
 
 static DdeString *find_hsz_locked(HANDLE h)
@@ -1264,6 +1284,7 @@ static UINT dde_init_common(DWORD *pidInst, PFNCALLBACK_ pfnCallback, DWORD afCm
     in->filter_on = (afCmd & APPCMD_FILTERINITS_) != 0;
     in->cb_state = EC_ENABLEALL_;
     in->last_error = DMLERR_NO_ERROR_;
+    in->tid = gettid();
     instances[id] = std::move(in);
     pthread_mutex_unlock(&dde_lock);
 
@@ -1288,7 +1309,7 @@ static WINAPI BOOL tt_DdeUninitialize(DWORD idInst)
     std::vector<HANDLE> held_hszs;
 
     pthread_mutex_lock(&dde_lock);
-    DdeInstance *in = find_inst_locked(idInst);
+    DdeInstance *in = find_inst_or_err_locked(idInst);
     if (!in) {
         pthread_mutex_unlock(&dde_lock);
         return FALSE;
@@ -1392,7 +1413,7 @@ static WINAPI BOOL tt_DdeEnableCallback(DWORD idInst, HANDLE hConv, UINT wCmd)
     }
 
     pthread_mutex_lock(&dde_lock);
-    DdeInstance *in = find_inst_locked(idInst);
+    DdeInstance *in = find_inst_or_err_locked(idInst);
     if (!in) {
         pthread_mutex_unlock(&dde_lock);
         return FALSE;
@@ -1461,7 +1482,7 @@ static WINAPI HANDLE tt_DdeCreateStringHandleW(DWORD idInst, LPCWSTR psz, int iC
     memcpy(str.data(), psz, len * sizeof(WCHAR));
 
     pthread_mutex_lock(&dde_lock);
-    DdeInstance *in = find_inst_locked(idInst);
+    DdeInstance *in = find_inst_or_err_locked(idInst);
     if (!in) {
         pthread_mutex_unlock(&dde_lock);
         return nullptr;
@@ -1507,7 +1528,7 @@ static WINAPI BOOL tt_DdeKeepStringHandle(DWORD idInst, HANDLE hsz)
 {
     if (!hsz) return TRUE;
     pthread_mutex_lock(&dde_lock);
-    DdeInstance *in = find_inst_locked(idInst);
+    DdeInstance *in = find_inst_or_err_locked(idInst);
     if (!in) {
         pthread_mutex_unlock(&dde_lock);
         return FALSE;
@@ -1528,7 +1549,7 @@ static WINAPI BOOL tt_DdeFreeStringHandle(DWORD idInst, HANDLE hsz)
 {
     if (!hsz) return TRUE;
     pthread_mutex_lock(&dde_lock);
-    DdeInstance *in = find_inst_locked(idInst);
+    DdeInstance *in = find_inst_or_err_locked(idInst);
     if (!in) {
         pthread_mutex_unlock(&dde_lock);
         return FALSE;
@@ -1565,14 +1586,17 @@ static WINAPI DWORD tt_DdeQueryStringW(DWORD idInst, HANDLE hsz, LPWSTR psz, DWO
 
     std::u16string text;
     pthread_mutex_lock(&dde_lock);
-    DdeInstance *in = find_inst_locked(idInst);
+    DdeInstance *in = find_inst_or_err_locked(idInst);
     if (!in) {
         pthread_mutex_unlock(&dde_lock);
         return 0;
     }
     if (!hsz) {
+        /* Windows reads the NULL HSZ as an empty string and returns its size in bytes (Win11 26100). */
         pthread_mutex_unlock(&dde_lock);
-        return 0;
+        WCHAR nul = 0;
+        if (psz && cchMax && tt_mem_writable(psz, sizeof nul)) memcpy(psz, &nul, sizeof nul);
+        return sizeof(WCHAR);
     }
     DdeString *s = find_hsz_locked(hsz);
     if (!s) {
@@ -1612,14 +1636,16 @@ static WINAPI DWORD tt_DdeQueryStringA(DWORD idInst, HANDLE hsz, LPSTR psz, DWOR
 
     std::u16string text;
     pthread_mutex_lock(&dde_lock);
-    DdeInstance *in = find_inst_locked(idInst);
+    DdeInstance *in = find_inst_or_err_locked(idInst);
     if (!in) {
         pthread_mutex_unlock(&dde_lock);
         return 0;
     }
     if (!hsz) {
+        /* Same as DdeQueryStringW: an empty string, size in bytes. */
         pthread_mutex_unlock(&dde_lock);
-        return 0;
+        if (psz && cchMax && tt_mem_writable(psz, 1)) psz[0] = 0;
+        return 1;
     }
     DdeString *s = find_hsz_locked(hsz);
     if (!s) {
@@ -1691,7 +1717,7 @@ static WINAPI HANDLE tt_DdeCreateDataHandle(DWORD idInst, BYTE *pSrc, DWORD cb, 
     }
 
     pthread_mutex_lock(&dde_lock);
-    DdeInstance *in = find_inst_locked(idInst);
+    DdeInstance *in = find_inst_or_err_locked(idInst);
     if (!in) {
         pthread_mutex_unlock(&dde_lock);
         return nullptr;
@@ -1732,6 +1758,7 @@ static WINAPI DWORD tt_DdeGetData(HANDLE hData, BYTE *pDst, DWORD cbMax, DWORD c
     pthread_mutex_lock(&dde_lock);
     DdeData *d = find_data_locked(hData);
     if (!d) {
+        set_thread_err_locked(DMLERR_INVALIDPARAMETER_);
         pthread_mutex_unlock(&dde_lock);
         return 0;
     }
@@ -1825,7 +1852,7 @@ static WINAPI HANDLE tt_DdeNameService(DWORD idInst, HANDLE hsz1, HANDLE hsz2, U
     std::vector<HANDLE> held_hszs;
 
     pthread_mutex_lock(&dde_lock);
-    DdeInstance *in = find_inst_locked(idInst);
+    DdeInstance *in = find_inst_or_err_locked(idInst);
     if (!in) {
         pthread_mutex_unlock(&dde_lock);
         return nullptr;
@@ -1939,7 +1966,7 @@ static WINAPI HANDLE tt_DdeConnect(DWORD idInst, HANDLE hszService, HANDLE hszTo
     std::vector<DWORD> candidates;
 
     pthread_mutex_lock(&dde_lock);
-    DdeInstance *in = find_inst_locked(idInst);
+    DdeInstance *in = find_inst_or_err_locked(idInst);
     if (!in) {
         pthread_mutex_unlock(&dde_lock);
         return nullptr;
@@ -1987,7 +2014,7 @@ static WINAPI HANDLE tt_DdeConnectList(DWORD idInst, HANDLE hszService, HANDLE h
     std::vector<DWORD> candidates;
 
     pthread_mutex_lock(&dde_lock);
-    DdeInstance *in = find_inst_locked(idInst);
+    DdeInstance *in = find_inst_or_err_locked(idInst);
     if (!in) {
         pthread_mutex_unlock(&dde_lock);
         return nullptr;
@@ -2509,7 +2536,7 @@ static WINAPI BOOL tt_DdePostAdvise(DWORD idInst, HANDLE hszTopic, HANDLE hszIte
     std::vector<AdvJob> jobs;
 
     pthread_mutex_lock(&dde_lock);
-    DdeInstance *srv = find_inst_locked(idInst);
+    DdeInstance *srv = find_inst_or_err_locked(idInst);
     if (!srv) {
         pthread_mutex_unlock(&dde_lock);
         return FALSE;
@@ -2644,7 +2671,7 @@ static WINAPI BOOL tt_DdeAbandonTransaction(DWORD idInst, HANDLE hConv, DWORD id
 {
     (void)idTransaction;
     pthread_mutex_lock(&dde_lock);
-    DdeInstance *in = find_inst_locked(idInst);
+    DdeInstance *in = find_inst_or_err_locked(idInst);
     if (!in) {
         pthread_mutex_unlock(&dde_lock);
         return FALSE;

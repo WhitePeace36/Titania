@@ -1249,6 +1249,7 @@ static WINAPI DWORD tt_NetApiBufferReallocate(LPVOID OldBuffer, DWORD NewByteCou
 {
     if (!NewBuffer) return ERROR_INVALID_PARAMETER;
     if (!tt_mem_writable(NewBuffer, sizeof(LPVOID))) return ERROR_NOACCESS;
+    if (!OldBuffer && !NewByteCount) { *NewBuffer = nullptr; return NERR_Success_; }   /* no buffer, also from NULL (Win11 26100) */
     if (!OldBuffer) return tt_NetApiBufferAllocate(NewByteCount, NewBuffer);
     if (tt_heap_size(OldBuffer) == (size_t)-1) return ERROR_INVALID_PARAMETER;
     if (NewByteCount == 0) {

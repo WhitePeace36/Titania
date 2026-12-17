@@ -151,6 +151,7 @@ static WINAPI NTSTATUS tt_RtlIsNormalizedString(ULONG form, const WCHAR *src, in
 static int idn(bool to_ascii, DWORD flags, const WCHAR *src, int srclen, WCHAR *dst, int dstlen)
 {
     if (!src || srclen < -1 || dstlen < 0 || (dstlen && !dst)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+    if (flags & ~0xFu) { tt_set_last_error(1004 /* ERROR_INVALID_FLAGS */); return 0; }   /* Win11 26100 */
     if (!srclen) { tt_set_last_error(ERROR_INVALID_NAME_); return 0; }
     size_t probed = 0;
     if (srclen < 0) {
@@ -166,6 +167,11 @@ static int idn(bool to_ascii, DWORD flags, const WCHAR *src, int srclen, WCHAR *
         /* ASCII without STD3 checks: unchanged unless it holds xn-- labels to decode */
         bool puny = false;
         for (int i = 0; i + 3 < n; i++) if ((src[i] | 0x20) == 'x' && (src[i + 1] | 0x20) == 'n' && src[i + 2] == '-' && src[i + 3] == '-') { puny = true; break; }
+        /* ToASCII's DNS limit: a label of at most 63 characters (Win11 26100: ERROR_INVALID_NAME) */
+        for (int i = 0, run = 0; to_ascii && i < n; i++) {
+            run = src[i] == '.' ? 0 : run + 1;
+            if (run > 63) { tt_set_last_error(ERROR_INVALID_NAME_); return 0; }
+        }
         if (to_ascii || !puny) {
             buf.assign(src, src + n);
             out = n;

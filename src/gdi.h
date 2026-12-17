@@ -161,6 +161,7 @@ void tt_mf_patblt(gdi_dc *dc, int x, int y, int w, int h, DWORD rop);
 void tt_mf_dib(gdi_dc *dc, int x, int y, int w, int h, int sx, int sy, int sw, int sh, const void *bits, const void *bih, UINT usage, DWORD rop);
 void tt_mf_blt(gdi_dc *dc, int x, int y, int w, int h, HDC src, int sx, int sy, int sw, int sh, DWORD rop, bool stretch = true);
 void tt_mf_path(gdi_dc *dc, uint32_t rec_type, int arg = 0, bool has_arg = false);
+void tt_mf_path_bounds(gdi_dc *dc, uint32_t rec_type);
 void tt_mf_layout(gdi_dc *dc, DWORD layout);
 bool tt_mf_comment(gdi_dc *dc, UINT n, const BYTE *data);   /* EMF only (n readable bytes); false: too big */
 void tt_mf_text(gdi_dc *dc, int x, int y, UINT opts, const RECT *rc, const WCHAR *str, int n, const int *dx, const int *syn_dx = nullptr, const RECT *bounds = nullptr);

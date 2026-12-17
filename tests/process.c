@@ -5126,7 +5126,7 @@ static void test_parent_sysinfo_toolhelp(void)
     pii.Pid = (HANDLE)(ULONG_PTR)ppid;
     pii.ImageName.Length = 0; pii.ImageName.MaximumLength = 0; pii.ImageName.Buffer = NULL;
     ULONG ret = 0;
-    CHECK(pQsi(88, &pii, sizeof pii, &ret) == (NTSTATUS_)0xC0000004 && pii.ImageName.MaximumLength > 4);
+    CHECK(pQsi(88, &pii, sizeof pii, &ret) == (NTSTATUS_)0xC0000004 && (sizeof(void *) == 4 ? pii.ImageName.MaximumLength == 0 : pii.ImageName.MaximumLength > 4));   /* (WoW64: nothing copied back) */
     WCHAR nb[512];
     pii.ImageName.Buffer = nb; pii.ImageName.MaximumLength = sizeof nb;
     CHECK(pQsi(88, &pii, sizeof pii, &ret) == 0 && pii.ImageName.Length > 0 && !wcsncmp(nb, L"\\Device\\", 8));

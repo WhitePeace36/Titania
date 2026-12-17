@@ -321,8 +321,13 @@ static void test_psapi(void)
           "EnumProcesses oversized cb succeeds");
     HMODULE mods[4]; DWORD mneed = 0;
     SetLastError(0);
+#ifdef _WIN64
     CHECK(!pEpmx(GetCurrentProcess(), mods, sizeof mods, &mneed, 0x40u) && GetLastError() == ERROR_INVALID_PARAMETER,
           "EnumProcessModulesEx filter=0x40 -> GLE=87");
+#else   /* WoW64 does not check a 32-bit caller's filter (Win11 26100, sweep 56) */
+    CHECK(pEpmx(GetCurrentProcess(), mods, sizeof mods, &mneed, 0x40u) && mneed >= sizeof(HMODULE),
+          "EnumProcessModulesEx filter=0x40 succeeds under WoW64");
+#endif
     SetLastError(0);
     CHECK(!pEpmx((HANDLE)(uintptr_t)0xfff4, mods, sizeof mods, &mneed, 0x7f55aa55u) && GetLastError() == ERROR_INVALID_HANDLE,
           "EnumProcessModulesEx filter=0x7f55aa55 passes filter check -> GLE=6");

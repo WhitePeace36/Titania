@@ -2266,6 +2266,7 @@ run "wave_999 (Wave 999: Deep Audit #17 Part 1 Clipboard/OleClip/OleDrag/Menu/DC
 run "wave_1001_sweep53_54 (Wave 1001: Win11 26100 Sweep 53/54 parity for WinHTTP/pipe APC+IOCP/RaiseException/DuplicateHandle/jobs/file sections/delete-pending)" "WAVE_1001 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_1001_sweep53_54.exe
 run "wave_1002_ntlm_cab (Wave 1002: NTLM fails honestly against non-loopback servers; cabinet names read in blocks)" "WAVE_1002 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_1002_ntlm_cab.exe
 run "wave_1002_sweep57_58 (Wave 1002: Win11 26100 parity, Sweep Packs 57/58)" "WAVE_1002 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_1002_sweep57_58.exe
+run "wave_1003_sweep55_56 (Wave 1003: Win11 26100 Sweep 55/56 parity: DDE, clipboard, printing, GDI paths, d3dcompiler, RPC, IDN, console, psapi/toolhelp)" "WAVE_1003 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_1003_sweep55_56.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

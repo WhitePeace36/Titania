@@ -548,6 +548,17 @@ void tt_mf_path(gdi_dc *dc, uint32_t rec_type, int arg, bool has_arg)
     if (has_arg) put32(m->d, (uint32_t)arg);
     end(m, s);
 }
+/* EMR_FILLPATH / EMR_STROKEANDFILLPATH / EMR_STROKEPATH: rclBounds then nothing
+ * shortcut: empty bounds (the EMF DC keeps no path geometry), compute the stroked path's bounds when a program needs them */
+void tt_mf_path_bounds(gdi_dc *dc, uint32_t rec_type)
+{
+    gdi_mf *m = dc->mf;
+    if (!m || !m->emf) return;
+    size_t s;
+    begin(m, rec_type, 0, &s);
+    for (int32_t v : { 0, 0, -1, -1 }) put32(m->d, (uint32_t)v);
+    end(m, s);
+}
 void tt_mf_layout(gdi_dc *dc, DWORD layout)
 {
     gdi_mf *m = dc->mf;
@@ -939,6 +950,7 @@ struct gdi_fns {
     F(CombineTransform, BOOL (WINAPI *)(XFORM_ *, const XFORM_ *, const XFORM_ *)); F(SetMapperFlags, DWORD (WINAPI *)(HDC, DWORD));
     F(BeginPath, BOOL (WINAPI *)(HDC)); F(EndPath, BOOL (WINAPI *)(HDC)); F(CloseFigure, BOOL (WINAPI *)(HDC)); F(FillPath, BOOL (WINAPI *)(HDC));
     F(StrokePath, BOOL (WINAPI *)(HDC)); F(StrokeAndFillPath, BOOL (WINAPI *)(HDC)); F(AbortPath, BOOL (WINAPI *)(HDC)); F(SelectClipPath, BOOL (WINAPI *)(HDC, int));
+    F(FlattenPath, BOOL (WINAPI *)(HDC)); F(WidenPath, BOOL (WINAPI *)(HDC));
     F(GdiGradientFill, BOOL (WINAPI *)(HDC, void *, ULONG, void *, ULONG, ULONG));
     F(GdiAlphaBlend, BOOL (WINAPI *)(HDC, int, int, int, int, HDC, int, int, int, int, BLENDFUNCTION_));
     F(CreateCompatibleDC, HDC (WINAPI *)(HDC)); F(DeleteDC, BOOL (WINAPI *)(HDC));
@@ -1203,14 +1215,17 @@ static WINAPI BOOL tt_PlayEnhMetaFileRecord(HDC h, HGDIOBJ *table, const void *r
         if (mode > 2 || need > size) return FALSE;
         return g.GdiGradientFill(h, (void *)(p + 28), nv, (void *)(p + 28 + (size_t)nv * 16), nt, mode);
     }
-    case 59: g.BeginPath(h); break;
-    case 60: g.EndPath(h); break;
-    case 61: g.CloseFigure(h); break;
-    case 62: g.FillPath(h); break;
-    case 63: g.StrokeAndFillPath(h); break;
-    case 64: g.StrokePath(h); break;
-    case 67: g.SelectClipPath(h, L(0)); break;
-    case 68: g.AbortPath(h); break;
+    /* path records: a call that fails in this path state fails the record (and PlayEnhMetaFile) */
+    case 59: return g.BeginPath(h);
+    case 60: return g.EndPath(h);
+    case 61: return g.CloseFigure(h);
+    case 62: return g.FillPath(h);
+    case 63: return g.StrokeAndFillPath(h);
+    case 64: return g.StrokePath(h);
+    case 65: return g.FlattenPath(h);
+    case 66: return g.WidenPath(h);
+    case 67: return g.SelectClipPath(h, L(0));
+    case 68: return g.AbortPath(h);
     case 2: case 3: case 4: case 5: case 6: case 85: case 86: case 87: case 88: case 89: {   /* poly*, 32- and 16-bit points */
         bool small = type >= 85;
         uint64_t n = (uint32_t)L(4);
@@ -1418,7 +1433,12 @@ static BOOL enum_emf(HDC h, HGDIOBJ hemf, emfenumproc_t fn, LPARAM lp, const REC
     for (HGDIOBJ o : table) if (o) g.DeleteObject(o);
     return ok;
 }
-static WINAPI int play_emf_proc(HDC h, HGDIOBJ *t, const void *rec, int n, LPARAM) { tt_PlayEnhMetaFileRecord(h, t, rec, (UINT)n); return 1; }
+/* Windows plays on past a failing record; PlayEnhMetaFile then returns FALSE */
+static WINAPI int play_emf_proc(HDC h, HGDIOBJ *t, const void *rec, int n, LPARAM lp)
+{
+    if (!tt_PlayEnhMetaFileRecord(h, t, rec, (UINT)n)) *(BOOL *)lp = FALSE;
+    return 1;
+}
 static WINAPI BOOL tt_EnumEnhMetaFile(HDC h, HGDIOBJ hemf, emfenumproc_t fn, LPARAM lp, const RECT *r)
 {
     if (!fn) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -1429,7 +1449,8 @@ static WINAPI BOOL tt_PlayEnhMetaFile(HDC h, HGDIOBJ hemf, const RECT *r)
 {
     if (!gdi_get_dc(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!r) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    return enum_emf(h, hemf, play_emf_proc, 0, r);
+    BOOL all = TRUE;
+    return enum_emf(h, hemf, play_emf_proc, (LPARAM)&all, r) && all;
 }
 
 /* ---------------------------------------------------------------- conversions */

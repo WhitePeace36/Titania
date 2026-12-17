@@ -3818,8 +3818,9 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
     /* the directory of the file it stands for: a 32-bit process's builtins are SysWOW64's, as Windows names them in a WOW64
      * process (bug: system32 there, while GetSystemWow64Directory and the files on disk say SysWOW64) */
     extern bool tt_builtin_in_wbem(const char *lname);   /* builtin_programs.cpp: WMI's in system32\wbem, as on Windows */
+    /* kernel32's name is upper case on Windows (KERNEL32.DLL: GetModuleBaseName, the PEB's loader list) */
     snprintf(wp, sizeof wp, TT_64 ? "C:\\windows\\system32\\%s%s" : "C:\\windows\\SysWOW64\\%s%s",
-             tt_builtin_in_wbem(lname_noext) ? "wbem\\" : "", m->name);
+             tt_builtin_in_wbem(lname_noext) ? "wbem\\" : "", strcmp(m->name, "kernel32.dll") ? m->name : "KERNEL32.DLL");
     char *sf = stands_for ? tt_unix_to_win(stands_for) : nullptr;   /* the game's file it replaces: GetModuleFileName names that */
     m->win_path = tt_u2w(sf ? sf : wp, -1);
     free(sf);

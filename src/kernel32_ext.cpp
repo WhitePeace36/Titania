@@ -1230,7 +1230,7 @@ static void wide_from_ascii(WCHAR *dst, const char *src, size_t cap) { size_t i 
 static bool collect_remote_modules(DWORD pid, std::vector<MODULEENTRY32W_> &out, DWORD *err_out)
 {
     int scope = tt_process_scope(pid);
-    if (scope == TT_SCOPE_NONE) { *err_out = ERROR_INVALID_PARAMETER; return false; }
+    if (scope == TT_SCOPE_NONE) { *err_out = tt_system_process(pid) ? ERROR_ACCESS_DENIED : ERROR_INVALID_PARAMETER; return false; }   /* (System: as OpenProcess(4)) */
     if (scope == TT_SCOPE_HOST) { *err_out = ERROR_ACCESS_DENIED; return false; }
     typedef HANDLE (WINAPI *op_t)(DWORD, BOOL, DWORD);
     typedef BOOL (WINAPI *rpm_t)(HANDLE, const void *, void *, SIZE_T, SIZE_T *);
@@ -1407,7 +1407,8 @@ static snapshot *snap(HANDLE h, tt::Ref &ref)
 static WINAPI BOOL tt_Process32NextW(HANDLE h, PROCESSENTRY32W_ *pe)
 {
     tt::Ref r; snapshot *s = snap(h, r);
-    if (!s || !pe || pe->dwSize < sizeof *pe) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (!s || !pe) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (pe->dwSize < sizeof *pe) return set_error_ret(ERROR_BAD_LENGTH, FALSE);   /* (Windows: 24, not 87) */
     if (s->pi >= s->nprocs) return set_error_ret(ERROR_NO_MORE_FILES, FALSE);
     *pe = s->procs[s->pi++];
     return TRUE;
@@ -1415,7 +1416,8 @@ static WINAPI BOOL tt_Process32NextW(HANDLE h, PROCESSENTRY32W_ *pe)
 static WINAPI BOOL tt_Process32FirstW(HANDLE h, PROCESSENTRY32W_ *pe) { tt::Ref r; snapshot *s = snap(h, r); if (s) s->pi = 0; return tt_Process32NextW(h, pe); }
 static WINAPI BOOL tt_Process32Next(HANDLE h, PROCESSENTRY32_ *pe)
 {
-    if (!pe || pe->dwSize < sizeof *pe) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (!pe) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (pe->dwSize < sizeof *pe) return set_error_ret(ERROR_BAD_LENGTH, FALSE);
     PROCESSENTRY32W_ w; w.dwSize = sizeof w;
     if (!tt_Process32NextW(h, &w)) return FALSE;
     memcpy(pe, &w, offsetof(PROCESSENTRY32W_, szExeFile)); pe->dwSize = sizeof *pe;
@@ -1426,7 +1428,8 @@ static WINAPI BOOL tt_Process32First(HANDLE h, PROCESSENTRY32_ *pe) { tt::Ref r;
 static WINAPI BOOL tt_Module32NextW(HANDLE h, MODULEENTRY32W_ *me)
 {
     tt::Ref r; snapshot *s = snap(h, r);
-    if (!s || !me || me->dwSize < sizeof *me) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (!s || !me) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (me->dwSize < sizeof *me) return set_error_ret(ERROR_BAD_LENGTH, FALSE);
     if (s->mi >= s->nmods) return set_error_ret(ERROR_NO_MORE_FILES, FALSE);
     *me = s->mods[s->mi++];
     return TRUE;
@@ -1434,7 +1437,8 @@ static WINAPI BOOL tt_Module32NextW(HANDLE h, MODULEENTRY32W_ *me)
 static WINAPI BOOL tt_Module32FirstW(HANDLE h, MODULEENTRY32W_ *me) { tt::Ref r; snapshot *s = snap(h, r); if (s) s->mi = 0; return tt_Module32NextW(h, me); }
 static WINAPI BOOL tt_Module32Next(HANDLE h, MODULEENTRY32_ *me)
 {
-    if (!me || me->dwSize < sizeof *me) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (!me) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (me->dwSize < sizeof *me) return set_error_ret(ERROR_BAD_LENGTH, FALSE);
     MODULEENTRY32W_ w; w.dwSize = sizeof w;
     if (!tt_Module32NextW(h, &w)) return FALSE;
     memcpy(me, &w, offsetof(MODULEENTRY32W_, szModule)); me->dwSize = sizeof *me;
@@ -1446,7 +1450,8 @@ static WINAPI BOOL tt_Module32First(HANDLE h, MODULEENTRY32_ *me) { tt::Ref r; s
 static WINAPI BOOL tt_Thread32Next(HANDLE h, THREADENTRY32_ *te)
 {
     tt::Ref r; snapshot *s = snap(h, r);
-    if (!s || !te || te->dwSize < sizeof *te) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (!s || !te) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (te->dwSize < sizeof *te) return set_error_ret(ERROR_BAD_LENGTH, FALSE);
     if (s->ti >= s->nthreads) return set_error_ret(ERROR_NO_MORE_FILES, FALSE);
     *te = s->threads[s->ti++];
     return TRUE;
@@ -1457,7 +1462,8 @@ static WINAPI BOOL tt_Heap32ListNext(HANDLE h, HEAPLIST32_ *hl)
 {
     tt::Ref r; snapshot *s = snap(h, r);
     if (!s) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
-    if (!hl || hl->dwSize < sizeof *hl) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (!hl) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (hl->dwSize < sizeof *hl) return set_error_ret(ERROR_BAD_LENGTH, FALSE);
     if (s->hi >= s->nheaps) return set_error_ret(ERROR_NO_MORE_FILES, FALSE);
     *hl = s->heaps[s->hi++];
     return TRUE;
@@ -1639,7 +1645,10 @@ static DWORD psapi_module_filename_w(HANDLE p, HMODULE h, WCHAR *buf, DWORD len)
     }
     typedef DWORD (WINAPI *gmfn_fn)(HMODULE, WCHAR *, DWORD);
     K32(gmfn, gmfn_fn, "GetModuleFileNameW");
-    return gmfn ? gmfn(h, buf, len) : 0;
+    DWORD n = gmfn ? gmfn(h, buf, len) : 0;
+    /* psapi walks the target's loader list: a module that is not in it is a bad handle, not ERROR_MOD_NOT_FOUND */
+    if (!n && tt_get_last_error() == ERROR_MOD_NOT_FOUND) tt_set_last_error(ERROR_INVALID_HANDLE);
+    return n;
 }
 static WINAPI DWORD tt_K32GetModuleFileNameExW(HANDLE p, HMODULE h, WCHAR *buf, DWORD len)
 {
@@ -1705,7 +1714,8 @@ static WINAPI DWORD tt_K32GetProcessImageFileNameA(HANDLE p, char *buf, DWORD le
 }
 static WINAPI BOOL tt_K32EnumProcessModulesEx(HANDLE p, HMODULE *mods, DWORD cb, DWORD *needed, DWORD filter)
 {
-    if (filter != 0 && (filter & 3u) == 0) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    /* (a 32-bit caller's filter goes unchecked: Win11 26100 WoW64 lists the modules for 0x10) */
+    if (TT_64 && filter != 0 && (filter & 3u) == 0) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     if (!psapi_check_proc(p)) return FALSE;
     std::vector<HMODULE> list;
     {

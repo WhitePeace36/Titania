@@ -329,8 +329,10 @@ NTSTATUS process_id_info(void *buf, ULONG len, ULONG *ret)
     img = nt_image_name(img);
     USHORT need = (USHORT)(img.size() * 2 + 2);
     if (pi.ImageName.MaximumLength < need) {
+#if TT_64   /* (the WoW64 thunk copies the structure back only on success: MaximumLength stays the caller's) */
         pi.ImageName.MaximumLength = need;
         memcpy(buf, &pi, sizeof pi);
+#endif
         return ST_INFO_LENGTH_MISMATCH;
     }
     pi.ImageName.Length = (USHORT)(need - 2);

@@ -11,7 +11,7 @@
  *      CompositeMoniker Enum::Next(0)/Clone(E_NOTIMPL)/marshal roundtrip, ROT flags=0 vs ALLOWANYCLIENT
  *   8. DataCache / DefaultHandler / OleCreateStaticFromData: DVASPECT_ICON validation, InitNew already-init,
  *      UpdateCache ADVF_NODATA/UPDFCACHE_IFBLANK, DefaultHandler not-running HRESULTs, static picture CLSID
- *   9. OLE clipboard: OleSetClipboard uninit -> CO_E_NOTINITIALIZED, OleSetClipboard(NULL) clears owner,
+ *   9. OLE clipboard: OleSetClipboard uninit -> CO_E_NOTINITIALIZED, OleSetClipboard(NULL) empties (OLE window owns),
  *      OleFlushClipboard uninit -> E_FAIL, cross-thread STA clipboard reuse (no deadlock/timeout)
  *  10. User marshal: SNB_UserSize/Marshal/Unmarshal/Free (NULL & non-NULL)
  */
@@ -453,7 +453,10 @@ int main(void)
         CHK(pOleSetClipboard(d0) == S_OK, "OleSetClipboard(main) failed");
         IDataObject_Release(d0);
         CHK(pOleSetClipboard(NULL) == S_OK, "OleSetClipboard(NULL) failed");
-        CHK(GetClipboardOwner() == NULL, "GetClipboardOwner after OleSetClipboard(NULL) should be NULL");
+        /* Win11 26100: the emptied clipboard stays owned by OLE's clipboard window; let go of it so the
+         * STA threads' EmptyClipboard never waits on WM_DESTROYCLIPBOARD to this non-pumping thread */
+        CHK(GetClipboardOwner() != NULL, "GetClipboardOwner after OleSetClipboard(NULL) should be OLE's window");
+        CHK(OpenClipboard(NULL) && EmptyClipboard() && CloseClipboard(), "empty clipboard with NULL owner failed");
 
         ClipThrArg a1 = { pOleInitialize, pOleUninitialize, pOleSetClipboard, pOleFlushClipboard, "first", E_FAIL };
         HANDLE t1 = CreateThread(NULL, 0, sta_clip_thread, &a1, 0, NULL);

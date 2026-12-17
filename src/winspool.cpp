@@ -689,9 +689,9 @@ static BOOL open_printer(const WCHAR *name, HANDLE *out, const printer_defaults_
     if (!out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     *out = nullptr;
     prn_handle *h = new prn_handle();
-    if (!name || !*name) h->server = true;   /* the local print server */
+    if (!name) h->server = true;   /* the local print server (Win11 26100: "" is no printer name, 1801) */
     else {
-        if (!tt_printer_devmode(name, def ? def->pDevMode : nullptr, wide, &h->dm) || !tt_printer_find(name, &h->p)) { delete h; tt_set_last_error(ERROR_INVALID_PRINTER_NAME_); return FALSE; }
+        if (!*name || !tt_printer_devmode(name, def ? def->pDevMode : nullptr, wide, &h->dm) || !tt_printer_find(name, &h->p)) { delete h; tt_set_last_error(ERROR_INVALID_PRINTER_NAME_); return FALSE; }
     }
     { tt::ScopedLock g(handles_mu); handles.insert(h); }
     *out = (HANDLE)h;

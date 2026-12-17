@@ -90,9 +90,8 @@ Protseq protseq_of(const std::string &p, DWORD *st)
 {
     std::string l = lower(p);
     for (int i = PS_LRPC; i <= PS_TCP; i++) if (l == PROTSEQ_NAME[i]) return (Protseq)i;
-    if (l == "ncadg_ip_udp" || l == "ncacn_http" || l == "ncacn_spx" || l == "ncacn_nb_tcp" || l == "ncacn_dnet_nsp" ||
-        l == "ncadg_ipx" || l == "ncacn_at_dsp" || l == "ncacn_vns_spp" || l == "ncadg_mq" || l == "ncacn_hvsocket")
-        *st = RPC_S_PROTSEQ_NOT_SUPPORTED;
+    /* a well-formed one we lack (ncadg_ip_udp, ncacn_http, ..., also unknown ones: Win11 26100) is not supported */
+    if (!l.compare(0, 6, "ncacn_") || !l.compare(0, 6, "ncadg_")) *st = RPC_S_PROTSEQ_NOT_SUPPORTED;
     else *st = RPC_S_INVALID_RPC_PROTSEQ;
     return PS_NONE;
 }
@@ -956,8 +955,9 @@ DWORD tt_rpc_auto_binding(const RPC_INTERFACE_ *itf, void **out)
 
 static DWORD compose_common(const std::string &obj, const std::string &ps, const std::string &addr, const std::string &ep, const std::string &opt, std::string *out)
 {
-    if (!obj.empty()) { GUID g; if (!parse_guid(obj, &g)) return 1705 /* RPC_S_INVALID_STRING_UUID */; }
-    *out = compose(obj, ps, addr, ep, opt);
+    GUID g = nil_uuid;
+    if (!obj.empty() && !parse_guid(obj, &g)) return 1705 /* RPC_S_INVALID_STRING_UUID */;
+    *out = compose(g == nil_uuid ? std::string() : obj, ps, addr, ep, opt);   /* the nil UUID is left out (Win11 26100) */
     return 0;
 }
 static WINAPI LONG tt_RpcStringBindingComposeA(const char *obj, const char *ps, const char *addr, const char *ep, const char *opt, char **out)
@@ -1009,7 +1009,8 @@ static LONG from_string(const std::string &sb, void **out)
     if (st) return (LONG)st;
     Protseq ps = protseq_of(p, &st);
     if (ps == PS_NONE) return (LONG)st;
-    if (!e.empty() && !endpoint_valid(ps, e)) return RPC_S_INVALID_ENDPOINT_FORMAT;
+    /* Win11 26100 takes a pipe name without \pipe\ here (the connection fails later) */
+    if (!e.empty() && ps != PS_NP && !endpoint_valid(ps, e)) return RPC_S_INVALID_ENDPOINT_FORMAT;
     Binding *b = new Binding;
     b->protseq = p; b->addr = a; b->endpoint = e; b->options = x;
     if (!o.empty()) parse_guid(o, &b->object);

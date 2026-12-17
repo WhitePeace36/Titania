@@ -115,7 +115,8 @@ UINT cf_ole_private;
 UINT cf_data_object;
 class ClipData;
 ClipData *cached_clip_data;        /* live OleGetClipboard snapshot for cached_clip_seq (non-owning) */
-DWORD cached_clip_seq;
+DWORD cached_clip_seq;             /* clipboard sequence number OleGetClipboard last read with the clipboard open */
+bool cached_clip_seq_valid;
 
 UINT ole_private_format()
 {
@@ -686,28 +687,32 @@ static WINAPI HRESULT tt_OleSetClipboard(IDataObject_ *data)
     U32(OpenClipboard, BOOL (WINAPI *)(HWND));
     U32(EmptyClipboard, BOOL (WINAPI *)(void));
     U32(CloseClipboard, BOOL (WINAPI *)(void));
-    U32(GetClipboardOwner, HWND (WINAPI *)(void));
     U32(SetClipboardData, HANDLE (WINAPI *)(UINT, HANDLE));
-    /* NULL: open with NULL owner so EmptyClipboard leaves the clipboard unowned (never hanging cross-thread viewers). */
+    /* Also for NULL: Windows empties the clipboard whoever owns it, leaving OLE's clipboard window the owner. */
+    HWND w = owner_window();
+    if (!w || !OpenClipboard_(w)) return CLIPBRD_E_CANT_OPEN;
+    if (!EmptyClipboard_()) { CloseClipboard_(); return CLIPBRD_E_CANT_EMPTY; }   /* our old object goes in WM_DESTROYCLIPBOARD */
     if (!data) {
-        if (!OpenClipboard_(nullptr)) return CLIPBRD_E_CANT_OPEN;
-        HRESULT hr = S_OK;
-        pthread_mutex_lock(&clip_lock); HWND ow = clip_wnd; pthread_mutex_unlock(&clip_lock);
-        HWND cur = GetClipboardOwner_();
-        if (ow && cur == ow && !EmptyClipboard_()) hr = CLIPBRD_E_CANT_EMPTY;
         ClipBox *old;
         pthread_mutex_lock(&clip_lock); release_src_locked(&old); pthread_mutex_unlock(&clip_lock);
         if (old) old->unpin();
-        return CloseClipboard_() ? hr : CLIPBRD_E_CANT_CLOSE;
+        return CloseClipboard_() ? S_OK : CLIPBRD_E_CANT_CLOSE;
     }
-    HWND w = owner_window();
-    if (!w) return CLIPBRD_E_CANT_OPEN;
-    if (!OpenClipboard_(w)) return CLIPBRD_E_CANT_OPEN;
-    if (!EmptyClipboard_()) { CloseClipboard_(); return CLIPBRD_E_CANT_EMPTY; }   /* our old object goes in WM_DESTROYCLIPBOARD */
     std::vector<FORMATETC_> fmts;
     IEnumFORMATETC_ *e = nullptr;
     HRESULT hr = data->EnumFormatEtc(1 /* DATADIR_GET */, &e);
     if (hr < 0 || !e) { CloseClipboard_(); return hr < 0 ? hr : E_FAIL; }
+    /* Windows' order: "DataObject" (the owner window handle), the offered formats, then "Ole Private Data" */
+    K32(GlobalAlloc, HANDLE (WINAPI *)(UINT, SIZE_T));
+    K32(GlobalLock, void *(WINAPI *)(HANDLE));
+    K32(GlobalUnlock, BOOL (WINAPI *)(HANDLE));
+    K32(GlobalFree, HANDLE (WINAPI *)(HANDLE));
+    HANDLE dobj_h = GlobalAlloc_(0x0042, sizeof(HWND));
+    if (dobj_h) {
+        HWND *hp = (HWND *)GlobalLock_(dobj_h);
+        if (hp) { *hp = w; GlobalUnlock_(dobj_h); SetClipboardData_(data_object_format(), dobj_h); }
+        else GlobalFree_(dobj_h);
+    }
     FORMATETC_ f;
     std::vector<UINT> placed_cfs;
     for (ULONG got = 0; fmts.size() < 4096 && (got = 0, e->Next(1, &f, &got) == S_OK && got == 1); ) {
@@ -722,17 +727,6 @@ static WINAPI HRESULT tt_OleSetClipboard(IDataObject_ *data)
         }
     }
     e->Release();
-    /* "DataObject": the owner window handle, as Windows puts it on the clipboard */
-    K32(GlobalAlloc, HANDLE (WINAPI *)(UINT, SIZE_T));
-    K32(GlobalLock, void *(WINAPI *)(HANDLE));
-    K32(GlobalUnlock, BOOL (WINAPI *)(HANDLE));
-    K32(GlobalFree, HANDLE (WINAPI *)(HANDLE));
-    HANDLE dobj_h = GlobalAlloc_(0x0042, sizeof(HWND));
-    if (dobj_h) {
-        HWND *hp = (HWND *)GlobalLock_(dobj_h);
-        if (hp) { *hp = w; GlobalUnlock_(dobj_h); SetClipboardData_(data_object_format(), dobj_h); }
-        else GlobalFree_(dobj_h);
-    }
     /* "Ole Private Data": the FORMATETCs, so OLE knows how the formats were offered */
     HANDLE priv = GlobalAlloc_(0x0042, 8 + fmts.size() * 16);
     if (priv) {
@@ -760,6 +754,9 @@ static WINAPI HRESULT tt_OleFlushClipboard(void)
 {
     extern bool tt_ole_initialized(void);
     if (!tt_ole_initialized()) return E_FAIL;
+    /* Windows: once this thread has an OLE clipboard window, flushing while another window owns the clipboard fails */
+    U32(GetClipboardOwner, HWND (WINAPI *)(void));
+    if (tls_clip_wnd && GetClipboardOwner_() != tls_clip_wnd) return E_FAIL;
     pthread_mutex_lock(&clip_lock);
     ClipBox *box = clip_src; if (box) box->pin();
     std::vector<FORMATETC_> fmts = clip_fmts;
@@ -793,11 +790,19 @@ static WINAPI HRESULT tt_OleGetClipboard(IDataObject_ **out)
 {
     if (!out) return E_INVALIDARG;
     *out = nullptr;
-    if (!open_clipboard()) return CLIPBRD_E_CANT_OPEN;
     U32(GetClipboardSequenceNumber, DWORD (WINAPI *)(void));
     U32(CloseClipboard, BOOL (WINAPI *)(void));
+    /* Windows reuses its last snapshot without opening the clipboard while the contents are unchanged
+     * (so it succeeds even while another window holds the clipboard open) */
     DWORD seq = GetClipboardSequenceNumber_();
-    CloseClipboard_();
+    pthread_mutex_lock(&clip_lock);
+    bool known = cached_clip_seq_valid && cached_clip_seq == seq;
+    pthread_mutex_unlock(&clip_lock);
+    if (!known) {
+        if (!open_clipboard()) return CLIPBRD_E_CANT_OPEN;
+        seq = GetClipboardSequenceNumber_();
+        CloseClipboard_();
+    }
     pthread_mutex_lock(&clip_lock);
     if (cached_clip_data && cached_clip_seq == seq && cached_clip_data->try_addref()) {
         ClipData *cd = cached_clip_data;
@@ -809,6 +814,7 @@ static WINAPI HRESULT tt_OleGetClipboard(IDataObject_ **out)
     if (!cd) { pthread_mutex_unlock(&clip_lock); return E_OUTOFMEMORY; }
     cached_clip_data = cd;
     cached_clip_seq = seq;
+    cached_clip_seq_valid = true;
     pthread_mutex_unlock(&clip_lock);
     *out = cd;
     return S_OK;

@@ -925,8 +925,8 @@ static void test_dlg_defaults(void)
     GlobalFree(px.hDevMode); GlobalFree(px.hDevNames);
     px.hDevMode = px.hDevNames = NULL;
     px.lStructSize = sizeof px + 4;
-    CHECK(PrintDlgExW(&px) == E_INVALIDARG);
-    CHECK(PrintDlgExW(NULL) == E_INVALIDARG);
+    CHECK(PrintDlgExW(&px) == E_INVALIDARG && CommDlgExtendedError() == CDERR_STRUCTSIZE);
+    /* PrintDlgExW(NULL) faults on Win11 26100 (tests/wave_1003_sweep55_56.c) */
     px.lStructSize = sizeof px; px.Flags = 0; px.hwndOwner = NULL;
     CHECK(PrintDlgExW(&px) == E_HANDLE);   /* the dialog needs an owner */
     /* PageSetupDlg */

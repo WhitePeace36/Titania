@@ -5526,7 +5526,7 @@ static void test_toolhelp_heap_and_k32(void)
     if (snap != INVALID_HANDLE_VALUE) {
         HEAPLIST32 hl = { 0 };
         SetLastError(0xdead);
-        CHECK(!Heap32ListFirst(snap, &hl) && GetLastError() == ERROR_INVALID_PARAMETER);
+        CHECK(!Heap32ListFirst(snap, &hl) && GetLastError() == ERROR_BAD_LENGTH);   /* (Windows 11: 24) */
         hl.dwSize = sizeof hl;
         BOOL saw_default = FALSE, saw_priv = FALSE;
         for (BOOL ok = Heap32ListFirst(snap, &hl); ok; ok = Heap32ListNext(snap, &hl)) {

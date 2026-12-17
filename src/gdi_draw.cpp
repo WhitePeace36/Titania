@@ -639,7 +639,9 @@ static WINAPI BOOL tt_PolyPolygon(HDC h, const POINT *pts, const INT *counts, in
 static WINAPI BOOL tt_PolyBezier(HDC h, const POINT *pts, DWORD n)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc || !pts || n < 4 || (n - 1) % 3) return FALSE;
+    if (!dc || !pts) return FALSE;
+    if ((n - 1) % 3) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* not 3n+1 points (as PolyBezierTo) */
+    if (n < 4) return FALSE;
     if (n > MAX_POLY_VERTS) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     if (!tt_mem_readable(pts, (size_t)n * sizeof(POINT))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (dc->mf) { tt_mf_poly(dc, MF_POLYBEZIER, pts, (int)n); return TRUE; }
@@ -662,7 +664,8 @@ static WINAPI BOOL tt_PolyBezier(HDC h, const POINT *pts, DWORD n)
 static WINAPI BOOL tt_PolyBezierTo(HDC h, const POINT *pts, DWORD n)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc || !pts || n % 3) return FALSE;
+    if (!dc || !pts) return FALSE;
+    if (n % 3) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (n > MAX_POLY_VERTS) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     if (n && !tt_mem_readable(pts, (size_t)n * sizeof(POINT))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (dc->mf) { tt_mf_poly(dc, MF_POLYBEZIERTO, pts, (int)n); if (n) { dc->s.cur_x = pts[n - 1].x; dc->s.cur_y = pts[n - 1].y; } return TRUE; }
@@ -989,6 +992,9 @@ static WINAPI BOOL tt_AngleArc(HDC h, int x, int y, DWORD radius, float start, f
 
 /* ------------------------------------------------------------------ paths */
 
+/* a path call in the wrong path state: win32k's ERROR_CAN_NOT_COMPLETE (WOW64 leaves the error alone) */
+static void path_state_err() { if (TT_64) tt_set_last_error(ERROR_CAN_NOT_COMPLETE); }
+
 static WINAPI BOOL tt_BeginPath(HDC h)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
@@ -1003,8 +1009,8 @@ static WINAPI BOOL tt_EndPath(HDC h)
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (dc->type == G_METADC) return FALSE;
-    if (!dc->path.open) { tt_set_last_error(ERROR_CAN_NOT_COMPLETE); return FALSE; }
-    if (dc->mf && dc->kind == 4) tt_mf_path(dc, 60 /* EMR_ENDPATH */);
+    if (dc->mf && dc->kind == 4) tt_mf_path(dc, 60 /* EMR_ENDPATH */);   /* recorded even when it fails (Windows) */
+    if (!dc->path.open) { path_state_err(); return FALSE; }
     dc->path.open = false; dc->path.closed = true;
     return TRUE;
 }
@@ -1022,14 +1028,14 @@ static WINAPI BOOL tt_CloseFigure(HDC h)
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (dc->type == G_METADC) return FALSE;
-    if (!dc->path.open) { tt_set_last_error(ERROR_CAN_NOT_COMPLETE); return FALSE; }
     if (dc->mf && dc->kind == 4) tt_mf_path(dc, 61 /* EMR_CLOSEFIGURE */);
+    if (!dc->path.open) { path_state_err(); return FALSE; }
     if (!dc->path.type.empty()) { dc->path.type.back() |= 1; path_mark_closed(dc); }
     return TRUE;
 }
 static bool take_path(gdi_dc *dc, figures *out)
 {
-    if (!dc->path.closed) { tt_set_last_error(ERROR_CAN_NOT_COMPLETE); return false; }
+    if (!dc->path.closed) { path_state_err(); return false; }
     *out = path_figures(dc->path);
     dc->path = gdi_path();
     return true;
@@ -1038,6 +1044,7 @@ static BOOL path_op(HDC h, bool do_fill, bool do_stroke)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (dc->mf && dc->kind == 4) tt_mf_path_bounds(dc, do_fill ? (do_stroke ? 63 /* EMR_STROKEANDFILLPATH */ : 62 /* EMR_FILLPATH */) : 64 /* EMR_STROKEPATH */);
     figures figs;
     if (!take_path(dc, &figs)) return FALSE;
     RECT need = figs_need(dc, figs);
@@ -1054,7 +1061,8 @@ static WINAPI BOOL tt_FlattenPath(HDC h)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (!dc->path.closed) { tt_set_last_error(ERROR_CAN_NOT_COMPLETE); return FALSE; }
+    if (dc->mf && dc->kind == 4) tt_mf_path(dc, 65 /* EMR_FLATTENPATH */);
+    if (!dc->path.closed) { path_state_err(); return FALSE; }
     figures figs = path_figures(dc->path);
     dc->path = gdi_path(); dc->path.open = true; path_add(dc, figs); dc->path.open = false; dc->path.closed = true;
     return TRUE;
@@ -1063,7 +1071,8 @@ static WINAPI BOOL tt_WidenPath(HDC h)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (!dc->path.closed) { tt_set_last_error(ERROR_CAN_NOT_COMPLETE); return FALSE; }
+    if (dc->mf && dc->kind == 4) tt_mf_path(dc, 66 /* EMR_WIDENPATH */);
+    if (!dc->path.closed) { path_state_err(); return FALSE; }
     figures figs = path_figures(dc->path);
     pen_info pi = pen_of(dc);
     double hw = std::max(pi.width, 1.0) / 2.0;
@@ -1133,7 +1142,7 @@ static WINAPI BOOL tt_SelectClipPath(HDC h, int mode)
     if (!dc || dc->type == G_METADC) return FALSE;
     if (dc->mf && dc->kind == 4) {
         if (mode < 1 || mode > 5) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        if (!dc->path.closed) { tt_set_last_error(ERROR_CAN_NOT_COMPLETE); return FALSE; }
+        if (!dc->path.closed) { path_state_err(); return FALSE; }
         tt_mf_path(dc, 67 /* EMR_SELECTCLIPPATH */, mode, true);
         dc->path = gdi_path();
         return TRUE;
@@ -1152,7 +1161,7 @@ static WINAPI int tt_GetPath(HDC h, POINT *pts, BYTE *types, int n)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) return -1;
-    if (!dc->path.closed && !dc->path.open) { tt_set_last_error(ERROR_CAN_NOT_COMPLETE); return -1; }
+    if (!dc->path.closed) { path_state_err(); return -1; }   /* also while the path is still open (Win11 26100) */
     int total = (int)dc->path.type.size();
     if (!n) return total;
     if (n < total || !pts || !types) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }

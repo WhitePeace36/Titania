@@ -1435,15 +1435,22 @@ static WINAPI HANDLE tt_SetClipboardData(UINT fmt, HANDLE h)
     tt::ScopedLock l(clip_lock);
     rendering = tid_is_rendering(tid);
     if (!can_set()) { tt_set_last_error(1418); return nullptr; }
-    /* a format set again replaces the old data; synthesized copies of others go */
+    /* a format set again replaces the old data in its enumeration slot (Windows: e.g. OLE delayed formats
+     * rendered by OleFlushClipboard keep their order); synthesized copies of others go */
+    bool replaced = false;
     for (size_t k = 0; k < clip.size();) {
         clip_entry &e = clip[k];
-        if (e.fmt == fmt || (e.synthesized && ((is_text(fmt) && (is_text(e.fmt) || e.fmt == CF_LOCALE)) || (is_image(fmt) && is_image(e.fmt))))) {
+        if (e.fmt == fmt && !replaced) {
+            if (e.data != h) free_entry(e);
+            e = { fmt, h, false, std::string() };
+            replaced = true;
+            k++;
+        } else if (e.fmt == fmt || (e.synthesized && ((is_text(fmt) && (is_text(e.fmt) || e.fmt == CF_LOCALE)) || (is_image(fmt) && is_image(e.fmt))))) {
             if (e.data != h) free_entry(e);
             clip.erase(clip.begin() + (long)k);
         } else k++;
     }
-    clip.push_back({ fmt, h, false, std::string() });
+    if (!replaced) clip.push_back({ fmt, h, false, std::string() });
     clip_seq++;
     if (!rendering && (!clip_render_all_tid || clip_render_all_tid != tid)) {
         clip_changed = true;

@@ -721,6 +721,9 @@ HRESULT disassemble_dxbc_impl(const void *data, SIZE_T size, UINT flags, const c
         if (!tt_safe_cstrnlen(comments, 65536, &clen)) return E_INVALIDARG_;
         cmt.assign(comments, clen);
     }
+    std::vector<dxbc_chunk> cs;   /* (legacy SM1-3 bytecode has no container) */
+    if (size >= 4 && rd32((const unsigned char *)data) == TAG_DXBC && parse_dxbc(data, size, cs) && cs.empty())
+        return E_FAIL_;           /* a container without chunks (Win11 26100) */
     if (!load() || !vk.disassemble) return MOD_NOT_FOUND;
     HRESULT hr = vk.disassemble(data, size, flags, cmt.empty() ? nullptr : cmt.c_str(), out);
     if (hr == S_OK && *out && !cmt.empty()) {
@@ -989,6 +992,7 @@ template <unsigned V> static WINAPI HRESULT tt_D3DReflect_v(const void *d, SIZE_
     if (!d || n < 32 || !tt_mem_readable(d, n)) return D3DERR_INVALIDCALL_;
     std::vector<chunk> cs;
     if (!parse_dxbc(d, n, cs)) return D3DERR_INVALIDCALL_;
+    if (cs.empty()) return E_FAIL_;   /* a container without chunks (Win11 26100), also with no backend */
     /* unsupported interface: d3dcompiler_47 returns E_INVALIDARG, _46 returns E_NOINTERFACE (Windows) */
     if (!(iid == IID_ID3D11ShaderReflection_ || iid == IID_ID3D11ShaderReflection46_ || iid == IID_ID3D12ShaderReflection_))
         return V >= 47 ? E_INVALIDARG_ : E_NOINTERFACE;
@@ -1066,6 +1070,7 @@ static WINAPI HRESULT tt_D3DStripShader(const void *d, SIZE_T n, UINT flags, ID3
     if (!d || n < 32) return D3DERR_INVALIDCALL_;
     std::vector<chunk> cs;
     if (!parse_dxbc(d, n, cs)) return D3DERR_INVALIDCALL_;
+    if (cs.empty()) return E_FAIL_;   /* a container without chunks (Win11 26100) */
     ID3DBlob_ *nopriv = nullptr;              /* D3DCOMPILER_STRIP_PRIVATE_DATA: drop the PRIV chunk ourselves */
     if (flags & STRIP_PRIVATE_DATA) {
         bool had = std::erase_if(cs, [](const chunk &c) { return c.tag == TAG_PRIV; });
