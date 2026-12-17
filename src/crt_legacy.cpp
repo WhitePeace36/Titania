@@ -727,6 +727,21 @@ FDIV_ASM(tt__safe_fprem1,    "fprem1\n\tret")
 }
 #endif
 
+#ifndef __x86_64__
+/* conio.h port I/O (_inp/_outp & co., i386 msvcrt and the legacy CRTs): msvcrt runs in/out in user mode, which
+ * Windows NT never allows (IOPL 0, no I/O permission bitmap), so each raises STATUS_PRIVILEGED_INSTRUCTION. Being
+ * exported still matters: a Windows 9x program that imports them (and only calls them there) loads. A handler that
+ * continues gets 0 from a read and the data back from a write, as from msvcrt's code. */
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);   /* src/seh.cpp */
+static void port_io_fault(void) { tt_RaiseException(0xC0000096u /* STATUS_PRIVILEGED_INSTRUCTION */, 0, 0, nullptr); }
+static CDECL int tt__inp(unsigned short port)                                { (void)port; port_io_fault(); return 0; }
+static CDECL unsigned short tt__inpw(unsigned short port)                    { (void)port; port_io_fault(); return 0; }
+static CDECL unsigned long tt__inpd(unsigned short port)                     { (void)port; port_io_fault(); return 0; }
+static CDECL int tt__outp(unsigned short port, int data)                     { (void)port; port_io_fault(); return data; }
+static CDECL unsigned short tt__outpw(unsigned short port, unsigned short d) { (void)port; port_io_fault(); return d; }
+static CDECL unsigned long tt__outpd(unsigned short port, unsigned long d)   { (void)port; port_io_fault(); return d; }
+#endif
+
 /* ------------------------------------------------------------------ msvcrtd debug CRT exports */
 
 static CDECL int *tt___p__crtAssertBusy(void) { return &crt_assert_busy; }
@@ -1617,7 +1632,8 @@ TT_EXPORTS("msvcrt", crt_legacy_i386,
     TT_X(_adj_fdiv_m16i), TT_X(_adj_fdiv_m32), TT_X(_adj_fdiv_m32i), TT_X(_adj_fdiv_m64),
     TT_X(_adj_fdiv_r), TT_X(_adj_fdivr_m16i), TT_X(_adj_fdivr_m32), TT_X(_adj_fdivr_m32i),
     TT_X(_adj_fdivr_m64), TT_X(_adj_fpatan), TT_X(_adj_fprem), TT_X(_adj_fprem1),
-    TT_X(_adj_fptan), TT_X(_safe_fdiv), TT_X(_safe_fdivr), TT_X(_safe_fprem), TT_X(_safe_fprem1))
+    TT_X(_adj_fptan), TT_X(_safe_fdiv), TT_X(_safe_fdivr), TT_X(_safe_fprem), TT_X(_safe_fprem1),
+    TT_X(_inp), TT_X(_inpw), TT_X(_inpd), TT_X(_outp), TT_X(_outpw), TT_X(_outpd))
 #endif
 
 TT_EXPORTS("crtdll", crtdll_exports,

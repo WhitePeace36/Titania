@@ -159,6 +159,7 @@ static CDECL int tt___wgetmainargs(int *argc, WCHAR ***argv, WCHAR ***env, int g
 }
 static CDECL void tt___set_app_type(int t) { crt_app_type = (unsigned)t; }
 static CDECL void tt__set_app_type(int t) { crt_app_type = (unsigned)t; }
+static CDECL int tt___get_app_type(void) { return (int)crt_app_type; }   /* what __set_app_type stored (msvcrt) */
 struct ms_math_exception { int type; char *name; double arg1, arg2, retval; };
 static_assert(offsetof(ms_math_exception, arg1) == (TT_64 ? 16 : 8));
 typedef int (CDECL *matherr_fn)(ms_math_exception *);
@@ -1200,7 +1201,7 @@ TT_EXPORTS("msvcrt", crt, TT_X(_set_new_handler), TT_X(_query_new_handler),
     TT_X(__strncnt), TT_X(wmemmove_s), TT_X(_wgetdcwd), TT_X(wcstombs_s), TT_X(_wcstombs_s_l),
     { "__mb_cur_max", (void *)&mb_cur_max_var }, TT_X(_errno), TT_X(_get_errno), TT_X(_set_errno), TT_X(__doserrno),
     TT_X(_get_doserrno), TT_X(_set_doserrno), TT_X(_lock), TT_X(_unlock),
-    TT_X(__getmainargs), TT_X(__wgetmainargs), TT_X(__set_app_type), TT_X(_set_app_type), TT_X(__setusermatherr), TT_X(_setusermatherr),
+    TT_X(__getmainargs), TT_X(__wgetmainargs), TT_X(__set_app_type), TT_X(_set_app_type), TT_X(__get_app_type), TT_X(__setusermatherr), TT_X(_setusermatherr),
     TT_X(_initterm), TT_X(_initterm_e), TT_X(_amsg_exit), { "_aexit_rtn", (void *)&crt_aexit_rtn },
     TT_X(__p__environ), TT_X(__p__wenviron), TT_X(__p___argc), TT_X(__p___argv),
     TT_X(__p___wargv), TT_X(__p__acmdln), TT_X(__p__wcmdln), TT_X(__p__pgmptr), TT_X(__p__wpgmptr), TT_X(_get_pgmptr), TT_X(_get_wpgmptr),

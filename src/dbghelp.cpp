@@ -6830,6 +6830,30 @@ static WINAPI BOOL tt_SymSrvIsStoreW(HANDLE process, const WCHAR *path)
     return tt_SymSrvIsStore(process, pa.c_str());
 }
 
+/* a file's symbol-store index (symstore's directory name): an image or .dbg by TimeDateStamp and SizeOfImage
+ * (whether or not it has a debug directory), a .pdb by GUID (or NB10 signature) and age */
+static bool symsrv_index_string(const std::string &file, char *buf, size_t n)
+{
+    SYMSRV_INDEX_INFO_T<char> info = {};
+    info.sizeofstruct = sizeof(info);
+    BOOL ok = symsrv_get_index_info_t<char>(file, &info);
+    if (info.timestamp || info.size) {
+        snprintf(buf, n, "%08X%x", (unsigned)info.timestamp, (unsigned)info.size);
+    } else if (!ok) {
+        return false;   /* last error: symsrv_get_index_info_t's */
+    } else if (info.guid.Data1 || info.guid.Data2 || info.guid.Data3 || info.guid.Data4[0]) {
+        snprintf(buf, n, "%08X%04X%04X%02X%02X%02X%02X%02X%02X%02X%02X%X",
+                 (unsigned)info.guid.Data1, (unsigned)info.guid.Data2, (unsigned)info.guid.Data3,
+                 info.guid.Data4[0], info.guid.Data4[1], info.guid.Data4[2], info.guid.Data4[3],
+                 info.guid.Data4[4], info.guid.Data4[5], info.guid.Data4[6], info.guid.Data4[7],
+                 (unsigned)info.age);
+    } else {
+        snprintf(buf, n, "%08X%X", (unsigned)info.sig, (unsigned)info.age);
+    }
+    tt_set_last_error(0);
+    return true;
+}
+
 static WINAPI BOOL tt_SymSrvGetFileIndexString(HANDLE process, const char *srv_path, const char *file,
                                                char *index_out, size_t size, DWORD flags)
 {
@@ -6839,21 +6863,8 @@ static WINAPI BOOL tt_SymSrvGetFileIndexString(HANDLE process, const char *srv_p
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return FALSE;
     }
-    SYMSRV_INDEX_INFO_T<char> info = {};
-    info.sizeofstruct = sizeof(info);
-    if (!tt_SymSrvGetFileIndexInfo(fa.c_str(), &info, 0)) return FALSE;
     char buf[96];
-    if (info.guid.Data1 || info.guid.Data2 || info.guid.Data3 || info.guid.Data4[0]) {
-        snprintf(buf, sizeof(buf), "%08X%04X%04X%02X%02X%02X%02X%02X%02X%02X%02X%X",
-                 (unsigned)info.guid.Data1, (unsigned)info.guid.Data2, (unsigned)info.guid.Data3,
-                 info.guid.Data4[0], info.guid.Data4[1], info.guid.Data4[2], info.guid.Data4[3],
-                 info.guid.Data4[4], info.guid.Data4[5], info.guid.Data4[6], info.guid.Data4[7],
-                 (unsigned)info.age);
-    } else if (info.sig) {
-        snprintf(buf, sizeof(buf), "%08X%X", (unsigned)info.sig, (unsigned)info.age);
-    } else {
-        snprintf(buf, sizeof(buf), "%08X%x", (unsigned)info.timestamp, (unsigned)info.size);
-    }
+    if (!symsrv_index_string(fa, buf, sizeof buf)) return FALSE;
     size_t blen = strlen(buf);
     if (blen + 1 > size) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
     memcpy(index_out, buf, blen + 1);
@@ -6927,27 +6938,93 @@ static WINAPI const WCHAR *tt_SymSrvGetSupplementW(HANDLE process, const WCHAR *
     tt_set_last_error(ERROR_FILE_NOT_FOUND_);
     return nullptr;
 }
+/* SymSrvStoreFile: copies `file` into a local symbol store in symstore's layout, <store>\<name>\<index>\<name>
+ * (index: SymSrvGetFileIndexString's), and answers that path; SYMSTOREOPT_RETURNINDEX answers the index only.
+ * shortcut: no compressed (.ex_), pointer (file.ptr) or alternate-index entries (ERROR_NOT_SUPPORTED) */
+static bool symsrv_store_file(HANDLE process, const std::string &srv, const std::string &file, DWORD flags, std::string &out)
+{
+    enum : DWORD { COMPRESS = 0x01, OVERWRITE = 0x02, RETURNINDEX = 0x04, POINTER = 0x08, ALT_INDEX = 0x10, PASS_IF_EXISTS = 0x40 };
+    if (srv.empty() || file.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return false; }
+    if (flags & (COMPRESS | POINTER | ALT_INDEX)) { tt_set_last_error(ERROR_NOT_SUPPORTED_); return false; }
+    /* "srv*<store>[*<upstream>]", "symsrv*symsrv.dll*<store>" or a plain directory: the first local store */
+    std::vector<std::string> parts;
+    for (size_t pos = 0;;) {
+        size_t star = srv.find('*', pos);
+        parts.push_back(srv.substr(pos, star == std::string::npos ? std::string::npos : star - pos));
+        if (star == std::string::npos) break;
+        pos = star + 1;
+    }
+    size_t first = 0;
+    if (parts.size() > 1 && !strcasecmp(parts[0].c_str(), "srv")) first = 1;
+    else if (parts.size() > 2 && !strcasecmp(parts[0].c_str(), "symsrv")) first = 2;
+    std::string store;
+    for (size_t i = first; i < parts.size() && store.empty(); i++)
+        if (!parts[i].empty() && strncasecmp(parts[i].c_str(), "http://", 7) && strncasecmp(parts[i].c_str(), "https://", 8))
+            store = parts[i];
+    if (store.empty()) { tt_set_last_error(ERROR_NOT_SUPPORTED_); return false; }   /* an http store takes no uploads */
+    while (store.size() > 3 && (store.back() == '\\' || store.back() == '/')) store.pop_back();
+
+    char index[96];
+    if (!symsrv_index_string(file, index, sizeof index)) return false;
+    if (flags & RETURNINDEX) { out = index; return true; }
+
+    auto create_dir = api<BOOL (WINAPI *)(const WCHAR *, void *)>("kernel32", "CreateDirectoryW");
+    auto copy_file = api<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("kernel32", "CopyFileW");
+    auto get_attrs = api<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
+    if (!create_dir || !copy_file || !get_attrs) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return false; }
+    std::string name = file_of_path(file);
+    std::string dir = store + "\\" + name + "\\" + index;
+    for (size_t i = 1; i <= dir.size(); i++) {   /* every missing component, the store's parents too */
+        if (i < dir.size() && dir[i] != '\\' && dir[i] != '/') continue;
+        if (i == 2 && dir[1] == ':') continue;   /* "C:" */
+        tt::U16 w(dir.substr(0, i).c_str());
+        if (!w.c_str()) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return false; }
+        DWORD a = get_attrs(w.c_str());
+        if (a != 0xFFFFFFFFu) {
+            if (!(a & 0x10 /* FILE_ATTRIBUTE_DIRECTORY */)) { tt_set_last_error(183 /* ERROR_ALREADY_EXISTS */); return false; }
+            continue;
+        }
+        if (!create_dir(w.c_str(), nullptr) && tt_get_last_error() != 183 /* ERROR_ALREADY_EXISTS */) return false;
+    }
+    std::string dest = dir + "\\" + name;
+    tt::U16 wsrc(file.c_str()), wdst(dest.c_str());
+    if (!wsrc.c_str() || !wdst.c_str()) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return false; }
+    if (!(flags & OVERWRITE) && get_attrs(wdst.c_str()) != 0xFFFFFFFFu) {
+        if (!(flags & PASS_IF_EXISTS)) { tt_set_last_error(80 /* ERROR_FILE_EXISTS */); return false; }
+    } else if (!copy_file(wsrc.c_str(), wdst.c_str(), FALSE)) {
+        return false;
+    }
+    out = dest;
+    tt_set_last_error(0);
+    return true;
+}
 static WINAPI const char *tt_SymSrvStoreFile(HANDLE process, const char *srv_path, const char *file, DWORD flags)
 {
-    (void)process; (void)flags;
-    std::string sp, fl;
+    static __thread char result[1024];   /* the path lives until the thread's next call, as symsrv's */
+    std::string sp, fl, out;
     if (!read_guest_cstr(srv_path, 1024, sp) || !read_guest_cstr(file, 1024, fl)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return nullptr;
     }
-    tt_set_last_error(ERROR_NOT_SUPPORTED_);
-    return nullptr;
+    if (!symsrv_store_file(process, sp, fl, flags, out)) return nullptr;
+    if (out.size() >= sizeof result) { tt_set_last_error(206 /* ERROR_FILENAME_EXCED_RANGE */); return nullptr; }
+    memcpy(result, out.c_str(), out.size() + 1);
+    return result;
 }
 static WINAPI const WCHAR *tt_SymSrvStoreFileW(HANDLE process, const WCHAR *srv_path, const WCHAR *file, DWORD flags)
 {
-    (void)process; (void)flags;
-    std::string sp, fl;
+    static __thread WCHAR result[1024];
+    std::string sp, fl, out;
     if (!read_guest_wstr(srv_path, 1024, sp) || !read_guest_wstr(file, 1024, fl)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return nullptr;
     }
-    tt_set_last_error(ERROR_NOT_SUPPORTED_);
-    return nullptr;
+    if (!symsrv_store_file(process, sp, fl, flags, out)) return nullptr;
+    tt::U16 w(out.c_str());
+    size_t n = w.c_str() ? tt_wcslen(w.c_str()) : 0;
+    if (!w.c_str() || n >= 1024) { tt_set_last_error(206 /* ERROR_FILENAME_EXCED_RANGE */); return nullptr; }
+    memcpy(result, w.c_str(), (n + 1) * sizeof(WCHAR));
+    return result;
 }
 static WINAPI const char *tt_SymSrvStoreSupplement(HANDLE process, const char *sym_path, const char *node, const char *file, DWORD flags)
 {

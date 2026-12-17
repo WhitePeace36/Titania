@@ -31,12 +31,12 @@ Titania: [src/msvcirt.cpp](https://github.com/WhitePeace36/Titania/blob/777d477f
 
 - [ ] `??_EIostream_init@@QAEPAXI@Z` · msvcrt40 · **missing** → [src/msvcirt.cpp](https://github.com/WhitePeace36/Titania/blob/777d477f/src/msvcirt.cpp) · Wine: stub · [search docs](https://learn.microsoft.com/en-us/search/?terms=??_EIostream_init@@QAEPAXI@Z)
 - [ ] `??_GIostream_init@@QAEPAXI@Z` · msvcrt40 · **missing** → [src/msvcirt.cpp](https://github.com/WhitePeace36/Titania/blob/777d477f/src/msvcirt.cpp) · Wine: stub · [search docs](https://learn.microsoft.com/en-us/search/?terms=??_GIostream_init@@QAEPAXI@Z)
-- [ ] `_inp` · msvcrt40 · **missing** → [src/msvcirt.cpp](https://github.com/WhitePeace36/Titania/blob/777d477f/src/msvcirt.cpp) · Wine: stub · [search docs](https://learn.microsoft.com/en-us/search/?terms=_inp) · args: long
-- [ ] `_inpd` · msvcrt40 · **missing** → [src/msvcirt.cpp](https://github.com/WhitePeace36/Titania/blob/777d477f/src/msvcirt.cpp) · Wine: stub · [search docs](https://learn.microsoft.com/en-us/search/?terms=_inpd) · args: long
-- [ ] `_inpw` · msvcrt40 · **missing** → [src/msvcirt.cpp](https://github.com/WhitePeace36/Titania/blob/777d477f/src/msvcirt.cpp) · Wine: stub · [search docs](https://learn.microsoft.com/en-us/search/?terms=_inpw) · args: long
-- [ ] `_outp` · msvcrt40 · **missing** → [src/msvcirt.cpp](https://github.com/WhitePeace36/Titania/blob/777d477f/src/msvcirt.cpp) · Wine: stub · [search docs](https://learn.microsoft.com/en-us/search/?terms=_outp) · args: long long
-- [ ] `_outpd` · msvcrt40 · **missing** → [src/msvcirt.cpp](https://github.com/WhitePeace36/Titania/blob/777d477f/src/msvcirt.cpp) · Wine: stub · [search docs](https://learn.microsoft.com/en-us/search/?terms=_outpd) · args: long long
-- [ ] `_outpw` · msvcrt40 · **missing** → [src/msvcirt.cpp](https://github.com/WhitePeace36/Titania/blob/777d477f/src/msvcirt.cpp) · Wine: stub · [search docs](https://learn.microsoft.com/en-us/search/?terms=_outpw) · args: long long
+- [x] `_inp` · msvcrt40 · **missing** → [src/msvcirt.cpp](https://github.com/WhitePeace36/Titania/blob/777d477f/src/msvcirt.cpp) · Wine: stub · [search docs](https://learn.microsoft.com/en-us/search/?terms=_inp) · args: long
+- [x] `_inpd` · msvcrt40 · **missing** → [src/msvcirt.cpp](https://github.com/WhitePeace36/Titania/blob/777d477f/src/msvcirt.cpp) · Wine: stub · [search docs](https://learn.microsoft.com/en-us/search/?terms=_inpd) · args: long
+- [x] `_inpw` · msvcrt40 · **missing** → [src/msvcirt.cpp](https://github.com/WhitePeace36/Titania/blob/777d477f/src/msvcirt.cpp) · Wine: stub · [search docs](https://learn.microsoft.com/en-us/search/?terms=_inpw) · args: long
+- [x] `_outp` · msvcrt40 · **missing** → [src/msvcirt.cpp](https://github.com/WhitePeace36/Titania/blob/777d477f/src/msvcirt.cpp) · Wine: stub · [search docs](https://learn.microsoft.com/en-us/search/?terms=_outp) · args: long long
+- [x] `_outpd` · msvcrt40 · **missing** → [src/msvcirt.cpp](https://github.com/WhitePeace36/Titania/blob/777d477f/src/msvcirt.cpp) · Wine: stub · [search docs](https://learn.microsoft.com/en-us/search/?terms=_outpd) · args: long long
+- [x] `_outpw` · msvcrt40 · **missing** → [src/msvcirt.cpp](https://github.com/WhitePeace36/Titania/blob/777d477f/src/msvcirt.cpp) · Wine: stub · [search docs](https://learn.microsoft.com/en-us/search/?terms=_outpw) · args: long long
 
 ## msvcr70
 
@@ -44,12 +44,12 @@ Titania: [src/crt_legacy.cpp](https://github.com/WhitePeace36/Titania/blob/777d4
 
 **Neither documented nor implemented in Wine (internal, legacy) (6)**
 
-- [ ] `_inp` · msvcr70 · **missing** → [src/crt_legacy.cpp](https://github.com/WhitePeace36/Titania/blob/777d477f/src/crt_legacy.cpp) · Wine: stub · [search docs](https://learn.microsoft.com/en-us/search/?terms=_inp) · args: long
-- [ ] `_inpd` · msvcr70 · **missing** → [src/crt_legacy.cpp](https://github.com/WhitePeace36/Titania/blob/777d477f/src/crt_legacy.cpp) · Wine: stub · [search docs](https://learn.microsoft.com/en-us/search/?terms=_inpd) · args: long
-- [ ] `_inpw` · msvcr70 · **missing** → [src/crt_legacy.cpp](https://github.com/WhitePeace36/Titania/blob/777d477f/src/crt_legacy.cpp) · Wine: stub · [search docs](https://learn.microsoft.com/en-us/search/?terms=_inpw) · args: long
-- [ ] `_outp` · msvcr70 · **missing** → [src/crt_legacy.cpp](https://github.com/WhitePeace36/Titania/blob/777d477f/src/crt_legacy.cpp) · Wine: stub · [search docs](https://learn.microsoft.com/en-us/search/?terms=_outp) · args: long long
-- [ ] `_outpd` · msvcr70 · **missing** → [src/crt_legacy.cpp](https://github.com/WhitePeace36/Titania/blob/777d477f/src/crt_legacy.cpp) · Wine: stub · [search docs](https://learn.microsoft.com/en-us/search/?terms=_outpd) · args: long long
-- [ ] `_outpw` · msvcr70 · **missing** → [src/crt_legacy.cpp](https://github.com/WhitePeace36/Titania/blob/777d477f/src/crt_legacy.cpp) · Wine: stub · [search docs](https://learn.microsoft.com/en-us/search/?terms=_outpw) · args: long long
+- [x] `_inp` · msvcr70 · **missing** → [src/crt_legacy.cpp](https://github.com/WhitePeace36/Titania/blob/777d477f/src/crt_legacy.cpp) · Wine: stub · [search docs](https://learn.microsoft.com/en-us/search/?terms=_inp) · args: long
+- [x] `_inpd` · msvcr70 · **missing** → [src/crt_legacy.cpp](https://github.com/WhitePeace36/Titania/blob/777d477f/src/crt_legacy.cpp) · Wine: stub · [search docs](https://learn.microsoft.com/en-us/search/?terms=_inpd) · args: long
+- [x] `_inpw` · msvcr70 · **missing** → [src/crt_legacy.cpp](https://github.com/WhitePeace36/Titania/blob/777d477f/src/crt_legacy.cpp) · Wine: stub · [search docs](https://learn.microsoft.com/en-us/search/?terms=_inpw) · args: long
+- [x] `_outp` · msvcr70 · **missing** → [src/crt_legacy.cpp](https://github.com/WhitePeace36/Titania/blob/777d477f/src/crt_legacy.cpp) · Wine: stub · [search docs](https://learn.microsoft.com/en-us/search/?terms=_outp) · args: long long
+- [x] `_outpd` · msvcr70 · **missing** → [src/crt_legacy.cpp](https://github.com/WhitePeace36/Titania/blob/777d477f/src/crt_legacy.cpp) · Wine: stub · [search docs](https://learn.microsoft.com/en-us/search/?terms=_outpd) · args: long long
+- [x] `_outpw` · msvcr70 · **missing** → [src/crt_legacy.cpp](https://github.com/WhitePeace36/Titania/blob/777d477f/src/crt_legacy.cpp) · Wine: stub · [search docs](https://learn.microsoft.com/en-us/search/?terms=_outpw) · args: long long
 
 ## msvcr71
 
@@ -57,12 +57,12 @@ Titania: [src/crt_legacy.cpp](https://github.com/WhitePeace36/Titania/blob/777d4
 
 **Neither documented nor implemented in Wine (internal, legacy) (6)**
 
-- [ ] `_inp` · msvcr71 · **missing** → [src/crt_legacy.cpp](https://github.com/WhitePeace36/Titania/blob/777d477f/src/crt_legacy.cpp) · Wine: stub · [search docs](https://learn.microsoft.com/en-us/search/?terms=_inp) · args: long
-- [ ] `_inpd` · msvcr71 · **missing** → [src/crt_legacy.cpp](https://github.com/WhitePeace36/Titania/blob/777d477f/src/crt_legacy.cpp) · Wine: stub · [search docs](https://learn.microsoft.com/en-us/search/?terms=_inpd) · args: long
-- [ ] `_inpw` · msvcr71 · **missing** → [src/crt_legacy.cpp](https://github.com/WhitePeace36/Titania/blob/777d477f/src/crt_legacy.cpp) · Wine: stub · [search docs](https://learn.microsoft.com/en-us/search/?terms=_inpw) · args: long
-- [ ] `_outp` · msvcr71 · **missing** → [src/crt_legacy.cpp](https://github.com/WhitePeace36/Titania/blob/777d477f/src/crt_legacy.cpp) · Wine: stub · [search docs](https://learn.microsoft.com/en-us/search/?terms=_outp) · args: long long
-- [ ] `_outpd` · msvcr71 · **missing** → [src/crt_legacy.cpp](https://github.com/WhitePeace36/Titania/blob/777d477f/src/crt_legacy.cpp) · Wine: stub · [search docs](https://learn.microsoft.com/en-us/search/?terms=_outpd) · args: long long
-- [ ] `_outpw` · msvcr71 · **missing** → [src/crt_legacy.cpp](https://github.com/WhitePeace36/Titania/blob/777d477f/src/crt_legacy.cpp) · Wine: stub · [search docs](https://learn.microsoft.com/en-us/search/?terms=_outpw) · args: long long
+- [x] `_inp` · msvcr71 · **missing** → [src/crt_legacy.cpp](https://github.com/WhitePeace36/Titania/blob/777d477f/src/crt_legacy.cpp) · Wine: stub · [search docs](https://learn.microsoft.com/en-us/search/?terms=_inp) · args: long
+- [x] `_inpd` · msvcr71 · **missing** → [src/crt_legacy.cpp](https://github.com/WhitePeace36/Titania/blob/777d477f/src/crt_legacy.cpp) · Wine: stub · [search docs](https://learn.microsoft.com/en-us/search/?terms=_inpd) · args: long
+- [x] `_inpw` · msvcr71 · **missing** → [src/crt_legacy.cpp](https://github.com/WhitePeace36/Titania/blob/777d477f/src/crt_legacy.cpp) · Wine: stub · [search docs](https://learn.microsoft.com/en-us/search/?terms=_inpw) · args: long
+- [x] `_outp` · msvcr71 · **missing** → [src/crt_legacy.cpp](https://github.com/WhitePeace36/Titania/blob/777d477f/src/crt_legacy.cpp) · Wine: stub · [search docs](https://learn.microsoft.com/en-us/search/?terms=_outp) · args: long long
+- [x] `_outpd` · msvcr71 · **missing** → [src/crt_legacy.cpp](https://github.com/WhitePeace36/Titania/blob/777d477f/src/crt_legacy.cpp) · Wine: stub · [search docs](https://learn.microsoft.com/en-us/search/?terms=_outpd) · args: long long
+- [x] `_outpw` · msvcr71 · **missing** → [src/crt_legacy.cpp](https://github.com/WhitePeace36/Titania/blob/777d477f/src/crt_legacy.cpp) · Wine: stub · [search docs](https://learn.microsoft.com/en-us/search/?terms=_outpw) · args: long long
 
 ## msvcrtd
 
@@ -70,12 +70,12 @@ Titania: [src/crt_legacy.cpp](https://github.com/WhitePeace36/Titania/blob/777d4
 
 **Neither documented nor implemented in Wine (internal, legacy) (6)**
 
-- [ ] `_inp` · msvcrtd · **missing** → [src/crt_legacy.cpp](https://github.com/WhitePeace36/Titania/blob/777d477f/src/crt_legacy.cpp) · Wine: stub · [search docs](https://learn.microsoft.com/en-us/search/?terms=_inp) · args: long
-- [ ] `_inpd` · msvcrtd · **missing** → [src/crt_legacy.cpp](https://github.com/WhitePeace36/Titania/blob/777d477f/src/crt_legacy.cpp) · Wine: stub · [search docs](https://learn.microsoft.com/en-us/search/?terms=_inpd) · args: long
-- [ ] `_inpw` · msvcrtd · **missing** → [src/crt_legacy.cpp](https://github.com/WhitePeace36/Titania/blob/777d477f/src/crt_legacy.cpp) · Wine: stub · [search docs](https://learn.microsoft.com/en-us/search/?terms=_inpw) · args: long
-- [ ] `_outp` · msvcrtd · **missing** → [src/crt_legacy.cpp](https://github.com/WhitePeace36/Titania/blob/777d477f/src/crt_legacy.cpp) · Wine: stub · [search docs](https://learn.microsoft.com/en-us/search/?terms=_outp) · args: long long
-- [ ] `_outpd` · msvcrtd · **missing** → [src/crt_legacy.cpp](https://github.com/WhitePeace36/Titania/blob/777d477f/src/crt_legacy.cpp) · Wine: stub · [search docs](https://learn.microsoft.com/en-us/search/?terms=_outpd) · args: long long
-- [ ] `_outpw` · msvcrtd · **missing** → [src/crt_legacy.cpp](https://github.com/WhitePeace36/Titania/blob/777d477f/src/crt_legacy.cpp) · Wine: stub · [search docs](https://learn.microsoft.com/en-us/search/?terms=_outpw) · args: long long
+- [x] `_inp` · msvcrtd · **missing** → [src/crt_legacy.cpp](https://github.com/WhitePeace36/Titania/blob/777d477f/src/crt_legacy.cpp) · Wine: stub · [search docs](https://learn.microsoft.com/en-us/search/?terms=_inp) · args: long
+- [x] `_inpd` · msvcrtd · **missing** → [src/crt_legacy.cpp](https://github.com/WhitePeace36/Titania/blob/777d477f/src/crt_legacy.cpp) · Wine: stub · [search docs](https://learn.microsoft.com/en-us/search/?terms=_inpd) · args: long
+- [x] `_inpw` · msvcrtd · **missing** → [src/crt_legacy.cpp](https://github.com/WhitePeace36/Titania/blob/777d477f/src/crt_legacy.cpp) · Wine: stub · [search docs](https://learn.microsoft.com/en-us/search/?terms=_inpw) · args: long
+- [x] `_outp` · msvcrtd · **missing** → [src/crt_legacy.cpp](https://github.com/WhitePeace36/Titania/blob/777d477f/src/crt_legacy.cpp) · Wine: stub · [search docs](https://learn.microsoft.com/en-us/search/?terms=_outp) · args: long long
+- [x] `_outpd` · msvcrtd · **missing** → [src/crt_legacy.cpp](https://github.com/WhitePeace36/Titania/blob/777d477f/src/crt_legacy.cpp) · Wine: stub · [search docs](https://learn.microsoft.com/en-us/search/?terms=_outpd) · args: long long
+- [x] `_outpw` · msvcrtd · **missing** → [src/crt_legacy.cpp](https://github.com/WhitePeace36/Titania/blob/777d477f/src/crt_legacy.cpp) · Wine: stub · [search docs](https://learn.microsoft.com/en-us/search/?terms=_outpw) · args: long long
 
 ## msvcrt
 
@@ -83,7 +83,7 @@ Titania: [src/msvcrt.cpp](https://github.com/WhitePeace36/Titania/blob/777d477f/
 
 **Neither documented nor implemented in Wine (internal, legacy) (2)**
 
-- [ ] `__get_app_type` · msvcrt · **missing** → [src/msvcrt.cpp](https://github.com/WhitePeace36/Titania/blob/777d477f/src/msvcrt.cpp) · Wine: stub · [search docs](https://learn.microsoft.com/en-us/search/?terms=__get_app_type)
+- [x] `__get_app_type` · msvcrt · **missing** → [src/msvcrt.cpp](https://github.com/WhitePeace36/Titania/blob/777d477f/src/msvcrt.cpp) · Wine: stub · [search docs](https://learn.microsoft.com/en-us/search/?terms=__get_app_type)
 - [ ] `__lc_collate` · msvcrt · **missing** → [src/msvcrt.cpp](https://github.com/WhitePeace36/Titania/blob/777d477f/src/msvcrt.cpp) · Wine: stub · [search docs](https://learn.microsoft.com/en-us/search/?terms=__lc_collate)
 
 ## msvcrt20

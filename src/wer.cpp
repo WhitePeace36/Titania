@@ -6,10 +6,17 @@
  * validated and recorded in memory without phoning home.
  */
 #include "titania.h"
+#include <algorithm>
 #include <cstring>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <memory>
 #include <string>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -19,6 +26,9 @@ constexpr LONG WER_E_INVALIDARG           = (LONG)0x80070057u;
 constexpr LONG WER_E_ACCESSDENIED         = (LONG)0x80070005u;
 constexpr LONG WER_E_ENVVAR_NOT_FOUND     = (LONG)0x800700CBu; /* HRESULT_FROM_WIN32(ERROR_ENVVAR_NOT_FOUND) */
 constexpr LONG WER_E_LENGTH_EXCEEDED_     = (LONG)0x80070503u; /* HRESULT_FROM_WIN32(ERROR_PARAMETER_QUOTA_EXCEEDED) */
+constexpr LONG WER_E_OUTOFMEMORY_         = (LONG)0x8007000Eu;
+constexpr LONG WER_E_NO_MORE_FILES_       = (LONG)0x80070012u; /* HRESULT_FROM_WIN32(ERROR_NO_MORE_FILES) */
+constexpr LONG WER_E_FILE_NOT_FOUND_      = (LONG)0x80070002u;
 
 constexpr size_t WER_MAX_EVENT_NAME_LEN    = 64;
 constexpr size_t WER_MAX_SIG_NAME_LEN      = 128;
@@ -155,6 +165,9 @@ struct WerReport {
 struct WerStoreObj {
     DWORD store_type = 0; /* 0=UserQueue, 1=UserArchive, 2=MachineQueue, 3=MachineArchive */
     DWORD enum_idx = 0;
+    std::vector<std::string> keys;   /* WerStoreGetFirst/NextReportKey snapshot (wer_table_lock) */
+    size_t key_pos = 0;
+    bool keys_valid = false;
 };
 
 struct WerStringObj {
@@ -249,6 +262,180 @@ LONG hresult_from_win32(LONG err)
 {
     if (err == 0) return WER_S_OK;
     return (err < 0) ? err : (LONG)(0x80070000u | ((uint32_t)err & 0xFFFFu));
+}
+
+/* Windows path of a report store (internal type numbering above): each report is a folder holding Report.wer
+ * under %LOCALAPPDATA% (user) or %ProgramData% (machine) \Microsoft\Windows\WER\Report{Queue,Archive} */
+std::string store_win_dir(DWORD type)
+{
+    bool machine = type >= 2;
+    char *env = tt_env_get(machine ? "ProgramData" : "LOCALAPPDATA");
+    std::string w = env && env[0] ? env : (machine ? "C:\\ProgramData" : "");
+    free(env);
+    if (w.empty()) {   /* no LOCALAPPDATA: the profile's default */
+        const char *user = tt_user_name();
+        w = std::string("C:\\users\\") + (user ? user : "") + "\\AppData\\Local";
+    }
+    while (w.size() > 3 && (w.back() == '\\' || w.back() == '/')) w.pop_back();
+    return w + ((type == 0 || type == 2) ? "\\Microsoft\\Windows\\WER\\ReportQueue" : "\\Microsoft\\Windows\\WER\\ReportArchive");
+}
+
+std::string store_unix_dir(DWORD type)
+{
+    char *u = tt_win_to_unix(store_win_dir(type).c_str());
+    std::string r = u ? u : "";
+    free(u);
+    return r;
+}
+
+/* the on-disk name of dir's Report.wer (any case), empty when there is none */
+std::string report_wer_path(const std::string &dir)
+{
+    DIR *d = opendir(dir.c_str());
+    if (!d) return {};
+    std::string found;
+    while (dirent *e = readdir(d)) {
+        if (!strcasecmp(e->d_name, "Report.wer")) { found = dir + "/" + e->d_name; break; }
+    }
+    closedir(d);
+    struct stat st;
+    if (!found.empty() && (lstat(found.c_str(), &st) || !S_ISREG(st.st_mode))) found.clear();
+    return found;
+}
+
+/* the store's reports (folders with a Report.wer; symlinks are not followed), sorted by name */
+std::vector<std::string> store_report_keys(DWORD type)
+{
+    std::vector<std::string> keys;
+    std::string dir = store_unix_dir(type);
+    DIR *d = dir.empty() ? nullptr : opendir(dir.c_str());
+    if (!d) return keys;
+    while (dirent *e = readdir(d)) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        std::string p = dir + "/" + e->d_name;
+        struct stat st;
+        if (lstat(p.c_str(), &st) || !S_ISDIR(st.st_mode) || report_wer_path(p).empty()) continue;
+        keys.push_back(e->d_name);
+    }
+    closedir(d);
+    std::sort(keys.begin(), keys.end());
+    return keys;
+}
+
+/* bytes and regular files under p (no symlinks followed; depth-capped against loops of bind mounts) */
+void tree_usage(const std::string &p, ULONGLONG &bytes, DWORD &files, std::vector<std::string> *names, int depth = 0)
+{
+    struct stat st;
+    if (depth > 8 || lstat(p.c_str(), &st)) return;
+    if (S_ISREG(st.st_mode)) { bytes += (ULONGLONG)st.st_size; files++; return; }
+    if (!S_ISDIR(st.st_mode)) return;
+    DIR *d = opendir(p.c_str());
+    if (!d) return;
+    while (dirent *e = readdir(d)) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        DWORD before = files;
+        tree_usage(p + "/" + e->d_name, bytes, files, nullptr, depth + 1);
+        if (names && files != before && depth == 0) names->push_back(e->d_name);
+    }
+    closedir(d);
+}
+
+/* removes p and what is under it; never follows a symlink out of the store */
+void tree_remove(const std::string &p, int depth = 0)
+{
+    struct stat st;
+    if (depth > 8 || lstat(p.c_str(), &st)) return;
+    if (S_ISDIR(st.st_mode)) {
+        if (DIR *d = opendir(p.c_str())) {
+            while (dirent *e = readdir(d))
+                if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) tree_remove(p + "/" + e->d_name, depth + 1);
+            closedir(d);
+        }
+        rmdir(p.c_str());
+    } else {
+        unlink(p.c_str());
+    }
+}
+
+/* strings WerStore* hand out (report keys, V2/V3 file name lists): freed by WerFreeString, which ignores others */
+std::unordered_set<const void *> wer_out_strings;
+
+WCHAR *wer_out_alloc(size_t chars)
+{
+    size_t bytes = 0;
+    if (!tt::checked_mul(chars, sizeof(WCHAR), &bytes)) return nullptr;
+    WCHAR *w = (WCHAR *)tt_heap_alloc(bytes, true);
+    if (!w) return nullptr;
+    pthread_mutex_lock(&wer_table_lock);
+    wer_out_strings.insert(w);
+    pthread_mutex_unlock(&wer_table_lock);
+    return w;
+}
+
+WCHAR *wer_out_string(const std::string &utf8)
+{
+    tt::U16 w(utf8.c_str());
+    if (!w.c_str()) return nullptr;
+    size_t n = tt_wcslen(w.c_str());
+    WCHAR *out = wer_out_alloc(n + 1);
+    if (out) memcpy(out, w.c_str(), (n + 1) * sizeof(WCHAR));
+    return out;
+}
+
+/* a report key from the program: one folder name of the store (no separators, no dot names) */
+bool read_report_key(const WCHAR *key, std::string &out)
+{
+    std::u16string k;
+    if (!read_guest_wstr(key, 260, k, nullptr) || k.empty()) return false;
+    for (char16_t c : k) if (c == u'\\' || c == u'/' || c == u':') return false;
+    if (k == u"." || k == u"..") return false;
+    char *u = tt_w2u((const WCHAR *)k.c_str(), (int)k.size());
+    if (!u) return false;
+    out = u;
+    free(u);
+    return true;
+}
+
+/* Report.wer: "Key=Value" lines, UTF-16LE with a BOM (Windows writes it so) or UTF-8; keys lowercased */
+bool parse_report_wer(const std::string &path, std::unordered_map<std::string, std::u16string> &kv)
+{
+    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return false;
+    std::string raw;
+    char buf[8192];
+    for (;;) {
+        ssize_t r = read(fd, buf, sizeof buf);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0 || raw.size() >= (4u << 20)) break;
+        raw.append(buf, (size_t)r);
+    }
+    close(fd);
+    std::u16string text;
+    if (raw.size() >= 2 && (unsigned char)raw[0] == 0xFF && (unsigned char)raw[1] == 0xFE) {
+        for (size_t i = 2; i + 1 < raw.size(); i += 2)
+            text.push_back((char16_t)((unsigned char)raw[i] | ((unsigned char)raw[i + 1] << 8)));
+    } else {
+        size_t off = raw.size() >= 3 && !memcmp(raw.data(), "\xEF\xBB\xBF", 3) ? 3 : 0;
+        tt::U16 w(raw.c_str() + off, (int)(raw.size() - off));
+        if (w.c_str()) text.assign((const char16_t *)w.c_str(), tt_wcslen(w.c_str()));
+    }
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t eol = text.find(u'\n', pos);
+        if (eol == std::u16string::npos) eol = text.size();
+        std::u16string line = text.substr(pos, eol - pos);
+        pos = eol + 1;
+        if (!line.empty() && line.back() == u'\r') line.pop_back();
+        size_t eq = line.find(u'=');
+        if (eq == std::u16string::npos || eq == 0) continue;
+        std::string key;
+        for (size_t i = 0; i < eq; i++) {
+            char16_t c = line[i];
+            key.push_back(c < 0x80 ? (char)((c >= 'A' && c <= 'Z') ? c + 32 : c) : '?');
+        }
+        kv[key] = line.substr(eq + 1);
+    }
+    return true;
 }
 
 bool excluded_basename(const WCHAR *exe_name, std::u16string &out)
@@ -594,10 +781,9 @@ static WINAPI LONG tt_WerpGetStoreLocation(HANDLE hStore, WCHAR *buf, DWORD *pcc
 {
     auto st = lookup_wer_store(hStore);
     if (!st || !pcchBuf || !tt_mem_writable(pcchBuf, sizeof(DWORD))) return WER_E_INVALIDARG;
-    const char16_t *loc = (st->store_type == 0 || st->store_type == 2)
-        ? u"C:\\ProgramData\\Microsoft\\Windows\\WER\\ReportQueue"
-        : u"C:\\ProgramData\\Microsoft\\Windows\\WER\\ReportArchive";
-    std::u16string s(loc);
+    tt::U16 loc(store_win_dir(st->store_type).c_str());   /* user stores live in the profile, not ProgramData */
+    if (!loc.c_str()) return WER_E_OUTOFMEMORY_;
+    std::u16string s((const char16_t *)loc.c_str());
     DWORD need = (DWORD)(s.size() + 1);
     if (!buf || *pcchBuf < need) {
         *pcchBuf = need;
@@ -676,6 +862,258 @@ static WINAPI LONG tt_WerpSvcReportFromMachineQueue(const WCHAR *key, DWORD flag
     (void)flags;
     std::u16string k;
     if (key && !read_guest_wstr(key, 260, k, nullptr)) return WER_E_INVALIDARG;
+    return WER_S_OK;
+}
+
+/* ---- Public report store (werapi.h WerStore*, Windows 10 1607+) ----
+ * The report key is the report folder's name; metadata comes from its Report.wer. Nothing is uploaded: no WER
+ * transport exists here (WerReportSubmit answers WerDisabled the same way). */
+
+constexpr DWORD E_STORE_INVALID_ = 4;   /* REPORT_STORE_TYPES: USER_ARCHIVE, USER_QUEUE, MACHINE_ARCHIVE, MACHINE_QUEUE */
+
+struct WER_GUID_ { DWORD Data1; WORD Data2, Data3; BYTE Data4[8]; };
+struct WER_FILETIME_ { DWORD dwLowDateTime, dwHighDateTime; };
+struct WER_REPORT_PARAMETER_ { WCHAR Name[129]; WCHAR Value[260]; };
+struct WER_REPORT_SIGNATURE_ { WCHAR EventName[65]; WER_REPORT_PARAMETER_ Parameters[10]; };
+struct WER_REPORT_METADATA_V3_ {
+    WER_REPORT_SIGNATURE_ Signature;
+    WER_GUID_ BucketId;
+    WER_GUID_ ReportId;
+    WER_FILETIME_ CreationTime;
+    alignas(8) ULONGLONG SizeInBytes;
+    /* V2 */
+    WCHAR CabId[260];
+    DWORD ReportStatus;
+    WER_GUID_ ReportIntegratorId;
+    DWORD NumberOfFiles;
+    DWORD SizeOfFileNames;
+    WCHAR *FileNames;
+    /* V3 */
+    WCHAR FriendlyEventName[128];
+    WCHAR ApplicationName[128];
+    WCHAR ApplicationPath[260];
+    WCHAR Description[512];
+    WCHAR BucketIdString[260];
+    alignas(8) ULONGLONG LegacyBucketId;
+};
+constexpr size_t WER_META_V1_SIZE = offsetof(WER_REPORT_METADATA_V3_, CabId);
+constexpr size_t WER_META_V2_SIZE = (offsetof(WER_REPORT_METADATA_V3_, FileNames) + sizeof(WCHAR *) + 7) & ~(size_t)7;
+static_assert(WER_META_V1_SIZE == 7960, "WER_REPORT_METADATA_V1 ABI size");
+static_assert(WER_META_V2_SIZE == (TT_64 ? 8520 : 8512), "WER_REPORT_METADATA_V2 ABI size");
+static_assert(sizeof(WER_REPORT_METADATA_V3_) == (TT_64 ? 11104 : 11096), "WER_REPORT_METADATA_V3 ABI size");
+
+static void put_field(WCHAR *dst, size_t cap, const std::u16string &v)
+{
+    size_t n = std::min(v.size(), cap - 1);
+    memcpy(dst, v.data(), n * sizeof(WCHAR));
+    dst[n] = 0;
+}
+
+/* "{xxxxxxxx-xxxx-...}", the dashed form or 32 hex digits */
+static bool parse_guid16(const std::u16string &v, WER_GUID_ *g)
+{
+    uint8_t hex[32];
+    size_t n = 0;
+    for (char16_t c : v) {
+        if (c == u'{' || c == u'}' || c == u'-') continue;
+        int d = c >= u'0' && c <= u'9' ? c - u'0' : c >= u'a' && c <= u'f' ? c - u'a' + 10 : c >= u'A' && c <= u'F' ? c - u'A' + 10 : -1;
+        if (d < 0 || n == 32) return false;
+        hex[n++] = (uint8_t)d;
+    }
+    if (n != 32) return false;
+    auto num = [&](size_t at, size_t digits) { uint32_t r = 0; for (size_t i = 0; i < digits; i++) r = r << 4 | hex[at + i]; return r; };
+    g->Data1 = num(0, 8);
+    g->Data2 = (WORD)num(8, 4);
+    g->Data3 = (WORD)num(12, 4);
+    for (int i = 0; i < 8; i++) g->Data4[i] = (BYTE)num(16 + 2 * i, 2);
+    return true;
+}
+
+static ULONGLONG parse_u64(const std::u16string &v)
+{
+    ULONGLONG r = 0;
+    for (char16_t c : v) {
+        if (c < u'0' || c > u'9') break;
+        r = r * 10 + (ULONGLONG)(c - u'0');
+    }
+    return r;
+}
+
+/* the report folder of key in the store (unix path), empty when the store has no such report */
+static std::string store_report_dir(const std::shared_ptr<WerStoreObj> &st, const std::string &key)
+{
+    std::string dir = store_unix_dir(st->store_type);
+    if (dir.empty()) return {};
+    std::string p = dir + "/" + key;
+    struct stat sb;
+    if (lstat(p.c_str(), &sb) || !S_ISDIR(sb.st_mode) || report_wer_path(p).empty()) return {};
+    return p;
+}
+
+static WINAPI LONG tt_WerStoreOpen(DWORD repStoreType, HANDLE *phReportStore)
+{
+    static const DWORD internal_type[E_STORE_INVALID_] = { 1, 0, 3, 2 };
+    if (!phReportStore || !tt_mem_writable(phReportStore, sizeof(HANDLE))) return WER_E_INVALIDARG;
+    *phReportStore = nullptr;
+    if (repStoreType >= E_STORE_INVALID_) return WER_E_INVALIDARG;
+    return open_wer_store(internal_type[repStoreType], phReportStore);
+}
+
+static WINAPI void tt_WerStoreClose(HANDLE hReportStore) { tt_WerpCloseStore(hReportStore); }
+
+static LONG store_next_key(HANDLE hReportStore, const WCHAR **ppszReportKey, bool restart)
+{
+    auto st = lookup_wer_store(hReportStore);
+    if (!st || !ppszReportKey || !tt_mem_writable(ppszReportKey, sizeof(WCHAR *))) return WER_E_INVALIDARG;
+    *ppszReportKey = nullptr;
+    if (restart) {
+        std::vector<std::string> keys = store_report_keys(st->store_type);   /* the directory scan runs unlocked */
+        pthread_mutex_lock(&wer_table_lock);
+        st->keys = std::move(keys);
+        st->key_pos = 0;
+        st->keys_valid = true;
+        pthread_mutex_unlock(&wer_table_lock);
+    }
+    std::string key;
+    pthread_mutex_lock(&wer_table_lock);
+    bool started = st->keys_valid, have = started && st->key_pos < st->keys.size();
+    if (have) key = st->keys[st->key_pos++];
+    pthread_mutex_unlock(&wer_table_lock);
+    if (!started) return store_next_key(hReportStore, ppszReportKey, true);   /* Next before First: from the start */
+    if (!have) return WER_E_NO_MORE_FILES_;
+    WCHAR *out = wer_out_string(key);
+    if (!out) return WER_E_OUTOFMEMORY_;
+    *ppszReportKey = out;
+    return WER_S_OK;
+}
+
+static WINAPI LONG tt_WerStoreGetFirstReportKey(HANDLE hReportStore, const WCHAR **ppszReportKey)
+{
+    return store_next_key(hReportStore, ppszReportKey, true);
+}
+
+static WINAPI LONG tt_WerStoreGetNextReportKey(HANDLE hReportStore, const WCHAR **ppszReportKey)
+{
+    return store_next_key(hReportStore, ppszReportKey, false);
+}
+
+static WINAPI void tt_WerFreeString(const WCHAR *pwszStr)
+{
+    if (!pwszStr) return;
+    pthread_mutex_lock(&wer_table_lock);
+    bool ours = wer_out_strings.erase(pwszStr) != 0;
+    pthread_mutex_unlock(&wer_table_lock);
+    if (ours) tt_heap_free((void *)pwszStr);
+}
+
+static LONG store_query_metadata(HANDLE hReportStore, const WCHAR *pszReportKey, void *out, size_t out_size)
+{
+    auto st = lookup_wer_store(hReportStore);
+    std::string key;
+    if (!st || !out || !tt_mem_writable(out, out_size) || !read_report_key(pszReportKey, key)) return WER_E_INVALIDARG;
+    std::string dir = store_report_dir(st, key);
+    std::unordered_map<std::string, std::u16string> kv;
+    if (dir.empty() || !parse_report_wer(report_wer_path(dir), kv)) return WER_E_FILE_NOT_FOUND_;
+    const std::u16string none;
+    auto get = [&](const char *k) -> const std::u16string & { auto it = kv.find(k); return it == kv.end() ? none : it->second; };
+
+    std::unique_ptr<WER_REPORT_METADATA_V3_> m(new (std::nothrow) WER_REPORT_METADATA_V3_());
+    if (!m) return WER_E_OUTOFMEMORY_;
+    put_field(m->Signature.EventName, 65, get("eventtype"));
+    for (int i = 0; i < 10; i++) {
+        std::string n = "sig[" + std::to_string(i) + "]";
+        put_field(m->Signature.Parameters[i].Name, 129, get((n + ".name").c_str()));
+        put_field(m->Signature.Parameters[i].Value, 260, get((n + ".value").c_str()));
+    }
+    parse_guid16(get("response.bucketid"), &m->BucketId);
+    parse_guid16(get("reportidentifier"), &m->ReportId);
+    ULONGLONG ft = parse_u64(get("eventtime"));
+    m->CreationTime.dwLowDateTime = (DWORD)ft;
+    m->CreationTime.dwHighDateTime = (DWORD)(ft >> 32);
+    std::vector<std::string> names;
+    DWORD files = 0;
+    tree_usage(dir, m->SizeInBytes, files, &names);
+    m->ReportStatus = (DWORD)parse_u64(get("reportstatus"));
+    parse_guid16(get("integratorreportidentifier"), &m->ReportIntegratorId);
+    put_field(m->FriendlyEventName, 128, get("friendlyeventname"));
+    put_field(m->ApplicationName, 128, get("appname"));
+    put_field(m->ApplicationPath, 260, get("apppath"));
+    put_field(m->Description, 512, get("reportdescription"));
+    put_field(m->BucketIdString, 260, get("response.bucketid"));
+    m->LegacyBucketId = parse_u64(get("response.legacybucketid"));
+    if (out_size > WER_META_V1_SIZE) {
+        /* the report's top-level files as a double-NUL-terminated list, freed with WerFreeString */
+        std::u16string list;
+        for (const std::string &n : names) {
+            tt::U16 w(n.c_str());
+            if (w.c_str()) { list.append((const char16_t *)w.c_str(), tt_wcslen(w.c_str())); list.push_back(0); }
+        }
+        list.push_back(0);
+        m->NumberOfFiles = (DWORD)names.size();
+        m->SizeOfFileNames = (DWORD)(list.size() * sizeof(WCHAR));
+        m->FileNames = wer_out_alloc(list.size());
+        if (!m->FileNames) return WER_E_OUTOFMEMORY_;
+        memcpy(m->FileNames, list.data(), list.size() * sizeof(WCHAR));
+    }
+    memcpy(out, m.get(), out_size);
+    return WER_S_OK;
+}
+
+static WINAPI LONG tt_WerStoreQueryReportMetadataV1(HANDLE hReportStore, const WCHAR *pszReportKey, void *pReportMetadata)
+{
+    return store_query_metadata(hReportStore, pszReportKey, pReportMetadata, WER_META_V1_SIZE);
+}
+
+static WINAPI LONG tt_WerStoreQueryReportMetadataV2(HANDLE hReportStore, const WCHAR *pszReportKey, void *pReportMetadata)
+{
+    return store_query_metadata(hReportStore, pszReportKey, pReportMetadata, WER_META_V2_SIZE);
+}
+
+static WINAPI LONG tt_WerStoreQueryReportMetadataV3(HANDLE hReportStore, const WCHAR *pszReportKey, void *pReportMetadata)
+{
+    return store_query_metadata(hReportStore, pszReportKey, pReportMetadata, sizeof(WER_REPORT_METADATA_V3_));
+}
+
+static WINAPI LONG tt_WerStoreGetReportCount(HANDLE hReportStore, DWORD *pdwReportCount)
+{
+    auto st = lookup_wer_store(hReportStore);
+    if (!st || !pdwReportCount || !tt_mem_writable(pdwReportCount, sizeof(DWORD))) return WER_E_INVALIDARG;
+    *pdwReportCount = (DWORD)store_report_keys(st->store_type).size();
+    return WER_S_OK;
+}
+
+static WINAPI LONG tt_WerStoreGetSizeOnDisk(HANDLE hReportStore, ULONGLONG *pqwSizeInBytes)
+{
+    auto st = lookup_wer_store(hReportStore);
+    if (!st || !pqwSizeInBytes || !tt_mem_writable(pqwSizeInBytes, sizeof(ULONGLONG))) return WER_E_INVALIDARG;
+    std::string dir = store_unix_dir(st->store_type);
+    ULONGLONG bytes = 0;
+    DWORD files = 0;
+    for (const std::string &k : store_report_keys(st->store_type)) tree_usage(dir + "/" + k, bytes, files, nullptr);
+    memcpy(pqwSizeInBytes, &bytes, sizeof bytes);   /* ULONGLONG at 4 mod 8 in i386 callers */
+    return WER_S_OK;
+}
+
+/* removes the reports of the calling user's stores (the machine stores belong to the WER service) */
+static WINAPI LONG tt_WerStorePurge(void)
+{
+    for (DWORD type : { 0u, 1u }) {
+        std::string dir = store_unix_dir(type);
+        if (dir.empty()) continue;
+        for (const std::string &k : store_report_keys(type)) tree_remove(dir + "/" + k);
+    }
+    return WER_S_OK;
+}
+
+static WINAPI LONG tt_WerStoreUploadReport(HANDLE hReportStore, const WCHAR *pszReportKey, DWORD dwFlags, int *pSubmitResult)
+{
+    (void)dwFlags;
+    auto st = lookup_wer_store(hReportStore);
+    std::string key;
+    if (!st || !read_report_key(pszReportKey, key)) return WER_E_INVALIDARG;
+    if (pSubmitResult && !tt_mem_writable(pSubmitResult, sizeof(int))) return WER_E_INVALIDARG;
+    if (store_report_dir(st, key).empty()) return WER_E_FILE_NOT_FOUND_;
+    if (pSubmitResult) *pSubmitResult = WER_SUBMIT_DISABLED_;
     return WER_S_OK;
 }
 
@@ -1237,4 +1675,8 @@ TT_EXPORTS("wer", wer,
     TT_X(WerpShowSecondLevelConsent),
     TT_X(WerpShowUpsellUI),
     TT_X(WerpSubmitReportFromStore),
-    TT_X(WerpSvcReportFromMachineQueue))
+    TT_X(WerpSvcReportFromMachineQueue),
+    TT_X(WerStoreOpen), TT_X(WerStoreClose), TT_X(WerStoreGetFirstReportKey), TT_X(WerStoreGetNextReportKey),
+    TT_X(WerStoreQueryReportMetadataV1), TT_X(WerStoreQueryReportMetadataV2), TT_X(WerStoreQueryReportMetadataV3),
+    TT_X(WerFreeString), TT_X(WerStoreGetReportCount), TT_X(WerStoreGetSizeOnDisk), TT_X(WerStorePurge),
+    TT_X(WerStoreUploadReport))

@@ -372,19 +372,21 @@ static bool tdh_find_provider(const GUID &guid, tt_etw_provider_info *out)
     return false;
 }
 
-static WINAPI ULONG tt_TdhEnumerateProviders(tdh_provider_enumeration_info *buf, ULONG *buf_size)
+/* PROVIDER_ENUMERATION_INFO of the known providers whose schema source is `source` (-1: all; DECODING_SOURCE:
+ * 0 XML manifest, 1 WMI MOF, 2 WPP, 3 TraceLogging). buf_size: the caller's size; *required: what it takes. */
+static ULONG enum_providers(int source, tdh_provider_enumeration_info *buf, ULONG buf_size, ULONG *required)
 {
-    if (!buf_size) return ERROR_INVALID_PARAMETER;
-    if (*buf_size && !buf) return ERROR_INVALID_PARAMETER;
-
-    std::vector<tt_etw_provider_info> provs = tt_etw_snapshot_providers();
+    std::vector<tt_etw_provider_info> all = tt_etw_snapshot_providers();
     for (const auto &bp : k_builtin_provs) {
         bool dup = false;
-        for (const auto &p : provs) {
+        for (const auto &p : all) {
             if (memcmp(&p.guid, &bp.guid, sizeof(GUID)) == 0) { dup = true; break; }
         }
-        if (!dup) provs.push_back({ bp.guid, bp.name, false });
+        if (!dup) all.push_back({ bp.guid, bp.name, false });
     }
+    std::vector<tt_etw_provider_info> provs;
+    for (auto &p : all)
+        if (source < 0 || source == (p.classic ? 1 : 0)) provs.push_back(std::move(p));
     std::vector<std::u16string> names;
     names.reserve(provs.size());
     size_t hdr_sz = offsetof(tdh_provider_enumeration_info, TraceProviderInfoArray);
@@ -396,10 +398,9 @@ static WINAPI ULONG tt_TdhEnumerateProviders(tdh_provider_enumeration_info *buf,
         names.push_back(std::move(wn));
     }
     ULONG total = (ULONG)(hdr_sz + arr_sz + str_sz);
-    if (!buf || *buf_size < total) {
-        *buf_size = total;
-        return ERROR_INSUFFICIENT_BUFFER;
-    }
+    *required = total;
+    if (!buf || buf_size < total) return ERROR_INSUFFICIENT_BUFFER;
+    if (!tt_mem_writable(buf, total)) return ERROR_NOACCESS;
 
     BYTE *base = (BYTE *)buf;
     ULONG n = (ULONG)provs.size(), pad = 0;
@@ -417,8 +418,32 @@ static WINAPI ULONG tt_TdhEnumerateProviders(tdh_provider_enumeration_info *buf,
         memcpy(base + str_off, names[i].c_str(), nb);
         str_off += nb;
     }
-    *buf_size = total;
     return ERROR_SUCCESS;
+}
+
+static WINAPI ULONG tt_TdhEnumerateProviders(tdh_provider_enumeration_info *buf, ULONG *buf_size)
+{
+    ULONG size = 0, required = 0;
+    if (!buf_size || !tt_mem_readable(buf_size, sizeof(ULONG))) return ERROR_INVALID_PARAMETER;
+    memcpy(&size, buf_size, sizeof size);
+    if (size && !buf) return ERROR_INVALID_PARAMETER;
+    ULONG r = enum_providers(-1, buf, size, &required);
+    if ((r == ERROR_SUCCESS || r == ERROR_INSUFFICIENT_BUFFER) && !tt_mem_writable(buf_size, sizeof(ULONG))) return ERROR_NOACCESS;
+    if (r == ERROR_SUCCESS || r == ERROR_INSUFFICIENT_BUFFER) memcpy(buf_size, &required, sizeof required);
+    return r;
+}
+
+/* Windows 10 1709+: the providers of one decoding source; the buffer size goes in by value */
+static WINAPI ULONG tt_TdhEnumerateProvidersForDecodingSource(ULONG filter, tdh_provider_enumeration_info *buf,
+                                                              ULONG buf_size, ULONG *buf_required)
+{
+    if (filter > 3 /* DecodingSourceTlg */ || !buf_required || !tt_mem_writable(buf_required, sizeof(ULONG)))
+        return ERROR_INVALID_PARAMETER;
+    if (buf_size && !buf) return ERROR_INVALID_PARAMETER;
+    ULONG required = 0;
+    ULONG r = enum_providers((int)filter, buf, buf_size, &required);
+    memcpy(buf_required, &required, sizeof required);
+    return r;
 }
 
 static WINAPI ULONG tt_TdhEnumerateProviderFieldInformation(GUID *guid, ULONG field_type,
@@ -857,10 +882,38 @@ static WINAPI ULONG tt_TdhLoadManifestFromBinary(WCHAR *binary)
     return tt_TdhLoadManifest(binary);
 }
 
+/* a manifest loaded from memory is known by its bytes (the caller may free or reuse the buffer in between) */
+static bool memory_manifest_key(const void *data, ULONG cb, std::string &key)
+{
+    if (!data || !cb || !tt_mem_readable(data, cb)) return false;
+    uint64_t h = 0xcbf29ce484222325ull;   /* FNV-1a */
+    for (ULONG i = 0; i < cb; i++) h = (h ^ ((const uint8_t *)data)[i]) * 0x100000001b3ull;
+    char buf[48];
+    snprintf(buf, sizeof buf, "\x01mem:%016llx:%lu", (unsigned long long)h, (unsigned long)cb);
+    key = buf;
+    return true;
+}
+
 static WINAPI ULONG tt_TdhLoadManifestFromMemory(const void *data, ULONG cb)
 {
-    if (!data || !cb) return ERROR_INVALID_PARAMETER;
+    std::string key;
+    if (!memory_manifest_key(data, cb, key)) return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock lock(tdh_lock);
+    for (const std::string &existing : loaded_manifests)
+        if (existing == key) return ERROR_SUCCESS;
+    loaded_manifests.push_back(std::move(key));
     return ERROR_SUCCESS;
+}
+
+static WINAPI ULONG tt_TdhUnloadManifestFromMemory(const void *data, ULONG cb)
+{
+    std::string key;
+    if (!memory_manifest_key(data, cb, key)) return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock lock(tdh_lock);
+    for (auto it = loaded_manifests.begin(); it != loaded_manifests.end(); ++it) {
+        if (*it == key) { loaded_manifests.erase(it); return ERROR_SUCCESS; }
+    }
+    return ERROR_NOT_FOUND;
 }
 
 static WINAPI ULONG tt_TdhCreatePayloadFilter(const GUID *provider, const tdh_event_descriptor *desc,
@@ -1249,7 +1302,7 @@ TT_EXPORTS("tdh", tdh,
     TT_X(TdhLoadManifest),
     TT_X(TdhUnloadManifest),
     TT_X(TdhLoadManifestFromBinary),
-    TT_X(TdhLoadManifestFromMemory),
+    TT_X(TdhLoadManifestFromMemory), TT_X(TdhUnloadManifestFromMemory), TT_X(TdhEnumerateProvidersForDecodingSource),
     TT_X(TdhCreatePayloadFilter),
     TT_X(TdhDeletePayloadFilter),
     TT_X(TdhAggregatePayloadFilters),
