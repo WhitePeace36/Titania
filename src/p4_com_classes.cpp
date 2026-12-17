@@ -12527,11 +12527,11 @@ class SpMMAudioObj final : public tt::Com<SpMMAudioObj, ISpMMSysAudio_> {
             }
             uint64_t rem = self->play_end_ms_ - now;
             struct timespec ts{};
-            clock_gettime(CLOCK_REALTIME, &ts);
+            clock_gettime(CLOCK_MONOTONIC, &ts);
             ts.tv_sec += (time_t)(rem / 1000ULL);
             ts.tv_nsec += (long)((rem % 1000ULL) * 1000000ULL);
             if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
-            pthread_cond_timedwait(&self->cv_, &self->mu_, &ts);
+            pthread_cond_clockwait(&self->cv_, &self->mu_, CLOCK_MONOTONIC, &ts);
         }
         pthread_mutex_unlock(&self->mu_);
         return nullptr;

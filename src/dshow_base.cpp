@@ -186,11 +186,11 @@ void thread_join(HANDLE h)
 void cond_wait_ms(pthread_cond_t *cond, pthread_mutex_t *lock, DWORD ms)
 {
     struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
+    clock_gettime(CLOCK_MONOTONIC, &ts);
     ts.tv_sec += ms / 1000;
     ts.tv_nsec += (long)(ms % 1000) * 1000000;
     if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
-    pthread_cond_timedwait(cond, lock, &ts);
+    pthread_cond_clockwait(cond, lock, CLOCK_MONOTONIC, &ts);
 }
 void *co_alloc(size_t n) { return tt_heap_alloc(n ? n : 1, false); }
 WCHAR *co_wcsdup(const WCHAR *s) { return tt_co_wcsdup(s ? s : (const WCHAR *)u""); }

@@ -387,9 +387,9 @@ public:
         s->has_presenter_tid_ = true;
         while (!s->shutdown_) {
             if (s->items_.empty() || s->state_ != RUNNING || s->timer_) {
-                struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+                struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
                 ts.tv_nsec += 50 * 1000000; if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
-                pthread_cond_timedwait(&s->cond_, &s->lock_, &ts);
+                pthread_cond_clockwait(&s->cond_, &s->lock_, CLOCK_MONOTONIC, &ts);
                 continue;
             }
             ComRef<IMFPresentationClock_> clock = s->clock_;
@@ -400,9 +400,9 @@ public:
             if (s->items_.empty() || s->state_ != RUNNING || s->shutdown_) continue;
             if (!s->items_.front().sample) {   /* a marker: everything before it was rendered (and presented) */
                 if (!s->r_->rateless() && !s->r_->marker_ready(now)) {
-                    struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+                    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
                     ts.tv_nsec += 5 * 1000000; if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
-                    pthread_cond_timedwait(&s->cond_, &s->lock_, &ts);
+                    pthread_cond_clockwait(&s->cond_, &s->lock_, CLOCK_MONOTONIC, &ts);
                     continue;
                 }
                 Item i = s->items_.front();
@@ -414,10 +414,10 @@ public:
             DWORD wait_ms = 5;
             Renderer::Due d = s->r_->rateless() ? Renderer::RENDER : s->r_->due(smp, now, &wait_ms);
             if (d == Renderer::WAIT) {
-                struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+                struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
                 long ns = (long)(wait_ms ? wait_ms : 1) * 1000000;
                 ts.tv_nsec += ns; while (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
-                pthread_cond_timedwait(&s->cond_, &s->lock_, &ts);
+                pthread_cond_clockwait(&s->cond_, &s->lock_, CLOCK_MONOTONIC, &ts);
                 continue;
             }
             s->items_.pop_front();

@@ -302,6 +302,8 @@ struct Device {
     Volume want_vol = {}, srv_vol = {};
     bool want_mute = false, srv_mute = false, srv_pending = false;
     UINT64 want_until = 0;
+    Volume pre_vol = {};                       /* the state the last request changed */
+    bool pre_mute = false, answered = false;   /* answered: the node reported other than pre_* since */
 };
 
 template <class T> struct AudioComBox {
@@ -509,6 +511,8 @@ void be_device_update(int flow, const char *name, const char *desc, uint32_t ind
         if (have_vol) d->vol_reported = true;
         bool stale = false;
         if (d->want_until) {
+            /* the node has the request (perhaps rounded): change() may send the next one */
+            if (!d->answered && (!tt_audio_be::vol_equal(d->pre_vol, vol, 1) || d->pre_mute != mute)) { d->answered = true; pthread_cond_broadcast(&be.vcond); }
             if (tt_audio_be::vol_equal(d->want_vol, vol, 1) && d->want_mute == mute) { d->want_until = 0; d->srv_pending = false; pthread_cond_broadcast(&be.vcond); }   /* our request arrived */
             else if (now_100ns() < d->want_until) { stale = true; d->srv_vol = vol; d->srv_mute = mute; d->srv_pending = true; }
             else d->want_until = 0;
@@ -2789,19 +2793,23 @@ class EndpointVolume final : public tt::Com<EndpointVolume, IAudioEndpointVolume
         {
             tt::ScopedLock l(be.vlock);
             /* one request in flight at a time: PipeWire answers a request with the state the node last
-             * reported, so mute on + mute off sent back to back would leave the device muted */
-            if (be.ok) {
+             * reported, so mute on + mute off sent back to back would leave the device muted. A report that
+             * shows the change ends the wait, matching or not (a volume it rounds never matched: every call of
+             * a slider drag waited the whole 250 ms); its early answer with the old state does not */
+            if (be.ok && d_->want_until && !d_->answered) {
                 struct timespec dl;
-                clock_gettime(CLOCK_REALTIME, &dl);
+                clock_gettime(CLOCK_MONOTONIC, &dl);
                 dl.tv_nsec += 250 * 1000000L;
                 if (dl.tv_nsec >= 1000000000L) { dl.tv_nsec -= 1000000000L; dl.tv_sec++; }
-                while (d_->want_until && now_100ns() < d_->want_until)
-                    if (pthread_cond_timedwait(&be.vcond, &be.vlock, &dl)) break;
+                while (d_->want_until && now_100ns() < d_->want_until && !d_->answered)
+                    if (pthread_cond_clockwait(&be.vcond, &be.vlock, CLOCK_MONOTONIC, &dl)) break;
             }
+            Volume pv = d_->vol; bool pm = d_->mute;
             HRESULT hr = modify();
             if (hr != CHANGED) return hr;
             cv = d_->vol; mute = d_->mute;
             d_->want_vol = cv; d_->want_mute = mute; d_->want_until = now_100ns() + 10000000;
+            d_->pre_vol = pv; d_->pre_mute = pm; d_->answered = false;
         }
         if (be.impl && !d_->name.empty() && __atomic_load_n(&d_->state, __ATOMIC_ACQUIRE) == DEVICE_STATE_ACTIVE) {
             if (is_mute) be.impl->set_mute(d_->name, d_->flow, mute);

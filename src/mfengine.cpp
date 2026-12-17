@@ -1366,9 +1366,9 @@ public:
         if (from_worker) return S_OK;   /* from a callback: the worker shuts down after it */
         /* no callback after Shutdown returns: wait for the worker (bounded, in case a callback blocks on the caller) */
         tt::ScopedLock l(lock_);
-        struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+        struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
         ts.tv_sec += 10;
-        while (!worker_done_) if (pthread_cond_timedwait(&cond_, &lock_, &ts)) break;
+        while (!worker_done_) if (pthread_cond_clockwait(&cond_, &lock_, CLOCK_MONOTONIC, &ts)) break;
         return S_OK;
     }
 

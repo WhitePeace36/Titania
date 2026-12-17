@@ -616,10 +616,10 @@ static void *hover_thread(void *)
         if (!(track.flags & TME_HOVER)) { pthread_cond_wait(&track_cond, &track_lock); continue; }
         uint64_t due = track.since + track.hover_ms, now = mono_ms();
         if (now < due) {
-            struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+            struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
             uint64_t ns = (uint64_t)ts.tv_nsec + (due - now) * 1000000;
             ts.tv_sec += (time_t)(ns / 1000000000); ts.tv_nsec = (long)(ns % 1000000000);
-            pthread_cond_timedwait(&track_cond, &track_lock, &ts);
+            pthread_cond_clockwait(&track_cond, &track_lock, CLOCK_MONOTONIC, &ts);
             continue;
         }
         tt_window *w = tt_window_get(track.hwnd);

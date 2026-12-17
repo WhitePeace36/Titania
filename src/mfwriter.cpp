@@ -1048,8 +1048,8 @@ public:
             if (quit_ || s->out.empty() || (!all && s->out.size() < THROTTLE)) break;
             if (!s->sink) break;
             if (!all) { pthread_cond_wait(&cond_, &lock_); continue; }
-            if (!until.tv_sec) { clock_gettime(CLOCK_REALTIME, &until); until.tv_sec += 10; }   /* a sink that stopped requesting */
-            if (pthread_cond_timedwait(&cond_, &lock_, &until)) break;
+            if (!until.tv_sec) { clock_gettime(CLOCK_MONOTONIC, &until); until.tv_sec += 10; }   /* a sink that stopped requesting */
+            if (pthread_cond_clockwait(&cond_, &lock_, CLOCK_MONOTONIC, &until)) break;
         }
         pthread_mutex_unlock(&lock_);
         return S_OK;

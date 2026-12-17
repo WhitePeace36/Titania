@@ -680,8 +680,8 @@ BOOL notify(DWORD msg, Req &q)
     j->msg = msg; j->q = q;
     pthread_mutex_lock(&reg_lock);
     if (watcher_state < 0) {   /* the first call: the thread is asking the bus whether a watcher is there (bounded) */
-        struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_sec += 3;
-        while (watcher_state < 0) if (pthread_cond_timedwait(&state_cond, &reg_lock, &dl) == ETIMEDOUT) break;
+        struct timespec dl; clock_gettime(CLOCK_MONOTONIC, &dl); dl.tv_sec += 3;
+        while (watcher_state < 0) if (pthread_cond_clockwait(&state_cond, &reg_lock, CLOCK_MONOTONIC, &dl) == ETIMEDOUT) break;
     }
     size_t at = reg.size();
     for (size_t i = 0; i < reg.size(); i++) if (same_key(reg[i], g, q.guid, q.hwnd, q.id)) { at = i; break; }

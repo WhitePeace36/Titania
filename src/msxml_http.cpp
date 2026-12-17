@@ -1022,11 +1022,11 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         if (state == UNINITIALIZED) { pthread_mutex_unlock(&mu); return E_FAIL; }
         if (state == LOADING && xfer_done && !completed) { pthread_mutex_unlock(&mu); return S_OK; }   /* not sent */
         struct timespec until;
-        clock_gettime(CLOCK_REALTIME, &until);
+        clock_gettime(CLOCK_MONOTONIC, &until);
         if (secs >= 0) until.tv_sec += secs;
         while (!xfer_done) {
             if (secs < 0) pthread_cond_wait(&done_cv, &mu);
-            else if (pthread_cond_timedwait(&done_cv, &mu, &until) == ETIMEDOUT) break;
+            else if (pthread_cond_clockwait(&done_cv, &mu, CLOCK_MONOTONIC, &until) == ETIMEDOUT) break;
         }
         bool done = xfer_done;
         pthread_mutex_unlock(&mu);
