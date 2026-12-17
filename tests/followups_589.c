@@ -347,7 +347,7 @@ static DWORD WINAPI act_thread(void *arg)
     int n = 0;
     while (n < 64 && ActivateActCtx(act_ctx, &cookies[n])) n++;
     CHECK(n == 64 && !ActivateActCtx(act_ctx, &bad));
-    CHECK(DeactivateActCtx(0, cookies[0]) && *stack == NULL);
+    CHECK(DeactivateActCtx(1 /* DEACTIVATE_ACTCTX_FLAG_FORCE_EARLY_DEACTIVATION */, cookies[0]) && *stack == NULL);
     return 0;
 }
 static void actctx_frames(void)
