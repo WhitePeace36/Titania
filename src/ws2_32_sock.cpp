@@ -425,7 +425,7 @@ static WINAPI int tt_connect(SOCKET h, const void *a, int len)
         pthread_mutex_unlock(&r.s->m);
     }
     if (ss.ss_family == AF_UNSPEC) __atomic_store_n(&r.s->bound_fd, -2, __ATOMIC_RELEASE);
-    int rc = host_connect(r.fd, (sockaddr *)&ss, n);
+    int rc = sock_connect(r.s, r.fd, (sockaddr *)&ss, n);
     if (!rc) {
         if (ss.ss_family == AF_UNSPEC) set_state(r.s, ST_FRESH);
         else { reenable(r.s, WS_FD_CONNECT | WS_FD_WRITE, true); set_connected(r.s); }
@@ -988,6 +988,13 @@ static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int le
             if (!rc) emu_set(r.s, level, opt, v);
             return rc;
         }
+        if (hl == SOL_SOCKET && ho == SO_BROADCAST) {   /* also on while a broadcast peer is connected (sock_connect) */
+            tt::ScopedLock l(r.s->m);
+            int on = v || r.s->connected_bcast;
+            if (sso(s, hl, ho, &on, sizeof on)) return SOCKET_ERROR;
+            __atomic_store_n(&r.s->so_broadcast, v != 0, __ATOMIC_RELAXED);
+            return 0;
+        }
         return sso(s, hl, ho, &v, sizeof v);
     }
     /* K_SPECIAL */
@@ -1196,7 +1203,8 @@ static int getsockopt_impl(SOCKET h, int level, int opt, char *val, int *len)
                 int ev = 0;
                 if (emu_find(r.s, 0xFFFF, 0x1007, &ev) && ev) { v = ev; emu_set(r.s, 0xFFFF, 0x1007, 0); }
             }
-        } else if (host_int(hl, ho, &v)) return SOCKET_ERROR;
+        } else if (hl == SOL_SOCKET && ho == SO_BROADCAST) v = __atomic_load_n(&r.s->so_broadcast, __ATOMIC_RELAXED);   /* not the host option (sock_connect) */
+        else if (host_int(hl, ho, &v)) return SOCKET_ERROR;
         if (ho == SO_TYPE && hl == SOL_SOCKET) v = r.s->type;
         if (hl == SOL_SOCKET && (ho == SO_RCVBUF || ho == SO_SNDBUF) && !emu_find(r.s, level, opt, &v)) v = 65536;
         int set = 0;

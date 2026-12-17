@@ -781,7 +781,8 @@ static WINAPI DWORD tt_ConvertInterfaceGuidToLuid(const IP_GUID *g, ULONG64 *lui
 static DWORD best_interface(const sockaddr_storage &dst, socklen_t dl, DWORD *idx)
 {
     tt_set_last_error(0);
-    int u = socket(dst.ss_family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    int u = socket(dst.ss_family, SOCK_DGRAM | SOCK_CLOEXEC, 0), on = 1;
+    if (u >= 0) setsockopt(u, SOL_SOCKET, SO_BROADCAST, &on, sizeof on);   /* Linux refuses a broadcast dst without it (EACCES) */
     sockaddr_storage loc; socklen_t ll = sizeof loc;
     bool ok = u >= 0 && !connect(u, (const sockaddr *)&dst, dl) && !getsockname(u, (sockaddr *)&loc, &ll);
     if (u >= 0) close(u);
@@ -997,7 +998,8 @@ static WINAPI DWORD tt_GetBestRoute2(const ULONG64 *luid, DWORD index, const SOC
     if (s) memcpy(src, s, fam == AF_INET ? 4 : 16);
     else if (r.has_src) memcpy(src, r.src, sizeof src);
     else {   /* no preferred source in the route: the address a connected socket would use */
-        int u = socket(fam, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+        int u = socket(fam, SOCK_DGRAM | SOCK_CLOEXEC, 0), on = 1;
+        if (u >= 0) setsockopt(u, SOL_SOCKET, SO_BROADCAST, &on, sizeof on);   /* a broadcast route's dst (EACCES without it) */
         sockaddr_storage to = {}, loc = {}; socklen_t tl, ll = sizeof loc;
         if (fam == AF_INET) { sockaddr_in *a = (sockaddr_in *)&to; a->sin_family = AF_INET; a->sin_port = htons(9); memcpy(&a->sin_addr, d, 4); tl = sizeof *a; }
         else { sockaddr_in6 *a = (sockaddr_in6 *)&to; a->sin6_family = AF_INET6; a->sin6_port = htons(9); memcpy(&a->sin6_addr, d, 16); a->sin6_scope_id = out->index; tl = sizeof *a; }

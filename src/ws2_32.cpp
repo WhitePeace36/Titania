@@ -175,6 +175,44 @@ int tt_ws2::host_connect(int fd, const sockaddr *a, socklen_t n)
     do rc = connect(fd, a, n); while (rc < 0 && (errno == EINTR || (stale(errno) && !dropped++)));
     return rc;
 }
+/* Windows connects a UDP socket to a broadcast peer also without SO_BROADCAST and sends to it; Linux wants
+ * SO_BROADCAST for both. The connect runs with the host option off to learn whether this peer needs it
+ * (connected_bcast), which then keeps the host option on; SO_BROADCAST still reads back as the program set it
+ * and an explicit broadcast destination still needs it (bcast_denied; Wine sock.c test_broadcast). */
+int tt_ws2::sock_connect(tt_sock *s, int fd, const sockaddr *a, socklen_t n)
+{
+    if (s->family != AF_INET || s->type != SOCK_DGRAM) return host_connect(fd, a, n);
+    tt::ScopedLock l(s->m);
+    auto host_bc = [fd](int on) { setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &on, sizeof on); };
+    if (s->so_broadcast || s->connected_bcast) host_bc(0);
+    bool bc = false;
+    int rc = host_connect(fd, a, n);
+    if (rc < 0 && errno == EACCES) { host_bc(1); bc = true; rc = host_connect(fd, a, n); }
+    int e = errno;
+    if (!rc) __atomic_store_n(&s->connected_bcast, bc, __ATOMIC_RELAXED);   /* a failed connect keeps the old peer */
+    bool on = s->so_broadcast || s->connected_bcast;
+    if (on != bc) host_bc(on);   /* the host option is bc now */
+    errno = e;
+    return rc;
+}
+/* an explicit broadcast destination while the host option is on only for the connected peer: the host's
+ * route lookup (a scratch socket's connect) also knows subnet broadcasts */
+__attribute__((noinline)) static bool bcast_dest(const sockaddr *to, socklen_t tl)
+{
+    sockaddr_in a;
+    if (tl < (socklen_t)sizeof a || to->sa_family != AF_INET) return false;
+    memcpy(&a, to, sizeof a);
+    if (a.sin_addr.s_addr == INADDR_BROADCAST) return true;
+    int e = errno, fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    bool b = fd >= 0 && connect(fd, (const sockaddr *)&a, sizeof a) < 0 && errno == EACCES;
+    if (fd >= 0) close(fd);
+    errno = e;
+    return b;
+}
+static inline bool bcast_denied(tt_sock *s, const sockaddr *to, socklen_t tl)
+{
+    return to && tl && __atomic_load_n(&s->connected_bcast, __ATOMIC_RELAXED) && !__atomic_load_n(&s->so_broadcast, __ATOMIC_RELAXED) && bcast_dest(to, tl);
+}
 
 /* ------------------------------------------------------------------ startup */
 
@@ -734,6 +772,7 @@ bool tt_ws2::reuse_locked(tt_sock *s)
     retire_fd_locked(s, old);
     s->rd_eof = s->eof_empty = s->dead = false; s->connected_at = 0;
     s->afd_mute = 0; s->peek_err = 0; s->connect_err = 0;
+    __atomic_store_n(&s->so_broadcast, false, __ATOMIC_RELAXED); __atomic_store_n(&s->connected_bcast, false, __ATOMIC_RELAXED);   /* the new fd has it off */
     __atomic_store_n(&s->errs[4], 0, __ATOMIC_RELEASE);
     __atomic_store_n(&s->state, ST_FRESH, __ATOMIC_RELEASE);
     s->peer_len = 0;
@@ -1482,6 +1521,7 @@ int tt_ws2::submit_send_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
 {
     if (!bufs_ok(bufs, n, s)) return SOCKET_ERROR;
     if (s->type == SOCK_DGRAM && !tolen && s->state != ST_CONNECTED) { set_wsa(WSAENOTCONN); return SOCKET_ERROR; }
+    if (bcast_denied(s, (const sockaddr *)to, tolen)) { set_wsa(WSAEACCES); return SOCKET_ERROR; }
     if (!user_writable(ov, sizeof *ov)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     if (bytes && !user_writable(bytes, sizeof *bytes)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     if (n > 16) {
@@ -2674,6 +2714,7 @@ ssize_t tt_ws2::do_sendmsg_raw(sref &r, const iovec *iov, int niov, const sockad
 {
     /* Avoid Linux udp_sendmsg() silently auto-binding an unbound unconnected UDP socket before failing EDESTADDRREQ. */
     if (r.s->type == SOCK_DGRAM && !tl && r.s->state != ST_CONNECTED) { errno = ENOTCONN; return -1; }
+    if (bcast_denied(r.s, to, tl)) { errno = EACCES; return -1; }
     size_t total = 0, sent = 0;
     for (int i = 0; i < niov; i++) total += iov[i].iov_len;
     /* Windows succeeds on UDP sendto to port 0 (auto-binding if unbound); Linux returns EINVAL. */
@@ -2682,10 +2723,8 @@ ssize_t tt_ws2::do_sendmsg_raw(sref &r, const iovec *iov, int niov, const sockad
          (to->sa_family == AF_INET6 && tl >= (socklen_t)sizeof(sockaddr_in6) && !((const sockaddr_in6 *)to)->sin6_port))) {
         for (int i = 0; i < niov; i++)
             if (iov[i].iov_len && (!iov[i].iov_base || !user_readable(iov[i].iov_base, iov[i].iov_len))) { errno = EFAULT; return -1; }
-        if (to->sa_family == AF_INET && ((const sockaddr_in *)to)->sin_addr.s_addr == INADDR_BROADCAST) {
-            int bc = 0; socklen_t bl = sizeof bc;
-            if (getsockopt(r.fd, SOL_SOCKET, SO_BROADCAST, &bc, &bl) || !bc) { errno = EACCES; return -1; }
-        }
+        if (to->sa_family == AF_INET && ((const sockaddr_in *)to)->sin_addr.s_addr == INADDR_BROADCAST &&
+            !__atomic_load_n(&r.s->so_broadcast, __ATOMIC_RELAXED)) { errno = EACCES; return -1; }
         if (total > 65507) { errno = EMSGSIZE; return -1; }
         if (unbound(r.s, r.fd)) {
             sockaddr_storage lb = {};

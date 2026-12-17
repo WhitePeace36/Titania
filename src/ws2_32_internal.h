@@ -150,6 +150,8 @@ struct alignas(64) tt_sock {
                                                 * calls CancelSynchronousIo ends (WSA_OPERATION_ABORTED); socket() makes overlapped ones */
     bool provider = false;                     /* made by Winsock (not adopted from a host fd): the last WSACleanup closes it */
     bool udp_connreset = true;                 /* SIO_UDP_CONNRESET */
+    bool so_broadcast = false;                 /* SO_BROADCAST as the program set it (written under m, read atomically) */
+    bool connected_bcast = false;              /* connected to a peer only SO_BROADCAST reaches: the host option stays on (sock_connect) */
     DWORD rcv_ms = 0, snd_ms = 0;
     uint64_t serial = 0;                       /* never the same for two sockets (qwave: a reused SOCKET value is another socket) */
     int bound_fd = -1;                         /* atomic: fd once bound/autobound; -1 fresh/reused; -2 sticky after AF_UNSPEC */
@@ -273,6 +275,7 @@ bool addr_buf_ok(void *wa, int *wlen, int family);
 socklen_t addr_in(const void *wa, int len, sockaddr_storage *out);
 void addr_out(const sockaddr_storage *a, socklen_t alen, void *wa, int *wlen);
 int host_connect(int fd, const sockaddr *a, socklen_t n);
+int sock_connect(tt_sock *s, int fd, const sockaddr *a, socklen_t n);
 tt_sock *adopt(tt_object *o);
 WINAPI void apc_tramp(ULONG_PTR p);
 int attempt_xmit(tt_sock *s, sock_op *op, DWORD *st);

@@ -2794,3 +2794,10 @@ src/seh.cpp               ^(hostfault|wave_1006_trap_seh|wave_1046_exit_small_st
 src/seh32.cpp             ^(hostfault|wave_1006_trap_seh|wave_1046_exit_small_stack)\b
 src/registry.cpp          ^(registry|wave_1046_exit_small_stack)\b
 src/shortcuts.cpp         ^(shortcuts|shelllink|wave_1046_exit_small_stack)\b
+# wave_1047: AoE3 DE: UDP connect/send to a broadcast peer without SO_BROADCAST, per-thread #UD ring log throttle
+tests/wave_1047_aoe3de_bcast_seh.c ^wave_1047_aoe3de_bcast_seh\b
+src/ws2_32.cpp            ^wave_1047_aoe3de_bcast_seh\b
+src/ws2_32_sock.cpp       ^wave_1047_aoe3de_bcast_seh\b
+src/ws2_32_ext.cpp        ^wave_1047_aoe3de_bcast_seh\b
+src/ws2_32_internal.h     ^wave_1047_aoe3de_bcast_seh\b
+src/iphlpapi.cpp          ^wave_1047_aoe3de_bcast_seh\b

@@ -98,7 +98,7 @@ static WINAPI BOOL tt_ConnectEx(SOCKET h, const void *name, int namelen, void *s
         __atomic_store_n(&r.s->errs[4], 0, __ATOMIC_RELEASE); r.s->connect_err = 0; r.s->peek_err = 0;
         pthread_mutex_unlock(&r.s->m);
     }
-    int rc = host_connect(r.fd, (sockaddr *)&ss, n);
+    int rc = sock_connect(r.s, r.fd, (sockaddr *)&ss, n);
     if (__builtin_expect(tt_debug, 0)) {   /* the peer: the only place an overlapped connect names it */
         extern void tt_ws_fmt_peer(const sockaddr_storage &ss, char *out, size_t cap);   /* ws2_32_sock.cpp */
         char b[80] = ""; int e = errno;

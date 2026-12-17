@@ -2319,6 +2319,13 @@ run "wave_1039_libuv_v1 (Wave 1039: libuv v1.51.0 upstream suite: connect to the
 run "wave_1041_sweep75_80_tail (Wave 1041: Win11 26100 Sweep 75/76/79 tails: Rectangle brush inside the pen, Polygon lattice fill, SetPixel ROP2, file moniker + empty path, WinHttpCreateUrl REJECT_USERPWD/port 0, partial HTTP dates, DWrite BOTTOM_TO_TOP bidi)" "WAVE_1041 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_1041_sweep75_80_tail.exe
 run "wave_1043_wine_conf_k32 (Wave 1043: Wine kernel32 thread/process/pipe Win11 fixes: thread/process info rights, i386 selector entries, stack limits, ideal processor, in-wait-thread callbacks, startup info, RealClientId, cpu sets, job signal and ports, std handle close, pipe pid and FIFO instances)" "WAVE_1043 OK" env TITANIA_STRICT=1 ../titania wave_1043_wine_conf_k32.exe
 run "wave_1046_exit_small_stack (Wave 1046: NtTerminateProcess on a 16 KiB program-made stack: the teardown runs on its own stack, nothing below the program's stack is written, exit code 42 and the registry write kept; a thread faulting all through the exit does not change the code)" "WAVE_1046 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_1046_exit_small_stack.exe
+run "wave_1047_aoe3de_bcast_seh (Wave 1047: AoE3 DE BattleServer: a UDP socket without SO_BROADCAST connects and sends to 255.255.255.255, SO_BROADCAST still reads 0 and explicit sendto/WSASendTo a broadcast address still fail WSAEACCES, GetBestInterface(255.255.255.255); a 9-site #UD VEH ring)" "WAVE_1047 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_1047_aoe3de_bcast_seh.exe
+# AoE3DE_s.exe: a 9-site #UD anti-tamper ring logged 273,475 full exceptions in 16 s (the repeat filter knew one site): each site a few times, then counted
+run "wave_1047_aoe3de_bcast_seh: TITANIA_DEBUG #UD ring log throttle (9 sites x 200 hits: at most 8 dispatch lines per site, then counts)" "WAVE_1047 UD LOG OK" sh -c "env WAYLAND_DISPLAY=titania-none-$$ TITANIA_DEBUG=1 ../titania wave_1047_aoe3de_bcast_seh.exe ud 2>&1 | tr -d '\r' > wave1047ud.out; ok=1
+  grep -q 'WAVE_1047 UD OK' wave1047ud.out || ok=0
+  n=\$(grep -c 'dispatching exception 0xc000001d' wave1047ud.out); [ \$n -ge 9 ] && [ \$n -le 72 ] || ok=0
+  grep -q 'exception 0xc000001d at .* repeated 128 times (identical lines suppressed)' wave1047ud.out || ok=0
+  [ \$ok = 1 ] && echo 'WAVE_1047 UD LOG OK' || { echo 'dispatch lines:' \$n; tail -40 wave1047ud.out; }; rm -f wave1047ud.out"
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

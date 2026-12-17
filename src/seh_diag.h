@@ -295,33 +295,53 @@ static inline void tt_seh_log_delphi(const EXCEPTION_RECORD *rec)
         tt_log("  Delphi exception: %s\n", msg);
 }
 
-/* A crash handler that retries the faulting code raises the same exception forever (191 MB of log): per thread, an
- * exception identical to the one before (code and address) is logged TT_EXC_SHOWN times, then only as a count at
- * powers of two and once more when a different one comes. The dispatch and unwind walk lines of a suppressed repeat
- * go too (tt_exc_suppressed; bug: 85 MB of "p1"/"p2" lines). */
-enum { TT_EXC_SHOWN = 8 };
-struct tt_exc_last_t { DWORD code; void *addr; uint64_t repeats; };
-inline thread_local tt_exc_last_t tt_exc_last;   /* (zero-initialised: no TLS init guard, signal-handler safe) */
+/* A crash handler that retries the faulting code raises the same exception forever (191 MB of log), an anti-tamper
+ * ring cycles through several #UD sites (aoe3de_s.exe: 9 sites, 95 MB in 16 s): per thread, the last TT_EXC_SLOTS
+ * exceptions (code and address) are counted; each is logged TT_EXC_SHOWN times, then only as a count at powers of two,
+ * and in all once it goes quiet for a second or leaves the table (the least recently seen goes). The dispatch and
+ * unwind walk lines of a suppressed repeat go too (tt_exc_suppressed; bug: 85 MB of "p1"/"p2" lines). */
+enum { TT_EXC_SHOWN = 8, TT_EXC_SLOTS = 16 };
+static constexpr uint64_t TT_EXC_QUIET_NS = 1000000000;
+struct tt_exc_seen_t { DWORD code; void *addr; uint64_t repeats, last_ns; };   /* last_ns 0: free */
+inline thread_local tt_exc_seen_t tt_exc_seen[TT_EXC_SLOTS];   /* (zero-initialised: no TLS init guard, signal-handler safe) */
+inline uint64_t tt_exc_now_ns()
+{
+    timespec t; clock_gettime(CLOCK_MONOTONIC_COARSE, &t);
+    return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec + 1;
+}
+inline tt_exc_seen_t *tt_exc_find(const EXCEPTION_RECORD *rec)
+{
+    for (tt_exc_seen_t &e : tt_exc_seen)
+        if (e.last_ns && e.code == rec->ExceptionCode && e.addr == rec->ExceptionAddress) return &e;
+    return nullptr;
+}
 inline bool tt_exc_log_this(const EXCEPTION_RECORD *rec)
 {
-    tt_exc_last_t &l = tt_exc_last;
-    if (rec->ExceptionCode == l.code && rec->ExceptionAddress == l.addr) {
-        uint64_t n = ++l.repeats;
+    uint64_t now = tt_exc_now_ns();
+    tt_exc_seen_t *e = tt_exc_find(rec);
+    if (e && now - e->last_ns < TT_EXC_QUIET_NS) {
+        e->last_ns = now;
+        uint64_t n = ++e->repeats;
         if (n < TT_EXC_SHOWN) return true;
         if (!(n & (n - 1)))
-            tt_log("exception %#x at %p repeated %llu times (identical lines suppressed)\n", l.code, l.addr, (unsigned long long)n);
+            tt_log("exception %#x at %p repeated %llu times (identical lines suppressed)\n", e->code, e->addr, (unsigned long long)n);
         return false;
     }
-    if (l.repeats >= TT_EXC_SHOWN)
-        tt_log("exception %#x at %p repeated %llu times in all\n", l.code, l.addr, (unsigned long long)l.repeats);
-    l.code = rec->ExceptionCode; l.addr = rec->ExceptionAddress; l.repeats = 0;
+    if (!e) {   /* a free slot, else the least recently seen */
+        e = &tt_exc_seen[0];
+        for (tt_exc_seen_t &c : tt_exc_seen) if (c.last_ns < e->last_ns) e = &c;
+    }
+    if (e->repeats >= TT_EXC_SHOWN)
+        tt_log("exception %#x at %p repeated %llu times in all\n", e->code, e->addr, (unsigned long long)e->repeats);
+    *e = { rec->ExceptionCode, rec->ExceptionAddress, 0, now };
     return true;
 }
 /* ahead = 1: asked before tt_exc_log_this counts this exception (a fault handler's own lines) */
 inline bool tt_exc_suppressed(const EXCEPTION_RECORD *rec, unsigned ahead = 0)
 {
-    const tt_exc_last_t &l = tt_exc_last;
-    return rec && l.repeats + ahead >= TT_EXC_SHOWN && rec->ExceptionCode == l.code && rec->ExceptionAddress == l.addr;
+    const tt_exc_seen_t *e = rec ? tt_exc_find(rec) : nullptr;
+    if (!e || e->repeats + ahead < TT_EXC_SHOWN) return false;
+    return !ahead || tt_exc_now_ns() - e->last_ns < TT_EXC_QUIET_NS;   /* after a quiet second it is shown again */
 }
 
 /* TITANIA_DEBUG=2: the bytes an illegal- or privileged-instruction fault stopped at, to tell a deliberate trap (ud2,
