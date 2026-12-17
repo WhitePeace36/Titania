@@ -3316,12 +3316,12 @@ static TT_TRACE_NI WINAPI HANDLE tt_OpenWaitableTimerA(DWORD access, BOOL inheri
     TRACE_OBJA("OpenWaitableTimerA", name, access, h, false);
     return h;
 }
-/* CREATE_WAITABLE_TIMER_MANUAL_RESET 1, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 2 (every timer
- * here is high resolution) */
+/* CREATE_WAITABLE_TIMER_MANUAL_RESET 1, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 2 (Win10/11 creates an IRTimer) */
 static TT_TRACE_NI WINAPI HANDLE tt_CreateWaitableTimerExW(void *sa, LPCWSTR name, DWORD flags, DWORD access)
 {
     HANDLE h = NULL;
     if (flags & ~3u) tt_set_last_error(ERROR_INVALID_PARAMETER);
+    else if (flags & 2u) h = tt_timer2_create(sa, (flags & 1u) != 0, name, access);
     else h = create_timer_w(sa, flags & 1, name, access);
     TRACE_OBJ("CreateWaitableTimerExW", name, access, h, true);
     return h;
@@ -3336,7 +3336,7 @@ static TT_TRACE_NI WINAPI HANDLE tt_CreateWaitableTimerExA(void *sa, LPCSTR name
 {
     if (flags & ~3u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     WCHAR *w = name ? tt_acp2w(name, -1) : NULL;
-    HANDLE h = create_timer_w(sa, flags & 1, w, access);
+    HANDLE h = (flags & 2u) ? tt_timer2_create(sa, (flags & 1u) != 0, w, access) : create_timer_w(sa, flags & 1, w, access);
     free(w);
     TRACE_OBJA("CreateWaitableTimerExA", name, access, h, true);
     return h;
@@ -3346,7 +3346,7 @@ static TT_TRACE_NI WINAPI HANDLE tt_CreateWaitableTimerExA(void *sa, LPCSTR name
 static WINAPI BOOL tt_SetWaitableTimer(HANDLE h, const LONGLONG *due, LONG period, void *cb, void *arg, BOOL resume)
 {
     tt::Ref o = tt::handle(h, TT_OBJ_TIMER);
-    if (!o || o->u.timer.is_ir_timer) { tt_set_last_nt_error((NTSTATUS)0xC0000008); return FALSE; }
+    if (!o) { tt_set_last_nt_error((NTSTATUS)0xC0000008); return FALSE; }
     if (!handle_has_right(h, 0x2u /* TIMER_MODIFY_STATE */)) { tt_set_last_nt_error((NTSTATUS)0xC0000022); return FALSE; }
     if (!due || period < 0) { tt_set_last_nt_error((NTSTATUS)0xC000000D); return FALSE; }
     /* saturating (bug, audit2 9.10: `now + (-*due) * 100` negated INT64_MIN and wrapped for due times past ~29 years
@@ -3401,7 +3401,7 @@ static WINAPI BOOL tt_SetWaitableTimerEx(HANDLE h, const LONGLONG *due, LONG per
 static WINAPI BOOL tt_CancelWaitableTimer(HANDLE h)
 {
     tt::Ref o = tt::handle(h, TT_OBJ_TIMER);
-    if (!o || o->u.timer.is_ir_timer) { tt_set_last_nt_error((NTSTATUS)0xC0000008); return FALSE; }
+    if (!o) { tt_set_last_nt_error((NTSTATUS)0xC0000008); return FALSE; }
     if (!handle_has_right(h, 0x2u /* TIMER_MODIFY_STATE */)) { tt_set_last_nt_error((NTSTATUS)0xC0000022); return FALSE; }
     tt_obj_lock(o.get()); tt_shobj_lock(o.get());
     tt_timer_state *s = tt_tms(o.get());
@@ -5043,7 +5043,7 @@ static WINAPI BOOL tt_FlsFree(DWORD i)
 static WINAPI TT_NOSP void *tt_FlsGetValue(DWORD i)
 {
     TEB_FLS_DATA_ *d = fls_cur_get();
-    if (__builtin_expect(!i || i > __atomic_load_n(&g_fls_data.fls_high_index, __ATOMIC_ACQUIRE) || !d, 0)) {
+    if (__builtin_expect(!i || i >= FLS_MAX || !d, 0)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return NULL;
     }
@@ -5057,7 +5057,7 @@ static WINAPI TT_NOSP void *tt_FlsGetValue(DWORD i)
 static WINAPI TT_NOSP void *tt_FlsGetValue2(DWORD i)
 {
     TEB_FLS_DATA_ *d = fls_cur_get();
-    if (__builtin_expect(!i || i > __atomic_load_n(&g_fls_data.fls_high_index, __ATOMIC_ACQUIRE) || !d, 0)) return NULL;
+    if (__builtin_expect(!i || i >= FLS_MAX || !d, 0)) return NULL;
     unsigned in_c = 0;
     unsigned c = fls_chunk_of(i, &in_c);
     void **dc = d->fls_data_chunks[c];
@@ -5065,7 +5065,7 @@ static WINAPI TT_NOSP void *tt_FlsGetValue2(DWORD i)
 }
 static WINAPI TT_NOSP BOOL tt_FlsSetValue(DWORD i, void *v)
 {
-    if (__builtin_expect(!i || i > __atomic_load_n(&g_fls_data.fls_high_index, __ATOMIC_ACQUIRE), 0)) {
+    if (__builtin_expect(!i || i >= FLS_MAX, 0)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }

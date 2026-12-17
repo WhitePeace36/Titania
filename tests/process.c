@@ -2407,7 +2407,7 @@ static void test_jobs(void)
     CHECK(SetInformationJobObject(j1, JobObjectBasicUIRestrictions, &ui, sizeof ui));
     ui.UIRestrictionsClass = 0;
     CHECK(QueryInformationJobObject(j1, JobObjectBasicUIRestrictions, &ui, sizeof ui, &rl) && ui.UIRestrictionsClass == (JOB_OBJECT_UILIMIT_HANDLES | JOB_OBJECT_UILIMIT_DESKTOP));
-    ui.UIRestrictionsClass = 0x200;   /* 0x100 (UILIMIT_IME) is valid on Win11 */
+    ui.UIRestrictionsClass = 0x400;   /* 0x3FF is JOB_OBJECT_UILIMIT_ALL on Win11 26100 */
     SetLastError(0xdeadbeef); CHECK(!SetInformationJobObject(j1, JobObjectBasicUIRestrictions, &ui, sizeof ui) && GetLastError() == ERROR_INVALID_PARAMETER);
     SetLastError(0xdeadbeef); CHECK(!SetInformationJobObject(j1, (JOBOBJECTINFOCLASS)0, &ui, sizeof ui) && GetLastError() == ERROR_INVALID_PARAMETER);
 

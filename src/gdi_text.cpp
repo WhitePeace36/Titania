@@ -1552,7 +1552,7 @@ static WINAPI DWORD tt_GetGlyphOutlineW(HDC h, UINT ch, UINT fmt, GLYPHMETRICS_ 
     ch &= 0xFFFFu;
     FT_UInt gi; gdi_face_impl *fi;
     if (fmt & 0x80 /* GGO_GLYPH_INDEX */) { gi = ch; fi = &f->main; } else fi = char_face(f, ch, &gi);
-    UINT kind = fmt & 0x7;
+    UINT kind = fmt & ~0x180u;   /* only GGO_GLYPH_INDEX (0x80) and GGO_UNHINTED (0x100) are valid flags */
     if (kind > 6) return 0xFFFFFFFF;
     /* MAT2 (16.16, y up) transforms the glyph, its box and its advance (Skia passes size and rotation in it) */
     auto fx = [](const FIXED_ &v) { int32_t r; memcpy(&r, &v, 4); return (FT_Fixed)r; };

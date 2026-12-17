@@ -448,26 +448,27 @@ void gdi_dp_to_lp(const gdi_dc *dc, double x, double y, double *ox, double *oy)
     }
     *ox = x; *oy = y;
 }
-/* Observed Win11 DPtoLP/GetClipBox under a world transform: the device-to-world matrix keeps float
- * coefficients and a translation rounded to whole logical units; without one the inverse is exact. A half
- * rounds up on an axis whose device-to-logical scale is positive and down where it is negative (DPtoLP of
- * 5.5 under a -0.5 scale gives 5); a turned matrix rounds half up. */
+/* Observed Win11 DPtoLP/GetClipBox: the device-to-logical matrix keeps float coefficients and a
+ * translation rounded to whole logical units. A half rounds up on an axis whose device-to-logical
+ * scale is positive and down where it is negative (DPtoLP of 5.5 under a -0.5 scale gives 5); a
+ * turned matrix rounds half up. */
 POINT gdi_dp_to_lp_api(const gdi_dc *dc, double x, double y)
 {
     const gdi_xform &w = dc->s.world;
     double sx, sy, tx, ty; mapping(dc, &sx, &sy, &tx, &ty);
     double a = w.m11 * sx, b = w.m12 * sy, c = w.m21 * sx, d = w.m22 * sy, e = w.dx * sx + tx, f = w.dy * sy + ty;
     double det = a * d - b * c;
-    bool identity = w.m11 == 1 && w.m12 == 0 && w.m21 == 0 && w.m22 == 1 && w.dx == 0 && w.dy == 0;
+    bool axis = !b && !c;
     double ox, oy;
-    if (identity || det == 0) gdi_dp_to_lp(dc, x, y, &ox, &oy);
+    if (det == 0) gdi_dp_to_lp(dc, x, y, &ox, &oy);
     else {
         double ia = d / det, ib = -b / det, ic = -c / det, id = a / det;
-        double itx = floor(-(e * ia + f * ic) + 0.5), ity = floor(-(e * ib + f * id) + 0.5);
+        double tx0 = -(e * ia + f * ic), ty0 = -(e * ib + f * id);
+        double itx = (axis && a < 0) ? ceil(tx0 - 0.5) : floor(tx0 + 0.5);
+        double ity = (axis && d < 0) ? ceil(ty0 - 0.5) : floor(ty0 + 0.5);
         ox = x * (float)ia + y * (float)ic + itx;
         oy = x * (float)ib + y * (float)id + ity;
     }
-    bool axis = !b && !c;
     return { (LONG)(long long)(axis && a < 0 ? ceil(ox - 0.5) : floor(ox + 0.5)), (LONG)(long long)(axis && d < 0 ? ceil(oy - 0.5) : floor(oy + 0.5)) };
 }
 bool gdi_axis_aligned(const gdi_dc *dc) { return dc->s.world.m12 == 0 && dc->s.world.m21 == 0; }
@@ -508,8 +509,9 @@ static void fix_isotropic(gdi_dc *dc)
     gdi_dcstate &s = dc->s;
     if (s.mapmode != 7 || !s.wnd_ext.cx || !s.wnd_ext.cy) return;
     double xr = (double)s.vp_ext.cx / s.wnd_ext.cx, yr = (double)s.vp_ext.cy / s.wnd_ext.cy;
-    if (fabs(xr) < fabs(yr)) s.vp_ext.cy = (LONG)rnd(s.wnd_ext.cy * fabs(xr) * (yr < 0 ? -1 : 1));
-    else s.vp_ext.cx = (LONG)rnd(s.wnd_ext.cx * fabs(yr) * (xr < 0 ? -1 : 1));
+    auto mround = [](double v, double sign) { return (LONG)(floor(fabs(v) + 0.5) * (sign < 0 ? -1.0 : 1.0)); };
+    if (fabs(xr) < fabs(yr)) s.vp_ext.cy = mround(s.wnd_ext.cy * fabs(xr), yr);
+    else s.vp_ext.cx = mround(s.wnd_ext.cx * fabs(yr), xr);
 }
 static WINAPI int tt_GetMapMode(HDC h) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; } return dc->s.mapmode; }
 static WINAPI int tt_SetMapMode(HDC h, int m)
@@ -522,16 +524,19 @@ static WINAPI int tt_SetMapMode(HDC h, int m)
     gdi_dcstate &s = dc->s;
     int hs = caps(dc, 4), vs = caps(dc, 6), hr = caps(dc, 8), vr = caps(dc, 10);
     DWORD vhr = 0, vvr = 0, vhs = 0, vvs = 0;
-    if (tt_gdi_get_virtual_resolution(h, &vhr, &vvr, &vhs, &vvs)) {
+    bool has_vres = tt_gdi_get_virtual_resolution(h, &vhr, &vvr, &vhs, &vvs);
+    if (has_vres) {
         hr = (int)vhr; vr = (int)vvr; hs = (int)vhs; vs = (int)vvs;
     }
+    int dx = caps(dc, 88), dy = caps(dc, 90);
+    auto mdiv = [](int a, int b, int c) -> LONG { return c ? (LONG)(((long long)a * b + c / 2) / c) : 0; };
     switch (m) {
     case 1: s.wnd_ext = { 1, 1 }; s.vp_ext = { 1, 1 }; break;
-    case 2: s.wnd_ext = { hs * 10, vs * 10 }; s.vp_ext = { hr, -vr }; break;
-    case 3: s.wnd_ext = { hs * 100, vs * 100 }; s.vp_ext = { hr, -vr }; break;
-    case 4: s.wnd_ext = { (LONG)rnd(hs * 1000 / 254.0), (LONG)rnd(vs * 1000 / 254.0) }; s.vp_ext = { hr, -vr }; break;
-    case 5: s.wnd_ext = { (LONG)rnd(hs * 10000 / 254.0), (LONG)rnd(vs * 10000 / 254.0) }; s.vp_ext = { hr, -vr }; break;
-    case 6: s.wnd_ext = { (LONG)rnd(hs * 14400 / 254.0), (LONG)rnd(vs * 14400 / 254.0) }; s.vp_ext = { hr, -vr }; break;
+    case 2: s.wnd_ext = has_vres ? SIZE{ hs * 10, vs * 10 } : SIZE{ mdiv(hr, 254, dx), mdiv(vr, 254, dy) }; s.vp_ext = { hr, -vr }; break;
+    case 3: s.wnd_ext = has_vres ? SIZE{ hs * 100, vs * 100 } : SIZE{ mdiv(hr, 2540, dx), mdiv(vr, 2540, dy) }; s.vp_ext = { hr, -vr }; break;
+    case 4: s.wnd_ext = has_vres ? SIZE{ (LONG)rnd(hs * 1000 / 254.0), (LONG)rnd(vs * 1000 / 254.0) } : SIZE{ mdiv(hr, 100, dx), mdiv(vr, 100, dy) }; s.vp_ext = { hr, -vr }; break;
+    case 5: s.wnd_ext = has_vres ? SIZE{ (LONG)rnd(hs * 10000 / 254.0), (LONG)rnd(vs * 10000 / 254.0) } : SIZE{ mdiv(hr, 1000, dx), mdiv(vr, 1000, dy) }; s.vp_ext = { hr, -vr }; break;
+    case 6: s.wnd_ext = has_vres ? SIZE{ (LONG)rnd(hs * 14400 / 254.0), (LONG)rnd(vs * 14400 / 254.0) } : SIZE{ mdiv(hr, 1440, dx), mdiv(vr, 1440, dy) }; s.vp_ext = { hr, -vr }; break;
     }
     s.mapmode = (s.layout & 1 /* LAYOUT_RTL */) ? 8 /* MM_ANISOTROPIC */ : m;
     return o;
@@ -724,7 +729,7 @@ static int caps(gdi_dc *dc, int idx)
     switch (idx) {
     case 0: return 0x4000;                                 /* DRIVERVERSION */
     case 2: return 1;                                      /* TECHNOLOGY: DT_RASDISPLAY */
-    case 4: return 527; case 6: return 296;                /* HORZSIZE/VERTSIZE (mm) */
+    case 4: return (int)((w * 254LL + 480) / 960); case 6: return (int)((h * 254LL + 480) / 960);   /* HORZSIZE/VERTSIZE (mm at 96 DPI) */
     case 8: return w; case 10: return h;                   /* HORZRES/VERTRES */
     case 12: return bpp;                                   /* BITSPIXEL */
     case 14: return 1;                                     /* PLANES */

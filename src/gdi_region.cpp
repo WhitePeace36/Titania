@@ -162,13 +162,13 @@ static WINAPI HGDIOBJ tt_CreateRoundRectRgn(int l, int t, int r, int b, int ew, 
 }
 static WINAPI HGDIOBJ tt_CreatePolyPolygonRgn(const POINT *pts, const INT *counts, int n, int mode)
 {
-    if (!pts || !counts || n <= 0 || (mode != 1 && mode != 2)) return nullptr;
+    if (!pts || !counts || n <= 0 || (mode != 1 && mode != 2)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     if (n > (1 << 26)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     if (!tt_mem_readable(counts, (size_t)n * sizeof(INT))) return nullptr;
     std::vector<int> cnt(counts, counts + n);   /* read once: a racing program thread must not grow them after the check */
     long long total = 0;
     for (int c : cnt) { if (c < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; } total += c; }
-    if (total < 2) return nullptr;
+    if (total < 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     if (total > (1 << 26)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     if (total > 0 && !tt_mem_readable(pts, (size_t)total * sizeof(POINT))) return nullptr;
     std::vector<double> x((size_t)total), y((size_t)total);
@@ -224,9 +224,9 @@ static WINAPI int tt_OffsetRgn(HGDIOBJ h, int x, int y)
 {
     gdi_guard g; gdi_region *r = get_region(h);
     if (!r) return 0;
-    /* Win11: a move that would wrap a coordinate fails (ERROR) and leaves the region as it was */
+    /* Win11: GDI regions live in 28-bit signed coordinate space [-2^27, 2^27-1]; an overflow fails (ERROR) unchanged */
     const pixman_box32_t *e = pixman_region32_extents(&r->r);
-    auto fits = [](int64_t v) { return v >= INT32_MIN && v <= INT32_MAX; };
+    auto fits = [](int64_t v) { return v >= -(1LL << 27) && v <= (1LL << 27) - 1; };
     if (pixman_region32_not_empty(&r->r) && !(fits((int64_t)e->x1 + x) && fits((int64_t)e->x2 + x) && fits((int64_t)e->y1 + y) && fits((int64_t)e->y2 + y)))
         return 0;
     pixman_region32_translate(&r->r, x, y);
@@ -268,7 +268,7 @@ static WINAPI DWORD tt_GetRegionData(HGDIOBJ h, DWORD size, void *out)
     int n; pixman_box32_t *b = pixman_region32_rectangles(&r->r, &n);
     DWORD need = (DWORD)(sizeof(RGNDATAHEADER_) + n * sizeof(RECT));
     if (!out) return need;
-    if (size < need) return 0;
+    if (size < need) { if (TT_64) tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }   /* (WOW64 leaves LastError alone) */
     RGNDATAHEADER_ *hd = (RGNDATAHEADER_ *)out;
     hd->dwSize = sizeof *hd; hd->iType = 1; hd->nCount = (DWORD)n; hd->nRgnSize = (DWORD)(n * sizeof(RECT));
     pixman_box32_t *e = pixman_region32_extents(&r->r);
@@ -311,7 +311,7 @@ static WINAPI HGDIOBJ tt_ExtCreateRegion(const XFORM_ *x, DWORD size, const void
             rows += (long long)(std::max(std::max(ty[0], ty[1]), std::max(ty[2], ty[3])) - std::min(std::min(ty[0], ty[1]), std::min(ty[2], ty[3])));
             if (rows > (1 << 22)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
             int four = 4;
-            gdi_rasterize(tx, ty, &four, 1, true, push_span, &boxes);
+            gdi_rasterize(tx, ty, &four, 1, true, push_span, &boxes, -1e300, 1e300, true);
         }
     } else {
         boxes.reserve(n);

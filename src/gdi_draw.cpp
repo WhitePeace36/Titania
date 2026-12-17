@@ -530,9 +530,8 @@ static WINAPI BOOL tt_MoveToEx(HDC h, int x, int y, POINT *old)
     if (old) { old->x = rnd(dc->s.cur_x); old->y = rnd(dc->s.cur_y); }
     dc->s.cur_x = x; dc->s.cur_y = y;
     if (recording(dc)) {
-        double dx, dy; dev(dc, x, y, &dx, &dy);
-        path_push(dc->path, dx, dy, 6);
-        dc->path.new_fig = false; dc->path.use_fig_start = false;
+        /* Win11: MoveToEx starts a figure lazily when the next line/curve segment is recorded (path_ensure_fig) */
+        dc->path.new_fig = true; dc->path.use_fig_start = false;
     }
     return TRUE;
 }
@@ -674,9 +673,11 @@ static WINAPI BOOL tt_PolyBezierTo(HDC h, const POINT *pts, DWORD n)
     if (n && !tt_mem_readable(pts, (size_t)n * sizeof(POINT))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (dc->mf) { tt_mf_poly(dc, MF_POLYBEZIERTO, pts, (int)n); if (n) { dc->s.cur_x = pts[n - 1].x; dc->s.cur_y = pts[n - 1].y; } return TRUE; }
     if (recording(dc)) {
-        path_ensure_fig(dc);
-        gdi_path &p = dc->path;
-        for (DWORD i = 0; i < n; i++) { double x, y; dev(dc, pts[i].x, pts[i].y, &x, &y); path_push(p, x, y, 4); }
+        if (n) {
+            path_ensure_fig(dc);
+            gdi_path &p = dc->path;
+            for (DWORD i = 0; i < n; i++) { double x, y; dev(dc, pts[i].x, pts[i].y, &x, &y); path_push(p, x, y, 4); }
+        }
     } else {
         figure f; double x, y; dev(dc, dc->s.cur_x, dc->s.cur_y, &x, &y); f.x.push_back(x); f.y.push_back(y);
         for (DWORD i = 0; i + 2 < n; i += 3) {
@@ -1046,7 +1047,7 @@ static WINAPI BOOL tt_CloseFigure(HDC h)
     if (dc->type == G_METADC) return FALSE;
     if (dc->mf && dc->kind == 4) tt_mf_path(dc, 61 /* EMR_CLOSEFIGURE */);
     if (!dc->path.open) { path_state_err(); return FALSE; }
-    if (!dc->path.type.empty()) { dc->path.type.back() |= 1; path_mark_closed(dc); }
+    if (!dc->path.type.empty() && !dc->path.new_fig) { dc->path.type.back() |= 1; path_mark_closed(dc); }
     return TRUE;
 }
 static bool take_path(gdi_dc *dc, figures *out)
@@ -1134,7 +1135,7 @@ static bool path_region(gdi_dc *dc, const figures &figs, pixman_region32_t *r)
     std::vector<double> X, Y; std::vector<int> counts;
     for (const figure &f : figs) { if (f.x.size() < 3) continue; X.insert(X.end(), f.x.begin(), f.x.end()); Y.insert(Y.end(), f.y.begin(), f.y.end()); counts.push_back((int)f.x.size()); }
     if (!gdi_region_rows_ok(Y.data(), Y.size())) return false;
-    gdi_rasterize(X.data(), Y.data(), counts.data(), (int)counts.size(), dc->s.polyfill == 2, region_span, &spans);
+    gdi_rasterize(X.data(), Y.data(), counts.data(), (int)counts.size(), dc->s.polyfill == 2, region_span, &spans, -1e300, 1e300, true);
     gdi_region_from_spans(r, spans);
     return true;
 }

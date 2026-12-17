@@ -3310,3 +3310,13 @@ src/comdlg.cpp            ^(filedlg|shellns_590|wave_1115_sweep89_sh_pidl)\b
 src/misc.cpp              ^(shelldefaults|wave_1115_sweep89_sh_pidl)\b
 src/shell32_pidl.cpp      ^(shellns_590|p3_shell32_444|filedlg|wave_1115_sweep89_sh_pidl)\b
 src/shell32_folder.cpp    ^(shellns_590|p3_shell32_444|filedlg|wave_1115_sweep89_sh_pidl)\b
+# wave_1113: Win11 26100 sweep90 parity across k32_fiber_tls, nt_job_io, and gdi_font_rgn
+tests/wave_1113_sweep90_gdi_job_fiber.c ^wave_1113_sweep90_gdi_job_fiber\b
+src/sync.cpp              ^(sync|fiber|ntdll_wcp_timer2_513|wave_1113_sweep90_gdi_job_fiber)\b
+src/iocp.cpp              ^(iocp|wave_1098_sweep88_console_ole_iocp|wave_1113_sweep90_gdi_job_fiber)\b
+src/file.cpp              ^(files|iocp|wave_1098_sweep88_console_ole_iocp|wave_1113_sweep90_gdi_job_fiber)\b
+src/spawn.cpp             ^(process|wave_1051_sweep83_84_job_sd|wave_1113_sweep90_gdi_job_fiber)\b
+src/gdi_region.cpp        ^(gdi|wave_946|wave_1020_sweep73_74|wave_1113_sweep90_gdi_job_fiber)\b
+src/gdi_draw.cpp          ^(gdi|wave_1041_sweep75_80_tail|wave_1113_sweep90_gdi_job_fiber)\b
+src/gdi_dc.cpp            ^(gdi|wave_1020_sweep73_74|wave_1113_sweep90_gdi_job_fiber)\b
+src/gdi_text.cpp          ^(gdi|gdifont|gdi_font_emf_558|wave_1113_sweep90_gdi_job_fiber)\b

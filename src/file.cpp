@@ -340,8 +340,11 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         int fd = open("/dev/null", O_RDWR | O_CLOEXEC);
         if (fd < 0) { set_file_win_err(tt_errno_to_win(errno)); return INVALID_HANDLE_VALUE; }
         tt_object *o = file_obj(fd, NULL);
-        HANDLE h = o ? tt_handle_alloc(o) : NULL;
-        if (!h) { if (o) tt_object_release(o); set_file_err(ERROR_NOT_ENOUGH_MEMORY, (NTSTATUS)0xC0000017); return INVALID_HANDLE_VALUE; }
+        if (!o) { set_file_err(ERROR_NOT_ENOUGH_MEMORY, (NTSTATUS)0xC0000017); return INVALID_HANDLE_VALUE; }
+        o->u.file.access = tt_file_access(acc);
+        o->u.file.overlapped = (flags & 0x40000000 /* FILE_FLAG_OVERLAPPED */) != 0;
+        HANDLE h = tt_handle_alloc(o);
+        if (!h) { tt_object_release(o); set_file_err(ERROR_NOT_ENOUGH_MEMORY, (NTSTATUS)0xC0000017); return INVALID_HANDLE_VALUE; }
         return h;
     }
     if ((!strncmp(wpath, "\\\\.\\", 4) || !strncmp(wpath, "\\\\?\\", 4)) &&
@@ -368,6 +371,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         tt_object *o = file_obj(-1, NULL);
         if (!o) { set_file_err(ERROR_NOT_ENOUGH_MEMORY, (NTSTATUS)0xC0000017); return INVALID_HANDLE_VALUE; }
         o->u.file.access = tt_file_access(acc);
+        o->u.file.overlapped = (flags & 0x40000000 /* FILE_FLAG_OVERLAPPED */) != 0;
         o->u.file.nsi = is_nsi;
         o->u.file.ksecdd = !is_nsi;
         HANDLE h = tt_handle_alloc(o);

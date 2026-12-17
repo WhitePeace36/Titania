@@ -622,6 +622,7 @@ static WINAPI TT_NOSP BOOL tt_GetQueuedCompletionStatus(HANDLE h, DWORD *bytes, 
     DWORD rights = 0;
     tt_object *o = tt_handle_get_ms(h, TT_OBJ_IOCP, &rights);
     if (__builtin_expect(!o || !bytes || !key || !ov, 0)) {
+        if (ov) *ov = NULL;   /* Win11 zeroes *lpOverlapped on invalid handle too */
         tt_set_last_error(o ? ERROR_INVALID_PARAMETER : ERROR_INVALID_HANDLE);
         iocp_oref_drop(o);
         return FALSE;
@@ -653,6 +654,7 @@ static WINAPI TT_NOSP BOOL tt_GetQueuedCompletionStatusEx(HANDLE h, OVERLAPPED_E
     DWORD rights = 0;
     tt_object *o = tt_handle_get_ms(h, TT_OBJ_IOCP, &rights);
     if (__builtin_expect(!o || !e || !count || !removed, 0)) {
+        if (removed) *removed = 0;
         tt_set_last_error(o ? ERROR_INVALID_PARAMETER : ERROR_INVALID_HANDLE);
         iocp_oref_drop(o);
         return FALSE;
