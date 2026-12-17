@@ -12,6 +12,7 @@
 #include <libxml/tree.h>
 #include <new>
 #include <string>
+#include <unordered_map>
 
 namespace d2d {
 
@@ -857,6 +858,24 @@ struct Elem final : tt::Com<Elem, ID2D1SvgElement> {
         life_unref(l);
     }
     static void drop(Attr &a) { if (a.obj) { a.obj->elem = nullptr; a.obj->self->Release(); a.obj = nullptr; } }
+    /* the last reference goes under the lock and clears the weak pointers to this element there, like Doc::Release:
+       a parent is not referenced by its children, so GetParent / GetElement must never AddRef one that is dying */
+    LONG refs = 1;
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r;
+        {
+            FLock l(life->f);
+            r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
+            if (!r) {
+                for (Elem *k : kids) k->parent = nullptr;
+                for (Attr &a : attrs) if (a.obj) a.obj->elem = nullptr;
+            }
+        }
+        if (!r) delete this;
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         const GUID *p = tt_refiid_ptr(iid);
@@ -1428,7 +1447,19 @@ struct Draw {
     D2D1_SIZE_F vp;                     /* the nearest viewport, for percentages */
     std::vector<const Elem *> uses;     /* the <use> targets being drawn: no cycles */
     size_t depth = 0;                   /* nesting, <use> included: bounds the stack */
+    size_t budget = MAX_NODES * 4;      /* element visits left: <use> fan-out (10 uses of 10 uses of ...) is exponential */
+    std::unordered_map<std::string_view, const Elem *> ids;   /* the first element of each id in document order */
 };
+static void index_ids(Draw &d, const Elem *e)
+{
+    if (const Attr *a = e->get("id")) d.ids.emplace(a->val, e);   /* emplace keeps the first */
+    for (const Elem *k : e->kids) index_ids(d, k);
+}
+static const Elem *by_id(const Draw &d, std::string_view id)
+{
+    auto it = d.ids.find(id);
+    return it == d.ids.end() ? nullptr : it->second;
+}
 static float pct_base(const Draw &d, const char *n)
 {
     if (*n == 'x' || !strcmp(n, "width") || !strcmp(n, "rx") || !strcmp(n, "cx") || !strcmp(n, "fx")) return d.vp.width;
@@ -1479,7 +1510,7 @@ static const Elem *by_href(const Draw &d, const Elem *e)
     const Attr *a = e->get("href");
     if (!a) a = e->get("xlink:href");
     if (!a || a->val.size() < 2 || a->val[0] != '#') return nullptr;
-    return Doc::find_id(d.doc->root, a->val.substr(1));
+    return by_id(d, std::string_view(a->val).substr(1));
 }
 /* a gradient paint server; NULL: none to draw with */
 static ID2D1Brush *gradient(Draw &d, const Elem *g, float op, ID2D1Geometry *geom)
@@ -1487,6 +1518,8 @@ static ID2D1Brush *gradient(Draw &d, const Elem *g, float op, ID2D1Geometry *geo
     std::vector<D2D1_GRADIENT_STOP> stops;
     float last = 0;
     for (const Elem *k : g->kids) {
+        if (!d.budget) return nullptr;   /* every shape filled with it walks the kids again */
+        d.budget--;
         if (k->tag != "stop") continue;
         D2D1_GRADIENT_STOP s = { fmaxf(last, fminf(fmaxf(num(d, k, "offset", 0, 1), 0), 1)), { 0, 0, 0, 1 } };
         Pod p;
@@ -1530,7 +1563,7 @@ static ID2D1Brush *brush(Draw &d, const PaintVal &pv, const Style &s, float op, 
 {
     UINT32 t = pv.type;
     if (t >= PAINT_URI) {
-        const Elem *g = Doc::find_id(d.doc->root, pv.id);
+        const Elem *g = by_id(d, pv.id);
         if (g && (g->tag == "linearGradient" || g->tag == "radialGradient")) return gradient(d, g, op, geom);
         t = t == PAINT_URI ? PAINT_NONE : t - PAINT_URI_NONE;   /* the fallback */
     }
@@ -1637,6 +1670,8 @@ static void draw_kids(Draw &d, const Elem *e, const Style &s, const Mat &xf)
 }
 static void draw_elem(Draw &d, const Elem *e, Style s, Mat xf, bool referenced)
 {
+    if (!d.budget) { TT_FIXME("d2d1: SVG document needs too many element draws, the rest is not drawn\n"); return; }
+    d.budget--;   /* counted first: skipped kids (<title>, <stop>, ...) cost a visit too */
     const std::string &t = e->tag;
     UINT32 v;
     if ((kw(e, "display", K_DISPLAY, v) && v) || t == "defs" || t == "title" || t == "desc" || t == "stop" || t == "clipPath"
@@ -1714,6 +1749,7 @@ HRESULT svg_draw_document(ID2D1DeviceContext *dc, Factory *f, tt::IUnknown *u)
             Mat saved;
             dc->GetTransform(&saved);
             Draw d{ dc, f, doc, solid, doc->vp, {} };
+            index_ids(d, doc->root);
             draw_elem(d, doc->root, Style(), saved, false);
             dc->SetTransform(&saved);
             solid->Release();

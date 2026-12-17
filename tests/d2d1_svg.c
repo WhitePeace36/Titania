@@ -277,6 +277,16 @@ static void test_dom(void)
     ok(!o, "GetDocument after the document is gone: %p", o);
     ok(tag_is(r, L"rect"), "the element still works");
     REL(r);
+
+    /* a parent dies while its child is held: the child's weak parent pointer is cleared, not left dangling */
+    doc = make_doc("<svg xmlns='http://www.w3.org/2000/svg'><g><rect id='k'/></g></svg>", 1, 1, NULL);
+    if (!doc) return;
+    void *k = find(doc, L"k");
+    ok(REL(doc) == 0, "the document and its tree go");
+    o = GARBAGE;
+    ((void_pp_t)SLOT(k, EL_PARENT))(k, &o);
+    ok(!o, "GetParent after the parent is gone: %p", o);
+    REL(k);
 }
 
 /* ---- attributes ---- */
@@ -562,6 +572,25 @@ static void test_draw(void)
         ok_px(4, 4, 0xff00ff00, "a missing paint server falls back");
         DWORD l = pix[24 * W + 2] & 255, rr = pix[24 * W + 29] & 255;
         ok(l < 40 && rr > 215, "gradient: %lu .. %lu", (unsigned long)l, (unsigned long)rr);
+        REL(doc);
+    }
+
+    /* <use> fan-out: 10 uses of 10 uses ... nine levels deep is 10^9 rects from 1 KB; the draw budget ends it
+       (fill none: the test times the visits, not the rasteriser) */
+    char fan[2048], *q = fan;
+    q += sprintf(q, "<svg xmlns='http://www.w3.org/2000/svg'><defs><g id='a0'><rect width='1' height='1' fill='none'/></g>");
+    for (int i = 1; i <= 9; i++) {
+        q += sprintf(q, "<g id='a%d'>", i);
+        for (int j = 0; j < 10; j++) q += sprintf(q, "<use href='#a%d'/>", i - 1);
+        q += sprintf(q, "</g>");
+    }
+    sprintf(q, "</defs><use href='#a9'/></svg>");
+    doc = make_doc(fan, W, W, NULL);
+    if (doc) {
+        ULONGLONG t0 = GetTickCount64();
+        ok(draw(dc, doc) == S_OK, "DrawSvgDocument (<use> fan-out)");
+        ULONGLONG ms = GetTickCount64() - t0;
+        ok(ms < 30000, "<use> fan-out returns promptly: %llu ms", ms);
         REL(doc);
     }
 
