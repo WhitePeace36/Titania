@@ -43,9 +43,11 @@ link %LF% %LNOCRT% /OUT:"%O%\fail_par.dll" /IMPLIB:"%B%\fail_par.lib" "%B%\fail_
 cl %CF% %NOCRT% /Fo"%B%\fwd_dst.obj" "%S%fwd_dst.c" || exit /b 1
 link %LF% %LNOCRT% /OUT:"%O%\fwd_dst.dll" /IMPLIB:"%B%\fwd_dst.lib" "%B%\fwd_dst.obj" /DEF:"%S%fwd_dst.def" "%B%\ldr_log.lib" kernel32.lib || exit /b 1
 cl %CF% %NOCRT% /Fo"%B%\fwd_mid.obj" "%S%fwd_mid.c" || exit /b 1
-link %LF% %LNOCRT% /OUT:"%O%\fwd_mid.dll" /IMPLIB:"%B%\fwd_mid.lib" "%B%\fwd_mid.obj" /DEF:"%S%fwd_mid.def" "%B%\ldr_log.lib" kernel32.lib || exit /b 1
+lib /nologo /def:"%S%fwd_mid.def" /out:"%B%\fwd_mid.lib" /machine:%M% || exit /b 1
+link %LF% %LNOCRT% /OUT:"%O%\fwd_mid.dll" "%B%\fwd_mid.obj" "%B%\fwd_mid.exp" "%B%\ldr_log.lib" kernel32.lib || exit /b 1
 cl %CF% %NOCRT% /Fo"%B%\fwd_src.obj" "%S%fwd_src.c" || exit /b 1
-link %LF% %LNOCRT% /OUT:"%O%\fwd_src.dll" /IMPLIB:"%B%\fwd_src.lib" "%B%\fwd_src.obj" /DEF:"%S%fwd_src.def" "%B%\ldr_log.lib" kernel32.lib || exit /b 1
+lib /nologo /def:"%S%fwd_src.def" /out:"%B%\fwd_src.lib" /machine:%M% || exit /b 1
+link %LF% %LNOCRT% /OUT:"%O%\fwd_src.dll" "%B%\fwd_src.obj" "%B%\fwd_src.exp" "%B%\ldr_log.lib" kernel32.lib || exit /b 1
 cl %CF% %NOCRT% /Fo"%B%\fwd_use.obj" "%S%fwd_use.c" || exit /b 1
 link %LF% %LNOCRT% /OUT:"%O%\fwd_use.dll" /IMPLIB:"%B%\fwd_use.lib" "%B%\fwd_use.obj" "%B%\fwd_src.lib" "%B%\ldr_log.lib" kernel32.lib || exit /b 1
 cl %CF% %CRT% /Fo"%B%\tls_mod.obj" "%S%tls_mod.c" || exit /b 1

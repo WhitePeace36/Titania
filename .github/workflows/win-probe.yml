@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [abi, loader, sweep61, sweep62, sweep63, sweep64]
+        suite: [loader, state, sweep65, sweep66]
         arch: [x64, x86]
     steps:
       - uses: actions/checkout@v4
@@ -133,7 +133,7 @@ jobs:
             }
           }
 
-          if ($suite -like 'sweep*' -or $suite -eq 'proc') {
+          if ($suite -like 'sweep*' -or $suite -eq 'proc' -or $suite -eq 'state') {
             $bin = "out\bin\$suite\$arch"
             New-Item -ItemType Directory -Force -Path $bin | Out-Null
             $exe = ".\$bin\${suite}_oracle.exe"
