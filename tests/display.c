@@ -83,7 +83,9 @@ static void test_setupapi(void)
     CHECK(!SetupDiEnumDeviceInterfaces(set, NULL, &GUID_DEVINTERFACE_MONITOR, 1, &ifd) && GetLastError() == ERROR_NO_MORE_ITEMS);
     CHECK(SetupDiEnumDeviceInterfaces(set, NULL, &GUID_DEVINTERFACE_MONITOR, 0, &ifd));
     det->cbSize = sizeof *det;
-    CHECK(SetupDiGetDeviceInterfaceDetailW(set, &ifd, det, sizeof buf, NULL, &dev) && !wcscmp(det->DevicePath, mon_path));
+    /* Windows' SetupDiGetDeviceInterfaceDetail lowercases DevicePath (Wine setupapi:devinst check_all_lower_case),
+     * while EnumDisplayDevices/CM/DisplayConfig keep the upper-case prefix: compare interface paths without case */
+    CHECK(SetupDiGetDeviceInterfaceDetailW(set, &ifd, det, sizeof buf, NULL, &dev) && !_wcsicmp(det->DevicePath, mon_path));
     CHECK(IsEqualGUID(&dev.ClassGuid, &GUID_DEVCLASS_MONITOR));
     CHECK(SetupDiGetDeviceInstanceIdW(set, &dev, mon_id, 256, NULL) && wstarts(mon_id, L"DISPLAY\\TTA1234\\5&"));
     /* registry properties */
@@ -130,7 +132,7 @@ static void test_setupapi(void)
     CHECK(SetupDiEnumDeviceInterfaces(set, NULL, &GUID_DEVINTERFACE_DISPLAY_ADAPTER, 0, &ifd));
     det->cbSize = sizeof *det;
     CHECK(SetupDiGetDeviceInterfaceDetailW(set, &ifd, det, sizeof buf, NULL, NULL));
-    CHECK(wstarts(det->DevicePath, L"\\\\?\\PCI#VEN_1234&DEV_1111&SUBSYS_11001AF4&REV_02#3&") && wends(det->DevicePath, L"#{5b45201d-f2f2-4f3b-85bb-30ff1f953599}"));
+    CHECK(wstarts(det->DevicePath, L"\\\\?\\pci#ven_1234&dev_1111&subsys_11001af4&rev_02#3&") && wends(det->DevicePath, L"#{5b45201d-f2f2-4f3b-85bb-30ff1f953599}"));
     wcscpy(adapter_path, det->DevicePath);
     SP_DEVICE_INTERFACE_DATA alias = { sizeof alias };
     SetLastError(0xdeadbeef);
@@ -214,7 +216,7 @@ static void test_display_config(void)
     CHECK(DisplayConfigGetDeviceInfo(&pm.header) == ERROR_SUCCESS && pm.width == 1920 && pm.height == 1080);
     CHECK(pm.targetMode.targetVideoSignalInfo.pixelRate == 148500000 && pm.targetMode.targetVideoSignalInfo.totalSize.cx == 2200);
     DISPLAYCONFIG_ADAPTER_NAME an = { { DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME, sizeof an, tt_luid, ~0u } };
-    CHECK(DisplayConfigGetDeviceInfo(&an.header) == ERROR_SUCCESS && !wcscmp(an.adapterDevicePath, adapter_path));
+    CHECK(DisplayConfigGetDeviceInfo(&an.header) == ERROR_SUCCESS && !_wcsicmp(an.adapterDevicePath, adapter_path));
     DISPLAYCONFIG_TARGET_BASE_TYPE bt = { { DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_BASE_TYPE, sizeof bt, tt_luid, 0 } };
     CHECK(DisplayConfigGetDeviceInfo(&bt.header) == ERROR_SUCCESS && bt.baseOutputTechnology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_OTHER);
     DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO ci = { { DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, sizeof ci, tt_luid, 0 } };

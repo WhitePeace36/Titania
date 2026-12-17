@@ -1344,7 +1344,7 @@ static void test_uhid(void)
         for (DWORD i = 0; SetupDiEnumDeviceInterfaces(set, NULL, &hid_guid, i, &ifd); i++) {
             SP_DEVICE_INTERFACE_DETAIL_DATA_W *det = (SP_DEVICE_INTERFACE_DETAIL_DATA_W *)buf;
             det->cbSize = sizeof *det;
-            if (SetupDiGetDeviceInterfaceDetailW(set, &ifd, det, sizeof buf, NULL, NULL) && wcsstr(det->DevicePath, L"VID_1209&PID_0002")) wcscpy(path, det->DevicePath);
+            if (SetupDiGetDeviceInterfaceDetailW(set, &ifd, det, sizeof buf, NULL, NULL) && wcsstr(det->DevicePath, L"vid_1209&pid_0002")) wcscpy(path, det->DevicePath);
         }
         SetupDiDestroyDeviceInfoList(set);
         if (!path[0]) Sleep(50);
