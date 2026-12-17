@@ -162,7 +162,7 @@ static WINAPI int ord_s32_RealDriveTypeFlags(int drive, BOOL okToHitNet)
     return fn ? fn(drive, okToHitNet) : 1 /* DRIVE_NO_ROOT_DIR */;
 }
 /* RealDriveType keeps no per-drive cache here, so there is nothing to invalidate */
-static WINAPI void ord_s32_InvalidateDriveType(int drive) { (void)drive; }
+static WINAPI int ord_s32_InvalidateDriveType(int drive) { (void)drive; return 0; }
 
 /* a LOCALE_USER_DEFAULT number field as StrToLong reads it ("3;0" grouping is 3) */
 static UINT locale_uint(DWORD type)
@@ -221,24 +221,28 @@ static WINAPI int ord_s32_LargeIntegerToString(const LONGLONG *v, WCHAR *out, UI
     return ord_s32_Int64ToString(q, out, cch, useFormat, fmt, flags);
 }
 
-/* #78/#79/#163: the shell's ANSI <-> OLE string copies are CP_ACP code page conversions with the counts the
- * conversion functions take (StrToOleStr: a whole string into a MAX_PATH buffer) */
-static WINAPI int ord_s32_OleStrToStrN(char *out, int cchOut, const WCHAR *in, int cchIn)
+/* #78/#79/#163: on NT the shell's OLE <-> TCHAR string copies are WCHAR to WCHAR (lstrcpyn): at most cchIn characters
+ * (< 0: up to the NUL), truncated to cchOut with its NUL. The characters copied; 0 on bad buffers (Windows faults) */
+static int s32_ole_copy(WCHAR *out, int cchOut, const WCHAR *in, int cchIn)
 {
-    auto fn = TT_BUILTIN_FN("kernel32", WideCharToMultiByte, int, UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *);
-    return fn ? fn(0 /* CP_ACP */, 0, in, cchIn, out, cchOut, nullptr, nullptr) : 0;
+    if (!out || !in || cchOut <= 0) return 0;
+    size_t n = 0, max = (size_t)cchOut - 1;
+    if (cchIn >= 0 && (size_t)cchIn < max) max = (size_t)cchIn;
+    if (!tt_safe_wcsnlen(in, max, &n) || !tt_mem_writable(out, (n + 1) * sizeof(WCHAR))) return 0;
+    memmove(out, in, n * sizeof(WCHAR));
+    out[n] = 0;
+    return (int)n;
 }
-static WINAPI int ord_s32_StrToOleStrN(WCHAR *out, int cchOut, const char *in, int cchIn)
-{
-    auto fn = TT_BUILTIN_FN("kernel32", MultiByteToWideChar, int, UINT, DWORD, const char *, int, WCHAR *, int);
-    return fn ? fn(0 /* CP_ACP */, 0, in, cchIn, out, cchOut) : 0;
-}
-static WINAPI int ord_s32_StrToOleStr(WCHAR *out, const char *in) { return ord_s32_StrToOleStrN(out, 260, in, -1); }
+static WINAPI int ord_s32_OleStrToStrN(WCHAR *out, int cchOut, const WCHAR *in, int cchIn) { return s32_ole_copy(out, cchOut, in, cchIn); }
+static WINAPI int ord_s32_StrToOleStrN(WCHAR *out, int cchOut, const WCHAR *in, int cchIn) { return s32_ole_copy(out, cchOut, in, cchIn); }
+/* lstrcpy: no output size, the whole string */
+static WINAPI int ord_s32_StrToOleStr(WCHAR *out, const WCHAR *in) { return s32_ole_copy(out, 0x7FFFFFFF, in, -1); }
 
 /* #158: the extension after its dot, or the path's terminating NUL when it has none */
 static WINAPI WCHAR *ord_s32_PathGetExtension(const WCHAR *path, DWORD unused1, DWORD unused2)
 {
     (void)unused1; (void)unused2;
+    if (!path || !tt_safe_cwcsnlen(path, 0x8000, nullptr)) return nullptr;
     WCHAR *ext = ord_s32_PathFindExtensionW(path);
     return ext && *ext ? ext + 1 : ext;
 }
@@ -268,20 +272,20 @@ static WINAPI BOOL ord_s32_RegisterShellHook(HWND hwnd, DWORD type)
 
 /* #58: field n (1-based; 0 = the key before '=') of an INF-style "key=f1,f2" line into buf (iBufLen with its NUL):
  * '=' and ',' separate outside double quotes, "" inside quotes is a quote, the field loses its quotes and its leading
- * and trailing white space. FALSE when the line has no such field */
+ * and trailing white space. FALSE when the line has no such field, for n < 0 and for iBufLen <= 0 */
 static bool pf_sep(WCHAR c) { return c == '=' || c == ','; }
 static bool pf_white(WCHAR c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
 static WINAPI BOOL ord_s32_ParseField(const WCHAR *data, int n, WCHAR *buf, int iBufLen)
 {
     size_t len = 0;
-    size_t cap = iBufLen > 1 ? (size_t)iBufLen : 1;
-    if (!data || !buf || !tt_safe_cwcsnlen(data, 0x100000, &len) || !tt_mem_writable(buf, cap * sizeof(WCHAR)))
+    if (n < 0 || iBufLen <= 0 || !data || !buf || !tt_safe_cwcsnlen(data, 0x100000, &len)
+        || !tt_mem_writable(buf, (size_t)iBufLen * sizeof(WCHAR)))
         return FALSE;
     const WCHAR *p = data;
     bool quote = false;
-    while (*p && !pf_sep(*p)) { if (*p == '"') quote = !quote; p++; }
+    while (*p && (quote || !pf_sep(*p))) { if (*p == '"') quote = !quote; p++; }   /* the key ends at an unquoted '=' */
     if (n == 0 && *p != '=') return FALSE;
-    if (n > 0 && *p == '=' && !quote) data = p + 1;
+    if (n > 0 && *p == '=') data = p + 1;
     quote = false;
     for (; n > 1; n--) {
         while (*data && (quote || !pf_sep(*data))) { if (*data == '"') quote = !quote; data++; }

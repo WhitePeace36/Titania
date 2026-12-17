@@ -1,5 +1,5 @@
 /* Wave 1059, stub burn-down wave 6: shell32's Windows 11 ordinal-only exports that answered E_NOTIMPL or failed.
- *  1. #78 OleStrToStrN, #79 StrToOleStrN, #163 StrToOleStr: CP_ACP conversions (sizes, truncation, bad input).
+ *  1. #78 OleStrToStrN, #79 StrToOleStrN, #163 StrToOleStr: NT WCHAR copies (counts, truncation, bad input).
  *  2. #158 PathGetExtension: the extension after its dot, or the terminating NUL.
  *  3. #58 ParseField: INF-style "key=f1,f2" fields (key, quotes, "" escapes, white space, truncation, missing field).
  *  4. #209 Int64ToString / #210 LargeIntegerToString: plain and NUMBERFMT-formatted text, truncation, bad buffers.
@@ -27,35 +27,35 @@ static FARPROC ord(int n) { return GetProcAddress(shell32, MAKEINTRESOURCEA(n));
 
 static void test_ole_strings(void)
 {
-    int (WINAPI *ole_to_str)(LPSTR, int, LPCWSTR, int) = (void *)ord(78);
-    int (WINAPI *str_to_ole_n)(LPWSTR, int, LPCSTR, int) = (void *)ord(79);
-    int (WINAPI *str_to_ole)(LPWSTR, LPCSTR) = (void *)ord(163);
+    /* NT: LPTSTR is WCHAR, all three are WCHAR copies returning the characters copied */
+    int (WINAPI *ole_to_str)(LPWSTR, int, LPCWSTR, int) = (void *)ord(78);
+    int (WINAPI *str_to_ole_n)(LPWSTR, int, LPCWSTR, int) = (void *)ord(79);
+    int (WINAPI *str_to_ole)(LPWSTR, LPCWSTR) = (void *)ord(163);
     CHECK(ole_to_str && str_to_ole_n && str_to_ole);
     if (!ole_to_str || !str_to_ole_n || !str_to_ole) return;
-    char a[16];
+    static const WCHAR uni[] = L"hello \u00e4\u00f6\u00fc";
     WCHAR w[16];
-    memset(a, 'x', sizeof a);
-    CHECK(ole_to_str(a, 16, L"hello", -1) == 6 && !strcmp(a, "hello"));
-    CHECK(ole_to_str(NULL, 0, L"hello", -1) == 6);                  /* size query */
-    CHECK(ole_to_str(a, 16, L"hello", 3) == 3 && !memcmp(a, "hel", 3));
-    SetLastError(0xdead);
-    CHECK(ole_to_str(a, 3, L"hello", -1) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
-    SetLastError(0xdead);
-    CHECK(ole_to_str(a, 16, NULL, -1) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
-
-    CHECK(str_to_ole_n(w, 16, "abc", -1) == 4 && !wcscmp(w, L"abc"));
-    CHECK(str_to_ole_n(NULL, 0, "abc", -1) == 4);
-    CHECK(str_to_ole_n(w, 16, "abcdef", 2) == 2 && w[0] == 'a' && w[1] == 'b');
-    SetLastError(0xdead);
-    CHECK(str_to_ole_n(w, 2, "abc", -1) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
-    SetLastError(0xdead);
-    CHECK(str_to_ole_n(w, 16, NULL, -1) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
-
+    int (WINAPI *copyn[2])(LPWSTR, int, LPCWSTR, int) = { ole_to_str, str_to_ole_n };
+    for (int i = 0; i < 2; i++) {
+        memset(w, 0x55, sizeof w);
+        CHECK(copyn[i](w, 16, uni, -1) == 9 && !wcscmp(w, uni));
+        CHECK(copyn[i](w, 16, uni, 3) == 3 && !wcscmp(w, L"hel"));          /* cchIn characters */
+        CHECK(copyn[i](w, 16, uni, 0) == 0 && w[0] == 0);
+        CHECK(copyn[i](w, 8, uni, -1) == 7 && !wcscmp(w, L"hello \u00e4")); /* truncated, NUL in cchOut */
+        CHECK(copyn[i](w, 1, uni, -1) == 0 && w[0] == 0);
+        w[0] = 'z';
+        CHECK(copyn[i](w, 0, uni, -1) == 0 && w[0] == 'z');
+        CHECK(copyn[i](w, -1, uni, -1) == 0 && w[0] == 'z');
+        CHECK(copyn[i](NULL, 16, uni, -1) == 0);
+        CHECK(copyn[i](w, 16, NULL, -1) == 0 && w[0] == 'z');
+        CHECK(copyn[i](w, 16, (LPCWSTR)(ULONG_PTR)1, -1) == 0);
+    }
     WCHAR big[MAX_PATH];
-    CHECK(str_to_ole(big, "xyz") == 4 && !wcscmp(big, L"xyz"));
-    CHECK(str_to_ole(big, "") == 1 && big[0] == 0);
-    SetLastError(0xdead);
-    CHECK(str_to_ole(big, NULL) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(str_to_ole(big, uni) == 9 && !wcscmp(big, uni));
+    CHECK(str_to_ole(big, L"") == 0 && big[0] == 0);
+    big[0] = 'z';
+    CHECK(str_to_ole(big, NULL) == 0 && big[0] == 'z');
+    CHECK(str_to_ole(NULL, uni) == 0);
 }
 
 static void test_path_get_extension(void)
@@ -68,6 +68,7 @@ static void test_path_get_extension(void)
     CHECK(get_ext(none, 0, 0) == none + wcslen(none));                /* the terminating NUL */
     CHECK(get_ext(dot, 0, 0) == dot + 5 && *get_ext(dot, 0, 0) == 0);
     CHECK(get_ext(NULL, 0, 0) == NULL);
+    CHECK(get_ext((LPCWSTR)(ULONG_PTR)1, 0, 0) == NULL);             /* unreadable path */
 }
 
 static void test_parse_field(void)
@@ -92,6 +93,15 @@ static void test_parse_field(void)
     CHECK(!parse(L"a,b", 0, buf, 32) && buf[0] == 'z');                   /* no '=': no key, buffer untouched */
     CHECK(!parse(NULL, 1, buf, 32));
     CHECK(!parse(line, 1, NULL, 32));
+    CHECK(parse(L"\"k=v\" = f1", 0, buf, 32) && !wcscmp(buf, L"k=v"));    /* quoted '=' stays in the key */
+    CHECK(parse(L"\"k=v\" = f1", 1, buf, 32) && !wcscmp(buf, L"f1"));
+    buf[0] = 'z';
+    CHECK(!parse(L"\"k=v\",x", 0, buf, 32) && buf[0] == 'z');
+    CHECK(parse(L"\"k=v\",x", 2, buf, 32) && !wcscmp(buf, L"x"));
+    buf[0] = 'z';
+    CHECK(!parse(line, 1, buf, 0) && buf[0] == 'z');                      /* no room for the NUL: untouched */
+    CHECK(!parse(line, 1, buf, -1) && buf[0] == 'z');
+    CHECK(!parse(line, -1, buf, 32) && buf[0] == 'z');
 }
 
 typedef struct { UINT NumDigits, LeadingZero, Grouping; LPWSTR lpDecimalSep, lpThousandSep; UINT NegativeOrder; } numfmt;
@@ -135,15 +145,15 @@ static void test_number_strings(void)
 static void test_drive_type(void)
 {
     int (WINAPI *flags)(int, BOOL) = (void *)ord(525);
-    void (WINAPI *invalidate)(int) = (void *)ord(65);
+    int (WINAPI *invalidate)(int) = (void *)ord(65);
     CHECK(flags && invalidate);
     if (!flags || !invalidate) return;
     CHECK(flags(2, FALSE) == (int)GetDriveTypeW(L"C:\\"));
     CHECK(flags(2, TRUE) == (int)GetDriveTypeW(L"C:\\"));
     CHECK(flags(26, FALSE) == DRIVE_NO_ROOT_DIR);
     CHECK(flags(-1, FALSE) == DRIVE_NO_ROOT_DIR);
-    invalidate(2);
-    invalidate(-1);
+    CHECK(invalidate(2) == 0);
+    CHECK(invalidate(-1) == 0);
     CHECK(flags(2, FALSE) == (int)GetDriveTypeW(L"C:\\"));
 }
 
