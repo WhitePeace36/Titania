@@ -3939,7 +3939,16 @@ static void test_write_watch(void)
     ULONG_PTR n;
     ULONG gran = 0;
     SetLastError(0xdeadbeef);
+#ifdef __x86_64__
     CHECK(!VirtualAlloc(NULL, 0x10000, MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) && GetLastError() == ERROR_INVALID_PARAMETER);   /* no reservation */
+#else
+    /* WoW64 Win11 26100: VirtualAlloc(NULL, MEM_COMMIT | MEM_WRITE_WATCH) implicitly reserves too */
+    {
+        void *w = VirtualAlloc(NULL, 0x10000, MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE);
+        CHECK(w != NULL || GetLastError() == ERROR_NOT_SUPPORTED);
+        if (w) CHECK(VirtualFree(w, 0, MEM_RELEASE));
+    }
+#endif
     BYTE *m = VirtualAlloc(NULL, 0x10000, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE);
     if (!m) { CHECK(GetLastError() == ERROR_NOT_SUPPORTED); printf("write watch: not supported by this kernel (needs userfaultfd WP_ASYNC, PAGEMAP_SCAN)\n"); return; }
     n = 32;
