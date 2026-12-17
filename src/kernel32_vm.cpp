@@ -1709,8 +1709,9 @@ static void *map_aligned(void *hint, size_t size, int prot, int flags_extra)
  * above 2 GiB, which code that keeps a pointer in 31 bits does not survive (mio puts a named pipe's token, a tokio
  * pointer, into the completion key as token << 1 | 1: tokio's named-pipe tests crashed on the cut-off address).
  * The next free 64 KiB-aligned gap below 2 GiB (next fit, then once more from the bottom); NULL: none there (the
- * kernel places it). At most 256 mappings looked at; after a miss the next 64 requests as large go to the kernel at
- * once (a program that has filled the low 2 GiB does not pay a scan per allocation). mem_lock held.
+ * kernel places it). At most 4096 mappings looked at per call (out of budget: the next call goes on from there);
+ * after a full scan found nothing, the next 64 requests as large go to the kernel at once (a program that has filled
+ * the low 2 GiB does not pay a scan per allocation) until a VM free below 2 GiB (vm_low_freed). mem_lock held.
  * shortcut: without PROCMAP_QUERY (kernels before 6.11) the kernel places it; parse /proc/self/maps if that matters. */
 static uintptr_t vm_low_next = 0x10000;
 static unsigned vm_low_skip; static uintptr_t vm_low_miss;
@@ -1722,7 +1723,7 @@ static void *map_low(size_t size, int prot)
     uintptr_t span = up64k(size);
     if (tt_max_app_address() < top || span < size || span > top - 0x10000) return NULL;   /* not large-address-aware: below 2 GiB already */
     if (vm_low_skip && span >= vm_low_miss) { vm_low_skip--; return NULL; }
-    int budget = 256;
+    int budget = 4096;
     for (int pass = 0; pass < 2; pass++) {
         uintptr_t a = pass ? 0x10000 : vm_low_next, stop = pass ? vm_low_next : top;
         while (a < stop && span <= top - a && budget-- > 0) {
@@ -1740,11 +1741,24 @@ static void *map_low(size_t size, int prot)
             if (v.hi >= top) break;
             a = up64k(v.hi);
         }
+        if (budget < 0) {   /* not a full scan (bug: it tripped the skip, and with many low mappings no request was ever placed low again) */
+            vm_low_next = a < top ? a : 0x10000;
+            return NULL;
+        }
     }
     vm_low_skip = 64; vm_low_miss = span;
     return NULL;
 }
 #endif
+/* [lo, ...) was freed: map_low may find room below 2 GiB again. mem_lock held. */
+static inline void vm_low_freed(uintptr_t lo)
+{
+#ifdef __i386__
+    if (lo < 0x80000000u) vm_low_skip = 0;
+#else
+    (void)lo;
+#endif
+}
 /* Anonymous private memory for the program, mem_lock held: size bytes (pages) at addr (a 64 KiB boundary), or,
  * without one, placed inside [lo, hi] on an align boundary. An allocation owns the rest of its last 64 KiB
  * unit, as on Windows. NULL: errno is EEXIST when the address is taken, else ENOMEM. */
@@ -1802,6 +1816,7 @@ static bool region_overlaps_locked(uintptr_t lo, uintptr_t hi)
 static void vm_release_subrange_locked(uint8_t *a, size_t sz, bool anon)
 {
     uintptr_t lo = (uintptr_t)a, hi = lo + sz;
+    vm_low_freed(lo);
     uintptr_t u_lo = lo & ~(uintptr_t)0xFFFFu, u_hi = up64k(hi);
     /* O(1) fast paths: outside every pool, or inside one pool with no surviving region in its 64 KiB units */
     int pool = vm_npool ? vm_pool_of(u_lo, u_hi) : -1;
@@ -1842,6 +1857,7 @@ static void vm_release_subrange_locked(uint8_t *a, size_t sz, bool anon)
 static void vm_unmap_locked(void *addr, size_t size, bool anon = false)
 {
     uintptr_t a = (uintptr_t)addr, e = up64k(a + size);
+    vm_low_freed(a);
     if (vm_npool && vm_pool_of(a, e) >= 0) {
         /* A free range of a pool must be a fresh reservation: vm_map_locked only changes its protection. Bug: a
          * failed re-reservation (ENOMEM: the kernel's limit on the number of mappings, when the range has to be cut

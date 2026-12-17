@@ -181,6 +181,44 @@ static void test_low_addresses(void)
     if (t) VirtualFree(t, 0, MEM_RELEASE);
     HeapFree(GetProcessHeap(), 0, h); HeapFree(GetProcessHeap(), 0, big);
 }
+
+/* The only free room below 2 GiB lies past 600 small mappings (a committed page in each 64 KiB reservation: two host
+ * VMAs each). Bugs: the placement scan gave up after 256 VMAs and then sent the next 64 requests above 2 GiB, and a
+ * miss stayed in force after memory below 2 GiB was freed. */
+static void test_low_many_vmas(void)
+{
+    enum { NA = 300, NFILL = 4096 };
+    static void *a[NA], *fill[NFILL];
+    static const SIZE_T tier[] = { 64 << 20, 1 << 20, 0x10000 };
+    int nfill = 0, full = 0, ok = 1;
+    for (int i = 0; i < NA; i++) {
+        a[i] = VirtualAlloc(NULL, 0x10000, MEM_RESERVE, PAGE_NOACCESS);
+        if (!a[i] || !VirtualAlloc(a[i], 0x1000, MEM_COMMIT, PAGE_READWRITE)) { ok = 0; break; }
+    }
+    void *hole = VirtualAlloc(NULL, 0x10000, MEM_RESERVE, PAGE_NOACCESS);
+    CHECK(ok && hole && (ULONG_PTR)hole < 0x80000000u, "many vmas: setup (%lu), hole at %p", GetLastError(), hole);
+    /* fill the rest below 2 GiB, largest first; full: a 64 KiB request went above */
+    for (int t = 0; t < 3 && ok && hole; t++)
+        while (nfill < NFILL) {
+            void *p = VirtualAlloc(NULL, tier[t], MEM_RESERVE, PAGE_NOACCESS);
+            if (!p) break;
+            if ((ULONG_PTR)p >= 0x80000000u) { VirtualFree(p, 0, MEM_RELEASE); full = t == 2; break; }
+            fill[nfill++] = p;
+        }
+    if (full) {
+        VirtualFree(hole, 0, MEM_RELEASE);
+        void *q = VirtualAlloc(NULL, 0x10000, MEM_RESERVE, PAGE_NOACCESS);
+        CHECK(q && (ULONG_PTR)q < 0x80000000u, "many vmas: 64 KiB placed at %p, hole was %p", q, hole);
+        hole = q;
+    } else printf("wave_1080: low 2 GiB not filled (%d fillers): many-VMA placement not checked\n", nfill);
+    if (hole) VirtualFree(hole, 0, MEM_RELEASE);
+    while (nfill) VirtualFree(fill[--nfill], 0, MEM_RELEASE);
+    for (int i = 0; i < NA; i++) if (a[i]) VirtualFree(a[i], 0, MEM_RELEASE);
+    /* freed below 2 GiB: placed low again */
+    void *v = VirtualAlloc(NULL, 0x10000, MEM_RESERVE, PAGE_NOACCESS);
+    CHECK(v && (ULONG_PTR)v < 0x80000000u, "many vmas: after the frees at %p", v);
+    if (v) VirtualFree(v, 0, MEM_RELEASE);
+}
 #endif
 
 int main(void)
@@ -189,6 +227,7 @@ int main(void)
     CHECK(port != NULL, "port: %lu", GetLastError());
 #ifndef _WIN64
     test_low_addresses();
+    test_low_many_vmas();
 #endif
     test_pointer_key();
     test_cancel_drain_close();

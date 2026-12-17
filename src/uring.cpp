@@ -292,7 +292,7 @@ void *tt_uring_reaper(void *)
                         if (sr == SUBMIT_OK) continue;
                         if (sr != SUBMIT_CANCELLED && __builtin_expect(tt_debug >= 2, 0))
                             TT_TRACE("uring: poll re-arm submit failed fd=%d -> STATUS_INSUFFICIENT_RESOURCES\n", x->fd);
-                        status = sr == SUBMIT_CANCELLED ? ST_CANCELLED : 0xC000009A;   /* STATUS_INSUFFICIENT_RESOURCES */
+                        status = sr == SUBMIT_CANCELLED ? __atomic_load_n(&x->cancel_status, __ATOMIC_RELAXED) : 0xC000009A;   /* STATUS_INSUFFICIENT_RESOURCES */
                     }
                 }
                 bool cancelled;
@@ -471,10 +471,12 @@ bool tt_uring_poll(HANDLE h, tt_object *o, void *ovp, int fd, short events, comp
         pending.emplace(x->id, x);
         sr = submit_locked(IORING_OP_POLL_ADD, fd, 0, 0, 0, x->id, (unsigned)events, x);
         if (sr != SUBMIT_OK) erase_pending_locked(x);
+        if (sr == SUBMIT_CANCELLED) tt_cancel_finishing(true);   /* cancelled during the SQ-full backoff: cancel_wait waits for it */
     }
     if (sr == SUBMIT_CANCELLED) {
-        finish(x, ST_CANCELLED, 0);
+        finish(x, __atomic_load_n(&x->cancel_status, __ATOMIC_RELAXED), 0);
         if (x->done) x->done(x->ctx);
+        tt_cancel_finishing(false);
         tt_object_release(o); delete x;
         return true;
     }
