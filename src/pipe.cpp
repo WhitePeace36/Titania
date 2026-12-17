@@ -134,6 +134,12 @@ bool slot_used(ns *n, int i) { return n->pg->slots[i].state != S_FREE && slot_al
 int slot_end(ns *n) { uint32_t e = n->pg->nslots; return e < (uint32_t)NSLOTS ? (int)e : NSLOTS; }
 int live_count(ns *n) { int c = 0; for (int i = 0, e = slot_end(n); i < e; i++) if (slot_used(n, i)) c++; return c; }
 
+/* n's file is still the name's namespace file (the last instance unlinks it under the guard) */
+bool ns_current(ns *n)
+{
+    struct stat a, b;
+    return !fstat(n->fd, &a) && !stat((n->base + ".ns").c_str(), &b) && a.st_ino == b.st_ino && a.st_dev == b.st_dev;
+}
 /* attach to the namespace of a name (create: make the file); NULL when there is none */
 ns *ns_open(const std::string &base, bool create)
 {
@@ -147,8 +153,7 @@ ns *ns_open(const std::string &base, bool create)
          * old mapping and failed to open its file: CreateNamedPipe after the last instance closed
          * failed with ERROR_NO_SYSTEM_RESOURCES while a client end, or an operation completing on
          * the closed server end, still held the name) */
-        struct stat a, b;
-        if (!fstat(n->fd, &a) && !stat(path.c_str(), &b) && a.st_ino == b.st_ino && a.st_dev == b.st_dev) { n->refs++; return n; }
+        if (ns_current(n)) { n->refs++; return n; }
         nss[i] = nss.back(); nss.pop_back();   /* its holders keep it; ns_release frees it */
         break;
     }
@@ -182,6 +187,21 @@ void ns_release(ns *n)
     close(n->fd);
     for (size_t i = 0; i < nss.size(); i++) if (nss[i] == n) { nss[i] = nss.back(); nss.pop_back(); break; }
     delete n;
+}
+/* ns_open, then the guard on a namespace that is still current: the last instance can unlink the file between
+ * the two (bug: CreateNamedPipe right after the previous instance closed failed with ERROR_NO_SYSTEM_RESOURCES
+ * opening the removed file, and a client found no instance of a pipe that had a new one) */
+ns *ns_open_guarded(const std::string &base, bool create)
+{
+    for (int tries = 0; tries < 100; tries++) {
+        ns *n = ns_open(base, create);
+        if (!n) return NULL;
+        guard(n);
+        if (ns_current(n)) return n;
+        unguard(n);
+        ns_release(n);
+    }
+    return NULL;
 }
 const char *strip_prefix(const char *n)
 {
@@ -552,11 +572,33 @@ NTSTATUS pipe_recv(tt_pipe *p, int fd, void *buf, DWORD n, bool block, DWORD *go
         if ((pf.revents & POLLNVAL) || (owner && __atomic_load_n(&owner->u.file.fd, __ATOMIC_ACQUIRE) != fd)) return ST_PIPE_DISCONNECTED;   /* DisconnectNamedPipe from another thread */
     }
 }
-/* a blocking send waits for room in poll (sio as in pipe_recv; cancelled after a part: ST_CANCELLED, the part stays written) */
+/* the free part of the buffer a PIPE_NOWAIT write goes to: the quota of what the other end has not read (the
+ * server's out size for what the server writes, its in size for the client's); none while the other end is gone,
+ * so that the send reports it. shortcut: a quota of 0 (Windows: the system default) and the socket buffer limit
+ * nothing here, and a read the other end waits in does not take the write beyond the quota as on Windows. */
+static DWORD nowait_room(tt_pipe *p, int fd)
+{
+    ns_slot *sl = slot_of(p);
+    uint32_t quota = sl ? (p->server ? sl->out_size : sl->in_size) : 0;
+    struct pollfd pf = { fd, 0, 0 };
+    if (!quota || (poll(&pf, 1, 0) == 1 && (pf.revents & (POLLHUP | POLLERR)))) return UINT32_MAX;
+    uint64_t wr = __atomic_load_n(p->server ? &sl->s_wr : &sl->c_wr, __ATOMIC_ACQUIRE);
+    uint64_t rd = __atomic_load_n(p->server ? &sl->c_rd : &sl->s_rd, __ATOMIC_ACQUIRE);
+    uint64_t used = wr > rd ? wr - rd : 0;
+    return used >= quota ? 0 : (DWORD)(quota - used);
+}
+/* a blocking send waits for room in poll (sio as in pipe_recv; cancelled after a part: ST_CANCELLED, the part stays
+ * written). PIPE_NOWAIT, as on Windows: a byte-mode write takes what fits in the buffer, a message that does not fit
+ * is not written at all, and both succeed (bug: a message larger than the buffer was written, so a program never saw
+ * a write without progress) */
 NTSTATUS pipe_send(tt_pipe *p, int fd, const void *buf, DWORD n, bool block, DWORD *done, bool sio_on = false, tt_object *owner = nullptr)
 {
     *done = 0;
     if (client_dropped(p) || (owner && __atomic_load_n(&owner->u.file.fd, __ATOMIC_ACQUIRE) != fd)) return ST_PIPE_DISCONNECTED;
+    if (!block && p->nowait) {
+        DWORD room = nowait_room(p, fd);
+        if (n > room) { if (p->message) return 0; n = room; }
+    }
     const char *b = (const char *)buf;
     tt_sio_on on(sio_on && block ? owner : nullptr);
     tt::SyncIo sio(sio_on);
@@ -827,7 +869,7 @@ static WINAPI HANDLE tt_CreateNamedPipeW(const WCHAR *wname, DWORD open_mode, DW
         if (__builtin_expect(tt_debug >= 2, 0)) { int se = errno; TT_TRACE("CreateNamedPipeW('%s') bad name -> err=%u\n", u.c_str() ? u.c_str() : "", (unsigned)ne); errno = se; }
         tt_set_last_error(ne); return INVALID_HANDLE_VALUE;
     }
-    ns *n = ns_open(pipe_base(name), true);
+    ns *n = ns_open_guarded(pipe_base(name), true);
     if (!n) {
         if (__builtin_expect(tt_debug >= 2, 0))
             TT_TRACE("CreateNamedPipeW('%s') ns_open failed errno=%d -> err=1450\n", name, errno);
@@ -835,7 +877,6 @@ static WINAPI HANDLE tt_CreateNamedPipeW(const WCHAR *wname, DWORD open_mode, DW
         return INVALID_HANDLE_VALUE;
     }
     bool message = pipe_mode & 4;
-    guard(n);
     ns_page *pg = n->pg;
     int live = live_count(n);
     DWORD err = 0;
@@ -1114,7 +1155,7 @@ static HANDLE pipe_open_dir(DWORD access, bool overlapped, bool inherit)
 HANDLE tt_pipe_open_client(const char *name, DWORD access, DWORD flags)
 {
     if (!name || !*name) return pipe_open_dir(access, (flags & 0x40000000) != 0, false);
-    ns *n = ns_open(pipe_base(name), false);
+    ns *n = ns_open_guarded(pipe_base(name), false);
     if (!n) {
         if (__builtin_expect(tt_debug >= 2, 0)) { int se = errno; TT_TRACE("pipe_open_client('%s' acc=%#x) ns_open missing -> err=%u\n", name, (unsigned)access, (unsigned)ERROR_FILE_NOT_FOUND); errno = se; }
         tt_set_last_error(ERROR_FILE_NOT_FOUND); return INVALID_HANDLE_VALUE;
@@ -1122,7 +1163,6 @@ HANDLE tt_pipe_open_client(const char *name, DWORD access, DWORD flags)
     DWORD granted = tt_file_access(access | 0x00100080u);
     DWORD rights = tt_file_access(access) & ~0x100000u;
     bool rd = rights & 1 /* FILE_READ_DATA */, wr = rights & 2 /* FILE_WRITE_DATA */;
-    guard(n);
     ns_page *pg = n->pg;
     int slot = -1, live = 0;
     for (int i = 0, e = slot_end(n); i < e; i++) {
@@ -1192,7 +1232,7 @@ static WINAPI BOOL tt_WaitNamedPipeW(const WCHAR *wname, DWORD timeout)
         if (__builtin_expect(tt_debug >= 2, 0)) { int se = errno; TT_TRACE("WaitNamedPipeW('%s' to=%u) bad name -> err=161\n", u.c_str() ? u.c_str() : "", (unsigned)timeout); errno = se; }
         tt_set_last_error(161 /* ERROR_BAD_PATHNAME */); return FALSE;
     }
-    ns *n = ns_open(pipe_base(name), false);
+    ns *n = ns_open_guarded(pipe_base(name), false);
     if (!n) {
         if (__builtin_expect(tt_debug >= 2, 0)) { int se = errno; TT_TRACE("WaitNamedPipeW('%s' to=%u) missing -> err=%u\n", name, (unsigned)timeout, (unsigned)ERROR_FILE_NOT_FOUND); errno = se; }
         tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE;
@@ -1200,7 +1240,7 @@ static WINAPI BOOL tt_WaitNamedPipeW(const WCHAR *wname, DWORD timeout)
     uint64_t start = tt_monotonic_100ns();
     BOOL ok = FALSE;
     for (bool first = true;; first = false) {
-        guard(n);
+        if (!first) guard(n);   /* (ns_open_guarded took it the first time) */
         uint32_t seq = __atomic_load_n(&n->pg->seq, __ATOMIC_ACQUIRE);
         int live = 0; bool listening = false;
         for (int i = 0, e = slot_end(n); i < e; i++) if (slot_used(n, i)) { live++; if (n->pg->slots[i].state == S_LISTENING) listening = true; }

@@ -3023,3 +3023,7 @@ src/cursoricon.cpp        ^(cursoricon|wave_1042_wine_conf_core|wave_1065_sweep8
 # wave_1072: AoE3:DE: __wine_dbg_output to TITANIA_LOG, its unfinished line and the caller chain at MessageBox
 tests/wave_1072_dbglog_msgbox.c ^wave_1072_dbglog_msgbox\b
 src/msgbox.cpp            ^wave_1072_dbglog_msgbox\b
+# wave_1077: mio/tokio: accept inherits FIONBIO; pipe namespace removed between attach and guard; PIPE_NOWAIT write quota
+tests/wave_1077_tokio_mio_afd_pipe.c ^wave_1077_tokio_mio_afd_pipe\b
+src/ws2_32_sock.cpp       ^wave_1077_tokio_mio_afd_pipe\b
+src/pipe.cpp              ^wave_1077_tokio_mio_afd_pipe\b

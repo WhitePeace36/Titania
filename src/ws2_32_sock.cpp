@@ -357,6 +357,9 @@ static WINAPI SOCKET accept_common(SOCKET h, void *a, int *len, accept_cond_t co
     if (r.s->family == AF_UNIX) un_name_inherit(ns, r.s);   /* its local name: the listener's */
     ns->sync_io = r.s->sync_io;   /* the listening socket's attributes */
     ns->snd_ms = r.s->snd_ms; ns->rcv_ms = r.s->rcv_ms;
+    /* FIONBIO too (bug: an accepted socket was blocking, so mio/tokio's first read on it, which must fail with
+     * WSAEWOULDBLOCK, hung) */
+    ns->nonblock = r.s->nonblock;
     pthread_mutex_lock(&r.s->m);   /* the accepted socket inherits WSAEventSelect / WSAAsyncSelect and options */
     const uint32_t k_sbuf = emu_key(0xFFFF, 0x1001), k_rbuf = emu_key(0xFFFF, 0x1002),
                    k_ling = emu_key(0xFFFF, 0x0080), k_dbg = emu_key(0xFFFF, 0x0001);
