@@ -1069,9 +1069,12 @@ static CDECL int tt__pipe(int *fds, unsigned size, int mode)
 /* _fstat: the host file behind the handle (pipes and devices by type) */
 int tt_stat_birth(int dirfd, const char *path, int flags, struct stat *st, struct timespec *birth);   /* file.cpp */
 /* birth: the creation time, the same one GetFileTime and _stat report (not the inode change time) */
+/* both under the descriptor lock, as Windows' CRT: a racing _close (and a CreateFile reusing the handle value)
+ * would otherwise make them stat or set the times of an unrelated file */
 extern "C" int tt_crt_fd_host_stat(int fd, struct stat *st, struct timespec *birth, int *kind, int64_t *avail)
 {
-    ioinfo *i = get_ioinfo_nolock(fd);
+    IoLock l(fd);
+    ioinfo *i = l.i;
     if (fd_closed(i)) return fail_fd(fd);
     if (i->handle == NO_CONSOLE_H) { *kind = 2; *avail = 0; return 0; }
     DWORD t = KCALL(GetFileType, i->handle) & 0xf;
@@ -1094,7 +1097,8 @@ extern "C" int tt_crt_fd_host_stat(int fd, struct stat *st, struct timespec *bir
 /* _futime: SetFileTime on the handle (NULL: now) */
 extern "C" int tt_crt_futime(int fd, int64_t atime, int64_t mtime, bool now)
 {
-    ioinfo *i = get_ioinfo_nolock(fd);
+    IoLock l(fd);
+    ioinfo *i = l.i;
     if (fd_closed(i)) return fail_fd(fd);
     if (now) { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); atime = mtime = ts.tv_sec; }
     if (atime < 0 || mtime < 0) { errno = EINVAL_; return -1; }

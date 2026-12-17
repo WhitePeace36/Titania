@@ -458,10 +458,12 @@ static CDECL void tt__register_thread_local_exe_atexit_callback(tls_atexit_cb_t 
 static void *sig_handlers[32];
 static __thread int crt_fpecode;
 static __thread void *crt_xcpt_info_ptr;
-static __thread int crt_abnormal_term;
 static CDECL int *tt___fpecode(void) { return &crt_fpecode; }
 static CDECL void *tt___pxcptinfoptrs(void) { return &crt_xcpt_info_ptr; }
-static CDECL int tt___intrinsic_abnormal_termination(void) { return crt_abnormal_term; }
+#ifdef __x86_64__
+/* x64 code gets AbnormalTermination() as the __finally funclet's argument and never calls this; i386: src/msvcrt_eh32.cpp */
+static CDECL int tt___intrinsic_abnormal_termination(void) { return 0; }
+#endif
 static CDECL void *tt_signal(int sig, void *h)
 {
     if (sig < 0 || sig >= 32 || h == (void *)-1) { errno = EINVAL; return (void *)-1; }
@@ -1218,7 +1220,10 @@ TT_EXPORTS("msvcrt", crt, TT_X(_set_new_handler), TT_X(_query_new_handler),
     TT_X(_crt_at_quick_exit), TT_X(_cexit), TT_X(_c_exit), TT_X(exit), TT_X(_exit), { "_Exit", (void *)tt__exit }, TT_X(quick_exit), TT_X(abort), TT_X(terminate),
     TT_X(_initialize_onexit_table), TT_X(_register_onexit_function), TT_X(_execute_onexit_table), TT_X(_register_thread_local_exe_atexit_callback),
     TT_X(_seh_filter_exe), TT_X(_seh_filter_dll), TT_X(signal), TT_X(raise), TT_X(__pxcptinfoptrs), TT_X(__fpecode),
-    TT_X(__intrinsic_abnormal_termination), TT_X(malloc), TT_X(calloc), TT_X(realloc),
+#ifdef __x86_64__
+    TT_X(__intrinsic_abnormal_termination),
+#endif
+    TT_X(malloc), TT_X(calloc), TT_X(realloc),
     TT_X(free), TT_X(_msize), TT_X(_recalloc), TT_X(_expand),
     TT_X(_malloc_base), TT_X(_free_base), TT_X(_calloc_base), TT_X(_realloc_base), TT_X(_callnewh), TT_X(_query_new_mode),
     TT_X(_heapchk), TT_X(_resetstkoflw), TT_X(memcpy), TT_X(memmove), TT_X(memset), TT_X(memcmp), TT_X(memchr), TT_X(_memicmp),

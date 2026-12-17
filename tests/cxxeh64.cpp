@@ -130,6 +130,13 @@ NOINLINE void classify_rethrow()
 {
     try { throw; } catch (Err &) { throw; }
 }
+/* catch blocks running at once, each inside the one before (bug: terminate at the 25th); the innermost sees every
+ * object alive, each is destroyed once when its catch ends */
+NOINLINE int deep_catch(int n)
+{
+    try { thrower(2); } catch (Err &e) { return n ? deep_catch(n - 1) + e.code - 6 : err_live; }
+    return -1;
+}
 static void rethrows()
 {
     int v = 0;
@@ -157,6 +164,9 @@ static void rethrows()
     int n = 0;                                            /* many throws: no growth in catch bookkeeping */
     for (int i = 0; i < 300; i++) { try { rethrow_it(); } catch (int) { n++; } }
     CHECK(n == 300);
+    err_live = 0;
+    CHECK(deep_catch(40) == 41 + 40 && err_live == 0);
+    CHECK(deep_catch(3) == 4 + 3 && err_live == 0);   /* the deep entries were released */
 }
 
 /* ---- partially constructed objects: members, arrays, new ---- */

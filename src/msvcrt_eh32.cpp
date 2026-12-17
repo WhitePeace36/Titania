@@ -28,6 +28,7 @@
 #ifndef __x86_64__
 #include "titania.h"
 #include "com.h"
+#include <sys/mman.h>
 
 #define EH_NONCONTINUABLE 0x01
 #define EH_UNWINDING      0x02
@@ -135,14 +136,29 @@ struct eh4_scopetable { DWORD gs_off, gs_xor, eh_off, eh_xor; scope_entry rec[1]
 static inline void *frame_ebp(seh_frame *f) { return &f->ebp; }
 static inline void *frame_esp(seh_frame *f) { return *(void **)((char *)f - 8); }   /* [ebp-0x18] */
 
+/* AbnormalTermination(): as Windows' _local_unwind2, a marker registration record at the head of the chain while
+ * __finally blocks run from an unwind (exception, return/goto/break out of __try, longjmp); a __finally running
+ * on fall-through is called by the function itself, the head is its own record. TRUE only while the frame is
+ * still at the level the marker left it: a __try nested inside the __finally (another level of the same frame)
+ * or one in a function it calls (another record on top) sees FALSE, as on Windows (bug: always FALSE). */
+struct unwind_marker { EXCEPTION_REGISTRATION_RECORD r; seh_frame *f; int level; };
+static EXCEPTION_DISPOSITION CDECL unwind_marker_handler(EXCEPTION_RECORD *, EXCEPTION_REGISTRATION_RECORD *, CONTEXT *, void *)
+{
+    return ExceptionContinueSearch;   /* only a marker: exceptions and unwinds pass through */
+}
+static EXCEPTION_REGISTRATION_RECORD **chain_slot(void) { return (EXCEPTION_REGISTRATION_RECORD **)(tt_teb() + TEB_ExceptionList); }
 /* run the __finally blocks from the current level down to (excluding) 'stop' */
 static void local_unwind(seh_frame *f, const scope_entry *table, int stop, int top)
 {
+    unwind_marker m;
+    m.r.Next = *chain_slot(); m.r.Handler = unwind_marker_handler; m.f = f; m.level = f->trylevel;
+    *chain_slot() = &m.r;
     while (f->trylevel != top && f->trylevel != stop) {
         const scope_entry *e = &table[f->trylevel];
-        f->trylevel = e->prev;
+        f->trylevel = m.level = e->prev;
         if (!e->filter && e->handler) call_ebp_func(e->handler, frame_ebp(f));
     }
+    *chain_slot() = m.r.Next;
 }
 extern "C" void tt_cxx_destroy_thrown(const EXCEPTION_RECORD *rec);
 /* eh4: _except_handler4 destroys a C++ exception object before it unwinds to an __except; _except_handler3 does not */
@@ -195,7 +211,12 @@ static CDECL void tt__local_unwind4(ULONG_PTR *cookie, seh_frame *f, int tryleve
     local_unwind(f, t->rec, trylevel, -2);
 }
 static CDECL void tt__global_unwind2(EXCEPTION_REGISTRATION_RECORD *f) { tt_RtlUnwind(f, NULL, NULL, NULL); }
-static CDECL int tt__abnormal_termination(void) { return 0; }
+static CDECL int tt__abnormal_termination(void)
+{
+    const unwind_marker *m = (const unwind_marker *)*chain_slot();
+    void *h;   /* the head is the program's: peek it; with our handler it is our marker */
+    return (uintptr_t)m != (uintptr_t)-1 && tt_peek_ptr(&m->r.Handler, &h) && h == (void *)unwind_marker_handler && m->f->trylevel == m->level;
+}
 
 /* ------------------------------------------------------------------ C++ */
 
@@ -284,9 +305,26 @@ struct catch_entry {
     bool rethrown;                            /* "throw;" passed the object on to another catch */
     void *saved_esp;                          /* the frame's saved-esp slot at its start (see cxx_frame_handler) */
 };
-constexpr int MAX_CATCH = 24;
-static __thread catch_entry cstack[MAX_CATCH];
+/* as src/cxx_eh64.cpp: a block reserved at a thread's first catch, committed as deeper catches touch it, never
+ * moved, unmapped at thread exit (bug: a fixed 24 entries, terminate at the 25th catch block running at once) */
+constexpr int MAX_CATCH = 4096;   /* 448 KiB of address space; a 1 MiB stack ends far earlier */
+static __thread catch_entry *cstack;
 static __thread int cdepth;
+static pthread_key_t cstack_key;
+__attribute__((constructor)) static void cstack_key_init()
+{
+    pthread_key_create(&cstack_key, [](void *p) { munmap(p, MAX_CATCH * sizeof(catch_entry)); cstack = nullptr; });
+}
+static bool catch_room()
+{
+    if (cdepth >= MAX_CATCH) return false;
+    if (__builtin_expect(cstack != nullptr, 1)) return true;
+    void *p = mmap(nullptr, MAX_CATCH * sizeof(catch_entry), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (p == MAP_FAILED) return false;
+    cstack = (catch_entry *)p;
+    pthread_setspecific(cstack_key, p);
+    return true;
+}
 static EXCEPTION_RECORD *current_rec(void) { return cdepth ? &cstack[cdepth - 1].rec : NULL; }
 static void destroy_object(const EXCEPTION_RECORD *r)
 {
@@ -463,7 +501,7 @@ extern "C" EXCEPTION_DISPOSITION cxx_frame_handler(EXCEPTION_RECORD *rec, cxx_fr
                 if (o.frame == (uintptr_t)f && o.d == d && !(tb->start_level > o.end_level && tb->start_level <= o.catch_level)) saved_esp = o.saved_esp;
             }
             retire_dead((uintptr_t)f, tb->start_level, cxx ? (ULONG_PTR)object : 0);
-            if (cdepth >= MAX_CATCH) crt_terminate();
+            if (!catch_room()) crt_terminate();
             catch_entry &e = cstack[cdepth++];
             e.rec = *rec; e.ctx = ctx; e.frame = (uintptr_t)f; e.d = d; e.rethrown = false; e.saved_esp = saved_esp;
             e.start_level = tb->start_level; e.end_level = tb->end_level; e.catch_level = tb->catch_level;
@@ -581,7 +619,8 @@ extern "C" void tt_cxx_throw32(void *obj, const void *throw_info) { tt__CxxThrow
 
 TT_EXPORTS("msvcrt", eh32,
     TT_X(_except_handler3), { "_except_handler2", (void *)tt__except_handler3 }, TT_X(_except_handler4_common),
-    TT_X(_local_unwind2), TT_X(_local_unwind4), TT_X(_global_unwind2), TT_X(_abnormal_termination), TT_X(_EH_prolog),
+    TT_X(_local_unwind2), TT_X(_local_unwind4), TT_X(_global_unwind2), TT_X(_abnormal_termination),
+    { "__intrinsic_abnormal_termination", (void *)tt__abnormal_termination }, TT_X(_EH_prolog),
     TT_X(_CxxThrowException), TT_X(__CxxFrameHandler), { "__CxxFrameHandler2", (void *)tt___CxxFrameHandler },
     { "__CxxFrameHandler3", (void *)tt___CxxFrameHandler }, TT_X(__CxxDetectRethrow), TT_X(__CxxExceptionFilter),
     TT_X(__CxxQueryExceptionSize), TT_X(__uncaught_exception), TT_X(__uncaught_exceptions), TT_X(__processing_throw),

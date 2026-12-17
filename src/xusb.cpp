@@ -271,6 +271,8 @@ BOOL xusb_ioctl(tt_xusbh *h, DWORD code, void *in, DWORD in_len, void *out_, DWO
     if ((code >> 16) != 0x8000) return fail(ERROR_INVALID_FUNCTION_);
     DWORD acc = (code >> 14) & 3;   /* FILE_READ_ACCESS 1, FILE_WRITE_ACCESS 2 */
     if (((acc & 1) && !h->rd) || ((acc & 2) && !h->wr)) return fail(ERROR_ACCESS_DENIED);
+    NTSTATUS pst = 0;   /* the I/O manager probes the buffers after the access check (bug: DeviceIoControl faulted in here) */
+    if ((in && in_len && !tt_probe_read_range(in, in_len, &pst)) || (out && out_len && !tt_probe_write_range(out, out_len, &pst))) return fail(998 /* ERROR_NOACCESS */);
     tt_joy_info j;
     bool present = tt_joy_info_of(h->joy, &j) && j.xinput_slot >= 0;
     WORD ver = 0; BYTE index = 0;

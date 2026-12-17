@@ -188,6 +188,11 @@ HANDLE tt_disk_open(const char *path, DWORD access)
 /* DeviceIoControl on a disk or volume handle; false with the Win32 error set */
 BOOL tt_disk_ioctl(tt_object *o, DWORD code, const void *in, DWORD inl, void *out, DWORD outl, DWORD *ret, void *ov)
 {
+    NTSTATUS pst = 0;   /* the I/O manager probes the buffers before the driver sees them (bug: DeviceIoControl faulted in here) */
+    if ((in && inl && !tt_probe_read_range(in, inl, &pst)) || (out && outl && !tt_probe_write_range(out, outl, &pst))) {
+        if (ret) *ret = 0;
+        tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE;
+    }
     DWORD n = 0, err = 0;
     uint16_t which = o->u.file.disk;
     bool volume = which < 0x100;

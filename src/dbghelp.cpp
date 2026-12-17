@@ -4721,6 +4721,8 @@ struct KDHELP64_ { DWORD64 Thread; DWORD ThCallbackStack, ThCallbackBStore, Next
 struct STACKFRAME64_ { ADDRESS64_ AddrPC, AddrReturn, AddrFrame, AddrStack, AddrBStore; void *FuncTableEntry; DWORD64 Params[4];
                        BOOL Far, Virtual; DWORD64 Reserved[3]; KDHELP64_ KdHelp; };
 struct STACKFRAME_EX_ { STACKFRAME64_ f; DWORD StackFrameSize, InlineFrameContext; };
+/* Windows' sizes on both architectures (i386: DWORD64 8-aligned, include/titania.h); StackWalkEx checks StackFrameSize */
+static_assert(sizeof(KDHELP64_) == 112 && sizeof(STACKFRAME64_) == 264 && sizeof(STACKFRAME_EX_) == 272, "STACKFRAME64 ABI");
 typedef BOOL (WINAPI *read_mem_t)(HANDLE, DWORD64, void *, DWORD, DWORD *);
 bool read_mem(HANDLE process, read_mem_t rd, DWORD64 addr, void *buf, DWORD n)
 {
@@ -4915,6 +4917,7 @@ struct ADDRESS_ { DWORD Offset; WORD Segment; DWORD Mode; };
 struct KDHELP_ { DWORD Thread, ThCallbackStack, NextCallback, FramePointer, KiCallUserMode, KeUserCallbackDispatcher, SystemRangeStart, ThCallbackBStore,
                  KiUserExceptionDispatcher, StackBase, StackLimit, Reserved[5]; };
 struct STACKFRAME_ { ADDRESS_ AddrPC, AddrReturn, AddrFrame, AddrStack; void *FuncTableEntry; DWORD Params[4]; BOOL Far, Virtual; DWORD Reserved[3]; KDHELP_ KdHelp; ADDRESS_ AddrBStore; };
+static_assert(sizeof(STACKFRAME_) == 164, "STACKFRAME ABI");
 typedef BOOL (WINAPI *read_mem32_t)(HANDLE, DWORD, void *, DWORD, DWORD *);
 static WINAPI BOOL tt_StackWalk(DWORD machine, HANDLE process, HANDLE thread, STACKFRAME_ *f, void *ctx, read_mem32_t rd, void *fta, void *gmb, void *tr)
 {

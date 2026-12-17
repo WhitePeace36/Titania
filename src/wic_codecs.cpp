@@ -1638,13 +1638,15 @@ static HRESULT bmp_write(std::vector<BYTE> &out, EncFrame &f)
     bool bf = *f.pf->guid == GUID_WICPixelFormat16bppBGR565;
     UINT ncol = (f.pf->flags & PF_INDEXED) ? std::min<UINT>((UINT)f.pal.size(), 256u) : 0;
     UINT hsize = v5 ? 124 : 40, extra = bf ? 12 : 0;
-    UINT rstride = ((f.w * bpp + 31) / 32) * 4;
-    uint64_t off = 14 + hsize + extra + ncol * 4, total = off + (uint64_t)rstride * f.h;
-    if (total > 0xffffffffull) return WINCODEC_ERR_IMAGESIZEOUTOFRANGE;
+    /* 64-bit: w * bpp passes 2^32 for wide frames (bug: the stride wrapped, the sizes in the headers were wrong and Commit
+     * reported success); biWidth is a LONG */
+    uint64_t rstride = (((uint64_t)f.w * bpp + 31) / 32) * 4;
+    uint64_t off = 14 + hsize + extra + ncol * 4, total = off + rstride * f.h;
+    if (total > 0xffffffffull || f.w > 0x7fffffffu) return WINCODEC_ERR_IMAGESIZEOUTOFRANGE;
     out.reserve((size_t)total);
     out.push_back('B'); out.push_back('M'); put32(out, (uint32_t)total); put32(out, 0); put32(out, (uint32_t)off);
     put32(out, hsize); put32(out, f.w); put32(out, f.h); put16(out, 1); put16(out, (uint16_t)bpp);
-    put32(out, v5 || bf ? 3 : 0); put32(out, rstride * f.h);
+    put32(out, v5 || bf ? 3 : 0); put32(out, (uint32_t)(rstride * f.h));
     put32(out, dpi_scale_u32(f.dx, 1.0 / 0.0254)); put32(out, dpi_scale_u32(f.dy, 1.0 / 0.0254));
     put32(out, ncol); put32(out, ncol);
     if (v5) {

@@ -2662,3 +2662,11 @@ src/user32_geom.cpp       ^(window|dshow|wave_1027_sweep77_78)\b
 src/sync.cpp              ^(sync|wave_968|wave_1027_sweep77_78)\b
 src/msacm.cpp             ^(msacm|wave_1027_sweep77_78)\b
 src/crypt32.cpp           ^(crypt32|wave_1027_sweep77_78)\b
+tests/wave_1029_audit32_33.c ^wave_1029_audit32_33\b
+src/cxx_eh64.cpp          ^(cxxeh64|wave_1029_audit32_33)\b
+src/msvcrt_eh32.cpp       ^(cxxeh64|p3_crt_456|wave_1029_audit32_33)\b
+src/msvcrt_mbcs.cpp       ^(crtext|wave_1029_audit32_33)\b
+src/msvcrt_io.cpp         ^(crt|wave_1029_audit32_33)\b
+src/hid.cpp               ^(hid|wave_1029_audit32_33)\b
+src/xusb.cpp              ^(xusb|gameinput|wave_1029_audit32_33)\b
+src/wic_codecs.cpp        ^(wic|wic_conf_603|wave_1029_audit32_33)\b

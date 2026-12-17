@@ -439,9 +439,17 @@ static CDECL unsigned char *tt__mbsspnp(const unsigned char *s, const unsigned c
 static CDECL unsigned char *tt__mbspbrk(const unsigned char *s, const unsigned char *set)
 {
     if (!s || !set) return (unsigned char *)fail_null(EINVAL_);
-    for (; *s; s += lead(*s) ? 2 : 1)
-        for (const unsigned char *p = set; *p; p += lead(*p) ? 2 : 1)
-            if (*p == *s && (!lead(*p) || p[1] == s[1])) return (unsigned char *)s;
+    /* as msvcrt.dll's (_mbscspn returning a pointer): a set ending in a lone lead byte matches any character, a lone
+     * lead byte ends the string (bug: both stepped over the terminator and read past the caller's buffer) */
+    for (; *s; s++) {
+        for (const unsigned char *p = set; *p; p++) {
+            if (lead(*p)) {
+                if (!p[1] || (p[0] == s[0] && p[1] == s[1])) return (unsigned char *)s;
+                p++;
+            } else if (*p == *s) return (unsigned char *)s;
+        }
+        if (lead(*s) && !*++s) break;
+    }
     return nullptr;
 }
 namespace {

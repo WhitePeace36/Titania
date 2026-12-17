@@ -1741,6 +1741,10 @@ BOOL tt_hid_write(tt_object *o, const void *buf, DWORD n, DWORD *written, void *
     if (written) *written = 0;
     if (h->fd < 0) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     if (!n) { tt_set_last_error(1784 /* ERROR_INVALID_USER_BUFFER */); return FALSE; }
+    NTSTATUS pst = 0;   /* the I/O manager probes the buffer: an error, not a fault in here (as tt_hid_read) */
+    if ((ov && !tt_is_nt_req(ov) && !tt_probe_write_range(ov, sizeof(OVL), &pst)) || !tt_probe_read_range(buf, n, &pst)) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE;
+    }
     const uint8_t *b = (const uint8_t *)buf;
     uint32_t L = h->len[1];
     if (!has_id(h->ids[1], b[0]) || n < L || !L) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -1787,6 +1791,12 @@ static BOOL put_string(const char *s, void *out, DWORD out_len, DWORD *ret)
 static BOOL hid_ioctl(tt_hidh *h, DWORD code, void *in, DWORD in_len, void *out, DWORD out_len, DWORD *ret)
 {
     *ret = 0;
+    /* the I/O manager probes the buffers before hidclass sees the request: a bad one is ERROR_NOACCESS (bug: a fault
+     * inside Titania); a missing one gets each request's own error below */
+    NTSTATUS pst = 0;
+    if ((in && in_len && !tt_probe_read_range(in, in_len, &pst)) || (out && out_len && !tt_probe_write_range(out, out_len, &pst))) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE;
+    }
     tt_hid_dev *d = tt_hid_get(h->dev);
     tt_hid_coll *c = &d->coll[h->coll];
     switch (code) {
@@ -1805,8 +1815,6 @@ static BOOL hid_ioctl(tt_hidh *h, DWORD code, void *in, DWORD in_len, void *out,
         return TRUE;
     case IOCTL_GET_NUM_DEVICE_INPUT_BUFFERS: {
         if (!out || out_len < 4) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-        NTSTATUS pst = 0;
-        if (!tt_probe_write_range(out, 4, &pst)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
         ULONG nbuf;
         pthread_mutex_lock(&h->m); nbuf = h->nbuf; pthread_mutex_unlock(&h->m);
         memcpy(out, &nbuf, 4);
@@ -1889,6 +1897,8 @@ static BOOL hid_ioctl(tt_hidh *h, DWORD code, void *in, DWORD in_len, void *out,
 BOOL tt_hid_ioctl(tt_object *o, DWORD code, void *in, DWORD in_len, void *out, DWORD out_len, DWORD *ret, void *ov)
 {
     DWORD n = 0;
+    NTSTATUS pst = 0;
+    if (ov && !tt_is_nt_req(ov) && !tt_probe_write_range(ov, sizeof(OVL), &pst)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     BOOL ok = hid_ioctl(o->u.file.hid, code, in, in_len, out, out_len, &n);
     if (ret) *ret = n;
     if (ok && ov) tt_overlapped_complete(o, ov, 0, n, true);
@@ -1965,12 +1975,16 @@ struct HIDD_CONFIGURATION { void *cookie; HID_DRIVER_CONFIG cfg; };
 static WINAPI BOOLEAN tt_HidD_GetConfiguration(HANDLE f, HIDD_CONFIGURATION *c, ULONG n)
 {
     if (!c || n != sizeof *c) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(c, sizeof *c, &pst)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (!hidd_ioctl(f, IOCTL_HID_GET_DRIVER_CONFIG, NULL, 0, &c->cfg, sizeof c->cfg)) return FALSE;
     c->cookie = (void *)&tt_HidD_GetConfiguration;   /* hid.dll's mark: Set takes only what Get filled */
     return TRUE;
 }
 static WINAPI BOOLEAN tt_HidD_SetConfiguration(HANDLE f, HIDD_CONFIGURATION *c, ULONG n)
 {
+    NTSTATUS pst = 0;
+    if (c && n == sizeof *c && !tt_probe_read_range(c, sizeof *c, &pst)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (!c || n != sizeof *c || c->cookie != (void *)&tt_HidD_GetConfiguration || c->cfg.Size != sizeof c->cfg) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
     }

@@ -113,11 +113,14 @@ struct catch_entry {
     int start_level, end_level, catch_level;
     bool rethrown, fh4;
 };
-constexpr int MAX_CATCH = 24;
-/* the entries live in a block mapped at a thread's first catch, not in static TLS (34 KiB of it, carved
- * out of every thread stack: build/titania's TLS limit). mmap takes no lock, so the catch path may map it
+/* Windows' only limit on catch blocks running at once is stack space (bug: terminate at the 25th, e.g. a
+ * script engine's error handler calling back into script that throws and catches again). The entries live
+ * in a block reserved at a thread's first catch (MAP_NORESERVE: pages are committed as deeper catches touch
+ * them), not in static TLS (carved out of every thread stack: build/titania's TLS limit). The block never
+ * moves: __current_exception hands out pointers into it. mmap takes no lock, so the catch path may map it
  * wherever an exception is dispatched; the key's destructor unmaps it at thread exit. cstack is valid
  * whenever cdepth > 0. */
+constexpr int MAX_CATCH = 4096;   /* under 6 MiB of address space; a 1 MiB stack ends far earlier */
 __thread catch_entry *cstack;
 __thread int cdepth;
 pthread_key_t cstack_key;
@@ -130,7 +133,7 @@ bool catch_room()
 {
     if (cdepth >= MAX_CATCH) return false;
     if (__builtin_expect(cstack != nullptr, 1)) return true;
-    void *p = mmap(nullptr, MAX_CATCH * sizeof(catch_entry), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void *p = mmap(nullptr, MAX_CATCH * sizeof(catch_entry), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (p == MAP_FAILED) return false;
     cstack = (catch_entry *)p;
     pthread_setspecific(cstack_key, p);
