@@ -193,15 +193,14 @@ tt::IUnknown *tt_com_remote_class(const GUID &clsid, const GUID &iid, long *apt,
     tt::IUnknown *obj = nullptr;
     DWORD cookie = 0;
     bool unpublish = false;
-    if (!local_suspended)
-        for (reg_class &c : classes) {
-            if (c.revoked || !(c.clsid == clsid) || !(c.ctx & CLSCTX_LOCAL_SERVER) || (c.flags & REGCLS_SUSPENDED) || c.used) continue;
-            if ((c.flags & (REGCLS_MULTIPLEUSE | REGCLS_MULTI_SEPARATE)) == REGCLS_SINGLEUSE) c.used = true;
-            c.in_use++;
-            obj = c.obj; cookie = c.cookie; *apt = c.apt;
-            unpublish = !local_registered_locked(clsid);
-            break;
-        }
+    for (reg_class &c : classes) {
+        if (!active_locked(c) || !(c.clsid == clsid) || !(c.ctx & CLSCTX_LOCAL_SERVER)) continue;
+        if ((c.flags & (REGCLS_MULTIPLEUSE | REGCLS_MULTI_SEPARATE)) == REGCLS_SINGLEUSE) c.used = true;
+        c.in_use++;
+        obj = c.obj; cookie = c.cookie; *apt = c.apt;
+        unpublish = !local_registered_locked(clsid);
+        break;
+    }
     pthread_mutex_unlock(&classes_lock);
     if (obj) {
         obj->AddRef();

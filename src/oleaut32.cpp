@@ -131,7 +131,7 @@ static WINAPI INT tt_SysReAllocStringLen(BSTR *old, const WCHAR *s, UINT n)
     bool inside = s && *old && off <= obytes;
     BSTR b = tt_SysAllocStringLen(inside ? nullptr : s, n);
     if (!b) return FALSE;
-    if (inside) memcpy(b, s, n < (obytes - off) / 2 ? (size_t)n * 2 : (obytes - off) & ~(size_t)1);
+    if (inside) { size_t avail = obytes - off; memcpy(b, s, (size_t)n * 2 < avail ? (size_t)n * 2 : avail); }
     tt_SysFreeString(*old); *old = b;
     return TRUE;
 }
@@ -664,6 +664,8 @@ extern "C" WINAPI HRESULT tt_VariantChangeTypeEx(VARIANT *dst, const VARIANT *sr
         if (s.vt == VT_DECIMAL) { BSTR t = nullptr; if ((hr = tt_ole_bstr_from_dec(&s.decVal, 0x409, &t)) >= 0) { hr = tt_ole_cy_from_str(t, 0x409, &r.cyVal); tt_SysFreeString(t); } break; }
         if ((hr = to_num(&s, &n, lcid)) >= 0) {
             if (!n.is_int) hr = tt_ole_cy_from_r8(n.d, &r.cyVal);
+            /* VarCyFromI8 caps at +/-922337203685476; VarCyFromUI8 (below INT64_MAX) at +922337203685477 */
+            else if (s.vt == VT_I8 && (n.i > 922337203685476LL || n.i < -922337203685476LL)) hr = DISP_E_OVERFLOW;
             else if (__builtin_mul_overflow(n.i, (int64_t)10000, &r.cyVal.int64)) hr = DISP_E_OVERFLOW;
         }
         break;

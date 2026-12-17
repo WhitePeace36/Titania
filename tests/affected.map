@@ -2985,7 +2985,7 @@ src/cryptnet.cpp          ^(wintrust_cryptnet|wave_1061_wine_conf_crypt32)\b
 src/crypt_msg.cpp         ^(crypt32|authenticode|wave_1061_wine_conf_crypt32)\b
 # wave_1073: Wine ole32:compobj/marshal + oleaut32:vartype conformance (CY exactness, BSTR realloc aliasing, StdFont registry, suspended class objects)
 tests/wave_1073_wine_conf_ole_rpc.c ^wave_1073_wine_conf_ole_rpc\b
-src/oleaut32.cpp          ^(oleaut32|wave_1073_wine_conf_ole_rpc)\b
+src/oleaut32.cpp          ^(oleaut32|com_conformance_586|wave_1073_wine_conf_ole_rpc)\b
 src/oleaut32_num.cpp      ^(oleaut32|wave_1073_wine_conf_ole_rpc)\b
 src/oleaut32_var.cpp      ^(oleaut32|wave_1073_wine_conf_ole_rpc)\b
 src/ole32_ole.cpp         ^(comrt|com_conformance_586|wave_1073_wine_conf_ole_rpc)\b

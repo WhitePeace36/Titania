@@ -66,12 +66,22 @@ static void test_change_type(void)
 {
     VARIANT s, d; HRESULT hr;
     VariantInit(&s); VariantInit(&d);
-    V_VT(&s) = VT_I8; V_I8(&s) = 922337203685477LL;
+    /* VarCyFromI8 caps at +/-922337203685476 (vartype.c:3311), VarCyFromUI8 at +922337203685477 */
+    V_VT(&s) = VT_I8; V_I8(&s) = 922337203685476LL;
     hr = VariantChangeType(&d, &s, 0, VT_CY);
-    CHECK(hr == S_OK && V_CY(&d).int64 == 9223372036854770000LL, "I8->CY hr %#lx %lld", hr, V_CY(&d).int64);
-    V_I8(&s) = 922337203685478LL;
+    CHECK(hr == S_OK && V_CY(&d).int64 == 9223372036854760000LL, "I8->CY hr %#lx %lld", hr, V_CY(&d).int64);
+    V_I8(&s) = -922337203685476LL;
+    hr = VariantChangeType(&d, &s, 0, VT_CY);
+    CHECK(hr == S_OK && V_CY(&d).int64 == -9223372036854760000LL, "-I8->CY hr %#lx %lld", hr, V_CY(&d).int64);
+    V_I8(&s) = 922337203685477LL;
     hr = VariantChangeType(&d, &s, 0, VT_CY);
     CHECK(hr == DISP_E_OVERFLOW, "I8->CY overflow hr %#lx", hr);
+    V_I8(&s) = -922337203685477LL;
+    hr = VariantChangeType(&d, &s, 0, VT_CY);
+    CHECK(hr == DISP_E_OVERFLOW, "-I8->CY overflow hr %#lx", hr);
+    V_VT(&s) = VT_UI8; V_UI8(&s) = 922337203685477ULL;
+    hr = VariantChangeType(&d, &s, 0, VT_CY);
+    CHECK(hr == S_OK && V_CY(&d).int64 == 9223372036854770000LL, "UI8->CY hr %#lx %lld", hr, V_CY(&d).int64);
     V_VT(&s) = VT_I4; V_I4(&s) = -7;
     hr = VariantChangeType(&d, &s, 0, VT_CY);
     CHECK(hr == S_OK && V_CY(&d).int64 == -70000, "I4->CY hr %#lx %lld", hr, V_CY(&d).int64);
@@ -102,6 +112,11 @@ static void test_realloc_string(void)
     CHECK(SysReAllocStringLen(&b, b, 6) == TRUE && SysStringLen(b) == 6 && !memcmp(b, L"st", 4) && !b[6], "grow from 2");
     CHECK(SysReAllocString(&b, b) == TRUE && SysStringLen(b) == 2 && !memcmp(b, L"st", 6), "SysReAllocString(&b, b)");
     CHECK(SysReAllocStringLen(&b, L"other", 5) == TRUE && !memcmp(b, L"other", 12), "an unrelated source");
+    SysFreeString(b);
+    /* an odd-byte binary BSTR keeps its last byte when grown from itself */
+    b = SysAllocStringByteLen("abc", 3);
+    CHECK(b != NULL && SysStringByteLen(b) == 3, "SysAllocStringByteLen");
+    CHECK(SysReAllocStringLen(&b, b, 1000000) == TRUE && !memcmp(b, "abc", 3), "odd-byte grow lost its tail");
     SysFreeString(b);
 }
 
