@@ -347,7 +347,7 @@ static void module_refs(const tt_module *m, std::vector<tt_module *> &out)
 }
 /* m is unlinked and about to be freed: no live module may keep a pointer to it. Only a program that called FreeLibrary
  * once too often frees a DLL another still imports; its entries go, so a later unload or collect never touches it. */
-static void drop_refs_to(tt_module *m)
+void tt_loader::drop_refs_to(tt_module *m)
 {
     for (tt_module *x = tt_modules; x; x = x->next) {
         int k = 0;
@@ -357,6 +357,15 @@ static void drop_refs_to(tt_module *m)
         for (int i = 0; i < x->nfwd_deps; i++) if (x->fwd_deps[i] != m) x->fwd_deps[k++] = x->fwd_deps[i];
         x->nfwd_deps = k;
     }
+}
+
+/* the struct of an unlinked module goes. TITANIA_LOADER_POISON=1 (tests/unload.c) overwrites it with a poison pattern
+ * and keeps it, so a lookup that still touched a freed module would crash instead of reading what malloc left there */
+void tt_loader::module_free(tt_module *m)
+{
+    static const bool poison = getenv("TITANIA_LOADER_POISON") != NULL;
+    if (poison) memset((void *)m, 0xA5, sizeof *m);
+    else free(m);
 }
 
 /* after the detach: the module leaves the lists, gives back its TLS slot and is unmapped, then releases what it held
@@ -388,14 +397,8 @@ static void finish_unload(tt_module *m, const std::vector<tt_module *> &unit)
         }
         pthread_mutex_unlock(&tls_lock);
     }
-    /* the struct goes now; the rest works on a copy. TITANIA_LOADER_POISON=1 (tests/unload.c)
-     * overwrites it with a poison pattern and keeps it, so a lookup that still touched a freed module
-     * would crash instead of reading what malloc left there */
-    tt_module c = *m;
-    static int poison = -1;
-    if (poison < 0) poison = getenv("TITANIA_LOADER_POISON") ? 1 : 0;
-    if (poison) memset((void *)m, 0xA5, sizeof *m);
-    else free(m);
+    tt_module c = *m;   /* the struct goes now; the rest works on a copy */
+    module_free(m);
     for (tt_module *dep : deps) release_and_collect(dep);
     free(c.import_deps);
     free(c.fwd_deps);

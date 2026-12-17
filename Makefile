@@ -881,7 +881,7 @@ $(BUILD)/tests/redist_msxml.exe: tests/redist_msxml.c tests/redist_msxml_srv.c |
 	$(MINGW) -O2 -shared -static -Wl,--kill-at -o $(BUILD)/tests/redist_msxml_srv.dll tests/redist_msxml_srv.c
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS)
 # DLL unloading: a DLL importing another one, a DLL forwarding exports to it
-$(BUILD)/tests/unload.exe: tests/unload.c $(BUILD)/tests/unload_dll.dll $(BUILD)/tests/unload_fwd.dll $(BUILD)/tests/unload_cyc_a.dll $(BUILD)/tests/unload_cyc_b.dll | $(BUILD)/tests
+$(BUILD)/tests/unload.exe: tests/unload.c $(BUILD)/tests/unload_dll.dll $(BUILD)/tests/unload_fwd.dll $(BUILD)/tests/unload_cyc_a.dll $(BUILD)/tests/unload_cyc_b.dll $(BUILD)/tests/unload_fc_a.dll $(BUILD)/tests/unload_fc_b.dll $(BUILD)/tests/unload_fc_c.dll | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS)
 # a cycle: unload_cyc_a.dll and unload_cyc_b.dll import each other, through import libraries dlltool makes first
 $(BUILD)/tests/libunload_cyc_%.a: | $(BUILD)/tests
@@ -890,6 +890,15 @@ $(BUILD)/tests/unload_cyc_a.dll: tests/unload_cyc.c $(BUILD)/tests/libunload_cyc
 	$(MINGW) -O2 -shared -static -DSELF=a -DPEER=b -o $@ $< -L$(BUILD)/tests -lunload_cyc_b
 $(BUILD)/tests/unload_cyc_b.dll: tests/unload_cyc.c $(BUILD)/tests/libunload_cyc_a.a | $(BUILD)/tests
 	$(MINGW) -O2 -shared -static -DSELF=b -DPEER=a -o $@ $< -L$(BUILD)/tests -lunload_cyc_a
+# a failed load in a cycle: unload_fc_a.dll imports b and the missing x (b first), b imports a and c, c imports b
+$(BUILD)/tests/libunload_fc_%.a: | $(BUILD)/tests
+	printf 'LIBRARY unload_fc_%s.dll\nEXPORTS\nfc_%s\n' $* $* > $(@:.a=.def) && $(DLLTOOL) -d $(@:.a=.def) -l $@
+$(BUILD)/tests/unload_fc_a.dll: tests/unload_fc.c $(BUILD)/tests/libunload_fc_b.a $(BUILD)/tests/libunload_fc_x.a | $(BUILD)/tests
+	$(MINGW) -O2 -shared -static -DSELF=a -DIMP1=b -DIMP2=x -o $@ $< -L$(BUILD)/tests -lunload_fc_b -lunload_fc_x
+$(BUILD)/tests/unload_fc_b.dll: tests/unload_fc.c $(BUILD)/tests/libunload_fc_a.a $(BUILD)/tests/libunload_fc_c.a | $(BUILD)/tests
+	$(MINGW) -O2 -shared -static -DSELF=b -DIMP1=a -DIMP2=c -o $@ $< -L$(BUILD)/tests -lunload_fc_a -lunload_fc_c
+$(BUILD)/tests/unload_fc_c.dll: tests/unload_fc.c $(BUILD)/tests/libunload_fc_b.a | $(BUILD)/tests
+	$(MINGW) -O2 -shared -static -DSELF=c -DIMP1=b -o $@ $< -L$(BUILD)/tests -lunload_fc_b
 $(BUILD)/tests/user32_hooks.exe: tests/user32_hooks.c $(BUILD)/tests/unload_dep.dll | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS)
 $(BUILD)/tests/wndproc_image_575.exe: tests/wndproc_image_575.c | $(BUILD)/tests

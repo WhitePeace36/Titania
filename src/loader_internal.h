@@ -161,6 +161,8 @@ void module_unlink(tt_module *m);
 void notify_dll(tt_module *m, ULONG reason);
 void protect_sections(tt_module *m);
 void release_module(tt_module *m);
+void module_free(tt_module *m);   /* free an unlinked module's struct (poisoned and kept under TITANIA_LOADER_POISON) */
+void drop_refs_to(tt_module *m);   /* m unlinked, about to be freed: remove it from every live module's import_deps/fwd_deps */
 void release_and_collect(tt_module *m);   /* release_module, then unload a cycle the reference alone kept */
 extern unsigned module_releases;   /* release_module calls (loader lock): did a callback give a reference back? */
 void release_snapshot(const std::vector<tt_module *> &snap, unsigned rel0);

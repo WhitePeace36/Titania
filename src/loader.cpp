@@ -4585,8 +4585,7 @@ tt_module *tt_load_library(const char *name, DWORD *err)
                 tt_share_image_remove(m->base);   /* the file is free again */
                 module_unlink(m);
                 modlist_synchronize();
-                for (int i = 0; i < m->nimport_deps; i++) release_module(m->import_deps[i]);
-                free(m->import_deps); m->import_deps = NULL; m->nimport_deps = 0;
+                drop_refs_to(m);   /* a cycle member it loaded (B in A->B->A) recorded m in its import_deps */
                 for (int i = 0; i < m->nfwd_deps; i++) release_module(m->fwd_deps[i]);
                 free(m->fwd_deps); m->fwd_deps = NULL; m->nfwd_deps = 0;
                 tt_memory_unregister(m->base);
@@ -4595,7 +4594,7 @@ tt_module *tt_load_library(const char *name, DWORD *err)
                 free(m->ldr);
                 free(m->unix_path);
                 free(m->win_path);
-                free(m);
+                module_free(m);
                 pthread_mutex_unlock(&tt_loader_lock); *err = ierr; return NULL;
             }
             if (!skip_imports) tls_register(m);   /* before protect_sections: AddressOfIndex may lie in a read-only section; unresolved imports: no TLS callbacks either */

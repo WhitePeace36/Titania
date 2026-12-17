@@ -212,6 +212,18 @@ static void cycle_tests(void)
     call = a ? (fn_t)GetProcAddress(a, "cyc_call") : NULL;
     CHECK(call && call() == 11);
 }
+/* a -> b, x (missing); b -> a, c; c -> b. bug: a failed load freed a while b, loaded on the way, still listed it as an
+ * import, so initialising or unloading b used the freed module (with TITANIA_LOADER_POISON: b's load failed) */
+static void failed_cycle_test(void)
+{
+    SetLastError(0);
+    CHECK(!LoadLibraryA("unload_fc_a.dll") && GetLastError() == ERROR_MOD_NOT_FOUND && !GetModuleHandleA("unload_fc_a.dll"));
+    SetLastError(0);
+    HMODULE b = LoadLibraryA("unload_fc_b.dll");
+    /* Windows rolls b and c back with a, so b's load fails on x again; Titania keeps them, then b must load cleanly */
+    if (b) CHECK(FreeLibrary(b) && !GetModuleHandleA("unload_fc_b.dll") && !GetModuleHandleA("unload_fc_c.dll"));
+    else CHECK(GetLastError() == ERROR_MOD_NOT_FOUND);
+}
 
 int main(void)
 {
@@ -405,6 +417,7 @@ int main(void)
 #endif
 
     cycle_tests();
+    failed_cycle_test();
 
     /* failures */
     SetLastError(0);
