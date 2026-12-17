@@ -210,7 +210,7 @@ def run_suite(a, suite, jobs):
             os.remove(a.out)
         sys.exit('%d programs did not start, no TSV written: %s' % (len(missing), ' '.join(missing)))
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
-    with open(a.out, 'w', newline='\n') as f:
+    with open(a.out, 'w', encoding='utf-8', newline='\n') as f:
         f.write('%s suite=%s arch=%s os=%s\n' % (HEADER, suite, a.arch,
                 platform.version() if os.name == 'nt' else 'titania'))
         f.writelines('%s\t%s\t-\t-\t%s\n' % r for r in rows)
@@ -246,7 +246,7 @@ def cmd_run_sqlite(a):
 def load(path):
     """-> {key: (status, detail)} in file order"""
     rows = {}
-    with open(path, errors='replace') as f:
+    with open(path, encoding='utf-8', errors='replace') as f:
         if not f.readline().startswith(HEADER + ' '):
             sys.exit('%s: not a run_upstream.py TSV (no "%s" header)' % (path, HEADER))
         for line in f:
@@ -385,10 +385,10 @@ def selftest():
 
     with tempfile.TemporaryDirectory() as tmp:
         tsv = os.path.join(tmp, 'w.tsv')
-        with open(tsv, 'w') as f:
+        with open(tsv, 'w', encoding='utf-8') as f:
             f.write(HEADER + ' suite=go arch=x64 os=10.0.26100\ngo.os.A\tPASS\t-\t-\t-\ngo.os.B\tSKIP\t-\t-\twhy\n')
         assert load(tsv) == {'go.os.A': ('PASS', '-'), 'go.os.B': ('SKIP', 'why')}
-        with open(tsv, 'w') as f:     # a win-probe TSV: other statuses
+        with open(tsv, 'w', encoding='utf-8') as f:     # a win-probe TSV: other statuses
             f.write('#oracle v2 suite=go arch=x64 os=10.0.26100\ngo.os.A\tOK\t-\t-\t-\n')
         try:
             load(tsv)
@@ -409,7 +409,7 @@ def selftest():
         log = os.path.join(tmp, 'p.log')
         py = [sys.executable, '-I', '-c']
         assert run_prog(py + ['import os, sys; print(os.listdir(".")); sys.exit(3)'], log, 10) == (3, False)
-        with open(log) as f:
+        with open(log, encoding='utf-8', errors='replace') as f:
             assert f.read().strip() == '[]'
         start = time.time()
         code, timed_out = run_prog(py + ['import time; time.sleep(60)'], log, 2)
