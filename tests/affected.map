@@ -3329,3 +3329,8 @@ src/stdctrls.cpp          ^(user32ext|dialog|wave_1040_sweep81_82|wave_1117_swee
 tests/wave_1116_bdo_clip_kbd.c ^wave_1116_bdo_clip_kbd\b
 src/clipboard.cpp         ^(clipboard|wave_1053_clip_shm_bridge|wave_1116_bdo_clip_kbd)\b
 src/user32_input.cpp      ^(keyboard|wave_1116_bdo_clip_kbd)\b
+# wave_1114: Win11 26100 WINEISM Wave 2 + CPython GetFileInformationByName reparse tag
+tests/wave_1114_win11_wineisms_w2_reparse.c ^wave_1114_win11_wineisms_w2_reparse\b
+src/kernelbase_nls_ext.cpp ^(kernelbase_nls_549|wave_1032_reparse_symlink_junction|wave_1114_win11_wineisms_w2_reparse)\b
+src/crypto.cpp            ^(wave_843|wave_1114_win11_wineisms_w2_reparse)\b
+src/statusbar.cpp         ^(comctl32|wave_1044_sweep83_84|wave_1114_win11_wineisms_w2_reparse)\b

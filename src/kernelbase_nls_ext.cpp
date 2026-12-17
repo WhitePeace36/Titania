@@ -3358,7 +3358,8 @@ static WINAPI BOOL tt_GetFileInformationByName(const WCHAR *fileName, int infoCl
     auto pGFBH = (BOOL (WINAPI *)(HANDLE, void *))tt_cached_builtin(&gfbh_s_, "kernel32", "GetFileInformationByHandle");
     auto pCH = (BOOL (WINAPI *)(HANDLE))tt_cached_builtin(&ch_s_, "kernel32", "CloseHandle");
     if (!pCF || !pGFI || !pCH) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
-    HANDLE h = pCF(fileName, 0x80 /* FILE_READ_ATTRIBUTES */, 7 /* R|W|D */, nullptr, 3 /* OPEN_EXISTING */, 0x02000000 /* BACKUP_SEMANTICS */, nullptr);
+    HANDLE h = pCF(fileName, 0x80 /* FILE_READ_ATTRIBUTES */, 7 /* R|W|D */, nullptr, 3 /* OPEN_EXISTING */,
+                   0x02200000 /* FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT */, nullptr);
     if (h == (HANDLE)(uintptr_t)-1) return FALSE;
 
     if (infoClass == 2) {
@@ -3369,6 +3370,7 @@ static WINAPI BOOL tt_GetFileInformationByName(const WCHAR *fileName, int infoCl
     }
     struct { int64_t ct, at, wt, ch; DWORD attr; DWORD pad; } basic{};
     struct { int64_t alloc, eof; DWORD links; BYTE del, dir, pad[2]; } stdi{};
+    struct { DWORD attr, tag; } attr_tag{};
     struct BY_H_FILE_INFO_W705 {
         DWORD attr;
         DWORD ct_lo, ct_hi, at_lo, at_hi, wt_lo, wt_hi;
@@ -3378,8 +3380,13 @@ static WINAPI BOOL tt_GetFileInformationByName(const WCHAR *fileName, int infoCl
     BY_H_FILE_INFO_W705 byh{};
     BOOL ok1 = pGFI(h, 0 /* FileBasicInfo */, &basic, sizeof basic);
     BOOL ok2 = pGFI(h, 1 /* FileStandardInfo */, &stdi, sizeof stdi);
-    if (pGFBH) pGFBH(h, &byh);
     DWORD err = (!ok1 || !ok2) ? tt_get_last_error() : 0;
+    DWORD reparse_tag = 0;
+    if (ok1 && ok2 && (basic.attr & 0x400u /* FILE_ATTRIBUTE_REPARSE_POINT */) &&
+        pGFI(h, 9 /* FileAttributeTagInfo */, &attr_tag, sizeof attr_tag)) {
+        reparse_tag = attr_tag.tag;
+    }
+    if (ok1 && ok2 && pGFBH) pGFBH(h, &byh);
     pCH(h);
     if (!ok1 || !ok2) { tt_set_last_error(err ? err : ERROR_INVALID_FUNCTION); return FALSE; }
 
@@ -3392,6 +3399,7 @@ static WINAPI BOOL tt_GetFileInformationByName(const WCHAR *fileName, int infoCl
     st.AllocationSize = stdi.alloc;
     st.EndOfFile = stdi.eof;
     st.FileAttributes = basic.attr;
+    st.ReparseTag = reparse_tag;
     st.NumberOfLinks = stdi.links ? stdi.links : 1;
     st.EffectiveAccess = 0x001F01FFu;
     if (infoClass == 0) {
@@ -3410,6 +3418,7 @@ static WINAPI BOOL tt_GetFileInformationByName(const WCHAR *fileName, int infoCl
         sb.AllocationSize = st.AllocationSize;
         sb.EndOfFile = st.EndOfFile;
         sb.FileAttributes = st.FileAttributes;
+        sb.ReparseTag = st.ReparseTag;
         sb.NumberOfLinks = st.NumberOfLinks;
         sb.DeviceType = 7; /* FILE_DEVICE_DISK */
         sb.VolumeSerialNumber = (int64_t)byh.vol;

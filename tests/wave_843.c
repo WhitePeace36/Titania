@@ -185,13 +185,12 @@ static void test_rsaenh_and_siblings(void)
     CryptDestroyKey(hk);
     CryptDestroyHash(hh);
 
-    /* DES OFB mode (CRYPT_MODE_OFB == 3) accepted by SetKeyParam, rejected by CryptEncrypt with NTE_BAD_ALGID */
+    /* Win8/10/11 rsaenh: DES OFB mode (CRYPT_MODE_OFB == 3) rejected by CryptSetKeyParam with ERROR_INTERNAL_ERROR */
     CHECK(CryptGenKey(hp, CALG_DES, 0, &hk));
     DWORD mode = CRYPT_MODE_OFB;
-    CHECK(CryptSetKeyParam(hk, KP_MODE, (BYTE *)&mode, 0));
-    enc_len = 8;
-    CHECK(!CryptEncrypt(hk, 0, TRUE, 0, pt, &enc_len, sizeof(pt)));
-    CHECK(GetLastError() == (DWORD)NTE_BAD_ALGID);
+    SetLastError(0xdeadbeef);
+    CHECK(!CryptSetKeyParam(hk, KP_MODE, (BYTE *)&mode, 0));
+    CHECK(GetLastError() == ERROR_INTERNAL_ERROR);
     CryptDestroyKey(hk);
 
     /* RSA pubkey with leading zero bit (0x11...11) preserves 512-bit bitlen in CAPI and BCrypt */
@@ -223,7 +222,7 @@ static void test_rsaenh_and_siblings(void)
 
     CryptReleaseContext(hp, 0);
 
-    /* Base provider: 56-bit RC2 eff_bits starts at 56, fails 128 -> clamps to 40; 56-bit RC4 CRYPT_CREATE_SALT -> 11 */
+    /* Win11 Base provider: 56-bit RC2 eff_bits starts at 40, fails 128 -> stays 40; 56-bit RC4 CRYPT_CREATE_SALT -> 11 */
     CHECK(CryptAcquireContextA(&hp, NULL, MS_DEF_PROV_A, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT));
     CHECK(CryptGenKey(hp, CALG_RC4, (56 << 16) | CRYPT_CREATE_SALT, &hk));
     slen = 99;
@@ -235,7 +234,7 @@ static void test_rsaenh_and_siblings(void)
     CHECK(CryptDeriveKey(hp, CALG_RC2, hh, 56 << 16, &hk));
     DWORD eff = 0, efflen = sizeof(eff);
     CHECK(CryptGetKeyParam(hk, KP_EFFECTIVE_KEYLEN, (BYTE *)&eff, &efflen, 0));
-    CHECK(eff == 56);
+    CHECK(eff == 40);
     eff = 128;
     CHECK(!CryptSetKeyParam(hk, KP_EFFECTIVE_KEYLEN, (BYTE *)&eff, 0));
     CHECK(GetLastError() == (DWORD)NTE_BAD_DATA);

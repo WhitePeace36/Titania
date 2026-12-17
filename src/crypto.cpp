@@ -1304,7 +1304,8 @@ static capi_key *sym_new(DWORD algid, const unsigned char *key, unsigned len, DW
     k->enhanced = p && p->enhanced;
     if (algid == CALG_RC2_) {
         unsigned req_bits = flags >> 16;
-        k->eff_bits = req_bits ? req_bits : ((p && p->base) ? 40u : len * 8u);
+        /* Win11 MS_DEF_PROV (Base Provider) always defaults RC2 effective keylen to 40 bits (even for 56-bit derived keys). */
+        k->eff_bits = (p && p->base) ? 40u : (req_bits ? req_bits : len * 8u);
     }
     des_parity(k);
     if (algid == CALG_RC4_ || algid == CALG_RC2_) {
@@ -1345,7 +1346,7 @@ static void rc4_run(capi_key *k, BYTE *d, DWORD n)
 }
 static EVP_CIPHER *sym_cipher(const capi_key *k)
 {
-    if (k->mode == 3) return nullptr;   /* CRYPT_MODE_OFB: accepted by SetKeyParam, rejected on Encrypt/Decrypt */
+    if (k->mode == 3) return nullptr;   /* CRYPT_MODE_OFB: rejected at SetKeyParam (ERROR_INTERNAL_ERROR) */
     const char *n = nullptr;
     bool ecb = (k->mode == 2 || k->mode == 4);
     switch (k->algid) {
@@ -1695,7 +1696,8 @@ static WINAPI BOOL tt_CryptSetKeyParam(ULONG_PTR kk, DWORD param, const BYTE *d,
         if (!tt_mem_readable(d, 4)) return fail(ERROR_INVALID_PARAMETER);
         DWORD m; memcpy(&m, d, 4);
         if (!b) return fail(NTE_BAD_TYPE);
-        if (m != 1 && m != 2 && m != 3 && m != 4) return fail(NTE_BAD_DATA_);   /* CBC, ECB, OFB, CFB */
+        if (m == 3 /* CRYPT_MODE_OFB */) return fail(1359 /* ERROR_INTERNAL_ERROR */);
+        if (m != 1 && m != 2 && m != 4) return fail(NTE_BAD_DATA_);   /* CBC, ECB, CFB */
         k->mode = m; sym_reset(k.get()); return TRUE;
     }
     case 3: {
@@ -1735,7 +1737,7 @@ static WINAPI BOOL tt_CryptSetKeyParam(ULONG_PTR kk, DWORD param, const BYTE *d,
         if (!tt_mem_readable(d, 4)) return fail(ERROR_INVALID_PARAMETER);
         DWORD eb = 0; memcpy(&eb, d, 4);
         if (eb < 1u || eb > 1024u) return fail(NTE_BAD_DATA_);
-        if (k->base && eb > 56u) { k->eff_bits = 40u; sym_reset(k.get()); return fail(NTE_BAD_DATA_); }
+        if (k->base && eb > 40u) return fail(NTE_BAD_DATA_);
         k->eff_bits = eb; sym_reset(k.get()); return TRUE;
     }
     default: return fail(NTE_BAD_TYPE);
