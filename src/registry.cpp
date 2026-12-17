@@ -3480,7 +3480,8 @@ LONG get_value(HANDLE h, const char16_t *sub, const char16_t *name, DWORD flags,
         DWORD pad_need = raw_stored + (t == REG_MULTI_SZ ? 2u * unit : unit);
         if (ret_need < pad_need) ret_need = pad_need;
     }
-    if (data && *len < ret_need) { *len = ret_need; return done(bad ? bad : ERROR_MORE_DATA); }
+    /* need (what is copied) can exceed ret_need when a refused type reports the raw size */
+    if (data && *len < std::max(ret_need, need)) { *len = ret_need; return done(bad ? bad : ERROR_MORE_DATA); }
     if (data && !mem_out(data, need)) return ERROR_NOACCESS;
     if (data && need) memcpy(data, v.data(), need);
     *len = ret_need;

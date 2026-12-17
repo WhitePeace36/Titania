@@ -403,6 +403,21 @@ static void test_registry(void)
     cb = sizeof buf;
     CHECK(RegGetValueW(root, NULL, L"e", RRF_RT_REG_SZ, &ty, buf, &cb) == 0 && ty == REG_SZ && !wcscmp((WCHAR *)buf, L"C:\\w\\x;%NO_SUCH_VAR_1016%"),
           "allowed expand");
+    /* regression: a refused REG_EXPAND_SZ whose expansion is longer than the stored text must not
+     * write past a buffer sized for the stored text */
+    static const WCHAR exl[] = L"%TT_W1016L%";
+    WCHAR longv[100];
+    for (int i = 0; i < 99; i++) longv[i] = L'a' + i % 26;
+    longv[99] = 0;
+    SetEnvironmentVariableW(L"TT_W1016L", longv);
+    RegSetValueExW(root, L"el", 0, REG_EXPAND_SZ, (const BYTE *)exl, sizeof exl);
+    memset(buf, 0xA5, sizeof buf);
+    cb = sizeof exl;
+    LONG rl = RegGetValueW(root, NULL, L"el", RRF_RT_REG_DWORD, &ty, buf, &cb);
+    int guard_ok = 1;
+    for (size_t i = sizeof exl; i < sizeof buf; i++) if (buf[i] != 0xA5) guard_ok = 0;
+    CHECK(rl == ERROR_UNSUPPORTED_TYPE && guard_ok, "refused long expand stays in the buffer (%ld, guard %d)", rl, guard_ok);
+    SetEnvironmentVariableW(L"TT_W1016L", NULL);
     static const WCHAR ms[] = L"one\0two";   /* 16 bytes: one terminator at the end */
     RegSetValueExW(root, L"m", 0, REG_MULTI_SZ, (const BYTE *)ms, sizeof ms);
     memset(buf, 0xA5, sizeof buf);

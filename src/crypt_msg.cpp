@@ -606,8 +606,9 @@ static WINAPI BOOL tt_CryptProtectData(DATA_BLOB_ *in, const WCHAR *desc, DATA_B
     }
     DWORD dl = (DWORD)dl64, hdr = (DWORD)hdr64, total = (DWORD)total64;
     if (!dpapi_key(key)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
-    BYTE *blob = (BYTE *)tt_local_alloc(total, false), *b = blob + sizeof dpapi_prefix;
+    BYTE *blob = (BYTE *)tt_local_alloc(total, false);
     if (!blob) { OPENSSL_cleanse(key, 32); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    BYTE *b = blob + sizeof dpapi_prefix;
     memcpy(blob, dpapi_prefix, sizeof dpapi_prefix);
     memcpy(b, "TTDP", 4); memcpy(b + 4, &dl, 4); if (dl) memcpy(b + 8, desc, dl);
     BYTE *nonce = b + hdr, *tag = nonce + 12, *ct = tag + 16;
