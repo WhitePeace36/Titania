@@ -1199,14 +1199,14 @@ public:
     HRESULT WINAPI Initialize(IPropertyBag2_ *opts) override;
     HRESULT WINAPI SetSize(UINT w, UINT h) override
     {
-        if (!f->initialized || f->lines) return WINCODEC_ERR_WRONGSTATE;
+        if (!f->initialized || f->lines || f->committed) return WINCODEC_ERR_WRONGSTATE;
         if (!w || !h) return E_INVALIDARG;
         f->w = w; f->h = h;
         return S_OK;
     }
     HRESULT WINAPI SetResolution(double x, double y) override
     {
-        if (!f->initialized || f->lines) return WINCODEC_ERR_WRONGSTATE;
+        if (!f->initialized || f->lines || f->committed) return WINCODEC_ERR_WRONGSTATE;
         if (!isfinite(x) || !isfinite(y) || x <= 0 || y <= 0) return E_INVALIDARG;
         f->dx = x; f->dy = y;
         return S_OK;
@@ -1214,7 +1214,7 @@ public:
     HRESULT WINAPI SetPixelFormat(GUID *fmt) override
     {
         if (!fmt) return E_INVALIDARG;
-        if (!f->initialized || f->lines) return WINCODEC_ERR_WRONGSTATE;
+        if (!f->initialized || f->lines || f->committed) return WINCODEC_ERR_WRONGSTATE;
         const GUID *g = kind()->negotiate(*fmt, f->bag);
         *fmt = *g;
         f->pf = wic_pf_find(*g);
@@ -1223,13 +1223,14 @@ public:
     HRESULT WINAPI SetColorContexts(UINT count, IWICColorContext_ **ctx) override
     {
         if (count && !ctx) return E_INVALIDARG;
-        if (!f->initialized) return WINCODEC_ERR_WRONGSTATE;
+        if (!f->initialized || f->committed) return WINCODEC_ERR_WRONGSTATE;
         return S_OK;
     }
     HRESULT WINAPI SetPalette(IWICPalette_ *p) override
     {
         if (!p) return E_INVALIDARG;
         if (!f->initialized) return WINCODEC_ERR_NOTINITIALIZED;
+        if (f->committed) return WINCODEC_ERR_WRONGSTATE;
         UINT cnt = 0;
         if (FAILED(p->GetColorCount(&cnt)) || cnt == 0) return WINCODEC_ERR_NOTINITIALIZED;
         f->pal = wic_palette_get(p); f->has_pal = true;
@@ -1378,7 +1379,7 @@ public:
         if (committed) return WINCODEC_ERR_WRONGSTATE;
         if (frames.empty()) return WINCODEC_ERR_FRAMEMISSING;
         /* a frame not committed: wrong state (Win11 26100); one committed without a size has nothing to write */
-        for (const auto &fr : frames) if (!fr->committed || !fr->w || !fr->pf) return WINCODEC_ERR_WRONGSTATE;
+        for (const auto &fr : frames) if (!fr->committed || !fr->w || !fr->pf || !fr->px.p) return WINCODEC_ERR_WRONGSTATE;
         std::vector<BYTE> out;
         HRESULT hr = kind->write_multi ? kind->write_multi(out, frames, global_pal) : kind->write(out, *frames[0]);
         if (FAILED(hr)) return hr;

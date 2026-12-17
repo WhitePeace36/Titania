@@ -973,8 +973,9 @@ static WINAPI HRESULT tt_MFCreateWaveFormatExFromMFMediaType(IMFMediaType_ *type
     type->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &ch);
     type->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate);
     type->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &bits);
-    if (type->GetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, &align) < 0) align = ch * bits / 8;
-    if (type->GetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, &bytes) < 0) bytes = align * rate;
+    /* absent alignment / byte rate stay 0 (Win11 26100) */
+    type->GetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, &align);
+    type->GetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, &bytes);
     /* WAVEFORMATEXTENSIBLE only when asked or needed: more than two channels, a mask other than the plain
      * mono/stereo one, or valid bits other than the sample size (Win11 26100: a stereo PCM type is a WAVEFORMATEX) */
     bool has_mask = type->GetUINT32(MF_MT_AUDIO_CHANNEL_MASK, &mask) >= 0;

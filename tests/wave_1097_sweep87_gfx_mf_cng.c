@@ -143,6 +143,13 @@ static void test_wic_codecs(void)
             CHECK(IWICBitmapFrameEncode_Commit(fr) == S_OK, "empty frame commit");
             CHECK(IWICBitmapFrameEncode_Commit(fr) == WINCODEC_ERR_WRONGSTATE, "second commit");
             CHECK(IWICBitmapFrameEncode_WritePixels(fr, 1, 32, 32, px) == WINCODEC_ERR_WRONGSTATE, "WritePixels after commit");
+            /* a committed frame takes no more changes (an empty one would otherwise be encoded without pixels) */
+            CHECK(IWICBitmapFrameEncode_SetSize(fr, 4, 4) == WINCODEC_ERR_WRONGSTATE, "SetSize after commit");
+            {
+                WICPixelFormatGUID pf = GUID_WICPixelFormat24bppBGR;
+                CHECK(IWICBitmapFrameEncode_SetPixelFormat(fr, &pf) == WINCODEC_ERR_WRONGSTATE, "SetPixelFormat after commit");
+            }
+            CHECK(IWICBitmapFrameEncode_SetResolution(fr, 72.0, 72.0) == WINCODEC_ERR_WRONGSTATE, "SetResolution after commit");
             /* a committed frame with no size has nothing to write */
             CHECK(IWICBitmapEncoder_Commit(enc) == WINCODEC_ERR_WRONGSTATE, "encoder commit, empty frame");
             IWICBitmapFrameEncode_Release(fr);
@@ -275,6 +282,14 @@ static void test_mf_wfx(void)
     CHECK(IMFMediaType_GetUINT32(mt, &MF_MT_AUDIO_AVG_BYTES_PER_SECOND, &v) == MF_E_ATTRIBUTENOTFOUND, "no avg bytes");
     CHECK(IMFMediaType_GetUINT32(mt, &MF_MT_AUDIO_BLOCK_ALIGNMENT, &v) == MF_E_ATTRIBUTENOTFOUND, "no block align");
     CHECK(IMFMediaType_GetUINT32(mt, &MF_MT_AUDIO_NUM_CHANNELS, &v) == S_OK && v == 2, "channels");
+    {
+        /* absent alignment and byte rate come back as 0, not derived */
+        WAVEFORMATEX *back = NULL;
+        UINT32 sz = 0;
+        CHECK(MFCreateWaveFormatExFromMFMediaType(mt, &back, &sz, 0) == S_OK && back && back->nBlockAlign == 0 && back->nAvgBytesPerSec == 0,
+              "omitted align %u bytes %lu", back ? back->nBlockAlign : 0, back ? (unsigned long)back->nAvgBytesPerSec : 0ul);
+        if (back) CoTaskMemFree(back);
+    }
 
     /* WAVEFORMATEXTENSIBLE stereo PCM with the plain mask and full valid bits: comes back as a WAVEFORMATEX */
     WAVEFORMATEXTENSIBLE x;
