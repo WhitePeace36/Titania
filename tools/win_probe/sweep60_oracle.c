@@ -1233,7 +1233,7 @@ static void fuzz_mf_pipe(void)
             snprintf(ex, sizeof(ex), "type=%08lX/%u:cnt=%u", (unsigned long)ht, type, cnt);
         } else if (op == 1) {
             uint32_t tt = rng_u32(6);
-            uint32_t small = rng_u32(3);
+            uint32_t is_small = rng_u32(3);
             uint32_t h = 0, len = 0;
             if (tt == 0) { UINT32 v = 0; hr = VCALL(A, 7, PFN_GetU32)(A, key, &v); h = v; }
             else if (tt == 1) { UINT64 v = 0; hr = VCALL(A, 8, PFN_GetU64)(A, key, &v); h = fnv32(&v, 8); }
@@ -1243,17 +1243,17 @@ static void fuzz_mf_pipe(void)
                 WCHAR s[32];
                 memset(s, 0, sizeof(s));
                 VCALL(A, 11, PFN_GetU32)(A, key, &len);
-                hr = VCALL(A, 12, PFN_GetStr)(A, key, s, small == 0 ? 2 : 32, &len);
+                hr = VCALL(A, 12, PFN_GetStr)(A, key, s, is_small == 0 ? 2 : 32, &len);
                 h = SUCCEEDED(hr) ? fnv32(s, wcslen(s) * 2) : 0;
             } else {
                 UINT8 b[16];
                 memset(b, 0, sizeof(b));
                 VCALL(A, 14, PFN_GetU32)(A, key, &len);
                 UINT32 got = 0;
-                hr = VCALL(A, 15, PFN_GetBlob)(A, key, b, small == 0 ? 1 : 16, &got);
+                hr = VCALL(A, 15, PFN_GetBlob)(A, key, b, is_small == 0 ? 1 : 16, &got);
                 h = SUCCEEDED(hr) ? fnv32(b, got <= 16 ? got : 16) : 0;
             }
-            snprintf(val, sizeof(val), "get:%u:%u:%u:%d", sl, ki, tt, small == 0);
+            snprintf(val, sizeof(val), "get:%u:%u:%u:%d", sl, ki, tt, is_small == 0);
             snprintf(ex, sizeof(ex), "len=%u:h=%08X", len, h);
         } else if (op == 2) {
             uint32_t all = rng_u32(5);

@@ -1,0 +1,5 @@
+LIBRARY fwd_dst.dll
+EXPORTS
+dst_fn @1
+dst_ord @2
+dst_fn2 @3

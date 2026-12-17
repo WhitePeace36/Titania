@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [sweep55, sweep56, sweep57, sweep58, sweep59, sweep60]
+        suite: [sweep59, sweep60, abi, loader, trap, proc]
         arch: [x64, x86]
     steps:
       - uses: actions/checkout@v4
@@ -107,20 +107,21 @@ jobs:
               "matrix_$arch BUILD_FAILED" | Out-File -Append $sum
             }
           }
-          elseif ($suite -like 'sweep*') {
-            # Keep the MSVC binary so Titania can replay the exact same .exe.
-            $bin = "out\bin\$suite\$arch"
-            New-Item -ItemType Directory -Force -Path $bin | Out-Null
-            $exe = ".\$bin\${suite}_oracle.exe"
-            cmd /c "`"$vc`" && cl /nologo /O2 /std:c11 /Fe:$exe tools\win_probe\${suite}_oracle.c" > "out\build_${suite}_$arch.log" 2>&1
+          # Hash all executables/DLLs in $bin, run twice for flaky detection, and log summary.
+          function Run-And-Hash($suite, $arch, $bin, $exe) {
             if (Test-Path $exe) {
-              "$((Get-FileHash $exe -Algorithm SHA256).Hash.ToLower())  ${suite}_oracle.exe" | Out-File -Encoding ascii "$bin\SHA256SUMS"
+              $binFull = (Resolve-Path $bin).Path
+              $hashes = Get-ChildItem $binFull -Recurse -File | Where-Object { $_.Extension -in '.exe','.dll','.manifest' } | Sort-Object FullName | ForEach-Object {
+                $rel = $_.FullName.Substring($binFull.Length + 1).Replace('\', '/')
+                "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $rel"
+              }
+              $hashes | Out-File -Encoding ascii "$bin\SHA256SUMS"
+              $exeFull = (Resolve-Path $exe).Path
               $tsv  = "out\${suite}_win26100_$arch.tsv"
               $tsv2 = "out\${suite}_win26100_${arch}_run2.tsv"
               $err2 = "out\${suite}_win26100_${arch}_run2_err.log"
-              Invoke-Oracle $exe $tsv "out\${suite}_win26100_${arch}_err.log" "${suite}_$arch" | Out-File -Append $sum
-              Invoke-Oracle $exe $tsv2 $err2 "${suite}_${arch}_run2" | Out-File -Append $sum
-              # Run twice: keys whose row differs between the runs are Windows-flaky, never Titania bugs.
+              Invoke-Oracle $exeFull $tsv "out\${suite}_win26100_${arch}_err.log" "${suite}_$arch" | Out-File -Append $sum
+              Invoke-Oracle $exeFull $tsv2 $err2 "${suite}_${arch}_run2" | Out-File -Append $sum
               $r1 = Read-Rows $tsv
               $r2 = Read-Rows $tsv2
               [string[]]$flaky = @(@($r1.Keys) + @($r2.Keys) | Sort-Object -Unique -CaseSensitive | Where-Object { $r1[$_] -cne $r2[$_] })
@@ -130,6 +131,36 @@ jobs:
             } else {
               "${suite}_$arch BUILD_FAILED" | Out-File -Append $sum
             }
+          }
+
+          if ($suite -like 'sweep*' -or $suite -eq 'proc') {
+            $bin = "out\bin\$suite\$arch"
+            New-Item -ItemType Directory -Force -Path $bin | Out-Null
+            $exe = ".\$bin\${suite}_oracle.exe"
+            cmd /c "`"$vc`" && cl /nologo /O2 /std:c11 /Fe:$exe tools\win_probe\${suite}_oracle.c" > "out\build_${suite}_$arch.log" 2>&1
+            Run-And-Hash $suite $arch $bin $exe
+          }
+          elseif ($suite -eq 'abi') {
+            $bin = "out\bin\abi\$arch"
+            New-Item -ItemType Directory -Force -Path $bin | Out-Null
+            $exe = ".\$bin\abi_oracle.exe"
+            cmd /c "`"$vc`" && call tools\win_probe\abi\build_msvc.cmd $arch $bin" > "out\build_abi_$arch.log" 2>&1
+            Run-And-Hash $suite $arch $bin $exe
+          }
+          elseif ($suite -eq 'loader') {
+            $bin = "out\bin\loader\$arch"
+            New-Item -ItemType Directory -Force -Path $bin | Out-Null
+            $exe = ".\$bin\loader_oracle.exe"
+            cmd /c "`"$vc`" && call tools\win_probe\loader\scen\build_msvc.cmd $bin $arch mt" > "out\build_loader_$arch.log" 2>&1
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue "$bin\obj"
+            Run-And-Hash $suite $arch $bin $exe
+          }
+          elseif ($suite -eq 'trap') {
+            $bin = "out\bin\trap\$arch"
+            New-Item -ItemType Directory -Force -Path $bin | Out-Null
+            $exe = ".\$bin\trap_$arch.exe"
+            cmd /c "`"$vc`" && call tools\win_probe\trap\build_msvc.cmd $arch md $bin" > "out\build_trap_$arch.log" 2>&1
+            Run-And-Hash $suite $arch $bin $exe
           }
           exit 0
 

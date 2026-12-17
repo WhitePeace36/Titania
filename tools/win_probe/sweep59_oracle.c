@@ -491,13 +491,13 @@ static void fuzz_ws2_io(void)
                      got == (int)n && !memcmp(g_tx, g_rx, n));
         } else if (op == 1) {
             /* UDP datagram, sometimes into a too-small buffer (WSAEMSGSIZE) */
-            uint32_t small = rng_u32(4);
+            uint32_t is_small = rng_u32(4);
             struct sockaddr_in a1, from, a2;
             int fl = sizeof(from), l2 = sizeof(a2);
             uint32_t len = n > 512 ? n / 2 : n;
             int mk = ensure_udp(&a1);
             fill_tx((int)len);
-            int cap = (small == 0 && len >= 2) ? (int)len / 2 : (int)len;
+            int cap = (is_small == 0 && len >= 2) ? (int)len / 2 : (int)len;
             int sent = -1, got = -1, err = 0;
             memset(&from, 0, sizeof(from));
             if (!mk) {

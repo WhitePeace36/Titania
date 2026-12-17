@@ -1,0 +1,4 @@
+LIBRARY cyc_a.dll
+EXPORTS
+cyc_a_fn
+cyc_a_sum
