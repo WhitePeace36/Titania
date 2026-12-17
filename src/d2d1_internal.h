@@ -983,7 +983,7 @@ static Bitmap *bitmap_of(ID2D1Image *b, Factory *f = nullptr)
     return r;
 }
 /* why img cannot be drawn by f's targets when bitmap_of, list_of and effect_of did not find it */
-static HRESULT not_image(ID2D1Image *img, Factory *f)
+static inline HRESULT not_image(ID2D1Image *img, Factory *f)
 {
     HRESULT hr = image_source_bitmap(img, f, nullptr);
     return FAILED(hr) ? hr : E_INVALIDARG;
