@@ -1186,6 +1186,33 @@ __asm__(".pushsection .text\n.globl tt_call_entry_n\n.hidden tt_call_entry_n\n.t
         "2:  call *8(%ebp)\n"   /* at the entry: esp = mod mod 16; stdcall or cdecl alike (esp comes back from ebp) */
         "    leal -12(%ebp), %esp\n    popl %edi\n    popl %esi\n    popl %ebx\n"
         "    popl %ebp\n    .cfi_def_cfa %esp, 4\n    ret\n    .cfi_endproc\n.size tt_call_entry_n,.-tt_call_entry_n\n.popsection\n");
+/* A routine after which Windows ends the thread, fiber or process without relying on any register (kernel32's
+ * BaseThreadInitThunk: call, then RtlExitUserThread(eax)): entered with esp = esp_mod mod 16 and `ret` as its return
+ * address, a stub that needs only esp. tt_call_entry_n restores esp through ebp; Go's 32-bit thread start
+ * (tstart_stdcall) returns with ebx, esi, edi and ebp clobbered, and the restore jumped into Go's heap (os.test.exe,
+ * TestProgWideChdir: exception 0xc0000005 executing its StdCallInfo). Stubs: tt_thread_entry_ret, tt_main_entry_ret,
+ * fiber.cpp's tt_fiber_entry_ret. */
+__asm__(".pushsection .text\n.globl tt_call_entry_noreturn\n.hidden tt_call_entry_noreturn\n.type tt_call_entry_noreturn,@function\n"
+        "tt_call_entry_noreturn:\n"   /* cdecl (fn, esp_mod, arg, ret) */
+        "    movl 4(%esp), %eax\n    movl 8(%esp), %edx\n    movl 12(%esp), %ecx\n    movl 16(%esp), %esi\n"
+        "    andl $-16, %esp\n    addl $8, %edx\n    negl %edx\n    andl $15, %edx\n    subl %edx, %esp\n"   /* esp = mod + 8 */
+        "    pushl %ecx\n    pushl %esi\n    jmp *%eax\n.size tt_call_entry_noreturn,.-tt_call_entry_noreturn\n"
+        ".globl tt_thread_entry_ret\n.hidden tt_thread_entry_ret\ntt_thread_entry_ret:\n"
+        "    andl $-16, %esp\n    subl $12, %esp\n    pushl %eax\n    call tt_thread_entry_returned\n    ud2\n"
+        ".globl tt_main_entry_ret\n.hidden tt_main_entry_ret\ntt_main_entry_ret:\n"
+        "    andl $-16, %esp\n    subl $12, %esp\n    pushl %eax\n    call tt_main_entry_returned\n    ud2\n.popsection\n");
+extern "C" void __attribute__((noreturn)) tt_call_entry_noreturn(const void *fn, unsigned esp_mod, void *arg, const void *ret);
+extern "C" char tt_thread_entry_ret[], tt_main_entry_ret[];
+/* a thread's start routine returned: what the CRT's thread start (crt_kind) does after it, then ExitThread */
+extern "C" void __attribute__((noreturn, used)) tt_thread_entry_returned(DWORD code)
+{
+    tt_thread *t = tt_current();
+    if (t->crt_kind == 2) { tt_crt_close_own(t); code = 0; }
+    tt_crt_thread_module_release(t);
+    tt_ExitThread(code);
+}
+/* the program's entry point returned: ExitProcess, as the CRT's exit() does */
+extern "C" void __attribute__((noreturn, used)) tt_main_entry_returned(DWORD code) { tt_process_shutdown((UINT)code); }
 /* That start alignment is not enough: what the program does on the way to the module moves the stack (the crash came
  * back on some launches only, topic 270). Host code called straight from Windows code may have any esp mod 4, so the
  * executable exports the libc functions the module calls whose x86-64-v3 build keeps SSE values on the stack with
@@ -1337,7 +1364,7 @@ static void *thread_trampoline(void *p)
                 }
 #else
                 start_ymm(t);
-                code = tt_call_entry(start, arg, t->crt_kind ? TT_ENTRY_BEGINTHREAD : TT_ENTRY_THREAD);
+                tt_call_entry_noreturn((const void *)start, t->crt_kind ? TT_ENTRY_BEGINTHREAD : TT_ENTRY_THREAD, arg, tt_thread_entry_ret);
 #endif
                 if (t->crt_kind == 2) { tt_crt_close_own(t); code = 0; }
                 tt_crt_thread_module_release(t);
@@ -1906,10 +1933,10 @@ static void *win_main_thread(void *p)
     } else {
         code = (int)tt_call_entry((DWORD (WINAPI *)(void *))entry, entry_arg, TT_ENTRY_THREAD);
     }
-#else
-    int code = (int)tt_call_entry((DWORD (WINAPI *)(void *))entry, entry_arg, TT_ENTRY_THREAD);
-#endif
     tt_process_shutdown((UINT)code);   /* returning from the entry point: ExitProcess, as the CRT's exit() does */
+#else
+    tt_call_entry_noreturn((const void *)entry, TT_ENTRY_THREAD, entry_arg, tt_main_entry_ret);
+#endif
 }
 
 static uint32_t main_go;

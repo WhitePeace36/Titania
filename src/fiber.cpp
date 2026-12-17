@@ -271,12 +271,24 @@ __asm__(
 /* a fiber procedure that returns ends the thread, as on Windows. x86 enters it with esp = 12 mod 16, as Proton 11
  * does (bug: 4 mod 16, the thread start's value) */
 static inline void call_fiber_proc(tt_fiber *f) { tt_call_entry((DWORD (WINAPI *)(void *))(void (*)(void))f->proc, f->param, TT_ENTRY_FIBER);   /* (its return value unused) */ }
+#ifdef __i386__
+/* x86: where the procedure returns to, needing no register but esp (a procedure may return with ebx, esi, edi and
+ * ebp clobbered, as kernel32's fiber start ends the thread without them; process.cpp: tt_call_entry_noreturn) */
+extern "C" void __attribute__((noreturn)) tt_call_entry_noreturn(const void *fn, unsigned esp_mod, void *arg, const void *ret);
+extern "C" char tt_fiber_entry_ret[];
+__asm__(".pushsection .text\n.globl tt_fiber_entry_ret\n.hidden tt_fiber_entry_ret\ntt_fiber_entry_ret:\n"
+        "    andl $-16, %esp\n    subl $12, %esp\n    pushl $0\n    call tt_thread_exit_thunk\n    ud2\n.popsection\n");
+#endif
 extern "C" __attribute__((noreturn, used)) void tt_fiber_entry(tt_fiber *f)
 {
+#ifdef __i386__
+    tt_call_entry_noreturn((const void *)f->proc, TT_ENTRY_FIBER, f->param, tt_fiber_entry_ret);
+#else
     call_fiber_proc(f);
     typedef void (WINAPI *exit_t)(DWORD);
     ((exit_t)tt_builtin_lookup("kernel32", "ExitThread"))(0);
     __builtin_unreachable();
+#endif
 }
 
 static tt_fiber *current(void) { tt_fiber *f = TEB_FIELD(tt_fiber *, TEB_FiberData); return f && (TEB_FIELD(BYTE, TEB_SameTebFlags) & 4) ? f : NULL; }
