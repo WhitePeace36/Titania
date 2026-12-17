@@ -1300,8 +1300,8 @@ LRESULT forward_header(listview *v, NMHEADER_ *nh)
     std::string a;
     if (it && tt_mem_writable(it, offsetof(HDITEMW_, hbm)) && (it->mask & HDI_TEXT) && it->pszText && it->pszText != LPSTR_TEXTCALLBACK_) {
         wtext = it->pszText;
-        a = tt::A8((const WCHAR *)wtext).c_str();
-        it->pszText = a.data();
+        tt::A8 conv((const WCHAR *)wtext);
+        if (conv.c_str()) { a = conv.c_str(); it->pszText = a.data(); } else wtext = nullptr;   /* out of memory: the W text stays */
     }
     nh->hdr.code = (UINT)(code + 20);
     LRESULT r = send(p, 0x004E, nh->hdr.idFrom, (LPARAM)nh);
@@ -1376,9 +1376,10 @@ bool set_column(listview *v, int i, const LVCOLUMNW_ *lc, bool ansi)
     if (lc->mask & LVCF_SUBITEM) c.sub = lc->iSubItem;
     if (lc->mask & LVCF_IMAGE) c.image = lc->iImage;
     if (v->header && hi.mask) {
+        bool prev = v->hdr_quiet;   /* LVM_SETCOLUMN from a header notification nests */
         v->hdr_quiet = true;
         send(v->header, 0x120C /* HDM_SETITEMW */, (WPARAM)i, (LPARAM)&hi);
-        v->hdr_quiet = false;
+        v->hdr_quiet = prev;
         if (v->dead) return true;
     }
     update_scroll(v); redraw(v);
@@ -2096,7 +2097,7 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x004E: {   /* WM_NOTIFY from the header */
         NMHEADER_ *nh = (NMHEADER_ *)lp;
-        if (!nh || nh->hdr.hwndFrom != v->header) return 0;
+        if (!v->header || !nh || nh->hdr.hwndFrom != v->header) return 0;
         int code = (int)nh->hdr.code, w = code <= -300 && code >= -308 ? code - 20 : code;   /* HDN_*A -> HDN_*W */
         switch (w) {
         case -322: {   /* HDN_ITEMCLICK: LVN_COLUMNCLICK first */

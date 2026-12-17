@@ -250,7 +250,8 @@ static void test_listview_report(void)
     CHECK(ListView_GetItemRect(lv, 0, &lab, LVIR_LABEL) && lab.right == 120);
     CHECK(ListView_GetSubItemRect(lv, 0, 1, LVIR_BOUNDS, &sr) && sr.left == 120 && sr.right == 180 && sr.top == r0.top);
     CHECK(!ListView_GetItemRect(lv, 7, &r0, LVIR_BOUNDS));
-    CHECK(!ListView_GetSubItemRect(lv, 0, 4, LVIR_BOUNDS, &sr));
+    CHECK(ListView_GetSubItemRect(lv, 0, 4, LVIR_BOUNDS, &sr) && sr.left == sr.right);   /* Win11: past the last column, empty */
+    CHECK(!ListView_GetSubItemRect(lv, 0, -1, LVIR_BOUNDS, &sr));
     LVHITTESTINFO ht = { { 10, (r1.top + r1.bottom) / 2 } };
     CHECK(ListView_HitTest(lv, &ht) == 1 && (ht.flags & LVHT_ONITEMLABEL) && ht.iItem == 1);
     ht.pt.x = 150;
@@ -277,6 +278,13 @@ static void test_listview_report(void)
     SendMessageW(hdr, WM_LBUTTONUP, 0, MAKELPARAM(150, 5));
     i = find_note(LVN_COLUMNCLICK, 0);
     CHECK(i >= 0 && notes[i].sub == 1 && notes[i].item == -1);
+    /* misuse: a NULL WM_NOTIFY, and a header notification with hwndFrom NULL to a list view without a header */
+    CHECK(SendMessageW(lv, WM_NOTIFY, 0, 0) == 0);
+    HWND iconlv = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | LVS_ICON, 0, 0, 100, 100, lvparent, NULL, NULL, NULL);
+    NMHEADERW nh0 = { { NULL, 0, HDN_ITEMCLICKW }, 0 };
+    nnotes = 0;
+    CHECK(iconlv && SendMessageW(iconlv, WM_NOTIFY, 0, (LPARAM)&nh0) == 0 && find_note(LVN_COLUMNCLICK, 0) < 0);
+    DestroyWindow(iconlv);
     SendMessageW(hdr, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(120, 5));
     SendMessageW(hdr, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(150, 5));
     SendMessageW(hdr, WM_LBUTTONUP, 0, MAKELPARAM(150, 5));
@@ -2179,6 +2187,7 @@ static void test_propsheet(void)
     CHECK(!wcscmp(buf, L"Sheet"));
     HWND tab = (HWND)SendMessageW(sheet, PSM_GETTABCONTROL, 0, 0);
     CHECK(tab != NULL && SendMessageW(tab, TCM_GETITEMCOUNT, 0, 0) == 2);
+    CHECK(SendMessageW(sheet, WM_NOTIFY, 0, 0) == 0);   /* misuse: NULL NMHDR */
     TCITEMW ti = { TCIF_TEXT }; ti.pszText = buf; ti.cchTextMax = 64;
     CHECK(SendMessageW(tab, TCM_GETITEMW, 1, (LPARAM)&ti) && !wcscmp(buf, L"Two"));
     /* only the first page exists; it got the copy of its PROPSHEETPAGE with the trailing data */

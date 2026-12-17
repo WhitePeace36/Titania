@@ -671,7 +671,7 @@ INT_PTR sheet_msg(sheet *s, HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x004E: {   /* WM_NOTIFY from the tab control */
         if (!s) return FALSE;
         NMHDR_ *nm = (NMHDR_ *)lp;
-        if (nm->hwndFrom != s->tab || s->initializing) return FALSE;   /* the first tab inserted selects itself */
+        if (!s->tab || !nm || nm->hwndFrom != s->tab || s->initializing) return FALSE;   /* the first tab inserted selects itself */
         if ((int)nm->code == TCN_SELCHANGING_) {
             bool refuse = s->active >= 0 && page_notify(s, s->pages[(size_t)s->active].hwnd, PSN_KILLACTIVE, 0);
             return result(refuse);
@@ -947,6 +947,11 @@ INT_PTR property_sheet(const PROPSHEETHEADER_ *hdr, bool ansi)
         std::vector<sheet_page> pages;
         pages.swap(s->pages);
         for (sheet_page &sp : pages) if (sp.own) destroy_page(sp.pg);
+        if (s->header_bmp && !(s->flags & PSH_USEHBMHEADER)) {   /* no WM_NCDESTROY freed the loaded bitmap */
+            UI("gdi32", DeleteObject, BOOL (WINAPI *)(HANDLE));
+            DeleteObject_(s->header_bmp);
+            s->header_bmp = nullptr;
+        }
         delete s;
         return -1;
     }
