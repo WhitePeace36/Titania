@@ -349,7 +349,7 @@ static void test_graph(void)
     CHECK_HR(IMediaEventEx_SetNotifyFlags(me, AM_MEDIAEVENT_NONOTIFY), S_OK);
     CHECK_HR(IMediaEventSink_Notify(sink, EC_USERABORT, 0, 0), S_OK);
     CHECK(WaitForSingleObject((HANDLE)h, 0) == WAIT_TIMEOUT);   /* the handle stays unsignalled */
-    CHECK(IMediaEventEx_GetEvent(me, &code, &p1, &p2, 0) == S_OK && code == EC_USERABORT);
+    CHECK_HR(IMediaEventEx_GetEvent(me, &code, &p1, &p2, 0), E_ABORT);   /* not queued while notification is off */
     CHECK_HR(IMediaEventEx_SetNotifyFlags(me, 0), S_OK);
     HWND w = CreateWindowExW(0, L"STATIC", L"notify", 0, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
     CHECK_HR(IMediaEventEx_SetNotifyWindow(me, (OAHWND)w, WM_APP + 7, 0x55), S_OK);

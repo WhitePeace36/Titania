@@ -37,12 +37,16 @@ constexpr HRESULT DMO_E_INVALIDTYPE_         = (HRESULT)0x80040202;
 constexpr HRESULT DMO_E_TYPE_NOT_SET_        = (HRESULT)0x80040203;
 constexpr HRESULT DMO_E_NOTACCEPTING_        = (HRESULT)0x80040204;
 constexpr HRESULT DMO_E_NO_MORE_ITEMS_       = (HRESULT)0x80040206;
+constexpr HRESULT MS_S_PENDING_              = (HRESULT)0x00040001;
+constexpr HRESULT MS_S_NOUPDATE_             = (HRESULT)0x00040002;
 constexpr HRESULT MS_S_ENDOFSTREAM_          = (HRESULT)0x00040003;
 constexpr HRESULT MS_E_PURPOSEID_            = (HRESULT)0x80040402;
 constexpr HRESULT MS_E_NOSTREAM_             = (HRESULT)0x80040403;
 constexpr HRESULT MS_E_NOSEEKING_            = (HRESULT)0x80040404;
+constexpr HRESULT MS_E_BUSY_                 = (HRESULT)0x80040406;
 constexpr HRESULT MS_E_NOTINIT_              = (HRESULT)0x80040407;
 constexpr HRESULT MS_E_INVALIDSTREAMTYPE_    = (HRESULT)0x80040409;
+constexpr HRESULT MS_E_NOTRUNNING_           = (HRESULT)0x8004040A;
 constexpr HRESULT VFW_E_DVD_INVALIDDOMAIN_   = (HRESULT)0x80040275;
 constexpr HRESULT VFW_E_DVD_NO_BUTTON_       = (HRESULT)0x80040276;
 constexpr HRESULT VFW_E_DVD_RENDERFAIL_      = (HRESULT)0x80040284;
@@ -7444,22 +7448,42 @@ public:
     }
 };
 
-class AudioStreamSampleImpl final : public tt::Com<AudioStreamSampleImpl, IAudioStreamSample_> {
+/* A stream sample in its stream pin's update queue: IStreamSample::Update queues it, the pin's
+ * Receive fills it (audio: bytes into its IAudioData, video: a frame into its surface). */
+class AMStreamPin;
+struct AMQueuedSample {
+    AMStreamPin *qpin_;
+    bool pending_ = false, continuous_ = false;
+    HRESULT update_hr_ = S_OK;
+    HANDLE ext_event_ = nullptr;
+    STREAM_TIME_ start_ = 0, end_ = 0;
+    BYTE *buf_ = nullptr;   /* audio: the buffer being filled */
+    DWORD len_ = 0, pos_ = 0;
+    explicit AMQueuedSample(AMStreamPin *p) : qpin_(p) {}
+    /* no lock: the buffer Update fills (audio) */
+    virtual HRESULT update_buffer(BYTE **buf, DWORD *len) { *buf = nullptr; *len = 0; return S_OK; }
+    /* pin lock held */
+    virtual void finished() {}
+    virtual HRESULT copy_frame(const BYTE *src, LONG stride, LONG w, LONG h, LONG bpp)
+    {
+        (void)src; (void)stride; (void)w; (void)h; (void)bpp;
+        return E_NOTIMPL;
+    }
+protected:
+    ~AMQueuedSample() = default;
+};
+
+class AudioStreamSampleImpl final : public tt::Com<AudioStreamSampleImpl, IAudioStreamSample_>, public AMQueuedSample {
 public:
     IMediaStream_ *stream_;
     IAudioData_ *audio_data_;
-    STREAM_TIME_ start_ = 0, end_ = 0;
 
-    AudioStreamSampleImpl(IMediaStream_ *s, IAudioData_ *d) : stream_(s), audio_data_(d)
+    AudioStreamSampleImpl(IMediaStream_ *s, AMStreamPin *pin, IAudioData_ *d) : AMQueuedSample(pin), stream_(s), audio_data_(d)
     {
         if (stream_) stream_->AddRef();
         if (audio_data_) audio_data_->AddRef();
     }
-    ~AudioStreamSampleImpl()
-    {
-        if (audio_data_) audio_data_->Release();
-        if (stream_) stream_->Release();
-    }
+    ~AudioStreamSampleImpl();
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
@@ -7478,31 +7502,22 @@ public:
         if (stream_) stream_->AddRef();
         return stream_ ? S_OK : E_FAIL;
     }
-    HRESULT WINAPI GetSampleTimes(STREAM_TIME_ *st, STREAM_TIME_ *en, STREAM_TIME_ *cur) override
-    {
-        if (st) { if (!tt_mem_writable(st, sizeof(*st))) return E_POINTER; *st = start_; }
-        if (en) { if (!tt_mem_writable(en, sizeof(*en))) return E_POINTER; *en = end_; }
-        if (cur) { if (!tt_mem_writable(cur, sizeof(*cur))) return E_POINTER; *cur = start_; }
-        return S_OK;
-    }
-    HRESULT WINAPI SetSampleTimes(const STREAM_TIME_ *st, const STREAM_TIME_ *en) override
-    {
-        if (st) { if (!tt_mem_readable(st, sizeof(*st))) return E_POINTER; start_ = *st; }
-        if (en) { if (!tt_mem_readable(en, sizeof(*en))) return E_POINTER; end_ = *en; }
-        return S_OK;
-    }
-    HRESULT WINAPI Update(DWORD, HANDLE hEvent, void *, DWORD) override
-    {
-        if (hEvent && ds::w32.SetEvent) ds::w32.SetEvent(hEvent);
-        return MS_S_ENDOFSTREAM_;
-    }
-    HRESULT WINAPI CompletionStatus(DWORD, DWORD) override { return S_OK; }
+    HRESULT WINAPI GetSampleTimes(STREAM_TIME_ *st, STREAM_TIME_ *en, STREAM_TIME_ *cur) override;
+    HRESULT WINAPI SetSampleTimes(const STREAM_TIME_ *st, const STREAM_TIME_ *en) override;
+    HRESULT WINAPI Update(DWORD flags, HANDLE hEvent, void *apc, DWORD) override;
+    HRESULT WINAPI CompletionStatus(DWORD flags, DWORD ms) override;
     HRESULT WINAPI GetAudioData(IAudioData_ **ppAudio) override
     {
         if (!ppAudio || !tt_mem_writable(ppAudio, sizeof(*ppAudio))) return E_POINTER;
         *ppAudio = audio_data_;
         if (audio_data_) audio_data_->AddRef();
         return audio_data_ ? S_OK : E_FAIL;
+    }
+    HRESULT update_buffer(BYTE **buf, DWORD *len) override { return audio_data_->GetInfo(len, buf, nullptr); }
+    void finished() override
+    {
+        HRESULT hr = audio_data_->SetActual(pos_);
+        if (hr < 0) update_hr_ = hr;
     }
 };
 
@@ -7567,15 +7582,18 @@ public:
     HRESULT WINAPI GetAllocator(IMemAllocator_ **out) override;
     HRESULT WINAPI NotifyAllocator(IMemAllocator_ *a, BOOL) override;
     HRESULT WINAPI GetAllocatorRequirements(ALLOCATOR_PROPERTIES *p) override;
-    HRESULT WINAPI Receive(IMediaSample_ *s) override { return s ? S_OK : E_POINTER; }
+    HRESULT WINAPI Receive(IMediaSample_ *s) override;
     HRESULT WINAPI ReceiveMultiple(IMediaSample_ **s, LONG n, LONG *done) override
     {
         if (done) { if (!tt_mem_writable(done, sizeof(*done))) return E_POINTER; *done = 0; }
         if (n > 0 && (!s || !tt_mem_readable(s, (size_t)n * sizeof(*s)))) return E_POINTER;
-        if (done) *done = n > 0 ? n : 0;
-        return S_OK;
+        HRESULT hr = S_OK;
+        LONG i = 0;
+        for (; i < n && hr == S_OK; i++) hr = Receive(s[i]);
+        if (done) *done = i;
+        return hr;
     }
-    HRESULT WINAPI ReceiveCanBlock() override { return S_FALSE; }
+    HRESULT WINAPI ReceiveCanBlock() override { return S_OK; }
 };
 
 class AMStreamPin final : public IPin_ {
@@ -7593,6 +7611,14 @@ public:
     bool has_ddraw_ = false;
     LONG pref_w_ = 100, pref_h_ = 100;
     AMStreamMemInput mem_in_{ this };
+    /* the sample path, under *lock_: Update queues stream samples, Receive fills them */
+    pthread_cond_t cv_ = PTHREAD_COND_INITIALIZER;
+    FILTER_STATE state_ = State_Stopped;
+    bool eos_ = false, flushing_ = false;
+    REFERENCE_TIME seg_start_ = 0;
+    std::vector<AMQueuedSample *> updates_;   /* not referenced: a released sample unqueues itself */
+    struct Recv { IMediaSample_ *s; const BYTE *p; DWORD len, pos; REFERENCE_TIME start; };
+    std::vector<Recv> recvs_;                 /* audio: received data no sample has taken yet */
 
     AMStreamPin(tt::IUnknown *o, pthread_mutex_t *lk, IMediaStreamFilter_ **flt, const GUID &major, const WCHAR *nm,
                 WAVEFORMATEX_DS *afmt = nullptr, IMemAllocator_ *salloc = nullptr)
@@ -7621,10 +7647,147 @@ public:
     }
     ~AMStreamPin()
     {
+        for (auto &r : recvs_) r.s->Release();
         peer_.reset();
         alloc_.reset();
         ds::mt_free(&mt_);
+        pthread_cond_destroy(&cv_);
     }
+    bool is_audio() const { return major_ == MEDIATYPE_Audio; }
+    /* the filter, referenced (nullptr: not in one) */
+    IMediaStreamFilter_ *filter()
+    {
+        pthread_mutex_lock(lock_);
+        IMediaStreamFilter_ *f = flt_ ? *flt_ : nullptr;
+        pthread_mutex_unlock(lock_);
+        if (f) f->AddRef();
+        return f;
+    }
+    /* lock_ held */
+    void complete_locked(AMQueuedSample *s, HRESULT hr)
+    {
+        updates_.erase(std::remove(updates_.begin(), updates_.end(), s), updates_.end());
+        s->pending_ = false;
+        s->update_hr_ = hr;
+        s->finished();
+        if (s->ext_event_ && ds::w32.SetEvent) ds::w32.SetEvent(s->ext_event_);
+        pthread_cond_broadcast(&cv_);
+    }
+    REFERENCE_TIME audio_time_locked(const Recv &r) const
+    {
+        const WAVEFORMATEX_DS *f = (const WAVEFORMATEX_DS *)mt_.pbFormat;
+        if (!f || mt_.cbFormat < sizeof(*f) || !f->nAvgBytesPerSec) return r.start;
+        return r.start + (REFERENCE_TIME)(((uint64_t)r.pos * 10000000u + f->nAvgBytesPerSec / 2) / f->nAvgBytesPerSec);
+    }
+    /* lock_ held: copies received audio into the queued samples; `rel` gets the used-up media samples */
+    void process_audio_locked(std::vector<IMediaSample_ *> &rel)
+    {
+        while (!updates_.empty() && !recvs_.empty()) {
+            AMQueuedSample *s = updates_.front();
+            Recv &r = recvs_.front();
+            DWORD n = std::min(r.len - r.pos, s->len_ - s->pos_);
+            memcpy(s->buf_ + s->pos_, r.p + r.pos, n);
+            if (!s->pos_) s->start_ = audio_time_locked(r);
+            r.pos += n;
+            s->pos_ += n;
+            s->end_ = audio_time_locked(r);
+            if (s->pos_ == s->len_) complete_locked(s, S_OK);
+            if (r.pos == r.len) {
+                rel.push_back(r.s);
+                recvs_.erase(recvs_.begin());
+            }
+        }
+        while (eos_ && !updates_.empty()) {
+            AMQueuedSample *s = updates_.front();
+            complete_locked(s, s->pos_ ? S_OK : MS_S_ENDOFSTREAM_);
+        }
+    }
+    void flush_recvs_locked(std::vector<IMediaSample_ *> &rel)
+    {
+        for (auto &r : recvs_) rel.push_back(r.s);
+        recvs_.clear();
+    }
+    static void release_all(std::vector<IMediaSample_ *> &rel) { for (auto *m : rel) m->Release(); }
+    HRESULT update(AMQueuedSample *s, DWORD flags, HANDLE ev, void *apc)
+    {
+        BYTE *buf = nullptr;
+        DWORD len = 0;
+        HRESULT hr = s->update_buffer(&buf, &len);   /* first: MS_E_NOTINIT wins over bad arguments */
+        if (hr < 0) return hr;
+        if (ev && apc) return E_INVALIDARG;
+        if (apc) return E_NOTIMPL;   /* shortcut: no APC completion yet, add QueueUserAPC when an app needs it */
+        std::vector<IMediaSample_ *> rel;
+        pthread_mutex_lock(lock_);
+        if (state_ != State_Running) {
+            hr = MS_E_NOTRUNNING_;
+        } else if (!peer_ || (eos_ && !is_audio())) {
+            hr = s->update_hr_ = MS_S_ENDOFSTREAM_;
+        } else if (s->pending_) {
+            hr = MS_E_BUSY_;
+        } else {
+            s->buf_ = buf;
+            s->len_ = len;
+            s->pos_ = 0;
+            s->continuous_ = (flags & 3u) == 3u;   /* SSUPDATE_ASYNC | SSUPDATE_CONTINUOUS */
+            s->pending_ = true;
+            s->update_hr_ = MS_S_NOUPDATE_;
+            s->ext_event_ = ev;
+            updates_.push_back(s);
+            pthread_cond_broadcast(&cv_);
+            if (is_audio()) process_audio_locked(rel);
+            if (s->pending_ && ((flags & 1u /* SSUPDATE_ASYNC */) || ev)) {
+                hr = MS_S_PENDING_;
+            } else {
+                while (s->pending_) pthread_cond_wait(&cv_, lock_);
+                hr = s->update_hr_;
+            }
+        }
+        pthread_mutex_unlock(lock_);
+        release_all(rel);
+        return hr;
+    }
+    HRESULT completion_status(AMQueuedSample *s, DWORD flags, DWORD ms)
+    {
+        pthread_mutex_lock(lock_);
+        if (s->pending_) {
+            if (flags & 5u /* COMPSTAT_NOUPDATEOK | COMPSTAT_ABORT */) {
+                complete_locked(s, MS_S_NOUPDATE_);
+            } else if (flags & 2u /* COMPSTAT_WAIT */) {
+                s->continuous_ = false;
+                REFERENCE_TIME start = ds::now_100ns();
+                while (s->pending_) {
+                    if (ms == 0xFFFFFFFFu) { pthread_cond_wait(&cv_, lock_); continue; }
+                    REFERENCE_TIME spent = (ds::now_100ns() - start) / 10000;
+                    if (spent >= (REFERENCE_TIME)ms) break;
+                    ds::cond_wait_ms(&cv_, lock_, (DWORD)(ms - spent));
+                }
+            }
+        }
+        HRESULT hr = s->pending_ ? MS_S_PENDING_ : s->update_hr_;
+        pthread_mutex_unlock(lock_);
+        return hr;
+    }
+    /* a sample's last reference is gone */
+    void forget(AMQueuedSample *s)
+    {
+        pthread_mutex_lock(lock_);
+        updates_.erase(std::remove(updates_.begin(), updates_.end(), s), updates_.end());
+        s->pending_ = false;
+        pthread_mutex_unlock(lock_);
+    }
+    void set_state(FILTER_STATE st)
+    {
+        std::vector<IMediaSample_ *> rel;
+        pthread_mutex_lock(lock_);
+        if (st == State_Stopped) flush_recvs_locked(rel);
+        if (state_ == State_Stopped) eos_ = false;
+        state_ = st;
+        pthread_cond_broadcast(&cv_);
+        pthread_mutex_unlock(lock_);
+        release_all(rel);
+    }
+    HRESULT receive_audio(IMediaSample_ *ms);
+    HRESULT receive_video(IMediaSample_ *ms);
     static ULONG video_bpp_bytes(const GUID &sub)
     {
         if (sub == MEDIASUBTYPE_RGB32) return 4;
@@ -7810,11 +7973,145 @@ public:
         return *out ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI QueryInternalConnections(IPin_ **, ULONG *) override { return E_NOTIMPL; }
-    HRESULT WINAPI EndOfStream() override { return S_OK; }
-    HRESULT WINAPI BeginFlush() override { return S_OK; }
-    HRESULT WINAPI EndFlush() override { return S_OK; }
-    HRESULT WINAPI NewSegment(REFERENCE_TIME, REFERENCE_TIME, double) override { return S_OK; }
+    HRESULT WINAPI EndOfStream() override
+    {
+        std::vector<IMediaSample_ *> rel;
+        pthread_mutex_lock(lock_);
+        if (eos_ || flushing_) {
+            pthread_mutex_unlock(lock_);
+            return E_FAIL;
+        }
+        eos_ = true;
+        if (is_audio()) {
+            process_audio_locked(rel);
+        } else {
+            while (!updates_.empty()) complete_locked(updates_.front(), MS_S_ENDOFSTREAM_);
+        }
+        pthread_mutex_unlock(lock_);
+        release_all(rel);
+        /* outside lock_: the filter takes its lock and then the streams' (SetState) */
+        if (IMediaStreamFilter_ *f = filter()) {
+            f->EndOfStream();
+            f->Release();
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI BeginFlush() override
+    {
+        std::vector<IMediaSample_ *> rel;
+        pthread_mutex_lock(lock_);
+        bool cancel_eos = eos_;
+        flushing_ = true;
+        eos_ = false;
+        flush_recvs_locked(rel);
+        pthread_cond_broadcast(&cv_);
+        pthread_mutex_unlock(lock_);
+        release_all(rel);
+        if (IMediaStreamFilter_ *f = filter()) {
+            f->Flush(cancel_eos);
+            f->Release();
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI EndFlush() override
+    {
+        pthread_mutex_lock(lock_);
+        flushing_ = false;
+        pthread_mutex_unlock(lock_);
+        return S_OK;
+    }
+    HRESULT WINAPI NewSegment(REFERENCE_TIME start, REFERENCE_TIME, double) override
+    {
+        pthread_mutex_lock(lock_);
+        seg_start_ = start;
+        pthread_mutex_unlock(lock_);
+        return S_OK;
+    }
 };
+
+HRESULT AMStreamPin::receive_audio(IMediaSample_ *ms)
+{
+    BYTE *p = nullptr;
+    HRESULT hr = ms->GetPointer(&p);
+    if (hr < 0) return hr;
+    REFERENCE_TIME st = 0, en = 0;
+    ms->GetTime(&st, &en);
+    LONG len = ms->GetActualDataLength();
+    LONG size = ms->GetSize();
+    if (len > size) len = size;
+    bool queue = len > 0 && p;
+    if (queue) ms->AddRef();
+    std::vector<IMediaSample_ *> rel;
+    pthread_mutex_lock(lock_);
+    if (state_ == State_Stopped) hr = VFW_E_WRONG_STATE;
+    else if (flushing_) hr = S_FALSE;
+    if (hr == S_OK && queue) {
+        recvs_.push_back({ ms, p, (DWORD)len, 0, st + seg_start_ });
+        queue = false;
+        process_audio_locked(rel);
+    }
+    pthread_mutex_unlock(lock_);
+    if (queue) rel.push_back(ms);
+    release_all(rel);
+    return hr;
+}
+
+HRESULT AMStreamPin::receive_video(IMediaSample_ *ms)
+{
+    REFERENCE_TIME st = 0, en = 0;
+    ms->GetTime(&st, &en);
+    BYTE *p = nullptr;
+    if (ms->GetPointer(&p) < 0 || !p) return E_POINTER;
+    LONG avail = ms->GetActualDataLength();
+    LONG size = ms->GetSize();
+    if (avail > size) avail = size;
+    IMediaStreamFilter_ *f = filter();
+    /* presented at its time on the filter's clock, as a renderer: outside lock_, the filter locks itself */
+    for (;;) {
+        REFERENCE_TIME now = 0;
+        if (!f || f->GetCurrentStreamTime(&now) != S_OK || now + 10000 >= st) break;
+        pthread_mutex_lock(lock_);
+        bool wait = state_ == State_Running && !flushing_;
+        REFERENCE_TIME left = (st - now) / 10000 + 1;
+        if (wait) ds::cond_wait_ms(&cv_, lock_, (DWORD)(left > 10 ? 10 : left));
+        pthread_mutex_unlock(lock_);
+        if (!wait) break;
+    }
+    if (f) f->Release();
+    HRESULT hr = S_OK;
+    pthread_mutex_lock(lock_);
+    const BITMAPINFOHEADER_ *bih = ds::mt_bih(&mt_);
+    LONG w = bih ? bih->biWidth : 0, h = bih ? bih->biHeight : 0, bpp = bih ? bih->biBitCount : 0;
+    bool top_down = h < 0;
+    if (h < 0) h = h == INT32_MIN ? 0 : -h;
+    int64_t stride = (((int64_t)w * bpp + 31) & ~31) / 8;
+    if (stride > 0 && (int64_t)h * stride > avail) h = (LONG)(avail / stride);   /* never read past the buffer */
+    for (;;) {
+        if (state_ == State_Stopped) break;
+        if (flushing_) { hr = S_FALSE; break; }
+        if (updates_.empty()) { pthread_cond_wait(&cv_, lock_); continue; }
+        AMQueuedSample *s = updates_.front();
+        HRESULT chr = E_FAIL;
+        if (w > 0 && h > 0 && stride > 0) {
+            const BYTE *src = top_down ? p : p + (h - 1) * stride;
+            chr = s->copy_frame(src, (LONG)(top_down ? stride : -stride), w, h, bpp);
+        }
+        if (chr >= 0) {
+            s->start_ = st + seg_start_;
+            s->end_ = en + seg_start_;
+        }
+        if (s->continuous_ && chr >= 0) {
+            updates_.erase(updates_.begin());
+            updates_.push_back(s);
+            s->update_hr_ = chr;
+        } else {
+            complete_locked(s, chr);
+        }
+        break;
+    }
+    pthread_mutex_unlock(lock_);
+    return hr;
+}
 
 AMStreamEnumMT::AMStreamEnumMT(AMStreamPin *p, ULONG i) : pin_(p), idx_(i) { if (pin_) pin_->AddRef(); }
 AMStreamEnumMT::~AMStreamEnumMT() { if (pin_) pin_->Release(); }
@@ -7841,6 +8138,11 @@ HRESULT WINAPI AMStreamEnumMT::Next(ULONG n, AM_MEDIA_TYPE **out, ULONG *got)
 HRESULT WINAPI AMStreamMemInput::QueryInterface(const GUID &iid, void **out) { return pin_->QueryInterface(iid, out); }
 ULONG WINAPI AMStreamMemInput::AddRef() { return pin_->AddRef(); }
 ULONG WINAPI AMStreamMemInput::Release() { return pin_->Release(); }
+HRESULT WINAPI AMStreamMemInput::Receive(IMediaSample_ *s)
+{
+    if (!s || !probe_com_ptr(s)) return E_POINTER;
+    return pin_->is_audio() ? pin_->receive_audio(s) : pin_->receive_video(s);
+}
 HRESULT WINAPI AMStreamMemInput::GetAllocator(IMemAllocator_ **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
@@ -7870,6 +8172,46 @@ HRESULT WINAPI AMStreamMemInput::GetAllocatorRequirements(ALLOCATOR_PROPERTIES *
     return E_NOTIMPL;
 }
 
+AudioStreamSampleImpl::~AudioStreamSampleImpl()
+{
+    qpin_->forget(this);
+    if (audio_data_) audio_data_->Release();
+    if (stream_) stream_->Release();
+}
+/* the sample times, and the stream time now (0: not running) */
+static HRESULT am_sample_times(AMQueuedSample *q, STREAM_TIME_ *st, STREAM_TIME_ *en, STREAM_TIME_ *cur)
+{
+    if (st && !tt_mem_writable(st, sizeof(*st))) return E_POINTER;
+    if (en && !tt_mem_writable(en, sizeof(*en))) return E_POINTER;
+    if (cur && !tt_mem_writable(cur, sizeof(*cur))) return E_POINTER;
+    if (cur) {
+        *cur = 0;
+        if (IMediaStreamFilter_ *f = q->qpin_->filter()) {
+            f->GetCurrentStreamTime(cur);
+            f->Release();
+        }
+    }
+    pthread_mutex_lock(q->qpin_->lock_);
+    if (st) *st = q->start_;
+    if (en) *en = q->end_;
+    pthread_mutex_unlock(q->qpin_->lock_);
+    return S_OK;
+}
+static HRESULT am_set_sample_times(AMQueuedSample *q, const STREAM_TIME_ *st, const STREAM_TIME_ *en)
+{
+    if (st && !tt_mem_readable(st, sizeof(*st))) return E_POINTER;
+    if (en && !tt_mem_readable(en, sizeof(*en))) return E_POINTER;
+    pthread_mutex_lock(q->qpin_->lock_);
+    if (st) q->start_ = *st;
+    if (en) q->end_ = *en;
+    pthread_mutex_unlock(q->qpin_->lock_);
+    return S_OK;
+}
+HRESULT WINAPI AudioStreamSampleImpl::GetSampleTimes(STREAM_TIME_ *st, STREAM_TIME_ *en, STREAM_TIME_ *cur) { return am_sample_times(this, st, en, cur); }
+HRESULT WINAPI AudioStreamSampleImpl::SetSampleTimes(const STREAM_TIME_ *st, const STREAM_TIME_ *en) { return am_set_sample_times(this, st, en); }
+HRESULT WINAPI AudioStreamSampleImpl::Update(DWORD flags, HANDLE ev, void *apc, DWORD) { return qpin_->update(this, flags, ev, apc); }
+HRESULT WINAPI AudioStreamSampleImpl::CompletionStatus(DWORD flags, DWORD ms) { return qpin_->completion_status(this, flags, ms); }
+
 class AMAudioStreamImpl final : public tt::AggCom<AMAudioStreamImpl, IAudioMediaStream_> {
 public:
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
@@ -7878,7 +8220,6 @@ public:
     IAMMultiMediaStream_ *parent_mm_ = nullptr; /* weak back-ref, as on Windows */
     IMediaStreamFilter_ *parent_flt_ = nullptr;
     IFilterGraph_ *parent_fg_ = nullptr;
-    FILTER_STATE state_ = State_Stopped;
     WAVEFORMATEX_DS fmt_{};
     AMAudioStreamAMS ams_{ this };
     AMStreamPin pin_{ static_cast<IAudioMediaStream_ *>(this), &lock_, &parent_flt_, MEDIATYPE_Audio, DSW("I{A35FF56B-9FDA-11D0-8FDF-00C04FD9189D}"), &fmt_ };
@@ -7987,7 +8328,7 @@ public:
         if (!ppSample || !tt_mem_writable(ppSample, sizeof(*ppSample))) return E_POINTER;
         *ppSample = nullptr;
         if (!probe_com_ptr(pAudioData)) return E_POINTER;
-        auto *s = new (std::nothrow) AudioStreamSampleImpl(this, pAudioData);
+        auto *s = new (std::nothrow) AudioStreamSampleImpl(this, &pin_, pAudioData);
         if (!s) return E_OUTOFMEMORY;
         *ppSample = s;
         return S_OK;
@@ -8014,9 +8355,7 @@ HRESULT WINAPI AMAudioStreamAMS::Initialize(tt::IUnknown *, DWORD, const GUID &p
 }
 HRESULT WINAPI AMAudioStreamAMS::SetState(FILTER_STATE st)
 {
-    pthread_mutex_lock(&owner_->lock_);
-    owner_->state_ = st;
-    pthread_mutex_unlock(&owner_->lock_);
+    owner_->pin_.set_state(st);
     return S_OK;
 }
 HRESULT WINAPI AMAudioStreamAMS::JoinAMMultiMediaStream(IAMMultiMediaStream_ *mm)
@@ -8042,6 +8381,25 @@ HRESULT WINAPI AMAudioStreamAMS::JoinFilterGraph(IFilterGraph_ *fg)
 }
 
 /* DirectDraw stream sample + AMDirectDrawStream */
+/* IDirectDrawSurface (v1) up to Unlock */
+struct IDDSurf_AMS : tt::IUnknown {
+    virtual HRESULT WINAPI s03() = 0; virtual HRESULT WINAPI s04() = 0; virtual HRESULT WINAPI s05() = 0;
+    virtual HRESULT WINAPI s06() = 0; virtual HRESULT WINAPI s07() = 0; virtual HRESULT WINAPI s08() = 0;
+    virtual HRESULT WINAPI s09() = 0; virtual HRESULT WINAPI s10() = 0; virtual HRESULT WINAPI s11() = 0;
+    virtual HRESULT WINAPI s12() = 0; virtual HRESULT WINAPI s13() = 0; virtual HRESULT WINAPI s14() = 0;
+    virtual HRESULT WINAPI s15() = 0; virtual HRESULT WINAPI s16() = 0; virtual HRESULT WINAPI s17() = 0;
+    virtual HRESULT WINAPI s18() = 0; virtual HRESULT WINAPI s19() = 0; virtual HRESULT WINAPI s20() = 0;
+    virtual HRESULT WINAPI s21() = 0;
+    virtual HRESULT WINAPI GetSurfaceDesc(DDSD2_VMR *) = 0;
+    virtual HRESULT WINAPI s23() = 0; virtual HRESULT WINAPI s24() = 0;
+    virtual HRESULT WINAPI Lock(RECT *, DDSD2_VMR *, DWORD, HANDLE) = 0;
+    virtual HRESULT WINAPI s26() = 0; virtual HRESULT WINAPI s27() = 0; virtual HRESULT WINAPI s28() = 0;
+    virtual HRESULT WINAPI s29() = 0; virtual HRESULT WINAPI s30() = 0; virtual HRESULT WINAPI s31() = 0;
+    virtual HRESULT WINAPI Unlock(void *) = 0;
+};
+TT_GUID(IID_IDirectDrawSurface_AMS, 0x6c14db81, 0xa733, 0x11ce, 0xa5, 0x21, 0x00, 0x20, 0xaf, 0x0b, 0xe5, 0x60);
+constexpr DWORD kDdsdV1Size = TT_64 ? 120 : 108;   /* sizeof(DDSURFACEDESC) */
+
 class DDStreamSampleImpl;
 class DDMediaSampleTearOff final : public IDirectDrawMediaSample_ {
 public:
@@ -8054,16 +8412,16 @@ public:
     HRESULT WINAPI LockMediaSamplePointer() override { return S_OK; }
 };
 
-class DDStreamSampleImpl final : public tt::Com<DDStreamSampleImpl, IDirectDrawStreamSample_> {
+class DDStreamSampleImpl final : public tt::Com<DDStreamSampleImpl, IDirectDrawStreamSample_>, public AMQueuedSample {
 public:
     IMediaStream_ *stream_;
     IAMMultiMediaStream_ *mm_;
-    tt::IUnknown *surf_;
+    IDDSurf_AMS *surf_;   /* IDirectDrawSurface */
     RECT rect_{ 0, 0, 0, 0 };
-    STREAM_TIME_ start_ = 0, end_ = 0;
     DDMediaSampleTearOff ddms_{ this };
 
-    DDStreamSampleImpl(IMediaStream_ *s, IAMMultiMediaStream_ *mm, tt::IUnknown *surf, const RECT *r) : stream_(s), mm_(mm), surf_(surf)
+    DDStreamSampleImpl(IMediaStream_ *s, AMStreamPin *pin, IAMMultiMediaStream_ *mm, IDDSurf_AMS *surf, const RECT *r)
+        : AMQueuedSample(pin), stream_(s), mm_(mm), surf_(surf)
     {
         if (stream_) stream_->AddRef();
         if (mm_) mm_->AddRef();
@@ -8072,6 +8430,7 @@ public:
     }
     ~DDStreamSampleImpl()
     {
+        qpin_->forget(this);
         if (surf_) surf_->Release();
         if (mm_) mm_->Release();
         if (stream_) stream_->Release();
@@ -8099,31 +8458,33 @@ public:
         if (stream_) stream_->AddRef();
         return stream_ ? S_OK : E_FAIL;
     }
-    HRESULT WINAPI GetSampleTimes(STREAM_TIME_ *st, STREAM_TIME_ *en, STREAM_TIME_ *cur) override
+    HRESULT WINAPI GetSampleTimes(STREAM_TIME_ *st, STREAM_TIME_ *en, STREAM_TIME_ *cur) override { return am_sample_times(this, st, en, cur); }
+    HRESULT WINAPI SetSampleTimes(const STREAM_TIME_ *st, const STREAM_TIME_ *en) override { return am_set_sample_times(this, st, en); }
+    HRESULT WINAPI Update(DWORD flags, HANDLE ev, void *apc, DWORD) override { return qpin_->update(this, flags, ev, apc); }
+    HRESULT WINAPI CompletionStatus(DWORD flags, DWORD ms) override { return qpin_->completion_status(this, flags, ms); }
+    /* pin lock held: one frame (rows top-down, `stride` apart) into the sample's rectangle */
+    HRESULT copy_frame(const BYTE *src, LONG stride, LONG w, LONG h, LONG bpp) override
     {
-        if (st) { if (!tt_mem_writable(st, sizeof(*st))) return E_POINTER; *st = start_; }
-        if (en) { if (!tt_mem_writable(en, sizeof(*en))) return E_POINTER; *en = end_; }
-        if (cur) { if (!tt_mem_writable(cur, sizeof(*cur))) return E_POINTER; *cur = start_; }
-        return S_OK;
+        RECT rc = rect_;
+        DDSD2_VMR d{};
+        d.dwSize = kDdsdV1Size;
+        HRESULT hr = surf_->Lock(&rc, &d, 1 /* DDLOCK_WAIT */, nullptr);
+        if (hr < 0) return hr;
+        LONG rows = std::min<LONG>(rc.bottom - rc.top, h);
+        size_t dst_row = (size_t)(rc.right - rc.left) * d.pf.dwRGBBitCount / 8;
+        size_t src_row = (size_t)w * (size_t)bpp / 8;
+        size_t n = std::min(dst_row, src_row);
+        BYTE *dst = (BYTE *)d.lpSurface;
+        for (LONG y = 0; dst && y < rows; ++y)
+            memcpy(dst + (ptrdiff_t)y * d.lPitch, src + (ptrdiff_t)y * stride, n);
+        return surf_->Unlock(d.lpSurface);
     }
-    HRESULT WINAPI SetSampleTimes(const STREAM_TIME_ *st, const STREAM_TIME_ *en) override
-    {
-        if (st) { if (!tt_mem_readable(st, sizeof(*st))) return E_POINTER; start_ = *st; }
-        if (en) { if (!tt_mem_readable(en, sizeof(*en))) return E_POINTER; end_ = *en; }
-        return S_OK;
-    }
-    HRESULT WINAPI Update(DWORD, HANDLE hEvent, void *, DWORD) override
-    {
-        if (hEvent && ds::w32.SetEvent) ds::w32.SetEvent(hEvent);
-        return MS_S_ENDOFSTREAM_;
-    }
-    HRESULT WINAPI CompletionStatus(DWORD, DWORD) override { return S_OK; }
     HRESULT WINAPI GetSurface(tt::IUnknown **ppSurf, RECT *pRect) override
     {
         if (ppSurf && !tt_mem_writable(ppSurf, sizeof(*ppSurf))) return E_POINTER;
         if (pRect && !tt_mem_writable(pRect, sizeof(RECT))) return E_POINTER;
         if (ppSurf) {
-            *ppSurf = surf_;
+            *ppSurf = static_cast<tt::IUnknown *>(surf_);
             if (surf_) surf_->AddRef();
         }
         if (pRect) *pRect = rect_;
@@ -8144,18 +8505,6 @@ HRESULT WINAPI DDMediaSampleTearOff::GetSurfaceAndReleaseLock(tt::IUnknown **ppS
 {
     return owner_->GetSurface(ppSurf, pRect);
 }
-
-struct IDDSurf_AMS : tt::IUnknown {
-    virtual HRESULT WINAPI s03() = 0; virtual HRESULT WINAPI s04() = 0; virtual HRESULT WINAPI s05() = 0;
-    virtual HRESULT WINAPI s06() = 0; virtual HRESULT WINAPI s07() = 0; virtual HRESULT WINAPI s08() = 0;
-    virtual HRESULT WINAPI s09() = 0; virtual HRESULT WINAPI s10() = 0; virtual HRESULT WINAPI s11() = 0;
-    virtual HRESULT WINAPI s12() = 0; virtual HRESULT WINAPI s13() = 0; virtual HRESULT WINAPI s14() = 0;
-    virtual HRESULT WINAPI s15() = 0; virtual HRESULT WINAPI s16() = 0; virtual HRESULT WINAPI s17() = 0;
-    virtual HRESULT WINAPI s18() = 0; virtual HRESULT WINAPI s19() = 0; virtual HRESULT WINAPI s20() = 0;
-    virtual HRESULT WINAPI s21() = 0;
-    virtual HRESULT WINAPI GetSurfaceDesc(DDSD2_VMR *) = 0;
-};
-
 class AMDirectDrawStreamImpl;
 class AMDDStreamAMS final : public IAMMediaStream_ {
 public:
@@ -8189,7 +8538,6 @@ public:
     std::shared_ptr<tt::IUnknown> palette_;
     DDSD2_VMR fmt_{};
     bool has_fmt_ = false;
-    FILTER_STATE state_ = State_Stopped;
     STREAM_TIME_ frame_time_ = 333333; /* ~30 fps */
     AMDDStreamAMS ams_{ this };
     struct AllocTearOff final : IMemAllocator_ {
@@ -8481,7 +8829,7 @@ public:
             rc = *pRect;
             has_rc = true;
         }
-        tt::IUnknown *created_surf = nullptr;
+        tt::IUnknown *surf = nullptr;   /* IDirectDrawSurface, referenced */
         if (!pSurface) {
             std::shared_ptr<tt::IUnknown> dd;
             DDSD2_VMR cur_fmt{};
@@ -8535,21 +8883,25 @@ public:
                 void *raw_surf = nullptr;
                 HRESULT shr = dd1->CreateSurface(&desc, &raw_surf, nullptr);
                 if (shr >= 0 && raw_surf)
-                    created_surf = (tt::IUnknown *)raw_surf;
+                    surf = (tt::IUnknown *)raw_surf;
                 else
                     return shr < 0 ? shr : E_FAIL;
             } else {
                 return E_FAIL;
             }
-            pSurface = created_surf;
             if (!has_rc) { rc = { 0, 0, (LONG)w, (LONG)h }; has_rc = true; }
         } else {
+            /* frames are copied through IDirectDrawSurface, whichever version the caller passed */
+            HRESULT qhr = pSurface->QueryInterface(IID_IDirectDrawSurface_AMS, (void **)&surf);
+            if (qhr < 0 || !surf) return qhr < 0 ? qhr : E_NOINTERFACE;
             /* Query surface description for pixel format validation, default rect, and stream format inference. */
             DDSD2_VMR desc{};
-            desc.dwSize = (TT_64 ? 120 : 108);
-            if (reinterpret_cast<IDDSurf_AMS *>(pSurface)->GetSurfaceDesc(&desc) >= 0) {
-                if ((desc.pf.dwFlags & 0x08u /* DDPF_PALETTEINDEXED4 */) || desc.pf.dwRGBBitCount == 4)
+            desc.dwSize = kDdsdV1Size;
+            if (reinterpret_cast<IDDSurf_AMS *>(surf)->GetSurfaceDesc(&desc) >= 0) {
+                if ((desc.pf.dwFlags & 0x08u /* DDPF_PALETTEINDEXED4 */) || desc.pf.dwRGBBitCount == 4) {
+                    surf->Release();
                     return (HRESULT)0x88760250u; /* DDERR_INVALIDSURFACETYPE */
+                }
                 if (!has_rc && desc.dwWidth > 0 && desc.dwHeight > 0) {
                     rc = { 0, 0, (LONG)desc.dwWidth, (LONG)desc.dwHeight };
                     has_rc = true;
@@ -8571,8 +8923,8 @@ public:
         pthread_mutex_lock(&lock_);
         mm = parent_mm_;
         pthread_mutex_unlock(&lock_);
-        auto *s = new (std::nothrow) DDStreamSampleImpl(this, mm, pSurface, has_rc ? &rc : nullptr);
-        if (created_surf) created_surf->Release();
+        auto *s = new (std::nothrow) DDStreamSampleImpl(this, &pin_, mm, reinterpret_cast<IDDSurf_AMS *>(surf), has_rc ? &rc : nullptr);
+        surf->Release();
         if (!s) return E_OUTOFMEMORY;
         *ppSample = s;
         return S_OK;
@@ -8627,9 +8979,7 @@ HRESULT WINAPI AMDDStreamAMS::Initialize(tt::IUnknown *src, DWORD, const GUID &p
 }
 HRESULT WINAPI AMDDStreamAMS::SetState(FILTER_STATE st)
 {
-    pthread_mutex_lock(&owner_->lock_);
-    owner_->state_ = st;
-    pthread_mutex_unlock(&owner_->lock_);
+    owner_->pin_.set_state(st);
     if (st != State_Stopped) owner_->alloc_to_.Commit();
     else owner_->alloc_to_.Decommit();
     return S_OK;
@@ -8692,6 +9042,7 @@ public:
     std::shared_ptr<IReferenceClock_> clock_;
     IFilterGraph_ *graph_ = nullptr;
     REFERENCE_TIME start_ = 0;
+    size_t eos_count_ = 0;   /* streams at their end */
     WCHAR name_[128] = {};
     std::vector<std::shared_ptr<IAMMediaStream_>> streams_;
     FilterMiscFlagsTearOff misc_{ this, 1 /* AM_FILTER_MISC_FLAGS_IS_RENDERER */ };
@@ -8751,14 +9102,48 @@ public:
         *clsid = CLSID_MediaStreamFilter;
         return S_OK;
     }
-    HRESULT WINAPI Stop() override { pthread_mutex_lock(&lock_); state_ = State_Stopped; pthread_mutex_unlock(&lock_); return S_OK; }
-    HRESULT WINAPI Pause() override { pthread_mutex_lock(&lock_); state_ = State_Paused; pthread_mutex_unlock(&lock_); return S_OK; }
+    /* lock_ held (order: filter, then stream) */
+    void set_state_locked(FILTER_STATE st)
+    {
+        if (state_ == st) return;
+        for (auto &s : streams_) s->SetState(st);
+        state_ = st;
+    }
+    /* EC_COMPLETE once every stream has ended (the graph's end-of-stream event for IMultiMediaStream) */
+    void send_complete()
+    {
+        IMediaEventSink_ *sink = nullptr;
+        pthread_mutex_lock(&lock_);
+        IFilterGraph_ *g = graph_;   /* not referenced: the graph holds this filter */
+        pthread_mutex_unlock(&lock_);
+        if (g && g->QueryInterface(IID_IMediaEventSink, (void **)&sink) >= 0 && sink) {
+            sink->Notify(EC_COMPLETE, S_OK, (LONG_PTR)static_cast<IBaseFilter_ *>(this));
+            sink->Release();
+        }
+    }
+    HRESULT WINAPI Stop() override
+    {
+        pthread_mutex_lock(&lock_);
+        eos_count_ = 0;
+        set_state_locked(State_Stopped);
+        pthread_mutex_unlock(&lock_);
+        return S_OK;
+    }
+    HRESULT WINAPI Pause() override
+    {
+        pthread_mutex_lock(&lock_);
+        set_state_locked(State_Paused);
+        pthread_mutex_unlock(&lock_);
+        return S_OK;
+    }
     HRESULT WINAPI Run(REFERENCE_TIME start) override
     {
         pthread_mutex_lock(&lock_);
+        bool complete = state_ != State_Running && !streams_.empty() && eos_count_ == streams_.size();
         start_ = start;
-        state_ = State_Running;
+        set_state_locked(State_Running);
         pthread_mutex_unlock(&lock_);
+        if (complete) send_complete();
         return S_OK;
     }
     HRESULT WINAPI GetState(DWORD, FILTER_STATE *st) override
@@ -8964,16 +9349,31 @@ public:
         pthread_mutex_lock(&lock_);
         c = clock_;
         st = start_;
+        bool running = state_ == State_Running;
         pthread_mutex_unlock(&lock_);
-        if (!c) { *pCurrentStreamTime = 0; return S_OK; }
+        if (!c || !running) { *pCurrentStreamTime = 0; return S_FALSE; }
         REFERENCE_TIME now = 0;
         HRESULT hr = c->GetTime(&now);
         *pCurrentStreamTime = (hr >= 0 && now > st) ? (now - st) : 0;
         return S_OK;
     }
     HRESULT WINAPI WaitUntil(REFERENCE_TIME) override { return S_OK; }
-    HRESULT WINAPI Flush(BOOL) override { return S_OK; }
-    HRESULT WINAPI EndOfStream() override { return S_OK; }
+    HRESULT WINAPI Flush(BOOL cancel_eos) override
+    {
+        pthread_mutex_lock(&lock_);
+        if (cancel_eos && eos_count_) --eos_count_;
+        pthread_mutex_unlock(&lock_);
+        return S_OK;
+    }
+    HRESULT WINAPI EndOfStream() override
+    {
+        pthread_mutex_lock(&lock_);
+        ++eos_count_;
+        bool complete = state_ == State_Running && eos_count_ == streams_.size();
+        pthread_mutex_unlock(&lock_);
+        if (complete) send_complete();
+        return S_OK;
+    }
 };
 
 HRESULT WINAPI MediaStreamFilterSeeking::QueryInterface(const GUID &iid, void **out) { return owner_->QueryInterface(iid, out); }
@@ -9032,7 +9432,7 @@ public:
     std::vector<std::shared_ptr<IAMMediaStream_>> streams_;
     std::u16string filename_;
     DWORD video_state_ = 0, audio_state_ = 0;
-    HANDLE eos_event_ = nullptr;
+    HANDLE eos_event_ = nullptr;   /* the graph's */
     AMMultiMediaStreamDSS dss_{ this };
 
     ~AMMultiMediaStreamImpl()
@@ -9046,12 +9446,18 @@ public:
         streams_.clear();
         filter_.reset();
         graph_.reset();
-        if (eos_event_) {
-            auto ch = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle");
-            if (ch) ch(eos_event_);
-            eos_event_ = nullptr;
-        }
         pthread_mutex_destroy(&lock_);
+    }
+    /* the graph's event handle, which then is signalled at the end of the streams only (EC_COMPLETE) */
+    static HANDLE graph_eos_event(IGraphBuilder_ *g)
+    {
+        IMediaEventEx_ *me = nullptr;
+        OAEVENT h = 0;
+        if (g->QueryInterface(IID_IMediaEventEx, (void **)&me) >= 0 && me) {
+            if (me->GetEventHandle(&h) >= 0) me->SetNotifyFlags(1 /* AM_MEDIAEVENT_NONOTIFY */);
+            me->Release();
+        }
+        return (HANDLE)h;
     }
 
     HRESULT inner_qi(const GUID &iid, void **out)
@@ -9202,26 +9608,9 @@ public:
     HRESULT WINAPI GetEndOfStreamEventHandle(HANDLE *phEOS) override
     {
         if (!phEOS || !tt_mem_writable(phEOS, sizeof(*phEOS))) return E_POINTER;
-        HANDLE ev = nullptr;
         pthread_mutex_lock(&lock_);
-        ev = eos_event_;
+        *phEOS = eos_event_;
         pthread_mutex_unlock(&lock_);
-        if (!ev) {
-            auto ce = (HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *))tt_builtin_lookup("kernel32", "CreateEventW");
-            HANDLE created = ce ? ce(nullptr, TRUE, FALSE, nullptr) : nullptr;
-            if (!created) { *phEOS = nullptr; return E_OUTOFMEMORY; }
-            HANDLE dup = nullptr;
-            pthread_mutex_lock(&lock_);
-            if (!eos_event_) eos_event_ = created;
-            else dup = created;
-            ev = eos_event_;
-            pthread_mutex_unlock(&lock_);
-            if (dup) {
-                auto ch = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle");
-                if (ch) ch(dup);
-            }
-        }
-        *phEOS = ev;
         return S_OK;
     }
 
@@ -9249,6 +9638,7 @@ public:
             flt = make_com_shared(raw_flt, false);
         }
         g->AddFilter(flt.get(), DSW("MediaStreamFilter"));
+        HANDLE ev = graph_eos_event(g.get());
 
         std::shared_ptr<IGraphBuilder_> old_g;
         std::shared_ptr<MediaStreamFilterImpl> old_f;
@@ -9257,6 +9647,7 @@ public:
         old_f.swap(filter_);
         graph_.swap(g);
         filter_.swap(flt);
+        eos_event_ = ev;
         type_ = StreamType;
         flags_ = dwFlags;
         initialized_ = true;
@@ -9305,8 +9696,9 @@ public:
             HRESULT hr = co_create_helper(CLSID_FilterGraph, IID_IGraphBuilder, (void **)&raw);
             if (hr < 0) return hr;
             std::shared_ptr<IGraphBuilder_> created = make_com_shared(raw, false);
+            HANDLE ev = graph_eos_event(raw);
             pthread_mutex_lock(&lock_);
-            if (!graph_) { graph_ = created; added_to_graph = true; }
+            if (!graph_) { graph_ = created; eos_event_ = ev; added_to_graph = true; }
             g = graph_;
             pthread_mutex_unlock(&lock_);
         }

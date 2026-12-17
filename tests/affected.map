@@ -2326,3 +2326,10 @@ src/netapi32.cpp          ^(netapi32|wave_1003_sweep55_56)\b
 src/normaliz.cpp          ^(wave_859|wave_1003_sweep55_56)\b
 src/console_output.cpp    ^(console|wave_1003_sweep55_56)\b
 src/kernel32_ext.cpp      ^(kernelext|wave_873|procscope_581|wave_1003_sweep55_56)\b
+# amstream sample path (dshow_classes), the graph's AM_MEDIAEVENT_NONOTIFY end-of-stream event (quartz), and the
+# splitter, renderer base and DirectDraw surfaces tests/amstream.c goes through
+src/dshow_classes.cpp     ^(amstream|dshow|dshow_conf_600|crash_sweep_639)\b
+src/quartz.cpp            ^(amstream|dshow|dshow_conf_600)\b
+src/dshow_source.cpp      ^amstream\b
+src/dshow_base.cpp        ^amstream\b
+src/ddraw.cpp             ^amstream\b

@@ -123,7 +123,7 @@
 - Media Foundation for game cutscenes: the DXGI device manager, DXGI surface buffers, the source reader
   into D3D11 textures and the media engine in frame-server mode (`mfdxgi.cpp`, `mfengine.cpp`).
 - DirectShow: filter graph manager, FFmpeg splitter, VMR-7/9 and EVR renderers, audio renderers,
-  Sample Grabber (`quartz.cpp`, `dshow_*.cpp`, `qedit.cpp`; amstream not yet).
+  Sample Grabber, amstream multimedia streams (`quartz.cpp`, `dshow_*.cpp`, `qedit.cpp`).
 - Windows Media Format SDK readers (`wmvcore.cpp`): sync and async WMV/WMA readers on FFmpeg.
 - IME on `text-input-v3` (`imm.cpp`); the clipboard on `wl_data_device` (`clipboard.cpp`);
   custom cursor images.
@@ -141,7 +141,7 @@
 
 **Not yet implemented** (priority order for running real games and desktop apps):
 1. Auto-starting installed `SERVICE_AUTO_START` user services at prefix session boot (services currently start when explicitly launched via `StartService` / MSI `StartServices` / `sc start`).
-2. comctl32 list view groups, `amstream`, and DirectWrite/D2D1 features (sprite batches, SVG, ink, image sources) WPF / paint.net may need.
+2. comctl32 list view groups and DirectWrite/D2D1 features (sprite batches, SVG, ink, image sources) WPF / paint.net may need.
 3. PipeWire route volume for hardware sinks (volume is the node's `Props` today).
 4. 32-bit: ray tracing and descriptor-heap extensions (union selectors in the Vulkan conversion).
 5. GL in child windows at their offset, `WGL_ARB_pbuffer`.

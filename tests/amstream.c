@@ -1,0 +1,401 @@
+/*
+ * amstream (DirectShow multimedia streaming): class objects, IAMMultiMediaStream set-up, the stream and sample
+ * argument checks, and the sample path end to end: OpenFile on a generated WAV (IAudioStreamSample::Update fills
+ * IAudioData with the file's PCM, then MS_S_ENDOFSTREAM and the end-of-stream event) and on a generated
+ * uncompressed AVI (IDirectDrawStreamSample::Update copies each frame, upright, into the sample's surface).
+ * Regression: Update always returned MS_S_ENDOFSTREAM without data, the filter never ran its streams and the
+ * end-of-stream event was never signalled.
+ */
+#define COBJMACROS
+#define INITGUID
+#include <windows.h>
+#include <objbase.h>
+#include <ddraw.h>
+#include <amstream.h>
+#include <stdio.h>
+#include <string.h>
+
+static int g_pass = 0, g_fail = 0;
+#define CHECK(cond, ...) do { \
+    if (cond) { g_pass++; } \
+    else { g_fail++; printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); } \
+} while (0)
+#define CHECK_HR(expr, want) do { HRESULT hr_ = (expr); CHECK(hr_ == (HRESULT)(want), "%s: hr %#lx, want %#lx", #expr, (unsigned long)hr_, (unsigned long)(want)); } while (0)
+
+DEFINE_GUID(T_CLSID_Bogus, 0x12345678, 0x1234, 0x1234, 0x12, 0x34, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc);
+
+static void write_file(const WCHAR *path, const void *data, DWORD size)
+{
+    HANDLE h = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    DWORD done = 0;
+    CHECK(h != INVALID_HANDLE_VALUE, "create %ls: %lu", path, GetLastError());
+    if (h == INVALID_HANDLE_VALUE) return;
+    CHECK(WriteFile(h, data, size, &done, NULL) && done == size, "write");
+    CloseHandle(h);
+}
+
+static void put32(BYTE **p, DWORD v) { memcpy(*p, &v, 4); *p += 4; }
+static void put16(BYTE **p, WORD v) { memcpy(*p, &v, 2); *p += 2; }
+static void putcc(BYTE **p, const char *cc) { memcpy(*p, cc, 4); *p += 4; }
+
+/* 11025 Hz mono 16-bit (IAudioMediaStream's default format) */
+#define WAV_BYTES 4410
+static BYTE g_pcm[WAV_BYTES];
+static void make_wav(const WCHAR *path)
+{
+    static BYTE buf[44 + WAV_BYTES];
+    BYTE *p = buf;
+    for (int i = 0; i < WAV_BYTES; i++) g_pcm[i] = (BYTE)(i * 7 + i / 256);
+    putcc(&p, "RIFF"); put32(&p, 36 + WAV_BYTES); putcc(&p, "WAVE");
+    putcc(&p, "fmt "); put32(&p, 16);
+    put16(&p, 1); put16(&p, 1); put32(&p, 11025); put32(&p, 22050); put16(&p, 2); put16(&p, 16);
+    putcc(&p, "data"); put32(&p, WAV_BYTES);
+    memcpy(p, g_pcm, WAV_BYTES);
+    write_file(path, buf, sizeof buf);
+}
+
+/* 4x4 RGB32 bottom-up DIB frames at 10 fps; pixel (x, y) of frame f (y from the top) */
+#define AVI_W 4
+#define AVI_H 4
+#define AVI_FRAMES 2
+static DWORD avi_pixel(int f, int x, int y) { return (DWORD)((f + 1) << 16 | (y + 1) << 8 | (x + 1) << 4); }
+static void make_avi(const WCHAR *path)
+{
+    static BYTE buf[4096];
+    const DWORD frame = AVI_W * AVI_H * 4;
+    BYTE *p = buf, *riff_size, *hdrl_size, *strl_size, *movi_size, *movi_start;
+    putcc(&p, "RIFF"); riff_size = p; put32(&p, 0); putcc(&p, "AVI ");
+    putcc(&p, "LIST"); hdrl_size = p; put32(&p, 0); putcc(&p, "hdrl");
+    putcc(&p, "avih"); put32(&p, 56);
+    put32(&p, 100000); put32(&p, frame * 10); put32(&p, 0); put32(&p, 0x10 /* AVIF_HASINDEX */);
+    put32(&p, AVI_FRAMES); put32(&p, 0); put32(&p, 1); put32(&p, frame);
+    put32(&p, AVI_W); put32(&p, AVI_H); put32(&p, 0); put32(&p, 0); put32(&p, 0); put32(&p, 0);
+    putcc(&p, "LIST"); strl_size = p; put32(&p, 0); putcc(&p, "strl");
+    putcc(&p, "strh"); put32(&p, 56);
+    putcc(&p, "vids"); put32(&p, 0); put32(&p, 0); put16(&p, 0); put16(&p, 0); put32(&p, 0);
+    put32(&p, 1); put32(&p, 10); put32(&p, 0); put32(&p, AVI_FRAMES); put32(&p, frame); put32(&p, 0xFFFFFFFF); put32(&p, 0);
+    put16(&p, 0); put16(&p, 0); put16(&p, AVI_W); put16(&p, AVI_H);
+    putcc(&p, "strf"); put32(&p, 40);
+    put32(&p, 40); put32(&p, AVI_W); put32(&p, AVI_H); put16(&p, 1); put16(&p, 32); put32(&p, 0 /* BI_RGB */);
+    put32(&p, frame); put32(&p, 0); put32(&p, 0); put32(&p, 0); put32(&p, 0);
+    { DWORD n = (DWORD)(p - strl_size - 4); memcpy(strl_size, &n, 4); }
+    { DWORD n = (DWORD)(p - hdrl_size - 4); memcpy(hdrl_size, &n, 4); }
+    putcc(&p, "LIST"); movi_size = p; put32(&p, 0); movi_start = p; putcc(&p, "movi");
+    DWORD offs[AVI_FRAMES];
+    for (int f = 0; f < AVI_FRAMES; f++) {
+        offs[f] = (DWORD)(p - movi_start);
+        putcc(&p, "00db"); put32(&p, frame);
+        for (int row = 0; row < AVI_H; row++)   /* bottom-up: the last image row first */
+            for (int x = 0; x < AVI_W; x++) put32(&p, avi_pixel(f, x, AVI_H - 1 - row));
+    }
+    { DWORD n = (DWORD)(p - movi_size - 4); memcpy(movi_size, &n, 4); }
+    putcc(&p, "idx1"); put32(&p, 16 * AVI_FRAMES);
+    for (int f = 0; f < AVI_FRAMES; f++) { putcc(&p, "00db"); put32(&p, 0x10 /* AVIIF_KEYFRAME */); put32(&p, offs[f]); put32(&p, frame); }
+    { DWORD n = (DWORD)(p - riff_size - 4); memcpy(riff_size, &n, 4); }
+    write_file(path, buf, (DWORD)(p - buf));
+}
+
+static void test_class_objects(void)
+{
+    static const GUID *clsids[] = { &CLSID_AMMultiMediaStream, &CLSID_AMDirectDrawStream, &CLSID_AMAudioStream,
+                                    &CLSID_AMAudioData, &CLSID_MediaStreamFilter };
+    for (unsigned i = 0; i < sizeof clsids / sizeof *clsids; i++) {
+        IUnknown *u = NULL;
+        CHECK_HR(CoCreateInstance(clsids[i], NULL, CLSCTX_INPROC_SERVER, &IID_IUnknown, (void **)&u), S_OK);
+        if (u) IUnknown_Release(u);
+    }
+    HMODULE mod = LoadLibraryW(L"amstream.dll");
+    CHECK(mod != NULL, "LoadLibrary amstream: %lu", GetLastError());
+    if (!mod) return;
+    HRESULT (WINAPI *gco)(REFCLSID, REFIID, void **) = (void *)GetProcAddress(mod, "DllGetClassObject");
+    HRESULT (WINAPI *can_unload)(void) = (void *)GetProcAddress(mod, "DllCanUnloadNow");
+    CHECK(gco && can_unload, "exports");
+    if (gco) {
+        IClassFactory *cf = NULL;
+        void *obj = (void *)1;
+        CHECK_HR(gco(&T_CLSID_Bogus, &IID_IClassFactory, &obj), CLASS_E_CLASSNOTAVAILABLE);
+        CHECK(obj == NULL, "out not cleared");
+        CHECK_HR(gco(&CLSID_AMMultiMediaStream, &IID_IClassFactory, (void **)&cf), S_OK);
+        if (cf) {
+            IAMMultiMediaStream *mm = NULL;
+            CHECK_HR(IClassFactory_CreateInstance(cf, NULL, &IID_IAMMultiMediaStream, (void **)&mm), S_OK);
+            if (mm) IAMMultiMediaStream_Release(mm);
+            IClassFactory_Release(cf);
+        }
+    }
+    if (can_unload) {
+        HRESULT hr = can_unload();
+        CHECK(hr == S_OK || hr == S_FALSE, "DllCanUnloadNow %#lx", (unsigned long)hr);
+    }
+    FreeLibrary(mod);
+}
+
+static void test_audio_data(void)
+{
+    IAudioData *ad = NULL;
+    DWORD len = 7, actual = 7;
+    BYTE *ptr = (BYTE *)1;
+    WAVEFORMATEX wf;
+    CHECK_HR(CoCreateInstance(&CLSID_AMAudioData, NULL, CLSCTX_INPROC_SERVER, &IID_IAudioData, (void **)&ad), S_OK);
+    if (!ad) return;
+    CHECK_HR(IAudioData_GetInfo(ad, &len, &ptr, &actual), MS_E_NOTINIT);
+    CHECK_HR(IAudioData_SetBuffer(ad, 0, NULL, 0), E_INVALIDARG);
+    CHECK_HR(IAudioData_SetBuffer(ad, 100, NULL, 1), E_INVALIDARG);
+    CHECK_HR(IAudioData_SetBuffer(ad, 100, NULL, 0), S_OK);
+    CHECK_HR(IAudioData_GetInfo(ad, &len, &ptr, &actual), S_OK);
+    CHECK(len == 100 && ptr && actual == 0, "GetInfo %lu %p %lu", len, ptr, actual);
+    CHECK_HR(IAudioData_SetActual(ad, 101), E_INVALIDARG);
+    CHECK_HR(IAudioData_SetActual(ad, 50), S_OK);
+    CHECK_HR(IAudioData_GetInfo(ad, NULL, NULL, &actual), S_OK);
+    CHECK(actual == 50, "actual %lu", actual);
+    BYTE mine[64];
+    CHECK_HR(IAudioData_SetBuffer(ad, sizeof mine, mine, 0), S_OK);
+    CHECK_HR(IAudioData_GetInfo(ad, &len, &ptr, &actual), S_OK);
+    CHECK(len == sizeof mine && ptr == mine && actual == 0, "caller buffer");
+    CHECK_HR(IAudioData_GetFormat(ad, NULL), E_POINTER);
+    CHECK_HR(IAudioData_GetFormat(ad, &wf), S_OK);
+    CHECK(wf.wFormatTag == WAVE_FORMAT_PCM && wf.nSamplesPerSec == 11025 && wf.wBitsPerSample == 16 && wf.nChannels == 1,
+          "default format");
+    CHECK_HR(IAudioData_SetFormat(ad, NULL), E_POINTER);
+    wf.wFormatTag = 3;
+    CHECK_HR(IAudioData_SetFormat(ad, &wf), E_INVALIDARG);
+    IAudioData_Release(ad);
+}
+
+static IAMMultiMediaStream *new_mmstream(void)
+{
+    IAMMultiMediaStream *mm = NULL;
+    CHECK_HR(CoCreateInstance(&CLSID_AMMultiMediaStream, NULL, CLSCTX_INPROC_SERVER, &IID_IAMMultiMediaStream, (void **)&mm), S_OK);
+    if (mm) CHECK_HR(IAMMultiMediaStream_Initialize(mm, STREAMTYPE_READ, 0, NULL), S_OK);
+    return mm;
+}
+
+static void test_setup(void)
+{
+    IAMMultiMediaStream *mm = new_mmstream();
+    IMediaStream *vs = NULL, *as = NULL, *got = NULL;
+    IGraphBuilder *graph = NULL;
+    STREAM_STATE state = 5;
+    STREAM_TYPE type = 5;
+    DWORD flags = 5;
+    if (!mm) return;
+    CHECK_HR(IAMMultiMediaStream_Initialize(mm, 7, 0, NULL), E_INVALIDARG);
+    CHECK_HR(IAMMultiMediaStream_GetInformation(mm, &flags, &type), S_OK);
+    CHECK(type == STREAMTYPE_READ, "type %d", type);
+    CHECK_HR(IAMMultiMediaStream_GetMediaStream(mm, &MSPID_PrimaryVideo, &got), MS_E_NOSTREAM);
+    CHECK_HR(IAMMultiMediaStream_AddMediaStream(mm, NULL, NULL, 0, NULL), E_POINTER);
+    CHECK_HR(IAMMultiMediaStream_AddMediaStream(mm, NULL, &MSPID_PrimaryVideo, AMMSF_ADDDEFAULTRENDERER, NULL), E_INVALIDARG);
+    CHECK_HR(IAMMultiMediaStream_AddMediaStream(mm, NULL, &MSPID_PrimaryVideo, 0, &vs), S_OK);
+    CHECK_HR(IAMMultiMediaStream_AddMediaStream(mm, NULL, &MSPID_PrimaryVideo, 0, NULL), MS_E_PURPOSEID);
+    CHECK_HR(IAMMultiMediaStream_AddMediaStream(mm, NULL, &MSPID_PrimaryAudio, 0, &as), S_OK);
+    CHECK_HR(IAMMultiMediaStream_GetMediaStream(mm, &MSPID_PrimaryVideo, &got), S_OK);
+    CHECK(got == vs, "GetMediaStream: another object");
+    if (got) IMediaStream_Release(got);
+    CHECK_HR(IAMMultiMediaStream_GetMediaStream(mm, &T_CLSID_Bogus, &got), MS_E_NOSTREAM);
+    got = NULL;
+    CHECK_HR(IAMMultiMediaStream_EnumMediaStreams(mm, 0, &got), S_OK);
+    if (got) IMediaStream_Release(got);
+    got = NULL;
+    CHECK_HR(IAMMultiMediaStream_EnumMediaStreams(mm, 1, &got), S_OK);
+    if (got) IMediaStream_Release(got);
+    CHECK_HR(IAMMultiMediaStream_EnumMediaStreams(mm, 2, &got), S_FALSE);
+    CHECK_HR(IAMMultiMediaStream_GetFilterGraph(mm, &graph), S_OK);
+    CHECK(graph != NULL, "no graph");
+    if (graph) IGraphBuilder_Release(graph);
+    CHECK_HR(IAMMultiMediaStream_GetState(mm, &state), S_OK);
+    CHECK(state == STREAMSTATE_STOP, "state %d", state);
+    CHECK_HR(IAMMultiMediaStream_SetState(mm, 7), E_INVALIDARG);
+    CHECK_HR(IAMMultiMediaStream_OpenFile(mm, NULL, 0), E_POINTER);
+
+    /* DirectDraw stream: unconnected */
+    IDirectDrawMediaStream *dds = NULL;
+    IDirectDrawStreamSample *dsample = NULL;
+    DDSURFACEDESC desc;
+    CHECK_HR(IMediaStream_QueryInterface(vs, &IID_IDirectDrawMediaStream, (void **)&dds), S_OK);
+    if (dds) {
+        memset(&desc, 0, sizeof desc);
+        desc.dwSize = sizeof desc;
+        CHECK_HR(IDirectDrawMediaStream_GetFormat(dds, &desc, NULL, NULL, NULL), MS_E_NOSTREAM);
+        CHECK_HR(IDirectDrawMediaStream_SetFormat(dds, NULL, NULL), E_POINTER);
+        RECT rc = { 0, 0, 4, 4 };
+        CHECK_HR(IDirectDrawMediaStream_CreateSample(dds, NULL, &rc, 0, &dsample), E_INVALIDARG);
+        CHECK_HR(IDirectDrawMediaStream_CreateSample(dds, NULL, NULL, 0, NULL), E_POINTER);
+        CHECK_HR(IDirectDrawMediaStream_CreateSample(dds, NULL, NULL, 0, &dsample), S_OK);
+    }
+    /* audio stream */
+    IAudioMediaStream *ams = NULL;
+    IAudioStreamSample *asample = NULL;
+    IAudioData *ad = NULL;
+    WAVEFORMATEX wf;
+    CHECK_HR(IMediaStream_QueryInterface(as, &IID_IAudioMediaStream, (void **)&ams), S_OK);
+    if (ams) {
+        CHECK_HR(IAudioMediaStream_GetFormat(ams, NULL), E_POINTER);
+        CHECK_HR(IAudioMediaStream_GetFormat(ams, &wf), S_OK);
+        CHECK(wf.wFormatTag == WAVE_FORMAT_PCM, "format tag %u", wf.wFormatTag);
+        CHECK_HR(IAudioMediaStream_SetFormat(ams, NULL), E_POINTER);
+        CHECK_HR(IAudioMediaStream_SetFormat(ams, &wf), S_OK);
+        CHECK_HR(CoCreateInstance(&CLSID_AMAudioData, NULL, CLSCTX_INPROC_SERVER, &IID_IAudioData, (void **)&ad), S_OK);
+        CHECK_HR(IAudioMediaStream_CreateSample(ams, ad, 0, NULL), E_POINTER);
+        CHECK_HR(IAudioMediaStream_CreateSample(ams, ad, 0, &asample), S_OK);
+    }
+    /* Update: stopped, then running without a connection (the end of the stream) */
+    if (dsample) {
+        CHECK_HR(IDirectDrawStreamSample_Update(dsample, 0, NULL, NULL, 0), MS_E_NOTRUNNING);
+        CHECK_HR(IDirectDrawStreamSample_Update(dsample, 0, (HANDLE)1, (PAPCFUNC)1, 0), E_INVALIDARG);
+    }
+    if (asample) {
+        CHECK_HR(IAudioStreamSample_Update(asample, 0, NULL, NULL, 0), MS_E_NOTINIT);   /* no buffer yet */
+        CHECK_HR(IAudioData_SetBuffer(ad, 100, NULL, 0), S_OK);
+        CHECK_HR(IAudioStreamSample_Update(asample, 0, NULL, NULL, 0), MS_E_NOTRUNNING);
+    }
+    CHECK_HR(IAMMultiMediaStream_SetState(mm, STREAMSTATE_RUN), S_OK);
+    CHECK_HR(IAMMultiMediaStream_GetState(mm, &state), S_OK);
+    CHECK(state == STREAMSTATE_RUN, "state %d", state);
+    if (dsample) {
+        CHECK_HR(IDirectDrawStreamSample_Update(dsample, 0, NULL, NULL, 0), MS_S_ENDOFSTREAM);
+        CHECK_HR(IDirectDrawStreamSample_CompletionStatus(dsample, 0, 0), MS_S_ENDOFSTREAM);
+    }
+    if (asample) CHECK_HR(IAudioStreamSample_Update(asample, 0, NULL, NULL, 0), MS_S_ENDOFSTREAM);
+    CHECK_HR(IAMMultiMediaStream_SetState(mm, STREAMSTATE_STOP), S_OK);
+
+    if (asample) IAudioStreamSample_Release(asample);
+    if (ad) IAudioData_Release(ad);
+    if (ams) IAudioMediaStream_Release(ams);
+    if (dsample) IDirectDrawStreamSample_Release(dsample);
+    if (dds) IDirectDrawMediaStream_Release(dds);
+    IMediaStream_Release(as);
+    IMediaStream_Release(vs);
+    IAMMultiMediaStream_Release(mm);
+}
+
+static void test_wav(const WCHAR *path)
+{
+    IAMMultiMediaStream *mm = new_mmstream();
+    IMediaStream *ms = NULL;
+    IAudioMediaStream *ams = NULL;
+    IAudioData *ad = NULL;
+    IAudioStreamSample *sample = NULL;
+    HANDLE eos = NULL;
+    STREAM_TIME duration = 0;
+    static BYTE got[WAV_BYTES + 1000];
+    DWORD total = 0;
+    if (!mm) return;
+    CHECK_HR(IAMMultiMediaStream_AddMediaStream(mm, NULL, &MSPID_PrimaryAudio, 0, &ms), S_OK);
+    if (!ms) goto out;
+    CHECK_HR(IMediaStream_QueryInterface(ms, &IID_IAudioMediaStream, (void **)&ams), S_OK);
+    CHECK_HR(IAMMultiMediaStream_OpenFile(mm, path, 0), S_OK);
+    CHECK_HR(IAMMultiMediaStream_GetDuration(mm, &duration), S_OK);
+    CHECK(duration >= 1900000 && duration <= 2100000, "duration %lld", (long long)duration);   /* 0.2 s */
+    CHECK_HR(IAMMultiMediaStream_GetEndOfStreamEventHandle(mm, NULL), E_POINTER);
+    CHECK_HR(IAMMultiMediaStream_GetEndOfStreamEventHandle(mm, &eos), S_OK);
+    CHECK(eos != NULL, "no end-of-stream event");
+    CHECK_HR(CoCreateInstance(&CLSID_AMAudioData, NULL, CLSCTX_INPROC_SERVER, &IID_IAudioData, (void **)&ad), S_OK);
+    if (!ams || !ad) goto out;
+    CHECK_HR(IAudioData_SetBuffer(ad, 1000, NULL, 0), S_OK);
+    CHECK_HR(IAudioMediaStream_CreateSample(ams, ad, 0, &sample), S_OK);
+    if (!sample) goto out;
+    if (eos) CHECK(WaitForSingleObject(eos, 0) == WAIT_TIMEOUT, "end of stream before running");
+    CHECK_HR(IAMMultiMediaStream_SetState(mm, STREAMSTATE_RUN), S_OK);
+    for (int i = 0; i < 20; i++) {
+        HRESULT hr = IAudioStreamSample_Update(sample, 0, NULL, NULL, 0);
+        if (hr == MS_S_ENDOFSTREAM) break;
+        CHECK(hr == S_OK, "Update %d: %#lx", i, (unsigned long)hr);
+        if (hr != S_OK) break;
+        DWORD len = 0, actual = 0;
+        BYTE *ptr = NULL;
+        CHECK_HR(IAudioData_GetInfo(ad, &len, &ptr, &actual), S_OK);
+        CHECK(actual > 0 && actual <= len && total + actual <= sizeof got, "actual %lu", actual);
+        if (actual > len || total + actual > sizeof got) break;
+        memcpy(got + total, ptr, actual);
+        total += actual;
+        STREAM_TIME st = -1, en = -1;
+        CHECK_HR(IAudioStreamSample_GetSampleTimes(sample, &st, &en, NULL), S_OK);
+        CHECK(en > st && st >= 0, "sample times %lld %lld", (long long)st, (long long)en);
+    }
+    CHECK(total == WAV_BYTES && !memcmp(got, g_pcm, WAV_BYTES), "PCM: %lu bytes, want %u", total, WAV_BYTES);
+    CHECK_HR(IAudioStreamSample_Update(sample, 0, NULL, NULL, 0), MS_S_ENDOFSTREAM);
+    if (eos) CHECK(WaitForSingleObject(eos, 2000) == WAIT_OBJECT_0, "end-of-stream event not signalled");
+    CHECK_HR(IAMMultiMediaStream_SetState(mm, STREAMSTATE_STOP), S_OK);
+    if (eos) CHECK(WaitForSingleObject(eos, 0) == WAIT_OBJECT_0, "stop reset the end-of-stream event");
+    CHECK_HR(IAMMultiMediaStream_Seek(mm, 0), S_OK);
+out:
+    if (sample) IAudioStreamSample_Release(sample);
+    if (ad) IAudioData_Release(ad);
+    if (ams) IAudioMediaStream_Release(ams);
+    if (ms) IMediaStream_Release(ms);
+    IAMMultiMediaStream_Release(mm);
+}
+
+static void test_avi(const WCHAR *path)
+{
+    IAMMultiMediaStream *mm = new_mmstream();
+    IMediaStream *ms = NULL;
+    IDirectDrawMediaStream *dds = NULL;
+    IDirectDrawStreamSample *sample = NULL;
+    IDirectDrawSurface *surf = NULL;
+    RECT rc;
+    if (!mm) return;
+    CHECK_HR(IAMMultiMediaStream_AddMediaStream(mm, NULL, &MSPID_PrimaryVideo, 0, &ms), S_OK);
+    if (!ms) goto out;
+    CHECK_HR(IMediaStream_QueryInterface(ms, &IID_IDirectDrawMediaStream, (void **)&dds), S_OK);
+    CHECK_HR(IAMMultiMediaStream_OpenFile(mm, path, 0), S_OK);
+    if (!dds) goto out;
+    CHECK_HR(IDirectDrawMediaStream_CreateSample(dds, NULL, NULL, 0, &sample), S_OK);
+    if (!sample) goto out;
+    CHECK_HR(IDirectDrawStreamSample_GetSurface(sample, &surf, &rc), S_OK);
+    CHECK(rc.right - rc.left == AVI_W && rc.bottom - rc.top == AVI_H, "sample rect %ldx%ld", rc.right - rc.left, rc.bottom - rc.top);
+    if (!surf) goto out;
+    CHECK_HR(IAMMultiMediaStream_SetState(mm, STREAMSTATE_RUN), S_OK);
+    for (int f = 0; f < AVI_FRAMES; f++) {
+        CHECK_HR(IDirectDrawStreamSample_Update(sample, 0, NULL, NULL, 0), S_OK);
+        DDSURFACEDESC d;
+        memset(&d, 0, sizeof d);
+        d.dwSize = sizeof d;
+        HRESULT hr = IDirectDrawSurface_Lock(surf, NULL, &d, DDLOCK_WAIT, NULL);
+        CHECK(hr == S_OK, "Lock %#lx", (unsigned long)hr);
+        if (hr != S_OK) break;
+        int bad = 0;
+        for (int y = 0; y < AVI_H; y++)
+            for (int x = 0; x < AVI_W; x++) {
+                DWORD px;
+                memcpy(&px, (BYTE *)d.lpSurface + y * d.lPitch + x * 4, 4);
+                if ((px & 0xFFFFFF) != avi_pixel(f, x, y)) bad++;
+            }
+        IDirectDrawSurface_Unlock(surf, d.lpSurface);
+        CHECK(!bad, "frame %d: %d pixels differ (rows upside down or not copied)", f, bad);
+    }
+    CHECK_HR(IDirectDrawStreamSample_Update(sample, 0, NULL, NULL, 0), MS_S_ENDOFSTREAM);
+    /* async update with an event after the end: completes at once */
+    CHECK_HR(IDirectDrawStreamSample_Update(sample, SSUPDATE_ASYNC, NULL, NULL, 0), MS_S_ENDOFSTREAM);
+    CHECK_HR(IAMMultiMediaStream_SetState(mm, STREAMSTATE_STOP), S_OK);
+out:
+    if (surf) IDirectDrawSurface_Release(surf);
+    if (sample) IDirectDrawStreamSample_Release(sample);
+    if (dds) IDirectDrawMediaStream_Release(dds);
+    if (ms) IMediaStream_Release(ms);
+    IAMMultiMediaStream_Release(mm);
+}
+
+int main(void)
+{
+    WCHAR dir[MAX_PATH], wav[MAX_PATH], avi[MAX_PATH];
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    GetTempPathW(MAX_PATH, dir);
+    lstrcatW(lstrcpyW(wav, dir), L"amstream_test.wav");
+    lstrcatW(lstrcpyW(avi, dir), L"amstream_test.avi");
+    make_wav(wav);
+    make_avi(avi);
+
+    test_class_objects();
+    test_audio_data();
+    test_setup();
+    test_wav(wav);
+    test_avi(avi);
+
+    DeleteFileW(wav);
+    DeleteFileW(avi);
+    CoUninitialize();
+    printf("amstream: %d passed, %d failed\n", g_pass, g_fail);
+    if (!g_fail) printf("AMSTREAM OK\n");
+    return g_fail ? 1 : 0;
+}

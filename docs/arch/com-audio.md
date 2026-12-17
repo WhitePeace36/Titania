@@ -295,8 +295,12 @@ ALSA path (maintainer decision, Dec 2026; the libpulse backend was removed).
   surfaces and handed to its `IVMRImagePresenter9`), a minimal EVR (`IMFVideoDisplayControl`),
   DirectSound and WaveOut audio renderers, the Null Renderer, and qedit's Sample Grabber. The
   renderer's window lives on a thread of its own; `IVideoWindow::put_Owner` makes it a child of the
-  application's window. Not yet: amstream (its `IDirectDrawMediaStream` path needs ddraw), VMR-7
-  renderless (DirectDraw), VMR mixing of several streams (extra pins), `IAMStreamSelect`, the
+  application's window. amstream (`dshow_classes.cpp`): `IAMMultiMediaStream` builds such a graph around
+  its MediaStreamFilter, whose stream pins fill the application's samples on `IStreamSample::Update`
+  (video frames copied upright into the sample's DirectDraw surface at their time on the graph clock,
+  audio bytes queued and copied into `IAudioData`); the end-of-stream handle is the graph's event in
+  `AM_MEDIAEVENT_NONOTIFY` mode (signalled at `EC_COMPLETE`). Not yet: `CLSID_AMMediaTypeStream`, APC
+  completion of `Update`. Not yet elsewhere: VMR-7 renderless (DirectDraw), VMR mixing of several streams (extra pins), `IAMStreamSelect`, the
   WM ASF Reader, frame stepping, decoders as separate filters. 32-bit programs play through the same code
   on the 32-bit FFmpeg (topic 131; its decoder set is in packaging/ffmpeg.sh, with the sink writer's
   encoders and muxers: libx264, AAC, AC-3, FLAC, MP2, MPEG-1/2/4, MJPEG, WMA 1/2, PCM).

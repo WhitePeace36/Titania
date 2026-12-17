@@ -1261,6 +1261,7 @@ public:
     {
         tt::ScopedLock l(ev_lock_);
         completed_ = 0; complete_ = false; completion_ = 0;
+        if (notify_flags_ & AM_MEDIAEVENT_NONOTIFY) w32.ResetEvent(ev_handle_);
         renderers_ = 0;
         pending_.clear();
         for (auto &e : filters_) {
@@ -1380,11 +1381,12 @@ public:
         HWND hwnd; LONG msg; LONG_PTR inst; bool notify;
         {
             tt::ScopedLock l(ev_lock_);
-            events_.push_back({ code, p1, p2 });
             if (code == EC_COMPLETE || code == EC_ERRORABORT || code == EC_USERABORT) { if (!completion_) completion_ = code; }
             notify = !(notify_flags_ & AM_MEDIAEVENT_NONOTIFY);
             hwnd = notify_hwnd_; msg = notify_msg_; inst = notify_inst_;
-            if (notify) w32.SetEvent(ev_handle_);
+            /* notification off: nothing queued, the handle is signalled at the end of the stream (Windows) */
+            if (notify) events_.push_back({ code, p1, p2 });
+            if (notify || code == EC_COMPLETE) w32.SetEvent(ev_handle_);
             pthread_cond_broadcast(&ev_cond_);
         }
         if (notify && hwnd) w32.PostMessageW(hwnd, (UINT)msg, 0, inst);
@@ -1653,7 +1655,7 @@ HRESULT MediaEvent::SetNotifyFlags(LONG flags)
     if (flags & ~AM_MEDIAEVENT_NONOTIFY) return E_INVALIDARG;
     tt::ScopedLock l(g->ev_lock_);
     g->notify_flags_ = flags;
-    if (flags & AM_MEDIAEVENT_NONOTIFY) w32.ResetEvent(g->ev_handle_);
+    if (flags & AM_MEDIAEVENT_NONOTIFY) { g->events_.clear(); w32.ResetEvent(g->ev_handle_); }
     else if (!g->events_.empty()) w32.SetEvent(g->ev_handle_);
     return S_OK;
 }
