@@ -1342,6 +1342,18 @@ static void test_vertical(IDWriteFactory2 *f, const BYTE *src, UINT64 size, IDWr
         if (lf1) IDWriteTextFormat1_Release(lf1);
         IDWriteTextLayout_Release(v);
     }
+    /* optical alignment on a justified line: the right bearing extends past the box edge */
+    CHECK(IDWriteFactory2_CreateTextLayout(f, L"bb bb bb", 8, fmt, 60, 100, &v) == S_OK && v);
+    if (v) {
+        IDWriteTextFormat1 *lf1 = NULL; DWRITE_LINE_METRICS lms[4]; DWRITE_HIT_TEST_METRICS hj; FLOAT x, y;
+        IDWriteTextLayout_QueryInterface(v, &IID_IDWriteTextFormat1, (void **)&lf1);
+        CHECK(IDWriteTextLayout_SetTextAlignment(v, DWRITE_TEXT_ALIGNMENT_JUSTIFIED) == S_OK
+              && lf1 && IDWriteTextFormat1_SetOpticalAlignment(lf1, DWRITE_OPTICAL_ALIGNMENT_NO_SIDE_BEARINGS) == S_OK);
+        CHECK(IDWriteTextLayout_GetLineMetrics(v, lms, 4, &lines) == S_OK && lines >= 2 && lms[0].length >= 5);
+        CHECK(IDWriteTextLayout_HitTestTextPosition(v, 4, FALSE, &x, &y, &hj) == S_OK && hj.left + hj.width > 60.0f);
+        if (lf1) IDWriteTextFormat1_Release(lf1);
+        IDWriteTextLayout_Release(v);
+    }
     IDWriteTextLayout_Release(h);
     IDWriteTextFormat1_Release(fmt1);
     IDWriteTextFormat_Release(fmt);
