@@ -278,7 +278,7 @@ HRESULT pv_copy(PV *d, const PV *s)
         return S_OK;
     }
     if ((vt & VT_ARRAY) && !(vt & VT_BYREF)) {
-        t.parray = nullptr;
+        t.uhVal = 0;   /* Windows clears the whole 8-byte value (i386: the high dword too), then copies the array */
         if (s->parray && (hr = sa_copy(s->parray, &t.parray)) < 0) return hr;
         *d = t;
         return S_OK;

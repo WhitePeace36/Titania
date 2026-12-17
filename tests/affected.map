@@ -3138,3 +3138,9 @@ src/winspool_ext.cpp      ^wave_1082_wine_conf_setup_msi_dlg\b
 src/devenum.cpp           ^wave_1082_wine_conf_setup_msi_dlg\b
 # wave_1083: Wine conformance audio/media: quartz renderer pause/receive/abort, IBasicVideo, VMR-9 surface helper
 tests/wave_1083_wine_conf_audio_dshow.c ^wave_1083_wine_conf_audio_dshow\b
+# Wave 1086 (Wine conformance: ole32 propvariant/moniker, xmllite writer, msxml3 domdoc)
+tests/wave_1086_wine_conf_storage_rpc_xml.c ^wave_1086_wine_conf_storage_rpc_xml\b
+src/msxml.cpp             ^wave_1086_wine_conf_storage_rpc_xml\b
+src/xmllite.cpp           ^wave_1086_wine_conf_storage_rpc_xml\b
+src/ole32_moniker.cpp     ^wave_1086_wine_conf_storage_rpc_xml\b
+src/ole32_propset.cpp     ^wave_1086_wine_conf_storage_rpc_xml\b

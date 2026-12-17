@@ -705,8 +705,11 @@ public:
             IRunningObjectTable *r = rot();
             return r ? r->IsRunning(static_cast<IMoniker *>(this)) : S_FALSE;
         }
+        /* the container must be running itself before its item is asked (Windows: its S_FALSE or error as is) */
+        HRESULT hr = left->IsRunning(bc, nullptr, nullptr);
+        if (hr != S_OK) return hr;
         IOleItemContainer *c = nullptr;
-        HRESULT hr = left->BindToObject(bc, nullptr, IID_IOleItemContainer, (void **)&c);
+        hr = left->BindToObject(bc, nullptr, IID_IOleItemContainer, (void **)&c);
         if (hr < 0 || !c) return hr == E_NOINTERFACE ? S_FALSE : (hr < 0 ? hr : S_FALSE);
         hr = c->IsRunning((WCHAR *)item.c_str());
         c->Release();

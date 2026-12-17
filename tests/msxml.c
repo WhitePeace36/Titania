@@ -2051,14 +2051,15 @@ static void test_conformance_regressions(void)
             CHECK(IXMLDOMDocument2_createProcessingInstruction(d, tgt, dat, &pi) == S_OK && pi);
             SysFreeString(tgt); SysFreeString(dat);
             if (pi) {
+                /* the <?xml?> declaration's data cannot change (Windows: E_FAIL); it keeps its version */
                 BSTR bad_dat = SysAllocString(L"=\"1.0\"");
-                CHECK(IXMLDOMProcessingInstruction_put_data(pi, bad_dat) == S_OK);
+                CHECK(IXMLDOMProcessingInstruction_put_data(pi, bad_dat) == E_FAIL);
                 SysFreeString(bad_dat);
                 IXMLDOMNamedNodeMap *map = NULL;
                 CHECK(IXMLDOMProcessingInstruction_get_attributes(pi, &map) == S_OK && map);
                 if (map) {
                     LONG plen = -1;
-                    CHECK(IXMLDOMNamedNodeMap_get_length(map, &plen) == S_OK && plen == 0);
+                    CHECK(IXMLDOMNamedNodeMap_get_length(map, &plen) == S_OK && plen == 1);
                     IXMLDOMNamedNodeMap_Release(map);
                 }
                 IXMLDOMProcessingInstruction_Release(pi);

@@ -2285,7 +2285,8 @@ public:
         if (pwszNamespaceUri && !read_guest_wstr_xl(pwszNamespaceUri, ns)) return E_INVALIDARG_;
         if (pwszValue && !read_guest_wstr_xl(pwszValue, val)) return E_INVALIDARG_;
         /* names before the writer's state (Win11 26100: "1bad" outside a start tag is WC_E_NAMECHARACTER) */
-        if ((!loc.empty() && !is_valid_ncname(loc)) || (!pref.empty() && !is_valid_ncname(pref))) return WC_E_NAMECHARACTER_;
+        /* a NULL local name is E_INVALIDARG below, before the prefix's characters ("pre:fix", NULL: Windows) */
+        if ((!loc.empty() && !is_valid_ncname(loc)) || (pwszLocalName && !pref.empty() && !is_valid_ncname(pref))) return WC_E_NAMECHARACTER_;
         if (HRESULT hr_out = check_writable(); FAILED(hr_out)) return hr_out;
         if (!start_tag_open_) return fail_action();
 
