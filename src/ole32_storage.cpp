@@ -691,9 +691,11 @@ public:
         uint32_t n;
         HRESULT hr;
         if (vt->find(vn, nm, &n) >= 0) {
-            if (doc->is_open(vt, n)) return cfb::STG_E_ACCESSDENIED;   /* Win11: an open element, before it exists */
+            if (!(m & STGM_CREATE)) {
+                if (doc->is_open(vt, n)) return cfb::STG_E_ACCESSDENIED;   /* Win11: open beats exists on FAILIFTHERE */
+                return (ro && type != cfb::T_STORAGE) ? cfb::STG_E_ACCESSDENIED : cfb::STG_E_FILEALREADYEXISTS;
+            }
             if (ro) return type == cfb::T_STORAGE ? cfb::STG_E_FILEALREADYEXISTS : cfb::STG_E_ACCESSDENIED;
-            if (!(m & STGM_CREATE)) return cfb::STG_E_FILEALREADYEXISTS;
             if ((hr = vt->destroy(n)) < 0) return hr;
         } else if (ro) return cfb::STG_E_ACCESSDENIED;
         return vt->create(vn, nm, type, out);

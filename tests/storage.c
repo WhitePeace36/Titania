@@ -294,7 +294,7 @@ static void test_streams(void)
     CHECK_HR(IStream_Seek(stm, pos, 3, &p), STG_E_INVALIDFUNCTION);
     pos.QuadPart = -1;
     CHECK_HR(IStream_Seek(stm, pos, STREAM_SEEK_SET, &p), STG_E_INVALIDFUNCTION);
-    CHECK(p.QuadPart == 10000);   /* (a failed seek leaves the output) */
+    CHECK(p.QuadPart == 0);   /* Win11 26100: a failed seek zeroes *plibNewPosition */
     pos.QuadPart = -3;
     CHECK_HR(IStream_Seek(stm, pos, STREAM_SEEK_END, &p), S_OK);
     CHECK(p.QuadPart == 3);

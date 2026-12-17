@@ -2257,7 +2257,7 @@ static void test_capi_rsa(void)
     CHECK(CryptImportKey(p, sb, sbl, kx, 0, &aes2));
     BYTE c1[32] = "0123456789abcdef", c2[32] = "0123456789abcdef"; DWORD l1 = 16, l2 = 16;
     CHECK(CryptEncrypt(aes, 0, TRUE, 0, c1, &l1, 32) && CryptEncrypt(aes2, 0, TRUE, 0, c2, &l2, 32) && l1 == l2 && !memcmp(c1, c2, l1));
-    CHECKERR(CryptExportKey(aes, 0, SIMPLEBLOB, 0, sb, &sbl), NTE_BAD_KEY);
+    CHECKERR(CryptExportKey(aes, 0, SIMPLEBLOB, 0, sb, &sbl), NTE_NO_KEY);
     CryptDestroyKey(aes); CryptDestroyKey(aes2);
     HCRYPTKEY dupk = 0;
     CHECK(CryptDuplicateKey(kx, NULL, 0, &dupk) && dupk);

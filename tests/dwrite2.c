@@ -771,7 +771,7 @@ static void test_analyzer(IDWriteFactory2 *f, const BYTE *src, UINT64 size, IDWr
     CHECK(IDWriteTextAnalyzer_QueryInterface(a0, &IID_IDWriteTextAnalyzer1, (void **)&a1) == S_OK && (void *)a1 == (void *)a0);
     CHECK(IDWriteTextAnalyzer_QueryInterface(a0, &IID_IDWriteTextAnalyzer2, (void **)&an) == S_OK && (void *)an == (void *)a0);
     if (!an) { IDWriteTextAnalyzer_Release(a0); return; }
-    DWRITE_SCRIPT_ANALYSIS latn = script_of(an, L"a"), arab = script_of(an, L"\x0627"), hani = script_of(an, L"\x4E00"), zyyy = script_of(an, L" ");
+    DWRITE_SCRIPT_ANALYSIS latn = script_of(an, L"a"), arab = script_of(an, L"\x0627"), hani = script_of(an, L"\x4E00"), zzzz = script_of(an, L" "), zyyy = script_of(an, L"\n");
     DWRITE_SCRIPT_ANALYSIS bogus = { 0xFFFF, DWRITE_SCRIPT_SHAPES_DEFAULT };
 
     /* script properties */
@@ -781,6 +781,7 @@ static void test_analyzer(IDWriteFactory2 *f, const BYTE *src, UINT64 size, IDWr
     CHECK(IDWriteTextAnalyzer1_GetScriptProperties(a1, arab, &p) == S_OK && p.isoScriptCode == 0x62617241 && p.isoScriptNumber == 160 && p.clusterLookahead == 8
           && p.justificationCharacter == 0x0640 && p.isConnectedWriting && p.isCursiveWriting && p.usesWordDividers && !p.isDiscreteWriting);
     CHECK(IDWriteTextAnalyzer1_GetScriptProperties(a1, hani, &p) == S_OK && p.isoScriptNumber == 500 && p.isDiscreteWriting && p.isBlockWriting && !p.usesWordDividers);
+    CHECK(IDWriteTextAnalyzer1_GetScriptProperties(a1, zzzz, &p) == S_OK && p.isoScriptCode == 0x7a7a7a5a && p.isoScriptNumber == 999);
     CHECK(IDWriteTextAnalyzer1_GetScriptProperties(a1, zyyy, &p) == S_OK && p.isoScriptCode == 0x7979795a && p.isoScriptNumber == 998);
     CHECK(IDWriteTextAnalyzer1_GetScriptProperties(a1, bogus, &p) == E_INVALIDARG);
     CHECK(IDWriteTextAnalyzer1_GetScriptProperties(a1, latn, NULL) == E_INVALIDARG);
