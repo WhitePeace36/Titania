@@ -381,7 +381,7 @@ typedef struct job {
     int id, n, flags, bad;
     const char *db, *expr;
     char why[WHY];
-    HANDLE ready;
+    HANDLE ready, go;
     DWORD delay;
     volatile LONG *done;
     void *ctx;
@@ -447,6 +447,9 @@ typedef struct {
     HANDLE proc, to, from;
     char val[64];
 } child_t;
+
+/* the running child's process, so main() can kill it when a CHECK returns early (tests run one at a time) */
+static HANDLE g_child;
 
 static void say(const char *s)
 {
@@ -521,7 +524,7 @@ static int h_child(child_t *c, const char *db, const char *const *steps)
     for (i = -1; i < 0 || steps[i]; i++) {
         arg = i < 0 ? db : steps[i];
         CHECK(!strchr(arg, '"') && !ends_with(arg, "\\"));     /* plain quoting is enough */
-        CHECK(lstrlenW(cmd) + strlen(arg) + 4 < sizeof cmd / sizeof cmd[0]);
+        CHECK((size_t)lstrlenW(cmd) + strlen(arg) + 4 < sizeof cmd / sizeof cmd[0]);
         lstrcatW(cmd, L" \"");
         lstrcatW(cmd, wide(arg, w));
         lstrcatW(cmd, L"\"");
@@ -547,7 +550,7 @@ static int h_child(child_t *c, const char *db, const char *const *steps)
     CHECK(ok);
     g_detail[0] = 0;
     CloseHandle(pi.hThread);
-    c->proc = pi.hProcess;
+    c->proc = g_child = pi.hProcess;
     return 0;
 }
 
@@ -583,12 +586,15 @@ static long child_end(child_t *c)
 {
     DWORD code = 999;
     CloseHandle(c->to);
-    if (WaitForSingleObject(c->proc, 20000) != WAIT_OBJECT_0)
+    if (WaitForSingleObject(c->proc, 20000) != WAIT_OBJECT_0) {
         TerminateProcess(c->proc, code = 998);
-    else
+        WaitForSingleObject(c->proc, 5000);
+    } else {
         GetExitCodeProcess(c->proc, &code);
+    }
     CloseHandle(c->from);
     CloseHandle(c->proc);
+    g_child = 0;
     return (long)code;
 }
 
@@ -1189,6 +1195,7 @@ static DWORD WINAPI th_holder(LPVOID p)
     TCHECK(j, sqlite3_open_v2(j->db, &db, RW_CREATE, 0) == SQLITE_OK);
     TCHECK(j, exw(db, "BEGIN EXCLUSIVE", j->why) == SQLITE_OK);
     SetEvent(j->ready);
+    WaitForSingleObject(j->go, 10000);     /* the hold starts after the main thread's t0 */
     Sleep(j->delay);
     TCHECK(j, exw(db, "COMMIT", j->why) == SQLITE_OK);
 done:
@@ -1209,14 +1216,18 @@ static int t_lock_busy_timeout_wait(void)
     jobs_init(&j, 1, "l.db", 0, 0);
     j.delay = 400;
     j.ready = CreateEventW(0, TRUE, FALSE, 0);
+    j.go = CreateEventW(0, TRUE, FALSE, 0);
+    CHECK(j.ready && j.go);
     h = spawn(th_holder, &j);
     CHECK(h && WaitForSingleObject(j.ready, 10000) == WAIT_OBJECT_0);
     sqlite3_busy_timeout(b, 10000);
     t0 = ms_now();
+    SetEvent(j.go);
     CHECK_EQ(qi(b, COUNT), 10);
     CHECK(ms_now() - t0 >= 250);
     CHECK(join(&h, &j, 1));
     CloseHandle(j.ready);
+    CloseHandle(j.go);
     sqlite3_close(b);
     return 0;
 }
@@ -3194,12 +3205,19 @@ int main(int argc, char **argv)
         for (i = 0; i < sizeof TESTS / sizeof TESTS[0]; i++)
             if (strcmp(argv[2], TESTS[i].name) == 0) {
                 char line[200];
+                int bad;
                 g_test = TESTS[i].name;
                 if (sqlite3_initialize() != SQLITE_OK) {
                     out("FAIL sqlite3_initialize\n");
                     return 1;
                 }
-                if (TESTS[i].fn())
+                bad = TESTS[i].fn();
+                if (g_child) {     /* a CHECK returned before child_end: no orphan holding the db */
+                    TerminateProcess(g_child, 997);
+                    WaitForSingleObject(g_child, 5000);
+                    CloseHandle(g_child);
+                }
+                if (bad)
                     return 1;
                 sqlite3_snprintf(sizeof line, line, "PASS %s\n", g_test);
                 out(line);
