@@ -411,6 +411,8 @@ void sync_nodes(bool force = false)
         while (dirent *e = readdir(nd))
             if (e->d_name[0] != '.' && tt_devenum_nic(e->d_name, ni)) hw_nodes[1].push_back({ ni.instance_id, nic_hw(ni) });
         closedir(nd);
+        /* driver key ordinals (0000, 0001) by instance ID, not readdir order */
+        std::sort(hw_nodes[1].begin(), hw_nodes[1].end(), [](const auto &x, const auto &y) { return x.first < y.first; });
     }
     std::vector<tt_display_adapter> ads;
     tt_display_adapters(ads);
@@ -1861,6 +1863,7 @@ bool tt_devenum_nic(const std::string &ifname, tt_devenum_nic_info &out)
         out.service = sl ? sl + 1 : drv;
         free(drv);
     }
+    if (out.service.empty()) out.service = "e1dexpress";   /* no driver link: a non-empty ServiceName/SPDRP_SERVICE, as every Windows NIC has */
     return true;
 }
 
