@@ -3022,10 +3022,10 @@ static int test_creation_time(void)
     RCHECK(!GetFileInformationByHandle(ev, &bh) && GetLastError() == ERROR_INVALID_HANDLE);
     CloseHandle(ev);
     DeleteFileA("ctime_b.bin");
-    /* FindNextFile, NtQueryDirectoryFile and symlinks (a file and a directory: the target's) after attribute churn */
+    /* FindNextFile, NtQueryDirectoryFile and symlinks (Win11 26100: reparse links report their own creation time in FindFirstFile/GetFileAttributesEx) */
     CreateDirectoryA("ctime_d", NULL);
     static const char *names[] = { "ctime_d\\f1.bin", "ctime_d\\f2 sp.bin" };
-    FILETIME cr[2];
+    FILETIME cr[2], flnk_cr = { 0 }, dl_cr = { 0 };
     for (int i = 0; i < 2; i++) {
         h = CreateFileA(names[i], GENERIC_WRITE, 7, NULL, CREATE_ALWAYS, 0, NULL);
         RCHECK(h != INVALID_HANDLE_VALUE && GetFileTime(h, &cr[i], NULL, NULL));
@@ -3033,6 +3033,12 @@ static int test_creation_time(void)
     }
     RCHECK(CreateSymbolicLinkA("ctime_d\\flnk", "f1.bin", 0));
     RCHECK(CreateSymbolicLinkA("ctime_dl", "ctime_d", SYMBOLIC_LINK_FLAG_DIRECTORY));
+    h = CreateFileA("ctime_d\\flnk", FILE_READ_ATTRIBUTES, 7, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    RCHECK(h != INVALID_HANDLE_VALUE && GetFileTime(h, &flnk_cr, NULL, NULL));
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    h = CreateFileA("ctime_dl", FILE_READ_ATTRIBUTES, 7, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    RCHECK(h != INVALID_HANDLE_VALUE && GetFileTime(h, &dl_cr, NULL, NULL));
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
     Sleep(30);
     for (int i = 0; i < 2; i++) { RCHECK(SetFileAttributesA(names[i], FILE_ATTRIBUTE_HIDDEN)); RCHECK(SetFileAttributesA(names[i], FILE_ATTRIBUTE_NORMAL)); }
     int seen = 0;
@@ -3040,7 +3046,8 @@ static int test_creation_time(void)
     RCHECK(fh != INVALID_HANDLE_VALUE);
     if (fh != INVALID_HANDLE_VALUE) {
         do {
-            if (!wcscmp(fd.cFileName, L"f1.bin") || !wcscmp(fd.cFileName, L"flnk")) { seen++; RCHECK(ft64(fd.ftCreationTime) == ft64(cr[0])); }
+            if (!wcscmp(fd.cFileName, L"f1.bin")) { seen++; RCHECK(ft64(fd.ftCreationTime) == ft64(cr[0])); }
+            if (!wcscmp(fd.cFileName, L"flnk")) { seen++; RCHECK(ft64(fd.ftCreationTime) == ft64(flnk_cr)); }
             if (!wcscmp(fd.cFileName, L"f2 sp.bin")) { seen++; RCHECK(ft64(fd.ftCreationTime) == ft64(cr[1])); }
         } while (FindNextFileW(fh, &fd));
         FindClose(fh);
@@ -3065,14 +3072,14 @@ static int test_creation_time(void)
     }
     RCHECK(seen == 3);
     if (dh != INVALID_HANDLE_VALUE) CloseHandle(dh);
-    /* through the directory link: its target's creation time, the same in every API */
+    /* following the directory link gives the target's creation time; GetFileAttributesEx/FindFirstFile give the link's own (Win11 26100) */
     FILETIME dc;
     dh = CreateFileA("ctime_dl", GENERIC_READ, 7, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
     RCHECK(dh != INVALID_HANDLE_VALUE && GetFileTime(dh, &dc, NULL, NULL));
     if (dh != INVALID_HANDLE_VALUE) CloseHandle(dh);
-    RCHECK(GetFileAttributesExA("ctime_dl", GetFileExInfoStandard, &ad) && ft64(ad.ftCreationTime) == ft64(dc));
+    RCHECK(GetFileAttributesExA("ctime_dl", GetFileExInfoStandard, &ad) && ft64(ad.ftCreationTime) == ft64(dl_cr));
     fh = FindFirstFileW(L"ctime_dl", &fd);
-    RCHECK(fh != INVALID_HANDLE_VALUE && ft64(fd.ftCreationTime) == ft64(dc));
+    RCHECK(fh != INVALID_HANDLE_VALUE && ft64(fd.ftCreationTime) == ft64(dl_cr));
     if (fh != INVALID_HANDLE_VALUE) FindClose(fh);
     RCHECK(GetFileAttributesExA("ctime_dl\\f2 sp.bin", GetFileExInfoStandard, &ad) && ft64(ad.ftCreationTime) == ft64(cr[1]));
     RemoveDirectoryA("ctime_dl");

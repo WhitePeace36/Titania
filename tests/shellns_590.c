@@ -529,8 +529,11 @@ static void odd_names(void)
     static const WCHAR *const plain[] = { L"x", L"y", L"a%.txt", L"ab.txt" };   /* ab.txt becomes ac.txt */
     for (int i = 0; i < 4; i++) { wsprintfW(p, L"%ls\\%ls", in, plain[i]); make_file(p); }
     wsprintfW(p, L"\\\\?\\%ls\\a*.txt", in);
-    CloseHandle(CreateFileW(p, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL));
-    CHECK(there(p), "a*.txt");
+    SetLastError(0);
+    HANDLE hstar = CreateFileW(p, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    /* Windows 11 NTFS forbids wildcard '*' even under \\?\ (ERROR_INVALID_NAME). */
+    CHECK(hstar == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_NAME, "a*.txt err=%lu", GetLastError());
+    if (hstar != INVALID_HANDLE_VALUE) CloseHandle(hstar);
 
     IShellFolder *f = folder_at(in);
     IEnumIDList *e = NULL;
@@ -545,7 +548,7 @@ static void odd_names(void)
         if (!wcscmp(path, L"a*.txt")) star = l; else ILFree(l);
     }
     IEnumIDList_Release(e);
-    CHECK(n == 5 && star, "%d items", n);
+    CHECK(n == 4 && !star, "%d items", n);
     /* a list of such an item, made elsewhere */
     for (int i = 0; i < 4; i++) {
         BYTE bad[64] = { 0 };

@@ -3357,3 +3357,7 @@ src/kuser.cpp             ^wave_1122_kuser_shared_data_siblings\b
 src/wininet.cpp           ^wave_1122_kuser_shared_data_siblings\b
 src/wevtapi.cpp           ^wave_1122_kuser_shared_data_siblings\b
 src/kernelbase_state_ext.cpp ^wave_1122_kuser_shared_data_siblings\b
+# wave_1121: CPython test_os/test_ntpath + ReactOS kernel32:FindFiles + shellns_590 a*.txt parity
+tests/wave_1121_cpython_os_ntpath_findfiles.c ^wave_1121_cpython_os_ntpath_findfiles\b
+src/file.cpp              ^(files|fingerprint|wave_1121_cpython_os_ntpath_findfiles)\b
+src/file_path.cpp         ^(files|wave_1095_reactos_nt_k32_ws2|wave_1121_cpython_os_ntpath_findfiles)\b

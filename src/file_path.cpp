@@ -927,7 +927,7 @@ static WINAPI DWORD tt_GetFullPathNameA(LPCSTR in, DWORD n, LPSTR buf, LPSTR *fi
     if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     WCHAR *f = full_path_w(w, &fpw);
     free(w);
-    if (!f) return 0;
+    if (!f) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return 0; }
     /* the ANSI function goes through a MAX_PATH buffer on Windows (LongPathsEnabled is 0 by default, also for a
      * longPathAware program): a longer result fails (bug: ninja's IncludesNormalize got a path, not this error) */
     if (tt_wcslen(f) >= MAX_PATH) { free(f); tt_set_last_error(206 /* ERROR_FILENAME_EXCED_RANGE */); return 0; }
@@ -953,6 +953,7 @@ static WINAPI DWORD tt_GetFullPathNameW(LPCWSTR in, DWORD n, LPWSTR buf, LPWSTR 
     if (!in_len) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return 0; }
     ULONG bytes = n > 0x7FFFFFFE ? 0xFFFFFFFC : n * 2;
     DWORD r = tt_rtl_full_path(in, bytes, buf, file, NULL) / 2;
+    if (!r) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return 0; }
     if (r >= n && n && buf && buf != in) buf[0] = 0;   /* too small: an empty string, as Windows writes the buffer */
     if (tt_debug > 1 && r && r < n) { char *a = tt_w2u(in, -1), *b = tt_w2u(buf, -1); TT_TRACE("GetFullPathNameW(%s, %u) -> %s\n", a, n, b); free(a); free(b); }
     return r;
@@ -1512,9 +1513,17 @@ DWORD tt_link_reparse(const char *path, const struct stat *ls, int kind, struct 
     bool dir = false;
     ULONG t = kind == TT_LINK_NONE || kind == TT_LINK_PLAIN ? 0 : tt_link_mark_get(path, ls, &dir);   /* prefix folders stay plain */
     if (t) {
+        if (ls) *st = *ls;   /* keep the link's own timestamps/inode/mode, never the target's */
         st->st_mode = (dir ? S_IFDIR : S_IFREG) | (st->st_mode & 07777);
-        if (!dir) st->st_size = st->st_blocks = 0;
-    } else if (kind == TT_LINK_DIR || kind == TT_LINK_DANGLING) t = TT_REPARSE_TAG_SYMLINK;
+        st->st_size = st->st_blocks = 0;
+    } else if (kind == TT_LINK_DIR || kind == TT_LINK_DANGLING) {
+        t = TT_REPARSE_TAG_SYMLINK;
+        if (kind == TT_LINK_DIR && ls) {
+            *st = *ls;
+            st->st_mode = S_IFDIR | (ls->st_mode & 07777);
+            st->st_size = st->st_blocks = 0;
+        }
+    }
     if (tag) *tag = t;
     return t ? 0x400 : 0;
 }
@@ -1526,9 +1535,11 @@ static int stat_win(const char *u, struct stat *st, DWORD *rp, struct timespec *
     if (tt_stat_birth(AT_FDCWD, u, AT_SYMLINK_NOFOLLOW, st, birth)) return -1;
     if (!S_ISLNK(st->st_mode)) return 0;
     struct stat ls = *st;
+    struct timespec lbirth = birth ? *birth : st->st_ctim;
     int k = tt_link_kind(u, st, birth);
     if (k == TT_LINK_NONE) { errno = ENOENT; return -1; }   /* removed meanwhile */
     *rp = tt_link_reparse(u, &ls, k, st, nullptr);
+    if (*rp && birth) *birth = lbirth;
     return 0;
 }
 int tt_stat_win(const char *u, struct stat *st, DWORD *rp, struct timespec *birth) { return stat_win(u, st, rp, birth); }
@@ -1663,7 +1674,9 @@ static void find_entry(tt_object *o, const char *d_name, unsigned char d_type, c
         if (tt_stat_birth(AT_FDCWD, full, AT_SYMLINK_NOFOLLOW, st, &find_birth)) { memset(st, 0, sizeof *st); find_birth = st->st_ctim; }
         else if (S_ISLNK(st->st_mode)) {   /* a dangling one: the link */
             struct stat ls = *st;
-            tt_link_reparse(full, &ls, tt_link_kind(full, st, &find_birth), st, &find_tag);
+            struct timespec lbirth = find_birth;
+            if (tt_link_reparse(full, &ls, tt_link_kind(full, st, &find_birth), st, &find_tag))
+                find_birth = lbirth;
         }
     } else if (tt_stat_birth(AT_FDCWD, full, 0, st, &find_birth) != 0) { memset(st, 0, sizeof *st); find_birth = st->st_ctim; }
     snprintf(find_full_path, sizeof find_full_path, "%s", full);
@@ -1788,8 +1801,13 @@ static tt_object *find_open(const char *wpat)
     const char *last = wpat;
     for (const char *q = wpat; *q; q++) if (*q == '\\' || *q == '/' || (*q == ':' && q == wpat + 1)) last = q + 1;
     char resolved[PATH_MAX];
-    if ((isalpha((unsigned char)wpat[0]) && wpat[1] == ':' && !wpat[2]) || !strcmp(last, ".") || !strcmp(last, "..")) {
+    bool bare_drive = isalpha((unsigned char)wpat[0]) && wpat[1] == ':' && !wpat[2];
+    if (bare_drive || !strcmp(last, ".") || !strcmp(last, "..")) {
         full_path(wpat, resolved, sizeof resolved);
+        if (bare_drive) {
+            size_t rl = strlen(resolved);
+            if (rl > 3 && resolved[rl - 1] == '\\') resolved[rl - 1] = 0;
+        }
         if (resolved[0]) wpat = resolved;
     }
     auto slash = [](char c) { return c == '\\' || c == '/'; };

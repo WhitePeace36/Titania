@@ -378,6 +378,19 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         if (!h) { tt_object_release(o); set_file_err(ERROR_NOT_ENOUGH_MEMORY, (NTSTATUS)0xC0000017); return INVALID_HANDLE_VALUE; }
         return h;
     }
+    if (!strncmp(wpath, "\\\\.\\", 4) || !strncmp(wpath, "\\\\?\\", 4)) {
+        const char *dn = wpath + 4;
+        if (!strcasecmp(dn, "CONOUT$") || (!strcasecmp(dn, "CON") && (acc & (GENERIC_WRITE | 2 /* FILE_WRITE_DATA */ | FILE_APPEND_DATA)) && !(acc & (GENERIC_READ | 1 /* FILE_READ_DATA */)))) {
+            extern HANDLE tt_console_open_conout(void);
+            if (HANDLE h = tt_console_open_conout()) return h;
+            return console_open(1);
+        }
+        if (!strcasecmp(dn, "CONIN$") || !strcasecmp(dn, "CON")) {
+            extern HANDLE tt_console_open_conin(void);
+            if (HANDLE h = tt_console_open_conin()) return h;
+            return console_open(0);
+        }
+    }
     if (!strncmp(wpath, "\\\\.\\", 4)) {   /* devices (PhysicalDrive, ...) */
         TT_TRACE("CreateFile on device %s not supported\n", wpath);
         tt_set_last_error(ERROR_FILE_NOT_FOUND);
@@ -1958,11 +1971,11 @@ static WINAPI DWORD tt_GetFileType(HANDLE h)
     if (void *fn = tt_ntdll_hooked(&s_qvi, "NtQueryVolumeInformationFile")) {
         if (!is_console_handle_for_nt_fwd(h)) return get_ftype_via_nt(fn, h);
     }
+    extern int tt_console_buffer_kind(HANDLE h);
+    if (tt_console_buffer_kind(h)) { tt_set_last_error(0); return 2; }   /* console input/screen buffer: FILE_TYPE_CHAR */
     tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
     if (o && o->u.file.pipe) return 3;   /* FILE_TYPE_PIPE, also a server instance without a client */
     if (o && o->u.file.disk) return 1;   /* FILE_TYPE_DISK */
-    extern int tt_console_buffer_kind(HANDLE h);
-    if (!o && tt_console_buffer_kind(h)) return 2;   /* a console screen buffer: FILE_TYPE_CHAR */
     if (fd < 0) return 0;
     struct stat st; fstat(fd, &st);
     if (S_ISCHR(st.st_mode)) return 2;   /* FILE_TYPE_CHAR */
@@ -2167,7 +2180,13 @@ static WINAPI BOOL tt_GetFileInformationByHandle(HANDLE h, BY_HANDLE_FILE_INFORM
     static void *s_qif;
     if (void *fn = tt_ntdll_hooked(&s_qif, "NtQueryInformationFile")) return get_finfo_via_nt(fn, h, fi);
     tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
-    if (fd < 0) { if (o) tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (fd < 0) {
+        if (o) {
+            bool dev = o->u.file.disk || o->u.file.nsi || o->u.file.ksecdd || o->u.file.comm || o->u.file.hid || o->u.file.xusb;
+            tt_set_last_error(dev ? ERROR_INVALID_FUNCTION : ERROR_INVALID_HANDLE);
+        }
+        return FALSE;
+    }
     struct stat st; struct timespec birth;
     tt::Malloc<char> fp(tt_file_path_dup(o.get()));
     if (tt_stat_birth(fd, "", AT_EMPTY_PATH, &st, &birth)) { tt_set_last_error(tt_path_error(fp, errno)); return FALSE; }
@@ -2307,7 +2326,13 @@ static WINAPI BOOL tt_GetFileInformationByHandleEx(HANDLE h, int cls, void *buf,
         if (min_size[cls] && (!buf || !tt_mem_writable(buf, size))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         if (tt_pipe_file_info(o.get(), cls, buf, size, &ok)) return ok;
     }
-    if (fd < 0) { if (o) tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (fd < 0) {
+        if (o) {
+            bool dev = o->u.file.disk || o->u.file.nsi || o->u.file.ksecdd || o->u.file.comm || o->u.file.hid || o->u.file.xusb;
+            tt_set_last_error(dev ? ERROR_INVALID_FUNCTION : ERROR_INVALID_HANDLE);
+        }
+        return FALSE;
+    }
     /* a known class with a buffer that is not there: ERROR_NOACCESS */
     if (min_size[cls] && (!buf || !tt_mem_writable(buf, size))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     struct stat st; struct timespec birth;
