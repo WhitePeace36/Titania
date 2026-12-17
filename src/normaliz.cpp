@@ -7,6 +7,7 @@
  * takes a fast path without calling into ICU.
  */
 #include "titania.h"
+#include <unicode/uchar.h>
 #include <unicode/uidna.h>
 #include <unicode/unorm2.h>
 #include <algorithm>
@@ -162,13 +163,17 @@ static int idn(bool to_ascii, DWORD flags, const WCHAR *src, int srclen, WCHAR *
     }
     if (dstlen && (dstlen > 65536 || !tt_mem_writable(dst, (size_t)dstlen * sizeof(WCHAR)))) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
     int n = (int)probed, term = srclen < 0 ? 1 : 0, out = 0;
+    /* a length that counts the terminator keeps it as the result's (Windows; bug: it became part of the last label,
+     * "xn--test\0-jib"); a NUL inside the name is invalid */
+    if (srclen > 0 && !src[n - 1]) { n--; term = 1; }
+    for (int i = 0; i < n; i++) if (!src[i]) { tt_set_last_error(ERROR_INVALID_NAME_); return 0; }
     std::vector<WCHAR> buf;
     if (ascii(src, n) && !(flags & 2)) {
         /* ASCII without STD3 checks: unchanged unless it holds xn-- labels to decode */
         bool puny = false;
         for (int i = 0; i + 3 < n; i++) if ((src[i] | 0x20) == 'x' && (src[i + 1] | 0x20) == 'n' && src[i + 2] == '-' && src[i + 3] == '-') { puny = true; break; }
-        /* ToASCII's DNS limit: a label of at most 63 characters (Win11 26100: ERROR_INVALID_NAME) */
-        for (int i = 0, run = 0; to_ascii && i < n; i++) {
+        /* the DNS limit, both ways: a label of at most 63 characters (Win11 26100: ERROR_INVALID_NAME) */
+        for (int i = 0, run = 0; i < n; i++) {
             run = src[i] == '.' ? 0 : run + 1;
             if (run > 63) { tt_set_last_error(ERROR_INVALID_NAME_); return 0; }
         }
@@ -207,10 +212,35 @@ copy:
 }
 static WINAPI int tt_IdnToAscii(DWORD f, const WCHAR *s, int n, WCHAR *d, int dn) { return idn(true, f, s, n, d, dn); }
 static WINAPI int tt_IdnToUnicode(DWORD f, const WCHAR *s, int n, WCHAR *d, int dn) { return idn(false, f, s, n, d, dn); }
+/* the labels of a nameprepped name (n units, a final terminator allowed), as Windows checks them: no NUL inside, not
+ * empty, no empty label but the last, at most 63 units each, no private-use code point (RFC 3491), no unassigned
+ * one unless IDN_ALLOW_UNASSIGNED (1), with IDN_USE_STD3_ASCII_RULES (2) only letters, digits and inner hyphens
+ * among the ASCII ones; '.' or U+3002 separates labels.
+ * (Bug: none checked, so "a..a", 64-unit labels and "aa-" under STD3 passed.) */
+static bool nameprep_labels_ok(const WCHAR *s, int n, DWORD flags)
+{
+    if (n && !s[n - 1]) n--;
+    if (!n) return false;
+    for (int i = 0, start = 0; i <= n; i++) {
+        if (i < n && s[i] != '.' && s[i] != 0x3002) {   /* U+3002: IDNA label separator */
+            UChar32 c = s[i];
+            if (!c) return false;
+            if (U16_IS_LEAD(c) && i + 1 < n && U16_IS_TRAIL(s[i + 1])) c = U16_GET_SUPPLEMENTARY(c, s[++i]);
+            if ((flags & 2) && c < 0x80 && !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-')) return false;
+            if (u_charType(c) == U_PRIVATE_USE_CHAR || (!(flags & 1) && !u_isdefined(c))) return false;
+            continue;
+        }
+        int len = i - start;
+        if ((!len && i < n) || len > 63) return false;
+        if ((flags & 2) && len && (s[start] == '-' || s[i - 1] == '-')) return false;
+        start = i + 1;
+    }
+    return true;
+}
 /* nameprep (IDNA2003) maps to NFKC for the strings applications pass in practice */
 static WINAPI int tt_IdnToNameprepUnicode(DWORD f, const WCHAR *s, int n, WCHAR *d, int dn)
 {
-    (void)f;
+    if (f & ~3u) { tt_set_last_error(1004 /* ERROR_INVALID_FLAGS */); return 0; }
     if (!s || n < -1 || dn < 0 || (dn && !d)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
     if (!n) { tt_set_last_error(ERROR_INVALID_NAME_); return 0; }
     size_t probed = 0;
@@ -230,6 +260,7 @@ static WINAPI int tt_IdnToNameprepUnicode(DWORD f, const WCHAR *s, int n, WCHAR 
         out = normalize(13, s, len, tmp.data(), (int)tmp.size(), &err);
     }
     if (err) { tt_set_last_error(err); return 0; }
+    if (!nameprep_labels_ok(tmp.data(), out, f)) { tt_set_last_error(ERROR_INVALID_NAME_); return 0; }
     if (!dn) return out;
     if (out > dn) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return 0; }
     if (out) memcpy(d, tmp.data(), (size_t)out * 2);

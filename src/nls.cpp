@@ -524,6 +524,8 @@ const char16_t *invariant_value(DWORD t)
 {
     switch (t) {
     case 0x01: return u"007f";
+    case 0x09: return u"0409";                  /* IDEFAULTLANGUAGE */
+    case 0x50: return u"+";                     /* SPOSITIVESIGN */
     case 0x02: case 0x72: case 0x73: return u"Invariant Language (Invariant Country)";
     case 0x03: return u"IVL";
     case 0x04: case 0x6f: case 0x1001: return u"Invariant Language";
@@ -627,6 +629,8 @@ ustr compute(const tt_nls_locale *L, DWORD t, bool gen, bool *ok)
             static const unsigned short ebcdic[][2] = { { 437, 37 }, { 720, 20420 }, { 737, 20273 }, { 866, 20880 }, { 932, 20290 } };
             r = 500;
             for (const auto &m : ebcdic) if (m[0] == oem) r = m[1];
+            char e[16]; snprintf(e, sizeof e, "%03u", r);   /* Windows: at least three digits ("037") */
+            return widen(e);
         }
         return num(r);
     }
@@ -1413,7 +1417,9 @@ pthread_mutex_t trans_lock = PTHREAD_MUTEX_INITIALIZER;
 UTransliterator *trans[4];
 bool transliterate(int which, ustr &s)
 {
-    static const char16_t *const ids[4] = { u"Fullwidth-Halfwidth", u"Halfwidth-Fullwidth", u"Hant-Hans", u"Hans-Hant" };
+    /* Windows' width maps leave the arrows and shapes alone that ICU pairs with U+FFE9..FFEE (bug: U+2190 became U+FFE9) */
+    static const char16_t *const ids[4] = { u"[^\\u2190-\\u2193\\u25A0\\u25CB];Fullwidth-Halfwidth",
+                                            u"[^\\uFFE9-\\uFFEE];Halfwidth-Fullwidth", u"Hant-Hans", u"Hans-Hant" };
     tt::ScopedLock l(trans_lock);
     UErrorCode e = U_ZERO_ERROR;
     if (!trans[which]) { trans[which] = utrans_openU((const UChar *)ids[which], -1, UTRANS_FORWARD, nullptr, 0, nullptr, &e); if (U_FAILURE(e)) { trans[which] = nullptr; return false; } }
@@ -1539,7 +1545,9 @@ static int lcmap(const tt_nls_locale *L, DWORD flags, const WCHAR *s, int sl, WC
         if (base & NORM_IGNORESYMBOLS) {
             for (char16_t c : r) {
                 int8_t ty = u_charType(c);
-                bool sym = (ty >= U_DASH_PUNCTUATION && ty <= U_OTHER_SYMBOL) || ty == U_SPACE_SEPARATOR || ty == U_INITIAL_PUNCTUATION || ty == U_FINAL_PUNCTUATION;
+                /* controls too: Windows drops "\t\r\n" (bug: kept) */
+                bool sym = (ty >= U_DASH_PUNCTUATION && ty <= U_OTHER_SYMBOL) || ty == U_SPACE_SEPARATOR || ty == U_INITIAL_PUNCTUATION ||
+                           ty == U_FINAL_PUNCTUATION || (ty == U_CONTROL_CHAR && c);
                 if (!sym) o += c;
             }
             r = o;
@@ -1652,20 +1660,21 @@ static WINAPI BOOL tt_SetThreadLocale(DWORD lcid)
     thread_acp_cache = 0;
     return TRUE;
 }
+/* the ANSI code page of a locale's A-function strings: its own, the process's for the system locale, a Unicode-only
+ * locale or LOCALE_USE_CP_ACP (Windows; bug: always the process's, so CompareStringA(pl-PL, "\xB9") was not 'ą') */
+static unsigned locale_acp(const tt_nls_locale *L, DWORD flags)
+{
+    if ((flags & USE_CP_ACP) || L->lcid == tt_nls_user()->lcid) return tt_acp;
+    char n[90];
+    tt_utf16_to_utf8(L->name, -1, n, sizeof n);
+    if (tt_locale_oem_cp(n) == 65001) return tt_acp;
+    unsigned cp = tt_locale_ansi_cp(n);
+    return cp ? cp : tt_acp;
+}
 static WINAPI __attribute__((noinline)) unsigned compute_thread_acp(DWORD lcid)
 {
     const tt_nls_locale *L = tt_nls_from_lcid(lcid);
-    unsigned cp = tt_acp;
-    if (L && L->lcid != tt_nls_user()->lcid) {
-        char n[90];
-        tt_utf16_to_utf8(L->name, -1, n, sizeof n);
-        if (tt_locale_oem_cp(n) != 65001) {
-            unsigned c = tt_locale_ansi_cp(n);
-            if (c) cp = c;
-        }
-    }
-    thread_acp_cache = cp;
-    return cp;
+    return thread_acp_cache = L ? locale_acp(L, 0) : tt_acp;
 }
 WINAPI __attribute__((noinline)) unsigned tt_thread_acp(void)
 {
@@ -1696,12 +1705,18 @@ static WINAPI BOOL tt_IsValidLocale(DWORD lcid, DWORD flags)
     if (lcid == 0x400 || lcid == 0x800 || lcid == 0) return TRUE;
     return tt_nls_from_lcid(lcid) != nullptr;
 }
-static WINAPI BOOL tt_IsValidLocaleName(const WCHAR *name) { return name && (tt_nls_from_name(name) || valid_tag(name)); }
+/* LOCALE_NAME_SYSTEM_DEFAULT is an alias, not a locale name (Windows: FALSE) */
+static WINAPI BOOL tt_IsValidLocaleName(const WCHAR *name)
+{
+    return name && !ieq(name, (const WCHAR *)u"!x-sys-default-locale") && (tt_nls_from_name(name) || valid_tag(name));
+}
 
 static const tt_nls_locale *specific(const tt_nls_locale *l);
+/* GetLocaleInfoA/W take LOCALE_CUSTOM_UNSPECIFIED as the user's locale (Win10+) */
+static const tt_nls_locale *info_lcid_or_fail(DWORD lcid) { return lcid_or_fail(lcid == 0x1000 ? 0x400 : lcid); }
 static WINAPI int tt_GetLocaleInfoW(DWORD lcid, DWORD type, WCHAR *b, int n)
 {
-    const tt_nls_locale *l = lcid_or_fail(lcid);
+    const tt_nls_locale *l = info_lcid_or_fail(lcid);
     if (l && l->neutral) l = specific(l);
     return l ? tt_nls_info(l, type, b, n) : 0;
 }
@@ -1713,10 +1728,12 @@ static WINAPI int tt_GetLocaleInfoEx(const WCHAR *name, DWORD type, WCHAR *b, in
 }
 static WINAPI int tt_GetLocaleInfoA(DWORD lcid, DWORD type, char *b, int n)
 {
-    const tt_nls_locale *l = lcid_or_fail(lcid);
+    const tt_nls_locale *l = info_lcid_or_fail(lcid);
     if (!l) return 0;
     if (l->neutral) l = specific(l);
     if (n < 0 || (n && !b)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    /* the A form has no LOCALE_SSHORTTIME and no genitive names (Windows: ERROR_INVALID_FLAGS, buffer untouched) */
+    if ((type & 0xFFFF) == 0x79 || (type & RETURN_GENITIVE)) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }
     if (type & RETURN_NUMBER) {
         DWORD v; if (!tt_nls_info(l, type, (WCHAR *)&v, 2)) return 0;
         if (!n) return 4;
@@ -1728,7 +1745,7 @@ static WINAPI int tt_GetLocaleInfoA(DWORD lcid, DWORD type, char *b, int n)
     std::vector<WCHAR> w((size_t)wn);
     tt_nls_info(l, type, w.data(), wn);
     char tmp[1024];
-    int an = tt_utf16_to_acp(w.data(), wn, tmp, sizeof tmp);
+    int an = tt_utf16_to_mb(locale_acp(l, type), w.data(), wn, tmp, sizeof tmp);
     if (an <= 0) return 0;
     if (!n) return an;
     if (n < an) {
@@ -1740,9 +1757,17 @@ static WINAPI int tt_GetLocaleInfoA(DWORD lcid, DWORD type, char *b, int n)
     return an;
 }
 /* neutral names map to their specific locale unless LOCALE_ALLOW_NEUTRAL_NAMES */
+/* a neutral locale's specific one: ICU's likely region, except where Windows picks another (Win11: LANG_ARABIC is
+ * ar-SA, "sr" sr-Latn-RS, "zh-Hant"/0x7C04 zh-HK; bug: ar-EG, sr-Cyrl-RS, zh-TW) */
 static const tt_nls_locale *specific(const tt_nls_locale *l)
 {
     if (!l->neutral) return l;
+    static const struct { const char16_t *neutral, *specific; } win_default[] = {
+        { u"ar", u"ar-SA" }, { u"sr", u"sr-Latn-RS" }, { u"zh-Hant", u"zh-HK" }, { u"iu", u"iu-Latn-CA" },
+        { u"tzm", u"tzm-Latn-DZ" }, { u"ti", u"ti-ER" } };
+    for (const auto &d : win_default)
+        if (ieq(l->name, (const WCHAR *)d.neutral))
+            if (const tt_nls_locale *s = tt_nls_from_name((const WCHAR *)d.specific)) return s;
     WCHAR n[86];
     if (!windows_name(l->full, n, 86)) return l;
     const tt_nls_locale *s = tt_nls_from_name(n);
@@ -1783,7 +1808,7 @@ static WINAPI int tt_ResolveLocaleName(const WCHAR *name, WCHAR *b, int n)
 }
 static WINAPI DWORD tt_ConvertDefaultLocale(DWORD lcid)
 {
-    if (lcid == 0x400 || lcid == 0x800 || lcid == 0) return tt_nls_user()->lcid;
+    if (lcid == 0x400 || lcid == 0x800 || lcid == 0 || lcid == 0x1000 /* LOCALE_CUSTOM_UNSPECIFIED, Win10+ */) return tt_nls_user()->lcid;
     const tt_nls_locale *l = tt_nls_from_lcid(lcid);
     if (l && l->neutral) l = specific(l);
     return l ? l->lcid : lcid;
@@ -1818,17 +1843,17 @@ static WINAPI int tt_CompareStringW(DWORD lcid, DWORD flags, const WCHAR *a, int
     const tt_nls_locale *l = lcid_or_fail(lcid);
     return l ? tt_nls_compare(l, flags, a, la, b, lb) : 0;
 }
-/* the A functions take the ANSI code page */
+/* an A function's string in code page cp (the locale's, see locale_acp) */
 struct wide_tmp {
     WCHAR sbuf[256]; std::vector<WCHAR> heap; WCHAR *p = nullptr; int n = 0;
-    bool set(const char *s, int len, bool include_nul = false) {
+    bool set(const char *s, int len, unsigned cp, bool include_nul = false) {
         int r = nls_probe_a(s, len < 0 ? -1 : len);
         if (r < 0) return false;
         len = (len < 0 && include_nul) ? r + 1 : r;
-        int need = tt_acp_to_utf16(s, len, nullptr, 0);
+        int need = tt_mb_to_utf16(cp, s, len, nullptr, 0);
         if (need < 0) return false;
         p = need <= 256 ? sbuf : (heap.resize((size_t)need + 1), heap.data());
-        n = len ? tt_acp_to_utf16(s, len, p, need) : 0;
+        n = len ? tt_mb_to_utf16(cp, s, len, p, need) : 0;
         return n >= 0;
     }
 };
@@ -1839,7 +1864,8 @@ static WINAPI int tt_CompareStringA(DWORD lcid, DWORD flags, const char *a, int 
     const tt_nls_locale *l = lcid_or_fail(lcid);
     if (!l) return 0;
     wide_tmp wa, wb;
-    if (!wa.set(a, la) || !wb.set(b, lb)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    unsigned cp = locale_acp(l, flags);
+    if (!wa.set(a, la, cp) || !wb.set(b, lb, cp)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     return tt_nls_compare(l, flags, wa.p, wa.n, wb.p, wb.n);
 }
 static WINAPI int tt_LCMapStringEx(const WCHAR *loc, DWORD flags, const WCHAR *s, int sl, WCHAR *d, int dl, void *v, void *r, LPARAM p)
@@ -1871,16 +1897,17 @@ static WINAPI int tt_LCMapStringA(DWORD lcid, DWORD flags, const char *s, int sl
     if (!l) return 0;
     if (dl && s == d && (flags & LCMAP_SORTKEY)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     wide_tmp w;
-    if (!w.set(s, sl, true)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    unsigned cp = locale_acp(l, flags);
+    if (!w.set(s, sl, cp, true)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if (flags & LCMAP_SORTKEY) return lcmap(l, flags, w.p, w.n, (WCHAR *)d, dl);
     int n = lcmap(l, flags, w.p, w.n, nullptr, 0);
     if (!n) return 0;
     std::vector<WCHAR> o((size_t)n);
     lcmap(l, flags, w.p, w.n, o.data(), n);
-    int an = tt_utf16_to_acp(o.data(), n, nullptr, 0);
+    int an = tt_utf16_to_mb(cp, o.data(), n, nullptr, 0);
     if (!dl) return an;
     if (dl < an) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
-    return tt_utf16_to_acp(o.data(), n, d, dl);
+    return tt_utf16_to_mb(cp, o.data(), n, d, dl);
 }
 
 /* lstrcmp: CompareString in the thread locale (word sort); NULL sorts first; unreadable pointers return 0 (SEH-safe on Windows) */
@@ -1896,7 +1923,7 @@ static int lstrcmp_a(const char *a, const char *b, DWORD flags)
 {
     if (!a || !b) return a ? 1 : b ? -1 : 0;
     wide_tmp wa, wb;
-    if (!wa.set(a, -1) || !wb.set(b, -1)) return 0;
+    if (!wa.set(a, -1, tt_acp) || !wb.set(b, -1, tt_acp)) return 0;   /* lstrcmpA: LOCALE_USE_CP_ACP */
     const tt_nls_locale *l = tt_nls_from_lcid(thread_lcid ? thread_lcid : 0x400);
     if (!l) l = tt_nls_user();
     int r = tt_nls_compare(l, flags, wa.p, wa.n, wb.p, wb.n);
@@ -2066,57 +2093,61 @@ static void each_locale(bool neutrals, bool specifics, bool (*fn)(const tt_nls_l
 typedef BOOL (WINAPI *LOCALE_ENUMPROCW_)(WCHAR *);
 typedef BOOL (WINAPI *LOCALE_ENUMPROCA_)(char *);
 typedef BOOL (WINAPI *LOCALE_ENUMPROCEX_)(WCHAR *, DWORD, LPARAM);
-static WINAPI BOOL tt_EnumSystemLocalesW(LOCALE_ENUMPROCW_ proc, DWORD flags)
+/* Windows' alternate sort orders (SORTIDFROMLCID != 0, MS-LCID); listed when ICU has the collation */
+const DWORD alt_sort_lcids[] = { 0x10407, 0x1040E, 0x10437, 0x20804, 0x21004, 0x21404, 0x30404, 0x40404, 0x40411,
+                                 0x40C04, 0x41404, 0x50804, 0x51004 };
+/* EnumSystemLocalesA/W: LCID_INSTALLED 1 / LCID_SUPPORTED 2 (or 0) list the default sorts, LCID_ALTERNATE_SORTS 4
+ * the alternate ones, both bits both (Win11; bug: 0 and 5/6 failed with ERROR_INVALID_FLAGS, 4 listed default sorts) */
+template <class F> static BOOL enum_lcids(bool proc, DWORD flags, F fn)
 {
     if (!proc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (flags != 1 /* LCID_INSTALLED */ && flags != 2 /* LCID_SUPPORTED */ && flags != 4 /* LCID_ALTERNATE_SORTS */) {
-        tt_set_last_error(ERROR_INVALID_FLAGS);
-        return FALSE;
-    }
-    DWORD seen[1024]; int nseen = 0;
-    struct C { LOCALE_ENUMPROCW_ p; DWORD *seen; int *n; } c = { proc, seen, &nseen };
-    each_locale(false, true, [](const tt_nls_locale *l, void *x) -> bool {
+    if ((flags & ~7u) || (flags & 3) == 3) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
+    struct C { F *fn; DWORD seen[1024]; int n; bool stop; } c = { &fn, {}, 0, false };
+    if (flags != 4) each_locale(false, true, [](const tt_nls_locale *l, void *x) -> bool {
         C *c = (C *)x;
         if (l->lcid == 0x1000) return true;
-        for (int i = 0; i < *c->n; i++) if (c->seen[i] == l->lcid) return true;
-        if (*c->n < 1024) c->seen[(*c->n)++] = l->lcid;
-        char a[16]; WCHAR w[16]; snprintf(a, sizeof a, "%08x", (unsigned)l->lcid); widen(a, w, 16);
-        return c->p(w) != 0;
+        for (int i = 0; i < c->n; i++) if (c->seen[i] == l->lcid) return true;
+        if (c->n < 1024) c->seen[c->n++] = l->lcid;
+        c->stop = !(*c->fn)(l->lcid);
+        return !c->stop;
     }, &c);
+    if (flags & 4) for (DWORD id : alt_sort_lcids) if (!c.stop && tt_nls_from_lcid(id)) c.stop = !fn(id);
     return TRUE;
+}
+static WINAPI BOOL tt_EnumSystemLocalesW(LOCALE_ENUMPROCW_ proc, DWORD flags)
+{
+    return enum_lcids(proc != nullptr, flags, [&](DWORD id) {
+        char a[16]; WCHAR w[16]; snprintf(a, sizeof a, "%08x", (unsigned)id); widen(a, w, 16);
+        return proc(w) != 0;
+    });
 }
 static WINAPI BOOL tt_EnumSystemLocalesA(LOCALE_ENUMPROCA_ proc, DWORD flags)
 {
-    if (!proc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (flags != 1 && flags != 2 && flags != 4) {
-        tt_set_last_error(ERROR_INVALID_FLAGS);
-        return FALSE;
-    }
-    DWORD seen[1024]; int nseen = 0;
-    struct C { LOCALE_ENUMPROCA_ p; DWORD *seen; int *n; } c = { proc, seen, &nseen };
-    each_locale(false, true, [](const tt_nls_locale *l, void *x) -> bool {
-        C *c = (C *)x;
-        if (l->lcid == 0x1000) return true;
-        for (int i = 0; i < *c->n; i++) if (c->seen[i] == l->lcid) return true;
-        if (*c->n < 1024) c->seen[(*c->n)++] = l->lcid;
-        char a[16]; snprintf(a, sizeof a, "%08x", (unsigned)l->lcid);
-        return c->p(a) != 0;
-    }, &c);
-    return TRUE;
+    return enum_lcids(proc != nullptr, flags, [&](DWORD id) {
+        char a[16]; snprintf(a, sizeof a, "%08x", (unsigned)id);
+        return proc(a) != 0;
+    });
 }
-/* LOCALE_ALL 0, LOCALE_WINDOWS 1, LOCALE_SUPPLEMENTAL 2, LOCALE_ALTERNATE_SORTS 4, LOCALE_NEUTRALDATA 0x10, LOCALE_SPECIFICDATA 0x20 */
+/* LOCALE_ALL 0, LOCALE_WINDOWS 1, LOCALE_SUPPLEMENTAL 2, LOCALE_ALTERNATE_SORTS 4, LOCALE_NEUTRALDATA 0x10, LOCALE_SPECIFICDATA 0x20;
+ * alternate sorts ("de-DE_phoneb") come with LOCALE_ALTERNATE_SORTS alone, in LOCALE_ALL too */
 static WINAPI BOOL tt_EnumSystemLocalesEx(LOCALE_ENUMPROCEX_ proc, DWORD flags, LPARAM lp, void *reserved)
 {
     if (!proc || reserved) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (flags & ~0x3Fu) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
     bool neutrals = !(flags & 0x30) || (flags & 0x10), specifics = !(flags & 0x30) || (flags & 0x20);
-    if ((flags & 4) && !(flags & ~4u)) return TRUE;     /* alternate sorts only: none listed */
-    struct C { LOCALE_ENUMPROCEX_ p; LPARAM lp; } c = { proc, lp };
-    each_locale(neutrals, specifics, [](const tt_nls_locale *l, void *x) -> bool {
+    struct C { LOCALE_ENUMPROCEX_ p; LPARAM lp; bool stop; } c = { proc, lp, false };
+    if (flags != 4) each_locale(neutrals, specifics, [](const tt_nls_locale *l, void *x) -> bool {
         C *c = (C *)x;
         WCHAR n[86]; memcpy(n, l->name, sizeof n);
-        return c->p(n, 1 | (l->neutral ? 0x10 : 0x20), c->lp) != 0;
+        c->stop = !c->p(n, 1 | (l->neutral ? 0x10 : 0x20), c->lp);
+        return !c->stop;
     }, &c);
+    if (!flags || (flags & 4)) for (DWORD id : alt_sort_lcids) {
+        const tt_nls_locale *l = c.stop ? nullptr : tt_nls_from_lcid(id);
+        if (!l) continue;
+        WCHAR n[86]; memcpy(n, l->name, sizeof n);
+        c.stop = !proc(n, 4, lp);
+    }
     return TRUE;
 }
 
@@ -2239,18 +2270,9 @@ static WINAPI BOOL tt_GetStringTypeExW(DWORD lcid, DWORD type, const WCHAR *s, i
  * (1 WORD per UTF-16 code unit / character, never per input byte) */
 static unsigned lcid_ansi_cp(DWORD lcid, bool *ok)
 {
-    *ok = true;
-    if (lcid == 0x0400 /* LOCALE_USER_DEFAULT */ || lcid == 0x0800 /* LOCALE_SYSTEM_DEFAULT */ ||
-        lcid == 0x0000 /* LOCALE_NEUTRAL */)
-        return tt_acp;
     const tt_nls_locale *L = lcid_or_fail(lcid);
-    if (!L) { *ok = false; return 0; }
-    if (L->lcid == tt_GetSystemDefaultLCID()) return tt_acp;
-    char n[90];
-    tt_utf16_to_utf8(L->name, -1, n, sizeof n);
-    if (tt_locale_oem_cp(n) == 65001) return tt_acp;
-    unsigned cp = tt_locale_ansi_cp(n);
-    return cp ? cp : tt_acp;
+    *ok = L != nullptr;
+    return L ? locale_acp(L, 0) : 0;
 }
 static WINAPI BOOL tt_GetStringTypeExA(DWORD lcid, DWORD type, const char *s, int n, WORD *out)
 {
@@ -2375,7 +2397,7 @@ int calendar_info_a(const tt_nls_locale *L, DWORD calid, DWORD type, char *buf, 
     int wn = calendar_info(L, calid, type, w, 256, nullptr);
     if (!wn) return 0;
     char tmp[1024];
-    int an = tt_utf16_to_acp(w, wn, tmp, sizeof tmp);
+    int an = tt_utf16_to_mb(locale_acp(L, type), w, wn, tmp, sizeof tmp);
     if (an <= 0) return 0;
     if (!len) return an;
     if (len < an) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
@@ -2441,7 +2463,8 @@ template <class F> BOOL enum_formats(const tt_nls_locale *L, bool proc, bool tim
     fn(w.data());
     return TRUE;
 }
-struct a_buf { char s[512]; explicit a_buf(const WCHAR *w) { if (tt_utf16_to_acp(w, -1, s, sizeof s) < 0) s[sizeof s - 1] = 0; } };   /* the ANSI code page */
+/* an Enum*A callback's string in the locale's ANSI code page (locale_acp) */
+struct a_buf { char s[512]; a_buf(const WCHAR *w, unsigned cp) { if (tt_utf16_to_mb(cp, w, -1, s, sizeof s) < 0) s[sizeof s - 1] = 0; } };
 
 /* language groups (LGRPID_*): current Windows has all of them installed */
 const char *const lgrp_names[] = { nullptr, "Western Europe and United States", "Central Europe", "Baltic", "Greek", "Cyrillic",
@@ -2469,8 +2492,10 @@ static WINAPI BOOL tt_EnumCalendarInfoW(CALINFO_ENUMPROCW_ p, DWORD lcid, DWORD 
 static WINAPI BOOL tt_EnumCalendarInfoA(CALINFO_ENUMPROCA_ p, DWORD lcid, DWORD calid, DWORD type)
 {
     if (!p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    return enum_calendar(lcid_or_fail(lcid), calid, type, [&](WCHAR *s, DWORD) {
-        a_buf a(s); return p(a.s) != 0;
+    const tt_nls_locale *L = lcid_or_fail(lcid);
+    unsigned cp = L ? locale_acp(L, type) : 0;
+    return enum_calendar(L, calid, type, [&](WCHAR *s, DWORD) {
+        a_buf a(s, cp); return p(a.s) != 0;
     });
 }
 static WINAPI BOOL tt_EnumCalendarInfoExW(CALINFO_ENUMPROCEXW_ p, DWORD lcid, DWORD calid, DWORD type)
@@ -2481,8 +2506,10 @@ static WINAPI BOOL tt_EnumCalendarInfoExW(CALINFO_ENUMPROCEXW_ p, DWORD lcid, DW
 static WINAPI BOOL tt_EnumCalendarInfoExA(CALINFO_ENUMPROCEXA_ p, DWORD lcid, DWORD calid, DWORD type)
 {
     if (!p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    return enum_calendar(lcid_or_fail(lcid), calid, type, [&](WCHAR *s, DWORD c) {
-        a_buf a(s); return p(a.s, c) != 0;
+    const tt_nls_locale *L = lcid_or_fail(lcid);
+    unsigned cp = L ? locale_acp(L, type) : 0;
+    return enum_calendar(L, calid, type, [&](WCHAR *s, DWORD c) {
+        a_buf a(s, cp); return p(a.s, c) != 0;
     });
 }
 static WINAPI BOOL tt_EnumCalendarInfoExEx(CALINFO_ENUMPROCEXEX_ p, const WCHAR *loc, DWORD calid, const WCHAR *reserved, DWORD type, LPARAM lp)
@@ -2501,17 +2528,31 @@ typedef BOOL (WINAPI *TIMEFMT_ENUMPROCEX_)(WCHAR *, LPARAM);
 static WINAPI BOOL tt_EnumDateFormatsW(DATEFMT_ENUMPROCW_ p, DWORD lcid, DWORD flags)
 { return enum_formats(p ? lcid_or_fail(lcid) : nullptr, p, false, flags, [&](WCHAR *s) { p(s); }); }
 static WINAPI BOOL tt_EnumDateFormatsA(DATEFMT_ENUMPROCA_ p, DWORD lcid, DWORD flags)
-{ return enum_formats(p ? lcid_or_fail(lcid) : nullptr, p, false, flags, [&](WCHAR *s) { a_buf a(s); p(a.s); }); }
+{
+    const tt_nls_locale *L = p ? lcid_or_fail(lcid) : nullptr;
+    unsigned cp = L ? locale_acp(L, flags) : 0;
+    return enum_formats(L, p, false, flags, [&](WCHAR *s) { a_buf a(s, cp); p(a.s); });
+}
 static WINAPI BOOL tt_EnumDateFormatsExW(DATEFMT_ENUMPROCEXW_ p, DWORD lcid, DWORD flags)
 { return enum_formats(p ? lcid_or_fail(lcid) : nullptr, p, false, flags, [&](WCHAR *s) { p(s, CAL_GREGORIAN); }); }
 static WINAPI BOOL tt_EnumDateFormatsExA(DATEFMT_ENUMPROCEXA_ p, DWORD lcid, DWORD flags)
-{ return enum_formats(p ? lcid_or_fail(lcid) : nullptr, p, false, flags, [&](WCHAR *s) { a_buf a(s); p(a.s, CAL_GREGORIAN); }); }
+{
+    const tt_nls_locale *L = p ? lcid_or_fail(lcid) : nullptr;
+    unsigned cp = L ? locale_acp(L, flags) : 0;
+    return enum_formats(L, p, false, flags, [&](WCHAR *s) { a_buf a(s, cp); p(a.s, CAL_GREGORIAN); });
+}
 static WINAPI BOOL tt_EnumDateFormatsExEx(DATEFMT_ENUMPROCEXEX_ p, const WCHAR *loc, DWORD flags, LPARAM lp)
 { return enum_formats(p ? name_or_fail(loc) : nullptr, p, false, flags, [&](WCHAR *s) { p(s, CAL_GREGORIAN, lp); }); }
 static WINAPI BOOL tt_EnumTimeFormatsW(DATEFMT_ENUMPROCW_ p, DWORD lcid, DWORD flags)
 { return enum_formats(p ? lcid_or_fail(lcid) : nullptr, p, true, flags, [&](WCHAR *s) { p(s); }); }
 static WINAPI BOOL tt_EnumTimeFormatsA(DATEFMT_ENUMPROCA_ p, DWORD lcid, DWORD flags)
-{ return enum_formats(p ? lcid_or_fail(lcid) : nullptr, p, true, flags, [&](WCHAR *s) { a_buf a(s); p(a.s); }); }
+{
+    /* the A form has no TIME_NOSECONDS: ERROR_INVALID_FLAGS, before the callback check (Windows) */
+    if (flags & ~USE_CP_ACP) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
+    const tt_nls_locale *L = p ? lcid_or_fail(lcid) : nullptr;
+    unsigned cp = L ? locale_acp(L, flags) : 0;
+    return enum_formats(L, p, true, flags, [&](WCHAR *s) { a_buf a(s, cp); p(a.s); });
+}
 static WINAPI BOOL tt_EnumTimeFormatsEx(TIMEFMT_ENUMPROCEX_ p, const WCHAR *loc, DWORD flags, LPARAM lp)
 { return enum_formats(p ? name_or_fail(loc) : nullptr, p, true, flags, [&](WCHAR *s) { p(s, lp); }); }
 

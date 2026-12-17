@@ -418,7 +418,8 @@ static void test_nls(void)
     SetLastError(0xdeadbeef);
     CHECK(GetLocaleInfoW(0x0407, LOCALE_SLONGDATE, b, 5) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
     SetLastError(0xdeadbeef);
-    CHECK(GetLocaleInfoW(0x1000, LOCALE_SDECIMAL, b, 128) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(GetLocaleInfoW(0x0FFF, LOCALE_SDECIMAL, b, 128) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(GetLocaleInfoW(0x1000, LOCALE_SDECIMAL, b, 128) > 0);   /* LOCALE_CUSTOM_UNSPECIFIED: the user's locale (Win10+) */
     SetLastError(0xdeadbeef);
     CHECK(GetLocaleInfoEx(L"zz-INVALID-999", LOCALE_SDECIMAL, b, 128) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
     SetLastError(0xdeadbeef);
