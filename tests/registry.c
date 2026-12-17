@@ -2707,6 +2707,60 @@ static void test_closed_588(void)
     RegDeleteTreeW(k, NULL); RegCloseKey(link); RegCloseKey(k); RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\TitaniaClosed");
 }
 
+/* Windows caps a registry tree at 512 levels ("Registry Element Size Limits"). Bug: no cap, and the
+ * hive compaction (write_key) and RegDeleteTree recursed once per level: a 20000-deep chain overflowed the
+ * stack and every later process of the prefix crashed on its next write. A create past the limit fails
+ * (ERROR_FILENAME_EXCED_RANGE, STATUS_NAME_TOO_LONG) and leaves nothing behind. */
+static void test_depth_limit(void)
+{
+    HKEY base, k, n;
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\TitaniaDepth"); RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\TitaniaDepth");
+    CHECK(RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\TitaniaDepth", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &base, NULL) == 0, "depth: base");
+    HKEY parent = NULL;   /* the level above k */
+    RegOpenKeyExW(base, NULL, 0, KEY_ALL_ACCESS, &k);
+    int made = 0; LONG r = 0;
+    for (; made < 2000; made++) {
+        r = RegCreateKeyExW(k, L"a", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &n, NULL);
+        if (r) break;
+        if (parent) RegCloseKey(parent);
+        parent = k; k = n;
+    }
+    CHECK(r == ERROR_FILENAME_EXCED_RANGE && made > 400 && made <= 512, "depth: chain stopped after %d levels, r=%ld", made, r);
+    /* the deepest key is a normal key: values work, opening it again works */
+    DWORD v = 7;
+    CHECK(RegSetValueExW(k, L"v", 0, REG_DWORD, (BYTE *)&v, 4) == 0, "depth: value at the deepest key");
+    CHECK(RegCreateKeyExW(k, L"a", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &n, NULL) == ERROR_FILENAME_EXCED_RANGE, "depth: again refused");
+    HKEY up = NULL;
+    CHECK(RegOpenKeyExW(k, NULL, 0, KEY_ALL_ACCESS, &up) == 0, "depth: reopen");
+    if (up) RegCloseKey(up);
+    {   /* a multi-level create that would cross the limit makes none of its levels: one level up, "b\\c"
+         * needs two levels and only one is left */
+        CHECK(parent != NULL, "depth: no level above");
+        if (parent) {
+            CHECK(RegCreateKeyExW(parent, L"b\\c", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &n, NULL) == ERROR_FILENAME_EXCED_RANGE, "depth: b\\c refused");
+            CHECK(RegOpenKeyExW(parent, L"b", 0, KEY_READ, &n) == ERROR_FILE_NOT_FOUND, "depth: b left behind");
+            LONG rb = RegCreateKeyExW(parent, L"b", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &n, NULL);
+            CHECK(rb == 0, "depth: b alone fits (%ld)", rb);
+            if (!rb) RegCloseKey(n);
+        }
+    }
+    /* RegCopyTree into the deepest key: its subkeys do not fit */
+    HKEY src;
+    if (!RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\TitaniaDepthSrc\\x\\y", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &src, NULL)) RegCloseKey(src);
+    if (!RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\TitaniaDepthSrc", 0, KEY_ALL_ACCESS, &src)) {
+        CHECK(RegCopyTreeW(src, NULL, k) == ERROR_FILENAME_EXCED_RANGE, "depth: RegCopyTree past the limit");
+        RegCloseKey(src);
+    }
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\TitaniaDepthSrc"); RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\TitaniaDepthSrc");
+    if (parent) RegCloseKey(parent);
+    RegCloseKey(k);
+    /* the whole chain goes (recursion bounded by the cap) and the hive still takes writes */
+    CHECK(RegDeleteTreeW(base, NULL) == 0, "depth: RegDeleteTree");
+    RegCloseKey(base);
+    CHECK(RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\TitaniaDepth") == 0, "depth: delete base");
+    CHECK(RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\TitaniaDepth2", L"v", REG_DWORD, &v, 4) == 0, "depth: later write");
+    RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\TitaniaDepth2");
+}
 int main(int argc, char **argv) {
     HKEY k; DWORD disp, type, len; LONG r;
     if (argc > 1 && !strncmp(argv[1], "share", 5)) return share_tests(argc, argv);
@@ -2967,6 +3021,7 @@ int main(int argc, char **argv) {
     test_pointers_and_results();
     test_keys_588();
     test_keys_588b();
+    test_depth_limit();
     printf("%s\n", ok ? "REGISTRY OK" : "REGISTRY FAIL");
     return !ok;
 }

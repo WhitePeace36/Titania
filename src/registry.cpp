@@ -60,6 +60,8 @@ using u16 = std::u16string;
 #define ERROR_UNSUPPORTED_TYPE 1630
 #define ERROR_KEY_DELETED 1018
 #define ERROR_CHILD_MUST_BE_VOLATILE 1021
+#define ERROR_FILENAME_EXCED_RANGE 206   /* STATUS_NAME_TOO_LONG: a key past the depth limit */
+#define REG_MAX_DEPTH 512                /* Windows' "Registry Element Size Limits": a tree is at most 512 levels deep */
 #define ERROR_BAD_PATHNAME 161
 #define ERROR_BAD_NETPATH 53
 #define REG_OPTION_VOLATILE 1
@@ -170,6 +172,7 @@ struct Key {
     std::vector<uint8_t> sd;             /* the security descriptor set on it (security_objects.cpp), in the hive; empty: the defaults */
     bool sd_dyn = false;                 /* its DACL's inherited part follows the parent (TT_SD_DYNAMIC) */
     int hive = 0;                        /* 0 = HKLM, 1 = HKU (contains HKCU) */
+    uint16_t depth = 0;                  /* levels below its tree's root (REG_MAX_DEPTH) */
 };
 
 struct Registry {
@@ -318,9 +321,11 @@ Key *child(Key *k, std::u16string_view sub, bool create, bool *created = nullptr
     u16 l = lower(sub);
     auto it = k->children.find(l);
     if (it != k->children.end()) return it->second;
-    if (!create) return nullptr;
+    /* the cap keeps every recursive tree walker (compaction's write_key, free_tree, clone, ...) off a stack overflow,
+     * also for an over-deep chain in an older log being replayed */
+    if (!create || k->depth >= REG_MAX_DEPTH) return nullptr;
     Key *c = new Key;
-    c->name = name_of(u16(sub)); c->parent = k; c->hive = k->hive; c->write_time = now_ft(); c->vol = vol || k->vol;
+    c->name = name_of(u16(sub)); c->parent = k; c->hive = k->hive; c->depth = k->depth + 1; c->write_time = now_ft(); c->vol = vol || k->vol;
     k->children.set(l, c);
     if (live) {
         record(OP_CREATE, c);
@@ -713,7 +718,7 @@ uint64_t load_text(Key *root, const char *path, bool live = false, bool *saw_sd 
             const char *q = raw.c_str();
             u16 kpath = wine ? wine_unescape(&q, '\0') : unescape(&q, '\0');
             cur = walk(root, path_of(kpath).c_str(), true, nullptr, false, live);
-            cur->write_time = strtoull(end + 1, nullptr, 10);
+            if (cur) cur->write_time = strtoull(end + 1, nullptr, 10);   /* none: too deep, its lines are skipped */
         } else if ((!strncmp(line, "#sd=", 4) || !strncmp(line, "@sd ", 4)) && cur) {   /* "@sd ": files before 2026-12 */
             bool dyn;
             if (parse_sd(line + 4, cur->sd, &dyn)) {
@@ -902,7 +907,7 @@ void sync(Key *live, Key *fresh)
         auto it = live->children.find(c.first);
         Key *l;
         if (it == live->children.end()) {
-            l = new Key; l->name = c.second->name; l->parent = live; l->hive = live->hive;
+            l = new Key; l->name = c.second->name; l->parent = live; l->hive = live->hive; l->depth = live->depth + 1;
             live->children.set(c.first, l);
             notify(live, NOTIFY_NAME);
         } else l = it->second;
@@ -2886,6 +2891,16 @@ LONG find_key(Key *p, const char16_t *sub, int view, bool create, DWORD opt, Key
         if (parents) return ERROR_FILE_NOT_FOUND;
     }
     if (a->vol && !vol && !mount_of(a)) return ERROR_CHILD_MUST_BE_VOLATILE;
+    {
+        size_t levels = a->depth;   /* checked before any key is made: a refused create leaves nothing behind */
+        for (const char16_t *s = rest; *s;) {
+            while (*s == u'\\') s++;
+            if (!*s) break;
+            levels++;
+            while (*s && *s != u'\\') s++;
+        }
+        if (levels > REG_MAX_DEPTH) return ERROR_FILENAME_EXCED_RANGE;
+    }
     /* the descriptor of the deepest key on the way, which the kernel opens, decides; when the new key goes right below
      * the handle, the handle's right is enough too (its creator's handle may have rights its descriptor does not give) */
     if (enforce && app_checks())
@@ -3075,7 +3090,8 @@ void merge_missing(Key *dst, const Key *src)
         u16 l = lower(v->name);
         if (!dst->values.count(l)) { record(OP_SET, dst, v); dst->values.set(l, *v); }
     }
-    for (auto &c : src->children) if (!c.second->vol) merge_missing(child(dst, c.second->name, true), c.second);
+    for (auto &c : src->children)
+        if (!c.second->vol) if (Key *d = child(dst, c.second->name, true)) merge_missing(d, c.second);
 }
 void migrate_below(Key *src, Key *dst, std::vector<Comp> &path)
 {
@@ -3094,6 +3110,7 @@ void migrate_below(Key *src, Key *dst, std::vector<Comp> &path)
                     (path.size() == 1 && (comp_is(path[0], "Wow6432Node") || comp_is(path[0], "Classes") || comp_is(path[0], "Titania")));   /* (moved to PRIVATE_KEY since) */
         if (!skip) {
             Key *d = child(dst, k->name, true);
+            if (!d) { path.pop_back(); continue; }   /* past the depth limit */
             if (rel == 2 || inst == 2) {
                 /* a parent of a shared key or of Installer: its values, then its children one by one */
                 for (const Value *v : in_order(k->values)) {
@@ -3559,7 +3576,8 @@ void set_class(Key *k, const u16 &cls)
     record(OP_CLASS, k, &v);
 }
 void set_link(Key *k) { k->link = true; __atomic_store_n(&have_links, true, __ATOMIC_RELEASE); record(OP_LINK, k); }
-void copy_into(Key *dst, const Key *src, bool vol)
+/* false: a subkey would pass the depth limit (left out) */
+bool copy_into(Key *dst, const Key *src, bool vol)
 {
     if (!src->cls.empty() && dst->cls != src->cls) set_class(dst, src->cls);
     if (src->link && !dst->link) set_link(dst);
@@ -3568,7 +3586,12 @@ void copy_into(Key *dst, const Key *src, bool vol)
         dst->values.set(lower(v->name), *v);
     }
     if (!src->values.empty()) { touch(dst); notify(dst, NOTIFY_LAST_SET); }
-    for (auto &c : src->children) copy_into(child(dst, c.second->name, true, nullptr, vol), c.second, vol);
+    bool ok = true;
+    for (auto &c : src->children) {
+        Key *d = child(dst, c.second->name, true, nullptr, vol);
+        ok = d && copy_into(d, c.second, vol) && ok;
+    }
+    return ok;
 }
 /* delete a key's values and subkeys (a write: Txn held); the HKLM root keeps its closed subkeys */
 void clear_key(Key *k)
@@ -3670,12 +3693,13 @@ LONG copy_tree(HANDLE hsrc, const char16_t *sub, HANDLE hdst)
         if (a == s) return ERROR_INVALID_PARAMETER;   /* strict descendant cycle (Win26100: self returns ERROR_SUCCESS) */
     Key *copy = clone(s);
     if (s == &reg.machine || d == &reg.machine) drop_closed(copy);
+    bool ok = true;
     {
         Txn t(d->hive);
-        if (!d->deleted) copy_into(d, copy, false);
+        if (!d->deleted) ok = copy_into(d, copy, false);
     }
     destroy(copy);
-    return d->deleted ? ERROR_KEY_DELETED : ERROR_SUCCESS;
+    return d->deleted ? ERROR_KEY_DELETED : ok ? ERROR_SUCCESS : ERROR_FILENAME_EXCED_RANGE;
 }
 
 LONG rename_key(HANDLE h, const char16_t *sub, const char16_t *to)
@@ -3748,13 +3772,14 @@ LONG restore_key(HANDLE h, const char16_t *file, DWORD flags)
     tt::ScopedLock l(reg.lock);
     Key *k = key_of(h);
     if (!k) { destroy_children(&tree); return ERROR_INVALID_HANDLE; }
+    bool ok = true;
     {
         Txn t(k->hive);
         if (k == &reg.machine) drop_closed(&tree);
-        if (!k->deleted) { clear_key(k); copy_into(k, &tree, flags & 1 /* REG_WHOLE_HIVE_VOLATILE */); }
+        if (!k->deleted) { clear_key(k); ok = copy_into(k, &tree, flags & 1 /* REG_WHOLE_HIVE_VOLATILE */); }
     }
     destroy_children(&tree);
-    return k->deleted ? ERROR_KEY_DELETED : ERROR_SUCCESS;
+    return k->deleted ? ERROR_KEY_DELETED : ok ? ERROR_SUCCESS : ERROR_FILENAME_EXCED_RANGE;
 }
 
 LONG load_key(HANDLE h, const char16_t *sub, const char16_t *file)
@@ -4238,7 +4263,7 @@ static void overlay_persistent(Key *dst, const Key *src)
     if (src->write_time > dst->write_time) dst->write_time = src->write_time;
     for (auto &c : src->children) {
         if (c.second->vol) continue;
-        overlay_persistent(child(dst, c.second->name, true, nullptr, false, false), c.second);
+        if (Key *d = child(dst, c.second->name, true, nullptr, false, false)) overlay_persistent(d, c.second);
     }
 }
 LONG tt_reg_save_merged(HANDLE high, HANDLE low, const char16_t *file)

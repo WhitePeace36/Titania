@@ -504,6 +504,7 @@ NTSTATUS_ reg_status(LONG e)
     case 1009: return (NTSTATUS_)0xC000014C;   /* ERROR_BADDB: STATUS_REGISTRY_CORRUPT */
     case 1018: return (NTSTATUS_)0xC000017C;   /* ERROR_KEY_DELETED */
     case 1021: return (NTSTATUS_)0xC0000181;   /* ERROR_CHILD_MUST_BE_VOLATILE */
+    case 206: return (NTSTATUS_)0xC0000106;    /* ERROR_FILENAME_EXCED_RANGE: STATUS_NAME_TOO_LONG (key depth limit) */
     default: return ST_UNSUCCESSFUL;
     }
 }
