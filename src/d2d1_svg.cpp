@@ -847,19 +847,11 @@ struct Elem final : tt::Com<Elem, ID2D1SvgElement> {
     std::vector<Elem *> kids;        /* referenced */
     std::vector<Attr> attrs;         /* in the order they were specified */
     Elem(DocLife *l, std::string t) : life(l), tag(std::move(t)) { life_ref(l); }
-    ~Elem()
-    {
-        DocLife *l = life;
-        {
-            FLock lock(l->f);
-            for (Attr &a : attrs) drop(a);
-            for (Elem *k : kids) { k->parent = nullptr; k->Release(); }
-        }
-        life_unref(l);
-    }
+    ~Elem() { life_unref(life); }
     static void drop(Attr &a) { if (a.obj) { a.obj->elem = nullptr; a.obj->self->Release(); a.obj = nullptr; } }
-    /* the last reference goes under the lock and clears the weak pointers to this element there, like Doc::Release:
-       a parent is not referenced by its children, so GetParent / GetElement must never AddRef one that is dying */
+    /* the last reference goes under the lock and the whole teardown happens in that same critical section, like
+       Doc::Release: GetParent / GetElement never AddRef a dying element, and no kid or attribute ever looks free
+       (adoptable) while this element still owns it; a kid's Release nests the (recursive) lock of the same factory */
     LONG refs = 1;
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
@@ -869,8 +861,10 @@ struct Elem final : tt::Com<Elem, ID2D1SvgElement> {
             FLock l(life->f);
             r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
             if (!r) {
-                for (Elem *k : kids) k->parent = nullptr;
-                for (Attr &a : attrs) if (a.obj) a.obj->elem = nullptr;
+                for (Attr &a : attrs) drop(a);
+                for (Elem *k : kids) { k->parent = nullptr; k->Release(); }
+                attrs.clear();
+                kids.clear();
             }
         }
         if (!r) delete this;
@@ -1097,7 +1091,8 @@ static Elem *elem_of(ID2D1SvgElement *u)   /* Titania's element, or NULL */
 {
     void *p = nullptr;
     if (!u || !safe_com_vtable(u) || FAILED(u->QueryInterface(IID_TT_D2D1SvgElem, &p)) || !p) return nullptr;
-    static_cast<Elem *>(p)->Release();   /* the caller's reference keeps it */
+    /* the caller's reference keeps it; no Release (it locks): a foreign factory's lock must never nest in ours */
+    __atomic_sub_fetch(&static_cast<Elem *>(p)->refs, 1, __ATOMIC_ACQ_REL);
     return static_cast<Elem *>(p);
 }
 static size_t height_of(const Elem *e) { size_t h = 0; for (const Elem *k : e->kids) h = std::max(h, height_of(k)); return h + 1; }

@@ -287,6 +287,22 @@ static void test_dom(void)
     ((void_pp_t)SLOT(k, EL_PARENT))(k, &o);
     ok(!o, "GetParent after the parent is gone: %p", o);
     REL(k);
+
+    /* a child freed by its dying parent can be adopted, and the dead parent's teardown never clears the new parent */
+    doc = make_doc("<svg xmlns='http://www.w3.org/2000/svg'><g id='p'><rect id='k'/></g></svg>", 1, 1, NULL);
+    if (!doc) return;
+    root = root_of(doc);
+    g = find(doc, L"p");
+    k = find(doc, L"k");
+    ok(((hr_p_t)SLOT(root, EL_REMOVE))(root, g) == S_OK, "RemoveChild(parent)");
+    ok(REL(g) == 0, "the parent goes while its child is held");
+    ok(((hr_p_t)SLOT(root, EL_APPEND))(root, k) == S_OK, "AppendChild(the orphan)");
+    o = GARBAGE;
+    ((void_pp_t)SLOT(k, EL_PARENT))(k, &o);
+    ok(o == root, "GetParent is the new parent: %p", o);
+    if (o && o != GARBAGE) REL(o);
+    REL(k); REL(root);
+    ok(REL(doc) == 0, "nothing keeps the document");
 }
 
 /* ---- attributes ---- */
