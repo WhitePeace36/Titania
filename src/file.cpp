@@ -256,9 +256,10 @@ ULONG tt_file_link_tag(tt_object *o)
 static HANDLE console_open(int fd)
 {
     tt_object *o = file_obj(fd, NULL);
-    HANDLE h = o ? tt_handle_alloc(o) : NULL;
+    if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+    HANDLE h = tt_handle_alloc(o);
     if (h) return h;
-    if (o) tt_object_release(o);
+    tt_object_release(o);
     tt_set_last_error(ERROR_TOO_MANY_OPEN_FILES);
     return INVALID_HANDLE_VALUE;
 }
