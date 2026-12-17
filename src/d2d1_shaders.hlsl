@@ -8,7 +8,8 @@ cbuffer cb : register(b0) {
     float4 color;   /* solid colour, premultiplied */
     float4 m0;      /* brush space u = dot(m0.xy, p) + m0.z (p: device pixel centre) */
     float4 m1;      /* v = dot(m1.xy, p) + m1.z */
-    float4 grad;    /* radial: xy gradient origin in unit-circle space */
+    float4 grad;    /* radial: xy gradient origin in unit-circle space; bitmap: 1 - the premultiplied colour it is
+                       multiplied with (sprites), so 0 leaves it as it is */
     float4 rect;    /* analytic coverage of an axis-aligned rectangle (device pixels) */
     float4 clip;    /* antialiased axis-aligned clip (device pixels) */
     uint4 mode;     /* x brush: 0 solid, 1 linear, 2 radial, 3 bitmap; y coverage: 0 full, 1 mask, 2 rect,
@@ -117,6 +118,7 @@ float4 shade(VOut i)
     } else if (mode.x == 3) {
         c = tex.SampleLevel(smp, b, 0);
         if (misc.y > 0) c.a = 1;
+        c *= 1 - grad;
     }
     if (misc.z != misc.w && c.a > 0) {
         /* sRGB colours onto a linear target, or linear texels onto an sRGB-coded one */

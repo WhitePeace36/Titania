@@ -1349,6 +1349,9 @@ wayland_tests() {  # compositor-label
     if have_dll d3d11.dll && have_dll dxgi.dll; then
         run "d2d1_factory7 (Direct2D 1.3 versions: ID2D1Factory7/Device6/DeviceContext6 slots, ColorContext1, BlendImage)" "D2D1 FACTORY7 OK" env TITANIA_STRICT=1 ../titania d2d1_factory7.exe
     else run "d2d1_factory7 (Direct2D 1.3 factory versions without a GPU)" "D2D1 FACTORY7 OK" env TITANIA_STRICT=1 ../titania d2d1_factory7.exe nogpu; fi
+    if have_dll d3d11.dll && have_dll dxgi.dll; then
+        run "d2d1_ink (Direct2D sprite batches, ink and WIC image sources on a WIC target, in command lists)" "D2D1 INK OK" env TITANIA_STRICT=1 ../titania d2d1_ink.exe
+    else skip d2d1_ink "set TITANIA_DLL_PATH to a DXVK build"; fi
     # the same draw-heavy workload on every DXVK front end (d3d10.dll is Titania's, over d3d10core)
     if have_dll d3d8.dll && have_dll d3d9.dll && have_dll d3d10core.dll && have_dll d3d11.dll; then
         for api in d3d8 d3d9 d3d10 d3d11; do

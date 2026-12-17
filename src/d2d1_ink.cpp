@@ -1,0 +1,476 @@
+/*
+ * Direct2D (d2d1.dll): ink (ID2D1Ink, ID2D1InkStyle), sprite batches (ID2D1SpriteBatch) and image sources over WIC
+ * (ID2D1ImageSourceFromWic); d2d1_target.cpp draws them.
+ * Ink is the nib (a circle or a square through the style's transform) swept along cubic Beziers whose radius is a
+ * Bezier too. Between two samples of a segment the swept area is the convex hull of the nib at both, so ink becomes
+ * convex pieces that all turn the same way, filled with the nonzero rule (StreamAsGeometry: their union).
+ * An image source keeps its decoded pixels in one ID2D1Bitmap (the whole image, no tiles) and hands that to whatever
+ * draws images (bitmap_of: DrawImage, image brushes, effect inputs).
+ * Design: docs/arch/graphics.md, "Direct2D".
+ */
+#include "d2d1_internal.h"
+#include <new>
+
+namespace d2d {
+TT_GUID(IID_ID2D1InkStyle, 0xbae8b344, 0x23fc, 0x4071, 0x8c, 0xb5, 0xd0, 0x5d, 0x6f, 0x07, 0x38, 0x48);
+TT_GUID(IID_ID2D1Ink, 0xb499923b, 0x7029, 0x478f, 0xa8, 0xb3, 0x43, 0x2c, 0x7c, 0x5f, 0x53, 0x12);
+TT_GUID(IID_ID2D1SpriteBatch, 0x4dc583bf, 0x3a10, 0x438a, 0x87, 0x22, 0xe9, 0x76, 0x52, 0x24, 0xf1, 0xf1);
+TT_GUID(IID_ID2D1ImageSource, 0xc9b664e5, 0x74a1, 0x4378, 0x9a, 0xc2, 0xee, 0xfc, 0x37, 0xa3, 0xf4, 0xd8);
+TT_GUID(IID_ID2D1ImageSourceFromWic, 0x77395441, 0x1c8f, 0x4555, 0x86, 0x83, 0xf5, 0x0d, 0xab, 0x0f, 0xe7, 0x92);
+/* Titania's own: answered with the object */
+TT_GUID(IID_TT_D2D1Ink, 0x7a17a2e1, 0x9e0a, 0x4c11, 0x8f, 0x3e, 0x54, 0x69, 0x74, 0x61, 0x6e, 0x69);
+TT_GUID(IID_TT_D2D1InkStyle, 0x7a17a2e2, 0x9e0a, 0x4c11, 0x8f, 0x3e, 0x54, 0x69, 0x74, 0x61, 0x6e, 0x69);
+TT_GUID(IID_TT_D2D1SpriteBatch, 0x7a17a2e3, 0x9e0a, 0x4c11, 0x8f, 0x3e, 0x54, 0x69, 0x74, 0x61, 0x6e, 0x69);
+
+namespace {
+constexpr size_t MAX_ITEMS = sizeof(void *) == 4 ? 1u << 20 : 1u << 22;          /* segments or sprites (72 bytes): an error code, not an abort */
+constexpr size_t MAX_INK_POINTS = sizeof(void *) == 4 ? 1u << 21 : 1u << 24;     /* of the flattened pieces */
+enum : UINT32 { NIB_ROUND = 0, NIB_SQUARE = 1 };
+enum : UINT32 { RELEASE_SOURCE = 1, CACHE_ON_DEMAND = 2 };   /* D2D1_IMAGE_SOURCE_LOADING_OPTIONS */
+
+/* Titania's object behind an application's pointer (the caller's reference keeps it), or NULL */
+template <class T> T *own(tt::IUnknown *o, const GUID &iid)
+{
+    T *r = nullptr;
+    if (!safe_com_vtable(o) || FAILED(o->QueryInterface(iid, (void **)&r)) || !r) return nullptr;
+    r->Release();
+    return r;
+}
+/* n elements of `size` bytes, `stride` apart (0: the same one n times), can be read; n > 0 */
+bool readable(const void *p, UINT32 n, UINT32 stride, size_t size)
+{
+    uint64_t span = (uint64_t)(n - 1) * stride + size;
+    return p && span <= SIZE_MAX && tt_mem_readable(p, (size_t)span);
+}
+bool writable(void *p, UINT32 n, size_t size) { return p && (uint64_t)n * size <= SIZE_MAX && tt_mem_writable(p, (size_t)n * size); }
+
+struct InkStyle final : tt::Com<InkStyle, ID2D1InkStyle> {
+    Factory *factory;
+    UINT32 shape = NIB_ROUND;
+    Mat xf = IDENTITY;
+    explicit InkStyle(Factory *f) : factory(f) { f->AddRef(); }
+    ~InkStyle() { factory->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out) return E_POINTER;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_TT_D2D1InkStyle) { AddRef(); *out = this; return S_OK; }
+        return qi(*piid, out, { &IID_ID2D1Resource_, &IID_ID2D1InkStyle });
+    }
+    void WINAPI GetFactory(ID2D1Factory **f) override { *f = factory; factory->AddRef(); }
+    void WINAPI SetNibTransform(const D2D1_MATRIX_3X2_F *m) override { FLock l(factory); if (m) xf = *m; }
+    void WINAPI GetNibTransform(D2D1_MATRIX_3X2_F *m) override { FLock l(factory); if (m) *m = xf; }
+    void WINAPI SetNibShape(UINT32 s) override { FLock l(factory); if (s <= NIB_SQUARE) shape = s; }
+    UINT32 WINAPI GetNibShape() override { return shape; }
+};
+
+struct Ink final : tt::Com<Ink, ID2D1Ink> {
+    Factory *factory;
+    D2D1_INK_POINT start;
+    std::vector<D2D1_INK_BEZIER_SEGMENT> segs;   /* each starts where the one before ends (the first: at start) */
+    Ink(Factory *f, const D2D1_INK_POINT &p) : factory(f), start(p) { f->AddRef(); }
+    ~Ink() { factory->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out) return E_POINTER;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_TT_D2D1Ink) { AddRef(); *out = this; return S_OK; }
+        return qi(*piid, out, { &IID_ID2D1Resource_, &IID_ID2D1Ink });
+    }
+    void WINAPI GetFactory(ID2D1Factory **f) override { *f = factory; factory->AddRef(); }
+    void WINAPI SetStartPoint(const D2D1_INK_POINT *p) override { FLock l(factory); if (p) start = *p; }
+    D2D1_INK_POINT *WINAPI GetStartPoint(D2D1_INK_POINT *ret) override { FLock l(factory); *ret = start; return ret; }
+    /* [at, at + n) are segments there are */
+    bool there(UINT32 at, UINT32 n) const { return at <= segs.size() && n <= segs.size() - at; }
+    HRESULT WINAPI AddSegments(const D2D1_INK_BEZIER_SEGMENT *s, UINT32 n) override
+    {
+        FLock l(factory);
+        if (!n) return S_OK;
+        if (!readable(s, n, sizeof *s, sizeof *s)) return E_INVALIDARG;
+        if (n > MAX_ITEMS - segs.size()) return E_OUTOFMEMORY;
+        segs.insert(segs.end(), s, s + n);
+        return S_OK;
+    }
+    HRESULT WINAPI RemoveSegmentsAtEnd(UINT32 n) override
+    {
+        FLock l(factory);
+        if (n > segs.size()) return E_INVALIDARG;
+        segs.resize(segs.size() - n);
+        return S_OK;
+    }
+    HRESULT WINAPI SetSegments(UINT32 at, const D2D1_INK_BEZIER_SEGMENT *s, UINT32 n) override
+    {
+        FLock l(factory);
+        if (!n) return S_OK;   /* like the sprite batch's */
+        if (!there(at, n) || !readable(s, n, sizeof *s, sizeof *s)) return E_INVALIDARG;
+        memcpy(&segs[at], s, (size_t)n * sizeof *s);
+        return S_OK;
+    }
+    HRESULT WINAPI SetSegmentAtEnd(const D2D1_INK_BEZIER_SEGMENT *s) override
+    {
+        FLock l(factory);
+        if (segs.empty() || !readable(s, 1, 0, sizeof *s)) return E_INVALIDARG;
+        segs.back() = *s;
+        return S_OK;
+    }
+    UINT32 WINAPI GetSegmentCount() override { FLock l(factory); return (UINT32)segs.size(); }
+    HRESULT WINAPI GetSegments(UINT32 at, D2D1_INK_BEZIER_SEGMENT *s, UINT32 n) override
+    {
+        FLock l(factory);
+        if (!n) return S_OK;
+        if (!there(at, n) || !writable(s, n, sizeof *s)) return E_INVALIDARG;
+        memcpy(s, &segs[at], (size_t)n * sizeof *s);
+        return S_OK;
+    }
+    /* the union of the pieces (non-overlapping loops); nothing is written to the sink when it fails */
+    HRESULT WINAPI StreamAsGeometry(ID2D1InkStyle *style, const D2D1_MATRIX_3X2_F *xf, FLOAT tol, ID2D1SimplifiedGeometrySink *sink) override
+    {
+        if (!sink) return E_INVALIDARG;
+        Filled a;
+        a.nonzero = true;
+        std::vector<Poly> loops;
+        HRESULT hr = ink_polys(this, style, nullptr, xf ? *xf : IDENTITY, tol > 0 ? tol : 0.25f, &a.polys);
+        if (SUCCEEDED(hr)) hr = combine(a, nullptr, D2D1_COMBINE_MODE_UNION, loops);
+        if (FAILED(hr)) return hr;
+        emit_loops(loops, sink);
+        return S_OK;
+    }
+    HRESULT WINAPI GetBounds(ID2D1InkStyle *style, const D2D1_MATRIX_3X2_F *xf, D2D1_RECT_F *r) override
+    {
+        if (!r) return E_INVALIDARG;
+        std::vector<Poly> polys;
+        HRESULT hr = ink_polys(this, style, nullptr, xf ? *xf : IDENTITY, 0.25f, &polys);
+        if (SUCCEEDED(hr)) poly_bounds(polys, r);
+        return hr;
+    }
+};
+
+/* ---- the ink's outline ---- */
+/* the nib for radius 1 around the origin: the square, or a polygon in the circle that keeps within tol of it at radius r
+ * (k corners: r (1 - cos(pi / k)) <= tol; a multiple of 4, so the box of a dot is exact) */
+void nib_shape(UINT32 shape, float r, float tol, std::vector<Pt> &out)
+{
+    if (shape == NIB_SQUARE) { out = { { -1, -1 }, { 1, -1 }, { 1, 1 }, { -1, 1 } }; return; }
+    const float pi = 3.14159265f;
+    float a = r > tol ? acosf(1 - tol / r) : pi / 8;
+    float k = a > 0 ? ceilf(pi / a / 4) * 4 : 128;
+    if (!(k >= 8)) k = 8;
+    if (k > 128) k = 128;
+    out.resize((size_t)k);
+    for (size_t i = 0; i < out.size(); i++) out[i] = { cosf(2 * pi * i / k), sinf(2 * pi * i / k) };
+}
+D2D1_INK_POINT bezier(const D2D1_INK_POINT c[4], float t)
+{
+    float u = 1 - t, b0 = u * u * u, b1 = 3 * u * u * t, b2 = 3 * u * t * t, b3 = t * t * t;
+    return { b0 * c[0].x + b1 * c[1].x + b2 * c[2].x + b3 * c[3].x, b0 * c[0].y + b1 * c[1].y + b2 * c[2].y + b3 * c[3].y,
+             b0 * c[0].radius + b1 * c[1].radius + b2 * c[2].radius + b3 * c[3].radius };
+}
+/* straight pieces of a segment that keep within tol of it on the output (the radius, scaled by rs, counts too) */
+int pieces(const D2D1_INK_POINT c[4], const Mat &m, float rs, float tol)
+{
+    float most = 0;
+    for (int i = 0; i < 2; i++) {
+        Pt d = apply(m, { c[i].x, c[i].y }) - apply(m, { c[i + 1].x, c[i + 1].y }) * 2 + apply(m, { c[i + 2].x, c[i + 2].y });
+        float dr = (c[i].radius - 2 * c[i + 1].radius + c[i + 2].radius) * rs;
+        most = fmaxf(most, sqrtf(d.x * d.x + d.y * d.y + dr * dr));
+    }
+    float n = ceilf(sqrtf(0.75f * most / tol));   /* the flattening error of a cubic in n equal steps */
+    return n >= 1 ? (n < 256 ? (int)n : 256) : 1;
+}
+/* the convex hull (monotone chain) into out; false: a point is not finite, or there is no area */
+bool hull(std::vector<Pt> &pts, Poly &out)
+{
+    for (Pt q : pts) if (!isfinite(q.x) || !isfinite(q.y)) return false;
+    std::sort(pts.begin(), pts.end(), [](Pt a, Pt b) { return a.x < b.x || (a.x == b.x && a.y < b.y); });
+    out.p.resize(2 * pts.size());
+    size_t k = 0;
+    for (size_t i = 0; i < pts.size(); i++) {
+        while (k >= 2 && cross(out.p[k - 1] - out.p[k - 2], pts[i] - out.p[k - 2]) <= 0) k--;
+        out.p[k++] = pts[i];
+    }
+    for (size_t i = pts.size() - 1, lo = k + 1; i-- > 0;) {
+        while (k >= lo && cross(out.p[k - 1] - out.p[k - 2], pts[i] - out.p[k - 2]) <= 0) k--;
+        out.p[k++] = pts[i];
+    }
+    out.p.resize(k ? k - 1 : 0);   /* the last one is the first again */
+    out.closed = true;
+    return out.p.size() >= 3;
+}
+}
+
+HRESULT ink_polys(tt::IUnknown *ink, tt::IUnknown *style, Factory *f, const Mat &m, float tol, std::vector<Poly> *out)
+{
+    Ink *k = own<Ink>(ink, IID_TT_D2D1Ink);
+    InkStyle *st = style ? own<InkStyle>(style, IID_TT_D2D1InkStyle) : nullptr;
+    if (!k || (style && !st)) return E_INVALIDARG;
+    if ((f && k->factory != f) || (st && st->factory != k->factory)) return D2DERR_WRONG_FACTORY;
+    if (!out) return S_OK;
+    FLock l(k->factory);
+    UINT32 shape = st ? st->shape : NIB_ROUND;
+    Mat nib = st ? st->xf : IDENTITY;
+    float rs = max_scale(nib) * max_scale(m), most = fabsf(k->start.radius);
+    for (const auto &s : k->segs) most = fmaxf(most, fmaxf(fabsf(s.point1.radius), fmaxf(fabsf(s.point2.radius), fabsf(s.point3.radius))));
+    std::vector<Pt> unit, pts;
+    nib_shape(shape, most * rs, tol, unit);
+    size_t total = 0;
+    Poly piece;
+    /* the nib moving from a to b */
+    auto sweep = [&](const D2D1_INK_POINT &a, const D2D1_INK_POINT &b) {
+        pts.clear();
+        for (const D2D1_INK_POINT *p : { &a, &b })
+            for (Pt u : unit) {
+                Pt q = apply(nib, u * p->radius);
+                pts.push_back(apply(m, { p->x + q.x, p->y + q.y }));
+            }
+        if (!hull(pts, piece)) return true;
+        total += piece.p.size();
+        out->push_back(piece);
+        return total <= MAX_INK_POINTS;
+    };
+    D2D1_INK_POINT from = k->start;
+    if (k->segs.empty()) sweep(from, from);   /* a dot */
+    for (const auto &s : k->segs) {
+        const D2D1_INK_POINT c[4] = { from, s.point1, s.point2, s.point3 };
+        int n = pieces(c, m, rs, tol);
+        D2D1_INK_POINT a = from;
+        for (int j = 1; j <= n; j++) {
+            D2D1_INK_POINT b = j == n ? s.point3 : bezier(c, (float)j / n);
+            if (!sweep(a, b)) { out->clear(); return E_OUTOFMEMORY; }
+            a = b;
+        }
+        from = s.point3;
+    }
+    return S_OK;
+}
+
+HRESULT ink_create(Factory *f, const D2D1_INK_POINT *start, tt::IUnknown **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    if (!readable(start, 1, 0, sizeof *start)) return E_INVALIDARG;
+    auto *k = new (std::nothrow) Ink(f, *start);
+    if (!k) return E_OUTOFMEMORY;
+    *out = static_cast<ID2D1Ink *>(k);
+    return S_OK;
+}
+
+HRESULT ink_style_create(Factory *f, const D2D1_INK_STYLE_PROPERTIES *p, tt::IUnknown **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    if (p && (!readable(p, 1, 0, sizeof *p) || p->nibShape > NIB_SQUARE)) return E_INVALIDARG;
+    auto *s = new (std::nothrow) InkStyle(f);
+    if (!s) return E_OUTOFMEMORY;
+    if (p) { s->shape = p->nibShape; s->xf = p->nibTransform; }
+    *out = static_cast<ID2D1InkStyle *>(s);
+    return S_OK;
+}
+
+/* ---- sprite batches ---- */
+namespace {
+struct SpriteBatch final : tt::Com<SpriteBatch, ID2D1SpriteBatch> {
+    Device *dev;
+    std::vector<Sprite> sprites;
+    explicit SpriteBatch(Device *d) : dev(d) { dev->AddRef(); }
+    ~SpriteBatch() { dev->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out) return E_POINTER;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_TT_D2D1SpriteBatch) { AddRef(); *out = this; return S_OK; }
+        return qi(*piid, out, { &IID_ID2D1Resource_, &IID_ID2D1SpriteBatch });
+    }
+    void WINAPI GetFactory(ID2D1Factory **f) override { *f = dev->factory; dev->factory->AddRef(); }
+    bool there(UINT32 at, UINT32 n) const { return at <= sprites.size() && n <= sprites.size() - at; }
+    /* the given arrays (NULL: not given) can be read for n > 0 sprites */
+    static bool given(UINT32 n, const D2D1_RECT_F *dst, const D2D1_RECT_U *src, const D2D1_COLOR_F *col, const D2D1_MATRIX_3X2_F *xf,
+                      UINT32 ds, UINT32 ss, UINT32 cs, UINT32 xs)
+    {
+        return (!dst || readable(dst, n, ds, sizeof *dst)) && (!src || readable(src, n, ss, sizeof *src)) &&
+               (!col || readable(col, n, cs, sizeof *col)) && (!xf || readable(xf, n, xs, sizeof *xf));
+    }
+    /* the given arrays into sprites [at, at + n) */
+    void put(size_t at, UINT32 n, const D2D1_RECT_F *dst, const D2D1_RECT_U *src, const D2D1_COLOR_F *col, const D2D1_MATRIX_3X2_F *xf,
+             UINT32 ds, UINT32 ss, UINT32 cs, UINT32 xs)
+    {
+        for (size_t i = 0; i < n; i++) {
+            Sprite &s = sprites[at + i];
+            /* memcpy: the application's strides need not keep the alignment */
+            if (dst) memcpy(&s.dst, (const BYTE *)dst + i * ds, sizeof s.dst);
+            if (src) memcpy(&s.src, (const BYTE *)src + i * ss, sizeof s.src);
+            if (col) memcpy(&s.color, (const BYTE *)col + i * cs, sizeof s.color);
+            if (xf) memcpy(&s.xf, (const BYTE *)xf + i * xs, sizeof s.xf);
+        }
+    }
+    HRESULT WINAPI AddSprites(UINT32 n, const D2D1_RECT_F *dst, const D2D1_RECT_U *src, const D2D1_COLOR_F *col, const D2D1_MATRIX_3X2_F *xf,
+                              UINT32 ds, UINT32 ss, UINT32 cs, UINT32 xs) override
+    {
+        FLock l(dev->factory);
+        if (!n || !dst) return S_OK;   /* Windows: no destination rectangles, no sprites */
+        if (!given(n, dst, src, col, xf, ds, ss, cs, xs)) return E_INVALIDARG;
+        if (n > MAX_ITEMS - sprites.size()) return E_OUTOFMEMORY;
+        size_t at = sprites.size();
+        sprites.resize(at + n, Sprite{ {}, SPRITE_WHOLE, { 1, 1, 1, 1 }, IDENTITY });
+        put(at, n, dst, src, col, xf, ds, ss, cs, xs);
+        return S_OK;
+    }
+    HRESULT WINAPI SetSprites(UINT32 at, UINT32 n, const D2D1_RECT_F *dst, const D2D1_RECT_U *src, const D2D1_COLOR_F *col,
+                              const D2D1_MATRIX_3X2_F *xf, UINT32 ds, UINT32 ss, UINT32 cs, UINT32 xs) override
+    {
+        FLock l(dev->factory);
+        if (!n) return S_OK;
+        if (!there(at, n) || !given(n, dst, src, col, xf, ds, ss, cs, xs)) return E_INVALIDARG;
+        put(at, n, dst, src, col, xf, ds, ss, cs, xs);
+        return S_OK;
+    }
+    HRESULT WINAPI GetSprites(UINT32 at, UINT32 n, D2D1_RECT_F *dst, D2D1_RECT_U *src, D2D1_COLOR_F *col, D2D1_MATRIX_3X2_F *xf) override
+    {
+        FLock l(dev->factory);
+        if (!n) return S_OK;
+        if (!there(at, n)) return E_INVALIDARG;
+        if ((dst && !writable(dst, n, sizeof *dst)) || (src && !writable(src, n, sizeof *src)) || (col && !writable(col, n, sizeof *col)) ||
+            (xf && !writable(xf, n, sizeof *xf)))
+            return E_INVALIDARG;
+        for (UINT32 i = 0; i < n; i++) {
+            const Sprite &s = sprites[at + i];
+            if (dst) dst[i] = s.dst;
+            if (src) src[i] = s.src;
+            if (col) col[i] = s.color;
+            if (xf) xf[i] = s.xf;
+        }
+        return S_OK;
+    }
+    UINT32 WINAPI GetSpriteCount() override { FLock l(dev->factory); return (UINT32)sprites.size(); }
+    void WINAPI Clear() override { FLock l(dev->factory); sprites.clear(); }
+};
+}
+
+HRESULT sprite_batch_create(Device *d, tt::IUnknown **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    auto *b = new (std::nothrow) SpriteBatch(d);
+    if (!b) return E_OUTOFMEMORY;
+    *out = static_cast<ID2D1SpriteBatch *>(b);
+    return S_OK;
+}
+
+HRESULT sprites_of(tt::IUnknown *batch, Device *d, UINT32 start, UINT32 n, const Sprite **out)
+{
+    *out = nullptr;
+    SpriteBatch *b = own<SpriteBatch>(batch, IID_TT_D2D1SpriteBatch);
+    if (!b) return E_INVALIDARG;
+    if (d && b->dev->factory != d->factory) return D2DERR_WRONG_FACTORY;   /* and its lock is not the one held */
+    if (d && b->dev->dev != d->dev) return D2DERR_WRONG_RESOURCE_DOMAIN;
+    if (!n) return S_OK;
+    if (!b->there(start, n)) return E_INVALIDARG;
+    *out = b->sprites.data() + start;
+    return S_OK;
+}
+
+/* ---- image sources ---- */
+namespace {
+struct ImageSource final : tt::Com<ImageSource, ID2D1ImageSourceFromWic> {
+    Device *dev;
+    IWICBitmapSource_ *src;   /* NULL once let go of (RELEASE_SOURCE); changes only while it is made */
+    D2D1_PIXEL_FORMAT pf;     /* of the cache: the alpha mode asked for */
+    Bitmap *cache = nullptr;  /* the decoded image; under the factory lock */
+    bool offered = false;
+    ImageSource(Device *d, IWICBitmapSource_ *s, D2D1_PIXEL_FORMAT f) : dev(d), src(s), pf(f) { dev->AddRef(); src->AddRef(); }
+    ~ImageSource()
+    {
+        if (cache) cache->Release();
+        if (src) src->Release();
+        dev->Release();
+    }
+    /* the cache, decoded now if it is not there (also while drawing, so under the factory lock) */
+    HRESULT ensure()
+    {
+        FLock l(dev->factory);
+        if (cache) return S_OK;
+        if (!src) return D2DERR_WRONG_STATE;
+        return bitmap_from_wic(dev, src, &pf, 96, 96, 0, &cache);
+    }
+    void drop()
+    {
+        Bitmap *b;
+        { FLock l(dev->factory); b = cache; cache = nullptr; }
+        if (b) b->Release();
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out) return E_POINTER;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_TT_D2D1Bitmap) {   /* what draws images (bitmap_of) gets the pixels */
+            *out = nullptr;
+            FLock l(dev->factory);
+            if (offered || FAILED(ensure())) return E_NOINTERFACE;
+            cache->AddRef();
+            *out = cache;
+            return S_OK;
+        }
+        return qi(*piid, out, { &IID_ID2D1Resource_, &IID_ID2D1Image, &IID_ID2D1ImageSource, &IID_ID2D1ImageSourceFromWic });
+    }
+    void WINAPI GetFactory(ID2D1Factory **f) override { *f = dev->factory; dev->factory->AddRef(); }
+    /* the cache goes while it can be decoded again; it is not drawn until reclaimed, which never finds it lost */
+    HRESULT WINAPI OfferResources() override
+    {
+        { FLock l(dev->factory); offered = true; }
+        if (src) drop();
+        return S_OK;
+    }
+    HRESULT WINAPI TryReclaimResources(BOOL *discarded) override
+    {
+        if (!discarded || !tt_mem_writable(discarded, sizeof *discarded)) return E_INVALIDARG;
+        FLock l(dev->factory);
+        offered = false;
+        *discarded = FALSE;
+        return S_OK;
+    }
+    HRESULT WINAPI EnsureCached(const D2D1_RECT_U *r) override
+    {
+        if (r && (r->left > r->right || r->top > r->bottom)) return E_INVALIDARG;
+        return ensure();
+    }
+    /* the cache is the whole image: it stays while any of it is to be kept, or when it could not be decoded again */
+    HRESULT WINAPI TrimCache(const D2D1_RECT_U *keep) override
+    {
+        if (keep && (keep->left > keep->right || keep->top > keep->bottom)) return E_INVALIDARG;
+        if (src && !(keep && keep->left < keep->right && keep->top < keep->bottom)) drop();
+        return S_OK;
+    }
+    void WINAPI GetSource(IWICBitmapSource_ **s) override
+    {
+        if (!s) return;
+        *s = src;
+        if (src) src->AddRef();
+    }
+};
+}
+
+HRESULT image_source_create(Device *d, IWICBitmapSource_ *src, UINT32 options, UINT32 alpha, tt::IUnknown **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    /* decoding on demand needs the source kept */
+    if (!safe_com_vtable(src) || options > (RELEASE_SOURCE | CACHE_ON_DEMAND) || options == (RELEASE_SOURCE | CACHE_ON_DEMAND) ||
+        alpha > D2D1_ALPHA_MODE_IGNORE)
+        return E_INVALIDARG;
+    /* straight pixels become premultiplied while they are read */
+    D2D1_PIXEL_FORMAT pf = { DXGI_FORMAT_UNKNOWN_, alpha == D2D1_ALPHA_MODE_STRAIGHT ? (UINT32)D2D1_ALPHA_MODE_PREMULTIPLIED : alpha };
+    auto *s = new (std::nothrow) ImageSource(d, src, pf);
+    if (!s) return E_OUTOFMEMORY;
+    if (!(options & CACHE_ON_DEMAND)) {
+        HRESULT hr = s->ensure();
+        if (FAILED(hr)) { s->Release(); return hr; }
+        if (options & RELEASE_SOURCE) { s->src->Release(); s->src = nullptr; }
+    }
+    *out = static_cast<ID2D1ImageSourceFromWic *>(s);
+    return S_OK;
+}
+
+} // namespace d2d

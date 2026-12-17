@@ -288,20 +288,17 @@ static void test_color_contexts(void)
 /* objects Titania does not make yet fail cleanly (out pointer cleared) */
 static void test_not_made(void)
 {
-    static const int slots[] = { DC3_CREATE_SPRITE_BATCH, DC4_CREATE_SVG_GLYPH_STYLE };
+    static const int slots[] = { DC4_CREATE_SVG_GLYPH_STYLE };
     for (int i = 0; i < COUNT(slots); i++) {
         void *o = GARBAGE;
         HRESULT hr = ((out_t)SLOT(dc, DC6_BASE + slots[i]))(dc, &o);
         ok(FAILED(hr) && !o, "slot %d: %#lx %p", DC6_BASE + slots[i], hr, o);
         if (SUCCEEDED(hr) && o) REL(o);
     }
-    D2D1_POINT_2F start = { 0, 0 };
-    void *o = GARBAGE;
-    HRESULT hr = ((create_t)SLOT(dc, DC6_BASE + DC2_CREATE_INK))(dc, &start, &o);
-    ok(FAILED(hr) && !o, "CreateInk: %#lx %p", hr, o);
+    D2D1_POINT_2F start = { 0, 0 };   /* ink, sprite batches and WIC image sources: tests/d2d1_ink.c */
     D2D1_SIZE_F vp = { 10, 10 };
-    o = GARBAGE;
-    hr = ((svg_doc_t)SLOT(dc, DC6_BASE + DC5_CREATE_SVG_DOCUMENT))(dc, NULL, vp, &o);
+    void *o = GARBAGE;
+    HRESULT hr = ((svg_doc_t)SLOT(dc, DC6_BASE + DC5_CREATE_SVG_DOCUMENT))(dc, NULL, vp, &o);
     ok(FAILED(hr) && !o, "CreateSvgDocument: %#lx %p", hr, o);
     ID2D1Image *img = GARBAGE;
     D2D1_MATRIX_3X2_F m = { { { 1, 0, 0, 1, 0, 0 } } };

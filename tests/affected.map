@@ -2539,3 +2539,6 @@ tests/wave_1021_audit25_loader.c ^wave_1021_audit25_loader\b
 src/actctx.cpp            ^(sxs|fiber|wave_1021_audit25_loader)\b
 src/loader_api.cpp        ^(kernelbase_w1_542|wave_905|wave_1021_audit25_loader)\b
 src/loader_builtin.cpp    ^(kernelbase_w1_542|wave_905|wave_1021_audit25_loader)\b
+src/d2d1_ink.cpp          ^(d2d1|d2d1_ink|d2d1_factory7)\b
+src/d2d1_list.cpp         ^(d2d1|d2d1_ink)\b
+src/d2d1_shaders.hlsl     ^(d2d1|d2d1_ink|d2d1_effect|d2d1_factory7)\b

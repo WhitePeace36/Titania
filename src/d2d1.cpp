@@ -3,6 +3,7 @@
  * Files: d2d1_internal.h (GUIDs, D3D11/DXGI and D2D interfaces, the factory, device and resource classes),
  * d2d1.cpp (their code, exports), d2d1_target.cpp (render targets and their interfaces), d2d1_list.cpp (command lists),
  * d2d1_geom.cpp (geometries, strokes, masks), d2d1_clip.cpp (boolean operations), d2d1_mesh.cpp,
+ * d2d1_ink.cpp (ink, sprite batches, WIC image sources),
  * d2d1_effect.h, d2d1_effect.cpp (effects and their properties), d2d1_effect_render.cpp (drawing them).
  *
  * Every drawing call becomes one quad on the target's D3D11 device: geometry (shapes, paths,
@@ -20,7 +21,7 @@
  * DrawText/DrawTextLayout go through IDWriteTextLayout::Draw with Titania's text renderer. DirectWrite
  * is used through its COM interfaces only.
  *
- * Not yet: custom effects (ID2D1EffectImpl), printing, SVG, ink, gradient meshes, sprite batches, image sources, colour glyphs
+ * Not yet: custom effects (ID2D1EffectImpl), printing, SVG, gradient meshes, DXGI and transformed image sources, colour glyphs
  * (their ID2D1DeviceContext2..6 methods say E_NOTIMPL).
  */
 #include "d2d1_effect.h"

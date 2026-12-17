@@ -768,8 +768,9 @@ static void emit_path(const Path &path, const Mat *xf, bool lines_only, float to
         sink->EndFigure(f.closed ? D2D1_FIGURE_END_CLOSED : D2D1_FIGURE_END_OPEN);
     }
 }
+}
 /* the result of combine(); the caller closes the sink */
-static void emit_loops(const std::vector<Poly> &loops, ID2D1SimplifiedGeometrySink *sink)
+void emit_loops(const std::vector<Poly> &loops, ID2D1SimplifiedGeometrySink *sink)
 {
     sink->SetFillMode(D2D1_FILL_MODE_ALTERNATE);
     for (const Poly &p : loops) {
@@ -778,6 +779,7 @@ static void emit_loops(const std::vector<Poly> &loops, ID2D1SimplifiedGeometrySi
         sink->EndFigure(D2D1_FIGURE_END_CLOSED);
     }
 }
+namespace {
 
 /* the ID2D1Geometry methods, shared by every geometry class */
 template <class D, class I> struct Geom : tt::Com<D, I> {

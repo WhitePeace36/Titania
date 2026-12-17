@@ -41,6 +41,8 @@ TT_GUID(IID_ID2D1Device, 0x47dd575d, 0xac05, 0x4cdd, 0x80, 0x49, 0x9b, 0x02, 0xc
 TT_GUID(IID_ID2D1DeviceContext, 0xe8f7fe7a, 0x191c, 0x466d, 0xad, 0x95, 0x97, 0x56, 0x78, 0xbd, 0xa9, 0x98);
 TT_GUID(IID_ID2D1CommandSink, 0x54d7898a, 0xa061, 0x40a7, 0xbe, 0xc7, 0xe4, 0x65, 0xbc, 0xba, 0x2c, 0x4f);
 TT_GUID(IID_ID2D1CommandSink1, 0x9eb767fd, 0x4269, 0x4467, 0xb8, 0xc2, 0xeb, 0x30, 0xcb, 0x30, 0x57, 0x43);
+TT_GUID(IID_ID2D1CommandSink2, 0x3bab440e, 0x417e, 0x47df, 0xa2, 0xe2, 0xbc, 0x0b, 0xe6, 0xa0, 0x09, 0x16);
+TT_GUID(IID_ID2D1CommandSink3, 0x18079135, 0x4cf3, 0x4868, 0xbc, 0x8e, 0x06, 0x06, 0x7e, 0x6d, 0x24, 0x2d);
 TT_GUID(IID_ID2D1CommandSink4, 0xc78a6519, 0x40d6, 0x4218, 0xb2, 0xde, 0xbe, 0xee, 0xb7, 0x44, 0xbb, 0x3e);
 TT_GUID(IID_ID2D1CommandList, 0xb4f34a19, 0x2383, 0x4d76, 0x94, 0xf6, 0xec, 0x34, 0x36, 0x57, 0xc3, 0xdc);
 TT_GUID(IID_ID2D1ImageBrush, 0xfe9e984d, 0x3f95, 0x407c, 0xb5, 0xdb, 0xcb, 0x94, 0xd4, 0xe8, 0xf8, 0x7c);
@@ -434,8 +436,49 @@ struct ID2D1DeviceContext1 : ID2D1DeviceContext {
     virtual HRESULT WINAPI CreateStrokedGeometryRealization(ID2D1Geometry *g, FLOAT tolerance, FLOAT w, ID2D1StrokeStyle *s, ID2D1GeometryRealization **out) = 0;
     virtual void WINAPI DrawGeometryRealization(ID2D1GeometryRealization *gr, ID2D1Brush *b) = 0;
 };
-/* d2d1_3.h (SDK slot order). Interfaces of objects Titania does not make yet (ink, gradient meshes, image sources,
- * lookup tables, sprite batches, SVG) are tt::IUnknown here. */
+/* ink, sprite batches and WIC image sources (d2d1_3.h, SDK slot order; src/d2d1_ink.cpp) */
+struct D2D1_INK_POINT { FLOAT x, y, radius; };
+struct D2D1_INK_BEZIER_SEGMENT { D2D1_INK_POINT point1, point2, point3; };
+struct D2D1_INK_STYLE_PROPERTIES { UINT32 nibShape; D2D1_MATRIX_3X2_F nibTransform; };
+static_assert(sizeof(D2D1_INK_BEZIER_SEGMENT) == 36 && sizeof(D2D1_INK_STYLE_PROPERTIES) == 28);
+struct ID2D1InkStyle : ID2D1Resource {
+    virtual void WINAPI SetNibTransform(const D2D1_MATRIX_3X2_F *m) = 0;
+    virtual void WINAPI GetNibTransform(D2D1_MATRIX_3X2_F *m) = 0;
+    virtual void WINAPI SetNibShape(UINT32 shape) = 0;
+    virtual UINT32 WINAPI GetNibShape() = 0;
+};
+struct ID2D1Ink : ID2D1Resource {
+    virtual void WINAPI SetStartPoint(const D2D1_INK_POINT *p) = 0;
+    virtual D2D1_INK_POINT *WINAPI GetStartPoint(D2D1_INK_POINT *ret) = 0;
+    virtual HRESULT WINAPI AddSegments(const D2D1_INK_BEZIER_SEGMENT *s, UINT32 n) = 0;
+    virtual HRESULT WINAPI RemoveSegmentsAtEnd(UINT32 n) = 0;
+    virtual HRESULT WINAPI SetSegments(UINT32 start, const D2D1_INK_BEZIER_SEGMENT *s, UINT32 n) = 0;
+    virtual HRESULT WINAPI SetSegmentAtEnd(const D2D1_INK_BEZIER_SEGMENT *s) = 0;
+    virtual UINT32 WINAPI GetSegmentCount() = 0;
+    virtual HRESULT WINAPI GetSegments(UINT32 start, D2D1_INK_BEZIER_SEGMENT *s, UINT32 n) = 0;
+    virtual HRESULT WINAPI StreamAsGeometry(ID2D1InkStyle *style, const D2D1_MATRIX_3X2_F *xf, FLOAT tol, ID2D1SimplifiedGeometrySink *sink) = 0;
+    virtual HRESULT WINAPI GetBounds(ID2D1InkStyle *style, const D2D1_MATRIX_3X2_F *xf, D2D1_RECT_F *r) = 0;
+};
+struct ID2D1ImageSource : ID2D1Image {
+    virtual HRESULT WINAPI OfferResources() = 0;
+    virtual HRESULT WINAPI TryReclaimResources(BOOL *discarded) = 0;
+};
+struct ID2D1ImageSourceFromWic : ID2D1ImageSource {
+    virtual HRESULT WINAPI EnsureCached(const D2D1_RECT_U *r) = 0;
+    virtual HRESULT WINAPI TrimCache(const D2D1_RECT_U *keep) = 0;
+    virtual void WINAPI GetSource(IWICBitmapSource_ **src) = 0;
+};
+struct ID2D1SpriteBatch : ID2D1Resource {
+    virtual HRESULT WINAPI AddSprites(UINT32 n, const D2D1_RECT_F *dst, const D2D1_RECT_U *src, const D2D1_COLOR_F *colors, const D2D1_MATRIX_3X2_F *xfs,
+                                      UINT32 dst_stride, UINT32 src_stride, UINT32 color_stride, UINT32 xf_stride) = 0;
+    virtual HRESULT WINAPI SetSprites(UINT32 start, UINT32 n, const D2D1_RECT_F *dst, const D2D1_RECT_U *src, const D2D1_COLOR_F *colors,
+                                      const D2D1_MATRIX_3X2_F *xfs, UINT32 dst_stride, UINT32 src_stride, UINT32 color_stride, UINT32 xf_stride) = 0;
+    virtual HRESULT WINAPI GetSprites(UINT32 start, UINT32 n, D2D1_RECT_F *dst, D2D1_RECT_U *src, D2D1_COLOR_F *colors, D2D1_MATRIX_3X2_F *xfs) = 0;
+    virtual UINT32 WINAPI GetSpriteCount() = 0;
+    virtual void WINAPI Clear() = 0;
+};
+/* d2d1_3.h (SDK slot order). Interfaces of objects Titania does not make yet (gradient meshes, lookup tables, SVG) and
+ * of those it does but only passes on (ink, image sources, sprite batches) are tt::IUnknown here. */
 struct ID2D1DeviceContext2 : ID2D1DeviceContext1 {
     virtual HRESULT WINAPI CreateInk(const void *start, tt::IUnknown **out) = 0;
     virtual HRESULT WINAPI CreateInkStyle(const void *props, tt::IUnknown **out) = 0;
@@ -1190,11 +1233,11 @@ struct ListState {
 };
 struct ListOp {
     enum : UINT32 { AA, TEXT_AA, TAGS, PARAMS, TRANSFORM, BLEND, UNIT, CLEAR, GLYPHS, LINE, GEOMETRY, RECTANGLE, BITMAP, IMAGE,
-                    OPACITY_MASK, MESH, FILL_GEOMETRY, FILL_RECTANGLE, PUSH_CLIP, PUSH_LAYER, POP_CLIP, POP_LAYER };
+                    OPACITY_MASK, MESH, FILL_GEOMETRY, FILL_RECTANGLE, PUSH_CLIP, PUSH_LAYER, POP_CLIP, POP_LAYER, INK, SPRITES };
     UINT32 op = 0, u = 0, u2 = 0;
     bool has0 = false, has1 = false;   /* r[0], r[1] (p[0]) were given */
     float f = 0;
-    union { D2D1_RECT_F r[2]; Mat m; D2D1_COLOR_F c; D2D1_POINT_2F p[2]; D2D1_TAG t[2]; };
+    union { D2D1_RECT_F r[2]; Mat m; D2D1_COLOR_F c; D2D1_POINT_2F p[2]; D2D1_TAG t[2]; UINT32 n[2]; /* sprites: first, count */ };
     void *o[3] = {};                   /* the objects (kept alive by refs) or a block of the list's data */
     ListOp() : r() {}
 };
@@ -1237,6 +1280,8 @@ struct CommandList final : tt::Com<CommandList, ID2D1CommandList> {
     HRESULT image(ID2D1Image *img, const D2D1_POINT_2F *offset, const D2D1_RECT_F *rect, UINT32 interp, UINT32 composite);
     HRESULT opacity_mask(ID2D1Bitmap *mask, ID2D1Brush *b, const D2D1_RECT_F *dst, const D2D1_RECT_F *src);
     HRESULT mesh(tt::IUnknown *m, ID2D1Brush *b);
+    HRESULT ink(tt::IUnknown *i, ID2D1Brush *b, tt::IUnknown *style);
+    HRESULT sprites(tt::IUnknown *batch, UINT32 start, UINT32 n, ID2D1Bitmap *bmp, UINT32 interp, UINT32 options);
     HRESULT fill_geometry(ID2D1Geometry *g, ID2D1Brush *b, ID2D1Brush *opacity);
     HRESULT fill_rectangle(const D2D1_RECT_F &r, ID2D1Brush *b);
     HRESULT push_clip(const D2D1_RECT_F &r, UINT32 aa);
@@ -1255,7 +1300,7 @@ private:
 CommandList *list_of(ID2D1Image *img);
 void rt_detach_list(struct RT *rt);   /* the list was closed while it was rt's target */
 /* the list onto dc; base[unit]: the transform its coordinates in that unit mode (D2D1_UNIT_MODE) get */
-HRESULT list_play(CommandList *l, ID2D1DeviceContext *dc, const Mat base[2]);
+HRESULT list_play(CommandList *l, ID2D1DeviceContext3 *dc, const Mat base[2]);
 /* in device pixels, where pens the transforms do not scale have their width; world: the list's DIPs to them;
  * an empty list: all 0; everything: +-FLT_MAX */
 HRESULT list_bounds(CommandList *l, const Mat &world, float dpix, float dpiy, D2D1_RECT_F *out);
@@ -1264,6 +1309,22 @@ D2D1_RECT_F bounds_of(const Mat &m, const D2D1_RECT_F &r);   /* the box of the t
 HRESULT bitmap_create(Device *d, D2D1_SIZE_U size, const void *data, UINT32 pitch, D2D1_PIXEL_FORMAT pf, float dx, float dy,
                              UINT32 options, Bitmap **out);
 HRESULT bitmap_wrap(Device *d, void *tex, D2D1_PIXEL_FORMAT pf, float dx, float dy, Bitmap **out);
+/* the pixels of a WIC source (read without the factory lock; want NULL: the source's own format) */
+HRESULT bitmap_from_wic(Device *d, IWICBitmapSource_ *src, const D2D1_PIXEL_FORMAT *want, float dx, float dy, UINT32 options, Bitmap **out);
+/* ---- ink, sprite batches, image sources (src/d2d1_ink.cpp) ---- */
+HRESULT ink_create(Factory *f, const D2D1_INK_POINT *start, tt::IUnknown **out);
+HRESULT ink_style_create(Factory *f, const D2D1_INK_STYLE_PROPERTIES *p, tt::IUnknown **out);
+/* the ink of f under m, flattened to tol: convex pieces that all turn the same way, to be filled with the nonzero
+ * rule (out NULL: only the checks). E_INVALIDARG: not Titania's ink or ink style; D2DERR_WRONG_FACTORY: of another
+ * factory (f NULL: any) */
+HRESULT ink_polys(tt::IUnknown *ink, tt::IUnknown *style, Factory *f, const Mat &m, float tol, std::vector<Poly> *out);
+struct Sprite { D2D1_RECT_F dst; D2D1_RECT_U src; D2D1_COLOR_F color; Mat xf; };
+constexpr D2D1_RECT_U SPRITE_WHOLE = { 0, 0, 0xffffffff, 0xffffffff };   /* the source rectangle of a sprite without one */
+HRESULT sprite_batch_create(Device *d, tt::IUnknown **out);
+/* sprites [start, start + n) of the batch; E_INVALIDARG: not a batch or not that many sprites;
+ * D2DERR_WRONG_FACTORY, D2DERR_WRONG_RESOURCE_DOMAIN: not of d's factory or device (d NULL: any) */
+HRESULT sprites_of(tt::IUnknown *batch, Device *d, UINT32 start, UINT32 n, const Sprite **out);
+HRESULT image_source_create(Device *d, IWICBitmapSource_ *src, UINT32 options, UINT32 alpha, tt::IUnknown **out);
 HRESULT color_context_create(Factory *f, UINT32 space, const BYTE *profile, UINT32 n, ID2D1ColorContext **out);
 HRESULT color_context_from_dxgi(Factory *f, UINT32 space, ID2D1ColorContext1 **out);
 HRESULT color_context_simple(Factory *f, const D2D1_SIMPLE_COLOR_PROFILE *p, ID2D1ColorContext1 **out);

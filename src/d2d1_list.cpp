@@ -253,6 +253,26 @@ HRESULT CommandList::mesh(tt::IUnknown *m, ID2D1Brush *b)
     o.o[0] = keep(t.keep.get()); o.o[1] = br;
     return S_OK;
 }
+HRESULT CommandList::ink(tt::IUnknown *i, ID2D1Brush *b, tt::IUnknown *style)
+{
+    void *br;
+    TRY(ink_polys(i, style, dev->factory, IDENTITY, 1, nullptr));
+    TRY(brush(b, &br));
+    ListOp &o = add_draw(ListOp::INK);
+    o.o[0] = keep(i); o.o[1] = br; o.o[2] = keep(style);
+    return S_OK;
+}
+HRESULT CommandList::sprites(tt::IUnknown *batch, UINT32 start, UINT32 n, ID2D1Bitmap *bmp, UINT32 interp, UINT32 options)
+{
+    const Sprite *s;
+    if (st.aa != D2D1_ANTIALIAS_MODE_ALIASED) return D2DERR_WRONG_STATE;
+    TRY(sprites_of(batch, dev, start, n, &s));
+    TRY(check_bitmap(dev, bmp));
+    ListOp &o = add_draw(ListOp::SPRITES);
+    o.n[0] = start; o.n[1] = n; o.u = interp; o.u2 = options;
+    o.o[0] = keep(batch); o.o[1] = keep(bmp);
+    return S_OK;
+}
 HRESULT CommandList::fill_geometry(ID2D1Geometry *g, ID2D1Brush *b, ID2D1Brush *opacity)
 {
     void *br, *ob = nullptr;
@@ -330,6 +350,15 @@ static HRESULT sink_blend(ID2D1CommandSink *sink, UINT32 b)
     }
     return sink->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
 }
+/* a drawing call of a later sink version; shortcut: a sink without that version is not given it */
+template <class S, class F> static HRESULT sink_later(ID2D1CommandSink *k, const GUID &iid, F call)
+{
+    void *s = nullptr;
+    if (FAILED(k->QueryInterface(iid, &s)) || !s) return S_OK;
+    HRESULT hr = call((S *)s);
+    ((S *)s)->Release();
+    return hr;
+}
 static HRESULT sink_op(ID2D1CommandSink *k, const ListOp &o)
 {
     const D2D1_RECT_F *r0 = o.has0 ? &o.r[0] : nullptr, *r1 = o.has1 ? &o.r[1] : nullptr;
@@ -358,6 +387,12 @@ static HRESULT sink_op(ID2D1CommandSink *k, const ListOp &o)
     case ListOp::PUSH_LAYER: return k->PushLayer((D2D1_LAYER_PARAMETERS *)o.o[0], (ID2D1Layer *)o.o[1]);
     case ListOp::POP_CLIP: return k->PopAxisAlignedClip();
     case ListOp::POP_LAYER: return k->PopLayer();
+    case ListOp::INK:
+        return sink_later<ID2D1CommandSink2>(k, IID_ID2D1CommandSink2, [&](ID2D1CommandSink2 *s) { return s->DrawInk((tt::IUnknown *)o.o[0], b1, (tt::IUnknown *)o.o[2]); });
+    case ListOp::SPRITES:
+        return sink_later<ID2D1CommandSink3>(k, IID_ID2D1CommandSink3, [&](ID2D1CommandSink3 *s) {
+            return s->DrawSpriteBatch((tt::IUnknown *)o.o[0], o.n[0], o.n[1], (ID2D1Bitmap *)o.o[1], o.u, o.u2);
+        });
     }
     return D2DERR_INTERNAL_ERROR;
 }
@@ -384,7 +419,8 @@ template <class D> struct SinkT : tt::Com<D, ID2D1CommandSink4> {
     UINT32 unit = 0;
     explicit SinkT(const Mat *b) : base(b) {}
     Mat xf() const { return mul(m, base[unit]); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return this->qi(iid, out, { &IID_ID2D1CommandSink, &IID_ID2D1CommandSink1, &IID_ID2D1CommandSink4 }); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    { return this->qi(iid, out, { &IID_ID2D1CommandSink, &IID_ID2D1CommandSink1, &IID_ID2D1CommandSink2, &IID_ID2D1CommandSink3, &IID_ID2D1CommandSink4 }); }
     HRESULT WINAPI BeginDraw() override { return S_OK; }
     HRESULT WINAPI EndDraw() override { return S_OK; }
     HRESULT WINAPI SetAntialiasMode(UINT32) override { return S_OK; }
@@ -398,15 +434,13 @@ template <class D> struct SinkT : tt::Com<D, ID2D1CommandSink4> {
     HRESULT WINAPI SetPrimitiveBlend2(UINT32 b) override { return this->SetPrimitiveBlend(b); }
     /* never recorded */
     HRESULT WINAPI DrawGdiMetafile(tt::IUnknown *, const D2D1_POINT_2F *) override { return E_NOTIMPL; }
-    HRESULT WINAPI DrawInk(tt::IUnknown *, ID2D1Brush *, tt::IUnknown *) override { return E_NOTIMPL; }
     HRESULT WINAPI DrawGradientMesh(tt::IUnknown *) override { return E_NOTIMPL; }
     HRESULT WINAPI DrawGdiMetafile1(tt::IUnknown *, const D2D1_RECT_F *, const D2D1_RECT_F *) override { return E_NOTIMPL; }
-    HRESULT WINAPI DrawSpriteBatch(tt::IUnknown *, UINT32, UINT32, ID2D1Bitmap *, UINT32, UINT32) override { return E_NOTIMPL; }
 };
 struct Player final : SinkT<Player> {
-    ID2D1DeviceContext *dc;
+    ID2D1DeviceContext3 *dc;
     bool drawn = false;
-    Player(ID2D1DeviceContext *c, const Mat *b) : SinkT(b), dc(c) {}
+    Player(ID2D1DeviceContext3 *c, const Mat *b) : SinkT(b), dc(c) {}
     HRESULT done() { drawn = true; return S_OK; }   /* drawing errors are the context's */
     HRESULT apply() { Mat x = xf(); dc->SetTransform(&x); return S_OK; }
     HRESULT WINAPI BeginDraw() override { dc->SetTextRenderingParams(nullptr); return apply(); }
@@ -434,6 +468,9 @@ struct Player final : SinkT<Player> {
     { dc->DrawImage(img, o, r, interp, comp); return done(); }
     HRESULT WINAPI FillOpacityMask(ID2D1Bitmap *mk, ID2D1Brush *b, const D2D1_RECT_F *dst, const D2D1_RECT_F *src) override { dc->FillOpacityMask1(mk, b, dst, src); return done(); }
     HRESULT WINAPI FillMesh(tt::IUnknown *m, ID2D1Brush *b) override { dc->FillMesh(m, b); return done(); }
+    HRESULT WINAPI DrawInk(tt::IUnknown *i, ID2D1Brush *b, tt::IUnknown *st) override { dc->DrawInk(i, b, st); return done(); }
+    HRESULT WINAPI DrawSpriteBatch(tt::IUnknown *sb, UINT32 a, UINT32 n, ID2D1Bitmap *bm, UINT32 interp, UINT32 opt) override
+    { dc->DrawSpriteBatch(sb, a, n, bm, interp, opt); return done(); }
     HRESULT WINAPI FillGeometry(ID2D1Geometry *g, ID2D1Brush *b, ID2D1Brush *ob) override { dc->FillGeometry(g, b, ob); return done(); }
     HRESULT WINAPI FillRectangle(const D2D1_RECT_F *r, ID2D1Brush *b) override { dc->FillRectangle(r, b); return done(); }
     HRESULT WINAPI PushAxisAlignedClip(const D2D1_RECT_F *r, UINT32 a) override { dc->PushAxisAlignedClip(r, a); return S_OK; }
@@ -442,7 +479,7 @@ struct Player final : SinkT<Player> {
     HRESULT WINAPI PopAxisAlignedClip() override { dc->PopAxisAlignedClip(); return S_OK; }
     HRESULT WINAPI PopLayer() override { dc->PopLayer(); return S_OK; }
 };
-HRESULT list_play(CommandList *l, ID2D1DeviceContext *dc, const Mat base[2])
+HRESULT list_play(CommandList *l, ID2D1DeviceContext3 *dc, const Mat base[2])
 {
     auto *p = new Player(dc, base);
     HRESULT hr = l->Stream(p);
@@ -576,6 +613,22 @@ struct Measure final : SinkT<Measure> {
         D2D1_RECT_F r;
         HRESULT hr = mesh_triangles(m, nullptr, t);
         return FAILED(hr) ? hr : mesh_bounds(t, xf(), r) ? put(r) : S_OK;
+    }
+    HRESULT WINAPI DrawInk(tt::IUnknown *i, ID2D1Brush *, tt::IUnknown *st) override
+    {
+        std::vector<Poly> polys;
+        D2D1_RECT_F r;
+        HRESULT hr = ink_polys(i, st, nullptr, xf(), 0.25f, &polys);
+        if (FAILED(hr) || polys.empty()) return hr;
+        poly_bounds(polys, &r);
+        return put(r);
+    }
+    HRESULT WINAPI DrawSpriteBatch(tt::IUnknown *sb, UINT32 a, UINT32 n, ID2D1Bitmap *, UINT32, UINT32) override
+    {
+        const Sprite *s;
+        HRESULT hr = sprites_of(sb, nullptr, a, n, &s);
+        for (UINT32 i = 0; SUCCEEDED(hr) && i < n; i++) put(bounds_of(mul(s[i].xf, xf()), s[i].dst));
+        return hr;
     }
     HRESULT WINAPI FillGeometry(ID2D1Geometry *g, ID2D1Brush *, ID2D1Brush *) override
     {

@@ -520,11 +520,13 @@ struct RT {
         opacity = false;
         return true;
     }
-    void draw_bitmap(ID2D1Bitmap *bmp, const D2D1_RECT_F *dst, float alpha, bool linear, const D2D1_RECT_F *src)
+    /* tint: a colour the pixels are multiplied with (sprites) */
+    void draw_bitmap(ID2D1Bitmap *bmp, const D2D1_RECT_F *dst, float alpha, bool linear, const D2D1_RECT_F *src, const D2D1_COLOR_F *tint = nullptr)
     {
         Params p; D2D1_RECT_F d; Bitmap *bm;
         if (!can_draw() || !setup_bitmap(bmp, dst, src, p, &d, &bm)) return;
         p.misc[0] = alpha;
+        if (tint) { p.grad[0] = 1 - tint->r * tint->a; p.grad[1] = 1 - tint->g * tint->a; p.grad[2] = 1 - tint->b * tint->a; p.grad[3] = 1 - tint->a; }
         fill_rect_params(d, p, bm->srv, dev->sampler(linear, 0, 0));
     }
     /* the bitmap's src rectangle stretched to dst (NULL: all of it, at its size) as a brush; false: nothing to draw */
@@ -1186,6 +1188,11 @@ static HRESULT rt_bitmap_from_wic(RT *r, IWICBitmapSource_ *src, const D2D1_PIXE
     *out = nullptr;
     if (!src) return E_INVALIDARG;
     ComPin pin(r->self);
+    return bitmap_from_wic(r->dev, src, want, dx, dy, options, out);
+}
+HRESULT bitmap_from_wic(Device *d, IWICBitmapSource_ *src, const D2D1_PIXEL_FORMAT *want, float dx, float dy, UINT32 options, Bitmap **out)
+{
+    *out = nullptr;
     GUID sfmt = {};
     D2D1_PIXEL_FORMAT def_pf = { DXGI_FORMAT_B8G8R8A8_UNORM_, D2D1_ALPHA_MODE_PREMULTIPLIED };
     if (SUCCEEDED(src->GetPixelFormat(&sfmt))) {
@@ -1204,7 +1211,7 @@ static HRESULT rt_bitmap_from_wic(RT *r, IWICBitmapSource_ *src, const D2D1_PIXE
     HRESULT hr = wic_read_source(src, wic_pf_find(read_fmt), buf, w, h, stride);
     if (FAILED(hr)) return hr;
     Bitmap *bm = nullptr;
-    { FLock l(r->factory); hr = bitmap_create(r->dev, { w, h }, buf.p, stride, pf, dx, dy, options, &bm); }
+    { FLock l(d->factory); hr = bitmap_create(d, { w, h }, buf.p, stride, pf, dx, dy, options, &bm); }
     *out = bm;
     return hr;
 }
@@ -2075,7 +2082,7 @@ template <class I> struct DCFront : RTFront<I> {
     { RTL; RECORD(opacity_mask(mask, b, dst, src)); r->fill_opacity_mask(mask, b, dst, src); }
 
     /* ---- ID2D1DeviceContext2..6 ---- */
-    /* objects Titania does not make yet: ink, gradient meshes, image sources, 3D lookup tables, sprite batches, SVG */
+    /* objects Titania does not make yet: gradient meshes, DXGI and transformed image sources, 3D lookup tables, SVG */
     static HRESULT not_made(tt::IUnknown **out, const char *what)
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
@@ -2085,20 +2092,61 @@ template <class I> struct DCFront : RTFront<I> {
     }
     /* so whatever is drawn of them is not one of ours */
     void not_ours() { RTL; r->set_error(E_INVALIDARG); }
-    HRESULT WINAPI CreateInk(const void *, tt::IUnknown **out) override { return not_made(out, "ink objects"); }
-    HRESULT WINAPI CreateInkStyle(const void *, tt::IUnknown **out) override { return not_made(out, "ink styles"); }
+    HRESULT WINAPI CreateInk(const void *start, tt::IUnknown **out) override { return ink_create(r->factory, (const D2D1_INK_POINT *)start, out); }
+    HRESULT WINAPI CreateInkStyle(const void *props, tt::IUnknown **out) override
+    { return ink_style_create(r->factory, (const D2D1_INK_STYLE_PROPERTIES *)props, out); }
     HRESULT WINAPI CreateGradientMesh(const void *, UINT32, tt::IUnknown **out) override { return not_made(out, "gradient meshes"); }
-    HRESULT WINAPI CreateImageSourceFromWic(IWICBitmapSource_ *, UINT32, UINT32, tt::IUnknown **out) override { return not_made(out, "image sources"); }
+    HRESULT WINAPI CreateImageSourceFromWic(IWICBitmapSource_ *src, UINT32 options, UINT32 alpha, tt::IUnknown **out) override
+    { return image_source_create(r->dev, src, options, alpha, out); }
     HRESULT WINAPI CreateLookupTable3D(UINT32, const UINT32 *, const BYTE *, UINT32, const UINT32 *, tt::IUnknown **out) override
     { return not_made(out, "3D lookup tables"); }
     HRESULT WINAPI CreateImageSourceFromDxgi(tt::IUnknown **, UINT32, UINT32, UINT32, tt::IUnknown **out) override { return not_made(out, "image sources"); }
     HRESULT WINAPI GetGradientMeshWorldBounds(tt::IUnknown *, D2D1_RECT_F *) override { return E_INVALIDARG; }
-    void WINAPI DrawInk(tt::IUnknown *, ID2D1Brush *, tt::IUnknown *) override { not_ours(); }
+    /* the nib swept along the Beziers, filled like a geometry */
+    void WINAPI DrawInk(tt::IUnknown *ink, ID2D1Brush *b, tt::IUnknown *style) override
+    {
+        RTL;
+        RECORD(ink(ink, b, style));
+        if (!r->can_draw()) return;
+        std::vector<Poly> polys;
+        HRESULT hr = ink_polys(ink, style, r->factory, r->dev_xf(), 0.2f, &polys);
+        if (FAILED(hr)) { r->set_error(hr); return; }
+        Params p; void *srv, *samp;
+        if (r->setup_brush(b, p, &srv, &samp)) r->fill_polys(polys, true, r->aa == D2D1_ANTIALIAS_MODE_ALIASED, p, srv, samp);
+    }
     void WINAPI DrawGradientMesh(tt::IUnknown *) override { not_ours(); }
     void WINAPI DrawGdiMetafile1(tt::IUnknown *, const D2D1_RECT_F *, const D2D1_RECT_F *) override { TT_FIXME("d2d1: DrawGdiMetafile is not implemented\n"); }
     HRESULT WINAPI CreateTransformedImageSource(tt::IUnknown *, const void *, tt::IUnknown **out) override { return not_made(out, "image sources"); }
-    HRESULT WINAPI CreateSpriteBatch(tt::IUnknown **out) override { return not_made(out, "sprite batches"); }
-    void WINAPI DrawSpriteBatch(tt::IUnknown *, UINT32, UINT32, ID2D1Bitmap *, UINT32, UINT32) override { not_ours(); }
+    HRESULT WINAPI CreateSpriteBatch(tt::IUnknown **out) override { return sprite_batch_create(r->dev, out); }
+    /* each sprite: its part of the bitmap into its rectangle, under its transform, times its colour.
+     * shortcut: CLAMP_TO_SOURCE_RECTANGLE is not applied (linear filtering at a sprite's edge reads the texels around
+     * its source rectangle); a clamp in the bitmap shader would do it */
+    void WINAPI DrawSpriteBatch(tt::IUnknown *batch, UINT32 start, UINT32 n, ID2D1Bitmap *bmp, UINT32 interp, UINT32 options) override
+    {
+        RTL;
+        if (interp > 1 /* D2D1_BITMAP_INTERPOLATION_MODE_LINEAR */ || options > 1 /* D2D1_SPRITE_OPTIONS_CLAMP_TO_SOURCE_RECTANGLE */) {
+            r->set_error(E_INVALIDARG);
+            return;
+        }
+        RECORD(sprites(batch, start, n, bmp, interp, options));
+        if (!r->can_draw()) return;
+        if (r->aa != D2D1_ANTIALIAS_MODE_ALIASED) { r->set_error(D2DERR_WRONG_STATE); return; }   /* as documented, like FillMesh */
+        const Sprite *s;
+        HRESULT hr = sprites_of(batch, r->dev, start, n, &s);
+        Bitmap *bm = bitmap_of(bmp);
+        if (SUCCEEDED(hr) && !bm) hr = E_INVALIDARG;
+        if (FAILED(hr)) { r->set_error(hr); return; }
+        float kx = 96.f / bm->dpix, ky = 96.f / bm->dpiy;   /* source pixels to the bitmap's DIPs */
+        Mat xf = r->xf;
+        for (UINT32 i = 0; i < n; i++) {
+            const Sprite &sp = s[i];
+            D2D1_RECT_F src = { sp.src.left * kx, sp.src.top * ky, sp.src.right * kx, sp.src.bottom * ky };
+            bool whole = !memcmp(&sp.src, &SPRITE_WHOLE, sizeof sp.src);
+            r->xf = mul(sp.xf, xf);
+            r->draw_bitmap(bmp, &sp.dst, 1, interp != 0, whole ? nullptr : &src, &sp.color);
+        }
+        r->xf = xf;
+    }
     HRESULT WINAPI CreateSvgGlyphStyle(tt::IUnknown **out) override { return not_made(out, "SVG glyph styles"); }
     /* the SVG glyph style and palette only change SVG and colour glyphs, which are drawn as outlines here */
     void WINAPI DrawText2(const WCHAR *s, UINT32 n, IDWriteTextFormat *fmt, const D2D1_RECT_F *rect, ID2D1Brush *b, tt::IUnknown *, UINT32, UINT32 options, UINT32 measuring) override
