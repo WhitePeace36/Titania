@@ -9,12 +9,12 @@
  *  - GetBaseline: the font's BASE table (OpenType coordinates are y-up: horizontal values turn y-down like the metrics
  *    DirectWrite reports, vertical ones are measured from the em box's left edge as stored). Without one, and when
  *    simulation is allowed, values from the font metrics; *exists stays FALSE for those.
- *  - AnalyzeVerticalGlyphOrientation: the orientation of glyphs in vertical paragraphs (TOP_TO_BOTTOM): STACKED ranges
- *    stay upright; DEFAULT ranges turn the characters whose UAX #50 vertical orientation is R (ICU) a quarter right.
- *    Upright glyphs are a sideways glyph run (DWRITE_GLYPH_RUN::isSideways: vertical metrics) at angle 0, turned
- *    ones a normal run at 90 degrees: GetGlyphOrientationTransform turns both runs' baselines downwards. Upright
- *    runs are reordered left to right (an even bidi level) but still shaped RTL in RTL text. BOTTOM_TO_TOP
- *    paragraphs turn everything a quarter left (270 degrees, as on a book's spine); horizontal ones stay at 0.
+ *  - AnalyzeVerticalGlyphOrientation: the orientation of glyphs as if set top to bottom; like Windows 11 it ignores
+ *    the paragraph's reading direction. Characters whose UAX #50 vertical orientation (ICU) is not R stand upright:
+ *    a sideways glyph run (DWRITE_GLYPH_RUN::isSideways: vertical metrics) at angle 0. R characters turn a quarter
+ *    right (a normal run at 90 degrees), keeping their bidi level. STACKED ranges stand R characters up too, except
+ *    brackets, dashes, spaces and connected scripts (Arabic), which turn: at 270 degrees in RTL text. STACKED makes
+ *    the bidi level even (upright glyphs read top to bottom, isRightToLeft FALSE; turned ones keep it TRUE).
  *  - GetScriptProperties: Windows' table (ISO 15924 code and number, cluster lookahead, justification character,
  *    writing-system flags; the data is Wine's), found by the script's ISO 15924 code.
  *  - GetTextComplexity: a run of characters from scripts that need no shaping, or of characters that do.
@@ -567,25 +567,30 @@ HRESULT WINAPI DWriteTextAnalyzer2::AnalyzeVerticalGlyphOrientation(IDWriteTextA
     std::u16string t = dwrite_fetch_text(src, pos, len);
     const UChar *text = (const UChar *)t.data();
     UINT32 n = (UINT32)t.size();
-    int reading = src->GetParagraphReadingDirection();
-    bool ttb = reading == 2 /* TOP_TO_BOTTOM */, btt = reading == 3 /* BOTTOM_TO_TOP */;
+    struct Orient { int angle; UINT8 level; bool side, rtl; bool operator==(const Orient &) const = default; };
     for (UINT32 i = 0; i < n;) {
         UINT32 range = 0; int orientation = 0; UINT8 level = 0;
         HRESULT hr = src->GetVerticalGlyphOrientation(pos + i, &range, &orientation, &level);
         if (FAILED(hr)) return hr;
         UINT32 end = range && range < n - i ? i + range : n;
-        UINT8 upright_level = (level & 1) ? (UINT8)std::min(level + 1, 126) : level;
-        /* reads the character at k and moves past it: does it stand upright in a top-to-bottom line? */
-        auto upright = [&](UINT32 &k) {
-            UChar32 c; U16_NEXT(text, k, end, c);
-            return ttb && (orientation == 1 /* STACKED */ || u_getIntPropertyValue(c, UCHAR_VERTICAL_ORIENTATION) != U_VO_ROTATED);
+        bool stacked = orientation == 1 /* STACKED */, odd = level & 1;
+        UINT8 even = odd ? (UINT8)std::min(level + 1, 126) : level;
+        /* reads the character at k (a surrogate pair whole, even across ranges) and moves past it */
+        auto orient = [&](UINT32 &k) -> Orient {
+            UChar32 c; U16_NEXT(text, k, n, c);
+            if (u_getIntPropertyValue(c, UCHAR_VERTICAL_ORIENTATION) != U_VO_ROTATED)
+                return stacked ? Orient{ 0, even, true, false } : Orient{ 0, level, true, odd };
+            if (!stacked) return { 1 /* 90 */, level, false, odd };
+            UErrorCode err = U_ZERO_ERROR;
+            const ScriptInfo *si = script_info((UINT16)uscript_getScript(c, &err));
+            bool turns = (U_GET_GC_MASK(c) & (U_GC_PS_MASK | U_GC_PE_MASK | U_GC_PD_MASK | U_GC_ZS_MASK)) || (si && (si->flags & CONN));
+            return turns ? Orient{ odd ? 3 /* 270 */ : 1, even, false, odd } : Orient{ 0, even, true, false };
         };
         while (i < end) {
             UINT32 start = i;
-            bool up = upright(i);
-            for (UINT32 k = i; k < end && upright(k) == up; ) i = k;
-            int angle = up || !(ttb || btt) ? 0 : ttb ? 1 /* 90 */ : 3 /* 270 */;
-            hr = sink->SetGlyphOrientation(pos + start, i - start, angle, up ? upright_level : level, up, level & 1);
+            Orient o = orient(i);
+            for (UINT32 k = i; k < end && orient(k) == o; ) i = k;
+            hr = sink->SetGlyphOrientation(pos + start, i - start, o.angle, o.level, o.side, o.rtl);
             if (FAILED(hr)) return hr;
         }
     }

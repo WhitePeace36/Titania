@@ -824,26 +824,38 @@ static void test_analyzer(IDWriteFactory2 *f, const BYTE *src, UINT64 size, IDWr
     /* no turn, no shift: an unusable origin does not leak NaN into an upright glyph's matrix */
     CHECK(IDWriteTextAnalyzer2_GetGlyphOrientationTransform(an, DWRITE_GLYPH_ORIENTATION_ANGLE_270_DEGREES, TRUE, INFINITY, NAN, &m) == S_OK && is_matrix(&m, 1, 0, 0, 1, 0, 0));
 
-    /* vertical orientation (top to bottom): R characters turn a quarter right (a normal run at 90 degrees), the rest stand
-     * (a sideways run, vertical metrics, at 0); STACKED stands; upright runs are reordered left to right but shaped RTL */
+    /* vertical orientation (Windows 11, sweep79 fuzz.dw_vert): R characters turn a quarter right (a normal run at 90
+     * degrees), the rest stand (a sideways run, vertical metrics, at 0) and keep their bidi level; STACKED stands R
+     * characters up too, except brackets, dashes, spaces and connected scripts, which turn (270 degrees in RTL text);
+     * STACKED makes the level even (upright: not RTL). The paragraph's reading direction does not matter. */
     v_first = v_second = DWRITE_VERTICAL_GLYPH_ORIENTATION_DEFAULT; v_split = 0xFFFFFFFF; v_level = 0; o_fail = S_OK;
     CHECK(orient(an, L"a\x4E00" L"bc") == 3 && is_run(0, 0, 1, A90, 0, FALSE, FALSE) && is_run(1, 1, 1, A0, 0, TRUE, FALSE) && is_run(2, 2, 2, A90, 0, FALSE, FALSE));
     CHECK(orient(an, L"\xD840\xDC00" L"a") == 2 && is_run(0, 0, 2, A0, 0, TRUE, FALSE) && is_run(1, 2, 1, A90, 0, FALSE, FALSE));
     CHECK(orient(an, L"a\x00A9" L"1") == 3 && is_run(1, 1, 1, A0, 0, TRUE, FALSE) && is_run(2, 2, 1, A90, 0, FALSE, FALSE));   /* (c) is U */
     v_level = 1;
-    CHECK(orient(an, L"a\x4E00") == 2 && is_run(0, 0, 1, A90, 1, FALSE, TRUE) && is_run(1, 1, 1, A0, 2, TRUE, TRUE));
+    CHECK(orient(an, L"a\x4E00") == 2 && is_run(0, 0, 1, A90, 1, FALSE, TRUE) && is_run(1, 1, 1, A0, 1, TRUE, TRUE));
     v_first = v_second = DWRITE_VERTICAL_GLYPH_ORIENTATION_STACKED;
-    CHECK(orient(an, L"ab") == 1 && is_run(0, 0, 2, A0, 2, TRUE, TRUE));
-    v_first = DWRITE_VERTICAL_GLYPH_ORIENTATION_DEFAULT; v_split = 1; v_level = 0;
+    CHECK(orient(an, L"ab") == 1 && is_run(0, 0, 2, A0, 2, TRUE, FALSE));
+    CHECK(orient(an, L"\x0627\x0644 45") == 2 && is_run(0, 0, 3, A270, 2, FALSE, TRUE) && is_run(1, 3, 2, A0, 2, TRUE, FALSE));
+    v_level = 0;
+    CHECK(orient(an, L"\x0627\x0644 45") == 2 && is_run(0, 0, 3, A90, 0, FALSE, FALSE) && is_run(1, 3, 2, A0, 0, TRUE, FALSE));
+    CHECK(orient(an, L"(x\x2014.") == 4 && is_run(0, 0, 1, A90, 0, FALSE, FALSE) && is_run(1, 1, 1, A0, 0, TRUE, FALSE)
+          && is_run(2, 2, 1, A90, 0, FALSE, FALSE) && is_run(3, 3, 1, A0, 0, TRUE, FALSE));
+    CHECK(orient(an, L"a b!") == 3 && is_run(1, 1, 1, A90, 0, FALSE, FALSE) && is_run(2, 2, 2, A0, 0, TRUE, FALSE));
+    v_first = DWRITE_VERTICAL_GLYPH_ORIENTATION_DEFAULT; v_split = 1;
     CHECK(orient(an, L"ab") == 2 && is_run(0, 0, 1, A90, 0, FALSE, FALSE) && is_run(1, 1, 1, A0, 0, TRUE, FALSE));
-    /* bottom to top: everything turns a quarter left; horizontal paragraphs: everything at 0, never sideways */
+    /* a surrogate pair across two ranges stays whole, with the first range's orientation */
+    v_split = 2;
+    CHECK(orient(an, L"A\xD83D\xDE00" L"(") == 3 && is_run(0, 0, 1, A90, 0, FALSE, FALSE) && is_run(1, 1, 2, A0, 0, TRUE, FALSE)
+          && is_run(2, 3, 1, A90, 0, FALSE, FALSE));
+    /* other reading directions: the same */
     v_split = 0xFFFFFFFF; v_first = v_second = DWRITE_VERTICAL_GLYPH_ORIENTATION_DEFAULT;
     s1_reading = DWRITE_READING_DIRECTION_BOTTOM_TO_TOP;
-    CHECK(orient(an, L"a\x4E00" L"b") == 1 && is_run(0, 0, 3, A270, 0, FALSE, FALSE));
+    CHECK(orient(an, L"a\x4E00" L"b") == 3 && is_run(0, 0, 1, A90, 0, FALSE, FALSE) && is_run(1, 1, 1, A0, 0, TRUE, FALSE) && is_run(2, 2, 1, A90, 0, FALSE, FALSE));
     s1_reading = DWRITE_READING_DIRECTION_LEFT_TO_RIGHT;
-    CHECK(orient(an, L"a\x4E00" L"b") == 1 && is_run(0, 0, 3, A0, 0, FALSE, FALSE));
+    CHECK(orient(an, L"a\x4E00" L"b") == 3 && is_run(0, 0, 1, A90, 0, FALSE, FALSE) && is_run(1, 1, 1, A0, 0, TRUE, FALSE) && is_run(2, 2, 1, A90, 0, FALSE, FALSE));
     v_first = v_second = DWRITE_VERTICAL_GLYPH_ORIENTATION_STACKED;
-    CHECK(orient(an, L"ab") == 1 && is_run(0, 0, 2, A0, 0, FALSE, FALSE));
+    CHECK(orient(an, L"ab") == 1 && is_run(0, 0, 2, A0, 0, TRUE, FALSE));
     s1_reading = DWRITE_READING_DIRECTION_TOP_TO_BOTTOM; v_first = v_second = DWRITE_VERTICAL_GLYPH_ORIENTATION_DEFAULT;
     v_split = 0xFFFFFFFF; o_fail = E_FAIL; src_text = L"a\x4E00"; src_len = 2; o_count = 0;
     CHECK(IDWriteTextAnalyzer2_AnalyzeVerticalGlyphOrientation(an, &source1, 0, 2, &sink1) == E_FAIL && o_count == 1);

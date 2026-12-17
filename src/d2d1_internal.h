@@ -1331,7 +1331,8 @@ HRESULT ink_style_create(Factory *f, const D2D1_INK_STYLE_PROPERTIES *p, tt::IUn
 /* the ink of f under m, flattened to tol: convex pieces that all turn the same way, to be filled with the nonzero
  * rule (out NULL: only the checks). E_INVALIDARG: not Titania's ink or ink style; D2DERR_WRONG_FACTORY: of another
  * factory (f NULL: any) */
-HRESULT ink_polys(tt::IUnknown *ink, tt::IUnknown *style, Factory *f, const Mat &m, float tol, std::vector<Poly> *out);
+HRESULT ink_polys(tt::IUnknown *ink, tt::IUnknown *style, Factory *f, const Mat &m, float tol, std::vector<Poly> *out,
+                  bool flat = false);   /* flat: also pieces without area (their extreme points), for bounds */
 struct Sprite { D2D1_RECT_F dst; D2D1_RECT_U src; D2D1_COLOR_F color; Mat xf; };
 constexpr D2D1_RECT_U SPRITE_WHOLE = { 0, 0, 0xffffffff, 0xffffffff };   /* the source rectangle of a sprite without one */
 HRESULT sprite_batch_create(Device *d, tt::IUnknown **out);

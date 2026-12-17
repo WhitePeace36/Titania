@@ -130,10 +130,13 @@ struct Ink final : tt::Com<Ink, ID2D1Ink> {
     HRESULT WINAPI StreamAsGeometry(ID2D1InkStyle *style, const D2D1_MATRIX_3X2_F *xf, FLOAT tol, ID2D1SimplifiedGeometrySink *sink) override
     {
         if (!sink) return E_INVALIDARG;
+        HRESULT hr = ink_polys(this, style, nullptr, IDENTITY, 1, nullptr);   /* checks the style */
+        if (FAILED(hr)) return hr;
+        if (stream_dot(style, xf ? *xf : IDENTITY, sink)) return S_OK;
         Filled a;
         a.nonzero = true;
         std::vector<Poly> loops;
-        HRESULT hr = ink_polys(this, style, nullptr, xf ? *xf : IDENTITY, tol > 0 ? tol : 0.25f, &a.polys);
+        hr = ink_polys(this, style, nullptr, xf ? *xf : IDENTITY, tol > 0 ? tol : 0.25f, &a.polys);
         if (SUCCEEDED(hr)) hr = combine(a, nullptr, D2D1_COMBINE_MODE_UNION, loops);
         if (FAILED(hr)) return hr;
         emit_loops(loops, sink);
@@ -143,9 +146,39 @@ struct Ink final : tt::Com<Ink, ID2D1Ink> {
     {
         if (!r) return E_INVALIDARG;
         std::vector<Poly> polys;
-        HRESULT hr = ink_polys(this, style, nullptr, xf ? *xf : IDENTITY, 0.25f, &polys);
+        HRESULT hr = ink_polys(this, style, nullptr, xf ? *xf : IDENTITY, 0.25f, &polys, true);
         if (SUCCEEDED(hr)) poly_bounds(polys, r);
         return hr;
+    }
+    /* ink without segments as Windows streams it: the nib at the start point, a square once or a circle (four Beziers)
+     * twice, the stroke's start and end caps, filled with the winding rule; false: the ink has segments */
+    bool stream_dot(ID2D1InkStyle *style, const Mat &m, ID2D1SimplifiedGeometrySink *sink)
+    {
+        D2D1_INK_POINT p; UINT32 shape; Mat nib;
+        {
+            FLock l(factory);
+            if (!segs.empty()) return false;
+            InkStyle *st = style ? own<InkStyle>(style, IID_TT_D2D1InkStyle) : nullptr;   /* checked by the caller */
+            p = start; shape = st ? st->shape : NIB_ROUND; nib = st ? st->xf : IDENTITY;
+        }
+        auto at = [&](float ux, float uy) { Pt q = apply(nib, { ux * p.radius, uy * p.radius }); Pt r = apply(m, { p.x + q.x, p.y + q.y }); return D2D1_POINT_2F{ r.x, r.y }; };
+        sink->SetFillMode(D2D1_FILL_MODE_WINDING);
+        if (shape == NIB_SQUARE) {
+            const D2D1_POINT_2F side[3] = { at(1, -1), at(1, 1), at(-1, 1) };
+            sink->BeginFigure(at(-1, -1), D2D1_FIGURE_BEGIN_FILLED);
+            sink->AddLines(side, 3);
+            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+            return true;
+        }
+        const float c = 0.5522847f;   /* a quarter circle's Bezier handles */
+        const D2D1_BEZIER_SEGMENT arcs[4] = { { at(1, c), at(c, 1), at(0, 1) }, { at(-c, 1), at(-1, c), at(-1, 0) },
+                                              { at(-1, -c), at(-c, -1), at(0, -1) }, { at(c, -1), at(1, -c), at(1, 0) } };
+        for (int cap = 0; cap < 2; cap++) {
+            sink->BeginFigure(at(1, 0), D2D1_FIGURE_BEGIN_FILLED);
+            sink->AddBeziers(arcs, 4);
+            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+        }
+        return true;
     }
 };
 
@@ -184,7 +217,7 @@ int pieces(const D2D1_INK_POINT c[4], const Mat &m, float rs, float tol)
 /* the convex hull (monotone chain) into out; false: a point is not finite, or there is no area */
 bool hull(std::vector<Pt> &pts, Poly &out)
 {
-    for (Pt q : pts) if (!isfinite(q.x) || !isfinite(q.y)) return false;
+    for (Pt q : pts) if (!isfinite(q.x) || !isfinite(q.y)) { out.p.clear(); return false; }
     std::sort(pts.begin(), pts.end(), [](Pt a, Pt b) { return a.x < b.x || (a.x == b.x && a.y < b.y); });
     out.p.resize(2 * pts.size());
     size_t k = 0;
@@ -202,7 +235,7 @@ bool hull(std::vector<Pt> &pts, Poly &out)
 }
 }
 
-HRESULT ink_polys(tt::IUnknown *ink, tt::IUnknown *style, Factory *f, const Mat &m, float tol, std::vector<Poly> *out)
+HRESULT ink_polys(tt::IUnknown *ink, tt::IUnknown *style, Factory *f, const Mat &m, float tol, std::vector<Poly> *out, bool flat)
 {
     Ink *k = own<Ink>(ink, IID_TT_D2D1Ink);
     InkStyle *st = style ? own<InkStyle>(style, IID_TT_D2D1InkStyle) : nullptr;
@@ -226,7 +259,7 @@ HRESULT ink_polys(tt::IUnknown *ink, tt::IUnknown *style, Factory *f, const Mat 
                 Pt q = apply(nib, u * p->radius);
                 pts.push_back(apply(m, { p->x + q.x, p->y + q.y }));
             }
-        if (!hull(pts, piece)) return true;
+        if (!hull(pts, piece) && (!flat || piece.p.empty())) return true;
         total += piece.p.size();
         out->push_back(piece);
         return total <= MAX_INK_POINTS;
@@ -311,7 +344,9 @@ struct SpriteBatch final : tt::Com<SpriteBatch, ID2D1SpriteBatch> {
                               UINT32 ds, UINT32 ss, UINT32 cs, UINT32 xs) override
     {
         FLock l(dev->factory);
-        if (!n || !dst) return S_OK;   /* Windows: no destination rectangles, no sprites */
+        if (!n) return S_OK;
+        /* NULL dst: Windows grows the batch by n default sprites before it reads them (and then faults on NULL);
+         * here they keep an empty destination */
         if (!given(n, dst, src, col, xf, ds, ss, cs, xs)) return E_INVALIDARG;
         if (n > MAX_ITEMS - sprites.size()) return E_OUTOFMEMORY;
         size_t at = sprites.size();

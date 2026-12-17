@@ -18,9 +18,10 @@
  * the renderer in visual order; hit testing and metrics work on the same clusters.
  * Vertical text (TOP_TO_BOTTOM/BOTTOM_TO_TOP reading, LEFT_TO_RIGHT/RIGHT_TO_LEFT flow) is laid out as
  * horizontal lines along the box's height, each run upright (sideways glyphs) or turned as
- * AnalyzeVerticalGlyphOrientation says and centred on the line's baseline, then turned onto the page
- * for Draw (IDWriteTextRenderer1 gets the orientation angles), the metrics and hit testing. Reading and
- * flow directions that are not perpendicular fail with DWRITE_E_FLOWDIRECTIONCONFLICTS. IDWriteTextFormat1
+ * AnalyzeVerticalGlyphOrientation says (BOTTOM_TO_TOP: all turned a quarter left) and centred on the
+ * line's baseline, then turned onto the page for Draw (IDWriteTextRenderer1 gets the orientation
+ * angles), the metrics and hit testing. Reading and flow directions that are not perpendicular fail
+ * with DWRITE_E_FLOWDIRECTIONCONFLICTS. IDWriteTextFormat1
  * (formats and layouts): vertical glyph orientation, last-line wrapping, optical alignment, font fallback.
  * Not yet: trimming delimiters, IDWriteTextLayout1+.
  */
@@ -695,7 +696,8 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         }
         a.rtl.resize(n); a.side.assign(n, 0); a.angle.assign(n, 0);
         for (UINT32 i = 0; i < n; i++) a.rtl[i] = a.level[i] & 1;
-        if (n && vert()) {   /* upright and turned runs, their reordering levels (the analyzer is ours: TextAnalyzer) */
+        if (n && fd.reading == 3) a.angle.assign(n, 3);   /* bottom to top: everything turns a quarter left, as on a book's spine */
+        else if (n && vert()) {   /* upright and turned runs, their reordering levels (the analyzer is ours: TextAnalyzer) */
             a.vorient = fd.vorient;
             HRESULT hr = static_cast<DWriteTextAnalyzer2 *>(an)->AnalyzeVerticalGlyphOrientation(&a, 0, n, &sink);
             if (hr) return hr;
