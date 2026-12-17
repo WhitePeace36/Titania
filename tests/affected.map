@@ -3333,4 +3333,3 @@ src/user32_input.cpp      ^(keyboard|wave_1116_bdo_clip_kbd)\b
 tests/wave_1114_win11_wineisms_w2_reparse.c ^wave_1114_win11_wineisms_w2_reparse\b
 src/kernelbase_nls_ext.cpp ^(kernelbase_nls_549|wave_1032_reparse_symlink_junction|wave_1114_win11_wineisms_w2_reparse)\b
 src/crypto.cpp            ^(wave_843|wave_1114_win11_wineisms_w2_reparse)\b
-src/statusbar.cpp         ^(comctl32|wave_1044_sweep83_84|wave_1114_win11_wineisms_w2_reparse)\b
