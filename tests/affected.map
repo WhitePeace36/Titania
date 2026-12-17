@@ -3238,3 +3238,6 @@ src/shlwapi_misc.cpp      ^(shlwapi|wave_1106_win11_shell_bugp0)\b
 src/shell_fileop.cpp      ^(shfileop|wave_1106_win11_shell_bugp0)\b
 src/shell32_folder.cpp    ^(shellns_590|p3_shell32_444|shelllink|wave_983|wave_1106_win11_shell_bugp0)\b
 src/p2_launcher_ui_classes.cpp ^(p2_1_launcher_ui_classes_484|wave_1106_win11_shell_bugp0)\b
+# wave_1104: mio read_more_data_race (SOCK_SEQPACKET end before a queued message), EOF rechecks, '/' in the \\.\pipe\ prefix
+tests/wave_1104_cpython_mio_pipe_vol.c ^wave_1104_cpython_mio_pipe_vol\b
+src/pipe.cpp              ^(pipe|wave_1077_tokio_mio_afd_pipe|wave_1080_tokio_x86_namedpipe|wave_1104_cpython_mio_pipe_vol)\b

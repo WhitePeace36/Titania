@@ -203,10 +203,12 @@ ns *ns_open_guarded(const std::string &base, bool create)
     }
     return NULL;
 }
+static bool path_sep(char c) { return c == '\\' || c == '/'; }
+/* "\\.\" or "\\?\": Win32 takes '/' for '\' here (CPython's "//./PIPE/name", Win11); inside a pipe name they differ */
+bool dev_prefix(const char *n) { return path_sep(n[0]) && path_sep(n[1]) && (n[2] == '.' || n[2] == '?') && path_sep(n[3]); }
 const char *strip_prefix(const char *n)
 {
-    if ((!strncmp(n, "\\\\.\\", 4) || !strncmp(n, "\\\\?\\", 4)) && !strncasecmp(n + 4, "pipe\\", 5)) return n + 9;
-    return NULL;
+    return n && dev_prefix(n) && !strncasecmp(n + 4, "pipe", 4) && path_sep(n[8]) ? n + 9 : NULL;
 }
 DWORD status_error(NTSTATUS st)
 {
@@ -408,7 +410,8 @@ NTSTATUS recv_locked_body(tt_pipe *p, int fd, char *buf, DWORD n, DWORD *got)
                 int q = 0;
                 if (ioctl(fd, FIONREAD, &q) == 0 && q > 0) return 0;
                 struct pollfd pf = { fd, POLLIN | POLLRDHUP, 0 };
-                if (poll(&pf, 1, 0) == 1 && (pf.revents & (POLLHUP | POLLRDHUP))) return eof_status(p);
+                if (poll(&pf, 1, 0) == 1 && (pf.revents & (POLLHUP | POLLRDHUP)))   /* closed: the count is final (eof_recheck) */
+                    return ioctl(fd, FIONREAD, &q) == 0 && q > 0 ? 0 : eof_status(p);
                 return ST_PENDING;
             }
             ssize_t r;
@@ -426,7 +429,14 @@ NTSTATUS recv_locked_body(tt_pipe *p, int fd, char *buf, DWORD n, DWORD *got)
         if (sz < 0) return *got ? 0 : errno == ECONNRESET || errno == EPIPE ? eof_status(p) : ST_IO_DEVICE_ERROR;
         if (sz == 0) {   /* an empty message, or the end */
             struct pollfd pf = { fd, POLLIN | POLLRDHUP, 0 };
-            if (poll(&pf, 1, 0) == 1 && (pf.revents & (POLLRDHUP | POLLHUP))) return *got ? 0 : eof_status(p);
+            if (poll(&pf, 1, 0) == 1 && (pf.revents & (POLLRDHUP | POLLHUP))) {
+                /* eof_recheck: a SOCK_SEQPACKET recv looks at the queue before the shutdown, so a message the peer sent
+                 * and closed right after in between reads as the end (bug: mio's read_more_data_race got
+                 * ERROR_BROKEN_PIPE with the whole message still queued). Seen closed, the queue is final: look again. */
+                do sz = recv(fd, NULL, 0, MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT); while (sz < 0 && errno == EINTR);
+                if (sz != 0) continue;   /* data, or an error the loop reports as before */
+                return *got ? 0 : eof_status(p);
+            }
             char c; recv(fd, &c, 0, MSG_DONTWAIT);
             return 0;
         }
@@ -888,7 +898,7 @@ static WINAPI HANDLE tt_CreateNamedPipeW(const WCHAR *wname, DWORD open_mode, DW
     tt::U8 u(wname);
     const char *name = strip_prefix(u);
     if (!name || !*name) {
-        DWORD ne = (!name && u.c_str() && (!strncmp(u, "\\\\.\\", 4) || !strncmp(u, "\\\\?\\", 4)) && u.c_str()[4])
+        DWORD ne = (!name && u.c_str() && dev_prefix(u) && u.c_str()[4])
                  ? ERROR_FILE_NOT_FOUND : ERROR_INVALID_NAME_;
         if (__builtin_expect(tt_debug >= 2, 0)) { int se = errno; TT_TRACE("CreateNamedPipeW('%s') bad name -> err=%u\n", u.c_str() ? u.c_str() : "", (unsigned)ne); errno = se; }
         tt_set_last_error(ne); return INVALID_HANDLE_VALUE;
@@ -1616,7 +1626,7 @@ static BOOL peek_pipe(tt_object *o, tt_pipe *p, void *buf, DWORD n, DWORD *read,
     bool bad = false;
     if (!total) {
         struct pollfd pf = { fd, POLLIN | POLLRDHUP, 0 };
-        if (poll(&pf, 1, 0) == 1 && (pf.revents & (POLLHUP | POLLRDHUP))) {
+        if (poll(&pf, 1, 0) == 1 && (pf.revents & (POLLHUP | POLLRDHUP)) && (ioctl(fd, FIONREAD, &q) < 0 || !(total = (DWORD)q))) {   /* eof_recheck */
             NTSTATUS e = eof_status(p);
             tt_set_last_error(status_error(e));
             return FALSE;
@@ -1648,7 +1658,10 @@ static BOOL peek_fd(tt_object *o, void *buf, DWORD n, DWORD *read, DWORD *avail,
     if (ioctl(fd, FIONREAD, &a) < 0) a = 0;
     if (!a) {
         struct pollfd pf = { fd, POLLIN, 0 };
-        if (poll(&pf, 1, 0) == 1 && (pf.revents & POLLHUP)) { tt_set_last_error(ERROR_BROKEN_PIPE_); return FALSE; }
+        if (poll(&pf, 1, 0) == 1 && (pf.revents & POLLHUP) && (ioctl(fd, FIONREAD, &a) < 0 || !a)) {   /* eof_recheck */
+            tt_set_last_error(ERROR_BROKEN_PIPE_);
+            return FALSE;
+        }
     }
     DWORD got = 0;
     bool bad = false;
