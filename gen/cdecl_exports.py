@@ -21,7 +21,7 @@ for f in files:
     s = open(f).read()
     for m in block_re.finditer(s):
         dll, body = m.group(1), m.group(2)
-        for n in re.findall(r'TT_X\((\w+)\)', body):
+        for n in re.findall(r'TT_X(?:NT)?\((\w+)\)', body):
             exports.setdefault('tt_' + n, set()).add((dll, n))
         for n, sym in re.findall(r'\{\s*"([^"]+)"\s*,\s*\(void \*\)\s*(\w+)\s*\}', body):
             exports.setdefault(sym, set()).add((dll, n))

@@ -10,5 +10,5 @@ for fn in sorted(os.listdir(src)):
     text = open(os.path.join(src, fn), encoding='utf-8', errors='replace').read()
     for m in re.finditer(r'TT_EXPORTS\(\s*"([^"]+)"\s*,\s*\w+\s*,(.*?)\)\s*$', text, re.S | re.M):
         dll, body = m.group(1), m.group(2)
-        for x in re.finditer(r'TT_X\((\w+)\)|\{\s*"([^"]+)"\s*,', body):
+        for x in re.finditer(r'TT_X(?:NT)?\((\w+)\)|\{\s*"([^"]+)"\s*,', body):
             print(f'{dll}\t{x.group(1) or x.group(2)}')

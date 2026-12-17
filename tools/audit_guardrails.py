@@ -966,7 +966,7 @@ class CodeCache:
         if self._exported_syms is None:
             syms: Set[str] = set()
             xre = re.compile(
-                r'\bTT_X\(\s*([A-Za-z_]\w*)\s*\)|'
+                r'\bTT_X(?:NT)?\(\s*([A-Za-z_]\w*)\s*\)|'
                 r'\{\s*"[^"]+"\s*,\s*(?:\(\s*void\s*\*\s*\)\s*)?&?\s*([A-Za-z_][\w:]*)\s*\}'
             )
             for _, _, _, blk in self.tt_export_blocks():
@@ -3882,7 +3882,7 @@ def check_missing_winapi_on_export(files: Sequence[Tuple[str, str]], cache: "Cod
     sym_dlls: Dict[str, Set[str]] = {}
     file_sym_dlls: Dict[Tuple[str, str], Set[str]] = {}
     xre = re.compile(
-        r'\bTT_X\(\s*([A-Za-z_]\w*)\s*\)|'
+        r'\bTT_X(?:NT)?\(\s*([A-Za-z_]\w*)\s*\)|'
         r'\{\s*"[^"]+"\s*,\s*(?:\(\s*void\s*\*\s*\)\s*)?&?\s*([A-Za-z_][\w:]*)\s*\}'
     )
     for exp_rel, dll, _, blk in cache.tt_export_blocks():

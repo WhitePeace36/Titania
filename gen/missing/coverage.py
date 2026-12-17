@@ -219,7 +219,7 @@ def expand_fn_macros(s, body):
 for f, s in text.items():
     for dll, body in iter_tt_exports(s):
         body = expand_fn_macros(s, body)
-        for x in re.finditer(r'(?:TT|WS)_X\((\w+)\)|\{\s*"([^"]+)"\s*,\s*(?:\([^)]*\)\s*)?&?\s*\(?\s*(\w+)', expand(body)):
+        for x in re.finditer(r'(?:TT|WS)_X(?:NT)?\((\w+)\)|\{\s*"([^"]+)"\s*,\s*(?:\([^)]*\)\s*)?&?\s*\(?\s*(\w+)', expand(body)):
             if x.group(1):
                 tables[dll].setdefault(x.group(1), x.group(1) if x.group(0).startswith('WS_') else 'tt_' + x.group(1))   # WS_X: webservices, plain names
             else:

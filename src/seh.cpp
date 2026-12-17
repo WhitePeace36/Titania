@@ -13,6 +13,7 @@
 #include "module_lookup.h"
 #define TT_SEH_ENABLE_RESOURCE_WRITE 1
 #include "seh_diag.h"
+#include "nt_hook_call.h"
 #include <unwind.h>
 #include <setjmp.h>
 #include <dlfcn.h>
@@ -1318,6 +1319,8 @@ extern "C" void tt_seh_frames_left(uintptr_t sp)
     while (guard_top && frame_left(guard_top->sp, sp)) guard_top = guard_top->prev;
     veh_calls.unwind(sp);
     if (nt_continue_apc_ctx && frame_left((uintptr_t)nt_continue_apc_ctx, sp)) nt_continue_apc_ctx = NULL;
+    /* tt_ntb_bridge records of the frames left (an exception out of a hook, a longjmp out of the export) */
+    for (uintptr_t f; (f = (uintptr_t)tt_ntb_frame & ~(uintptr_t)1) && frame_left(f, sp);) tt_ntb_frame = *(void **)(f + TT_NTB_PREV);
     tt_syscall_stack_unwind(sp);
     tt_thread *t = tt_current();
     if (__builtin_expect(__atomic_load_n(&t->wait_q, __ATOMIC_RELAXED) != NULL, 0)) tt_wait_unwound(t, sp);
@@ -2828,19 +2831,28 @@ static void log_icb_fault(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, const
     p = crash_append_hex(buf, sizeof buf, p, (uint64_t)(uintptr_t)cb);
     crash_write_line(tt_process::tt_log_fd_cached(), buf, p);
     if (!exec_ret) return;
-    /* an execute fault (not a reserved page): the call that jumped there, i.e. the 16 bytes before [rsp], and its operands */
-    p = crash_append_str(buf, sizeof buf, 0, "  bytes before [rsp]:");
-    for (uintptr_t a = ret - 16; a < ret; a += 8) {
+    /* an execute fault (not a reserved page): the call that jumped there and the branch before it, i.e. the 64 bytes
+     * before [rsp], the stack it left (return address, home area) and its operands */
+    p = crash_append_str(buf, sizeof buf, 0, "  64 bytes before [rsp]:");
+    for (uintptr_t a = ret - 64; a < ret; a += 8) {
         size_t w;
-        if (!tt_seh_safe_read(a, &w, sizeof w)) { p = crash_append_str(buf, sizeof buf, p, " ??"); continue; }
+        if (!tt_seh_safe_read(a, &w, sizeof w)) { p = crash_append_str(buf, sizeof buf, p, " ?? ?? ?? ?? ?? ?? ?? ??"); continue; }
         for (int i = 0; i < 8; i++) { p = crash_append_str(buf, sizeof buf, p, " "); p = crash_append_hex2(buf, sizeof buf, p, (uint8_t)(w >> 8 * i)); }
     }
+    crash_write_line(tt_process::tt_log_fd_cached(), buf, p);
+    p = crash_append_str(buf, sizeof buf, 0, "  [rsp..rsp+0x28]:");
+    for (int i = 0; i < 6; i++) {
+        size_t w;
+        p = tt_seh_safe_read(rsp + 8 * (uintptr_t)i, &w, sizeof w) ? append_code_addr(buf, sizeof buf, p, w) : crash_append_str(buf, sizeof buf, p, " ??");
+    }
+    crash_write_line(tt_process::tt_log_fd_cached(), buf, p);
+    p = crash_append_str(buf, sizeof buf, 0, "  registers:");
     static const char *const names[] = { "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
                                          "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15" };
     const DWORD64 gp[16] = { ctx->Rax, ctx->Rcx, ctx->Rdx, ctx->Rbx, ctx->Rsp, ctx->Rbp, ctx->Rsi, ctx->Rdi,
                              ctx->R8, ctx->R9, ctx->R10, ctx->R11, ctx->R12, ctx->R13, ctx->R14, ctx->R15 };
     for (int i = 0; i < 16; i++) {
-        p = crash_append_str(buf, sizeof buf, p, i ? " " : "; ");
+        p = crash_append_str(buf, sizeof buf, p, " ");
         p = crash_append_str(buf, sizeof buf, p, names[i]);
         p = crash_append_str(buf, sizeof buf, p, "=");
         p = crash_append_hex(buf, sizeof buf, p, gp[i]);

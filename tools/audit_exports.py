@@ -350,7 +350,7 @@ def parse_titania_exports(root):
     by_dll = defaultdict(lambda: defaultdict(list))
     by_name = defaultdict(list)
     xre = re.compile(
-        r'TT_X\((\w+)\)|\{\s*"([^"]+)"\s*,\s*(?:\(\s*void\s*\*\s*\))?\s*&?\s*([A-Za-z_][\w:]*)\s*\}'
+        r'TT_X(?:NT)?\((\w+)\)|\{\s*"([^"]+)"\s*,\s*(?:\(\s*void\s*\*\s*\))?\s*&?\s*([A-Za-z_][\w:]*)\s*\}'
     )
     src_dir = os.path.join(root, "src")
     files = sorted(glob.glob(os.path.join(src_dir, "*.cpp")) + glob.glob(os.path.join(src_dir, "*.inc")))

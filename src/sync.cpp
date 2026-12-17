@@ -5263,8 +5263,10 @@ extern "C" WINAPI BOOL tt_sync_fls_set(DWORD i, void *v) { return tt_FlsSetValue
 extern "C" WINAPI HANDLE tt_sync_create_sem(void *sa, LONG init, LONG max, const WCHAR *name) { return tt_CreateSemaphoreW(sa, init, max, name); }
 extern "C" WINAPI BOOL tt_sync_release_sem(HANDLE h, LONG n, LONG *prev) { return tt_ReleaseSemaphore(h, n, prev); }
 
+/* x86-64: through tt_ntb_bridge while ntdll is patched (they may call a program hook on an ntdll export) */
+TT_NT_BRIDGE(CloseHandle)
 TT_EXPORTS("kernel32", sync, TT_X(TitaniaTestWaitQueued), TT_X(TitaniaTestClockStep),
-    TT_X(CloseHandle), TT_X(DuplicateHandle), TT_X(GetHandleInformation), TT_X(SetHandleInformation),
+    TT_XNT(CloseHandle), TT_X(DuplicateHandle), TT_X(GetHandleInformation), TT_X(SetHandleInformation),
     TT_X(WaitForSingleObject), TT_X(WaitForSingleObjectEx), TT_X(WaitForMultipleObjects), TT_X(WaitForMultipleObjectsEx),
     TT_X(SignalObjectAndWait), TT_X(QueueUserAPC), TT_X(Sleep), TT_X(SleepEx), TT_X(NtDelayExecution),
     TT_X(CreateEventA), TT_X(CreateEventW), TT_X(CreateEventExA), TT_X(CreateEventExW), TT_X(OpenEventA), TT_X(OpenEventW),

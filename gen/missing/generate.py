@@ -47,7 +47,7 @@ for fn in os.listdir(os.path.join(TREE, 'src')):
         continue
     s = open(os.path.join(TREE, 'src', fn), errors='replace').read()
     for m in re.finditer(r'TT_EXPORTS\(\s*"([^"]+)"\s*,\s*\w+\s*,(.*?)\)\s*;?\s*$', s, re.S | re.M):
-        cnt[m.group(1)]['src/' + fn] += len(re.findall(r'TT_X\(|\{\s*"', m.group(2))) or 1
+        cnt[m.group(1)]['src/' + fn] += len(re.findall(r'TT_X(?:NT)?\(|\{\s*"', m.group(2))) or 1
 for d, c in cnt.items():
     main_file[d] = c.most_common(1)[0][0]
 

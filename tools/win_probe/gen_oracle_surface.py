@@ -160,7 +160,7 @@ def parse_exports_and_ordinals(root: str, dll_files: list):
             else:
                 continue
             b = parts[2]
-            for nm in re.findall(r'\bTT_X\s*\(\s*([A-Za-z0-9_]+)\s*\)', b):
+            for nm in re.findall(r'\bTT_X(?:NT)?\s*\(\s*([A-Za-z0-9_]+)\s*\)', b):
                 for t in targets:
                     add_export(t, nm)
             for nm in re.findall(r'\b(?:TT|WF|SEC|VM)_NTZW\s*\(\s*([A-Za-z0-9_]+)\s*\)', b):

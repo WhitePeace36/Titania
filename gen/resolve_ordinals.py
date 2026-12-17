@@ -13,7 +13,7 @@ for m in re.finditer(r'\{ "([^"]+)", (\d+), "(\w+)" \}', open('src/ordinals.inc'
 names = set()
 for f in glob.glob('src/*.cpp'):
     s = open(f, errors='replace').read()
-    names |= set(re.findall(r'TT_X\((\w+)\)', s))
+    names |= set(re.findall(r'TT_X(?:NT)?\((\w+)\)', s))
     names |= set(re.findall(r'\{\s*"(\w+)"\s*,', s))
 for line in open(sys.argv[1]):
     line = line.strip()

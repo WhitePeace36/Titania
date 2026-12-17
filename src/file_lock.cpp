@@ -817,4 +817,9 @@ static WINAPI NTSTATUS tt_NtUnlockFile(HANDLE h, IO_STATUS_BLOCK_ *io, const LAR
 TT_EXPORTS("ntdll", file_nt_lock, TT_X(NtLockFile), TT_X(NtUnlockFile),
     { "ZwLockFile", (void *)tt_NtLockFile }, { "ZwUnlockFile", (void *)tt_NtUnlockFile })
 
-TT_EXPORTS("kernel32", file_lock, TT_X(LockFile), TT_X(UnlockFile), TT_X(LockFileEx), TT_X(UnlockFileEx))
+/* x86-64: through tt_ntb_bridge while ntdll is patched (they may call a program hook on an ntdll export) */
+TT_NT_BRIDGE(LockFile)
+TT_NT_BRIDGE(UnlockFile)
+TT_NT_BRIDGE(LockFileEx)
+TT_NT_BRIDGE(UnlockFileEx)
+TT_EXPORTS("kernel32", file_lock, TT_XNT(LockFile), TT_XNT(UnlockFile), TT_XNT(LockFileEx), TT_XNT(UnlockFileEx))

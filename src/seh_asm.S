@@ -478,6 +478,96 @@ SEH_PASS tt__lfind_s
 SEH_PASS tt__lsearch
 SEH_PASS tt__lsearch_s
 
+/* tt_ntb_bridge: a Win32 export that may call a program's hook on an ntdll export (nt_hook_call.h TT_NT_BRIDGE: only
+ * while ntdll is patched) runs its implementation (%rax) under a record of the Win32 caller's non-volatile registers,
+ * pushed right below its return address in the layout of kernelbase's kb_ntcall frame (loader.cpp): xmm6-15 at +0,
+ * the previous tt_ntb_frame at +0xa0, r15..rbp at +0xa8, the return address at +0xe8. kb_ntcall points rbp at it,
+ * so the hook's .pdata walk goes hook -> kernelbase -> the caller, no host frame between (ARC Raiders' runtime.dll
+ * failed fast on Titania's frames under its NtCreateFile hook). Up to 8 arguments; the return value in rax. */
+    .globl tt_ntb_bridge
+    .type tt_ntb_bridge, @function
+tt_ntb_bridge:
+    .cfi_startproc
+    pushq %rbp
+    .cfi_adjust_cfa_offset 8
+    .cfi_rel_offset %rbp, 0
+    pushq %rbx
+    .cfi_adjust_cfa_offset 8
+    .cfi_rel_offset %rbx, 0
+    pushq %rsi
+    .cfi_adjust_cfa_offset 8
+    .cfi_rel_offset %rsi, 0
+    pushq %rdi
+    .cfi_adjust_cfa_offset 8
+    .cfi_rel_offset %rdi, 0
+    pushq %r12
+    .cfi_adjust_cfa_offset 8
+    .cfi_rel_offset %r12, 0
+    pushq %r13
+    .cfi_adjust_cfa_offset 8
+    .cfi_rel_offset %r13, 0
+    pushq %r14
+    .cfi_adjust_cfa_offset 8
+    .cfi_rel_offset %r14, 0
+    pushq %r15
+    .cfi_adjust_cfa_offset 8
+    .cfi_rel_offset %r15, 0
+    subq $0xa8, %rsp
+    .cfi_adjust_cfa_offset 0xa8
+    movups %xmm6, 0x00(%rsp)
+    movups %xmm7, 0x10(%rsp)
+    movups %xmm8, 0x20(%rsp)
+    movups %xmm9, 0x30(%rsp)
+    movups %xmm10, 0x40(%rsp)
+    movups %xmm11, 0x50(%rsp)
+    movups %xmm12, 0x60(%rsp)
+    movups %xmm13, 0x70(%rsp)
+    movups %xmm14, 0x80(%rsp)
+    movups %xmm15, 0x90(%rsp)
+    movq %rsp, %rbx
+    .cfi_def_cfa_register %rbx
+    movq %fs:tt_ntb_frame@tpoff, %r10
+    movq %r10, 0xa0(%rbx)
+    movq %rbx, %fs:tt_ntb_frame@tpoff
+    andq $-16, %rsp                    /* Windows callers do not guarantee alignment */
+    subq $0x40, %rsp                   /* home, arguments 5-8 (the caller's, past its home area at +0xf0) */
+    movq 0x110(%rbx), %r10
+    movq %r10, 0x20(%rsp)
+    movq 0x118(%rbx), %r10
+    movq %r10, 0x28(%rsp)
+    movq 0x120(%rbx), %r10
+    movq %r10, 0x30(%rsp)
+    movq 0x128(%rbx), %r10
+    movq %r10, 0x38(%rsp)
+    call *%rax                         /* ms_abi: keeps rbx and xmm6-15 */
+    .globl tt_ntb_bridge_ret
+tt_ntb_bridge_ret:
+    movq 0xa0(%rbx), %r10
+    movq %r10, %fs:tt_ntb_frame@tpoff
+    movq %rbx, %rsp
+    .cfi_def_cfa_register %rsp
+    addq $0xa8, %rsp
+    .cfi_adjust_cfa_offset -0xa8
+    popq %r15
+    .cfi_adjust_cfa_offset -8
+    popq %r14
+    .cfi_adjust_cfa_offset -8
+    popq %r13
+    .cfi_adjust_cfa_offset -8
+    popq %r12
+    .cfi_adjust_cfa_offset -8
+    popq %rdi
+    .cfi_adjust_cfa_offset -8
+    popq %rsi
+    .cfi_adjust_cfa_offset -8
+    popq %rbx
+    .cfi_adjust_cfa_offset -8
+    popq %rbp
+    .cfi_adjust_cfa_offset -8
+    ret
+    .cfi_endproc
+    .size tt_ntb_bridge, .-tt_ntb_bridge
+
 /* void RtlRaiseException(EXCEPTION_RECORD *rec) */
     .globl tt_RtlRaiseException
     .type tt_RtlRaiseException, @function

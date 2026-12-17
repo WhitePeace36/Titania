@@ -784,7 +784,7 @@ static WINAPI HANDLE tt_CreateFileW(LPCWSTR n, DWORD a, DWORD s, void *sa, DWORD
     (void)t;
     if (d < 1 || d > 5) { set_file_err(ERROR_INVALID_PARAMETER, (NTSTATUS)0xC000000D); return INVALID_HANDLE_VALUE; }
     if (!n || !*n) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }
-    bool strict_trunc = !tt_code_is_titania(__builtin_return_address(0));
+    bool strict_trunc = !tt_code_is_titania(tt_ntb_caller(__builtin_return_address(0)));
     static void *s_ntcf;
     if (void *fn = tt_ntdll_hooked(&s_ntcf, "NtCreateFile"))
         return create_file_via_nt(fn, n, a, s, sa, d, f, strict_trunc);
@@ -2441,10 +2441,33 @@ static WINAPI BOOL tt_CreatePipe(HANDLE *r, HANDLE *w, void *sa, DWORD sz)
 /* WriteConsole: console_output.cpp */
 static WINAPI BOOL tt_ReadConsoleA(HANDLE h, void *b, DWORD n, DWORD *r, void *c) { (void)c; return tt_ReadFile(h, b, n, r, NULL); }
 
+/* x86-64: through tt_ntb_bridge while ntdll is patched (they may call a program hook on an ntdll export) */
+TT_NT_BRIDGE(CreateFileA)
+TT_NT_BRIDGE(CreateFileW)
+TT_NT_BRIDGE(CreateFile2)
+TT_NT_BRIDGE(ReadFile)
+TT_NT_BRIDGE(WriteFile)
+TT_NT_BRIDGE(ReadFileEx)
+TT_NT_BRIDGE(WriteFileEx)
+TT_NT_BRIDGE(ReadFileScatter)
+TT_NT_BRIDGE(WriteFileGather)
+TT_NT_BRIDGE(SetFilePointer)
+TT_NT_BRIDGE(SetFilePointerEx)
+TT_NT_BRIDGE(GetFileSize)
+TT_NT_BRIDGE(GetFileSizeEx)
+TT_NT_BRIDGE(GetFileType)
+TT_NT_BRIDGE(FlushFileBuffers)
+TT_NT_BRIDGE(SetEndOfFile)
+TT_NT_BRIDGE(GetFileInformationByHandle)
+TT_NT_BRIDGE(GetFileTime)
+TT_NT_BRIDGE(SetFileTime)
+TT_NT_BRIDGE(GetFileInformationByHandleEx)
+TT_NT_BRIDGE(SetFileInformationByHandle)
+TT_NT_BRIDGE(ReadConsoleA)
 TT_EXPORTS("kernel32", file, TT_X(GetCompressedFileSizeW), TT_X(GetCompressedFileSizeA), TT_X(GetVolumePathNameW), TT_X(GetVolumePathNameA),
     TT_X(GetVolumeNameForVolumeMountPointA), TT_X(GetVolumeNameForVolumeMountPointW), TT_X(GetStdHandle), TT_X(SetStdHandle),
-    TT_X(CreateFileA), TT_X(CreateFileW), TT_X(CreateFile2), TT_X(ReadFile), TT_X(WriteFile), TT_X(ReadFileEx), TT_X(WriteFileEx), TT_X(ReadFileScatter), TT_X(WriteFileGather), TT_X(GetVolumeInformationByHandleW),
-    TT_X(SetFilePointer), TT_X(SetFilePointerEx), TT_X(GetFileSize), TT_X(GetFileSizeEx), TT_X(GetFileType), TT_X(FlushFileBuffers),
-    TT_X(SetEndOfFile), TT_X(GetFileInformationByHandle), TT_X(GetFileTime), TT_X(SetFileTime), TT_X(GetFileInformationByHandleEx),
-    TT_X(SetFileInformationByHandle), TT_X(CreatePipe), TT_X(ReadConsoleA))
+    TT_XNT(CreateFileA), TT_XNT(CreateFileW), TT_XNT(CreateFile2), TT_XNT(ReadFile), TT_XNT(WriteFile), TT_XNT(ReadFileEx), TT_XNT(WriteFileEx), TT_XNT(ReadFileScatter), TT_XNT(WriteFileGather), TT_X(GetVolumeInformationByHandleW),
+    TT_XNT(SetFilePointer), TT_XNT(SetFilePointerEx), TT_XNT(GetFileSize), TT_XNT(GetFileSizeEx), TT_XNT(GetFileType), TT_XNT(FlushFileBuffers),
+    TT_XNT(SetEndOfFile), TT_XNT(GetFileInformationByHandle), TT_XNT(GetFileTime), TT_XNT(SetFileTime), TT_XNT(GetFileInformationByHandleEx),
+    TT_XNT(SetFileInformationByHandle), TT_X(CreatePipe), TT_XNT(ReadConsoleA))
 TT_EXPORTS("crypt32", crypt32_file, { "CreateFileU", (void *)tt_CreateFileW })
