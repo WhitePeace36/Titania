@@ -516,6 +516,7 @@ static std::string cookie_path_key(const std::string &dom, const std::string &na
 DWORD tt_http_set_cookie(tt_http_share *s, const char *url, const char *cookie, bool httponly_ok)
 {
     if (!s || !cu_ready()) return 0;
+    if (strpbrk(cookie, "\r\n")) return ERROR_INVALID_PARAMETER;   /* a long cookie goes into a header line raw */
     std::string path, host = url_host(url, &path, nullptr), c = cookie, name, val, domain, cpath;
     bool has_path = false, httponly = false, secure = false, has_dom = false;
     for (size_t a = 0, i = 0; a <= c.size(); i++) {   /* "name=value; attr=x; flag" */
@@ -596,11 +597,15 @@ void tt_http_end_session_cookies(tt_http_share *s)
                           s->long_cookies.end());
     pthread_mutex_unlock(&s->jar_mu);
 }
-static bool cookie_matches(const jar_cookie &c, const std::string &host, const std::string &dir, bool secure, bool httponly_ok, time_t now)
+static bool cookie_matches(const jar_cookie &c, const std::string &host, bool secure, bool httponly_ok, time_t now)   /* all but the path */
 {
     bool match = host == c.domain || (c.subdomains && domain_covers(c.domain, host));
-    return match && !dir.compare(0, c.path.size(), c.path) && (!c.secure || secure) && (!c.httponly || httponly_ok) &&
-           !(c.expires && c.expires < now);
+    return match && (!c.secure || secure) && (!c.httponly || httponly_ok) && !(c.expires && c.expires < now);
+}
+/* sending, RFC 6265 5.1.4: cookie path "/a" matches "/a" and "/a/x", not "/ab" */
+static bool path_matches(const std::string &cp, const std::string &p)
+{
+    return !p.compare(0, cp.size(), cp) && (p.size() == cp.size() || cp.empty() || cp.back() == '/' || p[cp.size()] == '/');
 }
 /* the long cookies a request to `url` carries ("a=1; b=2"); libcurl's jar never holds them */
 static std::string long_cookies_for(tt_http_share *s, const char *url)
@@ -608,10 +613,10 @@ static std::string long_cookies_for(tt_http_share *s, const char *url)
     std::string r;
     pthread_mutex_lock(&s->jar_mu);
     if (!s->long_cookies.empty()) {
-        bool secure; std::string path, host = url_host(url, &path, &secure), dir = path_dir(path);
+        bool secure; std::string path, host = url_host(url, &path, &secure);
         time_t now = time(nullptr);
         for (const jar_cookie &c : s->long_cookies) {
-            if (!cookie_matches(c, host, dir, secure, true, now)) continue;
+            if (!cookie_matches(c, host, secure, true, now) || !path_matches(c.path, path)) continue;
             if (!r.empty()) r += "; ";
             r += c.name.empty() ? c.value : c.name + "=" + c.value;
         }
@@ -641,7 +646,7 @@ std::string tt_http_get_cookies(tt_http_share *s, const char *url, bool httponly
     }
     pthread_mutex_unlock(&s->jar_mu);
     for (const jar_cookie &c : all) {
-        if (!cookie_matches(c, host, dir, secure, httponly_ok, now)) continue;
+        if (!cookie_matches(c, host, secure, httponly_ok, now) || dir.compare(0, c.path.size(), c.path)) continue;
         if (!r.empty()) r += "; ";
         r += c.name.empty() ? c.value : c.name + "=" + c.value;
     }
@@ -663,7 +668,7 @@ tt_http_req::~tt_http_req()
 bool tt_http_available(void) { return cu_ready(); }
 
 namespace {
-struct xfer { tt_http_req *r; CURL *h; tt_http_share *sh; bool full_in_mem = false; };
+struct xfer { tt_http_req *r; CURL *h; tt_http_share *sh; bool full_in_mem = false, long_ck = false; std::string ck; };
 
 size_t on_header(char *p, size_t sz, size_t n, void *u)
 {
@@ -791,6 +796,12 @@ void share_chain(tt_http_share *s, std::vector<std::string> &certs)
 int on_prereq(void *u, char *, char *, int, int)
 {
     xfer *x = (xfer *)u; tt_http_req *r = x->r;
+    if (x->long_ck) {   /* per hop, before libcurl builds the request: a redirect never carries them to another host or path */
+        char *eff = nullptr;
+        cu.easy_getinfo(x->h, CURLINFO_EFFECTIVE_URL, &eff);
+        std::string lc = eff ? long_cookies_for(x->sh, eff) : std::string();
+        if (lc != x->ck) { x->ck = std::move(lc); cu.easy_setopt(x->h, CURLOPT_COOKIE, x->ck.empty() ? nullptr : x->ck.c_str()); }
+    }
     tt_http_tls t;
     curl_tlssessioninfo *ti = nullptr;   /* internals: the connection's SSL, null on plain http */
     if (r->want_tls && cu.easy_getinfo(x->h, CURLINFO_TLS_SSL_PTR, &ti) == CURLE_OK && ti && ti->internals) {
@@ -1029,16 +1040,25 @@ void transfer_one(tt_http_req *r)
     }
     xfer x{ r, h, sh };
     curl_slist *hl = nullptr;
-    bool has_ua = false;
+    bool has_ua = false, app_ck = false;
+    /* long cookies (not in libcurl's jar) must share the request's one Cookie line (RFC 6265 5.4; Apache joins
+     * repeated ones with ", "): appended to the app's Cookie header, else CURLOPT_COOKIE, which libcurl puts on its
+     * jar line. libcurl strips a custom Cookie header on a redirect to another host; on_prereq re-matches CURLOPT_COOKIE */
+    std::string lc = r->cookies && sh ? long_cookies_for(sh, r->url.c_str()) : std::string();
     for (auto &kv : r->headers) {
         std::string line = kv.first + ":" + (kv.second.empty() ? ";" : " " + kv.second);   /* "Name;" sends an empty value */
         if (kv.second.empty()) line = kv.first + ";";
+        if (!app_ck && ieq(kv.first, "Cookie")) {
+            app_ck = true;
+            if (!lc.empty()) line = "Cookie: " + (kv.second.empty() ? lc : kv.second + "; " + lc);
+        }
         hl = cu.slist_append(hl, line.c_str());
         if (ieq(kv.first, "User-Agent")) has_ua = true;
     }
-    if (r->cookies && sh) {   /* libcurl won't send custom Cookie headers to another host on a redirect */
-        std::string lc = long_cookies_for(sh, r->url.c_str());
-        if (!lc.empty()) hl = cu.slist_append(hl, ("Cookie: " + lc).c_str());
+    if (r->cookies && sh && !app_ck) {
+        if (cu_version >= 0x075000) x.long_ck = true;   /* on_prereq sets CURLOPT_COOKIE */
+        /* shortcut: libcurl < 7.80 (no PREREQFUNCTION) gets a second Cookie line beside the jar's; drop once 7.80 is the floor */
+        else if (!lc.empty()) hl = cu.slist_append(hl, ("Cookie: " + lc).c_str());
     }
     hl = cu.slist_append(hl, "Expect:");   /* no 100-continue round trip */
     char errbuf[CURL_ERROR_SIZE] = "";
@@ -1081,12 +1101,16 @@ void transfer_one(tt_http_req *r)
     else if (!r->proxy.empty()) cu.easy_setopt(h, CURLOPT_PROXY, r->proxy.c_str());
     if (!r->noproxy.empty()) cu.easy_setopt(h, CURLOPT_NOPROXY, r->noproxy.c_str());
     if (!r->user.empty() || !r->pass.empty()) {
-        cu.easy_setopt(h, CURLOPT_USERNAME, r->user.c_str()); cu.easy_setopt(h, CURLOPT_PASSWORD, r->pass.c_str());
-        cu.easy_setopt(h, CURLOPT_HTTPAUTH, curl_auth(r->auth));
+        /* a scheme libcurl lacks (NTLM, Negotiate) leaves its default Basic, which would send the password up front:
+         * then no credentials at all, and the app gets the server's 401 */
+        if (cu.easy_setopt(h, CURLOPT_HTTPAUTH, curl_auth(r->auth)) == CURLE_OK) {
+            cu.easy_setopt(h, CURLOPT_USERNAME, r->user.c_str()); cu.easy_setopt(h, CURLOPT_PASSWORD, r->pass.c_str());
+        } else TT_TRACE("HTTP: libcurl lacks auth scheme 0x%x, credentials not sent\n", r->auth);
     }
     if (!r->proxy_user.empty() || !r->proxy_pass.empty()) {
-        cu.easy_setopt(h, CURLOPT_PROXYUSERNAME, r->proxy_user.c_str()); cu.easy_setopt(h, CURLOPT_PROXYPASSWORD, r->proxy_pass.c_str());
-        cu.easy_setopt(h, CURLOPT_PROXYAUTH, curl_auth(r->proxy_auth));
+        if (cu.easy_setopt(h, CURLOPT_PROXYAUTH, curl_auth(r->proxy_auth)) == CURLE_OK) {
+            cu.easy_setopt(h, CURLOPT_PROXYUSERNAME, r->proxy_user.c_str()); cu.easy_setopt(h, CURLOPT_PROXYPASSWORD, r->proxy_pass.c_str());
+        } else TT_TRACE("HTTP: libcurl lacks proxy auth scheme 0x%x, credentials not sent\n", r->proxy_auth);
     }
     if (box && box->sh) cu.easy_setopt(h, CURLOPT_SHARE, box->sh);
     if (lax) {

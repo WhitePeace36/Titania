@@ -12,7 +12,9 @@
  *      as Basic, proxy credentials never become an Authorization header but reach a proxy as Proxy-Authorization,
  *      WinINet's InternetConnect credentials answer the challenge.
  *   7. WinINet requests ignoring certificate errors keep the session's cookies; a cookie over 4 KiB is sent
- *      (and replaces a short one of the same name).
+ *      (and replaces a short one of the same name) on the request's one Cookie line, also merged into the app's
+ *      own Cookie header; a long cookie's path matches the full request path with a '/' boundary ("/login" goes
+ *      to /login, "/a" to /a/x but not /ab/x, also not after a redirect there); CR/LF in a cookie is refused.
  */
 #include <winsock2.h>
 #include <windows.h>
@@ -266,7 +268,9 @@ static void serve(SOCKET c)
         else respond(c, 401, "Unauthorized", "WWW-Authenticate: Basic realm=\"t\"\r\n", "denied");
     } else if (!strncmp(buf, "GET /setcookie ", 15)) {
         respond(c, 200, "OK", "Set-Cookie: lax=42; Path=/\r\n", "ok");
-    } else if (!strncmp(buf, "GET /cookie ", 12)) {   /* every Cookie line, '|' between them */
+    } else if (!strncmp(buf, "GET /a/redir ", 13)) {
+        respond(c, 302, "Found", "Location: /ab/x\r\n", "");
+    } else if (!strncmp(buf, "GET /cookie ", 12) || !strncmp(buf, "GET /login ", 11) || !strncmp(buf, "GET /a", 6)) {   /* every Cookie line, '|' between them */
         body[0] = 0;
         for (const char *p = strstr(buf, "\r\nCookie: "); p; p = strstr(p + 2, "\r\nCookie: ")) {
             const char *e = strstr(p + 2, "\r\n");
@@ -479,7 +483,45 @@ static void test_wininet(void)
     CHECK(at && strspn(at + 4, "A") == 4400);
     CHECK(!strstr(body, "big=short"));
     CHECK(strstr(body, "lax=42") != NULL);
-    InternetCloseHandle(q); InternetCloseHandle(c); InternetCloseHandle(in);
+    CHECK(!strchr(body, '|'));   /* one Cookie line, not the jar's and a second one */
+    InternetCloseHandle(q);
+    /* the app's own Cookie header takes the long cookies */
+    q = HttpOpenRequestA(c, "GET", "/cookie", NULL, NULL, NULL, INTERNET_FLAG_RELOAD, 0);
+    CHECK(q && HttpSendRequestA(q, "Cookie: app=1\r\n", (DWORD)-1, NULL, 0) && inet_status(q) == 200);
+    inet_body(q, body, sizeof body);
+    at = strstr(body, "app=1; big=");
+    CHECK(at && strspn(at + 11, "A") == 4400);
+    InternetCloseHandle(q);
+
+    /* long cookie paths: the full request path, '/' boundary */
+    static char mid[3901];
+    memset(mid, 'B', 3900); mid[3900] = 0;
+    char u2[64], d2[4000];
+    snprintf(u2, sizeof u2, "http://127.0.0.1:%d/login", port);
+    snprintf(d2, sizeof d2, "%s; path=/login", mid);
+    CHECK(InternetSetCookieA(u2, "tok", d2));
+    snprintf(u2, sizeof u2, "http://127.0.0.1:%d/a", port);
+    snprintf(d2, sizeof d2, "%s; path=/a", mid);
+    CHECK(InternetSetCookieA(u2, "pa", d2));
+    static const struct { const char *path; int tok, pa; } want[] = {
+        { "/login", 1, 0 }, { "/cookie", 0, 0 }, { "/a", 0, 1 }, { "/a/x", 0, 1 }, { "/ab/x", 0, 0 }, { "/a/redir", 0, 0 },
+    };
+    for (size_t i = 0; i < sizeof want / sizeof want[0]; i++) {
+        q = HttpOpenRequestA(c, "GET", want[i].path, NULL, NULL, NULL, INTERNET_FLAG_RELOAD, 0);
+        CHECK(q && HttpSendRequestA(q, NULL, 0, NULL, 0) && inet_status(q) == 200);
+        inet_body(q, body, sizeof body);
+        if (!!strstr(body, "tok=BBB") != want[i].tok || !!strstr(body, "pa=BBB") != want[i].pa || !strstr(body, "big=AAA") || strchr(body, '|')) {
+            printf("FAIL: long cookie path %s: %.60s\n", want[i].path, body); fails++;
+        }
+        InternetCloseHandle(q);
+    }
+
+    /* CR/LF would split the request line: refused */
+    SetLastError(0xdeadbeef);
+    CHECK(!InternetSetCookieA(url, "crlf", "x\r\nX-Injected: 1") && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(!InternetSetCookieA(url, "a\nb", "1") && GetLastError() == ERROR_INVALID_PARAMETER);
+    InternetCloseHandle(c); InternetCloseHandle(in);
 }
 
 int main(void)
