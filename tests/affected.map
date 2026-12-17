@@ -2711,3 +2711,15 @@ src/kernel32_ext.cpp      ^(files|kernelext|wave_851|wave_1032_reparse_symlink_j
 src/cmd_exe.cpp           ^(cmdexe|wave_1011_go_upstream|wave_1032_reparse_symlink_junction)\b
 src/cli_internal.h        ^(cmdexe|regexe|wave_1032_reparse_symlink_junction)\b
 src/shell_fileop.cpp      ^(shfileop|wave_1032_reparse_symlink_junction)\b
+# wave_1037: P1 media / P2 install exports (msi source list, package code, missing file, SID change, disk space;
+# mfplat IStream over a byte stream, local handler queries, MFClearLocalMFTs; sfc protected files)
+tests/wave_1037_p1_media_install.c ^wave_1037_p1_media_install\b
+src/msi_product.cpp       ^(msi|msi_patch|wave_1037_p1_media_install)\b
+src/msi_package.cpp       ^(msi|msi_patch|wave_1037_p1_media_install)\b
+src/msi_ext.cpp           ^(msi|msi_patch|wave_1037_p1_media_install)\b
+src/msi_remote.cpp        ^(msi|msi_patch|wave_1037_p1_media_install)\b
+src/msi.h                 ^(msi|msi_patch|wave_1037_p1_media_install)\b
+src/mfsource.cpp          ^(mfplat|mfsession|wave_1037_p1_media_install)\b
+src/mftransform.cpp       ^(mfplat|wave_1037_p1_media_install)\b
+src/mf_ext.cpp            ^(mfplat|mfsession|mfwriter|wave_1037_p1_media_install)\b
+src/advpack.cpp           ^(setupapi|p2_inst_440|wave_1037_p1_media_install)\b

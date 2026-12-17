@@ -2736,6 +2736,177 @@ static WINAPI UINT tt_MsiSourceListForceResolutionA(const char *code, const char
     if (user && !probe_astr(user, ua)) return ERROR_INVALID_PARAMETER;
     return sl_force_resolution_impl(ansi_to_u16(ca.c_str()), user ? ansi_to_u16(ua.c_str()) : ustr(), r);
 }
+
+/* MsiSourceListForceResolutionEx: LastUsedSource of the product or patch in the context goes, so that the next
+ * installation resolves the source again; MsiSourceListClearMediaDisk: one disk of SourceList\Media goes (a disk
+ * not registered is no error). dwOptions holds only MSICODE_PRODUCT / MSICODE_PATCH. */
+static UINT sl_force_resolution_ex_impl(const ustr &code, const ustr &sid, int ctx, DWORD opts)
+{
+    if ((opts & ~SL_CODE_MASK) != 0) return ERROR_INVALID_PARAMETER;
+    HKEY_ root = nullptr;
+    ustr sl_key;
+    UINT r = sl_resolve_key(code, sid, ctx, opts, root, sl_key);
+    if (r) return r;
+    reg_delete_value(root, sl_key, u"LastUsedSource");
+    return ERROR_SUCCESS;
+}
+static WINAPI UINT tt_MsiSourceListForceResolutionExW(const WCHAR *code, const WCHAR *sid, int ctx, DWORD opts)
+{
+    ustr cw, sw;
+    if (!probe_wstr(code, cw)) return ERROR_INVALID_PARAMETER;
+    if (sid && !probe_wstr(sid, sw)) return ERROR_INVALID_PARAMETER;
+    return sl_force_resolution_ex_impl(cw, sw, ctx, opts);
+}
+static WINAPI UINT tt_MsiSourceListForceResolutionExA(const char *code, const char *sid, int ctx, DWORD opts)
+{
+    std::string ca, sa;
+    if (!probe_astr(code, ca)) return ERROR_INVALID_PARAMETER;
+    if (sid && !probe_astr(sid, sa)) return ERROR_INVALID_PARAMETER;
+    return sl_force_resolution_ex_impl(ansi_to_u16(ca.c_str()), sid ? ansi_to_u16(sa.c_str()) : ustr(), ctx, opts);
+}
+static UINT sl_clear_media_disk_impl(const ustr &code, const ustr &sid, int ctx, DWORD opts, DWORD id)
+{
+    if ((opts & ~SL_CODE_MASK) != 0) return ERROR_INVALID_PARAMETER;
+    HKEY_ root = nullptr;
+    ustr sl_key;
+    UINT r = sl_resolve_key(code, sid, ctx, opts, root, sl_key);
+    if (r) return r;
+    reg_delete_value(root, sl_key + u"\\Media", itos((long long)(int)id));
+    return ERROR_SUCCESS;
+}
+static WINAPI UINT tt_MsiSourceListClearMediaDiskW(const WCHAR *code, const WCHAR *sid, int ctx, DWORD opts, DWORD id)
+{
+    ustr cw, sw;
+    if (!probe_wstr(code, cw)) return ERROR_INVALID_PARAMETER;
+    if (sid && !probe_wstr(sid, sw)) return ERROR_INVALID_PARAMETER;
+    return sl_clear_media_disk_impl(cw, sw, ctx, opts, id);
+}
+static WINAPI UINT tt_MsiSourceListClearMediaDiskA(const char *code, const char *sid, int ctx, DWORD opts, DWORD id)
+{
+    std::string ca, sa;
+    if (!probe_astr(code, ca)) return ERROR_INVALID_PARAMETER;
+    if (sid && !probe_astr(sid, sa)) return ERROR_INVALID_PARAMETER;
+    return sl_clear_media_disk_impl(ansi_to_u16(ca.c_str()), sid ? ansi_to_u16(sa.c_str()) : ustr(), ctx, opts, id);
+}
+
+/* MsiGetProductCodeFromPackageCode: the installed product whose registered PackageCode is this one */
+static UINT product_of_package_code(const ustr &pkg, ustr &out)
+{
+    if (!valid_guid(pkg)) return ERROR_INVALID_PARAMETER;
+    std::vector<std::pair<ustr, bool>> prods = all_products_cached();   /* a copy: product_info reads the registry */
+    for (auto &pm : prods) {
+        ustr v;
+        if (product_info(pm.first, u"PackageCode", v) == ERROR_SUCCESS && ieq(v, pkg)) { out = pm.first; return ERROR_SUCCESS; }
+    }
+    return E_UNKNOWN_PRODUCT;
+}
+static WINAPI UINT tt_MsiGetProductCodeFromPackageCodeW(const WCHAR *pkg_code, WCHAR *prod_buf)
+{
+    ustr pk, pc;
+    if (!probe_wstr(pkg_code, pk) || !prod_buf || !tt_mem_writable(prod_buf, 39 * sizeof(WCHAR))) return ERROR_INVALID_PARAMETER;
+    UINT r = product_of_package_code(pk, pc);
+    if (r) { prod_buf[0] = 0; return r; }
+    size_t n = pc.size() < 38 ? pc.size() : 38;   /* a GUID and the terminator fit the 39 characters */
+    memcpy(prod_buf, pc.c_str(), n * sizeof(WCHAR));
+    prod_buf[n] = 0;
+    return ERROR_SUCCESS;
+}
+static WINAPI UINT tt_MsiGetProductCodeFromPackageCodeA(const char *pkg_code, char *prod_buf)
+{
+    std::string pa;
+    ustr pc;
+    if (!probe_astr(pkg_code, pa) || !prod_buf || !tt_mem_writable(prod_buf, 39)) return ERROR_INVALID_PARAMETER;
+    UINT r = product_of_package_code(ansi_to_u16(pa.c_str()), pc);
+    if (r) { prod_buf[0] = 0; return r; }
+    size_t n = pc.size() < 38 ? pc.size() : 38;
+    for (size_t i = 0; i < n; i++) prod_buf[i] = (char)pc[i];   /* a GUID is ASCII */
+    prod_buf[n] = 0;
+    return ERROR_SUCCESS;
+}
+
+/* MsiInstallMissingFile: the feature of the product that holds the file (a File table name, short or long) is
+ * reinstalled with REINSTALLMODE_FILEMISSING, which puts back the product's files that are gone */
+static UINT install_missing_file(const ustr &code, const ustr &file)
+{
+    if (!valid_guid(code) || file.empty()) return ERROR_INVALID_PARAMETER;
+    if (!product_registered(code)) return E_UNKNOWN_PRODUCT;
+    UINT err = 0;
+    ustr pkg = product_maintenance_package(code, err);
+    if (pkg.empty()) return err ? err : E_INSTALL_SOURCE_ABSENT;
+    Ptr<Database> db(new (std::nothrow) Database());
+    if (!db) return 14 /* ERROR_OUTOFMEMORY */;
+    if (db->open(pkg, 0, ustr())) return E_INSTALL_PACKAGE_OPEN_FAILED;
+    size_t s = file.find_last_of(u"\\/");
+    ustr name = s == ustr::npos ? file : file.substr(s + 1);
+    std::vector<Ptr<Record>> files, fcs;
+    if (db->run(u"SELECT `FileName`, `Component_` FROM `File`", nullptr, &files)) return ERROR_FILE_NOT_FOUND;
+    ustr comp;
+    for (auto &r : files) {
+        ustr fn = r->str(1);
+        size_t bar = fn.find(u'|');
+        if (ieq(fn.substr(0, bar), name) || (bar != ustr::npos && ieq(fn.substr(bar + 1), name))) { comp = r->str(2); break; }
+    }
+    if (comp.empty()) return ERROR_FILE_NOT_FOUND;
+    if (db->run(u"SELECT `Feature_`, `Component_` FROM `FeatureComponents`", nullptr, &fcs)) return E_BAD_CONFIGURATION;
+    for (auto &r : fcs)
+        if (r->str(2) == comp) {
+            ustr feature = r->str(1);
+            db = Ptr<Database>();   /* the reinstallation opens the package itself */
+            return tt_MsiReinstallFeatureW(wc(code), wc(feature), 0x2 /* REINSTALLMODE_FILEMISSING */);
+        }
+    return E_BAD_CONFIGURATION;
+}
+static WINAPI UINT tt_MsiInstallMissingFileW(const WCHAR *prod_code, const WCHAR *file)
+{
+    ustr p, f;
+    if (!probe_wstr(prod_code, p) || !probe_wstr(file, f)) return ERROR_INVALID_PARAMETER;
+    return install_missing_file(p, f);
+}
+static WINAPI UINT tt_MsiInstallMissingFileA(const char *prod_code, const char *file)
+{
+    std::string p, f;
+    if (!probe_astr(prod_code, p) || !probe_astr(file, f)) return ERROR_INVALID_PARAMETER;
+    return install_missing_file(ansi_to_u16(p.c_str()), ansi_to_u16(f.c_str()));
+}
+
+/* MsiNotifySidChange: a user's SID changed (a domain migration): the installer's per-user data (UserData\<SID>,
+ * Managed\<SID>) moves to the new SID */
+static bool sid_string_ok(const ustr &s)
+{
+    void *psid = nullptr;
+    if (s.empty() || !api<BOOL (WINAPI *)(const WCHAR *, void **)>("advapi32", "ConvertStringSidToSidW")(wc(s), &psid)) return false;
+    api<void *(WINAPI *)(void *)>("kernel32", "LocalFree")(psid);
+    return true;
+}
+static UINT notify_sid_change(const ustr &old_sid, const ustr &new_sid)
+{
+    if (!sid_string_ok(old_sid) || !sid_string_ok(new_sid)) return ERROR_INVALID_PARAMETER;
+    if (ieq(old_sid, new_sid)) return ERROR_SUCCESS;
+    static const char16_t *const parents[] = { u"Software\\Microsoft\\Windows\\CurrentVersion\\Installer\\UserData",
+                                               u"Software\\Microsoft\\Windows\\CurrentVersion\\Installer\\Managed" };
+    for (const char16_t *parent : parents) {
+        if (!reg_key_exists(reg_root(2), ustr(parent) + u"\\" + old_sid)) continue;
+        HKEY_ h = nullptr;
+        if (api<open_t>("advapi32", "RegOpenKeyExW")(reg_root(2), (const WCHAR *)parent, 0, 0xF003F | REG_VIEW64, &h))
+            return E_FUNCTION_FAILED;
+        LONG e = api<LONG (WINAPI *)(HKEY_, const WCHAR *, const WCHAR *)>("advapi32", "RegRenameKey")(h, wc(old_sid), wc(new_sid));
+        close_key(h);
+        if (e) return E_FUNCTION_FAILED;   /* also: the new SID has data of its own already */
+    }
+    return ERROR_SUCCESS;
+}
+static WINAPI UINT tt_MsiNotifySidChangeW(const WCHAR *old_sid, const WCHAR *new_sid)
+{
+    ustr o, n;
+    if (!probe_wstr(old_sid, o) || !probe_wstr(new_sid, n)) return ERROR_INVALID_PARAMETER;
+    return notify_sid_change(o, n);
+}
+static WINAPI UINT tt_MsiNotifySidChangeA(const char *old_sid, const char *new_sid)
+{
+    std::string o, n;
+    if (!probe_astr(old_sid, o) || !probe_astr(new_sid, n)) return ERROR_INVALID_PARAMETER;
+    return notify_sid_change(ansi_to_u16(o.c_str()), ansi_to_u16(n.c_str()));
+}
 struct PATCHSEQ_ { const WCHAR *data; int type; DWORD order; UINT status; };
 struct PATCHSEQA_ { const char *data; int type; DWORD order; UINT status; };
 
@@ -4200,6 +4371,11 @@ TT_EXPORTS("msi", msi_product,
     TT_X(MsiSourceListEnumSourcesW), TT_X(MsiSourceListEnumSourcesA),
     TT_X(MsiSourceListEnumMediaDisksW), TT_X(MsiSourceListEnumMediaDisksA),
     TT_X(MsiSourceListForceResolutionW), TT_X(MsiSourceListForceResolutionA),
+    TT_X(MsiSourceListForceResolutionExW), TT_X(MsiSourceListForceResolutionExA),
+    TT_X(MsiSourceListClearMediaDiskW), TT_X(MsiSourceListClearMediaDiskA),
+    TT_X(MsiGetProductCodeFromPackageCodeW), TT_X(MsiGetProductCodeFromPackageCodeA),
+    TT_X(MsiInstallMissingFileW), TT_X(MsiInstallMissingFileA),
+    TT_X(MsiNotifySidChangeW), TT_X(MsiNotifySidChangeA),
     TT_X(MsiDetermineApplicablePatchesW), TT_X(MsiDetermineApplicablePatchesA), TT_X(MsiDeterminePatchSequenceW), TT_X(MsiDeterminePatchSequenceA),
     TT_X(MsiGetPatchInfoExW), TT_X(MsiGetPatchInfoExA), TT_X(MsiGetPatchInfoW), TT_X(MsiGetPatchInfoA),
     TT_X(MsiGetPatchFileListW), TT_X(MsiGetPatchFileListA),

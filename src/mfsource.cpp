@@ -698,6 +698,114 @@ static WINAPI HRESULT tt_MFCreateMFByteStreamOnStreamEx(tt::IUnknown *punk, IMFB
     return hr;
 }
 
+/* ------------------------------------------------------------------ an IStream over a byte stream */
+
+namespace {
+constexpr GUID IID_ISequentialStream_mf = { 0x0c733a30, 0x2a1c, 0x11ce, { 0xad, 0xe5, 0x00, 0xaa, 0x00, 0x44, 0x77, 0x3d } };
+constexpr HRESULT STG_E_INVALIDFUNCTION_ = (HRESULT)0x80030001, STG_E_INVALIDPOINTER_ = (HRESULT)0x80030009;
+/* MFCreateStreamOnMFByteStream: every call goes to the byte stream (its position is the stream's); a direct-mode
+ * stream: Commit flushes, Revert does nothing, no region locks, no clones */
+class ByteStreamIStream final : public tt::Com<ByteStreamIStream, IStream_> {
+    IMFByteStream_ *bs_;
+public:
+    explicit ByteStreamIStream(IMFByteStream_ *bs) : bs_(bs) { bs->AddRef(); }
+    ~ByteStreamIStream() { bs_->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IStream_, &IID_ISequentialStream_mf }); }
+    HRESULT WINAPI Read(void *buf, ULONG n, ULONG *got) override
+    {
+        if (!buf || (got && !tt_mem_writable(got, sizeof *got))) return STG_E_INVALIDPOINTER_;
+        ULONG done = 0;
+        HRESULT hr = bs_->Read((BYTE *)buf, n, &done);
+        if (got) *got = hr < 0 ? 0 : done;
+        return hr < 0 ? hr : S_OK;
+    }
+    HRESULT WINAPI Write(const void *buf, ULONG n, ULONG *written) override
+    {
+        if (!buf || (written && !tt_mem_writable(written, sizeof *written))) return STG_E_INVALIDPOINTER_;
+        ULONG done = 0;
+        HRESULT hr = bs_->Write((const BYTE *)buf, n, &done);
+        if (written) *written = hr < 0 ? 0 : done;
+        return hr < 0 ? hr : S_OK;
+    }
+    HRESULT WINAPI Seek(int64_t move, DWORD origin, uint64_t *newpos) override
+    {
+        if (newpos && !tt_mem_writable(newpos, sizeof *newpos)) return STG_E_INVALIDPOINTER_;
+        QWORD base = 0;
+        HRESULT hr = S_OK;
+        if (origin == 1 /* STREAM_SEEK_CUR */) hr = bs_->GetCurrentPosition(&base);
+        else if (origin == 2 /* STREAM_SEEK_END */) hr = bs_->GetLength(&base);
+        else if (origin != 0 /* STREAM_SEEK_SET */) return STG_E_INVALIDFUNCTION_;
+        if (hr < 0) return hr;
+        if (move < 0 && (QWORD)-(move + 1) >= base) return STG_E_INVALIDFUNCTION_;   /* before the start */
+        QWORD pos = base + (QWORD)move;
+        hr = bs_->SetCurrentPosition(pos);
+        if (hr < 0) return hr;
+        if (newpos) *newpos = pos;
+        return S_OK;
+    }
+    HRESULT WINAPI SetSize(uint64_t size) override { return bs_->SetLength(size); }
+    HRESULT WINAPI CopyTo(IStream_ *dst, uint64_t cb, uint64_t *read, uint64_t *written) override
+    {
+        if (!dst || (read && !tt_mem_writable(read, sizeof *read)) || (written && !tt_mem_writable(written, sizeof *written)))
+            return STG_E_INVALIDPOINTER_;
+        BYTE chunk[16384];
+        uint64_t total_r = 0, total_w = 0;
+        HRESULT hr = S_OK;
+        while (total_r < cb) {
+            ULONG want = (ULONG)(cb - total_r < sizeof chunk ? cb - total_r : sizeof chunk), got = 0, put = 0;
+            hr = bs_->Read(chunk, want, &got);
+            if (hr < 0 || !got) break;
+            total_r += got;
+            hr = dst->Write(chunk, got, &put);
+            total_w += put;
+            if (hr < 0 || put < got) break;
+        }
+        if (read) *read = total_r;
+        if (written) *written = total_w;
+        return hr < 0 ? hr : S_OK;
+    }
+    HRESULT WINAPI Commit(DWORD) override { return bs_->Flush(); }
+    HRESULT WINAPI Revert() override { return S_OK; }
+    HRESULT WINAPI LockRegion(uint64_t, uint64_t, DWORD) override { return STG_E_INVALIDFUNCTION_; }
+    HRESULT WINAPI UnlockRegion(uint64_t, uint64_t, DWORD) override { return STG_E_INVALIDFUNCTION_; }
+    HRESULT WINAPI Stat(STATSTG_ *st, DWORD) override
+    {
+        if (!st || !tt_mem_writable(st, sizeof *st)) return STG_E_INVALIDPOINTER_;
+        DWORD caps = 0;
+        QWORD len = 0;
+        HRESULT hr = bs_->GetCapabilities(&caps);
+        if (hr >= 0) hr = bs_->GetLength(&len);
+        if (hr < 0) return hr;
+        memset(st, 0, sizeof *st);
+        st->type = 2 /* STGTY_STREAM */;
+        st->cbSize = len;
+        st->grfMode = (caps & 2 /* MFBYTESTREAM_IS_WRITABLE */) ? ((caps & 1) ? 2 /* STGM_READWRITE */ : 1 /* STGM_WRITE */) : 0 /* STGM_READ */;
+        return S_OK;
+    }
+    HRESULT WINAPI Clone(IStream_ **out) override
+    {
+        if (out && tt_mem_writable(out, sizeof *out)) *out = nullptr;
+        return E_NOTIMPL;
+    }
+};
+}   /* namespace */
+
+static WINAPI HRESULT tt_MFCreateStreamOnMFByteStreamEx(IMFByteStream_ *bs, const GUID *riid, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+    *out = nullptr;
+    if (!bs || !tt_mem_readable(bs, sizeof(void *)) || !riid || !tt_mem_readable(riid, sizeof *riid)) return E_POINTER;
+    ByteStreamIStream *s = new (std::nothrow) ByteStreamIStream(bs);
+    if (!s) return E_OUTOFMEMORY;
+    HRESULT hr = s->QueryInterface(*riid, out);
+    s->Release();
+    return hr;
+}
+static WINAPI HRESULT tt_MFCreateStreamOnMFByteStream(IMFByteStream_ *bs, IStream_ **out)
+{
+    return tt_MFCreateStreamOnMFByteStreamEx(bs, &IID_IStream_, (void **)out);
+}
+
 /* outside anonymous namespace: Titania calls methods on underlying application-supplied property stores */
 struct IPropertyStore_bs : tt::IUnknown {
     virtual HRESULT WINAPI GetCount(DWORD *n) = 0;
@@ -2150,6 +2258,45 @@ static WINAPI HRESULT tt_MFRegisterLocalByteStreamHandler(const WCHAR *extension
     return S_OK;
 }
 
+/* the process-local handlers MFRegisterLocal{Scheme,ByteStream}Handler added: any, or one for a scheme / MIME type */
+static WINAPI HRESULT tt_MFHasLocallyRegisteredByteStreamHandlers(BOOL *has)
+{
+    if (!has || !tt_mem_writable(has, sizeof *has)) return E_POINTER;
+    tt::ScopedLock l(local_handlers_lock);
+    *has = !local_bytestream_handlers.empty();
+    return S_OK;
+}
+static WINAPI HRESULT tt_MFHasLocallyRegisteredSchemeHandlers(BOOL *has)
+{
+    if (!has || !tt_mem_writable(has, sizeof *has)) return E_POINTER;
+    tt::ScopedLock l(local_handlers_lock);
+    *has = !local_scheme_handlers.empty();
+    return S_OK;
+}
+static WINAPI HRESULT tt_MFIsLocallyRegisteredMimeType(const WCHAR *mime, BOOL *reg)
+{
+    if (!reg || !tt_mem_writable(reg, sizeof *reg)) return E_POINTER;
+    *reg = FALSE;
+    size_t n = 0;
+    if (!mime || !tt_safe_cwcsnlen(mime, 4096, &n)) return E_POINTER;
+    tt::ScopedLock l(local_handlers_lock);
+    for (const auto &h : local_bytestream_handlers)
+        if (wstr_ieq(h.mime.data(), h.mime.size(), mime, n)) { *reg = TRUE; break; }
+    return S_OK;
+}
+static WINAPI HRESULT tt_MFIsLocallyRegisteredSchemeHandler(const WCHAR *scheme, BOOL *reg)
+{
+    if (!reg || !tt_mem_writable(reg, sizeof *reg)) return E_POINTER;
+    *reg = FALSE;
+    size_t n = 0;
+    if (!scheme || !tt_safe_cwcsnlen(scheme, 4096, &n)) return E_POINTER;
+    if (n && scheme[n - 1] == ':') n--;   /* registered without the colon */
+    tt::ScopedLock l(local_handlers_lock);
+    for (const auto &h : local_scheme_handlers)
+        if (wstr_ieq(h.scheme.data(), h.scheme.size(), scheme, n)) { *reg = TRUE; break; }
+    return S_OK;
+}
+
 void tt_mf_copy_local_handlers(bool schemes, void (*cb)(const WCHAR *, void *), void *ctx)
 {
     std::vector<std::vector<WCHAR>> items;
@@ -2199,4 +2346,7 @@ TT_EXPORTS("mfplat", mfplat_source,
     TT_X(MFCreateSourceResolver), TT_X(MFCreateFile), TT_X(MFCreatePresentationDescriptor), TT_X(MFCreateStreamDescriptor),
     TT_X(MFCreateMFByteStreamOnStream), TT_X(MFCreateMFByteStreamOnStreamEx), TT_X(MFCreateMFByteStreamWrapper),
     TT_X(MFCreateTempFile), TT_X(MFBeginCreateFile), TT_X(MFEndCreateFile), TT_X(MFCancelCreateFile),
-    TT_X(MFRegisterLocalSchemeHandler), TT_X(MFRegisterLocalByteStreamHandler))
+    TT_X(MFRegisterLocalSchemeHandler), TT_X(MFRegisterLocalByteStreamHandler),
+    TT_X(MFHasLocallyRegisteredByteStreamHandlers), TT_X(MFHasLocallyRegisteredSchemeHandlers),
+    TT_X(MFIsLocallyRegisteredMimeType), TT_X(MFIsLocallyRegisteredSchemeHandler),
+    TT_X(MFCreateStreamOnMFByteStream), TT_X(MFCreateStreamOnMFByteStreamEx))

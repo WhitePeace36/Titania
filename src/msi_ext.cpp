@@ -1519,7 +1519,7 @@ static WINAPI HRESULT tt_MsiGetFileSignatureInformationA(const char *path, DWORD
     return get_file_sig_info_impl(ansi_to_u16(pa.c_str()), flags, pp_cert, hash_buf, hash_len);
 }
 
-/* ================================================================== Win11 / Server 2025 MSI exports (29) */
+/* ================================================================== Win11 / Server 2025 MSI exports (the rest are with their siblings: msi_product.cpp, msi_package.cpp) */
 
 namespace {
 constexpr UINT MSI_ERR_UNKNOWN_PRODUCT = 1605;
@@ -1638,24 +1638,6 @@ static WINAPI UINT tt_MsiExtractPatchXMLDataA(const char *patch_path, DWORD rese
     return MSI_ERR_PATCH_FMT;
 }
 
-static WINAPI UINT tt_MsiGetProductCodeFromPackageCodeW(const WCHAR *pkg_code, WCHAR *prod_buf)
-{
-    ustr pk;
-    if (!probe_wstr(pkg_code, pk) || pk.empty() || !prod_buf || !tt_mem_writable(prod_buf, 39 * sizeof(WCHAR)))
-        return ERROR_INVALID_PARAMETER;
-    prod_buf[0] = 0;
-    return MSI_ERR_UNKNOWN_PRODUCT;
-}
-
-static WINAPI UINT tt_MsiGetProductCodeFromPackageCodeA(const char *pkg_code, char *prod_buf)
-{
-    std::string pk;
-    if (!probe_astr(pkg_code, pk) || pk.empty() || !prod_buf || !tt_mem_writable(prod_buf, 39))
-        return ERROR_INVALID_PARAMETER;
-    prod_buf[0] = 0;
-    return MSI_ERR_UNKNOWN_PRODUCT;
-}
-
 static WINAPI UINT tt_MsiGetProductInfoFromScriptW(const WCHAR *script_file, WCHAR *prod_buf, WORD *lang,
                                                     DWORD *ver, WCHAR *name_buf, DWORD *name_cch,
                                                     WCHAR *pkg_buf, DWORD *pkg_cch)
@@ -1676,39 +1658,7 @@ static WINAPI UINT tt_MsiGetProductInfoFromScriptA(const char *script_file, char
     return ERROR_FILE_NOT_FOUND;
 }
 
-static WINAPI UINT tt_MsiInstallMissingFileW(const WCHAR *prod_code, const WCHAR *file)
-{
-    ustr p, f;
-    if (!probe_wstr(prod_code, p) || p.empty() || !probe_wstr(file, f) || f.empty())
-        return ERROR_INVALID_PARAMETER;
-    return MSI_ERR_UNKNOWN_PRODUCT;
-}
-
-static WINAPI UINT tt_MsiInstallMissingFileA(const char *prod_code, const char *file)
-{
-    std::string p, f;
-    if (!probe_astr(prod_code, p) || p.empty() || !probe_astr(file, f) || f.empty())
-        return ERROR_INVALID_PARAMETER;
-    return MSI_ERR_UNKNOWN_PRODUCT;
-}
-
 static WINAPI UINT tt_MsiInvalidateFeatureCache(void) { return ERROR_SUCCESS; }
-
-static WINAPI UINT tt_MsiNotifySidChangeW(const WCHAR *old_sid, const WCHAR *new_sid)
-{
-    ustr o, n;
-    if (!probe_wstr(old_sid, o) || o.empty() || !probe_wstr(new_sid, n) || n.empty())
-        return ERROR_INVALID_PARAMETER;
-    return ERROR_SUCCESS;
-}
-
-static WINAPI UINT tt_MsiNotifySidChangeA(const char *old_sid, const char *new_sid)
-{
-    std::string o, n;
-    if (!probe_astr(old_sid, o) || o.empty() || !probe_astr(new_sid, n) || n.empty())
-        return ERROR_INVALID_PARAMETER;
-    return ERROR_SUCCESS;
-}
 
 static WINAPI UINT tt_MsiProcessAdvertiseScriptW(const WCHAR *script_file, const WCHAR *icon_folder,
                                                   HANDLE reg_data, BOOL shortcuts, BOOL remove_items)
@@ -1732,47 +1682,6 @@ static WINAPI UINT tt_MsiSetOfflineContextW(ULONG64 flags)
 {
     (void)flags;
     return ERROR_SUCCESS;
-}
-
-static WINAPI UINT tt_MsiSourceListClearMediaDiskW(const WCHAR *prod_code, const WCHAR *user_sid,
-                                                    DWORD ctx, DWORD options, DWORD disk_id)
-{
-    (void)user_sid; (void)ctx; (void)options; (void)disk_id;
-    ustr p;
-    if (!probe_wstr(prod_code, p) || p.empty()) return ERROR_INVALID_PARAMETER;
-    return MSI_ERR_UNKNOWN_PRODUCT;
-}
-
-static WINAPI UINT tt_MsiSourceListClearMediaDiskA(const char *prod_code, const char *user_sid,
-                                                    DWORD ctx, DWORD options, DWORD disk_id)
-{
-    (void)user_sid; (void)ctx; (void)options; (void)disk_id;
-    std::string p;
-    if (!probe_astr(prod_code, p) || p.empty()) return ERROR_INVALID_PARAMETER;
-    return MSI_ERR_UNKNOWN_PRODUCT;
-}
-
-static WINAPI UINT tt_MsiSourceListForceResolutionExW(const WCHAR *prod_code, const WCHAR *user_sid,
-                                                       DWORD ctx, DWORD options)
-{
-    (void)user_sid; (void)ctx; (void)options;
-    ustr p;
-    if (!probe_wstr(prod_code, p) || p.empty()) return ERROR_INVALID_PARAMETER;
-    return MSI_ERR_UNKNOWN_PRODUCT;
-}
-
-static WINAPI UINT tt_MsiSourceListForceResolutionExA(const char *prod_code, const char *user_sid,
-                                                       DWORD ctx, DWORD options)
-{
-    (void)user_sid; (void)ctx; (void)options;
-    std::string p;
-    if (!probe_astr(prod_code, p) || p.empty()) return ERROR_INVALID_PARAMETER;
-    return MSI_ERR_UNKNOWN_PRODUCT;
-}
-
-static WINAPI UINT tt_MsiVerifyDiskSpace(DWORD hInstall)
-{
-    return hInstall ? ERROR_SUCCESS : ERROR_INVALID_HANDLE;
 }
 
 static WINAPI UINT tt_QueryInstanceCount(const WCHAR *prod_code, DWORD *count)
@@ -1799,15 +1708,10 @@ TT_EXPORTS("msi", msi_ext,
     TT_X(MsiConfigureFeatureFromDescriptorA), TT_X(MsiConfigureFeatureFromDescriptorW),
     TT_X(MsiDeleteUserDataA), TT_X(MsiDeleteUserDataW),
     TT_X(MsiExtractPatchXMLDataA), TT_X(MsiExtractPatchXMLDataW),
-    TT_X(MsiGetProductCodeFromPackageCodeA), TT_X(MsiGetProductCodeFromPackageCodeW),
     TT_X(MsiGetProductInfoFromScriptA), TT_X(MsiGetProductInfoFromScriptW),
-    TT_X(MsiInstallMissingFileA), TT_X(MsiInstallMissingFileW),
     TT_X(MsiInvalidateFeatureCache),
-    TT_X(MsiNotifySidChangeA), TT_X(MsiNotifySidChangeW),
     TT_X(MsiProcessAdvertiseScriptA), TT_X(MsiProcessAdvertiseScriptW),
     TT_X(MsiQueryFeatureStateFromDescriptorA), TT_X(MsiQueryFeatureStateFromDescriptorW),
     TT_X(MsiReinstallFeatureFromDescriptorA), TT_X(MsiReinstallFeatureFromDescriptorW),
     TT_X(MsiSetOfflineContextW),
-    TT_X(MsiSourceListClearMediaDiskA), TT_X(MsiSourceListClearMediaDiskW),
-    TT_X(MsiSourceListForceResolutionExA), TT_X(MsiSourceListForceResolutionExW),
-    TT_X(MsiVerifyDiskSpace), TT_X(QueryInstanceCount))
+    TT_X(QueryInstanceCount))

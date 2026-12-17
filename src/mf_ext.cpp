@@ -2884,7 +2884,6 @@ static WINAPI void *tt_MFGetCallStackTracingWeakReference(void) { return nullptr
 static WINAPI BOOL tt_MFCanEnableHWDRMByDefault(void) { return FALSE; }
 static WINAPI HRESULT tt_MFCheckEnabledViaAppService(void *a1, void *a2, BOOL *enabled)
 { (void)a1; (void)a2; if (!enabled || !tt_mem_writable(enabled, sizeof *enabled)) return E_POINTER; *enabled = FALSE; return S_OK; }
-static WINAPI HRESULT tt_MFClearLocalMFTs(void) { return S_OK; }
 static WINAPI HRESULT tt_MFInvalidateMFTEnumCache(void) { return S_OK; }
 static WINAPI DWORD tt_MFGetPlatformFlags(void) { return 0; }
 static WINAPI HRESULT tt_MFSetMinimumMemoryAlignment(DWORD align)
@@ -2919,23 +2918,6 @@ static WINAPI HRESULT tt_MFGetContentProtectionSystemCLSID(const GUID *sys_id, G
     memset(clsid, 0, sizeof *clsid);
     if (!sys_id || !tt_mem_readable(sys_id, sizeof *sys_id)) return E_POINTER;
     return (HRESULT)0x80040154u; /* REGDB_E_CLASSNOTREG */
-}
-
-static WINAPI HRESULT tt_MFHasLocallyRegisteredByteStreamHandlers(BOOL *has)
-{ if (!has || !tt_mem_writable(has, sizeof *has)) return E_POINTER; *has = FALSE; return S_OK; }
-static WINAPI HRESULT tt_MFHasLocallyRegisteredSchemeHandlers(BOOL *has)
-{ if (!has || !tt_mem_writable(has, sizeof *has)) return E_POINTER; *has = FALSE; return S_OK; }
-static WINAPI HRESULT tt_MFIsLocallyRegisteredMimeType(const WCHAR *mime, BOOL *reg)
-{
-    if (!reg || !tt_mem_writable(reg, sizeof *reg)) return E_POINTER;
-    *reg = FALSE;
-    return mime ? S_OK : E_POINTER;
-}
-static WINAPI HRESULT tt_MFIsLocallyRegisteredSchemeHandler(const WCHAR *scheme, BOOL *reg)
-{
-    if (!reg || !tt_mem_writable(reg, sizeof *reg)) return E_POINTER;
-    *reg = FALSE;
-    return scheme ? S_OK : E_POINTER;
 }
 
 static WINAPI HRESULT tt_MFGetSupportedMimeTypes(PROPVARIANT *pv)
@@ -3068,16 +3050,6 @@ static WINAPI HRESULT tt_MFCreateMFByteStreamOnIStreamWithFlags(void *istream, D
     return fn ? fn(istream, out) : E_NOTIMPL;
 }
 
-static WINAPI HRESULT tt_MFCreateStreamOnMFByteStream(void *bs, void **out)
-{
-    if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-    *out = nullptr;
-    return bs ? E_NOTIMPL : E_POINTER;
-}
-
-static WINAPI HRESULT tt_MFCreateStreamOnMFByteStreamEx(void *bs, const GUID *riid, void **out)
-{ (void)riid; return tt_MFCreateStreamOnMFByteStream(bs, out); }
-
 static WINAPI HRESULT tt_MFCreateReusableByteStream(void *bs, void **out)
 {
     if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -3153,8 +3125,7 @@ TT_EXPORTS("mfplat", mfplat_ext,
     /* Win11 / Server 2025 completion (61) */
     TT_X(MFCallStackTracingClearSnapshot), TT_X(MFCallStackTracingLogSessionErrors),
     TT_X(MFCallStackTracingRestoreSnapshot), TT_X(MFCallStackTracingTakeSnapshot),
-    TT_X(MFCanEnableHWDRMByDefault), TT_X(MFCheckEnabledViaAppService), TT_X(MFClearLocalMFTs),
-    TT_X(MFCombineSamples), TT_X(MFCreate2DMediaBufferOn1DMediaBuffer), TT_X(MFCreateAlignedSharedMemoryBuffer),
+    TT_X(MFCanEnableHWDRMByDefault), TT_X(MFCheckEnabledViaAppService), TT_X(MFCombineSamples), TT_X(MFCreate2DMediaBufferOn1DMediaBuffer), TT_X(MFCreateAlignedSharedMemoryBuffer),
     TT_X(MFCreateByteStreamHandlerAppServiceActivate), TT_X(MFCreateByteStreamHandlerInprocActivate),
     TT_X(MFCreateContentDecryptorContext), TT_X(MFCreateContentProtectionDevice),
     TT_X(MFCreateDXGICrossAdapterBuffer), TT_X(MFCreateEMEStoreObject), TT_X(MFCreateFileFromHandle),
@@ -3167,15 +3138,12 @@ TT_EXPORTS("mfplat", mfplat_ext,
     TT_X(MFCreateReusableByteStream), TT_X(MFCreateReusableByteStreamWithSharedLock),
     TT_X(MFCreateSecureBufferAllocator), TT_X(MFCreateSharedMemoryMediaBufferFromMediaType),
     TT_X(MFCreateSourceResolverInternal), TT_X(MFCreateStagingSurfaceWrapper),
-    TT_X(MFCreateStreamOnMFByteStream), TT_X(MFCreateStreamOnMFByteStreamEx),
     TT_X(MFCreateTelemetrySession), TT_X(MFCreateVideoDecryptorContext),
     TT_X(MFCreateWICBitmapBuffer), TT_X(MFCreateWICDecoderProxy),
     TT_X(MFEnumLocalMFTRegistrations), TT_X(MFGetCallStackTracingWeakReference),
     TT_X(MFGetContentProtectionSystemCLSID), TT_X(MFGetDXGIDeviceManageMode), TT_X(MFGetPlatformFlags),
     TT_X(MFGetSupportedMimeTypes), TT_X(MFGetSupportedSchemes),
-    TT_X(MFHasLocallyRegisteredByteStreamHandlers), TT_X(MFHasLocallyRegisteredSchemeHandlers),
     TT_X(MFInvalidateMFTEnumCache), TT_X(MFIsBottomUpFormat), TT_X(MFIsContentProtectionDeviceSupported),
-    TT_X(MFIsLocallyRegisteredMimeType), TT_X(MFIsLocallyRegisteredSchemeHandler),
     TT_X(MFSetMinimumMemoryAlignment), TT_X(MFSetWindowForContentProtection),
     TT_X(MFSplitSample), TT_X(MFWrapSocket),
     TT_X(MFSerializePresentationDescriptor), TT_X(MFDeserializePresentationDescriptor),

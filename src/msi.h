@@ -537,6 +537,7 @@ UINT r_set_target(DWORD rh, const ustr &dir, const ustr &path);
 UINT r_comp_state(DWORD rh, const ustr &c, int *inst, int *act, bool feature);
 UINT r_set_state(DWORD rh, const ustr &c, int state, bool feature);
 UINT r_install_level(DWORD rh, int level);
+UINT r_verify_disk_space(DWORD rh);
 BOOL r_get_mode(DWORD rh, int mode);
 UINT r_set_mode(DWORD rh, int mode, BOOL on);
 WORD r_language(DWORD rh);

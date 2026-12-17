@@ -4407,6 +4407,34 @@ static WINAPI UINT tt_MsiEnumComponentCostsA(DWORD h, const char *c, DWORD idx, 
     if (r) return r;
     return copy_out_a(drv, drive, len);
 }
+/* MsiVerifyDiskSpace: the files of the components to be installed locally, per target volume, against the free space
+ * there (costing must have begun: CostInitialize); 112 ERROR_DISK_FULL when a volume is short */
+static UINT verify_disk_space(Package *p)
+{
+    std::map<ustr, uint64_t> need;   /* volume root ("C:\\") -> bytes */
+    {
+        tt::ScopedLock l(p->lock);
+        if (!p->cost_initialized) return E_INVALID_HANDLE_STATE;
+        for (const auto &ckv : p->comps) {
+            if (ckv.second.action != IS_LOCAL) continue;
+            ustr t = p->target_path(ckv.second.dir);
+            if (t.size() < 3 || t[1] != u':' || t[2] != u'\\') continue;   /* UNC targets: not a local volume */
+            need[upper(t.substr(0, 3))] += (uint64_t)comp_cost_sectors(p, ckv.first) * 512u;
+        }
+    }
+    auto free_space = api<BOOL (WINAPI *)(const WCHAR *, uint64_t *, uint64_t *, uint64_t *)>("kernel32", "GetDiskFreeSpaceExW");
+    for (const auto &v : need) {
+        uint64_t avail = 0;
+        if (v.second && free_space(wc(v.first), &avail, nullptr, nullptr) && avail < v.second) return 112 /* ERROR_DISK_FULL */;
+    }
+    return ERROR_SUCCESS;
+}
+static WINAPI UINT tt_MsiVerifyDiskSpace(DWORD h)
+{
+    if (DWORD rh = remote_of(h, O_PACKAGE)) return r_verify_disk_space(rh);
+    Ptr<Package> p = pkg(h);
+    return p ? verify_disk_space(p.get()) : ERROR_INVALID_HANDLE;
+}
 static WINAPI UINT tt_MsiGetFeatureInfoW(DWORD h, const WCHAR *f, DWORD *attrs, WCHAR *title, DWORD *tlen, WCHAR *help, DWORD *hlen)
 {
     ustr fw;
@@ -4537,6 +4565,6 @@ TT_EXPORTS("msi", msi_package,
     TT_X(MsiSetComponentStateW), TT_X(MsiSetComponentStateA), TT_X(MsiSetFeatureStateW), TT_X(MsiSetFeatureStateA),
     TT_X(MsiSetFeatureAttributesW), TT_X(MsiSetFeatureAttributesA), TT_X(MsiSetInstallLevel),
     TT_X(MsiGetMode), TT_X(MsiSetMode), TT_X(MsiGetLanguage), TT_X(MsiProcessMessage),
-    TT_X(MsiGetFeatureCostW), TT_X(MsiGetFeatureCostA), TT_X(MsiEnumComponentCostsW), TT_X(MsiEnumComponentCostsA),
+    TT_X(MsiGetFeatureCostW), TT_X(MsiGetFeatureCostA), TT_X(MsiEnumComponentCostsW), TT_X(MsiEnumComponentCostsA), TT_X(MsiVerifyDiskSpace),
     TT_X(MsiGetFeatureInfoW), TT_X(MsiGetFeatureInfoA), TT_X(MsiGetFeatureValidStatesW), TT_X(MsiGetFeatureValidStatesA),
     TT_X(MsiGetProductPropertyW), TT_X(MsiGetProductPropertyA))

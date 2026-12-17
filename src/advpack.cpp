@@ -29,6 +29,8 @@
 #include <unordered_map>
 #include <vector>
 
+bool tt_builtin_stub_file(const char *unix_path);   /* src/builtin_programs.cpp */
+
 bool tt_host_protected(const WCHAR *dir);   /* shell_fileop.cpp: a folder no recursive delete empties ($HOME, the host's /, ...) */
 
 using msi::api;
@@ -2484,6 +2486,22 @@ bool match_key_prefix(const ustr &norm, const char16_t *prefix)
     return norm.size() == p.size() || norm[p.size()] == u'\\';
 }
 
+/* Windows Resource Protection guards the files Windows itself installs under %SystemRoot%: in Titania those are the
+ * builtins' files there (system32 / SysWOW64 stubs and images, which the loader recognises by content) */
+bool wrp_protected(const ustr &path)
+{
+    WCHAR full[MAX_PATH_];
+    DWORD n = k32<DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **)>("GetFullPathNameW")(wc(path), MAX_PATH_, full, nullptr);
+    if (!n || n >= MAX_PATH_) return false;
+    ustr f((const char16_t *)full, n), root = fold(win_dir()) + u"\\";
+    if (fold(f).compare(0, root.size(), root) != 0) return false;
+    tt::U8 u8(full);
+    char *u = u8.c_str() ? tt_win_to_unix(u8.c_str()) : nullptr;
+    bool r = u && tt_builtin_stub_file(u);
+    free(u);
+    return r;
+}
+
 WINAPI BOOL tt_SfcIsFileProtected(HANDLE rpc, const WCHAR *path)
 {
     (void)rpc;
@@ -2496,8 +2514,30 @@ WINAPI BOOL tt_SfcIsFileProtected(HANDLE rpc, const WCHAR *path)
         tt_set_last_error(0xC0000005u /* STATUS_ACCESS_VIOLATION */);
         return FALSE;
     }
+    if (!p.empty() && wrp_protected(p)) return TRUE;
     tt_set_last_error(ERR_FILE_NOT_FOUND);
     return FALSE;
+}
+
+/* the protected files of the system folder, sorted (system files do not come and go while a program runs) */
+std::vector<ustr> wrp_file_list()
+{
+    WCHAR b[MAX_PATH_] = {};
+    UINT n = k32<UINT (WINAPI *)(WCHAR *, UINT)>("GetSystemDirectoryW")(b, MAX_PATH_);
+    std::vector<ustr> out;
+    if (!n || n >= MAX_PATH_) return out;
+    ustr dir((const char16_t *)b, n);
+    WIN32_FIND_DATAW_ fd = {};
+    HANDLE hf = k32<HANDLE (WINAPI *)(const WCHAR *, void *)>("FindFirstFileW")(wc(join_path(dir, u"*")), &fd);
+    if (hf == (HANDLE)-1) return out;
+    do {
+        if (fd.dwFileAttributes & 0x10 /* FILE_ATTRIBUTE_DIRECTORY */) continue;
+        ustr full = join_path(dir, wz(fd.cFileName));
+        if (full.size() < MAX_PATH_ && wrp_protected(full)) out.push_back(full);
+    } while (k32<BOOL (WINAPI *)(HANDLE, void *)>("FindNextFileW")(hf, &fd));
+    k32<BOOL (WINAPI *)(HANDLE)>("FindClose")(hf);
+    std::sort(out.begin(), out.end(), [](const ustr &a, const ustr &c) { return fold(a) < fold(c); });
+    return out;
 }
 
 WINAPI BOOL tt_SfcIsKeyProtected(HKEY key, const WCHAR *sub, DWORD sam)
@@ -2544,11 +2584,17 @@ WINAPI BOOL tt_SfcIsKeyProtected(HKEY key, const WCHAR *sub, DWORD sam)
     return FALSE;
 }
 
+/* FileNumber: 0 starts the enumeration, each call returns one file and advances it */
 WINAPI BOOL tt_SfcGetNextProtectedFile(HANDLE rpc, PROTECTED_FILE_DATA_ *data)
 {
-    (void)rpc; (void)data;
-    tt_set_last_error(ERR_NO_MORE_FILES);
-    return FALSE;
+    (void)rpc;
+    if (!data || !tt_mem_writable(data, sizeof *data)) { tt_set_last_error(ERR_INVALID_PARAMETER); return FALSE; }
+    static const std::vector<ustr> files = wrp_file_list();
+    DWORD i = data->FileNumber;
+    if (i >= files.size()) { tt_set_last_error(ERR_NO_MORE_FILES); return FALSE; }
+    memcpy(data->FileName, files[i].c_str(), (files[i].size() + 1) * sizeof(WCHAR));   /* < MAX_PATH: wrp_file_list */
+    data->FileNumber = i + 1;
+    return TRUE;
 }
 
 WINAPI HANDLE tt_SfcConnectToServer(const WCHAR *server)

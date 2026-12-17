@@ -27,7 +27,7 @@ enum : uint32_t {
     OP_COMP_STATE, OP_SET_STATE, OP_INSTALL_LEVEL, OP_GET_MODE, OP_SET_MODE, OP_LANGUAGE, OP_MESSAGE, OP_FEATURE_COST,
     OP_ACTIVE_DB, OP_OPEN_VIEW, OP_VIEW_EXECUTE, OP_VIEW_FETCH, OP_VIEW_CLOSE, OP_VIEW_COLINFO, OP_VIEW_MODIFY,
     OP_VIEW_ERROR, OP_PRIMARY_KEYS, OP_PERSISTENT, OP_DB_STATE, OP_DB_COMMIT, OP_FORMAT, OP_SUMINFO, OP_SI_COUNT,
-    OP_SI_GET, OP_SI_SET, OP_SI_PERSIST, OP_CLOSE, OP_SOURCE_PATH,
+    OP_SI_GET, OP_SI_SET, OP_SI_PERSIST, OP_CLOSE, OP_SOURCE_PATH, OP_VERIFY_DISK,
 };
 /* OP_DONE status */
 enum : uint32_t { DONE_RAN = 0, DONE_NO_DLL, DONE_NO_EXPORT };
@@ -257,6 +257,11 @@ UINT r_comp_state(DWORD rh, const ustr &c, int *inst, int *act, bool feature)
 UINT r_set_state(DWORD rh, const ustr &c, int state, bool feature)
 {
     Wire q, a; q.u(OP_SET_STATE).u(rh).s(c).u(state).u(feature);
+    return rpc(q, a) ? a.gu() : (UINT)ERROR_INVALID_HANDLE;
+}
+UINT r_verify_disk_space(DWORD rh)
+{
+    Wire q, a; q.u(OP_VERIFY_DISK).u(rh);
     return rpc(q, a) ? a.gu() : (UINT)ERROR_INVALID_HANDLE;
 }
 UINT r_install_level(DWORD rh, int level)
@@ -542,6 +547,7 @@ static void serve(Session &s, DWORD hinst, Wire &q, Wire &a)
         a.u(mapi<UINT (WINAPI *)(DWORD, const WCHAR *, int)>(f ? "MsiSetFeatureStateW" : "MsiSetComponentStateW")(h, wc(c), st));
         break;
     }
+    case OP_VERIFY_DISK: a.u(mapi<UINT (WINAPI *)(DWORD)>("MsiVerifyDiskSpace")(h)); break;
     case OP_INSTALL_LEVEL: { int l = q.gi(); a.u(mapi<UINT (WINAPI *)(DWORD, int)>("MsiSetInstallLevel")(h, l)); break; }
     case OP_GET_MODE: { int m = q.gi(); a.u(mapi<BOOL (WINAPI *)(DWORD, int)>("MsiGetMode")(h, m)); break; }
     case OP_SET_MODE: { int m = q.gi(); BOOL on = q.gu(); a.u(mapi<UINT (WINAPI *)(DWORD, int, BOOL)>("MsiSetMode")(h, m, on)); break; }

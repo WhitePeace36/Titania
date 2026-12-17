@@ -1963,6 +1963,8 @@ static WINAPI HRESULT tt_MFTUnregisterLocal(tt::IUnknown *factory)
     HRESULT hr = unregister_local([factory](const Candidate &c) { return !factory || (c.factory && c.factory->p == factory); });
     return factory ? hr : S_OK;
 }
+/* every local MFT of the process goes (MFTUnregisterLocal(NULL)) */
+static WINAPI HRESULT tt_MFClearLocalMFTs(void) { return tt_MFTUnregisterLocal(nullptr); }
 /* the CLSID is passed by value */
 static WINAPI HRESULT tt_MFTUnregisterLocalByCLSID(GUID clsid)
 {
@@ -1977,5 +1979,5 @@ static WINAPI HRESULT tt_MFCreateTransformActivate(IMFActivate_ **out)
 }
 
 TT_EXPORTS("mfplat", mfplat_mft,
-    TT_X(MFTEnumEx), TT_X(MFTEnum2), TT_X(MFTEnum), TT_X(MFTGetInfo), TT_X(MFTRegisterLocal), TT_X(MFTUnregisterLocal),
+    TT_X(MFTEnumEx), TT_X(MFTEnum2), TT_X(MFTEnum), TT_X(MFTGetInfo), TT_X(MFTRegisterLocal), TT_X(MFTUnregisterLocal), TT_X(MFClearLocalMFTs),
     TT_X(MFTRegisterLocalByCLSID), TT_X(MFTUnregisterLocalByCLSID), TT_X(MFCreateTransformActivate))
