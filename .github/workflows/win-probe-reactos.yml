@@ -1,0 +1,168 @@
+# ReactOS's apitests on real Windows 11 (windows-latest, 10.0.26100), one process per test, 4 at a time (Blueprint
+# #16). replay_reactos.py UNITS picks 50 of them (ntdll, kernel32, user32, gdi32, advapi32, ws2_32); "stage" copies
+# them from the pinned commit's modules/rostests/apitests (a sparse, blobless fetch of that one commit) next to a
+# generated testlist and tools/win_probe/ros_apitest_shim.h, which stands in for ReactOS's apitest.h, wine/test.h,
+# PSEH and NDK headers: plain cl.exe, the Windows SDK (plus an import library for the undocumented ntdll exports
+# the units call, from a generated stub) and /MT (static CRT), no RosBE or ReactOS build, so each ros_<dll>.exe
+# imports Windows system DLLs only. "replay_reactos.py check" builds the same with mingw-w64 on Linux.
+# publish: everything under reactos/ in win-probe-results: reactos_win26100_<arch>.tsv (status, exit code and the
+# failed checks of every test), the exact binaries in bin/<arch>/ (with VERSION.txt and SHA256SUMS) and the tail
+# of each build log; every other file there stays as it is.
+# Titania replays the same binaries: tools/win_probe/replay_reactos.py replay RESULTS (see its docstring).
+# ReactOS is pinned below: update the commit on purpose and rerun "check" (results and binaries change together).
+name: win-probe-reactos
+on:
+  push:
+    branches:
+      - 'win-probe/reactos-apitests'
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  REACTOS_COMMIT: '57f246028d7c0d0c4d31742f81d1becc991ff727'
+
+jobs:
+  run:
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, x86]
+    name: ReactOS apitests ${{ matrix.arch }}
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tools/win_probe
+      - name: replay_reactos.py selftest
+        run: python -I tools/win_probe/replay_reactos.py selftest
+
+      - name: build the apitests (/MT)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git init -q ros
+          git -C ros remote add origin https://github.com/reactos/reactos.git
+          git -C ros sparse-checkout set modules/rostests/apitests
+          git -C ros fetch -q --depth 1 --filter=blob:none origin $env:REACTOS_COMMIT
+          if ($LASTEXITCODE) { throw "fetching reactos $env:REACTOS_COMMIT failed" }
+          git -C ros checkout -q FETCH_HEAD
+          $head = git -C ros rev-parse HEAD
+          if ($LASTEXITCODE -or $head -ne $env:REACTOS_COMMIT) { throw "reactos is $head, pinned $env:REACTOS_COMMIT" }
+          python -I tools/win_probe/replay_reactos.py stage ros/modules/rostests/apitests stage
+          if ($LASTEXITCODE) { throw "replay_reactos.py stage failed" }
+          $dlls = @(python -I tools/win_probe/replay_reactos.py dlls)
+          if ($LASTEXITCODE -or -not $dlls) { throw "replay_reactos.py dlls failed" }
+          # the compiler for this arch: vcvarsall's environment in this shell
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * `
+            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $va = if ('${{ matrix.arch }}' -eq 'x64') { 'x64' } else { 'x64_x86' }
+          $envs = cmd /c "`"$vs\VC\Auxiliary\Build\vcvarsall.bat`" $va >nul && set"
+          if ($LASTEXITCODE) { throw "vcvarsall $va failed" }
+          foreach ($l in $envs) { if ($l -match '^([^=]+)=(.*)$') { Set-Item -LiteralPath "env:$($Matches[1])" -Value $Matches[2] } }
+          $dumpbin = (Get-Command dumpbin.exe).Source
+          $d = "out\reactos\bin\${{ matrix.arch }}"
+          New-Item -ItemType Directory -Force -Path $d | Out-Null
+          $log = "out\reactos\build_reactos_${{ matrix.arch }}.log"
+          # ntdll.lib for the undocumented exports the units call (replay_reactos.py NTDLL; the SDK's has the
+          # documented ones only): the import library of a stub DLL exporting them by name
+          cl /nologo /LD /Od /GS- stage\ntstub\ntdll.c "/Fostage\ntstub\" "/Festage\ntstub\ntdll.dll" /link `
+            /NOENTRY /NODEFAULTLIB /DEF:stage\ntstub\ntdll.def 2>&1 | Tee-Object -Append -FilePath $log
+          if ($LASTEXITCODE -or -not (Test-Path stage\ntstub\ntdll.lib)) { throw "the ntdll import library failed" }
+          $all = ''
+          foreach ($dll in $dlls) {
+            $exe = "$d\ros_$dll.exe"
+            $obj = "obj\$dll"
+            New-Item -ItemType Directory -Force -Path $obj | Out-Null
+            $src = Get-ChildItem "stage\$dll\*.c" | Sort-Object Name | ForEach-Object FullName
+            # /Od: the checks probe faults and exact memory contents; /utf-8: the source charset gcc ("check") reads
+            cl /nologo /MT /Od /W3 /utf-8 "@stage\cl.rsp" $src "/Fo$obj\" "/Fe$exe" /link /INCREMENTAL:NO `
+              "@stage\libs.rsp" 2>&1 | Tee-Object -Append -FilePath $log
+            if ($LASTEXITCODE) { throw "building ros_$dll.exe failed" }
+            # self-contained: no VC runtime, UCRT or third-party DLL among the imports
+            $deps = & $dumpbin /nologo /dependents $exe | Out-String
+            if ($LASTEXITCODE -or $deps -notmatch '(?i)kernel32\.dll') { throw "dumpbin ros_$dll failed:`n$deps" }
+            if ($deps -match '(?i)vcruntime|msvcp|ucrtbase|api-ms-win-crt') { throw "ros_$dll is not /MT static:`n$deps" }
+            $imports = [regex]::Matches($deps, '(?im)^\s+(\S+\.dll)\s*$') | ForEach-Object { $_.Groups[1].Value }
+            if ($dll -ne 'kernel32' -and $imports -notcontains "$dll.dll") { throw "ros_$dll does not import $dll.dll:`n$deps" }
+            # api sets (api-ms-*/ext-ms-*) are Windows' own; any other import must be a System32 DLL
+            $other = $imports | Where-Object { $_ -notmatch '^(api|ext)-ms-' -and
+              -not (Test-Path (Join-Path $env:SystemRoot "System32\$_")) }
+            if ($other) { throw "ros_$dll imports a DLL Windows does not ship: $($other -join ', ')`n$deps" }
+            $all += "=== ros_$dll`n$deps"
+          }
+          Add-Content -Path $log -Value "`n=== dumpbin ===`n$all"
+          $cl = (cmd /c "cl 2>&1" | Select-Object -First 1)
+          ("ReactOS $env:REACTOS_COMMIT modules/rostests/apitests (replay_reactos.py UNITS) + ros_apitest_shim.h, " +
+            "$cl, /MT /Od, ${{ matrix.arch }}`n$all") | Out-File -Encoding utf8 "$d\VERSION.txt"
+
+      - name: replay_reactos.py windows
+        run: python -I tools/win_probe/replay_reactos.py windows out/reactos/bin/${{ matrix.arch }} --out out/reactos/reactos_win26100_${{ matrix.arch }}.tsv --logs out/logs/${{ matrix.arch }} --jobs 4 --timeout 30
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reactos-${{ matrix.arch }}
+          path: out/
+          retention-days: 14
+          if-no-files-found: ignore
+
+  publish:
+    needs: run
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # the group win-probe.yml's publish uses: both rewrite win-probe-results, one after the other
+    concurrency:
+      group: win-probe-publish
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: reactos-*
+          path: res
+          merge-multiple: true
+      - name: ReactOS results and binaries into win-probe-results
+        shell: bash
+        run: |
+          set -euo pipefail
+          rc=0; git ls-remote --exit-code origin refs/heads/win-probe-results >/dev/null || rc=$?
+          [ "$rc" = 0 ] || [ "$rc" = 2 ] || { echo "::error::git ls-remote failed ($rc)"; exit 1; }
+          tree="$RUNNER_TEMP/tree" base=
+          mkdir -p "$tree"
+          if [ "$rc" = 0 ]; then
+              git fetch -q --depth=1 origin win-probe-results
+              base=$(git rev-parse FETCH_HEAD)
+              git archive "$base" | tar -x -C "$tree"
+          fi
+          dst="$tree/reactos"
+          mkdir -p "$dst/bin"
+          n=0
+          logs=0
+          for arch in x64 x86; do
+              if [ -f "res/reactos/build_reactos_$arch.log" ]; then
+                  tail -n 120 "res/reactos/build_reactos_$arch.log" > "$dst/build_reactos_$arch.log"
+                  logs=$((logs + 1))
+              fi
+              tsv="res/reactos/reactos_win26100_$arch.tsv"
+              # only an arch whose run wrote its TSV replaces its files; otherwise the last results stay
+              [ -f "$tsv" ] && [ -f "res/reactos/bin/$arch/VERSION.txt" ] || continue
+              rm -rf "${dst:?}/bin/$arch"
+              cp -r "res/reactos/bin/$arch" "$dst/bin/"
+              (cd "$dst/bin/$arch" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0r sha256sum > SHA256SUMS)
+              cp "$tsv" "$dst/"
+              echo "ReactOS $arch: $(grep -vc '^#' "$tsv") rows, $(du -sh "$dst/bin/$arch" | cut -f1)"
+              n=$((n + 1))
+          done
+          [ "$n" -gt 0 ] || [ "$logs" -gt 0 ] || { echo "::warning title=publish::no ReactOS results"; exit 0; }
+          # the merged tree in an index of its own (the checkout's stays as it is)
+          export GIT_INDEX_FILE="$RUNNER_TEMP/win-probe-reactos.index"
+          (cd "$tree" && git --git-dir="$GITHUB_WORKSPACE/.git" --work-tree=. add -A .)
+          new=$(git write-tree)
+          if [ -n "$base" ] && [ "$new" = "$(git rev-parse "$base^{tree}")" ]; then echo "no change"; exit 0; fi
+          commit=$(git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit-tree "$new" -m "win-probe ReactOS apitests results for $GITHUB_SHA (run $GITHUB_RUN_ID)")
+          # the lease: never replace a tip someone pushed after our fetch (or create over one that appeared)
+          git push --force-with-lease="refs/heads/win-probe-results:$base" origin "$commit:refs/heads/win-probe-results"
