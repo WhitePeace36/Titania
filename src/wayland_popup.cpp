@@ -1306,12 +1306,14 @@ static struct wl_surface *create_extra(struct tt_wl_window *ww, bool wsi)
  * still names them (destroyed, its next commit was a protocol error that ended the process). Presents
  * to them report VK_ERROR_SURFACE_LOST_KHR, as Windows drivers do for a destroyed HWND. Under the lock. */
 int tt_wl_wsi_dead;   /* kept surfaces in the process: vulkan.cpp's present path asks nothing while 0 */
+unsigned tt_wl_wsi_dead_gen;   /* bumped after each one is kept: vulkan.cpp's "found alive since" cache */
 static std::vector<struct wl_surface *> wsi_dead;
 static void keep_dead_wsi(struct wl_surface *s)
 {
     wl_surface_set_user_data(s, NULL);   /* late events on it find no window */
     wsi_dead.push_back(s);
     __atomic_add_fetch(&tt_wl_wsi_dead, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&tt_wl_wsi_dead_gen, 1, __ATOMIC_RELEASE);
 }
 bool tt_wl_vulkan_surface_dead(void *wls)
 {

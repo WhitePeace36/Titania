@@ -2172,6 +2172,8 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
     /* Bug: an address beyond user space was tried like any other (32-bit: and granted, above the 2 GiB of a
      * program that is not large-address-aware). Windows: STATUS_INVALID_PARAMETER_2/_4. */
     if (addr && beyond_limit(addr, size)) { *err = (ERROR_INVALID_PARAMETER); return NULL; }
+    /* the first 64 KiB are never user memory (bug: a reserve there rounded to a NULL hint, placed anywhere) */
+    if (addr && (uintptr_t)addr < 0x10000) { *err = ERROR_INVALID_PARAMETER; return NULL; }
     /* exactly one access value and allowed modifiers (bug: any value was taken, 0x12345678 too; NtAllocateVirtualMemory
      * checked, VirtualAlloc did not). Committing an existing mapped view validates against protect prots below. */
     if ((type & (MEM_COMMIT | MEM_RESERVE)) && (prot & 0xF800u)) { *err = 50 /* ERROR_NOT_SUPPORTED */; return NULL; }
@@ -2313,7 +2315,13 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
                 region_ensure_slack_locked();   /* refill the nodes a guard fault may need (as VirtualProtect) */
             }
         }
-    } else res = alloc_new_locked(addr ? (void *)((uintptr_t)addr & ~0xFFFFul) : NULL, size, type, prot, 0, 0, 0x10000);
+    } else {
+        /* [64 KiB unit of addr, page end of addr + bytes) (bug: page_up(bytes) from the unit's start missed the
+         * requested pages of an unaligned addr); beyond_limit above keeps addr + bytes from wrapping */
+        uintptr_t base = (uintptr_t)addr & ~0xFFFFul;
+        if (addr) size = (((uintptr_t)addr + bytes + 0xFFF) & ~0xFFFul) - base;
+        res = alloc_new_locked((void *)base, size, type, prot, 0, 0, 0x10000);
+    }
     mem_lock_leave();
     /* a given address that is taken: ERROR_INVALID_ADDRESS (STATUS_CONFLICTING_ADDRESSES), as on Windows; callers
      * that place memory themselves (NtAllocateVirtualMemoryEx with limits) tell a lost race from no memory by it */

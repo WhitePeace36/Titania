@@ -346,6 +346,12 @@ static void addr_changed(void *p)
     }
     tt_object_release(o);
 }
+/* the socket goes away (sock_teardown, which cleared note_armed): IP Helper's hook and its reference go too
+ * (bug: kept until the next address change, days on a stable network) */
+void tt_ws2::addr_note_disarm(tt_object *o)
+{
+    if (tt_iphlp_off_addr_change(addr_changed, o)) tt_object_release(o);
+}
 static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *out, DWORD outl, DWORD *ret, WSAOV *ov, void *cb)
 {
     sref r; if (!r.get(h)) return SOCKET_ERROR;
@@ -599,7 +605,12 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
             op_mark_busy(op);
             bool arm = !r.s->note_armed; r.s->note_armed = true;
             pthread_mutex_unlock(&r.s->m);
-            if (arm) { __atomic_add_fetch(&r.o->refs, 1, __ATOMIC_ACQ_REL); tt_iphlp_on_addr_change(addr_changed, r.o.get()); }
+            if (arm) {
+                __atomic_add_fetch(&r.o->refs, 1, __ATOMIC_ACQ_REL);
+                tt_iphlp_on_addr_change(addr_changed, r.o.get());
+                /* closed meanwhile: sock_teardown's disarm may have come before the hook was there */
+                if (__atomic_load_n(&r.s->closed, __ATOMIC_SEQ_CST)) tt_ws2::addr_note_disarm(r.o.get());
+            }
             set_wsa(WSA_IO_PENDING); return SOCKET_ERROR;
         }
         if (r.s->nonblock) { set_wsa(WSAEWOULDBLOCK); return SOCKET_ERROR; }

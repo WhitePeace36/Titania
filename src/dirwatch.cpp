@@ -531,27 +531,45 @@ void tt_dirwatch_destroy(tt_object *o)
     complete_all_unlocked(comps);
     if (ev) tt_object_release(ev);
 }
-/* iocp.cpp: CancelIo/CancelIoEx (ov NULL: all) */
+/* cancel w's requests that match (dw_lock held) */
+template <class F> static bool cancel_reqs_locked(tt_dirwatch *w, std::vector<dw_completion> *comps, F match)
+{
+    bool hit = false;
+    for (auto it = w->reqs.begin(); it != w->reqs.end(); ) {
+        if (!match(*it)) { ++it; continue; }
+        hit = true;
+        bool sig = (it->nt_iosb && !it->nt_event && w->owner != nullptr);
+        dw_completion c = finish_req_locked(w->owner, *it, ST_CANCELLED, 0, false, sig);
+        if (c.has) comps->push_back(c);
+        it = w->reqs.erase(it);
+    }
+    return hit;
+}
+/* iocp.cpp: CancelIo/CancelIoEx (ov NULL: all) and the last CloseHandle. A synchronous request too (bug: never
+ * reached, its thread slept until the tree changed). shortcut: Windows' CloseHandle would block until a
+ * synchronous request completes; ending it (995) is the choice that cannot hang. */
 bool tt_dirwatch_cancel(tt_object *o, void *ov, tt_thread *only)
 {
     std::vector<dw_completion> comps;
     bool hit = false;
     pthread_mutex_lock(&dw_lock);
-    tt_dirwatch *w = o->u.file.watch;
-    if (w) {
-        for (auto it = w->reqs.begin(); it != w->reqs.end(); ) {
-            bool match = !it->sync_done && (!ov || ov == (void *)it->ov || ov == it->nt_iosb) && (!only || it->issuer == only->serial);
-            if (match) {
-                hit = true;
-                bool sig = (it->nt_iosb && !it->nt_event && w->owner != nullptr);
-                dw_completion c = finish_req_locked(w->owner, *it, ST_CANCELLED, 0, false, sig);
-                if (c.has) comps.push_back(c);
-                it = w->reqs.erase(it);
-            } else {
-                ++it;
-            }
-        }
-    }
+    if (tt_dirwatch *w = o->u.file.watch)
+        hit = cancel_reqs_locked(w, &comps, [&](const dw_req &r) {
+            return (!ov || ov == (void *)r.ov || ov == r.nt_iosb) && (!only || r.issuer == only->serial);
+        });
+    pthread_mutex_unlock(&dw_lock);
+    complete_all_unlocked(comps);
+    return hit;
+}
+/* iocp.cpp: CancelSynchronousIo / NtCancelSynchronousIoFile: the synchronous requests a thread (serial) waits in */
+bool tt_dirwatch_cancel_sync(uint64_t serial)
+{
+    if (!serial || !__atomic_load_n(&live_count, __ATOMIC_ACQUIRE)) return false;
+    std::vector<dw_completion> comps;
+    bool hit = false;
+    pthread_mutex_lock(&dw_lock);
+    for (auto &e : live)
+        hit |= cancel_reqs_locked(e.second, &comps, [&](const dw_req &r) { return r.sync_done && r.issuer == serial; });
     pthread_mutex_unlock(&dw_lock);
     complete_all_unlocked(comps);
     return hit;

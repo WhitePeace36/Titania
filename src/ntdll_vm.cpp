@@ -431,6 +431,8 @@ NTSTATUS alloc_ex(void **base, SIZE_T *size, ULONG type, ULONG prot, const ADDR_
     uintptr_t want = (uintptr_t)*base, start = want & ~(uintptr_t)(((type & MEM_RESERVE_) && !(type & 0x4000 /* MEM_REPLACE_PLACEHOLDER */)) ? 0xFFFF : 0xFFF);
     /* beyond user space (bug: tried like any address, and reported as a conflict) */
     if (want > tt_max_app_address()) return ST_INVALID_PARAMETER_2;
+    /* the first 64 KiB are never user memory (bug: start rounded to 0 there and was placed anywhere) */
+    if (want && want < 0x10000) return ST_INVALID_PARAMETER;
     if (want && *size > tt_max_app_address() - want + 1) return ST_INVALID_PARAMETER_4;
     if (want + *size < want) return ST_INVALID_PARAMETER;
     SIZE_T n = page_up(want - start + *size);

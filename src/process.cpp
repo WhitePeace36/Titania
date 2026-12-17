@@ -1404,6 +1404,7 @@ static void *thread_trampoline(void *p)
          * ended (tt_thread_finished signals the handle again) while it still reads STILL_ACTIVE */
         pthread_mutex_lock(&suspend_lock); pthread_mutex_unlock(&suspend_lock);
         { extern void tt_ole_errorinfo_clear(bool allow_guest); tt_ole_errorinfo_clear(false); }
+        { extern void tt_gl_thread_exit(void); tt_gl_thread_exit(); }   /* (no ERROR_BUSY on its context for good) */
         tt_dbg_thread_teardown(t);
         tt_fiber_thread_exiting(t, (uintptr_t)__builtin_frame_address(0));
         thread_list_remove(t);
@@ -1425,6 +1426,7 @@ static void *thread_trampoline(void *p)
     if (t->sock_pins || t->sock_waiters) tt_sock_thread_gone(t);   /* its Winsock pin table (and what an unwind left in it) */
     { extern void tt_xusb_thread_gone(uint64_t); tt_xusb_thread_gone(t->serial); }   /* its pending device waits (xusb.cpp) */
     { extern void tt_hid_thread_gone(uint64_t); tt_hid_thread_gone(t->serial); }   /* (hid.cpp) */
+    { extern void tt_gl_thread_exit(void); tt_gl_thread_exit(); }   /* opengl32: the context still current on it */
     { extern void tt_user_thread_exit(tt_thread *); tt_user_thread_exit(t); }   /* user32: message queue, raw input scratch */
     { extern void tt_port_thread_exit(tt_thread *); tt_port_thread_exit(t); }   /* NtRegisterThreadTerminatePort: LPC_CLIENT_DIED */
     tt_fiber_thread_exiting(t, (uintptr_t)__builtin_frame_address(0));
@@ -1479,6 +1481,7 @@ extern "C" void __attribute__((noreturn)) tt_thread_exit_off_stack(tt_thread *t,
     if (killed) {
         pthread_mutex_lock(&suspend_lock); pthread_mutex_unlock(&suspend_lock);
         { extern void tt_ole_errorinfo_clear(bool allow_guest); tt_ole_errorinfo_clear(false); }
+        { extern void tt_gl_thread_exit(void); tt_gl_thread_exit(); }   /* (no ERROR_BUSY on its context for good) */
         tt_dbg_thread_teardown(t);
         thread_list_remove(t);
     } else {
@@ -1492,6 +1495,7 @@ extern "C" void __attribute__((noreturn)) tt_thread_exit_off_stack(tt_thread *t,
         if (t->sock_pins || t->sock_waiters) tt_sock_thread_gone(t);
         { extern void tt_xusb_thread_gone(uint64_t); tt_xusb_thread_gone(t->serial); }
         { extern void tt_hid_thread_gone(uint64_t); tt_hid_thread_gone(t->serial); }
+        { extern void tt_gl_thread_exit(void); tt_gl_thread_exit(); }
         { extern void tt_user_thread_exit(tt_thread *); tt_user_thread_exit(t); }
         { extern void tt_port_thread_exit(tt_thread *); tt_port_thread_exit(t); }
         thread_list_remove(t);

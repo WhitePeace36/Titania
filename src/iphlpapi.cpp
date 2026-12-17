@@ -1290,6 +1290,14 @@ void tt_iphlp_on_addr_change(void (*fn)(void *), void *ctx)
     tt::ScopedLock l(note_lock);
     addr_hooks.push_back({ fn, ctx });
 }
+bool tt_iphlp_off_addr_change(void (*fn)(void *), void *ctx)
+{
+    tt::ScopedLock l(note_lock);
+    auto it = std::find(addr_hooks.begin(), addr_hooks.end(), std::make_pair(fn, ctx));
+    if (it == addr_hooks.end()) return false;
+    addr_hooks.erase(it);
+    return true;
+}
 void tt_iphlp_listen(void (*fn)(void *), void *ctx)
 {
     start_monitor();

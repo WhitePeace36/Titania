@@ -1040,7 +1040,7 @@ extern void tt_pipe_last_close(tt_object *o);
  * STATUS_CANCELLED, whichever thread issued it (Windows: IRP_MJ_CLEANUP); on a pipe end with STATUS_PIPE_BROKEN,
  * as NPFS completes the reads, writes and listens it still holds (Win11: ERROR_BROKEN_PIPE, not 995). The operations keep
  * their references until they complete, so the object goes away after the last completion.
- * Not a synchronous ReadDirectoryChangesW: Windows' CloseHandle waits for those. */
+ * A synchronous ReadDirectoryChangesW ends too (Windows' CloseHandle would wait for it: see tt_dirwatch_cancel). */
 void tt_io_last_close(tt_object *o)
 {
     DWORD st = o->type == TT_OBJ_FILE && o->u.file.pipe ? ST_PIPE_BROKEN : ST_CANCELLED;
@@ -1281,7 +1281,10 @@ static NTSTATUS cancel_sync(HANDLE th, void *iosb)
     /* XUSB device waits (topic 176) and synchronous HID reads have their own cancellation; with an IOSB filter they are reached once
        NtDeviceIoControlFile has a SyncIoBlock. */
     bool any = t && sio_cancel(t, iosb);
-    if (!iosb) { any |= tt_xusb_cancel_sync(serial); any |= tt_hid_cancel_sync(serial); }
+    if (!iosb) {
+        extern bool tt_dirwatch_cancel_sync(uint64_t serial);   /* dirwatch.cpp: synchronous ReadDirectoryChangesW */
+        any |= tt_xusb_cancel_sync(serial); any |= tt_hid_cancel_sync(serial); any |= tt_dirwatch_cancel_sync(serial);
+    }
     return any ? 0 : (NTSTATUS)0xC0000225;
 }
 /* CancelSynchronousIo: the synchronous I/O the thread is blocked in (pipes, FIFOs, terminals, synchronous sockets'

@@ -504,18 +504,33 @@ static bool bind_current(glctx *c, glsurf *draw, glsurf *read)
     return true;
 }
 
+/* drop the calling thread's current context and surfaces (gl_lock held) */
+static void release_current_locked()
+{
+    if (cur_ctx) {
+        h_eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        cur_ctx->owner = 0;
+    }
+    glsurf *od = cur_draw, *or_ = cur_read;
+    cur_ctx = nullptr; cur_dc = cur_rdc = nullptr; cur_draw = cur_read = nullptr;
+    glsurf_unref_locked(od);
+    glsurf_unref_locked(or_);
+}
+/* process.cpp: the calling thread ends (before its handle is signalled). Its current context is released, as
+ * opengl32 does at thread detach (bug: the context stayed owned by the dead thread id: wglDeleteContext and
+ * wglMakeCurrent elsewhere failed with ERROR_BUSY for good). No SetLastError: the TEB may be going. */
+void tt_gl_thread_exit(void)
+{
+    if (!cur_ctx) return;
+    pthread_mutex_lock(&gl_lock);
+    release_current_locked();
+    pthread_mutex_unlock(&gl_lock);
+}
 static bool make_current(HDC draw_dc, HDC read_dc, void *h)
 {
     if (!h) {   /* release */
         pthread_mutex_lock(&gl_lock);
-        if (cur_ctx) {
-            h_eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-            cur_ctx->owner = 0;
-        }
-        glsurf *od = cur_draw, *or_ = cur_read;
-        cur_ctx = nullptr; cur_dc = cur_rdc = nullptr; cur_draw = cur_read = nullptr;
-        glsurf_unref_locked(od);
-        glsurf_unref_locked(or_);
+        release_current_locked();
         pthread_mutex_unlock(&gl_lock);
         return true;
     }
@@ -525,11 +540,13 @@ static bool make_current(HDC draw_dc, HDC read_dc, void *h)
     auto cit = contexts.find(h);
     if (cit == contexts.end()) { pthread_mutex_unlock(&gl_lock); tt_set_last_error(ERROR_INVALID_HANDLE); return false; }
     glctx *c = cit->second;
-    if (c->owner && c->owner != me) { pthread_mutex_unlock(&gl_lock); tt_set_last_error(ERROR_BUSY_); return false; }
-    DWORD err = ERROR_INVALID_HANDLE;
+    /* from here an error leaves no context current (MSDN wglMakeCurrent; bug: the previous one stayed) */
+    DWORD err = ERROR_BUSY_;
+    if (c->owner && c->owner != me) { release_current_locked(); pthread_mutex_unlock(&gl_lock); tt_set_last_error(err); return false; }
+    err = ERROR_INVALID_HANDLE;
     HWND dw = tt_gdi_dc_window(draw_dc), rw = tt_gdi_dc_window(read_dc);
     glsurf *ds = dw ? surface_for(dw, &err) : nullptr, *rs = rw == dw ? ds : rw ? surface_for(rw, &err) : nullptr;
-    if (!ds || !rs) { pthread_mutex_unlock(&gl_lock); tt_set_last_error(err); return false; }
+    if (!ds || !rs) { release_current_locked(); pthread_mutex_unlock(&gl_lock); tt_set_last_error(err); return false; }
     track_size(ds);
     if (rs != ds) track_size(rs);
     bool ok = bind_current(c, ds, rs);
@@ -542,14 +559,17 @@ static bool make_current(HDC draw_dc, HDC read_dc, void *h)
         cur_ctx = c; cur_dc = draw_dc; cur_rdc = read_dc; cur_draw = ds; cur_read = rs;
         glsurf_unref_locked(od);
         glsurf_unref_locked(or_);
+    } else {
+        EGLint e = h_eglGetError();
+        release_current_locked();
+        pthread_mutex_unlock(&gl_lock);
+        static unsigned nlog;
+        if (__builtin_expect(tt_debug, 0)) gl_log_capped(&nlog, "eglMakeCurrent(ctx=%p, draw=%p, read=%p) failed: %#x", h, dw, rw, e);
+        tt_set_last_error(ERROR_INVALID_OPERATION_);
+        return false;
     }
     pthread_mutex_unlock(&gl_lock);
-    if (!ok) {
-        static unsigned nlog;
-        if (__builtin_expect(tt_debug, 0)) gl_log_capped(&nlog, "eglMakeCurrent(ctx=%p, draw=%p, read=%p) failed: %#x", h, dw, rw, h_eglGetError());
-        tt_set_last_error(ERROR_INVALID_OPERATION_);
-    }
-    return ok;
+    return true;
 }
 
 static bool wait_frame_seq(glsurf *s, struct tt_wl_window *ww, uint32_t prev_seq)
@@ -642,6 +662,9 @@ static BOOL egl_swap_surface(glsurf *s, EGLSurface surf, HWND hw)
         } else {
             EGLint err = h_eglGetError();
             if (prev_api != EGL_OPENGL_API && prev_api != EGL_NONE) h_eglBindAPI(prev_api);
+            /* shortcut: no hand-over of the swap to the thread that has the surface current; the frame is dropped
+             * (said once, as it was silent). Upgrade when a program needs SwapBuffers from a non-rendering thread. */
+            if (err == 0x3002 /* EGL_BAD_ACCESS */) TT_FIXME("OpenGL: SwapBuffers(%p) from a thread other than the one with the window's context current: frame dropped\n", hw);
             if (__builtin_expect(tt_debug, 0)) {
                 static unsigned nerr;
                 gl_log_capped(&nerr, "eglSwapBuffers(%p) temp eglMakeCurrent failed: %#x", hw, err);
@@ -1196,12 +1219,7 @@ static WINAPI BOOL tt_wglDeleteContext(void *h)
         if (clr_core && p_glDebugMessageCallback) p_glDebugMessageCallback(nullptr, nullptr);
         if (clr_arb && p_glDebugMessageCallbackARB) p_glDebugMessageCallbackARB(nullptr, nullptr);
         if (clr_amd && p_glDebugMessageCallbackAMD) p_glDebugMessageCallbackAMD(nullptr, nullptr);
-        h_eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-        c->owner = 0;
-        glsurf *od = cur_draw, *or_ = cur_read;
-        cur_ctx = nullptr; cur_dc = cur_rdc = nullptr; cur_draw = cur_read = nullptr;
-        glsurf_unref_locked(od);
-        glsurf_unref_locked(or_);
+        release_current_locked();
     }
     contexts.erase(it);
     EGLContext ectx = c->ctx;

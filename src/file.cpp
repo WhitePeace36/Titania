@@ -501,6 +501,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
             int vl = snprintf(v, sizeof v, "0x%x", (unsigned)dos);
             if (vl > 0) fsetxattr(fd, "user.DOSATTRIB", v, (size_t)vl, 0);
         }
+        if (is_ads) fsetxattr(fd, "user.titania.ads", "1", 1, 0);   /* ours: DeleteFile of the base takes it (tt_ads_sidecar_ours) */
         if (flags & FILE_ATTRIBUTE_READONLY) fchmod(fd, 0444);
     }
     tt_object *o = file_obj(fd, up);

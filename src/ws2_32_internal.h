@@ -286,6 +286,7 @@ bool ctl_from_win(const WSAMSG_ *w, std::vector<char> &out);
 bool ctl_from_win_buf(const WSAMSG_ *w, char *stk, size_t stk_cap, std::vector<char> &heap, const char **data_out, size_t *len_out);
 ULONG ctl_to_win(const tt_sock *s, msghdr *m, WSAMSG_ *w);
 void defer_release(tt_object *o);
+void addr_note_disarm(tt_object *o);   /* ws2_32_ext.cpp: SIO_ADDRESS_LIST_CHANGE's IP Helper hook of a closed socket */
 void discard(sock_op *op);
 ssize_t do_recvmsg(sref &r, msghdr *m, int flags, bool alertable = true, bool force_block = false);
 ssize_t do_sendmsg(sref &r, const iovec *iov, int niov, const sockaddr *to, socklen_t tl, int flags, const std::vector<char> *ctl = nullptr, bool alertable = true, bool force_block = false);

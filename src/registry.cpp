@@ -638,6 +638,9 @@ void apply(Key *root, const Op &op, bool live)
 {
     Key *k = walk(root, path_of(op.path).c_str(), op.kind == OP_CREATE || op.kind == OP_SET, nullptr, op.vol, live);
     if (!k) return;
+    /* another process's write under a hive this one loaded (RegLoadKey): its file gets it too (bug: only this
+     * process's own writes reached the file; one exiting without RegUnLoadKey lost the others') */
+    if (live) mark_dirty(k);
     switch (op.kind) {
     case OP_CREATE: break;
     case OP_CLASS: k->cls = op.val.name; break;
@@ -4526,6 +4529,7 @@ void tt_registry_save(void)
 {
     if (!__atomic_load_n(&reg.loaded, __ATOMIC_ACQUIRE)) return;
     tt::ScopedLock l(reg.lock);
+    if (!mounts.empty()) refresh_all();   /* other processes' last writes under a loaded hive (apply marks it dirty) */
     save_mounts();
     for (int h = 0; h < 2; h++) {
         if (!reg.hv[h].wrote && reg.hv[h].log_off < COMPACT_AT) continue;

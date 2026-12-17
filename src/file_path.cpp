@@ -159,6 +159,15 @@ DWORD tt_ads_resolve_unix(const char *wpath, char **out_unix, char **out_base_un
     return 0;
 }
 
+/* a "<file>:<name>" host file is one of Titania's ADS sidecars: marked when made (file.cpp), or inside the prefix,
+ * where nothing else makes such names (older sidecars, file systems without user xattrs). Elsewhere (Z: is the
+ * host's /) an unmarked one is a host file of that name (bug: DeleteFile("notes") deleted "notes:2024"). */
+bool tt_ads_sidecar_ours(const char *path)
+{
+    if (lgetxattr(path, "user.titania.ads", nullptr, 0) >= 0) return true;
+    size_t pl = tt_prefix ? strlen(tt_prefix) : 0;
+    return pl && !strncmp(path, tt_prefix, pl) && (path[pl] == '/' || tt_prefix[pl - 1] == '/');
+}
 static void ads_unlink_children(const char *base_unix)
 {
     if (!base_unix || !*base_unix) return;
@@ -177,7 +186,7 @@ static void ads_unlink_children(const char *base_unix)
     closedir(d);
     for (const auto &v : victims) {
         struct stat vst;
-        if (lstat(v.c_str(), &vst) == 0 && S_ISREG(vst.st_mode)) unlink(v.c_str());
+        if (lstat(v.c_str(), &vst) == 0 && S_ISREG(vst.st_mode) && tt_ads_sidecar_ours(v.c_str())) unlink(v.c_str());
     }
 }
 
@@ -1798,7 +1807,7 @@ static WINAPI HANDLE tt_FindFirstStreamW(LPCWSTR path, int level, void *data, DW
                 if (strncmp(de->d_name, fname.c_str(), fl) == 0 && de->d_name[fl] == ':' && de->d_name[fl + 1]) {
                     std::string full = (dir == "/" ? "/" : dir + "/") + de->d_name;
                     struct stat sst;
-                    if (lstat(full.c_str(), &sst) == 0 && S_ISREG(sst.st_mode)) {
+                    if (lstat(full.c_str(), &sst) == 0 && S_ISREG(sst.st_mode) && tt_ads_sidecar_ours(full.c_str())) {
                         std::string sn = ":" + std::string(de->d_name + fl + 1) + ":$DATA";
                         tt::U16 ws(sn.c_str());
                         items.emplace_back((LONGLONG)sst.st_size, std::u16string((const char16_t *)ws.c_str()));

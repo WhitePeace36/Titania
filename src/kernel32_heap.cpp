@@ -1455,9 +1455,14 @@ __attribute__((noinline)) static heap_kind glibc_chunk(const void *p, size_t w)
         if (((chunk - prev) & 4095) || ((prev + sz) & 4095) || sz < 4096) return HEAP_BAD;
         return HEAP_GLIBC;
     }
-    if (sz < 4 * SZ || (sz & 15) || (uint64_t)sz > ((uint64_t)1 << (SZ == 8 ? 40 : 30))) return HEAP_BAD;
-    /* the next chunk says this one is in use */
-    if (!tt_peek_word((const size_t *)((uintptr_t)p - 2 * SZ + sz) + 1, &v) || !(v & 1) || !(v & ~(size_t)7)) return HEAP_BAD;
+    /* glibc mmaps every block above its largest mmap threshold (DEFAULT_MMAP_THRESHOLD_MAX: 512 KiB on 32-bit,
+     * 32 MiB on 64-bit), so a bigger "size" in front of p is no heap chunk (bug: up to 1 GiB / 1 TiB passed,
+     * and interior pointers such as Unity's LocalFree(argv + 1) reached free() and aborted) */
+    if (sz < 4 * SZ || (sz & 15) || sz > (SZ == 8 ? (size_t)32 << 20 : (size_t)512 << 10)) return HEAP_BAD;
+    /* the next chunk says this one is in use, and its size is one glibc writes (a fencepost: 2 * SZ; the top chunk
+     * may be larger than the cap) */
+    if (!tt_peek_word((const size_t *)((uintptr_t)p - 2 * SZ + sz) + 1, &v) || !(v & 1)) return HEAP_BAD;
+    if ((v & ~(size_t)7) < 2 * SZ || (uint64_t)(v & ~(size_t)7) > ((uint64_t)1 << (SZ == 8 ? 40 : 30))) return HEAP_BAD;
     /* freed into a tcache already: a double free glibc would abort on */
     size_t key = glibc_tcache_key();
     if (key && tt_peek_word((const size_t *)p + 1, &v) && v == key) return HEAP_BAD;

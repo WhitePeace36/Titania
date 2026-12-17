@@ -33,5 +33,7 @@ uint64_t tt_netlist_route_speed(const struct sockaddr *dst, unsigned dstlen);
 /* fn(ctx) once, on the IP Helper monitor thread (a Windows thread), at the next change of addresses or of
  * an adapter's connected state */
 void tt_iphlp_on_addr_change(void (*fn)(void *), void *ctx);
+/* takes such a hook back; false: none (it ran, or is running) */
+bool tt_iphlp_off_addr_change(void (*fn)(void *), void *ctx);
 /* fn(ctx) at every such change and every route change, for the rest of the process */
 void tt_iphlp_listen(void (*fn)(void *), void *ctx);

@@ -138,6 +138,7 @@ static void sock_teardown(tt_object *o)
     size_t n_rw = c.size();
     for (sock_op *op : s->notes) c.push_back(op);
     s->rq.clear(); s->wq.clear(); s->notes.clear();
+    bool note_armed = s->note_armed; s->note_armed = false;
     __atomic_store_n(&s->rq_len, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&s->wq_len, 0, __ATOMIC_RELEASE);
     bool fin = false;
@@ -198,6 +199,7 @@ static void sock_teardown(tt_object *o)
     wait_reactor_finishing();
     if (own) close_sock_fd(fd, may_block);   /* (last: a linger wait delays no completion) */
     if (ev) tt_object_release(ev);
+    if (note_armed) addr_note_disarm(o);   /* (the caller still holds o) */
 }
 /* CloseHandle of the last handle of a socket (iocp.cpp): what closesocket does. Before, pending
  * operations and the reactor's registration kept the object, so its completions never came and
@@ -1663,12 +1665,13 @@ WINAPI int tt_ws2::tt_WSAPoll(WSAPOLLFD *fds, ULONG n, int timeout)
 /* a WSABUF array as host iovecs: up to 16 on the stack, so a send or receive allocates nothing
  * (bug: every WSASend/WSARecv(From) built a std::vector; a huge count aborted the process) */
 struct iov_list {
-    iovec small[16]; std::vector<iovec> big; iovec *p = small;
-    bool set(const tt_sock *s, const WSABUF *b, DWORD n)
+    iovec small[16]; std::vector<iovec> big; iovec *p = small; DWORD n = 0;   /* n: the entries filled (use it, not the caller's count again) */
+    bool set(const tt_sock *s, const WSABUF *b, DWORD count)
     {
-        if (!bufs_ok(b, n, s)) return false;
-        if (n > 16) { big.resize(n); p = big.data(); }
-        for (DWORD i = 0; i < n; i++) p[i] = { b[i].buf, b[i].len };
+        if (!bufs_ok(b, count, s)) return false;
+        if (count > 16) { big.resize(count); p = big.data(); }
+        for (DWORD i = 0; i < count; i++) p[i] = { b[i].buf, b[i].len };
+        n = count;
         return true;
     }
 };
@@ -1821,9 +1824,11 @@ WINAPI int tt_ws2::tt_WSARecvMsg(SOCKET h, WSAMSG_ *m, DWORD *recvd, WSAOV *ov, 
     int hf = hf_raw & ~MSG_WAITALL;
     if (ov)
         return wsa_ok(submit_recv_ov(r.o.get(), r.s, m->lpBuffers, m->dwBufferCount, hf_raw, name, namelen, m, ov, cb, recvd));
+    /* (the WSAMSG is program memory another thread may change: its count is read once, bug: a raised second read
+     * had recvmsg take iovecs from beyond the stack array) */
     iov_list v; if (!v.set(r.s, m->lpBuffers, m->dwBufferCount)) return SOCKET_ERROR;
     sockaddr_storage ss; alignas(16) char cbuf[512];
-    msghdr hm = {}; hm.msg_iov = v.p; hm.msg_iovlen = m->dwBufferCount;
+    msghdr hm = {}; hm.msg_iov = v.p; hm.msg_iovlen = v.n;
     if (name) { hm.msg_name = &ss; hm.msg_namelen = sizeof ss; }
     hm.msg_control = cbuf; hm.msg_controllen = sizeof cbuf;
     ssize_t k = do_recvmsg(r, &hm, hf);
@@ -1865,7 +1870,7 @@ WINAPI int tt_ws2::tt_WSASendMsg(SOCKET h, WSAMSG_ *m, DWORD flags, DWORD *sent,
     if (ov)
         return wsa_ok(submit_send_ov(r.o.get(), r.s, m->lpBuffers, m->dwBufferCount, (int)(flags & 1), tl ? &ss : nullptr, tl, ctl_data, ctl_len, ov, cb, sent));
     iov_list v; if (!v.set(r.s, m->lpBuffers, m->dwBufferCount)) return SOCKET_ERROR;
-    ssize_t k = do_sendmsg_raw(r, v.p, (int)m->dwBufferCount, tl ? (sockaddr *)&ss : nullptr, tl, (int)flags, ctl_data, ctl_len);
+    ssize_t k = do_sendmsg_raw(r, v.p, (int)v.n, tl ? (sockaddr *)&ss : nullptr, tl, (int)flags, ctl_data, ctl_len);
     if (k < 0) return fail();
     if (sent) *sent = (DWORD)k;
     return wsa_ok(0);
