@@ -1,0 +1,126 @@
+# Upstream Go standard library tests on real Windows 11 (windows-latest, 10.0.26100), x64 and x86 (Blueprint #19).
+# Go calls Win32/NT itself (no CRT, no cgo: CGO_ENABLED=0 gives one static .exe per package that imports Windows
+# system DLLs only) and so stresses what every Go program runs on: async preemption (SuspendThread +
+# Get/SetThreadContext + ResumeThread), vectored exception handlers, VirtualAlloc reserve/commit, waitable timers,
+# the IOCP poller (CreateIoCompletionPort, GetQueuedCompletionStatusEx, CancelIoEx, AcceptEx/ConnectEx over
+# loopback), CreateProcessW with PROC_THREAD_ATTRIBUTE_HANDLE_LIST and pipes, files, links, junctions, locking,
+# mmap, env, and the system certificate store (crypto/x509). The packages are replay_go.py's PACKAGES; each binary
+# runs as `go test -json -short` would, from a copy of its package directory (see replay_go.py's docstring).
+# publish: everything under go/ in win-probe-results: go_win26100_<arch>.tsv, the exact binaries and their package
+# directories in bin/<arch>/ (with VERSION.txt and SHA256SUMS) and the tail of each build log; every other file
+# there stays as it is.
+# Titania replays the same binaries: tools/win_probe/replay_go.py replay RESULTS (see its docstring).
+# Go is pinned below: update it on purpose (results and binaries change together; the same Go builds the same bytes).
+name: win-probe-go
+on:
+  push:
+    branches:
+      - 'win-probe/go-stdlib'
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  GO_VERSION: '1.27.5'
+
+jobs:
+  run:
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, x86]
+    name: Go stdlib ${{ matrix.arch }}
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tools/win_probe
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+      - name: replay_go.py selftest
+        run: python -I tools/win_probe/replay_go.py selftest
+      - name: build the Go stdlib test binaries (CGO_ENABLED=0)
+        run: python -I tools/win_probe/replay_go.py build ${{ matrix.arch }} out/go/bin/${{ matrix.arch }} --go go${{ env.GO_VERSION }} --log out/go/build_go_${{ matrix.arch }}.log
+      - name: replay_go.py windows
+        run: python -I tools/win_probe/replay_go.py windows out/go/bin/${{ matrix.arch }} --out out/go/go_win26100_${{ matrix.arch }}.tsv --logs out/logs/${{ matrix.arch }} --jobs 4 --timeout 60 --batch-timeout 600
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-${{ matrix.arch }}
+          path: out/
+          retention-days: 14
+          if-no-files-found: ignore
+
+  publish:
+    needs: run
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # the group win-probe.yml's publish uses: both rewrite win-probe-results, one after the other
+    concurrency:
+      group: win-probe-publish
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: go-*
+          path: res
+          merge-multiple: true
+      - name: Go stdlib results and binaries into win-probe-results
+        shell: bash
+        run: |
+          set -euo pipefail
+          # the merged tree in an index of its own (the checkout's stays as it is)
+          export GIT_INDEX_FILE="$RUNNER_TEMP/win-probe-go.index"
+          # another publish (a blueprint outside this concurrency group) may move the branch between our fetch and
+          # push: the lease then refuses and we merge onto the new tip again
+          for attempt in 1 2 3 4 5; do
+              rc=0; git ls-remote --exit-code origin refs/heads/win-probe-results >/dev/null || rc=$?
+              [ "$rc" = 0 ] || [ "$rc" = 2 ] || { echo "::error::git ls-remote failed ($rc)"; exit 1; }
+              tree="$RUNNER_TEMP/tree" base=
+              rm -rf "$tree" "$GIT_INDEX_FILE"
+              mkdir -p "$tree"
+              if [ "$rc" = 0 ]; then
+                  git fetch -q --depth=1 origin win-probe-results
+                  base=$(git rev-parse FETCH_HEAD)
+                  git archive "$base" | tar -x -C "$tree"
+              fi
+              dst="$tree/go"
+              mkdir -p "$dst/bin"
+              n=0
+              logs=0
+              for arch in x64 x86; do
+                  if [ -f "res/go/build_go_$arch.log" ]; then
+                      tail -n 120 "res/go/build_go_$arch.log" > "$dst/build_go_$arch.log"
+                      logs=$((logs + 1))
+                  fi
+                  tsv="res/go/go_win26100_$arch.tsv"
+                  # only an arch whose run wrote its TSV replaces its files; otherwise the last results stay
+                  [ -f "$tsv" ] && [ -f "res/go/bin/$arch/VERSION.txt" ] || continue
+                  rm -rf "${dst:?}/bin/$arch"
+                  cp -r "res/go/bin/$arch" "$dst/bin/"
+                  (cd "$dst/bin/$arch" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0r sha256sum > SHA256SUMS)
+                  cp "$tsv" "$dst/"
+                  echo "Go stdlib $arch: $(grep -vc '^#' "$tsv") rows, $(du -sh "$dst/bin/$arch" | cut -f1)"
+                  n=$((n + 1))
+              done
+              [ "$n" -gt 0 ] || [ "$logs" -gt 0 ] || { echo "::warning title=publish::no Go stdlib results"; exit 0; }
+              (cd "$tree" && git --git-dir="$GITHUB_WORKSPACE/.git" --work-tree=. add -A .)
+              new=$(git write-tree)
+              if [ -n "$base" ] && [ "$new" = "$(git rev-parse "$base^{tree}")" ]; then echo "no change"; exit 0; fi
+              commit=$(git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+                  commit-tree "$new" -m "win-probe Go stdlib results for $GITHUB_SHA (run $GITHUB_RUN_ID)")
+              # the lease: never replace a tip someone pushed after our fetch (or create over one that appeared)
+              if git push --force-with-lease="refs/heads/win-probe-results:$base" origin "$commit:refs/heads/win-probe-results"; then
+                  exit 0
+              fi
+              echo "::warning title=publish::push attempt $attempt lost a race, retrying"
+              sleep $((attempt * 3))
+          done
+          echo "::error::git push failed 5 times"
+          exit 1
