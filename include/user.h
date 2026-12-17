@@ -21,6 +21,7 @@ typedef struct tt_class {
     int cls_extra, wnd_extra;
     HINSTANCE inst;
     HICON icon, icon_sm;
+    HICON icon_sm_intern;      /* Windows' own small copy of icon while the program gave no icon_sm (destroyed with the class) */
     HCURSOR cursor;
     HBRUSH background;
     bool unicode;

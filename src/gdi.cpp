@@ -793,7 +793,7 @@ static WINAPI BOOL tt_SetBitmapDimensionEx(HGDIOBJ h, int x, int y, SIZE *old) {
 
 /* ---- DIBs: BITMAPINFO in, bitmaps out */
 /* the default colour tables of DIBs without one (GetDIBits of another depth) */
-static void default_color_table(int bpp, uint32_t *pal)
+void tt_gdi::default_color_table(int bpp, uint32_t *pal)
 {
     static const uint32_t sys[20] = { 0x000000, 0x800000, 0x008000, 0x808000, 0x000080, 0x800080, 0x008080, 0xC0C0C0, 0xC0DCC0, 0xA6CAF0,
                                       0xFFFBF0, 0xA0A0A4, 0x808080, 0xFF0000, 0x00FF00, 0xFFFF00, 0x0000FF, 0xFF00FF, 0x00FFFF, 0xFFFFFF };
@@ -804,9 +804,11 @@ static void default_color_table(int bpp, uint32_t *pal)
     for (int i = 0; i < 256; i++) pal[i] = (uint32_t)((i & 7) * 0x20) << 16 | (uint32_t)(((i >> 3) & 7) * 0x20) << 8 | (uint32_t)((i >> 6) * 0x40);
     for (int i = 0; i < 10; i++) { pal[i] = sys[i]; pal[246 + i] = sys[10 + i]; }   /* the static colours */
 }
+/* BITMAPINFOHEADER up to BITMAPV5HEADER, any size between (Wine's bitmap tests on Windows: 41, 44 and 45 work, 999 not);
+ * the colour table follows biSize */
 static inline bool valid_bih_size(DWORD sz)
 {
-    return sz == 40 || sz == 52 || sz == 56 || sz == 64 || sz == 108 || sz == 124;
+    return sz >= 40 && sz <= 124;
 }
 /* a BITMAPINFO from an application, checked and normalised as win32k does: BITMAPCOREHEADER (RGBTRIPLE
  * table, WORD sizes) or BITMAPINFOHEADER and larger (V4/V5); the image size must fit 32 bits; the
@@ -1371,7 +1373,7 @@ static int get_object(HGDIOBJ h, int n, void *out, bool ansi)
             DIBSECTION_ ds = {};
             ds.dsBm = bm;
             ds.dsBmih.biSize = 40; ds.dsBmih.biWidth = b->w; ds.dsBmih.biHeight = b->h; ds.dsBmih.biPlanes = 1;
-            ds.dsBmih.biBitCount = (WORD)b->bpp; ds.dsBmih.biCompression = b->bitfields ? 3 : 0; ds.dsBmih.biSizeImage = (DWORD)(b->stride * b->h);
+            ds.dsBmih.biBitCount = (WORD)b->bpp; ds.dsBmih.biCompression = b->bitfields ? 3 : 0; ds.dsBmih.biSizeImage = b->kmt ? 0 : (DWORD)(b->stride * b->h);
             ds.dsBmih.biClrUsed = ds.dsBmih.biClrImportant = b->bpp <= 8 ? (DWORD)b->ncolors : 0;
             if (b->bpp == 16 && !b->bitfields) {
                 ds.dsBmih.biCompression = 3 /* BI_BITFIELDS */;

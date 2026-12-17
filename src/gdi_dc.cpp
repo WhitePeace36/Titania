@@ -1,6 +1,8 @@
 /* gdi_dc.cpp: device contexts, attributes, coordinates, device capabilities, drawing views and the span painter, SelectObject (split from gdi.cpp) */
 #include "gdi_internal.h"
 #include <cmath>
+#include <cstddef>
+#include <new>
 #include <unordered_map>
 
 static std::unordered_map<HDC, tt_page_metrics> dc_ref_print_metrics;
@@ -984,6 +986,7 @@ static WINAPI HGDIOBJ tt_SelectObject(HDC h, HGDIOBJ obj)
         if (dc->kind != 0) return nullptr;
         if (b->in_dc && b->in_dc != dc) return nullptr;   /* a bitmap is in one DC at a time */
         if (b->window_surface) return nullptr;
+        if (dc->surface && dc->surface->kmt && b != dc->surface) return nullptr;   /* a D3DKMT DC keeps its memory */
         if (!b->dib && b->bpp != 1 && b->bpp != caps(dc, 12 /* BITSPIXEL */)) return nullptr;
         HGDIOBJ old = dc->s.bitmap;
         if (b != dc->surface) attach_bitmap(dc, b);
@@ -1058,7 +1061,70 @@ static WINAPI COLORREF tt_GetNearestColor(HDC h, COLORREF c)
     return gdi_colorref(px);
 }
 
-TT_EXPORTS("gdi32", gdi32_core_dc, TT_X(CreateCompatibleDC), TT_X(CreateDCW), TT_X(CreateDCA), TT_X(CreateICW), TT_X(CreateICA), TT_X(DeleteDC),
+/* ------------------------------------------------------------------ D3DKMTCreateDCFromMemory */
+
+/* a memory DC over the caller's top-down pixels (DXVK's d3d9 GetDC). Windows reports the bitmap with a positive
+ * biHeight, the stride of the width (not Pitch) and no image size; the caller keeps the memory */
+struct kmt_create_dc { void *pMemory; UINT Format, Width, Height, Pitch; HDC hDeviceDc; const uint8_t *pColorTable; HDC hDc; HANDLE hBitmap; };
+struct kmt_destroy_dc { HDC hDc; HANDLE hBitmap; };
+static_assert(sizeof(kmt_create_dc) == (sizeof(void *) == 8 ? 56 : 36) && offsetof(kmt_create_dc, hDeviceDc) == (sizeof(void *) == 8 ? 24 : 20));
+static_assert(sizeof(kmt_destroy_dc) == 2 * sizeof(void *));
+static WINAPI NTSTATUS tt_D3DKMTCreateDCFromMemory(kmt_create_dc *desc)
+{
+    const NTSTATUS bad = (NTSTATUS)0xC000000D;   /* STATUS_INVALID_PARAMETER */
+    struct fmt { UINT id, bpp; uint32_t r, g, b; };
+    static const fmt fmts[] = {   /* D3DDDIFMT_*: R8G8B8, A8R8G8B8, X8R8G8B8, R5G6B5, X1R5G5B5, A1R5G5B5, A4R4G4B4, X4R4G4B4, P8 */
+        { 20, 24, 0, 0, 0 }, { 21, 32, 0, 0, 0 }, { 22, 32, 0, 0, 0 }, { 23, 16, 0xF800, 0x07E0, 0x001F }, { 24, 16, 0x7C00, 0x03E0, 0x001F },
+        { 25, 16, 0x7C00, 0x03E0, 0x001F }, { 26, 16, 0x0F00, 0x00F0, 0x000F }, { 30, 16, 0x0F00, 0x00F0, 0x000F }, { 41, 8, 0, 0, 0 } };
+    kmt_create_dc d;
+    if (!desc || !tt_mem_writable(desc, sizeof d)) return bad;
+    memcpy(&d, desc, sizeof d);
+    const fmt *f = nullptr;
+    for (const fmt &e : fmts) if (e.id == d.Format) f = &e;
+    if (!d.pMemory || !f || !d.Width || d.Width > 0x7FFFFFF || !d.Height || d.Height > INT32_MAX || !d.Pitch || d.Pitch > INT32_MAX) return bad;
+    UINT stride = (d.Width * f->bpp + 31) / 32 * 4;
+    if (d.Pitch < stride || d.Height > UINT_MAX / d.Pitch || !tt_mem_writable(d.pMemory, (size_t)d.Pitch * d.Height)) return bad;
+    if (d.pColorTable && f->bpp == 8 && !tt_mem_readable(d.pColorTable, 256 * 4)) return bad;
+    gdi_guard g;
+    if (!d.hDeviceDc) return bad;
+    HDC hdc = tt_CreateCompatibleDC(d.hDeviceDc);
+    if (!hdc) return bad;
+    gdi_bitmap *b = new (std::nothrow) gdi_bitmap();
+    if (!b) { tt_DeleteDC(hdc); return (NTSTATUS)0xC0000017; /* STATUS_NO_MEMORY */ }
+    b->type = G_BITMAP; b->dib = true; b->kmt = true;
+    b->w = (int)d.Width; b->h = (int)d.Height; b->bpp = (int)f->bpp; b->stride = (int)stride;
+    b->mem = b->top = (uint8_t *)d.pMemory; b->pitch = (int)d.Pitch;
+    if (f->r) { b->bitfields = true; b->masks[0] = f->r; b->masks[1] = f->g; b->masks[2] = f->b; }
+    if (f->bpp == 8) {
+        b->ncolors = 256;
+        if (!d.pColorTable) default_color_table(8, b->pal);
+        else for (int i = 0; i < 256; i++) {   /* PALETTEENTRY { peRed, peGreen, peBlue, peFlags } */
+            const uint8_t *e = d.pColorTable + i * 4;
+            b->pal[i] = (uint32_t)e[0] << 16 | (uint32_t)e[1] << 8 | e[2];
+        }
+    }
+    b->pal_id = gdi_new_pal_id();
+    HGDIOBJ hb = gdi_add(b);   /* (frees b when it fails) */
+    gdi_dc *dc = gdi_get_dc(hdc);
+    if (!hb || !dc) { if (hb) tt_DeleteObject(hb); tt_DeleteDC(hdc); return (NTSTATUS)0xC0000017; }
+    attach_bitmap(dc, b);
+    desc->hDc = hdc; desc->hBitmap = hb;
+    return 0;
+}
+static WINAPI NTSTATUS tt_D3DKMTDestroyDCFromMemory(const kmt_destroy_dc *desc)
+{
+    kmt_destroy_dc d;
+    if (!desc || !tt_mem_readable(desc, sizeof d)) return (NTSTATUS)0xC000000D;
+    memcpy(&d, desc, sizeof d);
+    gdi_guard g;
+    gdi_dc *dc = gdi_get_dc(d.hDc);
+    if (!dc || dc->type != G_MEMDC || !gdi_get(d.hBitmap, G_BITMAP)) return (NTSTATUS)0xC000000D;
+    tt_DeleteDC(d.hDc);   /* first: it lets go of the bitmap */
+    tt_DeleteObject(d.hBitmap);
+    return 0;
+}
+
+TT_EXPORTS("gdi32", gdi32_core_dc, TT_X(D3DKMTCreateDCFromMemory), TT_X(D3DKMTDestroyDCFromMemory), TT_X(CreateCompatibleDC), TT_X(CreateDCW), TT_X(CreateDCA), TT_X(CreateICW), TT_X(CreateICA), TT_X(DeleteDC),
     TT_X(ResetDCW), TT_X(ResetDCA), TT_X(SaveDC), TT_X(RestoreDC), TT_X(GetTextColor), TT_X(SetTextColor), TT_X(GetBkColor), TT_X(SetBkColor), TT_X(GetDCBrushColor),
     TT_X(SetDCBrushColor), TT_X(GetDCPenColor), TT_X(SetDCPenColor), TT_X(GetTextCharacterExtra), TT_X(SetTextCharacterExtra), TT_X(GetLayout),
     TT_X(SetLayout), TT_X(GetBkMode), TT_X(SetBkMode), TT_X(GetROP2), TT_X(SetROP2), TT_X(GetPolyFillMode), TT_X(SetPolyFillMode),

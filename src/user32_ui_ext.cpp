@@ -672,6 +672,7 @@ static WINAPI HICON tt_InternalGetWindowIcon(HWND hwnd, UINT iconType)
         if (w->icon_small) return w->icon_small;
         if (w->icon_small2) return w->icon_small2;
         if (w->cls && w->cls->icon_sm) return w->cls->icon_sm;
+        if (w->cls && w->cls->icon_sm_intern) return w->cls->icon_sm_intern;
         return w->icon_big ? w->icon_big : (w->cls ? w->cls->icon : nullptr);
     }
     return w->icon_big ? w->icon_big : (w->cls ? w->cls->icon : nullptr);

@@ -1731,7 +1731,7 @@ WNDPROC tt_stdctrl_class_proc(const WCHAR *name, int *wnd_extra, UINT *style)
         for (; s[i] && name[i]; i++) if (tt_downcase16_hot(name[i]) != (wint_t)s[i]) return false;
         return !s[i] && !name[i];
     };
-    *wnd_extra = (int)sizeof(void *);
+    if (is("button") || is("static") || is("edit")) *wnd_extra = (int)sizeof(void *);
     if (is("button")) { *style = 0x8 /* CS_DBLCLKS */ | 0x80 /* CS_PARENTDC */ | 0x1 | 0x2 /* CS_VREDRAW | CS_HREDRAW */; return (WNDPROC)button_proc; }
     if (is("static")) { *style = 0x8 | 0x80; return (WNDPROC)static_proc; }
     if (is("edit")) { *style = 0x8 | 0x80; return (WNDPROC)edit_proc; }

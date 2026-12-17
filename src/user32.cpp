@@ -329,6 +329,13 @@ static bool class_named(const tt_class *c, const class_key &k)
     while (k.name[i] && tt_upcase16_hot(k.name[i]) == tt_upcase16_hot(c->name[i])) i++;
     return !k.name[i] && !c->name[i];
 }
+/* an instance names its module by the 64K-aligned base: hInstance | 0xdead finds the module's classes (Wine's class tests) */
+static bool same_module(HINSTANCE a, HINSTANCE b)
+{
+    return a == b || ((uintptr_t)a >> 16 && ((uintptr_t)a & ~(uintptr_t)0xffff) == ((uintptr_t)b & ~(uintptr_t)0xffff));
+}
+/* GetClassInfo's NULL instance is user32's: it finds global and system classes, never a module's own */
+static const HINSTANCE system_inst = (HINSTANCE)(uintptr_t)1;
 /* Windows' order: the module's own class, then one made with CS_GLOBALCLASS, then a system class */
 tt_class *tt_user32::find_class(const class_key &k, bool any)
 {
@@ -337,7 +344,7 @@ tt_class *tt_user32::find_class(const class_key &k, bool any)
         if (!class_named(c, k)) continue;
         if (c->system) system = c;
         else if (c->global) { if (!global) global = c; }
-        else if (c->inst == k.inst) return c;
+        else if (same_module(c->inst, k.inst)) return c;
         else if (!other) other = c;
     }
     return global ? global : system ? system : any ? other : NULL;
@@ -347,7 +354,7 @@ tt_class *tt_user32::find_class(const class_key &k, bool any)
 static bool class_taken(const class_key &k, bool global, bool system)   /* win_lock held */
 {
     for (tt_class *c = classes; c; c = c->next)
-        if (c->system == system && class_named(c, k) && (system || c->inst == k.inst || (global && c->global))) return true;
+        if (c->system == system && class_named(c, k) && (system || same_module(c->inst, k.inst) || (global && c->global))) return true;
     return false;
 }
 
@@ -419,9 +426,13 @@ tt_class *tt_user32::find_or_system_class(const class_key &k, bool any, tt_class
     if (gone) return nullptr;
     int extra = 0, kind = -1; UINT style = 0;
     WNDPROC proc = tt_system_class_proc(n, &extra, &style, &kind);
-    /* system classes without a procedure of their own (MDICLIENT: yet) */
-    for (const char16_t *plain : { u"mdiclient", u"ime", u"message", u"#32769", u"#32771", u"#32772" })
-        if (!proc && !wcscmp_ci(n, (const WCHAR *)plain)) proc = (WNDPROC)tt_DefWindowProcW;
+    /* system classes without a procedure of their own (MDICLIENT: yet), with Windows' styles and extra bytes (Wine's
+     * class tests; bug: they took what a lookup above had left, RichEdit's 0xB) */
+    static const struct { const char16_t *name; UINT style; int extra; } plain[] = {
+        { u"mdiclient", 0, 2 * (int)sizeof(void *) }, { u"ime", 0, 2 * (int)sizeof(void *) }, { u"message", 0, 0 },
+        { u"#32769", 0x8 /* CS_DBLCLKS */, 0 }, { u"#32771", 0x800 | 0x2 | 0x1 /* CS_SAVEBITS | CS_HREDRAW | CS_VREDRAW */, 0 }, { u"#32772", 0, 0 } };
+    for (const auto &e : plain)
+        if (!proc && !wcscmp_ci(n, (const WCHAR *)e.name)) { proc = (WNDPROC)tt_DefWindowProcW; style = e.style; extra = e.extra; }
     if (proc) {
         proc = dual_proc(proc, true);
         typedef HCURSOR (WINAPI *lc_t)(HINSTANCE, LPCWSTR);
@@ -522,6 +533,29 @@ extern "C" BOOL tt_user32_class_atom_name(ATOM atom, WCHAR *buf, size_t cap, siz
 #define MAX_CLASS_EXTRA 0x100000   /* bytes of cbClsExtra/cbWndExtra: more is a garbage value */
 /* dual: a system class, both kinds (set before the class can be found: review 99 L5, a window made by
  * another thread in between took the class kind instead of its creating API's) */
+/* the small icon Windows makes from a class's icon when the program gives none (GetClassInfoEx and
+ * GCLP_HICONSM report it; Wine's class tests) */
+static HICON small_icon_of(HICON icon)
+{
+    if (!icon) return nullptr;
+    typedef HANDLE (WINAPI *ci_t)(HANDLE, UINT, int, int, UINT);
+    typedef int (WINAPI *gsm_t)(int);
+    static void *ci_slot, *gsm_slot;
+    auto ci = (ci_t)tt_cached_builtin(&ci_slot, "user32", "CopyImage");
+    auto gsm = (gsm_t)tt_cached_builtin(&gsm_slot, "user32", "GetSystemMetrics");
+    if (!ci || !gsm) return nullptr;
+    DWORD err = tt_get_last_error();
+    HICON sm = (HICON)ci(icon, 1 /* IMAGE_ICON */, gsm(49 /* SM_CXSMICON */), gsm(50 /* SM_CYSMICON */), 0x4000 /* LR_COPYFROMRESOURCE */);
+    tt_set_last_error(err);
+    return sm;
+}
+static void destroy_small_icon(HICON sm)
+{
+    if (!sm) return;
+    typedef BOOL (WINAPI *di_t)(HICON);
+    static void *di_slot;
+    if (auto di = (di_t)tt_cached_builtin(&di_slot, "user32", "DestroyIcon")) { DWORD err = tt_get_last_error(); di(sm); tt_set_last_error(err); }
+}
 /* fixed: a system class's own kind (0 ANSI, 1 Unicode; -1: the procedure's) */
 ATOM tt_user32::register_class(const WNDCLASSEXW *wc, bool unicode, bool dual, int fixed)
 {
@@ -537,15 +571,16 @@ ATOM tt_user32::register_class(const WNDCLASSEXW *wc, bool unicode, bool dual, i
     if (!menu_name_from(wc->lpszMenuName, unicode, &mn)) return 0;
     const bool system = dual || fixed >= 0, global = wc->style & 0x4000 /* CS_GLOBALCLASS */;
     uint8_t *extra = (uint8_t *)calloc(1, (size_t)wc->cbClsExtra + 8);
+    HICON sm_intern = wc->hIconSm ? nullptr : small_icon_of(wc->hIcon);   /* (outside win_lock: CopyImage) */
     pthread_mutex_lock(&win_lock);
     tt_class *c = nullptr;
     DWORD err = 0;
     if (class_taken(k, global, system)) err = ERROR_CLASS_ALREADY_EXISTS;
     else if (!extra) err = ERROR_NOT_ENOUGH_MEMORY;
     else if (!(c = class_alloc(k.name))) err = ERROR_NOT_ENOUGH_MEMORY;
-    if (err) { pthread_mutex_unlock(&win_lock); menu_name_free(mn); free(extra); tt_set_last_error(err); return 0; }
+    if (err) { pthread_mutex_unlock(&win_lock); menu_name_free(mn); free(extra); destroy_small_icon(sm_intern); tt_set_last_error(err); return 0; }
     c->proc = proc; c->style = wc->style; c->cls_extra = wc->cbClsExtra; c->wnd_extra = wc->cbWndExtra;
-    c->inst = system ? NULL : k.inst; c->icon = wc->hIcon; c->cursor = wc->hCursor; c->background = wc->hbrBackground; c->icon_sm = wc->hIconSm;
+    c->inst = system ? NULL : k.inst; c->icon = wc->hIcon; c->cursor = wc->hCursor; c->background = wc->hbrBackground; c->icon_sm = wc->hIconSm; c->icon_sm_intern = sm_intern;
     c->unicode = fixed >= 0 ? fixed != 0 : kind; c->dual = dual; c->system = system; c->global = global;
     c->extra = extra; c->menu_w = mn.w; c->menu_a = mn.a;
     c->next = classes; classes = c;
@@ -559,6 +594,7 @@ static BOOL unregister_class(const void *name, HINSTANCE inst, bool unicode)
     DWORD err = 0;
     menu_name mn;
     uint8_t *extra = nullptr;
+    HICON sm_intern = nullptr;
     unsigned cls_serial = 0;
     bool orphan = false;   /* a window of a terminated thread is left (one that ended took its windows along): nothing may be freed or used again */
     int ex, kind; UINT st;
@@ -586,11 +622,12 @@ static BOOL unregister_class(const void *name, HINSTANCE inst, bool unicode)
     if (!err && !orphan) {
         mn = { c->menu_w, c->menu_a }; c->menu_w = nullptr; c->menu_a = nullptr;
         extra = c->extra; c->extra = nullptr; c->cls_extra = 0;
+        sm_intern = c->icon_sm_intern; c->icon_sm_intern = nullptr;
         c->next = class_pool; class_pool = c;
     }
     pthread_mutex_unlock(&win_lock);
     if (!err && cls_serial) tt_gdi_class_destroyed(cls_serial);
-    menu_name_free(mn); free(extra);
+    menu_name_free(mn); free(extra); destroy_small_icon(sm_intern);
     if (err) tt_set_last_error(err);
     return !err;
 }
@@ -627,14 +664,14 @@ static WINAPI BOOL tt_UnregisterClassA(const void *n, HINSTANCE i) { return unre
 /* GetClassInfo*: the class's atom as the BOOL, as Windows */
 static WINAPI BOOL tt_GetClassInfoExW(HINSTANCE i, const void *n, WNDCLASSEXW *wc)
 {
-    if (!wc || !tt_mem_writable(wc, sizeof *wc)) { tt_set_last_error(wc ? 998 : ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!wc || !tt_mem_writable(wc, sizeof *wc)) { tt_set_last_error(998 /* ERROR_NOACCESS, NULL too (Wine's class tests) */); return FALSE; }
     tt_class copy;
-    const tt_class *c = find_or_system_class(class_key(n, true, i), false, &copy) ? &copy : nullptr;
+    const tt_class *c = find_or_system_class(class_key(n, true, i ? i : system_inst), false, &copy) ? &copy : nullptr;
     if (!c) { tt_set_last_error(ERROR_CLASS_DOES_NOT_EXIST); return FALSE; }
     WNDCLASSEXW out; memcpy(&out, wc, sizeof out);
     out.style = c->style; out.lpfnWndProc = class_proc_for(c, true); out.cbClsExtra = c->cls_extra; out.cbWndExtra = c->wnd_extra;
     out.hInstance = (c->system || c->global) ? i : c->inst;
-    out.hIcon = c->icon; out.hCursor = c->cursor; out.hbrBackground = c->background; out.lpszMenuName = c->menu_w; out.lpszClassName = (LPCWSTR)n; out.hIconSm = c->icon_sm;
+    out.hIcon = c->icon; out.hCursor = c->cursor; out.hbrBackground = c->background; out.lpszMenuName = c->menu_w; out.lpszClassName = (LPCWSTR)n; out.hIconSm = c->icon_sm ? c->icon_sm : c->icon_sm_intern;
     memcpy(wc, &out, sizeof out);
     return c->atom;
 }
@@ -652,16 +689,16 @@ static WINAPI BOOL tt_GetClassInfoW(HINSTANCE i, const void *n, void *wcp)
 }
 static WINAPI BOOL tt_GetClassInfoExA(HINSTANCE i, const void *n, WNDCLASSEXW *wc)
 {
-    if (!wc || !tt_mem_writable(wc, sizeof *wc)) { tt_set_last_error(wc ? 998 : ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!wc || !tt_mem_writable(wc, sizeof *wc)) { tt_set_last_error(998 /* ERROR_NOACCESS, NULL too (Wine's class tests) */); return FALSE; }
     tt_class copy;
-    const tt_class *c = find_or_system_class(class_key(n, false, i), false, &copy) ? &copy : nullptr;
+    const tt_class *c = find_or_system_class(class_key(n, false, i ? i : system_inst), false, &copy) ? &copy : nullptr;
     if (!c) { tt_set_last_error(ERROR_CLASS_DOES_NOT_EXIST); return FALSE; }
     WNDCLASSEXW out; memcpy(&out, wc, sizeof out);
     /* every field, as the W function (bug: cbClsExtra, icons, background, both names were left as the caller had them) */
     out.lpfnWndProc = class_proc_for(c, false); out.style = c->style;
     out.hInstance = (c->system || c->global) ? i : c->inst;
     out.cbWndExtra = c->wnd_extra; out.hCursor = c->cursor;
-    out.cbClsExtra = c->cls_extra; out.hIcon = c->icon; out.hbrBackground = c->background; out.hIconSm = c->icon_sm;
+    out.cbClsExtra = c->cls_extra; out.hIcon = c->icon; out.hbrBackground = c->background; out.hIconSm = c->icon_sm ? c->icon_sm : c->icon_sm_intern;
     out.lpszMenuName = (LPCWSTR)c->menu_a; out.lpszClassName = (LPCWSTR)n;
     memcpy(wc, &out, sizeof out);
     return c->atom;
@@ -671,7 +708,7 @@ static WINAPI BOOL tt_GetClassInfoA(HINSTANCE i, const void *n, void *wcp)
     struct wca { UINT style; WNDPROC proc; int cls_extra, wnd_extra; HINSTANCE inst; HICON icon; HCURSOR cursor; HBRUSH bg; LPCSTR menu, name; };
     if (!wcp || !tt_mem_writable(wcp, sizeof(wca))) { tt_set_last_error(wcp ? 998 : ERROR_INVALID_PARAMETER); return FALSE; }
     tt_class copy;
-    const tt_class *c = find_or_system_class(class_key(n, false, i), false, &copy) ? &copy : nullptr;
+    const tt_class *c = find_or_system_class(class_key(n, false, i ? i : system_inst), false, &copy) ? &copy : nullptr;
     if (!c) { tt_set_last_error(ERROR_CLASS_DOES_NOT_EXIST); return FALSE; }
     HINSTANCE out_inst = (c->system || c->global) ? i : c->inst;
     wca w = { c->style, class_proc_for(c, false), c->cls_extra, c->wnd_extra, out_inst, c->icon, c->cursor, c->background, c->menu_a, (LPCSTR)n };
@@ -775,7 +812,7 @@ static ULONG_PTR get_class_long(HWND h, int idx, int size, bool unicode = true)
     switch (idx) {
     case -12: return (ULONG_PTR)c->cursor;       /* GCLP_HCURSOR */
     case -14: return (ULONG_PTR)c->icon;         /* GCLP_HICON */
-    case -34: return (ULONG_PTR)c->icon_sm;      /* GCLP_HICONSM */
+    case -34: return (ULONG_PTR)(c->icon_sm ? c->icon_sm : c->icon_sm_intern);   /* GCLP_HICONSM */
     case -10: return (ULONG_PTR)c->background;   /* GCLP_HBRBACKGROUND */
     case -26: return c->style;                   /* GCL_STYLE */
     case -24: return (ULONG_PTR)class_proc_for(c, unicode);   /* GCLP_WNDPROC: a handle for the other kind */
@@ -807,8 +844,19 @@ static ULONG_PTR set_class_long(HWND h, int idx, LONG_PTR v, int size, bool unic
     if (idx >= 0) { memcpy(c->extra + idx, &v, size); return o; }
     switch (idx) {
     case -12: c->cursor = (HCURSOR)v; break;
-    case -14: c->icon = (HICON)v; tt_wlhints_class_icon(c); break;
-    case -34: c->icon_sm = (HICON)v; tt_wlhints_class_icon(c); break;
+    case -14: {   /* the own small copy follows the icon */
+        HICON old_sm = c->icon_sm_intern;
+        c->icon_sm_intern = v && !c->icon_sm ? small_icon_of((HICON)v) : nullptr;
+        destroy_small_icon(old_sm);
+        c->icon = (HICON)v; tt_wlhints_class_icon(c);
+        break;
+    }
+    case -34:   /* returns the program's small icon (not the own copy); clearing it makes a copy again */
+        o = (ULONG_PTR)c->icon_sm;
+        if (o && !v && c->icon) { destroy_small_icon(c->icon_sm_intern); c->icon_sm_intern = small_icon_of(c->icon); }
+        else if (v && c->icon_sm_intern) { destroy_small_icon(c->icon_sm_intern); c->icon_sm_intern = nullptr; }
+        c->icon_sm = (HICON)v; tt_wlhints_class_icon(c);
+        break;
     case -10: c->background = (HBRUSH)v; break;
     case -26: c->style = (UINT)v; break;
     case -24: {   /* GCLP_WNDPROC: a procedure handle names its procedure and kind (review 99 M3: stored as is) */

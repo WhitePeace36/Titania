@@ -51,7 +51,7 @@ static std::vector<tt_wl_icon_image> icon_images(tt_window *w)
 {
     HICON big = w->icon_big ? w->icon_big : w->cls ? w->cls->icon : nullptr;
     HICON small = w->icon_small2 ? w->icon_small2 : w->icon_small;
-    if (!small && w->cls) small = w->cls->icon_sm;
+    if (!small && w->cls) small = w->cls->icon_sm ? w->cls->icon_sm : w->cls->icon_sm_intern;
     std::vector<tt_wl_icon_image> out;
     for (HICON h : { big, small }) {
         src_image s;

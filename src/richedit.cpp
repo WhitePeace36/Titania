@@ -2700,12 +2700,9 @@ WNDPROC tt_richedit_class_proc(const WCHAR *name, int *wnd_extra, UINT *style)
         for (; s[i] && name[i]; i++) if (tt_downcase16_hot(name[i]) != (wint_t)tolower(s[i])) return false;
         return !s[i] && !name[i];
     };
-    *wnd_extra = (int)sizeof(void *);
-    *style = 0x8 | 0x3;
-    if (is("RichEdit20W") || is("RichEdit20A")) return (WNDPROC)re20_proc;
-    if (is("RICHEDIT50W")) return (WNDPROC)re50_proc;
-    if (is("RichEdit")) return (WNDPROC)re10_proc;
-    return nullptr;
+    WNDPROC p = is("RichEdit20W") || is("RichEdit20A") ? (WNDPROC)re20_proc : is("RICHEDIT50W") ? (WNDPROC)re50_proc : is("RichEdit") ? (WNDPROC)re10_proc : nullptr;
+    if (p) { *wnd_extra = (int)sizeof(void *); *style = 0x8 | 0x3; }   /* only for its own classes: another lookup goes on with them */
+    return p;
 }
 
 /* exported IIDs (riched20 & msftedit ordinals 2,3,5,6,7) */

@@ -1173,6 +1173,12 @@ static WINAPI BOOL tt_EnableNonClientDpiScaling(HWND h)
     return TRUE;
 }
 
+/* SystemParametersInfo settings that GetSystemMetrics reports too: plain values, set and read relaxed */
+static BOOL spi_menu_drop = FALSE;                                     /* SPI_GET/SETMENUDROPALIGNMENT, SM_MENUDROPALIGNMENT */
+static UINT spi_dblclk_w = 4, spi_dblclk_h = 4;                        /* SPI_SETDOUBLECLKWIDTH/HEIGHT, SM_CX/CYDOUBLECLK */
+static UINT spi_icon_hspacing = 75, spi_icon_vspacing = 75;            /* SPI_ICONHORIZONTAL/VERTICALSPACING, SM_CX/CYICONSPACING */
+static UINT spi_show_sounds = FALSE;                                   /* SPI_GET/SETSHOWSOUNDS, SM_SHOWSOUNDS */
+static inline int spi_load(const UINT &v) { return (int)__atomic_load_n(&v, __ATOMIC_RELAXED); }
 WINAPI int tt_user32::tt_GetSystemMetrics(int i)
 {
     RECT p = monitor_rect(0);
@@ -1202,9 +1208,13 @@ WINAPI int tt_user32::tt_GetSystemMetrics(int i)
     case 32: case 33: return 4 + padded_border();      /* SM_CXFRAME: SM_CXBORDER + SM_CXDLGFRAME + the padding */
     case 34: return 136;                               /* SM_CXMINTRACK */
     case 35: return 39;                                /* SM_CYMINTRACK */
-    case 36: case 37: return 4;                        /* double click */
+    case 36: return spi_load(spi_dblclk_w);            /* SM_CXDOUBLECLK */
+    case 37: return spi_load(spi_dblclk_h);
+    case 40: return __atomic_load_n(&spi_menu_drop, __ATOMIC_RELAXED);   /* SM_MENUDROPALIGNMENT */
+    case 70: return spi_load(spi_show_sounds);         /* SM_SHOWSOUNDS */
     case 43: return 5;                                 /* SM_CMOUSEBUTTONS */
-    case 38: case 39: return 75;                       /* SM_CXICONSPACING */
+    case 38: return spi_load(spi_icon_hspacing);       /* SM_CXICONSPACING */
+    case 39: return spi_load(spi_icon_vspacing);
     case 47: return 160;                               /* SM_CXMINSPACING */
     case 48: return 28;                                /* SM_CYMINSPACING */
     case 52: case 53: return 22;                       /* SM_CXSMSIZE, SM_CYSMSIZE */
@@ -1323,7 +1333,6 @@ static UINT spi_kbd_delay = 1;                                         /* SPI_GE
 static UINT spi_wheel_lines = 3;                                       /* SPI_GET/SETWHEELSCROLLLINES */
 static UINT spi_wheel_chars = 3;                                       /* SPI_GET/SETWHEELSCROLLCHARS */
 static BOOL spi_drag_full = TRUE;                                      /* SPI_GET/SETDRAGFULLWINDOWS */
-static BOOL spi_menu_drop = FALSE;                                     /* SPI_GET/SETMENUDROPALIGNMENT */
 static BOOL spi_client_anim = TRUE;                                    /* SPI_GET/SETCLIENTAREAANIMATION */
 static BOOL spi_font_smooth = TRUE;                                    /* SPI_GET/SETFONTSMOOTHING */
 static UINT spi_font_smooth_type = 2;                                  /* FE_FONTSMOOTHINGCLEARTYPE */
@@ -1331,6 +1340,25 @@ static UINT spi_font_smooth_contrast = 1200;
 static UINT spi_font_smooth_orient = 1;
 static UINT spi_hover_time = 400, spi_menu_delay = 400;
 static UINT spi_hover_w = 4, spi_hover_h = 4;
+static UINT spi_ss_timeout = 0, spi_ss_active = FALSE, spi_title_wrap = TRUE, spi_kbd_pref = FALSE, spi_screen_reader = FALSE,
+            spi_low_power = FALSE, spi_power_off = FALSE, spi_snap_def = FALSE;
+static LOGFONTW spi_icon_font; static bool spi_icon_font_set;          /* SPI_SETICONMETRICS' font (access_lock) */
+/* the plain BOOL/UINT settings: SET takes uiParam, GET writes a UINT; SPIF_UPDATEINIFILE writes HKCU as REG_SZ ("1"/"0",
+ * decimal), to key2 as well where Windows keeps a second copy (Wine's sysparams tests) */
+struct spi_plain { UINT get, set; UINT *v; bool is_bool; const char16_t *key, *name, *key2; };
+static const spi_plain spi_plains[] = {
+    { 0x0E, 0x0F, &spi_ss_timeout, false, u"Control Panel\\Desktop", u"ScreenSaveTimeOut", nullptr },
+    { 0x10, 0x11, &spi_ss_active, true, u"Control Panel\\Desktop", u"ScreenSaveActive", nullptr },
+    { 0x19, 0x1A, &spi_title_wrap, true, u"Control Panel\\Desktop", u"IconTitleWrap", u"Control Panel\\Desktop\\WindowMetrics" },
+    { 0, 0x1D, &spi_dblclk_w, false, u"Control Panel\\Mouse", u"DoubleClickWidth", u"Control Panel\\Desktop" },
+    { 0, 0x1E, &spi_dblclk_h, false, u"Control Panel\\Mouse", u"DoubleClickHeight", u"Control Panel\\Desktop" },
+    { 0x38, 0x39, &spi_show_sounds, true, u"Control Panel\\Accessibility\\ShowSounds", u"On", nullptr },
+    { 0x44, 0x45, &spi_kbd_pref, true, u"Control Panel\\Accessibility\\Keyboard Preference", u"On", nullptr },
+    { 0x46, 0x47, &spi_screen_reader, true, u"Control Panel\\Accessibility\\Blind Access", u"On", nullptr },
+    { 0x53, 0x55, &spi_low_power, true, u"Control Panel\\Desktop", u"LowPowerActive", nullptr },
+    { 0x54, 0x56, &spi_power_off, true, u"Control Panel\\Desktop", u"PowerOffActive", nullptr },
+    { 0x5F, 0x60, &spi_snap_def, true, u"Control Panel\\Mouse", u"SnapToDefaultButton", nullptr },
+};
 
 static void spi_reg_set_sz(const WCHAR *subkey, const WCHAR *valname, const char *val)
 {
@@ -1405,10 +1433,28 @@ static void fill_ncm_w(BYTE *o)
     default_logfont((LOGFONTW *)(o + 408), false);                           /* lfMessageFont */
     *(int *)(o + 500) = padded_border();                                     /* iPaddedBorderWidth */
 }
+static void icon_font(LOGFONTW *lf)   /* SPI_GETICONTITLELOGFONT and ICONMETRICS' font */
+{
+    pthread_mutex_lock(&access_lock);
+    bool set = spi_icon_font_set; LOGFONTW f = spi_icon_font;
+    pthread_mutex_unlock(&access_lock);
+    if (set) *lf = f; else default_logfont(lf, false);
+}
 static void fill_iconmetrics_w(BYTE *o)   /* { cbSize, iHorzSpacing, iVertSpacing, iTitleWrap, LOGFONTW }: 108 bytes */
 {
-    int *im = (int *)o; im[1] = 75; im[2] = 75; im[3] = 1;
-    default_logfont((LOGFONTW *)(im + 4), false);
+    int v[3] = { spi_load(spi_icon_hspacing), spi_load(spi_icon_vspacing), spi_load(spi_title_wrap) };
+    LOGFONTW lf; icon_font(&lf);
+    memcpy(o + 4, v, sizeof v); memcpy(o + 16, &lf, sizeof lf);
+}
+/* icon spacing: at least 32; the registry has it in twips (negative), as Windows */
+static void set_icon_spacing(UINT a, int v, UINT f)
+{
+    v = std::max(v, 32);
+    __atomic_store_n(a == 0x0D ? &spi_icon_hspacing : &spi_icon_vspacing, (UINT)v, __ATOMIC_RELAXED);
+    if (f & 1) {
+        char buf[16]; snprintf(buf, sizeof buf, "%d", -15 * v);
+        spi_reg_set_sz((const WCHAR *)u"Control Panel\\Desktop\\WindowMetrics", (const WCHAR *)(a == 0x0D ? u"IconSpacing" : u"IconVerticalSpacing"), buf);
+    }
 }
 static BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
 {
@@ -1464,24 +1510,17 @@ static BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
         maybe_broadcast();
         return TRUE;
     case 0x05: /* SPI_GETBORDER */ return spi_get_const(1);
-    case 0x0E: /* SPI_GETSCREENSAVETIMEOUT */ return spi_get_const(0);
-    case 0x10: /* SPI_GETSCREENSAVEACTIVE */ return spi_get_const(FALSE);
     case 0x12: /* SPI_GETGRIDGRANULARITY: writes 0 and fails with ERROR_INVALID_SPI_VALUE on Win11 */
         if (!p || !tt_mem_writable(p, sizeof(DWORD))) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
         *(DWORD *)p = 0;
         tt_set_last_error(1439 /* ERROR_INVALID_SPI_VALUE */);
         return FALSE;
-    case 0x19: /* SPI_GETICONTITLEWRAP */ return spi_get_const(TRUE);
     case 0x23: /* SPI_GETFASTTASKSWITCH */ return spi_get_const(TRUE);
-    case 0x38: /* SPI_GETSHOWSOUNDS */ return spi_get_const(FALSE);
-    case 0x44: /* SPI_GETKEYBOARDPREF */ return spi_get_const(FALSE);
-    case 0x46: /* SPI_GETSCREENREADER */ return spi_get_const(FALSE);
     case 0x59: /* SPI_GETDEFAULTINPUTLANG */
         if (!p || !tt_mem_writable(p, sizeof(void *))) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
         *(uintptr_t *)p = 0x04090409u;
         return TRUE;
     case 0x5E: /* SPI_GETMOUSETRAILS */ return spi_get_const(0);
-    case 0x5F: /* SPI_GETSNAPTODEFBUTTON */ return spi_get_const(FALSE);
     case 0x70: /* SPI_GETMOUSESPEED */ return spi_get_const(10);
     case 0x72: /* SPI_GETSCREENSAVERRUNNING */ return spi_get_const(FALSE);
     case 0x78: /* SPI_GETHUNGAPPTIMEOUT (not thunked in WoW64 on Win11) */
@@ -1527,11 +1566,40 @@ static BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
         memcpy((BYTE *)p + 4, w + 4, sz - 4);
         return TRUE;
     }
-    case 0x1F: /* SPI_GETICONTITLELOGFONT */
+    case 0x1F: { /* SPI_GETICONTITLELOGFONT */
         if (!p || !tt_mem_writable(p, sizeof(LOGFONTW))) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
-        default_logfont((LOGFONTW *)p, false);
+        LOGFONTW lf; icon_font(&lf); memcpy(p, &lf, sizeof lf);
         return TRUE;
+    }
     case 0x2D: /* SPI_GETICONMETRICS (W) */ fill_iconmetrics_w((BYTE *)p); return TRUE;
+    case 0x2E: { /* SPI_SETICONMETRICS (W; the A form converts in SystemParametersInfoA) */
+        BYTE im[108]; memcpy(im, p, sizeof im);
+        int v[3]; memcpy(v, im + 4, sizeof v);
+        set_icon_spacing(0x0D, v[0], f); set_icon_spacing(0x18, v[1], f);
+        __atomic_store_n(&spi_title_wrap, v[2] ? 1u : 0u, __ATOMIC_RELAXED);
+        if (f & 1) for (const char16_t *k : { u"Control Panel\\Desktop", u"Control Panel\\Desktop\\WindowMetrics" })
+            spi_reg_set_sz((const WCHAR *)k, (const WCHAR *)u"IconTitleWrap", v[2] ? "1" : "0");
+        pthread_mutex_lock(&access_lock); memcpy(&spi_icon_font, im + 16, sizeof spi_icon_font); spi_icon_font_set = true; pthread_mutex_unlock(&access_lock);
+        maybe_broadcast();
+        return TRUE;
+    }
+    case 0x0D: case 0x18: /* SPI_ICONHORIZONTALSPACING / SPI_ICONVERTICALSPACING: pvParam gets it, else uiParam sets it */
+        if (p) return spi_get_u32(a == 0x0D ? spi_icon_hspacing : spi_icon_vspacing);
+        set_icon_spacing(a, (int)b, f);
+        maybe_broadcast();
+        return TRUE;
+    case 0x20: { /* SPI_SETDOUBLECLICKTIME: 0 is 500 ms, as SetDoubleClickTime; the registry keeps what was passed */
+        extern UINT tt_double_click_time;
+        __atomic_store_n(&tt_double_click_time, !b ? 500u : std::min(b, 5000u), __ATOMIC_RELAXED);
+        if (f & 1) { char buf[16]; snprintf(buf, sizeof buf, "%u", b); spi_reg_set_sz((const WCHAR *)u"Control Panel\\Mouse", (const WCHAR *)u"DoubleClickSpeed", buf); }
+        maybe_broadcast();
+        return TRUE;
+    }
+    case 0x21: /* SPI_SETMOUSEBUTTONSWAP: SwapMouseButton's state */
+        __atomic_store_n(&::tt_mouse_buttons_swapped, b ? 1 : 0, __ATOMIC_RELAXED);
+        if (f & 1) spi_reg_set_sz((const WCHAR *)u"Control Panel\\Mouse", (const WCHAR *)u"SwapMouseButtons", b ? "1" : "0");
+        maybe_broadcast();
+        return TRUE;
     case 0x2B: { /* SPI_GETMINIMIZEDMETRICS { cbSize, iWidth, iHorzGap, iVertGap, iArrange }: GetSystemMetrics' values */
         int *mm = (int *)p; mm[1] = 160; mm[2] = 0; mm[3] = 0; mm[4] = 8 /* ARW_HIDE */;
         return TRUE;
@@ -1605,7 +1673,7 @@ static BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
     case 0x26: /* SPI_GETDRAGFULLWINDOWS */ return spi_get_u32(spi_drag_full);
     case 0x1B: /* SPI_GETMENUDROPALIGNMENT */ return spi_get_u32(spi_menu_drop);
     case 0x1C: /* SPI_SETMENUDROPALIGNMENT */
-        pthread_mutex_lock(&access_lock); spi_menu_drop = b ? TRUE : FALSE; pthread_mutex_unlock(&access_lock);
+        __atomic_store_n(&spi_menu_drop, b ? TRUE : FALSE, __ATOMIC_RELAXED);
         if (f & 1) spi_reg_set_sz((const WCHAR *)u"Software\\Microsoft\\Windows NT\\CurrentVersion\\Windows", (const WCHAR *)u"MenuDropAlignment", b ? "1" : "0");
         maybe_broadcast();
         return TRUE;
@@ -1619,6 +1687,19 @@ static BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
         *(BOOL *)p = FALSE;
         return TRUE;
     default:
+        for (const spi_plain &e : spi_plains) {
+            if (a == e.get) return spi_get_u32(*e.v);
+            if (a != e.set) continue;
+            UINT v = e.is_bool ? b != 0 : b;
+            __atomic_store_n(e.v, v, __ATOMIC_RELAXED);
+            if (f & 1) {
+                char buf[16]; snprintf(buf, sizeof buf, "%u", v);
+                spi_reg_set_sz((const WCHAR *)e.key, (const WCHAR *)e.name, buf);
+                if (e.key2) spi_reg_set_sz((const WCHAR *)e.key2, (const WCHAR *)e.name, buf);
+            }
+            maybe_broadcast();
+            return TRUE;
+        }
         if (!((a >= 0x0001u && a <= 0x00FFu) || (a >= 0x1000u && a <= 0x1055u) || (a >= 0x2000u && a <= 0x203Fu))) {
             tt_set_last_error(sizeof(void *) == 4 ? 120 /* ERROR_CALL_NOT_IMPLEMENTED */ : ERROR_INVALID_PARAMETER);
             return FALSE;
@@ -1658,6 +1739,17 @@ static WINAPI BOOL tt_SystemParametersInfoA(UINT a, UINT b, void *p, UINT f)
     if (a == 0x1F) {
         if (!p || !tt_mem_writable(p, 60)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
         BYTE w[92]; tt_SystemParametersInfoW(a, b, w, f); logfont_w2a(w, (BYTE *)p); return TRUE;
+    }
+    if (a == 0x2E) {   /* SETICONMETRICSA: to the W form (LOGFONTA's face name in the ANSI code page) */
+        if (!spi_check_size(a, b, p, true, &sz)) return FALSE;
+        BYTE in[76], w[108] = {};
+        memcpy(in, p, sizeof in);
+        memcpy(w + 4, in + 4, 40);   /* spacings, wrap, LOGFONT up to the face name */
+        char face[33]; memcpy(face, in + 44, 32); face[32] = 0;
+        WCHAR fw[32] = {}; tt_acp_to_utf16(face, -1, fw, 31);
+        memcpy(w + 44, fw, sizeof fw);
+        *(UINT *)w = 108;
+        return spi_common(a, b, w, f, false);
     }
     if (a == 0x2D) {   /* ICONMETRICSA: 76 bytes */
         if (!spi_check_size(a, b, p, true, &sz)) return FALSE;

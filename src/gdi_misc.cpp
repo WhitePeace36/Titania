@@ -155,24 +155,24 @@ static WINAPI int tt_SetDIBitsToDevice(HDC hd, int x, int y, DWORD w, DWORD h, i
         free(rle_buf); free(rle_mask);
         return d.h;
     }
-    /* 'bits' holds scan lines start..start+lines-1 (counted from the bottom for both bottom-up and top-down DIBs) */
+    /* 'bits' holds scan lines start..start+lines-1 (counted from the bottom for both bottom-up and top-down DIBs).
+     * Bottom-up: lines is cut to the DIB and to the source rectangle. Top-down: Windows returns lines as passed and
+     * reads at most the DIB's height of them (Wine's SetDIBitsToDevice tests) */
     bool bottom_up = d.h > 0;
+    UINT height = bottom_up ? (UINT)d.h : (UINT)-(long long)d.h;
+    if (start >= height) return 0;
     if (bottom_up) {
         long long end_line = std::min<long long>((long long)start + lines, std::min<long long>((long long)sy + (long long)h, (long long)d.h));
         if (end_line <= (long long)start) return 0;
         lines = (UINT)(end_line - start);
-    } else {
-        long long avail = std::max<long long>(0, -(long long)d.h - (long long)start);
-        long long clamped = std::min<long long>((long long)lines, avail);
-        if (clamped <= 0) return 0;
-        lines = (UINT)clamped;
     }
     if (lines > 0x7FFFFFFF) return 0;
+    double top_y = (double)start + (double)lines - (double)sy - (double)h;
+    if (!bottom_up && top_y >= lines) return (int)lines;   /* the source rectangle is above the lines passed */
     dib_info part = d;
-    part.h = bottom_up ? (int)lines : -(int)lines;
+    part.h = bottom_up ? (int)lines : -(int)std::min(lines, height);
     gdi_bitmap view; dib_to_view(part, bits, &view);
     src_info si = dib_source(dc, &view);
-    double top_y = (double)start + (double)lines - (double)sy - (double)h;
     if (w > 0x7FFFFFFF || h > 0x7FFFFFFF) { view.top = nullptr; return (int)lines; }
     /* SetDIBitsToDevice transforms only destination (x,y); (w,h) are device pixels without mirroring. */
     double dx0, dy0; gdi_lp_to_dp(dc, x, y, &dx0, &dy0);

@@ -2897,3 +2897,16 @@ tests/wave_1051_sweep83_84_job_sd.c ^wave_1051_sweep83_84_job_sd\b
 src/spawn.cpp             ^wave_1051_sweep83_84_job_sd\b
 src/security_sd.cpp       ^wave_1051_sweep83_84_job_sd\b
 src/security_internal.h   ^wave_1051_sweep83_84_job_sd\b
+tests/wave_1049_wine_conf_ui_gdi.c ^wave_1049_wine_conf_ui_gdi\b
+src/gdi.h                 ^wave_1049_wine_conf_ui_gdi\b
+src/gdi.cpp               ^wave_1049_wine_conf_ui_gdi\b
+src/gdi_dc.cpp            ^wave_1049_wine_conf_ui_gdi\b
+src/gdi_misc.cpp          ^wave_1049_wine_conf_ui_gdi\b
+src/d3dkmt.cpp            ^wave_1049_wine_conf_ui_gdi\b
+include/user.h            ^wave_1049_wine_conf_ui_gdi\b
+src/user32.cpp            ^wave_1049_wine_conf_ui_gdi\b
+src/user32_display.cpp    ^wave_1049_wine_conf_ui_gdi\b
+src/richedit.cpp          ^wave_1049_wine_conf_ui_gdi\b
+src/stdctrls.cpp          ^wave_1049_wine_conf_ui_gdi\b
+src/user32_ui_ext.cpp     ^wave_1049_wine_conf_ui_gdi\b
+src/wlhints.cpp           ^wave_1049_wine_conf_ui_gdi\b

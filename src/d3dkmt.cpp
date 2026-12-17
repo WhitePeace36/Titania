@@ -62,10 +62,7 @@ static inline bool kmt_probe_write(void *p, size_t len, NTSTATUS *st)
     return false;
 }
 
-/* Memory-DC thunks return STATUS_INVALID_PARAMETER on Win11 for invalid descriptors. */
-#define KMT_UNSUPPORTED(name) static WINAPI NTSTATUS tt_##name(void *p) { (void)p; return KMT_STATUS_INVALID_PARAMETER; }
-KMT_UNSUPPORTED(D3DKMTCreateDCFromMemory)
-KMT_UNSUPPORTED(D3DKMTDestroyDCFromMemory)
+/* D3DKMTCreateDCFromMemory / D3DKMTDestroyDCFromMemory are GDI objects: gdi_dc.cpp */
 
 extern NTSTATUS tt_nt_object_name(const void *oa, std::u16string &out, bool need_name);
 extern uint64_t tt_proc_start(pid_t pid);
@@ -5808,10 +5805,10 @@ static WINAPI NTSTATUS tt_D3DKMTVailPromoteCompositionSurface(HANDLE a, HANDLE b
 TT_EXPORTS("gdi32", gdi32_d3dkmt,
     TT_X(D3DKMTAcquireKeyedMutex), TT_X(D3DKMTAcquireKeyedMutex2), TT_X(D3DKMTCheckOcclusion),
     TT_X(D3DKMTCheckVidPnExclusiveOwnership), TT_X(D3DKMTCloseAdapter), TT_X(D3DKMTCreateAllocation),
-    TT_X(D3DKMTCreateAllocation2), TT_X(D3DKMTCreateDCFromMemory), TT_X(D3DKMTCreateDevice),
+    TT_X(D3DKMTCreateAllocation2), TT_X(D3DKMTCreateDevice),
     TT_X(D3DKMTCreateKeyedMutex), TT_X(D3DKMTCreateKeyedMutex2), TT_X(D3DKMTCreateSynchronizationObject),
     TT_X(D3DKMTCreateSynchronizationObject2), TT_X(D3DKMTDestroyAllocation), TT_X(D3DKMTDestroyAllocation2),
-    TT_X(D3DKMTDestroyDCFromMemory), TT_X(D3DKMTDestroyDevice), TT_X(D3DKMTDestroyKeyedMutex),
+    TT_X(D3DKMTDestroyDevice), TT_X(D3DKMTDestroyKeyedMutex),
     TT_X(D3DKMTDestroySynchronizationObject), TT_X(D3DKMTEnumAdapters), TT_X(D3DKMTEnumAdapters2),
     TT_X(D3DKMTEscape), TT_X(D3DKMTGetScanLine), TT_X(D3DKMTOpenAdapterFromDeviceName),
     TT_X(D3DKMTOpenAdapterFromGdiDisplayName), TT_X(D3DKMTOpenAdapterFromHdc), TT_X(D3DKMTOpenAdapterFromLuid),
