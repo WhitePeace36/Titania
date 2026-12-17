@@ -349,6 +349,13 @@ static void test_query_section(void)
     CHECK(q((HANDLE)(ULONG_PTR)0xBAD0, 0xFFFF, buf, sizeof buf, &rl) == (LONG)0xC0000003 /* STATUS_INVALID_INFO_CLASS */ && rl == 0);
 }
 
+static DWORD WINAPI actctx_unsafe_fast_growth_thread(LPVOID unused)
+{
+    (void)unused;
+    test_actctx_unsafe_fast_growth();
+    return 0;
+}
+
 int main(void)
 {
     test_actctx_depth();
@@ -356,7 +363,12 @@ int main(void)
     test_tls_slots();
     test_query_section();
     test_delay_failure();
-    test_actctx_unsafe_fast_growth();
+    {
+        /* Fresh thread so the actctx stack starts at 0 and actually grows past 16 frames */
+        HANDLE th = CreateThread(NULL, 0, actctx_unsafe_fast_growth_thread, NULL, 0, NULL);
+        CHECK(th != NULL);
+        if (th) { WaitForSingleObject(th, INFINITE); CloseHandle(th); }
+    }
     if (fails) { printf("WAVE_1021 FAILED (%d)\n", fails); return 1; }
     printf("WAVE_1021 OK\n");
     return 0;
