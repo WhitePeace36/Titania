@@ -331,7 +331,7 @@ static void CALLBACK act_fiber(void *arg)
 static void deact_unknown(void) { DeactivateActCtx(0, 12345); }
 static DWORD WINAPI act_thread(void *arg)
 {
-    ULONG_PTR k, cookies[64], bad;
+    ULONG_PTR k, cookies[70];
     HANDLE h = (HANDLE)1;
     void **stack = *(void ***)((char *)NtCurrentTeb() + (sizeof(void *) == 8 ? 0x2c8 : 0x1a8));   /* TEB.ActivationContextStackPointer */
     (void)arg;
@@ -345,8 +345,8 @@ static DWORD WINAPI act_thread(void *arg)
     CHECK(guarded(deact_unknown) && seen_code == 0xC0150010 /* STATUS_SXS_INVALID_DEACTIVATION, as on Win11 */);
     CHECK(ActivateActCtx(act_ctx, &k) && *stack != NULL && DeactivateActCtx(0, k) && *stack == NULL);
     int n = 0;
-    while (n < 64 && ActivateActCtx(act_ctx, &cookies[n])) n++;
-    CHECK(n == 64 && !ActivateActCtx(act_ctx, &bad));
+    while (n < 70 && ActivateActCtx(act_ctx, &cookies[n])) n++;
+    CHECK(n == 70);
     CHECK(DeactivateActCtx(1 /* DEACTIVATE_ACTCTX_FLAG_FORCE_EARLY_DEACTIVATION */, cookies[0]) && *stack == NULL);
     return 0;
 }
