@@ -713,8 +713,10 @@ HRESULT create_stroke_style(Factory *f, const D2D1_STROKE_STYLE_PROPERTIES1 &p, 
 {
     *out = nullptr;
     if (p.startCap > 3 || p.endCap > 3 || p.dashCap > 3 || p.lineJoin > 3 || p.dashStyle > 5 || p.transformType > 2) return E_INVALIDARG;
-    if (p.dashStyle == D2D1_DASH_STYLE_CUSTOM) { if (!dashes || !n) return E_INVALIDARG; }
-    else if (dashes) return E_INVALIDARG;
+    if (p.dashStyle == D2D1_DASH_STYLE_CUSTOM) {
+        /* probed: a count past the caller's array made a vector that cannot allocate (std::terminate) */
+        if (!dashes || !n || (uint64_t)n * sizeof *dashes > SIZE_MAX || !tt_mem_readable(dashes, (size_t)n * sizeof *dashes)) return E_INVALIDARG;
+    } else if (dashes) return E_INVALIDARG;
     auto *s = new (std::nothrow) StrokeStyle(f);
     if (!s) return E_OUTOFMEMORY;
     s->p.start_cap = p.startCap; s->p.end_cap = p.endCap; s->p.dash_cap = p.dashCap; s->p.join = p.lineJoin;

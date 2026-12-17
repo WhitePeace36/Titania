@@ -3036,3 +3036,8 @@ src/security_access.cpp   ^wave_1066_sweep85_86_core\b
 src/security_sd.cpp       ^wave_1066_sweep85_86_core\b
 src/kernel32_ext.cpp      ^wave_1066_sweep85_86_core\b
 src/wer.cpp               ^wave_1066_sweep85_86_core\b
+# wave_1081: Deep Audit #43: WIC palette/colour-context and D2D1 dash counts past the caller's array, WIC encoder frame calloc
+tests/wave_1081_audit43_dx_gfx_safety.c ^wave_1081_audit43_dx_gfx_safety\b
+src/wic.cpp               ^(wic|wic_conf_603|wave_1081_audit43_dx_gfx_safety)\b
+src/wic_codecs.cpp        ^(wic|wic_conf_603|wave_1081_audit43_dx_gfx_safety)\b
+src/d2d1_geom.cpp         ^(d2d1|d2d1_geom|d2d1_svg|wave_1081_audit43_dx_gfx_safety)\b

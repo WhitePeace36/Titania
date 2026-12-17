@@ -500,7 +500,8 @@ public:
     }
     HRESULT WINAPI InitializeCustom(const WICColor *c, UINT n) override
     {
-        if (!c && n) return E_INVALIDARG;
+        /* probed first: a count past the caller's array made a vector that cannot allocate (std::terminate) */
+        if (n && (!c || (uint64_t)n * sizeof *c > SIZE_MAX || !tt_mem_readable(c, (size_t)n * sizeof *c))) return E_INVALIDARG;
         std::vector<WICColor> tmp(c, c + n);
         tt::ScopedLock l(lock);
         colors = std::move(tmp); type = WICBitmapPaletteTypeCustom;
@@ -1395,7 +1396,7 @@ public:
     }
     HRESULT WINAPI InitializeFromMemory(const BYTE *d, UINT n) override
     {
-        if (!d) return E_INVALIDARG;
+        if (!d || (n && !tt_mem_readable(d, n))) return E_INVALIDARG;   /* as InitializeCustom: no copy of a size it does not have */
         if (type == 2) return WINCODEC_ERR_WRONGSTATE;
         if (n) profile.assign(d, d + n); else profile.clear();
         type = 1;

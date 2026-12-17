@@ -1102,7 +1102,7 @@ namespace {
 struct EncFrame {
     UINT w = 0, h = 0; double dx = 96, dy = 96;
     const wic_pf *pf = nullptr;
-    std::vector<BYTE> px; UINT stride = 0, lines = 0;
+    wic_buf px; UINT stride = 0, lines = 0;   /* calloc: a frame too big to allocate is E_OUTOFMEMORY, not std::terminate */
     std::vector<WICColor> pal; bool has_pal = false;
     IPropertyBag2_ *bag = nullptr;
     IWICMetadataQueryWriter_ *meta = nullptr;
@@ -1246,13 +1246,12 @@ public:
         if (rb64 > UINT32_MAX || st64 > UINT32_MAX) return E_OUTOFMEMORY;
         UINT rb = (UINT)rb64;
         if (lines && (stride < rb || (uint64_t)stride * (lines - 1) + rb > size)) return E_INVALIDARG;
-        if (f->px.empty()) {
+        if (!f->px.p) {
             size_t bytes = 0;
-            if (!wic_alloc_size(st64, f->h, 1, &bytes) || bytes > 0x7fffffffu) return E_OUTOFMEMORY;
+            if (!wic_alloc_size(st64, f->h, 1, &bytes) || bytes > 0x7fffffffu || !f->px.alloc(bytes)) return E_OUTOFMEMORY;
             f->stride = (UINT)st64;
-            f->px.assign(bytes, 0);
         }
-        for (UINT y = 0; y < lines; y++) memcpy(&f->px[(size_t)(f->lines + y) * f->stride], px + (size_t)y * stride, rb);
+        for (UINT y = 0; y < lines; y++) memcpy(f->px.p + (size_t)(f->lines + y) * f->stride, px + (size_t)y * stride, rb);
         f->lines += lines;
         return S_OK;
     }
@@ -1580,7 +1579,7 @@ static HRESULT png_write(std::vector<BYTE> &out, EncFrame &f)
     else if (f.pf->flags & PF_INDEXED) { ct = PNG_COLOR_TYPE_PALETTE; depth = f.pf->bpp; }
     else { ct = PNG_COLOR_TYPE_GRAY; depth = f.pf->bpp; swap = depth == 16; }
     std::vector<png_bytep> rows(f.h);
-    for (UINT y = 0; y < f.h; y++) rows[y] = &f.px[(size_t)y * f.stride];
+    for (UINT y = 0; y < f.h; y++) rows[y] = f.px.p + (size_t)y * f.stride;
     std::vector<png_color> plte; std::vector<BYTE> trns;
     std::vector<png_text> texts; std::vector<std::string> strs;
     if (f.meta) {
@@ -1661,7 +1660,7 @@ static HRESULT bmp_write(std::vector<BYTE> &out, EncFrame &f)
     for (UINT i = 0; i < ncol; i++) put32(out, f.pal[i] & 0xffffff);
     UINT rb = wic_row_bytes(bpp, f.w);
     for (UINT y = 0; y < f.h; y++) {
-        const BYTE *r = &f.px[(size_t)(f.h - 1 - y) * f.stride];
+        const BYTE *r = f.px.p + (size_t)(f.h - 1 - y) * f.stride;
         out.insert(out.end(), r, r + rb);
         for (UINT k = rb; k < rstride; k++) out.push_back(0);
     }
@@ -1697,7 +1696,7 @@ static HRESULT jpeg_write(std::vector<BYTE> &out, EncFrame &f)
     if (pf == TJPF_GRAY) sub = TJSAMP_GRAY;
     void *h = tj.initc();
     unsigned char *buf = nullptr; unsigned long len = 0;
-    int r = tj.compress2(h, f.px.data(), (int)f.w, (int)f.stride, (int)f.h, pf, &buf, &len, sub, q, 0);
+    int r = tj.compress2(h, f.px.p, (int)f.w, (int)f.stride, (int)f.h, pf, &buf, &len, sub, q, 0);
     tj.destroy(h);
     if (r) { if (buf) tj.tjfree(buf); return WINCODEC_ERR_STREAMWRITE; }
     out.assign(buf, buf + len);
@@ -1786,7 +1785,7 @@ static HRESULT gif_write_multi(std::vector<BYTE> &out, const std::vector<std::sh
                 out.push_back((BYTE)c);
             }
         }
-        gif_lzw_encode(out, fr.px.data(), fr.w, fr.h, fr.stride);
+        gif_lzw_encode(out, fr.px.p, fr.w, fr.h, fr.stride);
     }
     out.push_back(0x3b);   /* GIF trailer */
     return S_OK;
@@ -1850,7 +1849,7 @@ static HRESULT tiff_write_multi(std::vector<BYTE> &out, const std::vector<std::s
         if (swap_bgr) {
             out.reserve(out.size() + strip_bytes);
             for (UINT y = 0; y < f.h; y++) {
-                const BYTE *r = &f.px[(size_t)y * f.stride];
+                const BYTE *r = f.px.p + (size_t)y * f.stride;
                 if (spp == 3) {
                     for (UINT x = 0; x < f.w; x++) { out.push_back(r[3 * x + 2]); out.push_back(r[3 * x + 1]); out.push_back(r[3 * x]); }
                 } else {
@@ -1860,7 +1859,7 @@ static HRESULT tiff_write_multi(std::vector<BYTE> &out, const std::vector<std::s
         } else {
             out.reserve(out.size() + strip_bytes);
             for (UINT y = 0; y < f.h; y++) {
-                const BYTE *r = &f.px[(size_t)y * f.stride];
+                const BYTE *r = f.px.p + (size_t)y * f.stride;
                 out.insert(out.end(), r, r + rb);
             }
         }
