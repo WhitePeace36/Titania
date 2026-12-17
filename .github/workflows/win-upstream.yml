@@ -1,0 +1,161 @@
+# Upstream self-checking suites on real Windows 11 (windows-latest, 10.0.26100), per test (DESIGN #6):
+# go: Go std package tests (go test -c, amd64 and 386); sqlite: speedtest1 --verify, mptest and
+# tools/win_probe/upstream/sqlite_vfs_oracle.c (cl /O2 /MD, x64 and x86). One job per suite and arch, each runs
+# tools/win_probe/run_upstream.py run-<suite>. publish: <suite>_win26100_<arch>.tsv, logs/<suite>/<arch>/ and the
+# exact binaries bin/<suite>/<arch>/ (with SHA256SUMS) on the win-upstream-results branch, one orphan commit of the
+# merged tree (other suites and arches there stay). Titania replays the same binaries:
+#   gen/winoracle/replay.py fetch --branch win-upstream-results --out DIR
+#   run_upstream.py run-go DIR/bin/go/x64 --arch x64 --out tt.tsv; run_upstream.py diff DIR/go_win26100_x64.tsv tt.tsv
+# The upstream versions are pinned below: update them on purpose (results and binaries change together).
+name: win-upstream
+on:
+  push:
+    branches:
+      - 'win-probe-upstream/*'
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  GO_VERSION: '1.27.5'
+  GO_PKGS: 'os os/exec path/filepath sync time syscall internal/poll net runtime'
+  SQLITE_URL: 'https://www.sqlite.org/2024'
+  SQLITE_VERSION: '3470200'    # 3.47.2
+  SQLITE_AMALGAMATION_SHA256: 'aa73d8748095808471deaa8e6f34aa700e37f2f787f4425744f53fdd15a89c40'
+  SQLITE_SRC_SHA256: 'e6a471f1238225f34c2c48c5601b54024cc538044368230f59ff0672be1fc623'
+
+jobs:
+  run:
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [go, sqlite]
+        arch: [x64, x86]
+    name: ${{ matrix.suite }} ${{ matrix.arch }}
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tools/win_probe
+      - name: run_upstream.py selftest
+        run: python -I tools/win_probe/run_upstream.py selftest
+
+      - if: matrix.suite == 'go'
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+      - name: go test -c
+        if: matrix.suite == 'go'
+        shell: pwsh
+        env:
+          GOOS: windows
+          GOARCH: ${{ matrix.arch == 'x64' && 'amd64' || '386' }}
+          CGO_ENABLED: '0'
+        run: |
+          $dir = "out/bin/go/${{ matrix.arch }}"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $pkgs = $env:GO_PKGS -split ' '
+          $bad = 0
+          foreach ($p in $pkgs) {
+            # -trimpath: the tests find no GOROOT and so no go tool, as under Titania; timetzdata: so time's
+            # tests still find their zones (in GOROOT otherwise); -w: no DWARF (smaller)
+            go test -c -trimpath -tags=timetzdata -ldflags=-w -o "$dir/$($p -replace '/', '_').test.exe" $p
+            if ($LASTEXITCODE) { Write-Output "::warning title=go test -c $p::build failed"; $bad++ }
+          }
+          go version | Out-File -Encoding utf8 "$dir/VERSION.txt"
+          if ($bad -eq $pkgs.Count) { exit 1 }
+
+      - name: build SQLite programs
+        if: matrix.suite == 'sqlite'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $v = $env:SQLITE_VERSION
+          New-Item -ItemType Directory -Force -Path sq | Out-Null
+          foreach ($z in @(@("sqlite-amalgamation-$v", $env:SQLITE_AMALGAMATION_SHA256), @("sqlite-src-$v", $env:SQLITE_SRC_SHA256))) {
+            Invoke-WebRequest -Uri "$env:SQLITE_URL/$($z[0]).zip" -OutFile "sq/$($z[0]).zip"
+            $h = (Get-FileHash "sq/$($z[0]).zip" -Algorithm SHA256).Hash
+            if ($h -ne $z[1]) { throw "$($z[0]).zip: SHA-256 $h, pinned $($z[1])" }
+            Expand-Archive "sq/$($z[0]).zip" -DestinationPath sq
+          }
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * `
+            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $vc = Join-Path $vs "VC\Auxiliary\Build\vcvars$(if ('${{ matrix.arch }}' -eq 'x64') { '64' } else { '32' }).bat"
+          $a = "sq\sqlite-amalgamation-$v"; $s = "sq\sqlite-src-$v"; $d = "out\bin\sqlite\${{ matrix.arch }}"
+          New-Item -ItemType Directory -Force -Path "$d\mptest" | Out-Null
+          $cl = "cl /nologo /O2 /MD /I$a /Fosq\"
+          cmd /c "`"$vc`" >nul && $cl /c $a\sqlite3.c && $cl /Fe$d\speedtest1.exe $s\test\speedtest1.c sq\sqlite3.obj && $cl /Fe$d\mptest.exe $s\mptest\mptest.c sq\sqlite3.obj && $cl /W4 /Fe$d\sqlite_vfs_oracle.exe tools\win_probe\upstream\sqlite_vfs_oracle.c sq\sqlite3.obj"
+          if ($LASTEXITCODE) { throw "build failed ($LASTEXITCODE)" }
+          Copy-Item "$s\mptest\*.test", "$s\mptest\*.subtest" "$d\mptest"
+          "SQLite $v, amalgamation sha256 $env:SQLITE_AMALGAMATION_SHA256, src sha256 $env:SQLITE_SRC_SHA256, cl /O2 /MD" |
+            Out-File -Encoding utf8 "$d\VERSION.txt"
+
+      - name: run_upstream.py run-${{ matrix.suite }}
+        run: python -I tools/win_probe/run_upstream.py run-${{ matrix.suite }} out/bin/${{ matrix.suite }}/${{ matrix.arch }} --arch ${{ matrix.arch }} --out out/${{ matrix.suite }}_win26100_${{ matrix.arch }}.tsv --logs out/logs/${{ matrix.suite }}/${{ matrix.arch }} --timeout 300
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: upstream-${{ matrix.suite }}-${{ matrix.arch }}
+          path: out/
+          retention-days: 14
+          if-no-files-found: ignore
+
+  publish:
+    needs: run
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: win-upstream-publish
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: upstream-*
+          path: res
+          merge-multiple: true
+      - name: results and binaries to win-upstream-results
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          rc=0; git ls-remote --exit-code origin refs/heads/win-upstream-results >/dev/null || rc=$?
+          [ "$rc" = 0 ] || [ "$rc" = 2 ] || { echo "::error::git ls-remote failed ($rc)"; exit 1; }
+          tree="$RUNNER_TEMP/tree" base=
+          mkdir -p "$tree"
+          if [ "$rc" = 0 ]; then
+              git fetch -q --depth=1 origin win-upstream-results
+              base=$(git rev-parse FETCH_HEAD)
+              git archive "$base" | tar -x -C "$tree"
+          fi
+          n=0
+          for tsv in res/*_win26100_*.tsv; do
+              name=$(basename "$tsv" .tsv) suite=${name%%_win26100_*} arch=${name##*_}
+              [[ $suite =~ ^[a-z0-9]+$ && $arch =~ ^x(64|86)$ ]] || continue
+              # a job that wrote its TSV replaces its suite and arch whole; one that did not keeps the last results
+              for d in bin logs; do
+                  rm -rf "${tree:?}/$d/$suite/$arch"
+                  mkdir -p "$tree/$d/$suite"
+                  [ ! -d "res/$d/$suite/$arch" ] || cp -r "res/$d/$suite/$arch" "$tree/$d/$suite/"
+              done
+              if [ -d "$tree/bin/$suite/$arch" ]; then
+                  (cd "$tree/bin/$suite/$arch" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0r sha256sum > SHA256SUMS)
+              fi
+              cp "$tsv" "$tree/"
+              echo "$suite $arch: $(grep -vc '^#' "$tsv") rows"
+              n=$((n + 1))
+          done
+          [ "$n" -gt 0 ] || { echo "::warning title=publish::no results"; exit 0; }
+          # the merged tree in an index of its own (the checkout's stays as it is)
+          export GIT_INDEX_FILE="$RUNNER_TEMP/win-upstream.index"
+          (cd "$tree" && git --git-dir="$GITHUB_WORKSPACE/.git" --work-tree=. add -A .)
+          new=$(git write-tree)
+          if [ -n "$base" ] && [ "$new" = "$(git rev-parse "$base^{tree}")" ]; then echo "no change"; exit 0; fi
+          commit=$(git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit-tree "$new" -m "win-upstream results for $GITHUB_SHA (run $GITHUB_RUN_ID)")
+          git push --force origin "$commit:refs/heads/win-upstream-results"
