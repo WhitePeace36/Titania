@@ -119,6 +119,8 @@ static void test_files(void)
     CHECK(!CreateDirectoryW(p, NULL) && GetLastError() == ERROR_INVALID_NAME);
     path(p, L"d:stream");
     CHECK(!CreateDirectoryW(p, NULL) && GetLastError() == ERROR_DIRECTORY);
+    path(p, L"d::$DATA");
+    CHECK(!CreateDirectoryW(p, NULL) && GetLastError() == ERROR_DIRECTORY);
     path(p, L"d\\sub");
     CHECK(CreateDirectoryW(p, NULL) && RemoveDirectoryW(p));
     path(p, L"d");
@@ -234,6 +236,14 @@ static void test_console(void)
     type(L"a\r");
     char cb[16];
     CHECK(ReadFile(conin, cb, sizeof cb, &n, NULL) && n == 3 && !memcmp(cb, "a\r\n", 3));
+    /* multi-byte UTF-8 line split across a tight buffer: never drops input or hangs on pushed-back '\n' */
+    UINT old_cp = GetConsoleCP();
+    CHECK(SetConsoleCP(CP_UTF8));
+    WCHAR u8line[3] = { 0x00E9, L'\r', 0 };
+    type(u8line);
+    CHECK(ReadFile(conin, cb, 3, &n, NULL) && n == 3 && (unsigned char)cb[0] == 0xC3 && (unsigned char)cb[1] == 0xA9 && cb[2] == '\r');
+    CHECK(ReadFile(conin, cb, 3, &n, NULL) && n == 1 && cb[0] == '\n');
+    CHECK(SetConsoleCP(old_cp));
     type(L"b\r");
     CHECK(!ReadFile(conin, (void *)(ULONG_PTR)1, 16, &n, NULL) && GetLastError() == ERROR_NOACCESS);
     CHECK(FlushConsoleInputBuffer(conin));

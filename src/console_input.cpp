@@ -511,7 +511,7 @@ bool read_queue(WCHAR *buf, DWORD n, bool line, DWORD *got)
             WCHAR c = r.Event.Key.uChar.UnicodeChar;
             buf[o++] = c;
             if (line && c == '\r' && o < n) buf[o++] = '\n';
-            done = !line || c == '\r';
+            done = !line || c == '\r' || c == '\n';
         }
         publish_locked();
         if (!headless() || done || o == n || get_wake_fd() < 0) break;   /* no eventfd: nothing could wake the wait */
@@ -560,6 +560,7 @@ bool tt_console_input_read(HANDLE h, void *buf, DWORD n, DWORD *nread, BOOL *ok)
             queue.push_front(r);
         }
         publish_locked();
+        signal_wake();
     }
     if (nread) *nread = (DWORD)out_b;
     *ok = TRUE;
