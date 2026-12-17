@@ -1675,6 +1675,9 @@ static WINAPI HRESULT tt_SHGetKnownFolderIDList(const GUID *rfid, DWORD dwFlags,
     if (!ppidl || !tt_shell::can_write(ppidl, sizeof(*ppidl))) return E_INVALIDARG;
     *ppidl = nullptr;
     if (!rfid || !tt_shell::can_read(rfid, sizeof(GUID))) return E_INVALIDARG;
+    if (dwFlags & 0x80000000u /* KF_FLAG_ALIAS_ONLY */) return E_INVALIDARG;   /* Win11: rejected for every folder */
+    /* KF_FLAG_NOT_PARENT_RELATIVE only constrains a returned path; an ID list ignores it */
+    dwFlags &= ~0x200u;
     if (*rfid == FOLDERID_Desktop_s32 && !(dwFlags & 0x00001000 /* KF_FLAG_NO_ALIAS */)) {
         *ppidl = make_desktop_pidl();
         return *ppidl ? S_OK : E_OUTOFMEMORY;

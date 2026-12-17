@@ -372,7 +372,8 @@ static WINAPI int tt_GetGraphicsMode(HDC h) { gdi_guard g; gdi_dc *dc = gdi_get_
 static WINAPI int tt_SetGraphicsMode(HDC h, int m)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc || (m != 1 && m != 2)) return 0;
+    if (!dc) return 0;
+    if (m != 1 && m != 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     int o = dc->s.graphics;
     dc->s.graphics = m;
     return o;
@@ -433,6 +434,21 @@ void gdi_dp_to_lp(const gdi_dc *dc, double x, double y, double *ox, double *oy)
     }
     *ox = x; *oy = y;
 }
+/* Observed Win11 DPtoLP/GetClipBox under a world transform: the device-to-world matrix keeps float
+ * coefficients and a translation rounded to whole device units; without one the inverse is exact. */
+void gdi_dp_to_lp_api(const gdi_dc *dc, double x, double y, double *ox, double *oy)
+{
+    const gdi_xform &w = dc->s.world;
+    double sx, sy, tx, ty; mapping(dc, &sx, &sy, &tx, &ty);
+    double a = w.m11 * sx, b = w.m12 * sy, c = w.m21 * sx, d = w.m22 * sy, e = w.dx * sx + tx, f = w.dy * sy + ty;
+    double det = a * d - b * c;
+    bool identity = w.m11 == 1 && w.m12 == 0 && w.m21 == 0 && w.m22 == 1 && w.dx == 0 && w.dy == 0;
+    if (identity || det == 0) { gdi_dp_to_lp(dc, x, y, ox, oy); return; }
+    double ia = d / det, ib = -b / det, ic = -c / det, id = a / det;
+    double itx = floor(-(e * ia + f * ic) + 0.5), ity = floor(-(e * ib + f * id) + 0.5);
+    *ox = x * (float)ia + y * (float)ic + itx;
+    *oy = x * (float)ib + y * (float)id + ity;
+}
 bool gdi_axis_aligned(const gdi_dc *dc) { return dc->s.world.m12 == 0 && dc->s.world.m21 == 0; }
 double gdi_scale_x(const gdi_dc *dc) { double sx, sy, ox, oy; mapping(dc, &sx, &sy, &ox, &oy); return fabs(sx * hypot(dc->s.world.m11, dc->s.world.m12)); }
 double gdi_scale_y(const gdi_dc *dc) { double sx, sy, ox, oy; mapping(dc, &sx, &sy, &ox, &oy); return fabs(sy * hypot(dc->s.world.m21, dc->s.world.m22)); }
@@ -462,7 +478,7 @@ static WINAPI BOOL tt_DPtoLP(HDC h, POINT *pts, int n)
     if (n == 0) return TRUE;
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc || !pts) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    for (int i = 0; i < n; i++) { double x, y; gdi_dp_to_lp(dc, pts[i].x, pts[i].y, &x, &y); pts[i].x = (LONG)rnd(x); pts[i].y = (LONG)rnd(y); }
+    for (int i = 0; i < n; i++) { double x, y; gdi_dp_to_lp_api(dc, pts[i].x, pts[i].y, &x, &y); pts[i].x = (LONG)rnd(x); pts[i].y = (LONG)rnd(y); }
     return TRUE;
 }
 static int caps(gdi_dc *dc, int idx);

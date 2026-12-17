@@ -195,6 +195,7 @@ uint32_t gdi_dc_pixel(gdi_dc *dc, COLORREF c, bool fg);   /* a COLORREF as the D
 /* ---- coordinates */
 void gdi_lp_to_dp(const gdi_dc *dc, double x, double y, double *ox, double *oy);
 void gdi_dp_to_lp(const gdi_dc *dc, double x, double y, double *ox, double *oy);
+void gdi_dp_to_lp_api(const gdi_dc *dc, double x, double y, double *ox, double *oy);   /* DPtoLP / GetClipBox rounding */
 bool gdi_axis_aligned(const gdi_dc *dc);     /* no rotation or shear */
 double gdi_scale_x(const gdi_dc *dc);
 double gdi_scale_y(const gdi_dc *dc);

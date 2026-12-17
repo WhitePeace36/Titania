@@ -475,6 +475,8 @@ static WINAPI BOOL tt_OpenProcessToken(HANDLE p, DWORD access, HANDLE *t)
          * launcher service checks the token's session before CreateProcessAsUser) */
         if (tt_process_session((DWORD)r->u.process.pid) != tt_session_id()) { tk = token_copy(tk, tk->kind); tk->other_session = true; }
     }
+    /* no access asked: the token open is refused (Win11 26100), after the process handle checks */
+    if (!access) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     *t = token_handle(tk, access);
     if (tk != process_token()) token_unref(tk);
     if (!*t) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
@@ -515,6 +517,7 @@ static WINAPI BOOL tt_OpenThreadToken(HANDLE th, DWORD access, BOOL self, HANDLE
     } else k = thread_token(thr);
     if (!k) { tt_set_last_error(ERROR_NO_TOKEN); return FALSE; }
     if ((k->kind & 0xFF) == 0 /* SecurityAnonymous */) { token_unref(k); tt_set_last_error(ERROR_CANT_OPEN_ANONYMOUS_); return FALSE; }
+    if (!access) { token_unref(k); tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }   /* as OpenProcessToken */
     *t = token_handle(k, access);
     token_unref(k);
     return TRUE;
@@ -963,7 +966,22 @@ static WINAPI BOOL tt_GetTokenInformation(HANDLE t, int cls, void *info, DWORD l
     if (bound && len < bound) {
         out_buf m = { nullptr, 0, 0 };
         if (!token_info(tk.t, cls, m)) return FALSE;
-        if (m.len > len || !info) { *ret = m.len; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        if (m.len > len || !info) {
+            DWORD need = m.len;
+#if !TT_64
+            /* WoW64 hands back the 64-bit kernel's size for TokenGroupsAndPrivileges (a wider header and 16-byte
+             * SID_AND_ATTRIBUTES); the converted 32-bit data is smaller (Win11 26100: the second call's length differs) */
+            if (cls == 13) {
+                std::vector<uint8_t> tmp(m.len);
+                out_buf w = { tmp.data(), m.len, 0 };
+                DWORD sc = 0, rc = 0;
+                if (token_info(tk.t, 13, w) && m.len >= 16) { memcpy(&sc, tmp.data(), 4); memcpy(&rc, tmp.data() + 12, 4); need += 16 + 8 * (sc + rc); }
+            }
+#endif
+            *ret = need;
+            tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+            return FALSE;
+        }
     }
     if (!token_info(tk.t, cls, o)) return FALSE;
     *ret = o.len;

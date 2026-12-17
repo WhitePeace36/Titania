@@ -1399,7 +1399,7 @@ static WINAPI NTSTATUS_ tt_BCryptSignHash(void *key, void *pad, BYTE *in, ULONG 
     NTSTATUS_ st = ST_OK;
     if (!k) st = ST_INVALID_HANDLE;
     else if (k->kind == AK_ECDH || k->kind == AK_DH) st = ST_NOT_SUPPORTED;
-    else if (!k->finalized) st = ST_INVALID_HANDLE;
+    else if (!k->finalized) st = ST_INVALID_PARAMETER;   /* signing with a key pair not finalized yet (Windows 11) */
     else {
         ULONG need = sig_len(k.get());
         *res = need;

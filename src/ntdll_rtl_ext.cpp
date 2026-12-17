@@ -607,17 +607,15 @@ static NTSTATUS decompress_impl(USHORT format, BYTE *uncompressed, ULONG uncompr
     if (fmt == COMP_FMT_LZNT1) {
         ret = lznt1_decompress(uncompressed, uncompressed_size, compressed, compressed_size, offset, &out_len, is_fragment);
     } else {
-        if (offset > UINT32_MAX - uncompressed_size) return ST_INVALID_PARAMETER;
-        /* a fragment decodes the stream up to its end and keeps the tail; a buffer must fit completely */
+        /* (no fragments: RtlDecompressFragment takes LZNT1 only) a buffer must fit completely */
         std::vector<uint8_t> out;
-        tt_xca_result r = tt_xca_decompress(fmt, compressed, compressed_size, (size_t)offset + uncompressed_size, out);
+        tt_xca_result r = tt_xca_decompress(fmt, compressed, compressed_size, uncompressed_size, out);
         if (r == TT_XCA_NO_MEMORY) return ST_NO_MEMORY;
-        if (r != TT_XCA_OK && !(is_fragment && r == TT_XCA_FULL)) return ST_BAD_COMPRESSION_BUFFER;
-        out_len = out.size() > offset ? (ULONG)(out.size() - offset) : 0;
+        if (r != TT_XCA_OK) return ST_BAD_COMPRESSION_BUFFER;
+        out_len = (ULONG)out.size();
         /* Win11 XPRESS_HUFF RtlDecompressBufferEx requires exact UncompressedBufferSize match */
-        if (!is_fragment && fmt == COMP_FMT_XPRESS_HUFF && out_len != uncompressed_size)
-            return ST_BAD_COMPRESSION_BUFFER;
-        if (out_len) memcpy(uncompressed, out.data() + offset, out_len);
+        if (fmt == COMP_FMT_XPRESS_HUFF && out_len != uncompressed_size) return ST_BAD_COMPRESSION_BUFFER;
+        if (out_len) memcpy(uncompressed, out.data(), out_len);
     }
     if (ret == ST_SUCCESS && final_size && !tt_probe_write_val(final_size, out_len, &st)) return st;
     return ret;
@@ -627,6 +625,9 @@ static WINAPI NTSTATUS tt_RtlDecompressFragment(USHORT format, BYTE *uncompresse
     BYTE *compressed, ULONG compressed_size, ULONG offset, ULONG *final_size, void *workspace)
 {
     (void)workspace;
+    /* only LZNT1 has a fragment decoder; XPRESS and XPRESS_HUFF are unsupported here (Windows 11 26100) */
+    if (NTSTATUS st = check_comp_format(format, false)) return st;
+    if ((format & COMP_FMT_MASK) != COMP_FMT_LZNT1) return ST_UNSUPPORTED_COMPRESSION;
     return decompress_impl(format, uncompressed, uncompressed_size, compressed, compressed_size, offset, final_size, true);
 }
 

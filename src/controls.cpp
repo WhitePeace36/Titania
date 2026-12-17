@@ -452,11 +452,11 @@ static LRESULT listbox_msg(listbox *b, UINT m, WPARAM wp, LPARAM lp)
         return (int)wp == b->cur;
     case 0x0188: return multi(b) ? (b->caret >= 0 ? b->caret : 0) : b->cur;        /* LB_GETCURSEL */
     case 0x0189:                                                                   /* LB_GETTEXT */
-        if (!valid || (int)wp >= (int)b->items.size()) return LB_ERR;
+        if (!valid || (int)wp >= (int)b->items.size()) { tt_set_last_error(1413 /* ERROR_INVALID_INDEX */); return LB_ERR; }
         if (!has_strings(b)) { if (lp && tt_mem_writable((void *)lp, sizeof(ULONG_PTR))) *(ULONG_PTR *)lp = b->items[(int)wp].data; return sizeof(ULONG_PTR); }
         return text_out(b, b->items[(int)wp].text, lp);
     case 0x018A:                                                                   /* LB_GETTEXTLEN */
-        if (!valid || (int)wp >= (int)b->items.size()) return LB_ERR;
+        if (!valid || (int)wp >= (int)b->items.size()) { tt_set_last_error(1413 /* ERROR_INVALID_INDEX */); return LB_ERR; }
         return has_strings(b) ? text_len(b, b->items[(int)wp].text) : (LRESULT)sizeof(ULONG_PTR);
     case 0x018B: return n;                                                         /* LB_GETCOUNT */
     case 0x018F: case 0x01A2: case 0x018C: {                                       /* LB_FINDSTRING / LB_FINDSTRINGEXACT / LB_SELECTSTRING */
@@ -507,11 +507,11 @@ static LRESULT listbox_msg(listbox *b, UINT m, WPARAM wp, LPARAM lp)
         return 0;
     }
     case 0x0199:                                                                   /* LB_GETITEMDATA */
-        if (!valid) return LB_ERR;
+        if (!valid) { tt_set_last_error(1413 /* ERROR_INVALID_INDEX */); return LB_ERR; }
         return (int)wp < (int)b->items.size() ? (LRESULT)b->items[(int)wp].data : 0;
     case 0x019A:                                                                   /* LB_SETITEMDATA */
         if ((int)wp == -1) { for (auto &it : b->items) it.data = (ULONG_PTR)lp; return 0; }
-        if (!valid || (int)wp >= (int)b->items.size()) return LB_ERR;
+        if (!valid || (int)wp >= (int)b->items.size()) { tt_set_last_error(1413 /* ERROR_INVALID_INDEX */); return LB_ERR; }
         b->items[(int)wp].data = (ULONG_PTR)lp;
         return 0;
     case 0x019C: if (!valid) return LB_ERR; b->anchor = (int)wp; return 0;         /* LB_SETANCHORINDEX */

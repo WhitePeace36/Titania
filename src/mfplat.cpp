@@ -1483,6 +1483,17 @@ static WINAPI HRESULT tt_MFDeserializeAttributesFromStream(IMFAttributes_ *attr,
 static HRESULT pv_to_i64(const PROPVARIANT *p, LONGLONG *out, bool *unsigned_big)
 {
     *unsigned_big = false;
+    if (p->vt & VT_VECTOR) {
+        /* Windows converts a one-element vector like its element; any other count is a type mismatch */
+        static const unsigned char sz[] = { 0, 0, 2, 4, 4, 8, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 1, 1, 2, 4, 8, 8, 4, 4 };
+        USHORT base = p->vt & VT_TYPEMASK;
+        size_t n = base == VT_LPWSTR ? sizeof(WCHAR *) : base < sizeof sz ? sz[base] : 0;
+        if (p->vt != (VT_VECTOR | base) || !n || p->blob.cbSize != 1 || !p->blob.pBlobData) return (HRESULT)0x80028ca0;
+        PROPVARIANT e = {};
+        e.vt = base;
+        memcpy(&e.uhVal, p->blob.pBlobData, n);
+        return pv_to_i64(&e, out, unsigned_big);
+    }
     switch (p->vt) {
     case VT_EMPTY: *out = 0; return S_OK;
     case VT_I1: *out = (signed char)p->ulVal; return S_OK;

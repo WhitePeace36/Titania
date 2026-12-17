@@ -53,7 +53,7 @@ static void test_notify(void)
     WaitForSingleObject(t, INFINITE); CloseHandle(t);
     /* errors */
     CHECK(RegNotifyChangeKeyValue((HKEY)0x1234, FALSE, REG_NOTIFY_CHANGE_LAST_SET, ev, TRUE) == ERROR_INVALID_HANDLE, "notify bad key");
-    CHECK(RegNotifyChangeKeyValue(root, FALSE, 0, ev, TRUE) == ERROR_INVALID_PARAMETER, "notify no filter");
+    CHECK(RegNotifyChangeKeyValue(root, FALSE, 0, ev, TRUE) == ERROR_SUCCESS, "notify no filter (Windows 11 accepts it)");
     CHECK(RegNotifyChangeKeyValue(root, FALSE, 0x100, ev, TRUE) == ERROR_INVALID_PARAMETER, "notify bad filter");
     CHECK(RegNotifyChangeKeyValue(root, FALSE, REG_NOTIFY_CHANGE_LAST_SET, NULL, TRUE) == ERROR_INVALID_PARAMETER, "notify async without event");
     CHECK(RegNotifyChangeKeyValue(root, FALSE, REG_NOTIFY_CHANGE_LAST_SET, (HANDLE)0x5678, TRUE) == ERROR_INVALID_HANDLE, "notify bad event");

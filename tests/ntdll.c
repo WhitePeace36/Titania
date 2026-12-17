@@ -1117,7 +1117,7 @@ static void test_sync_objects(void)
     us(&name, L"\\Sessions\\1\\BaseNamedObjects\\tt_nt_timer");
     CHECK(pNtCreateTimer(&h, TIMER_ALL_ACCESS, &oa, 2) == (NTSTATUS)0xC00000F2);   /* _PARAMETER_4: golden ntdll.NtCreateTimer.bad_type */
     CHECK(pNtCreateTimer(&h, TIMER_ALL_ACCESS, &oa, 0 /* NotificationTimer */) == 0);
-    CHECK(pNtQueryTimer(h, 0, &ti, sizeof ti, &ret) == 0 && ti.left.QuadPart == 0 && !ti.state && ret == 16);
+    CHECK(pNtQueryTimer(h, 0, &ti, sizeof ti, &ret) == 0 && ti.left.QuadPart < 0 && !ti.state && ret == 16);   /* never set: 0 - interrupt time */
     LARGE_INTEGER due; due.QuadPart = -50 * 10000;   /* 50 ms */
     CHECK(pNtSetTimer(h, &due, NULL, NULL, FALSE, 0, &bprev) == 0 && bprev == FALSE);
     CHECK(pNtQueryTimer(h, 0, &ti, sizeof ti, NULL) == 0 && ti.left.QuadPart > 0 && ti.left.QuadPart <= 50 * 10000 && !ti.state);
@@ -5317,7 +5317,7 @@ static void test_topic350_parity(void)
             CHECK(pNtSetTimer(tm, &soon, NULL, NULL, FALSE, 0, (BOOLEAN *)guard_p) == ST_GUARD);
             struct { LARGE_INTEGER rem; BOOLEAN state; } tbi;
             memset(&tbi, 0xCC, sizeof tbi);
-            CHECK(pNtQueryTimer(tm, 0, &tbi, 16, NULL) == 0 && tbi.rem.QuadPart == 0 && tbi.state == FALSE);
+            CHECK(pNtQueryTimer(tm, 0, &tbi, 16, NULL) == 0 && tbi.rem.QuadPart < 0 && tbi.state == FALSE);   /* never set */
             CloseHandle(tm);
         }
         /* NtSuspendThread on self with PAGE_GUARD prev returns STATUS_GUARD_PAGE_VIOLATION without self-suspending */

@@ -648,7 +648,8 @@ cng_key *sym_key_new(cng_alg *a, const BYTE *secret, ULONG cb)
 
 static NTSTATUS_ generate_sym(cng_alg *a, void **out, BYTE *obj, ULONG cbobj, BYTE *secret, ULONG cbsecret, ULONG flags)
 {
-    if (a->d->cls != CLS_CIPHER && a->d->cls != CLS_KDF) return ST_INVALID_HANDLE;
+    /* a provider without symmetric keys (a hash, Windows 11): not supported, the handle itself is fine */
+    if (a->d->cls != CLS_CIPHER && a->d->cls != CLS_KDF) return ST_NOT_SUPPORTED;
     if (!out || !tt_mem_writable(out, sizeof(void *))) return ST_INVALID_PARAMETER;
     if (cbsecret && (!secret || !tt_mem_readable(secret, cbsecret))) return ST_INVALID_PARAMETER;
     (void)flags;   /* reserved */

@@ -97,7 +97,11 @@ static WINAPI BOOL tt_SetDlgItemInt(HWND dlg, int id, UINT v, BOOL sign)
     int i = 0; for (; a[i]; i++) b[i] = (WCHAR)a[i]; b[i] = 0;
     return tt_SetDlgItemTextW(dlg, id, b);
 }
-static WINAPI BOOL tt_CheckDlgButton(HWND dlg, int id, UINT check) { return tt_SendDlgItemMessageW(dlg, id, 0x00F1 /* BM_SETCHECK */, check, 0) == 0; }
+static WINAPI BOOL tt_CheckDlgButton(HWND dlg, int id, UINT check)
+{
+    HWND h = tt_GetDlgItem(dlg, id);   /* no such item: FALSE with GetDlgItem's error */
+    return h && api<send_t>("user32", "SendMessageW")(h, 0x00F1 /* BM_SETCHECK */, check, 0) == 0;
+}
 static WINAPI UINT tt_IsDlgButtonChecked(HWND dlg, int id) { return (UINT)tt_SendDlgItemMessageW(dlg, id, 0x00F0 /* BM_GETCHECK */, 0, 0); }
 
 /* ------------------------------------------------------------------ GetDiskFreeSpace */

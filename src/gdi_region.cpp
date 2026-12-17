@@ -394,16 +394,38 @@ static int clip_rect_op(HDC h, int l, int t, int r, int b, bool exclude)
     if (dc->mf) tt_mf_rect(dc, exclude ? MF_EXCLUDE : MF_INTERSECT, l, t, r, b);
     RECT lr = { l, t, r, b }, d = gdi_rect_to_dev(dc, &lr);
     gdi_region tmp;
-    if (d.right > d.left && d.bottom > d.top) pixman_region32_init_rect(&tmp.r, d.left, d.top, (unsigned)(d.right - d.left), (unsigned)(d.bottom - d.top));
+    bool axis = gdi_axis_aligned(dc);
+    if (axis) {
+        if (d.right > d.left && d.bottom > d.top) pixman_region32_init_rect(&tmp.r, d.left, d.top, (unsigned)(d.right - d.left), (unsigned)(d.bottom - d.top));
+    } else {
+        /* rotated or sheared: the rectangle's device parallelogram, filled like CreatePolygonRgn (corners rounded half away from zero) */
+        const int lx[4] = { l, r, r, l }, ly[4] = { t, t, b, b };
+        double px[4], py[4];
+        for (int i = 0; i < 4; i++) {
+            gdi_lp_to_dp(dc, lx[i], ly[i], &px[i], &py[i]);
+            px[i] = round(px[i] + ((dc->s.layout & 1 /* LAYOUT_RTL */) ? 1.0 : 0.0));   /* round(): no overflow far off the surface */
+            py[i] = round(py[i]);
+        }
+        if (!gdi_region_rows_ok(py, 4)) return 0;
+        std::vector<pixman_box32_t> spans;
+        const int four = 4;
+        rasterize_poly(px, py, &four, 1, false, push_span, &spans, -1e300, 1e300, true);
+        if (!gdi_region_from_spans(&tmp.r, spans)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    }
     if (!dc->s.clip) {
         dc->s.clip = new (std::nothrow) gdi_region();
         if (!dc->s.clip) return 0;
         dc->s.clip->type = G_REGION;
         pixman_region32_init_rect(&dc->s.clip->r, dc->vis.left, dc->vis.top, (unsigned)(dc->vis.right - dc->vis.left), (unsigned)(dc->vis.bottom - dc->vis.top));
     }
+    pixman_box32_t prev = *pixman_region32_extents(&dc->s.clip->r);
+    bool had = pixman_region32_not_empty(&dc->s.clip->r);
     if (exclude) pixman_region32_subtract(&dc->s.clip->r, &dc->s.clip->r, &tmp.r);
     else pixman_region32_intersect(&dc->s.clip->r, &dc->s.clip->r, &tmp.r);
-    int type = clip_type(dc);
+    /* the type of the clip region itself (a part off the surface still counts) */
+    int type = region_type(&dc->s.clip->r);
+    /* Win11: emptying the clip with a rectangle that overlapped it vertically still reports COMPLEXREGION */
+    if (type == 1 && !exclude && axis && had && d.right > d.left && d.top < prev.y2 && prev.y1 < d.bottom) return 3;
     return type == 2 ? 3 : type;   /* Windows reports one rectangle as complex here */
 }
 static WINAPI int tt_IntersectClipRect(HDC h, int l, int t, int r, int b) { return clip_rect_op(h, l, t, r, b, false); }
@@ -416,7 +438,9 @@ static WINAPI int tt_OffsetClipRgn(HDC h, int x, int y)
         double x0, y0, x1, y1;
         gdi_lp_to_dp(dc, 0, 0, &x0, &y0);
         gdi_lp_to_dp(dc, x, y, &x1, &y1);
-        pixman_region32_translate(&dc->s.clip->r, (int)rnd(x1 - x0), (int)rnd(y1 - y0));
+        /* half away from zero; the result is the type of the clip region itself, off-surface parts included */
+        pixman_region32_translate(&dc->s.clip->r, (int)lround(x1 - x0), (int)lround(y1 - y0));
+        return region_type(&dc->s.clip->r);
     }
     return clip_type(dc);
 }
@@ -429,12 +453,16 @@ static WINAPI int tt_GetClipBox(HDC h, RECT *out)
     int t = region_type(&c);
     pixman_box32_t *e = pixman_region32_extents(&c);
     if (t == 1) *out = { 0, 0, 0, 0 };
-    else {   /* back to logical coordinates */
-        double x0, y0, x1, y1;
+    else {   /* back to logical coordinates: the bounds of all four corners (a rotation turns the box) */
         int rtl = (dc->s.layout & 1 /* LAYOUT_RTL */) ? 1 : 0;
-        gdi_dp_to_lp(dc, e->x1 - dc->origin.x - rtl, e->y1 - dc->origin.y, &x0, &y0);
-        gdi_dp_to_lp(dc, e->x2 - dc->origin.x - rtl, e->y2 - dc->origin.y, &x1, &y1);
-        *out = { (LONG)rnd(std::min(x0, x1)), (LONG)rnd(std::min(y0, y1)), (LONG)rnd(std::max(x0, x1)), (LONG)rnd(std::max(y0, y1)) };
+        double lo_x = 1e300, lo_y = 1e300, hi_x = -1e300, hi_y = -1e300;
+        for (int i = 0; i < 4; i++) {
+            double x, y;
+            gdi_dp_to_lp_api(dc, (i & 1 ? e->x2 : e->x1) - dc->origin.x - rtl, (i & 2 ? e->y2 : e->y1) - dc->origin.y, &x, &y);
+            lo_x = std::min(lo_x, x); lo_y = std::min(lo_y, y); hi_x = std::max(hi_x, x); hi_y = std::max(hi_y, y);
+        }
+        *out = { (LONG)rnd(lo_x), (LONG)rnd(lo_y), (LONG)rnd(hi_x), (LONG)rnd(hi_y) };
+        if (t == 2 && !gdi_axis_aligned(dc)) t = 3;   /* Win11 reports a turned box as complex */
     }
     pixman_region32_fini(&c);
     return t;

@@ -32,7 +32,7 @@
 #include <tuple>
 #include <utility>
 #include <vector>
-static bool dyn_dir_path(int id, int *root, std::u16string *path);
+static bool dyn_dir_path(int id, int *root, std::u16string *path, bool anon_ok = false);
 static bool dir_id_path(int id, std::u16string &out);
 static bool dyn_dir_child(int *at, const std::u16string &name, bool ci, std::u16string *path);
 static void ci_resolve_named(std::u16string &out, size_t from);
@@ -251,7 +251,7 @@ NTSTATUS object_name(const OA *oa, std::u16string &out, bool need_name, OA *oa_o
             if (s[0] == '\\') return ST_OBJECT_PATH_SYNTAX_BAD;
             dir = dir_of(r.get());
             at = dir;
-            if (dir >= 100 && !dyn_dir_path(dir, &dir, &sub)) return ST_OBJECT_PATH_NOT_FOUND;
+            if (dir >= 100 && !dyn_dir_path(dir, &dir, &sub, true)) return ST_OBJECT_PATH_NOT_FOUND;
             if (dir != DIR_BNO_GLOBAL && dir != DIR_BNO_SESS0 && dir != DIR_BNO_SESS1) {
                 std::u16string full;
                 if (!dir_id_path(at, full)) return ST_OBJECT_PATH_NOT_FOUND;
@@ -734,14 +734,23 @@ static std::vector<dyn_ns_node> &dyn_ns_nodes()
 /* An object in a directory a program made below \BaseNamedObjects (NtCreateDirectoryObject) has that directory's name in
  * front of its own, with DIR_SEP where the NT name has a backslash, which names in the namespace below do not have */
 static constexpr char16_t DIR_SEP = 2;
-/* the program's directory id: where it is (*root) and its name below there, with a DIR_SEP at the end; false: gone */
-static bool dyn_dir_path(int id, int *root, std::u16string *path)
+/* the program's directory id: where it is (*root) and its name below there, with a DIR_SEP at the end; false: gone.
+ * anon_ok: a directory made without a name (no node) is a namespace of its own for the objects named in it, kept
+ * apart below session 1 by a leading DIR_SEP no real name path has. */
+static bool dyn_dir_path(int id, int *root, std::u16string *path, bool anon_ok)
 {
     std::u16string p;
     tt::ScopedLock l(dyn_ns_lock);
     while (id >= 100) {
         const dyn_ns_node *f = nullptr;
         for (const auto &n : dyn_ns_nodes()) if (n.is_dir && n.id == id) { f = &n; break; }
+        if (!f && anon_ok) {
+            std::u16string tag = u"anon";
+            for (char c : std::to_string(id)) tag += (char16_t)c;
+            p = DIR_SEP + tag + DIR_SEP + p;
+            id = DIR_BNO_SESS1;
+            break;
+        }
         if (!f) return false;
         p = f->name + DIR_SEP + p;
         id = f->parent_dir;
@@ -942,7 +951,7 @@ static std::vector<ns_entry> dir_entries(int dir)
     }
     default: {
         int root; std::u16string path;
-        if (!dyn_dir_path(dir, &root, &path) || (root != DIR_BNO_GLOBAL && root != DIR_BNO_SESS0 && root != DIR_BNO_SESS1)) break;
+        if (!dyn_dir_path(dir, &root, &path, true) || (root != DIR_BNO_GLOBAL && root != DIR_BNO_SESS0 && root != DIR_BNO_SESS1)) break;
         std::vector<std::tuple<std::string, int, int>> live;
         tt_named_enumerate(live);
         for (const auto &ent : live) {
@@ -997,8 +1006,11 @@ static NTSTATUS probe_oa_open(const OA *oa, OA &oa_copy, std::u16string &name_ou
 /* Walk the NT object namespace from start_dir along rel_path (components separated by '\').
  * want_symlink == false: expects a Directory (follows symbolic links); sets *out_dir.
  * want_symlink == true:  expects a SymbolicLink (does not follow the final link); sets *out_target. */
-static NTSTATUS walk_namespace(int start_dir, const std::u16string &path, bool ci, bool want_symlink,
-                               int *out_dir, std::u16string *out_target, int depth, int *out_link_id = nullptr)
+/* internal: the walk reached a Device object; Windows hands the rest to the I/O manager's parse routine, which
+ * fails a non-file open (no open packet) with STATUS_OBJECT_TYPE_MISMATCH. Never returned to callers. */
+static constexpr NTSTATUS ST_REACHED_DEVICE_ = (NTSTATUS)0xE0000024;
+static NTSTATUS walk_namespace_raw(int start_dir, const std::u16string &path, bool ci, bool want_symlink,
+                                   int *out_dir, std::u16string *out_target, int depth, int *out_link_id = nullptr)
 {
     if (depth > 8) return ST_OBJECT_PATH_NOT_FOUND;
     int cur = start_dir;
@@ -1025,11 +1037,11 @@ static NTSTATUS walk_namespace(int start_dir, const std::u16string &path, bool c
                 int next_dir = -99;
                 std::u16string sub = hit->target.size() > 1 ? hit->target.substr(1) : std::u16string();
                 NTSTATUS st = sub.empty() ? (next_dir = DIR_ROOT, ST_SUCCESS)
-                                          : walk_namespace(DIR_ROOT, sub, ci, false, &next_dir, nullptr, depth + 1);
+                                          : walk_namespace_raw(DIR_ROOT, sub, ci, false, &next_dir, nullptr, depth + 1);
                 if (st) return st == ST_OBJECT_TYPE_MISMATCH ? ST_OBJECT_PATH_NOT_FOUND : st;
                 cur = next_dir;
             } else {
-                return ST_OBJECT_PATH_NOT_FOUND;
+                return hit->type == u"Device" ? ST_REACHED_DEVICE_ : ST_OBJECT_PATH_NOT_FOUND;
             }
             pos = slash + 1;
             continue;
@@ -1047,13 +1059,19 @@ static NTSTATUS walk_namespace(int start_dir, const std::u16string &path, bool c
         if (hit->to_dir()) {
             std::u16string sub = hit->target.size() > 1 ? hit->target.substr(1) : std::u16string();
             if (sub.empty()) { *out_dir = DIR_ROOT; return ST_SUCCESS; }
-            return walk_namespace(DIR_ROOT, sub, ci, false, out_dir, nullptr, depth + 1);
+            return walk_namespace_raw(DIR_ROOT, sub, ci, false, out_dir, nullptr, depth + 1);
         }
-        return ST_OBJECT_TYPE_MISMATCH;
+        return hit->type == u"Device" ? ST_REACHED_DEVICE_ : ST_OBJECT_TYPE_MISMATCH;
     }
     if (want_symlink) return ST_OBJECT_TYPE_MISMATCH;
     *out_dir = cur;
     return ST_SUCCESS;
+}
+static NTSTATUS walk_namespace(int start_dir, const std::u16string &path, bool ci, bool want_symlink,
+                               int *out_dir, std::u16string *out_target, int depth, int *out_link_id = nullptr)
+{
+    NTSTATUS st = walk_namespace_raw(start_dir, path, ci, want_symlink, out_dir, out_target, depth, out_link_id);
+    return st == ST_REACHED_DEVICE_ ? ST_OBJECT_TYPE_MISMATCH : st;
 }
 
 static NTSTATUS resolve_open_target(const OA *oa, bool want_symlink, OA &oa_copy, int *out_dir, std::u16string *out_target, int *out_link_id = nullptr, bool *out_reopen_root = nullptr)
@@ -1179,6 +1197,8 @@ static WINAPI NTSTATUS tt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK acces
         for (const auto &e : existing) {
             if (e.subdir >= 100 || e.dyn_link_id >= 100) continue; /* handled under dyn_ns_lock below */
             if (u16_eq(e.name, leaf, ci)) {
+                /* another type's object of that name: the type check comes first (Win11, OBJ_OPENIF or not) */
+                if (e.subdir == -99 && !e.is_link()) return ST_OBJECT_TYPE_MISMATCH;
                 if (!open_if) return ST_OBJECT_NAME_COLLISION;
                 if (e.subdir == -99) return ST_OBJECT_TYPE_MISMATCH;
                 dir_id = e.subdir;
@@ -1264,6 +1284,7 @@ static WINAPI NTSTATUS tt_NtCreateSymbolicLinkObject(HANDLE *out, ACCESS_MASK ac
         for (const auto &e : existing) {
             if (e.subdir >= 100 || e.dyn_link_id >= 100) continue;
             if (u16_eq(e.name, leaf, ci)) {
+                if (e.subdir == -99 && !e.is_link()) return ST_OBJECT_TYPE_MISMATCH;   /* as NtCreateDirectoryObject */
                 if (!open_if) return ST_OBJECT_NAME_COLLISION;
                 if (!e.is_link()) return ST_OBJECT_TYPE_MISMATCH;
                 final_target = e.target;
@@ -1412,7 +1433,9 @@ static WINAPI NTSTATUS tt_NtQueryDirectoryObject(HANDLE dir_handle, void *buffer
 
     if (index >= ents.size()) {
         if (length >= hdr_sz) memcpy(buffer, &empty, hdr_sz);
-        if (ret_length) memcpy(ret_length, &hdr_sz, sizeof hdr_sz);
+        /* WoW64 hands back its local ReturnLength (0) for STATUS_NO_MORE_ENTRIES (observed Win11 26100 x86) */
+        ULONG rl = TT_64 ? hdr_sz : 0;
+        if (ret_length) memcpy(ret_length, &rl, sizeof rl);
         return ST_NO_MORE_ENTRIES;
     }
 
@@ -1941,6 +1964,8 @@ static WINAPI NTSTATUS tt_NtQueryTimer(HANDLE h, int cls, void *buf, ULONG len, 
     tt_shobj_unlock(r.get()); tt_obj_unlock(r.get());
     int64_t left = armed ? (due - mono_ns()) / 100 : 0;
     LONGLONG rem = left > 0 ? left : 0;
+    /* never set: Windows reports DueTime (0) minus the interrupt time, a negative value (Win11 26100) */
+    if (!armed && !due) rem = -(LONGLONG)(mono_ns() / 100);
     BYTE *p = (BYTE *)buf;
     memcpy(p, &rem, sizeof rem);
     p[8] = (BOOLEAN)sig;

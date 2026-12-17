@@ -1209,7 +1209,11 @@ public:
         *out = nullptr;
         if (!name) return E_INVALIDARG;
         if (rot_lookup_obj(name, nullptr, out)) return S_OK;
-        WCHAR *d = display_of(name);
+        HRESULT ghr = S_OK;
+        WCHAR *d = display_of(name, &ghr);
+        /* like Register: a pointer moniker has no comparison data, so its GetDisplayName failure (E_NOTIMPL) is the result */
+        DWORD sys = 0;
+        if (!d && ghr < 0 && name->IsSystemMoniker(&sys) == S_OK && sys == 5 /* MKSYS_POINTERMONIKER */) return ghr;
         HRESULT hr = rot_get(nullptr, d, out);
         tt_heap_free(d);
         return hr;

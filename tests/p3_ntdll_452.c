@@ -842,32 +842,20 @@ static void test_review_regressions(void)
         BYTE out[64] = {0}; ULONG flen = 0;
         CHECK(pDecomp(3 /* XPRESS */, out, sizeof(out), bad_xpress, sizeof(bad_xpress), &flen) == (NTSTATUS)0xC0000242,
               "C1: XPRESS dp+len 32-bit overflow rejected");
-        CHECK(pDecompFrag(3, out, 0x100, bad_xpress, sizeof(bad_xpress), 0xFFFFFFF0u, &flen, NULL) == (NTSTATUS)0xC000000D,
-              "C1: RtlDecompressFragment offset+size wrap rejected");
+        /* RtlDecompressFragment decodes LZNT1 only: XPRESS is STATUS_UNSUPPORTED_COMPRESSION before any check (Windows 11) */
+        CHECK(pDecompFrag(3, out, 0x100, bad_xpress, sizeof(bad_xpress), 0xFFFFFFF0u, &flen, NULL) == (NTSTATUS)0xC000025F,
+              "C1: RtlDecompressFragment XPRESS unsupported");
         /* M7: Windows ignores the chunk signature bits (Wine's ntdll rtl.c test_RtlDecompressBuffer, "uncompressed chunk
          * with invalid magic": STATUS_SUCCESS); the chunk size still bounds the copy */
         BYTE bad_lznt1[4] = { 0x01, 0x40, 'x', 'y' }; /* signature bits != 0x3000 */
         CHECK(pDecomp(2 /* LZNT1 */, out, sizeof(out), bad_lznt1, sizeof(bad_lznt1), &flen) == 0 && flen == 2 &&
               out[0] == 'x' && out[1] == 'y', "M7: LZNT1 chunk with another signature decoded like Windows");
 
-        /* "ABCD" + match(dist 4, len 8) + EOF: a fragment ending inside the match keeps the bytes that fit */
+        /* "ABCD" + match(dist 4, len 8) + EOF */
         BYTE x[4 + 4 + 2] = { 0xFF, 0xFF, 0xFF, 0x0F, 'A', 'B', 'C', 'D', (3 << 3) | 5, 0 };
-        memset(out, 0, sizeof(out)); flen = 0;
-        CHECK(pDecompFrag(3, out, 8, x, sizeof(x), 0, &flen, NULL) == 0 && flen == 8 && !memcmp(out, "ABCDABCD", 8),
-              "XPRESS fragment ending inside a match keeps its head (flen=%lu)", (unsigned long)flen);
-        memset(out, 0, sizeof(out)); flen = 0;
-        CHECK(pDecompFrag(3, out, 4, x, sizeof(x), 6, &flen, NULL) == 0 && flen == 4 && !memcmp(out, "CDAB", 4),
-              "XPRESS fragment at offset inside a match (flen=%lu)", (unsigned long)flen);
+        CHECK(pDecompFrag(3, out, 8, x, sizeof(x), 0, &flen, NULL) == (NTSTATUS)0xC000025F, "XPRESS fragment unsupported");
+        CHECK(pDecompFrag(4, out, 8, x, sizeof(x), 0, &flen, NULL) == (NTSTATUS)0xC000025F, "XPRESS_HUFF fragment unsupported");
         CHECK(pDecomp(3, out, 8, x, sizeof(x), &flen) == (NTSTATUS)0xC0000242, "XPRESS buffer too small for the match");
-
-        /* one ~2 GiB match at a 3 GiB fragment offset: STATUS_NO_MEMORY, not an aborting 2 GiB staging vector */
-        ULONG huge = 0x7FFFFFF0u;
-        BYTE big[sizeof(bad_xpress)];
-        memcpy(big, bad_xpress, sizeof(big));
-        ULONG all = 0x0FFFFFFFu; memcpy(big, &all, 4);
-        memcpy(big + 14, &huge, 4);
-        CHECK(pDecompFrag(3, out, 0x10, big, sizeof(big), 0xC0000000u, &flen, NULL) == (NTSTATUS)0xC0000017,
-              "XPRESS huge match at huge fragment offset -> STATUS_NO_MEMORY");
     }
 
     /* C2/C3/C4: Security Descriptor regressions */

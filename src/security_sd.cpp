@@ -474,13 +474,14 @@ static bool sd_settable(SD_ *sd)
 static WINAPI BOOL tt_SetSecurityDescriptorDacl(SD_ *sd, BOOL present, void *dacl, BOOL defaulted)
 {
     if (!sd_settable(sd)) return FALSE;
-    sd->Control = (WORD)((sd->Control & ~0x000Cu) | (present ? 0x4 : 0) | (defaulted ? 0x8 : 0));
+    /* as RtlSetDaclSecurityDescriptor: SE_DACL_DEFAULTED only goes with a present DACL */
+    sd->Control = (WORD)((sd->Control & ~0x000Cu) | (present ? 0x4 : 0) | (present && defaulted ? 0x8 : 0));
     sd->Dacl = present ? dacl : NULL;
     return TRUE;
 }
 static WINAPI BOOL tt_SetSecurityDescriptorOwner(SD_ *sd, void *owner, BOOL def) { if (!sd_settable(sd)) return FALSE; sd->Owner = owner; sd->Control = (WORD)((sd->Control & ~1u) | (def ? 1 : 0)); return TRUE; }
 static WINAPI BOOL tt_SetSecurityDescriptorGroup(SD_ *sd, void *grp, BOOL def) { if (!sd_settable(sd)) return FALSE; sd->Group = grp; sd->Control = (WORD)((sd->Control & ~2u) | (def ? 2 : 0)); return TRUE; }
-static WINAPI BOOL tt_SetSecurityDescriptorSacl(SD_ *sd, BOOL present, void *sacl, BOOL def) { if (!sd_settable(sd)) return FALSE; sd->Sacl = present ? sacl : NULL; sd->Control = (WORD)((sd->Control & ~0x30u) | (present ? 0x10 : 0) | (def ? 0x20 : 0)); return TRUE; }
+static WINAPI BOOL tt_SetSecurityDescriptorSacl(SD_ *sd, BOOL present, void *sacl, BOOL def) { if (!sd_settable(sd)) return FALSE; sd->Sacl = present ? sacl : NULL; sd->Control = (WORD)((sd->Control & ~0x30u) | (present ? 0x10 : 0) | (present && def ? 0x20 : 0)); return TRUE; }
 WINAPI BOOL tt_sec::tt_InitializeAcl(ACL_ *acl, DWORD len, DWORD rev)
 {
     if (len < sizeof(ACL_)) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }

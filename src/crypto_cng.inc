@@ -570,6 +570,7 @@ static NTSTATUS_ create_hash(cng_alg *a, void **out, ULONG cbobj, BYTE *obj, BYT
     if (obj && cbobj < a->d->object_len) return ST_BUFFER_TOO_SMALL;   /* the caller's object buffer must hold the object */
     bool mac = a->d->hash == H_AES_CMAC || a->d->hash == H_AES_GMAC;
     if (mac && cbsecret != 16 && cbsecret != 24 && cbsecret != 32) return ST_INVALID_PARAMETER;
+    if (secret && !a->hmac && !mac) return ST_INVALID_PARAMETER;   /* a key for a plain hash (Windows 11; as BCryptHash) */
     cng_hash *h = new cng_hash();
     h->d = a->d; h->hmac = a->hmac; h->reusable = (flags & 0x20) || a->reusable;
     bool ok = true;

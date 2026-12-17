@@ -405,6 +405,12 @@ bool pidl_for_known(const GUID &id, Pidl &out)
         if (*v.known == id) { out = pidl_for_virtual(*v.clsid); return true; }
     return false;
 }
+/* SHGetKnownFolderPath: a virtual known folder has no file-system path */
+extern "C" bool tt_shell_known_is_virtual(const GUID *id)
+{
+    for (const Virtual &v : virtuals) if (*v.known == *id) return true;
+    return false;
+}
 
 static int item_compare(const uint8_t *a, const uint8_t *b)
 {

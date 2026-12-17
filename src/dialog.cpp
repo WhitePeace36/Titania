@@ -664,6 +664,7 @@ HWND create(HINSTANCE inst, const void *tpl, size_t limit, HWND owner, DLGPROC p
     };
 
     /* the controls */
+    bool made_child = false;
     for (const item_tpl &it : items) {
         LPCWSTR icls = it.cls ? it.cls : (LPCWSTR)class_from_ordinal(it.cls_ord);
         if (!icls) icls = (LPCWSTR)(ULONG_PTR)it.cls_ord;
@@ -686,11 +687,14 @@ HWND create(HINSTANCE inst, const void *tpl, size_t limit, HWND owner, DLGPROC p
         if (d->dead || !is_window(h)) return bail();
         if (!c) {
             if (t.style & DS_NOFAILCREATE) continue;
-            DWORD err = tt_get_last_error();
+            /* Win11: the control's error (ERROR_CANNOT_FIND_WND_CLASS) survives only when no earlier control was
+             * created; destroying those leaves 0 (observed with CreateDialogIndirectParamW) */
+            DWORD err = made_child ? 0 : tt_get_last_error();
             destroy_window(h);
             tt_set_last_error(err);
             return bail();
         }
+        made_child = true;
         if (d->font) send(c, WM_SETFONT_, (WPARAM)d->font, FALSE);
         if (d->dead || !is_window(h)) return bail();
         if (!d->defid && (dlgcode(c, nullptr) & DLGC_DEFPUSHBUTTON)) d->defid = it.id;

@@ -30,6 +30,7 @@
 #include <new>
 extern "C" void tt_com_safe_release(void *);
 extern "C" bool tt_custom_kf_get_path(const GUID *id, DWORD flags, WCHAR **out, HRESULT *out_hr);
+extern "C" bool tt_shell_known_is_virtual(const GUID *id);
 
 /* ------------------------------------------------------------------ shell32: known folders */
 
@@ -336,6 +337,7 @@ static WINAPI LONG tt_SHGetKnownFolderPath(const GUID *id, DWORD f, HANDLE tok, 
     *out = NULL;
     if (!id || !tt_mem_readable(id, sizeof(GUID))) return E_INVALIDARG;
     if ((f & 0x200u /* KF_FLAG_NOT_PARENT_RELATIVE */) && !(f & 0x400u /* KF_FLAG_DEFAULT_PATH */)) return E_INVALIDARG;
+    if (f & 0x80000000u /* KF_FLAG_ALIAS_ONLY */) return E_INVALIDARG;   /* Win11: rejected for every folder */
     if (!valid_shell_tok(tok)) { tt_set_last_error(0); return (LONG)0x80070006u; } /* E_HANDLE */
     static const struct { GUID id; int csidl; const char *path; const char *reg; bool always_create; bool x64_only; } kf[] = {
         { { 0x3EB685DB, 0x65F9, 0x4CF6, { 0xA0, 0x3A, 0xE3, 0xEF, 0x65, 0x72, 0x9F, 0x3D } }, 0x1A, NULL, NULL, false, false },   /* RoamingAppData */
@@ -407,6 +409,7 @@ static WINAPI LONG tt_SHGetKnownFolderPath(const GUID *id, DWORD f, HANDLE tok, 
     if (!found) {
         HRESULT chr = E_FAIL;
         if (tt_custom_kf_get_path(id, f, out, &chr)) return chr;
+        if (tt_shell_known_is_virtual(id)) return E_FAIL;
         return (LONG)0x80070002u; /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */
     }
     WCHAR *w = tt_u2w(p, -1);

@@ -2890,7 +2890,11 @@ LONG find_key(Key *p, const char16_t *sub, int view, bool create, DWORD opt, Key
         }
         if (parents) return ERROR_FILE_NOT_FOUND;
     }
-    if (a->vol && !vol && !mount_of(a)) return ERROR_CHILD_MUST_BE_VOLATILE;
+    if (a->vol && !vol && !mount_of(a)) {
+        /* RegCreateKeyEx goes one component at a time: a parent on the path was opened (*out says which) */
+        if (a != p) *out = a;
+        return ERROR_CHILD_MUST_BE_VOLATILE;
+    }
     {
         size_t levels = a->depth;   /* checked before any key is made: a refused create leaves nothing behind */
         for (const char16_t *s = rest; *s;) {
@@ -3029,6 +3033,7 @@ LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out,
         return ERROR_SUCCESS;
     }
     r = find_key(p, sub, view, create, opt, &k, &created, true, parent, init_sd, init_sd_dyn, cls);
+    if (r == ERROR_CHILD_MUST_BE_VOLATILE && k && disp) *disp = 2;   /* the existing parent's (Windows) */
     if (!r) r = grant(k, created, &g);
     if (r) { *out = nullptr; return r; }
     if (disp) *disp = created ? 1 /* REG_CREATED_NEW_KEY */ : 2 /* REG_OPENED_EXISTING_KEY */;
@@ -3377,8 +3382,16 @@ LONG get_value(HANDLE h, const char16_t *sub, const char16_t *name, DWORD flags,
     DWORD wow = flags & 0x30000;
     if (wow == 0x30000) return ERROR_INVALID_PARAMETER;
     DWORD sam = wow == 0x10000 ? KEY_WOW64_64KEY : wow == 0x20000 ? KEY_WOW64_32KEY : 0;
-    if (sub && *sub) { LONG r = open_key(h, sub, false, &opened, nullptr, false, sam | KEY_QUERY); if (r) return r; k = opened; }
-    if (data && !len) { if (opened) tt_handle_close(opened); return ERROR_INVALID_PARAMETER; }
+    if (data && !len) return ERROR_INVALID_PARAMETER;
+    /* RRF_ZEROONFAILURE clears the buffer also when sub is missing (Windows) */
+    auto zero_fail = [&, room = len ? *len : 0](LONG e) -> LONG {
+        if (e && data && (flags & 0x20000000)) {
+            if (!mem_out(data, room)) return ERROR_NOACCESS;
+            memset(data, 0, room);
+        }
+        return e;
+    };
+    if (sub && *sub) { LONG r = open_key(h, sub, false, &opened, nullptr, false, sam | KEY_QUERY); if (r) return zero_fail(r); k = opened; }
     /* the whole value first: strings get a terminator (stored data may lack one) and expansion */
     DWORD t = 0, n = 0;
     LONG r = query_value(k, name, &t, nullptr, &n, ansi);
@@ -3391,14 +3404,9 @@ LONG get_value(HANDLE h, const char16_t *sub, const char16_t *name, DWORD flags,
     }
     if (opened) tt_handle_close(opened);
     /* the value is handed out even when its type is not the one asked for; RRF_ZEROONFAILURE clears the buffer (Windows) */
-    auto done = [&, room = len ? *len : 0](LONG e) -> LONG {
-        if (e && data && (flags & 0x20000000)) {
-            if (!mem_out(data, room)) return ERROR_NOACCESS;
-            memset(data, 0, room);
-        }
-        return e;
-    };
-    if (r != ERROR_SUCCESS) { if (type) *type = 0; return done(r); }
+    auto done = zero_fail;
+    /* a missing value reports size 0 when no buffer was given; with one the size stays (Windows) */
+    if (r != ERROR_SUCCESS) { if (type) *type = 0; if (len && !data) *len = 0; return done(r); }
     LONG bad = !type_allowed(flags, t) ? ERROR_UNSUPPORTED_TYPE : 0;
     DWORD rt = flags & 0xFFFF;
     if (t == REG_BINARY && ((rt == 0x18 && n != 4) || (rt == 0x48 && n != 8))) bad = 1629 /* ERROR_DATATYPE_MISMATCH */;
@@ -4599,7 +4607,7 @@ static LONG create_key_sa(HANDLE k, const char16_t *sub, const u16 &cls, DWORD o
     bool has_sd = sa && tt_key_creation_sd(sa, &init_sd, &init_sd_dyn);
     DWORD d = 0;
     LONG r = open_key(k, sub, true, out, &d, opt, sam, has_sd ? &init_sd : nullptr, init_sd_dyn, &cls);
-    if (!r && disp) *disp = d;
+    if (disp && (!r || d)) *disp = d;   /* d of a failed create: see find_key's CHILD_MUST_BE_VOLATILE */
     if (r || !out || !*out || !sa) return r;
     if (tt_sa_inherit(sa) && !is_predefined(*out)) tt_handle_set_flags(*out, 1, 1);
     return r;
@@ -4933,7 +4941,8 @@ static WINAPI LONG tt_RegNotifyChangeKeyValue(HANDLE k, BOOL subtree, DWORD filt
 {
     TT_REG_CALL;
     if (LONG e = reflection_key(k)) return e;
-    if ((filter & ~(0xFu | 0x10000000u /* REG_NOTIFY_THREAD_AGNOSTIC */)) || !(filter & 0xF)) return ERROR_INVALID_PARAMETER;
+    /* filter 0 is accepted and never fires (Windows 11) */
+    if (filter & ~(0xFu | 0x10000000u /* REG_NOTIFY_THREAD_AGNOSTIC */)) return ERROR_INVALID_PARAMETER;
     if (async && !event) return ERROR_INVALID_PARAMETER;
     extern NTSTATUS tt_reg_notify(HANDLE k, HANDLE sub, BOOL subtree, DWORD filter, HANDLE event, bool async, void *apc, void *ctx, void *io);
     NTSTATUS st = tt_reg_notify(k, nullptr, subtree, filter, event, async, nullptr, nullptr, nullptr);
