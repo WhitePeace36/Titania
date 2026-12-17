@@ -3182,3 +3182,5 @@ src/tooltips.cpp          ^(comctl32|comctl32_conf_602|wave_892|wave_1044_sweep8
 src/listview.cpp          ^(comctl32|comctl32_conf_602|wave_892|wave_974|wave_978|wave_1044_sweep83_84|wave_1093_wine_conf_comctl32)\b
 src/toolbar.cpp           ^(comctl32|comctl32_conf_602|wave_892|wave_868|wave_1093_wine_conf_comctl32)\b
 src/propsheet.cpp         ^(comctl32|comctl32_conf_602|wave_892|wave_859|wave_1093_wine_conf_comctl32)\b
+tests/wave_1087_wine_conf_quartz.c ^wave_1087_wine_conf_quartz\b
+src/quartz.cpp            ^wave_1087_wine_conf_quartz\b
