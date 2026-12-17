@@ -29,6 +29,7 @@
 #define UNW_FLAG_UHANDLER 2
 #define UNW_FLAG_CHAININFO 4
 #define STATUS_UNWIND ((NTSTATUS)0xC0000027)
+#define STATUS_LONGJUMP_ 0x80000026u
 
 /* implemented in seh_asm.S */
 extern "C" {
@@ -50,8 +51,12 @@ extern char tt___chkstk_p1[], tt___chkstk_p2[], tt___chkstk_p3[];
 extern char tt___chkstk_u1[], tt___chkstk_u2[], tt___chkstk_u3[], tt___chkstk_end[];
 }
 static void unwind_locks_drop(uintptr_t sp);
-/* longjmp: Winsock calls in the frames it leaves end (their pins are dropped), CRT stream locks too, then the registers */
-static CDECL void __attribute__((noreturn)) tt_longjmp(void *buf, int v)
+static bool stack_ok(DWORD64 frame);
+extern "C" WINAPI void tt_rtl_unwind_impl(void *end_frame, void *target_ip, EXCEPTION_RECORD *rec, void *retval, CONTEXT *ctx_param, void *history, CONTEXT *captured);
+extern "C" CDECL void tt_longjmp(void *, int);   /* seh_asm.S: the export, which passes its caller's context to tt_longjmp_c */
+/* the jump without an unwind: Winsock calls in the frames it leaves end (their pins are dropped), CRT stream locks too,
+ * then the registers */
+static void __attribute__((noreturn)) longjmp_direct(void *buf, int v)
 {
     tt_thread *t = tt_current();
     size_t saved_rsp = 0;
@@ -59,6 +64,20 @@ static CDECL void __attribute__((noreturn)) tt_longjmp(void *buf, int v)
         tt_sock_unwound(t, saved_rsp);   /* the saved Rsp */
     if (tt_unwind_locks.n && buf && tt_peek_word((const size_t *)((const char *)buf + 0x10), &saved_rsp)) unwind_locks_drop(saved_rsp);
     tt_longjmp_raw(buf, v);
+}
+/* longjmp (ctx: its caller's context). A buffer with a Frame (setjmp's second argument) unwinds to it, as Windows:
+ * the __finally blocks and C++ destructors of the frames it leaves run, restore_context loads the buffer (bug: they
+ * were skipped, a CRITICAL_SECTION left in one stayed owned). Without one: the direct jump. */
+extern "C" CDECL void __attribute__((noreturn, used)) tt_longjmp_c(void *buf, int v, CONTEXT *ctx)
+{
+    size_t frame = 0, rip = 0;
+    /* (a Frame that is no frame of this stack above the caller: the direct jump, not a walk running every handler) */
+    if (buf && tt_peek_word((const size_t *)buf, &frame) && frame && frame >= ctx->Rsp && stack_ok(frame) &&
+        tt_peek_word((const size_t *)((const char *)buf + 0x50), &rip)) {
+        EXCEPTION_RECORD rec = { STATUS_LONGJUMP_, 0, NULL, NULL, 1, { (ULONG_PTR)buf } };
+        tt_rtl_unwind_impl((void *)frame, (void *)rip, &rec, (void *)(intptr_t)(v ? v : 1), NULL, NULL, ctx);
+    }
+    longjmp_direct(buf, v);
 }
 
 /* ------------------------------------------------------------------ function tables */
@@ -936,7 +955,6 @@ enum { FAULT_FRAME_REC = 0x4f0 };   /* offsetof(fault_frame, rec): the record be
  * target frame and returns where to continue. While it runs, the target context is on the
  * dispatcher stack, so an exception from the catch block (a rethrow) unwinds into the target
  * frame as on Windows, where a machine frame links the callback to it. */
-#define STATUS_LONGJUMP_           0x80000026u
 #define STATUS_UNWIND_CONSOLIDATE_ 0x80000029u
 struct tt_jump_buffer {
     DWORD64 Frame, Rbx, Rsp, Rbp, Rsi, Rdi, R12, R13, R14, R15, Rip;
@@ -2174,6 +2192,16 @@ extern "C" WINAPI void tt_rtl_raise_impl(EXCEPTION_RECORD *rec, CONTEXT *ctx)
 
 /* ------------------------------------------------------------------ phase 2 */
 
+/* an unwind that cannot reach its target: a longjmp's (tt_longjmp_c) still lands, by the raw jump it was before, when
+ * host frames without unwind tables or a jmp_buf whose Frame is no frame (old mingw: its rsp) are in the way. Else
+ * returns: the process ends, as RtlUnwindEx's does. */
+static void unwind_longjmp_lost(const EXCEPTION_RECORD *rec, void *retval)
+{
+    if (rec->ExceptionCode != STATUS_LONGJUMP_ || rec->NumberParameters < 1 || !rec->ExceptionInformation[0]) return;
+    if (tt_debug) tt_log("longjmp: the unwind to the setjmp frame is lost, jumping there directly\n");
+    longjmp_direct((void *)rec->ExceptionInformation[0], (int)(intptr_t)retval);
+}
+
 extern "C" WINAPI void tt_rtl_unwind_impl(void *end_frame, void *target_ip, EXCEPTION_RECORD *rec, void *retval, CONTEXT *ctx_param, void *history, CONTEXT *captured)
 {
     EXCEPTION_RECORD local_rec;
@@ -2201,14 +2229,17 @@ extern "C" WINAPI void tt_rtl_unwind_impl(void *end_frame, void *target_ip, EXCE
                 *context = caller;
                 continue;
             }
+            unwind_longjmp_lost(rec, retval);
             tt_log("RtlUnwindEx: target frame %p not found on the stack\n", end_frame);
             tt_exit_process((int)STATUS_INVALID_UNWIND_TARGET);
         }
         if (!stack_ok(dc.EstablisherFrame)) {   /* as phase 1: a frame off this thread's stack ends the walk */
+            unwind_longjmp_lost(rec, retval);
             tt_log("RtlUnwindEx: frame %#llx is not on the stack\n", (unsigned long long)dc.EstablisherFrame);
             tt_exit_process((int)0xC0000028 /* STATUS_BAD_STACK */);
         }
         if (end_frame && dc.EstablisherFrame > (DWORD64)end_frame) {
+            unwind_longjmp_lost(rec, retval);
             tt_log("RtlUnwindEx: walked past target frame (%#llx > %p)\n", (unsigned long long)dc.EstablisherFrame, end_frame);
             tt_exit_process((int)STATUS_INVALID_UNWIND_TARGET);
         }
@@ -2269,12 +2300,14 @@ extern "C" WINAPI void tt_rtl_unwind_impl(void *end_frame, void *target_ip, EXCE
         if (dc.EstablisherFrame == (DWORD64)end_frame) { reached = true; break; }
         if (!next.Rip) {
             if (level > 0) { --level; *context = *dstack_ctx(level); collided = dstack_dc(level); continue; }
+            unwind_longjmp_lost(rec, retval);
             tt_log("RtlUnwindEx: target frame %p not found on the stack\n", end_frame);
             tt_exit_process((int)STATUS_INVALID_UNWIND_TARGET);
         }
         *context = next;
     }
     if (!reached) {
+        unwind_longjmp_lost(rec, retval);
         tt_log("RtlUnwindEx: target frame %p not found on the stack\n", end_frame);
         tt_exit_process((int)STATUS_INVALID_UNWIND_TARGET);
     }
@@ -2318,10 +2351,10 @@ static EXCEPTION_DISPOSITION c_specific_handler(EXCEPTION_RECORD *rec, void *fra
                 !tt_peek_u32(&t->ScopeRecord[i].HandlerAddress, &hnd) || !tt_peek_u32(&t->ScopeRecord[i].JumpTarget, &jmp))
                 return ExceptionContinueSearch;
             if (pc < beg || pc >= end) continue;
-            if (jmp) {
-                if ((rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND) && target == jmp) break;
-                continue;
-            }
+            /* the target lies in this scope (a longjmp or RtlUnwindEx back into the __try): it and the scopes around it
+             * stay (Windows' chandler; bug: the __finally ran here and again when the __try ended) */
+            if ((rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND) && ((target >= beg && target < end) || (jmp && target == jmp))) break;
+            if (jmp) continue;
             dc->ScopeIndex = i + 1;
             ((termination_fn)(base + hnd))(TRUE, (DWORD64)frame);
         }

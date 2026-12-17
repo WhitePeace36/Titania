@@ -2173,6 +2173,66 @@ static int topic497_jit_leaf_push_single_step(void)
 }
 #endif
 
+/* longjmp out of a __try (audit vm-seh 1, 2): the builtin CRT's longjmp unwinds to the setjmp frame, as Windows' does,
+ * so the __finally blocks of the frames it leaves run once (bug: never; a critical section left in one stayed owned);
+ * a longjmp back into the same __try leaves its __finally for the __try's end (bug: __C_specific_handler ran it at the
+ * jump, then again at the end). A jmp_buf without a Frame jumps without an unwind. */
+static jmp_buf lj_jb;
+static volatile int lj_fin, lj_fin_outer;
+static CRITICAL_SECTION lj_cs;
+__attribute__((noinline)) static void lj_jump(int v) { longjmp(lj_jb, v); }
+__attribute__((noinline)) static void lj_inner(void)
+{
+    __try { EnterCriticalSection(&lj_cs); lj_jump(7); }
+    __finally { lj_fin++; LeaveCriticalSection(&lj_cs); }
+}
+__attribute__((noinline)) static void lj_nested(void)
+{
+    __try { lj_inner(); }
+    __finally { lj_fin_outer++; }
+}
+static DWORD WINAPI lj_try_cs(void *p) { (void)p; if (!TryEnterCriticalSection(&lj_cs)) return 0; LeaveCriticalSection(&lj_cs); return 1; }
+static int longjmp_finally(void)
+{
+    int ok = 1;
+    InitializeCriticalSection(&lj_cs);
+    /* out of two frames' __try blocks to the caller: each __finally once, the lock free for another thread */
+    lj_fin = lj_fin_outer = 0;
+    volatile int got = setjmp(lj_jb);
+    if (!got) { lj_nested(); ok = 0; }
+    DWORD free_cs = 0;
+    HANDLE th = CreateThread(NULL, 0, lj_try_cs, NULL, 0, NULL);
+    if (th) { WaitForSingleObject(th, 5000); GetExitCodeThread(th, &free_cs); CloseHandle(th); }
+    if (got != 7 || lj_fin != 1 || lj_fin_outer != 1 || !free_cs || lj_cs.RecursionCount) {
+        printf("longjmp out of __try: got=%d finally=%d/%d cs free=%lu\n", got, lj_fin, lj_fin_outer, free_cs); ok = 0;
+    }
+    /* back into the same __try: no __finally at the jump, one when the __try ends */
+    lj_fin = 0;
+    volatile int jumps = 0, early = -1;
+    __try {
+        if (!setjmp(lj_jb)) { jumps++; lj_jump(0); }   /* longjmp(.., 0): setjmp returns 1 */
+        early = lj_fin;
+    }
+    __finally { lj_fin++; }
+    if (jumps != 1 || early != 0 || lj_fin != 1) { printf("longjmp into the same __try: jumps=%d early=%d finally=%d\n", jumps, early, lj_fin); ok = 0; }
+    /* a nested __try around the jump inside the outer one: the inner __finally runs once, the outer one at its end */
+    lj_fin = lj_fin_outer = 0;
+    __try {
+        if (!setjmp(lj_jb)) { __try { lj_jump(3); } __finally { lj_fin++; } }
+        early = lj_fin_outer;
+    }
+    __finally { lj_fin_outer++; }
+    if (lj_fin != 1 || early != 0 || lj_fin_outer != 1) { printf("longjmp out of a nested __try: inner=%d early=%d outer=%d\n", lj_fin, early, lj_fin_outer); ok = 0; }
+    /* no Frame: the direct jump, no __finally (Windows: the same) */
+    lj_fin = lj_fin_outer = 0;
+    if (!setjmp(lj_jb)) { ((_JUMP_BUFFER *)lj_jb)->Frame = 0; lj_nested(); ok = 0; }
+    if (lj_fin || lj_fin_outer) { printf("longjmp without a Frame ran __finally: %d/%d\n", lj_fin, lj_fin_outer); ok = 0; }
+    LeaveCriticalSection(&lj_cs);   /* (taken by lj_inner, which no unwind left) */
+    DeleteCriticalSection(&lj_cs);
+    printf("longjmp_finally: %s\n", ok ? "ok" : "FAIL");
+    return ok;
+}
+
 int main(int argc, char **argv) {
 #ifdef _WIN64
     if (argc > 1 && !strcmp(argv[1], "colbad")) return child_colbad();
@@ -2254,6 +2314,7 @@ int main(int argc, char **argv) {
     if (!topic369_seh_tests()) ok = 0;
     if (!topic388_stackwalk_tests()) ok = 0;
     if (!topic497_jit_leaf_push_single_step()) ok = 0;
+    if (!longjmp_finally()) ok = 0;
 #endif
     printf("%s\n", ok ? "SEH OK" : "SEH FAIL");
     return !ok;

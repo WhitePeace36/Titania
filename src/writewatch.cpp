@@ -16,6 +16,7 @@
 #include <fcntl.h>
 #include <stdint.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <linux/fs.h>
@@ -26,7 +27,9 @@ namespace {
 pthread_mutex_t ww_lock = PTHREAD_MUTEX_INITIALIZER;
 int uffd = -2, pagemap = -1;   /* -2: not tried yet; -1: not supported */
 struct watch { uintptr_t base; size_t size; };
-std::vector<watch> watches;
+/* pages, not the heap: tt_write_watch_add runs under kernel32_vm.cpp's mem_lock, which no malloc may happen under
+ * (its fault handlers take it; a guarded heap page or glibc's arena lock would end the process or deadlock) */
+watch *watches; size_t nwatches, capwatches;
 
 bool ww_init_locked()
 {
@@ -61,8 +64,8 @@ bool register_range(uintptr_t base, size_t size)
 /* the watch holding [a, a+n), or null */
 const watch *find_locked(uintptr_t a, size_t n)
 {
-    for (const watch &w : watches)
-        if (a >= w.base && a - w.base < w.size && n <= w.size - (a - w.base)) return &w;
+    for (size_t i = 0; i < nwatches; i++)
+        if (const watch &w = watches[i]; a >= w.base && a - w.base < w.size && n <= w.size - (a - w.base)) return &w;
     return nullptr;
 }
 } // namespace
@@ -71,15 +74,23 @@ const watch *find_locked(uintptr_t a, size_t n)
 bool tt_write_watch_add(void *base, size_t size)
 {
     tt::ScopedLock l(ww_lock);
-    if (!ww_init_locked() || !register_range((uintptr_t)base, size)) return false;
-    watches.push_back({ (uintptr_t)base, size });
+    if (!ww_init_locked()) return false;
+    if (nwatches == capwatches) {
+        size_t cap = capwatches ? capwatches * 2 : 4096 / sizeof(watch);
+        void *p = mmap(nullptr, cap * sizeof(watch), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) return false;
+        if (watches) { memcpy(p, watches, nwatches * sizeof(watch)); munmap(watches, capwatches * sizeof(watch)); }
+        watches = (watch *)p; capwatches = cap;
+    }
+    if (!register_range((uintptr_t)base, size)) return false;
+    watches[nwatches++] = { (uintptr_t)base, size };
     return true;
 }
 void tt_write_watch_remove(void *base)
 {
     tt::ScopedLock l(ww_lock);
-    for (size_t i = 0; i < watches.size(); i++)
-        if (watches[i].base == (uintptr_t)base) { watches.erase(watches.begin() + i); return; }
+    for (size_t i = 0; i < nwatches; i++)
+        if (watches[i].base == (uintptr_t)base) { memmove(&watches[i], &watches[i + 1], (--nwatches - i) * sizeof(watch)); return; }
 }
 /* pages of a watched range were replaced (decommitted): watch the new mapping, its pages not written */
 void tt_write_watch_rearm(void *addr, size_t size)
@@ -130,10 +141,10 @@ static WINAPI NTSTATUS tt_NtGetWriteWatch(HANDLE process, ULONG flags, void *bas
     if (!tt_probe_write_range(addrs, want * sizeof(void *), &pst)) return pst;
     uintptr_t a = 0, e = 0;
     if (!ww_page_bounds(base, size, &a, &e)) return ST_BAD_PARAM;
+    std::vector<struct page_region> out(64);   /* (before ww_lock: mem_lock's holders take it, see watches) */
     tt::ScopedLock l(ww_lock);
     if (uffd < 0 || !find_locked(a, e - a)) return ST_BAD_PARAM;
     ULONG_PTR got = 0;
-    std::vector<struct page_region> out(64);
     uintptr_t at = a;
     while (got < want && at < e) {
         struct pm_scan_arg s = {};

@@ -631,6 +631,40 @@ static void region_set(uint8_t *a, size_t len, DWORD prot, DWORD state, uint8_t 
     region_merge_next(last_mod);
 }
 
+/* [a, a+len), from region n on, gets the protection slice_prot(node, &cow_ro) gives each node's part, and the state
+ * (unless 0) in the table; 0 or the errno of the mprotect that failed, everything back as it was. No list: the table
+ * changes only once every mprotect worked, so a rollback walks the nodes again (no malloc under mem_lock, see
+ * vm_table_grow). mem_lock held. */
+template <class F> static int protect_range_locked(region_node *n, uint8_t *a, size_t len, DWORD state, F &&slice_prot)
+{
+    uint8_t *end = a + len;
+    auto part = [&](region_node *rn, uint8_t *from, uint8_t **s, uint8_t **e) {
+        *s = rn->r.base > from ? rn->r.base : from;
+        *e = rn->r.base + rn->r.size < end ? rn->r.base + rn->r.size : end;
+        return *e > *s;
+    };
+    uint8_t *s, *e;
+    bool cow_ro = false;
+    for (region_node *rn = n; rn && rn->r.base < end; rn = region_next(rn)) {
+        if (!part(rn, a, &s, &e)) continue;
+        DWORD sp = slice_prot(rn, &cow_ro);
+        if (mprotect(s, (size_t)(e - s), win_to_prot_cow(sp, cow_ro)) == 0) continue;
+        int err = errno;
+        for (region_node *q = n; q != rn; q = region_next(q)) {
+            if (!part(q, a, &s, &e)) continue;
+            slice_prot(q, &cow_ro);
+            mprotect(s, (size_t)(e - s), win_to_prot_cow(q->r.prot, cow_ro));
+        }
+        return errno = err;
+    }
+    /* region_set changes the tree: each next part is found again by address (a merge joins only like nodes) */
+    for (uint8_t *cur = a; cur < end; cur = e) {
+        region_node *rn = region_first_ending_above(cur);
+        if (!rn || rn->r.base >= end || !part(rn, cur, &s, &e)) break;
+        region_set(s, (size_t)(e - s), slice_prot(rn, &cow_ro), state);
+    }
+    return 0;
+}
 /* [a, a+len) lies inside the allocation of region n (which holds a), all of it committed if asked. The ranges
  * VirtualAlloc(MEM_COMMIT), VirtualFree(MEM_DECOMMIT) and VirtualProtect work on may not leave their allocation.
  * Bug: they were applied to whatever followed: a decommit that ran past its allocation replaced the neighbours'
@@ -1242,9 +1276,20 @@ void tt_memory_mark_no_change(void *alloc_base)
  * commit was rebuilt from the data file after the last view was unmapped (committed pages never written came back
  * reserved). (mem_lock; the fault path's first look at nrviews is unlocked) */
 struct rsec { uint64_t pages; uint64_t *bits; uint64_t gen; int refs; bool shared; int fd; /* a file's view: tt_memory_file_view_section */
-              uint64_t tail_gen;   /* a SEC_COMMIT file's view: its pages past the file read committed while gen is this */ };
+              uint64_t tail_gen;   /* a SEC_COMMIT file's view: its pages past the file read committed while gen is this */
+              rsec *dead_next; };
 struct reserve_view { uint8_t *base; size_t size; uint64_t off; DWORD prot; rsec *sec; uint64_t seen_gen; };
 static reserve_view *rviews; static int nrviews, caprviews;
+/* a table mem_lock guards grown to n entries of sz bytes (old: old_n of them, unmapped): pages, not the heap. No malloc
+ * or free under mem_lock: the fault handlers take it, and a heap page with PAGE_GUARD or glibc's arena lock held by a
+ * faulting thread would end the process or deadlock. NULL: no memory, old stays. */
+static void *vm_table_grow(void *old, size_t old_n, size_t n, size_t sz)
+{
+    void *p = mmap(NULL, n * sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) return NULL;
+    if (old) { memcpy(p, old, old_n * sz); munmap(old, old_n * sz); }
+    return p;
+}
 static int rview_find(const void *a)
 {
     for (int k = 0; k < nrviews; k++) if ((const uint8_t *)a >= rviews[k].base && (const uint8_t *)a < rviews[k].base + rviews[k].size) return k;
@@ -1272,7 +1317,7 @@ void *tt_memory_section_new(uint64_t size)
     rsec *s = (rsec *)calloc(1, sizeof *s);
     uint64_t *bits = s ? (uint64_t *)calloc((size_t)words + 1, 8) : nullptr;
     if (!bits) { free(s); return nullptr; }
-    *s = (rsec){ pages, bits, 1, 1, false, -1, 0 };
+    *s = (rsec){ pages, bits, 1, 1, false, -1, 0, nullptr };
     return s;
 }
 /* a MEM_RESERVE view of a file's data section (ntdll_vm.cpp map_view): commit state over the section's first size
@@ -1301,31 +1346,51 @@ void *tt_memory_file_view_section(int fd, uint64_t size, uint64_t file_size, boo
 bool tt_memory_section_extend(void *sec, uint64_t new_size)
 {
     if (!sec) return true;
-    mem_lock_enter();
     rsec *s = (rsec *)sec;
-    uint64_t pages = (new_size + 0xFFF) >> 12;
-    if (pages > s->pages) {
+    uint64_t pages = (new_size + 0xFFF) >> 12, new_words = (pages + 63) >> 6;
+    if (new_words > SIZE_MAX / 8 - 1) return false;
+    uint64_t *nb = nullptr;   /* the bigger bitmap, allocated with mem_lock dropped (vm_table_grow) */
+    for (;;) {
+        mem_lock_enter();
         uint64_t old_words = (s->pages + 63) >> 6;
-        uint64_t new_words = (pages + 63) >> 6;
-        if (new_words > SIZE_MAX / 8 - 1) { mem_lock_leave(); return false; }
-        if (new_words > old_words) {
-            uint64_t *nb = (uint64_t *)realloc(s->bits, (size_t)(new_words + 1) * 8);
-            if (!nb) { mem_lock_leave(); return false; }
-            memset(nb + old_words, 0, (size_t)(new_words - old_words + 1) * 8);
-            s->bits = nb;
+        if (pages > s->pages && new_words > old_words) {
+            if (!nb) {
+                mem_lock_leave();
+                if (!(nb = (uint64_t *)calloc((size_t)new_words + 1, 8))) return false;
+                continue;   /* (another extend may have run meanwhile) */
+            }
+            memcpy(nb, s->bits, (size_t)old_words * 8);
+            std::swap(nb, s->bits);   /* nb: the old one, freed below */
         }
-        s->pages = pages;
+        if (pages > s->pages) s->pages = pages;
+        mem_lock_leave();
+        free(nb);
+        return true;
     }
-    mem_lock_leave();
-    return true;
 }
-static void rsec_put_locked(rsec *s) { if (s && !--s->refs) { if (s->fd >= 0) close(s->fd); free(s->bits); free(s); } }
+/* drops a reference; the last one queues s on *dead, for rsec_free once mem_lock is dropped (vm_table_grow) */
+static void rsec_put_locked(rsec *s, rsec **dead) { if (s && !--s->refs) { s->dead_next = *dead; *dead = s; } }
+static void rsec_free(rsec *s)
+{
+    while (s) { rsec *nx = s->dead_next; if (s->fd >= 0) close(s->fd); free(s->bits); free(s); s = nx; }
+}
+/* the reserve views at ab go (mem_lock): their sections' last references for rsec_free */
+static rsec *rviews_drop_locked(const uint8_t *ab)
+{
+    rsec *dead = nullptr;
+    for (int k = 0; k < nrviews; )
+        if (rviews[k].base == ab) { rsec_put_locked(rviews[k].sec, &dead); rviews[k] = rviews[nrviews - 1]; __atomic_store_n(&nrviews, nrviews - 1, __ATOMIC_RELEASE); }
+        else k++;
+    return dead;
+}
 void tt_memory_section_put(void *sec)
 {
     if (!sec) return;
+    rsec *dead = nullptr;
     mem_lock_enter();
-    rsec_put_locked((rsec *)sec);
+    rsec_put_locked((rsec *)sec, &dead);
     mem_lock_leave();
+    rsec_free(dead);
 }
 /* the committed pages of reserved [a, a+len) in reserve view k (inside it): accessible with the view's protection
  * and MEM_COMMIT in the table; true when any were */
@@ -1405,18 +1470,19 @@ static void rsec_cover_file(rsec *s)
     }
     if (changed) s->gen++;
 }
-/* committing [.., end) of reserve view k of a file (rsec fd): the file first reaches end, its space allocated (a
- * hole would be a SIGBUS at a write through the view when the disk is full); 0 or the error */
-static DWORD rview_grow_file(int k, const uint8_t *end)
+/* committing [.., end) of reserve view k of a file (rsec fd): the file offset the file must reach first */
+static uint64_t rview_file_want(int k, const uint8_t *end) { return rviews[k].off + (uint64_t)(end - rviews[k].base); }
+static bool rsec_file_reaches(const rsec *s, uint64_t want) { struct stat st; return !fstat(s->fd, &st) && (uint64_t)st.st_size >= want; }
+/* the file fd reaches want, its space allocated (a hole would be a SIGBUS at a write through the view when the disk
+ * is full); 0 or the error. Without mem_lock (disk I/O): the caller holds a reference to the section of fd. */
+static DWORD rview_grow_file(int fd, uint64_t want)
 {
-    const reserve_view &v = rviews[k];
-    uint64_t want = v.off + (uint64_t)(end - v.base);
     struct stat st;
-    if (fstat(v.sec->fd, &st)) return tt_errno_to_win(errno);
+    if (fstat(fd, &st)) return tt_errno_to_win(errno);
     if ((uint64_t)st.st_size >= want) return 0;
     if (want > (uint64_t)INT64_MAX) return 112 /* ERROR_DISK_FULL */;
     int e;
-    do e = posix_fallocate(v.sec->fd, st.st_size, (off_t)(want - (uint64_t)st.st_size)); while (e == EINTR);
+    do e = posix_fallocate(fd, st.st_size, (off_t)(want - (uint64_t)st.st_size)); while (e == EINTR);
     return !e ? 0 : e == ENOSPC || e == EFBIG ? 112 /* ERROR_DISK_FULL */ : tt_errno_to_win(e);
 }
 /* a view [base, base+size) of a SEC_RESERVE section (sec: tt_memory_section_new), mapped PROT_NONE at off with the
@@ -1427,8 +1493,8 @@ static void register_reserved_locked(void *base, size_t size, DWORD prot, void *
     region_insert((region){ (uint8_t *)base, (uint8_t *)base, size, 0, 0x40000 /* MEM_MAPPED */, prot, MEM_RESERVE, flags });
     rsec *s = (rsec *)sec;
     if (nrviews == caprviews) {
-        int cap = caprviews ? caprviews * 2 : 16;
-        if (reserve_view *nv = (reserve_view *)realloc(rviews, sizeof(reserve_view) * cap)) { rviews = nv; caprviews = cap; }
+        int cap = caprviews ? caprviews * 2 : 64;
+        if (void *nv = vm_table_grow(rviews, (size_t)caprviews, (size_t)cap, sizeof(reserve_view))) { rviews = (reserve_view *)nv; caprviews = cap; }
     }
     if (nrviews < caprviews) {
         s->refs++;
@@ -1487,15 +1553,14 @@ void tt_memory_unregister(void *base)
     vm_change changed_;   /* (when it returns) */
     mem_lock_enter();
     uint8_t *ab = ((uint8_t*)base);
-    for (int k = 0; k < nrviews; )
-        if (rviews[k].base == ab) { rsec_put_locked(rviews[k].sec); rviews[k] = rviews[nrviews - 1]; __atomic_store_n(&nrviews, nrviews - 1, __ATOMIC_RELEASE); }
-        else k++;
+    rsec *dead = rviews_drop_locked(ab);
     for (region_node *n = region_lower_bound(ab); n && n->r.alloc_base == ab; ) {
         region_node *nxt = region_next(n);
         region_erase(n);
         n = nxt;
     }
     mem_lock_leave();
+    rsec_free(dead);
 }
 
 /* ---- the address-space layout of a 64-bit process (tt_address_space_init) ----
@@ -1541,9 +1606,9 @@ static bool vm_free_room(void)
 {
     if (vm_nfree < vm_capfree) return true;
     int cap = vm_capfree ? vm_capfree * 2 : 256;
-    vm_range *n = (vm_range *)realloc(vm_free, sizeof(vm_range) * cap);
+    void *n = vm_table_grow(vm_free, (size_t)vm_capfree, (size_t)cap, sizeof(vm_range));
     if (!n) return false;
-    vm_free = n; vm_capfree = cap;
+    vm_free = (vm_range *)n; vm_capfree = cap;
     return true;
 }
 /* take [a, e) out of free range i, which holds it */
@@ -1826,9 +1891,7 @@ void tt_memory_unregister_unmap(void *base, size_t size)
     vm_change changed_;   /* (when it returns) */
     mem_lock_enter();
     uint8_t *ab = (uint8_t *)base;
-    for (int k = 0; k < nrviews; )
-        if (rviews[k].base == ab) { rsec_put_locked(rviews[k].sec); rviews[k] = rviews[nrviews - 1]; __atomic_store_n(&nrviews, nrviews - 1, __ATOMIC_RELEASE); }
-        else k++;
+    rsec *dead = rviews_drop_locked(ab);
     for (region_node *n = region_lower_bound(ab); n && n->r.alloc_base == ab; ) {
         region_node *nxt = region_next(n);
         region_erase(n);
@@ -1836,6 +1899,7 @@ void tt_memory_unregister_unmap(void *base, size_t size)
     }
     vm_unmap_locked(ab, (size + 0xFFF) & ~(size_t)0xFFF);
     mem_lock_leave();
+    rsec_free(dead);
 }
 /* Atomically locate, validate, and unregister a MEM_MAPPED or unmappable (non-builtin, non-SEC_IMAGE)
  * MEM_IMAGE view containing p (or starting at p when exact_base is true). Builtin images (flags & 4)
@@ -1873,9 +1937,7 @@ bool tt_memory_claim_view(const void *p, bool exact_base, void **base_out, size_
         mem_lock_leave();
         return false;
     }
-    for (int k = 0; k < nrviews; )
-        if (rviews[k].base == ab) { rsec_put_locked(rviews[k].sec); rviews[k] = rviews[nrviews - 1]; __atomic_store_n(&nrviews, nrviews - 1, __ATOMIC_RELEASE); }
-        else k++;
+    rsec *dead = rviews_drop_locked(ab);
     for (region_node *n = region_lower_bound(ab); n && n->r.alloc_base == ab; ) {
         region_node *nxt = region_next(n);
         region_erase(n);
@@ -1885,6 +1947,7 @@ bool tt_memory_claim_view(const void *p, bool exact_base, void **base_out, size_
     if (in_placeholder) vm_release_subrange_locked(ab, (total + 0xFFF) & ~(size_t)0xFFF, false);
     else if (!is_image) vm_unmap_locked(ab, (total + 0xFFF) & ~(size_t)0xFFF);
     mem_lock_leave();
+    rsec_free(dead);
     vm_changed();
     if (base_out) *base_out = ab;
     if (size_out) *size_out = total;
@@ -1940,12 +2003,11 @@ NTSTATUS tt_vm_unmap_view_preserve(const void *p)
         mem_lock_leave();
         return (NTSTATUS)0xC0000017;   /* STATUS_NO_MEMORY: the view stays */
     }
-    for (int k = 0; k < nrviews; )
-        if (rviews[k].base == ab) { rsec_put_locked(rviews[k].sec); rviews[k] = rviews[nrviews - 1]; __atomic_store_n(&nrviews, nrviews - 1, __ATOMIC_RELEASE); }
-        else k++;
+    rsec *dead = rviews_drop_locked(ab);
     for (region_node *n = region_lower_bound(ab); n && n->r.alloc_base == ab; ) { region_node *nxt = region_next(n); region_erase(n); n = nxt; }
     region_insert((region){ ab, ab, total, 0, MEM_PRIVATE, 1, MEM_RESERVE, 4 });
     mem_lock_leave();
+    rsec_free(dead);
     return 0;
 }
 
@@ -2176,6 +2238,7 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
     }
     if (addr && !(type & MEM_RESERVE)) {
         /* commit (part of) an existing reservation */
+    commit_again:
         uint8_t *a = (uint8_t *)((uintptr_t)addr & ~0xFFFul);
         region_node *n = region_find(a);
         size = (((uintptr_t)addr + bytes + 0xFFF) & ~0xFFFul) - (uintptr_t)a;   /* the pages the range touches (bug: an address inside a page lost the last one) */
@@ -2205,8 +2268,23 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
             mem_lock_leave(); *err = ERROR_INVALID_PARAMETER; return NULL;
         }
         int k = n->r.type == 0x40000 /* MEM_MAPPED */ && !is_reset ? rview_find(a) : -1;
-        if (k >= 0 && rviews[k].sec->fd >= 0) {
-            if (DWORD e = rview_grow_file(k, a + size)) { mem_lock_leave(); *err = e; return NULL; }
+        if (k >= 0 && rviews[k].sec->fd >= 0 && !rsec_file_reaches(rviews[k].sec, rview_file_want(k, a + size))) {
+            /* the file grows with mem_lock dropped (a slow disk would stall every fault handler and VM call), the
+             * section kept by a reference; then everything is checked again (the view may be gone or changed) */
+            rsec *s = rviews[k].sec, *dead = nullptr;
+            uint64_t want = rview_file_want(k, a + size);
+            s->refs++;
+            mem_lock_leave();
+            DWORD e = rview_grow_file(s->fd, want);
+            mem_lock_enter();
+            rsec_put_locked(s, &dead);
+            if (dead || e) {
+                mem_lock_leave();
+                rsec_free(dead);
+                *err = e ? e : 487 /* ERROR_INVALID_ADDRESS: the view went meanwhile */;
+                return NULL;
+            }
+            goto commit_again;
         }
         if (type & MEM_RESET) { vm_reset(n, a, size); res = a; }
         else if (type & 0x01000000u /* MEM_RESET_UNDO */) {
@@ -2214,35 +2292,19 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
             res = a;
         }
         else {
-            struct slice_t { uint8_t *s; size_t sz; DWORD sp; DWORD old_p; bool old_cow_ro; };
-            std::vector<slice_t> slices;
-            uint8_t *end = a + size;
-            for (region_node *rn = n; rn && rn->r.base < end; rn = region_next(rn)) {
-                uint8_t *s = rn->r.base > a ? rn->r.base : a;
-                uint8_t *e = rn->r.base + rn->r.size < end ? rn->r.base + rn->r.size : end;
-                if (e <= s) continue;
+            auto slice_prot = [&](region_node *rn, bool *cow_ro) -> DWORD {
                 bool dirty = (rn->r.flags & 64) != 0;
                 DWORD sp = prot;
                 if (rn->r.type == 0x40000 && dirty) {
                     if ((sp & 0xFF) == 0x08) sp = (sp & ~0xFFu) | 0x04u;
                     else if ((sp & 0xFF) == 0x80) sp = (sp & ~0xFFu) | 0x40u;
                 }
-                bool cow_ro = rn->r.type == 0x40000 && !dirty;
-                if (mprotect(s, (size_t)(e - s), win_to_prot_cow(sp, cow_ro)) != 0) {
-                    int err_save = errno;
-                    for (const auto &sl : slices)
-                        mprotect(sl.s, sl.sz, win_to_prot_cow(sl.old_p, sl.old_cow_ro));
-                    errno = err_save;
-                    slices.clear();
-                    res = NULL;
-                    break;
-                }
-                slices.push_back({ s, (size_t)(e - s), sp, rn->r.prot, cow_ro });
+                *cow_ro = rn->r.type == 0x40000 && !dirty;
+                return sp;
+            };
+            if (!protect_range_locked(n, a, size, MEM_COMMIT, slice_prot)) {
                 res = a;
-            }
-            if (res) {
                 if (k >= 0) rview_commit(k, a, size);
-                for (const auto &sl : slices) region_set(sl.s, sl.sz, sl.sp, MEM_COMMIT);
                 region_ensure_slack_locked();   /* refill the nodes a guard fault may need (as VirtualProtect) */
             }
         }
@@ -3070,28 +3132,11 @@ static NTSTATUS tt_virtual_protect_nt_impl(void *addr, SIZE_T size, DWORD prot, 
             return (NTSTATUS)0xC000000D;
         }
         region_set(a, len, sp, 0);
-    } else {
-        struct slice_t { uint8_t *s; size_t sz; DWORD sp; DWORD old_p; bool old_cow_ro; };
-        std::vector<slice_t> slices;
-        uint8_t *end = a + len;
-        for (region_node *rn = n; rn && rn->r.base < end; rn = region_next(rn)) {
-            uint8_t *s = rn->r.base > a ? rn->r.base : a;
-            uint8_t *e = rn->r.base + rn->r.size < end ? rn->r.base + rn->r.size : end;
-            if (e <= s) continue;
-            bool cow_ro = false;
-            DWORD sp = slice_prot(rn, &cow_ro);
-            if (mprotect(s, (size_t)(e - s), win_to_prot_cow(sp, cow_ro)) != 0) {
-                int err_save = errno;
-                for (const auto &sl : slices)
-                    mprotect(sl.s, sl.sz, win_to_prot_cow(sl.old_p, sl.old_cow_ro));
-                mem_lock_leave();
-                if (err_save == EACCES) return (NTSTATUS)0xC000004E;
-                if (err_save == ENOMEM) return (NTSTATUS)0xC0000017;
-                return (NTSTATUS)0xC000000D;
-            }
-            slices.push_back({ s, (size_t)(e - s), sp, rn->r.prot, cow_ro });
-        }
-        for (const auto &sl : slices) region_set(sl.s, sl.sz, sl.sp, 0);
+    } else if (int err_save = protect_range_locked(n, a, len, 0, slice_prot)) {
+        mem_lock_leave();
+        if (err_save == EACCES) return (NTSTATUS)0xC000004E;
+        if (err_save == ENOMEM) return (NTSTATUS)0xC0000017;
+        return (NTSTATUS)0xC000000D;
     }
     region_ensure_slack_locked();
     mem_lock_leave();
@@ -4156,7 +4201,7 @@ void tt_address_space_init(const char *exe, char **argv)
         }
     }
     vm_capfree = vm_npool + 256;
-    vm_free = (vm_range *)malloc(sizeof(vm_range) * vm_capfree);
+    vm_free = (vm_range *)vm_table_grow(nullptr, 0, (size_t)vm_capfree, sizeof(vm_range));
     if (!vm_free) { vm_npool = 0; return; }
     memcpy(vm_free, vm_pool, sizeof(vm_range) * vm_npool); vm_nfree = vm_npool;
     uint64_t total = 0;

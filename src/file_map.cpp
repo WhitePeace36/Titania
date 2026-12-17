@@ -393,14 +393,20 @@ static HANDLE create_file_mapping_u8(HANDLE file, void *sa, DWORD prot, DWORD hi
         fd = fcntl(f->u.file.fd, F_DUPFD_CLOEXEC, 0);
         if (fd < 0) { tt_set_last_error(tt_errno_to_win(errno)); free(pn); return NULL; }
         if (!size) size = st.st_size;
-        else if (size > (uint64_t)st.st_size && ftruncate(fd, (off_t)size)) {
-            /* growing the file through a handle without write access: ERROR_ACCESS_DENIED, as Windows (bug: the
-             * section kept the size, its views past the end of the file took the program down when touched) */
-            int e = errno;
-            close(fd);
-            tt_set_last_error(e == EBADF || e == EINVAL ? ERROR_ACCESS_DENIED : tt_errno_to_win(e));
-            free(pn);
-            return NULL;
+        else if (size > (uint64_t)st.st_size) {
+            /* the new tail's space allocated, as Windows does: a hole would be a SIGBUS at a write through a view when
+             * the disk is full (ERROR_DISK_FULL); a file system without fallocate keeps the hole */
+            int e;
+            do e = posix_fallocate(fd, st.st_size, (off_t)(size - (uint64_t)st.st_size)); while (e == EINTR);
+            if (e == EOPNOTSUPP || e == EINVAL) { do e = ftruncate(fd, (off_t)size) ? errno : 0; while (e == EINTR); }
+            if (e) {
+                /* growing the file through a handle without write access: ERROR_ACCESS_DENIED, as Windows (bug: the
+                 * section kept the size, its views past the end of the file took the program down when touched) */
+                close(fd);
+                tt_set_last_error(e == EBADF || e == EINVAL ? ERROR_ACCESS_DENIED : e == ENOSPC || e == EFBIG ? 112 /* ERROR_DISK_FULL */ : tt_errno_to_win(e));
+                free(pn);
+                return NULL;
+            }
         }
     }
     if (nm) {   /* a named section of the file: other processes reach the same file (shobj.cpp) */

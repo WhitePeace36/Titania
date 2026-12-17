@@ -651,6 +651,7 @@ run "vm with the parse of /proc/self/maps (kernels without PROCMAP_QUERY: host m
 run "lmdb_env_poe2 (LMDB 0.9 and master environment open: lock file, NULL-DACL Global mutexes, MEM_RESERVE view past the file grown by VirtualAlloc)" "LMDB_ENV_POE2 OK" env TITANIA_STRICT=1 ../titania lmdb_env_poe2.exe
 run "rtlheap_growable_aoe3 (RtlCreateHeap(HEAP_GROWABLE) with a ReserveSize grows past it; without the flag the heap is fixed)" "RTLHEAP_GROWABLE_AOE3 OK" env TITANIA_STRICT=1 ../titania rtlheap_growable_aoe3.exe
 run "stubburn_game_core (last P1 game-core/video stubs at Win11 26100 parity: GdiComment EMF records, UpdateICMRegKey, Win9x kernel32 leftovers, DwmEnableComposition, ImmReleaseContext, CLIPFORMAT_UserFree, CoSetState/CoInitialize, WMCreateBackupRestorer, SHInvokePrinterCommand)" "STUBBURN_GAME_CORE OK" env TITANIA_PRINT_CUPS=0 WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania stubburn_game_core.exe
+run "audit_vm_seh (a MEM_RESERVE file view committed from four threads while others change protections, take heap guard faults and churn the heap; a view unmapped while its file grows; NtExtendSection/CreateFileMapping allocate the new tail, STATUS_DISK_FULL)" "AUDIT_VM_SEH OK" env TITANIA_STRICT=1 ../titania audit_vm_seh.exe
 # the runtime under a path of over 300 bytes (a deep Steam library): its code's mapping has a name longer than any
 # buffer, and its queries must still be the ioctl's (a hard link: the same file, no copy)
 hp=$PWD/$B/tests/hostpath-$(printf '%0150d' 0)/$(printf '%0150d' 0)

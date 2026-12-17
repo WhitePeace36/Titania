@@ -507,6 +507,32 @@ tt_RtlUnwind:
     ret
     .cfi_endproc
 
+/* void longjmp(jmp_buf, int), the builtin CRT's: its caller's context, taken as RtlUnwind takes it, for the unwind to
+ * the setjmp frame (seh.cpp tt_longjmp_c): the walk starts in the program's frame, not in host code */
+    .globl tt_longjmp
+    .type tt_longjmp, @function
+tt_longjmp:
+    .cfi_startproc
+    pushq %rbp
+    .cfi_def_cfa_offset 16
+    .cfi_offset %rbp, -16
+    movq %rsp, %rbp
+    .cfi_def_cfa_register %rbp
+    andq $-16, %rsp
+    subq $0x510, %rsp
+    leaq 0x40(%rsp), %rax
+    SAVE_REGS
+    movq (%rbp), %r10
+    movq %r10, 0xa0(%rax)
+    leaq 16(%rbp), %r10
+    movq %r10, 0x98(%rax)
+    movq 8(%rbp), %r10
+    movq %r10, 0xf8(%rax)
+    movq %rax, %r8                     /* ms_abi: buf, v, ctx */
+    call tt_longjmp_c
+    ud2
+    .cfi_endproc
+
 /* ntdll!KiUserExceptionDispatcher: entered from the fault handler (by rewriting the signal frame; seh.cpp) with
  * Windows' layout, the CONTEXT at rsp (16-byte aligned) and the EXCEPTION_RECORD at rsp + 0x4f0. SysV C call.
  * Its unwind information (DWARF: the host's walkers, gdb) leads into the faulting frame through the CONTEXT, as
