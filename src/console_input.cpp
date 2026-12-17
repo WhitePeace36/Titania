@@ -385,7 +385,10 @@ BOOL read_events(HANDLE h, INPUT_RECORD_ *buf, DWORD n, DWORD *got, bool remove,
     tt::ScopedLock l(qlock);
     if (remove) {   /* ReadConsoleInput waits for an event */
         bool skip_fd0 = false;
-        while (queue.empty()) if (!pump_locked(-1, &skip_fd0)) { tt_set_last_error(995 /* ERROR_OPERATION_ABORTED */); return FALSE; }
+        while (queue.empty()) {
+            if (headless() && get_wake_fd() < 0) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            if (!pump_locked(-1, &skip_fd0)) { tt_set_last_error(995 /* ERROR_OPERATION_ABORTED */); return FALSE; }
+        }
     } else pump_locked(0);
     DWORD k = 0;
     for (; k < n && k < queue.size(); k++) { buf[k] = queue[k]; if (ansi) to_ansi(&buf[k]); }
@@ -530,8 +533,35 @@ bool tt_console_input_read(HANDLE h, void *buf, DWORD n, DWORD *nread, BOOL *ok)
     WCHAR w[1024];   /* a character takes a byte at least: never more than n of them */
     DWORD k = 0;
     if (n && !read_queue(w, n < 1024 ? n : 1024, tt_console_input_mode() & ENABLE_LINE_INPUT, &k)) { tt_set_last_error(995 /* ERROR_OPERATION_ABORTED */); return true; }
-    int m = k ? tt_utf16_to_mb(tt_console_cp(false), w, (int)k, (char *)buf, (int)n) : 0;   /* shortcut: a multi-byte tail that does not fit is cut */
-    if (nread) *nread = m > 0 ? (DWORD)m : 0;
+    DWORD cp = tt_console_cp(false), used_w = 0;
+    size_t out_b = 0;
+    char *dst = (char *)buf;
+    while (used_w < k) {
+        DWORD step = (used_w + 1 < k && w[used_w] >= 0xD800 && w[used_w] <= 0xDBFF && w[used_w + 1] >= 0xDC00 && w[used_w + 1] <= 0xDFFF) ? 2 : 1;
+        char mb[8];
+        int ml = tt_utf16_to_mb(cp, w + used_w, (int)step, mb, sizeof mb);
+        if (ml <= 0) { used_w += step; continue; }
+        if (out_b + (size_t)ml > n) {
+            if (out_b == 0) { memcpy(dst, mb, n); out_b = n; used_w += step; }
+            break;
+        }
+        memcpy(dst + out_b, mb, (size_t)ml);
+        out_b += (size_t)ml;
+        used_w += step;
+    }
+    if (used_w < k) {   /* push uncopied characters back so multi-byte output is never lost or turned into EOF */
+        tt::ScopedLock l(qlock);
+        for (DWORD i = k; i > used_w; i--) {
+            INPUT_RECORD_ r = {};
+            r.EventType = KEY_EVENT;
+            r.Event.Key.bKeyDown = TRUE;
+            r.Event.Key.wRepeatCount = 1;
+            r.Event.Key.uChar.UnicodeChar = w[i - 1];
+            queue.push_front(r);
+        }
+        publish_locked();
+    }
+    if (nread) *nread = (DWORD)out_b;
     *ok = TRUE;
     return true;
 }

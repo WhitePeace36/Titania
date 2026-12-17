@@ -1461,6 +1461,17 @@ static void finish_inline(tt_object *owner, WSAOV *ov, ws_cb cb, DWORD status, D
     }
     tt_overlapped_complete(owner, ov, status, bytes, true);
 }
+static int complete_send_emsgsize(tt_object *owner, WSAOV *ov, void *cb, bool cb_ex, bool started)
+{
+    /* a datagram too big for the protocol: Windows takes the overlapped send (WSA_IO_PENDING) and completes
+     * it with STATUS_INVALID_BUFFER_SIZE (WSAEMSGSIZE), packet included; only a blocking send fails at the call
+     * (libuv udp_dgram_too_big) */
+    if (!started && !cb) tt_overlapped_start(ov);
+    if (cb) finish_inline(owner, ov, (ws_cb)cb, 0xC0000206, 0, cb_ex);
+    else tt_overlapped_complete(owner, ov, 0xC0000206, 0, false);
+    set_wsa(WSA_IO_PENDING);
+    return SOCKET_ERROR;
+}
 /* Fast zero-allocation overlapped send: attempts an inline non-blocking sendmsg on stack iovecs when
  * s->wq is empty and n <= 16, allocating sock_op only on EAGAIN or when s->wq is non-empty.
  * For SOCK_DGRAM with empty wq, sends outside s->m (caller's sref pins fd) so concurrent UDP
@@ -1501,16 +1512,8 @@ int tt_ws2::submit_send_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
             finish_inline(owner, ov, (ws_cb)cb, 0, (DWORD)r, cb_ex);
             return 0;
         }
-        if (errno == EMSGSIZE) {
-            /* a datagram too big for the protocol: Windows takes the overlapped send (WSA_IO_PENDING) and completes
-             * it with STATUS_INVALID_BUFFER_SIZE (WSAEMSGSIZE), packet included; only a blocking send fails at the call
-             * (libuv udp_dgram_too_big) */
-            if (!cb) tt_overlapped_start(ov);
-            if (cb) finish_inline(owner, ov, (ws_cb)cb, 0xC0000206, 0, cb_ex);
-            else tt_overlapped_complete(owner, ov, 0xC0000206, 0, false);
-            set_wsa(WSA_IO_PENDING);
-            return SOCKET_ERROR;
-        }
+        if (errno == EMSGSIZE)
+            return complete_send_emsgsize(owner, ov, cb, cb_ex, false);
         if (errno != EAGAIN) {
             DWORD st = errno_status(send_epipe_errno(s, fd, errno));
             ov->InternalHigh = 0;
@@ -1552,6 +1555,11 @@ int tt_ws2::submit_send_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
             do r = sendmsg(fd, &m, MSG_NOSIGNAL | MSG_DONTWAIT | (flags & MSG_OOB)); while (r < 0 && (errno == EINTR || udp_icmp_send(s, fd, errno)));
             if (r < 0 && errno == EAGAIN) break;
             if (r < 0) {
+                if (errno == EMSGSIZE && s->type == SOCK_DGRAM) {
+                    pthread_mutex_unlock(&s->m);
+                    if (!afd_done.empty()) afd_finish(afd_done);
+                    return complete_send_emsgsize(owner, ov, cb, cb_ex, true);
+                }
                 int e = send_epipe_errno(s, fd, errno);
                 note_stream_rst(s, e);
                 DWORD st = errno_status(e);
@@ -1909,6 +1917,11 @@ int tt_ws2::submit(tt_sock *s, sock_op *op, bool read_side, DWORD *bytes)
             pthread_mutex_unlock(&s->m);
             if (!afd_done.empty()) afd_finish(afd_done);
             int e = status_wsa(st);
+            if (st == 0xC0000206 && op->kind == OP_SEND) {   /* oversized UDP datagram: pending completion with WSAEMSGSIZE */
+                finish(op, st, false);
+                set_wsa(WSA_IO_PENDING);
+                return SOCKET_ERROR;
+            }
             if (st && st != S_BUFFER_OVERFLOW) {   /* failed at once: no completion */
                 __atomic_store_n(&ov->Internal, (ULONG_PTR)st, __ATOMIC_SEQ_CST);
                 tt_ov_wake_if_needed(ov);

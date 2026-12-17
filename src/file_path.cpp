@@ -330,7 +330,9 @@ static WINAPI BOOL u8_CreateDirectory(LPCSTR p, void *sa)
     char *u = nullptr;
     bool is_ads = false;
     if (DWORD err = tt_ads_resolve_unix(p, &u, nullptr, &is_ads)) { tt_set_last_error(err); return FALSE; }
-    if (is_ads) { free(u); tt_set_last_error(267 /* ERROR_DIRECTORY */); return FALSE; }
+    size_t plen = strlen(p);
+    bool explicit_default_stream = plen > 7 && strcasecmp(p + plen - 7, "::$DATA") == 0;
+    if (is_ads || explicit_default_stream) { free(u); tt_set_last_error(267 /* ERROR_DIRECTORY */); return FALSE; }
     if (!u || !*u) { free(u); tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
     BOOL r = mkdir(u, 0755) == 0;
     if (!r) tt_set_last_error(errno == EEXIST ? ERROR_ALREADY_EXISTS : errno == ENOENT ? ERROR_PATH_NOT_FOUND : tt_errno_to_win(errno));
