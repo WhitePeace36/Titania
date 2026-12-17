@@ -36,26 +36,26 @@ template <class T> T checked(T r, T x)
 }
 
 /* ------------------------------------------------------------------ math */
-#define F1(n, c) static CDECL float tt_##n##f(float x) { X87LibmPrecision p; return checked(c##f(x), x); } \
-                 static CDECL double tt_##n##l(double x) { X87LibmPrecision p; return checked(c(x), x); }
-#define L1(n) static CDECL double tt_##n##l(double x) { X87LibmPrecision p; return checked(n(x), x); }
+#define F1(n, c) static CDECL float tt_##n##f(float x) { X87LibmPrecision p; return checked(p.out(c##f(p.in(x))), x); } \
+                 static CDECL double tt_##n##l(double x) { X87LibmPrecision p; return checked(p.out(c(p.in(x))), x); }
+#define L1(n) static CDECL double tt_##n##l(double x) { X87LibmPrecision p; return checked(p.out(n(p.in(x))), x); }
 F1(acosh, acosh) F1(asinh, asinh) F1(atanh, atanh) F1(expm1, expm1) F1(log1p, log1p) F1(erf, erf) F1(erfc, erfc)
 F1(tgamma, tgamma) F1(lgamma, lgamma) F1(logb, logb) F1(nearbyint, nearbyint)
 L1(acos) L1(asin) L1(atan) L1(cbrt) L1(ceil) L1(cos) L1(cosh) L1(exp) L1(exp2) L1(fabs) L1(floor) L1(log) L1(log10)
 L1(log2) L1(rint) L1(round) L1(sin) L1(sinh) L1(sqrt) L1(tan) L1(tanh) L1(trunc)
-static CDECL double tt_atan2l(double y, double x) { X87LibmPrecision p; return atan2(y, x); }
+static CDECL double tt_atan2l(double y, double x) { X87LibmPrecision p; return p.out(atan2(p.in(y), p.in(x))); }
 static CDECL double tt_copysignl(double x, double y) { return copysign(x, y); }
 static CDECL double tt_fdiml(double x, double y) { return fdim(x, y); }
 static CDECL float tt_fdimf(float x, float y) { return fdimf(x, y); }
-static CDECL double tt_fmal(double a, double b, double c) { X87LibmPrecision p; return fma(a, b, c); }
+static CDECL double tt_fmal(double a, double b, double c) { X87LibmPrecision p; return p.out(fma(p.in(a), p.in(b), p.in(c))); }
 static CDECL double tt_fmaxl(double x, double y) { return fmax(x, y); }
 static CDECL double tt_fminl(double x, double y) { return fmin(x, y); }
 static CDECL double tt_fmodl(double x, double y) { return fmod(x, y); }
 static CDECL double tt_frexpl(double x, int *e) { if (!isfinite(x)) { if (e) *e = -1; return x; } return frexp(x, e); }
-static CDECL double tt_hypotl(double x, double y) { X87LibmPrecision p; return hypot(x, y); }
+static CDECL double tt_hypotl(double x, double y) { X87LibmPrecision p; return p.out(hypot(p.in(x), p.in(y))); }
 static CDECL double tt_ldexpl(double x, int e) { return checked(ldexp(x, e), x); }
 static CDECL double tt_modfl(double x, double *i) { return modf(x, i); }
-static CDECL double tt_powl(double x, double y) { X87LibmPrecision p; return pow(x, y); }
+static CDECL double tt_powl(double x, double y) { X87LibmPrecision p; return p.out(pow(p.in(x), p.in(y))); }
 static CDECL double tt_remainderl(double x, double y) { return remainder(x, y); }
 static CDECL float tt_remainderf(float x, float y) { return remainderf(x, y); }
 static CDECL double tt_remquo(double x, double y, int *q) { return remquo(x, y, q); }
@@ -358,14 +358,14 @@ static CDECL uint64_t tt__FCbuild(float r, float i)
 #endif
 static CDECL double tt_creal(ms_dcomplex z) { return z.r; }
 static CDECL double tt_cimag(ms_dcomplex z) { return z.i; }
-static CDECL double tt_carg(ms_dcomplex z) { X87LibmPrecision p; return atan2(z.i, z.r); }
+static CDECL double tt_carg(ms_dcomplex z) { X87LibmPrecision p; return p.out(atan2(p.in(z.i), p.in(z.r))); }
 static CDECL float tt_crealf(ms_fcomplex z) { return z.r; }
 static CDECL float tt_cimagf(ms_fcomplex z) { return z.i; }
-static CDECL float tt_cargf(ms_fcomplex z) { X87LibmPrecision p; return atan2f(z.i, z.r); }
+static CDECL float tt_cargf(ms_fcomplex z) { X87LibmPrecision p; return p.out(atan2f(p.in(z.i), p.in(z.r))); }
 static CDECL CALLER_POPS_RESULT_PTR ms_dcomplex tt_cexp(ms_dcomplex z)
 {
     X87LibmPrecision p;   /* expl and the long double products below too */
-    double x = z.r, y = z.i;
+    double x = p.in(z.r), y = p.in(z.i);
     ms_dcomplex out;
     if (isinf(x)) {
         if (x < 0.0) {
@@ -379,23 +379,23 @@ static CDECL CALLER_POPS_RESULT_PTR ms_dcomplex tt_cexp(ms_dcomplex z)
                 out.r = HUGE_VAL; out.i = NAN;
             }
         }
-        return out;
+        return p.out(out);
     }
     if (isnan(x)) {
         out.r = NAN;
         out.i = (y == 0.0) ? y : NAN;
-        return out;
+        return p.out(out);
     }
     if (!isfinite(y)) {
         if (isinf(y)) errno = EDOM;
         out.r = NAN; out.i = NAN;
-        return out;
+        return p.out(out);
     }
     if (y == 0.0) {
         double e = exp(x);
         if (isinf(e)) errno = ERANGE;
         out.r = e; out.i = y;
-        return out;
+        return p.out(out);
     }
     if (x > 700.0) {
         long double el = expl((long double)x);
@@ -403,13 +403,13 @@ static CDECL CALLER_POPS_RESULT_PTR ms_dcomplex tt_cexp(ms_dcomplex z)
         out.r = (double)(el * (long double)cy);
         out.i = (double)(el * (long double)sy);
         if (isinf(out.r) || isinf(out.i)) errno = ERANGE;
-        return out;
+        return p.out(out);
     }
     double e = exp(x);
     out.r = e * cos(y);
     out.i = e * sin(y);
     if (isinf(out.r) || isinf(out.i)) errno = ERANGE;
-    return out;
+    return p.out(out);
 }
 
 /* ------------------------------------------------------------------ UCRT C99 complex (68) & C11 uchar.h (6) */
@@ -433,8 +433,8 @@ static CDECL CALLER_POPS_RESULT_PTR ms_dcomplex tt__Cmulcr(ms_dcomplex a, double
 static CDECL fc_ret_t tt__FCmulcc(ms_fcomplex a, ms_fcomplex b) { auto c = to_fc(a) * to_fc(b); return pack_fc(c.real(), c.imag()); }
 static CDECL fc_ret_t tt__FCmulcr(ms_fcomplex a, float b) { return pack_fc(a.r * b, a.i * b); }
 
-static CDECL double tt_cabs(ms_dcomplex z) { X87LibmPrecision p; return hypot(z.r, z.i); }
-static CDECL float  tt_cabsf(ms_fcomplex z) { X87LibmPrecision p; return hypotf(z.r, z.i); }
+static CDECL double tt_cabs(ms_dcomplex z) { X87LibmPrecision p; return p.out(hypot(p.in(z.r), p.in(z.i))); }
+static CDECL float  tt_cabsf(ms_fcomplex z) { X87LibmPrecision p; return p.out(hypotf(p.in(z.r), p.in(z.i))); }
 static CDECL double tt_norm(ms_dcomplex z) { return z.r * z.r + z.i * z.i; }
 static CDECL float  tt_normf(ms_fcomplex z) { return z.r * z.r + z.i * z.i; }
 
@@ -453,8 +453,8 @@ static CDECL fc_ret_t tt_cprojf(ms_fcomplex z)
 }
 
 #define DEF_C99_UNARY(name, fn_d, fn_f) \
-    static CDECL CALLER_POPS_RESULT_PTR ms_dcomplex tt_##name(ms_dcomplex z) { X87LibmPrecision p; auto c = fn_d(to_dc(z)); return pack_dc(c.real(), c.imag()); } \
-    static CDECL fc_ret_t tt_##name##f(ms_fcomplex z) { X87LibmPrecision p; auto c = fn_f(to_fc(z)); return pack_fc(c.real(), c.imag()); }
+    static CDECL CALLER_POPS_RESULT_PTR ms_dcomplex tt_##name(ms_dcomplex z) { X87LibmPrecision p; auto c = p.out(fn_d(to_dc(p.in(z)))); return pack_dc(c.real(), c.imag()); } \
+    static CDECL fc_ret_t tt_##name##f(ms_fcomplex z) { X87LibmPrecision p; auto c = p.out(fn_f(to_fc(p.in(z)))); return pack_fc(c.real(), c.imag()); }
 
 DEF_C99_UNARY(cacos,  std::acos,  std::acos)
 DEF_C99_UNARY(cacosh, std::acosh, std::acosh)
@@ -473,9 +473,9 @@ DEF_C99_UNARY(ctan,   std::tan,   std::tan)
 DEF_C99_UNARY(ctanh,  std::tanh,  std::tanh)
 #undef DEF_C99_UNARY
 
-static CDECL fc_ret_t tt_cexpf(ms_fcomplex z) { X87LibmPrecision p; auto c = std::exp(to_fc(z)); return pack_fc(c.real(), c.imag()); }
-static CDECL CALLER_POPS_RESULT_PTR ms_dcomplex tt_cpow(ms_dcomplex a, ms_dcomplex b) { X87LibmPrecision p; auto c = std::pow(to_dc(a), to_dc(b)); return pack_dc(c.real(), c.imag()); }
-static CDECL fc_ret_t tt_cpowf(ms_fcomplex a, ms_fcomplex b) { X87LibmPrecision p; auto c = std::pow(to_fc(a), to_fc(b)); return pack_fc(c.real(), c.imag()); }
+static CDECL fc_ret_t tt_cexpf(ms_fcomplex z) { X87LibmPrecision p; auto c = p.out(std::exp(to_fc(p.in(z)))); return pack_fc(c.real(), c.imag()); }
+static CDECL CALLER_POPS_RESULT_PTR ms_dcomplex tt_cpow(ms_dcomplex a, ms_dcomplex b) { X87LibmPrecision p; auto c = p.out(std::pow(to_dc(p.in(a)), to_dc(p.in(b)))); return pack_dc(c.real(), c.imag()); }
+static CDECL fc_ret_t tt_cpowf(ms_fcomplex a, ms_fcomplex b) { X87LibmPrecision p; auto c = p.out(std::pow(to_fc(p.in(a)), to_fc(p.in(b)))); return pack_fc(c.real(), c.imag()); }
 
 /* C11 <uchar.h>: UTF-16 / UTF-32 <-> UTF-8 (Titania CRT narrow encoding is UTF-8) */
 struct crt_mbstate_ { uint32_t w; uint16_t b, s; };

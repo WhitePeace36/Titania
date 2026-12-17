@@ -69,6 +69,10 @@ static void test_u8_read(const char *dll)
 typedef double (__cdecl *d1_t)(double);
 typedef double (__cdecl *d2_t)(double, double);
 typedef unsigned (__cdecl *controlfp_t)(unsigned, unsigned);
+typedef double (__cdecl *d3_t)(double, double, double);
+typedef float (__cdecl *f1_t)(float);
+typedef float (__cdecl *f2_t)(float, float);
+typedef float (__cdecl *f3_t)(float, float, float);
 
 static int64_t ulps(double a, double b)
 {
@@ -78,6 +82,16 @@ static int64_t ulps(double a, double b)
     if (x < 0) x = INT64_MIN - x;
     if (y < 0) y = INT64_MIN - y;
     return x > y ? x - y : y - x;
+}
+
+static int64_t ulpsf(float a, float b)
+{
+    int32_t x, y;
+    memcpy(&x, &a, 4);
+    memcpy(&y, &b, 4);
+    if (x < 0) x = INT32_MIN - x;
+    if (y < 0) y = INT32_MIN - y;
+    return x > y ? (int64_t)x - y : (int64_t)y - x;
 }
 
 static void test_precision(const char *dll, const char *what)
@@ -99,6 +113,41 @@ static void test_precision(const char *dll, const char *what)
     CHECK(ulps(r, -0.21283742502449793) <= 2, "%s %s: asin = %.17g", dll, what, r);
     r = p_hypot(f, g);
     CHECK(ulps(r, 5e200) <= 2, "%s %s: _hypot = %.17g", dll, what, r);
+    d1_t p_tanh = (d1_t)gp(dll, "tanh");
+    CHECK(p_tanh != NULL, "%s: tanh", dll);
+    volatile double t = 0.3;
+    if (p_tanh) { r = p_tanh(t); CHECK(ulps(r, 0.2913126124515909) <= 2, "%s %s: tanh(0.3) = %.17g", dll, what, r); }
+    if (strcmp(dll, "ucrtbase.dll")) return;   /* the C99 functions: msvcrt.dll does not have them all */
+    /* inputs where the host's i386 libm is millions of ULPs off at 24 bits (the float ones 3 and 5): a libm
+     * call the compiler moves out of X87LibmPrecision fails here */
+    static const struct { const char *name; double x, want; } d1[] = {
+        { "cbrt", 2.5, 1.3572088082974534 }, { "erf", 0.75, 0.71115563365351508 }, { "asinh", 0.9, 0.80886693565278245 },
+    };
+    for (int i = 0; i < 3; i++) {
+        d1_t fn = (d1_t)gp(dll, d1[i].name);
+        CHECK(fn != NULL, "%s: %s", dll, d1[i].name);
+        volatile double x = d1[i].x;
+        if (fn) { r = fn(x); CHECK(ulps(r, d1[i].want) <= 2, "%s %s: %s(%g) = %.17g", dll, what, d1[i].name, d1[i].x, r); }
+    }
+    static const struct { const char *name; float x, want; } f1[] = {
+        { "cbrtf", 0x1.e7cdecp-1f, 0x1.f7cde6p-1f }, { "tanhf", 0x1.90a5c2p+2f, 0x1.ffff0ap-1f },
+    };
+    for (int i = 0; i < 2; i++) {
+        f1_t fn = (f1_t)gp(dll, f1[i].name);
+        CHECK(fn != NULL, "%s: %s", dll, f1[i].name);
+        volatile float x = f1[i].x;
+        if (fn) { float rf = fn(x); CHECK(ulpsf(rf, f1[i].want) <= 1, "%s %s: %s(%a) = %a", dll, what, f1[i].name, (double)f1[i].x, (double)rf); }
+    }
+    /* exact results: fma keeps the product's low bits, _hypotf scales */
+    d3_t p_fma = (d3_t)gp(dll, "fma");
+    f3_t p_fmaf = (f3_t)gp(dll, "fmaf");
+    f2_t p_hypotf = (f2_t)gp(dll, "_hypotf");
+    CHECK(p_fma && p_fmaf && p_hypotf, "%s: fma, fmaf, _hypotf", dll);
+    volatile double fa = 0x1.00000004p+0, fc = -0x1.00000008p+0;   /* (1 + 2^-30)^2 - (1 + 2^-29) */
+    volatile float ga = 0x1.001p+0f, gc = -0x1.002p+0f, hx = 0x1.8p+101f, hy = 0x1p+102f;   /* (1 + 2^-12)^2 - (1 + 2^-11); 3,4,5 * 2^100 */
+    if (p_fma) { r = p_fma(fa, fa, fc); CHECK(r == 0x1p-60, "%s %s: fma = %a", dll, what, r); }
+    if (p_fmaf) { float rf = p_fmaf(ga, ga, gc); CHECK(rf == 0x1p-24f, "%s %s: fmaf = %a", dll, what, (double)rf); }
+    if (p_hypotf) { float rf = p_hypotf(hx, hy); CHECK(rf == 0x1.4p+102f, "%s %s: _hypotf = %a", dll, what, (double)rf); }
 }
 
 static void test_math(void)

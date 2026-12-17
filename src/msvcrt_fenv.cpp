@@ -584,7 +584,7 @@ static CDECL short tt__dexp(double *px, double y, short eoff)
         long long te = k + (long long)eoff;
         int ec = te > 4096 ? 4096 : te < -4096 ? -4096 : (int)te;
         X87LibmPrecision p;
-        r = ldexp(y * exp(rem), ec);
+        r = p.out(ldexp(y * exp(p.in(rem)), ec));
     }
     *px = r;
     return dink_classify(r);
@@ -593,8 +593,8 @@ static CDECL short tt__dexp(double *px, double y, short eoff)
 static CDECL double tt__dlog(double x, int baseflag)
 {
     X87LibmPrecision p;
-    if (baseflag == 0) return log(x);
-    return baseflag > 0 ? log10(x) : log2(x);
+    x = p.in(x);
+    return p.out(baseflag == 0 ? log(x) : baseflag > 0 ? log10(x) : log2(x));
 }
 
 static CDECL short tt__dnorm(uint16_t *ps)
@@ -637,11 +637,12 @@ static CDECL short tt__dscale(double *px, LONG lexp)
 static CDECL double tt__dsin(double x, unsigned int qoff)
 {
     X87LibmPrecision p;
+    x = p.in(x);
     switch (qoff & 3u) {
-    case 0: return sin(x);
-    case 1: return cos(x);
-    case 2: return -sin(x);
-    default: return -cos(x);
+    case 0: return p.out(sin(x));
+    case 1: return p.out(cos(x));
+    case 2: return p.out(-sin(x));
+    default: return p.out(-cos(x));
     }
 }
 
@@ -700,7 +701,7 @@ static CDECL short tt__fdexp(float *px, float y, short eoff)
         long long te = k + (long long)eoff;
         int ec = te > 512 ? 512 : te < -512 ? -512 : (int)te;
         X87LibmPrecision p;
-        r = (float)ldexp((double)y * exp(rem), ec);
+        r = (float)p.out(ldexp((double)y * exp(p.in(rem)), ec));
     }
     *px = r;
     return dink_classifyf(r);
@@ -709,8 +710,8 @@ static CDECL short tt__fdexp(float *px, float y, short eoff)
 static CDECL float tt__fdlog(float x, int baseflag)
 {
     X87LibmPrecision p;
-    if (baseflag == 0) return logf(x);
-    return baseflag > 0 ? log10f(x) : log2f(x);
+    x = p.in(x);
+    return p.out(baseflag == 0 ? logf(x) : baseflag > 0 ? log10f(x) : log2f(x));
 }
 
 static CDECL short tt__fdnorm(uint16_t *ps)
@@ -753,11 +754,12 @@ static CDECL short tt__fdscale(float *px, LONG lexp)
 static CDECL float tt__fdsin(float x, unsigned int qoff)
 {
     X87LibmPrecision p;
+    x = p.in(x);
     switch (qoff & 3u) {
-    case 0: return sinf(x);
-    case 1: return cosf(x);
-    case 2: return -sinf(x);
-    default: return -cosf(x);
+    case 0: return p.out(sinf(x));
+    case 1: return p.out(cosf(x));
+    case 2: return p.out(-sinf(x));
+    default: return p.out(-cosf(x));
     }
 }
 
