@@ -298,8 +298,9 @@ static void test_not_made(void)
     D2D1_POINT_2F start = { 0, 0 };   /* ink, sprite batches and WIC image sources: tests/d2d1_ink.c */
     D2D1_SIZE_F vp = { 10, 10 };
     void *o = GARBAGE;
-    HRESULT hr = ((svg_doc_t)SLOT(dc, DC6_BASE + DC5_CREATE_SVG_DOCUMENT))(dc, NULL, vp, &o);
-    ok(FAILED(hr) && !o, "CreateSvgDocument: %#lx %p", hr, o);
+    HRESULT hr = ((svg_doc_t)SLOT(dc, DC6_BASE + DC5_CREATE_SVG_DOCUMENT))(dc, NULL, vp, &o);   /* made now (tests/d2d1_svg.c) */
+    ok(hr == S_OK && o && o != GARBAGE, "CreateSvgDocument: %#lx %p", hr, o);
+    if (hr == S_OK && o) REL(o);
     ID2D1Image *img = GARBAGE;
     D2D1_MATRIX_3X2_F m = { { { 1, 0, 0, 1, 0, 0 } } };
     hr = ((glyph_image_t)SLOT(dc, DC6_BASE + DC4_COLOR_GLYPH_IMAGE))(dc, 1, start, NULL, 12, 1, FALSE, &m, 96, 96, &m, &img);

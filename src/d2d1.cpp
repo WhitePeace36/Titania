@@ -21,7 +21,7 @@
  * DrawText/DrawTextLayout go through IDWriteTextLayout::Draw with Titania's text renderer. DirectWrite
  * is used through its COM interfaces only.
  *
- * Not yet: custom effects (ID2D1EffectImpl), printing, SVG, gradient meshes, DXGI and transformed image sources, colour glyphs
+ * Not yet: custom effects (ID2D1EffectImpl), printing, SVG glyphs, gradient meshes, DXGI and transformed image sources, colour glyphs
  * (their ID2D1DeviceContext2..6 methods say E_NOTIMPL).
  */
 #include "d2d1_effect.h"

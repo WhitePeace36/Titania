@@ -2614,3 +2614,4 @@ src/netlist.h             ^(iphlpapi|netprofm|sockext|wave_1028_audit29_31)\b
 src/file.cpp              ^(files|wave_1028_audit29_31)\b
 src/file_path.cpp         ^(files|wave_1028_audit29_31)\b
 src/registry.cpp          ^(registry|wave_1028_audit29_31)\b
+src/d2d1_svg.cpp          ^(d2d1_svg|d2d1_factory7)\b

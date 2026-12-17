@@ -283,9 +283,22 @@ d2d1.dll is a builtin on Direct3D 11 (DXVK). Geometry is done on the CPU, pixels
   texture of its pixel box, copies the target's box into another and writes the Blend effect of the two back over the box
   (`BOUNDED_SOURCE_COPY`); into a command list it is `E_NOTIMPL`. Colour contexts from a DXGI colour space (RGB ones only) or a simple
   profile have no ICC profile. Not made yet (`E_NOTIMPL`, out pointer cleared; drawing a foreign one is `E_INVALIDARG` at `EndDraw`):
-  gradient meshes, DXGI image sources, 3D lookup tables, transformed image sources, SVG glyph styles and documents, colour bitmap
+  gradient meshes, DXGI image sources, 3D lookup tables, transformed image sources, SVG glyph styles, colour bitmap
   and SVG glyph images (DirectWrite has no glyph images, so those runs draw nothing). Tested in `tests/d2d1_factory7.c`.
-- Not implemented (FIXME, E_NOTIMPL): effects, printing, SVG. Grayscale antialiasing only (no ClearType). Tested in `tests/d2d1.c`.
+- **SVG documents** (`d2d1_svg.cpp`): `ID2D1DeviceContext5::CreateSvgDocument` reads the stream with libxml2 (no network, no
+  external entities or DTDs, depth 256, 2^18 elements, 64 MiB; malformed XML or a root other than `<svg>`: `E_INVALIDARG`).
+  `ID2D1SvgDocument`/`ID2D1SvgElement` and the attribute objects (`ID2D1SvgPaint`, `StrokeDashArray`, `PointCollection`,
+  `PathData` with `CreatePathGeometry`) follow d2d1svg.h, overloads in MSVC's reversed vtable order. Elements Direct2D does not
+  know and attributes it cannot read are left out when parsing; through the API they are `E_INVALIDARG`. Each attribute name has
+  one type (string, POD or object); `fill`, `stroke`, `stroke-dasharray`, `points` and `d` are live objects set on one element at a
+  time. The tree, attributes and objects hold a shared record with the factory, so an element outlives its document (its
+  `GetDocument` is then NULL); all of it runs under the factory lock. `Serialize` writes UTF-8 with the SVG namespace on the top
+  element. `DrawSvgDocument` walks the tree through the context's own methods (recorded into command lists too): viewBox and
+  preserveAspectRatio, nested `<svg>` clips, transforms, `opacity` as a layer, inherited fill/stroke properties, rect/circle/
+  ellipse/line/polyline/polygon/path, `<use>` (cycles and 32 levels refused), linear and radial gradients (stops of the gradient
+  itself; `href` chains between gradients not followed), `display`/`visibility`. A document of another factory is
+  `D2DERR_WRONG_FACTORY` at `EndDraw`. Not drawn: clip paths, images, CSS `style`. Tested in `tests/d2d1_svg.c`.
+- Not implemented (FIXME, E_NOTIMPL): printing. Grayscale antialiasing only (no ClearType). Tested in `tests/d2d1.c`.
 
 ## GDI (`src/gdi.cpp`, `src/gdi_draw.cpp`, `src/gdi_text.cpp`)
 

@@ -2110,7 +2110,7 @@ template <class I> struct DCFront : RTFront<I> {
     { RTL; RECORD(opacity_mask(mask, b, dst, src)); r->fill_opacity_mask(mask, b, dst, src); }
 
     /* ---- ID2D1DeviceContext2..6 ---- */
-    /* objects Titania does not make yet: gradient meshes, DXGI and transformed image sources, 3D lookup tables, SVG */
+    /* objects Titania does not make yet: gradient meshes, DXGI and transformed image sources, 3D lookup tables, SVG glyph styles */
     static HRESULT not_made(tt::IUnknown **out, const char *what)
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
@@ -2192,8 +2192,17 @@ template <class I> struct DCFront : RTFront<I> {
     HRESULT WINAPI GetSvgGlyphImage(D2D1_POINT_2F, IDWriteFontFace *, FLOAT, UINT16, BOOL, const D2D1_MATRIX_3X2_F *, ID2D1Brush *, tt::IUnknown *, UINT32,
                                     D2D1_MATRIX_3X2_F *, ID2D1CommandList **out) override
     { return not_made((tt::IUnknown **)out, "SVG glyph images"); }
-    HRESULT WINAPI CreateSvgDocument(tt::IUnknown *, D2D1_SIZE_F, tt::IUnknown **out) override { return not_made(out, "SVG documents"); }
-    void WINAPI DrawSvgDocument(tt::IUnknown *) override { not_ours(); }
+    HRESULT WINAPI CreateSvgDocument(tt::IUnknown *xml, D2D1_SIZE_F viewport, tt::IUnknown **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        return svg_create_document(r->factory, xml, viewport, out);
+    }
+    void WINAPI DrawSvgDocument(tt::IUnknown *doc) override
+    {
+        HRESULT hr = svg_draw_document(this, r->factory, doc);
+        if (FAILED(hr)) { RTL; r->set_error(hr); }
+    }
     HRESULT WINAPI CreateColorContextFromDxgiColorSpace(UINT32 space, ID2D1ColorContext1 **out) override { return color_context_from_dxgi(r->factory, space, out); }
     HRESULT WINAPI CreateColorContextFromSimpleColorProfile(const D2D1_SIMPLE_COLOR_PROFILE *p, ID2D1ColorContext1 **out) override
     { return color_context_simple(r->factory, p, out); }

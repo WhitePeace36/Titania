@@ -478,8 +478,8 @@ struct ID2D1SpriteBatch : ID2D1Resource {
     virtual UINT32 WINAPI GetSpriteCount() = 0;
     virtual void WINAPI Clear() = 0;
 };
-/* d2d1_3.h (SDK slot order). Interfaces of objects Titania does not make yet (gradient meshes, lookup tables, SVG) and
- * of those it does but only passes on (ink, image sources, sprite batches) are tt::IUnknown here. */
+/* d2d1_3.h (SDK slot order). Interfaces of objects Titania does not make yet (gradient meshes, lookup tables) and
+ * of those it does but only passes on (ink, image sources, sprite batches, SVG documents in src/d2d1_svg.cpp) are tt::IUnknown here. */
 struct ID2D1DeviceContext2 : ID2D1DeviceContext1 {
     virtual HRESULT WINAPI CreateInk(const void *start, tt::IUnknown **out) = 0;
     virtual HRESULT WINAPI CreateInkStyle(const void *props, tt::IUnknown **out) = 0;
@@ -1351,6 +1351,9 @@ ID2D1Brush *brush_clone(const BrushCore &c);
 HRESULT create_stops(Factory *f, const D2D1_GRADIENT_STOP *s, UINT32 n, UINT32 gamma, UINT32 extend, GradientStops **out);
 bool format_ok(const D2D1_PIXEL_FORMAT &pf);
 HRESULT make_device(Factory *f, void *d3d_dev, bool own, Device **out);
+/* SVG documents (src/d2d1_svg.cpp): out is an ID2D1SvgDocument; drawing fails with what EndDraw reports */
+HRESULT svg_create_document(Factory *f, tt::IUnknown *stream, D2D1_SIZE_F viewport, tt::IUnknown **out);
+HRESULT svg_draw_document(ID2D1DeviceContext *dc, Factory *f, tt::IUnknown *doc);
 StateBlock *state_block_of(ID2D1DrawingStateBlock *b);
 UINT system_dpi();
 } // namespace d2d

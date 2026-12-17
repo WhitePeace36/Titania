@@ -141,7 +141,7 @@
   other processes").
 
 **Not yet implemented** (priority order for running real games and desktop apps):
-1. DirectWrite/D2D1 features (sprite batches, SVG, ink, image sources) WPF / paint.net may need.
+1. DirectWrite/D2D1 features (sprite batches, ink, image sources) WPF / paint.net may need.
 2. PipeWire route volume for hardware sinks (volume is the node's `Props` today).
 3. GL in child windows at their offset, `WGL_ARB_pbuffer`.
 4. Cross-process windows, the rest: custom cursor images and IME over an embedded child, GDI on
