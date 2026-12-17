@@ -261,6 +261,7 @@ static WINAPI HANDLE tt_PowerCreateRequest(void *ctx)
     power_req *r = new (std::nothrow) power_req{};
     if (!r) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+    if (!o) { delete r; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     o->u.custom.kind = POWER_REQ_KIND;
     o->u.custom.data = r;
     o->u.custom.destroy = power_destroy;
@@ -1430,6 +1431,7 @@ static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
         }
     }
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+    if (!o) { snapshot_destroy(s); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return (HANDLE)(LONG_PTR)-1; }
     o->u.custom.data = s; o->u.custom.destroy = snapshot_destroy; o->u.custom.kind = 'T';
     HANDLE h = tt_handle_alloc(o);
     if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return (HANDLE)(LONG_PTR)-1; }   /* handle table full */

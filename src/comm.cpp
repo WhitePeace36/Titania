@@ -442,6 +442,8 @@ HANDLE tt_comm_open(const char *wpath, DWORD access, DWORD flags)
     t.c_cc[K_VMIN] = 0; t.c_cc[K_VTIME] = 0;
     if ((t.c_cflag & CBAUD) != BOTHER) { t.c_cflag = (t.c_cflag & ~(tcflag_t)CBAUD) | BOTHER; t.c_ispeed = t.c_ospeed; }   /* c_ospeed is valid on Linux >= 2.6.20 */
     ioctl(fd, TCSETS2_, &t);
+    tt_object *o = tt_object_new(TT_OBJ_FILE);
+    if (!o) { ioctl(fd, TIOCNXCL); close(fd); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     tt_comm *c = new tt_comm();
     c->fd = fd;
     pthread_cond_init(&c->c, NULL);
@@ -453,7 +455,6 @@ HANDLE tt_comm_open(const char *wpath, DWORD access, DWORD flags)
     c->mstat = modem_bits(c);
     c->have_ic = ioctl(fd, TIOCGICOUNT, &c->ic) == 0;
     c->wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-    tt_object *o = tt_object_new(TT_OBJ_FILE);
     o->u.file.fd = fd;
     o->u.file.path = strdup(dev.c_str());
     o->u.file.overlapped = (flags & 0x40000000 /* FILE_FLAG_OVERLAPPED */) != 0;

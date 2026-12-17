@@ -426,11 +426,12 @@ HANDLE tt_xusb_open(const char *path, DWORD access, DWORD flags)
     if (n < 4 + k || (strncmp(path, "\\\\?\\", 4) && strncmp(path, "\\\\.\\", 4)) || strcasecmp(path + n - k, XUSB_SUFFIX)) return NULL;
     uint32_t joy;
     if (!tt_xusb_path_lookup(path, &joy)) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return INVALID_HANDLE_VALUE; }
+    tt_object *o = tt_object_new(TT_OBJ_FILE);
+    if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     tt_xusbh *h = new tt_xusbh();
     h->joy = joy;
     h->rd = access & (GENERIC_READ | GENERIC_ALL | 1);
     h->wr = access & (GENERIC_WRITE | GENERIC_ALL | 2);
-    tt_object *o = tt_object_new(TT_OBJ_FILE);
     o->u.file.fd = -1;
     o->u.file.path = strdup(path);
     o->u.file.overlapped = (flags & 0x40000000 /* FILE_FLAG_OVERLAPPED */) != 0;

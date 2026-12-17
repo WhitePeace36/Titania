@@ -937,6 +937,7 @@ tt_object *tt_token_import_fd(int fd, uint32_t size)
     token *t = token_new(hdr.kind ? hdr.kind : KIND_PRIMARY);
     if (!token_unblob(t, buf.data(), size)) { token_unref(t); return NULL; }
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+    if (!o) { token_unref(t); return NULL; }
     o->u.custom.kind = 'K';
     o->u.custom.destroy = tt_token_release;
     o->u.custom.data = t;
@@ -1015,6 +1016,7 @@ static void scm_destroy(void *p) { (void)p; }
 static HANDLE scm_handle(int kind, intptr_t data = 0)
 {
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+    if (!o) return NULL;   /* out of memory: as a full handle table */
     o->u.custom.kind = kind; o->u.custom.destroy = scm_destroy; o->u.custom.data = (void *)data;
     HANDLE h = tt_handle_alloc(o);
     if (!h) tt_object_release(o);   /* handle table full */
@@ -1392,6 +1394,7 @@ LONG lsa_check_policy_ext(HANDLE h, DWORD required, DWORD *granted_out)
 HANDLE lsa_alloc_custom_handle(int kind, intptr_t data, void (*destroy)(void *))
 {
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+    if (!o) return NULL;   /* out of memory: as a full handle table (data stays the caller's) */
     o->u.custom.kind = kind;
     o->u.custom.destroy = destroy ? destroy : scm_destroy;
     o->u.custom.data = (void *)data;

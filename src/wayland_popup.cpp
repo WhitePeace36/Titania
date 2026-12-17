@@ -184,6 +184,7 @@ static struct xdg_positioner *popup_positioner(struct tt_wl_window *ww, int *sw_
 struct tt_wl_window *tt_wl_create_popup(tt_window *w, struct tt_wl_window *parent, bool grab)
 {
     struct tt_wl_window *ww = tt_wl_create_toplevel(w);
+    if (!ww) return NULL;   /* no surface (out of memory, no compositor): the callers take w->wl == NULL */
     ww->is_popup = true;
     ww->grab = grab;
     ww->decorated = false;

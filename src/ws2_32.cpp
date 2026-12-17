@@ -2265,6 +2265,7 @@ tt_object *tt_ws2::sock_create(int fd, int family, int type, int proto)
 {
     fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
     tt_object *o = tt_object_new(TT_OBJ_FILE);
+    if (!o) return NULL;   /* out of memory: fd stays the caller's */
     o->u.file.fd = fd;
     tt_sock *s = sock_new(o, family, type, proto);
     s->provider = true;

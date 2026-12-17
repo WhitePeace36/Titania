@@ -183,8 +183,8 @@ std::vector<tt_object *> process_objects;   /* process_objects_lock */
 pthread_mutex_t process_objects_lock = PTHREAD_MUTEX_INITIALIZER;
 tt_object *process_object(pid_t pid)
 {
-    tt_object *o = tt_object_new(TT_OBJ_PROCESS);
-    o->u.process.pid = pid; o->u.process.pidfd = -1;
+    tt_object *o = tt_object_new(TT_OBJ_PROCESS);   /* NULL: out of memory */
+    if (o) { o->u.process.pid = pid; o->u.process.pidfd = -1; }
     return o;
 }
 /* once everything about it is set: from here on find_process gives it to other threads (bug: they got a host process's before `host` was set) */
@@ -448,6 +448,7 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
             break;
         }
         o = tt_object_new(TT_OBJ_FILE);
+        if (!o) break;   /* (the fd closes below) */
         o->u.file.fd = fd;
         o->u.file.overlapped = e->flags & 1; o->u.file.append = (e->flags & 2) != 0;
         o->u.file.link = (uint8_t)((e->flags >> 16) & 3);
@@ -459,11 +460,13 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
             int data, hold, slot;
             if (!tt_named_section_unbundle(fd, &data, &hold, &slot)) return NULL;   /* (took the fd) */
             o = tt_object_new(TT_OBJ_MAPPING);
+            if (!o) { tt_named_section_unhold(hold, slot, NULL); close(hold); close(data); return NULL; }   /* as the object's destroy */
             o->u.mapping.fd = data; o->u.mapping.size = e->a; o->u.mapping.prot = (DWORD)e->b;
             o->u.mapping.hold = hold; o->u.mapping.slot = slot; o->u.mapping.held = true;
             break;
         }
         o = tt_object_new(TT_OBJ_MAPPING);
+        if (!o) break;
         o->u.mapping.fd = fd; o->u.mapping.size = e->a; o->u.mapping.prot = (DWORD)e->b;
         break;
     case TT_OBJ_EVENT: case TT_OBJ_MUTEX: case TT_OBJ_SEMAPHORE: case TT_OBJ_TIMER:
@@ -480,8 +483,9 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
         DWORD status = (DWORD)(e->b >> 32);
         uint8_t wow64 = (e->flags & 2u) ? 2 : (e->flags & 4u) ? 1 : 0;
         if (pid == getpid() && !(e->flags & 1u) && !((e->flags & 16u) && fd >= 0 && pidfd_readable(fd, 0))) {   /* (not one that had our pid and has ended meanwhile) */
-            if (fd >= 0) close(fd);
+            if (fd >= 0) { close(fd); fd = -1; }
             o = tt_object_new(TT_OBJ_PROCESS);
+            if (!o) break;
             o->u.process.pid = getpid();
             o->u.process.ppid = (pid_t)tt_parent_pid();
             o->u.process.pidfd = pidfd_open(getpid());
@@ -492,6 +496,7 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
         if (e->flags & 1u) {
             /* Already-exited process handle: preserve signaled state, exit code, ppid, and WOW64 bit */
             o = process_object(pid);
+            if (!o) break;
             o->u.process.ppid = ppid;
             o->u.process.pidfd = -1;
             o->u.process.status = status;
@@ -504,6 +509,7 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
         int pfd = fd;
         if (!pidfd_readable(pfd, 0) && (o = find_process((DWORD)pid, false))) { close(pfd); break; }
         o = process_object(pid);
+        if (!o) break;   /* (pfd is fd: it closes below) */
         o->u.process.pidfd = pfd; o->u.process.status = STILL_ACTIVE_;
         o->u.process.ppid = ppid;
         o->u.process.host = (e->flags & 8u) != 0;
@@ -536,11 +542,13 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
             tt_object *po = pid != getpid() ? find_process((DWORD)pid, false) : nullptr;
             if (!po) {
                 po = process_object(pid);
+                if (!po) break;
                 po->u.process.exited = pid != getpid();
                 po->u.process.status = code;
                 po->u.process.wow64 = machine == 0x14Cu ? 2 : 1;
             }
             o = tt_object_new(TT_OBJ_THREAD);
+            if (!o) { tt_object_release(po); break; }
             o->u.thread.proc = po;
             o->u.thread.tid = tid;
             o->u.thread.byid = true;
@@ -556,10 +564,12 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
         if (pidfd_readable(pfd, 0)) {
             close(pfd);
             tt_object *po = process_object(pid);
+            if (!po) break;
             po->u.process.exited = true;
             po->u.process.status = code;
             po->u.process.wow64 = machine == 0x14Cu ? 2 : 1;
             o = tt_object_new(TT_OBJ_THREAD);
+            if (!o) { tt_object_release(po); break; }
             o->u.thread.proc = po;
             o->u.thread.tid = tid;
             o->u.thread.byid = true;
@@ -574,6 +584,7 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
             close(pfd);
         } else {
             po = process_object(pid);
+            if (!po) { close(pfd); break; }
             po->u.process.pidfd = pfd;
             po->u.process.status = STILL_ACTIVE_;
             po->u.process.wow64 = machine == 0x14Cu ? 2 : machine == 0x8664u ? 1 : 0;
@@ -581,6 +592,7 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
             monitor_add(po);
         }
         o = tt_object_new(TT_OBJ_THREAD);
+        if (!o) { tt_object_release(po); break; }
         o->u.thread.proc = po;
         o->u.thread.tid = tid;
         o->u.thread.byid = true;
@@ -1767,6 +1779,14 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
     }
 
     tt_object *o = process_object(pid);
+    tt_object *t = o ? tt_object_new(TT_OBJ_THREAD) : NULL;
+    if (!t) {   /* out of memory: no object to watch it by, as without a pidfd */
+        if (o) tt_object_release(o);
+        kill(pid, SIGKILL);
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) { }
+        close(pfd); close_end_pipe(); munmap(sh, size);
+        return ERROR_NOT_ENOUGH_MEMORY;
+    }
     o->u.process.pidfd = pfd; o->u.process.shared = sh;
     o->u.process.image = tt_unix_to_win(opt.exe.c_str());
     o->u.process.status = STILL_ACTIVE_; o->u.process.ppid = opt.attr_ppid ? (pid_t)opt.attr_ppid : getpid();
@@ -1776,7 +1796,6 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
     monitor_add(o);
     /* the primary thread: its own object (bug: the thread handle was the process object, so ResumeThread was the only
      * thread call that worked on it, a wait on it waited for the process, and dwThreadId was the process id) */
-    tt_object *t = tt_object_new(TT_OBJ_THREAD);
     t->u.thread.proc = o; t->u.thread.end_fd = end_pipe[0]; end_pipe[0] = -1;
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);   /* the thread object's */
     if (t->u.thread.end_fd >= 0) monitor_add_thread(t);
@@ -2196,6 +2215,7 @@ HANDLE tt_rthread_open_access(DWORD pid, DWORD tid, DWORD access)
     extern int tt_process_is_32bit(HANDLE h);
     int is32 = tt_process_is_32bit(ph);
     tt_object *t = tt_object_new(TT_OBJ_THREAD);
+    if (!t) { tt_handle_close(ph); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     t->u.thread.proc = po.get(); __atomic_add_fetch(&po->refs, 1, __ATOMIC_ACQ_REL);
     tt_handle_close(ph);
     t->u.thread.tid = tid; t->u.thread.byid = true;
@@ -2622,6 +2642,7 @@ HANDLE tt_spawn_open_access(DWORD pid, DWORD access, bool max)
 {
     if (pid == (DWORD)getpid()) {   /* a real handle to ourselves (never signalled while we run; inheritable) */
         tt_object *o = tt_object_new(TT_OBJ_PROCESS);
+        if (!o) { tt_set_last_nt_error((NTSTATUS)0xC0000017); return NULL; }   /* STATUS_NO_MEMORY */
         o->u.process.pid = getpid(); o->u.process.ppid = (pid_t)tt_parent_pid(); o->u.process.pidfd = pidfd_open(getpid()); o->u.process.status = STILL_ACTIVE_;
         o->u.process.wow64 = TT_64 ? 1 : 2;
         return open_handle(o, access, max);
@@ -2647,6 +2668,7 @@ HANDLE tt_spawn_open_access(DWORD pid, DWORD access, bool max)
         return NULL;
     }
     tt_object *o = process_object((pid_t)pid);
+    if (!o) { close(fd); tt_set_last_nt_error((NTSTATUS)0xC0000017); return NULL; }   /* STATUS_NO_MEMORY */
     o->u.process.pidfd = fd; o->u.process.status = STILL_ACTIVE_; o->u.process.ppid = (pid_t)pi.ppid;
     o->u.process.wow64 = wow64;
     o->u.process.host = scope == TT_SCOPE_HOST;
@@ -2915,6 +2937,7 @@ NTSTATUS job_create(HANDLE *out, const char *name, bool inherit, bool openif, DW
     if (err) return err == ERROR_INVALID_NAME ? J_OBJECT_NAME_INVALID : J_OBJECT_PATH_NOT_FOUND;
     if (cn) name = cn;
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+    if (!o) { free(cn); return J_NO_MEMORY; }
     job *j = new job();
     o->u.custom.kind = 'J'; o->u.custom.data = j; o->u.custom.destroy = job_destroy;
     { tt::ScopedLock l(job_lock); j->id = ++job_serial; all_jobs.push_back(j); }
@@ -3641,6 +3664,7 @@ static tt_object *member_object(pid_t pid)
     int fd = pidfd_open(pid);
     if (fd < 0) return nullptr;
     tt_object *o = process_object(pid);
+    if (!o) { close(fd); return nullptr; }
     o->u.process.pidfd = fd; o->u.process.status = STILL_ACTIVE_; o->u.process.ppid = (pid_t)pi.ppid;
     o->u.process.wow64 = pi.wow64;
     if (!pi.image.empty()) o->u.process.image = strdup(pi.image.c_str());

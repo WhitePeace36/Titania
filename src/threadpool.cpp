@@ -1293,6 +1293,7 @@ static DWORD io_bind(HANDLE h, io_binding b, uint64_t *id_out)
 {
     pthread_mutex_lock(&io_lock);
     if (!io_port) io_port = tt_iocp_new_sink(io_sink, io_unbind);
+    if (!io_port) { pthread_mutex_unlock(&io_lock); return ERROR_NOT_ENOUGH_MEMORY; }   /* the next bind tries again */
     if (!io_bindings) io_bindings = new std::unordered_map<uint64_t, io_binding>();
     uint64_t id = io_next_id++;
     (*io_bindings)[id] = b;   /* before the bind: a completion may come at once */

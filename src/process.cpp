@@ -912,6 +912,7 @@ tt_thread *tt_ensure_thread(void)
     tt_thread *t = tt_thread_setup(NULL, NULL);
     extern tt_object *tt_thread_object_new(tt_thread *t);
     t->handle_obj = tt_thread_object_new(t);
+    if (!t->handle_obj) { tt_log("out of memory for a thread's object\n"); abort(); }   /* (no failure path: the host thread is already in PE code) */
     return t;
 }
 
@@ -1553,6 +1554,12 @@ HANDLE tt_thread_create_internal(SIZE_T stack, DWORD (WINAPI *start)(void *), vo
     t->suspended = (flags & 4) != 0;   /* CREATE_SUSPENDED */
     t->resume_futex = t->suspended ? START_SUSPENDED : START_GO;
     tt_object *o = tt_thread_object_new(t);
+    if (!o) {
+        TT_TRACE("CreateThread: out of memory for the thread object\n");
+        thread_free_memory(t); tt_thread_unref(t);
+        tt_nosuspend_leave();
+        return fail(ERROR_NOT_ENOUGH_MEMORY);
+    }
     t->handle_obj = o;
     HANDLE h = tt_handle_alloc(o);          /* handle holds a reference */
     if (!h) {   /* the handle table is full */
@@ -1784,6 +1791,7 @@ static void *win_main_thread(void *p)
     (void)p;
     tt_thread *t = tt_thread_setup(NULL, NULL);
     t->handle_obj = tt_thread_object_new(t);
+    if (!t->handle_obj) { tt_log("out of memory for the main thread's object\n"); abort(); }   /* (as its TEB) */
     t->resume_futex = 1;
     t->counted = true;   /* the 1 live_threads starts with */
     main_thread = t;

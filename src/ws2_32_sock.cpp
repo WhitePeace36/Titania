@@ -53,6 +53,7 @@ static WINAPI SOCKET tt_WSASocketW(int af, int type, int proto, WSAPROTOCOL_INFO
     if (type == SOCK_DGRAM && proto == IPPROTO_UDP && (family == AF_INET || family == AF_INET6)) udp_recverr(fd, family, true);   /* SIO_UDP_CONNRESET is on */
     if (type == SOCK_STREAM && proto == IPPROTO_TCP && (family == AF_INET || family == AF_INET6)) tcp_defaults(fd);
     tt_object *o = sock_create(fd, family, type, proto);
+    if (!o) { close(fd); set_wsa(WSAENOBUFS); return INVALID_SOCKET; }   /* out of memory (Windows: WSAENOBUFS) */
     if (!(flags & WSA_FLAG_OVERLAPPED)) o->u.file.sock->sync_io = true;
     SOCKET s = sock_publish(o, !(flags & WSA_FLAG_NO_HANDLE_INHERIT));
     TT_TRACE("socket(af %d, type %d, proto %d, flags %#x) -> %p fd %d\n", af, type, proto, (unsigned)flags, (void *)s, fd);
@@ -351,6 +352,7 @@ static WINAPI SOCKET accept_common(SOCKET h, void *a, int *len, accept_cond_t co
         }
     }
     tt_object *o = sock_create(fd, r.s->family, r.s->type, r.s->proto);
+    if (!o) { close(fd); set_wsa(WSAENOBUFS); return INVALID_SOCKET; }   /* out of memory (Windows: WSAENOBUFS) */
     tt_sock *ns = o->u.file.sock;
     ns->state = ST_CONNECTED; ns->connected_at = time(nullptr);
     ns->peer = ss; ns->peer_len = n;

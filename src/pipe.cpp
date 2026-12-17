@@ -1122,6 +1122,8 @@ HANDLE tt_pipe_open_client(const char *name, DWORD access, DWORD flags)
     DWORD granted = tt_file_access(access | 0x00100080u);
     DWORD rights = tt_file_access(access) & ~0x100000u;
     bool rd = rights & 1 /* FILE_READ_DATA */, wr = rights & 2 /* FILE_WRITE_DATA */;
+    tt_object *o = tt_object_new(TT_OBJ_FILE);   /* before a slot is taken: nothing to undo on the server's side */
+    if (!o) { ns_release(n); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     guard(n);
     ns_page *pg = n->pg;
     int slot = -1, live = 0;
@@ -1161,10 +1163,9 @@ HANDLE tt_pipe_open_client(const char *name, DWORD access, DWORD flags)
     unguard(n);
     if (err) {
         if (__builtin_expect(tt_debug >= 2, 0)) { int se = errno; TT_TRACE("pipe_open_client('%s' acc=%#x) failed err=%u live=%d slot=%d\n", name, (unsigned)access, (unsigned)err, live, slot); errno = se; }
-        ns_release(n); tt_set_last_error(err); return INVALID_HANDLE_VALUE;
+        tt_object_release(o); ns_release(n); tt_set_last_error(err); return INVALID_HANDLE_VALUE;
     }
     wait_accepted(n, slot, gen, pending);
-    tt_object *o = tt_object_new(TT_OBJ_FILE);
     o->u.file.fd = s;
     o->u.file.overlapped = (flags & 0x40000000) != 0;
     o->u.file.access = granted;
@@ -1746,6 +1747,7 @@ tt_object *tt_pipe_inherited(int fd, const char *packed, uint32_t flags, bool ov
     for (int i = 0; i < 4; i++) { size_t nl = s.find('\n'); f[i] = s.substr(0, nl); s = nl == std::string::npos ? "" : s.substr(nl + 1); }
     f[4] = s;
     tt_object *o = tt_object_new(TT_OBJ_FILE);
+    if (!o) return NULL;   /* (tt_object_import closes fd) */
     o->u.file.overlapped = overlapped;
     tt_pipe *p = new tt_pipe();
     p->message = flags & 8; p->server = flags & 32; p->name = f[4];

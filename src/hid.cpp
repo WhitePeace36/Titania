@@ -1557,6 +1557,13 @@ HANDLE tt_hid_open(const char *path, DWORD access, DWORD flags)
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return INVALID_HANDLE_VALUE;
     }
+    tt_object *o = tt_object_new(TT_OBJ_FILE);
+    if (!o) {
+        free(ring);
+        if (fd >= 0) close(fd);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return INVALID_HANDLE_VALUE;
+    }
     tt_hidh *h = new tt_hidh();
     h->dev = di; h->coll = ci; h->fd = fd; h->numbered = d->numbered;
     memcpy(h->len, c->len, sizeof h->len);
@@ -1566,7 +1573,6 @@ HANDLE tt_hid_open(const char *path, DWORD access, DWORD flags)
     h->nbuf = 32;
     h->ring = ring;
     h->stop_fd = -1;
-    tt_object *o = tt_object_new(TT_OBJ_FILE);
     o->u.file.fd = fd;
     o->u.file.path = strdup(path);
     o->u.file.overlapped = (flags & 0x40000000 /* FILE_FLAG_OVERLAPPED */) != 0;

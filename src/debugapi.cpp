@@ -990,6 +990,7 @@ HANDLE image_handle(int fd)
     ssize_t n = readlink(lp, path, sizeof path - 1);
     path[n > 0 ? n : 0] = 0;
     tt_object *o = tt_object_new(TT_OBJ_FILE);
+    if (!o) { close(fd); return NULL; }
     o->u.file.fd = fd;
     o->u.file.path = n > 0 ? strdup(path) : NULL;
     o->u.file.access = 0x120089;   /* FILE_GENERIC_READ */

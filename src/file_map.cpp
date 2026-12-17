@@ -209,6 +209,13 @@ static HANDLE alloc_handle_sa_access(tt_object *o, const void *sa, DWORD access)
 static tt_object *section_object(const tt_named_sec &s, DWORD prot, char *name)
 {
     tt_object *o = tt_object_new(TT_OBJ_MAPPING);
+    if (!o) {   /* undo tt_named_section_open as the object's destroy would (file.cpp) */
+        extern void tt_named_section_release(int fd, const char *name);
+        if (s.hold >= 0) { tt_named_section_unhold(s.hold, s.slot, name); close(s.hold); }
+        else if (name) tt_named_section_release(s.fd, name);
+        close(s.fd); free(name);
+        return NULL;
+    }
     o->u.mapping.fd = s.fd; o->u.mapping.size = s.size; o->u.mapping.prot = prot;
     if (s.hold >= 0) { o->u.mapping.hold = s.hold; o->u.mapping.slot = s.slot; o->u.mapping.held = true; }
     o->name = name; tt_named_register(o);
@@ -289,6 +296,7 @@ static HANDLE named_section(const char *nm, char *pn, int file_fd, uint64_t size
     tt_named_sec s; DWORD err = 0;
     if (!tt_named_section_open(nm, file_fd, size, prot, true, &s, &err)) { free(pn); tt_set_last_error(err); return NULL; }
     tt_object *o = section_object(s, s.existed ? s.prot : prot, pn ? pn : strdup(nm));
+    if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     if (file_fd >= 0) file_map_track(o, s.fd, o->u.mapping.prot);
     if (!s.existed) tt_object_created(o, sa);
     DWORD eff = (from_cfm && s.existed) ? prot_to_section_access(o->u.mapping.prot) : access;
@@ -328,6 +336,7 @@ static HANDLE create_file_mapping_u8(HANDLE file, void *sa, DWORD prot, DWORD hi
         int ifd = fcntl(f->u.file.fd, F_DUPFD_CLOEXEC, 0);
         if (ifd < 0) { tt_set_last_error(tt_errno_to_win(errno)); return NULL; }
         tt_object *o = tt_object_new(TT_OBJ_MAPPING);
+        if (!o) { close(ifd); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
         o->u.mapping.fd = ifd; o->u.mapping.size = l.image_size; o->u.mapping.prot = prot;
         file_map_track(o, ifd, prot);
         tt_object_created(o, sa);
@@ -411,6 +420,7 @@ static HANDLE create_file_mapping_u8(HANDLE file, void *sa, DWORD prot, DWORD hi
         return h;
     }
     tt_object *o = tt_object_new(TT_OBJ_MAPPING);
+    if (!o) { close(fd); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     o->u.mapping.fd = fd; o->u.mapping.size = size; o->u.mapping.prot = prot;
     if (file != INVALID_HANDLE_VALUE) file_map_track(o, fd, prot);
     /* a SEC_RESERVE section's commit state lives as long as the object (kernel32_vm.cpp; no memory for it: views
@@ -443,8 +453,8 @@ static HANDLE open_section_u8(DWORD tracked_access, bool inherit, LPCSTR name)
         tt_named_sec s;
         if (!tt_named_section_open(nm, -1, 0, 0, false, &s, &err)) { free(pn); tt_set_last_error(err); return NULL; }
         tt_object *o = section_object(s, s.prot, pn ? pn : strdup(name));
-        h = tt_handle_alloc_access(o, tracked_access);
-        if (!h) tt_object_release(o);
+        h = o ? tt_handle_alloc_access(o, tracked_access) : NULL;
+        if (!h && o) tt_object_release(o);
     }
     if (!h) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     if (inherit) tt_handle_set_flags(h, 1, 1);
