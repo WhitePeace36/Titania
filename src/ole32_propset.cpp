@@ -946,7 +946,7 @@ public:
     {
         if (f & ~0xFu) return cfb::STG_E_INVALIDFLAG;
         tt::ScopedLock l(lock);
-        if (!writable()) return S_OK;
+        if (!writable()) return cfb::STG_E_ACCESSDENIED;   /* opened for reading (Win11 26100) */
         HRESULT hr = dirty ? save() : S_OK;
         if (hr >= 0 && holder) hr = holder->Commit(f);
         return hr;
@@ -1060,13 +1060,17 @@ public:
         *out = nullptr;
         if (!pfmtid) return E_INVALIDARG;   /* Windows; bug: a fault */
         const GUID &fmtid = *pfmtid;
-        if (flags & ~(PROPSETFLAG_NONSIMPLE | PROPSETFLAG_ANSI | PROPSETFLAG_UNBUFFERED | PROPSETFLAG_CASE_SENSITIVE)) return cfb::STG_E_INVALIDFLAG;
+        /* PROPSETFLAG_UNBUFFERED is StgCreatePropStg's only (Win11 26100) */
+        if (flags & ~(PROPSETFLAG_NONSIMPLE | PROPSETFLAG_ANSI | PROPSETFLAG_CASE_SENSITIVE)) return cfb::STG_E_INVALIDFLAG;
         if ((mode & 0x70) != STGM_SHARE_EXCLUSIVE || (mode & 3) != STGM_READWRITE || (mode & ~(0x73u | STGM_CREATE | STGM_TRANSACTED | STGM_DIRECT)))
             return cfb::STG_E_INVALIDFLAG;
         if (fmtid == FMTID_UserDefinedProperties_ && (flags & PROPSETFLAG_NONSIMPLE)) return cfb::STG_E_INVALIDPARAMETER;
         ustr name = fmtid_name(fmtid);
         DWORD sm = STGM_READWRITE | STGM_SHARE_EXCLUSIVE;
         HRESULT hr;
+        bool shared = fmtid == FMTID_UserDefinedProperties_ || fmtid == FMTID_DocSummaryInformation_;
+        /* STGM_CREATE replaces the set even while it is open: that instance is reverted (Win11 26100) */
+        if ((mode & STGM_CREATE) && !shared) stg->DestroyElement((const WCHAR *)name.c_str());
         if (flags & PROPSETFLAG_NONSIMPLE) {
             IStorage *sub = nullptr;
             if ((hr = stg->CreateStorage((const WCHAR *)name.c_str(), sm | (mode & STGM_CREATE), 0, 0, &sub)) < 0) return hr;
@@ -1079,7 +1083,7 @@ public:
         }
         IStream *s = nullptr;
         bool keep = false;
-        if (fmtid == FMTID_UserDefinedProperties_ || fmtid == FMTID_DocSummaryInformation_) {
+        if (shared) {
             /* the two share a stream: creating one keeps the other */
             if (stg->OpenStream((const WCHAR *)name.c_str(), nullptr, sm, 0, &s) >= 0) {
                 PropStg probe(s, nullptr, fmtid, 0, STGM_READ);

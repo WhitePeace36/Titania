@@ -115,6 +115,14 @@ LONG copy_out(const std::vector<BYTE> &d, void *data, DWORD *len)
     *len = need;
     return ERROR_SUCCESS;
 }
+/* the default data for a value that is not there: only whole (Win11 26100), else the lookup's error */
+LONG use_default(LONG r, const void *def, DWORD deflen, void *data, DWORD *len)
+{
+    if (!def || !deflen || !len || deflen > *len) return r;
+    if (data) memmove(data, def, deflen);
+    *len = deflen;
+    return ERROR_SUCCESS;
+}
 }
 
 /* ------------------------------------------------------------------ open, create, close */
@@ -163,13 +171,9 @@ static WINAPI LONG tt_SHRegQueryUSValueW(void *h, const WCHAR *value, DWORD *typ
     HANDLE k;
     if (!ignore_hkcu && (k = side(h, true))) r = reg_query()(k, value, nullptr, type, (BYTE *)data, len);
     if (r && r != ERROR_MORE_DATA && (k = side(h, false))) r = reg_query()(k, value, nullptr, type, (BYTE *)data, len);
-    if (r && r != ERROR_MORE_DATA && def && deflen && len) {
-        DWORD n = deflen < *len ? deflen : *len;
-        if (data) memmove(data, def, n);
-        *len = n;
-        r = ERROR_SUCCESS;
-    }
-    return r == ~0 ? 2 /* ERROR_FILE_NOT_FOUND */ : r;
+    if (r == ~0) r = 2;   /* ERROR_FILE_NOT_FOUND */
+    if (r && r != ERROR_MORE_DATA) r = use_default(r, def, deflen, data, len);
+    return r;
 }
 static WINAPI LONG tt_SHRegQueryUSValueA(void *h, const char *value, DWORD *type, void *data, DWORD *len, BOOL ignore_hkcu, void *def, DWORD deflen)
 {
@@ -179,8 +183,7 @@ static WINAPI LONG tt_SHRegQueryUSValueA(void *h, const char *value, DWORD *type
     std::vector<BYTE> d(n);
     if (!r) r = tt_SHRegQueryUSValueW(h, wp(value, v), &t, d.data(), &n, ignore_hkcu, nullptr, 0);
     if (r) {
-        if (def && deflen && len) { DWORD m = deflen < *len ? deflen : *len; if (data) memmove(data, def, m); *len = m; return ERROR_SUCCESS; }
-        return r;
+        return use_default(r, def, deflen, data, len);
     }
     d.resize(n);
     narrow_strings(t, d);
@@ -193,8 +196,7 @@ static WINAPI LONG tt_SHRegGetUSValueW(const WCHAR *sub, const WCHAR *value, DWO
     void *h = nullptr;
     LONG r = tt_SHRegOpenUSKeyW(sub, 0x1 /* KEY_QUERY_VALUE */, nullptr, &h, ignore_hkcu);
     if (r) {
-        if (def && deflen && len) { DWORD m = deflen < *len ? deflen : *len; if (data) memmove(data, def, m); *len = m; return ERROR_SUCCESS; }
-        return r;
+        return use_default(r, def, deflen, data, len);
     }
     r = tt_SHRegQueryUSValueW(h, value, type, data, len, ignore_hkcu, def, deflen);
     tt_SHRegCloseUSKey(h);
@@ -207,8 +209,7 @@ static WINAPI LONG tt_SHRegGetUSValueA(const char *sub, const char *value, DWORD
     void *h = nullptr;
     LONG r = tt_SHRegOpenUSKeyW(wp(sub, s), 0x1, nullptr, &h, ignore_hkcu);
     if (r) {
-        if (def && deflen && len) { DWORD m = deflen < *len ? deflen : *len; if (data) memmove(data, def, m); *len = m; return ERROR_SUCCESS; }
-        return r;
+        return use_default(r, def, deflen, data, len);
     }
     r = tt_SHRegQueryUSValueA(h, value, type, data, len, ignore_hkcu, def, deflen);
     tt_SHRegCloseUSKey(h);
@@ -316,6 +317,7 @@ static WINAPI LONG tt_SHRegDeleteUSValueW(void *h, const WCHAR *value, int flags
     LONG r = 2, r2;
     if (cu && hcu) r = del(hcu, value);
     if (lm && hlm && (r2 = del(hlm, value)) != 2) r = r == 0 ? r : r2;
+    if (lm && !hlm) r = 2;   /* no machine key: ERROR_FILE_NOT_FOUND, also for BOTH after the user's value went (Win11 26100) */
     invalidate_both(k);
     return r;
 }
@@ -434,7 +436,7 @@ static LONG enum_us_key_w(void *h, DWORD i, WCHAR *name, DWORD *len, int flags, 
     }
     if (flags != ENUM_DEFAULT && flags != ENUM_HKCU && flags != ENUM_HKLM && flags != ENUM_BOTH) return ERROR_INVALID_FUNCTION_;
     HANDLE k = enum_side(h, flags);
-    return k ? ek(k, i, name, len, nullptr, nullptr, nullptr, nullptr) : ERROR_INVALID_FUNCTION_;
+    return k ? ek(k, i, name, len, nullptr, nullptr, nullptr, nullptr) : 2;   /* that side's key is missing: ERROR_FILE_NOT_FOUND (Win11 26100) */
 }
 static WINAPI LONG tt_SHRegEnumUSKeyW(void *h, DWORD i, WCHAR *name, DWORD *len, int flags)
 { return enum_us_key_w(h, i, name, len, flags, true); }
@@ -475,7 +477,7 @@ static LONG enum_us_value_w(void *h, DWORD i, WCHAR *name, DWORD *nlen, DWORD *t
     }
     if (flags != ENUM_DEFAULT && flags != ENUM_HKCU && flags != ENUM_HKLM) return ERROR_INVALID_FUNCTION_;
     HANDLE k = enum_side(h, flags);
-    return k ? ev(k, i, name, nlen, nullptr, type, (BYTE *)data, dlen) : ERROR_INVALID_FUNCTION_;
+    return k ? ev(k, i, name, nlen, nullptr, type, (BYTE *)data, dlen) : 2;   /* that side's key is missing: ERROR_FILE_NOT_FOUND (Win11 26100) */
 }
 static WINAPI LONG tt_SHRegEnumUSValueW(void *h, DWORD i, WCHAR *name, DWORD *nlen, DWORD *type, void *data, DWORD *dlen, int flags)
 { return enum_us_value_w(h, i, name, nlen, type, data, dlen, flags, true); }

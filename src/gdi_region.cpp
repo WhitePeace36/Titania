@@ -220,7 +220,18 @@ static WINAPI BOOL tt_SetRectRgn(HGDIOBJ h, int l, int t, int r, int b)
     if (r > l && b > t) pixman_region32_init_rect(&rg->r, l, t, (unsigned)(r - l), (unsigned)(b - t)); else pixman_region32_init(&rg->r);
     return TRUE;
 }
-static WINAPI int tt_OffsetRgn(HGDIOBJ h, int x, int y) { gdi_guard g; gdi_region *r = get_region(h); if (!r) return 0; pixman_region32_translate(&r->r, x, y); return region_type(&r->r); }
+static WINAPI int tt_OffsetRgn(HGDIOBJ h, int x, int y)
+{
+    gdi_guard g; gdi_region *r = get_region(h);
+    if (!r) return 0;
+    /* Win11: a move that would wrap a coordinate fails (ERROR) and leaves the region as it was */
+    const pixman_box32_t *e = pixman_region32_extents(&r->r);
+    auto fits = [](int64_t v) { return v >= INT32_MIN && v <= INT32_MAX; };
+    if (pixman_region32_not_empty(&r->r) && !(fits((int64_t)e->x1 + x) && fits((int64_t)e->x2 + x) && fits((int64_t)e->y1 + y) && fits((int64_t)e->y2 + y)))
+        return 0;
+    pixman_region32_translate(&r->r, x, y);
+    return region_type(&r->r);
+}
 static WINAPI int tt_GetRgnBox(HGDIOBJ h, RECT *out)
 {
     gdi_guard g; gdi_region *r = get_region(h);
@@ -454,15 +465,20 @@ static WINAPI int tt_GetClipBox(HDC h, RECT *out)
     int t = region_type(&c);
     pixman_box32_t *e = pixman_region32_extents(&c);
     if (t == 1) *out = { 0, 0, 0, 0 };
-    else {   /* back to logical coordinates: the bounds of all four corners (a rotation turns the box) */
+    else if (gdi_axis_aligned(dc)) {   /* the two corners mapped back as they are: a mirroring scale leaves it inverted (Win11) */
         int rtl = (dc->s.layout & 1 /* LAYOUT_RTL */) ? 1 : 0;
-        double lo_x = 1e300, lo_y = 1e300, hi_x = -1e300, hi_y = -1e300;
+        POINT p0 = gdi_dp_to_lp_api(dc, e->x1 - dc->origin.x - rtl, e->y1 - dc->origin.y);
+        POINT p1 = gdi_dp_to_lp_api(dc, e->x2 - dc->origin.x - rtl, e->y2 - dc->origin.y);
+        *out = rtl ? RECT{ p1.x, p0.y, p0.x, p1.y } : RECT{ p0.x, p0.y, p1.x, p1.y };   /* the mirroring itself is undone */
+    } else {   /* back to logical coordinates: the bounds of all four corners (a rotation turns the box) */
+        int rtl = (dc->s.layout & 1 /* LAYOUT_RTL */) ? 1 : 0;
+        RECT b = {};
         for (int i = 0; i < 4; i++) {
-            double x, y;
-            gdi_dp_to_lp_api(dc, (i & 1 ? e->x2 : e->x1) - dc->origin.x - rtl, (i & 2 ? e->y2 : e->y1) - dc->origin.y, &x, &y);
-            lo_x = std::min(lo_x, x); lo_y = std::min(lo_y, y); hi_x = std::max(hi_x, x); hi_y = std::max(hi_y, y);
+            POINT p = gdi_dp_to_lp_api(dc, (i & 1 ? e->x2 : e->x1) - dc->origin.x - rtl, (i & 2 ? e->y2 : e->y1) - dc->origin.y);
+            if (!i) b = { p.x, p.y, p.x, p.y };
+            b = { std::min(b.left, p.x), std::min(b.top, p.y), std::max(b.right, p.x), std::max(b.bottom, p.y) };
         }
-        *out = { (LONG)rnd(lo_x), (LONG)rnd(lo_y), (LONG)rnd(hi_x), (LONG)rnd(hi_y) };
+        *out = b;
         if (t == 2 && !gdi_axis_aligned(dc)) t = 3;   /* Win11 reports a turned box as complex */
     }
     pixman_region32_fini(&c);

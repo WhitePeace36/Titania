@@ -436,19 +436,26 @@ void gdi_dp_to_lp(const gdi_dc *dc, double x, double y, double *ox, double *oy)
     *ox = x; *oy = y;
 }
 /* Observed Win11 DPtoLP/GetClipBox under a world transform: the device-to-world matrix keeps float
- * coefficients and a translation rounded to whole logical units; without one the inverse is exact. */
-void gdi_dp_to_lp_api(const gdi_dc *dc, double x, double y, double *ox, double *oy)
+ * coefficients and a translation rounded to whole logical units; without one the inverse is exact. A half
+ * rounds up on an axis whose device-to-logical scale is positive and down where it is negative (DPtoLP of
+ * 5.5 under a -0.5 scale gives 5); a turned matrix rounds half up. */
+POINT gdi_dp_to_lp_api(const gdi_dc *dc, double x, double y)
 {
     const gdi_xform &w = dc->s.world;
     double sx, sy, tx, ty; mapping(dc, &sx, &sy, &tx, &ty);
     double a = w.m11 * sx, b = w.m12 * sy, c = w.m21 * sx, d = w.m22 * sy, e = w.dx * sx + tx, f = w.dy * sy + ty;
     double det = a * d - b * c;
     bool identity = w.m11 == 1 && w.m12 == 0 && w.m21 == 0 && w.m22 == 1 && w.dx == 0 && w.dy == 0;
-    if (identity || det == 0) { gdi_dp_to_lp(dc, x, y, ox, oy); return; }
-    double ia = d / det, ib = -b / det, ic = -c / det, id = a / det;
-    double itx = floor(-(e * ia + f * ic) + 0.5), ity = floor(-(e * ib + f * id) + 0.5);
-    *ox = x * (float)ia + y * (float)ic + itx;
-    *oy = x * (float)ib + y * (float)id + ity;
+    double ox, oy;
+    if (identity || det == 0) gdi_dp_to_lp(dc, x, y, &ox, &oy);
+    else {
+        double ia = d / det, ib = -b / det, ic = -c / det, id = a / det;
+        double itx = floor(-(e * ia + f * ic) + 0.5), ity = floor(-(e * ib + f * id) + 0.5);
+        ox = x * (float)ia + y * (float)ic + itx;
+        oy = x * (float)ib + y * (float)id + ity;
+    }
+    bool axis = !b && !c;
+    return { (LONG)(long long)(axis && a < 0 ? ceil(ox - 0.5) : floor(ox + 0.5)), (LONG)(long long)(axis && d < 0 ? ceil(oy - 0.5) : floor(oy + 0.5)) };
 }
 bool gdi_axis_aligned(const gdi_dc *dc) { return dc->s.world.m12 == 0 && dc->s.world.m21 == 0; }
 double gdi_scale_x(const gdi_dc *dc) { double sx, sy, ox, oy; mapping(dc, &sx, &sy, &ox, &oy); return fabs(sx * hypot(dc->s.world.m11, dc->s.world.m12)); }
@@ -479,7 +486,7 @@ static WINAPI BOOL tt_DPtoLP(HDC h, POINT *pts, int n)
     if (n == 0) return TRUE;
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc || !pts) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    for (int i = 0; i < n; i++) { double x, y; gdi_dp_to_lp_api(dc, pts[i].x, pts[i].y, &x, &y); pts[i].x = (LONG)rnd(x); pts[i].y = (LONG)rnd(y); }
+    for (int i = 0; i < n; i++) pts[i] = gdi_dp_to_lp_api(dc, pts[i].x, pts[i].y);
     return TRUE;
 }
 static int caps(gdi_dc *dc, int idx);
@@ -624,6 +631,11 @@ static WINAPI BOOL tt_SetWorldTransform(HDC h, const XFORM_ *x)
 static gdi_xform mul(const gdi_xform &a, const gdi_xform &b)   /* a then b */
 {
     gdi_xform r;
+    if (!a.m12 && !a.m21 && !b.m12 && !b.m21) {   /* two scales: Windows' fast path, the off-diagonal stays +0 */
+        r.m11 = a.m11 * b.m11; r.m12 = 0; r.m21 = 0; r.m22 = a.m22 * b.m22;
+        r.dx = a.dx * b.m11 + b.dx; r.dy = a.dy * b.m22 + b.dy;
+        return r;
+    }
     r.m11 = a.m11 * b.m11 + a.m12 * b.m21; r.m12 = a.m11 * b.m12 + a.m12 * b.m22;
     r.m21 = a.m21 * b.m11 + a.m22 * b.m21; r.m22 = a.m21 * b.m12 + a.m22 * b.m22;
     r.dx = a.dx * b.m11 + a.dy * b.m21 + b.dx; r.dy = a.dx * b.m12 + a.dy * b.m22 + b.dy;

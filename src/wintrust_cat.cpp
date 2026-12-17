@@ -715,7 +715,10 @@ BOOL calc_hash(const EVP_MD *md, HANDLE file, DWORD *len, BYTE *out, DWORD flags
     if (!tt_mem_writable(out, need)) return fail(ERROR_INVALID_PARAMETER);
     FileView f;
     if (!map_handle(file, f)) return fail(ERROR_INVALID_HANDLE);
-    std::vector<unsigned char> h = file_hash_auth(f, md);
+    std::vector<unsigned char> h;
+    /* a cabinet without the signature reserve has no Authenticode digest: ERROR_BAD_FORMAT (Win11 26100) */
+    if (is_cab_file(f) && !cab_image_hash(f, md, h)) return fail(11 /* ERROR_BAD_FORMAT */);
+    if (h.empty()) h = file_hash_auth(f, md);
     memcpy(out, h.data(), need);
     *len = need;
     tt_set_last_error(0);
@@ -2343,10 +2346,8 @@ static WINAPI BOOL tt_CryptCATAdminAcquireContext2(void **out, const GUID_ *subs
     const EVP_MD *md = EVP_sha1();
     if (alg) {
         std::string a = w2u(alg);
+        /* catalogs hash with SHA1 or SHA256 only: MD5, SHA384, SHA512 are NTE_BAD_ALGID (Win11 26100) */
         if (!strcasecmp(a.c_str(), "SHA256")) md = EVP_sha256();
-        else if (!strcasecmp(a.c_str(), "SHA384")) md = EVP_sha384();
-        else if (!strcasecmp(a.c_str(), "SHA512")) md = EVP_sha512();
-        else if (!strcasecmp(a.c_str(), "MD5")) md = EVP_md5();
         else if (strcasecmp(a.c_str(), "SHA1") != 0) return fail(NTE_BAD_ALGID_);
     }
     cat_admin *c = new (std::nothrow) cat_admin();
@@ -2367,7 +2368,7 @@ static WINAPI BOOL tt_CryptCATAdminAcquireContext2(void **out, const GUID_ *subs
 
 static WINAPI BOOL tt_CryptCATAdminReleaseContext(void *h, DWORD flags)
 {
-    if (flags) return fail(ERROR_INVALID_PARAMETER);
+    (void)flags;   /* reserved, not checked (Win11 26100) */
     cat_admin *c = nullptr;
     std::vector<cat_info *> orphans;
     {

@@ -577,8 +577,13 @@ static WINAPI NTST tt_RtlQueryAtomInAtomTable(local_table *t, ATOM_ a, ULONG *re
 static WINAPI NTST tt_RtlPinAtomInAtomTable(local_table *t, ATOM_ a)
 {
     if (!valid_table(t)) return ST_INVALID_PARAMETER;
+    /* like delete (Win11 26100): atom 0 and unknown string atoms are invalid handles, integer atoms succeed */
+    if (!a) return ST_INVALID_HANDLE;
+    if (a < MAXINTATOM_) return ST_SUCCESS;
     tt::ScopedLock l(t->lock);
-    if (local_entry *e = local_slot(t, a)) e->pinned = true;
+    local_entry *e = local_slot(t, a);
+    if (!e) return ST_INVALID_HANDLE;
+    e->pinned = true;
     return ST_SUCCESS;
 }
 

@@ -536,7 +536,7 @@ LRESULT combo_msg(Combo *c, UINT m, WPARAM wp, LPARAM lp, bool *handled)
     }
     case 0x014E: {                                                                                      /* CB_SETCURSEL */
         LRESULT r = send(c->list, LB_SETCURSEL, wp, 0);
-        sync_text(c);
+        if (r >= 0 || (int)wp == -1) sync_text(c);   /* out of range changes nothing (Win11 26100) */
         if (c->dropped && r >= 0) send(c->list, LB_SETTOPINDEX, wp, 0);
         return r;
     }

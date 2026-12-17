@@ -899,7 +899,7 @@ static void test_bindings(const char *name)
     CHECK_EQ(RpcStringBindingParseA((RPC_CSTR)"no colon", &obj, &ps, NULL, NULL, NULL), RPC_S_INVALID_STRING_BINDING);
 
     RPC_BINDING_HANDLE h = NULL;
-    CHECK_EQ(RpcBindingFromStringBindingA((RPC_CSTR)"ncadg_ip_udp:host[80]", &h), RPC_S_PROTSEQ_NOT_SUPPORTED);
+    CHECK_EQ(RpcBindingFromStringBindingA((RPC_CSTR)"ncadg_ip_udp:host[80]", &h), RPC_S_INVALID_RPC_PROTSEQ);   /* Win11 26100 */
     CHECK_EQ(RpcBindingFromStringBindingA((RPC_CSTR)"bogus:[x]", &h), RPC_S_INVALID_RPC_PROTSEQ);
     CHECK_EQ(RpcBindingFromStringBindingA((RPC_CSTR)"ncalrpc:[x", &h), RPC_S_INVALID_ENDPOINT_FORMAT);
     CHECK_EQ(RpcBindingFree(&h), RPC_S_INVALID_BINDING);

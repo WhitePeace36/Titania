@@ -371,8 +371,9 @@ LRESULT WINAPI button_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x00F0: return is_check(t) || is_radio(t) ? (b->state & 3) : 0;                       /* BM_GETCHECK */
     case 0x00F1: {                                                                             /* BM_SETCHECK */
         if (!is_check(t) && !is_radio(t)) return 0;
-        UINT v = (UINT)wp & 3;
-        if (v > ((t == BS_3STATE || t == BS_AUTO3STATE) ? 2u : 1u)) v = BST_CHECKED;
+        /* any other value is the highest state: BST_INDETERMINATE for 3-state buttons, else BST_CHECKED (Win11 26100) */
+        UINT v = (UINT)wp, top = (t == BS_3STATE || t == BS_AUTO3STATE) ? 2u : 1u;
+        if (v > top) v = top;
         if (is_radio(t)) { DWORD s = style_of(h); set_style(h, v ? s | WS_TABSTOP_ : s & ~WS_TABSTOP_); }   /* the checked radio is the tab stop */
         if ((b->state & 3) != v) { b->state = (b->state & ~3u) | v; button_redraw(h, b); if (!b->dead) state_event(h); }
         return 0;
@@ -969,22 +970,17 @@ void sync_title(HWND h, edit *e)
     FN("user32", LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM), DefWindowProcW);
     DefWindowProcW_(h, WM_SETTEXT_, 0, (LPARAM)e->text.c_str());
 }
-/* line starts of a multi-line text ("\r\n" separates lines) */
+/* line starts of a multi-line text: only "\r\n" separates lines, a lone '\n' or '\r' is text (Win11 26100) */
 std::vector<int> line_starts(const std::u16string &t)
 {
     std::vector<int> v{ 0 };
-    for (size_t i = 0; i + 1 < t.size() + 1; i++)
-        if (t[i] == u'\r' && i + 1 < t.size() && t[i + 1] == u'\n') { v.push_back((int)i + 2); i++; }
-        else if (t[i] == u'\n') v.push_back((int)i + 1);
+    for (size_t i = 0; i + 1 < t.size(); i++)
+        if (t[i] == u'\r' && t[i + 1] == u'\n') { v.push_back((int)i + 2); i++; }
     return v;
 }
 int line_of(const std::vector<int> &ls, int pos) { int l = 0; while (l + 1 < (int)ls.size() && ls[l + 1] <= pos) l++; return l; }
-int line_end(const std::u16string &t, const std::vector<int> &ls, int l)
-{
-    int e = l + 1 < (int)ls.size() ? ls[l + 1] : (int)t.size();
-    while (e > ls[l] && (t[e - 1] == u'\n' || t[e - 1] == u'\r')) e--;
-    return e;
-}
+/* where line l's text ends: before its "\r\n" */
+int line_end(const std::u16string &t, const std::vector<int> &ls, int l) { return l + 1 < (int)ls.size() ? ls[l + 1] - 2 : (int)t.size(); }
 std::u16string shown(const edit *e, HWND h, int from, int to)
 {
     std::u16string s = e->text.substr(from, to - from);
@@ -1390,7 +1386,7 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case WM_PASTE_: if (!(style_of(h) & ES_READONLY)) { std::u16string s = clipboard_get(h); if (e->dead) return 0; if (!s.empty()) replace_sel(h, e, s, true, true); } return 0;
     case WM_CLEAR_: if (sel_lo(e) != sel_hi(e) && !(style_of(h) & ES_READONLY)) replace_sel(h, e, u"", true, true); return 0;
     case WM_UNDO_: case 0x00C7:                                                              /* EM_UNDO */
-        if (!e->can_undo) return FALSE;
+        if (!e->can_undo) return !multiline(h);   /* a single-line edit answers TRUE all the same (Win11 26100) */
         std::swap(e->text, e->undo_text); std::swap(e->anchor, e->undo_anchor); std::swap(e->caret, e->undo_caret);
         changed(h, e, true);
         return TRUE;
@@ -1444,7 +1440,7 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x00B9: e->modified = wp != 0; return 0;                                            /* EM_SETMODIFY */
     case 0x00BA: return multiline(h) ? (LRESULT)line_starts(e->text).size() : 1;             /* EM_GETLINECOUNT */
     case 0x00BB: {                                                                           /* EM_LINEINDEX */
-        if (!multiline(h)) return (int)wp <= 0 ? 0 : -1;
+        if (!multiline(h)) return 0;   /* any line of a single-line edit starts at 0 (Win11 26100) */
         auto ls = line_starts(e->text);
         int l = (int)wp == -1 ? line_of(ls, e->caret) : (int)wp;
         return l >= 0 && l < (int)ls.size() ? ls[l] : -1;
@@ -1646,7 +1642,9 @@ static WINAPI BOOL tt_CreateCaret(HWND h, HANDLE bmp, int w, int hgt)
 static WINAPI BOOL tt_DestroyCaret(void)
 {
     if (!caret.hwnd) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    int x = caret.x, y = caret.y;
     caret = caret_();
+    caret.x = x; caret.y = y;   /* GetCaretPos still reads the last position (Win11 26100) */
     return TRUE;
 }
 static WINAPI BOOL tt_SetCaretPos(int x, int y)
@@ -1659,7 +1657,7 @@ static WINAPI BOOL tt_GetCaretPos(POINT *pt)
 {
     NTSTATUS pst = 0;
     if (!pt || !tt_probe_write_range(pt, sizeof *pt, &pst)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    pt->x = caret.x; pt->y = caret.y;                         /* (0, 0) without a caret */
+    pt->x = caret.x; pt->y = caret.y;                         /* without a caret: the last one's position, at first (0, 0) */
     return TRUE;
 }
 static WINAPI BOOL tt_HideCaret(HWND h)

@@ -299,10 +299,12 @@ static void test_api(void)
     CHECK(SetScrollInfo(w, SB_VERT, &set, FALSE) == 90);
     CHECK(SetScrollPos(w, SB_VERT, 5, FALSE) == 90 && GetScrollPos(w, SB_VERT) == 5);
     CHECK(SetScrollPos(w, SB_VERT, -7, FALSE) == 5 && GetScrollPos(w, SB_VERT) == 0);
-    /* an inverted range becomes 0..0 */
+    /* an inverted range is empty at its minimum (Win11 26100); SetScrollRange refuses it */
     set.fMask = SIF_RANGE; set.nMin = 10; set.nMax = 5;
     SetScrollInfo(w, SB_HORZ, &set, FALSE);
-    CHECK(GetScrollRange(w, SB_HORZ, &lo, &hi) && lo == 0 && hi == 0);
+    CHECK(GetScrollRange(w, SB_HORZ, &lo, &hi) && lo == 10 && hi == 10);
+    SetLastError(0xdeadbeef);
+    CHECK(!SetScrollRange(w, SB_HORZ, 10, 5, FALSE) && GetLastError() == ERROR_INVALID_SCROLLBAR_RANGE);
     CHECK(!(GetWindowLongW(w, GWL_STYLE) & WS_HSCROLL));
     /* bad structures and handles */
     SCROLLINFO bad = { 12, SIF_POS, 0, 0, 0, 3 };

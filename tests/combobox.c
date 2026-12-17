@@ -82,7 +82,10 @@ static void test_dropdownlist(void)
     reset_notes();
     CHECK(SendMessageW(c, CB_SETCURSEL, 1, 0) == 1 && SendMessageW(c, CB_GETCURSEL, 0, 0) == 1 && nnotes == 0);
     CHECK(GetWindowTextLengthW(c) == 6 && GetWindowTextW(c, buf, 64) == 6 && !lstrcmpW(buf, L"banana"));
-    CHECK(SendMessageW(c, CB_SETCURSEL, 9, 0) == CB_ERR && SendMessageW(c, CB_GETCURSEL, 0, 0) == CB_ERR);
+    /* out of range: CB_ERR, the selection and the field stay (Win11 26100); -1 clears both */
+    CHECK(SendMessageW(c, CB_SETCURSEL, 9, 0) == CB_ERR && SendMessageW(c, CB_GETCURSEL, 0, 0) == 1);
+    CHECK(GetWindowTextW(c, buf, 64) == 6 && !lstrcmpW(buf, L"banana"));
+    CHECK(SendMessageW(c, CB_SETCURSEL, (WPARAM)-1, 0) == CB_ERR && SendMessageW(c, CB_GETCURSEL, 0, 0) == CB_ERR);
     CHECK(GetWindowTextW(c, buf, 64) == 0 && !buf[0]);
     /* CB_FINDSTRING / CB_FINDSTRINGEXACT / CB_SELECTSTRING */
     CHECK(SendMessageW(c, CB_FINDSTRING, (WPARAM)-1, (LPARAM)L"BAN") == 1);

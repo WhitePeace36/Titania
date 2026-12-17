@@ -86,6 +86,7 @@ struct imc {
     uint32_t lock_count = 0;
     bool open = true, composing = false;
     bool has_status_pos = false;
+    bool used = false;   /* an Imm* call took it (Windows locked it): ImmDestroyContext then clears the last error */
     std::u16string comp, result;
     int cursor = 0, target_begin = -1, target_end = -1, delta = 0;
     DWORD conversion = 1 /* IME_CMODE_NATIVE */, sentence = 8 /* IME_SMODE_PHRASEPREDICT */;
@@ -176,6 +177,7 @@ imc_ref ctx_of(void *h)
     tt::ScopedLock l(imm_lock);
     if (!live_imcs.count(c)) { tt_set_last_error(6 /* ERROR_INVALID_HANDLE */); return {}; }
     c->refs++;
+    c->used = true;
     return imc_ref(c);
 }
 DWORD current_tid() { return api<DWORD (WINAPI *)(void)>("kernel32", "GetCurrentThreadId")(); }
@@ -382,10 +384,12 @@ static WINAPI BOOL tt_ImmDestroyContext(void *himc)
         if (c == &default_imc) return FALSE;   /* the thread's own: refused, the last error as it was */
         if (!c || !live_imcs.erase(c)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
         for (auto &a : assoc) if (a.second == c) { a.second = &default_imc; reassoc = true; }
+        if (c->used) reassoc = true;
         if (--c->refs == 0) del = c;
     }
     if (del) delete_imc(del);
-    if (reassoc) tt_set_last_error(0);   /* its windows went back to the default context: ERROR_SUCCESS (Windows) */
+    /* its windows went back to the default context, or it was ever used: ERROR_SUCCESS (Win11 26100) */
+    if (reassoc) tt_set_last_error(0);
     return TRUE;
 }
 static WINAPI void *tt_ImmAssociateContext(HWND h, void *himc)

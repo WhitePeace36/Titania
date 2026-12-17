@@ -337,11 +337,12 @@ tt_class *tt_user32::find_class(const class_key &k, bool any)
     }
     return global ? global : system ? system : any ? other : NULL;
 }
-/* a class this one could not be told from: another module's, or a system class, may have the name */
+/* a class this one could not be told from: another module's, or a system class, may have the name; the same
+ * module's class of either kind, and for a global one any global one (Win11 26100) */
 static bool class_taken(const class_key &k, bool global, bool system)   /* win_lock held */
 {
     for (tt_class *c = classes; c; c = c->next)
-        if (c->system == system && class_named(c, k) && (system || (c->global == global && (global || c->inst == k.inst)))) return true;
+        if (c->system == system && class_named(c, k) && (system || c->inst == k.inst || (global && c->global))) return true;
     return false;
 }
 
@@ -375,6 +376,23 @@ static const struct { ATOM atom; const char16_t *name; } pinned_sys_classes[] = 
     { 0xC018, u"Button" }, { 0xC019, u"Edit" }, { 0xC01A, u"Static" },
     { 0xC01B, u"ListBox" }, { 0xC01C, u"ScrollBar" }, { 0xC01D, u"ComboBox" },
 };
+/* system classes the process unregistered (UnregisterClass finds them as global classes: Win11 26100) are not
+ * registered again on first use; win_lock */
+static WCHAR sys_unregistered[8][32];
+static int n_sys_unregistered;
+static bool sys_class_unregistered(const WCHAR *name)
+{
+    for (int i = 0; i < n_sys_unregistered; i++) if (!wcscmp_ci(sys_unregistered[i], name)) return true;
+    return false;
+}
+/* the classes win32k implements itself (scroll bars, menus, the desktop, ...): no process can unregister them; user32's
+ * own (Button, Edit, #32770, ...) are global classes it may */
+static bool server_class(const WCHAR *name)
+{
+    for (const char16_t *s : { u"scrollbar", u"#32768", u"#32769", u"#32771", u"#32772", u"message" })
+        if (!wcscmp_ci(name, (const WCHAR *)s)) return true;
+    return false;
+}
 tt_class *tt_user32::find_or_system_class(const class_key &k, bool any, tt_class *copy)
 {
     auto find = [&](bool any_module) {
@@ -390,6 +408,10 @@ tt_class *tt_user32::find_or_system_class(const class_key &k, bool any, tt_class
     if (const WCHAR *base = unversion_class_name(k.name))
         return find_or_system_class(class_key(base, true, k.inst), any, copy);
     const WCHAR *n = k.name;
+    pthread_mutex_lock(&win_lock);
+    bool gone = sys_class_unregistered(n);
+    pthread_mutex_unlock(&win_lock);
+    if (gone) return nullptr;
     int extra = 0, kind = -1; UINT style = 0;
     WNDPROC proc = tt_system_class_proc(n, &extra, &style, &kind);
     /* system classes without a procedure of their own (MDICLIENT: yet) */
@@ -534,12 +556,20 @@ static BOOL unregister_class(const void *name, HINSTANCE inst, bool unicode)
     uint8_t *extra = nullptr;
     unsigned cls_serial = 0;
     bool orphan = false;   /* a window of a terminated thread is left (one that ended took its windows along): nothing may be freed or used again */
+    int ex, kind; UINT st;
+    tt_class tmp;   /* a system class not used yet exists all the same: registered first, so that it can go */
+    bool server = server_class(k.name);
+    if (!server && tt_system_class_proc(k.name, &ex, &st, &kind)) find_or_system_class(k, false, &tmp);
     pthread_mutex_lock(&win_lock);
     tt_class *c = find_class(k, false);
-    if (!c || c->system) err = ERROR_CLASS_DOES_NOT_EXIST;
+    if (!c || (c->system && server)) err = ERROR_CLASS_DOES_NOT_EXIST;
     else for (tt_window *w = win_first; w && !err; w = w->lnext) if (w->cls == c) {   /* (one being destroyed is linked until its end) */
         if (__atomic_load_n(&w->thread->finished, __ATOMIC_ACQUIRE)) orphan = true;
         else err = 1412 /* ERROR_CLASS_HAS_WINDOWS */;
+    }
+    if (!err && c->system && n_sys_unregistered < 8) {
+        memcpy(sys_unregistered[n_sys_unregistered], c->name, sizeof sys_unregistered[0] - sizeof(WCHAR));
+        sys_unregistered[n_sys_unregistered++][31] = 0;
     }
     if (!err) {
         cls_serial = c->serial;

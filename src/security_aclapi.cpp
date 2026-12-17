@@ -78,16 +78,25 @@ static BYTE *make_self_relative(const sd_view &v, DWORD *size)
     for (int i = 0; i < 4; i++) if (p[i]) { ((DWORD *)(b + 4))[i] = at; memcpy(b + at, p[i], len[i]); at += len[i]; }
     return b;
 }
+/* MakeSelfRelativeSD / MakeAbsoluteSD copy the owner and group unchecked, 8 + 4 * SubAuthorityCount bytes each (Win11
+ * 26100: a zeroed SID is 8 bytes); those bytes must be readable */
+static bool sids_readable(const SD_ *sd)
+{
+    void *p[2]; sd_parts(sd, &p[0], &p[1], NULL, NULL);
+    NTSTATUS pst = 0;
+    for (void *s : p) if (s && (!tt_probe_read_range(s, 8, &pst) || !tt_probe_read_range(s, sid_len(s), &pst))) return false;
+    return true;
+}
 static WINAPI BOOL tt_MakeSelfRelativeSD(SD_ *abs, void *rel, DWORD *len)
 {
     if (!abs || !len) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!tt_mem_writable(len, sizeof(*len)) || !tt_mem_readable(abs, 4)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (abs->Control & 0x8000 /* SE_SELF_RELATIVE */) { tt_set_last_error(1361 /* ERROR_BAD_DESCRIPTOR_FORMAT */); return FALSE; }
     NTSTATUS pst = 0;
-    if (!probe_sd_read(abs, &pst)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    if (!probe_sd_read(abs, &pst) || (abs->Revision == 1 && !sids_readable(abs))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     sd_view v;
     bool bad_acl = false;
-    if (!view_sd(abs, (size_t)-1, v, &bad_acl)) {
+    if (!view_sd(abs, (size_t)-1, v, &bad_acl, false)) {
         tt_set_last_error(abs->Revision != 1 ? 1305 /* ERROR_UNKNOWN_REVISION */ : bad_acl ? ERROR_INVALID_ACL : ERROR_INVALID_SECURITY_DESCR);
         return FALSE;
     }
@@ -115,10 +124,10 @@ static WINAPI BOOL tt_MakeAbsoluteSD(SD_ *rel, SD_ *abs, DWORD *abs_len, void *d
     if (!tt_mem_readable(rel, 20)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (rel->Revision != 1 || !(rel->Control & 0x8000)) { tt_set_last_error(1361 /* ERROR_BAD_DESCRIPTOR_FORMAT */); return FALSE; }
     NTSTATUS pst = 0;
-    if (!probe_sd_read(rel, &pst)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    if (!probe_sd_read(rel, &pst) || !sids_readable(rel)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     sd_view v;
     bool bad_acl = false;
-    if (!view_sd(rel, (size_t)-1, v, &bad_acl)) {
+    if (!view_sd(rel, (size_t)-1, v, &bad_acl, false)) {
         tt_set_last_error(bad_acl ? ERROR_INVALID_ACL : 1361 /* ERROR_BAD_DESCRIPTOR_FORMAT */);
         return FALSE;
     }
@@ -133,8 +142,7 @@ static WINAPI BOOL tt_MakeAbsoluteSD(SD_ *rel, SD_ *abs, DWORD *abs_len, void *d
     abs->Revision = 1; abs->Sbz1 = rel->Sbz1; abs->Control = (WORD)(v.ctrl & ~0x8000);
     abs->Owner = need[1] ? owner : NULL; abs->Group = need[2] ? group : NULL;
     abs->Sacl = need[3] ? sacl : NULL; abs->Dacl = need[4] ? dacl : NULL;
-    for (int i = 0; i < 5; i++) *have[i] = need[i];
-    return TRUE;
+    return TRUE;   /* the sizes stay as given: only a failure reports what is needed (Win11 26100) */
 }
 /* GetAclInformation: AclRevisionInformation (1) or AclSizeInformation (2) */
 static WINAPI BOOL tt_GetAclInformation(ACL_ *acl, void *info, DWORD len, int cls)

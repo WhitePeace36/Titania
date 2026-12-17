@@ -1042,10 +1042,12 @@ static WINAPI NTSTATUS tt_RtlSelfRelativeToAbsoluteSD(const SD_ *rel, SD_ *abs, 
     bool small = (al < need_a || !abs) || (need_d && (dl < need_d || !dacl)) ||
                  (need_s && (sl < need_s || !sacl)) || (need_o && (ol < need_o || !owner)) ||
                  (need_g && (gl < need_g || !group));
-    if (!tt_probe_write_val(abs_len, need_a, &st) || !tt_probe_write_val(dacl_len, need_d, &st) ||
-        !tt_probe_write_val(sacl_len, need_s, &st) || !tt_probe_write_val(owner_len, need_o, &st) ||
-        !tt_probe_write_val(group_len, need_g, &st)) return st;
-    if (small) return ST_BUFFER_TOO_SMALL;
+    if (small) {   /* only then are the sizes written: a success leaves them as given (Win11 26100) */
+        if (!tt_probe_write_val(abs_len, need_a, &st) || !tt_probe_write_val(dacl_len, need_d, &st) ||
+            !tt_probe_write_val(sacl_len, need_s, &st) || !tt_probe_write_val(owner_len, need_o, &st) ||
+            !tt_probe_write_val(group_len, need_g, &st)) return st;
+        return ST_BUFFER_TOO_SMALL;
+    }
     if (!tt_probe_write_range(abs, need_a, &st)) return st;
     if (need_d && !tt_probe_write_range(dacl, need_d, &st)) return st;
     if (need_s && !tt_probe_write_range(sacl, need_s, &st)) return st;

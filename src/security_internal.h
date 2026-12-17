@@ -295,7 +295,7 @@ void token_ref(token *t);
 bool token_type_imp(const token *t);
 void token_unref(token *t);
 sid_buf user_sid(void);
-bool view_sd(const SD_ *sd, size_t len, sd_view &v, bool *bad_acl = nullptr);
+bool view_sd(const SD_ *sd, size_t len, sd_view &v, bool *bad_acl = nullptr, bool check_sids = true);
 sid_buf wk_sid(const wk &w);
 DWORD write_sd(int fd, const char *upath, const sd_view &v, bool dyn);
 sid_buf none_group_sid(void);

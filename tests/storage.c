@@ -1212,7 +1212,9 @@ static void test_propsets(void)
         CHECK_HR(IPropertyStorage_WriteMultiple(ps, 3, spec, v, 2), S_OK);
         IPropertyStorage_Release(ps);
     }
-    CHECK_HR(IPropertySetStorage_Create(pss, &FMTID_UserDefinedProperties, NULL, PROPSETFLAG_UNBUFFERED, RW_EX, &ps), S_OK);
+    /* PROPSETFLAG_UNBUFFERED is StgCreatePropStg's only (Win11 26100) */
+    CHECK_HR(IPropertySetStorage_Create(pss, &FMTID_UserDefinedProperties, NULL, PROPSETFLAG_UNBUFFERED, RW_EX, &ps), STG_E_INVALIDFLAG);
+    CHECK_HR(IPropertySetStorage_Create(pss, &FMTID_UserDefinedProperties, NULL, 0, RW_EX, &ps), S_OK);
     if (ps) {
         static BYTE blob[] = { 1, 2, 3, 4, 5 };
         static BYTE bytes[] = { 9, 8, 7 };

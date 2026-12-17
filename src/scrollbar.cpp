@@ -241,7 +241,8 @@ int set_info(HWND h, int bar, const SCROLLINFO_ *arg, BOOL redraw_now)
         if ((si->fMask & SIF_PAGE) && s->page != (int)si->nPage) { s->page = (int)si->nPage; action |= 1; }
         if ((si->fMask & SIF_POS) && s->pos != si->nPos) { s->pos = si->nPos; action |= 1; }
         if (si->fMask & SIF_RANGE) {
-            if (si->nMin > si->nMax || (UINT)(si->nMax - si->nMin) >= 0x80000000u) { s->min = s->max = 0; action |= 1; }   /* an invalid range becomes 0..0 */
+            if (si->nMax < si->nMin) si->nMax = si->nMin;   /* an inverted range is empty at its minimum (Win11 26100) */
+            if ((UINT)(si->nMax - si->nMin) >= 0x80000000u) { s->min = s->max = 0; action |= 1; }   /* one too wide becomes 0..0 */
             else if (s->min != si->nMin || s->max != si->nMax) { s->min = si->nMin; s->max = si->nMax; action |= 1; }
         }
         if (s->page < 0) s->page = 0;
@@ -454,6 +455,7 @@ static WINAPI int tt_GetScrollPos(HWND h, int bar) { return bar == SB_CTL ? (int
 static WINAPI BOOL tt_SetScrollRange(HWND h, int bar, int lo, int hi, BOOL redraw_now)
 {
     if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if ((UINT)hi - (UINT)lo > 0x7FFFFFFFu) { tt_set_last_error(1448 /* ERROR_INVALID_SCROLLBAR_RANGE */); return FALSE; }   /* documented: at most MAXLONG */
     SCROLLINFO_ si = { sizeof si, SIF_RANGE, lo, hi, 0, 0, 0 };
     tt_SetScrollInfo(h, bar, &si, redraw_now);
     return TRUE;

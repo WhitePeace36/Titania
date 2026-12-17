@@ -107,7 +107,8 @@ template <class C> HRESULT get_part(const C *url, C *out, DWORD *len, DWORD part
             } else {
                 size_t at = auth.find('@');
                 S user = at == S::npos ? S() : auth.substr(0, at), host = at == S::npos ? auth : auth.substr(at + 1);
-                size_t uc = user.find(':'), hc = host.find(':');
+                /* an IPv6 literal's colons are not the port's: "[::1]:80" (Win11 26100) */
+                size_t uc = user.find(':'), hc = host.find(':', !host.empty() && host[0] == '[' ? host.find(']') : 0);
                 switch (part) {
                 case PART_USERNAME: if (at == S::npos) return E_INVALIDARG; r = user.substr(0, uc); break;
                 case PART_PASSWORD: if (at == S::npos || uc == S::npos) return E_INVALIDARG; r = user.substr(uc + 1); break;

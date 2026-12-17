@@ -267,7 +267,7 @@ std::string compose(const std::string &obj, const std::string &ps, const std::st
     std::string s;
     if (!obj.empty()) s += escape(obj) + "@";
     s += escape(ps) + ":" + escape(addr);
-    if (!ep.empty() || !opt.empty()) { s += "[" + escape(ep, true); if (!opt.empty()) s += "," + escape(opt); s += "]"; }
+    if (!ep.empty() || !opt.empty()) { s += "[" + escape(ep, true); if (!opt.empty()) s += "," + escape(opt, true); s += "]"; }
     return s;
 }
 
@@ -969,7 +969,8 @@ static DWORD compose_common(const std::string &obj, const std::string &ps, const
 {
     GUID g = nil_uuid;
     if (!obj.empty() && !parse_guid(obj, &g)) return 1705 /* RPC_S_INVALID_STRING_UUID */;
-    *out = compose(g == nil_uuid ? std::string() : obj, ps, addr, ep, opt);   /* the nil UUID is left out (Win11 26100) */
+    /* the nil UUID is left out, any other is written in lower case (Win11 26100) */
+    *out = compose(g == nil_uuid ? std::string() : guid_text(g), ps, addr, ep, opt);
     return 0;
 }
 static WINAPI LONG tt_RpcStringBindingComposeA(const char *obj, const char *ps, const char *addr, const char *ep, const char *opt, char **out)
@@ -1019,8 +1020,9 @@ static LONG from_string(const std::string &sb, void **out)
     std::string o, p, a, e, x;
     DWORD st = parse_string_binding(sb, &o, &p, &a, &e, &x);
     if (st) return (LONG)st;
+    /* a string binding's protseq is case-sensitive; only an unknown ncacn_ one is "not supported" (Win11 26100) */
     Protseq ps = protseq_of(p, &st);
-    if (ps == PS_NONE) return (LONG)st;
+    if (ps == PS_NONE || p != PROTSEQ_NAME[ps]) return p.compare(0, 6, "ncacn_") ? RPC_S_INVALID_RPC_PROTSEQ : RPC_S_PROTSEQ_NOT_SUPPORTED;
     /* Win11 26100 takes a pipe name without \pipe\ here (the connection fails later) */
     if (!e.empty() && ps != PS_NP && !endpoint_valid(ps, e)) return RPC_S_INVALID_ENDPOINT_FORMAT;
     Binding *b = new Binding;

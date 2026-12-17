@@ -239,6 +239,7 @@ bool format_insert(const char16_t *&p, unsigned n, args_t &a, unsigned *last, bo
 {
     std::string fl, len; int width = 0, prec = -1; bool have_w = false, have_p = false, star_w = false, star_p = false;
     char conv = 's';
+    char16_t raw_conv = u's';
     if (*p == u'!') {
         const char16_t *q = p + 1;
         unsigned nflags = 0;
@@ -266,7 +267,8 @@ bool format_insert(const char16_t *&p, unsigned n, args_t &a, unsigned *last, bo
         else if (q[0] == u'I') { len = sizeof(void *) == 8 ? "ll" : ""; q++; }
         else if (q[0] == u'l' && q[1] == u'l') { len = "ll"; q += 2; }
         else if (q[0] == u'h' || q[0] == u'l' || q[0] == u'w' || q[0] == u'L') len = (char)*q++;
-        conv = (char)*q;
+        raw_conv = *q;
+        conv = *q < 0x80 ? (char)*q : '\x7f';   /* no truncation into a known conversion */
         if (!*q) return false;
         q++;
         if (*q != u'!') return false;
@@ -352,7 +354,7 @@ bool format_insert(const char16_t *&p, unsigned n, args_t &a, unsigned *last, bo
         for (int i = 0; i < k && i < (int)sizeof buf - 1; i++) o->push_back((unsigned char)buf[i]);
         break;
     }
-    default: return false;
+    default: o->push_back(raw_conv); break;   /* Win11: an unknown conversion prints its letter ("%1!z!" -> "z") */
     }
     return true;
 }
@@ -374,7 +376,12 @@ struct emitter {
         out.append(line, 0, e); out += u"\r\n";
         line.erase(0, k + 1);
     }
-    void str(const std::u16string &s) { for (char16_t c : s) ch(c); }
+    /* Win11: an insert is never split or broken at its own spaces; a line it fills ends right after it */
+    void insert(const std::u16string &s)
+    {
+        line += s;
+        if (width && line.size() >= width) { out += line; out += u"\r\n"; line.clear(); }
+    }
     void hard(const char16_t *brk) { out += line; line.clear(); out += brk; }
     std::u16string done() { out += line; line.clear(); return out; }
 };
@@ -404,15 +411,29 @@ bool format(const std::u16string &msg, DWORD flags, args_t *a, bool narrow, std:
         if (d == u'n') { em.hard(u"\r\n"); p += 2; continue; }
         if (d == u'r') { em.hard(u"\r"); p += 2; continue; }
         if (d == u't') { em.ch(u'\t'); p += 2; continue; }
-        if (flags & F_IGNORE) { em.ch(u'%'); em.ch(d); p += 2; continue; }
+        if (flags & F_IGNORE) {
+            em.ch(u'%'); em.ch(d); p += 2;
+            /* Win11 still parses an insert's !format!: one left open fails ("%1!" -> ERROR_INVALID_PARAMETER) */
+            if (d >= u'1' && d <= u'9') {
+                while (*p >= u'0' && *p <= u'9') em.ch(*p++);
+                if (*p == u'!') {
+                    const char16_t *e = p + 1;
+                    while (*e && *e != u'!') e++;
+                    if (!*e) { *res = em.done(); *err = ERROR_INVALID_PARAMETER; return false; }
+                    while (p <= e) em.ch(*p++);
+                }
+            }
+            continue;
+        }
         if (d >= u'1' && d <= u'9') {
             unsigned n = d - u'0';
             p += 2;
             if (*p >= u'0' && *p <= u'9') n = n * 10 + (*p++ - u'0');
+            while (*p >= u'0' && *p <= u'9') p++;   /* Win11: "%100" is insert 10 with no trailing "0" printed */
             if (!a) { *res = em.done(); *err = ERROR_INVALID_PARAMETER; return false; }
             std::u16string ins;
             if (!format_insert(p, n, *a, &last, narrow, &ins)) { *res = em.done(); *err = ERROR_INVALID_PARAMETER; return false; }
-            em.str(ins);
+            em.insert(ins);
             continue;
         }
         em.ch(d);   /* %% %. %! %space and any other character */

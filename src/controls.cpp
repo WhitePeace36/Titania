@@ -445,7 +445,10 @@ static LRESULT listbox_msg(listbox *b, UINT m, WPARAM wp, LPARAM lp)
         else return LB_ERR;
         redraw(b);
         return 0;
-    case 0x0186: return multi(b) ? LB_ERR : set_cur(b, (int)wp, false);          /* LB_SETCURSEL */
+    case 0x0186:                                                                   /* LB_SETCURSEL */
+        if (multi(b)) return LB_ERR;
+        if ((int)wp < -1 || (int)wp >= n) return LB_ERR;   /* out of range: the selection stays (Win11 26100) */
+        return set_cur(b, (int)wp, false);
     case 0x0187:                                                                   /* LB_GETSEL */
         if (!valid) return LB_ERR;
         if (multi(b)) return (int)wp < (int)b->items.size() && b->items[(int)wp].sel;
@@ -463,6 +466,7 @@ static LRESULT listbox_msg(listbox *b, UINT m, WPARAM wp, LPARAM lp)
         if (!n) return LB_ERR;
         int start = (int)wp < -1 || (int)wp >= n ? -1 : (int)wp;
         std::u16string key = has_strings(b) ? from_param(b, lp) : u"";
+        if (has_strings(b) && key.empty()) return LB_ERR;   /* an empty string finds nothing (Win11 26100) */
         for (int k = 1; k <= n; k++) {
             int i = (start + k) % n;
             if (i >= (int)b->items.size()) continue;

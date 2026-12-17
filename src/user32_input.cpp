@@ -279,7 +279,7 @@ const key_name key_names[] = {
     { 0x53, "Num Del", "Komma (Zehnertastatur)" }, { 0x54, "Sys Req", "S-Abf" }, { 0x57, "F11", "F11" }, { 0x58, "F12", "F12" },
     { 0x64, "F13", "F13" }, { 0x65, "F14", "F14" }, { 0x66, "F15", "F15" }, { 0x67, "F16", "F16" }, { 0x68, "F17", "F17" },
     { 0x69, "F18", "F18" }, { 0x6A, "F19", "F19" }, { 0x6B, "F20", "F20" }, { 0x6C, "F21", "F21" }, { 0x6D, "F22", "F22" },
-    { 0x6E, "F23", "F23" }, { 0x76, "F24", "F24" },
+    { 0x6E, "F23", "F23" }, { 0x76, "F24", "F24" }, { 0x7F, "F16", "F16" },   /* 0x7F: Win11 26100 kbdus */
 };
 const key_name key_names_ext[] = {
     { 0x1C, "Num Enter", "Eingabe (Zehnertastatur)" }, { 0x1D, "Right Ctrl", "Strg-Rechts" }, { 0x35, "Num /", "/ (Zehnertastatur)" },

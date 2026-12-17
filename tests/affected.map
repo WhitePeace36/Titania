@@ -2542,3 +2542,26 @@ src/loader_builtin.cpp    ^(kernelbase_w1_542|wave_905|wave_1021_audit25_loader)
 src/d2d1_ink.cpp          ^(d2d1|d2d1_ink|d2d1_factory7)\b
 src/d2d1_list.cpp         ^(d2d1|d2d1_ink)\b
 src/d2d1_shaders.hlsl     ^(d2d1|d2d1_ink|d2d1_effect|d2d1_factory7)\b
+# Wave 1020: Win11 26100 Sweep 73/74 parity
+tests/wave_1020_sweep73_74.c ^wave_1020_sweep73_74\b
+src/rpc_rt.cpp            ^(rpcndr|rpcrt4|wave_1020_sweep73_74)\b
+src/shreg.cpp             ^(shlwapi|wave_1020_sweep73_74)\b
+src/shlwapi_url.cpp       ^(shlwapi|wave_1020_sweep73_74)\b
+src/atom.cpp              ^(atom|wave_858|wave_1020_sweep73_74)\b
+src/imm.cpp               ^(ime|wave_1020_sweep73_74)\b
+src/stdctrls.cpp          ^(dialog|combobox|wave_1020_sweep73_74)\b
+src/user32_input.cpp      ^(keyboard|wave_1020_sweep73_74)\b
+src/user32.cpp            ^(window|user32_585|dialog|wave_1020_sweep73_74)\b
+src/wintrust_cat.cpp      ^(wintrust_cryptnet|authenticode|apiset_parity_447|wave_1020_sweep73_74)\b
+src/scrollbar.cpp         ^(nonclient|wave_1020_sweep73_74)\b
+src/controls.cpp          ^(dialog|combobox|wave_1020_sweep73_74)\b
+src/combobox.cpp          ^(combobox|wave_1020_sweep73_74)\b
+src/security_sd.cpp       ^(security|wave_1020_sweep73_74)\b
+src/security_aclapi.cpp   ^(security|advapi32_sec_audit_544|wave_1020_sweep73_74)\b
+src/security_internal.h   ^(security|wave_1020_sweep73_74)\b
+src/ntdll_sec_ext.cpp     ^(ntdll_wave5_532|security|wave_1020_sweep73_74)\b
+src/ole32_propset.cpp     ^(storage|wave_1020_sweep73_74)\b
+src/gdi.h                 ^(gdi|wave_1002_sweep57_58|wave_1020_sweep73_74)\b
+src/gdi_dc.cpp            ^(gdi|wave_1002_sweep57_58|wave_1020_sweep73_74)\b
+src/gdi_region.cpp        ^(gdi|wave_1002_sweep57_58|wave_1020_sweep73_74)\b
+src/formatmsg.cpp         ^(formatmsg|wave_1020_sweep73_74)\b

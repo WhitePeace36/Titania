@@ -698,7 +698,7 @@ bool tt_sec::acl_ok(const ACL_ *acl)
     }
     return true;
 }
-bool tt_sec::view_sd(const SD_ *sd, size_t len, sd_view &v, bool *bad_acl)
+bool tt_sec::view_sd(const SD_ *sd, size_t len, sd_view &v, bool *bad_acl, bool check_sids)
 {
     if (bad_acl) *bad_acl = false;
     if (!sd) return false;
@@ -739,7 +739,7 @@ bool tt_sec::view_sd(const SD_ *sd, size_t len, sd_view &v, bool *bad_acl)
     v.ctrl = sd->Control;
     if (!(v.ctrl & 0x4)) v.part[3] = NULL;
     if (!(v.ctrl & 0x10)) v.part[2] = NULL;
-    for (int i = 0; i < 2; i++) if (v.part[i] && !sid_valid(v.part[i])) return false;
+    for (int i = 0; i < 2 && check_sids; i++) if (v.part[i] && !sid_valid(v.part[i])) return false;
     for (int i = 2; i < 4; i++) if (v.part[i] && !acl_ok((const ACL_ *)v.part[i])) { if (bad_acl) *bad_acl = true; return false; }
     return true;
 }
