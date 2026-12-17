@@ -495,7 +495,8 @@ static std::vector<jar_cookie> jar_list(tt_http_share *s)
     if (list) cu.slist_free_all(list);
     return r;
 }
-static bool is_public_suffix(const std::string &dom)
+/* dom: lower case, no leading dot; also used by wininet's IsDomainLegalCookieDomain */
+bool tt_http_public_suffix(const std::string &dom)
 {
     size_t dot = dom.find('.');
     if (dot == std::string::npos) return true;
@@ -544,7 +545,7 @@ DWORD tt_http_set_cookie(tt_http_share *s, const char *url, const char *cookie, 
         a = e + 1;
     }
     if (httponly && !httponly_ok) return 4317 /* ERROR_INVALID_OPERATION */;
-    if (!domain.empty() && (!domain_covers(domain, host) || is_public_suffix(domain))) return ERROR_INVALID_PARAMETER;
+    if (!domain.empty() && (!domain_covers(domain, host) || tt_http_public_suffix(domain))) return ERROR_INVALID_PARAMETER;
     std::string eff_dom = domain.empty() ? host : domain;
     std::string eff_path = has_path && !cpath.empty() ? cpath : path_dir(path);
     if (!httponly_ok) {
@@ -756,9 +757,13 @@ size_t on_header(char *p, size_t sz, size_t n, void *u)
             pthread_mutex_unlock(&r->mu);
             return 0;
         }
-        r->raw += line;
-        if (c != std::string::npos) r->resp.emplace_back(trim(line.substr(0, c)), trim(line.substr(c + 1)));
-        else if (!r->resp.empty() && (line[0] == ' ' || line[0] == '\t')) r->resp.back().second += " " + trim(line);   /* folded */
+        if (c != std::string::npos) {   /* raw lines are rebuilt as "Name: value" (Windows: "A  :   b" reads "A: b") */
+            r->resp.emplace_back(trim(line.substr(0, c)), trim(line.substr(c + 1)));
+            r->raw += r->resp.back().first + ": " + r->resp.back().second + "\r\n";
+        } else {
+            r->raw += line;
+            if (!r->resp.empty() && (line[0] == ' ' || line[0] == '\t')) r->resp.back().second += " " + trim(line);   /* folded */
+        }
     }
     pthread_mutex_unlock(&r->mu);
     return len;

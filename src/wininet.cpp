@@ -8595,13 +8595,18 @@ static WINAPI const char *tt__GetFileExtensionFromUrl(const char *url, DWORD url
     return ext;
 }
 
+bool tt_http_public_suffix(const std::string &dom);   /* src/http.cpp */
 /* IsDomainLegalCookieDomainW (-noname #117): may a page of host `full` set a cookie for `domain`? Both need a dot and
  * no leading dot (else ERROR_INVALID_NAME); domain must be full or a suffix of it at a label boundary, compared without
- * case (else ERROR_INVALID_PARAMETER); a too-long or dotless domain fails without an error code. */
+ * case (else ERROR_INVALID_PARAMETER); a too-long, dotless or public-suffix domain fails without an error code. */
 static BOOL cookie_domain_legal(const WCHAR *domain, size_t dl, const WCHAR *full, size_t fl)
 {
     if (!dl || domain[0] == u'.' || !fl || full[0] == u'.') { tt_set_last_error(ERROR_INVALID_NAME); return FALSE; }
     if (dl > fl || !std::count(domain, domain + dl, u'.') || !std::count(full, full + fl, u'.')) return FALSE;
+    /* a public suffix ("co.uk") is no cookie domain, like a dotless one (Win11 26100) */
+    std::string low(dl, '\0');
+    for (size_t i = 0; i < dl; i++) low[i] = domain[i] < 0x80 ? (char)tt_downcase16_hot(domain[i]) : '\x80';
+    if (tt_http_public_suffix(low)) return FALSE;
     const WCHAR *tail = full + fl - dl;
     for (size_t i = 0; i < dl; i++)
         if (tt_downcase16_hot(domain[i]) != tt_downcase16_hot(tail[i])) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }

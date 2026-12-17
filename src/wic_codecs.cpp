@@ -380,6 +380,8 @@ HRESULT WINAPI Frame::CopyPixels(const WICRect *rc, UINT stride, UINT size, BYTE
     const wic_frame_info &f = fi();
     const wic_pf *pf = wic_pf_find(*f.fmt);
     if (dec->be->is_dds() && rc && (rc->Width <= 0 || rc->Height <= 0)) return E_INVALIDARG;
+    /* decoder frames reject a negative rect as E_INVALIDARG; only IWICBitmap reports the intsafe overflow */
+    if (rc && (rc->X < 0 || rc->Y < 0 || rc->Width < 0 || rc->Height < 0)) return E_INVALIDARG;
     WICRect r;
     HRESULT hr = wic_check_rect(rc, f.w, f.h, pf->bpp, stride, size, buf, &r);
     if (hr != S_OK || !r.Width || !r.Height) return hr;
