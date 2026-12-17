@@ -1539,10 +1539,12 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         free(a);
         return an;
     }
-    case 0x00C5:                                                                             /* EM_(SET)LIMITTEXT */
-        if (multiline(h)) e->limit = wp ? (UINT)wp : 0xFFFFFFFFu;
-        else e->limit = wp && (UINT)wp < 0x7FFFFFFEu ? (UINT)wp : 0x7FFFFFFEu;   /* single-line: at most 0x7FFFFFFE (Win11 26100) */
+    case 0x00C5: {                                                                           /* EM_(SET)LIMITTEXT */
+        UINT lim = (UINT)wp;
+        if (multiline(h)) e->limit = lim ? lim : 0xFFFFFFFFu;
+        else e->limit = lim && lim < 0x7FFFFFFEu ? lim : 0x7FFFFFFEu;   /* single-line: at most 0x7FFFFFFE (Win11 26100) */
         return 0;
+    }
     case 0x00D5: return (LRESULT)e->limit;                                                    /* EM_GETLIMITTEXT */
     case 0x00C6: return e->can_undo;                                                         /* EM_CANUNDO */
     case 0x00CD: e->can_undo = false; e->undo_text.clear(); return 0;                         /* EM_EMPTYUNDOBUFFER */

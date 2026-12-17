@@ -1183,7 +1183,7 @@ static void test_mbcs(void)
     MBF(unsigned, _mbbtombc, (unsigned)); MBF(unsigned, _mbctombb, (unsigned));
     MBF(int, _ismbchira, (unsigned)); MBF(int, _ismbckata, (unsigned)); MBF(int, _ismbcalpha, (unsigned)); MBF(int, _ismbcdigit, (unsigned)); MBF(int, _ismbclegal, (unsigned));
     MBF(int, _ismbcl1, (unsigned)); MBF(int, isleadbyte, (int));
-    MBF(void *, _set_invalid_parameter_handler, (void *)); MBF(void, free, (void *));
+    void *(__cdecl *_set_invalid_parameter_handler)(void *) = ucrt("_set_invalid_parameter_handler"); MBF(void, free, (void *));
     uc *mbctype = (uc *)crt("_mbctype");
     if (!_setmbcp || !_getmbcp || !_ismbblead || !_ismbbtrail || !_ismbbkana || !_ismbslead || !_ismbstrail || !_mbbtype || !_mbsbtype ||
         !_mbsinc || !_mbsninc || !_mbsdec || !_mbsnextc || !_mbclen || !_mbccpy_s || !_mbslen || !_mbsnlen || !_mbsnbcnt || !_mbsnccnt || !_mbscmp ||
@@ -1321,7 +1321,7 @@ static void test_secure_copy(void)
     MBF(int, wcsncpy_s, (wchar_t *, size_t, const wchar_t *, size_t)); MBF(int, wcsncat_s, (wchar_t *, size_t, const wchar_t *, size_t));
     MBF(int, memcpy_s, (void *, size_t, const void *, size_t)); MBF(int, memmove_s, (void *, size_t, const void *, size_t));
     MBF(int, strcmp, (const char *, const char *)); MBF(int, strncmp, (const char *, const char *, size_t)); MBF(wchar_t *, _wcsdup, (const wchar_t *));
-    MBF(void *, _set_invalid_parameter_handler, (void *));
+    void *(__cdecl *_set_invalid_parameter_handler)(void *) = ucrt("_set_invalid_parameter_handler");
     if (!strcpy_s || !strcat_s || !strncpy_s || !strncat_s || !wcscpy_s || !wcscat_s || !wcsncpy_s || !wcsncat_s || !memcpy_s || !memmove_s ||
         !strcmp || !strncmp || !_wcsdup || !_set_invalid_parameter_handler) return;
     void *old_ip = _set_invalid_parameter_handler((void *)count_ip);
@@ -1385,7 +1385,7 @@ static void test_strtod_split(void)
     MBF(float, strtof, (const char *, char **)); MBF(double, wcstod, (const wchar_t *, wchar_t **)); MBF(double, _wtof, (const wchar_t *));
     MBF(double, _wtof_l, (const wchar_t *, _locale_t)); MBF(float, _wcstof_l, (const wchar_t *, wchar_t **, _locale_t)); MBF(double, _wcstold_l, (const wchar_t *, wchar_t **, _locale_t));
     MBF(int, _atodbl, (double *, char *)); MBF(int, _atoflt, (float *, char *)); MBF(int, _atoldbl, (void *, char *)); MBF(int, _atoflt_l, (float *, char *, _locale_t));
-    MBF(void *, _set_invalid_parameter_handler, (void *));
+    void *(__cdecl *_set_invalid_parameter_handler)(void *) = ucrt("_set_invalid_parameter_handler");
     double (__cdecl *u_strtod)(const char *, char **) = (double (__cdecl *)(const char *, char **))ucrt("strtod");
     double (__cdecl *u_wcstod)(const wchar_t *, wchar_t **) = (double (__cdecl *)(const wchar_t *, wchar_t **))ucrt("wcstod");
     double (__cdecl *u_strtold)(const char *, char **) = (double (__cdecl *)(const char *, char **))ucrt("strtold");   /* long double is double there */
@@ -1454,7 +1454,7 @@ static void test_itoa(void)
     MBF(char *, _ui64toa, (unsigned long long, char *, int)); MBF(int, _ltoa_s, (long, char *, size_t, int)); MBF(char *, _ltoa, (long, char *, int));
     MBF(wchar_t *, _ultow, (unsigned long, wchar_t *, int)); MBF(int, _i64tow_s, (long long, wchar_t *, size_t, int)); MBF(wchar_t *, _i64tow, (long long, wchar_t *, int));
     MBF(int, _ultow_s, (unsigned long, wchar_t *, size_t, int)); MBF(int, _itow_s, (int, wchar_t *, size_t, int));
-    MBF(void *, _set_invalid_parameter_handler, (void *));
+    void *(__cdecl *_set_invalid_parameter_handler)(void *) = ucrt("_set_invalid_parameter_handler");
     if (!_itoa || !_itoa_s || !_ultoa || !_ultoa_s || !_i64toa || !_i64toa_s || !_ui64toa || !_ltoa_s || !_ltoa || !_ultow || !_i64tow_s || !_i64tow ||
         !_ultow_s || !_itow_s || !_set_invalid_parameter_handler) return;
     void *old_ip = _set_invalid_parameter_handler((void *)count_ip);
@@ -1494,7 +1494,7 @@ static void test_conv_case(void)
     MBF(int, _mbstowcs_s_l, (size_t *, wchar_t *, size_t, const char *, size_t, _locale_t));
     MBF(char *, _strlwr, (char *)); MBF(char *, _strupr, (char *)); MBF(int, _strlwr_s, (char *, size_t)); MBF(int, _strupr_s, (char *, size_t));
     MBF(int, _strupr_s_l, (char *, size_t, _locale_t)); MBF(char *, _strlwr_l, (char *, _locale_t)); MBF(int, _mbbtype, (unsigned char, int));
-    MBF(void *, _set_invalid_parameter_handler, (void *));
+    void *(__cdecl *_set_invalid_parameter_handler)(void *) = ucrt("_set_invalid_parameter_handler");
     if (!mbstowcs || !wcstombs || !mbsrtowcs || !wcsrtombs || !wcstombs_s || !_wcstombs_s_l || !_mbstowcs_s_l || !_strlwr || !_strupr || !_strlwr_s ||
         !_strupr_s || !_strupr_s_l || !_strlwr_l || !_mbbtype || !_set_invalid_parameter_handler) return;
     void *old_ip = _set_invalid_parameter_handler((void *)count_ip);
@@ -2184,7 +2184,7 @@ static void test_narrow_ints(void)
     MBF(long long, _strtoi64, (const char *, char **, int)); MBF(unsigned long long, _strtoui64, (const char *, char **, int));
     MBF(long, _strtol_l, (const char *, char **, int, void *)); MBF(unsigned long, _strtoul_l, (const char *, char **, int, void *));
     MBF(long long, _strtoi64_l, (const char *, char **, int, void *)); MBF(long long, _atoi64, (const char *));
-    MBF(long long, _atoi64_l, (const char *, void *)); MBF(int *, _errno, (void)); MBF(void *, _set_invalid_parameter_handler, (void *));
+    MBF(long long, _atoi64_l, (const char *, void *)); MBF(int *, _errno, (void)); void *(__cdecl *_set_invalid_parameter_handler)(void *) = ucrt("_set_invalid_parameter_handler");
     HMODULE u = LoadLibraryA("ucrtbase.dll");
     long long (__cdecl *u_atoi64)(const char *) = (long long (__cdecl *)(const char *))GetProcAddress(u, "_atoi64");
     long long (__cdecl *u_atoll)(const char *) = (long long (__cdecl *)(const char *))GetProcAddress(u, "atoll");
@@ -2278,7 +2278,7 @@ static void test_mbr_stricmp(void)
     MBF(size_t, mbrlen, (const char *, size_t, int *)); MBF(size_t, mbrtowc, (wchar_t *, const char *, size_t, int *));
     MBF(int, _stricmp, (const char *, const char *)); MBF(int, _strnicmp, (const char *, const char *, size_t));
     MBF(int, _stricmp_l, (const char *, const char *, void *)); MBF(int, _strnicmp_l, (const char *, const char *, size_t, void *));
-    MBF(int, tolower, (int)); MBF(int *, _errno, (void)); MBF(void *, _set_invalid_parameter_handler, (void *));
+    MBF(int, tolower, (int)); MBF(int *, _errno, (void)); void *(__cdecl *_set_invalid_parameter_handler)(void *) = ucrt("_set_invalid_parameter_handler");
     if (!mbrlen || !mbrtowc || !_stricmp || !_strnicmp || !_stricmp_l || !_strnicmp_l || !tolower || !_errno || !_set_invalid_parameter_handler) return;
     void *old_ip = _set_invalid_parameter_handler((void *)count_ip);
     int st = 0; wchar_t w = 0; int *perr = _errno();
@@ -2535,7 +2535,7 @@ static void test_system_popen(const char *self)
     MBF(int, system, (const char *)); MBF(int, _wsystem, (const wchar_t *)); MBF(FILE *, _popen, (const char *, const char *));
     MBF(FILE *, _wpopen, (const wchar_t *, const wchar_t *)); MBF(int, _pclose, (FILE *)); MBF(int, _putenv, (const char *));
     MBF(char *, fgets, (char *, int, FILE *)); MBF(int, fputs, (const char *, FILE *)); MBF(int *, _errno, (void));
-    MBF(void *, _set_invalid_parameter_handler, (void *)); MBF(intptr_t, _spawnv, (int, const char *, const char *const *));
+    void *(__cdecl *_set_invalid_parameter_handler)(void *) = ucrt("_set_invalid_parameter_handler"); MBF(intptr_t, _spawnv, (int, const char *, const char *const *));
     MBF(intptr_t, _execv, (const char *, const char *const *)); MBF(intptr_t, _wexecvp, (const wchar_t *, const wchar_t *const *));
     if (!system || !_wsystem || !_popen || !_wpopen || !_pclose || !_putenv || !fgets || !fputs || !_errno || !_set_invalid_parameter_handler ||
         !_spawnv || !_execv || !_wexecvp) return;
@@ -2746,7 +2746,7 @@ static void test_small_exports(void)
     MBF(unsigned long long, _rotr64, (unsigned long long, int)); MBF(double, _cabs, (struct _complex)); MBF(double, _j0, (double)); MBF(double, _y0, (double));
     MBF(double, _jn, (int, double)); MBF(int, _wcsicmp_l, (const wchar_t *, const wchar_t *, void *)); MBF(int, _memicmp_l, (const void *, const void *, size_t, void *));
     MBF(void *, bsearch_s, (const void *, const void *, size_t, size_t, void *, void *)); MBF(void *, _lfind_s, (const void *, const void *, unsigned *, size_t, void *, void *));
-    MBF(int *, _errno, (void)); MBF(void *, _set_invalid_parameter_handler, (void *));
+    MBF(int *, _errno, (void)); void *(__cdecl *_set_invalid_parameter_handler)(void *) = ucrt("_set_invalid_parameter_handler");
     if (!_isalpha_l || !_isspace_l || !_isxdigit_l || !_iswalnum_l || !_iswctype_l || !__iscsym || !__iscsymf || !__toascii || !_memccpy || !_strset ||
         !_strnset || !_wcsset || !_wcsnset || !_strnset_s || !_wcsset_s || !_lrotl || !_lrotr || !_rotr64 || !_cabs || !_j0 || !_y0 || !_jn ||
         !_wcsicmp_l || !_memicmp_l || !bsearch_s || !_lfind_s || !_errno || !_set_invalid_parameter_handler) return;
@@ -2795,7 +2795,7 @@ static void test_new_handler(void)
     MBF(nh_t, _set_new_handler, (nh_t)); MBF(nh_t, _query_new_handler, (void)); MBF(int, _callnewh, (size_t));
     MBF(int, _set_new_mode, (int)); MBF(int, _query_new_mode, (void)); MBF(void *, malloc, (size_t)); MBF(void *, calloc, (size_t, size_t));
     MBF(void *, realloc, (void *, size_t)); MBF(void, free, (void *)); MBF(int *, _errno, (void));
-    MBF(void *, _set_invalid_parameter_handler, (void *));
+    void *(__cdecl *_set_invalid_parameter_handler)(void *) = ucrt("_set_invalid_parameter_handler");
 #ifdef _WIN64
     nh_t (__cdecl *dec_set)(nh_t) = (nh_t (__cdecl *)(nh_t))crt("?_set_new_handler@@YAP6AH_K@ZP6AH0@Z@Z");
     nh_t (__cdecl *dec_query)(void) = (nh_t (__cdecl *)(void))crt("?_query_new_handler@@YAP6AH_K@ZXZ");

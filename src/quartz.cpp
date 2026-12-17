@@ -541,13 +541,15 @@ public:
         bool adopted = false;
         {
             tt::ScopedLock l(lock_);
-            if (Entry *in = find(filter)) {
+            if (find(filter)) {
                 /* already in this graph: Win11 26100 takes it again (S_OK) under the new name, FindFilterByName finds
                  * it by that; one entry still (a single RemoveFilter takes it out) */
                 if (name && *name && !name_taken(name)) {
                     WCHAR nn[128];
                     wcopy(nn, 128, name);
-                    if (filter->JoinFilterGraph(this, nn) >= 0) wcopy(in->name, 128, nn);
+                    if (filter->JoinFilterGraph(this, nn) >= 0) {
+                        if (Entry *cur = find(filter)) wcopy(cur->name, 128, nn);
+                    }
                 }
             } else {
                 Entry e;

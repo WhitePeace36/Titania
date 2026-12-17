@@ -2177,7 +2177,7 @@ void *decode_alloc(const char *type, const BYTE *d, size_t n, DWORD *err, DWORD 
     size_t need = 0;
     if (!run_decoder(cd, d, n, 0, nullptr, 0, &need, err)) return nullptr;
     BYTE *b = (BYTE *)tt_local_alloc(need ? need : 1, true);
-    run_decoder(cd, d, n, 0, b, need, &need, err);
+    if (!run_decoder(cd, d, n, 0, b, need, &need, err)) { tt_global_free(b); return nullptr; }
     if (size) *size = (DWORD)need;
     return b;
 }
@@ -2410,7 +2410,11 @@ static WINAPI BOOL tt_CryptDecodeObjectEx(DWORD enc, const char *type, const BYT
         if (!read_encode_para(para, &alloc_fn, &free_fn)) { if (len) *len = 0; return fail(E_ACCESS_VIOLATION); }
         BYTE *b = alloc_fn ? (BYTE *)alloc_fn(need) : (BYTE *)tt_local_alloc(need ? need : 1, true);
         if (!b) { if (len) *len = 0; return fail(14 /* ERROR_OUTOFMEMORY */); }
-        run_decoder(cd, d, n, flags, b, need, &need, &err);
+        if (!run_decoder(cd, d, n, flags, b, need, &need, &err)) {
+            if (free_fn) free_fn(b); else tt_global_free(b);
+            if (len) *len = 0;
+            return fail(err);
+        }
         *(BYTE **)out = b;
         if (len) *len = (DWORD)need;
         tt_set_last_error(0);
@@ -2422,7 +2426,7 @@ static WINAPI BOOL tt_CryptDecodeObjectEx(DWORD enc, const char *type, const BYT
     if (!out) { *len = (DWORD)need; return TRUE; }
     if (*len < need) { *len = (DWORD)need; return fail(ERROR_MORE_DATA); }
     if (need && !tt_mem_writable(out, need)) return fail(E_ACCESS_VIOLATION);
-    run_decoder(cd, d, n, flags, (BYTE *)out, *len, &need, &err);
+    if (!run_decoder(cd, d, n, flags, (BYTE *)out, *len, &need, &err)) { *len = 0; return fail(err); }
     *len = (DWORD)need;
     return TRUE;
 }

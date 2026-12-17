@@ -203,7 +203,7 @@ static void test_cryptbase(void)
     memcpy(orig, mem, sizeof orig);
     CHECK(sf040(mem, 7, 0) == (NTSTATUS)0xC000000D, "SF040 unaligned len -> INVALID_PARAMETER");
     CHECK(sf040(mem, 16, 99) == (NTSTATUS)0xC000000D, "SF040 bad flag -> INVALID_PARAMETER");
-    CHECK(sf040(NULL, 0, 0) == 0, "SF040 zero len succeeds");
+    CHECK(sf040(NULL, 0, 0) == (NTSTATUS)0xC000000D, "SF040 zero len -> INVALID_PARAMETER (Win11 26100)");
     CHECK(sf040((void *)(uintptr_t)0x1000, 16, 0) == (NTSTATUS)0xC0000005, "SF040 bad ptr -> ACCESS_VIOLATION");
 
     for (ULONG fl = 0; fl <= 2; fl++) {
