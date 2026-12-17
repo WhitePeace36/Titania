@@ -2018,9 +2018,12 @@ static WINAPI LONG tt_NtCancelWaitCompletionPacket(HANDLE wcp_h, BOOLEAN remove_
     return (LONG)tt_wcp_cancel(wcp_obj.get(), remove_signaled != 0);
 }
 
+/* x86-64: through tt_ntb_bridge while ntdll is patched (they may call a program hook on an ntdll export) */
+TT_NT_BRIDGE(CancelIoEx)
+TT_NT_BRIDGE(CancelIo)
 TT_EXPORTS("kernel32", iocp,
     TT_X(CreateIoCompletionPort), TT_X(GetQueuedCompletionStatus), TT_X(GetQueuedCompletionStatusEx), TT_X(PostQueuedCompletionStatus),
-    TT_X(SetFileCompletionNotificationModes), TT_X(CancelIoEx), TT_X(CancelIo), TT_X(CancelSynchronousIo),
+    TT_X(SetFileCompletionNotificationModes), TT_XNT(CancelIoEx), TT_XNT(CancelIo), TT_X(CancelSynchronousIo),
     TT_X(GetOverlappedResult), TT_X(GetOverlappedResultEx))
 TT_EXPORTS("ntdll", iocp_nt,
     TT_X(NtCancelIoFile), TT_X(NtCancelIoFileEx), TT_X(NtCancelSynchronousIoFile),

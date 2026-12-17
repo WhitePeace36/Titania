@@ -1130,7 +1130,7 @@ enum : uint32_t {
     K32_BODY_BTIT_OFF   = 0x40,   /* x64 in-image kernel32!BaseThreadInitThunk frame trampoline with .pdata/.xdata (33 bytes) */
     K32_BODY_DISP_OFF   = 0x80,   /* x64 in-image kernel32!GetProcAddress shared dispatch stub (12 bytes) */
     KB_RAISE_NTCALL_OFF = 0x40,   /* kernelbase raise page: call trampoline to program-hooked ntdll exports (x64: .pdata/.xdata) */
-    NT_UNWIND_RESERVE   = 108u,   /* x64 .rdata tail reserved for synthetic UNWIND_INFO records (108 bytes used) */
+    NT_UNWIND_RESERVE   = 168u,   /* x64 .rdata tail reserved for synthetic UNWIND_INFO records (168 bytes used) */
     NT_KUED_CALL_OFF    = 0x29,   /* x64 KiUserExceptionDispatcher E8 rel32 call offset */
     NT_KUED_LEN         = 0x30,   /* x64 KiUserExceptionDispatcher total bytes (fits in 0x40 slot) */
     NT_DATA_WOW64_OFF   = 0x10,   /* i386 ntdll!Wow64Transition pointer in .data page */
@@ -1149,14 +1149,31 @@ enum : uint32_t {
 };
 static_assert(U32_DATA_KCB_OFF + TT_U32_KCB_COUNT * sizeof(void *) == 0x1000u, "user32 KernelCallbackTable fits in .data page");
 void **tt_u32_kcb_table = nullptr;
-/* WINAPI uintptr_t kb_ntcall(void *fn, const uintptr_t args[11]): calls fn(args[0..10]) from kernelbase's .text, as
- * Windows' kernelbase calls ntdll: a program's hook on an ntdll export (ARC Raiders' runtime.dll on NtCreateFile) sees
- * a return address in a listed MEM_IMAGE module whose .pdata unwinds to the Win32 caller, never Titania's ELF.
- * Always 11 arguments (the most an Nt* takes); the frame pointer restores the stack whatever the callee pops. */
+/* WINAPI uintptr_t kb_ntcall(void *fn, const uintptr_t args[11], void *rec): calls fn(args[0..10]) from kernelbase's
+ * .text, as Windows' kernelbase calls ntdll: a program's hook on an ntdll export (ARC Raiders' runtime.dll on
+ * NtCreateFile) sees a return address in a listed MEM_IMAGE module whose .pdata unwinds to the Win32 caller, never
+ * Titania's ELF. Always 11 arguments (the most an Nt* takes); rbx restores the stack whatever the callee pops.
+ * x86-64: an MSVC-shaped frame (push rbp..r15, sub 0xa8, xmm6-15 at +0, then rbp) whose UNWIND_INFO (+100) the hook's
+ * walker reverses; rbp is set to rec when given: the record of the same layout that seh_asm.S's tt_ntb_bridge pushed
+ * right below the Win32 caller's return address (nt_hook_call.h), so the walk steps over every host frame between
+ * and lands in the caller with its own non-volatile registers. rec NULL: rbp is this frame (the host caller). */
 #ifdef __x86_64__
 static const uint8_t kb_ntcall_code[] = {
-    0x55,                               /* push rbp */
-    0x48, 0x89, 0xE5,                   /* mov rbp, rsp (prolog end: 4) */
+    0x55, 0x53, 0x56, 0x57,             /* push rbp; push rbx; push rsi; push rdi (@1..@4) */
+    0x41, 0x54, 0x41, 0x55,             /* push r12 (@6); push r13 (@8) */
+    0x41, 0x56, 0x41, 0x57,             /* push r14 (@10); push r15 (@12) */
+    0x48, 0x81, 0xEC, 0xA8, 0, 0, 0,    /* sub rsp, 0xa8 (@0x13) */
+    0x0F, 0x11, 0x34, 0x24,             /* movups [rsp], xmm6 (@0x17) */
+    0x0F, 0x11, 0x7C, 0x24, 0x10,       /* movups [rsp + 0x10], xmm7 (@0x1c) */
+#define KB_XMM(r, d) 0x44, 0x0F, 0x11, r, 0x24, d   /* movups [rsp + d], xmm8+ */
+    KB_XMM(0x44, 0x20), KB_XMM(0x4C, 0x30), KB_XMM(0x54, 0x40), KB_XMM(0x5C, 0x50), KB_XMM(0x64, 0x60), KB_XMM(0x6C, 0x70),
+#undef KB_XMM
+    0x44, 0x0F, 0x11, 0xB4, 0x24, 0x80, 0, 0, 0,   /* movups [rsp + 0x80], xmm14 (@0x49) */
+    0x44, 0x0F, 0x11, 0xBC, 0x24, 0x90, 0, 0, 0,   /* movups [rsp + 0x90], xmm15 (@0x52) */
+    0x48, 0x89, 0xE3,                   /* mov rbx, rsp */
+    0x4D, 0x85, 0xC0,                   /* test r8, r8 */
+    0x4C, 0x0F, 0x44, 0xC4,             /* cmovz r8, rsp */
+    0x4C, 0x89, 0xC5,                   /* mov rbp, r8 (prolog end: @0x5f, UWOP_SET_FPREG) */
     0x48, 0x83, 0xE4, 0xF0,             /* and rsp, -16 (inline hooks may enter misaligned) */
     0x48, 0x83, 0xEC, 0x60,             /* sub rsp, 0x60 (shadow 0x20 + 7 stack args + pad) */
     0x49, 0x89, 0xCA,                   /* mov r10, rcx (fn) */
@@ -1169,8 +1186,10 @@ static const uint8_t kb_ntcall_code[] = {
     0x4D, 0x8B, 0x43, 0x10,             /* mov r8, [r11 + 16] */
     0x4D, 0x8B, 0x4B, 0x18,             /* mov r9, [r11 + 24] */
     0x41, 0xFF, 0xD2,                   /* call r10 */
-    0x48, 0x8D, 0x65, 0x00,             /* lea rsp, [rbp] */
-    0x5D,                               /* pop rbp */
+    0x48, 0x89, 0xDC,                   /* mov rsp, rbx (no epilog shape: the walker reads the codes, rbp = rec) */
+    0x48, 0x81, 0xC4, 0xA8, 0, 0, 0,    /* add rsp, 0xa8 (xmm6-15 are the callee's to keep) */
+    0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C,   /* pop r15; pop r14; pop r13; pop r12 */
+    0x5F, 0x5E, 0x5B, 0x5D,             /* pop rdi; pop rsi; pop rbx; pop rbp */
     0xC3,                               /* ret */
 };
 #else
@@ -1189,6 +1208,9 @@ static const uint8_t kb_ntcall_code[] = {
 #endif
 constexpr uint32_t KB_NTCALL_LEN = sizeof kb_ntcall_code;
 void *tt_kb_nt_call_pc = nullptr;   /* src/nt_hook_call.h: kernelbase's mapped kb_ntcall_code, once placed */
+#ifdef __x86_64__
+__thread void *tt_ntb_frame;   /* src/nt_hook_call.h, seh_asm.S tt_ntb_bridge */
+#endif
 static_assert(NT_DATA_UNIXCALL_OFF + 8 <= NT_DATA_FLTUSED_OFF, "__wine_unix_call_dispatcher fits before _fltused");
 static_assert(NT_DATA_INITBLK_OFF + sizeof(PS_SYSTEM_DLL_INIT_BLOCK) <= NT_DATA_PTRS_OFF, "nt_body_ptrs past LdrSystemDllInitBlock");
 struct TT_USER32_WNDMSG {
@@ -2197,7 +2219,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
         if (dir) memcpy(dir + (funcs - at), funcs_arr, 4u * num_funcs);
         if (disk_sum) pe_sum_at(sum, funcs, funcs_arr, 4u * num_funcs);
 #ifdef __x86_64__
-        /* Synthetic x64 UNWIND_INFO records at L.unwind_rva (108 bytes <= NT_UNWIND_RESERVE):
+        /* Synthetic x64 UNWIND_INFO records at L.unwind_rva (168 bytes <= NT_UNWIND_RESERVE):
          *  +0  (4B): leaf (no stack alloc)
          *  +4  (8B): NT_BODY_TLS_OFF (PrologSize=19: UWOP_ALLOC_SMALL 0x20 @19, UWOP_PUSH_NONVOL RBX @1)
          *  +12 (8B): NT_BODY_ENTRY_OFF / RtlUserThreadStart / KiRaiseUserExceptionDispatcher (PrologSize=4: UWOP_ALLOC_SMALL 0x48 @4)
@@ -2209,8 +2231,9 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
          *  +52 (8B): KiUserCallbackDispatcher (Windows': UWOP_ALLOC_SMALL 0x28, UWOP_PUSH_MACHFRAME)
          *  +60 (40B): NT_BODY_VEH_OFF (PrologSize=12: FrameRegister=RBP, UWOP_SET_FPREG + 8x UWOP_SAVE_NONVOL
          *             restoring RBX/RSI/RDI/R12-R15/RBP from fault_frame.ctx at frame + 8)
-         *  +100 (8B): KB_RAISE_NTCALL_OFF (PrologSize=4: FrameRegister=RBP, UWOP_SET_FPREG @4, UWOP_PUSH_NONVOL RBP @1) */
-        static const uint8_t unwind_tbl[108] = {
+         *  +100 (68B): KB_RAISE_NTCALL_OFF (PrologSize=0x5f, FrameRegister=RBP: UWOP_SET_FPREG, 10x UWOP_SAVE_XMM128,
+         *             UWOP_ALLOC_LARGE 0xa8, 8x UWOP_PUSH_NONVOL: kb_ntcall_code's prolog, MSVC's shape) */
+        static const uint8_t unwind_tbl[168] = {
             0x01, 0x00, 0x00, 0x00,
             0x01, 0x13, 0x02, 0x00, 0x13, 0x32, 0x01, 0x30,
             0x01, 0x04, 0x01, 0x00, 0x04, 0x82, 0x00, 0x00,
@@ -2229,7 +2252,14 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
             0x08, 0xF4, 31, 0x00,   /* R15: (8 + 0xF0) / 8 */
             0x08, 0x54, 21, 0x00,   /* RBP: (8 + 0xA0) / 8 */
             0x00, 0x00,
-            0x01, 0x04, 0x02, 0x05, 0x04, 0x03, 0x01, 0x50,
+            0x01, 0x5F, 31, 0x05,
+            0x5F, 0x03,                                     /* SET_FPREG (rbp: this frame, or tt_ntb_bridge's record) */
+            0x52, 0xF8, 9, 0,  0x49, 0xE8, 8, 0,  0x40, 0xD8, 7, 0,  0x3A, 0xC8, 6, 0,  0x34, 0xB8, 5, 0,   /* SAVE_XMM128 xmm15..xmm11 */
+            0x2E, 0xA8, 4, 0,  0x28, 0x98, 3, 0,  0x22, 0x88, 2, 0,  0x1C, 0x78, 1, 0,  0x17, 0x68, 0, 0,   /* SAVE_XMM128 xmm10..xmm6 */
+            0x13, 0x01, 0xA8 / 8, 0,                        /* ALLOC_LARGE 0xa8 */
+            0x0C, 0xF0, 0x0A, 0xE0, 0x08, 0xD0, 0x06, 0xC0,   /* PUSH_NONVOL r15, r14, r13, r12 */
+            0x04, 0x70, 0x03, 0x60, 0x02, 0x30, 0x01, 0x50,   /* PUSH_NONVOL rdi, rsi, rbx, rbp */
+            0x00, 0x00,
         };
         static_assert(sizeof unwind_tbl <= NT_UNWIND_RESERVE, "unwind_tbl fits NT_UNWIND_RESERVE");
         if (L.unwind_rva) {

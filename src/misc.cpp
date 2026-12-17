@@ -2282,8 +2282,10 @@ static CDECL void tt__assert(const char *m, const char *f, unsigned l) { tt_log(
 static CDECL void tt__wassert(const WCHAR *m, const WCHAR *f, unsigned l) { char *a = tt_w2u(m, -1), *b = tt_w2u(f, -1); tt__assert(a, b, l); }
 extern void *tt_builtin_lookup(const char *, const char *);
 
+/* x86-64: through tt_ntb_bridge while ntdll is patched (they may call a program hook on an ntdll export) */
+TT_NT_BRIDGE(DeviceIoControl)
 TT_EXPORTS("kernel32", k32extra,
-    TT_X(DeviceIoControl), TT_X(GetThreadContext), TT_X(SetThreadContext), TT_X(OpenProcess), TT_X(ProcessIdToSessionId),
+    TT_XNT(DeviceIoControl), TT_X(GetThreadContext), TT_X(SetThreadContext), TT_X(OpenProcess), TT_X(ProcessIdToSessionId),
     TT_X(AllocateLocallyUniqueId))
 TT_EXPORTS("msvcrt", crtextra,
     TT_X(_beginthreadex), TT_X(_endthreadex), TT_X(_beginthread), TT_X(_endthread), TT_X(_assert), TT_X(_wassert))
