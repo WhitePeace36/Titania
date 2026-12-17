@@ -144,7 +144,7 @@ static WINAPI int tt_GetWindowTextW(HWND h, LPWSTR buf, int n)
 {
     tt_window *w = tt_window_get(h);
     if (!w) {
-        if (h == tt_GetDesktopWindow()) {
+        if (h == tt_GetDesktopWindow() || h == HWND_FROM_INDEX(MESSAGE_INDEX)) {   /* no title */
             if (n > 0 && buf && tt_mem_writable(buf, sizeof(WCHAR))) buf[0] = 0;
             return 0;
         }
@@ -162,7 +162,7 @@ static WINAPI int tt_GetWindowTextA(HWND h, LPSTR buf, int n)
 {
     tt_window *w = tt_window_get(h);
     if (!w) {
-        if (h == tt_GetDesktopWindow()) {
+        if (h == tt_GetDesktopWindow() || h == HWND_FROM_INDEX(MESSAGE_INDEX)) {   /* no title */
             if (n > 0 && buf && tt_mem_writable(buf, 1)) buf[0] = 0;
             return 0;
         }
@@ -182,8 +182,8 @@ static WINAPI int tt_GetWindowTextA(HWND h, LPSTR buf, int n)
     return r;
 }
 /* the A length counts bytes in the ANSI code page (bug: UTF-16 units: a Shift-JIS title was cut in half) */
-static WINAPI int tt_GetWindowTextLengthW(HWND h) { tt_window *w = tt_window_get(h); if (!w && tt_xwin_owner(h, NULL)) return foreign_text(h, NULL, 0, false, true); if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; } return (int)send_message_from(h, WM_GETTEXTLENGTH, 0, 0, 2); }
-static WINAPI int tt_GetWindowTextLengthA(HWND h) { tt_window *w = tt_window_get(h); if (!w && tt_xwin_owner(h, NULL)) return foreign_text(h, NULL, 0, true, true); if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; } return (int)send_message_from(h, WM_GETTEXTLENGTH, 0, 0, 1); }
+static WINAPI int tt_GetWindowTextLengthW(HWND h) { tt_window *w = tt_window_get(h); if (!w && tt_xwin_owner(h, NULL)) return foreign_text(h, NULL, 0, false, true); if (!w) { if (h != tt_GetDesktopWindow() && h != HWND_FROM_INDEX(MESSAGE_INDEX)) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; } return (int)send_message_from(h, WM_GETTEXTLENGTH, 0, 0, 2); }
+static WINAPI int tt_GetWindowTextLengthA(HWND h) { tt_window *w = tt_window_get(h); if (!w && tt_xwin_owner(h, NULL)) return foreign_text(h, NULL, 0, true, true); if (!w) { if (h != tt_GetDesktopWindow() && h != HWND_FROM_INDEX(MESSAGE_INDEX)) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; } return (int)send_message_from(h, WM_GETTEXTLENGTH, 0, 0, 1); }
 
 /* ------------------------------------------------------------------ geometry APIs */
 
@@ -403,6 +403,8 @@ WINAPI BOOL tt_user32::tt_SetWindowPos(HWND h, HWND after, int x, int y, int cx,
                    (uint32_t)cx | ((uint64_t)(uint32_t)cy << 32), &r, async)) return FALSE;
         return async ? TRUE : (BOOL)r;
     }
+    /* a message-only window ignores HWND_TOPMOST/HWND_NOTOPMOST: the whole call does nothing (Windows; with SWP_NOZORDER it moves) */
+    if (w->message_only && !(flags & SWP_NOZORDER) && (after == (HWND)-1 || after == (HWND)-2)) return TRUE;
     if ((flags & 0x4000 /* SWP_ASYNCWINDOWPOS */) && w->thread && w->thread != tt_ensure_thread())
         return xc_notify(w->thread, h, XC_SETWINDOWPOS, (WPARAM)(intptr_t)after, (LPARAM)(flags & ~0x4000u),
                          (uint32_t)x | ((uint64_t)(uint32_t)y << 32), (uint32_t)cx | ((uint64_t)(uint32_t)cy << 32));
@@ -462,9 +464,13 @@ WINAPI BOOL tt_user32::tt_SetWindowPos(HWND h, HWND after, int x, int y, int cx,
             erase_now(h);
             if (!tt_window_get(h) || w->destroyed) return TRUE;
         }
-        UINT wp_flags = flags;
-        if (!moved) wp_flags |= SWP_NOMOVE; else wp_flags &= ~(UINT)SWP_NOMOVE;
-        if (!resized && !client_resized && !show_size && !client_pending) wp_flags |= SWP_NOSIZE; else wp_flags &= ~(UINT)SWP_NOSIZE;
+        /* SWP_NOMOVE/SWP_NOSIZE: the window's rectangle; SWP_NOCLIENTMOVE/SWP_NOCLIENTSIZE: its client area, which
+         * DefWindowProc's WM_MOVE and WM_SIZE follow (Windows) */
+        UINT wp_flags = flags & ~(UINT)(SWP_NOMOVE | SWP_NOSIZE | 0x1800);
+        if (!moved) wp_flags |= SWP_NOMOVE;
+        if (!resized) wp_flags |= SWP_NOSIZE;
+        if (!moved && !client_pending && old_client.left == w->client.left && old_client.top == w->client.top) wp_flags |= 0x1000 /* SWP_NOCLIENTMOVE */;
+        if (!client_resized && !show_size && !client_pending) wp_flags |= 0x0800 /* SWP_NOCLIENTSIZE */;
         tt_user32_send_windowposchanged(w, wp_flags);
         if (!tt_window_get(h) || w->destroyed) return TRUE;
     }
@@ -903,6 +909,15 @@ static LONG_PTR get_window_long(HWND h, int idx, size_t size, bool unicode = tru
             case GWL_ID: return (LONG_PTR)xi.id;
             case GWLP_USERDATA: return (LONG_PTR)xi.userdata;
             case GWLP_HINSTANCE: return (LONG_PTR)xi.instance;
+            default: tt_set_last_error(idx >= 0 ? ERROR_INVALID_INDEX : ERROR_ACCESS_DENIED); return 0;
+            }
+        }
+        bool desk = h == tt_GetDesktopWindow();
+        if (desk || h == HWND_FROM_INDEX(MESSAGE_INDEX)) {   /* the desktop and the message root: popups of no one, no procedure of ours */
+            if (size < sizeof(LONG_PTR) && ptr_only_window_index(idx)) { tt_set_last_error(ERROR_INVALID_INDEX); return 0; }
+            switch (idx) {
+            case GWL_STYLE: return (LONG)(WS_POPUP | 0x04000000 /* WS_CLIPSIBLINGS */ | 0x02000000 /* WS_CLIPCHILDREN */ | (desk ? WS_VISIBLE : 0));
+            case GWL_EXSTYLE: case GWLP_HWNDPARENT: case GWL_ID: case GWLP_USERDATA: case GWLP_HINSTANCE: return 0;
             default: tt_set_last_error(idx >= 0 ? ERROR_INVALID_INDEX : ERROR_ACCESS_DENIED); return 0;
             }
         }

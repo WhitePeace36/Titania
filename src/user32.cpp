@@ -723,16 +723,20 @@ static int foreign_class_name(HWND h, void *buf, int n, bool ansi)
     if (n <= 0 || !buf) return 0;
     return text_back(c.data(), (int)c.size() - 1, buf, n, ansi, true);
 }
+/* the class of the windows that are no tt_window: the desktop and the root of the message-only windows */
+static const char *pseudo_class(HWND h)
+{
+    return h == tt_user32::tt_GetDesktopWindow() ? "#32769" : h == HWND_FROM_INDEX(MESSAGE_INDEX) ? "Message" : nullptr;
+}
 WINAPI int tt_user32::tt_GetClassNameW(HWND h, LPWSTR buf, int n)
 {
     tt_window *w = tt_window_get(h);
     if (!w) {
-        if (h == tt_GetDesktopWindow()) {
+        if (const char *pc = pseudo_class(h)) {
             if (n <= 1) { if (buf) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; } if (n <= 0) return 0; }
-            static const WCHAR desk[] = { '#', '3', '2', '7', '6', '9', 0 };
-            int l = 6; if (l >= n) l = n - 1;
+            int l = (int)strlen(pc); if (l >= n) l = n - 1;
             if (!buf || !tt_mem_writable(buf, (size_t)(l + 1) * 2)) { tt_set_last_error(buf ? 998 : ERROR_INVALID_PARAMETER); return 0; }
-            memcpy(buf, desk, (size_t)l * 2);
+            for (int i = 0; i < l; i++) buf[i] = (WCHAR)pc[i];
             buf[l] = 0;
             return l;
         }
@@ -761,12 +765,11 @@ WINAPI int tt_user32::tt_GetClassNameA(HWND h, LPSTR buf, int n)
 {
     tt_window *w = tt_window_get(h);
     if (!w) {
-        if (h == tt_GetDesktopWindow()) {
+        if (const char *pc = pseudo_class(h)) {
             if (n <= 0) return 0;
-            static const char desk[] = "#32769";
-            int l = 6; if (l >= n) l = n - 1;
+            int l = (int)strlen(pc); if (l >= n) l = n - 1;
             if (!buf || !tt_mem_writable(buf, (size_t)(l + 1))) { tt_set_last_error(buf ? 998 : ERROR_INVALID_PARAMETER); return 0; }
-            memcpy(buf, desk, (size_t)l);
+            memcpy(buf, pc, (size_t)l);
             buf[l] = 0;
             if (__builtin_expect(tt_debug >= 2, 0)) tt_trace_text_a("GetClassNameA", h, buf, l, __builtin_return_address(0));
             return l;

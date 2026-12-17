@@ -353,9 +353,15 @@ static void test_user_gdi_conformance_regressions(void)
     wcm.hInstance = GetModuleHandleA(NULL);
     wcm.lpszClassName = "TestMDIChild610";
     RegisterClassA(&wcm);
-    HWND hmdi = CreateWindowExA(WS_EX_MDICHILD, "TestMDIChild610", "t", 0, 0, 0, 50, 50, GetDesktopWindow(), NULL, wcm.hInstance, (void *)0x12345);
+    /* only an MDI client takes MDI children (Windows: the desktop or another parent fails) */
+    HWND mframe = CreateWindowExA(0, "static", "f", WS_POPUP, 0, 0, 100, 100, NULL, NULL, NULL, NULL);
+    CLIENTCREATESTRUCT ccs = { NULL, 100 };
+    HWND mclient = CreateWindowExA(0, "MDICLIENT", NULL, WS_CHILD, 0, 0, 100, 100, mframe, NULL, NULL, &ccs);
+    CHECK(!CreateWindowExA(WS_EX_MDICHILD, "TestMDIChild610", "t", 0, 0, 0, 50, 50, GetDesktopWindow(), NULL, wcm.hInstance, NULL), "MDI child of the desktop");
+    HWND hmdi = CreateWindowExA(WS_EX_MDICHILD, "TestMDIChild610", "t", 0, 0, 0, 50, 50, mclient, NULL, wcm.hInstance, (void *)0x12345);
     CHECK(hmdi && mdi_ok, "WS_EX_MDICHILD MDICREATESTRUCT");
     if (hmdi) DestroyWindow(hmdi);
+    DestroyWindow(mframe);
     UnregisterClassA("TestMDIChild610", wcm.hInstance);
 
     /* GetFontRealizationInfo / GetFontFileInfo / GetFontFileData (gdi32:font) */

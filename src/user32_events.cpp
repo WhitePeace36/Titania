@@ -385,13 +385,14 @@ LRESULT WINAPI tt_user32::tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp
         if (w && lp && tt_mem_readable((const void *)lp, sizeof(WINDOWPOS))) {
             WINDOWPOS pos;
             memcpy(&pos, (const void *)lp, sizeof pos);
-            if (!(pos.flags & SWP_NOMOVE)) {
+            /* the client area's changes (SWP_NOCLIENTMOVE/SWP_NOCLIENTSIZE), as Windows: not the window's */
+            if (!(pos.flags & 0x1000 /* SWP_NOCLIENTMOVE */)) {
                 LPARAM mv_lp = (LPARAM)(((w->rect.top + w->client.top) << 16) | ((w->rect.left + w->client.left) & 0xFFFF));
                 send_message(h, WM_MOVE, 0, mv_lp);
                 w = tt_window_get(h);
                 if (!w || w->destroyed) return 0;
             }
-            if (!(pos.flags & SWP_NOSIZE)) {
+            if (!(pos.flags & 0x0800 /* SWP_NOCLIENTSIZE */) || (pos.flags & 0x8000 /* SWP_STATECHANGED */)) {
                 /* a minimized window's client area is empty on Windows: SIZE_MINIMIZED carries 0x0 */
                 LONG cw = w->client.right - w->client.left, ch = w->client.bottom - w->client.top;
                 WPARAM sz_wp = w->minimized ? 1 : w->maximized ? 2 : 0;

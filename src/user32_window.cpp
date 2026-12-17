@@ -1,6 +1,8 @@
 /* user32_window.cpp: WinEvent hooks, CreateWindow, update regions, DestroyWindow, ShowWindow, the window tree, FindWindow and EnumWindows (split from user32.cpp) */
 #include "user32_internal.h"
 extern "C" void tt_clear_real_class(HWND);
+bool tt_menu_valid(HMENU h);                    /* menu.cpp */
+extern DWORD g_proc_default_layout;            /* user32_ui_ext.cpp: SetProcessDefaultLayout */
 #include "nls.h"
 
 void tt_wl_sync_gl_children(struct tt_wl_window *ww);
@@ -224,7 +226,8 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     if (ex & 0x40 /* WS_EX_MDICHILD */) {   /* a child; a framed one unless the client has MDIS_ALLCHILDSTYLES */
         tt_window *client = tt_window_get(parent);
         if (!client && parent != tt_GetDesktopWindow()) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
-        if (client && (client->style & 1 /* MDIS_ALLCHILDSTYLES */) && !wcscmp_ci(client->cls->name, (const WCHAR *)u"mdiclient")) {
+        if (!client || wcscmp_ci(client->cls->name, (const WCHAR *)u"mdiclient")) return NULL;   /* only an MDI client has MDI children (Windows, Wine) */
+        if (client->style & 1 /* MDIS_ALLCHILDSTYLES */) {
             if (style & WS_POPUP) return NULL;
         } else style = (style & ~WS_POPUP) | WS_VISIBLE | WS_CAPTION | WS_THICKFRAME | 0x000B0000 /* WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX */;
         style |= WS_CHILD | 0x04000000 /* WS_CLIPSIBLINGS */;
@@ -242,6 +245,15 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
         tt_set_last_error(1407 /* ERROR_CANNOT_FIND_WND_CLASS */); return NULL;
     }
     if ((style & (WS_CHILD | WS_POPUP)) == WS_CHILD && !parent) { tt_set_last_error(1406 /* ERROR_TLW_WITH_WSCHILD */); return NULL; }
+    /* a window that is no child takes a menu: a value that is none fails (Windows) */
+    if (menu && !tt_is_child_style(style) && !::tt_menu_valid(menu)) { tt_set_last_error(1401 /* ERROR_INVALID_MENU_HANDLE */); return NULL; }
+    /* the mirrored layout: a child inherits its parent's unless that one has WS_EX_NOINHERITLAYOUT, a window of no
+     * parent or owner takes the process default (SetProcessDefaultLayout) */
+    if (tt_is_child_style(style)) {
+        tt_window *pw = tt_window_get(parent); tt_xwin_info xi;
+        DWORD pex = pw ? pw->exstyle : parent != HWND_MESSAGE && foreign(parent, &xi) ? xi.exstyle : 0;
+        if ((pex & (0x400000 /* WS_EX_LAYOUTRTL */ | 0x100000 /* WS_EX_NOINHERITLAYOUT */)) == 0x400000) ex |= 0x400000;
+    } else if ((!parent || parent == tt_GetDesktopWindow()) && (__atomic_load_n(&g_proc_default_layout, __ATOMIC_ACQUIRE) & 1 /* LAYOUT_RTL */)) ex |= 0x400000;
     /* a child of no window (a stale handle) fails as on Windows; another process's window is a parent too */
     if (tt_is_child_style(style) && parent != HWND_MESSAGE && parent != tt_GetDesktopWindow() && !tt_window_get(parent) && !tt_xwin_owner(parent, NULL)) {
         tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL;
@@ -455,7 +467,7 @@ bool tt_user32::shown_on_screen(const tt_window *w)
 {
     for (int d = 0; w && d < 64; d++) {
         if (!w->visible || w->no_redraw) return false;
-        if (!(tt_is_child(w))) return true;
+        if (!(tt_is_child(w))) return !w->message_only;   /* the message root is never visible (IsWindowVisible: FALSE) */
         w = tt_window_get(w->parent);
     }
     return w == nullptr || w->visible;
@@ -1010,13 +1022,14 @@ static WINAPI BOOL tt_IsWindow(HWND h) { return h == tt_GetDesktopWindow() || h 
 static WINAPI BOOL tt_IsWindowVisible(HWND h)
 {
     if (h == tt_GetDesktopWindow()) return TRUE;
+    if (h == message_window()) return FALSE;
     tt_window *w = tt_window_get(h); tt_xwin_info xi;
     if (!w) { if (foreign(h, &xi)) return xi.visible; tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return FALSE; }
     return shown_on_screen(w);
 }
 static WINAPI BOOL tt_IsWindowEnabled(HWND h)
 {
-    if (h == tt_GetDesktopWindow()) return TRUE;
+    if (h == tt_GetDesktopWindow() || h == message_window()) return TRUE;
     tt_window *w = tt_window_get(h); tt_xwin_info xi;
     if (!w) { if (foreign(h, &xi)) return xi.enabled; tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return FALSE; }
     return w->enabled;
@@ -1421,6 +1434,7 @@ int tt_user32::wcscmp_ci(const WCHAR *a, const WCHAR *b) { for (; *a && tt_upcas
  * finds the first one's window): after this process's own. */
 static HWND find_window_ex(HWND parent, HWND after, const void *cls, const void *title, bool unicode)
 {
+    if (parent == message_window()) parent = HWND_MESSAGE;   /* the message root (GetAncestor of a message-only window) */
     bool top = !parent || parent == tt_GetDesktopWindow() || parent == HWND_MESSAGE;
     if (!top && !tt_window_get(parent) && !tt_xwin_owner(parent, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
     std::vector<WCHAR> want_title;
@@ -1440,31 +1454,35 @@ static HWND find_window_ex(HWND parent, HWND after, const void *cls, const void 
         }
         has_title = true;
     }
-    std::vector<HWND> list;
     class_key k(cls, unicode);
     bool started = !after;
-    HWND matched = NULL;
-    pthread_mutex_lock(&win_lock);
-    tt_class *found = cls ? find_class(k, true) : nullptr;
-    const ATOM want = found ? found->atom : 0;   /* every class of that name */
-    if (parent == HWND_MESSAGE) sorted_children(NULL, list, true);
-    else if (top || tt_window_get(parent)) sorted_children(top ? NULL : parent, list);
-    for (HWND h : list) {
-        if (!started) { started = h == after; continue; }
-        tt_window *w = tt_window_get(h);
-        if (w && (!cls || w->cls->atom == want) && (!has_title || (w->title && !wcscmp_ci(w->title, want_title.data())))) {
-            matched = h;
-            break;
+    /* NULL parent and NULL after: the message-only windows after the top-level ones (documented) */
+    for (int pass = 0; pass < (!parent && !after ? 2 : 1); pass++) {
+        bool msg = pass || parent == HWND_MESSAGE;
+        std::vector<HWND> list;
+        HWND matched = NULL;
+        pthread_mutex_lock(&win_lock);
+        tt_class *found = cls ? find_class(k, true) : nullptr;
+        const ATOM want = found ? found->atom : 0;   /* every class of that name */
+        if (msg) sorted_children(NULL, list, true);
+        else if (top || tt_window_get(parent)) sorted_children(top ? NULL : parent, list);
+        for (HWND h : list) {
+            if (!started) { started = h == after; continue; }
+            tt_window *w = tt_window_get(h);
+            if (w && (!cls || w->cls->atom == want) && (!has_title || (w->title && !wcscmp_ci(w->title, want_title.data())))) {
+                matched = h;
+                break;
+            }
         }
-    }
-    pthread_mutex_unlock(&win_lock);
-    if (matched) return matched;
-    std::vector<xm_win> others;
-    if (top) foreign_toplevels_ex(others, parent == HWND_MESSAGE);
-    else foreign_children(parent, others);
-    for (const xm_win &w : others) {
-        if (!started) { started = w.hwnd == after; continue; }
-        if (foreign_match(w, cls, title, unicode)) return w.hwnd;
+        pthread_mutex_unlock(&win_lock);
+        if (matched) return matched;
+        std::vector<xm_win> others;
+        if (top) foreign_toplevels_ex(others, msg);
+        else foreign_children(parent, others);
+        for (const xm_win &w : others) {
+            if (!started) { started = w.hwnd == after; continue; }
+            if (foreign_match(w, cls, title, unicode)) return w.hwnd;
+        }
     }
     return NULL;
 }

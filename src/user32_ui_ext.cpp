@@ -22,6 +22,8 @@ typedef HANDLE HFONT;
 #define WS_CLIPSIBLINGS 0x04000000u
 #endif
 
+DWORD g_proc_default_layout = 0;   /* SetProcessDefaultLayout; CreateWindowEx reads it (user32_window.cpp) */
+
 namespace {
 
 template <class F> F u_fn(void **slot, const char *dll, const char *name)
@@ -30,7 +32,6 @@ template <class F> F u_fn(void **slot, const char *dll, const char *name)
 }
 
 pthread_mutex_t uext_lock = PTHREAD_MUTEX_INITIALIZER;
-DWORD g_proc_default_layout = 0;
 DWORD g_debug_error_level = 0;
 HWND g_progman_hwnd = nullptr;
 HWND g_taskman_hwnd = nullptr;
@@ -965,19 +966,17 @@ static WINAPI DWORD tt_GetListBoxInfo(HWND hwnd)
 static WINAPI BOOL tt_GetProcessDefaultLayout(DWORD *pdwDefaultLayout)
 {
     if (!pdwDefaultLayout || !tt_mem_writable(pdwDefaultLayout, sizeof(DWORD))) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
         return FALSE;
     }
-    *pdwDefaultLayout = __atomic_load_n(&g_proc_default_layout, __ATOMIC_ACQUIRE);
+    DWORD v = __atomic_load_n(&g_proc_default_layout, __ATOMIC_ACQUIRE);
+    memcpy(pdwDefaultLayout, &v, sizeof v);
     return TRUE;
 }
 
+/* any value is kept and read back; only LAYOUT_RTL means something to CreateWindowEx (Windows, Wine) */
 static WINAPI BOOL tt_SetProcessDefaultLayout(DWORD dwDefaultLayout)
 {
-    if (dwDefaultLayout & ~1u /* LAYOUT_RTL */) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
     __atomic_store_n(&g_proc_default_layout, dwDefaultLayout, __ATOMIC_RELEASE);
     return TRUE;
 }
