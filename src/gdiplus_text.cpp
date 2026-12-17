@@ -8,6 +8,7 @@
  * than the line at characters, '\n' always) and pads each side by 1/6 em unless the format is typographic.
  */
 #include "gdiplus_draw.h"
+#include <memory>
 #include <string>
 #include <new>
 
@@ -315,14 +316,16 @@ static WINAPI GpStatus tt_GdipPrivateAddFontFile(GpFontCollection *c, const WCHA
     HANDLE h = g.CreateFileW(file, 0x80000000, 1, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
     if (h == (HANDLE)(intptr_t)-1) return FileNotFound;
     int64_t size = 0;
-    std::vector<BYTE> data;
+    std::unique_ptr<BYTE, decltype(&free)> data(nullptr, &free);   /* checked: a vector aborts on OOM (-fno-exceptions) */
     DWORD got = 0;
     bool ok = g.GetFileSizeEx(h, &size) && size > 0 && size < 0x40000000;
-    if (ok) { data.resize((size_t)size); ok = g.ReadFile(h, data.data(), (DWORD)size, &got, nullptr) && got == (DWORD)size; }
+    if (ok) data.reset((BYTE *)malloc((size_t)size));
+    if (ok && data) ok = g.ReadFile(h, data.get(), (DWORD)size, &got, nullptr) && got == (DWORD)size;
     g.CloseHandle(h);
+    if (ok && !data) return OutOfMemory;
     if (!ok) return FileNotFound;
     if (!g.AddFontResourceExW(file, 0x10 /* FR_PRIVATE */, nullptr)) return FileNotFound;
-    GpStatus st = add_font_bytes(c, data.data(), data.size());
+    GpStatus st = add_font_bytes(c, data.get(), (size_t)size);
     if (st != Ok) { g.RemoveFontResourceExW(file, 0x10, nullptr); return st; }
     tt::ScopedLock lk(c->mu);
     c->files.push_back(std::u16string((const char16_t *)file));

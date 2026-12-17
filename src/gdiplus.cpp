@@ -409,7 +409,7 @@ static GpStatus decode_animated_gif(IWICBitmapDecoder_ *dec, UINT index, GpBitma
     if (!canvas) return OutOfMemory;
     ARGB *cp = (ARGB *)canvas;
     for (size_t i = 0; i < (size_t)cw * ch; i++) cp[i] = bg;
-    std::vector<ARGB> prev_buf;
+    wic_buf prev;   /* disposal 3 snapshot: checked malloc, a vector would abort on OOM under -fno-exceptions */
     LONG prev_disp = 0, prev_l = 0, prev_t = 0;
     UINT prev_w = 0, prev_h = 0;
     for (UINT fi = 0; fi <= index; fi++) {
@@ -423,8 +423,8 @@ static GpStatus decode_animated_gif(IWICBitmapDecoder_ *dec, UINT index, GpBitma
                         if (cx >= 0 && (UINT)cx < cw) cp[(size_t)cy * cw + cx] = bg;
                     }
                 }
-            } else if (prev_disp == 3 && prev_buf.size() == (size_t)cw * ch) {
-                memcpy(cp, prev_buf.data(), total);
+            } else if (prev_disp == 3 && prev.p) {
+                memcpy(cp, prev.p, total);
             }
         }
         IWICBitmapFrameDecode_ *f = nullptr;
@@ -436,7 +436,10 @@ static GpStatus decode_animated_gif(IWICBitmapDecoder_ *dec, UINT index, GpBitma
         meta_small_int(f, GUID_MetadataFormatIMD, u"Left", &fl);
         meta_small_int(f, GUID_MetadataFormatIMD, u"Top", &ft);
         meta_small_int(f, GUID_MetadataFormatGCE, u"Disposal", &disp);
-        if (disp == 3) { prev_buf.assign(cp, cp + (size_t)cw * ch); }
+        if (disp == 3) {
+            if (!prev.p && !prev.alloc(total)) { f->Release(); free(canvas); return OutOfMemory; }
+            memcpy(prev.p, cp, total);
+        }
         wic_buf fbuf;
         UINT fstride = 0;
         hr = wic_read_source(f, bgra, fbuf, fw, fh, fstride, nullptr);

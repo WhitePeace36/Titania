@@ -53,6 +53,7 @@ FaceData::~FaceData()
     if (shaper_free && shaper) shaper_free(shaper);
     if (face) FT_Done_Face(face);
     if (lib) FT_Done_FreeType(lib);
+    free(memory);
     pthread_mutex_destroy(&lock);
 }
 
@@ -165,12 +166,18 @@ std::shared_ptr<FaceData> open_face_file(const std::string &path, int index)
     }
     return d;
 }
-std::shared_ptr<FaceData> open_face_memory(std::vector<uint8_t> &&bytes, int index)
+/* copies the n bytes at p (a program's stream, GDI font data); n comes from the program (up to 2 GiB), so the copy is a
+ * checked malloc: a vector would abort the process on OOM under -fno-exceptions */
+std::shared_ptr<FaceData> open_face_memory(const void *p, size_t n, int index, HRESULT *out_hr = nullptr)
 {
-    if (index < 0) return nullptr;
+    if (index < 0 || !p || !n) return nullptr;
     auto d = std::make_shared<FaceData>();
-    d->memory = std::move(bytes);
-    if (FT_Init_FreeType(&d->lib) || FT_New_Memory_Face(d->lib, d->memory.data(), (FT_Long)d->memory.size(), index, &d->face)) {
+    if (!(d->memory = (uint8_t *)malloc(n))) {
+        if (out_hr) *out_hr = E_OUTOFMEMORY;
+        return nullptr;
+    }
+    memcpy(d->memory, p, n);
+    if (FT_Init_FreeType(&d->lib) || FT_New_Memory_Face(d->lib, d->memory, (FT_Long)n, index, &d->face)) {
         d->face = NULL;
         return nullptr;
     }
@@ -506,8 +513,18 @@ struct LocalLoader final : tt::Com<LocalLoader, IDWriteLocalFontFileLoader> {
 LocalLoader local_loader;
 
 /* built-in memory loader for GDI AddFontMemResourceEx fonts opened via CreateFontFaceFromHdc */
+struct MemBlob {   /* checked malloc: GDI font data can be up to 2 GiB */
+    uint8_t *p = nullptr;
+    size_t n = 0;
+    MemBlob() = default;
+    MemBlob(const MemBlob &) = delete;
+    MemBlob &operator=(const MemBlob &) = delete;
+    ~MemBlob() { free(p); }
+    uint8_t *data() const { return p; }
+    size_t size() const { return n; }
+};
 struct GdiMemStream final : tt::Com<GdiMemStream, IDWriteFontFileStream> {
-    std::shared_ptr<std::vector<uint8_t>> bytes;
+    std::shared_ptr<MemBlob> bytes;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWriteFontFileStream }); }
     HRESULT WINAPI ReadFileFragment(const void **start, UINT64 off, UINT64 n, void **ctx) override
     {
@@ -524,11 +541,11 @@ struct GdiMemStream final : tt::Com<GdiMemStream, IDWriteFontFileStream> {
 struct GdiMemLoader final : tt::Com<GdiMemLoader, IDWriteFontFileLoader> {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     uint32_t next_id = 1;
-    std::unordered_map<uint32_t, std::weak_ptr<std::vector<uint8_t>>> entries;
+    std::unordered_map<uint32_t, std::weak_ptr<MemBlob>> entries;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWriteFontFileLoader }); }
     ULONG WINAPI AddRef() override { return 2; }
     ULONG WINAPI Release() override { return 1; }
-    uint32_t add(const std::shared_ptr<std::vector<uint8_t>> &data)
+    uint32_t add(const std::shared_ptr<MemBlob> &data)
     {
         tt::ScopedLock l(lock);
         if (entries.size() > 64) {
@@ -547,7 +564,7 @@ struct GdiMemLoader final : tt::Com<GdiMemLoader, IDWriteFontFileLoader> {
         if (!key || size != sizeof(uint32_t) || !tt_mem_readable(key, sizeof(uint32_t))) return E_INVALIDARG;
         uint32_t id = 0;
         memcpy(&id, key, sizeof id);
-        std::shared_ptr<std::vector<uint8_t>> data;
+        std::shared_ptr<MemBlob> data;
         {
             tt::ScopedLock l(lock);
             auto it = entries.find(id);
@@ -568,7 +585,7 @@ struct FontFile final : tt::Com<FontFile, IDWriteFontFile> {
     std::vector<uint8_t> key;
     tt::ComPtr<IDWriteFontFileLoader> loader;   /* null: the local loader */
     std::string unix_path;                       /* local files */
-    std::shared_ptr<std::vector<uint8_t>> mem_pin; /* keeps GdiMemLoader entry alive */
+    std::shared_ptr<MemBlob> mem_pin; /* keeps GdiMemLoader entry alive */
     FontFile() { font_file_vtable.store(*(void *const *)static_cast<IDWriteFontFile *>(this), std::memory_order_relaxed); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWriteFontFile, &IID_TitaniaFontFile }); }
     HRESULT WINAPI GetReferenceKey(const void **k, UINT32 *size) override { if (!k || !size) return E_INVALIDARG; *k = key.data(); *size = (UINT32)key.size(); return S_OK; }
@@ -592,13 +609,13 @@ struct FontFile final : tt::Com<FontFile, IDWriteFontFile> {
             return nullptr;
         }
         UINT64 size = 0; const void *p = NULL; void *ctx = NULL;
-        std::vector<uint8_t> bytes;
+        std::shared_ptr<FaceData> d;
         if (!s->GetFileSize(&size) && size && size <= (UINT64)INT32_MAX && !s->ReadFileFragment(&p, 0, size, &ctx) && p) {
-            bytes.assign((const uint8_t *)p, (const uint8_t *)p + (size_t)size);
+            d = open_face_memory(p, (size_t)size, index, out_hr);
             s->ReleaseFileFragment(ctx);
         }
         s->Release();
-        return bytes.empty() ? nullptr : open_face_memory(std::move(bytes), index);
+        return d;
     }
     HRESULT WINAPI Analyze(BOOL *supported, int *file_type, int *face_type, UINT32 *faces) override
     {
@@ -654,13 +671,13 @@ std::shared_ptr<FaceData> open_font_file_face(IDWriteFontFile *file, int index, 
         return nullptr;
     }
     UINT64 size = 0; const void *p = NULL; void *ctx = NULL;
-    std::vector<uint8_t> bytes;
+    std::shared_ptr<FaceData> d;
     if (!s->GetFileSize(&size) && size && size <= (UINT64)INT32_MAX && !s->ReadFileFragment(&p, 0, size, &ctx) && p) {
-        bytes.assign((const uint8_t *)p, (const uint8_t *)p + (size_t)size);
+        d = open_face_memory(p, (size_t)size, index, out_hr);
         s->ReleaseFileFragment(ctx);
     }
     s->Release();
-    return bytes.empty() ? nullptr : open_face_memory(std::move(bytes), index);
+    return d;
 }
 IDWriteFontFile *local_file(const std::string &unix_path)
 {
@@ -2224,10 +2241,13 @@ struct GdiInterop final : tt::Com<GdiInterop, IDWriteGdiInterop1> {
         if (g.GetFontData) {
             DWORD sz = g.GetFontData(dc, 0, 0, NULL, 0);
             if (sz != 0 && sz != 0xFFFFFFFFu && sz <= (DWORD)INT32_MAX) {
-                auto data = std::make_shared<std::vector<uint8_t>>(sz);
-                if (g.GetFontData(dc, 0, 0, data->data(), sz) == sz) {
-                    std::vector<uint8_t> copy = *data;
-                    auto fd = open_face_memory(std::move(copy), 0);
+                auto data = std::make_shared<MemBlob>();
+                if (!(data->p = (uint8_t *)malloc(sz))) return E_OUTOFMEMORY;
+                data->n = sz;
+                if (g.GetFontData(dc, 0, 0, data->p, sz) == sz) {
+                    HRESULT fhr = S_OK;
+                    auto fd = open_face_memory(data->p, sz, 0, &fhr);
+                    if (FAILED(fhr)) return fhr;
                     if (fd) {
                         auto *ff = new (std::nothrow) FontFile();
                         if (!ff) return E_OUTOFMEMORY;

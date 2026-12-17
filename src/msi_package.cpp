@@ -441,11 +441,11 @@ struct Formatter {
                     out += s.substr(i);
                     break;
                 }
-                int depth = 0; size_t j = i;
+                int nest = 0; size_t j = i;
                 for (; j < s.size(); j++) {
                     if (pkg_pass && s[j] == u'\\' && j + 1 < s.size() && j > i && s[j - 1] == u'[') { j++; continue; }
-                    if (s[j] == u'[') depth++;
-                    else if (s[j] == u']' && !--depth) break;
+                    if (s[j] == u'[') nest++;
+                    else if (s[j] == u']' && !--nest) break;
                 }
                 if (j >= s.size()) { out += s.substr(i); break; }
                 /* if a '{' appears inside [...], emit up to '{' literally and resume at '{' */
@@ -527,6 +527,10 @@ struct Cond {
     const ustr &s;
     size_t i = 0;
     bool err = false;
+    /* '(' and NOT depth: msi.dll's yacc parser has a bounded stack and fails deeper conditions with MSICONDITION_ERROR;
+     * a '(' costs ~550 bytes of stack here, so 150 (yacc's classic YYMAXDEPTH) stays under 100 KiB; real ones nest < 10 */
+    unsigned nest = 0;
+    static constexpr unsigned MAX_NEST = 150;
     void ws() { while (i < s.size() && (s[i] == u' ' || s[i] == u'\t' || s[i] == u'\r' || s[i] == u'\n')) i++; }
     bool kw(const char *k)
     {
@@ -619,11 +623,22 @@ struct Cond {
     }
     bool factor()
     {
-        if (kw("NOT")) return !factor();
+        unsigned nots = 0;
+        while (kw("NOT")) nots++;
+        if (nots > MAX_NEST - nest) { err = true; return false; }
+        nest += nots;
+        bool r = operand();
+        nest -= nots;
+        return (nots & 1) != r;
+    }
+    bool operand()
+    {
         ws();
         if (i < s.size() && s[i] == u'(') {
+            if (++nest > MAX_NEST) { err = true; return false; }
             i++;
             bool r = expr();
+            nest--;
             ws();
             if (i >= s.size() || s[i] != u')') { err = true; return false; }
             i++;
@@ -670,14 +685,10 @@ int Package::eval_condition(const ustr &c)
 
 void Package::resolve_dirs()
 {
-    std::function<void(const ustr &)> res = [&](const ustr &id) {
-        auto it = dirs.find(id);
-        if (it == dirs.end() || it->second.resolved || it->second.busy) return;
-        Dir &d = it->second;
-        d.busy = true;
+    /* resolves one row whose parent is already resolved (or busy: a cycle, or missing) */
+    auto one = [&](const ustr &id, Dir &d) {
         auto pv = props.find(id);
         bool root = d.parent.empty() || d.parent == id;
-        if (!root) res(d.parent);
         ustr src_parent, tgt_parent;
         if (!root) { tgt_parent = dirs[d.parent].target; src_parent = dirs[d.parent].source; }
         else {
@@ -711,7 +722,18 @@ void Package::resolve_dirs()
         d.busy = false;
         if (costed) props[id] = d.target;
     };
-    for (auto &kv : dirs) res(kv.first);
+    /* iterative: a crafted Directory table can chain thousands of rows; busy stops cycles */
+    std::vector<std::map<ustr, Dir>::iterator> chain;
+    for (auto top = dirs.begin(); top != dirs.end(); ++top) {
+        for (auto it = top; it != dirs.end() && !it->second.resolved && !it->second.busy;) {
+            it->second.busy = true;
+            chain.push_back(it);
+            const ustr &parent = it->second.parent;
+            if (parent.empty() || parent == it->first) break;
+            it = dirs.find(parent);
+        }
+        for (; !chain.empty(); chain.pop_back()) one(chain.back()->first, chain.back()->second);
+    }
     dirs_resolved = true;
 }
 ustr Package::target_path(const ustr &dir)

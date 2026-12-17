@@ -503,7 +503,7 @@ struct FaceData {
     FT_Library lib = NULL;
     FT_Face face = NULL;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    std::vector<uint8_t> memory;   /* custom-loaded files */
+    uint8_t *memory = nullptr;     /* custom-loaded files: malloc'd copy, freed after the face */
     /* the shaper's font object (src/dwrite_text.cpp), created on first use; its table callback
      * takes `lock`, so it is never created or used with `lock` held */
     std::atomic<void *> shaper{ nullptr };

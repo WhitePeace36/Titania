@@ -1267,6 +1267,28 @@ static ULONG make_ico(BYTE *out, const int *sizes, const DWORD *colour, int n)
     }
     return off;
 }
+/* animated GIF, disposal 3 (restore previous): frame 1 paints (0,0) green and is undone before frame 2 paints (1,0) blue */
+static void test_gif_restore_previous(void)
+{
+    static const GUID dim_time = { 0x6aedbd6d, 0x3fb5, 0x418a, { 0x83, 0xa6, 0x7f, 0x45, 0x22, 0x9d, 0xc8, 0x72 } };
+    static const BYTE gif[] = {
+        'G', 'I', 'F', '8', '9', 'a', 2, 0, 1, 0, 0x91, 0, 0,
+        0, 0, 0, 0xff, 0, 0, 0, 0xff, 0, 0, 0, 0xff,                                   /* black red green blue */
+        0x21, 0xf9, 4, 0x04, 10, 0, 0, 0, 0x2c, 0, 0, 0, 0, 2, 0, 1, 0, 0, 2, 2, 0x4c, 0x0a, 0,   /* keep: red red */
+        0x21, 0xf9, 4, 0x0c, 10, 0, 0, 0, 0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x54, 0x01, 0,   /* restore: green */
+        0x21, 0xf9, 4, 0x04, 10, 0, 0, 0, 0x2c, 1, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x5c, 0x01, 0,   /* keep: blue */
+        0x3b };
+    GpBitmap *b = load_strict(gif, sizeof gif, TRUE);
+    if (!b) return;
+    UINT frames = 0;
+    EXPECT(GdipImageGetFrameCount((GpImage *)b, &dim_time, &frames), Ok);
+    CHECK(frames == 3);
+    EXPECT(GdipImageSelectActiveFrame((GpImage *)b, &dim_time, 1), Ok);
+    CHECK(pixel(b, 0, 0) == 0xff00ff00 && pixel(b, 1, 0) == 0xffff0000);
+    EXPECT(GdipImageSelectActiveFrame((GpImage *)b, &dim_time, 2), Ok);
+    CHECK(pixel(b, 0, 0) == 0xffff0000 && pixel(b, 1, 0) == 0xff0000ff);
+    GdipDisposeImage((GpImage *)b);
+}
 static void test_frame_busy(void)
 {
     static BYTE ico[2 * (40 + 32 * 32 * 4 + 4 * 32) + 64];
@@ -4512,6 +4534,7 @@ int main(void)
     test_matrix();
     test_stream_stat();
     test_frame_busy();
+    test_gif_restore_previous();
     test_icon_mask();
     test_text_extremes();
     test_long_polyline();

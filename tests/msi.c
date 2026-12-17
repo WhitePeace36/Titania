@@ -4196,6 +4196,78 @@ static void test_parser_and_cab_safety(void)
     }
 }
 
+/* nesting a program or a crafted package controls formats or fails cleanly, never overflows the stack: [[[..]]] in a
+ * formatted string, ((( and NOT NOT in a condition, a long Directory parent chain */
+static void test_deep_nesting(const char *pkg)
+{
+    enum { N = 5000, DIRS = 4000 };
+    WCHAR *s = malloc((2 * N + 2) * sizeof(WCHAR)), *out = malloc((2 * N + 2) * sizeof(WCHAR));
+    char p[MAX_PATH], want[MAX_PATH], got[MAX_PATH], id[16], parent[16];
+    MSIHANDLE h = 0, db = 0;
+    CHECK(s && out);
+    if (!s || !out) goto out;
+    CHECKR(MsiOpenPackageA(pkg, &h), 0);
+    if (h) {
+        for (int i = 0; i < N; i++) { s[i] = '['; s[N + 1 + i] = ']'; }
+        s[N] = 'x'; s[2 * N + 1] = 0;
+        MSIHANDLE r = MsiCreateRecord(1);
+        CHECKR(MsiRecordSetStringW(r, 0, s), 0);
+        DWORD n = 2 * N + 2;
+        CHECKR(MsiFormatRecordW(h, r, out, &n), 0);
+        MsiCloseHandle(r);
+        int k = 0;
+        for (int i = 0; i < 2000; i++) s[k++] = '(';
+        s[k++] = '1';
+        for (int i = 0; i < 2000; i++) s[k++] = ')';
+        s[k] = 0;
+        CHECK(MsiEvaluateConditionW(h, s) == MSICONDITION_ERROR);
+        k = 0;
+        for (int i = 0; i < 2000; i++) { memcpy(s + k, L"NOT ", 4 * sizeof(WCHAR)); k += 4; }
+        s[k++] = '1'; s[k] = 0;
+        CHECK(MsiEvaluateConditionW(h, s) == MSICONDITION_ERROR);
+        /* shallow nesting still evaluates */
+        k = 0;
+        for (int i = 0; i < 20; i++) s[k++] = '(';
+        memcpy(s + k, L"NOT NOT 1", 10 * sizeof(WCHAR)); k += 9;
+        for (int i = 0; i < 20; i++) s[k++] = ')';
+        s[k] = 0;
+        CHECK(MsiEvaluateConditionW(h, s) == MSICONDITION_TRUE);
+        CHECK(MsiEvaluateConditionW(h, L"NOT (NOT (NOT 1))") == MSICONDITION_FALSE);
+        MsiCloseHandle(h);
+    }
+    /* D0000 <- D0001 <- ... <- D3999 <- TARGETDIR: the first row resolved has the whole chain above it */
+    path(p, "deepdir.msi");
+    DeleteFileA(p);
+    CHECKR(MsiOpenDatabaseA(p, MSIDBOPEN_CREATE, &db), 0);
+    create_schema(db);
+    sql(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductCode', '{8E5B0C4A-1F2D-4E3B-9A7C-1D2E3F4051D3}')");
+    sql(db, "INSERT INTO `Directory` (`Directory`, `Directory_Parent`, `DefaultDir`) VALUES ('TARGETDIR', '', 'SourceDir')");
+    for (int i = 0; i < DIRS; i++) {
+        snprintf(id, sizeof id, "D%04d", i);
+        if (i + 1 < DIRS) snprintf(parent, sizeof parent, "D%04d", i + 1); else strcpy(parent, "TARGETDIR");
+        CHECKR(sqlf(db, "INSERT INTO `Directory` (`Directory`, `Directory_Parent`, `DefaultDir`) VALUES ('%s', '%s', '.')", id, parent), 0);
+    }
+    set_suminfo(db, "Intel;1033", "{9A000000-0000-0000-0000-0000000000D3}", 2);
+    CHECKR(MsiDatabaseCommit(db), 0);
+    MsiCloseHandle(db);
+    h = 0;
+    CHECKR(MsiOpenPackageA(p, &h), 0);
+    if (h) {
+        CHECKR(MsiDoActionA(h, "CostInitialize"), 0);
+        CHECKR(MsiDoActionA(h, "CostFinalize"), 0);
+        DWORD n = sizeof want;
+        CHECKR(MsiGetTargetPathA(h, "TARGETDIR", want, &n), 0);
+        n = sizeof got;
+        CHECKR(MsiGetTargetPathA(h, "D0000", got, &n), 0);
+        CHECK(!_stricmp(got, want));   /* '.' everywhere: every row is TARGETDIR */
+        MsiCloseHandle(h);
+    }
+    DeleteFileA(p);
+out:
+    free(s);
+    free(out);
+}
+
 static void test_sql_pk_and_join_fastpaths(void)
 {
     MSIHANDLE db = 0, view = 0, rec = 0, prm = 0;
@@ -5198,6 +5270,7 @@ int main(int argc, char **argv)
     test_package_log_live(pkg);
     test_update_duplicate_key();
     test_parser_and_cab_safety();
+    test_deep_nesting(pkg);
     test_sql_pk_and_join_fastpaths();
     test_loadperf();
     test_newdev();
