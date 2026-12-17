@@ -371,7 +371,7 @@ enum { A_BIND = 0x03, A_LISTEN = 0x0B, A_RECV = 0x17, A_SEND = 0x1F, A_POLL = 0x
 /* { unknown, address }: what is wrong with the arguments fails the call, anything else completes the request */
 static NTSTATUS afd_bind(sref &r, const BYTE *in, ULONG inl, void *out, ULONG outl, ULONG *info, bool *completes)
 {
-    const int need = r.s->family == AF_INET6 ? 28 : 16;
+    const int need = r.s->family == AF_INET6 ? 28 : r.s->family == AF_INET ? 16 : 2;   /* (AF_UNIX: unnamed, autobind) */
     if (inl < 4 + 2) return STATUS_INVALID_PARAMETER;
     USHORT fam;
     memcpy(&fam, in + 4, sizeof fam);
@@ -379,15 +379,23 @@ static NTSTATUS afd_bind(sref &r, const BYTE *in, ULONG inl, void *out, ULONG ou
     if (outl < (ULONG)need) return STATUS_INVALID_PARAMETER;
     sockaddr_storage ss;
     socklen_t n = addr_in(in + 4, (int)inl - 4, &ss);
+    un_host uh;
+    if (ss.ss_family == AF_UNIX && un_path_in(ss, n, &uh)) return (NTSTATUS)0xC0000141;   /* STATUS_INVALID_ADDRESS */
+    auto *a6 = (sockaddr_in6 *)&ss;   /* a link-local zone no interface has: checked first, as bind() does */
+    if (ss.ss_family == AF_INET6 && IN6_IS_ADDR_LINKLOCAL(&a6->sin6_addr) && unbound(r.s, r.fd) && !(a6->sin6_scope_id = link_local_zone(a6->sin6_addr, a6->sin6_scope_id))) {
+        *completes = true;
+        return (NTSTATUS)0xC0000207;   /* STATUS_INVALID_ADDRESS_COMPONENT (WSAEADDRNOTAVAIL) */
+    }
     int e = bind(r.fd, (sockaddr *)&ss, n) ? errno : 0;
     if (e == EINVAL) return (NTSTATUS)0xC0000238;   /* STATUS_ADDRESS_ALREADY_ASSOCIATED */
     *completes = true;
     if (e) return (NTSTATUS)(e == EADDRINUSE ? 0xC0000043 /* STATUS_SHARING_VIOLATION */ : e == EADDRNOTAVAIL ? 0xC0000207 /* STATUS_INVALID_ADDRESS_COMPONENT */ : errno_status(e));
     mark_bound(r.s, r.fd);
+    if (ss.ss_family == AF_UNIX) un_path_set(r.s, uh, false);
     socklen_t l = sizeof ss;
     if (!getsockname(r.fd, (sockaddr *)&ss, &l)) {
         char b[sizeof ss]; int bl = sizeof b;
-        addr_out(&ss, l, b, &bl);
+        addr_out(&ss, l, b, &bl, &r.s->un_name);
         if ((ULONG)bl > outl) bl = (int)outl;
         memcpy(out, b, (size_t)bl); *info = (ULONG)bl;
     }
@@ -400,7 +408,7 @@ static NTSTATUS afd_getsockname(sref &r, void *out, ULONG outl, ULONG *info)
     bool unbound = ss.ss_family == AF_INET ? !((sockaddr_in *)&ss)->sin_port : ss.ss_family == AF_INET6 && !((sockaddr_in6 *)&ss)->sin6_port;
     if (unbound) return STATUS_INVALID_PARAMETER;
     char b[sizeof ss]; int bl = sizeof b;
-    addr_out(&ss, l, b, &bl);
+    addr_out(&ss, l, b, &bl, &r.s->un_name);
     if (outl < (ULONG)bl) return (NTSTATUS)0xC0000023;   /* STATUS_BUFFER_TOO_SMALL */
     memcpy(out, b, (size_t)bl); *info = (ULONG)bl;
     return 0;

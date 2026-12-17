@@ -254,10 +254,15 @@ WINAPI int tt_ws2::tt_bind(SOCKET h, const void *a, int len)
     if (len < min_len) return fault();
     if (wf && hf != r.s->family) { set_wsa(WSAEAFNOSUPPORT); return SOCKET_ERROR; }
     sockaddr_storage ss; socklen_t n = addr_in(a, len, &ss);
+    un_host uh;
+    if (ss.ss_family == AF_UNIX) if (int e = un_path_in(ss, n, &uh)) { set_wsa(e); return SOCKET_ERROR; }
     if (ss.ss_family == AF_INET6) {
-        const auto *a6 = (const sockaddr_in6 *)&ss;
+        auto *a6 = (sockaddr_in6 *)&ss;
         if (a6->sin6_scope_id && !IN6_IS_ADDR_LINKLOCAL(&a6->sin6_addr) && a6->sin6_addr.s6_addr[0] != 0xFF) {
             set_wsa(WSAEADDRNOTAVAIL); return SOCKET_ERROR;
+        }
+        if (IN6_IS_ADDR_LINKLOCAL(&a6->sin6_addr) && unbound(r.s, r.fd)) {   /* (a bound socket: the host's WSAEINVAL) */
+            if (!(a6->sin6_scope_id = link_local_zone(a6->sin6_addr, a6->sin6_scope_id))) { set_wsa(WSAEADDRNOTAVAIL); return SOCKET_ERROR; }
         }
     }
     if (bind(r.fd, (sockaddr *)&ss, n)) {
@@ -273,6 +278,7 @@ WINAPI int tt_ws2::tt_bind(SOCKET h, const void *a, int len)
     }
     mark_bound(r.s, r.fd);
     if (emu_get(r.s, 0xFFFF, ~0x0004)) excl_bind_add(r.s, r.fd, ss);
+    if (ss.ss_family == AF_UNIX) un_path_set(r.s, uh, false);
     return wsa_ok(0);
 }
 static WINAPI int tt_listen(SOCKET h, int backlog)
@@ -348,6 +354,7 @@ static WINAPI SOCKET accept_common(SOCKET h, void *a, int *len, accept_cond_t co
     tt_sock *ns = o->u.file.sock;
     ns->state = ST_CONNECTED; ns->connected_at = time(nullptr);
     ns->peer = ss; ns->peer_len = n;
+    if (r.s->family == AF_UNIX) un_name_inherit(ns, r.s);   /* its local name: the listener's */
     ns->sync_io = r.s->sync_io;   /* the listening socket's attributes */
     ns->snd_ms = r.s->snd_ms; ns->rcv_ms = r.s->rcv_ms;
     pthread_mutex_lock(&r.s->m);   /* the accepted socket inherits WSAEventSelect / WSAAsyncSelect and options */
@@ -397,6 +404,22 @@ __attribute__((noinline)) void tt_ws_fmt_peer(const sockaddr_storage &ss, char *
         out[0] = 0;
     }
 }
+/* a ConnectEx under way: connect() fails with WSAEINVAL then (Wine sock.c test_connecting_socket) */
+bool tt_ws2::connectex_pending(tt_sock *s)
+{
+    tt::ScopedLock l(s->m);
+    for (const sock_op *op : s->wq) if (op->kind == OP_CONNECT) return true;
+    return false;
+}
+/* a connect() nobody waited for (no select, event or poll): take its outcome now if the host has it, so getpeername
+ * and ConnectEx do not see a connecting state that ended (bug: the old target, ConnectEx WSAEINVAL). A ConnectEx's own
+ * completion is left to the reactor. */
+void tt_ws2::settle_connect(tt_sock *s, int fd)
+{
+    if (__atomic_load_n(&s->state, __ATOMIC_ACQUIRE) != ST_CONNECTING || connectex_pending(s)) return;
+    pollfd pf = { fd, POLLOUT, 0 };
+    if (poll(&pf, 1, 0) > 0) finish_connecting(s, (uint32_t)pf.revents);
+}
 static WINAPI int tt_connect(SOCKET h, const void *a, int len)
 {
     sref r; if (!r.get(h)) return SOCKET_ERROR;
@@ -418,7 +441,10 @@ static WINAPI int tt_connect(SOCKET h, const void *a, int len)
     }
     if (r.s->state == ST_LISTENING || __atomic_load_n(&r.s->accept_pending, __ATOMIC_ACQUIRE)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }   /* bug: Linux says EISCONN */
     if (r.s->type == SOCK_STREAM && r.s->state == ST_CONNECTED) { set_wsa(WSAEISCONN); return SOCKET_ERROR; }   /* Linux non-blocking connect returns 0 once after async completion */
+    if (__atomic_load_n(&r.s->state, __ATOMIC_ACQUIRE) == ST_CONNECTING && connectex_pending(r.s)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }   /* (a second connect() is WSAEALREADY) */
     sockaddr_storage ss; socklen_t n = addr_in(a, len, &ss);
+    un_host uh;
+    if (ss.ss_family == AF_UNIX) if (int e = un_path_in(ss, n, &uh)) { set_wsa(e); return SOCKET_ERROR; }
     if (__atomic_load_n(&r.s->state, __ATOMIC_ACQUIRE) == ST_FRESH) {
         pthread_mutex_lock(&r.s->m);
         __atomic_store_n(&r.s->errs[4], 0, __ATOMIC_RELEASE); r.s->connect_err = 0; r.s->peek_err = 0;
@@ -428,7 +454,7 @@ static WINAPI int tt_connect(SOCKET h, const void *a, int len)
     int rc = sock_connect(r.s, r.fd, (sockaddr *)&ss, n);
     if (!rc) {
         if (ss.ss_family == AF_UNSPEC) set_state(r.s, ST_FRESH);
-        else { reenable(r.s, WS_FD_CONNECT | WS_FD_WRITE, true); set_connected(r.s); }
+        else { if (ss.ss_family == AF_UNIX) un_path_set(r.s, uh, true); reenable(r.s, WS_FD_CONNECT | WS_FD_WRITE, true); set_connected(r.s); }
         return wsa_ok(0);
     }
     if (errno != EINPROGRESS) {
@@ -450,7 +476,10 @@ static WINAPI int tt_connect(SOCKET h, const void *a, int len)
         errno = e;
         return fail();
     }
+    if (ss.ss_family == AF_UNIX) un_path_set(r.s, uh, true);
     reenable(r.s, WS_FD_CONNECT | WS_FD_WRITE, true);
+    /* getpeername names the target while connecting (not for ConnectEx); saved first: the reactor may end the attempt at once */
+    if (r.s->type == SOCK_STREAM) { tt::ScopedLock l(r.s->m); r.s->peer = ss; r.s->peer_len = n; }
     set_state(r.s, ST_CONNECTING);
     if (tt_debug) { char b[80] = ""; int e = errno; tt_ws_fmt_peer(ss, b, sizeof b); TT_TRACE("connect(%p fd %d family %d %s): in progress, event select mask %#x armed %#x\n", (void *)h, r.fd, ss.ss_family, b, (unsigned)r.s->mask, r.s->armed); errno = e; }
     if (r.s->nonblock) { set_wsa(WSAEWOULDBLOCK); return SOCKET_ERROR; }
@@ -554,7 +583,7 @@ static WINAPI int tt_getsockname(SOCKET h, void *a, int *len)
         set_wsa(WSAEINVAL); return SOCKET_ERROR;
     }
     if (ss.ss_family == AF_UNIX && n <= (socklen_t)offsetof(sockaddr_un, sun_path)) n = sizeof(sockaddr_un);
-    addr_out(&ss, n, a, len);
+    addr_out(&ss, n, a, len, &r.s->un_name);
     return wsa_ok(0);
 }
 static WINAPI int tt_getpeername(SOCKET h, void *a, int *len)
@@ -564,16 +593,17 @@ static WINAPI int tt_getpeername(SOCKET h, void *a, int *len)
     if (getpeername(r.fd, (sockaddr *)&ss, &n)) {
         int e = errno;
         if (e == ENOTCONN && r.s->type == SOCK_STREAM) {
+            settle_connect(r.s, r.fd);   /* a failed connect() nobody waited for: WSAENOTCONN, not its target */
             pthread_mutex_lock(&r.s->m);
-            bool has = r.s->state == ST_CONNECTED && r.s->peer_len > 0;
+            bool has = (r.s->state == ST_CONNECTED || r.s->state == ST_CONNECTING) && r.s->peer_len > 0;
             if (has) { ss = r.s->peer; n = r.s->peer_len; }
             pthread_mutex_unlock(&r.s->m);
             if (!has) { errno = e; return fail(); }
         } else { errno = e; return fail(); }
     }
     if (!addr_buf_ok(a, len, r.s->family)) return fault();
-    if (ss.ss_family == AF_UNIX) n = sizeof(sockaddr_un);
-    addr_out(&ss, n, a, len);
+    if (ss.ss_family == AF_UNIX) n = sizeof(sockaddr_un);   /* Windows reports the whole structure */
+    addr_out(&ss, n, a, len, &r.s->un_peer, true);
     return wsa_ok(0);
 }
 
@@ -921,7 +951,7 @@ static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int le
     bool dword_only = ((d->flags & OF_GET_DWORD) != 0) || ((d->flags & OF_TCP4_UDP1) && r.s->type == SOCK_STREAM);
     int v = 0;
     if (len <= 0) {
-        if (sol_bool || (kind == K_RAW && len == 0)) {
+        if (sol_bool || (len == 0 && (kind == K_RAW || (d->flags & OF_GET_ZERO)))) {   /* OF_GET_ZERO: the empty value getsockopt reads back */
             /* Win11 still takes a BOOL's first byte when optlen is 0 */
             v = sol_bool && !len && user_readable(val, 1) ? *(const unsigned char *)val != 0 : 0;
         } else if (len < 0 && level == 0xFFFF && !byte_bool && (dword_only || opt == 0x0080 /* SO_LINGER */)) {
@@ -1185,6 +1215,7 @@ static int getsockopt_impl(SOCKET h, int level, int opt, char *val, int *len)
                         r.s->connect_err = he;
                         __atomic_store_n(&r.s->errs[4], v, __ATOMIC_RELEASE);
                         __atomic_store_n(&r.s->state, ST_FRESH, __ATOMIC_RELEASE);
+                        r.s->peer_len = 0;   /* (connect() kept the target for getpeername) */
                         r.s->afd_mute = 0;
                         update_interest(r.s);
                     }

@@ -22,6 +22,7 @@
 #include <sys/syscall.h>
 #include <sys/sendfile.h>
 #include <sys/uio.h>
+#include <sys/un.h>
 #include <linux/errqueue.h>
 #include <linux/futex.h>
 #include <ifaddrs.h>
@@ -177,6 +178,7 @@ struct alignas(64) tt_sock {
     tt_object *accept_listener = nullptr;      /* listener holding an in-flight AcceptEx targeting this socket (m; holds ref) */
     int reset_err = 0;                         /* atomic: TCP RST seen (persists past Linux SO_ERROR/EOF clear) */
     sockaddr_storage peer = {}; socklen_t peer_len = 0;   /* saved connected peer address (m; persists after peer closes) */
+    std::string un_name, un_peer;              /* AF_UNIX: the Windows path bound / connected to (ws2_32.cpp un_lock) */
     uint8_t rcv_opts = 0;                      /* IP_RECVTOS 1, IP_RECVECN 2, IPV6_RECVTCLASS 4, IPV6_RECVECN 8: which control messages to make */
     uint32_t armed = 0;                        /* active epoll mask (0 when disarmed by EPOLLONESHOT/MOD) */
     uint32_t afd_want = 0;                     /* atomic: the epoll events AFD polls need, 0: none */
@@ -273,7 +275,16 @@ bool afd_cancel(tt_object *o, void *ov, tt_thread *only);
 void abort_waiters_locked(tt_sock *s);
 bool addr_buf_ok(void *wa, int *wlen, int family);
 socklen_t addr_in(const void *wa, int len, sockaddr_storage *out);
-void addr_out(const sockaddr_storage *a, socklen_t alen, void *wa, int *wlen);
+/* un_own: an AF_UNIX socket's own name record (tt_sock un_name/un_peer); un_whole: report the whole sockaddr_un */
+void addr_out(const sockaddr_storage *a, socklen_t alen, void *wa, int *wlen, const std::string *un_own = nullptr, bool un_whole = false);
+/* AF_UNIX: un_path_in turns the Windows path in ss's sun_path into its host path, in place (h->dirfd: held open
+ * while bind/connect resolve /proc/self/fd/<dirfd>/<name>); 0 or a WSA error. un_path_set records the bound name
+ * (peer: the connect target) on s. a and len are set only for a named path (no zeroing on IP binds and connects) */
+struct un_host { sockaddr_un a; socklen_t len; int dirfd = -1; char win[sizeof a.sun_path]; un_host() { win[0] = 0; } ~un_host() { if (dirfd >= 0) close(dirfd); } };
+int un_path_in(sockaddr_storage &ss, socklen_t &n, un_host *h);
+void un_path_set(tt_sock *s, const un_host &h, bool peer);
+void un_name_inherit(tt_sock *to, const tt_sock *from);
+uint32_t link_local_zone(const in6_addr &a, uint32_t want);   /* 0: no interface (with zone want) has it */
 int host_connect(int fd, const sockaddr *a, socklen_t n);
 int sock_connect(tt_sock *s, int fd, const sockaddr *a, socklen_t n);
 tt_sock *adopt(tt_object *o);
@@ -328,6 +339,8 @@ void set_bufs(sock_op *op, const WSABUF *b, DWORD n);
 void set_connected(tt_sock *s);
 int connect_result_locked(tt_sock *s);
 int finish_connecting(tt_sock *s, uint32_t revents);
+bool connectex_pending(tt_sock *s);
+void settle_connect(tt_sock *s, int fd);
 void complete_connecting(tt_sock *s);
 void set_state(tt_sock *s, int state);
 void set_wsa(int e);
