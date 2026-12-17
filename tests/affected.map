@@ -2892,3 +2892,8 @@ src/gdiplus_path.cpp       ^(gdiplus|gdiplusext|wave_1044_sweep83_84)\b
 src/gdiplus_region.cpp     ^(gdiplus|gdiplusext|wave_900|wave_1044_sweep83_84)\b
 src/gdiplus_text.cpp       ^(gdiplus|wave_1044_sweep83_84)\b
 src/dwrite_layout.cpp      ^(dwrite|wave_1009_sweep59_60|wave_1033_dwrite_textlayout123|wave_1044_sweep83_84)\b
+# wave_1051: Win11 26100 Sweep 83/84 job limits/UI restrictions, LookupAccountName/Sid
+tests/wave_1051_sweep83_84_job_sd.c ^wave_1051_sweep83_84_job_sd\b
+src/spawn.cpp             ^wave_1051_sweep83_84_job_sd\b
+src/security_sd.cpp       ^wave_1051_sweep83_84_job_sd\b
+src/security_internal.h   ^wave_1051_sweep83_84_job_sd\b

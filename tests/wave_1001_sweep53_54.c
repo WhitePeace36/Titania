@@ -254,7 +254,7 @@ static void test_job(void)
     CHECK(QueryInformationJobObject(job, JobObjectBasicLimitInformation, &q, sizeof q.BasicLimitInformation, NULL) &&
           q.BasicLimitInformation.LimitFlags == 0x20 && q.BasicLimitInformation.PriorityClass == NORMAL_PRIORITY_CLASS,
           "pc %lX", q.BasicLimitInformation.PriorityClass);
-    /* an extended set replaces the flags, keeps the priority class, stores the process memory limit (the job one only with its flag) */
+    /* an extended set replaces the flags, resets the priority class to NORMAL (no flag), stores the process memory limit (the job one only with its flag) */
     memset(&xi, 0, sizeof xi);
     xi.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
     xi.JobMemoryLimit = (SIZE_T)1 << 31;

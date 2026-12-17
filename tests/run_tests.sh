@@ -2336,6 +2336,7 @@ par_group clipboard
 run "wave_1053_clip_shm_bridge (Wave 1053: the clipboard between processes without a Wayland seat (/dev/shm): text both ways with CF_TEXT synthesized, EmptyClipboard across processes, three-process copy/read churn without deadlock, ERROR_CLIPBOARD_NOT_OPEN misuse)" "WAVE_1053 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1053_clip_shm_bridge.exe
 par_group ""
 run "wave_1044_sweep83_84 (Wave 1044: Win11 26100 Sweep 83/84 parity: MapDialogRect/SetDlgItemInt, clipboard synthesized slots, Rtl string edges, LSA/SCM, OLE storage and property sets, trackbar/status bar/toolbar/tooltip/up-down, list view groups, GDI+ paths and regions, DirectWrite wrapping/trimming/hit-testing)" "WAVE_1044 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_1044_sweep83_84.exe
+run "wave_1051_sweep83_84_job_sd (Wave 1051: Win11 26100 Sweep 83/84: job SchedulingClass default/privilege, PriorityClass and working-set reset, PRESERVE_JOB_TIME, UI restriction mask and nesting, LookupAccountName cbSid on success, BUILTIN domain SID lookup)" "WAVE_1051 OK" env TITANIA_STRICT=1 ../titania wave_1051_sweep83_84_job_sd.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

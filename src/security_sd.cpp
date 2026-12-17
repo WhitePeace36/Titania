@@ -366,12 +366,12 @@ WINAPI BOOL tt_sec::tt_LookupAccountNameW(const WCHAR *sys, const WCHAR *acct, v
         free(a);
     }
     if (!ok) { tt_set_last_error(1332); return FALSE; }
-    DWORD l = sid_len(s.b); bool small = false;
-    if (!sid || *slen < l) { *slen = l; small = true; } else { memcpy(sid, s.b, l); *slen = l; }
+    DWORD l = sid_len(s.b); bool small = !sid || *slen < l;
     DWORD ld = (DWORD)strlen(d);
     if (!dom || *dlen < ld + 1) { *dlen = ld + 1; small = true; }
     else { for (DWORD i = 0; i <= ld; i++) dom[i] = (WCHAR)(unsigned char)d[i]; *dlen = small ? ld + 1 : ld; }
-    if (small) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (small) { *slen = l; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    memcpy(sid, s.b, l);   /* on success cbSid stays as passed (Win11 26100), only a failure reports the size */
     if (use) *use = t;
     return TRUE;
 }

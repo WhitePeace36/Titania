@@ -61,7 +61,7 @@ const wk known[] = {
     { 70, "WR", 5, { 33 }, 1, "WRITE RESTRICTED", "NT AUTHORITY", 5 },
     { 105, NULL, 5, { 113 }, 1, "Local account", "NT AUTHORITY", 5 },
     { 106, NULL, 5, { 114 }, 1, "Local account and member of Administrators group", "NT AUTHORITY", 5 },
-    { 25, NULL, 5, { 32 }, 1, "BUILTIN", "", 3 },
+    { 25, NULL, 5, { 32 }, 1, "BUILTIN", "BUILTIN", 3 },   /* a domain SID is its own domain (Win11: LookupAccountSid cchDomain 8) */
     { 26, "BA", 5, { 32, 544 }, 2, "Administrators", "BUILTIN", 4 },
     { 27, "BU", 5, { 32, 545 }, 2, "Users", "BUILTIN", 4 },
     { 28, "BG", 5, { 32, 546 }, 2, "Guests", "BUILTIN", 4 },
