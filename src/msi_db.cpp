@@ -669,7 +669,11 @@ UINT Database::open(const ustr &wpath, int m, const ustr &out)
     };
     std::vector<uint8_t> tabs, cols;
     read_tab(u"_Tables", tabs);
-    for (size_t i = 0; i + ref <= tabs.size(); i += ref) table_order.push_back(str_at(tabs.data() + i));
+    for (size_t i = 0; i + ref <= tabs.size(); i += ref) {
+        ustr n = str_at(tabs.data() + i);
+        /* a crafted _Tables naming _Columns made building _Columns recurse without end */
+        if (!system_table(n)) table_order.push_back(n);
+    }
     read_tab(u"_Columns", cols);
     size_t rs = ref * 2 + 4, nrows = cols.size() / rs;
     for (size_t r = 0; r < nrows; r++) {
@@ -696,8 +700,7 @@ UINT Database::open(const ustr &wpath, int m, const ustr &out)
 
 Table *Database::table(const ustr &name)
 {
-    if (name == u"_Tables" || name == u"_Columns" || name == u"_Streams" || name == u"_Storages" ||
-        (name == u"_Property" && pkg_props_cb)) {
+    if (virtual_table(name)) {
         /* virtual tables, rebuilt on each use */
         auto t = std::make_unique<Table>();
         t->name = name;
@@ -733,7 +736,8 @@ Table *Database::table(const ustr &name)
                 return intern(a) < intern(b);
             });
             for (auto &n : names) {
-                Table *x = table(n);
+                /* a virtual table here would be rebuilt, freeing one a join holds (or recurse into _Columns) */
+                Table *x = virtual_table(n) ? nullptr : table(n);
                 if (!x) continue;
                 int colnum = 1;
                 for (size_t i = 0; i < x->cols.size(); i++) {
@@ -1577,11 +1581,19 @@ int max_step(const Expr *e, size_t nt)
     return m;
 }
 
-/* the matching row tuples of a SELECT/UPDATE/DELETE */
-bool select_rows(Database *db, Query &q, const Record *params, std::vector<std::vector<std::shared_ptr<Row>>> &out)
+/* the matching row tuples of a SELECT/UPDATE/DELETE; tabs (if given) gets the FROM tables they belong to */
+bool select_rows(Database *db, Query &q, const Record *params, std::vector<std::vector<std::shared_ptr<Row>>> &out,
+                 std::vector<Table *> *tabs = nullptr)
 {
     Exec x{ db, q, params, {}, {} };
-    for (auto &n : q.from) { Table *t = db->table(n); if (!t) return false; x.tabs.push_back(t); }
+    for (size_t i = 0; i < q.from.size(); i++) {
+        /* a virtual table named twice: a second table() call would free the first build (use after free) */
+        Table *t = nullptr;
+        for (size_t j = 0; j < i && !t; j++) if (q.from[j] == q.from[i]) t = x.tabs[j];
+        if (!t) t = db->table(q.from[i]);
+        if (!t) return false;
+        x.tabs.push_back(t);
+    }
     std::vector<Expr *> conj;
     split_and(q.where.get(), conj);
     size_t nt = x.tabs.size();
@@ -1702,6 +1714,7 @@ bool select_rows(Database *db, Query &q, const Record *params, std::vector<std::
         }
     };
     if (nt) rec(0);
+    if (tabs) *tabs = std::move(x.tabs);
     return true;
 }
 
@@ -1865,15 +1878,16 @@ UINT sql_execute(Database *db, Query &q, const Record *params, std::vector<Ptr<R
     switch (q.kind) {
     case Query::SELECT: {
         std::vector<std::vector<std::shared_ptr<Row>>> rows;
-        if (!select_rows(db, q, params, rows)) return E_BAD_QUERY_SYNTAX;
+        std::vector<Table *> tabs;   /* looked up once: table() rebuilds a virtual table on every call */
+        if (!select_rows(db, q, params, rows, &tabs)) return E_BAD_QUERY_SYNTAX;
         if (!q.order.empty()) {
             std::stable_sort(rows.begin(), rows.end(), [&](const auto &a, const auto &b) {
                 for (auto &c : q.order) {
                     const Field &x = a[c.ti]->v[c.ci], &y = b[c.ti]->v[c.ci];
                     if (x.null() != y.null()) return x.null();
                     if (x.null()) continue;
-                    Table *ot = db->table(q.from[c.ti]);
-                    if (ot && is_string(ot->cols[c.ci].type) && !is_binary(ot->cols[c.ci].type)) {
+                    Table *ot = tabs[c.ti];
+                    if (is_string(ot->cols[c.ci].type) && !is_binary(ot->cols[c.ci].type)) {
                         uint32_t ix = db->intern(x.str()), iy = db->intern(y.str());
                         if (ix != iy) return ix < iy;
                     } else {
@@ -1893,7 +1907,7 @@ UINT sql_execute(Database *db, Query &q, const Record *params, std::vector<Ptr<R
             for (size_t i = 0; i < q.sel.size(); i++) {
                 const ColRef &c = q.sel[i];
                 if (c.literal) { rec->f[i + 1] = Field::of(c.name); continue; }
-                Table *t = db->table(q.from[c.ti]);
+                Table *t = tabs[c.ti];
                 const Field &f = tu[c.ti]->v[c.ci];
                 if (t->name == u"_Storages" && c.ci == 1) {
                     rec->f[i + 1] = f;
@@ -1902,7 +1916,7 @@ UINT sql_execute(Database *db, Query &q, const Record *params, std::vector<Ptr<R
                     rec->f[i + 1] = s;
                 } else rec->f[i + 1] = f;
             }
-            if (q.from.size() == 1) { rec->table = db->table(q.from[0]); rec->row_keep = tu[0]; rec->row = tu[0].get(); }
+            if (q.from.size() == 1) { rec->table = tabs[0]; rec->row_keep = tu[0]; rec->row = tu[0].get(); }
             else {
                 rec->join_rows.reserve(q.from.size());
                 for (size_t j = 0; j < q.from.size(); j++) rec->join_rows.push_back({ q.from[j], tu[j] });
@@ -2223,6 +2237,9 @@ UINT view_modify(View *v, int mode, Record *rec)
         return -1;
     };
     auto keys_of = [&](Row &r) { std::vector<Field> k; for (size_t c = 0; c < t->cols.size(); c++) if (t->cols[c].type & T_KEY) k.push_back(r.v[c]); return k; };
+    /* a record this table's view fetched. rec->table may dangle (a virtual table rebuilt, a table dropped) and a new
+     * table reuse its address: the row's width is checked too, so key and field indexes stay inside it */
+    auto own_row = [&]() { return rec->row && rec->table == t && rec->row->v.size() == t->cols.size(); };
     auto keys_selected = [&]() { for (size_t c = 0; c < t->cols.size(); c++) if (t->cols[c].type & T_KEY) { bool s = false; for (auto &x : q.sel) if (x.ci == (int)c) s = true; if (!s) return false; } return true; };
     switch (mode) {
     case 0: {   /* MSIMODIFY_REFRESH */
@@ -2271,7 +2288,7 @@ UINT view_modify(View *v, int mode, Record *rec)
         return ERROR_SUCCESS;
     }
     case 2: {   /* UPDATE: a fetched record, keys unchanged */
-        if (!rec->row || rec->table != t) return E_FUNCTION_FAILED;
+        if (!own_row()) return E_FUNCTION_FAILED;
         Row probe = *rec->row;
         if (to_row(probe)) return E_FUNCTION_FAILED;
         if (keys_of(probe).size() && t->find(keys_of(probe)).get() != rec->row) return E_FUNCTION_FAILED;
@@ -2281,6 +2298,18 @@ UINT view_modify(View *v, int mode, Record *rec)
         return ERROR_SUCCESS;
     }
     case 6: {   /* DELETE */
+        if (streams || storages) {   /* rebuilt on each lookup: the record's Name field says which one goes */
+            for (size_t i = 0; i < q.sel.size() && i + 1 < rec->f.size(); i++) {
+                if (q.sel[i].literal || q.sel[i].ci != 0) continue;
+                ustr name = rec->f[i + 1].str();
+                if (name.empty() || !(streams ? db->stream_exists(name) : db->storage_exists(name))) return E_FUNCTION_FAILED;
+                if (streams) db->delete_stream(name); else db->delete_storage(name);
+                return ERROR_SUCCESS;
+            }
+            return E_FUNCTION_FAILED;
+        }
+        /* a record fetched from another table: its row has other key columns (read past its fields) */
+        if (rec->row && !own_row()) return E_FUNCTION_FAILED;
         std::shared_ptr<Row> r = rec->row ? rec->row_keep : nullptr;
         if (!r) {
             Row probe; probe.v.resize(t->cols.size());

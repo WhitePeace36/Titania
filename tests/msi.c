@@ -4268,6 +4268,126 @@ out:
     free(out);
 }
 
+/* replaces every from (same length) in a file; returns how many */
+static int patch_file(const char *p, const char *from, const char *to)
+{
+    DWORD n = 0, k = (DWORD)strlen(from);
+    int hits = 0;
+    BYTE *b = load(p, &n);
+    if (!b) return -1;
+    for (DWORD i = 0; i + k <= n; i++) if (!memcmp(b + i, from, k)) { memcpy(b + i, to, k); hits++; }
+    save(p, b, n);
+    free(b);
+    return hits;
+}
+static int count_rows(MSIHANDLE db, const char *q) { char out[4096]; return fetch_all(db, q, out, sizeof out); }
+
+/* Deep Audit #19 (msi_db.cpp): virtual tables are rebuilt on each lookup, freeing the last build */
+static void test_virtual_table_safety(void)
+{
+    char p[MAX_PATH], mst[MAX_PATH], base[MAX_PATH];
+    MSIHANDLE db = 0, v1 = 0, v2 = 0, v3 = 0, r1 = 0, r2 = 0, r3 = 0;
+    path(p, "vt_self.msi");
+    DeleteFileA(p);
+    CHECKR(MsiOpenDatabaseA(p, MSIDBOPEN_CREATE, &db), 0);
+    CHECKR(sql(db, "CREATE TABLE `One` (`A` SHORT NOT NULL PRIMARY KEY `A`)"), 0);
+    CHECKR(sql(db, "CREATE TABLE `Two` (`A` SHORT NOT NULL, `B` SHORT NOT NULL PRIMARY KEY `A`, `B`)"), 0);
+    CHECKR(sql(db, "INSERT INTO `One` (`A`) VALUES (1)"), 0);
+    CHECKR(sql(db, "INSERT INTO `Two` (`A`, `B`) VALUES (1, 2)"), 0);
+    CHECKR(sql(db, "INSERT INTO `Two` (`A`, `B`) VALUES (3, 4)"), 0);
+    /* a virtual table named twice in FROM: the second lookup freed the first (use after free) */
+    CHECKR(count_rows(db, "SELECT * FROM `_Tables`, `_Tables`"), 4);
+    CHECKR(count_rows(db, "SELECT * FROM `_Columns`, `_Columns`"), 9);
+    CHECKR(count_rows(db, "SELECT `_Tables`.`Name` FROM `_Tables`, `_Columns` WHERE `_Tables`.`Name` = `_Columns`.`Table`"), 3);
+
+    /* MSIMODIFY_DELETE with a record another table's view fetched: fails, nothing deleted (it read past the row) */
+    CHECKR(MsiDatabaseOpenViewA(db, "SELECT * FROM `One`", &v1), 0);
+    CHECKR(MsiViewExecute(v1, 0), 0);
+    CHECKR(MsiViewFetch(v1, &r1), 0);
+    CHECKR(MsiDatabaseOpenViewA(db, "SELECT * FROM `_Tables`", &v3), 0);
+    CHECKR(MsiViewExecute(v3, 0), 0);
+    CHECKR(MsiViewFetch(v3, &r3), 0);
+    CHECKR(MsiDatabaseOpenViewA(db, "SELECT * FROM `Two`", &v2), 0);
+    CHECKR(MsiViewExecute(v2, 0), 0);
+    CHECKR(MsiViewModify(v2, MSIMODIFY_DELETE, r1), ERROR_FUNCTION_FAILED);
+    CHECKR(MsiViewModify(v2, MSIMODIFY_DELETE, r3), ERROR_FUNCTION_FAILED);
+    CHECKR(MsiViewModify(v2, MSIMODIFY_UPDATE, r1), ERROR_FUNCTION_FAILED);
+    CHECKR(MsiViewModify(v2, MSIMODIFY_UPDATE, r3), ERROR_FUNCTION_FAILED);
+    CHECKR(count_rows(db, "SELECT * FROM `Two`"), 2);
+    CHECKR(count_rows(db, "SELECT * FROM `One`"), 1);
+    /* its own record still deletes */
+    CHECKR(MsiViewFetch(v2, &r2), 0);
+    CHECKR(MsiViewModify(v2, MSIMODIFY_DELETE, r2), 0);
+    CHECKR(count_rows(db, "SELECT * FROM `Two`"), 1);
+    MsiCloseHandle(r1); MsiCloseHandle(r2); MsiCloseHandle(r3);
+    MsiViewClose(v1); MsiViewClose(v2); MsiViewClose(v3);
+    MsiCloseHandle(v1); MsiCloseHandle(v2); MsiCloseHandle(v3);
+    /* MSIMODIFY_DELETE on _Streams deletes the stream (it removed the row of a throwaway rebuild and said success) */
+    CHECKR(stream_from_bytes(db, "vt_s1", "abc", 3), 0);
+    CHECKR(MsiDatabaseOpenViewA(db, "SELECT `Name`, `Data` FROM `_Streams` WHERE `Name` = 'vt_s1'", &v1), 0);
+    CHECKR(MsiViewExecute(v1, 0), 0);
+    CHECKR(MsiViewFetch(v1, &r1), 0);
+    CHECKR(MsiViewModify(v1, MSIMODIFY_DELETE, r1), 0);
+    CHECKR(count_rows(db, "SELECT `Name` FROM `_Streams` WHERE `Name` = 'vt_s1'"), 0);
+    CHECKR(MsiViewModify(v1, MSIMODIFY_DELETE, r1), ERROR_FUNCTION_FAILED);   /* gone */
+    MsiCloseHandle(r1);
+    MsiViewClose(v1); MsiCloseHandle(v1);
+
+    /* ORDER BY on _Columns: the table was rebuilt for every comparison and field (seconds for ~1200 columns) */
+    for (int t = 0; t < 150; t++)
+        CHECKR(sqlf(db, "CREATE TABLE `T%03d` (`C0` SHORT NOT NULL, `C1` SHORT, `C2` SHORT, `C3` SHORT, `C4` SHORT, "
+                        "`C5` SHORT, `C6` SHORT, `C7` SHORT PRIMARY KEY `C0`)", t), 0);
+    DWORD t0 = GetTickCount();
+    CHECKR(count_rows(db, "SELECT `Table`, `Number`, `Name`, `Type` FROM `_Columns` ORDER BY `Name`, `Table`"), 1203);
+    DWORD dt = GetTickCount() - t0;
+    if (dt >= 1500) printf("  _Columns ORDER BY took %lu ms\n", (unsigned long)dt);
+    CHECK(dt < 1500);
+    MsiCloseHandle(db);
+
+    /* a crafted package whose _Tables lists _Columns, _Tables and _Streams: building _Columns recursed into
+     * itself without end, and a join rebuilt (freed) the _Tables it held. Written with stand-in names, then
+     * the string pool is patched (it holds the names as plain bytes). */
+    path(p, "vt_craft.msi");
+    DeleteFileA(p);
+    CHECKR(MsiOpenDatabaseA(p, MSIDBOPEN_CREATE, &db), 0);
+    CHECKR(sql(db, "CREATE TABLE `Ok` (`A` SHORT NOT NULL PRIMARY KEY `A`)"), 0);
+    CHECKR(sql(db, "CREATE TABLE `_Calumns` (`A` SHORT NOT NULL PRIMARY KEY `A`)"), 0);
+    CHECKR(sql(db, "CREATE TABLE `_Tablez` (`A` SHORT NOT NULL PRIMARY KEY `A`)"), 0);
+    CHECKR(sql(db, "CREATE TABLE `_Streamz` (`A` SHORT NOT NULL PRIMARY KEY `A`)"), 0);
+    CHECKR(MsiDatabaseCommit(db), 0);
+    MsiCloseHandle(db);
+    CHECKR(patch_file(p, "_Calumns", "_Columns"), 1);
+    CHECKR(patch_file(p, "_Tablez", "_Tables"), 1);
+    CHECKR(patch_file(p, "_Streamz", "_Streams"), 1);
+    CHECKR(MsiOpenDatabaseA(p, MSIDBOPEN_READONLY, &db), 0);
+    CHECKR(count_rows(db, "SELECT * FROM `_Columns`"), 1);
+    CHECKR(count_rows(db, "SELECT * FROM `_Tables`"), 1);
+    CHECKR(count_rows(db, "SELECT * FROM `_Tables`, `_Columns`"), 1);
+    CHECK(count_rows(db, "SELECT * FROM `_Streams`, `_Columns`") >= 0);   /* only the summary stream, if any */
+    MsiCloseHandle(db);
+
+    /* the same through a transform that adds a table named _Columns */
+    path(base, "vt_base.msi");
+    path(p, "vt_mod.msi");
+    path(mst, "vt_craft.mst");
+    MSIHANDLE hb = 0, hm = 0;
+    DeleteFileA(base); DeleteFileA(p); DeleteFileA(mst);
+    CHECKR(MsiOpenDatabaseA(base, MSIDBOPEN_CREATE, &hb), 0);
+    CHECKR(sql(hb, "CREATE TABLE `Ok` (`A` SHORT NOT NULL PRIMARY KEY `A`)"), 0);
+    CHECKR(MsiDatabaseCommit(hb), 0);
+    CHECKR(MsiOpenDatabaseA(p, MSIDBOPEN_CREATE, &hm), 0);
+    CHECKR(sql(hm, "CREATE TABLE `Ok` (`A` SHORT NOT NULL PRIMARY KEY `A`)"), 0);
+    CHECKR(sql(hm, "CREATE TABLE `_Calumns` (`A` SHORT NOT NULL PRIMARY KEY `A`)"), 0);
+    CHECKR(MsiDatabaseCommit(hm), 0);
+    CHECKR(MsiDatabaseGenerateTransformA(hm, hb, mst, 0, 0), 0);
+    MsiCloseHandle(hm);
+    CHECKR(patch_file(mst, "_Calumns", "_Columns"), 1);
+    CHECKR(MsiDatabaseApplyTransformA(hb, mst, 0x3F /* every error condition suppressed */), 0);
+    CHECKR(count_rows(hb, "SELECT * FROM `_Columns`"), 1);
+    CHECKR(count_rows(hb, "SELECT * FROM `_Tables`, `_Columns`"), 1);
+    MsiCloseHandle(hb);
+}
+
 static void test_sql_pk_and_join_fastpaths(void)
 {
     MSIHANDLE db = 0, view = 0, rec = 0, prm = 0;
@@ -5272,6 +5392,7 @@ int main(int argc, char **argv)
     test_parser_and_cab_safety();
     test_deep_nesting(pkg);
     test_sql_pk_and_join_fastpaths();
+    test_virtual_table_safety();
     test_loadperf();
     test_newdev();
     test_msi_p2_3_apis(pkg);

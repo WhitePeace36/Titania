@@ -4616,7 +4616,7 @@ static IStream_um *build_stream_from_bytes(const std::vector<BYTE> &body, const 
 static ULONG ulong_size(ULONGLONG n) { return (ULONG)std::min<ULONGLONG>(n, 0xFFFFFFFFu); }
 
 /* a read-only stream on a file, for bodies too big for memory; *size gets the file's size */
-static IStream_um *open_file_stream(const std::u16string &path, const std::u16string &cache_name, std::shared_ptr<SpillFile> spill, ULONGLONG *size)
+static IStream_um *open_file_stream(const std::u16string &path, std::shared_ptr<SpillFile> spill, ULONGLONG *size)
 {
     auto shc = api<HRESULT (WINAPI *)(const WCHAR *, DWORD, DWORD, BOOL, IStream_um *, IStream_um **)>("shlwapi", "SHCreateStreamOnFileEx");
     IStream_um *raw = nullptr;
@@ -4625,7 +4625,7 @@ static IStream_um *open_file_stream(const std::u16string &path, const std::u16st
     STATSTG_um st{};
     if (FAILED(raw->Stat(&st, 1 /* STATFLAG_NONAME */))) { raw->Release(); return nullptr; }
     *size = st.cbSize;
-    IStream_um *stm = new (std::nothrow) UrlBindStream(raw, cache_name, std::move(spill));
+    IStream_um *stm = new (std::nothrow) UrlBindStream(raw, {}, std::move(spill));
     if (!stm) raw->Release();
     return stm;
 }
@@ -4691,7 +4691,7 @@ public:
         if (!file_) return build_stream_from_bytes(mem_);
         close();
         ULONGLONG sz = 0;
-        IStream_um *stm = open_file_stream(file_->path, {}, file_, &sz);
+        IStream_um *stm = open_file_stream(file_->path, file_, &sz);
         if (stm && sz != size_) { stm->Release(); return nullptr; }
         return stm;
     }
@@ -4934,14 +4934,11 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
     {
         std::vector<BYTE> file_bytes;
         if (!(bindf_ & 1u /* BINDF_ASYNCHRONOUS */) && !cache_file_.empty()) {
+            /* a cache file over 64 MiB is not streamed: exec_data fails the bind at 64 MiB before this runs, and
+             * take_body / build_stream_from_body need the whole body in memory (body_ is complete here) */
             if (read_file_to_vec(cache_file_, file_bytes)) {
                 if (out_sz) *out_sz = (DWORD)file_bytes.size();
                 return build_stream_from_bytes(file_bytes, cache_file_);
-            }
-            ULONGLONG fsz = 0;   /* over 64 MiB: stream the cache file itself */
-            if (IStream_um *fs = open_file_stream(cache_file_, cache_file_, {}, &fsz)) {
-                if (out_sz) *out_sz = (DWORD)std::min<ULONGLONG>(fsz, 0xFFFFFFFFu);
-                return fs;
             }
         }
         if (out_sz) *out_sz = (DWORD)body_.size();
@@ -5882,7 +5879,7 @@ public:
             if (hi != 0 || lo > 0x4000000) {   /* too big for memory: stream the file itself */
                 ch(hFile);
                 ULONGLONG fsz = 0;
-                stm = open_file_stream(dos, {}, {}, &fsz);
+                stm = open_file_stream(dos, {}, &fsz);
                 if (!stm) { if (bsc) bsc->Release(); return E_OUTOFMEMORY_; }
                 got = ulong_size(fsz);
             } else {

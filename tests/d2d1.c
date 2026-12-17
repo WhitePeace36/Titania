@@ -3007,6 +3007,113 @@ static void test_dc_target(void)
     DeleteDC(mdc);
 }
 
+/* An app-implemented IWICBitmap whose lock reports its own stride and buffer size; the buffer ends at a
+ * PAGE_NOACCESS page. Bug (Deep Audit #17): BeginDraw uploaded and EndDraw read back w*4*h bytes at the
+ * lock's pointer whatever size it gave, a heap over-read / over-write for a short buffer. */
+typedef struct MockWic MockWic;
+typedef struct { IWICBitmapLock iface; MockWic *owner; } MockWicLock;
+struct MockWic { IWICBitmap iface; MockWicLock lock; LONG ref, lock_refs; BYTE *data; UINT stride, size; };
+static MockWic *mw_of(IWICBitmap *i) { return (MockWic *)i; }
+static HRESULT WINAPI mw_qi(IWICBitmap *i, REFIID riid, void **out)
+{
+    if (IsEqualGUID(riid, &IID_IUnknown) || IsEqualGUID(riid, &IID_IWICBitmapSource) || IsEqualGUID(riid, &IID_IWICBitmap)) {
+        *out = i; InterlockedIncrement(&mw_of(i)->ref); return S_OK;
+    }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI mw_addref(IWICBitmap *i) { return (ULONG)InterlockedIncrement(&mw_of(i)->ref); }
+static ULONG WINAPI mw_release(IWICBitmap *i) { return (ULONG)InterlockedDecrement(&mw_of(i)->ref); }
+static HRESULT WINAPI mw_getsize(IWICBitmap *i, UINT *w, UINT *h) { *w = 64; *h = 64; return S_OK; }
+static HRESULT WINAPI mw_getpf(IWICBitmap *i, WICPixelFormatGUID *pf) { *pf = GUID_WICPixelFormat32bppPBGRA; return S_OK; }
+static HRESULT WINAPI mw_getres(IWICBitmap *i, double *x, double *y) { *x = 96; *y = 96; return S_OK; }
+static HRESULT WINAPI mw_copypal(IWICBitmap *i, IWICPalette *p) { return E_NOTIMPL; }
+static HRESULT WINAPI mw_copypix(IWICBitmap *i, const WICRect *r, UINT s, UINT sz, BYTE *b) { return E_NOTIMPL; }
+static HRESULT WINAPI mw_lock(IWICBitmap *i, const WICRect *r, DWORD f, IWICBitmapLock **l)
+{
+    InterlockedIncrement(&mw_of(i)->lock_refs);
+    *l = &mw_of(i)->lock.iface;
+    return S_OK;
+}
+static HRESULT WINAPI mw_setpal(IWICBitmap *i, IWICPalette *p) { return E_NOTIMPL; }
+static HRESULT WINAPI mw_setres(IWICBitmap *i, double x, double y) { return E_NOTIMPL; }
+static IWICBitmapVtbl mw_vtbl = { mw_qi, mw_addref, mw_release, mw_getsize, mw_getpf, mw_getres, mw_copypal, mw_copypix, mw_lock, mw_setpal, mw_setres };
+static MockWic *ml_of(IWICBitmapLock *l) { return ((MockWicLock *)l)->owner; }
+static HRESULT WINAPI ml_qi(IWICBitmapLock *l, REFIID riid, void **out)
+{
+    if (IsEqualGUID(riid, &IID_IUnknown) || IsEqualGUID(riid, &IID_IWICBitmapLock)) { *out = l; InterlockedIncrement(&ml_of(l)->lock_refs); return S_OK; }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI ml_addref(IWICBitmapLock *l) { return (ULONG)InterlockedIncrement(&ml_of(l)->lock_refs); }
+static ULONG WINAPI ml_release(IWICBitmapLock *l) { return (ULONG)InterlockedDecrement(&ml_of(l)->lock_refs); }
+static HRESULT WINAPI ml_getsize(IWICBitmapLock *l, UINT *w, UINT *h) { *w = 64; *h = 64; return S_OK; }
+static HRESULT WINAPI ml_getstride(IWICBitmapLock *l, UINT *s) { *s = ml_of(l)->stride; return S_OK; }
+static HRESULT WINAPI ml_getdata(IWICBitmapLock *l, UINT *size, BYTE **data) { *size = ml_of(l)->size; *data = ml_of(l)->data; return S_OK; }
+static HRESULT WINAPI ml_getpf(IWICBitmapLock *l, WICPixelFormatGUID *pf) { *pf = GUID_WICPixelFormat32bppPBGRA; return S_OK; }
+static IWICBitmapLockVtbl ml_vtbl = { ml_qi, ml_addref, ml_release, ml_getsize, ml_getstride, ml_getdata, ml_getpf };
+
+/* one frame cleared to red on a 64x64 target over the mock: the EndDraw result */
+static HRESULT wic_lock_frame(BYTE *page_end, UINT stride, UINT size, BOOL null_data)
+{
+    MockWic mw;
+    memset(&mw, 0, sizeof mw);
+    mw.iface.lpVtbl = &mw_vtbl;
+    mw.lock.iface.lpVtbl = &ml_vtbl;
+    mw.lock.owner = &mw;
+    mw.ref = 1;
+    mw.stride = stride;
+    mw.size = size;
+    mw.data = null_data ? NULL : page_end - size;   /* the last byte the lock reports is the last readable one */
+    D2D1_RENDER_TARGET_PROPERTIES p = { D2D1_RENDER_TARGET_TYPE_DEFAULT, { DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED }, 0, 0, 0, 0 };
+    ID2D1RenderTarget *rt = NULL;
+    HRESULT hr = ID2D1Factory_CreateWicBitmapRenderTarget(factory, &mw.iface, &p, &rt);
+    ok(hr == S_OK && rt, "mock WIC target: %#lx", hr);
+    if (!rt) return E_FAIL;
+    ID2D1RenderTarget_BeginDraw(rt);
+    clear(rt, 1, 0, 0, 1);
+    hr = end(rt);
+    ok(mw.lock_refs == 0, "WIC lock released after EndDraw (refs %ld)", mw.lock_refs);
+    ID2D1RenderTarget_Release(rt);
+    ok(mw.ref == 1, "mock WIC bitmap released with the target (refs %ld)", mw.ref);
+    return hr;
+}
+
+static void test_wic_lock_bounds(void)
+{
+    const HRESULT insufficient = (HRESULT)0x88982F8C;   /* WINCODEC_ERR_INSUFFICIENTBUFFER */
+    SIZE_T span = 64 * 1024;
+    BYTE *mem = VirtualAlloc(NULL, span + 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    DWORD old;
+    ok(mem && VirtualProtect(mem + span, 4096, PAGE_NOACCESS, &old), "guard page");
+    if (!mem) return;
+    BYTE *end_ = mem + span;
+    /* fits: stride 256, rows packed; red lands in the first and the last pixel */
+    memset(mem, 0xAB, span);
+    HRESULT hr = wic_lock_frame(end_, 256, 256 * 64, FALSE);
+    BYTE *d = end_ - 256 * 64;
+    ok(hr == S_OK && d[0] == 0 && d[1] == 0 && d[2] == 0xff && d[3] == 0xff, "WIC lock fits: %#lx %02x%02x%02x%02x", hr, d[0], d[1], d[2], d[3]);
+    ok(end_[-1] == 0xff && end_[-2] == 0xff, "last pixel written");
+    /* exact fit with padding rows: stride*(h-1) + w*4, the last row ends at the guard page */
+    memset(mem, 0xAB, span);
+    hr = wic_lock_frame(end_, 300, 300 * 63 + 256, FALSE);
+    d = end_ - (300 * 63 + 256);
+    ok(hr == S_OK && d[2] == 0xff && end_[-2] == 0xff && d[256] == 0xAB, "WIC lock exact fit: %#lx", hr);
+    /* a buffer shorter than the image: nothing read or written past it */
+    memset(mem, 0xAB, span);
+    hr = wic_lock_frame(end_, 256, 100, FALSE);
+    ok(hr == insufficient, "WIC lock of 100 bytes: %#lx", hr);
+    ok(end_[-100] == 0xAB && end_[-1] == 0xAB, "short WIC buffer untouched");
+    /* one byte short of the exact fit */
+    hr = wic_lock_frame(end_, 300, 300 * 63 + 255, FALSE);
+    ok(hr == insufficient, "WIC lock one byte short: %#lx", hr);
+    /* a stride below a row of pixels */
+    hr = wic_lock_frame(end_, 252, 256 * 64, FALSE);
+    ok(hr == insufficient, "WIC lock stride 252 for 64 pixels: %#lx", hr);
+    /* no data pointer */
+    hr = wic_lock_frame(end_, 256, 256 * 64, TRUE);
+    ok(hr == E_POINTER, "WIC lock without data: %#lx", hr);
+    VirtualFree(mem, 0, MEM_RELEASE);
+}
+
 static void test_wic_target(void)
 {
     IWICImagingFactory *wf = NULL;
@@ -3199,6 +3306,7 @@ int main(int argc, char **argv)
             test_linear_targets();
             test_dc_target();
             test_wic_target();
+            test_wic_lock_bounds();
             test_hwnd_target();
             ID3D11DeviceContext_Release(ctx);
             ID3D11Device_Release(dev);

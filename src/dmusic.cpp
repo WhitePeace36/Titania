@@ -4055,6 +4055,12 @@ class DirectMusicSegmentObj final : public DMComBase<DirectMusicSegmentObj, IDir
             bool has_tempo = false;
             MUSIC_TIME_ tempo_mt = 0;
             double tempo_bpm = 120.0;
+            /* Open notes per (channel, key), FIFO: a note-off ends the oldest matching note-on in O(1)
+             * (a linear scan + erase was O(n^2) for a hostile file with millions of same-key notes).
+             * One table for all tracks, reset by its used keys (64 KiB per MTrk chunk before). */
+            struct KeyQ { std::vector<size_t> ev; size_t head = 0; };
+            std::vector<KeyQ> open_notes;
+            std::vector<uint16_t> used_keys;
 
             while (pos + 8u <= bytes.size()) {
                 uint32_t clen = dm_be32(bytes.data() + pos + 4u);
@@ -4066,10 +4072,9 @@ class DirectMusicSegmentObj final : public DMComBase<DirectMusicSegmentObj, IDir
                     pos = cend;
                     continue;
                 }
-                /* Open notes per (channel, key), FIFO: a note-off ends the oldest matching note-on in O(1)
-                 * (a linear scan + erase was O(n^2) for a hostile file with millions of same-key notes). */
-                struct KeyQ { std::vector<size_t> ev; size_t head = 0; };
-                std::vector<KeyQ> open_notes(16u * 128u);
+                if (open_notes.empty()) open_notes.resize(16u * 128u);
+                for (uint16_t k : used_keys) { open_notes[k].ev.clear(); open_notes[k].head = 0; }
+                used_keys.clear();
                 uint64_t tick = 0;
                 uint8_t run_status = 0;
                 size_t p = pos;
@@ -4144,7 +4149,9 @@ class DirectMusicSegmentObj final : public DMComBase<DirectMusicSegmentObj, IDir
                             ev.b2 = d2;
                             size_t idx = parsed_events.size();
                             parsed_events.push_back(ev);
-                            open_notes[ch * 128u + (d1 & 0x7Fu)].ev.push_back(idx);
+                            KeyQ &q = open_notes[ch * 128u + (d1 & 0x7Fu)];
+                            if (q.ev.empty()) used_keys.push_back((uint16_t)(ch * 128u + (d1 & 0x7Fu)));
+                            q.ev.push_back(idx);
                         } else if (hi == 0x80u || (hi == 0x90u && d2 == 0)) {
                             KeyQ &q = open_notes[ch * 128u + (d1 & 0x7Fu)];
                             if (q.head < q.ev.size()) {

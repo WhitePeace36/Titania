@@ -233,7 +233,8 @@ static UINT transform_apply(Database *db, const Storage &stg, uint32_t sidx, int
             n += sz;
             if (is_tables) {
                 ustr tn = rec[0].str();
-                bool exists = db->tables.count(tn) || db->columns.count(tn);
+                /* the system tables always exist: adding one put it in table_order (endless _Columns recursion) */
+                bool exists = Database::system_table(tn) || db->tables.count(tn) || db->columns.count(tn);
                 if (!mask) {
                     if (!exists) { met |= XE_DELMISSINGTABLE; continue; }
                     db->tables.erase(tn); db->columns.erase(tn); db->tstream_index.erase(tn);

@@ -6,7 +6,8 @@
  *      UpdateSubresource once per change (an app buffer of another size is left alone), ConstructGSWithSO
  *      creates the GS with CreateGeometryShaderWithStreamOutput and the parsed declaration (src/d3d10.cpp).
  *   3. webservices: &#x100000041; / &#4294967361; (32-bit wrap) and duplicate attributes are WS_E_INVALID_FORMAT.
- *   4. dmusic: 20000 same-key note-ons + note-offs load fast (no O(n^2) note-off match); huge ticks clamp.
+ *   4. dmusic: 20000 same-key note-ons + note-offs load fast (no O(n^2) note-off match); huge ticks clamp;
+ *      100000 tiny tracks load fast and open notes do not leak from one track into the next.
  *   5. WinRT: CompletedAsyncAction::get_Completed / CryptographicBuffer::CopyToByteArray zero their out-pointers.
  *   6. setupapi: UpdSpSetDynamicStringA overrides [Strings] and runs concurrently with readers.
  *   7. ole32 ReleaseStgMedium: TYMED_FILE frees the name with CoTaskMemFree (IMallocSpy header), MFPICT/ENHMF freed.
@@ -527,6 +528,30 @@ static void test_dmusic_smf(void)
     };
     len = load_smf(huge, sizeof huge, NULL);
     CHECK(len == 0x7FFFFFFF);
+
+    /* review follow-up: the open-note table is shared by all tracks and reset by its used keys. A note-off
+     * in track 2 does not end track 1's open note (length 2, not 10 quarters), and 100000 tiny MTrk chunks
+     * load fast (64 KiB were allocated and zeroed per chunk) */
+    static const BYTE two[] = {
+        'M','T','h','d', 0,0,0,6, 0,1, 0,2, 0,96,
+        'M','T','r','k', 0,0,0,8,  0x00, 0x90, 0x3C, 0x40,  0x00, 0xFF, 0x2F, 0x00,
+        'M','T','r','k', 0,0,0,9,  0x87, 0x40, 0x80, 0x3C, 0x00,  0x00, 0xFF, 0x2F, 0x00
+    };
+    CHECK(load_smf(two, sizeof two, NULL) == 2);
+    enum { CHUNKS = 100000 };
+    smf = HeapAlloc(GetProcessHeap(), 0, 14 + CHUNKS * 12);
+    memcpy(smf, two, 14);
+    n = 14;
+    for (int i = 0; i < CHUNKS; i++) {
+        static const BYTE eot[] = { 'M','T','r','k', 0,0,0,4, 0x00, 0xFF, 0x2F, 0x00 };
+        memcpy(smf + n, eot, sizeof eot);
+        n += sizeof eot;
+    }
+    len = load_smf(smf, n, &ms);
+    CHECK(len >= 0);
+    CHECK(ms < 250.0);
+    if (ms >= 250.0) printf("SMF with %d tracks loaded in %.1f ms\n", CHUNKS, ms);
+    HeapFree(GetProcessHeap(), 0, smf);
 }
 
 /* ------------------------------------------------------------------ 5. WinRT out-pointers */

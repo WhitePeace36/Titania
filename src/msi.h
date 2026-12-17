@@ -246,6 +246,9 @@ struct Database : Obj {
     uint32_t intern(const ustr &s);
     UINT open(const ustr &path, int mode, const ustr &out);
     Table *table(const ustr &name);          /* loads on first use; null when it does not exist */
+    /* table() builds these anew on each call (freeing the last build), so they never enter table_order */
+    static bool system_table(const ustr &n) { return n == u"_Tables" || n == u"_Columns" || n == u"_Streams" || n == u"_Storages"; }
+    bool virtual_table(const ustr &n) const { return system_table(n) || (n == u"_Property" && pkg_props_cb); }
     bool has_table(const ustr &name) { return table(name) != nullptr; }
     std::shared_ptr<Blob> stream(const ustr &name);    /* decoded name */
     bool stream_exists(const ustr &name);

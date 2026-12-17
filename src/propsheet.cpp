@@ -295,10 +295,10 @@ HWND create_page_window(sheet *s, int i)
            h = CreateDialogIndirectParamW_(p->hInstance, copy.data(), s->hwnd, (DLGPROC_)p->pfnDlgProc, (LPARAM)p); }
     if (!h) return nullptr;
     int k = page_index(s, pg);
-    if (k < 0 || s->pages[(size_t)k].hwnd) {   /* removed meanwhile, or a re-entrant call already made its window */
+    if (k < 0) {   /* removed meanwhile (the creating guard keeps nested calls from making a second window) */
         UI("user32", DestroyWindow, BOOL (WINAPI *)(HWND));
         DestroyWindow_(h);
-        return k < 0 ? nullptr : s->pages[(size_t)k].hwnd;
+        return nullptr;
     }
     s->pages[(size_t)k].hwnd = h;
     RECT r = s->page_rect;
@@ -719,8 +719,8 @@ INT_PTR sheet_msg(sheet *s, HWND h, UINT m, WPARAM wp, LPARAM lp)
         add_tab(s, at);   /* the sheet is consistent before the page's creation runs program code */
         if ((pg->p()->dwFlags & 0x0400 /* PSP_PREMATURE */) && !create_page_window(s, at)) {
             int k = page_index(s, pg);
-            if (k >= 0) { s->pages[(size_t)k].own = false; remove_page(s, k); }
-            if (!caller_hpsp) destroy_page(pg);
+            /* k < 0: the program removed it meanwhile, which already destroyed it (pg may be a new page by now) */
+            if (k >= 0) { s->pages[(size_t)k].own = false; remove_page(s, k); if (!caller_hpsp) destroy_page(pg); }
             return result(FALSE);
         }
         if (s->active < 0 && !s->pages.empty()) set_cur_sel(s, 0, false);
