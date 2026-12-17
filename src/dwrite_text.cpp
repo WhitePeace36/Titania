@@ -587,7 +587,8 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
         ws t = dwrite_fetch_text(src, pos, len);
         UINT32 n = (UINT32)t.size();
         if (!n) return S_OK;
-        UBiDiLevel para = src->GetParagraphReadingDirection() == 1 /* RIGHT_TO_LEFT */ ? 1 : 0;
+        /* RIGHT_TO_LEFT and BOTTOM_TO_TOP (1, 3) give an RTL paragraph (Win11 26100: explicit 1, Latin resolved 2) */
+        UBiDiLevel para = src->GetParagraphReadingDirection() & 1;
         std::vector<UINT8> expl, res(n, para);
         explicit_levels(t.data(), n, para, expl);
         UErrorCode err = U_ZERO_ERROR;

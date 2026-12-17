@@ -217,14 +217,15 @@ static WINAPI COLORREF tt_SetPixel(HDC h, int x, int y, COLORREF c)
     gdi_view v;
     if (!gdi_begin(dc, &v, &ch, true)) return 0xFFFFFFFF;
     pixman_region32_t clip; gdi_clip_region(dc, &clip);
-    gdi_paint p; p.color = gdi_dc_pixel(dc, c, false); p.rop2 = 13;
+    gdi_paint p; p.color = gdi_dc_pixel(dc, c, false); p.rop2 = dc->s.rop2;   /* Windows: SetPixel goes through the ROP2 */
     bool in = pixman_region32_contains_point(&clip, px, py, nullptr);
     gdi_paint_pixel(&v, &clip, &p, px, py);
     pixman_region32_fini(&clip);
     if (!in) return 0xFFFFFFFF;
     gdi_end(dc, &ch);
-    /* the colour the pixel got: the nearest one the bitmap can hold */
-    if (dc->surface->argb()) return gdi_colorref(p.color);
+    /* the colour the pixel got: the nearest one the bitmap can hold (the colour itself, not the ROP2's result) */
+    /* shortcut: a non-copy ROP2 on a non-32 bpp surface returns the colour unmapped; map it if a program cares */
+    if (dc->surface->argb() || p.rop2 != 13) return gdi_colorref(p.color);
     uint32_t got; bitmap_to32(dc->surface, px, py, 1, 1, &got, 1);
     return gdi_colorref(got);
 }

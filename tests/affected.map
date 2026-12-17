@@ -2765,3 +2765,13 @@ src/console_input.cpp     ^(console|wave_1039_libuv_v1)\b
 src/console_output.cpp    ^(console|wave_1039_libuv_v1)\b
 # fingerprint.sh: the session svchost keeps the test host identity (keep_env: TITANIA_FP_ROOT/TITANIA_FP_VOLDEV)
 src/services.cpp          ^fingerprint\b
+# wave_1041: Win11 26100 Sweep 75/76/79 tails (GDI ROP2/fill rules, file moniker compose, WinHTTP URL/time, DWrite bidi)
+tests/wave_1041_sweep75_80_tail.c ^wave_1041_sweep75_80_tail\b
+src/gdi.h                 ^wave_1041_sweep75_80_tail\b
+src/gdi_draw.cpp          ^wave_1041_sweep75_80_tail\b
+src/gdi_misc.cpp          ^wave_1041_sweep75_80_tail\b
+src/gdi_region.cpp        ^wave_1041_sweep75_80_tail\b
+src/http.cpp              ^wave_1041_sweep75_80_tail\b
+src/winhttp.cpp           ^wave_1041_sweep75_80_tail\b
+src/ole32_moniker.cpp     ^wave_1041_sweep75_80_tail\b
+src/dwrite_text.cpp       ^wave_1041_sweep75_80_tail\b

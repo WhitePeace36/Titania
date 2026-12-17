@@ -47,9 +47,9 @@ static void rasterize_poly(const double *x, const double *y, const int *counts, 
         }
     }
 }
-void gdi_rasterize(const double *x, const double *y, const int *counts, int npolys, bool winding, gdi_span_fn fn, void *ctx, double clip_y0, double clip_y1)
+void gdi_rasterize(const double *x, const double *y, const int *counts, int npolys, bool winding, gdi_span_fn fn, void *ctx, double clip_y0, double clip_y1, bool int_scan)
 {
-    rasterize_poly(x, y, counts, npolys, winding, fn, ctx, clip_y0, clip_y1, false);
+    rasterize_poly(x, y, counts, npolys, winding, fn, ctx, clip_y0, clip_y1, int_scan);
 }
 void gdi_ellipse_spans(double x0, double y0, double x1, double y1, gdi_span_fn fn, void *ctx)
 {

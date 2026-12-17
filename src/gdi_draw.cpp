@@ -303,7 +303,7 @@ void stroke(gdi_dc *dc, painter &pt, const figures &figs)
         }
     }
 }
-void fill(gdi_dc *dc, painter &pt, const figures &figs, bool winding)
+void fill(gdi_dc *dc, painter &pt, const figures &figs, bool winding, bool lattice = false)
 {
     gdi_paint br;
     if (!gdi_brush_paint(dc, &br)) return;
@@ -315,7 +315,7 @@ void fill(gdi_dc *dc, painter &pt, const figures &figs, bool winding)
     }
     span_ctx c = { &pt, &br };
     pixman_box32_t *e = pixman_region32_extents(&pt.clip);
-    gdi_rasterize(X.data(), Y.data(), counts.data(), (int)counts.size(), winding, paint_span_cb, &c, e->y1 - pt.dc->origin.y, e->y2 - pt.dc->origin.y);
+    gdi_rasterize(X.data(), Y.data(), counts.data(), (int)counts.size(), winding, paint_span_cb, &c, e->y1 - pt.dc->origin.y, e->y2 - pt.dc->origin.y, lattice);
 }
 
 /* ---- geometry */
@@ -481,14 +481,14 @@ figures path_figures(const gdi_path &p)
     }
     return out;
 }
-/* draw or record */
-BOOL emit(gdi_dc *dc, const figures &figs, bool filled, bool winding = false)
+/* draw or record; lattice: fill what CreatePolyPolygonRgn covers (Win11 26100 Polygon: the pen then paints over it) */
+BOOL emit(gdi_dc *dc, const figures &figs, bool filled, bool winding = false, bool lattice = false)
 {
     if (recording(dc)) { path_add(dc, figs); return TRUE; }
     RECT need = figs_need(dc, figs);
     painter pt(dc, &need);
     if (!pt.ok) return TRUE;
-    if (filled) fill(dc, pt, figs, winding);
+    if (filled) fill(dc, pt, figs, winding, lattice);
     stroke(dc, pt, figs);
     return TRUE;
 }
@@ -617,7 +617,7 @@ static WINAPI BOOL tt_Polygon(HDC h, const POINT *pts, int n)
     if (!tt_mem_readable(pts, (size_t)n * sizeof(POINT))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (dc->mf) { tt_mf_poly(dc, MF_POLYGON, pts, n); return TRUE; }
     figure f = points_figure(dc, pts, n); f.closed = true;
-    return emit(dc, { f }, true, dc->s.polyfill == 2);
+    return emit(dc, { f }, true, dc->s.polyfill == 2, true);
 }
 static WINAPI BOOL tt_PolyPolygon(HDC h, const POINT *pts, const INT *counts, int n)
 {
@@ -636,7 +636,7 @@ static WINAPI BOOL tt_PolyPolygon(HDC h, const POINT *pts, const INT *counts, in
     if (dc->mf) { if (n <= 0) return FALSE; tt_mf_polypolygon(dc, pts, cnt.data(), n); return TRUE; }
     figures figs;
     for (int i = 0; i < n; i++) { figure f = points_figure(dc, pts, cnt[i]); f.closed = true; figs.push_back(f); pts += cnt[i]; }
-    return emit(dc, figs, true, dc->s.polyfill == 2);
+    return emit(dc, figs, true, dc->s.polyfill == 2, true);
 }
 static WINAPI BOOL tt_PolyBezier(HDC h, const POINT *pts, DWORD n)
 {
@@ -821,11 +821,19 @@ static WINAPI BOOL tt_Rectangle(HDC h, int l, int t, int r, int b)
         }
         return TRUE;
     }
-    figure f = rect_figure(dc, l, t, r, b);
+    figure f = rect_figure(dc, l, t, r, b), in = f;
+    /* Windows paints each pixel once: under a one-pixel pen the brush stays inside the outline (a non-copy ROP2 shows
+     * it, Win11 26100); an axis-aligned box only, the outline already covers its right and bottom edge */
+    pen_info pi = pen_of(dc);
+    if (!pi.null && pi.cosmetic && f.y[0] == f.y[1] && f.x[1] == f.x[2]) {
+        double x0 = std::min(f.x[0], f.x[1]), y0 = std::min(f.y[0], f.y[2]);
+        for (double &x : in.x) if (x == x0) x += 1;
+        for (double &y : in.y) if (y == y0) y += 1;
+    }
     RECT need = figs_need(dc, { f });
     painter pt(dc, &need);
     if (!pt.ok) return TRUE;
-    fill(dc, pt, { f }, false);
+    fill(dc, pt, { in }, false);
     stroke(dc, pt, { f });
     return TRUE;
 }

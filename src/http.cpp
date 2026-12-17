@@ -1640,10 +1640,12 @@ static const char *const mon[] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Ju
  * tokenizer, not RFC 1123 only: any non-alphanumeric run separates fields, weekday and month may be names or numbers,
  * the order is RFC 1123/850 (wday day mon year h m s) or asctime (wday mon day h m s year), the weekday is the one
  * written, a two-digit year is 1980-2079, and anything after the seconds ("GMT", "UTC", ";") is ignored.
- * false (st untouched): fewer than seven fields or one out of range. */
+ * Fewer than two fields or an unknown name: false, st untouched (the callers decide about a lone word). Otherwise the
+ * fields are stored first, missing ones as 0 and, with fewer than four fields, the time of day as now; a field out of
+ * range then fails with st written (Win11 26100: "06 Nov 1994" is asctime with day 1994, year 2000, now's time). */
 bool tt_http_parse_date(const char *s, tt_systemtime *st)
 {
-    struct tok { const char *word; long num; } t[7];
+    struct tok { const char *word; long num; } t[7] = {};
     int n = 0;
     for (const char *p = s; *p && n < 7;) {
         unsigned char c = (unsigned char)*p;
@@ -1654,7 +1656,7 @@ bool tt_http_parse_date(const char *s, tt_systemtime *st)
             t[n++] = { nullptr, x };
         } else p++;
     }
-    if (n < 7) return false;
+    if (n < 2) return false;
     auto name = [](const tok &k, const char *const *names, int count, int base) -> long {
         if (!k.word) return k.num;
         for (int i = 0; i < count; i++) if (!strncasecmp(k.word, names[i], 3)) return i + base;
@@ -1663,12 +1665,14 @@ bool tt_http_parse_date(const char *s, tt_systemtime *st)
     long wd = name(t[0], wday, 7, 0), mo, d, y, h, mi, sec;
     if (t[1].word) { mo = name(t[1], mon, 12, 1); d = t[2].num; h = t[3].num; mi = t[4].num; sec = t[5].num; y = t[6].num; }
     else { d = t[1].num; mo = name(t[2], mon, 12, 1); y = t[3].num; h = t[4].num; mi = t[5].num; sec = t[6].num; }
-    if (wd < 0 || wd > 6 || mo < 1 || mo > 12 || d < 1 || d > 31 || y < 0 || y > 0xFFFF || h < 0 || h > 23 ||
-        mi < 0 || mi > 59 || sec < 0 || sec > 59)
-        return false;
+    if (wd < 0 || mo < 0 || d < 0 || y < 0 || h < 0 || mi < 0 || sec < 0) return false;   /* a word where a number goes */
     if (y < 100) y += y < 80 ? 2000 : 1900;
+    if (n < 4) {
+        time_t now = time(nullptr); struct tm tm; gmtime_r(&now, &tm);
+        h = tm.tm_hour; mi = tm.tm_min; sec = tm.tm_sec;
+    }
     *st = { (WORD)y, (WORD)mo, (WORD)wd, (WORD)d, (WORD)h, (WORD)mi, (WORD)sec, 0 };
-    return true;
+    return wd <= 6 && mo >= 1 && mo <= 12 && d >= 1 && d <= 31 && y <= 0xFFFF && h <= 23 && mi <= 59 && sec <= 59;
 }
 /* InternetTimeToSystemTime: start from the current UTC time (as Windows does), so a string that is not a full date
  * still succeeds with what it has (WinHttpTimeToSystemTime fails instead: Windows 26100, tests/wave_820.c) */

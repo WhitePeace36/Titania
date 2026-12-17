@@ -542,7 +542,8 @@ public:
             FileMoniker *m = new (std::nothrow) FileMoniker();
             if (!m) return E_OUTOFMEMORY;
             m->anti = anti;
-            m->path = base.empty() ? r->path : base.back() == u'\\' ? base + r->path : base + u"\\" + r->path;   /* C:\dir\ + a: one separator */
+            /* C:\dir\ + a: one separator; an empty right path adds none (Win11 26100: ..\rel\a.txt + "" is ..\rel\a.txt) */
+            m->path = base.empty() || r->path.empty() ? base + r->path : base.back() == u'\\' ? base + r->path : base + u"\\" + r->path;
             *out = m;
             return S_OK;
         }

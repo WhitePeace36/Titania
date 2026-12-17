@@ -3087,7 +3087,9 @@ static WINAPI BOOL tt_WinHttpCreateUrl(tt_url_components<WCHAR> *uc, DWORD flags
     std::string scheme_lo;
     for (char16_t c : scheme) scheme_lo.push_back((char)tolower((unsigned char)(c & 0xFF)));
     std::u16string u = scheme + u"://";
-    if (uc->lpszUserName) {
+    /* Win11 26100: ICU_REJECT_USERPWD drops the user and password of an http(s) URL instead of failing */
+    bool drop_userpwd = (flags & 0x4000u /* ICU_REJECT_USERPWD */) && (scheme_lo == "http" || scheme_lo == "https");
+    if (uc->lpszUserName && !drop_userpwd) {
         u += comp_u16(uc->lpszUserName, uc->dwUserNameLength);
         if (uc->lpszPassword) {
             u.push_back(u':');
@@ -3099,8 +3101,9 @@ static WINAPI BOOL tt_WinHttpCreateUrl(tt_url_components<WCHAR> *uc, DWORD flags
     bool v6 = host.find(u':') != std::u16string::npos && host[0] != u'[';
     u += v6 ? u"[" + host + u"]" : host;   /* Win11 26100: an IPv6 literal gets its brackets back */
     int def = scheme_lo == "https" ? 443 : scheme_lo == "http" ? 80 : scheme_lo == "ftp" ? 21 : 0;
+    /* Win11 26100: "h:0" without a scheme string (any nScheme) or with nScheme HTTP/HTTPS; no host, no port */
     bool emit_port = !host.empty() && ((uc->nPort && uc->nPort != def) ||
-                                       (!explicit_scheme && uc->nPort == 0));   /* Win11: "h:0" for any nScheme; no host, no port */
+                                       (uc->nPort == 0 && (!explicit_scheme || uc->nScheme == 1 || uc->nScheme == 2)));
     if (emit_port) {
         std::string ps = std::to_string(uc->nPort);
         u.push_back(u':');
