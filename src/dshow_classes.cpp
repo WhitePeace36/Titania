@@ -8087,7 +8087,7 @@ HRESULT AMStreamPin::receive_video(IMediaSample_ *ms)
     int64_t stride = (((int64_t)w * bpp + 31) & ~31) / 8;
     if (stride > 0 && (int64_t)h * stride > avail) h = (LONG)(avail / stride);   /* never read past the buffer */
     for (;;) {
-        if (state_ == State_Stopped) break;
+        if (state_ == State_Stopped) { hr = VFW_E_WRONG_STATE; break; }
         if (flushing_) { hr = S_FALSE; break; }
         if (updates_.empty()) { pthread_cond_wait(&cv_, lock_); continue; }
         AMQueuedSample *s = updates_.front();
@@ -9107,6 +9107,8 @@ public:
     {
         if (state_ == st) return;
         for (auto &s : streams_) s->SetState(st);
+        /* the pins forget their end-of-stream when leaving Stopped; an EOS that raced Stop must not count */
+        if (state_ == State_Stopped) eos_count_ = 0;
         state_ = st;
     }
     /* EC_COMPLETE once every stream has ended (the graph's end-of-stream event for IMultiMediaStream) */
@@ -9124,7 +9126,6 @@ public:
     HRESULT WINAPI Stop() override
     {
         pthread_mutex_lock(&lock_);
-        eos_count_ = 0;
         set_state_locked(State_Stopped);
         pthread_mutex_unlock(&lock_);
         return S_OK;
@@ -9139,9 +9140,10 @@ public:
     HRESULT WINAPI Run(REFERENCE_TIME start) override
     {
         pthread_mutex_lock(&lock_);
-        bool complete = state_ != State_Running && !streams_.empty() && eos_count_ == streams_.size();
+        bool was_running = state_ == State_Running;
         start_ = start;
         set_state_locked(State_Running);
+        bool complete = !was_running && !streams_.empty() && eos_count_ == streams_.size();
         pthread_mutex_unlock(&lock_);
         if (complete) send_complete();
         return S_OK;
