@@ -1157,9 +1157,10 @@ public:
             wic_buf xs_buf;
             if (!wic_alloc_size(w, sizeof(UINT), 1, &xs_bytes) || !xs_buf.alloc(xs_bytes)) return E_OUTOFMEMORY;
             UINT *xs = (UINT *)(void *)xs_buf.p;
-            for (UINT x = 0; x < w; x++) xs[x] = std::min<UINT>(sc.w - 1, (UINT)(((uint64_t)x * 2 + 1) * sc.w / (2ull * w)));
+            /* the last source pixel that starts inside the destination pixel: ceil((x + 1) * sw / w) - 1 (Win11 26100) */
+            for (UINT x = 0; x < w; x++) xs[x] = (UINT)((((uint64_t)x + 1) * sc.w - 1) / w);
             for (UINT y = 0; y < h; y++) {
-                UINT sy = std::min<UINT>(sc.h - 1, (UINT)(((uint64_t)y * 2 + 1) * sc.h / (2ull * h)));
+                UINT sy = (UINT)((((uint64_t)y + 1) * sc.h - 1) / h);
                 const BYTE *s = sc.px.p + (size_t)sy * sc.stride; BYTE *d = dst_out.p + (size_t)y * dst_stride;
                 if (pf->bpp == 32) for (UINT x = 0; x < w; x++) memcpy(d + 4 * x, s + 4 * xs[x], 4);
                 else for (UINT x = 0; x < w; x++) copy_bits(s, xs[x], d, x, pf->bpp);

@@ -2354,3 +2354,12 @@ src/codepage.cpp          ^(codepage|codepage_siblings_553|console|wave_1004_pro
 src/process.cpp           ^(process|wave_1004_proc_oracle)\b
 src/proclist.cpp          ^wave_1004_proc_oracle\b
 src/proclist.h            ^(process|procscope_581|wave_1004_proc_oracle)\b
+tests/wave_1009_sweep59_60.c ^wave_1009_sweep59_60\b
+src/ws2_32_sock.cpp       ^(sockets|sockrobust|wave_841|wave_1009_sweep59_60)\b
+src/oleaut32.cpp          ^(oleaut32|p3_com_oleaut_451|wave_1009_sweep59_60)\b
+src/wmi.cpp               ^(wmi|wave_1000|sec_crash_620|wave_1009_sweep59_60)\b
+src/dwrite_layout.cpp     ^(dwrite|dwrite2|dwrite3|wave_1009_sweep59_60)\b
+src/wic.cpp               ^(wic|wic_conf_603|wave_959|wave_1009_sweep59_60)\b
+src/wic_convert.cpp       ^(wic|wic_conf_603|d2d1|wave_1009_sweep59_60)\b
+src/wic_codecs.cpp        ^(wic|wic_conf_603|wave_1009_sweep59_60)\b
+src/mfplat.cpp            ^(mfplat|wave_865|wave_1009_sweep59_60)\b

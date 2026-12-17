@@ -1562,7 +1562,7 @@ WINAPI int tt_ws2::tt_WSAPoll(WSAPOLLFD *fds, ULONG n, int timeout)
         p[i].revents = 0;
     }
     if (!valid_cnt) {
-        for (ULONG i = 0; i < n; i++) fds[i].revents = (fds[i].fd != INVALID_SOCKET || (fds[i].events & ~(WP_RDNORM | WP_RDBAND | WP_WRNORM))) ? WP_NVAL : 0;
+        for (ULONG i = 0; i < n; i++) fds[i].revents = WP_NVAL;   /* INVALID_SOCKET too (Win11 26100) */
         set_wsa(WSAENOTSOCK);
         return SOCKET_ERROR;
     }
@@ -1579,7 +1579,7 @@ WINAPI int tt_ws2::tt_WSAPoll(WSAPOLLFD *fds, ULONG n, int timeout)
         short re = 0, h = p[i].revents;
         bool pre_invalid = (p[i].fd < 0);
         if (pre_invalid) {
-            if (fds[i].fd != INVALID_SOCKET || (fds[i].events & ~(WP_RDNORM | WP_RDBAND | WP_WRNORM))) re |= WP_NVAL;
+            re |= WP_NVAL;
         } else if (gone[i]) {
             re |= WP_NVAL;   /* closed during the poll too (Wine sock.c test_poll) */
         } else {

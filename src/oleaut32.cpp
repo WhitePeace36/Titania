@@ -1121,9 +1121,9 @@ static WINAPI HRESULT tt_SafeArrayGetElement(SAFEARRAY *psa, LONG *idx, void *ou
         return sa_rec(psa)->RecordCopy(cell, out);   /* out is the record info's business alone, as on Windows (bug: it was zeroed first, a fault for a pointer only RecordCopy understands) */
     }
     if (psa->fFeatures & FADF_BSTR) {
-        BSTR s = *(BSTR *)cell;
-        *(BSTR *)out = s ? tt_SysAllocStringByteLen((const char *)s, tt_SysStringByteLen(s)) : NULL;
-        return s && !*(BSTR *)out ? E_OUTOFMEMORY : S_OK;
+        BSTR s = *(BSTR *)cell;   /* a NULL cell comes back as an empty BSTR, not NULL (Win11 26100) */
+        *(BSTR *)out = tt_SysAllocStringByteLen((const char *)s, tt_SysStringByteLen(s));
+        return *(BSTR *)out ? S_OK : E_OUTOFMEMORY;
     }
     if (psa->fFeatures & (FADF_UNKNOWN | FADF_DISPATCH)) {
         IUnknown *u = *(IUnknown **)cell;

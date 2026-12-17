@@ -284,6 +284,72 @@ static bool is_key_prop(const std::string &cls, const std::string &name)
         return ieq(name, "InstanceName");
     return false;
 }
+
+/* __DERIVATION of the built-in classes (nearest superclass first) and the properties their CIM
+ * superclasses define: a class object reports those with WBEM_FLAVOR_ORIGIN_PROPAGATED, its own
+ * with WBEM_FLAVOR_ORIGIN_LOCAL (Win11 26100). Space-separated lists. */
+static const struct { const char *cls, *chain; } kWmiDerivation[] = {
+    { "Win32_OperatingSystem", "CIM_OperatingSystem CIM_LogicalElement CIM_ManagedSystemElement" },
+    { "Win32_Processor", "CIM_Processor CIM_LogicalDevice CIM_LogicalElement CIM_ManagedSystemElement" },
+    { "Win32_ComputerSystem", "CIM_UnitaryComputerSystem CIM_ComputerSystem CIM_System CIM_LogicalElement CIM_ManagedSystemElement" },
+    { "Win32_Process", "CIM_Process CIM_LogicalElement CIM_ManagedSystemElement" },
+    { "Win32_LogicalDisk", "CIM_LogicalDisk CIM_StorageExtent CIM_LogicalDevice CIM_LogicalElement CIM_ManagedSystemElement" },
+};
+static const struct { const char *cls, *props; } kCimProps[] = {
+    { "CIM_ManagedSystemElement", "Caption Description InstallDate Name Status" },
+    { "CIM_LogicalDevice", "Availability ConfigManagerErrorCode ConfigManagerUserConfig CreationClassName DeviceID ErrorCleared "
+                           "ErrorDescription LastErrorCode PNPDeviceID PowerManagementCapabilities PowerManagementSupported "
+                           "StatusInfo SystemCreationClassName SystemName" },
+    { "CIM_OperatingSystem", "CreationClassName CSCreationClassName CSName CurrentTimeZone Distributed FreePhysicalMemory "
+                             "FreeSpaceInPagingFiles FreeVirtualMemory LastBootUpTime LocalDateTime MaxNumberOfProcesses "
+                             "MaxProcessMemorySize NumberOfLicensedUsers NumberOfProcesses NumberOfUsers OSType "
+                             "OtherTypeDescription SizeStoredInPagingFiles TotalSwapSpaceSize TotalVirtualMemorySize "
+                             "TotalVisibleMemorySize Version" },
+    { "CIM_Processor", "AddressWidth CurrentClockSpeed DataWidth Family LoadPercentage MaxClockSpeed OtherFamilyDescription "
+                       "Role Stepping UniqueId UpgradeMethod" },
+    { "CIM_System", "CreationClassName NameFormat PrimaryOwnerContact PrimaryOwnerName Roles" },
+    { "CIM_UnitaryComputerSystem", "InitialLoadInfo LastLoadInfo PowerManagementCapabilities PowerManagementSupported "
+                                   "PowerState ResetCapability" },
+    { "CIM_Process", "CreationClassName CreationDate CSCreationClassName CSName ExecutionState Handle KernelModeTime "
+                     "OSCreationClassName OSName Priority TerminationDate UserModeTime WorkingSetSize" },
+    { "CIM_StorageExtent", "Access BlockSize ErrorMethodology NumberOfBlocks Purpose" },
+    { "CIM_LogicalDisk", "FreeSpace Size" },
+};
+static bool word_in(const char *list, const std::string &w)
+{
+    for (const char *p = list;;) {
+        const char *sp = strchr(p, ' ');
+        size_t n = sp ? (size_t)(sp - p) : strlen(p);
+        if (n == w.size() && !strncasecmp(p, w.c_str(), n)) return true;
+        if (!sp) return false;
+        p = sp + 1;
+    }
+}
+static std::vector<std::string> class_derivation(const object &o)
+{
+    std::vector<std::string> d;
+    const std::string *base = &o.cls;
+    if (!o.superclass.empty()) { d.push_back(o.superclass); base = &o.superclass; }   /* SpawnDerivedClass */
+    for (const auto &e : kWmiDerivation) {
+        if (!ieq(*base, e.cls)) continue;
+        for (const char *p = e.chain;;) {
+            const char *sp = strchr(p, ' ');
+            d.emplace_back(p, sp ? (size_t)(sp - p) : strlen(p));
+            if (!sp) break;
+            p = sp + 1;
+        }
+        break;
+    }
+    return d;
+}
+static LONG class_prop_flavor(const object &o, const std::string &name)
+{
+    if (o.genus != WBEM_GENUS_CLASS || !o.superclass.empty()) return WBEM_FLAVOR_ORIGIN_PROPAGATED;
+    for (const std::string &c : class_derivation(o))
+        for (const auto &e : kCimProps)
+            if (ieq(c, e.cls) && word_in(e.props, name)) return WBEM_FLAVOR_ORIGIN_PROPAGATED;
+    return WBEM_FLAVOR_ORIGIN_LOCAL;
+}
 static std::string escape_wmi_str(const std::string &s)
 {
     std::string out; out.reserve(s.size() + 4);
@@ -934,6 +1000,7 @@ static void collect(const std::string &cls, std::vector<object> &out)
             add_s(o, "CreationClassName", "Win32_Process"); add_s(o, "CSName", comp);
             add_null(o, "Status", CIM_STRING);
             add_i(o, "SessionId", p.session); add_i(o, "ThreadCount", (long long)tt_process_threads(p, &handles).size());
+            add_i(o, "HandleCount", handles);
             out.push_back(o);
         }
     } else if (ieq(cls, "Win32_PointingDevice")) {
@@ -1920,6 +1987,32 @@ static bool eval_expr(const object &o, const expr *root)
     return res;
 }
 static bool matches(const object &o, const std::unique_ptr<expr> &where) { return eval_expr(o, where.get()); }
+/* WHERE on a property the class does not have: WBEM_E_INVALID_QUERY (Win11 26100); classes without instances are not checked */
+static const char *unknown_where_prop(const expr *root, const std::vector<object> &all)
+{
+    if (!root || all.empty()) return nullptr;
+    std::vector<const expr *> st{ root };
+    while (!st.empty()) {
+        const expr *e = st.back();
+        st.pop_back();
+        if (e->kind != expr::E_CMP) {
+            if (e->lhs) st.push_back(e->lhs.get());
+            if (e->rhs) st.push_back(e->rhs.get());
+            continue;
+        }
+        if (e->prop.size() >= 2 && e->prop[0] == '_' && e->prop[1] == '_') continue;
+        bool known = false;
+        for (const object &o : all) if (find_prop(o, e->prop)) { known = true; break; }
+        if (!known) return e->prop.c_str();
+    }
+    return nullptr;
+}
+static void set_null(prop &p)
+{
+    p.null = true;
+    p.s.clear(); p.n = 0; p.d = 0.0;
+    p.bytes.clear(); p.i32s.clear(); p.strs.clear();
+}
 
 /* ------------------------------------------------------------------ COM objects */
 
@@ -2351,8 +2444,8 @@ class ClassObject final : public tt::Com<ClassObject, IWbemObjectAccess> {
         if (ieq(n, "__SERVER"))         { tmp = { "__SERVER", CIM_STRING, hostname_upper(), 0, false, 0.0, {} }; return true; }
         if (ieq(n, "__GENUS"))          { tmp = { "__GENUS", CIM_SINT32, "", o_.genus, false, 0.0, {} }; return true; }
         if (ieq(n, "__PROPERTY_COUNT")) { tmp = { "__PROPERTY_COUNT", CIM_SINT32, "", (long long)o_.props.size(), false, 0.0, {} }; return true; }
-        if (ieq(n, "__SUPERCLASS"))     { tmp = { "__SUPERCLASS", CIM_STRING, o_.superclass, 0, o_.superclass.empty(), 0.0, {} }; return true; }
-        if (ieq(n, "__DYNASTY"))        { tmp = { "__DYNASTY", CIM_STRING, o_.superclass.empty() ? o_.cls : o_.superclass, 0, o_.cls.empty(), 0.0, {} }; return true; }
+        if (ieq(n, "__SUPERCLASS"))     { auto d = class_derivation(o_); tmp = { "__SUPERCLASS", CIM_STRING, d.empty() ? "" : d[0], 0, d.empty(), 0.0, {} }; return true; }
+        if (ieq(n, "__DYNASTY"))        { auto d = class_derivation(o_); tmp = { "__DYNASTY", CIM_STRING, d.empty() ? o_.cls : d.back(), 0, o_.cls.empty(), 0.0, {} }; return true; }
         if (ieq(n, "__RELPATH"))        { std::string rp = make_relpath(o_); tmp = { "__RELPATH", CIM_STRING, rp, 0, rp.empty(), 0.0, {} }; return true; }
         if (ieq(n, "__PATH"))           { std::string rp = make_relpath(o_); std::string full = rp.empty() ? "" : "\\\\" + hostname_upper() + "\\" + o_.ns + ":" + rp; tmp = { "__PATH", CIM_STRING, full, 0, full.empty(), 0.0, {} }; return true; }
         if (ieq(n, "__DERIVATION"))     { is_derivation = true; return true; }
@@ -2368,13 +2461,13 @@ class ClassObject final : public tt::Com<ClassObject, IWbemObjectAccess> {
         return snap;
     }
 
-    static HRESULT emit_system_prop(const prop &tmp, bool is_deriv, const std::string &superclass,
+    static HRESULT emit_system_prop(const prop &tmp, bool is_deriv, const std::vector<std::string> &deriv,
                                     VARIANT *val, LONG *type, LONG *flavor)
     {
         if (is_deriv) {
             if (val) {
                 std::vector<std::u16string> d;
-                if (!superclass.empty()) d.push_back(u16(superclass));
+                for (const std::string &c : deriv) d.push_back(u16(c));
                 SAFEARRAY *sa = nullptr;
                 HRESULT hr = make_bstr_safearray(d, &sa);
                 if (hr < 0) return hr;
@@ -2468,27 +2561,30 @@ public:
         std::string n = u8(name);
         prop snap;
         bool found_prop = false, found_sys = false, is_deriv = false;
-        std::string superclass, cls;
+        std::string cls;
+        std::vector<std::string> deriv;
+        LONG fl = WBEM_FLAVOR_ORIGIN_PROPAGATED;
         pthread_mutex_lock(&lock_);
         const prop *p = find_prop(o_, n);
         if (p) {
             snap = copy_prop_value(*p);
             found_prop = true;
+            if (flavor) fl = class_prop_flavor(o_, n);
         } else {
             found_sys = get_system_prop(n, snap, is_deriv);
-            if (found_sys) superclass = o_.superclass;
-            else cls = o_.cls;
+            if (is_deriv) deriv = class_derivation(o_);
+            else if (!found_sys) cls = o_.cls;
         }
         pthread_mutex_unlock(&lock_);
         if (found_prop) {
             if (val) fill_variant(snap, val);
             if (type) *type = snap.cim;
-            if (flavor) *flavor = WBEM_FLAVOR_ORIGIN_PROPAGATED;
+            if (flavor) *flavor = fl;
             tt_set_last_error(0);
             return S_OK;
         }
         if (found_sys) {
-            HRESULT hr = emit_system_prop(snap, is_deriv, superclass, val, type, flavor);
+            HRESULT hr = emit_system_prop(snap, is_deriv, deriv, val, type, flavor);
             if (hr == S_OK) tt_set_last_error(0);
             return hr;
         }
@@ -2606,7 +2702,8 @@ public:
         prop snap;
         bool is_sys = false, is_deriv = false, found = false;
         const char *sn = nullptr;
-        std::string superclass;
+        std::vector<std::string> deriv;
+        LONG fl = WBEM_FLAVOR_ORIGIN_PROPAGATED;
         pthread_mutex_lock(&lock_);
         if ((iter_flags_ & WBEM_MASK_CONDITION_ORIGIN) == WBEM_FLAG_SYSTEM_ONLY) {
             static const char *const sys[] = { "__GENUS", "__CLASS", "__SUPERCLASS", "__DYNASTY", "__RELPATH", "__PROPERTY_COUNT", "__DERIVATION", "__SERVER", "__NAMESPACE", "__PATH" };
@@ -2614,13 +2711,14 @@ public:
                 sn = sys[iter_++];
                 is_sys = true;
                 found = get_system_prop(sn, snap, is_deriv);
-                superclass = o_.superclass;
+                if (is_deriv) deriv = class_derivation(o_);
             }
         } else {
             while (iter_ < o_.props.size()) {
                 const prop &p = o_.props[iter_++];
                 if ((iter_flags_ & WBEM_FLAG_KEYS_ONLY) && !is_key_prop(o_.cls, p.name)) continue;
                 snap = copy_prop_value(p);
+                if (flavor) fl = class_prop_flavor(o_, p.name);
                 found = true;
                 break;
             }
@@ -2631,7 +2729,7 @@ public:
                 *name = bstr_u8(sn);
                 if (!*name) return WBEM_E_OUT_OF_MEMORY;
             }
-            return found ? emit_system_prop(snap, is_deriv, superclass, val, type, flavor) : WBEM_E_NOT_FOUND;
+            return found ? emit_system_prop(snap, is_deriv, deriv, val, type, flavor) : WBEM_E_NOT_FOUND;
         }
         if (!found) return WBEM_S_NO_MORE_DATA;
         if (name) {
@@ -2640,7 +2738,7 @@ public:
         }
         if (val) fill_variant(snap, val);
         if (type) *type = snap.cim;
-        if (flavor) *flavor = WBEM_FLAVOR_ORIGIN_PROPAGATED;
+        if (flavor) *flavor = fl;
         return S_OK;
     }
     HRESULT WINAPI EndEnumeration() override
@@ -2820,7 +2918,8 @@ public:
         if (!ancestor) return WBEM_E_INVALID_PARAMETER;
         std::string a = u8(ancestor);
         pthread_mutex_lock(&lock_);
-        bool match = ieq(o_.cls, a) || (!o_.superclass.empty() && ieq(o_.superclass, a));
+        bool match = ieq(o_.cls, a);
+        if (!match) for (const std::string &c : class_derivation(o_)) if (ieq(c, a)) { match = true; break; }
         pthread_mutex_unlock(&lock_);
         return match ? S_OK : WBEM_S_FALSE;
     }
@@ -3584,6 +3683,7 @@ class Services final : public tt::Com<Services, IWbemServices> {
             return WBEM_E_INVALID_CLASS;
         }
         if (all.size() == 1 && all[0].cls.empty()) { TT_TRACE("wmi: unknown class %s\n", q.cls.c_str()); return WBEM_E_INVALID_CLASS; }
+        if (const char *bad = unknown_where_prop(q.where.get(), all)) { TT_TRACE("wmi: %s has no property %s\n", q.cls.c_str(), bad); return WBEM_E_INVALID_QUERY; }
         for (auto &o : all) {
             o.ns = ns_;
             if (!matches(o, q.where)) continue;
@@ -3594,13 +3694,7 @@ class Services final : public tt::Com<Services, IWbemServices> {
                 };
                 if (is_selected("__RELPATH") || is_selected("__PATH"))
                     o.relpath_override = make_relpath(o);
-                for (prop &p : o.props) {
-                    if (!is_selected(p.name)) {
-                        p.null = true;
-                        p.s.clear(); p.n = 0; p.d = 0.0;
-                        p.bytes.clear(); p.i32s.clear(); p.strs.clear();
-                    }
-                }
+                for (prop &p : o.props) if (!is_selected(p.name)) set_null(p);
                 for (const auto &n : q.props) {
                     if (n.size() >= 2 && n[0] == '_' && n[1] == '_') continue;   /* system properties are synthesized on Get() */
                     if (!find_prop(o, n)) add_null(o, n.c_str());
@@ -3638,8 +3732,12 @@ class Services final : public tt::Com<Services, IWbemServices> {
             if (c == ':') { colon = i; break; }
             if (c == '.' || c == '=' || c == '"' || c == '\'') break;
         }
-        if (colon != std::string::npos) p = p.substr(colon + 1);
-        else if (scan > 0) return WBEM_E_INVALID_OBJECT_PATH;
+        if (colon != std::string::npos) {
+            std::string ns = p.substr(scan, colon - scan);
+            for (char &c : ns) if (c == '/') c = '\\';
+            if (!valid_namespace(ns)) return WBEM_E_INVALID_NAMESPACE;
+            p = p.substr(colon + 1);
+        } else if (scan > 0) return WBEM_E_INVALID_OBJECT_PATH;
         if (p.empty()) return WBEM_E_INVALID_OBJECT_PATH;
 
         size_t sep = p.find_first_of(".=");
@@ -3713,10 +3811,14 @@ class Services final : public tt::Com<Services, IWbemServices> {
         std::vector<object> objs;
         HRESULT hr = run_objects(q, objs);
         if (hr == WBEM_E_INVALID_CLASS) return WBEM_E_NOT_FOUND;
+        if (hr == WBEM_E_INVALID_QUERY) return WBEM_E_INVALID_OBJECT_PATH;   /* a key the class does not have */
         if (hr != S_OK) return hr;
         if (implied_unknown_key) return WBEM_E_INVALID_OBJECT_PATH;
         if (objs.empty()) return WBEM_E_NOT_FOUND;
-        if (sep == std::string::npos) objs[0].genus = WBEM_GENUS_CLASS;
+        if (sep == std::string::npos) {   /* the class definition: no instance values */
+            objs[0].genus = WBEM_GENUS_CLASS;
+            for (prop &pr : objs[0].props) set_null(pr);
+        }
         *out_obj = new ClassObject(std::move(objs[0]));
         return S_OK;
     }

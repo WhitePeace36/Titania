@@ -1250,12 +1250,13 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<IDWriteTextLayout>> {
         bool trail = false;
         const Cluster &first = cl[vis[0]], &last = cl[vis.back()];
         if (x < first.x) { k = vis[0]; trail = first.rtl; in = false; }
-        else if (x >= last.x + last.width) { k = vis.back(); trail = !last.rtl; in = false; }
+        else if (x >= last.x + last.width) { k = vis.back(); trail = !last.rtl && !last.newline; in = false; }   /* past a hard break: before it (Win11 26100) */
         else {
             for (UINT32 v : vis) if (x >= cl[v].x && x < cl[v].x + cl[v].width) { k = v; break; }
             trail = (x >= cl[k].x + cl[k].width / 2) != cl[k].rtl;
         }
         cluster_metrics(k, m);
+        if (cl[k].newline) m->length = 1;   /* CR of a CRLF too (Win11 26100) */
         *trailing = trail; *inside = in;
         return S_OK;
     }
@@ -1273,7 +1274,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<IDWriteTextLayout>> {
         if (!n || cl.empty() || pos >= len()) {
             FLOAT x, y; DWRITE_HIT_TEST_METRICS_ h;
             HitTestTextPosition(pos, FALSE, &x, &y, &h);
-            h.width = 0; h.left = x;
+            h.width = 0; h.left = x; h.length = 0;   /* an empty range is a caret, length 0 (Win11 26100) */
             out.push_back(h);
         } else {
             UINT32 end = n > len() - pos ? len() : pos + n;

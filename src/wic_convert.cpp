@@ -7,8 +7,9 @@
  *   - straight -> premultiplied: c * a / 255 rounded; premultiplied -> straight: c * 255 / a rounded
  *     (clamped), 0 for a == 0. Premultiplied -> a format without alpha drops alpha (the colour as
  *     composited on black); premultiplied -> premultiplied keeps the values.
- *   - colour -> gray: Y = 0.2126 R + 0.7152 G + 0.0722 B on the stored values, taken as linear, then
- *     sRGB-encoded for integer gray formats (red 255 -> 127, green -> 220, blue -> 76).
+ *   - colour -> gray: Y = 0.2126 R + 0.7152 G + 0.0722 B on linear values (8/16-bit sources are
+ *     linearised first), then sRGB-encoded and rounded for integer gray formats (red 255 -> 127,
+ *     green -> 220, blue -> 76; RGB 7,37,20 -> 32 on Win11 26100).
  *   - formats without alpha read as opaque; 32bppBGR/RGB are written with 0xFF in the unused byte.
  *   - indexed destinations take the nearest palette entry; pixels at or below the alpha threshold
  *     (percent) take the palette's first transparent entry.
@@ -216,7 +217,7 @@ static inline BYTE l2s_u8(float c)
 }
 static inline BYTE y_to_gray8(float y)
 {
-    return l2s_u8(y);
+    return u8(linear_to_srgb(std::clamp(y, 0.0f, 1.0f)));
 }
 
 /* ---- generic path: rows of float RGBA ---- */
@@ -461,6 +462,7 @@ static void transform_row(const wic_pf *s, const wic_pf *d, px *p, UINT w)
     if (s_pm && !keep_pm)
         for (UINT x = 0; x < w; x++) { float a = p[x].a; if (a > 0) { p[x].r /= a; p[x].g /= a; p[x].b /= a; } else p[x].r = p[x].g = p[x].b = 0; }
     if (gray_conv) {
+        if (!s_lin) for (UINT x = 0; x < w; x++) { p[x].r = srgb_to_linear(p[x].r); p[x].g = srgb_to_linear(p[x].g); p[x].b = srgb_to_linear(p[x].b); }
         for (UINT x = 0; x < w; x++) { float y = 0.2126f * p[x].r + 0.7152f * p[x].g + 0.0722f * p[x].b; p[x].r = p[x].g = p[x].b = y; }
         cur_lin = true;
     }

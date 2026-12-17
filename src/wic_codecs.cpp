@@ -839,7 +839,8 @@ public:
         if (hsize == 12) {   /* BITMAPCOREHEADER */
             width = le16(p + o + 4); height = (int16_t)le16(p + o + 6); bpp = le16(p + o + 10); comp = 0; palent = 3;
         } else {
-            if (hsize < 40 || hsize > n - o) return WINCODEC_ERR_BADHEADER;   /* not o + hsize: wraps in 32 bits */
+            if (hsize < 40 || hsize > 124) return WINCODEC_ERR_UNKNOWNIMAGEFORMAT;   /* no BITMAPINFOHEADER..V5HEADER (Win11 26100) */
+            if (hsize > n - o) return WINCODEC_ERR_BADHEADER;   /* not o + hsize: wraps in 32 bits */
             width = (LONG)le32(p + o + 4); height = (LONG)le32(p + o + 8); bpp = le16(p + o + 14); comp = (int)le32(p + o + 16);
             LONG xppm = (LONG)le32(p + o + 24), yppm = (LONG)le32(p + o + 28);
             if (xppm > 0 && yppm > 0) { f.dx = xppm * 0.0254; f.dy = yppm * 0.0254; }

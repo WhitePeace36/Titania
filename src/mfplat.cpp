@@ -86,7 +86,7 @@ public:
         if (guid_eq(a, b)) *flags |= 1;   /* MF_MEDIATYPE_EQUAL_MAJOR_TYPES */
         bool sa = GetGUID(MF_MT_SUBTYPE, &a) >= 0, sb = other->GetGUID(MF_MT_SUBTYPE, &b) >= 0;
         if (sa == sb && (!sa || guid_eq(a, b))) *flags |= 2;   /* FORMAT_TYPES */
-        /* format data: every item except major/subtype/user-data/independence matches both ways */
+        /* format data: the items (except major/subtype/user-data/independence) of one type are a subset of the other's */
         auto data_match = [&](IMFAttributes_ *x, IMFAttributes_ *y) {
             UINT n = 0; x->GetCount(&n);
             for (UINT i = 0; i < n; i++) {
@@ -101,7 +101,7 @@ public:
             }
             return true;
         };
-        if ((*flags & 1) && (!sa || !sb || guid_eq(a, b)) && data_match(this, other) && data_match(other, this)) *flags |= 4;   /* FORMAT_DATA */
+        if ((*flags & 1) && (!sa || !sb || guid_eq(a, b)) && (data_match(this, other) || data_match(other, this))) *flags |= 4;   /* FORMAT_DATA */
         UINT la = 0, lb = 0;
         bool ua = GetBlobSize(MF_MT_USER_DATA, &la) >= 0, ub = other->GetBlobSize(MF_MT_USER_DATA, &lb) >= 0;
         if (ua == ub) {

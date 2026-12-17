@@ -1338,7 +1338,7 @@ static void test_malformed(void)
     BYTE bmp2[26]; memset(bmp2, 0, sizeof bmp2);
     bmp2[0] = 'B'; bmp2[1] = 'M'; put32(bmp2 + 14, 0xfffffff8);
     d = decode_guarded(bmp2, sizeof bmp2, &hr, &base);
-    CHECKHR(hr, WINCODEC_ERR_BADHEADER);
+    CHECKHR(hr, WINCODEC_ERR_UNKNOWNIMAGEFORMAT);   /* no known header size (Win11 26100) */
     if (d) IWICBitmapDecoder_Release(d);
     VirtualFree(base, 0, MEM_RELEASE);
     /* 8bpp 32x1 BMP whose pixel data offset is 0xfffffff0. Bug: on i386 offset + row size wrapped, passed
