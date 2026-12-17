@@ -670,6 +670,12 @@ static void test_filters(void)
             CHECK_HR(IMFVideoDisplayControl_SetVideoPosition(dc, &bad, NULL), E_INVALIDARG);
             CHECK_HR(IMFVideoDisplayControl_SetVideoPosition(dc, NULL, NULL), E_POINTER);
             CHECK_HR(IMFVideoDisplayControl_SetAspectRatioMode(dc, 0x100), E_INVALIDARG);
+            /* failed GetCurrentImage clears *dib / *size (no stale caller values) */
+            BITMAPINFOHEADER bih = { 0 };
+            BYTE *dib = (BYTE *)1; DWORD dsz = 7;
+            CHECK(IMFVideoDisplayControl_GetCurrentImage(dc, &bih, &dib, &dsz, NULL) == E_INVALIDARG && !dib && !dsz);
+            bih.biSize = sizeof bih; dib = (BYTE *)1; dsz = 7;
+            CHECK(IMFVideoDisplayControl_GetCurrentImage(dc, &bih, &dib, &dsz, NULL) == E_FAIL && !dib && !dsz);   /* no frame */
             IMFVideoDisplayControl_Release(dc);
         }
         IMFGetService_Release(gs);

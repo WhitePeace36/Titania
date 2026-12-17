@@ -1893,6 +1893,7 @@ HRESULT WindowlessControl::GetCurrentImage(BYTE **dib)
     tt::ScopedLock l(r->frame_lock_);
     if (r->frame_.empty()) { *dib = nullptr; return E_FAIL; }
     BYTE *p = (BYTE *)co_alloc(r->dib_size());
+    if (!p) { *dib = nullptr; return E_OUTOFMEMORY; }
     r->make_dib(p);
     *dib = p;
     return S_OK;
@@ -2135,10 +2136,12 @@ HRESULT EvrDisplay::RepaintVideo()
 HRESULT EvrDisplay::GetCurrentImage(BITMAPINFOHEADER_ *bih, BYTE **dib, DWORD *size, LONGLONG *time)
 {
     if (!bih || !dib || !size) return E_POINTER;
+    *dib = nullptr; *size = 0;
     if (bih->biSize != sizeof *bih) return E_INVALIDARG;
     tt::ScopedLock l(r->frame_lock_);
     if (r->frame_.empty()) return E_FAIL;
     BYTE *p = (BYTE *)co_alloc(r->dib_size());
+    if (!p) return E_OUTOFMEMORY;
     r->make_dib(p);
     memcpy(bih, p, sizeof *bih);
     *size = (DWORD)(r->dib_size() - sizeof *bih);
@@ -2526,6 +2529,7 @@ public:
     {
         reclaim(false);
         WAVEHDR_ *h = (WAVEHDR_ *)malloc(sizeof *h + n);
+        if (!h) return;
         memset(h, 0, sizeof *h);
         h->lpData = (char *)(h + 1);
         memcpy(h->lpData, p, n);

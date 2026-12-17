@@ -2955,3 +2955,10 @@ src/ws2_32_internal.h     ^wave_1054_wine_conf_net_crypto\b
 tests/wave_1059_stub_burn_w6.c ^wave_1059_stub_burn_w6\b
 src/ordinals_win26100.cpp ^(wave_1031_stub_burn_w2|wave_1059_stub_burn_w6)\b
 src/shell32_pidl.cpp      ^(shellns_590|wave_1059_stub_burn_w6)\b
+# wave_1064: audit 38 (audio & media): mixer handle lookups under the lock, IMFByteStream-on-IStream I/O serialised, CoTaskMemAlloc checks
+tests/wave_1064_audit38_audio_media.c ^wave_1064_audit38_audio_media\b
+src/winmm_wave.cpp        ^wave_1064_audit38_audio_media\b
+src/mfsource.cpp          ^(mfplat|wave_1064_audit38_audio_media)\b
+src/mftransform.cpp       ^(mfsession|wave_1064_audit38_audio_media)\b
+src/xaudio2_fx.cpp        ^(xaudio2|wave_1064_audit38_audio_media)\b
+src/xaudio2_hrtf.cpp      ^(xaudio2|wave_1064_audit38_audio_media)\b

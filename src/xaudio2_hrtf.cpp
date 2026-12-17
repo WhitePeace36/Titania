@@ -139,6 +139,7 @@ public:
     {
         if (!out) return E_POINTER;
         auto *p = (XAPO_REGISTRATION_PROPERTIES *)tt_heap_alloc(sizeof(XAPO_REGISTRATION_PROPERTIES), true);
+        if (!p) { *out = nullptr; return E_OUTOFMEMORY; }
         p->clsid = CLSID_HrtfApo_;
         static const char name[] = "HrtfApo";
         for (int i = 0; name[i]; i++) p->FriendlyName[i] = (WCHAR)name[i];
@@ -157,6 +158,7 @@ public:
         if (mono_float(f, ch) && rate_ok) return S_OK;
         if (supported) {
             auto *n = (WAVEFORMATEX *)tt_heap_alloc(sizeof(WAVEFORMATEX), true);
+            if (!n) return E_OUTOFMEMORY;
             UINT32 rate = other ? other->nSamplesPerSec : f->nSamplesPerSec;
             if (rate < XAUDIO2_MIN_SAMPLE_RATE || rate > XAUDIO2_MAX_SAMPLE_RATE) rate = 48000;
             n->wFormatTag = 3; n->nChannels = ch; n->nSamplesPerSec = rate; n->wBitsPerSample = 32;

@@ -1793,6 +1793,7 @@ static WINAPI HRESULT tt_MFTEnum(GUID category, UINT32 flags, const MFT_REGISTER
     std::vector<Candidate> c = enumerate(category, 1 /* SYNCMFT: MFTEnum lists registered synchronous MFTs */, in, out);
     if (c.empty()) return S_OK;
     *clsids = (GUID *)tt_heap_alloc(c.size() * sizeof(GUID), false);
+    if (!*clsids) return E_OUTOFMEMORY;
     for (size_t i = 0; i < c.size(); i++) (*clsids)[i] = c[i].clsid;
     *count = (UINT32)c.size();
     return S_OK;
