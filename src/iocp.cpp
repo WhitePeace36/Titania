@@ -712,13 +712,21 @@ extern void tt_pipe_transfer_pends(tt_object *o);
 extern void tt_pipe_transfer_done(tt_object *o);
 extern int tt_pipe_fd_acquire(tt_object *o);
 extern void tt_pipe_fd_release(tt_object *o);
+extern void tt_pipe_read_pend_begin(tt_object *o);
+extern void tt_pipe_read_progress(tt_object *o);
+extern void tt_pipe_read_pend_end(tt_object *o);
+struct PipePeerSync { tt_object *peer; uint32_t seq; };
+extern PipePeerSync tt_pipe_peer_sync_begin(tt_object *o);
+extern void tt_pipe_peer_sync_end(PipePeerSync &s, bool wrote_any);
 namespace {
 typedef void (WINAPI *completion_t)(DWORD, DWORD, void *);
 /* fd: the operation's own duplicate of the object's fd. DisconnectNamedPipe closes the object's fd and
  * a new client brings another; transfers on the object's current fd took the next client's data. */
 struct pending { tt_object *o; OVERLAPPED_ *ov; void *buf; DWORD n; bool write; int cancel; HANDLE h; int listen_fd = -1; int fd = -1; int accepted = -1;
                  completion_t apc = nullptr; tt_thread *thread = nullptr; uint64_t issuer = 0 /* tt_issuer() */; bool cancelled = false;
-                 DWORD cancel_status = ST_CANCELLED; /* set with cancelled (pend_lock): a pipe end's last close says PIPE_BROKEN */ };
+                 DWORD cancel_status = ST_CANCELLED; /* set with cancelled (pend_lock): a pipe end's last close says PIPE_BROKEN */
+                 DWORD done = 0; /* cumulative bytes transferred across EAGAIN resumptions (pipes) */
+                 bool pipe_rd_pend = false; };
 pthread_mutex_t pend_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<pending *> pend;
 /* cancelled operations taken off the pending lists (both engines) whose completion is not posted yet; cancel_seq
@@ -755,7 +763,15 @@ pthread_mutex_t nb_lock = PTHREAD_MUTEX_INITIALIZER;
 bool nb_transfer(int fd, pending *p, DWORD *status, DWORD *bytes)
 {
     /* named pipe ends: messages, partial message reads (STATUS_BUFFER_OVERFLOW), disconnects (pipe.cpp) */
-    if (p->o->type == TT_OBJ_FILE && p->o->u.file.pipe) return tt_pipe_nb_transfer(p->o, fd, p->buf, p->n, p->write, status, bytes);
+    if (p->o->type == TT_OBJ_FILE && p->o->u.file.pipe) {
+        *bytes = p->done;
+        bool fin = tt_pipe_nb_transfer(p->o, fd, p->buf, p->n, p->write, status, bytes);
+        if (!fin) {
+            if (!p->write && *bytes != p->done) tt_pipe_read_progress(p->o);
+            p->done = *bytes;
+        }
+        return fin;
+    }
     if (fd_is_socket(p->o, fd)) {
         ssize_t r;
         do r = p->write ? send(fd, p->buf, p->n, MSG_DONTWAIT | MSG_NOSIGNAL) : recv(fd, p->buf, p->n, MSG_DONTWAIT); while (r < 0 && errno == EINTR);
@@ -827,7 +843,7 @@ bool uring_ready(void *ctx, int revents, DWORD *status, DWORD *bytes)
     int fd = p->fd;
     if (revents & POLLNVAL) { *status = ST_PIPE_BROKEN; *bytes = 0; return true; }
     bool done = nb_transfer(fd, p, status, bytes);
-    if (!done && (revents & (POLLERR | POLLHUP)) && !p->write) { *status = ST_PIPE_BROKEN; *bytes = 0; return true; }
+    if (!done && (revents & (POLLERR | POLLHUP)) && !p->write) { *status = p->done ? 0 : ST_PIPE_BROKEN; *bytes = p->done; return true; }
     return done;
 }
 /* a pipe end is signaled again (pipe.cpp's tt_pipe_busy) */
@@ -836,7 +852,10 @@ void uring_done(void *ctx)
 {
     pending *p = (pending *)ctx;
     if (p->listen_fd >= 0) tt_pipe_accept_done(p->o, p->accepted);   /* the reaper completed the ConnectNamedPipe */
-    else transfer_done(p->o);
+    else {
+        transfer_done(p->o);
+        if (p->pipe_rd_pend) tt_pipe_read_pend_end(p->o);
+    }
     if (p->fd >= 0) close(p->fd);
     delete p;
 }
@@ -853,9 +872,9 @@ void *worker(void *arg)
         /* a pipe end reads what is still queued first: AF_UNIX reports a peer that closed with data of its own unread
          * as POLLERR (bug: the answer the server wrote before it disconnected was lost; pipe.cpp's recv_locked) */
         bool pipe_end = p->o->type == TT_OBJ_FILE && p->o->u.file.pipe;
-        if ((pf[0].revents & POLLNVAL) || ((pf[0].revents & POLLERR) && !pipe_end)) { status = ST_PIPE_BROKEN; break; }
+        if ((pf[0].revents & POLLNVAL) || ((pf[0].revents & POLLERR) && !pipe_end)) { status = p->write ? ST_PIPE_CLOSING : (p->done ? 0 : ST_PIPE_BROKEN); bytes = p->done; break; }
         if (nb_transfer(fd, p, &status, &bytes)) break;   /* readiness can be stale when several readers share a pipe */
-        if (pf[0].revents & POLLERR) { status = ST_PIPE_BROKEN; break; }
+        if (pf[0].revents & POLLERR) { status = p->write ? ST_PIPE_CLOSING : (p->done ? 0 : ST_PIPE_BROKEN); bytes = p->done; break; }
     }
     bool cancelled;
     {
@@ -865,7 +884,10 @@ void *worker(void *arg)
     }
     complete_pending(p, status, bytes);
     if (p->listen_fd >= 0) tt_pipe_accept_done(p->o, p->accepted);
-    else transfer_done(p->o);
+    else {
+        transfer_done(p->o);
+        if (p->pipe_rd_pend) tt_pipe_read_pend_end(p->o);
+    }
     close(p->cancel);
     if (p->fd >= 0) close(p->fd);
     if (cancelled) tt_cancel_finishing(false);
@@ -908,6 +930,7 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
         try_now = poll(&pf, 1, 0) == 1;
     }
     if (try_now) {
+        PipePeerSync psync = (is_pipe && write) ? tt_pipe_peer_sync_begin(o) : PipePeerSync{ nullptr, 0 };
         DWORD status = 0, bytes = 0;
         bool fin = nb_transfer(fd, &probe, &status, &bytes);
         if (fin) {
@@ -915,6 +938,7 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
             /* a failure at once completes nothing (no event, no packet: the caller handles it);
              * writing to a pipe whose reader is gone is ERROR_NO_DATA */
             if (status == ST_BUFFER_OVERFLOW) {   /* part of a message: the operation completes, the call says ERROR_MORE_DATA */
+                tt_pipe_peer_sync_end(psync, false);
                 if (done) *done = 0;
                 if (apc) complete_pending(&probe, status, bytes);
                 else tt_overlapped_complete(o, ov, status, bytes, false);
@@ -924,12 +948,14 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
                 tt_set_last_error(234 /* ERROR_MORE_DATA */);
                 return 0;
             }
-            if (status) { tt_set_last_error(write && (status == ST_PIPE_BROKEN || status == ST_PIPE_CLOSING) ? 232 /* ERROR_NO_DATA */ : status_to_error(status)); return 0; }
+            if (status) { tt_pipe_peer_sync_end(psync, false); tt_set_last_error(write && (status == ST_PIPE_BROKEN || status == ST_PIPE_CLOSING) ? 232 /* ERROR_NO_DATA */ : status_to_error(status)); return 0; }
             if (apc) complete_pending(&probe, 0, bytes);
             else tt_overlapped_complete(o, ov, 0, bytes, true);
             transfer_done(o);
+            tt_pipe_peer_sync_end(psync, bytes > 0);
             return 1;
         }
+        tt_pipe_peer_sync_end(psync, false);
     }
     if (is_pipe && __atomic_load_n(&o->u.file.fd, __ATOMIC_ACQUIRE) != fd) {
         tt_set_last_error(233 /* ERROR_PIPE_NOT_CONNECTED */);
@@ -937,6 +963,7 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
     }
     /* not ready: poll on io_uring (no thread), else a worker thread */
     if (o->u.file.pipe) tt_pipe_transfer_pends(o);
+    if (is_pipe && !write) { tt_pipe_read_pend_begin(o); probe.pipe_rd_pend = true; }
     {
         pending *u = new pending(probe);
         u->fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
@@ -956,6 +983,7 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
             TT_TRACE("iocp async io: dup/eventfd failed fd=%d cancel=%d errno=%d -> STATUS_INSUFFICIENT_RESOURCES\n", p->fd, p->cancel, errno);
         if (p->cancel >= 0) close(p->cancel);
         if (p->fd >= 0) close(p->fd);
+        if (p->pipe_rd_pend) tt_pipe_read_pend_end(o);
         delete p;
         transfer_done(o);
         __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, __ATOMIC_SEQ_CST);
@@ -975,7 +1003,7 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
             TT_TRACE("iocp async io: pthread_create failed rc=%d -> STATUS_INSUFFICIENT_RESOURCES\n", pt_rc);
         pthread_attr_destroy(&a);
         { tt::ScopedLock l(pend_lock); for (auto it = pend.begin(); it != pend.end(); ++it) if (*it == p) { pend.erase(it); break; } }
-        close(p->cancel); close(p->fd); transfer_done(o); tt_object_release(o); delete p;
+        close(p->cancel); close(p->fd); transfer_done(o); if (p->pipe_rd_pend) tt_pipe_read_pend_end(o); tt_object_release(o); delete p;
         __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, __ATOMIC_SEQ_CST);
         ov_wake_if_needed(ov);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);

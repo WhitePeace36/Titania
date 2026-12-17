@@ -247,6 +247,69 @@ static WINAPI int tt_shutdown(SOCKET h, int how)
     return wsa_ok(0);
 }
 
+/* Check whether an EADDRINUSE conflict on a TCP bind is solely due to TIME_WAIT sockets (Windows
+ * allows binding without SO_REUSEADDR over TIME_WAIT, whereas Linux rejects it unless both sockets
+ * have SO_REUSEADDR). Returns true only when at least one conflicting TIME_WAIT entry exists and no
+ * non-TIME_WAIT socket conflicts with (ss, port). */
+static bool tcp_conflict_only_timewait(int fd, const sockaddr_storage &ss)
+{
+    uint16_t port = ss.ss_family == AF_INET ? ntohs(((const sockaddr_in *)&ss)->sin_port)
+                  : ss.ss_family == AF_INET6 ? ntohs(((const sockaddr_in6 *)&ss)->sin6_port) : 0;
+    if (!port) return false;
+    bool saw_tw = false;
+    bool want_v4 = ss.ss_family == AF_INET;
+    bool want_v6 = ss.ss_family == AF_INET6;
+    uint32_t v4_addr = want_v4 ? ((const sockaddr_in *)&ss)->sin_addr.s_addr : 0;
+    uint32_t v6_addr[4] = {};
+    bool v6_wild = false, v6_v4mapped = false;
+    if (want_v6) {
+        const auto &a6 = ((const sockaddr_in6 *)&ss)->sin6_addr;
+        memcpy(v6_addr, &a6, 16);
+        v6_wild = IN6_IS_ADDR_UNSPECIFIED(&a6);
+        v6_v4mapped = IN6_IS_ADDR_V4MAPPED(&a6);
+        int v6only = 1; socklen_t vl = sizeof v6only;
+        if (!getsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, &vl) && !v6only && (v6_wild || v6_v4mapped)) {
+            want_v4 = true;
+            v4_addr = v6_v4mapped ? v6_addr[3] : 0;
+        }
+    }
+    auto scan = [&](const char *path, bool is_v6) -> bool {
+        FILE *fp = fopen(path, "r");
+        if (!fp) return true;
+        char line[256];
+        if (!fgets(line, sizeof line, fp)) { fclose(fp); return true; }
+        while (fgets(line, sizeof line, fp)) {
+            unsigned lport = 0, st = 0;
+            bool conflict = false;
+            if (!is_v6) {
+                unsigned la = 0;
+                if (sscanf(line, " %*u: %8x:%4x %*8x:%*4x %2x", &la, &lport, &st) != 3) continue;
+                if (lport != port) continue;
+                conflict = (la == 0 || v4_addr == 0 || la == v4_addr);
+            } else {
+                unsigned la[4] = {};
+                if (sscanf(line, " %*u: %8x%8x%8x%8x:%4x %*32x:%*4x %2x", &la[0], &la[1], &la[2], &la[3], &lport, &st) != 6) continue;
+                if (lport != port) continue;
+                bool ew = (!la[0] && !la[1] && !la[2] && !la[3]);
+                bool ev4m = (!la[0] && !la[1] && la[2] == htonl(0x0000FFFFu));
+                if (ss.ss_family == AF_INET6) {
+                    conflict = ew || v6_wild || !memcmp(la, v6_addr, 16);
+                } else {
+                    conflict = ew || (ev4m && (v4_addr == 0 || la[3] == v4_addr));
+                }
+            }
+            if (!conflict) continue;
+            if (st == 0x06 /* TCP_TIME_WAIT */) saw_tw = true;
+            else { fclose(fp); return false; }
+        }
+        fclose(fp);
+        return true;
+    };
+    if (want_v4 && !scan("/proc/net/tcp", false)) return false;
+    if ((want_v6 || want_v4) && !scan("/proc/net/tcp6", true)) return false;
+    return saw_tw;
+}
+
 WINAPI int tt_ws2::tt_bind(SOCKET h, const void *a, int len)
 {
     sref r; if (!r.get(h)) return SOCKET_ERROR;
@@ -277,9 +340,21 @@ WINAPI int tt_ws2::tt_bind(SOCKET h, const void *a, int len)
             if ((!getsockopt(r.fd, SOL_SOCKET, SO_REUSEADDR, &ru, &rl) && ru) || excl_bind_conflicts(r.s->type, ss)) {
                 set_wsa(WSAEACCES); return SOCKET_ERROR;
             }
+            if (r.s->type == SOCK_STREAM && (ss.ss_family == AF_INET || ss.ss_family == AF_INET6) &&
+                tcp_conflict_only_timewait(r.fd, ss)) {
+                int one = 1, zero = 0;
+                if (!setsockopt(r.fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one)) {
+                    int rc = bind(r.fd, (sockaddr *)&ss, n);
+                    int re = errno;
+                    setsockopt(r.fd, SOL_SOCKET, SO_REUSEADDR, &zero, sizeof zero);
+                    e = rc ? re : 0;
+                }
+            }
         }
-        errno = e;
-        return fail();
+        if (e) {
+            errno = e;
+            return fail();
+        }
     }
     mark_bound(r.s, r.fd);
     if (emu_get(r.s, 0xFFFF, ~0x0004)) excl_bind_add(r.s, r.fd, ss);
@@ -1028,6 +1103,14 @@ static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int le
         }
         if (hl == IPPROTO_IPV6 && ho == IPV6_MULTICAST_LOOP) v = v != 0;
         if (hl == SOL_SOCKET && (ho == SO_SNDBUF || ho == SO_RCVBUF)) {
+            if (r.s->type == SOCK_STREAM && v >= 0) {
+                /* Disable Linux TCP auto-tuning when a program shrinks buffers (sendfile backpressure),
+                 * keeping a 16 KiB floor so non-blocking sends with SO_SNDBUF=0 still fit whole. */
+                int hv = v < 16384 ? 16384 : v;
+                int rc = sso(s, hl, ho, &hv, sizeof hv);
+                if (!rc) emu_set(r.s, level, opt, v);
+                return rc;
+            }
             int cur = 0; socklen_t cl = sizeof cur;
             bool keep = v >= 0 && !getsockopt(s, hl, ho, &cur, &cl) && v <= cur / 2;
             int rc = keep ? 0 : sso(s, hl, ho, &v, sizeof v);

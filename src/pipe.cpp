@@ -234,6 +234,9 @@ struct tt_pipe {
     pthread_mutex_t rl = PTHREAD_MUTEX_INITIALIZER;   /* reads and the leftover */
     std::vector<char> left; size_t loff = 0;          /* the unread rest of a message */
     size_t left_size() const { return left.size() - loff; }
+    uint32_t msg_rem = 0;                             /* remaining unread bytes of current multi-chunk message (rl) */
+    uint32_t pend_reads = 0;                          /* atomic: pending overlapped reads on this pipe end */
+    uint32_t read_seq = 0;                            /* atomic/futex: bumped when a pending read progresses or finishes */
     bool released = false;           /* server: the instance was given up (last CloseHandle) */
     uint32_t closed = 0;             /* last handle of this end closed (wakes tt_pipe_flush) */
     bool shared = false;             /* another process holds this end too (inheritance, DuplicateHandle; atomic) */
@@ -385,20 +388,43 @@ NTSTATUS end_fd_pin(tt_object *o, tt_pipe *p, PipeFdPin &pin)
 /* end of data from the other end: closed (broken), or this client was disconnected */
 NTSTATUS eof_status(tt_pipe *p) { return client_dropped(p) ? ST_PIPE_DISCONNECTED : ST_PIPE_BROKEN; }
 
-/* One read attempt that never blocks (pipe read lock held). Message read mode returns one message
- * (ST_BUFFER_OVERFLOW with the rest kept when it does not fit); byte mode fills the buffer from as
- * many messages as are there. ST_PENDING: nothing there. */
+/* Message-mode pipes (AF_UNIX SOCK_SEQPACKET) frame every message with a 4-byte total payload
+ * length prefix on packet 0 and split messages > PIPE_MSG_CHUNK into continuation packets so
+ * arbitrarily large messages (e.g. 16 MiB) stream cleanly within Linux's default wmem_max. */
+constexpr DWORD PIPE_MSG_CHUNK = 65536u;
+
+/* Exact unread payload bytes on a message pipe from the shared-memory counters (excluding 4-byte headers). */
+DWORD msg_avail_bytes(tt_pipe *p, int q, DWORD msg_hint)
+{
+    if (!q && !p->left_size() && !p->msg_rem) return 0;
+    DWORD total = 0;
+    if (ns_slot *sl = slot_of(p)) {
+        if (p->server || __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE) == p->gen) {
+            uint64_t wr = __atomic_load_n(p->server ? &sl->c_wr : &sl->s_wr, __ATOMIC_ACQUIRE);
+            uint64_t rd = __atomic_load_n(p->server ? &sl->s_rd : &sl->c_rd, __ATOMIC_ACQUIRE);
+            if (wr > rd) total = (DWORD)(wr - rd > UINT32_MAX ? UINT32_MAX : wr - rd);
+        }
+    }
+    if (total < msg_hint) total = msg_hint;
+    if (!total && q > (int)sizeof(uint32_t)) total = (DWORD)((size_t)q - sizeof(uint32_t));
+    return total;
+}
+
+/* One read attempt that never blocks (pipe read lock held). *got is IN/OUT progress so multi-chunk
+ * message reads resume across EAGAIN without premature ST_BUFFER_OVERFLOW. Message read mode returns
+ * one message (ST_BUFFER_OVERFLOW with the rest kept when it does not fit); byte mode fills the
+ * buffer from as many messages as are there. ST_PENDING: nothing there (or next chunk not yet ready). */
 NTSTATUS recv_locked_body(tt_pipe *p, int fd, char *buf, DWORD n, DWORD *got)
 {
-    *got = 0;
     bool msg_mode = p->message && p->read_mode;
     if (p->left_size()) {
-        size_t k = p->left_size() < n ? p->left_size() : n;
-        if (k && !tt_poke_copy(buf, p->left.data() + p->loff, k)) return (NTSTATUS)0xC0000005;
-        p->loff += k; *got = (DWORD)k;
+        size_t k = std::min<size_t>(p->left_size(), (size_t)(n - *got));
+        if (k && !tt_poke_copy(buf + *got, p->left.data() + p->loff, k)) return *got ? 0 : (NTSTATUS)0xC0000005;
+        p->loff += k; *got += (DWORD)k;
         if (p->left_size()) return msg_mode ? ST_BUFFER_OVERFLOW : 0;
         p->left.clear(); p->loff = 0;
-        if (msg_mode || *got == n) return 0;
+        if (!p->msg_rem && (msg_mode || *got == n)) return 0;
+        if (p->msg_rem && *got == n) return msg_mode ? ST_BUFFER_OVERFLOW : 0;
     }
     /* AF_UNIX reports a peer that closed with data of ours unread as ECONNRESET once, and a SOCK_SEQPACKET socket
      * reports it before the data still queued for us (bug: the answer the server wrote before it disconnected or
@@ -422,64 +448,131 @@ NTSTATUS recv_locked_body(tt_pipe *p, int fd, char *buf, DWORD n, DWORD *got)
             if (errno == EAGAIN) return *got ? 0 : ST_PENDING;
             return *got ? 0 : errno == EFAULT ? (NTSTATUS)0xC0000005 : (errno == ECONNRESET || errno == EPIPE ? eof_status(p) : ST_IO_DEVICE_ERROR);
         }
-        ssize_t sz;
-        do sz = recv(fd, NULL, 0, MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT); while (sz < 0 && errno == EINTR);
-        if (sz < 0 && errno == ECONNRESET && !reset_seen) { reset_seen = true; continue; }
-        if (sz < 0 && errno == EAGAIN) return *got ? 0 : ST_PENDING;
-        if (sz < 0) return *got ? 0 : errno == ECONNRESET || errno == EPIPE ? eof_status(p) : ST_IO_DEVICE_ERROR;
-        if (sz == 0) {   /* an empty message, or the end */
-            struct pollfd pf = { fd, POLLIN | POLLRDHUP, 0 };
-            if (poll(&pf, 1, 0) == 1 && (pf.revents & (POLLRDHUP | POLLHUP))) {
-                /* eof_recheck: a SOCK_SEQPACKET recv looks at the queue before the shutdown, so a message the peer sent
-                 * and closed right after in between reads as the end (bug: mio's read_more_data_race got
-                 * ERROR_BROKEN_PIPE with the whole message still queued). Seen closed, the queue is final: look again. */
-                do sz = recv(fd, NULL, 0, MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT); while (sz < 0 && errno == EINTR);
-                if (sz != 0) continue;   /* data, or an error the loop reports as before */
-                return *got ? 0 : eof_status(p);
+        if (p->msg_rem > 0) {
+            if (*got >= n) return msg_mode ? ST_BUFFER_OVERFLOW : 0;
+            ssize_t sz;
+            do sz = recv(fd, NULL, 0, MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT); while (sz < 0 && errno == EINTR);
+            if (sz < 0 && errno == ECONNRESET && !reset_seen) { reset_seen = true; continue; }
+            if (sz < 0 && errno == EAGAIN) return (p->nowait && *got) ? (msg_mode ? ST_BUFFER_OVERFLOW : 0) : ST_PENDING;
+            if (sz < 0) { p->msg_rem = 0; return *got ? 0 : (errno == ECONNRESET || errno == EPIPE ? eof_status(p) : ST_IO_DEVICE_ERROR); }
+            if (sz == 0) { p->msg_rem = 0; return *got ? 0 : eof_status(p); }
+            if ((size_t)sz <= (size_t)(n - *got)) {
+                ssize_t r;
+                do r = recv(fd, buf + *got, (size_t)sz, MSG_DONTWAIT); while (r < 0 && errno == EINTR);
+                if (r < 0 && errno == ECONNRESET && !reset_seen) { reset_seen = true; continue; }
+                if (r < 0) return *got ? 0 : errno == EFAULT ? (NTSTATUS)0xC0000005 : errno == EAGAIN ? ST_PENDING : (errno == ECONNRESET || errno == EPIPE ? eof_status(p) : ST_IO_DEVICE_ERROR);
+                if (r == 0) { p->msg_rem = 0; return *got ? 0 : eof_status(p); }
+                *got += (DWORD)r;
+                p->msg_rem = p->msg_rem > (DWORD)r ? p->msg_rem - (DWORD)r : 0u;
+                if (!p->msg_rem) {
+                    if (msg_mode || *got == n) return 0;
+                    continue;
+                }
+                if (*got == n) return msg_mode ? ST_BUFFER_OVERFLOW : 0;
+                continue;
             }
-            char c; recv(fd, &c, 0, MSG_DONTWAIT);
-            return 0;
-        }
-        if (n == 0) return msg_mode ? ST_BUFFER_OVERFLOW : 0;
-        if ((size_t)sz <= n - *got) {
+            std::vector<char> tmp((size_t)sz);
             ssize_t r;
-            do r = recv(fd, buf + *got, (size_t)sz, MSG_DONTWAIT); while (r < 0 && errno == EINTR);
+            do r = recv(fd, tmp.data(), tmp.size(), MSG_DONTWAIT); while (r < 0 && errno == EINTR);
             if (r < 0 && errno == ECONNRESET && !reset_seen) { reset_seen = true; continue; }
-            if (r < 0) return *got ? 0 : errno == EFAULT ? (NTSTATUS)0xC0000005 : errno == EAGAIN ? ST_PENDING : (errno == ECONNRESET || errno == EPIPE ? eof_status(p) : ST_IO_DEVICE_ERROR);
-            if (r == 0) return *got ? 0 : eof_status(p);
-            *got += (DWORD)r;
+            if (r < 0) return *got ? 0 : errno == EAGAIN ? ST_PENDING : (errno == ECONNRESET || errno == EPIPE ? eof_status(p) : ST_IO_DEVICE_ERROR);
+            if (r == 0) { p->msg_rem = 0; return *got ? 0 : eof_status(p); }
+            size_t k = std::min<size_t>(n - *got, (size_t)r);
+            p->msg_rem = p->msg_rem > (DWORD)r ? p->msg_rem - (DWORD)r : 0u;
+            if (k && !tt_poke_copy(buf + *got, tmp.data(), k)) {
+                p->left.assign(tmp.begin(), tmp.begin() + (ptrdiff_t)r);
+                p->loff = 0;
+                return *got ? 0 : (NTSTATUS)0xC0000005;
+            }
+            *got += (DWORD)k;
+            if ((size_t)r > k) {
+                p->left.assign(tmp.begin() + (ptrdiff_t)k, tmp.begin() + (ptrdiff_t)r);
+                p->loff = 0;
+            }
+            if (p->left_size() || p->msg_rem) return msg_mode ? ST_BUFFER_OVERFLOW : 0;
             if (msg_mode || *got == n) return 0;
             continue;
         }
-        std::vector<char> tmp((size_t)sz);
+        uint32_t hdr = 0;
+        ssize_t sz;
+        do sz = recv(fd, &hdr, sizeof hdr, MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT); while (sz < 0 && errno == EINTR);
+        if (sz < 0 && errno == ECONNRESET && !reset_seen) { reset_seen = true; continue; }
+        if (sz < 0 && errno == EAGAIN) return *got ? 0 : ST_PENDING;
+        if (sz < 0) return *got ? 0 : errno == ECONNRESET || errno == EPIPE ? eof_status(p) : ST_IO_DEVICE_ERROR;
+        if (sz == 0) {   /* EOF (empty messages are 4-byte {0} packets) */
+            struct pollfd pf = { fd, POLLIN | POLLRDHUP, 0 };
+            if (poll(&pf, 1, 0) == 1 && (pf.revents & (POLLRDHUP | POLLHUP))) {
+                do sz = recv(fd, &hdr, sizeof hdr, MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT); while (sz < 0 && errno == EINTR);
+                if (sz != 0) continue;
+            }
+            return *got ? 0 : eof_status(p);
+        }
+        DWORD pkt_pay = (size_t)sz > sizeof hdr ? (DWORD)((size_t)sz - sizeof hdr) : 0u;
+        DWORD total_msg = hdr < pkt_pay ? pkt_pay : hdr;
+        if (total_msg == 0) {
+            recv(fd, &hdr, sizeof hdr, MSG_DONTWAIT);
+            return 0;
+        }
+        if (n == 0) return msg_mode ? ST_BUFFER_OVERFLOW : 0;
+        if (pkt_pay <= n - *got) {
+            uint32_t dhdr = 0;
+            struct iovec iov[2] = { { &dhdr, sizeof dhdr }, { buf + *got, pkt_pay } };
+            struct msghdr mh = {};
+            mh.msg_iov = iov;
+            mh.msg_iovlen = pkt_pay ? 2 : 1;
+            ssize_t r;
+            do r = recvmsg(fd, &mh, MSG_DONTWAIT); while (r < 0 && errno == EINTR);
+            if (r < 0 && errno == ECONNRESET && !reset_seen) { reset_seen = true; continue; }
+            if (r < 0) return *got ? 0 : errno == EFAULT ? (NTSTATUS)0xC0000005 : errno == EAGAIN ? ST_PENDING : (errno == ECONNRESET || errno == EPIPE ? eof_status(p) : ST_IO_DEVICE_ERROR);
+            if (r == 0) return *got ? 0 : eof_status(p);
+            DWORD got_pay = (size_t)r > sizeof dhdr ? (DWORD)((size_t)r - sizeof dhdr) : 0u;
+            *got += got_pay;
+            p->msg_rem = total_msg > got_pay ? total_msg - got_pay : 0u;
+            if (p->msg_rem > 0) {
+                if (*got == n) return msg_mode ? ST_BUFFER_OVERFLOW : 0;
+                continue;
+            }
+            if (msg_mode || *got == n) return 0;
+            continue;
+        }
+        std::vector<char> tmp(pkt_pay);
+        uint32_t dhdr = 0;
+        struct iovec iov[2] = { { &dhdr, sizeof dhdr }, { tmp.data(), pkt_pay } };
+        struct msghdr mh = {};
+        mh.msg_iov = iov;
+        mh.msg_iovlen = 2;
         ssize_t r;
-        do r = recv(fd, tmp.data(), tmp.size(), MSG_DONTWAIT); while (r < 0 && errno == EINTR);
+        do r = recvmsg(fd, &mh, MSG_DONTWAIT); while (r < 0 && errno == EINTR);
         if (r < 0 && errno == ECONNRESET && !reset_seen) { reset_seen = true; continue; }
         if (r < 0) return *got ? 0 : errno == EAGAIN ? ST_PENDING : (errno == ECONNRESET || errno == EPIPE ? eof_status(p) : ST_IO_DEVICE_ERROR);
         if (r == 0) return *got ? 0 : eof_status(p);
-        size_t k = std::min<size_t>(n - *got, (size_t)r);
+        DWORD got_pay = (size_t)r > sizeof dhdr ? (DWORD)((size_t)r - sizeof dhdr) : 0u;
+        size_t k = std::min<size_t>(n - *got, got_pay);
+        p->msg_rem = total_msg > got_pay ? total_msg - got_pay : 0u;
         if (k && !tt_poke_copy(buf + *got, tmp.data(), k)) {
-            p->left.assign(tmp.begin(), tmp.begin() + (ptrdiff_t)r);
+            p->left.assign(tmp.begin(), tmp.begin() + (ptrdiff_t)got_pay);
             p->loff = 0;
             return *got ? 0 : (NTSTATUS)0xC0000005;
         }
         *got += (DWORD)k;
-        if ((size_t)r > k) {
-            p->left.assign(tmp.begin() + (ptrdiff_t)k, tmp.begin() + (ptrdiff_t)r);
+        if (got_pay > k) {
+            p->left.assign(tmp.begin() + (ptrdiff_t)k, tmp.begin() + (ptrdiff_t)got_pay);
             p->loff = 0;
-            return msg_mode ? ST_BUFFER_OVERFLOW : 0;
         }
+        if (p->left_size() || p->msg_rem) return msg_mode ? ST_BUFFER_OVERFLOW : 0;
         if (msg_mode || *got == n) return 0;
         continue;
     }
 }
 NTSTATUS recv_locked(tt_pipe *p, int fd, char *buf, DWORD n, DWORD *got)
 {
+    DWORD prev = *got;
     NTSTATUS st = recv_locked_body(p, fd, buf, n, got);
     if (ns_slot *sl = slot_of(p)) {
-        if (*got) {
+        DWORD delta = *got > prev ? *got - prev : 0u;
+        if (delta) {
             if (p->server || __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE) == p->gen)
-                __atomic_add_fetch(p->server ? &sl->s_rd : &sl->c_rd, (uint64_t)*got, __ATOMIC_RELEASE);
+                __atomic_add_fetch(p->server ? &sl->s_rd : &sl->c_rd, (uint64_t)delta, __ATOMIC_RELEASE);
         }
         if (p->server && (st == 0 || st == ST_BUFFER_OVERFLOW))
             __atomic_store_n(&p->read_gen, __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
@@ -614,28 +707,63 @@ static DWORD nowait_room(tt_pipe *p, int fd)
  * written, so a program never saw a write without progress) */
 NTSTATUS pipe_send(tt_pipe *p, int fd, const void *buf, DWORD n, bool block, DWORD *done, bool sio_on = false, tt_object *owner = nullptr)
 {
-    *done = 0;
     if (client_dropped(p) || (owner && __atomic_load_n(&owner->u.file.fd, __ATOMIC_ACQUIRE) != fd)) return ST_PIPE_DISCONNECTED;
-    if (!block && p->nowait && n > nowait_room(p, fd)) return 0;
+    if (!block && p->nowait && *done == 0 && n > nowait_room(p, fd)) return 0;
     const char *b = (const char *)buf;
     tt_sio_on on(sio_on && block ? owner : nullptr);
     tt::SyncIo sio(sio_on);
+    if (p->message) {
+        for (;;) {
+            if (owner && __atomic_load_n(&owner->u.file.fd, __ATOMIC_ACQUIRE) != fd) return ST_PIPE_DISCONNECTED;
+            bool first = (*done == 0);
+            DWORD left = n - *done;
+            DWORD chunk = left > PIPE_MSG_CHUNK ? PIPE_MSG_CHUNK : left;
+            ssize_t r;
+            if (first) {
+                uint32_t hdr = n;
+                struct iovec iov[2] = { { &hdr, sizeof hdr }, { (void *)b, chunk } };
+                struct msghdr mh = {};
+                mh.msg_iov = iov;
+                mh.msg_iovlen = chunk ? 2 : 1;
+                do r = sendmsg(fd, &mh, MSG_NOSIGNAL | MSG_DONTWAIT); while (r < 0 && errno == EINTR);
+            } else {
+                do r = send(fd, b + *done, chunk, MSG_NOSIGNAL | MSG_DONTWAIT); while (r < 0 && errno == EINTR);
+            }
+            if (r < 0 && errno == EAGAIN) {
+                if (block) {
+                    struct pollfd pf = { fd, POLLOUT, 0 };
+                    if (pipe_sio_poll(sio, sio_on && p->alertable, &pf, -1) < 0) { if (errno == ECANCELED) return ST_CANCELLED; if (errno != EINTR) return ST_IO_DEVICE_ERROR; }
+                    if ((pf.revents & POLLNVAL) || (owner && __atomic_load_n(&owner->u.file.fd, __ATOMIC_ACQUIRE) != fd)) return ST_PIPE_DISCONNECTED;
+                    continue;
+                }
+                return ST_PENDING;
+            }
+            if (r < 0) {
+                if (owner && __atomic_load_n(&owner->u.file.fd, __ATOMIC_ACQUIRE) != fd) return ST_PIPE_DISCONNECTED;
+                return errno == EFAULT ? (NTSTATUS)0xC0000005 : (errno == EPIPE || errno == ECONNRESET ? (client_dropped(p) ? ST_PIPE_DISCONNECTED : ST_PIPE_CLOSING) : ST_IO_DEVICE_ERROR);
+            }
+            DWORD payload = first ? ((size_t)r > sizeof(uint32_t) ? (DWORD)((size_t)r - sizeof(uint32_t)) : 0u) : (DWORD)r;
+            *done += payload;
+            if (payload > 0) {
+                if (ns_slot *sl = slot_of(p)) {
+                    if (p->server || __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE) == p->gen)
+                        __atomic_add_fetch(p->server ? &sl->s_wr : &sl->c_wr, (uint64_t)payload, __ATOMIC_RELEASE);
+                }
+            }
+            if (*done >= n) return 0;
+        }
+    }
     for (;;) {
         if (owner && __atomic_load_n(&owner->u.file.fd, __ATOMIC_ACQUIRE) != fd) return ST_PIPE_DISCONNECTED;
         ssize_t r;
         do r = send(fd, b + *done, n - *done, MSG_NOSIGNAL | MSG_DONTWAIT); while (r < 0 && errno == EINTR);
-        if (r < 0 && errno == EMSGSIZE && p->message) {   /* a message larger than the socket buffer: grow it once */
-            int sz = (int)n * 2 + 4096; setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof sz);
-            do r = send(fd, b, n, MSG_NOSIGNAL | MSG_DONTWAIT); while (r < 0 && errno == EINTR);
-            if (r < 0 && errno == EMSGSIZE) return ST_INVALID_PARAMETER;
-        }
         if (r < 0 && errno == EAGAIN && block) {
             struct pollfd pf = { fd, POLLOUT, 0 };
             if (pipe_sio_poll(sio, sio_on && p->alertable, &pf, -1) < 0) { if (errno == ECANCELED) return ST_CANCELLED; if (errno != EINTR) return ST_IO_DEVICE_ERROR; }
             if ((pf.revents & POLLNVAL) || (owner && __atomic_load_n(&owner->u.file.fd, __ATOMIC_ACQUIRE) != fd)) return ST_PIPE_DISCONNECTED;
             continue;
         }
-        if (r < 0 && errno == EAGAIN) return *done ? 0 : ST_PENDING;
+        if (r < 0 && errno == EAGAIN) return (p->nowait && *done) ? 0 : ST_PENDING;
         if (r < 0) {
             if (owner && __atomic_load_n(&owner->u.file.fd, __ATOMIC_ACQUIRE) != fd) return ST_PIPE_DISCONNECTED;
             return errno == EFAULT ? (NTSTATUS)0xC0000005 : (errno == EPIPE || errno == ECONNRESET ? (client_dropped(p) ? ST_PIPE_DISCONNECTED : ST_PIPE_CLOSING) : ST_IO_DEVICE_ERROR);
@@ -647,7 +775,7 @@ NTSTATUS pipe_send(tt_pipe *p, int fd, const void *buf, DWORD n, bool block, DWO
                     __atomic_add_fetch(p->server ? &sl->s_wr : &sl->c_wr, (uint64_t)r, __ATOMIC_RELEASE);
             }
         }
-        if (p->message || *done == n || !block) return 0;
+        if (*done >= n || (!block && p->nowait)) return 0;
     }
 }
 }
@@ -783,6 +911,85 @@ void tt_pipe_fd_release(tt_object *o)
     tt_pipe *p = o && o->type == TT_OBJ_FILE ? o->u.file.pipe : nullptr;
     if (p) pipe_fd_unref(p);
 }
+/* In-process pending overlapped pipe read sync: Windows NPFS satisfies a peer's pending ReadFile
+ * synchronously inside WriteFile before WriteFile returns (CPython test_pipe_overlapped). Track
+ * pipe ends with active pending overlapped reads so a same-process write waits for the already-woken
+ * io_uring/worker completion to finish setting OVERLAPPED::Internal before returning. Zero overhead
+ * when g_pend_rd_count == 0 (one atomic load). */
+static pthread_mutex_t g_pend_rd_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::vector<tt_object *> g_pend_rd_objs;
+static uint32_t g_pend_rd_count = 0;
+
+void tt_pipe_read_pend_begin(tt_object *o)
+{
+    if (!o || o->type != TT_OBJ_FILE || !o->u.file.pipe) return;
+    tt_pipe *p = o->u.file.pipe;
+    tt::ScopedLock lk(g_pend_rd_lock);
+    if (__atomic_add_fetch(&p->pend_reads, 1u, __ATOMIC_ACQ_REL) == 1u) g_pend_rd_objs.push_back(o);
+    __atomic_add_fetch(&g_pend_rd_count, 1u, __ATOMIC_RELEASE);
+}
+void tt_pipe_read_progress(tt_object *o)
+{
+    if (!o || o->type != TT_OBJ_FILE || !o->u.file.pipe) return;
+    tt_pipe *p = o->u.file.pipe;
+    __atomic_add_fetch(&p->read_seq, 1u, __ATOMIC_RELEASE);
+    tt_futex_wake(&p->read_seq, INT32_MAX);
+}
+void tt_pipe_read_pend_end(tt_object *o)
+{
+    if (!o || o->type != TT_OBJ_FILE || !o->u.file.pipe) return;
+    tt_pipe *p = o->u.file.pipe;
+    {
+        tt::ScopedLock lk(g_pend_rd_lock);
+        if (__atomic_sub_fetch(&p->pend_reads, 1u, __ATOMIC_ACQ_REL) == 0u) {
+            for (size_t i = 0; i < g_pend_rd_objs.size(); i++) {
+                if (g_pend_rd_objs[i] == o) { g_pend_rd_objs[i] = g_pend_rd_objs.back(); g_pend_rd_objs.pop_back(); break; }
+            }
+        }
+        __atomic_sub_fetch(&g_pend_rd_count, 1u, __ATOMIC_RELEASE);
+    }
+    __atomic_add_fetch(&p->read_seq, 1u, __ATOMIC_RELEASE);
+    tt_futex_wake(&p->read_seq, INT32_MAX);
+}
+struct PipePeerSync { tt_object *peer; uint32_t seq; };
+PipePeerSync tt_pipe_peer_sync_begin(tt_object *o)
+{
+    if (!__atomic_load_n(&g_pend_rd_count, __ATOMIC_ACQUIRE)) return { nullptr, 0 };
+    if (!o || o->type != TT_OBJ_FILE || !o->u.file.pipe) return { nullptr, 0 };
+    tt_pipe *p = o->u.file.pipe;
+    if (!p->n || p->slot < 0) return { nullptr, 0 };
+    ns_slot *sl = slot_of(p);
+    uint64_t cur_gen = sl ? __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE) : 0;
+    tt::ScopedLock lk(g_pend_rd_lock);
+    for (tt_object *cand : g_pend_rd_objs) {
+        tt_pipe *cp = cand->u.file.pipe;
+        if (!cp || cp == p || cp->server == p->server || cp->slot != p->slot || !cp->n) continue;
+        if (cp->n->base != p->n->base) continue;
+        if (!cp->server && cp->gen != cur_gen) continue;
+        if (!p->server && p->gen != cur_gen) continue;
+        __atomic_add_fetch(&cand->refs, 1, __ATOMIC_ACQ_REL);
+        return { cand, __atomic_load_n(&cp->read_seq, __ATOMIC_ACQUIRE) };
+    }
+    return { nullptr, 0 };
+}
+void tt_pipe_peer_sync_end(PipePeerSync &s, bool wrote_any)
+{
+    tt_object *peer = s.peer;
+    if (!peer) return;
+    s.peer = nullptr;
+    if (wrote_any) {
+        tt_pipe *cp = peer->u.file.pipe;
+        if (cp) {
+            struct timespec ts = { 0, 50 * 1000000 };   /* 50 ms safety cap; normally wakes in ~10 us */
+            if (__atomic_load_n(&cp->read_seq, __ATOMIC_ACQUIRE) == s.seq &&
+                __atomic_load_n(&cp->pend_reads, __ATOMIC_ACQUIRE) > 0) {
+                tt_futex_wait(&cp->read_seq, s.seq, &ts);
+            }
+        }
+    }
+    tt_object_release(peer);
+}
+
 /* iocp.cpp: one non-blocking transfer for a pending operation on a pipe end; false: not ready */
 bool tt_pipe_nb_transfer(tt_object *o, int fd, void *buf, DWORD n, bool write, DWORD *status, DWORD *bytes)
 {
@@ -1155,7 +1362,7 @@ static WINAPI BOOL tt_DisconnectNamedPipe(HANDLE h)
     unguard(p->n);
     if (fd >= 0) pipe_retire_fd(p, fd);
     if (queued_fd >= 0) { shutdown(queued_fd, SHUT_RDWR); close(queued_fd); }
-    { tt::ScopedLock l(p->rl); p->left.clear(); p->loff = 0; }
+    { tt::ScopedLock l(p->rl); p->left.clear(); p->loff = 0; p->msg_rem = 0; }
     return TRUE;
 }
 
@@ -1343,17 +1550,19 @@ static BOOL pipe_io_on(HANDLE h, tt_object *o, int fd, void *buf, DWORD n, DWORD
     DWORD got = 0;
     if (ov && o->u.file.overlapped && !p->nowait) {
         bool leftover = false;
-        if (!write) { tt::ScopedLock l(p->rl); leftover = p->left_size() != 0; }
+        if (!write) { tt::ScopedLock l(p->rl); leftover = p->left_size() != 0 && (n == 0 || n <= p->left_size()); }
         if (!leftover) {
             int r = tt_async_io(h, o, ov, buf, n, write, done, nullptr);
             return r == 1;
         }
     }
     bool sio = !o->u.file.overlapped;   /* CancelSynchronousIo reaches a synchronous handle's wait */
+    PipePeerSync psync = write ? tt_pipe_peer_sync_begin(o) : PipePeerSync{ nullptr, 0 };
     st = write ? pipe_send(p, fd, buf, n, !p->nowait, &got, sio, o) : pipe_recv(p, fd, buf, n, !p->nowait, &got, sio, o);
     if (st == ST_PENDING) st = write ? 0 : ST_PIPE_EMPTY;   /* PIPE_NOWAIT: nothing to read is ERROR_NO_DATA */
-    if (st && st != ST_BUFFER_OVERFLOW) { tt_set_last_error(write && st == ST_PIPE_CLOSING ? ERROR_NO_DATA_ : status_error(st)); return FALSE; }
+    if (st && st != ST_BUFFER_OVERFLOW) { tt_pipe_peer_sync_end(psync, false); tt_set_last_error(write && st == ST_PIPE_CLOSING ? ERROR_NO_DATA_ : status_error(st)); return FALSE; }
     if (ov) { tt_overlapped_complete(o, ov, (DWORD)st, got, !st); tt_pipe_transfer_done(o); }
+    if (write) tt_pipe_peer_sync_end(psync, !st && got > 0);
     if (done) *done = ov && st ? 0 : got;
     /* as iocp.cpp's tt_async_io: a partial message on an overlapped handle bound to a port is ERROR_IO_PENDING */
     if (st) { tt_set_last_error(ov && o->u.file.overlapped && o->port ? ERROR_IO_PENDING : ERROR_MORE_DATA); return FALSE; }
@@ -1624,7 +1833,7 @@ static BOOL peek_pipe(tt_object *o, tt_pipe *p, void *buf, DWORD n, DWORD *read,
     if (ioctl(fd, FIONREAD, &q) < 0) q = 0;
     DWORD lft = (DWORD)p->left_size(), total = lft + (DWORD)q, msg = 0, got = 0;
     bool bad = false;
-    if (!total) {
+    if (!total && !p->msg_rem) {
         struct pollfd pf = { fd, POLLIN | POLLRDHUP, 0 };
         if (poll(&pf, 1, 0) == 1 && (pf.revents & (POLLHUP | POLLRDHUP)) && (ioctl(fd, FIONREAD, &q) < 0 || !(total = (DWORD)q))) {   /* eof_recheck */
             NTSTATUS e = eof_status(p);
@@ -1633,11 +1842,34 @@ static BOOL peek_pipe(tt_object *o, tt_pipe *p, void *buf, DWORD n, DWORD *read,
         }
     }
     if (p->message) {
-        if (lft) msg = lft;
-        else if (q) { ssize_t sz = recv(fd, NULL, 0, MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT); msg = sz > 0 ? (DWORD)sz : 0; }
+        if (lft || p->msg_rem) msg = lft + p->msg_rem;
+        else if (q) {
+            uint32_t hdr = 0;
+            ssize_t sz = recv(fd, &hdr, sizeof hdr, MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT);
+            if (sz >= (ssize_t)sizeof hdr) {
+                DWORD pkt_pay = (DWORD)((size_t)sz - sizeof hdr);
+                msg = hdr < pkt_pay ? pkt_pay : hdr;
+            }
+        }
+        total = msg_avail_bytes(p, q, msg);
         DWORD want = buf ? (n < msg ? n : msg) : 0;
-        if (want && lft) { if (tt_poke_copy(buf, p->left.data() + p->loff, want)) got = want; else bad = true; }
-        else if (want) { ssize_t r = recv(fd, buf, want, MSG_PEEK | MSG_DONTWAIT); got = r > 0 ? (DWORD)r : 0; if (r < 0 && errno == EFAULT) bad = true; }
+        if (want && lft) {
+            DWORD k = want < lft ? want : lft;
+            if (tt_poke_copy(buf, p->left.data() + p->loff, k)) got = k; else bad = true;
+        } else if (want && p->msg_rem) {
+            ssize_t r = recv(fd, buf, want, MSG_PEEK | MSG_DONTWAIT);
+            got = r > 0 ? (DWORD)r : 0;
+            if (r < 0 && errno == EFAULT) bad = true;
+        } else if (want) {
+            uint32_t dhdr = 0;
+            struct iovec iov[2] = { { &dhdr, sizeof dhdr }, { buf, want } };
+            struct msghdr mh = {};
+            mh.msg_iov = iov;
+            mh.msg_iovlen = 2;
+            ssize_t r = recvmsg(fd, &mh, MSG_PEEK | MSG_DONTWAIT);
+            got = r > (ssize_t)sizeof dhdr ? (DWORD)((size_t)r - sizeof dhdr) : 0u;
+            if (r < 0 && errno == EFAULT) bad = true;
+        }
     } else if (buf && n && q) {
         ssize_t r = recv(fd, buf, n, MSG_PEEK | MSG_DONTWAIT);
         got = r > 0 ? (DWORD)r : 0;
@@ -1732,10 +1964,10 @@ static WINAPI BOOL tt_TransactNamedPipe(HANDLE h, void *in, DWORD in_len, void *
     {
         tt::ScopedLock l(p->rl);
         int q = 0;
-        if (p->left_size() || (ioctl(fd, FIONREAD, &q) == 0 && q > 0) || recv(fd, NULL, 0, MSG_PEEK | MSG_DONTWAIT | MSG_TRUNC) == 0) {
+        if (p->left_size() || p->msg_rem || (ioctl(fd, FIONREAD, &q) == 0 && q > 0)) {
             struct pollfd pf = { fd, POLLRDHUP, 0 };
             bool hup = poll(&pf, 1, 0) == 1 && (pf.revents & (POLLRDHUP | POLLHUP));
-            busy = !hup || p->left_size() || q;
+            busy = !hup || p->left_size() || p->msg_rem || q;
         }
     }
     if (busy) return refuse((NTSTATUS)0xC00000AE /* STATUS_PIPE_BUSY */);   /* completes outside the read lock */
@@ -2122,6 +2354,7 @@ NTSTATUS tt_pipe_query_info(tt_object *o, int cls, void *buf, ULONG len, ULONG_P
         b[4] = s ? s->in_size : 4096;                                 /* InboundQuota */
         int q = 0, oq = 0;
         size_t lft = 0;
+        DWORD msg_avail = 0;
         DWORD le = tt_get_last_error();
         int pfd = tt_pipe_fd_acquire(o);
         if (pfd < 0) tt_set_last_error(le);   /* a query: no end yet is not an error of the caller's */
@@ -2132,9 +2365,10 @@ NTSTATUS tt_pipe_query_info(tt_object *o, int cls, void *buf, ULONG len, ULONG_P
                 if (ioctl(pfd, SIOCOUTQ, &oq) < 0) oq = 0;
             }
             lft = p->left_size();
+            if (p->message) msg_avail = msg_avail_bytes(p, q, (DWORD)lft + p->msg_rem);
         }
         if (pfd >= 0) tt_pipe_fd_release(o);
-        b[5] = (ULONG)q + (ULONG)lft;                                /* ReadDataAvailable */
+        b[5] = p->message ? msg_avail : ((ULONG)q + (ULONG)lft);     /* ReadDataAvailable */
         b[6] = s ? s->out_size : 4096;                                /* OutboundQuota */
         b[7] = (oq > 0 && (ULONG)oq < b[6]) ? (b[6] - (ULONG)oq) : (oq > 0 ? 0u : b[6]);   /* WriteQuotaAvailable */
         uint32_t st = p->server ? slot_state(p) : client_dropped(p) ? (uint32_t)S_DISCONNECTED : (uint32_t)S_CONNECTED;

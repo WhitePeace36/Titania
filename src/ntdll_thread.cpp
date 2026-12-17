@@ -170,8 +170,10 @@ NTSTATUS create_thread(HANDLE *out, HANDLE process, void *start, void *arg, bool
     if (nt_flags & 0x20u /* THREAD_CREATE_FLAGS_SKIP_LOADER_INIT */)   teb_bits |= 0x4000u; /* SameTebFlags.SkipLoaderInit (bit 14) */
     bool need_pre_resume = hide_dbg || teb_bits != 0;
     DWORD local_ct_flags = ct_flags | (need_pre_resume ? 4u /* CREATE_SUSPENDED */ : 0u);
-    /* Start suspended when HIDE_FROM_DEBUGGER or SameTebFlags bits must be applied before the thread runs. */
-    HANDLE h = tt_thread_create_internal(req_stack, (DWORD (WINAPI *)(void *))start, arg, local_ct_flags, &tid, &err);
+    /* Start suspended when HIDE_FROM_DEBUGGER or SameTebFlags bits must be applied before the thread runs.
+     * Pass NULL for tid when the caller did not ask for CLIENT_ID so CreateThread(..., NULL) does not
+     * stall on the child thread's startup futex before returning (matches Windows; ReactOS kernel32:Pipes). */
+    HANDLE h = tt_thread_create_internal(req_stack, (DWORD (WINAPI *)(void *))start, arg, local_ct_flags, cid_out ? &tid : NULL, &err);
     if (!h) {
         return err == ERROR_NOT_ENOUGH_MEMORY ? ST_NO_MEMORY :
                err == ERROR_ACCESS_DENIED ? ST_ACCESS_DENIED :

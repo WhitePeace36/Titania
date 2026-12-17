@@ -818,6 +818,11 @@ bool tt_ws2::ctl_from_win(const WSAMSG_ *w, std::vector<char> &out)
 void tt_ws2::close_sock_fd(int fd, bool may_block)
 {
     if (fd < 0) return;
+    /* Windows never blocks a new bind() without SO_REUSEADDR on a prior connection's TIME_WAIT.
+     * Linux copies sk_reuse into tw_reuse at close(), so mark the dying fd reusable here; live
+     * socket conflict checks stay intact in tt_bind. */
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     if (!may_block || on_reactor_thread) {
         linger lg = {}; socklen_t l = sizeof lg;
         if (!getsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, &l) && lg.l_onoff && lg.l_linger) {
@@ -913,6 +918,7 @@ bool tt_ws2::reuse_locked(tt_sock *s)
     __atomic_store_n(&s->rd_shut, false, __ATOMIC_RELAXED);
     return true;
 }
+static int send_epipe_errno(tt_sock *s, int fd, int e);
 /* TransmitFile/TransmitPackets: the segments in order, file ranges with sendfile; a datagram socket
  * sends each memory element as one datagram */
 int tt_ws2::attempt_xmit(tt_sock *s, sock_op *op, DWORD *st)
@@ -930,7 +936,7 @@ int tt_ws2::attempt_xmit(tt_sock *s, sock_op *op, DWORD *st)
                 do r = send(fd, x.buf + op->seg_done, n, MSG_NOSIGNAL | MSG_DONTWAIT | more); while (r < 0 && errno == EINTR);
             }
             if (r < 0 && errno == EAGAIN) return 0;
-            if (r < 0) { *st = errno_status(errno); return 1; }
+            if (r < 0) { int e = send_epipe_errno(s, fd, errno); note_stream_rst(s, e); *st = errno_status(e); return 1; }
             if (r == 0 && x.fd >= 0) x.len = op->seg_done;   /* the file ended early */
             op->seg_done += (uint64_t)r; op->done += (size_t)r;
             if (op->seg_done < x.len && s->type == SOCK_STREAM) continue;
@@ -1319,7 +1325,7 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
             ssize_t r;
             do r = recv(fd, op->abuf, op->rlen, MSG_DONTWAIT); while (r < 0 && errno == EINTR);
             if (r < 0 && errno == EAGAIN) return 0;
-            if (r < 0) { *st = errno_status(errno); return 1; }
+            if (r < 0) { int e = send_epipe_errno(s, fd, errno); note_stream_rst(s, e); *st = errno_status(e); return 1; }
             op->done = (size_t)r; *st = 0;
             return 1;
         }

@@ -151,7 +151,7 @@ const char *const driver_stubs[] = {
  * std handles (spawn.cpp is_cui), so "cmd /c ... 1>&2" with STARTF_USESTDHANDLES keeps its stderr */
 bool is_console_program(const char *file)
 {
-    for (const char *c : { "cmd.exe", "attrib.exe", "reg.exe", "netsh.exe", "schtasks.exe" })
+    for (const char *c : { "cmd.exe", "attrib.exe", "reg.exe", "netsh.exe", "schtasks.exe", "fsutil.exe" })
         if (!strcasecmp(file, c)) return true;
     return false;
 }
@@ -265,11 +265,89 @@ static int tt_msinfo32_main(void)
     }
     return 0;
 }
+static int tt_fsutil_main(void)
+{
+    auto gcl = (const WCHAR *(WINAPI *)(void))tt_builtin_lookup("kernel32", "GetCommandLineW");
+    auto gsh = (HANDLE (WINAPI *)(DWORD))tt_builtin_lookup("kernel32", "GetStdHandle");
+    auto wf  = (BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *))tt_builtin_lookup("kernel32", "WriteFile");
+    auto ffv = (HANDLE (WINAPI *)(WCHAR *, DWORD))tt_builtin_lookup("kernel32", "FindFirstVolumeW");
+    auto fnv = (BOOL (WINAPI *)(HANDLE, WCHAR *, DWORD))tt_builtin_lookup("kernel32", "FindNextVolumeW");
+    auto fvc = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "FindVolumeClose");
+    auto gvp = (BOOL (WINAPI *)(const WCHAR *, WCHAR *, DWORD, DWORD *))tt_builtin_lookup("kernel32", "GetVolumePathNamesForVolumeNameW");
+    auto gld = (DWORD (WINAPI *)(DWORD, WCHAR *))tt_builtin_lookup("kernel32", "GetLogicalDriveStringsW");
+    HANDLE out = gsh ? gsh((DWORD)-11 /* STD_OUTPUT_HANDLE */) : INVALID_HANDLE_VALUE;
+    auto write_str = [&](const std::string &s) {
+        if (wf && out && out != INVALID_HANDLE_VALUE && !s.empty()) {
+            DWORD nw = 0; wf(out, s.data(), (DWORD)s.size(), &nw, nullptr);
+        }
+    };
+    std::vector<std::string> args;
+    const WCHAR *p = gcl ? gcl() : nullptr;
+    while (p && *p) {
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p) break;
+        std::string a;
+        if (*p == '"') {
+            p++;
+            while (*p && *p != '"') a.push_back((char)(*p++ & 0xFF));
+            if (*p == '"') p++;
+        } else {
+            while (*p && *p != ' ' && *p != '\t') a.push_back((char)(*p++ & 0xFF));
+        }
+        args.push_back(std::move(a));
+    }
+    if (args.size() >= 3 && !strcasecmp(args[1].c_str(), "volume") && !strcasecmp(args[2].c_str(), "list")) {
+        std::string buf = "Possible values for VolumeName include:\r\n\r\n";
+        std::vector<std::string> seen_drives;
+        auto wlen = [](const WCHAR *s) -> size_t { size_t n = 0; while (s[n]) n++; return n; };
+        if (ffv && fnv && fvc) {
+            WCHAR vname[128] = {};
+            HANDLE h = ffv(vname, 128);
+            if (h != INVALID_HANDLE_VALUE) {
+                do {
+                    tt::U8 vu(vname);
+                    if (vu.c_str() && *vu.c_str()) { buf += vu.c_str(); buf += "\r\n"; }
+                    if (gvp) {
+                        WCHAR paths[512] = {}; DWORD ret = 0;
+                        if (gvp(vname, paths, 512, &ret)) {
+                            for (const WCHAR *q = paths; *q; q += wlen(q) + 1) {
+                                tt::U8 pu(q);
+                                if (pu.c_str() && *pu.c_str()) { buf += pu.c_str(); buf += "\r\n"; seen_drives.push_back(pu.c_str()); }
+                            }
+                        }
+                    }
+                } while (fnv(h, vname, 128));
+                fvc(h);
+            }
+        }
+        if (gld) {
+            WCHAR dr[26 * 4 + 2] = {};
+            DWORD n = gld(26 * 4 + 2, dr);
+            if (n && n < 26 * 4 + 2) {
+                for (const WCHAR *q = dr; *q; q += wlen(q) + 1) {
+                    tt::U8 du(q);
+                    if (!du.c_str() || !*du.c_str()) continue;
+                    bool found = false;
+                    for (const auto &s : seen_drives) if (!strcasecmp(s.c_str(), du.c_str())) { found = true; break; }
+                    if (!found) { buf += du.c_str(); buf += "\r\n"; }
+                }
+            }
+        }
+        write_str(buf);
+        return 0;
+    }
+    if (args.size() < 2 || !strcmp(args[1].c_str(), "/?")) {
+        write_str("---- Commands Supported ----\r\nvolume          Volume management\r\n");
+        return 0;
+    }
+    write_str("The parameter is incorrect.\r\n");
+    return 1;
+}
 struct Program { const char *name; int (*entry)(void); };
 const Program programs[] = { { "msiexec", tt_msiexec_main }, { "netsh", tt_netsh_main }, { "hostopen", tt_hostopen_main }, { "OpenWith", tt_hostopen_main }, { "regsvr32", tt_regsvr32_main },
                              { "belauncher", tt_belauncher_main }, { "explorer", tt_explorer_main }, { "titaniasetup", tt_redist_ui_main },
                              { "svchost", tt_svchost_main }, { "services", tt_services_main }, { "schtasks", tt_schtasks_main }, { "regedit", tt_regedit_main },
-                             { "reg", tt_reg_main }, { "cmd", tt_cmd_main }, { "attrib", tt_attrib_main }, { "winver", tt_winver_main }, { "rundll32", tt_rundll32_main }, { "notepad", tt_notepad_main }, { "msinfo32", tt_msinfo32_main } };
+                             { "reg", tt_reg_main }, { "cmd", tt_cmd_main }, { "attrib", tt_attrib_main }, { "winver", tt_winver_main }, { "rundll32", tt_rundll32_main }, { "notepad", tt_notepad_main }, { "msinfo32", tt_msinfo32_main }, { "fsutil", tt_fsutil_main } };
 
 /* a resource of a stub: a named type ("TYPELIB") or an id one (16, RT_VERSION), name id, language 0x409 */
 struct Res { const char *type; uint16_t type_id; const uint8_t *data; size_t size; uint16_t id = 1; };
