@@ -2647,3 +2647,18 @@ src/http.cpp               ^(wininet|winhttp|wave_1024_sweep75_76)\b
 include/http.h             ^(wininet|winhttp|wave_1024_sweep75_76)\b
 src/gdiplus.cpp            ^(gdiplus|wave_1024_sweep75_76)\b
 src/gdiplus_draw.cpp       ^(gdiplus|wave_1024_sweep75_76)\b
+# wave_1027: Win11 26100 parity for Sweep Packs 77 and 78
+tests/wave_1027_sweep77_78.c ^wave_1027_sweep77_78\b
+src/pathcch.cpp           ^(pathcch|shlwapi|wave_1027_sweep77_78)\b
+src/comdlg.cpp            ^(filedlg|shellns_590|wave_1027_sweep77_78)\b
+src/crypto_ncrypt.inc     ^(ncrypt|wave_1027_sweep77_78)\b
+src/d3dcompiler.cpp       ^(d3dcompiler|d3dcompiler_dxbc|wave_1027_sweep77_78)\b
+src/shell_ext.cpp         ^(crash_sweep_642|wave_1027_sweep77_78)\b
+src/dnsapi.cpp            ^(nsi_dns|wave_1027_sweep77_78)\b
+src/iphlpapi.cpp          ^(iphlpapi|wave_1027_sweep77_78)\b
+src/ntdll_rtl_ext.cpp     ^(ntdll|rtl|wave_905|wave_954|wave_1027_sweep77_78)\b
+src/rtl.cpp               ^(rtl|ntdll|wave_1027_sweep77_78)\b
+src/user32_geom.cpp       ^(window|wave_1027_sweep77_78)\b
+src/sync.cpp              ^(sync|wave_968|wave_1027_sweep77_78)\b
+src/msacm.cpp             ^(msacm|wave_1027_sweep77_78)\b
+src/crypt32.cpp           ^(crypt32|wave_1027_sweep77_78)\b

@@ -693,6 +693,7 @@ static WINAPI LONG tt_NCryptGetProperty(ULONG_PTR h, const WCHAR *prop, BYTE *ou
     /* provider properties are answered in-process (NTE_INVALID_PARAMETER, *pcbResult zeroed); key ones go through RPC */
     if (p) { if (!prop || !res) return NTE_INVALID_PARAMETER__; *res = 0; }
     if (!prop || !res) return RPC_NULL_REF;
+    *res = 0;   /* a key property that fails (NTE_NOT_SUPPORTED) reports 0 bytes too (Win11 26100) */
     if (flags & ~(NCRYPT_SILENT | NCRYPT_PERSIST_ONLY | NC_SECURITY_INFO)) return NTE_BAD_FLAGS__;
     if (pn(prop, "Security Descr")) {
         if (p) return NTE_NOT_SUPPORTED__;
@@ -725,11 +726,12 @@ static WINAPI LONG tt_NCryptSetProperty(ULONG_PTR h, const WCHAR *prop, BYTE *in
     bool locked = k->finalized && !k->name.empty();   /* a stored key: its policy and usage are fixed */
     if (pn(prop, "Length")) {
         if (!in || cb != 4) return NTE_INVALID_PARAMETER__;
-        if (k->finalized) return 0;   /* Windows accepts it after the fact and changes nothing */
         DWORD v; memcpy(&v, in, 4);
         cng_akey *a = k->k;
         tt::ScopedLock la(a->lock);
-        if (a->finalized) return 0;
+        /* after the fact Windows changes nothing; a generated key refuses another size (Win11 26100: a finalized
+         * RSA key, 1000 -> NTE_NOT_SUPPORTED, a P-256 key, 256 -> 0), an imported public key takes any */
+        if (k->finalized || a->finalized) return a->priv && (int)v != a->bits ? NTE_NOT_SUPPORTED__ : 0;
         nc_lengths lim = lengths_of(a->kind, 0);
         if (a->kind == AK_RSA || a->kind == AK_DH || a->kind == AK_DSA) {
             /* checked here rather than at finalizing (bug: any value was taken, and finalizing a DH/DSA
@@ -740,7 +742,8 @@ static WINAPI LONG tt_NCryptSetProperty(ULONG_PTR h, const WCHAR *prop, BYTE *in
         return 0;
     }
     if (pn(prop, "Export Policy") || pn(prop, "Key Usage")) {
-        if (!in || cb != 4) return NTE_INVALID_PARAMETER__;
+        if (!in) return NTE_INVALID_PARAMETER__;
+        if (cb != 4) return k->finalized ? NTE_BAD_DATA___ : NTE_INVALID_PARAMETER__;   /* Win11 26100 */
         DWORD v; memcpy(&v, in, 4);
         if (locked) return NTE_PERM___;
         if (pn(prop, "Export Policy")) {
@@ -942,7 +945,8 @@ bool known_private_blob(const WCHAR *type)
 LONG export_allowed(const nc_key *k, const WCHAR *type, bool encrypted)
 {
     if (public_blob(type)) return 0;
-    if (known_private_blob(type) && !k->k->priv) return NTE_BAD_KEY_STATE___;
+    if (!known_private_blob(type)) return NTE_INVALID_PARAMETER__;   /* before the policy (Win11 26100) */
+    if (!k->k->priv) return NTE_BAD_KEY_STATE___;
     DWORD need = encrypted ? NC_ALLOW_EXPORT | NC_ALLOW_PLAINTEXT_EXPORT : NC_ALLOW_PLAINTEXT_EXPORT;
     return k->export_policy & need ? 0 : NTE_NOT_SUPPORTED__;
 }
@@ -996,6 +1000,10 @@ static WINAPI LONG tt_NCryptImportKey(ULONG_PTR prov, ULONG_PTR impkey, const WC
         bool full = wieq(type, "ECCFULLPUBLICBLOB") || wieq(type, "ECCFULLPRIVATEBLOB");
         const char *a = blob_alg(magic, full);
         if (!a) return NTE_INVALID_PARAMETER__;
+        /* an RSA blob name over an ECC blob (or the reverse) is bad data (Win11 26100) */
+        bool rsa_name = wieq(type, "RSAPUBLICBLOB") || wieq(type, "RSAPRIVATEBLOB") || wieq(type, "RSAFULLPRIVATEBLOB");
+        bool ecc_name = full || wieq(type, "ECCPUBLICBLOB") || wieq(type, "ECCPRIVATEBLOB");
+        if ((rsa_name && strcmp(a, "RSA")) || (ecc_name && strncmp(a, "EC", 2))) return NTE_BAD_DATA___;
         if (!strcmp(a, "RSA")) {
             /* the size must match exactly (bug: trailing bytes were accepted) */
             uint64_t need = rsa_blob_size(data, n);
@@ -1123,14 +1131,15 @@ static WINAPI LONG tt_NCryptSignHash(ULONG_PTR h, void *pad, BYTE *hash, DWORD c
     if (!k) return NTE_INVALID_HANDLE__;
     if (!res) return RPC_NULL_REF;
     if (!pad_flags_ok(flags, NC_PAD_PKCS1 | NC_PAD_PSS)) return NTE_BAD_FLAGS__;
+    if (k->k->kind != AK_RSA && (flags & (NC_PAD_PKCS1 | NC_PAD_PSS))) return NTE_INVALID_PARAMETER__;   /* before the state (Win11 26100) */
     if (!k->finalized) return NTE_BAD_KEY_STATE___;
     if (k->k->kind == AK_ECDH || k->k->kind == AK_DH) return NTE_NOT_SUPPORTED__;
     if (!(k->usage & NC_USAGE_SIGNING)) return NTE_PERM___;
     if (sig && !hash) return RPC_NULL_REF;
     ULONG r = 0;
-    NTSTATUS_ st = tt_BCryptSignHash(k->k, pad, hash, cbhash, sig, cbsig, &r, flags & ~NCRYPT_SILENT);
-    *res = r;
-    return nt2nte(st);
+    LONG e = nt2nte(tt_BCryptSignHash(k->k, pad, hash, cbhash, sig, cbsig, &r, flags & ~NCRYPT_SILENT));
+    *res = !e || e == NTE_BUFFER_TOO_SMALL__ ? r : 0;   /* a bad hash length reports 0 bytes (Win11 26100) */
+    return e;
 }
 static WINAPI LONG tt_NCryptVerifySignature(ULONG_PTR h, void *pad, BYTE *hash, DWORD cbhash, BYTE *sig, DWORD cbsig, DWORD flags)
 {
@@ -1138,10 +1147,12 @@ static WINAPI LONG tt_NCryptVerifySignature(ULONG_PTR h, void *pad, BYTE *hash, 
     if (!k) return NTE_INVALID_HANDLE__;
     if (!hash || !sig) return RPC_NULL_REF;
     if (!pad_flags_ok(flags, NC_PAD_PKCS1 | NC_PAD_PSS)) return NTE_BAD_FLAGS__;
+    if (k->k->kind != AK_RSA && (flags & (NC_PAD_PKCS1 | NC_PAD_PSS))) return NTE_INVALID_PARAMETER__;
     if (!k->finalized) return NTE_BAD_KEY_STATE___;
     if (k->k->kind == AK_ECDH || k->k->kind == AK_DH) return NTE_NOT_SUPPORTED__;
-    /* an RSA signature is exactly the modulus size (bug: a short one gave NTE_BAD_SIGNATURE) */
+    /* an RSA signature is exactly the modulus size, an ECDSA one r|s (bug: a short one gave NTE_BAD_SIGNATURE) */
     if (k->k->kind == AK_RSA && cbsig != ec_bytes(k->k->bits)) return NTE_INVALID_PARAMETER__;
+    if (k->k->kind == AK_ECDSA && cbsig != sig_len(k->k)) return NTE_INVALID_PARAMETER__;
     return nt2nte(tt_BCryptVerifySignature(k->k, pad, hash, cbhash, sig, cbsig, flags & ~NCRYPT_SILENT));
 }
 static WINAPI LONG tt_NCryptEncrypt(ULONG_PTR h, BYTE *in, DWORD cbin, void *pad, BYTE *out, DWORD cbout, DWORD *res, DWORD flags)

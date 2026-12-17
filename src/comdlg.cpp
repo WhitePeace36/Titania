@@ -63,6 +63,10 @@ static WINAPI void *tt_ILCreateFromPathW(const WCHAR *path)
         if (fn && fn(path, nullptr, &pidl, 0, nullptr) >= 0 && pidl) { tt_set_last_error(0); return pidl; }
         return nullptr;
     }
+    /* the shell parses item by item and there is no item named ".." (Win11: a "x\..\y" path gives NULL) */
+    for (size_t i = 0; i + 1 < len; i++)
+        if (path[i] == '.' && path[i + 1] == '.' && (!i || path[i - 1] == '\\' || path[i - 1] == '/') &&
+            (i + 2 == len || path[i + 2] == '\\' || path[i + 2] == '/')) return nullptr;
     wstr f = full_path(path);
     if (!exists(f)) return nullptr;
     return pidl_for(f);

@@ -658,7 +658,7 @@ DWORD validate(const char16_t *name, int format)
         [[fallthrough]];
     case DnsNameDomain_: case DnsNameHostnameFull_: case 6:
         if (st & (SPACE | INV | AST)) return DNS_ERROR_INVALID_NAME_CHAR_;
-        if (st & (EXT | UND)) return DNS_ERROR_NON_RFC_NAME_;
+        if (st & UND) return DNS_ERROR_NON_RFC_NAME_;   /* extended (IDN) characters are fine (Win11 26100) */
         return 0;
     case DnsNameWildcard_:
         if (!(st & NONNUM) && (st & NUM)) return ERROR_INVALID_NAME_;

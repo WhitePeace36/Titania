@@ -304,7 +304,10 @@ void serialize_ctx(const context *c, bool omit_hashes, std::vector<BYTE> &o)
 {
     std::vector<prop> list;
     { tt::ScopedLock l(c->p->lock); list = c->p->list; }
-    for (auto &p : list) if (!(omit_hashes && is_hash_prop(p.id))) ser_put(o, p.id, p.v.data(), p.v.size());
+    /* newest property first, as Windows keeps them (Win11 26100: a SHA-256 hash fetched after the cached SHA-1
+     * comes before it) */
+    for (auto it = list.rbegin(); it != list.rend(); ++it)
+        if (!(omit_hashes && is_hash_prop(it->id))) ser_put(o, it->id, it->v.data(), it->v.size());
     ser_put(o, prop_of_type(c->d->type), c->d->der.data(), c->d->der.size());
 }
 /* one serialized element -> (type, data, properties); false when malformed */

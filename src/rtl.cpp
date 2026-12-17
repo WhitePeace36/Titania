@@ -870,6 +870,7 @@ static WINAPI DWORD tt_RtlComputeCrc32(DWORD initial, const BYTE *data, LONG len
         for (uint32_t i = 0; i < 256; i++) { uint32_t c = i; for (int k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320u ^ (c >> 1) : c >> 1; table[i] = c; }
         __atomic_store_n(&ready, 1, __ATOMIC_RELEASE);
     }
+    if (!data) return 0;   /* no buffer: 0 whatever the initial value (Win11 26100) */
     uint32_t crc = ~initial;
     for (LONG i = 0; i < len; i++) crc = table[(crc ^ data[i]) & 0xFF] ^ (crc >> 8);
     return ~crc;

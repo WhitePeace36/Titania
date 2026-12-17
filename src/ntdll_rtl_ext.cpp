@@ -265,18 +265,20 @@ static NTSTATUS lznt1_decompress(BYTE *dst, ULONG dst_size, const BYTE *src, ULO
             ULONG z = fill < rem ? fill : rem;
             if (z) { memset(dc, 0, z); dc += z; }
         }
+        /* a compressed chunk that does not fit is corrupt; a stored one is cut at the end of the buffer and the
+         * call succeeds with what fit (Win11 26100, also for a buffer of 0 bytes) */
         if (dc >= de) {
-            if (!is_fragment) return ST_BAD_COMPRESSION_BUFFER;
+            if (!is_fragment && (hdr & 0x8000u)) return ST_BAD_COMPRESSION_BUFFER;
             goto done;
         }
         if (hdr & 0x8000u) {
             dc = lznt1_decompress_chunk(dc, (ULONG)(de - dc), sc, csz, !is_fragment);
             if (!dc) return ST_BAD_COMPRESSION_BUFFER;
         } else {
-            if (!is_fragment && csz > (ULONG)(de - dc)) return ST_BAD_COMPRESSION_BUFFER;
             ULONG cp = csz < (ULONG)(de - dc) ? csz : (ULONG)(de - dc);
             memcpy(dc, sc, cp);
             dc += cp;
+            if (cp < csz) goto done;
         }
         sc += csz;
     }
@@ -558,9 +560,16 @@ static WINAPI NTSTATUS tt_RtlGetCompressionWorkSpaceSize(USHORT format, ULONG *c
      * buffer calls below still report STATUS_UNSUPPORTED_COMPRESSION for it. */
     NTSTATUS fst = fmt == 5 ? (format & ~(COMP_FMT_MASK | 0x0100u) ? ST_NOT_SUPPORTED : ST_SUCCESS) : check_comp_format(format, true);
     if (fst) return fst;
-    /* XPRESS decodes without a workspace; Titania's coders keep their state on the heap, these are what callers allocate */
-    ULONG cws = fmt == COMP_FMT_LZNT1 ? 0x1000u : 0x4000u;
-    ULONG dws = fmt == COMP_FMT_XPRESS ? 0u : 0x1000u;
+    /* Windows 11 26100's sizes, which follow its coders' pointer-sized state (i386 differs; the maximum LZNT1 engine
+     * is the odd small one). Titania's coders keep their state on the heap: callers just allocate these. Rows: LZNT1,
+     * XPRESS, XPRESS_HUFF, format 5; columns: compress, decompress. */
+#if TT_64
+    static constexpr ULONG ws[4][2] = { { 65568, 4096 }, { 61223, 0 }, { 166495, 5161 }, { 33629472, 38488 } };
+#else
+    static constexpr ULONG ws[4][2] = { { 32784, 4096 }, { 30611, 0 }, { 123575, 5157 }, { 33594776, 37972 } };
+#endif
+    ULONG cws = ws[fmt - COMP_FMT_LZNT1][0], dws = ws[fmt - COMP_FMT_LZNT1][1];
+    if (fmt == COMP_FMT_LZNT1 && (format & 0x0100u)) cws = 4 * sizeof(void *);
     if (compress_ws && !tt_probe_write_val(compress_ws, cws, &st)) return st;
     if (decompress_ws && !tt_probe_write_val(decompress_ws, dws, &st)) return st;
     return ST_SUCCESS;

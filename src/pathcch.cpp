@@ -103,6 +103,7 @@ HRESULT canonicalize(const WCHAR *in, ULONG flags, WStr &res, size_t *peak = nul
     if (!in || bad_flags(flags)) return E_INVALIDARG;
     size_t n = wlen(in);
     if ((n + 1 > MAX_PATH_ && !(flags & (ALLOW_LONG_PATHS | ENSURE_IS_EXTENDED_LENGTH_PATH))) || n + 1 > MAX_CCH) return E_RANGE;
+    const ULONG in_flags = flags;
     if (flags & ENSURE_IS_EXTENDED_LENGTH_PATH) flags |= DO_NOT_NORMALIZE_SEGMENTS;
 
     WStr src(in, in + n);
@@ -159,7 +160,11 @@ HRESULT canonicalize(const WCHAR *in, ULONG flags, WStr &res, size_t *peak = nul
      * bare dot forms ("C:.", "C:..", "C:...", "C:.\.") normalize to "C:\" when segment normalization is enabled. */
     bool skip_norm = false;
     if (drive_rel && (pos == total || p[pos] == '.')) {
-        if (pos == total || (flags & DO_NOT_NORMALIZE_SEGMENTS) || p[total - 1] == '\\') {
+        /* Win11 26100: an explicit DO_NOT_NORMALIZE_SEGMENTS turns "C:" into "C:\"; the extended-path flag keeps "C:" */
+        if (pos == total && (in_flags & (DO_NOT_NORMALIZE_SEGMENTS | ENSURE_IS_EXTENDED_LENGTH_PATH)) == DO_NOT_NORMALIZE_SEGMENTS) {
+            res.push_back('\\');
+            skip_norm = true;
+        } else if (pos == total || (flags & DO_NOT_NORMALIZE_SEGMENTS) || p[total - 1] == '\\') {
             res.insert(res.end(), p + pos, p + total);
             skip_norm = true;
         } else {
@@ -301,15 +306,16 @@ static WINAPI HRESULT tt_PathAllocCombine(const WCHAR *p1, const WCHAR *p2, ULON
     return (*out = local_dup(r)) ? S_OK : E_OUTOFMEMORY;
 }
 
-/* path1 is only changed on success; a leading single '\' of p2 is appended, not root-relative */
+/* a leading single '\' of p2 is appended, not root-relative; like CombineEx, a failure past the argument
+ * check empties path1 (Win11) */
 static WINAPI HRESULT tt_PathCchAppendEx(WCHAR *path, size_t cch, const WCHAR *more, ULONG flags)
 {
     if (!path || !cch || cch > MAX_CCH) return E_INVALIDARG;
     if (more && more[0] == '\\' && more[1] != '\\') more++;
     WStr r;
     HRESULT hr = combine(path, more, flags, r);
-    if (failed(hr)) return hr;
-    if (r.size() + 1 > cch) return E_INSUFFICIENT;
+    if (hr == E_RANGE && cch <= MAX_PATH_) hr = E_INSUFFICIENT;
+    if (failed(hr)) { path[0] = 0; return hr; }
     return copy_out(r, path, cch);
 }
 static WINAPI HRESULT tt_PathCchAppend(WCHAR *path, size_t cch, const WCHAR *more) { return tt_PathCchAppendEx(path, cch, more, 0); }
@@ -373,7 +379,8 @@ static WINAPI HRESULT tt_PathCchRemoveExtension(WCHAR *path, size_t cch)
     *(WCHAR *)ext = 0;
     return S_OK;
 }
-static WINAPI HRESULT tt_PathCchAddExtension(WCHAR *path, size_t cch, const WCHAR *ext)
+/* rename: the old extension is already gone, so an earlier dot ("a.tar" of "a.tar.gz") does not count as one */
+static HRESULT add_extension(WCHAR *path, size_t cch, const WCHAR *ext, bool rename)
 {
     if (!path || !cch || cch > MAX_CCH || !ext) return E_INVALIDARG;
     for (const WCHAR *q = ext; *q; q++)
@@ -381,7 +388,7 @@ static WINAPI HRESULT tt_PathCchAddExtension(WCHAR *path, size_t cch, const WCHA
     const WCHAR *cur;
     HRESULT hr = tt_PathCchFindExtension(path, cch, &cur);
     if (failed(hr)) return hr;
-    if (*cur) return S_FALSE;                              /* already has one */
+    if (*cur && !rename) return S_FALSE;                   /* already has one */
     size_t n = wnlen(path, cch), dot = ext[0] == '.' ? 0 : 1, el = wlen(ext);
     if (n + dot + el + 1 > cch) return E_INSUFFICIENT;
     if (!ext[0] || (ext[0] == '.' && !ext[1])) return S_OK;
@@ -389,11 +396,12 @@ static WINAPI HRESULT tt_PathCchAddExtension(WCHAR *path, size_t cch, const WCHA
     for (size_t i = 0; i <= el; i++) path[n + i] = ext[i];
     return S_OK;
 }
+static WINAPI HRESULT tt_PathCchAddExtension(WCHAR *path, size_t cch, const WCHAR *ext) { return add_extension(path, cch, ext, false); }
 static WINAPI HRESULT tt_PathCchRenameExtension(WCHAR *path, size_t cch, const WCHAR *ext)
 {
     HRESULT hr = tt_PathCchRemoveExtension(path, cch);
     if (failed(hr)) return hr;
-    hr = tt_PathCchAddExtension(path, cch, ext);
+    hr = add_extension(path, cch, ext, true);
     return failed(hr) ? hr : S_OK;
 }
 
@@ -421,7 +429,7 @@ static WINAPI HRESULT tt_PathCchStripToRoot(WCHAR *path, size_t cch)
 {
     if (!path || !cch || cch > MAX_CCH) return E_INVALIDARG;
     size_t n = wnlen(path, cch);
-    if (n == cch || !n) { if (!n) path[0] = 0; return E_INVALIDARG; }
+    if (n == cch || !n) { path[0] = 0; return E_INVALIDARG; }   /* any failure empties the buffer (Win11) */
     if (is_unc(path) || is_prefixed_unc(path)) {           /* "\\a\b\c" -> "\\a\b", "\\a\" -> "\\a", "\\\\." -> "\\" */
         size_t off = is_unc(path) ? 2 : 8;
         if (path[off] == '\\') {
@@ -461,8 +469,8 @@ static WINAPI HRESULT tt_PathCchStripPrefix(WCHAR *path, size_t cch)
 static WINAPI HRESULT tt_PathCchRemoveFileSpec(WCHAR *path, size_t cch)
 {
     if (!path || !cch || cch > MAX_CCH) return E_INVALIDARG;
-    size_t n = wnlen(path, cch);
-    if (n == cch) return E_INVALIDARG;
+    size_t n = wnlen(path, cch + 1);
+    if (n > cch) return E_INVALIDARG;                      /* exactly cch characters without a terminator pass (Win11) */
     long r = root_len(path);
     if (r < 0) r = 0;
     /* the backslash after a UNC share is not part of the root here: "\\a\b\" -> "\\a\b" (keep "\\" and "\\?\UNC\") */

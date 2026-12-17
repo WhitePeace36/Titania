@@ -3751,8 +3751,9 @@ static WINAPI BOOL tt_InitializeCriticalSectionAndSpinCount(CRITICAL_SECTION *cs
 #define CS_DEBUG_TAG 0x5454435344424755ull   /* "UGBDSCTT" */
 static WINAPI BOOL tt_InitializeCriticalSectionEx(CRITICAL_SECTION *cs, DWORD spin, DWORD flags)
 {
-    if (!cs || (spin & 0x80000000u) || (flags & 0xE0000000u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    tt_InitializeCriticalSectionAndSpinCount(cs, spin ? spin & 0x00FFFFFF : 4000);
+    /* the spin count's high byte holds the RTL_CRITICAL_SECTION_FLAG_* bits: Ex takes them only in flags (Win11 26100) */
+    if (!cs || (spin & 0xFF000000u) || (flags & 0xE0000000u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    tt_InitializeCriticalSectionAndSpinCount(cs, spin ? spin : 4000);
     if (flags & 0x10000000) {
         uint64_t *d = (uint64_t *)calloc(1, 64 + 8);
         if (d) { ((void **)d)[1] = cs; d[8] = CS_DEBUG_TAG; cs->DebugInfo = d; }   /* CriticalSection at offset sizeof(void *) */

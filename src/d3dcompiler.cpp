@@ -1028,10 +1028,13 @@ static bool valid_blob_part(int part)
 }
 static WINAPI HRESULT tt_D3DGetBlobPart(const void *d, SIZE_T n, int part, UINT flags, ID3DBlob_ **out)
 {
-    /* Windows leaves *out untouched on failure and returns D3DERR_INVALIDCALL on invalid args/DXBC */
-    if (!out || !d || n < 32 || flags || !valid_blob_part(part)) return D3DERR_INVALIDCALL_;
+    /* Windows leaves *out untouched on failure and returns D3DERR_INVALIDCALL on invalid args/DXBC; a container
+     * without chunks is E_FAIL even before the part and flags are checked (Win11 26100, as D3DStripShader) */
+    if (!out || !d || n < 32) return D3DERR_INVALIDCALL_;
     std::vector<chunk> cs;
     if (!parse_dxbc(d, n, cs)) return D3DERR_INVALIDCALL_;
+    if (cs.empty()) return E_FAIL_;
+    if (flags || !valid_blob_part(part)) return D3DERR_INVALIDCALL_;
     if (part == BLOB_PRIVATE_DATA) {                       /* the PRIV chunk's bytes as they are */
         for (auto &c : cs) if (c.tag == TAG_PRIV) return new_blob(c.data, c.size, out);
         return E_FAIL_;

@@ -45,7 +45,8 @@ bool parse(const void *p, Format *f)
     if (!w.ch || !w.rate) return false;
     switch (w.tag) {
     case TAG_PCM:
-        if (!w.bits || w.bits % 8 || w.bits > 32 || w.align != w.ch * w.bits / 8) return false;
+        /* the byte rate must agree too (Win11 26100: acmStreamOpen/acmFormatSuggest give ACMERR_NOTPOSSIBLE) */
+        if (!w.bits || w.bits % 8 || w.bits > 32 || w.align != w.ch * w.bits / 8 || w.avg != w.rate * w.align) return false;
         return true;
     case TAG_ALAW: case TAG_MULAW:
         return w.bits == 8 && w.ch <= 2 && w.align == w.ch;
@@ -681,8 +682,8 @@ static WINAPI MMRESULT tt_acmStreamSize(HANDLE has, DWORD in, DWORD *out, DWORD 
     Stream *st = use.get();
     if (!st) return MMSYSERR_INVALHANDLE;
     if (flags & ~1u) return MMSYSERR_INVALFLAG;
+    *out = 0;   /* also for an empty input (Win11 26100) */
     if (!in) return MMSYSERR_INVALPARAM;
-    *out = 0;
     return stream_size(st, in, out, !(flags & 1));
 }
 static WINAPI MMRESULT tt_acmStreamReset(HANDLE has, DWORD flags)
@@ -768,11 +769,12 @@ static WINAPI MMRESULT tt_acmFormatSuggest(HANDLE had, const void *wsrc, void *w
     /* a codec suggests its own format for PCM (Windows); a tag outside the driver is not possible */
     if (drv && !(flags & F_TAG) && s.tag == TAG_PCM && drv->support == SUPPORT_CODEC) tag = drv->tags[1];
     Format fs, fd;
-    bool src_valid = parse(wsrc, &fs) || (s.tag == TAG_PCM && s.ch && (s.bits == 8 || s.bits == 16));
+    /* a PCM source with a wrong block align or byte rate is no format (Win11 26100), but sizes the output like one */
+    bool src_valid = parse(wsrc, &fs), pcm_like = s.tag == TAG_PCM && s.ch && (s.bits == 8 || s.bits == 16);
     DWORD need;
     if (flags & F_TAG) need = tag && tag_info(tag) ? format_size(tag) : 16;
     else if (drv) need = drv_max_format(drv);
-    else need = src_valid && tag && tag_info(tag) ? format_size(tag) : MAX_FORMAT_SIZE;
+    else need = (src_valid || pcm_like) && tag && tag_info(tag) ? format_size(tag) : MAX_FORMAT_SIZE;
     if (need && cb < need) return MMSYSERR_INVALPARAM;
     if (drv && (!drv_has(drv, (WORD)s.tag) || !drv_has(drv, tag))) return ACMERR_NOTPOSSIBLE;
     if (!tag_info(s.tag)) return MMSYSERR_NODRIVER;

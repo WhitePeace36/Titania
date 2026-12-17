@@ -1028,7 +1028,8 @@ LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool unicode, u
         DWORD cur_o = w->exstyle;
         RECT old_client = w->client;
         bool old_custom = w->custom_frame;
-        w->exstyle = fix_exstyle(w->style, ss.styleNew);
+        /* WS_EX_TOPMOST only changes through SetWindowPos: the window keeps its z-band (Win11 26100) */
+        w->exstyle = fix_exstyle(w->style, (ss.styleNew & ~0x8u) | (cur_o & 0x8u /* WS_EX_TOPMOST */));
         DWORD diff = cur_o ^ w->exstyle;
         bool frame_bits = (diff & (0x0001u /* WS_EX_DLGMODALFRAME */ | 0x0080u /* WS_EX_TOOLWINDOW */ | 0x0100u /* WS_EX_WINDOWEDGE */ | 0x0200u /* WS_EX_CLIENTEDGE */ | 0x4000u /* WS_EX_LEFTSCROLLBAR */ | 0x20000u /* WS_EX_STATICEDGE */)) != 0;
         if (frame_bits) {

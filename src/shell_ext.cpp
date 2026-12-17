@@ -4198,7 +4198,7 @@ static const AccTextEntry k_state_texts[31] = {
     ACC_T("selectable"),              /* 0x00200000 */
     ACC_T("linked"),                  /* 0x00400000 */
     ACC_T("traversed"),               /* 0x00800000 */
-    ACC_T("multi selectable"),        /* 0x01000000 */
+    ACC_T("multiple selectable"),     /* 0x01000000 */
     ACC_T("extended selectable"),     /* 0x02000000 */
     ACC_T("alert low"),               /* 0x04000000 */
     ACC_T("alert medium"),            /* 0x08000000 */
@@ -4482,6 +4482,8 @@ public:
     {
         if (!pcountChildren || !tt_mem_writable(pcountChildren, sizeof(LONG))) return E_POINTER;
         if (!acc_valid_hwnd(hwnd_)) { *pcountChildren = 0; return E_FAIL; }
+        /* the frame object: system menu, title bar, menu bar, client, both scroll bars, size grip (Win11) */
+        if (objid_ == OBJID_WINDOW_) { *pcountChildren = 7; return S_OK; }
         *pcountChildren = (LONG)acc_direct_children(hwnd_).size();
         return S_OK;
     }
@@ -4559,6 +4561,16 @@ public:
         if (pVis && !pVis(hwnd_)) st |= 0x00008000 /* STATE_SYSTEM_INVISIBLE */;
         if (pEn && !pEn(hwnd_)) st |= 0x00000001 /* STATE_SYSTEM_UNAVAILABLE */;
         if (tt_user_focus_window() == hwnd_) st |= 0x00000004 /* STATE_SYSTEM_FOCUSED */;
+        if (objid_ == OBJID_WINDOW_) {   /* the frame of a window that is not maximized: its border and caption */
+            typedef LONG (WINAPI *gwl_t)(HWND, int);
+            static void *s3_;
+            auto pStyle = (gwl_t)tt_cached_builtin(&s3_, "user32", "GetWindowLongW");
+            DWORD ws = pStyle ? (DWORD)pStyle(hwnd_, -16 /* GWL_STYLE */) : 0;
+            if (!(ws & 0x01000000 /* WS_MAXIMIZE */)) {
+                if (ws & 0x00040000 /* WS_THICKFRAME */) st |= 0x00020000 /* STATE_SYSTEM_SIZEABLE */;
+                if ((ws & 0x00C00000) == 0x00C00000 /* WS_CAPTION */) st |= 0x00040000 /* STATE_SYSTEM_MOVEABLE */;
+            }
+        }
         v.vt = VT_I4;
         v.lVal = st;
         memcpy(pvarState, &v, sizeof v);

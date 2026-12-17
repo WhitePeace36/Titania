@@ -2445,6 +2445,7 @@ static WINAPI DWORD tt_ParseNetworkString(const WCHAR *str, DWORD types, NET_ADD
         if (!h.empty() && h[0] == '[') {
             size_t e = h.find(']');
             if (e != std::string::npos && e + 2 < h.size() && h[e + 1] == ':' && parse_port(h.c_str() + e + 2, &port)) { svc = true; h = h.substr(1, e - 1); }
+            else if (e != std::string::npos && e + 1 == h.size()) h = h.substr(1, e - 1);   /* "[::1]": an address (Win11 26100) */
             else h.clear();
         } else if (slash != std::string::npos) { unsigned p; if (parse_port(s.c_str() + slash + 1, &p) && p <= 128) { net = true; prefix = p; h = s.substr(0, slash); } else h.clear(); }
         size_t pc = h.find('%');
@@ -2456,8 +2457,8 @@ static WINAPI DWORD tt_ParseNetworkString(const WCHAR *str, DWORD types, NET_ADD
             if (ok) { r.Format = 3; r.v6.sin6_family = WS_AF_INET6; r.v6.sin6_addr = a6; r.v6.sin6_port = htons((uint16_t)port); r.v6.sin6_scope_id = scope; }
         }
     }
-    /* a DNS name, optionally with a port */
-    if (!ok && !v4) {
+    /* a DNS name, optionally with a port; "192.168.1.1" is one too when only names are asked for (Win11 26100) */
+    if (!ok) {
         std::string h = s; bool svc = false;
         if (colon != std::string::npos && s.find(':', colon + 1) == std::string::npos) { h = s.substr(0, colon); svc = parse_port(s.c_str() + colon + 1, &port); if (!svc) h.clear(); }
         if (dns_name(h) && inet_pton(AF_INET6, h.c_str(), &a6) != 1) {
