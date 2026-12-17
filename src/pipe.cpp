@@ -214,6 +214,7 @@ struct tt_pipe {
     size_t left_size() const { return left.size() - loff; }
     bool released = false;           /* server: the instance was given up (last CloseHandle) */
     uint32_t closed = 0;             /* last handle of this end closed (wakes tt_pipe_flush) */
+    bool shared = false;             /* another process holds this end too (inheritance, DuplicateHandle; atomic) */
     uint32_t accepts = 0;            /* server: overlapped ConnectNamedPipe operations not completed yet (futex) */
     uint32_t sync_connects = 0;      /* server: threads waiting in a synchronous ConnectNamedPipe (atomic) */
     uint32_t transfer_busy = 0;      /* an overlapped transfer pends since the last operation that completed (atomic) */
@@ -677,6 +678,7 @@ void tt_pipe_accepted(tt_object *o)
 {
     if (o->u.file.pipe) client_marked(o->u.file.pipe);
 }
+static void end_disconnect(tt_object *o, tt_pipe *p);
 /* iocp.cpp: an overlapped ConnectNamedPipe has completed (OVERLAPPED, event and port written), with
  * the client's socket fd or -1 */
 void tt_pipe_accept_done(tt_object *o, int fd)
@@ -687,6 +689,7 @@ void tt_pipe_accept_done(tt_object *o, int fd)
     }
     tt_pipe *p = o->u.file.pipe;
     if (!p) return;
+    if (fd >= 0 && __atomic_load_n(&p->closed, __ATOMIC_SEQ_CST)) end_disconnect(o, p);   /* a connect that completed after the last CloseHandle */
     pipe_idle_wake(o, &p->accepts);
     syscall(SYS_futex, &p->accepts, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL, NULL, 0);
     slot_accept_drop(p);   /* the client that waits in its open for this completion (wait_accepted) */
@@ -758,6 +761,19 @@ static void release_instance(tt_pipe *p)
     }
     unguard(p->n);
 }
+/* The last handle of an end: NPFS disconnects the pipe at once, so the other end's writes fail with ERROR_NO_DATA and its
+ * reads end with ERROR_BROKEN_PIPE after the data already sent. An operation that is completing still holds the object
+ * and its own copy of the socket (bug: the connection lasted until then, and the server's write right after the
+ * client's CloseHandle succeeded: mio's write_disconnected, tokio's test_named_pipe_client_drop). The data the end
+ * wrote is in the peer's queue already (AF_UNIX); an end another process holds too stays connected. */
+static void end_disconnect(tt_object *o, tt_pipe *p)
+{
+    if (__atomic_load_n(&p->shared, __ATOMIC_ACQUIRE)) return;
+    __atomic_add_fetch(&p->fd_inflight, 1u, __ATOMIC_SEQ_CST);   /* a retired fd stays open (its number not reused) meanwhile */
+    int fd = __atomic_load_n(&o->u.file.fd, __ATOMIC_SEQ_CST);
+    if (fd >= 0) shutdown(fd, SHUT_RDWR);
+    pipe_fd_unref(p);
+}
 /* the last handle of a pipe end was closed (iocp.cpp's tt_io_last_close): the instance goes away now,
  * as on Windows, although an operation that is completing may still hold the object (bug: the
  * instance lived until that operation dropped its reference, so a CreateFile right after the
@@ -765,9 +781,10 @@ static void release_instance(tt_pipe *p)
  * The listening socket stays open until then: a pending ConnectNamedPipe still polls it. */
 void tt_pipe_last_close(tt_object *o)
 {
-    if (o->u.file.pipe) {
-        __atomic_store_n(&o->u.file.pipe->closed, 1u, __ATOMIC_RELEASE);
-        release_instance(o->u.file.pipe);
+    if (tt_pipe *p = o->u.file.pipe) {
+        __atomic_store_n(&p->closed, 1u, __ATOMIC_SEQ_CST);
+        release_instance(p);
+        end_disconnect(o, p);
     }
 }
 void tt_pipe_release(tt_object *o)
@@ -1734,11 +1751,18 @@ int tt_pipe_client_imp_level(tt_object *o)
     return (int)(q & 3);
 }
 
+/* spawn.cpp: the end goes to another process (inherited, duplicated, a child's standard handle): its last handle here
+ * leaves the connection to the other holders */
+void tt_pipe_shared(tt_object *o)
+{
+    if (tt_pipe *p = o->u.file.pipe) __atomic_store_n(&p->shared, true, __ATOMIC_RELEASE);
+}
 bool tt_pipe_inherit_info(tt_object *o, int *fd, std::string *path, uint32_t *flags)
 {
     tt_pipe *p = o->u.file.pipe;
     if (!p || p->dir) return false;
     *flags = 16 | (p->message ? 8 : 0) | (p->server ? 32 : 0);
+    tt_pipe_shared(o);
     if (p->server && o->u.file.fd < 0) { *fd = p->inst_fd; *flags |= 4; }
     else *fd = o->u.file.fd;
     *path = (p->n ? p->n->base : std::string()) + "\n" + std::to_string(p->slot) + "\n" + std::to_string(p->gen) + "\n" +
@@ -1754,6 +1778,7 @@ tt_object *tt_pipe_inherited(int fd, const char *packed, uint32_t flags, bool ov
     o->u.file.overlapped = overlapped;
     tt_pipe *p = new tt_pipe();
     p->message = flags & 8; p->server = flags & 32; p->name = f[4];
+    p->shared = true;   /* (the sender holds it too) */
     p->slot = f[1].empty() ? -1 : atoi(f[1].c_str());
     p->gen = strtoull(f[2].c_str(), NULL, 10);
     p->read_mode = (DWORD)atoi(f[3].c_str()) & (p->message ? 2 : 0);

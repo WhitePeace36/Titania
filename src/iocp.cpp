@@ -711,6 +711,18 @@ struct pending { tt_object *o; OVERLAPPED_ *ov; void *buf; DWORD n; bool write; 
                  DWORD cancel_status = ST_CANCELLED; /* set with cancelled (pend_lock): a pipe end's last close says PIPE_BROKEN */ };
 pthread_mutex_t pend_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<pending *> pend;
+/* cancelled operations taken off the pending lists (both engines) whose completion is not posted yet; cancel_seq
+ * (futex) moves when one is, for the waiters cancel_wait counts */
+uint32_t cancel_left, cancel_seq, cancel_waiters;
+}
+void tt_cancel_finishing(bool begin)
+{
+    if (begin) { __atomic_add_fetch(&cancel_left, 1u, __ATOMIC_SEQ_CST); return; }
+    __atomic_sub_fetch(&cancel_left, 1u, __ATOMIC_SEQ_CST);
+    __atomic_add_fetch(&cancel_seq, 1u, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&cancel_waiters, __ATOMIC_SEQ_CST)) syscall(SYS_futex, &cancel_seq, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL, NULL, 0);
+}
+namespace {
 
 DWORD errno_status(int e) { return e == EPIPE || e == ECONNRESET ? ST_PIPE_BROKEN : e == EAGAIN ? ST_PENDING : 0xC0000185; /* STATUS_IO_DEVICE_ERROR */ }
 /* one transfer attempt on a ready fd: true when it finished (status/bytes set) */
@@ -835,12 +847,18 @@ void *worker(void *arg)
         if (nb_transfer(fd, p, &status, &bytes)) break;   /* readiness can be stale when several readers share a pipe */
         if (pf[0].revents & POLLERR) { status = ST_PIPE_BROKEN; break; }
     }
-    { tt::ScopedLock l(pend_lock); for (size_t i = 0; i < pend.size(); i++) if (pend[i] == p) { pend[i] = pend.back(); pend.pop_back(); break; } }
+    bool cancelled;
+    {
+        tt::ScopedLock l(pend_lock);
+        for (size_t i = 0; i < pend.size(); i++) if (pend[i] == p) { pend[i] = pend.back(); pend.pop_back(); break; }
+        if ((cancelled = p->cancelled)) tt_cancel_finishing(true);
+    }
     complete_pending(p, status, bytes);
     if (p->listen_fd >= 0) tt_pipe_accept_done(p->o, p->accepted);
     else transfer_done(p->o);
     close(p->cancel);
     if (p->fd >= 0) close(p->fd);
+    if (cancelled) tt_cancel_finishing(false);
     tt_object_release(p->o);
     delete p;
     return NULL;
@@ -1018,12 +1036,41 @@ static bool cancel_matching(tt_object *o, OVERLAPPED_ *ov, tt_thread *only, DWOR
         }
     return any;
 }
+extern bool tt_uring_cancel_busy(tt_object *o, void *ov, tt_thread *only);
+/* the lists first: an operation leaves them and enters cancel_left in one critical section */
+static bool cancel_busy(tt_object *o, OVERLAPPED_ *ov, tt_thread *only)
+{
+    {
+        tt::ScopedLock l(pend_lock);
+        for (pending *p : pend)
+            if (p->o == o && (!ov || p->ov == ov) && (!only || p->issuer == only->serial) && p->cancelled) return true;
+    }
+    return tt_uring_cancel_busy(o, ov, only) || __atomic_load_n(&cancel_left, __ATOMIC_SEQ_CST);
+}
+/* A pipe end: until what was cancelled has completed (OVERLAPPED, event, port packet), as NPFS completes it inside
+ * CancelIoEx. A program that cancels, drains its port and closes the handle on that completion (mio) has the instance
+ * gone before it creates the next one (bug: the completion came a moment later from the worker or the reaper, the
+ * instance was still there, and a CreateNamedPipeW with another access mode failed with ERROR_ACCESS_DENIED: tokio's
+ * test_named_pipe_access). Bounded (100 ms): an operation that does not finish does not hold the caller. */
+static void cancel_wait(tt_object *o, OVERLAPPED_ *ov, tt_thread *only)
+{
+    uint64_t end = tt_monotonic_100ns() + 1000000;
+    __atomic_add_fetch(&cancel_waiters, 1u, __ATOMIC_SEQ_CST);
+    for (;;) {
+        uint32_t seq = __atomic_load_n(&cancel_seq, __ATOMIC_SEQ_CST);
+        if (!cancel_busy(o, ov, only) || tt_monotonic_100ns() >= end) break;
+        struct timespec ts = { 0, 10000000 };
+        syscall(SYS_futex, &cancel_seq, FUTEX_WAIT_PRIVATE, seq, &ts, NULL, 0);
+    }
+    __atomic_sub_fetch(&cancel_waiters, 1u, __ATOMIC_SEQ_CST);
+}
 static bool sio_cancel_on(tt_object *o);
 static bool cancel_all_kinds(tt_object *o, OVERLAPPED_ *ov, tt_thread *only)
 {
     bool any = cancel_matching(o, ov, only);
     if (!ov && !only && sio_cancel_on(o)) any = true;   /* CancelIoEx(h, NULL): the synchronous transfers too */
     if (tt_uring_cancel(NULL, o, ov, only)) any = true;
+    if (any && o->type == TT_OBJ_FILE && o->u.file.pipe) cancel_wait(o, ov, only);
     if (tt_http_queue_is(o)) return tt_http_queue_cancel(o, ov, only) || any;
     if (o->type != TT_OBJ_FILE) return any;
     if (o->u.file.sock && tt_sock_cancel(o, ov, only)) any = true;
@@ -1034,7 +1081,12 @@ static bool cancel_all_kinds(tt_object *o, OVERLAPPED_ *ov, tt_thread *only)
     if (tt_flocks_cancel(o, ov, only)) any = true;
     return any;
 }
-void tt_async_cancel_all(HANDLE h, tt_object *o, DWORD status) { (void)h; cancel_matching(o, NULL, NULL, status); tt_uring_cancel(NULL, o, NULL, NULL, status); }
+void tt_async_cancel_all(HANDLE h, tt_object *o, DWORD status)
+{
+    (void)h;
+    bool any = cancel_matching(o, NULL, NULL, status);
+    if (tt_uring_cancel(NULL, o, NULL, NULL, status) || any) cancel_wait(o, NULL, NULL);   /* (not under the pipe's guard) */
+}
 extern void tt_sock_last_close(tt_object *o);
 extern void tt_pipe_last_close(tt_object *o);
 /* the last handle of the object was closed (sync.cpp): every pending operation ends with
@@ -1044,9 +1096,10 @@ extern void tt_pipe_last_close(tt_object *o);
  * A synchronous ReadDirectoryChangesW ends too (Windows' CloseHandle would wait for it: see tt_dirwatch_cancel). */
 void tt_io_last_close(tt_object *o)
 {
-    DWORD st = o->type == TT_OBJ_FILE && o->u.file.pipe ? ST_PIPE_BROKEN : ST_CANCELLED;
-    cancel_matching(o, NULL, NULL, st);
-    tt_uring_cancel(NULL, o, NULL, NULL, st);
+    bool pipe = o->type == TT_OBJ_FILE && o->u.file.pipe;
+    DWORD st = pipe ? ST_PIPE_BROKEN : ST_CANCELLED;
+    bool any = cancel_matching(o, NULL, NULL, st);
+    if (tt_uring_cancel(NULL, o, NULL, NULL, st) || any) { if (pipe) cancel_wait(o, NULL, NULL); }   /* NPFS completes them in CloseHandle */
     if (o->type != TT_OBJ_FILE) return;
     if (o->u.file.sock) tt_sock_last_close(o);
     if (o->u.file.pipe) tt_pipe_last_close(o);
