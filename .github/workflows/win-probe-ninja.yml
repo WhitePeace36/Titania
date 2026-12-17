@@ -45,12 +45,17 @@ jobs:
           if ($head -ne $env:NINJA_COMMIT) { throw "ninja $env:NINJA_TAG is $head, pinned $env:NINJA_COMMIT" }
           $plat = if ('${{ matrix.arch }}' -eq 'x64') { 'x64' } else { 'Win32' }
           # googletest from ninja's FetchContent pin (never a runner/vcpkg GTest), static CRT like ninja itself;
-          # POLICY_VERSION_MINIMUM: googletest 1.10.0 asks for CMake 2.6, which CMake 4 refuses
+          # POLICY_VERSION_MINIMUM: googletest 1.10.0 asks for CMake 2.6, which CMake 4 refuses;
+          # POLICY_DEFAULT_CMP0091=NEW: ensure CMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded reaches googletest too
+          New-Item -ItemType Directory -Force -Path out | Out-Null
           cmake -S nj -B njb -A $plat -DBUILD_TESTING=ON -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded `
-            -Dgtest_force_shared_crt=OFF -DCMAKE_DISABLE_FIND_PACKAGE_GTest=ON -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+            -DCMAKE_POLICY_DEFAULT_CMP0091=NEW -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=OFF `
+            -Dgtest_force_shared_crt=OFF -DCMAKE_DISABLE_FIND_PACKAGE_GTest=ON -DCMAKE_POLICY_VERSION_MINIMUM=3.5 2>&1 |
+            Tee-Object -FilePath "out\build_ninja_${{ matrix.arch }}.log"
           if ($LASTEXITCODE) { throw "cmake configure failed" }
           $env:_CL_ = '/WX-'
-          cmake --build njb --config Release --target ninja_test --parallel
+          cmake --build njb --config Release --target ninja_test --parallel 2>&1 |
+            Tee-Object -Append -FilePath "out\build_ninja_${{ matrix.arch }}.log"
           $buildRc = $LASTEXITCODE
           Remove-Item Env:_CL_ -ErrorAction SilentlyContinue
           if ($buildRc) { throw "cmake build failed" }
