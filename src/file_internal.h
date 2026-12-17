@@ -87,6 +87,8 @@ void tt_link_mark_drop(const char *path, const struct stat *ls);
 void tt_link_mark_copy(const char *from, const struct stat *ls, const char *to, bool move);
 ULONG tt_link_tag(const char *path);
 DWORD tt_link_reparse(const char *path, const struct stat *ls, int kind, struct stat *st, ULONG *tag);
+ULONG tt_file_link_tag(tt_object *o);   /* file.cpp: a TT_FILE_LINK handle's tag, by the link's name now */
+bool tt_handle_name(tt_object *o, std::string *out);   /* share.cpp: the name a handle (its link, if it came through one) has now */
 int64_t tt_unix_ft64(const struct timespec *ts);   /* a Unix time as a FILETIME, clamped to 0..INT64_MAX */
 time_t tt_time_sat(int64_t s);   /* seconds in time_t: i386 saturates to 1901..2038, never wraps */
 namespace tt_file {

@@ -1303,9 +1303,10 @@ int b_ren(const ws &rest, const IO &io)
 
 /* a junction as Windows' mklink makes one: a new directory that FSCTL_SET_REPARSE_POINT turns into an
  * IO_REPARSE_TAG_MOUNT_POINT (bug: it was a directory symlink, so the tag Go's os tests check was IO_REPARSE_TAG_SYMLINK) */
-DWORD make_junction(const ws &link, const ws &target)   /* 0, or the error */
+DWORD make_junction(const ws &link, const ws &full)   /* 0, or the error */
 {
     if (!CreateDirectoryW_()(W(link), nullptr)) return GetLastError_()();
+    ws target = full.compare(0, 4, u"\\\\?\\") == 0 ? full.substr(4) : full;   /* \\?\C:\x: \??\C:\x, never \??\\\?\C:\x */
     ws sub = u"\\??\\" + target;
     size_t sl = sub.size() * 2, pl = target.size() * 2, data = 8 + sl + 2 + pl + 2;
     HANDLE h = data <= 0xFFFF ? CreateFileW_()(W(link), 0x40000000 /* GENERIC_WRITE */, 0, nullptr, 3 /* OPEN_EXISTING */,

@@ -243,11 +243,17 @@ bool tt_fd_path(int fd, std::string *out)
 static bool link_name(tt_object *o, std::string *out)
 {
     struct stat ls, fs, ts;
-    tt::Malloc<char> p(tt_file_path_dup(o));
-    if (!p || o->u.file.fd < 0 || lstat(p, &ls) || !S_ISLNK(ls.st_mode) || fstat(o->u.file.fd, &fs)) return false;
+    std::string p;   /* a link opened as itself: its fd names it, also after a rename by path */
+    if (o->u.file.fd < 0) return false;
+    if (o->u.file.link != TT_FILE_LINK || !tt_fd_path(o->u.file.fd, &p)) {
+        tt::Malloc<char> d(tt_file_path_dup(o));
+        if (!d) return false;
+        p = d.get();
+    }
+    if (lstat(p.c_str(), &ls) || !S_ISLNK(ls.st_mode) || fstat(o->u.file.fd, &fs)) return false;
     if (o->u.file.link == TT_FILE_LINK ? (ls.st_dev != fs.st_dev || ls.st_ino != fs.st_ino)
-                                       : (stat(p, &ts) || ts.st_dev != fs.st_dev || ts.st_ino != fs.st_ino)) return false;
-    *out = p.get();
+                                       : (stat(p.c_str(), &ts) || ts.st_dev != fs.st_dev || ts.st_ino != fs.st_ino)) return false;
+    *out = std::move(p);
     return true;
 }
 bool tt_dir_is_empty(const char *path);   /* file_path.cpp */
@@ -583,6 +589,7 @@ NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG f
             };
             if (!renameat2(AT_FDCWD, src, AT_FDCWD, dst, RENAME_EXCHANGE)) {
                 unlink(src);
+                tt_link_mark_drop(dst, &ds);   /* a replaced link's mark goes with it */
                 tt_shortcuts_changed_unix(src); tt_shortcuts_changed_unix(dst);
             } else if (errno == ENOSYS || errno == EOPNOTSUPP) {
                 static unsigned seq;
@@ -600,6 +607,7 @@ NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG f
                     st = map_err(e);
                 } else {
                     unlink(tmp.c_str());
+                    tt_link_mark_drop(dst, &ds);   /* keyed by dst's directory and the old link's inode */
                     tt_shortcuts_changed_unix(src); tt_shortcuts_changed_unix(dst);
                 }
             } else {
@@ -657,7 +665,10 @@ NTSTATUS tt_share_link(tt_object *o, const char *dst, ULONG flags)
         const char *to = target ? tmp.c_str() : dst;
         if (linkat(AT_FDCWD, from, AT_FDCWD, to, AT_SYMLINK_FOLLOW)) st = map_err(errno);
         else if (target && rename(to, dst)) { st = map_err(errno); unlink(to); }
-        else tt_shortcuts_changed_unix(dst);
+        else {
+            if (target) tt_link_mark_drop(dst, &ds);   /* a replaced link's mark goes with it */
+            tt_shortcuts_changed_unix(dst);
+        }
     }
     if (ed) release_no_evict(ed);
     trim_idle();

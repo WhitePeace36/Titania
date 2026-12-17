@@ -19,6 +19,7 @@
 #include <string>
 #include <vector>
 void tt_link_mark_copy(const char *from, const struct stat *ls, const char *to, bool move);   /* file_path.cpp */
+void tt_link_mark_drop(const char *path, const struct stat *ls);   /* file_path.cpp */
 
 template <class F> static F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
 extern bool tt_drive_root_path(const char *u);   /* file_path.cpp */
@@ -526,10 +527,10 @@ static DWORD delete_item(op_state &o, const ws &p, DWORD a)
 {
     std::string u = a == NO_ATTR || is_dir_attr(a) ? ux(p) : std::string();
     if (!u.empty() && dir_link(u)) {
-        /* a link: the link only, by what it is now (RemoveDirectory for one to a folder, DeleteFile for a dangling
-         * one: a walk may have moved its target away, e.g. a link to a sibling in a move to another file system) */
-        struct stat t;
-        BOOL ok = stat(u.c_str(), &t) ? K().DeleteFileW(W(p)) : K().RemoveDirectoryW(W(p));
+        /* a link: the link only, by what it is now (RemoveDirectory for one to a folder or a Windows-made directory link,
+         * DeleteFile for another dangling one: a walk may have moved its target away, e.g. a link to a sibling in a move
+         * to another file system) */
+        BOOL ok = is_dir_attr(attrs(p)) ? K().RemoveDirectoryW(W(p)) : K().DeleteFileW(W(p));
         return ok ? 0 : fail(o, p, last_error());
     }
     if (is_dir_attr(a)) {
@@ -803,6 +804,7 @@ static DWORD copy_link(op_state &o, const ws &src, ws target, bool replace)
             if (S_ISDIR(st.st_mode)) return fail(o, target, DE_FILEDESTISFLD);
             if (!S_ISLNK(st.st_mode) && !replace) return fail(o, target, ERROR_ALREADY_EXISTS);
             if (unlink(ut.c_str())) return fail(o, target, tt_errno_to_win(errno));
+            tt_link_mark_drop(ut.c_str(), &st);   /* a replaced link's mark goes with it */
         }
     }
     if (symlink(link_text(o, us, ut, buf).c_str(), ut.c_str())) return fail(o, target, tt_errno_to_win(errno));
@@ -841,6 +843,7 @@ static DWORD copy_file(op_state &o, const ws &src, ws target)
         if (!ut.empty() && !lstat(ut.c_str(), &st)) {
             if (S_ISLNK(st.st_mode)) {
                 if (unlink(ut.c_str())) return fail(o, target, tt_errno_to_win(errno));
+                tt_link_mark_drop(ut.c_str(), &st);   /* a replaced link's mark goes with it */
             } else if (S_ISREG(st.st_mode) && (ta = attrs(target)) != NO_ATTR && (ta & FA_RO)) {
                 K().SetFileAttributesW(W(target), ta & ~FA_RO);
             }
@@ -884,8 +887,9 @@ static DWORD move_item(op_state &o, const ws &src, DWORD a, ws target, bool top)
         if (c) return c == 1 ? 0 : ERR_CANCELLED;
         ta = attrs(target);
         std::string ut = ux(target);
-        if (ta == NO_ATTR && dir_link(ut)) unlink(ut.c_str());   /* a dangling link: the rename would not replace it (L7) */
         struct stat tst;
+        if (ta == NO_ATTR && dir_link(ut) && !lstat(ut.c_str(), &tst) && !unlink(ut.c_str()))   /* a dangling link: the rename would not replace it (L7) */
+            tt_link_mark_drop(ut.c_str(), &tst);
         if (ta != NO_ATTR && !(ta & FA_DIR) && (ta & FA_RO) && !ut.empty() && !lstat(ut.c_str(), &tst) && S_ISREG(tst.st_mode))
             K().SetFileAttributesW(W(target), ta & ~FA_RO);
     }

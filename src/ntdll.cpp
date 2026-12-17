@@ -49,6 +49,7 @@ int tt_stat_birth(int dirfd, const char *path, int flags, struct stat *st, struc
 int64_t tt_unix_ft64(const struct timespec *ts);   /* file.cpp */
 time_t tt_time_sat(int64_t s);   /* file.cpp: i386 saturates, never wraps */
 ULONG tt_link_tag(const char *path);   /* file_path.cpp: a reparse link's tag (Windows-made: its own) */
+ULONG tt_file_link_tag(tt_object *o);   /* file.cpp: a TT_FILE_LINK handle's tag, by the link's name now */
 DWORD tt_link_reparse(const char *path, const struct stat *ls, int kind, struct stat *st, ULONG *tag);   /* file_path.cpp */
 extern "C" DWORD tt_file_attrs_from_stat(const struct stat *st, const char *path);   /* file.cpp */
 extern "C" DWORD tt_file_get_mode_flags(tt_object *o);   /* file.cpp */
@@ -1359,7 +1360,7 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
         fill_network_open(fi.st, bi, b);
         break;
     }
-    case 35: if (!need(8)) return io->Status; ((ULONG *)b)[0] = attrs_of(fi.st, fi.path) | fi.reparse; ((ULONG *)b)[1] = fi.reparse ? tt_link_tag(fi.path.c_str()) : 0; break; /* FileAttributeTagInformation */
+    case 35: if (!need(8)) return io->Status; ((ULONG *)b)[0] = attrs_of(fi.st, fi.path) | fi.reparse; ((ULONG *)b)[1] = fi.reparse ? tt_file_link_tag(o.get()) : 0; break; /* FileAttributeTagInformation */
     case 41: if (!need(4)) return io->Status; *(ULONG *)b = __atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE) & 3u; break; /* FileIoCompletionNotificationInformation */
     case 43: if (!need(4)) return io->Status; *(ULONG *)b = 2 /* IoPriorityNormal */; break;            /* FileIoPriorityHintInformation */
     case 46: {                                                                                          /* FileHardLinkInformation */
@@ -1415,7 +1416,7 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
         *(int64_t *)(b + 40) = (int64_t)((fi.st.st_size + 4095) & ~4095LL);
         *(int64_t *)(b + 48) = (int64_t)fi.st.st_size;
         *(ULONG *)(b + 56) = bi.Attributes | fi.reparse;
-        *(ULONG *)(b + 60) = fi.reparse ? tt_link_tag(fi.path.c_str()) : 0;
+        *(ULONG *)(b + 60) = fi.reparse ? tt_file_link_tag(o.get()) : 0;
         *(ULONG *)(b + 64) = fi.st.st_nlink ? nt_links(fi.st) : 1u;
         *(ULONG *)(b + 68) = handle_granted_access(h, o.get());
         break;

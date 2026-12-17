@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <wchar.h>
+#include <shellapi.h>
 
 static int g_fail = 0;
 #define CHECK(cond, fmt, ...) do { \
@@ -212,7 +213,7 @@ static DWORD run_cmd(const WCHAR *args)
     WCHAR cmd[1024], sys[MAX_PATH];
     GetSystemDirectoryW(sys, MAX_PATH);
     swprintf(cmd, 1024, L"\"%ls\\cmd.exe\" /c %ls", sys, args);
-    STARTUPINFOW si = { sizeof si };
+    STARTUPINFOW si = { 0 }; si.cb = sizeof si;
     PROCESS_INFORMATION pi;
     if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, g_dir, &si, &pi)) return 0xFFFFFFFF;
     DWORD code = 0xFFFFFFFE;
@@ -296,6 +297,123 @@ static void test_move(void)
     path(p, L"mv_sub"); RemoveDirectoryW(p);
 }
 
+/* a junction made in g_dir (name) to full; FALSE: not made */
+static BOOL make_junction(const WCHAR *name, const WCHAR *full)
+{
+    static BYTE b[2048];
+    WCHAR p[MAX_PATH]; path(p, name);
+    if (!CreateDirectoryW(p, NULL)) return FALSE;
+    HANDLE h = open_link(name, GENERIC_WRITE);
+    if (h == INVALID_HANDLE_VALUE) return FALSE;
+    DWORD got, len = build_junction(b, full);
+    BOOL ok = DeviceIoControl(h, FSCTL_SET, b, len, NULL, 0, &got, NULL);
+    CloseHandle(h);
+    return ok;
+}
+/* the tag by handle (FileAttributeTagInfo) and FSCTL_GET_REPARSE_POINT of a junction to tfull */
+static void check_junction_handle(HANDLE h, const WCHAR *tfull, const char *what)
+{
+    WCHAR sub[MAX_PATH], print[MAX_PATH], want[MAX_PATH + 8];
+    FILE_ATTRIBUTE_TAG_INFO ti = { 0 };
+    DWORD tag = 0, flags = 0;
+    CHECK(GetFileInformationByHandleEx(h, FileAttributeTagInfo, &ti, sizeof ti) && (ti.FileAttributes & 0x410) == 0x410 && ti.ReparseTag == TAG_MOUNT,
+          "%s: tag info %#lx %#lx", what, ti.FileAttributes, ti.ReparseTag);
+    swprintf(want, MAX_PATH + 8, L"\\??\\%ls", tfull);
+    CHECK(get_rp(h, &tag, &flags, sub, print) && tag == TAG_MOUNT && !lstrcmpiW(sub, want) && !lstrcmpiW(print, tfull),
+          "%s: FSCTL_GET %#lx %ls %ls (%lu)", what, tag, sub, print, GetLastError());
+}
+/* an open link handle, a re-set reparse point, SHFileOperation and mklink /J \\?\ (review of the mark work) */
+static void test_link_handles(void)
+{
+    WCHAR tfull[MAX_PATH], p[MAX_PATH], q[MAX_PATH], args[MAX_PATH + 64];
+    static BYTE b[2048];
+    DWORD got, fa = 0, tag = 0, size = 0;
+    char d[4];
+    path(tfull, L"t_dir");
+    /* a file symlink opened as itself has no data: size 0, never its target path's length */
+    path(p, L"sz_lnk"); path(q, L"t_file.txt");
+    CHECK(CreateSymbolicLinkW(p, q, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE), "CreateSymbolicLinkW sz_lnk %lu", GetLastError());
+    HANDLE h = open_link(L"sz_lnk", FILE_READ_ATTRIBUTES);
+    CHECK(h != INVALID_HANDLE_VALUE, "open sz_lnk %lu", GetLastError());
+    if (h != INVALID_HANDLE_VALUE) {
+        LARGE_INTEGER sz; sz.QuadPart = -1;
+        DWORD hi = 0xdeadbeef;
+        CHECK(GetFileSizeEx(h, &sz) && sz.QuadPart == 0, "GetFileSizeEx of the link %lld (%lu)", (long long)sz.QuadPart, GetLastError());
+        CHECK(GetFileSize(h, &hi) == 0 && hi == 0, "GetFileSize of the link %lu", hi);
+        CloseHandle(h);
+    }
+    CHECK(DeleteFileW(p), "delete sz_lnk %lu", GetLastError());
+    /* an open junction renamed by path (in its directory, then into another one) is still a junction by handle */
+    CHECK(make_junction(L"rn_jn", tfull), "junction rn_jn %lu", GetLastError());
+    path(q, L"rn_sub"); CHECK(CreateDirectoryW(q, NULL), "rn_sub %lu", GetLastError());
+    h = open_link(L"rn_jn", GENERIC_WRITE | FILE_READ_ATTRIBUTES);
+    CHECK(h != INVALID_HANDLE_VALUE, "open rn_jn %lu", GetLastError());
+    if (h != INVALID_HANDLE_VALUE) {
+        check_junction_handle(h, tfull, "rn_jn");
+        path(p, L"rn_jn"); path(q, L"rn_jn2");
+        CHECK(MoveFileW(p, q), "MoveFile rn_jn -> rn_jn2 %lu", GetLastError());
+        check_junction_handle(h, tfull, "renamed in its directory");
+        path(p, L"rn_sub\\rn_jn3");
+        CHECK(MoveFileW(q, p), "MoveFile rn_jn2 -> rn_sub %lu", GetLastError());
+        check_junction_handle(h, tfull, "moved to another directory");
+        BYTE del[8] = { 0 }; DWORD t = TAG_MOUNT;   /* the handle acts on the link's name now */
+        memcpy(del, &t, 4);
+        CHECK(DeviceIoControl(h, FSCTL_DEL, del, 8, NULL, 0, &got, NULL), "FSCTL_DELETE after the moves %lu", GetLastError());
+        CloseHandle(h);
+        CHECK((attrs(L"rn_sub\\rn_jn3") & 0x410) == 0x10 && read4(L"t_dir\\in.txt", d) == 4, "moved junction deleted, target kept");
+        RemoveDirectoryW(p);
+    }
+    path(q, L"rn_sub"); CHECK(RemoveDirectoryW(q), "rn_sub left with something %lu", GetLastError());
+    /* FSCTL_SET_REPARSE_POINT on a junction: another tag is a mismatch, its own tag replaces the data */
+    CHECK(make_junction(L"mm_jn", tfull), "junction mm_jn %lu", GetLastError());
+    h = open_link(L"mm_jn", GENERIC_WRITE | FILE_READ_ATTRIBUTES);
+    CHECK(h != INVALID_HANDLE_VALUE, "open mm_jn %lu", GetLastError());
+    if (h != INVALID_HANDLE_VALUE) {
+        static const WCHAR rel[] = L"t_dir";   /* a relative symlink: PrintName, SubstituteName, Flags 1 */
+        USHORT n = (USHORT)(sizeof rel - 2), len = (USHORT)(12 + 2 * n), z = 0;
+        DWORD stag = TAG_SYMLINK, one = 1;
+        memset(b, 0, sizeof b);
+        memcpy(b, &stag, 4); memcpy(b + 4, &len, 2); memcpy(b + 8, &z, 2); memcpy(b + 10, &n, 2); memcpy(b + 12, &n, 2); memcpy(b + 14, &n, 2);
+        memcpy(b + 16, &one, 4); memcpy(b + 20, rel, n); memcpy(b + 20 + n, rel, n);
+        SetLastError(0xdeadbeef);
+        CHECK(!DeviceIoControl(h, FSCTL_SET, b, 8u + len, NULL, 0, &got, NULL) && GetLastError() == ERR_TAG_MISMATCH, "symlink data on a junction: %lu", GetLastError());
+        check_junction_handle(h, tfull, "after the mismatch");
+        DWORD jl = build_junction(b, tfull);
+        CHECK(DeviceIoControl(h, FSCTL_SET, b, jl, NULL, 0, &got, NULL), "junction data again %lu", GetLastError());
+        check_junction_handle(h, tfull, "junction data again");
+        CloseHandle(h);
+    }
+    path(p, L"mm_jn"); CHECK(RemoveDirectoryW(p), "RemoveDirectory mm_jn %lu", GetLastError());
+    /* SHFileOperation(FO_DELETE) removes a dangling directory symlink and a dangling junction */
+    path(p, L"gone_dir"); CHECK(CreateDirectoryW(p, NULL), "gone_dir %lu", GetLastError());
+    CHECK(make_junction(L"dg_jn", p), "junction dg_jn %lu", GetLastError());
+    CHECK(RemoveDirectoryW(p), "RemoveDirectory gone_dir %lu", GetLastError());
+    path(p, L"dg_sym");
+    CHECK(CreateSymbolicLinkW(p, L"no_such_dir", SYMBOLIC_LINK_FLAG_DIRECTORY), "CreateSymbolicLinkW dg_sym %lu", GetLastError());
+    const WCHAR *dg[] = { L"dg_sym", L"dg_jn" };
+    for (int i = 0; i < 2; i++) {
+        WCHAR from[MAX_PATH + 1] = { 0 };
+        path(from, dg[i]);
+        CHECK((attrs(dg[i]) & 0x410) == 0x410, "%ls dangling attrs %#lx", dg[i], attrs(dg[i]));
+        SHFILEOPSTRUCTW op = { 0 };
+        op.wFunc = FO_DELETE; op.pFrom = from; op.fFlags = FOF_SILENT | FOF_NOCONFIRMATION | FOF_NOERRORUI;
+        int r = SHFileOperationW(&op);
+        CHECK(r == 0 && !op.fAnyOperationsAborted && attrs(dg[i]) == INVALID_FILE_ATTRIBUTES, "SHFileOperation FO_DELETE %ls: %d", dg[i], r);
+        if (attrs(dg[i]) != INVALID_FILE_ATTRIBUTES) RemoveDirectoryW(from);
+    }
+    /* mklink /J with a \\?\ target: SubstituteName \??\C:\..., never \??\\\?\C:\... */
+    swprintf(args, MAX_PATH + 64, L"mklink /J mk_jn2 \"\\\\?\\%ls\"", tfull);
+    DWORD code = run_cmd(args);
+    CHECK(code == 0, "mklink /J \\\\?\\ -> %lu", code);
+    CHECK(find_one(L"mk_jn2", &fa, &tag, &size) && (fa & 0x410) == 0x410 && tag == TAG_MOUNT, "mklink /J \\\\?\\ find %#lx tag %#lx", fa, tag);
+    h = open_link(L"mk_jn2", FILE_READ_ATTRIBUTES);
+    CHECK(h != INVALID_HANDLE_VALUE, "open mk_jn2 %lu", GetLastError());
+    if (h != INVALID_HANDLE_VALUE) { check_junction_handle(h, tfull, "mklink /J \\\\?\\"); CloseHandle(h); }
+    CHECK(attrs(L"mk_jn2\\in.txt") != INVALID_FILE_ATTRIBUTES, "a file through the \\\\?\\ junction %lu", GetLastError());
+    path(p, L"mk_jn2");
+    CHECK(RemoveDirectoryW(p) && read4(L"t_dir\\in.txt", d) == 4, "mklink /J \\\\?\\ junction removed, target kept %lu", GetLastError());
+}
+
 /* misuse: bad arguments and buffers fail with Windows' errors */
 static void test_misuse(void)
 {
@@ -338,6 +456,7 @@ int main(void)
     test_dir_links();
     test_junction();
     test_move();
+    test_link_handles();
     test_misuse();
     path(p, L"t_dir\\in.txt"); DeleteFileW(p);
     path(p, L"t_dir"); RemoveDirectoryW(p);

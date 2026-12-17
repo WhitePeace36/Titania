@@ -8,7 +8,6 @@
 #include "file_internal.h"
 #include <string>
 
-bool tt_handle_name(tt_object *o, std::string *out);   /* share.cpp */
 void tt_share_close(tt_object *o);                     /* share.cpp */
 bool tt_dir_is_empty(const char *path);                /* file_path.cpp */
 bool tt_drive_root_path(const char *u);                /* file_path.cpp */
@@ -77,9 +76,7 @@ NTSTATUS get_reparse(tt_object *o, ULONG inl, void *out, ULONG outl, ULONG *ret)
     ssize_t n = readlinkat(o->u.file.fd, "", t, sizeof t - 1);
     if (n <= 0) return n == 0 ? ST_NOT_REPARSE : errno_status(errno);
     t[n] = 0;
-    tt::Malloc<char> fp(tt_file_path_dup(o));
-    struct stat ls;
-    bool junction = t[0] == '/' && fp && !fstat(o->u.file.fd, &ls) && tt_link_mark_get(fp, &ls, nullptr) == TAG_MOUNT_POINT;
+    bool junction = t[0] == '/' && tt_file_link_tag(o) == TAG_MOUNT_POINT;
     std::u16string print, sub;
     ULONG flags = 0;
     if (t[0] == '/') {   /* absolute: the Windows path it names ("Z:\..." outside the drives) */
@@ -167,7 +164,9 @@ NTSTATUS set_reparse(tt_object *o, const void *in, ULONG inl)
     struct stat st;
     bool link = o->u.file.link == TT_FILE_LINK;
     bool plain = o->u.file.link == TT_FILE_VIA_PLAIN;   /* a prefix folder: its prefix link is replaced, the host folder stays */
-    if (!link && fstat(o->u.file.fd, &st)) return errno_status(errno);
+    if (fstat(o->u.file.fd, &st)) return errno_status(errno);   /* a link opened as itself: the link's own stat */
+    ULONG made = link ? tt_link_mark_get(path.c_str(), &st, nullptr) : 0;
+    if (made && made != tag) return ST_TAG_MISMATCH;   /* new data for a reparse point keeps its tag */
     bool dir = link ? (tt_file_link_stat(o, nullptr) & 0x10) != 0 : S_ISDIR(st.st_mode);
     if (tag == TAG_MOUNT_POINT && !dir) return ST_NOT_A_DIRECTORY;
     if (!link) {
@@ -187,6 +186,7 @@ NTSTATUS set_reparse(tt_object *o, const void *in, ULONG inl)
         unlink(tmp.c_str());
         return errno_status(e);
     }
+    if (link) tt_link_mark_drop(path.c_str(), &st);   /* the replaced link's mark (keyed by its inode) */
     tt_link_mark_set(path.c_str(), tag, dir);
     return rebind(o, path, open(path.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC), true, dir);
 }

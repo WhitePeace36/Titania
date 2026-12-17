@@ -226,13 +226,21 @@ DWORD tt_file_link_stat(tt_object *o, struct stat *st)
 {
     if (o->type != TT_OBJ_FILE || o->u.file.link != TT_FILE_LINK) return 0;
     bool dir = o->u.file.is_dir;
-    tt::Malloc<char> fp(tt_file_path_dup(o));
+    std::string n;   /* the link's name now: a rename by path moves the link, the handle stays on it */
     struct stat ls, t;   /* the link's own stat: st (the handle's fstat), else the fd's */
     if (st) ls = *st;
     else if (fstat(o->u.file.fd, &ls)) ls.st_mode = 0;
-    if (!(fp && tt_link_mark_get(fp, &ls, &dir)) && !dir && fp && !stat(fp, &t) && S_ISDIR(t.st_mode)) dir = true;   /* a Windows-made link: its own kind */
+    if (tt_handle_name(o, &n) && !tt_link_mark_get(n.c_str(), &ls, &dir) && !dir && !stat(n.c_str(), &t) && S_ISDIR(t.st_mode)) dir = true;   /* a Windows-made link: its own kind */
     if (st) { st->st_mode = (dir ? S_IFDIR : S_IFREG) | (st->st_mode & 07777); st->st_size = 0; st->st_blocks = 0; }
     return 0x400 | (dir ? 0x10 : 0);
+}
+/* a TT_FILE_LINK handle's reparse tag, by the link's name now: the tag it was made with, else IO_REPARSE_TAG_SYMLINK */
+ULONG tt_file_link_tag(tt_object *o)
+{
+    std::string n; struct stat ls;
+    ULONG t = o->type == TT_OBJ_FILE && o->u.file.link == TT_FILE_LINK && tt_handle_name(o, &n) && !fstat(o->u.file.fd, &ls)
+            ? tt_link_mark_get(n.c_str(), &ls, nullptr) : 0;
+    return t ? t : TT_REPARSE_TAG_SYMLINK;
 }
 
 /* CONIN$/CONOUT$ without a screen buffer: a handle of its own on the terminal's fd (never closed, fd <= 2), so
@@ -1688,7 +1696,7 @@ static WINAPI BOOL tt_GetFileSizeEx(HANDLE h, LONGLONG *sz)
     struct stat st; int r = fstat(fd, &st);
     if (r) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
     if (!sz || !tt_mem_writable(sz, sizeof(*sz))) { tt_set_last_error(sz ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER); return FALSE; }
-    *sz = st.st_size;
+    *sz = o->u.file.link == TT_FILE_LINK ? 0 : st.st_size;   /* a link opened as itself: no data (fstat: the target path's length) */
     return TRUE;
 }
 /* GetCompressedFileSize: no compression or sparse files to account for: the size on disk is the file size */
@@ -2278,7 +2286,7 @@ static WINAPI BOOL tt_GetFileInformationByHandleEx(HANDLE h, int cls, void *buf,
         }
         free(w); free(wp);
     } else if (cls == 9) {                 /* FileAttributeTagInfo: the reparse tag of a link opened as itself, else 0 */
-        ((DWORD *)buf)[0] = attrs_from_stat(&st, fp) | rp; ((DWORD *)buf)[1] = rp ? tt_link_tag(fp) : 0;
+        ((DWORD *)buf)[0] = attrs_from_stat(&st, fp) | rp; ((DWORD *)buf)[1] = rp ? tt_file_link_tag(o.get()) : 0;
     } else if (cls == 16) {                /* FileStorageInfo */
         static const DWORD si[7] = { 512, 4096, 4096, 4096, 3 /* ALIGNED_DEVICE | PARTITION_ALIGNED_ON_DEVICE */, 0, 0 };
         memcpy(buf, si, sizeof si);
