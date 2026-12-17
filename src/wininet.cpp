@@ -12,6 +12,7 @@
  */
 #include "http.h"
 #include "crypt_int.h"
+#include "nls.h"
 #include <algorithm>
 #include <arpa/inet.h>
 #include <atomic>
@@ -8561,8 +8562,44 @@ static WINAPI const char *tt__GetFileExtensionFromUrl(const char *url, DWORD url
     return ext;
 }
 
+/* IsDomainLegalCookieDomainW (-noname #117): may a page of host `full` set a cookie for `domain`? Both need a dot and
+ * no leading dot (else ERROR_INVALID_NAME); domain must be full or a suffix of it at a label boundary, compared without
+ * case (else ERROR_INVALID_PARAMETER); a too-long or dotless domain fails without an error code. */
+static BOOL cookie_domain_legal(const WCHAR *domain, size_t dl, const WCHAR *full, size_t fl)
+{
+    if (!dl || domain[0] == u'.' || !fl || full[0] == u'.') { tt_set_last_error(ERROR_INVALID_NAME); return FALSE; }
+    if (dl > fl || !std::count(domain, domain + dl, u'.') || !std::count(full, full + fl, u'.')) return FALSE;
+    const WCHAR *tail = full + fl - dl;
+    for (size_t i = 0; i < dl; i++)
+        if (tt_downcase16_hot(domain[i]) != tt_downcase16_hot(tail[i])) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (fl > dl && tail[-1] != u'.') { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return TRUE;
+}
+static WINAPI BOOL tt_IsDomainLegalCookieDomainW(const WCHAR *domain, const WCHAR *full)
+{
+    size_t dl = 0, fl = 0;
+    if (!domain || !full || !tt_safe_cwcsnlen(domain, 0x10000, &dl) || !tt_safe_cwcsnlen(full, 0x10000, &fl)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    return cookie_domain_legal(domain, dl, full, fl);
+}
+/* #116 (spelt "IsDomainlegalCookieDomainA" in Windows' export table): the ANSI form */
+static WINAPI BOOL tt_IsDomainlegalCookieDomainA(const char *domain, const char *full)
+{
+    size_t dl = 0, fl = 0;
+    if (!domain || !full || !tt_safe_cstrnlen(domain, 0x10000, &dl) || !tt_safe_cstrnlen(full, 0x10000, &fl)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    auto m2w = TT_BUILTIN_FN("kernel32", MultiByteToWideChar, int, UINT, DWORD, const char *, int, WCHAR *, int);
+    std::vector<WCHAR> wd(dl + 1), wf(fl + 1);
+    int nd = dl && m2w ? m2w(0 /* CP_ACP */, 0, domain, (int)dl, wd.data(), (int)dl) : 0;
+    int nf = fl && m2w ? m2w(0 /* CP_ACP */, 0, full, (int)fl, wf.data(), (int)fl) : 0;
+    return cookie_domain_legal(wd.data(), (size_t)nd, wf.data(), (size_t)nf);
+}
+
 static WINAPI BOOL tt_wininet_ord_stub(void) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
-static WINAPI BOOL tt_wininet_ord_stub2(ULONG_PTR, ULONG_PTR) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
 
 TT_EXPORTS("wininet", wininet,
     TT_X(FtpGetFileEx), TT_X(FtpPutFileEx), TT_X(GetUrlCacheHeaderData), TT_X(SetUrlCacheHeaderData), TT_X(InternetWriteFileExA),
@@ -8676,7 +8713,7 @@ TT_EXPORTS("wininet", wininet,
     { "#101", (void *)tt_wininet_ord_stub }, { "#103", (void *)tt_wininet_ord_stub },
     { "#104", (void *)tt_wininet_ord_stub }, { "#105", (void *)tt_wininet_ord_stub }, { "#108", (void *)tt_wininet_ord_stub },
     { "#109", (void *)tt_wininet_ord_stub }, { "#110", (void *)tt_wininet_ord_stub }, { "#111", (void *)tt_wininet_ord_stub },
-    { "#112", (void *)tt_wininet_ord_stub }, { "#116", (void *)tt_wininet_ord_stub }, { "#117", (void *)tt_wininet_ord_stub2 },
+    { "#112", (void *)tt_wininet_ord_stub }, TT_X(IsDomainlegalCookieDomainA), { "#116", (void *)tt_IsDomainlegalCookieDomainA }, TT_X(IsDomainLegalCookieDomainW), { "#117", (void *)tt_IsDomainLegalCookieDomainW },
     { "#118", (void *)tt_wininet_ord_stub }, { "#120", (void *)tt_wininet_ord_stub }, { "#121", (void *)tt_wininet_ord_stub },
     { "#122", (void *)tt_wininet_ord_stub }, { "#123", (void *)tt_wininet_ord_stub },
     { "#346", (void *)tt_wininet_ord_stub },

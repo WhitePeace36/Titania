@@ -5360,13 +5360,96 @@ static WINAPI BOOL tt_RegisterClassNameW(LPCWSTR lpClassName)
     return FALSE;
 }
 
+/* -noname #415-#421: Windows' comctl32 forwards these old Win9x "Wrap" helpers to user32/gdi32's W functions */
+static WINAPI int tt_DrawTextWrap(HDC hdc, LPCWSTR s, int n, RECT *rc, UINT fmt)
+{
+    static auto fn = u32<int (WINAPI *)(HDC, LPCWSTR, int, RECT *, UINT)>("DrawTextW");
+    return fn ? fn(hdc, s, n, rc, fmt) : 0;
+}
+static WINAPI int tt_DrawTextExPrivWrap(HDC hdc, LPWSTR s, int n, RECT *rc, UINT fmt, void *dtp)
+{
+    static auto fn = u32<int (WINAPI *)(HDC, LPWSTR, int, RECT *, UINT, void *)>("DrawTextExW");
+    return fn ? fn(hdc, s, n, rc, fmt, dtp) : 0;
+}
+static WINAPI BOOL tt_ExtTextOutWrap(HDC hdc, int x, int y, UINT opts, const RECT *rc, LPCWSTR s, UINT n, const INT *dx)
+{
+    static auto fn = g32<BOOL (WINAPI *)(HDC, int, int, UINT, const RECT *, LPCWSTR, UINT, const INT *)>("ExtTextOutW");
+    return fn ? fn(hdc, x, y, opts, rc, s, n, dx) : FALSE;
+}
+static WINAPI BOOL tt_GetCharWidthWrap(HDC hdc, UINT first, UINT last, INT *widths)
+{
+    static auto fn = g32<BOOL (WINAPI *)(HDC, UINT, UINT, INT *)>("GetCharWidthW");
+    return fn ? fn(hdc, first, last, widths) : FALSE;
+}
+static WINAPI BOOL tt_GetTextExtentPointWrap(HDC hdc, LPCWSTR s, int n, SIZE *sz)
+{
+    static auto fn = g32<BOOL (WINAPI *)(HDC, LPCWSTR, int, SIZE *)>("GetTextExtentPointW");
+    return fn ? fn(hdc, s, n, sz) : FALSE;
+}
+static WINAPI BOOL tt_GetTextExtentPoint32Wrap(HDC hdc, LPCWSTR s, int n, SIZE *sz)
+{
+    static auto fn = g32<BOOL (WINAPI *)(HDC, LPCWSTR, int, SIZE *)>("GetTextExtentPoint32W");
+    return fn ? fn(hdc, s, n, sz) : FALSE;
+}
+static WINAPI BOOL tt_TextOutWrap(HDC hdc, int x, int y, LPCWSTR s, int n)
+{
+    static auto fn = g32<BOOL (WINAPI *)(HDC, int, int, LPCWSTR, int)>("TextOutW");
+    return fn ? fn(hdc, x, y, s, n) : FALSE;
+}
+
+/* SendNotify/SendNotifyEx (#341/#342): WM_NOTIFY to hwndTo with the NMHDR filled from hwndFrom (its control ID);
+ * hwndFrom == -1 sends hdr as the caller filled it; otherwise hdr may be NULL (a local NMHDR stands in). SendNotifyEx
+ * with no hwndTo notifies hwndFrom's parent. Bad pointers answer 0 instead of faulting. */
+static LRESULT send_notify(HWND to, HWND from, UINT code, PNMHDR_ *hdr)
+{
+    static auto send = u32<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("SendMessageW");
+    static auto ctrl_id = u32<int (WINAPI *)(HWND)>("GetDlgCtrlID");
+    if (!to || !send || !ctrl_id) return 0;
+    PNMHDR_ local = {};
+    if (from == (HWND)(LONG_PTR)-1) {
+        if (!hdr || !tt_mem_readable(hdr, sizeof *hdr)) return 0;
+        return send(to, 0x004E /* WM_NOTIFY */, hdr->idFrom, (LPARAM)hdr);
+    }
+    if (hdr && !tt_mem_writable(hdr, sizeof *hdr)) return 0;
+    PNMHDR_ *nm = hdr ? hdr : &local;
+    nm->hwndFrom = from;
+    nm->idFrom = from ? (UINT_PTR)(UINT)ctrl_id(from) : 0;
+    nm->code = code;
+    return send(to, 0x004E /* WM_NOTIFY */, nm->idFrom, (LPARAM)nm);
+}
+static WINAPI LRESULT tt_SendNotify(HWND to, HWND from, UINT code, PNMHDR_ *hdr) { return send_notify(to, from, code, hdr); }
+static WINAPI LRESULT tt_SendNotifyEx(HWND to, HWND from, UINT code, PNMHDR_ *hdr, BOOL unicode)
+{
+    (void)unicode;   /* the form of the caller's notification data: WM_NOTIFY carries it unchanged */
+    static auto is_win = u32<BOOL (WINAPI *)(HWND)>("IsWindow");
+    static auto parent = u32<HWND (WINAPI *)(HWND)>("GetParent");
+    if (!to && is_win && parent && from != (HWND)(LONG_PTR)-1 && is_win(from)) to = parent(from);
+    return send_notify(to, from, code, hdr);
+}
+
+/* SetPathWordBreakProc (#384): an edit control's word breaks at path separators ('\\', '/', '.', ' '). WB_LEFT / WB_RIGHT
+ * look from the character before / after the caret, so Ctrl+Left/Right never stays on a separator. */
+static bool path_delim(WCHAR c) { return c == u'\\' || c == u'/' || c == u'.' || c == u' '; }
+static WINAPI int path_word_break(LPWSTR s, int cur, int len, int code)
+{
+    if (!s || len <= 0) return 0;
+    if (code == 2 /* WB_ISDELIMITER */) return cur >= 0 && cur < len && path_delim(s[cur]);
+    if (code == 0 /* WB_LEFT */) {
+        for (int i = (cur < len ? cur : len) - 1; i >= 0; i--) if (path_delim(s[i])) return i;
+        return 0;
+    }
+    for (int i = cur < 0 ? 0 : cur + 1; i < len; i++) if (path_delim(s[i])) return i;
+    return len;
+}
+static WINAPI LRESULT tt_SetPathWordBreakProc(HWND hwnd, BOOL set)
+{
+    static auto send = u32<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("SendMessageW");
+    return send ? send(hwnd, 0x00D0 /* EM_SETWORDBREAKPROC */, 0, set ? (LPARAM)path_word_break : 0) : 0;
+}
+
 static WINAPI BOOL tt_comctl32_ord_stub(void) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
 static WINAPI BOOL tt_comctl32_ord_stub1(ULONG_PTR) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
 static WINAPI BOOL tt_comctl32_ord_stub2(ULONG_PTR, ULONG_PTR) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
-static WINAPI BOOL tt_comctl32_ord_stub4(ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
-static WINAPI BOOL tt_comctl32_ord_stub5(ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
-static WINAPI BOOL tt_comctl32_ord_stub6(ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
-static WINAPI BOOL tt_comctl32_ord_stub8(ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
 
 TT_EXPORTS("comctl32", comctl32,
     TT_X(InitCommonControls), { "#17", (void *)tt_InitCommonControls }, TT_X(InitCommonControlsEx), TT_X(InitMUILanguage), TT_X(GetMUILanguage),
@@ -5407,11 +5490,11 @@ TT_EXPORTS("comctl32", comctl32,
     TT_X(_TrackMouseEvent), TT_X(LoadIconWithScaleDown), TT_X(LoadIconMetric),
     TT_X(TaskDialogIndirect), TT_X(TaskDialog), { "#344", (void *)tt_TaskDialog }, { "#345", (void *)tt_TaskDialogIndirect },
     { "#163", (void *)tt_comctl32_ord_stub }, { "#164", (void *)tt_comctl32_ord_stub },
-    { "#341", (void *)tt_comctl32_ord_stub4 }, { "#342", (void *)tt_comctl32_ord_stub5 },
+    TT_X(SendNotify), { "#341", (void *)tt_SendNotify }, TT_X(SendNotifyEx), { "#342", (void *)tt_SendNotifyEx },
     { "#382", (void *)tt_comctl32_ord_stub1 }, { "#383", (void *)tt_comctl32_ord_stub },
-    { "#384", (void *)tt_comctl32_ord_stub2 }, { "#389", (void *)tt_comctl32_ord_stub },
-    { "#414", (void *)tt_comctl32_ord_stub2 }, { "#415", (void *)tt_comctl32_ord_stub5 },
-    { "#416", (void *)tt_comctl32_ord_stub6 }, { "#417", (void *)tt_comctl32_ord_stub8 },
-    { "#418", (void *)tt_comctl32_ord_stub4 }, { "#419", (void *)tt_comctl32_ord_stub4 },
-    { "#420", (void *)tt_comctl32_ord_stub4 }, { "#421", (void *)tt_comctl32_ord_stub5 },
+    TT_X(SetPathWordBreakProc), { "#384", (void *)tt_SetPathWordBreakProc }, { "#389", (void *)tt_comctl32_ord_stub },
+    { "#414", (void *)tt_comctl32_ord_stub2 }, TT_X(DrawTextWrap), { "#415", (void *)tt_DrawTextWrap },
+    TT_X(DrawTextExPrivWrap), { "#416", (void *)tt_DrawTextExPrivWrap }, TT_X(ExtTextOutWrap), { "#417", (void *)tt_ExtTextOutWrap },
+    TT_X(GetCharWidthWrap), { "#418", (void *)tt_GetCharWidthWrap }, TT_X(GetTextExtentPointWrap), { "#419", (void *)tt_GetTextExtentPointWrap },
+    TT_X(GetTextExtentPoint32Wrap), { "#420", (void *)tt_GetTextExtentPoint32Wrap }, TT_X(TextOutWrap), { "#421", (void *)tt_TextOutWrap },
     { "#422", (void *)tt_comctl32_ord_stub })

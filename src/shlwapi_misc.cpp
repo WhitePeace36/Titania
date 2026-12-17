@@ -427,10 +427,8 @@ static WINAPI HRESULT tt_shlwapi_ord_stub5(ULONG_PTR, ULONG_PTR, ULONG_PTR, ULON
 static WINAPI HRESULT tt_shlwapi_ord_stub6(ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR) { return E_NOTIMPL; }
 static WINAPI HRESULT tt_shlwapi_ord_stub7(ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR) { return E_NOTIMPL; }
 static WINAPI ULONG_PTR tt_shlwapi_ord_zero1(ULONG_PTR) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return 0; }
-static WINAPI ULONG_PTR tt_shlwapi_ord_zero3(ULONG_PTR, ULONG_PTR, ULONG_PTR) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return 0; }
 static WINAPI ULONG_PTR tt_shlwapi_ord_zero4(ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return 0; }
 static WINAPI ULONG_PTR tt_shlwapi_ord_zero5(ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return 0; }
-static WINAPI ULONG_PTR tt_shlwapi_ord_zero6(ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return 0; }
 static WINAPI ULONG_PTR tt_shlwapi_ord_zero7(ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return 0; }
 static WINAPI ULONG_PTR tt_shlwapi_ord_zero8(ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return 0; }
 
@@ -534,6 +532,23 @@ static WINAPI void *tt_GetShellSecurityDescriptor(const SHELL_USER_PERMISSION_ *
     return buf;
 }
 
+/* -noname #35/#159/#480: Windows' shlwapi forwards them (GetStringType3ExW is GetStringTypeW's CT_CTYPE3 query) */
+static WINAPI BOOL tt_GetStringType3ExW(const WCHAR *src, int count, WORD *types)
+{
+    auto fn = SHL_API("kernel32", GetStringTypeW, BOOL, DWORD, const WCHAR *, int, WORD *);
+    return fn ? fn(4 /* CT_CTYPE3 */, src, count, types) : FALSE;
+}
+static WINAPI int tt_CompareStringAltW(DWORD lcid, DWORD flags, const WCHAR *s1, int n1, const WCHAR *s2, int n2)
+{
+    auto fn = SHL_API("kernel32", CompareStringW, int, DWORD, DWORD, const WCHAR *, int, const WCHAR *, int);
+    return fn ? fn(lcid, flags, s1, n1, s2, n2) : 0;
+}
+static WINAPI BOOL tt_UrlCrackW(const WCHAR *url, DWORD len, DWORD flags, void *components)
+{
+    auto fn = SHL_API("wininet", InternetCrackUrlW, BOOL, const WCHAR *, DWORD, DWORD, void *);
+    return fn ? fn(url, len, flags, components) : FALSE;
+}
+
 TT_EXPORTS("shlwapi", shlwapi_misc,
     TT_X(SHAllocShared), TT_X(SHLockShared), TT_X(SHUnlockShared), TT_X(SHFreeShared), TT_X(SHMapHandle), TT_X(SHInterlockedCompareExchange),
     TT_X(SHGlobalCounterCreate), TT_X(SHGlobalCounterCreateNamedA), TT_X(SHGlobalCounterCreateNamedW), TT_X(SHGlobalCounterGetValue),
@@ -543,8 +558,8 @@ TT_EXPORTS("shlwapi", shlwapi_misc,
     TT_X(IsInternetESCEnabled), TT_X(FDSA_Initialize), TT_X(FDSA_Destroy), TT_X(FDSA_InsertItem), TT_X(FDSA_DeleteItem), TT_X(SHSetWindowBits),
     TT_X(SHCreateThreadRef), TT_X(SHGetThreadRef), TT_X(SHSetThreadRef), TT_X(SHReleaseThreadRef),
     { "_SHGetInstanceExplorer", (void *)tt_GetProcessReference },
-    { "#13", (void *)tt_shlwapi_ord_stub2 }, { "#35", (void *)tt_shlwapi_ord_zero3 },
-    { "#159", (void *)tt_shlwapi_ord_zero6 }, { "#186", (void *)tt_shlwapi_ord_zero5 }, { "#190", (void *)tt_shlwapi_ord_stub5 },
+    { "#13", (void *)tt_shlwapi_ord_stub2 }, TT_X(GetStringType3ExW), { "#35", (void *)tt_GetStringType3ExW },
+    TT_X(CompareStringAltW), { "#159", (void *)tt_CompareStringAltW }, { "#186", (void *)tt_shlwapi_ord_zero5 }, { "#190", (void *)tt_shlwapi_ord_stub5 },
     { "#195", (void *)tt_shlwapi_ord_stub2 }, { "#196", (void *)tt_shlwapi_ord_zero4 }, { "#200", (void *)tt_shlwapi_ord_stub6 },
     { "#201", (void *)tt_shlwapi_ord_stub7 }, { "#202", (void *)tt_shlwapi_ord_stub3 }, { "#207", (void *)tt_shlwapi_ord_stub },
     { "#226", (void *)tt_shlwapi_ord_stub }, { "#227", (void *)tt_shlwapi_ord_stub }, { "#228", (void *)tt_shlwapi_ord_stub },
@@ -576,7 +591,7 @@ TT_EXPORTS("shlwapi", shlwapi_misc,
     { "#454", (void *)tt_shlwapi_ord_stub }, { "#465", (void *)tt_shlwapi_ord_stub }, { "#466", (void *)tt_shlwapi_ord_stub },
     { "#468", (void *)tt_shlwapi_ord_stub }, { "#469", (void *)tt_shlwapi_ord_stub }, { "#470", (void *)tt_shlwapi_ord_stub },
     { "#472", (void *)tt_shlwapi_ord_stub }, { "#473", (void *)tt_shlwapi_ord_stub }, { "#474", (void *)tt_shlwapi_ord_stub },
-    { "#475", (void *)tt_GetShellSecurityDescriptor }, { "#480", (void *)tt_shlwapi_ord_zero4 }, { "#482", (void *)tt_shlwapi_ord_stub },
+    { "#475", (void *)tt_GetShellSecurityDescriptor }, TT_X(UrlCrackW), { "#480", (void *)tt_UrlCrackW }, { "#482", (void *)tt_shlwapi_ord_stub },
     { "#483", (void *)tt_shlwapi_ord_stub }, { "#485", (void *)tt_shlwapi_ord_stub }, { "#486", (void *)tt_shlwapi_ord_stub },
     { "#488", (void *)tt_shlwapi_ord_stub }, { "#492", (void *)tt_shlwapi_ord_stub }, { "#493", (void *)tt_shlwapi_ord_stub },
     { "#494", (void *)tt_shlwapi_ord_stub }, { "#495", (void *)tt_shlwapi_ord_stub }, { "#497", (void *)tt_shlwapi_ord_stub },

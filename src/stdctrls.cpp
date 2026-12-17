@@ -876,6 +876,7 @@ struct edit : ctl_base {
     int lmargin = 0, rmargin = 0, scroll_x = 0, top_line = 0;
     RECT fmt_rect = {};
     bool has_fmt_rect = false;
+    void *wordbreak = nullptr;          /* EM_SETWORDBREAKPROC: the program's EDITWORDBREAKPROC (A or W as the window) */
 };
 
 
@@ -1125,6 +1126,29 @@ std::u16string from_lparam(HWND h, LPARAM lp)
 bool is_word(char16_t c) { return c == u'_' || (tt_ctype1(c) & 0x104) /* C1_ALPHA | C1_DIGIT */; }
 int word_left(const std::u16string &t, int p) { while (p > 0 && !is_word(t[p - 1])) p--; while (p > 0 && is_word(t[p - 1])) p--; return p; }
 int word_right(const std::u16string &t, int p) { int n = (int)t.size(); while (p < n && is_word(t[p])) p++; while (p < n && !is_word(t[p])) p++; return p; }
+/* Ctrl+Left/Right: with an EM_SETWORDBREAKPROC procedure Windows asks it (WB_LEFT 0 / WB_RIGHT 1) about the caret's
+ * line, passing that line and the caret's offset in it; an ANSI window's procedure gets the line in the ANSI code
+ * page. At the line's start (end) the caret moves to the previous line's end (the next line's start). */
+int edit_word_move(HWND h, edit *e, int c, bool left)
+{
+    if (!e->wordbreak) return left ? word_left(e->text, c) : word_right(e->text, c);
+    auto ls = line_starts(e->text);
+    int ln = line_of(ls, c), st = ls[ln], len = line_end(e->text, ls, ln) - st;
+    if (left && c <= st) return ln > 0 ? line_end(e->text, ls, ln - 1) : 0;
+    if (!left && c >= st + len) return ln + 1 < (int)ls.size() ? ls[ln + 1] : (int)e->text.size();
+    std::u16string line = e->text.substr((size_t)st, (size_t)len);
+    int r;
+    tt_window *w = tt_window_get(h);
+    if (w && w->unicode) {
+        r = ((int (WINAPI *)(WCHAR *, int, int, int))e->wordbreak)((WCHAR *)line.data(), c - st, len, left ? 0 : 1);
+    } else {
+        char *a = tt_w2acp((const WCHAR *)line.c_str(), len);
+        if (!a) return left ? word_left(e->text, c) : word_right(e->text, c);
+        r = ((int (WINAPI *)(char *, int, int, int))e->wordbreak)(a, c - st, (int)strlen(a), left ? 0 : 1);
+        free(a);
+    }
+    return st + (r < 0 ? 0 : r > len ? len : r);
+}
 
 void clipboard_set(HWND h, const std::u16string &s)
 {
@@ -1216,10 +1240,10 @@ void edit_key(HWND h, edit *e, WPARAM vk)
     int n = (int)e->text.size(), c = e->caret;
     auto ls = line_starts(e->text);
     switch (vk) {
-    case 0x25: c = ctrl ? word_left(e->text, c) : (!shift && sel_lo(e) != sel_hi(e)) ? sel_lo(e) : c > 0 ? c - 1 : 0;   /* VK_LEFT */
+    case 0x25: c = ctrl ? edit_word_move(h, e, c, true) : (!shift && sel_lo(e) != sel_hi(e)) ? sel_lo(e) : c > 0 ? c - 1 : 0;   /* VK_LEFT */
         if (c > 0 && c < n && e->text[c - 1] == u'\r' && e->text[c] == u'\n') c--;
         break;
-    case 0x27: c = ctrl ? word_right(e->text, c) : (!shift && sel_lo(e) != sel_hi(e)) ? sel_hi(e) : c < n ? c + 1 : n;  /* VK_RIGHT */
+    case 0x27: c = ctrl ? edit_word_move(h, e, c, false) : (!shift && sel_lo(e) != sel_hi(e)) ? sel_hi(e) : c < n ? c + 1 : n;  /* VK_RIGHT */
         if (c > 0 && c < n && e->text[c - 1] == u'\r' && e->text[c] == u'\n') c++;
         break;
     case 0x24: c = ctrl || !ml ? 0 : ls[line_of(ls, c)]; break;                                                        /* VK_HOME */
@@ -1244,6 +1268,7 @@ void edit_key(HWND h, edit *e, WPARAM vk)
         return;
     default: return;
     }
+    if (e->dead) return;   /* the program's word-break procedure destroyed the window */
     set_sel(h, e, shift ? e->anchor : c, c);
 }
 void edit_char(HWND h, edit *e, WPARAM ch)
@@ -1513,6 +1538,8 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         set_style(h, wp ? style_of(h) | ES_PASSWORD : style_of(h) & ~ES_PASSWORD);
         invalidate(h);
         return 0;
+    case 0x00D0: e->wordbreak = (void *)lp; return 1;                                         /* EM_SETWORDBREAKPROC (NULL: the default) */
+    case 0x00D1: return (LRESULT)e->wordbreak;                                                /* EM_GETWORDBREAKPROC */
     case 0x00D2: return (style_of(h) & ES_PASSWORD) ? e->password : 0;                        /* EM_GETPASSWORDCHAR */
     case 0x00B2: {                                                                           /* EM_GETRECT */
         if (lp && tt_mem_writable((void *)lp, sizeof(RECT))) {

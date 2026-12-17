@@ -286,6 +286,31 @@ static WINAPI BOOL tt_EndDeferWindowPosEx(HANDLE hdwp, BOOL bAsync)
     return fn ? fn(hdwp, bAsync) : FALSE;
 }
 
+/* -noname user32 #2561/#2705/#2546: Windows' user32 forwards them to their win32u system calls */
+static WINAPI BOOL tt_EnableMouseInPointerForThread(void)
+{
+    typedef BOOL (WINAPI *fn_t)(void);
+    static void *slot = nullptr;
+    auto fn = u32_fn<fn_t>(&slot, "win32u", "NtUserEnableMouseInPointerForThread");
+    return fn ? fn() : FALSE;
+}
+
+static WINAPI BOOL tt_IsChildWindowDpiMessageEnabled(HWND hwnd)
+{
+    typedef BOOL (WINAPI *fn_t)(HWND);
+    static void *slot = nullptr;
+    auto fn = u32_fn<fn_t>(&slot, "win32u", "NtUserIsChildWindowDpiMessageEnabled");
+    return fn ? fn(hwnd) : FALSE;
+}
+
+static WINAPI BOOL tt_RegisterTouchPadCapable(BOOL capable)
+{
+    typedef BOOL (WINAPI *fn_t)(BOOL);
+    static void *slot = nullptr;
+    auto fn = u32_fn<fn_t>(&slot, "win32u", "NtUserRegisterTouchPadCapable");
+    return fn ? fn(capable) : FALSE;
+}
+
 static WINAPI int tt_GetWindowRgnEx(HWND hwnd, HANDLE hrgn, UINT flags)
 {
     if (flags != 0u) {
@@ -1373,6 +1398,7 @@ TT_EXPORTS("user32", user32_dwm_band_ext,
     TT_X(DeferWindowPosAndBand),
     TT_X(EndDeferWindowPosEx),
     TT_X(GetWindowRgnEx),
+    TT_X(EnableMouseInPointerForThread), TT_X(IsChildWindowDpiMessageEnabled), TT_X(RegisterTouchPadCapable),
     /* Documented user32 exports (3) */
     TT_X(IsWow64Message),
     TT_X(RegisterForTooltipDismissNotification),

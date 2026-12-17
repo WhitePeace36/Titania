@@ -2586,3 +2586,11 @@ src/security.cpp          ^(security|wave_1025_audit27_28)\b
 src/credman.cpp           ^(credman|wave_1025_audit27_28)\b
 src/oleclip.cpp           ^(clipboard|oledrag|wave_1025_audit27_28)\b
 src/shell_ext.cpp         ^(p3_shell_443|wave_1025_audit27_28)\b
+# wave_1026: P1/P2 stub burn (ordinal-only exports, edit word-break procedure, i386 __libm_sse2_*)
+tests/wave_1026_stub_burn_p1p2.c ^wave_1026_stub_burn_p1p2\b
+src/user32_dwm_band_ext.cpp ^(user32_dwm_band_556|export_parity|wave_1026_stub_burn_p1p2)\b
+src/comctl32.cpp          ^(comctl32|comctl32_v6_520|comctl32_conf_602|wave_1026_stub_burn_p1p2)\b
+src/stdctrls.cpp          ^(window|dialog|combobox|user32_585|wave_1026_stub_burn_p1p2)\b
+src/shlwapi_misc.cpp      ^(shlwapi|wave_1026_stub_burn_p1p2)\b
+src/wininet.cpp           ^(wininet|wave_1026_stub_burn_p1p2)\b
+src/msvcrt_math32.cpp     ^(crt|wave_1026_stub_burn_p1p2)\b

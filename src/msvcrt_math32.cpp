@@ -57,6 +57,27 @@ SSE_UNARY(tt__libm_sse2_acos_precise, tt_m_acos) SSE_UNARY(tt__libm_sse2_asin_pr
 SSE_UNARY(tt__libm_sse2_cos_precise, tt_m_cos) SSE_UNARY(tt__libm_sse2_exp_precise, tt_m_exp) SSE_UNARY(tt__libm_sse2_log_precise, tt_m_log)
 SSE_UNARY(tt__libm_sse2_log10_precise, tt_m_log10) SSE_UNARY(tt__libm_sse2_sin_precise, tt_m_sin) SSE_UNARY(tt__libm_sse2_tan_precise, tt_m_tan)
 SSE_BINARY(tt__libm_sse2_pow_precise, tt_m_pow)
+/* msvcrt.dll's __libm_sse2_xxx (compilers with /arch:SSE2 call them for the CRT's math): the same XMM0 (atan2, pow:
+ * XMM0, XMM1) in, XMM0 out convention; the f forms take and return floats in the low lane */
+#define MF_UNARY(fn) static __attribute__((used, noinline)) float tt_m_##fn(float x) { return fn(x); }
+#define MF_BINARY(fn) static __attribute__((used, noinline)) float tt_m_##fn(float x, float y) { return fn(x, y); }
+MF_UNARY(acosf) MF_UNARY(asinf) MF_UNARY(atanf) MF_UNARY(cosf) MF_UNARY(expf) MF_UNARY(logf) MF_UNARY(log10f)
+MF_UNARY(sinf) MF_UNARY(tanf) MF_BINARY(powf)
+#define SSEF_UNARY(name, fn) \
+    void name(void); \
+    __asm__(MATH_HELPER_BEGIN(name) "movss %xmm0, (%esp)\n\tcall " #fn "\n\tfstps 8(%esp)\n\tmovss 8(%esp), %xmm0\n\t" MATH_HELPER_END(name));
+#define SSEF_BINARY(name, fn) \
+    void name(void); \
+    __asm__(MATH_HELPER_BEGIN(name) "movss %xmm0, (%esp)\n\tmovss %xmm1, 4(%esp)\n\tcall " #fn "\n\t" \
+            "fstps 8(%esp)\n\tmovss 8(%esp), %xmm0\n\t" MATH_HELPER_END(name));
+SSE_UNARY(tt___libm_sse2_acos, tt_m_acos) SSE_UNARY(tt___libm_sse2_asin, tt_m_asin) SSE_UNARY(tt___libm_sse2_atan, tt_m_atan)
+SSE_UNARY(tt___libm_sse2_cos, tt_m_cos) SSE_UNARY(tt___libm_sse2_exp, tt_m_exp) SSE_UNARY(tt___libm_sse2_log, tt_m_log)
+SSE_UNARY(tt___libm_sse2_log10, tt_m_log10) SSE_UNARY(tt___libm_sse2_sin, tt_m_sin) SSE_UNARY(tt___libm_sse2_tan, tt_m_tan)
+SSE_BINARY(tt___libm_sse2_atan2, tt_m_atan2) SSE_BINARY(tt___libm_sse2_pow, tt_m_pow)
+SSEF_UNARY(tt___libm_sse2_acosf, tt_m_acosf) SSEF_UNARY(tt___libm_sse2_asinf, tt_m_asinf) SSEF_UNARY(tt___libm_sse2_atanf, tt_m_atanf)
+SSEF_UNARY(tt___libm_sse2_cosf, tt_m_cosf) SSEF_UNARY(tt___libm_sse2_expf, tt_m_expf) SSEF_UNARY(tt___libm_sse2_logf, tt_m_logf)
+SSEF_UNARY(tt___libm_sse2_log10f, tt_m_log10f) SSEF_UNARY(tt___libm_sse2_sinf, tt_m_sinf) SSEF_UNARY(tt___libm_sse2_tanf, tt_m_tanf)
+SSEF_BINARY(tt___libm_sse2_powf, tt_m_powf)
 /* sqrtsd inline; only x < 0 (not -0, not NaN) goes through libm, which sets errno = EDOM as Windows does */
 SSE_UNARY(tt_libm_sse2_sqrt_domain, tt_m_sqrt)
 void tt__libm_sse2_sqrt_precise(void);
@@ -127,6 +148,11 @@ TT_EXPORTS("msvcrt", math32,
     { "_libm_sse2_log10_precise", (void *)tt__libm_sse2_log10_precise }, { "_libm_sse2_pow_precise", (void *)tt__libm_sse2_pow_precise },
     { "_libm_sse2_sin_precise", (void *)tt__libm_sse2_sin_precise }, { "_libm_sse2_sqrt_precise", (void *)tt__libm_sse2_sqrt_precise },
     { "_libm_sse2_tan_precise", (void *)tt__libm_sse2_tan_precise },
+    TT_X(__libm_sse2_acos), TT_X(__libm_sse2_asin), TT_X(__libm_sse2_atan), TT_X(__libm_sse2_atan2), TT_X(__libm_sse2_cos),
+    TT_X(__libm_sse2_exp), TT_X(__libm_sse2_log), TT_X(__libm_sse2_log10), TT_X(__libm_sse2_pow), TT_X(__libm_sse2_sin),
+    TT_X(__libm_sse2_tan), TT_X(__libm_sse2_acosf), TT_X(__libm_sse2_asinf), TT_X(__libm_sse2_atanf), TT_X(__libm_sse2_cosf),
+    TT_X(__libm_sse2_expf), TT_X(__libm_sse2_logf), TT_X(__libm_sse2_log10f), TT_X(__libm_sse2_powf), TT_X(__libm_sse2_sinf),
+    TT_X(__libm_sse2_tanf),
     { "TitaniaMathProbeCI1", (void *)tt_TitaniaMathProbeCI1 }, { "TitaniaMathProbeCI2", (void *)tt_TitaniaMathProbeCI2 },
     { "TitaniaMathProbeSSE1", (void *)tt_TitaniaMathProbeSSE1 }, { "TitaniaMathProbeSSE2", (void *)tt_TitaniaMathProbeSSE2 })
 /* ntdll's 64-bit integer helpers that 32-bit MSVC code calls for long long arithmetic (ntdll exports them
