@@ -725,6 +725,12 @@ extern "C" void __attribute__((noreturn)) tt_rtl_raise_impl32(EXCEPTION_RECORD *
     if (!rec->ExceptionAddress) rec->ExceptionAddress = (void *)(uintptr_t)ctx->Eip;
     dispatch_exception(rec, ctx);
 }
+static void __attribute__((noreturn)) unwind_raise(DWORD code, EXCEPTION_RECORD *rec)
+{
+    EXCEPTION_RECORD nr = { code, EXCEPTION_NONCONTINUABLE, rec, rec->ExceptionAddress, 0, { 0 } };
+    tt_RtlRaiseException(&nr);
+    tt_exit_process((int)code);   /* (noncontinuable: the dispatch never comes back) */
+}
 extern "C" void __attribute__((noreturn)) tt_rtl_unwind_impl32(void *end, void *ip, EXCEPTION_RECORD *rec, void *retval, CONTEXT *ctx)
 {
     (void)ip;   /* x86 RtlUnwind returns to its caller; the caller jumps to the target itself */
@@ -733,21 +739,25 @@ extern "C" void __attribute__((noreturn)) tt_rtl_unwind_impl32(void *end, void *
     rec->ExceptionFlags |= EXCEPTION_UNWINDING | (end ? 0 : EXCEPTION_EXIT_UNWIND);
     EXCEPTION_REGISTRATION_RECORD *f = chain_head();
     for (size_t steps = walk_limit(); f && f != REG_END && f != end && steps; steps--) {
+        /* the chain grows down: a frame above the target means the target is not on it (NT's RtlUnwind; bug: every
+         * handler of the stack ran, the chain was left empty and RtlUnwind returned as if it had found the target) */
+        if (end && (uintptr_t)f > (uintptr_t)end) unwind_raise(0xC0000029u /* STATUS_INVALID_UNWIND_TARGET */, rec);
         void *next_raw = nullptr, *handler_raw = nullptr;
-        if (!frame_ok(f) || !tt_peek_ptr(&f->Next, &next_raw) || !tt_peek_ptr(&f->Handler, &handler_raw)) {
-            EXCEPTION_RECORD nr = { 0xC0000026u, EXCEPTION_NONCONTINUABLE, rec, rec->ExceptionAddress, 0, { 0 } };
-            tt_RtlRaiseException(&nr);
-        }
-        void *dispatcher = nullptr;
+        /* (bug: STATUS_INVALID_DISPOSITION) */
+        if (!frame_ok(f) || !tt_peek_ptr(&f->Next, &next_raw) || !tt_peek_ptr(&f->Handler, &handler_raw)) unwind_raise(0xC0000028u /* STATUS_BAD_STACK */, rec);
+        EXCEPTION_REGISTRATION_RECORD *dispatcher = nullptr;
         unwind_calls_left((uintptr_t)f);   /* frame by frame: its __finally block may end this unwind with a nearer one (seh.cpp) */
         /* caller-relative, as Proton 11: its RtlUnwind keeps 8-byte alignment of the caller's stack (ctx->Esp after
          * "ret 16"), so the handler gets esp = 4 or 12 mod 16 (bug: always 12) */
         const uintptr_t a[4] = { (uintptr_t)rec, (uintptr_t)f, (uintptr_t)ctx, (uintptr_t)&dispatcher };
-        tt_call_entry_n(handler_raw, ((ctx->Esp + 4) & 8) | 4, 4, a);
-        if (!tt_peek_ptr(&f->Next, &next_raw)) {
-            EXCEPTION_RECORD nr = { 0xC0000026u, EXCEPTION_NONCONTINUABLE, rec, rec->ExceptionAddress, 0, { 0 } };
-            tt_RtlRaiseException(&nr);
+        EXCEPTION_DISPOSITION r = (EXCEPTION_DISPOSITION)tt_call_entry_n(handler_raw, ((ctx->Esp + 4) & 8) | 4, 4, a);
+        /* this unwind ran into another one (MSVC's _local_unwind record names the frame it was unwinding): it goes on
+         * above that frame, as NT's RtlUnwind (bug: ignored, that frame's handler ran its __finally blocks again) */
+        if (r == ExceptionCollidedUnwind && dispatcher) {
+            f = dispatcher;
+            if (!frame_ok(f)) unwind_raise(0xC0000028u, rec);
         }
+        if (!tt_peek_ptr(&f->Next, &next_raw)) unwind_raise(0xC0000028u, rec);
         EXCEPTION_REGISTRATION_RECORD *next = (EXCEPTION_REGISTRATION_RECORD *)next_raw;
         chain_set(next);
         f = next;

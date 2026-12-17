@@ -3036,3 +3036,7 @@ src/security_access.cpp   ^wave_1066_sweep85_86_core\b
 src/security_sd.cpp       ^wave_1066_sweep85_86_core\b
 src/kernel32_ext.cpp      ^wave_1066_sweep85_86_core\b
 src/wer.cpp               ^wave_1066_sweep85_86_core\b
+# wave_1088: Deep Audit #44 (i386 RtlUnwind: invalid target, bad stack, collided unwind)
+tests/wave_1088_audit44_core_heap_seh_vm.c ^wave_1088_audit44_core_heap_seh_vm\b
+src/seh32.cpp             ^(seh32|wave_1088_audit44_core_heap_seh_vm)\b
+src/ntdll_vm.cpp          ^(vm|wave_1088_audit44_core_heap_seh_vm)\b
