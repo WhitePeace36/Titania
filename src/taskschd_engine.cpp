@@ -616,7 +616,9 @@ bool first_logon(void)
 void *status_handle;
 void set_status(DWORD state, DWORD exit_code)
 {
-    DWORD st[7] = { 0x10, state, state == 4 ? 1u : 0u, exit_code, 0, 0, 0 };
+    /* the controls Windows 26100's Schedule service reports while running (STOP | SHUTDOWN | POWEREVENT | SESSIONCHANGE |
+     * TIMECHANGE | 0x1000); the handler answers what it does not act on with ERROR_CALL_NOT_IMPLEMENTED */
+    DWORD st[7] = { 0x10, state, state == 4 ? 0x12C5u : 0u, exit_code, 0, 0, 0 };
     fn<BOOL (WINAPI *)(void *, const DWORD *)>("advapi32", "SetServiceStatus")(status_handle, st);
 }
 WINAPI DWORD control(DWORD code, DWORD, void *, void *)

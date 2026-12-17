@@ -487,6 +487,9 @@ HANDLE bitmap_of_dib(const std::string &dib)
 }
 
 clip_entry *find(UINT fmt) { for (clip_entry &e : clip) if (e.fmt == fmt) return &e; return nullptr; }
+/* a stored (not synthesized) format: the only valid source for synthesizing another one */
+clip_entry *real(UINT fmt) { clip_entry *e = find(fmt); return e && !e->synthesized ? e : nullptr; }
+void add_synth_slots();
 
 /* the formats someone else's MIME types provide, with the type each is read from (the best of several:
  * UTF-8 text, PNG, text/uri-list, a Titania format over its native type); dnd: text also as CF_TEXT /
@@ -905,7 +908,7 @@ void sync_shm_clip()
     clip_owner = nullptr; clip_owner_thread = nullptr;
     local_shm_seq = hdr.seq;
     clip_seq++;
-    clip_synth_ready = true;
+    add_synth_slots();
 }
 
 /* The bridge: processes without a Wayland window (CEF/CoherentUI hosts, headless workers) never get the
@@ -1007,7 +1010,7 @@ void apply_foreign()
     clip.clear();
     clip_owner = nullptr; clip_owner_thread = nullptr;
     for (auto &f : foreign_formats(foreign_mimes, false)) clip.push_back({ f.first, nullptr, false, f.second });
-    clip_synth_ready = true;
+    add_synth_slots();
     pthread_mutex_unlock(&clip_lock);
     uint32_t shm_seq = peek_shm_seq();
     pthread_mutex_lock(&clip_lock);
@@ -1055,6 +1058,7 @@ HANDLE synthesize(UINT want);
 HANDLE get(UINT fmt)
 {
     clip_entry *e = find(fmt);
+    if (e && e->synthesized && !e->data) return synthesize(fmt);
     if (e) {
         if (!e->data && !e->mime.empty()) {
             std::string mime = e->mime;
@@ -1086,10 +1090,10 @@ HANDLE get(UINT fmt)
 }
 HANDLE synthesize(UINT want)
 {
-    if (!clip_synth_ready) return nullptr;
+    if (!clip_synth_ready && !find(want)) return nullptr;   /* a slot from the last CloseClipboard stays renderable */
     HANDLE out = nullptr;
     if (want == CF_LOCALE) {
-        if (!find(CF_UNICODETEXT) && !find(CF_TEXT) && !find(CF_OEMTEXT)) return nullptr;
+        if (!real(CF_UNICODETEXT) && !real(CF_TEXT) && !real(CF_OEMTEXT)) return nullptr;
         HANDLE kl = u32<HANDLE (WINAPI *)(DWORD)>("GetKeyboardLayout")(0);
         DWORD lcid = (DWORD)((uintptr_t)kl & 0xFFFFu);
         if (!lcid) lcid = 0x0409u;
@@ -1099,7 +1103,7 @@ HANDLE synthesize(UINT want)
         auto w2m = k32<int (WINAPI *)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *)>("WideCharToMultiByte");
         auto m2w = k32<int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int)>("MultiByteToWideChar");
         for (UINT from : order) {
-            if (from == want || !find(from)) continue;
+            if (from == want || !real(from)) continue;
             HANDLE src = get(from);
             std::string b = global_bytes(src);
             if (from == CF_UNICODETEXT) {
@@ -1137,9 +1141,9 @@ HANDLE synthesize(UINT want)
         }
     } else if (is_image(want)) {
         std::string dib;
-        if (find(CF_DIB) && want != CF_DIB) dib = global_bytes(get(CF_DIB));
-        else if (find(CF_DIBV5) && want != CF_DIBV5) dib = global_bytes(get(CF_DIBV5));
-        else if (find(CF_BITMAP) && want != CF_BITMAP) dib = dib_of_bitmap(get(CF_BITMAP));
+        if (real(CF_DIB) && want != CF_DIB) dib = global_bytes(get(CF_DIB));
+        else if (real(CF_DIBV5) && want != CF_DIBV5) dib = global_bytes(get(CF_DIBV5));
+        else if (real(CF_BITMAP) && want != CF_BITMAP) dib = dib_of_bitmap(get(CF_BITMAP));
         if (dib.empty()) return nullptr;
         if (want == CF_BITMAP) out = bitmap_of_dib(dib);
         else if (want == CF_DIB) out = global_from_fixed(dib.data(), dib.size());
@@ -1171,21 +1175,23 @@ bool available(UINT fmt)
 {
     if (find(fmt)) return true;
     if (!clip_synth_ready) return false;
-    if (fmt == CF_LOCALE || is_text(fmt)) return find(CF_UNICODETEXT) || find(CF_TEXT) || find(CF_OEMTEXT);
-    if (is_image(fmt)) return find(CF_DIB) || find(CF_DIBV5) || find(CF_BITMAP);
+    if (fmt == CF_LOCALE || is_text(fmt)) return real(CF_UNICODETEXT) || real(CF_TEXT) || real(CF_OEMTEXT);
+    if (is_image(fmt)) return real(CF_DIB) || real(CF_DIBV5) || real(CF_BITMAP);
     return false;
 }
-/* the formats EnumClipboardFormats lists: the stored ones, then the synthesized ones (after CloseClipboard) */
+/* CloseClipboard (or a new foreign selection) appends the synthesizable formats as slots: Windows lists them in that
+ * order and keeps them while a later open session adds formats (ULTO + P stays ULTOP) */
+void add_synth_slots()
+{
+    clip_synth_ready = true;
+    for (UINT s : { (UINT)CF_LOCALE, (UINT)CF_TEXT, (UINT)CF_OEMTEXT, (UINT)CF_UNICODETEXT, (UINT)CF_BITMAP, (UINT)CF_DIB, (UINT)CF_DIBV5 })
+        if (!find(s) && available(s)) clip.push_back({ s, nullptr, true, std::string() });
+}
+/* the formats EnumClipboardFormats lists, in clipboard order */
 std::vector<UINT> format_list()
 {
     std::vector<UINT> f;
-    for (clip_entry &e : clip) if (!e.synthesized) f.push_back(e.fmt);
-    if (!clip_synth_ready) return f;
-    for (UINT s : { (UINT)CF_LOCALE, (UINT)CF_TEXT, (UINT)CF_OEMTEXT, (UINT)CF_UNICODETEXT, (UINT)CF_BITMAP, (UINT)CF_DIB, (UINT)CF_DIBV5 }) {
-        bool have = false; for (UINT x : f) if (x == s) have = true;
-        if (have) continue;
-        if (available(s)) f.push_back(s);
-    }
+    for (clip_entry &e : clip) f.push_back(e.fmt);
     return f;
 }
 
@@ -1446,7 +1452,7 @@ static WINAPI BOOL tt_CloseClipboard(void)
         if (!clip_open_tid || clip_open_tid != me) { tt_set_last_error(1418 /* ERROR_CLIPBOARD_NOT_OPEN */); return FALSE; }
         clip_open_tid = 0; clip_open_wnd = nullptr;
         changed = clip_changed; clip_changed = false;
-        clip_synth_ready = true;
+        add_synth_slots();
         if (changed) {
             clip_owner_thread = tt_ensure_thread();
             tt_thread_pin(clip_owner_thread);

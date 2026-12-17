@@ -96,7 +96,9 @@ static WINAPI UINT tt_GetDlgItemInt(HWND dlg, int id, BOOL *ok, BOOL sign)
 static WINAPI BOOL tt_SetDlgItemInt(HWND dlg, int id, UINT v, BOOL sign)
 {
     WCHAR b[32]; char a[32];
-    snprintf(a, sizeof a, sign ? "%d" : "%u", v);
+    /* Win11 user32 negates INT_MIN in 32 bits and prints "-0" (observed on 10.0.26100) */
+    if (sign && v == 0x80000000u) snprintf(a, sizeof a, "-0");
+    else snprintf(a, sizeof a, sign ? "%d" : "%u", v);
     int i = 0; for (; a[i]; i++) b[i] = (WCHAR)a[i]; b[i] = 0;
     return tt_SetDlgItemTextW(dlg, id, b);
 }

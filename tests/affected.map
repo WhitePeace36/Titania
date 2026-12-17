@@ -2868,3 +2868,27 @@ tests/wave_1052_bdo_focus_input.c ^wave_1052_bdo_focus_input
 src/clipboard.cpp         ^(clipboard|wave_1053_clip_shm_bridge)\b
 src/wayland_clipboard.cpp ^wave_1053_clip_shm_bridge\b
 tests/wave_1053_clip_shm_bridge.c ^(wave_1053_clip_shm_bridge\b|clipboard with a native)
+tests/wave_1044_sweep83_84.c ^wave_1044_sweep83_84\b
+src/dialog.cpp             ^wave_1044_sweep83_84\b
+src/shell_fileop.cpp       ^wave_1044_sweep83_84\b
+src/clipboard.cpp          ^(clipboard|wave_1044_sweep83_84)\b
+src/rtl.cpp                ^(rtl|wave_1044_sweep83_84)\b
+src/rtl_ext.cpp            ^(rtl|wave_961|wave_1044_sweep83_84)\b
+src/kernel32.cpp           ^(rtl|wave_1044_sweep83_84)\b
+src/advapi32_ext.cpp       ^wave_1044_sweep83_84\b
+src/services.cpp           ^(services|wave_1044_sweep83_84)\b
+src/taskschd_engine.cpp    ^(tasksched|wave_1044_sweep83_84)\b
+src/ole32_propset.cpp      ^(storage|wave_1044_sweep83_84)\b
+src/ole32_storage.cpp      ^(storage|wave_1044_sweep83_84)\b
+src/cfb.cpp                ^(storage|wave_1044_sweep83_84)\b
+src/cfb.h                  ^(storage|wave_1044_sweep83_84)\b
+src/trackbar.cpp           ^(comctl32|wave_1044_sweep83_84)\b
+src/statusbar.cpp          ^(comctl32|wave_1044_sweep83_84)\b
+src/toolbar.cpp            ^(comctl32|wave_1044_sweep83_84)\b
+src/tooltips.cpp           ^(comctl32|wave_1044_sweep83_84)\b
+src/updown.cpp             ^(comctl32|wave_1044_sweep83_84)\b
+src/listview.cpp           ^(comctl32|wave_1044_sweep83_84)\b
+src/gdiplus_path.cpp       ^(gdiplus|gdiplusext|wave_1044_sweep83_84)\b
+src/gdiplus_region.cpp     ^(gdiplus|gdiplusext|wave_900|wave_1044_sweep83_84)\b
+src/gdiplus_text.cpp       ^(gdiplus|wave_1044_sweep83_84)\b
+src/dwrite_layout.cpp      ^(dwrite|wave_1009_sweep59_60|wave_1033_dwrite_textlayout123|wave_1044_sweep83_84)\b

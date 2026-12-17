@@ -28,7 +28,8 @@ using namespace tt_ui;
 namespace {
 
 enum { TTS_ALWAYSTIP = 1, TTS_NOPREFIX = 2, TTS_NOANIMATE = 0x10, TTS_NOFADE = 0x20, TTS_BALLOON = 0x40, TTS_CLOSE = 0x80 };
-enum { TTF_IDISHWND = 1, TTF_CENTERTIP = 2, TTF_RTLREADING = 4, TTF_SUBCLASS = 0x10, TTF_TRACK = 0x20, TTF_ABSOLUTE = 0x80,
+/* TTF_UNICODE: comctl32's own flag, set on tools whose window takes Unicode notifications (TTM_GETTOOLINFO reports it) */
+enum { TTF_IDISHWND = 1, TTF_CENTERTIP = 2, TTF_RTLREADING = 4, TTF_SUBCLASS = 0x10, TTF_TRACK = 0x20, TTF_UNICODE = 0x40, TTF_ABSOLUTE = 0x80,
        TTF_TRANSPARENT = 0x100, TTF_PARSELINKS = 0x1000, TTF_DI_SETITEM = 0x8000 };
 enum { TTDT_AUTOMATIC, TTDT_RESHOW, TTDT_AUTOPOP, TTDT_INITIAL };
 enum { TTN_GETDISPINFOA = -520, TTN_GETDISPINFOW = -530, TTN_SHOW = -521, TTN_POP = -522 };
@@ -58,6 +59,9 @@ struct tool {
 struct tooltip {
     HWND hwnd = nullptr;
     std::vector<tool> tools;
+    /* what Windows' tool array holds past its end since the last TTM_ADDTOOL (TTM_DELTOOL moves the last tool into
+     * the hole and leaves its old slot as it was): a TTM_ADDTOOL with a short cbSize keeps the bytes it does not copy */
+    std::vector<tool> ghost;
     int current = -1, track = -1, hover = -1;   /* shown tool, tracking tool, tool under the pointer */
     bool active = true, tracking = false, shown = false;
     int delay[4] = { 0, 100, 5000, 500 };
@@ -347,11 +351,20 @@ LRESULT add_tool(tooltip *t, const TTTOOLINFO_ *ti, bool ansi)
 {
     if (!ti || !tt_mem_readable(ti, TTTOOLINFO_V1_SIZE)) return FALSE;
     if (!ansi && ti->cbSize > sizeof(TTTOOLINFO_)) return FALSE;
-    tool x;
-    x.flags = ti->uFlags; x.hwnd = ti->hwnd; x.id = ti->uId; x.rect = ti->rect; x.hinst = ti->hinst;
-    if (ti->cbSize >= TTTOOLINFO_V2_SIZE && tt_mem_readable(ti, TTTOOLINFO_V2_SIZE)) x.lparam = ti->lParam;
+    /* Windows copies cbSize bytes over the new slot (Win11 26100: cbSize 12 leaves uId, rect, ... as the slot had them)
+     * and always takes lpszText */
+    tool x = t->ghost.empty() ? tool() : t->ghost.front();
+    t->ghost.clear();
+    TTTOOLINFO_ c = {};
+    c.uFlags = x.flags; c.hwnd = x.hwnd; c.uId = x.id; c.rect = x.rect; c.hinst = x.hinst; c.lParam = x.lparam;
+    size_t n = std::min<size_t>(ti->cbSize, TTTOOLINFO_V2_SIZE);
+    if (n > TTTOOLINFO_V1_SIZE && !tt_mem_readable(ti, n)) n = TTTOOLINFO_V1_SIZE;
+    memcpy(&c, ti, n);
+    x = tool();
+    x.flags = c.uFlags; x.hwnd = c.hwnd; x.id = c.uId; x.rect = c.rect; x.hinst = c.hinst; x.lparam = c.lParam;
     set_text(x, ti->lpszText, ansi);
     x.unicode_notify = query_unicode(x.hwnd);
+    if (x.unicode_notify) x.flags |= TTF_UNICODE;
     t->tools.push_back(x);
     subclass_tool(t, t->tools.back(), true);
     return TRUE;
@@ -372,8 +385,14 @@ void del_tool(tooltip *t, int i)
     if (i < 0) return;
     if (t->current == i) hide(t);
     subclass_tool(t, t->tools[(size_t)i], false);
-    t->tools.erase(t->tools.begin() + i);
-    auto fix = [i](int &v) { if (v == i) v = -1; else if (v > i) v--; };
+    /* Windows moves the last tool into the hole; its old slot keeps its contents (ghost) */
+    int last = (int)t->tools.size() - 1;
+    tool old = t->tools[(size_t)last];
+    old.subclassed = false;
+    if (i != last) t->tools[(size_t)i] = std::move(t->tools[(size_t)last]);
+    t->tools.pop_back();
+    t->ghost.insert(t->ghost.begin(), std::move(old));
+    auto fix = [i, last](int &v) { if (v == i) v = -1; else if (v == last) v = i; };
     fix(t->current); fix(t->track); fix(t->hover);
 }
 
@@ -462,10 +481,10 @@ LRESULT WINAPI tooltip_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0400 + 8: ansi = true; [[fallthrough]];
     case 0x0400 + 53: {   /* TTM_GETTOOLINFOA/W */
         TTTOOLINFO_ *ti = (TTTOOLINFO_ *)lp;
-        if (!ti || ti->cbSize < TTTOOLINFO_V1_SIZE) return FALSE;
+        if (!ti || !tt_mem_readable(ti, TTTOOLINFO_V1_SIZE) || ti->cbSize > sizeof(TTTOOLINFO_)) return FALSE;
         int i = find_info(t, ti);
         if (i < 0) return FALSE;
-        fill_info(t, i, ti, ansi, true);
+        if (ti->cbSize >= TTTOOLINFO_V1_SIZE) fill_info(t, i, ti, ansi, true);   /* a short one: TRUE, nothing filled (Win11) */
         return TRUE;
     }
     case 0x0400 + 9: ansi = true; [[fallthrough]];
@@ -476,7 +495,7 @@ LRESULT WINAPI tooltip_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (i < 0) return 0;
         tool &x = t->tools[(size_t)i];
         subclass_tool(t, x, false);
-        x.flags = ti->uFlags; x.rect = ti->rect; x.hinst = ti->hinst;
+        x.flags = ti->uFlags | (x.unicode_notify ? (UINT)TTF_UNICODE : 0u); x.rect = ti->rect; x.hinst = ti->hinst;
         if (ti->cbSize >= TTTOOLINFO_V2_SIZE) x.lparam = ti->lParam;
         set_text(x, ti->lpszText, ansi);
         subclass_tool(t, x, true);
@@ -524,8 +543,8 @@ LRESULT WINAPI tooltip_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0400 + 14: ansi = true; [[fallthrough]];
     case 0x0400 + 58: {   /* TTM_ENUMTOOLSA/W */
         TTTOOLINFO_ *ti = (TTTOOLINFO_ *)lp;
-        if (!ti || ti->cbSize < TTTOOLINFO_V1_SIZE || wp >= t->tools.size()) return FALSE;
-        fill_info(t, (int)wp, ti, ansi, true);
+        if (!ti || wp >= t->tools.size()) return FALSE;
+        if (ti->cbSize >= TTTOOLINFO_V1_SIZE) fill_info(t, (int)wp, ti, ansi, true);   /* a short one: TRUE, nothing filled (Win11) */
         return TRUE;
     }
     case 0x0400 + 15: ansi = true; [[fallthrough]];

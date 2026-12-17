@@ -404,7 +404,7 @@ static void test_listview_groups(void)
     CHECK(ListView_EnableGroupView(od, TRUE) == -1 && !ListView_IsGroupViewEnabled(od));
     DestroyWindow(od);
 
-    /* insert: -1 appends, an index inserts; used ids, a missing LVGF_GROUPID, a short cbSize and bad pointers fail */
+    /* insert: -1 appends, an index inserts; I_GROUPIDNONE/CALLBACK, a missing LVGF_GROUPID, a short cbSize and bad pointers fail */
     LVGROUP g; memset(&g, 0, sizeof g); g.cbSize = sizeof g; g.mask = LVGF_GROUPID | LVGF_HEADER | LVGF_STATE;
     g.iGroupId = 10; g.pszHeader = L"Ten"; g.stateMask = LVGS_COLLAPSIBLE; g.state = LVGS_COLLAPSIBLE;
     CHECK(ListView_GetGroupCount(lv) == 0);
@@ -413,8 +413,12 @@ static void test_listview_groups(void)
     CHECK(ListView_InsertGroup(lv, -1, &g) == 1);
     g.iGroupId = 20; g.pszHeader = L"Twenty";
     CHECK(ListView_InsertGroup(lv, 1, &g) == 1);
-    CHECK(ListView_InsertGroup(lv, -1, &g) == -1);
-    LVGROUP bad = g; bad.iGroupId = 99; bad.mask = LVGF_HEADER;
+    LVGROUP bad = g;
+    bad.iGroupId = I_GROUPIDNONE;
+    CHECK(ListView_InsertGroup(lv, -1, &bad) == -1);
+    bad.iGroupId = I_GROUPIDCALLBACK;
+    CHECK(ListView_InsertGroup(lv, -1, &bad) == -1);
+    bad.iGroupId = 99; bad.mask = LVGF_HEADER;
     CHECK(ListView_InsertGroup(lv, -1, &bad) == -1);
     bad.mask = LVGF_GROUPID; bad.cbSize = 8;
     CHECK(ListView_InsertGroup(lv, -1, &bad) == -1);
@@ -501,7 +505,7 @@ static void test_listview_groups(void)
     ListView_SetGroupMetrics(lv, &gm);
     LVGROUPMETRICS gq; memset(&gq, 0, sizeof gq); gq.cbSize = sizeof gq; gq.mask = LVGMF_TEXTCOLOR | LVGMF_BORDERSIZE | LVGMF_BORDERCOLOR;
     ListView_GetGroupMetrics(lv, &gq);
-    CHECK(gq.crHeader == RGB(255, 0, 0) && gq.crFooter == RGB(0, 0, 255) && gq.Left == 3 && gq.Bottom == 5 && gq.crLeft == 0);
+    CHECK(gq.crHeader == RGB(255, 0, 0) && gq.crFooter == RGB(0, 0, 255) && gq.Left == 3 && gq.Bottom == 5 && gq.crLeft == CLR_NONE);
     memset(&gq, 0, sizeof gq); gq.cbSize = sizeof gq; gq.mask = LVGMF_BORDERCOLOR;
     ListView_GetGroupMetrics(lv, &gq);
     CHECK(gq.crHeader == 0 && gq.Left == 0);   /* only what the mask asks for */
@@ -574,7 +578,7 @@ static void test_listview_groups(void)
     LVINSERTGROUPSORTED is; memset(&is, 0, sizeof is);
     is.pfnGroupCompare = group_asc; is.lvGroup.cbSize = sizeof(LVGROUP); is.lvGroup.mask = LVGF_GROUPID; is.lvGroup.iGroupId = 20;
     CHECK(ListView_InsertGroupSorted(lv, &is) == 1 && group_at(lv, 1) == 20);
-    CHECK(ListView_InsertGroupSorted(lv, &is) == -1 && ListView_InsertGroupSorted(lv, NULL) == -1);
+    CHECK(ListView_InsertGroupSorted(lv, NULL) == -1);
     is.pfnGroupCompare = NULL; is.lvGroup.iGroupId = 50;
     CHECK(ListView_InsertGroupSorted(lv, &is) == -1 && ListView_GetGroupCount(lv) == 3);
 
@@ -582,7 +586,7 @@ static void test_listview_groups(void)
     CHECK(SendMessageW(lv, LVM_MOVEITEMTOGROUP, 0, 30) == 0 && item_group(lv, 0) == 10);
     /* remove, remove all */
     CHECK(ListView_RemoveGroup(lv, 30) == 2 && ListView_RemoveGroup(lv, 30) == -1 && ListView_GetGroupCount(lv) == 2 && item_group(lv, 6) == I_GROUPIDNONE);
-    CHECK(ListView_RemoveAllGroups(lv) == 0 && ListView_GetGroupCount(lv) == 0 && item_group(lv, 0) == I_GROUPIDNONE && !ListView_HasGroup(lv, 10));
+    CHECK(ListView_RemoveAllGroups(lv) == 1 && ListView_GetGroupCount(lv) == 0 && item_group(lv, 0) == I_GROUPIDNONE && !ListView_HasGroup(lv, 10));
     CHECK(!ListView_GetGroupRect(lv, 10, LVGGR_GROUP, &r) && !ListView_IsItemVisible(lv, 0));   /* ungrouped items are not shown in group view */
     CHECK(ListView_EnableGroupView(lv, FALSE) == 1 && ListView_IsItemVisible(lv, 0));
     DestroyWindow(lv);
@@ -1412,7 +1416,7 @@ static void test_updown(void)
     CHECK(SendMessageW(ud, UDM_SETBASE, 8, 0) == 0 && SendMessageW(ud, UDM_GETBASE, 0, 0) == 16);   /* failure: unsupported base */
     SendMessageW(ud, UDM_SETPOS32, 0, 11);
     GetWindowTextW(ed, buf, 32);
-    CHECK(!wcscmp(buf, L"0x000B"));
+    CHECK(!wcscmp(buf, L"0x0000000B"));   /* eight digits (Win11 26100) */
     SendMessageW(ud, UDM_SETBASE, 10, 0);
     /* thousands separators */
     SendMessageW(ud, UDM_SETRANGE32, 0, 100000);

@@ -736,7 +736,7 @@ static WINAPI GpStatus tt_GdipAddPathString(GpPath *path, const WCHAR *s, INT n,
     if (!path || !s || !fam || !rect) return InvalidParameter;
     if (n == -1) { n = 0; while (s[n]) n++; }
     if (n < 0) return InvalidParameter;
-    if (!n || rect->Width < 0) return Ok;
+    if (!n || rect->Width < 0 || em == 0) return Ok;   /* Win11: a zero em size adds nothing */
     const REAL ref = 1024;   /* outlines at a 1024 pixel em, scaled to em world units */
     FontDC fd(fam->name, ref, style);
     if (!fd.ok()) return OutOfMemory;

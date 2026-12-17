@@ -379,9 +379,8 @@ static void test_ldr_and_rtl_hardening(HMODULE ntdll)
         /* "1234" -> Length = 8 bytes, needs 10 bytes with NUL. Put 9 writable bytes right before PAGE_NOACCESS! */
         WCHAR *edge9 = (WCHAR *)(two_pages + 0x1000 - 9);
         USTR u = { 0, 9, edge9 };
-        CHECK(pI2U(1234, 10, &u) == ST_BUFFER_OVERFLOW && u.Length == 8);
-        u.Length = 0;
-        CHECK(pI642U(1234ULL, 10, &u) == ST_BUFFER_OVERFLOW && u.Length == 8);
+        CHECK(pI2U(1234, 10, &u) == ST_BUFFER_OVERFLOW && u.Length == 0);   /* Length unchanged (Win11 26100) */
+        CHECK(pI642U(1234ULL, 10, &u) == ST_BUFFER_OVERFLOW && u.Length == 0);
 
         /* Exact 10 bytes right before PAGE_NOACCESS succeeds! */
         WCHAR *edge10 = (WCHAR *)(two_pages + 0x1000 - 10);

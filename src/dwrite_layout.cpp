@@ -902,6 +902,10 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
                         while (k < n && !cl[k].can_wrap && !cl[k].newline) k++;
                         end = k < n ? k + 1 : n;
                         if (k < n && cl[k].newline) end = k + 1;
+                    } else if (cl[start].width > line_max() + eps) {   /* Win11: not even one cluster fits, the word stays whole */
+                        UINT32 k = j;
+                        while (k < n && !cl[k].can_wrap && !cl[k].newline) k++;
+                        end = k < n ? k + 1 : n;
                     } else end = j;   /* WRAP, EMERGENCY_BREAK: inside the word */
                     /* whitespace after the break hangs on this line */
                     while (end < n && cl[end].ws && !cl[end].newline) end++;
@@ -1099,8 +1103,10 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         if (height > para_max() + 1e-3f && lines.size() > 1) {
             UINT32 keep = 0;
             while (keep + 1 < lines.size() && lines[keep + 1].top + lines[keep + 1].height <= para_max() + 1e-3f) keep++;
-            for (UINT32 li = keep + 1; li < lines.size(); li++) { lines[li].hidden = true; lines[li].visible_end = lines[li].c0; }
-            trim_line(lines[keep], lines[keep].c1 < cl.size());
+            /* Win11: when not even the first line fits, it stays whole and the hidden lines report isTrimmed */
+            bool fits = lines[keep].top + lines[keep].height <= para_max() + 1e-3f;
+            for (UINT32 li = keep + 1; li < lines.size(); li++) { lines[li].hidden = true; lines[li].visible_end = lines[li].c0; lines[li].trimmed = !fits; }
+            if (fits) trim_line(lines[keep], lines[keep].c1 < cl.size());
         }
         for (Line &l : lines) if (!l.hidden && !l.trimmed && l.width > line_max() + 1e-3f) trim_line(l, false);
     }
@@ -1368,7 +1374,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     { LockGuard g(mu);
         if (!count) return E_INVALIDARG;
         HRESULT hr = analyze();
-        if (hr) return hr;
+        if (hr) { *count = 0; return hr; }   /* Win11 */
         auto &lines = L->lines;
         *count = (UINT32)lines.size();
         if (max < lines.size() || !m) return E_NOT_SUFFICIENT_BUFFER_;
@@ -1417,7 +1423,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     { LockGuard g(mu);
         if (!count) return E_INVALIDARG;
         HRESULT hr = analyze();
-        if (hr) return hr;
+        if (hr) { *count = 0; return hr; }   /* Win11 */
         auto &lines = L->lines;
         *count = (UINT32)lines.size();
         if (max < lines.size() || !m) return E_NOT_SUFFICIENT_BUFFER_;
@@ -1441,7 +1447,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     { LockGuard g(mu);
         if (!count) return E_INVALIDARG;
         HRESULT hr = analyze();
-        if (hr) return hr;
+        if (hr) { *count = 0; return hr; }   /* Win11 */
         auto &cl = L->cl;
         *count = (UINT32)cl.size();
         if (max < cl.size() || (!m && !cl.empty())) return E_NOT_SUFFICIENT_BUFFER_;
@@ -1523,7 +1529,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     { LockGuard g(mu);
         if (!trailing || !inside || !m) return E_INVALIDARG;
         HRESULT hr = analyze();
-        if (hr) return hr;
+        if (hr) { *trailing = *inside = FALSE; *m = {}; return hr; }   /* Win11 */
         auto &cl = L->cl;
         auto &lines = L->lines;
         FLOAT &top = L->top;
@@ -1544,9 +1550,9 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         }
         if (vis.empty()) {
             if (l.c0 < l.c1) vis.push_back(l.c0);
-            else {   /* an empty line */
-                *trailing = FALSE; *inside = FALSE;
-                *m = { l.start, 0, l.x, top + l.top, 0, l.height, rtl_para() ? 1u : 0u, FALSE, FALSE };
+            else {   /* an empty line: Win11 counts its zero-width box (edges included) and reports isText */
+                *trailing = FALSE; *inside = in && x == l.x;
+                *m = { l.start, 0, l.x, top + l.top, 0, l.height, rtl_para() ? 1u : 0u, TRUE, FALSE };
                 if (vert()) page_rect(*L.get(), *m);
                 return S_OK;
             }
@@ -1555,8 +1561,9 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         bool trail = false;
         const Cluster &first = cl[vis[0]], &last = cl[vis.back()];
         if (x < first.x) { k = vis[0]; trail = first.rtl; in = false; }
-        else if (x >= last.x + last.width) { k = vis.back(); trail = !last.rtl && !last.newline; in = false; }   /* past a hard break: before it (Win11 26100) */
-        else {
+        else if (x > last.x + last.width) { k = vis.back(); trail = !last.rtl && !last.newline; in = false; }   /* past a hard break: before it (Win11 26100) */
+        else {   /* the right edge itself is inside (Win11 26100) */
+            k = vis.back();
             for (UINT32 v : vis) if (x >= cl[v].x && x < cl[v].x + cl[v].width) { k = v; break; }
             trail = (x >= cl[k].x + cl[k].width / 2) != cl[k].rtl;
         }

@@ -151,8 +151,9 @@ public:
     /* open an existing compound file: STG_E_FILEALREADYEXISTS when it is not one (no signature),
      * STG_E_INVALIDHEADER / STG_E_DOCFILECORRUPT when it is damaged */
     HRESULT open(Backing *b, bool write);
-    /* a new, empty compound file of version 3 or 4 (the backing is truncated) */
-    HRESULT create(Backing *b, int version);
+    /* a new, empty compound file of version 3 or 4 (the backing is truncated, unless keep_tail: a transacted
+     * StgCreateDocfileOnILockBytes leaves the ILockBytes its old size, Win11 26100) */
+    HRESULT create(Backing *b, int version, bool keep_tail = false);
     HRESULT flush();                     /* the metadata to the backing (nothing when nothing changed) */
     bool dirty() const { return modified || hdr_dirty || !tree_dirty.empty(); }
     /* shadow mode for an atomic commit: begin, change, flush() (ends it); on any error reload() */
@@ -192,7 +193,7 @@ private:
     std::vector<uint32_t> fat, fat_secs, difat_secs, minifat, minifat_secs, dir_secs;
     std::vector<uint32_t> parent, egen;
     std::vector<bool> fat_dirty, minifat_dirty, dir_dirty;
-    bool hdr_dirty = false, modified = false, shadow = false;
+    bool hdr_dirty = false, modified = false, shadow = false, no_trim = false;
     std::vector<uint8_t> disk_used;       /* shadow mode: the sectors the file on disk uses */
     uint32_t free_hint = 0, mini_free_hint = 0, gen_next = 1;
     std::unordered_map<uint32_t, std::vector<uint32_t>> chains;   /* entry -> its sectors (cache) */

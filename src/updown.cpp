@@ -7,7 +7,7 @@
  *    acceleration table (UDM_SETACCEL/UDM_GETACCEL, default 0s:1, 2s:5, 5s:20), Unicode format.
  *  - Buddy (UDM_SETBUDDY, UDS_AUTOBUDDY takes the previous window in z-order): UDS_ALIGNLEFT/RIGHT
  *    place the control beside the buddy and shrink the buddy; UDS_SETBUDDYINT keeps the buddy's text
- *    (or a list box's selection) in sync, with thousands separators unless UDS_NOTHOUSANDS, "0x%04X"
+ *    (or a list box's selection) in sync, with thousands separators unless UDS_NOTHOUSANDS, "0x%08X"
  *    in base 16; UDS_ARROWKEYS subclasses the buddy so Up/Down and the wheel step the value.
  *  - Mouse: pressing an arrow steps once, then repeats (500 ms, then the acceleration table) while
  *    the pointer stays on it; UDS_WRAP wraps at the ends.
@@ -40,12 +40,18 @@ struct updown {
 };
 
 DWORD ud_style(updown *u) { return style_of(u->hwnd); }
-bool in_bounds(updown *u, int v) { return u->hi > u->lo ? u->lo <= v && v <= u->hi : u->hi <= v && v <= u->lo; }
+/* base 16 compares unsigned (Win11 26100: -20 is inside -10..0, 7 is outside -10..INT_MAX and clamps to INT_MAX) */
+template <class T> bool in_range(T lo, T hi, T v) { return hi > lo ? lo <= v && v <= hi : hi <= v && v <= lo; }
+template <class T> T clamp_range(T lo, T hi, T v)
+{
+    if (in_range(lo, hi, v)) return v;
+    if ((lo < hi && v < lo) || (lo > hi && v > lo)) return lo;
+    return hi;
+}
+bool in_bounds(updown *u, int v) { return u->base == 16 ? in_range((unsigned)u->lo, (unsigned)u->hi, (unsigned)v) : in_range(u->lo, u->hi, v); }
 int clamp_val(updown *u, int v)
 {
-    if (in_bounds(u, v)) return v;
-    if ((u->lo < u->hi && v < u->lo) || (u->lo > u->hi && v > u->lo)) return u->lo;
-    return u->hi;
+    return u->base == 16 ? (int)clamp_range((unsigned)u->lo, (unsigned)u->hi, (unsigned)v) : clamp_range(u->lo, u->hi, v);
 }
 WCHAR thousand_sep()
 {
@@ -81,9 +87,10 @@ bool get_buddy_int(updown *u)
         for (char16_t c : clean) buf[i++] = c < 128 ? (char)c : '?';
         buf[i] = 0;
         char *end;
-        long lv = strtol(buf, &end, u->base);
-        if (*end || !in_bounds(u, (int)lv)) return false;
+        long long lv = strtoll(buf, &end, u->base);   /* "0xFFFFFFEC" is -20 on i386 too */
+        if (*end) return false;
         v = (int)lv;
+        if (!in_bounds(u, v)) { u->cur = clamp_val(u, v); return false; }   /* Windows keeps the clamped value */
     }
     u->cur = v;
     return true;
@@ -93,7 +100,7 @@ bool set_buddy_int(updown *u)
     if (!u->buddy_int || !win_alive(u->buddy)) return false;
     if (u->buddy_type == BUDDY_LISTBOX) return send(u->buddy, 0x0186 /* LB_SETCURSEL */, (WPARAM)u->cur, 0) != -1;
     char txt[24];
-    if (u->base == 16) snprintf(txt, sizeof txt, "0x%04X", (unsigned)u->cur); else snprintf(txt, sizeof txt, "%d", u->cur);
+    if (u->base == 16) snprintf(txt, sizeof txt, "0x%08X", (unsigned)u->cur); else snprintf(txt, sizeof txt, "%d", u->cur);
     std::u16string s;
     int len = (int)strlen(txt);
     if (u->base == 10 && !(ud_style(u) & UDS_NOTHOUSANDS) && len > 3) {
@@ -271,7 +278,7 @@ int set_pos(updown *u, int pos)
     set_buddy_int(u);
     UI("user32", NotifyWinEvent, void (WINAPI *)(DWORD, HWND, LONG, LONG));
     if (NotifyWinEvent_) NotifyWinEvent_(0x800E /* EVENT_OBJECT_VALUECHANGE */, u->hwnd, -4 /* OBJID_CLIENT */, 0);
-    return clamp_val(u, ret);
+    return ret;   /* the old position as it was, even outside a range set since (Win11 26100) */
 }
 
 LRESULT WINAPI updown_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)

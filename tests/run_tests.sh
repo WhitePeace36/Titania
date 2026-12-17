@@ -2335,6 +2335,7 @@ run "wave_1052_bdo_focus_input (Wave 1052: keys and buttons across a focus chang
 par_group clipboard
 run "wave_1053_clip_shm_bridge (Wave 1053: the clipboard between processes without a Wayland seat (/dev/shm): text both ways with CF_TEXT synthesized, EmptyClipboard across processes, three-process copy/read churn without deadlock, ERROR_CLIPBOARD_NOT_OPEN misuse)" "WAVE_1053 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1053_clip_shm_bridge.exe
 par_group ""
+run "wave_1044_sweep83_84 (Wave 1044: Win11 26100 Sweep 83/84 parity: MapDialogRect/SetDlgItemInt, clipboard synthesized slots, Rtl string edges, LSA/SCM, OLE storage and property sets, trackbar/status bar/toolbar/tooltip/up-down, list view groups, GDI+ paths and regions, DirectWrite wrapping/trimming/hit-testing)" "WAVE_1044 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_1044_sweep83_84.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

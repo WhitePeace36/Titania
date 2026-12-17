@@ -312,7 +312,11 @@ LRESULT WINAPI status_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (n <= 0 || n > 256 || !lp) return FALSE;
         size_t old = s->parts.size();
         s->parts.resize((size_t)n);
-        for (int i = 0; i < n; i++) s->parts[(size_t)i].x = ((const int *)lp)[i];
+        for (int i = 0; i < n; i++) {
+            int x = ((const int *)lp)[i];
+            if (x == -1 && i && i + 1 < n) x = s->parts[(size_t)i - 1].x;   /* "to the end" only for the last part (Win11 26100) */
+            s->parts[(size_t)i].x = x;
+        }
         sync_tools(s, old);
         layout(s);
         invalidate(h);
@@ -330,13 +334,13 @@ LRESULT WINAPI status_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         s->height = compute_height(s);
         return TRUE;
     }
-    case 0x0400 + 9: {   /* SB_SIMPLE */
-        if (s->simple == (wp != 0)) return TRUE;
+    case 0x0400 + 9: {   /* SB_SIMPLE: returns 0 (Win11 26100) */
+        if (s->simple == (wp != 0)) return 0;
         s->simple = wp != 0;
         NMHDR_ nm = {}; nm.hwndFrom = h; nm.idFrom = id_of(h); nm.code = (UINT)SBN_SIMPLEMODECHANGE;
         send(s->notify, 0x004E, 0, (LPARAM)&nm);
         invalidate(h);
-        return TRUE;
+        return 0;
     }
     case 0x0400 + 10: {   /* SB_GETRECT */
         if (idx < 0 || idx >= (int)s->parts.size() || !lp) return FALSE;

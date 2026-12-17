@@ -421,7 +421,10 @@ bool add_buttons(toolbar *t, int at, int n, const BYTE *src, bool ansi)
         }
         button b;
         b.image = tb.iBitmap; b.id = tb.idCommand; b.state = tb.fsState; b.style = tb.fsStyle; b.data = tb.dwData;
-        if (tb.iString != -1 && (ULONG_PTR)tb.iString >= 0x10000) { b.text = text_in((const void *)tb.iString, ansi); b.has_text = true; }
+        if (is_sep(b)) {   /* Win11 26100: a separator keeps no string; a negative width becomes the default */
+            if (b.image < 0) b.image = SEPARATOR_WIDTH;
+            b.str = -1;
+        } else if (tb.iString != -1 && (ULONG_PTR)tb.iString >= 0x10000) { b.text = text_in((const void *)tb.iString, ansi); b.has_text = true; }
         else b.str = tb.iString;
         t->buttons.insert(t->buttons.begin() + at + k, b);
         tooltip_add(t, t->buttons[(size_t)(at + k)]);

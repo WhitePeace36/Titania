@@ -352,11 +352,11 @@ HRESULT File::relocate(std::vector<uint32_t> &secs, size_t k, uint32_t mark)
     return S_OK;
 }
 
-HRESULT File::create(Backing *b, int version)
+HRESULT File::create(Backing *b, int version, bool keep_tail)
 {
     bk = b; writable = true;
     shift = version == 4 ? 12 : 9; ss = 1u << shift; per = ss / 4; mini_cutoff = 4096;
-    HRESULT hr = b->set_size(0);
+    HRESULT hr = keep_tail ? S_OK : b->set_size(0);
     if (hr < 0) return hr;
     fat.assign(per, FREESECT); fat[0] = FATSECT;
     fat_secs = { 0 }; difat_secs.clear(); minifat.clear(); minifat_secs.clear();
@@ -371,7 +371,10 @@ HRESULT File::create(Backing *b, int version)
     tree_dirty.clear();
     hdr_dirty = true;
     chains.clear();
-    return flush();
+    no_trim = keep_tail;
+    hr = flush();
+    no_trim = false;
+    return hr;
 }
 
 /* ------------------------------------------------------------------ File: chains, allocation */
@@ -911,7 +914,7 @@ HRESULT File::flush()
     disk_used.clear();
     free_hint = 0;
     /* the file ends after its last used sector (what the old version used beyond it is free now) */
-    if (have > want) bk->set_size(want);
+    if (have > want && !no_trim) bk->set_size(want);
     file_secs = last;
     return S_OK;
 }

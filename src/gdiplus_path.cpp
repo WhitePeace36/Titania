@@ -460,6 +460,7 @@ static WINAPI GpStatus tt_GdipAddPathPolygon(GpPath *p, const GpPointF *pts, INT
 {
     if (!gp_obj_valid(p, GP_KIND_PATH) || !pts || n < 3 || n > (1 << 20)) return InvalidParameter;
     if (!tt_mem_readable(pts, (size_t)n * sizeof(*pts))) return InvalidParameter;
+    if (pts[n - 1].X == pts[0].X && pts[n - 1].Y == pts[0].Y) n--;   /* Win11: a closing point equal to the first is dropped */
     add_closed(p, pts, n, PathPointTypeLine);
     return Ok;
 }
@@ -804,6 +805,8 @@ static WINAPI GpStatus tt_GdipWidenPath(GpPath *p, GpPen *pen, GpMatrix *m, REAL
 {
     if (!p || !pen || (m && !tt_mem_readable(m, sizeof(*m)))) return InvalidParameter;
     if (p->pts.empty()) return OutOfMemory;   /* Windows */
+    GpMatrix inv;
+    if (m && !invert(*m, inv)) return OutOfMemory;   /* Win11: a singular matrix fails and leaves the path */
     FpMaskGuard fp_guard;
     /* UnitPixel pens widen in device space (after m); UnitWorld pens widen in world space (before m) */
     bool world_pen = pen->unit != UnitPixel;

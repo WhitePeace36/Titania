@@ -1029,7 +1029,7 @@ static WINAPI BOOL tt_MapDialogRect(HWND h, RECT *r)
 {
     dlg_ref dr = info(h);
     dialog *d = dr.get();
-    if (!d) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (!d) { tt_set_last_error(is_window(h) ? 1420 /* ERROR_WINDOW_NOT_DIALOG */ : ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     if (!r) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     r->left = dlu_x(d, r->left); r->right = dlu_x(d, r->right);
     r->top = dlu_y(d, r->top); r->bottom = dlu_y(d, r->bottom);

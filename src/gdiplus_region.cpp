@@ -618,16 +618,23 @@ static WINAPI GpStatus tt_GdipCloneRegion(GpRegion *r, GpRegion **out)
 static WINAPI GpStatus tt_GdipDeleteRegion(GpRegion *r) { if (!gp_obj_unreg(r, GP_KIND_REGION)) return InvalidParameter; delete r; return Ok; }
 static WINAPI GpStatus tt_GdipSetInfinite(GpRegion *r) { if (!r) return InvalidParameter; r->t = rn_infinite(); return Ok; }
 static WINAPI GpStatus tt_GdipSetEmpty(GpRegion *r) { if (!r) return InvalidParameter; r->t = rn_empty(); return Ok; }
+/* Win11 normalises a negative rectangle combined into a region (unlike a clip rectangle, which then clips everything) */
+static RTree rect_leaf(REAL x, REAL y, REAL w, REAL h)
+{
+    if (w < 0) { x += w; w = -w; }
+    if (h < 0) { y += h; h = -h; }
+    return rn_rect(x, y, w, h);
+}
 static WINAPI GpStatus tt_GdipCombineRegionRect(GpRegion *r, const GpRectF *rc, INT mode)
 {
     if (!r || !rc || !mode_ok(mode)) return InvalidParameter;
-    r->t = rn_combine(r->t, rn_rect(rc->X, rc->Y, rc->Width, rc->Height), mode, true);
+    r->t = rn_combine(r->t, rect_leaf(rc->X, rc->Y, rc->Width, rc->Height), mode, true);
     return Ok;
 }
 static WINAPI GpStatus tt_GdipCombineRegionRectI(GpRegion *r, const GpRect *rc, INT mode)
 {
     if (!r || !rc || !mode_ok(mode)) return InvalidParameter;
-    r->t = rn_combine(r->t, rn_rect((REAL)rc->X, (REAL)rc->Y, (REAL)rc->Width, (REAL)rc->Height), mode, true);
+    r->t = rn_combine(r->t, rect_leaf((REAL)rc->X, (REAL)rc->Y, (REAL)rc->Width, (REAL)rc->Height), mode, true);
     return Ok;
 }
 static WINAPI GpStatus tt_GdipCombineRegionPath(GpRegion *r, GpPath *p, INT mode)

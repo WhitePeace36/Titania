@@ -327,7 +327,7 @@ LRESULT WINAPI trackbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x0400 + 7: {   /* TBM_SETRANGEMIN */
         bool ch = t->lo != (LONG)lp;
-        t->lo = (LONG)lp; if (t->pos < t->lo) t->pos = t->lo;
+        t->lo = (LONG)lp; clamp(t);   /* above the max too: 165 in 103..50 rests at 103 (Win11 26100) */
         update_page(t);
         if (ch && (tb_style(t) & TBS_AUTOTICKS)) recalc_tics(t);
         if (wp) { update_thumb(t); invalidate(h); }

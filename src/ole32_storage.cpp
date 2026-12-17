@@ -683,10 +683,13 @@ public:
     }
     ElemRef child(uint32_t n) { ElemRef r; r.in = me; r.tree = vt; r.node = n; r.gen = vt->gen(n); return r; }
 
+    /* Windows takes an empty element name where it names a storage or is looked up (Win11 26100: CreateStorage(L"")
+     * succeeds, RenameElement(x, L"") of a missing x is FILENOTFOUND); CreateStream(L"") stays INVALIDNAME */
+    static bool elem_name_ok(const ustr &n) { return n.empty() || cfb::name_valid(n); }
     HRESULT create_elem(const WCHAR *name, DWORD m, uint8_t type, uint32_t *out)
     {
         ustr nm = wstr(name);
-        if (!cfb::name_valid(nm)) return cfb::STG_E_INVALIDNAME;
+        if (!elem_name_ok(nm)) return cfb::STG_E_INVALIDNAME;
         bool ro = !can_write(mode) && !(mode & STGM_TRANSACTED);
         uint32_t n;
         HRESULT hr;
@@ -740,7 +743,7 @@ public:
         if (r1 || r2) return cfb::STG_E_INVALIDPARAMETER;
         if (!out) return cfb::STG_E_INVALIDPOINTER;
         *out = nullptr;
-        if (!name || !cfb::name_valid(wstr(name))) return cfb::STG_E_INVALIDNAME;   /* Win11: before the mode */
+        if (!name || !elem_name_ok(wstr(name))) return cfb::STG_E_INVALIDNAME;   /* Win11: before the mode */
         Lock l(doc);
         if (doc->simple) return cfb::STG_E_INVALIDFUNCTION;
         HRESULT hr = child_mode(m, true, true);
@@ -1032,7 +1035,7 @@ public:
     {
         if (!from || !to) return cfb::STG_E_INVALIDNAME;
         ustr nt = wstr(to);
-        if (!cfb::name_valid(nt)) return cfb::STG_E_INVALIDNAME;
+        if (!elem_name_ok(wstr(from)) || !elem_name_ok(nt)) return cfb::STG_E_INVALIDNAME;   /* an over-long old name too */
         Lock l(doc);
         if (!valid()) return cfb::STG_E_REVERTED;
         if (doc->simple) return cfb::STG_E_INVALIDFUNCTION;
@@ -1503,7 +1506,7 @@ static WINAPI HRESULT tt_StgCreateDocfileOnILockBytes(ILockBytes *lb, DWORD mode
     Doc *doc = new (std::nothrow) Doc();
     if (!doc) return cfb::STG_E_INSUFFICIENTMEMORY;
     doc->bk = std::move(b);
-    if ((hr = doc->file.create(doc->bk.get(), 3)) < 0) { doc->bk.reset(); delete doc; return hr; }
+    if ((hr = doc->file.create(doc->bk.get(), 3, (mode & STGM_TRANSACTED) != 0)) < 0) { doc->bk.reset(); delete doc; return hr; }
     *out = make_root(doc, mode);
     return S_OK;
 }

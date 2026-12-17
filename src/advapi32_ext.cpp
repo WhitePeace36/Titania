@@ -55,6 +55,7 @@ constexpr LONG ST_OBJECT_NAME_COLLISION_  = (LONG)0xC0000035L;
 constexpr LONG ST_NO_SUCH_PRIVILEGE_      = (LONG)0xC0000060L;
 constexpr LONG ST_NONE_MAPPED_            = (LONG)0xC0000073L;
 constexpr LONG ST_INVALID_INFO_CLASS_     = (LONG)0xC0000003L;
+constexpr LONG ST_INVALID_SERVER_STATE_   = (LONG)0xC00000DCL;
 
 constexpr DWORD LSA_POL_VIEW_LOCAL_INFO_     = 0x00000001u;
 constexpr DWORD LSA_POL_VIEW_AUDIT_INFO_     = 0x00000002u;
@@ -382,7 +383,7 @@ static bool resolve_trustee_sid_a(const TRUSTEE_A_E *t, sid_buf &out)
 pthread_mutex_t lsa_ext_lock = PTHREAD_MUTEX_INITIALIZER;
 
 struct lsa_policy_state {
-    bool audit_enabled = false;
+    bool audit_enabled = true;   /* Win11 26100 default: AuditingMode TRUE */
     std::vector<DWORD> audit_options;
     DWORD server_role = 3; /* PolicyServerRolePrimary */
     bool audit_shut_down = false;
@@ -2117,6 +2118,29 @@ static bool domain_sid_of(const sid_buf &s, sid_buf &dom_out, DWORD &rid_out)
     return true;
 }
 
+struct lsa_dom_ref { std::u16string name; sid_buf sid{}; DWORD sid_sz = 0; };
+static LONG lsa_dom_index(std::vector<lsa_dom_ref> &doms, const std::u16string &name, const sid_buf &dsid)
+{
+    for (size_t j = 0; j < doms.size(); j++)
+        if (to_lower_u16(doms[j].name) == to_lower_u16(name) && sid_eq(doms[j].sid.b, dsid.b)) return (LONG)j;
+    doms.push_back({ name, dsid, sid_len(dsid.b) });
+    return (LONG)doms.size() - 1;
+}
+/* lsass resolves well-known names/SIDs (SidTypeWellKnownGroup) before the BUILTIN and account domains, so their
+ * domains come first in the referenced-domain list (Win11: BUILTIN\Administrators, SYSTEM -> NT AUTHORITY 0, BUILTIN 1) */
+template <class Item> static void lsa_assign_domains(std::vector<Item> &items, std::vector<lsa_dom_ref> &doms)
+{
+    for (int pass = 0; pass < 2; pass++)
+        for (Item &it : items)
+            if (it.mapped && (it.use == 5) == (pass == 0)) it.dom_idx = lsa_dom_index(doms, it.dname, it.dsid);
+}
+/* a handle without POLICY_LOOKUP_NAMES: Win11 lookups fail with STATUS_INVALID_SERVER_STATE, not ACCESS_DENIED */
+static LONG lsa_lookup_access(HANDLE pol)
+{
+    LONG st = lsa_check_policy_ext(pol, LSA_POL_LOOKUP_NAMES_);
+    return st == ST_ACCESS_DENIED_ ? ST_INVALID_SERVER_STATE_ : st;
+}
+
 static LONG lsa_lookup_names_common(HANDLE pol, ULONG count, const LSA_US_ *names,
                                     LSA_REF_DOMAINS_ **domains_out, void **sids_out, bool v2)
 {
@@ -2125,7 +2149,7 @@ static LONG lsa_lookup_names_common(HANDLE pol, ULONG count, const LSA_US_ *name
         return ST_INVALID_PARAMETER_;
     *domains_out = nullptr;
     *sids_out = nullptr;
-    LONG st = lsa_check_policy_ext(pol, LSA_POL_LOOKUP_NAMES_);
+    LONG st = lsa_lookup_access(pol);
     if (st) return st;
     if (count == 0 || count > 4096 || !names || !tt_mem_readable(names, (size_t)count * sizeof(LSA_US_)))
         return ST_INVALID_PARAMETER_;
@@ -2137,14 +2161,11 @@ static LONG lsa_lookup_names_common(HANDLE pol, ULONG count, const LSA_US_ *name
         DWORD sid_sz = 0;
         DWORD rid = 0;
         LONG dom_idx = -1;
-    };
-    struct dom_entry {
-        std::u16string name;
-        sid_buf sid{};
-        DWORD sid_sz = 0;
+        std::u16string dname;
+        sid_buf dsid{};
     };
     std::vector<res_item> items(count);
-    std::vector<dom_entry> doms;
+    std::vector<lsa_dom_ref> doms;
     ULONG mapped_cnt = 0;
 
     for (ULONG i = 0; i < count; i++) {
@@ -2157,25 +2178,12 @@ static LONG lsa_lookup_names_common(HANDLE pol, ULONG count, const LSA_US_ *name
             items[i].mapped = true;
             items[i].use = use;
             items[i].sid_sz = sid_len(items[i].sid.b);
-            sid_buf dsid{};
-            domain_sid_of(items[i].sid, dsid, items[i].rid);
-            std::u16string dname((const char16_t *)dom_buf, dl);
-            LONG found = -1;
-            for (size_t j = 0; j < doms.size(); j++) {
-                if (to_lower_u16(doms[j].name) == to_lower_u16(dname) &&
-                    sid_eq(doms[j].sid.b, dsid.b)) {
-                    found = (LONG)j;
-                    break;
-                }
-            }
-            if (found < 0) {
-                found = (LONG)doms.size();
-                doms.push_back({ std::move(dname), dsid, sid_len(dsid.b) });
-            }
-            items[i].dom_idx = found;
+            domain_sid_of(items[i].sid, items[i].dsid, items[i].rid);
+            items[i].dname.assign((const char16_t *)dom_buf, dl);
             mapped_cnt++;
         }
     }
+    lsa_assign_domains(items, doms);
 
     /* Pack LSA_REFERENCED_DOMAIN_LIST */
     size_t dom_sz = sizeof(LSA_REF_DOMAINS_) + doms.size() * sizeof(LSA_TRUST_INFO_);
@@ -2253,7 +2261,7 @@ static WINAPI LONG tt_LsaLookupSids(HANDLE pol, ULONG count, void **sids, LSA_RE
         return ST_INVALID_PARAMETER_;
     *domains_out = nullptr;
     *names_out = nullptr;
-    LONG st = lsa_check_policy_ext(pol, LSA_POL_LOOKUP_NAMES_);
+    LONG st = lsa_lookup_access(pol);
     if (st) return st;
     if (count == 0 || count > 4096 || !sids || !tt_mem_readable(sids, (size_t)count * sizeof(void *)))
         return ST_INVALID_PARAMETER_;
@@ -2266,14 +2274,11 @@ static WINAPI LONG tt_LsaLookupSids(HANDLE pol, ULONG count, void **sids, LSA_RE
         int use = 8 /* SidTypeUnknown */;
         std::u16string name;
         LONG dom_idx = -1;
-    };
-    struct dom_entry {
-        std::u16string name;
-        sid_buf sid{};
-        DWORD sid_sz = 0;
+        std::u16string dname;
+        sid_buf dsid{};
     };
     std::vector<item> items(count);
-    std::vector<dom_entry> doms;
+    std::vector<lsa_dom_ref> doms;
     ULONG mapped_cnt = 0;
 
     for (ULONG i = 0; i < count; i++) {
@@ -2289,28 +2294,16 @@ static WINAPI LONG tt_LsaLookupSids(HANDLE pol, ULONG count, void **sids, LSA_RE
             items[i].name.assign((const char16_t *)nbuf, nl);
             sid_buf sb{};
             memcpy(sb.b, s, sid_len(s));
-            sid_buf dsid{};
             DWORD rid = 0;
-            domain_sid_of(sb, dsid, rid);
-            std::u16string dname((const char16_t *)dbuf, dl);
-            LONG found = -1;
-            for (size_t j = 0; j < doms.size(); j++) {
-                if (to_lower_u16(doms[j].name) == to_lower_u16(dname) && sid_eq(doms[j].sid.b, dsid.b)) {
-                    found = (LONG)j;
-                    break;
-                }
-            }
-            if (found < 0) {
-                found = (LONG)doms.size();
-                doms.push_back({ std::move(dname), dsid, sid_len(dsid.b) });
-            }
-            items[i].dom_idx = found;
+            domain_sid_of(sb, items[i].dsid, rid);
+            items[i].dname.assign((const char16_t *)dbuf, dl);
             mapped_cnt++;
         } else {
             char *ss = sid_string(s);
             if (ss) { items[i].name = utf8_to_u16(ss); free(ss); }
         }
     }
+    lsa_assign_domains(items, doms);
 
     size_t dom_sz = sizeof(LSA_REF_DOMAINS_) + doms.size() * sizeof(LSA_TRUST_INFO_);
     for (const auto &d : doms)
@@ -2464,7 +2457,8 @@ static WINAPI LONG tt_LsaRetrievePrivateData(HANDLE pol, LSA_US_ *key, LSA_US_ *
     if (!pol) return ST_INVALID_HANDLE_;
     if (!data_out || !tt_mem_writable(data_out, sizeof(void *))) return ST_INVALID_PARAMETER_;
     *data_out = nullptr;
-    LONG st = lsa_check_policy_ext(pol, LSA_POL_GET_PRIVATE_INFO_);
+    DWORD granted = 0;
+    LONG st = lsa_check_policy_ext(pol, 0, &granted);
     if (st) return st;
     std::u16string k;
     if (!read_lsa_us(key, k, false, &st)) return st;
@@ -2473,6 +2467,8 @@ static WINAPI LONG tt_LsaRetrievePrivateData(HANDLE pol, LSA_US_ *key, LSA_US_ *
     tt::ScopedLock lk(lsa_ext_lock);
     for (const auto &ep : g_lsa_priv_data) {
         if (ep->key_lower == kl) {
+            /* Windows opens the secret first: a missing one is OBJECT_NAME_NOT_FOUND whatever the policy access */
+            if (!(granted & LSA_POL_GET_PRIVATE_INFO_)) return ST_ACCESS_DENIED_;
             size_t n = ep->data.size();
             if (n > 0xFFFDu) return ST_INVALID_PARAMETER_;
             auto *us = (LSA_US_ *)tt_heap_alloc(sizeof(LSA_US_) + n + 2, true);

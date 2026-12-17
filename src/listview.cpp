@@ -466,8 +466,10 @@ struct listview : tt::ctl_base {
     COLORREF mark_color = 0;
     std::vector<lv_group> groups;      /* LVM_INSERTGROUP order */
     bool group_view = false, gl_dirty = true;
+    bool group_list = false;           /* Windows makes its group list at the first insert and frees it in LVM_REMOVEALLGROUPS */
     lv_layout gl;
-    LVGROUPMETRICS_ gm = { sizeof(LVGROUPMETRICS_), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    /* Win11 defaults: a 12-pixel top border, CLR_NONE borders */
+    LVGROUPMETRICS_ gm = { sizeof(LVGROUPMETRICS_), 0, 0, 12, 0, 0, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0, 0 };
 };
 DWORD lv_style(listview *v) { return style_of(v->hwnd); }
 int view(listview *v) { return (int)(lv_style(v) & LVS_TYPEMASK); }
@@ -1066,7 +1068,10 @@ int insert_item(listview *v, const LVITEMW_ *li, bool ansi)
     LVITEMW_ copy = copy_base_lvitem(li);
     if (copy.mask & LVIF_STATE) { st = copy.state; has_state = true; copy.mask &= ~LVIF_STATE; }
     apply_item(v, it, &copy, ansi);
-    if (li->mask & LVIF_GROUPID) it.group = li->iGroupId;   /* read only with the flag: older LVITEMs end before iGroupId */
+    if (li->mask & LVIF_GROUPID) {   /* read only with the flag: older LVITEMs end before iGroupId */
+        it.group = li->iGroupId;
+        if (it.group != I_GROUPIDNONE && it.group != I_GROUPIDCALLBACK && group_index(v, it.group) < 0) return -1;   /* Win11: no such group */
+    }
     if (has_state) {
         UINT non_sel = st & ~(UINT)(LVIS_FOCUSED | LVIS_SELECTED);
         if (non_sel & LVIS_STATEIMAGEMASK) it.state = (it.state & ~LVIS_STATEIMAGEMASK) | non_sel;
@@ -1212,7 +1217,9 @@ bool set_item(listview *v, const LVITEMW_ *li, bool ansi)
         lv_notify(v, &nm.hdr, LVN_ITEMCHANGED);
         if (v->dead) return true;
     }
-    if ((li->mask & LVIF_GROUPID) && valid(v, i) && v->items[(size_t)i].group != li->iGroupId) {
+    /* Win11 ignores a group that does not exist (and I_GROUPIDCALLBACK) here and still returns TRUE */
+    if ((li->mask & LVIF_GROUPID) && valid(v, i) && v->items[(size_t)i].group != li->iGroupId
+        && (li->iGroupId == I_GROUPIDNONE || group_index(v, li->iGroupId) >= 0)) {
         v->items[(size_t)i].group = li->iGroupId; v->gl_dirty = true;
         if (grouped(v)) { update_scroll(v); if (v->dead) return true; }
     }
@@ -1795,14 +1802,14 @@ void apply_group(lv_group &gr, const LVGROUP_ &g, bool full)
     if (g.mask & LVGF_TITLEIMAGE) gr.title_image = g.iTitleImage;
     if (g.mask & LVGF_EXTENDEDIMAGE) gr.ext_image = g.iExtendedImage;
 }
-/* LVM_INSERTGROUP(SORTED): the new index, -1 without an id or for an id in use */
+/* LVM_INSERTGROUP(SORTED): the new index; -1 without an id or for I_GROUPIDNONE / I_GROUPIDCALLBACK (Win11 takes an id in use) */
 int insert_group(listview *v, int at, const void *p, group_compare_t cmp = nullptr, void *data = nullptr)
 {
     LVGROUP_ g = {};
     size_t n = lvgroup_size(p, false);
     if (!n || owner_data(v)) return -1;
     memcpy(&g, p, n);
-    if (!(g.mask & LVGF_GROUPID) || group_index(v, g.iGroupId) >= 0) return -1;
+    if (!(g.mask & LVGF_GROUPID) || g.iGroupId == I_GROUPIDNONE || g.iGroupId == I_GROUPIDCALLBACK) return -1;
     lv_group gr; gr.id = g.iGroupId;
     apply_group(gr, g, n == sizeof g);
     if (cmp) {   /* before the first group that sorts after it; the callbacks may change the groups */
@@ -1812,11 +1819,11 @@ int insert_group(listview *v, int at, const void *p, group_compare_t cmp = nullp
             if (cmp(gr.id, other, data) < 0) { before = other; found = true; }
             if (v->dead) return -1;
         }
-        if (group_index(v, gr.id) >= 0) return -1;
         at = found ? group_index(v, before) : -1;
     }
     if (at < 0 || at > (int)v->groups.size()) at = (int)v->groups.size();
     v->groups.insert(v->groups.begin() + at, std::move(gr));
+    v->group_list = true;
     groups_changed(v);
     return at;
 }
@@ -1878,7 +1885,7 @@ int remove_group(listview *v, int id)
 }
 bool sort_groups(listview *v, group_compare_t cmp, void *data)
 {
-    if (!cmp) return false;
+    if (!cmp || !v->group_list) return false;   /* Win11: no group list yet, or freed by LVM_REMOVEALLGROUPS */
     std::vector<int> ids;
     for (const lv_group &g : v->groups) ids.push_back(g.id);
     bool ok = tt::merge_sort(ids.data(), ids.size(), [&](int a, int b) { return !v->dead && cmp(a, b, data) < 0; });
@@ -2113,6 +2120,7 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         int sub = 0;
         hi->iItem = hittest(v, hi->pt, &hi->flags, m == 0x1039 ? &sub : nullptr, m == 0x1039);
         if (m == 0x1039) hi->iSubItem = sub;
+        else if (wp == (WPARAM)-1 && hi->iItem < 0) hi->flags = LVHT_NOWHERE;   /* Win11: the group form reports no ABOVE / TOLEFT bits */
         return hi->iItem;
     }
     case 0x1013: if (!valid(v, (int)wp)) return FALSE; ensure_visible(v, (int)wp, lp != 0); return TRUE;   /* LVM_ENSUREVISIBLE */
@@ -2402,10 +2410,10 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x1099: return get_group(v, (int)wp, (void *)lp);                                    /* LVM_GETGROUPINFOBYINDEX */
     case 0x1096: return remove_group(v, (int)wp);                                             /* LVM_REMOVEGROUP */
     case 0x10A0:                                                                               /* LVM_REMOVEALLGROUPS: the items stay, without groups */
-        v->groups.clear();
+        v->groups.clear(); v->group_list = false;
         for (lv_item &it : v->items) if (it.group != I_GROUPIDCALLBACK) it.group = I_GROUPIDNONE;
         groups_changed(v);
-        return 0;
+        return 1;
     case 0x10A1: return group_index(v, (int)wp) >= 0;                                         /* LVM_HASGROUP */
     case 0x1098: return (LRESULT)v->groups.size();                                             /* LVM_GETGROUPCOUNT */
     case 0x105C: { int gi = group_index(v, (int)wp); return gi < 0 ? 0 : v->groups[(size_t)gi].state & (UINT)lp; }   /* LVM_GETGROUPSTATE */

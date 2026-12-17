@@ -777,6 +777,7 @@ static WINAPI NTSTATUS tt_RtlUpcaseUnicodeString(UNICODE_STRING *dst, const UNIC
 /* HASH_STRING_ALGORITHM_X65599 (0 = default, 1); case-insensitive hashes the upper-case form */
 static WINAPI NTSTATUS tt_RtlHashUnicodeString(const UNICODE_STRING *s, BOOLEAN ci, ULONG alg, ULONG *out)
 {
+    if (out && alg > 1) *out = 0;   /* Windows zeroes the hash for an unknown algorithm */
     if (!s || !out || alg > 1) return ST_INVALID_PARAMETER;
     ULONG h = 0;
     for (USHORT i = 0; i < s->Length / 2; i++) h = h * 65599 + (ci ? tt_upcase16_hot(s->Buffer[i]) : s->Buffer[i]);

@@ -152,10 +152,10 @@ static void test_strings_ext(void)
         CHECK(pRtlIntegerToUnicodeString(1234, 10, &u) == ST_OK && u.Length == 8 && !wcscmp(wb, L"1234"));
         CHECK(pRtlIntegerToUnicodeString(0, 2, &u) == ST_OK && u.Length == 2 && !wcscmp(wb, L"0"));
         u.MaximumLength = 8;                                                  /* 4 characters, no room for the NUL */
-        CHECK(pRtlIntegerToUnicodeString(1234, 10, &u) == ST_OVERFLOW && u.Length == 8);
+        CHECK(pRtlIntegerToUnicodeString(1234, 10, &u) == ST_OVERFLOW && u.Length == 2);   /* Length unchanged (Win11) */
         CHECK(pRtlIntegerToUnicodeString(1, 9, &u) == ST_INVALID);
         u.MaximumLength = sizeof wb;
-        CHECK(pRtlInt64ToUnicodeString(0xFFFFFFFFFull, 16, &u) == ST_OVERFLOW && u.Length == 18);
+        CHECK(pRtlInt64ToUnicodeString(0xFFFFFFFFFull, 16, &u) == ST_OVERFLOW && u.Length == 2);
         CHECK(pRtlInt64ToUnicodeString(0xABCDEFull, 16, &u) == ST_OK && !wcscmp(wb, L"ABCDEF"));
     }
     /* case mapping, comparisons, prefixes */

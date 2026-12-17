@@ -142,6 +142,23 @@ bool scalar_ok(USHORT vt)
     default: return false;
     }
 }
+/* VT_BYREF to a plain number: Windows writes the value it points at (Win11 26100 WriteMultiple accepts it) */
+bool byref_value(const PV &v, PV *out)
+{
+    USHORT b = v.vt & (USHORT)~VT_BYREF;
+    if (!(v.vt & VT_BYREF)) return false;
+    switch (b) {
+    case VT_I1: case VT_UI1: case VT_I2: case VT_UI2: case VT_BOOL: case VT_I4: case VT_UI4: case VT_R4: case VT_ERROR:
+    case VT_INT: case VT_UINT: case VT_I8: case VT_UI8: case VT_R8: case VT_CY: case VT_DATE: break;
+    default: return false;
+    }
+    size_t n = elem_size(b);
+    if (!v.punk || !tt_mem_readable(v.punk, n)) return false;
+    *out = PV{};
+    out->vt = b;
+    memcpy(&out->hVal, v.punk, n);
+    return true;
+}
 bool vt_ok(USHORT vt)
 {
     if (vt & VT_VECTOR) { USHORT b = vt & ~VT_VECTOR; return b != VT_EMPTY && b != VT_NULL && b != VT_BLOB && (scalar_ok(b) || b == VT_VARIANT); }
@@ -854,39 +871,46 @@ public:
         if (!spec || !in) return E_INVALIDARG;
         tt::ScopedLock l(lock);
         if (!writable()) return cfb::STG_E_ACCESSDENIED;
-        for (ULONG i = 0; i < n; i++) {
-            ULONG id;
-            if (spec[i].ulKind == PRSPEC_LPWSTR) {
-                if (!spec[i].lpwstr) return E_INVALIDARG;
-                if (!find_name(spec[i].lpwstr, &id)) {
-                    if (first < PID_FIRST_USABLE || first >= PID_LOCALE) return cfb::STG_E_INVALIDPARAMETER;
-                    for (id = first; id < PID_LOCALE && (props.count(id) || names.count(id)); id++) {}
-                    if (id >= PID_LOCALE) return cfb::STG_E_INVALIDPARAMETER;
-                    names[id] = wz(spec[i].lpwstr);
+        /* validate every entry first: Windows writes nothing when one of them is bad (Win11 26100) */
+        for (int pass = 0; pass < 2; pass++)
+            for (ULONG i = 0; i < n; i++) {
+                ULONG id;
+                if (spec[i].ulKind == PRSPEC_LPWSTR) {
+                    if (!spec[i].lpwstr) return E_INVALIDARG;
+                    if (!find_name(spec[i].lpwstr, &id)) {
+                        if (first < PID_FIRST_USABLE || first >= PID_LOCALE) return cfb::STG_E_INVALIDPARAMETER;
+                        if (!pass) id = PID_FIRST_USABLE;   /* a new name gets an ordinary ID */
+                        else {
+                            for (id = first; id < PID_LOCALE && (props.count(id) || names.count(id)); id++) {}
+                            if (id >= PID_LOCALE) return cfb::STG_E_INVALIDPARAMETER;
+                            names[id] = wz(spec[i].lpwstr);
+                        }
+                    }
+                } else if (spec[i].ulKind == PRSPEC_PROPID) id = spec[i].propid;
+                else return E_INVALIDARG;
+                PV v = in[i], ref;
+                if (byref_value(v, &ref)) v = ref;
+                if (id == PID_DICTIONARY || id == PID_BEHAVIOR || id == PID_ILLEGAL || id == PID_MODIFY_TIME || id == PID_SECURITY)
+                    return cfb::STG_E_INVALIDPARAMETER;
+                if (id == PID_CODEPAGE) {
+                    if (!pass && (v.vt != VT_I2 || !props.empty() || !names.empty())) return cfb::STG_E_INVALIDPARAMETER;
+                    if (pass) cp = (USHORT)v.iVal;
+                    continue;
                 }
-            } else if (spec[i].ulKind == PRSPEC_PROPID) id = spec[i].propid;
-            else return E_INVALIDARG;
-            const PV &v = in[i];
-            if (id == PID_DICTIONARY || id == PID_BEHAVIOR || id == PID_ILLEGAL || id == PID_MODIFY_TIME || id == PID_SECURITY)
-                return cfb::STG_E_INVALIDPARAMETER;
-            if (id == PID_CODEPAGE) {
-                if (v.vt != VT_I2 || !props.empty() || !names.empty()) return cfb::STG_E_INVALIDPARAMETER;
-                cp = (USHORT)v.iVal;
-                continue;
+                if (id == PID_LOCALE) {
+                    if (!pass && (v.vt != VT_UI4 || !props.empty())) return cfb::STG_E_INVALIDPARAMETER;
+                    if (pass) { locale = v.ulVal; have_locale = true; }
+                    continue;
+                }
+                if (!vt_ok(v.vt)) return cfb::STG_E_INVALIDPARAMETER;
+                if (!pass) continue;
+                PV c;
+                HRESULT hr = pv_copy(&c, &v);
+                if (hr < 0) return hr;
+                auto it = props.find(id);
+                if (it != props.end()) pv_clear(&it->second);
+                props[id] = c;
             }
-            if (id == PID_LOCALE) {
-                if (v.vt != VT_UI4 || !props.empty()) return cfb::STG_E_INVALIDPARAMETER;
-                locale = v.ulVal; have_locale = true;
-                continue;
-            }
-            if (!vt_ok(v.vt)) return cfb::STG_E_INVALIDPARAMETER;
-            PV c;
-            HRESULT hr = pv_copy(&c, &v);
-            if (hr < 0) return hr;
-            auto it = props.find(id);
-            if (it != props.end()) pv_clear(&it->second);
-            props[id] = c;
-        }
         return changed();
     }
     HRESULT WINAPI DeleteMultiple(ULONG n, const PROPSPEC_ *spec) override
@@ -900,7 +924,8 @@ public:
             if (spec[i].ulKind == PRSPEC_LPWSTR) { if (!spec[i].lpwstr) return E_INVALIDARG; if (!find_name(spec[i].lpwstr, &id)) continue; }
             else if (spec[i].ulKind == PRSPEC_PROPID) id = spec[i].propid;
             else return E_INVALIDARG;
-            if (id == PID_DICTIONARY || id == PID_CODEPAGE) return cfb::STG_E_INVALIDPARAMETER;
+            if (id == PID_DICTIONARY) return cfb::STG_E_INVALIDPARAMETER;
+            if (id == PID_CODEPAGE) continue;   /* Win11 26100: S_OK, the code page stays */
             auto it = props.find(id);
             if (it != props.end()) { pv_clear(&it->second); props.erase(it); }
         }
@@ -1064,7 +1089,6 @@ public:
         if (flags & ~(PROPSETFLAG_NONSIMPLE | PROPSETFLAG_ANSI | PROPSETFLAG_CASE_SENSITIVE)) return cfb::STG_E_INVALIDFLAG;
         if ((mode & 0x70) != STGM_SHARE_EXCLUSIVE || (mode & 3) != STGM_READWRITE || (mode & ~(0x73u | STGM_CREATE | STGM_TRANSACTED | STGM_DIRECT)))
             return cfb::STG_E_INVALIDFLAG;
-        if (fmtid == FMTID_UserDefinedProperties_ && (flags & PROPSETFLAG_NONSIMPLE)) return cfb::STG_E_INVALIDPARAMETER;
         ustr name = fmtid_name(fmtid);
         DWORD sm = STGM_READWRITE | STGM_SHARE_EXCLUSIVE;
         HRESULT hr;
@@ -1085,11 +1109,12 @@ public:
         bool keep = false;
         if (shared) {
             /* the two share a stream: creating one keeps the other */
-            if (stg->OpenStream((const WCHAR *)name.c_str(), nullptr, sm, 0, &s) >= 0) {
+            hr = stg->OpenStream((const WCHAR *)name.c_str(), nullptr, sm, 0, &s);
+            if (hr >= 0) {
                 PropStg probe(s, nullptr, fmtid, 0, STGM_READ);
                 if (probe.load() >= 0 && probe.found && !(mode & STGM_CREATE)) { s->Release(); return cfb::STG_E_FILEALREADYEXISTS; }
                 keep = true;
-            }
+            } else if (hr == cfb::STG_E_ACCESSDENIED) return hr;   /* the other set of the stream is open (Win11 26100) */
         }
         if (!s && (hr = stg->CreateStream((const WCHAR *)name.c_str(), sm | (mode & STGM_CREATE), 0, 0, &s)) < 0) return hr;
         PropStg *p = keep ? new_set(s, nullptr, fmtid, clsid, flags, mode, true) : new_set(s, nullptr, fmtid, clsid, flags, mode, false);

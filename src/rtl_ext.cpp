@@ -93,8 +93,8 @@ NTSTATUS int_to_char(uint64_t v, ULONG base, ULONG length, char *out)
     memcpy(out, p, copy);
     return ST_SUCCESS;
 }
-/* RtlIntegerToUnicodeString / RtlInt64ToUnicodeString: Length is set even when the text and its
- * NUL do not fit (STATUS_BUFFER_OVERFLOW) */
+/* RtlIntegerToUnicodeString / RtlInt64ToUnicodeString: Length stays unchanged when the text and its
+ * NUL do not fit (STATUS_BUFFER_OVERFLOW, Win11 26100) */
 NTSTATUS int_to_ustr(uint64_t v, ULONG base, UNICODE_STRING *s)
 {
     if (!valid_base(&base)) return ST_INVALID_PARAMETER;
@@ -104,11 +104,11 @@ NTSTATUS int_to_ustr(uint64_t v, ULONG base, UNICODE_STRING *s)
     char buf[66], *p = ulong_text(v, base, buf + sizeof buf);
     USHORT len = (USHORT)(buf + sizeof buf - 1 - p);
     USHORT byte_len = (USHORT)(len * 2);
-    s->Length = byte_len;
     if ((ULONG)byte_len + 2u > s->MaximumLength) return ST_BUFFER_OVERFLOW;
     if (!s->Buffer) return ST_ACCESS_VIOLATION;
     if (!tt_probe_write_range(s->Buffer, (size_t)byte_len + 2u, &pst)) return pst;
     for (USHORT i = 0; i <= len; i++) s->Buffer[i] = (WCHAR)(unsigned char)p[i];
+    s->Length = byte_len;
     return ST_SUCCESS;
 }
 
@@ -191,13 +191,13 @@ static WINAPI NTSTATUS tt_RtlAppendAsciizToString(STRING_ *dst, const char *src)
 static WINAPI NTSTATUS tt_RtlInitAnsiStringEx(STRING_ *s, const char *src)
 {
     if (!s) return ST_INVALID_PARAMETER;
+    s->Length = s->MaximumLength = 0; s->Buffer = (char *)src;   /* Windows: an empty string on NAME_TOO_LONG */
     if (src) {
         size_t n = 0;
         if (!tt_safe_strnlen(src, 1, 0xFFFF, &n)) return ST_ACCESS_VIOLATION;
         if (n > 0xFFFE) return ST_NAME_TOO_LONG;
         s->Length = (USHORT)n; s->MaximumLength = (USHORT)(n + 1);
-    } else s->Length = s->MaximumLength = 0;
-    s->Buffer = (char *)src;
+    }
     return ST_SUCCESS;
 }
 static WINAPI void tt_RtlFreeOemString(STRING_ *s) { if (s && s->Buffer) { tt_heap_free(s->Buffer); s->Buffer = NULL; s->Length = s->MaximumLength = 0; } }
@@ -212,7 +212,9 @@ static WINAPI NTSTATUS tt_RtlCharToInteger(const char *s, ULONG base, ULONG *val
 static WINAPI NTSTATUS tt_RtlUnicodeStringToInteger(const UNICODE_STRING *s, ULONG base, ULONG *value)
 {
     if (!s) return ST_ACCESS_VIOLATION;
-    return text_to_ulong(s->Buffer, s->Length / 2, base, value);
+    NTSTATUS st = text_to_ulong(s->Buffer, s->Length / 2, base, value);
+    if (st == ST_INVALID_PARAMETER && value) *value = 0;   /* bad base: Windows zeroes *value (RtlCharToInteger does not) */
+    return st;
 }
 static WINAPI NTSTATUS tt_RtlIntegerToChar(ULONG v, ULONG base, ULONG length, char *out) { return int_to_char(v, base, length, out); }
 static WINAPI NTSTATUS tt_RtlLargeIntegerToChar(const ULONGLONG *v, ULONG base, ULONG length, char *out)
@@ -274,12 +276,12 @@ static WINAPI BOOLEAN tt_RtlPrefixUnicodeString(const UNICODE_STRING *a, const U
 static WINAPI NTSTATUS tt_RtlInitUnicodeStringEx(UNICODE_STRING *s, const WCHAR *src)
 {
     if (!s) return ST_INVALID_PARAMETER;
+    s->Length = s->MaximumLength = 0; s->Buffer = (WCHAR *)src;   /* Windows: an empty string on NAME_TOO_LONG */
     if (src) {
         size_t n = tt_wcslen(src) * 2;
         if (n > 0xFFFC) return ST_NAME_TOO_LONG;
         s->Length = (USHORT)n; s->MaximumLength = (USHORT)(n + 2);
-    } else s->Length = s->MaximumLength = 0;
-    s->Buffer = (WCHAR *)src;
+    }
     return ST_SUCCESS;
 }
 /* flags: 1 RTL_DUPLICATE_UNICODE_STRING_NULL_TERMINATE, 2 ..._ALLOCATE_NULL_STRING (only with 1) */

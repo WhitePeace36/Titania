@@ -352,7 +352,8 @@ struct std_svc { const char *name, *display; DWORD type, start; bool running; co
 const std_svc builtins[] = {
     { "seclogon", "Secondary Logon", 0x20, 3, true, "C:\\windows\\system32\\svchost.exe -k netsvcs -p" },
     { "Winmgmt", "Windows Management Instrumentation", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k netsvcs -p" },
-    { "RpcSs", "Remote Procedure Call (RPC)", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k rpcss -p" },
+    { "RpcSs", "Remote Procedure Call (RPC)", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k rpcss -p", nullptr, nullptr,
+      0xC0 /* POWEREVENT | SESSIONCHANGE (Win11 26100) */ },
     { "EventLog", "Windows Event Log", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k LocalServiceNetworkRestricted -p", nullptr, "Event Log", 5 /* STOP | SHUTDOWN */,
       "This service manages events and event logs. It supports logging events, querying events, subscribing to events, archiving event logs, and managing event metadata. It can display events in both XML and plain text format. Stopping this service may compromise security and reliability of the system." },
     { "Spooler", "Print Spooler", 0x10, 3, false, "C:\\windows\\system32\\spoolsv.exe" },
@@ -677,8 +678,10 @@ bool view_of(const svc_handle &h, view &v)
         v.shared = run && (b.type & 0x20u) != 0;
         if (b.host) { status real = read_status(b.name); if (real.state != SVC_STOPPED) { v.st = real; v.st.type = b.type; v.shared = false; } }
         /* svchost split (Windows 10 1703+): a running shared service has its own svchost and reports
-         * OWN | SHARE (Windows 26100 EventLog: 0x30, oracle p13.scm.evlog_status) */
-        if (v.st.state != SVC_STOPPED && v.st.type == 0x20) v.st.type = 0x30;
+         * OWN | SHARE (Windows 26100 EventLog: 0x30, oracle p13.scm.evlog_status); the rpcss and DcomLaunch
+         * groups are never split (RpcSs reports 0x20) */
+        if (v.st.state != SVC_STOPPED && v.st.type == 0x20 && !strstr(b.binary, "-k rpcss") && !strstr(b.binary, "-k DcomLaunch"))
+            v.st.type = 0x30;
         return true;
     }
     config c;
@@ -1055,7 +1058,7 @@ static WINAPI BOOL tt_QueryServiceStatusEx(HANDLE h, int level, BYTE *buf, DWORD
     if (!tt_mem_writable(buf, 36)) { tt_set_last_error(487 /* ERROR_INVALID_ADDRESS */); return FALSE; }
     svc_handle s; view v;
     if (!service_of(h, s) || !view_of(s, v)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (!service_has(s, 4 /* SERVICE_QUERY_STATUS */)) return FALSE;
+    if (!service_has(s, 4 /* SERVICE_QUERY_STATUS */)) { *need = 0; return FALSE; }   /* Windows zeroes it */
     *need = 36;
     DWORD *st = (DWORD *)buf;
     fill_status(v.st, st);
