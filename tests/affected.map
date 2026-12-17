@@ -3006,3 +3006,9 @@ src/shlwapi.cpp           ^wave_1068_audit39_oom_siblings\b
 src/wic_convert.cpp       ^wave_1068_audit39_oom_siblings\b
 src/crt_locale.cpp        ^wave_1068_audit39_oom_siblings\b
 src/nls.cpp               ^wave_1068_audit39_oom_siblings\b
+# wave_1070: libevent IOCP listener: SO_UPDATE_ACCEPT_CONTEXT on a fresh socket keeps it usable for AcceptEx
+tests/wave_1070_libevent_cares_iocp.c ^wave_1070_libevent_cares_iocp\b
+src/ws2_32.cpp            ^wave_1070_libevent_cares_iocp\b
+src/ws2_32_sock.cpp       ^wave_1070_libevent_cares_iocp\b
+src/ws2_32_ext.cpp        ^wave_1070_libevent_cares_iocp\b
+src/ws2_32_internal.h     ^wave_1070_libevent_cares_iocp\b
