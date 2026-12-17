@@ -2185,6 +2185,7 @@ static void mf_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
         else if (SUCCEEDED(hv) && out.vt == VT_UI8) snprintf(val, sizeof(val), "%lX", H(out.uhVal.QuadPart >> 8));
         else if (SUCCEEDED(hv) && out.vt == VT_LPWSTR && out.pwszVal) w2a(out.pwszVal, 8, val, sizeof(val));
         int strcopy = out.vt == VT_LPWSTR && out.pwszVal != pv.pwszVal;
+        VARTYPE ovt = out.vt; /* PropVariantClear zeroes it */
         p_PropVariantClear(&out);
         HRESULT hq = S_FALSE;
         if (S4.eq && !S4.eq_shut && (d & 1)) {
@@ -2193,7 +2194,7 @@ static void mf_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
         }
         com_rel(ev);
         snprintf(v, vn, "event:%lu,v%d,c%lu:0:t%lu:ext%08lX,%08lX:st%08lX:val%08lX,%d,%s,%d:q%08lX,%d", H(et), vk, H(c & 7), H(gt), H(he),
-                 H(ext.Data1), H(gs), H(hv), out.vt, val, strcopy, H(hq), S4.eq_n);
+                 H(ext.Data1), H(gs), H(hv), ovt, val, strcopy, H(hq), S4.eq_n);
     } else if (op == 12) {
         if (!S4.eq || (S4.eq_shut && (a % 7) == 0)) {
             com_clear(&S4.eq);

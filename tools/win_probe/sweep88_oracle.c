@@ -1991,16 +1991,25 @@ static OVERLAPPED *ws_ov(int i, DWORD off)
     return &W5.ov[i];
 }
 
-/* Result of an overlapped call: 0 or a WSA error; a call still pending after 2 s is cancelled and its socket
- * closed (*s becomes INVALID_SOCKET) so the OVERLAPPED is free again; that reports 1. */
-static int ws_ovdone(BOOL ok, int err, SOCKET *s, int i, DWORD *bytes)
+/* Error of an overlapped call as logged: whether Windows completes it inline or returns WSA_IO_PENDING depends on
+ * timing, so both are 0. */
+static int ws_overr(BOOL ok)
+{
+    int e = ok ? 0 : p_WSAGetLastError();
+    return e == WSA_IO_PENDING ? 0 : e;
+}
+
+/* Result of an overlapped call queued on *s (the listener for AcceptEx) with ws_overr error err: 0 or a WSA error;
+ * a call still pending after 2 s is cancelled and *s closed (becomes INVALID_SOCKET) so the OVERLAPPED is free
+ * again; that reports 1. The shared listener is never closed (AcceptEx callers close their accept socket). */
+static int ws_ovdone(int err, SOCKET *s, int i, DWORD *bytes)
 {
     DWORD fl = 0;
     *bytes = 0;
-    if (!ok && err != WSA_IO_PENDING) return err;
+    if (err) return err;
     if (WaitForSingleObject(W5.ev[i], 2000) != WAIT_OBJECT_0) {
         CancelIoEx((HANDLE)*s, &W5.ov[i]);
-        ws_close(s);
+        if (s != &W5.lis) ws_close(s);
         WaitForSingleObject(W5.ev[i], 2000);
         return 1;
     }
@@ -2053,11 +2062,11 @@ static void ws_make_pair(uint32_t sendlen, int upd_a, int upd_c, char *o, size_t
     DWORD rcv = sendlen ? 16 : 0; /* AcceptEx with a receive buffer completes on the first data only */
     memset(W5.abuf, 0, sizeof(W5.abuf));
     BOOL ra = p_AcceptEx(W5.lis, a, W5.abuf, rcv, WS_ADDRLEN, WS_ADDRLEN, &got, ws_ov(0, 0));
-    int ea = ra ? 0 : p_WSAGetLastError();
+    int ea = ws_overr(ra);
     BOOL rc = p_ConnectEx(c, (const struct sockaddr *)&W5.lis_addr, sizeof(W5.lis_addr), sendlen ? sb : NULL, sendlen, NULL, ws_ov(1, 0));
-    int ec = rc ? 0 : p_WSAGetLastError();
-    int dc = ws_ovdone(rc, ec, &c, 1, &cb);
-    int da = ws_ovdone(ra, ea, &a, 0, &ab);
+    int ec = ws_overr(rc);
+    int dc = ws_ovdone(ec, &c, 1, &cb);
+    int da = ws_ovdone(ea, &W5.lis, 0, &ab);
     char sa[48] = "-";
     if (!da) {
         struct sockaddr *loc = NULL, *rem = NULL;
@@ -2171,6 +2180,7 @@ static void ws_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
         struct sockaddr_in6 from;
         memset(&from, 0, sizeof(from));
         BYTE rbuf[2048];
+        memset(rbuf, 0, sizeof(rbuf));
         WSABUF rb = { kRb[c % 4], (CHAR *)rbuf };
         WSAMSG rm;
         memset(&rm, 0, sizeof(rm));
@@ -2227,19 +2237,19 @@ static void ws_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
         uint32_t h;
         ws_recv_all(W5.c, 1 << 20, 0, &h); /* data still queued before the FIN */
         BOOL rd = p_DisconnectEx(W5.c, ws_ov(1, 0), reuse ? TF_REUSE_SOCKET : 0, 0);
-        int ed = rd ? 0 : p_WSAGetLastError();
-        int dd = ws_ovdone(rd, ed, &W5.c, 1, &n1);
+        int ed = ws_overr(rd);
+        int dd = ws_ovdone(ed, &W5.c, 1, &n1);
         snprintf(s1, sizeof(s1), "-");
         if (reuse && !dd && W5.c != INVALID_SOCKET) {
             /* a reused socket connects again (it stays bound) */
             SOCKET na = ws_sock(AF_INET, SOCK_STREAM);
             ws_close(&W5.a);
             BOOL ra = p_AcceptEx(W5.lis, na, W5.abuf, 0, WS_ADDRLEN, WS_ADDRLEN, &n2, ws_ov(0, 0));
-            int ea = ra ? 0 : p_WSAGetLastError();
+            int ea = ws_overr(ra);
             BOOL rc = p_ConnectEx(W5.c, (const struct sockaddr *)&W5.lis_addr, sizeof(W5.lis_addr), NULL, 0, NULL, ws_ov(1, 0));
-            int ec = rc ? 0 : p_WSAGetLastError();
+            int ec = ws_overr(rc);
             DWORD cb = 0, ab = 0;
-            int dc = ws_ovdone(rc, ec, &W5.c, 1, &cb), da = ws_ovdone(ra, ea, &na, 0, &ab);
+            int dc = ws_ovdone(ec, &W5.c, 1, &cb), da = ws_ovdone(ea, &W5.lis, 0, &ab);
             W5.a = na;
             snprintf(s1, sizeof(s1), "re:%d,%d:%d,%d", ec, dc, ea, da);
             if (dc || da) ws_close_pair();
@@ -2247,7 +2257,7 @@ static void ws_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
         } else {
             ws_close_pair();
         }
-        snprintf(v, vn, "disc:%d:%d,pv%X:%d,%d,%d:%s", reuse, rs, pv, rd, ed, dd, s1);
+        snprintf(v, vn, "disc:%d:%d,pv%X:%d,%d:%s", reuse, rs, pv, ed, dd, s1);
     } else if (op == 6) {
         static const long kMask[4] = { FD_READ | FD_WRITE | FD_CLOSE, FD_READ, FD_WRITE | FD_CLOSE, FD_OOB | FD_ACCEPT | FD_CONNECT };
         SOCKET tg = (a & 1) ? W5.a : W5.c, pe = (a & 1) ? W5.c : W5.a;
@@ -2327,16 +2337,16 @@ static void ws_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
         DWORD fl = (b >> 2) & 1 ? TF_WRITE_BEHIND : 0;
         if (!W5.file) { snprintf(v, vn, "tfile:nofile"); return; }
         BOOL rt = p_TransmitFile(tx, W5.file, nb, 0, ws_ov(1, off), (a & 6) ? &tb : NULL, fl);
-        int et = rt ? 0 : p_WSAGetLastError();
+        int et = ws_overr(rt);
         SOCKET txs = tx;
-        int dt = ws_ovdone(rt, et, &txs, 1, &n1);
+        int dt = ws_ovdone(et, &txs, 1, &n1);
         if (txs == INVALID_SOCKET) { if (tx == W5.a) W5.a = INVALID_SOCKET; else W5.c = INVALID_SOCKET; }
         DWORD body = off >= 1000 ? 0 : nb && nb < 1000 - off ? nb : 1000 - off;
         int want = (int)(tb.HeadLength + body + tb.TailLength);
         uint32_t h;
         int got = ws_recv_all(rx, want, 2000, &h);
-        snprintf(v, vn, "tfile:%lu,%lu,%lu,h%lu,t%lu,f%lX:%d,%d,%d,b%lu:%d/%d,%08lX", H(a & 1), H(nb), H(off), H(tb.HeadLength), H(tb.TailLength), H(fl),
-                 rt, et, dt, H(n1), got, want, H(h));
+        snprintf(v, vn, "tfile:%lu,%lu,%lu,h%lu,t%lu,f%lX:%d,%d,b%lu:%d/%d,%08lX", H(a & 1), H(nb), H(off), H(tb.HeadLength), H(tb.TailLength), H(fl),
+                 et, dt, H(n1), got, want, H(h));
         if (got >= want) { ws_recv_all(rx, 1 << 20, 0, &h); }
     } else if (op == 9) {
         static const int kOpt[10][2] = { { SOL_SOCKET, SO_RCVBUF }, { SOL_SOCKET, SO_SNDBUF }, { SOL_SOCKET, SO_LINGER }, { IPPROTO_TCP, TCP_NODELAY },
@@ -2442,23 +2452,23 @@ static void ws_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
             ws_lo6(&a6);
             r = k == 0 ? p_ConnectEx(s, (const struct sockaddr *)&W5.lis_addr, sizeof(W5.lis_addr), NULL, 0, NULL, ws_ov(1, 0))
                        : p_ConnectEx(s, (const struct sockaddr *)&a6, sizeof(a6), NULL, 0, NULL, ws_ov(1, 0));
-            e = r ? 0 : p_WSAGetLastError();
-            dd = ws_ovdone(r, e, &s, 1, &n1);
+            e = ws_overr(r);
+            dd = ws_ovdone(e, &s, 1, &n1);
         } else if (k == 2) { /* AcceptEx on a socket that is not listening */
             r = p_AcceptEx(s, t, W5.abuf, 0, WS_ADDRLEN, WS_ADDRLEN, &n1, ws_ov(0, 0));
-            e = r ? 0 : p_WSAGetLastError();
-            dd = ws_ovdone(r, e, &s, 0, &n1);
+            e = ws_overr(r);
+            dd = ws_ovdone(e, &s, 0, &n1);
         } else if (k == 3) { /* address lengths below the minimum */
             r = p_AcceptEx(W5.lis, t, W5.abuf, 0, 8, 8, &n1, ws_ov(0, 0));
-            e = r ? 0 : p_WSAGetLastError();
-            dd = ws_ovdone(r, e, &t, 0, &n1);
+            e = ws_overr(r);
+            dd = ws_ovdone(e, &W5.lis, 0, &n1);
         } else { /* SO_UPDATE_ACCEPT_CONTEXT on a socket that was never accepted */
             r = p_setsockopt(t, SOL_SOCKET, SO_UPDATE_ACCEPT_CONTEXT, (const char *)&W5.lis, sizeof(SOCKET)) == 0;
             e = r ? 0 : p_WSAGetLastError();
         }
         ws_close(&s);
         ws_close(&t);
-        snprintf(v, vn, "ctxerr:%d:%d,%d,%d", k, r, e, dd);
+        snprintf(v, vn, "ctxerr:%d:%d,%d", k, e, dd);
     } else {
         SOCKET s = ws_sock(AF_INET, SOCK_STREAM);
         if (s == INVALID_SOCKET) { snprintf(v, vn, "nbconn:nosock"); return; }
