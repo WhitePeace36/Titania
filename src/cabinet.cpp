@@ -2577,7 +2577,17 @@ static WINAPI BOOL tt_Decompress(void *DecompressorHandle, const void *Compresse
     /* a raw stream does not record its size: decode into the caller's buffer; if it is too small (or a size
      * query), count the whole output without storing it to report the size needed */
     if (UncompressedBuffer) {
-        if (!tt_mem_writable(UncompressedBuffer, (size_t)UncompressedBufferSize)) {
+        /* a large scratch buffer: count first and probe only what the decode will write (each decoder writes
+         * below its final o.n), so untouched pages stay unfaulted, as on Windows */
+        size_t probe = (size_t)UncompressedBufferSize;
+        if (probe > 1024 * 1024) {
+            OutBuf c{nullptr, 0, probe < COMP_MAX_IO_SIZE ? probe : COMP_MAX_IO_SIZE};
+            DWORD cerr = 0;
+            /* output reaching the count cap (> 256 MiB) may run past it in the real decode: probe all */
+            if (decompress_raw_algo(obj->algo, in, (size_t)CompressedDataSize, c, &cerr) ||
+                cerr != COMP_ERR_NOT_ENOUGH_MEMORY) probe = c.n;
+        }
+        if (probe && !tt_mem_writable(UncompressedBuffer, probe)) {
             tt_set_last_error(COMP_ERR_NOACCESS);
             return FALSE;
         }

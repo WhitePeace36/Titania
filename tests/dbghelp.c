@@ -1503,6 +1503,16 @@ static void test_cabinet_compress(void)
                     usz_h = 0; SetLastError(0);
                     CHECK(!pDecompress(hxr15, xp15, sizeof(xp15), NULL, 0, &usz_h) && GetLastError() == ERROR_INSUFFICIENT_BUFFER &&
                           usz_h == 0x100004);
+                    /* a 16 MiB scratch buffer with only the pages the output needs committed: raw decode touches
+                     * only what it writes, so the reserved tail is never probed */
+                    BYTE *scr = (BYTE *)VirtualAlloc(NULL, 16u << 20, MEM_RESERVE, PAGE_READWRITE);
+                    CHECK(scr && VirtualAlloc(scr, 0x101000, MEM_COMMIT, PAGE_READWRITE) == scr);
+                    if (scr) {
+                        usz_h = 0; SetLastError(0);
+                        CHECK(pDecompress(hxr15, xp15, sizeof(xp15), scr, 16u << 20, &usz_h) && usz_h == 0x100004 &&
+                              scr[0] == 'A' && scr[0x100003] == 'A');
+                        VirtualFree(scr, 0, MEM_RELEASE);
+                    }
                     pCloseD(hxr15);
                 }
                 CHECK(pMemInfo && pMemInfo(GetCurrentProcess(), &pm1, sizeof pm1) &&
