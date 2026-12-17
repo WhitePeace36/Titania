@@ -2983,3 +2983,10 @@ src/crypt_keys.cpp        ^(crypt32|wave_1061_wine_conf_crypt32)\b
 src/crypt32.cpp           ^(crypt32|wave_1061_wine_conf_crypt32)\b
 src/cryptnet.cpp          ^(wintrust_cryptnet|wave_1061_wine_conf_crypt32)\b
 src/crypt_msg.cpp         ^(crypt32|authenticode|wave_1061_wine_conf_crypt32)\b
+# wave_1069: BO4 live run: WMI association classes on SELECT, KUSER MitigationPolicies/SharedDataFlags, Session Manager\kernel values, per-thread relay ring
+tests/wave_1069_bo4_wmi_kuser_diag.c ^wave_1069_bo4_wmi_kuser_diag\b
+src/wmi.cpp               ^(wmi|game_p0_540|wave_1069_bo4_wmi_kuser_diag)\b
+src/kuser.cpp             ^(kernelext|ntdll|wave_1069_bo4_wmi_kuser_diag)\b
+gen/skeleton.txt          ^(registry|skeleton|wave_1069_bo4_wmi_kuser_diag)\b
+src/loader.cpp            ^(ntdll|unixcall|process|wave_1069_bo4_wmi_kuser_diag)\b
+src/ntdll.cpp             ^(registry|wave_1069_bo4_wmi_kuser_diag)\b

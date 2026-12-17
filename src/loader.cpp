@@ -4799,6 +4799,22 @@ extern int tt_relay_ring_on;
 namespace {
 struct relay_ring { uint64_t idx; const char *names[4096]; uint32_t tids[4096]; };
 relay_ring *relay;
+/* the thread's own last calls as well, which busy siblings cannot evict from the shared ring (BO4: spinning network
+ * threads overwrote all 4096 slots within 25 ms before the guard thread's exit). Initial-exec TLS of the executable:
+ * the trampolines reach it at a fixed offset from the host thread pointer (%fs x64, %gs i386), no call, no lock. */
+enum { RELAY_MINE = 128 };
+struct relay_tring { uint32_t idx; const char *names[RELAY_MINE]; };
+thread_local relay_tring relay_mine __attribute__((tls_model("initial-exec")));
+intptr_t relay_mine_off()
+{
+    uintptr_t tp;
+#ifdef __x86_64__
+    __asm__("mov %%fs:0, %0" : "=r"(tp));
+#else
+    __asm__("mov %%gs:0, %0" : "=r"(tp));
+#endif
+    return (intptr_t)((uintptr_t)&relay_mine - tp);
+}
 int relay_on = -1;
 /* a DLL name for relay_entry, kept for the process: one copy per name */
 const char *relay_intern(const char *dll)
@@ -5055,8 +5071,10 @@ static void *relay_wrap(void *target, const char *dll, const char *name, WORD or
     if (name) snprintf(label, sizeof label, "%s!%s", dll, name); else snprintf(label, sizeof label, "%s!#%u", dll, ordinal_or(ord));
     if (relay_noise(label)) return target;
     relay_slot sl;
-    if (!relay_alloc_slot(80, &sl)) return target;
+    if (!relay_alloc_slot(128, &sl)) return target;
     const char *n = strdup(label);
+    const int32_t mine = (int32_t)relay_mine_off();   /* thread-pointer relative: a small negative offset */
+    const int32_t mine_names = mine + (int32_t)offsetof(relay_tring, names);
     uint8_t *t = sl.rx;
     uint8_t *c = sl.w;
 #ifndef __x86_64__   /* x86: ring { u64 idx; names[4096] at 8; tids[4096] at 0x4008 } */
@@ -5070,10 +5088,15 @@ static void *relay_wrap(void *target, const char *dll, const char *name, WORD or
     *c++ = 0x64; *c++ = 0x8B; *c++ = 0x0D; imm32(0x24);                         /* mov ecx, fs:[0x24] (TEB thread id) */
     *c++ = 0x89; *c++ = 0x0C; *c++ = 0x85; imm32(ring + 0x4008);                /* mov [eax*4+tids], ecx */
     *c++ = 0xC7; *c++ = 0x04; *c++ = 0x85; imm32(ring + 8); imm32((uint32_t)(uintptr_t)n);   /* mov [eax*4+names], name */
+    *c++ = 0x65; *c++ = 0x8B; *c++ = 0x0D; imm32(0);                            /* mov ecx, gs:[0] (thread pointer) */
+    *c++ = 0xB8; imm32(1);                                                       /* mov eax, 1 */
+    *c++ = 0x0F; *c++ = 0xC1; *c++ = 0x81; imm32((uint32_t)mine);               /* xadd [ecx+mine.idx], eax */
+    *c++ = 0x83; *c++ = 0xE0; *c++ = RELAY_MINE - 1;                            /* and eax, 127 */
+    *c++ = 0xC7; *c++ = 0x84; *c++ = 0x81; imm32((uint32_t)mine_names); imm32((uint32_t)(uintptr_t)n);   /* mov [ecx+eax*4+mine.names], name */
     *c++ = 0x59; *c++ = 0x58;                                                   /* pop ecx; pop eax */
     *c++ = 0xE9; imm32((uint32_t)((uintptr_t)target - ((uintptr_t)t + (size_t)(c - sl.w) + 4))); /* jmp target */
     if (!relay_commit_slot(sl)) return target;
-    relay_cache_add(relay_entry{ target, t, relay_intern(dll), 80 });
+    relay_cache_add(relay_entry{ target, t, relay_intern(dll), 128 });
     return t;
 #endif
     auto imm64 = [&](uint64_t v) { memcpy(c, &v, 8); c += 8; };
@@ -5086,10 +5109,16 @@ static void *relay_wrap(void *target, const char *dll, const char *name, WORD or
     *c++ = 0x45; *c++ = 0x89; *c++ = 0x94; *c++ = 0x83; *c++ = 0x08; *c++ = 0x80; *c++ = 0; *c++ = 0;              /* mov [r11 + rax*4 + 0x8008], r10d */
     *c++ = 0x49; *c++ = 0xBA; imm64((uint64_t)(uintptr_t)n);                     /* mov r10, name */
     *c++ = 0x4D; *c++ = 0x89; *c++ = 0x54; *c++ = 0xC3; *c++ = 0x08;             /* mov [r11 + rax*8 + 8], r10 */
+    auto disp32 = [&](int32_t v) { memcpy(c, &v, 4); c += 4; };
+    *c++ = 0x64; *c++ = 0x4C; *c++ = 0x8B; *c++ = 0x1C; *c++ = 0x25; disp32(0);  /* mov r11, fs:[0] (thread pointer) */
+    *c++ = 0xB8; *c++ = 1; *c++ = 0; *c++ = 0; *c++ = 0;                         /* mov eax, 1 */
+    *c++ = 0x41; *c++ = 0x0F; *c++ = 0xC1; *c++ = 0x83; disp32(mine);             /* xadd [r11+mine.idx], eax */
+    *c++ = 0x83; *c++ = 0xE0; *c++ = RELAY_MINE - 1;                             /* and eax, 127 */
+    *c++ = 0x4D; *c++ = 0x89; *c++ = 0x94; *c++ = 0xC3; disp32(mine_names);       /* mov [r11 + rax*8 + mine.names], r10 */
     *c++ = 0x49; *c++ = 0xBB; imm64((uint64_t)(uintptr_t)target);               /* mov r11, target */
     *c++ = 0x41; *c++ = 0xFF; *c++ = 0xE3;                                       /* jmp r11 */
     if (!relay_commit_slot(sl)) return target;
-    relay_cache_add(relay_entry{ target, t, relay_intern(dll), 80 });
+    relay_cache_add(relay_entry{ target, t, relay_intern(dll), 128 });
     return t;
 }
 /* TITANIA_RELAY=1 for ntdll's system call table (syscall.cpp stubs_init): the stubs' builtins through the relay */
@@ -5109,6 +5138,8 @@ void tt_relay_note(const char *name)
     /* the owner first, then the name with release: a dump that sees the name sees its thread */
     __atomic_store_n(&r->tids[k], (uint32_t)syscall(SYS_gettid), __ATOMIC_RELAXED);
     __atomic_store_n(&r->names[k], name, __ATOMIC_RELEASE);
+    uint32_t j = __atomic_fetch_add(&relay_mine.idx, 1, __ATOMIC_RELAXED) & (RELAY_MINE - 1);
+    __atomic_store_n(&relay_mine.names[j], name, __ATOMIC_RELAXED);
 }
 static size_t relay_append_str(char *buf, size_t cap, size_t pos, const char *s)
 {
@@ -5137,24 +5168,10 @@ static void relay_write_line(int fd, uint32_t caller_tid, const char *text, size
     out[p++] = '\n';
     if (write(fd, out, p) < 0) {}
 }
-/* thread tid's most recent relayed calls (at most n), without the very frequent ones, after head.
- * Async-signal-safe (fixed stack buffers, write(2) only): called from fatal crash / __fastfail handlers
- * where glibc malloc/heap may already be corrupted. */
-static void relay_dump_tid(uint32_t tid, int n, const char *head)
+/* picked (newest first) as lines after head, oldest first. Async-signal-safe (fixed stack buffers, write(2) only):
+ * called from fatal crash / __fastfail handlers where glibc malloc/heap may already be corrupted. */
+static void relay_print(const char *const *picked, int npicked, const char *head)
 {
-    enum { MAX_PICK = 300 };
-    relay_ring *r = __atomic_load_n(&relay, __ATOMIC_ACQUIRE);
-    if (!r || n <= 0) return;
-    if (n > MAX_PICK) n = MAX_PICK;
-    uint64_t end = __atomic_load_n(&r->idx, __ATOMIC_ACQUIRE);
-    const char *picked[MAX_PICK];
-    int npicked = 0;
-    for (uint64_t i = end; i > 0 && end - i < 4096 && npicked < n; i--) {
-        uint64_t k = (i - 1) & 4095;
-        const char *nm = __atomic_load_n(&r->names[k], __ATOMIC_ACQUIRE);
-        if (!nm || __atomic_load_n(&r->tids[k], __ATOMIC_RELAXED) != tid) continue;
-        if (!relay_noise(nm)) picked[npicked++] = nm;
-    }
     int fd = tt_process::tt_log_fd_cached();
     if (fd < 0) fd = 2;
     uint32_t caller_tid = (uint32_t)syscall(SYS_gettid);
@@ -5179,11 +5196,37 @@ static void relay_dump_tid(uint32_t tid, int n, const char *head)
     }
     if (!wrote_any || len > 2) relay_write_line(fd, caller_tid, line, len);
 }
-/* the calling thread's most recent relayed calls, without the very frequent ones */
+/* thread tid's most recent relayed calls (at most n) in the shared ring, without the very frequent ones */
+enum { RELAY_MAX_PICK = 300 };
+static void relay_dump_tid(uint32_t tid, int n, const char *head)
+{
+    relay_ring *r = __atomic_load_n(&relay, __ATOMIC_ACQUIRE);
+    if (!r || n <= 0) return;
+    if (n > RELAY_MAX_PICK) n = RELAY_MAX_PICK;
+    uint64_t end = __atomic_load_n(&r->idx, __ATOMIC_ACQUIRE);
+    const char *picked[RELAY_MAX_PICK];
+    int npicked = 0;
+    for (uint64_t i = end; i > 0 && end - i < 4096 && npicked < n; i--) {
+        uint64_t k = (i - 1) & 4095;
+        const char *nm = __atomic_load_n(&r->names[k], __ATOMIC_ACQUIRE);
+        if (!nm || __atomic_load_n(&r->tids[k], __ATOMIC_RELAXED) != tid) continue;
+        if (!relay_noise(nm)) picked[npicked++] = nm;
+    }
+    relay_print(picked, npicked, head);
+}
+/* the calling thread's most recent relayed calls, without the very frequent ones, from its own ring: other threads
+ * cannot have pushed them out (async-signal-safe: crash and __fastfail handlers) */
 void tt_relay_dump(int n)
 {
-    if (!__atomic_load_n(&relay, __ATOMIC_ACQUIRE)) return;
-    relay_dump_tid((uint32_t)syscall(SYS_gettid), n, "relay, this thread (oldest first):");
+    if (!__atomic_load_n(&relay, __ATOMIC_ACQUIRE) || n <= 0) return;
+    const char *picked[RELAY_MINE];
+    int npicked = 0;
+    uint32_t end = __atomic_load_n(&relay_mine.idx, __ATOMIC_RELAXED);
+    for (uint32_t k = 1; k <= RELAY_MINE && npicked < n; k++) {   /* never-written slots are null */
+        const char *nm = __atomic_load_n(&relay_mine.names[(end - k) & (RELAY_MINE - 1)], __ATOMIC_RELAXED);
+        if (nm && !relay_noise(nm)) picked[npicked++] = nm;
+    }
+    relay_print(picked, npicked, "relay, this thread (oldest first):");
 }
 /* the same for every thread in the ring, the most recently active first (at most 32 threads) */
 void tt_relay_dump_all(int n)

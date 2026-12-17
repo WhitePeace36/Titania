@@ -453,9 +453,11 @@ void tt_kuser_init(void)
     put<uint32_t>(0x26C, TT_WIN_MAJOR); put<uint32_t>(0x270, TT_WIN_MINOR);   /* NtMajorVersion, NtMinorVersion */
     for (DWORD i = 0; i < 64; i++) put<uint8_t>(0x274 + i, tt_processor_feature(i) ? 1 : 0);   /* ProcessorFeatures */
     put<uint32_t>(0x2D0, 0x100);                    /* SuiteMask: VER_SUITE_SINGLEUSERTS */
+    put<uint8_t>(0x2D5, 1);                         /* MitigationPolicies: NXSupportPolicy AlwaysOn (= GetSystemDEPPolicy), SEHOP on */
     put<uint16_t>(0x2D6, 1);                        /* CyclesPerYield */
     put<uint32_t>(0x2D8, 1);                        /* ActiveConsoleId */
     put<uint32_t>(0x2E8, (uint32_t)(tt_phys_total() / 4096));   /* NumberOfPhysicalPages */
+    put<uint32_t>(0x2F0, 0x6F);                     /* SharedDataFlags: ErrorPort, Elevation, Virt, InstallerDetect, DynProcessor, ConsoleBroker */
     put<uint64_t>(0x2F8, 0xC3);                     /* TestRetInstruction: ret */
     { extern void tt_xstate_config_to(uint8_t *); tt_xstate_config_to(rw + 0x3D8); }   /* XState (824 bytes, to 0x710) */
     put<int64_t>(0x300, 10000000);                  /* QpcFrequency */

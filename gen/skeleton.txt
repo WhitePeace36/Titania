@@ -518,8 +518,12 @@ value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs | user32 |
 value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs | WLDAP32 | sz | WLDAP32.dll
 value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs | WS2_32 | sz | WS2_32.dll
 key HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management
-# kernel: on every Windows (anti-cheats open it); obcaseinsensitive: object names compare without case (the default)
+# kernel: on every Windows (anti-cheats open it); obcaseinsensitive: object names compare without case (the default);
+# the rest: the values a fresh Windows 10/11 install has there
 value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\kernel | obcaseinsensitive | dword | 1
+value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\kernel | KernelSEHOPEnabled | dword | 0
+value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\kernel | DpcWatchdogProfileOffset | dword | 0x2710
+value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\kernel | ObUnsecureGlobalNames | multi | netfxcustomperfcounters.1.0\0SharedPerfIPCBlock\0Cor_Private_IPCBlock\0Cor_Public_IPCBlock_
 value HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation | TimeZoneKeyName | sz | * @seed
 value HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation | Bias | dword | * @seed
 value HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation | StandardName | sz | * @seed
