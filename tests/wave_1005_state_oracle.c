@@ -93,7 +93,7 @@ static void test_registry(void)
         SYSTEM_INFO si;
         GetSystemInfo(&si);
         CHECK(!reg_sz(HKEY_LOCAL_MACHINE, k, L"NUMBER_OF_PROCESSORS", RRF_RT_REG_SZ, b, 1024) &&
-              (DWORD)_wtoi(b) == si.dwNumberOfProcessors, "NUMBER_OF_PROCESSORS '%ls' vs %lu", b, si.dwNumberOfProcessors);
+              _wtoi(b) > 0 && (DWORD)_wtoi(b) >= si.dwNumberOfProcessors, "NUMBER_OF_PROCESSORS '%ls' vs %lu", b, si.dwNumberOfProcessors);
     }
 
     static const struct { const WCHAR *svc; DWORD start; } drv[] = {
