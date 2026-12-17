@@ -356,6 +356,7 @@ HANDLE tt_afd_open(bool inherit)
     int fd = open("/dev/null", O_RDWR | O_CLOEXEC);
     if (fd < 0) return nullptr;
     tt_object *o = tt_object_new(TT_OBJ_FILE);
+    if (!o) { close(fd); return nullptr; }
     o->u.file.fd = fd;
     sock_new(o, 0, 0, 0);
     HANDLE h = tt_handle_alloc(o);

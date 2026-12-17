@@ -573,6 +573,7 @@ static WINAPI HANDLE tt_ReOpenFile(HANDLE h, DWORD acc, DWORD share, DWORD flags
     if (fd < 0 && errno == EACCES && !rd && !wr) fd = open(p, O_CLOEXEC | O_PATH);   /* attributes only */
     if (fd < 0) { tt_set_last_error(tt_errno_to_win(errno)); return INVALID_HANDLE_VALUE; }
     tt_object *n = tt_object_new(TT_OBJ_FILE);
+    if (!n) { close(fd); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY_); return INVALID_HANDLE_VALUE; }
     n->u.file.fd = fd;
     n->u.file.path = tt_file_path_dup(o.get());
     n->u.file.access = rights;
@@ -869,6 +870,7 @@ static WINAPI HANDLE tt_FindFirstFileNameW(const WCHAR *f, DWORD flags, DWORD *l
     memcpy(l, list.data(), list.size()); l[list.size()] = 0;
     if (!take_link_name(l, len, name)) { free(l); return INVALID_HANDLE_VALUE; }
     tt_object *o = tt_object_new(TT_OBJ_FIND);
+    if (!o) { free(l); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY_); return INVALID_HANDLE_VALUE; }
     o->u.find.pattern = l;
     HANDLE h = tt_handle_alloc(o);
     if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY_); return INVALID_HANDLE_VALUE; }

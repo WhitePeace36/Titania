@@ -899,6 +899,7 @@ static WINAPI HANDLE tt_CreateConsoleScreenBuffer(DWORD access, DWORD share, con
     b->mode = ENABLE_PROCESSED_OUTPUT | ENABLE_WRAP_AT_EOL_OUTPUT;   /* a new buffer's mode: no VT processing (Windows) */
     if (isatty(1)) b->fd = 1; else if (isatty(2)) b->fd = 2;
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+    if (!o) { destroy(b); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     o->u.custom.data = b; o->u.custom.destroy = destroy; o->u.custom.kind = CSB_KIND;
     HANDLE h = tt_handle_alloc(o);
     if (!h) {

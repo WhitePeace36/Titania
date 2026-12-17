@@ -1266,7 +1266,9 @@ HANDLE notify_handle()   /* the handle NotifyAddrChange hands out: a manual-rese
 {
     tt::ScopedLock l(note_lock);
     if (!note_handle) {
-        tt_object *o = tt_object_new(TT_OBJ_EVENT); o->u.event.manual = true;
+        tt_object *o = tt_object_new(TT_OBJ_EVENT);
+        if (!o) return NULL;   /* out of memory: the next call tries again */
+        o->u.event.manual = true;
         if (!(note_handle = tt_handle_alloc(o))) tt_object_release(o);   /* handle table full: the next call tries again */
     }
     return note_handle;

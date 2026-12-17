@@ -3445,10 +3445,10 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
             return ST_PORT_NOT_SET;
         }
         tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
-        o->u.custom.kind = 'D';   /* (no data: the debugger's side is in the debugger) */
-        HANDLE dh = tt_handle_alloc(o);
+        if (o) o->u.custom.kind = 'D';   /* (no data: the debugger's side is in the debugger) */
+        HANDLE dh = o ? tt_handle_alloc(o) : NULL;
         if (!dh) {
-            tt_object_release(o);
+            if (o) tt_object_release(o);
             if (ret) { ULONG z = 0; memcpy(ret, &z, sizeof z); }
             return (NTSTATUS_)0xC000009A; /* STATUS_INSUFFICIENT_RESOURCES */
         }

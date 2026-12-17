@@ -802,6 +802,7 @@ static WINAPI HANDLE tt_FindFirstChangeNotificationW(const WCHAR *path, BOOL sub
     free(up);
     if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return bad; }
     tt_object *ev = tt_object_new(TT_OBJ_EVENT);
+    if (!ev) { close(w->ino); delete w; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return bad; }   /* not registered yet */
     ev->u.event.manual = true;
     __atomic_add_fetch(&ev->refs, 1, __ATOMIC_ACQ_REL);
     w->event = ev;

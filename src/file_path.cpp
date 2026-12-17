@@ -1756,7 +1756,9 @@ static tt_object *find_device(const char *wpat, char *name, size_t n, bool *is_d
     size_t l = 0;
     while (c[l] && c[l] != '.' && c[l] != ':' && c[l] != ' ' && l + 1 < n) { name[l] = c[l]; l++; }
     name[l] = 0;
-    return tt_object_new(TT_OBJ_FIND);   /* no directory: FindNextFile has nothing more */
+    tt_object *o = tt_object_new(TT_OBJ_FIND);   /* no directory: FindNextFile has nothing more */
+    if (!o) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+    return o;
 }
 static tt_object *find_open(const char *wpat)
 {
@@ -1809,6 +1811,7 @@ static tt_object *find_open(const char *wpat)
         return NULL;
     }
     tt_object *o = tt_object_new(TT_OBJ_FIND);
+    if (!o) { closedir(d); free(ud); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     o->u.find.dir = d; o->u.find.dirpath = ud;
     std::string q = win32_find_mask(pat);
     o->u.find.pattern = strdup(q.c_str());
@@ -2010,6 +2013,7 @@ static WINAPI HANDLE tt_FindFirstStreamW(LPCWSTR path, int level, void *data, DW
 
     if (items.empty()) { tt_set_last_error(38 /* ERROR_HANDLE_EOF */); return INVALID_HANDLE_VALUE; }
     tt_object *o = tt_object_new(TT_OBJ_FIND);
+    if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     fill_stream_data((WIN32_FIND_STREAM_DATA_ *)data, items[0].first, items[0].second);
     if (items.size() > 1) {
         tt::ScopedLock l(find_stream_lock);

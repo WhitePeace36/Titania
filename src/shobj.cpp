@@ -218,6 +218,7 @@ uint64_t file_id(int fd)
 tt_object *wrap(int fd, tt_shared_page *p, const char *path)   /* the caller holds the liveness token */
 {
     tt_object *o = tt_object_new((int)p->type);
+    if (!o) return NULL;   /* out of memory: fd and p stay the caller's */
     o->sh = new tt_shobj{ p, fd, path ? strdup(path) : NULL, file_id(fd) };
     reg_add(o, o->sh);
     if (o->type == TT_OBJ_TIMER) tt_timer_sync(o);   /* armed: due here too */
@@ -536,7 +537,9 @@ tt_object *tt_shobj_attach(int fd)
     tt_shared_page *p = (tt_shared_page *)mmap(NULL, PAGE_SIZE_, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (p == MAP_FAILED) return NULL;
     if (__atomic_load_n(&p->magic, __ATOMIC_ACQUIRE) != PAGE_MAGIC) { munmap(p, PAGE_SIZE_); return NULL; }
-    return wrap(fd, p, NULL);
+    tt_object *o = wrap(fd, p, NULL);
+    if (!o) munmap(p, PAGE_SIZE_);   /* (the caller closes fd) */
+    return o;
 }
 /* the last handle closed (sync.cpp): give up the name's hold; the page stays mapped for the references left */
 void tt_shobj_unname(tt_object *o)
@@ -612,6 +615,7 @@ tt_object *tt_shobj_named(int type, const char *name, const tt_object *init, boo
         *existed = true;
     }
     tt_object *o = wrap(fd, p, path.c_str());
+    if (!o) { munmap(p, PAGE_SIZE_); ns_release(fd, path.c_str()); close(fd); *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }   /* as the object's destroy */
     /* test hook (TITANIA_TEST_HOOKS=1): a process that opens (not creates) "TitaniaDieLocked<ms>" holds that
      * object's page lock ms at its first use and exits (tests/shared.c test_die_locked) */
     bool hooks = test_hooks();
@@ -938,8 +942,9 @@ HANDLE pns_open(void *sa, const void *bd, const WCHAR *alias, bool create, bool 
     /* a namespace is its boundary plus its creation: objects of a destroyed one (or one whose last handle
      * closed) are not those of a new one with the same boundary, whose directory starts empty as on Windows */
     for (uint8_t b : id) { char x[3]; snprintf(x, sizeof x, "%02x", b); key += x; }
-    pns *n = new pns{ key, a.c_str(), path, fd, NULL };
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+    if (!o) { ns_release(fd, path.empty() ? NULL : path.c_str()); close(fd); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }   /* as pns_destroy */
+    pns *n = new pns{ key, a.c_str(), path, fd, NULL };
     o->u.custom.data = n; o->u.custom.destroy = pns_destroy; o->u.custom.kind = PNS_KIND;
     pthread_mutex_lock(&pns_lock);
     n->next = pns_list; pns_list = n;

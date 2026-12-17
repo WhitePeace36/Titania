@@ -177,6 +177,7 @@ HANDLE tt_disk_open(const char *path, DWORD access)
         return INVALID_HANDLE_VALUE;
     }
     tt_object *o = tt_object_new(TT_OBJ_FILE);
+    if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     o->u.file.fd = -1;
     o->u.file.path = NULL;   /* no host path: the path fallbacks (times, stat, a RootDirectory join) must not act on "/C:" (review 136 L1) */
     o->u.file.disk = which;

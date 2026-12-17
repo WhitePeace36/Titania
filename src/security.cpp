@@ -349,8 +349,9 @@ namespace tt_sec {
 /* a handle to t (takes a new reference); its granted rights are the mapped `access` */
 HANDLE token_handle(token *t, DWORD access)
 {
-    token_ref(t);
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+    if (!o) return NULL;   /* out of memory: as a full handle table */
+    token_ref(t);
     o->u.custom.kind = 'K'; o->u.custom.destroy = token_destroy; o->u.custom.data = t;
     DWORD a = token_access(access);
     HANDLE h = tt_handle_alloc_access(o, a ? a : 0x80000000u /* nothing granted (0 would read as unrestricted) */);

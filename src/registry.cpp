@@ -2291,6 +2291,7 @@ Key *key_of(HANDLE h, int *view = nullptr, Cr *cr = nullptr, bool top_ok = false
 HANDLE new_handle(Key *k, int view = NATIVE_VIEW, DWORD access = 0)
 {
     tt_object *o = tt_object_new(TT_OBJ_KEY);
+    if (!o) return nullptr;   /* out of memory: the caller's ERROR_NO_SYSTEM_RESOURCES, as a full handle table */
     o->u.key.node = k;
     o->u.key.view = view;
     HANDLE h = tt_handle_alloc_access(o, access);
@@ -2302,6 +2303,7 @@ HANDLE new_handle(Key *k, int view = NATIVE_VIEW, DWORD access = 0)
 HANDLE new_cr_handle(Key *user, Key *mach, int view, DWORD access = 0)
 {
     tt_object *o = tt_object_new(TT_OBJ_KEY);
+    if (!o) return nullptr;   /* (as new_handle) */
     o->u.key.node = user;
     o->u.key.mnode = mach;
     o->u.key.view = view;
@@ -4401,6 +4403,7 @@ tt_object *tt_key_import(const char *path, uint32_t flags, int view)
 {
     if (!path || (path[0] != 'M' && path[0] != 'U')) return nullptr;
     tt_object *o = tt_object_new(TT_OBJ_KEY);
+    if (!o) return nullptr;
     o->u.key.pend = strdup(path);
     o->u.key.view = view;
     o->u.key.cr = flags & 1;

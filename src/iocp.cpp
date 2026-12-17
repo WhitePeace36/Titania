@@ -415,6 +415,7 @@ int tt_iocp_wcp_queue_op(tt_object *o, uint64_t wcp_tag, bool remove)
 tt_object *tt_iocp_new_sink(tt_iocp_sink_fn sink, tt_iocp_unbind_fn unbind)
 {
     tt_object *o = tt_object_new(TT_OBJ_IOCP);
+    if (!o) return NULL;
     port *p = new port();
     p->obj = o; p->sink = sink; p->unbind = unbind;
     o->u.iocp.port = p;
