@@ -1520,12 +1520,13 @@ static void test_conv_case(void)
     CHECK(_mbstowcs_s_l(&r, w, 8, "xy", _TRUNCATE, NULL) == 0 && r == 3 && !wcscmp(w, L"xy") && _mbstowcs_s_l(&r, w, 8, NULL, 1, NULL) == EINVAL);
     /* unterminated sources ending right before a no-access page: only count (or what fits the buffer) is read
      * (bug: wcstombs_s read on to the source's NUL, mbstowcs_s one character past count) */
-    BYTE *pg = (BYTE *)VirtualAlloc(NULL, 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    BYTE *pg = (BYTE *)VirtualAlloc(NULL, 0x4000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     DWORD oldp = 0;
-    CHECK(pg && VirtualProtect(pg + 0x1000, 0x1000, PAGE_NOACCESS, &oldp));
+    CHECK(pg && VirtualProtect(pg + 0x1000, 0x1000, PAGE_NOACCESS, &oldp) &&
+          VirtualProtect(pg + 0x3000, 0x1000, PAGE_NOACCESS, &oldp));
     if (pg) {
         wchar_t *we = (wchar_t *)(pg + 0x1000) - 4;
-        char *ae = (char *)pg + 0x1000 - 4;
+        char *ae = (char *)pg + 0x3000 - 4;
         memcpy(we, L"abcd", 4 * sizeof(wchar_t));
         memcpy(ae, "abcd", 4);
         for (int c = 0; c < 2; c++) {   /* UTF-8, then "C" */
