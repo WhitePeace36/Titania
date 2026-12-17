@@ -759,7 +759,7 @@ public:
         if (r) return cfb::STG_E_INVALIDPARAMETER;
         if (!out) return cfb::STG_E_INVALIDPOINTER;
         *out = nullptr;
-        if (!name || !cfb::name_valid(wstr(name))) return cfb::STG_E_INVALIDNAME;   /* Win11: before the mode */
+        if (!name || !elem_name_ok(wstr(name))) return cfb::STG_E_INVALIDNAME;   /* Win11: before the mode */
         if (priority) return cfb::STG_E_INVALIDFUNCTION;
         if (m & STGM_CREATE) return cfb::STG_E_INVALIDFLAG;
         Lock l(doc);
@@ -1143,18 +1143,24 @@ public:
  * elements made or destroyed meanwhile come or go. It keeps the storage open, but not in the storage's count. */
 class StatEnum final : public tt::Com<StatEnum, IEnumSTATSTG> {
     Storage *stg;
-    cfb::ustr last;      /* empty: at the start */
+    cfb::ustr last;
+    bool started = false;
     /* steps to the next element; false: no more */
     bool step(const std::vector<uint32_t> &kids, cfb::Info &in)
     {
-        auto at = std::partition_point(kids.begin(), kids.end(), [&](uint32_t c) { return stg->vt->info(c, in) >= 0 && cfb::name_cmp(in.name, last) <= 0; });
+        auto at = started
+            ? std::partition_point(kids.begin(), kids.end(), [&](uint32_t c) { return stg->vt->info(c, in) >= 0 && cfb::name_cmp(in.name, last) <= 0; })
+            : kids.begin();
         /* a damaged directory may be unsorted: names only ever go up, so that this ends */
-        for (; at != kids.end(); ++at) if (stg->vt->info(*at, in) >= 0 && cfb::name_cmp(in.name, last) > 0) { last = in.name; return true; }
+        for (; at != kids.end(); ++at)
+            if (stg->vt->info(*at, in) >= 0 && (!started || cfb::name_cmp(in.name, last) > 0)) {
+                last = in.name; started = true; return true;
+            }
         return false;
     }
 public:
     explicit StatEnum(Storage *s) : stg(s) { stg->hold(); }
-    StatEnum(const StatEnum &o) : stg(o.stg), last(o.last) { stg->hold(); }
+    StatEnum(const StatEnum &o) : stg(o.stg), last(o.last), started(o.started) { stg->hold(); }
     ~StatEnum() { stg->unhold(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumSTATSTG }); }
     HRESULT WINAPI Next(ULONG n, STATSTG *out, ULONG *fetched) override
@@ -1203,7 +1209,7 @@ public:
     {
         Lock l(stg->doc);
         if (!stg->valid()) return cfb::STG_E_REVERTED;
-        last.clear();
+        last.clear(); started = false;
         return S_OK;
     }
     HRESULT WINAPI Clone(IEnumSTATSTG **out) override
