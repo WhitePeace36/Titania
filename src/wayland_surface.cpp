@@ -5,15 +5,17 @@
 
 static struct wl_buffer *solid_buffer(uint32_t argb, int w, int h)
 {
-    if (w <= 0 || h <= 0) return NULL;
-    int stride = w * 4, size = stride * h;
+    /* window sizes are not capped from above; 16384 per side keeps stride * h (1 GiB at most) in wl_shm's int32 */
+    if (w <= 0 || h <= 0 || w > 16384 || h > 16384) return NULL;
+    int stride = w * 4;
+    size_t size = (size_t)stride * (size_t)h;
     int fd = memfd_create("titania-bg", MFD_CLOEXEC);
-    if (fd < 0 || !tt_fd_fill(fd, (size_t)size)) { if (fd >= 0) close(fd); return NULL; }
+    if (fd < 0 || !tt_fd_fill(fd, size)) { if (fd >= 0) close(fd); return NULL; }
     uint32_t *px = ((uint32_t*)mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
     if (px == MAP_FAILED) { close(fd); return NULL; }
-    for (int i = 0; i < w * h; i++) px[i] = argb;
+    for (size_t i = 0, n = (size_t)w * (size_t)h; i < n; i++) px[i] = argb;
     munmap(px, size);
-    struct wl_shm_pool *pool = wl_shm_create_pool(wl.shm, fd, size);
+    struct wl_shm_pool *pool = wl_shm_create_pool(wl.shm, fd, (int32_t)size);
     struct wl_buffer *b = wl_shm_pool_create_buffer(pool, 0, w, h, stride, WL_SHM_FORMAT_XRGB8888);
     wl_shm_pool_destroy(pool);
     close(fd);
@@ -565,6 +567,7 @@ static const struct wl_buffer_listener gdi_buf_listener = { gdi_buf_release };
 /* a GDI buffer's memory: a memfd, filled (no SIGBUS on a full tmpfs) and mapped; no lock needed. NULL: failed */
 static void *gdi_mem_create(size_t size, int *fd_out)
 {
+    if (size > INT32_MAX) return NULL;   /* wl_shm pools are int32-sized (window sizes are not capped from above) */
     int fd = memfd_create("titania-gdi", MFD_CLOEXEC);
     if (fd < 0 || !tt_fd_fill(fd, size)) { if (fd >= 0) close(fd); return NULL; }
     void *px = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
