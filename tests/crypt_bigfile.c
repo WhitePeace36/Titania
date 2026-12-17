@@ -55,12 +55,14 @@ static void subject(SIP_SUBJECTINFO *si, const WCHAR *path, HANDLE h)
     si->hFile = h;
     si->DigestAlgorithm.pszObjId = (char *)szOID_NIST_sha256;
 }
-/* the message at index i equals want (n bytes) */
+/* the message at index i equals want (n bytes, 8-byte zero-padded per WIN_CERTIFICATE.dwLength) */
 static int msg_is(SIP_SUBJECTINFO *si, DWORD i, const BYTE *want, DWORD n)
 {
     BYTE buf[64];
-    DWORD cb = sizeof buf, enc = 0;
-    return sip.pfGet(si, &enc, i, &cb, buf) && cb == n && !memcmp(buf, want, n);
+    DWORD cb = sizeof buf, enc = 0, padded = (n + 7u) & ~7u;
+    if (!sip.pfGet(si, &enc, i, &cb, buf) || cb != padded || memcmp(buf, want, n) != 0) return 0;
+    for (DWORD j = n; j < cb; j++) if (buf[j] != 0) return 0;
+    return 1;
 }
 
 /* append-then-patch: sizes, indices, messages and the image hash (VerifyIndirectData) */
