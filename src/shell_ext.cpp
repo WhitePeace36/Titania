@@ -1199,7 +1199,8 @@ static bool shcn_watch_matches(const shcn_watch &w, const std::vector<uint8_t> &
 }
 static WINAPI ULONG tt_SHChangeNotifyRegister(HWND h, int src, LONG ev, UINT msg, int n, const void *entries)
 {
-    if (!h || !tt_window_get(h) || !msg || n < 0 || n > 4096 || (n > 0 && !entries)) return 0;
+    if (!h || !tt_window_get(h) || !msg || n < 0 || n > 4096) return 0;
+    if (n > 0 && (!entries || !tt_mem_readable(entries, (size_t)n * sizeof(SHChangeNotifyEntry_)))) return 0;
     shcn_reg reg;
     reg.hwnd = h;
     reg.sources = src;

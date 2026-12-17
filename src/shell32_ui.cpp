@@ -403,6 +403,10 @@ struct IShellPropSheetExt_u32 : tt::IUnknown {
     virtual HRESULT WINAPI ReplacePage(UINT uPageID, void *pfnReplacePage, LPARAM lParam) = 0;
 };
 
+struct IShellExtInit_u32 : tt::IUnknown {
+    virtual HRESULT WINAPI Initialize(const void *pidlFolder, tt::IUnknown *pdtobj, HKEY hkeyProgID) = 0;
+};
+
 struct IAssocHandler_u32 : tt::IUnknown {
     virtual HRESULT WINAPI GetName(WCHAR **ppsz) = 0;
     virtual HRESULT WINAPI GetUIName(WCHAR **ppsz) = 0;
@@ -1505,6 +1509,16 @@ static WINAPI BOOL tt_Shell_GetImageLists(void **phiml, void **phimlSmall)
     return TRUE;
 }
 
+/* FileIconInit (ordinal 660): builds the system image lists. fRestoreCache asks Windows to reload its on-disk icon
+ * cache, which this process-local cache does not have */
+static WINAPI BOOL tt_FileIconInit(BOOL fRestoreCache)
+{
+    (void)fRestoreCache;
+    void *large = nullptr, *small = nullptr;
+    tt_shfileinfo_get_image_lists(&large, &small);
+    return large && small;
+}
+
 static WINAPI HRESULT tt_SHGetImageList(int iImageList, const GUID *riid, void **ppvObj)
 {
     if (!ppvObj || !tt_mem_writable(ppvObj, sizeof(*ppvObj))) return E_POINTER;
@@ -1853,9 +1867,21 @@ static WINAPI HRESULT tt_SHLimitInputEdit(HWND hwndEdit, tt::IUnknown *psf)
 
 /* ------------------------------------------------------------------ PropSheetExtArray */
 
-static WINAPI HANDLE tt_SHCreatePropSheetExtArray(HKEY hKey, const WCHAR *pszSubKey, UINT max_iface)
+/* SHCreatePropSheetExtArrayEx: a handler is given the data object through IShellExtInit::Initialize with the type's
+ * key, as Windows; one that does not take it is dropped */
+static bool init_prop_sheet_ext(IShellPropSheetExt_u32 *ext, tt::IUnknown *pdtobj, HKEY progid)
+{
+    IShellExtInit_u32 *init = nullptr;
+    if (ext->QueryInterface(IID_IShellExtInit_u32, (void **)&init) != S_OK || !init) return false;
+    HRESULT hr = init->Initialize(nullptr, pdtobj, progid);
+    init->Release();
+    return hr >= 0;
+}
+
+static WINAPI HANDLE tt_SHCreatePropSheetExtArrayEx(HKEY hKey, const WCHAR *pszSubKey, UINT max_iface, tt::IUnknown *pdtobj)
 {
     if (!hKey || !pszSubKey || !max_iface) return nullptr;
+    if (pdtobj && !tt_mem_readable(pdtobj, sizeof(void *))) return nullptr;
     wstr sub;
     if (!safe_read_w(pszSubKey, sub)) return nullptr;
     auto reg_open  = TT_BUILTIN_FN("advapi32", RegOpenKeyExW, LONG, HKEY, const WCHAR *, DWORD, DWORD, HKEY *);
@@ -1881,6 +1907,8 @@ static WINAPI HANDLE tt_SHCreatePropSheetExtArray(HKEY hKey, const WCHAR *pszSub
 
     HKEY hk = nullptr;
     if (reg_open(hKey, handlers_key.c_str(), 0, 0x20019 /* KEY_READ */, &hk) != 0 || !hk) return register_arr(arr);
+    HKEY progid = nullptr;
+    if (pdtobj && (reg_open(hKey, sub.c_str(), 0, 0x20019 /* KEY_READ */, &progid) != 0 || !progid)) progid = nullptr;
     for (DWORD i = 0; arr->handlers.size() < max_iface; i++) {
         WCHAR name[256] = { 0 };
         DWORD nlen = 256;
@@ -1899,12 +1927,20 @@ static WINAPI HANDLE tt_SHCreatePropSheetExtArray(HKEY hKey, const WCHAR *pszSub
         }
         if (got_guid) {
             IShellPropSheetExt_u32 *ext = nullptr;
-            if (co_create(&clsid, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &IID_IShellPropSheetExt_u32, (void **)&ext) == S_OK && ext)
-                arr->handlers.push_back(ext);
+            if (co_create(&clsid, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &IID_IShellPropSheetExt_u32, (void **)&ext) == S_OK && ext) {
+                if (pdtobj && !init_prop_sheet_ext(ext, pdtobj, progid)) ext->Release();
+                else arr->handlers.push_back(ext);
+            }
         }
     }
+    if (progid) reg_close(progid);
     reg_close(hk);
     return register_arr(arr);
+}
+
+static WINAPI HANDLE tt_SHCreatePropSheetExtArray(HKEY hKey, const WCHAR *pszSubKey, UINT max_iface)
+{
+    return tt_SHCreatePropSheetExtArrayEx(hKey, pszSubKey, max_iface, nullptr);
 }
 
 static WINAPI UINT tt_SHAddFromPropSheetExtArray(HANDLE hpsxa, void *lpfnAddPage, LPARAM lParam)
@@ -3214,7 +3250,7 @@ TT_EXPORTS("shell32", shell32_ui,
     TT_X(InternalExtractIconListA), TT_X(InternalExtractIconListW),
     TT_X(SHDefExtractIconA), TT_X(SHDefExtractIconW), TT_X(SHCreateFileExtractIconW),
     TT_X(SHCreateDefaultExtractIcon), TT_X(SHCreateDrvExtIcon),
-    TT_X(Shell_GetImageLists), TT_X(SHGetImageList),
+    TT_X(Shell_GetImageLists), TT_X(SHGetImageList), { "#660", (void *)tt_FileIconInit },
     TT_X(Shell_GetCachedImageIndex), TT_X(Shell_GetCachedImageIndexA), TT_X(Shell_GetCachedImageIndexW),
     TT_X(SHMapPIDLToSystemImageListIndex),
     TT_X(SHGetIconOverlayIndexA), TT_X(SHGetIconOverlayIndexW), TT_X(SHLoadNonloadedIconOverlayIdentifiers),
@@ -3224,7 +3260,7 @@ TT_EXPORTS("shell32", shell32_ui,
     TT_X(Shell_MergeMenus), TT_X(SHFind_InitMenuPopup),
     TT_X(SHCreateShellFolderView), { "SHELL32_SHCreateShellFolderView", (void *)tt_SHCreateShellFolderView },
     TT_X(SHCreateShellFolderViewEx), TT_X(SHShellFolderView_Message), TT_X(SHLimitInputEdit),
-    TT_X(SHCreatePropSheetExtArray), TT_X(SHAddFromPropSheetExtArray),
+    TT_X(SHCreatePropSheetExtArray), { "#194", (void *)tt_SHCreatePropSheetExtArrayEx }, TT_X(SHAddFromPropSheetExtArray),
     TT_X(SHReplaceFromPropSheetExtArray), TT_X(SHDestroyPropSheetExtArray),
     TT_X(SHAssocEnumHandlers), TT_X(SHAssocEnumHandlersForProtocolByApplication),
     TT_X(SHChangeNotification_Lock), TT_X(SHChangeNotification_Unlock),

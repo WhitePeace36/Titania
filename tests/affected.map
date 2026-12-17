@@ -2670,3 +2670,7 @@ src/msvcrt_io.cpp         ^(crt|wave_1029_audit32_33)\b
 src/hid.cpp               ^(hid|wave_1029_audit32_33)\b
 src/xusb.cpp              ^(xusb|gameinput|wave_1029_audit32_33)\b
 src/wic_codecs.cpp        ^(wic|wic_conf_603|wave_1029_audit32_33)\b
+tests/wave_1031_stub_burn_w2.c ^wave_1031_stub_burn_w2\b
+src/ordinals_win26100.cpp ^(wave_861|combase_proxy_554|combase_winrt_co_557|wave_1031_stub_burn_w2)\b
+src/shell32_ui.cpp        ^(p3_shell32_444|shelllink|filedlg|oledrag|wave_1031_stub_burn_w2)\b
+src/shell_ext.cpp         ^(p3_shell32_444|wave_1031_stub_burn_w2)\b

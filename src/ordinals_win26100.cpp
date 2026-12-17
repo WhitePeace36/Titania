@@ -6,8 +6,9 @@
  *   iertutil, shell32, urlmon, combase, user32, propsys, dbghelp, gdi32,
  *   crypt32, gdi32full, ole32, oleaut32, sechost, ntdll, advapi32, rpcrt4, url.
  *
- * - Real shell32 Path*W / IL* / DllGetClassObject/GUIDFromStringA/Win32*Directory
- *   ordinals delegate to existing Titania implementations via TT_BUILTIN_FN.
+ * - Real shell32 Path*W / IL* / DllGetClassObject/GUIDFromStringA/Win32*Directory, drag-drop, clipboard,
+ *   SHLocal*, NTSHChangeNotify*, AddCommasW/ShortSizeFormatW ordinals delegate to existing Titania
+ *   implementations via TT_BUILTIN_FN; #194 SHCreatePropSheetExtArrayEx and #660 FileIconInit are in shell32_ui.cpp.
  * - Wine-.spec-documented stdcall ordinals use exact i386 arity-matched WINAPI stubs.
  * - Undocumented Win26100 ordinals return E_NOTIMPL / STATUS_NOT_IMPLEMENTED /
  *   ERROR_CALL_NOT_IMPLEMENTED / 0 (+ SetLastError) per DLL convention.
@@ -71,6 +72,97 @@ static WINAPI void ord_s32_PathRemoveArgsW(WCHAR *a) { if (auto fn = TT_BUILTIN_
 static WINAPI BOOL ord_s32_PathIsURLW(const WCHAR *a) { auto fn = TT_BUILTIN_FN("shlwapi", PathIsURLW, BOOL, const WCHAR *); return fn ? fn(a) : FALSE; }
 static WINAPI BOOL ord_s32_PathIsSameRootW(const WCHAR *a, const WCHAR *b) { auto fn = TT_BUILTIN_FN("shlwapi", PathIsSameRootW, BOOL, const WCHAR *, const WCHAR *); return fn ? fn(a, b) : FALSE; }
 static WINAPI BOOL ord_s32_GUIDFromStringA(const char *a, GUID *b) { auto fn = TT_BUILTIN_FN("shlwapi", GUIDFromStringA, BOOL, const char *, GUID *); return fn ? fn(a, b) : FALSE; }
+
+/* shell32's ordinal-only COM/heap/notification helpers: Windows' bodies are these thin calls */
+static WINAPI HRESULT ord_s32_SHRegisterDragDrop(HWND h, void *target) { auto fn = TT_BUILTIN_FN("ole32", RegisterDragDrop, HRESULT, HWND, void *); return fn ? fn(h, target) : E_FAIL; }
+static WINAPI HRESULT ord_s32_SHRevokeDragDrop(HWND h) { auto fn = TT_BUILTIN_FN("ole32", RevokeDragDrop, HRESULT, HWND); return fn ? fn(h) : E_FAIL; }
+static WINAPI HRESULT ord_s32_SHFlushClipboard(void) { auto fn = TT_BUILTIN_FN("ole32", OleFlushClipboard, HRESULT); return fn ? fn() : E_FAIL; }
+static WINAPI void ord_s32_SHFreeUnusedLibraries(void) { if (auto fn = TT_BUILTIN_FN("ole32", CoFreeUnusedLibraries, void)) fn(); }
+/* the shell's "OLE got loaded/unloaded" notification: COM is always resident here; Windows returns S_OK */
+static WINAPI HRESULT ord_s32_SHLoadOLE(LPARAM lParam) { (void)lParam; return S_OK; }
+static WINAPI HANDLE ord_s32_SHLocalAlloc(UINT flags, size_t cb) { auto fn = TT_BUILTIN_FN("kernel32", LocalAlloc, HANDLE, UINT, size_t); return fn ? fn(flags, cb) : nullptr; }
+static WINAPI HANDLE ord_s32_SHLocalFree(HANDLE h) { auto fn = TT_BUILTIN_FN("kernel32", LocalFree, HANDLE, HANDLE); return fn ? fn(h) : h; }
+static WINAPI HANDLE ord_s32_SHLocalReAlloc(HANDLE h, size_t cb, UINT flags) { auto fn = TT_BUILTIN_FN("kernel32", LocalReAlloc, HANDLE, HANDLE, size_t, UINT); return fn ? fn(h, cb, flags) : nullptr; }
+/* SHChangeNotifyRegister that always delivers through SHChangeNotification_Lock handles (SHCNRF_NewDelivery) */
+static WINAPI ULONG ord_s32_NTSHChangeNotifyRegister(HWND h, int src, LONG ev, UINT msg, int n, const void *entries)
+{
+    auto fn = TT_BUILTIN_FN("shell32", SHChangeNotifyRegister, ULONG, HWND, int, LONG, UINT, int, const void *);
+    return fn ? fn(h, src | 0x8000 /* SHCNRF_NewDelivery */, ev, msg, n, entries) : 0;
+}
+static WINAPI BOOL ord_s32_NTSHChangeNotifyDeregister(ULONG id) { auto fn = TT_BUILTIN_FN("shell32", SHChangeNotifyDeregister, BOOL, ULONG); return fn ? fn(id) : FALSE; }
+
+/* Windows' debug check: the object, cbVtbl bytes of its vtable and the Release it points to must be readable. Where
+ * Windows would fault reading Release out of a short or NULL vtable, this answers "bad" */
+static WINAPI BOOL ord_s32_SHIsBadInterfacePtr(const void *pv, UINT cbVtbl)
+{
+    const char *vtbl = nullptr;
+    if (!pv || !tt_mem_readable(pv, sizeof vtbl)) return TRUE;
+    memcpy(&vtbl, pv, sizeof vtbl);
+    size_t need = cbVtbl > 3 * sizeof(void *) ? cbVtbl : 3 * sizeof(void *);
+    if (!vtbl || !tt_mem_readable(vtbl, need)) return TRUE;
+    const void *release = nullptr;
+    memcpy(&release, vtbl + 2 * sizeof(void *), sizeof release);
+    return !release || !tt_mem_readable(release, 1);
+}
+
+/* the formatted text into the caller's buffer, when it can take it (Windows assumes it can and faults) */
+static WCHAR *put_wtext(WCHAR *dst, const WCHAR *src)
+{
+    size_t n = 0;
+    while (src[n]) n++;
+    if (!dst || !tt_mem_writable(dst, (n + 1) * sizeof(WCHAR))) return nullptr;
+    memcpy(dst, src, (n + 1) * sizeof(WCHAR));
+    return dst;
+}
+/* the number with the user locale's thousands separator, no decimals (Windows' shell: first LOCALE_SGROUPING
+ * group size, the separator doubling as decimal point; the plain digits when formatting fails) */
+static WINAPI WCHAR *ord_s32_AddCommasW(DWORD value, WCHAR *out)
+{
+    struct numfmt_w { UINT NumDigits, LeadingZero, Grouping; WCHAR *lpDecimalSep, *lpThousandSep; UINT NegativeOrder; };
+    WCHAR digits[16], text[40], sep[5] = { ',', 0 }, grouping[10] = { 0 };
+    int n = 0;
+    do { digits[n++] = (WCHAR)('0' + value % 10); value /= 10; } while (value);
+    for (int i = 0; i < n; i++) text[i] = digits[n - 1 - i];
+    text[n] = 0;
+    auto loc = TT_BUILTIN_FN("kernel32", GetLocaleInfoW, int, DWORD, DWORD, WCHAR *, int);
+    auto fmt = TT_BUILTIN_FN("kernel32", GetNumberFormatW, int, DWORD, DWORD, const WCHAR *, const numfmt_w *, WCHAR *, int);
+    if (!loc || !loc(0x400 /* LOCALE_USER_DEFAULT */, 0x0F /* LOCALE_STHOUSAND */, sep, 5)) { sep[0] = ','; sep[1] = 0; }
+    UINT group = 3;
+    if (loc && loc(0x400, 0x10 /* LOCALE_SGROUPING */, grouping, 10) && grouping[0] >= '0' && grouping[0] <= '9')
+        group = (UINT)(grouping[0] - '0');
+    numfmt_w nf = { 0, 0, group, sep, sep, 0 };
+    WCHAR result[40];
+    const WCHAR *src = fmt && fmt(0x400, 0, text, &nf, result, 40) ? result : text;
+    return put_wtext(out, src);
+}
+/* "532 bytes", "1.30 KB", ... : the shell's short size text is shlwapi's StrFormatByteSizeW's */
+static WINAPI WCHAR *ord_s32_ShortSizeFormatW(DWORD value, WCHAR *out)
+{
+    WCHAR text[32];
+    auto fn = TT_BUILTIN_FN("shlwapi", StrFormatByteSizeW, WCHAR *, LONGLONG, WCHAR *, UINT);
+    if (!fn || !fn((LONGLONG)value, text, 32)) return nullptr;
+    return put_wtext(out, text);
+}
+
+/* Not here (Windows' logoff/find-computer dialogs, its DTF_* drive flags, its NUMFMT_* number formatter): they fail
+ * with their real argument counts (i386 stdcall pops them; the generic 0-argument stubs left ESP off) and failure
+ * values (0, not E_NOTIMPL, which reads as TRUE) */
+static WINAPI void ord_s32_SHHandleDiskFull(HWND hwnd, int drive) { (void)hwnd; (void)drive; }   /* no Disk Cleanup offer */
+static WINAPI int ord_s32_LogoffWindowsDialog(HWND hwnd) { (void)hwnd; tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return 0; }
+static WINAPI BOOL ord_s32_SHFindComputer(const void *pidlRoot, const void *pidlSaved) { (void)pidlRoot; (void)pidlSaved; tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
+static WINAPI int ord_s32_RealDriveTypeFlags(int drive, BOOL okToHitNet) { (void)drive; (void)okToHitNet; return 0; }
+static WINAPI int ord_s32_Int64ToString(LONGLONG v, WCHAR *out, UINT cch, BOOL useFormat, const void *fmt, DWORD flags)
+{
+    (void)v; (void)out; (void)cch; (void)useFormat; (void)fmt; (void)flags;
+    tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED);
+    return 0;
+}
+static WINAPI int ord_s32_LargeIntegerToString(const LONGLONG *v, WCHAR *out, UINT cch, BOOL useFormat, const void *fmt, DWORD flags)
+{
+    (void)v; (void)out; (void)cch; (void)useFormat; (void)fmt; (void)flags;
+    tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED);
+    return 0;
+}
 
 } /* namespace */
 
@@ -158,28 +250,28 @@ TT_EXPORTS("shell32", ord26100_shell32,
     ORD_X(35, ord_s32_PathRemoveFileSpecW), ORD_X(36, ord_s32_PathAppendW), ORD_X(37, ord_s32_PathCombineW), ORD_X(38, ord_s32_PathStripPathW),
     ORD_X(39, ord_s32_PathIsUNCW), ORD_X(40, ord_s32_PathIsRelativeW), ORD_X(44, ord_hr_0), ORD_X(45, ord_s32_PathFileExistsW),
     ORD_X(46, ord_s32_PathMatchSpecW), ORD_X(48, ord_s32_PathSetDlgItemPathW), ORD_X(50, ord_s32_PathStripToRootW), ORD_X(52, ord_s32_PathGetArgsW),
-    ORD_X(54, ord_hr_0), ORD_X(55, ord_s32_PathQuoteSpacesW), ORD_X(56, ord_s32_PathUnquoteSpacesW), ORD_X(57, ord_s32_PathGetDriveNumberW),
+    ORD_X(54, ord_s32_LogoffWindowsDialog), ORD_X(55, ord_s32_PathQuoteSpacesW), ORD_X(56, ord_s32_PathUnquoteSpacesW), ORD_X(57, ord_s32_PathGetDriveNumberW),
     ORD_X(58, ord_hr_4), ORD_X(60, ord_hr_1), ORD_X(61, ord_hr_6), ORD_X(65, ord_hr_1),
     ORD_X(69, ord_hr_0), ORD_X(70, ord_hr_5), ORD_X(76, ord_hr_0), ORD_X(78, ord_hr_4),
-    ORD_X(79, ord_hr_4), ORD_X(82, ord_hr_0), ORD_X(84, ord_hr_0), ORD_X(86, ord_hr_2),
-    ORD_X(87, ord_hr_1), ORD_X(91, ord_hr_0), ORD_X(93, ord_s32_Win32CreateDirectory), ORD_X(94, ord_s32_Win32RemoveDirectory),
+    ORD_X(79, ord_hr_4), ORD_X(82, ord_hr_0), ORD_X(84, ord_s32_SHIsBadInterfacePtr), ORD_X(86, ord_s32_SHRegisterDragDrop),
+    ORD_X(87, ord_s32_SHRevokeDragDrop), ORD_X(91, ord_s32_SHFindComputer), ORD_X(93, ord_s32_Win32CreateDirectory), ORD_X(94, ord_s32_Win32RemoveDirectory),
     ORD_X(95, ord_hr_1), ORD_X(97, ord_hr_3), ORD_X(99, ord_hr_2),
     ORD_X(101, ord_hr_0), ORD_X(104, ord_hr_1), ORD_X(105, ord_hr_2), ORD_X(106, ord_hr_2),
     ORD_X(107, ord_hr_3), ORD_X(108, ord_hr_2), ORD_X(109, ord_hr_1), ORD_X(110, ord_hr_6),
     ORD_X(111, ord_hr_1), ORD_X(112, ord_hr_2), ORD_X(113, ord_hr_5), ORD_X(114, ord_hr_5),
     ORD_X(115, ord_hr_6), ORD_X(116, ord_hr_6), ORD_X(117, ord_hr_2), ORD_X(118, ord_hr_1),
-    ORD_X(120, ord_hr_0), ORD_X(121, ord_hr_0), ORD_X(122, ord_hr_5), ORD_X(123, ord_hr_0),
+    ORD_X(120, ord_hr_0), ORD_X(121, ord_s32_SHFlushClipboard), ORD_X(122, ord_hr_5), ORD_X(123, ord_s32_SHFreeUnusedLibraries),
     ORD_X(124, ord_hr_3), ORD_X(126, ord_hr_3), ORD_X(127, ord_hr_4), ORD_X(128, ord_s32_DllGetClassObject),
     ORD_X(130, ord_hr_1), ORD_X(140, ord_hr_2), ORD_X(141, ord_hr_2), ORD_X(142, ord_hr_1),
     ORD_X(143, ord_hr_3), ORD_X(144, ord_hr_2), ORD_X(145, ord_s32_PathFindOnPathW), ORD_X(146, ord_hr_0),
-    ORD_X(148, ord_hr_9), ORD_X(151, ord_hr_1), ORD_X(156, ord_s32_ILGlobalFree), ORD_X(158, ord_hr_3),
+    ORD_X(148, ord_hr_9), ORD_X(151, ord_s32_SHLoadOLE), ORD_X(156, ord_s32_ILGlobalFree), ORD_X(158, ord_hr_3),
     ORD_X(159, ord_s32_PathIsDirectoryW), ORD_X(160, ord_hr_0), ORD_X(161, ord_hr_2), ORD_X(163, ord_hr_2),
     ORD_X(166, ord_hr_6), ORD_X(172, ord_hr_5), ORD_X(175, ord_s32_SHGetSpecialFolderPathW), ORD_X(177, ord_hr_0),
-    ORD_X(181, ord_hr_2), ORD_X(184, ord_hr_5), ORD_X(185, ord_hr_0), ORD_X(186, ord_hr_4),
-    ORD_X(187, ord_hr_0), ORD_X(188, ord_hr_1), ORD_X(194, ord_hr_4), ORD_X(197, ord_hr_0),
-    ORD_X(198, ord_hr_0), ORD_X(200, ord_hr_0), ORD_X(201, ord_hr_0), ORD_X(202, ord_hr_0),
-    ORD_X(203, ord_hr_0), ORD_X(204, ord_hr_0), ORD_X(206, ord_hr_0), ORD_X(209, ord_hr_0),
-    ORD_X(210, ord_hr_0), ORD_X(211, ord_hr_0), ORD_X(212, ord_hr_0), ORD_X(215, ord_hr_3),
+    ORD_X(181, ord_hr_2), ORD_X(184, ord_hr_5), ORD_X(185, ord_s32_SHHandleDiskFull), ORD_X(186, ord_hr_4),
+    ORD_X(187, ord_hr_0), ORD_X(188, ord_hr_1), ORD_X(197, ord_hr_0),
+    ORD_X(198, ord_hr_0), ORD_X(200, ord_s32_SHLocalAlloc), ORD_X(201, ord_s32_SHLocalFree), ORD_X(202, ord_s32_SHLocalReAlloc),
+    ORD_X(203, ord_s32_AddCommasW), ORD_X(204, ord_s32_ShortSizeFormatW), ORD_X(206, ord_hr_0), ORD_X(209, ord_s32_Int64ToString),
+    ORD_X(210, ord_s32_LargeIntegerToString), ORD_X(211, ord_hr_0), ORD_X(212, ord_hr_0), ORD_X(215, ord_hr_3),
     ORD_X(216, ord_hr_0), ORD_X(217, ord_hr_0), ORD_X(218, ord_hr_0), ORD_X(219, ord_hr_0),
     ORD_X(220, ord_hr_0), ORD_X(221, ord_hr_0), ORD_X(222, ord_hr_0), ORD_X(223, ord_hr_0),
     ORD_X(224, ord_hr_0), ORD_X(225, ord_hr_0), ORD_X(227, ord_hr_0), ORD_X(230, ord_hr_0),
@@ -190,9 +282,9 @@ TT_EXPORTS("shell32", ord26100_shell32,
     ORD_X(253, ord_hr_0), ORD_X(254, ord_hr_0), ORD_X(257, ord_hr_0), ORD_X(258, ord_hr_0),
     ORD_X(259, ord_hr_0), ORD_X(260, ord_hr_0), ORD_X(261, ord_hr_0), ORD_X(262, ord_hr_0),
     ORD_X(264, ord_hr_0), ORD_X(265, ord_hr_0), ORD_X(266, ord_hr_0), ORD_X(270, ord_hr_0),
-    ORD_X(271, ord_hr_0), ORD_X(525, ord_hr_0), ORD_X(640, ord_hr_6), ORD_X(641, ord_hr_1),
+    ORD_X(271, ord_hr_0), ORD_X(525, ord_s32_RealDriveTypeFlags), ORD_X(640, ord_s32_NTSHChangeNotifyRegister), ORD_X(641, ord_s32_NTSHChangeNotifyDeregister),
     ORD_X(643, ord_hr_0), ORD_X(646, ord_hr_0), ORD_X(648, ord_hr_0), ORD_X(650, ord_s32_PathIsSameRootW),
-    ORD_X(653, ord_hr_4), ORD_X(660, ord_hr_1), ORD_X(681, ord_hr_0), ORD_X(683, ord_hr_0),
+    ORD_X(653, ord_hr_4), ORD_X(681, ord_hr_0), ORD_X(683, ord_hr_0),
     ORD_X(684, ord_hr_0), ORD_X(690, ord_hr_0), ORD_X(691, ord_hr_0), ORD_X(700, ord_hr_0),
     ORD_X(702, ord_hr_0), ORD_X(703, ord_s32_GUIDFromStringA), ORD_X(707, ord_hr_0), ORD_X(708, ord_hr_0),
     ORD_X(711, ord_hr_0), ORD_X(712, ord_hr_0), ORD_X(713, ord_hr_0), ORD_X(714, ord_hr_1),
