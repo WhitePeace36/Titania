@@ -1194,7 +1194,8 @@ static bool nlmp_derive_keys(sch_ctx *c, const uint8_t esk[16])
     return ok;
 }
 
-/* HMAC_MD5(SigningKey, SeqNum || every DATA buffer, read-only ones too)[0..7] */
+/* HMAC_MD5(SigningKey, SeqNum || every DATA buffer except SECBUFFER_READONLY ones)[0..7]; READONLY_WITH_CHECKSUM
+ * buffers are signed */
 static bool nlmp_checksum(const nlmp_dir &d, SecBufferDesc *m, uint8_t cks[8])
 {
     EVP_MAC_CTX *mctx = hmac_new("MD5", d.sign, sizeof d.sign);
@@ -1204,7 +1205,7 @@ static bool nlmp_checksum(const nlmp_dir &d, SecBufferDesc *m, uint8_t cks[8])
     bool ok = EVP_MAC_update(mctx, seq, 4) == 1;
     for (ULONG i = 0; ok && i < m->cBuffers; i++) {
         const SecBuffer &b = m->pBuffers[i];
-        if (btype(b) != SECBUFFER_DATA || !b.cbBuffer) continue;
+        if (btype(b) != SECBUFFER_DATA || (b.BufferType & 0x80000000u) || !b.cbBuffer) continue;
         ok = b.cbBuffer <= 64u * 1024u * 1024u && b.pvBuffer && tt_mem_readable(b.pvBuffer, b.cbBuffer) &&
              EVP_MAC_update(mctx, (const unsigned char *)b.pvBuffer, b.cbBuffer) == 1;
     }
@@ -1223,7 +1224,7 @@ static void nlmp_signature(nlmp_dir &d, bool key_exch, uint8_t cks[8], uint8_t s
     wr_le32(sig + 12, d.seq++);
 }
 
-/* RC4 over the writable DATA buffers (read-only and READONLY_WITH_CHECKSUM ones are only signed) */
+/* RC4 over the writable DATA buffers (READONLY_WITH_CHECKSUM ones are only signed, READONLY ones neither) */
 static void nlmp_crypt_data(nlmp_dir &d, SecBufferDesc *m)
 {
     for (ULONG i = 0; i < m->cBuffers; i++) {
@@ -1329,6 +1330,7 @@ static SECURITY_STATUS ntlm_client_remote(sch_ctx *c, ULONG req, const uint8_t *
     if (!c->has_ntowf) return SEC_E_UNSUPPORTED_FUNCTION;   /* no password (EX2 packed credentials) */
     uint32_t neg = rd_le32(tok + 20) & (our_flags | 0x00800000u /* NEGOTIATE_TARGET_INFO */);
     if (neg & 0x00080000u /* EXTENDED_SESSIONSECURITY */) neg &= ~0x80u /* LM_KEY */;
+    if (neg & 1u /* UNICODE */) neg &= ~2u /* OEM */;   /* [MS-NLMP] 3.1.5.1.2: only one character set */
     /* Windows' default NtlmMinClientSec asks for 128-bit keys; signing and sealing are only done with extended
      * session security (NTLMv1-style CRC32 signatures are not implemented) */
     if ((neg & 0x30u /* SIGN | SEAL */) && (neg & 0x20080000u) != 0x20080000u) return SEC_E_UNSUPPORTED_FUNCTION;

@@ -112,13 +112,14 @@ static void test_ntlmv2_sign_seal(void)
     CredHandle cred; CtxtHandle ctx;
     if (!acquire(&cred, &id_w)) return;
     BYTE t2[256], t3[2048];
-    ULONG n2 = make_challenge(t2, 0xE28A8235u, TRUE), n3 = sizeof t3;
+    ULONG n2 = make_challenge(t2, 0xE28A8237u /* UNICODE | OEM */, TRUE), n3 = sizeof t3;
     SECURITY_STATUS st = client_legs(&cred, &ctx, ISC_REQ_CONFIDENTIALITY | ISC_REQ_INTEGRITY | ISC_REQ_CONNECTION, t2, n2, t3, &n3);
     CHECK(st == SEC_E_OK, "leg 2 st=%#lx (was SEC_E_UNSUPPORTED_FUNCTION)", (unsigned long)st);
     if (st != SEC_E_OK) { FreeCredentialsHandle(&cred); return; }
     CHECK(n3 >= 72 && !memcmp(t3, "NTLMSSP\0\3\0\0\0", 12), "AUTHENTICATE header");
     uint32_t neg = get32(t3 + 60);
     CHECK((neg & 0x60080030u) == 0x60080030u, "negotiated flags %#x", neg);
+    CHECK((neg & 3u) == 1u, "UNICODE without OEM %#x", neg);
 
     /* names, Unicode */
     CHECK(get16(t3 + 36) == 8 && get32(t3 + 40) + 8 <= n3 && !memcmp(t3 + get32(t3 + 40), L"User", 8), "user name");
@@ -152,7 +153,7 @@ static void test_ntlmv2_sign_seal(void)
     BYTE sign[16], seal[16], data[18], sig[16], h[16];
     magic_key(esk, "session key to client-to-server signing key magic constant", sign);
     magic_key(esk, "session key to client-to-server sealing key magic constant", seal);
-    rc4_stream(seal, ks, 18 + 8 + 8);
+    rc4_stream(seal, ks, 18 + 8 + 8 + 3 + 8);
     memcpy(data, L"Plaintext", 18);
     SecBuffer mb[2] = { { 18, SECBUFFER_DATA, data }, { 16, SECBUFFER_TOKEN, sig } };
     SecBufferDesc md = { SECBUFFER_VERSION, 2, mb };
@@ -176,6 +177,22 @@ static void test_ntlmv2_sign_seal(void)
     for (int i = 0; i < 8; i++) exp[4 + i] = h[i] ^ ks[26 + i];
     put32(exp + 12, 1);
     CHECK(st == SEC_E_OK && !memcmp(sig, exp, 16) && !memcmp(msg, "hello", 5), "MakeSignature st=%#lx", (unsigned long)st);
+
+    /* EncryptMessage (seq 2): READONLY data is neither signed nor sealed, READONLY_WITH_CHECKSUM data only signed */
+    BYTE wr[3], ro[2], ck[2];
+    memcpy(wr, "abc", 3); memcpy(ro, "ro", 2); memcpy(ck, "ck", 2);
+    SecBuffer xb[4] = { { 3, SECBUFFER_DATA, wr }, { 2, SECBUFFER_DATA | SECBUFFER_READONLY, ro },
+                        { 2, SECBUFFER_DATA | SECBUFFER_READONLY_WITH_CHECKSUM, ck }, { 16, SECBUFFER_TOKEN, sig } };
+    SecBufferDesc xd = { SECBUFFER_VERSION, 4, xb };
+    st = EncryptMessage(&ctx, 0, &xd, 0);
+    put32(seq, 2);
+    bhash(BCRYPT_MD5_ALGORITHM, sign, 16, seq, 4, "abc", 3, "ck", 2, h, 16);
+    for (int i = 0; i < 8; i++) exp[4 + i] = h[i] ^ ks[37 + i];
+    put32(exp + 12, 2);
+    sealed_ok = 1;
+    for (int i = 0; i < 3; i++) sealed_ok &= wr[i] == (BYTE)("abc"[i] ^ ks[34 + i]);
+    CHECK(st == SEC_E_OK && sealed_ok && !memcmp(ro, "ro", 2) && !memcmp(ck, "ck", 2), "read-only EncryptMessage st=%#lx", (unsigned long)st);
+    CHECK(!memcmp(sig, exp, 16), "READONLY buffer signed or READONLY_WITH_CHECKSUM buffer not signed");
 
     /* the server seals "Reply" (its seq 0): DecryptMessage restores it; a changed byte is SEC_E_MESSAGE_ALTERED */
     magic_key(esk, "session key to server-to-client signing key magic constant", sign);
