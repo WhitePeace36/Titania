@@ -3152,3 +3152,7 @@ src/menu.cpp              ^(user32ext|nonclient|user32_585|wave_1084_user32_mdi_
 tests/wave_1085_wine_conf_nls_locale.c ^wave_1085_wine_conf_nls_locale\b
 src/nls.cpp               ^wave_1085_wine_conf_nls_locale\b
 src/normaliz.cpp          ^wave_1085_wine_conf_nls_locale\b
+# wave_1092: Deep Audit #45: file_obj, SCM/service handles, tt_thread_object_new out of memory (sync.cpp stays FULL)
+tests/wave_1092_audit45_file_sync.c ^wave_1092_audit45_file_sync\b
+src/file.cpp              ^wave_1092_audit45_file_sync\b
+src/services.cpp          ^wave_1092_audit45_file_sync\b

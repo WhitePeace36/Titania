@@ -2263,7 +2263,7 @@ static WINAPI NTSTATUS tt_NtDelayExecution(BOOLEAN alertable, const LONGLONG *in
 tt_object *tt_thread_object_new(tt_thread *t)
 {
     tt_object *o = tt_object_new(TT_OBJ_THREAD);
-    if (!o) { tt_log("out of memory for a thread's object\n"); abort(); }   /* callers (process.cpp) have no failure path */
+    if (!o) return NULL;   /* each caller (process.cpp) handles it */
     o->u.thread.t = t;
     tt_thread_ref(t);   /* the object's reference to the tt_thread (tt_thread_object_destroy drops it) */
     o->refs++;   /* the running thread keeps one reference */
