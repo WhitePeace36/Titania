@@ -186,7 +186,9 @@ static void test_allocator(void)
     CHECK_HR(IMemAllocator_SetProperties(a, &req, &act), S_OK);
     CHECK(act.cBuffers == 2 && act.cbBuffer >= 100 && act.cbAlign == 16);
     CHECK_HR(IMemAllocator_Commit(a), S_OK);
-    CHECK_HR(IMemAllocator_SetProperties(a, &req, &act), VFW_E_ALREADY_COMMITTED);
+    ALLOCATOR_PROPERTIES act2 = act;
+    CHECK_HR(IMemAllocator_SetProperties(a, &req, &act2), VFW_E_ALREADY_COMMITTED);
+    CHECK(act2.cBuffers == 0 && act2.cbBuffer == 0);
     CHECK_HR(IMemAllocator_GetBuffer(a, &s1, NULL, NULL, 0), S_OK);
     CHECK_HR(IMemAllocator_GetBuffer(a, &s2, NULL, NULL, 0), S_OK);
     CHECK_HR(IMemAllocator_GetBuffer(a, &s3, NULL, NULL, AM_GBF_NOWAIT), VFW_E_TIMEOUT);

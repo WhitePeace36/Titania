@@ -266,7 +266,7 @@ static void test_inet(void)
     /* port 0 is printed (only the scheme's default is left out); ICU_ESCAPE escapes path and extra info */
     create_url(L"ftp", INTERNET_SCHEME_FTP, L"a b.test", 0, NULL, L"/x/y", L"?a=1", 0, L"ftp://a b.test:0/x/y?a=1");
     create_url(L"ftp", INTERNET_SCHEME_FTP, L"host.example", 80, NULL, L"/sp ace", L"?a=1", ICU_ESCAPE, L"ftp://host.example:80/sp%20ace?a=1");
-    create_url(L"https", INTERNET_SCHEME_HTTPS, L"host.example", 0, L"u", L"rel", L"#f", ICU_ESCAPE, L"https://u@host.example:0rel%23f");
+    create_url(L"https", INTERNET_SCHEME_HTTPS, L"host.example", 0, L"u", L"rel", L"#f", ICU_ESCAPE, L"https://u@host.example:0/rel%23f");
     create_url(L"http", INTERNET_SCHEME_HTTP, L"host.example", 80, NULL, L"/x", NULL, 0, L"http://host.example/x");
 
     canon(L"HTTP://HOST.TEST:80/", ICU_ENCODE_SPACES_ONLY, L"http://host.test/");

@@ -3548,13 +3548,13 @@ static void test_console_ctrl(void)
     /* only CTRL_C_EVENT and CTRL_BREAK_EVENT can be generated */
     SetLastError(0xdeadbeef);
     CHECK(!GenerateConsoleCtrlEvent(CTRL_CLOSE_EVENT, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
-    /* a console program has a console with redirected stdio (not on a terminal); DETACHED_PROCESS and CREATE_NO_WINDOW
-     * start it without one (rev-829: only a terminal counted, so a redirected console program lost its Ctrl+C) */
+    /* a console program has a console with redirected stdio (not on a terminal); DETACHED_PROCESS starts it without
+     * one, while CREATE_NO_WINDOW keeps a hidden console (Win11 26100 proc.inherit.no_window: console=1) */
     {
         SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
         HANDLE nul = CreateFileA("NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
         CHECK(nul != INVALID_HANDLE_VALUE);
-        static const DWORD fl[3] = { 0, DETACHED_PROCESS, CREATE_NO_WINDOW }, want[3] = { 7, 6, 6 };
+        static const DWORD fl[3] = { 0, DETACHED_PROCESS, CREATE_NO_WINDOW }, want[3] = { 7, 6, 7 };
         for (int i = 0; i < 3 && nul != INVALID_HANDLE_VALUE; i++) {
             char exe[MAX_PATH], cmd[MAX_PATH + 32];
             GetModuleFileNameA(NULL, exe, sizeof exe);

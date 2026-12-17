@@ -612,7 +612,7 @@ static void test_winrt_out_ptrs(void)
         (*(InspVtbl **)tp)->Release(tp);
     }
 
-    mk_str(L"Windows.Security.Cryptography.CryptographicBuffer", 50, &cls);
+    mk_str(L"Windows.Security.Cryptography.CryptographicBuffer", 49, &cls);
     void *cbs = NULL;
     CHECK(ro_fac(cls, &IID_ICryptoBufStatics_, &cbs) == S_OK && cbs);
     del_str(cls);
