@@ -11,6 +11,8 @@
  *     VkDescriptorSetAndBindingMappingEXT + VkDescriptorMappingSourceDataEXT)
  *   - VK_EXT_device_generated_commands (VkIndirectExecutionSetCreateInfoEXT +
  *     VkIndirectExecutionSetInfoEXT, VkIndirectCommandsLayoutTokenEXT)
+ *   - VK_KHR_ray_tracing_pipeline + VK_KHR_deferred_host_operations (VkRayTracingPipelineCreateInfoKHR
+ *     arrays, converted parameters kept alive while the operation is deferred)
  */
 #include <stddef.h>
 #include <stdint.h>
@@ -44,6 +46,22 @@ _Static_assert(sizeof(VkIndirectExecutionSetPipelineInfoEXT) == 24, "IndirectExe
 _Static_assert(offsetof(VkIndirectExecutionSetPipelineInfoEXT, initialPipeline) == 8, "IndirectExecutionSetPipelineInfoEXT.initialPipeline off");
 _Static_assert(sizeof(VkTensorViewCreateInfoARM) == 32, "TensorViewCreateInfoARM size");
 _Static_assert(offsetof(VkTensorViewCreateInfoARM, tensor) == 16, "TensorViewCreateInfoARM.tensor off");
+/* ray tracing pipelines, deferred host copies, descriptor heaps (Linux i386: 64 / 28 / 20 bytes) */
+_Static_assert(sizeof(VkRayTracingPipelineCreateInfoKHR) == 72, "RayTracingPipelineCreateInfoKHR size");
+_Static_assert(offsetof(VkRayTracingPipelineCreateInfoKHR, layout) == 48, "RayTracingPipelineCreateInfoKHR.layout off");
+_Static_assert(offsetof(VkRayTracingPipelineCreateInfoKHR, basePipelineHandle) == 56, "RayTracingPipelineCreateInfoKHR.basePipelineHandle off");
+_Static_assert(offsetof(VkRayTracingPipelineCreateInfoKHR, basePipelineIndex) == 64, "RayTracingPipelineCreateInfoKHR.basePipelineIndex off");
+_Static_assert(sizeof(VkRayTracingShaderGroupCreateInfoKHR) == 32, "RayTracingShaderGroupCreateInfoKHR size");
+_Static_assert(sizeof(VkCopyAccelerationStructureInfoKHR) == 32, "CopyAccelerationStructureInfoKHR size");
+_Static_assert(sizeof(VkCopyAccelerationStructureToMemoryInfoKHR) == 32, "CopyAccelerationStructureToMemoryInfoKHR size");
+_Static_assert(offsetof(VkCopyAccelerationStructureToMemoryInfoKHR, dst) == 16, "CopyAccelerationStructureToMemoryInfoKHR.dst off");
+_Static_assert(sizeof(VkCopyMemoryToAccelerationStructureInfoKHR) == 32, "CopyMemoryToAccelerationStructureInfoKHR size");
+_Static_assert(sizeof(VkDeviceOrHostAddressKHR) == 8 && _Alignof(VkDeviceOrHostAddressKHR) == 8, "DeviceOrHostAddressKHR");
+_Static_assert(sizeof(VkAccelerationStructureCreateInfoKHR) == 56, "AccelerationStructureCreateInfoKHR size");
+_Static_assert(sizeof(VkDescriptorBufferBindingInfoEXT) == 24, "DescriptorBufferBindingInfoEXT size");
+_Static_assert(sizeof(VkDescriptorSetAndBindingMappingEXT) == 76, "DescriptorSetAndBindingMappingEXT size");
+_Static_assert(offsetof(VkDescriptorSetAndBindingMappingEXT, sourceData) == 28, "DescriptorSetAndBindingMappingEXT.sourceData off");
+_Static_assert(sizeof(VkBindHeapInfoEXT) == 40, "BindHeapInfoEXT size");
 #endif
 
 static int fail(const char *msg)
@@ -744,6 +762,153 @@ static int test_device_generated_commands(VkInstance inst, VkPhysicalDevice pd, 
     return 0;
 }
 
+/* raygen: OpEntryPoint RayGenerationKHR "main" that only returns (SPIR-V 1.5) */
+static const uint32_t trivial_rgen_spv[] = {
+    0x07230203, 0x00010500, 0x00070000, 0x00000005, 0x00000000, 0x00020011,
+    0x0000117f, 0x0006000a, 0x5f565053, 0x5f52484b, 0x5f796172, 0x63617274,
+    0x00676e69, 0x0003000e, 0x00000000, 0x00000001, 0x0005000f, 0x000014c1,
+    0x00000001, 0x6e69616d, 0x00000000, 0x00020013, 0x00000002, 0x00030021,
+    0x00000003, 0x00000002, 0x00050036, 0x00000002, 0x00000001, 0x00000000,
+    0x00000003, 0x000200f8, 0x00000004, 0x000100fd, 0x00010038
+};
+
+/* run a deferred operation to completion: join, then wait for the threads still working on it */
+static VkResult finish_deferred(VkDevice dev, VkDeferredOperationKHR op, PFN_vkDeferredOperationJoinKHR join,
+                                PFN_vkGetDeferredOperationResultKHR result)
+{
+    VkResult r = join(dev, op);
+    for (int i = 0; i < 10000 && (r == VK_THREAD_IDLE_KHR || r == VK_THREAD_DONE_KHR || r == VK_NOT_READY); i++) {
+        if (r == VK_THREAD_IDLE_KHR) { r = join(dev, op); continue; }
+        Sleep(1);
+        r = result(dev, op);
+    }
+    return r == VK_SUCCESS ? result(dev, op) : r;
+}
+
+/* overwrites the stack the previous thunk's per-call conversion arena used */
+static __attribute__((noinline)) void scribble_stack(void)
+{
+    volatile char buf[8192];
+    for (unsigned i = 0; i < sizeof buf; i++) buf[i] = (char)0xA5;
+}
+
+/* VkRayTracingPipelineCreateInfoKHR (72 -> 64 bytes on i386, two per call) created directly and as a deferred
+ * host operation: the implementation may read the converted create infos until the operation completes */
+static int test_rt_pipeline_deferred(VkInstance inst, VkPhysicalDevice pd, uint32_t qfi,
+                                     const VkExtensionProperties *exts, uint32_t nexts)
+{
+    if (!has_ext(exts, nexts, VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME) ||
+        !has_ext(exts, nexts, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) ||
+        !has_ext(exts, nexts, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME)) {
+        printf("  RT: not advertised on ICD (skip)\n");
+        return 0;
+    }
+    LOAD(inst, vkGetPhysicalDeviceFeatures2);
+    LOAD(inst, vkCreateDevice);
+    LOAD(inst, vkGetDeviceProcAddr);
+
+    VkPhysicalDeviceRayTracingPipelineFeaturesKHR rt_feat = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR, NULL };
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR as_feat = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR, &rt_feat };
+    VkPhysicalDeviceBufferDeviceAddressFeatures bda_feat = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES, &as_feat };
+    VkPhysicalDeviceFeatures2 feat2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &bda_feat };
+    vkGetPhysicalDeviceFeatures2(pd, &feat2);
+    if (!rt_feat.rayTracingPipeline || !as_feat.accelerationStructure || !bda_feat.bufferDeviceAddress) {
+        printf("  RT: feature unsupported on ICD (skip)\n");
+        return 0;
+    }
+
+    /* the raygen shader is SPIR-V 1.5: core since Vulkan 1.2, which main() requires */
+    const char *dev_exts[] = { VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
+                               VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME };
+    uint32_t ndev_exts = 3;
+    VkPhysicalDeviceRayTracingPipelineFeaturesKHR en_rt = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR, NULL };
+    en_rt.rayTracingPipeline = VK_TRUE;
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR en_as = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR, &en_rt };
+    en_as.accelerationStructure = VK_TRUE;
+    VkPhysicalDeviceBufferDeviceAddressFeatures en_bda = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES, &en_as };
+    en_bda.bufferDeviceAddress = VK_TRUE;
+    float prio = 1.0f;
+    VkDeviceQueueCreateInfo qci = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, qfi, 1, &prio };
+    VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &en_bda, 0, 1, &qci, 0, NULL, ndev_exts, dev_exts, NULL };
+    VkDevice dev = VK_NULL_HANDLE;
+    if (vkCreateDevice(pd, &dci, NULL, &dev) != VK_SUCCESS) return fail("RT: vkCreateDevice failed");
+
+#define DLOAD(f) PFN_##f f = (PFN_##f)vkGetDeviceProcAddr(dev, #f)
+    DLOAD(vkDestroyDevice);
+    DLOAD(vkCreateShaderModule);
+    DLOAD(vkDestroyShaderModule);
+    DLOAD(vkCreatePipelineLayout);
+    DLOAD(vkDestroyPipelineLayout);
+    DLOAD(vkDestroyPipeline);
+    DLOAD(vkCreateRayTracingPipelinesKHR);
+    DLOAD(vkCreateDeferredOperationKHR);
+    DLOAD(vkDestroyDeferredOperationKHR);
+    DLOAD(vkDeferredOperationJoinKHR);
+    DLOAD(vkGetDeferredOperationResultKHR);
+#undef DLOAD
+    int rc = 0;
+    VkShaderModule sm = VK_NULL_HANDLE;
+    VkPipelineLayout pl = VK_NULL_HANDLE;
+    VkDeferredOperationKHR op = VK_NULL_HANDLE;
+    VkPipeline pipes[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
+    if (!vkCreateShaderModule || !vkCreateRayTracingPipelinesKHR || !vkCreateDeferredOperationKHR || !vkDestroyDeferredOperationKHR ||
+        !vkDeferredOperationJoinKHR || !vkGetDeferredOperationResultKHR) { rc = fail("RT: device functions missing"); goto out; }
+
+    /* misuse: destroying the null operation and an operation no command used is valid and must not crash */
+    vkDestroyDeferredOperationKHR(dev, VK_NULL_HANDLE, NULL);
+    if (vkCreateDeferredOperationKHR(dev, NULL, &op) != VK_SUCCESS || !op) { rc = fail("RT: vkCreateDeferredOperationKHR"); goto out; }
+    vkDestroyDeferredOperationKHR(dev, op, NULL);
+    op = VK_NULL_HANDLE;
+
+    VkShaderModuleCreateInfo smci = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, sizeof trivial_rgen_spv, trivial_rgen_spv };
+    VkPipelineLayoutCreateInfo plci = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+    if (vkCreateShaderModule(dev, &smci, NULL, &sm) != VK_SUCCESS || vkCreatePipelineLayout(dev, &plci, NULL, &pl) != VK_SUCCESS) {
+        rc = fail("RT: shader module / pipeline layout");
+        goto out;
+    }
+    VkPipelineShaderStageCreateInfo stage = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_RAYGEN_BIT_KHR, sm, "main", NULL };
+    VkRayTracingShaderGroupCreateInfoKHR group = { VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR, NULL,
+        VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR, 0, VK_SHADER_UNUSED_KHR, VK_SHADER_UNUSED_KHR, VK_SHADER_UNUSED_KHR, NULL };
+    VkRayTracingPipelineCreateInfoKHR ci[2];
+    memset(ci, 0, sizeof ci);
+    for (int i = 0; i < 2; i++) {
+        ci[i].sType = VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR;
+        ci[i].stageCount = 1;
+        ci[i].pStages = &stage;
+        ci[i].groupCount = 1;
+        ci[i].pGroups = &group;
+        ci[i].maxPipelineRayRecursionDepth = 1;
+        ci[i].layout = pl;   /* lands at Linux i386 offset 44: a wrong stride or offset loses it */
+        ci[i].basePipelineIndex = -1;
+    }
+
+    /* 1. direct */
+    VkResult r = vkCreateRayTracingPipelinesKHR(dev, VK_NULL_HANDLE, VK_NULL_HANDLE, 2, ci, NULL, pipes);
+    if (r != VK_SUCCESS || !pipes[0] || !pipes[1]) { rc = fail("RT: direct vkCreateRayTracingPipelinesKHR"); goto out; }
+    for (int i = 0; i < 2; i++) { vkDestroyPipeline(dev, pipes[i], NULL); pipes[i] = VK_NULL_HANDLE; }
+
+    /* 2./3. deferred twice on one operation (the second use replaces the first command's parameters) */
+    if (vkCreateDeferredOperationKHR(dev, NULL, &op) != VK_SUCCESS || !op) { rc = fail("RT: vkCreateDeferredOperationKHR"); goto out; }
+    for (int round = 0; round < 2; round++) {
+        r = vkCreateRayTracingPipelinesKHR(dev, op, VK_NULL_HANDLE, 2, ci, NULL, pipes);
+        if (r == VK_OPERATION_DEFERRED_KHR) {
+            scribble_stack();
+            r = finish_deferred(dev, op, vkDeferredOperationJoinKHR, vkGetDeferredOperationResultKHR);
+        } else if (r == VK_OPERATION_NOT_DEFERRED_KHR) r = VK_SUCCESS;
+        printf("  RT: deferred round %d -> %d\n", round, (int)r);
+        if (r != VK_SUCCESS || !pipes[0] || !pipes[1]) { rc = fail("RT: deferred vkCreateRayTracingPipelinesKHR"); goto out; }
+        for (int i = 0; i < 2; i++) { vkDestroyPipeline(dev, pipes[i], NULL); pipes[i] = VK_NULL_HANDLE; }
+    }
+    printf("  RT: OK\n");
+out:
+    for (int i = 0; i < 2; i++) if (pipes[i]) vkDestroyPipeline(dev, pipes[i], NULL);
+    if (op) vkDestroyDeferredOperationKHR(dev, op, NULL);
+    if (pl) vkDestroyPipelineLayout(dev, pl, NULL);
+    if (sm) vkDestroyShaderModule(dev, sm, NULL);
+    vkDestroyDevice(dev, NULL);
+    return rc;
+}
+
 int main(void)
 {
     if (!vk_init()) {
@@ -819,6 +984,7 @@ int main(void)
             rc |= test_descriptor_buffer(inst, pds[d], 0, exts, nexts);
             rc |= test_descriptor_heap(inst, pds[d], 0, exts, nexts);
             rc |= test_device_generated_commands(inst, pds[d], 0, exts, nexts);
+            rc |= test_rt_pipeline_deferred(inst, pds[d], 0, exts, nexts);
         }
         free(exts);
     }

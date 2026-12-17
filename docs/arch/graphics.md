@@ -403,9 +403,13 @@ the reverse, so `CreateProcess` works across architectures; .NET IL-only images 
   its count member, array of struct pointers, pNext); an interpreter converts parameters in and
   outputs back per call, using an arena. Thunks are stdcall (VKAPI_CALL on x86). Array lengths come
   from the naming convention (`stageCount`/`pStages`, or the count directly before the pointer).
-  Unions are copied verbatim, so the extensions that select a union member through another field
-  (descriptor heap/buffer, acceleration structures, device-generated commands) are not offered to
-  32-bit programs.
+  Unions whose arms differ between the ABIs are converted through the arm their discriminator
+  selects (`TAGGED_UNIONS`: acceleration-structure geometry, descriptor buffer/heap data and mappings,
+  device-generated commands, cluster acceleration structures); the generator fails the build on an
+  unregistered or unmapped converting union. A command deferred as a host operation
+  (`VK_OPERATION_DEFERRED_KHR`) keeps its converted parameters in a heap arena owned by the
+  `VkDeferredOperationKHR` until the next command deferred on it or its destruction. A conversion
+  that runs out of memory fails the call (`VK_ERROR_OUT_OF_HOST_MEMORY`, void commands are skipped).
 - Direct3D 8/9: DXVK on the converted Vulkan bridge (d3d8/9/10/11); 2D DirectDraw is Titania's own, D3D3-7 through d7vk on it.
   Titania never uses wined3d (nor Wine's d3dcompiler_47, which imports it): `d3dcompiler_*` are
   Titania's own fallback builtins on vkd3d-shader (`src/d3dcompiler.cpp`).

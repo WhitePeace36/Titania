@@ -936,7 +936,7 @@ static VkBool32 VKAPI_PTR utils_tramp(VkDebugUtilsMessageSeverityFlagBitsEXT s, 
 #ifndef __x86_64__   /* the callback data (object names with 64-bit handles) in the Windows layout */
     vk32_arena ar; vk32_arena_init(&ar);
     const VkDebugUtilsMessengerCallbackDataEXT *wd = (const VkDebugUtilsMessengerCallbackDataEXT *)vk32_to_win(&ar, VK32_S_VkDebugUtilsMessengerCallbackDataEXT, d, 1);
-    VkBool32 r = ((ms_utils_cb)w->cb)(s, t, wd, w->user);
+    VkBool32 r = ar.oom ? VK_FALSE : ((ms_utils_cb)w->cb)(s, t, wd, w->user);   /* no message rather than a partial one */
     vk32_arena_free(&ar);
     return r;
 #else

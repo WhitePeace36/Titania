@@ -129,7 +129,7 @@
   custom cursor images.
 - io_uring for overlapped file I/O (`uring.cpp`); per-object locks for waits and signals
   ([sync.md](sync.md)); `FormatMessage` with the system message table.
-- 32-bit programs (`make all32`, [graphics.md](graphics.md)).
+- 32-bit programs (`make all32`, [graphics.md](graphics.md)), including the Vulkan ray-tracing, deferred host operation and descriptor buffer/heap structure conversions.
 - Printing ([graphics.md](graphics.md) "Printing"): winspool printers ("Microsoft Print to PDF" + CUPS queues),
   DEVMODE/forms/DeviceCapabilities, printer DCs rendered to PDF, raw jobs, PrintDlg/PrintDlgEx/PageSetupDlg.
 - Direct2D on D3D11/DXVK (`d2d1*.cpp`): HWND/DXGI/DC/WIC/compatible targets, device contexts,
@@ -142,7 +142,6 @@
 **Not yet implemented** (priority order for running real games and desktop apps):
 1. comctl32 list view groups and DirectWrite/D2D1 features (sprite batches, SVG, ink, image sources) WPF / paint.net may need.
 2. PipeWire route volume for hardware sinks (volume is the node's `Props` today).
-3. 32-bit: ray tracing and descriptor-heap extensions (union selectors in the Vulkan conversion).
 4. GL in child windows at their offset, `WGL_ARB_pbuffer`.
 5. Cross-process windows, the rest: custom cursor images and IME over an embedded child, GDI on
    another process's window; DirectComposition effects, animations and cross-process surfaces

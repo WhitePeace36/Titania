@@ -475,7 +475,7 @@ def main():
                     elif pp[1].endswith("Count") and pp[3] == "uint32_t" and pp[4] == 1: cnt = f"({pp[1]} ? *{pp[1]} : 0)"
                     elif i > 1 and args[i - 2][1].endswith("Count") and args[i - 2][3] == "uint32_t" and args[i - 2][4] == 0 and pp[4] == 1 and pp[3] in ok and needs[pp[3]]:
                         cnt = args[i - 2][1]   # two arrays sharing one count
-                pre.append(f"    void *h{i} = vk32_in(&ar, {ok[t].sidx}, {an}, {cnt});")
+                pre.append(f"    void *h{i} = vk32_in(ar, {ok[t].sidx}, {an}, {cnt});")
                 call.append(f"({p.rsplit(an, 1)[0].strip()})h{i}")
                 if not const:
                     post.append(f"    vk32_out({ok[t].sidx}, {an}, h{i}, {cnt});")
@@ -484,13 +484,27 @@ def main():
         if not pre and name not in SPECIAL:
             rv = "" if ret == "void" else "return "
             hook = " vk32_gpl_forget(pipeline);" if name == "vkDestroyPipeline" else ""
-            o.append(f"static VKT_WINAPI {ret} tt_vk_{name}({decl}) {{{hook} {rv}{target}({', '.join(call)}); }}")
+            after = " vk32_deferred_forget(operation);" if name == "vkDestroyDeferredOperationKHR" else ""
+            o.append(f"static VKT_WINAPI {ret} tt_vk_{name}({decl}) {{{hook} {rv}{target}({', '.join(call)});{after} }}")
             continue
         nconv += 1
         o.append(f"static VKT_WINAPI {ret} tt_vk_{name}({decl})")
         o.append("{")
-        o.append("    vk32_arena ar; vk32_arena_init(&ar);")
+        # a deferred host operation may read the converted parameters after the call returns
+        deferred = next((a[1] for a in args if a[3] == "VkDeferredOperationKHR" and a[4] == 0), None)
+        if deferred:
+            if ret != "VkResult":
+                raise RuntimeError(f"gen_vulkan32: deferrable command {name} does not return VkResult")
+            o.append(f"    vk32_arena ar_s, *ar = vk32_deferred_begin({deferred}, &ar_s);")
+            o.append("    if (!ar) return VK_ERROR_OUT_OF_HOST_MEMORY;")
+            free_ar = f"vk32_deferred_end({deferred}, ar, &ar_s, {{r}});"
+        else:
+            o.append("    vk32_arena ar_s, *ar = &ar_s; vk32_arena_init(ar);")
+            free_ar = "vk32_arena_free(ar);"
         o.extend(pre)
+        if pre:   # a conversion out of memory: fail like the host would rather than pass it a NULL
+            fail = "VK_ERROR_OUT_OF_HOST_MEMORY" if ret == "VkResult" else "" if ret == "void" else f"({ret})0"
+            o.append(f"    if (ar->oom) {{ {free_ar.format(r='VK_ERROR_OUT_OF_HOST_MEMORY')} return{' ' + fail if fail else ''}; }}")
         if ret == "void": o.append(f"    {target}({', '.join(call)});")
         else: o.append(f"    {ret} r = {target}({', '.join(call)});")
         if name == "vkCreateGraphicsPipelines":
@@ -502,7 +516,7 @@ def main():
                 o.append("    }")
             else:
                 o.extend(post)
-        o.append("    vk32_arena_free(&ar);")
+        o.append("    " + free_ar.format(r="r"))
         if ret != "void": o.append("    return r;")
         o.append("}")
     o.append("")
