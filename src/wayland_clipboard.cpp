@@ -659,7 +659,7 @@ bool tt_wl_clip_read(const char *mime, std::string &out, int timeout_ms, size_t 
     if (!tt_wl_clip_available()) return false;
     int p[2];
     tt_wl_lock();
-    if (!clip_sel || pipe2(p, O_CLOEXEC) < 0) { tt_wl_unlock(); return false; }
+    if (!clip_sel || is_ours(clip_sel) || pipe2(p, O_CLOEXEC) < 0) { tt_wl_unlock(); return false; }
     wl_data_offer_receive(clip_sel->offer, mime, p[1]);
     tt_wl_unlock();
     flush();

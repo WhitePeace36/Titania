@@ -79,14 +79,14 @@ printf '%s\r\n' "$nuri" >"$D/n.uri"; printf 'cut\n%s' "$nuri" >"$D/n.gnome"
 P "set text/plain;charset=utf-8=$D/n.txt text/html=$D/n.html text/rtf=$D/n.rtf text/uri-list=$D/n.uri x-special/gnome-copied-files=$D/n.gnome image/png=$D/png"
 T lost
 T focus
-T "read $(winpath "$D/native file.txt")"
-
-# ---- the bridge: a process without a Wayland seat (/dev/shm only, as a CEF/CoherentUI host) sees the text Titania
-# mirrored from the native selection, which stays the native program's; a selection without text withdraws it ----
+# ---- the bridge: before Titania reads the clipboard itself, a process without a Wayland seat (/dev/shm only, as a
+# CEF/CoherentUI host) sees the text Titania proactively mirrored from the native selection, which stays the native
+# program's; a selection without text withdraws it ----
 printf 'n1\r\nn2 \xc3\xa9' >"$D/bridge.want"
 H() { env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server $TT wave_1053_clip_shm_bridge.exe expect "$1" 2>&1 | grep -q 'EXPECT OK' || fail "window-less process: $2"; }
 H "$(winpath "$D/bridge.want")" "no mirrored native text"
 P cancelled; [ "$R" = "CANCELLED no" ] || fail "the bridge took the native program's selection: $R"
+T "read $(winpath "$D/native file.txt")"
 P unmap; P map; P "set image/png=$D/png"
 T focus
 H none "the mirrored text outlived a native selection without text"

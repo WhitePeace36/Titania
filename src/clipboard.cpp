@@ -915,7 +915,7 @@ void sync_shm_clip()
  * Titania process's copy, which it published itself) withdraws our earlier mirror if it is still the current
  * one. Text only: images and other formats stay lazy. */
 bool bridge_want, bridge_running;
-DWORD bridged_clip_seq;           /* the clipboard generation mirrored (or found not to be mirrored) */
+DWORD bridged_clip_seq, foreign_clip_seq;   /* last mirrored generation; last foreign offer generation */
 uint32_t bridged_shm_seq;         /* its SHM seq while it may still be current, else 0 */
 DWORD bridge_s0_for; uint32_t bridge_s0;           /* the SHM seq when the bridge first saw that generation */
 std::string bridge_text; DWORD bridge_text_seq;   /* CF_UNICODETEXT GetClipboardData already read */
@@ -946,7 +946,7 @@ void *bridge_worker(void *)
             bridge_want = false;
             std::string given = std::move(bridge_text);
             bridge_text.clear();
-            if (bridged_clip_seq == clip_seq) continue;
+            if (bridged_clip_seq == clip_seq || foreign_clip_seq != clip_seq) continue;
             seq = clip_seq; ns = foreign_ns; mine = bridged_shm_seq;
             have_s0 = bridge_s0_for == seq; s0 = bridge_s0;
             static const char src[] = "application/x-titania-source;";   /* clip_marker (wayland.cpp) */
@@ -1043,7 +1043,7 @@ HANDLE render_foreign(UINT fmt, const std::string &mime)
         return e->data;
     }
     e->data = h;
-    if (fmt == CF_UNICODETEXT && bridged_clip_seq != clip_seq) {   /* the bridge's own read failed or is still running */
+    if (fmt == CF_UNICODETEXT && foreign_clip_seq == clip_seq && bridged_clip_seq != clip_seq) {   /* the bridge's own read failed or is still running */
         bridge_text = std::move(d); bridge_text_seq = clip_seq;
         bridge_kick_locked();
     }
@@ -1336,12 +1336,13 @@ void tt_user_on_clip_offer(const std::vector<std::string> &mimes)
         foreign_pending = true;
         foreign_mimes = mimes;
         clip_seq++;
+        foreign_clip_seq = clip_seq;
         struct timespec ts{};
         clock_gettime(CLOCK_MONOTONIC, &ts);
         foreign_ns = (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
         bool text = false;
         for (const std::string &m : mimes) text |= is_text_mime(m);
-        if (text || bridged_shm_seq) bridge_kick_locked();   /* something to mirror or to withdraw */
+        if (text || bridged_shm_seq || bridge_running) bridge_kick_locked();   /* something to mirror or to withdraw */
         /* the owner learns at once that someone else emptied the clipboard (OleIsCurrentClipboard, editors that
          * drop their delayed data); it stayed the owner until the next clipboard call in this process */
         old = clip_owner;
