@@ -905,9 +905,11 @@ static inline bool io_locked(tt_object *o, int fd, const OVERLAPPED *ov, bool se
  * size Titania reports) or fail with ERROR_INVALID_PARAMETER, as on Windows; the position is the OVERLAPPED's offset,
  * else the file pointer. (The buffer's own alignment, which Windows checks against the device, is not checked.)
  * u.file.unbuffered is set for regular files only. */
-static __attribute__((noinline)) bool unbuffered_misaligned(int fd, const OVERLAPPED *ov, DWORD n)
+static __attribute__((noinline)) bool unbuffered_misaligned(int fd, const OVERLAPPED *ov, DWORD n, bool write)
 {
     uint64_t at = ov ? ((uint64_t)ov->OffsetHigh << 32 | ov->Offset) : (uint64_t)lseek(fd, 0, SEEK_CUR);
+    struct stat st;   /* FILE_WRITE_TO_END_OF_FILE: the real end must be aligned (a read at ~0 stays rejected) */
+    if (write && ov && (ov->Offset & ov->OffsetHigh) == ~0u) at = fstat(fd, &st) ? 1 : (uint64_t)st.st_size;
     return (at | n) & 511;
 }
 /* A synchronous handle's transfer that can wait (a pipe, FIFO, terminal or device: CreatePipe's ends, a FIFO or /dev
@@ -949,7 +951,7 @@ static BOOL file_read(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov
     if (ov) tt_overlapped_start(ov);
     if (__builtin_expect(!ov && o->u.file.overlapped, 0) && fd > 2 && seekable(o.get(), fd)) { set_file_win_err(ERROR_INVALID_PARAMETER); return FALSE; }   /* (no file pointer) */
     bool seek = ov && seekable(o.get(), fd);
-    if (o->u.file.unbuffered && unbuffered_misaligned(fd, ov, n)) { if (nread) *nread = 0; set_file_win_err(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (o->u.file.unbuffered && unbuffered_misaligned(fd, ov, n, false)) { if (nread) *nread = 0; set_file_win_err(ERROR_INVALID_PARAMETER); return FALSE; }
     if (io_locked(o.get(), fd, ov, seek, n, false, key)) { if (nread) *nread = 0; set_file_win_err(ERROR_LOCK_VIOLATION); return FALSE; }
     if (ov && !seek && o->u.file.overlapped) return tt_async_io(h, o.get(), ov, buf, n, false, nread) == 1;
     if (ov && seek && o->u.file.overlapped) { int u = tt_uring_file_io(h, o.get(), ov, buf, n, false, nread, NULL); if (u != -2) return u == 1; }
@@ -1095,7 +1097,7 @@ static BOOL file_write(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERL
     if (__builtin_expect(!ov && o->u.file.overlapped, 0) && fd > 2 && seekable(o.get(), fd)) { set_file_win_err(ERROR_INVALID_PARAMETER); return FALSE; }   /* (no file pointer) */
     bool seek = ov && fd > 2 && seekable(o.get(), fd);
     bool to_end = seek && (ov->Offset & ov->OffsetHigh) == ~0u;   /* FILE_WRITE_TO_END_OF_FILE (bug: pwrite(-1) EINVAL, or offset 0 via io_uring) */
-    if (o->u.file.unbuffered && unbuffered_misaligned(fd, ov, n)) { if (written) *written = 0; set_file_win_err(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (o->u.file.unbuffered && unbuffered_misaligned(fd, ov, n, true)) { if (written) *written = 0; set_file_win_err(ERROR_INVALID_PARAMETER); return FALSE; }
     if (io_locked(o.get(), fd, ov, seek, n, true, key)) { if (written) *written = 0; set_file_win_err(ERROR_LOCK_VIOLATION); return FALSE; }
     if (ov && !seek && o->u.file.overlapped) return tt_async_io(h, o.get(), ov, (void *)buf, n, true, written) == 1;
     if (ov && seek && o->u.file.overlapped && !o->u.file.append && !to_end) { int u = tt_uring_file_io(h, o.get(), ov, (void *)buf, n, true, written, NULL); if (u != -2) return u == 1; }
@@ -1192,7 +1194,7 @@ static BOOL file_io_ex(HANDLE h, void *b, DWORD n, OVERLAPPED *ov, io_completion
         return ok;
     }
     /* sector-aligned as for ReadFile (bug: unchecked, a misaligned ReadFileEx succeeded) */
-    if (o->u.file.unbuffered && unbuffered_misaligned(fd, ov, n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (o->u.file.unbuffered && unbuffered_misaligned(fd, ov, n, write)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (io_locked(o.get(), fd, ov, true, n, write, 0)) { tt_set_last_error(ERROR_LOCK_VIOLATION); return FALSE; }   /* no routine */
     if (o->u.file.overlapped) {
         int u = tt_uring_file_io(h, o.get(), ov, b, n, write, NULL, (io_completion_t)cb);
@@ -1241,7 +1243,7 @@ static BOOL scatter_gather(HANDLE h, FILE_SEGMENT_ELEMENT_ *seg, DWORD n, DWORD 
     }
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(ov, sizeof *ov, &pst)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    if (unbuffered_misaligned(fd, ov, n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (unbuffered_misaligned(fd, ov, n, false)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* (false: pwritev takes no write-to-end offset, so ~0 stays rejected) */
     if (write) {
         DWORD a = tt_handle_access(h);
         if (a && !(a & 2 /* FILE_WRITE_DATA */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }

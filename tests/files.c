@@ -3221,6 +3221,23 @@ int main(int argc, char **argv) {
             VirtualFree(guard, 0, MEM_RELEASE);
         }
         CloseHandle(nf); DeleteFileA("nt_io.txt");
+        /* FILE_NO_INTERMEDIATE_BUFFERING + FILE_WRITE_TO_END_OF_FILE: the real end is what must be sector-aligned
+         * (bug: the offset ~0 itself was checked, so every unbuffered write-to-end failed) */
+        HANDLE uf = CreateFileA("nt_unbuf.bin", GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_NO_BUFFERING, NULL);
+        char *sb = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        DWORD uw = 0; LARGE_INTEGER end = { .QuadPart = -1 }, usz = { 0 };
+        FILE_END_OF_FILE_INFO eofi = { .EndOfFile.QuadPart = 4100 };
+        if (uf == INVALID_HANDLE_VALUE || !sb || !WriteFile(uf, sb, 4096, &uw, NULL) || uw != 4096) { printf("unbuffered setup %lu\n", GetLastError()); ok2 = 0; }
+        else {
+            st = nt_write(uf, NULL, NULL, NULL, &io, sb, 512, &end, NULL);
+            if (st || io.Information != 512 || !GetFileSizeEx(uf, &usz) || usz.QuadPart != 4608) { printf("unbuffered write-to-end %#lx %lld\n", st, (long long)usz.QuadPart); ok2 = 0; }
+            if ((st = nt_write(uf, NULL, NULL, NULL, &io, sb, 100, &end, NULL)) != (LONG)0xC000000D) { printf("unbuffered write-to-end 100 bytes %#lx\n", st); ok2 = 0; }
+            if (!SetFileInformationByHandle(uf, FileEndOfFileInfo, &eofi, sizeof eofi)) { printf("unbuffered SetEndOfFile %lu\n", GetLastError()); ok2 = 0; }
+            else if ((st = nt_write(uf, NULL, NULL, NULL, &io, sb, 512, &end, NULL)) != (LONG)0xC000000D) { printf("unbuffered write-to-end at 4100 %#lx\n", st); ok2 = 0; }
+        }
+        if (sb) VirtualFree(sb, 0, MEM_RELEASE);
+        if (uf != INVALID_HANDLE_VALUE) CloseHandle(uf);
+        DeleteFileA("nt_unbuf.bin");
     }
     /* QueryFullProcessImageName matches GetModuleFileName(NULL) */
     WCHAR img[MAX_PATH], mod[MAX_PATH]; DWORD isz = MAX_PATH, tiny = 3;
