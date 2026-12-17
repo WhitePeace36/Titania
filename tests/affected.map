@@ -3023,3 +3023,9 @@ src/cursoricon.cpp        ^(cursoricon|wave_1042_wine_conf_core|wave_1065_sweep8
 # wave_1072: AoE3:DE: __wine_dbg_output to TITANIA_LOG, its unfinished line and the caller chain at MessageBox
 tests/wave_1072_dbglog_msgbox.c ^wave_1072_dbglog_msgbox\b
 src/msgbox.cpp            ^wave_1072_dbglog_msgbox\b
+# wave_1078: Win11 26100 sweep85/86 UI and ordinal tail (urlmon #111, uxtheme #1/#29, comctl32 #382/#414, DrawState)
+tests/wave_1078_sweep85_86_tail_ui.c ^wave_1078_sweep85_86_tail_ui\b
+src/urlmon.cpp            ^(urlmon|wave_1035_stub_burn_w3|wave_1078_sweep85_86_tail_ui)\b
+src/uxtheme_ext.cpp       ^(wave_1036_stub_burn_w4|win26100_errcodes_767|wave_1078_sweep85_86_tail_ui)\b
+src/comctl32.cpp          ^(comctl32|wave_1036_stub_burn_w4|wave_1078_sweep85_86_tail_ui)\b
+src/ansi_compat.cpp       ^(ansicompat|wave_890|wave_1042_wine_conf_core|wave_1078_sweep85_86_tail_ui)\b

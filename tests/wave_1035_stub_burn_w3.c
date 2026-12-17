@@ -4,7 +4,7 @@
  *      cookies only, append keeps one header; #101 DoConnectoidsExist; #104/#105 HttpCheckDavComplianceA/W (were a
  *      0-argument stub that unbalanced the i386 stack). UrlCacheFreeGlobalSpace frees down to the target size (it
  *      emptied the whole cache).
- *   2. urlmon -noname #108 IsInternetESCEnabledLocal (ZoneMap IEHarden), #111 IsProtectedModeURL (zone + 2500 policy).
+ *   2. urlmon -noname #108 IsInternetESCEnabledLocal (ZoneMap IEHarden), #111 IsProtectedModeURL (Win11 stub: 1).
  *   3. SetThreadPreferredUILanguages2 / RestoreThreadPreferredUILanguages and their Rtl forms: the snapshot really
  *      restores the thread's languages (it was always NULL and the restore did nothing).
  *   4. DnsValidateServerStatus asks the server (loopback responder) and reports refused / no SOA / answer /
@@ -231,7 +231,7 @@ static void del_value(HKEY root, const char *key, const char *name)
 static void test_urlmon(void)
 {
     typedef BOOL (WINAPI *esc_t)(void);
-    typedef BOOL (WINAPI *pm_t)(const WCHAR *);
+    typedef HRESULT (__cdecl *pm_t)(const WCHAR *);   /* the Win11 i386 stub pops nothing: the caller cleans */
     esc_t esc = (esc_t)sym("urlmon.dll", ORD(108));
     pm_t pm = (pm_t)sym("urlmon.dll", ORD(111));
     CHECK(esc && pm);
@@ -246,15 +246,13 @@ static void test_urlmon(void)
     CHECK(!esc());
     del_value(HKEY_CURRENT_USER, zm, "IEHarden");
 
+    /* Win11 26100: a stub that returns 1 whatever the URL, zone policy or NULL (live sweep85 oracle) */
     const char *z3 = "Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\Zones\\3";
+    set_dword(HKEY_CURRENT_USER, z3, "2500", 3);
+    CHECK(pm(L"http://www.example.com/") == 1);
     del_value(HKEY_CURRENT_USER, z3, "2500");
-    CHECK(pm(L"http://www.example.com/"));        /* Internet zone: on by default */
-    CHECK(!pm(L"file:///C:/windows/win.ini"));    /* Local machine zone: off */
-    CHECK(!pm(NULL));
-    set_dword(HKEY_CURRENT_USER, z3, "2500", 3);  /* "Turn on Protected Mode": disable */
-    CHECK(!pm(L"http://www.example.com/"));
-    del_value(HKEY_CURRENT_USER, z3, "2500");
-    CHECK(pm(L"https://www.example.com/x"));
+    CHECK(pm(L"file:///C:/windows/win.ini") == 1);
+    CHECK(pm(NULL) == 1);
 }
 
 /* ------------------------------------------------------------------ 3. UI language snapshots */
@@ -588,7 +586,7 @@ static void test_stdcall(void)
     CHECK(drift(sym("wininet.dll", ORD(111)), 2, 0, 0, 0, 0, 0, 0, 0) == 0);
     CHECK(drift(sym("wininet.dll", "UrlCacheFreeGlobalSpace"), 3, 0xFFFFFFFFu, 0xFFFFFFFFu, 0, 0, 0, 0, 0) == 0);
     CHECK(drift(sym("urlmon.dll", ORD(108)), 0, 0, 0, 0, 0, 0, 0, 0) == 0);
-    CHECK(drift(sym("urlmon.dll", ORD(111)), 1, 0, 0, 0, 0, 0, 0, 0) == 0);
+    CHECK(drift(sym("urlmon.dll", ORD(111)), 0, 0, 0, 0, 0, 0, 0, 0) == 0);   /* Win11 i386 stub pops nothing */
     CHECK(drift(sym("kernelbase.dll", "SetThreadPreferredUILanguages2"), 4, 0xC, 0, 0, 0, 0, 0, 0) == 0);
     CHECK(drift(sym("kernelbase.dll", "RestoreThreadPreferredUILanguages"), 1, 0, 0, 0, 0, 0, 0, 0) == 0);
     CHECK(drift(sym("ntdll.dll", "RtlSetThreadPreferredUILanguages2"), 4, 0xC, 0, 0, 0, 0, 0, 0) == 0);

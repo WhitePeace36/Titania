@@ -92,7 +92,7 @@ static void test_group1_ordinals_uxtheme(void)
         ord100_t  p100 = (ord100_t)gpa_ord(ux, 100);
 
         CHECK(p1 && p34 && p35 && p94 && p96 && p100, "uxtheme ordinals #1/#34/#35/#94/#96/#100");
-        if (p1)   CHECK(p1() == 0, "uxtheme #1 -> %lu", (unsigned long)p1());
+        if (p1)   CHECK(p1() == (sizeof(void *) == 8 ? 3u : 0u), "uxtheme #1 -> %lu", (unsigned long)p1());   /* Win11 x64 3, WOW64 0 */
         if (p34)  CHECK(p34() == 0, "uxtheme #34 -> %lu", (unsigned long)p34());
         if (p35)  CHECK(p35() == 0, "uxtheme #35 -> %lu", (unsigned long)p35());
         if (p94)  CHECK(p94() > 0, "uxtheme #94 (GetImmersiveColorSetCount) -> %lu", (unsigned long)p94());

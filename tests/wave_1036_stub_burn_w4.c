@@ -9,7 +9,7 @@
  *  5. oleaut32 SysAddRefString / SysReleaseString: a pinned BSTR survives SysFreeString.
  *  6. shell32: SheGetCurDrive, SheChangeDirExA, SheRemoveQuotesA/W, SheShortenPathA/W, #244 SHInitRestricted,
  *     #714 PathIsTemporaryW, #258/#259 LinkWindow_RegisterClass / UnregisterClass.
- *  7. uxtheme #1 QueryThemeServices, #29 CheckThemeSignature, #104 RefreshImmersiveColorPolicyState.
+ *  7. uxtheme #1 QueryThemeServices, #29 CheckThemeSignature (i386 only), #104 RefreshImmersiveColorPolicyState.
  *  8. i386: every export pops exactly its stdcall arguments.
  * Prints WAVE_1036 OK. */
 #include <windows.h>
@@ -361,9 +361,9 @@ static void test_comctl32(void)
         DeleteObject(got.hbmMask);
     }
     DestroyIcon(large);
-    CHECK(!mirror(NULL, NULL));
+    CHECK(mirror(NULL, NULL));   /* Win11 26100: always TRUE */
     HICON bad = NULL;
-    CHECK(!mirror(&bad, NULL));
+    CHECK(mirror(&bad, NULL) && bad == NULL);
 }
 
 /* ------------------------------------------------------------ 5. oleaut32 */
@@ -474,10 +474,15 @@ static void test_uxtheme(void)
     DWORD (WINAPI *services)(void) = (void *)ord(uxtheme, 1);
     HRESULT (WINAPI *signature)(const WCHAR *) = (void *)ord(uxtheme, 29);
     void (WINAPI *refresh)(void) = (void *)ord(uxtheme, 104);
-    CHECK(services && signature && refresh);
-    if (!services || !signature || !refresh) return;
-    CHECK(services() == 3);   /* QTS_AVAILABLE | QTS_RUNNING */
+    CHECK(services && refresh);
+    if (!services || !refresh) return;
+    CHECK(services() == (sizeof(void *) == 8 ? 3 : 0));   /* x64 QTS_AVAILABLE | QTS_RUNNING, Win11 WOW64 0 */
     refresh();
+#ifndef __i386__
+    CHECK(!signature);   /* Win11 26100 x64 has no #29 */
+    return;
+#endif
+    if (!signature) { CHECK(0); return; }
     CHECK(signature(NULL) == E_INVALIDARG);
     HRESULT hr = signature(L"Q:\\wave1036\\no\\such.msstyles");
     CHECK(FAILED(hr) && HRESULT_FACILITY(hr) == FACILITY_WIN32 && hr != (HRESULT)0x8007000B);
