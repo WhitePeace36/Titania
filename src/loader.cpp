@@ -1156,9 +1156,22 @@ void **tt_u32_kcb_table = nullptr;
  * x86-64: an MSVC-shaped frame (push rbp..r15, sub 0xa8, xmm6-15 at +0, then rbp) whose UNWIND_INFO (+100) the hook's
  * walker reverses; rbp is set to rec when given: the record of the same layout that seh_asm.S's tt_ntb_bridge pushed
  * right below the Win32 caller's return address (nt_hook_call.h), so the walk steps over every host frame between
- * and lands in the caller with its own non-volatile registers. rec NULL: rbp is this frame (the host caller). */
+ * and lands in the caller with its own non-volatile registers. rec NULL: rbp is this frame (the host caller).
+ * The call is Windows' kernelbase import call, "FF 15 rel32" (call [rip + slot]) through an IAT-style slot of
+ * kernelbase's .data holding the ntdll export: a hook that decodes its call site (ARC Raiders' runtime.dll) finds
+ * kernelbase's import of that export. One slot and one stub per distinct fn (KB_NT_SLOTS), claimed lock-free on first
+ * use (0 -> fn, never changed again), so threads calling different Nt* exports never share a slot.
+ * shortcut: more than KB_NT_SLOTS distinct targets call through "call r10" (31 call sites reach ~18 exports today). */
 #ifdef __x86_64__
-static const uint8_t kb_ntcall_code[] = {
+enum : uint32_t {
+    KB_NT_SLOTS = 32, KB_NT_STUB = 16,   /* stub i: call [rip + slot i]; jmp KB_NT_DONE; int3 x5 */
+    KB_NT_SLOTS_LEA = 0xac,              /* lea r9, [rip + slots]: rel32 at +3 */
+    KB_NT_FULL_JMP = 0xe9,               /* jmp KB_NT_DONE: rel32 at +1 */
+    KB_NT_STUBS = 0x110, KB_NT_DONE = KB_NT_STUBS + KB_NT_SLOTS * KB_NT_STUB,
+    KB_DATA_SLOTS_OFF = 0,               /* kernelbase .data: the slots (KB_NT_SLOTS x 8) */
+};
+#define KB_REGS 0x49, 0x8B, 0x0B, 0x49, 0x8B, 0x53, 0x08, 0x4D, 0x8B, 0x43, 0x10, 0x4D, 0x8B, 0x4B, 0x18   /* rcx, rdx, r8, r9 = args[0..3] (r11) */
+static constexpr uint8_t kb_ntcall_code[] = {
     0x55, 0x53, 0x56, 0x57,             /* push rbp; push rbx; push rsi; push rdi (@1..@4) */
     0x41, 0x54, 0x41, 0x55,             /* push r12 (@6); push r13 (@8) */
     0x41, 0x56, 0x41, 0x57,             /* push r14 (@10); push r15 (@12) */
@@ -1181,17 +1194,42 @@ static const uint8_t kb_ntcall_code[] = {
 #define KB_ARG(d) 0x49, 0x8B, 0x43, d, 0x48, 0x89, 0x44, 0x24, d   /* mov rax, [r11 + d]; mov [rsp + d], rax */
     KB_ARG(0x20), KB_ARG(0x28), KB_ARG(0x30), KB_ARG(0x38), KB_ARG(0x40), KB_ARG(0x48), KB_ARG(0x50),
 #undef KB_ARG
-    0x49, 0x8B, 0x0B,                   /* mov rcx, [r11] */
-    0x49, 0x8B, 0x53, 0x08,             /* mov rdx, [r11 + 8] */
-    0x4D, 0x8B, 0x43, 0x10,             /* mov r8, [r11 + 16] */
-    0x4D, 0x8B, 0x4B, 0x18,             /* mov r9, [r11 + 24] */
+    /* @0xac: fn's slot index in ecx (r9 = slots) */
+    0x4C, 0x8D, 0x0D, 0, 0, 0, 0,       /* lea r9, [rip + slots] (raise_page_code) */
+    0x31, 0xC9,                         /* xor ecx, ecx */
+    0x49, 0x8B, 0x04, 0xC9,             /* @0xb5: mov rax, [r9 + rcx*8] */
+    0x4C, 0x39, 0xD0,                   /* cmp rax, r10 */
+    0x74, 0x30,                         /* je found (@0xee) */
+    0x48, 0x85, 0xC0,                   /* test rax, rax */
+    0x75, 0x0D,                         /* jnz next (@0xd0) */
+    0xF0, 0x4D, 0x0F, 0xB1, 0x14, 0xC9, /* lock cmpxchg [r9 + rcx*8], r10 (claim the free slot) */
+    0x74, 0x23,                         /* je found */
+    0x4C, 0x39, 0xD0,                   /* cmp rax, r10 (another thread claimed it: for fn?) */
+    0x74, 0x1E,                         /* je found */
+    0xFF, 0xC1,                         /* @0xd0 next: inc ecx */
+    0x83, 0xF9, KB_NT_SLOTS,            /* cmp ecx, KB_NT_SLOTS */
+    0x72, 0xDE,                         /* jb @0xb5 */
+    KB_REGS,                            /* @0xd7: every slot taken by another fn */
     0x41, 0xFF, 0xD2,                   /* call r10 */
+    0xE9, 0, 0, 0, 0,                   /* @0xe9: jmp done (raise_page_code) */
+    0x48, 0x8D, 0x05, KB_NT_STUBS - 0xf5, 0, 0, 0,   /* @0xee found: lea rax, [rip + stubs] */
+    0xC1, 0xE1, 0x04,                   /* shl ecx, 4 (KB_NT_STUB) */
+    0x48, 0x01, 0xC8,                   /* add rax, rcx */
+    KB_REGS,
+    0xFF, 0xE0,                         /* jmp rax (stub i) */
+    0xCC, 0xCC, 0xCC, 0xCC,             /* @0x10c: stubs at KB_NT_STUBS, done at KB_NT_DONE (raise_page_code) */
+};
+static constexpr uint8_t kb_ntcall_tail[] = {
     0x48, 0x89, 0xDC,                   /* mov rsp, rbx (no epilog shape: the walker reads the codes, rbp = rec) */
     0x48, 0x81, 0xC4, 0xA8, 0, 0, 0,    /* add rsp, 0xa8 (xmm6-15 are the callee's to keep) */
     0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C,   /* pop r15; pop r14; pop r13; pop r12 */
     0x5F, 0x5E, 0x5B, 0x5D,             /* pop rdi; pop rsi; pop rbx; pop rbp */
     0xC3,                               /* ret */
 };
+#undef KB_REGS
+static_assert(sizeof kb_ntcall_code == KB_NT_STUBS && kb_ntcall_code[KB_NT_SLOTS_LEA] == 0x4C && kb_ntcall_code[KB_NT_FULL_JMP] == 0xE9 &&
+              kb_ntcall_code[0xb5] == 0x49 && kb_ntcall_code[0xd0] == 0xFF && kb_ntcall_code[0xee] == 0x48, "kb_ntcall_code's jump offsets");
+constexpr uint32_t KB_NTCALL_LEN = KB_NT_DONE + sizeof kb_ntcall_tail;
 #else
 static const uint8_t kb_ntcall_code[] = {
     0x55,                               /* push ebp */
@@ -1205,8 +1243,8 @@ static const uint8_t kb_ntcall_code[] = {
     0xC9,                               /* leave */
     0xC2, 0x08, 0x00,                   /* ret 8 */
 };
-#endif
 constexpr uint32_t KB_NTCALL_LEN = sizeof kb_ntcall_code;
+#endif
 void *tt_kb_nt_call_pc = nullptr;   /* src/nt_hook_call.h: kernelbase's mapped kb_ntcall_code, once placed */
 #ifdef __x86_64__
 __attribute__((visibility("hidden"))) __thread void *tt_ntb_frame __attribute__((tls_model("local-exec")));   /* src/nt_hook_call.h, seh_asm.S tt_ntb_bridge */
@@ -2605,7 +2643,7 @@ static builtin_layout layout_of(const char *lname, bool dir_slot, uint32_t rsrc_
         L.size += L.reloc_span;
     }
     L.data_rva = (uint32_t)L.size;
-    L.table_rva = L.data_rva + ((L.body || L.nt_body || L.w32_data || L.u32_data) ? 0x1000u : 0u);
+    L.table_rva = L.data_rva + ((L.body || L.nt_body || L.w32_data || L.u32_data || (TT_64 && L.raise)) ? 0x1000u : 0u);
     L.size = (size_t)L.table_rva + L.table_span;
     return L;
 }
@@ -3039,18 +3077,33 @@ static void u32_kcb_code(uint8_t *at)
     memcpy(at, code, sizeof code);
 }
 /* the code of the page after kernelbase's thunks: where RaiseException raises from, and (KB_RAISE_NTCALL_OFF)
- * kb_ntcall_code */
-static void raise_page_code(uint8_t *at)
+ * kb_ntcall_code. x86-64: raise_rva and data_rva place its import slots (KB_DATA_SLOTS_OFF of kernelbase's .data). */
+static void raise_page_code(uint8_t *at, uint32_t raise_rva, uint32_t data_rva)
 {
     memset(at, 0xCC, 0x1000);
+    static_assert(KB_RAISE_NTCALL_OFF + KB_NTCALL_LEN <= 0x1000, "kb_ntcall_code fits the raise page");
 #ifdef __x86_64__
     at[0] = 0xC3;   /* ret */
+    uint8_t *k = at + KB_RAISE_NTCALL_OFF;
+    const int64_t code = (int64_t)raise_rva + KB_RAISE_NTCALL_OFF, slots = (int64_t)data_rva + KB_DATA_SLOTS_OFF;
+    auto rel32 = [&](uint32_t field, int64_t to) { int32_t d = (int32_t)(to - (code + field + 4)); memcpy(k + field, &d, 4); };
+    memcpy(k, kb_ntcall_code, sizeof kb_ntcall_code);
+    rel32(KB_NT_SLOTS_LEA + 3, slots);
+    rel32(KB_NT_FULL_JMP + 1, code + KB_NT_DONE);
+    for (uint32_t i = 0; i < KB_NT_SLOTS; i++) {
+        uint32_t s = KB_NT_STUBS + i * KB_NT_STUB;
+        k[s] = 0xFF; k[s + 1] = 0x15;   /* call [rip + slot i] */
+        rel32(s + 2, slots + 8 * i);
+        k[s + 6] = 0xE9;                /* jmp done: inside the function, so no unwinder takes it for an epilog */
+        rel32(s + 7, code + KB_NT_DONE);
+    }
+    memcpy(k + KB_NT_DONE, kb_ntcall_tail, sizeof kb_ntcall_tail);
 #else
+    (void)raise_rva; (void)data_rva;
     static const uint8_t code[] = { 0x55, 0x89, 0xE5, 0xC9, 0xC2, 0x10, 0x00 };   /* push ebp; mov ebp,esp; leave; ret $16 */
     memcpy(at, code, sizeof(code));
-#endif
-    static_assert(KB_RAISE_NTCALL_OFF + KB_NTCALL_LEN <= 0x1000, "kb_ntcall_code fits the raise page");
     memcpy(at + KB_RAISE_NTCALL_OFF, kb_ntcall_code, KB_NTCALL_LEN);
+#endif
 }
 /* The system32 (x86: SysWOW64) file of a builtin of this architecture (src/builtin_programs.cpp writes it): the
  * module's image as memory has it, headers and sections at their RVAs, ImageBase the usual preferred one. Programs
@@ -3120,7 +3173,7 @@ bool tt_builtin_image_file(const char *lname, std::vector<uint8_t> &out)
         if (L.reloc_rva) patch_reloc_header(b, reloc_bytes);
         if (L.nt_body) nt_body_code32(b + L.nt_body_rva, (uint32_t)image_base, L.data_rva + NT_DATA_PTRS_OFF);
 #endif
-        if (L.raise) raise_page_code(b + L.raise_rva);
+        if (L.raise) raise_page_code(b + L.raise_rva, L.raise_rva, L.data_rva);
         if (L.u32_data) u32_kcb_code(b + L.u32_kcb_rva);
         if (!rsrc.empty()) memcpy(b + L.rsrc_rva, rsrc.data(), rsrc.size());
     }
@@ -3720,7 +3773,10 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
              * they skipped it). */
             uint8_t *at = m->base + L.raise_rva;
             mprotect(at, 0x1000, PROT_READ | PROT_WRITE);
-            raise_page_code(at);
+#ifdef __x86_64__
+            mprotect(m->base + L.data_rva, 0x1000, PROT_READ | PROT_WRITE);   /* kb_ntcall's import slots, zero until claimed */
+#endif
+            raise_page_code(at, L.raise_rva, L.data_rva);
             pe_sum_at(disk_sum, L.raise_rva, at, 0x1000);
             mprotect(at, 0x1000, PROT_READ | PROT_EXEC);
 #ifdef __x86_64__
@@ -4832,8 +4888,10 @@ relay_ring *relay;
 /* the thread's own last calls as well, which busy siblings cannot evict from the shared ring (BO4: spinning network
  * threads overwrote all 4096 slots within 25 ms before the guard thread's exit). Initial-exec TLS of the executable:
  * the trampolines reach it at a fixed offset from the host thread pointer (%fs x64, %gs i386), no call, no lock. */
-enum { RELAY_MINE = 128 };
-struct relay_tring { uint32_t idx; const char *names[RELAY_MINE]; };
+/* 1024: AoE3:DE's D3D11 teardown pushed the cause of its "Initialization Failed" out of 128. A call that repeats the
+ * newest entry only counts it up (reps: further calls), so a loop (anti-tamper's NtReadVirtualMemory) takes one slot */
+enum { RELAY_MINE = 1024, RELAY_TRAMP = 160 /* relay_wrap's trampoline: x64 151 bytes, i386 132 */ };
+struct relay_tring { uint32_t idx; const char *names[RELAY_MINE]; uint32_t reps[RELAY_MINE]; };
 thread_local relay_tring relay_mine __attribute__((tls_model("initial-exec")));
 intptr_t relay_mine_off()
 {
@@ -5071,9 +5129,10 @@ static bool relay_noise(const char *label)
 {
     static const char *const sub[] = { "!GetLastError", "!SetLastError", "SRWLock", "!timeGetTime", "!FlsGetValue", "!TlsGetValue", "!TlsSetValue",
         "!GetCurrentThreadId", "!GetCurrentProcessId", "!InitOnceExecuteOnce", "CriticalSection", "!QueryPerformanceCounter", "ConditionVariable",
-        "!GetTickCount", "!HeapAlloc", "!HeapFree", "!HeapReAlloc", "!HeapSize", "!GetProcessHeap", "!RtlCaptureStackBackTrace", "!FlsSetValue" };
+        "!GetTickCount", "!HeapAlloc", "!HeapFree", "!HeapReAlloc", "!HeapSize", "!GetProcessHeap", "!RtlCaptureStackBackTrace", "!FlsSetValue",
+        "!RtlAllocateHeap", "!RtlFreeHeap", "!RtlReAllocateHeap", "!RtlSizeHeap", "!RtlSetLastWin32Error", "!RtlGetLastWin32Error" };
     static const char *const crt[] = { "malloc", "free", "calloc", "realloc", "_malloc_crt", "_free_base", "memset", "memcpy",
-        "memmove", "memcmp", "strlen", "wcslen" };   /* whole names: "free" is not ws2_32's freeaddrinfo */
+        "memmove", "memcmp", "strlen", "wcslen", "_aligned_malloc", "_aligned_free" };   /* whole names: "free" is not ws2_32's freeaddrinfo */
     for (const char *z : sub) if (strstr(label, z)) return true;
     const char *fn = strrchr(label, '!');
     if (!fn) return false;
@@ -5101,10 +5160,10 @@ static void *relay_wrap(void *target, const char *dll, const char *name, WORD or
     if (name) snprintf(label, sizeof label, "%s!%s", dll, name); else snprintf(label, sizeof label, "%s!#%u", dll, ordinal_or(ord));
     if (relay_noise(label)) return target;
     relay_slot sl;
-    if (!relay_alloc_slot(128, &sl)) return target;
+    if (!relay_alloc_slot(RELAY_TRAMP, &sl)) return target;
     const char *n = strdup(label);
     const int32_t mine = (int32_t)relay_mine_off();   /* thread-pointer relative: a small negative offset */
-    const int32_t mine_names = mine + (int32_t)offsetof(relay_tring, names);
+    const int32_t mine_names = mine + (int32_t)offsetof(relay_tring, names), mine_reps = mine + (int32_t)offsetof(relay_tring, reps);
     uint8_t *t = sl.rx;
     uint8_t *c = sl.w;
 #ifndef __x86_64__   /* x86: ring { u64 idx; names[4096] at 8; tids[4096] at 0x4008 } */
@@ -5119,14 +5178,24 @@ static void *relay_wrap(void *target, const char *dll, const char *name, WORD or
     *c++ = 0x89; *c++ = 0x0C; *c++ = 0x85; imm32(ring + 0x4008);                /* mov [eax*4+tids], ecx */
     *c++ = 0xC7; *c++ = 0x04; *c++ = 0x85; imm32(ring + 8); imm32((uint32_t)(uintptr_t)n);   /* mov [eax*4+names], name */
     *c++ = 0x65; *c++ = 0x8B; *c++ = 0x0D; imm32(0);                            /* mov ecx, gs:[0] (thread pointer) */
-    *c++ = 0xB8; imm32(1);                                                       /* mov eax, 1 */
+    *c++ = 0x8B; *c++ = 0x81; imm32((uint32_t)mine);                            /* mov eax, [ecx+mine.idx] */
+    *c++ = 0x48;                                                                 /* dec eax */
+    *c++ = 0x25; imm32(RELAY_MINE - 1);                                          /* and eax, RELAY_MINE - 1 (the newest) */
+    *c++ = 0x81; *c++ = 0xBC; *c++ = 0x81; imm32((uint32_t)mine_names); imm32((uint32_t)(uintptr_t)n);   /* cmp [ecx+eax*4+mine.names], name */
+    *c++ = 0x75; uint8_t *jnew32 = c++;                                          /* jne new */
+    *c++ = 0xFF; *c++ = 0x84; *c++ = 0x81; imm32((uint32_t)mine_reps);          /* inc dword [ecx+eax*4+mine.reps] */
+    *c++ = 0xEB; uint8_t *jdone32 = c++;                                         /* jmp done */
+    *jnew32 = (uint8_t)(c - jnew32 - 1);
+    *c++ = 0xB8; imm32(1);                                                       /* new: mov eax, 1 */
     *c++ = 0x0F; *c++ = 0xC1; *c++ = 0x81; imm32((uint32_t)mine);               /* xadd [ecx+mine.idx], eax */
-    *c++ = 0x83; *c++ = 0xE0; *c++ = RELAY_MINE - 1;                            /* and eax, 127 */
+    *c++ = 0x25; imm32(RELAY_MINE - 1);                                          /* and eax, RELAY_MINE - 1 */
+    *c++ = 0xC7; *c++ = 0x84; *c++ = 0x81; imm32((uint32_t)mine_reps); imm32(0);   /* mov dword [ecx+eax*4+mine.reps], 0 */
     *c++ = 0xC7; *c++ = 0x84; *c++ = 0x81; imm32((uint32_t)mine_names); imm32((uint32_t)(uintptr_t)n);   /* mov [ecx+eax*4+mine.names], name */
-    *c++ = 0x59; *c++ = 0x58;                                                   /* pop ecx; pop eax */
+    *jdone32 = (uint8_t)(c - jdone32 - 1);
+    *c++ = 0x59; *c++ = 0x58;                                                   /* done: pop ecx; pop eax */
     *c++ = 0xE9; imm32((uint32_t)((uintptr_t)target - ((uintptr_t)t + (size_t)(c - sl.w) + 4))); /* jmp target */
     if (!relay_commit_slot(sl)) return target;
-    relay_cache_add(relay_entry{ target, t, relay_intern(dll), 128 });
+    relay_cache_add(relay_entry{ target, t, relay_intern(dll), RELAY_TRAMP });
     return t;
 #endif
     auto imm64 = [&](uint64_t v) { memcpy(c, &v, 8); c += 8; };
@@ -5141,14 +5210,24 @@ static void *relay_wrap(void *target, const char *dll, const char *name, WORD or
     *c++ = 0x4D; *c++ = 0x89; *c++ = 0x54; *c++ = 0xC3; *c++ = 0x08;             /* mov [r11 + rax*8 + 8], r10 */
     auto disp32 = [&](int32_t v) { memcpy(c, &v, 4); c += 4; };
     *c++ = 0x64; *c++ = 0x4C; *c++ = 0x8B; *c++ = 0x1C; *c++ = 0x25; disp32(0);  /* mov r11, fs:[0] (thread pointer) */
-    *c++ = 0xB8; *c++ = 1; *c++ = 0; *c++ = 0; *c++ = 0;                         /* mov eax, 1 */
+    *c++ = 0x41; *c++ = 0x8B; *c++ = 0x83; disp32(mine);                         /* mov eax, [r11+mine.idx] */
+    *c++ = 0xFF; *c++ = 0xC8;                                                    /* dec eax */
+    *c++ = 0x25; disp32(RELAY_MINE - 1);                                         /* and eax, RELAY_MINE - 1 (the newest) */
+    *c++ = 0x4D; *c++ = 0x39; *c++ = 0x94; *c++ = 0xC3; disp32(mine_names);       /* cmp [r11 + rax*8 + mine.names], r10 */
+    *c++ = 0x75; uint8_t *jnew = c++;                                            /* jne new */
+    *c++ = 0x41; *c++ = 0xFF; *c++ = 0x84; *c++ = 0x83; disp32(mine_reps);        /* inc dword [r11 + rax*4 + mine.reps] */
+    *c++ = 0xEB; uint8_t *jdone = c++;                                           /* jmp done */
+    *jnew = (uint8_t)(c - jnew - 1);
+    *c++ = 0xB8; *c++ = 1; *c++ = 0; *c++ = 0; *c++ = 0;                         /* new: mov eax, 1 */
     *c++ = 0x41; *c++ = 0x0F; *c++ = 0xC1; *c++ = 0x83; disp32(mine);             /* xadd [r11+mine.idx], eax */
-    *c++ = 0x83; *c++ = 0xE0; *c++ = RELAY_MINE - 1;                             /* and eax, 127 */
+    *c++ = 0x25; disp32(RELAY_MINE - 1);                                         /* and eax, RELAY_MINE - 1 */
+    *c++ = 0x41; *c++ = 0xC7; *c++ = 0x84; *c++ = 0x83; disp32(mine_reps); disp32(0);   /* mov dword [r11 + rax*4 + mine.reps], 0 */
     *c++ = 0x4D; *c++ = 0x89; *c++ = 0x94; *c++ = 0xC3; disp32(mine_names);       /* mov [r11 + rax*8 + mine.names], r10 */
+    *jdone = (uint8_t)(c - jdone - 1);
     *c++ = 0x49; *c++ = 0xBB; imm64((uint64_t)(uintptr_t)target);               /* mov r11, target */
     *c++ = 0x41; *c++ = 0xFF; *c++ = 0xE3;                                       /* jmp r11 */
     if (!relay_commit_slot(sl)) return target;
-    relay_cache_add(relay_entry{ target, t, relay_intern(dll), 128 });
+    relay_cache_add(relay_entry{ target, t, relay_intern(dll), RELAY_TRAMP });
     return t;
 }
 /* TITANIA_RELAY=1 for ntdll's system call table (syscall.cpp stubs_init): the stubs' builtins through the relay */
@@ -5160,6 +5239,15 @@ void *tt_relay_wrap_export(void *fn, const char *dll, const char *name)
 /* a system call the program made with its own syscall instruction (syscall.cpp, in the SIGSYS handler: no locks, no
  * allocation): name, a static string, goes into the ring as a relayed call would */
 int tt_relay_ring_on;   /* the ring exists: syscall.cpp tests it inline before calling tt_relay_note (review 258 M1) */
+/* name into this thread's ring as relay_wrap's trampolines put it: a repeat of the newest entry counts it up */
+static void relay_mine_add(const char *name)
+{
+    uint32_t last = (__atomic_load_n(&relay_mine.idx, __ATOMIC_RELAXED) - 1) & (RELAY_MINE - 1);
+    if (__atomic_load_n(&relay_mine.names[last], __ATOMIC_RELAXED) == name) { __atomic_fetch_add(&relay_mine.reps[last], 1, __ATOMIC_RELAXED); return; }
+    uint32_t j = __atomic_fetch_add(&relay_mine.idx, 1, __ATOMIC_RELAXED) & (RELAY_MINE - 1);
+    __atomic_store_n(&relay_mine.reps[j], 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&relay_mine.names[j], name, __ATOMIC_RELAXED);
+}
 void tt_relay_note(const char *name)
 {
     relay_ring *r = __atomic_load_n(&relay, __ATOMIC_ACQUIRE);
@@ -5168,8 +5256,7 @@ void tt_relay_note(const char *name)
     /* the owner first, then the name with release: a dump that sees the name sees its thread */
     __atomic_store_n(&r->tids[k], (uint32_t)syscall(SYS_gettid), __ATOMIC_RELAXED);
     __atomic_store_n(&r->names[k], name, __ATOMIC_RELEASE);
-    uint32_t j = __atomic_fetch_add(&relay_mine.idx, 1, __ATOMIC_RELAXED) & (RELAY_MINE - 1);
-    __atomic_store_n(&relay_mine.names[j], name, __ATOMIC_RELAXED);
+    relay_mine_add(name);
 }
 static size_t relay_append_str(char *buf, size_t cap, size_t pos, const char *s)
 {
@@ -5198,9 +5285,10 @@ static void relay_write_line(int fd, uint32_t caller_tid, const char *text, size
     out[p++] = '\n';
     if (write(fd, out, p) < 0) {}
 }
-/* picked (newest first) as lines after head, oldest first. Async-signal-safe (fixed stack buffers, write(2) only):
+/* picked (newest first) as lines after head, oldest first; a run of one name as "name (xN)", N its calls (reps:
+ * further calls of each entry, or null). Async-signal-safe (fixed stack buffers, write(2) only):
  * called from fatal crash / __fastfail handlers where glibc malloc/heap may already be corrupted. */
-static void relay_print(const char *const *picked, int npicked, const char *head)
+static void relay_print(const char *const *picked, const uint32_t *reps, int npicked, const char *head)
 {
     int fd = tt_process::tt_log_fd_cached();
     if (fd < 0) fd = 2;
@@ -5210,7 +5298,9 @@ static void relay_print(const char *const *picked, int npicked, const char *head
     bool wrote_any = false;
     for (int i = npicked; i > 0; i--) {
         const char *nm = picked[i - 1];
-        size_t nlen = strlen(nm);
+        uint64_t calls = 1 + (reps ? reps[i - 1] : 0);
+        while (i > 1 && picked[i - 2] == nm) { i--; calls += 1 + (reps ? reps[i - 1] : 0); }
+        size_t nlen = strlen(nm) + 24;   /* (and " (x<calls>)") */
         if (len > 2 && len + 1 + nlen >= sizeof line) {
             relay_write_line(fd, caller_tid, line, len);
             wrote_any = true;
@@ -5218,6 +5308,11 @@ static void relay_print(const char *const *picked, int npicked, const char *head
         }
         len = relay_append_str(line, sizeof line, len, " ");
         len = relay_append_str(line, sizeof line, len, nm);
+        if (calls > 1) {
+            len = relay_append_str(line, sizeof line, len, " (x");
+            len = relay_append_u64(line, sizeof line, len, calls);
+            len = relay_append_str(line, sizeof line, len, ")");
+        }
         if (len > 900) {
             relay_write_line(fd, caller_tid, line, len);
             wrote_any = true;
@@ -5242,21 +5337,24 @@ static void relay_dump_tid(uint32_t tid, int n, const char *head)
         if (!nm || __atomic_load_n(&r->tids[k], __ATOMIC_RELAXED) != tid) continue;
         if (!relay_noise(nm)) picked[npicked++] = nm;
     }
-    relay_print(picked, npicked, head);
+    relay_print(picked, nullptr, npicked, head);
 }
 /* the calling thread's most recent relayed calls, without the very frequent ones, from its own ring: other threads
  * cannot have pushed them out (async-signal-safe: crash and __fastfail handlers) */
 void tt_relay_dump(int n)
 {
     if (!__atomic_load_n(&relay, __ATOMIC_ACQUIRE) || n <= 0) return;
-    const char *picked[RELAY_MINE];
+    if (n > RELAY_MAX_PICK) n = RELAY_MAX_PICK;   /* (2.4 + 1.2 KiB of stack: crash handlers run on the signal stack) */
+    const char *picked[RELAY_MAX_PICK];
+    uint32_t reps[RELAY_MAX_PICK];
     int npicked = 0;
     uint32_t end = __atomic_load_n(&relay_mine.idx, __ATOMIC_RELAXED);
     for (uint32_t k = 1; k <= RELAY_MINE && npicked < n; k++) {   /* never-written slots are null */
-        const char *nm = __atomic_load_n(&relay_mine.names[(end - k) & (RELAY_MINE - 1)], __ATOMIC_RELAXED);
-        if (nm && !relay_noise(nm)) picked[npicked++] = nm;
+        uint32_t j = (end - k) & (RELAY_MINE - 1);
+        const char *nm = __atomic_load_n(&relay_mine.names[j], __ATOMIC_RELAXED);
+        if (nm && !relay_noise(nm)) { reps[npicked] = __atomic_load_n(&relay_mine.reps[j], __ATOMIC_RELAXED); picked[npicked++] = nm; }
     }
-    relay_print(picked, npicked, "relay, this thread (oldest first):");
+    relay_print(picked, reps, npicked, "relay, this thread (oldest first):");
 }
 /* the same for every thread in the ring, the most recently active first (at most 32 threads) */
 void tt_relay_dump_all(int n)
@@ -5355,6 +5453,48 @@ static bool is_exec_page(const void *v)
     return (uintptr_t)v >= 0x10000 && tt_virtual_query(v, &mbi, sizeof mbi, &err) &&
            mbi.State == 0x1000 /* MEM_COMMIT */ && (mbi.Protect & 0xF0 /* PAGE_EXECUTE* */) != 0;
 }
+/* the return addresses into program modules (and executable memory of no module: BO4's trampolines on the heap, with
+ * its region) among the stack words w[0..nw), innermost first, at most 24, appended to line; x caches sections */
+static void stack_callers(const void *const *w, size_t nw, exec_ranges &x, std::string &line)
+{
+    char c[96];
+    int found = 0;
+    x.base = nullptr;
+    for (size_t i = 0; i < nw && found < 24; i++) {
+        const void *v = w[i];
+        bool mod = false, non_builtin = false;
+        bool pe = tt::with_module_by_addr(v, [&](tt_module *m) {
+            mod = (m != nullptr);
+            non_builtin = m && !m->builtin;
+            return non_builtin && in_exec_section(m, v, x);
+        });
+        if (!pe && non_builtin && is_exec_page(v)) pe = true;
+        if (pe) tt_code_name(v, c, sizeof c);
+        else {
+            struct dl_find_object o;
+            struct { void *BaseAddress, *AllocationBase; DWORD AllocationProtect; SIZE_T RegionSize; DWORD State, Protect, Type; } mbi;   /* MEMORY_BASIC_INFORMATION */
+            DWORD err;
+            if (mod || (uintptr_t)v < 0x10000 || !_dl_find_object((void *)v, &o)) continue;
+            if (!tt_virtual_query(v, &mbi, sizeof mbi, &err) || mbi.State != 0x1000 /* MEM_COMMIT */ || !(mbi.Protect & 0xF0 /* PAGE_EXECUTE* */)) continue;
+            snprintf(c, sizeof c, "%p[region %p+%#zx prot %#x]", v, mbi.BaseAddress, (size_t)mbi.RegionSize, (unsigned)mbi.Protect);
+        }
+        line += ' '; line += c;
+        found++;
+    }
+}
+/* TITANIA_DEBUG (msgbox.cpp): this thread's caller chain from a scan of its TEB stack above this frame, as
+ * tt_trace_exit's: complete where the .pdata walk of SIG_STACKDUMP ends early (AoE3:DE's "Initialization Failed") */
+void tt_log_stack_callers(const char *what)
+{
+    if (!tt_thread_has_teb()) return;
+    uintptr_t lo = TEB_FIELD(uintptr_t, TEB_StackLimit), hi = TEB_FIELD(uintptr_t, TEB_StackBase);
+    uintptr_t sp = (uintptr_t)__builtin_frame_address(0) & ~(uintptr_t)(sizeof(void *) - 1);
+    if (sp < lo || sp >= hi) return;   /* not on the TEB's stack (a signal or system call stack) */
+    exec_ranges x;
+    std::string line = what;
+    stack_callers((const void *const *)sp, (hi - sp) / sizeof(void *), x, line);
+    tt_log("%s\n", line.c_str());
+}
 /* TITANIA_DEBUG=1: who ends the process (ExitProcess, TerminateProcess or NtTerminateProcess on itself, RtlExitUserProcess):
  * the caller as module+offset, the return addresses into program modules found on the calling thread's stack (a scan,
  * so frames of functions that already returned can show up), and with TITANIA_RELAY=1 the recent calls of this thread and
@@ -5400,31 +5540,8 @@ void tt_trace_exit(const char *what, const void *caller, const void *h, unsigned
     tt_log("  stack scanned: %s, sp %p, %zu words\n", !nw ? "none (no program stack)" : w == trace_exit_off_teb ? "a copy from sp off the TEB's stack" : "the TEB's stack", (void *)sp, nw);
     if (nw) {
         std::string line = "  stack (return addresses into program modules, innermost first):";   /* (and executable heap memory: [region]) */
-        int found = 0;
         static exec_ranges x;   /* once per process (done): not on the stack being scanned, no 800 bytes more of it */
-        x.base = nullptr;
-        for (size_t i = 0; i < nw && found < 24; i++) {
-            const void *v = w[i];
-            bool mod = false, non_builtin = false;
-            bool pe = tt::with_module_by_addr(v, [&](tt_module *m) {
-                mod = (m != nullptr);
-                non_builtin = m && !m->builtin;
-                return non_builtin && in_exec_section(m, v, x);
-            });
-            if (!pe && non_builtin && is_exec_page(v)) pe = true;
-            if (pe) tt_code_name(v, c, sizeof c);
-            else {
-                /* executable memory of no module (BO4's trampolines on the heap): with its region; not the runtime's code */
-                struct dl_find_object o;
-                struct { void *BaseAddress, *AllocationBase; DWORD AllocationProtect; SIZE_T RegionSize; DWORD State, Protect, Type; } mbi;   /* MEMORY_BASIC_INFORMATION */
-                DWORD err;
-                if (mod || (uintptr_t)v < 0x10000 || !_dl_find_object((void *)v, &o)) continue;
-                if (!tt_virtual_query(v, &mbi, sizeof mbi, &err) || mbi.State != 0x1000 /* MEM_COMMIT */ || !(mbi.Protect & 0xF0 /* PAGE_EXECUTE* */)) continue;
-                snprintf(c, sizeof c, "%p[region %p+%#zx prot %#x]", v, mbi.BaseAddress, (size_t)mbi.RegionSize, (unsigned)mbi.Protect);
-            }
-            line += ' '; line += c;
-            found++;
-        }
+        stack_callers(w, nw, x, line);
         tt_log("%s\n", line.c_str());
         if (w == trace_exit_off_teb) {
             /* Also scan up to 128 KiB of the thread's real TEB stack (preferring a saved RSP in [lo, hi), else top 128 KiB) */

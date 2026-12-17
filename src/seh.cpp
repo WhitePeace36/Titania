@@ -1796,7 +1796,7 @@ bool __attribute__((noinline)) tt_seh_guard(void (*fn)(void *), void *arg, tt_se
     return true;
 }
 
-static void pe_frames(CONTEXT ctx, char *line, int *len, int cap);
+static void pe_frames(CONTEXT ctx, char *line, int *len, int cap, bool ret0);
 /* host_resume: the program frame above the host code that raises (host_raise_caller) */
 /* the dispatch's trace lines (TITANIA_DEBUG): out of dispatch_exception's frame, which the vectored handlers run below */
 static __attribute__((noinline, cold)) void log_dispatch(EXCEPTION_RECORD *rec, CONTEXT *orig)
@@ -1938,7 +1938,7 @@ static __attribute__((noinline, cold)) void log_dispatch(EXCEPTION_RECORD *rec, 
         tt_log("  cxx exception last_error=%u\n", (unsigned)tt_get_last_error());
     if (rec->ExceptionCode == 0x80000003 || (rec->ExceptionCode & 0xF0000000) == 0xC0000000 || getenv("TITANIA_RELAY")) {   /* breakpoints and errors: where from */
         char line[1024]; int len = snprintf(line, sizeof line, "  stack:");
-        pe_frames(*orig, line, &len, (int)sizeof line);
+        pe_frames(*orig, line, &len, (int)sizeof line, false);
         tt_log("%s\n", line);
         extern void tt_relay_dump(int n);
         static int dumps;   /* breakpoints and writes to NULL (Chromium's CHECK crashes): the calls that led there */
@@ -2833,13 +2833,16 @@ static void log_icb_fault(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, const
     if (!exec_ret) return;
     /* an execute fault (not a reserved page): the call that jumped there and the branch before it, i.e. the 64 bytes
      * before [rsp], the stack it left (return address, home area) and its operands */
-    p = crash_append_str(buf, sizeof buf, 0, "  64 bytes before [rsp]:");
-    for (uintptr_t a = ret - 64; a < ret; a += 8) {
-        size_t w;
-        if (!tt_seh_safe_read(a, &w, sizeof w)) { p = crash_append_str(buf, sizeof buf, p, " ?? ?? ?? ?? ?? ?? ?? ??"); continue; }
-        for (int i = 0; i < 8; i++) { p = crash_append_str(buf, sizeof buf, p, " "); p = crash_append_hex2(buf, sizeof buf, p, (uint8_t)(w >> 8 * i)); }
-    }
-    crash_write_line(tt_process::tt_log_fd_cached(), buf, p);
+    auto bytes_before = [&](const char *what, uintptr_t at) {
+        p = crash_append_str(buf, sizeof buf, 0, what);
+        for (uintptr_t a = at - 64; a < at; a += 8) {
+            size_t w;
+            if (!tt_seh_safe_read(a, &w, sizeof w)) { p = crash_append_str(buf, sizeof buf, p, " ?? ?? ?? ?? ?? ?? ?? ??"); continue; }
+            for (int i = 0; i < 8; i++) { p = crash_append_str(buf, sizeof buf, p, " "); p = crash_append_hex2(buf, sizeof buf, p, (uint8_t)(w >> 8 * i)); }
+        }
+        crash_write_line(tt_process::tt_log_fd_cached(), buf, p);
+    };
+    bytes_before("  64 bytes before [rsp]:", ret);
     p = crash_append_str(buf, sizeof buf, 0, "  [rsp..rsp+0x28]:");
     for (int i = 0; i < 6; i++) {
         size_t w;
@@ -2858,6 +2861,33 @@ static void log_icb_fault(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, const
         p = crash_append_hex(buf, sizeof buf, p, gp[i]);
     }
     crash_write_line(tt_process::tt_log_fd_cached(), buf, p);
+    /* the frame that made that call, unwound by its .pdata from [rsp] (ARC Raiders: the hook that called the function
+     * which jumped away), with the code before its own return address; then up to kernelbase's kb_ntcall, if a hooked
+     * ntdll export was called from there: its rsp and rbp (rbp: tt_ntb_bridge's record of the Win32 caller) */
+    CONTEXT c = *ctx, next;
+    c.Rip = ret; c.Rsp = rsp + 8;
+    const uintptr_t kb = (uintptr_t)__atomic_load_n(&tt_kb_nt_call_pc, __ATOMIC_ACQUIRE);
+    for (int depth = 0; depth < 8; depth++) {
+        DISPATCHER_CONTEXT dc = {};
+        if (!unwind_step(UNW_FLAG_NHANDLER, &c, &next, &dc, false) || !next.Rip || next.Rsp <= c.Rsp) break;
+        c = next;
+        if (!depth) {
+            p = crash_append_str(buf, sizeof buf, 0, "  caller:");
+            p = append_code_addr(buf, sizeof buf, p, c.Rip);
+            p = crash_append_str(buf, sizeof buf, p, ", rsp 0x");
+            crash_write_line(tt_process::tt_log_fd_cached(), buf, crash_append_hex(buf, sizeof buf, p, c.Rsp));
+            bytes_before("  64 bytes before the caller's return address:", c.Rip);
+        }
+        if (kb && c.Rip > kb && (c.Rip ^ kb) < 0x1000) {   /* kernelbase's raise page past kb_ntcall's entry is all kb_ntcall */
+            p = crash_append_str(buf, sizeof buf, 0, "  kb_ntcall frame: rsp 0x");
+            p = crash_append_hex(buf, sizeof buf, p, c.Rsp);
+            p = crash_append_str(buf, sizeof buf, p, ", rbp 0x");
+            p = crash_append_hex(buf, sizeof buf, p, c.Rbp);
+            p = crash_append_str(buf, sizeof buf, p, ", tt_ntb_frame 0x");
+            crash_write_line(tt_process::tt_log_fd_cached(), buf, crash_append_hex(buf, sizeof buf, p, (uintptr_t)tt_ntb_frame));
+            break;
+        }
+    }
 }
 static __thread bool ac_reported;   /* this thread had its one #AC exception */
 /* Linux reports both #DE divide-by-zero and #DE quotient overflow (e.g. INT_MIN / -1) as FPE_INTDIV:
@@ -3490,8 +3520,10 @@ static _Unwind_Reason_Code host_frame(struct _Unwind_Context *uc, void *arg)
     w->prev_cfa = (DWORD64)_Unwind_GetCFA(uc);
     return _URC_NO_REASON;
 }
-/* PE frames from a context, appended to a log line */
-static void pe_frames(CONTEXT ctx, char *line, int *len, int cap)
+/* PE frames from a context, appended to a log line. ret0: ctx.Rip is a return address (a host walk's first PE frame),
+ * as every Rip after the first is. A return address without a RUNTIME_FUNCTION is looked up at pc - 1 too: a call
+ * that ends a function (noreturn, no padding after it) returns to its .pdata EndAddress (AoE3:DE's walks stopped there) */
+static void pe_frames(CONTEXT ctx, char *line, int *len, int cap, bool ret0)
 {
     for (int depth = 0; depth < 24 && *len < cap - 64; depth++) {
         tt::module_loc loc = tt::locate_module_by_addr_signal((void *)ctx.Rip);
@@ -3504,12 +3536,12 @@ static void pe_frames(CONTEXT ctx, char *line, int *len, int cap)
         }
         line[p] = 0;
         *len = (int)p;
-        DWORD64 base; bool known;
-        lookup_entry(ctx.Rip, &base, &known, false);
+        DWORD64 base, pc = ctx.Rip; bool known;
+        if (!lookup_entry(pc, &base, &known, false) && (depth || ret0) && lookup_entry(pc - 1, &base, &known, false)) ctx.Rip = pc - 1;
         if (!known) break;
         CONTEXT next; DISPATCHER_CONTEXT dc = {};
         if (!unwind_step(UNW_FLAG_NHANDLER, &ctx, &next, &dc, false) || !next.Rip) break;
-        if (next.Rsp == ctx.Rsp && next.Rip == ctx.Rip) break;
+        if (next.Rsp == ctx.Rsp && next.Rip == pc) break;
         ctx = next;
     }
 }
@@ -3540,7 +3572,7 @@ static void stackdump_handler(int sig, siginfo_t *si, void *ucv)
         tt_unwind_guard = outer;
         if (!w.found) { crash_write_line(tt_process::tt_log_fd_cached(), line, (size_t)len); return; }
     }
-    pe_frames(ctx, line, &len, (int)sizeof line);
+    pe_frames(ctx, line, &len, (int)sizeof line, !known0);
     crash_write_line(tt_process::tt_log_fd_cached(), line, (size_t)len);
 }
 static volatile sig_atomic_t fatal_crash_sig;
@@ -3662,7 +3694,7 @@ static void log_host_crash(int sig, siginfo_t *si, ucontext_t *uc, bool pe_threa
     if (!sigsetjmp(jb, 1)) {
         tt_unwind_guard = &jb;
         _Unwind_Backtrace(host_frame, &w);
-        if (pe_thread && w.found) pe_frames(ctx, line, &len, (int)sizeof line);
+        if (pe_thread && w.found) pe_frames(ctx, line, &len, (int)sizeof line, true);
     }
     tt_unwind_guard = prev;
     tt_log("%s\n", line);

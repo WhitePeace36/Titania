@@ -3,7 +3,10 @@
  * kernelbase's MEM_IMAGE, and on x64 kernelbase's .pdata unwinds through it, frame by frame, to the Win32 caller with
  * that caller's stack pointer and non-volatile registers (rbx, rbp, rsi, rdi, r12-r15, xmm6-15), no frame outside a
  * module between. Bugs: the call came straight from Titania's ELF; then kernelbase's frame unwound into Titania's
- * create_file_via_nt / tt_CreateFileW (no module, no .pdata) and runtime.dll failed fast on the global.ucas open. */
+ * create_file_via_nt / tt_CreateFileW (no module, no .pdata) and runtime.dll failed fast on the global.ucas open;
+ * then the call was "call r10" where Windows' kernelbase has its import call "FF 15" (call [rip + slot]) through a
+ * slot of its own image holding the ntdll export (x64: checked for each hook, also with threads racing to claim the
+ * slots of different exports at once). */
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -29,6 +32,7 @@ static fsctl_t t_fsctl;
 static HMODULE kb, exe;
 static volatile LONG n_hook[8], n_bad, n_strict;
 static char bad_msg[256];   /* the first failure inside a hook (printing there would call the hooks again) */
+static const BYTE *hook_fn[8];   /* the hooked ntdll exports, by hook index */
 
 static void bad(const char *what, const char *why, const void *a, const void *b)
 {
@@ -161,6 +165,14 @@ static __attribute__((noinline)) void seen(void *ret, int k, const char *what)
         bad(what, "return address not in kernelbase", ret, m);
     if (!VirtualQuery(ret, &mbi, sizeof mbi) || mbi.Type != MEM_IMAGE) bad(what, "return address not MEM_IMAGE", ret, NULL);
 #ifdef _WIN64
+    /* kernelbase's import call: FF 15 rel32 right before the return address, its slot in kernelbase holding this export */
+    const BYTE *r = ret;
+    int32_t d;
+    memcpy(&d, r - 4, 4);
+    void *const *slot = (void *const *)(r + d);
+    if (r[-6] != 0xFF || r[-5] != 0x15) bad(what, "call site is not call [rip + disp32]", ret, (void *)(uintptr_t)r[-6]);
+    else if (!in_kb((DWORD64)slot)) bad(what, "import slot outside kernelbase", (void *)slot, ret);
+    else if (*slot != (void *)hook_fn[k]) bad(what, "import slot holds another export", *slot, hook_fn[k]);
     walk(ret, what);
 #endif
 }
@@ -266,6 +278,7 @@ static int install(HMODULE nt)
         HOOK *k = &hooks[i];
         BYTE *slot = page + i * 64, *relay = slot + 32;
         k->fn = (BYTE *)GetProcAddress(nt, k->name);
+        hook_fn[i] = k->fn;
         k->len = k->fn ? head_len(k->fn, pre + 5) : 0;
         if (!k->len) { printf("FAIL %s: unknown head\n", k->name); return 0; }
         memcpy(slot, k->fn, k->len);   /* trampoline: the moved instructions + a jump back past them */
@@ -292,6 +305,54 @@ static int install(HMODULE nt)
         VirtualProtect(k->fn, k->len, old, &tmp);
         FlushInstructionCache(GetCurrentProcess(), k->fn, k->len);
     }
+    return 1;
+}
+
+/* threads that call Win32 APIs reaching different hooked exports at once, from a common start: the first calls race
+ * to claim kernelbase's import slots (each hook checks its slot holds its own export) */
+enum { RACE_THREADS = 4, RACE_ROUNDS = 200 };
+static HANDLE race_go;
+static WCHAR race_path[MAX_PATH];
+static volatile LONG race_fail;
+static DWORD WINAPI race(void *arg)
+{
+    int kind = (int)(intptr_t)arg;
+    HANDLE h = CreateFileW(race_path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) { InterlockedIncrement(&race_fail); return 0; }
+    WaitForSingleObject(race_go, INFINITE);
+    for (int i = 0; i < RACE_ROUNDS; i++) {
+        char b[8];
+        DWORD n = 0;
+        LARGE_INTEGER sz;
+        OVERLAPPED ov;
+        memset(&ov, 0, sizeof ov);
+        BOOL ok = TRUE;
+        if (kind == 0) {   /* NtCreateFile, NtClose */
+            HANDLE o = CreateFileW(race_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                                   FILE_ATTRIBUTE_NORMAL, NULL);
+            ok = o != INVALID_HANDLE_VALUE && CloseHandle(o);
+        } else if (kind == 1) ok = ReadFile(h, b, sizeof b, &n, &ov) && n == sizeof b;   /* NtReadFile */
+        else if (kind == 2) ok = GetFileSizeEx(h, &sz) && sz.QuadPart == 8;              /* NtQueryInformationFile */
+        else ok = FlushFileBuffers(h);                                                    /* NtFlushBuffersFile */
+        if (!ok) InterlockedIncrement(&race_fail);
+    }
+    CloseHandle(h);
+    return 0;
+}
+static int race_all(void)
+{
+    HANDLE f = CreateFileW(race_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    DWORD n = 0;
+    if (f == INVALID_HANDLE_VALUE || !WriteFile(f, "01234567", 8, &n, NULL) || !CloseHandle(f)) return 0;
+    race_go = CreateEventW(NULL, TRUE, FALSE, NULL);
+    HANDLE t[RACE_THREADS];
+    for (int i = 0; i < RACE_THREADS; i++) t[i] = CreateThread(NULL, 0, race, (void *)(intptr_t)i, 0, NULL);
+    Sleep(50);   /* (each has opened its handle and waits) */
+    SetEvent(race_go);
+    WaitForMultipleObjects(RACE_THREADS, t, TRUE, INFINITE);
+    for (int i = 0; i < RACE_THREADS; i++) CloseHandle(t[i]);
+    CloseHandle(race_go);
     return 1;
 }
 
@@ -325,10 +386,15 @@ int main(void)
     WideCharToMultiByte(CP_ACP, 0, path, -1, patha, sizeof patha, NULL, NULL);
     WideCharToMultiByte(CP_ACP, 0, missing, -1, missinga, sizeof missinga, NULL, NULL);
     CHECK(nt && kb && exe);
+    wsprintfW(race_path, L"%swave1050_kb_race_%lu.tmp", dir, GetCurrentProcessId());
     if (!nt || !kb || !exe || !install(nt)) { printf("WAVE_1050 FAILED\n"); return 1; }
     /* from here to uninstall() no output: printing writes through the hooks */
     int line = 0;
 #define QCHECK(c) do { if (!(c) && !line) { line = __LINE__; fails++; } } while (0)
+
+    /* first: threads racing into different hooked exports (none called through kernelbase before) */
+    QCHECK(race_all());
+    QCHECK(race_fail == 0);
 
     /* success: create, write, flush, size, seek, read back, query, FSCTL, close; CreateFileA reopens */
     static const char data[] = "kernelbase calls ntdll";
@@ -399,6 +465,7 @@ int main(void)
     if (n_strict < 16 || g_clobbered) printf("strict walks %ld, clobbered registers %ld\n", (long)n_strict, (long)g_clobbered);
 #endif
     CHECK(DeleteFileW(path));
+    CHECK(DeleteFileW(race_path));
     if (fails) { printf("WAVE_1050 FAILED (%d)\n", fails); return 1; }
     printf("WAVE_1050 OK\n");
     return 0;

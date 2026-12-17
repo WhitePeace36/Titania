@@ -3224,3 +3224,8 @@ tests/wave_1101_bo4_file_kuser_parity.c ^wave_1101_bo4_file_kuser_parity\b
 src/file.cpp              ^(files|wave_1101_bo4_file_kuser_parity)\b
 src/kuser.cpp             ^(wave_1101_bo4_file_kuser_parity)\b
 src/ntdll.cpp             ^(wave_1101_bo4_file_kuser_parity)\b
+# wave_1100: ARC Raiders / AoE3:DE diagnostics: 1024-entry per-thread relay ring with repeat counts, MessageBox caller stack scan, x64 .pdata EndAddress unwind
+tests/wave_1100_arc_aoe3_callsite_diag.c ^wave_1100_arc_aoe3_callsite_diag\b
+src/loader.cpp            ^(wave_1050_kb_hook_trampoline|wave_1069_bo4_wmi_kuser_diag|wave_1072_dbglog_msgbox|wave_1100_arc_aoe3_callsite_diag)\b
+src/seh.cpp               ^(wave_1050_kb_hook_trampoline|wave_1072_dbglog_msgbox|wave_1100_arc_aoe3_callsite_diag)\b
+src/msgbox.cpp            ^(wave_1072_dbglog_msgbox|wave_1100_arc_aoe3_callsite_diag)\b
