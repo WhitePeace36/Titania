@@ -646,7 +646,7 @@ static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, 
     if (call_veh(&veh_list, rec, ctx) == -1) { call_veh(&vch_list, rec, ctx); tt_nosuspend = region.count; tt_ns_blocked = region.blocked; bt_guard.pop(); restore_context(ctx, &orig_fp); }
     EXCEPTION_REGISTRATION_RECORD *nested = nullptr;   /* frame of the handler a nested exception came from */
     EXCEPTION_REGISTRATION_RECORD *f = chain_head();
-    for (size_t steps = walk_limit(); f && f != REG_END && steps; steps--) {
+    for (size_t steps = walk_limit(); f != REG_END && steps; steps--) {   /* (a NULL link: frame_ok fails it, EXCEPTION_STACK_INVALID) */
         void *next_raw = nullptr, *handler_raw = nullptr;
         if (!frame_ok(f) || !tt_peek_ptr(&f->Next, &next_raw) || !tt_peek_ptr(&f->Handler, &handler_raw)) {
             rec->ExceptionFlags |= EXCEPTION_STACK_INVALID;
@@ -738,7 +738,9 @@ extern "C" void __attribute__((noreturn)) tt_rtl_unwind_impl32(void *end, void *
     if (!rec) { local.ExceptionCode = STATUS_UNWIND; local.ExceptionAddress = (void *)(uintptr_t)ctx->Eip; rec = &local; }
     rec->ExceptionFlags |= EXCEPTION_UNWINDING | (end ? 0 : EXCEPTION_EXIT_UNWIND);
     EXCEPTION_REGISTRATION_RECORD *f = chain_head();
-    for (size_t steps = walk_limit(); f && f != REG_END && f != end && steps; steps--) {
+    size_t steps = walk_limit();
+    /* a NULL link is no chain end: frame_ok fails it (STATUS_BAD_STACK, bug: the unwind returned as if done) */
+    for (; f != REG_END && (!end || f != end) && steps; steps--) {
         /* the chain grows down: a frame above the target means the target is not on it (NT's RtlUnwind; bug: every
          * handler of the stack ran, the chain was left empty and RtlUnwind returned as if it had found the target) */
         if (end && (uintptr_t)f > (uintptr_t)end) unwind_raise(0xC0000029u /* STATUS_INVALID_UNWIND_TARGET */, rec);
@@ -754,14 +756,20 @@ extern "C" void __attribute__((noreturn)) tt_rtl_unwind_impl32(void *end, void *
         /* this unwind ran into another one (MSVC's _local_unwind record names the frame it was unwinding): it goes on
          * above that frame, as NT's RtlUnwind (bug: ignored, that frame's handler ran its __finally blocks again) */
         if (r == ExceptionCollidedUnwind && dispatcher) {
+            /* the named frame is unwound too: it must lie at or above this one and below the target */
+            if (end && (uintptr_t)dispatcher >= (uintptr_t)end) unwind_raise(0xC0000029u, rec);
+            if (dispatcher == REG_END || (uintptr_t)dispatcher < (uintptr_t)f || !frame_ok(dispatcher)) unwind_raise(0xC0000028u, rec);
             f = dispatcher;
-            if (!frame_ok(f)) unwind_raise(0xC0000028u, rec);
         }
         if (!tt_peek_ptr(&f->Next, &next_raw)) unwind_raise(0xC0000028u, rec);
         EXCEPTION_REGISTRATION_RECORD *next = (EXCEPTION_REGISTRATION_RECORD *)next_raw;
+        /* the chain grows down: a link to itself or below (NULL too) goes in circles (bug: the handler ran until the walk limit) */
+        if (next != REG_END && (uintptr_t)next <= (uintptr_t)f) unwind_raise(0xC0000028u, rec);
         chain_set(next);
         f = next;
     }
+    if (!steps && f != REG_END && f != end) unwind_raise(0xC0000028u, rec);   /* walk limit: the chain did not end */
+    if (end && f != end) unwind_raise(0xC0000029u, rec);   /* the chain ended below a target not on it */
     if (end) unwind_calls_left((uintptr_t)end);   /* the caller (__except, catch) continues in the frame of 'end' */
     ctx->Eax = (DWORD)(uintptr_t)retval;
     restore_context(ctx);

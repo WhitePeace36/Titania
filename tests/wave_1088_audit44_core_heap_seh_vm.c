@@ -6,6 +6,9 @@
  *     above: that frame's handler is not called (bug: the disposition was ignored, the frame was unwound again)
  *   - a misaligned frame on the chain raises STATUS_BAD_STACK (bug: STATUS_INVALID_DISPOSITION); the dispatch meets
  *     the same frame, so the exception is unhandled: checked by the child's exit code
+ *   - a target above a chain that ends below it raises STATUS_INVALID_UNWIND_TARGET (bug: RtlUnwind returned once
+ *     the chain ended); a self-linked record raises STATUS_BAD_STACK after one handler call (bug: its handler ran
+ *     until the walk limit); an exit unwind (NULL target) to the chain's end still returns
  */
 #include <windows.h>
 #include <stdio.h>
@@ -101,33 +104,96 @@ __attribute__((noinline)) static void bad_stack_child(void)
 {
     EXCEPTION_REGISTRATION_RECORD target;
     target.Next = ((NT_TIB *)NtCurrentTeb())->ExceptionList; target.Handler = (PEXCEPTION_ROUTINE)h_count;
-    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
     unwind_from_bad(&target);
     ExitProcess(0);
 }
-static void test_bad_stack(void)
+/* child: an isolated chain (one record, then the end) below a target in this frame, never linked */
+__attribute__((noinline)) static void unwind_past_end(EXCEPTION_REGISTRATION_RECORD *target)
+{
+    EXCEPTION_REGISTRATION_RECORD r;
+    r.Next = (EXCEPTION_REGISTRATION_RECORD *)-1; r.Handler = (PEXCEPTION_ROUTINE)h_count;
+    ((NT_TIB *)NtCurrentTeb())->ExceptionList = &r;
+    RtlUnwind(target, NULL, NULL, NULL);
+}
+__attribute__((noinline)) static void target_above_child(void)
+{
+    EXCEPTION_REGISTRATION_RECORD target;
+    target.Next = (EXCEPTION_REGISTRATION_RECORD *)-1; target.Handler = (PEXCEPTION_ROUTINE)h_count;
+    unwind_past_end(&target);
+    ExitProcess(0);
+}
+/* child: a record linked to itself; its unwind call counts, the dispatch of what RtlUnwind raises ends the child */
+static EXCEPTION_DISPOSITION __cdecl h_loop(EXCEPTION_RECORD *rec, void *fr, CONTEXT *ctx, void *dc)
+{
+    (void)fr; (void)ctx; (void)dc;
+    if (!(rec->ExceptionFlags & UNWINDING)) ExitProcess(rec->ExceptionCode);
+    if (++g.counted > 1) ExitProcess(0xDEAD0001);   /* the unwind came back to it */
+    return ExceptionContinueSearch;
+}
+__attribute__((noinline)) static void self_loop_child(void)
+{
+    EXCEPTION_REGISTRATION_RECORD r;
+    r.Next = &r; r.Handler = (PEXCEPTION_ROUTINE)h_loop;
+    ((NT_TIB *)NtCurrentTeb())->ExceptionList = &r;
+    RtlUnwind(NULL, NULL, NULL, NULL);
+    ExitProcess(0);
+}
+static DWORD run_child(const char *mode)
 {
     char self[MAX_PATH], cmd[MAX_PATH + 32];
     GetModuleFileNameA(NULL, self, MAX_PATH);
-    snprintf(cmd, sizeof cmd, "\"%s\" badstack", self);
-    STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi;
+    snprintf(cmd, sizeof cmd, "\"%s\" %s", self, mode);
+    STARTUPINFOA si = { .cb = sizeof si }; PROCESS_INFORMATION pi;
     DWORD code = 0xFFFFFFFF;
-    if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) { CHECK(0, "CreateProcess %lu", GetLastError()); return; }
+    if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) { CHECK(0, "CreateProcess %lu", GetLastError()); return code; }
     if (WaitForSingleObject(pi.hProcess, 20000) != WAIT_OBJECT_0) TerminateProcess(pi.hProcess, 0xDEAD);
     GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
-    CHECK(code == 0xC0000028, "child exit %#lx, want STATUS_BAD_STACK", code);
+    return code;
+}
+static void test_children(void)
+{
+    DWORD code = run_child("badstack");
+    CHECK(code == 0xC0000028, "misaligned frame: child exit %#lx, want STATUS_BAD_STACK", code);
     printf("misaligned frame: child ended with %#lx\n", code);
+    code = run_child("above");
+    CHECK(code == 0xC0000029, "target above the chain: child exit %#lx, want STATUS_INVALID_UNWIND_TARGET", code);
+    printf("target above the chain: child ended with %#lx\n", code);
+    code = run_child("selfloop");
+    CHECK(code == 0xC0000028, "self-linked record: child exit %#lx, want STATUS_BAD_STACK", code);
+    printf("self-linked record: child ended with %#lx\n", code);
+}
+/* an exit unwind runs the isolated chain to its end and returns (no STATUS_INVALID_UNWIND_TARGET) */
+__attribute__((noinline)) static void test_exit_unwind(void)
+{
+    NT_TIB *tib = (NT_TIB *)NtCurrentTeb();
+    EXCEPTION_REGISTRATION_RECORD *saved = tib->ExceptionList, r;
+    memset(&g, 0, sizeof g);
+    r.Next = (EXCEPTION_REGISTRATION_RECORD *)-1; r.Handler = (PEXCEPTION_ROUTINE)h_count;
+    tib->ExceptionList = &r;
+    RtlUnwind(NULL, NULL, NULL, NULL);
+    EXCEPTION_REGISTRATION_RECORD *head = tib->ExceptionList;
+    tib->ExceptionList = saved;
+    CHECK(g.counted == 1, "exit unwind ran the handler %d times, want once", g.counted);
+    CHECK(head == (EXCEPTION_REGISTRATION_RECORD *)-1, "chain head %p after the exit unwind, want the end", (void *)head);
+    printf("exit unwind: handler runs %d, chain ended %d\n", g.counted, head == (EXCEPTION_REGISTRATION_RECORD *)-1);
 }
 #endif
 
 int main(int argc, char **argv)
 {
 #ifdef __i386__
-    if (argc > 1 && !strcmp(argv[1], "badstack")) { bad_stack_child(); return 1; }
+    if (argc > 1) {
+        SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+        if (!strcmp(argv[1], "badstack")) bad_stack_child();
+        if (!strcmp(argv[1], "above")) target_above_child();
+        if (!strcmp(argv[1], "selfloop")) self_loop_child();
+        return 1;
+    }
     test_invalid_target();
     test_collided();
-    test_bad_stack();
+    test_exit_unwind();
+    test_children();
 #else
     (void)argc; (void)argv;
     printf("x64: the i386 RtlUnwind checks do not apply\n");
