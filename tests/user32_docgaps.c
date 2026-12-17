@@ -486,8 +486,10 @@ static void test_585_messages(void)
     FAILS_WITH(PeekMessageW(NULL, h, WM_APP, WM_APP, PM_REMOVE), ERROR_NOACCESS);
     CHECK(GetMessageW(NULL, h, WM_APP, WM_APP) == -1);
     CHECK(!PeekMessageW(&m, h, WM_APP, WM_APP, PM_REMOVE) && PostMessageW(h, WM_APP, 0, 0) && PeekMessageW(&m, h, WM_APP, WM_APP, PM_REMOVE));
-    /* an MDI child gets an MDICREATESTRUCT with the original values */
-    HWND kid = CreateWindowExW(WS_EX_MDICHILD, L"spy585", L"t", 0, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, h, NULL, NULL, (void *)(LONG_PTR)77);
+    /* an MDI child (of an MDI client: no other parent takes one) gets an MDICREATESTRUCT with the original values */
+    CLIENTCREATESTRUCT ccs = { NULL, 100 };
+    HWND mdic = CreateWindowW(L"MDICLIENT", NULL, WS_CHILD, 0, 0, 100, 100, h, NULL, NULL, &ccs);
+    HWND kid = CreateWindowExW(WS_EX_MDICHILD, L"spy585", L"t", 0, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, mdic, NULL, NULL, (void *)(LONG_PTR)77);
     CHECK(kid && mdi_seen.lParam == 77 && mdi_seen.x == CW_USEDEFAULT && mdi_seen.cy == CW_USEDEFAULT && mdi_seen.style == 0 && !wcscmp(mdi_seen.szTitle, L"t"));
     CHECK((GetWindowLongW(kid, GWL_STYLE) & (WS_CHILD | WS_CAPTION)) == (WS_CHILD | WS_CAPTION));
     /* an open menu tells its owner that it waits */

@@ -3122,3 +3122,10 @@ tests/wave_1081_audit43_dx_gfx_safety.c ^wave_1081_audit43_dx_gfx_safety\b
 src/wic.cpp               ^(wic|wic_conf_603|wave_1081_audit43_dx_gfx_safety)\b
 src/wic_codecs.cpp        ^(wic|wic_conf_603|wave_1081_audit43_dx_gfx_safety)\b
 src/d2d1_geom.cpp         ^(d2d1|d2d1_geom|d2d1_svg|wave_1081_audit43_dx_gfx_safety)\b
+# wave_1076: Wine user32:win/msg: CreateWindowEx menu/MDI/RTL checks, message-only windows, WM_WINDOWPOSCHANGED client flags
+tests/wave_1076_wine_conf_advapi_user.c ^wave_1076_wine_conf_advapi_user\b
+src/user32_window.cpp     ^wave_1076_wine_conf_advapi_user\b
+src/user32_geom.cpp       ^wave_1076_wine_conf_advapi_user\b
+src/user32_events.cpp     ^wave_1076_wine_conf_advapi_user\b
+src/user32_ui_ext.cpp     ^wave_1076_wine_conf_advapi_user\b
+src/user32.cpp            ^wave_1076_wine_conf_advapi_user\b
