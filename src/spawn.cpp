@@ -238,7 +238,7 @@ static bool fd_at_least(int &fd, int top)
     fd = n;
     return true;
 }
-static constexpr uint32_t TT_SPAWN_STD_EXPLICIT = 1024u;
+static constexpr uint32_t TT_SPAWN_STD_EXPLICIT = 2048u; /* 1024 is TT_SPAWN_PARENT_ATTR in include/titania.h */
 static constexpr uint32_t TT_INH_HFLAGS_PRESENT = 1u << 26;
 
 void tt_std_handle_adopt(int i, HANDLE h);   /* file.cpp */
