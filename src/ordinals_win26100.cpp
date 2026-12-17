@@ -8,7 +8,9 @@
  *
  * - Real shell32 Path*W / IL* / DllGetClassObject/GUIDFromStringA/Win32*Directory, drag-drop, clipboard,
  *   SHLocal*, NTSHChangeNotify*, AddCommasW/ShortSizeFormatW ordinals delegate to existing Titania
- *   implementations via TT_BUILTIN_FN; #194 SHCreatePropSheetExtArrayEx and #660 FileIconInit are in shell32_ui.cpp.
+ *   implementations via TT_BUILTIN_FN; Int64ToString, ParseField, PathProcessCommand, SHCreateDefClassObject,
+ *   OleStr conversions and RegisterShellHook are implemented here, #186 ILGetDisplayNameEx in shell32_pidl.cpp;
+ *   #194 SHCreatePropSheetExtArrayEx and #660 FileIconInit are in shell32_ui.cpp.
  * - Wine-.spec-documented stdcall ordinals use exact i386 arity-matched WINAPI stubs.
  * - Undocumented Win26100 ordinals return E_NOTIMPL / STATUS_NOT_IMPLEMENTED /
  *   ERROR_CALL_NOT_IMPLEMENTED / 0 (+ SetLastError) per DLL convention.
@@ -105,6 +107,10 @@ static WINAPI BOOL ord_s32_SHIsBadInterfacePtr(const void *pv, UINT cbVtbl)
     return !release || !tt_mem_readable(release, 1);
 }
 
+/* NUMBERFMTW */
+struct numfmt_w { UINT NumDigits, LeadingZero, Grouping; WCHAR *lpDecimalSep, *lpThousandSep; UINT NegativeOrder; };
+static_assert(sizeof(numfmt_w) == (TT_64 ? 40 : 24));
+
 /* the formatted text into the caller's buffer, when it can take it (Windows assumes it can and faults) */
 static WCHAR *put_wtext(WCHAR *dst, const WCHAR *src)
 {
@@ -118,7 +124,6 @@ static WCHAR *put_wtext(WCHAR *dst, const WCHAR *src)
  * group size, the separator doubling as decimal point; the plain digits when formatting fails) */
 static WINAPI WCHAR *ord_s32_AddCommasW(DWORD value, WCHAR *out)
 {
-    struct numfmt_w { UINT NumDigits, LeadingZero, Grouping; WCHAR *lpDecimalSep, *lpThousandSep; UINT NegativeOrder; };
     WCHAR digits[16], text[40], sep[5] = { ',', 0 }, grouping[10] = { 0 };
     int n = 0;
     do { digits[n++] = (WCHAR)('0' + value % 10); value /= 10; } while (value);
@@ -144,24 +149,314 @@ static WINAPI WCHAR *ord_s32_ShortSizeFormatW(DWORD value, WCHAR *out)
     return put_wtext(out, text);
 }
 
-/* Not here (Windows' logoff/find-computer dialogs, its DTF_* drive flags, its NUMFMT_* number formatter): they fail
+/* Not here (Windows' logoff/find-computer dialogs): they fail
  * with their real argument counts (i386 stdcall pops them; the generic 0-argument stubs left ESP off) and failure
  * values (0, not E_NOTIMPL, which reads as TRUE) */
 static WINAPI void ord_s32_SHHandleDiskFull(HWND hwnd, int drive) { (void)hwnd; (void)drive; }   /* no Disk Cleanup offer */
 static WINAPI int ord_s32_LogoffWindowsDialog(HWND hwnd) { (void)hwnd; tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return 0; }
 static WINAPI BOOL ord_s32_SHFindComputer(const void *pidlRoot, const void *pidlSaved) { (void)pidlRoot; (void)pidlSaved; tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
-static WINAPI int ord_s32_RealDriveTypeFlags(int drive, BOOL okToHitNet) { (void)drive; (void)okToHitNet; return 0; }
-static WINAPI int ord_s32_Int64ToString(LONGLONG v, WCHAR *out, UINT cch, BOOL useFormat, const void *fmt, DWORD flags)
+/* the drive type alone: shortcut: no DTF_* mount-point flag bits in the high bits, add them with a mount-point layer */
+static WINAPI int ord_s32_RealDriveTypeFlags(int drive, BOOL okToHitNet)
 {
-    (void)v; (void)out; (void)cch; (void)useFormat; (void)fmt; (void)flags;
-    tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED);
-    return 0;
+    auto fn = TT_BUILTIN_FN("shell32", RealDriveType, int, int, BOOL);
+    return fn ? fn(drive, okToHitNet) : 1 /* DRIVE_NO_ROOT_DIR */;
 }
-static WINAPI int ord_s32_LargeIntegerToString(const LONGLONG *v, WCHAR *out, UINT cch, BOOL useFormat, const void *fmt, DWORD flags)
+/* RealDriveType keeps no per-drive cache here, so there is nothing to invalidate */
+static WINAPI int ord_s32_InvalidateDriveType(int drive) { (void)drive; return 0; }
+
+/* a LOCALE_USER_DEFAULT number field as StrToLong reads it ("3;0" grouping is 3) */
+static UINT locale_uint(DWORD type)
 {
-    (void)v; (void)out; (void)cch; (void)useFormat; (void)fmt; (void)flags;
-    tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED);
-    return 0;
+    auto loc = TT_BUILTIN_FN("kernel32", GetLocaleInfoW, int, DWORD, DWORD, WCHAR *, int);
+    WCHAR s[20] = { 0 };
+    UINT v = 0;
+    if (loc && loc(0x400, type, s, 20))
+        for (const WCHAR *c = s; c < s + 19 && *c >= '0' && *c <= '9'; c++) v = v * 10 + (UINT)(*c - '0');
+    return v;
+}
+/* the shell's number text: plain decimal, or (useFormat) GetNumberFormatW with the NUMBERFMT fields the NUMFMT_* bits
+ * in flags select from fmt and the rest from the user locale. Returns the characters written without the NUL; 0 when
+ * the formatted text does not fit. Windows would fault on the bad buffers this answers 0 for */
+static WINAPI int ord_s32_Int64ToString(LONGLONG v, WCHAR *out, UINT cch, BOOL useFormat, const numfmt_w *fmt, DWORD flags)
+{
+    size_t bytes = 0;
+    if (!out || !cch || !tt::checked_mul((size_t)cch, sizeof(WCHAR), &bytes) || !tt_mem_writable(out, bytes)) return 0;
+    WCHAR text[24], rev[20];
+    int n = 0, d = 0;
+    ULONGLONG u = v < 0 ? 0 - (ULONGLONG)v : (ULONGLONG)v;
+    if (v < 0) text[n++] = '-';
+    do { rev[d++] = (WCHAR)('0' + u % 10); u /= 10; } while (u);
+    while (d) text[n++] = rev[--d];
+    text[n] = 0;
+    if (!useFormat) {
+        UINT len = (UINT)n < cch - 1 ? (UINT)n : cch - 1;
+        memcpy(out, text, len * sizeof(WCHAR));
+        out[len] = 0;
+        return (int)len;
+    }
+    if (!fmt) flags = 0;
+    else if (flags && !tt_mem_readable(fmt, sizeof *fmt)) return 0;
+    auto loc = TT_BUILTIN_FN("kernel32", GetLocaleInfoW, int, DWORD, DWORD, WCHAR *, int);
+    auto nfmt = TT_BUILTIN_FN("kernel32", GetNumberFormatW, int, DWORD, DWORD, const WCHAR *, const numfmt_w *, WCHAR *, int);
+    if (!nfmt) return 0;
+    WCHAR dec[5] = { '.', 0 }, thou[5] = { ',', 0 };
+    numfmt_w nf;
+    nf.NumDigits = flags & 0x01 /* NUMFMT_IDIGITS */ ? fmt->NumDigits : locale_uint(0x11 /* LOCALE_IDIGITS */);
+    nf.LeadingZero = flags & 0x02 /* NUMFMT_ILZERO */ ? fmt->LeadingZero : locale_uint(0x12 /* LOCALE_ILZERO */);
+    nf.Grouping = flags & 0x04 /* NUMFMT_SGROUPING */ ? fmt->Grouping : locale_uint(0x10 /* LOCALE_SGROUPING */);
+    if (flags & 0x08 /* NUMFMT_SDECIMAL */) nf.lpDecimalSep = fmt->lpDecimalSep;
+    else { if (loc) loc(0x400, 0x0E /* LOCALE_SDECIMAL */, dec, 5); nf.lpDecimalSep = dec; }
+    if (flags & 0x10 /* NUMFMT_STHOUSAND */) nf.lpThousandSep = fmt->lpThousandSep;
+    else { if (loc) loc(0x400, 0x0F /* LOCALE_STHOUSAND */, thou, 5); nf.lpThousandSep = thou; }
+    nf.NegativeOrder = flags & 0x20 /* NUMFMT_INEGNUMBER */ ? fmt->NegativeOrder : locale_uint(0x1010 /* LOCALE_INEGNUMBER */);
+    dec[4] = thou[4] = 0;
+    int r = nfmt(0x400, 0, text, &nf, out, (int)(cch > 0x7FFFFFFFu ? 0x7FFFFFFFu : cch));
+    return r ? r - 1 : 0;
+}
+static WINAPI int ord_s32_LargeIntegerToString(const LONGLONG *v, WCHAR *out, UINT cch, BOOL useFormat, const numfmt_w *fmt, DWORD flags)
+{
+    LONGLONG q;
+    if (!v || !tt_mem_readable(v, sizeof q)) return 0;
+    memcpy(&q, v, sizeof q);
+    return ord_s32_Int64ToString(q, out, cch, useFormat, fmt, flags);
+}
+
+/* #78/#79/#163: on NT the shell's OLE <-> TCHAR string copies are WCHAR to WCHAR (lstrcpyn): at most cchIn characters
+ * (< 0: up to the NUL), truncated to cchOut with its NUL. The characters copied; 0 on bad buffers (Windows faults) */
+static int s32_ole_copy(WCHAR *out, int cchOut, const WCHAR *in, int cchIn)
+{
+    if (!out || !in || cchOut <= 0) return 0;
+    size_t n = 0, max = (size_t)cchOut - 1;
+    if (cchIn >= 0 && (size_t)cchIn < max) max = (size_t)cchIn;
+    if (!tt_safe_wcsnlen(in, max, &n) || !tt_mem_writable(out, (n + 1) * sizeof(WCHAR))) return 0;
+    memmove(out, in, n * sizeof(WCHAR));
+    out[n] = 0;
+    return (int)n;
+}
+static WINAPI int ord_s32_OleStrToStrN(WCHAR *out, int cchOut, const WCHAR *in, int cchIn) { return s32_ole_copy(out, cchOut, in, cchIn); }
+static WINAPI int ord_s32_StrToOleStrN(WCHAR *out, int cchOut, const WCHAR *in, int cchIn) { return s32_ole_copy(out, cchOut, in, cchIn); }
+/* lstrcpy: no output size, the whole string */
+static WINAPI int ord_s32_StrToOleStr(WCHAR *out, const WCHAR *in) { return s32_ole_copy(out, 0x7FFFFFFF, in, -1); }
+
+/* #158: the extension after its dot, or the path's terminating NUL when it has none */
+static WINAPI WCHAR *ord_s32_PathGetExtension(const WCHAR *path, DWORD unused1, DWORD unused2)
+{
+    (void)unused1; (void)unused2;
+    if (!path || !tt_safe_cwcsnlen(path, 0x8000, nullptr)) return nullptr;
+    WCHAR *ext = ord_s32_PathFindExtensionW(path);
+    return ext && *ext ? ext + 1 : ext;
+}
+
+/* #95: the logical (desktop-relative) list of a file system one, the caller's to ILFree; NULL when there is none */
+static WINAPI void *ord_s32_SHLogILFromFSIL(const void *pidlFS)
+{
+    void *out = nullptr;
+    auto fn = TT_BUILTIN_FN("shell32", SHELL32_SHLogILFromFSIL, HRESULT, const void *, void **);
+    return fn && fn(pidlFS, &out) >= 0 ? out : nullptr;
+}
+
+/* #181: RSH_DEREGISTER (0), RSH_REGISTER (1), RSH_REGISTER_PROGMAN (2), RSH_REGISTER_TASKMAN (3) */
+static WINAPI BOOL ord_s32_RegisterShellHook(HWND hwnd, DWORD type)
+{
+    if (type > 3) return FALSE;
+    if (!type) {
+        auto dereg = TT_BUILTIN_FN("user32", DeregisterShellHookWindow, BOOL, HWND);
+        return dereg ? dereg(hwnd) : FALSE;
+    }
+    auto reg = TT_BUILTIN_FN("user32", RegisterShellHookWindow, BOOL, HWND);
+    if (!reg || !reg(hwnd)) return FALSE;   /* a bad window never becomes the progman/taskman window */
+    if (type == 2) { if (auto fn = TT_BUILTIN_FN("user32", SetProgmanWindow, HWND, HWND)) fn(hwnd); }
+    if (type == 3) { if (auto fn = TT_BUILTIN_FN("user32", SetTaskmanWindow, HWND, HWND)) fn(hwnd); }
+    return TRUE;
+}
+
+/* #58: field n (1-based; 0 = the key before '=') of an INF-style "key=f1,f2" line into buf (iBufLen with its NUL):
+ * '=' and ',' separate outside double quotes, "" inside quotes is a quote, the field loses its quotes and its leading
+ * and trailing white space. FALSE when the line has no such field, for n < 0 and for iBufLen <= 0 */
+static bool pf_sep(WCHAR c) { return c == '=' || c == ','; }
+static bool pf_white(WCHAR c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
+static WINAPI BOOL ord_s32_ParseField(const WCHAR *data, int n, WCHAR *buf, int iBufLen)
+{
+    size_t len = 0;
+    if (n < 0 || iBufLen <= 0 || !data || !buf || !tt_safe_cwcsnlen(data, 0x100000, &len)
+        || !tt_mem_writable(buf, (size_t)iBufLen * sizeof(WCHAR)))
+        return FALSE;
+    const WCHAR *p = data;
+    bool quote = false;
+    while (*p && (quote || !pf_sep(*p))) { if (*p == '"') quote = !quote; p++; }   /* the key ends at an unquoted '=' */
+    if (n == 0 && *p != '=') return FALSE;
+    if (n > 0 && *p == '=') data = p + 1;
+    quote = false;
+    for (; n > 1; n--) {
+        while (*data && (quote || !pf_sep(*data))) { if (*data == '"') quote = !quote; data++; }
+        if (!*data) { buf[0] = 0; return FALSE; }
+        data++;
+    }
+    while (pf_white(*data)) data++;
+    quote = false;
+    WCHAR *out = buf;
+    int used = 1;
+    for (; *data; data++) {
+        if (*data == '"') {
+            if (quote && data[1] == '"') {   /* "" inside quotes */
+                if (used < iBufLen) { *out++ = '"'; used++; }
+                data++;
+            } else {
+                quote = !quote;
+            }
+        } else if (!quote && pf_sep(*data)) {
+            break;
+        } else if (used < iBufLen) {
+            *out++ = *data;
+            used++;
+        }
+    }
+    while (out > buf && pf_white(out[-1])) out--;
+    *out = 0;
+    return TRUE;
+}
+
+/* #70: an IClassFactory whose CreateInstance calls lpfnCI (no aggregation; riidInst, when given, and IUnknown are
+ * the only interfaces it creates); *pcRefDll counts the factories alive and LockServer's locks */
+} /* namespace */
+
+/* named namespace: GCC must not devirtualise the factory's methods, the program calls them */
+namespace tt_s32_defcf {
+typedef HRESULT (WINAPI *create_instance_fn)(void *outer, const GUID *riid, void **ppv);
+struct IDefClassFactory_s32 : tt::IUnknown {
+    virtual HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID &riid, void **ppv) = 0;
+    virtual HRESULT WINAPI LockServer(BOOL lock) = 0;
+};
+class DefClassFactory final : public tt::Com<DefClassFactory, IDefClassFactory_s32> {
+    create_instance_fn create_;
+    LONG *dll_refs_;
+    GUID iid_;
+    bool has_iid_;
+    void count(LONG d) { if (dll_refs_) __atomic_add_fetch(dll_refs_, d, __ATOMIC_ACQ_REL); }
+public:
+    DefClassFactory(create_instance_fn fn, LONG *refs, const GUID *iid)
+        : create_(fn), dll_refs_(refs), iid_(iid ? *iid : GUID{}), has_iid_(iid != nullptr) { count(1); }
+    ~DefClassFactory() { count(-1); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IClassFactory }); }
+    HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID &riid, void **ppv) override
+    {
+        const GUID *piid = tt_refiid_ptr(riid);
+        if (!ppv || !tt_mem_writable(ppv, sizeof *ppv)) return E_POINTER;
+        *ppv = nullptr;
+        if (outer) return CLASS_E_NOAGGREGATION;
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (has_iid_ && !(*piid == iid_) && !(*piid == IID_IUnknown)) return E_NOINTERFACE;
+        return create_(nullptr, piid, ppv);
+    }
+    HRESULT WINAPI LockServer(BOOL lock) override { count(lock ? 1 : -1); return S_OK; }
+};
+} /* namespace tt_s32_defcf */
+
+namespace {
+using tt_s32_defcf::DefClassFactory;
+using tt_s32_defcf::IDefClassFactory_s32;
+using tt_s32_defcf::create_instance_fn;
+
+static WINAPI HRESULT ord_s32_SHCreateDefClassObject(const GUID *riid, void **ppv, create_instance_fn fn, LONG *pcRefDll,
+                                                     const GUID *riidInst)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof *ppv)) return E_POINTER;
+    *ppv = nullptr;
+    if (!riid || !tt_mem_readable(riid, sizeof(GUID)) || !fn) return E_INVALIDARG;
+    if (!(*riid == IID_IClassFactory)) return E_NOINTERFACE;
+    if ((pcRefDll && !tt_mem_writable(pcRefDll, sizeof *pcRefDll)) || (riidInst && !tt_mem_readable(riidInst, sizeof(GUID))))
+        return E_INVALIDARG;
+    auto *cf = new (std::nothrow) DefClassFactory(fn, pcRefDll, riidInst);
+    if (!cf) return E_OUTOFMEMORY;
+    *ppv = static_cast<IDefClassFactory_s32 *>(cf);
+    return S_OK;
+}
+
+/* #653 PathProcessCommand: where cand (< MAX_PATH) names an existing file, or directory without PPCF_NODIRECTORIES
+ * (0x10), as typed or found along PATH with the program extensions: its path into out, qualified when relative or
+ * with PPCF_FORCEQUALIFY (0x40) */
+static bool ppc_find(const WCHAR *cand, DWORD flags, WCHAR out[260])
+{
+    auto attrs = TT_BUILTIN_FN("kernel32", GetFileAttributesW, DWORD, const WCHAR *);
+    auto full = TT_BUILTIN_FN("kernel32", GetFullPathNameW, DWORD, const WCHAR *, DWORD, WCHAR *, WCHAR **);
+    auto resolve = TT_BUILTIN_FN("shell32", PathResolve, int, WCHAR *, const WCHAR **, UINT);
+    if (!attrs || !full || !resolve) return false;
+    memcpy(out, cand, (tt_wcslen(cand) + 1) * sizeof(WCHAR));
+    DWORD a = attrs(out);
+    bool typed = a != 0xFFFFFFFFu;
+    if (!typed) {
+        if (!resolve(out, nullptr, 0x3 /* PRF_TRYPROGRAMEXTENSIONS */)) return false;
+        a = attrs(out);
+        if (a == 0xFFFFFFFFu) return false;
+    }
+    if ((a & 0x10 /* FILE_ATTRIBUTE_DIRECTORY */) && (flags & 0x10)) return false;
+    if ((flags & 0x40) || ord_s32_PathIsRelativeW(out)) {
+        WCHAR q[260];
+        DWORD m = full(out, 260, q, nullptr);
+        if (!m || m >= 260) return false;
+        memcpy(out, q, (m + 1) * sizeof(WCHAR));
+    }
+    return true;
+}
+/* the program of a command line, found and qualified: a quoted one as written, an unquoted one the shortest
+ * (PPCF_LONGESTPOSSIBLE 0x80: longest) run of space-separated words that names one. PPCF_ADDQUOTES (1) quotes a
+ * result with spaces, PPCF_ADDARGUMENTS (3) appends the rest of the line. Returns the characters the result takes
+ * with its NUL (written when buf holds them), -1 when no program is found or buf is too small */
+static WINAPI LONG ord_s32_PathProcessCommand(const WCHAR *src, WCHAR *buf, int cch, DWORD flags)
+{
+    size_t len = 0;
+    if (!src || !tt_safe_cwcsnlen(src, 0x8000, &len)) return -1;
+    while (*src == ' ') src++;
+    WCHAR prog[260], cand[260];
+    const WCHAR *args = nullptr;
+    bool found = false;
+    if (*src == '"') {
+        const WCHAR *end = src + 1;
+        while (*end && *end != '"') end++;
+        size_t n = (size_t)(end - src - 1);
+        if (n && n < 260) {
+            memcpy(cand, src + 1, n * sizeof(WCHAR));
+            cand[n] = 0;
+            found = ppc_find(cand, flags, prog);
+            args = *end ? end + 1 : end;
+        }
+    } else {
+        for (const WCHAR *p = src;; p++) {
+            if (*p && *p != ' ') continue;
+            size_t n = (size_t)(p - src);
+            while (n && src[n - 1] == ' ') n--;
+            if (n >= 260) break;
+            if (n) {
+                WCHAR hit[260];
+                memcpy(cand, src, n * sizeof(WCHAR));
+                cand[n] = 0;
+                if (ppc_find(cand, flags, hit)) {
+                    memcpy(prog, hit, sizeof hit);
+                    found = true;
+                    args = p;
+                    if (!(flags & 0x80)) break;
+                }
+            }
+            if (!*p) break;
+        }
+    }
+    if (!found) return -1;
+    while (*args == ' ') args++;
+    size_t plen = tt_wcslen(prog), alen = (flags & 0x02) ? tt_wcslen(args) : 0;
+    bool quote = false;
+    if (flags & 0x01)
+        for (size_t i = 0; i < plen; i++) quote = quote || prog[i] == ' ';
+    size_t need = plen + (quote ? 2 : 0) + (alen ? alen + 1 : 0) + 1;
+    if (!buf) return (LONG)need;
+    if (cch <= 0 || need > (size_t)cch || !tt_mem_writable(buf, need * sizeof(WCHAR))) return -1;
+    WCHAR *o = buf;
+    if (quote) *o++ = '"';
+    memcpy(o, prog, plen * sizeof(WCHAR));
+    o += plen;
+    if (quote) *o++ = '"';
+    if (alen) { *o++ = ' '; memcpy(o, args, alen * sizeof(WCHAR)); o += alen; }
+    *o = 0;
+    return (LONG)need;
 }
 
 } /* namespace */
@@ -251,11 +546,11 @@ TT_EXPORTS("shell32", ord26100_shell32,
     ORD_X(39, ord_s32_PathIsUNCW), ORD_X(40, ord_s32_PathIsRelativeW), ORD_X(44, ord_hr_0), ORD_X(45, ord_s32_PathFileExistsW),
     ORD_X(46, ord_s32_PathMatchSpecW), ORD_X(48, ord_s32_PathSetDlgItemPathW), ORD_X(50, ord_s32_PathStripToRootW), ORD_X(52, ord_s32_PathGetArgsW),
     ORD_X(54, ord_s32_LogoffWindowsDialog), ORD_X(55, ord_s32_PathQuoteSpacesW), ORD_X(56, ord_s32_PathUnquoteSpacesW), ORD_X(57, ord_s32_PathGetDriveNumberW),
-    ORD_X(58, ord_hr_4), ORD_X(60, ord_hr_1), ORD_X(61, ord_hr_6), ORD_X(65, ord_hr_1),
-    ORD_X(69, ord_hr_0), ORD_X(70, ord_hr_5), ORD_X(76, ord_hr_0), ORD_X(78, ord_hr_4),
-    ORD_X(79, ord_hr_4), ORD_X(82, ord_hr_0), ORD_X(84, ord_s32_SHIsBadInterfacePtr), ORD_X(86, ord_s32_SHRegisterDragDrop),
+    ORD_X(58, ord_s32_ParseField), ORD_X(60, ord_hr_1), ORD_X(61, ord_hr_6), ORD_X(65, ord_s32_InvalidateDriveType),
+    ORD_X(69, ord_hr_0), ORD_X(70, ord_s32_SHCreateDefClassObject), ORD_X(76, ord_hr_0), ORD_X(78, ord_s32_OleStrToStrN),
+    ORD_X(79, ord_s32_StrToOleStrN), ORD_X(82, ord_hr_0), ORD_X(84, ord_s32_SHIsBadInterfacePtr), ORD_X(86, ord_s32_SHRegisterDragDrop),
     ORD_X(87, ord_s32_SHRevokeDragDrop), ORD_X(91, ord_s32_SHFindComputer), ORD_X(93, ord_s32_Win32CreateDirectory), ORD_X(94, ord_s32_Win32RemoveDirectory),
-    ORD_X(95, ord_hr_1), ORD_X(97, ord_hr_3), ORD_X(99, ord_hr_2),
+    ORD_X(95, ord_s32_SHLogILFromFSIL), ORD_X(97, ord_hr_3), ORD_X(99, ord_hr_2),
     ORD_X(101, ord_hr_0), ORD_X(104, ord_hr_1), ORD_X(105, ord_hr_2), ORD_X(106, ord_hr_2),
     ORD_X(107, ord_hr_3), ORD_X(108, ord_hr_2), ORD_X(109, ord_hr_1), ORD_X(110, ord_hr_6),
     ORD_X(111, ord_hr_1), ORD_X(112, ord_hr_2), ORD_X(113, ord_hr_5), ORD_X(114, ord_hr_5),
@@ -264,10 +559,10 @@ TT_EXPORTS("shell32", ord26100_shell32,
     ORD_X(124, ord_hr_3), ORD_X(126, ord_hr_3), ORD_X(127, ord_hr_4), ORD_X(128, ord_s32_DllGetClassObject),
     ORD_X(130, ord_hr_1), ORD_X(140, ord_hr_2), ORD_X(141, ord_hr_2), ORD_X(142, ord_hr_1),
     ORD_X(143, ord_hr_3), ORD_X(144, ord_hr_2), ORD_X(145, ord_s32_PathFindOnPathW), ORD_X(146, ord_hr_0),
-    ORD_X(148, ord_hr_9), ORD_X(151, ord_s32_SHLoadOLE), ORD_X(156, ord_s32_ILGlobalFree), ORD_X(158, ord_hr_3),
-    ORD_X(159, ord_s32_PathIsDirectoryW), ORD_X(160, ord_hr_0), ORD_X(161, ord_hr_2), ORD_X(163, ord_hr_2),
+    ORD_X(148, ord_hr_9), ORD_X(151, ord_s32_SHLoadOLE), ORD_X(156, ord_s32_ILGlobalFree), ORD_X(158, ord_s32_PathGetExtension),
+    ORD_X(159, ord_s32_PathIsDirectoryW), ORD_X(160, ord_hr_0), ORD_X(161, ord_hr_2), ORD_X(163, ord_s32_StrToOleStr),
     ORD_X(166, ord_hr_6), ORD_X(172, ord_hr_5), ORD_X(175, ord_s32_SHGetSpecialFolderPathW), ORD_X(177, ord_hr_0),
-    ORD_X(181, ord_hr_2), ORD_X(184, ord_hr_5), ORD_X(185, ord_s32_SHHandleDiskFull), ORD_X(186, ord_hr_4),
+    ORD_X(181, ord_s32_RegisterShellHook), ORD_X(184, ord_hr_5), ORD_X(185, ord_s32_SHHandleDiskFull),
     ORD_X(187, ord_hr_0), ORD_X(188, ord_hr_1), ORD_X(197, ord_hr_0),
     ORD_X(198, ord_hr_0), ORD_X(200, ord_s32_SHLocalAlloc), ORD_X(201, ord_s32_SHLocalFree), ORD_X(202, ord_s32_SHLocalReAlloc),
     ORD_X(203, ord_s32_AddCommasW), ORD_X(204, ord_s32_ShortSizeFormatW), ORD_X(206, ord_hr_0), ORD_X(209, ord_s32_Int64ToString),
@@ -284,7 +579,7 @@ TT_EXPORTS("shell32", ord26100_shell32,
     ORD_X(264, ord_hr_0), ORD_X(265, ord_hr_0), ORD_X(266, ord_hr_0), ORD_X(270, ord_hr_0),
     ORD_X(271, ord_hr_0), ORD_X(525, ord_s32_RealDriveTypeFlags), ORD_X(640, ord_s32_NTSHChangeNotifyRegister), ORD_X(641, ord_s32_NTSHChangeNotifyDeregister),
     ORD_X(643, ord_hr_0), ORD_X(646, ord_hr_0), ORD_X(648, ord_hr_0), ORD_X(650, ord_s32_PathIsSameRootW),
-    ORD_X(653, ord_hr_4), ORD_X(681, ord_hr_0), ORD_X(683, ord_hr_0),
+    ORD_X(653, ord_s32_PathProcessCommand), ORD_X(681, ord_hr_0), ORD_X(683, ord_hr_0),
     ORD_X(684, ord_hr_0), ORD_X(690, ord_hr_0), ORD_X(691, ord_hr_0), ORD_X(700, ord_hr_0),
     ORD_X(702, ord_hr_0), ORD_X(703, ord_s32_GUIDFromStringA), ORD_X(707, ord_hr_0), ORD_X(708, ord_hr_0),
     ORD_X(711, ord_hr_0), ORD_X(712, ord_hr_0), ORD_X(713, ord_hr_0),

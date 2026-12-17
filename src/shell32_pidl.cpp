@@ -2651,7 +2651,41 @@ static WINAPI BOOL tt_StrRetToStrN(WCHAR *dst, DWORD cch, STRRET_s32 *sr, const 
     return s2b && s2b(sr, pidl, dst, (UINT)cch) == S_OK;
 }
 
+/* #186 (ordinal-only): the MAX_PATH display name of pidl below psfRoot (the desktop when NULL). ILGDN_FULLNAME (0)
+ * is the parsing name of the whole list, ILGDN_ITEMONLY (1) / ILGDN_INFOLDER (2) the normal / in-folder name of its
+ * last item, asked of the item's parent folder; other types fail */
+static WINAPI BOOL tt_ILGetDisplayNameEx(IShellFolder_s32 *psfRoot, const void *pidl, WCHAR *pszName, int fType)
+{
+    if (!pszName || !tt_shell::can_write(pszName, 260 * sizeof(WCHAR))) return FALSE;
+    *pszName = 0;
+    if (!pidl || !safe_pidl_size(pidl)) return FALSE;
+    if (fType < 0 || fType > 2) return FALSE;
+    IShellFolder_s32 *root = psfRoot;
+    if (!root) {
+        if (tt_shell32_get_desktop_folder((void **)&root) < 0 || !root) return FALSE;
+    } else if (!tt_shell::can_read(root, sizeof(void *))) {
+        return FALSE;
+    }
+    IShellFolder_s32 *folder = root;
+    const void *item = pidl;
+    HRESULT hr = S_OK;
+    DWORD gdn = fType == 0 ? 0x8000 | 0x4000 /* SHGDN_FORPARSING | SHGDN_FORADDRESSBAR */ : fType == 2 ? 1u /* SHGDN_INFOLDER */ : 0u;
+    bool bound = fType != 0 && !is_desktop_pidl(pidl);
+    if (bound) hr = tt_SHBindToFolderIDListParent(root, pidl, &IID_IShellFolder_s32, (void **)&folder, &item);
+    if (hr >= 0 && folder) {
+        STRRET_s32 sr = {};
+        hr = folder->GetDisplayNameOf(item, gdn, &sr);
+        if (hr >= 0 && !tt_StrRetToStrN(pszName, 260, &sr, item)) hr = E_FAIL;
+        if (bound) folder->Release();
+    } else if (hr >= 0) {
+        hr = E_FAIL;
+    }
+    if (!psfRoot) root->Release();
+    return hr >= 0;
+}
+
 TT_EXPORTS("shell32", shell32_pidl,
+    { "#186", (void *)tt_ILGetDisplayNameEx },
     TT_X(SHAlloc), TT_X(SHFree), TT_X(ILIsEqual), TT_X(SHParseDisplayName), TT_X(SHGetSpecialFolderLocation),
     TT_X(StrRetToStrN),
     TT_X(SHCreateItemFromParsingName), TT_X(SHCreateItemFromIDList), TT_X(SHGetIDListFromObject),

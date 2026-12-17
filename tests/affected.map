@@ -2952,3 +2952,6 @@ src/ws2_32_ext.cpp        ^wave_1054_wine_conf_net_crypto\b
 src/ws2_32_ws1.cpp        ^wave_1054_wine_conf_net_crypto\b
 src/ws2_32_afd.cpp        ^wave_1054_wine_conf_net_crypto\b
 src/ws2_32_internal.h     ^wave_1054_wine_conf_net_crypto\b
+tests/wave_1059_stub_burn_w6.c ^wave_1059_stub_burn_w6\b
+src/ordinals_win26100.cpp ^(wave_1031_stub_burn_w2|wave_1059_stub_burn_w6)\b
+src/shell32_pidl.cpp      ^(shellns_590|wave_1059_stub_burn_w6)\b
