@@ -21,6 +21,7 @@
 #include "codepage.h"
 #include "fingerprint.h"
 #include "ktm_internal.h"
+#include "nt_internal.h"
 
 #include <algorithm>
 #include <atomic>
@@ -3562,44 +3563,20 @@ struct LDT_ENTRY_K32 {
     BYTE BaseHi;
 };
 
-/* x86 only: a 64-bit process has no descriptor tables to ask (Windows x64: ERROR_NOT_SUPPORTED) */
+/* x86 only: a 64-bit process has no descriptor tables to ask (Windows x64: ERROR_NOT_SUPPORTED); as on Windows, the
+ * thread's ThreadDescriptorTableEntry (ntdll.cpp query_thread_selector) */
 static WINAPI BOOL tt_GetThreadSelectorEntry(HANDLE thread, DWORD selector, LDT_ENTRY_K32 *entry)
 {
     if (TT_64) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
     if (!entry || !probe_write(entry, sizeof(*entry))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    void *teb = nullptr;
-    if (thread == (HANDLE)(LONG_PTR)-2) {
-        teb = tt_teb();
-    } else {
-        tt::Ref o = tt::handle(thread, TT_OBJ_THREAD);
-        if (!o) {
-            tt_set_last_error(ERROR_INVALID_HANDLE);
-            return FALSE;
-        }
-        teb = o->u.thread.t ? o->u.thread.t->teb : nullptr;
+    struct { ULONG Selector; LDT_ENTRY_K32 Entry; } tdi = { selector, {} };
+    static_assert(sizeof tdi == 12, "THREAD_DESCRIPTOR_INFORMATION");
+    if (NTSTATUS st = tt_nt_query_info_thread_internal(thread, 6 /* ThreadDescriptorTableEntry */, &tdi, sizeof tdi, nullptr)) {
+        tt_set_last_error(tt_ntstatus_to_dos_error(st));
+        return FALSE;
     }
-    memset(entry, 0, sizeof(*entry));
-    DWORD sel = selector & 0xFFF8u;
-    if (sel == 0x0038u || sel == 0x0050u) {
-        /* User TEB descriptor (FS=0x3B / GS=0x53) with real 32-bit TEB base */
-        uintptr_t base = (uintptr_t)teb;
-        entry->LimitLow = 0x0FFF;
-        entry->BaseLow = (WORD)(base & 0xFFFFu);
-        entry->BaseMid = (BYTE)((base >> 16) & 0xFFu);
-        entry->BaseHi = (BYTE)((base >> 24) & 0xFFu);
-        entry->Flags1 = 0xF2;
-        entry->Flags2 = 0x40;
-        return TRUE;
-    }
-    if (sel == 0x0018u || sel == 0x0020u || sel == 0x0028u || sel == 0x0030u) {
-        /* Standard flat 4GB user code/data descriptor */
-        entry->LimitLow = 0xFFFF;
-        entry->Flags1 = (sel == 0x0018u || sel == 0x0020u || sel == 0x0030u) ? 0xFA : 0xF2;
-        entry->Flags2 = 0xCF;
-        return TRUE;
-    }
-    tt_set_last_error(ERROR_INVALID_PARAMETER);
-    return FALSE;
+    memcpy(entry, &tdi.Entry, sizeof tdi.Entry);
+    return TRUE;
 }
 
 /* a WOW64 thread's descriptor, asked by a 64-bit process (ntdll's RtlWow64GetThreadSelectorEntry); a 32-bit process

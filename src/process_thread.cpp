@@ -1000,7 +1000,7 @@ uint32_t tt_thread_list_ids(tt_rthread_ent *e, uint32_t max, uint32_t skip)
 }
 /* The ideal processor: a scheduling hint Linux has no equivalent of, kept per thread so the calls report it back.
  * Audit 5.5: SetThreadIdealProcessor returned 0 for any handle and processor; Windows fails an invalid handle
- * (ERROR_INVALID_HANDLE) and a processor past the group's (ERROR_INVALID_PARAMETER) with (DWORD)-1;
+ * (ERROR_INVALID_HANDLE) and a processor past 64 (ERROR_INVALID_PARAMETER) with (DWORD)-1;
  * MAXIMUM_PROCESSORS (64, 32 for 32-bit programs) only queries. */
 struct PROCESSOR_NUMBER_ { WORD Group; BYTE Number, Reserved; };
 static WINAPI DWORD tt_SetThreadIdealProcessor(HANDLE h, DWORD p)
@@ -1008,8 +1008,10 @@ static WINAPI DWORD tt_SetThreadIdealProcessor(HANDLE h, DWORD p)
     tt::Ref href; tt_thread *t = thread_of(h, href);
     if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return (DWORD)-1; }
     DWORD prev = __atomic_load_n(&t->ideal_cpu, __ATOMIC_RELAXED);
-    if (p == (TT_64 ? 64u : 32u)) return prev;
-    if (p >= (DWORD)tt_ncpus()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (DWORD)-1; }
+    /* the kernel (64-bit under WOW64 too) only rejects a processor past its MAXIMUM_PROCESSORS (64); one this machine
+     * does not have is accepted and changes nothing (Win11: 33 from a WOW64 program succeeds) */
+    if (p > 64u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (DWORD)-1; }
+    if (p == (TT_64 ? 64u : 32u) || p >= (DWORD)tt_ncpus()) return prev;
     return __atomic_exchange_n(&t->ideal_cpu, (uint8_t)p, __ATOMIC_RELAXED);
 }
 static WINAPI BOOL tt_SetThreadIdealProcessorEx(HANDLE h, PROCESSOR_NUMBER_ *p, PROCESSOR_NUMBER_ *prev)

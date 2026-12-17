@@ -326,10 +326,22 @@ static __attribute__((noinline)) WINAPI BOOL close_handle_via_nt(void *fn, HANDL
     if (st < 0) { tt_set_last_nt_error(st); return FALSE; }
     return TRUE;
 }
+static WINAPI BOOL tt_CloseHandle(HANDLE h);
+/* CloseHandle(STD_*_HANDLE) closes that std handle and leaves it NULL (kernelbase swaps the process parameters' hStd*
+ * with 0; bug: ERROR_INVALID_HANDLE) */
+void tt_std_handle_adopt(int i, HANDLE h);   /* file.cpp (SetStdHandle's slot) */
+static __attribute__((noinline)) WINAPI BOOL close_std_handle(DWORD n)
+{
+    int i = -10 - (int)n;
+    HANDLE h = tt_std_handle(i);
+    tt_std_handle_adopt(i, NULL);
+    return tt_CloseHandle(h);
+}
 static WINAPI BOOL tt_CloseHandle(HANDLE h)
 {
     LONG_PTR hv = (LONG_PTR)h;
     if (hv == -1 || hv == -2 || hv == -4 || hv == -5 || hv == -6) return TRUE;
+    if (hv >= -12 && hv <= -10) return close_std_handle((DWORD)hv);
     static void *s_ntclose;
     if (void *fn = tt_ntdll_hooked(&s_ntclose, "NtClose")) return close_handle_via_nt(fn, h);
     if (handle_close_impl(h, nullptr) != 0) { tt_set_last_nt_error((NTSTATUS)0xC0000008); return FALSE; }
@@ -595,6 +607,7 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
             if (!dst && (tpid == me || !tpid)) return true;
             /* the rights asked for (DUPLICATE_SAME_ACCESS: all, as the pseudo handle has them). Review 106 R5: always all */
             DWORD want = (opts & 2) ? 0 : tt_process_rights(access);
+            if (opts & 4) inherit = FALSE;   /* DUPLICATE_SAME_ATTRIBUTES: a pseudo handle has none (Win11) */
             HANDLE self = tt_spawn_open_access((DWORD)me, want);
             if (!self) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
             if (tpid == me) { if (inherit) tt_handle_set_flags(self, 1, 1); memcpy(dst, &self, sizeof self); return true; }
@@ -1098,6 +1111,7 @@ static TT_AI bool obj_custom_signaled(const tt_object *o)
 {
     return o->u.custom.kind != 0x43494231 /* CIB_KIND */ || __atomic_load_n((const uint32_t *)o->u.custom.data, __ATOMIC_ACQUIRE) != 0;
 }
+bool tt_job_signaled(const void *data);   /* spawn.cpp */
 static TT_AI bool obj_signaled(tt_object *o, pid_t tid)
 {
     switch (o->type) {
@@ -1113,7 +1127,7 @@ static TT_AI bool obj_signaled(tt_object *o, pid_t tid)
     case TT_OBJ_PROCESS: return o->u.process.exited;
     case TT_OBJ_IOCP: return __atomic_load_n(&o->u.iocp.queued, __ATOMIC_ACQUIRE) != 0;   /* a wait does not take the packet */
     case TT_OBJ_FILE: return !__atomic_load_n(&o->nt_busy, __ATOMIC_ACQUIRE) && (!o->u.file.pipe || !tt_pipe_busy(o));   /* event-less NT I/O (nt_io.cpp) or pipe ConnectNamedPipe/transfer (pipe.cpp) */
-    case TT_OBJ_CUSTOM: return obj_custom_signaled(o);
+    case TT_OBJ_CUSTOM: return o->u.custom.kind == 'J' ? tt_job_signaled(o->u.custom.data) : obj_custom_signaled(o);
     default: return true;
     }
 }

@@ -2653,7 +2653,8 @@ struct job { std::vector<tt_object *> procs; std::vector<pid_t> member_pids; boo
              /* recorded limits, read back as set (Win11 26100): PriorityClass (NORMAL until set), memory limits, CPU rate */
              DWORD priority_class = 0x20, cpu_flags = 0, cpu_rate = 0; ULONG_PTR proc_mem = 0, job_mem = 0;
              std::vector<tt_object *> term_kill;   /* members TerminateJobObject ended: their end posts no EXIT_PROCESS */
-             pid_t owner = 0; uint32_t owner_id = 0;   /* an inherited or duplicated handle's job: the process that holds it, its id there */ };
+             pid_t owner = 0; uint32_t owner_id = 0;   /* an inherited or duplicated handle's job: the process that holds it, its id there */
+             bool signaled = false;   /* waits see it: set by TerminateJobObject (Windows), under the object lock */ };
 std::vector<job *> all_jobs;   /* under job_lock */
 std::vector<job *> self_jobs;  /* parent jobs this process belongs to, outer -> inner; under job_lock */
 uint32_t job_serial;           /* under job_lock */
@@ -3181,7 +3182,12 @@ NTSTATUS job_set(HANDLE jh, ULONG cls, const void *info, ULONG len)
         ULONG_PTR key = 0; HANDLE ph = NULL;
         memcpy(&key, info, sizeof key);
         memcpy(&ph, (const BYTE *)info + sizeof(void *), sizeof ph);
-        if (!ph) return J_SUCCESS;   /* Win11 26100: no port is accepted and associates nothing */
+        if (!ph) {   /* Win8+: no port ends the association, so another port can be associated (Win11 26100) */
+            tt_object *old = nullptr;
+            { tt::ScopedLock l(job_lock); old = j->port; j->port = NULL; j->key = 0; }
+            if (old) tt_object_release(old);
+            return J_SUCCESS;
+        }
         if (is_pseudo_handle(ph)) return J_OBJECT_TYPE_MISMATCH;
         tt::Ref pr = tt::handle(ph, 0);
         if (!pr) return J_INVALID_HANDLE;
@@ -3432,9 +3438,15 @@ NTSTATUS job_terminate(HANDLE jh, UINT code)
             pidfd_kill(o->u.process.pidfd, SIGKILL);   /* (claim fails: it ended first) */
         tt_object_release(o);
     }
+    tt_obj_lock(jr.get());
+    __atomic_store_n(&j->signaled, true, __ATOMIC_RELEASE);
+    tt_obj_wake_locked(jr.get());
+    tt_obj_unlock(jr.get());
     if (self) tt_exit_process((int)code);
     return J_SUCCESS;
 }
+/* a job object is signaled once TerminateJobObject ran (sync.cpp obj_signaled), not when its processes end */
+bool tt_job_signaled(const void *data) { return __atomic_load_n(&((const job *)data)->signaled, __ATOMIC_ACQUIRE); }
 /* kernel32's last error for a job call's NTSTATUS */
 DWORD job_error(NTSTATUS st)
 {

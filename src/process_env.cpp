@@ -1979,7 +1979,9 @@ static WINAPI LPWSTR tt_GetCommandLineW(void) { return tt_cmdline_w; }
 typedef struct { DWORD cb; LPSTR lpReserved, lpDesktop, lpTitle; DWORD dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags; WORD wShowWindow, cbReserved2; BYTE *lpReserved2; HANDLE hStdInput, hStdOutput, hStdError; } STARTUPINFOA;
 static char *startup_ansi_dup(const UNICODE_STRING *us, std::atomic<char *> &cache)
 {
-    if (!us || !us->Buffer || !us->Length) return NULL;
+    if (!us || !us->Buffer) return NULL;
+    static char empty[1];   /* a string the parent gave empty stays "" (Windows), not NULL */
+    if (!us->Length) return empty;
     char *r = cache.load(std::memory_order_acquire);
     if (r) return r;
     r = tt_w2a(us->Buffer, (int)(us->Length / 2), tt_acp);
@@ -2033,7 +2035,12 @@ static void fill_startup_info(STARTUPINFOA *si, bool wide)
         si->lpReserved2 = (BYTE *)tt_spawn_info + tt_spawn_info->reserved2_off;
     }
 }
-static WINAPI void tt_GetStartupInfoA(STARTUPINFOA *si) { fill_startup_info(si, false); }
+/* the ANSI copy is made once (Windows): later changes to the process parameters show in GetStartupInfoW only */
+static WINAPI void tt_GetStartupInfoA(STARTUPINFOA *si)
+{
+    static const STARTUPINFOA cached = [] { STARTUPINFOA c; memset(&c, 0, sizeof c); fill_startup_info(&c, false); return c; }();
+    if (si && tt_mem_writable(si, sizeof *si)) memcpy(si, &cached, sizeof cached);
+}
 static WINAPI void tt_GetStartupInfoW(STARTUPINFOA *si) { fill_startup_info(si, true); }
 
 TT_EXPORTS("kernel32", process_env, TT_X(GetEnvironmentVariableA), TT_X(GetEnvironmentVariableW), TT_X(SetEnvironmentVariableA),

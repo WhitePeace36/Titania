@@ -57,7 +57,8 @@ namespace {
 constexpr int NSLOTS = 256;
 enum { S_FREE, S_LISTENING, S_CONNECTED, S_DISCONNECTED };
 struct ns_slot { uint32_t state, server_pid, client_pid, open_mode; uint64_t gen, disc_gen; uint32_t out_size, in_size, sock_id, accepting /* atomic: the server's overlapped ConnectNamedPipe operations not completed yet */; uint64_t s_wr, c_rd, c_wr, s_rd;
-                 uint32_t c_sqos /* the client's SECURITY_QUALITY_OF_SERVICE: level | SQOS_STATIC */, spare; };
+                 uint32_t c_sqos /* the client's SECURITY_QUALITY_OF_SERVICE: level | SQOS_STATIC */,
+                 listen_seq /* when it began to listen (the page's seq): a client takes the longest-listening instance */; };
 struct ns_page { uint32_t magic, seq, max_inst, pipe_mode, timeout, nslots /* slots ever used */; uint64_t next_gen; char name[256]; ns_slot slots[NSLOTS]; };
 static_assert(sizeof(ns_slot) == 88 && offsetof(ns_slot, gen) == 16 && offsetof(ns_slot, out_size) == 32 &&
               offsetof(ns_slot, s_wr) == 48 &&
@@ -886,6 +887,7 @@ static WINAPI HANDLE tt_CreateNamedPipeW(const WCHAR *wname, DWORD open_mode, DW
     ns_slot *s = &pg->slots[slot];
     if ((uint32_t)slot >= pg->nslots) pg->nslots = (uint32_t)slot + 1;
     s->state = S_LISTENING; s->server_pid = (uint32_t)getpid(); s->client_pid = 0; s->open_mode = access;
+    s->listen_seq = __atomic_add_fetch(&pg->seq, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&s->gen, (uint64_t)0, __ATOMIC_RELEASE);
     s->out_size = out_size; s->in_size = in_size; s->sock_id = (uint32_t)getpid(); s->accepting = 0;
     __atomic_store_n(&s->s_wr, (uint64_t)0, __ATOMIC_RELEASE);
@@ -979,7 +981,11 @@ static WINAPI BOOL tt_ConnectNamedPipe(HANDLE h, void *ov)
     if (!p->server || p->listen_fd < 0 || !p->n) { tt_set_last_error(ERROR_INVALID_FUNCTION_); return trace_ret(FALSE); }
     guard(p->n);
     ns_slot *s = slot_of(p);
-    if (s->state == S_DISCONNECTED) { s->state = S_LISTENING; bump(p->n); }   /* takes a client again */
+    if (s->state == S_DISCONNECTED) {   /* takes a client again, after the instances listening already */
+        s->state = S_LISTENING;
+        s->listen_seq = __atomic_add_fetch(&p->n->pg->seq, 1, __ATOMIC_RELEASE);
+        bump(p->n);
+    }
     uint32_t st = s->state;
     /* counted before the guard is released, so a client that connects from now on waits for this call's completion
      * (wait_accepted); taken back on every return that does not leave it pending */
@@ -1122,7 +1128,8 @@ HANDLE tt_pipe_open_client(const char *name, DWORD access, DWORD flags)
     for (int i = 0, e = slot_end(n); i < e; i++) {
         if (!slot_used(n, i)) continue;
         live++;
-        if (slot < 0 && pg->slots[i].state == S_LISTENING) slot = i;
+        /* the instance listening longest (Windows: FIFO, not the lowest one; seq wraps) */
+        if (pg->slots[i].state == S_LISTENING && (slot < 0 || (int32_t)(pg->slots[i].listen_seq - pg->slots[slot].listen_seq) < 0)) slot = i;
     }
     DWORD err = 0;
     int s = -1;
@@ -1462,7 +1469,8 @@ static WINAPI BOOL tt_GetNamedPipeHandleStateA(HANDLE h, DWORD *state, DWORD *cu
 static BOOL pipe_pid(HANDLE h, ULONG *pid, bool want_client)
 {
     tt::Ref ref; tt_pipe *p = pipe_of(h, ref);
-    if (!p || !pid) { tt_set_last_error(!p ? ERROR_INVALID_HANDLE : ERROR_INVALID_PARAMETER); return FALSE; }
+    /* no buffer: ERROR_INSUFFICIENT_BUFFER (the attribute query's STATUS_BUFFER_TOO_SMALL, Win11) */
+    if (!p || !pid) { tt_set_last_error(!p ? ERROR_INVALID_HANDLE : ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     ns_slot *s = slot_of(p);
     if (p->server) {
         if (!want_client) { *pid = s ? s->server_pid : (ULONG)getpid(); return TRUE; }

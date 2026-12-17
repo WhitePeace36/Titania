@@ -165,6 +165,7 @@ struct item_owner {
 };
 /* the pool object whose callback this thread runs (Close* from inside it must not wait for itself) */
 __thread item_owner *tp_current;
+__thread bool tp_in_waiter;   /* a waiter thread: what runs on it is a WT_EXECUTEINWAITTHREAD callback */
 enum { DONE_QUEUED, DONE_RUNNING, DONE_STARTED };
 void owner_done(item_owner *o, int what)
 {
@@ -300,6 +301,21 @@ void run_instance_actions(instance &in)
     if (in.free_lib) { static FreeLibrary_fn fl = k32<FreeLibrary_fn>("FreeLibrary"); fl(in.free_lib); }
 }
 
+/* one callback of o counted queued already, on this thread (a worker's, or for WT_EXECUTEINWAITTHREAD its waiter's);
+ * -> CallbackMayRunLong ran in it */
+bool run_counted(item_owner *o, void *arg, tp_pool *p)
+{
+    uint64_t prev = __atomic_fetch_add(&o->state, ST_R_ONE - ST_Q_ONE, __ATOMIC_SEQ_CST);
+    if (prev & ST_DROP) { if (o->free_arg) o->free_arg(arg); owner_done(o, DONE_RUNNING); return false; }   /* (may free o) */
+    instance in; in.owner = o; in.pool = p;
+    tp_current = o;
+    o->run(o, &in, arg);
+    tp_current = nullptr;
+    run_instance_actions(in);
+    if (!in.disassociated) owner_done(o, DONE_RUNNING);
+    return in.may_run_long;
+}
+
 DWORD WINAPI worker_main(void *arg)
 {
     tp_pool *p = (tp_pool *)arg;   /* the worker's reference was taken by its starter */
@@ -325,17 +341,9 @@ DWORD WINAPI worker_main(void *arg)
         if (leave) { p->workers--; pthread_mutex_unlock(&p->lock); pool_unref(p); return 0; }
         job j = p->jobs.front(); p->jobs.pop_front();
         pthread_mutex_unlock(&p->lock);
-        item_owner *o = j.owner;
-        uint64_t prev = __atomic_fetch_add(&o->state, ST_R_ONE - ST_Q_ONE, __ATOMIC_SEQ_CST);
-        if (prev & ST_DROP) { if (o->free_arg) o->free_arg(j.arg); owner_done(o, DONE_RUNNING); pthread_mutex_lock(&p->lock); continue; }   /* (may free o) */
-        instance in; in.owner = o; in.pool = p;
-        tp_current = o;
-        o->run(o, &in, j.arg);
-        tp_current = nullptr;
-        run_instance_actions(in);
-        if (!in.disassociated) owner_done(o, DONE_RUNNING);
+        bool long_run = run_counted(j.owner, j.arg, p);
         pthread_mutex_lock(&p->lock);
-        if (in.may_run_long) p->long_running--;
+        if (long_run) p->long_running--;
     }
 }
 /* starts n workers of p (p->lock not held; their count and references are taken already) */
@@ -635,7 +643,8 @@ int64_t due_from_filetime(const int64_t *ft, int64_t *abs_ft = nullptr)
 struct waiter;
 struct wait_state { item_owner owner; HANDLE handle = nullptr; int64_t deadline = INT64_MAX;   /* wq_lock */
                     uint64_t id = 0; waiter *wt = nullptr; int arming = 0; bool dead = false; uint8_t kind = 0;   /* kind: give_back */
-                    bool repeat = false; DWORD repeat_ms = 0xFFFFFFFF; };   /* registered waits: re-armed by the waiter */
+                    bool repeat = false; DWORD repeat_ms = 0xFFFFFFFF;   /* registered waits: re-armed by the waiter */
+                    bool in_waiter = false; };   /* WT_EXECUTEINWAITTHREAD: the waiter runs it, its waits' callbacks one by one */
 /* what a satisfied wait took from its object, to give back when nobody gets the callback */
 enum give_back : uint8_t { GB_NONE, GB_EVENT, GB_SEMAPHORE, GB_MUTEX, GB_TIMER };
 constexpr int WAITER_MAX = 63;   /* MAXIMUM_WAIT_OBJECTS - the wake event */
@@ -714,6 +723,7 @@ void give_back_signal(HANDLE h, uint8_t kind, bool abandoned = false)
 DWORD WINAPI waiter_main(void *arg)
 {
     waiter *t = (waiter *)arg;
+    tp_in_waiter = true;
     static WaitMulti_fn wmo = k32<WaitMulti_fn>("WaitForMultipleObjects");
     static Handle_fn ch = k32<Handle_fn>("CloseHandle");
     HANDLE hs[WAITER_MAX + 1]; uint64_t ids[WAITER_MAX + 1]; uint8_t kinds[WAITER_MAX + 1];
@@ -805,7 +815,10 @@ DWORD WINAPI waiter_main(void *arg)
         }
         if (fire.empty()) continue;
         pthread_mutex_unlock(&wq_lock);
-        for (fired &f : fire) { submit(&f.w->owner, (void *)(uintptr_t)f.result, nullptr, true); }
+        for (fired &f : fire) {
+            if (f.w->in_waiter) run_counted(&f.w->owner, (void *)(uintptr_t)f.result, nullptr);   /* (may free f.w) */
+            else submit(&f.w->owner, (void *)(uintptr_t)f.result, nullptr, true);
+        }
         fire.clear();
         pthread_mutex_lock(&wq_lock);
     }
@@ -1877,6 +1890,7 @@ static WINAPI BOOL tt_RegisterWaitForSingleObject(HANDLE *out, HANDLE h, WAITORT
     if (!l->w) { delete l; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     l->w->owner.legacy = l; l->w->owner.free_legacy = [](void *p) { tp_unreg(p, TP_KIND_LWAIT); delete (legacy_wait *)p; };
     l->w->repeat = !(flags & 0x8 /* WT_EXECUTEONLYONCE */); l->w->repeat_ms = ms;   /* before it is armed: no lock */
+    l->w->in_waiter = flags & 0x4 /* WT_EXECUTEINWAITTHREAD */;
     tp_reg(l, TP_KIND_LWAIT);
     HANDLE hl = (HANDLE)l;   /* before the arm: a signalled object runs the callback at once (as CreateTimerQueueTimer) */
     memcpy(out, &hl, sizeof hl);
@@ -1893,7 +1907,11 @@ static WINAPI BOOL tt_UnregisterWaitEx(HANDLE wait, HANDLE completion)
     if (!tp_unreg(wait, TP_KIND_LWAIT)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     legacy_wait *l = (legacy_wait *)wait;
     wait_state *w = l->w;
-    if (completion == (HANDLE)(LONG_PTR)-1 && tp_current != &w->owner) {
+    bool self = tp_current == &w->owner;
+    /* from a callback a waiter runs, of a WT_EXECUTEINWAITTHREAD wait: its fires this waiter has queued cannot run
+     * before the call returns, so they are dropped (as its own are) rather than waited for (a deadlock) */
+    bool waiter_peer = !self && tp_in_waiter && w->in_waiter;
+    if (completion == (HANDLE)(LONG_PTR)-1 && !self && !waiter_peer) {
         wait_shutdown(w);
         close_wait(&w->owner);
         return TRUE;
@@ -1913,7 +1931,7 @@ static WINAPI BOOL tt_UnregisterWaitEx(HANDLE wait, HANDLE completion)
         if (__atomic_load_n(&o->state, __ATOMIC_ACQUIRE) & ST_DROP) { pthread_mutex_unlock(&o->lock); tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
         o->idle_waiters++;
         __atomic_fetch_or(&o->state, ST_DROP | ST_WAITERS, __ATOMIC_SEQ_CST);
-        while (st_running(__atomic_load_n(&o->state, __ATOMIC_SEQ_CST)) > 1) pthread_cond_wait(&o->idle, &o->lock);
+        while (st_running(__atomic_load_n(&o->state, __ATOMIC_SEQ_CST)) > (self ? 1 : 0)) pthread_cond_wait(&o->idle, &o->lock);
         if (--o->idle_waiters == 0) __atomic_fetch_and(&o->state, ~ST_WAITERS, __ATOMIC_SEQ_CST);
         pthread_mutex_unlock(&o->lock);
         cancel_queued(o);

@@ -867,7 +867,8 @@ static WINAPI NTSTATUS tt_NtQuerySystemInformationEx(int cls, void *query, ULONG
         memcpy(&proc, query, sizeof proc);
         return cpu_set_info(proc, buf, len, ret);
     }
-    case 181: {   /* SystemSupportedProcessorArchitectures: query = a process handle */
+    case 181:     /* SystemSupportedProcessorArchitectures: query = a process handle */
+    case 230: {   /* ...Architectures2: the same list (they differ on ARM64 only, where 181 hides AMD64) */
         if (qlen != sizeof(HANDLE)) return ST_INVALID_PARAMETER;
         HANDLE proc = NULL;
         memcpy(&proc, query, sizeof proc);
@@ -945,7 +946,10 @@ BOOL give_ids(const std::vector<ULONG> &v, ULONG *out, ULONG count, ULONG *requi
 
 static WINAPI BOOL tt_GetSystemCpuSetInformation(void *info, ULONG len, ULONG *retlen, HANDLE process, ULONG flags)
 {
+    /* the length stays 0 unless the call gets as far as the size (Win11: a bad buffer or handle) */
+    if (retlen) { if (!tt_mem_writable(retlen, sizeof *retlen)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; } *retlen = 0; }
     if (flags) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (len && !tt_mem_writable(info, len)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }   /* probed first */
     ULONG need = 0;
     NTSTATUS st = cpu_set_info(process ? process : (HANDLE)(LONG_PTR)-1, info, len, &need);
     if (st == ST_INVALID_HANDLE || st == ST_OBJECT_TYPE_MISMATCH) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }

@@ -263,9 +263,10 @@ static int test_priority_affinity(void)
         PCHECK(SetThreadIdealProcessor(me, 0) != (DWORD)-1);
         PCHECK(SetThreadIdealProcessor(me, maxp) == 0);                               /* MAXIMUM_PROCESSORS: query only */
         PCHECK(SetThreadIdealProcessor(me, ncpu - 1) == 0 && SetThreadIdealProcessor(me, maxp) == ncpu - 1);
-        DWORD bad_cpu[] = { ncpu, maxp + 1, 0x7FFFFFFF, 0xFFFFFFFF };
+        if (ncpu < 64 && ncpu != maxp)   /* a processor this machine lacks: accepted, nothing changes (Win11) */
+            PCHECK(SetThreadIdealProcessor(me, ncpu) == ncpu - 1);
+        DWORD bad_cpu[] = { 65, 0x80, 0x7FFFFFFF, 0xFFFFFFFF };
         for (int i = 0; i < 4; i++) {
-            if (bad_cpu[i] == maxp) continue;
             SetLastError(0);
             PCHECK(SetThreadIdealProcessor(me, bad_cpu[i]) == (DWORD)-1 && GetLastError() == ERROR_INVALID_PARAMETER);
         }

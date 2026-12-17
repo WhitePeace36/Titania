@@ -859,6 +859,7 @@ static void thread_bind(tt_thread *t)
     t->pthread = pthread_self();
     *(ULONG_PTR *)(t->teb + TEB_ClientId) = (ULONG_PTR)getpid();
     *(ULONG_PTR *)(t->teb + TEB_ClientId + sizeof(ULONG_PTR)) = (ULONG_PTR)t->tid;
+    memcpy(t->teb + (TT_64 ? 0x7D8 : 0x6B4) /* RealClientId: the same ids (Windows) */, t->teb + TEB_ClientId, 2 * sizeof(ULONG_PTR));
     pthread_attr_t a;
     if (pthread_getattr_np(pthread_self(), &a) == 0) {
         void *lo; size_t sz;
@@ -1052,6 +1053,8 @@ static void initial_context_at(CONTEXT *c, uintptr_t sp, const void *start, cons
     c->SegCs = 0x23; c->SegDs = c->SegEs = c->SegSs = c->SegGs = 0x2b; c->SegFs = 0x53;   /* (gs: what a 32-bit thread shows under WoW64) */
     c->EFlags = 0x200;
     c->FloatSave.ControlWord = 0xFFFF027F; c->FloatSave.StatusWord = 0xFFFF0000; c->FloatSave.TagWord = 0xFFFFFFFF;
+    const uint16_t fcw = 0x27F; const uint32_t mxcsr = 0x1F80;   /* the FXSAVE image (CONTEXT_EXTENDED_REGISTERS) has them too */
+    memcpy(c->ExtendedRegisters, &fcw, sizeof fcw); memcpy(c->ExtendedRegisters + 24, &mxcsr, sizeof mxcsr);
 #endif
 }
 void tt_process::initial_context(const tt_thread *t, CONTEXT *c) { initial_context_at(c, t->init_sp, t->win32_start ? t->win32_start : (const void *)t->start, t->arg); }

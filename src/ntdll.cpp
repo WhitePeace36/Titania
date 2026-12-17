@@ -3175,7 +3175,9 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
                 if (qk == 20 && cls == 51 && !TT_64) return (NTSTATUS_)0xC0000231;
                 return st;
             }
-            if (h != (HANDLE)(LONG_PTR)-1 && !tt_process_access_ok(h, 0x1400)) return ST_ACCESS_DENIED;
+            /* the classes that fail STATUS_UNSUCCESSFUL need PROCESS_QUERY_INFORMATION first (Win11: a limited handle is
+             * denied) */
+            if (h != (HANDLE)(LONG_PTR)-1 && !tt_process_access_ok(h, qk == 9 || qk == 18 ? 0x0400 : 0x1400)) return ST_ACCESS_DENIED;
         }
         auto probe_out = [&](ULONG n) -> NTSTATUS_ {
             if (!n) return ST_SUCCESS;
@@ -3269,7 +3271,9 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
             }
             return st;
         }
-        if (h != (HANDLE)(LONG_PTR)-1 && !tt_process_access_ok(h, 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */)) return ST_ACCESS_DENIED;
+        /* ProcessDebugPort needs PROCESS_QUERY_INFORMATION (Win11: a limited handle is denied) */
+        if (h != (HANDLE)(LONG_PTR)-1 && !tt_process_access_ok(h, cls == 7 ? 0x0400 : 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */))
+            return ST_ACCESS_DENIED;
     }
     if (cls == 3 || cls == 37 || cls == 47 || cls == 61 || cls == 88) {
         if (cls == 61 && len < 1u) return ST_INFO_LENGTH_MISMATCH;
@@ -4180,12 +4184,52 @@ static WINAPI NTSTATUS_ tt_NtSetInformationProcess(HANDLE h, int cls, void *buf,
         trace_set_info_process(h, cls, buf, len, st, __builtin_return_address(0));
     return st;
 }
+#if !TT_64
+/* ThreadDescriptorTableEntry (32-bit only; kernel32's GetThreadSelectorEntry): THREAD_DESCRIPTOR_INFORMATION in, its
+ * LDT_ENTRY filled. The null selector, the flat code/data segments and the TEB's FS segment (0x3B / WOW64's 0x53);
+ * anything else, LDT selectors included (a Titania process has none), is STATUS_UNSUCCESSFUL (Win11 WOW64). */
+static NTSTATUS_ query_thread_selector(HANDLE h, void *buf, ULONG *ret, bool probe_guest)
+{
+    if (probe_guest) { NTSTATUS pst = 0; if (!tt_probe_write_range(buf, 12, &pst)) return (NTSTATUS_)pst; }
+    else if (!buf) return ST_ACCESS_VIOLATION;
+    tt::Ref href;
+    uint8_t *teb = nullptr;
+    if (h == (HANDLE)(LONG_PTR)-2) {
+        teb = tt_teb();
+    } else {
+        if (NTSTATUS_ st = tt_nt_ref(h, TT_OBJ_THREAD, href)) return st;
+        if (href->u.thread.t) teb = href->u.thread.t->teb;
+    }
+    ULONG sel;
+    memcpy(&sel, buf, sizeof sel);
+    sel &= 0xFFF8u;
+    uint8_t e[8] = {};   /* LDT_ENTRY: LimitLow, BaseLow, BaseMid, Flags1, Flags2, BaseHi */
+    if (sel == 0x38u || sel == 0x50u) {
+        if (!teb) return ST_UNSUCCESSFUL;
+        uintptr_t b = (uintptr_t)teb;
+        e[0] = 0xFF; e[1] = 0x0F; e[2] = (uint8_t)b; e[3] = (uint8_t)(b >> 8); e[4] = (uint8_t)(b >> 16);
+        e[5] = 0xF3; e[6] = 0x40; e[7] = (uint8_t)(b >> 24);
+    } else if (sel >= 0x18u && sel <= 0x30u) {   /* flat 4 GB: data 0x2B, the others code (0x23) */
+        e[0] = e[1] = 0xFF;
+        e[5] = sel == 0x28u ? 0xF3 : 0xFB;
+        e[6] = 0xCF;
+    } else if (sel) {
+        return ST_UNSUCCESSFUL;
+    }
+    memcpy((uint8_t *)buf + 4, e, sizeof e);
+    if (ret) { ULONG rl = sizeof e; memcpy(ret, &rl, sizeof rl); }
+    return ST_SUCCESS;
+}
+#endif
 static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret, bool probe_guest)
 {
     if (probe_guest && ret) {
         NTSTATUS pst = 0;
         if (!tt_probe_write_range(ret, sizeof(ULONG), &pst)) return (NTSTATUS_)pst;
     }
+#if !TT_64
+    if (cls == 6 && len == 12u) return query_thread_selector(h, buf, ret, probe_guest);   /* (other lengths: the table) */
+#endif
     /* Win11 10.0.26100 PsThreadInfoClass query table (cls 0..80).
      * 0=INV, 1=IMPL, 2=LEN_BIG, 3=ZERO4, 4=HND_LEN, 5=HND_LEN_WRL, 6=HND_NOTIMPL,
      * 7=ZERO1, 8=CPUSET, 9=ZERO64_RL, 10=SELF4, 11=ZERO8_RL, 12=ZERO1_EXACT_RL. */
@@ -4225,7 +4269,8 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
                 if (qk == 5) set_rl(0xFFFFFFFCu);
                 return st;
             }
-            if (!tt_process_access_ok(h, 0x0840u)) return ST_ACCESS_DENIED;
+            /* ThreadPerformanceCount needs THREAD_QUERY_INFORMATION (Win11: a limited handle is denied) */
+            if (!tt_process_access_ok(h, qk == 11 ? 0x0040u : 0x0840u)) return ST_ACCESS_DENIED;
         }
         auto probe_out = [&](ULONG n) -> NTSTATUS_ {
             if (!n) return ST_SUCCESS;
@@ -4303,11 +4348,8 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
         if (!TT_64 && (cls == 0 || cls == 30) && !buf && len == 0) return ST_INVALID_PARAMETER;
         return ST_INFO_LENGTH_MISMATCH;
     }
-    if (cls == 12) {   /* ThreadAmILastThread: enforce THREAD_QUERY_INFORMATION on valid handles; invalid handle still succeeds per Win11 */
-        if (h != (HANDLE)(LONG_PTR)-2) {
-            tt::Ref hr;
-            if (!tt_nt_ref(h, TT_OBJ_THREAD, hr) && !tt_process_access_ok(h, 0x0040u)) return ST_ACCESS_DENIED;
-        }
+    if (cls == 12) {   /* ThreadAmILastThread asks about the caller's process: Windows never references the handle (an
+                        * invalid one or one with only THREAD_QUERY_LIMITED_INFORMATION succeeds, Win11) */
         if (probe_guest && len) { NTSTATUS pst = 0; if (!tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst; }
         else if (!buf) return ST_ACCESS_VIOLATION;
         ULONG v = 0; memcpy(buf, &v, 4); set_rl(4u);

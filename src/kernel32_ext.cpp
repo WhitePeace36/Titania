@@ -92,10 +92,12 @@ static WINAPI int tt_MulDiv(int a, int b, int c)
 }
 static WINAPI void tt_GetCurrentThreadStackLimits(ULONG_PTR *low, ULONG_PTR *high)
 {
+    /* Windows reads the TEB: DeallocationStack (the reservation's bottom, guard pages included) to StackBase, which
+     * also follows a fiber switch */
     tt_thread *t = tt_current();
-    if (t && t->stack_base && t->stack_limit) {
-        if (low) *low = (ULONG_PTR)t->stack_limit;
-        if (high) *high = (ULONG_PTR)t->stack_base;
+    if (t && t->teb && *(ULONG_PTR *)(t->teb + TEB_StackBase)) {
+        if (low) *low = *(ULONG_PTR *)(t->teb + TEB_DeallocationStack);
+        if (high) *high = *(ULONG_PTR *)(t->teb + TEB_StackBase);
         return;
     }
     pthread_attr_t a; void *addr; size_t sz;
@@ -2007,6 +2009,7 @@ extern NTSTATUS tt_vm_target_nt(HANDLE p, DWORD need, pid_t *pid);   /* kernel32
 static WINAPI BOOL tt_ReadProcessMemory(HANDLE p, const void *addr, void *buf, SIZE_T n, SIZE_T *done)
 {
     if (done && !tt_mem_writable(done, sizeof(*done))) { tt_set_last_nt_error((NTSTATUS)0xC0000005); return FALSE; }
+    if (done) *done = 0;   /* also when the handle or its rights fail (NtReadVirtualMemory, Win11) */
     pid_t pid = 0; int pidfd = -1;
     NTSTATUS st = tt_vm_target_nt(p, 0x10 /* PROCESS_VM_READ */, &pid);
     if (st == (NTSTATUS)0xC000010Au /* STATUS_PROCESS_IS_TERMINATING */) {
@@ -2397,6 +2400,8 @@ DWORD tt_vm_write(HANDLE p, void *addr, const void *buf, SIZE_T n, SIZE_T *done,
 }
 static WINAPI BOOL tt_WriteProcessMemory(HANDLE p, void *addr, const void *buf, SIZE_T n, SIZE_T *done)
 {
+    if (done && !tt_mem_writable(done, sizeof(*done))) { tt_set_last_nt_error((NTSTATUS)0xC0000005); return FALSE; }
+    if (done) *done = 0;   /* also when the handle or its rights fail (NtWriteVirtualMemory, Win11) */
     NTSTATUS st = 0;
     if (DWORD e = tt_vm_write_impl(p, addr, buf, n, done, true, &st)) {
         if (!st) {

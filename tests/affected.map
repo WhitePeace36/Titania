@@ -2775,3 +2775,16 @@ src/http.cpp              ^wave_1041_sweep75_80_tail\b
 src/winhttp.cpp           ^wave_1041_sweep75_80_tail\b
 src/ole32_moniker.cpp     ^wave_1041_sweep75_80_tail\b
 src/dwrite_text.cpp       ^wave_1041_sweep75_80_tail\b
+# wave_1043: Wine kernel32 thread/process/pipe conformance fixes
+tests/wave_1043_wine_conf_k32.c ^wave_1043_wine_conf_k32\b
+src/ntdll.cpp             ^wave_1043_wine_conf_k32\b
+src/ntdll_sysinfo.cpp     ^wave_1043_wine_conf_k32\b
+src/kernel32_ext.cpp      ^wave_1043_wine_conf_k32\b
+src/kernel32_p3_ext.cpp   ^wave_1043_wine_conf_k32\b
+src/process.cpp           ^wave_1043_wine_conf_k32\b
+src/process_env.cpp       ^wave_1043_wine_conf_k32\b
+src/process_thread.cpp    ^wave_1043_wine_conf_k32\b
+src/threadpool.cpp        ^wave_1043_wine_conf_k32\b
+src/spawn.cpp             ^wave_1043_wine_conf_k32\b
+src/sync.cpp              ^wave_1043_wine_conf_k32\b
+src/pipe.cpp              ^wave_1043_wine_conf_k32\b
