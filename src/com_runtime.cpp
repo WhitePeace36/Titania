@@ -139,6 +139,12 @@ void unpin_class(DWORD cookie)
     pthread_mutex_unlock(&classes_lock);
     if (drop) disconnect_and_release(drop);
 }
+/* a registration activations can still get: CoSuspendClassObjects (and CoReleaseServerProcess at 0) hides a local
+ * server's class object as REGCLS_SUSPENDED does, also from its own process (Windows 10 1709+); classes_lock held */
+bool active_locked(const reg_class &c)
+{
+    return !c.revoked && !(c.flags & REGCLS_SUSPENDED) && !c.used && !(local_suspended && (c.ctx & CLSCTX_LOCAL_SERVER));
+}
 /* whether another live local-server registration of clsid remains; classes_lock held */
 bool local_registered_locked(const GUID &clsid)
 {
@@ -155,8 +161,8 @@ tt::IUnknown *find_registered(const GUID &clsid, DWORD ctx, long apt, long *reg_
     bool unpublish = false;
     pthread_mutex_lock(&classes_lock);
     for (reg_class &c : classes) {
-        if (c.revoked || !(c.clsid == clsid) || !(c.ctx & ctx) || (c.flags & REGCLS_SUSPENDED) || c.used) continue;
-        bool local = (c.ctx & ctx & CLSCTX_LOCAL_SERVER) && !local_suspended;
+        if (!active_locked(c) || !(c.clsid == clsid) || !(c.ctx & ctx)) continue;
+        bool local = c.ctx & ctx & CLSCTX_LOCAL_SERVER;
         if (c.apt != apt && !local) continue;               /* in-process activation stays in the apartment */
         if ((c.flags & (REGCLS_MULTIPLEUSE | REGCLS_MULTI_SEPARATE)) == REGCLS_SINGLEUSE) {
             c.used = true;
@@ -741,7 +747,7 @@ static bool is_registered_in_mta(const GUID &clsid, DWORD ctx)
     pthread_mutex_lock(&classes_lock);
     bool hit = false;
     for (const reg_class &c : classes) {
-        if (!c.revoked && c.clsid == clsid && c.apt == 0 && (c.ctx & ctx) && !(c.flags & REGCLS_SUSPENDED) && !c.used) {
+        if (active_locked(c) && c.clsid == clsid && c.apt == 0 && (c.ctx & ctx)) {
             hit = true;
             break;
         }

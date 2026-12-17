@@ -97,6 +97,7 @@ WINAPI UINT tt_SysStringByteLen(BSTR s);
 WINAPI HRESULT tt_VariantChangeTypeEx(VARIANT *dst, const VARIANT *src, LCID lcid, USHORT flags, VARTYPE vt);
 }
 
+HRESULT tt_ole_cy_from_r8(double v, CY_ *out);   /* oleaut32_num.cpp */
 namespace {
 
 constexpr double DATE_MIN_EXCL = -657435.0;  /* 100-01-01 is -657434.0; -657434.999.. is valid */
@@ -491,15 +492,7 @@ HRESULT cy_from_u64(uint64_t v, CY_ *out)
     return S_OK;
 }
 
-HRESULT cy_from_r8(double v, CY_ *out)
-{
-    if (!out) return E_INVALIDARG;
-    if (!isfinite(v)) return DISP_E_OVERFLOW;
-    long double scaled = nearbyintl((long double)v * 10000.0L);
-    if (scaled < -9223372036854775808.0L || scaled >= 9223372036854775808.0L) return DISP_E_OVERFLOW;
-    out->int64 = (LONGLONG)scaled;
-    return S_OK;
-}
+HRESULT cy_from_r8(double v, CY_ *out) { return tt_ole_cy_from_r8(v, out); }
 
 /* Extract default property (DISPID_VALUE) from IDispatch into VARIANT */
 HRESULT disp_get_default(IDispatch *pdisp, LCID lcid, VARIANT *out)

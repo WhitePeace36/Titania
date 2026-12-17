@@ -42,6 +42,17 @@ struct u128 {
     bool operator>(const u128 &o) const { return hi != o.hi ? hi > o.hi : lo > o.lo; }
 };
 const u128 MAX96 = u128::make(0xFFFFFFFFu, ~0ULL);
+/* p >> s rounded half to even */
+u128 shr_round(u128 p, int s)
+{
+    if (s <= 0) return p;
+    if (s > 127) return u128();                          /* callers' p < 2^68: under one half */
+    u128 q = s >= 64 ? u128(p.hi >> (s - 64)) : u128::make(p.hi >> s, (p.lo >> s) | (p.hi << (64 - s)));
+    int k = s - 1;                                       /* the half bit; below it the rest */
+    bool half = k >= 64 ? p.hi >> (k - 64) & 1 : p.lo >> k & 1;
+    bool rest = k >= 64 ? (p.lo || (p.hi & ((1ull << (k - 64)) - 1))) : (p.lo & ((1ull << k) - 1)) != 0;
+    return half && (rest || q.odd()) ? q + 1 : q;
+}
 struct dec { u128 m; int scale = 0; bool neg = false; };
 
 template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
@@ -501,15 +512,28 @@ static WINAPI HRESULT tt_VarI4FromDec(const DECIMAL_ *x, LONG *out)
     *out = (LONG)v;
     return S_OK;
 }
-static WINAPI HRESULT tt_VarCyFromR8(double v, CY_ *out)
+/* v * 10000 as Windows' x87 fmul + fistp computes it (64-bit mantissa, then round half to even), in integers:
+ * host long double math would run at the program's x87 precision (53 bits from 0x27F, 24 under Direct3D). */
+HRESULT tt_ole_cy_from_r8(double v, CY_ *out)
 {
     if (!out) return E_INVALIDARG;
     if (!isfinite(v)) return DISP_E_OVERFLOW;
-    long double c = nearbyintl((long double)v * 10000.0L);
-    if (!(c >= -9223372036854775808.0L && c < 9223372036854775808.0L)) return DISP_E_OVERFLOW;
-    out->int64 = (LONGLONG)c;
+    uint64_t bits; memcpy(&bits, &v, sizeof bits);
+    bool neg = bits >> 63;
+    int e = (int)(bits >> 52 & 0x7FF);
+    uint64_t m = bits & ((1ull << 52) - 1);
+    if (e) m |= 1ull << 52; else e = 1;
+    e -= 1075;                                           /* |v| = m * 2^e */
+    u128 p = u128(m) * 10000u;                           /* < 2^67 */
+    if (p.hi) { int x = 64 - __builtin_clzll(p.hi); p = shr_round(p, x); e += x; }   /* to the x87's 64-bit mantissa */
+    if (e < 0) { p = shr_round(p, -e); e = 0; }                                       /* to an integer */
+    const uint64_t lim = neg ? 1ull << 63 : (uint64_t)INT64_MAX;
+    if (p.hi || e >= 64 || p.lo > lim >> e) return DISP_E_OVERFLOW;
+    uint64_t q = p.lo << e;
+    out->int64 = neg ? (LONGLONG)(0ull - q) : (LONGLONG)q;
     return S_OK;
 }
+static WINAPI HRESULT tt_VarCyFromR8(double v, CY_ *out) { return tt_ole_cy_from_r8(v, out); }
 static WINAPI HRESULT tt_VarR8FromCy(CY_ c, double *out) { if (!out) return E_INVALIDARG; *out = (double)c.int64 / 10000.0; return S_OK; }
 
 /* hooks for VariantChangeType (src/oleaut32.cpp): the exact paths for DECIMAL, CY and DATE text */

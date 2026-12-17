@@ -124,8 +124,14 @@ static WINAPI INT tt_SysReAllocStringLen(BSTR *old, const WCHAR *s, UINT n)
             return TRUE;
         }
     }
-    BSTR b = tt_SysAllocStringLen(s, n);   /* s may point into *old */
+    /* s may point into *old: Windows reallocates in place, so only the old text from s on carries over
+     * (SysReAllocStringLen(&b, b, longer) keeps b's text and must not read past it) */
+    UINT obytes = *old ? tt_SysStringByteLen(*old) : 0;
+    uintptr_t off = (uintptr_t)s - (uintptr_t)*old;
+    bool inside = s && *old && off <= obytes;
+    BSTR b = tt_SysAllocStringLen(inside ? nullptr : s, n);
     if (!b) return FALSE;
+    if (inside) memcpy(b, s, n < (obytes - off) / 2 ? (size_t)n * 2 : (obytes - off) & ~(size_t)1);
     tt_SysFreeString(*old); *old = b;
     return TRUE;
 }
@@ -429,7 +435,7 @@ static HRESULT to_num(const VARIANT *v, num *n, LCID lcid = 0x409)
     case VT_UI1: n->i = v->bVal; break;
     case VT_I2: n->i = v->iVal; break;
     case VT_UI2: n->i = v->uiVal; break;
-    case VT_BOOL: n->i = v->boolVal; break;   /* the value as it is; only DECIMAL and BSTR normalise it */
+    case VT_BOOL: n->i = v->boolVal; break;   /* the value as it is (1 -> DECIMAL 1, VARIANT_TRUE -> -1); only BSTR normalises it */
     case VT_I4: case VT_INT: n->i = v->lVal; break;   /* VT_ERROR converts to nothing else (Windows 26100, p13.ole.vct.error.*) */
     case VT_UI4: case VT_UINT: n->i = v->ulVal; break;
     case VT_I8: n->i = v->llVal; break;
@@ -552,6 +558,7 @@ extern "C" WINAPI HRESULT tt_VariantChangeType(VARIANT *dst, const VARIANT *src,
 /* exact DECIMAL/CY/DATE text paths (src/oleaut32_num.cpp) */
 HRESULT tt_ole_dec_from_str(const WCHAR *s, LCID l, DECIMAL_ *o);
 HRESULT tt_ole_cy_from_str(const WCHAR *s, LCID l, CY_ *o);
+HRESULT tt_ole_cy_from_r8(double v, CY_ *o);
 HRESULT tt_ole_date_from_str(const WCHAR *s, LCID l, DATE *o);
 HRESULT tt_ole_bstr_from_date(DATE v, LCID l, ULONG flags, BSTR *o);
 HRESULT tt_ole_bstr_from_dec(const DECIMAL_ *x, LCID l, BSTR *o);
@@ -649,7 +656,6 @@ extern "C" WINAPI HRESULT tt_VariantChangeTypeEx(VARIANT *dst, const VARIANT *sr
     case VT_DECIMAL:
         if (s.vt == VT_BSTR) { hr = tt_ole_dec_from_str(s.bstrVal, lcid, &r.decVal); if (hr == E_INVALIDARG) hr = DISP_E_TYPEMISMATCH; }
         else if (s.vt == VT_CY) hr = tt_ole_dec_from_cy(s.cyVal, &r.decVal);
-        else if (s.vt == VT_BOOL) hr = tt_ole_dec_from_i8(s.boolVal ? -1 : 0, &r.decVal);
         else if ((hr = to_num(&s, &n, lcid)) >= 0) hr = n.is_int ? tt_ole_dec_from_i8(n.i, &r.decVal) : tt_ole_dec_from_r8(n.d, &r.decVal);
         r.vt = VT_DECIMAL;
         break;
@@ -657,9 +663,8 @@ extern "C" WINAPI HRESULT tt_VariantChangeTypeEx(VARIANT *dst, const VARIANT *sr
         if (s.vt == VT_BSTR) { hr = tt_ole_cy_from_str(s.bstrVal, lcid, &r.cyVal); if (hr == E_INVALIDARG) hr = DISP_E_TYPEMISMATCH; break; }
         if (s.vt == VT_DECIMAL) { BSTR t = nullptr; if ((hr = tt_ole_bstr_from_dec(&s.decVal, 0x409, &t)) >= 0) { hr = tt_ole_cy_from_str(t, 0x409, &r.cyVal); tt_SysFreeString(t); } break; }
         if ((hr = to_num(&s, &n, lcid)) >= 0) {
-            long double c = nearbyintl((long double)n.d * 10000.0L);
-            if (!(c >= -9223372036854775808.0L && c < 9223372036854775808.0L)) hr = DISP_E_OVERFLOW;
-            else r.cyVal.int64 = (LONGLONG)c;
+            if (!n.is_int) hr = tt_ole_cy_from_r8(n.d, &r.cyVal);
+            else if (__builtin_mul_overflow(n.i, (int64_t)10000, &r.cyVal.int64)) hr = DISP_E_OVERFLOW;
         }
         break;
     case VT_BOOL:
