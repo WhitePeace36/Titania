@@ -2996,7 +2996,7 @@ static void test_remote_nt(void)
     memset(nm, 0, sizeof nm);
     CHECK(nquery(pi.hProcess, GetModuleHandleW(NULL), 4, nm, sizeof nm, &rl) == 0 && rl == sizeof nm);
     /* MemoryRegionInformation (3) on remote allocation */
-    struct { void *AllocationBase; ULONG AllocationProtect, RegionType; SIZE_T RegionSize, CommitSize; } mri = {};
+    struct { void *AllocationBase; ULONG AllocationProtect, RegionType; SIZE_T RegionSize, CommitSize; ULONG_PTR PartitionId, NodePreference; } mri = {};
     rl = 0;
     CHECK(nquery(pi.hProcess, base, 3, &mri, sizeof mri, &rl) == 0 && rl == sizeof mri &&
           mri.AllocationBase == base && mri.RegionSize == 0x2000 && mri.CommitSize == 0x2000 && mri.RegionType == 0);
