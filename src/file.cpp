@@ -254,12 +254,14 @@ static NTSTATUS win32_to_file_ntstatus(DWORD err)
 }
 static inline void set_file_win_err(DWORD err) { set_file_err(err, win32_to_file_ntstatus(err)); }
 
-static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD disp, DWORD flags, bool strict_trunc);
+static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD disp, DWORD flags, bool strict_trunc, bool nofollow = false);
 HANDLE tt_file::create_file(const char *wpath, DWORD acc, DWORD share, DWORD disp, DWORD flags)
 {
     return create_file_impl(wpath, acc, share, disp, flags, true);
 }
-static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD disp, DWORD flags, bool strict_trunc)
+/* nofollow (OBJ_DONT_REPARSE): the last component is opened with O_NOFOLLOW, so a link swapped in after NtCreateFile's
+ * check fails the open (STATUS_REPARSE_POINT_ENCOUNTERED) instead of being followed; Titania's own aliases still open */
+static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD disp, DWORD flags, bool strict_trunc, bool nofollow)
 {
     if (share & ~7u) { set_file_err(ERROR_INVALID_PARAMETER, (NTSTATUS)0xC000000D); return INVALID_HANDLE_VALUE; }
     /* a successful open reports 0 (ERROR_ALREADY_EXISTS where the path below says so), device opens (NUL, console,
@@ -375,11 +377,15 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         link = tt_link_kind(up, &st, nullptr);
         existed = link != TT_LINK_NONE && link != TT_LINK_DANGLING;
         if (link == TT_LINK_NONE) link = TT_LINK_DANGLING;   /* removed meanwhile: as dangling, the open below decides */
-        if ((flags & FILE_FLAG_OPEN_REPARSE_POINT) && (link == TT_LINK_DIR || link == TT_LINK_DANGLING)) {
+        if ((flags & FILE_FLAG_OPEN_REPARSE_POINT) && (link == TT_LINK_DIR || link == TT_LINK_DANGLING || (nofollow && link == TT_LINK_FILE))) {
             HANDLE h = open_link(up, rights, granted, share, disp, flags, link == TT_LINK_DIR);
             free(up);
             return h;
         }
+    }
+    if (nofollow && link != TT_LINK_PLAIN) {
+        if (link != TT_LINK_NONE) { free(up); set_file_err(4395 /* ERROR_REPARSE_POINT_ENCOUNTERED */, (NTSTATUS)0xC000050B); return INVALID_HANDLE_VALUE; }
+        of |= O_NOFOLLOW;
     }
     extern bool tt_share_path_delete_pending(dev_t dev, ino_t ino);
     if (existed && tt_share_path_delete_pending(st.st_dev, st.st_ino)) {
@@ -407,7 +413,8 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         if (!(flags & FILE_FLAG_BACKUP_SEMANTICS)) { free(up); set_file_err(ERROR_ACCESS_DENIED, (NTSTATUS)0xC00000BA); return INVALID_HANDLE_VALUE; }
         if (disp == CREATE_NEW || disp == CREATE_ALWAYS) { free(up); set_file_err(ERROR_FILE_EXISTS, (NTSTATUS)0xC0000035); return INVALID_HANDLE_VALUE; }
         if (disp == TRUNCATE_EXISTING) { free(up); set_file_err(ERROR_INVALID_PARAMETER, (NTSTATUS)0xC000000D); return INVALID_HANDLE_VALUE; }
-        int fd = open(up, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        int fd = open(up, O_RDONLY | O_DIRECTORY | O_CLOEXEC | (of & O_NOFOLLOW));
+        if (fd < 0 && (of & O_NOFOLLOW) && (errno == ELOOP || errno == ENOTDIR)) { free(up); set_file_err(4395 /* ERROR_REPARSE_POINT_ENCOUNTERED */, (NTSTATUS)0xC000050B); return INVALID_HANDLE_VALUE; }
         if (fd < 0) { set_file_win_err(tt_errno_to_win(errno)); free(up); return INVALID_HANDLE_VALUE; }
         tt_object *o = file_obj(fd, up); o->u.file.is_dir = true; free(up);
         o->u.file.access = rights;
@@ -443,6 +450,9 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
     bool fifo_meta = existed && S_ISFIFO(st.st_mode) && !rd && !wr && !truncate;
     int fd = open(up, fifo_meta ? (of & ~(O_ACCMODE | O_CREAT)) | O_PATH : of, 0644);
     if (fd < 0 && errno == EACCES && !rd && !wr && !truncate && !(of & O_CREAT)) fd = open(up, (of & ~O_ACCMODE) | O_PATH, 0644);   /* attributes-only access to an unreadable file */
+    struct stat ps;   /* (O_PATH | O_NOFOLLOW opens a link swapped in as the link: refused like the ELOOP of any other open) */
+    if (fd >= 0 && (of & O_NOFOLLOW) && !fstat(fd, &ps) && S_ISLNK(ps.st_mode)) { close(fd); fd = -1; errno = ELOOP; }
+    if (fd < 0 && (of & O_NOFOLLOW) && errno == ELOOP) { free(up); set_file_err(4395 /* ERROR_REPARSE_POINT_ENCOUNTERED */, (NTSTATUS)0xC000050B); return INVALID_HANDLE_VALUE; }
     if (fd < 0) {
         DWORD e = errno == EEXIST ? ERROR_FILE_EXISTS : tt_path_error(up, errno);
         TT_TRACE("CreateFile(%s -> %s) failed: %u\n", wpath, up, e);
@@ -497,10 +507,10 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
 
 /* CreateFile with SECURITY_ATTRIBUTES: the inherit flag, and a new file keeps the descriptor (an
  * existing one ignores it, as on Windows); an invalid descriptor fails before anything is made */
-static HANDLE create_file_sa(const char *n, DWORD a, DWORD s, const void *sa, DWORD d, DWORD f, bool strict_trunc = true);
-HANDLE tt_file_create_sa(const char *n, DWORD a, DWORD s, const void *sa, DWORD d, DWORD f, bool strict_trunc)
+static HANDLE create_file_sa(const char *n, DWORD a, DWORD s, const void *sa, DWORD d, DWORD f, bool strict_trunc = true, bool nofollow = false);
+HANDLE tt_file_create_sa(const char *n, DWORD a, DWORD s, const void *sa, DWORD d, DWORD f, bool strict_trunc, bool nofollow)
 {
-    return create_file_sa(n, a, s, sa, d, f, strict_trunc);
+    return create_file_sa(n, a, s, sa, d, f, strict_trunc, nofollow);
 }
 static bool is_console_handle_for_nt_fwd(HANDLE h)
 {
@@ -581,12 +591,12 @@ static __attribute__((noinline)) WINAPI HANDLE create_file_via_nt(void *fn, cons
         tt_set_last_error(0);
     return sc->h;
 }
-static HANDLE create_file_sa(const char *n, DWORD a, DWORD s, const void *sa, DWORD d, DWORD f, bool strict_trunc)
+static HANDLE create_file_sa(const char *n, DWORD a, DWORD s, const void *sa, DWORD d, DWORD f, bool strict_trunc, bool nofollow)
 {
     if (sa && *(void *const *)((const BYTE *)sa + sizeof(void *))) {
         if (DWORD e = tt_sa_check(sa)) { tt_set_last_error(e); return INVALID_HANDLE_VALUE; }
     }
-    HANDLE h = create_file_impl(n, a, s, d, f, strict_trunc);
+    HANDLE h = create_file_impl(n, a, s, d, f, strict_trunc, nofollow);
     if (h == INVALID_HANDLE_VALUE || !sa) return h;
     DWORD e = tt_get_last_error();
     if (tt_sa_inherit(sa)) tt_handle_set_flags(h, 1, 1);

@@ -629,10 +629,12 @@ static bool nt_probe_sd(const void *sd, NTSTATUS *st)
     if ((ctrl & 0x4) && hdr.dacl && !nt_probe_acl(hdr.dacl, st)) return false;
     return true;
 }
-/* OBJ_DONT_REPARSE: a reparse point (a directory or dangling link) on the part of the path this open parses -- the
+/* OBJ_DONT_REPARSE: a reparse point (any symlink but Titania's own case/prefix aliases) on the part of the path this open parses -- the
  * name below RootDirectory, else what follows the drive -- fails it with STATUS_REPARSE_POINT_ENCOUNTERED; the last
  * component may be one when FILE_OPEN_REPARSE_POINT opens it as itself (bug: ignored, so Go's os.Root and RemoveAll,
- * which rely on it, walked through a directory link: RemoveAll of a tree with a link to "\" reached the host's /) */
+ * which rely on it, walked through a directory link: RemoveAll of a tree with a link to "\" reached the host's /; and
+ * file links were followed, so os.Root read outside its root). The open itself then uses O_NOFOLLOW (tt_file_create_sa),
+ * so a link swapped into the last component after this walk fails too. */
 static __attribute__((noinline, cold)) NTSTATUS_ dont_reparse(const tt_oa &oac, const std::u16string &path, bool open_link)
 {
     const std::u16string &rel = oac.RootDirectory ? oac.name : path;
@@ -657,7 +659,7 @@ static __attribute__((noinline, cold)) NTSTATUS_ dont_reparse(const tt_oa &oac, 
         struct stat ls, ts;
         if (!(n == 0 && open_link) && !lstat(up.c_str(), &ls) && S_ISLNK(ls.st_mode)) {
             int kind = tt_link_kind(up.c_str(), &ts, nullptr);
-            if (kind == TT_LINK_DIR || kind == TT_LINK_DANGLING) st = (NTSTATUS_)0xC000050B;   /* STATUS_REPARSE_POINT_ENCOUNTERED */
+            if (kind != TT_LINK_PLAIN) st = (NTSTATUS_)0xC000050B;   /* STATUS_REPARSE_POINT_ENCOUNTERED */
         }
         size_t cut = up.rfind('/');
         if (cut == std::string::npos || cut == 0) break;
@@ -712,7 +714,7 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
                 if (!h || h == (HANDLE)(LONG_PTR)-1) return io->Status = (NTSTATUS_)0xC000009A;
             }
             else {
-                extern HANDLE tt_file_create_sa(const char *n, DWORD a, DWORD s, const void *sa, DWORD d, DWORD f, bool strict_trunc);
+                extern HANDLE tt_file_create_sa(const char *n, DWORD a, DWORD s, const void *sa, DWORD d, DWORD f, bool strict_trunc, bool nofollow);
                 std::string w = "\\\\.\\pipe\\" + pipe;
                 struct { DWORD n; void *sd; BOOL inherit; } sa = { sizeof sa, NULL, (oac.Attributes & 2) != 0 };
                 DWORD f = (opts & 0x30) ? 0 : 0x40000000 /* FILE_FLAG_OVERLAPPED */;
@@ -721,7 +723,7 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
                     DWORD level; memcpy(&level, q + 4, 4);
                     f |= 0x00100000u | (level & 3) << 16 | (q[8] ? 0x00040000u : 0) | (q[9] ? 0x00080000u : 0);
                 }
-                h = tt_file_create_sa(w.c_str(), access, share, &sa, 3, f, false);
+                h = tt_file_create_sa(w.c_str(), access, share, &sa, 3, f, false, false);
                 if (h == (HANDLE)(LONG_PTR)-1) {
                     DWORD e = tt_get_last_error();
                     return io->Status = e == 231 ? (NTSTATUS_)0xC00000AC /* PIPE_NOT_AVAILABLE */ : e == 2 ? ST_OBJECT_NAME_NOT_FOUND : win32_to_status(e);
@@ -752,7 +754,7 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
         if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
             return io->Status = (NTSTATUS_)0xC0000061 /* STATUS_PRIVILEGE_NOT_HELD */;
     }
-    extern HANDLE tt_file_create_sa(const char *n, DWORD a, DWORD s, const void *sa, DWORD d, DWORD f, bool strict_trunc);
+    extern HANDLE tt_file_create_sa(const char *n, DWORD a, DWORD s, const void *sa, DWORD d, DWORD f, bool strict_trunc, bool nofollow);
     extern DWORD tt_file_get_attrs_w(const WCHAR *p);
     extern BOOL tt_dir_create_w(const WCHAR *p, void *sa);
     static const DWORD win_disp[6] = { 2 /* SUPERSEDE: CREATE_ALWAYS */, 3 /* OPEN: OPEN_EXISTING */, 1 /* CREATE: CREATE_NEW */,
@@ -784,7 +786,7 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
     NTSTATUS_ saved_last_st = has_teb ? TEB_FIELD(NTSTATUS_, TT_64 ? 0x1250 : 0xBF4) : 0;
     if (has_teb) TEB_FIELD(NTSTATUS_, TT_64 ? 0x1250 : 0xBF4) = 0;
     std::string upath = utf8(path);
-    HANDLE h = tt_file_create_sa(upath.c_str(), access, share, (sa.sd || sa.inherit) ? &sa : NULL, win_disp[disp], flags, false);
+    HANDLE h = tt_file_create_sa(upath.c_str(), access, share, (sa.sd || sa.inherit) ? &sa : NULL, win_disp[disp], flags, false, (oac.Attributes & 0x1000 /* OBJ_DONT_REPARSE */) != 0);
     NTSTATUS_ cf_st = has_teb ? TEB_FIELD(NTSTATUS_, TT_64 ? 0x1250 : 0xBF4) : 0;
     if (has_teb) TEB_FIELD(NTSTATUS_, TT_64 ? 0x1250 : 0xBF4) = saved_last_st;
     if (h == (HANDLE)(LONG_PTR)-1)

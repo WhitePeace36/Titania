@@ -423,20 +423,19 @@ tt_object *tt_iocp_new_sink(tt_iocp_sink_fn sink, tt_iocp_unbind_fn unbind)
  * file->port before the change may still post to the old one, so its reference goes with the file */
 static pthread_mutex_t bind_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<std::pair<tt_object *, tt_object *>> &retired_ports() { static std::vector<std::pair<tt_object *, tt_object *>> v; return v; }
-int tt_iocp_retired;   /* entries in retired_ports(): sync.cpp asks then for files without a port too */
+static constexpr uint8_t PORT_RETIRED = 4;   /* port_flags: f has entries there (only its destroy scans them, no global lock) */
 /* sync.cpp object_destroy: a file/socket bound to a port (or bound before) is gone (no completion of it can come any more) */
 void tt_iocp_file_gone(tt_object *file)
 {
     port *p = port_of(file->port);
     if (p && p->unbind) p->unbind(file->port_key);
-    if (!__atomic_load_n(&tt_iocp_retired, __ATOMIC_ACQUIRE)) return;
+    if (!(__atomic_load_n(&file->port_flags, __ATOMIC_ACQUIRE) & PORT_RETIRED)) return;
     std::vector<tt_object *> drop;
     {
         tt::ScopedLock l(bind_lock);
         auto &v = retired_ports();
         for (size_t i = 0; i < v.size(); )
             if (v[i].first == file) { drop.push_back(v[i].second); v[i] = v.back(); v.pop_back(); } else i++;
-        __atomic_store_n(&tt_iocp_retired, (int)v.size(), __ATOMIC_RELEASE);
     }
     for (tt_object *o : drop) tt_object_release(o);
 }
@@ -447,13 +446,19 @@ bool tt_iocp_replace(tt_object *f, tt_object *port_obj, ULONG_PTR key)
     tt::ScopedLock l(bind_lock);
     tt_object *old = __atomic_load_n(&f->port, __ATOMIC_ACQUIRE);
     if (port *op = port_of(old); op && op->sink) return false;
-    if (port_obj) __atomic_add_fetch(&port_obj->refs, 1, __ATOMIC_ACQ_REL);   /* the association's reference */
     f->port_key = key;
+    if (old == port_obj) return true;   /* the same port again: only the key changes (bug: one more entry and reference per call) */
+    if (port_obj) __atomic_add_fetch(&port_obj->refs, 1, __ATOMIC_ACQ_REL);   /* the association's reference */
     __atomic_store_n(&f->port, port_obj, __ATOMIC_RELEASE);
-    if (old) {
-        retired_ports().push_back({ f, old });
-        __atomic_store_n(&tt_iocp_retired, (int)retired_ports().size(), __ATOMIC_RELEASE);
-    }
+    if (!old) return true;
+    auto &v = retired_ports();
+    for (auto &e : v)
+        if (e.first == f && e.second == old) {   /* kept already: that entry's reference stays, so this drop never destroys */
+            tt_object_release(old);
+            return true;
+        }
+    v.push_back({ f, old });
+    __atomic_or_fetch(&f->port_flags, PORT_RETIRED, __ATOMIC_RELEASE);
     return true;
 }
 /* every association of a file with a port (CreateIoCompletionPort, the thread pool's tt_iocp_bind) checks and sets

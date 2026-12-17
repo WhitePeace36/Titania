@@ -2,8 +2,8 @@
  *   CancelIoEx(h, NULL) ends another thread's synchronous ReadFile/WriteFile on a pipe (os.File.Close of a pipe,
  *     os/exec WaitDelay), WSASend/WSARecv with 1025 buffers on a stream socket (net.Buffers.WriteTo),
  *   NtSetInformationFile FileLinkInformation(Ex) (os.Root.Link) and FileReplaceCompletionInformation (net.Conn.File),
- *   OBJ_DONT_REPARSE (os.Root, RemoveAll: never through a directory link), a symbolic link to "\" (the link's drive
- *   root, never the host's /), drive-relative "C:name", cmd.exe mklink (/J /D /H and file links).
+ *   OBJ_DONT_REPARSE (os.Root, RemoveAll: never through a directory or file link), a symbolic link to "\" (the current
+ *   drive's root, also for a verbatim link name; never the host's /), drive-relative "C:name", cmd.exe mklink (/J /D /H and file links).
  */
 #define _WIN32_WINNT 0x0A00
 #include <winsock2.h>
@@ -35,6 +35,7 @@ static NtSetInformationFile_t pNtSetInformationFile;
 #define ST_INFO_LENGTH_MISMATCH    ((NTS)0xC0000004)
 #define ST_FILE_IS_A_DIRECTORY     ((NTS)0xC00000BA)
 #define ST_REPARSE_ENCOUNTERED     ((NTS)0xC000050B)
+#define ST_STOPPED_ON_SYMLINK      ((NTS)0x8000002D)
 #define OBJ_DONT_REPARSE_          0x1000
 #define FILE_OPEN_REPARSE_POINT_   0x00200000
 #define FILE_SYNC_NONALERT         0x00000020
@@ -87,6 +88,8 @@ static void test_pipe_cancel(void)
 {
     HANDLE r, w;
     CHECK(CreatePipe(&r, &w, NULL, 0), "CreatePipe %lu", GetLastError());
+    SetLastError(0);   /* a fresh handle, nothing ever pending: ERROR_NOT_FOUND */
+    CHECK(!CancelIoEx(r, NULL) && GetLastError() == ERROR_NOT_FOUND, "CancelIoEx on a fresh pipe: err %lu", GetLastError());
     cancel_blocked(r, FALSE, "anonymous pipe ReadFile");
     /* nothing pending now: ERROR_NOT_FOUND */
     SetLastError(0);
@@ -321,22 +324,42 @@ static void test_dont_reparse(void)
     st = nt_open(root, L"dr_link\\f.txt", 0, 0, &h);   /* without the flag the link is followed */
     CHECK(st == 0, "through the link without OBJ_DONT_REPARSE -> %#lx", (unsigned long)st);
     if (!st) CloseHandle(h);
+    /* a file link stops it too (bug: only directory links did, so os.Root read a file outside its root) */
+    WCHAR fl[MAX_PATH];
+    path(fl, L"dr_flink");
+    if (CreateSymbolicLinkW(fl, L"dr_dir\\f.txt", 2)) {
+        st = nt_open(root, L"dr_flink", OBJ_DONT_REPARSE_, 0, &h);
+        CHECK(st == ST_REPARSE_ENCOUNTERED || st == ST_STOPPED_ON_SYMLINK, "a file link, followed -> %#lx", (unsigned long)st);
+        if (st >= 0) CloseHandle(h);
+        st = nt_open(root, L"dr_flink", OBJ_DONT_REPARSE_, FILE_OPEN_REPARSE_POINT_, &h);
+        CHECK(st == 0, "a file link itself, FILE_OPEN_REPARSE_POINT -> %#lx", (unsigned long)st);
+        BY_HANDLE_FILE_INFORMATION bi;
+        if (!st) {
+            CHECK(GetFileInformationByHandle(h, &bi) && (bi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT), "the file link's handle: attrs %#lx", bi.dwFileAttributes);
+            CloseHandle(h);
+        }
+        st = nt_open(root, L"dr_flink", 0, 0, &h);
+        CHECK(st == 0, "a file link without OBJ_DONT_REPARSE -> %#lx", (unsigned long)st);
+        if (!st) CloseHandle(h);
+        CHECK(DeleteFileW(fl), "remove the file link %lu", GetLastError());
+    } else printf("skip file link: CreateSymbolicLinkW %lu\n", GetLastError());
     CloseHandle(root);
     CHECK(RemoveDirectoryW(l), "remove the link %lu", GetLastError());
     path(l, L"dr_dir\\f.txt"); DeleteFileW(l);
     RemoveDirectoryW(d);
 }
 
-/* ------------------------------------------------------------------ a link to "\": the root of its own drive */
+/* ------------------------------------------------------------------ a link to "\": the current drive's root */
 static void test_rooted_symlink(void)
 {
-    WCHAR l[MAX_PATH], q[MAX_PATH], win[MAX_PATH];
-    if (g_dir[1] != L':') return;
+    WCHAR l[MAX_PATH], q[MAX_PATH], win[MAX_PATH], cur[MAX_PATH], drv[4] = L"?:\\";
+    if (!GetCurrentDirectoryW(MAX_PATH, cur) || cur[1] != L':') return;
+    drv[0] = cur[0];
     path(l, L"root_link");
     if (!CreateSymbolicLinkW(l, L"\\", SYMBOLIC_LINK_FLAG_DIRECTORY | 2)) { printf("skip rooted link: %lu\n", GetLastError()); return; }
-    /* the drive's Windows directory, as seen through the link: C:\windows when the link is on C: */
+    /* the drive's Windows directory, as seen through the link: C:\windows when the current drive is C: */
     GetWindowsDirectoryW(win, MAX_PATH);
-    if ((win[0] | 0x20) == (g_dir[0] | 0x20)) {
+    if ((win[0] | 0x20) == (cur[0] | 0x20)) {
         swprintf(q, MAX_PATH, L"%ls%ls", l, win + 2);
         DWORD a = GetFileAttributesW(q);
         CHECK(a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY), "%ls: attrs %#lx (want the drive's own windows dir)", q, a);
@@ -344,6 +367,18 @@ static void test_rooted_symlink(void)
     DWORD a = GetFileAttributesW(l);
     CHECK(a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_REPARSE_POINT) && (a & FILE_ATTRIBUTE_DIRECTORY), "root_link attrs %#lx", a);
     CHECK(RemoveDirectoryW(l), "remove the rooted link %lu", GetLastError());
+
+    /* a verbatim link name (Go's fixLongPath): "\" is still the current drive's root (bug: the host's /) */
+    swprintf(l, MAX_PATH, L"\\\\?\\%ls\\root_link_v", g_dir);
+    if (!CreateSymbolicLinkW(l, L"\\", SYMBOLIC_LINK_FLAG_DIRECTORY | 2)) { printf("skip verbatim rooted link: %lu\n", GetLastError()); return; }
+    HANDLE hl = open_dir(l), hd = open_dir(drv);
+    BY_HANDLE_FILE_INFORMATION il, id;
+    CHECK(hl != INVALID_HANDLE_VALUE && hd != INVALID_HANDLE_VALUE && GetFileInformationByHandle(hl, &il) && GetFileInformationByHandle(hd, &id) &&
+          il.dwVolumeSerialNumber == id.dwVolumeSerialNumber && il.nFileIndexHigh == id.nFileIndexHigh && il.nFileIndexLow == id.nFileIndexLow,
+          "%ls -> not %ls (err %lu)", l, drv, GetLastError());
+    if (hl != INVALID_HANDLE_VALUE) CloseHandle(hl);
+    if (hd != INVALID_HANDLE_VALUE) CloseHandle(hd);
+    CHECK(RemoveDirectoryW(l), "remove the verbatim rooted link %lu", GetLastError());
 }
 
 /* ------------------------------------------------------------------ "C:name": the drive's current directory */
