@@ -235,7 +235,7 @@ int main(void)
     put("badlabel.bat", "@goto nowhere\r\n");
     CHECK(batch("badlabel.bat", "") == 1 && strstr(err, "The system cannot find the batch label specified - nowhere"));
     CHECK(cmd("\"if 1==1\"") == 255 && strstr(err, "The syntax of the command is incorrect."));
-    CHECK(cmd("dir") == 1);   /* only dir /b */
+    CHECK(cmd("dir") == 0 && strstr(out, " Directory of ") && strstr(out, "badlabel.bat\r\n") && strstr(out, " bytes free\r\n"));
 
     SetCurrentDirectoryA(tmp);
     cmd("\"rmdir /s /q cmdtest\"");

@@ -146,6 +146,14 @@ const char *const driver_stubs[] = {
     "fltmgr.sys", "hdaudio.sys", "kbdhid.sys", "mountmgr.sys", "mouhid.sys", "ndis.sys", "ntfs.sys",
     "null.sys", "partmgr.sys", "pci.sys", "serial.sys", "tcpip.sys", "volmgr.sys", "Wdf01000.sys",
 };
+/* the builtin programs Windows links as console (CUI) programs: CreateProcess hands a CUI child the parent's console
+ * std handles (spawn.cpp is_cui), so "cmd /c ... 1>&2" with STARTF_USESTDHANDLES keeps its stderr */
+bool is_console_program(const char *file)
+{
+    for (const char *c : { "cmd.exe", "attrib.exe", "reg.exe", "netsh.exe", "schtasks.exe" })
+        if (!strcasecmp(file, c)) return true;
+    return false;
+}
 bool is_kernel_stub_file(const char *file)
 {
     for (const KernelStub &ks : kernel_stubs)
@@ -393,7 +401,8 @@ std::vector<uint8_t> stub_pe(bool pe64, const char *file, bool dll, std::vector<
     *(uint32_t *)(oh + 56) = rsrc_rva + ((raw + 0xFFF) & ~0xFFFu); /* SizeOfImage */
     *(uint32_t *)(oh + 60) = HDR;                                  /* SizeOfHeaders */
     bool native_sys = is_kernel_stub_file(file);
-    *(uint16_t *)(oh + 68) = native_sys ? 1 : (dll ? 3 : 2);       /* Subsystem: native (kernel) / console / GUI */
+    /* Subsystem: native (kernel) / console (DLLs, console programs) / GUI */
+    *(uint16_t *)(oh + 68) = native_sys ? 1 : (dll || is_console_program(file) ? 3 : 2);
     *(uint16_t *)(oh + 70) = 0x8140;                               /* DYNAMIC_BASE | NX_COMPAT | TERMINAL_SERVER_AWARE */
     *(uint32_t *)(oh + (pe64 ? 108 : 92)) = 16;                    /* NumberOfRvaAndSizes */
     uint8_t *dd = oh + (pe64 ? 112 : 96);
@@ -442,6 +451,7 @@ bool stub_of(const uint8_t *b, size_t n, const char *file, bool dll)
     uint32_t tree;
     std::vector<uint8_t> want = stub_pe(pe64, file, dll, &entries, &tree, lf);
     const size_t oh = lf + 24, dd = oh + (pe64 ? 112 : 96), sh = oh + (pe64 ? 0xF0 : 0xE0);
+    if (!dll && want[oh + 68] == 3 && b[oh + 68] == 2) want[oh + 68] = 2;   /* a console program's GUI stub of before */
     std::vector<size_t> vary = { oh + 56, dd + 2 * 8 + 4, sh + 8, sh + 16 };   /* sizes that follow the resources' */
     if (is_kernel_stub_file(file)) vary.push_back(oh + 64);                     /* CheckSum depends on resource version bytes */
     for (size_t i = 0; i < entries.size(); i++) {

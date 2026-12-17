@@ -5,7 +5,9 @@
  *   2. cmd.exe "1>&2": the top-level std handles are inheritable, so a child given GetStdHandle(STD_ERROR_HANDLE)
  *      writes its stderr there, not into stdout (ninja MSVCHelperTest.NoReadOfStderr).
  *   3. cmd.exe "dir" without /b: the Windows listing (ninja SubprocessTest: "cmd /c dir \" exited 1).
- *   4. FindFirstFile(Ex) on "cc:\*": ERROR_INVALID_NAME, as GetFileAttributes (ninja's stat cache).
+ *      cmd, attrib, reg, netsh and schtasks are console (CUI) programs: a GUI one does not get the console stderr.
+ *   4. FindFirstFile(Ex) on "cc:\*", "C:\a:b\*", "cc:foo", SetFileAttributes on "cc:\foo": ERROR_INVALID_NAME, as
+ *      GetFileAttributes (ninja's stat cache).
  *   5. GetFullPathNameA: a result of MAX_PATH characters or more fails with ERROR_FILENAME_EXCED_RANGE; the W
  *      function has no such limit.
  *   6. FILE_SUPPORTS_SPARSE_FILES in GetVolumeInformation(ByHandle) and FileFsAttributeInformation;
@@ -120,10 +122,34 @@ static void test_attrib(void)
 }
 
 /* ------------------------------------------------------------------ 2. cmd "1>&2" with an inherited stderr */
+/* the optional header's Subsystem of a system32 program; 0: unreadable */
+static WORD subsystem_of(const char *name)
+{
+    char p[MAX_PATH];
+    BYTE b[0x400] = { 0 };
+    DWORD n = 0, lf;
+    WORD ss = 0;
+    snprintf(p, sizeof p, "C:\\windows\\system32\\%s", name);
+    HANDLE h = CreateFileA(p, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    ReadFile(h, b, sizeof b, &n, NULL);
+    CloseHandle(h);
+    memcpy(&lf, b + 0x3C, 4);
+    if (n == sizeof b && lf + 24 + 70 <= n) memcpy(&ss, b + lf + 24 + 68, 2);
+    return ss;
+}
 static void test_redirect(void)
 {
     char out[1024], err[1024];
     DWORD fl = 0;
+    /* console programs are CUI (CreateProcess hands them the console std handles a GUI child does not get) */
+    static const char *const cui[] = { "cmd.exe", "attrib.exe", "reg.exe", "netsh.exe", "schtasks.exe" };
+    for (int i = 0; i < 5; i++) {
+        WORD ss = subsystem_of(cui[i]);
+        if (ss != IMAGE_SUBSYSTEM_WINDOWS_CUI) printf("  %s: subsystem %u\n", cui[i], ss);
+        CHECK(ss == IMAGE_SUBSYSTEM_WINDOWS_CUI);
+    }
+    CHECK(subsystem_of("notepad.exe") == IMAGE_SUBSYSTEM_WINDOWS_GUI);
     CHECK(GetHandleInformation(GetStdHandle(STD_ERROR_HANDLE), &fl) && (fl & HANDLE_FLAG_INHERIT));
     CHECK(GetHandleInformation(GetStdHandle(STD_OUTPUT_HANDLE), &fl) && (fl & HANDLE_FLAG_INHERIT));
     /* ninja's CLWrapper: stdout a pipe, stderr the parent's own */
@@ -167,6 +193,17 @@ static void test_find_bad_name(void)
     WIN32_FILE_ATTRIBUTE_DATA ad;
     SetLastError(0xdeadbeef);
     CHECK(!GetFileAttributesExA("cc:\\foo", GetFileExInfoStandard, &ad) && GetLastError() == ERROR_INVALID_NAME);
+    SetLastError(0xdeadbeef);
+    CHECK(!SetFileAttributesA("cc:\\foo", FILE_ATTRIBUTE_NORMAL) && GetLastError() == ERROR_INVALID_NAME);
+    /* a ':' in a folder of the path, or anywhere in a relative pattern; '|' */
+    char bad[MAX_PATH];
+    snprintf(bad, sizeof bad, "%s\\a:b\\*", dir);
+    SetLastError(0xdeadbeef);
+    CHECK(FindFirstFileA(bad, &fd) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_NAME);
+    SetLastError(0xdeadbeef);
+    CHECK(FindFirstFileA("cc:foo", &fd) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_NAME);
+    SetLastError(0xdeadbeef);
+    CHECK(FindFirstFileA("a|b", &fd) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_NAME);
     /* the same for the other path calls (siblings) */
     SetLastError(0xdeadbeef);
     CHECK(!SetCurrentDirectoryA("cc:\\foo") && GetLastError() == ERROR_INVALID_NAME);

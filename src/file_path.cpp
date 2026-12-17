@@ -403,7 +403,7 @@ static WINAPI BOOL u8_SetFileAttributes(LPCSTR p, DWORD a)
     if (device_refused(p, ERROR_ACCESS_DENIED)) return FALSE;
     char *u = tt_win_to_unix(p);
     struct stat st;
-    if (!u || stat(u, &st)) { tt_set_last_error(u ? tt_path_error(u, errno) : ERROR_FILE_NOT_FOUND); free(u); return FALSE; }
+    if (!u || stat(u, &st)) { tt_set_last_error(name_error(p, u ? tt_path_error(u, errno) : ERROR_FILE_NOT_FOUND)); free(u); return FALSE; }
     if (a == 0x80) a = 0;
     bool dir = S_ISDIR(st.st_mode);
     /* the attribute first: user.* xattrs of a file need write permission, which READONLY takes away */
@@ -1758,7 +1758,7 @@ static tt_object *find_open(const char *wpat)
     DIR *d = opendir(ud);
     if (!d) {
         DWORD err = errno == ENOENT ? ERROR_PATH_NOT_FOUND : tt_errno_to_win(errno);
-        err = name_error(dir, err);
+        err = name_error((std::string(dir) + "\\x").c_str(), err);   /* every component of dir as a folder ("C:\a:b\*") */
         if (__builtin_expect(tt_debug >= 2 || tt_trace_syscalls, 0)) {
             static uint32_t fff_n;
             if (__atomic_fetch_add(&fff_n, 1, __ATOMIC_RELAXED) < 2000)
@@ -1793,6 +1793,13 @@ static tt_object *find_open(const char *wpat)
     }
     return o;
 }
+/* nothing matched: a pattern no Windows name can match (':', '|', a control character: "cc:foo") is ERROR_INVALID_NAME */
+static DWORD find_none_error(const tt_object *o)
+{
+    for (const char *p = o->u.find.pattern; p && *p; p++)
+        if (*p == ':' || *p == '|' || (unsigned char)*p < 0x20) return 123 /* ERROR_INVALID_NAME */;
+    return ERROR_FILE_NOT_FOUND;
+}
 static WINAPI HANDLE tt_FindFirstFileA(LPCSTR pat, WIN32_FIND_DATAA *fd)
 {
     if (!pat || !*pat) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }
@@ -1811,7 +1818,7 @@ static WINAPI HANDLE tt_FindFirstFileA(LPCSTR pat, WIN32_FIND_DATAA *fd)
             if (__atomic_fetch_add(&fff_e, 1, __ATOMIC_RELAXED) < 2000)
                 tt_log("FindFirstFileA(%s) no match (dir=%s pat=%s)\n", (const char *)u8pat, o->u.find.dirpath ? o->u.find.dirpath : "(null)", o->u.find.pattern ? o->u.find.pattern : "(null)");
         }
-        tt_set_last_error(ERROR_FILE_NOT_FOUND);
+        tt_set_last_error(find_none_error(o.get()));
         return INVALID_HANDLE_VALUE;
     }
     fill_find_a(fd, name, &st);
@@ -1835,7 +1842,7 @@ static WINAPI HANDLE tt_FindFirstFileW(LPCWSTR pat, WIN32_FIND_DATAW *fd)
             if (__atomic_fetch_add(&fff_e, 1, __ATOMIC_RELAXED) < 2000)
                 tt_log("FindFirstFileW(%s) no match (dir=%s pat=%s)\n", u8pat.c_str(), o->u.find.dirpath ? o->u.find.dirpath : "(null)", o->u.find.pattern ? o->u.find.pattern : "(null)");
         }
-        tt_set_last_error(ERROR_FILE_NOT_FOUND);
+        tt_set_last_error(find_none_error(o.get()));
         return INVALID_HANDLE_VALUE;
     }
     fill_find_w(fd, name, &st);

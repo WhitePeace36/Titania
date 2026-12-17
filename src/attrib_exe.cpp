@@ -55,14 +55,14 @@ int walk(const Op &op, const ws &dir, const ws &pat, bool named, bool &failed)
         } while (FindNextFileW_()(h, &fd));
         FindClose_()(h);
     }
-    if (op.sub && (h = FindFirstFileW_()(W(dir + u"*"), &fd)) != BAD) {
-        do {
-            ws n((const char16_t *)fd.name);
-            if (!(fd.attr & 0x10) || (fd.attr & 0x400) || n == u"." || n == u"..") continue;
-            found += walk(op, dir + n + u"\\", pat, named, failed);
-        } while (FindNextFileW_()(h, &fd));
-        FindClose_()(h);
-    }
+    if (!op.sub || (h = FindFirstFileW_()(W(dir + u"*"), &fd)) == BAD) return found;
+    std::vector<ws> subs;   /* closed before recursing: no open search per level of a deep tree */
+    do {
+        ws n((const char16_t *)fd.name);
+        if ((fd.attr & 0x10) && !(fd.attr & 0x400) && n != u"." && n != u"..") subs.push_back(dir + n + u"\\");
+    } while (FindNextFileW_()(h, &fd));
+    FindClose_()(h);
+    for (const ws &d : subs) found += walk(op, d, pat, named, failed);
     return found;
 }
 
