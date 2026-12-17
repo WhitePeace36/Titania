@@ -103,15 +103,33 @@ TT_ASSERT64(offsetof(crt_locinfo, locale_name) == 0x128, "UCRT __crt_locale_data
 
 namespace {
 int32_t immortal = 1;
-char *keep(const std::string &s) { char *p = (char *)malloc(s.size() + 1); memcpy(p, s.c_str(), s.size() + 1); return p; }
+/* interned locales are immortal (never freed) and c_locale() cannot fail: on OOM their strings share an empty
+ * one instead of NULL, which setlocale/localeconv callers would dereference */
+char nomem_s[1];
+WCHAR nomem_w[1];
+char *keep(const std::string &s)
+{
+    char *p = (char *)malloc(s.size() + 1);
+    if (!p) return nomem_s;
+    memcpy(p, s.c_str(), s.size() + 1);
+    return p;
+}
 WCHAR *wkeep(const std::string &s)
 {
     int n = tt_utf8_to_utf16(s.c_str(), (int)s.size() + 1, nullptr, 0);
     WCHAR *w = (WCHAR *)malloc((size_t)(n > 0 ? n : 1) * sizeof(WCHAR));
+    if (!w) return nomem_w;
     if (n > 0) tt_utf8_to_utf16(s.c_str(), (int)s.size() + 1, w, n); else w[0] = 0;
     return w;
 }
-WCHAR *wkeepw(const WCHAR *s) { size_t n = tt_wcslen(s); WCHAR *w = (WCHAR *)malloc((n + 1) * sizeof(WCHAR)); memcpy(w, s, (n + 1) * sizeof(WCHAR)); return w; }
+WCHAR *wkeepw(const WCHAR *s)
+{
+    size_t n = tt_wcslen(s);
+    WCHAR *w = (WCHAR *)malloc((n + 1) * sizeof(WCHAR));
+    if (!w) return nomem_w;
+    memcpy(w, s, (n + 1) * sizeof(WCHAR));
+    return w;
+}
 std::string u8(const WCHAR *w) { std::string s; int n = tt_utf16_to_utf8(w, -1, nullptr, 0); if (n > 1) { s.resize((size_t)n); tt_utf16_to_utf8(w, -1, s.data(), n); s.resize((size_t)n - 1); } return s; }
 /* a UTF-8 string in a category's code page, as the narrow forms give it to programs (bug: UTF-8) */
 std::string narrow_in(const std::string &u, unsigned cp)

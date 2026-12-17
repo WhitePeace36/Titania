@@ -602,7 +602,8 @@ static BOOL copy_file(const char *a, const char *b, DWORD flags, copy_progress_t
     lseek(in, 0, SEEK_SET);
     if (report(1 /* CALLBACK_STREAM_SWITCH */)) {
         char *buf = (char *)malloc(1 << 20);
-        for (;;) {
+        if (!buf) err = ERROR_NOT_ENOUGH_MEMORY;
+        while (buf) {
             ssize_t n;
             do n = read(in, buf, 1 << 20); while (n < 0 && errno == EINTR);
             if (n < 0) { err = tt_errno_to_win(errno); break; }
@@ -663,7 +664,9 @@ static WINAPI DWORD tt_GetCurrentDirectoryW(DWORD n, LPWSTR buf)
 {
     char tmp[PATH_MAX + 8]; DWORD l = u8_GetCurrentDirectory(sizeof tmp, tmp);
     if (!l) return 0;
-    WCHAR *w = tt_u2w(tmp, -1); l = (DWORD)tt_wcslen(w);
+    WCHAR *w = tt_u2w(tmp, -1);
+    if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    l = (DWORD)tt_wcslen(w);
     if (l >= n) { free(w); return l + 1; }
     if (!buf || !tt_mem_writable(buf, (size_t)(l + 1) * 2)) { free(w); tt_set_last_error(buf ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER); return 0; }
     memcpy(buf, w, (l + 1) * 2); free(w);
@@ -717,8 +720,18 @@ static WINAPI BOOL tt_SetCurrentDirectoryW(LPCWSTR p) { char *a = tt_w2u(p, -1);
 static DWORD copy_out_u8(const char *s, LPSTR buf, DWORD n) { DWORD l = (DWORD)strlen(s); if (l >= n || !buf) return l + 1;   /* no buffer: the size, whatever n says */ memcpy(buf, s, l + 1); return l; }
 /* a UTF-8 path from Titania's internals in a file function's ANSI (or OEM) buffer: its length, or the
  * size needed with the NUL */
-static DWORD copy_out_a(const char *s, LPSTR buf, DWORD n) { tt::UA a(s, tt_file_cp()); return copy_out_u8(a, buf, n); }
-static DWORD copy_out_w(const char *s, LPWSTR buf, DWORD n) { WCHAR *w = tt_u2w(s, -1); DWORD l = (DWORD)tt_wcslen(w); if (l >= n) { free(w); return l + 1; } memcpy(buf, w, (l + 1) * 2); free(w); return l; }
+static DWORD copy_out_a(const char *s, LPSTR buf, DWORD n)
+{
+    tt::UA a(s, tt_file_cp());
+    if (!a.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    return copy_out_u8(a, buf, n);
+}
+static DWORD copy_out_w(const char *s, LPWSTR buf, DWORD n)
+{
+    WCHAR *w = tt_u2w(s, -1);
+    if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    DWORD l = (DWORD)tt_wcslen(w); if (l >= n) { free(w); return l + 1; } memcpy(buf, w, (l + 1) * 2); free(w); return l;
+}
 
 /* GetTempPath: the first of TMP, TEMP, USERPROFILE that is set, else the Windows directory; as a full path
  * ("C:" is the current directory of C:) with one trailing backslash. A variable set to "" is taken too: the
@@ -890,7 +903,9 @@ static WINAPI DWORD tt_GetFullPathNameA(LPCSTR in, DWORD n, LPSTR buf, LPSTR *fi
     if (!tt_safe_cstrnlen(in, 32768, &in_len)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     if (!in_len) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return 0; }
     tt::AU u(in, tt_file_cp());
-    WCHAR *fpw = NULL, *w = tt_u2w(u, -1), *f = w ? full_path_w(w, &fpw) : NULL;
+    WCHAR *fpw = NULL, *w = tt_u2w(u, -1);
+    if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    WCHAR *f = full_path_w(w, &fpw);
     free(w);
     if (!f) return 0;
     /* the ANSI function goes through a MAX_PATH buffer on Windows (LongPathsEnabled is 0 by default, also for a
@@ -899,7 +914,8 @@ static WINAPI DWORD tt_GetFullPathNameA(LPCSTR in, DWORD n, LPSTR buf, LPSTR *fi
     bool has_file = fpw != NULL;
     char *full = tt_w2u(f, -1);
     free(f);
-    DWORD r = full ? copy_out_a(full, buf, n) : 0;
+    if (!full) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    DWORD r = copy_out_a(full, buf, n);
     free(full);
     if (file && r && r < n) {
         char *s = NULL;
@@ -1772,6 +1788,7 @@ static tt_object *find_open(const char *wpat)
     o->u.find.dir = d; o->u.find.dirpath = ud;
     std::string q = win32_find_mask(pat);
     o->u.find.pattern = strdup(q.c_str());
+    if (!o->u.find.pattern) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     /* A literal name (no wildcard, no '~' a short name could match): the entry itself by its case-insensitively
      * resolved path, one stat instead of reading the whole directory (a game probing files in a folder of
      * thousands). Not for links (a case alias is left out of listings), a redirected path, a name whose case differs
@@ -2061,11 +2078,13 @@ static WINAPI UINT tt_GetTempFileNameA(LPCSTR dir, LPCSTR pre, UINT unique, LPST
     UINT r = u16_GetTempFileName(dw, pw, unique, o, &created);
     if (!r) return 0;
     char *u = tt_w2u(o, -1);
+    DWORD cl = u ? copy_out_a(u, out, MAX_PATH) : 0;
     /* a multi-byte code page can make the ANSI name longer than MAX_PATH: fail, never a cut name */
-    if (!u || copy_out_a(u, out, MAX_PATH) >= MAX_PATH) {
+    if (!cl || cl >= MAX_PATH) {
         if (created && u) u8_DeleteFile(u);
         free(u);
-        tt_set_last_error(111 /* ERROR_BUFFER_OVERFLOW */);
+        /* after DeleteFile, which would overwrite it */
+        tt_set_last_error(!cl ? ERROR_NOT_ENOUGH_MEMORY : 111 /* ERROR_BUFFER_OVERFLOW */);
         return 0;
     }
     free(u);

@@ -74,16 +74,20 @@ static bool ipv6_out_of_reach(const addrinfo *res)
     freeifaddrs(ifs);
     return !have;
 }
-/* drop_ipv6: without the global IPv6 addresses (the canonical name stays with the first entry) */
-static ws_addrinfo *convert_ai(const addrinfo *res, bool drop_ipv6 = false)
+static WINAPI void tt_freeaddrinfo(ws_addrinfo *a);
+/* drop_ipv6: without the global IPv6 addresses (the canonical name stays with the first entry); 0 or
+ * WSA_NOT_ENOUGH_MEMORY (*out NULL) */
+static int convert_ai(const addrinfo *res, bool drop_ipv6, ws_addrinfo **out)
 {
     ws_addrinfo *head = nullptr, **tail = &head;
+    *out = nullptr;
     const char *canon = res ? res->ai_canonname : nullptr;
     for (const addrinfo *a = res; a; a = a->ai_next) {
         if (drop_ipv6 && global_ipv6(a->ai_addr)) continue;
         const char *name = a->ai_canonname ? a->ai_canonname : head ? nullptr : canon;
         size_t cn = name ? strlen(name) + 1 : 0;
         uint8_t *blk = (uint8_t *)calloc(1, sizeof(ws_addrinfo) + a->ai_addrlen + cn + 8);
+        if (!blk) { tt_freeaddrinfo(head); return 8 /* WSA_NOT_ENOUGH_MEMORY */; }
         ws_addrinfo *w = (ws_addrinfo *)blk;
         w->ai_flags = 0; w->ai_family = family_to_win(a->ai_family); w->ai_socktype = a->ai_socktype; w->ai_protocol = a->ai_protocol;
         w->ai_addrlen = a->ai_addrlen;
@@ -93,7 +97,8 @@ static ws_addrinfo *convert_ai(const addrinfo *res, bool drop_ipv6 = false)
         if (cn) { w->ai_canonname = (char *)blk + sizeof(ws_addrinfo) + a->ai_addrlen; memcpy(w->ai_canonname, name, cn); }
         *tail = w; tail = &w->ai_next;
     }
-    return head;
+    *out = head;
+    return 0;
 }
 
 /* The computer's own names (the prefix's persisted DNS host name and NetBIOS name, src/fingerprint.cpp) resolve
@@ -231,7 +236,6 @@ pthread_mutex_t dns_lock = PTHREAD_MUTEX_INITIALIZER;
 dns_entry dns_cache[256];
 unsigned dns_next, dns_gen;   /* dns_gen: bumped by every flush, so a lookup that raced one is not stored */
 }
-static WINAPI void tt_freeaddrinfo(ws_addrinfo *a);
 /* a copy of a result list in convert_ai's layout (node + sockaddr + canonical name in one block): tt_freeaddrinfo
  * frees it; false: out of memory */
 static bool clone_ai(const ws_addrinfo *src, ws_addrinfo **out)
@@ -334,8 +338,8 @@ static int getaddrinfo_core(const char *node, const char *service, const ws_addr
         return eai_to_wsa(r);
     }
     bool by_name = node && *node && !ipv6_literal(node) && !(h.ai_flags & AI_NUMERICHOST);
-    *out = convert_ai(res, by_name && h.ai_family != AF_INET && ipv6_out_of_reach(res));
-    if (!*out) { freeaddrinfo(res); return WSANO_DATA; }   /* only IPv6 addresses out of reach */
+    int cr = convert_ai(res, by_name && h.ai_family != AF_INET && ipv6_out_of_reach(res), out);
+    if (cr || !*out) { freeaddrinfo(res); return cr ? cr : WSANO_DATA; }   /* !*out: only IPv6 addresses out of reach */
     for (ws_addrinfo *a = *out; a; a = a->ai_next) { a->ai_socktype = type; a->ai_protocol = proto; }
     freeaddrinfo(res);
     if (cache) dns_store(key, 0, *out, gen);
@@ -350,6 +354,7 @@ static WINAPI int tt_getaddrinfo(const char *node, const char *service, const ws
 }
 static WINAPI void tt_freeaddrinfo(ws_addrinfo *a) { while (a) { ws_addrinfo *n = a->ai_next; free(a); a = n; } }
 
+static WINAPI void tt_FreeAddrInfoW(ws_addrinfow *a);
 static int getaddrinfow_core(LPCWSTR node, LPCWSTR service, const ws_addrinfow *hints, ws_addrinfow **out)
 {
     if (!out) return WSAEFAULT;
@@ -381,6 +386,7 @@ static int getaddrinfow_core(LPCWSTR node, LPCWSTR service, const ws_addrinfow *
         tt::U16 cn(a->ai_canonname);
         size_t cl = cn.c_str() ? (tt_wcslen(cn.c_str()) + 1) * 2 : 0;
         uint8_t *blk = (uint8_t *)calloc(1, sizeof(ws_addrinfow) + a->ai_addrlen + cl + 8);
+        if (!blk) { tt_FreeAddrInfoW(head); tt_freeaddrinfo(res); return 8 /* WSA_NOT_ENOUGH_MEMORY */; }
         ws_addrinfow *w = (ws_addrinfow *)blk;
         w->ai_flags = a->ai_flags; w->ai_family = a->ai_family; w->ai_socktype = a->ai_socktype; w->ai_protocol = a->ai_protocol;
         w->ai_addrlen = a->ai_addrlen; w->ai_addr = blk + sizeof(ws_addrinfow);
@@ -921,6 +927,7 @@ static int gai_ex(const WCHAR *name, const WCHAR *service, const ws_addrinfoexw 
     for (ws_addrinfow *a = res; a; a = a->ai_next) {
         size_t cl = a->ai_canonname ? (tt_wcslen(a->ai_canonname) + 1) * 2 : 0;
         uint8_t *blk = (uint8_t *)calloc(1, sizeof(ws_addrinfoexw) + a->ai_addrlen + cl + 8);
+        if (!blk) { tt_FreeAddrInfoExW(head); tt_FreeAddrInfoW(res); return 8 /* WSA_NOT_ENOUGH_MEMORY */; }
         ws_addrinfoexw *w = (ws_addrinfoexw *)blk;
         w->ai_flags = a->ai_flags; w->ai_family = a->ai_family; w->ai_socktype = a->ai_socktype; w->ai_protocol = a->ai_protocol;
         w->ai_addrlen = a->ai_addrlen; w->ai_addr = blk + sizeof(ws_addrinfoexw);

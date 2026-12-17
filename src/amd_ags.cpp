@@ -334,6 +334,8 @@ void set_displays(AGSContext *c, int i, int n, void *arr)
 Ver ags_last_ver = V630;
 Ver vc(const AGSContext *c) { return c ? c->ver : ags_last_ver; }
 
+void destroy(AGSContext *c);
+
 /* a new context for the version, or an AGS code (*err) */
 AGSContext *create(Ver v, unsigned pub, int *err)
 {
@@ -344,6 +346,7 @@ AGSContext *create(Ver v, unsigned pub, int *err)
     AGSContext *c = new AGSContext();
     c->ver = v; c->pub = pub; c->ndev = n;
     c->devices = calloc((size_t)n, dev_size(v));
+    if (!c->devices) { destroy(c); *err = rc(v, OUT_OF_MEMORY); return nullptr; }
     tt_gpu_display disp[16];
     int nd = tt_gpu_displays(disp, 16, v != V403);
     int adl = 0;   /* ADL adapter indices: the first AMD GPU has one per monitor (at least one), the others one */
@@ -353,6 +356,7 @@ AGSContext *create(Ver v, unsigned pub, int *err)
         if (i == 0 && nd) {   /* Titania composites on one GPU: the first, which DXGI also lists first */
             size_t ds = v >= V600 ? sizeof(Display600) : sizeof(Display511);
             void *arr = calloc((size_t)nd, ds);
+            if (!arr) { destroy(c); *err = rc(v, OUT_OF_MEMORY); return nullptr; }
             for (int k = 0; k < nd; k++) fill_display(v, (uint8_t *)arr + ds * (size_t)k, disp[k], k, adl + (tt_gpu_is_amd(g[i]) ? k : 0));
             c->displays.push_back(arr);
             set_displays(c, i, nd, arr);

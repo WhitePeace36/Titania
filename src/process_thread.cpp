@@ -399,6 +399,7 @@ static WINAPI LONG tt_SetThreadDescription(HANDLE h, LPCWSTR d)
     if (!d) d = empty;
     size_t n = tt_wcslen(d);
     WCHAR *copy = (WCHAR *)malloc((n + 1) * 2);
+    if (!copy) return (LONG)0xD0000017;   /* HRESULT_FROM_NT(STATUS_NO_MEMORY) */
     memcpy(copy, d, (n + 1) * 2);
     pthread_mutex_lock(&desc_lock);
     WCHAR *old = t->description; t->description = copy;

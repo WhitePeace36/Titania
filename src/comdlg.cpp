@@ -38,7 +38,7 @@ static wstr full_path(const WCHAR *p)
     return n && n < 1024 ? wstr(buf) : wstr(p);
 }
 static void *co_alloc(size_t n) { return ((void *(WINAPI *)(SIZE_T))tt_builtin_lookup("ole32", "CoTaskMemAlloc"))(n); }
-static WCHAR *co_str(const wstr &s) { WCHAR *r = (WCHAR *)co_alloc((s.size() + 1) * 2); memcpy(r, s.c_str(), (s.size() + 1) * 2); return r; }
+static WCHAR *co_str(const wstr &s) { WCHAR *r = (WCHAR *)co_alloc((s.size() + 1) * 2); if (r) memcpy(r, s.c_str(), (s.size() + 1) * 2); return r; }
 
 /* ================================================================== item ID lists */
 
@@ -1554,7 +1554,7 @@ public:
         *name = nullptr;
         if (!has_name_) return E_FAIL;
         *name = co_str(name_);
-        return S_OK;
+        return *name ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI SetTitle(const WCHAR *title) override { title_ = title ? title : (const WCHAR *)u""; return S_OK; }
     HRESULT WINAPI SetOkButtonLabel(const WCHAR *text) override { ok_label_ = text ? text : (const WCHAR *)u""; return S_OK; }

@@ -735,7 +735,11 @@ struct Stream final : IStream_ {
         if (!st) return E_INVALIDARG;
         memset(st, 0, sizeof *st);
         st->type = 2 /* STGTY_STREAM */; st->cbSize = size();
-        if (!(flags & 1 /* STATFLAG_NONAME */) && !name.empty()) { WCHAR *n = (WCHAR *)tt_heap_alloc((name.size() + 1) * 2, false); memcpy(n, name.c_str(), (name.size() + 1) * 2); st->pwcsName = n; }
+        if (!(flags & 1 /* STATFLAG_NONAME */) && !name.empty()) {
+            WCHAR *n = (WCHAR *)tt_heap_alloc((name.size() + 1) * 2, false);
+            if (!n) { memset(st, 0, sizeof *st); return E_OUTOFMEMORY; }
+            memcpy(n, name.c_str(), (name.size() + 1) * 2); st->pwcsName = n;
+        }
         return S_OK;
     }
     HRESULT WINAPI Clone(IStream_ **out) override

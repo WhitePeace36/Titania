@@ -2993,3 +2993,16 @@ src/ntdll.cpp             ^(registry|wave_1069_bo4_wmi_kuser_diag)\b
 # wave_1067: dbghelp symbols from PDBs (S_PUB32, S_[GL]PROC32[_ID]), Abseil absl_symbolize_test
 tests/wave_1067_abseil_dbghelp_pdb.c ^wave_1067_abseil_dbghelp_pdb\b
 src/dbghelp.cpp           ^(dbghelp|wave_922|wave_1067_abseil_dbghelp_pdb)\b
+# wave_1068: Deep Audit #39, the APIs whose allocations are now checked keep their contracts
+tests/wave_1068_audit39_oom_siblings.c ^wave_1068_audit39_oom_siblings\b
+src/mf_attr.h             ^wave_1068_audit39_oom_siblings\b
+src/kernel32_ext.cpp      ^wave_1068_audit39_oom_siblings\b
+src/misc.cpp              ^wave_1068_audit39_oom_siblings\b
+src/msvcrt.cpp            ^wave_1068_audit39_oom_siblings\b
+src/msvcrt_file.cpp       ^wave_1068_audit39_oom_siblings\b
+src/file_path.cpp         ^wave_1068_audit39_oom_siblings\b
+src/ws2_32_dns.cpp        ^wave_1068_audit39_oom_siblings\b
+src/shlwapi.cpp           ^wave_1068_audit39_oom_siblings\b
+src/wic_convert.cpp       ^wave_1068_audit39_oom_siblings\b
+src/crt_locale.cpp        ^wave_1068_audit39_oom_siblings\b
+src/nls.cpp               ^wave_1068_audit39_oom_siblings\b

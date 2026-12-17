@@ -2804,8 +2804,7 @@ void *echo_thread(void *p)   /* native thread: no TEB access */
     size_t dcap = j->size > hdr ? j->size - hdr : 0;
     j->iosb.info = hdr + (e.data.size() < dcap ? e.data.size() : dcap);
     if (j->event) { tt_event_set(j->event); tt_object_release(j->event); }
-    else if (j->apc && j->thread) {
-        apc_args *a = (apc_args *)malloc(sizeof *a);
+    else if (apc_args *a = j->apc && j->thread ? (apc_args *)malloc(sizeof *a) : nullptr) {   /* OOM: no APC, the job goes */
         a->fn = (void (WINAPI *)(void *, void *, ULONG))j->apc; a->ctx = j->apc_ctx; a->iosb = &j->iosb;
         tt_queue_apc(j->thread, echo_apc, (ULONG_PTR)a);
         /* the IO_STATUS_BLOCK must outlive the APC: the job is leaked to it (small, rare) */

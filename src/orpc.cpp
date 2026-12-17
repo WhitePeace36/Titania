@@ -1095,6 +1095,7 @@ void exec_call(void *arg)
     size_t fsize = ((size_t)m.stack + 15) & ~(size_t)7;
     uint8_t stackbuf[512];
     uint8_t *frame = fsize <= sizeof stackbuf ? stackbuf : (uint8_t *)tt_heap_alloc(fsize, true);
+    if (!frame) { j.st = E_OUTOFMEMORY; return; }
     memset(frame, 0, fsize);
     *(tt::IUnknown **)frame = j.x->itf;
     Ctx c; c.frame = frame; c.m = &m;
@@ -1113,10 +1114,14 @@ void exec_call(void *arg)
         if (p.in) {
             if (p.t->kind == K_CARRAY && r.e - r.p >= 5 && r.p[0]) memcpy(&cnt[i], r.p + 1, 4);   /* present, count */
             if (ptr_to_array(p.t) && r.e - r.p >= 6 && r.p[0] && r.p[1]) memcpy(&cnt[i], r.p + 2, 4);   /* T ** with size_is(, n) */
-            if (p.indirect) { void *s = tt_heap_alloc(p.t->mem, true); *(void **)slot = s; indirect.push_back(s); get(r, p.t, s, c); }
+            if (p.indirect) {
+                void *s = tt_heap_alloc(p.t->mem, true);
+                if (!s) { r.err = E_OUTOFMEMORY; break; }
+                *(void **)slot = s; indirect.push_back(s); get(r, p.t, s, c);
+            }
             else get(r, p.t, slot, c);
         } else if (p.t->kind == K_PTR) {
-            if (r.v<uint8_t>()) *(void **)slot = tt_heap_alloc(p.t->sub->mem ? p.t->sub->mem : 1, true);
+            if (r.v<uint8_t>() && !(*(void **)slot = tt_heap_alloc(p.t->sub->mem ? p.t->sub->mem : 1, true))) r.err = E_OUTOFMEMORY;
         } else if (p.t->kind == K_CARRAY) {
             *(uint8_t *)slot = r.v<uint8_t>();   /* present: allocated below, once every count is known */
         }
@@ -1138,7 +1143,7 @@ void exec_call(void *arg)
         if (!present || r.err < 0) continue;
         uint32_t n = eval(p.t->size_is, c);
         if ((uint64_t)n * p.t->sub->mem > (256u << 20)) { r.err = (HRESULT)0x800706F7; continue; }
-        *(void **)slot = tt_heap_alloc((size_t)n * p.t->sub->mem + 1, true);
+        if (!(*(void **)slot = tt_heap_alloc((size_t)n * p.t->sub->mem + 1, true))) { r.err = E_OUTOFMEMORY; continue; }
         cnt[i] = n;
     }
     /* reference pointers and strings are never null (the client's proxy refuses them): a message that says
@@ -1193,7 +1198,7 @@ void exec_call(void *arg)
     for (uint16_t i = 0; i < m.n; i++) {
         const Param &p = m.p[i];
         uint8_t *slot = frame + p.off;
-        if (p.indirect) { release(p.t, *(void **)slot); continue; }
+        if (p.indirect) { if (*(void **)slot) release(p.t, *(void **)slot); continue; }   /* NULL: the read stopped first */
         if (p.t->kind == K_PTR && !p.in) {
             void *ptr = *(void **)slot;
             if (j.iid == IID_ITypeInfo_orpc && j.idx == 3 && i == 0) {

@@ -54,6 +54,7 @@ static bool shell_folder_value(bool common, const char *name, char *out, size_t 
     auto rgv = TT_BUILTIN_FN("advapi32", RegGetValueW, LONG, HANDLE, LPCWSTR, LPCWSTR, DWORD, DWORD *, void *, DWORD *);
     if (!rgv) return false;
     WCHAR *wn = tt_u2w(name, -1), buf[MAX_PATH];
+    if (!wn) return false;
     DWORD len = sizeof buf;
     LONG r = rgv((HANDLE)(ULONG_PTR)(common ? 0x80000002 : 0x80000001),
                  (LPCWSTR)u"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders", wn,
@@ -61,6 +62,7 @@ static bool shell_folder_value(bool common, const char *name, char *out, size_t 
     free(wn);
     if (r || !buf[0]) return false;
     char *u = tt_w2u(buf, -1);
+    if (!u) return false;
     snprintf(out, n, "%s", u);
     free(u);
     return true;
@@ -2295,6 +2297,7 @@ static progid_entry *progids;
 void tt_com_register_progid(const char *progid, const GUID *clsid)
 {
     progid_entry *e = (progid_entry *)calloc(1, sizeof *e);
+    if (!e) return;
     e->progid = progid; e->clsid = clsid; e->next = progids; progids = e;
 }
 bool tt_com_class_value(const GUID &clsid, const char *sub, WCHAR *out, DWORD bytes);   /* src/com_runtime.cpp */
@@ -2359,6 +2362,7 @@ static WINAPI HRESULT tt_ProgIDFromCLSID(const GUID *clsid, LPWSTR *out)
             for (progid_entry *f = e->next; f; f = f->next) if (*f->clsid == *clsid && strlen(f->progid) > strlen(best)) best = f->progid;
             size_t n = strlen(best);
             WCHAR *w = (WCHAR *)tt_heap_alloc((n + 1) * 2, false);   /* CoTaskMemFree */
+            if (!w) return E_OUTOFMEMORY;
             for (size_t i = 0; i <= n; i++) w[i] = (WCHAR)best[i];
             *out = w;
             return S_OK;
