@@ -193,18 +193,14 @@ static inline void wr32(BYTE *p, uint32_t v) { memcpy(p, &v, 4); }
 static inline void wrf(BYTE *p, float v) { memcpy(p, &v, 4); }
 static inline unsigned div255(unsigned x) { x += 128; return (x + (x >> 8)) >> 8; }   /* round(x / 255) for x <= 65025 */
 
-/* unpremultiply table: unp[a][c] = round(c * 255 / a) clamped */
-static BYTE (*unp_table)[256];
+/* unpremultiply table: unp[a][c] = round(c * 255 / a) clamped; static storage, so it cannot fail to allocate */
 static const BYTE (*unpremul_table(void))[256]
 {
-    BYTE (*t)[256] = __atomic_load_n(&unp_table, __ATOMIC_ACQUIRE);
-    if (t) return t;
-    t = (BYTE (*)[256])malloc(256 * 256);
-    for (unsigned a = 0; a < 256; a++)
-        for (unsigned c = 0; c < 256; c++) t[a][c] = !a ? 0 : (BYTE)std::min(255u, (c * 255 + a / 2) / a);
-    BYTE (*exp)[256] = nullptr;
-    if (!__atomic_compare_exchange_n(&unp_table, &exp, t, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { free(t); t = exp; }
-    return t;
+    static const struct Unp {
+        BYTE t[256][256];
+        Unp() { for (unsigned a = 0; a < 256; a++) for (unsigned c = 0; c < 256; c++) t[a][c] = !a ? 0 : (BYTE)std::min(255u, (c * 255 + a / 2) / a); }
+    } unp;
+    return unp.t;
 }
 
 static inline BYTE l2s_u8(float c)

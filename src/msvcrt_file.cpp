@@ -560,6 +560,7 @@ extern "C" int tt_crt_stat_path(const WCHAR *path, ms_stat64 *m, bool ucrt)
     bool has_trail = n >= 2 && path[n - 2] != ':' && (path[n - 1] == '\\' || path[n - 1] == '/');
     if (!ucrt && has_trail) { errno = ENOENT; return -1; }
     WCHAR *p = (WCHAR *)malloc((n + 1) * sizeof(WCHAR));
+    if (!p) { errno = ENOMEM; return -1; }
     memcpy(p, path, n * sizeof(WCHAR)); p[n] = 0;
     WCHAR d = p[0] >= 'a' && p[0] <= 'z' ? (WCHAR)(p[0] - 32) : p[0];
     uint32_t drive = (n >= 2 && p[1] == ':' && d >= 'A' && d <= 'Z') ? (uint32_t)(d - 'A') : (uint32_t)(tt__getdrive() - 1);

@@ -2177,6 +2177,7 @@ void *decode_alloc(const char *type, const BYTE *d, size_t n, DWORD *err, DWORD 
     size_t need = 0;
     if (!run_decoder(cd, d, n, 0, nullptr, 0, &need, err)) return nullptr;
     BYTE *b = (BYTE *)tt_local_alloc(need ? need : 1, true);
+    if (!b) { *err = ERROR_NOT_ENOUGH_MEMORY; return nullptr; }
     if (!run_decoder(cd, d, n, 0, b, need, &need, err)) { tt_global_free(b); return nullptr; }
     if (size) *size = (DWORD)need;
     return b;

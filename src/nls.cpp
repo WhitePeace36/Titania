@@ -757,6 +757,7 @@ ustr compute(const tt_nls_locale *L, DWORD t, bool gen, bool *ok)
 WCHAR *dup16(const ustr &s)
 {
     WCHAR *w = (WCHAR *)malloc((s.size() + 1) * sizeof(WCHAR));
+    if (!w) return nullptr;
     memcpy(w, s.data(), s.size() * sizeof(WCHAR)); w[s.size()] = 0;
     return w;
 }
@@ -772,6 +773,7 @@ const WCHAR *info_value(const tt_nls_locale *Lc, DWORD t, bool gen)
     bool ok; ustr v = compute(L, t, g, &ok);
     if (!ok) return nullptr;
     WCHAR *w = dup16(v), *exp = nullptr;
+    if (!w) return nullptr;   /* OOM: unknown for now, the slot stays empty for a later retry */
     if (!slot->compare_exchange_strong(exp, w, std::memory_order_acq_rel)) { free(w); return exp; }
     return w;
 }

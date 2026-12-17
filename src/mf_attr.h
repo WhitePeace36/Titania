@@ -57,19 +57,20 @@ inline bool from_prop(const PROPVARIANT &p, Value *v)
     }
     return false;
 }
-inline void to_prop(const Value &v, PROPVARIANT *p)
+inline HRESULT to_prop(const Value &v, PROPVARIANT *p)
 {
-    memset(p, 0, sizeof *p);
-    p->vt = (USHORT)v.vt;
+    memset(p, 0, sizeof *p); /* VT_EMPTY with no buffer if an allocation fails */
     switch (v.vt) {
     case T_UINT32: p->ulVal = v.u32; break;
     case T_UINT64: p->uhVal = v.u64; break;
     case T_DOUBLE: p->dblVal = v.d; break;
-    case T_GUID: p->puuid = (GUID *)co_alloc(sizeof(GUID)); *p->puuid = v.g; break;
-    case T_STRING: p->pwszVal = (WCHAR *)co_alloc(v.bytes.size()); memcpy(p->pwszVal, v.bytes.data(), v.bytes.size()); break;
-    case T_BLOB: p->blob.cbSize = (ULONG)v.bytes.size(); p->blob.pBlobData = (BYTE *)co_alloc(v.bytes.size() ? v.bytes.size() : 1); memcpy(p->blob.pBlobData, v.bytes.data(), v.bytes.size()); break;
+    case T_GUID: if (!(p->puuid = (GUID *)co_alloc(sizeof(GUID)))) return E_OUTOFMEMORY; *p->puuid = v.g; break;
+    case T_STRING: if (!(p->pwszVal = (WCHAR *)co_alloc(v.bytes.size()))) return E_OUTOFMEMORY; memcpy(p->pwszVal, v.bytes.data(), v.bytes.size()); break;
+    case T_BLOB: if (!(p->blob.pBlobData = (BYTE *)co_alloc(v.bytes.size() ? v.bytes.size() : 1))) return E_OUTOFMEMORY; memcpy(p->blob.pBlobData, v.bytes.data(), v.bytes.size()); p->blob.cbSize = (ULONG)v.bytes.size(); break;
     case T_UNKNOWN: p->punkVal = v.unk; if (v.unk) v.unk->AddRef(); break;
     }
+    p->vt = (USHORT)v.vt;
+    return S_OK;
 }
 
 /* the attribute store behind every IMFAttributes-derived object */
@@ -109,8 +110,7 @@ public:
         tt::ScopedLock l(lock_);
         Value *v = find(k);
         if (!v) return MF_E_ATTRIBUTENOTFOUND;
-        if (value) to_prop(*v, value);
-        return S_OK;
+        return value ? to_prop(*v, value) : S_OK;
     }
     HRESULT WINAPI GetItemType(const GUID &k, DWORD *type) override
     {
@@ -192,7 +192,7 @@ public:
         Value v;
         HRESULT hr = get(k, T_STRING, &v);
         if (hr < 0) return hr;
-        *out = (WCHAR *)co_alloc(v.bytes.size());
+        if (!(*out = (WCHAR *)co_alloc(v.bytes.size()))) { *len = 0; return E_OUTOFMEMORY; }
         memcpy(*out, v.bytes.data(), v.bytes.size());
         *len = (UINT)v.bytes.size() / 2 - 1;
         return S_OK;
@@ -215,7 +215,7 @@ public:
         Value v;
         HRESULT hr = get(k, T_BLOB, &v);
         if (hr < 0) return hr;
-        *out = (BYTE *)co_alloc(v.bytes.size() ? v.bytes.size() : 1);
+        if (!(*out = (BYTE *)co_alloc(v.bytes.size() ? v.bytes.size() : 1))) return E_OUTOFMEMORY;
         memcpy(*out, v.bytes.data(), v.bytes.size());
         *size = (UINT)v.bytes.size();
         return S_OK;
@@ -272,8 +272,7 @@ public:
         tt::ScopedLock l(lock_);
         if (index >= items_.size()) return E_INVALIDARG;
         if (key) *key = items_[index].first;
-        if (value) to_prop(items_[index].second, value);
-        return S_OK;
+        return value ? to_prop(items_[index].second, value) : S_OK;
     }
     HRESULT WINAPI CopyAllItems(IMFAttributes_ *dest) override
     {
@@ -285,7 +284,12 @@ public:
             snap = items_;
         }
         dest->DeleteAllItems();
-        for (auto &i : snap) { PROPVARIANT pv; to_prop(i.second, &pv); dest->SetItem(i.first, pv); ((LONG (WINAPI *)(PROPVARIANT *))tt_builtin_lookup("ole32", "PropVariantClear"))(&pv); }
+        for (auto &i : snap) {
+            PROPVARIANT pv;
+            if (to_prop(i.second, &pv) < 0) return E_OUTOFMEMORY;
+            dest->SetItem(i.first, pv);
+            ((LONG (WINAPI *)(PROPVARIANT *))tt_builtin_lookup("ole32", "PropVariantClear"))(&pv);
+        }
         return S_OK;
     }
 };

@@ -1752,6 +1752,7 @@ struct RegisteredTask final : Disp<RegisteredTask, IRegisteredTask_> {
         *count = (DWORD)got.size();
         if (got.empty()) return S_FALSE;
         *times = (SYSTEMTIME_ *)tt_heap_alloc(got.size() * sizeof(SYSTEMTIME_), true);
+        if (!*times) { *count = 0; return E_OUTOFMEMORY; }
         for (size_t i = 0; i < got.size(); i++) {
             struct tm tm; localtime_r(&got[i], &tm);
             (*times)[i] = SYSTEMTIME_{ (WORD)(tm.tm_year + 1900), (WORD)(tm.tm_mon + 1), (WORD)tm.tm_wday, (WORD)tm.tm_mday, (WORD)tm.tm_hour, (WORD)tm.tm_min, (WORD)tm.tm_sec, 0 };

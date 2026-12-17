@@ -1459,7 +1459,7 @@ static CDECL WCHAR *tt__wfullpath(WCHAR *buf, const WCHAR *path, size_t n)
     if (!path || !*path) path = dot;
     DWORD need = gfpn(path, 0, NULL, NULL);
     if (!need) { errno = ENOENT; return NULL; }
-    if (!buf) { buf = (WCHAR *)tt_heap_alloc(need * sizeof(WCHAR), false); n = need; }   /* freed with free() */
+    if (!buf) { if (!(buf = (WCHAR *)tt_heap_alloc(need * sizeof(WCHAR), false))) { errno = ENOMEM; return NULL; } n = need; }   /* freed with free() */
     else if (n < need) { errno = ERANGE; return NULL; }
     gfpn(path, (DWORD)n, buf, NULL);
     return buf;

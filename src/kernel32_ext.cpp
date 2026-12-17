@@ -65,6 +65,7 @@ int put_wide(const WCHAR *s, size_t n, WCHAR *buf, int len)
 int wide_to_ansi(const WCHAR *w, int wlen, char *buf, int len, bool partial = false)
 {
     char *u = tt_w2u(w, wlen);
+    if (!u) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     int n = (int)strlen(u);
     if (!len) { free(u); return n + 1; }
     if (len < n + 1) {
@@ -1326,6 +1327,7 @@ static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
         if (!collect_remote_modules(pid, rmods, &err)) { tt_set_last_error(err); return (HANDLE)(LONG_PTR)-1; }
     }
     snapshot *s = (snapshot *)calloc(1, sizeof *s);
+    if (!s) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return (HANDLE)(LONG_PTR)-1; }
     if (flags & 0x1) {   /* TH32CS_SNAPHEAPLIST: default process heap + private HeapCreate heaps */
         typedef DWORD (WINAPI *gph_t)(DWORD, HANDLE *);
         K32(gph, gph_t, "GetProcessHeaps");
@@ -1405,6 +1407,12 @@ static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
         pthread_mutex_lock(&tt_threads_lock);
         size_t n = theirs.size(); for (tt_thread *t = tt_threads; t; t = t->next) n++;
         s->threads = (THREADENTRY32_ *)calloc(n ? n : 1, sizeof *s->threads);
+        if (!s->threads) {
+            pthread_mutex_unlock(&tt_threads_lock);
+            snapshot_destroy(s);
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return (HANDLE)(LONG_PTR)-1;
+        }
         for (tt_thread *t = tt_threads; t; t = t->next) {
             if (t->finished) continue;
             THREADENTRY32_ &e = s->threads[s->nthreads++];
@@ -3813,6 +3821,7 @@ static WINAPI DWORD tt_DsRoleGetPrimaryDomainInformation(const WCHAR *server, in
     if (level != 1) return ERROR_INVALID_PARAMETER;
     static const char16_t wg[] = u"WORKGROUP";
     BYTE *b = (BYTE *)tt_heap_alloc(48 + sizeof wg, true);
+    if (!b) return ERROR_NOT_ENOUGH_MEMORY;
     *(DWORD *)b = 0;   /* DsRole_RoleStandaloneWorkstation */
     *(WCHAR **)(b + 8) = (WCHAR *)(b + 48);
     memcpy(b + 48, wg, sizeof wg);

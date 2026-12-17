@@ -205,6 +205,7 @@ void sync_text(Combo *c)
     int n = (int)send(c->list, LB_GETTEXTLEN, (WPARAM)i, 0);
     if (n < 0) return;
     void *buf = calloc((size_t)n + 1, c->unicode ? 2 : 1);
+    if (!buf) return;
     send(c->list, LB_GETTEXT, (WPARAM)i, (LPARAM)buf);
     send(c->edit, 0x000C, 0, (LPARAM)buf);
     free(buf);
@@ -404,8 +405,8 @@ void paint(Combo *c)
                 int n = (int)send(c->list, LB_GETTEXTLEN, (WPARAM)i, 0);
                 WCHAR *w = nullptr;
                 if (n >= 0) {
-                    if (c->unicode) { w = (WCHAR *)calloc((size_t)n + 1, 2); send(c->list, LB_GETTEXT, (WPARAM)i, (LPARAM)w); }
-                    else { char *a = (char *)calloc((size_t)n + 1, 1); send(c->list, LB_GETTEXT, (WPARAM)i, (LPARAM)a); w = tt_acp2w(a, -1); free(a); }
+                    if (c->unicode) { if ((w = (WCHAR *)calloc((size_t)n + 1, 2))) send(c->list, LB_GETTEXT, (WPARAM)i, (LPARAM)w); }
+                    else if (char *a = (char *)calloc((size_t)n + 1, 1)) { send(c->list, LB_GETTEXT, (WPARAM)i, (LPARAM)a); w = tt_acp2w(a, -1); free(a); }
                 }
                 if (w) {
                     HANDLE old = c->font ? SelectObject_(dc, c->font) : nullptr;
@@ -433,6 +434,7 @@ LRESULT get_text(Combo *c, WPARAM size, void *buf, bool len_only)
     if (!buf || !size) return 0;
     size_t cs = c->unicode ? 2 : 1;
     char *tmp = (char *)calloc((size_t)n + 1, cs);
+    if (!tmp) { memset(buf, 0, cs); return 0; }
     send(c->list, LB_GETTEXT, (WPARAM)i, (LPARAM)tmp);
     size_t k = (size_t)n < size - 1 ? (size_t)n : size - 1;
     memcpy(buf, tmp, k * cs);
@@ -705,6 +707,7 @@ LRESULT WINAPI combo_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
                 if (c->dropped) {   /* the list follows what is typed */
                     int n = (int)send(c->edit, 0x000E, 0, 0);
                     void *buf = calloc((size_t)n + 1, c->unicode ? 2 : 1);
+                    if (!buf) return 0;
                     send(c->edit, 0x000D, (WPARAM)n + 1, (LPARAM)buf);
                     LRESULT i = n ? send(c->list, LB_FINDSTRING, (WPARAM)-1, (LPARAM)buf) : CB_ERR;
                     send(c->list, LB_SETCURSEL, (WPARAM)i, 0);
