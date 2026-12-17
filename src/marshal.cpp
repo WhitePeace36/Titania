@@ -36,6 +36,8 @@ TT_GUID(IID_IDispatch_m,      0x00020400, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00
 TT_GUID(IID_IDispatchEx_m,    0xA6EF9860, 0xC720, 0x11D0, 0x93, 0x37, 0x00, 0xA0, 0xC9, 0x0D, 0xCA, 0xA9);
 TT_GUID(CLSID_StdMarshal_,    0x00000017, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(CLSID_InProcFreeMarshaler_, 0x0000033A, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+/* the unmarshal class Windows 11's free-threaded marshaller names for other processes: standard marshal data */
+TT_GUID(CLSID_FtmStdMarshal_, 0x00000359, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 
 /* called on application objects: external linkage (CLAUDE.md, known gotchas) */
 struct IMarshal_ : tt::IUnknown {
@@ -1197,9 +1199,9 @@ GUID ftm_get_secret_locked()
 HRESULT ftm_get_unmarshal_class(const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags, GUID *clsid)
 {
     if (!clsid || !tt_mem_writable(clsid, sizeof(GUID))) return E_POINTER;
-    if (ctx == MSHCTX_INPROC || ctx == MSHCTX_CROSSCTX) { *clsid = CLSID_InProcFreeMarshaler_; return S_OK; }
-    StdMarshal std(nullptr);
-    return std.GetUnmarshalClass(iid, pv, ctx, pvctx, flags, clsid);
+    (void)iid; (void)pv; (void)pvctx; (void)flags;
+    *clsid = ctx == MSHCTX_INPROC || ctx == MSHCTX_CROSSCTX ? CLSID_InProcFreeMarshaler_ : CLSID_FtmStdMarshal_;
+    return S_OK;
 }
 HRESULT ftm_get_marshal_size_max(const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags, DWORD *size)
 {
@@ -1448,7 +1450,7 @@ IMarshal_ *marshaller_for(tt::IUnknown *unk)
 HRESULT unmarshaller(const GUID &clsid, IMarshal_ **out)
 {
     *out = nullptr;
-    if (clsid == CLSID_StdMarshal_) { *out = new StdMarshal(nullptr); return S_OK; }
+    if (clsid == CLSID_StdMarshal_ || clsid == CLSID_FtmStdMarshal_) { *out = new StdMarshal(nullptr); return S_OK; }
     if (clsid == CLSID_InProcFreeMarshaler_) return create_ftm(IID_IMarshal_, (void **)out);
     typedef HRESULT (WINAPI *cci_t)(const GUID &, tt::IUnknown *, DWORD, const GUID &, void **);
     cci_t cci = (cci_t)tt_builtin_lookup("ole32", "CoCreateInstance");

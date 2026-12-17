@@ -2461,8 +2461,9 @@ template <class C> static DWORD crack_url_impl(const C *url, DWORD n, DWORD flag
             for (size_t i = fstart; i < p.path[1]; i++) file_buf.push_back(url[i] == '/' ? (C)'\\' : url[i]);
         }
     }
-    /* WinINet without ICU_ESCAPE validates all caller buffers before mutating any buffer or length (Win11 26100) */
-    bool is_inet_esc = !winhttp && (flags & 0x80000000u /* ICU_ESCAPE */) != 0;
+    /* WinINet without ICU_ESCAPE or ICU_DECODE validates all caller buffers before mutating any buffer or length; with
+     * either it copies in order, and a short buffer still leaves nScheme and nPort set (Win11 26100) */
+    bool is_inet_esc = !winhttp && (flags & 0x90000000u /* ICU_ESCAPE | ICU_DECODE */) != 0;
     if (!winhttp && !is_inet_esc) {
         auto too_short = [](const C *ptr, DWORD len, size_t need) { return ptr && len < need; };
         const size_t *hc = is_file_sl ? none : p.host;
@@ -2609,7 +2610,6 @@ template <class C> static void append_ascii(std::vector<C> &dst, const std::stri
 }
 template <class C> static BOOL create_url(url_components<C> *uc, DWORD flags, C *out, DWORD *len)
 {
-    (void)flags;
     if (!uc || !len || uc->dwStructSize != sizeof *uc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (uc->lpszPassword && !uc->lpszUserName) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     constexpr DWORD MAX_COMP_LEN = 16u << 20;
@@ -2649,14 +2649,25 @@ template <class C> static BOOL create_url(url_components<C> *uc, DWORD flags, C 
         }
         w.insert(w.end(), v_host.begin(), v_host.end());
         int def = lscheme == "https" ? 443 : lscheme == "http" ? 80 : lscheme == "ftp" ? 21 : 0;
-        if (uc->nPort && uc->nPort != def) {
+        if (uc->nPort != def) {   /* port 0 of http/https/ftp too: "ftp://h:0/" (Win11 26100) */
             w.push_back((C)':');
             append_ascii(w, std::to_string(uc->nPort));
         }
         if (!v_path.empty() && v_path[0] != (C)'/') w.push_back((C)'/');
     }
-    w.insert(w.end(), v_path.begin(), v_path.end());
-    w.insert(w.end(), v_extra.begin(), v_extra.end());
+    /* ICU_ESCAPE: the path's and extra info's unsafe ASCII characters as %XX (Win11 26100: "/sp ace#f" is
+     * "/sp%20ace%23f"; '?', '=', '&' and '/' stay). shortcut: non-ASCII is copied as is, escape it when a program needs it */
+    auto put_part = [&](const std::vector<C> &part) {
+        static const char hex[] = "0123456789ABCDEF";
+        for (C ch : part) {
+            unsigned c = (unsigned)ch & (sizeof(C) == 1 ? 0xFFu : 0xFFFFu);
+            if ((flags & 0x80000000u) && (c <= 0x20 || c == 0x7F || (c < 0x80 && strchr("\"#<>\\^`{|}", (int)c)))) {
+                w.push_back((C)'%'); w.push_back((C)hex[c >> 4]); w.push_back((C)hex[c & 15]);
+            } else w.push_back(ch);
+        }
+    };
+    put_part(v_path);
+    put_part(v_extra);
     /* *len counts characters on input and on success (without the NUL), but the size it asks for is in
      * bytes, NUL included: InternetCreateUrlW wants twice the characters (MSDN; Windows' own A version
      * halves it) */
@@ -2902,10 +2913,45 @@ static std::string drop_dot_segments(const std::string &u)
     for (const std::string &seg : segs) path += "/" + seg;
     return u.substr(0, ps) + (path.empty() ? "/" : path) + u.substr(pe);
 }
-static std::string canonical_url(const std::string &in, DWORD f)
+/* http, https and ftp: scheme and host in lower case, the scheme's default port dropped ("HTTP://HOST.TEST:80/" is
+ * "http://host.test/", Win11 26100) */
+static std::string canonical_authority(std::string s)
+{
+    size_t p = s.find("://");
+    if (p == std::string::npos) return s;
+    std::string scheme = s.substr(0, p);
+    for (char &c : scheme) c = (char)tolower((unsigned char)c);
+    const char *def = scheme == "http" ? "80" : scheme == "https" ? "443" : scheme == "ftp" ? "21" : nullptr;
+    if (!def) return s;
+    size_t a = p + 3, e = s.find_first_of("/?#", a);
+    if (e == std::string::npos) e = s.size();
+    size_t at = s.rfind('@', e), h = at != std::string::npos && at >= a ? at + 1 : a;
+    size_t colon = s.find(':', s[h] == '[' ? s.find(']', h) : h);   /* an IPv6 literal's colons are not the port's */
+    if (colon < e && !s.compare(colon + 1, e - colon - 1, def)) { s.erase(colon, e - colon); e = colon; }
+    for (size_t i = h; i < e; i++) s[i] = (char)tolower((unsigned char)s[i]);
+    for (size_t i = 0; i < p; i++) s[i] = (char)tolower((unsigned char)s[i]);
+    return s;
+}
+/* a wide URL's U+0080..U+00FF as one byte each, which the escaping writes as one %XX ("\x00fc" is "%FC", Win11 26100).
+ * shortcut: higher code points stay UTF-8 (two or more %XX); use the code page's bytes when a program needs that */
+static std::string latin1_bytes(const std::string &u)
+{
+    std::string r;
+    r.reserve(u.size());
+    for (size_t i = 0; i < u.size(); i++) {
+        unsigned char c = (unsigned char)u[i];
+        if ((c == 0xC2 || c == 0xC3) && i + 1 < u.size() && ((unsigned char)u[i + 1] & 0xC0) == 0x80) {
+            r += (char)(((c & 0x1F) << 6) | ((unsigned char)u[i + 1] & 0x3F));
+            i++;
+        } else r += (char)c;
+    }
+    return r;
+}
+static std::string canonical_url(const std::string &in, DWORD f, bool wide = false)
 {
     std::string s = in;
     while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n')) s.pop_back();
+    s = canonical_authority(s);
     if (!(f & 0x08000000u /* ICU_NO_META */)) s = drop_dot_segments(s);
     if (f & 0x10000000u /* ICU_DECODE */) {
         std::string d;
@@ -2936,14 +2982,23 @@ static std::string canonical_url(const std::string &in, DWORD f)
         for (char c : head) { if (c == '%') t += "%25"; else t += c; }
         head.swap(t);
     }
-    if (f & 0x04000000u /* ICU_ENCODE_SPACES_ONLY */) {
+    if (f & 0x04000000u /* ICU_ENCODE_SPACES_ONLY */) {   /* the fragment's spaces too (Win11 26100) */
         std::string t;
-        t.reserve(head.size());
-        for (char c : head) { if (c == ' ') t += "%20"; else t += c; }
-        head.swap(t);
-    } else {
-        head = tt_http_escape_path(head);
+        for (char c : head + frag) { if (c == ' ') t += "%20"; else t += c; }
+        return t;
     }
+    if (wide) head = latin1_bytes(head);
+    if (!strncasecmp(head.c_str(), "file:", 5)) {   /* a file URL keeps its backslashes ("file://C:\\dir\\f.txt", Win11 26100) */
+        std::string t;
+        for (size_t a = 0;;) {
+            size_t b = head.find('\\', a);
+            t += tt_http_escape_path(head.substr(a, b == std::string::npos ? std::string::npos : b - a));
+            if (b == std::string::npos) break;
+            t += '\\';
+            a = b + 1;
+        }
+        head.swap(t);
+    } else head = tt_http_escape_path(head);
     return head + frag;
 }
 static WINAPI BOOL tt_InternetCanonicalizeUrlA(const char *in, char *out, DWORD *len, DWORD f)
@@ -2959,7 +3014,7 @@ static WINAPI BOOL tt_InternetCanonicalizeUrlA(const char *in, char *out, DWORD 
 static WINAPI BOOL tt_InternetCanonicalizeUrlW(const WCHAR *in, WCHAR *out, DWORD *len, DWORD f)
 {
     if (!in || !out || !len || *len == 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    std::string s = canonical_url(u8(in), f);
+    std::string s = canonical_url(u8(in), f, true);
     tt::U16 w(s.c_str());
     size_t wl = w.c_str() ? tt_wcslen(w.c_str()) : 0;
     if (*len < wl + 1) { *len = (DWORD)(wl + 1); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }

@@ -197,8 +197,7 @@ static void test_jobs(void)
 
 static void test_threadpool_and_tq(void)
 {
-    SetLastError(0);
-    CHECK(CreateThreadpool((PVOID)(uintptr_t)1u) == NULL && GetLastError() == ERROR_INVALID_PARAMETER, "CreateThreadpool reserved");
+    /* CreateThreadpool(reserved != NULL) raises STATUS_INVALID_PARAMETER on Win11 26100: tests/wave_1008_sweep65_66.c */
 
     PTP_WAIT wt = CreateThreadpoolWait(tp_wait_cb, NULL, NULL);
     HANDLE evSig = CreateEventW(NULL, TRUE, TRUE, NULL);

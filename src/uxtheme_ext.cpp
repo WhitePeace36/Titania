@@ -670,7 +670,12 @@ static WINAPI int tt_GetThemeSysSize(HANDLE hTheme, int iSizeID)
     case 1208 /* TMT_MENUBARWIDTH */:      return ux_sys_metric(54 /* SM_CXMENUSIZE */);
     case 1209 /* TMT_MENUBARHEIGHT */:     return ux_sys_metric(15 /* SM_CYMENU */);
     case 1210 /* TMT_PADDEDBORDERWIDTH */: return ux_sys_metric(92 /* SM_CXPADDEDBORDER */);
-    default: return ux_sys_metric(iSizeID);
+    case 30: case 31: return 22;   /* SM_CX/CYSIZE: Win11 26100 gives the caption button size, 22 at 96 DPI */
+    case 5: case 2: case 3: case 52: case 53: case 54: case 55: case 92:   /* the documented iSizeID set */
+        return ux_sys_metric(iSizeID);
+    default:
+        if (hTheme) { tt_set_last_error(0x80070057u /* E_INVALIDARG */); return 0; }   /* Win11 26100 */
+        return ux_sys_metric(iSizeID);
     }
 }
 

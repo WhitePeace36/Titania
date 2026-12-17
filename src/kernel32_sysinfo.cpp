@@ -140,12 +140,13 @@ static WINAPI NTSTATUS tt_RtlGetVersion(OSVERSIONINFOEXW *v)
     return 0;
 }
 static WINAPI DWORD tt_GetVersion(void) { return ((DWORD)TT_WIN_BUILD << 16) | TT_WIN_MINOR << 8 | TT_WIN_MAJOR; }
-/* VerSetConditionMask: three bits of condition per VER_* type bit, in bit order */
+/* VerSetConditionMask: three bits of condition per VER_* type bit, in bit order; Windows 10+ also sets bit 63 on
+ * every mask it changes (VerifyVersionInfo reads only the condition bits) */
 static WINAPI ULONGLONG tt_VerSetConditionMask(ULONGLONG m, DWORD types, BYTE cond)
 {
     if (!types || !(cond & 7)) return m;
     for (int i = 0; i < 8; i++) if (types >> i & 1) { m &= ~(7ull << (3 * i)); m |= (ULONGLONG)(cond & 7) << (3 * i); }
-    return m;
+    return m | 1ull << 63;
 }
 /* VerifyVersionInfo against what Titania reports: Windows 10.0.19045, no service pack, workstation.
  * Major/minor/service pack form one ordered tuple compared with the condition of its most significant

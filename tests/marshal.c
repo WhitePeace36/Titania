@@ -191,7 +191,9 @@ static void test_ftm(void)
     CHECK(IUnknown_QueryInterface(ftm, &IID_IMarshal, (void **)&m) == S_OK && obj.refs == 2);   /* IMarshal's IUnknown is the outer one */
     CLSID cls;
     CHECK(IMarshal_GetUnmarshalClass(m, &IID_ITest, &obj, MSHCTX_INPROC, NULL, MSHLFLAGS_NORMAL, &cls) == S_OK && IsEqualCLSID(&cls, &clsid_ftm));
-    CHECK(IMarshal_GetUnmarshalClass(m, &IID_ITest, &obj, MSHCTX_LOCAL, NULL, MSHLFLAGS_NORMAL, &cls) == S_OK && IsEqualCLSID(&cls, &CLSID_StdMarshal));
+    /* other processes: Windows 11 names {00000359-...} (standard marshal data), not CLSID_StdMarshal */
+    static const CLSID clsid_ftm_std = { 0x00000359, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
+    CHECK(IMarshal_GetUnmarshalClass(m, &IID_ITest, &obj, MSHCTX_LOCAL, NULL, MSHLFLAGS_NORMAL, &cls) == S_OK && IsEqualCLSID(&cls, &clsid_ftm_std));
     DWORD size = 0;
     CHECK(IMarshal_GetMarshalSizeMax(m, &IID_ITest, &obj, MSHCTX_INPROC, NULL, MSHLFLAGS_NORMAL, &size) == S_OK && size == 4 + 8 + 16);
     IMarshal_Release(m);

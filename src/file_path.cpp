@@ -498,17 +498,25 @@ static WINAPI BOOL u8_MoveFileEx(LPCSTR a, LPCSTR b, DWORD flags)
 static WINAPI BOOL tt_MoveFileExW(LPCWSTR a, LPCWSTR b, DWORD f) { char *x = tt_w2u(a, -1), *y = tt_w2u(b, -1); BOOL r = u8_MoveFileEx(x, y, f); free(x); free(y); return r; }
 static WINAPI BOOL tt_MoveFileW(LPCWSTR a, LPCWSTR b) { return tt_MoveFileExW(a, b, 0); }
 /* ReplaceFile: the replaced file (which must exist) optionally moves to the backup name, then
- * the replacement takes its place. Both steps are renames, so the replace itself is atomic. */
+ * the replacement takes its place. Both steps are renames, so the replace itself is atomic.
+ * As Windows, both files stay open across the renames: the replaced one sharing everything, the
+ * replacement exclusively, so any other open of the replacement (or the same file named twice)
+ * fails with ERROR_SHARING_VIOLATION. */
 static WINAPI BOOL u8_ReplaceFile(LPCSTR replaced, LPCSTR replacement, LPCSTR backup, DWORD flags, void *x, void *y)
 {
     (void)flags; (void)x; (void)y;
     if (!replaced || !replacement) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     char *ud = tt_win_to_unix(replaced), *us = tt_win_to_unix(replacement), *ub = backup ? tt_win_to_unix(backup) : NULL;
     BOOL ok = FALSE;
-    if (access(ud, F_OK) != 0 || access(us, F_OK) != 0) tt_set_last_error(ERROR_FILE_NOT_FOUND);
+    HANDLE hd = INVALID_HANDLE_VALUE, hs = INVALID_HANDLE_VALUE;
+    if (!ud || !us || access(ud, F_OK) != 0 || access(us, F_OK) != 0) tt_set_last_error(ERROR_FILE_NOT_FOUND);
+    else if ((hd = create_file(replaced, GENERIC_READ | 0x110000u /* DELETE | SYNCHRONIZE */, 7, OPEN_EXISTING, 0)) == INVALID_HANDLE_VALUE) {}
+    else if ((hs = create_file(replacement, GENERIC_READ | GENERIC_WRITE | 0x150000u /* DELETE | WRITE_DAC | SYNCHRONIZE */, 0, OPEN_EXISTING, 0)) == INVALID_HANDLE_VALUE) {}
     else if (ub && rename(ud, ub) != 0) tt_set_last_error(ERROR_UNABLE_TO_MOVE_REPLACEMENT);
     else if (rename(us, ud) != 0) tt_set_last_error(ub ? ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 : ERROR_UNABLE_TO_MOVE_REPLACEMENT);
     else ok = TRUE;
+    if (hs != INVALID_HANDLE_VALUE) tt_handle_close(hs);
+    if (hd != INVALID_HANDLE_VALUE) tt_handle_close(hd);
     free(ud); free(us); free(ub);
     return ok;
 }

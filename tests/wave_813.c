@@ -209,7 +209,7 @@ static void test_ntlm(void)
     CHECK(qcred(&cred, 1, &user) == 0 && GetLastError() == 0xdeadbeef);   /* the name's size query leaves no ERROR_MORE_DATA */
     freebuf(user);
     secbuf sb = { sizeof small, 2 /* TOKEN */, small }; secdesc sd = { 0, 1, &sb };
-    CHECK(init(&cred, NULL, NULL, 0x800, 0, 0x10, NULL, 0, &ctx, &sd, &attr, &exp) == (LONG)0x80090300 /* SEC_E_INSUFFICIENT_MEMORY */);
+    CHECK(init(&cred, NULL, NULL, 0x800, 0, 0x10, NULL, 0, &ctx, &sd, &attr, &exp) == (LONG)0x80090321 /* SEC_E_BUFFER_TOO_SMALL (Win11 26100) */);
     sb = (secbuf){ sizeof tok, 2, tok };
     CHECK(init(&cred, NULL, NULL, 0x800, 0, 0x10, NULL, 0, &ctx, &sd, &attr, &exp) == 0x90312 /* SEC_I_CONTINUE_NEEDED */);
     CHECK(sb.cb >= 32 && !memcmp(tok, "NTLMSSP\0\1\0\0\0", 12) && attr == 0x800);

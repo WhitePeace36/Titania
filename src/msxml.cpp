@@ -1498,9 +1498,11 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
     }
     HRESULT WINAPI createElement(BSTR name, IXMLDOMElement **out) override
     {
+        if (!out) return E_INVALIDARG;   /* Win11: out checked before the name */
+        *out = NULL;
         LOCK;
         std::string n = utf8(name);
-        if (n.empty()) return E_FAIL;
+        if (n.empty() || xmlValidateName(X(n), 0)) return E_FAIL;   /* not an XML Name ("1bad") */
         return created(new_element(n, ""), out);
     }
     HRESULT WINAPI createDocumentFragment(IXMLDOMDocumentFragment **out) override { LOCK; return created(xmlNewDocFragment(xdoc), out); }
@@ -1946,6 +1948,7 @@ struct Element : NodeImpl<IXMLDOMElement> {
     {
         std::string n = utf8(name), v = variant_string(val);   /* outside msx_lock */
         if (n.empty()) return E_INVALIDARG;
+        if (xmlValidateName(X(n), 0)) return E_FAIL;   /* not an XML Name ("1x") */
         LOCK;
         if (n == "xmlns") { xmlNsPtr ns = xmlNewNs(node, X(v), NULL); if (ns && !node->ns) xmlSetNs(node, ns); return S_OK; }
         if (!n.compare(0, 6, "xmlns:")) { xmlNewNs(node, X(v), X(n.substr(6))); return S_OK; }

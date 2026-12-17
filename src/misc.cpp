@@ -1660,17 +1660,21 @@ static WINAPI LONG tt_DwmGetWindowAttribute(HWND h, DWORD a, void *v, DWORD n)
 /* Audit 5.5 (was S_OK for anything): an invalid window is E_HANDLE; an attribute that cannot be set (the get-only
  * NCRENDERING_ENABLED 1, CAPTION_BUTTON_BOUNDS 5, EXTENDED_FRAME_BOUNDS 9, CLOAKED 14, VISIBLE_FRAME_BORDER_THICKNESS 37;
  * 0 and unknown ones), a size other than the 4 bytes of every settable one, or no value is E_INVALIDARG, as on Windows.
- * Known: 2-38, DWMWA_REDIRECTIONBITMAP_ALPHA 39 (SDK 26100) and the undocumented Mica switch 1029 (Windows 11 22000),
+ * Known: 2-20 and 33-38, DWMWA_REDIRECTIONBITMAP_ALPHA 39 (SDK 26100) and the undocumented Mica switch 1029 (Windows 11 22000),
  * which apps still set by build number. Accepted values do not change how the compositor draws the window (no
  * server-side frame) */
 static WINAPI LONG tt_DwmSetWindowAttribute(HWND h, DWORD a, const void *v, DWORD n)
 {
-    if (!v || !a || (a > 39 && a != 1029) || a == 1 || a == 5 || a == 9 || a == 14 || a == 37 || n != 4) return E_INVALIDARG;
+    if (!v || !a || (a > 39 && a != 1029) || (a >= 21 && a <= 32) || a == 1 || a == 5 || a == 9 || a == 14 || a == 37 || n != 4)
+        return E_INVALIDARG;   /* Win11 26100 also rejects the unnamed 21-32, before the window check */
     if (!tt_mem_readable(v, n)) { tt_set_last_error(ERROR_NOACCESS); return (LONG)0x800703e6; }
+    DWORD val; memcpy(&val, v, 4);
+    /* enum values out of range (Win11 26100): DWMFLIP3DWINDOWPOLICY 0-2, DWM_WINDOW_CORNER_PREFERENCE 0-3 */
+    if ((a == 8 && val > 2) || (a == 33 && val > 3)) return E_INVALIDARG;
     tt_window *w = tt_window_get(h);
     if (!w && !dwm_is_desktop(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return (LONG)0x80070006; }   /* E_HANDLE */
     /* shortcut: the cloak is reported (DWMWA_CLOAKED) but the surface stays drawn; hide it when an app relies on that */
-    if (a == 13 /* DWMWA_CLOAK */ && w) { BOOL on; memcpy(&on, v, 4); w->dwm_cloaked = on != 0; }
+    if (a == 13 /* DWMWA_CLOAK */ && w) w->dwm_cloaked = val != 0;
     return S_OK;
 }
 /* An invalid window or NULL margins is E_INVALIDARG (setting ERROR_INVALID_WINDOW_HANDLE on invalid HWND);

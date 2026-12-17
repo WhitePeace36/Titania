@@ -1579,7 +1579,7 @@ void tt_http_format_date(const tt_systemtime *st, char out[64])
     time_t t = timegm(&tm); gmtime_r(&t, &tm);
     snprintf(out, 64, "%s, %02d %s %04d %02d:%02d:%02d GMT", wday[tm.tm_wday], tm.tm_mday, mon[tm.tm_mon], tm.tm_year + 1900, tm.tm_hour, tm.tm_min, tm.tm_sec);
 }
-int tt_http_add_headers(std::vector<std::pair<std::string, std::string>> &hv, const std::string &text, DWORD flags)
+int tt_http_add_headers(std::vector<std::pair<std::string, std::string>> &hv, const std::string &text, DWORD flags, bool keep_trailing)
 {
     int err = 0;
     size_t a = 0;
@@ -1596,7 +1596,9 @@ int tt_http_add_headers(std::vector<std::pair<std::string, std::string>> &hv, co
             if (ch <= 0x20 || ch >= 0x7F) { bad_name = true; break; }
         }
         if (bad_name) { if (!err) err = 1; continue; }
-        std::string name = raw_line.substr(0, c), value = trim(raw_line.substr(c + 1));
+        std::string name = raw_line.substr(0, c), value = raw_line.substr(c + 1);
+        if (keep_trailing) value.erase(0, value.find_first_not_of(" \t"));   /* npos: all blanks, all erased */
+        else value = trim(value);
         auto it = hv.begin();
         for (; it != hv.end(); ++it) if (!strcasecmp(it->first.c_str(), name.c_str())) break;
         bool exists = it != hv.end();

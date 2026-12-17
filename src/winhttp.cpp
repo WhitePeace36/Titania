@@ -1080,7 +1080,7 @@ static WINAPI BOOL tt_WinHttpAddRequestHeaders(void *r, const WCHAR *hd, DWORD n
     if (!h) return FALSE;
     std::string text = u8(hd, n == (DWORD)-1 ? -1 : (int)n);
     pthread_mutex_lock(&h->mu);
-    int rerr = tt_http_add_headers(h->headers, text, mod);
+    int rerr = tt_http_add_headers(h->headers, text, mod, true);
     pthread_mutex_unlock(&h->mu);
     if (rerr) {
         DWORD err = rerr == 2 ? ERROR_WINHTTP(155)
@@ -1173,7 +1173,7 @@ static WINAPI BOOL tt_WinHttpSendRequest(void *r, const WCHAR *hd, DWORD hlen, v
     if (hd && (hlen || *hd)) {
         std::string htext = u8(hd, (hlen == 0 || hlen == (DWORD)-1) ? -1 : (int)hlen);
         pthread_mutex_lock(&h->mu);
-        tt_http_add_headers(h->headers, htext, 0xA0000000u);
+        tt_http_add_headers(h->headers, htext, 0xA0000000u, true);
         pthread_mutex_unlock(&h->mu);
     }
     if (ctx) { pthread_mutex_lock(&h->mu); h->ctx = ctx; pthread_mutex_unlock(&h->mu); }
@@ -1264,7 +1264,8 @@ static WINAPI BOOL tt_WinHttpReceiveResponse(void *r, void *reserved)
     if (reserved) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     href h = get(r, K_REQUEST);
     if (!h) return FALSE;
-    if (!h->req || !tt_http_is_started(h->req)) { tt_set_last_error(ERROR_WINHTTP_CANNOT_CALL_BEFORE_SEND); return FALSE; }
+    /* not sent yet: ERROR_WINHTTP_INCORRECT_HANDLE_STATE (Win11 26100), not CANNOT_CALL_BEFORE_SEND */
+    if (!h->req || !tt_http_is_started(h->req)) { tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_STATE); return FALSE; }
     if (!h->async) {
         notify(h.get(), 0x40 /* RECEIVING_RESPONSE */, nullptr, 0);
         if (!tt_http_wait_headers(h->req)) { tt_set_last_error(map_err(tt_http_get_err(h->req))); return FALSE; }

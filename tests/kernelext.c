@@ -7217,7 +7217,7 @@ int main(int argc, char **argv)
         ULONGLONG m = 0;
         CHECK(VerSetConditionMask(0, 0, VER_EQUAL) == 0);
         m = VerSetConditionMask(0, VER_MAJORVERSION, VER_GREATER_EQUAL);
-        CHECK(m == ((ULONGLONG)VER_GREATER_EQUAL << 3));
+        CHECK(m == ((ULONGLONG)VER_GREATER_EQUAL << 3 | 1ull << 63));   /* Win10+: bit 63 marks a set mask */
         m = VerSetConditionMask(m, VER_MINORVERSION, VER_GREATER_EQUAL);
         SetLastError(0);
         CHECK(!VerifyVersionInfoW(&v, 0, m) && GetLastError() == ERROR_BAD_ARGUMENTS);

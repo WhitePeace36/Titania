@@ -939,12 +939,17 @@ static void destroy_common(item_owner *o)
 }
 static void destroy_work(item_owner *o) { tp_unreg(o, TP_KIND_WORK); destroy_common(o); delete o; }
 
+/* ntdll's thread pool raises STATUS_INVALID_PARAMETER for a misused argument instead of failing */
+static __attribute__((noinline)) void raise_invalid_parameter()
+{
+    typedef void (WINAPI *raise_st_t)(NTSTATUS);
+    static void *slot_;
+    if (auto fn = (raise_st_t)tt_cached_builtin(&slot_, "ntdll", "RtlRaiseStatus")) fn((NTSTATUS)0xC000000D /* STATUS_INVALID_PARAMETER */);
+}
 static WINAPI item_owner *tt_CreateThreadpoolWork(TP_WORK_CALLBACK cb, void *ctx, const callback_env *env)
 {
     if (!cb) {
-        typedef void (WINAPI *raise_st_t)(NTSTATUS);
-        static void *slot_;
-        if (auto fn = (raise_st_t)tt_cached_builtin(&slot_, "ntdll", "RtlRaiseStatus")) fn((NTSTATUS)0xC000000D /* STATUS_INVALID_PARAMETER */);
+        raise_invalid_parameter();
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
@@ -1362,7 +1367,7 @@ static WINAPI BOOL tt_BindIoCompletionCallback(HANDLE h, OVERLAPPED_COMPLETION f
 
 static WINAPI tp_pool *tt_CreateThreadpool(void *reserved)
 {
-    if (reserved) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (reserved) { raise_invalid_parameter(); tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }   /* TpAllocPool raises */
     tp_pool *p = new (std::nothrow) tp_pool();
     if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     if (tt_main_module && tt_main_module->base) {   /* a new pool's workers get the program's stack sizes, as threads do */
@@ -1547,6 +1552,7 @@ static WINAPI void tt_CloseThreadpoolCleanupGroup(cleanup_group *g)
 
 static WINAPI NTSTATUS tt_TpAllocPool(tp_pool **out, void *reserved)
 {
+    if (reserved) raise_invalid_parameter();
     if (!out || reserved || !tt_mem_writable(out, sizeof(*out))) return STATUS_INVALID_PARAMETER;
     *out = tt_CreateThreadpool(reserved);
     return *out ? 0 : STATUS_NO_MEMORY;

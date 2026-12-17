@@ -2276,6 +2276,7 @@ run "wave_1005_state_oracle (Wave 1005: Win11 26100 system-state parity: registr
 run "wave_1004_proc_oracle (Wave 1004: Win11 26100 parity, Blueprint #5 processes: HANDLE_LIST, PARENT_PROCESS, detached console, early-bird APC, DebugActiveProcessStop, job members' children, pipe impersonation level)" "WAVE_1004 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_1004_proc_oracle.exe
 run "wave_1009_sweep59_60 (Wave 1009: Win11 26100 Sweep 59/60 parity: WSAPoll, SafeArray BSTR, WMI class schema, DWrite hit tests, WIC scaler/gray/BMP, MF IsEqual)" "WAVE_1009 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_1009_sweep59_60.exe
 run "wave_1010_sweep61_63 (Wave 1010: Win11 26100 Sweep 61/63 parity: quartz faults, mmio, crypt32, storage, MSI, LZ, cabinet, setupapi, imagehlp, PDH)" "WAVE_1010 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_1010_sweep61_63.exe
+run "wave_1008_sweep65_66 (Wave 1008: Win11 26100 Sweep 65/66 parity: VerSetConditionMask, ReplaceFile, thread pool, CAPI, GIT/FTM, NTLM, WinINet/WinHTTP URLs, xmllite/MSXML, DWM/uxtheme, system colours)" "WAVE_1008 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_1008_sweep65_66.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

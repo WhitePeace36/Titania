@@ -728,6 +728,7 @@ static WINAPI BOOL tt_CryptExportKey(ULONG_PTR kk, ULONG_PTR e, DWORD type, DWOR
         return r;
     }
     if (type == 1 /* SIMPLEBLOB */) {
+        if (!e) return fail(NTE_NO_KEY__);   /* no exchange key named (rsaenh) */
         auto x = as_ckey(e);
         if (!x || !x->pk) return fail(NTE_BAD_KEY);
         if (!sym_alg(k->algid)) return fail(NTE_BAD_KEY);

@@ -1129,7 +1129,7 @@ SECURITY_STATUS ntlm_write_out_token(SecBufferDesc *out, ULONG req, const void *
         t->cbBuffer = (ULONG)len;
         return SEC_E_OK;
     }
-    if (t->cbBuffer < len) return t->cbBuffer == 0 ? SEC_E_BUFFER_TOO_SMALL : SEC_E_INSUFFICIENT_MEMORY;
+    if (t->cbBuffer < len) return SEC_E_BUFFER_TOO_SMALL;   /* any size short of the token (Win11 26100) */
     if (!t->pvBuffer || !tt_mem_writable(t->pvBuffer, len)) return SEC_E_INTERNAL_ERROR;
     memcpy(t->pvBuffer, data, len);
     t->cbBuffer = (ULONG)len;
@@ -1150,9 +1150,12 @@ static ULONG ntlm_client_attr(ULONG req, ULONG flags, bool stage1, bool mutual)
     return ret;
 }
 
+/* Win11 26100: a CHALLENGE answering a NEGOTIATE that offers neither signing nor sealing reports what the server
+ * asked for (replay, sequence, confidentiality, integrity); otherwise what the client's flags give */
 static ULONG ntlm_server_attr(ULONG req, ULONG flags, bool stage1)
 {
     ULONG ret = req & ((stage1 ? ISC_REQ_ALLOCATE_MEMORY : 0u) | 0x800 /* CONNECTION */);
+    if (stage1 && !(flags & 0x30 /* SIGN | SEAL */)) ret |= req & (4 | 8 | 0x10 | 0x20000 /* ASC_REQ_INTEGRITY */);
     if (flags & 0x10 /* NTLMSSP_NEGOTIATE_SIGN */) ret |= (stage1 ? 0u : 0x20000u /* ASC_RET_INTEGRITY */) | 8 | 4;
     if (flags & 0x20 /* NTLMSSP_NEGOTIATE_SEAL */) ret |= 0x10 | (stage1 ? 0u : 0x20000u) | 8 | 4;
     return ret;
@@ -2026,17 +2029,18 @@ SECURITY_STATUS query_attr(SecHandle *h, ULONG attr, void *buf, bool wide)
     ctx_ref c = get_ctx(h);
     if (!c) return SEC_E_INVALID_HANDLE;
     if (!buf) return SEC_E_INVALID_PARAMETER;
-    bool is_ntlm = false, is_done = false;
+    bool is_ntlm = false, is_done = false, is_server = false;
     {
         tt::ScopedLock l(c->lock);
         is_ntlm = c->ntlm;
         is_done = c->done;
+        is_server = c->ntlm_server;
     }
     if (is_ntlm) {
         if (!is_done) return SEC_E_INVALID_HANDLE;
         if (attr == 0 /* SECPKG_ATTR_SIZES */) {
             if (!tt_mem_writable(buf, 16)) return SEC_E_INVALID_PARAMETER;
-            ULONG s[4] = { 2888, NTLM_SIG_SIZE, 0, NTLM_TRAILER_SIZE };
+            ULONG s[4] = { 2888, NTLM_SIG_SIZE, is_server ? 1u : 0u /* cbBlockSize: 1 on the server's side (Win11 26100) */, NTLM_TRAILER_SIZE };
             memcpy(buf, s, sizeof s);
             return SEC_E_OK;
         }

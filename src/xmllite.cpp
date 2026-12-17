@@ -1010,6 +1010,8 @@ class XmlReaderObj final : public tt::Com<XmlReaderObj, IXmlReader_> {
         read_state_ = XMLREADSTATE_Error;
         last_error_ = hr;
         clear_node();
+        node_line_ = line_;   /* Win11: GetLineNumber/Position report where the scanner failed */
+        node_col_ = col_;
         return hr;
     }
 
@@ -2184,11 +2186,14 @@ public:
         if (!pwszLocalName) return E_INVALIDARG_;
         std::u16string pref, loc, ns;
         if (!read_guest_wstr_xl(pwszLocalName, loc) || loc.empty()) return E_INVALIDARG_;
-        if (HRESULT hr_out = check_writable(); FAILED(hr_out)) return hr_out;
+        if (HRESULT hr_out = check_output(); FAILED(hr_out)) return hr_out;
         if (pwszPrefix && !read_guest_wstr_xl(pwszPrefix, pref)) return E_INVALIDARG_;
         if (pwszNamespaceUri && !read_guest_wstr_xl(pwszNamespaceUri, ns)) return E_INVALIDARG_;
         if (!is_valid_ncname(loc)) return WC_E_NAMECHARACTER_;
         if (!pref.empty() && !is_valid_ncname(pref)) return WC_E_NAMECHARACTER_;
+        /* the names are checked before the writer's state: a bad name is WC_E_NAMECHARACTER even after an invalid
+         * action, and leaves the writer usable (Win11 26100) */
+        if (HRESULT hr_out = check_writable(); FAILED(hr_out)) return hr_out;
         if (ns == u"http://www.w3.org/2000/xmlns/") {
             if (!pwszPrefix) return WR_E_XMLNSPREFIXDECLARATION_;
             if (!pref.empty()) return WR_E_XMLNSURIDECLARATION_;
@@ -2233,8 +2238,9 @@ public:
 
     HRESULT WINAPI WriteEndElement() override
     {
+        if (HRESULT hr_out = check_output(); FAILED(hr_out)) return hr_out;
+        if (stack_.empty()) return E_INVALIDARG_;   /* before the writer's state (Win11 26100) */
         if (HRESULT hr_out = check_writable(); FAILED(hr_out)) return hr_out;
-        if (stack_.empty()) return E_INVALIDARG_;
         Elem e = std::move(stack_.back());
         stack_.pop_back();
         ns_stack_.resize(e.ns_base);
@@ -2255,8 +2261,9 @@ public:
 
     HRESULT WINAPI WriteFullEndElement() override
     {
+        if (HRESULT hr_out = check_output(); FAILED(hr_out)) return hr_out;
+        if (stack_.empty()) return E_INVALIDARG_;   /* before the writer's state (Win11 26100) */
         if (HRESULT hr_out = check_writable(); FAILED(hr_out)) return hr_out;
-        if (stack_.empty()) return E_INVALIDARG_;
         close_start_tag_if_open();
         Elem e = std::move(stack_.back());
         stack_.pop_back();
@@ -2271,13 +2278,16 @@ public:
     HRESULT WINAPI WriteAttributeString(const WCHAR *pwszPrefix, const WCHAR *pwszLocalName,
                                         const WCHAR *pwszNamespaceUri, const WCHAR *pwszValue) override
     {
-        if (HRESULT hr_out = check_writable(); FAILED(hr_out)) return hr_out;
-        if (!start_tag_open_) return fail_action();
+        if (HRESULT hr_out = check_output(); FAILED(hr_out)) return hr_out;
         std::u16string pref, loc, ns, val;
         if (pwszPrefix && !read_guest_wstr_xl(pwszPrefix, pref)) return E_INVALIDARG_;
         if (pwszLocalName && !read_guest_wstr_xl(pwszLocalName, loc)) return E_INVALIDARG_;
         if (pwszNamespaceUri && !read_guest_wstr_xl(pwszNamespaceUri, ns)) return E_INVALIDARG_;
         if (pwszValue && !read_guest_wstr_xl(pwszValue, val)) return E_INVALIDARG_;
+        /* names before the writer's state (Win11 26100: "1bad" outside a start tag is WC_E_NAMECHARACTER) */
+        if ((!loc.empty() && !is_valid_ncname(loc)) || (!pref.empty() && !is_valid_ncname(pref))) return WC_E_NAMECHARACTER_;
+        if (HRESULT hr_out = check_writable(); FAILED(hr_out)) return hr_out;
+        if (!start_tag_open_) return fail_action();
 
         static const std::u16string kXmlnsUri = u"http://www.w3.org/2000/xmlns/";
         static const std::u16string kXmlUri   = u"http://www.w3.org/XML/1998/namespace";
@@ -2515,6 +2525,8 @@ public:
 
     HRESULT WINAPI WriteCharEntity(WCHAR wch) override
     {
+        if (HRESULT hr_out = check_output(); FAILED(hr_out)) return hr_out;
+        if (!is_valid_xml_char_u16(wch)) return WC_E_XMLCHARACTER_;   /* before the writer's state (Win11 26100) */
         if (HRESULT hr_out = check_writable(); FAILED(hr_out)) return hr_out;
         if (conformance_ == XMLCONF_Document && stack_.empty()) return fail_action();
         close_start_tag_if_open();

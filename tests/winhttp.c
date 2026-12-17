@@ -48,7 +48,7 @@ static void sync_tests(void)
     WCHAR wbuf[128];
 
     HINTERNET r = get(c, L"GET", L"/hello");
-    CHECK(!WinHttpReceiveResponse(r, NULL) && GetLastError() == ERROR_WINHTTP_CANNOT_CALL_BEFORE_SEND, "receive before send");
+    CHECK(!WinHttpReceiveResponse(r, NULL) && GetLastError() == ERROR_WINHTTP_INCORRECT_HANDLE_STATE, "receive before send (Win11 26100)");
     CHECK(WinHttpAddRequestHeaders(r, L"X-One: 1\r\nX-Two: 2", (DWORD)-1, WINHTTP_ADDREQ_FLAG_ADD), "add headers");
     CHECK(WinHttpSendRequest(r, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0), "send");
     CHECK(WinHttpReceiveResponse(r, NULL), "receive");

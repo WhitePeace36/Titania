@@ -411,7 +411,7 @@ static void crack_tests(void)
 
         /* InternetCanonicalizeUrlW: WCHAR count and ICU_NO_ENCODE UTF-16 fidelity */
         const WCHAR *raw_u = L"https://example.com/caf\x00E9 bar";
-        const WCHAR *esc_u = L"https://example.com/caf%C3%A9%20bar";
+        const WCHAR *esc_u = L"https://example.com/caf%E9%20bar";   /* U+00E9 as one byte (Win11 26100: U+00FC is %FC) */
         WCHAR tiny[1] = { 0 };
         DWORD clen = 1;
         SetLastError(0);

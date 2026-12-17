@@ -49,10 +49,11 @@ public:
     {
         if (!unk || !cookie) return E_INVALIDARG;
         *cookie = 0;
+        (void)iid;   /* as Windows: the object is kept, not the interface; GetInterfaceFromGlobal asks it for the IID it wants */
         IStream_ *s = nullptr;
         HRESULT hr = ole32<create_stream_t>("CreateStreamOnHGlobal")(nullptr, TRUE, &s);
         if (hr < 0) return hr;
-        hr = ole32<marshal_t>("CoMarshalInterface")(s, iid, unk, MSHCTX_INPROC, nullptr, MSHLFLAGS_TABLESTRONG);
+        hr = ole32<marshal_t>("CoMarshalInterface")(s, IID_IUnknown, unk, MSHCTX_INPROC, nullptr, MSHLFLAGS_TABLESTRONG);
         if (hr < 0) { s->Release(); return hr; }
         {
             tt::ScopedLock l(lock);
