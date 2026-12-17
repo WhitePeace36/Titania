@@ -320,6 +320,7 @@ static WINAPI BOOL tt_LookupAccountSidA(const char *sys, const void *sid, char *
     WCHAR wn[256], wd[256]; DWORD a = 256, b = 256; int t = 0;
     if (!tt_LookupAccountSidW(NULL, sid, wn, &a, wd, &b, &t)) return FALSE;
     char *un = tt_w2acp(wn, -1), *ud = tt_w2acp(wd, -1);
+    if (!un || !ud) { free(un); free(ud); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     DWORD ln = (DWORD)strlen(un), ld = (DWORD)strlen(ud);
     bool small = *nlen < ln + 1 || *dlen < ld + 1;   /* as the W one: both sizes, nothing written */
     if (small) { *nlen = ln + 1; *dlen = ld + 1; }
@@ -338,7 +339,9 @@ WINAPI BOOL tt_sec::tt_LookupAccountNameW(const WCHAR *sys, const WCHAR *acct, v
     if (!acct || !*acct) {
         s = user_sid(); s.b[1] = 4; d = host.c_str(); t = 3 /* SidTypeDomain */; ok = true;
     } else {
-        char *a = tt_w2u(acct, -1), *bs = strrchr(a, '\\');
+        char *a = tt_w2u(acct, -1);
+        if (!a) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        char *bs = strrchr(a, '\\');
         const char *name = bs ? bs + 1 : a;
         std::string dom_pref = bs ? std::string(a, (size_t)(bs - a)) : std::string();
         auto dom_ok = [&](const char *expected) {
@@ -378,11 +381,13 @@ static WINAPI BOOL tt_LookupAccountNameA(const char *sys, const char *acct, void
     if (!is_local_sys_u8(sys)) { tt_set_last_error(1722 /* RPC_S_SERVER_UNAVAILABLE */); return FALSE; }
     if (!slen || !dlen) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     WCHAR *wa = acct ? tt_acp2w(acct, -1) : NULL, wd[256] = { 0 }; DWORD wl = 256; int t = 0;
+    if (acct && !wa) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     BOOL ok = tt_sec::tt_LookupAccountNameW(NULL, wa, sid, slen, wd, &wl, &t);
     free(wa);
     bool small = !ok && tt_get_last_error() == ERROR_INSUFFICIENT_BUFFER;
     if (!ok && !small) return FALSE;
     char *ud = tt_w2acp(wd, -1);
+    if (!ud) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     DWORD ld = (DWORD)strlen(ud);
     if (!dom || *dlen < ld + 1) { *dlen = ld + 1; small = true; }
     else { memcpy(dom, ud, ld + 1); *dlen = small ? ld + 1 : ld; }

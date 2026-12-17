@@ -40,23 +40,23 @@ template <class C> struct str_src {
 };
 struct file_src {
     void *f; size_t pos = 0;
-    int get() { static int (CDECL *g)(void *); if (!g) g = crt<int (CDECL *)(void *)>("fgetc"); int c = g(f); pos++; return c; }
-    void unget(int c) { static int (CDECL *u)(int, void *); if (!u) u = crt<int (CDECL *)(int, void *)>("ungetc"); pos--; if (c != EOF_) u(c, f); }
+    int get() { static int (CDECL *g)(void *) = crt<int (CDECL *)(void *)>("fgetc"); int c = g(f); pos++; return c; }
+    void unget(int c) { static int (CDECL *u)(int, void *) = crt<int (CDECL *)(int, void *)>("ungetc"); pos--; if (c != EOF_) u(c, f); }
 };
 struct wfile_src {
     void *f; size_t pos = 0;
-    int get() { static unsigned short (CDECL *g)(void *); if (!g) g = crt<unsigned short (CDECL *)(void *)>("fgetwc"); unsigned short c = g(f); pos++; return c == 0xFFFF ? EOF_ : c; }
-    void unget(int c) { static unsigned short (CDECL *u)(unsigned short, void *); if (!u) u = crt<unsigned short (CDECL *)(unsigned short, void *)>("ungetwc"); pos--; if (c != EOF_) u((unsigned short)c, f); }
+    int get() { static unsigned short (CDECL *g)(void *) = crt<unsigned short (CDECL *)(void *)>("fgetwc"); unsigned short c = g(f); pos++; return c == 0xFFFF ? EOF_ : c; }
+    void unget(int c) { static unsigned short (CDECL *u)(unsigned short, void *) = crt<unsigned short (CDECL *)(unsigned short, void *)>("ungetwc"); pos--; if (c != EOF_) u((unsigned short)c, f); }
 };
 struct con_src {
     size_t pos = 0;
-    int get() { static int (CDECL *g)(void); if (!g) g = crt<int (CDECL *)(void)>("_getche"); int c = g(); pos++; return c; }
-    void unget(int c) { static int (CDECL *u)(int); if (!u) u = crt<int (CDECL *)(int)>("_ungetch"); pos--; if (c != EOF_) u(c); }
+    int get() { static int (CDECL *g)(void) = crt<int (CDECL *)(void)>("_getche"); int c = g(); pos++; return c; }
+    void unget(int c) { static int (CDECL *u)(int) = crt<int (CDECL *)(int)>("_ungetch"); pos--; if (c != EOF_) u(c); }
 };
 struct wcon_src {
     size_t pos = 0;
-    int get() { static unsigned short (CDECL *g)(void); if (!g) g = crt<unsigned short (CDECL *)(void)>("_getwche"); unsigned short c = g(); pos++; return c == 0xFFFF ? EOF_ : c; }
-    void unget(int c) { static unsigned short (CDECL *u)(unsigned short); if (!u) u = crt<unsigned short (CDECL *)(unsigned short)>("_ungetwch"); pos--; if (c != EOF_) u((unsigned short)c); }
+    int get() { static unsigned short (CDECL *g)(void) = crt<unsigned short (CDECL *)(void)>("_getwche"); unsigned short c = g(); pos++; return c == 0xFFFF ? EOF_ : c; }
+    void unget(int c) { static unsigned short (CDECL *u)(unsigned short) = crt<unsigned short (CDECL *)(unsigned short)>("_ungetwch"); pos--; if (c != EOF_) u((unsigned short)c); }
 };
 
 bool is_space(int c) { return c == ' ' || (c >= 9 && c <= 13); }

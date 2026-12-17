@@ -22,7 +22,7 @@
 
 namespace {
 template <class F> F crt(const char *n) { return (F)tt_builtin_lookup("msvcrt", n); }
-int *crt_errno() { static int *(CDECL *f)(void); if (!f) f = crt<int *(CDECL *)(void)>("_errno"); return f(); }
+int *crt_errno() { static auto f = crt<int *(CDECL *)(void)>("_errno"); return f(); }
 int fail(int e) { *crt_errno() = e; return e; }
 constexpr int EINVAL_ = 22, ERANGE_ = 34, EDOM_ = 33;
 /* domain and range errors set the CRT's errno as the UCRT does */

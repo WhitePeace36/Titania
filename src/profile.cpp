@@ -105,7 +105,7 @@ static ws win_path(const ws &name)
 static std::string cache_key(const ws &full)
 {
     typedef DWORD (WINAPI *gfpn_t)(LPCWSTR, DWORD, LPWSTR, LPWSTR *);
-    static gfpn_t gfpn; if (!gfpn) gfpn = (gfpn_t)tt_builtin_lookup("kernel32", "GetFullPathNameW");
+    static gfpn_t gfpn = (gfpn_t)tt_builtin_lookup("kernel32", "GetFullPathNameW");
     WCHAR buf[1024];
     DWORD n = gfpn ? gfpn((LPCWSTR)full.c_str(), 1024, buf, nullptr) : 0;
     ws abs = n && n < 1024 ? ws((const char16_t *)buf, n) : full;
@@ -955,7 +955,7 @@ static WINAPI BOOL tt_WriteProfileSectionA(LPCSTR sec, LPCSTR list) { return tt_
 static WINAPI BOOL tt_GetVolumeInformationA(LPCSTR root, LPSTR name, DWORD nl, DWORD *serial, DWORD *maxc, DWORD *flags, LPSTR fs, DWORD fl)
 {
     typedef BOOL (WINAPI *gvi_t)(LPCWSTR, LPWSTR, DWORD, DWORD *, DWORD *, DWORD *, LPWSTR, DWORD);
-    static gvi_t gvi; if (!gvi) gvi = (gvi_t)tt_builtin_lookup("kernel32", "GetVolumeInformationW");
+    static gvi_t gvi = (gvi_t)tt_builtin_lookup("kernel32", "GetVolumeInformationW");
     ws r = from_a(root);
     WCHAR wn[MAX_PATH + 1] = {}, wf[MAX_PATH + 1] = {};
     if (!gvi((LPCWSTR)(root ? r.c_str() : nullptr), wn, MAX_PATH + 1, serial, maxc, flags, wf, MAX_PATH + 1)) return FALSE;
@@ -981,7 +981,7 @@ static WINAPI BOOL tt_VerifyVersionInfoA(void *v, DWORD t, ULONGLONG c)
     w.product = a->product;
     w.reserved = a->reserved;
     typedef BOOL (WINAPI *vvi_t)(void *, DWORD, ULONGLONG);
-    static vvi_t f; if (!f) f = (vvi_t)tt_builtin_lookup("kernel32", "VerifyVersionInfoW");
+    static vvi_t f = (vvi_t)tt_builtin_lookup("kernel32", "VerifyVersionInfoW");
     return f ? f(&w, t, c) : TRUE;
 }
 

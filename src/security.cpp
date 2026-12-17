@@ -1159,6 +1159,7 @@ static WINAPI BOOL tt_LookupPrivilegeValueW(const WCHAR *sys, const WCHAR *name,
     luid[0] = luid[1] = 0;   /* Windows clears the LUID on failure too */
     if (!name || !*name) { tt_set_last_error(1313 /* ERROR_NO_SUCH_PRIVILEGE */); return FALSE; }
     char *n = tt_w2u(name, -1);
+    if (!n) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     for (DWORD i = 2; i < sizeof priv_names / sizeof priv_names[0]; i++)
         if (!strcasecmp(n, priv_names[i])) { free(n); luid[0] = i; tt_set_last_error(0); return TRUE; }
     free(n);

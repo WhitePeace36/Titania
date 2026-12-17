@@ -496,6 +496,7 @@ static WINAPI BOOL tt_AddConditionalAce(ACL_ *acl, DWORD rev, DWORD flags, UCHAR
     (void)rev;
     if (!acl || !sid_valid(sid) || !cnd || !(type == 9 || type == 0xA || type == 0xD || type == 0xE) || (flags & ~0xDFu)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     char *u = tt_w2u(cnd, -1);
+    if (!u) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     std::vector<BYTE> bin;
     const char *p = u, *e = u + strlen(u);
     bool ok = cond::compile(p, e, bin);

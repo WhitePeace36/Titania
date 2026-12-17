@@ -705,7 +705,7 @@ typedef struct { ULONGLONG ReadOperationCount, WriteOperationCount, OtherOperati
 static WINAPI BOOL tt_GetProcessIoCounters(HANDLE h, IO_COUNTERS *io)
 {
     typedef DWORD (WINAPI *gpi_t)(HANDLE);
-    static gpi_t gpi; if (!gpi) gpi = (gpi_t)tt_builtin_lookup("kernel32", "GetProcessId");
+    static gpi_t gpi = (gpi_t)tt_builtin_lookup("kernel32", "GetProcessId");
     DWORD pid = h == (HANDLE)(LONG_PTR)-1 ? (DWORD)getpid() : gpi(h);
     if (!pid) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!io) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
