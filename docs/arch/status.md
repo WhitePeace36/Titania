@@ -140,10 +140,10 @@
   other processes").
 
 **Not yet implemented** (priority order for running real games and desktop apps):
-1. comctl32 list view groups and DirectWrite/D2D1 features (sprite batches, SVG, ink, image sources) WPF / paint.net may need.
+1. DirectWrite/D2D1 features (sprite batches, SVG, ink, image sources) WPF / paint.net may need.
 2. PipeWire route volume for hardware sinks (volume is the node's `Props` today).
-4. GL in child windows at their offset, `WGL_ARB_pbuffer`.
-5. Cross-process windows, the rest: custom cursor images and IME over an embedded child, GDI on
+3. GL in child windows at their offset, `WGL_ARB_pbuffer`.
+4. Cross-process windows, the rest: custom cursor images and IME over an embedded child, GDI on
    another process's window; DirectComposition effects, animations and cross-process surfaces
    (`CreateSurfaceFromHandle`, WebView2's visual hosting); see [COMPAT.md](../COMPAT.md).
 6. Host-frame DWARF unwinding ([process.md](process.md)), ntsync backend ([sync.md](sync.md)), libdecor fallback for

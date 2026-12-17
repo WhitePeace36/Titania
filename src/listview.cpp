@@ -17,6 +17,9 @@
  * NM_RETURN / NM_SETFOCUS / NM_KILLFOCUS and NM_CUSTOMDRAW (item and subitem stages, colors).
  * Painting: images through the image lists, text with ellipses, selection, focus rectangle, grid
  * lines, check boxes.
+ * Groups (LVM_*GROUP*, LVIF_GROUPID): group view in the report and icon views (not list view, like
+ * Windows) lays each shown group out as a header band over its items; collapsed, hidden and empty
+ * groups and ungrouped items take no room; a click on a collapsible header opens or closes it.
  */
 #include "ui.h"
 #include "nls.h"
@@ -415,11 +418,31 @@ enum { LVN_ITEMCHANGING = -100, LVN_ITEMCHANGED = -101, LVN_INSERTITEM = -102, L
        LVN_BEGINDRAG = -109, LVN_BEGINRDRAG = -111, LVN_ITEMACTIVATE = -114, LVN_GETDISPINFOA = -150, LVN_GETDISPINFOW = -177, LVN_KEYDOWN = -155,
        LVN_BEGINLABELEDITA = -105, LVN_ENDLABELEDITA = -106, LVN_BEGINLABELEDITW = -175, LVN_ENDLABELEDITW = -176 };
 struct LVINSERTMARK_ { UINT cbSize; DWORD dwFlags; int iItem; DWORD dwReserved; };
+/* groups (LVGROUP is Unicode only); the Vista+ fields exist only when cbSize covers the whole struct */
+struct LVGROUP_ {
+    UINT cbSize, mask; void *pszHeader; int cchHeader; void *pszFooter; int cchFooter; int iGroupId; UINT stateMask, state, uAlign;
+    void *pszSubtitle; UINT cchSubtitle; void *pszTask; UINT cchTask; void *pszDescriptionTop; UINT cchDescriptionTop;
+    void *pszDescriptionBottom; UINT cchDescriptionBottom; int iTitleImage, iExtendedImage, iFirstItem; UINT cItems; void *pszSubsetTitle; UINT cchSubsetTitle;
+};
+constexpr size_t LVGROUP_V5 = offsetof(LVGROUP_, uAlign) + sizeof(UINT);   /* LVGROUP_V5_SIZE */
+static_assert(sizeof(LVGROUP_) == (sizeof(void *) == 8 ? 152 : 96) && LVGROUP_V5 == (sizeof(void *) == 8 ? 52 : 40), "LVGROUP layout");
+struct LVGROUPMETRICS_ { UINT cbSize, mask, Left, Top, Right, Bottom; COLORREF crLeft, crTop, crRight, crBottom, crHeader, crFooter; };
+static_assert(sizeof(LVGROUPMETRICS_) == 48, "LVGROUPMETRICS layout");
+enum { LVIF_GROUPID = 0x100, I_GROUPIDCALLBACK = -1, I_GROUPIDNONE = -2 };
+enum { LVGF_HEADER = 1, LVGF_FOOTER = 2, LVGF_STATE = 4, LVGF_ALIGN = 8, LVGF_GROUPID = 0x10, LVGF_SUBTITLE = 0x100, LVGF_TASK = 0x200,
+       LVGF_DESCRIPTIONTOP = 0x400, LVGF_DESCRIPTIONBOTTOM = 0x800, LVGF_TITLEIMAGE = 0x1000, LVGF_EXTENDEDIMAGE = 0x2000, LVGF_ITEMS = 0x4000 };
+enum { LVGS_COLLAPSED = 1, LVGS_HIDDEN = 2, LVGS_NOHEADER = 4, LVGS_COLLAPSIBLE = 8 };
+enum { LVGMF_BORDERSIZE = 1, LVGMF_BORDERCOLOR = 2, LVGMF_TEXTCOLOR = 4 };
+typedef int (WINAPI *group_compare_t)(int, int, void *);   /* PFNLVGROUPCOMPARE: application code */
 constexpr UINT_PTR EDIT_TIMER = 0x7F11;
 enum { NM_CLICK = -2, NM_DBLCLK = -3, NM_RETURN = -4, NM_RCLICK = -5, NM_RDBLCLK = -6, NM_SETFOCUS = -7, NM_KILLFOCUS = -8, NM_CUSTOMDRAW = -12 };
 
 struct lv_sub { std::u16string text; bool cb = false; int image = 0; };
-struct lv_item { std::u16string text; bool cb = false; int image = 0; LPARAM lparam = 0; UINT state = 0; int indent = 0; std::vector<lv_sub> subs; POINT pos = { 0, 0 }; bool placed = false; };
+struct lv_item { std::u16string text; bool cb = false; int image = 0; LPARAM lparam = 0; UINT state = 0; int indent = 0; int group = I_GROUPIDNONE; std::vector<lv_sub> subs; POINT pos = { 0, 0 }; bool placed = false; };
+struct lv_group { int id = 0; UINT state = 0, align = 0; int title_image = -1, ext_image = -1; std::u16string header, footer, subtitle, task, desc_top, desc_bottom; };
+/* the group view layout in document coordinates: empty rects for items and groups not shown; for report
+ * views only the rows (top, bottom) count, the columns give x */
+struct lv_layout { std::vector<RECT> item, group; int key[5] = {}; };
 struct lv_col { std::u16string text; int fmt = 0, cx = 0, sub = 0, image = -1; };
 struct listview : tt::ctl_base {
     HWND hwnd, header = nullptr;
@@ -440,6 +463,10 @@ struct listview : tt::ctl_base {
     HWND edit = nullptr; int edit_item = -1, click_item = -1;   /* label editing; a click on the selected label starts it */
     LVINSERTMARK_ mark_im = { sizeof(LVINSERTMARK_), 0, -1, 0 };
     COLORREF mark_color = 0;
+    std::vector<lv_group> groups;      /* LVM_INSERTGROUP order */
+    bool group_view = false, gl_dirty = true;
+    lv_layout gl;
+    LVGROUPMETRICS_ gm = { sizeof(LVGROUPMETRICS_), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
 };
 DWORD lv_style(listview *v) { return style_of(v->hwnd); }
 int view(listview *v) { return (int)(lv_style(v) & LVS_TYPEMASK); }
@@ -567,9 +594,76 @@ int list_col_width(listview *v)
 SIZE icon_spacing(listview *v) { SIZE s = il_size(v->il[0]); int cx = s.cx > 32 ? s.cx + 43 : 75, cy = s.cy > 32 ? s.cy + 43 : 75; (void)v; return { cx, cy }; }
 int rows_per_column(listview *v) { RECT c; client_rect(v->hwnd, &c); int n = (c.bottom - c.top) / row_height(v); return n > 0 ? n : 1; }
 int cells_per_row(listview *v, int cw) { RECT c; client_rect(v->hwnd, &c); int n = (c.right - c.left) / (cw > 0 ? cw : 1); return n > 0 ? n : 1; }
+/* ---- group view: groups in their order, each a header band and its items; list views show no groups */
+bool grouped(listview *v) { return v->group_view && !owner_data(v) && view(v) != LV_LIST; }
+int group_index(listview *v, int id) { for (size_t k = 0; k < v->groups.size(); k++) if (v->groups[k].id == id) return (int)k; return -1; }
+int group_header_h(listview *v) { return lv_font_height(v) + 10; }
+int group_w(listview *v) { RECT c; client_rect(v->hwnd, &c); int t = view(v) == LV_REPORT ? total_width(v) : 0; return t > c.right ? t : (int)c.right; }
+const lv_layout &glayout(listview *v)
+{
+    int vw = view(v), rh = row_height(v), hh = group_header_h(v);
+    SIZE cell = vw == LV_REPORT ? SIZE{ 0, rh } : vw == LV_SMALLICON ? SIZE{ list_col_width(v), rh } : icon_spacing(v);   /* may call back */
+    RECT c; client_rect(v->hwnd, &c);
+    lv_layout &L = v->gl;
+    int key[5] = { vw, (int)cell.cx, (int)cell.cy, vw == LV_REPORT ? 0 : (int)c.right, hh };
+    size_t n = v->items.size(), ng = v->groups.size();
+    if (!v->gl_dirty && L.item.size() == n && L.group.size() == ng && !memcmp(key, L.key, sizeof key)) return L;
+    memcpy(L.key, key, sizeof key); v->gl_dirty = false;
+    L.item.assign(n, RECT{}); L.group.assign(ng, RECT{});
+    /* bucket the items by group (in item order) through the ids sorted once */
+    std::vector<std::pair<int, int>> ids(ng);
+    for (size_t g = 0; g < ng; g++) ids[g] = { v->groups[g].id, (int)g };
+    std::sort(ids.begin(), ids.end());
+    std::vector<int> gi(n, -1), start(ng + 1, 0);
+    for (size_t k = 0; k < n; k++) {
+        auto it = std::lower_bound(ids.begin(), ids.end(), std::make_pair(v->items[k].group, -1));
+        if (it != ids.end() && it->first == v->items[k].group) { gi[k] = it->second; start[(size_t)it->second + 1]++; }
+    }
+    for (size_t g = 0; g < ng; g++) start[g + 1] += start[g];
+    std::vector<int> order((size_t)start[ng]), fill(start.begin(), start.end() - 1);
+    for (size_t k = 0; k < n; k++) if (gi[k] >= 0) order[(size_t)fill[(size_t)gi[k]]++] = (int)k;
+    int per = cell.cx > 0 && c.right / cell.cx > 0 ? (int)(c.right / cell.cx) : 1, y = 0;
+    for (size_t g = 0; g < ng; g++) {
+        const lv_group &gr = v->groups[g];
+        int first = start[g], num = start[g + 1] - first, top = y;
+        if (!num || (gr.state & LVGS_HIDDEN)) continue;   /* empty groups are not shown */
+        if (!(gr.state & LVGS_NOHEADER)) y += hh;
+        if (!(gr.state & LVGS_COLLAPSED)) {
+            for (int j = 0; j < num; j++) {
+                int x = vw == LV_REPORT ? 0 : (j % per) * cell.cx, yy = y + (vw == LV_REPORT ? j : j / per) * cell.cy;
+                L.item[(size_t)order[(size_t)(first + j)]] = { x, yy, x + cell.cx, yy + cell.cy };
+            }
+            y += (vw == LV_REPORT ? num : (num + per - 1) / per) * cell.cy;
+        }
+        L.group[g] = { 0, top, 0, y };
+    }
+    return L;
+}
+/* the document's height in group view */
+int glayout_h(const lv_layout &L) { int h = 0; for (const RECT &r : L.group) if (r.bottom > h) h = r.bottom; return h; }
+/* a group's whole band (header and items) in client coordinates; false when it is not shown */
+bool group_band(listview *v, int gi, RECT *out)
+{
+    if (!grouped(v) || gi < 0) return false;
+    const lv_layout &L = glayout(v);
+    if (v->dead || (size_t)gi >= L.group.size() || (size_t)gi >= v->groups.size()) return false;
+    RECT d = L.group[(size_t)gi];
+    if (d.bottom <= d.top) return false;
+    int dy = header_height(v) - v->yoff;
+    *out = { -v->xoff, d.top + dy, group_w(v) - v->xoff, d.bottom + dy };
+    return true;
+}
 /* the whole item (LVIR_BOUNDS) in client coordinates */
 RECT bounds(listview *v, int i)
 {
+    if (grouped(v)) {
+        const lv_layout &L = glayout(v);
+        if (v->dead || !valid(v, i) || (size_t)i >= L.item.size()) return {};
+        RECT r = L.item[(size_t)i];
+        if (view(v) == LV_REPORT) { r.left = 0; r.right = total_width(v); }
+        int dy = header_height(v) - v->yoff;
+        return { r.left - v->xoff, r.top + dy, r.right - v->xoff, r.bottom + dy };
+    }
     switch (view(v)) {
     case LV_REPORT: { int rh = row_height(v), y = header_height(v) + (i - v->top) * rh; return { -v->xoff, y, total_width(v) - v->xoff, y + rh }; }
     case LV_LIST: { int rows = rows_per_column(v), cw = list_col_width(v), rh = row_height(v); int c = i / rows - v->top, r = i % rows; return { c * cw, r * rh, c * cw + cw, r * rh + rh }; }
@@ -633,15 +727,19 @@ int hittest(listview *v, POINT pt, UINT *flags, int *sub, bool subitem_msg = fal
         }
         if (col < 0) { *sub = -1; *flags = LVHT_NOWHERE; return -1; }
         int hh = header_height(v), rh = row_height(v), n = count(v);
-        int dy = pt.y - hh;
+        int dy = pt.y - hh, row = -1;
         *sub = col;
-        if (dy < 0) {
+        if (grouped(v)) {   /* the rows of shown items */
+            for (int i = 0; i < n && row < 0; i++) { RECT b = bounds(v, i); if (v->dead) break; if (pt.y >= b.top && pt.y < b.bottom) row = i; }
+            n = count(v);
+        } else if (dy < 0) {
             int above = dy / rh;
             if (v->top == 0 && above <= -2) { *flags = LVHT_ONITEMLABEL; return above; }
             *flags = LVHT_NOWHERE;
             return -1;
+        } else {
+            row = v->top + dy / rh;
         }
-        int row = v->top + dy / rh;
         if (row >= 0 && row < n) {
             if (col == 0) {
                 RECT b = bounds(v, row), st = { part(v, row, 1).left - state_w(v), b.top, part(v, row, 1).left, b.bottom };
@@ -664,7 +762,7 @@ int hittest(listview *v, POINT pt, UINT *flags, int *sub, bool subitem_msg = fal
     if (pt.x >= c.right) *flags |= LVHT_TORIGHT;
     if (*flags) return -1;
     int n = count(v), first = 0, last = n;
-    if (view(v) == LV_REPORT) { int rh = row_height(v); first = v->top + (pt.y - header_height(v)) / rh; last = first + 1; if (first >= n) first = last = n; }
+    if (view(v) == LV_REPORT && !grouped(v)) { int rh = row_height(v); first = v->top + (pt.y - header_height(v)) / rh; last = first + 1; if (first >= n) first = last = n; }
     for (int i = first; i < last && i < n; i++) {
         RECT b = bounds(v, i);
         if (!pt_in(b, pt)) continue;
@@ -709,7 +807,16 @@ void update_scroll(listview *v)
     RECT c; client_rect(v->hwnd, &c);
     int n = count(v);
     SCROLLINFO_ vs = { sizeof vs, 0x7, 0, 0, 0, 0, 0 }, hs = vs;
-    switch (view(v)) {
+    switch (grouped(v) ? -1 : view(v)) {
+    case -1: {   /* group view: pixels, below the column header in report view */
+        int maxy = glayout_h(glayout(v)), maxx = view(v) == LV_REPORT ? total_width(v) : (int)c.right, ph = c.bottom - header_height(v);
+        if (v->dead) { v->in_scroll = false; return; }
+        if (v->yoff > maxy - ph) v->yoff = maxy - ph > 0 ? maxy - ph : 0;   /* a group closed or emptied */
+        if (v->xoff > maxx - c.right) v->xoff = maxx - c.right > 0 ? maxx - c.right : 0;
+        vs.nMax = maxy ? maxy - 1 : 0; vs.nPage = (UINT)(ph > 0 ? ph : 1); vs.nPos = v->yoff;
+        hs.nMax = maxx ? maxx - 1 : 0; hs.nPage = (UINT)(c.right > 0 ? c.right : 1); hs.nPos = v->xoff;
+        break;
+    }
     case LV_REPORT: {
         int pp = per_page(v);
         if (v->top > n - pp) v->top = n - pp > 0 ? n - pp : 0;
@@ -787,7 +894,7 @@ void ensure_visible(listview *v, int i, bool partial)
 {
     if (!valid(v, i)) return;
     RECT c; client_rect(v->hwnd, &c);
-    switch (view(v)) {
+    switch (grouped(v) ? -1 : view(v)) {
     case LV_REPORT: {
         int pp = per_page(v);
         if (i < v->top) scroll_to(v, i, v->xoff, v->yoff);
@@ -803,8 +910,9 @@ void ensure_visible(listview *v, int i, bool partial)
     }
     default: {
         RECT b = bounds(v, i);
-        int x = v->xoff, y = v->yoff;
-        if (b.top < 0) y += b.top; else if (b.bottom > c.bottom) y += b.bottom - c.bottom;
+        if (v->dead || b.bottom <= b.top) return;   /* in a collapsed or hidden group */
+        int x = v->xoff, y = v->yoff, t = header_height(v);
+        if (b.top < t) y += b.top - t; else if (b.bottom > c.bottom) y += b.bottom - c.bottom;
         if (b.left < 0) x += b.left; else if (b.right > c.right) x += b.right - c.right;
         scroll_to(v, v->top, x, y);
     }
@@ -918,6 +1026,7 @@ int insert_item(listview *v, const LVITEMW_ *li, bool ansi)
     LVITEMW_ copy = copy_base_lvitem(li);
     if (copy.mask & LVIF_STATE) { st = copy.state; has_state = true; copy.mask &= ~LVIF_STATE; }
     apply_item(v, it, &copy, ansi);
+    if (li->mask & LVIF_GROUPID) it.group = li->iGroupId;   /* read only with the flag: older LVITEMs end before iGroupId */
     if (has_state) {
         UINT non_sel = st & ~(UINT)(LVIS_FOCUSED | LVIS_SELECTED);
         if (non_sel & LVIS_STATEIMAGEMASK) it.state = (it.state & ~LVIS_STATEIMAGEMASK) | non_sel;
@@ -931,6 +1040,7 @@ int insert_item(listview *v, const LVITEMW_ *li, bool ansi)
         while (at < n) { int c = ci_compare(it.text, v->items[(size_t)at].text); if (desc ? c > 0 : c < 0) break; at++; }
     }
     v->items.insert(v->items.begin() + at, it);
+    v->gl_dirty = true;
     if (v->cached_list_cx == -2) v->cached_list_cx = -1;   /* inserted while list_col_width measures */
     if (v->cached_list_cx >= 0) {
         int vw = view(v);
@@ -962,7 +1072,7 @@ bool delete_item(listview *v, int i)
     if (v->dead || !valid(v, i)) return false;
     if (owner_data(v)) { v->od_state.erase(v->od_state.begin() + i); v->od_count--; }
     else v->items.erase(v->items.begin() + i);
-    v->cached_list_cx = -1;
+    v->cached_list_cx = -1; v->gl_dirty = true;
     shift_index(v->focus, i, -1); shift_index(v->mark, i, -1); shift_index(v->hot, i, -1);
     hd_winevent(v->hwnd, 0x8001 /* EVENT_OBJECT_DESTROY */, i + 1);
     update_scroll(v);
@@ -982,7 +1092,7 @@ bool delete_all(listview *v, bool in_ncdestroy = false)
         }
     }
     v->items.clear(); v->od_state.clear(); v->od_count = 0;
-    v->cached_list_cx = -1;
+    v->cached_list_cx = -1; v->gl_dirty = true;
     v->focus = v->mark = v->hot = -1; v->top = 0; v->xoff = v->yoff = 0;
     if (!v->dead) {
         update_scroll(v);
@@ -1020,6 +1130,7 @@ bool get_item(listview *v, LVITEMW_ *li, bool ansi)
         }
     }
     if (sub == 0 && (li->mask & LVIF_INDENT)) li->iIndent = owner_data(v) ? 0 : v->items[(size_t)i].indent;
+    if (li->mask & LVIF_GROUPID) li->iGroupId = owner_data(v) ? I_GROUPIDNONE : v->items[(size_t)i].group;
     return true;
 }
 bool set_item(listview *v, const LVITEMW_ *li, bool ansi)
@@ -1061,6 +1172,10 @@ bool set_item(listview *v, const LVITEMW_ *li, bool ansi)
         lv_notify(v, &nm.hdr, LVN_ITEMCHANGED);
         if (v->dead) return true;
     }
+    if ((li->mask & LVIF_GROUPID) && valid(v, i) && v->items[(size_t)i].group != li->iGroupId) {
+        v->items[(size_t)i].group = li->iGroupId; v->gl_dirty = true;
+        if (grouped(v)) { update_scroll(v); if (v->dead) return true; }
+    }
     if (li->mask & LVIF_STATE) { set_state(v, i, li->state, li->stateMask); if (v->dead) return true; }
     redraw(v);
     return true;
@@ -1078,6 +1193,7 @@ int next_item(listview *v, int start, UINT flags)
         for (int i = 0; i < n; i++) {
             if (i == start || !ok(i)) continue;
             RECT r = bounds(v, i);
+            if (r.bottom <= r.top) continue;   /* in a collapsed or hidden group */
             int dx = r.left - b.left, dy = r.top - b.top, d;
             if (flags & 0x100) { if (dy >= 0 || r.right <= b.left || r.left >= b.right) continue; d = -dy; }
             else if (flags & 0x200) { if (dy <= 0 || r.right <= b.left || r.left >= b.right) continue; d = dy; }
@@ -1330,6 +1446,24 @@ void paint_item(listview *v, HDC dc, int i, bool cd_items)
     }
     if (cd_items && (r & 0x10 /* CDRF_NOTIFYPOSTPAINT */)) { cd.nmcd.dwDrawStage = 0x10002 /* CDDS_ITEMPOSTPAINT */; cd.iSubItem = 0; cd.nmcd.rc = bounds(v, i); lv_notify(v, &cd.nmcd.hdr, NM_CUSTOMDRAW); }
 }
+/* group headers: the text in the header color (LVGMF_TEXTCOLOR) over a rule of the same color */
+void paint_groups(listview *v, gdi &g, const RECT &c)
+{
+    COLORREF col = (v->gm.mask & LVGMF_TEXTCOLOR) ? v->gm.crHeader : syscolor(26 /* COLOR_HOTLIGHT */);
+    int hh = group_header_h(v);
+    for (int k = 0; k < (int)v->groups.size(); k++) {
+        RECT b;
+        if (!group_band(v, k, &b)) { if (v->dead) return; continue; }
+        const lv_group &gr = v->groups[(size_t)k];
+        b.bottom = b.top + hh;
+        if ((gr.state & LVGS_NOHEADER) || b.bottom <= c.top || b.top >= c.bottom) continue;
+        UINT al = 0x20 | 0x4 | 0x800 | 0x8000;   /* DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS */
+        if (gr.align & 2 /* LVGA_HEADER_CENTER */) al |= 0x1; else if (gr.align & 4 /* LVGA_HEADER_RIGHT */) al |= 0x2;
+        g.fg(col);
+        g.text(gr.header, { b.left + 4, b.top, b.right - 4, b.bottom - 2 }, al);
+        g.line(b.left + 4, b.bottom - 2, b.right - 4, b.bottom - 1, col);
+    }
+}
 bool mark_rect(listview *v, RECT *out);
 void paint(listview *v, HDC dc, bool erase_bk = true)
 {
@@ -1345,19 +1479,21 @@ void paint(listview *v, HDC dc, bool erase_bk = true)
     if (v->dead) { g.mode(old_bk_mode); g.select(of); return; }
     if (!(r & 4 /* CDRF_SKIPDEFAULT */)) {
         int n = count(v), first = 0, last = n;
-        if (view(v) == LV_REPORT) { first = v->top; last = v->top + per_page(v) + 1; }
+        bool grp = grouped(v);
+        if (grp) { paint_groups(v, g, c); if (v->dead) { g.mode(old_bk_mode); g.select(of); return; } }
+        else if (view(v) == LV_REPORT) { first = v->top; last = v->top + per_page(v) + 1; }
         else if (view(v) == LV_LIST) { int rows = rows_per_column(v); first = v->top * rows; last = first + per_page(v) + rows; }
         if (last > n) last = n;
         for (int i = first; i < last; i++) {
             if (v->dead || !valid(v, i)) break;
             RECT b = bounds(v, i);
             if (v->dead || !valid(v, i)) break;
-            if (b.bottom <= c.top || b.top >= c.bottom) continue;
+            if (b.bottom <= c.top || b.top >= c.bottom || (grp && b.bottom <= b.top)) continue;
             if ((b.right > b.left) && (b.right <= c.left || b.left >= c.right)) continue;
             paint_item(v, dc, i, (r & 0x20 /* CDRF_NOTIFYITEMDRAW */) != 0);
             if (v->dead) break;
         }
-        if (!v->dead && view(v) == LV_REPORT && (v->ex & LVS_EX_GRIDLINES)) {
+        if (!v->dead && !grp && view(v) == LV_REPORT && (v->ex & LVS_EX_GRIDLINES)) {
             DWORD gc = syscolor(COLOR_BTNFACE);
             int rh = row_height(v), x = -v->xoff;
             for (int k : col_order(v)) { x += v->cols[(size_t)k].cx; g.line(x - 1, c.top, x, c.bottom, gc); }
@@ -1478,9 +1614,10 @@ void key(listview *v, WPARAM vk)
     int pp = per_page(v); if (pp < 1) pp = 1;
     bool multi = !(lv_style(v) & LVS_SINGLESEL), ctrl = key_down(0x11), shift = key_down(0x10);
     int vw = view(v);
+    bool rows = (vw == LV_REPORT && !grouped(v)) || vw == LV_LIST;   /* group view moves by position */
     switch (vk) {
-    case 0x26: nw = cur < 0 ? 0 : (vw == LV_REPORT || vw == LV_LIST ? cur - 1 : next_item(v, cur, 0x100)); break;   /* VK_UP */
-    case 0x28: nw = cur < 0 ? 0 : (vw == LV_REPORT || vw == LV_LIST ? cur + 1 : next_item(v, cur, 0x200)); break;   /* VK_DOWN */
+    case 0x26: nw = cur < 0 ? 0 : (rows ? cur - 1 : next_item(v, cur, 0x100)); if (nw < 0) nw = cur; break;   /* VK_UP */
+    case 0x28: nw = cur < 0 ? 0 : (rows ? cur + 1 : next_item(v, cur, 0x200)); if (nw < 0) nw = cur; break;   /* VK_DOWN */
     case 0x25: if (vw == LV_REPORT) { scroll_to(v, v->top, v->xoff - 20, v->yoff); return; } nw = cur < 0 ? 0 : (vw == LV_LIST ? cur - rows_per_column(v) : next_item(v, cur, 0x400)); break;
     case 0x27: if (vw == LV_REPORT) { scroll_to(v, v->top, v->xoff + 20, v->yoff); return; } nw = cur < 0 ? 0 : (vw == LV_LIST ? cur + rows_per_column(v) : next_item(v, cur, 0x800)); break;
     case 0x24: nw = 0; break;                                          /* VK_HOME */
@@ -1550,12 +1687,163 @@ bool sort_items(listview *v, compare_t cmp, LPARAM data, bool by_index)
     std::vector<lv_item> sorted; sorted.reserve(idx.size());
     for (int k : idx) sorted.push_back(std::move(v->items[(size_t)k]));
     v->items.swap(sorted);
+    v->gl_dirty = true;
     if (v->items.size() > 2000) v->cached_list_cx = -1;
     v->focus = -1;
     for (size_t k = 0; k < v->items.size(); k++) if (v->items[k].state & LVIS_FOCUSED) v->focus = (int)k;
     v->mark = v->focus;
     redraw(v);
     return true;
+}
+
+/* ------------------------------------------------------------------ groups */
+
+void groups_changed(listview *v) { v->gl_dirty = true; update_scroll(v); if (!v->dead) redraw(v); }
+/* the bytes of a caller's LVGROUP to use: the whole struct, the pre-Vista part (LVGROUP_V5_SIZE) or 0 (unusable) */
+size_t lvgroup_size(const void *p, bool write)
+{
+    UINT cb;
+    if (!p || !tt_mem_readable(p, sizeof cb)) return 0;
+    memcpy(&cb, p, sizeof cb);
+    size_t n = cb >= sizeof(LVGROUP_) ? sizeof(LVGROUP_) : cb >= LVGROUP_V5 ? LVGROUP_V5 : 0;
+    return n && (write ? tt_mem_writable(const_cast<void *>(p), n) : tt_mem_readable(p, n)) ? n : 0;
+}
+void apply_group(lv_group &gr, const LVGROUP_ &g, bool full)
+{
+    if (g.mask & LVGF_HEADER) gr.header = text_in(g.pszHeader, false);
+    if (g.mask & LVGF_FOOTER) gr.footer = text_in(g.pszFooter, false);
+    if (g.mask & LVGF_STATE) gr.state = (gr.state & ~g.stateMask) | (g.state & g.stateMask);
+    if (g.mask & LVGF_ALIGN) gr.align = g.uAlign;
+    if (!full) return;
+    if (g.mask & LVGF_SUBTITLE) gr.subtitle = text_in(g.pszSubtitle, false);
+    if (g.mask & LVGF_TASK) gr.task = text_in(g.pszTask, false);
+    if (g.mask & LVGF_DESCRIPTIONTOP) gr.desc_top = text_in(g.pszDescriptionTop, false);
+    if (g.mask & LVGF_DESCRIPTIONBOTTOM) gr.desc_bottom = text_in(g.pszDescriptionBottom, false);
+    if (g.mask & LVGF_TITLEIMAGE) gr.title_image = g.iTitleImage;
+    if (g.mask & LVGF_EXTENDEDIMAGE) gr.ext_image = g.iExtendedImage;
+}
+/* LVM_INSERTGROUP(SORTED): the new index, -1 without an id or for an id in use */
+int insert_group(listview *v, int at, const void *p, group_compare_t cmp = nullptr, void *data = nullptr)
+{
+    LVGROUP_ g = {};
+    size_t n = lvgroup_size(p, false);
+    if (!n || owner_data(v)) return -1;
+    memcpy(&g, p, n);
+    if (!(g.mask & LVGF_GROUPID) || group_index(v, g.iGroupId) >= 0) return -1;
+    lv_group gr; gr.id = g.iGroupId;
+    apply_group(gr, g, n == sizeof g);
+    if (cmp) {   /* before the first group that sorts after it; the callbacks may change the groups */
+        int before = 0; bool found = false;
+        for (size_t k = 0; k < v->groups.size() && !found; k++) {
+            int other = v->groups[k].id;
+            if (cmp(gr.id, other, data) < 0) { before = other; found = true; }
+            if (v->dead) return -1;
+        }
+        if (group_index(v, gr.id) >= 0) return -1;
+        at = found ? group_index(v, before) : -1;
+    }
+    if (at < 0 || at > (int)v->groups.size()) at = (int)v->groups.size();
+    v->groups.insert(v->groups.begin() + at, std::move(gr));
+    groups_changed(v);
+    return at;
+}
+/* LVM_SETGROUPINFO: the group's (new) id or -1 */
+int set_group(listview *v, int id, const void *p)
+{
+    LVGROUP_ g = {};
+    size_t n = lvgroup_size(p, false);
+    int gi = group_index(v, id);
+    if (!n || gi < 0) return -1;
+    memcpy(&g, p, n);
+    if ((g.mask & LVGF_GROUPID) && g.iGroupId != id) {   /* a new id: its items go with it */
+        if (group_index(v, g.iGroupId) >= 0) return -1;
+        for (lv_item &it : v->items) if (it.group == id) it.group = g.iGroupId;
+        v->groups[(size_t)gi].id = id = g.iGroupId;
+    }
+    apply_group(v->groups[(size_t)gi], g, n == sizeof g);
+    groups_changed(v);
+    return id;
+}
+/* LVM_GETGROUPINFO(BYINDEX) */
+bool get_group(listview *v, int gi, void *p)
+{
+    LVGROUP_ g = {};
+    size_t n = lvgroup_size(p, true);
+    if (!n || gi < 0 || (size_t)gi >= v->groups.size()) return false;
+    memcpy(&g, p, n);
+    const lv_group &gr = v->groups[(size_t)gi];
+    auto cch = [](UINT c) { return (int)std::min<UINT>(c, 0x7FFFFFFF); };
+    if (g.mask & LVGF_HEADER) text_out(gr.header, g.pszHeader, g.cchHeader, false);
+    if (g.mask & LVGF_FOOTER) text_out(gr.footer, g.pszFooter, g.cchFooter, false);
+    if (g.mask & LVGF_GROUPID) g.iGroupId = gr.id;
+    if (g.mask & LVGF_STATE) g.state = gr.state & g.stateMask;
+    if (g.mask & LVGF_ALIGN) g.uAlign = gr.align;
+    if (n == sizeof g) {
+        if (g.mask & LVGF_SUBTITLE) text_out(gr.subtitle, g.pszSubtitle, cch(g.cchSubtitle), false);
+        if (g.mask & LVGF_TASK) text_out(gr.task, g.pszTask, cch(g.cchTask), false);
+        if (g.mask & LVGF_DESCRIPTIONTOP) text_out(gr.desc_top, g.pszDescriptionTop, cch(g.cchDescriptionTop), false);
+        if (g.mask & LVGF_DESCRIPTIONBOTTOM) text_out(gr.desc_bottom, g.pszDescriptionBottom, cch(g.cchDescriptionBottom), false);
+        if (g.mask & LVGF_TITLEIMAGE) g.iTitleImage = gr.title_image;
+        if (g.mask & LVGF_EXTENDEDIMAGE) g.iExtendedImage = gr.ext_image;
+        if (g.mask & LVGF_ITEMS) {
+            g.cItems = 0; g.iFirstItem = -1;
+            for (size_t k = 0; k < v->items.size(); k++) if (v->items[k].group == gr.id) { if (!g.cItems++) g.iFirstItem = (int)k; }
+        }
+    }
+    memcpy(p, &g, n);
+    return true;
+}
+/* LVM_REMOVEGROUP: its items stay, without a group */
+int remove_group(listview *v, int id)
+{
+    int gi = group_index(v, id);
+    if (gi < 0) return -1;
+    v->groups.erase(v->groups.begin() + gi);
+    for (lv_item &it : v->items) if (it.group == id) it.group = I_GROUPIDNONE;
+    groups_changed(v);
+    return gi;
+}
+bool sort_groups(listview *v, group_compare_t cmp, void *data)
+{
+    if (!cmp) return false;
+    std::vector<int> ids;
+    for (const lv_group &g : v->groups) ids.push_back(g.id);
+    std::stable_sort(ids.begin(), ids.end(), [&](int a, int b) { return !v->dead && cmp(a, b, data) < 0; });
+    if (v->dead) return false;
+    /* the callbacks may have added or removed groups: the survivors in sorted order, new ones after them */
+    std::vector<lv_group> out;
+    out.reserve(v->groups.size());
+    for (int id : ids) { int gi = group_index(v, id); if (gi >= 0) { out.push_back(std::move(v->groups[(size_t)gi])); v->groups.erase(v->groups.begin() + gi); } }
+    for (lv_group &g : v->groups) out.push_back(std::move(g));
+    v->groups.swap(out);
+    groups_changed(v);
+    return true;
+}
+/* LVM_GETGROUPRECT: LVGGR_GROUP (0), LVGGR_HEADER (1), LVGGR_LABEL (2); collapsed groups have none */
+bool group_rect(listview *v, int id, int type, RECT *out)
+{
+    int gi = group_index(v, id);
+    RECT b;
+    if (gi < 0 || (v->groups[(size_t)gi].state & LVGS_COLLAPSED) || !group_band(v, gi, &b)) return false;
+    if (group_index(v, id) != gi) return false;   /* the layout called back and changed the groups */
+    const lv_group &gr = v->groups[(size_t)gi];
+    int hh = (gr.state & LVGS_NOHEADER) ? 0 : group_header_h(v);
+    if (type == 0) { *out = b; return true; }
+    if (!hh || (type != 1 && type != 2)) return false;   /* LVGGR_SUBSETLINK: subsets are not offered */
+    b.bottom = b.top + hh;
+    if (type == 2) { int r = b.left + 4 + string_width(v->hwnd, v->font, gr.header); if (r < b.right) b.right = r; b.left += 4; }
+    *out = b;
+    return true;
+}
+/* the group whose header is at pt, or -1 */
+int group_hit(listview *v, POINT pt)
+{
+    for (int k = 0; grouped(v) && k < (int)v->groups.size(); k++) {
+        RECT b;
+        if (!group_band(v, k, &b)) { if (v->dead) return -1; continue; }
+        if (!(v->groups[(size_t)k].state & LVGS_NOHEADER) && pt.y >= b.top && pt.y < b.top + group_header_h(v) && pt.x >= b.left && pt.x < b.right) return k;
+    }
+    return -1;
 }
 
 LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
@@ -1614,6 +1902,12 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         set_focus(h);
         if (v->dead) return 0;
         POINT pt = { (short)UI_LOWORD(lp), (short)UI_HIWORD(lp) };
+        int gh = m == 0x0201 ? group_hit(v, pt) : -1;
+        if (v->dead) return 0;
+        if (gh >= 0) {   /* a group header: a collapsible group opens or closes */
+            if (v->groups[(size_t)gh].state & LVGS_COLLAPSIBLE) { v->groups[(size_t)gh].state ^= LVGS_COLLAPSED; groups_changed(v); }
+            return 0;
+        }
         {   /* a plain click on the label of the selected, focused item may start editing it */
             UINT f0; int i0 = hittest(v, pt, &f0, nullptr);
             v->click_item = m == 0x0201 && valid(v, i0) && (f0 & LVHT_ONITEMLABEL) && (state_of(v, i0) & (LVIS_SELECTED | LVIS_FOCUSED)) == (LVIS_SELECTED | LVIS_FOCUSED)
@@ -1661,7 +1955,7 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x020A: {   /* WM_MOUSEWHEEL */
         int notches = -(short)UI_HIWORD(wp) / 120;
-        if (view(v) == LV_REPORT) scroll_to(v, v->top + notches * 3, v->xoff, v->yoff);
+        if (view(v) == LV_REPORT && !grouped(v)) scroll_to(v, v->top + notches * 3, v->xoff, v->yoff);
         else if (view(v) == LV_LIST) scroll_to(v, v->top + notches, 0, 0);
         else scroll_to(v, v->top, v->xoff, v->yoff + notches * 3 * row_height(v));
         return 0;
@@ -1672,14 +1966,15 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         SCROLLINFO_ si = { sizeof si, 0x17, 0, 0, 0, 0, 0 };
         GetScrollInfo_(h, vert ? 1 : 0, &si);
         int pos = si.nPos, line = 1, page = si.nPage > 0 ? (int)si.nPage : 1;
+        bool grp = grouped(v);
         if (view(v) == LV_REPORT && !vert) line = 20;
-        if (view(v) == LV_ICON || view(v) == LV_SMALLICON) line = row_height(v);
+        if (view(v) == LV_ICON || view(v) == LV_SMALLICON || (grp && vert)) line = row_height(v);
         switch (UI_LOWORD(wp)) {
         case 0: pos -= line; break; case 1: pos += line; break; case 2: pos -= page; break; case 3: pos += page; break;
         case 5: pos = si.nTrackPos; break; case 4: pos = (short)UI_HIWORD(wp) >= 0 ? si.nTrackPos : pos; break;
         case 6: pos = si.nMin; break; case 7: pos = si.nMax; break; default: return 0;
         }
-        if (view(v) == LV_REPORT) { if (vert) scroll_to(v, pos, v->xoff, 0); else scroll_to(v, v->top, pos, 0); }
+        if (view(v) == LV_REPORT && !grp) { if (vert) scroll_to(v, pos, v->xoff, 0); else scroll_to(v, v->top, pos, 0); }
         else if (view(v) == LV_LIST) { if (!vert) scroll_to(v, pos, 0, 0); }
         else { if (vert) scroll_to(v, 0, v->xoff, pos); else scroll_to(v, 0, pos, v->yoff); }
         return 0;
@@ -1748,7 +2043,7 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x1013: if (!valid(v, (int)wp)) return FALSE; ensure_visible(v, (int)wp, lp != 0); return TRUE;   /* LVM_ENSUREVISIBLE */
     case 0x1014: {                                                                             /* LVM_SCROLL: pixels */
         int dx = (int)wp, dy = (int)lp;
-        if (view(v) == LV_REPORT) { int rh = row_height(v); scroll_to(v, v->top + (dy >= 0 ? (dy + rh - 1) / rh : -((-dy + rh - 1) / rh)), v->xoff + dx, 0); }
+        if (view(v) == LV_REPORT && !grouped(v)) { int rh = row_height(v); scroll_to(v, v->top + (dy >= 0 ? (dy + rh - 1) / rh : -((-dy + rh - 1) / rh)), v->xoff + dx, 0); }
         else if (view(v) == LV_LIST) { int cw = list_col_width(v); scroll_to(v, v->top + (dx >= 0 ? (dx + cw - 1) / cw : -((-dx + cw - 1) / cw)), 0, 0); }
         else scroll_to(v, 0, v->xoff + dx, v->yoff + dy);
         return TRUE;
@@ -1817,6 +2112,12 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         RECT *r = (RECT *)lp;
         if (!r || !tt_mem_writable(r, sizeof *r)) return FALSE;
         int n = count(v), vw = view(v);
+        if (grouped(v)) {
+            int hgt = glayout_h(glayout(v)), w = vw == LV_REPORT ? total_width(v) : group_w(v);
+            if (v->dead) return FALSE;
+            *r = { -v->xoff, -v->yoff, w - v->xoff, hgt - v->yoff };
+            return TRUE;
+        }
         if (vw == LV_REPORT) {
             int maxr = 0, maxb = 0;
             if (n > 0) {
@@ -1868,7 +2169,13 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x1024: v->fg = (COLORREF)lp; redraw(v); return TRUE;                                 /* LVM_SETTEXTCOLOR */
     case 0x1025: return (LRESULT)(v->textbk == CLR_DEFAULT_ ? real(v->bk, COLOR_WINDOW) : v->textbk);   /* LVM_GETTEXTBKCOLOR */
     case 0x1026: v->textbk = (COLORREF)lp; redraw(v); return TRUE;                             /* LVM_SETTEXTBKCOLOR */
-    case 0x1027: return view(v) == LV_REPORT ? v->top : view(v) == LV_LIST ? v->top * rows_per_column(v) : 0;   /* LVM_GETTOPINDEX */
+    case 0x1027:                                                                               /* LVM_GETTOPINDEX */
+        if (grouped(v)) {   /* the first shown item below the column header */
+            if (view(v) != LV_REPORT) return 0;
+            for (int i = 0, t = header_height(v); i < count(v); i++) { RECT b = bounds(v, i); if (v->dead) return 0; if (b.bottom > b.top && b.bottom > t) return i; }
+            return 0;
+        }
+        return view(v) == LV_REPORT ? v->top : view(v) == LV_LIST ? v->top * rows_per_column(v) : 0;
     case 0x1028: return per_page(v);                                                           /* LVM_GETCOUNTPERPAGE */
     case 0x1029:                                                                               /* LVM_GETORIGIN */
         if (!lp || !tt_mem_writable((void *)lp, sizeof(POINT)) || view(v) == LV_REPORT || view(v) == LV_LIST) return FALSE;
@@ -1996,8 +2303,58 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (!valid(v, (int)wp)) return FALSE;
         RECT c; client_rect(h, &c); c.top += header_height(v);
         RECT b = bounds(v, (int)wp);
-        return b.bottom > c.top && b.top < c.bottom && b.right > c.left && b.left < c.right;
+        return b.bottom > c.top && b.top < c.bottom && b.right > c.left && b.left < c.right && !(grouped(v) && b.bottom <= b.top);
     }
+    /* ---- groups ---- */
+    case 0x109D: {                                                                             /* LVM_ENABLEGROUPVIEW: 1 changed, 0 unchanged, -1 failed */
+        if (owner_data(v)) return -1;   /* virtual lists have no groups */
+        if (v->group_view == (wp != 0)) return 0;
+        v->group_view = wp != 0; v->top = 0; v->yoff = 0;
+        groups_changed(v);
+        return 1;
+    }
+    case 0x10AF: return v->group_view && !owner_data(v);                                      /* LVM_ISGROUPVIEWENABLED */
+    case 0x1091: return insert_group(v, (int)wp, (const void *)lp);                           /* LVM_INSERTGROUP */
+    case 0x109F: {                                                                             /* LVM_INSERTGROUPSORTED: LVINSERTGROUPSORTED */
+        const char *p = (const char *)wp;
+        group_compare_t cmp; void *data;
+        if (!p || !tt_mem_readable(p, 2 * sizeof(void *))) return -1;
+        memcpy(&cmp, p, sizeof cmp); memcpy(&data, p + sizeof(void *), sizeof data);
+        return cmp ? insert_group(v, -1, p + 2 * sizeof(void *), cmp, data) : -1;
+    }
+    case 0x1093: return set_group(v, (int)wp, (const void *)lp);                              /* LVM_SETGROUPINFO */
+    case 0x1095: { int gi = group_index(v, (int)wp); return get_group(v, gi, (void *)lp) ? v->groups[(size_t)gi].id : -1; }   /* LVM_GETGROUPINFO: the id */
+    case 0x1099: return get_group(v, (int)wp, (void *)lp);                                    /* LVM_GETGROUPINFOBYINDEX */
+    case 0x1096: return remove_group(v, (int)wp);                                             /* LVM_REMOVEGROUP */
+    case 0x10A0:                                                                               /* LVM_REMOVEALLGROUPS: the items stay, without groups */
+        v->groups.clear();
+        for (lv_item &it : v->items) if (it.group != I_GROUPIDCALLBACK) it.group = I_GROUPIDNONE;
+        groups_changed(v);
+        return 0;
+    case 0x10A1: return group_index(v, (int)wp) >= 0;                                         /* LVM_HASGROUP */
+    case 0x1098: return (LRESULT)v->groups.size();                                             /* LVM_GETGROUPCOUNT */
+    case 0x105C: { int gi = group_index(v, (int)wp); return gi < 0 ? 0 : v->groups[(size_t)gi].state & (UINT)lp; }   /* LVM_GETGROUPSTATE */
+    case 0x109E: return sort_groups(v, (group_compare_t)wp, (void *)lp);                      /* LVM_SORTGROUPS */
+    case 0x1062: {                                                                             /* LVM_GETGROUPRECT: the type comes in top */
+        RECT *r = (RECT *)lp, out;
+        if (!r || !tt_mem_writable(r, sizeof *r) || !group_rect(v, (int)wp, r->top, &out)) return FALSE;
+        *r = out;
+        return TRUE;
+    }
+    case 0x109B: case 0x109C: {                                                                /* LVM_SETGROUPMETRICS, LVM_GETGROUPMETRICS */
+        LVGROUPMETRICS_ *gm = (LVGROUPMETRICS_ *)lp, in;
+        if (!gm || !(m == 0x109B ? tt_mem_readable(gm, sizeof in) : tt_mem_writable(gm, sizeof in))) return 0;
+        memcpy(&in, gm, sizeof in);
+        if (in.cbSize < sizeof in) return 0;
+        LVGROUPMETRICS_ &s = m == 0x109B ? v->gm : in, &f = m == 0x109B ? in : v->gm;   /* to, from */
+        if (in.mask & LVGMF_BORDERSIZE) { s.Left = f.Left; s.Top = f.Top; s.Right = f.Right; s.Bottom = f.Bottom; }
+        if (in.mask & LVGMF_BORDERCOLOR) { s.crLeft = f.crLeft; s.crTop = f.crTop; s.crRight = f.crRight; s.crBottom = f.crBottom; }
+        if (in.mask & LVGMF_TEXTCOLOR) { s.crHeader = f.crHeader; s.crFooter = f.crFooter; }
+        if (m == 0x109B) { v->gm.mask |= in.mask & 7; redraw(v); }
+        else memcpy(gm, &in, sizeof in);
+        return 0;
+    }
+    case 0x109A: case 0x1097: return 0;   /* LVM_MOVEITEMTOGROUP, LVM_MOVEGROUP: not implemented by Windows either */
     case 0x2005: { bool o = v->unicode_notify; v->unicode_notify = wp != 0; return o; }      /* CCM_SETUNICODEFORMAT */
     case 0x2006: return v->unicode_notify;                                                     /* CCM_GETUNICODEFORMAT */
     }
