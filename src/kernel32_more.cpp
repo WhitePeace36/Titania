@@ -583,8 +583,10 @@ static WINAPI HANDLE tt_ReOpenFile(HANDLE h, DWORD acc, DWORD share, DWORD flags
     struct stat rs;   /* regular files only, as CreateFile */
     n->u.file.unbuffered = (flags & 0x20000000 /* FILE_FLAG_NO_BUFFERING */) && !fstat(fd, &rs) && S_ISREG(rs.st_mode);
     n->u.file.append = append;
+    HANDLE nh = tt_handle_alloc(n);
+    if (!nh) { n->u.file.delete_on_close = false; tt_object_release(n); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY_); return INVALID_HANDLE_VALUE; }   /* handle table full (the file stays) */
     tt_set_last_error(0);
-    return tt_handle_alloc(n);
+    return nh;
 }
 /* SetFileValidData: needs SeManageVolumePrivilege enabled (ERROR_PRIVILEGE_NOT_HELD) and write access. Linux
  * files have no valid data length apart from their size (unwritten parts read as zeros), so any length up to the

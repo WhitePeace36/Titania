@@ -464,8 +464,10 @@ HANDLE tt_comm_open(const char *wpath, DWORD access, DWORD flags)
     c->th_started = c->wake >= 0 && pthread_create(&c->th, &a, engine, c) == 0;
     pthread_attr_destroy(&a);
     if (!c->th_started) { ioctl(fd, TIOCNXCL); tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+    HANDLE h = tt_handle_alloc(o);
+    if (!h) { ioctl(fd, TIOCNXCL); tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }   /* handle table full */
     tt_set_last_error(0);
-    return tt_handle_alloc(o);
+    return h;
 }
 
 /* the object goes away (file.cpp, before the fd closes) */

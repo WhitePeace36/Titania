@@ -1800,6 +1800,13 @@ static DWORD find_none_error(const tt_object *o)
         if (*p == ':' || *p == '|' || (unsigned char)*p < 0x20) return 123 /* ERROR_INVALID_NAME */;
     return ERROR_FILE_NOT_FOUND;
 }
+/* the find handle; takes o's reference (handle table full: released, ERROR_NOT_ENOUGH_MEMORY) */
+static HANDLE find_handle(tt_object *o)
+{
+    HANDLE h = tt_handle_alloc(o);
+    if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+    return h;
+}
 static WINAPI HANDLE tt_FindFirstFileA(LPCSTR pat, WIN32_FIND_DATAA *fd)
 {
     if (!pat || !*pat) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }
@@ -1808,7 +1815,7 @@ static WINAPI HANDLE tt_FindFirstFileA(LPCSTR pat, WIN32_FIND_DATAA *fd)
     char name[NAME_MAX + 1]; struct stat st;
     bool dev;
     if (tt_object *o = find_device(u8pat, name, sizeof name, &dev)) { memset(&st, 0, sizeof st); find_full_path[0] = 0; fill_find_a(fd, name, &st); fd->dwFileAttributes = FILE_ATTRIBUTE_ARCHIVE;
-        memset(&fd->ftCreationTime, 0, 3 * sizeof(FILETIME)); return tt_handle_alloc(o); }
+        memset(&fd->ftCreationTime, 0, 3 * sizeof(FILETIME)); return find_handle(o); }
     if (dev) return INVALID_HANDLE_VALUE;
     tt::Ref o(find_open(u8pat));
     if (!o) return INVALID_HANDLE_VALUE;
@@ -1822,7 +1829,7 @@ static WINAPI HANDLE tt_FindFirstFileA(LPCSTR pat, WIN32_FIND_DATAA *fd)
         return INVALID_HANDLE_VALUE;
     }
     fill_find_a(fd, name, &st);
-    return tt_handle_alloc(o.release());
+    return find_handle(o.release());
 }
 static WINAPI HANDLE tt_FindFirstFileW(LPCWSTR pat, WIN32_FIND_DATAW *fd)
 {
@@ -1832,7 +1839,7 @@ static WINAPI HANDLE tt_FindFirstFileW(LPCWSTR pat, WIN32_FIND_DATAW *fd)
     char name[NAME_MAX + 1]; struct stat st;
     bool dev;
     if (tt_object *o = find_device(u8pat, name, sizeof name, &dev)) { memset(&st, 0, sizeof st); find_full_path[0] = 0; fill_find_w(fd, name, &st); fd->dwFileAttributes = FILE_ATTRIBUTE_ARCHIVE;
-        memset(&fd->ftCreationTime, 0, 3 * sizeof(FILETIME)); return tt_handle_alloc(o); }
+        memset(&fd->ftCreationTime, 0, 3 * sizeof(FILETIME)); return find_handle(o); }
     if (dev) return INVALID_HANDLE_VALUE;
     tt::Ref o(find_open(u8pat));
     if (!o) return INVALID_HANDLE_VALUE;
@@ -1846,7 +1853,7 @@ static WINAPI HANDLE tt_FindFirstFileW(LPCWSTR pat, WIN32_FIND_DATAW *fd)
         return INVALID_HANDLE_VALUE;
     }
     fill_find_w(fd, name, &st);
-    return tt_handle_alloc(o.release());
+    return find_handle(o.release());
 }
 static WINAPI HANDLE tt_FindFirstFileExW(LPCWSTR pat, int lvl, WIN32_FIND_DATAW *fd, int op, void *f, DWORD flags)
 {
@@ -1973,9 +1980,7 @@ static WINAPI HANDLE tt_FindFirstStreamW(LPCWSTR path, int level, void *data, DW
             (*find_stream_map)[o] = std::move(st_enum);
         }
     }
-    HANDLE h = tt_handle_alloc(o);
-    if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
-    return h;
+    return find_handle(o);
 }
 static WINAPI BOOL tt_FindNextStreamW(HANDLE h, void *data)
 {

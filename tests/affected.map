@@ -2929,3 +2929,18 @@ tests/wave_1056_audit34_vm_heap.c ^wave_1056_audit34_vm_heap\b
 src/kernel32_vm.cpp       ^(vm|kernelext|wave_1056_audit34_vm_heap)\b
 src/kernel32_heap.cpp     ^(heapexec|p3_ntdll_452|wave_1056_audit34_vm_heap)\b
 src/writewatch.cpp        ^(kernelext|wave_1056_audit34_vm_heap)\b
+# wave_1062: handle-table-full error paths of every tt_handle_alloc caller (Deep Audit #37), RtlInitUnicodeString's cap
+tests/wave_1062_handle_table_full_siblings.c ^wave_1062_handle_table_full_siblings\b
+src/comm.cpp              ^wave_1062_handle_table_full_siblings\b
+src/diskdev.cpp           ^wave_1062_handle_table_full_siblings\b
+src/file_path.cpp         ^wave_1062_handle_table_full_siblings\b
+src/hid.cpp               ^wave_1062_handle_table_full_siblings\b
+src/xusb.cpp              ^wave_1062_handle_table_full_siblings\b
+src/iphlpapi.cpp          ^wave_1062_handle_table_full_siblings\b
+src/kernel32.cpp          ^wave_1062_handle_table_full_siblings\b
+src/kernel32_ext.cpp      ^wave_1062_handle_table_full_siblings\b
+src/kernel32_more.cpp     ^wave_1062_handle_table_full_siblings\b
+src/security.cpp          ^wave_1062_handle_table_full_siblings\b
+src/security_access.cpp   ^wave_1062_handle_table_full_siblings\b
+src/services.cpp          ^wave_1062_handle_table_full_siblings\b
+src/file_map.cpp          ^wave_1062_handle_table_full_siblings\b

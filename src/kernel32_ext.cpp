@@ -1419,7 +1419,9 @@ static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
     }
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     o->u.custom.data = s; o->u.custom.destroy = snapshot_destroy; o->u.custom.kind = 'T';
-    return tt_handle_alloc(o);
+    HANDLE h = tt_handle_alloc(o);
+    if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return (HANDLE)(LONG_PTR)-1; }   /* handle table full */
+    return h;
 }
 static snapshot *snap(HANDLE h, tt::Ref &ref)
 {

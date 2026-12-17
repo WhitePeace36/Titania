@@ -442,8 +442,10 @@ HANDLE tt_xusb_open(const char *path, DWORD access, DWORD flags)
         __atomic_add_fetch(&xs.open, 1, __ATOMIC_RELAXED);
     }
     TT_TRACE("xusb: open %s (pad %u, access %#x, flags %#x)\n", path, joy, (unsigned)access, (unsigned)flags);
+    HANDLE hh = tt_handle_alloc(o);
+    if (!hh) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }   /* handle table full (unlists h) */
     tt_set_last_error(0);
-    return tt_handle_alloc(o);
+    return hh;
 }
 
 void tt_xusb_release(tt_object *o)

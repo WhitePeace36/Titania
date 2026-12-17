@@ -1585,8 +1585,10 @@ HANDLE tt_hid_open(const char *path, DWORD access, DWORD flags)
         hid_list.handles.push_back(h);
         __atomic_add_fetch(&hid_list.open, 1, __ATOMIC_RELAXED);
     }
+    HANDLE hh = tt_handle_alloc(o);
+    if (!hh) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }   /* handle table full (unlists h) */
     tt_set_last_error(0);
-    return tt_handle_alloc(o);
+    return hh;
 }
 
 void tt_hid_release(tt_object *o)
