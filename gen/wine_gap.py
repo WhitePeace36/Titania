@@ -37,7 +37,7 @@ def titania_exports():
         for m in re.finditer(r'TT_EXPORTS\(\s*"([^"]+)"\s*,\s*\w+\s*,(.*?)\)\s*$', text, re.S | re.M):
             dll, body = m.group(1), m.group(2)
             s = out.setdefault(dll, set())
-            for x in re.finditer(r'TT_X\((\w+)\)|\{\s*"([^"]+)"\s*,', body):
+            for x in re.finditer(r'TT_X(?:NT)?\((\w+)\)|\{\s*"([^"]+)"\s*,', body):
                 s.add(x.group(1) or x.group(2))
     return out
 

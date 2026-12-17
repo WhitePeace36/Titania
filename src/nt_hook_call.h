@@ -9,7 +9,7 @@ extern void *tt_kb_nt_call_pc;   /* src/loader.cpp: kernelbase's mapped kb_ntcal
 #ifdef __x86_64__
 /* The innermost live record of seh_asm.S's tt_ntb_bridge (the Win32 caller's registers below its return address);
  * bit 0 set while a hook runs: the runtime calls it makes are not that caller's. tt_seh_frames_left drops dead ones. */
-extern __thread void *tt_ntb_frame;
+extern __attribute__((visibility("hidden"))) __thread void *tt_ntb_frame __attribute__((tls_model("local-exec")));
 extern "C" char tt_ntb_bridge_ret[];
 enum : unsigned { TT_NTB_PREV = 0xa0, TT_NTB_RET = 0xe8 };   /* the record's previous tt_ntb_frame, return address */
 /* __builtin_return_address(0) of an export behind TT_NT_BRIDGE: the Win32 caller's, not the bridge's */

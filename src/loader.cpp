@@ -1209,7 +1209,7 @@ static const uint8_t kb_ntcall_code[] = {
 constexpr uint32_t KB_NTCALL_LEN = sizeof kb_ntcall_code;
 void *tt_kb_nt_call_pc = nullptr;   /* src/nt_hook_call.h: kernelbase's mapped kb_ntcall_code, once placed */
 #ifdef __x86_64__
-__thread void *tt_ntb_frame;   /* src/nt_hook_call.h, seh_asm.S tt_ntb_bridge */
+__attribute__((visibility("hidden"))) __thread void *tt_ntb_frame __attribute__((tls_model("local-exec")));   /* src/nt_hook_call.h, seh_asm.S tt_ntb_bridge */
 #endif
 static_assert(NT_DATA_UNIXCALL_OFF + 8 <= NT_DATA_FLTUSED_OFF, "__wine_unix_call_dispatcher fits before _fltused");
 static_assert(NT_DATA_INITBLK_OFF + sizeof(PS_SYSTEM_DLL_INIT_BLOCK) <= NT_DATA_PTRS_OFF, "nt_body_ptrs past LdrSystemDllInitBlock");

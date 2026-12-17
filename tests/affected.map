@@ -2861,7 +2861,6 @@ src/sync.cpp              ^wave_1050_kb_hook_trampoline\b
 src/loader.cpp            ^wave_1050_kb_hook_trampoline\b
 src/seh.cpp               ^wave_1050_kb_hook_trampoline\b
 src/seh_asm.S             ^wave_1050_kb_hook_trampoline\b
-src/loader.cpp            ^wave_1050_kb_hook_trampoline\b
 src/user32.cpp            ^wave_1052_bdo_focus_input\b
 src/user32_msg.cpp        ^wave_1052_bdo_focus_input\b
 src/user32_events.cpp     ^(wave_1052_bdo_focus_input|user32_hooks|keyboard|dinput)\b

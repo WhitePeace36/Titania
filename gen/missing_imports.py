@@ -12,7 +12,7 @@ import sys
 names = set()
 for f in glob.glob('src/*.cpp') + glob.glob('src/*.inc'):
     s = open(f, errors='replace').read()
-    names |= set(re.findall(r'TT_X\((\w+)\)', s))
+    names |= set(re.findall(r'TT_X(?:NT)?\((\w+)\)', s))
     names |= set(re.findall(r'\{\s*"(\w+)"\s*,', s))
 missing = {}
 for line in open(sys.argv[1]):

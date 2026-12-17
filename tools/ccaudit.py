@@ -119,7 +119,7 @@ def _strip_comments(text):
 def export_tables(src):
     """{dll base name: {export name: function name}} from the TT_EXPORTS tables"""
     tabs = defaultdict(dict)
-    xre = re.compile(r'TT_X\((\w+)\)|\{\s*"([^"]+)"\s*,\s*(?:\(\s*void\s*\*\s*\))?\s*&?\s*([A-Za-z_][\w:]*)\s*\}')
+    xre = re.compile(r'TT_X(?:NT)?\((\w+)\)|\{\s*"([^"]+)"\s*,\s*(?:\(\s*void\s*\*\s*\))?\s*&?\s*([A-Za-z_][\w:]*)\s*\}')
     for fn in sorted(glob.glob(os.path.join(src, '*.cpp'))):
         text = _strip_comments(open(fn, encoding='utf-8', errors='replace').read())
         macros = dict(re.findall(r'#define\s+(\w+)\s+"([^"]+)"', text))

@@ -344,7 +344,7 @@ def parse_tt_exports(titania_root):
             rest = dm.group(2)
             names = exports.setdefault(dll, set())
 
-            for n in re.findall(r'\bTT_X\(\s*([A-Za-z_]\w*)\s*\)', rest):
+            for n in re.findall(r'\bTT_X(?:NT)?\(\s*([A-Za-z_]\w*)\s*\)', rest):
                 names.add(n)
             for n in re.findall(r'\{\s*"([^"]+)"\s*,', rest):
                 names.add(n)

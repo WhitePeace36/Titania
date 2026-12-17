@@ -40,7 +40,7 @@ def implemented_names():
         if f.endswith('stub_args.inc'):
             continue
         text = open(f, errors='replace').read()
-        names |= set(re.findall(r'TT_X\((\w+)\)', text))
+        names |= set(re.findall(r'TT_X(?:NT)?\((\w+)\)', text))
         names |= set(re.findall(r'\{\s*"([^"]+)"\s*,\s*\(void \*\)', text))
     return names
 

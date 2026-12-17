@@ -10,6 +10,7 @@
  * fiber pointer (NtTib.FiberData, read by GetCurrentFiber/GetFiberData) and the FLS values.
  */
 #include "titania.h"
+#include "nt_hook_call.h"
 #include <sys/mman.h>
 #include <vector>
 
@@ -39,6 +40,9 @@ struct tt_fiber {
     void *rsp;                    /* saved stack pointer while not running */
     void *seh;                    /* x86: the fiber's fs:[0] SEH chain while not running */
     void *guards;                 /* x64: the fiber's tt_seh_guard frames while not running (seh.cpp) */
+#ifdef __x86_64__
+    void *ntb_frame;              /* x64: its tt_ntb_frame while not running (nt_hook_call.h) */
+#endif
     void *stack_base, *stack_limit, *dealloc;
     void **so_slot, *so_ret, *so_addr;   /* while not running: its pending stack overflow (tt_thread) */
     ULONG guaranteed;             /* and its SetThreadStackGuarantee */
@@ -416,6 +420,9 @@ static WINAPI void tt_SwitchToFiber(void *target)
 #else                /* and its own guards */
     from->guards = tt_seh_guard_swap(to->guards);
     to->guards = NULL;
+    from->ntb_frame = tt_ntb_frame;   /* its tt_ntb_bridge records are on its own stack */
+    tt_ntb_frame = to->ntb_frame;
+    to->ntb_frame = NULL;
 #endif
 #ifdef __x86_64__
     /* H-1: if switching away while running on SYSSTACK (e.g. from an APC/WndProc inside a direct
