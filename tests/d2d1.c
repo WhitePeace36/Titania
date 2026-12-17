@@ -2885,7 +2885,8 @@ static void test_versions(void)
     HRESULT hr = ID2D1Factory_QueryInterface(factory, &IID_Factory2, (void **)&f2);
     ok(hr == S_OK && f2, "ID2D1Factory2: %#lx", hr);
     if (!f2) return;
-    ok(ID2D1Factory_QueryInterface(factory, &IID_Factory3, (void **)&unk) == E_NOINTERFACE && !unk, "ID2D1Factory3 is not there");
+    ok(ID2D1Factory_QueryInterface(factory, &IID_Factory3, (void **)&unk) == S_OK && unk, "ID2D1Factory3");
+    if (unk) { IUnknown_Release(unk); unk = NULL; }
     ID3D11Device_QueryInterface(dev, &IID_IDXGIDevice, (void **)&xd);
     hr = VT(f2, SLOTS(ID2D1Factory1Vtbl), void *, IUnknown **)(f2, xd, &d1);
     ok(hr == S_OK && d1, "ID2D1Factory2::CreateDevice: %#lx", hr);
@@ -2896,8 +2897,9 @@ static void test_versions(void)
     if (!d1) return;
     UINT slot = SLOTS(ID2D1DeviceVtbl);
     ok(IUnknown_QueryInterface(d1, &IID_Device1, (void **)&unk) == S_OK && unk == d1, "ID2D1Device1");
-    if (unk) IUnknown_Release(unk);
-    ok(IUnknown_QueryInterface(d1, &IID_Device2, (void **)&unk) == E_NOINTERFACE && !unk, "ID2D1Device2 is not there");
+    if (unk) { IUnknown_Release(unk); unk = NULL; }
+    ok(IUnknown_QueryInterface(d1, &IID_Device2, (void **)&unk) == S_OK && unk == d1, "ID2D1Device2");
+    if (unk) { IUnknown_Release(unk); unk = NULL; }
     ok(CC_U32(d1, slot) == 0, "priority: %u", CC_U32(d1, slot));
     VT(d1, slot + 1, UINT32)(d1, 1);
     ok(CC_U32(d1, slot) == 1, "SetRenderingPriority(LOW)");
@@ -2908,8 +2910,9 @@ static void test_versions(void)
     ok(VT(d1, slot + 2, UINT32, IUnknown **)(d1, 9, &unk) == E_INVALIDARG && !unk, "device context options 9");
     if (dc1) {
         ok(IUnknown_QueryInterface(dc1, &IID_DeviceContext1, (void **)&unk) == S_OK && unk == dc1, "ID2D1DeviceContext1");
-        if (unk) IUnknown_Release(unk);
-        ok(IUnknown_QueryInterface(dc1, &IID_DeviceContext2, (void **)&unk) == E_NOINTERFACE && !unk, "ID2D1DeviceContext2 is not there");
+        if (unk) { IUnknown_Release(unk); unk = NULL; }
+        ok(IUnknown_QueryInterface(dc1, &IID_DeviceContext2, (void **)&unk) == S_OK && unk == dc1, "ID2D1DeviceContext2");
+        if (unk) { IUnknown_Release(unk); unk = NULL; }
         ok(IUnknown_Release(dc1) == 0, "context freed");
     }
     ok(IUnknown_Release(d1) == 0, "device freed");
