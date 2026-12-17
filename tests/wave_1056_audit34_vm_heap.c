@@ -106,14 +106,14 @@ static void test_physical_constrained(void)
     CHECK(st == 0 && b && (ULONG_PTR)b + sz - 1 <= 0x7FFFFFFF, "zero_bits 1, MEM_PHYSICAL alone: 0x%lx %p", (unsigned long)st, b);
     if (!st && b) CHECK(VirtualFree(b, 0, MEM_RELEASE), "release");
 
-    addr_req_t req = { NULL, (void *)(ULONG_PTR)0x7FFFFFFF, 0 };
+    addr_req_t req = { NULL, (void *)(ULONG_PTR)0x7FFEFFFF, 0 };
     ext_param_t ep = { 1 /* MemExtendedParameterAddressRequirements */, { 0 } };
     ep.v.ptr = &req;
     SetLastError(0xdeadbeef);
     CHECK(!va2(GetCurrentProcess(), NULL, 0x10000, MEM_RESERVE | MEM_PHYSICAL | MEM_WRITE_WATCH, PAGE_READWRITE, &ep, 1) &&
           GetLastError() == ERROR_INVALID_PARAMETER, "VirtualAlloc2 requirements, MEM_PHYSICAL | MEM_WRITE_WATCH");
     void *p = va2(GetCurrentProcess(), NULL, 0x10000, MEM_RESERVE | MEM_PHYSICAL, PAGE_READWRITE, &ep, 1);
-    CHECK(p && (ULONG_PTR)p + 0xFFFF <= 0x7FFFFFFF, "VirtualAlloc2 requirements, MEM_PHYSICAL alone: %p", p);
+    CHECK(p && (ULONG_PTR)p + 0xFFFF <= 0x7FFEFFFF, "VirtualAlloc2 requirements, MEM_PHYSICAL alone: %p", p);
     if (p) CHECK(VirtualFree(p, 0, MEM_RELEASE), "release");
 }
 
