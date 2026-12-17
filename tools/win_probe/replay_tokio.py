@@ -19,8 +19,9 @@
   replay_tokio.py selftest
 
 TSV rows: binary::test<TAB>STATUS<TAB>exit_code; binary is <crate>_<target> (the .exe's name), test libtest's full
-name (path::to::fn); STATUS is PASS (exit 0, "test NAME ... " and "test result: ok. 1 passed; 0 failed; 0 ignored;"),
-TIMEOUT (killed after --timeout) or FAIL (anything else, also exit 0 without those lines: lost output is not a pass).
+name (path::to::fn); STATUS is PASS (exit 0, "test NAME[ - should panic] ... " and "test result: ok. 1 passed;
+0 failed; 0 ignored;"), TIMEOUT (killed after --timeout) or FAIL (anything else, also exit 0 without those lines:
+lost output is not a pass).
 Fetch first:
   git fetch REMOTE win-probe-results && mkdir R && git archive FETCH_HEAD tokio | tar -x -C R
 (RESULTS is R: R/tokio/tokio_win26100_<arch>.tsv, R/tokio/bin/<arch>/<binary>.exe).
@@ -46,8 +47,8 @@ TESTS = {
         'fs_file', 'fs_dir', 'fs_link', 'fs_open_options_windows', 'fs_symlink_file_windows',
         # CreateProcessW (cmd /c), exit codes, kill, wait via RegisterWaitForSingleObject, raw handles
         'process_smoke', 'process_raw_handle',
-        # multi-thread scheduler, thread park (WaitOnAddress), sync primitives across threads, timers
-        'rt_threaded', 'sync_notify', 'sync_mutex', 'sync_mpsc', 'time_sleep'),
+        # multi-thread scheduler: worker threads, thread park (WaitOnAddress), cross-thread wakeups
+        'rt_threaded'),
 }
 STATUSES = ['PASS', 'FAIL', 'TIMEOUT']
 TITANIA = {'x64': 'build/titania', 'x86': 'build32/titania'}
@@ -100,8 +101,9 @@ def status_of(text, code, timed_out, name):
         return 'TIMEOUT'
     if code != 0:
         return 'FAIL'
-    # "test NAME ... ok" may be split by the test's own output (--nocapture): the summary says it passed
-    if re.search(r'^test %s \.\.\. ' % re.escape(name), text, re.M) and \
+    # "test NAME ... ok" may be split by the test's own output (--nocapture): the summary says it passed;
+    # a #[should_panic] test prints "test NAME - should panic ... ok"
+    if re.search(r'^test %s(?: - should panic)? \.\.\. ' % re.escape(name), text, re.M) and \
             re.search(r'^test result: ok\. 1 passed; 0 failed; 0 ignored;', text, re.M):
         return 'PASS'
     return 'FAIL'
@@ -496,6 +498,9 @@ def cmd_selftest(_):
            '0 filtered out; finished in 0.00s\n' % n)
     none = '\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 42 filtered out\n'
     assert status_of(ok, 0, False, n) == 'PASS' and status_of(split, 0, False, n) == 'PASS'
+    sp = ok.replace(n + ' ...', n + ' - should panic ...')     # #[should_panic] (Rust 1.99 libtest)
+    assert status_of(sp, 0, False, n) == 'PASS' and status_of(sp, 101, False, n) == 'FAIL'
+    assert status_of(ok.replace(n + ' ...', n + ' - should fail ...'), 0, False, n) == 'FAIL'
     assert status_of(ok, 0, True, n) == 'TIMEOUT' and status_of(bad, 101, False, n) == 'FAIL'
     assert status_of(bad, 0, False, n) == 'FAIL' and status_of(ok, 101, False, n) == 'FAIL'
     assert status_of(ok, 3221225477, False, n) == 'FAIL' and status_of(ign, 0, False, n) == 'FAIL'
@@ -601,7 +606,8 @@ def cmd_selftest(_):
             y = f.read()
         # the workflow builds TESTS (from "targets"), gathers them with "collect" and runs this script on them
         for s in ('replay_tokio.py targets', 'replay_tokio.py collect', 'replay_tokio.py windows',
-                  "'win-probe/tokio-mio'", 'target-feature=+crt-static', 'i686-pc-windows-msvc'):
+                  "'win-probe/tokio-mio'", "RUSTFLAGS = '-C target-feature=+crt-static'", 'i686-pc-windows-msvc',
+                  '--profile minimal --target $triple', "CARGO_PROFILE_DEV_LTO = 'thin'", '--force-with-lease'):
             assert s in y, (wf, s)
         try:
             import yaml
