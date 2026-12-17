@@ -99,7 +99,7 @@ bool tt_user32::key_class(uint16_t qs, UINT msg)
 {
     if (qs & QS_INTERNAL_) return false;
     if (qs & QS_POSTED_) return msg >= 0x0100 && msg <= 0x0109;   /* WM_KEYFIRST..WM_KEYLAST */
-    return (qs & QS_KEY_) != 0;
+    return (qs & (QS_KEY_ | QS_MOUSEBUTTON_)) != 0;
 }
 bool tt_user32::queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, bool hw, uint16_t qs, uint64_t xc, uint32_t pointer_frame_id, uint16_t input_src)
 {

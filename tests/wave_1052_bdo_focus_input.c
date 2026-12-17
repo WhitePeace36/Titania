@@ -84,6 +84,12 @@ static void test_buttons(void)
     focus(FALSE); pump();
     CHECK(GetKeyboardState(st) && !down(st, VK_LBUTTON) && !(GetAsyncKeyState(VK_LBUTTON) & 0x8000));
     focus(TRUE); pump();
+    /* queued click + focus loss before MsgWaitForMultipleObjects: release must not overtake WM_LBUTTONDOWN */
+    click(BTN_LEFT, TRUE); focus(FALSE);
+    MsgWaitForMultipleObjects(0, NULL, FALSE, 0, QS_ALLINPUT);
+    pump();
+    CHECK(GetKeyboardState(st) && !down(st, VK_LBUTTON) && !(GetAsyncKeyState(VK_LBUTTON) & 0x8000));
+    focus(TRUE); pump();
 }
 static void test_held_on_enter(void)
 {

@@ -1281,6 +1281,7 @@ static void held_key(tt_window *w, uint8_t vk)
     /* behind the focus event and keys waiting for a low-level hook */
     if (ll_waits(HOOK_BIT(WH_KEYBOARD_LL_) | HOOK_LL_BUSY) &&
         ll_defer({ [](const ll_event &e) { held_key(e.w, (uint8_t)e.a); }, w, vk }, HOOK_BIT(WH_KEYBOARD_LL_) | HOOK_LL_BUSY)) return;
+    if (!alive(w)) return;
     uint8_t g = generic_vk(vk);
     if (__atomic_fetch_or(&key_state[vk], 0x80, __ATOMIC_RELAXED) & 0x80) return;   /* down already (a key event came first) */
     __atomic_add_fetch(&key_async_seq[vk], 1, __ATOMIC_RELEASE);
@@ -1291,7 +1292,7 @@ static void held_key(tt_window *w, uint8_t vk)
 }
 void tt_user_on_focus_keys(tt_window *w, const uint32_t *evdev, size_t n)
 {
-    if (!w) return;
+    if (!alive(w)) return;
     tt_window *f = tt_window_get(focus_hwnd);
     HANDLE hkl = thread_hkl_of((f ? f : w)->thread);
     for (size_t i = 0; i < n; i++) {

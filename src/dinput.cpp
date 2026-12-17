@@ -846,7 +846,8 @@ static void release_held(bool keys)
             int obj = keys ? dv->kbd_index[k] : (k < 5 ? 3 + (int)k : -1);
             if (obj < 0) continue;
             pthread_mutex_lock(&dv->lock);
-            dv->put(obj, 0, false);
+            int ofs = dv->objs[(size_t)obj].ofs;
+            if (ofs >= 0 && dv->state[(size_t)ofs]) dv->put(obj, 0, false);
             pthread_mutex_unlock(&dv->lock);
         }
     }
