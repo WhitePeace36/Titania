@@ -17,6 +17,7 @@
  * Audio renderers write PCM ahead of its time (200 ms) into a streaming buffer that plays from Run.
  */
 #include "dshow.h"
+#include <atomic>
 #include <deque>
 #include <math.h>
 
@@ -474,7 +475,7 @@ public:
     HRESULT WINAPI GetDestinationPosition(LONG *l, LONG *t, LONG *w, LONG *h) override;
     HRESULT WINAPI SetDefaultDestinationPosition() override;
     HRESULT WINAPI GetVideoSize(LONG *w, LONG *h) override;
-    HRESULT WINAPI GetVideoPaletteEntries(LONG, LONG, LONG *got, LONG *) override { if (got) *got = 0; return (HRESULT)0x80040220; /* VFW_E_NO_PALETTE_AVAILABLE */ }
+    HRESULT WINAPI GetVideoPaletteEntries(LONG, LONG, LONG *got, LONG *) override;
     HRESULT WINAPI GetCurrentImage(LONG *size, LONG *image) override;
     HRESULT WINAPI IsUsingDefaultSource() override;
     HRESULT WINAPI IsUsingDefaultDestination() override;
@@ -856,6 +857,9 @@ public:
         HRESULT WINAPI DisplayFrame(DWORD, IMediaSample_ *) override { return E_NOTIMPL; }
     } va_{ static_cast<IBaseFilter_ *>(this) };
     bool warned_mt_ = false;
+    /* the user closed the window (WM_CLOSE, EC_USERABORT): Receive fails with E_UNEXPECTED until the next start
+     * (Win11). Atomic: set on the window's thread, which must not wait for lock_ (a Pause holding it shows the window) */
+    std::atomic<bool> aborted_{ false };
 
     VideoRenderer(const GUID &clsid, Kind k)
         : Renderer(clsid, k == KIND_VR ? DSW("Input") : k == KIND_EVR ? DSW("EVR Input0") : DSW("VMR Input0"),
@@ -886,6 +890,10 @@ public:
     }
     bool windowed() const { return kind_ != KIND_EVR && mode_ == VMRMode_Windowed; }
     HRESULT eos_receive_hr() const override { return E_UNEXPECTED; }
+    /* Win11: the Video Renderer fails a stopped or flushing Receive with E_FAIL, the VMRs a stopped one with
+     * VFW_E_WRONG_STATE and a flushing one with S_FALSE */
+    HRESULT stopped_receive_hr() const override { return kind_ == KIND_VMR7 || kind_ == KIND_VMR9 ? VFW_E_WRONG_STATE : E_FAIL; }
+    HRESULT flushing_receive_hr() const override { return kind_ == KIND_VR ? E_FAIL : S_FALSE; }
     HRESULT query_extra(const GUID &iid, void **out) override
     {
         void *p = nullptr;
@@ -1001,6 +1009,7 @@ public:
             }
             src_ = { 0, 0, w_, h_ };
             src_default_ = true;
+            if (windowed()) dst_default_ = true;   /* Win11: a new connection fits the window's client area again */
             raw_bih_ = *b;
             raw_bih_.biSize = sizeof(BITMAPINFOHEADER_);
             frame_.clear();
@@ -1218,8 +1227,17 @@ public:
         int fw = (wr.right - wr.left) - (cr.right - cr.left), fh = (wr.bottom - wr.top) - (cr.bottom - cr.top);
         w32.SetWindowPos(hwnd_, nullptr, 0, 0, w_ + fw, h_ + fh, SWP_NOMOVE_ | SWP_NOZORDER_ | SWP_NOACTIVATE_);
     }
+    HRESULT receive(InputPin *pin, IMediaSample_ *s) override
+    {
+        if (aborted_.load(std::memory_order_relaxed)) {
+            tt::ScopedLock l(lock_);
+            if (state_ != State_Stopped && !flushing_) return E_UNEXPECTED;
+        }
+        return Renderer::receive(pin, s);
+    }
     HRESULT on_pause() override
     {
+        if (state_ == State_Stopped) aborted_.store(false, std::memory_order_relaxed);
         if (state_ == State_Stopped && windowed() && hwnd_ && autoshow_ && in_->connected() && !w32.IsWindowVisible(hwnd_))
             w32.ShowWindow(hwnd_, 1 /* SW_SHOWNORMAL */);
         return Renderer::on_pause();
@@ -1238,8 +1256,11 @@ public:
             if (presenter_ && presenting_) { presenter_->StopPresenting(alloc_id_); presenting_ = false; }
         }
         tt::ScopedLock l(frame_lock_);
-        frame_.clear();
-        raw_frame_.clear();
+        /* Win11: the VMRs keep the last frame (GetCurrentImage, repaints) after a stop, the Video Renderer drops it */
+        if (kind_ != KIND_VMR7 && kind_ != KIND_VMR9) {
+            frame_.clear();
+            raw_frame_.clear();
+        }
         next_raw_.clear();
         have_next_ = false;
     }
@@ -1375,7 +1396,7 @@ LRESULT WINAPI video_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         return 0;
     case 0x0010: /* WM_CLOSE: hidden, the application hears EC_USERABORT */
         w32.ShowWindow(h, 0);
-        if (r) r->notify(EC_USERABORT, 0, 0);
+        if (r) { r->aborted_.store(true, std::memory_order_relaxed); r->notify(EC_USERABORT, 0, 0); }
         return 0;
     default:
         if (r && r->drain_ && (m == 0x0021 || (m >= 0x00A1 && m <= 0x00A9) || (m >= 0x0100 && m <= 0x0109) || (m >= 0x0200 && m <= 0x020E))) {
@@ -1590,10 +1611,18 @@ HRESULT VideoWindowImpl::GetWindowPosition(LONG *l, LONG *t, LONG *w, LONG *h)
     *l = rc.left; *t = rc.top; *w = rc.right - rc.left; *h = rc.bottom - rc.top;
     return S_OK;
 }
+/* Win11: the VMRs have no ideal size while stopped */
+static bool vmr_stopped(VideoRenderer *r)
+{
+    if (r->kind_ != KIND_VMR7 && r->kind_ != KIND_VMR9) return false;
+    tt::ScopedLock l(r->lock_);
+    return r->state_ == State_Stopped;
+}
 HRESULT VideoWindowImpl::GetMinIdealImageSize(LONG *w, LONG *h)
 {
     if (!w || !h) return E_POINTER;
     if (!r->connected_()) return VFW_E_NOT_CONNECTED;
+    if (vmr_stopped(r)) return VFW_E_WRONG_STATE;
     if (r->kind_ == KIND_VMR9) { *w = 1; *h = 1; return S_OK; }
     *w = r->w_; *h = r->h_;
     return S_OK;
@@ -1602,6 +1631,7 @@ HRESULT VideoWindowImpl::GetMaxIdealImageSize(LONG *w, LONG *h)
 {
     if (!w || !h) return E_POINTER;
     if (!r->connected_()) return VFW_E_NOT_CONNECTED;
+    if (vmr_stopped(r)) return VFW_E_WRONG_STATE;
     if (r->kind_ == KIND_VMR9) { *w = w32.GetSystemMetrics(0) + 1; *h = w32.GetSystemMetrics(1) + 1; return S_OK; }
     *w = r->w_; *h = r->h_;
     return S_OK;
@@ -1642,7 +1672,7 @@ HRESULT BasicVideoImpl::SetSourcePosition(LONG l, LONG t, LONG w, LONG h)
     if (l < 0 || t < 0 || w <= 0 || h <= 0 || l + w > r->w_ || t + h > r->h_) return E_INVALIDARG;
     tt::ScopedLock lk(r->frame_lock_);
     r->src_ = { l, t, l + w, t + h };
-    r->src_default_ = false;
+    r->src_default_ = !l && !t && w == r->w_ && h == r->h_;   /* Win11: the whole frame is the default source */
     return S_OK;
 }
 HRESULT BasicVideoImpl::GetSourcePosition(LONG *l, LONG *t, LONG *w, LONG *h)
@@ -1756,6 +1786,13 @@ HRESULT BasicVideoImpl::GetCurrentImage(LONG *size, LONG *image)
     r->make_dib((BYTE *)image);
     *size = (LONG)need;
     return S_OK;
+}
+HRESULT BasicVideoImpl::GetVideoPaletteEntries(LONG, LONG, LONG *got, LONG *)
+{
+    if (!got) return E_POINTER;
+    if (!r->connected_()) return VFW_E_NOT_CONNECTED;
+    *got = 0;
+    return (HRESULT)0x80040220; /* VFW_E_NO_PALETTE_AVAILABLE: frames are RGB */
 }
 HRESULT BasicVideoImpl::IsUsingDefaultSource() { if (!r->connected_()) return VFW_E_NOT_CONNECTED; return r->src_default_ ? S_OK : S_FALSE; }
 HRESULT BasicVideoImpl::IsUsingDefaultDestination() { if (!r->connected_()) return VFW_E_NOT_CONNECTED; return r->dst_default_ ? S_OK : S_FALSE; }
@@ -1877,6 +1914,7 @@ HRESULT WindowlessControl::SetVideoClippingWindow(HWND hwnd)
 {
     if (!w32.IsWindow(hwnd)) return E_INVALIDARG;
     tt::ScopedLock l(r->lock_);
+    if (r->kind_ == KIND_VMR9 && r->connected_()) return VFW_E_WRONG_STATE;   /* Win11: set before connecting */
     r->clip_ = hwnd;
     if (r->kind_ == KIND_VMR9 && r->mode_ == VMRMode_Windowless && !r->streams_) r->streams_ = 4;
     return S_OK;
@@ -1984,20 +2022,26 @@ HRESULT AllocNotify::AllocateSurfaceHelper(VMR9AllocationInfo *info, DWORD *n, I
 {
     if (!info || !n || !s) return E_POINTER;
     if (!*n || !info->dwWidth || !info->dwHeight) return E_INVALIDARG;
+    constexpr DWORD offscreen_texture = VMR9AllocFlag_OffscreenSurface | VMR9AllocFlag_TextureSurface;
+    if ((info->dwFlags & offscreen_texture) == offscreen_texture) return E_INVALIDARG;   /* Win11: one kind of surface */
     std::vector<tt::IUnknown *> to_release;
     HRESULT res = S_OK;
     {
         tt::ScopedLock p(r->present_lock_);
         IDirect3DDevice9_ *dev = r->dev_;
         if (!dev) return E_FAIL;
-        UINT fmt = info->Format ? info->Format : D3DFMT_X8R8G8B8;
+        /* Win11: fewer buffers than MinBuffers allocates none and succeeds */
+        if (*n < info->MinBuffers) { *n = 0; return S_OK; }
+        if (!info->Format) info->Format = D3DFMT_X8R8G8B8;   /* Win11 reports the format it picked */
+        UINT fmt = info->Format;
         for (DWORD i = 0; i < *n; i++) {
             HRESULT hr;
             s[i] = nullptr;
             if (info->dwFlags & VMR9AllocFlag_TextureSurface) {
                 IDirect3DTexture9_ *t = nullptr;
-                hr = dev->CreateTexture(info->dwWidth, info->dwHeight, 1, (info->dwFlags & VMR9AllocFlag_3DRenderTarget) ? 1 /* D3DUSAGE_RENDERTARGET */ : 0,
-                                        fmt, info->Pool, &t, nullptr);
+                /* Win11: a plain texture is D3DUSAGE_DYNAMIC (the VMR writes it from the CPU) */
+                DWORD usage = (info->dwFlags & VMR9AllocFlag_3DRenderTarget) ? 1 /* D3DUSAGE_RENDERTARGET */ : 0x200 /* D3DUSAGE_DYNAMIC */;
+                hr = dev->CreateTexture(info->dwWidth, info->dwHeight, 1, usage, fmt, info->Pool, &t, nullptr);
                 if (hr >= 0) { hr = t->GetSurfaceLevel(0, &s[i]); to_release.push_back(t); }
             } else if (info->dwFlags & VMR9AllocFlag_3DRenderTarget)
                 hr = dev->CreateRenderTarget(info->dwWidth, info->dwHeight, fmt, 0, 0, TRUE, &s[i], nullptr);
@@ -2005,6 +2049,7 @@ HRESULT AllocNotify::AllocateSurfaceHelper(VMR9AllocationInfo *info, DWORD *n, I
             if (hr < 0) {
                 for (DWORD j = 0; j < i; j++) { to_release.push_back(s[j]); s[j] = nullptr; }
                 s[i] = nullptr;
+                *n = 0;   /* Win11: no surfaces on failure */
                 res = hr;
                 break;
             }

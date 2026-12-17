@@ -1487,7 +1487,13 @@ HRESULT Renderer::receive(InputPin *, IMediaSample_ *s)
     }
     if (state_ == State_Paused && !block_in_pause()) { hr = S_OK; goto out; }
     for (;;) {
-        while (state_ == State_Paused && !flushing_) pthread_cond_wait(&cond_, &lock_);
+        while (state_ == State_Paused && !flushing_) {
+            /* paused from running while this sample waits for its time: the held sample completes the pause
+             * (CBaseRenderer: HaveCurrentSample; bug: GetState stayed VFW_S_STATE_INTERMEDIATE until Run, and
+             * GetState(INFINITE) hung, because upstream cannot deliver another sample past this one) */
+            if (!ready_) { ready_ = true; pthread_cond_broadcast(&cond_); }
+            pthread_cond_wait(&cond_, &lock_);
+        }
         if (state_ == State_Stopped || flushing_) { hr = S_OK; goto out; }
         if (wait_until(st - lead())) break;
     }
