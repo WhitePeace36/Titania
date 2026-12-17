@@ -1,7 +1,9 @@
 /*
  * wave_1017_audit21_22: regression tests for Deep Audits #21 (user32) and #22 (ntdll ports, rpcrt4, oleaut32).
  *   1. SendMessageTimeoutW(WM_GETTEXT) to another thread whose handler outlives the timeout: ERROR_TIMEOUT, and
- *      the handler never writes into the sender's stack after the call returned (src/user32_xlate.cpp).
+ *      the handler never writes into the sender's stack after the call returned (src/user32_xlate.cpp). A late
+ *      handler that sends back to the sender (SMTO_NORMAL and SMTO_BLOCK) does not deadlock, and one whose thread
+ *      exits inside it does not hang the sender.
  *   2. TranslateAcceleratorW / CopyAcceleratorTableW racing DestroyAcceleratorTable (src/user32_ext.cpp).
  *   3. LoadStringW with a negative size and a truncated RT_STRING bundle; LoadMenuIndirectW with a template that
  *      runs into an inaccessible page (src/user32_ext.cpp, src/menu.cpp).
@@ -33,11 +35,11 @@ static LRESULT CALLBACK slow_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     return DefWindowProcW(h, m, wp, lp);
 }
-typedef struct { HWND hwnd; HANDLE ready; } slow_ctx;
+typedef struct { HWND hwnd; HANDLE ready; const WCHAR *cls; } slow_ctx;
 static DWORD WINAPI slow_thread(void *p)
 {
     slow_ctx *c = (slow_ctx *)p;
-    c->hwnd = CreateWindowExW(0, L"wave1017_slow", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, GetModuleHandleW(NULL), NULL);
+    c->hwnd = CreateWindowExW(0, c->cls, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, GetModuleHandleW(NULL), NULL);
     SetEvent(c->ready);
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) DispatchMessageW(&msg);
@@ -67,7 +69,7 @@ static void test_send_timeout(void)
     wc.hInstance = GetModuleHandleW(NULL);
     wc.lpszClassName = L"wave1017_slow";
     CHECK(RegisterClassW(&wc) != 0);
-    slow_ctx c = { NULL, CreateEventW(NULL, TRUE, FALSE, NULL) };
+    slow_ctx c = { NULL, CreateEventW(NULL, TRUE, FALSE, NULL), L"wave1017_slow" };
     DWORD tid = 0;
     HANDLE th = CreateThread(NULL, 0, slow_thread, &c, 0, &tid);
     CHECK(WaitForSingleObject(c.ready, 5000) == WAIT_OBJECT_0 && c.hwnd);
@@ -79,6 +81,62 @@ static void test_send_timeout(void)
     CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0);
     CloseHandle(th);
     CloseHandle(c.ready);
+}
+
+static HWND g_back_target;
+static HANDLE g_handler_done;
+static volatile LONG g_exit, g_back_result;
+static LRESULT CALLBACK back_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (m == WM_USER + 17) return 17;   /* on the sender's window */
+    if (m == WM_GETTEXT) {   /* past the sender's timeout, then exits its thread or sends back to the sender */
+        Sleep(100);
+        if (g_exit) ExitThread(0);
+        g_back_result = (LONG)SendMessageW(g_back_target, WM_USER + 17, 0, 0);
+        SetEvent(g_handler_done);
+        return 0;
+    }
+    return DefWindowProcW(h, m, wp, lp);
+}
+static void test_send_late(void)
+{
+    WNDCLASSW wc = { 0 };
+    wc.lpfnWndProc = back_proc;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.lpszClassName = L"wave1017_back";
+    CHECK(RegisterClassW(&wc) != 0);
+    g_back_target = CreateWindowExW(0, L"wave1017_back", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, wc.hInstance, NULL);
+    g_handler_done = CreateEventW(NULL, TRUE, FALSE, NULL);
+    CHECK(g_back_target && g_handler_done);
+    for (int i = 0; i < 4; i++) {
+        UINT flags = (i & 1) ? SMTO_BLOCK : SMTO_NORMAL;
+        g_exit = i >= 2;
+        g_back_result = 0;
+        ResetEvent(g_handler_done);
+        slow_ctx c = { NULL, CreateEventW(NULL, TRUE, FALSE, NULL), L"wave1017_back" };
+        DWORD tid = 0;
+        HANDLE th = CreateThread(NULL, 0, slow_thread, &c, 0, &tid);
+        CHECK(WaitForSingleObject(c.ready, 5000) == WAIT_OBJECT_0 && c.hwnd);
+        WCHAR buf[64];
+        DWORD_PTR r = 0;
+        SetLastError(0);
+        CHECK(!SendMessageTimeoutW(c.hwnd, WM_GETTEXT, 64, (LPARAM)buf, flags, 20, &r));
+        CHECK(GetLastError() == ERROR_TIMEOUT);
+        /* Windows returned at the timeout: handle the send-back now, until the handler or its thread is done */
+        HANDLE wait = g_exit ? th : g_handler_done;
+        DWORD t0 = GetTickCount();
+        MSG msg;
+        while (GetTickCount() - t0 < 5000 && MsgWaitForMultipleObjects(1, &wait, FALSE, 5000, QS_SENDMESSAGE) == WAIT_OBJECT_0 + 1)
+            PeekMessageW(&msg, NULL, 0, 0, PM_NOREMOVE);
+        CHECK(WaitForSingleObject(wait, 0) == WAIT_OBJECT_0);
+        if (!g_exit) CHECK(g_back_result == 17);
+        PostThreadMessageW(tid, WM_QUIT, 0, 0);
+        CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0);
+        CloseHandle(th);
+        CloseHandle(c.ready);
+    }
+    DestroyWindow(g_back_target);
+    CloseHandle(g_handler_done);
 }
 
 /* ------------------------------------------------------------------ 2. accelerator tables across threads */
@@ -422,6 +480,7 @@ int main(int argc, char **argv)
     char exe[MAX_PATH];
     GetModuleFileNameA(NULL, exe, MAX_PATH);
     test_send_timeout();
+    test_send_late();
     test_accelerators();
     test_resources();
     test_ports();

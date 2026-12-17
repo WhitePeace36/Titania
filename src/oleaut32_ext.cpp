@@ -2992,7 +2992,7 @@ struct DispTypeInfoImpl final : ITypeInfo {
                 UINT n = 0;
                 for (size_t k = 0; k <= m.params.size() && n < cMaxNames; k++) {
                     if (!(rgbstrNames[n] = tt_SysAllocString(k ? m.params[k - 1].name.c_str() : m.name.c_str()))) {
-                        while (n) tt_SysFreeString(rgbstrNames[--n]);   /* no silent hole on OOM */
+                        while (n) { tt_SysFreeString(rgbstrNames[--n]); rgbstrNames[n] = NULL; }   /* no silent hole on OOM */
                         return E_OUTOFMEMORY;
                     }
                     n++;

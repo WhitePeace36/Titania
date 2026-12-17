@@ -733,7 +733,9 @@ static DWORD binding_connection(Binding *b, const RPC_INTERFACE_ *itf, int *fd, 
      * Found here, before the request goes, a fresh connection is safe; after it went, the call may have run */
     while (*fd >= 0) {
         pollfd pf = { *fd, POLLIN, 0 };
-        if (poll(&pf, 1, 0) == 0) break;   /* quiet: still open */
+        int r = poll(&pf, 1, 0);
+        if (r == 0) break;   /* quiet: still open */
+        if (r < 0 && errno == EINTR) continue;
         close(*fd);
         *fd = -1;
         tt::ScopedLock l(b->lock);

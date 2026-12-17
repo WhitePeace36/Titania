@@ -1155,7 +1155,11 @@ static WINAPI HRESULT tt_SafeArrayCopyData(SAFEARRAY *src, SAFEARRAY *dst)
         for (ULONG64 i = 0; i < n; i++) {
             BSTR s = ((BSTR *)src->pvData)[i];
             BSTR *d = (BSTR *)dst->pvData + i;
-            if (s && !(*d = tt_SysAllocStringByteLen((const char *)s, tt_SysStringByteLen(s)))) { sa_clear_elements(dst); return E_OUTOFMEMORY; }
+            *d = s ? tt_SysAllocStringByteLen((const char *)s, tt_SysStringByteLen(s)) : NULL;
+            if (s && !*d) {   /* free our partial copy even when dst is not FADF_BSTR (sa_clear_elements skips it) */
+                while (i) { d = (BSTR *)dst->pvData + --i; tt_SysFreeString(*d); *d = NULL; }
+                return E_OUTOFMEMORY;
+            }
         }
     } else {
         memcpy(dst->pvData, src->pvData, bytes);

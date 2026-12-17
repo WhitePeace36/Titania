@@ -239,7 +239,7 @@ public:
         ULONG n = *count < fields.size() ? *count : (ULONG)fields.size();
         for (ULONG i = 0; i < n; i++) {
             if ((names[i] = tt_SysAllocString(fields[i].name.c_str()))) continue;
-            while (i) tt_SysFreeString(names[--i]);   /* no silent hole on OOM */
+            while (i) { tt_SysFreeString(names[--i]); names[i] = NULL; }   /* no silent hole on OOM */
             return E_OUTOFMEMORY;
         }
         *count = n;

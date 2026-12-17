@@ -399,7 +399,15 @@ bool tt_user32::send_message_ex(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t fr
     bool pump_sent_msg = !(flags & SMTO_BLOCK_);
     if (pump_sent_msg) __atomic_add_fetch(&me->msg_waiting, 1, __ATOMIC_SEQ_CST);
     /* shortcut: a started pointer message is waited for past the timeout, until it is marshaled like xproc_send */
-    auto give_up = [&](int why) { if (sent_abandon(s)) gave_up = why; else if (__atomic_load_n(&s->done, __ATOMIC_ACQUIRE) == 5) late = why; };
+    /* late: past the timeout, where Windows would already have returned, so SMTO_BLOCK pumps too (a handler
+     * that sends back to us must not deadlock) */
+    auto give_up = [&](int why) {
+        if (sent_abandon(s)) gave_up = why;
+        else if (__atomic_load_n(&s->done, __ATOMIC_ACQUIRE) == 5) {
+            late = why;
+            if (!pump_sent_msg) { pump_sent_msg = true; __atomic_add_fetch(&me->msg_waiting, 1, __ATOMIC_SEQ_CST); }
+        }
+    };
     while (!(d = __atomic_load_n(&s->done, __ATOMIC_ACQUIRE)) || d == 5) {
         uint32_t seq = __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE);
         struct tt_msgq *mq = pump_sent_msg ? __atomic_load_n(&me->msgq, __ATOMIC_ACQUIRE) : NULL;   /* made by whoever sends to us first */
