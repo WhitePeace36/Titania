@@ -1222,7 +1222,9 @@ LONG chain_verdict(X509 *signer, STACK_OF(X509) *certs, STACK_OF(X509_CRL) *crls
         if (dl > 0 && add_crl && add_crl(store, 1 /* X509_ASN_ENCODING */, der, (DWORD)dl, 4 /* CERT_STORE_ADD_ALWAYS */, nullptr)) has_crl = true;
         OPENSSL_free(der);
     }
-    if (has_crl) flags |= 0x40000000u;   /* CERT_CHAIN_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT */
+    /* CERT_CHAIN_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT; unasked (no WTD_REVOKE_WHOLECHAIN) only against the embedded
+     * CRLs and the cache (CERT_CHAIN_REVOCATION_CHECK_CACHE_ONLY): no fetching */
+    if (has_crl && !(flags & 0x40000000u)) flags |= 0x40000000u | 0x80000000u;
     LONG bad = chain_check(store, cc, usage, ts, flags);
     store_close(store);
     cert_free(cc);

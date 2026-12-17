@@ -953,7 +953,14 @@ static WINAPI BOOL tt_CryptGetTimeValidObject(const char *pszTimeValidOid, void 
             if (ctx_oid == (const char *)2 && !(dwFlags & CRYPT_DONT_CHECK_TIME_VALIDITY_)) {
                 if (!crl_valid_at((const CRL_CONTEXT *)obj, when)) {
                     crl_free((const CRL_CONTEXT *)obj);
-                    continue;
+                    obj = nullptr;
+                    /* a stale cached copy: fetch it afresh (unless the caller keeps to the cache) */
+                    if ((rflags & (CRYPT_CACHE_ONLY_RETRIEVAL_ | CRYPT_WIRE_ONLY_RETRIEVAL_)) ||
+                        !retrieve_object_by_url_impl(arr->rgwszUrl[i], ctx_oid, rflags | CRYPT_WIRE_ONLY_RETRIEVAL_, dwTimeout, &obj, nullptr, false) ||
+                        !obj || !crl_valid_at((const CRL_CONTEXT *)obj, when)) {
+                        if (obj) crl_free((const CRL_CONTEXT *)obj);
+                        continue;
+                    }
                 }
             }
             *ppvObject = obj;

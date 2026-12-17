@@ -4,8 +4,9 @@
  * (BASE, AUTHENTICODE, AUTHENTICODE_TS, SSL with RFC 2818/6125 name matching, BASIC_CONSTRAINTS,
  * NT_AUTH, MICROSOFT_ROOT, EV), CertFindChainInStore and CRL-based revocation
  * (CertVerifyRevocation). Revocation data comes from the stores (CRLs added by the program or in
- * the CA/Root/MY system stores); nothing is fetched from the network, so certificates whose
- * status needs a CRL or OCSP responder that is not at hand report what Windows reports offline:
+ * the CA/Root/MY system stores), else from the certificate's CRL distribution points through cryptnet
+ * (http(s), its disk cache); certificates whose status needs a CRL or OCSP responder that is not at
+ * hand report what Windows reports offline:
  * CRYPT_E_REVOCATION_OFFLINE (CERT_TRUST_REVOCATION_STATUS_UNKNOWN | IS_OFFLINE_REVOCATION).
  */
 #include "crypt_int.h"
@@ -664,8 +665,27 @@ bool has_rev_pointers(const CERT_CONTEXT *c)
     }
     return false;
 }
-/* the status of one certificate from the CRLs of its issuer in these stores */
-rev_result check_revocation(const CERT_CONTEXT *c, const CERT_CONTEXT *issuer, const std::vector<void *> &stores, uint64_t when)
+/* the issuer's current CRL from the certificate's distribution points when no store holds one, as Windows'
+ * revocation provider (cryptnet) fetches it: http(s) only, its disk cache; cache_only keeps it off the wire */
+void *fetch_crl_store(const CERT_CONTEXT *c, const CERT_CONTEXT *issuer, bool cache_only, DWORD timeout_ms)
+{
+    if (!timeout_ms || !find_ext(c->pCertInfo, "2.5.29.31")) return nullptr;
+    typedef BOOL (WINAPI *tvo_t)(const char *, void *, const CERT_CONTEXT *, FT *, DWORD, DWORD, void **, void *, void *);
+    typedef BOOL (WINAPI *add_t)(void *, const CRL_CONTEXT *, DWORD, const CRL_CONTEXT **);
+    void *crl = nullptr;
+    if (!api<tvo_t>("cryptnet", "CryptGetTimeValidObject")((const char *)3 /* TIME_VALID_OID_GET_CRL_FROM_CERT */, (void *)c,
+            issuer, nullptr, cache_only ? 0x2 /* CRYPT_CACHE_ONLY_RETRIEVAL */ : 0, timeout_ms, &crl, nullptr, nullptr) || !crl)
+        return nullptr;
+    void *mem = api<void *(WINAPI *)(const char *, DWORD, void *, DWORD, const void *)>("crypt32", "CertOpenStore")(
+        (const char *)2 /* CERT_STORE_PROV_MEMORY */, 0, nullptr, 0, nullptr);
+    if (mem) api<add_t>("crypt32", "CertAddCRLContextToStore")(mem, (const CRL_CONTEXT *)crl, 4 /* ALWAYS */, nullptr);
+    crl_free((const CRL_CONTEXT *)crl);
+    return mem;
+}
+/* the status of one certificate from the CRLs of its issuer in these stores, else (fetch_ms: a URL retrieval
+ * timeout) from the CRL its distribution points name */
+rev_result check_revocation(const CERT_CONTEXT *c, const CERT_CONTEXT *issuer, const std::vector<void *> &stores, uint64_t when,
+                            DWORD fetch_ms = 0, bool cache_only = false)
 {
     rev_result r;
     if (!issuer) { r.error = has_rev_pointers(c) ? E_REVOCATION_OFFLINE : E_NO_REVOCATION_CHECK; return r; }
@@ -697,6 +717,11 @@ rev_result check_revocation(const CERT_CONTEXT *c, const CERT_CONTEXT *issuer, c
     }
     if (r.checked) return r;
     if (found_crl) { r.checked = true; return r; }
+    if (void *net = fetch_crl_store(c, issuer, cache_only, fetch_ms)) {
+        r = check_revocation(c, issuer, { net }, when);
+        store_close(net);
+        return r;
+    }
     r.error = has_rev_pointers(c) ? E_REVOCATION_OFFLINE : E_NO_REVOCATION_CHECK;
     return r;
 }
@@ -1064,7 +1089,9 @@ again:
             bool want = (rflags & 0x10000000 /* END_CERT */) ? i == 0 : (rflags & 0x40000000 /* EXCLUDE_ROOT */) ? i + 1 < n || !self_issued(path[i]) : true;
             if (!want) continue;
             if (i == n - 1 && self_issued(path[i]) && !(rflags & 0x10000000)) continue;   /* a root has nothing above it to revoke it */
-            revs[i] = check_revocation(path[i], i + 1 < n ? path[i + 1] : nullptr, rstores, when);
+            uint64_t now_ms = mono_ms();
+            revs[i] = check_revocation(path[i], i + 1 < n ? path[i + 1] : nullptr, rstores, when, now_ms < deadline ? (DWORD)(deadline - now_ms) : 0,
+                                       (flags | e->flags) & (0x80000000 /* REVOCATION_CHECK_CACHE_ONLY */ | 0x4 /* CACHE_ONLY_URL_RETRIEVAL */));
             if (revs[i].error == E_REVOKED) errs[i] |= T_REVOKED;
             else if (revs[i].error) errs[i] |= T_REV_UNKNOWN | T_OFFLINE_REV;
             revs[i].checked = true;
@@ -1389,21 +1416,14 @@ static WINAPI BOOL tt_CertVerifyCertificateChainPolicy(const char *policy, const
             static const BYTE test_root[20] = { 0x2b, 0xd6, 0x3d, 0x28, 0xd7, 0xbc, 0xd0, 0xe2, 0x51, 0x19, 0x5a, 0xeb, 0x51, 0x92, 0x43, 0xc1, 0x31, 0x42, 0xeb, 0xc3 };
             if (h.size() == 20 && !memcmp(h.data(), test_root, 20)) st->dwError = CERT_E_UNTRUSTEDTESTROOT_;
         }
-        /* code signing usage: an end certificate with EKUs must list code signing (timestamping for _TS) */
-        if (!st->dwError && c->cChain && c->rgpChain[0]->cElement && !(flags & F_IGNORE_WRONG_USAGE)) {
-            USAGE_MATCH um = { 0, { 1, nullptr } };
-            char oid_cs[] = "1.3.6.1.5.5.7.3.3", oid_ts[] = "1.3.6.1.5.5.7.3.8";
-            char *one = id == 2 ? oid_cs : oid_ts;
-            um.Usage.rgpszUsageIdentifier = &one;
-            if (!usage_ok(c->rgpChain[0]->rgpElement[0]->pCertContext, &um)) { st->dwError = CERT_E_WRONG_USAGE_; st->lChainIndex = 0; st->lElementIndex = 0; }
-        }
+        /* no EKU check of its own: Windows passes a server-auth-only chain (the usage is the chain's RequestedUsage) */
         break;
     }
     case 4: case 9: {   /* SSL (and SSL_F12) */
         SSL_EXTRA x = {};
         bool have_x = read_ssl_extra(para, &x);
         DWORD checks = have_x ? x.fdwChecks : 0;
-        DWORD bflags = flags;
+        DWORD bflags = flags | F_IGNORE_CA_REV | F_IGNORE_ROOT_REV;   /* SSL: an unknown revocation status counts on the end certificate only */
         if (checks & 0x100 /* SECURITY_FLAG_IGNORE_UNKNOWN_CA */) bflags |= F_ALLOW_UNKNOWN_CA;
         if (checks & 0x2000 /* IGNORE_CERT_DATE_INVALID */) bflags |= F_IGNORE_TIME;
         if (checks & 0x200 /* IGNORE_WRONG_USAGE */) bflags |= F_IGNORE_WRONG_USAGE;
@@ -1428,8 +1448,9 @@ static WINAPI BOOL tt_CertVerifyCertificateChainPolicy(const char *policy, const
         if (!st->dwError) { st->dwError = CERT_E_UNTRUSTEDCA_; st->lChainIndex = 0; st->lElementIndex = c->cChain ? (LONG)c->rgpChain[0]->cElement - 1 : -1; }
         break;
     }
-    case 7: {   /* MICROSOFT_ROOT: base checks without honoring MICROSOFT_ROOT_* bits as BASE ignore flags */
-        base_policy(c, 0, st);
+    case 7: {   /* MICROSOFT_ROOT: base checks without honoring MICROSOFT_ROOT_* bits as BASE ignore flags; Windows
+                 * does not check the time (an expired Microsoft-signed chain passes) */
+        base_policy(c, F_IGNORE_TIME, st);
         bool app_root = (flags & 0x20000 /* MICROSOFT_ROOT_CERT_CHAIN_POLICY_CHECK_APPLICATION_ROOT_FLAG */) != 0;
         if (!st->dwError) {
             if (!c->cChain || !c->rgpChain[0]->cElement ||
@@ -1565,7 +1586,7 @@ static WINAPI const CHAIN *tt_CertFindChainInStore(void *s, DWORD enc, DWORD fla
 
 /* ================================================================== CertVerifyRevocation */
 namespace {
-struct REV_PARA { DWORD cbSize; const CERT_CONTEXT *pIssuerCert; DWORD cCertStore; void **rgCertStore; void *hCrlStore; FT *pftTimeToUse; };
+struct REV_PARA { DWORD cbSize; const CERT_CONTEXT *pIssuerCert; DWORD cCertStore; void **rgCertStore; void *hCrlStore; FT *pftTimeToUse; DWORD dwUrlRetrievalTimeout; };
 struct REV_STATUS { DWORD cbSize, dwIndex, dwError, dwReason; BOOL fHasFreshnessTime; DWORD dwFreshnessTime; };
 }
 static WINAPI BOOL tt_CertVerifyRevocation(DWORD enc, DWORD type, DWORD n, void **contexts, DWORD flags, REV_PARA *para, REV_STATUS *st)
@@ -1595,7 +1616,8 @@ static WINAPI BOOL tt_CertVerifyRevocation(DWORD enc, DWORD type, DWORD n, void 
                 if (issuer) break;
             }
         }
-        rev_result r = check_revocation(c, issuer, stores, when);
+        DWORD fetch_ms = para && para->cbSize >= offsetof(REV_PARA, dwUrlRetrievalTimeout) + sizeof(DWORD) && para->dwUrlRetrievalTimeout ? para->dwUrlRetrievalTimeout : 15000;
+        rev_result r = check_revocation(c, issuer, stores, when, fetch_ms, flags & 2 /* CERT_VERIFY_CACHE_ONLY_BASED_REVOCATION */);
         if (own) cert_free(issuer);
         if (r.error) { st->dwIndex = i; st->dwError = r.error; st->dwReason = r.reason; ok = FALSE; tt_set_last_error(r.error); }
     }

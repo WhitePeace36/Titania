@@ -927,9 +927,21 @@ static void test_serialization(void)
     HCERTSTORE byname = CertOpenStore("Memory", 0, 0, 0, NULL);
     CHECK(byname != NULL); CertCloseStore(byname, 0);
 }
+/* CurrentUser\My's certificate files (%APPDATA%\Microsoft\SystemCertificates\My\Certificates\<SHA-1>) */
+static HANDLE my_cert_file(const BYTE *der, DWORD n)
+{
+    PCCERT_CONTEXT c = mk(der, n);
+    BYTE h[20]; DWORD hl = sizeof h;
+    WCHAR path[MAX_PATH]; DWORD at = c ? GetEnvironmentVariableW(L"APPDATA", path, MAX_PATH) : 0;
+    if (!c || !CertGetCertificateContextProperty(c, CERT_SHA1_HASH_PROP_ID, h, &hl) || !at || at > MAX_PATH - 100) { if (c) CertFreeCertificateContext(c); return INVALID_HANDLE_VALUE; }
+    CertFreeCertificateContext(c);
+    at += swprintf(path + at, MAX_PATH - at, L"\\Microsoft\\SystemCertificates\\My\\Certificates\\");
+    for (DWORD i = 0; i < 20; i++) at += swprintf(path + at, MAX_PATH - at, L"%02X", h[i]);
+    return CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+}
 static void test_system_and_registry_stores(void)
 {
-    /* system stores persist in the registry: a certificate added to MY is there after reopening */
+    /* system stores persist: a certificate added to MY is there after reopening (as a file, as on Windows) */
     HCERTSTORE my = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_CURRENT_USER, L"My");
     CHECK(my != NULL);
     PCCERT_CONTEXT added = NULL;
@@ -940,12 +952,9 @@ static void test_system_and_registry_stores(void)
     CHECK(CertGetCertificateContextProperty(added, CERT_ACCESS_STATE_PROP_ID, &acc, &n) && (acc & CERT_ACCESS_STATE_WRITE_PERSIST_FLAG) && (acc & CERT_ACCESS_STATE_SYSTEM_STORE_FLAG));
     CertFreeCertificateContext(added);
     CertCloseStore(my, 0);
-    HKEY k;
-    CHECK(!RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\SystemCertificates\\MY\\Certificates", 0, KEY_READ, &k));
-    DWORD subkeys = 0;
-    RegQueryInfoKeyW(k, NULL, NULL, NULL, &subkeys, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
-    CHECK(subkeys >= 1);
-    RegCloseKey(k);
+    HANDLE mf = my_cert_file(fx_code_der, sizeof fx_code_der);
+    CHECK(mf != INVALID_HANDLE_VALUE);
+    if (mf != INVALID_HANDLE_VALUE) CloseHandle(mf);
     my = CertOpenSystemStoreA(0, "MY");
     PCCERT_CONTEXT again = CertFindCertificateInStore(my, X509_ASN_ENCODING, 0, CERT_FIND_SUBJECT_STR_A, "code.example.test", NULL);
     BYTE pb[32]; DWORD pl = sizeof pb;
@@ -980,18 +989,19 @@ static void test_system_and_registry_stores(void)
         CertFreeCertificateContext(viaro);
     }
     CertCloseStore(ro, 0);
-    /* what the registry has (a registry store reads it afresh; opens of a system store share one cache) */
-    HKEY myk = NULL;
-    RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\SystemCertificates\\MY", 0, KEY_READ, &myk);
-    HCERTSTORE ro2 = CertOpenStore(CERT_STORE_PROV_REG, 0, 0, CERT_STORE_READONLY_FLAG, myk);
-    PCCERT_CONTEXT viaro2 = ro2 ? CertFindCertificateInStore(ro2, X509_ASN_ENCODING, 0, CERT_FIND_SUBJECT_STR_A, "code.example.test", NULL) : NULL;
+    /* what the file has (read afresh; opens of a system store share one cache) */
+    HCERTSTORE ro2 = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
+    PCCERT_CONTEXT viaro2 = NULL;
+    BYTE el[4096]; DWORD ell = 0;
+    mf = my_cert_file(fx_code_der, sizeof fx_code_der);
+    if (mf != INVALID_HANDLE_VALUE) { ReadFile(mf, el, sizeof el, &ell, NULL); CloseHandle(mf); }
+    CHECK(ell && CertAddSerializedElementToStore(ro2, el, ell, CERT_STORE_ADD_ALWAYS, 0, CERT_STORE_CERTIFICATE_CONTEXT_FLAG, NULL, (const void **)&viaro2));
     pl = sizeof pb;
     CHECK(viaro2 && CertGetCertificateContextProperty(viaro2, CERT_FRIENDLY_NAME_PROP_ID, pb, &pl) && !wcscmp((WCHAR *)pb, L"Code"));   /* not persisted */
     pl = sizeof pb;
     CHECKERR(CertGetCertificateContextProperty(viaro2, CERT_DESCRIPTION_PROP_ID, pb, &pl), CRYPT_E_NOT_FOUND);
     if (viaro2) CertFreeCertificateContext(viaro2);
     CertCloseStore(ro2, 0);
-    RegCloseKey(myk);
     /* bug: CERT_SYSTEM_STORE_RELOCATE_FLAG (0x80000000) went unnoticed and its para was read as the name */
     CERT_SYSTEM_STORE_RELOCATE_PARA rp = { { HKEY_CURRENT_USER }, { L"MY" } };
     CHECKERR(CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_CURRENT_USER | CERT_SYSTEM_STORE_RELOCATE_FLAG, &rp), ERROR_FILE_NOT_FOUND);
@@ -1397,7 +1407,7 @@ static void test_chains(void)
         ssl.pwszServerName = (WCHAR *)L"leaf.example.test"; CHECK(policy(CERT_CHAIN_POLICY_SSL, ch, 0, &ssl, NULL) == (DWORD)CERT_E_CN_NO_MATCH);   /* the CN does not count when SANs exist */
         ssl.fdwChecks = SECURITY_FLAG_IGNORE_CERT_CN_INVALID; CHECK(policy(CERT_CHAIN_POLICY_SSL, ch, 0, &ssl, NULL) == 0);
         CHECK(policy(CERT_CHAIN_POLICY_BASIC_CONSTRAINTS, ch, 0, NULL, NULL) == 0);
-        CHECK(policy(CERT_CHAIN_POLICY_AUTHENTICODE, ch, 0, NULL, NULL) == (DWORD)CERT_E_WRONG_USAGE);   /* not a code signing certificate */
+        CHECK(policy(CERT_CHAIN_POLICY_AUTHENTICODE, ch, 0, NULL, NULL) == 0);   /* no EKU check of its own (Wine's chain.c on Windows) */
         CHECK(policy(CERT_CHAIN_POLICY_MICROSOFT_ROOT, ch, 0, NULL, NULL) == (DWORD)CERT_E_UNTRUSTEDROOT);
         EV_EXTRA_CERT_CHAIN_POLICY_STATUS evs = { sizeof evs };
         CERT_CHAIN_POLICY_PARA pp = { sizeof pp, 0, NULL }; CERT_CHAIN_POLICY_STATUS ps = { sizeof ps, 0, 0, 0, &evs };
@@ -1660,12 +1670,7 @@ static void test_microsoft_chain(void)
               !(ch->TrustStatus.dwErrorStatus & (CERT_TRUST_IS_PARTIAL_CHAIN | CERT_TRUST_IS_UNTRUSTED_ROOT | CERT_TRUST_INVALID_BASIC_CONSTRAINTS)));
         CERT_CHAIN_POLICY_PARA pp = { sizeof pp }; CERT_CHAIN_POLICY_STATUS ps = { sizeof ps };
         CHECK(CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_MICROSOFT_ROOT, ch, &pp, &ps) &&
-              ps.dwError == (DWORD)CERT_E_EXPIRED);
-        /* Review Low #1: MICROSOFT_ROOT flags (0x10000 ENABLE_TEST_ROOT_FLAG, etc.) must not act as BASE ignore flags */
-        pp.dwFlags = 0x10000 | CERT_CHAIN_POLICY_IGNORE_ALL_NOT_TIME_VALID_FLAGS;
-        memset(&ps, 0, sizeof ps); ps.cbSize = sizeof ps;
-        CHECK(CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_MICROSOFT_ROOT, ch, &pp, &ps) &&
-              ps.dwError == (DWORD)CERT_E_EXPIRED);
+              ps.dwError == 0);   /* Windows' Microsoft root policy does not check the time (Wine's chain.c, chain32) */
         CertFreeCertificateChain(ch);
     }
     /* Review Low #1: 0x10000 (MICROSOFT_ROOT ENABLE_TEST_ROOT_FLAG) must not mask CERT_TRUST_IS_EXPLICIT_DISTRUST */
@@ -2583,7 +2588,8 @@ static void test_pfx(void)
     if (fr) NCryptFreeObject(h);
     CertFreeCertificateContext(leaf);
     CertCloseStore(s, 0);
-    s = PFXImportCertStore(&pfx, L"titania", PKCS12_NO_PERSIST_KEY);
+    /* an in-process key: NCrypt with PKCS12_ALWAYS_CNG_KSP (an RSA key without it is a CryptoAPI one, wave_1061) */
+    s = PFXImportCertStore(&pfx, L"titania", PKCS12_NO_PERSIST_KEY | PKCS12_ALWAYS_CNG_KSP);
     leaf = s ? CertFindCertificateInStore(s, X509_ASN_ENCODING, 0, CERT_FIND_HAS_PRIVATE_KEY, NULL, NULL) : NULL;
     CHECK(leaf && CryptAcquireCertificatePrivateKey(leaf, CRYPT_ACQUIRE_ALLOW_NCRYPT_KEY_FLAG, NULL, &h, &spec, &fr) && spec == CERT_NCRYPT_KEY_SPEC && !fr);
     out2.cbData = 0; out2.pbData = NULL;
@@ -2591,7 +2597,7 @@ static void test_pfx(void)
     CertFreeCertificateContext(leaf);
     CertCloseStore(s, 0);
     /* bug: PKCS12_NO_PERSIST_KEY dropped CRYPT_EXPORTABLE */
-    s = PFXImportCertStore(&pfx, L"titania", PKCS12_NO_PERSIST_KEY | CRYPT_EXPORTABLE);
+    s = PFXImportCertStore(&pfx, L"titania", PKCS12_NO_PERSIST_KEY | PKCS12_ALWAYS_CNG_KSP | CRYPT_EXPORTABLE);
     leaf = s ? CertFindCertificateInStore(s, X509_ASN_ENCODING, 0, CERT_FIND_HAS_PRIVATE_KEY, NULL, NULL) : NULL;
     DWORD pol = 0, pr = 0;
     CHECK(leaf && CryptAcquireCertificatePrivateKey(leaf, CRYPT_ACQUIRE_ALLOW_NCRYPT_KEY_FLAG, NULL, &h, &spec, &fr) &&
