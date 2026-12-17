@@ -2818,7 +2818,7 @@ static void log_icb_fault(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, const
         ULONG_PTR kind = rec->ExceptionInformation[0];
         p = crash_append_str(buf, sizeof buf, p, kind == 8 ? ", execute at 0x" : kind == 1 ? ", write to 0x" : ", read of 0x");
         p = crash_append_hex(buf, sizeof buf, p, (uint64_t)rec->ExceptionInformation[1]);
-        if (kind == 8 && tt_peek_word((const size_t *)rsp, &ret)) {
+        if (kind == 8 && tt_seh_safe_read((uintptr_t)rsp, &ret, sizeof ret)) {
             exec_ret = true;
             p = crash_append_str(buf, sizeof buf, p, ", [rsp]");
             p = append_code_addr(buf, sizeof buf, p, ret);
@@ -2832,7 +2832,7 @@ static void log_icb_fault(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, const
     p = crash_append_str(buf, sizeof buf, 0, "  bytes before [rsp]:");
     for (uintptr_t a = ret - 16; a < ret; a += 8) {
         size_t w;
-        if (!tt_peek_word((const size_t *)a, &w)) { p = crash_append_str(buf, sizeof buf, p, " ??"); continue; }
+        if (!tt_seh_safe_read(a, &w, sizeof w)) { p = crash_append_str(buf, sizeof buf, p, " ??"); continue; }
         for (int i = 0; i < 8; i++) { p = crash_append_str(buf, sizeof buf, p, " "); p = crash_append_hex2(buf, sizeof buf, p, (uint8_t)(w >> 8 * i)); }
     }
     static const char *const names[] = { "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",

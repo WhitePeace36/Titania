@@ -10,6 +10,7 @@ extern void *tt_kb_nt_call_pc;   /* src/loader.cpp: kernelbase's kb_ntcall_code 
 template <class... A> inline NTSTATUS tt_hooked_nt(void *fn, A... a)
 {
     static_assert(sizeof...(A) <= 11, "an Nt* export takes at most 11 arguments");
+    static_assert(((sizeof(A) <= sizeof(uintptr_t)) && ...), "Nt* args must fit uintptr_t");
     if (void *t = __atomic_load_n(&tt_kb_nt_call_pc, __ATOMIC_ACQUIRE)) {
         const uintptr_t args[11] = { (uintptr_t)a... };
         return (NTSTATUS)((uintptr_t (WINAPI *)(void *, const uintptr_t *))t)(fn, args);
