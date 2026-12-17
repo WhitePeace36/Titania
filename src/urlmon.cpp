@@ -4934,8 +4934,8 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
     {
         std::vector<BYTE> file_bytes;
         if (!(bindf_ & 1u /* BINDF_ASYNCHRONOUS */) && !cache_file_.empty()) {
-            /* a cache file over 64 MiB is not streamed: exec_data fails the bind at 64 MiB before this runs, and
-             * take_body / build_stream_from_body need the whole body in memory (body_ is complete here) */
+            /* a cache file over 64 MiB (a protocol may name any file, or it grew after the read) is not streamed:
+             * the complete in-memory body_ (exec_data caps it at 64 MiB) is returned instead */
             if (read_file_to_vec(cache_file_, file_bytes)) {
                 if (out_sz) *out_sz = (DWORD)file_bytes.size();
                 return build_stream_from_bytes(file_bytes, cache_file_);

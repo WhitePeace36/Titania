@@ -950,8 +950,10 @@ void Database::delete_storage(const ustr &name)
 UINT Database::commit()
 {
     if (read_only) return ERROR_SUCCESS;
-    /* load every persistent table so its strings join the new pool */
-    for (auto &n : table_order) table(n);
+    /* load every persistent table so its strings join the new pool; a virtual table (_Property
+       while a package is attached) is the package's live state, never persisted, and rebuilding
+       it frees the build an earlier outs entry points at */
+    for (auto &n : table_order) if (!virtual_table(n)) table(n);
     std::unordered_map<ustr, uint32_t> ids;
     ids.reserve(256);
     std::vector<ustr> pool(1);
@@ -968,6 +970,7 @@ UINT Database::commit()
     struct Out { ustr name; Table *t; std::vector<size_t> cols; };
     std::vector<Out> outs;
     for (auto &n : table_order) {
+        if (virtual_table(n)) continue;
         Table *t = table(n);
         if (!t) continue;
         Out o{ n, t, {} };
@@ -2288,7 +2291,8 @@ UINT view_modify(View *v, int mode, Record *rec)
         return ERROR_SUCCESS;
     }
     case 2: {   /* UPDATE: a fetched record, keys unchanged */
-        if (!own_row()) return E_FUNCTION_FAILED;
+        /* a virtual table is a throwaway build: own_row() would pass or fail by heap address reuse */
+        if (db->virtual_table(t->name) || !own_row()) return E_FUNCTION_FAILED;
         Row probe = *rec->row;
         if (to_row(probe)) return E_FUNCTION_FAILED;
         if (keys_of(probe).size() && t->find(keys_of(probe)).get() != rec->row) return E_FUNCTION_FAILED;
@@ -2308,6 +2312,7 @@ UINT view_modify(View *v, int mode, Record *rec)
             }
             return E_FUNCTION_FAILED;
         }
+        if (db->virtual_table(t->name)) return E_FUNCTION_FAILED;   /* _Tables, _Columns, _Property: see UPDATE */
         /* a record fetched from another table: its row has other key columns (read past its fields) */
         if (rec->row && !own_row()) return E_FUNCTION_FAILED;
         std::shared_ptr<Row> r = rec->row ? rec->row_keep : nullptr;

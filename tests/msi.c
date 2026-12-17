@@ -4313,6 +4313,10 @@ static void test_virtual_table_safety(void)
     CHECKR(MsiViewModify(v2, MSIMODIFY_DELETE, r3), ERROR_FUNCTION_FAILED);
     CHECKR(MsiViewModify(v2, MSIMODIFY_UPDATE, r1), ERROR_FUNCTION_FAILED);
     CHECKR(MsiViewModify(v2, MSIMODIFY_UPDATE, r3), ERROR_FUNCTION_FAILED);
+    /* _Tables' own record: a throwaway rebuild, so success depended on the heap reusing its address */
+    CHECKR(MsiViewModify(v3, MSIMODIFY_DELETE, r3), ERROR_FUNCTION_FAILED);
+    CHECKR(MsiViewModify(v3, MSIMODIFY_UPDATE, r3), ERROR_FUNCTION_FAILED);
+    CHECKR(count_rows(db, "SELECT * FROM `_Tables`"), 2);
     CHECKR(count_rows(db, "SELECT * FROM `Two`"), 2);
     CHECKR(count_rows(db, "SELECT * FROM `One`"), 1);
     /* its own record still deletes */
@@ -4386,6 +4390,45 @@ static void test_virtual_table_safety(void)
     CHECKR(count_rows(hb, "SELECT * FROM `_Columns`"), 1);
     CHECKR(count_rows(hb, "SELECT * FROM `_Tables`, `_Columns`"), 1);
     MsiCloseHandle(hb);
+
+    /* a crafted _Tables listing _Property twice, a package on the handle, then commit: the second build of the
+     * virtual _Property freed the first while commit still read it (use after free), and the package's live
+     * properties were written as a persistent table */
+    path(p, "vt_prop.msi");
+    DeleteFileA(p);
+    CHECKR(MsiOpenDatabaseA(p, MSIDBOPEN_CREATE, &db), 0);
+    CHECKR(sql(db, "CREATE TABLE `Ok` (`A` SHORT NOT NULL PRIMARY KEY `A`)"), 0);
+    CHECKR(sql(db, "CREATE TABLE `_Propertz` (`A` SHORT NOT NULL PRIMARY KEY `A`)"), 0);
+    CHECKR(sql(db, "CREATE TABLE `_Propertx` (`A` SHORT NOT NULL PRIMARY KEY `A`)"), 0);
+    CHECKR(MsiDatabaseCommit(db), 0);
+    MsiCloseHandle(db);
+    CHECKR(patch_file(p, "_Propertz", "_Property"), 1);
+    CHECKR(patch_file(p, "_Propertx", "_Property"), 1);
+    CHECKR(MsiOpenDatabaseA(p, MSIDBOPEN_TRANSACT, &db), 0);
+    char hs[32];
+    MSIHANDLE pk = 0;
+    snprintf(hs, sizeof hs, "#%lu", (unsigned long)db);
+    CHECKR(MsiOpenPackageA(hs, &pk), 0);
+    if (pk) {
+        /* DELETE/UPDATE on the virtual _Property fail whatever address its rebuild lands at */
+        CHECKR(MsiDatabaseOpenViewA(db, "SELECT * FROM `_Property`", &v1), 0);
+        CHECKR(MsiViewExecute(v1, 0), 0);
+        CHECKR(MsiViewFetch(v1, &r1), 0);
+        CHECKR(MsiViewModify(v1, MSIMODIFY_UPDATE, r1), ERROR_FUNCTION_FAILED);
+        CHECKR(MsiViewModify(v1, MSIMODIFY_DELETE, r1), ERROR_FUNCTION_FAILED);
+        CHECK(count_rows(db, "SELECT * FROM `_Tables`") >= 1);
+        CHECKR(MsiViewModify(v1, MSIMODIFY_DELETE, r1), ERROR_FUNCTION_FAILED);
+        MsiCloseHandle(r1);
+        MsiViewClose(v1); MsiCloseHandle(v1);
+        CHECKR(MsiDatabaseCommit(db), 0);
+        MsiCloseHandle(pk);
+    }
+    MsiCloseHandle(db);
+    CHECKR(MsiOpenDatabaseA(p, MSIDBOPEN_READONLY, &db), 0);
+    CHECKR(count_rows(db, "SELECT * FROM `_Property`"), -1);   /* not persisted */
+    CHECKR(count_rows(db, "SELECT * FROM `Ok`"), 0);
+    MsiCloseHandle(db);
+    DeleteFileA(p);
 }
 
 static void test_sql_pk_and_join_fastpaths(void)

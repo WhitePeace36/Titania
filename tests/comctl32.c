@@ -2218,6 +2218,18 @@ static void test_propsheet(void)
     CHECK(SendMessageW(sheet, PSM_ADDPAGE, 0, (LPARAM)h3) && SendMessageW(tab, TCM_GETITEMCOUNT, 0, 0) == 3);
     SendMessageW(sheet, PSM_REMOVEPAGE, 2, 0);
     CHECK(SendMessageW(tab, TCM_GETITEMCOUNT, 0, 0) == 2);
+    /* one premature page added twice: each slot gets its own window (the second took the first slot, orphaning its
+     * window), and removing one slot leaves the page to the other */
+    bigpage dup; fill_page(&dup, 2, L"Dup");
+    dup.psp.dwFlags |= PSP_PREMATURE;
+    HPROPSHEETPAGE hd = CreatePropertySheetPageW(&dup.psp);
+    CHECK(SendMessageW(sheet, PSM_ADDPAGE, 0, (LPARAM)hd) && SendMessageW(sheet, PSM_ADDPAGE, 0, (LPARAM)hd));
+    HWND d2 = (HWND)SendMessageW(sheet, PSM_INDEXTOHWND, 2, 0), d3 = (HWND)SendMessageW(sheet, PSM_INDEXTOHWND, 3, 0);
+    CHECK(d2 && d3 && d2 != d3 && GetParent(d2) == sheet && GetParent(d3) == sheet);
+    SendMessageW(sheet, PSM_REMOVEPAGE, 3, 0);
+    CHECK(!IsWindow(d3) && IsWindow(d2));
+    SendMessageW(sheet, PSM_REMOVEPAGE, 2, 0);
+    CHECK(!IsWindow(d2) && SendMessageW(tab, TCM_GETITEMCOUNT, 0, 0) == 2);
     /* Cancel: PSN_QUERYCANCEL may refuse, else PSN_RESET; then the current page handle is NULL */
     ps_querycancel = 1; npsn = 0;
     SendMessageW(sheet, PSM_PRESSBUTTON, PSBTN_CANCEL, 0);

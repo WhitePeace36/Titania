@@ -294,7 +294,10 @@ HWND create_page_window(sheet *s, int i)
     else { UI("user32", CreateDialogIndirectParamW, HWND (WINAPI *)(HINSTANCE, const void *, HWND, DLGPROC_, LPARAM));
            h = CreateDialogIndirectParamW_(p->hInstance, copy.data(), s->hwnd, (DLGPROC_)p->pfnDlgProc, (LPARAM)p); }
     if (!h) return nullptr;
-    int k = page_index(s, pg);
+    /* slot i if it still holds pg, else the first windowless slot that does: the same HPROPSHEETPAGE may sit in
+       the sheet twice, and overwriting a slot's hwnd would orphan its window */
+    int k = i < (int)s->pages.size() && s->pages[(size_t)i].pg == pg && !s->pages[(size_t)i].hwnd ? i : -1;
+    for (size_t j = 0; k < 0 && j < s->pages.size(); j++) if (s->pages[j].pg == pg && !s->pages[j].hwnd) k = (int)j;
     if (k < 0) {   /* removed meanwhile (the creating guard keeps nested calls from making a second window) */
         UI("user32", DestroyWindow, BOOL (WINAPI *)(HWND));
         DestroyWindow_(h);
@@ -505,7 +508,7 @@ void remove_page(sheet *s, int i)
     if (s->active >= 0 && s->tab) send(s->tab, 0x130C, (WPARAM)s->active, 0);
     if (s->pages.empty() && !s->modeless) s->ended = true;
     if (sp.hwnd) DestroyWindow_(sp.hwnd);
-    if (sp.own) destroy_page(sp.pg);
+    if (sp.own && page_index(s, sp.pg) < 0) destroy_page(sp.pg);   /* a duplicate slot still uses it */
 }
 
 void layout(sheet *s)
