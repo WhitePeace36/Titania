@@ -3303,3 +3303,10 @@ src/msasn1.cpp            ^wave_1108_win11_wineisms_core\b
 src/kernel32_ext.cpp      ^(kernelext|wave_1108_win11_wineisms_core)\b
 src/urlmon.cpp            ^wave_1108_win11_wineisms_core\b
 src/netapi32.cpp          ^wave_1108_win11_wineisms_core\b
+# wave_1115: Win11 26100 sweep89 sh_pidl (v9 file items, ::{CLSID} paths, Desktop order, path truncation, bad CSIDL)
+tests/wave_1115_sweep89_sh_pidl.c ^wave_1115_sweep89_sh_pidl\b
+src/lnk.cpp               ^(shelllink|shellns_590|filedlg|wave_1115_sweep89_sh_pidl)\b
+src/comdlg.cpp            ^(filedlg|shellns_590|wave_1115_sweep89_sh_pidl)\b
+src/misc.cpp              ^(shelldefaults|wave_1115_sweep89_sh_pidl)\b
+src/shell32_pidl.cpp      ^(shellns_590|p3_shell32_444|filedlg|wave_1115_sweep89_sh_pidl)\b
+src/shell32_folder.cpp    ^(shellns_590|p3_shell32_444|filedlg|wave_1115_sweep89_sh_pidl)\b

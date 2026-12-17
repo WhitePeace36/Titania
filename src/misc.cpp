@@ -179,6 +179,7 @@ static WINAPI LONG tt_SHGetFolderPathW(HWND h, int csidl, HANDLE tok, DWORD f, L
     if (!path) return E_INVALIDARG;  /* review F12: wrote through NULL */
     if (!valid_shell_tok(tok)) { tt_set_last_error(ERROR_INVALID_HANDLE); return (LONG)0x80070006u; } /* E_HANDLE */
     if (!tt_mem_writable(path, sizeof(WCHAR))) return E_INVALIDARG;
+    if ((csidl & 0xFF) > 0x3D) return E_INVALIDARG;   /* past CSIDL_COMPUTERSNEARME: no such CSIDL, Win11 leaves the buffer alone */
     *path = 0;
     bool redirected = false;
     if (!folder_path(csidl, p, sizeof p, f & 1, &redirected)) return E_INVALIDARG;
@@ -200,6 +201,7 @@ static WINAPI LONG tt_SHGetFolderPathA(HWND h, int csidl, HANDLE tok, DWORD f, L
     if (!path) return E_INVALIDARG;
     if (!valid_shell_tok(tok)) { tt_set_last_error(ERROR_INVALID_HANDLE); return (LONG)0x80070006u; } /* E_HANDLE */
     if (!tt_mem_writable(path, 1)) return E_INVALIDARG;
+    if ((csidl & 0xFF) > 0x3D) return E_INVALIDARG;   /* past CSIDL_COMPUTERSNEARME: no such CSIDL, Win11 leaves the buffer alone */
     *path = 0;
     bool redirected = false;
     if (!folder_path(csidl, p, sizeof p, f & 1, &redirected)) return E_INVALIDARG;

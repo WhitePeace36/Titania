@@ -57,7 +57,7 @@ static WINAPI void *tt_ILCreateFromPathW(const WCHAR *path)
 {
     size_t len = 0;
     if (!path || !tt_safe_cwcsnlen(path, 32768, &len)) return nullptr;
-    if (!len) {
+    if (!len || (len >= 2 && path[0] == ':' && path[1] == ':')) {   /* "" = Desktop, "::{CLSID}" = a shell folder */
         void *pidl = nullptr;
         auto fn = (HRESULT (WINAPI *)(const WCHAR *, void *, void **, ULONG, ULONG *))tt_builtin_lookup("shell32", "SHParseDisplayName");
         if (fn && fn(path, nullptr, &pidl, 0, nullptr) >= 0 && pidl) { tt_set_last_error(0); return pidl; }
@@ -84,9 +84,12 @@ static WINAPI BOOL tt_SHGetPathFromIDListEx(const void *pidl, WCHAR *out, DWORD 
     if (!out || !n) return FALSE;
     out[0] = 0;
     wstr p = pidl_path(pidl);
-    if (p.empty() || p.size() >= n) return FALSE;
-    memcpy(out, p.c_str(), (p.size() + 1) * 2);
-    return TRUE;
+    if (p.empty()) return FALSE;
+    /* Win11: a path that does not fit is cut to n - 1 characters and FALSE returned */
+    size_t k = p.size() < n ? p.size() : n - 1;
+    memcpy(out, p.c_str(), k * 2);
+    out[k] = 0;
+    return k == p.size();
 }
 static WINAPI BOOL tt_SHGetPathFromIDListW(const void *pidl, WCHAR *out) { return tt_SHGetPathFromIDListEx(pidl, out, 260, 0); }
 static WINAPI BOOL tt_SHGetPathFromIDListA(const void *pidl, char *out)

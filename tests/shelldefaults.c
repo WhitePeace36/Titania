@@ -103,9 +103,9 @@ static void test_shell_folders(void)
     WCHAR *p = NULL;
     CHECK(SHGetKnownFolderPath(&FOLDERID_CommonTemplates, 0, NULL, &p) == S_OK && p && !wcscmp(p, L"C:\\ProgramData\\Microsoft\\Windows\\Templates"));
     CoTaskMemFree(p);
-    /* failing cases: a CSIDL Windows does not know, a virtual folder without a path, unknown flags;
-     * the buffer is an empty string then; flags other than SHGFP_TYPE_DEFAULT are ignored (Windows 10.0.26100) */
-    path[0] = 'x'; CHECK(SHGetFolderPathW(NULL, 0x7F, NULL, SHGFP_TYPE_CURRENT, path) == E_INVALIDARG && !path[0]);
+    /* failing cases: a CSIDL Windows does not know (buffer untouched: live Win11 26100 sweep89), a virtual folder
+     * without a path (buffer an empty string); flags other than SHGFP_TYPE_DEFAULT are ignored (Windows 10.0.26100) */
+    path[0] = 'x'; CHECK(SHGetFolderPathW(NULL, 0x7F, NULL, SHGFP_TYPE_CURRENT, path) == E_INVALIDARG && path[0] == 'x');
     path[0] = 'x'; CHECK(SHGetFolderPathW(NULL, CSIDL_DRIVES, NULL, SHGFP_TYPE_CURRENT, path) == E_INVALIDARG && !path[0]);
     CHECK(SHGetFolderPathW(NULL, CSIDL_WINDOWS, NULL, 2, path) == S_OK && !_wcsicmp(path, L"C:\\windows"));
     char a[MAX_PATH] = "x";

@@ -316,7 +316,8 @@ static void test_persist_file(void)
         while (*(WORD *)it) { last = it; CHECK((it[2] & 0x70) == 0x30); it += *(WORD *)it; }
         CHECK(it == d + 0x4C + 2 + idl - 2);
         WORD extoff = *(WORD *)(last + *(WORD *)last - 2);
-        CHECK(*(DWORD *)(last + extoff + 4) == 0xBEEF0004 && !_wcsicmp((WCHAR *)(last + extoff + 20), L"shelllink.exe"));
+        CHECK(*(DWORD *)(last + extoff + 4) == 0xBEEF0004 && *(WORD *)(last + extoff + 2) == 9 &&   /* Win8+ layout */
+              !_wcsicmp((WCHAR *)(last + extoff + 46), L"shelllink.exe"));
         BYTE *li = d + 0x4C + 2 + idl;
         CHECK(*(DWORD *)(li + 8) == 1);   /* VolumeIDAndLocalBasePath */
         CHECK(!_stricmp((char *)li + *(DWORD *)(li + 16), selfa));

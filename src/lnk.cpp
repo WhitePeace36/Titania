@@ -8,7 +8,7 @@
  * Windows-1252.
  *
  * Writing produces what Windows' own IShellLink writes for a local file: header, ID list (root
- * {20D04FE0-...} My Computer, the drive, one file entry per component with a version 3 extension
+ * {20D04FE0-...} My Computer, the drive, one file entry per component with a version 9 extension
  * block), a LinkInfo with VolumeID and local base path (ANSI and Unicode), Unicode StringData,
  * an EnvironmentVariableDataBlock when the target was given with %VARIABLES%, terminal block.
  */
@@ -133,15 +133,20 @@ void file_entry(Writer &w, const tt_wstr &name, bool dir, DWORD size, uint64_t w
     w.u16(dir ? 0x10 : 0x20);      /* FILE_ATTRIBUTE_DIRECTORY / ARCHIVE */
     w.ansiz(short_name(name));
     if ((w.b.size() - start) & 1) w.u8(0);
-    /* extension block version 3 (0xBEEF0004): long name */
+    /* extension block version 9 (0xBEEF0004, what Windows 8+ writes): long name at offset 46 */
     size_t ext = w.b.size();
     w.u16(0);                      /* size, patched */
-    w.u16(3);
+    w.u16(9);
     w.u32(0xBEEF0004);
     w.u16(dd); w.u16(dt);          /* creation */
     w.u16(dd); w.u16(dt);          /* last access */
-    w.u16(0x14);                   /* offset of the long name in the block */
+    w.u16(0x2E);                   /* identifier of the version 9 layout */
+    w.u16(0);
+    w.u64(0);                      /* NTFS file reference: none */
+    w.u64(0);
     w.u16(0);                      /* no localized name */
+    w.u32(0);
+    w.u32(0);
     w.widez(name);
     w.u16((uint16_t)(ext - start));
     w.put16(ext, (uint16_t)(w.b.size() - ext));

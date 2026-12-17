@@ -1043,7 +1043,8 @@ public:
         for (;;) {
             uint16_t cx, cy;
             memcpy(&cx, x, 2); memcpy(&cy, y, 2);
-            if (!cx || !cy) { r = cx ? 1 : cy ? -1 : 0; break; }
+            /* the Desktop (an empty list in the desktop folder) sorts after every other item */
+            if (!cx || !cy) { r = (cx ? 1 : cy ? -1 : 0) * (x == a && abs().size() == 2 ? -1 : 1); break; }
             if ((r = item_compare(x, y)) != 0) break;
             x += cx; y += cy;
         }

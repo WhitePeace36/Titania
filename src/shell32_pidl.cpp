@@ -563,6 +563,8 @@ public:
 
 } /* namespace tt_shell32_pidl_com */
 
+static WINAPI HRESULT tt_SHGetIDListFromObject(tt::IUnknown *obj, void **ppidl);
+
 namespace {
 
 /* ------------------------------------------------------------------ IShellItem2 + IPersistIDList tear-off */
@@ -804,7 +806,7 @@ public:
         return (*out == mask) ? S_OK : S_FALSE;
     }
 
-    HRESULT WINAPI Compare(IShellItem_s32 *other, DWORD, int *order) override
+    HRESULT WINAPI Compare(IShellItem_s32 *other, DWORD hint, int *order) override
     {
         if (!other || !order || !tt_shell::can_write(order, sizeof(*order))) return E_INVALIDARG;
         WCHAR *bp = nullptr;
@@ -816,6 +818,12 @@ public:
         wstr a;
         tt_shell::display_name(abs().data(), 0x80028000, a);
         int r = wcsicmp_s32(a, b);
+        /* the Desktop sorts after every other item (Win11 desktop CompareIDs), unless the caller asked
+         * for equal file system paths to count as equal (SICHINT_TEST_FILESYSPATH_IF_NOT_EQUAL) */
+        void *op = nullptr;
+        bool od = tt_SHGetIDListFromObject(other, &op) >= 0 && tt_shell::pidl_size(op, 2) == 2, me = abs().size() == 2;
+        sh_free_mem(op);
+        if (me != od && (r || !(hint & 0x20000000))) r = me ? 1 : -1;
         *order = r;
         return r ? S_FALSE : S_OK;
     }
@@ -1600,6 +1608,7 @@ static WINAPI void *tt_ILCreateFromPath(const WCHAR *pszPath)
     return fn ? fn(pszPath) : nullptr;
 }
 
+static WINAPI HRESULT tt_SHParseDisplayName(const WCHAR *name, void *pbc, void **ppidl, ULONG in, ULONG *out);
 static WINAPI HRESULT tt_SHILCreateFromPath(const WCHAR *pszPath, void **ppidl, DWORD *rgfInOut)
 {
     if (!ppidl || !tt_shell::can_write(ppidl, sizeof(*ppidl))) return E_INVALIDARG;
@@ -1607,6 +1616,10 @@ static WINAPI HRESULT tt_SHILCreateFromPath(const WCHAR *pszPath, void **ppidl, 
     if (!pszPath) return E_INVALIDARG;
     wstr path;
     if (!safe_read_wstr(pszPath, path) || path.empty()) return E_INVALIDARG;
+    if (path.size() >= 2 && path[0] == u':' && path[1] == u':') {   /* "::{CLSID}": a shell folder, parsed like SHParseDisplayName */
+        bool attrs = rgfInOut && tt_shell::can_write(rgfInOut, sizeof(*rgfInOut)) && *rgfInOut;
+        return tt_SHParseDisplayName(path.c_str(), nullptr, ppidl, attrs ? *rgfInOut : 0, attrs ? rgfInOut : nullptr);
+    }
     wstr full = full_path_w(path.c_str());
     if (get_file_attrs_w(full) == 0xFFFFFFFFu) return (HRESULT)0x80070002;
     tt_shell::Pidl ids = tt_shell::pidl_for_path(full);
