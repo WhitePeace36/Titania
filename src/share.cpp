@@ -158,13 +158,18 @@ void unlink_if_same(entry *e)   /* guard held */
     if (!fstat(e->fd, &a) && !lstat(p.c_str(), &b) && a.st_ino == b.st_ino && a.st_dev == b.st_dev)
         unlink(p.c_str());
 }
+/* close the entry's lock file (releases any guard) and forget it */
+void forget(entry *e)
+{
+    close(e->fd);
+    for (size_t i = 0; i < entries.size(); i++) if (entries[i] == e) { entries[i] = entries.back(); entries.pop_back(); break; }
+    delete e;
+}
 /* drop the guard; an entry the process no longer uses goes, with the lock file if nobody else uses it */
 void drop(entry *e)   /* guard held */
 {
     unlink_if_same(e);
-    close(e->fd);   /* releases the guard */
-    for (size_t i = 0; i < entries.size(); i++) if (entries[i] == e) { entries[i] = entries.back(); entries.pop_back(); break; }
-    delete e;
+    forget(e);
 }
 void release_no_evict(entry *e)
 {
@@ -679,7 +684,7 @@ void tt_share_exit(void)
     if (pthread_mutex_trylock(&share_lock)) return;
     for (entry *e : idle) {
         if (lk(e->fd, F_OFD_SETLK, F_WRLCK, B_GUARD)) unlink_if_same(e);
-        close(e->fd);
+        forget(e);   /* (bug: left in entries, a late share call guarded and closed the dead fd number, maybe reused) */
     }
     idle.clear();
     pthread_mutex_unlock(&share_lock);

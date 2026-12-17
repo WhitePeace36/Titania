@@ -329,9 +329,10 @@ __attribute__((noinline)) bool tt_file::io_lock_conflict(tt_object *o, int fd, c
     bool others = idx != 0xFFFF && page && __atomic_load_n(&page[idx], __ATOMIC_SEQ_CST);
     if (idx == 0xFFFF || (!others && !__atomic_load_n(&hint_local[idx], __ATOMIC_SEQ_CST))) { hint_sweep_due(); return false; }
     off_t p = 0;
-    if ((!have_st && fstat(fd, &st)) || (!seek && !(write && o->u.file.append) && (p = lseek(fd, 0, SEEK_CUR)) < 0)) return false;
+    bool at_end = write && (o->u.file.append || (seek && (ov->Offset & ov->OffsetHigh) == ~0u /* FILE_WRITE_TO_END_OF_FILE */));
+    if ((!have_st && fstat(fd, &st)) || (!seek && !at_end && (p = lseek(fd, 0, SEEK_CUR)) < 0)) return false;
     uint64_t off;
-    if (write && o->u.file.append) off = (uint64_t)st.st_size;   /* appends at the end */
+    if (at_end) off = (uint64_t)st.st_size;   /* appends at the end */
     else if (seek) off = (uint64_t)ov->OffsetHigh << 32 | ov->Offset;
     else off = (uint64_t)p;
     uint64_t len = off && n > 0 - off ? 0 - off : n;

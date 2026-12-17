@@ -1567,7 +1567,14 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
         if (len < 40) return io->Status = ST_INFO_LENGTH_MISMATCH;
         FBASIC bi; memcpy(&bi, b, sizeof bi);
         struct timespec ts[2] = { { 0, UTIME_OMIT }, { 0, UTIME_OMIT } };
-        auto set = [](int64_t ft, struct timespec &t) { if (ft > 0) { ft -= 116444736000000000LL; t.tv_sec = ft / 10000000; t.tv_nsec = (ft % 10000000) * 100; } };
+        extern time_t tt_time_sat(int64_t s);   /* file.cpp: i386 saturates, never wraps */
+        auto set = [](int64_t ft, struct timespec &t) {
+            if (ft <= 0) return;
+            ft -= 116444736000000000LL;
+            int64_t s = ft / 10000000; long ns = (long)(ft % 10000000) * 100;
+            if (ns < 0) { ns += 1000000000; s--; }   /* before 1970 (bug: a negative tv_nsec, futimens EINVAL) */
+            t.tv_sec = tt_time_sat(s); t.tv_nsec = ns;
+        };
         set(bi.Access, ts[0]); set(bi.Write, ts[1]);
         if (o->u.file.fd >= 0 && !o->u.file.pipe && !o->u.file.sock) futimens(o->u.file.fd, ts);
         else { tt::Malloc<char> fp(tt_file_path_dup(o.get())); if (fp) utimensat(AT_FDCWD, fp, ts, 0); }

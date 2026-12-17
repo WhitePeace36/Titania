@@ -354,6 +354,11 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
     }
     int fd = o->u.file.fd;
     uint64_t off = (uint64_t)ov->OffsetHigh << 32 | ov->Offset;
+    if (write && off == UINT64_MAX) {   /* FILE_WRITE_TO_END_OF_FILE (bug: pwritev2's -1 wrote at the fd position, 0) */
+        struct stat st;
+        if (fstat(fd, &st)) { tt_set_last_error(tt_errno_to_win(errno)); if (done) *done = 0; return 0; }
+        off = (uint64_t)st.st_size;
+    }
     struct iovec iov = { buf, n };
     ssize_t r = -1;
     errno = EAGAIN;

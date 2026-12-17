@@ -568,7 +568,8 @@ static WINAPI HANDLE tt_ReOpenFile(HANDLE h, DWORD acc, DWORD share, DWORD flags
     if (del) rights |= 0x10000 /* DELETE */;
     bool rd = rights & 0x21 /* FILE_READ_DATA | FILE_EXECUTE */, wr = rights & 6 /* FILE_WRITE_DATA | FILE_APPEND_DATA */;
     char p[48]; snprintf(p, sizeof p, "/proc/self/fd/%d", o->u.file.fd);
-    int fd = open(p, O_CLOEXEC | O_NOCTTY | (rd && wr ? O_RDWR : wr ? O_WRONLY : O_RDONLY));
+    bool append = (rights & 6) == 4;   /* FILE_APPEND_DATA only: O_APPEND, as CreateFile (a new open: not inherited from the source fd) */
+    int fd = open(p, O_CLOEXEC | O_NOCTTY | (rd && wr ? O_RDWR : wr ? O_WRONLY : O_RDONLY) | (append ? O_APPEND : 0));
     if (fd < 0 && errno == EACCES && !rd && !wr) fd = open(p, O_CLOEXEC | O_PATH);   /* attributes only */
     if (fd < 0) { tt_set_last_error(tt_errno_to_win(errno)); return INVALID_HANDLE_VALUE; }
     tt_object *n = tt_object_new(TT_OBJ_FILE);
@@ -581,7 +582,7 @@ static WINAPI HANDLE tt_ReOpenFile(HANDLE h, DWORD acc, DWORD share, DWORD flags
     n->u.file.overlapped = (flags & 0x40000000 /* FILE_FLAG_OVERLAPPED */) != 0;
     struct stat rs;   /* regular files only, as CreateFile */
     n->u.file.unbuffered = (flags & 0x20000000 /* FILE_FLAG_NO_BUFFERING */) && !fstat(fd, &rs) && S_ISREG(rs.st_mode);
-    n->u.file.append = (acc & 4 /* FILE_APPEND_DATA */) && !(acc & (0x40000000 /* GENERIC_WRITE */ | 2));
+    n->u.file.append = append;
     tt_set_last_error(0);
     return tt_handle_alloc(n);
 }

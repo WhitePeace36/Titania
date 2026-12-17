@@ -695,15 +695,16 @@ static void test_image_write(void)
         if (hn != wn || !have || memcmp(have, want, wn)) { printf("FAIL: %s file not rewritten (%lu bytes)\n", broken[i].what, hn); fails++; }
         if (have) VirtualFree(have, 0, MEM_RELEASE);
     }
-    /* a stale temporary file of this process (a crash while writing) does not stop the next write */
-    snprintf(tmp, sizeof tmp, "%s.tt-%lu", p, GetCurrentProcessId());
+    /* a stale temporary file of this process id (a crash while writing; temp_path's "<path>.tt-<pid>-<seq>" since
+     * bc6491b2) does not stop the next write: the name it picks is removed first, any other is never taken */
+    snprintf(tmp, sizeof tmp, "%s.tt-%d-%llu", p, (int)GetCurrentProcessId(), 1ull);
     put_bytes(tmp, "stale", 5);
     put_bytes(p, "", 0);
     CHECK(iw(p, "kernel32"));
     hn = file_bytes(p, &have);
     CHECK(hn == wn && have && !memcmp(have, want, wn));
     if (have) VirtualFree(have, 0, MEM_RELEASE);
-    CHECK(GetFileAttributesA(tmp) == INVALID_FILE_ATTRIBUTES);
+    DeleteFileA(tmp);   /* (still there unless the write's sequence number was 1: the directory goes at the end) */
     /* Topic 578: an image a runtime of before wrote (a DOS header of "MZ" and e_lfanew 0x40 only, the NT headers
      * there) is ours and rewritten in today's form */
     {

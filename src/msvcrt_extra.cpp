@@ -101,7 +101,8 @@ static CDECL int tt__utime64(const char *p, const utimbuf64_ *t)
     if (!p) return invalid(EINVAL_), -1;
     char *u = tt_win_to_unix(p);
     struct timespec ts[2];
-    if (t) { ts[0] = { (time_t)t->actime, 0 }; ts[1] = { (time_t)t->modtime, 0 }; }
+    extern time_t tt_time_sat(int64_t s);   /* file.cpp: i386 saturates, never wraps */
+    if (t) { ts[0] = { tt_time_sat(t->actime), 0 }; ts[1] = { tt_time_sat(t->modtime), 0 }; }
     int r = u ? utimensat(AT_FDCWD, u, t ? ts : nullptr, 0) : -1;
     int e = errno;
     free(u);

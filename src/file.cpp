@@ -366,7 +366,8 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
     }
     int of = O_CLOEXEC;
     bool rd = acc & (GENERIC_READ | GENERIC_ALL | 1), wr = acc & (GENERIC_WRITE | GENERIC_ALL | 2 | FILE_APPEND_DATA);
-    of |= (rd && wr) ? O_RDWR : wr ? O_WRONLY : O_RDONLY;
+    bool append = (rights & 6) == 4;   /* FILE_APPEND_DATA only: every write at the end, atomic across writers (O_APPEND) */
+    of |= ((rd && wr) ? O_RDWR : wr ? O_WRONLY : O_RDONLY) | (append ? O_APPEND : 0);
     /* the last component a symlink (one lstat for anything else): FILE_FLAG_OPEN_REPARSE_POINT on a reparse point (a
      * directory or dangling link) opens the link itself; any other open of a link reaches its target but remembers
      * the link, which a delete or rename through the handle acts on (never the target: Z: is the host's /) */
@@ -494,7 +495,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
     o->u.file.overlapped = (flags & 0x40000000 /* FILE_FLAG_OVERLAPPED */) != 0;
     struct stat rs;   /* the sector rules apply to regular files (unbuffered_misaligned) */
     o->u.file.unbuffered = (flags & 0x20000000 /* FILE_FLAG_NO_BUFFERING */) && !fstat(fd, &rs) && S_ISREG(rs.st_mode);
-    o->u.file.append = (acc & FILE_APPEND_DATA) && !(acc & (GENERIC_WRITE | 2));
+    o->u.file.append = append;
     DWORD extra_mode = ((flags & 0x08000000u /* FILE_FLAG_SEQUENTIAL_SCAN */) ? 0x04u /* FILE_SEQUENTIAL_ONLY */ : 0u) |
                        ((flags & 0x80000000u /* FILE_FLAG_WRITE_THROUGH */) ? 0x02u /* FILE_WRITE_THROUGH */ : 0u);
     if (extra_mode) file_set_mode_extra(o, extra_mode);
@@ -681,7 +682,8 @@ HANDLE tt_file_open_unix_id(const char *up, dev_t dev, ino_t ino, DWORD acc, DWO
         return h;
     }
     bool rd = acc & (GENERIC_READ | GENERIC_ALL | 1), wr = acc & (GENERIC_WRITE | GENERIC_ALL | 2 | FILE_APPEND_DATA);
-    int of = O_CLOEXEC | (follow_root ? 0 : O_NOFOLLOW) | ((rd && wr) ? O_RDWR : wr ? O_WRONLY : O_RDONLY);
+    bool append = (rights & 6) == 4;   /* FILE_APPEND_DATA only: O_APPEND, as CreateFile */
+    int of = O_CLOEXEC | (follow_root ? 0 : O_NOFOLLOW) | ((rd && wr) ? O_RDWR : wr ? O_WRONLY : O_RDONLY) | (append ? O_APPEND : 0);
     if ((flags & FILE_FLAG_DELETE_ON_CLOSE) && !(st.st_mode & S_IWUSR)) { tt_set_last_error(ERROR_ACCESS_DENIED); return INVALID_HANDLE_VALUE; }
     int fd = open(up, S_ISFIFO(st.st_mode) && !rd && !wr ? (of & ~O_ACCMODE) | O_PATH : of, 0644);   /* (a FIFO: as above) */
     if (fd < 0 && errno == EACCES && !rd && !wr) fd = open(up, (of & ~O_ACCMODE) | O_PATH, 0644);
@@ -702,7 +704,7 @@ HANDLE tt_file_open_unix_id(const char *up, dev_t dev, ino_t ino, DWORD acc, DWO
     o->u.file.delete_on_close = (flags & FILE_FLAG_DELETE_ON_CLOSE) != 0;
     o->u.file.overlapped = (flags & 0x40000000 /* FILE_FLAG_OVERLAPPED */) != 0;
     o->u.file.unbuffered = (flags & 0x20000000 /* FILE_FLAG_NO_BUFFERING */) && S_ISREG(ns.st_mode);
-    o->u.file.append = (acc & FILE_APPEND_DATA) && !(acc & (GENERIC_WRITE | 2));
+    o->u.file.append = append;
     tt_set_last_error(0);
     HANDLE h = tt_handle_alloc_access(o, granted);
     if (!h) { o->u.file.delete_on_close = false; tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
@@ -748,9 +750,9 @@ static WINAPI HANDLE tt_CreateFile2(LPCWSTR n, DWORD a, DWORD s, DWORD d, CREATE
     }
     static void *s_ntcf;
     if (void *fn = tt_ntdll_hooked(&s_ntcf, "NtCreateFile"))
-        return create_file_via_nt(fn, n, a, s, ep ? ep->lpSecurityAttributes : NULL, d, ep ? (ep->dwFileFlags | ep->dwFileAttributes) : 0, true);
+        return create_file_via_nt(fn, n, a, s, ep ? ep->lpSecurityAttributes : NULL, d, ep ? (ep->dwFileFlags | ep->dwFileAttributes | ep->dwSecurityQosFlags) : 0, true);
     char *p = tt_w2u(n, -1);
-    HANDLE h = create_file_sa(p, a, s, ep ? ep->lpSecurityAttributes : NULL, d, ep ? ep->dwFileFlags : 0);
+    HANDLE h = create_file_sa(p, a, s, ep ? ep->lpSecurityAttributes : NULL, d, ep ? (ep->dwFileFlags | ep->dwFileAttributes | ep->dwSecurityQosFlags) : 0);
     free(p);
     return h;
 }
@@ -1076,13 +1078,14 @@ static BOOL file_write(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERL
     if (ov) tt_overlapped_start(ov);
     if (__builtin_expect(!ov && o->u.file.overlapped, 0) && fd > 2 && seekable(o.get(), fd)) { set_file_win_err(ERROR_INVALID_PARAMETER); return FALSE; }   /* (no file pointer) */
     bool seek = ov && fd > 2 && seekable(o.get(), fd);
+    bool to_end = seek && (ov->Offset & ov->OffsetHigh) == ~0u;   /* FILE_WRITE_TO_END_OF_FILE (bug: pwrite(-1) EINVAL, or offset 0 via io_uring) */
     if (o->u.file.unbuffered && unbuffered_misaligned(fd, ov, n)) { if (written) *written = 0; set_file_win_err(ERROR_INVALID_PARAMETER); return FALSE; }
     if (io_locked(o.get(), fd, ov, seek, n, true, key)) { if (written) *written = 0; set_file_win_err(ERROR_LOCK_VIOLATION); return FALSE; }
     if (ov && !seek && o->u.file.overlapped) return tt_async_io(h, o.get(), ov, (void *)buf, n, true, written) == 1;
-    if (ov && seek && o->u.file.overlapped && !o->u.file.append) { int u = tt_uring_file_io(h, o.get(), ov, (void *)buf, n, true, written, NULL); if (u != -2) return u == 1; }
+    if (ov && seek && o->u.file.overlapped && !o->u.file.append && !to_end) { int u = tt_uring_file_io(h, o.get(), ov, (void *)buf, n, true, written, NULL); if (u != -2) return u == 1; }
     ssize_t r;
     DWORD first = n > 1 && fd > 2 && sync_wfail_hook() && regular_fd(fd) ? n / 2 : n;
-    if (seek && !o->u.file.append) {
+    if (seek && !o->u.file.append && !to_end) {
         off_t at = ((off_t)ov->OffsetHigh << 32) | ov->Offset;
         do r = pwrite(fd, buf, first, at); while (r < 0 && errno == EINTR);
         r = write_rest(fd, buf, n, r, at);
@@ -1091,7 +1094,7 @@ static BOOL file_write(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERL
     else if (!ov && console_conv(fd, true)) r = console_write(fd, buf, n);
     else if (!o->u.file.append && fd > 2 && sync_waits(o.get(), fd)) { tt_sio_on on(o.get()); tt::SyncIo sio; r = sio.write(fd, buf, n, &o->u.file.waits); }   /* (never a regular file: first == n) */
     else {
-        if (o->u.file.append) lseek(fd, 0, SEEK_END);
+        if (to_end) lseek(fd, 0, SEEK_END);   /* (FILE_APPEND_DATA-only handles: the fd is O_APPEND) */
         do r = write(fd, buf, first); while (r < 0 && errno == EINTR);
         r = write_rest(fd, buf, n, r, -1);
     }
@@ -1181,6 +1184,8 @@ static BOOL file_io_ex(HANDLE h, void *b, DWORD n, OVERLAPPED *ov, io_completion
         if (u == 0) return FALSE;
     }
     off_t off = (off_t)((uint64_t)ov->OffsetHigh << 32 | ov->Offset);
+    struct stat est;   /* FILE_WRITE_TO_END_OF_FILE: at the end (an fstat failure leaves -1: EINVAL) */
+    if (write && off == -1 && !fstat(fd, &est)) off = est.st_size;
     ssize_t r;
     do r = write ? pwrite(fd, b, n, off) : pread(fd, b, n, off); while (r < 0 && errno == EINTR);
     if (r < 0) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
@@ -1760,10 +1765,12 @@ static WINAPI BOOL tt_GetVolumeNameForVolumeMountPointW(const WCHAR *mount, WCHA
         WCHAR d = p[0] >= 'a' && p[0] <= 'z' ? (WCHAR)(p[0] - 32) : (WCHAR)p[0];
         if (d < 'A' || d > 'Z' || p[1] != ':' || p.size() != 3) {
             /* a directory that is no mount point: ERROR_NOT_A_REPARSE_POINT; a link itself: ERROR_INVALID_PARAMETER;
-             * nothing there: ERROR_FILE_NOT_FOUND */
+             * nothing there: ERROR_FILE_NOT_FOUND (a UNC share no server has: ERROR_BAD_NETPATH, the open's
+             * STATUS_BAD_NETWORK_PATH, as GetFileAttributes) */
             char *u = tt_win_to_unix(p.substr(0, p.size() - 1).c_str());
             struct stat st;
-            DWORD e = !u || stat(u, &st) ? ERROR_FILE_NOT_FOUND : !lstat(u, &st) && S_ISLNK(st.st_mode) ? ERROR_INVALID_PARAMETER : 4390 /* ERROR_NOT_A_REPARSE_POINT */;
+            bool unc = p[0] == '\\' && p[1] == '\\' && p[2] != '?' && p[2] != '.';
+            DWORD e = !u || stat(u, &st) ? (unc ? 53 /* ERROR_BAD_NETPATH */ : ERROR_FILE_NOT_FOUND) : !lstat(u, &st) && S_ISLNK(st.st_mode) ? ERROR_INVALID_PARAMETER : 4390 /* ERROR_NOT_A_REPARSE_POINT */;
             free(u);
             tt_set_last_error(e);
             return FALSE;
@@ -1939,9 +1946,9 @@ void tt_file::unix_to_ft(const struct timespec *ts, FILETIME *ft)
  * fixed at create and the same through every API; the inode change time (ctime: moves on chmod, rename,
  * xattr writes such as user.DOSATTRIB) is not it (bug: GetFileTime gave ctime, NtQueryInformationFile mtime).
  * File systems without a birth time (some FUSE, NFS, older exFAT drivers) fall back to min(mtime, ctime). birth may be NULL. */
-/* a statx time in time_t: i386 has a 32-bit one, so 1901..2038 (saturated, not wrapped: no time is ever on the
+/* a statx (or FILETIME) time in time_t: i386 has a 32-bit one, so 1901..2038 (saturated, not wrapped: no time is ever on the
  * wrong side of another) */
-static time_t stx_time(int64_t s)
+time_t tt_time_sat(int64_t s)
 {
     if (sizeof(time_t) < 8) return s > 0x7FFFFFFFLL ? (time_t)0x7FFFFFFFLL : s < -0x80000000LL ? (time_t)-0x80000000LL : (time_t)s;
     return (time_t)s;
@@ -1960,11 +1967,11 @@ int tt_stat_birth(int dirfd, const char *path, int flags, struct stat *st, struc
     st->st_dev = makedev(x.stx_dev_major, x.stx_dev_minor); st->st_rdev = makedev(x.stx_rdev_major, x.stx_rdev_minor);
     st->st_ino = x.stx_ino; st->st_mode = x.stx_mode; st->st_nlink = x.stx_nlink; st->st_uid = x.stx_uid; st->st_gid = x.stx_gid;
     st->st_size = (off_t)x.stx_size; st->st_blksize = x.stx_blksize; st->st_blocks = (blkcnt_t)x.stx_blocks;
-    st->st_atim.tv_sec = stx_time(x.stx_atime.tv_sec); st->st_atim.tv_nsec = x.stx_atime.tv_nsec;
-    st->st_mtim.tv_sec = stx_time(x.stx_mtime.tv_sec); st->st_mtim.tv_nsec = x.stx_mtime.tv_nsec;
-    st->st_ctim.tv_sec = stx_time(x.stx_ctime.tv_sec); st->st_ctim.tv_nsec = x.stx_ctime.tv_nsec;
+    st->st_atim.tv_sec = tt_time_sat(x.stx_atime.tv_sec); st->st_atim.tv_nsec = x.stx_atime.tv_nsec;
+    st->st_mtim.tv_sec = tt_time_sat(x.stx_mtime.tv_sec); st->st_mtim.tv_nsec = x.stx_mtime.tv_nsec;
+    st->st_ctim.tv_sec = tt_time_sat(x.stx_ctime.tv_sec); st->st_ctim.tv_nsec = x.stx_ctime.tv_nsec;
     if (!birth) return 0;
-    if ((x.stx_mask & STATX_BTIME) && (x.stx_btime.tv_sec || x.stx_btime.tv_nsec)) { birth->tv_sec = stx_time(x.stx_btime.tv_sec); birth->tv_nsec = x.stx_btime.tv_nsec; }
+    if ((x.stx_mask & STATX_BTIME) && (x.stx_btime.tv_sec || x.stx_btime.tv_nsec)) { birth->tv_sec = tt_time_sat(x.stx_btime.tv_sec); birth->tv_nsec = x.stx_btime.tv_nsec; }
     else *birth = st->st_mtim.tv_sec < st->st_ctim.tv_sec || (st->st_mtim.tv_sec == st->st_ctim.tv_sec && st->st_mtim.tv_nsec < st->st_ctim.tv_nsec) ? st->st_mtim : st->st_ctim;
     return 0;
 }
@@ -2073,9 +2080,10 @@ static bool ft_to_timespec(const FILETIME *f, struct timespec *t)
     uint64_t v = f ? (uint64_t)f->dwHighDateTime << 32 | f->dwLowDateTime : 0;
     if (!v || v == ~0ull) { t->tv_sec = 0; t->tv_nsec = UTIME_OMIT; return false; }
     const uint64_t epoch = 116444736000000000ull;
-    int64_t d = (int64_t)(v - epoch);
-    t->tv_sec = d / 10000000; t->tv_nsec = (long)(d % 10000000) * 100;
-    if (t->tv_nsec < 0) { t->tv_nsec += 1000000000; t->tv_sec--; }
+    int64_t d = (int64_t)(v - epoch), s = d / 10000000;
+    long ns = (long)(d % 10000000) * 100;
+    if (ns < 0) { ns += 1000000000; s--; }
+    t->tv_sec = tt_time_sat(s); t->tv_nsec = ns;   /* (bug: i386 wrapped 2050 to 1914) */
     return true;
 }
 static __attribute__((noinline)) WINAPI BOOL set_ftime_via_nt(void *fn, HANDLE h, const FILETIME *c, const FILETIME *a, const FILETIME *w)

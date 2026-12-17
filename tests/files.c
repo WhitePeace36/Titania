@@ -100,6 +100,135 @@ static int test_sync_handle_overlapped_offset(void)
     DeleteFileA("ovpos.bin");
     return rfails;
 }
+/* Audit #20: Offset = OffsetHigh = 0xFFFFFFFF (FILE_WRITE_TO_END_OF_FILE) appends through WriteFile on a synchronous and an
+ * overlapped handle and through WriteFileEx (bug: ERROR_INVALID_PARAMETER, or the data over offset 0); FILE_APPEND_DATA-only
+ * handles of two threads append atomically (bug: seek to the end, then write: records lost); CreateFile2 keeps
+ * dwFileAttributes (bug: only dwFileFlags was passed); SetFileTime of 2050 (bug: i386 wrapped it to 1914) */
+static DWORD wend_err = ~0u, wend_n;
+static VOID WINAPI wend_done(DWORD e, DWORD n, OVERLAPPED *o) { (void)o; wend_err = e; wend_n = n; }
+static BOOL wend_write(HANDLE h, const char *b, DWORD off, DWORD offh)
+{
+    OVERLAPPED o = { 0 };
+    o.Offset = off; o.OffsetHigh = offh; o.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+    DWORD n = 0, len = (DWORD)strlen(b);
+    BOOL ok = WriteFile(h, b, len, &n, &o) || (GetLastError() == ERROR_IO_PENDING && GetOverlappedResult(h, &o, &n, TRUE));
+    CloseHandle(o.hEvent);
+    return ok && n == len;
+}
+static int wend_is(const char *p, const char *want)
+{
+    char b[64] = { 0 }; DWORD n = 0;
+    HANDLE h = CreateFileA(p, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    ReadFile(h, b, sizeof b - 1, &n, NULL);
+    CloseHandle(h);
+    if (strcmp(b, want)) printf("  wend: '%s', want '%s'\n", b, want);
+    return !strcmp(b, want);
+}
+enum { APPEND_RECS = 2000 };
+static DWORD WINAPI append_thread(void *p)
+{
+    HANDLE h = CreateFileA("append.bin", FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 1;
+    char rec[16]; memset(rec, (char)(ULONG_PTR)p, 15); rec[15] = '\n';
+    DWORD n, bad = 0;
+    for (int i = 0; i < APPEND_RECS; i++) if (!WriteFile(h, rec, 16, &n, NULL) || n != 16) bad++;
+    CloseHandle(h);
+    return bad;
+}
+static int test_write_to_end(void)
+{
+    for (int k = 0; k < 3; k++) {   /* synchronous WriteFile, overlapped WriteFile, overlapped WriteFileEx */
+        HANDLE h = CreateFileA("wend.bin", GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, k ? FILE_FLAG_OVERLAPPED : 0, NULL);
+        RCHECK(h != INVALID_HANDLE_VALUE);
+        RCHECK(wend_write(h, "AAAA", 0, 0));
+        if (k < 2) RCHECK(wend_write(h, "BB", ~0u, ~0u) && wend_write(h, "C", ~0u, ~0u));
+        else {
+            OVERLAPPED o = { 0 };
+            o.Offset = o.OffsetHigh = ~0u;
+            wend_err = ~0u;
+            RCHECK(WriteFileEx(h, "BBC", 3, &o, wend_done) && SleepEx(5000, TRUE) == WAIT_IO_COMPLETION && wend_err == 0 && wend_n == 3);
+        }
+        if (!k) RCHECK(SetFilePointer(h, 0, NULL, FILE_CURRENT) == 7);   /* a synchronous handle's pointer: after the write */
+        CloseHandle(h);
+        RCHECK(wend_is("wend.bin", "AAAABBC"));
+    }
+    /* a synchronous WriteFileEx (the positioned fallback) */
+    HANDLE h = CreateFileA("wend.bin", GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    DWORD n;
+    RCHECK(h != INVALID_HANDLE_VALUE && WriteFile(h, "AAAA", 4, &n, NULL));
+    OVERLAPPED o = { 0 };
+    o.Offset = o.OffsetHigh = ~0u;
+    wend_err = ~0u;
+    RCHECK(WriteFileEx(h, "BB", 2, &o, wend_done) && SleepEx(5000, TRUE) == WAIT_IO_COMPLETION && wend_err == 0 && wend_n == 2);
+    CloseHandle(h);
+    RCHECK(wend_is("wend.bin", "AAAABB"));
+    DeleteFileA("wend.bin");
+
+    /* FILE_APPEND_DATA only: every write at the end (also one with an offset), two writers lose nothing */
+    h = CreateFileA("append.bin", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, CREATE_ALWAYS, 0, NULL);
+    RCHECK(h != INVALID_HANDLE_VALUE);
+    CloseHandle(h);
+    h = CreateFileA("append.bin", FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    RCHECK(h != INVALID_HANDLE_VALUE && WriteFile(h, "xy", 2, &n, NULL) && wend_write(h, "z", 0, 0));
+    SetLastError(0);
+    char rb[4];
+    RCHECK(!ReadFile(h, rb, 1, &n, NULL) && GetLastError() == ERROR_ACCESS_DENIED);   /* misuse: no read access */
+    CloseHandle(h);
+    RCHECK(wend_is("append.bin", "xyz"));
+    h = CreateFileA("append.bin", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, TRUNCATE_EXISTING, 0, NULL);
+    RCHECK(h != INVALID_HANDLE_VALUE);
+    CloseHandle(h);
+    HANDLE t[2] = { CreateThread(NULL, 0, append_thread, (void *)(ULONG_PTR)'a', 0, NULL), CreateThread(NULL, 0, append_thread, (void *)(ULONG_PTR)'b', 0, NULL) };
+    RCHECK(t[0] && t[1] && WaitForMultipleObjects(2, t, TRUE, 60000) == WAIT_OBJECT_0);
+    for (int i = 0; i < 2; i++) { DWORD c = 1; RCHECK(GetExitCodeThread(t[i], &c) && c == 0); CloseHandle(t[i]); }
+    static char all[2 * APPEND_RECS * 16 + 1];
+    h = CreateFileA("append.bin", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    n = 0;
+    RCHECK(h != INVALID_HANDLE_VALUE && ReadFile(h, all, sizeof all, &n, NULL));
+    CloseHandle(h);
+    int recs[2] = { 0, 0 }, torn = 0;
+    for (DWORD i = 0; i + 16 <= n; i += 16) {
+        char c = all[i];
+        int same = (c == 'a' || c == 'b') && all[i + 15] == '\n';
+        for (int j = 1; j < 15 && same; j++) same = all[i + j] == c;
+        if (same) recs[c - 'a']++; else torn++;
+    }
+    if (n != sizeof all - 1 || torn || recs[0] != APPEND_RECS || recs[1] != APPEND_RECS)
+        printf("  append: %lu bytes, a %d b %d torn %d\n", n, recs[0], recs[1], torn);
+    RCHECK(n == sizeof all - 1 && !torn && recs[0] == APPEND_RECS && recs[1] == APPEND_RECS);
+    DeleteFileA("append.bin");
+
+    /* CreateFile2: dwFileAttributes are the new file's (success), CREATE_NEW again fails (failure) */
+    typedef struct { DWORD dwSize, dwFileAttributes, dwFileFlags, dwSecurityQosFlags; void *lpSA; HANDLE hTpl; } CF2_EXT;
+    HANDLE (WINAPI *pCF2)(LPCWSTR, DWORD, DWORD, DWORD, CF2_EXT *) = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "CreateFile2");
+    RCHECK(pCF2 != NULL);
+    if (pCF2) {
+        CF2_EXT ep = { sizeof ep, FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN, 0, 0, NULL, NULL };
+        DeleteFileW(L"cf2attr.bin");
+        h = pCF2(L"cf2attr.bin", GENERIC_WRITE, 0, CREATE_NEW, &ep);
+        RCHECK(h != INVALID_HANDLE_VALUE);
+        CloseHandle(h);
+        DWORD a = GetFileAttributesW(L"cf2attr.bin");
+        RCHECK(a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_READONLY) && (a & FILE_ATTRIBUTE_HIDDEN));
+        SetLastError(0);
+        RCHECK(pCF2(L"cf2attr.bin", GENERIC_READ, 0, CREATE_NEW, &ep) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_EXISTS);
+        SetFileAttributesW(L"cf2attr.bin", FILE_ATTRIBUTE_NORMAL);
+        DeleteFileW(L"cf2attr.bin");
+    }
+
+    /* SetFileTime of 2050-01-01: kept (x64), never wrapped to before 2038 (i386 with its 32-bit time_t saturates) */
+    const ULONGLONG t2050 = (2524608000ull + 11644473600ull) * 10000000ull, t2038 = (0x7FFFFFFFull + 11644473600ull) * 10000000ull;
+    FILETIME w = { (DWORD)t2050, (DWORD)(t2050 >> 32) }, got = { 0, 0 };
+    h = CreateFileA("ft2050.bin", GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    RCHECK(h != INVALID_HANDLE_VALUE && SetFileTime(h, NULL, NULL, &w) && GetFileTime(h, NULL, NULL, &got));
+    ULONGLONG g = (ULONGLONG)got.dwHighDateTime << 32 | got.dwLowDateTime;
+    if (g != t2050) printf("  SetFileTime 2050: got %#llx\n", g);
+    RCHECK(sizeof(void *) == 8 ? g == t2050 : g >= t2038 && g <= t2050);
+    CloseHandle(h);
+    DeleteFileA("ft2050.bin");
+    return rfails;
+}
 /* SetFilePointer(Ex): a position before the start fails with ERROR_NEGATIVE_SEEK and an unknown
  * move method with ERROR_INVALID_PARAMETER (bug: ERROR_INVALID_PARAMETER from lseek's EINVAL, and
  * an unknown method moved from the end) */
@@ -3119,6 +3248,7 @@ int main(int argc, char **argv) {
     rf |= test_file_ids();
     rf |= test_sync_handle_overlapped_offset();
     rf |= test_set_file_pointer_errors();
+    rf |= test_write_to_end();
     test_share_matrix();
     test_share_cross_process();
     test_share_eviction();

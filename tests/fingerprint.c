@@ -666,7 +666,9 @@ static void api(void)
         DWORD dm = GetLogicalDrives(); int miss = 0;
         for (int d = 3; d < 25; d++) if (!(dm >> d & 1)) { miss = d; break; }
         if (miss) { WCHAR m[4] = { (WCHAR)('A' + miss), ':', '\\', 0 }; SetLastError(0xdead); CHECK(!GetVolumeNameForVolumeMountPointW(m, v2, 64) && GetLastError() == ERROR_FILE_NOT_FOUND); }
-        SetLastError(0xdead); CHECK(!GetVolumeNameForVolumeMountPointW(L"\\\\server\\share\\", v2, 64) && GetLastError() == 4390 /* ERROR_NOT_A_REPARSE_POINT */);
+        /* a UNC share of a server that does not exist: the open of the mount point fails first (STATUS_BAD_NETWORK_PATH),
+         * before any reparse-point check (bug: the test wanted ERROR_NOT_A_REPARSE_POINT, the answer for a local directory) */
+        SetLastError(0xdead); CHECK(!GetVolumeNameForVolumeMountPointW(L"\\\\server\\share\\", v2, 64) && GetLastError() == ERROR_BAD_NETPATH);
         SetLastError(0xdead); CHECK(!GetVolumeNameForVolumeMountPointW(NULL, v2, 64) && GetLastError() == ERROR_INVALID_PARAMETER);
         /* the name in upper case is the same volume; another GUID, or the old fixed pattern, is none */
         for (WCHAR *c = v1 + 11; *c && *c != '}'; c++) if (*c >= 'a' && *c <= 'f') *c -= 32;
