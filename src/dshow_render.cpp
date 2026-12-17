@@ -1418,8 +1418,13 @@ HRESULT VideoWindowImpl::get_WindowStyle(LONG *v) { VW_CHECK(v); *v = (LONG)w32.
 HRESULT VideoWindowImpl::put_WindowStyleEx(LONG v)
 {
     if (!r->hwnd_ || !r->connected_()) return VFW_E_NOT_CONNECTED;
+    LONG cur = (LONG)w32.GetWindowLongPtrW(r->hwnd_, GWL_EXSTYLE_);
     w32.SetWindowLongPtrW(r->hwnd_, GWL_EXSTYLE_, (LONG_PTR)(ULONG)v);
-    w32.SetWindowPos(r->hwnd_, nullptr, 0, 0, 0, 0, SWP_NOMOVE_ | SWP_NOSIZE_ | SWP_NOZORDER_ | SWP_NOACTIVATE_ | SWP_FRAMECHANGED_);
+    /* SetWindowLong never changes WS_EX_TOPMOST; like the base classes' CBaseControlWindow, move it in z-order */
+    UINT zf = SWP_NOZORDER_;
+    HWND after = nullptr;
+    if ((v ^ cur) & 0x8 /* WS_EX_TOPMOST */) { zf = 0; after = (HWND)(INT_PTR)((v & 0x8) ? -1 /* HWND_TOPMOST */ : -2 /* HWND_NOTOPMOST */); }
+    w32.SetWindowPos(r->hwnd_, after, 0, 0, 0, 0, SWP_NOMOVE_ | SWP_NOSIZE_ | zf | SWP_NOACTIVATE_ | SWP_FRAMECHANGED_);
     return S_OK;
 }
 HRESULT VideoWindowImpl::get_WindowStyleEx(LONG *v) { VW_CHECK(v); *v = (LONG)w32.GetWindowLongPtrW(r->hwnd_, GWL_EXSTYLE_); return S_OK; }

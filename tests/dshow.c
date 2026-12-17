@@ -1194,6 +1194,13 @@ static void test_video_window(void)
     CHECK_HR(IVideoWindow_put_Visible(vw, OAFALSE), S_OK);
     CHECK_HR(IVideoWindow_put_Owner(vw, 0), S_OK);
     CHECK(child && !(GetWindowLongW(child, GWL_STYLE) & WS_CHILD));
+    /* WS_EX_TOPMOST goes through the z-order (SetWindowLong alone keeps it); the full-screen fallback relies on it */
+    LONG ex = 0;
+    CHECK_HR(IVideoWindow_put_WindowStyleEx(vw, WS_EX_TOPMOST), S_OK);
+    CHECK(IVideoWindow_get_WindowStyleEx(vw, &ex) == S_OK && (ex & WS_EX_TOPMOST));
+    CHECK(child && (GetWindowLongW(child, GWL_EXSTYLE) & WS_EX_TOPMOST));
+    CHECK_HR(IVideoWindow_put_WindowStyleEx(vw, 0), S_OK);
+    CHECK(IVideoWindow_get_WindowStyleEx(vw, &ex) == S_OK && !(ex & WS_EX_TOPMOST));
     IBasicVideo_Release(bv); IVideoWindow_Release(vw); IMediaEventEx_Release(me); IMediaControl_Release(mc);
     CHECK(IGraphBuilder_Release(g) == 0);
     CHECK(child && !IsWindow(child));   /* the renderer's window went with it */

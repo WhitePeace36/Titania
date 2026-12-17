@@ -2458,7 +2458,7 @@ static WINAPI DWORD tt_ParseNetworkString(const WCHAR *str, DWORD types, NET_ADD
         }
     }
     /* a DNS name, optionally with a port; "192.168.1.1" is one too when only names are asked for (Win11 26100) */
-    if (!ok) {
+    if (!ok && (!v4 || !(types & (NS_IPV4_ADDRESS | NS_IPV4_SERVICE | NS_IPV4_NETWORK)))) {
         std::string h = s; bool svc = false;
         if (colon != std::string::npos && s.find(':', colon + 1) == std::string::npos) { h = s.substr(0, colon); svc = parse_port(s.c_str() + colon + 1, &port); if (!svc) h.clear(); }
         if (dns_name(h) && inet_pton(AF_INET6, h.c_str(), &a6) != 1) {

@@ -2658,7 +2658,7 @@ src/dnsapi.cpp            ^(nsi_dns|wave_1027_sweep77_78)\b
 src/iphlpapi.cpp          ^(iphlpapi|wave_1027_sweep77_78)\b
 src/ntdll_rtl_ext.cpp     ^(ntdll|rtl|wave_905|wave_954|wave_1027_sweep77_78)\b
 src/rtl.cpp               ^(rtl|ntdll|wave_1027_sweep77_78)\b
-src/user32_geom.cpp       ^(window|wave_1027_sweep77_78)\b
+src/user32_geom.cpp       ^(window|dshow|wave_1027_sweep77_78)\b
 src/sync.cpp              ^(sync|wave_968|wave_1027_sweep77_78)\b
 src/msacm.cpp             ^(msacm|wave_1027_sweep77_78)\b
 src/crypt32.cpp           ^(crypt32|wave_1027_sweep77_78)\b

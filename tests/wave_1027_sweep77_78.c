@@ -233,6 +233,8 @@ static void test_net(void)
     CHECK(r == 0 && ai.Format == NET_ADDRESS_DNS_NAME, "dotted quad as a name: %lu fmt %d", r, ai.Format);
     r = ParseNetworkString(L"[::1", NET_STRING_IPV6_ADDRESS, NULL, NULL, NULL);
     CHECK(r == ERROR_INVALID_PARAMETER, "\"[::1\": %lu", r);
+    r = ParseNetworkString(L"1.2.3.4:0", NET_STRING_ANY_SERVICE, &ai, NULL, NULL);
+    CHECK(r == ERROR_INVALID_PARAMETER, "\"1.2.3.4:0\" as any service: %lu", r);
 }
 
 /* ------------------------------------------------------------------ ntdll compression, CRC */
@@ -293,6 +295,16 @@ static void test_user_k32(void)
         SetWindowLongW(h, GWL_EXSTYLE, 0);
         ex = GetWindowLongW(h, GWL_EXSTYLE);
         CHECK(ex & WS_EX_TOPMOST, "SetWindowLong cleared WS_EX_TOPMOST: %08lx", ex);
+        CHECK(SetWindowPos(h, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE), "SetWindowPos(NOTOPMOST)");
+        ex = GetWindowLongW(h, GWL_EXSTYLE);
+        CHECK(!(ex & WS_EX_TOPMOST), "HWND_NOTOPMOST kept WS_EX_TOPMOST: %08lx", ex);
+        DestroyWindow(h);
+    }
+    h = CreateWindowExW(WS_EX_TOPMOST, L"STATIC", L"w1027c", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, NULL, NULL, NULL, NULL);
+    CHECK(h != NULL, "CreateWindowExW(WS_EX_TOPMOST)");
+    if (h) {
+        LONG ex = GetWindowLongW(h, GWL_EXSTYLE);
+        CHECK(ex & WS_EX_TOPMOST, "CreateWindowEx dropped WS_EX_TOPMOST: %08lx", ex);
         DestroyWindow(h);
     }
 
