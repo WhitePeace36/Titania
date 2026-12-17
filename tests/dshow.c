@@ -937,6 +937,30 @@ static void test_renderfile(const WCHAR *file, BOOL video, BOOL audio, double se
     CHECK(IGraphBuilder_Release(g) == 0);
 }
 
+/* the audio renderer takes the whole clip and its EndOfStream while paused: Run still completes when the clip
+ * has played (bug: EC_COMPLETE at once, 1 ms after Run, also after an IMediaControl::Run that waited for cueing) */
+static void test_paused_eos(const WCHAR *file, double secs)
+{
+    IGraphBuilder *g = new_graph();
+    IMediaControl *mc; IMediaEventEx *me;
+    IGraphBuilder_QueryInterface(g, &IID_IMediaControl, (void **)&mc);
+    IGraphBuilder_QueryInterface(g, &IID_IMediaEventEx, (void **)&me);
+    CHECK_HR(IGraphBuilder_RenderFile(g, file, NULL), S_OK);
+    OAFilterState st;
+    CHECK(SUCCEEDED(IMediaControl_Pause(mc)));
+    CHECK(IMediaControl_GetState(mc, 2000, &st) == S_OK && st == State_Paused);
+    Sleep(300);   /* the source delivers the rest and EndOfStream to the paused renderer */
+    DWORD t0 = GetTickCount();
+    CHECK(SUCCEEDED(IMediaControl_Run(mc)));
+    CHECK(wait_end(me, 10000) == EC_COMPLETE);
+    DWORD el = GetTickCount() - t0;
+    if (el < (DWORD)(secs * 1000) - 250 || el > (DWORD)(secs * 1000) + 2000) { printf("FAIL: %ls after a paused end of stream: %lu ms\n", file, el); fails++; }
+    CHECK_HR(IMediaControl_Stop(mc), S_OK);
+    IMediaEventEx_Release(me);
+    IMediaControl_Release(mc);
+    CHECK(IGraphBuilder_Release(g) == 0);
+}
+
 /* the Sample Grabber with a type set, before a Null Renderer, without a clock (as fast as possible) */
 static void test_grabber(const GUID *sub, int bpp)
 {
@@ -1681,6 +1705,7 @@ static void test_media(void)
     test_avi_text_stream();
     test_renderfile(L"dshow.mp4", TRUE, TRUE, 2.0);
     test_renderfile(L"dshow.wav", FALSE, TRUE, 0.5);
+    test_paused_eos(L"dshow.wav", 0.5);
     test_audio_splitter_restart();
     test_grabber(&MEDIASUBTYPE_RGB24, 24);
     test_grabber(&MEDIASUBTYPE_RGB32, 32);

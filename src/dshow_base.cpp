@@ -1428,15 +1428,16 @@ HRESULT WINAPI Renderer::Run(REFERENCE_TIME start)
 {
     HRESULT hr = BaseFilter::Run(start);
     if (hr < 0) return hr;
-    bool send_complete = false;
-    {
-        tt::ScopedLock l(lock_);
-        if (state_ == State_Running && (!in_->connected() || eos_) && !complete_sent_) {
-            complete_sent_ = true;
-            send_complete = true;
-        }
+    pthread_mutex_lock(&lock_);
+    if (in_->connected() || state_ != State_Running || complete_sent_) {
+        /* an end of stream received while paused: at its time like one while running (bug: at once, so a clip
+         * the audio renderer took whole while the graph cued completed 1 ms after Run) */
+        deliver_eos();
+        return hr;
     }
-    if (send_complete) notify(EC_COMPLETE, S_OK, (LONG_PTR)static_cast<IBaseFilter_ *>(this));
+    complete_sent_ = true;
+    pthread_mutex_unlock(&lock_);
+    notify(EC_COMPLETE, S_OK, (LONG_PTR)static_cast<IBaseFilter_ *>(this));
     return hr;
 }
 HRESULT Renderer::intermediate()
@@ -1517,10 +1518,14 @@ HRESULT Renderer::end_of_stream(InputPin *)
     eos_ = true;
     ready_ = true;
     pthread_cond_broadcast(&cond_);
-    if (state_ == State_Paused) {
-        pthread_mutex_unlock(&lock_);
-        return S_OK;
-    }
+    deliver_eos();   /* paused: Run delivers it */
+    return S_OK;
+}
+/* lock_ held, released on return. Running after the end of stream: EC_COMPLETE once the clock reaches
+ * eos_due_time() (from a thread when that is later), the way Windows signals it when the last sample has played */
+void Renderer::deliver_eos()
+{
+    if (state_ != State_Running || !eos_ || flushing_ || complete_sent_) { pthread_mutex_unlock(&lock_); return; }
     REFERENCE_TIME due = eos_due_time();
     if (clock_ && due > stream_now()) {
         HANDLE old_th = eos_thread_; eos_thread_ = nullptr;
@@ -1531,7 +1536,7 @@ HRESULT Renderer::end_of_stream(InputPin *)
             eos_thread_ = th;
             pthread_mutex_unlock(&lock_);
             if (old_th) thread_join(old_th);
-            return S_OK;
+            return;
         }
         delete ctx;
         if (old_th) { pthread_mutex_unlock(&lock_); thread_join(old_th); pthread_mutex_lock(&lock_); }
@@ -1540,10 +1545,9 @@ HRESULT Renderer::end_of_stream(InputPin *)
         complete_sent_ = true;
         pthread_mutex_unlock(&lock_);
         notify(EC_COMPLETE, S_OK, (LONG_PTR)static_cast<IBaseFilter_ *>(this));
-        return S_OK;
+        return;
     }
     pthread_mutex_unlock(&lock_);
-    return S_OK;
 }
 HRESULT Renderer::begin_flush(InputPin *)
 {

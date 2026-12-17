@@ -889,6 +889,7 @@ public:
     HRESULT intermediate() override;
     HRESULT receive(InputPin *pin, IMediaSample_ *s) override;
     HRESULT end_of_stream(InputPin *pin) override;
+    void deliver_eos();
     HRESULT begin_flush(InputPin *pin) override;
     HRESULT end_flush(InputPin *pin) override;
     HRESULT new_segment(InputPin *pin, REFERENCE_TIME start, REFERENCE_TIME stop, double rate) override;
