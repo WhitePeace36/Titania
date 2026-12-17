@@ -1,15 +1,18 @@
 /*
- * Direct2D (d2d1.dll): ink (ID2D1Ink, ID2D1InkStyle), sprite batches (ID2D1SpriteBatch) and image sources over WIC
- * (ID2D1ImageSourceFromWic); d2d1_target.cpp draws them.
+ * Direct2D (d2d1.dll): ink (ID2D1Ink, ID2D1InkStyle), sprite batches (ID2D1SpriteBatch), image sources over WIC
+ * (ID2D1ImageSourceFromWic) or a DXGI surface (ID2D1ImageSource) and transformed image sources
+ * (ID2D1TransformedImageSource); d2d1_target.cpp draws them.
  * Ink is the nib (a circle or a square through the style's transform) swept along cubic Beziers whose radius is a
  * Bezier too. Between two samples of a segment the swept area is the convex hull of the nib at both, so ink becomes
  * convex pieces that all turn the same way, filled with the nonzero rule (StreamAsGeometry: their union).
  * An image source keeps its decoded pixels in one ID2D1Bitmap (the whole image, no tiles) and hands that to whatever
- * draws images of the same factory (bitmap_of: DrawImage, image brushes, effect inputs).
+ * draws images of the same factory (bitmap_of: DrawImage, image brushes, effect inputs); over a DXGI surface that bitmap
+ * is the surface itself. A transformed image source is the hard-edged 2D affine transform effect of its source, so it
+ * is drawn, measured and recorded like any effect (effect_of finds that effect).
  * shortcut: images over 16384 px fail; tile the cache when an app needs it.
  * Design: docs/arch/graphics.md, "Direct2D".
  */
-#include "d2d1_internal.h"
+#include "d2d1_effect.h"
 #include <new>
 
 namespace d2d {
@@ -18,6 +21,8 @@ TT_GUID(IID_ID2D1Ink, 0xb499923b, 0x7029, 0x478f, 0xa8, 0xb3, 0x43, 0x2c, 0x7c, 
 TT_GUID(IID_ID2D1SpriteBatch, 0x4dc583bf, 0x3a10, 0x438a, 0x87, 0x22, 0xe9, 0x76, 0x52, 0x24, 0xf1, 0xf1);
 TT_GUID(IID_ID2D1ImageSource, 0xc9b664e5, 0x74a1, 0x4378, 0x9a, 0xc2, 0xee, 0xfc, 0x37, 0xa3, 0xf4, 0xd8);
 TT_GUID(IID_ID2D1ImageSourceFromWic, 0x77395441, 0x1c8f, 0x4555, 0x86, 0x83, 0xf5, 0x0d, 0xab, 0x0f, 0xe7, 0x92);
+TT_GUID(IID_ID2D1TransformedImageSource, 0x7f1f79e5, 0x2796, 0x416c, 0x8f, 0x55, 0x70, 0x0f, 0x91, 0x14, 0x45, 0xe5);
+TT_GUID(CLSID_D2D12DAffineTransform_, 0x6aa97485, 0x6354, 0x4cfc, 0x90, 0x8c, 0xe4, 0xa7, 0x4f, 0x62, 0xc9, 0x6c);
 /* Titania's own: answered with the object */
 TT_GUID(IID_TT_D2D1Ink, 0x7a17a2e1, 0x9e0a, 0x4c11, 0x8f, 0x3e, 0x54, 0x69, 0x74, 0x61, 0x6e, 0x69);
 TT_GUID(IID_TT_D2D1InkStyle, 0x7a17a2e2, 0x9e0a, 0x4c11, 0x8f, 0x3e, 0x54, 0x69, 0x74, 0x61, 0x6e, 0x69);
@@ -414,9 +419,10 @@ struct ImageSource final : tt::Com<ImageSource, ID2D1ImageSourceFromWic> {
     Device *dev;
     IWICBitmapSource_ *src;   /* NULL once let go of (RELEASE_SOURCE); changes only while it is made */
     D2D1_PIXEL_FORMAT pf;     /* of the cache: the alpha mode asked for */
-    Bitmap *cache = nullptr;  /* the decoded image; under the factory lock */
+    Bitmap *cache = nullptr;  /* the decoded image (or the DXGI surface: never dropped); under the factory lock */
     bool offered = false;
-    ImageSource(Device *d, IWICBitmapSource_ *s, D2D1_PIXEL_FORMAT f) : dev(d), src(s), pf(f) { dev->AddRef(); src->AddRef(); }
+    const bool wic;           /* an ID2D1ImageSourceFromWic */
+    ImageSource(Device *d, IWICBitmapSource_ *s, D2D1_PIXEL_FORMAT f) : dev(d), src(s), pf(f), wic(s != nullptr) { dev->AddRef(); if (src) src->AddRef(); }
     ~ImageSource()
     {
         if (cache) cache->Release();
@@ -443,6 +449,7 @@ struct ImageSource final : tt::Com<ImageSource, ID2D1ImageSourceFromWic> {
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid) { *out = nullptr; return E_POINTER; }
         if (*piid == IID_TT_D2D1ImageSource) { AddRef(); *out = this; return S_OK; }   /* image_source_bitmap: no lock */
+        if (!wic && *piid == IID_ID2D1ImageSourceFromWic) { *out = nullptr; return E_NOINTERFACE; }
         return qi(*piid, out, { &IID_ID2D1Resource_, &IID_ID2D1Image, &IID_ID2D1ImageSource, &IID_ID2D1ImageSourceFromWic });
     }
     void WINAPI GetFactory(ID2D1Factory **f) override { *f = dev->factory; dev->factory->AddRef(); }
@@ -513,6 +520,111 @@ HRESULT image_source_create(Device *d, IWICBitmapSource_ *src, UINT32 options, U
         if (options & RELEASE_SOURCE) { s->src->Release(); s->src = nullptr; }
     }
     *out = static_cast<ID2D1ImageSourceFromWic *>(s);
+    return S_OK;
+}
+
+/* one RGB surface drawn as it is (its texture is the cache), on the context's D3D device.
+ * shortcut: planar YCbCr (2 or 3 surfaces, NV12-like formats) and colour space conversions are
+ * D2DERR_UNSUPPORTED_PIXEL_FORMAT; a converting shader pass into the cache would do them */
+HRESULT image_source_from_dxgi(Device *d, tt::IUnknown **surfaces, UINT32 n, UINT32 space, UINT32 options, tt::IUnknown **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    if (!n || n > 3 || options > 1 /* LOW_QUALITY_PRIMARY_CONVERSION */ || !readable(surfaces, n, sizeof *surfaces, sizeof *surfaces)) return E_INVALIDARG;
+    for (UINT32 i = 0; i < n; i++) if (!safe_com_vtable(surfaces[i])) return E_INVALIDARG;
+    if (n > 1) { TT_FIXME("d2d1: planar DXGI image sources (%u surfaces) are not implemented\n", n); return D2DERR_UNSUPPORTED_PIXEL_FORMAT; }
+    void *tex = nullptr;
+    if (FAILED(d3d::qi(surfaces[0], IID_ID3D11Texture2D_, &tex)) || !tex) return E_INVALIDARG;
+    void *dd = d3d::device_of(tex);
+    d3d::release(dd);   /* only compared */
+    Bitmap *b = nullptr;
+    HRESULT hr = dd != d->dev ? D2DERR_WRONG_RESOURCE_DOMAIN : bitmap_wrap(d, tex, { DXGI_FORMAT_UNKNOWN_, D2D1_ALPHA_MODE_UNKNOWN }, 96, 96, &b);
+    d3d::release(tex);
+    if (FAILED(hr)) return hr;
+    /* sRGB-encoded (G22) or scRGB (G10, half floats): what the bitmap's format already means */
+    if (space != (b->pf.format == FMT_RGBA16F ? 1u /* RGB_FULL_G10_NONE_P709 */ : 0u /* RGB_FULL_G22_NONE_P709 */)) {
+        TT_FIXME("d2d1: DXGI colour space %u for format %u is not converted\n", space, b->pf.format);
+        hr = D2DERR_UNSUPPORTED_PIXEL_FORMAT;
+    } else if (!b->srv) hr = E_INVALIDARG;   /* not a shader resource: cannot be drawn */
+    auto *s = SUCCEEDED(hr) ? new (std::nothrow) ImageSource(d, nullptr, b->pf) : nullptr;
+    if (SUCCEEDED(hr) && !s) hr = E_OUTOFMEMORY;
+    if (FAILED(hr)) { b->Release(); return hr; }
+    s->cache = b;
+    *out = static_cast<ID2D1ImageSource *>(s);
+    return S_OK;
+}
+
+/* ---- transformed image sources ---- */
+namespace {
+struct TransformedImageSource final : tt::Com<TransformedImageSource, ID2D1TransformedImageSource> {
+    ID2D1ImageSource *src;
+    tt::IUnknown *fx;   /* the 2D affine transform effect of src that draws it */
+    D2D1_TRANSFORMED_IMAGE_SOURCE_PROPERTIES props;
+    TransformedImageSource(ID2D1ImageSource *s, tt::IUnknown *e, const D2D1_TRANSFORMED_IMAGE_SOURCE_PROPERTIES &p) : src(s), fx(e), props(p) { src->AddRef(); }
+    ~TransformedImageSource() { fx->Release(); src->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out) return E_POINTER;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_TT_D2D1Effect) return fx->QueryInterface(*piid, out);   /* effect_of: drawn as that effect */
+        return qi(*piid, out, { &IID_ID2D1Resource_, &IID_ID2D1Image, &IID_ID2D1TransformedImageSource });
+    }
+    void WINAPI GetFactory(ID2D1Factory **f) override { src->GetFactory(f); }
+    void WINAPI GetSource(ID2D1ImageSource **s) override
+    {
+        if (!s) return;
+        *s = src;
+        src->AddRef();
+    }
+    void WINAPI GetProperties(D2D1_TRANSFORMED_IMAGE_SOURCE_PROPERTIES *p) override { if (p) *p = props; }
+};
+}
+
+/* The source's DIPs (its pixels: image sources are 96 DPI) through the orientation (D2D1_ORIENTATION as documented:
+ * the named clockwise rotation, then the flip), then the scale; the result starts at 0, 0.
+ * shortcut: DISABLE_DPI_SCALE is kept but drawn like NONE (right at 96 DPI); the context's DPI would have to reach
+ * the effect's matrix at draw time */
+HRESULT transformed_image_source_create(Device *d, tt::IUnknown *img, const D2D1_TRANSFORMED_IMAGE_SOURCE_PROPERTIES *props, tt::IUnknown **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    if (!props || !tt_mem_readable(props, sizeof(*props))) return E_INVALIDARG;
+    D2D1_TRANSFORMED_IMAGE_SOURCE_PROPERTIES p = *props;
+    if (p.orientation < 1 || p.orientation > 8 || !(p.scaleX > 0) || !(p.scaleY > 0) || !std::isfinite(p.scaleX) || !std::isfinite(p.scaleY) ||
+        p.interpolationMode > 5 /* HIGH_QUALITY_CUBIC */ || p.options > 1 /* DISABLE_DPI_SCALE */)
+        return E_INVALIDARG;
+    ImageSource *s = own<ImageSource>(img, IID_TT_D2D1ImageSource);
+    if (!s) return E_INVALIDARG;
+    if (s->dev->factory != d->factory) return D2DERR_WRONG_FACTORY;   /* its cache is under that factory's lock */
+    UINT w = 0, h = 0;
+    bool known;
+    { FLock l(d->factory); known = s->cache != nullptr; if (known) { w = s->cache->w; h = s->cache->h; } }
+    if (!known) {   /* not decoded (CACHE_ON_DEMAND or trimmed): the source is kept then */
+        HRESULT hr = s->src ? s->src->GetSize(&w, &h) : D2DERR_WRONG_STATE;
+        if (FAILED(hr)) return hr;
+    }
+    /* x' = a x + c y, y' = b x + d y, moved so that the result starts at 0, 0 */
+    static const signed char ori[8][4] = { { 1, 0, 0, 1 }, { -1, 0, 0, 1 }, { -1, 0, 0, -1 }, { 1, 0, 0, -1 },
+                                           { 0, 1, 1, 0 }, { 0, -1, 1, 0 }, { 0, -1, -1, 0 }, { 0, 1, -1, 0 } };
+    const signed char *o = ori[p.orientation - 1];
+    float W = (float)w, H = (float)h;
+    float dx = (o[0] < 0 ? W : 0) + (o[2] < 0 ? H : 0), dy = (o[1] < 0 ? W : 0) + (o[3] < 0 ? H : 0);
+    D2D1_MATRIX_3X2_F m = { o[0] * p.scaleX, o[1] * p.scaleY, o[2] * p.scaleX, o[3] * p.scaleY, dx * p.scaleX, dy * p.scaleY };
+    const UINT32 hard = 1;   /* D2D1_BORDER_MODE_HARD: edges clamp, the bounds are exact */
+    tt::IUnknown *fx = nullptr;
+    HRESULT hr = effect_create(d, CLSID_D2D12DAffineTransform_, &fx);
+    if (SUCCEEDED(hr)) {
+        Effect *e = effect_of(fx);
+        e->SetInput(0, static_cast<ID2D1ImageSource *>(s), FALSE);
+        hr = e->SetValue(0 /* InterpolationMode */, 0, (const BYTE *)&p.interpolationMode, sizeof(UINT32));
+        if (SUCCEEDED(hr)) hr = e->SetValue(1 /* BorderMode */, 0, (const BYTE *)&hard, sizeof hard);
+        if (SUCCEEDED(hr)) hr = e->SetValue(2 /* TransformMatrix */, 0, (const BYTE *)&m, sizeof m);
+    }
+    auto *t = SUCCEEDED(hr) ? new (std::nothrow) TransformedImageSource(static_cast<ID2D1ImageSource *>(s), fx, p) : nullptr;
+    if (SUCCEEDED(hr) && !t) hr = E_OUTOFMEMORY;
+    if (FAILED(hr)) { if (fx) fx->Release(); return hr; }
+    *out = static_cast<ID2D1TransformedImageSource *>(t);
     return S_OK;
 }
 

@@ -1355,6 +1355,9 @@ wayland_tests() {  # compositor-label
     if have_dll d3d11.dll && have_dll dxgi.dll; then
         run "d2d1_svg (Direct2D SVG documents: parsing, DOM, attributes, Serialize/Deserialize, DrawSvgDocument pixels)" "D2D1 SVG OK" env TITANIA_STRICT=1 ../titania d2d1_svg.exe
     else run "d2d1_svg (Direct2D SVG documents without a GPU: nothing)" "D2D1 SVG OK" env TITANIA_STRICT=1 ../titania d2d1_svg.exe nogpu; fi
+    if have_dll d3d11.dll && have_dll dxgi.dll; then
+        run "wave_1034_d2d1_imgsrc (Direct2D DXGI and transformed image sources: orientations, scale, bounds, pixels, image brushes, other factories)" "D2D1 IMGSRC OK" env TITANIA_STRICT=1 ../titania wave_1034_d2d1_imgsrc.exe
+    else skip wave_1034_d2d1_imgsrc "set TITANIA_DLL_PATH to a DXVK build"; fi
     # the same draw-heavy workload on every DXVK front end (d3d10.dll is Titania's, over d3d10core)
     if have_dll d3d8.dll && have_dll d3d9.dll && have_dll d3d10core.dll && have_dll d3d11.dll; then
         for api in d3d8 d3d9 d3d10 d3d11; do

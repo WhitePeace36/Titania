@@ -214,14 +214,20 @@ d2d1.dll is a builtin on Direct3D 11 (DXVK). Geometry is done on the CPU, pixels
 - **Meshes** (`d2d1_mesh.cpp`): `FillMesh` needs the aliased mode (`D2DERR_WRONG_STATE` otherwise). The
   triangles are counted per pixel on the CPU; where n of them overlap the brush is blended n times, as
   Direct3D would. Not cached.
-- **Ink, sprite batches, WIC image sources** (`d2d1_ink.cpp`): `ID2D1Ink`/`ID2D1InkStyle` are drawn by sweeping the nib
+- **Ink, sprite batches, image sources** (`d2d1_ink.cpp`): `ID2D1Ink`/`ID2D1InkStyle` are drawn by sweeping the nib
   (round or square, under the style's transform) along the flattened Beziers, one convex hull per step, filled nonzero; ink or a
   style of another factory is `D2DERR_WRONG_FACTORY` at `EndDraw`. `ID2D1SpriteBatch` sprites are drawn one by one as bitmaps,
   times their colour (needs the aliased mode, `D2DERR_WRONG_STATE` otherwise). `ID2D1DeviceContext2::CreateImageSourceFromWic`
   decodes the whole source into one cached bitmap (no tiles), which everything of the same factory that draws images uses
   (`bitmap_of(img, factory)`, under that factory's lock, so `TrimCache` cannot free it mid-draw). An image source or
   command list of another factory is `D2DERR_WRONG_FACTORY`, checked before its lock is taken (no AB/BA between factories).
-  Command lists record ink and sprites. Tested in `tests/d2d1_ink.c`.
+  Command lists record ink and sprites. Tested in `tests/d2d1_ink.c`. `CreateImageSourceFromDxgi` takes one RGB surface of
+  the context's D3D device (sRGB colour space, scRGB for half floats) and draws the surface itself (its cache is a bitmap
+  over the texture); planar YCbCr and colour conversions are `D2DERR_UNSUPPORTED_PIXEL_FORMAT` (shortcut). A transformed
+  image source (`CreateTransformedImageSource`) is the hard-edged 2D affine transform effect of its source (orientation as
+  documented, then scale, interpolation from the properties), so drawing, bounds, brushes, effect inputs and command lists
+  take it as that effect (`effect_of`); `DISABLE_DPI_SCALE` is drawn like `NONE` (right at 96 DPI only, shortcut). Tested in
+  `tests/wave_1034_d2d1_imgsrc.c`.
 - **Fast paths**: axis-aligned rectangles, rounded rectangles and ellipses (under scale and
   translation) skip the mask: the pixel shader computes their coverage from a distance to the
   outline (aliased: pixel centres, top-left rule). Masks of `ID2D1Geometry` fills and strokes are
@@ -283,7 +289,7 @@ d2d1.dll is a builtin on Direct3D 11 (DXVK). Geometry is done on the CPU, pixels
   texture of its pixel box, copies the target's box into another and writes the Blend effect of the two back over the box
   (`BOUNDED_SOURCE_COPY`); into a command list it is `E_NOTIMPL`. Colour contexts from a DXGI colour space (RGB ones only) or a simple
   profile have no ICC profile. Not made yet (`E_NOTIMPL`, out pointer cleared; drawing a foreign one is `E_INVALIDARG` at `EndDraw`):
-  gradient meshes, DXGI image sources, 3D lookup tables, transformed image sources, SVG glyph styles, colour bitmap
+  gradient meshes, 3D lookup tables, SVG glyph styles, colour bitmap
   and SVG glyph images (DirectWrite has no glyph images, so those runs draw nothing). Tested in `tests/d2d1_factory7.c`.
 - **SVG documents** (`d2d1_svg.cpp`): `ID2D1DeviceContext5::CreateSvgDocument` reads the stream with libxml2 (no network, no
   external entities or DTDs, depth 256, 2^18 elements, 64 MiB; malformed XML or a root other than `<svg>`: `E_INVALIDARG`).

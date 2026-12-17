@@ -1334,7 +1334,7 @@ template <class I> struct RTFront : I {
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
         GUID g = *piid;
-        if (!data) return E_INVALIDARG;
+        if (!safe_com_vtable(data)) return E_INVALIDARG;
         D2D1_BITMAP_PROPERTIES p = {};
         if (props) {
             if (!tt_mem_readable(props, sizeof(*props))) return E_INVALIDARG;
@@ -1704,7 +1704,7 @@ template <class I> struct DCFront : RTFront<I> {
         RTL;
         if (!out) return E_POINTER;
         *out = nullptr;
-        if (!surface) return E_INVALIDARG;
+        if (!safe_com_vtable(surface)) return E_INVALIDARG;
         void *tex = nullptr;
         if (FAILED(d3d::qi(surface, IID_ID3D11Texture2D_, &tex)) || !tex) return E_INVALIDARG;
         void *d = d3d::device_of(tex);
@@ -2110,7 +2110,7 @@ template <class I> struct DCFront : RTFront<I> {
     { RTL; RECORD(opacity_mask(mask, b, dst, src)); r->fill_opacity_mask(mask, b, dst, src); }
 
     /* ---- ID2D1DeviceContext2..6 ---- */
-    /* objects Titania does not make yet: gradient meshes, DXGI and transformed image sources, 3D lookup tables, SVG glyph styles */
+    /* objects Titania does not make yet: gradient meshes, 3D lookup tables, SVG glyph styles */
     static HRESULT not_made(tt::IUnknown **out, const char *what)
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
@@ -2128,7 +2128,8 @@ template <class I> struct DCFront : RTFront<I> {
     { return image_source_create(r->dev, src, options, alpha, out); }
     HRESULT WINAPI CreateLookupTable3D(UINT32, const UINT32 *, const BYTE *, UINT32, const UINT32 *, tt::IUnknown **out) override
     { return not_made(out, "3D lookup tables"); }
-    HRESULT WINAPI CreateImageSourceFromDxgi(tt::IUnknown **, UINT32, UINT32, UINT32, tt::IUnknown **out) override { return not_made(out, "image sources"); }
+    HRESULT WINAPI CreateImageSourceFromDxgi(tt::IUnknown **surfaces, UINT32 n, UINT32 space, UINT32 options, tt::IUnknown **out) override
+    { return image_source_from_dxgi(r->dev, surfaces, n, space, options, out); }
     HRESULT WINAPI GetGradientMeshWorldBounds(tt::IUnknown *, D2D1_RECT_F *) override { return E_INVALIDARG; }
     /* the nib swept along the Beziers, filled like a geometry */
     void WINAPI DrawInk(tt::IUnknown *ink, ID2D1Brush *b, tt::IUnknown *style) override
@@ -2144,7 +2145,8 @@ template <class I> struct DCFront : RTFront<I> {
     }
     void WINAPI DrawGradientMesh(tt::IUnknown *) override { not_ours(); }
     void WINAPI DrawGdiMetafile1(tt::IUnknown *, const D2D1_RECT_F *, const D2D1_RECT_F *) override { TT_FIXME("d2d1: DrawGdiMetafile is not implemented\n"); }
-    HRESULT WINAPI CreateTransformedImageSource(tt::IUnknown *, const void *, tt::IUnknown **out) override { return not_made(out, "image sources"); }
+    HRESULT WINAPI CreateTransformedImageSource(tt::IUnknown *src, const void *props, tt::IUnknown **out) override
+    { return transformed_image_source_create(r->dev, src, (const D2D1_TRANSFORMED_IMAGE_SOURCE_PROPERTIES *)props, out); }
     HRESULT WINAPI CreateSpriteBatch(tt::IUnknown **out) override { return sprite_batch_create(r->dev, out); }
     /* each sprite: its part of the bitmap into its rectangle, under its transform, times its colour.
      * shortcut: CLAMP_TO_SOURCE_RECTANGLE is not applied (linear filtering at a sprite's edge reads the texels around
@@ -2709,7 +2711,7 @@ HRESULT WINAPI Factory::CreateDxgiSurfaceRenderTarget(tt::IUnknown *surface, con
     if (!out) return E_POINTER;
     *out = nullptr;
     float dx, dy;
-    if (!surface || !p || !rt_props(p, &dx, &dy)) return E_INVALIDARG;
+    if (!safe_com_vtable(surface) || !p || !rt_props(p, &dx, &dy)) return E_INVALIDARG;
     void *tex = nullptr;
     if (FAILED(d3d::qi(surface, IID_ID3D11Texture2D_, &tex)) || !tex) return E_INVALIDARG;
     void *dd = d3d::device_of(tex);
@@ -2898,7 +2900,7 @@ HRESULT WINAPI Factory::CreateDevice1(tt::IUnknown *dxgi_device, ID2D1Device1 **
     if (!out) return E_POINTER;
     *out = nullptr;
     void *d = nullptr;
-    if (!dxgi_device || FAILED(d3d::qi(dxgi_device, IID_ID3D11Device_, &d)) || !d) return E_INVALIDARG;
+    if (!safe_com_vtable(dxgi_device) || FAILED(d3d::qi(dxgi_device, IID_ID3D11Device_, &d)) || !d) return E_INVALIDARG;
     Device *dev = nullptr;
     HRESULT hr = make_device(this, d, false, &dev);
     d3d::release(d);

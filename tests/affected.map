@@ -2696,3 +2696,6 @@ src/shell32_ns.h          ^(shellns_590|p3_shell32_444|wave_1030_sweep80_msxml)\
 tests/wave_1033_dwrite_textlayout123.c ^wave_1033_dwrite_textlayout123\b
 src/dwrite_layout.cpp     ^(dwrite|dwrite2|dwrite3|wave_955|wave_1009_sweep59_60|wave_1033_dwrite_textlayout123)\b
 src/dwrite.h              ^(dwrite|dwrite2|dwrite3|wave_1033_dwrite_textlayout123)
+# wave_1034: Direct2D DXGI and transformed image sources (src/d2d1_ink.cpp; drawn through the effect and bitmap paths)
+tests/wave_1034_d2d1_imgsrc.c ^wave_1034_d2d1_imgsrc\b
+src/d2d1*                 ^wave_1034_d2d1_imgsrc\b

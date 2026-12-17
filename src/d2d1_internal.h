@@ -469,6 +469,12 @@ struct ID2D1ImageSourceFromWic : ID2D1ImageSource {
     virtual HRESULT WINAPI TrimCache(const D2D1_RECT_U *keep) = 0;
     virtual void WINAPI GetSource(IWICBitmapSource_ **src) = 0;
 };
+struct D2D1_TRANSFORMED_IMAGE_SOURCE_PROPERTIES { UINT32 orientation; FLOAT scaleX, scaleY; UINT32 interpolationMode, options; };
+static_assert(sizeof(D2D1_TRANSFORMED_IMAGE_SOURCE_PROPERTIES) == 20);
+struct ID2D1TransformedImageSource : ID2D1Image {
+    virtual void WINAPI GetSource(ID2D1ImageSource **src) = 0;
+    virtual void WINAPI GetProperties(D2D1_TRANSFORMED_IMAGE_SOURCE_PROPERTIES *p) = 0;
+};
 struct ID2D1SpriteBatch : ID2D1Resource {
     virtual HRESULT WINAPI AddSprites(UINT32 n, const D2D1_RECT_F *dst, const D2D1_RECT_U *src, const D2D1_COLOR_F *colors, const D2D1_MATRIX_3X2_F *xfs,
                                       UINT32 dst_stride, UINT32 src_stride, UINT32 color_stride, UINT32 xf_stride) = 0;
@@ -479,7 +485,7 @@ struct ID2D1SpriteBatch : ID2D1Resource {
     virtual void WINAPI Clear() = 0;
 };
 /* d2d1_3.h (SDK slot order). Interfaces of objects Titania does not make yet (gradient meshes, lookup tables) and
- * of those it does but only passes on (ink, image sources, sprite batches, SVG documents in src/d2d1_svg.cpp) are tt::IUnknown here. */
+ * of those it does but only passes on (ink, image sources, sprite batches, DXGI surfaces, SVG documents in src/d2d1_svg.cpp) are tt::IUnknown here. */
 struct ID2D1DeviceContext2 : ID2D1DeviceContext1 {
     virtual HRESULT WINAPI CreateInk(const void *start, tt::IUnknown **out) = 0;
     virtual HRESULT WINAPI CreateInkStyle(const void *props, tt::IUnknown **out) = 0;
@@ -1340,6 +1346,8 @@ HRESULT sprite_batch_create(Device *d, tt::IUnknown **out);
  * D2DERR_WRONG_FACTORY, D2DERR_WRONG_RESOURCE_DOMAIN: not of d's factory or device (d NULL: any) */
 HRESULT sprites_of(tt::IUnknown *batch, Device *d, UINT32 start, UINT32 n, const Sprite **out);
 HRESULT image_source_create(Device *d, IWICBitmapSource_ *src, UINT32 options, UINT32 alpha, tt::IUnknown **out);
+HRESULT image_source_from_dxgi(Device *d, tt::IUnknown **surfaces, UINT32 n, UINT32 space, UINT32 options, tt::IUnknown **out);
+HRESULT transformed_image_source_create(Device *d, tt::IUnknown *src, const D2D1_TRANSFORMED_IMAGE_SOURCE_PROPERTIES *p, tt::IUnknown **out);
 HRESULT color_context_create(Factory *f, UINT32 space, const BYTE *profile, UINT32 n, ID2D1ColorContext **out);
 HRESULT color_context_from_dxgi(Factory *f, UINT32 space, ID2D1ColorContext1 **out);
 HRESULT color_context_simple(Factory *f, const D2D1_SIMPLE_COLOR_PROFILE *p, ID2D1ColorContext1 **out);
