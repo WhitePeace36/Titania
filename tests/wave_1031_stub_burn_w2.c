@@ -64,12 +64,27 @@ static IDataObject data_object = { &do_vtbl };
 
 /* ------------------------------------------------------------ a window that records the change notification */
 #define WM_SHNOTIFY (WM_APP + 31)
-static WPARAM got_wp;
-static LPARAM got_lp;
+static HANDLE (WINAPI *p_shcn_lock)(HANDLE, DWORD, LPITEMIDLIST **, LONG *);
+static BOOL (WINAPI *p_shcn_unlock)(HANDLE);
+static LONG got_ev;
+static int got_locked, got_unlocked;
 static int got_msgs;
 static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
-    if (m == WM_SHNOTIFY) { got_wp = wp; got_lp = lp; got_msgs++; return 0; }
+    if (m == WM_SHNOTIFY) {
+        got_msgs++;
+        if (p_shcn_lock && p_shcn_unlock) {
+            LPITEMIDLIST *pidls = NULL;
+            LONG ev = 0;
+            HANDLE l = p_shcn_lock((HANDLE)wp, (DWORD)lp, &pidls, &ev);
+            if (l) {
+                got_locked++;
+                got_ev = ev;
+                if (p_shcn_unlock(l)) got_unlocked++;
+            }
+        }
+        return 0;
+    }
     return DefWindowProcW(h, m, wp, lp);
 }
 static HWND make_window(void)
@@ -118,11 +133,11 @@ static void test_change_notify(HWND hwnd)
 {
     ULONG (WINAPI *nt_reg)(HWND, int, LONG, UINT, int, const SHChangeNotifyEntry *) = (void *)ord(640);
     BOOL (WINAPI *nt_dereg)(ULONG) = (void *)ord(641);
-    HANDLE (WINAPI *lock)(HANDLE, DWORD, LPITEMIDLIST **, LONG *) =
-        (void *)GetProcAddress(shell32, "SHChangeNotification_Lock");
-    BOOL (WINAPI *unlock)(HANDLE) = (void *)GetProcAddress(shell32, "SHChangeNotification_Unlock");
-    CHECK(nt_reg && nt_dereg && lock && unlock);
-    if (!nt_reg || !nt_dereg || !lock || !unlock) return;
+    p_shcn_lock = (HANDLE (WINAPI *)(HANDLE, DWORD, LPITEMIDLIST **, LONG *))
+        GetProcAddress(shell32, "SHChangeNotification_Lock");
+    p_shcn_unlock = (BOOL (WINAPI *)(HANDLE))GetProcAddress(shell32, "SHChangeNotification_Unlock");
+    CHECK(nt_reg && nt_dereg && p_shcn_lock && p_shcn_unlock);
+    if (!nt_reg || !nt_dereg || !p_shcn_lock || !p_shcn_unlock) return;
 
     SHChangeNotifyEntry e = { NULL, TRUE };
     CHECK(nt_reg((HWND)(ULONG_PTR)0xdead0, SHCNRF_ShellLevel, SHCNE_ASSOCCHANGED, WM_SHNOTIFY, 1, &e) == 0);
@@ -130,7 +145,7 @@ static void test_change_notify(HWND hwnd)
     CHECK(nt_reg(hwnd, SHCNRF_ShellLevel, SHCNE_ASSOCCHANGED, WM_SHNOTIFY, 1, (const SHChangeNotifyEntry *)(ULONG_PTR)16) == 0);
     ULONG id = nt_reg(hwnd, SHCNRF_ShellLevel, SHCNE_ASSOCCHANGED, WM_SHNOTIFY, 1, &e);
     CHECK(id != 0);
-    got_msgs = 0;
+    got_msgs = 0; got_locked = 0; got_unlocked = 0; got_ev = 0;
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST | SHCNF_FLUSH, NULL, NULL);
     MSG msg;
     for (int i = 0; i < 50 && !got_msgs; i++) {
@@ -138,14 +153,9 @@ static void test_change_notify(HWND hwnd)
         if (!got_msgs) Sleep(10);
     }
     CHECK(got_msgs == 1);
-    if (got_msgs) {
-        LPITEMIDLIST *pidls = NULL;
-        LONG ev = 0;
-        HANDLE l = lock((HANDLE)got_wp, (DWORD)got_lp, &pidls, &ev);
-        CHECK(l != NULL);                         /* new delivery: wParam is a shared-memory handle */
-        CHECK(ev == SHCNE_ASSOCCHANGED);
-        if (l) CHECK(unlock(l));
-    }
+    CHECK(got_locked == 1);                       /* new delivery: wParam is a shared-memory handle */
+    CHECK(got_ev == SHCNE_ASSOCCHANGED);
+    CHECK(got_unlocked == 1);
     CHECK(nt_dereg(id));
     CHECK(!nt_dereg(id));
     CHECK(!nt_dereg(0));

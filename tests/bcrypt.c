@@ -496,7 +496,7 @@ static void test_md2_md4(void)
     CHECK(!BCryptHashData(hh, (UCHAR *)"a", 1, 0) && !BCryptDuplicateHash(hh, &h2, NULL, 0, 0));
     CHECK(!BCryptHashData(hh, (UCHAR *)"bc", 2, 0) && !BCryptFinishHash(hh, h, 16, 0) && hexeq(h, 16, "da853b0d3f88d99b30283a69e6ded6bb"));
     CHECK(!BCryptHashData(h2, (UCHAR *)"bc", 2, 0) && !BCryptFinishHash(h2, h, 16, 0) && hexeq(h, 16, "da853b0d3f88d99b30283a69e6ded6bb"));
-    CHECK(BCryptFinishHash(h2, h, 15, 0) == STATUS_INVALID_PARAMETER);
+    CHECK(BCryptFinishHash(h2, h, 15, 0) == STATUS_INVALID_HANDLE);   /* Win11 26100: finished single-use hash checked before cbOutput */
     BCryptDestroyHash(hh); BCryptDestroyHash(h2);
     ULONG v, n;
     CHECK(!BCryptGetProperty(BCRYPT_MD2_ALG_HANDLE, BCRYPT_HASH_BLOCK_LENGTH, (UCHAR *)&v, 4, &n, 0) && v == 16);
