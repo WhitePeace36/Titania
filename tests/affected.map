@@ -2740,3 +2740,14 @@ src/wer.cpp               ^wave_1038_crt_winrt_diag\b
 src/tdh.cpp               ^wave_1038_crt_winrt_diag\b
 src/dbghelp.cpp           ^wave_1038_crt_winrt_diag\b
 src/crt_legacy.cpp        ^wave_1038_crt_winrt_diag\b
+tests/wave_1035_stub_burn_w3.c ^wave_1035_stub_burn_w3\b
+include/http.h            ^(wininet|winhttp|wave_1035_stub_burn_w3)\b
+src/http.cpp              ^(wininet|winhttp|wave_1035_stub_burn_w3)\b
+src/wininet.cpp           ^(wininet|wave_1035_stub_burn_w3)\b
+src/urlmon.cpp            ^(urlmon|wave_1035_stub_burn_w3)\b
+src/ordinals_win26100.cpp ^(urlmon|wave_1035_stub_burn_w3)\b
+src/kernel32_ext.cpp      ^(kernelext|wave_873|user32ext|wave_1035_stub_burn_w3)\b
+src/kernelbase_nls_ext.cpp ^(kernelbase_nls_549|wave_1035_stub_burn_w3)\b
+src/ntdll_nls_ext.cpp     ^(ntdll_wave5_532|wave_1035_stub_burn_w3)\b
+src/dnsapi.cpp            ^(nsi_dns|wave_1035_stub_burn_w3)\b
+src/kernel32_console_vdm_ext.cpp ^(kernel32_console_vdm_552|wave_1035_stub_burn_w3)\b

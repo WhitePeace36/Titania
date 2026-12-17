@@ -23,6 +23,8 @@ void tt_http_share_free(tt_http_share *s);
 DWORD tt_http_set_cookie(tt_http_share *s, const char *url, const char *cookie, bool httponly_ok);
 void tt_http_end_session_cookies(tt_http_share *s);   /* INTERNET_OPTION_END_BROWSER_SESSION */
 std::string tt_http_get_cookies(tt_http_share *s, const char *url, bool httponly_ok = false);   /* "a=1; b=2" */
+std::string tt_http_cookies_netscape(tt_http_share *s);   /* persistent cookies as cookies.txt lines (ExportCookieFile) */
+bool tt_http_cookie_import_line(tt_http_share *s, const char *line);   /* one cookies.txt line (ImportCookieFile) */
 
 /* why a transfer failed; each API maps these to its own error numbers */
 enum tt_http_err { TT_HTTP_OK, TT_HTTP_NOLIB, TT_HTTP_URL, TT_HTTP_SCHEME, TT_HTTP_RESOLVE, TT_HTTP_CONNECT, TT_HTTP_TIMEOUT,

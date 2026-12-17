@@ -8182,10 +8182,32 @@ static WINAPI DWORD tt_UrlCacheSetGlobalLimit(DWORD type, ULONGLONG limit)
     pthread_mutex_unlock(&g_uc2_mu);
     return 0;
 }
+/* evicts the least recently used unlocked entries until the cache holds at most `size` bytes. shortcut: `filter`
+ * is not applied (any unlocked entry type may go), honour it when a program relies on keeping sticky entries */
 static WINAPI DWORD tt_UrlCacheFreeGlobalSpace(ULONGLONG size, DWORD filter)
 {
-    (void)size; (void)filter;
-    return tt_FreeUrlCacheSpaceW(nullptr, 100, 0) ? 0 : tt_get_last_error();
+    (void)filter;
+    pthread_mutex_lock(&g_cache_mu);
+    ensure_cache_init_locked();
+    std::vector<std::pair<ULONGLONG, std::string>> order;
+    ULONGLONG total = 0;
+    for (const auto &kv : *g_cache_entries) {
+        total += kv.second.file_size;
+        if (kv.second.lock_count == 0) order.push_back({ kv.second.last_access, kv.first });
+    }
+    std::sort(order.begin(), order.end());
+    bool changed = false;
+    for (size_t i = 0; i < order.size() && total > size; i++) {
+        auto it = g_cache_entries->find(order[i].second);
+        if (it == g_cache_entries->end()) continue;
+        total -= std::min(total, it->second.file_size);
+        if (it->second.owned_file) safe_unlink_cache_file(it->second.local_file_unix);
+        g_cache_entries->erase(it);
+        changed = true;
+    }
+    if (changed) save_index_locked();
+    pthread_mutex_unlock(&g_cache_mu);
+    return 0;
 }
 static WINAPI DWORD tt_UrlCacheGetContentPaths(WCHAR ***paths, DWORD *count)
 {
@@ -8614,6 +8636,92 @@ static WINAPI BOOL tt_IsDomainlegalCookieDomainA(const char *domain, const char 
 
 static WINAPI BOOL tt_wininet_ord_stub(void) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
 
+/* DoConnectoidsExist (-noname #101): does any dial-up (RAS phonebook) entry exist? */
+static WINAPI BOOL tt_DoConnectoidsExist(void)
+{
+    auto ras = TT_BUILTIN_FN("rasapi32", RasEnumEntriesW, DWORD, const WCHAR *, const WCHAR *, void *, DWORD *, DWORD *);
+    DWORD cb = 0, n = 0;
+    return ras && ras(nullptr, nullptr, nullptr, &cb, &n) != ERROR_INVALID_PARAMETER && n > 0;
+}
+
+/* HttpCheckDavComplianceA/W (-noname #104/#105): the named HttpCheckDavCompliance is the A form */
+static WINAPI BOOL tt_HttpCheckDavComplianceW(const WCHAR *url, const WCHAR *token, BOOL *found, HANDLE hwnd, void *reserved)
+{
+    std::string u, t;
+    if (!url || !token || !safe_u8(url, u) || !safe_u8(token, t)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return tt_HttpCheckDavCompliance(ua8(u).c_str(), ua8(t).c_str(), found, hwnd, reserved);
+}
+
+/* ImportCookieFile / ExportCookieFile (-noname #108-#111): the Netscape cookies.txt format; only persistent,
+ * unexpired cookies go either way. A file error fails with CreateFile's / ReadFile's / WriteFile's error. */
+static BOOL import_cookie_file(const WCHAR *path)
+{
+    auto cf = TT_BUILTIN_FN("kernel32", CreateFileW, HANDLE, const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
+    auto rf = TT_BUILTIN_FN("kernel32", ReadFile, BOOL, HANDLE, void *, DWORD, DWORD *, void *);
+    auto ch = TT_BUILTIN_FN("kernel32", CloseHandle, BOOL, HANDLE);
+    if (!cf || !rf || !ch) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    HANDLE h = cf(path, 0x80000000u /* GENERIC_READ */, 1 /* FILE_SHARE_READ */, nullptr, 3 /* OPEN_EXISTING */, 0x80, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return FALSE;
+    std::string data;
+    char buf[4096];
+    DWORD got = 0;
+    BOOL ok;
+    while ((ok = rf(h, buf, sizeof buf, &got, nullptr)) && got && data.size() < (64u << 20)) data.append(buf, got);
+    DWORD err = ok ? 0 : tt_get_last_error();
+    ch(h);
+    if (!ok) { tt_set_last_error(err); return FALSE; }
+    for (size_t a = 0; a < data.size();) {
+        size_t e = data.find('\n', a);
+        if (e == std::string::npos) e = data.size();
+        std::string line = data.substr(a, e - a);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.find('\0') == std::string::npos) tt_http_cookie_import_line(tt_http_share_global(), line.c_str());
+        a = e + 1;
+    }
+    tt_set_last_error(0);
+    return TRUE;
+}
+static BOOL export_cookie_file(const WCHAR *path, BOOL append)
+{
+    auto cf = TT_BUILTIN_FN("kernel32", CreateFileW, HANDLE, const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
+    auto wf = TT_BUILTIN_FN("kernel32", WriteFile, BOOL, HANDLE, const void *, DWORD, DWORD *, void *);
+    auto ch = TT_BUILTIN_FN("kernel32", CloseHandle, BOOL, HANDLE);
+    if (!cf || !wf || !ch) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    /* appending: FILE_APPEND_DATA puts every write at the end of what is there */
+    HANDLE h = cf(path, append ? 0x0004u /* FILE_APPEND_DATA */ : 0x40000000u /* GENERIC_WRITE */, 1, nullptr,
+                  append ? 4 /* OPEN_ALWAYS */ : 2 /* CREATE_ALWAYS */, 0x80, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return FALSE;
+    bool existed = append && tt_get_last_error() == 183 /* ERROR_ALREADY_EXISTS */;
+    std::string out = (existed ? "" : "# Netscape HTTP Cookie File\n") + tt_http_cookies_netscape(tt_http_share_global());
+    DWORD put = 0, err = 0;
+    for (size_t off = 0; off < out.size(); off += put)
+        if (!wf(h, out.data() + off, (DWORD)std::min<size_t>(out.size() - off, 1u << 20), &put, nullptr) || !put) { err = tt_get_last_error(); break; }
+    ch(h);
+    if (err) { tt_set_last_error(err); return FALSE; }
+    tt_set_last_error(0);
+    return TRUE;
+}
+static bool cookie_path_w(const WCHAR *p, std::u16string &out)
+{
+    size_t n = 0;
+    if (!p || !tt_safe_cwcsnlen(p, 32767, &n) || !n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+    out.assign((const char16_t *)p, n);
+    return true;
+}
+static bool cookie_path_a(const char *p, std::u16string &out)
+{
+    size_t n = 0;
+    if (!p || !tt_safe_cstrnlen(p, 32767, &n) || !n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+    tt::A16 w(p, (int)n);
+    if (!w.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
+    out = (const char16_t *)w.c_str();
+    return true;
+}
+static WINAPI BOOL tt_ImportCookieFileW(const WCHAR *path) { std::u16string p; return cookie_path_w(path, p) && import_cookie_file((const WCHAR *)p.c_str()); }
+static WINAPI BOOL tt_ImportCookieFileA(const char *path) { std::u16string p; return cookie_path_a(path, p) && import_cookie_file((const WCHAR *)p.c_str()); }
+static WINAPI BOOL tt_ExportCookieFileW(const WCHAR *path, BOOL append) { std::u16string p; return cookie_path_w(path, p) && export_cookie_file((const WCHAR *)p.c_str(), append); }
+static WINAPI BOOL tt_ExportCookieFileA(const char *path, BOOL append) { std::u16string p; return cookie_path_a(path, p) && export_cookie_file((const WCHAR *)p.c_str(), append); }
+
 TT_EXPORTS("wininet", wininet,
     TT_X(FtpGetFileEx), TT_X(FtpPutFileEx), TT_X(GetUrlCacheHeaderData), TT_X(SetUrlCacheHeaderData), TT_X(InternetWriteFileExA),
     TT_X(InternetWriteFileExW), TT_X(InternetAlgIdToStringA), TT_X(InternetAlgIdToStringW), TT_X(InternetSecurityProtocolToStringA), TT_X(InternetSecurityProtocolToStringW),
@@ -8723,9 +8831,9 @@ TT_EXPORTS("wininet", wininet,
     TT_X(UrlCacheGetGlobalLimit), TT_X(UrlCacheReadEntryStream), TT_X(UrlCacheReloadSettings), TT_X(UrlCacheRetrieveEntryFile),
     TT_X(UrlCacheRetrieveEntryStream), TT_X(UrlCacheServer), TT_X(UrlCacheSetGlobalLimit), TT_X(UrlCacheUpdateEntryExtraData),
     TT_X(_GetFileExtensionFromUrl),
-    { "#101", (void *)tt_wininet_ord_stub }, { "#103", (void *)tt_wininet_ord_stub },
-    { "#104", (void *)tt_wininet_ord_stub }, { "#105", (void *)tt_wininet_ord_stub }, { "#108", (void *)tt_wininet_ord_stub },
-    { "#109", (void *)tt_wininet_ord_stub }, { "#110", (void *)tt_wininet_ord_stub }, { "#111", (void *)tt_wininet_ord_stub },
+    { "#101", (void *)tt_DoConnectoidsExist }, { "#103", (void *)tt_wininet_ord_stub },
+    { "#104", (void *)tt_HttpCheckDavCompliance }, { "#105", (void *)tt_HttpCheckDavComplianceW }, { "#108", (void *)tt_ImportCookieFileA },
+    { "#109", (void *)tt_ExportCookieFileA }, { "#110", (void *)tt_ImportCookieFileW }, { "#111", (void *)tt_ExportCookieFileW },
     { "#112", (void *)tt_wininet_ord_stub }, TT_X(IsDomainlegalCookieDomainA), { "#116", (void *)tt_IsDomainlegalCookieDomainA }, TT_X(IsDomainLegalCookieDomainW), { "#117", (void *)tt_IsDomainLegalCookieDomainW },
     { "#118", (void *)tt_wininet_ord_stub }, { "#120", (void *)tt_wininet_ord_stub }, { "#121", (void *)tt_wininet_ord_stub },
     { "#122", (void *)tt_wininet_ord_stub }, { "#123", (void *)tt_wininet_ord_stub },

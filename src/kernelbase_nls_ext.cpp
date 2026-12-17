@@ -3662,16 +3662,7 @@ static WINAPI HRESULT_W705 tt_WerUnregisterExcludedMemoryBlock(const void *addr)
 }
 
 /* ---- 6. KB-only NLS / Time / Console / Comm / DiskSpaceWCOS (12 APIs) ---- */
-static WINAPI BOOL tt_SetThreadPreferredUILanguages2(DWORD flags, const WCHAR *langs, ULONG *numLangs, void **snapshot)
-{
-    if (snapshot && !tt_mem_writable(snapshot, sizeof(void *))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (snapshot) *snapshot = nullptr;
-    static void *s_;
-    auto fn = (BOOL (WINAPI *)(DWORD, const WCHAR *, ULONG *))tt_cached_builtin(&s_, "kernel32", "SetThreadPreferredUILanguages");
-    return fn ? fn(flags, langs, numLangs) : FALSE;
-}
-
-static WINAPI void tt_RestoreThreadPreferredUILanguages(void *snapshot) { (void)snapshot; }
+/* SetThreadPreferredUILanguages2 / RestoreThreadPreferredUILanguages: kernel32_ext.cpp (the thread language state) */
 
 static WINAPI LONG tt_QueryGlobalizationUserSettingsStatus(DWORD *status)
 {
@@ -3904,8 +3895,6 @@ TT_EXPORTS("kernelbase", kernelbase_win26100_shared_and_file,
     TT_X(QueryGlobalizationUserSettingsStatus),
     TT_X(RemoveDirectoryFromAppW),
     TT_X(ReplaceFileFromAppW),
-    TT_X(RestoreThreadPreferredUILanguages),
     TT_X(SetFileAttributesFromAppW),
-    TT_X(SetSystemTimeAdjustmentPrecise),
-    TT_X(SetThreadPreferredUILanguages2)
+    TT_X(SetSystemTimeAdjustmentPrecise)
 )

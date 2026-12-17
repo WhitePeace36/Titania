@@ -335,11 +335,11 @@ TT_EXPORTS("shell32", ord26100_shell32,
     ORD_X(2002, ord_hr_0),
 )
 
-/* urlmon.dll: +187 x64 / +187 x86 ordinal-only exports */
+/* urlmon.dll: +185 x64 / +185 x86 ordinal-only exports (#108 and #111 are real, in urlmon.cpp) */
 TT_EXPORTS("urlmon", ord26100_urlmon,
     ORD_X(100, ord_hr_0), ORD_X(101, ord_hr_0), ORD_X(102, ord_hr_0), ORD_X(103, ord_hr_0),
     ORD_X(104, ord_hr_0), ORD_X(105, ord_hr_0), ORD_X(106, ord_hr_0), ORD_X(107, ord_hr_0),
-    ORD_X(108, ord_hr_0), ORD_X(111, ord_hr_1), ORD_X(112, ord_hr_0), ORD_X(113, ord_hr_0),
+    ORD_X(112, ord_hr_0), ORD_X(113, ord_hr_0),
     ORD_X(114, ord_hr_0), ORD_X(115, ord_hr_0), ORD_X(116, ord_hr_0), ORD_X(304, ord_hr_0),
     ORD_X(305, ord_hr_0), ORD_X(306, ord_hr_0), ORD_X(307, ord_hr_0), ORD_X(308, ord_hr_0),
     ORD_X(309, ord_hr_0), ORD_X(310, ord_hr_0), ORD_X(311, ord_hr_0), ORD_X(312, ord_hr_0),

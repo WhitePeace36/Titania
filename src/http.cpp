@@ -597,6 +597,37 @@ void tt_http_end_session_cookies(tt_http_share *s)
                           s->long_cookies.end());
     pthread_mutex_unlock(&s->jar_mu);
 }
+/* the persistent, unexpired cookies as Netscape cookies.txt lines (session cookies live only in this process) */
+std::string tt_http_cookies_netscape(tt_http_share *s)
+{
+    std::string r;
+    if (!s || !cu_ready()) return r;
+    std::vector<jar_cookie> all = jar_list(s);
+    pthread_mutex_lock(&s->jar_mu);
+    all.insert(all.end(), s->long_cookies.begin(), s->long_cookies.end());
+    pthread_mutex_unlock(&s->jar_mu);
+    time_t now = time(nullptr);
+    for (const jar_cookie &c : all) {
+        if (c.expires <= 0 || c.expires < now) continue;
+        r += std::string(c.httponly ? "#HttpOnly_" : "") + (c.subdomains ? "." : "") + c.domain + '\t' + (c.subdomains ? "TRUE" : "FALSE") +
+             '\t' + c.path + '\t' + (c.secure ? "TRUE" : "FALSE") + '\t' + std::to_string(c.expires) + '\t' + c.name + '\t' + c.value + '\n';
+    }
+    return r;
+}
+/* one cookies.txt line into the jar; false: not a cookie line (comment, blank, malformed or expired) */
+bool tt_http_cookie_import_line(tt_http_share *s, const char *line)
+{
+    jar_cookie c;
+    if (!s || !cu_ready() || strpbrk(line, "\r\n") || !parse_jar_line(line, c) || c.domain.empty() || c.path.empty() || c.path[0] != '/') return false;
+    const char *exp = strchr(line, '\t');
+    for (int i = 0; exp && i < 3; i++) exp = strchr(exp + 1, '\t');   /* the expiry field must be a number */
+    if (!exp || !isdigit((unsigned char)exp[1]) || c.expires <= 0 || c.expires < time(nullptr)) return false;
+    pthread_mutex_lock(&s->jar_mu);
+    CURL *j = jar_handle(s);
+    if (j) cu.easy_setopt(j, CURLOPT_COOKIELIST, line);   /* libcurl takes a Netscape line as is */
+    pthread_mutex_unlock(&s->jar_mu);
+    return j != nullptr;
+}
 static bool cookie_matches(const jar_cookie &c, const std::string &host, bool secure, bool httponly_ok, time_t now)   /* all but the path */
 {
     bool match = host == c.domain || (c.subdomains && domain_covers(c.domain, host));

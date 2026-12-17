@@ -2259,10 +2259,20 @@ static WINAPI BOOL tt_BaseDestroyVDMEnvironment(void *ansiEnv, void *uniEnv)
     (void)ansiEnv; (void)uniEnv;
     return TRUE;
 }
-static WINAPI ULONG tt_BaseIsDosApplication(const void *pathName, NTSTATUS status)
+/* the BINARY_TYPE_* a path names by its extension (.exe 1, .com 2, .pif 3), 0 for anything else; CreateProcess
+ * asks it when an image will not map (`status`, not needed for the answer) */
+static WINAPI ULONG tt_BaseIsDosApplication(const UNICODE_STRING *pathName, NTSTATUS status)
 {
-    (void)pathName; (void)status;
-    return 0; /* not a 16-bit DOS/NE/COM application */
+    (void)status;
+    UNICODE_STRING us = {};
+    if (!pathName || !read_guest(pathName, &us) || (us.Length & 1u) || us.Length < 8 || !us.Buffer) return 0;
+    WCHAR ext[4];
+    if (!probe_read((const BYTE *)us.Buffer + us.Length - sizeof ext, sizeof ext)) return 0;
+    memcpy(ext, (const BYTE *)us.Buffer + us.Length - sizeof ext, sizeof ext);
+    if (ext[0] != '.') return 0;
+    char e[4] = {};
+    for (int i = 1; i < 4; i++) e[i - 1] = ext[i] < 128 ? (char)(ext[i] | 0x20) : 0;
+    return !strcmp(e, "exe") ? 1u : !strcmp(e, "com") ? 2u : !strcmp(e, "pif") ? 3u : 0u;
 }
 static WINAPI BOOL tt_BaseUpdateVDMEntry(ULONG updateIndex, HANDLE *waitHandle, ULONG indexInfo, ULONG binaryType)
 {

@@ -2720,11 +2720,11 @@ static WINAPI NTSTATUS tt_RtlGetThreadPreferredUILanguages(DWORD f, ULONG *num, 
 /* SetThreadPreferredUILanguages: the known languages of the list (names or LANGIDs), duplicates once, at
  * most five; the first becomes the thread's UI language. A list with none known fails
  * (ERROR_GEN_FAILURE); NULL or an empty list clears it. (It was a stub that kept nothing.) */
-static WINAPI BOOL tt_SetThreadPreferredUILanguages(DWORD f, const WCHAR *list, ULONG *num)
+static DWORD set_thread_langs(DWORD f, const WCHAR *list, ULONG *num)   /* 0 or a Win32 error; no last error */
 {
     if (f & ~(MUI_LANGUAGE_ID | MUI_LANGUAGE_NAME | MUI_RESET_FILTERS | MUI_CONSOLE_FILTER | MUI_COMPLEX_SCRIPT_FILTER) || (f & MUI_LANGUAGE_ID && f & MUI_LANGUAGE_NAME))
-        return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    if (!list || !*list) { thread_nlangs = 0; thread_ui_lang = 0; return TRUE; }
+        return ERROR_INVALID_PARAMETER;
+    if (!list || !*list) { thread_nlangs = 0; thread_ui_lang = 0; return 0; }
     WORD langs[5]; int n = 0;
     for (const WCHAR *p = list; *p && n < 5; ) {
         size_t len = 0; while (p[len]) len++;
@@ -2742,12 +2742,60 @@ static WINAPI BOOL tt_SetThreadPreferredUILanguages(DWORD f, const WCHAR *list, 
         if (id && !dup) langs[n++] = id;
         p += len + 1;
     }
-    if (!n) return set_error_ret(31 /* ERROR_GEN_FAILURE */, FALSE);
+    if (!n) return 31 /* ERROR_GEN_FAILURE */;
     memcpy(thread_langs, langs, sizeof langs); thread_nlangs = n;
     thread_ui_lang = langs[0];
     if (num) *num = (ULONG)n;
-    return TRUE;
+    return 0;
 }
+static WINAPI BOOL tt_SetThreadPreferredUILanguages(DWORD f, const WCHAR *list, ULONG *num)
+{
+    DWORD e = set_thread_langs(f, list, num);
+    return e ? set_error_ret(e, FALSE) : TRUE;
+}
+/* SetThreadPreferredUILanguages2 / RestoreThreadPreferredUILanguages and their Rtl forms: the thread's languages
+ * before the change go into a snapshot (HSAVEDUILANGUAGES); restoring puts them back on the calling thread and
+ * frees it. A pointer that is no live snapshot is ignored. */
+struct ui_lang_snapshot { DWORD magic; WORD ui; int n; WORD langs[5]; };
+constexpr DWORD UI_SNAPSHOT_MAGIC = 0x50414E53u;   /* "SNAP" */
+static DWORD set_thread_langs2(DWORD f, const WCHAR *list, ULONG *num, void **snap)
+{
+    if (snap && !tt_mem_writable(snap, sizeof *snap)) return ERROR_INVALID_PARAMETER;
+    if (num && !tt_mem_writable(num, sizeof *num)) return ERROR_INVALID_PARAMETER;
+    ui_lang_snapshot *s = nullptr;
+    if (snap) {
+        *snap = nullptr;
+        s = new (std::nothrow) ui_lang_snapshot{ UI_SNAPSHOT_MAGIC, thread_ui_lang, thread_nlangs, {} };
+        if (!s) return ERROR_NOT_ENOUGH_MEMORY;
+        memcpy(s->langs, thread_langs, sizeof s->langs);
+    }
+    if (DWORD e = set_thread_langs(f, list, num)) { delete s; return e; }
+    if (snap) *snap = s;
+    return 0;
+}
+static void restore_thread_langs(void *snap)
+{
+    auto *s = (ui_lang_snapshot *)snap;
+    if (!s || !tt_mem_writable(s, sizeof *s) || s->magic != UI_SNAPSHOT_MAGIC) return;
+    thread_ui_lang = s->ui;
+    thread_nlangs = s->n < 0 || s->n > 5 ? 0 : s->n;
+    memcpy(thread_langs, s->langs, sizeof thread_langs);
+    s->magic = 0;
+    delete s;
+}
+static WINAPI BOOL tt_SetThreadPreferredUILanguages2(DWORD f, const WCHAR *list, ULONG *num, void **snap)
+{
+    DWORD e = set_thread_langs2(f, list, num, snap);
+    return e ? set_error_ret(e, FALSE) : TRUE;
+}
+static WINAPI void tt_RestoreThreadPreferredUILanguages(void *snap) { restore_thread_langs(snap); }
+static WINAPI NTSTATUS tt_RtlSetThreadPreferredUILanguages2(DWORD f, const WCHAR *list, ULONG *num, void **snap)
+{
+    DWORD e = set_thread_langs2(f, list, num, snap);
+    return !e ? 0 : e == ERROR_NOT_ENOUGH_MEMORY ? (NTSTATUS)0xC0000017 /* STATUS_NO_MEMORY */
+                  : e == 31 ? (NTSTATUS)0xC0000001 /* STATUS_UNSUCCESSFUL */ : (NTSTATUS)0xC000000D /* STATUS_INVALID_PARAMETER */;
+}
+static WINAPI NTSTATUS tt_RtlRestoreThreadPreferredUILanguages(void *snap) { restore_thread_langs(snap); return 0; }
 static WINAPI BOOL tt_SetProcessPreferredUILanguages(DWORD f, const WCHAR *l, ULONG *num)
 {
     typedef NTSTATUS (WINAPI *fn_t)(DWORD, const WCHAR *, ULONG *);
@@ -3873,18 +3921,18 @@ static WINAPI BOOL tt_ExpandEnvironmentStringsForUserA(HANDLE token, const char 
     memcpy(dst, tmp.data(), n + 1);
     return TRUE;
 }
+/* userenv's policy functions are kernelbase's *Internal ones (kernelbase_state_ext.cpp), as on Windows: one critical
+ * policy section per side (machine/user) that really excludes, one GPO list allocator, one force-sync state */
 static WINAPI HANDLE tt_EnterCriticalPolicySection(BOOL machine)
 {
-    (void)machine;
-    typedef HANDLE (WINAPI *ce_t)(void *, BOOL, BOOL, const WCHAR *);
-    static void *ce_slot_; ce_t const ce = (ce_t)tt_cached_builtin(&ce_slot_, "kernel32", "CreateEventW");
-    return ce(NULL, TRUE, TRUE, NULL);
+    auto fn = TT_BUILTIN_FN("kernelbase", EnterCriticalPolicySectionInternal, HANDLE, BOOL);
+    return fn ? fn(machine) : nullptr;
 }
 static WINAPI BOOL tt_LeaveCriticalPolicySection(HANDLE h)
 {
-    typedef BOOL (WINAPI *ch_t)(HANDLE);
-    static void *ch_slot_; ch_t const ch = (ch_t)tt_cached_builtin(&ch_slot_, "kernel32", "CloseHandle");
-    return h ? ch(h) : set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (!h) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    auto fn = TT_BUILTIN_FN("kernelbase", LeaveCriticalPolicySectionInternal, BOOL, HANDLE);
+    return fn ? fn(h) : FALSE;
 }
 static BOOL userenv_get_user_profile_dir_w(WCHAR *buf, DWORD *size)
 {
@@ -4112,8 +4160,8 @@ static WINAPI DWORD tt_GetAppliedGPOListW(DWORD flags, const WCHAR *machine, voi
 
 static WINAPI BOOL tt_FreeGPOListW(void *gpo_list)
 {
-    (void)gpo_list;
-    return TRUE;
+    auto fn = TT_BUILTIN_FN("kernelbase", FreeGPOListInternalW, BOOL, void *);
+    return fn ? fn(gpo_list) : FALSE;
 }
 
 static pthread_mutex_t g_appcontainer_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -4432,7 +4480,11 @@ static WINAPI DWORD tt_GetAppliedGPOListA(DWORD flags, const char *machine, void
     *gpo_list = nullptr;
     return ERROR_SUCCESS;
 }
-static WINAPI BOOL tt_FreeGPOListA(void *gpo_list) { return tt_FreeGPOListW(gpo_list); }
+static WINAPI BOOL tt_FreeGPOListA(void *gpo_list)
+{
+    auto fn = TT_BUILTIN_FN("kernelbase", FreeGPOListInternalA, BOOL, void *);
+    return fn ? fn(gpo_list) : FALSE;
+}
 static WINAPI BOOL tt_GetGPOListW(HANDLE hToken, const WCHAR *lpName, const WCHAR *lpHostName, const WCHAR *lpComputerName, DWORD dwFlags, void **pGPOList)
 {
     (void)hToken; (void)lpName; (void)lpHostName; (void)lpComputerName; (void)dwFlags;
@@ -4459,11 +4511,17 @@ static WINAPI LONG tt_AreThereVisibleShutdownScripts(BOOL *pfVisible)
     if (pfVisible && tt_mem_writable(pfVisible, sizeof(BOOL))) *pfVisible = FALSE;
     return 0 /* S_OK */;
 }
-static WINAPI DWORD tt_ForceSyncFgPolicy(const WCHAR *szUserSid) { (void)szUserSid; return ERROR_SUCCESS; }
+static WINAPI DWORD tt_ForceSyncFgPolicy(const WCHAR *szUserSid)
+{
+    auto fn = TT_BUILTIN_FN("kernelbase", ForceSyncFgPolicyInternal, DWORD, const WCHAR *);
+    return fn ? fn(szUserSid) : ERROR_NOT_ENOUGH_MEMORY;
+}
+/* GenerateGPNotification: a management product tells that it changed policy; kernelbase sets the events programs
+ * registered (RegisterGPNotification) */
 static WINAPI DWORD tt_GenerateGPNotification(BOOL bMachine, const WCHAR *lpwszMgmtProduct, DWORD dwMgmtProductOptions)
 {
-    (void)bMachine; (void)lpwszMgmtProduct; (void)dwMgmtProductOptions;
-    return ERROR_SUCCESS;
+    auto fn = TT_BUILTIN_FN("kernelbase", GenerateGPNotificationInternal, DWORD, BOOL, const WCHAR *, DWORD);
+    return fn ? fn(bMachine, lpwszMgmtProduct, dwMgmtProductOptions) : ERROR_NOT_ENOUGH_MEMORY;
 }
 static WINAPI DWORD tt_GetNextFgPolicyRefreshInfo(const WCHAR *szUserSid, void *pNextInfo)
 {
@@ -4573,6 +4631,8 @@ TT_EXPORTS("kernel32", kernel32_lang, TT_X(GetThreadUILanguage), TT_X(SetThreadU
     TT_X(RtlGetUserPreferredUILanguages), TT_X(RtlGetThreadPreferredUILanguages),
     TT_X(GetSystemPreferredUILanguages), TT_X(GetProcessPreferredUILanguages), TT_X(SetThreadPreferredUILanguages),
     TT_X(SetProcessPreferredUILanguages))
+TT_EXPORTS("kernelbase", kernelbase_lang_snapshot, TT_X(SetThreadPreferredUILanguages2), TT_X(RestoreThreadPreferredUILanguages))
+TT_EXPORTS("ntdll", ntdll_lang_snapshot, TT_X(RtlSetThreadPreferredUILanguages2), TT_X(RtlRestoreThreadPreferredUILanguages))
 
 TT_EXPORTS("kernel32", kernel32_ext,
     TT_X(MulDiv), TT_X(GetCurrentThreadStackLimits),

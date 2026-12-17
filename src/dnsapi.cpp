@@ -19,6 +19,8 @@
 #include <poll.h>
 #include <string>
 #include <sys/eventfd.h>
+#include <sys/random.h>
+#include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
 #include <unordered_map>
@@ -5963,15 +5965,92 @@ static WINAPI DWORD tt_DnsGetCacheRecords(const WCHAR *name, WORD type, DWORD fl
     *out = nullptr;
     return (DWORD)tt_DnsQuery_W(name, type, flags | DNS_QUERY_NO_WIRE_QUERY_, nullptr, out, nullptr);
 }
+/* DnsValidateServerStatus: asks the server (port 53 unless the SOCKADDR names one) over UDP for the SOA of `query`
+ * and puts the verdict in *status (DNS_VALSVR_ERROR_*); the return value is about the call itself.
+ * shortcut: the TCP check (DNS_VALSVR_ERROR_NO_TCP) is not made, add it when a program reports on it */
+enum : DWORD { VALSVR_OK_ = 0, VALSVR_INVALID_ADDR_ = 1, VALSVR_INVALID_NAME_ = 2, VALSVR_UNREACHABLE_ = 3,
+               VALSVR_NO_RESPONSE_ = 4, VALSVR_NO_AUTH_ = 5, VALSVR_REFUSED_ = 6, VALSVR_UNKNOWN_ = 0xFF };
+static DWORD validate_server_probe(const sockaddr_storage &ss, socklen_t sl, const BYTE *q, DWORD qlen)
+{
+    int fd = socket(ss.ss_family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return VALSVR_UNKNOWN_;
+    DWORD verdict = VALSVR_NO_RESPONSE_;
+    WORD xid = 0;
+    memcpy(&xid, q, sizeof xid);
+    /* connected: an ICMP port or host unreachable comes back as the socket's error */
+    if (connect(fd, (const sockaddr *)&ss, sl) < 0) verdict = VALSVR_UNREACHABLE_;
+    for (int attempt = 0; attempt < 2 && verdict == VALSVR_NO_RESPONSE_; attempt++) {
+        if (send(fd, q, qlen, MSG_NOSIGNAL) < 0) { verdict = VALSVR_UNREACHABLE_; break; }
+        for (int64_t end = sd_now_ms() + 1500; verdict == VALSVR_NO_RESPONSE_;) {
+            int64_t left = end - sd_now_ms();
+            pollfd p = { fd, POLLIN, 0 };
+            if (left <= 0 || poll(&p, 1, (int)left) <= 0) break;
+            BYTE r[1472];
+            ssize_t n = recv(fd, r, sizeof r, 0);
+            if (n < 0) {
+                if (errno == ECONNREFUSED || errno == EHOSTUNREACH || errno == ENETUNREACH) verdict = VALSVR_UNREACHABLE_;
+                else if (errno != EINTR && errno != EAGAIN) verdict = VALSVR_UNKNOWN_;
+                continue;
+            }
+            DNS_HEADER_ h;
+            if ((size_t)n < sizeof h) continue;
+            memcpy(&h, r, sizeof h);
+            if (h.Xid != xid || !(h.Flags1 & 0x80)) continue;   /* not the answer to this query */
+            int rc = h.Flags2 & 0x0F;
+            verdict = rc == 5 ? VALSVR_REFUSED_ : rc != 0 && rc != 3 ? VALSVR_UNKNOWN_
+                    : (h.AnswerCount || h.NameServerCount) ? VALSVR_OK_ : VALSVR_NO_AUTH_;   /* no SOA: not serving the zone */
+        }
+    }
+    close(fd);
+    return verdict;
+}
 static WINAPI DWORD tt_DnsValidateServerStatus(const void *sa, const WCHAR *query, DWORD *status)
 {
-    (void)query;
-    if (status) { if (!tt_mem_writable(status, sizeof *status)) return ERROR_INVALID_PARAMETER; *status = 0; }
-    if (!sa || !tt_mem_readable(sa, 4)) return ERROR_INVALID_PARAMETER;
+    size_t qn = 0;
+    if (!sa || !query || !status || !tt_mem_writable(status, sizeof *status) || !tt_mem_readable(sa, sizeof(WORD))
+        || !tt_safe_cwcsnlen(query, 1024, &qn))
+        return ERROR_INVALID_PARAMETER;
+    WORD fam = 0;
+    memcpy(&fam, sa, sizeof fam);
+    sockaddr_storage ss = {};
+    socklen_t sl = 0;
+    DWORD st = VALSVR_INVALID_ADDR_;
+    if (fam == 2 /* AF_INET */ && tt_mem_readable(sa, sizeof(sockaddr_in))) {
+        sockaddr_in a;
+        memcpy(&a, sa, sizeof a);
+        uint32_t ip = ntohl(a.sin_addr.s_addr);
+        a.sin_family = AF_INET;
+        if (!a.sin_port) a.sin_port = htons(53);
+        if (ip && ip != 0xFFFFFFFFu && (ip >> 28) != 0xE) { memcpy(&ss, &a, sizeof a); sl = sizeof a; st = VALSVR_OK_; }
+    } else if (fam == 23 /* AF_INET6 (Windows) */ && tt_mem_readable(sa, sizeof(sockaddr_in6))) {
+        sockaddr_in6 a;
+        memcpy(&a, sa, sizeof a);
+        a.sin6_family = AF_INET6;
+        if (!a.sin6_port) a.sin6_port = htons(53);
+        if (!IN6_IS_ADDR_UNSPECIFIED(&a.sin6_addr) && !IN6_IS_ADDR_MULTICAST(&a.sin6_addr)) { memcpy(&ss, &a, sizeof a); sl = sizeof a; st = VALSVR_OK_; }
+    }
+    BYTE q[1472];
+    DWORD qlen = sizeof q;
+    WORD xid = 0;
+    if (getrandom(&xid, sizeof xid, 0) != (ssize_t)sizeof xid) xid = g_dns_xid_seq.fetch_add(1, std::memory_order_relaxed);
+    if (!st) {
+        DWORD keep = tt_get_last_error();   /* write_question's failures are a status here, not the caller's last error */
+        std::string name = to8(query, CS_UNICODE);
+        if (!qn || name.empty() || !write_question(q, &qlen, name, T_SOA_, xid, TRUE)) st = VALSVR_INVALID_NAME_;
+        tt_set_last_error(keep);
+    }
+    if (!st) st = validate_server_probe(ss, sl, q, qlen);
+    memcpy(status, &st, sizeof st);
     return 0;
 }
-static WINAPI DWORD tt_DnsValidateServer_W(const DWORD *ip, const WCHAR *query, DWORD *status) { return tt_DnsValidateServerStatus(ip, query, status); }
-static WINAPI DWORD tt_DnsValidateServer_A(const DWORD *ip, const char *query, DWORD *status) { (void)query; return tt_DnsValidateServerStatus(ip, nullptr, status); }
+/* the old IP4 forms: their argument checks only */
+static DWORD validate_server_ip4(const DWORD *ip, DWORD *status)
+{
+    if (status) { if (!tt_mem_writable(status, sizeof *status)) return ERROR_INVALID_PARAMETER; *status = 0; }
+    return ip && tt_mem_readable(ip, 4) ? 0 : ERROR_INVALID_PARAMETER;
+}
+static WINAPI DWORD tt_DnsValidateServer_W(const DWORD *ip, const WCHAR *query, DWORD *status) { (void)query; return validate_server_ip4(ip, status); }
+static WINAPI DWORD tt_DnsValidateServer_A(const DWORD *ip, const char *query, DWORD *status) { (void)query; return validate_server_ip4(ip, status); }
 static WINAPI DWORD tt_DnsValidateServerArray_W(DWORD cnt, const DWORD *ips, const WCHAR *query)
 {
     (void)query;
@@ -6664,7 +6743,13 @@ static WINAPI void tt_Dns_InitializeMsgRemoteSockaddr(DnsMsgBuf_ *m, const void 
     if (!m || !sa || !tt_mem_writable(m->RemoteAddr, 32) || !tt_mem_readable(sa, 16)) return;
     memcpy(m->RemoteAddr, sa, 16);
 }
-static WINAPI WORD tt_Dns_GetRandomXid(void *arg) { (void)arg; return g_dns_xid_seq.fetch_add(1, std::memory_order_relaxed); }
+/* a random transaction ID: a predictable one lets an off-path attacker forge answers (DNS spoofing) */
+static WINAPI WORD tt_Dns_GetRandomXid(void *arg)
+{
+    (void)arg;
+    WORD x = 0;
+    return getrandom(&x, sizeof x, 0) == (ssize_t)sizeof x ? x : g_dns_xid_seq.fetch_add(0x9E37u, std::memory_order_relaxed);
+}
 static WINAPI BYTE *tt_Dns_SkipPacketName(const BYTE *p, const BYTE *end)
 {
     if (!p || !end || p >= end) return nullptr;

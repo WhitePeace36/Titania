@@ -1420,13 +1420,23 @@ static WINAPI NTSTATUS tt_RtlGetParentLocaleName(const WCHAR *locale_name, UNICO
     return ST_SUCCESS;
 }
 
+/* the NTSTATUS form of GetFileMUIPath (kernelbase_p3_ext.cpp), which does the lookup; the caller's last error stays */
 static WINAPI NTSTATUS tt_RtlGetFileMUIPath(ULONG flags, const WCHAR *file_path, WCHAR *lang, ULONG *lang_len,
                                             WCHAR *mui_path, ULONG *mui_len, ULONG64 *enumerator)
 {
-    (void)flags; (void)file_path; (void)lang; (void)mui_path; (void)enumerator;
-    if (lang_len) *lang_len = 0;
-    if (mui_len) *mui_len = 0;
-    return (NTSTATUS)0x8000001A; /* STATUS_NO_MORE_ENTRIES */
+    auto fn = TT_BUILTIN_FN("kernelbase", GetFileMUIPath, BOOL, DWORD, const WCHAR *, WCHAR *, ULONG *, WCHAR *, ULONG *, ULONG64 *);
+    if (!fn) return (NTSTATUS)0xC0000002;   /* STATUS_NOT_IMPLEMENTED */
+    DWORD keep = tt_get_last_error();
+    BOOL ok = fn(flags, file_path, lang, lang_len, mui_path, mui_len, enumerator);
+    DWORD e = ok ? 0 : tt_get_last_error();
+    tt_set_last_error(keep);
+    switch (e) {
+    case 0: return ST_SUCCESS;
+    case ERROR_NO_MORE_FILES: return (NTSTATUS)0x80000006;        /* STATUS_NO_MORE_FILES */
+    case ERROR_INSUFFICIENT_BUFFER: return (NTSTATUS)0xC0000023;  /* STATUS_BUFFER_TOO_SMALL */
+    case ERROR_NOACCESS: return (NTSTATUS)0xC0000005;             /* STATUS_ACCESS_VIOLATION */
+    default: return ST_INVALID_PARAMETER;
+    }
 }
 
 static WINAPI NTSTATUS tt_RtlGetUILanguageInfo(ULONG flags, const WCHAR *langs, WCHAR *fallback,
@@ -1448,14 +1458,7 @@ static WINAPI NTSTATUS tt_RtlGetThreadLangIdByIndex(void *teb_lang, USHORT idx, 
 }
 
 static WINAPI void tt_RtlCleanUpTEBLangLists(void) {}
-static WINAPI NTSTATUS tt_RtlRestoreThreadPreferredUILanguages(void *saved) { (void)saved; return ST_SUCCESS; }
-static WINAPI NTSTATUS tt_RtlSetThreadPreferredUILanguages2(ULONG flags, const WCHAR *buf, ULONG *num_langs, void **saved)
-{
-    (void)flags; (void)buf;
-    if (num_langs) *num_langs = 1;
-    if (saved) *saved = nullptr;
-    return ST_SUCCESS;
-}
+/* RtlSetThreadPreferredUILanguages2 / RtlRestoreThreadPreferredUILanguages: kernel32_ext.cpp */
 
 static WINAPI NTSTATUS tt_RtlpCleanupRegistryKeys(void) { return ST_SUCCESS; }
 static WINAPI NTSTATUS tt_RtlpConvertCultureNamesToLCIDs(const WCHAR *names, ULONG *lcids)
@@ -1565,7 +1568,6 @@ TT_EXPORTS("ntdll", ntdll_nls_ext,
     TT_X(RtlConvertLCIDToString), TT_X(RtlCultureNameToLCID), TT_X(RtlLCIDToCultureName),
     TT_X(RtlGetParentLocaleName), TT_X(RtlGetFileMUIPath), TT_X(RtlGetUILanguageInfo),
     TT_X(RtlGetThreadLangIdByIndex), TT_X(RtlCleanUpTEBLangLists),
-    TT_X(RtlRestoreThreadPreferredUILanguages), TT_X(RtlSetThreadPreferredUILanguages2),
     TT_X(RtlpCleanupRegistryKeys), TT_X(RtlpConvertCultureNamesToLCIDs), TT_X(RtlpConvertLCIDsToCultureNames),
     TT_X(RtlpCreateProcessRegistryInfo), TT_X(RtlpGetDeviceFamilyInfoEnum),
     TT_X(RtlpGetLCIDFromLangInfoNode), TT_X(RtlpGetNameFromLangInfoNode),

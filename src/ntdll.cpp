@@ -7928,55 +7928,33 @@ TT_EXPORTS("ntdll", ntdll_procparams,
     TT_X(RtlDestroyProcessParameters), TT_X(RtlNormalizeProcessParams),
     TT_X(RtlDeNormalizeProcessParams))
 
-/* Group Policy change notifications: tracked event registrations validated against live event handles */
-struct gp_notify_entry { HANDLE ev; bool machine; };
-static pthread_mutex_t gp_notify_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::vector<gp_notify_entry> gp_notify_list;
-extern DWORD tt_set_last_nt_error(NTSTATUS s);
+/* Group Policy change notifications: userenv forwards to kernelbase's *Internal functions (kernelbase_state_ext.cpp),
+ * which keep the one list of registered events, as on Windows. userenv's own errors: NULL is ERROR_INVALID_PARAMETER,
+ * unregistering an event never registered ERROR_FILE_NOT_FOUND. */
 static WINAPI BOOL tt_RegisterGPNotification(HANDLE ev, BOOL machine)
 {
-    if (!ev) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    tt_object *o = tt_handle_get(ev, TT_OBJ_EVENT);
-    if (!o) {
-        tt_set_last_nt_error((NTSTATUS)0xC0000008u /* STATUS_INVALID_HANDLE */);
-        return FALSE;
-    }
-    tt_object_release(o);
-    pthread_mutex_lock(&gp_notify_lock);
-    if (gp_notify_list.size() > 64) {
-        for (auto it = gp_notify_list.begin(); it != gp_notify_list.end(); ) {
-            tt_object *live = tt_handle_get(it->ev, TT_OBJ_EVENT);
-            if (!live) { it = gp_notify_list.erase(it); }
-            else { tt_object_release(live); ++it; }
-        }
-    }
-    bool found = false;
-    for (auto &e : gp_notify_list) {
-        if (e.ev == ev) { e.machine = (machine != FALSE); found = true; break; }
-    }
-    if (!found) gp_notify_list.push_back({ ev, machine != FALSE });
-    pthread_mutex_unlock(&gp_notify_lock);
-    return TRUE;
+    if (!ev) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    auto fn = TT_BUILTIN_FN("kernelbase", RegisterGPNotificationInternal, BOOL, HANDLE, BOOL);
+    return fn ? fn(ev, machine) : FALSE;
 }
 static WINAPI BOOL tt_UnregisterGPNotification(HANDLE ev)
 {
-    pthread_mutex_lock(&gp_notify_lock);
-    for (auto it = gp_notify_list.begin(); it != gp_notify_list.end(); ++it) {
-        if (it->ev == ev) {
-            gp_notify_list.erase(it);
-            pthread_mutex_unlock(&gp_notify_lock);
-            return TRUE;
-        }
-    }
-    pthread_mutex_unlock(&gp_notify_lock);
-    tt_set_last_nt_error((NTSTATUS)0xC0000034u /* STATUS_OBJECT_NAME_NOT_FOUND */);
+    auto fn = TT_BUILTIN_FN("kernelbase", UnregisterGPNotificationInternal, BOOL, HANDLE);
+    if (fn && fn(ev)) return TRUE;
+    tt_set_last_error(ERROR_FILE_NOT_FOUND);
     return FALSE;
 }
-static WINAPI BOOL tt_RefreshPolicy(BOOL machine) { (void)machine; return TRUE; }
-static WINAPI BOOL tt_RefreshPolicyEx(BOOL machine, DWORD opts) { (void)machine; (void)opts; return TRUE; }
+/* with no domain or local policy objects there is nothing to apply: the refresh sets the registered events */
+static WINAPI BOOL tt_RefreshPolicy(BOOL machine)
+{
+    auto fn = TT_BUILTIN_FN("kernelbase", RefreshPolicyInternal, BOOL, BOOL);
+    return fn ? fn(machine) : FALSE;
+}
+static WINAPI BOOL tt_RefreshPolicyEx(BOOL machine, DWORD opts)
+{
+    auto fn = TT_BUILTIN_FN("kernelbase", RefreshPolicyExInternal, BOOL, BOOL, DWORD);
+    return fn ? fn(machine, opts) : FALSE;
+}
 TT_EXPORTS("userenv", userenv_gp, TT_X(RegisterGPNotification), TT_X(UnregisterGPNotification), TT_X(RefreshPolicy), TT_X(RefreshPolicyEx))
 
 static WINAPI NTSTATUS_ tt_RtlWow64GetProcessMachines(HANDLE process, USHORT *current_ret, USHORT *native_ret)
