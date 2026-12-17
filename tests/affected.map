@@ -3176,3 +3176,9 @@ tests/wave_1091_wine_conf_net_http_dns.c ^wave_1091_wine_conf_net_http_dns\b
 src/iphlpapi.cpp          ^(iphlpapi|realgame_644|wave_1091_wine_conf_net_http_dns)\b
 src/winhttp.cpp           ^(winhttp|winhttpws|wave_1063_wine_conf_http_wic|wave_1091_wine_conf_net_http_dns)\b
 src/wininet.cpp           ^(wininet|wave_1063_wine_conf_http_wic|wave_1091_wine_conf_net_http_dns)\b
+# wave_1093: Wine comctl32 conformance (tooltips, list view, toolbar, propsheet leak)
+tests/wave_1093_wine_conf_comctl32.c ^wave_1093_wine_conf_comctl32\b
+src/tooltips.cpp          ^(comctl32|comctl32_conf_602|wave_892|wave_1044_sweep83_84|wave_1093_wine_conf_comctl32)\b
+src/listview.cpp          ^(comctl32|comctl32_conf_602|wave_892|wave_974|wave_978|wave_1044_sweep83_84|wave_1093_wine_conf_comctl32)\b
+src/toolbar.cpp           ^(comctl32|comctl32_conf_602|wave_892|wave_868|wave_1093_wine_conf_comctl32)\b
+src/propsheet.cpp         ^(comctl32|comctl32_conf_602|wave_892|wave_859|wave_1093_wine_conf_comctl32)\b

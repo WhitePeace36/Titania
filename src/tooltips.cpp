@@ -53,7 +53,7 @@ struct tool {
     void *res = nullptr;          /* LPSTR_TEXTCALLBACK or a resource id */
     LPARAM lparam = 0;
     bool unicode_notify = true;   /* the tool window's character set for TTN_GETDISPINFO */
-    bool subclassed = false;
+    HWND subclassed = nullptr;    /* the window TTF_SUBCLASS hooked (flags may change later) */
     bool text_null = false;
 };
 struct tooltip {
@@ -324,17 +324,15 @@ LRESULT WINAPI tool_subclass(HWND h, UINT m, WPARAM wp, LPARAM lp, UINT_PTR id, 
 void subclass_tool(tooltip *t, tool &x, bool on)
 {
     HWND target = (x.flags & TTF_IDISHWND) ? (HWND)x.id : x.hwnd;
-    if (!target) return;
-    if (on && !x.subclassed && (x.flags & TTF_SUBCLASS)) {
+    if (on && target && !x.subclassed && (x.flags & TTF_SUBCLASS)) {
         UI("comctl32", SetWindowSubclass, BOOL (WINAPI *)(HWND, void *, UINT_PTR, DWORD_PTR));
-        SetWindowSubclass_(target, (void *)tool_subclass, (UINT_PTR)t->hwnd, (DWORD_PTR)t->hwnd);
-        x.subclassed = true;
+        if (SetWindowSubclass_(target, (void *)tool_subclass, (UINT_PTR)t->hwnd, (DWORD_PTR)t->hwnd)) x.subclassed = target;
     } else if (!on && x.subclassed) {
         UI("comctl32", RemoveWindowSubclass, BOOL (WINAPI *)(HWND, void *, UINT_PTR));
         bool other = false;   /* another tool of this tooltip still relays through the same window */
-        for (tool &o : t->tools) if (&o != &x && o.subclassed && ((o.flags & TTF_IDISHWND) ? (HWND)o.id : o.hwnd) == target) other = true;
-        if (!other) RemoveWindowSubclass_(target, (void *)tool_subclass, (UINT_PTR)t->hwnd);
-        x.subclassed = false;
+        for (tool &o : t->tools) if (&o != &x && o.subclassed == x.subclassed) other = true;
+        if (!other) RemoveWindowSubclass_(x.subclassed, (void *)tool_subclass, (UINT_PTR)t->hwnd);
+        x.subclassed = nullptr;
     }
 }
 
@@ -353,12 +351,13 @@ LRESULT add_tool(tooltip *t, const TTTOOLINFO_ *ti, bool ansi)
     if (!ti || !tt_mem_readable(ti, TTTOOLINFO_V1_SIZE)) return FALSE;
     if (!ansi && ti->cbSize > sizeof(TTTOOLINFO_)) return FALSE;
     /* Windows copies cbSize bytes over the new slot (Win11 26100: cbSize 12 leaves uId, rect, ... as the slot had them)
-     * and always takes lpszText */
+     * and always takes lpszText. The A message thunks to a W struct first: every V1 field, lParam from V2 on. */
     tool x = t->has_ghost ? t->ghost : tool();
     t->has_ghost = false;
     TTTOOLINFO_ c = {};
     c.uFlags = x.flags; c.hwnd = x.hwnd; c.uId = x.id; c.rect = x.rect; c.hinst = x.hinst; c.lParam = x.lparam;
-    size_t n = std::min<size_t>(ti->cbSize, TTTOOLINFO_V2_SIZE);
+    size_t n = ansi ? (ti->cbSize <= TTTOOLINFO_V1_SIZE ? TTTOOLINFO_V1_SIZE : TTTOOLINFO_V2_SIZE)
+                    : std::min<size_t>(ti->cbSize, TTTOOLINFO_V2_SIZE);
     if (n > TTTOOLINFO_V1_SIZE && !tt_mem_readable(ti, n)) n = TTTOOLINFO_V1_SIZE;
     memcpy(&c, ti, n);
     x = tool();
@@ -389,7 +388,7 @@ void del_tool(tooltip *t, int i)
     /* Windows moves the last tool into the hole; its old slot keeps its contents (ghost) */
     int last = (int)t->tools.size() - 1;
     tool old = t->tools[(size_t)last];
-    old.subclassed = false;
+    old.subclassed = nullptr;
     if (i != last) t->tools[(size_t)i] = std::move(t->tools[(size_t)last]);
     t->tools.pop_back();
     t->ghost = std::move(old); t->has_ghost = true;
@@ -495,11 +494,10 @@ LRESULT WINAPI tooltip_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         int i = find_info(t, ti);
         if (i < 0) return 0;
         tool &x = t->tools[(size_t)i];
-        subclass_tool(t, x, false);
+        /* only the fields change: TTF_SUBCLASS neither subclasses nor unsubclasses here (Windows; DELTOOL undoes it) */
         x.flags = ti->uFlags | (x.unicode_notify ? (UINT)TTF_UNICODE : 0u); x.rect = ti->rect; x.hinst = ti->hinst;
         if (ti->cbSize >= TTTOOLINFO_V2_SIZE) x.lparam = ti->lParam;
         set_text(x, ti->lpszText, ansi);
-        subclass_tool(t, x, true);
         if (t->current == i && t->shown) show(t, i, t->tracking);
         return 0;
     }
@@ -596,8 +594,9 @@ LRESULT WINAPI tooltip_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (!r) return FALSE;
         int dx = PAD_X + metric(5), dy = PAD_Y + metric(6);
         if (style_of(h) & TTS_BALLOON) { dx += 8; dy += 8; }
-        if (wp) { r->left -= dx + t->margin.left; r->right += dx + t->margin.right; r->top -= dy + t->margin.top; r->bottom += dy + t->margin.bottom; }
-        else { r->left += dx + t->margin.left; r->right -= dx + t->margin.right; r->top += dy + t->margin.top; r->bottom -= dy + t->margin.bottom; }
+        /* v6 leaves TTM_SETMARGIN out (only v5 adds it) */
+        if (wp) { r->left -= dx; r->right += dx; r->top -= dy; r->bottom += dy; }
+        else { r->left += dx; r->right -= dx; r->top += dy; r->bottom -= dy; }
         return TRUE;
     }
     case 0x0400 + 32: ansi = true; [[fallthrough]];

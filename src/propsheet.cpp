@@ -691,6 +691,8 @@ INT_PTR sheet_msg(sheet *s, HWND h, UINT m, WPARAM wp, LPARAM lp)
         RemovePropW_(h, (const WCHAR *)u"PropSheetData");
         if (s->header_font) DeleteObject_(s->header_font);
         s->header_font = nullptr;
+        if (s->header_bmp && !(s->flags & PSH_USEHBMHEADER)) DeleteObject_(s->header_bmp);   /* ours: loaded from the resource */
+        s->header_bmp = nullptr;
         std::vector<sheet_page> pages;
         pages.swap(s->pages);   /* empty before PSPCB_RELEASE callbacks run */
         s->active = -1;

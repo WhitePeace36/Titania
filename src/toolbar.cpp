@@ -479,15 +479,17 @@ int hit_test(toolbar *t, POINT p, bool *is_button)
 void set_hot(toolbar *t, int i, DWORD reason)
 {
     if (t->hot >= (int)t->buttons.size()) t->hot = -1;
-    if (i == t->hot) return;
-    if (i >= 0 && (i >= (int)t->buttons.size() || is_sep(t->buttons[(size_t)i]) || !(t->buttons[(size_t)i].state & TBSTATE_ENABLED))) i = -1;
+    /* the mouse never makes a separator or a disabled button hot; TB_SETHOTITEM may try (Windows) */
+    if (i >= (int)t->buttons.size() || ((reason & HICF_MOUSE) && i >= 0
+        && (is_sep(t->buttons[(size_t)i]) || !(t->buttons[(size_t)i].state & TBSTATE_ENABLED)))) i = -1;
     if (i == t->hot) return;
     NMTBHOTITEM_ nm = {};
     nm.idOld = t->hot >= 0 ? t->buttons[(size_t)t->hot].id : 0;
     nm.idNew = i >= 0 ? t->buttons[(size_t)i].id : 0;
     nm.dwFlags = reason | (t->hot < 0 ? 0x10 /* HICF_ENTERING */ : 0) | (i < 0 ? HICF_LEAVING : 0);
     if (tb_notify(t, &nm.hdr, TBN_HOTITEMCHANGE) || t->dead) return;   /* refused or destroyed */
-    if (i >= (int)t->buttons.size()) i = -1;
+    /* a disabled button is announced with its id but does not become hot (Windows) */
+    if (i >= (int)t->buttons.size() || (i >= 0 && !(t->buttons[(size_t)i].state & TBSTATE_ENABLED))) i = -1;
     int old = t->hot < (int)t->buttons.size() ? t->hot : -1;
     t->hot = i;
     invalidate_button(t, old); invalidate_button(t, i);
@@ -529,10 +531,11 @@ int add_bitmap(toolbar *t, int count, const TBADDBITMAP_ *ab)
         else { UI("user32", LoadBitmapW, HANDLE (WINAPI *)(HINSTANCE, const WCHAR *)); bmp = LoadBitmapW_(ab->hInst, (const WCHAR *)ab->nID); owned = true; }
         if (!bmp) return -1;
         ImageList_AddMasked_(il, bmp, 0x00C0C0C0);   /* the classic button-face mask colour */
+        if (owned) { UI("gdi32", DeleteObject, BOOL (WINAPI *)(HANDLE)); DeleteObject_(bmp); }
+        /* Windows keeps every image of the bitmap even past wParam; wParam 0 adds one, a larger wParam pads */
         int added = ImageList_GetImageCount_(il) - before;
-        if (count > 0 && added > count) ImageList_SetImageCount_(il, (UINT)(before + count));
+        if (count == 0 && added > 1) ImageList_SetImageCount_(il, (UINT)(before + 1));
         else if (count > added) ImageList_SetImageCount_(il, (UINT)(before + count));
-        (void)owned;
     }
     if (!info.count) info.count = ImageList_GetImageCount_(il) - before;
     t->bitmaps.push_back(info);
@@ -1005,6 +1008,7 @@ LRESULT WINAPI toolbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (!bmp) return FALSE;
         UI("comctl32", ImageList_Replace, BOOL (WINAPI *)(HANDLE, int, HANDLE, HANDLE));
         for (int j = 0; j < t->bitmaps[(size_t)k].count; j++) ImageList_Replace_(t->il[0], first + j, bmp, nullptr);
+        if (rb->hInstNew) { UI("gdi32", DeleteObject, BOOL (WINAPI *)(HANDLE)); DeleteObject_(bmp); }   /* the image list copied it */
         t->bitmaps[(size_t)k].inst = rb->hInstNew; t->bitmaps[(size_t)k].id = rb->nIDNew;
         invalidate(h);
         return TRUE;
@@ -1035,7 +1039,8 @@ LRESULT WINAPI toolbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0400 + 71: return t->hot;   /* TB_GETHOTITEM */
     case 0x0400 + 72: case 0x0400 + 94: {   /* TB_SETHOTITEM, TB_SETHOTITEM2 */
         int o = t->hot;
-        if ((tb_style(t) & TBSTYLE_FLAT)) set_hot(t, (int)wp, m == 0x0400 + 94 ? (DWORD)lp : 0);
+        if ((int)wp >= (int)t->buttons.size()) return o;   /* past the last button: nothing happens */
+        if ((tb_style(t) & TBSTYLE_FLAT)) set_hot(t, (int)wp < 0 ? -1 : (int)wp, m == 0x0400 + 94 ? (DWORD)lp : 0);
         return o;
     }
     case 0x0400 + 73: { bool o = t->anchor; t->anchor = wp != 0; return o; }   /* TB_SETANCHORHIGHLIGHT */
