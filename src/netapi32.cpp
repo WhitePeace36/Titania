@@ -1598,11 +1598,12 @@ static WINAPI DWORD tt_NetWkstaTransportEnum(LPCWSTR servername, DWORD level, LP
     }
     *bufptr = fb.base;
     *entriesread = (DWORD)take;
-    *totalentries = (DWORD)count;
     if (take < count) {
+        *totalentries = (DWORD)count;
         if (resumehandle) *resumehandle = start + (DWORD)take;
         return ERROR_MORE_DATA;
     }
+    /* all of them: the total stays 0 (Win7 and later, Win11 26100; Wine's wksta.c 148 marks it broken) */
     if (resumehandle) *resumehandle = 0;
     return NERR_Success_;
 }

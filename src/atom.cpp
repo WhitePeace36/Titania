@@ -196,6 +196,9 @@ static NTST local_delete(local_table *t, ATOM_ a)
 /* RtlQueryAtomInAtomTable: *len is the buffer size in bytes on input, the name's on output */
 static NTST local_query(local_table *t, ATOM_ a, ULONG *ref, ULONG *pin, WCHAR *name, ULONG *len, bool probe_guest = false)
 {
+    /* 26100 reads *NameLength first for every atom, also 0 and integer atoms; ref and pin stay untouched
+     * (Wine's ntdll atom.c 369-392 expect XP's success here) */
+    if (probe_guest && !len) return (NTST)STATUS_ACCESS_VIOLATION;
     if (!a) return ST_INVALID_PARAMETER;
     if (!valid_table(t)) return ST_INVALID_PARAMETER;
     char16_t snap_name[MAX_ATOM_LEN + 1];
@@ -215,10 +218,7 @@ static NTST local_query(local_table *t, ATOM_ a, ULONG *ref, ULONG *pin, WCHAR *
     }
     NTSTATUS pst = 0;
     if (probe_guest) {
-        /* a string atom reads *len even without a name (26100 oracle: NULL, NULL is an access violation, ref and pin
-         * untouched); an integer atom only with one (Wine ntdll atom.c: integer atom, NULL, NULL succeeds) */
-        if (!len && (name || a >= MAXINTATOM_)) return (NTST)STATUS_ACCESS_VIOLATION;
-        if (len && !tt_probe_write_range(len, sizeof *len, &pst)) return (NTST)pst;
+        if (!tt_probe_write_range(len, sizeof *len, &pst)) return (NTST)pst;
         if (ref && !tt_probe_write_range(ref, sizeof *ref, &pst)) return (NTST)pst;
         if (pin && !tt_probe_write_range(pin, sizeof *pin, &pst)) return (NTST)pst;
     }

@@ -104,7 +104,6 @@ typedef DWORD AMSI_RESULT_;
 #define WLDP_HOST_ID_GLOBAL_                 1u
 #define WLDP_HOST_ID_POWERSHELL_             4u
 #define WLDP_HOST_ID_MAX_                    8u
-#define HRESULT_FROM_NT_SUCCESS_             ((HRESULT)0x10000000)
 #define HRESULT_INVALID_HANDLE_              ((HRESULT)0x80070006)
 
 typedef struct {
@@ -706,7 +705,7 @@ static void test_wldp(void *bad)
 
     /* WldpGetLockdownPolicy */
     DWORD state = 0xdeadbeef;
-    CHECK(pGetPolicy(NULL, &state, 0) == HRESULT_FROM_NT_SUCCESS_ && state == WLDP_LOCKDOWN_DEFINED_FLAG_);
+    CHECK(pGetPolicy(NULL, &state, 0) == S_OK && state == WLDP_LOCKDOWN_DEFINED_FLAG_);   /* Win11 26100 (older: 0x10000000) */
 
     WLDP_HOST_INFORMATION_ info = { 1, WLDP_HOST_ID_GLOBAL_, L"script.ps1", NULL };
     state = 0xdeadbeef;

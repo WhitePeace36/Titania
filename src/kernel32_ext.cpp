@@ -541,7 +541,12 @@ static WINAPI DWORD tt_GetDllDirectoryA(DWORD len, char *buf)
     size_t n = a ? strlen(a) : 0;
     DWORD r;
     if (len < n + 1) { if (buf && len) buf[0] = 0; r = (DWORD)n + 1; }
-    else { memcpy(buf, a ? a : "", n + 1); r = (DWORD)n; }
+    else {
+        memcpy(buf, a ? a : "", n + 1);
+        /* the whole path is copied, but a trailing backslash is not counted (Win8 and later, Win11 26100; Wine's
+         * kernel32 module.c 965 marks it broken). shortcut: seen for the exact-size buffer only, larger ones assumed alike */
+        r = (DWORD)(n && a[n - 1] == '\\' ? n - 1 : n);
+    }
     free(a);
     return r;
 }
@@ -3905,6 +3910,12 @@ static WINAPI BOOL tt_CreateEnvironmentBlock(void **env, HANDLE token, BOOL inhe
     std::u16string all_users = (it_au != vars.end() && !it_au->second.second.empty())
                                    ? it_au->second.second : std::u16string(u"C:\\ProgramData");
     vars[u"PROGRAMDATA"] = { u"ProgramData", all_users };
+    /* SystemRoot is the system's too, not an overwritten one of the caller (Win11 26100; Wine's userenv.c 167) */
+    typedef UINT (WINAPI *gswd_t)(WCHAR *, UINT);
+    static void *gswd_slot_; gswd_t const gswd = (gswd_t)tt_cached_builtin(&gswd_slot_, "kernel32", "GetSystemWindowsDirectoryW");
+    WCHAR windir[MAX_PATH];
+    UINT wn = gswd ? gswd(windir, MAX_PATH) : 0;
+    if (wn && wn < MAX_PATH) vars[u"SYSTEMROOT"] = { u"SystemRoot", std::u16string((const char16_t *)windir, wn) };
 
     size_t total_chars = 1;
     for (const auto &kv : vars) {

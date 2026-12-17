@@ -958,8 +958,9 @@ static WINAPI LONG tt_CoGetObjectContext(const GUID *iid, void **out)
 static WINAPI LONG tt_CoWaitForMultipleHandles(DWORD flags, DWORD ms, ULONG n, const HANDLE *hs, DWORD *index)
 {
     if (!index) return E_INVALIDARG;
-    *index = 0;
-    if (!n || !hs) return (LONG)0x80010120;   /* RPC_E_NO_SYNC */
+    /* argument errors clear *index; a timeout leaves it as it was (Win8+, Wine's compobj.c expects XP's 0) */
+    if (!hs) { *index = 0; return E_INVALIDARG; }
+    if (!n) { *index = 0; return (LONG)0x80010120; }   /* RPC_E_NO_SYNC */
     auto wfmo = TT_BUILTIN_FN("kernel32", WaitForMultipleObjectsEx, DWORD, DWORD, const HANDLE *, BOOL, DWORD, BOOL);
     auto mwfmo = TT_BUILTIN_FN("user32", MsgWaitForMultipleObjectsEx, DWORD, DWORD, const HANDLE *, DWORD, DWORD, DWORD);
     auto peek = TT_BUILTIN_FN("user32", PeekMessageW, BOOL, void *, HWND, UINT, UINT, UINT);

@@ -54,26 +54,26 @@ static void test_errors(void)
     GetComputerNameA(me + 2, &ml);
     h = OpenEventLogA("", "Application"); CHECK(h != NULL); CloseEventLog(h);
     h = OpenEventLogA(me, "Application"); CHECK(h != NULL); CloseEventLog(h);
-    /* counts: the pointer, then the handle; outputs untouched */
+    /* counts: the handle, then the pointer (Win11 26100); outputs untouched */
     SetLastError(0xdeadbeef);
-    CHECK(!GetNumberOfEventLogRecords(NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(!GetNumberOfEventLogRecords(NULL, NULL) && GetLastError() == ERROR_INVALID_HANDLE);
     SetLastError(0xdeadbeef);
     CHECK(!GetNumberOfEventLogRecords(NULL, &n) && GetLastError() == ERROR_INVALID_HANDLE && n == 0xdeadbeef);
     SetLastError(0xdeadbeef);
-    CHECK(!GetOldestEventLogRecord(NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(!GetOldestEventLogRecord(NULL, NULL) && GetLastError() == ERROR_INVALID_HANDLE);
     SetLastError(0xdeadbeef);
     CHECK(!GetOldestEventLogRecord(NULL, &n) && GetLastError() == ERROR_INVALID_HANDLE && n == 0xdeadbeef);
     SetLastError(0xdeadbeef);
     CHECK(!ClearEventLogA(NULL, NULL) && GetLastError() == ERROR_INVALID_HANDLE);
-    /* ReadEventLog: flags and pointers before the handle; read/needed untouched */
+    /* ReadEventLog: the handle before flags and pointers (Win11 26100); read/needed untouched */
     BYTE buf[sizeof(EVENTLOGRECORD)];
     DWORD rd = 0xdeadbeef, need = 0xdeadbeef;
     SetLastError(0xdeadbeef);
-    CHECK(!ReadEventLogA(NULL, 0, 0, NULL, 0, &rd, &need) && GetLastError() == ERROR_INVALID_PARAMETER && rd == 0xdeadbeef && need == 0xdeadbeef);
+    CHECK(!ReadEventLogA(NULL, 0, 0, NULL, 0, &rd, &need) && GetLastError() == ERROR_INVALID_HANDLE && rd == 0xdeadbeef && need == 0xdeadbeef);
     SetLastError(0xdeadbeef);
-    CHECK(!ReadEventLogA(NULL, EVENTLOG_SEQUENTIAL_READ | EVENTLOG_FORWARDS_READ, 0, NULL, sizeof buf, &rd, &need) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(!ReadEventLogA(NULL, EVENTLOG_SEQUENTIAL_READ | EVENTLOG_FORWARDS_READ, 0, NULL, sizeof buf, &rd, &need) && GetLastError() == ERROR_INVALID_HANDLE);
     SetLastError(0xdeadbeef);
-    CHECK(!ReadEventLogW(NULL, EVENTLOG_SEQUENTIAL_READ | EVENTLOG_FORWARDS_READ, 0, buf, sizeof buf, NULL, &need) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(!ReadEventLogW(NULL, EVENTLOG_SEQUENTIAL_READ | EVENTLOG_FORWARDS_READ, 0, buf, sizeof buf, NULL, &need) && GetLastError() == ERROR_INVALID_HANDLE);
     SetLastError(0xdeadbeef);
     CHECK(!ReadEventLogA(NULL, EVENTLOG_SEQUENTIAL_READ | EVENTLOG_FORWARDS_READ, 0, buf, sizeof buf, &rd, &need) && GetLastError() == ERROR_INVALID_HANDLE);
     h = OpenEventLogA(NULL, "Application");

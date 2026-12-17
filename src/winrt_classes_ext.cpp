@@ -9826,11 +9826,12 @@ class HolographicSpaceImpl final : public IHolographicSpace_ {
     LONG refs_ = 1;
     ~HolographicSpaceImpl() = default;
 public:
+    static bool has(const GUID &id) { return id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IHolographicSpace_; }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
-        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IHolographicSpace_) {
+        if (has(id)) {
             AddRef(); *ppv = static_cast<IHolographicSpace_ *>(this); return S_OK;
         }
         return E_NOINTERFACE;
@@ -9871,6 +9872,8 @@ class HolographicSpaceFactory final : public tt::IActivationFactory {
             if (!probe_out_ptr(out)) return E_POINTER;
             GUID id;
             if (!probe_guid_ref(iid, &id)) return E_INVALIDARG;
+            /* the interface before the window (Win11 26100; Wine's perception.c 241 expects E_INVALIDARG) */
+            if (!HolographicSpaceImpl::has(id)) return E_NOINTERFACE;
             auto is_win = lookup_api<BOOL (WINAPI *)(HWND)>("user32", "IsWindow");
             auto is_vis = lookup_api<BOOL (WINAPI *)(HWND)>("user32", "IsWindowVisible");
             if (!is_win || !is_win(window) || (is_vis && is_vis(window))) return E_INVALIDARG;

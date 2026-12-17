@@ -263,12 +263,12 @@ static void test_registered_class_objects(void)
     CHECK(made == &outer_obj && my_created == 1);
     if (made) IUnknown_Release(made);
 
-    /* another STA neither sees the registration nor can revoke it */
+    /* another STA does not see the registration, but may revoke it (Win8+; XP said RPC_E_WRONG_THREAD) */
     shared_cookie = cookie;
     HANDLE t = CreateThread(NULL, 0, other_sta, NULL, 0, NULL);
     WaitForSingleObject(t, INFINITE); CloseHandle(t);
     CHECK(other_get == REGDB_E_CLASSNOTREG);
-    CHECK(other_revoke == RPC_E_WRONG_THREAD);
+    CHECK(other_revoke == S_OK);
 
     CHECK_HR(CoRevokeClassObject(cookie), S_OK);
     CHECK(my_refs == base);

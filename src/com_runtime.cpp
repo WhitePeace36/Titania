@@ -262,12 +262,11 @@ static WINAPI HRESULT tt_CoRegisterClassObject(const GUID *clsid, tt::IUnknown *
 }
 static WINAPI HRESULT tt_CoRevokeClassObject(DWORD cookie)
 {
-    long apt = tt_com_apartment();
-    if (apt < 0) return CO_E_NOTINITIALIZED;
+    if (tt_com_apartment() < 0) return CO_E_NOTINITIALIZED;
     pthread_mutex_lock(&classes_lock);
     for (size_t i = 0; i < classes.size(); i++) {
         if (classes[i].cookie != cookie || classes[i].revoked) continue;
-        if (classes[i].apt != apt) { pthread_mutex_unlock(&classes_lock); return RPC_E_WRONG_THREAD; }
+        /* any apartment may revoke since Win8 (Wine's compobj.c expects XP's RPC_E_WRONG_THREAD) */
         classes[i].revoked = true;
         tt::IUnknown *o = nullptr;
         GUID g = classes[i].clsid;

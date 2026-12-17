@@ -1257,15 +1257,11 @@ static WINAPI ASN1module_t tt_ASN1_CreateModule(
     mod->cPDUs = cPDU;
     mod->apfnFreeMemory = apfnFreeMemory;
     mod->acbStructSize = acbStructSize;
-    if (is_per) {
-        mod->PER.apfnEncoder = (const ASN1PerEncFun_t *)apfnEncoder;
-        mod->PER.apfnDecoder = (const ASN1PerDecFun_t *)apfnDecoder;
-    } else if (is_ber) {
+    /* a PER module keeps no functions since Windows 7 (its PDUs fail with ASN1_ERR_BADPDU); Wine's msasn1 asn1.c 80/82
+     * expect XP's tables */
+    if (is_ber) {
         mod->BER.apfnEncoder = (const ASN1BerEncFun_t *)apfnEncoder;
         mod->BER.apfnDecoder = (const ASN1BerDecFun_t *)apfnDecoder;
-    } else {
-        mod->PER.apfnEncoder = nullptr;
-        mod->PER.apfnDecoder = nullptr;
     }
     tt::ScopedLock l(g_asn1_lock);
     g_modules.insert(mod);

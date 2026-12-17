@@ -895,6 +895,10 @@ CDECL int64_t tt_crt::tt__wcstoi64(const WCHAR *s, WCHAR **e, int b) { return wt
 CDECL uint64_t tt_crt::tt__wcstoui64(const WCHAR *s, WCHAR **e, int b) { return wto_unsigned<uint64_t>(s, e, b); }
 CDECL LONG tt_crt::tt_strtol(const char *s, char **e, int b) { return wto_signed<int32_t>(s, e, b); }
 CDECL ULONG tt_crt::tt_strtoul(const char *s, char **e, int b) { return wto_unsigned<uint32_t>(s, e, b); }
+/* msvcrt.dll's exports clear errno first (W2K8 and later; Wine's msvcrt string.c 1833-1850 expect it kept). The
+ * UCRT's strtol keeps it (the ucrtbase table below) and its strtoul is ucrt_strtoul. */
+static CDECL LONG msvcrt_strtol(const char *s, char **e, int b) { errno = 0; return tt_crt::tt_strtol(s, e, b); }
+static CDECL ULONG msvcrt_strtoul(const char *s, char **e, int b) { errno = 0; return tt_crt::tt_strtoul(s, e, b); }
 CDECL int64_t tt_crt::tt__strtoi64(const char *s, char **e, int b) { return wto_signed<int64_t>(s, e, b); }
 CDECL uint64_t tt_crt::tt__strtoui64(const char *s, char **e, int b) { return wto_unsigned<uint64_t>(s, e, b); }
 static CDECL long long tt_strtoll(const char *s, char **e, int b) { return wto_signed<int64_t>(s, e, b); }
@@ -1383,7 +1387,7 @@ TT_EXPORTS("msvcrt", crt_str, TT_X(wcsncat_s), TT_X(__p__pctype), TT_X(__p__pwct
     TT_X(_strupr), TT_X(_strlwr_s), TT_X(_strupr_s), TT_X(_strlwr_s_l), TT_X(_strupr_s_l), TT_X(_strlwr_l), TT_X(_strupr_l), TT_X(_strrev),
     TT_X(strerror), TT_X(strerror_s), TT_X(_strerror), TT_X(tolower), TT_X(toupper), TT_X(_tolower), TT_X(_toupper), TT_X(isalpha), TT_X(isdigit), TT_X(isalnum),
     TT_X(isspace), TT_X(isupper), TT_X(islower), TT_X(isxdigit), TT_X(ispunct), TT_X(_ispunct_l), TT_X(isprint), TT_X(isgraph), TT_X(iscntrl), TT_X(isblank), TT_X(_isblank_l),
-    TT_X(_isctype), TT_X(strtol), TT_X(strtoul), TT_X(_strtoi64), TT_X(_strtoui64), TT_X(strtoll), TT_X(strtoull), TT_X(atoi), TT_X(atol),
+    TT_X(_isctype), { "strtol", (void *)msvcrt_strtol }, { "strtoul", (void *)msvcrt_strtoul }, TT_X(_strtoi64), TT_X(_strtoui64), TT_X(strtoll), TT_X(strtoull), TT_X(atoi), TT_X(atol),
     TT_X(atoll), TT_X(_atoi64), TT_X(abs), TT_X(labs), TT_X(llabs), TT_X(_abs64), TT_X(div), TT_X(ldiv), TT_X(srand), TT_X(rand), TT_X(rand_s),
     TT_X(_isctype_l), TT_X(getenv), TT_X(getenv_s), TT_X(_dupenv_s), TT_X(_wgetenv_s), TT_X(_wdupenv_s), TT_X(_wputenv), TT_X(_wputenv_s), TT_X(_wgetenv), TT_X(_putenv), TT_X(_putenv_s), TT_X(qsort), TT_X(qsort_s), TT_X(bsearch),
     { "wcslen", (void *)tt_crt_wcslen }, TT_X(wcsnlen), TT_X(wcscmp), TT_X(wcsncmp), TT_X(_wcsicmp), TT_X(_wcsnicmp), TT_X(wcscpy), TT_X(wcsncpy),
@@ -1397,7 +1401,7 @@ TT_EXPORTS("msvcrt", crt_str, TT_X(wcsncat_s), TT_X(__p__pctype), TT_X(__p__pwct
 
 TT_EXPORTS("msvcrt", crt_conv_more_str, TT_X(_wcstoui64), { "wcstoull", (void *)tt__wcstoui64 }, { "wcstoll", (void *)tt__wcstoi64 }, TT_X(_wtoi64),
     TT_X(_wtoi64_l), TT_X(_wtoi_l), TT_X(_wtol_l), TT_X(_wtoll), TT_X(_wtoll_l), TT_X(_atoi_l), { "_atol_l", (void *)tt__atoi_l })
-TT_EXPORTS("ucrtbase", ucrt_str, { "strerror", (void *)ucrt_strerror }, { "strerror_s", (void *)ucrt_strerror_s },
+TT_EXPORTS("ucrtbase", ucrt_str, { "strtol", (void *)tt_strtol }, { "strerror", (void *)ucrt_strerror }, { "strerror_s", (void *)ucrt_strerror_s },
     { "_strerror", (void *)ucrt__strerror }, { "wcstok", (void *)ucrt_wcstok },
     { "mbrtowc", (void *)ucrt_mbrtowc }, { "mbrlen", (void *)ucrt_mbrlen }, { "wcrtomb", (void *)ucrt_wcrtomb },
     { "mbsrtowcs", (void *)ucrt_mbsrtowcs }, { "mbsrtowcs_s", (void *)ucrt_mbsrtowcs_s }, { "wctob", (void *)ucrt_wctob })

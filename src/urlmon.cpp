@@ -3529,6 +3529,8 @@ public:
     HRESULT WINAPI GetSecurityIdEx2(IUri_ *pUri, BYTE *pbSecurityId, DWORD *pcbSecurityId, ULONG_PTR dwReserved) override
     {
         if (!pUri) return E_INVALIDARG_;
+        /* no buffer: S_OK with the size untouched (Win11 26100; Wine's sec_mgr.c 1816 expects E_INVALIDARG) */
+        if (!pbSecurityId && pcbSecurityId) return S_OK;
         std::u16string url;
         if (!iuri_get_str(pUri, Uri_PROPERTY_ABSOLUTE_URI_, url)) iuri_get_str(pUri, Uri_PROPERTY_DISPLAY_URI_, url);
         return GetSecurityId((const WCHAR *)url.c_str(), pbSecurityId, pcbSecurityId, dwReserved);

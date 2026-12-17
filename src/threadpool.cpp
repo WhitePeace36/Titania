@@ -34,6 +34,7 @@ typedef BOOL (WINAPI *ReleaseSemaphore_fn)(HANDLE, LONG, LONG *);
 typedef void (WINAPI *CS_fn)(void *);
 typedef BOOL (WINAPI *FreeLibrary_fn)(HMODULE);
 typedef DWORD (WINAPI *WaitMulti_fn)(DWORD, const HANDLE *, BOOL, DWORD);
+typedef DWORD (WINAPI *WaitMultiEx_fn)(DWORD, const HANDLE *, BOOL, DWORD, BOOL);
 
 /* ntdll!Tp* never touch LastError; internal k32 calls (CreateThread, CreateEventW, DuplicateHandle, CloseHandle, SetEvent) can */
 struct keep_last_error {
@@ -106,13 +107,16 @@ struct instance {
 /* a pool (see "pools" below): its queue, workers and limits */
 struct item_owner;
 struct job { item_owner *owner; void *arg; int64_t queued_ns; };
+/* a worker's entry in its pool's idle list. On the heap: a worker that an APC ends (ExitThread) while idle leaves it in
+ * the list, where it only costs one job a late start (tt_thread memory stays valid: a late wake is harmless) */
+struct idle_worker { tt_thread *t; idle_worker *next; bool woken; };
 struct tp_pool {
     alignas(8) uint64_t magic = 0;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
     std::deque<job> jobs;
     int workers = 0, idle = 0;   /* idle: waiting workers no submit has claimed yet */
     int claimed = 0;             /* idle workers a submit signalled for its job that have not woken yet */
+    idle_worker *idle_list = nullptr;   /* the `idle` ones (lock) */
     int long_running = 0;        /* callbacks that declared a long run (CallbackMayRunLong, WT_EXECUTELONGFUNCTION):
                                     not counted against the burst cap, so the queue behind them gets workers at once */
     int refs = 1;                /* atomic refcount: handle + bound objects + workers */
@@ -166,6 +170,7 @@ struct item_owner {
 /* the pool object whose callback this thread runs (Close* from inside it must not wait for itself) */
 __thread item_owner *tp_current;
 __thread bool tp_in_waiter;   /* a waiter thread: what runs on it is a WT_EXECUTEINWAITTHREAD callback */
+__thread idle_worker *tp_idle_self;   /* a worker's entry in its pool's idle list */
 enum { DONE_QUEUED, DONE_RUNNING, DONE_STARTED };
 void owner_done(item_owner *o, int what)
 {
@@ -271,7 +276,6 @@ static void pool_unref(tp_pool *p, int n = 1)
     if (live_pools) for (auto it = live_pools->begin(); it != live_pools->end(); ++it)
         if (*it == p) { live_pools->erase(it); break; }
     pthread_mutex_unlock(&pools_lock);
-    pthread_cond_destroy(&p->cond);
     pthread_mutex_destroy(&p->lock);
     delete p;
 }
@@ -316,9 +320,48 @@ bool run_counted(item_owner *o, void *arg, tp_pool *p)
     return in.may_run_long;
 }
 
+/* p->lock held: wakes up to n idle workers, claimed for queued jobs (or to recheck the pool) until they run.
+ * TEB-free: the timer thread submits too. */
+void wake_idle_locked(tp_pool *p, int n)
+{
+    while (n-- > 0 && p->idle_list) {
+        idle_worker *w = p->idle_list;
+        p->idle_list = w->next;
+        p->idle--; p->claimed++;
+        __atomic_store_n(&w->woken, true, __ATOMIC_RELEASE);
+        tt_thread_wake(w->t);
+    }
+}
+bool idle_woken(void) { return __atomic_load_n(&tp_idle_self->woken, __ATOMIC_ACQUIRE); }
+/* p->lock held: an idle worker waits up to 30 s for a job. The wait is alertable, as Windows' workers' (Vista and
+ * later): an APC queued to an idle worker runs (Wine's threadpool.c 387 and 413 expect XP's non-alertable wait).
+ * -> false: timed out */
+bool idle_wait_locked(tp_pool *p, idle_worker *self)
+{
+    self->woken = false;
+    self->next = p->idle_list; p->idle_list = self;
+    p->idle++;
+    int64_t end = pool_now_ns() + 30000000000LL;   /* (monotonic, audit2 9.12: a wall-clock step changes nothing) */
+    for (;;) {
+        int64_t left = end - pool_now_ns();
+        DWORD ms = left <= 0 ? 0 : (DWORD)((left + 999999) / 1000000);
+        pthread_mutex_unlock(&p->lock);
+        DWORD r = tt_wait_ex(0, nullptr, false, ms, true, idle_woken);
+        pthread_mutex_lock(&p->lock);
+        if (__atomic_load_n(&self->woken, __ATOMIC_ACQUIRE)) return true;
+        if (r == WAIT_IO_COMPLETION) continue;   /* (still in the list and counted idle) */
+        for (idle_worker **pp = &p->idle_list; *pp; pp = &(*pp)->next) if (*pp == self) { *pp = self->next; break; }
+        p->idle--;
+        return false;
+    }
+}
 DWORD WINAPI worker_main(void *arg)
 {
     tp_pool *p = (tp_pool *)arg;   /* the worker's reference was taken by its starter */
+    idle_worker local = { tt_current(), nullptr, false };
+    idle_worker *self = new (std::nothrow) idle_worker(local);
+    if (!self) self = &local;   /* (out of memory: on the stack, as long as no APC ends the thread) */
+    tp_idle_self = self;
     pthread_mutex_lock(&p->lock);
     for (;;) {
         bool leave = (DWORD)p->workers > p->max;   /* the maximum was lowered */
@@ -326,19 +369,20 @@ DWORD WINAPI worker_main(void *arg)
             /* closed, or the maximum lowered while waiting (bug: rechecked only after a callback, so surplus idle
              * workers stayed 30 s) */
             if (p->closed || (DWORD)p->workers > p->max) { leave = true; break; }
-            p->idle++;
-            /* CLOCK_MONOTONIC (audit2 9.12): a wall-clock step does not stretch or cut the idle time */
-            struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); ts.tv_sec += 30;
-            int r = pthread_cond_clockwait(&p->cond, &p->lock, CLOCK_MONOTONIC, &ts);
+            bool woken = idle_wait_locked(p, self);
             if (int d = tp_wake_delay_ms()) { pthread_mutex_unlock(&p->lock); usleep(d * 1000); pthread_mutex_lock(&p->lock); }
             /* a submit that counted on an idle worker took it off `idle` already (bug: `idle` dropped only here, so a
              * second submit before this wake-up saw the same worker idle, started nobody and its job waited for the
              * first callback: a deadlock when that callback waited for it) */
-            if (p->claimed) p->claimed--; else p->idle--;
+            if (woken) p->claimed--;
             DWORD keep = p->is_default && p->min < 1 ? 1 : p->min;
-            if (r == ETIMEDOUT && p->jobs.empty() && (DWORD)p->workers > keep) leave = true;
+            if (!woken && p->jobs.empty() && (DWORD)p->workers > keep) leave = true;
         }
-        if (leave) { p->workers--; pthread_mutex_unlock(&p->lock); pool_unref(p); return 0; }
+        if (leave) {
+            p->workers--; pthread_mutex_unlock(&p->lock); pool_unref(p);
+            if (self != &local) delete self;
+            return 0;
+        }
         job j = p->jobs.front(); p->jobs.pop_front();
         pthread_mutex_unlock(&p->lock);
         bool long_run = run_counted(j.owner, j.arg, p);
@@ -440,14 +484,14 @@ void submit(item_owner *o, void *arg, tp_pool *pool = nullptr, bool counted = fa
     bool wake = false, kick = false;
     int spawn = 0;
     int64_t qns = 0;
-    if (p->idle) { p->idle--; p->claimed++; wake = true; }   /* this job's worker: a later submit does not count on it */
+    if (p->idle) wake = true;   /* this job's worker (claimed: a later submit does not count on it) */
     else if ((DWORD)(p->workers - p->long_running) < burst_cap(p)) spawn = reserve_workers_locked(p, 1);
     else if ((DWORD)p->workers < p->max) {
         qns = pool_now_ns();   /* saturated: the injector grows it while this job waits */
         kick = true;
     }
     p->jobs.push_back({ o, arg, qns });
-    if (wake) pthread_cond_signal(&p->cond);   /* under p->lock: a worker on a closing private pool may free p after unlock */
+    if (wake) wake_idle_locked(p, 1);   /* under p->lock: a worker on a closing private pool may free p after unlock */
     pthread_mutex_unlock(&p->lock);
     if (kick) injector_kick();
     if (spawn) start_workers(p, spawn);
@@ -725,6 +769,7 @@ DWORD WINAPI waiter_main(void *arg)
     waiter *t = (waiter *)arg;
     tp_in_waiter = true;
     static WaitMulti_fn wmo = k32<WaitMulti_fn>("WaitForMultipleObjects");
+    static WaitMultiEx_fn wmo_ex = k32<WaitMultiEx_fn>("WaitForMultipleObjectsEx");
     static Handle_fn ch = k32<Handle_fn>("CloseHandle");
     HANDLE hs[WAITER_MAX + 1]; uint64_t ids[WAITER_MAX + 1]; uint8_t kinds[WAITER_MAX + 1];
     std::vector<fired> fire; std::vector<HANDLE> stale;
@@ -751,7 +796,8 @@ DWORD WINAPI waiter_main(void *arg)
         DWORD ms = 0xFFFFFFFF;
         if (empty) ms = 30000;
         else if (next != INT64_MAX) { int64_t left = next - mono_ns(); ms = left <= 0 ? 0 : left >= 0xFFFFFFFELL * 1000000 ? 0xFFFFFFFE : (DWORD)((left + 999999) / 1000000); }
-        DWORD r = wmo((DWORD)(cnt + 1), hs, FALSE, ms);
+        /* alertable: APCs queued to a wait thread run (Vista and later; WAIT_IO_COMPLETION fires nothing) */
+        DWORD r = wmo_ex((DWORD)(cnt + 1), hs, FALSE, ms, TRUE);
         pthread_mutex_lock(&wq_lock);
         if (r == WAIT_TIMEOUT && empty && !t->n && t->registered) {   /* idle: leave (arms find waiters only in the list) */
             for (auto it = waiters->begin(); it != waiters->end(); ++it) if (*it == t) { waiters->erase(it); break; }
@@ -1411,7 +1457,7 @@ static WINAPI void tt_CloseThreadpool(tp_pool *p)
     pthread_mutex_lock(&p->lock);
     if (p->closed) { pthread_mutex_unlock(&p->lock); return; }
     p->closed = true;
-    pthread_cond_broadcast(&p->cond);
+    wake_idle_locked(p, p->idle);
     pthread_mutex_unlock(&p->lock);
     pool_unref(p);
 }
@@ -1423,7 +1469,7 @@ static WINAPI void tt_SetThreadpoolThreadMaximum(tp_pool *p, DWORD n)
     pthread_mutex_lock(&p->lock);
     p->max = n ? n : 1;
     if (p->min > p->max) p->min = p->max;
-    pthread_cond_broadcast(&p->cond);
+    wake_idle_locked(p, p->idle);
     /* a backlog that waited for the old maximum gets workers (bug: nothing started until the next submit): up to the
      * burst cap at once, as submit starts them, the rest through the injector (review 172 L7) */
     int spawn = 0;

@@ -290,8 +290,13 @@ static WINAPI BOOL tt_GetThreadGroupAffinity(HANDLE h, GROUP_AFFINITY_ *ga)
 {
     tt::Ref href; tt_thread *t = thread_of(h, href);
     if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+#ifdef __x86_64__
+    /* Win11 26100 x64: NULL is an access fault like any bad pointer; WoW64 rejects NULL as a parameter first */
+    if (!ga || !tt_mem_writable(ga, sizeof *ga)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+#else
     if (!ga) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!tt_mem_writable(ga, sizeof *ga)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+#endif
     memset(ga, 0, sizeof *ga);
     ga->Mask = tt_thread_get_affinity(t);
     return TRUE;

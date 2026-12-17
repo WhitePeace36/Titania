@@ -2427,7 +2427,6 @@ namespace {
 
 constexpr DWORD WLDP_LOCKDOWN_DEFINED_FLAG         = 0x80000000u;
 constexpr DWORD WLDP_HOST_INFORMATION_REVISION     = 1u;
-constexpr HRESULT HRESULT_FROM_NT_SUCCESS          = (HRESULT)0x10000000;
 constexpr HRESULT HRESULT_INVALID_HANDLE_          = (HRESULT)0x80070006;
 
 enum WLDP_HOST_ID : DWORD {
@@ -2544,13 +2543,10 @@ static WINAPI HRESULT tt_WldpGetLockdownPolicy(const WLDP_HOST_INFORMATION *host
         WLDP_HOST_INFORMATION hi = {};
         HRESULT hr = wldp_read_host_info(hostInformation, &hi);
         if (hr != S_OK) return hr;
-        store_u32(lockdownState, WLDP_LOCKDOWN_DEFINED_FLAG);
-        return S_OK;
     }
-    /* Standard Windows 10 behavior when hostInformation is NULL:
-     * sets *lockdownState = WLDP_LOCKDOWN_DEFINED_FLAG and returns HRESULT_FROM_NT(STATUS_SUCCESS) (0x10000000). */
+    /* also without host information: S_OK on Win11 26100 (Wine's wldp.c 44 expects an older 0x10000000) */
     store_u32(lockdownState, WLDP_LOCKDOWN_DEFINED_FLAG);
-    return HRESULT_FROM_NT_SUCCESS;
+    return S_OK;
 }
 
 static WINAPI HRESULT tt_WldpIsDynamicCodePolicyEnabled(BOOL *isEnabled)

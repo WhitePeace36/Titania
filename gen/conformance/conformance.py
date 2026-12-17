@@ -472,13 +472,15 @@ def classify(tt, win, flaky):
         if t['status'] in ('crash', 'timeout'):
             out.append(('BUG-P0', key, '%s; Windows %s' % (t['status'], w['status'])))
             continue
-        if t['checks'] < w['checks'] / 2:
+        bail = t['checks'] < w['checks'] / 2
+        if bail:
             out.append(('BAIL', key, '%d checks, Windows %d' % (t['checks'], w['checks'])))
         tl, wl = t['lines'] - fl, w['lines'] - fl
         # a side with lines beyond LINES_MAX ("+N") may fail anywhere: no "passes there" claim against it
         out += [('BUG', key, l) for l in sorted(tl - wl, key=line_key) if not w['more']]
         out += [('WINDRIFT', key, l) for l in sorted(tl & wl, key=line_key)]
-        out += [('WINEISM', key, l) for l in sorted(wl - tl, key=line_key) if not t['more']]
+        # a unit Titania bailed out of never reached most of Windows' failing lines: not "passes on Titania"
+        out += [('WINEISM', key, l) for l in sorted(wl - tl, key=line_key) if not t['more'] and not bail]
     return out
 
 

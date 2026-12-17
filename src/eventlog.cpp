@@ -528,7 +528,10 @@ BOOL report(HANDLE h, WORD type, WORD cat, DWORD id, const void *sid, const std:
  * only the records read are read from the file */
 BOOL read_log(HANDLE h, DWORD flags, DWORD offset, void *buf, DWORD size, DWORD *read, DWORD *needed, bool ansi)
 {
-    /* Windows' order of checks (Wine's tests): the flags, the pointers, then the handle */
+    /* Win11 26100 checks the handle first, then the flags and pointers (Wine's tests expect XP's reverse order) */
+    Use u(h);
+    EvHandle *e = u.e;
+    if (!e) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     bool seq = flags & SEQUENTIAL, seek = flags & SEEK, fwd = flags & FORWARDS, back = flags & BACKWARDS;
     if (seq == seek || fwd == back || (flags & ~15u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!buf || !read || !needed) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -537,9 +540,6 @@ BOOL read_log(HANDLE h, DWORD flags, DWORD offset, void *buf, DWORD size, DWORD 
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    Use u(h);
-    EvHandle *e = u.e;
-    if (!e) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     std::vector<uint8_t> local_buf;
     DWORD err = 0, out_needed = 0, new_next = 0, new_next_off = 0;
     bool update_cursor = false;
@@ -667,12 +667,12 @@ static WINAPI BOOL tt_ReportEventA(HANDLE h, WORD type, WORD cat, DWORD id, void
 }
 static WINAPI BOOL tt_ReadEventLogW(HANDLE h, DWORD flags, DWORD off, void *buf, DWORD n, DWORD *read, DWORD *needed) { return read_log(h, flags, off, buf, n, read, needed, false); }
 static WINAPI BOOL tt_ReadEventLogA(HANDLE h, DWORD flags, DWORD off, void *buf, DWORD n, DWORD *read, DWORD *needed) { return read_log(h, flags, off, buf, n, read, needed, true); }
-/* the pointer first, then the handle (Wine's tests record Windows' order) */
+/* the handle first, then the pointer (Win11 26100; Wine's tests expect XP's reverse order) */
 static BOOL counts(HANDLE h, DWORD *out, bool oldest)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     Use u(h);
     if (!u.e) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!out || !tt_mem_writable(out, sizeof(*out))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     LogFile f;
     if (!open_handle_log(u.e, f, false, false)) { tt_set_last_error(f.err); return FALSE; }
     DWORD n = f.h.CurrentRecordNumber - f.h.OldestRecordNumber;
@@ -810,10 +810,11 @@ static WINAPI HANDLE tt_OpenBackupEventLogA(const char *server, const char *file
 
 static WINAPI BOOL tt_GetEventLogInformation(HANDLE h, DWORD level, void *buf, DWORD size, DWORD *needed)
 {
-    if (level != 0 /* EVENTLOG_FULL_INFO */) { tt_set_last_error(124 /* ERROR_INVALID_LEVEL */); return FALSE; }
+    /* the handle before the level (Win11 26100; Wine's tests expect XP's reverse order) */
     Use u(h);
     EvHandle *e = u.e;
     if (!e) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (level != 0 /* EVENTLOG_FULL_INFO */) { tt_set_last_error(124 /* ERROR_INVALID_LEVEL */); return FALSE; }
     if (!buf || !needed || !tt_mem_writable(needed, sizeof(DWORD))) { tt_set_last_error(1780 /* RPC_X_NULL_REF_POINTER */); return FALSE; }
     *needed = sizeof(DWORD);
     if (size < sizeof(DWORD)) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }

@@ -79,7 +79,9 @@ static int apartment_tests(void)
     HANDLE evs[2] = { CreateEventW(NULL, TRUE, FALSE, NULL), CreateEventW(NULL, TRUE, TRUE, NULL) }; DWORD idx = 9;
     ACHECK(CoWaitForMultipleHandles(0, 0, 2, evs, &idx) == S_OK && idx == 1);
     ACHECK(CoWaitForMultipleHandles(COWAIT_WAITALL, 20, 2, evs, &idx) == RPC_S_CALLPENDING);
-    ACHECK(CoWaitForMultipleHandles(0, 0, 0, NULL, &idx) == RPC_E_NO_SYNC);
+    ACHECK(CoWaitForMultipleHandles(0, 0, 0, NULL, &idx) == E_INVALIDARG && idx == 0);   /* Win11: no handles first */
+    idx = 9;
+    ACHECK(CoWaitForMultipleHandles(0, 0, 0, evs, &idx) == RPC_E_NO_SYNC && idx == 0);
     CloseHandle(evs[0]); CloseHandle(evs[1]);
     HANDLE th = CreateThread(NULL, 0, implicit_thread, NULL, 0, NULL);
     WaitForSingleObject(th, 5000); CloseHandle(th);

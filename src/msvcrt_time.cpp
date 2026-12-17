@@ -293,15 +293,15 @@ static ms_tm *crt_gmtime_range(int64_t t, int64_t min_t, int64_t max, ms_tm *out
 static const int64_t UCRT_GMTIME_MIN = -43200LL;
 static const int64_t UCRT_GMTIME64_MAX = 0x793406FFFLL + 1605600LL;
 CDECL ms_tm *tt_crt::tt__localtime64(const int64_t *t) { if (!t) { crt_einval(); return NULL; } return crt_time_conv(*t, MAX_TIME64, true, &tm_buf); }
-static CDECL ms_tm *tt__gmtime64(const int64_t *t) { if (!t) { crt_einval(); return NULL; } return crt_time_conv(*t, MAX_TIME64, false, &tm_buf); }
-static CDECL int tt__gmtime64_s(ms_tm *o, const int64_t *t) { return crt_time_conv_s(o, t, 0, MAX_TIME64, false); }
+/* gmtime takes times from -43200 (12 hours before 1970) in msvcrt.dll as in the UCRT on Win11 26100 (Wine's msvcrt
+ * time.c 186 and 258 expect XP's NULL/EINVAL); msvcrt.dll keeps its 64-bit maximum */
+static CDECL ms_tm *tt__gmtime64(const int64_t *t) { if (!t) { crt_einval(); return NULL; } return crt_gmtime_range(*t, UCRT_GMTIME_MIN, MAX_TIME64, &tm_buf, true); }
+static CDECL int tt__gmtime64_s(ms_tm *o, const int64_t *t) { return crt_time_conv_s(o, t, UCRT_GMTIME_MIN, MAX_TIME64, false, true); }
 CDECL ms_tm *tt_crt::tt__localtime32(const int32_t *t) { if (!t) { crt_einval(); return NULL; } return crt_time_conv(*t, MAX_TIME32, true, &tm_buf); }
-static CDECL ms_tm *tt__gmtime32(const int32_t *t) { if (!t) { crt_einval(); return NULL; } return crt_time_conv(*t, MAX_TIME32, false, &tm_buf); }
-static CDECL int tt__gmtime32_s(ms_tm *o, const int32_t *t) { int64_t v = t ? *t : -1; return crt_time_conv_s(o, t ? &v : NULL, 0, MAX_TIME32, false); }
 static CDECL ms_tm *ucrt__gmtime64(const int64_t *t) { if (!t) { crt_einval(); return NULL; } return crt_gmtime_range(*t, UCRT_GMTIME_MIN, UCRT_GMTIME64_MAX, &tm_buf, true); }
 static CDECL int ucrt__gmtime64_s(ms_tm *o, const int64_t *t) { return crt_time_conv_s(o, t, UCRT_GMTIME_MIN, UCRT_GMTIME64_MAX, false, true); }
-static CDECL ms_tm *ucrt__gmtime32(const int32_t *t) { if (!t) { crt_einval(); return NULL; } return crt_gmtime_range(*t, UCRT_GMTIME_MIN, MAX_TIME32, &tm_buf); }
-static CDECL int ucrt__gmtime32_s(ms_tm *o, const int32_t *t)
+/* msvcrt.dll's and the UCRT's alike */
+static CDECL int tt__gmtime32_s(ms_tm *o, const int32_t *t)
 {
     if (!o) return crt_einval();
     if (!t) { memset(o, 0xFF, sizeof *o); return crt_einval(); }
@@ -316,6 +316,8 @@ static CDECL int ucrt__gmtime32_s(ms_tm *o, const int32_t *t)
     gm_breakdown(v, o);
     return 0;
 }
+/* _gmtime32_s on a static buffer, as the CRT's own (Wine's msvcrt time.c 186: -1 is 1970 with tm_sec < 0) */
+static CDECL ms_tm *tt__gmtime32(const int32_t *t) { if (!t) { crt_einval(); return NULL; } return tt__gmtime32_s(&tm_buf, t) ? NULL : &tm_buf; }
 /* the fields as a count of seconds from 1970 (any out-of-range field carries over), normalised back */
 static int64_t fields_to_utc(const ms_tm *t)
 {
@@ -485,7 +487,6 @@ TT_EXPORTS("ucrtbase", ucrt_ato, { "_wtoi", (void *)ucrt__wtoi }, { "_wtol", (vo
 TT_EXPORTS("ucrtbase", ucrt_strftime, { "strftime", (void *)ucrt_strftime }, { "wcsftime", (void *)ucrt_wcsftime },
     { "_strftime_l", (void *)ucrt__strftime_l }, { "_wcsftime_l", (void *)ucrt__wcsftime_l }, { "strncmp", (void *)ucrt_strncmp },
     { "_gmtime64", (void *)ucrt__gmtime64 }, { "_gmtime64_s", (void *)ucrt__gmtime64_s },
-    { "_gmtime32", (void *)ucrt__gmtime32 }, { "_gmtime32_s", (void *)ucrt__gmtime32_s },
     { "_mktime64", (void *)ucrt__mktime64 }, { "_mkgmtime64", (void *)ucrt__mkgmtime64 })
 
 /* _Strftime/_Wcsftime: the C++ library passes the time names it got from _Gettnames, or a block of its own. The
