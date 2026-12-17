@@ -3245,3 +3245,8 @@ src/pipe.cpp              ^(pipe|wave_1077_tokio_mio_afd_pipe|wave_1080_tokio_x8
 tests/wave_1107_winreg_nt_reg_tx.c ^wave_1107_winreg_nt_reg_tx\b
 src/registry.cpp          ^wave_1107_winreg_nt_reg_tx\b
 src/ntdll.cpp             ^wave_1107_winreg_nt_reg_tx\b
+# wave_1102: sweep88 ws2_ext_io (ConnectEx family, TransmitFile offset/range), ReactOS getnameinfo/getservbyname, AFD overlapped handles
+tests/wave_1102_sweep88_ws2_dns_afd.c ^wave_1102_sweep88_ws2_dns_afd\b
+src/ws2_32_ext.cpp        ^(sockext|wave_1102_sweep88_ws2_dns_afd)\b
+src/ws2_32_dns.cpp        ^(sockmsg|sockrobust|wave_1102_sweep88_ws2_dns_afd)\b
+src/ws2_32_afd.cpp        ^(afd|wave_948|wave_1102_sweep88_ws2_dns_afd)\b

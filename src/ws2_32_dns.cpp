@@ -407,6 +407,7 @@ static WINAPI int tt_GetAddrInfoW(LPCWSTR node, LPCWSTR service, const ws_addrin
 }
 static WINAPI void tt_FreeAddrInfoW(ws_addrinfow *a) { while (a) { ws_addrinfow *n = a->ai_next; free(a); a = n; } }
 
+static int serv_port_name(int port, bool udp, char *out, DWORD len);   /* below */
 WINAPI int tt_ws2::tt_getnameinfo(const void *sa, int salen, char *host, DWORD hl, char *serv, DWORD sl, int flags)
 {
     if (not_started()) return WSANOTINITIALISED;
@@ -435,9 +436,13 @@ WINAPI int tt_ws2::tt_getnameinfo(const void *sa, int salen, char *host, DWORD h
     if (!n) { set_wsa(WSAEAFNOSUPPORT); return WSAEAFNOSUPPORT; }
     int f = 0;
     if (flags & 0x01) f |= NI_NOFQDN; if (flags & 0x02) f |= NI_NUMERICHOST; if (flags & 0x04) f |= NI_NAMEREQD;
-    if (flags & 0x08) f |= NI_NUMERICSERV; if (flags & 0x10) f |= NI_DGRAM;
+    if (flags & 0x10) f |= NI_DGRAM;
+    f |= NI_NUMERICSERV;   /* a service name comes from Windows' services database below, not the host's */
     int r = getnameinfo((sockaddr *)&ss, n, host, hl, serv, sl, f);
     if (r) { int e = eai_to_wsa(r); set_wsa(e); return e; }
+    if (serv && sl && !(flags & 0x08))
+        if (int e = serv_port_name(((sockaddr_in *)&ss)->sin_port, flags & 0x10, serv, sl)) { set_wsa(e); return e; }   /* (sin6_port: same offset) */
+    set_wsa(0);   /* Windows clears it on success (bug: an earlier call's error stayed) */
     return 0;
 }
 
@@ -522,33 +527,6 @@ typedef struct { char *s_name; char **s_aliases; char *s_proto; short s_port; } 
 #else
 typedef struct { char *s_name; char **s_aliases; short s_port; char *s_proto; } ws_servent;
 #endif
-static __thread struct { ws_servent ws; struct servent se; char buf[4096]; } serv_tls;
-static ws_servent *serv_fill(const struct servent *s)
-{
-    if (!s) { set_wsa(WSANO_DATA); return nullptr; }
-    serv_tls.ws.s_name = s->s_name; serv_tls.ws.s_aliases = s->s_aliases; serv_tls.ws.s_proto = s->s_proto; serv_tls.ws.s_port = (short)s->s_port;
-    return &serv_tls.ws;
-}
-static WINAPI ws_servent *tt_getservbyname(const char *name, const char *proto)
-{
-    if (not_started()) return nullptr;
-    if (!name) { set_wsa(proto ? WSANO_DATA : WSAEINVAL); return nullptr; }
-    size_t n = 0;
-    if (!tt_safe_cstrnlen(name, 256, &n) || (proto && !tt_safe_cstrnlen(proto, 256, &n))) { set_wsa(WSAEFAULT); return nullptr; }
-    struct servent *s = nullptr;
-    if (getservbyname_r(name, proto, &serv_tls.se, serv_tls.buf, sizeof serv_tls.buf, &s)) s = nullptr;
-    return serv_fill(s);
-}
-static WINAPI ws_servent *tt_getservbyport(int port, const char *proto)
-{
-    if (not_started()) return nullptr;
-    size_t n = 0;
-    if (proto && !tt_safe_cstrnlen(proto, 256, &n)) { set_wsa(WSAEFAULT); return nullptr; }
-    struct servent *s = nullptr;
-    if (getservbyport_r(port, proto, &serv_tls.se, serv_tls.buf, sizeof serv_tls.buf, &s)) s = nullptr;   /* port in network byte order on both sides */
-    return serv_fill(s);
-}
-
 /* RtlIpv4StringToAddressA (not strict) up to a NUL or white space: "1.2.3 .4" is 1.2.0.3, " 1.2.3.4" and
    "1.2.3.4x" are INADDR_NONE (bug: inet_aton allowed leading blanks and NULL crashed) */
 NTSTATUS tt_ipv4_parse_a(const char *s, bool strict, const char **term, uint32_t *addr);   /* rtl.cpp */
@@ -706,14 +684,89 @@ static int host_by_addr(const char *addr, int len, int type, db_entry *e)
     e->addrs.push_back(std::string(addr, (size_t)len));   /* the address asked about, as on Windows */
     return 0;
 }
+/* Windows' services database (%SystemRoot%\system32\drivers\etc\services as Windows ships it, in its order: tcp before
+ * udp). getservbyname/getservbyport answer from it, not from the host's /etc/services (IANA names: http/udp exists,
+ * no www or mail alias, 514/tcp is shell, not cmd). shortcut: edits to the prefix's services file are not seen. */
+enum { SV_T = 1, SV_U = 2, SV_B = 3 };
+static const struct { const char *name; unsigned short port; unsigned char protos; const char *aliases; } win_services[] = {
+    { "echo", 7, SV_B, "" }, { "discard", 9, SV_B, "sink null" }, { "systat", 11, SV_B, "users" }, { "daytime", 13, SV_B, "" },
+    { "qotd", 17, SV_B, "quote" }, { "chargen", 19, SV_B, "ttytst source" }, { "ftp-data", 20, SV_T, "" }, { "ftp", 21, SV_T, "" },
+    { "ssh", 22, SV_T, "" }, { "telnet", 23, SV_T, "" }, { "smtp", 25, SV_T, "mail" }, { "time", 37, SV_B, "timserver" },
+    { "rlp", 39, SV_U, "resource" }, { "nameserver", 42, SV_B, "name" }, { "nicname", 43, SV_T, "whois" },
+    { "domain", 53, SV_B, "" }, { "bootps", 67, SV_U, "dhcps" }, { "bootpc", 68, SV_U, "dhcpc" }, { "tftp", 69, SV_U, "" },
+    { "gopher", 70, SV_T, "" }, { "finger", 79, SV_T, "" }, { "http", 80, SV_T, "www www-http" }, { "hosts2-ns", 81, SV_B, "" },
+    { "kerberos", 88, SV_B, "krb5 kerberos-sec" }, { "hostname", 101, SV_T, "hostnames" }, { "iso-tsap", 102, SV_T, "" },
+    { "rtelnet", 107, SV_T, "" }, { "pop2", 109, SV_T, "postoffice" }, { "pop3", 110, SV_T, "" },
+    { "sunrpc", 111, SV_B, "rpcbind portmap" }, { "auth", 113, SV_T, "ident tap" }, { "uucp-path", 117, SV_T, "" },
+    { "sqlserv", 118, SV_T, "" }, { "nntp", 119, SV_T, "usenet" }, { "ntp", 123, SV_U, "" }, { "epmap", 135, SV_B, "loc-srv" },
+    { "netbios-ns", 137, SV_B, "nbname" }, { "netbios-dgm", 138, SV_U, "nbdatagram" }, { "netbios-ssn", 139, SV_T, "nbsession" },
+    { "imap", 143, SV_T, "imap4" }, { "sql-net", 150, SV_T, "" }, { "sqlsrv", 156, SV_T, "" }, { "pcmail-srv", 158, SV_T, "" },
+    { "snmp", 161, SV_U, "" }, { "snmptrap", 162, SV_U, "snmp-trap" }, { "print-srv", 170, SV_T, "" }, { "bgp", 179, SV_T, "" },
+    { "irc", 194, SV_T, "" }, { "ipx", 213, SV_U, "" }, { "rtsps", 322, SV_B, "" }, { "mftp", 349, SV_B, "" },
+    { "ldap", 389, SV_T, "" }, { "https", 443, SV_B, "MCom" }, { "microsoft-ds", 445, SV_B, "" }, { "kpasswd", 464, SV_B, "" },
+    { "isakmp", 500, SV_U, "ike" }, { "crs", 507, SV_B, "" }, { "exec", 512, SV_T, "" }, { "biff", 512, SV_U, "comsat" },
+    { "login", 513, SV_T, "" }, { "who", 513, SV_U, "whod" }, { "cmd", 514, SV_T, "shell" }, { "syslog", 514, SV_U, "" },
+    { "printer", 515, SV_T, "spooler" }, { "talk", 517, SV_U, "" }, { "ntalk", 518, SV_U, "" }, { "efs", 520, SV_T, "" },
+    { "router", 520, SV_U, "route routed" }, { "ulp", 522, SV_B, "" }, { "timed", 525, SV_U, "timeserver" },
+    { "tempo", 526, SV_T, "newdate" }, { "irc-serv", 529, SV_B, "" }, { "courier", 530, SV_T, "rpc" },
+    { "conference", 531, SV_T, "chat" }, { "netnews", 532, SV_T, "readnews" }, { "netwall", 533, SV_U, "" },
+    { "uucp", 540, SV_T, "uucpd" }, { "klogin", 543, SV_T, "" }, { "kshell", 544, SV_T, "krcmd" },
+    { "dhcpv6-client", 546, SV_B, "" }, { "dhcpv6-server", 547, SV_B, "" }, { "afpovertcp", 548, SV_B, "" },
+    { "new-rwho", 550, SV_U, "new-who" }, { "rtsp", 554, SV_B, "" }, { "remotefs", 556, SV_T, "rfs rfs_server" },
+    { "rmonitor", 560, SV_U, "rmonitord" }, { "monitor", 561, SV_U, "" }, { "nntps", 563, SV_B, "snntp" },
+    { "whoami", 565, SV_B, "" }, { "ms-shuttle", 568, SV_B, "" }, { "ms-rome", 569, SV_B, "" }, { "http-rpc-epmap", 593, SV_B, "" },
+    { "hmmp-ind", 612, SV_B, "" }, { "hmmp-op", 613, SV_B, "" }, { "ldaps", 636, SV_T, "sldap" }, { "doom", 666, SV_B, "" },
+    { "msexch-routing", 691, SV_B, "" }, { "kerberos-adm", 749, SV_B, "" }, { "kerberos-iv", 750, SV_U, "" },
+    { "mdbs_daemon", 800, SV_B, "" }, { "ftps-data", 989, SV_T, "" }, { "ftps", 990, SV_T, "" }, { "telnets", 992, SV_T, "" },
+    { "imaps", 993, SV_T, "" }, { "ircs", 994, SV_T, "" }, { "pop3s", 995, SV_B, "spop3" }, { "kpop", 1109, SV_T, "" },
+    { "nfsd-status", 1110, SV_T, "" }, { "nfsd-keepalive", 1110, SV_U, "" }, { "nfa", 1155, SV_B, "" },
+    { "activesync", 1034, SV_T, "" }, { "opsmgr", 1270, SV_B, "" }, { "ms-sql-s", 1433, SV_B, "" }, { "ms-sql-m", 1434, SV_B, "" },
+    { "ms-sna-server", 1477, SV_B, "" }, { "ms-sna-base", 1478, SV_B, "" }, { "wins", 1512, SV_B, "" },
+    { "ingreslock", 1524, SV_T, "ingres" }, { "stt", 1607, SV_B, "" }, { "l2tp", 1701, SV_U, "" },
+    { "pptconference", 1711, SV_B, "" }, { "pptp", 1723, SV_T, "" }, { "msiccp", 1731, SV_B, "" },
+    { "remote-winsock", 1745, SV_B, "" }, { "ms-streaming", 1755, SV_B, "" }, { "msmq", 1801, SV_B, "" },
+    { "radius", 1812, SV_U, "" }, { "radacct", 1813, SV_U, "" }, { "msnp", 1863, SV_B, "" }, { "ssdp", 1900, SV_B, "" },
+    { "close-combat", 1944, SV_B, "" }, { "nfsd", 2049, SV_U, "nfs" }, { "knetd", 2053, SV_T, "" }, { "mzap", 2106, SV_B, "" },
+    { "qwave", 2177, SV_B, "" }, { "directplay", 2234, SV_B, "" }, { "ms-olap3", 2382, SV_B, "" }, { "ms-olap4", 2383, SV_B, "" },
+    { "ms-olap1", 2393, SV_B, "" }, { "ms-olap2", 2394, SV_B, "" }, { "ms-theater", 2460, SV_B, "" }, { "wlbs", 2504, SV_B, "" },
+    { "ms-v-worlds", 2525, SV_B, "" }, { "sms-rcinfo", 2701, SV_B, "" }, { "sms-xfer", 2702, SV_B, "" },
+    { "sms-chat", 2703, SV_B, "" }, { "sms-remctrl", 2704, SV_B, "" }, { "msolap-ptp2", 2725, SV_B, "" },
+    { "icslap", 2869, SV_B, "" }, { "cifs", 3020, SV_B, "" }, { "xbox", 3074, SV_B, "" }, { "ms-dotnetster", 3126, SV_B, "" },
+    { "ms-rule-engine", 3132, SV_B, "" }, { "msft-gc", 3268, SV_B, "" }, { "msft-gc-ssl", 3269, SV_B, "" },
+    { "ms-cluster-net", 3343, SV_B, "" }, { "ms-wbt-server", 3389, SV_B, "" }, { "ms-la", 3535, SV_B, "" },
+    { "pnrp-port", 3540, SV_B, "" }, { "teredo", 3544, SV_B, "" }, { "p2pgroup", 3587, SV_B, "" },
+    { "ws-discovery", 3702, SV_U, "" }, { "dvcprov-port", 3776, SV_U, "" }, { "msfw-control", 3847, SV_T, "" },
+    { "msdts1", 3882, SV_T, "" }, { "sdp-portmapper", 3935, SV_T, "" }, { "net-device", 4350, SV_B, "" },
+    { "ipsec-msft", 4500, SV_B, "" }, { "llmnr", 5355, SV_B, "" }, { "rrac", 5678, SV_B, "" }, { "dccm", 5679, SV_B, "" },
+    { "ms-licensing", 5720, SV_B, "" }, { "directplay8", 6073, SV_B, "" }, { "man", 9535, SV_T, "" }, { "rasadv", 9753, SV_B, "" },
+    { "imip-channels", 11320, SV_B, "" }, { "directplaysrvr", 47624, SV_B, "" },
+};
+/* the first row for a name or alias (case-insensitive) or a port (network order), and proto (NULL: either) */
 static int serv_lookup(const char *name, int port, const char *proto, db_entry *e)
 {
-    struct servent se, *res = nullptr; char tmp[4096];
-    if (name) getservbyname_r(name, proto, &se, tmp, sizeof tmp, &res);
-    else getservbyport_r(port, proto, &se, tmp, sizeof tmp, &res);
-    if (!res) return WSANO_DATA;
-    e->name = res->s_name; e->proto = res->s_proto; e->number = res->s_port;
-    for (char **a = res->s_aliases; a && *a; a++) e->aliases.push_back(*a);
+    unsigned want = !proto ? SV_B : !strcasecmp(proto, "tcp") ? SV_T : !strcasecmp(proto, "udp") ? SV_U : 0;
+    for (const auto &v : win_services) {
+        if (!(v.protos & want)) continue;
+        if (name) {
+            bool hit = !strcasecmp(name, v.name);
+            size_t nl = strlen(name);
+            for (const char *a = v.aliases; !hit && *a; a += strcspn(a, " "), a += *a == ' ')
+                hit = strcspn(a, " ") == nl && !strncasecmp(a, name, nl);
+            if (!hit) continue;
+        } else if ((unsigned short)port != htons(v.port)) continue;
+        e->name = v.name; e->proto = (v.protos & want & SV_T) ? "tcp" : "udp"; e->number = htons(v.port);
+        for (const char *a = v.aliases; *a; a += strcspn(a, " "), a += *a == ' ') e->aliases.emplace_back(a, strcspn(a, " "));
+        return 0;
+    }
+    return WSANO_DATA;
+}
+/* getnameinfo's service: the database's name for the port (network order), else the number the host wrote */
+static int serv_port_name(int port, bool udp, char *out, DWORD len)
+{
+    db_entry e;
+    if (serv_lookup(nullptr, port, udp ? "udp" : "tcp", &e)) return 0;
+    if (e.name.size() >= len) return eai_to_wsa(EAI_OVERFLOW);
+    memcpy(out, e.name.c_str(), e.name.size() + 1);
     return 0;
 }
 static int proto_lookup(const char *name, int num, db_entry *e)
@@ -751,6 +804,31 @@ static void db_write(db_kind k, const db_entry &e, char *dst, char *base)
     if (k == DB_HOST) { ws_hostent *h = (ws_hostent *)dst; h->h_name = name; h->h_aliases = (char **)rel((char *)al); h->h_addrtype = (short)e.addrtype; h->h_length = (short)e.addrlen; h->h_addr_list = (char **)rel((char *)ad); }
     else if (k == DB_SERV) { ws_servent *s = (ws_servent *)dst; s->s_name = name; s->s_aliases = (char **)rel((char *)al); s->s_proto = put(e.proto); s->s_port = (short)e.number; }
     else { ws_protoent *pe = (ws_protoent *)dst; pe->p_name = name; pe->p_aliases = (char **)rel((char *)al); pe->p_proto = (short)e.number; }
+}
+
+/* getservbyname/getservbyport: the entry laid out in a per-thread buffer */
+static __thread struct { alignas(void *) char buf[512]; } serv_tls;
+static ws_servent *serv_result(const char *name, int port, const char *proto)
+{
+    db_entry e;
+    if (serv_lookup(name, port, proto, &e) || db_size(DB_SERV, e) > sizeof serv_tls.buf) { set_wsa(WSANO_DATA); return nullptr; }
+    db_write(DB_SERV, e, serv_tls.buf, serv_tls.buf);
+    return (ws_servent *)serv_tls.buf;
+}
+static WINAPI ws_servent *tt_getservbyname(const char *name, const char *proto)
+{
+    if (not_started()) return nullptr;
+    if (!name) { set_wsa(proto ? WSANO_DATA : WSAEINVAL); return nullptr; }
+    size_t n = 0;
+    if (!tt_safe_cstrnlen(name, 256, &n) || (proto && !tt_safe_cstrnlen(proto, 256, &n))) { set_wsa(WSAEFAULT); return nullptr; }
+    return serv_result(name, 0, proto);
+}
+static WINAPI ws_servent *tt_getservbyport(int port, const char *proto)
+{
+    if (not_started()) return nullptr;
+    size_t n = 0;
+    if (proto && !tt_safe_cstrnlen(proto, 256, &n)) { set_wsa(WSAEFAULT); return nullptr; }
+    return serv_result(nullptr, port, proto);   /* port in network byte order */
 }
 
 /* WSAAsyncGetXByY: the lookup runs on a native thread; the result is copied into the caller's

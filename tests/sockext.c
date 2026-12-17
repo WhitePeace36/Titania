@@ -410,6 +410,7 @@ static void transmit_file(void)
         while ((k = send(c2, pad, sizeof pad, 0)) > 0) fill += k;
         nbf = 0; ioctlsocket(c2, FIONBIO, &nbf);
         OVERLAPPED ov2 = { 0 }; ov2.hEvent = CreateEventW(NULL, TRUE, TRUE, NULL);
+        SetFilePointer(f, 0, NULL, FILE_BEGIN);   /* offset 0 of a synchronous file handle is its file pointer */
         CHECK(!pTransmitFile(c2, f, 0, 0, &ov2, NULL, 0) && WSAGetLastError() == ERROR_IO_PENDING);
         CHECK(WaitForSingleObject(ov2.hEvent, 0) == WAIT_TIMEOUT);
         while (fill > 0 && (k = recv(s2, pad, fill < (long)sizeof pad ? (int)fill : (int)sizeof pad, 0)) > 0) fill -= k;

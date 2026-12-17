@@ -358,6 +358,9 @@ HANDLE tt_afd_open(bool inherit)
     tt_object *o = tt_object_new(TT_OBJ_FILE);
     if (!o) { close(fd); return nullptr; }
     o->u.file.fd = fd;
+    /* an asynchronous file object, as wepoll/libuv/mio open it (no FILE_SYNCHRONOUS_IO_*): CreateIoCompletionPort and
+     * FileCompletionInformation take it (bug: ERROR_INVALID_PARAMETER) */
+    o->u.file.overlapped = true;
     sock_new(o, 0, 0, 0);
     HANDLE h = tt_handle_alloc(o);
     if (!h) { tt_object_release(o); return nullptr; }

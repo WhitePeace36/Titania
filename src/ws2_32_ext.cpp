@@ -95,6 +95,8 @@ static WINAPI BOOL tt_ConnectEx(SOCKET h, const void *name, int namelen, void *s
         if (!tt_poke_copy(sbuf, sendbuf, sendlen)) { free(sbuf); set_wsa(WSAEFAULT); return FALSE; }
     }
     sockaddr_storage ss; socklen_t n = addr_in(name, namelen, &ss);
+    /* an IPv6 address for an IPv4 socket: the transport refuses the address (Win11: WSAEADDRNOTAVAIL, the host's EAFNOSUPPORT) */
+    if (r.s->family == AF_INET && ss.ss_family == AF_INET6) { free(sbuf); set_wsa(WSAEADDRNOTAVAIL); return FALSE; }
     un_host uh;
     if (ss.ss_family == AF_UNIX) if (int e = un_path_in(ss, n, &uh)) { free(sbuf); set_wsa(e); return FALSE; }
     if (__atomic_load_n(&r.s->state, __ATOMIC_ACQUIRE) == ST_FRESH) {
@@ -186,13 +188,14 @@ static bool xmit_connected(sref &r)
     set_wsa(WSAENOTCONN);
     return false;
 }
-/* a file handle's own fd for the operation, from offset `off` (-1: the file pointer); len 0: to the end */
-static bool xmit_file_seg(HANDLE file, int64_t off, uint64_t len, xmit_seg *x, tt::Ref *keep = nullptr)
+/* a file handle's own fd for the operation, from offset `off` (-1: the file pointer; with zero_is_pointer, 0 on a
+ * synchronous file handle too, as AFD's TransmitFile does); len 0: to the end */
+static bool xmit_file_seg(HANDLE file, int64_t off, uint64_t len, xmit_seg *x, tt::Ref *keep = nullptr, bool zero_is_pointer = false)
 {
     tt::Ref f = tt::handle(file, TT_OBJ_FILE);
     if (!f || f->u.file.fd < 0 || f->u.file.sock || f->u.file.pipe || f->u.file.is_dir) { set_wsa(WSAEINVAL); return false; }
     int fd = f->u.file.fd;
-    if (off < 0) off = lseek(fd, 0, SEEK_CUR);
+    if (off < 0 || (!off && zero_is_pointer && !f->u.file.overlapped)) off = lseek(fd, 0, SEEK_CUR);
     struct stat st;
     if (off < 0 || fstat(fd, &st)) { set_wsa(WSAEINVAL); return false; }
     uint64_t avail = (uint64_t)st.st_size > (uint64_t)off ? (uint64_t)st.st_size - (uint64_t)off : 0;
@@ -204,8 +207,9 @@ static bool xmit_file_seg(HANDLE file, int64_t off, uint64_t len, xmit_seg *x, t
 }
 typedef struct { void *Head; DWORD HeadLength; void *Tail; DWORD TailLength; } WS_TRANSMIT_FILE_BUFFERS;
 /* TransmitFile: head buffer, the file (from the OVERLAPPED's offset, else the file pointer, which
- * then moves past what was sent), tail buffer; TF_DISCONNECT/TF_REUSE_SOCKET end the connection
- * (bug: it was not implemented) */
+ * then moves past what was sent; offset 0 of a synchronous file handle is its file pointer), tail buffer;
+ * TF_DISCONNECT/TF_REUSE_SOCKET end the connection (bug: it was not implemented). A byte count past the end
+ * of the file fails with WSAEINVAL and sends nothing (Win11 26100: an overlapped call pends and completes so) */
 static WINAPI BOOL tt_TransmitFile(SOCKET h, HANDLE file, DWORD n, DWORD per_send, WSAOV *ov, void *buffers, DWORD flags)
 {
     (void)per_send;
@@ -223,7 +227,17 @@ static WINAPI BOOL tt_TransmitFile(SOCKET h, HANDLE file, DWORD n, DWORD per_sen
     if (file) {
         xmit_seg x;
         int64_t off = ov ? (int64_t)(((uint64_t)ov->OffsetHigh << 32) | ov->Offset) : -1;
-        if (!xmit_file_seg(file, off, n, &x, ov ? nullptr : &file_ref)) { if (ov) discard(op); else delete op; return FALSE; }
+        if (!xmit_file_seg(file, off, n, &x, ov ? nullptr : &file_ref, true)) { if (ov) discard(op); else delete op; return FALSE; }
+        if (n && x.len < n) {
+            close(x.fd);
+            if (!ov) { delete op; set_wsa(WSAEINVAL); return FALSE; }
+            tt_overlapped_start(ov);
+            ov->InternalHigh = 0;
+            __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE);
+            finish(op, 0xC000000D /* STATUS_INVALID_PARAMETER */, false);
+            set_wsa(WSA_IO_PENDING);
+            return FALSE;
+        }
         op->segs.push_back(x);
     }
     if (b && b->Tail && b->TailLength) { xmit_seg x; x.buf = (const char *)b->Tail; x.len = b->TailLength; op->segs.push_back(x); }
