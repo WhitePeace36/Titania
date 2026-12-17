@@ -2,7 +2,7 @@ name: win-probe
 on:
   push:
     branches:
-      - 'win-probe/*'
+      - 'win-probe/core-oracle'
   workflow_dispatch:
 
 permissions:
