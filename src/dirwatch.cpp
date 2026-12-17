@@ -38,9 +38,11 @@ enum : DWORD {
     NF_LAST_ACCESS = 0x20, NF_CREATION = 0x40, NF_SECURITY = 0x100,
     ACT_ADDED = 1, ACT_REMOVED = 2, ACT_MODIFIED = 3, ACT_RENAMED_OLD = 4, ACT_RENAMED_NEW = 5,
 };
-static const NTSTATUS ST_CANCELLED = (NTSTATUS)0xC0000120, ST_PENDING_ = 0x103, ST_NOTIFY_ENUM_DIR_ = 0x0000010C;
+static const NTSTATUS ST_CANCELLED = (NTSTATUS)0xC0000120, ST_PENDING_ = 0x103, ST_NOTIFY_ENUM_DIR_ = 0x0000010C,
+                      ST_DELETE_PENDING = (NTSTATUS)0xC0000056;
 static const size_t MAX_BUFFERED = 64 << 10;   /* bytes of records kept between requests */
 static const size_t MAX_SUBDIRS = 8192;
+DWORD tt_ntstatus_to_dos_error(NTSTATUS s);   /* kernel32.cpp */
 
 struct dw_req {
     void *buf = nullptr;
@@ -65,12 +67,14 @@ struct tt_dirwatch {
     uint64_t id;
     int ino = -1;
     std::string root;
+    dev_t root_dev = 0; ino_t root_ino = 0;   /* the watched directory's identity (tt_dirwatch_root_removed) */
     bool subtree = false;
     DWORD filter = 0;
     std::unordered_map<int, std::string> wds;   /* watch descriptor -> path relative to root ("" = root) */
     std::vector<std::pair<DWORD, std::u16string>> queue;
     size_t queued_bytes = 0;
     bool overflow = false;
+    bool deleted = false;           /* the watched directory itself was removed: requests fail STATUS_DELETE_PENDING */
     bool zero_buf = false;          /* latched when watch is created with a 0-length buffer */
     /* outstanding ReadDirectoryChangesW / NtNotifyChangeDirectoryFile requests (FIFO) */
     std::vector<dw_req> reqs;
@@ -202,7 +206,7 @@ static dw_completion finish_req_locked(tt_object *owner, dw_req &r, NTSTATUS sta
 /* the queued records into pending request buffer(s) (dw_lock held) */
 static void deliver_locked(tt_dirwatch *w, std::vector<dw_completion> *comps, bool take_owner_ref)
 {
-    while (!w->reqs.empty() && (!w->queue.empty() || w->overflow)) {
+    while (!w->reqs.empty() && (!w->queue.empty() || w->overflow || w->deleted)) {
         dw_req &r = w->reqs.front();
         /* If completing an overlapped or event-less NT request on the watcher thread, pin owner before
          * dropping dw_lock. If owner's refcount already reached 0, tt_dirwatch_destroy is about to cancel. */
@@ -211,6 +215,14 @@ static void deliver_locked(tt_dirwatch *w, std::vector<dw_completion> *comps, bo
         if (take_owner_ref && !r.sync_done && w->owner && ((!(r.cb && r.thread) && r.ov) || want_sig)) {
             if (!tt_object_try_ref(w->owner)) return;
             pinned = true;
+        }
+        if (w->deleted) {   /* Windows: the pending notify completes STATUS_DELETE_PENDING, no records */
+            w->queue.clear(); w->queued_bytes = 0; w->overflow = false;
+            dw_req done_req = r;
+            w->reqs.erase(w->reqs.begin());
+            dw_completion c = finish_req_locked(w->owner, done_req, ST_DELETE_PENDING, 0, pinned, want_sig);
+            if (c.has) comps->push_back(c);
+            continue;
         }
         DWORD used = 0;
         bool enum_dir = w->overflow || w->zero_buf || r.zero_buf;
@@ -335,7 +347,7 @@ static void complete_unlocked(const dw_completion &c)
         }
         apc_args *a = (apc_args *)malloc(sizeof *a);
         if (a) {
-            *a = { c.cb, c.status == ST_CANCELLED ? 995u /* ERROR_OPERATION_ABORTED */ : 0u, c.bytes, c.ov };
+            *a = { c.cb, (LONG)c.status < 0 ? tt_ntstatus_to_dos_error(c.status) : 0u, c.bytes, c.ov };
             tt_queue_apc(c.thread->u.thread.t, apc_tramp, (ULONG_PTR)a);
         }
     } else if (c.ov) {
@@ -385,6 +397,7 @@ static void handle_events(tt_dirwatch *w, char *buf, ssize_t n, std::vector<dw_c
         if (e->mask & IN_Q_OVERFLOW) { if (w->event) signal_locked(w); else { w->overflow = true; w->queue.clear(); w->queued_bytes = 0; } continue; }
         if ((e->mask & IN_DELETE_SELF) && it != w->wds.end()) {
             if (w->event) signal_locked(w);
+            else if (it->second.empty()) w->deleted = true;   /* the root, not a subdirectory */
             continue;
         }
         if (it == w->wds.end() || !e->len) continue;
@@ -449,6 +462,24 @@ static void drain_watch_by_id(uint64_t id, char *buf, size_t bufsz)
     if (!new_dirs.empty()) add_subdirs_unlocked(wid, wroot, wfilter, std::move(new_dirs), false);
 }
 
+/* file_path.cpp: RemoveDirectory removed (dev, ino). inotify reports nothing for it while the watching handle keeps the
+ * directory open (IN_DELETE_SELF comes at the last close), so the remover completes the pending notifies itself.
+ * shortcut: a removal by another process or by a POSIX disposition is not seen; route those here when an app needs it. */
+void tt_dirwatch_root_removed(dev_t dev, ino_t ino)
+{
+    if (!__atomic_load_n(&live_count, __ATOMIC_RELAXED)) return;
+    std::vector<dw_completion> comps;
+    pthread_mutex_lock(&dw_lock);
+    for (auto &kv : live) {
+        tt_dirwatch *w = kv.second;
+        if (w->event || w->root_dev != dev || w->root_ino != ino) continue;
+        w->deleted = true;
+        deliver_locked(w, &comps, true);
+    }
+    pthread_mutex_unlock(&dw_lock);
+    complete_all_unlocked(comps);
+}
+
 extern "C" void tt_dirwatch_flush(void)
 {
     if (!__atomic_load_n(&live_count, __ATOMIC_RELAXED)) return;
@@ -491,6 +522,8 @@ static tt_dirwatch *watch_build(const char *root, bool subtree, DWORD filter)
     tt_dirwatch *w = new (std::nothrow) tt_dirwatch();
     if (!w) { close(ino); return nullptr; }
     w->ino = ino; w->root = root; w->subtree = subtree; w->filter = filter;
+    struct stat st;
+    if (!stat(root, &st)) { w->root_dev = st.st_dev; w->root_ino = st.st_ino; }
     add_watches(w, "", 0);
     if (w->wds.empty()) { close(ino); delete w; return nullptr; }
     return w;
@@ -637,7 +670,7 @@ static WINAPI BOOL tt_ReadDirectoryChangesW(HANDLE h, void *buf, DWORD len, BOOL
     complete_all_unlocked(comps);
     if (ov) return TRUE;   /* pending or already completed: the result arrives through the OVERLAPPED */
     while (!__atomic_load_n(&done, __ATOMIC_ACQUIRE)) syscall(SYS_futex, &done, FUTEX_WAIT_PRIVATE, 0, NULL, NULL, 0);
-    if (sstatus == ST_CANCELLED) { tt_set_last_error(995); return FALSE; }
+    if ((LONG)sstatus < 0) { tt_set_last_error(tt_ntstatus_to_dos_error(sstatus)); return FALSE; }   /* 995, 5 (deleted) */
     if (ret && tt_mem_writable(ret, sizeof *ret)) *ret = sbytes;
     return TRUE;
 }

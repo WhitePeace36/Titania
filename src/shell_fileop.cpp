@@ -24,6 +24,7 @@ void tt_link_mark_drop(const char *path, const struct stat *ls);   /* file_path.
 template <class F> static F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
 extern bool tt_drive_root_path(const char *u);   /* file_path.cpp */
 extern bool tt_prefix_link(const char *u);       /* file_path.cpp */
+extern DWORD tt_path_error(const char *unix_path, int e);   /* file.cpp */
 
 /* ------------------------------------------------------------------ CharPrev / CharNextEx */
 
@@ -114,8 +115,11 @@ static WINAPI BOOL tt_GetDiskFreeSpaceW(LPCWSTR root, DWORD *spc, DWORD *bps, DW
     char *u = tt_win_to_unix(r.c_str());
     struct statvfs st;
     int rc = u ? statvfs(u, &st) : -1;
+    /* a missing name in an existing directory: ERROR_FILE_NOT_FOUND, a missing directory on the way ERROR_PATH_NOT_FOUND
+     * (Windows 11; libuv fs_get_system_error; bug: always ERROR_PATH_NOT_FOUND) */
+    DWORD err = rc ? (u ? tt_path_error(u, errno) : ERROR_PATH_NOT_FOUND) : 0;
     free(u);
-    if (rc) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
+    if (rc) { tt_set_last_error(err); return FALSE; }
     /* 4 KiB clusters as NTFS; counts clamp at 32 bits like the original API */
     unsigned long long cluster = 4096, f = (unsigned long long)st.f_bavail * st.f_frsize / cluster, t = (unsigned long long)st.f_blocks * st.f_frsize / cluster;
     if (spc) *spc = 8;

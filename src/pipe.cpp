@@ -1342,6 +1342,12 @@ BOOL tt_pipe_flush(tt_object *o)
 
 /* ================================================================== state and queries */
 
+/* an anonymous pipe end (CreatePipe: a host FIFO), the only non-named handle the pipe calls answer for */
+static bool anon_pipe(tt_object *o)
+{
+    struct stat st;
+    return !o->u.file.sock && o->u.file.fd >= 0 && !fstat(o->u.file.fd, &st) && S_ISFIFO(st.st_mode);
+}
 static WINAPI BOOL tt_SetNamedPipeHandleState(HANDLE h, DWORD *mode, DWORD *max_coll, DWORD *timeout)
 {
     tt::Ref ref = tt::handle(h, TT_OBJ_FILE);
@@ -1351,7 +1357,9 @@ static WINAPI BOOL tt_SetNamedPipeHandleState(HANDLE h, DWORD *mode, DWORD *max_
     if (max_coll || timeout) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* client ends of remote pipes only */
     if (mode) {
         if (*mode & ~3u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        if (!p) return TRUE;   /* anonymous pipes accept the call */
+        /* anonymous pipes accept the call; a file or another device fails it as a query for pipe information (bug:
+         * TRUE for a disk file, so libuv took a file for a pipe: pipe_connect_to_file) */
+        if (!p) { if (!anon_pipe(ref.get())) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } return TRUE; }
         if ((*mode & 2) && !p->message) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* message reads need a message pipe */
         p->read_mode = *mode & 2;
         p->nowait = *mode & 1;
@@ -1395,10 +1403,8 @@ static WINAPI BOOL tt_GetNamedPipeInfo(HANDLE h, DWORD *flags, DWORD *out_size, 
      * from files and consoles (bug: TRUE with made-up values for a disk file). */
     bool anon_read = false;
     if (!p) {
-        struct stat st;
-        int fd = ref->u.file.fd;
-        if (ref->u.file.sock || fd < 0 || fstat(fd, &st) || !S_ISFIFO(st.st_mode)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        anon_read = (fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY;
+        if (!anon_pipe(ref.get())) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        anon_read = (fcntl(ref->u.file.fd, F_GETFL) & O_ACCMODE) == O_RDONLY;
     }
     ns_slot *s = p ? slot_of(p) : NULL;
     DWORD def_sz = p ? 4096u : anon_pipe_size(ref.get());
@@ -1415,11 +1421,7 @@ static BOOL handle_state(HANDLE h, DWORD *state, DWORD *cur, DWORD *max_coll, DW
     if (!ref) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     tt_pipe *p = ref->u.file.pipe;
     if (p && p->dir) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!p) {
-        struct stat st;
-        int fd = ref->u.file.fd;
-        if (ref->u.file.sock || fd < 0 || fstat(fd, &st) || !S_ISFIFO(st.st_mode)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    }
+    if (!p && !anon_pipe(ref.get())) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     /* the collection count and timeout exist only for the client end of a remote pipe; the user
      * name only for a server end */
     if (max_coll || timeout || (want_user && !(p && p->server))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }

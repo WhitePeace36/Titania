@@ -25,6 +25,7 @@ DWORD tt_errno_to_win(int e)
     case EBUSY: return 32;    /* ERROR_SHARING_VIOLATION */
     case EFAULT: return 998;  /* ERROR_NOACCESS: a bad buffer (STATUS_ACCESS_VIOLATION) */
     case ECANCELED: return 995;   /* ERROR_OPERATION_ABORTED: CancelSynchronousIo (tt::SyncIo) */
+    case ELOOP: return 1921;  /* ERROR_CANT_RESOLVE_FILENAME: a link loop (STATUS_REPARSE_POINT_NOT_RESOLVED; bug: ERROR_GEN_FAILURE) */
     default: return 31;       /* ERROR_GEN_FAILURE */
     }
 }

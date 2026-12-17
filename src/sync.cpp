@@ -1092,6 +1092,12 @@ static WINAPI __attribute__((noinline, cold)) bool ms_rthread_ended(tt_object *o
 
 /* object (and page) locked */
 WINAPI bool tt_pipe_busy(tt_object *o);   /* pipe.cpp; WINAPI: the wait functions stay free of SysV calls */
+/* custom objects are signaled, except a console input buffer without events (console_input.cpp CIB_KIND: its data
+ * is the event count, changed under the object lock) */
+static TT_AI bool obj_custom_signaled(const tt_object *o)
+{
+    return o->u.custom.kind != 0x43494231 /* CIB_KIND */ || __atomic_load_n((const uint32_t *)o->u.custom.data, __ATOMIC_ACQUIRE) != 0;
+}
 static TT_AI bool obj_signaled(tt_object *o, pid_t tid)
 {
     switch (o->type) {
@@ -1107,6 +1113,7 @@ static TT_AI bool obj_signaled(tt_object *o, pid_t tid)
     case TT_OBJ_PROCESS: return o->u.process.exited;
     case TT_OBJ_IOCP: return __atomic_load_n(&o->u.iocp.queued, __ATOMIC_ACQUIRE) != 0;   /* a wait does not take the packet */
     case TT_OBJ_FILE: return !__atomic_load_n(&o->nt_busy, __ATOMIC_ACQUIRE) && (!o->u.file.pipe || !tt_pipe_busy(o));   /* event-less NT I/O (nt_io.cpp) or pipe ConnectNamedPipe/transfer (pipe.cpp) */
+    case TT_OBJ_CUSTOM: return obj_custom_signaled(o);
     default: return true;
     }
 }
@@ -1135,6 +1142,7 @@ static TT_AI bool obj_maybe_signaled(tt_object *o, pid_t tid)
     case TT_OBJ_PROCESS: return __atomic_load_n(&o->u.process.exited, __ATOMIC_RELAXED);
     case TT_OBJ_IOCP: return __atomic_load_n(&o->u.iocp.queued, __ATOMIC_RELAXED) != 0;
     case TT_OBJ_FILE: return !__atomic_load_n(&o->nt_busy, __ATOMIC_RELAXED) && (!o->u.file.pipe || !tt_pipe_busy(o));
+    case TT_OBJ_CUSTOM: return obj_custom_signaled(o);
     default: return true;
     }
 }
@@ -1797,6 +1805,7 @@ static TT_AI bool obj_waitable(const tt_object *o)
         case 0x4E544442:    /* DBG_OBJ_KIND (DebugObject) */
         case 0x4E544B45:    /* KEYED_KIND (KeyedEvent: Windows ObpDefaultObject, waitable with SYNCHRONIZE) */
         case 0x43534231:    /* CSB_KIND (Console screen buffer) */
+        case 0x43494231:    /* CIB_KIND (Console input buffer without a terminal) */
         case 0x4D534C54:    /* KIND_MAILSLOT (Mailslot) */
         case 0x48545450:    /* TT_HTTP_QUEUE_KIND (HTTP request queue) */
         case 0x4C504357:    /* KIND_PORT_WAITABLE (Waitable LPC port) */

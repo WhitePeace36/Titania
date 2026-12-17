@@ -163,6 +163,13 @@ void tt_ws2::addr_out(const sockaddr_storage *a, socklen_t alen, void *wa, int *
  * attempt (a refusal the host really reports at once, like no route, simply comes twice). */
 int tt_ws2::host_connect(int fd, const sockaddr *a, socklen_t n)
 {
+    /* Windows refuses the unspecified address (INADDR_ANY, in6addr_any) as a peer with WSAEADDRNOTAVAIL, TCP and UDP
+     * alike; Linux takes it for the local host (libuv udp_connect, udp_connect6) */
+    if ((a->sa_family == AF_INET && n >= (socklen_t)sizeof(sockaddr_in) && !((const sockaddr_in *)a)->sin_addr.s_addr) ||
+        (a->sa_family == AF_INET6 && n >= (socklen_t)sizeof(sockaddr_in6) && IN6_IS_ADDR_UNSPECIFIED(&((const sockaddr_in6 *)a)->sin6_addr))) {
+        errno = EADDRNOTAVAIL;
+        return -1;
+    }
     auto stale = [](int e) { return e == ECONNABORTED || e == ECONNREFUSED || e == ETIMEDOUT || e == ECONNRESET || e == ENETUNREACH || e == EHOSTUNREACH; };
     int rc, dropped = 0;
     do rc = connect(fd, a, n); while (rc < 0 && (errno == EINTR || (stale(errno) && !dropped++)));
@@ -1131,7 +1138,11 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
             ssize_t r;
             do r = sendmsg(fd, &m, MSG_NOSIGNAL | MSG_DONTWAIT | (op->flags & MSG_OOB)); while (r < 0 && (errno == EINTR || udp_icmp_send(s, fd, errno)));
             if (r < 0 && errno == EAGAIN) { reenable_locked(s, WS_FD_WRITE, true, false); return 0; }
-            if (r < 0) { int e = send_epipe_errno(s, fd, errno); note_stream_rst(s, e); *st = errno_status(e); return 1; }
+            if (r < 0) {   /* a datagram too big: STATUS_INVALID_BUFFER_SIZE, not the receive side's BUFFER_OVERFLOW warning */
+                int e = send_epipe_errno(s, fd, errno); note_stream_rst(s, e);
+                *st = e == EMSGSIZE ? 0xC0000206 : errno_status(e);
+                return 1;
+            }
             if (s->type == SOCK_DGRAM) mark_bound(s, fd);
             else complete_connecting_locked(s);
             op->done += (size_t)r;
@@ -1489,6 +1500,16 @@ int tt_ws2::submit_send_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
             if (bytes) *bytes = (DWORD)r;
             finish_inline(owner, ov, (ws_cb)cb, 0, (DWORD)r, cb_ex);
             return 0;
+        }
+        if (errno == EMSGSIZE) {
+            /* a datagram too big for the protocol: Windows takes the overlapped send (WSA_IO_PENDING) and completes
+             * it with STATUS_INVALID_BUFFER_SIZE (WSAEMSGSIZE), packet included; only a blocking send fails at the call
+             * (libuv udp_dgram_too_big) */
+            if (!cb) tt_overlapped_start(ov);
+            if (cb) finish_inline(owner, ov, (ws_cb)cb, 0xC0000206, 0, cb_ex);
+            else tt_overlapped_complete(owner, ov, 0xC0000206, 0, false);
+            set_wsa(WSA_IO_PENDING);
+            return SOCKET_ERROR;
         }
         if (errno != EAGAIN) {
             DWORD st = errno_status(send_epipe_errno(s, fd, errno));

@@ -343,14 +343,16 @@ bool from_ansi_safe(const char *s, size_t n, AnsiBuf *out)
 
 }   /* namespace */
 
-/* kernel32.cpp's console_kind: off-screen buffers are console output handles */
+/* kernel32.cpp's console_kind: screen buffers are console output handles, console_input.cpp's input buffer of a
+ * console without a terminal ("CIB1") an input handle */
 int tt_console_buffer_kind_ref(HANDLE h, tt_object **out_obj)
 {
     if (out_obj) *out_obj = nullptr;
     tt::Ref o = tt::handle(h, TT_OBJ_CUSTOM);
-    if (!o || o->u.custom.kind != CSB_KIND) return 0;
+    if (!o || (o->u.custom.kind != CSB_KIND && o->u.custom.kind != 0x43494231 /* CIB_KIND */)) return 0;
+    int k = o->u.custom.kind == CSB_KIND ? 'o' : 'i';
     if (out_obj) *out_obj = o.release();
-    return 'o';
+    return k;
 }
 int tt_console_buffer_kind(HANDLE h) { return tt_console_buffer_kind_ref(h, nullptr); }
 /* file.cpp: bytes written to a terminal std handle: the model follows */
@@ -1052,13 +1054,23 @@ static WINAPI DWORD tt_GetConsoleTitleA(char *b, DWORD n) { return get_title_saf
 static WINAPI DWORD tt_GetConsoleOriginalTitleW(WCHAR *b, DWORD n) { return get_title_safe(original_title, b, n, true); }
 static WINAPI DWORD tt_GetConsoleOriginalTitleA(char *b, DWORD n) { return get_title_safe(original_title, b, n, false); }
 
-/* CONOUT$: a new handle to the active console screen buffer when one exists (even if stdout is a pipe), else NULL */
+/* CONOUT$: a new handle to the active console screen buffer when one exists (even if stdout is a pipe), else NULL.
+ * A console without a terminal (stdout and stderr redirected: a CI runner, a service, a test harness) still has
+ * conhost's screen buffer: a primary buffer nobody draws, made here (bug: CONOUT$ was stdout, a file, so GetConsoleMode
+ * failed on it; libuv tty tests) */
 HANDLE tt_console_open_conout(void)
 {
+    extern bool tt_console_attached(void);   /* kernel32.cpp */
+    bool headless = !isatty(1) && !isatty(2) && tt_console_attached();
     tt::ScopedLock l(lock);
+    if (!active && !primary_buf && headless && (primary_buf = new_buffer(80, 25))) {
+        primary_buf->primary = true;
+        active = primary_buf;
+    }
     if (active) {
-        active->refs++;
         tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+        if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+        active->refs++;
         o->u.custom.data = active;
         o->u.custom.destroy = destroy;
         o->u.custom.kind = CSB_KIND;

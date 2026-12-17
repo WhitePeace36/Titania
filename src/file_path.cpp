@@ -270,13 +270,18 @@ static bool path_has_wildcards(const char *p)
     return strpbrk(p, "*?") != nullptr;
 }
 extern "C" void tt_dirwatch_flush(void);
+void tt_dirwatch_root_removed(dev_t dev, ino_t ino);   /* dirwatch.cpp */
 
 static WINAPI BOOL u8_RemoveDirectory(LPCSTR p)
 {
     if (!p || !*p) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
     if (path_has_wildcards(p)) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return FALSE; }
     if (device_refused(p, 267 /* ERROR_DIRECTORY: no directory */)) return FALSE;
-    char *u = tt_win_to_unix(p); BOOL r = delete_path(p, u, true); free(u);
+    char *u = tt_win_to_unix(p);
+    struct stat st;
+    bool dir = u && !lstat(u, &st) && S_ISDIR(st.st_mode);
+    BOOL r = delete_path(p, u, true); free(u);
+    if (r && dir) tt_dirwatch_root_removed(st.st_dev, st.st_ino);   /* a ReadDirectoryChangesW on it: STATUS_DELETE_PENDING */
     if (r) tt_dirwatch_flush();
     return r;
 }
@@ -320,7 +325,12 @@ static WINAPI BOOL u8_CreateDirectory(LPCSTR p, void *sa)
     if (!p || !*p) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
     if (path_has_wildcards(p)) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return FALSE; }
     if (device_refused(p, ERROR_ACCESS_DENIED)) return FALSE;
-    char *u = tt_win_to_unix(p);
+    /* NTFS names: '<', '>', '|', '"', control characters or bad stream syntax ERROR_INVALID_NAME; a named stream
+     * ("dir:s") is no directory, STATUS_NOT_A_DIRECTORY (bug: Linux made a host directory "invalid>" or "test:lol") */
+    char *u = nullptr;
+    bool is_ads = false;
+    if (DWORD err = tt_ads_resolve_unix(p, &u, nullptr, &is_ads)) { tt_set_last_error(err); return FALSE; }
+    if (is_ads) { free(u); tt_set_last_error(267 /* ERROR_DIRECTORY */); return FALSE; }
     if (!u || !*u) { free(u); tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
     BOOL r = mkdir(u, 0755) == 0;
     if (!r) tt_set_last_error(errno == EEXIST ? ERROR_ALREADY_EXISTS : errno == ENOENT ? ERROR_PATH_NOT_FOUND : tt_errno_to_win(errno));
@@ -699,20 +709,18 @@ static DWORD copy_out_a(const char *s, LPSTR buf, DWORD n) { tt::UA a(s, tt_file
 static DWORD copy_out_w(const char *s, LPWSTR buf, DWORD n) { WCHAR *w = tt_u2w(s, -1); DWORD l = (DWORD)tt_wcslen(w); if (l >= n) { free(w); return l + 1; } memcpy(buf, w, (l + 1) * 2); free(w); return l; }
 
 /* GetTempPath: the first of TMP, TEMP, USERPROFILE that is set, else the Windows directory; as a full path
- * ("C:" is the current directory of C:) with one trailing backslash */
+ * ("C:" is the current directory of C:) with one trailing backslash. A variable set to "" is taken too: the
+ * result is "\\" alone (Windows 11; libuv tmpdir; bug: the next variable was used) */
 static WINAPI DWORD u8_GetTempPath(DWORD n, LPSTR buf)
 {
     char *t = nullptr;
-    for (const char *v : { "TMP", "TEMP", "USERPROFILE" }) {
-        t = tt_env_get(v);
-        if (t && *t) break;
-        free(t); t = nullptr;
-    }
-    char p[PATH_MAX * 2];
-    full_path(t ? t : "C:\\windows", p, sizeof p - 1);
+    for (const char *v : { "TMP", "TEMP", "USERPROFILE" })
+        if ((t = tt_env_get(v))) break;
+    char p[PATH_MAX * 2] = "";
+    if (!t || *t) full_path(t ? t : "C:\\windows", p, sizeof p - 1);
     free(t);
     size_t l = strlen(p);
-    if (l && p[l - 1] != '\\') { p[l] = '\\'; p[l + 1] = 0; }
+    if (!l || p[l - 1] != '\\') { p[l] = '\\'; p[l + 1] = 0; }
     return copy_out_u8(p, buf, n);
 }
 /* The W function clears what it does not use (Windows): all n characters when the path does not fit, else from

@@ -70,6 +70,33 @@ void drain_wake()
     int fd = get_wake_fd();
     if (fd >= 0) { uint64_t v; ssize_t r; do { r = read(fd, &v, sizeof v); } while (r < 0 && errno == EINTR); }
 }
+/* CONIN$ of a console without a terminal on stdin (redirected stdio: a CI runner, a service, a test harness):
+ * conhost's input buffer with no keyboard, fed by WriteConsoleInput. One object for all its handles; a wait on it
+ * is satisfied while events are queued (sync.cpp obj_signaled reads cib_events, published under the object lock) */
+constexpr int CIB_KIND = 0x43494231;   /* "CIB1": sync.cpp and console_output.cpp know the value */
+uint32_t cib_events;
+tt_object *cib_live;                    /* the object, once made */
+tt_object *cib_make()
+{
+    tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+    if (!o) return nullptr;
+    o->u.custom.data = &cib_events;
+    o->u.custom.kind = CIB_KIND;
+    __atomic_store_n(&cib_live, o, __ATOMIC_RELEASE);
+    return o;
+}
+/* no terminal on stdin: the input is the queue alone; fd 0 holds the program's data and is never read as keys */
+bool headless() { static const bool h = !isatty(0); return h; }
+/* the queue's length for waits on the input object; qlock held */
+void publish_locked()
+{
+    tt_object *o = __atomic_load_n(&cib_live, __ATOMIC_ACQUIRE);
+    if (!o) return;
+    tt_obj_lock(o);
+    __atomic_store_n(&cib_events, (uint32_t)queue.size(), __ATOMIC_RELEASE);
+    if (!queue.empty()) tt_obj_wake_locked(o);
+    tt_obj_unlock(o);
+}
 
 /* US layout: VK and scan code of a character, and whether Shift produces it */
 struct keydef { WORD vk, scan; bool shift; };
@@ -249,7 +276,7 @@ bool pump_locked(int timeout_ms, bool *skip_fd0 = nullptr)
     if (!pending.empty()) parse_pending(true);
     bool had = !queue.empty();
     if (had && timeout_ms != 0) return true;
-    bool poll_fd0 = !(skip_fd0 && *skip_fd0) && !fd0_busy;
+    bool poll_fd0 = !(skip_fd0 && *skip_fd0) && !fd0_busy && !headless();
     bool wait_wfd = !had && timeout_ms != 0 && wfd >= 0;
     if (!poll_fd0 && !wait_wfd) return true;
     if (poll_fd0) fd0_busy = true;
@@ -363,6 +390,7 @@ BOOL read_events(HANDLE h, INPUT_RECORD_ *buf, DWORD n, DWORD *got, bool remove,
     DWORD k = 0;
     for (; k < n && k < queue.size(); k++) { buf[k] = queue[k]; if (ansi) to_ansi(&buf[k]); }
     if (remove) queue.erase(queue.begin(), queue.begin() + k);
+    publish_locked();
     *got = k;
     return TRUE;
 }
@@ -379,6 +407,7 @@ static WINAPI BOOL tt_GetNumberOfConsoleInputEvents(HANDLE h, DWORD *n)
     if (!n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt::ScopedLock l(qlock);
     pump_locked(0);
+    publish_locked();
     *n = (DWORD)queue.size();
     return TRUE;
 }
@@ -387,22 +416,63 @@ static WINAPI BOOL tt_FlushConsoleInputBuffer(HANDLE h)
     if (!input_handle(h)) return FALSE;
     tt::ScopedLock l(qlock);
     queue.clear(); pending.clear();
-    tcflush(0, TCIFLUSH);
+    if (!headless()) tcflush(0, TCIFLUSH);
+    publish_locked();
     signal_wake();
     return TRUE;
+}
+/* ENABLE_VIRTUAL_TERMINAL_INPUT: conhost turns a key written to the input into the characters of its xterm sequence
+ * (TerminalInput::HandleKey), each a key-down without a virtual key; key-ups go (libuv tty_duplicate_vt100_fn_key_winvt).
+ * qlock held. */
+static void push_char(WCHAR c)
+{
+    INPUT_RECORD_ r = {};
+    r.EventType = KEY_EVENT;
+    r.Event.Key = { TRUE, 1, 0, 0, { c }, 0 };
+    queue.push_back(r);
+}
+static void push_vt_key(const KEY_EVENT_RECORD_ &k)
+{
+    if (!k.bKeyDown) return;
+    DWORD st = k.dwControlKeyState;
+    bool alt = st & (LEFT_ALT | RIGHT_ALT), ctrl = st & (LEFT_CTRL | RIGHT_CTRL);
+    int m = 1 + ((st & SHIFT) ? 1 : 0) + (alt ? 2 : 0) + (ctrl ? 4 : 0);   /* xterm modifier parameter */
+    char seq[16] = "";
+    WCHAR c = k.uChar.UnicodeChar;
+    if (!c) {
+        static const struct { WORD vk; char fin; BYTE n; } keys[] = {
+            { 0x26, 'A', 0 }, { 0x28, 'B', 0 }, { 0x27, 'C', 0 }, { 0x25, 'D', 0 }, { 0x24, 'H', 0 }, { 0x23, 'F', 0 },
+            { 0x70, 'P', 1 }, { 0x71, 'Q', 1 }, { 0x72, 'R', 1 }, { 0x73, 'S', 1 },   /* F1-F4: SS3 without modifiers */
+            { 0x2D, '~', 2 }, { 0x2E, '~', 3 }, { 0x21, '~', 5 }, { 0x22, '~', 6 }, { 0x74, '~', 15 }, { 0x75, '~', 17 },
+            { 0x76, '~', 18 }, { 0x77, '~', 19 }, { 0x78, '~', 20 }, { 0x79, '~', 21 }, { 0x7A, '~', 23 }, { 0x7B, '~', 24 } };
+        for (const auto &e : keys) {
+            if (e.vk != k.wVirtualKeyCode) continue;
+            if (e.fin == '~') snprintf(seq, sizeof seq, m > 1 ? "\x1b[%d;%d~" : "\x1b[%d~", e.n, m);
+            else if (m > 1) snprintf(seq, sizeof seq, "\x1b[1;%d%c", m, e.fin);
+            else snprintf(seq, sizeof seq, e.n ? "\x1bO%c" : "\x1b[%c", e.fin);
+            break;
+        }
+        for (const char *p = seq; *p; p++) push_char((WCHAR)*p);
+        return;
+    }
+    if (alt && !ctrl) push_char(0x1B);   /* Alt+key: ESC first (Ctrl+Alt is AltGr) */
+    push_char(c);
 }
 static BOOL write_events(HANDLE h, const INPUT_RECORD_ *b, DWORD n, DWORD *done, bool ansi)
 {
     if (done) *done = 0;
     if (!input_handle(h)) return FALSE;
     if ((!b && n) || !done) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (n && ((size_t)n > SIZE_MAX / sizeof *b || !tt_mem_readable(b, (size_t)n * sizeof *b))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    bool vt = tt_console_input_mode() & 0x200 /* ENABLE_VIRTUAL_TERMINAL_INPUT */;
     tt::ScopedLock l(qlock);
     for (DWORD i = 0; i < n; i++) {
         INPUT_RECORD_ r = b[i];
         if (ansi && r.EventType == KEY_EVENT) { char c = r.Event.Key.uChar.AsciiChar; WCHAR w = (unsigned char)c; if ((unsigned char)c >= 0x80) tt_mb_to_utf16(tt_console_cp(false), &c, 1, &w, 1); r.Event.Key.uChar.UnicodeChar = w; }
-        queue.push_back(r);
+        if (vt && r.EventType == KEY_EVENT) push_vt_key(r.Event.Key);
+        else queue.push_back(r);
     }
-    if (n) signal_wake();
+    if (n) { publish_locked(); signal_wake(); }
     *done = n;
     return TRUE;
 }
@@ -421,6 +491,63 @@ static size_t utf8_cut(const char *s, size_t n)
     }
     return 0;
 }
+namespace {
+/* the characters of queued key-downs (ReadConsole): up to Enter in line mode, else one. With a terminal it takes what
+ * is queued (the terminal's bytes follow); without one it waits for them, as conhost does. false: CancelSynchronousIo.
+ * shortcut: no echo or line editing of cooked input; add them when a headless program needs them. */
+bool read_queue(WCHAR *buf, DWORD n, bool line, DWORD *got)
+{
+    tt::ScopedLock l(qlock);
+    DWORD o = 0;
+    bool done = false, skip_fd0 = true;
+    for (;;) {
+        while (!done && !queue.empty() && o < n) {
+            INPUT_RECORD_ r = queue.front();
+            queue.pop_front();
+            if (r.EventType != KEY_EVENT || !r.Event.Key.bKeyDown || !r.Event.Key.uChar.UnicodeChar) continue;
+            WCHAR c = r.Event.Key.uChar.UnicodeChar;
+            buf[o++] = c;
+            if (line && c == '\r' && o < n) buf[o++] = '\n';
+            done = !line || c == '\r';
+        }
+        publish_locked();
+        if (!headless() || done || o == n || get_wake_fd() < 0) break;   /* no eventfd: nothing could wake the wait */
+        if (!pump_locked(-1, &skip_fd0)) { *got = o; return false; }
+    }
+    *got = o;
+    return true;
+}
+}   /* namespace */
+
+/* file.cpp: ReadFile on the headless input object reads as ReadConsoleA does; false when h is not that object */
+bool tt_console_input_read(HANDLE h, void *buf, DWORD n, DWORD *nread, BOOL *ok)
+{
+    tt::Ref o = tt::handle(h, TT_OBJ_CUSTOM);
+    if (!o || o->u.custom.kind != CIB_KIND) return false;
+    *ok = FALSE;
+    if (nread) *nread = 0;
+    if (n && (!buf || !tt_mem_writable(buf, n))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return true; }
+    WCHAR w[1024];   /* a character takes a byte at least: never more than n of them */
+    DWORD k = 0;
+    if (n && !read_queue(w, n < 1024 ? n : 1024, tt_console_input_mode() & ENABLE_LINE_INPUT, &k)) { tt_set_last_error(995 /* ERROR_OPERATION_ABORTED */); return true; }
+    int m = k ? tt_utf16_to_mb(tt_console_cp(false), w, (int)k, (char *)buf, (int)n) : 0;   /* shortcut: a multi-byte tail that does not fit is cut */
+    if (nread) *nread = m > 0 ? (DWORD)m : 0;
+    *ok = TRUE;
+    return true;
+}
+/* file.cpp CreateFile("CONIN$"): the input object of a console without a terminal on stdin; NULL: open the terminal */
+HANDLE tt_console_open_conin(void)
+{
+    extern bool tt_console_attached(void);   /* kernel32.cpp */
+    if (!headless() || !tt_console_attached()) return nullptr;
+    static tt_object *const cib = cib_make();
+    if (!cib) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+    __atomic_add_fetch(&cib->refs, 1, __ATOMIC_ACQ_REL);
+    HANDLE h = tt_handle_alloc(cib);
+    if (!h) { tt_object_release(cib); tt_set_last_error(ERROR_TOO_MANY_OPEN_FILES); return INVALID_HANDLE_VALUE; }
+    return h;
+}
+
 /* ReadConsoleW: queued key events first (WriteConsoleInput, keys read as events), then the terminal's lines */
 static WINAPI BOOL tt_ReadConsoleW(HANDLE h, WCHAR *buf, DWORD n, DWORD *nread, void *ctl)
 {
@@ -430,22 +557,9 @@ static WINAPI BOOL tt_ReadConsoleW(HANDLE h, WCHAR *buf, DWORD n, DWORD *nread, 
     if (!buf && n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!n) return TRUE;
     bool line = tt_console_input_mode() & ENABLE_LINE_INPUT;
-    {
-        tt::ScopedLock l(qlock);
-        if (!queue.empty()) {
-            DWORD o = 0;
-            while (!queue.empty() && o < n) {
-                INPUT_RECORD_ r = queue.front();
-                queue.pop_front();
-                if (r.EventType != KEY_EVENT || !r.Event.Key.bKeyDown || !r.Event.Key.uChar.UnicodeChar) continue;
-                WCHAR c = r.Event.Key.uChar.UnicodeChar;
-                buf[o++] = c;
-                if (line && c == '\r') { if (o < n) buf[o++] = '\n'; break; }
-                if (!line) break;
-            }
-            if (o) { if (nread) *nread = o; return TRUE; }
-        }
-    }
+    DWORD q = 0;
+    if (!read_queue(buf, n, line, &q)) { tt_set_last_error(995 /* ERROR_OPERATION_ABORTED */); return FALSE; }
+    if (q || headless()) { if (nread) *nread = q; return TRUE; }
     /* read UTF-8 bytes up to a newline or until the UTF-16 buffer could overflow; terminal bytes not yet taken as
        keys (a cancelled read's, a character cut off) come first */
     char tmp[4096]; size_t got = 0, cap = n < sizeof tmp / 4 ? n : sizeof tmp / 4;

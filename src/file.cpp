@@ -276,6 +276,7 @@ static NTSTATUS win32_to_file_ntstatus(DWORD err)
     case 998 /* ERROR_NOACCESS */: return (NTSTATUS)0xC0000005;  /* STATUS_ACCESS_VIOLATION */
     case 1224 /* ERROR_USER_MAPPED_FILE */: return (NTSTATUS)0xC0000243; /* STATUS_USER_MAPPED_SECTION */
     case 1784 /* ERROR_INVALID_USER_BUFFER */: return (NTSTATUS)0xC00000E8; /* STATUS_INVALID_USER_BUFFER */
+    case 1921 /* ERROR_CANT_RESOLVE_FILENAME */: return (NTSTATUS)0xC0000280; /* STATUS_REPARSE_POINT_NOT_RESOLVED */
     default: return (NTSTATUS)(0xC0070000u | (err & 0xFFFFu));
     }
 }
@@ -317,7 +318,11 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
             if (HANDLE h = tt_console_open_conout()) return h;
             return console_open(1);
         }
-        if (!strcasecmp(d, "CONIN$") || !strcasecmp(d, "CON")) return console_open(0);
+        if (!strcasecmp(d, "CONIN$") || !strcasecmp(d, "CON")) {
+            extern HANDLE tt_console_open_conin(void);   /* console_input.cpp: a console without a terminal */
+            if (HANDLE h = tt_console_open_conin()) return h;
+            return console_open(0);
+        }
         if (!strcasecmp(d, "NUL")) wpath = "\\\\.\\NUL";
         else if (strncasecmp(d, "COM", 3)) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return INVALID_HANDLE_VALUE; }   /* AUX, PRN, LPTn: no such port */
         else wpath = dev;   /* "\\\\.\\COMn" (comm.cpp) */
@@ -976,6 +981,11 @@ static bool sync_waits(tt_object *o, int fd)
 static BOOL file_read(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov, ULONG key)
 {
     tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
+    if (!o) {   /* the input buffer of a console without a terminal (console_input.cpp) */
+        extern bool tt_console_input_read(HANDLE h, void *buf, DWORD n, DWORD *nread, BOOL *ok);
+        BOOL ok; if (tt_console_input_read(h, buf, n, nread, &ok)) return ok;
+        return FALSE;
+    }
     /* no buffer: ERROR_NOACCESS at once (bug: an overlapped pipe read went pending with it) */
     if (__builtin_expect(o && n && !buf, 0)) { if (nread) *nread = 0; set_file_win_err(998 /* ERROR_NOACCESS */); return FALSE; }
     if (o && o->u.file.hid) return tt_hid_read(o.get(), buf, n, nread, ov);
@@ -994,6 +1004,9 @@ static BOOL file_read(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov
         DWORD a = tt_handle_access(h);
         if (a && !(a & 1 /* FILE_READ_DATA */)) { TT_TRACE("ReadFile(%p): handle without read access (%#x)\n", h, a); if (nread) *nread = 0; set_file_win_err(ERROR_ACCESS_DENIED); return FALSE; }
     }
+    /* a directory has no data: NTFS fails the read with STATUS_INVALID_DEVICE_REQUEST (bug: Linux EISDIR became
+     * ERROR_ACCESS_DENIED; libuv fs_read_dir, fs_open_flags want ERROR_INVALID_FUNCTION, UV_EISDIR) */
+    if (o->u.file.is_dir) { if (nread) *nread = 0; set_file_err(ERROR_INVALID_FUNCTION, (NTSTATUS)0xC0000010); return FALSE; }
     if (ov) tt_overlapped_start(ov);
     if (__builtin_expect(!ov && o->u.file.overlapped, 0) && fd > 2 && seekable(o.get(), fd)) { set_file_win_err(ERROR_INVALID_PARAMETER); return FALSE; }   /* (no file pointer) */
     bool seek = ov && seekable(o.get(), fd);
@@ -1139,6 +1152,7 @@ static BOOL file_write(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERL
         DWORD a = tt_handle_access(h);
         if (a && !(a & 6 /* FILE_WRITE_DATA | FILE_APPEND_DATA */)) { TT_TRACE("WriteFile(%p): handle without write access (%#x)\n", h, a); if (written) *written = 0; set_file_win_err(ERROR_ACCESS_DENIED); return FALSE; }
     }
+    if (o->u.file.is_dir) { if (written) *written = 0; set_file_err(ERROR_INVALID_FUNCTION, (NTSTATUS)0xC0000010); return FALSE; }   /* as a read */
     if (ov) tt_overlapped_start(ov);
     if (__builtin_expect(!ov && o->u.file.overlapped, 0) && fd > 2 && seekable(o.get(), fd)) { set_file_win_err(ERROR_INVALID_PARAMETER); return FALSE; }   /* (no file pointer) */
     bool seek = ov && fd > 2 && seekable(o.get(), fd);
@@ -2123,7 +2137,7 @@ static WINAPI BOOL tt_GetFileInformationByHandle(HANDLE h, BY_HANDLE_FILE_INFORM
     uint64_t sz = S_ISDIR(st.st_mode) ? 0 : (uint64_t)st.st_size;
     fi->dwVolumeSerialNumber = tt_fp::volume_serial(st.st_dev, fd, fp); fi->nFileSizeHigh = (DWORD)(sz >> 32); fi->nFileSizeLow = (DWORD)sz;
     extern bool tt_share_delete_pending(tt_object *o, nlink_t nlink);
-    nlink_t nlink = S_ISDIR(st.st_mode) ? 1 : st.st_nlink;
+    nlink_t nlink = S_ISDIR(st.st_mode) ? (st.st_nlink != 0) : st.st_nlink;   /* NTFS: a directory has one name; 0 once removed */
     fi->nNumberOfLinks = (DWORD)nlink - (nlink && tt_share_delete_pending(o.get(), nlink) ? 1u : 0u);   /* a delete-pending name no longer counts */
     fi->nFileIndexHigh = (DWORD)(st.st_ino >> 32); fi->nFileIndexLow = (DWORD)st.st_ino;
     return TRUE;
@@ -2270,7 +2284,7 @@ static WINAPI BOOL tt_GetFileInformationByHandleEx(HANDLE h, int cls, void *buf,
         *(DWORD *)(b + 32) = attrs_from_stat(&st, fp) | rp;
     } else if (cls == 1 && size >= 24) {   /* FileStandardInfo */
         uint8_t *b = ((uint8_t*)buf);
-        nlink_t nlink = S_ISDIR(st.st_mode) ? 1 : st.st_nlink;
+        nlink_t nlink = S_ISDIR(st.st_mode) ? (st.st_nlink != 0) : st.st_nlink;   /* a removed directory: DeletePending (libuv fs-event) */
         extern bool tt_share_delete_pending(tt_object *o, nlink_t nlink); bool dp = tt_share_delete_pending(o.get(), nlink);
         *(LONGLONG *)b = (st.st_blocks * 512); *(LONGLONG *)(b + 8) = st.st_size; *(DWORD *)(b + 16) = (DWORD)nlink - (dp && nlink ? 1u : 0u);
         b[20] = dp; b[21] = S_ISDIR(st.st_mode);

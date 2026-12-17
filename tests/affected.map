@@ -2751,3 +2751,15 @@ src/kernelbase_nls_ext.cpp ^(kernelbase_nls_549|wave_1035_stub_burn_w3)\b
 src/ntdll_nls_ext.cpp     ^(ntdll_wave5_532|wave_1035_stub_burn_w3)\b
 src/dnsapi.cpp            ^(nsi_dns|wave_1035_stub_burn_w3)\b
 src/kernel32_console_vdm_ext.cpp ^(kernel32_console_vdm_552|wave_1035_stub_burn_w3)\b
+# Wave 1039 (libuv v1.51.0 upstream suite: unspecified connect, oversize datagram, directory reads, symlink loop,
+# disk free space, mkdir names, pipe state on files, empty TMP, a removed watched directory, headless console)
+tests/wave_1039_libuv_v1.c ^wave_1039_libuv_v1\b
+src/ws2_32.cpp            ^(sockets|sockasync|sockrobust|wave_1039_libuv_v1)\b
+src/file.cpp              ^(files|wave_1039_libuv_v1)\b
+src/file_path.cpp         ^(files|wave_1039_libuv_v1)\b
+src/process_env.cpp       ^(process|wave_1039_libuv_v1)\b
+src/shell_fileop.cpp      ^(shfileop|wave_1039_libuv_v1)\b
+src/pipe.cpp              ^(pipe|wave_1039_libuv_v1)\b
+src/dirwatch.cpp          ^(dirwatch|wave_1039_libuv_v1)\b
+src/console_input.cpp     ^(console|wave_1039_libuv_v1)\b
+src/console_output.cpp    ^(console|wave_1039_libuv_v1)\b
