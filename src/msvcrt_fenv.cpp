@@ -11,6 +11,7 @@
  * they differ). Unmasked exceptions trap as on Windows (SIGFPE becomes the STATUS_FLOAT_* exception).
  */
 #include "titania.h"
+#include "crt_x87.h"
 #include <math.h>
 
 extern "C" void tt_crt_invalid_parameter(void);
@@ -21,7 +22,8 @@ constexpr unsigned MCW_EM = 0x8001F, MCW_RC = 0x300, MCW_PC = 0x30000, MCW_IC = 
 constexpr unsigned RC_DOWN = 0x100, RC_UP = 0x200, RC_CHOP = 0x300;
 constexpr unsigned PC_24 = 0x20000, PC_53 = 0x10000;
 constexpr unsigned IC_AFFINE = 0x40000;
-constexpr unsigned DN_FLUSH = 0x01000000, DN_FLUSH_OPERANDS_SAVE_RESULTS = 0x03000000, DN_SAVE_OPERANDS_FLUSH_RESULTS = 0x02000000;
+/* float.h's values (bug: the last two were swapped, so _controlfp reported DAZ as FTZ and set one for the other) */
+constexpr unsigned DN_FLUSH = 0x01000000, DN_FLUSH_OPERANDS_SAVE_RESULTS = 0x02000000, DN_SAVE_OPERANDS_FLUSH_RESULTS = 0x03000000;
 constexpr unsigned EM_AMBIGUOUS = 0x80000000;
 constexpr unsigned SW_INEXACT = 0x1, SW_UNDERFLOW = 0x2, SW_OVERFLOW = 0x4, SW_ZERODIVIDE = 0x8, SW_INVALID = 0x10, SW_DENORMAL = 0x80000;
 
@@ -276,6 +278,109 @@ static CDECL int tt_feupdateenv(const ms_fenv *e)
     return tt_feraiseexcept((int)raised);
 }
 
+/* ---- ucrtbase (10.0.19041 on, Windows 11 26100): fenv_t's words and fexcept_t hold the x87 (x86 only) and SSE
+ * states in one ULONG; a bit pattern names the unit (x87: X, SSE: Y) and shares the low bits. A value that does
+ * not decode back to itself is refused (1). msvcr120's are the plain words above. */
+namespace {
+struct FenvBit { unsigned ms; ULONG x, y; };
+constexpr FenvBit fenv_bits[] = {
+    { EM_INVALID, 0x00100010, 0x10000010 }, { EM_DENORMAL, 0x00200020, 0x20000020 }, { EM_ZERODIVIDE, 0x00080008, 0x08000008 },
+    { EM_OVERFLOW, 0x00040004, 0x04000004 }, { EM_UNDERFLOW, 0x00020002, 0x02000002 }, { EM_INEXACT, 0x00010001, 0x01000001 },
+    { RC_UP, 0x00800200, 0x80000200 }, { RC_DOWN, 0x00400100, 0x40000100 }, { IC_AFFINE, 0x00004000, 0 },
+    { PC_24, 0x00002000, 0 }, { PC_53, 0x00001000, 0 }, { DN_FLUSH, 0, 0x00000400 }, { DN_FLUSH_OPERANDS_SAVE_RESULTS, 0, 0x00000800 },
+};
+ULONG fenv_encode(unsigned x87, unsigned sse)
+{
+    ULONG r = 0;
+    for (const FenvBit &b : fenv_bits) {
+        if (!TT_64 && (x87 & b.ms)) r |= b.x;
+        if (sse & b.ms) r |= b.y;
+    }
+    return r;
+}
+bool fenv_decode(ULONG v, unsigned *x87, unsigned *sse)
+{
+    *x87 = *sse = 0;
+    for (const FenvBit &b : fenv_bits) {
+        if (b.x && (v & b.x) == b.x) *x87 |= b.ms;
+        if (b.y && (v & b.y) == b.y) *sse |= b.ms;
+    }
+    return fenv_encode(*x87, *sse) == v;
+}
+/* the flags of ex become x87 (x86) and sse, without trapping */
+void set_flags(unsigned ex, unsigned x87, unsigned sse)
+{
+    set_mxcsr((get_mxcsr() & ~hw_from_ms_em(ex)) | hw_from_ms_em(sse & ex));
+#ifndef __x86_64__
+    struct { unsigned short cw, r0, sw, r1, tw, r2; unsigned ip, cs, dp, ds; } env;
+    __asm__ __volatile__("fnstenv %0" : "=m"(env));
+    env.sw = (unsigned short)((env.sw & ~hw_from_ms_em(ex)) | hw_from_ms_em(x87 & ex));
+    __asm__ __volatile__("fldenv %0" : : "m"(env));
+#else
+    (void)x87;
+#endif
+}
+} /* namespace */
+static CDECL int ucrt_fegetenv(ms_fenv *e)
+{
+    if (!e) return 1;
+    unsigned x = 0, s;
+    ms_fenv v;
+    control_both(0, 0, TT_64 ? nullptr : &x, &s);
+    v.ctl = fenv_encode(x, s);
+    status_hw(&x, &s);
+    v.stat = fenv_encode(x, s);
+    memcpy(e, &v, sizeof v);
+    return 0;
+}
+static CDECL int ucrt_fesetenv(const ms_fenv *e)
+{
+    if (!e) return 1;
+    ms_fenv v;
+    memcpy(&v, e, sizeof v);
+    unsigned cx, cs, sx, ss;
+    if (!fenv_decode(v.ctl, &cx, &cs) || !fenv_decode(v.stat, &sx, &ss)) return 1;
+    unsigned dummy;
+    if (!TT_64) control_both(cx, MCW_EM | MCW_RC | MCW_PC | MCW_IC, &dummy, nullptr);
+    control_both(cs, MCW_EM | MCW_RC | MCW_DN, nullptr, &dummy);
+    set_flags(FE_ALL | EM_DENORMAL, sx, ss);
+    return 0;
+}
+static CDECL int ucrt_fegetexceptflag(ULONG *f, int ex)
+{
+    if (!f) return 1;
+    unsigned x, s;
+    status_hw(&x, &s);
+    ULONG v = fenv_encode(x & (unsigned)ex & FE_ALL, s & (unsigned)ex & FE_ALL);
+    memcpy(f, &v, sizeof v);
+    return 0;
+}
+static CDECL int ucrt_fesetexceptflag(const ULONG *f, int ex)
+{
+    unsigned m = (unsigned)ex & FE_ALL;
+    if (!m) return 0;   /* f is not read (Windows: fesetexceptflag(NULL, 0) is 0) */
+    if (!f) return 1;
+    ULONG v;
+    memcpy(&v, f, sizeof v);
+    unsigned x, s;
+    if (!fenv_decode(v & fenv_encode(m, m), &x, &s)) return 1;
+    set_flags(m, x, s);
+    return 0;
+}
+static CDECL int ucrt_feholdexcept(ms_fenv *e)
+{
+    if (ucrt_fegetenv(e)) return 1;
+    clear_hw();
+    tt__controlfp(MCW_EM & ~EM_DENORMAL, MCW_EM & ~EM_DENORMAL);   /* non-stop: everything masked */
+    return 0;
+}
+static CDECL int ucrt_feupdateenv(const ms_fenv *e)
+{
+    unsigned raised = tt__statusfp() & FE_ALL;
+    if (ucrt_fesetenv(e)) return 1;
+    return tt_feraiseexcept((int)raised);
+}
+
 /* Windows <fpieee.h> _FPIEEE_RECORD (identical 112-byte / 16-byte-aligned layout on x86 and x64 because _FP128 and
  * _FPQ64 carry _CRT_ALIGN(16)). Passed by address in ExceptionInformation[0] for software-raised STATUS_FLOAT_*. */
 struct alignas(16) fpieee_value {
@@ -478,6 +583,7 @@ static CDECL short tt__dexp(double *px, double y, short eoff)
         double rem = x - (double)k * LN2;
         long long te = k + (long long)eoff;
         int ec = te > 4096 ? 4096 : te < -4096 ? -4096 : (int)te;
+        X87LibmPrecision p;
         r = ldexp(y * exp(rem), ec);
     }
     *px = r;
@@ -486,6 +592,7 @@ static CDECL short tt__dexp(double *px, double y, short eoff)
 
 static CDECL double tt__dlog(double x, int baseflag)
 {
+    X87LibmPrecision p;
     if (baseflag == 0) return log(x);
     return baseflag > 0 ? log10(x) : log2(x);
 }
@@ -529,6 +636,7 @@ static CDECL short tt__dscale(double *px, LONG lexp)
 
 static CDECL double tt__dsin(double x, unsigned int qoff)
 {
+    X87LibmPrecision p;
     switch (qoff & 3u) {
     case 0: return sin(x);
     case 1: return cos(x);
@@ -591,6 +699,7 @@ static CDECL short tt__fdexp(float *px, float y, short eoff)
         double rem = (double)x - (double)k * LN2;
         long long te = k + (long long)eoff;
         int ec = te > 512 ? 512 : te < -512 ? -512 : (int)te;
+        X87LibmPrecision p;
         r = (float)ldexp((double)y * exp(rem), ec);
     }
     *px = r;
@@ -599,6 +708,7 @@ static CDECL short tt__fdexp(float *px, float y, short eoff)
 
 static CDECL float tt__fdlog(float x, int baseflag)
 {
+    X87LibmPrecision p;
     if (baseflag == 0) return logf(x);
     return baseflag > 0 ? log10f(x) : log2f(x);
 }
@@ -642,6 +752,7 @@ static CDECL short tt__fdscale(float *px, LONG lexp)
 
 static CDECL float tt__fdsin(float x, unsigned int qoff)
 {
+    X87LibmPrecision p;
     switch (qoff & 3u) {
     case 0: return sinf(x);
     case 1: return cosf(x);
@@ -665,6 +776,9 @@ static CDECL short tt__fdunscale(short *pex, float *px)
 
 TT_EXPORTS("ucrtbase", ucrt_fenv,
     TT_X(_except1),
+    { "fegetenv", (void *)ucrt_fegetenv }, { "fesetenv", (void *)ucrt_fesetenv }, { "fegetexceptflag", (void *)ucrt_fegetexceptflag },
+    { "fesetexceptflag", (void *)ucrt_fesetexceptflag }, { "feholdexcept", (void *)ucrt_feholdexcept },
+    { "feupdateenv", (void *)ucrt_feupdateenv },
     TT_X(_d_int), TT_X(_dexp), TT_X(_dlog), TT_X(_dnorm), TT_X(_dpoly), TT_X(_dscale), TT_X(_dsin), TT_X(_dunscale),
     TT_X(_fd_int), TT_X(_fdexp), TT_X(_fdlog), TT_X(_fdnorm), TT_X(_fdpoly), TT_X(_fdscale), TT_X(_fdsin), TT_X(_fdunscale),
     { "_ld_int", (void *)tt__d_int }, { "_ldexp", (void *)tt__dexp }, { "_ldlog", (void *)tt__dlog },

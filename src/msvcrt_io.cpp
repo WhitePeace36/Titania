@@ -48,8 +48,8 @@ constexpr uint8_t WX_OPEN = 0x01, WX_ATEOF = 0x02, WX_READNL = 0x04, WX_PIPE = 0
 /* ioinfo.exflag (msvcrt.dll keeps the Unicode text mode here) */
 constexpr int EF_UTF8 = 0x01, EF_UTF16 = 0x02, EF_CRIT_INIT = 0x04, EF_UNK_UNICODE = 0x08;
 /* Titania's own: lookahead[0..1] hold a UTF-16 character (which may begin with the '\n' that otherwise
- * means "empty"), or the low surrogate of a character _read returned the first half of */
-constexpr int EF_LA_U16 = 0x10, EF_LOW_SURR = 0x20;
+ * means "empty") */
+constexpr int EF_LA_U16 = 0x10;
 /* FILE._flag (msvcrt.dll vs UCRT __crt_stdio_stream_data) */
 constexpr int IOREAD = 0x1, IOWRT = 0x2, IONBF = 0x4, IOMYBUF = 0x8, IOEOF = 0x10, IOERR = 0x20, IOSTRG = 0x40, IORW = 0x80,
               IOUSERBUF = 0x100, IOCOMMIT = 0x4000;
@@ -194,7 +194,7 @@ namespace {
 textmode get_textmode(const ioinfo *i) { return i->exflag & EF_UTF8 ? TM_UTF8 : i->exflag & EF_UTF16 ? TM_UTF16 : TM_ANSI; }
 void set_textmode(ioinfo *i, textmode m)
 {
-    if (i->exflag & (EF_LA_U16 | EF_LOW_SURR)) i->lookahead[0] = i->lookahead[1] = '\n';   /* a UTF-16 lookahead means nothing in another mode */
+    if (i->exflag & EF_LA_U16) i->lookahead[0] = i->lookahead[1] = '\n';   /* a UTF-16 lookahead means nothing in another mode */
     i->exflag = (i->exflag & (EF_CRIT_INIT | EF_UNK_UNICODE)) | (m == TM_UTF8 ? EF_UTF8 : m == TM_UTF16 ? EF_UTF16 : 0);
 }
 void set_unicode(ioinfo *i, bool u) { if (u) i->exflag |= EF_UNK_UNICODE; else i->exflag &= ~EF_UNK_UNICODE; }
@@ -630,8 +630,6 @@ int64_t lseek_locked(ioinfo *i, int64_t off, int whence)
         return -1;
     }
     i->wxflag &= ~(WX_ATEOF | WX_READNL);
-    /* half a character from before the seek (_tell keeps it) */
-    if ((i->exflag & EF_LOW_SURR) && (off || whence != 1)) { i->exflag &= ~EF_LOW_SURR; i->lookahead[0] = i->lookahead[1] = '\n'; }
     return np;
 }
 }
@@ -739,19 +737,14 @@ void set_u8_raw(ioinfo *i, int64_t n)
     int fd = fd_of(i);
     if (fd >= 0) u8_raw[fd] = (int)n;
 }
-/* _O_U8TEXT: UTF-8 in the file, UTF-16 out, CRLF -> LF; count is in bytes. A character whose two
- * UTF-16 halves do not fit is returned half by half (EF_LOW_SURR keeps the second). */
+/* _O_U8TEXT: UTF-8 in the file, UTF-16 out, CRLF -> LF; count is in bytes. As msvcrt.dll and the UCRT,
+ * it reads count/2 bytes but at least 4, so with room for fewer than 4 UTF-16 units the text read can
+ * be too long: then -1 and EINVAL (their MultiByteToWideChar's ERROR_INSUFFICIENT_BUFFER), the bytes
+ * stay consumed. */
 int read_utf8(ioinfo *i, WCHAR *buf, unsigned count)
 {
     HANDLE h = i->handle;
     bool pipe = i->wxflag & (WX_PIPE | WX_TTY);
-    if (i->exflag & EF_LOW_SURR) {
-        memcpy(buf, i->lookahead, 2);
-        i->exflag &= ~EF_LOW_SURR;
-        i->lookahead[0] = i->lookahead[1] = '\n';
-        set_u8_raw(i, 0);
-        return 2;
-    }
     count /= 2;
     unsigned size = count < 4 ? 4 : count;
     char small[512];
@@ -763,38 +756,6 @@ int read_utf8(ioinfo *i, WCHAR *buf, unsigned count)
     DWORD pos = 0, got = 0;
     int64_t moved = 0;   /* how far this read moves the file pointer */
     for (int k = 0; k < 3 && i->lookahead[k] != '\n'; k++) { b[pos++] = i->lookahead[k]; i->lookahead[k] = '\n'; }
-    if (count < 4) {   /* room for one character: read it alone */
-        if (!pos) {
-            if (!rf(h, b, 1, &got)) return read_fail(i);
-            if (!got) { i->wxflag |= WX_ATEOF; return 0; }
-            pos = 1; moved = 1;
-        }
-        DWORD need = (DWORD)utf8_len((unsigned char)b[0]);
-        if (need > pos && rf(h, b + pos, need - pos, &got)) { pos += got; moved += got; }
-        if (b[0] == '\n') i->wxflag |= WX_READNL; else i->wxflag &= ~WX_READNL;
-        if (b[0] == 0x1a) { i->wxflag |= WX_ATEOF; return 0; }
-        if (b[0] == '\r') {
-            char la;
-            if (!rf(h, &la, 1, &got) || got != 1) buf[0] = '\r';
-            else if (la == '\n') { buf[0] = '\n'; moved++; }
-            else {
-                buf[0] = '\r';
-                if (pipe) i->lookahead[0] = la; else seek_back(i, 1);
-            }
-            set_u8_raw(i, moved);
-            return 2;
-        }
-        WCHAR w[4];
-        int n = u8_to_u16(b, (int)pos, w, 4);
-        if (n == 2 && count == 1 && w[0] >= 0xD800 && w[0] < 0xDC00) {   /* outside the BMP: the high surrogate now */
-            memcpy(i->lookahead, &w[1], 2);
-            i->exflag |= EF_LOW_SURR;
-        }
-        if (n > (int)count) n = (int)count;
-        memcpy(buf, w, (size_t)n * 2);
-        set_u8_raw(i, moved);
-        return n * 2;
-    }
     if (!rf(h, b + pos, size - pos, &got)) {
         if (!pos) return read_fail(i);
         got = 0;
@@ -804,7 +765,7 @@ int read_utf8(ioinfo *i, WCHAR *buf, unsigned count)
     if (b[0] == '\n') i->wxflag |= WX_READNL; else i->wxflag &= ~WX_READNL;
     /* an incomplete last character waits for the next read */
     DWORD k = pos - 1;
-    while (k > 0 && k > pos - 4 && ((unsigned char)b[k] & 0xc0) == 0x80) k--;
+    while (k > 0 && k + 4 > pos && ((unsigned char)b[k] & 0xc0) == 0x80) k--;   /* bug: k > pos - 4 wrapped for pos < 4 */
     if (k + (DWORD)utf8_len((unsigned char)b[k]) <= pos) k += (DWORD)utf8_len((unsigned char)b[k]);
     if (pipe) { for (DWORD t = 0; t < 3 && k + t < pos; t++) i->lookahead[t] = b[k + t]; }
     else if (k < pos) { seek_back(i, (int)(pos - k)); moved -= pos - k; }
@@ -825,6 +786,13 @@ int read_utf8(ioinfo *i, WCHAR *buf, unsigned count)
         } else if (b[t] != '\r' || b[t + 1] != '\n') b[j++] = b[t];
     }
     set_u8_raw(i, moved);
+    if (count < 4) {   /* j <= 4 bytes: at most 4 UTF-16 units */
+        WCHAR w[4];
+        int n = u8_to_u16(b, (int)j, w, 4);
+        if (n > (int)count) { set_errno_dos(122 /* ERROR_INSUFFICIENT_BUFFER */); return -1; }
+        memcpy(buf, w, (size_t)n * 2);
+        return n * 2;
+    }
     int n = u8_to_u16(b, (int)j, buf, (int)count);
     return n * 2;
 }

@@ -2835,3 +2835,10 @@ src/urlmon.cpp            ^(urlmon|wave_1040_sweep81_82)\b
 src/gdi_text.cpp          ^(gdi|gdifont|wave_1040_sweep81_82)\b
 src/gdi.cpp               ^(gdi|wave_1040_sweep81_82)\b
 src/metafile.cpp          ^(gdi|gdi_font_emf_558|wave_1040_sweep81_82)\b
+tests/wave_1057_wine_conf_crt.c ^wave_1057_wine_conf_crt\b
+src/crt_x87.h             ^(crt|crtext|crtconf|p3_crt_456|wave_945|wave_1057_wine_conf_crt)\b
+src/msvcrt.cpp            ^(crtext|crtconf|wave_945|wave_1057_wine_conf_crt)\b
+src/msvcrt_io.cpp         ^(crtext|wave_1057_wine_conf_crt)\b
+src/msvcrt_fenv.cpp       ^(crt|crtconf|p3_crt_456|wave_1057_wine_conf_crt)\b
+src/msvcrt_math32.cpp     ^(crt|wave_1057_wine_conf_crt)\b
+src/crt_c99.cpp           ^(crt|crtext|crtconf|wave_945|wave_1057_wine_conf_crt)\b

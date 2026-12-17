@@ -577,6 +577,12 @@ static void test_io_review(const char *self)
     CHECK(_setmode(fds[0], _O_U8TEXT) == _O_BINARY);
     CHECK(read_all(fds[0], wl, 64) == 8 && !memcmp(wl, L"a\rxb", 8));
     pipe_done(fds[0]);
+    /* bug: a read of under 4 bytes ending in a cut character went out as U+FFFD (the look-back wrapped) */
+    CHECK(_pipe(fds, 4096, _O_BINARY) == 0);
+    pipe_split(fds, "a\xe2\x82", 3, "\xac", 1);
+    CHECK(_setmode(fds[0], _O_U8TEXT) == _O_BINARY);
+    CHECK(read_all(fds[0], wl, 64) == 4 && wl[0] == 'a' && wl[1] == 0x20ac);
+    pipe_done(fds[0]);
     /* the same lookahead in _O_U16TEXT: U+010A starts with the byte 0x0a */
     CHECK(_pipe(fds, 4096, _O_BINARY) == 0);
     pipe_split(fds, "a\0\r\0", 4, "\x0a\x01" "b\0", 4);
@@ -584,25 +590,20 @@ static void test_io_review(const char *self)
     CHECK(read_all(fds[0], wl, 64) == 8 && wl[0] == 'a' && wl[1] == '\r' && wl[2] == 0x010a && wl[3] == 'b');
     pipe_done(fds[0]);
 
-    /* bug: _O_U8TEXT _read with room for one UTF-16 unit consumed a character outside the BMP and
-     * returned 0 (end of file); now the high surrogate comes first, then the low one */
+    /* _O_U8TEXT _read reads count/2 bytes but at least 4, as msvcrt.dll and the UCRT: text that then does not
+     * fit is -1/EINVAL (Wine's msvcrt file.c; bug: Titania read one character alone) */
     put_bytes("u8s.txt", "\xf0\x9f\x98\x80X\xf0\x9f\x98\x80", 9);
     int fd = _open("u8s.txt", _O_RDONLY | _O_U8TEXT);
     wchar_t wc[4] = { 0 };
-    CHECK(fd >= 0 && _read(fd, wc, 2) == 2 && wc[0] == 0xd83d);
-    CHECK(_read(fd, wc, 2) == 2 && wc[0] == 0xde00);
-    CHECK(_read(fd, wc, 2) == 2 && wc[0] == 'X');
+    errno = 0;
+    CHECK(fd >= 0 && _read(fd, wc, 2) == -1 && errno == EINVAL);
+    CHECK(_lseek(fd, 4, SEEK_SET) == 4 && _read(fd, wc, 2) == 2 && wc[0] == 'X' && _tell(fd) == 5);   /* a cut character waits */
     CHECK(_read(fd, wc, 4) == 4 && wc[0] == 0xd83d && wc[1] == 0xde00);                  /* room for both: one read */
     CHECK(_read(fd, wc, 2) == 0 && _eof(fd) == 1);
     errno = 0;
     CHECK(_lseek(fd, 0, SEEK_SET) == 0 && _read(fd, wc, 1) == -1 && errno == EINVAL);    /* half a UTF-16 unit */
     CHECK(_read(fd, wc, 0) == 0);
-    /* a pending low surrogate is dropped by a seek */
-    CHECK(_read(fd, wc, 2) == 2 && wc[0] == 0xd83d && _lseek(fd, 0, SEEK_SET) == 0);
-    CHECK(_read(fd, wc, 2) == 2 && wc[0] == 0xd83d && _tell(fd) == 4);                     /* _tell keeps it */
-    CHECK(_read(fd, wc, 2) == 2 && wc[0] == 0xde00 && _lseek(fd, 0, SEEK_SET) == 0);
-    /* a pending low surrogate is and with the mode */
-    CHECK(_read(fd, wc, 2) == 2 && wc[0] == 0xd83d && _setmode(fd, _O_BINARY) == _O_WTEXT);
+    CHECK(_read(fd, wc, 4) == 4 && wc[0] == 0xd83d && _setmode(fd, _O_BINARY) == _O_WTEXT);
     CHECK(_read(fd, b, 4) == 4 && !memcmp(b, "X\xf0\x9f\x98", 4));
     _close(fd);
     remove("u8s.txt");
