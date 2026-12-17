@@ -214,18 +214,19 @@ static WINAPI int tt_IdnToAscii(DWORD f, const WCHAR *s, int n, WCHAR *d, int dn
 static WINAPI int tt_IdnToUnicode(DWORD f, const WCHAR *s, int n, WCHAR *d, int dn) { return idn(false, f, s, n, d, dn); }
 /* the labels of a nameprepped name (n units, a final terminator allowed), as Windows checks them: no NUL inside, not
  * empty, no empty label but the last, at most 63 units each, no private-use code point (RFC 3491), no unassigned
- * one unless IDN_ALLOW_UNASSIGNED (1), with IDN_USE_STD3_ASCII_RULES (2) only letters, digits and inner hyphens.
+ * one unless IDN_ALLOW_UNASSIGNED (1), with IDN_USE_STD3_ASCII_RULES (2) only letters, digits and inner hyphens
+ * among the ASCII ones; '.' or U+3002 separates labels.
  * (Bug: none checked, so "a..a", 64-unit labels and "aa-" under STD3 passed.) */
 static bool nameprep_labels_ok(const WCHAR *s, int n, DWORD flags)
 {
     if (n && !s[n - 1]) n--;
     if (!n) return false;
     for (int i = 0, start = 0; i <= n; i++) {
-        if (i < n && s[i] != '.') {
+        if (i < n && s[i] != '.' && s[i] != 0x3002) {   /* U+3002: IDNA label separator */
             UChar32 c = s[i];
             if (!c) return false;
             if (U16_IS_LEAD(c) && i + 1 < n && U16_IS_TRAIL(s[i + 1])) c = U16_GET_SUPPLEMENTARY(c, s[++i]);
-            if ((flags & 2) && !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-')) return false;
+            if ((flags & 2) && c < 0x80 && !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-')) return false;
             if (u_charType(c) == U_PRIVATE_USE_CHAR || (!(flags & 1) && !u_isdefined(c))) return false;
             continue;
         }
@@ -239,6 +240,7 @@ static bool nameprep_labels_ok(const WCHAR *s, int n, DWORD flags)
 /* nameprep (IDNA2003) maps to NFKC for the strings applications pass in practice */
 static WINAPI int tt_IdnToNameprepUnicode(DWORD f, const WCHAR *s, int n, WCHAR *d, int dn)
 {
+    if (f & ~3u) { tt_set_last_error(1004 /* ERROR_INVALID_FLAGS */); return 0; }
     if (!s || n < -1 || dn < 0 || (dn && !d)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
     if (!n) { tt_set_last_error(ERROR_INVALID_NAME_); return 0; }
     size_t probed = 0;

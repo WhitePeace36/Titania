@@ -163,9 +163,18 @@ static void test_idn(void)
     ok(IdnToNameprepUnicode(IDN_USE_STD3_ASCII_RULES, L"a-a", 3, out, 128) == 3, "nameprep STD3 a-a");
     ok(IdnToNameprepUnicode(0, L" -/[]", 6, out, 128) == 6, "nameprep no STD3");
     ok(IdnToNameprepUnicode(0, a64, 63, out, 128) == 63, "nameprep 63");
+    ok(IdnToNameprepUnicode(IDN_USE_STD3_ASCII_RULES, L"m\x00fcnchen.de", 11, out, 128) == 11, "nameprep STD3 non-ASCII");
+    WCHAR ideo[82];   /* two 40-unit labels joined by U+3002 */
+    for (int i = 0; i < 81; i++) ideo[i] = i == 40 ? 0x3002 : 'a';
+    ideo[81] = 0;
+    ok(IdnToNameprepUnicode(0, ideo, 81, out, 128) == 81, "nameprep U+3002 labels");
+    SetLastError(0xdeadbeef);
+    r = IdnToNameprepUnicode(0x10, L"test", 5, out, 128);
+    ok(!r && GetLastError() == ERROR_INVALID_FLAGS, "nameprep bad flags: %d %lu", r, GetLastError());
     static const struct { int len; const WCHAR *s; DWORD flags; } bad[] = {
         { 5, L"a..a", 0 }, { 3, L"aa-", IDN_USE_STD3_ASCII_RULES }, { 4, L"t\0e", 0 }, { 1, L"", 0 },
         { 64, NULL, 0 }, { 3, L"a\xe111z", 0 }, { 5, L"X\xff0e.Z", 0 },
+        { 4, L"a\x3002\x3002" L"b", 0 },
     };
     for (unsigned i = 0; i < sizeof bad / sizeof *bad; i++) {
         SetLastError(0xdeadbeef);

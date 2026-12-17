@@ -1660,20 +1660,21 @@ static WINAPI BOOL tt_SetThreadLocale(DWORD lcid)
     thread_acp_cache = 0;
     return TRUE;
 }
+/* the ANSI code page of a locale's A-function strings: its own, the process's for the system locale, a Unicode-only
+ * locale or LOCALE_USE_CP_ACP (Windows; bug: always the process's, so CompareStringA(pl-PL, "\xB9") was not 'ą') */
+static unsigned locale_acp(const tt_nls_locale *L, DWORD flags)
+{
+    if ((flags & USE_CP_ACP) || L->lcid == tt_nls_user()->lcid) return tt_acp;
+    char n[90];
+    tt_utf16_to_utf8(L->name, -1, n, sizeof n);
+    if (tt_locale_oem_cp(n) == 65001) return tt_acp;
+    unsigned cp = tt_locale_ansi_cp(n);
+    return cp ? cp : tt_acp;
+}
 static WINAPI __attribute__((noinline)) unsigned compute_thread_acp(DWORD lcid)
 {
     const tt_nls_locale *L = tt_nls_from_lcid(lcid);
-    unsigned cp = tt_acp;
-    if (L && L->lcid != tt_nls_user()->lcid) {
-        char n[90];
-        tt_utf16_to_utf8(L->name, -1, n, sizeof n);
-        if (tt_locale_oem_cp(n) != 65001) {
-            unsigned c = tt_locale_ansi_cp(n);
-            if (c) cp = c;
-        }
-    }
-    thread_acp_cache = cp;
-    return cp;
+    return thread_acp_cache = L ? locale_acp(L, 0) : tt_acp;
 }
 WINAPI __attribute__((noinline)) unsigned tt_thread_acp(void)
 {
@@ -1711,17 +1712,6 @@ static WINAPI BOOL tt_IsValidLocaleName(const WCHAR *name)
 }
 
 static const tt_nls_locale *specific(const tt_nls_locale *l);
-/* the ANSI code page of a locale's A-function strings: its own, the process's for the system locale, a Unicode-only
- * locale or LOCALE_USE_CP_ACP (Windows; bug: always the process's, so CompareStringA(pl-PL, "\xB9") was not 'ą') */
-static unsigned locale_acp(const tt_nls_locale *L, DWORD flags)
-{
-    if ((flags & USE_CP_ACP) || L->lcid == tt_nls_user()->lcid) return tt_acp;
-    char n[90];
-    tt_utf16_to_utf8(L->name, -1, n, sizeof n);
-    if (tt_locale_oem_cp(n) == 65001) return tt_acp;
-    unsigned cp = tt_locale_ansi_cp(n);
-    return cp ? cp : tt_acp;
-}
 /* GetLocaleInfoA/W take LOCALE_CUSTOM_UNSPECIFIED as the user's locale (Win10+) */
 static const tt_nls_locale *info_lcid_or_fail(DWORD lcid) { return lcid_or_fail(lcid == 0x1000 ? 0x400 : lcid); }
 static WINAPI int tt_GetLocaleInfoW(DWORD lcid, DWORD type, WCHAR *b, int n)
