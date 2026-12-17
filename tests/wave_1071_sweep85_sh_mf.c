@@ -12,6 +12,7 @@
  *     STG_E_INVALIDFUNCTION, Clone shares the position, CopyTo writes empty chunks and reports nothing on failure,
  *     Ex refuses other IIDs with E_INVALIDARG.
  *  7. IMFByteStream::Seek reports the position when it fails; SetLength below the position pulls it back.
+ *     File byte streams too; Seek from positions >= 2^63, nothing past 2^64.
  *  8. MFValidateMediaTypeSize: GUID_NULL takes any block, unknown format types MF_E_UNSUPPORTED_FORMAT.
  *  9. i386: every export pops exactly its stdcall arguments.
  * Prints WAVE_1071 OK. */
@@ -425,6 +426,36 @@ static void test_stream_wrapper(void)
     IStream_Release(hg2);
 }
 
+/* a file byte stream: SetLength below the position pulls it back; Seek works from 2^63 up and stops at 2^64 */
+static void test_file_positions(void)
+{
+    IMFByteStream *bs = NULL;
+    CHECK(mk_temp(MF_ACCESSMODE_READWRITE, MF_OPENMODE_DELETE_IF_EXIST, 0, &bs) == S_OK && bs);
+    if (!bs) return;
+    const LONGLONG min64 = -0x7fffffffffffffffLL - 1;
+    QWORD pos = DEAD, len = DEAD;
+    ULONG io = 0;
+    CHECK(IMFByteStream_Write(bs, (const BYTE *)"0123456789", 10, &io) == S_OK && io == 10);
+    CHECK(IMFByteStream_SetLength(bs, 0x100) == S_OK);
+    CHECK(IMFByteStream_GetCurrentPosition(bs, &pos) == S_OK && pos == 10);   /* growing leaves it */
+    CHECK(IMFByteStream_SetLength(bs, 4) == S_OK);
+    CHECK(IMFByteStream_GetCurrentPosition(bs, &pos) == S_OK && pos == 4);
+    CHECK(IMFByteStream_Write(bs, (const BYTE *)"x", 1, &io) == S_OK && io == 1);   /* lands at the new end */
+    CHECK(IMFByteStream_GetLength(bs, &len) == S_OK && len == 5);
+
+    CHECK(IMFByteStream_SetCurrentPosition(bs, 1ULL << 63) == S_OK);
+    pos = DEAD;
+    CHECK(IMFByteStream_Seek(bs, msoCurrent, 0, 0, &pos) == S_OK && pos == 1ULL << 63);
+    CHECK(IMFByteStream_Seek(bs, msoCurrent, -1, 0, &pos) == S_OK && pos == (1ULL << 63) - 1);
+    CHECK(IMFByteStream_Seek(bs, msoCurrent, min64, 0, &pos) == E_INVALIDARG && pos == (1ULL << 63) - 1);
+    CHECK(IMFByteStream_SetCurrentPosition(bs, ~0ULL - 1) == S_OK);
+    CHECK(IMFByteStream_Seek(bs, msoCurrent, 1, 0, &pos) == S_OK && pos == ~0ULL);
+    CHECK(IMFByteStream_Seek(bs, msoCurrent, 1, 0, &pos) == E_INVALIDARG && pos == ~0ULL);   /* past 2^64 */
+    CHECK(IMFByteStream_Seek(bs, msoCurrent, 0x7fffffffffffffffLL, 0, &pos) == E_INVALIDARG && pos == ~0ULL);
+    CHECK(IMFByteStream_Seek(bs, msoCurrent, min64, 0, &pos) == S_OK && pos == (1ULL << 63) - 1);
+    IMFByteStream_Release(bs);
+}
+
 static void test_validate(void)
 {
     static BYTE blk[1024];
@@ -479,20 +510,21 @@ int main(void)
     test_simulate_drop();
     test_handle_irestrict();
 
-    startup_t startup = (startup_t)GetProcAddress(mfplat, "MFStartup");
-    mk_temp = (temp_t)GetProcAddress(mfplat, "MFCreateTempFile");
-    mk_file = (file_t)GetProcAddress(mfplat, "MFCreateFile");
-    on_stream = (on_stream_t)GetProcAddress(mfplat, "MFCreateMFByteStreamOnStream");
-    son = (son_t)GetProcAddress(mfplat, "MFCreateStreamOnMFByteStream");
-    son_ex = (son_ex_t)GetProcAddress(mfplat, "MFCreateStreamOnMFByteStreamEx");
-    validate = (validate_t)GetProcAddress(mfplat, "MFValidateMediaTypeSize");
-    on_hglobal = (hglobal_t)GetProcAddress(ole32, "CreateStreamOnHGlobal");
+    startup_t startup = (startup_t)(void *)GetProcAddress(mfplat, "MFStartup");
+    mk_temp = (temp_t)(void *)GetProcAddress(mfplat, "MFCreateTempFile");
+    mk_file = (file_t)(void *)GetProcAddress(mfplat, "MFCreateFile");
+    on_stream = (on_stream_t)(void *)GetProcAddress(mfplat, "MFCreateMFByteStreamOnStream");
+    son = (son_t)(void *)GetProcAddress(mfplat, "MFCreateStreamOnMFByteStream");
+    son_ex = (son_ex_t)(void *)GetProcAddress(mfplat, "MFCreateStreamOnMFByteStreamEx");
+    validate = (validate_t)(void *)GetProcAddress(mfplat, "MFValidateMediaTypeSize");
+    on_hglobal = (hglobal_t)(void *)GetProcAddress(ole32, "CreateStreamOnHGlobal");
     CHECK(startup && mk_temp && mk_file && on_stream && son && son_ex && validate && on_hglobal);
     if (startup && mk_temp && mk_file && on_stream && son && son_ex && validate && on_hglobal) {
         CHECK(startup(0x00020070, 1 /* MFSTARTUP_LITE */) == S_OK);
         test_open_modes();
         test_closed_file();
         test_stream_wrapper();
+        test_file_positions();
         test_validate();
     }
 #ifdef __i386__

@@ -293,9 +293,12 @@ HRESULT seek_pos(pthread_mutex_t &lock, QWORD &cur, int origin, LONGLONG off, DW
 {
     (void)flags;
     tt::ScopedLock l(lock);
-    LONGLONG base = origin == 0 ? 0 : origin == 1 ? (LONGLONG)cur : -1;
-    HRESULT hr = base < 0 || off < -base ? E_INVALIDARG : S_OK;
-    if (hr == S_OK) cur = (QWORD)base + (QWORD)off;
+    QWORD base = origin == 0 ? 0 : cur;
+    HRESULT hr = (origin != 0 && origin != 1)
+        || (off < 0 && (QWORD)-(off + 1) >= base)   /* before the start */
+        || (off > 0 && (QWORD)off > UINT64_MAX - base)   /* past 2^64 */
+        ? E_INVALIDARG : S_OK;
+    if (hr == S_OK) cur = base + (QWORD)off;
     if (pos) *pos = cur;
     return hr;
 }
@@ -367,7 +370,9 @@ public:
         tt::ScopedLock l(lock_);
         if (fd_ < 0) return E_UNEXPECTED_;
         if (!(access_ & 2)) return E_FAIL;   /* Windows: not E_ACCESSDENIED */
-        return ftruncate(fd_, (off_t)len) < 0 ? E_FAIL : S_OK;
+        if (ftruncate(fd_, (off_t)len) < 0) return E_FAIL;
+        if (pos_ > len) pos_ = len;   /* Windows 11: a shortened stream pulls the position back to its end */
+        return S_OK;
     }
     HRESULT WINAPI GetCurrentPosition(QWORD *pos) override { if (!pos) return E_INVALIDARG; tt::ScopedLock l(lock_); *pos = pos_; return S_OK; }
     HRESULT WINAPI SetCurrentPosition(QWORD pos) override { tt::ScopedLock l(lock_); pos_ = pos; return S_OK; }
