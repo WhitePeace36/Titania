@@ -355,12 +355,14 @@ static void sent_finish(tt_sent *s)
         return;
     }
     tt_thread *snd = s->sender;   /* snapshot before CAS: waking sender frees s as soon as done == 1 */
+    if (__atomic_load_n(&s->done, __ATOMIC_ACQUIRE) == 5) z = 5;   /* claimed by this thread: the sender cannot change 5 */
     if (__atomic_compare_exchange_n(&s->done, &z, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         if (snd) tt_thread_wake(snd);
         else tt_futex_wake((uint32_t *)&s->done, 1);   /* another process's: its connection thread waits on done */
     } else free(s);   /* abandoned */
 }
-bool tt_user32::sent_abandon(tt_sent *s)   /* false: it was handled meanwhile (the result is valid; the caller frees it) */
+/* false: it was handled meanwhile (the result is valid; the caller frees it), or the receiver claimed a pointer message (5) */
+bool tt_user32::sent_abandon(tt_sent *s)
 {
     int z = 0;
     return __atomic_compare_exchange_n(&s->done, &z, 2, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
@@ -391,44 +393,63 @@ bool tt_user32::send_message_ex(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t fr
     s->hwnd = h; s->msg = m; s->w = wp; s->l = lp; s->sender = me; s->kind = SENT_WAIT; s->from = from;
     if (!queue_sent(w->thread, s)) { free(s); tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return false; }
     uint64_t start = timeout != XM_NO_TIMEOUT ? tt_tick_ms() : 0;
-    int gave_up = 0;   /* 1 timeout, 2 the receiver went away */
+    int gave_up = 0;   /* abandoned (the receiver frees s): 1 timeout, 2 the receiver went away */
+    int late = 0;      /* the same, but the receiver runs a pointer message already (done 5): wait for it, then fail */
     int d;
     bool pump_sent_msg = !(flags & SMTO_BLOCK_);
     if (pump_sent_msg) __atomic_add_fetch(&me->msg_waiting, 1, __ATOMIC_SEQ_CST);
-    while (!(d = __atomic_load_n(&s->done, __ATOMIC_ACQUIRE))) {
+    /* shortcut: a started pointer message is waited for past the timeout, until it is marshaled like xproc_send */
+    auto give_up = [&](int why) { if (sent_abandon(s)) gave_up = why; else if (__atomic_load_n(&s->done, __ATOMIC_ACQUIRE) == 5) late = why; };
+    while (!(d = __atomic_load_n(&s->done, __ATOMIC_ACQUIRE)) || d == 5) {
         uint32_t seq = __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE);
         struct tt_msgq *mq = pump_sent_msg ? __atomic_load_n(&me->msgq, __ATOMIC_ACQUIRE) : NULL;   /* made by whoever sends to us first */
         if (mq && mq != &dead_queue && __atomic_load_n(&mq->sent, __ATOMIC_ACQUIRE)) { process_sent(mq); continue; }
-        if (__atomic_load_n(&s->done, __ATOMIC_ACQUIRE)) break;
+        if ((d = __atomic_load_n(&s->done, __ATOMIC_ACQUIRE)) && d != 5) break;
         long wait_ns = 5000000;
-        if (timeout != XM_NO_TIMEOUT) {
+        if (timeout != XM_NO_TIMEOUT && !late) {
             uint64_t el = tt_tick_ms() - start;
-            if (el >= timeout && !((flags & SMTO_NOTIMEOUTIFNOTHUNG_) && !thread_hung(w->thread))) { gave_up = 1; break; }
+            if (el >= timeout && !((flags & SMTO_NOTIMEOUTIFNOTHUNG_) && !thread_hung(w->thread))) {
+                give_up(1);
+                if (gave_up) break;
+                continue;
+            }
             /* in milliseconds first: (long)(ms * 1000000) overflowed a 32-bit long from 2148 ms on (L1), and a
              * negative wait made the sender spin on a core until about 2 s before the timeout */
             if (el < timeout && timeout - el < 5) wait_ns = (long)(timeout - el) * 1000000L;
         }
         struct timespec ts = { 0, wait_ns };
         __atomic_exchange_n(&me->wake_sleeping, 1, __ATOMIC_SEQ_CST);
-        if (!__atomic_load_n(&s->done, __ATOMIC_ACQUIRE) && __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE) == seq)
+        d = __atomic_load_n(&s->done, __ATOMIC_ACQUIRE);
+        if ((!d || d == 5) && __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE) == seq)
             tt_futex_wait(&me->wake_seq, seq, &ts);
         __atomic_store_n(&me->wake_sleeping, 0, __ATOMIC_RELAXED);
         /* a handler that destroys its own window and goes on (WM_CLOSE, a "quit" message) still answers: only
          * a message not started yet is given up with its window (M5: the result was lost) */
-        if ((w->destroyed && !__atomic_load_n(&s->started, __ATOMIC_ACQUIRE)) || w->thread->finished) { gave_up = 2; break; }
+        if (late) {   /* the receiver ended inside the handler (ExitThread, TerminateThread): hand s to it as abandoned */
+            int z = 5;
+            if (w->thread->finished && __atomic_compare_exchange_n(&s->done, &z, 2, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { gave_up = late; break; }
+        } else if ((w->destroyed && !__atomic_load_n(&s->started, __ATOMIC_ACQUIRE)) || w->thread->finished) {
+            give_up(2);
+            if (gave_up) break;
+        }
     }
     if (pump_sent_msg) __atomic_sub_fetch(&me->msg_waiting, 1, __ATOMIC_RELEASE);
-    if (d == 4 || (gave_up && __atomic_load_n(&s->done, __ATOMIC_ACQUIRE) == 4)) {   /* dropped with the receiving thread's queue */
+    if (gave_up) {   /* abandoned: the receiver frees it when (if ever) it gets to it */
+        tt_set_last_error(gave_up == 1 ? 1460 /* ERROR_TIMEOUT */ : ERROR_INVALID_WINDOW_HANDLE);
+        return false;
+    }
+    if (d == 4) {   /* dropped with the receiving thread's queue */
         free(s);
         tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return false;
     }
-    if (gave_up && sent_abandon(s)) {   /* the receiver frees it when (if ever) it gets to it */
-        tt_set_last_error(gave_up == 1 ? 1460 /* ERROR_TIMEOUT */ : ERROR_INVALID_WINDOW_HANDLE);
-        return false;
-    }
     *res = s->result;
     free(s);
+    if (late) {   /* answered only after the sender had given up: the result is not returned */
+        *res = 0;
+        tt_set_last_error(late == 1 ? 1460 /* ERROR_TIMEOUT */ : ERROR_INVALID_WINDOW_HANDLE);
+        return false;
+    }
     return true;
 }
 LRESULT tt_user32::send_message_from(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from)
@@ -526,7 +547,10 @@ void tt_user32::process_sent(struct tt_msgq *q)
         /* a sender that gave up (timeout): Windows still runs the message. Not one of this process
          * whose parameters point at memory: the sender's buffers may be gone (another process's are
          * copies in s) */
-        if (s->kind == SENT_WAIT && s->sender && __atomic_load_n(&s->done, __ATOMIC_ACQUIRE) == 2 && pointer_message(s->msg, s->w, s->l)) { free(s); continue; }
+        if (s->kind == SENT_WAIT && s->sender && pointer_message(s->msg, s->w, s->l)) {
+            int z = 0;   /* claim it (5: running) first: a sender past its timeout then waits instead of returning */
+            if (!__atomic_compare_exchange_n(&s->done, &z, 5, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { free(s); continue; }   /* 2: abandoned */
+        }
         bool is_xproc = !s->sender && s->xsock != 0;
         tt_window *sw = tt_window_get(s->hwnd);
         __atomic_store_n(&s->started, 1, __ATOMIC_RELEASE);

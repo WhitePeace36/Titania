@@ -950,18 +950,24 @@ static WINAPI HMENU tt_GetSystemMenu(HWND h, BOOL revert)
 
 /* RT_MENU: the standard template (items: WORD flags [WORD id] string) and the extended one */
 /* menu templates come from a program's resources: every read is checked against the end, a text without a NUL and
- * popups nested without end stop there. Items without text are separators, as the functions make them */
+ * popups nested without end stop there. Items without text are separators, as the functions make them. The reads
+ * are fault-safe: LoadMenuIndirect's template in memory has no size (1 MiB assumed), one without MF_END stops at
+ * an unreadable page instead of faulting in here */
 static const WORD *load_items(menu *m, const WORD *p, const WORD *end, int depth = 0)
 {
     for (;;) {
-        if (end - p < 2) return end;
-        WORD flags = *p++;
-        UINT_PTR id = 0;
-        if (!(flags & MF_POPUP_)) id = *p++;
-        std::u16string text;
-        while (p < end && *p) text += (char16_t)*p++;
+        WORD flags, w;
+        if (end - p < 2 || !tt_peek_u16(p, &flags)) return end;
         p++;
-        if (p > end) return end;
+        UINT_PTR id = 0;
+        if (!(flags & MF_POPUP_)) { if (!tt_peek_u16(p, &w)) return end; id = w; p++; }
+        std::u16string text;
+        for (;;) {
+            if (p >= end || !tt_peek_u16(p, &w)) return end;
+            p++;
+            if (!w) break;
+            text += (char16_t)w;
+        }
         MenuRef sub;
         if (flags & MF_POPUP_) {
             if (depth >= MAX_MENU_DEPTH || !(sub = new_menu(true))) return end;
@@ -981,12 +987,18 @@ static const BYTE *load_items_ex(menu *m, const BYTE *p, const BYTE *end, int de
         p = (const BYTE *)(((uintptr_t)p + 3) & ~(uintptr_t)3);
         if (end - p < 14) return end;
         MII mi = {};
-        WORD res;
-        memcpy(&mi.fType, p, 4); memcpy(&mi.fState, p + 4, 4); memcpy(&mi.wID, p + 8, 4); memcpy(&res, p + 12, 2);
+        WORD h[7];   /* DWORD type, state, id; WORD flags */
+        for (int k = 0; k < 7; k++) if (!tt_peek_u16(p + 2 * k, &h[k])) return end;
+        mi.fType = h[0] | (UINT)h[1] << 16; mi.fState = h[2] | (UINT)h[3] << 16; mi.wID = h[4] | (UINT)h[5] << 16;
+        WORD res = h[6];
         p += 14;
         std::u16string text;
-        char16_t ch = 0;
-        while (end - p >= 2 && (memcpy(&ch, p, 2), p += 2, ch)) text += ch;
+        for (WORD ch; end - p >= 2;) {
+            if (!tt_peek_u16(p, &ch)) return end;
+            p += 2;
+            if (!ch) break;
+            text += (char16_t)ch;
+        }
         mi.fMask = MIIM_FTYPE_ | MIIM_STATE_ | MIIM_ID_ | MIIM_STRING_;
         if (!text.empty() || res & 1) mi.dwTypeData = (LPWSTR)text.c_str();
         if (res & 1) {   /* a popup: a help id, then its items */
@@ -1007,11 +1019,12 @@ static const BYTE *load_items_ex(menu *m, const BYTE *p, const BYTE *end, int de
 static HMENU menu_from_template(const void *t, size_t size)
 {
     const WORD *w = (const WORD *)t;
-    if (size < 4 || w[1] > size - 4) return nullptr;
+    WORD ver, off;
+    if (size < 4 || !tt_peek_u16(w, &ver) || !tt_peek_u16(w + 1, &off) || off > size - 4) return nullptr;
     MenuRef m = new_menu(false);
     if (!m) return nullptr;
-    if (w[0] == 1) load_items_ex(m.get(), (const BYTE *)t + 4 + w[1], (const BYTE *)t + size);
-    else load_items(m.get(), w + 2 + w[1] / 2, (const WORD *)((const BYTE *)t + (size & ~(size_t)1)));
+    if (ver == 1) load_items_ex(m.get(), (const BYTE *)t + 4 + off, (const BYTE *)t + size);
+    else load_items(m.get(), w + 2 + off / 2, (const WORD *)((const BYTE *)t + (size & ~(size_t)1)));
     return menu_handle(m.get());
 }
 static WINAPI HMENU tt_LoadMenuW(HINSTANCE inst, LPCWSTR name)

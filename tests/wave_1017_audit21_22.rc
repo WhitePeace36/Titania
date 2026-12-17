@@ -1,0 +1,4 @@
+/* wave_1017: a good string table (bundle 1) and a truncated RT_STRING bundle 3 (ids 32-47): its first
+ * entry claims 0x7FFF characters, the resource holds one */
+STRINGTABLE { 1 "hello" }
+3 6 { 0x7FFF, 0x0041 }

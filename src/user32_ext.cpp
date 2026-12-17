@@ -38,9 +38,16 @@ static const void *resource(HINSTANCE inst, LPCWSTR name, LPCWSTR type, DWORD *s
 /* a string table bundle holds 16 counted strings; string id n is entry n % 16 of bundle n / 16 + 1 */
 static const WCHAR *find_string(HINSTANCE inst, UINT id, int *len)
 {
-    const WORD *p = (const WORD *)resource(inst, (LPCWSTR)(ULONG_PTR)(((id & 0xFFFFu) >> 4) + 1), RT_STRING_, nullptr);
+    DWORD size = 0;
+    const WORD *p = (const WORD *)resource(inst, (LPCWSTR)(ULONG_PTR)(((id & 0xFFFFu) >> 4) + 1), RT_STRING_, &size);
     if (!p) return nullptr;
-    for (UINT i = 0; i < (id & 15); i++) p += 1 + *p;
+    size_t left = size / 2;   /* WORDs: a truncated or crafted bundle must not walk past the resource */
+    for (UINT i = 0; i <= (id & 15); i++) {
+        if (!left || (size_t)*p >= left) return nullptr;
+        if (i == (id & 15)) break;
+        left -= 1 + (size_t)*p;
+        p += 1 + *p;
+    }
     *len = *p;
     return (const WCHAR *)(p + 1);
 }
@@ -48,7 +55,7 @@ static WINAPI int tt_LoadStringW(HINSTANCE inst, UINT id, LPWSTR buf, int n)
 {
     int len = 0;
     const WCHAR *s = find_string(inst, id, &len);
-    if (!buf) return 0;
+    if (!buf || n < 0) return 0;
     if (n == 0) { if (s) *(const WCHAR **)buf = s; return s ? len : 0; }   /* a read-only pointer into the resource */
     if (!s || !len) { buf[0] = 0; if (s) tt_set_last_error(1814 /* ERROR_RESOURCE_NAME_NOT_FOUND */); return 0; }
     if (len > n - 1) len = n - 1;
@@ -81,14 +88,14 @@ constexpr size_t MAX_ACCEL_HANDLES = 65536;
 struct accel_slot { accel_table *a = nullptr; uint8_t gen = 0; HANDLE handle = nullptr; };
 pthread_mutex_t accel_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<accel_slot> accel_slots;
-accel_table *get_accel(HANDLE h)
+/* accel_lock held: DestroyAcceleratorTable on another thread frees the table */
+accel_table *get_accel_locked(HANDLE h)
 {
     uintptr_t raw = (uintptr_t)h;
     if (!raw || raw > 0x7FFFFFFFu) return nullptr;
     uint32_t v = (uint32_t)raw;
     if ((v & 0x00F00003u) != ACCEL_HANDLE_TAG) return nullptr;
     size_t idx = (v >> 2) & 0xFFFFu;
-    tt::ScopedLock l(accel_lock);
     if (idx >= accel_slots.size()) return nullptr;
     return (accel_slots[idx].a && accel_slots[idx].handle == h) ? accel_slots[idx].a : nullptr;
 }
@@ -152,34 +159,43 @@ static WINAPI BOOL tt_DestroyAcceleratorTable(HANDLE h)
 }
 static WINAPI int tt_CopyAcceleratorTableW(HANDLE h, ACCEL_ *out, int n)
 {
-    accel_table *a = get_accel(h);
-    if (!a) { tt_set_last_error(1403 /* ERROR_INVALID_ACCEL_HANDLE */); return 0; }
-    if (!out) return (int)a->e.size();
-    int c = n < (int)a->e.size() ? n : (int)a->e.size();
-    for (int i = 0; i < c; i++) out[i] = a->e[i];
-    return c;
+    std::vector<ACCEL_> e;
+    {
+        tt::ScopedLock l(accel_lock);
+        accel_table *a = get_accel_locked(h);
+        if (!a) { tt_set_last_error(1403 /* ERROR_INVALID_ACCEL_HANDLE */); return 0; }
+        if (!out) return (int)a->e.size();
+        e.assign(a->e.begin(), a->e.begin() + (n < (int)a->e.size() ? (n > 0 ? n : 0) : (int)a->e.size()));
+    }
+    for (size_t i = 0; i < e.size(); i++) out[i] = e[i];   /* (outside the lock: out is the caller's memory) */
+    return (int)e.size();
 }
 static WINAPI int tt_TranslateAcceleratorW(HWND h, HANDLE ha, MSG *m)
 {
-    accel_table *a = get_accel(ha);
-    if (!a || !m || !h) return 0;
+    if (!m || !h) return 0;
     bool key = m->message == WM_KEYDOWN_ || m->message == WM_SYSKEYDOWN_;
     bool chr = m->message == WM_CHAR_ || m->message == WM_SYSCHAR_;
     if (!key && !chr) return 0;
     typedef SHORT (WINAPI *gks_t)(int);
     static gks_t gks = u32<gks_t>("GetKeyState");
     BYTE mods = (BYTE)(((gks(0x10) & 0x8000) ? 0x04 : 0) | ((gks(0x11) & 0x8000) ? 0x08 : 0) | ((gks(0x12) & 0x8000) ? 0x10 : 0));   /* FSHIFT FCONTROL FALT */
-    for (const ACCEL_ &e : a->e) {
-        bool virt = e.fVirt & 0x01;   /* FVIRTKEY */
-        if (virt && key && e.key == (WORD)m->wParam && (e.fVirt & 0x1C) == mods) {}
-        else if (!virt && chr && e.key == (WORD)m->wParam && (!(e.fVirt & 0x10) || (mods & 0x10))) {}
-        else continue;
-        typedef LRESULT (WINAPI *sm_t)(HWND, UINT, WPARAM, LPARAM);
-        static sm_t sm = u32<sm_t>("SendMessageW");
-        sm(h, m->message == WM_SYSKEYDOWN_ || m->message == WM_SYSCHAR_ ? WM_SYSCOMMAND_ : WM_COMMAND_, (WPARAM)((DWORD)e.cmd | (1u << 16)), 0);
-        return 1;
+    WORD wp = (WORD)m->wParam;
+    int cmd = -1;
+    {   /* the command is picked under the lock, sent without it */
+        tt::ScopedLock l(accel_lock);
+        accel_table *a = get_accel_locked(ha);
+        if (!a) return 0;
+        for (const ACCEL_ &e : a->e) {
+            bool virt = e.fVirt & 0x01;   /* FVIRTKEY */
+            if ((virt && key && e.key == wp && (e.fVirt & 0x1C) == mods) ||
+                (!virt && chr && e.key == wp && (!(e.fVirt & 0x10) || (mods & 0x10)))) { cmd = e.cmd; break; }
+        }
     }
-    return 0;
+    if (cmd < 0) return 0;
+    typedef LRESULT (WINAPI *sm_t)(HWND, UINT, WPARAM, LPARAM);
+    static sm_t sm = u32<sm_t>("SendMessageW");
+    sm(h, m->message == WM_SYSKEYDOWN_ || m->message == WM_SYSCHAR_ ? WM_SYSCOMMAND_ : WM_COMMAND_, (WPARAM)((DWORD)cmd | (1u << 16)), 0);
+    return 1;
 }
 
 /* ------------------------------------------------------------------ smaller pieces */

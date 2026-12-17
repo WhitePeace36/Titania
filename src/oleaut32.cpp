@@ -639,7 +639,7 @@ extern "C" WINAPI HRESULT tt_VariantChangeTypeEx(VARIANT *dst, const VARIANT *sr
             }
         }
         else if (s.vt & VT_ARRAY) hr = DISP_E_TYPEMISMATCH;
-        else if (s.vt == VT_EMPTY) r.bstrVal = tt_SysAllocStringLen(NULL, 0), r.bstrVal[0] = 0;
+        else if (s.vt == VT_EMPTY) r.bstrVal = tt_SysAllocStringLen(NULL, 0);   /* (terminated; NULL: E_OUTOFMEMORY below) */
         else if (s.vt == VT_BOOL && (flags & (VARIANT_ALPHABOOL | VARIANT_LOCALBOOL))) {
             const char *tw = "True", *fw = "False";
             if (flags & VARIANT_LOCALBOOL) local_bool_words(lcid, tw, fw);
@@ -1152,7 +1152,11 @@ static WINAPI HRESULT tt_SafeArrayCopyData(SAFEARRAY *src, SAFEARRAY *dst)
     } else if (src->fFeatures & FADF_VARIANT) {
         for (ULONG64 i = 0; i < n; i++) { VARIANT *d = (VARIANT *)dst->pvData + i; tt_VariantInit(d); HRESULT hr = tt_VariantCopy(d, (VARIANT *)src->pvData + i); if (hr < 0) return hr; }
     } else if (src->fFeatures & FADF_BSTR) {
-        for (ULONG64 i = 0; i < n; i++) { BSTR s = ((BSTR *)src->pvData)[i]; ((BSTR *)dst->pvData)[i] = s ? tt_SysAllocStringByteLen((const char *)s, tt_SysStringByteLen(s)) : NULL; }
+        for (ULONG64 i = 0; i < n; i++) {
+            BSTR s = ((BSTR *)src->pvData)[i];
+            BSTR *d = (BSTR *)dst->pvData + i;
+            if (s && !(*d = tt_SysAllocStringByteLen((const char *)s, tt_SysStringByteLen(s)))) { sa_clear_elements(dst); return E_OUTOFMEMORY; }
+        }
     } else {
         memcpy(dst->pvData, src->pvData, bytes);
         if (src->fFeatures & (FADF_UNKNOWN | FADF_DISPATCH))

@@ -2990,10 +2990,12 @@ struct DispTypeInfoImpl final : ITypeInfo {
         for (const auto &m : methods) {
             if (m.dispid == memid) {
                 UINT n = 0;
-                if (n < cMaxNames) rgbstrNames[n++] = tt_SysAllocString(m.name.c_str());
-                for (const auto &p : m.params) {
-                    if (n >= cMaxNames) break;
-                    rgbstrNames[n++] = tt_SysAllocString(p.name.c_str());
+                for (size_t k = 0; k <= m.params.size() && n < cMaxNames; k++) {
+                    if (!(rgbstrNames[n] = tt_SysAllocString(k ? m.params[k - 1].name.c_str() : m.name.c_str()))) {
+                        while (n) tt_SysFreeString(rgbstrNames[--n]);   /* no silent hole on OOM */
+                        return E_OUTOFMEMORY;
+                    }
+                    n++;
                 }
                 *pcNames = n;
                 return S_OK;

@@ -812,6 +812,8 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     pthread_mutex_lock(&win_lock);
     int i = hwnd_index(h); if (i >= 0 && windows[i] == w) windows[i] = NULL;
     win_unlink(w);
+    free(w->title);   /* readers on other threads hold win_lock; the struct stays, its title (up to 1 MiB) need not */
+    w->title = NULL;
     pthread_mutex_unlock(&win_lock);
     tt_xwin_free(h);
     tt_imm_window_destroyed();

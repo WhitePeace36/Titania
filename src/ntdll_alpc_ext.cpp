@@ -38,6 +38,7 @@ constexpr NTSTATUS ST_BUFFER_TOO_SMALL         = (NTSTATUS)0xC0000023;
 constexpr NTSTATUS ST_OBJECT_TYPE_MISMATCH     = (NTSTATUS)0xC0000024;
 constexpr NTSTATUS ST_OBJECT_NAME_INVALID      = (NTSTATUS)0xC0000033;
 constexpr NTSTATUS ST_PORT_DISCONNECTED        = (NTSTATUS)0xC0000037;
+constexpr NTSTATUS ST_REPLY_MESSAGE_MISMATCH   = (NTSTATUS)0xC000021F;
 constexpr NTSTATUS ST_NOT_SUPPORTED            = (NTSTATUS)0xC00000BB;
 constexpr NTSTATUS ST_NOT_FOUND                = (NTSTATUS)0xC0000225;
 
@@ -162,30 +163,32 @@ static WINAPI NTSTATUS tt_NtReplyWaitReplyPort(HANDLE port_h, PORT_MESSAGE_ *rep
     }
     if (!target) return ST_PORT_DISCONNECTED;
 
+    pthread_mutex_lock(&ch->mu);
+    ch->waiting_replies.insert(mid);   /* before the reply goes: the answer to it may come at once */
+    pthread_mutex_unlock(&ch->mu);
     pthread_mutex_lock(&target->mu);
-    if (target->disconnected) { pthread_mutex_unlock(&target->mu); return ST_PORT_DISCONNECTED; }
-    target->pending_replies[mid] = ch;
-    target->replies[mid] = std::move(m);
-    pthread_cond_broadcast(&target->cv);
+    NTSTATUS sst = target->disconnected ? ST_PORT_DISCONNECTED : ST_OK;
+    if (!sst) {
+        target->pending_replies[mid] = ch;
+        if (target->put_reply(mid, std::move(m))) pthread_cond_broadcast(&target->cv);
+        else { target->pending_replies.erase(mid); sst = ST_REPLY_MESSAGE_MISMATCH; }   /* nobody waits for it there */
+    }
     pthread_mutex_unlock(&target->mu);
 
     pthread_mutex_lock(&ch->mu);
     for (;;) {
         auto it = ch->replies.find(mid);
-        if (it != ch->replies.end()) {
+        if (!sst && it != ch->replies.end()) {
             PortMsg rep = std::move(it->second);
-            ch->replies.erase(it);
-            ch->aborted_replies.erase(mid);
+            ch->stop_waiting(mid);
             pthread_mutex_unlock(&ch->mu);
             return copy_port_msg_out(rep, reply_msg, nullptr);
         }
-        auto ait = ch->aborted_replies.find(mid);
-        if (ait != ch->aborted_replies.end()) {
-            ch->aborted_replies.erase(ait);
+        if (sst || ch->aborted_replies.count(mid) || ch->disconnected) {
+            ch->stop_waiting(mid);
             pthread_mutex_unlock(&ch->mu);
-            return ST_PORT_DISCONNECTED;
+            return sst ? sst : ST_PORT_DISCONNECTED;
         }
-        if (ch->disconnected) { pthread_mutex_unlock(&ch->mu); return ST_PORT_DISCONNECTED; }
         pthread_cond_wait(&ch->cv, &ch->mu);
     }
 }

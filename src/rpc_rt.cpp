@@ -729,7 +729,17 @@ static DWORD binding_connection(Binding *b, const RPC_INTERFACE_ *itf, int *fd, 
         assoc = b->assoc;
     }
     if (!local_address(addr)) { if (*fd >= 0) close(*fd); return RPC_S_SERVER_UNAVAILABLE; }
-    if (*fd < 0) *fd = connect_endpoint(protseq, endpoint, assoc);
+    /* an idle connection says nothing between calls: readable means the server closed it (EOF) or reset it.
+     * Found here, before the request goes, a fresh connection is safe; after it went, the call may have run */
+    while (*fd >= 0) {
+        pollfd pf = { *fd, POLLIN, 0 };
+        if (poll(&pf, 1, 0) == 0) break;   /* quiet: still open */
+        close(*fd);
+        *fd = -1;
+        tt::ScopedLock l(b->lock);
+        if (!b->idle.empty()) { *fd = b->idle.back(); b->idle.pop_back(); }
+    }
+    if (*fd < 0) { *fd = connect_endpoint(protseq, endpoint, assoc); if (reused) *reused = false; }
     return *fd < 0 ? RPC_S_SERVER_UNAVAILABLE : 0;
 }
 
@@ -771,8 +781,8 @@ DWORD tt_rpc_send_receive(void *handle, RPC_MESSAGE_ *msg, DWORD *fault)
         }
         RepHdr r;
         if (!read_all(fd, &r, sizeof r) || r.len < sizeof r || r.len > MAX_MSG || (r.type != T_REPLY && r.type != T_FAULT)) {
-            close(fd);
-            if (reused && attempt == 0) { binding_drain_idle(b.p); continue; }
+            close(fd);   /* never sent again: the server may have run it (calls are at most once, as on Windows) */
+            if (reused) binding_drain_idle(b.p);
             return RPC_S_CALL_FAILED;
         }
         uint32_t plen = r.len - (uint32_t)sizeof r;

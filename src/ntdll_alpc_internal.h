@@ -222,6 +222,7 @@ struct PortChannel {
     std::unordered_map<ULONG, std::weak_ptr<PortChannel>> pending_connects;
     std::unordered_map<ULONG, std::weak_ptr<PortChannel>> pending_replies;
     std::unordered_set<ULONG> aborted_replies;
+    std::unordered_set<ULONG> waiting_replies;   /* message ids a thread waits on here for the reply */
     std::vector<BYTE> connect_reply_data;
 
     /* Extended ALPC state (guarded by mu) */
@@ -234,6 +235,17 @@ struct PortChannel {
     void *iocp_key = nullptr;
     bool has_completion_list = false;
     ULONG concurrency_count = 0;
+
+    /* mu held: a reply is kept only for a thread still waiting for it; one that comes after a timeout or
+     * for an id nobody sent would stay until the port closes (false: STATUS_REPLY_MESSAGE_MISMATCH) */
+    bool put_reply(ULONG mid, PortMsg &&m)
+    {
+        if (!waiting_replies.count(mid)) return false;
+        replies[mid] = std::move(m);
+        return true;
+    }
+    /* mu held: the thread waiting for mid's reply leaves; what is left for it goes too */
+    void stop_waiting(ULONG mid) { waiting_replies.erase(mid); replies.erase(mid); aborted_replies.erase(mid); }
 
     ~PortChannel();
 };

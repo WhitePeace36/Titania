@@ -261,7 +261,9 @@
   used to only sleep: two threads sending to each other deadlocked). `SendMessageTimeout` honours
   the timeout, `SMTO_BLOCK`, `SMTO_NOTIMEOUTIFNOTHUNG` and `SMTO_ABORTIFHUNG` (hung: a sent message
   has waited 5 s in the receiver's queue); a sender that gives up abandons the message (state 2),
-  which still runs unless it is a pointer message of the same process. `PostMessage`,
+  which still runs unless it is a pointer message of the same process. The receiver claims such a
+  pointer message before it runs it (state 5); a sender that times out on a claimed one waits until
+  the handler returns (its buffers are on its stack), then fails with `ERROR_TIMEOUT`. `PostMessage`,
   `SendNotifyMessage`, `SendMessageCallback` (asynchronous: the reply is read by a watcher thread,
   `tt-xwatch`, and the callback queued to the sender as a reply)
   and `HWND_BROADCAST` reach other processes' windows; Titania's internal message numbers are
