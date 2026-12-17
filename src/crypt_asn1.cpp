@@ -2411,7 +2411,7 @@ static WINAPI BOOL tt_CryptDecodeObjectEx(DWORD enc, const char *type, const BYT
         BYTE *b = alloc_fn ? (BYTE *)alloc_fn(need) : (BYTE *)tt_local_alloc(need ? need : 1, true);
         if (!b) { if (len) *len = 0; return fail(14 /* ERROR_OUTOFMEMORY */); }
         if (!run_decoder(cd, d, n, flags, b, need, &need, &err)) {
-            if (free_fn) free_fn(b); else tt_global_free(b);
+            if (!alloc_fn) tt_global_free(b); else if (free_fn) free_fn(b);
             if (len) *len = 0;
             return fail(err);
         }
