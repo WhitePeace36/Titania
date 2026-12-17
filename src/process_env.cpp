@@ -680,7 +680,8 @@ char *tt_unix_to_win(const char *up)
     char dc[PATH_MAX] = "";
     size_t dl = 0;
     if (tt_prefix && *tt_prefix) { snprintf(dc, sizeof dc, "%s/drive_c", tt_prefix); dl = strlen(dc); }
-    char *out = ((char*)malloc(strlen(abs) + 4));
+    char *out = (char *)malloc(strlen(abs) + 4);
+    if (!out) return NULL;
     if (dl && !strncmp(abs, dc, dl) && (abs[dl] == '/' || abs[dl] == 0)) sprintf(out, "C:%s", abs[dl] ? abs + dl : "/");
     else sprintf(out, "Z:%s", abs);
     for (char *c = out; *c; c++) if (*c == '/') *c = '\\';

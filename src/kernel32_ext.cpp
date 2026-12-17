@@ -326,23 +326,19 @@ static WINAPI BOOLEAN tt_CreateSymbolicLinkW(const WCHAR *link, const WCHAR *tar
     if (!link || !target || (flags & ~3u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* bug: a NULL target crashed */
     if (!target[0] || !link[0]) { tt_set_last_error(!link[0] ? ERROR_PATH_NOT_FOUND : ERROR_INVALID_PARAMETER); return FALSE; }
     bool rooted = (target[0] == '\\' || target[0] == '/') && target[1] != '\\' && target[1] != '/';
-    char *tu;
-    if (rooted) {   /* "\x": on the current drive, as RtlDosPathNameToNtPathName_U resolves it; never the raw "\" (the host's /) */
-        extern WCHAR *tt_rtl_full_alloc(const WCHAR *name, size_t *file_off, size_t *raw);   /* rtl_path.cpp */
-        size_t fo;
-        WCHAR *f = tt_rtl_full_alloc(target, &fo, nullptr);
-        bool drive = f && f[0] && f[1] == ':' && f[2] == '\\';
-        tu = drive ? tt_w2u(f, -1) : nullptr;
-        DWORD e = f ? ERROR_INVALID_PARAMETER : ERROR_NOT_ENOUGH_MEMORY;   /* (no drive: a UNC or device current directory) */
-        free(f);
-        if (!drive) { tt_set_last_error(e); return FALSE; }
-    } else tu = tt_w2u(target, -1);
-    if (!tu) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    char *l = w2unix(link), *tu = tt_w2u(target, -1), *t;
+    if (!l) { free(tu); tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
+    if (rooted && tu) {   /* "\x": on the volume that holds the link (Windows, Go's os.Symlink), not the current drive; never the raw "\" (the host's /) */
+        char *lw = tt_unix_to_win(l), *d = lw && lw[0] && lw[1] == ':' ? (char *)malloc(strlen(tu) + 3) : nullptr;
+        if (d) { d[0] = lw[0]; d[1] = ':'; strcpy(d + 2, tu); }
+        free(lw); free(tu);
+        tu = d;
+    }
+    if (!tu) { free(l); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     bool absolute = (tu[0] && tu[1] == ':') || tu[0] == '\\' || tu[0] == '/';
-    char *l = w2unix(link), *t;
     if (absolute) { t = tt_win_to_unix(tu); free(tu); }
     else { t = tu; for (char *p = t; *p; p++) if (*p == '\\') *p = '/'; }
-    if (!l || !t) { free(l); free(t); tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
+    if (!t) { free(l); tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
     int r = symlink(t, l), e = errno;
     free(l); free(t);
     if (r) { tt_set_last_error(e == EEXIST ? ERROR_ALREADY_EXISTS : tt_errno_to_win(e)); return FALSE; }

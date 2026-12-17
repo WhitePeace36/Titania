@@ -423,13 +423,12 @@ tt_object *tt_iocp_new_sink(tt_iocp_sink_fn sink, tt_iocp_unbind_fn unbind)
  * file->port before the change may still post to the old one, so its reference goes with the file */
 static pthread_mutex_t bind_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<std::pair<tt_object *, tt_object *>> &retired_ports() { static std::vector<std::pair<tt_object *, tt_object *>> v; return v; }
-static constexpr uint8_t PORT_RETIRED = 4;   /* port_flags: f has entries there (only its destroy scans them, no global lock) */
 /* sync.cpp object_destroy: a file/socket bound to a port (or bound before) is gone (no completion of it can come any more) */
 void tt_iocp_file_gone(tt_object *file)
 {
     port *p = port_of(file->port);
     if (p && p->unbind) p->unbind(file->port_key);
-    if (!(__atomic_load_n(&file->port_flags, __ATOMIC_ACQUIRE) & PORT_RETIRED)) return;
+    if (!(__atomic_load_n(&file->port_flags, __ATOMIC_ACQUIRE) & TT_PORT_RETIRED)) return;
     std::vector<tt_object *> drop;
     {
         tt::ScopedLock l(bind_lock);
@@ -458,7 +457,7 @@ bool tt_iocp_replace(tt_object *f, tt_object *port_obj, ULONG_PTR key)
             return true;
         }
     v.push_back({ f, old });
-    __atomic_or_fetch(&f->port_flags, PORT_RETIRED, __ATOMIC_RELEASE);
+    __atomic_or_fetch(&f->port_flags, TT_PORT_RETIRED, __ATOMIC_RELEASE);
     return true;
 }
 /* every association of a file with a port (CreateIoCompletionPort, the thread pool's tt_iocp_bind) checks and sets

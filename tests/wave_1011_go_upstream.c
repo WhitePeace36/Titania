@@ -216,6 +216,21 @@ static void test_replace_completion(void)
     CHECK(st == 0, "FileReplaceCompletionInformation(p1) -> %#lx", (unsigned long)st);
     r = WSASend(a, &wb, 1, NULL, 0, &o, NULL);
     CHECK(GetQueuedCompletionStatus(p1, &n, &key, &po, 2000) && key == 7, "packet on the replacing port: key %lu", (unsigned long)key);
+    /* the same port again: only the key changes */
+    ci.key = 8;
+    st = pNtSetInformationFile((HANDLE)a, &io, &ci, sizeof ci, 61);
+    CHECK(st == 0, "FileReplaceCompletionInformation(p1 again) -> %#lx", (unsigned long)st);
+    r = WSASend(a, &wb, 1, NULL, 0, &o, NULL);
+    CHECK(GetQueuedCompletionStatus(p1, &n, &key, &po, 2000) && key == 8, "packet on the same port: key %lu", (unsigned long)key);
+    /* back and forth: p1 -> p2 -> p1 -> p2 retires (a, p1) and (a, p2) a second time (one reference each, freed with a) */
+    for (int i = 0; i < 3; i++) {
+        ci.port = i & 1 ? p1 : p2; ci.key = 10 + i;
+        st = pNtSetInformationFile((HANDLE)a, &io, &ci, sizeof ci, 61);
+        CHECK(st == 0, "FileReplaceCompletionInformation(cycle %d) -> %#lx", i, (unsigned long)st);
+    }
+    r = WSASend(a, &wb, 1, NULL, 0, &o, NULL);
+    CHECK(GetQueuedCompletionStatus(p2, &n, &key, &po, 2000) && key == 12, "packet after the cycle: key %lu", (unsigned long)key);
+    CHECK(!GetQueuedCompletionStatus(p1, &n, &key, &po, 0) && GetLastError() == WAIT_TIMEOUT, "a packet on the retired port");
     /* misuse: a port that is not one */
     ci.port = (HANDLE)a;
     st = pNtSetInformationFile((HANDLE)a, &io, &ci, sizeof ci, 61);
@@ -349,28 +364,11 @@ static void test_dont_reparse(void)
     RemoveDirectoryW(d);
 }
 
-/* ------------------------------------------------------------------ a link to "\": the current drive's root */
-static void test_rooted_symlink(void)
+/* ------------------------------------------------------------------ a link to "\": the root of the link's own drive */
+/* l, created as a link to "\", opens drv (the drive root): same volume and file index */
+static void check_root_link(const WCHAR *l, const WCHAR *drv)
 {
-    WCHAR l[MAX_PATH], q[MAX_PATH], win[MAX_PATH], cur[MAX_PATH], drv[4] = L"?:\\";
-    if (!GetCurrentDirectoryW(MAX_PATH, cur) || cur[1] != L':') return;
-    drv[0] = cur[0];
-    path(l, L"root_link");
-    if (!CreateSymbolicLinkW(l, L"\\", SYMBOLIC_LINK_FLAG_DIRECTORY | 2)) { printf("skip rooted link: %lu\n", GetLastError()); return; }
-    /* the drive's Windows directory, as seen through the link: C:\windows when the current drive is C: */
-    GetWindowsDirectoryW(win, MAX_PATH);
-    if ((win[0] | 0x20) == (cur[0] | 0x20)) {
-        swprintf(q, MAX_PATH, L"%ls%ls", l, win + 2);
-        DWORD a = GetFileAttributesW(q);
-        CHECK(a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY), "%ls: attrs %#lx (want the drive's own windows dir)", q, a);
-    }
-    DWORD a = GetFileAttributesW(l);
-    CHECK(a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_REPARSE_POINT) && (a & FILE_ATTRIBUTE_DIRECTORY), "root_link attrs %#lx", a);
-    CHECK(RemoveDirectoryW(l), "remove the rooted link %lu", GetLastError());
-
-    /* a verbatim link name (Go's fixLongPath): "\" is still the current drive's root (bug: the host's /) */
-    swprintf(l, MAX_PATH, L"\\\\?\\%ls\\root_link_v", g_dir);
-    if (!CreateSymbolicLinkW(l, L"\\", SYMBOLIC_LINK_FLAG_DIRECTORY | 2)) { printf("skip verbatim rooted link: %lu\n", GetLastError()); return; }
+    if (!CreateSymbolicLinkW(l, L"\\", SYMBOLIC_LINK_FLAG_DIRECTORY | 2)) { printf("skip rooted link %ls: %lu\n", l, GetLastError()); return; }
     HANDLE hl = open_dir(l), hd = open_dir(drv);
     BY_HANDLE_FILE_INFORMATION il, id;
     CHECK(hl != INVALID_HANDLE_VALUE && hd != INVALID_HANDLE_VALUE && GetFileInformationByHandle(hl, &il) && GetFileInformationByHandle(hd, &id) &&
@@ -378,7 +376,29 @@ static void test_rooted_symlink(void)
           "%ls -> not %ls (err %lu)", l, drv, GetLastError());
     if (hl != INVALID_HANDLE_VALUE) CloseHandle(hl);
     if (hd != INVALID_HANDLE_VALUE) CloseHandle(hd);
-    CHECK(RemoveDirectoryW(l), "remove the verbatim rooted link %lu", GetLastError());
+    DWORD a = GetFileAttributesW(l);
+    CHECK(a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_REPARSE_POINT) && (a & FILE_ATTRIBUTE_DIRECTORY), "%ls attrs %#lx", l, a);
+    CHECK(RemoveDirectoryW(l), "remove the rooted link %ls: %lu", l, GetLastError());
+}
+static void test_rooted_symlink(void)
+{
+    WCHAR l[MAX_PATH], old[MAX_PATH], other[4] = L"?:\\", drv[4] = L"?:\\";
+    if (g_dir[1] != L':' || !GetCurrentDirectoryW(MAX_PATH, old)) return;
+    drv[0] = g_dir[0];
+    path(l, L"root_link");
+    check_root_link(l, drv);
+    /* a verbatim link name (Go's fixLongPath): still its drive's root (bug: the host's /) */
+    swprintf(l, MAX_PATH, L"\\\\?\\%ls\\root_link_v", g_dir);
+    check_root_link(l, drv);
+    /* the current directory on another drive (a program started from a host directory: Z:): the link's drive, not
+     * the current one (bug: Z:\, the host's /) */
+    DWORD m = GetLogicalDrives();
+    for (int i = 0; i < 26 && other[0] == L'?'; i++)
+        if ((m >> i & 1) && (L'A' + i) != (g_dir[0] & ~0x20) && SetCurrentDirectoryW((WCHAR[]){ (WCHAR)(L'A' + i), L':', L'\\', 0 })) other[0] = (WCHAR)(L'A' + i);
+    if (other[0] == L'?') { printf("skip rooted link from another drive: none\n"); return; }
+    path(l, L"root_link_o");
+    check_root_link(l, drv);
+    CHECK(SetCurrentDirectoryW(old), "restore the current directory %lu", GetLastError());
 }
 
 /* ------------------------------------------------------------------ "C:name": the drive's current directory */

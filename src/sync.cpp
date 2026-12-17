@@ -118,7 +118,7 @@ static void object_destroy(tt_object *o)
         free(o->u.key.pend);
     }
     if (o->port) { tt_iocp_file_gone(o); tt_object_release(o->port); }
-    else if (__atomic_load_n(&o->port_flags, __ATOMIC_RELAXED) & 4 /* iocp.cpp PORT_RETIRED: FileReplaceCompletionInformation took ports off it */) tt_iocp_file_gone(o);
+    else if (__atomic_load_n(&o->port_flags, __ATOMIC_RELAXED) & TT_PORT_RETIRED /* FileReplaceCompletionInformation took ports off it (iocp.cpp) */) tt_iocp_file_gone(o);
     if (o->sh) tt_shobj_destroy(o);
     free(o->sd);
     free(o->name);
