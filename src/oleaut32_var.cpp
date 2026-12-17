@@ -1277,7 +1277,7 @@ static HRESULT dec_add_sub(const DECIMAL_ *a, const DECIMAL_ *b, bool subtract, 
     } else {
         int c = ma.cmp(mb);
         if (c == 0) {
-            /* a zero sum: the sign of the operand with the larger scale; with equal scales the left one's (x64)
+            /* a zero sum: the sign of the operand with the smaller scale; with equal scales the left one's (x64)
              * or the right one's (x86) */
             bool zneg = (a->scale != b->scale) ? (a->scale > b->scale ? bneg : aneg)
 #if defined(__i386__)

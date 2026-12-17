@@ -2077,7 +2077,8 @@ static WINAPI BOOL tt_GetFileInformationByHandle(HANDLE h, BY_HANDLE_FILE_INFORM
     uint64_t sz = S_ISDIR(st.st_mode) ? 0 : (uint64_t)st.st_size;
     fi->dwVolumeSerialNumber = tt_fp::volume_serial(st.st_dev, fd, fp); fi->nFileSizeHigh = (DWORD)(sz >> 32); fi->nFileSizeLow = (DWORD)sz;
     extern bool tt_share_delete_pending(tt_object *o, nlink_t nlink);
-    fi->nNumberOfLinks = (DWORD)st.st_nlink - (st.st_nlink && tt_share_delete_pending(o.get(), st.st_nlink) ? 1u : 0u);   /* a delete-pending name no longer counts */
+    nlink_t nlink = S_ISDIR(st.st_mode) ? 1 : st.st_nlink;
+    fi->nNumberOfLinks = (DWORD)nlink - (nlink && tt_share_delete_pending(o.get(), nlink) ? 1u : 0u);   /* a delete-pending name no longer counts */
     fi->nFileIndexHigh = (DWORD)(st.st_ino >> 32); fi->nFileIndexLow = (DWORD)st.st_ino;
     return TRUE;
 }
@@ -2223,8 +2224,9 @@ static WINAPI BOOL tt_GetFileInformationByHandleEx(HANDLE h, int cls, void *buf,
         *(DWORD *)(b + 32) = attrs_from_stat(&st, fp) | rp;
     } else if (cls == 1 && size >= 24) {   /* FileStandardInfo */
         uint8_t *b = ((uint8_t*)buf);
-        extern bool tt_share_delete_pending(tt_object *o, nlink_t nlink); bool dp = tt_share_delete_pending(o.get(), st.st_nlink);
-        *(LONGLONG *)b = (st.st_blocks * 512); *(LONGLONG *)(b + 8) = st.st_size; *(DWORD *)(b + 16) = (DWORD)st.st_nlink - (dp && st.st_nlink ? 1u : 0u);
+        nlink_t nlink = S_ISDIR(st.st_mode) ? 1 : st.st_nlink;
+        extern bool tt_share_delete_pending(tt_object *o, nlink_t nlink); bool dp = tt_share_delete_pending(o.get(), nlink);
+        *(LONGLONG *)b = (st.st_blocks * 512); *(LONGLONG *)(b + 8) = st.st_size; *(DWORD *)(b + 16) = (DWORD)nlink - (dp && nlink ? 1u : 0u);
         b[20] = dp; b[21] = S_ISDIR(st.st_mode);
     } else if ((cls == 2 || cls == 24) && size >= 8) { /* FileNameInfo / FileNormalizedNameInfo */
         char *wp = fp ? tt_unix_to_win(fp) : strdup("\\");
