@@ -3129,3 +3129,10 @@ src/user32_geom.cpp       ^wave_1076_wine_conf_advapi_user\b
 src/user32_events.cpp     ^wave_1076_wine_conf_advapi_user\b
 src/user32_ui_ext.cpp     ^wave_1076_wine_conf_advapi_user\b
 src/user32.cpp            ^wave_1076_wine_conf_advapi_user\b
+# wave_1082: Wine conformance setupapi/msi/cabinet/winspool: FCI iCabinet, MSI validations, winspool A sizes/devmode/server, WoW64 driver models
+tests/wave_1082_wine_conf_setup_msi_dlg.c ^wave_1082_wine_conf_setup_msi_dlg\b
+src/cabinet.cpp           ^wave_1082_wine_conf_setup_msi_dlg\b
+src/msi_db.cpp            ^wave_1082_wine_conf_setup_msi_dlg\b
+src/winspool.cpp          ^wave_1082_wine_conf_setup_msi_dlg\b
+src/winspool_ext.cpp      ^wave_1082_wine_conf_setup_msi_dlg\b
+src/devenum.cpp           ^wave_1082_wine_conf_setup_msi_dlg\b

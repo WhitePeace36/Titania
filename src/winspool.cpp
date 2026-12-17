@@ -688,6 +688,14 @@ static BOOL open_printer(const WCHAR *name, HANDLE *out, const printer_defaults_
 {
     if (!out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     *out = nullptr;
+    if (name && name[0] == '\\' && name[1] == '\\') {   /* "\\<this computer>": the local server; "\\<this computer>\<printer>" */
+        UI("kernel32", GetComputerNameW, BOOL (WINAPI *)(WCHAR *, DWORD *));
+        WCHAR cn[64]; DWORD n = 64;
+        size_t k = 0;
+        while (name[2 + k] && name[2 + k] != '\\') k++;
+        if (GetComputerNameW_ && GetComputerNameW_(cn, &n) && k == n && same_name(tt_wstr(cn, n), tt_wstr(name + 2, k).c_str()))
+            name = name[2 + k] ? name + 3 + k : nullptr;
+    }
     prn_handle *h = new prn_handle();
     if (!name) h->server = true;   /* the local print server (Win11 26100: "" is no printer name, 1801) */
     else {
@@ -738,22 +746,22 @@ struct packer {
     bool wide;
     packer(void *b, DWORD n, size_t structs, bool w) : buf((uint8_t *)b), cb(n), tail(structs), wide(w) { need = structs; }
     bool fits() const { return buf && need <= cb; }
+    /* the A functions report and need the W layout's size (Windows converts the W result in place;
+       Outlook 2003 sizes EnumPrintersA's buffer by EnumPrintersW): an A string takes its W slot */
     void *str(const tt_wstr &s)
     {
-        size_t off = need, n;
+        size_t off = need + (need & 1), n = (s.size() + 1) * 2;
         std::string a;
-        if (wide) n = (s.size() + 1) * 2;
-        else { a = to_acp(s); n = a.size() + 1; }
-        if (wide && off & 1) off++;
-        need = off + n;
+        if (!wide) a = to_acp(s);
+        need = off + (a.size() + 1 > n ? a.size() + 1 : n);   /* UTF-8 ACP: 3 bytes per BMP char */
         if (!fits()) return nullptr;
-        if (wide) memcpy(buf + off, s.c_str(), n); else memcpy(buf + off, a.c_str(), n);
+        if (wide) memcpy(buf + off, s.c_str(), n); else memcpy(buf + off, a.c_str(), a.size() + 1);
         return buf + off;
     }
     void *devmode(const tt_devmodew *dm)
     {
         size_t off = (need + sizeof(void *) - 1) & ~(sizeof(void *) - 1), n = wide ? sizeof(tt_devmodew) : sizeof(tt_devmodea);
-        need = off + n;
+        need = off + sizeof(tt_devmodew);
         if (!fits()) return nullptr;
         if (wide) memcpy(buf + off, dm, n);
         else { tt_devmodea a; tt_devmode_w_to_a(dm, &a); memcpy(buf + off, &a, n); }
@@ -1115,18 +1123,32 @@ static WINAPI LONG tt_AdvancedDocumentPropertiesW(HWND w, HANDLE h, LPWSTR name,
 {
     return document_properties(w, h, name, out, in, DM_IN_PROMPT | DM_OUT_BUFFER | (in ? DM_IN_BUFFER : 0), true) == 1 ? 1 : 0;
 }
-static WINAPI BOOL tt_IsValidDevmodeW(const void *dm, size_t size)
+/* Windows: dmSize covers dmFields and every field dmFields flags, dmSize + dmDriverExtra fits in 'size' */
+template <class D> static BOOL valid_devmode(const void *p, size_t size)
 {
-    const tt_devmodew *d = (const tt_devmodew *)dm;
-    return d && size >= offsetof(tt_devmodew, dmFields) + 4 && d->dmSize >= offsetof(tt_devmodew, dmFormName) && d->dmSize <= sizeof(tt_devmodew) &&
-           (size_t)d->dmSize + d->dmDriverExtra <= size;
+#define END(f) (offsetof(D, f) + sizeof(D::f))
+    static const struct { DWORD flag; size_t end; } fields[] = {
+        { 0x1, END(dmOrientation) }, { 0x2, END(dmPaperSize) }, { 0x4, END(dmPaperLength) }, { 0x8, END(dmPaperWidth) },
+        { 0x10, END(dmScale) }, { 0x20 /* POSITION */, END(dmPaperWidth) }, { 0x40 /* NUP */, END(dmNup) },
+        { 0x80 /* DISPLAYORIENTATION */, END(dmCopies) }, { 0x100, END(dmCopies) }, { 0x200, END(dmDefaultSource) },
+        { 0x400, END(dmPrintQuality) }, { 0x800, END(dmColor) }, { 0x1000, END(dmDuplex) }, { 0x2000, END(dmYResolution) },
+        { 0x4000, END(dmTTOption) }, { 0x8000, END(dmCollate) }, { 0x10000, END(dmFormName) }, { 0x20000, END(dmLogPixels) },
+        { 0x40000, END(dmBitsPerPel) }, { 0x80000, END(dmPelsWidth) }, { 0x100000, END(dmPelsHeight) },
+        { 0x200000 /* DISPLAYFLAGS */, END(dmNup) }, { 0x400000, END(dmDisplayFrequency) }, { 0x800000, END(dmICMMethod) },
+        { 0x1000000, END(dmICMIntent) }, { 0x2000000, END(dmMediaType) }, { 0x4000000, END(dmDitherType) },
+        { 0x8000000, END(dmPanningWidth) }, { 0x10000000, END(dmPanningHeight) },
+        { 0x20000000 /* DISPLAYFIXEDOUTPUT */, END(dmPrintQuality) },
+    };
+    if (!p || size < END(dmFields)) return FALSE;
+#undef END
+    D d{};
+    memcpy(&d, p, offsetof(D, dmFields) + sizeof(DWORD));   /* the header only: the caller's block may be shorter */
+    if (d.dmSize < offsetof(D, dmFields) + sizeof(DWORD) || (size_t)d.dmSize + d.dmDriverExtra > size) return FALSE;
+    for (const auto &f : fields) if ((d.dmFields & f.flag) && d.dmSize < f.end) return FALSE;
+    return TRUE;
 }
-static WINAPI BOOL tt_IsValidDevmodeA(const void *dm, size_t size)
-{
-    const tt_devmodea *d = (const tt_devmodea *)dm;
-    return d && size >= offsetof(tt_devmodea, dmFields) + 4 && d->dmSize >= offsetof(tt_devmodea, dmFormName) && d->dmSize <= sizeof(tt_devmodea) &&
-           (size_t)d->dmSize + d->dmDriverExtra <= size;
-}
+static WINAPI BOOL tt_IsValidDevmodeW(const void *dm, size_t size) { return valid_devmode<tt_devmodew>(dm, size); }
+static WINAPI BOOL tt_IsValidDevmodeA(const void *dm, size_t size) { return valid_devmode<tt_devmodea>(dm, size); }
 
 /* ---- DeviceCapabilities */
 static int device_caps(const WCHAR *device, WORD cap, void *out, const void *devmode, bool wide)

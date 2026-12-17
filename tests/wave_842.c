@@ -124,7 +124,11 @@ static void test_db_sql(void)
     CHECKR(MsiViewFetch(hv, &hr2), ERROR_SUCCESS); /* wrapped around */
     sz = sizeof(buf); CHECKR(MsiRecordGetStringA(hr2, 2, buf, &sz), ERROR_SUCCESS);
     CHECK(strcmp(buf, "one") == 0);
-    /* Validate duplicate PK -> MOREDATA returns required size & consumes error (Windows db.c:9345-9375) */
+    /* Validate duplicate PK -> MOREDATA returns required size & consumes error (Windows db.c:9345-9375);
+     * the validations need a _Validation table (Win11 26100: ERROR_FUNCTION_FAILED without one) */
+    CHECKR(MsiViewModify(hv, MSIMODIFY_VALIDATE_NEW, hr2), ERROR_FUNCTION_FAILED);
+    CHECKR(run_sql(hdb, "CREATE TABLE `_Validation` (`Table` CHAR(32) NOT NULL, `Column` CHAR(32) NOT NULL, "
+                        "`Nullable` CHAR(4) NOT NULL PRIMARY KEY `Table`, `Column`)"), ERROR_SUCCESS);
     CHECKR(MsiViewModify(hv, MSIMODIFY_VALIDATE_NEW, hr2), ERROR_INVALID_DATA);
     sz = 1;
     CHECK(MsiViewGetErrorA(hv, buf, &sz) == MSIDBERROR_MOREDATA);

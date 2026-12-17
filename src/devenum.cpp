@@ -4344,7 +4344,8 @@ static void scan_inf_for_drivers(const std::string &inf_win_path, DWORD type, bo
             if (!strcasecmp(dev_compats[i].c_str(), id.c_str())) { is_hwid = false; return 1000 + (int)i; }
         return -1;
     };
-    const char *my_arch = TT_64 ? "ntamd64" : "ntx86";
+    /* drivers are the OS's: a 32-bit process is WoW64 here (x86-64 only), which matches .NTamd64 models (Windows) */
+    const char *my_arch = "ntamd64";
     INFCONTEXT_ mc{};
     if (ffl(hinf, s_mfg, NULL, &mc)) {
         do {
