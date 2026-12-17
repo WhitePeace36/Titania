@@ -293,10 +293,16 @@ def run(cmd, cwd, log, timeout, env=None):
 
 def rmtree(path):
     """shutil.rmtree for what a crashed or killed test left: 0555 dirs and read-only files (on Windows the
-    read-only attribute) are made writable on the first error; symlinks are removed, never followed"""
+    read-only attribute) are made writable on the first error; symlinks and NTFS junctions are removed, never
+    followed"""
+    def is_link(p):     # os.path.isjunction: 3.12+; os.walk and chmod follow junctions, shutil.rmtree does not
+        return os.path.islink(p) or getattr(os.path, 'isjunction', lambda _: False)(p)
+
     def writable(p):
-        if not os.path.islink(p):
+        if not is_link(p):
             os.chmod(p, 0o700 if os.path.isdir(p) else 0o600)
+        elif os.chmod in os.supports_follow_symlinks:     # a read-only junction (Windows, 3.13+): the link itself
+            os.chmod(p, 0o600, follow_symlinks=False)
 
     def retry(fn, p, _):
         if not os.path.lexists(p):
@@ -304,10 +310,11 @@ def rmtree(path):
         if p != path:       # unlinking needs a writable parent; never touch the parent of PATH itself
             writable(os.path.dirname(p))
         writable(p)
-        if os.path.isdir(p) and not os.path.islink(p):     # unlistable or not empty: all of it, then again
+        if os.path.isdir(p) and not is_link(p):     # unlistable or not empty: all of it, then again
             for root, dirs, files in os.walk(p):    # top-down: a dir is made listable before os.walk enters it
                 for x in dirs + files:
                     writable(os.path.join(root, x))
+                dirs[:] = [x for x in dirs if not is_link(os.path.join(root, x))]   # never enter a junction
             shutil.rmtree(p)
         else:
             fn(p)
@@ -621,13 +628,22 @@ def cmd_selftest(_):
         open(os.path.join(k, 'ro', 'objects', 'f'), 'w').close()
         open(os.path.join(d, 'keep', 'g'), 'w').close()
         os.chmod(os.path.join(k, 'ro', 'objects', 'f'), 0o444)
+        # links out of the tree (on Windows read-only junctions onto a read-only file): removed, targets left as they are
+        for x in ('link', 'none/link'):
+            if os.name != 'nt':
+                os.symlink(os.path.join(d, 'keep'), os.path.join(k, x))
+            else:
+                import _winapi
+                _winapi.CreateJunction(os.path.join(d, 'keep'), os.path.join(k, x))
+                if os.chmod in os.supports_follow_symlinks:
+                    os.chmod(os.path.join(k, x), 0o444, follow_symlinks=False)
+        os.chmod(os.path.join(d, 'keep', 'g'), 0o444)
         for x in ('ro/objects', 'ro', 'none'):
             os.chmod(os.path.join(k, x), 0o555 if x != 'none' else 0)
-        if os.name != 'nt':
-            os.symlink(os.path.join(d, 'keep'), os.path.join(k, 'link'))
         rmtree(k)
         rmtree(k)       # gone: no error
         assert not os.path.lexists(k) and os.path.isfile(os.path.join(d, 'keep', 'g'))
+        assert not os.stat(os.path.join(d, 'keep', 'g')).st_mode & 0o200, 'rmtree followed a link'
         assert fresh_workdir(d, 'k') == k and os.listdir(k) == []
     wf = os.path.join(ROOT, '.github', 'workflows', 'win-probe-reactos.yml')
     if os.path.isfile(wf):
