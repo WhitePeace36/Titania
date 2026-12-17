@@ -716,7 +716,8 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         L->spans = spans;
         UINT32 n = len();
         Analysis a; AnalysisSink sink; sink.a = &a;
-        a.text = &text; a.para_dir = (UINT32)fd.reading; a.locale = &fd.locale;
+        /* the analyzer's bidi takes BOTTOM_TO_TOP as RTL; a layout's bottom-to-top lines are LTR text turned (rtl_para) */
+        a.text = &text; a.para_dir = rtl_para() ? 1 : 0; a.locale = &fd.locale;
         a.script.assign(n, { 0, 0 }); a.level.assign(n, rtl_para() ? 1 : 0); a.breaks.assign(n, {});
         IDWriteTextAnalyzer *an = NULL;
         dwrite_create_text_analyzer((void **)&an);

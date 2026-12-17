@@ -239,8 +239,9 @@ static void test_d2d(void)
     if (D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &IID_ID2D1Factory, NULL, (void **)&f) != S_OK || !f) { CHECK(0, "d2d factory"); return; }
     IWICImagingFactory_CreateBitmap(g_wic, 16, 16, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &wb);
     D2D1_RENDER_TARGET_PROPERTIES p = { D2D1_RENDER_TARGET_TYPE_DEFAULT, { DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED }, 0, 0, 0, 0 };
-    if (wb) ID2D1Factory_CreateWicBitmapRenderTarget(f, wb, &p, &rt);
-    CHECK(rt != NULL, "wic render target");
+    HRESULT hr = wb ? ID2D1Factory_CreateWicBitmapRenderTarget(f, wb, &p, &rt) : E_FAIL;
+    if (hr == D2DERR_NO_HARDWARE_DEVICE) printf("skip d2d: no DXVK d3d11.dll on TITANIA_DLL_PATH\n");   /* Titania's D2D1 runs on D3D11 */
+    else CHECK(rt != NULL, "wic render target %08lx", (unsigned long)hr);
     if (rt) {
         D2D1_TAG t1 = 5, t2 = 5;
         /* Flush outside BeginDraw: wrong state, tags zero */
