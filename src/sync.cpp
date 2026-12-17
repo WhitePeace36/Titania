@@ -20,6 +20,7 @@
 #include <sys/timerfd.h>
 #include <sys/uio.h>
 #include "nt_due.h"
+#include "nt_hook_call.h"
 #include "proclist.h"
 #include <unistd.h>
 #include <errno.h>
@@ -322,7 +323,7 @@ int tt_handle_enum(HANDLE *out, int max, bool inheritable_only)
 extern DWORD tt_set_last_nt_error(NTSTATUS s);
 static __attribute__((noinline)) WINAPI BOOL close_handle_via_nt(void *fn, HANDLE h)
 {
-    NTSTATUS st = ((NTSTATUS (WINAPI *)(HANDLE))fn)(h);
+    NTSTATUS st = tt_hooked_nt(fn, h);
     if (st < 0) { tt_set_last_nt_error(st); return FALSE; }
     return TRUE;
 }

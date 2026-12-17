@@ -1,6 +1,7 @@
 /* file_lock.cpp: byte-range locks (LockFile/LockFileEx, NtLockFile), the session hint page (split from file.cpp) */
 #include "file_internal.h"
 #include "nt_io.h"
+#include "nt_hook_call.h"
 #include <sys/vfs.h>
 #include <limits>
 
@@ -677,7 +678,6 @@ static BOOL unlock_range(HANDLE h, uint64_t off, uint64_t len, ULONG key = 0)
 static uint64_t u64(DWORD lo, DWORD hi) { return (uint64_t)hi << 32 | lo; }
 static __attribute__((noinline)) WINAPI BOOL lock_file_via_nt(void *fn, HANDLE h, uint64_t off, uint64_t len, bool excl, bool block, OVERLAPPED *o)
 {
-    typedef NTSTATUS (WINAPI *nt_lf_t)(HANDLE, HANDLE, void *, void *, IO_STATUS_BLOCK_ *, LONGLONG *, LONGLONG *, ULONG, BOOLEAN, BOOLEAN);
     struct sc_t { IO_STATUS_BLOCK_ io; LONGLONG off, len; };
     tt::GuestScratch<sc_t> sc;
     if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
@@ -686,20 +686,19 @@ static __attribute__((noinline)) WINAPI BOOL lock_file_via_nt(void *fn, HANDLE h
     void *apc_ctx = (o && !((uintptr_t)o->hEvent & 1)) ? o : NULL;
     IO_STATUS_BLOCK_ *iop = o ? (IO_STATUS_BLOCK_ *)o : &sc->io;
     if (o) o->Internal = 0x103 /* STATUS_PENDING */;
-    NTSTATUS st = ((nt_lf_t)fn)(h, ev, NULL, apc_ctx, iop, &sc->off, &sc->len, 0, block ? FALSE : TRUE, excl ? TRUE : FALSE);
+    NTSTATUS st = tt_hooked_nt(fn, h, ev, NULL, apc_ctx, iop, &sc->off, &sc->len, 0, block ? FALSE : TRUE, excl ? TRUE : FALSE);
     if (st == (NTSTATUS)0x103) { tt_set_last_error(ERROR_IO_PENDING); return FALSE; }
     if (st < 0) { tt_set_last_nt_error(st); return FALSE; }
     return TRUE;
 }
 static __attribute__((noinline)) WINAPI BOOL unlock_file_via_nt(void *fn, HANDLE h, uint64_t off, uint64_t len, OVERLAPPED *o)
 {
-    typedef NTSTATUS (WINAPI *nt_uf_t)(HANDLE, IO_STATUS_BLOCK_ *, LONGLONG *, LONGLONG *, ULONG);
     struct sc_t { IO_STATUS_BLOCK_ io; LONGLONG off, len; };
     tt::GuestScratch<sc_t> sc;
     if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     sc->off = (LONGLONG)off; sc->len = (LONGLONG)len;
     IO_STATUS_BLOCK_ *iop = o ? (IO_STATUS_BLOCK_ *)o : &sc->io;
-    NTSTATUS st = ((nt_uf_t)fn)(h, iop, &sc->off, &sc->len, 0);
+    NTSTATUS st = tt_hooked_nt(fn, h, iop, &sc->off, &sc->len, 0);
     if (st < 0) { tt_set_last_nt_error(st); return FALSE; }
     return TRUE;
 }

@@ -14,6 +14,7 @@
 #include "com_moniker.h"
 #include "sxs_com.h"
 #include "orpc.h"
+#include "nt_hook_call.h"
 #include "istream.h"
 #include "nls.h"
 #include <initializer_list>
@@ -1957,7 +1958,6 @@ static __attribute__((noinline)) WINAPI BOOL fsctl_via_nt(void *fn, HANDLE h, DW
 {
     struct iosb_t { union { NTSTATUS Status; void *Pointer; }; ULONG_PTR Information; };
     struct ov_t { ULONG_PTR Internal, InternalHigh; DWORD Off, OffHi; HANDLE hEvent; };
-    typedef NTSTATUS (WINAPI *nt_fsctl_t)(HANDLE, HANDLE, void *, void *, iosb_t *, ULONG, void *, ULONG, void *, ULONG);
     if (r && !tt_mem_writable(r, sizeof(DWORD))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     tt::GuestScratch<iosb_t> sc;
     if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
@@ -1966,12 +1966,11 @@ static __attribute__((noinline)) WINAPI BOOL fsctl_via_nt(void *fn, HANDLE h, DW
     void *apc_ctx = (ovp && !((uintptr_t)ovp->hEvent & 1)) ? ovp : NULL;
     iosb_t *iop = ovp ? (iosb_t *)ovp : sc.get();
     if (ovp) ovp->Internal = 0x103 /* STATUS_PENDING */;
-    NTSTATUS st = ((nt_fsctl_t)fn)(h, ev, NULL, apc_ctx, iop, c, i, in, o, on);
+    NTSTATUS st = tt_hooked_nt(fn, h, ev, NULL, apc_ctx, iop, c, i, in, o, on);
     if (st == (NTSTATUS)0x103) {
         if (ovp) { tt_set_last_error(ERROR_IO_PENDING); return FALSE; }
-        typedef NTSTATUS (WINAPI *wfso_t)(HANDLE, BOOLEAN, void *);
         static void *s_wfso;
-        if (auto wfso = (wfso_t)tt_ntdll_export_in_image(&s_wfso, "NtWaitForSingleObject")) wfso(h, FALSE, NULL);
+        if (void *wfso = tt_ntdll_export_in_image(&s_wfso, "NtWaitForSingleObject")) tt_hooked_nt(wfso, h, FALSE, NULL);
         st = sc->Status;
     }
     if (st < 0) {

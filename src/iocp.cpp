@@ -26,6 +26,7 @@
 #include "nt_internal.h"
 #include "nt_due.h"
 #include "nt_io.h"
+#include "nt_hook_call.h"
 #include "hid.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -1060,8 +1061,7 @@ static __attribute__((noinline)) WINAPI BOOL cancel_io_via_nt(void *fn, HANDLE h
     struct iosb_t { union { NTSTATUS Status; void *Pointer; }; ULONG_PTR Information; };
     tt::GuestScratch<iosb_t> io;
     if (!io) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    NTSTATUS st = ex ? ((NTSTATUS (WINAPI *)(HANDLE, void *, iosb_t *))fn)(h, ov, io.get())
-                     : ((NTSTATUS (WINAPI *)(HANDLE, iosb_t *))fn)(h, io.get());
+    NTSTATUS st = ex ? tt_hooked_nt(fn, h, ov, io.get()) : tt_hooked_nt(fn, h, io.get());
     if (st < 0) { tt_set_last_nt_error(st); return FALSE; }
     return TRUE;
 }

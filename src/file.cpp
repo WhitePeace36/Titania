@@ -9,6 +9,7 @@
 #include "nt_io.h"
 #include "file_internal.h"
 #include "nt_internal.h"
+#include "nt_hook_call.h"
 #include <sys/uio.h>
 #include <sys/ioctl.h>
 #include <linux/fs.h>
@@ -598,7 +599,6 @@ static __attribute__((noinline)) WINAPI HANDLE create_file_via_nt(void *fn, cons
     if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     typedef NTSTATUS (WINAPI *d2n_t)(const WCHAR *, UNICODE_STRING *, WCHAR **, void *);
     typedef void (WINAPI *fus_t)(UNICODE_STRING *);
-    typedef NTSTATUS (WINAPI *nt_cf_t)(HANDLE *, DWORD, oa_t *, IO_STATUS_BLOCK_ *, LONGLONG *, ULONG, ULONG, ULONG, ULONG, void *, ULONG);
     static void *s_d2n, *s_fus;
     auto d2n = (d2n_t)tt_cached_builtin(&s_d2n, "ntdll", "RtlDosPathNameToNtPathName_U_WithStatus");
     auto fus = (fus_t)tt_cached_builtin(&s_fus, "ntdll", "RtlFreeUnicodeString");
@@ -632,7 +632,7 @@ static __attribute__((noinline)) WINAPI HANDLE create_file_via_nt(void *fn, cons
         sc->sqos = { 12, flags >> 16 & 3, (BYTE)(flags & 0x00040000u ? 1 : 0), (BYTE)(flags & 0x00080000u ? 1 : 0), {} };
         sc->oa.SecurityQualityOfService = &sc->sqos;
     }
-    NTSTATUS st = ((nt_cf_t)fn)(&sc->h, nt_acc, &sc->oa, &sc->io, NULL, flags & 0x7FFFu, share, nt_disps[disp], opts, NULL, 0);
+    NTSTATUS st = tt_hooked_nt(fn, &sc->h, nt_acc, &sc->oa, &sc->io, NULL, flags & 0x7FFFu, share, nt_disps[disp], opts, NULL, 0);
     fus(&sc->nt_name);
     if (st < 0) { tt_set_last_nt_error(st); return INVALID_HANDLE_VALUE; }
     if ((disp == CREATE_ALWAYS && (sc->io.Information == 3 /* FILE_OVERWRITTEN */ || sc->io.Information == 1 /* FILE_OPENED */)) ||
@@ -1041,7 +1041,6 @@ static BOOL file_read(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov
 }
 static __attribute__((noinline)) WINAPI BOOL rw_file_via_nt(void *fn, HANDLE h, void *buf, DWORD len, DWORD *got, OVERLAPPED *ov, bool write)
 {
-    typedef NTSTATUS (WINAPI *nt_rw_t)(HANDLE, HANDLE, void *, void *, IO_STATUS_BLOCK_ *, void *, ULONG, LONGLONG *, ULONG *);
     struct sc_t { IO_STATUS_BLOCK_ io; LONGLONG off; };
     tt::GuestScratch<sc_t> sc;
     if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
@@ -1050,7 +1049,7 @@ static __attribute__((noinline)) WINAPI BOOL rw_file_via_nt(void *fn, HANDLE h, 
         HANDLE ev = (HANDLE)((uintptr_t)ov->hEvent & ~(uintptr_t)1);
         void *apc_ctx = ((uintptr_t)ov->hEvent & 1) ? NULL : ov;
         sc->off = (LONGLONG)(((uint64_t)ov->OffsetHigh << 32) | ov->Offset);
-        NTSTATUS st = ((nt_rw_t)fn)(h, ev, NULL, apc_ctx, (IO_STATUS_BLOCK_ *)ov, buf, len, &sc->off, NULL);
+        NTSTATUS st = tt_hooked_nt(fn, h, ev, NULL, apc_ctx, (IO_STATUS_BLOCK_ *)ov, buf, len, &sc->off, NULL);
         if (st == (NTSTATUS)0x103) { tt_set_last_error(ERROR_IO_PENDING); return FALSE; }
         if (st < 0) {
             if (got && ((ULONG)st >> 30) == 2 /* warning, e.g. STATUS_BUFFER_OVERFLOW */) *got = (DWORD)ov->InternalHigh;
@@ -1060,11 +1059,10 @@ static __attribute__((noinline)) WINAPI BOOL rw_file_via_nt(void *fn, HANDLE h, 
         if (got) *got = (DWORD)ov->InternalHigh;
         return TRUE;
     }
-    NTSTATUS st = ((nt_rw_t)fn)(h, NULL, NULL, NULL, &sc->io, buf, len, NULL, NULL);
+    NTSTATUS st = tt_hooked_nt(fn, h, NULL, NULL, NULL, &sc->io, buf, len, NULL, NULL);
     if (st == (NTSTATUS)0x103) {
-        typedef NTSTATUS (WINAPI *wfso_t)(HANDLE, BOOLEAN, void *);
         static void *s_wfso;
-        if (auto wfso = (wfso_t)tt_ntdll_export_in_image(&s_wfso, "NtWaitForSingleObject")) wfso(h, FALSE, NULL);
+        if (void *wfso = tt_ntdll_export_in_image(&s_wfso, "NtWaitForSingleObject")) tt_hooked_nt(wfso, h, FALSE, NULL);
         st = sc->io.Status;
     }
     if (!write && st == (NTSTATUS)0xC0000011 /* STATUS_END_OF_FILE */) {
@@ -1350,14 +1348,13 @@ static BOOL scatter_gather(HANDLE h, FILE_SEGMENT_ELEMENT_ *seg, DWORD n, DWORD 
 static __attribute__((noinline)) WINAPI BOOL scatter_gather_via_nt(void *fn, HANDLE h, FILE_SEGMENT_ELEMENT_ *seg, DWORD n, DWORD *reserved, OVERLAPPED *ov)
 {
     if (!ov || reserved) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    typedef NTSTATUS (WINAPI *nt_sg_t)(HANDLE, HANDLE, void *, void *, IO_STATUS_BLOCK_ *, FILE_SEGMENT_ELEMENT_ *, ULONG, LONGLONG *, ULONG *);
     tt::GuestScratch<LONGLONG> off;
     if (!off) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     *off.get() = (LONGLONG)(((uint64_t)ov->OffsetHigh << 32) | ov->Offset);
     ov->Internal = 0x103 /* STATUS_PENDING */;
     HANDLE ev = (HANDLE)((uintptr_t)ov->hEvent & ~(uintptr_t)1);
     void *apc_ctx = ((uintptr_t)ov->hEvent & 1) ? NULL : ov;
-    NTSTATUS st = ((nt_sg_t)fn)(h, ev, NULL, apc_ctx, (IO_STATUS_BLOCK_ *)ov, seg, n, off.get(), NULL);
+    NTSTATUS st = tt_hooked_nt(fn, h, ev, NULL, apc_ctx, (IO_STATUS_BLOCK_ *)ov, seg, n, off.get(), NULL);
     if (st == (NTSTATUS)0x103) { tt_set_last_error(ERROR_IO_PENDING); return FALSE; }
     if (st < 0) { tt_set_last_nt_error(st); return FALSE; }
     return TRUE;
@@ -1636,11 +1633,9 @@ static __attribute__((noinline)) WINAPI BOOL set_fp_via_nt(HANDLE h, LONGLONG di
 {
     if (method > 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (newpos && !tt_mem_writable(newpos, sizeof *newpos)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    typedef NTSTATUS (WINAPI *nt_qif_t)(HANDLE, IO_STATUS_BLOCK_ *, void *, ULONG, int);
-    typedef NTSTATUS (WINAPI *nt_sif_t)(HANDLE, IO_STATUS_BLOCK_ *, void *, ULONG, int);
     static void *s_qif, *s_sif;
-    auto qif = (nt_qif_t)tt_ntdll_export_in_image(&s_qif, "NtQueryInformationFile");
-    auto sif = (nt_sif_t)tt_ntdll_export_in_image(&s_sif, "NtSetInformationFile");
+    void *qif = tt_ntdll_export_in_image(&s_qif, "NtQueryInformationFile");
+    void *sif = tt_ntdll_export_in_image(&s_sif, "NtSetInformationFile");
     if (!qif || !sif) { tt_set_last_error(ERROR_INVALID_FUNCTION); return FALSE; }
     struct stdi_t { LONGLONG Alloc, EndOfFile; ULONG Links; BYTE DelPend, IsDir, Pad[2]; };
     struct sc_t { IO_STATUS_BLOCK_ io; LONGLONG pos; stdi_t stdi; };
@@ -1648,18 +1643,18 @@ static __attribute__((noinline)) WINAPI BOOL set_fp_via_nt(HANDLE h, LONGLONG di
     if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     LONGLONG target = dist;
     if (method == 1 /* FILE_CURRENT */) {
-        NTSTATUS st = qif(h, &sc->io, &sc->pos, sizeof(LONGLONG), 14 /* FilePositionInformation */);
+        NTSTATUS st = tt_hooked_nt(qif, h, &sc->io, &sc->pos, sizeof(LONGLONG), 14 /* FilePositionInformation */);
         if (st < 0) { tt_set_last_nt_error(st); return FALSE; }
         target = sc->pos + dist;
     } else if (method == 2 /* FILE_END */) {
-        NTSTATUS st = qif(h, &sc->io, &sc->stdi, sizeof(stdi_t), 5 /* FileStandardInformation */);
+        NTSTATUS st = tt_hooked_nt(qif, h, &sc->io, &sc->stdi, sizeof(stdi_t), 5 /* FileStandardInformation */);
         if (st < 0) { tt_set_last_nt_error(st); return FALSE; }
         target = sc->stdi.EndOfFile + dist;
     }
     if (target < 0) { tt_set_last_error(131 /* ERROR_NEGATIVE_SEEK */); return FALSE; }
     if (!(method == 1 && dist == 0)) {
         sc->pos = target;
-        NTSTATUS st = sif(h, &sc->io, &sc->pos, sizeof(LONGLONG), 14 /* FilePositionInformation */);
+        NTSTATUS st = tt_hooked_nt(sif, h, &sc->io, &sc->pos, sizeof(LONGLONG), 14 /* FilePositionInformation */);
         if (st < 0) { tt_set_last_nt_error(st); return FALSE; }
     }
     if (newpos) *newpos = target;
@@ -1694,12 +1689,11 @@ static WINAPI DWORD tt_SetFilePointer(HANDLE h, LONG lo, LONG *hi, DWORD method)
 static __attribute__((noinline)) WINAPI BOOL get_fsize_via_nt(void *fn, HANDLE h, LONGLONG *sz)
 {
     if (!sz || !tt_mem_writable(sz, sizeof(*sz))) { tt_set_last_error(sz ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER); return FALSE; }
-    typedef NTSTATUS (WINAPI *nt_qif_t)(HANDLE, IO_STATUS_BLOCK_ *, void *, ULONG, int);
     struct stdi_t { LONGLONG Alloc, EndOfFile; ULONG Links; BYTE DelPend, IsDir, Pad[2]; };
     struct sc_t { IO_STATUS_BLOCK_ io; stdi_t stdi; };
     tt::GuestScratch<sc_t> sc;
     if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    NTSTATUS st = ((nt_qif_t)fn)(h, &sc->io, &sc->stdi, sizeof(stdi_t), 5 /* FileStandardInformation */);
+    NTSTATUS st = tt_hooked_nt(fn, h, &sc->io, &sc->stdi, sizeof(stdi_t), 5 /* FileStandardInformation */);
     if (st < 0) { tt_set_last_nt_error(st); return FALSE; }
     *sz = sc->stdi.EndOfFile;
     return TRUE;
@@ -1896,11 +1890,10 @@ static WINAPI DWORD tt_GetFileSize(HANDLE h, DWORD *hi)
 }
 static __attribute__((noinline)) WINAPI DWORD get_ftype_via_nt(void *fn, HANDLE h)
 {
-    typedef NTSTATUS (WINAPI *nt_qvi_t)(HANDLE, IO_STATUS_BLOCK_ *, void *, ULONG, int);
     struct sc_t { IO_STATUS_BLOCK_ io; ULONG dev_type, chars; };
     tt::GuestScratch<sc_t> sc;
     if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
-    NTSTATUS st = ((nt_qvi_t)fn)(h, &sc->io, &sc->dev_type, 8, 4 /* FileFsDeviceInformation */);
+    NTSTATUS st = tt_hooked_nt(fn, h, &sc->io, &sc->dev_type, 8, 4 /* FileFsDeviceInformation */);
     if (st < 0) { tt_set_last_nt_error(st); return 0; }
     switch (sc->dev_type) {
     case 2: case 7: case 8: case 0x24: return 1;                    /* CD_ROM / DISK / DISK_FILE_SYSTEM / FILE_SYSTEM -> FILE_TYPE_DISK */
@@ -1928,10 +1921,9 @@ static WINAPI DWORD tt_GetFileType(HANDLE h)
 }
 static __attribute__((noinline)) WINAPI BOOL flush_via_nt(void *fn, HANDLE h)
 {
-    typedef NTSTATUS (WINAPI *nt_fb_t)(HANDLE, IO_STATUS_BLOCK_ *);
     tt::GuestScratch<IO_STATUS_BLOCK_> io;
     if (!io) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    NTSTATUS st = ((nt_fb_t)fn)(h, io.get());
+    NTSTATUS st = tt_hooked_nt(fn, h, io.get());
     if (st < 0) { tt_set_last_nt_error(st); return FALSE; }
     return TRUE;
 }
@@ -1966,18 +1958,16 @@ static WINAPI BOOL tt_FlushFileBuffers(HANDLE h)
 }
 static __attribute__((noinline)) WINAPI BOOL set_eof_via_nt(HANDLE h)
 {
-    typedef NTSTATUS (WINAPI *nt_qif_t)(HANDLE, IO_STATUS_BLOCK_ *, void *, ULONG, int);
-    typedef NTSTATUS (WINAPI *nt_sif_t)(HANDLE, IO_STATUS_BLOCK_ *, void *, ULONG, int);
     static void *s_qif, *s_sif;
-    auto qif = (nt_qif_t)tt_ntdll_export_in_image(&s_qif, "NtQueryInformationFile");
-    auto sif = (nt_sif_t)tt_ntdll_export_in_image(&s_sif, "NtSetInformationFile");
+    void *qif = tt_ntdll_export_in_image(&s_qif, "NtQueryInformationFile");
+    void *sif = tt_ntdll_export_in_image(&s_sif, "NtSetInformationFile");
     if (!qif || !sif) { tt_set_last_error(ERROR_INVALID_FUNCTION); return FALSE; }
     struct sc_t { IO_STATUS_BLOCK_ io; LONGLONG pos; };
     tt::GuestScratch<sc_t> sc;
     if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    NTSTATUS st = qif(h, &sc->io, &sc->pos, sizeof(LONGLONG), 14 /* FilePositionInformation */);
+    NTSTATUS st = tt_hooked_nt(qif, h, &sc->io, &sc->pos, sizeof(LONGLONG), 14 /* FilePositionInformation */);
     if (st < 0) { tt_set_last_nt_error(st); return FALSE; }
-    st = sif(h, &sc->io, &sc->pos, sizeof(LONGLONG), 20 /* FileEndOfFileInformation */);
+    st = tt_hooked_nt(sif, h, &sc->io, &sc->pos, sizeof(LONGLONG), 20 /* FileEndOfFileInformation */);
     if (st < 0) { tt_set_last_nt_error(st); return FALSE; }
     return TRUE;
 }
@@ -2095,12 +2085,10 @@ typedef struct { DWORD dwFileAttributes; FILETIME ftCreationTime, ftLastAccessTi
 static __attribute__((noinline)) WINAPI BOOL get_finfo_via_nt(void *fn, HANDLE h, BY_HANDLE_FILE_INFORMATION *fi)
 {
     if (!fi || !tt_mem_writable(fi, sizeof(*fi))) { tt_set_last_error(fi ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER); return FALSE; }
-    typedef NTSTATUS (WINAPI *nt_qif_t)(HANDLE, IO_STATUS_BLOCK_ *, void *, ULONG, int);
-    typedef NTSTATUS (WINAPI *nt_qvi_t)(HANDLE, IO_STATUS_BLOCK_ *, void *, ULONG, int);
     struct sc_t { IO_STATUS_BLOCK_ io; uint8_t all[128]; uint8_t vol[64]; };
     tt::GuestScratch<sc_t> sc;
     if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    NTSTATUS st = ((nt_qif_t)fn)(h, &sc->io, sc->all, sizeof(sc->all), 18 /* FileAllInformation */);
+    NTSTATUS st = tt_hooked_nt(fn, h, &sc->io, sc->all, sizeof(sc->all), 18 /* FileAllInformation */);
     if (st < 0 && st != (NTSTATUS)0x80000005 /* STATUS_BUFFER_OVERFLOW */) { tt_set_last_nt_error(st); return FALSE; }
     /* FileAllInformation: Basic(0..39: Creation,LastAccess,LastWrite,Change,Attrs), Standard(40..63: Alloc,Eof,Links,Del,Dir), Internal(64..71: Index) */
     uint64_t cr, la, lw, eof, ino; DWORD attrs, links; BYTE is_dir;
@@ -2110,8 +2098,8 @@ static __attribute__((noinline)) WINAPI BOOL get_finfo_via_nt(void *fn, HANDLE h
     if (is_dir) eof = 0;
     DWORD serial = 0;
     static void *s_qvi;
-    if (auto qvi = (nt_qvi_t)tt_ntdll_export_in_image(&s_qvi, "NtQueryVolumeInformationFile")) {
-        NTSTATUS vst = qvi(h, &sc->io, sc->vol, sizeof(sc->vol), 1 /* FileFsVolumeInformation */);
+    if (void *qvi = tt_ntdll_export_in_image(&s_qvi, "NtQueryVolumeInformationFile")) {
+        NTSTATUS vst = tt_hooked_nt(qvi, h, &sc->io, sc->vol, sizeof(sc->vol), 1 /* FileFsVolumeInformation */);
         if (vst >= 0 || vst == (NTSTATUS)0x80000005) memcpy(&serial, sc->vol + 8, 4);
     }
     fi->dwFileAttributes = attrs;
@@ -2171,14 +2159,13 @@ static bool ft_to_timespec(const FILETIME *f, struct timespec *t)
 }
 static __attribute__((noinline)) WINAPI BOOL set_ftime_via_nt(void *fn, HANDLE h, const FILETIME *c, const FILETIME *a, const FILETIME *w)
 {
-    typedef NTSTATUS (WINAPI *nt_sif_t)(HANDLE, IO_STATUS_BLOCK_ *, void *, ULONG, int);
     struct fbasic_t { int64_t Creation, LastAccess, LastWrite, Change; DWORD Attributes, Pad; };
     struct sc_t { IO_STATUS_BLOCK_ io; fbasic_t fb; };
     tt::GuestScratch<sc_t> sc;
     if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     auto put = [](const FILETIME *f) -> int64_t { return f ? (int64_t)(((uint64_t)f->dwHighDateTime << 32) | f->dwLowDateTime) : 0; };
     sc->fb.Creation = put(c); sc->fb.LastAccess = put(a); sc->fb.LastWrite = put(w);
-    NTSTATUS st = ((nt_sif_t)fn)(h, &sc->io, &sc->fb, sizeof(fbasic_t), 4 /* FileBasicInformation */);
+    NTSTATUS st = tt_hooked_nt(fn, h, &sc->io, &sc->fb, sizeof(fbasic_t), 4 /* FileBasicInformation */);
     if (st < 0) { tt_set_last_nt_error(st); return FALSE; }
     return TRUE;
 }
@@ -2210,10 +2197,9 @@ static __attribute__((noinline)) WINAPI BOOL get_finfo_ex_via_nt(void *fn, HANDL
     default: return -1;
     }
     if (!buf || !tt_mem_writable(buf, size)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    typedef NTSTATUS (WINAPI *nt_qif_t)(HANDLE, IO_STATUS_BLOCK_ *, void *, ULONG, int);
     tt::GuestScratch<IO_STATUS_BLOCK_> io;
     if (!io) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    NTSTATUS st = ((nt_qif_t)fn)(h, io.get(), buf, size, nt_cls);
+    NTSTATUS st = tt_hooked_nt(fn, h, io.get(), buf, size, nt_cls);
     if (st == (NTSTATUS)0x80000005 /* STATUS_BUFFER_OVERFLOW */) { tt_set_last_error(ERROR_MORE_DATA); return FALSE; }
     if (st < 0) { tt_set_last_nt_error(st); return FALSE; }
     if (cls == 7 /* FileStreamInfo */ && io->Information == 0) { tt_set_last_error(38 /* ERROR_HANDLE_EOF */); return FALSE; }
@@ -2222,12 +2208,11 @@ static __attribute__((noinline)) WINAPI BOOL get_finfo_ex_via_nt(void *fn, HANDL
 static __attribute__((noinline)) WINAPI BOOL get_dir_info_via_nt(void *fn, HANDLE h, int cls, void *buf, DWORD size)
 {
     if (!buf || !tt_mem_writable(buf, size)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    typedef NTSTATUS (WINAPI *qdf_t)(HANDLE, HANDLE, void *, void *, void *, void *, ULONG, int, BOOLEAN, void *, BOOLEAN);
     tt::GuestScratch<IO_STATUS_BLOCK_> io;
     if (!io) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     int nt_cls = (cls == 10 || cls == 11) ? 37 : cls >= 19 ? 60 : 2;
     BOOLEAN restart = (cls == 11 || cls == 15 || cls == 20) ? TRUE : FALSE;
-    NTSTATUS st = ((qdf_t)fn)(h, NULL, NULL, NULL, io.get(), buf, size, nt_cls, FALSE, NULL, restart);
+    NTSTATUS st = tt_hooked_nt(fn, h, NULL, NULL, NULL, io.get(), buf, size, nt_cls, FALSE, NULL, restart);
     if (st) { set_file_err(nt_error(st), st); return FALSE; }
     return TRUE;
 }
@@ -2366,7 +2351,6 @@ static WINAPI BOOL tt_SetFileInformationByHandle(HANDLE h, int cls, void *buf, D
     NTSTATUS st;
     static void *s_sif;
     void *nt_sif = tt_ntdll_hooked(&s_sif, "NtSetInformationFile");
-    typedef NTSTATUS (WINAPI *nt_sif_t)(HANDLE, IO_STATUS_BLOCK_ *, void *, ULONG, int);
     if (nt == 10 || nt == 65) {
         const size_t P = sizeof(void *);   /* FILE_RENAME_INFO: flags, RootDirectory at P, FileNameLength at 2P, FileName at 2P+4 */
         if (size < 2 * P + 4 || *(DWORD *)((uint8_t *)buf + 2 * P) > size - (2 * P + 4)) { tt_set_last_error(ERROR_BAD_LENGTH); return FALSE; }
@@ -2392,7 +2376,7 @@ static WINAPI BOOL tt_SetFileInformationByHandle(HANDLE h, int cls, void *buf, D
             memcpy(ri, buf, 2 * P);
             *(DWORD *)(ri + 2 * P) = (DWORD)name.size() * 2;
             memcpy(ri + 2 * P + 4, name.data(), name.size() * 2);
-            st = ((nt_sif_t)nt_sif)(h, gio.get(), ri, (ULONG)rsz, nt);
+            st = tt_hooked_nt(nt_sif, h, gio.get(), ri, (ULONG)rsz, nt);
             tt_heap_free(ri);
         } else {
             std::vector<uint8_t> ri(rsz);
@@ -2404,7 +2388,7 @@ static WINAPI BOOL tt_SetFileInformationByHandle(HANDLE h, int cls, void *buf, D
     } else if (nt_sif) {
         tt::GuestScratch<IO_STATUS_BLOCK_> gio;
         if (!gio) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-        st = ((nt_sif_t)nt_sif)(h, gio.get(), buf, size, nt);
+        st = tt_hooked_nt(nt_sif, h, gio.get(), buf, size, nt);
     } else st = tt_nt_set_info_file_internal(h, &io, buf, size, nt);
     if (st) { set_file_err(nt_error(st), st); return FALSE; }
     return TRUE;

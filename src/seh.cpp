@@ -2791,8 +2791,9 @@ static size_t append_code_addr(char *buf, size_t n, size_t p, uintptr_t a)   /* 
     p = crash_append_hex(buf, n, p, (uint64_t)(a - (uintptr_t)loc.base));
     return crash_append_str(buf, n, p, ")");
 }
-static void log_icb_fault(const EXCEPTION_RECORD *rec, uintptr_t rsp, const void *cb)
+static void log_icb_fault(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, const void *cb)
 {
+    uintptr_t rsp = (uintptr_t)ctx->Rsp;
     static uint64_t seen[TT_ICB_LOG_LINES];
     static int full;
     uintptr_t pc = (uintptr_t)rec->ExceptionAddress;
@@ -2811,18 +2812,39 @@ static void log_icb_fault(const EXCEPTION_RECORD *rec, uintptr_t rsp, const void
     p = crash_append_hex(buf, sizeof buf, p, rec->ExceptionCode);
     p = crash_append_str(buf, sizeof buf, p, " at");
     p = append_code_addr(buf, sizeof buf, p, pc);
+    size_t ret = 0;
+    bool exec_ret = false;
     if (av) {
         ULONG_PTR kind = rec->ExceptionInformation[0];
         p = crash_append_str(buf, sizeof buf, p, kind == 8 ? ", execute at 0x" : kind == 1 ? ", write to 0x" : ", read of 0x");
         p = crash_append_hex(buf, sizeof buf, p, (uint64_t)rec->ExceptionInformation[1]);
-        size_t ret;
         if (kind == 8 && tt_peek_word((const size_t *)rsp, &ret)) {
+            exec_ret = true;
             p = crash_append_str(buf, sizeof buf, p, ", [rsp]");
             p = append_code_addr(buf, sizeof buf, p, ret);
         }
     }
     p = crash_append_str(buf, sizeof buf, p, ": to the instrumentation callback 0x");
     p = crash_append_hex(buf, sizeof buf, p, (uint64_t)(uintptr_t)cb);
+    crash_write_line(tt_process::tt_log_fd_cached(), buf, p);
+    if (!exec_ret) return;
+    /* an execute fault (not a reserved page): the call that jumped there, i.e. the 16 bytes before [rsp], and its operands */
+    p = crash_append_str(buf, sizeof buf, 0, "  bytes before [rsp]:");
+    for (uintptr_t a = ret - 16; a < ret; a += 8) {
+        size_t w;
+        if (!tt_peek_word((const size_t *)a, &w)) { p = crash_append_str(buf, sizeof buf, p, " ??"); continue; }
+        for (int i = 0; i < 8; i++) { p = crash_append_str(buf, sizeof buf, p, " "); p = crash_append_hex2(buf, sizeof buf, p, (uint8_t)(w >> 8 * i)); }
+    }
+    static const char *const names[] = { "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
+                                         "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15" };
+    const DWORD64 gp[16] = { ctx->Rax, ctx->Rcx, ctx->Rdx, ctx->Rbx, ctx->Rsp, ctx->Rbp, ctx->Rsi, ctx->Rdi,
+                             ctx->R8, ctx->R9, ctx->R10, ctx->R11, ctx->R12, ctx->R13, ctx->R14, ctx->R15 };
+    for (int i = 0; i < 16; i++) {
+        p = crash_append_str(buf, sizeof buf, p, i ? " " : "; ");
+        p = crash_append_str(buf, sizeof buf, p, names[i]);
+        p = crash_append_str(buf, sizeof buf, p, "=");
+        p = crash_append_hex(buf, sizeof buf, p, gp[i]);
+    }
     crash_write_line(tt_process::tt_log_fd_cached(), buf, p);
 }
 static __thread bool ac_reported;   /* this thread had its one #AC exception */
@@ -3343,7 +3365,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     uc->uc_mcontext.gregs[REG_RSP] = (greg_t)&ff->ctx;
     uc->uc_mcontext.gregs[REG_RIP] = (greg_t)kued;
     if (cb && rec->ExceptionAddress != cb) {
-        if (__builtin_expect(tt_debug, 0)) log_icb_fault(rec, (uintptr_t)ff->ctx.Rsp, cb);
+        if (__builtin_expect(tt_debug, 0)) log_icb_fault(rec, &ff->ctx, cb);
         /* Windows x64 KiExceptionExit uses iretq (sets R10 = kued, RIP = cb; preserves RCX). */
         uc->uc_mcontext.gregs[REG_R10] = (greg_t)kued;
         uc->uc_mcontext.gregs[REG_RIP] = (greg_t)cb;

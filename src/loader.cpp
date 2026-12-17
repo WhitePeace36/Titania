@@ -1026,14 +1026,16 @@ static __attribute__((noinline)) void trace_hooked_route(void **slot, const char
     }
     uint8_t b[16] = {};   /* (fault-safe: a hook may sit at the end of a thunk) */
     for (size_t i = 0; i < sizeof b; i += sizeof(size_t)) { size_t w = 0; tt_peek_word((const size_t *)(at + i), &w); memcpy(b + i, &w, sizeof w); }
-    size_t to = 0;
-    int32_t d; memcpy(&d, b + (b[0] == 0xE9 ? 1 : 2), 4);
-    if (b[0] == 0xE9) to = (size_t)(at + 5 + d);
+    size_t to = 0, k = 0;
+    while (k < 4 && (b[k] == 0x90 || b[k] == 0x66)) k++;   /* nop / operand-size padding: Denuvo's "90 E9 rel32" */
+    const uint8_t *c = b + k, *pc = at + k;
+    int32_t d; memcpy(&d, c + (c[0] == 0xE9 ? 1 : 2), 4);
+    if (c[0] == 0xE9) to = (size_t)(pc + 5 + d);
 #ifdef __x86_64__
-    else if (b[0] == 0xFF && b[1] == 0x25 && !tt_peek_word((const size_t *)(at + 6 + d), &to)) to = 0;   /* jmp [rip + d] */
-    else if ((b[0] == 0x48 && b[1] == 0xB8) || (b[0] == 0x49 && b[1] == 0xBB)) memcpy(&to, b + 2, 8);   /* mov rax/r11, imm64; jmp */
+    else if (c[0] == 0xFF && c[1] == 0x25 && !tt_peek_word((const size_t *)(pc + 6 + d), &to)) to = 0;   /* jmp [rip + d] */
+    else if ((c[0] == 0x48 && c[1] == 0xB8) || (c[0] == 0x49 && c[1] == 0xBB)) memcpy(&to, c + 2, 8);   /* mov rax/r11, imm64; jmp */
 #else
-    else if (b[0] == 0xFF && b[1] == 0x25 && !tt_peek_word((const size_t *)(uintptr_t)(uint32_t)d, &to)) to = 0;   /* jmp [abs32] */
+    else if (c[0] == 0xFF && c[1] == 0x25 && !tt_peek_word((const size_t *)(uintptr_t)(uint32_t)d, &to)) to = 0;   /* jmp [abs32] */
 #endif
     tt_log("ntdll!%s is hooked at %p (%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x, to %p): Win32 calls go "
            "through it\n", name, (const void *)at, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12],
@@ -1127,7 +1129,8 @@ enum : uint32_t {
     NT_BODY_VEH_OFF     = 0x220,  /* x64 in-image VEH call trampoline with .pdata/.xdata (27 bytes) */
     K32_BODY_BTIT_OFF   = 0x40,   /* x64 in-image kernel32!BaseThreadInitThunk frame trampoline with .pdata/.xdata (33 bytes) */
     K32_BODY_DISP_OFF   = 0x80,   /* x64 in-image kernel32!GetProcAddress shared dispatch stub (12 bytes) */
-    NT_UNWIND_RESERVE   = 100u,   /* x64 .rdata tail reserved for synthetic UNWIND_INFO records (100 bytes used) */
+    KB_RAISE_NTCALL_OFF = 0x40,   /* kernelbase raise page: call trampoline to program-hooked ntdll exports (x64: .pdata/.xdata) */
+    NT_UNWIND_RESERVE   = 108u,   /* x64 .rdata tail reserved for synthetic UNWIND_INFO records (108 bytes used) */
     NT_KUED_CALL_OFF    = 0x29,   /* x64 KiUserExceptionDispatcher E8 rel32 call offset */
     NT_KUED_LEN         = 0x30,   /* x64 KiUserExceptionDispatcher total bytes (fits in 0x40 slot) */
     NT_DATA_WOW64_OFF   = 0x10,   /* i386 ntdll!Wow64Transition pointer in .data page */
@@ -1146,6 +1149,46 @@ enum : uint32_t {
 };
 static_assert(U32_DATA_KCB_OFF + TT_U32_KCB_COUNT * sizeof(void *) == 0x1000u, "user32 KernelCallbackTable fits in .data page");
 void **tt_u32_kcb_table = nullptr;
+/* WINAPI uintptr_t kb_ntcall(void *fn, const uintptr_t args[11]): calls fn(args[0..10]) from kernelbase's .text, as
+ * Windows' kernelbase calls ntdll: a program's hook on an ntdll export (ARC Raiders' runtime.dll on NtCreateFile) sees
+ * a return address in a listed MEM_IMAGE module whose .pdata unwinds to the Win32 caller, never Titania's ELF.
+ * Always 11 arguments (the most an Nt* takes); the frame pointer restores the stack whatever the callee pops. */
+#ifdef __x86_64__
+static const uint8_t kb_ntcall_code[] = {
+    0x55,                               /* push rbp */
+    0x48, 0x89, 0xE5,                   /* mov rbp, rsp (prolog end: 4) */
+    0x48, 0x83, 0xE4, 0xF0,             /* and rsp, -16 (inline hooks may enter misaligned) */
+    0x48, 0x83, 0xEC, 0x60,             /* sub rsp, 0x60 (shadow 0x20 + 7 stack args + pad) */
+    0x49, 0x89, 0xCA,                   /* mov r10, rcx (fn) */
+    0x49, 0x89, 0xD3,                   /* mov r11, rdx (args) */
+#define KB_ARG(d) 0x49, 0x8B, 0x43, d, 0x48, 0x89, 0x44, 0x24, d   /* mov rax, [r11 + d]; mov [rsp + d], rax */
+    KB_ARG(0x20), KB_ARG(0x28), KB_ARG(0x30), KB_ARG(0x38), KB_ARG(0x40), KB_ARG(0x48), KB_ARG(0x50),
+#undef KB_ARG
+    0x49, 0x8B, 0x0B,                   /* mov rcx, [r11] */
+    0x49, 0x8B, 0x53, 0x08,             /* mov rdx, [r11 + 8] */
+    0x4D, 0x8B, 0x43, 0x10,             /* mov r8, [r11 + 16] */
+    0x4D, 0x8B, 0x4B, 0x18,             /* mov r9, [r11 + 24] */
+    0x41, 0xFF, 0xD2,                   /* call r10 */
+    0x48, 0x8D, 0x65, 0x00,             /* lea rsp, [rbp] */
+    0x5D,                               /* pop rbp */
+    0xC3,                               /* ret */
+};
+#else
+static const uint8_t kb_ntcall_code[] = {
+    0x55,                               /* push ebp */
+    0x89, 0xE5,                         /* mov ebp, esp */
+    0x8B, 0x55, 0x0C,                   /* mov edx, [ebp + 12] (args) */
+    0xB9, 0x0B, 0x00, 0x00, 0x00,       /* mov ecx, 11 */
+    0xFF, 0x74, 0x8A, 0xFC,             /* 1: push dword [edx + ecx*4 - 4] */
+    0x49,                               /* dec ecx */
+    0x75, 0xF9,                         /* jnz 1b */
+    0xFF, 0x55, 0x08,                   /* call [ebp + 8] (fn) */
+    0xC9,                               /* leave */
+    0xC2, 0x08, 0x00,                   /* ret 8 */
+};
+#endif
+constexpr uint32_t KB_NTCALL_LEN = sizeof kb_ntcall_code;
+void *tt_kb_nt_call_pc = nullptr;   /* src/nt_hook_call.h: kernelbase's mapped kb_ntcall_code, once placed */
 static_assert(NT_DATA_UNIXCALL_OFF + 8 <= NT_DATA_FLTUSED_OFF, "__wine_unix_call_dispatcher fits before _fltused");
 static_assert(NT_DATA_INITBLK_OFF + sizeof(PS_SYSTEM_DLL_INIT_BLOCK) <= NT_DATA_PTRS_OFF, "nt_body_ptrs past LdrSystemDllInitBlock");
 struct TT_USER32_WNDMSG {
@@ -2154,7 +2197,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
         if (dir) memcpy(dir + (funcs - at), funcs_arr, 4u * num_funcs);
         if (disk_sum) pe_sum_at(sum, funcs, funcs_arr, 4u * num_funcs);
 #ifdef __x86_64__
-        /* Synthetic x64 UNWIND_INFO records at L.unwind_rva (100 bytes <= NT_UNWIND_RESERVE):
+        /* Synthetic x64 UNWIND_INFO records at L.unwind_rva (108 bytes <= NT_UNWIND_RESERVE):
          *  +0  (4B): leaf (no stack alloc)
          *  +4  (8B): NT_BODY_TLS_OFF (PrologSize=19: UWOP_ALLOC_SMALL 0x20 @19, UWOP_PUSH_NONVOL RBX @1)
          *  +12 (8B): NT_BODY_ENTRY_OFF / RtlUserThreadStart / KiRaiseUserExceptionDispatcher (PrologSize=4: UWOP_ALLOC_SMALL 0x48 @4)
@@ -2165,8 +2208,9 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
          *             the APC's CONTEXT, instrcb.cpp tt_instr_kiuser_call)
          *  +52 (8B): KiUserCallbackDispatcher (Windows': UWOP_ALLOC_SMALL 0x28, UWOP_PUSH_MACHFRAME)
          *  +60 (40B): NT_BODY_VEH_OFF (PrologSize=12: FrameRegister=RBP, UWOP_SET_FPREG + 8x UWOP_SAVE_NONVOL
-         *             restoring RBX/RSI/RDI/R12-R15/RBP from fault_frame.ctx at frame + 8) */
-        static const uint8_t unwind_tbl[100] = {
+         *             restoring RBX/RSI/RDI/R12-R15/RBP from fault_frame.ctx at frame + 8)
+         *  +100 (8B): KB_RAISE_NTCALL_OFF (PrologSize=4: FrameRegister=RBP, UWOP_SET_FPREG @4, UWOP_PUSH_NONVOL RBP @1) */
+        static const uint8_t unwind_tbl[108] = {
             0x01, 0x00, 0x00, 0x00,
             0x01, 0x13, 0x02, 0x00, 0x13, 0x32, 0x01, 0x30,
             0x01, 0x04, 0x01, 0x00, 0x04, 0x82, 0x00, 0x00,
@@ -2185,6 +2229,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
             0x08, 0xF4, 31, 0x00,   /* R15: (8 + 0xF0) / 8 */
             0x08, 0x54, 21, 0x00,   /* RBP: (8 + 0xA0) / 8 */
             0x00, 0x00,
+            0x01, 0x04, 0x02, 0x05, 0x04, 0x03, 0x01, 0x50,
         };
         static_assert(sizeof unwind_tbl <= NT_UNWIND_RESERVE, "unwind_tbl fits NT_UNWIND_RESERVE");
         if (L.unwind_rva) {
@@ -2192,7 +2237,10 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
             if (disk_sum) pe_sum_at(sum, L.unwind_rva, unwind_tbl, sizeof unwind_tbl);
         }
         /* Remaining .text code regions in strictly ascending RVA order: raise, nt_body, kernel32 body. */
-        if (L.raise) pdata_add(L.raise_rva, L.raise_rva + 1u);
+        if (L.raise) {
+            pdata_add(L.raise_rva, L.raise_rva + 1u);
+            pdata_add(L.raise_rva + KB_RAISE_NTCALL_OFF, L.raise_rva + KB_RAISE_NTCALL_OFF + KB_NTCALL_LEN, L.unwind_rva + 100u);
+        }
         if (L.nt_body) {
             pdata_add(L.nt_body_rva + NT_BODY_UTS_OFF,    L.nt_body_rva + NT_BODY_UTS_OFF + NT_BODY_JMP + 6u, L.unwind_rva + 12u);
             pdata_add(L.nt_body_rva + NT_BODY_TPW_OFF,    L.nt_body_rva + NT_BODY_TPW_OFF + NT_BODY_JMP + 6u);
@@ -2960,7 +3008,8 @@ static void u32_kcb_code(uint8_t *at)
 #endif
     memcpy(at, code, sizeof code);
 }
-/* the code of the page after kernelbase's thunks: where RaiseException raises from */
+/* the code of the page after kernelbase's thunks: where RaiseException raises from, and (KB_RAISE_NTCALL_OFF)
+ * kb_ntcall_code */
 static void raise_page_code(uint8_t *at)
 {
     memset(at, 0xCC, 0x1000);
@@ -2970,6 +3019,8 @@ static void raise_page_code(uint8_t *at)
     static const uint8_t code[] = { 0x55, 0x89, 0xE5, 0xC9, 0xC2, 0x10, 0x00 };   /* push ebp; mov ebp,esp; leave; ret $16 */
     memcpy(at, code, sizeof(code));
 #endif
+    static_assert(KB_RAISE_NTCALL_OFF + KB_NTCALL_LEN <= 0x1000, "kb_ntcall_code fits the raise page");
+    memcpy(at + KB_RAISE_NTCALL_OFF, kb_ntcall_code, KB_NTCALL_LEN);
 }
 /* The system32 (x86: SysWOW64) file of a builtin of this architecture (src/builtin_programs.cpp writes it): the
  * module's image as memory has it, headers and sections at their RVAs, ImageBase the usual preferred one. Programs
@@ -3648,6 +3699,7 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             extern uintptr_t tt_raise_return_pc32;   /* src/seh32.cpp */
             __atomic_store_n(&tt_raise_return_pc32, (uintptr_t)at + 3, __ATOMIC_RELEASE);
 #endif
+            __atomic_store_n(&tt_kb_nt_call_pc, (void *)(at + KB_RAISE_NTCALL_OFF), __ATOMIC_RELEASE);
         }
         if (L.nt_body) {   /* ntdll's in-image entry thunks + .data exports (_fltused, LdrSystemDllInitBlock) */
             uint8_t *at = m->base + L.nt_body_rva;
