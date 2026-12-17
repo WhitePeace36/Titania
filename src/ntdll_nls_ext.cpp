@@ -938,13 +938,13 @@ std::u16string read_u16_copy(const UNICODE_STRING *u)
 static WINAPI NTSTATUS tt_RtlInitStringEx(STRING_ *dst, const char *src)
 {
     if (!dst) return ST_INVALID_PARAMETER;
-    if (!src) { dst->Length = 0; dst->MaximumLength = 0; dst->Buffer = nullptr; return ST_SUCCESS; }
+    dst->Length = dst->MaximumLength = 0; dst->Buffer = (char *)src;   /* Windows: an empty string on NAME_TOO_LONG */
+    if (!src) return ST_SUCCESS;
     size_t n = 0;
     if (!tt_safe_strnlen(src, 1, 0xFFFFu, &n)) return ST_ACCESS_VIOLATION;
     if (n >= 0xFFFFu) return ST_NAME_TOO_LONG_;
     dst->Length = (USHORT)n;
     dst->MaximumLength = (USHORT)(n + 1);
-    dst->Buffer = (char *)src;
     return ST_SUCCESS;
 }
 

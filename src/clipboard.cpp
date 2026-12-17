@@ -1171,13 +1171,17 @@ HANDLE synthesize(UINT want)
     }
     return out;
 }
-bool available(UINT fmt)
+/* a format of the clipboard owner's own (not synthesized) it can be synthesized from */
+bool has_source(UINT fmt)
 {
-    if (find(fmt)) return true;
-    if (!clip_synth_ready) return false;
     if (fmt == CF_LOCALE || is_text(fmt)) return real(CF_UNICODETEXT) || real(CF_TEXT) || real(CF_OEMTEXT);
     if (is_image(fmt)) return real(CF_DIB) || real(CF_DIBV5) || real(CF_BITMAP);
     return false;
+}
+bool available(UINT fmt)
+{
+    if (find(fmt)) return true;
+    return clip_synth_ready && has_source(fmt);
 }
 /* CloseClipboard (or a new foreign selection) appends the synthesizable formats as slots: Windows lists them in that
  * order and keeps them while a later open session adds formats (ULTO + P stays ULTOP) */
@@ -1241,8 +1245,8 @@ void prepare_exports()
     for (const std::string &m : mimes_for(clip)) {
         UINT fmt = format_of_mime(m), as = fmt;
         clip_entry *e = nullptr;
-        if (is_text(fmt)) { for (UINT t : { (UINT)CF_UNICODETEXT, (UINT)CF_TEXT, (UINT)CF_OEMTEXT }) if (!e) e = find(t); }
-        else if (is_image(fmt)) { for (UINT t : { (UINT)CF_DIB, (UINT)CF_DIBV5, (UINT)CF_BITMAP }) if (!e) e = find(t); }
+        if (is_text(fmt)) { for (UINT t : { (UINT)CF_UNICODETEXT, (UINT)CF_TEXT, (UINT)CF_OEMTEXT }) if (!e) e = real(t); }
+        else if (is_image(fmt)) { for (UINT t : { (UINT)CF_DIB, (UINT)CF_DIBV5, (UINT)CF_BITMAP }) if (!e) e = real(t); }
         else e = find(fmt);
         if (!e) continue;
         export_item x{ m, e->fmt, std::string(), !e->data, std::string() };
@@ -1395,12 +1399,16 @@ void tt_clip_owner_destroying(HWND h)
         if (!clip[k].data && clip[k].mime.empty() && !clip[k].synthesized) clip.erase(clip.begin() + (long)k);
         else k++;
     }
+    for (size_t k = 0; k < clip.size();) {   /* a synthesized slot whose only source was such a format goes too */
+        if (clip[k].synthesized && !has_source(clip[k].fmt)) { free_entry(clip[k]); clip.erase(clip.begin() + (long)k); }
+        else k++;
+    }
     for (export_item &x : exports) {   /* what was rendered is served from the snapshot now */
         if (!x.delayed) continue;
         UINT as, f = format_of_mime(x.mime);
         clip_entry *e = is_text(f) || is_image(f) ? nullptr : find(f);
-        if (is_text(f)) for (UINT t : { (UINT)CF_UNICODETEXT, (UINT)CF_TEXT, (UINT)CF_OEMTEXT }) if (!e && find(t) && find(t)->data) e = find(t);
-        if (is_image(f)) for (UINT t : { (UINT)CF_DIB, (UINT)CF_DIBV5, (UINT)CF_BITMAP }) if (!e && find(t) && find(t)->data) e = find(t);
+        if (is_text(f)) for (UINT t : { (UINT)CF_UNICODETEXT, (UINT)CF_TEXT, (UINT)CF_OEMTEXT }) if (!e && real(t) && real(t)->data) e = real(t);
+        if (is_image(f)) for (UINT t : { (UINT)CF_DIB, (UINT)CF_DIBV5, (UINT)CF_BITMAP }) if (!e && real(t) && real(t)->data) e = real(t);
         if (!e || !e->data) continue;
         x.raw = raw_of(e->fmt, &as); x.fmt = as; x.delayed = false;
     }

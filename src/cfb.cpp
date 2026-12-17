@@ -227,7 +227,7 @@ HRESULT File::open(Backing *b, bool wr)
             if (i >= dir.size() || seen[i]) return STG_E_DOCFILECORRUPT;
             seen[i] = 1;
             Entry &e = dir[i];
-            if ((e.type != T_STORAGE && e.type != T_STREAM) || e.name.empty() || e.name.size() > 31) return STG_E_DOCFILECORRUPT;
+            if ((e.type != T_STORAGE && e.type != T_STREAM) || (e.name.empty() && e.type != T_STORAGE) || e.name.size() > 31) return STG_E_DOCFILECORRUPT;
             parent[i] = st;
             if (e.left != NOSTREAM) stack.push_back(e.left);
             if (e.right != NOSTREAM) stack.push_back(e.right);
@@ -697,7 +697,8 @@ HRESULT File::find(uint32_t p, const ustr &name, uint32_t *out)
 HRESULT File::create(uint32_t p, const ustr &name, uint8_t type, uint32_t *out)
 {
     if (!writable) return STG_E_ACCESSDENIED;
-    if (name.empty() || name.size() > 31) return STG_E_INVALIDNAME;   /* the entry holds 31 characters */
+    /* the entry holds 31 characters; Win11 26100 names a storage L"" */
+    if ((name.empty() && type != T_STORAGE) || name.size() > 31) return STG_E_INVALIDNAME;
     uint32_t x;
     if (find(p, name, &x) >= 0) return STG_E_FILEALREADYEXISTS;
     uint32_t i;
@@ -762,7 +763,7 @@ HRESULT File::rename(uint32_t n, const ustr &name)
 {
     if (!writable) return STG_E_ACCESSDENIED;
     if (n == 0 || n >= dir.size() || dir[n].type == T_EMPTY) return STG_E_FILENOTFOUND;
-    if (name.empty() || name.size() > 31) return STG_E_INVALIDNAME;
+    if ((name.empty() && dir[n].type != T_STORAGE) || name.size() > 31) return STG_E_INVALIDNAME;
     uint32_t x;
     if (find(parent[n], name, &x) >= 0 && x != n) return STG_E_FILEALREADYEXISTS;
     dir[n].name = name;

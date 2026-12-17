@@ -360,7 +360,7 @@ const std_svc builtins[] = {
     { "WSearch", "Windows Search", 0x10, 2, false, "C:\\windows\\system32\\SearchIndexer.exe /Embedding" },
     { "Audiosrv", "Windows Audio", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k LocalServiceNetworkRestricted -p" },
     { "Schedule", "Task Scheduler", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k netsvcs -p",
-      "C:\\windows\\system32\\svchost.exe -k netsvcs -p -s Schedule" },   /* src/taskschd_engine.cpp */
+      "C:\\windows\\system32\\svchost.exe -k netsvcs -p -s Schedule", nullptr, 0x12C5 /* Win11 26100 */ },   /* src/taskschd_engine.cpp */
     { "BITS", "Background Intelligent Transfer Service", 0x20, 3, true, "C:\\windows\\system32\\svchost.exe -k netsvcs -p" },
     { "wuauserv", "Windows Update", 0x20, 3, false, "C:\\windows\\system32\\svchost.exe -k netsvcs -p" },
     { "CryptSvc", "Cryptographic Services", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k NetworkService -p" },

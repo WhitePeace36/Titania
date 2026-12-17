@@ -1141,7 +1141,7 @@ public:
         IStorage *sub = nullptr;
         HRESULT hr = stg->OpenStream((const WCHAR *)name.c_str(), nullptr, sm, 0, &s);
         DWORD flags = 0;
-        if (hr == cfb::STG_E_FILENOTFOUND && fmtid != FMTID_UserDefinedProperties_) {
+        if (hr == cfb::STG_E_FILENOTFOUND) {
             /* non-simple: a storage with the CONTENTS stream */
             static const WCHAR contents[] = { 'C', 'O', 'N', 'T', 'E', 'N', 'T', 'S', 0 };
             if (stg->OpenStorage((const WCHAR *)name.c_str(), nullptr, sm, nullptr, 0, &sub) >= 0) {
@@ -1164,10 +1164,11 @@ public:
         if (!pfmtid) return E_INVALIDARG;   /* Windows; bug: a fault */
         const GUID &fmtid = *pfmtid;
         ustr name = fmtid_name(fmtid);
-        if (fmtid == FMTID_UserDefinedProperties_) {
-            /* only its section goes */
-            IStream *s = nullptr;
-            HRESULT hr = stg->OpenStream((const WCHAR *)name.c_str(), nullptr, STGM_READWRITE | STGM_SHARE_EXCLUSIVE, 0, &s);
+        IStream *s = nullptr;
+        HRESULT hr = fmtid == FMTID_UserDefinedProperties_
+            ? stg->OpenStream((const WCHAR *)name.c_str(), nullptr, STGM_READWRITE | STGM_SHARE_EXCLUSIVE, 0, &s) : cfb::STG_E_FILENOTFOUND;
+        if (hr != cfb::STG_E_FILENOTFOUND) {
+            /* simple user-defined set: only its section goes; non-simple (a storage) goes whole like any other set */
             if (hr < 0) return hr;
             PropStg *p = new (std::nothrow) PropStg(s, nullptr, FMTID_DocSummaryInformation_, 0, STGM_READWRITE);
             s->Release();

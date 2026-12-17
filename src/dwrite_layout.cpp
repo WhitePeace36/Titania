@@ -897,12 +897,8 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
                 if (wrap && !c.ws && j > start && w + c.width > line_max() + eps) {
                     if (fd.wrap == 4 /* CHARACTER */) end = j;
                     else if (last_break >= (int)start) end = (UINT32)last_break + 1;
-                    else if (fd.wrap == 3 /* WHOLE_WORD */) {
-                        UINT32 k = j;
-                        while (k < n && !cl[k].can_wrap && !cl[k].newline) k++;
-                        end = k < n ? k + 1 : n;
-                        if (k < n && cl[k].newline) end = k + 1;
-                    } else if (cl[start].width > line_max() + eps) {   /* Win11: not even one cluster fits, the word stays whole */
+                    /* WHOLE_WORD, or (Win11) not even one cluster fits: the word stays whole */
+                    else if (fd.wrap == 3 || cl[start].width > line_max() + eps) {
                         UINT32 k = j;
                         while (k < n && !cl[k].can_wrap && !cl[k].newline) k++;
                         end = k < n ? k + 1 : n;
@@ -1565,7 +1561,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         else {   /* the right edge itself is inside (Win11 26100) */
             k = vis.back();
             for (UINT32 v : vis) if (x >= cl[v].x && x < cl[v].x + cl[v].width) { k = v; break; }
-            trail = (x >= cl[k].x + cl[k].width / 2) != cl[k].rtl;
+            trail = !cl[k].newline && ((x >= cl[k].x + cl[k].width / 2) != cl[k].rtl);
         }
         cluster_metrics(k, m);
         if (cl[k].newline) m->length = 1;   /* CR of a CRLF too (Win11 26100) */

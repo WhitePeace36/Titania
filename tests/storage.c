@@ -1130,7 +1130,7 @@ static void test_propsets(void)
     spec[0].ulKind = PRSPEC_LPWSTR; spec[0].lpwstr = (LPOLESTR)L"name";
     CHECK_HR(IPropertyStorage_WriteMultiple(ps, 1, spec, v, PID_DICTIONARY), STG_E_INVALIDPARAMETER);
     spec[0].ulKind = PRSPEC_PROPID; spec[0].propid = PID_CODEPAGE;
-    CHECK_HR(IPropertyStorage_DeleteMultiple(ps, 1, spec), STG_E_INVALIDPARAMETER);
+    CHECK_HR(IPropertyStorage_DeleteMultiple(ps, 1, spec), S_OK);   /* Win11 26100: deleting the codepage succeeds */
 
     /* the common summary properties */
     FILETIME ft = { 0x89ABCDEF, 0x01D80000 };

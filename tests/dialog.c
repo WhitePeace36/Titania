@@ -636,7 +636,7 @@ int main(int argc, char **argv)
     {
         RECT r = { 5, 40, 45, 54 }, wr;                                                      /* the OK button's template rectangle */
         SetLastError(0);
-        CHECK(!MapDialogRect(top, &r) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);     /* not a dialog */
+        CHECK(!MapDialogRect(top, &r) && GetLastError() == ERROR_WINDOW_NOT_DIALOG);         /* not a dialog */
         CHECK(MapDialogRect(d, &r));
         GetWindowRect(ok, &wr); MapWindowPoints(NULL, d, (POINT *)&wr, 2);
         CHECK(wr.left == r.left && wr.top == r.top && wr.right - wr.left == r.right - r.left && wr.bottom - wr.top == r.bottom - r.top);

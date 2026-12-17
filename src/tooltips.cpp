@@ -61,7 +61,8 @@ struct tooltip {
     std::vector<tool> tools;
     /* what Windows' tool array holds past its end since the last TTM_ADDTOOL (TTM_DELTOOL moves the last tool into
      * the hole and leaves its old slot as it was): a TTM_ADDTOOL with a short cbSize keeps the bytes it does not copy */
-    std::vector<tool> ghost;
+    tool ghost;
+    bool has_ghost = false;
     int current = -1, track = -1, hover = -1;   /* shown tool, tracking tool, tool under the pointer */
     bool active = true, tracking = false, shown = false;
     int delay[4] = { 0, 100, 5000, 500 };
@@ -353,8 +354,8 @@ LRESULT add_tool(tooltip *t, const TTTOOLINFO_ *ti, bool ansi)
     if (!ansi && ti->cbSize > sizeof(TTTOOLINFO_)) return FALSE;
     /* Windows copies cbSize bytes over the new slot (Win11 26100: cbSize 12 leaves uId, rect, ... as the slot had them)
      * and always takes lpszText */
-    tool x = t->ghost.empty() ? tool() : t->ghost.front();
-    t->ghost.clear();
+    tool x = t->has_ghost ? t->ghost : tool();
+    t->has_ghost = false;
     TTTOOLINFO_ c = {};
     c.uFlags = x.flags; c.hwnd = x.hwnd; c.uId = x.id; c.rect = x.rect; c.hinst = x.hinst; c.lParam = x.lparam;
     size_t n = std::min<size_t>(ti->cbSize, TTTOOLINFO_V2_SIZE);
@@ -391,7 +392,7 @@ void del_tool(tooltip *t, int i)
     old.subclassed = false;
     if (i != last) t->tools[(size_t)i] = std::move(t->tools[(size_t)last]);
     t->tools.pop_back();
-    t->ghost.insert(t->ghost.begin(), std::move(old));
+    t->ghost = std::move(old); t->has_ghost = true;
     auto fix = [i, last](int &v) { if (v == i) v = -1; else if (v == last) v = i; };
     fix(t->current); fix(t->track); fix(t->hover);
 }

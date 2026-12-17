@@ -354,7 +354,7 @@ static void test_storage(void)
     /* the name is checked before the mode */
     CHECK(IStorage_CreateStream(stg, L"a!b", STGM_READWRITE, 0, 0, &x) == STG_E_INVALIDNAME, "create: name before mode");
     CHECK(IStorage_OpenStream(stg, L"a/b", NULL, STGM_READ, 0, &x) == STG_E_INVALIDNAME, "open: name before mode");
-    CHECK(IStorage_CreateStorage(stg, L"", STGM_READWRITE, 0, 0, &sub) == STG_E_INVALIDNAME, "create storage: empty name");
+    CHECK(IStorage_CreateStorage(stg, L"a\\b", STGM_READWRITE, 0, 0, &sub) == STG_E_INVALIDNAME, "create storage: bad name");
     CHECK(IStorage_OpenStorage(stg, L"a:b", NULL, STGM_READ, NULL, 0, &sub) == STG_E_INVALIDNAME, "open storage: bad name");
     CHECK(IStorage_CreateStream(stg, L"s", RW_EX, 0, 0, &s) == S_OK, "create s");
     CHECK(IStorage_CreateStream(stg, L"t", RW_EX, 0, 0, &t) == S_OK && IStream_Release(t) == 0, "create t");

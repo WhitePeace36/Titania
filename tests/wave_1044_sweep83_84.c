@@ -122,6 +122,20 @@ static void test_rtl(void)
     CHECK(init_ex(&u, s) == STATUS_NAME_TOO_LONG && u.Length == 0 && u.MaximumLength == 0 && u.Buffer == s, "InitEx too long %u/%u", u.Length, u.MaximumLength);
     CHECK(init_ex(&u, L"ab") == STATUS_SUCCESS && u.Length == 4 && u.MaximumLength == 6, "InitEx ok");
     HeapFree(GetProcessHeap(), 0, s);
+    /* the ANSI and UTF-8 Ex siblings: the same empty string on NAME_TOO_LONG */
+    typedef NTSTATUS (NTAPI *pInitAEx)(STRING *, const char *);
+    static const char *const ansi_ex[] = { "RtlInitStringEx", "RtlInitUTF8StringEx", "RtlInitAnsiStringEx" };
+    char *as = (char *)HeapAlloc(GetProcessHeap(), 0, 0x10001);
+    for (int k = 0; as && k < 3; k++) {
+        pInitAEx f = (pInitAEx)gp("ntdll.dll", ansi_ex[k]);
+        if (!f) continue;   /* RtlInitUTF8StringEx: Windows 10 1903+ */
+        memset(as, 'a', 0x10000); as[0x10000] = 0;
+        STRING st = { 7, 9, NULL };
+        CHECK(f(&st, as) == STATUS_NAME_TOO_LONG && st.Length == 0 && st.MaximumLength == 0 && st.Buffer == as, "%s too long %u/%u",
+              ansi_ex[k], st.Length, st.MaximumLength);
+        CHECK(f(&st, "ab") == STATUS_SUCCESS && st.Length == 2 && st.MaximumLength == 3, "%s ok", ansi_ex[k]);
+    }
+    if (as) HeapFree(GetProcessHeap(), 0, as);
 
     WCHAR b[2] = { 0 };
     UNICODE_STRING o = { 2, sizeof b, b };
@@ -208,6 +222,15 @@ static void test_scm(void)
               "denied: need %lu", need);
         CloseServiceHandle(s);
     }
+    s = OpenServiceW(scm, L"Schedule", SERVICE_QUERY_STATUS);
+    CHECK(s != NULL, "OpenService Schedule");
+    if (s) {
+        SERVICE_STATUS_PROCESS sp;
+        DWORD need = 0;
+        CHECK(QueryServiceStatusEx(s, SC_STATUS_PROCESS_INFO, (BYTE *)&sp, sizeof sp, &need), "Schedule status");
+        if (sp.dwCurrentState == SERVICE_RUNNING) CHECK(sp.dwControlsAccepted == 0x12C5, "Schedule controls %lx", sp.dwControlsAccepted);
+        CloseServiceHandle(s);
+    }
     CloseServiceHandle(scm);
 }
 
@@ -244,11 +267,11 @@ static void test_storage(void)
         if (lb) ILockBytes_Release(lb);
         return;
     }
-    /* an empty name: a storage yes, a stream no; renaming a missing element to "" is FILENOTFOUND */
+    /* renaming a missing element to "" is FILENOTFOUND; an empty name: a storage yes, a stream no */
+    CHECK(IStorage_RenameElement(stg, L"nope", L"") == STG_E_FILENOTFOUND, "RenameElement(missing, '')");
     CHECK(IStorage_CreateStorage(stg, L"", RW_EX | STGM_CREATE, 0, 0, &sub) == S_OK && sub, "CreateStorage('')");
     if (sub) IStorage_Release(sub);
     CHECK(IStorage_CreateStream(stg, L"", RW_EX | STGM_CREATE, 0, 0, &st) == STG_E_INVALIDNAME, "CreateStream('')");
-    CHECK(IStorage_RenameElement(stg, L"nope", L"") == STG_E_FILENOTFOUND, "RenameElement(missing, '')");
 
     IPropertySetStorage *pss = NULL;
     IPropertyStorage *ps = NULL;
@@ -279,8 +302,29 @@ static void test_storage(void)
         CHECK(IPropertyStorage_ReadMultiple(ps, 1, &cp, rd) == S_OK && rd[0].vt == VT_I2, "codepage stays (vt %u)", rd[0].vt);
         IPropertyStorage_Release(ps);
     }
+    /* a non-simple user-defined set opens, and deleting it destroys its storage */
+    static const GUID fmtid_user = { 0xd5cdd505, 0x2e9c, 0x101b, { 0x93, 0x97, 0x08, 0x00, 0x2b, 0x2c, 0xf9, 0xae } };
+    ps = NULL;
+    if (pss && IPropertySetStorage_Create(pss, &fmtid_user, NULL, PROPSETFLAG_NONSIMPLE, RW_EX | STGM_CREATE, &ps) == S_OK && ps) {
+        IPropertyStorage_Release(ps);
+        ps = NULL;
+        CHECK(IPropertySetStorage_Open(pss, &fmtid_user, RW_EX, &ps) == S_OK && ps, "Open(non-simple UserDefined)");
+        if (ps) IPropertyStorage_Release(ps);
+        CHECK(IPropertySetStorage_Delete(pss, &fmtid_user) == S_OK, "Delete(non-simple UserDefined)");
+        ps = NULL;
+        CHECK(IPropertySetStorage_Open(pss, &fmtid_user, RW_EX, &ps) == STG_E_FILENOTFOUND, "deleted");
+        if (ps) IPropertyStorage_Release(ps);
+    } else CHECK(0, "Create(non-simple UserDefined)");
     if (pss) IPropertySetStorage_Release(pss);
     IStorage_Release(stg);
+    /* the file with the "" storage opens again */
+    stg = NULL; sub = NULL;
+    CHECK(StgOpenStorageOnILockBytes(lb, NULL, STGM_READ | STGM_SHARE_EXCLUSIVE, NULL, 0, &stg) == S_OK && stg, "reopen");
+    if (stg) {
+        CHECK(IStorage_OpenStorage(stg, L"", NULL, STGM_READ | STGM_SHARE_EXCLUSIVE, NULL, 0, &sub) == S_OK && sub, "OpenStorage('')");
+        if (sub) IStorage_Release(sub);
+        IStorage_Release(stg);
+    }
     ILockBytes_Release(lb);
 }
 
@@ -564,6 +608,17 @@ static void test_dwrite(void)
         CHECK(IDWriteTextLayout_HitTestPoint(l, x, y + hm.height / 2, &tr, &inside, &hp) == S_OK && inside && tr && hp.textPosition == 2,
               "right edge in %d tr %d pos %u", inside, tr, hp.textPosition);
         CHECK(IDWriteTextLayout_HitTestPoint(l, x + 5, y + hm.height / 2, &tr, &inside, &hp) == S_OK && !inside && tr, "past the edge");
+        IDWriteTextLayout_Release(l);
+    }
+    /* the right edge of a line ending in a hard break: before the break, not trailing it */
+    l = dw_layout(f, fmt, L"ab\r\ncd", 300.0f, 100.0f);
+    if (l) {
+        FLOAT x = -1, y = -1;
+        BOOL tr = -1, inside = -1;
+        DWRITE_HIT_TEST_METRICS hm, hp;
+        CHECK(IDWriteTextLayout_HitTestTextPosition(l, 2, FALSE, &x, &y, &hm) == S_OK, "break pos");
+        CHECK(IDWriteTextLayout_HitTestPoint(l, x + hm.width, y + hm.height / 2, &tr, &inside, &hp) == S_OK && !tr && hp.textPosition == 2,
+              "break edge tr %d pos %u", tr, hp.textPosition);
         IDWriteTextLayout_Release(l);
     }
     IDWriteTextFormat_Release(fmt);
