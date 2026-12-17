@@ -878,16 +878,17 @@ static void test_ntdll_subsystems(void)
         qsi_t pQSI = (qsi_t)GetProcAddress(nt, "NtQuerySystemInformation");
         CHECK(pQSI != NULL, "523 NtQuerySystemInformation exported");
         if (pQSI) {
-            /* Class 140: SystemBootLogoInformation (8 bytes on x64; INVALID_INFO_CLASS on WOW64/x86) */
+            /* Class 140: SystemBootLogoInformation (136 bytes on Win11 26100 x64; INVALID_INFO_CLASS on WOW64/x86) */
             ULONG rlen = 0;
-            ULONG logo[2] = { 0xdeadbeefu, 0xcafebabeu };
+            BYTE logo[136];
+            memset(logo, 0xA5, sizeof logo);
 #ifdef _WIN64
-            CHECK(pQSI(140, NULL, 0, &rlen) == (NTSTATUS)0xC0000023 && rlen == 8, "523 QSI(140) size query");
-            CHECK(pQSI(140, logo, 4, &rlen) == (NTSTATUS)0xC0000023 && rlen == 8, "523 QSI(140) short buf");
-            CHECK(pQSI(140, (void *)(uintptr_t)0x1000, 8, &rlen) == (NTSTATUS)0xC0000005, "523 QSI(140) bad buf");
-            CHECK(pQSI(140, logo, 8, (ULONG *)(uintptr_t)0x1000) == (NTSTATUS)0xC0000005, "523 QSI(140) bad ret");
+            CHECK(pQSI(140, NULL, 0, &rlen) == (NTSTATUS)0xC0000023 && rlen == 136, "523 QSI(140) size query");
+            CHECK(pQSI(140, logo, 4, &rlen) == (NTSTATUS)0xC0000023 && rlen == 136, "523 QSI(140) short buf");
+            CHECK(pQSI(140, (void *)(uintptr_t)0x1000, 136, &rlen) == (NTSTATUS)0xC0000005, "523 QSI(140) bad buf");
+            CHECK(pQSI(140, logo, 136, (ULONG *)(uintptr_t)0x1000) == (NTSTATUS)0xC0000005, "523 QSI(140) bad ret");
             rlen = 0;
-            CHECK(pQSI(140, logo, 8, &rlen) == 0 && rlen == 8 && logo[0] == 0 && logo[1] == 0, "523 QSI(140) success");
+            CHECK(pQSI(140, logo, 136, &rlen) == 0 && rlen == 136 && logo[0] == 0 && logo[135] == 0, "523 QSI(140) success");
 
             /* Class 159: SystemHypervisorDetailInformation (112 bytes) */
             BYTE hv[112];

@@ -7,6 +7,7 @@
  * every themed program's does: the assembly every prefix's WinSxS has (src/actctx.cpp tt_sxs_prefix_init) redirects
  * comctl32.dll, which is the builtin. Prints COMCTL OK. */
 #include <windows.h>
+#include <psapi.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -22,6 +23,25 @@ static int module_in(const char *dll, const char *part)
     if (!m || !GetModuleFileNameA(m, path, MAX_PATH)) return 0;
     CharLowerA(path);
     return strstr(path, part) != NULL;
+}
+static int loaded_module_in(const char *dll, const char *part)
+{
+    HMODULE mods[256];
+    DWORD need = 0;
+    if (!EnumProcessModules(GetCurrentProcess(), mods, sizeof mods, &need)) return 0;
+    DWORD n = need / sizeof(HMODULE);
+    if (n > 256) n = 256;
+    char want[128];
+    snprintf(want, sizeof want, "\\%s", dll);
+    CharLowerA(want);
+    for (DWORD i = 0; i < n; i++) {
+        char path[MAX_PATH] = "";
+        if (!GetModuleFileNameA(mods[i], path, MAX_PATH)) continue;
+        CharLowerA(path);
+        size_t pl = strlen(path), wl = strlen(want);
+        if (pl >= wl && !strcmp(path + pl - wl, want) && strstr(path, part)) return 1;
+    }
+    return 0;
 }
 static BOOL find(DWORD flags, const GUID *ext, ULONG section, const WCHAR *name, ACTCTX_SECTION_KEYED_DATA *kd)
 {
@@ -147,7 +167,10 @@ int main(int argc, char **argv)
         CHECK(mod != NULL);
         int (*mfn)(void) = mod ? (int (*)(void))GetProcAddress(mod, "sxs_mod_answer") : NULL;
         CHECK(mfn && mfn() == 8);
-        CHECK(module_in("sxsmod.dll", "\\titania.test.module\\"));
+        /* sxsmod.dll was loaded via mod's own resource-2 manifest (LDRP_REDIRECTED), so bare-name
+         * GetModuleHandle outside that context returns NULL while EnumProcessModules sees its path */
+        CHECK(GetModuleHandleA("sxsmod.dll") == NULL);
+        CHECK(loaded_module_in("sxsmod.dll", "\\titania.test.module\\"));
     }
     if (!fails) printf("SXS OK\n");
     return fails != 0;

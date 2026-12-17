@@ -612,7 +612,8 @@ int main(void)
     SAFEARRAYBOUND nb = { 5, 0 };
     CHECK(SafeArrayRedim(sv, &nb) == S_OK && SafeArrayGetUBound(sv, 1, &ub) == S_OK && ub == 4);
     CHECK(SafeArrayGetElement(sv, &i0, &got) == S_OK && !wcscmp(got, L"zero")); SysFreeString(got);
-    CHECK(SafeArrayGetElement(sv, &i1, &got) == S_OK && got == NULL);
+    CHECK(SafeArrayGetElement(sv, &i1, &got) == S_OK && got != NULL && SysStringLen(got) == 0);
+    SysFreeString(got);
     SAFEARRAY *copy = NULL;
     CHECK(SafeArrayCopy(sv, &copy) == S_OK && copy && SafeArrayGetElement(copy, &i0, &got) == S_OK && !wcscmp(got, L"zero")); SysFreeString(got);
     SafeArrayDestroy(copy); SafeArrayDestroy(sv);

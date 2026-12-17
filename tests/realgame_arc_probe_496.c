@@ -270,7 +270,8 @@ static void test_group_a3_to_a7(HMODULE nt)
     CHECK_EQ(pPVM(badh, &vb, &vs, PAGE_READWRITE, (ULONG *)badp), ST_ACCESS_VIOLATION);
     CHECK_EQ(pPVM(badh, &vb, &vs, PAGE_READWRITE, &vp), ST_INVALID_HANDLE);
     CHECK_EQ(pQVM(badh, okbuf, 0, badp, sizeof(MEMORY_BASIC_INFORMATION), NULL), ST_ACCESS_VIOLATION);
-    CHECK_EQ(pQVM(badh, okbuf, 0, badp, 0, NULL), ST_INVALID_HANDLE); /* len == 0 */
+    /* len == 0: Win11 26100 NtQueryVirtualMemory checks info-class length before ObReferenceObjectByHandle */
+    CHECK_EQ(pQVM(badh, okbuf, 0, badp, 0, NULL), ST_INFO_LENGTH_MISMATCH); /* len == 0 */
     CHECK_EQ(pWVM(badh, okbuf, okbuf, 4, (SIZE_T *)badp), ST_ACCESS_VIOLATION);
     CHECK_EQ(pWVM(badh, okbuf, okbuf, 4, NULL), ST_INVALID_HANDLE);
     CHECK_EQ(pQSec(badh, 0, badp, 24, NULL), ST_ACCESS_VIOLATION);
