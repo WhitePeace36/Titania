@@ -1134,6 +1134,22 @@ static void test_satellites(void)
             SetLastError(0);
             CHECK(!fSendW(NULL, 0, L"t", 2, L"m", 2, MB_OK, 0, NULL, FALSE) && GetLastError() == ERROR_INVALID_PARAMETER,
                   "WinStationSendMessageW(NULL response) err=%lu", GetLastError());
+            /* bad pointers fail cleanly instead of faulting (bug: *response written unchecked) */
+            SetLastError(0);
+            CHECK(!fSendW(NULL, 0, L"t", 2, L"m", 2, MB_OK, 0, (ULONG *)1, FALSE) && GetLastError() == ERROR_INVALID_PARAMETER,
+                  "WinStationSendMessageW(bad response) err=%lu", GetLastError());
+            SetLastError(0);
+            CHECK(!fSendW(NULL, 1, (const WCHAR *)1, 2, L"m", 2, MB_OK, 0, &resp, FALSE) && GetLastError() == ERROR_INVALID_PARAMETER,
+                  "WinStationSendMessageW(bad title) err=%lu", GetLastError());
+            SetLastError(0);
+            CHECK(!fSendW(NULL, 1, L"t", 2, L"m", 0x7FFFFFF0, MB_OK, 0, &resp, FALSE) && GetLastError() == ERROR_INVALID_PARAMETER,
+                  "WinStationSendMessageW(huge message) err=%lu", GetLastError());
+            SetLastError(0);
+            CHECK(!fSendA(NULL, 1, "t", 0xFFFFFFF0u, "m", 1, MB_OK, 0, &resp, FALSE) && GetLastError() == ERROR_INVALID_PARAMETER,
+                  "WinStationSendMessageA(huge title) err=%lu", GetLastError());
+            SetLastError(0);
+            CHECK(!fSendA(NULL, 0, "t", 1, "m", 1, MB_OK, 0, (ULONG *)1, FALSE) && GetLastError() == ERROR_INVALID_PARAMETER,
+                  "WinStationSendMessageA(bad response) err=%lu", GetLastError());
             SetLastError(0);
             CHECK(!fSendW((HANDLE)(ULONG_PTR)0x1234, 0, L"t", 2, L"m", 2, MB_OK, 0, &resp, FALSE) && GetLastError() == ERROR_INVALID_HANDLE,
                   "WinStationSendMessageW(bad server) err=%lu", GetLastError());

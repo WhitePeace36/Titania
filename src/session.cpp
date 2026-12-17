@@ -1630,7 +1630,8 @@ static WINAPI BOOL tt_WTSSendMessageW(HANDLE srv, DWORD session, LPWSTR title, D
                                       DWORD style, DWORD timeout, DWORD *response, BOOL wait)
 {
     if (!wts_is_valid_server(srv)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (!response || (title_len && !title) || (msg_len && !msg)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!response || !tt_mem_writable(response, sizeof *response) || (title_len && (!title || !tt_mem_readable(title, title_len)))
+        || (msg_len && (!msg || !tt_mem_readable(msg, msg_len)))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!wts_is_valid_session(session)) { tt_set_last_error(ERR_CTX_WINSTATION_NOT_FOUND_); return FALSE; }
     if (session == 0) {
         typedef void (WINAPI *sleep_t)(DWORD);
@@ -1659,7 +1660,10 @@ static WINAPI BOOL tt_WTSSendMessageW(HANDLE srv, DWORD session, LPWSTR title, D
 static WINAPI BOOL tt_WTSSendMessageA(HANDLE srv, DWORD session, LPSTR title, DWORD title_len, LPSTR msg, DWORD msg_len,
                                       DWORD style, DWORD timeout, DWORD *response, BOOL wait)
 {
-    if ((title_len && !title) || (msg_len && !msg)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    /* checked before the buffers below are sized from the lengths */
+    if ((title_len && (!title || !tt_mem_readable(title, title_len))) || (msg_len && (!msg || !tt_mem_readable(msg, msg_len)))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
     /* the ANSI code page, as Windows converts */
     typedef int (WINAPI *mb_t)(UINT, DWORD, LPCSTR, int, LPWSTR, int);
     mb_t mb = (mb_t)tt_builtin_lookup("kernel32", "MultiByteToWideChar");
