@@ -463,7 +463,11 @@ NTSTATUS alloc_ex(void **base, SIZE_T *size, ULONG type, ULONG prot, const ADDR_
         SIZE_T align = req.Alignment ? req.Alignment : 0x10000;
         /* from the runtime's own bookkeeping where it places the program's memory (64-bit), else searched */
         void *placed = tt_virtual_alloc_placed(n, type | MEM_RESERVE_, prot, lo, hi, align);
-        if (placed != (void *)-1) { if (!placed) return ST_NO_MEMORY; r = placed; }
+        if (placed != (void *)-1) {
+            if (!placed) return errno == EINVAL ? ST_INVALID_PARAMETER : errno == ENOTSUP ? ST_NOT_SUPPORTED :
+                                errno == EPERM ? (NTSTATUS)0xC0000061 /* STATUS_PRIVILEGE_NOT_HELD */ : ST_NO_MEMORY;
+            r = placed;
+        }
         for (int tries = 0; tries < 9 && !r; tries++) {   /* another thread may take the gap first */
             bool top_down = type & 0x100000;   /* MEM_TOP_DOWN (bug: ignored here, always the lowest gap) */
             uintptr_t at = tries || top_down ? 0 : gap_hint(lo, hi, n, align);
@@ -483,6 +487,7 @@ NTSTATUS alloc_ex(void **base, SIZE_T *size, ULONG type, ULONG prot, const ADDR_
         if (va_err == 50 /* ERROR_NOT_SUPPORTED */) return ST_NOT_SUPPORTED;
         if (va_err == ERROR_ACCESS_DENIED) return ST_ACCESS_DENIED;
         if (va_err == ERROR_INVALID_PARAMETER) return ST_INVALID_PARAMETER;
+        if (va_err == 1314 /* ERROR_PRIVILEGE_NOT_HELD: MEM_LARGE_PAGES */) return (NTSTATUS)0xC0000061;   /* (bug: STATUS_NO_MEMORY) */
         if (va_err == 170 /* ERROR_BUSY: MEM_RESET_UNDO lost data */) return (NTSTATUS)0x80000011;   /* STATUS_DEVICE_BUSY */
         return ST_NO_MEMORY;
     }

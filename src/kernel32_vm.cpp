@@ -2040,17 +2040,39 @@ static void *alloc_new_locked(void *hint, size_t size, DWORD type, DWORD prot, u
     }
     return res;
 }
+/* MEM_PHYSICAL/MEM_LARGE_PAGES combinations of a new allocation: 0 or the error (VirtualAlloc's and the placed path's) */
+static DWORD alloc_physical_large_err(DWORD type, SIZE_T bytes)
+{
+    /* MEM_PHYSICAL: "with MEM_RESERVE and no other values" (documented), so no MEM_WRITE_WATCH (bug: accepted; the AWE
+     * remaps replace the mappings, the watch went with them and GetWriteWatch failed) */
+    if ((type & 0x400000) && (type & 0x200000)) return ERROR_INVALID_PARAMETER;
+    /* MEM_LARGE_PAGES (0x20000000): with MEM_PHYSICAL allows MEM_RESERVE[|MEM_COMMIT] and 64 KiB alignment;
+     * without MEM_PHYSICAL requires MEM_RESERVE|MEM_COMMIT, 2 MiB alignment, and SeLockMemoryPrivilege. */
+    if (type & MEM_LARGE_PAGES) {
+        if (type & 0x400000 /* MEM_PHYSICAL */) return !(type & MEM_RESERVE) || (bytes & 0xFFFF) ? ERROR_INVALID_PARAMETER : 0;
+        if ((type & (MEM_RESERVE | MEM_COMMIT)) != (MEM_RESERVE | MEM_COMMIT) || (bytes & 0x1FFFFF)) return ERROR_INVALID_PARAMETER;
+        return 1314 /* ERROR_PRIVILEGE_NOT_HELD */;
+    }
+    /* MEM_PHYSICAL (0x400000): AWE reservation — only with MEM_RESERVE, never MEM_COMMIT (unless MEM_LARGE_PAGES) */
+    if ((type & 0x400000) && (!(type & MEM_RESERVE) || (type & MEM_COMMIT))) return ERROR_INVALID_PARAMETER;
+    return 0;
+}
 /* VirtualAlloc of new memory that lies inside [lo, hi] on an align boundary (NtAllocateVirtualMemory's
  * zero_bits, VirtualAlloc2's address requirements), from the pools' bookkeeping: no search through the
- * kernel's list of mappings, no race with other threads. (void *)-1 without pools: the caller searches. */
+ * kernel's list of mappings, no race with other threads. (void *)-1 without pools: the caller searches.
+ * NULL: errno EINVAL (invalid type), EPERM (large pages: no SeLockMemoryPrivilege), ENOTSUP (no write watch), else ENOMEM.
+ * (Bug: the type went unchecked, MEM_PHYSICAL | MEM_WRITE_WATCH with zero_bits or VirtualAlloc2 requirements succeeded.) */
 void *tt_virtual_alloc_placed(SIZE_T size, DWORD type, DWORD prot, uintptr_t lo, uintptr_t hi, size_t align)
 {
     if (!vm_npool) return (void *)-1;
+    if (DWORD e = alloc_physical_large_err(type, size)) { errno = e == 1314 ? EPERM : EINVAL; return NULL; }
     size = (size + 0xFFF) & ~0xFFFul;
-    if (!size) return NULL;
+    if (!size) { errno = ENOMEM; return NULL; }
     mem_lock_enter();
     void *res = alloc_new_locked(NULL, size, type, prot, lo, hi, align < 0x10000 ? 0x10000 : align);
+    int e = errno;
     mem_lock_leave();
+    errno = e;   /* (the unlock must not change the failure's errno) */
     return res;
 }
 /* VirtualAlloc protections: one access value (no write-copy: private memory), PAGE_GUARD/PAGE_NOCACHE/
@@ -2206,22 +2228,7 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
     /* MEM_WRITE_WATCH (src/writewatch.cpp) only with a new reservation; under WoW64 a MEM_COMMIT without an address
      * is one too (Win11 26100: x86 VirtualAlloc(NULL, MEM_COMMIT | MEM_WRITE_WATCH) succeeds, x64 fails) */
     if ((type & 0x200000) && !(type & MEM_RESERVE) && (TT_64 || addr)) { *err = (ERROR_INVALID_PARAMETER); return NULL; }
-    /* MEM_LARGE_PAGES (0x20000000): with MEM_PHYSICAL allows MEM_RESERVE[|MEM_COMMIT] and 64 KiB alignment;
-     * without MEM_PHYSICAL requires MEM_RESERVE|MEM_COMMIT, 2 MiB alignment, and SeLockMemoryPrivilege. */
-    if (type & MEM_LARGE_PAGES) {
-        if (type & 0x400000 /* MEM_PHYSICAL */) {
-            if (!(type & MEM_RESERVE) || (bytes & 0xFFFF)) { *err = ERROR_INVALID_PARAMETER; return NULL; }
-        } else {
-            if ((type & (MEM_RESERVE | MEM_COMMIT)) != (MEM_RESERVE | MEM_COMMIT) || (bytes & 0x1FFFFF)) {
-                *err = ERROR_INVALID_PARAMETER; return NULL;
-            }
-            *err = 1314 /* ERROR_PRIVILEGE_NOT_HELD */;
-            return NULL;
-        }
-    } else if ((type & 0x400000) && (!(type & MEM_RESERVE) || (type & MEM_COMMIT))) {
-        /* MEM_PHYSICAL (0x400000): AWE reservation — only with MEM_RESERVE, never MEM_COMMIT (unless MEM_LARGE_PAGES) */
-        *err = (ERROR_INVALID_PARAMETER); return NULL;
-    }
+    if (DWORD e = alloc_physical_large_err(type, bytes)) { *err = e; return NULL; }
     mem_lock_enter();
     void *res = NULL;
     if (type & 0x4000 /* MEM_REPLACE_PLACEHOLDER */) {
@@ -2232,15 +2239,16 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
             mem_lock_leave(); *err = 487 /* ERROR_INVALID_ADDRESS */; return NULL;
         }
         extern bool tt_write_watch_add(void *base, size_t size);
-        extern void tt_write_watch_remove(void *base);
-        if ((type & 0x200000) && !tt_write_watch_add(a, size)) {
-            mem_lock_leave(); *err = 50 /* ERROR_NOT_SUPPORTED */; return NULL;
+        auto placeholder_again = [&] { mmap(a, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0); };
+        if ((type & MEM_COMMIT) && mmap(a, size, win_to_prot(prot), MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
+            placeholder_again();   /* MAP_FIXED may have dropped the placeholder's reservation */
+            mem_lock_leave(); *err = ERROR_NOT_ENOUGH_MEMORY; return NULL;
         }
-        if (type & MEM_COMMIT) {
-            if (mmap(a, size, win_to_prot(prot), MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
-                if (type & 0x200000) tt_write_watch_remove(a);
-                mem_lock_leave(); *err = ERROR_NOT_ENOUGH_MEMORY; return NULL;
-            }
+        /* after the commit's mmap: a new mapping drops the userfaultfd registration of the old one (bug: registered
+         * first, the committed pages were never watched and GetWriteWatch reported no writes) */
+        if ((type & 0x200000) && !tt_write_watch_add(a, size)) {
+            if (type & MEM_COMMIT) placeholder_again();
+            mem_lock_leave(); *err = 50 /* ERROR_NOT_SUPPORTED */; return NULL;
         }
         n->r.flags = 8;   /* replaced placeholder: MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER may revert it */
         n->r.alloc_prot = prot;

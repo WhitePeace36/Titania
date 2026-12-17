@@ -1507,9 +1507,21 @@ static WINAPI __attribute__((noinline, cold)) DWORD heap_free_other(void *p, hea
 static WINAPI __attribute__((noinline, cold)) DWORD ms_xh_free(void *p) { return xh_free(p); }
 static WINAPI __attribute__((noinline, cold)) DWORD ms_heap_free_fallback(void *p, size_t w) { return heap_free_other(p, glibc_chunk(p, w)); }
 static WINAPI __attribute__((noinline, cold)) void *ms_xh_alloc(xheap *h, size_t n, bool zero) { return xh_alloc(h, n, zero); }
+static uint32_t g_heap_user_info_count = 0;
+static WINAPI void __attribute__((noinline, cold)) heap_user_info_erase(const void *p);
+static WINAPI void __attribute__((noinline, cold)) heap_user_info_move(const void *old_p, const void *new_p);
+/* a block HeapReAlloc moves takes its RtlSetUserValueHeap values along, before p is freed: freed first, another thread
+ * could get p and have its values moved away (bug: moved after the free) */
+static TT_AI void heap_user_info_moved(const void *p, const void *q)
+{
+    if (__builtin_expect(__atomic_load_n(&g_heap_user_info_count, __ATOMIC_RELAXED) != 0, 0)) heap_user_info_move(p, q);
+}
+/* (RtlSetUserValueHeap/RtlSetUserFlagsHeap values live in the block, so every free drops them: LocalFree/GlobalFree too.
+ * Bug: only HeapFree did, a later block at the address inherited them) */
 static TT_AI DWORD heap_free_status(void *p)
 {
     if (!p) return 0;
+    if (__builtin_expect(__atomic_load_n(&g_heap_user_info_count, __ATOMIC_RELAXED) != 0, 0)) heap_user_info_erase(p);
     size_t w;
     if (__builtin_expect(!peek_inline((const size_t *)p - 1, &w), 0)) return heap_free_other(p, HEAP_NOACCESS);
     if (__builtin_expect(w == heap_magic(p), 1)) {
@@ -1560,6 +1572,7 @@ static void *heap_realloc_status(void *p, size_t n, bool zero_new, DWORD *err)
             size_t cp = old < n ? old : n;
             if (cp) memcpy(q, p, cp);
             if (z && n > old) heap_zero((uint8_t *)q + old, n - old);
+            heap_user_info_moved(p, q);
             free(p);
         }
         return q;
@@ -1574,6 +1587,7 @@ static void *heap_realloc_status(void *p, size_t n, bool zero_new, DWORD *err)
                 size_t cp = old < n ? old : n;
                 if (cp) memcpy(q, p, cp);
                 if (z && n > old) heap_zero((uint8_t *)q + old, n - old);
+                heap_user_info_moved(p, q);
                 xh_free(p);
             }
             return q;
@@ -1584,6 +1598,7 @@ static void *heap_realloc_status(void *p, size_t n, bool zero_new, DWORD *err)
             size_t cp = old < n ? old : n;
             if (cp) memcpy(q, p, cp);
             if (z && n > old) heap_zero((uint8_t *)q + old, n - old);
+            heap_user_info_moved(p, q);
             xh_free(p);
         }
         return q;
@@ -1602,18 +1617,20 @@ static void *heap_realloc_status(void *p, size_t n, bool zero_new, DWORD *err)
     size_t cp = old < n ? old : n;
     if (cp) memcpy(q, p, cp);
     if (z && n > old) heap_zero((uint8_t *)q + old, n - old);
+    heap_user_info_moved(p, q);
     lfh_free(p, s);
     return q;
 }
-void *tt_heap_realloc(void *p, size_t n, bool zero_new) { DWORD e; return heap_realloc_status(p, n, zero_new, &e); }
+void *tt_heap_realloc(void *p, size_t n, bool zero_new)
+{
+    DWORD e;
+    return heap_realloc_status(p, n, zero_new, &e);
+}
 
 static WINAPI HANDLE tt_GetProcessHeap(void) { return (HANDLE)process_heap(); }
 static WINAPI HANDLE tt_HeapCreate(DWORD f, SIZE_T i, SIZE_T m) { return xheap_create(f, i, m); }
 /* Windows (RtlDestroyHeap): the process heap cannot go; another handle that is no heap (one destroyed
  * before, too) fails with ERROR_INVALID_HANDLE. Bug: TRUE for anything */
-static uint32_t g_heap_user_info_count = 0;
-static WINAPI void __attribute__((noinline, cold)) heap_user_info_erase(const void *p);
-static void __attribute__((noinline, cold)) heap_user_info_move(const void *old_p, const void *new_p);
 static void __attribute__((noinline, cold)) heap_compat_set(HANDLE h, ULONG val);
 
 static WINAPI BOOL tt_HeapDestroy(HANDLE h)
@@ -1687,7 +1704,7 @@ static WINAPI TT_NOSP void *tt_HeapAlloc(HANDLE h, DWORD flags, SIZE_T n)
     if (__builtin_expect(!p, 0)) heap_no_memory(h, flags);
     return p;
 }
-static WINAPI TT_NOSP BOOL tt_HeapFree(HANDLE h, DWORD f, void *p) { if (__builtin_expect(f & 1 /* HEAP_NO_SERIALIZE */, 0) && __builtin_expect(heap_noser_needed(h), 0)) return (BOOL)(uintptr_t)heap_noser_call(h, f, p, 0, 1); if (__builtin_expect(__atomic_load_n(&g_heap_user_info_count, __ATOMIC_RELAXED) != 0 && p, 0)) heap_user_info_erase(p); DWORD e = heap_free_status(p); if (__builtin_expect(!e, 1)) return TRUE; tt_set_last_error(e); return FALSE; }
+static WINAPI TT_NOSP BOOL tt_HeapFree(HANDLE h, DWORD f, void *p) { if (__builtin_expect(f & 1 /* HEAP_NO_SERIALIZE */, 0) && __builtin_expect(heap_noser_needed(h), 0)) return (BOOL)(uintptr_t)heap_noser_call(h, f, p, 0, 1); DWORD e = heap_free_status(p); if (__builtin_expect(!e, 1)) return TRUE; tt_set_last_error(e); return FALSE; }
 /* Outlined cold MS-ABI fallback for rare glibc/bad pointers so tt_HeapSize stays a 0-XMM-spill,
  * 0-stack-canary fast path with a single heap_classify/peek_inline. */
 static WINAPI __attribute__((noinline, cold)) SIZE_T ms_heap_size_slow(const void *p, size_t w)
@@ -1727,8 +1744,6 @@ static WINAPI void *tt_HeapReAlloc(HANDLE h, DWORD flags, void *p, SIZE_T n)
     DWORD e;
     void *q = heap_realloc_status(p, n, zero, &e);
     if (!q) { if (e) tt_set_last_error(e); else heap_no_memory(h, flags); }
-    else if (q != p && __builtin_expect(__atomic_load_n(&g_heap_user_info_count, __ATOMIC_RELAXED) != 0, 0))
-        heap_user_info_move(p, q);
     return q;
 }
 /* HeapValidate: the whole heap (NULL), or one block of that heap: FALSE for anything that is not one,
@@ -2157,7 +2172,7 @@ static bool heap_user_info_get_val(const void *p, void **out_val, ULONG *out_fla
     return found;
 }
 
-static void __attribute__((noinline, cold)) heap_user_info_move(const void *old_p, const void *new_p)
+static WINAPI void __attribute__((noinline, cold)) heap_user_info_move(const void *old_p, const void *new_p)
 {
     pthread_mutex_lock(&g_heap_meta_lock);
     auto it = g_heap_user_info.find(old_p);

@@ -2924,3 +2924,8 @@ src/oleaut32_typelib.cpp  ^(typelib|oleaut32|wave_1058_audit35_com_oleaut)\b
 tests/wave_1060_audit36_ntdll_reg.c ^wave_1060_audit36_ntdll_reg\b
 src/registry.cpp          ^wave_1060_audit36_ntdll_reg\b
 src/ntdll.cpp             ^wave_1060_audit36_ntdll_reg\b
+# wave_1056: Deep Audit #34 (VM placeholder write watch, MEM_PHYSICAL flags, heap user values)
+tests/wave_1056_audit34_vm_heap.c ^wave_1056_audit34_vm_heap\b
+src/kernel32_vm.cpp       ^(vm|kernelext|wave_1056_audit34_vm_heap)\b
+src/kernel32_heap.cpp     ^(heapexec|p3_ntdll_452|wave_1056_audit34_vm_heap)\b
+src/writewatch.cpp        ^(kernelext|wave_1056_audit34_vm_heap)\b
