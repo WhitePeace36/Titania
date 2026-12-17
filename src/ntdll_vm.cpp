@@ -2040,8 +2040,10 @@ bool awe_ensure_fd_locked(uint64_t need_slots)
         if (g_awe_fd < 0) return false;
     }
     if (need_slots > g_awe_capacity_pages) {
-        uint64_t new_cap = std::max(need_slots, g_awe_capacity_pages ? g_awe_capacity_pages * 2 : (uint64_t)64);
-        if (new_cap > (uint64_t)(256 * 1024)) return false;
+        constexpr uint64_t max_cap = 256 * 1024;
+        if (need_slots > max_cap) return false;
+        /* (bug: the doubling past the limit failed requests that fit under it) */
+        uint64_t new_cap = std::min(std::max(need_slots, g_awe_capacity_pages ? g_awe_capacity_pages * 2 : (uint64_t)64), max_cap);
         /* the pages allocated now (AllocateUserPhysicalPages' are physical): a hole would be a SIGBUS when tmpfs is full */
         if (tt_file_grow(g_awe_fd, g_awe_capacity_pages * 4096ull, new_cap * 4096ull)) return false;
         auto &slots = awe_free_slots();

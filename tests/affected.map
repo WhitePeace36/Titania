@@ -3160,3 +3160,7 @@ src/services.cpp          ^wave_1092_audit45_file_sync\b
 tests/wave_1089_wine_conf_richedit_usp10.c ^wave_1089_wine_conf_richedit_usp10\b
 src/richedit.cpp          ^(richedit|wave_918|wave_974|wave_1089_wine_conf_richedit_usp10)\b
 src/richedit_rtf.cpp      ^(richedit|wave_918|wave_1089_wine_conf_richedit_usp10)\b
+# wave_1088: Deep Audit #44 (i386 RtlUnwind: invalid target, bad stack, collided unwind)
+tests/wave_1088_audit44_core_heap_seh_vm.c ^wave_1088_audit44_core_heap_seh_vm\b
+src/seh32.cpp             ^(seh32|wave_1088_audit44_core_heap_seh_vm)\b
+src/ntdll_vm.cpp          ^(vm|wave_1088_audit44_core_heap_seh_vm)\b
