@@ -397,18 +397,6 @@ unsigned cpu_mhz()
     }();
     return mhz;
 }
-/* the PCI address the card sits at (bug: the hash of "cardN", which swaps when two GPUs probe in the
- * other order) */
-std::string gpu_instance(int card)
-{
-    char p[96]; snprintf(p, sizeof p, "/sys/class/drm/card%d/device", card);
-    std::string full = fp_root() + p;
-    char link[512]; ssize_t n = readlink(full.c_str(), link, sizeof link - 1);
-    std::string addr = n > 0 ? std::string(link, (size_t)n) : std::string(p);
-    size_t slash = addr.rfind('/'); if (slash != std::string::npos) addr = addr.substr(slash + 1);
-    return hex(fnv(addr, fnv(machine_id(), fnv("gpu-instance"))), 8);
-}
-
 /* stable per interface name (iphlpapi's formula since its start) */
 void adapter_guid(const std::string &name, void *out)
 {

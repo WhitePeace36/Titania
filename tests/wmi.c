@@ -1458,7 +1458,7 @@ static void test_sibling_454(IWbemLocator *loc, IWbemServices *svc)
                 }
                 SysFreeString(bq);
             }
-            /* Leading-zero decimal ('03' == 3, '08' == 8 — not octal!) */
+            /* Leading-zero decimal ('03' == 3, '018' == 18 — not octal!) */
             BSTR qdec = SysAllocString(L"SELECT DeviceID FROM Win32_LogicalDisk WHERE DriveType = '03'");
             IEnumWbemClassObject *de = NULL;
             CHECK(IWbemServices_ExecQuery(svc, wql, qdec, 0, NULL, &de) == S_OK && de);
@@ -1469,7 +1469,7 @@ static void test_sibling_454(IWbemLocator *loc, IWbemServices *svc)
                 IEnumWbemClassObject_Release(de);
             }
             SysFreeString(qdec);
-            BSTR qdec8 = SysAllocString(L"SELECT Tag FROM Win32_PhysicalMemory WHERE FormFactor = '08'");
+            BSTR qdec8 = SysAllocString(L"SELECT Caption FROM Win32_OperatingSystem WHERE OSType = '018'");
             de = NULL;
             CHECK(IWbemServices_ExecQuery(svc, wql, qdec8, 0, NULL, &de) == S_OK && de);
             if (de) {

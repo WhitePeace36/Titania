@@ -52,7 +52,6 @@ std::string disk_serial(const std::string &block);   /* serial of /sys/block/<bl
 std::string system_disk();                           /* the disk (kernel name) drive_c is on; "" unknown */
 bool disk_removable(const std::string &block);       /* removable or on USB */
 std::string disk_instance(const std::string &block); /* the PnP instance part of the disk's device id */
-std::string gpu_instance(int card);                  /* likewise for /sys/class/drm/card<N> */
 void adapter_guid(const std::string &ifname, void *guid16);   /* a network adapter's GUID (iphlpapi, WMI) */
 std::string guid_string(const void *guid16);         /* {XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX} */
 uint32_t sid_part(int i);                            /* the machine part of the user SID: S-1-5-21-a-b-c */

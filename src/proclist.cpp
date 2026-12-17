@@ -27,6 +27,7 @@ bool tt_proc_alive(pid_t pid, uint64_t start);
 bool tt_proc_ours(void);                      /* /proc shows this pid namespace */
 uint64_t tt_pidns_id(void);
 bool tt_other_runtime_candidates(char cand[4][PATH_MAX]);   /* process.cpp */
+DWORD tt_services_host_parent(void);          /* services.cpp */
 
 static char proc_path[512];
 static pthread_once_t proc_once = PTHREAD_ONCE_INIT;
@@ -160,13 +161,13 @@ static uint64_t session0_create_time(uint64_t actual_ft)
     uint64_t target = earliest > boot + pre_game ? earliest - pre_game : boot;
     return actual_ft < target ? actual_ft : target;
 }
-static uint64_t own_created_time(DWORD session, DWORD ppid)
+static uint64_t own_created_time(bool host)   /* host: a session-0 service host (no CreateProcess parent) */
 {
     uint64_t raw = creation_time(getpid());
-    if (session == 0 && ppid == 0) {
+    if (host) {
         uint64_t start = tt_proc_start(getpid());
         tt_procinfo prev;
-        if (start && read_entry((DWORD)getpid(), start, prev) && prev.session == 0 && prev.ppid == 0 &&
+        if (start && read_entry((DWORD)getpid(), start, prev) && prev.session == 0 &&
             prev.create_time && prev.create_time <= raw)
             return prev.create_time;
         return session0_create_time(raw);
@@ -210,15 +211,32 @@ static std::string one_line(char *s)   /* takes s (malloc'd, may be NULL) */
     for (char &c : r) if (c == '\r' || c == '\n') c = ' ';
     return r;
 }
+/* an image's path as Windows names it (its full-path rules fold doubled separators; a UNC or device path's leading \\
+ * stays). Bug: Steam's ".../AION2//Aion2/..." was listed as "AION2\\Aion2" in Win32_Process.ExecutablePath */
+static std::string image_path(char *s)
+{
+    std::string r = one_line(s);
+    size_t w = std::min<size_t>(r.size(), 2);
+    for (size_t i = w; i < r.size(); i++) if (r[i] != '\\' || r[w - 1] != '\\') r[w++] = r[i];
+    r.resize(w);
+    return r;
+}
+/* our parent as the list shows it: a service host the SCM started names services.exe (services.cpp), as on Windows */
+static DWORD own_parent(void)
+{
+    DWORD pp = tt_parent_pid();
+    return pp || !tt_session0 ? pp : tt_services_host_parent();
+}
 /* this process as the list shows it */
 static tt_procinfo own_info(void)
 {
-    tt_procinfo p{ (DWORD)getpid(), (DWORD)tt_parent_pid(), "", "" };
-    if (tt_main_module && tt_main_module->win_path) p.image = one_line(tt_w2u(tt_main_module->win_path, -1));
+    static const DWORD ppid = own_parent();
+    tt_procinfo p{ (DWORD)getpid(), ppid, "", "" };
+    if (tt_main_module && tt_main_module->win_path) p.image = image_path(tt_w2u(tt_main_module->win_path, -1));
     p.peb = (uint64_t)(uintptr_t)tt_peb;
     p.session = tt_session_id();
     p.wow64 = TT_64 ? 1 : 2;
-    static const uint64_t created = own_created_time(p.session, p.ppid);
+    static const uint64_t created = own_created_time(p.session == 0 && !tt_parent_pid());
     p.create_time = created;
     return p;
 }
@@ -244,13 +262,15 @@ void tt_proclist_register_child(pid_t pid, DWORD tid, const char *unix_exe, cons
 {
     std::string f = entry_file((DWORD)pid);
     if (f.empty()) return;   /* (ended already, or no directory) */
-    /* a session-0 service host (from user session, or tid == 0 from spawn_service_host): no parent (spawn.cpp tt_parent_pid) */
-    DWORD ppid = session0 && (!tt_session0 || !tid) ? 0u : parent ? parent : (DWORD)getpid();
-    tt_procinfo p{ (DWORD)pid, ppid, one_line(tt_unix_to_win(unix_exe)), one_line(cmdline ? tt_w2u(cmdline, -1) : nullptr) };
+    /* a session-0 service host: from spawn_service_host (tid 0) the parent it names (services.exe, System; 0: none),
+     * from a user session none (spawn.cpp tt_parent_pid) */
+    bool host = session0 && (!tt_session0 || !tid);
+    DWORD ppid = host ? (tid ? 0u : parent) : parent ? parent : (DWORD)getpid();
+    tt_procinfo p{ (DWORD)pid, ppid, image_path(tt_unix_to_win(unix_exe)), one_line(cmdline ? tt_w2u(cmdline, -1) : nullptr) };
     p.main_tid = tid;
     p.session = session0 ? 0 : 1;
     uint64_t ct = creation_time(pid);
-    p.create_time = (p.session == 0 && p.ppid == 0) ? session0_create_time(ct) : ct;
+    p.create_time = host ? session0_create_time(ct) : ct;
     if (!p.image.empty()) write_entry(f, ".ptmp", p, false);
 }
 void tt_proclist_unregister(void)
@@ -652,12 +672,9 @@ void tt_visible_totals(DWORD *processes, DWORD *threads, DWORD *handles)
  * /proc/<pid>/exe of any other host process (topic 581, bug: every live host pid resolved) */
 WCHAR *tt_process_image_path(DWORD pid)
 {
-    if (pid == (DWORD)getpid()) {
-        if (!tt_main_module || !tt_main_module->win_path) return nullptr;
-        size_t n = (tt_wcslen(tt_main_module->win_path) + 1) * 2;
-        WCHAR *w = (WCHAR *)malloc(n);
-        if (w) memcpy(w, tt_main_module->win_path, n);
-        return w;
+    if (pid == (DWORD)getpid()) {   /* as the list shows it: doubled separators folded */
+        std::string img = own_info().image;
+        return img.empty() ? nullptr : tt_u2w(img.c_str(), -1);
     }
     tt_procinfo pi;
     return pid && (live_member(pid, pi) || host_process(pid, &pi)) ? tt_u2w(pi.image.c_str(), -1) : nullptr;

@@ -18,6 +18,7 @@
 #include "proclist.h"
 #include "user.h"
 #include "fingerprint.h"
+#include "display.h"
 #include <pthread.h>
 #include <unistd.h>
 #include <algorithm>
@@ -31,6 +32,7 @@
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/sysinfo.h>
 #include <time.h>
@@ -541,6 +543,61 @@ static unsigned cpu_load_percent()
     return pct;
 }
 
+/* The memory modules (SMBIOS type 17) as systemd's udev reads them into /run/udev/data/+dmi:id, readable by every user (the
+ * table itself, /sys/firmware/dmi/tables/DMI, only by root); empty slots left out, "Not Specified" (no string) as "" */
+namespace { struct dimm { std::string locator, bank, mfg, part, serial, form, type; uint64_t size = 0; unsigned speed = 0, conf_speed = 0; }; }
+static std::vector<dimm> memory_devices()
+{
+    std::vector<dimm> r;
+    /* a regular udev db file of sane size only: O_NONBLOCK so a FIFO there cannot block the open */
+    int fd = open(tt_fp::host_path("/run/udev/data/+dmi:id").c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    struct stat st;
+    if (fd >= 0 && (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size > (1 << 20))) { close(fd); fd = -1; }
+    FILE *f = fd >= 0 ? fdopen(fd, "r") : nullptr;
+    if (!f) { if (fd >= 0) close(fd); return r; }
+    char line[512];
+    while (fgets(line, sizeof line, f)) {
+        unsigned n = 0; int at = 0;
+        if (sscanf(line, "E:MEMORY_DEVICE_%u_%n", &n, &at) != 1 || !at || n >= 256) continue;
+        std::string kv(line + at);
+        while (!kv.empty() && (kv.back() == '\n' || kv.back() == '\r')) kv.pop_back();
+        size_t eq = kv.find('=');
+        if (eq == std::string::npos) continue;
+        std::string k = kv.substr(0, eq), v = kv.substr(eq + 1);
+        if (v == "Not Specified") v.clear();
+        if (r.size() <= n) r.resize(n + 1);
+        dimm &d = r[n];
+        if (k == "SIZE") d.size = strtoull(v.c_str(), nullptr, 10);
+        else if (k == "LOCATOR") d.locator = v;
+        else if (k == "BANK_LOCATOR") d.bank = v;
+        else if (k == "MANUFACTURER") d.mfg = v;
+        else if (k == "PART_NUMBER") d.part = v;
+        else if (k == "SERIAL_NUMBER") d.serial = v;
+        else if (k == "FORM_FACTOR") d.form = v;
+        else if (k == "TYPE") d.type = v;
+        else if (k == "SPEED_MTS") d.speed = (unsigned)strtoul(v.c_str(), nullptr, 10);
+        else if (k == "CONFIGURED_SPEED_MTS") d.conf_speed = (unsigned)strtoul(v.c_str(), nullptr, 10);
+    }
+    fclose(f);
+    r.erase(std::remove_if(r.begin(), r.end(), [](const dimm &d) { return !d.size; }), r.end());
+    return r;
+}
+/* SMBIOS type 17's memory type by dmidecode's name (Win32_PhysicalMemory.SMBIOSMemoryType); 26 (DDR4) when unknown */
+static int smbios_memory_type(const std::string &t)
+{
+    static const struct { const char *name; int v; } types[] = { { "Other", 1 }, { "Unknown", 2 }, { "DRAM", 3 }, { "RAM", 7 },
+        { "DDR", 18 }, { "DDR2", 19 }, { "DDR3", 24 }, { "DDR4", 26 }, { "LPDDR3", 29 }, { "LPDDR4", 30 }, { "DDR5", 34 }, { "LPDDR5", 35 } };
+    for (const auto &x : types) if (t == x.name) return x.v;
+    return 26;
+}
+/* the monitor's instance ID as SetupDi and EnumDisplayDevices name it (display.cpp) */
+static std::string monitor_instance(int i)
+{
+    tt_display_mon m;
+    tt_display_monitor(i, &m);
+    return tt_display_monitor_id(m);
+}
+
 static void collect(const std::string &cls, std::vector<object> &out)
 {
     /* the memory GlobalMemoryStatusEx and GetPerformanceInfo report (ntdll_sysinfo.cpp): FreePhysicalMemory is the
@@ -834,7 +891,19 @@ static void collect(const std::string &cls, std::vector<object> &out)
                 add_s(o, "NetConnectionID", conn_id);
                 add_s(o, "DeviceID", std::to_string(idx));
                 add_s(o, "GUID", tt_fp::guid_string(g));
-                add_s(o, "PNPDeviceID", physical ? "PCI\\VEN_8086&DEV_0000\\" + hexs(machine_hash(n.c_str()), 8) : "ROOT\\NET\\0000");
+                /* a PCI adapter's own IDs, the function's (a virtio NIC's device is its child: device/..), as SetupDi
+                 * names it (bug: VEN_8086&DEV_0000 for every one); one without them (a fake host's, USB) as before */
+                std::string pci = "PCI\\VEN_8086&DEV_0000";
+                if (physical) for (const char *d : { "/device/", "/device/../" }) {
+                    auto hex = [&](const char *f) { return strtoul(tt_fp::read_line(base + d + f).c_str(), nullptr, 16); };
+                    if (tt_fp::read_line(base + d + "subsystem_vendor").empty()) continue;
+                    char b[96];
+                    snprintf(b, sizeof b, "PCI\\VEN_%04lX&DEV_%04lX&SUBSYS_%04lX%04lX&REV_%02lX", hex("vendor") & 0xFFFF, hex("device") & 0xFFFF,
+                             hex("subsystem_device") & 0xFFFF, hex("subsystem_vendor") & 0xFFFF, hex("revision") & 0xFF);
+                    pci = b;
+                    break;
+                }
+                add_s(o, "PNPDeviceID", physical ? pci + "\\" + hexs(machine_hash(n.c_str()), 8) : "ROOT\\NET\\0000");
                 add_s(o, "AdapterType", "Ethernet 802.3");
                 add_i(o, "AdapterTypeId", 0, CIM_UINT16);
                 add_b(o, "PhysicalAdapter", physical);
@@ -913,31 +982,26 @@ static void collect(const std::string &cls, std::vector<object> &out)
             fclose(f);
         }
     } else if (ieq(cls, "Win32_VideoController")) {
-        for (int i = 0; i < 8; i++) {
-            char p[128]; snprintf(p, sizeof p, "/sys/class/drm/card%d/device/vendor", i);
-            std::string ven = tt_fp::read_line(p);
-            if (ven.empty()) continue;
-            snprintf(p, sizeof p, "/sys/class/drm/card%d/device/device", i);
-            std::string dev = tt_fp::read_line(p);
-            snprintf(p, sizeof p, "/sys/class/drm/card%d/device/mem_info_vram_total", i);
-            unsigned long long vram = (unsigned long long)atoll(tt_fp::read_line(p).c_str());
-            unsigned v = (unsigned)strtoul(ven.c_str(), nullptr, 16), dv = (unsigned)strtoul(dev.c_str(), nullptr, 16);
-            std::string name = v == 0x1002 ? "AMD Radeon Graphics" : v == 0x10de ? "NVIDIA GeForce Graphics" : v == 0x8086 ? "Intel(R) Graphics" : "Video Adapter";
+        /* the adapters as EnumDisplayDevices and SetupDi have them (display.cpp, devenum.cpp: name, instance ID, driver
+         * version and date). Bug: "AMD Radeon Graphics", SUBSYS_00000000&REV_00 and 31.0.101.0 here, the real name,
+         * subsystem and 10.0.26100.1 there (AION 2's bb64.dll reads both) */
+        std::vector<tt_display_adapter> ads;
+        tt_display_adapters(ads);
+        tt_monitor *m = tt_wl_monitor(0);
+        int hz = (m && m->refresh_mhz > 0) ? (m->refresh_mhz + 500) / 1000 : 60;
+        if (hz <= 0) hz = 60;
+        for (const tt_display_adapter &a : ads) {
             object o; o.cls = "Win32_VideoController";
-            add_s(o, "Name", name);
-            add_s(o, "Caption", name);
-            add_s(o, "Description", name);
-            add_s(o, "VideoProcessor", name);
-            add_s(o, "AdapterCompatibility", v == 0x1002 ? "Advanced Micro Devices, Inc." : v == 0x10de ? "NVIDIA" : v == 0x8086 ? "Intel Corporation" : "");
+            add_s(o, "Name", a.name);
+            add_s(o, "Caption", a.name);
+            add_s(o, "Description", a.name);
+            add_s(o, "VideoProcessor", a.name);
+            add_s(o, "AdapterCompatibility", a.vendor);
             add_s(o, "DeviceID", "VideoController" + std::to_string(out.size() + 1));
-            char pnp[96]; snprintf(pnp, sizeof pnp, "PCI\\VEN_%04X&DEV_%04X&SUBSYS_00000000&REV_00\\%s", v, dv, tt_fp::gpu_instance(i).c_str());
-            add_s(o, "PNPDeviceID", pnp);
-            add_s(o, "DriverVersion", "31.0.101.0");
-            add_s(o, "DriverDate", "20240101000000.000000-000", CIM_DATETIME);
-            add_i(o, "AdapterRAM", vram >= 0xFFFFFFFFull ? 0xFFF00000ll : (long long)vram);
-            tt_monitor *m = tt_wl_monitor(0);
-            int hz = (m && m->refresh_mhz > 0) ? (m->refresh_mhz + 500) / 1000 : 60;
-            if (hz <= 0) hz = 60;
+            add_s(o, "PNPDeviceID", tt_display_adapter_id(a));
+            add_s(o, "DriverVersion", "10.0.26100.1");                                  /* devenum.cpp's DriverVersion */
+            add_s(o, "DriverDate", "20060621000000.000000-000", CIM_DATETIME);           /* and DriverDateData */
+            add_i(o, "AdapterRAM", a.vram_total >= 0xFFFFFFFFull ? 0xFFF00000ll : (long long)a.vram_total);
             add_i(o, "CurrentHorizontalResolution", m ? m->logical_w : 1920);
             add_i(o, "CurrentVerticalResolution", m ? m->logical_h : 1080);
             add_i(o, "CurrentRefreshRate", hz);
@@ -953,25 +1017,33 @@ static void collect(const std::string &cls, std::vector<object> &out)
             out.push_back(o);
         }
     } else if (ieq(cls, "Win32_PhysicalMemory")) {
-        object o; o.cls = "Win32_PhysicalMemory";
-        add_s(o, "Tag", "Physical Memory 0");
-        add_s(o, "Name", "Physical Memory");
-        add_s(o, "Caption", "Physical Memory");
-        add_s(o, "Description", "Physical Memory");
-        add_null(o, "Status", CIM_STRING);
-        add_null(o, "Version", CIM_STRING);
-        add_u64(o, "Capacity", total);
-        add_s(o, "Manufacturer", "");
-        add_s(o, "PartNumber", "");
-        add_s(o, "SerialNumber", hexs(machine_hash("ram"), 8));
-        add_s(o, "BankLabel", "BANK 0");
-        add_s(o, "DeviceLocator", "DIMM 0");
-        add_i(o, "Speed", 3200);
-        add_i(o, "ConfiguredClockSpeed", 3200);
-        add_i(o, "MemoryType", 0, CIM_UINT16);
-        add_i(o, "SMBIOSMemoryType", 26);
-        add_i(o, "FormFactor", 8, CIM_UINT16);
-        out.push_back(o);
+        /* each module as SMBIOS has it (bug: Manufacturer and PartNumber always "", a sandbox's sign); without the table
+         * one module of all memory, its strings "Unknown" */
+        std::vector<dimm> ds = memory_devices();
+        if (ds.empty()) ds.push_back({});
+        for (size_t i = 0; i < ds.size(); i++) {
+            const dimm &d = ds[i];
+            std::string n = std::to_string(i);
+            object o; o.cls = "Win32_PhysicalMemory";
+            add_s(o, "Tag", "Physical Memory " + n);
+            add_s(o, "Name", "Physical Memory");
+            add_s(o, "Caption", "Physical Memory");
+            add_s(o, "Description", "Physical Memory");
+            add_null(o, "Status", CIM_STRING);
+            add_null(o, "Version", CIM_STRING);
+            add_u64(o, "Capacity", d.size ? d.size : total);
+            add_s(o, "Manufacturer", d.mfg.empty() ? "Unknown" : d.mfg);
+            add_s(o, "PartNumber", d.part.empty() ? "Unknown" : d.part);
+            add_s(o, "SerialNumber", d.serial.empty() ? hexs(machine_hash(i ? ("ram" + n).c_str() : "ram"), 8) : d.serial);
+            add_s(o, "BankLabel", d.bank.empty() ? "BANK " + n : d.bank);
+            add_s(o, "DeviceLocator", d.locator.empty() ? "DIMM " + n : d.locator);
+            add_i(o, "Speed", d.speed ? d.speed : 3200);
+            add_i(o, "ConfiguredClockSpeed", d.conf_speed ? d.conf_speed : d.speed ? d.speed : 3200);
+            add_i(o, "MemoryType", 0, CIM_UINT16);
+            add_i(o, "SMBIOSMemoryType", smbios_memory_type(d.type));
+            add_i(o, "FormFactor", d.form == "SODIMM" ? 12 : 8, CIM_UINT16);
+            out.push_back(o);
+        }
     } else if (ieq(cls, "Win32_SoundDevice")) {
         object o; o.cls = "Win32_SoundDevice";
         add_s(o, "Name", "High Definition Audio Device");
@@ -1077,7 +1149,7 @@ static void collect(const std::string &cls, std::vector<object> &out)
             tt_monitor *m = tt_wl_monitor(i);
             object o; o.cls = "Win32_DesktopMonitor";
             std::string did = "DesktopMonitor" + std::to_string(i + 1);
-            std::string pnp = "DISPLAY\\DEFAULT_MONITOR\\4&1A2B3C4D&0&UID" + std::to_string(i);
+            std::string pnp = monitor_instance(i);   /* SetupDi's (bug: DEFAULT_MONITOR\\4&1A2B3C4D&0&UID<n> for every one) */
             add_s(o, "DeviceID", did);
             add_s(o, "Name", "Generic PnP Monitor");
             add_s(o, "Caption", "Generic PnP Monitor");
@@ -1441,7 +1513,7 @@ static bool collect_wmi_ns(const std::string &cls, std::vector<object> &out)
         if (nm < 1) nm = 1;
         for (int i = 0; i < nm; i++) {
             object o; o.cls = "WmiMonitorID";
-            add_s(o, "InstanceName", "DISPLAY\\DEFAULT_MONITOR\\4&1A2B3C4D&0&UID" + std::to_string(i) + "_0");
+            add_s(o, "InstanceName", monitor_instance(i) + "_0");
             add_b(o, "Active", true);
             add_i(o, "YearOfManufacture", 2024, CIM_UINT16);
             add_i(o, "WeekOfManufacture", 1, CIM_UINT8);
@@ -1459,7 +1531,7 @@ static bool collect_wmi_ns(const std::string &cls, std::vector<object> &out)
         if (nm < 1) nm = 1;
         for (int i = 0; i < nm; i++) {
             object o; o.cls = "WmiMonitorBasicDisplayParams";
-            add_s(o, "InstanceName", "DISPLAY\\DEFAULT_MONITOR\\4&1A2B3C4D&0&UID" + std::to_string(i) + "_0");
+            add_s(o, "InstanceName", monitor_instance(i) + "_0");
             add_b(o, "Active", true);
             add_i(o, "MaxHorizontalImageSize", 53, CIM_UINT8);
             add_i(o, "MaxVerticalImageSize", 30, CIM_UINT8);

@@ -148,7 +148,7 @@ static void test_svchost_create_time(void)
     CHECK(self_spi > 116444736000000000ULL);
     CHECK(svc_spi > 116444736000000000ULL);
     CHECK(svc_spi < self_spi);
-    CHECK(svc_ppid == 0 && svc_sess == 0);
+    CHECK(svc_ppid != 0 && svc_ppid != self_pid && svc_sess == 0);   /* services.exe's child, in session 0 */
 
     /* 2. GetProcessTimes matches NtQuerySystemInformation(5) to the exact tick */
     FILETIME sc, se, sk, su, mc, me, mk, mu;

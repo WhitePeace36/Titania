@@ -1,5 +1,5 @@
 /*
- * Builtin programs: Windows system programs Titania implements itself (msiexec.exe, netsh.exe, hostopen.exe and OpenWith.exe (the file in the desktop's handler), regsvr32.exe, belauncher.exe, explorer.exe, svchost.exe, schtasks.exe, regedit.exe, reg.exe, cmd.exe, attrib.exe), and titaniasetup.exe (the window of runtime installs). Each
+ * Builtin programs: Windows system programs Titania implements itself (msiexec.exe, netsh.exe, hostopen.exe and OpenWith.exe (the file in the desktop's handler), regsvr32.exe, belauncher.exe, explorer.exe, svchost.exe, services.exe, schtasks.exe, regedit.exe, reg.exe, cmd.exe, attrib.exe), and titaniasetup.exe (the window of runtime installs). Each
  * prefix gets a small stub PE file under its system name (system32: PE32+, SysWOW64: PE32) so that
  * CreateProcess, ShellExecute and file-existence checks find it; the stub has no code and no marker (stub_of
  * recognises it by its bytes), and the loader runs the builtin entry point in its place.
@@ -55,6 +55,7 @@ extern int tt_hostopen_main(void);  /* shell_ext.cpp: opens documents and URLs i
 extern int tt_belauncher_main(void);   /* anticheat.cpp: stands in for a game's BattlEye launcher (BattlEye on, the default) */
 extern int tt_redist_ui_main(void);   /* redist_ui.cpp: titaniasetup.exe, the window of runtime installs (titania --redist-ui) */
 extern int tt_svchost_main(void);    /* taskschd_engine.cpp: the host of the services Titania runs as processes (Schedule) */
+extern int tt_services_main(void);   /* services.cpp: services.exe, the service hosts' session-0 parent */
 extern int tt_schtasks_main(void);   /* taskschd_engine.cpp */
 extern int tt_explorer_main(void);    /* explorer.cpp: Explorer's COM classes (ShellWindows) */
 extern int tt_regedit_main(void);     /* regedit.cpp: .reg import and export */
@@ -267,7 +268,7 @@ static int tt_msinfo32_main(void)
 struct Program { const char *name; int (*entry)(void); };
 const Program programs[] = { { "msiexec", tt_msiexec_main }, { "netsh", tt_netsh_main }, { "hostopen", tt_hostopen_main }, { "OpenWith", tt_hostopen_main }, { "regsvr32", tt_regsvr32_main },
                              { "belauncher", tt_belauncher_main }, { "explorer", tt_explorer_main }, { "titaniasetup", tt_redist_ui_main },
-                             { "svchost", tt_svchost_main }, { "schtasks", tt_schtasks_main }, { "regedit", tt_regedit_main },
+                             { "svchost", tt_svchost_main }, { "services", tt_services_main }, { "schtasks", tt_schtasks_main }, { "regedit", tt_regedit_main },
                              { "reg", tt_reg_main }, { "cmd", tt_cmd_main }, { "attrib", tt_attrib_main }, { "winver", tt_winver_main }, { "rundll32", tt_rundll32_main }, { "notepad", tt_notepad_main }, { "msinfo32", tt_msinfo32_main } };
 
 /* a resource of a stub: a named type ("TYPELIB") or an id one (16, RT_VERSION), name id, language 0x409 */
@@ -890,7 +891,7 @@ bool tt_builtin_program_stub(const char *prefix, const char *name, char *buf, si
     size_t l = strlen(name);
     if (l > 4 && !strcasecmp(name + l - 4, ".exe")) l -= 4;
     for (const Program &pr : programs) {
-        if (pr.entry == tt_belauncher_main || pr.entry == tt_redist_ui_main || pr.entry == tt_svchost_main) continue;
+        if (pr.entry == tt_belauncher_main || pr.entry == tt_redist_ui_main || pr.entry == tt_svchost_main || pr.entry == tt_services_main) continue;
         if (strlen(pr.name) != l || strncasecmp(name, pr.name, l)) continue;
         char dir[4096];   /* in the prefix's case (audit 6.6) */
         bool win = (pr.entry == tt_explorer_main || pr.entry == tt_regedit_main) && TT_64;

@@ -3049,3 +3049,9 @@ src/process_env.cpp       ^(files|process|wave_1074_audit40_runtime_oom)\b
 src/sync.cpp              ^(sync|threads|wave_1074_audit40_runtime_oom)\b
 src/wayland_surface.cpp   ^wave_1074_audit40_runtime_oom\b
 src/cxa_guard.cpp         ^(cxx|threads|wave_1074_audit40_runtime_oom)\b
+# wave_1075: services.exe the svchost.exe hosts' parent, ExecutablePath folding, Win32_VideoController/PhysicalMemory parity
+tests/wave_1075_aion2_services_wmi.c ^wave_1075_aion2_services_wmi\b
+src/services.cpp          ^(services|tasksched|fingerprint|wave_926|wave_1048_mmdevices_svchost|wave_1075_aion2_services_wmi)\b
+src/proclist.cpp          ^(process|services|wmi|wave_926|wave_1048_mmdevices_svchost|wave_1075_aion2_services_wmi)\b
+src/builtin_programs.cpp  ^(builtinprog|services|wave_1075_aion2_services_wmi)\b
+src/wmi.cpp               ^(wmi|fingerprint|wave_1048_mmdevices_svchost|wave_1075_aion2_services_wmi)\b
