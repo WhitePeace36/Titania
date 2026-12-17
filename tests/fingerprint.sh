@@ -118,11 +118,13 @@ export TITANIA_PREFIX=$T/fake TITANIA_FP_ROOT=$F TITANIA_TEST_HOOKS=1
 # the own name's addresses when the host's name does not resolve: only adapters with a carrier (bug: one that is up
 # without a carrier, a docker0 or virbr0, was listed; Windows skips disconnected adapters). In a network namespace with
 # a veth end that is up while its peer is down (NO-CARRIER) and a dummy adapter (always running); skipped where an
-# unprivileged network namespace is not available.
+# unprivileged network namespace is not available. The kernel's link watch sets the veth's operational state (IFF_RUNNING)
+# asynchronously: the program starts once it has (flaky under load: oper.tvc0=1).
 if command -v unshare >/dev/null && command -v ip >/dev/null && unshare -rn true 2>/dev/null; then
     # tve0 (a higher index than tvd0) has the default route: its address comes first, as Windows orders by metric
     unshare -rn sh -c 'ip link add tvc0 type veth peer name tvc1 && ip link add tvd0 type dummy && ip link add tve0 type dummy &&
         ip link set tvc0 up && ip link set tvd0 up && ip link set tve0 up &&
+        { i=0; until ip -o link show tvc0 | grep -q "state LOWERLAYERDOWN" || [ $i -ge 250 ]; do sleep 0.02; i=$((i+1)); done; } &&
         ip addr add 10.9.8.7/24 dev tvc0 && ip addr add 10.1.2.3/24 dev tvd0 && ip addr add 10.5.5.5/24 dev tve0 &&
         ip route add default via 10.5.5.1 dev tve0 && exec "$0" "$1" ownaddr' "$R" "$EXE" >"$T/own.txt" 2>&1
     tr -d '\r' <"$T/own.txt" >"$T/own2.txt"
@@ -180,4 +182,12 @@ mhz; grep -qxF 'mhz=3600:3600' "$T/mhz.txt" || { cat "$T/mhz.txt"; fail "the clo
 mhz; grep -qxF 'mhz=3400:3400' "$T/mhz.txt" || { cat "$T/mhz.txt"; fail "another CPU kept the old clock"; }
 echo 3600000 >"$F/sys/devices/system/cpu/cpu0/cpufreq/base_frequency"
 mhz; grep -qxF 'mhz=3400:3400' "$T/mhz.txt" || { cat "$T/mhz.txt"; fail "the re-measured clock was not persisted"; }
+
+# ---- 5: the session's service host (svchost.exe, started by the sessions above) saw the fake host too: one hardware
+# profile, the fake host's (bug: it was started without TITANIA_FP_ROOT and seeded the real host's into the prefix,
+# which raced the dump's LastConfig check)
+flock -w 20 "$TITANIA_PREFIX/services/svchost.lock" true || fail "the fake host's last session did not end"
+"$R" 'C:\windows\system32\reg.exe' query 'HKLM\SYSTEM\HardwareConfig' >"$T/hc.txt" 2>&1; sed -i 's/\r$//' "$T/hc.txt"
+[ "$(grep -c '^HKEY_LOCAL_MACHINE\\SYSTEM\\HardwareConfig\\{' "$T/hc.txt")" = 1 ] && grep -qx '    LastId    REG_DWORD    0x0' "$T/hc.txt" ||
+    { cat "$T/hc.txt"; fail "a service host seeded another host's hardware profile"; }
 [ $fails = 0 ] && echo "FINGERPRINT SH OK"

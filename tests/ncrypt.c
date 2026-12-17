@@ -392,7 +392,8 @@ static void test_import_export(void)
     CHECKST(NCryptExportKey(key, 0, BCRYPT_RSAFULLPRIVATE_BLOB, NULL, blob, sizeof blob, NULL, 0), RPC_NULL_REF);
     CHECKST(NCryptExportKey(key, 0, NULL, NULL, blob, sizeof blob, &n2, 0), RPC_NULL_REF);
     CHECKST(NCryptExportKey(key, 0, BCRYPT_RSAFULLPRIVATE_BLOB, NULL, blob, sizeof blob, &n2, 0x100), NTE_BAD_FLAGS);
-    CHECKST(NCryptExportKey(key, 0, L"NOSUCHBLOB", NULL, blob, sizeof blob, &n2, 0), NTE_NOT_SUPPORTED);
+    /* Win11 26100 (Sweep Pack 77/78, b712d6ff): an unknown blob type is NTE_INVALID_PARAMETER, before the policy */
+    CHECKST(NCryptExportKey(key, 0, L"NOSUCHBLOB", NULL, blob, sizeof blob, &n2, 0), NTE_INVALID_PARAMETER);
     CHECKST(NCryptImportKey(prov, 0, BCRYPT_RSAFULLPRIVATE_BLOB, NULL, &k2, blob, n, 0), 0);
     CHECKST(NCryptSignHash(k2, &pad, hash, 32, sig, sizeof sig, &n2, NCRYPT_PAD_PKCS1_FLAG), 0);
     CHECKST(NCryptVerifySignature(key, &pad, hash, 32, sig, n2, NCRYPT_PAD_PKCS1_FLAG), 0);
@@ -749,7 +750,9 @@ static void test_export_policy_types(void)
             DWORD n = 0xdeadbeef;
             memset(b, 0xcc, 64);
             SECURITY_STATUS st = NCryptExportKey(key, 0, types[t], NULL, b, sizeof b, &n, 0);
-            if (st != NTE_NOT_SUPPORTED || b[8] != 0xcc) { printf("FAIL: %ls key, policy 0, export %ls -> %#lx\n", algs[i], types[t], (unsigned long)st); fails++; }
+            /* Win11 26100 (Sweep Pack 77/78, b712d6ff): the unknown type is NTE_INVALID_PARAMETER, before the policy */
+            SECURITY_STATUS want = t == (int)(sizeof types / sizeof *types) - 1 ? NTE_INVALID_PARAMETER : NTE_NOT_SUPPORTED;
+            if (st != want || b[8] != 0xcc) { printf("FAIL: %ls key, policy 0, export %ls -> %#lx\n", algs[i], types[t], (unsigned long)st); fails++; }
         }
         /* public blobs need no policy */
         DWORD n;

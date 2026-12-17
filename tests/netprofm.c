@@ -395,11 +395,12 @@ static void api(void)
         char *p = (char *)l->Address[k].lpSockaddr;
         CHECK(p >= buf && p + sizeof(struct sockaddr_in) <= buf + ret && l->Address[k].iSockaddrLength == sizeof(struct sockaddr_in) && ((struct sockaddr *)p)->sa_family == AF_INET);
     }
-    /* shorter than the header: WSAEINVAL and 0; a header without room for the addresses: WSAEFAULT and the size */
+    /* Win11 26100 (x64 and WOW64 x86, Wave 933 7de0651d): 0 < outl < 8 is WSAEINVAL and 0 even where the header is 4 bytes;
+     * 8 bytes without room for the addresses: WSAEFAULT and the size */
     ret = 0xdeadbeef;
     CHECK(WSAIoctl(s, SIO_ADDRESS_LIST_QUERY, NULL, 0, buf, 2, &ret, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL && ret == 0);
     ret = 0;
-    CHECK(WSAIoctl(s, SIO_ADDRESS_LIST_QUERY, NULL, 0, buf, v4 ? sizeof(void *) : 0, &ret, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT && ret == need);
+    CHECK(WSAIoctl(s, SIO_ADDRESS_LIST_QUERY, NULL, 0, buf, v4 ? 8 : 0, &ret, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT && ret == need);
     closesocket(s);
     test_wlanapi(aa);
     test_winrt_networking(up, gw, aa);

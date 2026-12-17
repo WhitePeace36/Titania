@@ -48,6 +48,14 @@ static void step(const char *name)
 }
 
 static volatile LONG arrivals, removals;
+/* Windows' SetupDi DevicePath is all lower case (Wine setupapi:devinst check_all_lower_case, run on Windows) while
+ * CM_NOTIFY_EVENT_DATA's SymbolicLink and CM_Get_Device_Interface_List keep the upper-case bus/hardware prefix:
+ * interface paths are compared without regard to case */
+static int has_id(const WCHAR *path, const WCHAR *upper)
+{
+    WCHAR u[300]; wcsncpy(u, path, 299); u[299] = 0;
+    return wcsstr(_wcsupr(u), upper) != NULL;
+}
 static WCHAR arrived_path[3][300];
 static DWORD CALLBACK notify_cb(HCMNOTIFICATION h, void *ctx, CM_NOTIFY_ACTION a, CM_NOTIFY_EVENT_DATA *d, DWORD size)
 {
@@ -254,21 +262,22 @@ int main(void)
     if (n != 3) { printf("XUSB FAIL\n"); return 1; }
     struct pad *xbox = NULL, *gen = NULL, *bt = NULL;
     for (int i = 0; i < 3; i++) {
-        if (wcsstr(pads[i].path, L"VID_045E&PID_028E")) xbox = &pads[i];
-        if (wcsstr(pads[i].path, L"VID_0079&PID_0006")) gen = &pads[i];
-        if (wcsstr(pads[i].path, L"PID&02E0")) bt = &pads[i];
+        if (has_id(pads[i].path, L"VID_045E&PID_028E")) xbox = &pads[i];
+        if (has_id(pads[i].path, L"VID_0079&PID_0006")) gen = &pads[i];
+        if (has_id(pads[i].path, L"PID&02E0")) bt = &pads[i];
         size_t l = wcslen(pads[i].path);
         CHECK(l > 39 && !wcscmp(pads[i].path + l - 39, L"#{ec87f1e3-c13b-4100-b5f7-8b84d54260cb}"), "interface path %ls", pads[i].path);
         CHECK(IsEqualGUID(&pads[i].cls, &XNA_CLASS), "XnaComposite setup class");
-        CHECK(!wcscmp(arrived_path[0], pads[i].path) || !wcscmp(arrived_path[1], pads[i].path) || !wcscmp(arrived_path[2], pads[i].path), "arrival names %ls", pads[i].path);
+        CHECK(!_wcsicmp(arrived_path[0], pads[i].path) || !_wcsicmp(arrived_path[1], pads[i].path) || !_wcsicmp(arrived_path[2], pads[i].path), "arrival names %ls", pads[i].path);
     }
     CHECK(xbox && gen && bt, "the three pads");
     if (!xbox || !gen || !bt) { printf("XUSB FAIL\n"); return 1; }
     CHECK(!wcsncmp(xbox->id, L"USB\\VID_045E&PID_028E\\", 22), "Xbox pad: a USB device (%ls)", xbox->id);
     CHECK(!wcsncmp(gen->id, L"HID\\VID_0079&PID_0006&IG_00\\", 28), "HID pad: the IG_ node (%ls)", gen->id);
     /* review 146 L5: a Bluetooth pad's node carries the Bluetooth HID prefix, as xinputhid's does on Windows
-     * (bug: HID\VID_045E&PID_02E0&IG_00) */
-    CHECK(!wcsncmp(bt->id, L"HID\\{00001124-0000-1000-8000-00805f9b34fb}_VID&0002045E_PID&02E0&IG_00\\", 70), "Bluetooth pad: its IG_ node (%ls)", bt->id);
+     * (bug: HID\VID_045E&PID_02E0&IG_00); device instance IDs are upper case, the UUID too (Wine setupapi:devinst on
+     * Windows: "Root\LEGACY_BOGUS\0000" reads back as "ROOT\LEGACY_BOGUS\0000"; Titania since Wave 844 8ea4ff09) */
+    CHECK(!wcsncmp(bt->id, L"HID\\{00001124-0000-1000-8000-00805F9B34FB}_VID&0002045E_PID&02E0&IG_00\\", 70), "Bluetooth pad: its IG_ node (%ls)", bt->id);
     {
         DEVINST par = 0; WCHAR pid[300];
         CHECK(CM_Get_Parent(&par, bt->inst, 0) == CR_SUCCESS && CM_Get_Device_IDW(par, pid, 300, 0) == CR_SUCCESS && !wcsncmp(pid, L"BTHENUM\\", 8),
@@ -279,7 +288,7 @@ int main(void)
         WCHAR hidlist[4096]; DEVINST hid = 0;
         CHECK(CM_Get_Device_Interface_ListW((GUID *)&HID_GUID, NULL, hidlist, 4096, 0) == CR_SUCCESS, "HID interface list");
         for (WCHAR *p = hidlist; *p; p += wcslen(p) + 1)
-            if (wcsstr(p, L"VID_0079&PID_0006")) {
+            if (has_id(p, L"VID_0079&PID_0006")) {
                 WCHAR id[300]; ULONG l = sizeof id; DEVPROPTYPE t;
                 if (CM_Get_Device_Interface_PropertyW(p, &DEVPKEY_Device_InstanceId, &t, (BYTE *)id, &l, 0) == CR_SUCCESS) CM_Locate_DevNodeW(&hid, id, 0);
             }

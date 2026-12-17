@@ -2246,8 +2246,11 @@ int main(void)
         CHECK(WindowFromDC((HDC)(ULONG_PTR)0xdead0) == NULL);
     }
     PAINTSTRUCT ps;
+    /* UpdateWindow left no update region, and BeginPaint's DC is clipped to it: GetPixel there is CLR_INVALID (Win11
+     * 26100, Sweep 75/76 a89ec50b); invalidated, BeginPaint erases with the class brush and the pixel reads back */
+    CHECK(InvalidateRect(wnd, NULL, TRUE));
     HDC pdc = BeginPaint(wnd, &ps);
-    CHECK(pdc && GetPixel(pdc, 5, 5) == RGB(0, 200, 0));   /* WM_ERASEBKGND filled it with the class brush */
+    CHECK(pdc && ps.fErase == FALSE && GetPixel(pdc, 5, 5) == RGB(0, 200, 0));   /* WM_ERASEBKGND filled it with the class brush */
     EndPaint(wnd, &ps);
     RECT wr = { 0, 0, 10, 10 }; FillRect(wdc, &wr, red);
     CHECK(GetPixel(wdc, 5, 5) == RGB(255, 0, 0) && GetPixel(wdc, 15, 15) == RGB(0, 200, 0));

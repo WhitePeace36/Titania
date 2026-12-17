@@ -1291,7 +1291,11 @@ static bool keep_env(const char *e)
                                         "TITANIA_DLL_PATH=", "TITANIA_WINE_DLLS=", "TITANIA_DLLOVERRIDES=", "TITANIA_BUNDLED=", "TITANIA_PROTON=",
                                         "TITANIA_VCREDIST=", "TITANIA_UAC=", "TITANIA_DEBUG=", "TITANIA_LOG=", "TITANIA_STRICT=",
                                         "TITANIA_USERNAME=", "TITANIA_LOCALE=", "TITANIA_UI_LANGUAGE=", "TITANIA_ACP=",
-                                        "TITANIA_IMAGE_CACHE", "TITANIA_SCHED_STDERR=", "TITANIA_TEST_HOOKS=", "TITANIA_NO_AUTOSTART_SERVICES=" };
+                                        "TITANIA_IMAGE_CACHE", "TITANIA_SCHED_STDERR=", "TITANIA_TEST_HOOKS=", "TITANIA_NO_AUTOSTART_SERVICES=",
+                                        /* the test host's identity (honoured only with TITANIA_TEST_HOOKS): every process seeds
+                                         * the prefix's registry from it (HardwareConfig\LastConfig, volume keys); bug: a service
+                                         * started with the real host's overwrote the fake host's (tests/fingerprint.sh, flaky) */
+                                        "TITANIA_FP_ROOT=", "TITANIA_FP_VOLDEV=" };
     for (const char *k : keep) if (!strncmp(e, k, strlen(k))) return true;
     return false;
 }

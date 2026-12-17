@@ -358,8 +358,13 @@ static void test_storage(void)
     CHECK(IStorage_OpenStorage(stg, L"a:b", NULL, STGM_READ, NULL, 0, &sub) == STG_E_INVALIDNAME, "open storage: bad name");
     CHECK(IStorage_CreateStream(stg, L"s", RW_EX, 0, 0, &s) == S_OK, "create s");
     CHECK(IStorage_CreateStream(stg, L"t", RW_EX, 0, 0, &t) == S_OK && IStream_Release(t) == 0, "create t");
-    /* an open element is denied before anything else */
-    CHECK(IStorage_CreateStream(stg, L"s", RW_EX | STGM_CREATE, 0, 0, &x) == STG_E_ACCESSDENIED, "re-create an open stream");
+    /* STGM_CREATE replaces an open stream, which is reverted (Win11 26100: Wine ole32:storage32 test_storage_stream
+     * passes on Windows; Titania since 2337147a); without it an open element is denied before anything else */
+    CHECK(IStorage_CreateStream(stg, L"s", RW_EX | STGM_CREATE, 0, 0, &x) == S_OK && x, "re-create an open stream");
+    if (x) {
+        CHECK(IStream_Write(s, "x", 1, NULL) == STG_E_REVERTED, "the replaced stream is reverted");
+        IStream_Release(s); s = x; x = NULL;
+    }
     CHECK(IStorage_CreateStream(stg, L"s", RW_EX, 0, 0, &x) == STG_E_ACCESSDENIED, "create over an open stream");
     CHECK(IStorage_OpenStorage(stg, L"s", NULL, RW_EX, NULL, 0, &sub) == STG_E_ACCESSDENIED, "open storage over an open stream");
     CHECK(IStorage_CreateStream(stg, L"t", RW_EX, 0, 0, &x) == STG_E_FILEALREADYEXISTS, "a closed one exists");

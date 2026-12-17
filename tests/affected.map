@@ -2763,3 +2763,5 @@ src/pipe.cpp              ^(pipe|wave_1039_libuv_v1)\b
 src/dirwatch.cpp          ^(dirwatch|wave_1039_libuv_v1)\b
 src/console_input.cpp     ^(console|wave_1039_libuv_v1)\b
 src/console_output.cpp    ^(console|wave_1039_libuv_v1)\b
+# fingerprint.sh: the session svchost keeps the test host identity (keep_env: TITANIA_FP_ROOT/TITANIA_FP_VOLDEV)
+src/services.cpp          ^fingerprint\b
