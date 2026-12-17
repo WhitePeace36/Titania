@@ -680,23 +680,27 @@ static void put_addr_block(char *p, DWORD space, const sockaddr_storage *a, sock
 /* ---- control messages (WSARecvMsg/WSASendMsg): Windows' WSACMSGHDR { SIZE_T len; INT level, type; }
  * with the data right after it, each header aligned to a pointer */
 static size_t wcm_align(size_t n) { return (n + sizeof(void *) - 1) & ~(sizeof(void *) - 1); }
-/* host control messages -> w->Control (its len set); returns WMSG_CTRUNC when they did not fit,
- * WMSG_BCAST/WMSG_MCAST from the packet info */
+/* host control messages -> w->Control; returns WMSG_CTRUNC when they did not fit, WMSG_BCAST/WMSG_MCAST from the
+ * packet info. Win11 26100 on truncation: Control.len is the length all of them need (also with no buffer), and the
+ * buffer gets the stream's first Control.len bytes (x64) or the headers that fit whole, with their data cut (WOW64) */
 ULONG tt_ws2::ctl_to_win(const tt_sock *s, msghdr *m, WSAMSG_ *w)
 {
     WSABUF ctrl = {};
     if (!tt_poke_copy(&ctrl, &w->Control, sizeof ctrl)) return 0;
     char *out = ctrl.buf; size_t cap = out ? ctrl.len : 0, used = 0;
     ULONG flags = (m->msg_flags & MSG_CTRUNC) ? WMSG_CTRUNC : 0;
+    auto copy = [&](size_t at, const void *d, size_t n) {   /* the part of [at, at + n) inside the buffer */
+        if (at >= cap) return;
+        if (!tt_poke_copy(out + at, d, n < cap - at ? n : cap - at)) flags |= WMSG_CTRUNC;
+    };
     auto put = [&](int level, int type, const void *d, size_t len) {
-        if (len > cap || WCM_HDR > cap - len || used > cap - WCM_HDR - len) { flags |= WMSG_CTRUNC; return; }
         char hdr[WCM_HDR];
         SIZE_T cl = WCM_HDR + len;
         memcpy(hdr, &cl, sizeof cl); memcpy(hdr + sizeof cl, &level, 4); memcpy(hdr + sizeof cl + 4, &type, 4);
-        char *p = out + used;
-        if (!tt_poke_copy(p, hdr, WCM_HDR) || !tt_poke_copy(p + WCM_HDR, d, len)) { flags |= WMSG_CTRUNC; return; }
-        size_t next = wcm_align(used + WCM_HDR + len);
-        used = (next < used || next > cap) ? cap : next;
+        size_t end = used + WCM_HDR + len;
+        if (end > cap) flags |= WMSG_CTRUNC;
+        if (sizeof(void *) == 8 || used + WCM_HDR <= cap) { copy(used, hdr, WCM_HDR); copy(used + WCM_HDR, d, len); }
+        used = wcm_align(end);
     };
     uint8_t rcv_opts = __atomic_load_n(&s->rcv_opts, __ATOMIC_RELAXED);
     for (cmsghdr *c = m->msg_control ? CMSG_FIRSTHDR(m) : nullptr; c; c = CMSG_NXTHDR(m, c)) {
@@ -740,7 +744,7 @@ ULONG tt_ws2::ctl_to_win(const tt_sock *s, msghdr *m, WSAMSG_ *w)
             }
         }
     }
-    ULONG ulen = (ULONG)used;
+    ULONG ulen = (ULONG)(!(flags & WMSG_CTRUNC) && used > cap ? cap : used);   /* (fits but for the last padding) */
     tt_poke(&w->Control.len, ulen);
     return flags;
 }
@@ -852,6 +856,26 @@ void tt_ws2::tcp_defaults(int fd)
     int syn = 4;
     setsockopt(fd, IPPROTO_TCP, TCP_SYNCNT, &syn, sizeof syn);
 }
+/* Windows: a ConnectEx socket reused by TF_REUSE_SOCKET stays bound, ConnectEx works on it again (an accepted one
+ * stays unbound for AcceptEx). The old fd still holds the port, so both take SO_REUSEADDR for the bind; the new fd
+ * gets the old fd's setting back. Best effort: when the address cannot be had the socket is unbound as before. */
+static void rebind_connector(const tt_sock *s, int old, int nfd)
+{
+    sockaddr_storage la; socklen_t ll = sizeof la;
+    int ra = 0, on = 1; socklen_t rl = sizeof ra;
+    if (!s->ex_connector || (s->family != AF_INET && s->family != AF_INET6) || getsockname(old, (sockaddr *)&la, &ll) || getsockopt(old, SOL_SOCKET, SO_REUSEADDR, &ra, &rl)) return;
+    setsockopt(old, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
+    setsockopt(nfd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
+    bind(nfd, (sockaddr *)&la, ll);
+    setsockopt(nfd, SOL_SOCKET, SO_REUSEADDR, &ra, sizeof ra);
+}
+/* packets leave with Windows' DefaultTTL / hop limit 128 (Linux: 64): a peer sees what a Windows sender gives */
+void tt_ws2::ttl_default(int fd, int family)
+{
+    int ttl = 128;
+    if (family == AF_INET) setsockopt(fd, IPPROTO_IP, IP_TTL, &ttl, sizeof ttl);
+    else if (family == AF_INET6) setsockopt(fd, IPPROTO_IPV6, IPV6_UNICAST_HOPS, &ttl, sizeof ttl);
+}
 /* TF_REUSE_SOCKET (s->m held): the socket starts over unconnected, for AcceptEx or ConnectEx */
 bool tt_ws2::reuse_locked(tt_sock *s)
 {
@@ -859,7 +883,9 @@ bool tt_ws2::reuse_locked(tt_sock *s)
     if (nfd < 0) return false;
     if (s->family == AF_INET6) { int on = 1; setsockopt(nfd, IPPROTO_IPV6, IPV6_V6ONLY, &on, sizeof on); }
     if (s->type == SOCK_STREAM && s->proto == IPPROTO_TCP) tcp_defaults(nfd);
+    ttl_default(nfd, s->family);
     int old = s->o->u.file.fd;
+    rebind_connector(s, old, nfd);
     if (s->in_epoll) { epoll_event e = {}; epoll_ctl(ep_fd, EPOLL_CTL_DEL, old, &e); s->in_epoll = false; s->armed = 0; s->fd_swapped = true; defer_release(s->o); }
     __atomic_store_n(&s->bound_fd, -1, __ATOMIC_RELEASE);
     __atomic_store_n(&s->o->u.file.fd, nfd, __ATOMIC_SEQ_CST);
@@ -873,6 +899,7 @@ bool tt_ws2::reuse_locked(tt_sock *s)
     __atomic_store_n(&s->state, ST_FRESH, __ATOMIC_RELEASE);
     s->peer_len = 0;
     __atomic_store_n(&s->reset_err, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&s->ctx_stale, false, __ATOMIC_RELAXED);
     excl_bind_remove(s);
     if (s->accept_listener) { tt_object_release(s->accept_listener); s->accept_listener = nullptr; }
     if (s->deferred_reenable) {
@@ -1010,6 +1037,9 @@ static int udp_icmp_recv(tt_sock *s, int fd, int err)
     if (err == ECONNREFUSED || (u.cls & UE_RESET)) { __atomic_store_n(&s->udp_reset_pending, false, __ATOMIC_RELAXED); return __atomic_load_n(&s->udp_connreset, __ATOMIC_RELAXED) ? 1 : 0; }
     return u.icmp_match && !u.local_match ? 0 : -1;
 }
+/* NTSTATUS a failed receive completes with: Windows ends a UDP receive the ICMP port unreachable reset with
+ * STATUS_PORT_UNREACHABLE (Win32 1234, CPython's proactor checks it), WSAECONNRESET through status_wsa */
+static DWORD recv_status(const tt_sock *s, int e) { return e == ECONNRESET && s->type == SOCK_DGRAM ? 0xC000023F : errno_status(e); }
 /* Prepare msg_iov from [iov, iov + niov) skipping the first `skip` bytes.
  * Fast path (skip == 0): uses caller's iov directly with zero copying and no 64-entry truncation
  * (up to IOV_MAX = 1024). When skip > 0, skips fully-sent and leading 0-len entries without
@@ -1215,7 +1245,7 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
         if (udp_icmp_recv_pending(s)) {
             int pe = errno;
             reenable_locked(s, WS_FD_READ | WS_FD_OOB, true, false);
-            *st = errno_status(pe);
+            *st = recv_status(s, pe);
             return 1;
         }
         for (;;) {
@@ -1234,7 +1264,7 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
             int e = errno;
             note_stream_rst(s, e);
             if (e == ECONNRESET && is_udp(s)) reenable_locked(s, WS_FD_READ | WS_FD_OOB, true, false);
-            *st = errno_status(e);
+            *st = recv_status(s, e);
             return 1;
         }
         reenable_locked(s, WS_FD_READ | WS_FD_OOB, !(op->flags & MSG_PEEK), false);
@@ -1259,6 +1289,7 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
         }
         int err = connect_result_locked(s);
         if (err) { *st = errno_status(err); return 1; }
+        __atomic_store_n(&s->ctx_stale, true, __ATOMIC_RELAXED); s->ex_connector = true;
         op->kind = OP_SEND;
         if (!op->total) { *st = 0; return 1; }
     }
@@ -1330,6 +1361,7 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
         retire_fd_locked(as, old);
         __atomic_store_n(&as->state, ST_CONNECTED, __ATOMIC_RELEASE); as->connected_at = time(nullptr);
         as->peer = peer; as->peer_len = pl;
+        __atomic_store_n(&as->ctx_stale, true, __ATOMIC_RELAXED); as->ex_connector = false;
         as->afd_mute = 0;
         as->family = s->family; as->type = s->type; as->proto = s->proto;
         if (s->family == AF_UNIX) un_name_inherit(as, s);   /* its local name: the listener's */
@@ -1759,7 +1791,7 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
          * inline by finish_inline) so EAGAIN + concurrent closesocket never leaves ov->Internal
          * stuck at S_PENDING. */
         if (udp_icmp_recv_pending(s)) {
-            DWORD st = errno_status(errno);
+            DWORD st = recv_status(s, errno);
             reenable(s, WS_FD_READ | WS_FD_OOB, true);
             ov->InternalHigh = 0;
             __atomic_store_n(&ov->Internal, (ULONG_PTR)st, __ATOMIC_SEQ_CST);
@@ -1798,7 +1830,7 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
         }
         if (errno != EAGAIN) {
             int e = errno;
-            DWORD st = errno_status(e);
+            DWORD st = recv_status(s, e);
             if (e == ECONNRESET) reenable(s, WS_FD_READ | WS_FD_OOB, true);
             ov->InternalHigh = 0;
             __atomic_store_n(&ov->Internal, (ULONG_PTR)st, __ATOMIC_SEQ_CST);
@@ -1811,7 +1843,7 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
         /* Re-check udp_reset_pending under s->m: a concurrent sendmsg may have drained MSG_ERRQUEUE
          * and recorded a port-unreachable reset while our lock-free recvmsg returned EAGAIN. */
         if (s->rq.empty() && udp_icmp_recv_pending(s)) {
-            DWORD st = errno_status(errno);
+            DWORD st = recv_status(s, errno);
             reenable_locked(s, WS_FD_READ | WS_FD_OOB, true, true);
             pthread_mutex_unlock(&s->m);
             ov->InternalHigh = 0;
@@ -1947,7 +1979,7 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
             }
             if (s->type == SOCK_STREAM && !(flags & (MSG_OOB | MSG_PEEK))) stash_oob_locked(s, fd);
             if (udp_icmp_recv_pending(s)) {
-                DWORD st = errno_status(errno);
+                DWORD st = recv_status(s, errno);
                 reenable_locked(s, WS_FD_READ | WS_FD_OOB, true, true);
                 pthread_mutex_unlock(&s->m);
                 __atomic_store_n(&ov->Internal, (ULONG_PTR)st, __ATOMIC_SEQ_CST);
@@ -1992,7 +2024,7 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
             if (errno != EAGAIN) {
                 int e = errno;
                 note_stream_rst(s, e);
-                DWORD st = errno_status(e);
+                DWORD st = recv_status(s, e);
                 if (e == ECONNRESET && is_udp(s)) reenable_locked(s, WS_FD_READ | WS_FD_OOB, true, true);
                 pthread_mutex_unlock(&s->m);
                 __atomic_store_n(&ov->Internal, (ULONG_PTR)st, __ATOMIC_SEQ_CST);

@@ -590,14 +590,16 @@ static void recv_send_msg(void)
     DWORD fl = 0;
     CHECK(WaitForSingleObject(ov.hEvent, 2000) == WAIT_OBJECT_0 &&
           !WSAGetOverlappedResult(r, &ov, &n, FALSE, &fl) && WSAGetLastError() == WSAEMSGSIZE && n == 5);
-    CHECK(m.dwFlags == MSG_CTRUNC && m.Control.len == 0);   /* the packet info had no room */
+    /* no room: Control.len is what the packet info and ECN need (Win11 26100) */
+    const ULONG ctl_need = WSA_CMSG_SPACE(sizeof(IN_PKTINFO)) + WSA_CMSG_SPACE(sizeof(INT));
+    CHECK(m.dwFlags == MSG_CTRUNC && m.Control.len == ctl_need);
     /* overlapped inline path (data already queued) with too-small control buffer: immediate WSAEMSGSIZE */
     CHECK(sendto(t, "inln", 4, 0, (struct sockaddr *)&a, sizeof a) == 4);
     Sleep(20);
     ResetEvent(ov.hEvent);
     m.Control.buf = NULL; m.Control.len = 0; m.dwFlags = 0; m.namelen = sizeof from; n = 0;
     CHECK(pRecvMsg(r, &m, &n, &ov, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEMSGSIZE && n == 4);
-    CHECK(m.dwFlags == MSG_CTRUNC && m.Control.len == 0);
+    CHECK(m.dwFlags == MSG_CTRUNC && m.Control.len == ctl_need);
     /* overlapped with adequate control buffer: succeeds cleanly */
     ResetEvent(ov.hEvent);
     m.Control.buf = ctl; m.Control.len = sizeof ctl; m.dwFlags = 0; m.namelen = sizeof from;

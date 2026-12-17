@@ -1313,21 +1313,16 @@ static void buffer_arrays(void)
     CHECK(send(c, "ov", 2, 0) == 2);
     CHECK(WaitForSingleObject(ov.hEvent, 2000) == WAIT_OBJECT_0);
     CHECK(WSAGetOverlappedResult(s, &ov, &got, FALSE, &flags) && got == 2 && fl == 1 && tiny[0] == 'A');
-    /* Review Low #2: WSARecvMsg on SOCK_STREAM ignores m->name (even if invalid pointer) */
+    /* Win11 26100: WSARecvMsg/WSASendMsg are datagram/raw only (WSAEINVAL on SOCK_STREAM, before m->name) */
     if (precvmsg) {
         WSAMSG sm = { 0 };
         sm.name = (LPSOCKADDR)BAD; sm.namelen = 16;
         sm.lpBuffers = &wb; sm.dwBufferCount = 1;
-        CHECK(send(c, "st", 2, 0) == 2); Sleep(20);
         got = 0;
-        CHECK(!precvmsg(s, &sm, &got, NULL, NULL) && got == 2 && !memcmp(buf, "st", 2));
+        EXPECT_ERR(precvmsg(s, &sm, &got, NULL, NULL), WSAEINVAL);
         ResetEvent(ov.hEvent);
-        got = 0;
-        r = precvmsg(s, &sm, &got, &ov, NULL);
-        CHECK(r == 0 || WSAGetLastError() == WSA_IO_PENDING);
-        CHECK(send(c, "so", 2, 0) == 2);
-        CHECK(WaitForSingleObject(ov.hEvent, 2000) == WAIT_OBJECT_0);
-        CHECK(WSAGetOverlappedResult(s, &ov, &got, FALSE, &flags) && got == 2 && !memcmp(buf, "so", 2));
+        EXPECT_ERR(precvmsg(s, &sm, &got, &ov, NULL), WSAEINVAL);
+        EXPECT_ERR(WSASendMsg(c, &sm, 0, &sent, NULL, NULL), WSAEINVAL);
     }
     WSACloseEvent(ov.hEvent);
     /* SIOCATMARK with SO_OOBINLINE: FALSE while urgent data is ahead (bug: TRUE before the mark) */

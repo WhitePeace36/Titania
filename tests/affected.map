@@ -3250,3 +3250,8 @@ tests/wave_1102_sweep88_ws2_dns_afd.c ^wave_1102_sweep88_ws2_dns_afd\b
 src/ws2_32_ext.cpp        ^(sockext|wave_1102_sweep88_ws2_dns_afd)\b
 src/ws2_32_dns.cpp        ^(sockmsg|sockrobust|wave_1102_sweep88_ws2_dns_afd)\b
 src/ws2_32_afd.cpp        ^(afd|wave_948|wave_1102_sweep88_ws2_dns_afd)\b
+# wave_1109: sweep88 ws2_ext_io Win11 26100 rows (AcceptEx/ConnectEx context, TF_REUSE_SOCKET rebind, WSARecvMsg CTRUNC length, misuse, WSAPoll NVAL, TCP IP_TOS/SO_SNDBUF, TTL 128) + UDP STATUS_PORT_UNREACHABLE
+tests/wave_1109_sweep88_ws2_sock_udp.c ^wave_1109_sweep88_ws2_sock_udp\b
+src/ws2_32.cpp            ^wave_1109_sweep88_ws2_sock_udp\b
+src/ws2_32_sock.cpp       ^wave_1109_sweep88_ws2_sock_udp\b
+src/ws2_32_internal.h     ^wave_1109_sweep88_ws2_sock_udp\b

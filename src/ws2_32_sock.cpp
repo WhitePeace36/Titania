@@ -49,6 +49,7 @@ static WINAPI SOCKET tt_WSASocketW(int af, int type, int proto, WSAPROTOCOL_INFO
     int fd = socket(family, type | SOCK_CLOEXEC | SOCK_NONBLOCK, proto);
     if (fd < 0) { fail(); return INVALID_SOCKET; }
     if (family == AF_INET6) { int on = 1; setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &on, sizeof on); }   /* Windows sockets are v6-only by default */
+    ttl_default(fd, family);
     if (!proto) { socklen_t l = sizeof proto; getsockopt(fd, SOL_SOCKET, SO_PROTOCOL, &proto, &l); }
     if (type == SOCK_DGRAM && proto == IPPROTO_UDP && (family == AF_INET || family == AF_INET6)) udp_recverr(fd, family, true);   /* SIO_UDP_CONNRESET is on */
     if (type == SOCK_STREAM && proto == IPPROTO_TCP && (family == AF_INET || family == AF_INET6)) tcp_defaults(fd);
@@ -228,6 +229,7 @@ WINAPI int tt_ws2::tt_closesocket(SOCKET h)
 static WINAPI int tt_shutdown(SOCKET h, int how)
 {
     sref r; if (!r.get(h)) return SOCKET_ERROR;
+    if (__atomic_load_n(&r.s->ctx_stale, __ATOMIC_RELAXED)) { set_wsa(WSAENOTCONN); return SOCKET_ERROR; }   /* before SO_UPDATE_*_CONTEXT, even before how */
     if (how < 0 || how > 2) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     if (r.s->type == SOCK_STREAM) {
         if (r.s->state == ST_LISTENING) { set_wsa(WSAENOTCONN); return SOCKET_ERROR; }
@@ -596,6 +598,7 @@ static WINAPI int tt_getsockname(SOCKET h, void *a, int *len)
 static WINAPI int tt_getpeername(SOCKET h, void *a, int *len)
 {
     sref r; if (!r.get(h)) return SOCKET_ERROR;
+    if (__atomic_load_n(&r.s->ctx_stale, __ATOMIC_RELAXED)) { set_wsa(WSAENOTCONN); return SOCKET_ERROR; }   /* AcceptEx/ConnectEx before SO_UPDATE_*_CONTEXT */
     sockaddr_storage ss = {}; socklen_t n = sizeof ss;
     if (getpeername(r.fd, (sockaddr *)&ss, &n)) {
         int e = errno;
@@ -854,6 +857,11 @@ static bool emu_find(tt_sock *s, int level, int opt, int *v)
     return false;
 }
 static int emu_get(tt_sock *s, int level, int opt) { int v = 0; emu_find(s, level, opt, &v); return v; }
+/* IP_TOS / IPV6_TCLASS on a stream socket: kept as set (the host masks the ECN bits) */
+static bool stream_tos(const tt_sock *s, int hl, int ho)
+{
+    return s->type == SOCK_STREAM && ((hl == IPPROTO_IP && ho == IP_TOS) || (hl == IPPROTO_IPV6 && ho == IPV6_TCLASS));
+}
 static void emu_set(tt_sock *s, int level, int opt, int v)
 {
     tt::ScopedLock l(s->m);
@@ -913,6 +921,7 @@ static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int le
     if (level == 0xFFFF && opt == 0x7010) {   /* SO_UPDATE_CONNECT_CONTEXT */
         if (val && len > 0 && !user_readable(val, (size_t)len)) return fault();
         if (r.s->state != ST_CONNECTED) { set_wsa(WSAENOTCONN); return SOCKET_ERROR; }
+        __atomic_store_n(&r.s->ctx_stale, false, __ATOMIC_RELAXED);
         return 0;
     }
     int hl = level;
@@ -1012,7 +1021,7 @@ static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int le
         if (hl == IPPROTO_IP && ho == IP_TOS && (v < 0 || v > 255)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
         if (is_ttl_opt(level, opt)) {
             bool def = v == 0;
-            if (def) v = -1;   /* Windows accepts TTL/hops 0; Linux rejects 0 with EINVAL */
+            if (def) v = 128;   /* Windows accepts TTL/hops 0 (the default, ttl_default); Linux rejects 0 with EINVAL */
             if (sso(s, hl, ho, &v, sizeof v)) return SOCKET_ERROR;
             emu_set(r.s, level, opt, !def);   /* set: getsockopt reports the host value instead of Windows' default */
             return 0;
@@ -1030,6 +1039,11 @@ static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int le
             int on = v || r.s->connected_bcast;
             if (sso(s, hl, ho, &on, sizeof on)) return SOCKET_ERROR;
             __atomic_store_n(&r.s->so_broadcast, v != 0, __ATOMIC_RELAXED);
+            return 0;
+        }
+        if (stream_tos(r.s, hl, ho)) {   /* Linux keeps a TCP socket's ECN bits to itself: Windows reads back what was set */
+            if (sso(s, hl, ho, &v, sizeof v)) return SOCKET_ERROR;
+            emu_set(r.s, level, opt, v);
             return 0;
         }
         return sso(s, hl, ho, &v, sizeof v);
@@ -1052,9 +1066,11 @@ static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int le
         return 0;
     }
     case 0x700B:   /* SO_UPDATE_ACCEPT_CONTEXT: AcceptEx's completion already made the socket connected. libevent sets it
-                    * on the fresh socket before AcceptEx too, and Windows' AcceptEx still takes it (bug: it was marked
-                    * connected here and every AcceptEx then failed with WSAEINVAL) */
+                    * on the fresh socket before AcceptEx too: Windows fails it with WSAENOTCONN and AcceptEx still takes
+                    * the socket (bug: it was marked connected here and every AcceptEx then failed with WSAEINVAL) */
         if (len < (int)sizeof(SOCKET)) return fault();
+        if (r.s->state != ST_CONNECTED) { set_wsa(WSAENOTCONN); return SOCKET_ERROR; }
+        __atomic_store_n(&r.s->ctx_stale, false, __ATOMIC_RELAXED);
         return 0;
     }
     if (level == IPPROTO_TCP) switch (opt) {
@@ -1245,7 +1261,9 @@ static int getsockopt_impl(SOCKET h, int level, int opt, char *val, int *len)
         } else if (hl == SOL_SOCKET && ho == SO_BROADCAST) v = __atomic_load_n(&r.s->so_broadcast, __ATOMIC_RELAXED);   /* not the host option (sock_connect) */
         else if (host_int(hl, ho, &v)) return SOCKET_ERROR;
         if (ho == SO_TYPE && hl == SOL_SOCKET) v = r.s->type;
-        if (hl == SOL_SOCKET && (ho == SO_RCVBUF || ho == SO_SNDBUF) && !emu_find(r.s, level, opt, &v)) v = 65536;
+        if (hl == SOL_SOCKET && (ho == SO_RCVBUF || ho == SO_SNDBUF) && !emu_find(r.s, level, opt, &v))
+            v = ho == SO_SNDBUF && r.s->type == SOCK_STREAM ? 0x20000 : 65536;   /* Windows' defaults (Win11 26100: TCP sends 128 KiB) */
+        if (stream_tos(r.s, hl, ho)) emu_find(r.s, level, opt, &v);
         int set = 0;
         if (is_ttl_opt(level, opt) && !(emu_find(r.s, level, opt, &set) && set)) v = 128;   /* Windows' DefaultTTL, Linux's is 64 */
         return put_val(v);
@@ -1653,8 +1671,7 @@ WINAPI int tt_ws2::tt_WSAPoll(WSAPOLLFD *fds, ULONG n, int timeout)
         short re = 0, h = p[i].revents;
         bool pre_invalid = (p[i].fd < 0);
         if (pre_invalid) {
-            /* a mixed set keeps INVALID_SOCKET as a quiet slot (only the all-invalid case is Win11-verified, above) */
-            if (fds[i].fd != INVALID_SOCKET || (fds[i].events & ~(WP_RDNORM | WP_RDBAND | WP_WRNORM))) re |= WP_NVAL;
+            re |= WP_NVAL;   /* also INVALID_SOCKET in a mixed set, not counted (Win11 26100) */
         } else if (gone[i]) {
             re |= WP_NVAL;   /* closed during the poll too (Wine sock.c test_poll) */
         } else {
@@ -1859,6 +1876,7 @@ WINAPI int tt_ws2::tt_WSARecvMsg(SOCKET h, WSAMSG_ *m, DWORD *recvd, WSAOV *ov, 
 {
     if (!m || !user_writable(m, sizeof *m)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     sref r; if (!r.get(h)) return SOCKET_ERROR;
+    if (r.s->type == SOCK_STREAM) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }   /* datagram and raw sockets only (Win11 26100) */
     if ((!ov && !recvd) || (recvd && !user_writable(recvd, sizeof *recvd))) return fault();
     if (ov && cb && r.o->port) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     if (__atomic_load_n(&r.s->rd_shut, __ATOMIC_ACQUIRE)) { set_wsa(WSAESHUTDOWN); return SOCKET_ERROR; }
@@ -1897,6 +1915,7 @@ WINAPI int tt_ws2::tt_WSASendMsg(SOCKET h, WSAMSG_ *m, DWORD flags, DWORD *sent,
     if (r.s->type == SOCK_STREAM) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     if (ov && cb && r.o->port) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     if (__atomic_load_n(&r.s->wr_shut, __ATOMIC_ACQUIRE)) { set_wsa(WSAESHUTDOWN); return SOCKET_ERROR; }
+    flags &= ~1u;   /* MSG_OOB means nothing without a stream: Windows sends the datagram (the host fails it) */
     if (!ov && (!sent || !user_writable(sent, sizeof *sent))) {
         /* Windows auto-binds an unbound datagram socket before validating lpNumberOfBytesSent. */
         if (r.s->type == SOCK_DGRAM && unbound(r.s, r.fd)) {

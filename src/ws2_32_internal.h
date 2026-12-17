@@ -174,6 +174,9 @@ struct alignas(64) tt_sock {
     bool udp_reset_pending = false;            /* a send ate an ICMP port unreachable: the next receive reports it */
     bool wr_shut = false;                      /* shutdown(SD_SEND) or DisconnectEx: sends fail with WSAESHUTDOWN */
     bool rd_shut = false;                      /* shutdown(SD_RECEIVE) */
+    bool ctx_stale = false;                    /* atomic: AcceptEx/ConnectEx connected it and SO_UPDATE_*_CONTEXT was not set yet:
+                                                * getpeername and shutdown fail with WSAENOTCONN (Win11 26100) */
+    bool ex_connector = false;                 /* ConnectEx connected it: TF_REUSE_SOCKET keeps it bound to its address (m) */
     bool accept_pending = false;               /* atomic: targeted as accept socket by an in-flight AcceptEx */
     tt_object *accept_listener = nullptr;      /* listener holding an in-flight AcceptEx targeting this socket (m; holds ref) */
     int reset_err = 0;                         /* atomic: TCP RST seen (persists past Linux SO_ERROR/EOF clear) */
@@ -334,6 +337,7 @@ void flush_deferred_locked(tt_sock *s);
 void retire_fd_locked(tt_sock *s, int fd);
 bool reuse_locked(tt_sock *s);
 void tcp_defaults(int fd);
+void ttl_default(int fd, int family);
 bool selected(const tt_sock *s);
 void set_bufs(sock_op *op, const WSABUF *b, DWORD n);
 void set_connected(tt_sock *s);
