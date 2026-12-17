@@ -849,7 +849,9 @@ static void test_lockbytes(void)
     CHECK_HR(StgIsStorageILockBytes(NULL), STG_E_INVALIDPOINTER);
     CHECK_HR(StgCreateDocfileOnILockBytes(NULL, STGM_CREATE | RW_EX, 0, &stg), STG_E_INVALIDPOINTER);
     CHECK_HR(StgCreateDocfileOnILockBytes(lb, STGM_CREATE | RW_EX, 0, NULL), STG_E_INVALIDPOINTER);
-    CHECK_HR(StgCreateDocfileOnILockBytes(lb, STGM_CREATE | STGM_READ | STGM_SHARE_EXCLUSIVE, 0, &stg), STG_E_INVALIDFLAG);
+    /* a read-only root on lock bytes is allowed; it just cannot commit (Win11 26100) */
+    CHECK_HR(StgCreateDocfileOnILockBytes(lb, STGM_CREATE | STGM_READ | STGM_SHARE_EXCLUSIVE, 0, &stg), S_OK);
+    if (stg) { CHECK_HR(IStorage_Commit(stg, 0), STG_E_ACCESSDENIED); IStorage_Release(stg); stg = NULL; }
     CHECK_HR(StgCreateDocfileOnILockBytes(lb, STGM_CREATE | RW_EX, 0, &stg), S_OK);
     if (!stg) return;
     CHECK_HR(StgIsStorageILockBytes(lb), S_OK);   /* the header is there at once */

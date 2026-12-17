@@ -115,10 +115,19 @@ static WINAPI WORD tt_UuidHash(const GUID *u, LONG *st)
     memcpy(w, u, sizeof w);
     return (WORD)(w[0] ^ w[1] ^ w[2] ^ w[3] ^ w[4] ^ w[5] ^ w[6] ^ w[7]);
 }
+/* Win11 26100 formats the UUID unchecked: a NULL one faults (UuidHash and friends take NULL as nil) */
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
+static LONG uuid_fault()
+{
+    ULONG_PTR info[2] = { 0, 0 };
+    tt_RaiseException(0xC0000005u, 0, 2, info);
+    return 87;   /* a handler continued */
+}
 static WINAPI LONG tt_UuidToStringA(const GUID *u, char **out)
 {
     if (!out) return 87;
-    char s[37]; format(u ? u : &nil, s);
+    if (!u) return uuid_fault();
+    char s[37]; format(u, s);
     char *b = (char *)tt_heap_alloc(37, false);
     if (!b) return RPC_S_OUT_OF_MEMORY;
     memcpy(b, s, 37); *out = b;
@@ -127,7 +136,8 @@ static WINAPI LONG tt_UuidToStringA(const GUID *u, char **out)
 static WINAPI LONG tt_UuidToStringW(const GUID *u, WCHAR **out)
 {
     if (!out) return 87;
-    char s[37]; format(u ? u : &nil, s);
+    if (!u) return uuid_fault();
+    char s[37]; format(u, s);
     WCHAR *b = (WCHAR *)tt_heap_alloc(37 * 2, false);
     if (!b) return RPC_S_OUT_OF_MEMORY;
     for (int i = 0; i < 37; i++) b[i] = (WCHAR)s[i];

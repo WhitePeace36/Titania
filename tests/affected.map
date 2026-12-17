@@ -3340,3 +3340,14 @@ src/shlwapi_stream.cpp    ^(shlwapi|wave_1119_win11_wineisms_wave3)\b
 src/shlwapi_misc.cpp      ^(shlwapi|wave_1119_win11_wineisms_wave3)\b
 src/ntdll_syscalls_ext.cpp ^(ntdll|wave_1119_win11_wineisms_wave3)\b
 src/rtl_path.cpp          ^(rtl|files|wave_1119_win11_wineisms_wave3)\b
+# wave_1111: live Win11 26100 sweep89 (rpc_ndr, com_stg, xml_ms, sec_auth)
+tests/wave_1111_sweep89_rpc_stg_xml_sec.c ^wave_1111_sweep89_rpc_stg_xml_sec\b
+src/rpc_rt.cpp            ^wave_1111_sweep89_rpc_stg_xml_sec\b
+src/rpcrt4.cpp            ^wave_1111_sweep89_rpc_stg_xml_sec\b
+src/rpcrt4_ext.cpp        ^wave_1111_sweep89_rpc_stg_xml_sec\b
+src/security_aclapi.cpp   ^wave_1111_sweep89_rpc_stg_xml_sec\b
+src/security_sd.cpp       ^wave_1111_sweep89_rpc_stg_xml_sec\b
+src/ole32_storage.cpp     ^wave_1111_sweep89_rpc_stg_xml_sec\b
+src/ole32_propset.cpp     ^wave_1111_sweep89_rpc_stg_xml_sec\b
+src/msxml.cpp             ^wave_1111_sweep89_rpc_stg_xml_sec\b
+src/xmllite.cpp           ^wave_1111_sweep89_rpc_stg_xml_sec\b

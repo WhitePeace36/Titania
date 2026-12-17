@@ -680,12 +680,16 @@ public:
     }
     ~PropStg()
     {
-        if (dirty && writable()) save();
+        /* a non-simple set keeps only committed changes: Release drops the rest (Win11 26100) */
+        if (dirty && writable() && !holder) save();
         clear();
         stm->Release();
         if (holder) holder->Release();
     }
     bool writable() const { return (mode & 3) != STGM_READ; }
+    /* the set's stream is gone (IPropertySetStorage::Delete or Create over it, its storage reverted or released):
+     * Windows then fails every call with STG_E_REVERTED */
+    bool reverted() { STATSTG st = {}; return stm->Stat(&st, STATFLAG_NONAME) == cfb::STG_E_REVERTED; }
     void clear() { for (auto &p : props) pv_clear(&p.second); props.clear(); names.clear(); others.clear(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IPropertyStorage }); }
 
@@ -847,7 +851,13 @@ public:
     {
         if (!n) return S_FALSE;
         if (!spec || !out) return E_INVALIDARG;
+        /* the dictionary and an empty name cannot be read (Win11 26100) */
+        for (ULONG i = 0; i < n; i++)
+            if ((spec[i].ulKind == PRSPEC_PROPID && spec[i].propid == PID_DICTIONARY) ||
+                (spec[i].ulKind == PRSPEC_LPWSTR && spec[i].lpwstr && !spec[i].lpwstr[0]))
+                return cfb::STG_E_INVALIDPARAMETER;
         tt::ScopedLock l(lock);
+        if (reverted()) return cfb::STG_E_REVERTED;
         bool any = false;
         for (ULONG i = 0; i < n; i++) {
             memset(&out[i], 0, sizeof out[i]);
@@ -870,8 +880,10 @@ public:
         if (!n) return S_OK;
         if (!spec || !in) return E_INVALIDARG;
         tt::ScopedLock l(lock);
+        if (reverted()) return cfb::STG_E_REVERTED;
         if (!writable()) return cfb::STG_E_ACCESSDENIED;
         /* validate every entry first: Windows writes nothing when one of them is bad (Win11 26100) */
+        bool grows = false;   /* an earlier entry of this call adds a property */
         for (int pass = 0; pass < 2; pass++)
             for (ULONG i = 0; i < n; i++) {
                 ULONG id;
@@ -893,16 +905,17 @@ public:
                 if (id == PID_DICTIONARY || id == PID_BEHAVIOR || id == PID_ILLEGAL || id == PID_MODIFY_TIME || id == PID_SECURITY)
                     return cfb::STG_E_INVALIDPARAMETER;
                 if (id == PID_CODEPAGE) {
-                    if (!pass && (v.vt != VT_I2 || !props.empty() || !names.empty())) return cfb::STG_E_INVALIDPARAMETER;
+                    if (!pass && (v.vt != VT_I2 || grows || !props.empty() || !names.empty())) return cfb::STG_E_INVALIDPARAMETER;
                     if (pass) cp = (USHORT)v.iVal;
                     continue;
                 }
                 if (id == PID_LOCALE) {
-                    if (!pass && (v.vt != VT_UI4 || !props.empty())) return cfb::STG_E_INVALIDPARAMETER;
+                    if (!pass && (v.vt != VT_UI4 || grows || !props.empty())) return cfb::STG_E_INVALIDPARAMETER;
                     if (pass) { locale = v.ulVal; have_locale = true; }
                     continue;
                 }
                 if (!vt_ok(v.vt)) return cfb::STG_E_INVALIDPARAMETER;
+                grows = true;
                 if (!pass) continue;
                 PV c;
                 HRESULT hr = pv_copy(&c, &v);
@@ -918,6 +931,7 @@ public:
         if (!n) return S_OK;
         if (!spec) return E_INVALIDARG;
         tt::ScopedLock l(lock);
+        if (reverted()) return cfb::STG_E_REVERTED;
         if (!writable()) return cfb::STG_E_ACCESSDENIED;
         for (ULONG i = 0; i < n; i++) {
             ULONG id;
@@ -936,6 +950,7 @@ public:
         if (!n) return S_FALSE;
         if (!ids || !out) return E_INVALIDARG;
         tt::ScopedLock l(lock);
+        if (reverted()) return cfb::STG_E_REVERTED;
         bool any = false;
         for (ULONG i = 0; i < n; i++) {
             auto it = names.find(ids[i]);
@@ -949,9 +964,11 @@ public:
         if (!n) return S_OK;
         if (!ids || !nm) return E_INVALIDARG;
         tt::ScopedLock l(lock);
+        if (reverted()) return cfb::STG_E_REVERTED;
         if (!writable()) return cfb::STG_E_ACCESSDENIED;
         for (ULONG i = 0; i < n; i++) {
-            if (ids[i] == PID_DICTIONARY || ids[i] == PID_CODEPAGE || ids[i] >= PID_LOCALE || !nm[i]) return cfb::STG_E_INVALIDPARAMETER;
+            if (ids[i] == PID_DICTIONARY) continue;   /* skipped, S_OK (Win11 26100) */
+            if (ids[i] == PID_CODEPAGE || ids[i] >= PID_LOCALE || !nm[i]) return cfb::STG_E_INVALIDPARAMETER;
             ULONG other;
             if (find_name(nm[i], &other) && other != ids[i]) return cfb::STG_E_INVALIDPARAMETER;
             names[ids[i]] = wz(nm[i]);
@@ -963,6 +980,7 @@ public:
         if (!n) return S_OK;
         if (!ids) return E_INVALIDARG;
         tt::ScopedLock l(lock);
+        if (reverted()) return cfb::STG_E_REVERTED;
         if (!writable()) return cfb::STG_E_ACCESSDENIED;
         for (ULONG i = 0; i < n; i++) names.erase(ids[i]);
         return changed();
@@ -971,6 +989,7 @@ public:
     {
         if (f & ~0xFu) return cfb::STG_E_INVALIDFLAG;
         tt::ScopedLock l(lock);
+        if (reverted()) return cfb::STG_E_REVERTED;
         if (!writable()) return cfb::STG_E_ACCESSDENIED;   /* opened for reading (Win11 26100) */
         HRESULT hr = dirty ? save() : S_OK;
         if (hr >= 0 && holder) hr = holder->Commit(f);
@@ -979,6 +998,7 @@ public:
     HRESULT WINAPI Revert() override
     {
         tt::ScopedLock l(lock);
+        if (reverted()) return cfb::STG_E_REVERTED;
         dirty = false;
         HRESULT hr = load();
         return hr == cfb::STG_E_FILENOTFOUND ? S_OK : hr;
@@ -988,6 +1008,7 @@ public:
         if (!out) return E_INVALIDARG;
         *out = nullptr;
         tt::ScopedLock l(lock);
+        if (reverted()) return cfb::STG_E_REVERTED;
         PropEnum *e = new (std::nothrow) PropEnum();
         if (!e) return E_OUTOFMEMORY;
         e->items = std::make_shared<std::vector<PropEnum::Item>>();
@@ -1002,6 +1023,7 @@ public:
     HRESULT WINAPI SetClass(const GUID &c) override
     {
         tt::ScopedLock l(lock);
+        if (reverted()) return cfb::STG_E_REVERTED;
         if (!writable()) return cfb::STG_E_ACCESSDENIED;
         clsid = c;
         return changed();
@@ -1010,6 +1032,7 @@ public:
     {
         if (!st) return E_INVALIDARG;
         tt::ScopedLock l(lock);
+        if (reverted()) return cfb::STG_E_REVERTED;
         memset(st, 0, sizeof *st);
         st->fmtid = fmtid; st->clsid = clsid;
         st->grfFlags = (cp == CP_UNICODE ? 0u : (DWORD)PROPSETFLAG_ANSI) | (flags & (PROPSETFLAG_NONSIMPLE | PROPSETFLAG_CASE_SENSITIVE));

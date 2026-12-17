@@ -518,7 +518,7 @@ public:
     HRESULT WINAPI Stat(STATSTG *st, DWORD flags) override
     {
         if (!st || !tt_mem_writable(st, sizeof *st)) return cfb::STG_E_INVALIDPOINTER;
-        if (flags > STATFLAG_NOOPEN) return cfb::STG_E_INVALIDFLAG;
+        if (flags & ~(DWORD)STATFLAG_NONAME) return cfb::STG_E_INVALIDFLAG;   /* STATFLAG_NOOPEN too (Win11 26100) */
         STATSTG tmp = {};
         ustr name;
         {
@@ -691,6 +691,8 @@ public:
         ustr nm = wstr(name);
         if (!elem_name_ok(nm)) return cfb::STG_E_INVALIDNAME;
         bool ro = !can_write(mode) && !(mode & STGM_TRANSACTED);
+        /* a stream needs a name, but a read-only parent denies first (Win11 26100) */
+        if (nm.empty() && type == cfb::T_STREAM) return ro ? cfb::STG_E_ACCESSDENIED : cfb::STG_E_INVALIDNAME;
         uint32_t n;
         HRESULT hr;
         if (vt->find(vn, nm, &n) >= 0) {
@@ -708,7 +710,7 @@ public:
         if (r1 || r2) return cfb::STG_E_INVALIDPARAMETER;
         if (!out) return cfb::STG_E_INVALIDPOINTER;
         *out = nullptr;
-        if (!name || !cfb::name_valid(wstr(name))) return cfb::STG_E_INVALIDNAME;   /* Win11: before the mode */
+        if (!name || !elem_name_ok(wstr(name))) return cfb::STG_E_INVALIDNAME;   /* Win11: before the mode */
         Lock l(doc);
         HRESULT hr = child_mode(m, false, true);
         if (hr < 0) return hr;
@@ -888,10 +890,11 @@ public:
             return hr;
         }
         Lock2 l(doc, d->doc);
-        if (!valid() || !d->valid()) return cfb::STG_E_REVERTED;
+        if (!valid()) return cfb::STG_E_REVERTED;
         uint32_t n, x;
         cfb::Info in;
         if (vt->find(vn, nm, &n) < 0 || vt->info(n, in) < 0) return cfb::STG_E_FILENOTFOUND;
+        if (!d->valid()) return cfb::STG_E_REVERTED;   /* after the source lookup (Win11 26100) */
         if (flags == 0 && !can_write(mode)) return cfb::STG_E_ACCESSDENIED;
         if (!can_write(d->mode)) return cfb::STG_E_ACCESSDENIED;
         if (d->doc == doc && in.type == cfb::T_STORAGE && reaches(d->me.get(), d->vt, d->vn, vt, n)) return cfb::STG_E_ACCESSDENIED;
@@ -947,11 +950,9 @@ public:
         Lock l(doc);
         if (!valid()) return cfb::STG_E_REVERTED;
         HRESULT hr = S_OK;
-        if (root && (mode & STGM_TRANSACTED)) return can_write(mode) ? commit_root(flags) : cfb::STG_E_ACCESSDENIED;
-        if (mode & STGM_TRANSACTED) {
-            if (!can_write(mode)) return cfb::STG_E_ACCESSDENIED;
-            if ((hr = me->ov->commit()) < 0) return hr;
-        }
+        if (!can_write(mode)) return cfb::STG_E_ACCESSDENIED;   /* direct mode too (Win11 26100) */
+        if (root && (mode & STGM_TRANSACTED)) return commit_root(flags);
+        if ((mode & STGM_TRANSACTED) && (hr = me->ov->commit()) < 0) return hr;
         /* the file's metadata once a change reaches it (the root, or anything in direct mode below a direct root) */
         if (doc->file.writable) hr = doc->file.flush();
         return hr;
@@ -1023,6 +1024,7 @@ public:
     HRESULT WINAPI DestroyElement(const WCHAR *name) override
     {
         if (!name) return cfb::STG_E_INVALIDPOINTER;
+        if (!elem_name_ok(wstr(name))) return cfb::STG_E_INVALIDNAME;   /* before the access check (Win11 26100) */
         Lock l(doc);
         if (!valid()) return cfb::STG_E_REVERTED;
         if (doc->simple) return cfb::STG_E_INVALIDFUNCTION;
@@ -1091,7 +1093,7 @@ public:
     HRESULT WINAPI Stat(STATSTG *st, DWORD flags) override
     {
         if (!st || !tt_mem_writable(st, sizeof *st)) return cfb::STG_E_INVALIDPOINTER;
-        if (flags > STATFLAG_NOOPEN) return cfb::STG_E_INVALIDFLAG;
+        if (flags & ~(DWORD)STATFLAG_NONAME) return cfb::STG_E_INVALIDFLAG;   /* STATFLAG_NOOPEN too (Win11 26100) */
         STATSTG tmp = {};
         ustr name;
         bool need_name = false;
@@ -1500,15 +1502,15 @@ static WINAPI HRESULT tt_StgCreateDocfileOnILockBytes(ILockBytes *lb, DWORD mode
     *out = nullptr;
     if (!lb) return cfb::STG_E_INVALIDPOINTER;
     if (reserved) return cfb::STG_E_INVALIDPARAMETER;
-    HRESULT hr = check_create_mode(mode);
+    /* Win11 26100 creates a read-only root on an ILockBytes (the header is written; the root denies writes) */
+    HRESULT hr = check_create_mode(access(mode) == STGM_READ ? mode | STGM_READWRITE : mode);
     if (hr < 0) return hr;
     if (mode & STGM_DELETEONRELEASE) return cfb::STG_E_INVALIDFLAG;
+    /* an ILockBytes always exists, even empty: without STGM_CREATE it is STG_E_FILEALREADYEXISTS (Win11 26100) */
+    if (!(mode & (STGM_CREATE | STGM_CONVERT))) return cfb::STG_E_FILEALREADYEXISTS;
     std::unique_ptr<LockBytesBacking> b(new (std::nothrow) LockBytesBacking(lb));
     if (!b) return cfb::STG_E_INSUFFICIENTMEMORY;
     if ((hr = b->acquire_lock()) < 0) return hr;
-    uint64_t n = 0;
-    if ((hr = b->size(&n)) < 0) return hr;
-    if (n && !(mode & (STGM_CREATE | STGM_CONVERT))) return cfb::STG_E_FILEALREADYEXISTS;
     Doc *doc = new (std::nothrow) Doc();
     if (!doc) return cfb::STG_E_INSUFFICIENTMEMORY;
     doc->bk = std::move(b);

@@ -1547,6 +1547,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
         *out = NULL;
         if (!target || !*target) return E_FAIL;
         std::string t = utf8(target), d = normalize_xml_lf(utf8(data));
+        if (xmlValidateName(X(t), 0)) return E_FAIL;   /* not an XML Name ("bad name"): Win11 26100 */
         if (ends_markup(XML_PI_NODE, d)) return E_INVALIDARG;
         if (t == "xml") { HRESULT hr = check_xml_decl(data ? d : std::string(), !data); if (hr < 0) return hr; }
         LOCK;
@@ -1605,6 +1606,8 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
         /* element, attribute, entity reference and PI need a name; without one out stays untouched */
         if ((t.lVal == 1 || t.lVal == 2 || t.lVal == 5 || t.lVal == 7) && (!name || !*name)) return E_FAIL;
         std::string n = utf8(name), u = utf8(uri);
+        /* a prefixed element needs a namespace URI (Win11 26100: E_FAIL, out untouched) */
+        if (t.lVal == 1 && u.empty() && n.find(':') != std::string::npos) return E_FAIL;
         LOCK;
         xmlNodePtr x = NULL;
         switch (t.lVal) {

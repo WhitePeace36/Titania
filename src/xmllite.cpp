@@ -646,6 +646,7 @@ class XmlReaderObj final : public tt::Com<XmlReaderObj, IXmlReader_> {
     size_t empty_ns_base_ = 0;
 
     std::vector<ElemFrame> elem_stack_;
+    std::vector<std::pair<std::u16string, std::u16string>> entities_;   /* the internal subset's general entities */
     std::vector<NsBinding> ns_stack_;
     std::u16string base_uri_;
     std::u16string empty_str_;
@@ -687,8 +688,27 @@ class XmlReaderObj final : public tt::Com<XmlReaderObj, IXmlReader_> {
         empty_ns_base_ = 0;
         elem_stack_.clear();
         ns_stack_.clear();
+        entities_.clear();
         base_uri_.clear();
         clear_node();
+    }
+
+    /* <!ENTITY name "value"> declarations of the internal subset (DtdProcessing_Parse); the first one binds.
+     * shortcut: the value is taken literally (no nested references or markup), extend if a program needs them */
+    void read_entities(const std::u16string &sub)
+    {
+        for (size_t at = sub.find(u"<!ENTITY"); at != std::u16string::npos; at = sub.find(u"<!ENTITY", at + 1)) {
+            size_t i = at + 8;
+            while (i < sub.size() && is_xml_ws(sub[i])) i++;
+            if (i < sub.size() && sub[i] == '%') continue;   /* a parameter entity */
+            size_t n0 = i;
+            while (i < sub.size() && !is_xml_ws(sub[i]) && sub[i] != '"' && sub[i] != '\'') i++;
+            std::u16string name = sub.substr(n0, i - n0);
+            while (i < sub.size() && is_xml_ws(sub[i])) i++;
+            if (name.empty() || i >= sub.size() || (sub[i] != '"' && sub[i] != '\'')) continue;   /* external: not read */
+            size_t end = sub.find(sub[i], i + 1);
+            if (end != std::u16string::npos) entities_.push_back({ std::move(name), sub.substr(i + 1, end - i - 1) });
+        }
     }
 
     std::u16string lookup_ns(const std::u16string &prefix, bool is_attr) const
@@ -828,6 +848,7 @@ class XmlReaderObj final : public tt::Com<XmlReaderObj, IXmlReader_> {
             }
             return S_OK;
         }
+        for (const auto &e : entities_) if (e.first == ent) { out += e.second; return S_OK; }
         return WC_E_UNDECLAREDENTITY_;
     }
 
@@ -1218,6 +1239,7 @@ public:
             if (!elem_stack_.empty()) { set_nt(XMLNODE_None); return fail_with(MX_E_INPUTEND_); }
             if (conformance_ == XMLCONF_Document && !saw_root_) { set_nt(XMLNODE_None); return fail_with(WC_E_ROOTELEMENT_); }
             read_state_ = XMLREADSTATE_EndOfFile;
+            node_line_ = node_col_ = 0;   /* Win11 26100: no position once the input is done */
             set_nt(XMLNODE_None);
             return S_FALSE;
         }
@@ -1268,7 +1290,11 @@ public:
                 return S_OK;
             }
             if (match_lit(u"<!DOCTYPE")) {
-                if (dtd_proc_ == XMLDTD_Prohibit) { set_nt(XMLNODE_None); return fail_with(WC_E_DTDPROHIBITED_); }
+                if (dtd_proc_ == XMLDTD_Prohibit) {
+                    advance_n(2);   /* Win11 26100 reports the position of "DOCTYPE" */
+                    set_nt(XMLNODE_None);
+                    return fail_with(WC_E_DTDPROHIBITED_);
+                }
                 advance_n(9);
                 skip_ws();
                 node_line_ = line_;
@@ -1316,8 +1342,10 @@ public:
                     else if (c == '>' && brackets == 0) {
                         cur_local_ = name;
                         cur_qname_ = name;
-                        if (subset_start != std::u16string::npos && subset_end != std::u16string::npos && subset_end >= subset_start)
+                        if (subset_start != std::u16string::npos && subset_end != std::u16string::npos && subset_end >= subset_start) {
                             cur_value_ = buf_.substr(subset_start, subset_end - subset_start);
+                            read_entities(cur_value_);
+                        }
                         node_type_ = XMLNODE_DocumentType;
                         set_nt(node_type_);
                         return S_OK;
@@ -1400,8 +1428,11 @@ public:
                     return fail_with(WC_E_SYNTAX_);
                 }
                 if (elem_stack_.back().qname != qname) {
+                    UINT nl = node_line_, nc = node_col_;
                     set_nt(XMLNODE_None);
-                    return fail_with(WC_E_ELEMENTMATCH_);
+                    fail_with(WC_E_ELEMENTMATCH_);
+                    node_line_ = nl; node_col_ = nc;   /* at the end tag's name (Win11 26100) */
+                    return WC_E_ELEMENTMATCH_;
                 }
                 ElemFrame frame = std::move(elem_stack_.back());
                 elem_stack_.pop_back();
@@ -1863,6 +1894,7 @@ class XmlWriterObj final : public tt::Com<XmlWriterObj, IXmlWriter_> {
     bool writer_error_ = false;
     bool root_written_ = false;
     bool doctype_written_ = false;
+    bool top_text_ = false;   /* text was written outside any element */
     UINT auto_prefix_idx_ = 0;
     std::vector<Elem> stack_;
     std::vector<NsDecl> ns_stack_;
@@ -1886,6 +1918,7 @@ class XmlWriterObj final : public tt::Com<XmlWriterObj, IXmlWriter_> {
         writer_error_ = false;
         root_written_ = false;
         doctype_written_ = false;
+        top_text_ = false;
         auto_prefix_idx_ = 0;
         stack_.clear();
         ns_stack_.clear();
@@ -1920,6 +1953,10 @@ class XmlWriterObj final : public tt::Com<XmlWriterObj, IXmlWriter_> {
             cur_attr_names_.clear();
         }
     }
+
+    /* mixed content: once text is written at a level, Indent adds no line breaks there or below (Win11 26100) */
+    void note_text() { if (!stack_.empty()) stack_.back().has_text = true; else top_text_ = true; }
+    bool mixed() const { return stack_.empty() ? top_text_ : stack_.back().has_text; }
 
     void write_indent(size_t level)
     {
@@ -2155,6 +2192,8 @@ public:
 
     HRESULT WINAPI WriteStartDocument(UINT standalone) override
     {
+        if (HRESULT hr_out = check_output(); FAILED(hr_out)) return hr_out;
+        if (standalone > XMLSTANDALONE_No) return E_INVALIDARG_;   /* before the writer's state (Win11 26100) */
         if (HRESULT hr_out = check_writable(); FAILED(hr_out)) return hr_out;
         if (doc_started_ || root_written_ || doctype_written_ || !stack_.empty()) return fail_action();
         doc_started_ = true;
@@ -2215,7 +2254,7 @@ public:
             if (!stack_.back().has_text) write_indent(stack_.size());
         } else {
             if (conformance_ == XMLCONF_Document && root_written_) return fail_action();
-            write_indent(0);
+            if (!top_text_) write_indent(0);
             root_written_ = true;
         }
 
@@ -2232,7 +2271,7 @@ public:
             ns_stack_.push_back({ pref, ns });
         }
 
-        stack_.push_back({ std::move(qname), false, false, ns_base });
+        stack_.push_back({ std::move(qname), false, mixed(), ns_base });
         return S_OK;
     }
 
@@ -2389,7 +2428,7 @@ public:
         }
         close_start_tag_if_open();
         if (s.empty()) return S_OK;
-        if (!stack_.empty()) stack_.back().has_text = true;
+        note_text();
         return append_validated_u16(s.data(), s.size(), true);
     }
 
@@ -2405,7 +2444,7 @@ public:
             for (UINT i = 0; i < cwch; i++) if (!is_xml_ws(cp[i])) return fail_action();
         }
         close_start_tag_if_open();
-        if (!stack_.empty()) stack_.back().has_text = true;
+        note_text();
         return append_validated_u16((const char16_t *)pwch, cwch, true);
     }
 
@@ -2416,7 +2455,7 @@ public:
         std::u16string s;
         if (pwszText && !read_guest_wstr_xl(pwszText, s)) return E_INVALIDARG_;
         close_start_tag_if_open();
-        if (!stack_.empty()) stack_.back().has_text = true;
+        note_text();
         out_buf_.append(u"<![CDATA[");
         size_t pos = 0;
         while (pos < s.size()) {
@@ -2442,7 +2481,7 @@ public:
         if (!stack_.empty()) {
             stack_.back().has_children = true;
             if (!stack_.back().has_text) write_indent(stack_.size());
-        } else {
+        } else if (!top_text_) {
             write_indent(0);
         }
         out_buf_.append(u"<!--");
@@ -2496,12 +2535,14 @@ public:
 
     HRESULT WINAPI WriteProcessingInstruction(const WCHAR *pwszName, const WCHAR *pwszText) override
     {
-        if (HRESULT hr_out = check_writable(); FAILED(hr_out)) return hr_out;
-        if (!pwszName) return E_INVALIDARG_;
+        if (HRESULT hr_out = check_output(); FAILED(hr_out)) return hr_out;
         std::u16string name, text;
-        if (!read_guest_wstr_xl(pwszName, name) || name.empty()) return E_INVALIDARG_;
+        bool readable = pwszName && read_guest_wstr_xl(pwszName, name);
+        bool is_xml_pi = readable && u16_to_ascii_lower(name) == "xml";
+        if (is_xml_pi && name != u"xml") return WC_E_PI_;   /* "XmL" is reserved; before the writer's state (Win11 26100) */
+        if (HRESULT hr_out = check_writable(); FAILED(hr_out)) return hr_out;
+        if (!readable || name.empty()) return E_INVALIDARG_;
         if (pwszText && !read_guest_wstr_xl(pwszText, text)) return E_INVALIDARG_;
-        bool is_xml_pi = (u16_to_ascii_lower(name) == "xml");
         if (is_xml_pi) {
             if (doc_started_ || root_written_ || doctype_written_ || !stack_.empty() || xml_pi_written_)
                 return fail_action();
@@ -2511,7 +2552,7 @@ public:
         if (!stack_.empty()) {
             stack_.back().has_children = true;
             if (!stack_.back().has_text) write_indent(stack_.size());
-        } else {
+        } else if (!top_text_) {
             write_indent(0);
         }
         out_buf_.append(u"<?");
@@ -2531,7 +2572,7 @@ public:
         if (HRESULT hr_out = check_writable(); FAILED(hr_out)) return hr_out;
         if (conformance_ == XMLCONF_Document && stack_.empty()) return fail_action();
         close_start_tag_if_open();
-        if (!stack_.empty()) stack_.back().has_text = true;
+        note_text();
         char hex[16];
         snprintf(hex, sizeof hex, "&#x%X;", (unsigned)wch);
         for (const char *p = hex; *p; p++) out_buf_.push_back((char16_t)*p);
@@ -2546,7 +2587,7 @@ public:
         if (conformance_ == XMLCONF_Document && stack_.empty()) return fail_action();
         uint32_t cp = 0x10000 + (((uint32_t)(wchHigh - 0xD800) << 10) | (uint32_t)(wchLow - 0xDC00));
         close_start_tag_if_open();
-        if (!stack_.empty()) stack_.back().has_text = true;
+        note_text();
         char hex[20];
         snprintf(hex, sizeof hex, "&#x%X;", (unsigned)cp);
         for (const char *p = hex; *p; p++) out_buf_.push_back((char16_t)*p);
@@ -2562,7 +2603,7 @@ public:
         if (conformance_ == XMLCONF_Document && stack_.empty()) return fail_action();
         if (!is_valid_ncname(name)) return WC_E_NAMECHARACTER_;
         close_start_tag_if_open();
-        if (!stack_.empty()) stack_.back().has_text = true;
+        note_text();
         out_buf_.push_back('&');
         out_buf_.append(name);
         out_buf_.push_back(';');
@@ -2574,11 +2615,12 @@ public:
         if (!pwszName) return E_INVALIDARG_;
         std::u16string name;
         if (!read_guest_wstr_xl(pwszName, name) || name.empty()) return E_INVALIDARG_;
+        if (HRESULT hr_out = check_output(); FAILED(hr_out)) return hr_out;
+        if (!is_valid_qname(name)) return WC_E_NAMECHARACTER_;   /* before the writer's state (Win11 26100) */
         if (HRESULT hr_out = check_writable(); FAILED(hr_out)) return hr_out;
         if (conformance_ == XMLCONF_Document && stack_.empty()) return fail_action();
-        if (!is_valid_qname(name)) return WC_E_NAMECHARACTER_;
         close_start_tag_if_open();
-        if (!stack_.empty()) stack_.back().has_text = true;
+        note_text();
         out_buf_.append(name);
         return S_OK;
     }
@@ -2593,7 +2635,7 @@ public:
         if (writer_error_ || doc_closed_) return WR_E_INVALIDACTION_;
         if (conformance_ == XMLCONF_Document && stack_.empty()) return fail_action();
         close_start_tag_if_open();
-        if (!stack_.empty()) stack_.back().has_text = true;
+        note_text();
         out_buf_.append(tok);
         return S_OK;
     }
@@ -2610,7 +2652,7 @@ public:
         close_start_tag_if_open();
         std::u16string pref;
         if (!ns.empty() && !find_prefix_for_uri(ns, pref)) return WR_E_NAMESPACEUNDECLARED_;
-        if (!stack_.empty()) stack_.back().has_text = true;
+        note_text();
         if (!pref.empty()) { out_buf_.append(pref); out_buf_.push_back(':'); }
         out_buf_.append(loc);
         return S_OK;
@@ -2636,7 +2678,7 @@ public:
         }
         maybe_emit_auto_xml_decl();
         close_start_tag_if_open();
-        if (!stack_.empty()) stack_.back().has_text = true;
+        note_text();
         out_buf_.append(s);
         return S_OK;
     }
@@ -2650,17 +2692,18 @@ public:
         if (HRESULT hr_out = check_writable(); FAILED(hr_out)) return hr_out;
         maybe_emit_auto_xml_decl();
         close_start_tag_if_open();
-        if (!stack_.empty()) stack_.back().has_text = true;
+        note_text();
         return append_validated_u16((const char16_t *)pwch, cwch, false);
     }
 
     HRESULT WINAPI WriteWhitespace(const WCHAR *pwszWhitespace) override
     {
+        if (HRESULT hr_out = check_output(); FAILED(hr_out)) return hr_out;
+        std::u16string s;
+        if (pwszWhitespace && !read_guest_wstr_xl(pwszWhitespace, s)) return E_INVALIDARG_;
+        for (char16_t c : s) if (!is_xml_ws(c)) return WR_E_NONWHITESPACE_;   /* before the writer's state (Win11 26100) */
         if (HRESULT hr_out = check_writable(); FAILED(hr_out)) return hr_out;
         if (!pwszWhitespace) return S_OK;
-        std::u16string s;
-        if (!read_guest_wstr_xl(pwszWhitespace, s)) return E_INVALIDARG_;
-        for (char16_t c : s) if (!is_xml_ws(c)) return WR_E_NONWHITESPACE_;
         close_start_tag_if_open();
         out_buf_.append(s);
         return S_OK;

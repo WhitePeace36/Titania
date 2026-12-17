@@ -38,6 +38,7 @@
 
 bool tt_hb_peer_ok(int fd);   /* src/hbroker.cpp */
 ULONG tt_rpc_get_server_stack_size(void);   /* src/rpcrt4.cpp */
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 
 using namespace ndr;
 
@@ -258,7 +259,8 @@ DWORD parse_string_binding(const std::string &s, std::string *obj, std::string *
         *ep = unescape(first);
         if (comma != std::string::npos) *opt = unescape(in.substr(comma + 1));
     }
-    if (!obj->empty()) { GUID g; if (!parse_guid(*obj, &g)) return RPC_S_INVALID_STRING_UUID_; }
+    /* an '@' always names an object UUID: "@ncalrpc:" is RPC_S_INVALID_STRING_UUID (Win11 26100) */
+    if (start) { GUID g; if (!parse_guid(*obj, &g)) return RPC_S_INVALID_STRING_UUID_; }
     return 0;
 }
 
@@ -973,21 +975,22 @@ static DWORD compose_common(const std::string &obj, const std::string &ps, const
     *out = compose(g == nil_uuid ? std::string() : guid_text(g), ps, addr, ep, opt);
     return 0;
 }
+/* no StringBinding: Win11 26100 returns RPC_S_OK before looking at the parts (even a bad object UUID) */
 static WINAPI LONG tt_RpcStringBindingComposeA(const char *obj, const char *ps, const char *addr, const char *ep, const char *opt, char **out)
 {
+    if (!out) return 0;
     std::string s;
     DWORD st = compose_common(obj ? obj : "", ps ? ps : "", addr ? addr : "", ep ? ep : "", opt ? opt : "", &s);
     if (st) return (LONG)st;
-    if (!out) return 0;
     *out = dup_a(s);
     return *out ? 0 : RPC_S_OUT_OF_MEMORY;
 }
 static WINAPI LONG tt_RpcStringBindingComposeW(const WCHAR *obj, const WCHAR *ps, const WCHAR *addr, const WCHAR *ep, const WCHAR *opt, WCHAR **out)
 {
+    if (!out) return 0;
     std::string s;
     DWORD st = compose_common(from_w(obj), from_w(ps), from_w(addr), from_w(ep), from_w(opt), &s);
     if (st) return (LONG)st;
-    if (!out) return 0;
     *out = dup_w(s);
     return *out ? 0 : RPC_S_OUT_OF_MEMORY;
 }
@@ -1033,7 +1036,12 @@ static LONG from_string(const std::string &sb, void **out)
     return 0;
 }
 static WINAPI LONG tt_RpcBindingFromStringBindingA(const char *sb, void **out) { if (!sb) return RPC_S_INVALID_STRING_BINDING; return from_string(sb, out); }
-static WINAPI LONG tt_RpcBindingFromStringBindingW(const WCHAR *sb, void **out) { if (!sb) return RPC_S_INVALID_STRING_BINDING; return from_string(from_w(sb), out); }
+static WINAPI LONG tt_RpcBindingFromStringBindingW(const WCHAR *sb, void **out)
+{
+    /* Win11 26100 reads the string unchecked: NULL faults */
+    if (!sb) { ULONG_PTR info[2] = { 0, 0 }; tt_RaiseException(0xC0000005u, 0, 2, info); return RPC_S_INVALID_STRING_BINDING; }
+    return from_string(from_w(sb), out);
+}
 static std::string binding_text(Binding *b)
 {
     tt::ScopedLock l(b->lock);
@@ -1066,6 +1074,7 @@ static WINAPI LONG tt_RpcBindingCopy(void *src, void **dst)
 {
     if (!dst || !tt_mem_writable(dst, sizeof(*dst))) return RPC_S_INVALID_ARG;
     *dst = nullptr;
+    if (!src) return RPC_S_INVALID_ARG;   /* Win11 26100; a stale handle stays RPC_S_INVALID_BINDING */
     BindingRef b = binding_acquire(src);
     if (!b) return RPC_S_INVALID_BINDING;
     Binding *c = new (std::nothrow) Binding;

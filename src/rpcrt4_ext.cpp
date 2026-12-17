@@ -23,6 +23,7 @@
 
 using namespace ndr;
 namespace ndr { void *rpc_alloc_buf(size_t len); void rpc_free_buf(void *p); }
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 
 namespace {
 
@@ -652,14 +653,15 @@ static WINAPI LONG tt_RpcNetworkIsProtseqValidA(const char *ps)
 {
     if (!ps || !*ps) return RPC_S_INVALID_RPC_PROTSEQ;
     std::string l = rpc_lower(ps);
-    if (l == "ncalrpc" || l == "ncacn_np" || l == "ncacn_ip_tcp") return RPC_S_OK_LOCAL;
-    if (l == "ncadg_ip_udp" || l == "ncacn_http" || l == "ncacn_nb_tcp")
-        return RPC_S_PROTSEQ_NOT_SUPPORTED;
+    /* Win11 26100 knows ncacn_http; ncadg_ip_udp (gone) and anything else is RPC_S_INVALID_RPC_PROTSEQ */
+    if (l == "ncalrpc" || l == "ncacn_np" || l == "ncacn_ip_tcp" || l == "ncacn_http") return RPC_S_OK_LOCAL;
     return RPC_S_INVALID_RPC_PROTSEQ;
 }
 static WINAPI LONG tt_RpcNetworkIsProtseqValidW(const WCHAR *ps)
 {
-    if (!ps || !*ps) return RPC_S_INVALID_RPC_PROTSEQ;
+    /* Win11 26100 reads the string unchecked: NULL faults */
+    if (!ps) { ULONG_PTR info[2] = { 0, 0 }; tt_RaiseException(0xC0000005u, 0, 2, info); return RPC_S_INVALID_RPC_PROTSEQ; }
+    if (!*ps) return RPC_S_INVALID_RPC_PROTSEQ;
     return tt_RpcNetworkIsProtseqValidA(rpc_from_w(ps).c_str());
 }
 static WINAPI LONG tt_RpcNetworkInqProtseqsA(RPC_PROTSEQ_VECTORA_ **out)
@@ -969,6 +971,7 @@ static constexpr struct { uint16_t win32; uint32_t nt; } RPC_NT[] = {
 static WINAPI LONG tt_I_RpcMapWin32Status(LONG status)
 {
     for (const auto &e : RPC_NT) if (e.win32 == status) return (LONG)e.nt;
+    if (((DWORD)status >> 30) == 3) return status;   /* already an NTSTATUS error: unchanged (Win11 26100: 0xFFFFFFFF) */
     return (LONG)0xC0000001;
 }
 static WINAPI LONG tt_I_RpcNegotiateTransferSyntax(RPC_MESSAGE_ *msg)

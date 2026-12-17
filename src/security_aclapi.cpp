@@ -624,6 +624,8 @@ static WINAPI DWORD tt_SetEntriesInAclW(ULONG n, EXPLICIT_ACCESS_W_ *entries, AC
     if (!n && !old) return 0;   /* nothing at all: a NULL ACL */
     std::vector<sid_buf> sids(n);
     for (ULONG i = 0; i < n; i++) {
+        /* an unknown ACCESS_MODE fails before the entry's trustee is looked up (Win11 26100) */
+        if ((unsigned)entries[i].grfAccessMode > SET_AUDIT_FAILURE) return ERROR_INVALID_PARAMETER;
         if (entries[i].grfAccessMode == NOT_USED_ACCESS) continue;
         const TRUSTEE_W_ &t = entries[i].Trustee;
         /* TRUSTEE_BAD_FORM, or a multiple-trustee operation on a name (a SID form ignores the field) */

@@ -21,28 +21,32 @@ static bool sddl_num(const char *&p, uint64_t *v, uint64_t max, bool octal = tru
     *v = r > max ? max : r;
     return true;
 }
-/* one SID: "S-R-I-S..." (numbers decimal or 0x hex) or a two-letter alias (any case). p moves past it. */
+/* "S-R-I-S..." (numbers decimal or 0x hex) into out, which has room for max_sub sub-authorities. p moves past it. */
+static bool sid_text(const char *&p, BYTE *out, int max_sub)
+{
+    if ((p[0] != 'S' && p[0] != 's') || p[1] != '-') return false;
+    const char *q = p + 2;
+    uint64_t rev, auth, v;
+    if (!sddl_num(q, &rev, 0xFFFFFFFFu, false) || rev > 0xFFu || *q != '-') return false;   /* any byte revision is stored as-is (Windows: "S-2-1-0" converts) */
+    q++;
+    if (!sddl_num(q, &auth, 0xFFFFFFFFFFFFull, false)) return false;
+    memcpy(out, make_sid(auth, {}).b, 8);
+    out[0] = (BYTE)rev;
+    int n = 0;
+    while (q[0] == '-' && isdigit((unsigned char)q[1])) {
+        if (n == max_sub) return false;
+        q++; sddl_num(q, &v, 0xFFFFFFFFu, false);
+        DWORD d = (DWORD)v; memcpy(out + 8 + 4 * n++, &d, 4);
+    }
+    if (!n) return false;   /* "S-1-5": no sub-authority */
+    out[1] = (BYTE)n;
+    p = q;
+    return true;
+}
+/* one SID: "S-R-I-S..." or a two-letter alias (any case). p moves past it. */
 bool tt_sec::sddl_sid(const char *&p, sid_buf *out)
 {
-    if ((p[0] == 'S' || p[0] == 's') && p[1] == '-') {
-        const char *q = p + 2;
-        uint64_t rev, auth, v;
-        if (!sddl_num(q, &rev, 0xFFFFFFFFu, false) || rev > 0xFFu || *q != '-') return false;   /* any byte revision is stored as-is (Windows: "S-2-1-0" converts) */
-        q++;
-        if (!sddl_num(q, &auth, 0xFFFFFFFFFFFFull, false)) return false;
-        *out = make_sid(auth, {});
-        out->b[0] = (BYTE)rev;
-        int n = 0;
-        while (q[0] == '-' && isdigit((unsigned char)q[1])) {
-            if (n == 15) return false;
-            q++; sddl_num(q, &v, 0xFFFFFFFFu, false);
-            DWORD d = (DWORD)v; memcpy(out->b + 8 + 4 * n++, &d, 4);
-        }
-        if (!n) return false;   /* "S-1-5": no sub-authority */
-        out->b[1] = (BYTE)n;
-        p = q;
-        return true;
-    }
+    if ((p[0] == 'S' || p[0] == 's') && p[1] == '-') return sid_text(p, out->b, 15);
     if (!isalpha((unsigned char)p[0]) || !isalpha((unsigned char)p[1])) return false;
     if (!strncasecmp(p, "UD", 2)) { *out = make_sid(5, { 84, 0, 0, 0, 0, 0 }); p += 2; return true; }   /* SDDL_USER_MODE_DRIVERS */
     for (const wk &w : known) if (w.alias && !strncasecmp(p, w.alias, 2)) { *out = wk_sid(w); p += 2; return true; }
@@ -57,13 +61,18 @@ bool tt_sec::sddl_sid(const char *&p, sid_buf *out)
 static WINAPI BOOL tt_ConvertStringSidToSidA(const char *s, void **out)
 {
     if (!s || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    sid_buf b;
+    /* Win11 26100 converts more than 15 sub-authorities into a SID that IsValidSid then rejects */
+    BYTE b[8 + 4 * 255];
+    sid_buf a;
     const char *p = s;
-    if (!sddl_sid(p, &b) || *p) { tt_set_last_error(ERROR_INVALID_SID); return FALSE; }
-    DWORD l = sid_len(b.b);
+    bool ok;
+    if ((s[0] == 'S' || s[0] == 's') && s[1] == '-') ok = sid_text(p, b, 255);
+    else if ((ok = sddl_sid(p, &a))) memcpy(b, a.b, sid_len(a.b));
+    if (!ok || *p) { tt_set_last_error(ERROR_INVALID_SID); return FALSE; }
+    DWORD l = 8 + 4 * (DWORD)b[1];
     void *m = tt_local_alloc(l, false);
     if (!m) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    memcpy(m, b.b, l); *out = m;
+    memcpy(m, b, l); *out = m;
     tt_set_last_error(0);
     return TRUE;
 }
@@ -213,6 +222,7 @@ static DWORD sddl_parse(const char *s, std::vector<BYTE> &sd)
             const char *p = s;
             skip_sp(p, e);
             sid_buf sid;
+            if (p == e) return 1332;   /* "O:" / "G:" with no SID: ERROR_NONE_MAPPED (Win11 26100) */
             if (!sddl_sid(p, &sid) || p > e) return ERROR_INVALID_SID;
             skip_sp(p, e);
             if (p != e) return ERROR_INVALID_SID;
