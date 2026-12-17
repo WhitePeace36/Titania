@@ -1,0 +1,148 @@
+# libarchive's own test suite on real Windows 11 (windows-latest, 10.0.26100), one test at a time (Blueprint #10).
+# libarchive_test.exe is the static-libarchive test program, built with CMake + MSVC and /MT (static CRT) and no
+# external codec or crypto library (CNG/bcrypt for zip encryption and hashes), so it is one self-contained .exe
+# that imports Windows system DLLs only. It exercises the Win32 file system (CreateFile share modes, attributes,
+# times, hard/symbolic links, sparse files, long paths, FindFirstFile, MoveFileEx), code pages and CNG on top of
+# tar/cpio/zip/7z/... read and write. tools/win_probe/replay_libarchive.py windows runs each test of the program's
+# list in a fresh directory, with -r the *.uu reference files. publish: libarchive_win26100_<arch>.tsv, the exact
+# binary bin/libarchive/<arch>/ and the reference files bin/libarchive/ref/ (one copy for both arches), each with
+# SHA256SUMS, merged into win-probe-results; every other file there stays as it is.
+# Titania replays the same binaries: tools/win_probe/replay_libarchive.py replay RESULTS (see its docstring).
+# libarchive is pinned below: update tag and commit on purpose (results and binaries change together).
+name: win-probe-libarchive
+on:
+  push:
+    branches:
+      - 'win-probe/libarchive'
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  LIBARCHIVE_TAG: 'v3.7.7'
+  LIBARCHIVE_COMMIT: 'b439d586f53911c84be5e380445a8a259e19114c'
+
+jobs:
+  run:
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, x86]
+    name: libarchive ${{ matrix.arch }}
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tools/win_probe
+      - name: replay_libarchive.py selftest
+        run: python -I tools/win_probe/replay_libarchive.py selftest
+
+      - name: build libarchive_test (/MT)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git clone -q --depth 1 --branch $env:LIBARCHIVE_TAG https://github.com/libarchive/libarchive.git la
+          if ($LASTEXITCODE) { throw "git clone failed" }
+          $head = git -C la rev-parse HEAD
+          if ($head -ne $env:LIBARCHIVE_COMMIT) { throw "libarchive $env:LIBARCHIVE_TAG is $head, pinned $env:LIBARCHIVE_COMMIT" }
+          $plat = if ('${{ matrix.arch }}' -eq 'x64') { 'x64' } else { 'Win32' }
+          # every external library off (the runner's Strawberry Perl and vcpkg carry zlib, bzip2, ...); WERROR off
+          # so a newer MSVC's warnings never fail the build. libarchive asks for CMake 2.8.12: POLICY_VERSION_MINIMUM
+          # for CMake 4, and CMP0091 NEW (3.15) or CMAKE_MSVC_RUNTIME_LIBRARY is ignored and /MD stays.
+          cmake -S la -B lab -A $plat -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_POLICY_DEFAULT_CMP0091=NEW `
+            -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded -DENABLE_WERROR=OFF -DENABLE_TEST=ON -DENABLE_CNG=ON `
+            -DENABLE_OPENSSL=OFF -DENABLE_MBEDTLS=OFF -DENABLE_NETTLE=OFF -DENABLE_LIBB2=OFF -DENABLE_ZLIB=OFF `
+            -DENABLE_BZip2=OFF -DENABLE_LZMA=OFF -DENABLE_ZSTD=OFF -DENABLE_LZ4=OFF -DENABLE_LZO=OFF `
+            -DENABLE_LIBXML2=OFF -DENABLE_EXPAT=OFF -DENABLE_PCREPOSIX=OFF -DENABLE_PCRE2POSIX=OFF `
+            -DENABLE_ICONV=OFF -DENABLE_TAR=OFF -DENABLE_CPIO=OFF -DENABLE_CAT=OFF -DENABLE_INSTALL=OFF
+          if ($LASTEXITCODE) { throw "cmake configure failed" }
+          cmake --build lab --config Release --target libarchive_test --parallel
+          if ($LASTEXITCODE) { throw "cmake build failed" }
+          $d = "out\bin\libarchive\${{ matrix.arch }}"
+          New-Item -ItemType Directory -Force -Path $d, out\bin\libarchive\ref | Out-Null
+          Copy-Item lab\bin\Release\libarchive_test.exe $d
+          Copy-Item la\libarchive\test\*.uu out\bin\libarchive\ref
+          # self-contained: no VC runtime, UCRT or third-party DLL among the imports
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * `
+            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dumpbin = (Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -Last 1).FullName
+          $deps = & $dumpbin /nologo /dependents "$d\libarchive_test.exe" | Out-String
+          if ($deps -match '(?i)vcruntime|msvcp|ucrtbase|api-ms-win-crt') { throw "not /MT static:`n$deps" }
+          $dlls = [regex]::Matches($deps, '(?im)^\s+(\S+\.dll)\s*$') | ForEach-Object { $_.Groups[1].Value }
+          if (-not $dlls) { throw "dumpbin listed no DLLs:`n$deps" }
+          # api sets (api-ms-*/ext-ms-*) are Windows' own; any other import must be a System32 DLL
+          $other = $dlls | Where-Object { $_ -notmatch '^(api|ext)-ms-' -and
+            -not (Test-Path (Join-Path $env:SystemRoot "System32\$_")) }
+          if ($other) { throw "imports a DLL Windows does not ship: $($other -join ', ')`n$deps" }
+          "libarchive $env:LIBARCHIVE_TAG ($env:LIBARCHIVE_COMMIT), CMake Release, MSVC /MT, -A $plat, no external libraries, CNG`n$deps" |
+            Out-File -Encoding utf8 "$d\VERSION.txt"
+
+      - name: replay_libarchive.py windows
+        run: python -I tools/win_probe/replay_libarchive.py windows out/bin/libarchive/${{ matrix.arch }} --ref out/bin/libarchive/ref --out out/libarchive_win26100_${{ matrix.arch }}.tsv --logs out/logs/libarchive/${{ matrix.arch }} --timeout 15
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: libarchive-${{ matrix.arch }}
+          path: out/
+          retention-days: 14
+          if-no-files-found: ignore
+
+  publish:
+    needs: run
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # the group win-probe.yml's publish uses: both rewrite win-probe-results, one after the other
+    concurrency:
+      group: win-probe-publish
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: libarchive-*
+          path: res
+          merge-multiple: true
+      - name: libarchive results and binaries into win-probe-results
+        shell: bash
+        run: |
+          set -euo pipefail
+          rc=0; git ls-remote --exit-code origin refs/heads/win-probe-results >/dev/null || rc=$?
+          [ "$rc" = 0 ] || [ "$rc" = 2 ] || { echo "::error::git ls-remote failed ($rc)"; exit 1; }
+          tree="$RUNNER_TEMP/tree" base=
+          mkdir -p "$tree"
+          if [ "$rc" = 0 ]; then
+              git fetch -q --depth=1 origin win-probe-results
+              base=$(git rev-parse FETCH_HEAD)
+              git archive "$base" | tar -x -C "$tree"
+          fi
+          sums() { (cd "$1" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0r sha256sum > SHA256SUMS); }
+          n=0
+          for arch in x64 x86; do
+              tsv="res/libarchive_win26100_$arch.tsv"
+              # only an arch whose run wrote its TSV replaces its files; otherwise the last results stay
+              [ -f "$tsv" ] && [ -f "res/bin/libarchive/$arch/libarchive_test.exe" ] || continue
+              rm -rf "${tree:?}/bin/libarchive/$arch"
+              mkdir -p "$tree/bin/libarchive"
+              cp -r "res/bin/libarchive/$arch" "$tree/bin/libarchive/"
+              sums "$tree/bin/libarchive/$arch"
+              cp "$tsv" "$tree/"
+              echo "libarchive $arch: $(grep -vc '^#' "$tsv") rows"
+              n=$((n + 1))
+          done
+          [ "$n" -gt 0 ] || { echo "::warning title=publish::no libarchive results"; exit 0; }
+          # the reference files of the pinned tag, the same for both arches: one copy, replaced whole
+          rm -rf "${tree:?}/bin/libarchive/ref"
+          cp -r res/bin/libarchive/ref "$tree/bin/libarchive/"
+          sums "$tree/bin/libarchive/ref"
+          # the merged tree in an index of its own (the checkout's stays as it is)
+          export GIT_INDEX_FILE="$RUNNER_TEMP/win-probe-libarchive.index"
+          (cd "$tree" && git --git-dir="$GITHUB_WORKSPACE/.git" --work-tree=. add -A .)
+          new=$(git write-tree)
+          if [ -n "$base" ] && [ "$new" = "$(git rev-parse "$base^{tree}")" ]; then echo "no change"; exit 0; fi
+          commit=$(git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit-tree "$new" -m "win-probe libarchive results for $GITHUB_SHA (run $GITHUB_RUN_ID)")
+          # the lease: never replace a tip someone pushed after our fetch (or create over one that appeared)
+          git push --force-with-lease="refs/heads/win-probe-results:$base" origin "$commit:refs/heads/win-probe-results"
