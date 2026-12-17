@@ -2,8 +2,8 @@
  *   CryptGet/EnumKeyIdentifierProperty for CERT_KEY_PROV_INFO_PROP_ID (a real CRYPT_KEY_PROV_INFO, not the stored
  *   blob; Enum's pvArg), handle properties never persisted; RtlEncryptMemory/RtlDecryptMemory (block mode: no
  *   C1^C2 == P1^P2, 8/16/24/32-byte round trips under flags 0/1/2/4); chain building with many same-name
- *   certificates (key-identifier match first); streamed indefinite-length CryptMsgUpdate in small pieces; concurrent
- *   CryptMsgGetParam(COMPUTED_HASH); GeneralizedTime year 0000; AllocateAndInitializeSid / SetTokenInformation
+ *   certificates (key-identifier match first; issuer and CRL caps per store); streamed indefinite-length
+ *   CryptMsgUpdate in small pieces and split long-form headers; concurrent CryptMsgGetParam(COMPUTED_HASH); GeneralizedTime year 0000; AllocateAndInitializeSid / SetTokenInformation
  *   (TokenOwner); CredWrite CRED_PRESERVE_CREDENTIAL_BLOB; OLE clipboard CF_METAFILEPICT ownership (flush, get,
  *   release, empty); DragQueryFile/DragQueryPoint.
  */
@@ -229,6 +229,83 @@ static void test_chain_decoys(void)
     CertFreeCertificateContext(issuer);
 }
 
+static BOOL add_crl(HCERTSTORE store, HCRYPTPROV prov, const BYTE *iss, DWORD iss_len, const CRYPT_INTEGER_BLOB *revoked, WORD sec)
+{
+    CRL_INFO ci;
+    memset(&ci, 0, sizeof ci);
+    ci.dwVersion = CRL_V2;
+    ci.SignatureAlgorithm.pszObjId = (LPSTR)szOID_RSA_SHA256RSA;
+    ci.Issuer.cbData = iss_len; ci.Issuer.pbData = (BYTE *)iss;
+    SYSTEMTIME s1 = { 2021, 1, 0, 1, 0, 0, sec, 0 }, s2 = { 2040, 1, 0, 1, 0, 0, 0, 0 };
+    SystemTimeToFileTime(&s1, &ci.ThisUpdate);
+    SystemTimeToFileTime(&s2, &ci.NextUpdate);
+    CRL_ENTRY e;
+    memset(&e, 0, sizeof e);
+    if (revoked) { e.SerialNumber = *revoked; e.RevocationDate = ci.ThisUpdate; ci.cCRLEntry = 1; ci.rgCRLEntry = &e; }
+    BYTE der[2048];
+    DWORD n = sizeof der;
+    return CryptSignAndEncodeCertificate(prov, AT_SIGNATURE, X509_ASN_ENCODING, X509_CERT_CRL_TO_BE_SIGNED, &ci,
+                                         &ci.SignatureAlgorithm, NULL, der, &n) &&
+           CertAddEncodedCRLToStore(store, X509_ASN_ENCODING, der, n, CERT_STORE_ADD_ALWAYS, NULL);
+}
+
+/* the caps are per store: decoys in the caller's store hide neither the issuer in the root store (no AKI: name
+ * matches only) nor the CA's real CRL in a later store (junk CRLs with the CA's name and a bad signature) */
+static void test_per_store_caps(void)
+{
+    BYTE ca[256], leaf_name[256];
+    DWORD ca_len = sizeof ca, leaf_len = sizeof leaf_name;
+    CHECK(make_name(L"CN=Audit1025 Store CA", ca, &ca_len) && make_name(L"CN=Audit1025 Store Leaf", leaf_name, &leaf_len), "names");
+    PCCERT_CONTEXT issuer = make_cert(g_prov1, (PCERT_PUBLIC_KEY_INFO)g_pub1, ca, ca_len, ca, ca_len, 1, NULL, 0);
+    PCCERT_CONTEXT leaf = make_cert(g_prov1, (PCERT_PUBLIC_KEY_INFO)g_pub2, ca, ca_len, leaf_name, leaf_len, 0x78, NULL, 0);
+    HCERTSTORE decoys = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL), root = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
+    CHECK(issuer && leaf && decoys && root, "certs / stores");
+    if (!issuer || !leaf || !decoys || !root) goto out;
+    for (int i = 0; i < 20; i++) {
+        PCCERT_CONTEXT d = make_cert(g_prov2, (PCERT_PUBLIC_KEY_INFO)g_pub2, ca, ca_len, ca, ca_len, (BYTE)(2 + i), NULL, 0);
+        CHECK(d && CertAddCertificateContextToStore(decoys, d, CERT_STORE_ADD_ALWAYS, NULL), "decoy %d", i);
+        if (d) CertFreeCertificateContext(d);
+        CHECK(add_crl(decoys, g_prov2, ca, ca_len, NULL, (WORD)i), "junk CRL %d", i);
+    }
+    CHECK(CertAddCertificateContextToStore(root, issuer, CERT_STORE_ADD_ALWAYS, NULL), "add root");
+    CERT_CHAIN_ENGINE_CONFIG cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.cbSize = sizeof cfg;
+    cfg.hExclusiveRoot = root;
+    HCERTCHAINENGINE eng = NULL;
+    CHECK(CertCreateCertificateChainEngine(&cfg, &eng), "engine");
+    CERT_CHAIN_PARA para;
+    memset(&para, 0, sizeof para);
+    para.cbSize = sizeof para;
+    PCCERT_CHAIN_CONTEXT chain = NULL;
+    CHECK(eng && CertGetCertificateChain(eng, leaf, NULL, decoys, &para, 0, NULL, &chain) && chain, "chain over 20 decoys");
+    if (chain) {
+        PCERT_SIMPLE_CHAIN s = chain->rgpChain[0];
+        CHECK(s->cElement == 2 && CertCompareCertificate(X509_ASN_ENCODING, s->rgpElement[1]->pCertContext->pCertInfo, issuer->pCertInfo),
+              "the root-store issuer past 20 name decoys (%lu elements)", (unsigned long)s->cElement);
+        CertFreeCertificateChain(chain);
+    }
+    if (eng) CertFreeCertificateChainEngine(eng);
+    CHECK(add_crl(root, g_prov1, ca, ca_len, &leaf->pCertInfo->SerialNumber, 0), "real CRL");
+    CERT_REVOCATION_PARA rp;
+    memset(&rp, 0, sizeof rp);
+    rp.cbSize = sizeof rp;
+    rp.pIssuerCert = issuer;
+    rp.cCertStore = 1; rp.rgCertStore = &root;
+    rp.hCrlStore = decoys;   /* searched first */
+    CERT_REVOCATION_STATUS st;
+    memset(&st, 0, sizeof st);
+    st.cbSize = sizeof st;
+    void *ctx = (void *)leaf;
+    BOOL ok = CertVerifyRevocation(X509_ASN_ENCODING, CERT_CONTEXT_REVOCATION_TYPE, 1, &ctx, 0, &rp, &st);
+    CHECK(!ok && st.dwError == (DWORD)CRYPT_E_REVOKED, "revoked past 20 junk CRLs (ok %d, error 0x%lx)", ok, (unsigned long)st.dwError);
+out:
+    if (decoys) CertCloseStore(decoys, 0);
+    if (root) CertCloseStore(root, 0);
+    if (leaf) CertFreeCertificateContext(leaf);
+    if (issuer) CertFreeCertificateContext(issuer);
+}
+
 /* ------------------------------------------------------------------ CryptMsg */
 static size_t put(BYTE *o, const void *d, size_t n) { memcpy(o, d, n); return n; }
 static BOOL WINAPI stream_out(const void *arg, BYTE *d, DWORD n, BOOL final) { return TRUE; }
@@ -272,6 +349,27 @@ static void test_cmsg_indefinite(PCCERT_CONTEXT cert)
         free(c);
         CryptMsgClose(h);
     }
+    /* an update ending inside a certificate's long-form header (30 | 82 LL LL, 30 82 | LL LL, 30 82 LL | LL), at the
+     * first certificate and at the second (resumed scan), waits for the rest instead of failing CORRUPT */
+    size_t certs_at = 2 + sizeof oid_signed + 2 + 2 + sizeof head_sd + 2;
+    CHECK(m[certs_at] == 0x30 && m[certs_at + 1] == 0x82, "long-form certificate header");
+    for (int second = 0; second < 2; second++)
+        for (size_t cut = 1; cut <= 3; cut++)
+            for (int streamed = 0; streamed < 2; streamed++) {
+                size_t at = certs_at + (second ? cert->cbCertEncoded : 0) + cut;
+                CMSG_STREAM_INFO si = { CMSG_INDEFINITE_LENGTH, (PFN_CMSG_STREAM_OUTPUT)stream_out, NULL };
+                HCRYPTMSG h = CryptMsgOpenToDecode(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0, 0, 0, NULL, streamed ? &si : NULL);
+                CHECK(h != NULL, "OpenToDecode");
+                if (!h) continue;
+                BOOL ok = CryptMsgUpdate(h, m, (DWORD)at, FALSE);
+                CHECK(ok, "update up to a split header (cert %d, cut %u, streamed %d)", second, (unsigned)cut, streamed);
+                ok = ok && CryptMsgUpdate(h, m + at, (DWORD)(n - at), TRUE);
+                CHECK(ok, "rest after a split header (cert %d, cut %u, streamed %d)", second, (unsigned)cut, streamed);
+                DWORD count = 0, cl = sizeof count;
+                CHECK(ok && CryptMsgGetParam(h, CMSG_CERT_COUNT_PARAM, 0, &count, &cl) && count == NCERT,
+                      "cert count %lu after a split header", (unsigned long)count);
+                CryptMsgClose(h);
+            }
     /* a broken end-of-contents (00 01) inside the certificate set still fails */
     size_t bad = n - 10;   /* the set's EOC: before 31 00 and three EOCs */
     CHECK(m[bad] == 0 && m[bad + 1] == 0, "layout");
@@ -543,6 +641,7 @@ int main(void)
     test_cred_preserve();
     if (keys()) {
         test_chain_decoys();
+        test_per_store_caps();
         BYTE nm[256];
         DWORD nl = sizeof nm;
         make_name(L"CN=Audit1025 Signer", nm, &nl);

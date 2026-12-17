@@ -672,19 +672,20 @@ BOOL protect_memory(void *p, DWORD n, DWORD flags, bool enc)
     if (!n || (n % 16)) return fail(ERROR_INVALID_PARAMETER);   /* CRYPTPROTECTMEMORY_BLOCK_SIZE */
     if (!p || !tt_mem_writable(p, n)) return fail(998 /* ERROR_NOACCESS */);
     unsigned char key[32], iv[16];
+    bool ok = true;
     if (!flags) { pthread_once(&pm_once, pm_init); memcpy(key, pm_process_key, 32); }
     else {
         unsigned char base[32]; unsigned l = 32;
         if (!dpapi_key(base)) return fail(ERROR_ACCESS_DENIED);
         const char *label = flags == 1 ? "CryptProtectMemory cross-process" : "CryptProtectMemory same-logon";
-        HMAC(EVP_sha256(), base, 32, (const unsigned char *)label, strlen(label), key, &l);
+        ok = HMAC(EVP_sha256(), base, 32, (const unsigned char *)label, strlen(label), key, &l) != nullptr;
         OPENSSL_cleanse(base, 32);
     }
     unsigned l2 = 32; unsigned char ivh[32];
-    HMAC(EVP_sha256(), key, 32, (const unsigned char *)"iv", 2, ivh, &l2);
-    memcpy(iv, ivh, 16);
-    EVP_CIPHER_CTX *c = EVP_CIPHER_CTX_new(); int o1 = 0, o2 = 0;
-    bool ok = c && EVP_CipherInit_ex(c, EVP_aes_256_cbc(), NULL, key, iv, enc) && EVP_CIPHER_CTX_set_padding(c, 0) &&
+    ok = ok && HMAC(EVP_sha256(), key, 32, (const unsigned char *)"iv", 2, ivh, &l2) != nullptr;
+    if (ok) memcpy(iv, ivh, 16);
+    EVP_CIPHER_CTX *c = ok ? EVP_CIPHER_CTX_new() : nullptr; int o1 = 0, o2 = 0;
+    ok = c && EVP_CipherInit_ex(c, EVP_aes_256_cbc(), NULL, key, iv, enc) && EVP_CIPHER_CTX_set_padding(c, 0) &&
               EVP_CipherUpdate(c, (unsigned char *)p, &o1, (const unsigned char *)p, (int)n) && EVP_CipherFinal_ex(c, (unsigned char *)p + o1, &o2);
     EVP_CIPHER_CTX_free(c); OPENSSL_cleanse(key, 32); OPENSSL_cleanse(iv, sizeof iv); OPENSSL_cleanse(ivh, sizeof ivh);
     return ok ? TRUE : fail(ERROR_INVALID_PARAMETER);

@@ -2243,9 +2243,9 @@ NTSTATUS_ sf_des2_key32(const BYTE *in, const BYTE *key4, BYTE *out, bool enc)
 } // namespace
 
 /* ---- cryptbase.dll: SystemFunction001-005 (DES-ECB single-block and length-prefixed ustring helpers)
- * and SystemFunction040/041 (RtlEncryptMemory/RtlDecryptMemory: real AES-256-CFB in-place memory encryption
- * keyed per scope — random per-process key for SAME_PROCESS, deterministic session/uid-scoped keys for
- * CROSS_PROCESS / SAME_LOGON / FOR_SYSTEM). */
+ * and SystemFunction040/041 (RtlEncryptMemory/RtlDecryptMemory: in-place AES-256-CBC, 3DES-CBC for lengths not a
+ * multiple of 16; random per-process key for SAME_PROCESS, DPAPI-derived keys for CROSS_PROCESS / SAME_LOGON /
+ * FOR_SYSTEM — see mem_crypt_run). */
 static WINAPI NTSTATUS_ tt_SystemFunction001(const BYTE *data, const BYTE *key, BYTE *output)
 {
     if (!sf_rd(data, 8) || !sf_rd(key, 7) || !sf_wr(output, 8)) return ST_UNSUCCESSFUL;
@@ -2415,34 +2415,34 @@ struct mem_crypt_key {
     BYTE iv[16];
 };
 
-void mem_crypt_subkeys(mem_crypt_key &k)
+bool mem_crypt_subkeys(mem_crypt_key &k)
 {
     BYTE h[32]; unsigned l = 32;
-    HMAC(EVP_sha256(), k.key, 32, (const unsigned char *)"3des", 4, h, &l);
-    memcpy(k.des, h, sizeof k.des);
-    HMAC(EVP_sha256(), k.key, 32, (const unsigned char *)"iv", 2, h, &l);
-    memcpy(k.iv, h, sizeof k.iv);
+    bool ok = HMAC(EVP_sha256(), k.key, 32, (const unsigned char *)"3des", 4, h, &l) != nullptr;
+    if (ok) memcpy(k.des, h, sizeof k.des);
+    ok = ok && HMAC(EVP_sha256(), k.key, 32, (const unsigned char *)"iv", 2, h, &l) != nullptr;
+    if (ok) memcpy(k.iv, h, sizeof k.iv);
     OPENSSL_cleanse(h, sizeof h);
+    return ok;
 }
 
 bool mem_crypt_scope_key(ULONG flags, mem_crypt_key &k)
 {
-    static const mem_crypt_key same_proc = [] {
-        mem_crypt_key r{};
-        if (getrandom(r.key, sizeof r.key, 0) != (ssize_t)sizeof r.key)
-            RAND_bytes(r.key, (int)sizeof r.key);
-        mem_crypt_subkeys(r);
+    struct proc_key { mem_crypt_key k; bool ok; };
+    static const proc_key same_proc = [] {
+        proc_key r{};
+        r.ok = (getrandom(r.k.key, sizeof r.k.key, 0) == (ssize_t)sizeof r.k.key || RAND_bytes(r.k.key, (int)sizeof r.k.key) == 1) &&
+               mem_crypt_subkeys(r.k);
         return r;
     }();
-    if (flags == 0) { k = same_proc; return true; }
+    if (flags == 0) { k = same_proc.k; return same_proc.ok; }
     unsigned char base[32]; unsigned l = 32;
     if (!tt_dpapi_key(base, false)) return false;
     const char *label = flags == 1 ? "RtlEncryptMemory cross-process" : flags == 2 ? "RtlEncryptMemory same-logon"
                                                                                     : "RtlEncryptMemory for-system";
-    HMAC(EVP_sha256(), base, 32, (const unsigned char *)label, strlen(label), k.key, &l);
+    bool ok = HMAC(EVP_sha256(), base, 32, (const unsigned char *)label, strlen(label), k.key, &l) != nullptr;
     OPENSSL_cleanse(base, sizeof base);
-    mem_crypt_subkeys(k);
-    return true;
+    return ok && mem_crypt_subkeys(k);   /* the caller cleanses k either way */
 }
 
 NTSTATUS_ mem_crypt_run(void *memory, ULONG length, ULONG flags, bool enc)
@@ -2457,8 +2457,8 @@ NTSTATUS_ mem_crypt_run(void *memory, ULONG length, ULONG flags, bool enc)
     static EVP_CIPHER *const des3 = cr::cipher_fetch("DES-EDE3-CBC");
     bool aes = (length & 15u) == 0;
     if (!aes && !des3) return ST_UNSUCCESSFUL;
-    mem_crypt_key k;
-    if (!mem_crypt_scope_key(flags, k)) return ST_ACCESS_DENIED_;
+    mem_crypt_key k{};
+    if (!mem_crypt_scope_key(flags, k)) { OPENSSL_cleanse(&k, sizeof k); return ST_ACCESS_DENIED_; }
     EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
     if (!ctx) { OPENSSL_cleanse(&k, sizeof k); return ST_NO_MEMORY; }
     bool ok = EVP_CipherInit_ex2(ctx, aes ? EVP_aes_256_cbc() : des3, aes ? k.key : k.des, k.iv, enc ? 1 : 0, nullptr) == 1 &&

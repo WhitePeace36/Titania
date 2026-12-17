@@ -182,8 +182,10 @@ DWORD self_signed_status(const CERT_CONTEXT *c)
     if (!m) return 0;
     return m | I_SELF_SIGNED;
 }
-/* the possible issuers of subject (issuer_match != 0), key-identifier matches first, at most MAX_CANDS: each costs a
- * signature check, and a crafted PKCS #7 can carry thousands of certificates with the same subject name (CPU DoS) */
+/* the possible issuers of subject (issuer_match != 0), key-identifier matches first, at most MAX_CANDS of each kind per
+ * store: each costs a signature check, and a crafted PKCS #7 can carry thousands of certificates with the same subject
+ * name (CPU DoS). Per store, so decoys in the additional store never evict the real issuer in Root/CA; the chain's
+ * 128-check memo budget bounds the total. */
 std::vector<const CERT_CONTEXT *> candidates(const CERT_CONTEXT *subject, const std::vector<void *> &stores)
 {
     constexpr size_t MAX_SEEN = 256, MAX_CANDS = 16;
@@ -194,8 +196,8 @@ std::vector<const CERT_CONTEXT *> candidates(const CERT_CONTEXT *subject, const 
     for (void *s : stores) {
         if (!s) continue;
         const CERT_CONTEXT *c = nullptr;
-        size_t seen = 0;   /* per store: a flooded additional store never hides the root stores */
-        while (key.size() < MAX_CANDS && seen < MAX_SEEN &&
+        size_t seen = 0, nkey = 0, nname = 0;
+        while (nkey < MAX_CANDS && seen < MAX_SEEN &&
                (c = find(s, 1, 0, (2u << 16) | 7 /* CERT_FIND_SUBJECT_NAME */, &subject->pCertInfo->Issuer, c))) {
             seen++;
             DWORD m = issuer_match(subject, c);
@@ -204,15 +206,12 @@ std::vector<const CERT_CONTEXT *> candidates(const CERT_CONTEXT *subject, const 
             for (auto *x : key) if (cert_same(x, c)) same = true;
             for (auto *x : name) if (cert_same(x, c)) same = true;
             if (same) continue;
-            if (m != I_NAME) key.push_back(dup(c));
-            else if (name.size() < MAX_CANDS) name.push_back(dup(c));
+            if (m != I_NAME) { key.push_back(dup(c)); nkey++; }
+            else if (nname < MAX_CANDS) { name.push_back(dup(c)); nname++; }
         }
         if (c) cert_free(c);   /* stopped early: the find's own reference */
     }
-    for (auto *c : name) {
-        if (key.size() < MAX_CANDS) key.push_back(c);
-        else cert_free(c);
-    }
+    key.insert(key.end(), name.begin(), name.end());
     return key;
 }
 const char *const supported_critical[] = { "2.5.29.15", "2.5.29.19", "2.5.29.10", "2.5.29.17", "2.5.29.18", "2.5.29.30", "2.5.29.32",
@@ -671,9 +670,11 @@ rev_result check_revocation(const CERT_CONTEXT *c, const CERT_CONTEXT *issuer, c
     rev_result r;
     if (!issuer) { r.error = has_rev_pointers(c) ? E_REVOCATION_OFFLINE : E_NO_REVOCATION_CHECK; return r; }
     bool found_crl = false;
-    int sig_budget = 16;   /* signature checks: a crafted message may carry thousands of CRLs of one issuer name */
     for (void *s : stores) {
         if (!s) continue;
+        /* signature checks: a crafted message may carry thousands of CRLs of one issuer name. Per store, so junk
+         * CRLs in the additional store never hide the CA's real CRL in a system store (REVOKED -> OFFLINE) */
+        int sig_budget = 16;
         for (const CRL_CONTEXT *crl : store_crls(s)) {
             const CRL_INFO *ci = crl->pCrlInfo;
             DWORD err;

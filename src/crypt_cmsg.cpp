@@ -849,6 +849,18 @@ bool walk(msg_t *m, bool final)
                 for (;;) {
                     if (avail - at < 2) { more = true; break; }
                     if (!p[at]) { if (p[at + 1]) return fail(E_ASN1_CORRUPT); break; }   /* 00 xx: a broken end-of-contents */
+                    /* ber_header, not der_read: a long-form header split across updates (30 82 | 01 ..) waits for more */
+                    BYTE ct; size_t chl, clen; bool cind;
+                    int ch = ber_header(p + at, avail - at, &ct, &chl, &clen, &cind, &err);
+                    if (ch < 0) return fail(err);
+                    if (!ch) { more = true; break; }
+                    if (!cind) {
+                        if (clen > avail - at - chl) { more = true; break; }
+                        at += chl + clen;
+                        continue;
+                    }
+                    /* shortcut: a header split inside a nested indefinite child still fails CORRUPT through der_read;
+                     * resume per nesting level if real streams ever do that */
                     tlv c;
                     if (!der_read(p + at, avail - at, c, &err)) { if (err == E_ASN1_EOD) { more = true; break; } return fail(err); }
                     at += c.total;
