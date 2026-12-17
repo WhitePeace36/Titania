@@ -113,7 +113,12 @@ jobs:
               git archive "$base" | tar -x -C "$tree"
           fi
           n=0
+          logs=0
           for arch in x64 x86; do
+              if [ -f "res/build_ninja_$arch.log" ]; then
+                  tail -n 120 "res/build_ninja_$arch.log" > "$tree/build_ninja_$arch.log"
+                  logs=$((logs + 1))
+              fi
               tsv="res/ninja_win26100_$arch.tsv"
               # only an arch whose run wrote its TSV replaces its files; otherwise the last results stay
               [ -f "$tsv" ] && [ -f "res/bin/ninja/$arch/ninja_test.exe" ] || continue
@@ -125,7 +130,7 @@ jobs:
               echo "ninja $arch: $(grep -vc '^#' "$tsv") rows"
               n=$((n + 1))
           done
-          [ "$n" -gt 0 ] || { echo "::warning title=publish::no ninja results"; exit 0; }
+          [ "$n" -gt 0 ] || [ "$logs" -gt 0 ] || { echo "::warning title=publish::no ninja results"; exit 0; }
           # the merged tree in an index of its own (the checkout's stays as it is)
           export GIT_INDEX_FILE="$RUNNER_TEMP/win-probe-ninja.index"
           (cd "$tree" && git --git-dir="$GITHUB_WORKSPACE/.git" --work-tree=. add -A .)
