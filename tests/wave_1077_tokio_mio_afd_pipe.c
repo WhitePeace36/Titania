@@ -115,15 +115,17 @@ static void nowait_writes(void)
     CHECK(!WriteFile(s, big, sizeof big, &n, &ov) && GetLastError() == ERROR_NO_DATA, "write after the client closed: %lu", GetLastError());
     CloseHandle(ov.hEvent); CloseHandle(s);
 
-    /* byte mode, synchronous handle: what fits, then nothing, then room again after a read */
+    /* byte mode, synchronous handle: no partial writes (Windows npfs): a write larger than the room takes nothing,
+     * one that fits takes all, then nothing in a full pipe, then room again after a read */
     snprintf(name, sizeof name, "\\\\.\\pipe\\wave1077-byte-%lu", GetCurrentProcessId());
     s = nowait_pair(name, PIPE_TYPE_BYTE, 4096, 0, &c);
-    DWORD w1 = 0, w2 = 77, w3 = 0, got = 0;
-    CHECK(WriteFile(s, big, 10000, &w1, NULL) && w1 > 0 && w1 < 10000, "byte write: %lu (err %lu)", w1, GetLastError());
-    CHECK(WriteFile(s, big, 10000, &w2, NULL) && w2 == 0, "byte write into a full pipe: %lu", w2);
-    while (got < w1 && ReadFile(c, rd, w1 - got, &n, NULL) && n) got += n;
-    CHECK(got == w1, "client reads %lu of %lu", got, w1);
-    CHECK(WriteFile(s, big, 10, &w3, NULL) && w3 == 10, "byte write after the read: %lu", w3);
+    DWORD w1 = 77, w2 = 0, w3 = 77, w4 = 0, got = 0;
+    CHECK(WriteFile(s, big, 10000, &w1, NULL) && w1 == 0, "byte write larger than the buffer: %lu (err %lu)", w1, GetLastError());
+    CHECK(WriteFile(s, big, 4096, &w2, NULL) && w2 == 4096, "byte write of the buffer size: %lu (err %lu)", w2, GetLastError());
+    CHECK(WriteFile(s, big, 10, &w3, NULL) && w3 == 0, "byte write into a full pipe: %lu", w3);
+    while (got < 4096 && ReadFile(c, rd, 4096 - got, &n, NULL) && n) got += n;
+    CHECK(got == 4096, "client reads %lu of 4096", got);
+    CHECK(WriteFile(s, big, 10, &w4, NULL) && w4 == 10, "byte write after the read: %lu", w4);
     CloseHandle(c); CloseHandle(s);
 }
 

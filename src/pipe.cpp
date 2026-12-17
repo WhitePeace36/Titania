@@ -581,24 +581,22 @@ static DWORD nowait_room(tt_pipe *p, int fd)
     ns_slot *sl = slot_of(p);
     uint32_t quota = sl ? (p->server ? sl->out_size : sl->in_size) : 0;
     struct pollfd pf = { fd, 0, 0 };
-    if (!quota || (poll(&pf, 1, 0) == 1 && (pf.revents & (POLLHUP | POLLERR)))) return UINT32_MAX;
+    if (!quota || (!p->server && __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE) != p->gen)
+        || (poll(&pf, 1, 0) == 1 && (pf.revents & (POLLHUP | POLLERR | POLLNVAL)))) return UINT32_MAX;
     uint64_t wr = __atomic_load_n(p->server ? &sl->s_wr : &sl->c_wr, __ATOMIC_ACQUIRE);
     uint64_t rd = __atomic_load_n(p->server ? &sl->c_rd : &sl->s_rd, __ATOMIC_ACQUIRE);
     uint64_t used = wr > rd ? wr - rd : 0;
     return used >= quota ? 0 : (DWORD)(quota - used);
 }
 /* a blocking send waits for room in poll (sio as in pipe_recv; cancelled after a part: ST_CANCELLED, the part stays
- * written). PIPE_NOWAIT, as on Windows: a byte-mode write takes what fits in the buffer, a message that does not fit
- * is not written at all, and both succeed (bug: a message larger than the buffer was written, so a program never saw
- * a write without progress) */
+ * written). PIPE_NOWAIT, as on Windows (npfs NpCommonWrite): a write that does not fit in the buffer is not written
+ * at all, in byte and message mode alike, and succeeds with 0 bytes (bug: a write larger than the buffer was
+ * written, so a program never saw a write without progress) */
 NTSTATUS pipe_send(tt_pipe *p, int fd, const void *buf, DWORD n, bool block, DWORD *done, bool sio_on = false, tt_object *owner = nullptr)
 {
     *done = 0;
     if (client_dropped(p) || (owner && __atomic_load_n(&owner->u.file.fd, __ATOMIC_ACQUIRE) != fd)) return ST_PIPE_DISCONNECTED;
-    if (!block && p->nowait) {
-        DWORD room = nowait_room(p, fd);
-        if (n > room) { if (p->message) return 0; n = room; }
-    }
+    if (!block && p->nowait && n > nowait_room(p, fd)) return 0;
     const char *b = (const char *)buf;
     tt_sio_on on(sio_on && block ? owner : nullptr);
     tt::SyncIo sio(sio_on);
