@@ -255,7 +255,7 @@ static void test_local_heap_and_text(void)
     CHECK(short_size(5, (LPWSTR)(ULONG_PTR)16) == NULL);
 }
 
-/* the ordinals that do not exist here fail with 0 (E_NOTIMPL read as TRUE / a count before) */
+/* the ordinals that do not exist here fail with 0 (E_NOTIMPL read as TRUE / a count before); the number and drive ones work */
 static void test_failing_ordinals(void)
 {
     int (WINAPI *logoff)(HWND) = (void *)ord(54);
@@ -272,9 +272,10 @@ static void test_failing_ordinals(void)
     CHECK(logoff(NULL) == 0);
     CHECK(!find_computer(NULL, NULL));
     disk_full(NULL, 2);
-    CHECK(i64(5, buf, 64, FALSE, NULL, 0) == 0);
-    CHECK(li(&v, buf, 64, FALSE, NULL, 0) == 0);
-    CHECK(drive_flags(2, FALSE) == 0);
+    /* Int64ToString / LargeIntegerToString / RealDriveTypeFlags became real in wave 1059 (tests/wave_1059_stub_burn_w6.c) */
+    CHECK(i64(5, buf, 64, FALSE, NULL, 0) == 1 && !wcscmp(buf, L"5"));
+    CHECK(li(&v, buf, 64, FALSE, NULL, 0) == 1 && !wcscmp(buf, L"5"));
+    CHECK(drive_flags(2, FALSE) == (int)GetDriveTypeW(L"C:\\"));
 }
 
 #ifdef __i386__
