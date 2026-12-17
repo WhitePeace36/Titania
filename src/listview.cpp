@@ -2096,6 +2096,7 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x100E: {                                                                             /* LVM_GETITEMRECT */
         RECT *r = (RECT *)lp;
         if (!r || !tt_mem_writable(r, sizeof *r) || !valid(v, (int)wp) || r->left < 0 || r->left > 3) return FALSE;
+        if (grouped(v)) { RECT b = bounds(v, (int)wp); if (b.bottom <= b.top) return FALSE; }   /* Win11: an item not shown (no group) has no rect */
         *r = part(v, (int)wp, r->left);
         return TRUE;
     }

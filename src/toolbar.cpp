@@ -868,6 +868,7 @@ LRESULT WINAPI toolbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         button &b = t->buttons[(size_t)i];
         BYTE f = bit[m - 0x0400];
         bool on = UI_LOWORD(lp) != 0;
+        if (m == 0x0403 && !(b.state & TBSTATE_ENABLED)) return FALSE;   /* Win11: TB_PRESSBUTTON leaves a disabled button alone */
         BYTE old = b.state;
         if (m == 0x0402 && on && (b.style & BTNS_GROUP)) {   /* TB_CHECKBUTTON: one per group */
             int o = checked_in_group(t, i);

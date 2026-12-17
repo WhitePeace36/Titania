@@ -363,14 +363,25 @@ static WINAPI int tt_SetBkMode(HDC h, int m)
 static WINAPI int tt_GetROP2(HDC h) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); return dc ? dc->s.rop2 : 0; }
 static WINAPI int tt_SetROP2(HDC h, int r) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) return 0; if (dc->mf) tt_mf_int(dc, MF_ROP2, r); int o = dc->s.rop2; dc->s.rop2 = r; return o; }
 static WINAPI int tt_GetPolyFillMode(HDC h) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); return dc ? dc->s.polyfill : 0; }
-/* Win11 takes any positive mode (7 returns the previous mode); fills treat all but WINDING (2) as ALTERNATE */
-static WINAPI int tt_SetPolyFillMode(HDC h, int m) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc || m <= 0) return 0; if (dc->mf) tt_mf_int(dc, MF_POLYFILL, m); int o = dc->s.polyfill; dc->s.polyfill = m; return o; }
+/* Win11 takes any mode, 0 included (7 returns the previous mode); fills treat all but WINDING (2) as ALTERNATE */
+static WINAPI int tt_SetPolyFillMode(HDC h, int m) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc || m < 0) return 0; if (dc->mf) tt_mf_int(dc, MF_POLYFILL, m); int o = dc->s.polyfill; dc->s.polyfill = m; return o; }
 static WINAPI int tt_GetStretchBltMode(HDC h) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); return dc ? dc->s.stretch : 0; }
 static WINAPI int tt_SetStretchBltMode(HDC h, int m) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) return 0; if (dc->mf) tt_mf_int(dc, MF_STRETCH, m); int o = dc->s.stretch; dc->s.stretch = m; return o; }
 static WINAPI UINT tt_GetTextAlign(HDC h) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); return dc ? dc->s.textalign : (UINT)-1; }
 static WINAPI UINT tt_SetTextAlign(HDC h, UINT a) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) return (UINT)-1; if (dc->mf) tt_mf_int(dc, MF_TEXTALIGN, (int)a); UINT o = dc->s.textalign; dc->s.textalign = a; return o; }
 static WINAPI int tt_GetArcDirection(HDC h) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); return dc ? dc->s.arcdir : 0; }
-static WINAPI int tt_SetArcDirection(HDC h, int d) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc || (d != 1 && d != 2)) return 0; int o = dc->s.arcdir; dc->s.arcdir = d; return o; }
+static WINAPI int tt_SetArcDirection(HDC h, int d)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc) return 0;
+    if (d != 1 && d != 2) {
+#ifdef __x86_64__
+        tt_set_last_error(ERROR_INVALID_PARAMETER);   /* Win11 x64; the 32-bit gdi32 leaves the last error alone */
+#endif
+        return 0;
+    }
+    int o = dc->s.arcdir; dc->s.arcdir = d; return o;
+}
 static WINAPI int tt_GetGraphicsMode(HDC h) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); return dc ? dc->s.graphics : 0; }
 static WINAPI int tt_SetGraphicsMode(HDC h, int m)
 {

@@ -43,7 +43,7 @@ void tt_wl_invalidate_cursor_cache(uintptr_t handle, uint64_t gen);   /* wayland
 namespace {
 constexpr DWORD ERROR_INVALID_CURSOR_HANDLE_ = 1402, ERROR_INVALID_ICON_HANDLE_ = 1414, ERROR_RESOURCE_NAME_NOT_FOUND_ = 1814,
     ERROR_RESOURCE_TYPE_NOT_FOUND_ = 1813, ERROR_INVALID_PARAMETER_ = 87, ERROR_FILE_NOT_FOUND_ = 2, ERROR_INVALID_DATA_ = 13;
-enum : UINT { LR_DEFAULTCOLOR = 0, LR_MONOCHROME = 1, LR_LOADFROMFILE = 0x10, LR_DEFAULTSIZE = 0x40, LR_SHARED = 0x8000, LR_COPYDELETEORG = 8 };
+enum : UINT { LR_DEFAULTCOLOR = 0, LR_MONOCHROME = 1, LR_LOADFROMFILE = 0x10, LR_DEFAULTSIZE = 0x40, LR_SHARED = 0x8000, LR_COPYDELETEORG = 8, LR_COPYRETURNORG = 4 };
 enum : UINT { DI_MASK = 1, DI_IMAGE = 2, DI_NORMAL = 3, DI_COMPAT = 4, DI_DEFAULTSIZE = 8 };
 
 struct icon_obj {
@@ -300,20 +300,38 @@ bool decode_image(const BYTE *data, size_t size, icon_obj *o)
     if (size >= 8 && !memcmp(data, "\x89PNG\r\n\x1a\n", 8)) return decode_png(data, size, o);
     return decode_dib(data, size, o);
 }
-/* bilinear-free nearest scaling (icons are scaled rarely, and nearest keeps pixel art crisp) */
-void scale_icon(icon_obj *o, int w, int h)
+/* Win11 CopyImage / CreateIconFromResourceEx scaling: each target pixel averages its source area (a box filter,
+ * truncated; nearest when enlarging); a 1bpp mask pixel stays set only when all its area is set (STRETCH_ANDSCANS,
+ * Win11 26100 u32_cur_ico.005).
+ * DrawIconEx keeps nearest (no oracle evidence on its stretching). */
+void scale_icon(icon_obj *o, int w, int h, bool nearest = false)
 {
     if (w <= 0 || h <= 0 || w > 1024 || h > 1024 || (w == o->w && h == o->h) || !o->w || !o->h) return;
     std::vector<uint32_t> a((size_t)w * h); std::vector<uint8_t> m((size_t)w * h), x;
     if (!o->xor_mono.empty()) x.resize((size_t)w * h);
-    for (int y = 0; y < h; y++)
+    for (int y = 0; y < h; y++) {
+        int y0 = (int)((int64_t)y * o->h / h), y1 = nearest ? y0 + 1 : std::max(y0 + 1, (int)((int64_t)(y + 1) * o->h / h));
         for (int xx = 0; xx < w; xx++) {
-            size_t s = (size_t)((int64_t)y * o->h / h) * (size_t)o->w + (size_t)((int64_t)xx * o->w / w), d = (size_t)y * (size_t)w + (size_t)xx;
-            a[d] = o->argb[s]; m[d] = o->and_mask[s];
-            if (!x.empty()) x[d] = o->xor_mono[s];
+            int x0 = (int)((int64_t)xx * o->w / w), x1 = nearest ? x0 + 1 : std::max(x0 + 1, (int)((int64_t)(xx + 1) * o->w / w));
+            uint64_t ch[4] = {}; uint32_t mk = 0, xr = 0, n = (uint32_t)((y1 - y0) * (x1 - x0));
+            for (int sy = y0; sy < y1; sy++)
+                for (int sx = x0; sx < x1; sx++) {
+                    size_t s = (size_t)sy * (size_t)o->w + (size_t)sx;
+                    for (int c = 0; c < 4; c++) ch[c] += (o->argb[s] >> (8 * c)) & 0xFF;
+                    mk += o->and_mask[s];
+                    if (!x.empty()) xr += o->xor_mono[s];
+                }
+            size_t d = (size_t)y * (size_t)w + (size_t)xx;
+            a[d] = (uint32_t)(ch[0] / n) | (uint32_t)(ch[1] / n) << 8 | (uint32_t)(ch[2] / n) << 16 | (uint32_t)(ch[3] / n) << 24;
+            m[d] = mk == n;
+            if (!x.empty()) x[d] = xr == n;
         }
-    o->hx = (int)std::clamp<int64_t>((int64_t)o->hx * w / o->w, INT_MIN, INT_MAX);
-    o->hy = (int)std::clamp<int64_t>((int64_t)o->hy * h / o->h, INT_MIN, INT_MAX);
+    }
+    if (!o->alpha && !nearest)   /* the alpha (and a monochrome image's colour) mirror the scaled planes, as decoded */
+        for (size_t i = 0; i < a.size(); i++) a[i] = (x.empty() ? a[i] & 0xFFFFFFu : x[i] ? 0xFFFFFFu : 0u) | (m[i] ? 0u : 0xFF000000u);
+    /* the hotspot scales to the nearest pixel (Win11: 29 of 32 is 15 of 16) */
+    o->hx = (int)std::clamp<int64_t>(((int64_t)o->hx * w + o->w / 2) / o->w, INT_MIN, INT_MAX);
+    o->hy = (int)std::clamp<int64_t>(((int64_t)o->hy * h + o->h / 2) / o->h, INT_MIN, INT_MAX);
     o->w = w; o->h = h;
     o->argb.swap(a); o->and_mask.swap(m); o->xor_mono.swap(x);
 }
@@ -372,10 +390,8 @@ static HICON from_resource_bits(const BYTE *bits, DWORD size, BOOL icon, int cx,
     o->is_icon = icon;
     const BYTE *img = bits; size_t isz = size;
     if (!icon) { o->hx = rd16(bits); o->hy = rd16(bits + 2); img += 4; isz -= 4; }
-    if (!decode_image(img, isz, o)) {   /* an unknown header leaves LastError (Windows 26100, oracle p13.res.icon.bad_header) */
-        bool known = isz >= 8 && (!memcmp(img, "\x89PNG\r\n\x1a\n", 8) || rd32(img) == 12 || rd32(img) >= 40);
+    if (!decode_image(img, isz, o)) {   /* bad data leaves LastError (Windows 26100: p13.res.icon.bad_header, sweep86 truncated) */
         delete o;
-        if (known) tt_set_last_error(ERROR_INVALID_DATA_);
         return nullptr;
     }
     if (icon) { o->hx = o->w / 2; o->hy = o->h / 2; }
@@ -385,9 +401,9 @@ static HICON from_resource_bits(const BYTE *bits, DWORD size, BOOL icon, int cx,
 }
 static WINAPI HICON tt_CreateIconFromResourceEx(const BYTE *bits, DWORD size, BOOL icon, DWORD ver, int cx, int cy, UINT flags)
 {
-    if (ver != 0x30000 && ver != 0x20000) {
+    if (ver != 0x30000 && ver != 0x20000) {   /* bad version: NULL, LastError untouched (Win11 26100 u32_cur_ico.148) */
         if (__builtin_expect(tt_debug, 0)) log_cursor_create("CreateIconFromResourceEx", nullptr, icon != 0, cx, cy, 0, 0, "bad-ver");
-        tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr;
+        return nullptr;
     }
     HICON h = from_resource_bits(bits, size, icon, cx, cy, flags);
     /* LR_SHARED: DestroyIcon leaves it (TRUE), with no module or name nothing finds it again (Windows; bug: dropped) */
@@ -720,7 +736,8 @@ static WINAPI HICON tt_CreateIconIndirect(ICONINFO_ *ii)
         if (!ii || ii->hbmMask) tt_set_last_error(ERROR_INVALID_PARAMETER_);   /* no mask: NULL, LastError untouched (Windows) */
         return nullptr;
     }
-    if (ii->hbmColor && !bitmap_size(ii->hbmColor, &cw, &ch, &cbpp)) {
+    /* Win11: a colour bitmap needs a mask of its own height (a double-height AND/XOR mask with one fails, sweep86) */
+    if (ii->hbmColor && (!bitmap_size(ii->hbmColor, &cw, &ch, &cbpp) || ch != mh)) {
         if (__builtin_expect(tt_debug, 0)) log_cursor_create("CreateIconIndirect", nullptr, ii->fIcon != 0, mw, mh, (int)ii->xHotspot, (int)ii->yHotspot, "bad-color");
         tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr;
     }
@@ -824,6 +841,14 @@ static HICON copy_icon(HICON h, int cx, int cy, UINT flags)
 HANDLE tt_cursoricon_copy(HANDLE h, UINT type, int cx, int cy, UINT flags)
 {
     (void)type;
+    /* LR_COPYRETURNORG: the original when it already has the size asked for; LR_COPYDELETEORG is ignored then (Win11) */
+    if ((flags & LR_COPYRETURNORG) && !(flags & LR_MONOCHROME)) {
+        if (icon_ref src = get_icon((HICON)h)) {
+            bool icon = src->is_icon;
+            if (flags & LR_DEFAULTSIZE) { if (!cx) cx = metric(icon ? 11 : 13); if (!cy) cy = metric(icon ? 12 : 14); }
+            if ((!cx || cx == src->w) && (!cy || cy == src->h)) return h;
+        }
+    }
     HICON r = copy_icon((HICON)h, cx, cy, flags);
     if (r && (flags & LR_COPYDELETEORG) && r != h) {
         uintptr_t v = (uintptr_t)h;
@@ -971,10 +996,16 @@ template <class C> static BOOL icon_info_ex(HICON h, ICONINFOEX_<C> *ii)
         for (size_t i = 0; i < o->res_name.size() && i < 259; i++) { ii->szResName[i] = (C)o->res_name[i]; ii->szResName[i + 1] = 0; }
     } else if (is_stock(h)) ii->wResID = (WORD)(uintptr_t)h;
     /* a system icon or cursor (no module, an IDI_ / IDC_ id) is user32's, as on Windows (bug: no module name) */
-    if (!mod && ii->wResID) mod = api<HMODULE (WINAPI *)(LPCWSTR)>("kernel32", "GetModuleHandleW")((LPCWSTR)u"user32.dll");
+    bool sys = !mod && ii->wResID;
+    if (sys) mod = api<HMODULE (WINAPI *)(LPCWSTR)>("kernel32", "GetModuleHandleW")((LPCWSTR)u"user32.dll");
     if (mod) {
         WCHAR m[260] = {};
         api<DWORD (WINAPI *)(HMODULE, WCHAR *, DWORD)>("kernel32", "GetModuleFileNameW")(mod, m, 260);
+        if (sys) {   /* Win11 names user32 without its extension for the system icons and cursors */
+            WCHAR *dot = nullptr;
+            for (WCHAR *q = m; *q; q++) if (*q == '.') dot = q; else if (*q == '\\') dot = nullptr;
+            if (dot) *dot = 0;
+        }
         for (int i = 0; i < 260; i++) { ii->szModName[i] = (C)m[i]; if (!m[i]) break; }
     }
     return TRUE;
@@ -1001,9 +1032,9 @@ static WINAPI BOOL tt_DrawIconEx(HDC dc, int x, int y, HICON h, int cx, int cy, 
     if (!cx) cx = (flags & DI_DEFAULTSIZE) ? metric(o->is_icon ? 11 : 13) : o->w;
     if (!cy) cy = (flags & DI_DEFAULTSIZE) ? metric(o->is_icon ? 12 : 14) : o->h;
     if (cx <= 0 || cy <= 0 || cx > 1024 || cy > 1024) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    if (!(flags & DI_NORMAL)) return FALSE;
+    if (!(flags & DI_NORMAL)) return TRUE;   /* Win11: neither image nor mask asked for: nothing drawn, TRUE */
     icon_obj s = *o;
-    scale_icon(&s, cx, cy);
+    scale_icon(&s, cx, cy, true);
     cx = s.w; cy = s.h;
     typedef HDC (WINAPI *ccdc_t)(HDC);
     typedef HGDIOBJ (WINAPI *sel_t)(HDC, HGDIOBJ);

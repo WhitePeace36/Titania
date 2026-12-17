@@ -3012,3 +3012,11 @@ src/ws2_32.cpp            ^wave_1070_libevent_cares_iocp\b
 src/ws2_32_sock.cpp       ^wave_1070_libevent_cares_iocp\b
 src/ws2_32_ext.cpp        ^wave_1070_libevent_cares_iocp\b
 src/ws2_32_internal.h     ^wave_1070_libevent_cares_iocp\b
+# wave_1065: Win11 26100 Sweep 83/86 Graphics/UI (list view, toolbar, GDI+ region bounds, GDI polys, cursors/icons)
+tests/wave_1065_sweep83_86_gfx_ui.c ^wave_1065_sweep83_86_gfx_ui\b
+src/listview.cpp          ^(comctl32|wave_1044_sweep83_84|wave_1065_sweep83_86_gfx_ui)\b
+src/toolbar.cpp           ^(comctl32|wave_1044_sweep83_84|wave_1065_sweep83_86_gfx_ui)\b
+src/gdiplus_region.cpp    ^(gdiplus|gdiplusext|wave_1044_sweep83_84|wave_1065_sweep83_86_gfx_ui)\b
+src/gdi_dc.cpp            ^(gdi|wave_1015_sweep69_70|wave_1065_sweep83_86_gfx_ui)\b
+src/gdi_draw.cpp          ^(gdi|wave_1041_sweep75_80_tail|wave_1065_sweep83_86_gfx_ui)\b
+src/cursoricon.cpp        ^(cursoricon|wave_1042_wine_conf_core|wave_1065_sweep83_86_gfx_ui)\b

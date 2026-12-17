@@ -84,7 +84,7 @@ static void test_from_resource(void)
     CHECK(small && GetIconInfo(small, &ii) && bmp_size(ii.hbmColor, &w, &h, &bpp) && w == 16 && h == 16);
     DeleteObject(ii.hbmColor); DeleteObject(ii.hbmMask);
     SetLastError(0xdeadbeef);
-    CHECK(CreateIconFromResourceEx(bits, size, TRUE, 0x10000, 0, 0, 0) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(CreateIconFromResourceEx(bits, size, TRUE, 0x10000, 0, 0, 0) == NULL && GetLastError() == 0xdeadbeef);   /* Win11 26100: LastError untouched */
     BYTE junk[64] = { 1, 2, 3 };
     CHECK(CreateIconFromResourceEx(junk, sizeof junk, TRUE, 0x30000, 0, 0, 0) == NULL);
     CHECK(CreateIconFromResource(bits, 8, TRUE, 0x30000) == NULL);              /* too small */
@@ -411,7 +411,7 @@ static void test_bits_at_page_end(void)
     p = guarded_copy(ic, sizeof ic, &base);
     SetLastError(0xdeadbeef);
     HICON i = CreateIconFromResourceEx(p, sizeof ic, TRUE, 0x30000, 0, 0, 0);
-    CHECK(i == NULL && GetLastError() == ERROR_INVALID_DATA);
+    CHECK(i == NULL && GetLastError() == 0xdeadbeef);   /* Win11 26100: bad data leaves LastError (sweep86 u32_cur_ico) */
     if (i) DestroyIcon(i);
     VirtualFree(base, 0, MEM_RELEASE);
     /* biClrUsed 300 with 256 colours present: as 256 (GDI's DIB size), the bits after them */
