@@ -1061,13 +1061,14 @@ typedef struct tt_module {
     DWORD init_status;        /* the exception that ended its DllMain(PROCESS_ATTACH) (or a dependency's), else 0: for the log */
     bool pinned;              /* GetModuleHandleEx(PIN): never unloaded */
     bool steam_redirected;    /* loader.cpp steam_redirect: a Windows Steam client whose exports jump into lsteamclient */
-    bool imports_bound;       /* resolve_imports checked its import directory and loaded what it names */
     signed char wine_names;   /* GetProcAddress of wine_* / __wine_* names from this module's code: 1 resolves, -1 not, 0 not known yet (loader_api.cpp) */
     int refcount;
     uintptr_t original_base;
     LDR_DATA_TABLE_ENTRY *ldr;
     struct tt_module **fwd_deps;  /* targets of its forwarded exports: one reference each, released at unload */
     int nfwd_deps;
+    struct tt_module **import_deps;  /* what resolve_imports loaded, one reference per descriptor (in order), released at unload */
+    int nimport_deps;
     struct tt_module *next;
 } tt_module;
 

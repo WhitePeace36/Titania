@@ -4585,16 +4585,8 @@ tt_module *tt_load_library(const char *name, DWORD *err)
                 tt_share_image_remove(m->base);   /* the file is free again */
                 module_unlink(m);
                 modlist_synchronize();
-                if (m->imports_bound) {
-                    const IMAGE_DATA_DIRECTORY *id = pe_dir(m->base, DIR_IMPORT);
-                    if (id->Size) {
-                        for (IMAGE_IMPORT_DESCRIPTOR *d = (IMAGE_IMPORT_DESCRIPTOR *)rva(m, id->VirtualAddress); d->Name && d->FirstThunk; d++) {
-                            const char *dll = import_dll_name(m, (const char *)rva(m, d->Name));
-                            if (tt_module *dep = find_live_module_by_name_locked(dll); dep && dep != m) release_module(dep);
-                        }
-                    }
-                    m->imports_bound = false;
-                }
+                for (int i = 0; i < m->nimport_deps; i++) release_module(m->import_deps[i]);
+                free(m->import_deps); m->import_deps = NULL; m->nimport_deps = 0;
                 for (int i = 0; i < m->nfwd_deps; i++) release_module(m->fwd_deps[i]);
                 free(m->fwd_deps); m->fwd_deps = NULL; m->nfwd_deps = 0;
                 tt_memory_unregister(m->base);
@@ -4682,7 +4674,7 @@ struct FwdAttachGuard {
         loader_mirror_enter();
         for (tt_module *t : local) init_module(t);
         loader_mirror_leave();
-        for (tt_module *t : local) release_module(t);
+        for (tt_module *t : local) release_and_collect(t);   /* a DllMain may have dropped the last outside ref on a cycle */
         pthread_mutex_unlock(&tt_loader_lock);
     }
 };
@@ -5884,11 +5876,9 @@ bool tt_loader::resolve_imports(tt_module *m, DWORD *err)
         if (err) *err = 193;   /* ERROR_BAD_EXE_FORMAT (STATUS_INVALID_IMAGE_FORMAT) */
         return false;
     }
-    m->imports_bound = true;   /* walked again at initialisation and unload */
     unsigned repeated = 0;     /* unresolved imports already logged for another module or an earlier load */
     std::vector<tt_module *> loaded_deps;
     auto rollback_deps = [&]() {
-        m->imports_bound = false;
         for (tt_module *dep : loaded_deps) release_module(dep);
     };
     for (IMAGE_IMPORT_DESCRIPTOR *d = ((IMAGE_IMPORT_DESCRIPTOR*)rva(m, id->VirtualAddress)); d->Name && d->FirstThunk; d++) {
@@ -5942,6 +5932,14 @@ bool tt_loader::resolve_imports(tt_module *m, DWORD *err)
         }
     }
     if (repeated) tt_log("%s: %u more unresolved imports, already logged\n", m->name, repeated);   /* the count stays */
+    /* kept: init order, unload and the cycle collector walk these exact modules, never a by-name lookup (cheap on big
+     * graphs; an SxS-redirected import may share its base name with another loaded DLL) */
+    if (!loaded_deps.empty()) {
+        m->import_deps = (tt_module **)malloc(loaded_deps.size() * sizeof *m->import_deps);
+        if (!m->import_deps) { if (err_out) *err_out = 8 /* ERROR_NOT_ENOUGH_MEMORY */; rollback_deps(); return false; }
+        memcpy(m->import_deps, loaded_deps.data(), loaded_deps.size() * sizeof *m->import_deps);
+        m->nimport_deps = (int)loaded_deps.size();
+    }
     return true;
 }
 
@@ -6133,12 +6131,8 @@ static bool init_module_rec(tt_module *m, std::vector<tt_module *> &visiting)
     bool deps_ok = true;
     DWORD dep_status = 0;   /* Windows reports the failed dependency's status for the DLL that needs it */
     for (int i = 0; i < m->nfwd_deps; i++) if (!init_module_rec(m->fwd_deps[i], visiting)) { deps_ok = false; dep_status = m->fwd_deps[i]->init_status; }
-    const IMAGE_DATA_DIRECTORY *id = pe_dir(m->base, DIR_IMPORT);
-    if (id->Size && m->imports_bound)   /* not a program loaded as a library, nor the redirected 32-bit Steam client */
-        for (IMAGE_IMPORT_DESCRIPTOR *d = ((IMAGE_IMPORT_DESCRIPTOR*)rva(m, id->VirtualAddress)); d->Name && d->FirstThunk; d++) {
-            tt_module *dep = find_live_module_by_name_locked(import_dll_name(m, (const char *)rva(m, d->Name)));
-            if (dep && !init_module_rec(dep, visiting)) { deps_ok = false; dep_status = dep->init_status; }
-        }
+    for (int i = 0; i < m->nimport_deps; i++)   /* the modules its imports bound to (none for a program loaded as a library) */
+        if (!init_module_rec(m->import_deps[i], visiting)) { deps_ok = false; dep_status = m->import_deps[i]->init_status; }
     visiting.pop_back();
     if (!deps_ok && m != tt_main_module) {
         tt_log("%s: a dependency failed to initialise\n", m->name);
@@ -6273,6 +6267,7 @@ void tt_process_attach_all(void)
         m->refcount++;
         snap.push_back(m);
     }
+    unsigned rel0 = module_releases;
     loader_mirror_enter();
     for (tt_module *m : snap)
         if (!init_module(m) && m->init_failed) {
@@ -6282,7 +6277,7 @@ void tt_process_attach_all(void)
             tt_exit_process((int)0xC0000142);
         }
     loader_mirror_leave();
-    for (tt_module *m : snap) release_module(m);
+    release_snapshot(snap, rel0);
     __atomic_store_n(&processes_attached, true, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&tt_loader_lock);
 }
@@ -6334,6 +6329,7 @@ void tt_thread_attach_all(tt_thread *t, DWORD reason)
         tt_main_module->refcount++;
         snap.push_back(tt_main_module);
     }
+    unsigned rel0 = module_releases;
     loader_mirror_enter();
     for (tt_module *m : snap) {
         if (!m->initialized) continue;
@@ -6344,7 +6340,7 @@ void tt_thread_attach_all(tt_thread *t, DWORD reason)
             call_dllmain(m, reason, NULL);
     }
     loader_mirror_leave();
-    for (tt_module *m : snap) release_module(m);
+    release_snapshot(snap, rel0);
     pthread_mutex_unlock(&tt_loader_lock);
     if (reason == DLL_THREAD_DETACH) tt_actctx_thread_exit();
 }

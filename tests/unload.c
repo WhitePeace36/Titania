@@ -136,11 +136,18 @@ static void CALLBACK cyc_notify(ULONG reason, const void *data, void *ctx)
     sprintf(ev, "%c.ntf%s ", (char)d->BaseDllName->Buffer[11], *(WORD *)d->DllBase == 0x5A4D ? "" : "-unmapped");
     cyc_log(ev);
 }
-/* both DETACHes before either UNLOADED notification (Windows unloads a cycle as one DDAG node), the image still mapped */
+static void WINAPI free_in_enum(void *entry, void *ctx, BOOLEAN *stop)
+{
+    (void)entry;
+    FreeLibrary((HMODULE)ctx);
+    *stop = TRUE;
+}
+/* both DETACHes before either UNLOADED notification (Windows unloads a cycle as one DDAG node), the image still mapped;
+ * a's before b's: reverse initialisation order (Win11 26100 oracle ldr.cycle.free: cyc_a.dm0 cyc_b.dm0) */
 static int cyc_unloaded_as_unit(const char *log)
 {
     const char *da = strstr(log, "a.dm0 "), *db = strstr(log, "b.dm0 "), *na = strstr(log, "a.ntf "), *nb = strstr(log, "b.ntf ");
-    return da && db && na && nb && da < na && da < nb && db < na && db < nb && strlen(log) == 24;
+    return da && db && na && nb && da < db && db < na && db < nb && strlen(log) == 24;
 }
 /* bug: a.dll and b.dll importing each other each held the other loaded, so FreeLibrary leaked both;
  * bug: a DONT_RESOLVE_DLL_REFERENCES module was put on the initialization order list without a DllMain run */
@@ -156,6 +163,10 @@ static void cycle_tests(void)
     HMODULE a = LoadLibraryExA("unload_cyc_a.dll", NULL, DONT_RESOLVE_DLL_REFERENCES);
     CHECK(a && !GetModuleHandleA("unload_cyc_b.dll") && !*cyc_get());
     CHECK(on_ldr_list(a, 0) && on_ldr_list(a, 1) && !on_ldr_list(a, 2));
+    /* loaded normally afterwards: the same module, still not initialised (Win11 26100 oracle ldr.loadex.after_dont_resolve) */
+    HMODULE a2 = LoadLibraryA("unload_cyc_a.dll");
+    CHECK(a2 == a && !on_ldr_list(a, 2) && !GetModuleHandleA("unload_cyc_b.dll") && !*cyc_get());
+    CHECK(FreeLibrary(a2) && GetModuleHandleA("unload_cyc_a.dll") == a);
     CHECK(FreeLibrary(a) && !GetModuleHandleA("unload_cyc_a.dll") && !*cyc_get());
 
     void *cookie = NULL;
@@ -183,6 +194,23 @@ static void cycle_tests(void)
     SetLastError(0);
     CHECK(!FreeLibrary(b) && GetLastError() == ERROR_MOD_NOT_FOUND);
     CHECK(unreg && unreg(cookie) == 0);
+
+    /* the last outside reference given back inside a LdrEnumerateLoadedModules callback: the enumeration's own
+     * references must not keep the cycle loaded once it returns (bug: they did, for good) */
+    typedef LONG (WINAPI *enum_t)(ULONG, void (WINAPI *)(void *, void *, BOOLEAN *), void *);
+    enum_t ldr_enum = (enum_t)GetProcAddress(nt, "LdrEnumerateLoadedModules");
+    a = LoadLibraryA("unload_cyc_a.dll");
+    CHECK(a && ldr_enum && ldr_enum(0, free_in_enum, a) == 0);
+    CHECK(!GetModuleHandleA("unload_cyc_a.dll") && !GetModuleHandleA("unload_cyc_b.dll"));
+
+    /* a pinned member keeps the whole cycle (last: it never unloads) */
+    a = LoadLibraryA("unload_cyc_a.dll");
+    HMODULE pinned = NULL;
+    CHECK(a && GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_PIN, "unload_cyc_b.dll", &pinned) && pinned);
+    SetEnvironmentVariableA("TT_CYC_LOG", NULL);
+    CHECK(FreeLibrary(a) && GetModuleHandleA("unload_cyc_a.dll") == a && GetModuleHandleA("unload_cyc_b.dll") == pinned && !*cyc_get());
+    call = a ? (fn_t)GetProcAddress(a, "cyc_call") : NULL;
+    CHECK(call && call() == 11);
 }
 
 int main(void)

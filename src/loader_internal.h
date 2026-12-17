@@ -161,6 +161,9 @@ void module_unlink(tt_module *m);
 void notify_dll(tt_module *m, ULONG reason);
 void protect_sections(tt_module *m);
 void release_module(tt_module *m);
+void release_and_collect(tt_module *m);   /* release_module, then unload a cycle the reference alone kept */
+extern unsigned module_releases;   /* release_module calls (loader lock): did a callback give a reference back? */
+void release_snapshot(const std::vector<tt_module *> &snap, unsigned rel0);
 void reverse_init_order(std::vector<tt_module *> &v);
 bool resolve_imports(tt_module *m, DWORD *err = nullptr);
 bool search_dll(const char *name, char *out, size_t outsz, bool system = false, bool skip_stub = true);
