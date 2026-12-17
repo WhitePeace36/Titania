@@ -700,8 +700,10 @@ int tt_svchost_main(void)
     std::string svc;
     for (int i = 1; i + 1 < tt_argc; i++) if (!strcasecmp(tt_argv[i], "-s")) svc = tt_argv[i + 1];
     /* a shared host of the standard services, one per svchost group (services.cpp shared_host_pid): its start lock is
-     * the hosts' lock, held while it lives; it ends when the session does */
+     * its group's lock, fd 4 all hosts' (shared), both held while it lives, by none of its children; it ends when the
+     * session does */
     if (svc.empty() && tt_service_name && start_lock >= 0) {
+        fcntl(4, F_SETFD, FD_CLOEXEC);
         int nul = open("/dev/null", O_RDWR | O_CLOEXEC);
         if (nul >= 0 && !getenv("TITANIA_SCHED_STDERR")) { dup2(nul, 0); dup2(nul, 1); dup2(nul, 2); }
         if (nul > 2) close(nul);
@@ -710,11 +712,12 @@ int tt_svchost_main(void)
          * for a service's status query alone); DelayedAutoStart ones 120 s into a session, once per boot as well */
         const char *off_env = getenv("TITANIA_NO_AUTOSTART_SERVICES");
         bool off = !tt_prefix || (off_env && *off_env && strcmp(off_env, "0")) || strcmp(tt_service_name, "netsvcs"), booted = off, delayed = off;
-        for (int idle = 0, up = 0; idle < 3; up++) {
+        for (int idle = 0, up = 0;; up++) {
             bool alive = session_alive();
             if (alive && !booted) { booted = true; if (first_since("autostart-booted", boot_id())) tt_services_autostart(false); }
             if (alive && !delayed && up >= 120) { delayed = true; if (first_since("autostart-delayed", boot_id())) tt_services_autostart(true); }
             idle = alive ? 0 : idle + 1;
+            if (idle >= 3) break;   /* the session is over (no further second holding the locks) */
             sleep(1);
         }
         return 0;

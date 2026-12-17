@@ -350,28 +350,28 @@ DWORD validate_driver_pe(const std::string &unix_path)
  * runs it in its own svchost; it reports running while it is not (a trigger-start service) */
 struct std_svc { const char *name, *display; DWORD type, start; bool running; const char *binary; const char *host = nullptr; const char *group = nullptr; DWORD controls = 1; const char *description = nullptr; };
 const std_svc builtins[] = {
-    { "seclogon", "Secondary Logon", 0x20, 3, true, "C:\\Windows\\System32\\svchost.exe -k netsvcs -p" },
-    { "Winmgmt", "Windows Management Instrumentation", 0x20, 2, true, "C:\\Windows\\System32\\svchost.exe -k netsvcs -p" },
-    { "RpcSs", "Remote Procedure Call (RPC)", 0x20, 2, true, "C:\\Windows\\System32\\svchost.exe -k rpcss -p" },
-    { "EventLog", "Windows Event Log", 0x20, 2, true, "C:\\Windows\\System32\\svchost.exe -k LocalServiceNetworkRestricted -p", nullptr, "Event Log", 5 /* STOP | SHUTDOWN */,
+    { "seclogon", "Secondary Logon", 0x20, 3, true, "C:\\windows\\system32\\svchost.exe -k netsvcs -p" },
+    { "Winmgmt", "Windows Management Instrumentation", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k netsvcs -p" },
+    { "RpcSs", "Remote Procedure Call (RPC)", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k rpcss -p" },
+    { "EventLog", "Windows Event Log", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k LocalServiceNetworkRestricted -p", nullptr, "Event Log", 5 /* STOP | SHUTDOWN */,
       "This service manages events and event logs. It supports logging events, querying events, subscribing to events, archiving event logs, and managing event metadata. It can display events in both XML and plain text format. Stopping this service may compromise security and reliability of the system." },
-    { "Spooler", "Print Spooler", 0x10, 3, false, "C:\\Windows\\System32\\spoolsv.exe" },
-    { "WSearch", "Windows Search", 0x10, 2, false, "C:\\Windows\\System32\\SearchIndexer.exe /Embedding" },
-    { "Audiosrv", "Windows Audio", 0x20, 2, true, "C:\\Windows\\System32\\svchost.exe -k LocalServiceNetworkRestricted -p" },
-    { "Schedule", "Task Scheduler", 0x20, 2, true, "C:\\Windows\\System32\\svchost.exe -k netsvcs -p",
-      "C:\\Windows\\System32\\svchost.exe -k netsvcs -p -s Schedule" },   /* src/taskschd_engine.cpp */
-    { "BITS", "Background Intelligent Transfer Service", 0x20, 3, true, "C:\\Windows\\System32\\svchost.exe -k netsvcs -p" },
-    { "wuauserv", "Windows Update", 0x20, 3, false, "C:\\Windows\\System32\\svchost.exe -k netsvcs -p" },
-    { "CryptSvc", "Cryptographic Services", 0x20, 2, true, "C:\\Windows\\System32\\svchost.exe -k NetworkService -p" },
-    { "Dnscache", "DNS Client", 0x20, 2, true, "C:\\Windows\\System32\\svchost.exe -k NetworkService -p" },
-    { "Dhcp", "DHCP Client", 0x20, 2, true, "C:\\Windows\\System32\\svchost.exe -k LocalServiceNetworkRestricted -p" },
-    { "nsi", "Network Store Interface Service", 0x20, 2, true, "C:\\Windows\\System32\\svchost.exe -k LocalService -p" },
-    { "LanmanWorkstation", "Workstation", 0x20, 2, true, "C:\\Windows\\System32\\svchost.exe -k NetworkService -p" },
-    { "W32Time", "Windows Time", 0x20, 3, true, "C:\\Windows\\System32\\svchost.exe -k LocalService" },
-    { "Themes", "Themes", 0x20, 2, true, "C:\\Windows\\System32\\svchost.exe -k netsvcs -p" },
-    { "ProfSvc", "User Profile Service", 0x20, 2, true, "C:\\Windows\\System32\\svchost.exe -k netsvcs -p" },
-    { "PlugPlay", "Plug and Play", 0x20, 3, true, "C:\\Windows\\System32\\svchost.exe -k DcomLaunch -p" },
-    { "Power", "Power", 0x20, 2, true, "C:\\Windows\\System32\\svchost.exe -k DcomLaunch -p" },
+    { "Spooler", "Print Spooler", 0x10, 3, false, "C:\\windows\\system32\\spoolsv.exe" },
+    { "WSearch", "Windows Search", 0x10, 2, false, "C:\\windows\\system32\\SearchIndexer.exe /Embedding" },
+    { "Audiosrv", "Windows Audio", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k LocalServiceNetworkRestricted -p" },
+    { "Schedule", "Task Scheduler", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k netsvcs -p",
+      "C:\\windows\\system32\\svchost.exe -k netsvcs -p -s Schedule" },   /* src/taskschd_engine.cpp */
+    { "BITS", "Background Intelligent Transfer Service", 0x20, 3, true, "C:\\windows\\system32\\svchost.exe -k netsvcs -p" },
+    { "wuauserv", "Windows Update", 0x20, 3, false, "C:\\windows\\system32\\svchost.exe -k netsvcs -p" },
+    { "CryptSvc", "Cryptographic Services", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k NetworkService -p" },
+    { "Dnscache", "DNS Client", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k NetworkService -p" },
+    { "Dhcp", "DHCP Client", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k LocalServiceNetworkRestricted -p" },
+    { "nsi", "Network Store Interface Service", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k LocalService -p" },
+    { "LanmanWorkstation", "Workstation", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k NetworkService -p" },
+    { "W32Time", "Windows Time", 0x20, 3, true, "C:\\windows\\system32\\svchost.exe -k LocalService" },
+    { "Themes", "Themes", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k netsvcs -p" },
+    { "ProfSvc", "User Profile Service", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k netsvcs -p" },
+    { "PlugPlay", "Plug and Play", 0x20, 3, true, "C:\\windows\\system32\\svchost.exe -k DcomLaunch -p" },
+    { "Power", "Power", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k DcomLaunch -p" },
     /* Standard kernel/FS drivers so EnumServicesStatusEx(SERVICE_DRIVER) reports realistic entries */
     { "ACPI", "Microsoft ACPI Driver", 0x01, 0, true, "System32\\drivers\\ACPI.sys" },
     { "AFD", "Ancillary Function Driver for Winsock", 0x01, 1, true, "System32\\drivers\\afd.sys" },
@@ -403,7 +403,7 @@ struct config { std::string name, display, binary, group, deps, account, descrip
 struct status { DWORD type = 0x10, state = SVC_STOPPED, controls = 0, exit = 0, specific = 0, checkpoint = 0, wait = 0, pid = 0; int connected = 0; uint64_t start = 0; bool has_start = false; };
 
 /* (no directory where its files' paths cannot fit: a prefix path too long gets nothing made in it) */
-std::string dir(void) { std::string d = std::string(tt_prefix) + "/services"; if (d.size() + sizeof "/svchost.lock" <= PATH_MAX) mkdir(d.c_str(), 0755); return d; }
+std::string dir(void) { std::string d = std::string(tt_prefix) + "/services"; if (d.size() + sizeof "/svchost-99.lock" <= PATH_MAX) mkdir(d.c_str(), 0755); return d; }
 std::string conf_path(const std::string &n) { return dir() + "/" + lower(n) + ".conf"; }
 std::string state_path(const std::string &n) { return dir() + "/" + lower(n) + ".state"; }
 std::string args_path(const std::string &n) { return dir() + "/" + lower(n) + ".args"; }
@@ -1299,10 +1299,17 @@ static bool keep_env(const char *e)
     for (const char *k : keep) if (!strncmp(e, k, strlen(k))) return true;
     return false;
 }
+/* dir()/name opened for flock, at fd 10 or above (never a child's 0-4), close-on-exec; -1 */
+static int open_lock(const std::string &name)
+{
+    int fd = open((dir() + "/" + name).c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd >= 0 && fd < 10) { int f2 = fcntl(fd, F_DUPFD_CLOEXEC, 10); close(fd); fd = f2; }
+    return fd;
+}
 /* the runtime running host_cmd (a Windows command line, its program's path without blanks) as service process svc: a new
- * session, the prefix's default environment, stdio on /dev/null, fd3 at 3. 0 or the posix_spawn error; *unix_exe: the
- * program's Linux path (malloc'd) */
-static int spawn_service_host(const char *host_cmd, const char *svc, int fd3, pid_t *pid, char **unix_exe)
+ * session, the prefix's default environment, stdio on /dev/null, fd3 at 3, fd4 (if >= 0: a shared host's svchost.lock)
+ * at 4. 0 or the posix_spawn error; *unix_exe: the program's Linux path (malloc'd) */
+static int spawn_service_host(const char *host_cmd, const char *svc, int fd3, int fd4, pid_t *pid, char **unix_exe)
 {
     std::vector<std::string> words;
     for (size_t i = 0, e; i < strlen(host_cmd); i = e + 1) {
@@ -1330,7 +1337,8 @@ static int spawn_service_host(const char *host_cmd, const char *svc, int fd3, pi
     bool quiet = !getenv("TITANIA_SCHED_STDERR");
     for (int i = 0; i < 3; i++) if (i < 2 || quiet) posix_spawn_file_actions_addopen(&fa, i, "/dev/null", i ? O_WRONLY : O_RDONLY, 0);
     posix_spawn_file_actions_adddup2(&fa, fd3, 3);
-    posix_spawn_file_actions_addclosefrom_np(&fa, 4);
+    if (fd4 >= 0) posix_spawn_file_actions_adddup2(&fa, fd4, 4);
+    posix_spawn_file_actions_addclosefrom_np(&fa, fd4 >= 0 ? 5 : 4);
     /* in system32, as Windows' services (bug: the directory of the program that started it, which it then kept from
      * being removed or renamed for as long as it runs) */
     char *cwd = tt_win_to_unix("C:\\windows\\system32");
@@ -1356,8 +1364,7 @@ bool tt_service_demand_start(const char *name, const std::vector<std::string> &a
 {
     int b = find_builtin(name);
     if (b < 0 || !builtins[b].host) return false;
-    int fd = open((dir() + "/" + lower(name) + ".lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-    if (fd >= 0 && fd < 10) { int f2 = fcntl(fd, F_DUPFD_CLOEXEC, 10); close(fd); fd = f2; }   /* (never the child's 0-3) */
+    int fd = open_lock(lower(name) + ".lock");
     if (fd < 0) return false;
     if (flock(fd, wait ? LOCK_EX : LOCK_EX | LOCK_NB)) { close(fd); return !wait; }   /* (no wait: another process starts it) */
     if (running()) { close(fd); return true; }
@@ -1366,7 +1373,7 @@ bool tt_service_demand_start(const char *name, const std::vector<std::string> &a
     write_atomic(args_path(name), a);
     pid_t pid;
     char *exe = nullptr;
-    int r = spawn_service_host(builtins[b].host, builtins[b].name, fd, &pid, &exe);
+    int r = spawn_service_host(builtins[b].host, builtins[b].name, fd, -1, &pid, &exe);
     if (!r) {
         tt::U16 cmd(builtins[b].host);
         tt_proclist_register_child(pid, 0, exe, cmd.c_str(), true);
@@ -1395,10 +1402,13 @@ bool tt_service_demand_start(const char *name, const std::vector<std::string> &a
  * group's ImagePath (Windows' grouped hosts): the PID a service's status reports is a process whose
  * Win32_Process.CommandLine is that service's Win32_Service.PathName, and services of two groups never share one (bug:
  * one "-k netsvcs -p" host for all 7 groups, RpcSs' "-k rpcss -p" in it; before that invented PIDs, 900 + 4n, that no
- * process had: an anti-cheat opening a service's process found none). Started together at the start of a session's
- * process (tt_services_process_start) or by the first query of such a status, they share svchost.lock, locked by their
- * starter and inherited: held while any of them lives; each ends with the session (tt_svchost_main). svchost.pid names
- * them, a "pid start" line per group in shared_hosts() order. */
+ * process had: an anti-cheat opening a service's process found none). Started at the start of a session's process
+ * (tt_services_process_start) or by the first query of such a status. Group g's host inherits svchost-<g>.lock, locked
+ * exclusively by its starter (held while it lives: a missing or crashed host is started again), and svchost-<g>.pid
+ * names it ("pid start"). Every host also inherits svchost.lock shared, so an exclusive flock on it waits for all of
+ * them to end (tests). Bug: one exclusive svchost.lock for all hosts; each ends on its own after the session
+ * (tt_svchost_main), so one still ending held it while another's group had no host, and its services reported pid 0 all
+ * next session. */
 struct host_groups { const char *cmd[NBUILTIN]; int n; };
 static const host_groups &shared_hosts()
 {
@@ -1422,21 +1432,36 @@ static std::string host_group_name(const char *cmd)
     k += 4;
     return std::string(k, strcspn(k, " "));
 }
-/* the hosts svchost.pid names while the lock is held (0: none, or gone) */
-static bool shared_hosts_running(int lock, DWORD *pids)
+/* the host svchost-<g>.pid names, if that process lives (0: none, gone, or not yet written) */
+static DWORD group_host_listed(int g)
 {
-    if (!flock(lock, LOCK_SH | LOCK_NB)) { flock(lock, LOCK_UN); return false; }
-    std::string t = read_text(dir() + "/svchost.pid");
-    const char *p = t.c_str();
-    bool any = false;
-    for (int i = 0; i < shared_hosts().n; i++) {
-        unsigned long pid = 0; unsigned long long start = 0; int used = 0;
-        if (sscanf(p, "%lu %llu\n%n", &pid, &start, &used) < 2 || !used) break;
-        p += used;
-        pids[i] = pid && tt_proc_start((pid_t)pid) == start ? (DWORD)pid : 0;
-        any |= pids[i] != 0;
-    }
-    return any;
+    char f[32]; snprintf(f, sizeof f, "/svchost-%d.pid", g);
+    std::string t = read_text(dir() + f);
+    unsigned long pid = 0; unsigned long long start = 0;
+    if (sscanf(t.c_str(), "%lu %llu", &pid, &start) < 2) return 0;
+    return pid && tt_proc_start((pid_t)pid) == start ? (DWORD)pid : 0;
+}
+/* starts group g's host with its group lock fd (held); 0: not started (*failed: no svchost.exe to run) */
+static DWORD start_group_host(int g, int fd, bool *failed)
+{
+    const char *hc = shared_hosts().cmd[g];
+    int all = open_lock("svchost.lock");
+    if (all < 0) return 0;
+    /* (not blocking: held exclusively only by a waiter for the hosts' end; a host then just is not waited for) */
+    flock(all, LOCK_SH | LOCK_NB);
+    pid_t child; char *exe = nullptr;
+    int r = spawn_service_host(hc, host_group_name(hc).c_str(), fd, all, &child, &exe);
+    close(all);   /* (the host's descriptor keeps it) */
+    if (r) { tt_log("svchost: cannot start the service host %s (%s)\n", hc, strerror(r)); *failed = true; return 0; }
+    tt::U16 cmd(hc);
+    tt_proclist_register_child(child, 0, exe, cmd.c_str(), true);   /* listed before anybody knows its id */
+    free(exe);
+    char f[32], e[64];
+    snprintf(f, sizeof f, "/svchost-%d.pid", g);
+    snprintf(e, sizeof e, "%u %llu\n", (unsigned)child, (unsigned long long)tt_proc_start(child));
+    write_atomic(dir() + f, e);
+    reap_later(child);
+    return (DWORD)child;
 }
 static DWORD shared_host_pid(const char *group_cmd, bool wait)
 {
@@ -1445,51 +1470,37 @@ static DWORD shared_host_pid(const char *group_cmd, bool wait)
     while (g < hs.n && strcasecmp(hs.cmd[g], group_cmd)) g++;
     if (g == hs.n) return 0;
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    static DWORD pid[NBUILTIN]; static uint64_t start[NBUILTIN], retry_at; static bool failed;
+    static DWORD pid[NBUILTIN]; static uint64_t start[NBUILTIN], retry_at[NBUILTIN]; static bool failed;
     tt::ScopedLock l(mu);
     if (pid[g] && tt_proc_start((pid_t)pid[g]) == start[g]) return pid[g];
     if (failed || !tt_prefix) return 0;   /* (no retry from a process whose start failed: no svchost.exe to run) */
     /* a lookup that found no host (its pid file never validated) is not repeated for 5 s: each one waits up to 1 s, and
      * EnumServicesStatusEx asks once per service (rev-829) */
-    if (tt_monotonic_100ns() < retry_at) return 0;
-    int fd = open((dir() + "/svchost.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-    if (fd >= 0 && fd < 10) { int f2 = fcntl(fd, F_DUPFD_CLOEXEC, 10); close(fd); fd = f2; }   /* (never the child's 0-3) */
+    if (tt_monotonic_100ns() < retry_at[g]) return 0;
+    char f[32]; snprintf(f, sizeof f, "svchost-%d.lock", g);
+    int fd = open_lock(f);
     if (fd < 0) return 0;
-    DWORD got[NBUILTIN] = {};
-    for (int i = 0; i < (wait ? 100 : 1) && !got[g]; i++) {   /* another process may be starting them: their pid file comes right after the lock */
-        if (!flock(fd, LOCK_EX | LOCK_NB)) {
-            std::string b;
-            for (int h = 0; h < hs.n; h++) {
-                pid_t child; char *exe = nullptr;
-                int r = spawn_service_host(hs.cmd[h], host_group_name(hs.cmd[h]).c_str(), fd, &child, &exe);
-                if (r) { tt_log("svchost: cannot start the service host %s (%s)\n", hs.cmd[h], strerror(r)); failed = true; break; }
-                tt::U16 cmd(hs.cmd[h]);
-                tt_proclist_register_child(child, 0, exe, cmd.c_str(), true);   /* listed before anybody knows its id */
-                free(exe);
-                char e[64]; snprintf(e, sizeof e, "%u %llu\n", (unsigned)child, (unsigned long long)tt_proc_start(child));
-                b += e;
-                reap_later(child);
-                got[h] = (DWORD)child;
-            }
-            if (!b.empty()) write_atomic(dir() + "/svchost.pid", b);
-            break;
-        }
-        if (!shared_hosts_running(fd, got) && wait) usleep(10000);
-        else if (!got[g]) break;   /* the set runs without this group's host (it ended): no wait for one */
+    DWORD got = 0;
+    for (int i = 0; i < (wait ? 100 : 1); i++) {   /* another process may be starting it: its pid file comes right after the lock */
+        if (!flock(fd, LOCK_EX | LOCK_NB)) { got = start_group_host(g, fd, &failed); break; }
+        if ((got = group_host_listed(g)) || !wait) break;
+        usleep(10000);
     }
-    close(fd);   /* (the hosts' descriptors keep the lock) */
-    for (int h = 0; h < hs.n; h++) { pid[h] = got[h]; start[h] = got[h] ? tt_proc_start((pid_t)got[h]) : 0; }
-    if (!pid[g] && wait) retry_at = tt_monotonic_100ns() + 5 * 10000000ull;   /* (no wait: a lost start race is no failed lookup) */
-    return pid[g];
+    close(fd);   /* (the host's descriptor keeps the lock) */
+    pid[g] = got; start[g] = got ? tt_proc_start((pid_t)got) : 0;
+    if (!got && wait) retry_at[g] = tt_monotonic_100ns() + 5 * 10000000ull;   /* (no wait: a lost start race is no failed lookup) */
+    return got;
 }
 /* Process start (process.cpp, before any DllMain or entry point): Windows' always-running services are up before any
- * program of the session, so their host is in every process list a program takes. Bug: started by the first service
+ * program of the session, so their hosts are in every process list a program takes. Bug: started by the first service
  * query, it appeared mid-run although its CreateTime (proclist.cpp session0_create_time) predates the program and the
  * lists that lacked it, as a hidden process does (AION 2 NCGuard: Win32_Service in its sweep, E0000015 at the next scan).
- * Cost once it runs: an open, two flocks and a pid file read. */
+ * Every group's (a missing or crashed one started again). Cost once they run: per group an open, a flock and a pid
+ * file read. */
 void tt_services_process_start(void)
 {
-    if (!tt_service_name && !tt_session0) shared_host_pid(shared_hosts().cmd[0], false);   /* only started (all groups): no wait for a pid it does not need */
+    if (tt_service_name || tt_session0) return;
+    for (int g = 0; g < shared_hosts().n; g++) shared_host_pid(shared_hosts().cmd[g], false);   /* (no wait for pids it does not need) */
 }
 extern bool tt_sched_running(void) __attribute__((weak));   /* taskschd_engine.cpp */
 static bool sched_running(void) { return tt_sched_running && tt_sched_running(); }
@@ -1690,7 +1701,8 @@ static std::vector<std::string> installed(void)
  * Windows' SCM starts the auto-start services at boot, each after its dependencies (DependOnService) have reported
  * SERVICE_RUNNING; delayed ones (DelayedAutoStart) about 120 s later. Here the boot is the first prefix session since the
  * host booted (taskschd_engine.cpp first_since; delayed: 120 s into a session), run by its shared svchost.exe
- * (tt_svchost_main): one per prefix session (svchost.lock), a session-0 process no program waits for and that no service
+ * (tt_svchost_main, the netsvcs group's): one per prefix session (its svchost-<g>.lock), a session-0 process no
+ * program waits for and that no service
  * process starts a session through. Only installed Win32 services (CreateService: a .conf) are candidates, not the
  * standard ones (no process of their own) or drivers; an image that is svchost.exe is not run either (Titania's
  * svchost hosts no ServiceDll). A service in a dependency cycle (Windows: ERROR_CIRCULAR_DEPENDENCY) or whose dependency

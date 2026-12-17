@@ -107,7 +107,7 @@ static int host_matches(const WCHAR *cmd, const WCHAR *path, const WCHAR *name)
 {
     if (!cmd) return 0;
     size_t n = wcslen(path);
-    if (_wcsnicmp(cmd, path, n)) return 0;
+    if (wcsncmp(cmd, path, n)) return 0;   /* (case too: Windows' host runs the ImagePath as written) */
     if (!cmd[n]) return 1;
     return !_wcsnicmp(cmd + n, L" -s ", 4) && !_wcsicmp(cmd + n + 4, name);
 }
@@ -127,7 +127,12 @@ static void check_services(const svc_t *s, int n, const char *who)
 {
     int checked = 0;
     for (int i = 0; i < n; i++) {
-        if (!s[i].pid || !is_svchost(s[i].path)) continue;
+        if (!is_svchost(s[i].path)) continue;
+        if (!s[i].pid) {   /* a running service has its process (bug: a group's host gone while the others ran: 0 for good) */
+            printf("FAIL %s %ls: running, pid 0\n", who, s[i].name);
+            fails++;
+            continue;
+        }
         checked++;
         const WCHAR *cmd = cmd_of(s[i].pid);
         if (!host_matches(cmd, s[i].path, s[i].name)) {

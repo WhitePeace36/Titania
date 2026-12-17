@@ -3349,7 +3349,7 @@ void sync_endpoint_registry()
 class DeviceEnumerator final : public tt::Com<DeviceEnumerator, IMMDeviceEnumerator> {
     LONG sref_ = 1;
 public:
-    DeviceEnumerator() { backend_init(); tt_audio_ensure_mmdevices_registry(); }
+    DeviceEnumerator() { tt_audio_ensure_mmdevices_registry(); }   /* (its backend_init) */
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&sref_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
     {
