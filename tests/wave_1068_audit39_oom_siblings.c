@@ -126,12 +126,12 @@ static void test_threads(void)
         HRESULT hr = set(GetCurrentThread(), L"audit39 worker");
         WCHAR *d = NULL;
         HRESULT hr2 = get(GetCurrentThread(), &d);
-        ok(hr == S_OK && hr2 == S_OK && d && !wcscmp(d, L"audit39 worker"), "thread description %#lx %#lx", hr, hr2);
+        ok(SUCCEEDED(hr) && SUCCEEDED(hr2) && d && !wcscmp(d, L"audit39 worker"), "thread description %#lx %#lx", hr, hr2);
         LocalFree(d);
         hr = set(GetCurrentThread(), L"");
         d = NULL;
         get(GetCurrentThread(), &d);
-        ok(hr == S_OK && d && !*d, "empty thread description %#lx", hr);
+        ok(SUCCEEDED(hr) && d && !*d, "empty thread description %#lx", hr);
         LocalFree(d);
         hr = set(NULL, L"x");
         ok(FAILED(hr), "SetThreadDescription(NULL handle) %#lx", hr);
