@@ -29,6 +29,7 @@ constexpr LONG WER_E_LENGTH_EXCEEDED_     = (LONG)0x80070503u; /* HRESULT_FROM_W
 constexpr LONG WER_E_OUTOFMEMORY_         = (LONG)0x8007000Eu;
 constexpr LONG WER_E_NO_MORE_FILES_       = (LONG)0x80070012u; /* HRESULT_FROM_WIN32(ERROR_NO_MORE_FILES) */
 constexpr LONG WER_E_FILE_NOT_FOUND_      = (LONG)0x80070002u;
+constexpr LONG WER_E_INSUFFICIENT_BUFFER_ = (LONG)0x8007007Au; /* HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) */
 
 constexpr size_t WER_MAX_EVENT_NAME_LEN    = 64;
 constexpr size_t WER_MAX_SIG_NAME_LEN      = 128;
@@ -1042,7 +1043,11 @@ static LONG store_query_metadata(HANDLE hReportStore, const WCHAR *pszReportKey,
     put_field(m->BucketIdString, 260, get("response.bucketid"));
     m->LegacyBucketId = parse_u64(get("response.legacybucketid"));
     if (out_size > WER_META_V1_SIZE) {
-        /* the report's top-level files as a double-NUL-terminated list, freed with WerFreeString */
+        /* Caller-allocated double-NUL-terminated list; SizeOfFileNames is a count of WCHARs (two-call pattern). */
+        DWORD caller_cap = 0;
+        WCHAR *caller_buf = nullptr;
+        memcpy(&caller_cap, (const char *)out + offsetof(WER_REPORT_METADATA_V3_, SizeOfFileNames), sizeof caller_cap);
+        memcpy(&caller_buf, (const char *)out + offsetof(WER_REPORT_METADATA_V3_, FileNames), sizeof caller_buf);
         std::u16string list;
         for (const std::string &n : names) {
             tt::U16 w(n.c_str());
@@ -1050,10 +1055,16 @@ static LONG store_query_metadata(HANDLE hReportStore, const WCHAR *pszReportKey,
         }
         list.push_back(0);
         m->NumberOfFiles = (DWORD)names.size();
-        m->SizeOfFileNames = (DWORD)(list.size() * sizeof(WCHAR));
-        m->FileNames = wer_out_alloc(list.size());
-        if (!m->FileNames) return WER_E_OUTOFMEMORY_;
-        memcpy(m->FileNames, list.data(), list.size() * sizeof(WCHAR));
+        m->SizeOfFileNames = (DWORD)list.size();
+        m->FileNames = caller_buf;
+        if (!caller_buf || caller_cap < list.size()) {
+            memcpy(out, m.get(), out_size);
+            return WER_E_INSUFFICIENT_BUFFER_;
+        }
+        size_t bytes = 0;
+        if (__builtin_mul_overflow(list.size(), sizeof(WCHAR), &bytes) || !tt_mem_writable(caller_buf, bytes))
+            return WER_E_INVALIDARG;
+        memcpy(caller_buf, list.data(), bytes);
     }
     memcpy(out, m.get(), out_size);
     return WER_S_OK;

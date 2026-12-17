@@ -122,26 +122,48 @@ static void test_wer_store(void)
     CHECK(m1.SizeInBytes == bytes);
 
     static WER_REPORT_METADATA_V2 m2;
-    CHECK(meta2(st, key, &m2) == S_OK);
+    memset(&m2, 0, sizeof m2);
+    CHECK(meta2(st, key, &m2) == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER));
     CHECK(m2.ReportStatus == 4 && m2.ReportIntegratorId.Data1 == 0x11223344 && m2.ReportIntegratorId.Data4[7] == 0x00);
-    CHECK(m2.NumberOfFiles == 2 && m2.FileNames != NULL);
-    if (m2.FileNames) {
+    DWORD want_chars = (DWORD)(lstrlenW(L"memory.hdmp") + lstrlenW(L"Report.wer") + 3);
+    CHECK(m2.NumberOfFiles == 2 && m2.SizeOfFileNames == want_chars && m2.FileNames == NULL);
+    /* unwritable FileNames buffer fails cleanly with E_INVALIDARG */
+    void *noacc = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
+    CHECK(noacc != NULL);
+    if (noacc) {
+        m2.FileNames = (WCHAR *)noacc;
+        CHECK(meta2(st, key, &m2) == E_INVALIDARG);
+        VirtualFree(noacc, 0, MEM_RELEASE);
+    }
+    /* caller-allocated buffer succeeds on the second call */
+    WCHAR *fbuf = (WCHAR *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, m2.SizeOfFileNames * sizeof(WCHAR));
+    CHECK(fbuf != NULL);
+    if (fbuf) {
+        m2.FileNames = fbuf;
+        CHECK(meta2(st, key, &m2) == S_OK);
+        CHECK(m2.FileNames == fbuf && m2.SizeOfFileNames == want_chars);
         int saw_dump = 0, saw_wer = 0;
         for (WCHAR *p = m2.FileNames; *p; p += lstrlenW(p) + 1) {
             saw_dump |= !lstrcmpiW(p, L"memory.hdmp");
             saw_wer |= !lstrcmpiW(p, L"Report.wer");
         }
         CHECK(saw_dump && saw_wer);
-        CHECK(m2.SizeOfFileNames == (lstrlenW(L"memory.hdmp") + lstrlenW(L"Report.wer") + 3) * sizeof(WCHAR));
-        free_str(m2.FileNames);
+        HeapFree(GetProcessHeap(), 0, fbuf);
     }
 
     static WER_REPORT_METADATA_V3 m3;
-    CHECK(meta3(st, key, &m3) == S_OK);
+    memset(&m3, 0, sizeof m3);
+    CHECK(meta3(st, key, &m3) == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER));
     CHECK(!lstrcmpW(m3.FriendlyEventName, L"Stopped working") && !lstrcmpW(m3.ApplicationName, L"Game"));
     CHECK(!lstrcmpW(m3.ApplicationPath, L"C:\\Games\\game.exe") && !lstrcmpW(m3.Description, L"Crash"));
     CHECK(!lstrcmpW(m3.BucketIdString, L"00112233445566778899aabbccddeeff") && m3.LegacyBucketId == 1234567890123ull);
-    if (m3.FileNames) free_str(m3.FileNames);
+    WCHAR *fbuf3 = (WCHAR *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, m3.SizeOfFileNames * sizeof(WCHAR));
+    if (fbuf3) {
+        m3.FileNames = fbuf3;
+        CHECK(meta3(st, key, &m3) == S_OK);
+        CHECK(m3.FileNames == fbuf3);
+        HeapFree(GetProcessHeap(), 0, fbuf3);
+    }
 
     /* misuse */
     CHECK(meta1(st, L"..", &m1) == E_INVALIDARG && meta1(st, L"a\\b", &m1) == E_INVALIDARG);

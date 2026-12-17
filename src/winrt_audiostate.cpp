@@ -6,7 +6,6 @@
  * background categories), so the level is Full for every monitor and never changes.
  */
 #include "com.h"
-#include <atomic>
 #include <new>
 #include <pthread.h>
 #include <vector>

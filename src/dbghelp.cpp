@@ -6941,7 +6941,7 @@ static WINAPI const WCHAR *tt_SymSrvGetSupplementW(HANDLE process, const WCHAR *
 /* SymSrvStoreFile: copies `file` into a local symbol store in symstore's layout, <store>\<name>\<index>\<name>
  * (index: SymSrvGetFileIndexString's), and answers that path; SYMSTOREOPT_RETURNINDEX answers the index only.
  * shortcut: no compressed (.ex_), pointer (file.ptr) or alternate-index entries (ERROR_NOT_SUPPORTED) */
-static bool symsrv_store_file(HANDLE process, const std::string &srv, const std::string &file, DWORD flags, std::string &out)
+static bool symsrv_store_file(const std::string &srv, const std::string &file, DWORD flags, std::string &out)
 {
     enum : DWORD { COMPRESS = 0x01, OVERWRITE = 0x02, RETURNINDEX = 0x04, POINTER = 0x08, ALT_INDEX = 0x10, PASS_IF_EXISTS = 0x40 };
     if (srv.empty() || file.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return false; }
@@ -6972,7 +6972,9 @@ static bool symsrv_store_file(HANDLE process, const std::string &srv, const std:
     auto copy_file = api<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("kernel32", "CopyFileW");
     auto get_attrs = api<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
     if (!create_dir || !copy_file || !get_attrs) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return false; }
-    std::string name = file_of_path(file);
+    size_t sep = file.find_last_of("\\/:");
+    std::string name = sep == std::string::npos ? file : file.substr(sep + 1);
+    if (name.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return false; }
     std::string dir = store + "\\" + name + "\\" + index;
     for (size_t i = 1; i <= dir.size(); i++) {   /* every missing component, the store's parents too */
         if (i < dir.size() && dir[i] != '\\' && dir[i] != '/') continue;
@@ -6989,10 +6991,9 @@ static bool symsrv_store_file(HANDLE process, const std::string &srv, const std:
     std::string dest = dir + "\\" + name;
     tt::U16 wsrc(file.c_str()), wdst(dest.c_str());
     if (!wsrc.c_str() || !wdst.c_str()) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return false; }
-    if (!(flags & OVERWRITE) && get_attrs(wdst.c_str()) != 0xFFFFFFFFu) {
-        if (!(flags & PASS_IF_EXISTS)) { tt_set_last_error(80 /* ERROR_FILE_EXISTS */); return false; }
-    } else if (!copy_file(wsrc.c_str(), wdst.c_str(), FALSE)) {
-        return false;
+    if (!copy_file(wsrc.c_str(), wdst.c_str(), !(flags & OVERWRITE))) {
+        if (!((flags & PASS_IF_EXISTS) && tt_get_last_error() == 80 /* ERROR_FILE_EXISTS */))
+            return false;
     }
     out = dest;
     tt_set_last_error(0);
@@ -7000,31 +7001,31 @@ static bool symsrv_store_file(HANDLE process, const std::string &srv, const std:
 }
 static WINAPI const char *tt_SymSrvStoreFile(HANDLE process, const char *srv_path, const char *file, DWORD flags)
 {
-    static __thread char result[1024];   /* the path lives until the thread's next call, as symsrv's */
+    (void)process;
+    static thread_local std::string result;   /* the path lives until the thread's next call, as symsrv's */
     std::string sp, fl, out;
     if (!read_guest_cstr(srv_path, 1024, sp) || !read_guest_cstr(file, 1024, fl)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return nullptr;
     }
-    if (!symsrv_store_file(process, sp, fl, flags, out)) return nullptr;
-    if (out.size() >= sizeof result) { tt_set_last_error(206 /* ERROR_FILENAME_EXCED_RANGE */); return nullptr; }
-    memcpy(result, out.c_str(), out.size() + 1);
-    return result;
+    if (!symsrv_store_file(sp, fl, flags, out)) return nullptr;
+    result = std::move(out);
+    return result.c_str();
 }
 static WINAPI const WCHAR *tt_SymSrvStoreFileW(HANDLE process, const WCHAR *srv_path, const WCHAR *file, DWORD flags)
 {
-    static __thread WCHAR result[1024];
+    (void)process;
+    static thread_local std::u16string result;
     std::string sp, fl, out;
     if (!read_guest_wstr(srv_path, 1024, sp) || !read_guest_wstr(file, 1024, fl)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return nullptr;
     }
-    if (!symsrv_store_file(process, sp, fl, flags, out)) return nullptr;
+    if (!symsrv_store_file(sp, fl, flags, out)) return nullptr;
     tt::U16 w(out.c_str());
-    size_t n = w.c_str() ? tt_wcslen(w.c_str()) : 0;
-    if (!w.c_str() || n >= 1024) { tt_set_last_error(206 /* ERROR_FILENAME_EXCED_RANGE */); return nullptr; }
-    memcpy(result, w.c_str(), (n + 1) * sizeof(WCHAR));
-    return result;
+    if (!w.c_str()) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return nullptr; }
+    result.assign((const char16_t *)w.c_str());
+    return (const WCHAR *)result.c_str();
 }
 static WINAPI const char *tt_SymSrvStoreSupplement(HANDLE process, const char *sym_path, const char *node, const char *file, DWORD flags)
 {
