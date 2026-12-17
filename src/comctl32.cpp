@@ -5435,7 +5435,7 @@ int WINAPI tt_path_word_break(LPWSTR s, int cur, int len, int code)   /* the Edi
     if (!s || len <= 0) return 0;
     if (code == 2 /* WB_ISDELIMITER */) return cur >= 0 && cur < len && path_delim(s[cur]);
     if (code == 0 /* WB_LEFT */) {
-        for (int i = (cur < len ? cur : len) - 1; i >= 0; i--) if (path_delim(s[i])) return i;
+        for (int i = (cur <= 0 ? 0 : cur < len ? cur : len) - 1; i >= 0; i--) if (path_delim(s[i])) return i;
         return 0;
     }
     for (int i = cur < 0 ? 0 : cur >= len ? len : cur + 1; i < len; i++) if (path_delim(s[i])) return i;
