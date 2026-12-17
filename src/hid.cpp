@@ -309,6 +309,7 @@ struct Parser {
         size_t size = offsetof(Preparsed, caps) + caps_size + colls.size() * sizeof(CollNode);
         if (caps_size > 0xffff) return nullptr;
         Preparsed *d = (Preparsed *)calloc(1, size);
+        if (!d) return nullptr;   /* the caller skips the collection */
         memcpy(d->magic, "HidP KDR", 8);
         if (!colls.empty()) { d->usage = colls[0].usage_min; d->usage_page = colls[0].usage_page; }
         USHORT at = 0;
@@ -1549,15 +1550,21 @@ HANDLE tt_hid_open(const char *path, DWORD access, DWORD flags)
             return INVALID_HANDLE_VALUE;
         }
     }
-    tt_hidh *h = new tt_hidh();
     tt_hid_coll *c = &d->coll[ci];
+    uint8_t *ring = (uint8_t *)calloc(32, c->len[0] ? c->len[0] : 1);   /* (the reader thread writes into it) */
+    if (!ring) {
+        if (fd >= 0) close(fd);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return INVALID_HANDLE_VALUE;
+    }
+    tt_hidh *h = new tt_hidh();
     h->dev = di; h->coll = ci; h->fd = fd; h->numbered = d->numbered;
     memcpy(h->len, c->len, sizeof h->len);
     memcpy(h->ids, c->ids, sizeof h->ids);
     pthread_mutex_init(&h->m, NULL);
     pthread_cond_init(&h->c, NULL);
     h->nbuf = 32;
-    h->ring = (uint8_t *)calloc(h->nbuf, h->len[0] ? h->len[0] : 1);
+    h->ring = ring;
     h->stop_fd = -1;
     tt_object *o = tt_object_new(TT_OBJ_FILE);
     o->u.file.fd = fd;

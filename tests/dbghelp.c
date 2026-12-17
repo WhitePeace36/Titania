@@ -9,6 +9,7 @@
 #include <windows.h>
 #include <dbghelp.h>
 #include <compressapi.h>
+#include <psapi.h>
 #include <werapi.h>
 #include <pdh.h>
 #include <pdhmsg.h>
@@ -1460,6 +1461,52 @@ static void test_cabinet_compress(void)
                 SIZE_T usz_h = 0;
                 SetLastError(0);
                 CHECK(!pDecompress(hd, hostile_hdr, sizeof(hostile_hdr), utmp, sizeof(utmp), &usz_h) && GetLastError() == ERROR_BAD_COMPRESSION_BUFFER);
+
+                /* A well-formed header claiming 256 MiB is sized from the header, before any decoding: a 64-byte
+                 * buffer (or none) is ERROR_INSUFFICIENT_BUFFER with the size (bug: decoded 256 MiB into a vector
+                 * first, an abort on i386 when it failed); the peak working set shows nothing was touched */
+                BOOL (WINAPI *pMemInfo)(HANDLE, PROCESS_MEMORY_COUNTERS *, DWORD) =
+                    (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "K32GetProcessMemoryInfo");
+                PROCESS_MEMORY_COUNTERS pm0 = { sizeof pm0 }, pm1 = { sizeof pm1 };
+                CHECK(pMemInfo && pMemInfo(GetCurrentProcess(), &pm0, sizeof pm0));
+                BYTE big_hdr[24 + 8 + 7] = {
+                    0x0A, 0x51, 0xE5, 0xC0, 0x18, 0x00, COMPRESS_ALGORITHM_MSZIP, 0x00,
+                    0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, /* total_uncomp = 256 MiB */
+                    0x00, 0x00, 0x00, 0x10,                         /* block_size = 256 MiB */
+                    0x01, 0x00, 0x00, 0x00,                         /* nblocks = 1 */
+                    0x00, 0x00, 0x00, 0x10, 0x07, 0x00, 0x00, 0x00, /* ulen = 256 MiB, clen = 7 */
+                    'C', 'K', 0x03, 0x00, 0x00, 0x00, 0x00
+                };
+                usz_h = 0; SetLastError(0);
+                CHECK(!pDecompress(hd, big_hdr, sizeof(big_hdr), utmp, sizeof(utmp), &usz_h) && GetLastError() == ERROR_INSUFFICIENT_BUFFER &&
+                      usz_h == 0x10000000);
+                usz_h = 0; SetLastError(0);
+                CHECK(!pDecompress(hd, big_hdr, sizeof(big_hdr), NULL, 0, &usz_h) && GetLastError() == ERROR_INSUFFICIENT_BUFFER &&
+                      usz_h == 0x10000000);
+
+                /* Raw XPRESS, 15 bytes: a literal, then one match of 0xFFFFFFF3 bytes. A 64-byte buffer gets its first
+                 * 64 bytes and fails; the size query counts without storing (over the 256 MiB cap: no memory) */
+                DECOMPRESSOR_HANDLE hxr15 = NULL;
+                CHECK(pCreateD(COMPRESS_ALGORITHM_XPRESS | COMPRESS_RAW, NULL, &hxr15) && hxr15);
+                if (hxr15) {
+                    BYTE xp15[15] = { 0xFF, 0xFF, 0xFF, 0x7F, 'A', 0x07, 0x00, 0x0F, 0xFF, 0x00, 0x00, 0xF0, 0xFF, 0xFF, 0xFF };
+                    memset(utmp, 0, sizeof(utmp)); usz_h = 0; SetLastError(0);
+                    CHECK(!pDecompress(hxr15, xp15, sizeof(xp15), utmp, sizeof(utmp), &usz_h) && GetLastError() == ERROR_NOT_ENOUGH_MEMORY);
+                    CHECK(utmp[0] == 'A' && utmp[63] == 'A');
+                    SetLastError(0);
+                    CHECK(!pDecompress(hxr15, xp15, sizeof(xp15), NULL, 0, &usz_h) && GetLastError() == ERROR_NOT_ENOUGH_MEMORY);
+                    /* the same match at 1 MiB: the size query reports 1 + 0x100003 bytes */
+                    xp15[11] = 0x00; xp15[12] = 0x00; xp15[13] = 0x10; xp15[14] = 0x00;
+                    usz_h = 0; SetLastError(0);
+                    CHECK(!pDecompress(hxr15, xp15, sizeof(xp15), utmp, sizeof(utmp), &usz_h) && GetLastError() == ERROR_INSUFFICIENT_BUFFER &&
+                          usz_h == 0x100004);
+                    usz_h = 0; SetLastError(0);
+                    CHECK(!pDecompress(hxr15, xp15, sizeof(xp15), NULL, 0, &usz_h) && GetLastError() == ERROR_INSUFFICIENT_BUFFER &&
+                          usz_h == 0x100004);
+                    pCloseD(hxr15);
+                }
+                CHECK(pMemInfo && pMemInfo(GetCurrentProcess(), &pm1, sizeof pm1) &&
+                      pm1.PeakWorkingSetSize < pm0.PeakWorkingSetSize + 64 * 1024 * 1024);
 
                 /* Block claims ulen=3, payload decompresses to 5 bytes ("hello") -> must be ERROR_BAD_COMPRESSION_BUFFER (L1) */
                 COMPRESSOR_HANDLE hmr_c = NULL;

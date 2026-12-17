@@ -1326,9 +1326,16 @@ bool mszip_compress_raw(const uint8_t *in, size_t in_size, uint32_t level, std::
     return true;
 }
 
-bool mszip_decompress_raw(const uint8_t *in, size_t in_size, size_t max_out, std::vector<uint8_t> &out, DWORD *err)
+/* Decoder output: p holds cap bytes (the caller's buffer, never a growing vector: a tiny stream can claim 4 GiB);
+ * a null p only counts, so a size query needs no memory */
+struct OutBuf {
+    uint8_t *p;
+    size_t n, cap;
+};
+
+bool mszip_decompress_raw(const uint8_t *in, size_t in_size, OutBuf &o, DWORD *err)
 {
-    out.clear();
+    o.n = 0;
     if (in_size == 0) { *err = COMP_ERR_BAD_BUFFER; return false; }
     std::vector<uint8_t> block(MSZIP_BLOCK_SIZE + 1);
     size_t pos = 0;
@@ -1354,15 +1361,12 @@ bool mszip_decompress_raw(const uint8_t *in, size_t in_size, size_t max_out, std
             *err = COMP_ERR_BAD_BUFFER;
             return false;
         }
-        if (produced > max_out - out.size()) {
+        if (produced > o.cap - o.n) {
             *err = COMP_ERR_NOT_ENOUGH_MEMORY;
             return false;
         }
-        if (produced) {
-            size_t old_sz = out.size();
-            out.resize(old_sz + produced);
-            memcpy(out.data() + old_sz, block.data(), produced);
-        }
+        if (o.p && produced) memcpy(o.p + o.n, block.data(), produced);
+        o.n += produced;
         pos += consumed;
     }
     return true;
@@ -1504,9 +1508,18 @@ bool xpress_compress_raw(const uint8_t *in, size_t in_size, uint32_t level, std:
     return true;
 }
 
-bool xpress_decompress_raw(const uint8_t *in, size_t in_size, size_t max_out, std::vector<uint8_t> &out, DWORD *err)
+/* LZ77 match copy, byte by byte: an overlapping match (dist < len) repeats its pattern */
+void copy_match(OutBuf &o, size_t dist, size_t len)
 {
-    out.clear();
+    if (o.p)
+        for (size_t k = 0; k < len; k++)
+            o.p[o.n + k] = o.p[o.n + k - dist];
+    o.n += len;
+}
+
+bool xpress_decompress_raw(const uint8_t *in, size_t in_size, OutBuf &o, DWORD *err)
+{
+    o.n = 0;
     if (in_size == 0) { *err = COMP_ERR_BAD_BUFFER; return false; }
     size_t pos = 0;
     uint32_t flags = 0;
@@ -1528,8 +1541,10 @@ bool xpress_decompress_raw(const uint8_t *in, size_t in_size, size_t max_out, st
         if (bit == 0) {
             /* [MS-XCA] 2.4.4: 0 bit requires a literal byte */
             if (pos >= in_size) { *err = COMP_ERR_BAD_BUFFER; return false; }
-            if (out.size() >= max_out) { *err = COMP_ERR_NOT_ENOUGH_MEMORY; return false; }
-            out.push_back(in[pos++]);
+            if (o.n >= o.cap) { *err = COMP_ERR_NOT_ENOUGH_MEMORY; return false; }
+            if (o.p) o.p[o.n] = in[pos];
+            o.n++;
+            pos++;
         } else {
             if (pos == in_size) {
                 /* [MS-XCA] 2.4.4: bit == 1 at exact end of input is EOF
@@ -1579,15 +1594,11 @@ bool xpress_decompress_raw(const uint8_t *in, size_t in_size, size_t max_out, st
             }
             if (len > SIZE_MAX - 3) { *err = COMP_ERR_BAD_BUFFER; return false; } /* i386: 32-bit length wrap */
             len += 3;
-            if (dist == 0 || dist > out.size()) { *err = COMP_ERR_BAD_BUFFER; return false; }
-            /* a match past max_out still fills the buffer up to its end (fragment callers keep that tail) */
-            bool full = len > max_out - out.size();
-            if (full) len = max_out - out.size();
-            size_t old_sz = out.size();
-            out.resize(old_sz + len);
-            uint8_t *base = out.data();
-            for (size_t k = 0; k < len; k++)
-                base[old_sz + k] = base[old_sz + k - dist];
+            if (dist == 0 || dist > o.n) { *err = COMP_ERR_BAD_BUFFER; return false; }
+            /* a match past cap still fills the buffer up to its end (fragment callers keep that tail) */
+            bool full = len > o.cap - o.n;
+            if (full) len = o.cap - o.n;
+            copy_match(o, dist, len);
             if (full) { *err = COMP_ERR_NOT_ENOUGH_MEMORY; return false; }
         }
     }
@@ -1880,9 +1891,9 @@ bool xhuff_compress_raw(const uint8_t *in, size_t in_size, uint32_t level, std::
     return true;
 }
 
-bool xhuff_decompress_raw(const uint8_t *in, size_t in_size, size_t max_out, std::vector<uint8_t> &out, DWORD *err)
+bool xhuff_decompress_raw(const uint8_t *in, size_t in_size, OutBuf &o, DWORD *err)
 {
-    out.clear();
+    o.n = 0;
     if (in_size < 260) { *err = COMP_ERR_BAD_BUFFER; return false; }
 
     std::vector<uint16_t> lut(1u << XHUFF_MAX_BITS);
@@ -1940,10 +1951,10 @@ bool xhuff_decompress_raw(const uint8_t *in, size_t in_size, size_t max_out, std
             return true;
         };
 
-        size_t chunk_start = out.size();
+        size_t chunk_start = o.n;
         bool saw_eof = false;
         while (true) {
-            if (out.size() - chunk_start >= XHUFF_CHUNK_SIZE) {   /* a match may run past it: the next starts there */
+            if (o.n - chunk_start >= XHUFF_CHUNK_SIZE) {   /* a match may run past it: the next starts there */
                 /* [MS-XCA] 2.2.4: 64 KiB chunk complete; start next chunk if >= 260B follow,
                  * finish immediately if at EOF, or consume final EOF symbol 256 if <= 2B remain. */
                 if (pos == in_size || in_size - pos >= 260) {
@@ -1957,11 +1968,12 @@ bool xhuff_decompress_raw(const uint8_t *in, size_t in_size, size_t max_out, std
             if (!consume_bits(clen, nullptr)) { *err = COMP_ERR_BAD_BUFFER; return false; }
 
             if (sym < 256) {
-                if (out.size() >= max_out || out.size() - chunk_start >= XHUFF_CHUNK_SIZE) {
-                    *err = (out.size() >= max_out) ? COMP_ERR_NOT_ENOUGH_MEMORY : COMP_ERR_BAD_BUFFER;
+                if (o.n >= o.cap || o.n - chunk_start >= XHUFF_CHUNK_SIZE) {
+                    *err = (o.n >= o.cap) ? COMP_ERR_NOT_ENOUGH_MEMORY : COMP_ERR_BAD_BUFFER;
                     return false;
                 }
-                out.push_back((uint8_t)sym);
+                if (o.p) o.p[o.n] = (uint8_t)sym;
+                o.n++;
             } else if (sym == 256) {
                 saw_eof = true;
                 break;
@@ -1993,20 +2005,16 @@ bool xhuff_decompress_raw(const uint8_t *in, size_t in_size, size_t max_out, std
                 if (len_m3 > SIZE_MAX - 3) { *err = COMP_ERR_BAD_BUFFER; return false; } /* i386: 32-bit length wrap */
                 size_t len = len_m3 + 3;
                 /* [MS-XCA] 2.2.4: the window is the whole output so far (earlier chunks too), a match may cross the chunk end */
-                if (dist == 0 || dist > out.size() || out.size() - chunk_start >= XHUFF_CHUNK_SIZE) { *err = COMP_ERR_BAD_BUFFER; return false; }
-                bool full = len > max_out - out.size(); /* fill up to max_out, like xpress above */
-                if (full) len = max_out - out.size();
-                size_t old_sz = out.size();
-                out.resize(old_sz + len);
-                uint8_t *base = out.data();
-                for (size_t k = 0; k < len; k++)
-                    base[old_sz + k] = base[old_sz + k - dist];
+                if (dist == 0 || dist > o.n || o.n - chunk_start >= XHUFF_CHUNK_SIZE) { *err = COMP_ERR_BAD_BUFFER; return false; }
+                bool full = len > o.cap - o.n; /* fill up to cap, like xpress above */
+                if (full) len = o.cap - o.n;
+                copy_match(o, dist, len);
                 if (full) { *err = COMP_ERR_NOT_ENOUGH_MEMORY; return false; }
             }
         }
         if (!saw_eof) { *err = COMP_ERR_BAD_BUFFER; return false; }
         /* Non-final chunk must be a full 64 KiB chunk */
-        if (pos < in_size && out.size() - chunk_start < XHUFF_CHUNK_SIZE) {
+        if (pos < in_size && o.n - chunk_start < XHUFF_CHUNK_SIZE) {
             *err = COMP_ERR_BAD_BUFFER;
             return false;
         }
@@ -2028,24 +2036,21 @@ bool compress_raw_algo(DWORD algo, const uint8_t *in, size_t in_size, uint32_t l
     }
 }
 
-bool decompress_raw_algo(DWORD algo, const uint8_t *in, size_t in_size, size_t max_out, std::vector<uint8_t> &out, DWORD *err)
+bool decompress_raw_algo(DWORD algo, const uint8_t *in, size_t in_size, OutBuf &o, DWORD *err)
 {
     switch (algo) {
     case COMP_ALG_NULL:
-        if (in_size > max_out) { *err = COMP_ERR_NOT_ENOUGH_MEMORY; return false; }
-        out.assign(in, in + in_size);
+        if (in_size > o.cap) { *err = COMP_ERR_NOT_ENOUGH_MEMORY; return false; }
+        if (o.p && in_size) memcpy(o.p, in, in_size);
+        o.n = in_size;
         return true;
-    case COMP_ALG_MSZIP:       return mszip_decompress_raw(in, in_size, max_out, out, err);
-    case COMP_ALG_XPRESS:      return xpress_decompress_raw(in, in_size, max_out, out, err);
-    case COMP_ALG_XPRESS_HUFF: return xhuff_decompress_raw(in, in_size, max_out, out, err);
-    case COMP_ALG_LZMS: {      /* an LZMS block does not record its size: max_out is the exact size */
-        /* nothrow scratch: a tiny corrupt block may claim 256 MiB (-fno-exceptions: a failed vector allocation aborts) */
-        std::unique_ptr<uint8_t, decltype(&free)> buf((uint8_t *)malloc(max_out ? max_out : 1), &free);
-        if (!buf) { *err = COMP_ERR_NOT_ENOUGH_MEMORY; return false; }
-        if (!tt_lzms_decompress(in, in_size, buf.get(), max_out)) { *err = COMP_ERR_BAD_BUFFER; return false; }
-        out.assign(buf.get(), buf.get() + max_out);
+    case COMP_ALG_MSZIP:       return mszip_decompress_raw(in, in_size, o, err);
+    case COMP_ALG_XPRESS:      return xpress_decompress_raw(in, in_size, o, err);
+    case COMP_ALG_XPRESS_HUFF: return xhuff_decompress_raw(in, in_size, o, err);
+    case COMP_ALG_LZMS:        /* an LZMS block does not record its size: cap is the exact size, and it cannot only count */
+        if (!o.p || !tt_lzms_decompress(in, in_size, o.p, o.cap)) { *err = COMP_ERR_BAD_BUFFER; return false; }
+        o.n = o.cap;
         return true;
-    }
     default:                   *err = COMP_ERR_NOT_SUPPORTED; return false;
     }
 }
@@ -2094,9 +2099,10 @@ bool compress_buffer_mode(DWORD algo, uint32_t block_size, uint32_t level, const
     return true;
 }
 
-bool decompress_buffer_mode(DWORD algo, const uint8_t *in, size_t in_size, size_t max_out, std::vector<uint8_t> &out, DWORD *err)
+/* Checks the header and sets *total; decodes into dst only when cap holds *total bytes (else
+ * COMP_ERR_INSUFFICIENT_BUF before any decoding: Windows sizes the output from the header) */
+bool decompress_buffer_mode(DWORD algo, const uint8_t *in, size_t in_size, uint8_t *dst, size_t cap, size_t *total, DWORD *err)
 {
-    out.clear();
     if (in_size < COMP_BUFMODE_HDR_SIZE ||
         memcmp(in, COMP_BUFMODE_MAGIC, 4) != 0 ||
         rd_le16(in + 4) != COMP_BUFMODE_HDR_SIZE || in[6] != (uint8_t)algo || in[7] != 0) {
@@ -2107,57 +2113,50 @@ bool decompress_buffer_mode(DWORD algo, const uint8_t *in, size_t in_size, size_
     uint32_t block_size   = rd_le32(in + 16);
     uint32_t nblocks      = rd_le32(in + 20);
 
-    if (total_uncomp > (uint64_t)max_out) {
+    if (total_uncomp > (uint64_t)COMP_MAX_IO_SIZE) {
         *err = COMP_ERR_NOT_ENOUGH_MEMORY;
         return false;
     }
-    if (total_uncomp == 0) {
-        if (nblocks != 0 || in_size != COMP_BUFMODE_HDR_SIZE) {
-            *err = COMP_ERR_BAD_BUFFER;
-            return false;
-        }
-        return true;
-    }
     size_t rem_in = in_size - COMP_BUFMODE_HDR_SIZE;
-    if (block_size == 0 || nblocks == 0 || (uint64_t)nblocks > total_uncomp ||
-        (uint64_t)nblocks > rem_in / 9u ||
-        (uint64_t)nblocks * (uint64_t)block_size < total_uncomp) {
+    bool bad = total_uncomp == 0
+        ? nblocks != 0 || rem_in != 0
+        : block_size == 0 || nblocks == 0 || (uint64_t)nblocks > total_uncomp ||
+          (uint64_t)nblocks > rem_in / 9u || (uint64_t)nblocks * (uint64_t)block_size < total_uncomp;
+    if (bad) {
         *err = COMP_ERR_BAD_BUFFER;
         return false;
     }
+    *total = (size_t)total_uncomp;
+    if (!dst || cap < *total) {
+        *err = COMP_ERR_INSUFFICIENT_BUF;
+        return false;
+    }
+    if (*total && !tt_mem_writable(dst, *total)) {
+        *err = COMP_ERR_NOACCESS;
+        return false;
+    }
 
-    size_t pos = COMP_BUFMODE_HDR_SIZE;
-    /* Cap initial reserve so untrusted headers cannot OOM-abort under -fno-exceptions */
-    size_t init_cap = std::min<size_t>((size_t)total_uncomp, 1024u * 1024u);
-    if (rem_in < init_cap / 4) init_cap = std::max<size_t>(rem_in * 4, 256u);
-    out.reserve(std::min<size_t>(init_cap, (size_t)total_uncomp));
-
-    std::vector<uint8_t> blk;
+    size_t pos = COMP_BUFMODE_HDR_SIZE, done = 0;
     for (uint32_t b = 0; b < nblocks; b++) {
         if (in_size - pos < 8) { *err = COMP_ERR_BAD_BUFFER; return false; }
         uint32_t ulen = rd_le32(in + pos);
         uint32_t clen = rd_le32(in + pos + 4);
         pos += 8;
-        if (ulen == 0 || ulen > block_size || clen == 0 || (size_t)clen > in_size - pos) {
+        if (ulen == 0 || ulen > block_size || clen == 0 || (size_t)clen > in_size - pos || ulen > *total - done) {
             *err = COMP_ERR_BAD_BUFFER;
             return false;
         }
-        if ((uint64_t)ulen > total_uncomp - (uint64_t)out.size()) {
-            *err = COMP_ERR_BAD_BUFFER;
-            return false;
-        }
+        OutBuf blk{dst + done, 0, ulen};
         DWORD sub_err = COMP_ERR_BAD_BUFFER;
-        if (!decompress_raw_algo(algo, in + pos, clen, ulen, blk, &sub_err) || blk.size() != ulen) {
+        if (!decompress_raw_algo(algo, in + pos, clen, blk, &sub_err) || blk.n != ulen) {
             /* A block overrunning its declared ulen is corrupt compressed data, not host OOM */
             *err = COMP_ERR_BAD_BUFFER;
             return false;
         }
-        size_t old_sz = out.size();
-        out.resize(old_sz + ulen);
-        memcpy(out.data() + old_sz, blk.data(), ulen);
+        done += ulen;
         pos += clen;
     }
-    if (pos != in_size || (uint64_t)out.size() != total_uncomp) {
+    if (pos != in_size || done != *total) {
         *err = COMP_ERR_BAD_BUFFER;
         return false;
     }
@@ -2306,16 +2305,16 @@ bool tt_xca_compress(unsigned format, const uint8_t *in, size_t n, bool max_effo
     return (format == COMP_ALG_XPRESS || format == COMP_ALG_XPRESS_HUFF) && compress_raw_algo(format, in, n, max_effort, out);
 }
 
-tt_xca_result tt_xca_decompress(unsigned format, const uint8_t *in, size_t n, size_t max_out, std::vector<uint8_t> &out)
+tt_xca_result tt_xca_decompress(unsigned format, const uint8_t *in, size_t n, uint8_t *dst, size_t max_out, size_t *produced)
 {
     DWORD err = 0;
+    *produced = 0;
     if (format != COMP_ALG_XPRESS && format != COMP_ALG_XPRESS_HUFF) return TT_XCA_BAD;
-    /* shortcut: the output is staged in a vector, so cap it like the Compression API (a 3 GiB max_out
-     * would abort i386 on one long match); decode into the caller's buffer if >256 MiB streams matter */
-    size_t lim = std::min(max_out, COMP_MAX_IO_SIZE);
-    if (decompress_raw_algo(format, in, n, lim, out, &err)) return TT_XCA_OK;
-    if (err != COMP_ERR_NOT_ENOUGH_MEMORY) return TT_XCA_BAD;
-    return lim == max_out ? TT_XCA_FULL : TT_XCA_NO_MEMORY;
+    OutBuf o{dst, 0, max_out};
+    bool ok = decompress_raw_algo(format, in, n, o, &err);
+    *produced = o.n;
+    if (ok) return TT_XCA_OK;
+    return err == COMP_ERR_NOT_ENOUGH_MEMORY ? TT_XCA_FULL : TT_XCA_BAD;
 }
 
 static WINAPI BOOL tt_CreateCompressor(DWORD Algorithm, COMPRESS_ALLOCATION_ROUTINES_ *AllocationRoutines, void **CompressorHandle)
@@ -2565,29 +2564,37 @@ static WINAPI BOOL tt_Decompress(void *DecompressorHandle, const void *Compresse
         return !lerr;
     }
 
-    std::vector<uint8_t> out;
     DWORD err = COMP_ERR_BAD_BUFFER;
-    bool ok = obj->raw
-        ? decompress_raw_algo(obj->algo, (const uint8_t *)CompressedData, (size_t)CompressedDataSize, COMP_MAX_IO_SIZE, out, &err)
-        : decompress_buffer_mode(obj->algo, (const uint8_t *)CompressedData, (size_t)CompressedDataSize, COMP_MAX_IO_SIZE, out, &err);
-    if (!ok) {
-        tt_set_last_error(err);
-        return FALSE;
+    const uint8_t *in = (const uint8_t *)CompressedData;
+    if (!obj->raw) {
+        size_t total = 0;
+        bool ok = decompress_buffer_mode(obj->algo, in, (size_t)CompressedDataSize, (uint8_t *)UncompressedBuffer,
+                                         (size_t)UncompressedBufferSize, &total, &err);
+        if (ok || err == COMP_ERR_INSUFFICIENT_BUF) *UncompressedDataSize = total;
+        if (!ok) tt_set_last_error(err);
+        return ok;
     }
-
-    *UncompressedDataSize = (SIZE_T)out.size();
-    if (!UncompressedBuffer || UncompressedBufferSize < (SIZE_T)out.size()) {
-        tt_set_last_error(COMP_ERR_INSUFFICIENT_BUF);
-        return FALSE;
-    }
-    if (!out.empty()) {
-        if (!tt_mem_writable(UncompressedBuffer, out.size())) {
+    /* a raw stream does not record its size: decode into the caller's buffer; if it is too small (or a size
+     * query), count the whole output without storing it to report the size needed */
+    if (UncompressedBuffer) {
+        if (!tt_mem_writable(UncompressedBuffer, (size_t)UncompressedBufferSize)) {
             tt_set_last_error(COMP_ERR_NOACCESS);
             return FALSE;
         }
-        memcpy(UncompressedBuffer, out.data(), out.size());
+        OutBuf o{(uint8_t *)UncompressedBuffer, 0, (size_t)UncompressedBufferSize};
+        if (decompress_raw_algo(obj->algo, in, (size_t)CompressedDataSize, o, &err)) {
+            *UncompressedDataSize = o.n;
+            return TRUE;
+        }
+        if (err != COMP_ERR_NOT_ENOUGH_MEMORY) { tt_set_last_error(err); return FALSE; }
     }
-    return TRUE;
+    OutBuf count{nullptr, 0, COMP_MAX_IO_SIZE};
+    if (decompress_raw_algo(obj->algo, in, (size_t)CompressedDataSize, count, &err)) {
+        *UncompressedDataSize = count.n;
+        err = COMP_ERR_INSUFFICIENT_BUF;
+    }
+    tt_set_last_error(err);
+    return FALSE;
 }
 
 static WINAPI BOOL tt_ResetDecompressor(void *DecompressorHandle)

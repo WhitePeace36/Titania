@@ -227,10 +227,13 @@ static WINAPI TT_NOSP UINT tt_GetRawInputData(HANDLE h, UINT cmd, void *data, UI
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return (UINT)-1;
     }
-    if (__builtin_expect(!size, 0)) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
+    /* bad size / data pointers are ERROR_NOACCESS, like win32k's probe and GetRawInputBuffer below (zero-syscall) */
+    NTSTATUS pst;
+    if (__builtin_expect(!tt_probe_write_range(size, sizeof *size, &pst), 0)) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
     UINT dsz = raw_data_size(ri), full = hsize + dsz, need = cmd == 0x10000005 ? hsize : full;
     if (!data) { *size = need; return 0; }
     if (__builtin_expect(*size < need, 0)) { *size = need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return (UINT)-1; }
+    if (__builtin_expect(!tt_probe_write_range(data, need, &pst), 0)) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
     ri.dwSize = full;                                        /* the whole event's size, also in RID_HEADER */
     /* Constant-size copies inline cleanly without a SysV memcpy call (0 XMM6-15 spills). */
     if (cmd == 0x10000005) memcpy(data, &ri, hsize);
@@ -524,7 +527,8 @@ static bool raw_device_name(HANDLE dev, char *out, size_t n)
 }
 static UINT raw_device_info(HANDLE dev, UINT cmd, void *data, UINT *size, bool wide)
 {
-    if (!size) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
+    NTSTATUS pst;
+    if (!tt_probe_write_range(size, sizeof *size, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
     uintptr_t v = (uintptr_t)dev;
     tt_joy_info j = {};
     bool joy = v >= RAW_JOY_BASE && tt_joy_info_of((uint32_t)(v - RAW_JOY_BASE), &j);
@@ -534,6 +538,7 @@ static UINT raw_device_info(HANDLE dev, UINT cmd, void *data, UINT *size, bool w
         raw_device_name(dev, name, sizeof name);
         UINT need = (UINT)strlen(name) + 1;
         if (!data || *size < need) { *size = need; if (!data) return 0; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return (UINT)-1; }
+        if (!tt_probe_write_range(data, (size_t)need * (wide ? 2 : 1), &pst)) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
         if (wide) tt_utf8_to_utf16(name, -1, (WCHAR *)data, (int)need); else memcpy(data, name, need);
         return need;
     }
@@ -543,6 +548,7 @@ static UINT raw_device_info(HANDLE dev, UINT cmd, void *data, UINT *size, bool w
             struct { DWORD dwVendorId, dwProductId, dwVersionNumber; USHORT usUsagePage, usUsage; } hid; }; };
         static_assert(sizeof(RID_DEVICE_INFO_) == 32);
         if (!data || *size < sizeof(RID_DEVICE_INFO_)) { *size = sizeof(RID_DEVICE_INFO_); if (!data) return 0; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return (UINT)-1; }
+        if (!tt_probe_write_range(data, sizeof(RID_DEVICE_INFO_), &pst)) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
         RID_DEVICE_INFO_ *o = (RID_DEVICE_INFO_ *)data;
         memset(o, 0, sizeof *o);
         o->cbSize = sizeof *o;

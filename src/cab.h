@@ -60,11 +60,11 @@ inline void tt_cab_from_memory(tt_cab &c, const uint8_t *data, size_t n)
 void tt_cab_from_fd(tt_cab &c, int fd, uint64_t base = 0);
 
 /* [MS-XCA] raw XPRESS (3) / XPRESS_HUFF (4) codecs of cabinet.dll's Compression API, shared with ntdll's
- * RtlCompressBuffer / RtlDecompressBuffer(Ex). Decompress: TT_XCA_FULL when the output would exceed max_out
- * (out then holds the first max_out bytes), TT_XCA_NO_MEMORY past the internal staging cap. */
-enum tt_xca_result { TT_XCA_OK, TT_XCA_BAD, TT_XCA_FULL, TT_XCA_NO_MEMORY };
+ * RtlCompressBuffer / RtlDecompressBuffer(Ex). Decompress writes into dst (max_out bytes; a null dst only counts)
+ * and sets *produced: TT_XCA_FULL when the output would exceed max_out (dst then holds the first max_out bytes). */
+enum tt_xca_result { TT_XCA_OK, TT_XCA_BAD, TT_XCA_FULL };
 bool tt_xca_compress(unsigned format, const uint8_t *in, size_t n, bool max_effort, std::vector<uint8_t> &out);
-tt_xca_result tt_xca_decompress(unsigned format, const uint8_t *in, size_t n, size_t max_out, std::vector<uint8_t> &out);
+tt_xca_result tt_xca_decompress(unsigned format, const uint8_t *in, size_t n, uint8_t *dst, size_t max_out, size_t *produced);
 
 /* LZMS raw blocks (src/lzms.cpp) of the Compression API's COMPRESS_ALGORITHM_LZMS. A block does not record its
  * size: decompress writes exactly out_size bytes (<= 1 GiB) to out (garbage on failure); false on corrupt or

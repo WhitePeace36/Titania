@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <cpuid.h>
 #include <atomic>
+#include <memory>
 #include <map>
 #include <string>
 #include <vector>
@@ -608,14 +609,12 @@ static NTSTATUS decompress_impl(USHORT format, BYTE *uncompressed, ULONG uncompr
         ret = lznt1_decompress(uncompressed, uncompressed_size, compressed, compressed_size, offset, &out_len, is_fragment);
     } else {
         /* (no fragments: RtlDecompressFragment takes LZNT1 only) a buffer must fit completely */
-        std::vector<uint8_t> out;
-        tt_xca_result r = tt_xca_decompress(fmt, compressed, compressed_size, uncompressed_size, out);
-        if (r == TT_XCA_NO_MEMORY) return ST_NO_MEMORY;
+        size_t n = 0;
+        tt_xca_result r = tt_xca_decompress(fmt, compressed, compressed_size, uncompressed, uncompressed_size, &n);
         if (r != TT_XCA_OK) return ST_BAD_COMPRESSION_BUFFER;
-        out_len = (ULONG)out.size();
+        out_len = (ULONG)n;
         /* Win11 XPRESS_HUFF RtlDecompressBufferEx requires exact UncompressedBufferSize match */
         if (fmt == COMP_FMT_XPRESS_HUFF && out_len != uncompressed_size) return ST_BAD_COMPRESSION_BUFFER;
-        if (out_len) memcpy(uncompressed, out.data(), out_len);
     }
     if (ret == ST_SUCCESS && final_size && !tt_probe_write_val(final_size, out_len, &st)) return st;
     return ret;

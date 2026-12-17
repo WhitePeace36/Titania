@@ -316,6 +316,26 @@ static void test_buffer(void)
     sz = 4; SetLastError(0xdeadbeef);
     CHECK(GetRawInputData((HRAWINPUT)m.lParam, RID_HEADER, &ri, &sz, sizeof(RAWINPUTHEADER)) == (UINT)-1 &&
           GetLastError() == ERROR_INSUFFICIENT_BUFFER && sz == sizeof(RAWINPUTHEADER));
+    /* bad pcbSize / pData pointers are ERROR_NOACCESS (bug: written unprobed, a fault in the runtime) */
+    {
+        char *ro = (char *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY);
+        CHECK(ro != NULL);
+        SetLastError(0xdeadbeef);
+        CHECK(GetRawInputData((HRAWINPUT)m.lParam, RID_INPUT, &ri, (UINT *)(ULONG_PTR)0x10, sizeof(RAWINPUTHEADER)) == (UINT)-1 &&
+              GetLastError() == ERROR_NOACCESS);
+        SetLastError(0xdeadbeef);
+        CHECK(GetRawInputData((HRAWINPUT)m.lParam, RID_INPUT, NULL, (UINT *)ro, sizeof(RAWINPUTHEADER)) == (UINT)-1 &&
+              GetLastError() == ERROR_NOACCESS);
+        sz = sizeof ri; SetLastError(0xdeadbeef);
+        CHECK(GetRawInputData((HRAWINPUT)m.lParam, RID_INPUT, (void *)(ULONG_PTR)0x10, &sz, sizeof(RAWINPUTHEADER)) == (UINT)-1 &&
+              GetLastError() == ERROR_NOACCESS);
+        sz = sizeof ri; SetLastError(0xdeadbeef);
+        CHECK(GetRawInputData((HRAWINPUT)m.lParam, RID_INPUT, ro, &sz, sizeof(RAWINPUTHEADER)) == (UINT)-1 &&
+              GetLastError() == ERROR_NOACCESS);
+        sz = sizeof ri;   /* the event is still there */
+        CHECK(GetRawInputData((HRAWINPUT)m.lParam, RID_INPUT, &ri, &sz, sizeof(RAWINPUTHEADER)) == sizeof(RAWINPUTHEADER) + sizeof(RAWMOUSE));
+        if (ro) VirtualFree(ro, 0, MEM_RELEASE);
+    }
     size = sizeof buf;
     CHECK(GetRawInputBuffer((RAWINPUT *)buf, &size, sizeof(RAWINPUTHEADER)) == 1);
     sz = sizeof ri; SetLastError(0xdeadbeef);
@@ -530,6 +550,13 @@ static void test_devnotify(void)
         RID_DEVICE_INFO info = { sizeof info }; UINT sz = sizeof info;
         CHECK(devchange_wp[i] == GIDC_ARRIVAL);
         CHECK(GetRawInputDeviceInfoW((HANDLE)devchange[i], RIDI_DEVICEINFO, &info, &sz) == sizeof info && info.dwType == (DWORD)i);   /* mouse, keyboard */
+        /* bad pcbSize / pData are ERROR_NOACCESS, not a fault */
+        SetLastError(0xdeadbeef);
+        CHECK(GetRawInputDeviceInfoW((HANDLE)devchange[i], RIDI_DEVICEINFO, &info, (UINT *)(ULONG_PTR)0x10) == (UINT)-1 && GetLastError() == ERROR_NOACCESS);
+        sz = sizeof info; SetLastError(0xdeadbeef);
+        CHECK(GetRawInputDeviceInfoW((HANDLE)devchange[i], RIDI_DEVICEINFO, (void *)(ULONG_PTR)0x10, &sz) == (UINT)-1 && GetLastError() == ERROR_NOACCESS);
+        sz = 256; SetLastError(0xdeadbeef);
+        CHECK(GetRawInputDeviceInfoW((HANDLE)devchange[i], RIDI_DEVICENAME, (void *)(ULONG_PTR)0x10, &sz) == (UINT)-1 && GetLastError() == ERROR_NOACCESS);
         /* the name is a Windows device interface path: no runtime name in it */
         char name[256]; UINT nsz = sizeof name;
         UINT need = 0;
