@@ -330,9 +330,19 @@ static WINAPI BOOL tt_CloseHandle(HANDLE h);
 /* CloseHandle(STD_*_HANDLE) closes that std handle and leaves it NULL (kernelbase swaps the process parameters' hStd*
  * with 0; bug: ERROR_INVALID_HANDLE) */
 void tt_std_handle_adopt(int i, HANDLE h);   /* file.cpp (SetStdHandle's slot) */
-static __attribute__((noinline)) WINAPI BOOL close_std_handle(DWORD n)
+/* STD_INPUT_HANDLE (-10) .. STD_ERROR_HANDLE (-12): as DWORD constants they arrive zero- or sign-extended */
+static inline __attribute__((always_inline)) int std_index(HANDLE h)
 {
-    int i = -10 - (int)n;
+    uintptr_t v = (uintptr_t)h;
+#ifdef __x86_64__
+    if ((v >> 32) != 0 && (v >> 32) != 0xFFFFFFFFu) return -1;
+#endif
+    uint32_t lo = (uint32_t)v;
+    if (lo < 0xFFFFFFF4u || lo > 0xFFFFFFF6u) return -1;
+    return (int)(0xFFFFFFF6u - lo);
+}
+static WINAPI __attribute__((noinline, cold)) BOOL close_std_handle(int i)
+{
     HANDLE h = tt_std_handle(i);
     tt_std_handle_adopt(i, NULL);
     return tt_CloseHandle(h);
@@ -341,7 +351,8 @@ static WINAPI BOOL tt_CloseHandle(HANDLE h)
 {
     LONG_PTR hv = (LONG_PTR)h;
     if (hv == -1 || hv == -2 || hv == -4 || hv == -5 || hv == -6) return TRUE;
-    if (hv >= -12 && hv <= -10) return close_std_handle((DWORD)hv);
+    int si = std_index(h);
+    if (si >= 0) return close_std_handle(si);
     static void *s_ntclose;
     if (void *fn = tt_ntdll_hooked(&s_ntclose, "NtClose")) return close_handle_via_nt(fn, h);
     if (handle_close_impl(h, nullptr) != 0) { tt_set_last_nt_error((NTSTATUS)0xC0000008); return FALSE; }
@@ -565,7 +576,10 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
      * token pseudo-handles (-4/-5/-6) are NOT duplicatable in Windows ObDuplicateObject (STATUS_INVALID_HANDLE). */
     LONG_PTR src_v = (LONG_PTR)src;
     bool is_pseudo = (src_v == -1 || src_v == -2);
-    if (is_pseudo) spid = me;
+    if (is_pseudo) {
+        spid = me;
+        if (opts & 4) inherit = FALSE;   /* DUPLICATE_SAME_ATTRIBUTES: pseudo handles have none (Win11) */
+    }
     bool close_src = opts & 1;
     DWORD err = 0;
     tt::Ref src_hold;
@@ -607,7 +621,6 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
             if (!dst && (tpid == me || !tpid)) return true;
             /* the rights asked for (DUPLICATE_SAME_ACCESS: all, as the pseudo handle has them). Review 106 R5: always all */
             DWORD want = (opts & 2) ? 0 : tt_process_rights(access);
-            if (opts & 4) inherit = FALSE;   /* DUPLICATE_SAME_ATTRIBUTES: a pseudo handle has none (Win11) */
             HANDLE self = tt_spawn_open_access((DWORD)me, want);
             if (!self) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
             if (tpid == me) { if (inherit) tt_handle_set_flags(self, 1, 1); memcpy(dst, &self, sizeof self); return true; }
@@ -1111,7 +1124,7 @@ static TT_AI bool obj_custom_signaled(const tt_object *o)
 {
     return o->u.custom.kind != 0x43494231 /* CIB_KIND */ || __atomic_load_n((const uint32_t *)o->u.custom.data, __ATOMIC_ACQUIRE) != 0;
 }
-bool tt_job_signaled(const void *data);   /* spawn.cpp */
+extern "C" WINAPI bool tt_job_signaled(const void *data);   /* spawn.cpp; WINAPI: same, obj_signaled inlines into waits */   /* spawn.cpp */
 static TT_AI bool obj_signaled(tt_object *o, pid_t tid)
 {
     switch (o->type) {
@@ -1838,13 +1851,8 @@ static WINAPI __attribute__((noinline)) HANDLE ms_std_handle(int fd) { return tt
  * them to the standard handles */
 static TT_AI HANDLE std_translate(HANDLE h)
 {
-    uintptr_t v = (uintptr_t)h;
-#ifdef __x86_64__
-    if ((v >> 32) != 0 && (v >> 32) != 0xFFFFFFFFu) return h;
-#endif
-    uint32_t lo = (uint32_t)v;
-    if (lo < 0xFFFFFFF4u || lo > 0xFFFFFFF6u) return h;
-    return ms_std_handle((int)(0xFFFFFFF6u - lo));
+    int i = std_index(h);
+    return i >= 0 ? ms_std_handle(i) : h;
 }
 static TT_AI void drop_all(tt_object **objs, DWORD n) { for (DWORD i = 0; i < n; i++) oref_drop(objs[i]); }
 

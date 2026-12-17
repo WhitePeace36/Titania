@@ -4198,11 +4198,13 @@ static NTSTATUS_ query_thread_selector(HANDLE h, void *buf, ULONG *ret, bool pro
         teb = tt_teb();
     } else {
         if (NTSTATUS_ st = tt_nt_ref(h, TT_OBJ_THREAD, href)) return st;
+        if (!tt_process_access_ok(h, 0x0840u)) return ST_ACCESS_DENIED;
         if (href->u.thread.t) teb = href->u.thread.t->teb;
     }
     ULONG sel;
     memcpy(&sel, buf, sizeof sel);
-    sel &= 0xFFF8u;
+    if (sel & 4u) return ST_UNSUCCESSFUL;   /* LDT selector: Titania has no LDT */
+    sel &= ~3u;
     uint8_t e[8] = {};   /* LDT_ENTRY: LimitLow, BaseLow, BaseMid, Flags1, Flags2, BaseHi */
     if (sel == 0x38u || sel == 0x50u) {
         if (!teb) return ST_UNSUCCESSFUL;

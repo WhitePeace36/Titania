@@ -372,9 +372,9 @@ static void test_sysinfo(void)
         CHECK(*(DWORD *)e == 32 && *(DWORD *)(e + 4) == 0 && *(DWORD *)(e + 8) == 0x100 + i && *(WORD *)(e + 12) == 0 && e[14] == i && e[15] <= i && e[16] <= i);
     }
     CHECK(!pGetSystemCpuSetInformation(buf, sizeof buf, &need, NULL, 1) && GetLastError() == ERROR_INVALID_PARAMETER);
-    CHECK(!pGetSystemCpuSetInformation(buf, sizeof buf, &need, (HANDLE)0xdead0, 0) && GetLastError() == ERROR_INVALID_HANDLE);
+    CHECK(!pGetSystemCpuSetInformation(buf, sizeof buf, &need, (HANDLE)0xdead0, 0) && GetLastError() == ERROR_INVALID_HANDLE && need == 0);
     HANDLE cs = GetCurrentProcess();
-    CHECK(pNtQuerySystemInformationEx(175, &cs, sizeof cs, buf, sizeof buf, &ret) == 0 && ret == need);
+    CHECK(pNtQuerySystemInformationEx(175, &cs, sizeof cs, buf, sizeof buf, &ret) == 0 && ret == 32 * si.dwNumberOfProcessors);
     ULONG ids[4], req = 99, one = 0x100;
     CHECK(pGetThreadSelectedCpuSets(GetCurrentThread(), ids, 4, &req) && req == 0);
     CHECK(pSetThreadSelectedCpuSets(GetCurrentThread(), &one, 1));
@@ -6025,7 +6025,8 @@ static void test_topic372_parity(void)
             /* Win11 10.0.26100 (p28.ac.qit_win32start_limited): ThreadQuerySetWin32StartAddress requires THREAD_QUERY_INFORMATION */
             CHECK(pNtQueryInformationThread(h_qlim, 9, buf, sizeof(void *), NULL) == ST_DENIED);
             CHECK(pNtQueryInformationThread(h_qlim, 20, buf, 4, NULL) == 0);
-            CHECK(pNtQueryInformationThread(h_qlim, 12, buf, 4, NULL) == ST_DENIED);
+            /* ThreadAmILastThread (12) needs no thread access on Windows (Wine kernel32:thread.c:2480) */
+            CHECK(pNtQueryInformationThread(h_qlim, 12, buf, 4, NULL) == 0);
             CHECK(pNtQueryInformationThread(h_qlim, 17, buf, 1, NULL) == ST_DENIED);
             CloseHandle(h_qlim);
         }

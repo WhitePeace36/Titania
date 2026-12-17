@@ -1011,7 +1011,7 @@ static WINAPI DWORD tt_SetThreadIdealProcessor(HANDLE h, DWORD p)
     /* the kernel (64-bit under WOW64 too) only rejects a processor past its MAXIMUM_PROCESSORS (64); one this machine
      * does not have is accepted and changes nothing (Win11: 33 from a WOW64 program succeeds) */
     if (p > 64u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (DWORD)-1; }
-    if (p == (TT_64 ? 64u : 32u) || p >= (DWORD)tt_ncpus()) return prev;
+    if (p == 64u || (!TT_64 && p == 32u) || p >= (DWORD)tt_ncpus()) return prev;
     return __atomic_exchange_n(&t->ideal_cpu, (uint8_t)p, __ATOMIC_RELAXED);
 }
 static WINAPI BOOL tt_SetThreadIdealProcessorEx(HANDLE h, PROCESSOR_NUMBER_ *p, PROCESSOR_NUMBER_ *prev)

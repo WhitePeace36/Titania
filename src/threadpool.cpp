@@ -815,10 +815,16 @@ DWORD WINAPI waiter_main(void *arg)
         }
         if (fire.empty()) continue;
         pthread_mutex_unlock(&wq_lock);
+        /* Submit non-inline waits before running inline callbacks so an inline callback blocking on a non-inline
+         * wait from the same batch never deadlocks waiting for this waiter thread to submit it. */
         for (fired &f : fire) {
-            if (f.w->in_waiter) run_counted(&f.w->owner, (void *)(uintptr_t)f.result, nullptr);   /* (may free f.w) */
-            else submit(&f.w->owner, (void *)(uintptr_t)f.result, nullptr, true);
+            if (!f.w->in_waiter) {
+                submit(&f.w->owner, (void *)(uintptr_t)f.result, nullptr, true);
+                f.w = nullptr;
+            }
         }
+        for (fired &f : fire)
+            if (f.w) run_counted(&f.w->owner, (void *)(uintptr_t)f.result, nullptr);   /* (may free f.w) */
         fire.clear();
         pthread_mutex_lock(&wq_lock);
     }

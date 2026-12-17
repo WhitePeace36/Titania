@@ -2401,7 +2401,6 @@ DWORD tt_vm_write(HANDLE p, void *addr, const void *buf, SIZE_T n, SIZE_T *done,
 static WINAPI BOOL tt_WriteProcessMemory(HANDLE p, void *addr, const void *buf, SIZE_T n, SIZE_T *done)
 {
     if (done && !tt_mem_writable(done, sizeof(*done))) { tt_set_last_nt_error((NTSTATUS)0xC0000005); return FALSE; }
-    if (done) *done = 0;   /* also when the handle or its rights fail (NtWriteVirtualMemory, Win11) */
     NTSTATUS st = 0;
     if (DWORD e = tt_vm_write_impl(p, addr, buf, n, done, true, &st)) {
         if (!st) {

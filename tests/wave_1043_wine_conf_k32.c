@@ -253,7 +253,9 @@ static void test_vm_counts(void)
     CloseHandle(h);
     h = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, GetCurrentProcessId());
     n = 0xdeadbeef;
-    ok(!WriteProcessMemory(h, buf, buf + 1, 1, &n) && n == 0, "write n %llu", (unsigned long long)n);
+    /* Win11 WriteProcessMemory calls NtProtectVirtualMemory first and leaves *done untouched on access failure */
+    ok(!WriteProcessMemory(h, buf, buf + 1, 1, &n) && GetLastError() == ERROR_ACCESS_DENIED && n == 0xdeadbeef,
+       "write err %lu n %llu", GetLastError(), (unsigned long long)n);
     CloseHandle(h);
 }
 

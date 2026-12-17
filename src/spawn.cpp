@@ -3446,7 +3446,7 @@ NTSTATUS job_terminate(HANDLE jh, UINT code)
     return J_SUCCESS;
 }
 /* a job object is signaled once TerminateJobObject ran (sync.cpp obj_signaled), not when its processes end */
-bool tt_job_signaled(const void *data) { return __atomic_load_n(&((const job *)data)->signaled, __ATOMIC_ACQUIRE); }
+extern "C" WINAPI bool tt_job_signaled(const void *data) { return __atomic_load_n(&((const job *)data)->signaled, __ATOMIC_ACQUIRE); }
 /* kernel32's last error for a job call's NTSTATUS */
 DWORD job_error(NTSTATUS st)
 {
