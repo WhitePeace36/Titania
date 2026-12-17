@@ -3241,3 +3241,7 @@ src/p2_launcher_ui_classes.cpp ^(p2_1_launcher_ui_classes_484|wave_1106_win11_sh
 # wave_1104: mio read_more_data_race (SOCK_SEQPACKET end before a queued message), EOF rechecks, '/' in the \\.\pipe\ prefix
 tests/wave_1104_cpython_mio_pipe_vol.c ^wave_1104_cpython_mio_pipe_vol\b
 src/pipe.cpp              ^(pipe|wave_1077_tokio_mio_afd_pipe|wave_1080_tokio_x86_namedpipe|wave_1104_cpython_mio_pipe_vol)\b
+# wave_1107: CPython test_winreg + sweep88 nt_reg_tx vs Win11 26100: performance-key RegEnumValue/RegQueryInfoKey, key name length, NtOpenKeyEx access 0, KeyFlagsInformation
+tests/wave_1107_winreg_nt_reg_tx.c ^wave_1107_winreg_nt_reg_tx\b
+src/registry.cpp          ^wave_1107_winreg_nt_reg_tx\b
+src/ntdll.cpp             ^wave_1107_winreg_nt_reg_tx\b

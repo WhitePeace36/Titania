@@ -6213,7 +6213,8 @@ static NTSTATUS_ nt_open_key_ex_impl(HANDLE *out, DWORD access, const OBJECT_ATT
     NTSTATUS_ st = reg_path(oa, &root, sub, &oac, probe_oa);
     if (st) return st;
     if (opts & ~0x1Cu) return (NTSTATUS_)0xC00000F2;   /* STATUS_INVALID_PARAMETER_4 */
-    if (probe_out && !access) return ST_ACCESS_DENIED;
+    /* access 0 is refused once the key is found: a missing one stays STATUS_OBJECT_NAME_NOT_FOUND (Win11 26100) */
+    if (probe_out && !access && !root) return ST_ACCESS_DENIED;
     HANDLE h = NULL;
     LONG e = root ? tt_reg_nt_key(root, sub.c_str(), NULL, 0, nt_key_access(access), oac.Attributes & 0x100 /* OBJ_OPENLINK */, false, NULL, &h, NULL)
                   : tt_reg_open_top(access, &h);
@@ -6493,6 +6494,7 @@ static WINAPI NTSTATUS_ tt_NtEnumerateValueKey(HANDLE k, ULONG index, int cls, v
     return nt_enumerate_value_key_impl(k, index, cls, buf, len, ret, true);
 }
 extern LONG tt_reg_key_names(HANDLE h, std::u16string *name, std::u16string *cls, std::u16string *path, int *hive, uint64_t *time);   /* registry.cpp */
+extern uint32_t tt_reg_key_flags(HANDLE h);   /* registry.cpp */
 /* KEY_BASIC/NODE/FULL/NAME/CACHED_INFORMATION of k */
 static NTSTATUS_ key_info(HANDLE k, int cls, void *buf, ULONG len, ULONG *ret)
 {
@@ -6526,6 +6528,7 @@ static NTSTATUS_ key_info(HANDLE k, int cls, void *buf, ULONG len, ULONG *ret)
     case 2: u[3] = class_at; u[4] = cl; u[5] = subs; u[6] = maxsub * 2; u[7] = maxcls * 2; u[8] = vals; u[9] = maxvn * 2; u[10] = maxvd; break;
     case 3: u[0] = nl; break;
     case 4: u[3] = subs; u[4] = maxsub * 2; u[5] = vals; u[6] = maxvn * 2; u[7] = maxvd; u[8] = nl; break;
+    case 5: u[1] = tt_reg_key_flags(k); break;   /* Wow64Flags, KeyFlags, ControlFlags */
     }
     memcpy(b, u, fixed);
     auto put = [&](ULONG at, const void *src, ULONG n) { if (n && at < len) memcpy(b + at, src, n < len - at ? n : len - at); };

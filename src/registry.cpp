@@ -2946,7 +2946,10 @@ LONG find_key(Key *p, const char16_t *sub, int view, bool create, DWORD opt, Key
             while (*s == u'\\') s++;
             if (!*s) break;
             levels++;
+            const char16_t *b = s;
             while (*s && *s != u'\\') s++;
+            /* a new key's name holds at most 256 characters (Win11 26100: 300 is STATUS_INVALID_PARAMETER, 256 fine) */
+            if (s - b > 256) return ERROR_INVALID_PARAMETER;
         }
         if (levels > REG_MAX_DEPTH) return ERROR_FILENAME_EXCED_RANGE;
     }
@@ -3565,7 +3568,20 @@ LONG enum_key(HANDLE h, DWORD idx, char16_t *name, DWORD *nlen, uint64_t *ft, bo
 LONG enum_value(HANDLE h, DWORD idx, char16_t *name, char *aname, DWORD *nlen, DWORD *type, BYTE *data, DWORD *dlen, bool ansi)
 {
     if (!nlen || (ansi ? !aname : !name)) return ERROR_INVALID_PARAMETER;
-    if (is_performance(h)) return ERROR_MORE_DATA;   /* (the counter names never fit a value's name: Windows) */
+    if (is_performance(h)) {
+        /* every performance key has NT perflib's two values, each the data block; without room for that block (no buffer
+         * at all, too small a one) MORE_DATA and the name untouched (Win11 26100). Always MORE_DATA spun programs that grow
+         * the buffer until it fits (CPython's winreg.EnumValue: MemoryError, an endless loop once the DWORD size wrapped) */
+        static const char16_t *const pn[] = { u"Global", u"Costly" };
+        static const char *const pa[] = { "Global", "Costly" };
+        if (idx >= 2) return ERROR_NO_MORE_ITEMS;
+        uint32_t nroom;
+        if (!tt_peek_u32(nlen, &nroom)) return ERROR_NOACCESS;
+        if (nroom <= 6 || !data) return ERROR_MORE_DATA;
+        if (LONG r = query_performance(pn[idx], type, data, dlen, ansi)) return r;
+        bool ok = ansi ? copy_user(aname, pa[idx], 7) : copy_user(name, pn[idx], 14);
+        return ok && put_u32(nlen, 6) ? ERROR_SUCCESS : ERROR_NOACCESS;
+    }
     tt::ScopedLock l(reg.lock);
     Cr cr;
     Key *k = key_of(h, nullptr, &cr, false, KEY_QUERY);
@@ -3806,6 +3822,7 @@ LONG rename_key(HANDLE h, const char16_t *sub, const char16_t *to)
     if (!to || !*to) return ERROR_INVALID_PARAMETER;
     if (DWORD a; !(sub && *sub) && !is_predefined(h) && (a = tt_handle_access(h)) && (a & 0x20006) != 0x20006) return ERROR_ACCESS_DENIED;
     u16 name = name_of(to);
+    if (name.size() > 256) return ERROR_INVALID_PARAMETER;   /* the longest key name (find_key) */
     for (const char16_t *c = to; *c; c++) if (*c == u'\\') return ERROR_INVALID_PARAMETER;
     bool mounted = false;
     for (auto &m : mounts) mounted |= m.root == k;
@@ -4229,6 +4246,13 @@ LONG tt_reg_key_names(HANDLE h, u16 *name, u16 *cls, u16 *path, int *hive, uint6
     for (; a->parent && a != reg.current_user; a = a->parent) *path = u"\\" + a->name + *path;
     *hive = a == &reg.machine ? 0 : a == reg.current_user ? 1 : a == &reg.users ? 2 : a == &top_key ? 4 : 3;
     return ERROR_SUCCESS;
+}
+/* NtQueryKey KeyFlagsInformation's KeyFlags (ntdll.cpp): REG_FLAG_VOLATILE 1, REG_FLAG_LINK 2 (wdm.h; Win11 26100) */
+uint32_t tt_reg_key_flags(HANDLE h)
+{
+    tt::ScopedLock l(reg.lock);
+    Key *k = key_of(h, nullptr, nullptr, true, 0u);
+    return k ? (k->vol && !k->mounted ? 1u : 0u) | (k->link ? 2u : 0u) : 0u;   /* (a loaded hive is vol only for system.reg) */
 }
 /* NtEnumerateKey: a handle of Titania's own to the index-th subkey */
 LONG tt_reg_enum_open(HANDLE h, DWORD index, HANDLE *out)
@@ -4872,7 +4896,7 @@ static LONG query_info_key(HANDLE k, void *cls, DWORD *cl, DWORD *nsub, DWORD *m
     DWORD ms = 0, mc = 0, mvn = 0, mvd = 0, sd_len = 0, sd_err = 0;
     size_t nk = 0, nv = 0;
     uint64_t time = 0;
-    if (is_performance(k)) nv = 2;   /* Counter, Help */
+    if (is_performance(k)) { nv = 2; mvn = 6; }   /* Global, Costly (enum_value); programs size the name buffer by it */
     else {
         extern std::vector<BYTE> tt_key_sd(HANDLE k, DWORD what, DWORD *err);   /* security_objects.cpp */
         if (sd) sd_len = (DWORD)tt_key_sd(k, 7, &sd_err).size();
