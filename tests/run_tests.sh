@@ -2326,6 +2326,7 @@ run "wave_1047_aoe3de_bcast_seh: TITANIA_DEBUG #UD ring log throttle (9 sites x 
   n=\$(grep -c 'dispatching exception 0xc000001d' wave1047ud.out); [ \$n -ge 9 ] && [ \$n -le 72 ] || ok=0
   grep -q 'exception 0xc000001d at .* repeated 128 times (identical lines suppressed)' wave1047ud.out || ok=0
   [ \$ok = 1 ] && echo 'WAVE_1047 UD LOG OK' || { echo 'dispatch lines:' \$n; tail -40 wave1047ud.out; }; rm -f wave1047ud.out"
+run "wave_1042_wine_conf_core (Wave 1042: Wine ntdll:wow64 and user32:cursoricon conformance: NtMapViewOfSectionEx ImageMachine, a child thread's Win32StartAddress, RtlWow64GetProcessMachines(NULL), shared CreateIconFromResource icons, GetIconInfoEx system module, CreateIconIndirect without a mask, .ico as a cursor, LR_LOADFROMFILE via SearchPath, .bmp bfOffBits/core/header sizes, monochrome vs 1 bpp colour icons, DrawIconEx XOR under the mask, DrawState icon size, SetCursor/DestroyCursor of the active cursor, GetCursorFrameInfo one frame)" "WAVE_1042 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_1042_wine_conf_core.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

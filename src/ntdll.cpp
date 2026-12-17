@@ -4401,7 +4401,7 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
     }
     uint8_t *b = (uint8_t *)buf;
     auto exact = [&](ULONG n) { if (ret) memcpy(ret, &n, sizeof n); return len == n && b; };
-    if (remote && cls != 0 && cls != 1) return ST_ACCESS_DENIED;   /* other classes: only threads of this process (open item) */
+    if (remote && cls != 0 && cls != 1 && cls != 9) return ST_ACCESS_DENIED;   /* other classes: only threads of this process (open item) */
     switch (cls) {
     case 0: {   /* ThreadBasicInformation */
         struct TBI { LONG ExitStatus; void *TebBaseAddress; ULONG_PTR UniqueProcess, UniqueThread; ULONG_PTR AffinityMask; LONG Priority, BasePriority; };
@@ -4468,6 +4468,13 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
     }
     case 9: {
         if (!exact(sizeof(void *))) return ST_INFO_LENGTH_MISMATCH;
+        if (remote) {   /* another process's thread (a child's primary one: its image's entry); bug: STATUS_ACCESS_DENIED */
+            extern bool tt_rthread_win32_start(tt_object *t, void **out);   /* spawn.cpp */
+            void *rsa = nullptr;
+            if (!tt_rthread_win32_start(href.get(), &rsa)) return ST_ACCESS_DENIED;
+            memcpy(b, &rsa, sizeof rsa);
+            return ST_SUCCESS;
+        }
         /* Read kernel-side ETHREAD.Win32StartAddress rather than live guest-writable PEB->Ldr->EntryPoint. */
         extern bool tt_is_main_thread(const tt_thread *t);
         void *sa = __atomic_load_n(&t->win32_start, __ATOMIC_ACQUIRE);
@@ -8007,7 +8014,8 @@ static WINAPI NTSTATUS_ tt_RtlWow64GetProcessMachines(HANDLE process, USHORT *cu
     if (current_ret && !tt_probe_write_range(current_ret, sizeof *current_ret, &pst)) return (NTSTATUS_)pst;
     if (native_ret && !tt_probe_write_range(native_ret, sizeof *native_ret, &pst)) return (NTSTATUS_)pst;
     extern int tt_process_is_32bit(HANDLE h);
-    int r = tt_process_is_32bit(process);
+    /* a NULL process: no process, so no current machine (SystemSupportedProcessorArchitectures marks none as Process; bug: ours) */
+    int r = process ? tt_process_is_32bit(process) : 0;
     if (r < 0) return ST_INVALID_HANDLE;
     USHORT cur = r ? 0x014Cu /* IMAGE_FILE_MACHINE_I386 */ : 0u;
     USHORT nat = 0x8664u /* IMAGE_FILE_MACHINE_AMD64 */;

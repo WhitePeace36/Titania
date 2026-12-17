@@ -290,8 +290,8 @@ static BOOL draw_state(HDC dc, HBRUSH br, drawstate_cb fn, LPARAM l, WPARAM wp, 
         color_text(dc, x, y, (LPCWSTR)w.c_str(), (int)w.size(), color, prefix, cx, cy);
         return TRUE;
     }
-    if (type == DST_ICON) {
-        return api<BOOL (WINAPI *)(HDC, int, int, HANDLE, int, int, UINT, HBRUSH, UINT)>("user32", "DrawIconEx")(dc, x, y, (HANDLE)l, cx, cy, 0, nullptr, 3 /* DI_NORMAL */);
+    if (type == DST_ICON) {   /* at the icon's own size: cx/cy only size the state (Windows, Wine cursoricon.c tests) */
+        return api<BOOL (WINAPI *)(HDC, int, int, HANDLE, int, int, UINT, HBRUSH, UINT)>("user32", "DrawIconEx")(dc, x, y, (HANDLE)l, 0, 0, 0, nullptr, 3 /* DI_NORMAL */);
     }
     if (type == DST_BITMAP) {
         HDC mem = api<HDC (WINAPI *)(HDC)>("gdi32", "CreateCompatibleDC")(dc);

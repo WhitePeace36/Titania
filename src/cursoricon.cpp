@@ -246,6 +246,11 @@ bool decode_dib(const BYTE *data, size_t size, icon_obj *o)
     const BYTE *andb = xorb + xstride * (size_t)h;
     size_t aoff = xoff + xstride * (size_t)h;
     bool have_and = astride * (size_t)h <= size - aoff;
+    /* 1 bpp with a black and a white colour is a monochrome icon, one bitmap of XOR and AND: it needs both (Windows);
+     * other colours make a colour icon */
+    auto colour = [&](unsigned i) { return core ? (uint32_t)pal[3 * i] | (uint32_t)pal[3 * i + 1] << 8 | (uint32_t)pal[3 * i + 2] << 16 : rd32(pal + 4 * i) & 0xFFFFFF; };
+    bool mono = bpp == 1 && ncol >= 2 && colour(0) == 0 && colour(1) == 0xFFFFFF;
+    if (mono && !have_and) return false;
     o->w = w; o->h = h;
     o->argb.assign((size_t)w * h, 0);
     o->and_mask.assign((size_t)w * h, 0);
@@ -283,7 +288,7 @@ bool decode_dib(const BYTE *data, size_t size, icon_obj *o)
     if ((bpp == 32 || (bpp == 16 && custom16 && am)) && any_alpha) o->alpha = true;
     else {
         for (size_t i = 0; i < o->argb.size(); i++) o->argb[i] = (o->argb[i] & 0xFFFFFF) | (o->and_mask[i] ? 0u : 0xFF000000u);
-        if (bpp == 1) {                                       /* monochrome: keep the XOR plane for inverting pixels */
+        if (mono) {                                           /* monochrome: keep the XOR plane for inverting pixels */
             o->xor_mono.resize(o->argb.size());
             for (size_t i = 0; i < o->argb.size(); i++) o->xor_mono[i] = (o->argb[i] & 0xFFFFFF) != 0;
         }
@@ -384,7 +389,9 @@ static WINAPI HICON tt_CreateIconFromResourceEx(const BYTE *bits, DWORD size, BO
         if (__builtin_expect(tt_debug, 0)) log_cursor_create("CreateIconFromResourceEx", nullptr, icon != 0, cx, cy, 0, 0, "bad-ver");
         tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr;
     }
-    HICON h = from_resource_bits(bits, size, icon, cx, cy, flags & ~LR_SHARED);
+    HICON h = from_resource_bits(bits, size, icon, cx, cy, flags);
+    /* LR_SHARED: DestroyIcon leaves it (TRUE), with no module or name nothing finds it again (Windows; bug: dropped) */
+    if (flags & LR_SHARED) if (icon_ref o = get_icon(h)) { pthread_mutex_lock(&icons_lock); o->shared = true; pthread_mutex_unlock(&icons_lock); }
     if (__builtin_expect(tt_debug, 0)) {
         icon_ref made = get_icon(h);
         if (h) {
@@ -399,8 +406,9 @@ static WINAPI HICON tt_CreateIconFromResourceEx(const BYTE *bits, DWORD size, BO
     }
     return h;
 }
+/* CreateIconFromResourceEx with LR_DEFAULTSIZE | LR_SHARED (documented; Wine cursoricon.c tests: DestroyIcon keeps it) */
 static WINAPI HICON tt_CreateIconFromResource(const BYTE *bits, DWORD size, BOOL icon, DWORD ver)
-{ return tt_CreateIconFromResourceEx(bits, size, icon, ver, 0, 0, LR_DEFAULTSIZE); }
+{ return tt_CreateIconFromResourceEx(bits, size, icon, ver, 0, 0, LR_DEFAULTSIZE | LR_SHARED); }
 
 /* ---- resources and files ---- */
 namespace {
@@ -551,10 +559,13 @@ HICON from_ico_data(const BYTE *d, size_t n, bool icon, int cx, int cy, UINT fla
     int wcx = cx ? cx : metric(icon ? 11 : 13), wcy = cy ? cy : metric(icon ? 12 : 14);
     int best = pick_entry(e, dir->count, wcx, wcy, !icon, flags & LR_MONOCHROME);
     if (best < 0 || e[best].offset > n || e[best].bytes > n - e[best].offset)   /* no 32-bit wrap (i386) */ { tt_set_last_error(ERROR_INVALID_DATA_); return nullptr; }
+    /* a BITMAPCOREHEADER image in an .ico/.cur file does not load (Windows 10+, Wine cursoricon.c tests) */
+    if (e[best].bytes >= 4 && rd32(d + e[best].offset) == 12) { tt_set_last_error(ERROR_INVALID_DATA_); return nullptr; }
     icon_obj *o = new icon_obj();
     o->is_icon = icon;
     if (!decode_image(d + e[best].offset, e[best].bytes, o)) { delete o; tt_set_last_error(ERROR_INVALID_DATA_); return nullptr; }
-    if (dir->type == 2) { o->hx = e[best].planes; o->hy = e[best].bpp; }    /* .cur: the hotspot lives in planes/bpp */
+    /* a cursor takes its hotspot from the entry (planes/bpp hold it in .cur files), also from an .ico; an icon is centred */
+    if (!icon) { o->hx = e[best].planes; o->hy = e[best].bpp; }
     else { o->hx = o->w / 2; o->hy = o->h / 2; }
     if (cx || cy || (flags & LR_DEFAULTSIZE)) scale_icon(o, cx ? cx : wcx, cy ? cy : wcy);
     return add_icon(o);
@@ -585,6 +596,20 @@ static HICON stock_icon(WORD id, int cx, int cy, UINT flags)
     }
     return h;
 }
+/* LR_LOADFROMFILE's file: where SearchPath finds the name (the program's directory, the current one, the system ones,
+ * PATH: Windows, Wine user32 cursoricon.c tests; bug: the current directory only), else the name as it is. The Unix
+ * path (malloc) or NULL; the last error stays */
+char *tt_image_file_path(LPCWSTR name)
+{
+    static void *slot;
+    auto sp = (DWORD (WINAPI *)(LPCWSTR, LPCWSTR, LPCWSTR, DWORD, LPWSTR, LPWSTR *))tt_cached_builtin(&slot, "kernel32", "SearchPathW");
+    WCHAR found[1024];
+    DWORD saved = tt_get_last_error();
+    DWORD n = sp ? sp(nullptr, name, nullptr, 1024, found, nullptr) : 0;
+    tt_set_last_error(saved);
+    tt::U8 u(n && n < 1024 ? found : name);
+    return tt_win_to_unix(u.c_str());
+}
 HANDLE tt_cursoricon_load(HINSTANCE inst, LPCWSTR name, UINT type, int cx, int cy, UINT flags)
 {
     bool icon = type == 1;
@@ -595,7 +620,7 @@ HANDLE tt_cursoricon_load(HINSTANCE inst, LPCWSTR name, UINT type, int cx, int c
             tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr;
         }
         tt::U8 u(name);
-        char *p = tt_win_to_unix(u.c_str());
+        char *p = tt_image_file_path(name);
         FILE *f = p ? fopen(p, "rbe") : nullptr;
         if (!f) {
             if (__builtin_expect(tt_debug, 0)) log_cursor_create("LoadFromFile", nullptr, icon, cx, cy, 0, 0, p ? p : u.c_str());
@@ -692,7 +717,8 @@ static WINAPI HICON tt_CreateIconIndirect(ICONINFO_ *ii)
     int mw, mh, mbpp, cw = 0, ch = 0, cbpp = 0;
     if (!ii || !ii->hbmMask || !bitmap_size(ii->hbmMask, &mw, &mh, &mbpp)) {
         if (__builtin_expect(tt_debug, 0)) log_cursor_create("CreateIconIndirect", nullptr, ii && ii->fIcon, 0, 0, 0, 0, !ii ? "null" : "bad-mask");
-        tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr;
+        if (!ii || ii->hbmMask) tt_set_last_error(ERROR_INVALID_PARAMETER_);   /* no mask: NULL, LastError untouched (Windows) */
+        return nullptr;
     }
     if (ii->hbmColor && !bitmap_size(ii->hbmColor, &cw, &ch, &cbpp)) {
         if (__builtin_expect(tt_debug, 0)) log_cursor_create("CreateIconIndirect", nullptr, ii->fIcon != 0, mw, mh, (int)ii->xHotspot, (int)ii->yHotspot, "bad-color");
@@ -836,13 +862,8 @@ static WINAPI BOOL destroy(HICON h)
         return FALSE;
     }
     size_t idx = (v - ICON_BASE) / 4;
-    if (api<HCURSOR (WINAPI *)(void)>("user32", "GetCursor")() == (HCURSOR)h) {
-        pthread_mutex_lock(&icons_lock);
-        bool exists = idx < icons.size() && icons[idx] != nullptr;
-        pthread_mutex_unlock(&icons_lock);
-        if (!exists) tt_set_last_error(ERROR_INVALID_CURSOR_HANDLE_);
-        return FALSE;   /* in use (or invalid) */
-    }
+    /* the active cursor goes too, yet the call says FALSE without an error (Windows, Wine cursoricon.c tests; bug: kept) */
+    bool active = api<HCURSOR (WINAPI *)(void)>("user32", "GetCursor")() == (HCURSOR)h;
     icon_obj *del = nullptr;
     std::vector<icon_obj *> del_frames;
     std::vector<std::pair<uintptr_t, uint64_t>> inval;
@@ -866,7 +887,7 @@ static WINAPI BOOL destroy(HICON h)
     delete del;
     for (const auto &p : inval) tt_wl_invalidate_cursor_cache(p.first, p.second);
     if (gone_gen) tt_wl_invalidate_cursor_cache(v, gone_gen);
-    return TRUE;
+    return !active;
 }
 static WINAPI BOOL tt_DestroyIcon(HICON h) { return destroy(h); }
 static WINAPI BOOL tt_DestroyCursor(HCURSOR h) { return destroy((HICON)h); }
@@ -938,15 +959,19 @@ template <class C> static BOOL icon_info_ex(HICON h, ICONINFOEX_<C> *ii)
     ii->fIcon = base.fIcon; ii->xHotspot = base.xHotspot; ii->yHotspot = base.yHotspot; ii->hbmMask = base.hbmMask; ii->hbmColor = base.hbmColor;
     ii->wResID = 0; ii->szModName[0] = 0; ii->szResName[0] = 0;
     icon_ref o = get_icon(h);
+    HMODULE mod = nullptr;
     if (o) {
         ii->wResID = o->res_id;
-        if (o->module) {
-            WCHAR m[260] = {};
-            api<DWORD (WINAPI *)(HMODULE, WCHAR *, DWORD)>("kernel32", "GetModuleFileNameW")(o->module, m, 260);
-            for (int i = 0; i < 260; i++) { ii->szModName[i] = (C)m[i]; if (!m[i]) break; }
-        }
+        mod = o->module;
         for (size_t i = 0; i < o->res_name.size() && i < 259; i++) { ii->szResName[i] = (C)o->res_name[i]; ii->szResName[i + 1] = 0; }
     } else if (is_stock(h)) ii->wResID = (WORD)(uintptr_t)h;
+    /* a system icon or cursor (no module, an IDI_ / IDC_ id) is user32's, as on Windows (bug: no module name) */
+    if (!mod && ii->wResID) mod = api<HMODULE (WINAPI *)(LPCWSTR)>("kernel32", "GetModuleHandleW")((LPCWSTR)u"user32.dll");
+    if (mod) {
+        WCHAR m[260] = {};
+        api<DWORD (WINAPI *)(HMODULE, WCHAR *, DWORD)>("kernel32", "GetModuleFileNameW")(mod, m, 260);
+        for (int i = 0; i < 260; i++) { ii->szModName[i] = (C)m[i]; if (!m[i]) break; }
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_GetIconInfoExW(HICON h, ICONINFOEX_<WCHAR> *ii) { return icon_info_ex(h, ii); }
@@ -1004,11 +1029,12 @@ static WINAPI BOOL tt_DrawIconEx(HDC dc, int x, int y, HICON h, int cx, int cy, 
         api<sel_t>("gdi32", "SelectObject")(mem, old);
         api<del_t>("gdi32", "DeleteObject")(b);
     } else {
-        /* masks: white = keep (AND), image XORed on top; the same as Windows for inverting cursors */
+        /* masks: white = keep (AND), image XORed on top, also where the mask keeps the background (a coloured pixel
+         * there inverts it: Windows, Wine cursoricon.c tests; bug: zeroed) */
         std::vector<uint32_t> mask(s.argb.size()), img(s.argb.size());
         for (size_t i = 0; i < mask.size(); i++) {
             mask[i] = s.and_mask[i] ? 0xFFFFFF : 0;
-            img[i] = !s.xor_mono.empty() ? (s.xor_mono[i] ? 0xFFFFFF : 0) : (s.and_mask[i] ? 0 : (s.argb[i] & 0xFFFFFF));
+            img[i] = !s.xor_mono.empty() ? (s.xor_mono[i] ? 0xFFFFFF : 0) : (s.argb[i] & 0xFFFFFF);
         }
         HBITMAP mb = make_dib(cx, cy, mask.data(), nullptr), ib = make_dib(cx, cy, img.data(), nullptr);
         HGDIOBJ old = api<sel_t>("gdi32", "SelectObject")(mem, mb);
@@ -1192,6 +1218,8 @@ static WINAPI HCURSOR tt_GetCursorFrameInfo(HCURSOR c, DWORD reserved, DWORD ste
     if (!o || !rate || !steps) return nullptr;
     if (o->seq.empty()) { *rate = 0; *steps = 1; return c; }
     if (step >= o->seq.size()) return nullptr;
+    /* a one-frame animation is the cursor itself, at rate 0 (Windows, Wine cursoricon.c tests; bug: a frame copy) */
+    if (o->frames.size() == 1) { *rate = 0; *steps = (DWORD)o->seq.size(); return c; }
     int fi = o->seq[step];
     HICON fh = nullptr;
     if (fi >= 0 && (size_t)fi < o->frames.size()) {

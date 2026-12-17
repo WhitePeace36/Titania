@@ -367,9 +367,10 @@ void gap_used(uintptr_t lo, uintptr_t hi, uintptr_t end)
 }
 /* the MEM_EXTENDED_PARAMETERs NtAllocateVirtualMemoryEx/VirtualAlloc2/MapViewOfFile3 know; each type
  * at most once, MemExtendedParameterInvalidType (0) and unknown types are invalid */
-NTSTATUS ext_params(const EXT_PARAM *p, ULONG n, ADDR_REQ *req)
+NTSTATUS ext_params(const EXT_PARAM *p, ULONG n, ADDR_REQ *req, USHORT *machine = nullptr)
 {
     memset(req, 0, sizeof *req);
+    if (machine) *machine = 0;
     if (!n) return ST_SUCCESS;
     if (!p) return ST_INVALID_PARAMETER;
     if ((uintptr_t)p & 7) return ST_DATATYPE_MISALIGNMENT;
@@ -402,7 +403,9 @@ NTSTATUS ext_params(const EXT_PARAM *p, ULONG n, ADDR_REQ *req)
         case 5:     /* MemExtendedParameterAttributeFlags (MEM_EXTENDED_PARAMETER_NONPAGED*): none supported */
             if (ep.ULong64) return ST_NOT_SUPPORTED;
             break;
-        case 6: break;   /* MemExtendedParameterImageMachine: for SEC_IMAGE views of multi-architecture images */
+        case 6:     /* MemExtendedParameterImageMachine: for SEC_IMAGE views of multi-architecture images */
+            if (machine) *machine = (USHORT)ep.ULong;
+            break;
         default: return ST_INVALID_PARAMETER;
         }
     }
@@ -1121,6 +1124,21 @@ static WINAPI NTSTATUS tt_NtMapViewOfSection(HANDLE sec, HANDLE process, void **
                  sec, want, (unsigned long long)off_val, (size_t)wsz, (unsigned)alloc_type, (unsigned)prot, (unsigned)st);
     return st;
 }
+/* the COFF machine of a SEC_IMAGE section's file (0: not an image section, or unreadable) */
+static USHORT section_image_machine(HANDLE sec)
+{
+    tt::Ref o = tt::handle(sec, TT_OBJ_MAPPING);
+    if (!o || !(o->u.mapping.prot & SEC_IMAGE) || o->u.mapping.fd < 0) return 0;
+    auto rd = [&](void *p, size_t n, off_t at) {
+        ssize_t r;
+        do r = pread(o->u.mapping.fd, p, n, at); while (r < 0 && errno == EINTR);
+        return r == (ssize_t)n;
+    };
+    uint32_t pe = 0;
+    USHORT m = 0;
+    if (!rd(&pe, 4, 0x3C) || pe > 0x10000000u || !rd(&m, 2, (off_t)pe + 4)) return 0;
+    return m;
+}
 static NTSTATUS nt_map_view_of_section_ex_impl(HANDLE sec, HANDLE process, void **base, const LARGE_INTEGER *offset, SIZE_T *size,
                                                ULONG alloc_type, ULONG prot, const EXT_PARAM *params, ULONG count, bool probe_args)
 {
@@ -1139,14 +1157,21 @@ static NTSTATUS nt_map_view_of_section_ex_impl(HANDLE sec, HANDLE process, void 
     memcpy(&local_size, size, sizeof local_size);
     void *want = local_base;
     SIZE_T wsz = local_size;
+    USHORT machine = 0, img_machine = 0;
     auto trace = [&](NTSTATUS st) {
+        /* an i386 image mapped into a 64-bit process: mapped, with STATUS_IMAGE_MACHINE_TYPE_MISMATCH (Windows 11) */
+        if (TT_64 && img_machine == 0x14c && (st == ST_SUCCESS || st == ST_IMAGE_NOT_AT_BASE)) st = (NTSTATUS)0x4000000E;
         if (__builtin_expect(tt_debug, 0) && st < 0)
             TT_TRACE("NtMapViewOfSectionEx(sec %p, base %p, off %#llx, size %#zx, alloc %#x, prot %#x) = %#x\n",
                      sec, want, (unsigned long long)off_val, (size_t)wsz, (unsigned)alloc_type, (unsigned)prot, (unsigned)st);
         return st;
     };
     ADDR_REQ req;
-    if (NTSTATUS st = ext_params(params, count, &req)) return trace(st);
+    if (NTSTATUS st = ext_params(params, count, &req, &machine)) return trace(st);
+    /* MemExtendedParameterImageMachine (Wine ntdll/tests/wow64.c, Windows 11): an image view only as the image's own
+     * machine, one this system runs (x86-64, i386); any other is STATUS_NOT_SUPPORTED */
+    if (machine && (img_machine = section_image_machine(sec)) && (machine != img_machine || (machine != 0x8664 && machine != 0x14c)))
+        return trace(ST_NOT_SUPPORTED);
     if (req.Alignment) return trace(ST_INVALID_PARAMETER);   /* views take no alignment requirement (Windows, ntdll virtual.c tests) */
     if (req.LowestStartingAddress || req.HighestEndingAddress) {   /* pick the address, then map there */
         if (local_base) return trace(ST_INVALID_PARAMETER);

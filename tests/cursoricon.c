@@ -179,9 +179,12 @@ static void test_copy_destroy(HICON c)
     CHECK(GetCursor() == moved);
     CURSORINFO ci = { sizeof ci };
     CHECK(GetCursorInfo(&ci) && ci.hCursor == moved);
-    CHECK(!DestroyCursor(moved));                                                 /* in use */
-    CHECK(SetCursor(prev) == moved);
-    CHECK(DestroyCursor(moved));
+    SetLastError(0xdeadbeef);   /* the active cursor: FALSE without an error, yet destroyed (Windows) */
+    CHECK(!DestroyCursor(moved) && GetLastError() == 0xdeadbeef && GetCursor() == moved);
+    CHECK(!GetIconInfo(moved, &ii) && GetLastError() == ERROR_INVALID_CURSOR_HANDLE);
+    CHECK(SetCursor(prev) == NULL && GetCursor() == prev);                        /* the old one is no cursor */
+    SetLastError(0xdeadbeef);
+    CHECK(!DestroyCursor(moved));
     SetLastError(0xdeadbeef);
     CHECK(!GetIconInfo((HICON)0x12340, &ii) && GetLastError() == ERROR_INVALID_CURSOR_HANDLE);
     CHECK(GetIconInfo(LoadCursorA(NULL, (LPCSTR)IDC_IBEAM), &ii) && ii.xHotspot == 16 && ii.hbmMask);

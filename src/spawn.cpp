@@ -2125,6 +2125,18 @@ void *tt_rthread_teb(tt_object *t)
     if (!__atomic_load_n(&t->u.thread.proc->u.process.shared->main_teb, __ATOMIC_ACQUIRE)) rthread_state_wait(t);
     return (void *)(uintptr_t)__atomic_load_n(&t->u.thread.proc->u.process.shared->main_teb, __ATOMIC_ACQUIRE);
 }
+/* its Win32StartAddress (NtQueryInformationThread ThreadQuerySetWin32StartAddress), as its process's broker reports it
+ * (a primary thread: the image's entry point). false: gone or not known */
+bool tt_rthread_win32_start(tt_object *t, void **out)
+{
+    if (rthread_gone(t)) return false;
+    if (!t->u.thread.byid) rthread_state_wait(t);   /* the primary thread's start is set before its start wait, its id earlier */
+    DWORD tid = tt_rthread_tid(t), n;
+    tt_rthread_info info = {};
+    if (!tid || tt_hbroker_tthread(t->u.thread.proc->u.process.pid, tid, TT_MT_INFO, 0, NULL, 0, 0, &n, &info, NULL, NULL)) return false;
+    *out = (void *)(uintptr_t)info.start;
+    return true;
+}
 /* SetThreadToken on the primary thread of a child that has not started: the token blob (size 0: none) goes into its
  * spawn page, where the thread takes it when it is resumed. Once it runs, its token is its own business (not
  * supported: ERROR_NOT_SUPPORTED), as is a child started without CREATE_SUSPENDED (no room). 0 or the error. */

@@ -2801,3 +2801,9 @@ src/ws2_32_sock.cpp       ^wave_1047_aoe3de_bcast_seh\b
 src/ws2_32_ext.cpp        ^wave_1047_aoe3de_bcast_seh\b
 src/ws2_32_internal.h     ^wave_1047_aoe3de_bcast_seh\b
 src/iphlpapi.cpp          ^wave_1047_aoe3de_bcast_seh\b
+# wave_1042: Wine ntdll:wow64 / user32:cursoricon conformance (ntdll.cpp and ntdll_vm.cpp run FULL anyway)
+tests/wave_1042_wine_conf_core.c ^wave_1042_wine_conf_core\b
+src/cursoricon.cpp        ^(cursoricon|wave_1042_wine_conf_core)\b
+src/user32_input.cpp      ^(cursoricon|wave_1042_wine_conf_core)\b
+src/ansi_compat.cpp       ^(ansicompat|wave_1042_wine_conf_core)\b
+src/spawn.cpp             ^(process|threads|wave_1042_wine_conf_core)\b

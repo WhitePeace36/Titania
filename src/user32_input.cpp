@@ -820,7 +820,16 @@ HCURSOR tt_set_cursor_internal(HCURSOR c)
     update_pointer_mode();
     return o;
 }
-static WINAPI HCURSOR tt_SetCursor(HCURSOR c) { return tt_set_cursor_internal(c); }
+static WINAPI HCURSOR tt_SetCursor(HCURSOR c)
+{
+    /* not a cursor (neither a system one nor one of ours): NULL with ERROR_INVALID_CURSOR_HANDLE, the cursor stays
+     * (Windows, Wine cursoricon.c tests; bug: taken). The current one was checked when it was set. */
+    uintptr_t v = (uintptr_t)c;
+    if (v && c != current_cursor && (v < 32512 || v >= 32700) && !tt_cursoricon_gen(c)) { tt_set_last_error(1402 /* ERROR_INVALID_CURSOR_HANDLE */); return NULL; }
+    HCURSOR prev = tt_set_cursor_internal(c);
+    /* a destroyed previous cursor (DestroyCursor of the active one) is no cursor any more: NULL */
+    return (uintptr_t)prev >= 0x10000 && !tt_cursoricon_gen(prev) ? NULL : prev;
+}
 static WINAPI HCURSOR tt_GetCursor(void) { return current_cursor; }
 static WINAPI int tt_ShowCursor(BOOL show)
 {
@@ -841,7 +850,25 @@ static WINAPI BOOL tt_GetCursorInfo(CURSORINFO *ci)
 }
 /* bitmaps from RT_BITMAP resources or .bmp files are DDBs (CreateDIBitmap) or DIB sections
  * (CreateDIBSection when LR_CREATEDIBSECTION is set) */
-static HANDLE dib_to_bitmap(const BYTE *bi, size_t avail, bool dib_section)
+static HANDLE dib_to_bitmap(const BYTE *bi, size_t avail, bool dib_section, size_t bits_off = 0);
+/* a BITMAPCOREHEADER image (OS/2): as a BITMAPINFOHEADER one. Only without a colour table: palette ones do not load
+ * on Windows (Wine cursoricon.c tests) */
+static HANDLE core_to_bitmap(const BYTE *bi, size_t avail, bool dib_section, size_t bits_off)
+{
+    WORD cw, ch, planes, bpp;
+    if (avail < 12) return NULL;
+    memcpy(&cw, bi + 4, 2); memcpy(&ch, bi + 6, 2); memcpy(&planes, bi + 8, 2); memcpy(&bpp, bi + 10, 2);
+    if (bpp <= 8 || planes != 1) return NULL;
+    size_t off = bits_off >= 12 ? bits_off : 12;
+    if (off > avail) return NULL;
+    std::vector<BYTE> v(40 + (avail - off), 0);
+    DWORD hsz = 40; LONG w = cw, h = ch;
+    memcpy(&v[0], &hsz, 4); memcpy(&v[4], &w, 4); memcpy(&v[8], &h, 4); memcpy(&v[12], &planes, 2); memcpy(&v[14], &bpp, 2);
+    if (avail > off) memcpy(&v[40], bi + off, avail - off);
+    return dib_to_bitmap(v.data(), v.size(), dib_section);
+}
+/* bits_off: where the pixels start (a file's bfOffBits), 0: right after the header and colour table */
+static HANDLE dib_to_bitmap(const BYTE *bi, size_t avail, bool dib_section, size_t bits_off)
 {
     typedef HANDLE (WINAPI *cdib_t)(HDC, const void *, DWORD, const void *, const void *, UINT);
     typedef HANDLE (WINAPI *cdibs_t)(HDC, const void *, UINT, void **, HANDLE, DWORD);
@@ -853,8 +880,9 @@ static HANDLE dib_to_bitmap(const BYTE *bi, size_t avail, bool dib_section)
     DWORD hsz = 0, comp = 0, used = 0;
     WORD bpp = 0;
     memcpy(&hsz, bi, 4);
-    if (hsz == 12) return NULL;   /* BITMAPCOREHEADER: OS/2 bitmaps are not supported */
-    if (hsz < 40 || hsz > avail) return NULL;
+    if (hsz == 12) return core_to_bitmap(bi, avail, dib_section, bits_off);
+    /* only the headers there are (INFO, V2, V3, V4, V5): any other size fails on Windows (Wine cursoricon.c tests) */
+    if ((hsz != 40 && hsz != 52 && hsz != 56 && hsz != 108 && hsz != 124) || hsz > avail) return NULL;
     memcpy(&bpp, bi + 14, 2);
     memcpy(&comp, bi + 16, 4);
     memcpy(&used, bi + 32, 4);
@@ -867,6 +895,7 @@ static HANDLE dib_to_bitmap(const BYTE *bi, size_t avail, bool dib_section)
     uint64_t mask_end = (comp == 6 /* BI_ALPHABITFIELDS */ && (bpp == 16 || bpp == 32)) ? 56 :
                         (comp == 3 /* BI_BITFIELDS */ && (bpp == 16 || bpp == 32)) ? 52 : 40;
     uint64_t off = std::max<uint64_t>(hsz, mask_end) + (uint64_t)colors * 4;
+    if (bits_off >= hsz) off = bits_off;   /* a file's pixels are where bfOffBits says (bug: right after the colours) */
     if (off > avail) return NULL;
     bool uncomp = (comp == 0 /* BI_RGB */ || comp == 3 /* BI_BITFIELDS */ || comp == 6 /* BI_ALPHABITFIELDS */);
     uint64_t img_bytes = 0;
@@ -926,16 +955,18 @@ static HANDLE load_bitmap(HINSTANCE inst, LPCWSTR name, int cx, int cy, UINT fla
     bool dib_section = (flags & 0x2000 /* LR_CREATEDIBSECTION */) != 0;
     HANDLE b = NULL;
     if (flags & 0x10 /* LR_LOADFROMFILE */) {
-        tt::U8 u(name);
-        char *p = tt_win_to_unix(u.c_str());
+        extern char *tt_image_file_path(LPCWSTR name);   /* cursoricon.cpp */
+        char *p = name ? tt_image_file_path(name) : NULL;
         FILE *f = p ? fopen(p, "rbe") : NULL;
         free(p);
         if (!f) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return NULL; }
         tt_set_last_error(0);
         fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
         BYTE *buf = n > 14 ? (BYTE *)malloc((size_t)n) : NULL;
-        if (buf && fread(buf, 1, (size_t)n, f) == (size_t)n && buf[0] == 'B' && buf[1] == 'M')
-            b = dib_to_bitmap(buf + 14, (size_t)n - 14, dib_section);
+        if (buf && fread(buf, 1, (size_t)n, f) == (size_t)n && buf[0] == 'B' && buf[1] == 'M') {
+            DWORD bf_off = 0; memcpy(&bf_off, buf + 10, 4);
+            b = dib_to_bitmap(buf + 14, (size_t)n - 14, dib_section, bf_off > 14 && bf_off < (DWORD)n ? bf_off - 14 : 0);
+        }
         free(buf); fclose(f);
     } else if (!inst && (uintptr_t)name == 32759 /* OBM_CHECKBOXES */) {
         b = oem_checkboxes();
