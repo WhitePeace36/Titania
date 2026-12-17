@@ -38,6 +38,7 @@ int tt_ws2::eai_to_wsa(int e)
     case EAI_FAMILY: return WSAEAFNOSUPPORT;
     case EAI_MEMORY: return 8;
     case EAI_NONAME: return WSAHOST_NOT_FOUND;
+    case EAI_OVERFLOW: return WSAEFAULT;   /* a name or service buffer too small */
     case EAI_SERVICE: return WSATYPE_NOT_FOUND;
     case EAI_SOCKTYPE: return WSAESOCKTNOSUPPORT;
 #ifdef EAI_NODATA
@@ -298,6 +299,7 @@ void tt_dns_cache_flush(const char *host)
     }
 }
 
+static int serv_name_port(const char *name, const char *proto);   /* below */
 /* TEB-free core: safe on gai_lookup's native pthread (never calls set_wsa / tt_teb). */
 static int getaddrinfo_core(const char *node, const char *service, const ws_addrinfo *hints, ws_addrinfo **out)
 {
@@ -315,6 +317,13 @@ static int getaddrinfo_core(const char *node, const char *service, const ws_addr
     char literal[INET6_ADDRSTRLEN + 12];   /* with "%scope" */
     node = unbracket(node, literal, sizeof literal);
     if (service && !*service) service = "0";   /* "" is port 0 on Windows, also without a node (the loopback addresses) */
+    char port[8], *end = nullptr;
+    if (service && !(h.ai_flags & AI_NUMERICSERV) && (strtoul(service, &end, 10), *end)) {   /* a name (the host's own test): Windows' database, as getservbyname */
+        int p = serv_name_port(service, !type && !proto ? nullptr : h.ai_socktype == SOCK_DGRAM ? "udp" : "tcp");
+        if (p < 0) return WSATYPE_NOT_FOUND;
+        snprintf(port, sizeof port, "%d", p);
+        service = port;
+    }
     in_addr v4;
     bool cache = node && !(h.ai_flags & AI_NUMERICHOST) && !ipv6_literal(node) && !inet_aton(node, &v4) && !own_name(node);
     std::string key;
@@ -328,10 +337,6 @@ static int getaddrinfo_core(const char *node, const char *service, const ws_addr
         if (c >= 0) return c;
     }
     int r = host_getaddrinfo(node, service, &h, &res);
-    if (r == EAI_SERVICE && !type && !proto) {   /* no type, no protocol: a service name only UDP has counts too (the host looks one type up) */
-        h.ai_socktype = SOCK_DGRAM;
-        r = host_getaddrinfo(node, service, &h, &res);
-    }
     if (__builtin_expect(tt_debug, 0)) trace_gai(node, service, r, res);
     if (r) {
         if (cache && (r == EAI_NONAME || r == EAI_NODATA)) dns_store(key, eai_to_wsa(r), nullptr, gen);   /* the name has no address */
@@ -437,10 +442,11 @@ WINAPI int tt_ws2::tt_getnameinfo(const void *sa, int salen, char *host, DWORD h
     int f = 0;
     if (flags & 0x01) f |= NI_NOFQDN; if (flags & 0x02) f |= NI_NUMERICHOST; if (flags & 0x04) f |= NI_NAMEREQD;
     if (flags & 0x10) f |= NI_DGRAM;
-    f |= NI_NUMERICSERV;   /* a service name comes from Windows' services database below, not the host's */
-    int r = getnameinfo((sockaddr *)&ss, n, host, hl, serv, sl, f);
-    if (r) { int e = eai_to_wsa(r); set_wsa(e); return e; }
-    if (serv && sl && !(flags & 0x08))
+    f |= NI_NUMERICSERV;
+    bool db_serv = serv && sl && !(flags & 0x08);   /* a service name comes from Windows' services database below, not the host's */
+    if ((host && hl) || !db_serv)
+        if (int r = getnameinfo((sockaddr *)&ss, n, host, hl, db_serv ? nullptr : serv, db_serv ? 0 : sl, f)) { int e = eai_to_wsa(r); set_wsa(e); return e; }
+    if (db_serv)
         if (int e = serv_port_name(((sockaddr_in *)&ss)->sin_port, flags & 0x10, serv, sl)) { set_wsa(e); return e; }   /* (sin6_port: same offset) */
     set_wsa(0);   /* Windows clears it on success (bug: an earlier call's error stayed) */
     return 0;
@@ -760,13 +766,23 @@ static int serv_lookup(const char *name, int port, const char *proto, db_entry *
     }
     return WSANO_DATA;
 }
-/* getnameinfo's service: the database's name for the port (network order), else the number the host wrote */
+/* getaddrinfo's service name: its port (host order), -1 if the database has none */
+static int serv_name_port(const char *name, const char *proto)
+{
+    db_entry e;
+    return serv_lookup(name, 0, proto, &e) ? -1 : ntohs((uint16_t)e.number);
+}
+/* getnameinfo's service: the database's name for the port (network order), else its number; out untouched if too small */
 static int serv_port_name(int port, bool udp, char *out, DWORD len)
 {
     db_entry e;
-    if (serv_lookup(nullptr, port, udp ? "udp" : "tcp", &e)) return 0;
-    if (e.name.size() >= len) return eai_to_wsa(EAI_OVERFLOW);
-    memcpy(out, e.name.c_str(), e.name.size() + 1);
+    char num[8];
+    const char *s = num;
+    if (!serv_lookup(nullptr, port, udp ? "udp" : "tcp", &e)) s = e.name.c_str();
+    else snprintf(num, sizeof num, "%u", ntohs((uint16_t)port));
+    size_t n = strlen(s);
+    if (n >= len) return WSAEFAULT;
+    memcpy(out, s, n + 1);
     return 0;
 }
 static int proto_lookup(const char *name, int num, db_entry *e)

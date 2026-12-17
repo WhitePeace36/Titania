@@ -50,8 +50,14 @@ static void getnameinfo_clears_error(void)
     CHECK(!getnameinfo((struct sockaddr *)&a, sizeof a, NULL, 0, serv, sizeof serv, 0) && !strcmp(serv, "http"), "80: %s", serv);
     a.sin_port = htons(1);
     CHECK(!getnameinfo((struct sockaddr *)&a, sizeof a, NULL, 0, serv, sizeof serv, 0) && !strcmp(serv, "1"), "1: %s", serv);
-    a.sin_port = htons(514);
-    CHECK(getnameinfo((struct sockaddr *)&a, sizeof a, NULL, 0, serv, 3, 0) != 0, "short service buffer");
+    /* a service name that does not fit: WSAEFAULT, the buffer untouched; one that just fits */
+    a.sin_port = htons(80);
+    strcpy(serv, "xy");
+    CHECK(getnameinfo((struct sockaddr *)&a, sizeof a, NULL, 0, serv, 3, 0) == WSAEFAULT && WSAGetLastError() == WSAEFAULT && !strcmp(serv, "xy"), "short service buffer: %s", serv);
+    a.sin_port = htons(9535);
+    CHECK(!getnameinfo((struct sockaddr *)&a, sizeof a, NULL, 0, serv, 4, 0) && !strcmp(serv, "man"), "9535 in 4 bytes: %s", serv);
+    a.sin_port = htons(12345);
+    CHECK(getnameinfo((struct sockaddr *)&a, sizeof a, NULL, 0, serv, 3, 0) == WSAEFAULT, "short number buffer");
     /* failure: still sets it */
     CHECK(getnameinfo(NULL, sizeof a, host, sizeof host, NULL, 0, 0) == WSAEFAULT && WSAGetLastError() == WSAEFAULT, "NULL address");
 }
@@ -89,6 +95,17 @@ static void services(void)
     CHECK(!getservbyport(htons(1), "tcp") && WSAGetLastError() == WSANO_DATA, "unknown port");
     CHECK(!getservbyname(NULL, NULL) && WSAGetLastError() == WSAEINVAL, "NULL name");
     CHECK(!getservbyname("http", (const char *)(ULONG_PTR)1) && WSAGetLastError() == WSAEFAULT, "bad protocol pointer");
+    /* getaddrinfo resolves service names from the same database */
+    struct addrinfo hints = {0}, *ai = NULL;
+    hints.ai_family = AF_INET;
+    CHECK(!getaddrinfo("127.0.0.1", "mail", &hints, &ai) && ai && ((struct sockaddr_in *)ai->ai_addr)->sin_port == htons(25), "getaddrinfo mail");
+    if (ai) freeaddrinfo(ai), ai = NULL;
+    CHECK(!getaddrinfo("127.0.0.1", "cmd", &hints, &ai) && ai && ((struct sockaddr_in *)ai->ai_addr)->sin_port == htons(514), "getaddrinfo cmd");
+    if (ai) freeaddrinfo(ai), ai = NULL;
+    hints.ai_socktype = SOCK_DGRAM;
+    CHECK(!getaddrinfo("127.0.0.1", "syslog", &hints, &ai) && ai && ((struct sockaddr_in *)ai->ai_addr)->sin_port == htons(514), "getaddrinfo syslog/udp");
+    if (ai) freeaddrinfo(ai), ai = NULL;
+    CHECK(getaddrinfo("127.0.0.1", "http", &hints, &ai) == WSATYPE_NOT_FOUND && !ai, "getaddrinfo http/udp");
 }
 
 static void connectex_family(SOCKET lis)
