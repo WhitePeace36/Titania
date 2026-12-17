@@ -646,6 +646,7 @@ static void apply_info(mmio *m, const MMIOINFO_ *in)
     /* the application moved pchNext (and may have written into the buffer) */
     if (in->pchNext >= m->info.pchBuffer && in->pchNext <= m->info.pchBuffer + m->info.cchBuffer) m->info.pchNext = in->pchNext;
     if (in->pchEndRead > m->info.pchEndRead && in->pchEndRead <= m->info.pchBuffer + m->info.cchBuffer) m->info.pchEndRead = in->pchEndRead;
+    if (m->info.pchNext > m->info.pchEndRead) m->info.pchEndRead = m->info.pchNext;   /* Windows: bytes written at pchNext are data */
     if (in->dwFlags & MMIO_DIRTY) m->info.dwFlags |= MMIO_DIRTY;
 }
 static WINAPI UINT tt_mmioSetInfo(HANDLE h, const MMIOINFO_ *in, UINT flags)

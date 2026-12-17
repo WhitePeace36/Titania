@@ -181,6 +181,28 @@ static void test_mmio(void)
         CHECK(mmioSeek(h, 0, SEEK_CUR) == end, "position at the end after a failed descend (%ld)", mmioSeek(h, 0, SEEK_CUR));
         mmioClose(h, 0);
     }
+    /* direct buffer writes (GetInfo, write at pchNext, SetInfo) are data: Ascend sizes the chunk exactly */
+    memset(&mi, 0, sizeof mi);
+    mi.fccIOProc = FOURCC_MEM;
+    mi.cchBuffer = 256;
+    h = mmioOpenW(NULL, &mi, MMIO_READWRITE | MMIO_CREATE);
+    CHECK(h != NULL, "MEM create 3");
+    if (h) {
+        MMCKINFO ck; memset(&ck, 0, sizeof ck);
+        ck.ckid = mmioFOURCC('d', 'a', 't', 'a');
+        CHECK(mmioCreateChunk(h, &ck, 0) == 0, "data chunk");
+        MMIOINFO io;
+        CHECK(mmioGetInfo(h, &io, 0) == 0, "get info");
+        memset(io.pchNext, 'x', 100);
+        io.pchNext += 100;
+        io.dwFlags |= MMIO_DIRTY;
+        CHECK(mmioSetInfo(h, &io, 0) == 0, "set info");
+        CHECK(mmioAscend(h, &ck, 0) == 0 && ck.cksize == 100, "ascend: cksize %lu", ck.cksize);
+        CHECK(mmioSeek(h, 0, SEEK_CUR) == 108, "position after ascend %ld", mmioSeek(h, 0, SEEK_CUR));
+        DWORD sz = 0;
+        CHECK(mmioSeek(h, 4, SEEK_SET) == 4 && mmioRead(h, (char *)&sz, 4) == 4 && sz == 100, "header size %lu", sz);
+        mmioClose(h, 0);
+    }
     /* no buffer and no growth: chunks cannot be written, nor ascended (their data offset is already set) */
     memset(&mi, 0, sizeof mi);
     mi.fccIOProc = FOURCC_MEM;
