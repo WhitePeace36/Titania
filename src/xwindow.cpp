@@ -587,6 +587,7 @@ ssize_t tt_xp_recv(int sock, void *msg, size_t n, int *fd, int timeout_ms)
     h.msg_control = ctl; h.msg_controllen = sizeof ctl;
     ssize_t r;
     do r = recvmsg(sock, &h, MSG_CMSG_CLOEXEC); while (r < 0 && errno == EINTR);
+    if (r < 0) return -1;   /* ctl[] is stale on failure: a previous message's fd, maybe reused by now */
     for (cmsghdr *c = CMSG_FIRSTHDR(&h); c; c = CMSG_NXTHDR(&h, c))
         if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
             int f; memcpy(&f, CMSG_DATA(c), sizeof f);
@@ -793,6 +794,7 @@ void release_now(channel *c, const frame &f)
     tt_xp_msg m = {}; m.op = XP_RELEASE; m.id = f.id; m.point = f.point; post(c, m);
     if (f.want_feedback) presented_now(c, f.id, f.present_id, 0, 0);
 }
+const size_t max_remote_bufs = 128;   /* live images of one channel (vkCreateSwapchainKHR takes up to 64) */
 remote_buf *find(channel *c, uint32_t id) { for (remote_buf *b : c->bufs) if (b->id == id && b->alive) return b; return NULL; }
 void frame_done(void *data);
 uint64_t now_ns() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
@@ -1090,7 +1092,10 @@ void present(channel *c, const frame &f, uint32_t mode)
 {
     tt_wl_lock();
     if (!c->in_flight || mode == 0 /* IMMEDIATE: replaces what is on screen */) show(c, f);
-    else if (mode == 2 || mode == 3) c->queue.push_back(f);   /* FIFO, FIFO_RELAXED */
+    else if (mode == 2 || mode == 3) {   /* FIFO, FIFO_RELAXED; a peer that floats more frames than it has images loses the oldest */
+        if (c->queue.size() >= max_remote_bufs) { release_now(c, c->queue.front()); c->queue.pop_front(); }
+        c->queue.push_back(f);
+    }
     else { for (const frame &q : c->queue) release_now(c, q); c->queue.clear(); c->queue.push_back(f); }   /* MAILBOX: the newest */
     tt_wl_unlock();
 }
@@ -1370,6 +1375,17 @@ void *channel_thread(void *arg)
         if (c->ctl && m.op == XP_TIMELINE) continue;
         switch (m.op) {
         case XP_BUFFER: {
+            /* the peer's numbers: a repeated id or more than any swapchain has (64 images, twice for a recreate
+             * in flight) is refused; tt_wl_dmabuf_create checks the rest (a frame of a refused image goes back unshown) */
+            size_t live = 0; bool dup = false;
+            tt_wl_lock();
+            for (remote_buf *x : c->bufs) if (x->alive) { live++; dup |= x->id == m.id; }
+            tt_wl_unlock();
+            if (dup || live >= max_remote_bufs) {
+                TT_TRACE("window %p: another process's image %u refused (%s)\n", c->hwnd, m.id, dup ? "id in use" : "too many");
+                if (fd >= 0) close(fd);
+                break;
+            }
             remote_buf *b = new remote_buf{ m.id, NULL, (int)m.w, (int)m.h, c, true, NULL };
             if (fd >= 0 && !(m.flags & XPB_SHM)) b->buf = tt_wl_dmabuf_create(fd, (int)m.w, (int)m.h, m.format, m.modifier, m.offset, m.stride, buffer_released, b);
             if (fd >= 0) close(fd);

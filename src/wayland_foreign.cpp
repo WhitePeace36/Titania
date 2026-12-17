@@ -1,5 +1,7 @@
 /* wayland_foreign.cpp: dmabufs from other processes, child windows of other processes (split from wayland.cpp) */
 #include "wayland_internal.h"
+#include <sys/vfs.h>
+#include <linux/magic.h>
 
 /* ------------------------------------------------------------------ dmabufs from other processes */
 
@@ -184,7 +186,18 @@ struct wl_buffer *tt_wl_dmabuf_create(int fd, int w, int h, uint32_t format, uin
                                       void (*release)(void *), void *data)
 {
     if (!tt_wl_available() || !wl.dmabuf) return NULL;
+    /* Everything here comes from another process. create_immed turns any import failure into a fatal protocol
+     * error that ends our whole Wayland connection: refuse what the compositor would refuse instead. */
+    struct statfs fs;
+    off_t len = fstatfs(fd, &fs) == 0 && fs.f_type == DMA_BUF_MAGIC ? lseek(fd, 0, SEEK_END) : -1;
+    if (len < 0 || w < 1 || h < 1 || w > 16384 || h > 16384 || stride < (uint32_t)w
+        || (uint64_t)offset + (uint64_t)stride * (uint32_t)h > (uint64_t)len) return NULL;
     tt_wl_lock();
+    /* a (format, modifier) pair the compositor never offered; no list yet: nothing to judge by (the presenter had none either) */
+    bool known = true;
+    if (wl.dmabuf_version >= 4) { known = dmabuf_default.current.empty(); for (const tt_dmabuf_fmt &e : dmabuf_default.current) known |= e.format == format && e.modifier == modifier; }
+    else { known = dmabuf_mods.empty(); for (auto &e : dmabuf_mods) known |= e.first == format && e.second == modifier; }
+    if (!known) { tt_wl_unlock(); return NULL; }
     struct zwp_linux_buffer_params_v1 *p = zwp_linux_dmabuf_v1_create_params(wl.dmabuf);
     zwp_linux_buffer_params_v1_add(p, fd, 0, offset, stride, (uint32_t)(modifier >> 32), (uint32_t)modifier);
     struct wl_buffer *b = zwp_linux_buffer_params_v1_create_immed(p, w, h, format, 0);
