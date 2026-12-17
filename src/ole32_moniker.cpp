@@ -458,13 +458,7 @@ public:
         bool all_bs = !common.empty();
         for (char16_t ch : common) if (ch != u'\\') { all_bs = false; break; }
         if (all_bs && common.size() >= 2) return MK_E_NOPREFIX;
-        if (common.size() > 1 && common.back() == u'\\') {
-            size_t n = common.size();
-            bool keep = (n == 3 && common[1] == u':') ||
-                        (n >= 3 && common[n - 2] == u'.' && common[n - 3] == u'.' &&
-                         (n == 3 || common[n - 4] == u'\\'));
-            if (!keep) common.pop_back();
-        }
+        /* the prefix keeps its trailing backslash: C:\dir\a + C:\dir\b\c -> C:\dir\ (Win11 26100) */
         return api<HRESULT (WINAPI *)(const WCHAR *, IMoniker **)>("ole32", "CreateFileMoniker")((const WCHAR *)common.c_str(), out);
     }
     HRESULT WINAPI RelativePathTo(IMoniker *other, IMoniker **out) override
@@ -513,7 +507,8 @@ public:
         for (WORD i = 0; i < anti; i++) d += u"..\\";
         return d + path;
     }
-    HRESULT WINAPI Hash(DWORD *h) override { if (!h) return E_POINTER; *h = hash_of(display()); return S_OK; }
+    /* the path's hash plus the ".." count (Win11 26100: ..\up\file hashes as up\file + 1) */
+    HRESULT WINAPI Hash(DWORD *h) override { if (!h) return E_POINTER; *h = hash_of(path) + anti; return S_OK; }
     HRESULT WINAPI GetTimeOfLastChange(IBindCtx *bc, IMoniker *left, void *t) override
     {
         if (!bc || !t) return E_INVALIDARG;
@@ -538,6 +533,7 @@ public:
             /* file + file: the paths join; ".." of the right one eat our trailing components */
             ustr base = path;
             for (WORD i = 0; i < r->anti; i++) {
+                if (!base.empty() && base.back() == u'\\') base.pop_back();   /* a trailing separator is no component */
                 size_t k = base.find_last_of(u'\\');
                 if (k == ustr::npos) { base.clear(); break; }
                 base.resize(k);
@@ -545,7 +541,7 @@ public:
             FileMoniker *m = new (std::nothrow) FileMoniker();
             if (!m) return E_OUTOFMEMORY;
             m->anti = anti;
-            m->path = base.empty() ? r->path : base + u"\\" + r->path;
+            m->path = base.empty() ? r->path : base.back() == u'\\' ? base + r->path : base + u"\\" + r->path;   /* C:\dir\ + a: one separator */
             *out = m;
             return S_OK;
         }

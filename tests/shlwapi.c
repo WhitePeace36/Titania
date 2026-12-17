@@ -2174,9 +2174,9 @@ static void test_hglobal_streams(void)
     got = 0; o.QuadPart = 0; IStream_Seek(fs, o, STREAM_SEEK_SET, NULL);
     CHECK(IStream_Read(fs, r, 8, &got) == S_OK && got == 6 && !memcmp(r, "Abcdef", 6));
     got = 77; CHECK(IStream_Read(fs, r, 8, &got) == S_OK && got == 0);   /* at the end */
-    /* a zero-length write past the end writes nothing and does not grow the stream */
+    /* a zero-length write past the end writes nothing but grows the stream to the position (Win11 26100) */
     o.QuadPart = 100; IStream_Seek(fs, o, STREAM_SEEK_SET, NULL); got = 77;
-    CHECK(IStream_Write(fs, "", 0, &got) == S_OK && got == 0 && GlobalSize(h) == 6);
+    CHECK(IStream_Write(fs, "", 0, &got) == S_OK && got == 0 && GlobalSize(h) == 100);
     /* bug: growing far moved the block and with it the handle (the caller's dangled). A GMEM_MOVEABLE
      * handle keeps its value; the data stays and GlobalSize follows */
     nsz.QuadPart = 0x80000; CHECK(IStream_SetSize(fs, nsz) == S_OK);

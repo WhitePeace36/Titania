@@ -2507,3 +2507,18 @@ src/pathcch.cpp           ^(pathcch|shlwapi|wave_1015_sweep69_70)\b
 src/ws2_32_sock.cpp       ^(sockets|sockmsg|sockext|sockrobust|wave_841|wave_933|wave_1015_sweep69_70)\b
 src/kernel32_p3_ext.cpp   ^(p3_kernel_453|wave_880b|wave_1015_sweep69_70)\b
 src/msvcrt_time.cpp       ^(crtconf|crtext|wave_945|wave_1015_sweep69_70)\b
+# wave_1016: Win11 26100 Sweep 71/72 parity
+tests/wave_1016_sweep71_72.c ^wave_1016_sweep71_72\b
+src/kernel32_heap.cpp     ^(kernelext|wave_1016_sweep71_72)\b
+src/listview.cpp          ^(comctl32|wave_1016_sweep71_72)\b
+src/treeview.cpp          ^(comctl32|wave_1016_sweep71_72)\b
+src/credman.cpp           ^(credman|wave_1016_sweep71_72)\b
+src/crypt_msg.cpp         ^(crypt32|security|hardening_ovf_lp64_478|wave_1016_sweep71_72)\b
+src/crypt_asn1.cpp        ^(crypt32|wave_1016_sweep71_72)\b
+src/ole32_moniker.cpp     ^(com_conformance_586|wave_1016_sweep71_72)\b
+src/shlwapi.cpp           ^(shlwapi|wave_1016_sweep71_72)\b
+src/metafile.cpp          ^(gdi|wave_1016_sweep71_72)\b
+src/gdi_dc.cpp            ^(gdi|wave_1016_sweep71_72)\b
+src/gdi_draw.cpp          ^(gdi|wave_1016_sweep71_72)\b
+src/registry.cpp          ^(registry|wave_937|wave_1016_sweep71_72)\b
+src/ntdll.cpp             ^(ntdll|wave_830|ntdll_wcp_timer2_513|wave_1016_sweep71_72)\b

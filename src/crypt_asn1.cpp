@@ -807,8 +807,9 @@ DEC(dec_enum)
     if (v) *v = t.len && (t.v[0] & 0x80) ? x : (int)u;
     return true;
 }
-DEC(dec_mb_int) { BLOB *b = c.pk.alloc<BLOB>(); if (t.tag != T_INT) return c.fail(E_ASN1_BADTAG); d_int_le(c, t, b, false); return true; }
-DEC(dec_mb_uint) { BLOB *b = c.pk.alloc<BLOB>(); if (t.tag != T_INT) return c.fail(E_ASN1_BADTAG); d_int_le(c, t, b, true); return true; }
+/* an INTEGER with no content octets is corrupt (Win11 26100) */
+DEC(dec_mb_int) { BLOB *b = c.pk.alloc<BLOB>(); if (t.tag != T_INT) return c.fail(E_ASN1_BADTAG); if (!t.len) return c.fail(E_ASN1_CORRUPT); d_int_le(c, t, b, false); return true; }
+DEC(dec_mb_uint) { BLOB *b = c.pk.alloc<BLOB>(); if (t.tag != T_INT) return c.fail(E_ASN1_BADTAG); if (!t.len) return c.fail(E_ASN1_CORRUPT); d_int_le(c, t, b, true); return true; }
 DEC(dec_aia)
 {
     AIA *a = c.pk.alloc<AIA>();
@@ -1207,7 +1208,7 @@ bool e_oid(ectx &c, const char *oid, bytes &o)
     size_t olen = 0;
     if (!oid) return c.fail(E_INVALIDARG_);   /* a structure with a NULL OID (Windows) */
     if (!tt_safe_strnlen(oid, 1, 1024, &olen)) return c.fail(E_ACCESS_VIOLATION);
-    if (!olen) { der_put(o, T_OID, nullptr, 0); return true; }
+    if (!olen) return c.fail(E_INVALIDARG_);   /* an empty OID string is no OID (Win11 26100: EKU, names) */
     if (olen >= 1024) return c.fail(E_ASN1_BADARGS); /* unterminated within the probed range */
     if (!oid_encode(oid, v)) return c.fail(E_ASN1_BADARGS);   /* Windows: CRYPT_E_ASN1_ERROR family */
     der_put(o, T_OID, v);
@@ -2068,7 +2069,7 @@ const coder coders[] = {
     { 1, nullptr, dec_cert, enc_cert }, { 2, nullptr, dec_cert_info, enc_cert_info }, { 3, nullptr, dec_crl_info, enc_crl_info },
     { 4, nullptr, dec_request, enc_request }, { 5, "2.5.29.1.1" /* unused */, dec_exts, enc_exts }, { 6, nullptr, dec_name_value, enc_name_value },
     { 7, nullptr, dec_name, enc_name }, { 8, nullptr, dec_spki, enc_spki }, { 9, "2.5.29.1", dec_aki, enc_aki },
-    { 12, nullptr, dec_alt_name, enc_alt_name }, { 13, "2.5.29.10", dec_basic1, enc_basic1 }, { 14, "2.5.29.15", dec_bits, enc_bits },
+    { 12, nullptr, dec_alt_name, enc_alt_name }, { 13, "2.5.29.10", dec_basic1, enc_basic1 }, { 14, "2.5.29.15", dec_bits, enc_bits_trim },
     { 15, "2.5.29.19", dec_basic2, enc_basic2 }, { 16, "2.5.29.32", dec_policies, enc_policies }, { 17, "1.2.840.113549.1.9.5", dec_utc_time, enc_utc_time },
     { 19, nullptr, dec_rsa_pub, enc_rsa_pub }, { 20, nullptr, dec_unicode_name, enc_unicode_name }, { 22, nullptr, dec_attr, enc_attr },
     { 24, nullptr, dec_unicode_name_value, enc_unicode_name_value }, { 25, "2.5.29.14", dec_octets, enc_octets }, { 26, nullptr, dec_bits, enc_bits },
@@ -2108,7 +2109,17 @@ bool valid_encoding(DWORD enc) { return (enc & 0xFFFF) == 1 /* X509_ASN_ENCODING
 bool run_decoder(const coder *cd, const BYTE *d, size_t n, DWORD flags, BYTE *buf, size_t cap, size_t *need, DWORD *err)
 {
     tlv t;
-    if (!der_read(d, n, t, err)) return false;
+    if (!der_read(d, n, t, err)) {
+        /* Windows checks the outer tag before the length: a wrong tag is CRYPT_E_ASN1_BADTAG even when the length
+         * is malformed or runs past the data. The decoder judges a content-less copy of the tag. */
+        if (n) {
+            tlv h; h.tag = d[0]; h.start = h.v = d;
+            packer hp{ nullptr, 0 };
+            dctx hc{ hp, flags };
+            if (!cd->dec(hc, h) && hc.err == E_ASN1_BADTAG) *err = E_ASN1_BADTAG;
+        }
+        return false;
+    }
     packer sz{ nullptr, 0 };
     dctx c1{ sz, flags };
     if (!cd->dec(c1, t)) { *err = c1.err ? c1.err : E_ASN1_CORRUPT; return false; }

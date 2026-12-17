@@ -1772,8 +1772,9 @@ static WINAPI BOOL tt_HeapSetInformation(HANDLE h, int c, void *i, SIZE_T l)
         if (l < sizeof(ULONG) || !i) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
         xheap *x = xheap_lookup(h);
         if (!x) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-        if ((x->flags & 1 /* HEAP_NO_SERIALIZE */) || x->fixed) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        /* the value is checked first: 0/1 fail with ERROR_GEN_FAILURE on a HEAP_NO_SERIALIZE heap too (Win11 26100) */
         if (*(ULONG *)i != 2) { tt_set_last_error(31 /* ERROR_GEN_FAILURE */); return FALSE; }
+        if ((x->flags & 1 /* HEAP_NO_SERIALIZE */) || x->fixed) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         __atomic_store_n(&x->lfh_on, true, __ATOMIC_RELAXED);
         heap_compat_set(h, 2u);
         return TRUE;
@@ -2303,8 +2304,8 @@ static WINAPI NTSTATUS tt_RtlSetHeapInformation(HANDLE h, ULONG cls, void *info,
         ULONG val = 0;
         if (!tt_probe_read_val((const ULONG *)info, &val, &pst)) return pst;
         /* as HeapSetInformation: LFH only, not on a HEAP_NO_SERIALIZE or fixed-size heap */
-        if ((x->flags & 1) || x->fixed) return (NTSTATUS)0xC000000D; /* STATUS_INVALID_PARAMETER */
         if (val != 2) return (NTSTATUS)0xC0000001; /* STATUS_UNSUCCESSFUL */
+        if ((x->flags & 1) || x->fixed) return (NTSTATUS)0xC000000D; /* STATUS_INVALID_PARAMETER */
         __atomic_store_n(&x->lfh_on, true, __ATOMIC_RELAXED);
         heap_compat_set(h, 2u);
         return 0;

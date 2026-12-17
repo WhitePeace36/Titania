@@ -640,7 +640,7 @@ static WINAPI BOOL tt_PolyBezier(HDC h, const POINT *pts, DWORD n)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc || !pts) return FALSE;
-    if ((n - 1) % 3) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* not 3n+1 points (as PolyBezierTo) */
+    if (!n || (n - 1) % 3) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* not 3n+1 points (as PolyBezierTo), or none */
     if (n < 4) return FALSE;
     if (n > MAX_POLY_VERTS) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     if (!tt_mem_readable(pts, (size_t)n * sizeof(POINT))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }

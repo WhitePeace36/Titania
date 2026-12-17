@@ -2262,11 +2262,10 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         const LVITEMW_ *li = (const LVITEMW_ *)lp;
         if (!li) return FALSE;
         if ((int)wp == -1) {
+            UINT mask = li->stateMask, st = li->state & mask;
+            /* no item list may focus every item, nor select every item under LVS_SINGLESEL (Win11 26100) */
+            if ((st & LVIS_FOCUSED) || ((lv_style(v) & LVS_SINGLESEL) && (st & LVIS_SELECTED))) return FALSE;
             if (owner_data(v)) {
-                UINT mask = li->stateMask, st = li->state & mask;
-                if (((mask & LVIS_FOCUSED) && (st & LVIS_FOCUSED)) ||
-                    ((lv_style(v) & LVS_SINGLESEL) && (st & LVIS_SELECTED)))
-                    return FALSE;
                 if (mask & LVIS_SELECTED) {
                     if (st & LVIS_SELECTED) {
                         int n = count(v);

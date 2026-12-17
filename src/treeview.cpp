@@ -310,7 +310,7 @@ bool expand(treeview *t, node *n, UINT how, bool user)
     if (op != 1 && op != 2) return false;
     if (op == 2 && (!has_children(t, n) || t->dead || !item_of(t, n))) return false;   /* TVN_GETDISPINFO may delete n */
     if (op == 2 && expanded(n) && !(how & 0x4000)) return true;
-    if (op == 1 && !expanded(n) && !(how & 0x8000)) return true;
+    if (op == 1 && !expanded(n) && !(how & 0x8000)) return false;   /* nothing to collapse: FALSE (Win11 26100) */
     bool tell = user || !(n->state & TVIS_EXPANDEDONCE);   /* TVM_EXPAND notifies until the item was expanded once */
     NMTREEVIEW_ nm = {};
     nm.action = op; fill_tvitem(&nm.itemNew, n);

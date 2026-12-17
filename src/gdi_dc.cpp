@@ -495,8 +495,9 @@ static WINAPI int tt_GetMapMode(HDC h) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h)
 static WINAPI int tt_SetMapMode(HDC h, int m)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc || m < 1 || m > 8) return 0;
-    if (dc->mf) tt_mf_int(dc, MF_MAPMODE, m);
+    if (!dc) return 0;
+    if (dc->mf) tt_mf_int(dc, MF_MAPMODE, m);   /* recorded before it is checked: a bad mode fails at play time (Win11 26100) */
+    if (m < 1 || m > 8) return 0;
     int o = dc->s.mapmode;
     gdi_dcstate &s = dc->s;
     int hs = caps(dc, 4), vs = caps(dc, 6), hr = caps(dc, 8), vr = caps(dc, 10);

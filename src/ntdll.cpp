@@ -7039,13 +7039,15 @@ static WINAPI NTSTATUS_ tt_NtQuerySection(HANDLE h, int cls, void *buf, SIZE_T l
     }
     SBI sbi = {};
     sbi.BaseAddress = NULL;
-    bool image = (o->u.mapping.prot & 0x1000000) != 0;
-    sbi.AllocationAttributes = image ? 0x1800000 /* SEC_IMAGE | SEC_FILE */ : 0x8000000 /* SEC_COMMIT */;
+    const DWORD mp = o->u.mapping.prot;
+    bool image = (mp & 0x1000000) != 0, pagefile = !(mp & 0x800000 /* SEC_FILE */);
+    sbi.AllocationAttributes = image ? 0x1800000 /* SEC_IMAGE | SEC_FILE */ : mp & 0x4000000 ? 0x4000000 /* SEC_RESERVE */ : 0x8000000 /* SEC_COMMIT */;
     sbi.MaximumSize = (LONGLONG)__atomic_load_n(&o->u.mapping.size, __ATOMIC_ACQUIRE);
     /* an image section is SizeOfImage in whole pages (Windows).
      * shortcut: a smaller MaximumSize given to NtCreateSection is not what is reported; upgrade when the mapping
      * object keeps it apart from the size its views use */
-    if (image) sbi.MaximumSize = (sbi.MaximumSize + 0xFFF) & ~(LONGLONG)0xFFF;
+    /* so is a pagefile-backed one (Win11 26100: 65537 bytes asked, 69632 reported) */
+    if (image || pagefile) sbi.MaximumSize = (sbi.MaximumSize + 0xFFF) & ~(LONGLONG)0xFFF;
     memcpy(buf, &sbi, sizeof sbi);
     if (ret) memcpy(ret, &need, sizeof need);
     return ST_SUCCESS;

@@ -705,8 +705,9 @@ template <class C> BOOL cred_read(const C *target, DWORD type, DWORD flags, CRED
     if (!cred_str_readable(target)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (!target[0]) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!valid_type(type)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    /* CRED_CACHE_TARGET_INFORMATION (1) is accepted; there is no target information cache to fill */
-    if (flags & ~1u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    /* CRED_CACHE_TARGET_INFORMATION (1) is accepted (no target information cache to fill), and so is 0x80 (Win11 26100:
+     * a missing target is ERROR_NOT_FOUND with it, not ERROR_INVALID_PARAMETER) */
+    if (flags & ~0x81u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::string key = key_of(type, in_str(target));
     tt::ScopedLock l(cred_lock);
     std::vector<cred_rec> v; DWORD err = 0;

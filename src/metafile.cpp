@@ -200,6 +200,11 @@ void tt_mf_arc(gdi_dc *dc, int o, int l, int t, int r, int b, int xs, int ys, in
     end(m, s);
     grow(dc, l, t); grow(dc, r - 1, b - 1);
 }
+static bool fits16(const POINT *p, int n)
+{
+    for (int i = 0; i < n; i++) if (p[i].x != (int16_t)p[i].x || p[i].y != (int16_t)p[i].y) return false;
+    return true;
+}
 void tt_mf_poly(gdi_dc *dc, int o, const POINT *p, int n)
 {
     gdi_mf *m = dc->mf; size_t s;
@@ -207,13 +212,14 @@ void tt_mf_poly(gdi_dc *dc, int o, const POINT *p, int n)
         if (o == O_POLYLINETO || o == O_POLYBEZIERTO) { for (int i = o == O_POLYBEZIERTO ? 2 : 0; i < n; i += o == O_POLYBEZIERTO ? 3 : 1) tt_mf_xy(dc, O_LINETO, p[i].x, p[i].y); return; }
         o = O_POLYLINE;
     }
-    begin(m, emr_type[o], wmf_fn[o], &s);
+    bool small = m->emf && fits16(p, n);
+    begin(m, emr_type[o] + (small ? 83 : 0), wmf_fn[o], &s);   /* EMR_POLY*16 when every point fits (Windows) */
     if (m->emf) {
         RECT bb = { 0, 0, 0, 0 };
         put32(m->d, 0); put32(m->d, 0); put32(m->d, 0); put32(m->d, 0);   /* rclBounds: filled below */
         size_t at = m->d.size() - 16;
         put32(m->d, (uint32_t)n);
-        for (int i = 0; i < n; i++) { put32(m->d, (uint32_t)p[i].x); put32(m->d, (uint32_t)p[i].y);
+        for (int i = 0; i < n; i++) { if (small) { put16(m->d, p[i].x); put16(m->d, p[i].y); } else { put32(m->d, (uint32_t)p[i].x); put32(m->d, (uint32_t)p[i].y); }
             if (!i) bb = { p[i].x, p[i].y, p[i].x, p[i].y }; else { if (p[i].x < bb.left) bb.left = p[i].x; if (p[i].y < bb.top) bb.top = p[i].y; if (p[i].x > bb.right) bb.right = p[i].x; if (p[i].y > bb.bottom) bb.bottom = p[i].y; } }
         memcpy(&m->d[at], &bb, 16);
     } else {
@@ -228,11 +234,14 @@ void tt_mf_polypolygon(gdi_dc *dc, const POINT *p, const int *counts, int npoly)
     gdi_mf *m = dc->mf; size_t s;
     int total = 0; for (int i = 0; i < npoly; i++) total += counts[i];
     if (m->emf) {
-        begin(m, 8, 0, &s);
+        bool small = fits16(p, total);
+        begin(m, small ? 91 /* EMR_POLYPOLYGON16 */ : 8, 0, &s);
         for (int i = 0; i < 4; i++) put32(m->d, 0);
         put32(m->d, (uint32_t)npoly); put32(m->d, (uint32_t)total);
         for (int i = 0; i < npoly; i++) put32(m->d, (uint32_t)counts[i]);
-        for (int i = 0; i < total; i++) { put32(m->d, (uint32_t)p[i].x); put32(m->d, (uint32_t)p[i].y); }
+        for (int i = 0; i < total; i++) {
+            if (small) { put16(m->d, p[i].x); put16(m->d, p[i].y); } else { put32(m->d, (uint32_t)p[i].x); put32(m->d, (uint32_t)p[i].y); }
+        }
     } else {
         begin(m, 0, 0x0538, &s);
         put16(m->d, npoly);
@@ -753,6 +762,8 @@ HGDIOBJ close_recording(HDC h, bool emf)
         gdi_guard g;
         gdi_dc *dc = gdi_get_dc(h);
         if (!dc || !dc->mf || dc->mf->emf != emf) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
+        /* an EMF closes with its SaveDC levels restored: one EMR_RESTOREDC (Win11 26100) */
+        if (emf && !dc->saved.empty()) tt_mf_int(dc, MF_RESTOREDC, -(int)dc->saved.size());
         m = dc->mf; dc->mf = nullptr;
         for (size_t i = 0; i < live.size(); i++) if (live[i] == m) { live.erase(live.begin() + (long)i); break; }
         gdi_free_dc(dc);
@@ -1186,7 +1197,7 @@ static WINAPI BOOL tt_PlayEnhMetaFileRecord(HDC h, HGDIOBJ *table, const void *r
     case 20: g.SetROP2(h, L(0)); break;
     case 19: g.SetPolyFillMode(h, L(0)); break;
     case 21: g.SetStretchBltMode(h, L(0)); break;
-    case 17: g.SetMapMode(h, L(0)); break;
+    case 17: if (!g.SetMapMode(h, L(0))) { tt_set_last_error(1 /* ERROR_INVALID_FUNCTION */); return FALSE; } break;   /* Win11 26100 */
     case 22: g.SetTextAlign(h, (UINT)L(0)); break;
     case 16: g.SetMapperFlags(h, (DWORD)L(0)); break;
     case 33: g.SaveDC(h); break;
@@ -1447,7 +1458,7 @@ static WINAPI BOOL tt_EnumEnhMetaFile(HDC h, HGDIOBJ hemf, emfenumproc_t fn, LPA
 }
 static WINAPI BOOL tt_PlayEnhMetaFile(HDC h, HGDIOBJ hemf, const RECT *r)
 {
-    if (!gdi_get_dc(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!gdi_get_dc(h) || !hemf) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }   /* no picture: before the rect (Win11 26100) */
     if (!r) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     BOOL all = TRUE;
     return enum_emf(h, hemf, play_emf_proc, (LPARAM)&all, r) && all;

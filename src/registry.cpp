@@ -135,19 +135,35 @@ struct TrackedMap {
     auto end() const { return m.cend(); }
     auto find(const u16 &k) const { return m.find(k); }
 
+    /* RegQueryInfoKey's longest name / data (value) or class (subkey) are high-water marks: an entry that goes, or
+     * a value overwritten with less data, leaves its lengths behind until the last entry goes (Windows' key node) */
+    uint32_t hw_name = 0, hw_more = 0;
+    void keep(const T &x)
+    {
+        if constexpr (std::is_same_v<T, Value>) { hw_name = std::max(hw_name, (uint32_t)x.name.size()); hw_more = std::max(hw_more, (uint32_t)x.data.size()); }
+        else { hw_name = std::max(hw_name, (uint32_t)x->name.size()); hw_more = std::max(hw_more, (uint32_t)x->cls.size()); }
+    }
+    void gone() { if (m.empty()) hw_name = hw_more = 0; }
+
     void set(const u16 &k, T v)
     {
         auto [it, made] = m.try_emplace(k);
         if constexpr (std::is_same_v<T, Value>) {   /* a value keeps its place and the name it was made with */
             v.seq = made ? ++seq : it->second.seq;
-            if (!made) v.name = it->second.name;
+            if (!made) { v.name = it->second.name; keep(it->second); }
         }
         it->second = std::move(v); gen++;
     }
-    size_t erase(const u16 &k) { size_t n = m.erase(k); if (n) gen++; return n; }
-    auto erase(typename Map::const_iterator it) { gen++; return m.erase(it); }
-    void clear() { if (!m.empty()) { m.clear(); gen++; } }
-    void assign(const TrackedMap &o) { m = o.m; seq = o.seq; gen++; }
+    size_t erase(const u16 &k)
+    {
+        auto it = m.find(k);
+        if (it == m.end()) return 0;
+        erase(it);
+        return 1;
+    }
+    auto erase(typename Map::const_iterator it) { gen++; keep(it->second); auto r = m.erase(it); gone(); return r; }
+    void clear() { if (!m.empty()) { m.clear(); gen++; } gone(); }
+    void assign(const TrackedMap &o) { m = o.m; seq = o.seq; hw_name = o.hw_name; hw_more = o.hw_more; gen++; }
 };
 /* a key's values as RegEnumValue lists them */
 std::vector<const Value *> in_order(const TrackedMap<Value> &m)
@@ -2921,7 +2937,9 @@ LONG find_key(Key *p, const char16_t *sub, int view, bool create, DWORD opt, Key
     if (*created) {
         touch(k);
         if (link) set_link(k);
-        if (cls && !cls->empty()) set_class(k, *cls);
+        /* RegCreateKeyEx makes a missing path one key at a time with the caller's class, so the parents get it too */
+        if (cls && !cls->empty())
+            for (Key *q = k; q && q != a; q = q->parent) set_class(q, *cls);
         if (init_sd) {
             /* commit the creator's SD in the same Txn and lock scope as OP_CREATE (no ACL TOCTOU window) */
             k->sd = *init_sd;
@@ -3421,6 +3439,9 @@ LONG get_value(HANDLE h, const char16_t *sub, const char16_t *name, DWORD flags,
     if (is_string_type(t)) {
         size_t unit = ansi ? 1 : 2;
         if (n < unit || v[n - 1] || (unit == 2 && v[n - 2])) v.insert(v.end(), unit, 0);
+        /* a REG_MULTI_SZ ends in two terminators: "one\0two\0" comes back with one more (Win11 26100) */
+        size_t m = v.size();
+        if (t == REG_MULTI_SZ && m >= 2 * unit && (v[m - unit - 1] || (unit == 2 && v[m - unit - 2]))) v.insert(v.end(), unit, 0);
     }
     bool was_expand = t == REG_EXPAND_SZ;
     DWORD raw_need = (DWORD)v.size();
@@ -3449,6 +3470,8 @@ LONG get_value(HANDLE h, const char16_t *sub, const char16_t *name, DWORD flags,
         if (!data) ret_need = need + 1;   /* RegGetValueA asks for one byte more than it writes (Windows) */
         else if (!(flags & 0x10000000) && raw_need > ret_need) ret_need = raw_need;
     }
+    /* a refused type reports the stored size, not the expanded one (Win11 26100) */
+    if (!ansi && bad && expanded) ret_need = raw_need;
     /* When data is NULL (wide only — RegGetValueA returns strlen+1) or smaller than raw stored string,
      * Windows RegGetValue cannot inspect NUL termination and adds +unit (+2*unit for REG_MULTI_SZ)
      * unless REG_EXPAND_SZ was already expanded. */
@@ -3712,6 +3735,7 @@ LONG copy_tree(HANDLE hsrc, const char16_t *sub, HANDLE hdst)
     if (LONG e = need(hdst, d, KEY_SET | KEY_CREATE_SUB)) return e;
     for (Key *a = d->parent; a; a = a->parent)
         if (a == s) return ERROR_INVALID_PARAMETER;   /* strict descendant cycle (Win26100: self returns ERROR_SUCCESS) */
+    if (!s->cls.empty()) return ERROR_INVALID_PARAMETER;   /* Win11 26100 refuses a source key with a class, copying nothing */
     Key *copy = clone(s);
     if (s == &reg.machine || d == &reg.machine) drop_closed(copy);
     bool ok = true;
@@ -4814,6 +4838,8 @@ static LONG query_info_key(HANDLE k, void *cls, DWORD *cl, DWORD *nsub, DWORD *m
         Key *other = cr.on && cr.mach && cr.mach != key ? cr.mach : nullptr;   /* HKCR: the union of both halves */
         for (Key *h : { key, other }) {
             if (!h) continue;
+            ms = std::max(ms, (DWORD)h->children.hw_name); mc = std::max(mc, (DWORD)h->children.hw_more);
+            mvn = std::max(mvn, (DWORD)h->values.hw_name); mvd = std::max(mvd, (DWORD)h->values.hw_more);
             for (auto &c : h->children) { ms = std::max(ms, (DWORD)c.second->name.size()); mc = std::max(mc, (DWORD)c.second->cls.size()); }
             for (auto &v : h->values) { mvn = std::max(mvn, (DWORD)v.second.name.size()); mvd = std::max(mvd, (DWORD)v.second.data.size()); }
         }
@@ -4823,7 +4849,8 @@ static LONG query_info_key(HANDLE k, void *cls, DWORD *cl, DWORD *nsub, DWORD *m
     std::string a = ansi ? ansi_of(name) : std::string();
     size_t n = ansi ? a.size() : name.size(), unit = ansi ? 1 : 2, room = cls ? *cl : 0;
     /* a class that does not fit: W fails without touching the buffer, A cuts it off; a buffer of size 0 is no buffer (Windows) */
-    LONG r = !room || n < room ? ERROR_SUCCESS : !ansi ? ERROR_INSUFFICIENT_BUFFER : ERROR_MORE_DATA;
+    /* W: a class that fits but for its NUL is ERROR_INSUFFICIENT_BUFFER, a longer one ERROR_MORE_DATA (Win11 26100) */
+    LONG r = !room || n < room ? ERROR_SUCCESS : !ansi && n == room ? ERROR_INSUFFICIENT_BUFFER : ERROR_MORE_DATA;
     if (cls && !room) n = 0;
     else if (cls && (!r || ansi)) {
         if (r) n = room - 1;

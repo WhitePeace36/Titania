@@ -2254,7 +2254,8 @@ static void test_keys_588(void)
 
     /* class names */
     n = 64; r = RegQueryInfoKeyW(k, w, &n, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL); CHECK(r == 0 && n == 8 && !wcscmp(w, L"my class"), "class W %ld %lu", r, n);
-    n = 4; w[0] = 'x'; r = RegQueryInfoKeyW(k, w, &n, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL); CHECK(r == ERROR_INSUFFICIENT_BUFFER && n == 8 && w[0] == 'x', "class short W %ld %lu", r, n);
+    n = 4; w[0] = 'x'; r = RegQueryInfoKeyW(k, w, &n, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL); CHECK(r == ERROR_MORE_DATA && n == 8 && w[0] == 'x', "class short W %ld %lu", r, n);   /* Win11 26100 */
+    n = 8; w[0] = 'x'; r = RegQueryInfoKeyW(k, w, &n, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL); CHECK(r == ERROR_INSUFFICIENT_BUFFER && n == 8 && w[0] == 'x', "class no room for NUL W %ld %lu", r, n);
     n = 4; r = RegQueryInfoKeyA(k, a, &n, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL); CHECK(r == ERROR_MORE_DATA && n == 3 && !strcmp(a, "my "), "class short A %ld %lu", r, n);
     n = 0; a[0] = 'x'; r = RegQueryInfoKeyA(k, a, &n, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL); CHECK(r == 0 && n == 0 && a[0] == 'x', "class no room %ld %lu", r, n);
     CHECK(RegQueryInfoKeyW(k, w, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL) == ERROR_INVALID_PARAMETER, "class without length");

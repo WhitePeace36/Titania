@@ -631,12 +631,16 @@ struct Stream final : IStream_ {
         pos += r; if (got) *got = r;
         return r == 0 && n > 0 && !is_hg ? S_FALSE : S_OK;
     }
-    /* nothing is written, and the stream does not grow, for a zero-length write; a stream that
-     * cannot grow (no memory, HGLOBAL freed by its owner) is E_OUTOFMEMORY with nothing written */
+    /* nothing is written for a zero-length write, but an HGLOBAL stream grows to a seek position past its end
+     * (Win11 26100); a stream that cannot grow (no memory, HGLOBAL freed by its owner) is E_OUTOFMEMORY with
+     * nothing written */
     HRESULT WINAPI Write(const void *b, ULONG n, ULONG *put_) override
     {
         if (put_) *put_ = 0;
-        if (!n) return S_OK;
+        if (!n) {
+            tt::ScopedLock l(mb->m);
+            return mb->hg && pos > mb->len() && !mb->resize(pos) ? E_OUTOFMEMORY : S_OK;
+        }
         if (!b) return (HRESULT)0x80030009;   /* STG_E_INVALIDPOINTER */
         if (n > UINT64_MAX - pos) return E_OUTOFMEMORY;
         bool is_hg = false;
@@ -701,7 +705,7 @@ struct Stream final : IStream_ {
             if (mb->hg && (!n || pos >= mb->len())) {
                 if (rd) *rd = 0;
                 if (wr) *wr = 0;
-                return S_OK;
+                return pos > mb->len() ? (HRESULT)0x80030019 : S_OK;   /* STG_E_SEEKERROR: past the end (Win11 26100) */
             }
         }
         if (!dst) return (HRESULT)0x80030009; /* STG_E_INVALIDPOINTER */
