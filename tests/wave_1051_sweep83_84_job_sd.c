@@ -168,6 +168,12 @@ static void test_lookup(void)
     SetLastError(0);
     CHECK(!LookupAccountNameW(NULL, L"BUILTIN\\Users", NULL, &cb, NULL, &cd, &use) && GetLastError() == ERROR_INSUFFICIENT_BUFFER &&
           cb == 16 && cd == 8, "size query cb %lu cd %lu", cb, cd);
+    /* A: a big enough SID with a small domain reports both sizes and leaves the SID untouched */
+    memset(sid, 0xAB, sizeof sid);
+    cb = sizeof sid; cd = 0;
+    SetLastError(0);
+    CHECK(!LookupAccountNameA(NULL, "NT AUTHORITY\\LOCAL SERVICE", sid, &cb, NULL, &cd, &use) && GetLastError() == ERROR_INSUFFICIENT_BUFFER &&
+          cb == 12 && cd == 13 && sid[0] == 0xAB && sid[11] == 0xAB, "A small dom cb %lu cd %lu", cb, cd);
 
     /* S-1-5-32 is the BUILTIN domain: its own domain name */
     PSID bd = NULL;

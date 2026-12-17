@@ -1277,6 +1277,7 @@ int tt_spawn_ctrl_signal(DWORD group, int sig)
 
 bool tt_spawn_terminate(HANDLE h, UINT code);
 extern NTSTATUS tt_dbg_validate_port(HANDLE h);
+extern bool tt_privilege_enabled(DWORD luid);   /* security.cpp */
 extern bool tt_dbg_created_port(DWORD pid, HANDLE hproc, HANDLE dbg_handle, bool only_this);
 extern NTSTATUS tt_spawn_token_enter(HANDLE tok, void **saved, void **held);
 extern void tt_spawn_token_leave(void *saved, void *held);
@@ -3232,8 +3233,8 @@ NTSTATUS job_set(HANDLE jh, ULONG cls, const void *info, ULONG len)
         if ((f & 0x1u /* WORKINGSET */) && (ws[0] > ws[1] || (ws[1] && !ws[0]))) return J_INVALID_PARAMETER;
         if (f & 0x80u /* SCHEDULING_CLASS */) {
             if (sc >= 10) return J_INVALID_PARAMETER;
-            /* above the default 5 needs SeIncreaseBasePriorityPrivilege enabled, which a normal token does not have */
-            if (sc > 5) return (NTSTATUS)0xC0000061u;   /* STATUS_PRIVILEGE_NOT_HELD */
+            /* above the default 5 needs SeIncreaseBasePriorityPrivilege enabled */
+            if (sc > 5 && !tt_privilege_enabled(14 /* SeIncreaseBasePriorityPrivilege */)) return (NTSTATUS)0xC0000061u;   /* STATUS_PRIVILEGE_NOT_HELD */
         }
         if (cls == 9) {
             memcpy(&pm, (const BYTE *)info + JOB_BASIC_LIMIT + 48 /* IO_COUNTERS */, sizeof pm);

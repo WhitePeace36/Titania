@@ -382,17 +382,20 @@ static WINAPI BOOL tt_LookupAccountNameA(const char *sys, const char *acct, void
     if (!slen || !dlen) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     WCHAR *wa = acct ? tt_acp2w(acct, -1) : NULL, wd[256] = { 0 }; DWORD wl = 256; int t = 0;
     if (acct && !wa) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    BOOL ok = tt_sec::tt_LookupAccountNameW(NULL, wa, sid, slen, wd, &wl, &t);
+    /* into a local SID buffer: the caller's SID is written only once the domain fits too */
+    sid_buf sb; DWORD sbl = sizeof sb.b;
+    BOOL ok = tt_sec::tt_LookupAccountNameW(NULL, wa, sb.b, &sbl, wd, &wl, &t);
     free(wa);
-    bool small = !ok && tt_get_last_error() == ERROR_INSUFFICIENT_BUFFER;
-    if (!ok && !small) return FALSE;
+    if (!ok) return FALSE;
+    DWORD l = sid_len(sb.b); bool small = !sid || *slen < l;
     char *ud = tt_w2acp(wd, -1);
     if (!ud) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     DWORD ld = (DWORD)strlen(ud);
     if (!dom || *dlen < ld + 1) { *dlen = ld + 1; small = true; }
     else { memcpy(dom, ud, ld + 1); *dlen = small ? ld + 1 : ld; }
     free(ud);
-    if (small) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (small) { *slen = l; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    memcpy(sid, sb.b, l);   /* cbSid stays as passed on success (Win11 26100) */
     if (use) *use = t;
     return TRUE;
 }
