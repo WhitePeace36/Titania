@@ -1,0 +1,128 @@
+# ninja's own GoogleTest suite on real Windows 11 (windows-latest, 10.0.26100), one test at a time (Blueprint #9).
+# ninja_test.exe is MSVC C++ (/GR-, /EHsc) + GoogleTest 1.10.0 (ninja's FetchContent pin), built with CMake + MSVC
+# and /MT (static CRT), so it is one self-contained .exe with no VC runtime DLL. It exercises CreateProcess, Job
+# objects, pipes and overlapped I/O (subprocess-win32), paths, stat/timestamps, console output and the build/deps
+# logs. No test runs ninja.exe, so only ninja_test.exe is built. tools/win_probe/replay_ninja.py windows runs each
+# Suite.Test of --gtest_list_tests in a fresh directory. publish: ninja_win26100_<arch>.tsv and the exact binary
+# bin/ninja/<arch>/ (with SHA256SUMS) merged into win-probe-results; every other file there stays as it is.
+# Titania replays the same binaries: tools/win_probe/replay_ninja.py replay RESULTS (see its docstring).
+# ninja is pinned below: update tag and commit on purpose (results and binaries change together).
+name: win-probe-ninja
+on:
+  push:
+    branches:
+      - 'win-probe/ninja'
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  NINJA_TAG: 'v1.12.1'
+  NINJA_COMMIT: '2daa09ba270b0a43e1929d29b073348aa985dfaa'
+
+jobs:
+  run:
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, x86]
+    name: ninja ${{ matrix.arch }}
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tools/win_probe
+      - name: replay_ninja.py selftest
+        run: python -I tools/win_probe/replay_ninja.py selftest
+
+      - name: build ninja_test (/MT)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git clone -q --depth 1 --branch $env:NINJA_TAG https://github.com/ninja-build/ninja.git nj
+          if ($LASTEXITCODE) { throw "git clone failed" }
+          $head = git -C nj rev-parse HEAD
+          if ($head -ne $env:NINJA_COMMIT) { throw "ninja $env:NINJA_TAG is $head, pinned $env:NINJA_COMMIT" }
+          $plat = if ('${{ matrix.arch }}' -eq 'x64') { 'x64' } else { 'Win32' }
+          # googletest from ninja's FetchContent pin (never a runner/vcpkg GTest), static CRT like ninja itself;
+          # POLICY_VERSION_MINIMUM: googletest 1.10.0 asks for CMake 2.6, which CMake 4 refuses
+          cmake -S nj -B njb -A $plat -DBUILD_TESTING=ON -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded `
+            -Dgtest_force_shared_crt=OFF -DCMAKE_DISABLE_FIND_PACKAGE_GTest=ON -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+          if ($LASTEXITCODE) { throw "cmake configure failed" }
+          cmake --build njb --config Release --target ninja_test --parallel
+          if ($LASTEXITCODE) { throw "cmake build failed" }
+          $d = "out\bin\ninja\${{ matrix.arch }}"
+          New-Item -ItemType Directory -Force -Path $d | Out-Null
+          Copy-Item njb\Release\ninja_test.exe $d
+          # self-contained: no VC runtime or UCRT DLL among the imports
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * `
+            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dumpbin = (Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -Last 1).FullName
+          $deps = & $dumpbin /nologo /dependents "$d\ninja_test.exe" | Out-String
+          if ($deps -match '(?i)vcruntime|msvcp|ucrtbase|api-ms-win-crt') { throw "not /MT static:`n$deps" }
+          "ninja $env:NINJA_TAG ($env:NINJA_COMMIT), googletest 1.10.0, CMake Release, MSVC /MT, -A $plat`n$deps" |
+            Out-File -Encoding utf8 "$d\VERSION.txt"
+      - name: replay_ninja.py windows
+        run: python -I tools/win_probe/replay_ninja.py windows out/bin/ninja/${{ matrix.arch }} --out out/ninja_win26100_${{ matrix.arch }}.tsv --logs out/logs/ninja/${{ matrix.arch }} --timeout 15
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ninja-${{ matrix.arch }}
+          path: out/
+          retention-days: 14
+          if-no-files-found: ignore
+
+  publish:
+    needs: run
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # the group win-probe.yml's publish uses: both rewrite win-probe-results, one after the other
+    concurrency:
+      group: win-probe-publish
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ninja-*
+          path: res
+          merge-multiple: true
+      - name: ninja results and binaries into win-probe-results
+        shell: bash
+        run: |
+          set -euo pipefail
+          rc=0; git ls-remote --exit-code origin refs/heads/win-probe-results >/dev/null || rc=$?
+          [ "$rc" = 0 ] || [ "$rc" = 2 ] || { echo "::error::git ls-remote failed ($rc)"; exit 1; }
+          tree="$RUNNER_TEMP/tree" base=
+          mkdir -p "$tree"
+          if [ "$rc" = 0 ]; then
+              git fetch -q --depth=1 origin win-probe-results
+              base=$(git rev-parse FETCH_HEAD)
+              git archive "$base" | tar -x -C "$tree"
+          fi
+          n=0
+          for arch in x64 x86; do
+              tsv="res/ninja_win26100_$arch.tsv"
+              # only an arch whose run wrote its TSV replaces its files; otherwise the last results stay
+              [ -f "$tsv" ] && [ -f "res/bin/ninja/$arch/ninja_test.exe" ] || continue
+              rm -rf "${tree:?}/bin/ninja/$arch"
+              mkdir -p "$tree/bin/ninja"
+              cp -r "res/bin/ninja/$arch" "$tree/bin/ninja/"
+              (cd "$tree/bin/ninja/$arch" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0r sha256sum > SHA256SUMS)
+              cp "$tsv" "$tree/"
+              echo "ninja $arch: $(grep -vc '^#' "$tsv") rows"
+              n=$((n + 1))
+          done
+          [ "$n" -gt 0 ] || { echo "::warning title=publish::no ninja results"; exit 0; }
+          # the merged tree in an index of its own (the checkout's stays as it is)
+          export GIT_INDEX_FILE="$RUNNER_TEMP/win-probe-ninja.index"
+          (cd "$tree" && git --git-dir="$GITHUB_WORKSPACE/.git" --work-tree=. add -A .)
+          new=$(git write-tree)
+          if [ -n "$base" ] && [ "$new" = "$(git rev-parse "$base^{tree}")" ]; then echo "no change"; exit 0; fi
+          commit=$(git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit-tree "$new" -m "win-probe ninja results for $GITHUB_SHA (run $GITHUB_RUN_ID)")
+          # the lease: never replace a tip someone pushed after our fetch (or create over one that appeared)
+          git push --force-with-lease="refs/heads/win-probe-results:$base" origin "$commit:refs/heads/win-probe-results"

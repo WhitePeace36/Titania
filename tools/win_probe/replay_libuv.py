@@ -103,7 +103,7 @@ def write_tsv(path, header, rows):
     os.replace(tmp, path)   # all or nothing: a killed run leaves no partial TSV for publish
 
 
-def load(path):
+def load(path, name_re=r'\w+'):
     """-> (header, {test: (STATUS, exit code)})"""
     header, rows = '', {}
     with open(path, encoding='utf-8') as f:
@@ -113,7 +113,7 @@ def load(path):
                 header = header or line[1:].strip()
             elif line:
                 t, s, c = line.split('\t')[:3]
-                if s not in STATUSES or not re.fullmatch(r'\w+', t):     # t names a log file
+                if s not in STATUSES or not re.fullmatch(name_re, t):     # t names a log file
                     raise ValueError('%s: bad status in %r' % (path, line))
                 rows[t] = (s, c)
     return header, rows
@@ -147,7 +147,7 @@ def cmd_windows(a):
 
 # ---- Titania replay ----
 
-def sandbox(bwrap, titania, slot, cwd, args):
+def sandbox(bwrap, titania, slot, cwd, args, exe=EXE):
     """the bwrap command for one titania run in CWD (relative to SLOT); SLOT, the worker's directory, is its
     HOME, XDG_RUNTIME_DIR and prefix parent, seen as BOX: Titania's pipe sockets under XDG_RUNTIME_DIR must fit
     sun_path (108 bytes) whatever the host path is"""
@@ -162,7 +162,7 @@ def sandbox(bwrap, titania, slot, cwd, args):
            '--unshare-net', '--die-with-parent', '--new-session', '--chdir', os.path.join(BOX, cwd), '--clearenv']
     for k, v in env.items():
         cmd += ['--setenv', k, v]
-    return cmd + ['--', titania, BOX + '/bin/' + EXE] + args
+    return cmd + ['--', titania, BOX + '/bin/' + exe] + args
 
 
 def replay_arch(a, arch, bwrap, scope):
@@ -219,12 +219,13 @@ def replay_arch(a, arch, bwrap, scope):
     print('%s: %s' % (arch, md), flush=True)
 
 
-def report(arch, header, oracle, rows, listed, logdir):
+def report(arch, header, oracle, rows, listed, logdir, suite='libuv',
+           group=lambda n: n.split('_')[0]):
     stats = {}
     for n, st, *_ in rows:
         stats[(oracle[n][0], st)] = stats.get((oracle[n][0], st), 0) + 1
     same = sum(v for (w, t), v in stats.items() if w == t)
-    out = ['# libuv %s: Titania vs Windows' % arch, '',
+    out = ['# %s %s: Titania vs Windows' % (suite, arch), '',
            'Oracle: %s. %d tests run, %d with the same status, %d differ.' % (header, len(rows), same, len(rows) - same)]
     unknown = sorted(set(listed) - set(oracle)) if listed else []
     if not listed:
@@ -244,7 +245,7 @@ def report(arch, header, oracle, rows, listed, logdir):
         out += ['', '## %s (%d)' % (title, len(sel))]
         groups = {}
         for r in sel:
-            groups.setdefault(r[0].split('_')[0], []).append(r)
+            groups.setdefault(group(r[0]), []).append(r)
         for g in sorted(groups, key=lambda g: (-len(groups[g]), g)):
             out += ['', '### %s (%d)' % (g, len(groups[g]))]
             for n, st, code, secs, why in groups[g]:
