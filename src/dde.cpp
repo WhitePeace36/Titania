@@ -314,7 +314,14 @@ static void set_thread_err_locked(UINT err)
         if (kv.second && !kv.second->uninitializing && kv.second->tid == tid) kv.second->last_error = err;
 }
 
+/* Internal paths: an instance uninitialized meanwhile takes no error (no stale error on its siblings). */
 static void set_inst_err_locked(DWORD id, UINT err)
+{
+    if (DdeInstance *in = find_inst_locked(id)) in->last_error = err;
+}
+
+/* Public entry points handed idInst by the caller: an invalid one charges the thread's instances. */
+static void set_entry_err_locked(DWORD id, UINT err)
 {
     if (DdeInstance *in = find_inst_locked(id)) in->last_error = err;
     else set_thread_err_locked(err);
@@ -1407,7 +1414,7 @@ static WINAPI BOOL tt_DdeEnableCallback(DWORD idInst, HANDLE hConv, UINT wCmd)
 {
     if (wCmd != EC_ENABLEALL_ && wCmd != EC_ENABLEONE_ && wCmd != EC_DISABLE_ && wCmd != EC_QUERYWAITING_) {
         pthread_mutex_lock(&dde_lock);
-        set_inst_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
+        set_entry_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
         pthread_mutex_unlock(&dde_lock);
         return FALSE;
     }
@@ -1464,14 +1471,14 @@ static WINAPI HANDLE tt_DdeCreateStringHandleW(DWORD idInst, LPCWSTR psz, int iC
     if (iCodePage == (int)CP_WINANSI_) return tt_DdeCreateStringHandleA(idInst, reinterpret_cast<LPCSTR>(psz), iCodePage);
     if (iCodePage != 0 && iCodePage != (int)CP_WINUNICODE_) {
         pthread_mutex_lock(&dde_lock);
-        set_inst_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
+        set_entry_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
         pthread_mutex_unlock(&dde_lock);
         return nullptr;
     }
     size_t len = 0;
     if (!psz || !tt_safe_wcsnlen(psz, MAX_DDE_STRING_CHARS + 1, &len)) {
         pthread_mutex_lock(&dde_lock);
-        set_inst_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
+        set_entry_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
         pthread_mutex_unlock(&dde_lock);
         return nullptr;
     }
@@ -1498,14 +1505,14 @@ static WINAPI HANDLE tt_DdeCreateStringHandleA(DWORD idInst, LPCSTR psz, int iCo
     if (iCodePage == (int)CP_WINUNICODE_) return tt_DdeCreateStringHandleW(idInst, reinterpret_cast<LPCWSTR>(psz), iCodePage);
     if (iCodePage != 0 && iCodePage != (int)CP_WINANSI_) {
         pthread_mutex_lock(&dde_lock);
-        set_inst_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
+        set_entry_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
         pthread_mutex_unlock(&dde_lock);
         return nullptr;
     }
     size_t len = 0;
     if (!psz || !tt_safe_strnlen(psz, 1, MAX_DDE_STRING_CHARS + 1, &len)) {
         pthread_mutex_lock(&dde_lock);
-        set_inst_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
+        set_entry_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
         pthread_mutex_unlock(&dde_lock);
         return nullptr;
     }
@@ -1515,7 +1522,7 @@ static WINAPI HANDLE tt_DdeCreateStringHandleA(DWORD idInst, LPCSTR psz, int iCo
     WCHAR *w = tt_acp2w(psz, (int)len);
     if (!w) {
         pthread_mutex_lock(&dde_lock);
-        set_inst_err_locked(idInst, DMLERR_MEMORY_ERROR_);
+        set_entry_err_locked(idInst, DMLERR_MEMORY_ERROR_);
         pthread_mutex_unlock(&dde_lock);
         return nullptr;
     }
@@ -1579,7 +1586,7 @@ static WINAPI DWORD tt_DdeQueryStringW(DWORD idInst, HANDLE hsz, LPWSTR psz, DWO
     if (iCodePage == (int)CP_WINANSI_) return tt_DdeQueryStringA(idInst, hsz, reinterpret_cast<LPSTR>(psz), cchMax, iCodePage);
     if (iCodePage != 0 && iCodePage != (int)CP_WINUNICODE_) {
         pthread_mutex_lock(&dde_lock);
-        set_inst_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
+        set_entry_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
         pthread_mutex_unlock(&dde_lock);
         return 0;
     }
@@ -1614,7 +1621,7 @@ static WINAPI DWORD tt_DdeQueryStringW(DWORD idInst, HANDLE hsz, LPWSTR psz, DWO
     size_t write_bytes = 0;
     if (__builtin_mul_overflow(copy_chars + 1, sizeof(WCHAR), &write_bytes) || !tt_mem_writable(psz, write_bytes)) {
         pthread_mutex_lock(&dde_lock);
-        set_inst_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
+        set_entry_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
         pthread_mutex_unlock(&dde_lock);
         return 0;
     }
@@ -1629,7 +1636,7 @@ static WINAPI DWORD tt_DdeQueryStringA(DWORD idInst, HANDLE hsz, LPSTR psz, DWOR
     if (iCodePage == (int)CP_WINUNICODE_) return tt_DdeQueryStringW(idInst, hsz, reinterpret_cast<LPWSTR>(psz), cchMax, iCodePage);
     if (iCodePage != 0 && iCodePage != (int)CP_WINANSI_) {
         pthread_mutex_lock(&dde_lock);
-        set_inst_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
+        set_entry_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
         pthread_mutex_unlock(&dde_lock);
         return 0;
     }
@@ -1667,7 +1674,7 @@ static WINAPI DWORD tt_DdeQueryStringA(DWORD idInst, HANDLE hsz, LPSTR psz, DWOR
     size_t copy_chars = std::min<size_t>((size_t)need, (size_t)cchMax - 1);
     if (!tt_mem_writable(psz, copy_chars + 1)) {
         pthread_mutex_lock(&dde_lock);
-        set_inst_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
+        set_entry_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
         pthread_mutex_unlock(&dde_lock);
         return 0;
     }
@@ -1705,13 +1712,13 @@ static WINAPI HANDLE tt_DdeCreateDataHandle(DWORD idInst, BYTE *pSrc, DWORD cb, 
     size_t total = 0;
     if (__builtin_add_overflow((size_t)cb, (size_t)cbOff, &total) || total > MAX_DDE_DATA_BYTES) {
         pthread_mutex_lock(&dde_lock);
-        set_inst_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
+        set_entry_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
         pthread_mutex_unlock(&dde_lock);
         return nullptr;
     }
     if (pSrc && cb > 0 && !tt_mem_readable(pSrc, cb)) {
         pthread_mutex_lock(&dde_lock);
-        set_inst_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
+        set_entry_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
         pthread_mutex_unlock(&dde_lock);
         return nullptr;
     }
@@ -1739,6 +1746,7 @@ static WINAPI HANDLE tt_DdeAddData(HANDLE hData, BYTE *pSrc, DWORD cb, DWORD cbO
     pthread_mutex_lock(&dde_lock);
     DdeData *d = find_data_locked(hData);
     if (!d) {
+        set_thread_err_locked(DMLERR_INVALIDPARAMETER_);
         pthread_mutex_unlock(&dde_lock);
         return nullptr;
     }
@@ -1793,6 +1801,7 @@ static WINAPI BYTE *tt_DdeAccessData(HANDLE hData, DWORD *pcbDataSize)
     pthread_mutex_lock(&dde_lock);
     DdeData *d = find_data_locked(hData);
     if (!d) {
+        set_thread_err_locked(DMLERR_INVALIDPARAMETER_);
         pthread_mutex_unlock(&dde_lock);
         return nullptr;
     }
@@ -1810,6 +1819,7 @@ static WINAPI BOOL tt_DdeUnaccessData(HANDLE hData)
     pthread_mutex_lock(&dde_lock);
     DdeData *d = find_data_locked(hData);
     if (!d) {
+        set_thread_err_locked(DMLERR_INVALIDPARAMETER_);
         pthread_mutex_unlock(&dde_lock);
         return FALSE;
     }
@@ -1823,6 +1833,7 @@ static WINAPI BOOL tt_DdeFreeDataHandle(HANDLE hData)
     pthread_mutex_lock(&dde_lock);
     DdeData *d = find_data_locked(hData);
     if (!d) {
+        set_thread_err_locked(DMLERR_INVALIDPARAMETER_);
         pthread_mutex_unlock(&dde_lock);
         return FALSE;
     }
@@ -1837,13 +1848,13 @@ static WINAPI HANDLE tt_DdeNameService(DWORD idInst, HANDLE hsz1, HANDLE hsz2, U
 {
     if (hsz2 != nullptr) {
         pthread_mutex_lock(&dde_lock);
-        set_inst_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
+        set_entry_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
         pthread_mutex_unlock(&dde_lock);
         return nullptr;
     }
     if ((afCmd & (DNS_REGISTER_ | DNS_UNREGISTER_ | DNS_FILTERON_ | DNS_FILTEROFF_)) == 0) {
         pthread_mutex_lock(&dde_lock);
-        set_inst_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
+        set_entry_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
         pthread_mutex_unlock(&dde_lock);
         return nullptr;
     }
@@ -1987,7 +1998,7 @@ static WINAPI HANDLE tt_DdeConnect(DWORD idInst, HANDLE hszService, HANDLE hszTo
         pthread_mutex_lock(&dde_lock);
         hsz_release_internal_ref_locked(hszService);
         hsz_release_internal_ref_locked(hszTopic);
-        set_inst_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
+        set_entry_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
         pthread_mutex_unlock(&dde_lock);
         return nullptr;
     }
@@ -2002,7 +2013,7 @@ static WINAPI HANDLE tt_DdeConnect(DWORD idInst, HANDLE hszService, HANDLE hszTo
     pthread_mutex_lock(&dde_lock);
     hsz_release_internal_ref_locked(hszService);
     hsz_release_internal_ref_locked(hszTopic);
-    if (!hConv) set_inst_err_locked(idInst, DMLERR_NO_CONV_ESTABLISHED_);
+    if (!hConv) set_entry_err_locked(idInst, DMLERR_NO_CONV_ESTABLISHED_);
     pthread_mutex_unlock(&dde_lock);
     return hConv;
 }
@@ -2056,7 +2067,7 @@ static WINAPI HANDLE tt_DdeConnectList(DWORD idInst, HANDLE hszService, HANDLE h
         pthread_mutex_lock(&dde_lock);
         hsz_release_internal_ref_locked(hszService);
         hsz_release_internal_ref_locked(hszTopic);
-        set_inst_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
+        set_entry_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
         pthread_mutex_unlock(&dde_lock);
         return nullptr;
     }
@@ -2076,7 +2087,7 @@ static WINAPI HANDLE tt_DdeConnectList(DWORD idInst, HANDLE hszService, HANDLE h
             pthread_mutex_lock(&dde_lock);
             hsz_release_internal_ref_locked(hszService);
             hsz_release_internal_ref_locked(hszTopic);
-            set_inst_err_locked(idInst, DMLERR_MEMORY_ERROR_);
+            set_entry_err_locked(idInst, DMLERR_MEMORY_ERROR_);
             pthread_mutex_unlock(&dde_lock);
             return nullptr;
         }
@@ -2148,7 +2159,7 @@ static WINAPI HANDLE tt_DdeConnectList(DWORD idInst, HANDLE hszService, HANDLE h
     bool empty_list = (!cl || cl->convs.empty());
     if (empty_list) {
         if (!hConvList && cl) conv_lists.erase((uintptr_t)list_h);
-        set_inst_err_locked(idInst, DMLERR_NO_CONV_ESTABLISHED_);
+        set_entry_err_locked(idInst, DMLERR_NO_CONV_ESTABLISHED_);
         pthread_mutex_unlock(&dde_lock);
         return nullptr;
     }

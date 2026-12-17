@@ -270,7 +270,7 @@ static void test_sysinfo(void)
     /* SystemProcessIdInformation: our image as an NT path, the caller's buffer */
     struct { HANDLE pid; USTR name; } pid_info; WCHAR nb[MAX_PATH];
     pid_info.pid = (HANDLE)(ULONG_PTR)GetCurrentProcessId(); pid_info.name.Buffer = nb; pid_info.name.MaximumLength = 4; pid_info.name.Length = 0;
-    #ifdef _WIN64
+#ifdef _WIN64
     CHECK(pNtQuerySystemInformation(88, &pid_info, sizeof pid_info, &ret) == ST_INFO_LENGTH_MISMATCH && pid_info.name.MaximumLength > 4);
 #else   /* WoW64 copies nothing back on failure (Win11 26100, sweep 56) */
     CHECK(pNtQuerySystemInformation(88, &pid_info, sizeof pid_info, &ret) == ST_INFO_LENGTH_MISMATCH && pid_info.name.MaximumLength == 4);

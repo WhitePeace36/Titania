@@ -55,6 +55,11 @@ static void test_dde(void)
     BYTE b[16];
     CHECK(DdeGetData(NULL, b, sizeof b, 0) == 0, "DdeGetData(NULL)");
     CHECK(DdeGetLastError(id) == DMLERR_INVALIDPARAMETER, "bad HDDEDATA: error on the thread's instance");
+    HDDEDATA bad = (HDDEDATA)(ULONG_PTR)0x1234;
+    CHECK(!DdeAddData(bad, b, sizeof b, 0) && DdeGetLastError(id) == DMLERR_INVALIDPARAMETER, "DdeAddData(bad)");
+    CHECK(!DdeAccessData(bad, NULL) && DdeGetLastError(id) == DMLERR_INVALIDPARAMETER, "DdeAccessData(bad)");
+    CHECK(!DdeUnaccessData(bad) && DdeGetLastError(id) == DMLERR_INVALIDPARAMETER, "DdeUnaccessData(bad)");
+    CHECK(!DdeFreeDataHandle(bad) && DdeGetLastError(id) == DMLERR_INVALIDPARAMETER, "DdeFreeDataHandle(bad)");
     DdeUninitialize(id);
 }
 
@@ -153,6 +158,38 @@ static int emf_has(HENHMETAFILE mf, DWORD type)
     return found;
 }
 
+/* PlayEnhMetaFile: path records play back; a failing record (a lone EndPath) makes it FALSE but
+ * playback goes on to the next record. */
+static void test_emf_path_playback(void)
+{
+    HDC scr = GetDC(NULL), dst = CreateCompatibleDC(scr);
+    HBITMAP bmp = CreateCompatibleBitmap(scr, 32, 32);
+    ReleaseDC(NULL, scr);
+    HGDIOBJ old = SelectObject(dst, bmp);
+    RECT r = { 0, 0, 32, 32 };
+    PatBlt(dst, 0, 0, 32, 32, BLACKNESS);
+
+    HDC mdc = CreateEnhMetaFileW(NULL, NULL, NULL, NULL);
+    CHECK(BeginPath(mdc) && MoveToEx(mdc, 0, 0, NULL) && LineTo(mdc, 31, 0) && LineTo(mdc, 31, 31), "record path");
+    CHECK(EndPath(mdc) && FlattenPath(mdc) && WidenPath(mdc) && AbortPath(mdc), "record End/Flatten/WidenPath");
+    HENHMETAFILE mf = CloseEnhMetaFile(mdc);
+    CHECK(mf && PlayEnhMetaFile(dst, mf, &r), "PlayEnhMetaFile of a valid path");
+    DeleteEnhMetaFile(mf);
+
+    mdc = CreateEnhMetaFileW(NULL, NULL, NULL, NULL);
+    CHECK(!EndPath(mdc), "lone EndPath fails while recording");
+    CHECK(Rectangle(mdc, 0, 0, 32, 32), "record Rectangle");
+    mf = CloseEnhMetaFile(mdc);
+    CHECK(mf && emf_has(mf, EMR_ENDPATH), "lone EndPath recorded");
+    CHECK(mf && !PlayEnhMetaFile(dst, mf, &r), "PlayEnhMetaFile with a failing EndPath is FALSE");
+    CHECK(GetPixel(dst, 16, 16) == RGB(255, 255, 255), "records after the failing one still play");
+    DeleteEnhMetaFile(mf);
+
+    SelectObject(dst, old);
+    DeleteObject(bmp);
+    DeleteDC(dst);
+}
+
 static void test_gdi(void)
 {
     HDC dc = CreateCompatibleDC(NULL);
@@ -181,6 +218,7 @@ static void test_gdi(void)
         CHECK(mf && emf_has(mf, EMR_FLATTENPATH) && emf_has(mf, EMR_STROKEPATH), "failing path calls are still recorded");
         DeleteEnhMetaFile(mf);
     }
+    test_emf_path_playback();
 
     PIXELFORMATDESCRIPTOR pfd; memset(&pfd, 0, sizeof pfd);
     pfd.nSize = sizeof pfd; pfd.nVersion = 1; pfd.dwFlags = PFD_SUPPORT_OPENGL | PFD_DRAW_TO_WINDOW;
