@@ -1200,6 +1200,10 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
             HDC mem = api<HDC (WINAPI *)(HDC)>("gdi32", "CreateCompatibleDC")(hdc);
             if (!mem) return E_FAIL;
             HANDLE old = api<HANDLE (WINAPI *)(HDC, HANDLE)>("gdi32", "SelectObject")(mem, m.u.hBitmap);
+            if (!old) {   /* selected into another DC: no stock 1x1 stretch */
+                api<BOOL (WINAPI *)(HDC)>("gdi32", "DeleteDC")(mem);
+                return E_FAIL;
+            }
             BOOL ok = api<BOOL (WINAPI *)(HDC, int, int, int, int, HDC, int, int, int, int, DWORD)>("gdi32", "StretchBlt")
                 (hdc, rc->left, rc->top, w, h, mem, 0, 0, bm.bmWidth, bm.bmHeight, 0x00CC0020);
             api<HANDLE (WINAPI *)(HDC, HANDLE)>("gdi32", "SelectObject")(mem, old);

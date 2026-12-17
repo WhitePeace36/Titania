@@ -8601,23 +8601,10 @@ static WINAPI BOOL tt_IsInternetESCEnabledLocal(void)
                              u"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\ZoneMap", u"IEHarden", &val) && val != 0;
 }
 
-/* IsProtectedModeURL (-noname #111): would Protected Mode apply to the URL? Where its zone's URLACTION 0x2500
- * ("Turn on Protected Mode") is 0: by default the Internet and Restricted sites zones; a zone key may set it */
-static WINAPI BOOL tt_IsProtectedModeURL(const WCHAR *url)
-{
-    auto *sm = new (std::nothrow) SecurityManager();
-    if (!sm) return FALSE;
-    DWORD zone = URLZONE_INVALID_;
-    HRESULT hr = sm->MapUrlToZone(url, &zone, 0);
-    sm->Release();
-    if (hr < 0 || zone > URLZONE_UNTRUSTED_) return FALSE;
-    char16_t key[80] = u"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\Zones\\0";
-    key[std::char_traits<char16_t>::length(key) - 1] = (char16_t)(u'0' + zone);
-    DWORD pol = zone >= URLZONE_INTERNET_ ? 0 : 3;
-    read_reg_dword_um((HANDLE)(ULONG_PTR)0x80000002u /* HKLM */, key, u"2500", &pol);
-    read_reg_dword_um((HANDLE)(ULONG_PTR)0x80000001u /* HKCU */, key, u"2500", &pol);
-    return pol == 0;
-}
+/* IsProtectedModeURL (-noname #111): Win11 26100 (no Internet Explorer) keeps only a stub that ignores its URL and
+ * returns 1 (S_FALSE) for every input, NULL too. Its i386 build pops no argument (stdcall@0): declared without
+ * parameters so stack cleanup matches Windows for callers that use the SDK prototype (live sweep85 oracle). */
+static WINAPI HRESULT tt_IsProtectedModeURL(void) { return 1 /* S_FALSE */; }
 
 static WINAPI BOOL tt_ShouldShowIntranetWarningSecband(DWORD dwReserved)
 {

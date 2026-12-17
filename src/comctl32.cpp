@@ -5448,7 +5448,8 @@ static WINAPI LRESULT tt_SetPathWordBreakProc(HWND hwnd, BOOL set)
 }
 
 /* SmoothScrollWindow (#382): ScrollWindowEx (or the caller's scroll function with SSIF_SCROLLPROC, x2 bit 0)
- * with the structure's arguments; the update rectangle is emptied first. A wrong dwSize fails.
+ * with the structure's arguments; the update rectangle is emptied first, even when a wrong dwSize then fails
+ * (Win11 26100).
  * shortcut: one jump instead of the stepped animation of the SmoothScroll setting (the end state and the
  * update area are the same); animate with stepinterval/dx_step/dy_step if a program depends on it. */
 struct SMOOTHSCROLLSTRUCT_ {
@@ -5462,11 +5463,11 @@ static WINAPI BOOL tt_SmoothScrollWindow(const SMOOTHSCROLLSTRUCT_ *s)
     SMOOTHSCROLLSTRUCT_ ss;
     if (!s || !tt_mem_readable(s, sizeof ss)) return FALSE;
     memcpy(&ss, s, sizeof ss);
-    if (ss.dwSize != sizeof ss) return FALSE;
     RECT local;
     RECT *upd = ss.update ? ss.update : &local;
     if (!tt_mem_writable(upd, sizeof *upd)) return FALSE;
     memset(upd, 0, sizeof *upd);
+    if (ss.dwSize != sizeof ss) return FALSE;
     UINT fl = ss.flags & 0xFFFF;   /* the SW_* flags; the high word selects animation */
     if ((ss.x2 & 1) && ss.scrollfun) return ss.scrollfun(ss.hwnd, ss.dx, ss.dy, ss.scroll, ss.clip, ss.hrgnupdate, upd, fl);
     if ((ss.scroll && !tt_mem_readable(ss.scroll, sizeof(RECT))) || (ss.clip && !tt_mem_readable(ss.clip, sizeof(RECT))))
@@ -5476,8 +5477,9 @@ static WINAPI BOOL tt_SmoothScrollWindow(const SMOOTHSCROLLSTRUCT_ *s)
 }
 
 /* MirrorIcon (#414): each icon given is replaced by its left-right mirror image (for a mirrored, RTL DC) and the
- * original destroyed; color planes keep their alpha (mirrored as 32-bit rows). FALSE when no icon was given or
- * one could not be mirrored (that one is left as it was). */
+ * original destroyed; color planes keep their alpha (mirrored as 32-bit rows). Always TRUE (Win11 26100: NULL
+ * pointers or icons too); an icon that cannot be mirrored is left as it was. Both mirrors exist before either
+ * original is destroyed, so the second never reuses the first original's handle value. */
 struct ICONINFO_ { BOOL fIcon; DWORD xHotspot, yHotspot; HANDLE hbmMask, hbmColor; };
 struct BMPINFO_ { DWORD sz; LONG w, h; WORD planes, bits; DWORD comp, img; LONG xp, yp; DWORD used, important; };
 /* a bitmap's pixels mirrored: a 32-bit DIB section (color) or a 1-bit bitmap (mask, bits == 1) */
@@ -5543,19 +5545,18 @@ static HICON mirror_icon(HICON icon)
 static WINAPI BOOL tt_MirrorIcon(HICON *small_icon, HICON *large_icon)
 {
     static auto destroy = u32<BOOL (WINAPI *)(HICON)>("DestroyIcon");
-    if (!small_icon && !large_icon) return FALSE;
-    BOOL ok = TRUE;
-    for (HICON *p : { small_icon, large_icon }) {
-        if (!p) continue;
-        HICON old;
-        if (!tt_mem_writable(p, sizeof *p)) { ok = FALSE; continue; }
-        memcpy(&old, p, sizeof old);
-        HICON m = mirror_icon(old);
-        if (!m) { ok = FALSE; continue; }
-        if (destroy) destroy(old);
-        memcpy(p, &m, sizeof m);
+    HICON *slot[2] = { small_icon, large_icon }, old[2] = {}, mirrored[2] = {};
+    for (int i = 0; i < 2; i++) {
+        if (!slot[i] || (i && slot[1] == slot[0]) || !tt_mem_writable(slot[i], sizeof(HICON))) continue;   /* one slot twice: once */
+        memcpy(&old[i], slot[i], sizeof(HICON));
+        if (old[i]) mirrored[i] = mirror_icon(old[i]);
     }
-    return ok;
+    for (int i = 0; i < 2; i++) {
+        if (!mirrored[i]) continue;
+        if (destroy && !(i && old[1] == old[0] && mirrored[0])) destroy(old[i]);   /* one icon in two slots: destroyed once */
+        memcpy(slot[i], &mirrored[i], sizeof(HICON));
+    }
+    return TRUE;
 }
 
 static WINAPI BOOL tt_comctl32_ord_stub(void) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }

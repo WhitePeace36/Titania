@@ -243,7 +243,59 @@ static WINAPI BOOL tt_GrayStringA(HDC dc, HBRUSH br, graystr_cb fn, LPARAM data,
 #define DSS_DISABLED 0x20
 #define DSS_MONO 0x80
 #define DSS_UNION 0x10
+#define DSS_DEFAULT 0x40
 #define DSS_HIDEPREFIX 0x200
+/* An image in a DSS_UNION/DISABLED/DEFAULT/MONO state, as Windows draws it: `jam` draws the image at 0,0 onto a white
+ * 1-bpp cx x cy mask, DSS_UNION ORs a 55AA dither into it, and the mask's black pixels are painted with a brush
+ * (PSDPxax): DSS_DISABLED COLOR_3DHILIGHT one pixel down-right then COLOR_3DSHADOW, DSS_DEFAULT a COLOR_3DSHADOW
+ * shadow then the brush, else the brush (black when NULL). Reproduces the live Win11 DST_BITMAP canvases. */
+template <class Jam> static BOOL draw_state_masked(HDC dc, HBRUSH br, int x, int y, int cx, int cy, UINT flags, Jam jam)
+{
+    auto cbm = api<HANDLE (WINAPI *)(int, int, UINT, UINT, const void *)>("gdi32", "CreateBitmap");
+    auto sel = api<HANDLE (WINAPI *)(HDC, HANDLE)>("gdi32", "SelectObject");
+    auto del = api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject");
+    auto patblt = api<BOOL (WINAPI *)(HDC, int, int, int, int, DWORD)>("gdi32", "PatBlt");
+    auto blt = api<BOOL (WINAPI *)(HDC, int, int, int, int, HDC, int, int, DWORD)>("gdi32", "BitBlt");
+    auto sysbr = api<HANDLE (WINAPI *)(int)>("user32", "GetSysColorBrush");
+    if (cx <= 0 || cy <= 0) return FALSE;   /* CreateBitmap(0, 0) would hand out the stock 1x1 bitmap */
+    HANDLE mask = cbm(cx, cy, 1, 1, nullptr);
+    HDC mdc = mask ? api<HDC (WINAPI *)(HDC)>("gdi32", "CreateCompatibleDC")(dc) : nullptr;
+    BOOL ok = FALSE;
+    if (mdc) {
+        HANDLE om = sel(mdc, mask);
+        ok = om && patblt(mdc, 0, 0, cx, cy, 0x00FF0062 /* WHITENESS */) && jam(mdc);
+        if (ok && (flags & DSS_UNION)) {
+            static const WORD k55aa[8] = { 0x5555, 0xAAAA, 0x5555, 0xAAAA, 0x5555, 0xAAAA, 0x5555, 0xAAAA };
+            HANDLE pat = cbm(8, 8, 1, 1, k55aa);
+            HANDLE pb = pat ? api<HANDLE (WINAPI *)(HANDLE)>("gdi32", "CreatePatternBrush")(pat) : nullptr;
+            HANDLE ob = pb ? sel(mdc, pb) : nullptr;
+            ok = ob && patblt(mdc, 0, 0, cx, cy, 0x00FA0089 /* DPo */);
+            if (ob) sel(mdc, ob);
+            if (pb) del(pb);
+            if (pat) del(pat);
+        }
+        if (ok) {
+            auto settc = api<DWORD (WINAPI *)(HDC, DWORD)>("gdi32", "SetTextColor");
+            auto setbk = api<DWORD (WINAPI *)(HDC, DWORD)>("gdi32", "SetBkColor");
+            DWORD otc = settc(dc, 0), obk = setbk(dc, 0xFFFFFF);   /* mask black = brush, white = dest kept */
+            auto paint = [&](HANDLE b, int px, int py) {
+                HANDLE ob = sel(dc, b);
+                BOOL r = blt(dc, px, py, cx, cy, mdc, 0, 0, 0x00B8074A /* PSDPxax */);
+                if (ob) sel(dc, ob);
+                return r;
+            };
+            if (flags & (DSS_DISABLED | DSS_DEFAULT)) ok = paint(sysbr((flags & DSS_DISABLED) ? COLOR_3DHILIGHT_ : COLOR_3DSHADOW_), x + 1, y + 1);
+            HANDLE fill = (flags & DSS_DISABLED) ? sysbr(COLOR_3DSHADOW_)
+                        : br ? (HANDLE)br : api<HANDLE (WINAPI *)(int)>("gdi32", "GetStockObject")(4 /* BLACK_BRUSH */);
+            if (ok) ok = paint(fill, x, y);
+            settc(dc, otc); setbk(dc, obk);
+        }
+        if (om) sel(mdc, om);
+        api<BOOL (WINAPI *)(HDC)>("gdi32", "DeleteDC")(mdc);
+    }
+    if (mask) del(mask);
+    return ok;
+}
 static BOOL draw_state(HDC dc, HBRUSH br, drawstate_cb fn, LPARAM l, WPARAM wp, int x, int y, int cx, int cy, UINT flags, bool wide)
 {
     UINT type = flags & 0xF;
@@ -290,21 +342,47 @@ static BOOL draw_state(HDC dc, HBRUSH br, drawstate_cb fn, LPARAM l, WPARAM wp, 
         color_text(dc, x, y, (LPCWSTR)w.c_str(), (int)w.size(), color, prefix, cx, cy);
         return TRUE;
     }
-    if (type == DST_ICON) {   /* at the icon's own size: cx/cy only size the state (Windows, Wine cursoricon.c tests) */
-        return api<BOOL (WINAPI *)(HDC, int, int, HANDLE, int, int, UINT, HBRUSH, UINT)>("user32", "DrawIconEx")(dc, x, y, (HANDLE)l, 0, 0, 0, nullptr, 3 /* DI_NORMAL */);
+    bool normal = !(flags & (DSS_UNION | DSS_DISABLED | DSS_DEFAULT | DSS_MONO));
+    if (type == DST_ICON) {
+        /* TRUE whatever happens, NULL/invalid icon or DC too (Win11 26100). DSS_NORMAL draws at the icon's own size:
+         * cx/cy only size the state mask (Windows, Wine cursoricon.c tests). */
+        auto die = api<BOOL (WINAPI *)(HDC, int, int, HANDLE, int, int, UINT, HBRUSH, UINT)>("user32", "DrawIconEx");
+        if (normal) { die(dc, x, y, (HANDLE)l, 0, 0, 0, nullptr, 3 /* DI_NORMAL */); return TRUE; }
+        if (!cx || !cy) {
+            struct { BOOL icon; DWORD hx, hy; HANDLE mask, color; } ii = {};
+            struct { LONG type, w, h, wb; WORD planes, bpp; void *bits; } bm = {};
+            if (l && api<BOOL (WINAPI *)(HANDLE, void *)>("user32", "GetIconInfo")((HANDLE)l, &ii)) {
+                auto gob = api<int (WINAPI *)(HANDLE, int, void *)>("gdi32", "GetObjectW");
+                auto del = api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject");
+                if (gob(ii.color ? ii.color : ii.mask, sizeof bm, &bm) && !ii.color) bm.h /= 2;   /* AND over XOR */
+                if (ii.mask) del(ii.mask);
+                if (ii.color) del(ii.color);
+            }
+            if (!cx) cx = bm.w;
+            if (!cy) cy = bm.h;
+        }
+        draw_state_masked(dc, br, x, y, cx, cy, flags, [&](HDC m) { return die(m, 0, 0, (HANDLE)l, 0, 0, 0, nullptr, 3); });   /* no icon drawn: no state blit */
+        return TRUE;
     }
     if (type == DST_BITMAP) {
-        HDC mem = api<HDC (WINAPI *)(HDC)>("gdi32", "CreateCompatibleDC")(dc);
-        if (!mem) return FALSE;
-        HANDLE old = api<HANDLE (WINAPI *)(HDC, HANDLE)>("gdi32", "SelectObject")(mem, (HANDLE)l);
         if (!cx || !cy) {
             struct { LONG type, w, h, wb; WORD planes, bpp; void *bits; } bm = {};
             if (api<int (WINAPI *)(HANDLE, int, void *)>("gdi32", "GetObjectW")((HANDLE)l, sizeof bm, &bm)) { if (!cx) cx = bm.w; if (!cy) cy = bm.h; }
         }
-        BOOL r = api<BOOL (WINAPI *)(HDC, int, int, int, int, HDC, int, int, DWORD)>("gdi32", "BitBlt")(dc, x, y, cx, cy, mem, 0, 0, 0x00CC0020 /* SRCCOPY */);
-        api<HANDLE (WINAPI *)(HDC, HANDLE)>("gdi32", "SelectObject")(mem, old);
-        api<BOOL (WINAPI *)(HDC)>("gdi32", "DeleteDC")(mem);
-        return r;
+        auto jam = [&](HDC to, int px, int py) {
+            HDC mem = api<HDC (WINAPI *)(HDC)>("gdi32", "CreateCompatibleDC")(dc);
+            if (!mem) return FALSE;
+            HANDLE old = api<HANDLE (WINAPI *)(HDC, HANDLE)>("gdi32", "SelectObject")(mem, (HANDLE)l);
+            if (!old) {   /* NULL/invalid/already selected: no stock 1x1 blit */
+                api<BOOL (WINAPI *)(HDC)>("gdi32", "DeleteDC")(mem);
+                return FALSE;
+            }
+            BOOL r = api<BOOL (WINAPI *)(HDC, int, int, int, int, HDC, int, int, DWORD)>("gdi32", "BitBlt")(to, px, py, cx, cy, mem, 0, 0, 0x00CC0020 /* SRCCOPY */);
+            api<HANDLE (WINAPI *)(HDC, HANDLE)>("gdi32", "SelectObject")(mem, old);
+            api<BOOL (WINAPI *)(HDC)>("gdi32", "DeleteDC")(mem);
+            return r;
+        };
+        return normal ? jam(dc, x, y) : draw_state_masked(dc, br, x, y, cx, cy, flags, [&](HDC m) { return jam(m, 0, 0); });
     }
     if (type == DST_COMPLEX) {
         if (!cx && !cy) return TRUE;
@@ -313,6 +391,7 @@ static BOOL draw_state(HDC dc, HBRUSH br, drawstate_cb fn, LPARAM l, WPARAM wp, 
             tt_set_last_error(6 /* ERROR_INVALID_HANDLE */);
             return FALSE;
         }
+        if (!normal) return draw_state_masked(dc, br, x, y, cx, cy, flags, [&](HDC m) { return fn(m, l, wp, cx, cy); });
         auto save = api<int (WINAPI *)(HDC)>("gdi32", "SaveDC"); auto restore = api<BOOL (WINAPI *)(HDC, int)>("gdi32", "RestoreDC");
         auto org = api<BOOL (WINAPI *)(HDC, int, int, POINT *)>("gdi32", "OffsetViewportOrgEx");
         int s = save(dc);

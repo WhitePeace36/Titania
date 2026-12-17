@@ -957,10 +957,12 @@ static WINAPI const WCHAR *const *tt_uxtheme_ord100_GetImmersiveColorNamedTypeBy
     if (index >= sizeof(k_imm_names) / sizeof(k_imm_names[0])) return nullptr;
     return &k_imm_names[index];
 }
-/* QueryThemeServices (#1): QTS_AVAILABLE | QTS_RUNNING, visual styles are always on (IsThemeActive) */
-static WINAPI DWORD tt_QueryThemeServices(void) { return 3; }
+/* QueryThemeServices (#1): QTS_AVAILABLE | QTS_RUNNING, visual styles are always on (IsThemeActive); the Win11 26100
+ * i386 (WOW64) build reports 0 (live sweep85 oracle) */
+static WINAPI DWORD tt_QueryThemeServices(void) { return TT_64 ? 3 : 0; }
 /* RefreshImmersiveColorPolicyState (#104): drop the cached color set so the next query reads the settings again */
 static WINAPI void tt_RefreshImmersiveColorPolicyState(void) { __atomic_store_n(&g_immersive_color_set_loaded, 0, __ATOMIC_RELEASE); }
+#if !TT_64   /* Win11 26100 x64 uxtheme has no ordinal 29 (GetProcAddress fails, live sweep85 oracle) */
 /* CheckThemeSignature (#29): S_OK for a visual style file (a PE image with a 2-byte PACKTHEM_VERSION 1 resource,
  * as OpenThemeFile requires); the load error for a file that cannot be loaded, ERROR_BAD_FORMAT otherwise.
  * shortcut: Microsoft's Authenticode signature on the file is not verified; add WinVerifyTrust if a program
@@ -986,6 +988,8 @@ static WINAPI HRESULT tt_CheckThemeSignature(const WCHAR *file)
     unload(h);
     return hr;
 }
+TT_EXPORTS("uxtheme", uxtheme_ext_x86, TT_X(CheckThemeSignature))
+#endif
 static WINAPI DWORD tt_uxtheme_ord_zero(void) { return 0; }
 static WINAPI HRESULT tt_uxtheme_ord_stub(void) { return E_NOTIMPL; }
 static WINAPI HRESULT tt_uxtheme_ord_stub1(ULONG_PTR) { return E_NOTIMPL; }
@@ -1198,7 +1202,7 @@ TT_EXPORTS("uxtheme", uxtheme_ext,
     TT_X(GetUserColorPreference),
     TT_X(GetColorFromPreference),
     TT_X(ThemeInitApiHook),
-    TT_X(QueryThemeServices), TT_X(CheckThemeSignature), TT_X(RefreshImmersiveColorPolicyState),
+    TT_X(QueryThemeServices), TT_X(RefreshImmersiveColorPolicyState),
     TT_X(DllCanUnloadNow),
     TT_X(DllGetClassObject),
     TT_X(DllGetActivationFactory),
