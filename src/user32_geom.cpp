@@ -2,6 +2,7 @@
 #include "user32_internal.h"
 
 void tt_wl_sync_gl_children(struct tt_wl_window *ww);
+bool tt_menu_valid(HMENU h);
 extern "C" void tt_user32_send_windowposchanged(tt_window *w, UINT flags);
 extern "C" void tt_gdi_window_resized(HWND hwnd);
 static struct tt_wl_window *gl_ancestor_wl(tt_window *w)
@@ -971,8 +972,7 @@ LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool unicode, u
         w->owner = (HWND)v; tt_wlhints_owner_changed(w); break;
     case GWL_ID: {
         /* a top-level window's ID slot holds its menu: a value that is no menu fails (Win11 26100) */
-        extern bool tt_menu_valid(HMENU h);
-        if (v && !tt_is_child(w) && !tt_menu_valid((HMENU)v)) { tt_set_last_error(1401 /* ERROR_INVALID_MENU_HANDLE */); return 0; }
+        if (v && !tt_is_child(w) && !::tt_menu_valid((HMENU)v)) { tt_set_last_error(1401 /* ERROR_INVALID_MENU_HANDLE */); return 0; }
         w->id = v; break;
     }
     case GWL_STYLE: {
