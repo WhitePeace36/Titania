@@ -1,7 +1,8 @@
 /*
  * uxtheme_ext.cpp: additional Visual Styles (uxtheme.dll) exports — theme property queries,
  * system theme metrics/fonts/brushes, edge/icon drawing, background extent/region/hit-testing,
- * theme attributes, and immersive color set queries (ordinals 95 and 98).
+ * theme attributes, immersive color set queries (ordinals 95 and 98) and theme service state (QueryThemeServices,
+ * CheckThemeSignature, RefreshImmersiveColorPolicyState).
  */
 #include "titania.h"
 #include "user.h"
@@ -956,6 +957,35 @@ static WINAPI const WCHAR *const *tt_uxtheme_ord100_GetImmersiveColorNamedTypeBy
     if (index >= sizeof(k_imm_names) / sizeof(k_imm_names[0])) return nullptr;
     return &k_imm_names[index];
 }
+/* QueryThemeServices (#1): QTS_AVAILABLE | QTS_RUNNING, visual styles are always on (IsThemeActive) */
+static WINAPI DWORD tt_QueryThemeServices(void) { return 3; }
+/* RefreshImmersiveColorPolicyState (#104): drop the cached color set so the next query reads the settings again */
+static WINAPI void tt_RefreshImmersiveColorPolicyState(void) { __atomic_store_n(&g_immersive_color_set_loaded, 0, __ATOMIC_RELEASE); }
+/* CheckThemeSignature (#29): S_OK for a visual style file (a PE image with a 2-byte PACKTHEM_VERSION 1 resource,
+ * as OpenThemeFile requires); the load error for a file that cannot be loaded, ERROR_BAD_FORMAT otherwise.
+ * shortcut: Microsoft's Authenticode signature on the file is not verified; add WinVerifyTrust if a program
+ * relies on third-party styles being refused. */
+static WINAPI HRESULT tt_CheckThemeSignature(const WCHAR *file)
+{
+    if (!file || !tt_safe_cwcsnlen(file, 32768, nullptr)) return UX_E_INVALIDARG;
+    static void *s_load, *s_find, *s_size, *s_res, *s_free;
+    auto load = (HMODULE (WINAPI *)(const WCHAR *, HANDLE, DWORD))tt_cached_builtin(&s_load, "kernel32", "LoadLibraryExW");
+    auto find = (HANDLE (WINAPI *)(HMODULE, const WCHAR *, const WCHAR *))tt_cached_builtin(&s_find, "kernel32", "FindResourceW");
+    auto size = (DWORD (WINAPI *)(HMODULE, HANDLE))tt_cached_builtin(&s_size, "kernel32", "SizeofResource");
+    auto res = (HANDLE (WINAPI *)(HMODULE, HANDLE))tt_cached_builtin(&s_res, "kernel32", "LoadResource");
+    auto unload = (BOOL (WINAPI *)(HMODULE))tt_cached_builtin(&s_free, "kernel32", "FreeLibrary");
+    if (!load || !find || !size || !res || !unload) return E_NOTIMPL;
+    HMODULE h = load(file, nullptr, 0x2 /* LOAD_LIBRARY_AS_DATAFILE */);
+    if (!h) {
+        DWORD e = tt_get_last_error();
+        return e ? (HRESULT)(0x80070000u | (e & 0xFFFF)) : UX_E_INVALIDARG;
+    }
+    HRESULT hr = (HRESULT)0x8007000Bu;   /* HRESULT_FROM_WIN32(ERROR_BAD_FORMAT) */
+    HANDLE r = find(h, (const WCHAR *)(ULONG_PTR)1, (const WCHAR *)u"PACKTHEM_VERSION");
+    if (r && size(h, r) == 2 && res(h, r)) hr = UX_S_OK;
+    unload(h);
+    return hr;
+}
 static WINAPI DWORD tt_uxtheme_ord_zero(void) { return 0; }
 static WINAPI HRESULT tt_uxtheme_ord_stub(void) { return E_NOTIMPL; }
 static WINAPI HRESULT tt_uxtheme_ord_stub1(ULONG_PTR) { return E_NOTIMPL; }
@@ -1168,10 +1198,11 @@ TT_EXPORTS("uxtheme", uxtheme_ext,
     TT_X(GetUserColorPreference),
     TT_X(GetColorFromPreference),
     TT_X(ThemeInitApiHook),
+    TT_X(QueryThemeServices), TT_X(CheckThemeSignature), TT_X(RefreshImmersiveColorPolicyState),
     TT_X(DllCanUnloadNow),
     TT_X(DllGetClassObject),
     TT_X(DllGetActivationFactory),
-    { "#1", (void *)tt_uxtheme_ord_zero }, { "#2", (void *)tt_uxtheme_ord_stub5 }, { "#3", (void *)tt_uxtheme_ord_stub1 },
+    { "#2", (void *)tt_uxtheme_ord_stub5 }, { "#3", (void *)tt_uxtheme_ord_stub1 },
     { "#4", (void *)tt_uxtheme_ord_stub3 }, { "#7", (void *)tt_uxtheme_ord_stub5 }, { "#8", (void *)tt_uxtheme_ord_stub3 },
     { "#9", (void *)tt_uxtheme_ord_stub4 }, { "#10", (void *)tt_uxtheme_ord_stub4 }, { "#11", (void *)tt_uxtheme_ord_stub4 },
     { "#13", (void *)tt_uxtheme_ord_stub }, { "#14", (void *)tt_uxtheme_ord_stub }, { "#15", (void *)tt_uxtheme_ord_stub },
@@ -1179,7 +1210,7 @@ TT_EXPORTS("uxtheme", uxtheme_ext,
     { "#19", (void *)tt_uxtheme_ord_stub }, { "#20", (void *)tt_uxtheme_ord_stub }, { "#21", (void *)tt_uxtheme_ord_stub },
     { "#22", (void *)tt_uxtheme_ord_stub }, { "#23", (void *)tt_uxtheme_ord_stub }, { "#24", (void *)tt_uxtheme_ord_zero },
     { "#25", (void *)tt_uxtheme_ord_stub }, { "#26", (void *)tt_uxtheme_ord_stub }, { "#27", (void *)tt_uxtheme_ord_stub },
-    { "#28", (void *)tt_uxtheme_ord_stub }, { "#29", (void *)tt_uxtheme_ord_stub1 }, { "#30", (void *)tt_uxtheme_ord_stub },
+    { "#28", (void *)tt_uxtheme_ord_stub }, { "#30", (void *)tt_uxtheme_ord_stub },
     { "#31", (void *)tt_uxtheme_ord_stub }, { "#32", (void *)tt_uxtheme_ord_stub }, { "#33", (void *)tt_uxtheme_ord_stub },
     { "#34", (void *)tt_uxtheme_ord_zero }, { "#35", (void *)tt_uxtheme_ord_zero }, { "#36", (void *)tt_uxtheme_ord_stub },
     { "#43", (void *)tt_uxtheme_ord_zero }, { "#44", (void *)tt_uxtheme_ord_zero }, { "#45", (void *)tt_uxtheme_ord_zero },
@@ -1198,7 +1229,7 @@ TT_EXPORTS("uxtheme", uxtheme_ext,
     { "#94", (void *)tt_uxtheme_ord94_GetImmersiveColorSetCount },
     { "#96", (void *)tt_uxtheme_ord96_GetImmersiveColorTypeFromName }, { "#97", (void *)tt_uxtheme_ord_stub }, { "#99", (void *)tt_uxtheme_ord_stub },
     { "#100", (void *)tt_uxtheme_ord100_GetImmersiveColorNamedTypeByIndex }, { "#101", (void *)tt_uxtheme_ord_stub }, { "#102", (void *)tt_uxtheme_ord_stub },
-    { "#104", (void *)tt_uxtheme_ord_stub }, { "#105", (void *)tt_uxtheme_ord_stub }, { "#106", (void *)tt_uxtheme_ord_stub },
+    { "#105", (void *)tt_uxtheme_ord_stub }, { "#106", (void *)tt_uxtheme_ord_stub },
     { "#107", (void *)tt_uxtheme_ord_stub }, { "#108", (void *)tt_uxtheme_ord_stub }, { "#109", (void *)tt_uxtheme_ord_stub },
     { "#110", (void *)tt_uxtheme_ord_stub }, { "#111", (void *)tt_uxtheme_ord_stub }, { "#112", (void *)tt_uxtheme_ord_stub },
     { "#113", (void *)tt_uxtheme_ord_stub }, { "#115", (void *)tt_uxtheme_ord_stub }, { "#116", (void *)tt_uxtheme_ord_stub },

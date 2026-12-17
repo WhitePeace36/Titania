@@ -423,13 +423,11 @@ static WINAPI HRESULT tt_shlwapi_ord_stub1(ULONG_PTR) { return E_NOTIMPL; }
 static WINAPI HRESULT tt_shlwapi_ord_stub2(ULONG_PTR, ULONG_PTR) { return E_NOTIMPL; }
 static WINAPI HRESULT tt_shlwapi_ord_stub3(ULONG_PTR, ULONG_PTR, ULONG_PTR) { return E_NOTIMPL; }
 static WINAPI HRESULT tt_shlwapi_ord_stub4(ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR) { return E_NOTIMPL; }
-static WINAPI HRESULT tt_shlwapi_ord_stub5(ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR) { return E_NOTIMPL; }
 static WINAPI HRESULT tt_shlwapi_ord_stub6(ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR) { return E_NOTIMPL; }
 static WINAPI HRESULT tt_shlwapi_ord_stub7(ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR) { return E_NOTIMPL; }
 static WINAPI ULONG_PTR tt_shlwapi_ord_zero1(ULONG_PTR) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return 0; }
 static WINAPI ULONG_PTR tt_shlwapi_ord_zero4(ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return 0; }
 static WINAPI ULONG_PTR tt_shlwapi_ord_zero5(ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return 0; }
-static WINAPI ULONG_PTR tt_shlwapi_ord_zero7(ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return 0; }
 static WINAPI ULONG_PTR tt_shlwapi_ord_zero8(ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return 0; }
 
 struct IShellFolder_ord404 {
@@ -559,8 +557,8 @@ TT_EXPORTS("shlwapi", shlwapi_misc,
     TT_X(SHCreateThreadRef), TT_X(SHGetThreadRef), TT_X(SHSetThreadRef), TT_X(SHReleaseThreadRef),
     { "_SHGetInstanceExplorer", (void *)tt_GetProcessReference },
     { "#13", (void *)tt_shlwapi_ord_stub2 }, TT_X(GetStringType3ExW), { "#35", (void *)tt_GetStringType3ExW },
-    TT_X(CompareStringAltW), { "#159", (void *)tt_CompareStringAltW }, { "#186", (void *)tt_shlwapi_ord_zero5 }, { "#190", (void *)tt_shlwapi_ord_stub5 },
-    { "#195", (void *)tt_shlwapi_ord_stub2 }, { "#196", (void *)tt_shlwapi_ord_zero4 }, { "#200", (void *)tt_shlwapi_ord_stub6 },
+    TT_X(CompareStringAltW), { "#159", (void *)tt_CompareStringAltW },
+    { "#196", (void *)tt_shlwapi_ord_zero4 }, { "#200", (void *)tt_shlwapi_ord_stub6 },
     { "#201", (void *)tt_shlwapi_ord_stub7 }, { "#202", (void *)tt_shlwapi_ord_stub3 }, { "#207", (void *)tt_shlwapi_ord_stub },
     { "#226", (void *)tt_shlwapi_ord_stub }, { "#227", (void *)tt_shlwapi_ord_stub }, { "#228", (void *)tt_shlwapi_ord_stub },
     { "#229", (void *)tt_shlwapi_ord_stub }, { "#230", (void *)tt_shlwapi_ord_stub }, { "#231", (void *)tt_shlwapi_ord_zero8 },
@@ -568,15 +566,14 @@ TT_EXPORTS("shlwapi", shlwapi_misc,
     { "#235", (void *)tt_shlwapi_ord_stub }, { "#245", (void *)tt_shlwapi_ord_stub4 }, { "#246", (void *)tt_shlwapi_ord_stub },
     { "#247", (void *)tt_shlwapi_ord_stub1 }, { "#248", (void *)tt_shlwapi_ord_stub }, { "#249", (void *)tt_shlwapi_ord_stub3 },
     { "#251", (void *)tt_shlwapi_ord_stub }, { "#252", (void *)tt_shlwapi_ord_zero1 }, { "#253", (void *)tt_shlwapi_ord_stub },
-    { "#254", (void *)tt_shlwapi_ord_stub }, { "#255", (void *)tt_shlwapi_ord_stub }, { "#258", (void *)tt_shlwapi_ord_stub },
-    { "#259", (void *)tt_shlwapi_ord_stub }, { "#261", (void *)tt_shlwapi_ord_stub }, { "#262", (void *)tt_shlwapi_ord_stub },
-    { "#264", (void *)tt_shlwapi_ord_stub }, { "#265", (void *)tt_shlwapi_ord_stub }, { "#272", (void *)tt_shlwapi_ord_stub },
+    { "#254", (void *)tt_shlwapi_ord_stub }, { "#255", (void *)tt_shlwapi_ord_stub },
+    { "#272", (void *)tt_shlwapi_ord_stub },
     { "#273", (void *)tt_shlwapi_ord_stub }, { "#274", (void *)tt_shlwapi_ord_stub }, { "#275", (void *)tt_shlwapi_ord_stub },
-    { "#277", (void *)tt_shlwapi_ord_stub }, { "#279", (void *)tt_shlwapi_ord_stub3 }, { "#288", (void *)tt_shlwapi_ord_stub },
-    { "#290", (void *)tt_shlwapi_ord_stub }, { "#291", (void *)tt_shlwapi_ord_zero7 }, { "#292", (void *)tt_shlwapi_ord_zero7 },
+    { "#277", (void *)tt_shlwapi_ord_stub }, { "#288", (void *)tt_shlwapi_ord_stub },
+    { "#290", (void *)tt_shlwapi_ord_stub },
     { "#293", (void *)tt_shlwapi_ord_stub }, { "#296", (void *)tt_shlwapi_ord_stub }, { "#297", (void *)tt_shlwapi_ord_stub },
     { "#316", (void *)tt_shlwapi_ord_stub }, { "#317", (void *)tt_shlwapi_ord_stub }, { "#348", (void *)tt_shlwapi_ord_stub },
-    { "#349", (void *)tt_shlwapi_ord_stub }, { "#363", (void *)tt_shlwapi_ord_stub4 }, { "#374", (void *)tt_shlwapi_ord_stub },
+    { "#349", (void *)tt_shlwapi_ord_stub }, { "#374", (void *)tt_shlwapi_ord_stub },
     { "#375", (void *)tt_shlwapi_ord_stub }, { "#381", (void *)tt_shlwapi_ord_stub }, { "#383", (void *)tt_shlwapi_ord_stub },
     { "#384", (void *)tt_shlwapi_ord_stub }, { "#385", (void *)tt_shlwapi_ord_stub }, { "#386", (void *)tt_shlwapi_ord_stub },
     { "#387", (void *)tt_shlwapi_ord_stub }, { "#395", (void *)tt_shlwapi_ord_stub }, { "#396", (void *)tt_shlwapi_ord_stub },

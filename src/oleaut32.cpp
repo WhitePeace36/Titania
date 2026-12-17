@@ -77,9 +77,24 @@ extern "C" WINAPI BSTR tt_SysAllocStringLen(const WCHAR *s, UINT n)
     return tt_SysAllocStringByteLen((const char *)s, n * 2);
 }
 extern "C" WINAPI BSTR tt_SysAllocString(const WCHAR *s) { return s ? tt_SysAllocStringLen(s, (UINT)tt_wcslen(s)) : NULL; }
+/* SysAddRefString pins: a pinned string's SysFreeString is deferred to the SysReleaseString that unpins it
+ * (Windows 10+). The count of pinned strings keeps SysFreeString at one load when nothing is pinned. */
+struct BstrPin { uint32_t refs; bool freed; };
+static pthread_mutex_t g_bstr_pin_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<const void *, BstrPin> g_bstr_pins;
+static int g_bstr_pinned;
+static bool bstr_defer_free(BSTR s)
+{
+    tt::ScopedLock l(g_bstr_pin_lock);
+    auto it = g_bstr_pins.find(s);
+    if (it == g_bstr_pins.end()) return false;
+    it->second.freed = true;
+    return true;
+}
 extern "C" WINAPI void tt_SysFreeString(BSTR s)
 {
     if (!s) return;
+    if (__atomic_load_n(&g_bstr_pinned, __ATOMIC_ACQUIRE) && bstr_defer_free(s)) return;
     uint8_t *base = (uint8_t *)s - BSTR_HDR;
     if (bstr_cache_enabled()) {
         size_t hsz = tt_heap_size(base);
@@ -115,8 +130,30 @@ static WINAPI INT tt_SysReAllocStringLen(BSTR *old, const WCHAR *s, UINT n)
     return TRUE;
 }
 static WINAPI INT tt_SysReAllocString(BSTR *old, const WCHAR *s) { return tt_SysReAllocStringLen(old, s, s ? (UINT)tt_wcslen(s) : 0); }
-static WINAPI HRESULT tt_SysAddRefString(BSTR s) { (void)s; return S_OK; }
-static WINAPI void tt_SysReleaseString(BSTR s) { (void)s; }
+static WINAPI HRESULT tt_SysAddRefString(BSTR s)
+{
+    if (!s) return E_INVALIDARG;
+    tt::ScopedLock l(g_bstr_pin_lock);
+    BstrPin &p = g_bstr_pins[s];
+    if (p.refs == UINT32_MAX) return (HRESULT)0x8000FFFF; /* E_UNEXPECTED */
+    if (!p.refs++) __atomic_add_fetch(&g_bstr_pinned, 1, __ATOMIC_RELEASE);
+    return S_OK;
+}
+static WINAPI void tt_SysReleaseString(BSTR s)
+{
+    if (!s) return;
+    bool free_now = false;
+    {
+        tt::ScopedLock l(g_bstr_pin_lock);
+        auto it = g_bstr_pins.find(s);
+        if (it == g_bstr_pins.end()) return;   /* not pinned: nothing to release */
+        if (--it->second.refs) return;
+        free_now = it->second.freed;
+        g_bstr_pins.erase(it);
+        __atomic_sub_fetch(&g_bstr_pinned, 1, __ATOMIC_RELEASE);
+    }
+    if (free_now) tt_SysFreeString(s);
+}
 
 static BSTR bstr_from_utf8(const char *s) { WCHAR *w = tt_u2w(s, -1); BSTR b = tt_SysAllocString(w); free(w); return b; }
 

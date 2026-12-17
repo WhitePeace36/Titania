@@ -379,7 +379,94 @@ static WINAPI HRESULT tt_SHPropertyBag_ReadLONG(IUnknown *bag, const WCHAR *name
     return hr;
 }
 
+/* SHSimulateDrop (#186): a drop without dragging. DragEnter with the effects allowed (link, move, copy unless
+ * given), then Drop when the target accepts one (its HRESULT is the result, as Windows'), else DragLeave and TRUE */
+namespace { struct POINTL_ { LONG x, y; }; }
+static WINAPI BOOL tt_SHSimulateDrop(void *target, void *data, DWORD keys, const POINTL_ *pt, DWORD *effect)
+{
+    if (!target) return FALSE;
+    if ((pt && !tt_mem_readable(pt, sizeof *pt)) || (effect && !tt_mem_writable(effect, sizeof *effect))) return FALSE;
+    POINTL_ at = pt ? *pt : POINTL_{ 0, 0 };
+    DWORD own = 1 | 2 | 4;   /* DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK */
+    DWORD *e = effect ? effect : &own;
+    call<HRESULT>(target, 3 /* IDropTarget::DragEnter */, data, keys, at, e);
+    if (*e) return (BOOL)call<HRESULT>(target, 6 /* Drop */, data, keys, at, e);
+    call<HRESULT>(target, 5 /* DragLeave */);
+    return TRUE;
+}
+
+/* IUnknown_HandleIRestrict (#190): IRestrict::IsRestricted of the object's restriction handler service */
+namespace {
+TT_GUID(SID_SRestrictionHandler_, 0xd12f26b2, 0xd90a, 0x11d0, 0x83, 0x0d, 0x00, 0xaa, 0x00, 0x5b, 0x43, 0x83);
+TT_GUID(IID_IRestrict_, 0xd12f26b1, 0xd90a, 0x11d0, 0x83, 0x0d, 0x00, 0xaa, 0x00, 0x5b, 0x43, 0x83);
+}
+static WINAPI HRESULT tt_IUnknown_HandleIRestrict(IUnknown *obj, const GUID *id, DWORD action, VARIANT *args, DWORD *result)
+{
+    if (!obj || !result || !tt_mem_writable(result, sizeof *result)) return E_INVALIDARG;
+    void *r = nullptr;
+    HRESULT hr = tt_IUnknown_QueryService(obj, &SID_SRestrictionHandler_, &IID_IRestrict_, &r);
+    if (failed(hr) || !r) return failed(hr) ? hr : E_NOINTERFACE;
+    hr = call<HRESULT>(r, 3 /* IsRestricted */, id, action, args, result);
+    ((IUnknown *)r)->Release();
+    return hr;
+}
+
+/* SHIsExpandableFolder (#195): S_OK when the item's IQueryInfo reports QIF_DONTEXPANDFOLDER's opposite (flag 2,
+ * "expandable"), S_FALSE when it has no IQueryInfo or not the flag */
+namespace {
+TT_GUID(IID_IQueryInfo_, 0x00021500, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IContextMenu_, 0x000214e4, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+}
+static WINAPI HRESULT tt_SHIsExpandableFolder(void *folder, const void *pidl)
+{
+    if (!folder || !pidl) return E_INVALIDARG;
+    void *qi = nullptr;
+    if (failed(call<HRESULT>(folder, 10 /* IShellFolder::GetUIObjectOf */, (HWND)nullptr, (UINT)1, &pidl, &IID_IQueryInfo_,
+                             (UINT *)nullptr, &qi)) || !qi)
+        return S_FALSE;
+    DWORD flags = 0;
+    HRESULT hr = call<HRESULT>(qi, 4 /* IQueryInfo::GetInfoFlags */, &flags);
+    ((IUnknown *)qi)->Release();
+    return failed(hr) ? hr : (flags & 2) ? S_OK : S_FALSE;
+}
+
+/* SHInvokeCommand (#363): InvokeCommand on the item's context menu. The verb is a string, an integer verb (the
+ * command's offset, as InvokeCommand takes it), or NULL: the menu's default item (CMF_DEFAULTONLY), whose menu ID
+ * minus the first ID (1) is its offset (Wine passes the ID itself, one too high). No default item: E_FAIL. */
+namespace { struct CMINVOKECOMMANDINFO_ { DWORD cbSize, fMask; HWND hwnd; const char *verb, *params, *dir; int show; DWORD hotkey; HANDLE icon; }; }
+static WINAPI HRESULT tt_SHInvokeCommand(HWND hwnd, void *folder, const void *pidl, const char *verb)
+{
+    if (!folder) return E_FAIL;
+    if ((ULONG_PTR)verb >> 16 && !tt_safe_cstrnlen(verb, 4096, nullptr)) return E_INVALIDARG;
+    void *cm = nullptr;
+    HRESULT hr = call<HRESULT>(folder, 10 /* GetUIObjectOf */, hwnd, (UINT)1, &pidl, &IID_IContextMenu_, (UINT *)nullptr, &cm);
+    if (failed(hr) || !cm) return failed(hr) ? hr : E_FAIL;
+    HMENU menu = SHL_API("user32", CreatePopupMenu, HMENU)();
+    if (!menu) hr = E_OUTOFMEMORY;
+    else {
+        hr = call<HRESULT>(cm, 3 /* QueryContextMenu */, menu, (UINT)0, (UINT)1, (UINT)0x7FFF, (UINT)(verb ? 0 /* CMF_NORMAL */ : 1 /* CMF_DEFAULTONLY */));
+        if (!failed(hr)) {
+            UINT id = verb ? 0 : SHL_API("user32", GetMenuDefaultItem, UINT, HMENU, UINT, UINT)(menu, 0, 0);
+            if (!verb && (id == (UINT)-1 || id == 0)) hr = E_FAIL;
+            else {
+                CMINVOKECOMMANDINFO_ ici = {};
+                ici.cbSize = sizeof ici;
+                ici.fMask = 0x00100000;   /* CMIC_MASK_ASYNCOK */
+                ici.hwnd = hwnd;
+                ici.verb = verb ? verb : (const char *)(ULONG_PTR)(id - 1);
+                ici.show = 1;   /* SW_SHOWNORMAL */
+                hr = call<HRESULT>(cm, 4 /* InvokeCommand */, &ici);
+            }
+        }
+        SHL_API("user32", DestroyMenu, BOOL, HMENU)(menu);
+    }
+    ((IUnknown *)cm)->Release();
+    return hr;
+}
+static WINAPI HRESULT tt_SHInvokeDefaultCommand(HWND hwnd, void *folder, const void *pidl) { return tt_SHInvokeCommand(hwnd, folder, pidl, nullptr); }
+
 TT_EXPORTS("shlwapi", shlwapi_com,
+    TT_X(SHSimulateDrop), TT_X(IUnknown_HandleIRestrict), TT_X(SHIsExpandableFolder), TT_X(SHInvokeCommand), TT_X(SHInvokeDefaultCommand),
     TT_X(IUnknown_AtomicRelease), TT_X(IUnknown_Set), TT_X(IUnknown_SetSite), TT_X(IUnknown_GetSite), TT_X(IUnknown_QueryService),
     TT_X(IUnknown_QueryServiceForWebBrowserApp), TT_X(IUnknown_QueryServiceExec), TT_X(IUnknown_ProfferService), TT_X(IUnknown_GetWindow),
     TT_X(IUnknown_EnableModeless), TT_X(IUnknown_GetClassID), TT_X(IUnknown_Exec), TT_X(IUnknown_QueryStatus), TT_X(IUnknown_UIActivateIO),

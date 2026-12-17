@@ -5447,9 +5447,116 @@ static WINAPI LRESULT tt_SetPathWordBreakProc(HWND hwnd, BOOL set)
     return send ? send(hwnd, 0x00D0 /* EM_SETWORDBREAKPROC */, 0, set ? (LPARAM)tt_path_word_break : 0) : 0;
 }
 
+/* SmoothScrollWindow (#382): ScrollWindowEx (or the caller's scroll function with SSIF_SCROLLPROC, x2 bit 0)
+ * with the structure's arguments; the update rectangle is emptied first. A wrong dwSize fails.
+ * shortcut: one jump instead of the stepped animation of the SmoothScroll setting (the end state and the
+ * update area are the same); animate with stepinterval/dx_step/dy_step if a program depends on it. */
+struct SMOOTHSCROLLSTRUCT_ {
+    DWORD dwSize, x2; HWND hwnd; int dx, dy; const RECT *scroll, *clip; HANDLE hrgnupdate; RECT *update;
+    DWORD flags, stepinterval, dx_step, dy_step;
+    int (WINAPI *scrollfun)(HWND, int, int, const RECT *, const RECT *, HANDLE, RECT *, UINT);
+};
+static_assert(sizeof(SMOOTHSCROLLSTRUCT_) == (sizeof(void *) == 8 ? 80 : 56), "SMOOTHSCROLLSTRUCT size");
+static WINAPI BOOL tt_SmoothScrollWindow(const SMOOTHSCROLLSTRUCT_ *s)
+{
+    SMOOTHSCROLLSTRUCT_ ss;
+    if (!s || !tt_mem_readable(s, sizeof ss)) return FALSE;
+    memcpy(&ss, s, sizeof ss);
+    if (ss.dwSize != sizeof ss) return FALSE;
+    RECT local;
+    RECT *upd = ss.update ? ss.update : &local;
+    if (!tt_mem_writable(upd, sizeof *upd)) return FALSE;
+    memset(upd, 0, sizeof *upd);
+    UINT fl = ss.flags & 0xFFFF;   /* the SW_* flags; the high word selects animation */
+    if ((ss.x2 & 1) && ss.scrollfun) return ss.scrollfun(ss.hwnd, ss.dx, ss.dy, ss.scroll, ss.clip, ss.hrgnupdate, upd, fl);
+    static auto sw = u32<int (WINAPI *)(HWND, int, int, const RECT *, const RECT *, HANDLE, RECT *, UINT)>("ScrollWindowEx");
+    return sw ? sw(ss.hwnd, ss.dx, ss.dy, ss.scroll, ss.clip, ss.hrgnupdate, upd, fl) : FALSE;
+}
+
+/* MirrorIcon (#414): each icon given is replaced by its left-right mirror image (for a mirrored, RTL DC) and the
+ * original destroyed; color planes keep their alpha (mirrored as 32-bit rows). FALSE when no icon was given or
+ * one could not be mirrored (that one is left as it was). */
+struct ICONINFO_ { BOOL fIcon; DWORD xHotspot, yHotspot; HANDLE hbmMask, hbmColor; };
+struct BMPINFO_ { DWORD sz; LONG w, h; WORD planes, bits; DWORD comp, img; LONG xp, yp; DWORD used, important; };
+/* a bitmap's pixels mirrored: a 32-bit DIB section (color) or a 1-bit bitmap (mask, bits == 1) */
+static HANDLE mirror_bitmap(HANDLE bmp, bool mono)
+{
+    typedef int (WINAPI *gob_t)(HANDLE, int, void *);
+    typedef int (WINAPI *gdib_t)(HDC, HANDLE, UINT, UINT, void *, void *, UINT);
+    typedef HANDLE (WINAPI *cdib_t)(HDC, const void *, UINT, void **, HANDLE, DWORD);
+    typedef HANDLE (WINAPI *cb_t)(int, int, UINT, UINT, const void *);
+    typedef int (WINAPI *sdib_t)(HDC, HANDLE, UINT, UINT, const void *, const void *, UINT);
+    static auto gob = g32<gob_t>("GetObjectW");
+    static auto gdib = g32<gdib_t>("GetDIBits");
+    static auto cdib = g32<cdib_t>("CreateDIBSection");
+    static auto cb = g32<cb_t>("CreateBitmap");
+    static auto sdib = g32<sdib_t>("SetDIBits");
+    static auto ccdc = g32<HDC (WINAPI *)(HDC)>("CreateCompatibleDC");
+    static auto ddc = g32<BOOL (WINAPI *)(HDC)>("DeleteDC");
+    struct { LONG type, w, h, wb; WORD planes, bits; void *bits_ptr; } bm = {};
+    if (!gob || !gdib || !cdib || !cb || !sdib || !ccdc || !ddc || !gob(bmp, sizeof bm, &bm) || bm.w <= 0 || bm.h <= 0) return nullptr;
+    size_t px = 0;
+    if (!tt::checked_mul((size_t)bm.w, (size_t)bm.h, &px) || px > (64u << 20)) return nullptr;
+    std::vector<DWORD> rows(px);
+    struct { BMPINFO_ h; DWORD pal[2]; } bi = {};
+    bi.h.sz = sizeof bi.h; bi.h.w = bm.w; bi.h.h = -bm.h; bi.h.planes = 1; bi.h.bits = 32;
+    HDC dc = ccdc(nullptr);
+    if (!dc) return nullptr;
+    HANDLE out = nullptr;
+    if (gdib(dc, bmp, 0, (UINT)bm.h, rows.data(), &bi, 0 /* DIB_RGB_COLORS */) == bm.h) {
+        for (LONG y = 0; y < bm.h; y++) std::reverse(rows.begin() + (size_t)y * bm.w, rows.begin() + (size_t)(y + 1) * bm.w);
+        if (mono) {
+            out = cb(bm.w, bm.h, 1, 1, nullptr);
+            if (out && sdib(dc, out, 0, (UINT)bm.h, rows.data(), &bi, 0) != bm.h) { g32<BOOL (WINAPI *)(HANDLE)>("DeleteObject")(out); out = nullptr; }
+        } else {
+            void *bits = nullptr;
+            out = cdib(dc, &bi, 0, &bits, nullptr, 0);
+            if (out && bits) memcpy(bits, rows.data(), px * sizeof(DWORD));
+        }
+    }
+    ddc(dc);
+    return out;
+}
+static HICON mirror_icon(HICON icon)
+{
+    static auto gii = u32<BOOL (WINAPI *)(HICON, ICONINFO_ *)>("GetIconInfo");
+    static auto cii = u32<HICON (WINAPI *)(ICONINFO_ *)>("CreateIconIndirect");
+    static auto del = g32<BOOL (WINAPI *)(HANDLE)>("DeleteObject");
+    ICONINFO_ ii = {};
+    if (!gii || !cii || !del || !icon || !gii(icon, &ii)) return nullptr;
+    HICON out = nullptr;
+    ICONINFO_ m = ii;
+    m.hbmMask = mirror_bitmap(ii.hbmMask, true);
+    m.hbmColor = ii.hbmColor ? mirror_bitmap(ii.hbmColor, false) : nullptr;
+    if (m.hbmMask && (!ii.hbmColor || m.hbmColor)) {
+        LONG w = 0;   /* the hot spot moves with the mirror */
+        struct { LONG type, w, h, wb; WORD planes, bits; void *bits_ptr; } bm = {};
+        if (g32<int (WINAPI *)(HANDLE, int, void *)>("GetObjectW")(ii.hbmMask, sizeof bm, &bm)) w = bm.w;
+        if (!ii.fIcon && w > 0 && ii.xHotspot < (DWORD)w) m.xHotspot = (DWORD)w - 1 - ii.xHotspot;
+        out = cii(&m);
+    }
+    for (HANDLE b : { ii.hbmMask, ii.hbmColor, m.hbmMask, m.hbmColor }) if (b) del(b);
+    return out;
+}
+static WINAPI BOOL tt_MirrorIcon(HICON *small_icon, HICON *large_icon)
+{
+    static auto destroy = u32<BOOL (WINAPI *)(HICON)>("DestroyIcon");
+    if (!small_icon && !large_icon) return FALSE;
+    BOOL ok = TRUE;
+    for (HICON *p : { small_icon, large_icon }) {
+        if (!p) continue;
+        HICON old;
+        if (!tt_mem_writable(p, sizeof *p)) { ok = FALSE; continue; }
+        memcpy(&old, p, sizeof old);
+        HICON m = mirror_icon(old);
+        if (!m) { ok = FALSE; continue; }
+        if (destroy) destroy(old);
+        memcpy(p, &m, sizeof m);
+    }
+    return ok;
+}
+
 static WINAPI BOOL tt_comctl32_ord_stub(void) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
-static WINAPI BOOL tt_comctl32_ord_stub1(ULONG_PTR) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
-static WINAPI BOOL tt_comctl32_ord_stub2(ULONG_PTR, ULONG_PTR) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
 
 TT_EXPORTS("comctl32", comctl32,
     TT_X(InitCommonControls), { "#17", (void *)tt_InitCommonControls }, TT_X(InitCommonControlsEx), TT_X(InitMUILanguage), TT_X(GetMUILanguage),
@@ -5491,9 +5598,9 @@ TT_EXPORTS("comctl32", comctl32,
     TT_X(TaskDialogIndirect), TT_X(TaskDialog), { "#344", (void *)tt_TaskDialog }, { "#345", (void *)tt_TaskDialogIndirect },
     { "#163", (void *)tt_comctl32_ord_stub }, { "#164", (void *)tt_comctl32_ord_stub },
     TT_X(SendNotify), { "#341", (void *)tt_SendNotify }, TT_X(SendNotifyEx), { "#342", (void *)tt_SendNotifyEx },
-    { "#382", (void *)tt_comctl32_ord_stub1 }, { "#383", (void *)tt_comctl32_ord_stub },
+    TT_X(SmoothScrollWindow), { "#382", (void *)tt_SmoothScrollWindow }, { "#383", (void *)tt_comctl32_ord_stub },
     TT_X(SetPathWordBreakProc), { "#384", (void *)tt_SetPathWordBreakProc }, { "#389", (void *)tt_comctl32_ord_stub },
-    { "#414", (void *)tt_comctl32_ord_stub2 }, TT_X(DrawTextWrap), { "#415", (void *)tt_DrawTextWrap },
+    TT_X(MirrorIcon), { "#414", (void *)tt_MirrorIcon }, TT_X(DrawTextWrap), { "#415", (void *)tt_DrawTextWrap },
     TT_X(DrawTextExPrivWrap), { "#416", (void *)tt_DrawTextExPrivWrap }, TT_X(ExtTextOutWrap), { "#417", (void *)tt_ExtTextOutWrap },
     TT_X(GetCharWidthWrap), { "#418", (void *)tt_GetCharWidthWrap }, TT_X(GetTextExtentPointWrap), { "#419", (void *)tt_GetTextExtentPointWrap },
     TT_X(GetTextExtentPoint32Wrap), { "#420", (void *)tt_GetTextExtentPoint32Wrap }, TT_X(TextOutWrap), { "#421", (void *)tt_TextOutWrap },

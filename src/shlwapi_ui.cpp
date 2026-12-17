@@ -2,7 +2,7 @@
  * shlwapi window, menu, message box and policy helpers: SHCreateWorkerWindowA/W, SHSetParentHwnd,
  * SHRegisterClassA/W, SHUnregisterClassesA/W, SHIsChildOrSelf, SHPropagateMessage, SHFillRectClr,
  * the menu helpers (SHGetMenuFromID, SHMenuIndexFromID, GetMenuPosFromID, SHRemoveAllSubMenus,
- * SHEnableMenuItem, SHCheckMenuItem, SHLoadMenuPopup), SHMessageBoxCheckA/W, ShellMessageBoxA/W,
+ * SHEnableMenuItem, SHCheckMenuItem, SHLoadMenuPopup), SHMessageBoxCheck(Ex)A/W, ShellMessageBoxA/W,
  * SHGetRestriction/SHRestrictionLookup, SHGetIniStringW/SHSetIniStringW, SHSearchMapInt,
  * SHGetObjectCompatFlags, GetUIVersion, WhichPlatform, SHIsLowMemoryMachine.
  */
@@ -319,8 +319,17 @@ static std::u16string res_or_str(const WCHAR *s)
     if (U32(LoadStringW, int, HINSTANCE, UINT, WCHAR *, int)(exe, (UINT)(ULONG_PTR)s, buf, 1024) <= 0) buf[0] = 0;
     return (const char16_t *)buf;
 }
+/* a guest string argument: NULL, a resource ID, or readable up to its terminator */
+template <class C> static bool str_arg_ok(const C *s, size_t max = 32768)
+{
+    size_t n = 0;
+    return is_intres(s) || (tt_safe_strnlen(s, sizeof(C), max, &n) && n < max);
+}
+/* the registry value name: NULL or a readable string (a resource ID is no name) */
+template <class C> static bool id_arg_ok(const C *s) { return !s || (!is_intres(s) && str_arg_ok(s, 16384)); }
 static WINAPI int tt_SHMessageBoxCheckW(HWND h, const WCHAR *text, const WCHAR *caption, UINT type, int def, const WCHAR *id)
 {
+    if (!str_arg_ok(text) || !str_arg_ok(caption) || !id_arg_ok(id)) return -1;   /* unreadable: no box */
     if (dont_show(id)) return def;
     std::u16string t = res_or_str(text), c = caption ? res_or_str(caption) : u"Error!";
     /* the same policy as MessageBox (review F1): no compositor or TITANIA_MSGBOX=auto -> MessageBox's
@@ -335,9 +344,68 @@ static WINAPI int tt_SHMessageBoxCheckW(HWND h, const WCHAR *text, const WCHAR *
 }
 static WINAPI int tt_SHMessageBoxCheckA(HWND h, const char *text, const char *caption, UINT type, int def, const char *id)
 {
+    if (!str_arg_ok(text) || !str_arg_ok(caption) || !id_arg_ok(id)) return -1;
     wstr t = is_intres(text) ? wstr() : to_w(text), c = is_intres(caption) ? wstr() : to_w(caption), i = to_w(id);
     const WCHAR *tw = is_intres(text) ? (const WCHAR *)text : t.c_str(), *cw = is_intres(caption) ? (const WCHAR *)caption : c.c_str();
     return tt_SHMessageBoxCheckW(h, tw, cw, type, def, id ? i.c_str() : nullptr);
+}
+
+/* SHMessageBoxCheckEx (#291/#292): the program's own dialog template (hInst, name) with SHMessageBoxCheck's
+ * "do not show again" behaviour. Its procedure (optional) sees WM_INITDIALOG with the program's lParam and
+ * every other message; Yes and No close as IDOK and IDCANCEL; a ticked check box (control 0x1202, the ID of
+ * Windows' shlwapi template, as Wine's resource.h) records the suppression; the procedure may keep the dialog
+ * open by handling the command. Suppressed, or in a run nobody can answer, iRet comes back at once. */
+struct MsgCheckEx { void *proc; LPARAM lp; const WCHAR *id; };
+constexpr int IDC_DONT_SHOW_EX = 0x1202;
+static INT_PTR call_dlgproc(void *proc, HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    return proc ? ((INT_PTR (WINAPI *)(HWND, UINT, WPARAM, LPARAM))proc)(h, msg, wp, lp) : 0;
+}
+static WINAPI INT_PTR msgcheckex_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    constexpr int DWLP_USER_ = 2 * (int)sizeof(LRESULT);
+    if (msg == 0x110 /* WM_INITDIALOG */) {
+        const MsgCheckEx *m = (const MsgCheckEx *)lp;
+#if TT_64
+        U32(SetWindowLongPtrW, LONG_PTR, HWND, int, LONG_PTR)(h, DWLP_USER_, (LONG_PTR)m);
+#else
+        U32(SetWindowLongW, LONG, HWND, int, LONG)(h, DWLP_USER_, (LONG)m);
+#endif
+        return m->proc ? call_dlgproc(m->proc, h, msg, wp, m->lp) : TRUE;
+    }
+#if TT_64
+    const MsgCheckEx *m = (const MsgCheckEx *)U32(GetWindowLongPtrW, LONG_PTR, HWND, int)(h, DWLP_USER_);
+#else
+    const MsgCheckEx *m = (const MsgCheckEx *)(ULONG_PTR)U32(GetWindowLongW, LONG, HWND, int)(h, DWLP_USER_);
+#endif
+    if (msg == 0x111 /* WM_COMMAND */) {
+        WORD id = (WORD)wp;
+        if (id == 6 /* IDYES */) wp = (wp & ~(WPARAM)0xFFFF) | 1 /* IDOK */;
+        else if (id == 7 /* IDNO */) wp = (wp & ~(WPARAM)0xFFFF) | 2 /* IDCANCEL */;
+        if (id == 1 || id == 2 || id == 6 || id == 7) {
+            if (m && m->id && U32(IsDlgButtonChecked, UINT, HWND, int)(h, IDC_DONT_SHOW_EX) == 1)
+                ADV(RegSetKeyValueW, LONG, HANDLE, const WCHAR *, const WCHAR *, DWORD, const void *, DWORD)(HKCU, (const WCHAR *)dont_show_key, m->id, 1 /* REG_SZ */, u"NO", 6);
+            if (!m || !m->proc || !call_dlgproc(m->proc, h, msg, wp, lp))
+                U32(EndDialog, BOOL, HWND, INT_PTR)(h, (INT_PTR)wp);
+            return TRUE;
+        }
+    }
+    return m ? call_dlgproc(m->proc, h, msg, wp, lp) : FALSE;
+}
+TT_IMAGE_PROCS("shlwapi", dlgproc_msgcheckex, (void *)msgcheckex_proc)
+static WINAPI INT_PTR tt_SHMessageBoxCheckExW(HWND h, HINSTANCE inst, const WCHAR *name, void *proc, LPARAM lp, INT_PTR ret, const WCHAR *id)
+{
+    if (!id_arg_ok(id) || !str_arg_ok(name)) return -1;   /* unreadable key or template name: no dialog */
+    if (dont_show(id)) return ret;
+    if (tt_msgbox_auto()) return ret;   /* the program's dialog cannot be answered: its "not shown" value */
+    MsgCheckEx m = { proc, lp, id };
+    return U32(DialogBoxParamW, INT_PTR, HINSTANCE, const WCHAR *, HWND, void *, LPARAM)(inst, name, h, (void *)msgcheckex_proc, (LPARAM)&m);
+}
+static WINAPI INT_PTR tt_SHMessageBoxCheckExA(HWND h, HINSTANCE inst, const char *name, void *proc, LPARAM lp, INT_PTR ret, const char *id)
+{
+    if (!id_arg_ok(id) || !str_arg_ok(name)) return -1;
+    wstr n = is_intres(name) ? wstr() : to_w(name), i = to_w(id);
+    return tt_SHMessageBoxCheckExW(h, inst, is_intres(name) ? (const WCHAR *)name : n.c_str(), proc, lp, ret, id ? i.c_str() : nullptr);
 }
 
 /* ShellMessageBox: text and caption may be string resource IDs of hInst; the text is a FormatMessage
@@ -506,6 +574,6 @@ TT_EXPORTS("shlwapi", shlwapi_ui,
     TT_X(SHRegisterClassA), TT_X(SHRegisterClassW), TT_X(SHUnregisterClassesA), TT_X(SHUnregisterClassesW), TT_X(SHCreateWorkerWindowA),
     TT_X(SHCreateWorkerWindowW), TT_X(SHSetParentHwnd), TT_X(SHIsChildOrSelf), TT_X(SHPropagateMessage), TT_X(SHFillRectClr),
     TT_X(SHGetMenuFromID), TT_X(GetMenuPosFromID), TT_X(SHMenuIndexFromID), TT_X(SHRemoveAllSubMenus), TT_X(SHEnableMenuItem),
-    TT_X(SHCheckMenuItem), TT_X(SHLoadMenuPopup), TT_X(SHMessageBoxCheckW), TT_X(SHMessageBoxCheckA), TT_X(ShellMessageBoxW),
+    TT_X(SHCheckMenuItem), TT_X(SHLoadMenuPopup), TT_X(SHMessageBoxCheckW), TT_X(SHMessageBoxCheckA), TT_X(SHMessageBoxCheckExW), TT_X(SHMessageBoxCheckExA), TT_X(ShellMessageBoxW),
     TT_X(ShellMessageBoxA), TT_X(SHGetRestriction), TT_X(SHRestrictionLookup), TT_X(SHGetIniStringW), TT_X(SHSetIniStringW),
     TT_X(SHSearchMapInt), TT_X(SHGetObjectCompatFlags), TT_X(GetUIVersion), TT_X(WhichPlatform), TT_X(SHIsLowMemoryMachine))

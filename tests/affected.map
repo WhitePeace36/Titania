@@ -2723,3 +2723,13 @@ src/mfsource.cpp          ^(mfplat|mfsession|wave_1037_p1_media_install)\b
 src/mftransform.cpp       ^(mfplat|wave_1037_p1_media_install)\b
 src/mf_ext.cpp            ^(mfplat|mfsession|mfwriter|wave_1037_p1_media_install)\b
 src/advpack.cpp           ^(setupapi|p2_inst_440|wave_1037_p1_media_install)\b
+tests/wave_1036_stub_burn_w4.c ^wave_1036_stub_burn_w4\b
+src/shlwapi_com.cpp       ^(shlwapi|wave_1036_stub_burn_w4)\b
+src/shlwapi_ext.cpp       ^(shlwapi|wave_1036_stub_burn_w4)\b
+src/shlwapi_misc.cpp      ^(shlwapi|wave_1036_stub_burn_w4)\b
+src/shlwapi_ui.cpp        ^(shlwapi|wave_1036_stub_burn_w4)\b
+src/comctl32.cpp          ^(comctl32|wave_1036_stub_burn_w4)\b
+src/oleaut32.cpp          ^(oleaut32|wave_1036_stub_burn_w4)\b
+src/shell32_fs.cpp        ^(p3_shell32_444|shfileop|wave_1036_stub_burn_w4)\b
+src/uxtheme_ext.cpp       ^(p3_ui_core_446|wave_1036_stub_burn_w4)\b
+src/ordinals_win26100.cpp ^(wave_861|wave_1036_stub_burn_w4)\b

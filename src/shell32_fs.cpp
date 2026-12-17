@@ -1510,6 +1510,147 @@ static WINAPI DWORD tt_SheSetCurDrive(int drive)
     auto scd = TT_BUILTIN_FN("kernel32", SetCurrentDirectoryW, BOOL, const WCHAR *);
     return (scd && scd(root)) ? 0 : tt_get_last_error();
 }
+static WINAPI DWORD tt_SheChangeDirExA(char *path) { return tt_SheChangeDirA(path); }
+/* the current directory's drive, 0 for A: (SheSetCurDrive's numbering); -1 for a UNC current directory */
+static WINAPI int tt_SheGetCurDrive(void)
+{
+    WCHAR cwd[MAX_PATH + 1];
+    auto gcd = TT_BUILTIN_FN("kernel32", GetCurrentDirectoryW, DWORD, DWORD, WCHAR *);
+    DWORD n = gcd ? gcd(MAX_PATH + 1, cwd) : 0;
+    if (n < 2 || n > MAX_PATH || cwd[1] != ':') return -1;
+    WCHAR c = cwd[0] >= 'a' && cwd[0] <= 'z' ? (WCHAR)(cwd[0] - 32) : cwd[0];
+    return c >= 'A' && c <= 'Z' ? c - 'A' : -1;
+}
+/* SheRemoveQuotes: a leading quote and its closing quote are removed in place (text after the closing quote
+ * is dropped, as the command-line parser it serves expects); the string comes back */
+template <class C> static C *remove_quotes(C *s)
+{
+    size_t len = 0;
+    if (!s || !tt_safe_strnlen(s, sizeof(C), 32768, &len) || len >= 32768 || !tt_mem_writable(s, (len + 1) * sizeof(C))) return s;
+    if (s[0] != '"') return s;
+    size_t i = 1;
+    for (; s[i] && s[i] != '"'; i++) s[i - 1] = s[i];
+    s[i - 1] = 0;
+    return s;
+}
+static WINAPI WCHAR *tt_SheRemoveQuotesW(WCHAR *s) { return remove_quotes(s); }
+static WINAPI char *tt_SheRemoveQuotesA(char *s) { return remove_quotes(s); }
+/* SheShortenPath: the path in place as its 8.3 short form (bShorten) or its long form; the result is written
+ * when it fits where the old one was or in a MAX_PATH buffer. FALSE when the file is not found or it does not fit. */
+static bool shorten_path(wstr &p, BOOL shorten)
+{
+    WCHAR out[MAX_PATH];
+    auto sp = TT_BUILTIN_FN("kernel32", GetShortPathNameW, DWORD, const WCHAR *, WCHAR *, DWORD);
+    auto lp = TT_BUILTIN_FN("kernel32", GetLongPathNameW, DWORD, const WCHAR *, WCHAR *, DWORD);
+    auto fn = shorten ? sp : lp;
+    DWORD n = fn ? fn(p.c_str(), out, MAX_PATH) : 0;
+    if (!n || n >= MAX_PATH) return false;
+    p.assign(out, n);
+    return true;
+}
+static WINAPI BOOL tt_SheShortenPathW(WCHAR *path, BOOL shorten)
+{
+    wstr p;
+    if (!safe_read_w(path, p, MAX_PATH) || p.size() >= MAX_PATH) return FALSE;
+    size_t old = p.size();
+    if (!shorten_path(p, shorten)) return FALSE;
+    if (p.size() > old && !tt_mem_writable(path, MAX_PATH * sizeof(WCHAR))) return FALSE;
+    if (!tt_mem_writable(path, (p.size() + 1) * sizeof(WCHAR))) return FALSE;
+    memcpy(path, p.c_str(), (p.size() + 1) * sizeof(WCHAR));
+    return TRUE;
+}
+static WINAPI BOOL tt_SheShortenPathA(char *path, BOOL shorten)
+{
+    std::string a;
+    if (!safe_read_a(path, a, MAX_PATH) || a.size() >= MAX_PATH) return FALSE;
+    wstr p = acp_to_wstr(a.c_str());
+    if (!shorten_path(p, shorten)) return FALSE;
+    char out[MAX_PATH * 2];
+    if (!wstr_to_acp_buf(p, out, sizeof out)) return FALSE;
+    size_t n = strlen(out);
+    if (n >= MAX_PATH || (n > a.size() && !tt_mem_writable(path, MAX_PATH)) || !tt_mem_writable(path, n + 1)) return FALSE;
+    memcpy(path, out, n + 1);
+    return TRUE;
+}
+
+/* SHInitRestricted (#244): starts SHRestricted over (Titania reads the policy keys on every call, nothing is
+ * cached); a key other than the policy root ("...\CurrentVersion\Policies" or "Policy") is refused */
+static WINAPI BOOL tt_SHInitRestricted(const void *unused, const WCHAR *key)
+{
+    (void)unused;
+    if (!key) return TRUE;
+    wstr k;
+    if (!safe_read_w(key, k, 1024)) return FALSE;
+    auto cmp = TT_BUILTIN_FN("kernel32", lstrcmpiW, int, const WCHAR *, const WCHAR *);
+    if (!cmp) return FALSE;
+    return !cmp(k.c_str(), W(u"Software\\Microsoft\\Windows\\CurrentVersion\\Policies")) || !cmp(k.c_str(), W(u"Policy"));
+}
+
+/* PathIsTemporaryW (#714): a file with FILE_ATTRIBUTE_TEMPORARY, or a path inside the temporary directory or
+ * the Internet cache */
+static bool path_under(const wstr &full, const WCHAR *dir)
+{
+    auto cso = TT_BUILTIN_FN("kernel32", CompareStringOrdinal, int, const WCHAR *, int, const WCHAR *, int, BOOL);
+    size_t n = 0;
+    while (dir[n]) n++;
+    while (n > 3 && dir[n - 1] == '\\') n--;   /* "C:\Temp\" -> "C:\Temp" */
+    if (!cso || !n || full.size() < n) return false;
+    if (cso(full.c_str(), (int)n, dir, (int)n, TRUE) != 2 /* CSTR_EQUAL */) return false;
+    return full.size() == n || full[n] == '\\' || dir[n - 1] == '\\';
+}
+static WINAPI BOOL tt_PathIsTemporaryW(const WCHAR *path)
+{
+    wstr p;
+    if (!safe_read_w(path, p, 32768) || p.empty()) return FALSE;
+    auto ga = TT_BUILTIN_FN("kernel32", GetFileAttributesW, DWORD, const WCHAR *);
+    DWORD attr = ga ? ga(p.c_str()) : 0xFFFFFFFFu;
+    if (attr != 0xFFFFFFFFu && (attr & 0x100 /* FILE_ATTRIBUTE_TEMPORARY */)) return TRUE;
+    WCHAR full[MAX_PATH * 4], dir[MAX_PATH + 1];
+    auto gfp = TT_BUILTIN_FN("kernel32", GetFullPathNameW, DWORD, const WCHAR *, DWORD, WCHAR *, WCHAR **);
+    DWORD n = gfp ? gfp(p.c_str(), MAX_PATH * 4, full, nullptr) : 0;
+    if (!n || n >= MAX_PATH * 4) return FALSE;
+    wstr f(full, n);
+    auto gtp = TT_BUILTIN_FN("kernel32", GetTempPathW, DWORD, DWORD, WCHAR *);
+    DWORD t = gtp ? gtp(MAX_PATH + 1, dir) : 0;
+    if (t && t <= MAX_PATH && path_under(f, dir)) return TRUE;
+    auto sgfp = TT_BUILTIN_FN("shell32", SHGetFolderPathW, HRESULT, HWND, int, HANDLE, DWORD, WCHAR *);
+    if (sgfp && sgfp(nullptr, 0x20 /* CSIDL_INTERNET_CACHE */, nullptr, 0, dir) == S_OK && path_under(f, dir)) return TRUE;
+    return FALSE;
+}
+
+/* LinkWindow_RegisterClass (#258): "Link Window", the class name shell dialogs used for hyperlink text before
+ * comctl32 v6, as a global superclass of SysLink; LinkWindow_UnregisterClass (#259) removes it */
+static const WCHAR k_link_window[] = { 'L','i','n','k',' ','W','i','n','d','o','w',0 };
+struct WNDCLASSEXW_ { UINT cbSize, style; void *proc; int cls_extra, wnd_extra; HINSTANCE inst; HANDLE icon, cursor, brush; const WCHAR *menu, *name; HANDLE icon_sm; };
+static HINSTANCE shell32_module()
+{
+    auto gmh = TT_BUILTIN_FN("kernel32", GetModuleHandleW, HMODULE, const WCHAR *);
+    return gmh ? (HINSTANCE)gmh(W(u"shell32.dll")) : nullptr;
+}
+static WINAPI BOOL tt_LinkWindow_RegisterClass(void)
+{
+    struct { DWORD size, icc; } icc = { 8, 0x8000 /* ICC_LINK_CLASS */ };
+    auto init = TT_BUILTIN_FN("comctl32", InitCommonControlsEx, BOOL, const void *);
+    auto gci = TT_BUILTIN_FN("user32", GetClassInfoExW, BOOL, HINSTANCE, const WCHAR *, WNDCLASSEXW_ *);
+    auto reg = TT_BUILTIN_FN("user32", RegisterClassExW, WORD, const WNDCLASSEXW_ *);
+    if (!init || !gci || !reg) return FALSE;
+    init(&icc);
+    WNDCLASSEXW_ wc = {};
+    wc.cbSize = sizeof wc;
+    if (!gci(nullptr, W(u"SysLink"), &wc)) return FALSE;
+    wc.cbSize = sizeof wc;
+    wc.style |= 0x4000 /* CS_GLOBALCLASS */;
+    wc.inst = shell32_module();
+    wc.name = k_link_window;
+    wc.menu = nullptr;
+    if (reg(&wc)) return TRUE;
+    return tt_get_last_error() == 1410 /* ERROR_CLASS_ALREADY_EXISTS */;
+}
+static WINAPI BOOL tt_LinkWindow_UnregisterClass(void)
+{
+    auto unreg = TT_BUILTIN_FN("user32", UnregisterClassW, BOOL, const WCHAR *, HINSTANCE);
+    return unreg ? unreg(k_link_window, shell32_module()) : FALSE;
+}
 static WINAPI HRESULT tt_SHCoCreateInstanceWorker(const WCHAR *pszCLSID, const GUID *pclsid, tt::IUnknown *pUnkOuter,
     const GUID *riid, void **ppv)
 {
@@ -1700,6 +1841,8 @@ TT_EXPORTS("shell32", shell32_fs,
     TT_X(DriveType), TT_X(RealDriveType), TT_X(IsNetDrive),
     TT_X(IsLFNDrive), TT_X(IsLFNDriveA), TT_X(IsLFNDriveW),
     TT_X(SheChangeDirA), TT_X(SheChangeDirW), TT_X(SheChangeDirExW), TT_X(SheSetCurDrive), TT_X(SheGetDirA), TT_X(SheGetDirW),
+    TT_X(SheChangeDirExA), TT_X(SheGetCurDrive), TT_X(SheRemoveQuotesA), TT_X(SheRemoveQuotesW), TT_X(SheShortenPathA), TT_X(SheShortenPathW),
+    TT_X(SHInitRestricted), TT_X(PathIsTemporaryW), TT_X(LinkWindow_RegisterClass), TT_X(LinkWindow_UnregisterClass),
     TT_X(Win32DeleteFile), TT_X(SHIsFileAvailableOffline),
     TT_X(PathCleanupSpec), TT_X(PathGetShortPath), TT_X(PathIsExe),
     TT_X(PathIsSlowA), TT_X(PathIsSlowW), TT_X(SHGetDriveMedia), TT_X(StgMakeUniqueName),

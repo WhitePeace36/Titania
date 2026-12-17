@@ -8,7 +8,8 @@
  *     SHCoCreateInstanceAC, SHPinDllOfCLSID
  *   - Registry/template & shell helpers: SHRegisterValidateTemplate, SHLoadRegUIStringW,
  *     SHAboutInfoA/W, SHTruncateString, SHGetCurColorRes, SHWaitForSendMessageThread,
- *     SHDefWindowProc, SHSetTimerQueueTimer, CreateAllAccessSecurityAttributes,
+ *     SHDefWindowProc, SHSetTimerQueueTimer, the #258-#265 wait/timer-queue wrappers,
+ *     CreateAllAccessSecurityAttributes,
  *     SHChangeNotifyWrap, SHFlushSFCacheWrap, SHGetWebFolderFilePathA/W, FixSlashesAndColonW,
  *     SHGetMachineInfo, SHGetAppCompatFlags, ZoneComputePaneSize, SHSetDefaultDialogFont,
  *     SHRemoveDefaultDialogFont, StopWatch* / GetPerfTime, DllGetVersion
@@ -1280,6 +1281,40 @@ static WINAPI HANDLE tt_SHSetTimerQueueTimer(HANDLE queue, void *cb, void *ctx, 
     return timer;
 }
 
+/* shlwapi #258-#265: the shell's thread-pool wrappers are the kernel32 timer-queue and wait calls (the
+ * library name is a pin for the callback's DLL, which the kernel pool does not need). Cancelling and
+ * unregistering do not wait for a running callback (it may be the caller): ERROR_IO_PENDING is success. */
+static WINAPI HANDLE tt_SHRegisterWaitForSingleObject(HANDLE obj, void *cb, void *ctx, DWORD ms, const char * /*lib*/, DWORD flags)
+{
+    DWORD wt = flags;
+    if (wt & 0x08u /* TPS_LONGEXECTIME */) { wt &= ~0x08u; wt |= 0x10u /* WT_EXECUTELONGFUNCTION */; }
+    if (wt & 0x20u /* TPS_EXECUTEIO */) { wt &= ~0x20u; wt |= 0x01u /* WT_EXECUTEINIOTHREAD */; }
+    HANDLE wait = nullptr;
+    if (!K32(RegisterWaitForSingleObject, BOOL, HANDLE *, HANDLE, void *, void *, DWORD, ULONG)(&wait, obj, cb, ctx, ms, wt))
+        return nullptr;
+    return wait;
+}
+static WINAPI BOOL tt_SHUnregisterWait(HANDLE wait)
+{
+    if (K32(UnregisterWaitEx, BOOL, HANDLE, HANDLE)(wait, nullptr)) return TRUE;
+    return tt_get_last_error() == ERROR_IO_PENDING;
+}
+static WINAPI HANDLE tt_SHCreateTimerQueue(void) { return K32(CreateTimerQueue, HANDLE)(); }
+static WINAPI BOOL tt_SHDeleteTimerQueue(HANDLE queue)
+{
+    if (K32(DeleteTimerQueueEx, BOOL, HANDLE, HANDLE)(queue, nullptr)) return TRUE;
+    return tt_get_last_error() == ERROR_IO_PENDING;
+}
+static WINAPI BOOL tt_SHChangeTimerQueueTimer(HANDLE queue, HANDLE timer, DWORD due, DWORD period)
+{
+    return K32(ChangeTimerQueueTimer, BOOL, HANDLE, HANDLE, ULONG, ULONG)(queue, timer, due, period);
+}
+static WINAPI BOOL tt_SHCancelTimerQueueTimer(HANDLE queue, HANDLE timer)
+{
+    if (K32(DeleteTimerQueueTimer, BOOL, HANDLE, HANDLE, HANDLE)(queue, timer, nullptr)) return TRUE;
+    return tt_get_last_error() == ERROR_IO_PENDING;
+}
+
 static WINAPI SECURITY_ATTRIBUTES_ *tt_CreateAllAccessSecurityAttributes(SECURITY_ATTRIBUTES_ *sa, void *sd, DWORD)
 {
     if (!sa || !sd) return nullptr;
@@ -1803,7 +1838,8 @@ TT_EXPORTS("shlwapi", shlwapi_ext,
     TT_X(SHRegisterValidateTemplate), TT_X(SHLoadRegUIStringW),
     TT_X(SHAboutInfoA), TT_X(SHAboutInfoW), TT_X(SHTruncateString),
     TT_X(SHGetCurColorRes), TT_X(SHWaitForSendMessageThread), TT_X(SHDefWindowProc),
-    TT_X(SHSetTimerQueueTimer), TT_X(CreateAllAccessSecurityAttributes),
+    TT_X(SHSetTimerQueueTimer), TT_X(SHRegisterWaitForSingleObject), TT_X(SHUnregisterWait), TT_X(SHCreateTimerQueue),
+    TT_X(SHDeleteTimerQueue), TT_X(SHChangeTimerQueueTimer), TT_X(SHCancelTimerQueueTimer), TT_X(CreateAllAccessSecurityAttributes),
     TT_X(SHChangeNotifyWrap), TT_X(SHFlushSFCacheWrap),
     TT_X(SHGetWebFolderFilePathA), TT_X(SHGetWebFolderFilePathW), TT_X(FixSlashesAndColonW),
     TT_X(SHGetMachineInfo), TT_X(SHGetAppCompatFlags), TT_X(ZoneComputePaneSize),
