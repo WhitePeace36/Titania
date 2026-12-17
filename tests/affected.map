@@ -3114,3 +3114,6 @@ src/ws2_32_sock.cpp       ^(sockets|wave_1076_audit41_objnew_oom)\b
 src/ws2_32_afd.cpp        ^(afd|wave_1076_audit41_objnew_oom)\b
 src/xusb.cpp              ^(xusb|wave_1076_audit41_objnew_oom)\b
 src/ntdll.cpp             ^(ntdll|debugapi|wave_1076_audit41_objnew_oom)\b
+# wave_1079: Audit #42: TITANIA_XINPUT=0 also hides the pads from XInputGetKeystroke
+tests/wave_1079_audit42_wsi_input.c ^wave_1079_audit42_wsi_input\b
+src/xinput.cpp            ^wave_1079_audit42_wsi_input\b

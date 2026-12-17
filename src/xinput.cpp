@@ -1023,7 +1023,7 @@ static WINAPI DWORD tt_XInputGetKeystroke(DWORD i, DWORD reserved, XINPUT_KEYSTR
     pad_locked(0);
     DWORD r = (i == 0xFF) ? ERROR_EMPTY : ERROR_DEVICE_NOT_CONNECTED;
     for (DWORD s = (i == 0xFF ? 0 : i); s < (i == 0xFF ? 4 : i + 1); s++) {
-        if (!xi.slot[s]) continue;
+        if (xi.xinput_off || !xi.slot[s]) continue;   /* TITANIA_XINPUT=0: no pad here, as for XInputGetState */
         if (r == ERROR_DEVICE_NOT_CONNECTED) r = ERROR_EMPTY;
         if (xi.enabled && !xi.keyq[s].empty()) {
             ks = xi.keyq[s].front();

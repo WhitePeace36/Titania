@@ -935,7 +935,8 @@ static void wl_init(void)
     TT_TRACE("wayland: %d outputs (primary %s%s), deco=%d viewporter=%d fscale=%d relptr=%d constraints=%d cursor-shape=%d tearing=%d pointer-warp=%d content-type=%d shortcuts-inhibit=%d toplevel-icon=%d (sizes:%zu) dialog=%d layer-shell=%d\n",
              wl.nmonitors, wl.nmonitors ? wl.monitors[0]->name : "(none)", wl.kde_order ? " via kde_output_order_v1" : "", !!wl.deco_mgr, !!wl.viewporter, !!wl.fscale_mgr,
              !!wl.relptr_mgr, !!wl.constraints, !!wl.cursor_mgr, !!wl.tearing_mgr, !!pw.mgr, !!ct.mgr, !!ks.mgr, !!ti_icon.mgr, ti_icon.sizes.size(), !!dlg.mgr, !!wl.layer_shell);
-    pthread_create(&wl.thread, NULL, event_thread, NULL);
+    /* no event thread: nothing would dispatch a configure, every window would wait for one for good */
+    if (int e = pthread_create(&wl.thread, NULL, event_thread, NULL)) { tt_log("wayland: no event thread (%s): windows stay off the compositor\n", strerror(e)); wl.ok = false; }
 }
 bool tt_wl_available(void) { pthread_once(&init_once, wl_init); return wl.ok; }
 
