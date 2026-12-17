@@ -992,19 +992,18 @@ static bool sync_waits(tt_object *o, int fd)
     return w == 1;
 }
 static bool regular_fd(int fd) { struct stat st; return !fstat(fd, &st) && S_ISREG(st.st_mode); }
-/* TITANIA_IO_URING=short + TITANIA_TEST_HOOKS=1 (as uring.cpp's short parts): a regular file's synchronous read comes
- * back half first, as the 0x7ffff000 cap or a signal cuts one */
+/* TITANIA_TEST_SHORT_READ=1 + TITANIA_TEST_HOOKS=1: a regular file's synchronous read comes back half first, as the
+ * 0x7ffff000 cap or a signal cuts one (its own variable: uring.cpp's TITANIA_IO_URING=short changes the ring path) */
 static bool sync_rshort_hook(void)
 {
-    static int h = -1;
-    if (h < 0) { const char *e = getenv("TITANIA_IO_URING"), *k = getenv("TITANIA_TEST_HOOKS"); h = e && !strcmp(e, "short") && k && !strcmp(k, "1"); }
+    static const bool h = [] { const char *e = getenv("TITANIA_TEST_SHORT_READ"), *k = getenv("TITANIA_TEST_HOOKS"); return e && !strcmp(e, "1") && k && !strcmp(k, "1"); }();
     return h;
 }
 /* A regular file's read that came back short: the rest up to the end of the file, as one NTFS request returns it
  * (Linux caps a transfer at 0x7ffff000 bytes, FUSE/NFS and signals cut it; bug: a whole-file NtReadFile got part of
  * it). Pipes, sockets and devices keep their partial reads. An error after some data: the data, as there.
- * at < 0: at the file pointer. */
-static ssize_t read_rest(int fd, void *buf, DWORD n, ssize_t r, off_t at)
+ * at < 0: at the file pointer. int64_t: an i386 total past 2 GiB (LAA) overflows ssize_t. */
+static int64_t read_rest(int fd, void *buf, DWORD n, int64_t r, off_t at)
 {
     if (r <= 0 || (DWORD)r >= n || !regular_fd(fd)) return r;
     while ((DWORD)r < n) {
@@ -1053,7 +1052,7 @@ static BOOL file_read(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov
     if (io_locked(o.get(), fd, ov, seek, n, false, key)) { if (nread) *nread = 0; set_file_win_err(ERROR_LOCK_VIOLATION); return FALSE; }
     if (ov && !seek && o->u.file.overlapped) return tt_async_io(h, o.get(), ov, buf, n, false, nread) == 1;
     if (ov && seek && o->u.file.overlapped) { int u = tt_uring_file_io(h, o.get(), ov, buf, n, false, nread, NULL); if (u != -2) return u == 1; }
-    ssize_t r;
+    int64_t r;
     off_t at = seek ? ((off_t)ov->OffsetHigh << 32) | ov->Offset : 0;
     DWORD first = n > 1 && fd > 2 && sync_rshort_hook() && regular_fd(fd) ? n / 2 : n;
     if (seek) { do r = pread(fd, buf, first, at); while (r < 0 && errno == EINTR); r = read_rest(fd, buf, n, r, at); }
@@ -1127,14 +1126,13 @@ static WINAPI BOOL tt_ReadFile(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERL
  * with ENOSPC */
 static bool sync_wfail_hook(void)
 {
-    static int h = -1;
-    if (h < 0) { const char *e = getenv("TITANIA_IO_URING"), *k = getenv("TITANIA_TEST_HOOKS"); h = e && !strcmp(e, "wfail") && k && !strcmp(k, "1"); }
+    static const bool h = [] { const char *e = getenv("TITANIA_IO_URING"), *k = getenv("TITANIA_TEST_HOOKS"); return e && !strcmp(e, "wfail") && k && !strcmp(k, "1"); }();
     return h;
 }
 /* A regular file's write that came back short (a full disk): the rest, or the write fails as the ring path's does
  * (uring.cpp; NTFS reserves the space first, so Windows fails it with ERROR_DISK_FULL; bug: it succeeded with the
  * short count, which a program takes for the whole write). What went in stays. at < 0: at the file pointer. */
-static ssize_t write_rest(int fd, const void *buf, DWORD n, ssize_t r, off_t at)
+static int64_t write_rest(int fd, const void *buf, DWORD n, int64_t r, off_t at)   /* (int64_t: as read_rest) */
 {
     if (r <= 0 || (DWORD)r >= n || !regular_fd(fd)) return r;
     while ((DWORD)r < n) {
@@ -1198,7 +1196,7 @@ static BOOL file_write(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERL
     if (io_locked(o.get(), fd, ov, seek, n, true, key)) { if (written) *written = 0; set_file_win_err(ERROR_LOCK_VIOLATION); return FALSE; }
     if (ov && !seek && o->u.file.overlapped) return tt_async_io(h, o.get(), ov, (void *)buf, n, true, written) == 1;
     if (ov && seek && o->u.file.overlapped && !o->u.file.append && !to_end) { int u = tt_uring_file_io(h, o.get(), ov, (void *)buf, n, true, written, NULL); if (u != -2) return u == 1; }
-    ssize_t r;
+    int64_t r;
     DWORD first = n > 1 && fd > 2 && sync_wfail_hook() && regular_fd(fd) ? n / 2 : n;
     if (seek && !o->u.file.append && !to_end) {
         off_t at = ((off_t)ov->OffsetHigh << 32) | ov->Offset;
@@ -1299,7 +1297,7 @@ static BOOL file_io_ex(HANDLE h, void *b, DWORD n, OVERLAPPED *ov, io_completion
         if (u == 0) return FALSE;
     }
     off_t off = (off_t)((uint64_t)ov->OffsetHigh << 32 | ov->Offset);
-    ssize_t r;
+    int64_t r;
     if (write && off == -1) r = write_at_end(fd, b, n, false);   /* FILE_WRITE_TO_END_OF_FILE (uring.cpp leaves it here) */
     else {
         do r = write ? pwrite(fd, b, n, off) : pread(fd, b, n, off); while (r < 0 && errno == EINTR);
@@ -1363,7 +1361,7 @@ static BOOL scatter_gather(HANDLE h, FILE_SEGMENT_ELEMENT_ *seg, DWORD n, DWORD 
     }
     tt_overlapped_start(ov);
     off_t at = (off_t)((uint64_t)ov->OffsetHigh << 32 | ov->Offset);
-    ssize_t r = 0, k;
+    int64_t r = 0; ssize_t k;   /* (r: i386 totals past 2 GiB) */
     /* (whole: a short transfer before the end goes on, as one Windows request would) */
     size_t done_iov = 0, skip = 0;
     while (done_iov < pages) {

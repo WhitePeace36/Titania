@@ -4,7 +4,7 @@
  *      SEHValidationPolicy (bits 2-3) = SEH_VALIDATION_POLICY_ON (0), as ProcessSEHOPPolicy reports it.
  *   2. A regular file's ReadFile/NtReadFile (file pointer, explicit ByteOffset, across the end, overlapped) and
  *      WriteFile/NtWriteFile move the whole length in one call (bug: one pread/read, a short one returned as is;
- *      the integrity thread reads its whole executable with one NtReadFile). Run under TITANIA_IO_URING=short +
+ *      the integrity thread reads its whole executable with one NtReadFile). Run under TITANIA_TEST_SHORT_READ=1 +
  *      TITANIA_TEST_HOOKS=1 the first part of every synchronous read comes back half. A pipe read still returns
  *      what is there at once.
  *   3. NtSetInformationThread(ThreadHideFromDebugger) / NtQueryInformationThread(ThreadHideFromDebugger, len 1)
