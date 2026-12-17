@@ -87,7 +87,7 @@ enum : UINT {
 enum : DWORD {
     ES_MULTILINE = 0x4, ES_AUTOVSCROLL = 0x40, ES_AUTOHSCROLL = 0x80, ES_NOHIDESEL = 0x100, ES_READONLY = 0x800, ES_WANTRETURN = 0x1000,
     ES_DISABLENOSCROLL = 0x2000, ES_SAVESEL = 0x8000, ES_SELECTIONBAR = 0x01000000, ES_VERTICAL = 0x00400000,
-    WS_VSCROLL = 0x00200000, WS_HSCROLL = 0x00100000,
+    WS_VSCROLL = 0x00200000, WS_HSCROLL = 0x00100000, WS_VISIBLE_ = 0x10000000,
 };
 enum : DWORD { ECO_AUTOWORDSELECTION = 0x1, ECO_STYLES = ES_AUTOVSCROLL | ES_AUTOHSCROLL | ES_NOHIDESEL | ES_READONLY | ES_WANTRETURN | ES_SAVESEL | ES_SELECTIONBAR | ES_VERTICAL };
 enum : DWORD {
@@ -125,6 +125,7 @@ enum { SCF_SELECTION = 1, SCF_WORD = 2, SCF_ALL = 4 };
 enum { TM_PLAINTEXT = 1, TM_RICHTEXT = 2, TM_SINGLELEVELUNDO = 4, TM_MULTILEVELUNDO = 8, TM_SINGLECODEPAGE = 16, TM_MULTICODEPAGE = 32 };
 enum { SB_LINEUP = 0, SB_LINEDOWN = 1, SB_PAGEUP = 2, SB_PAGEDOWN = 3, SB_THUMBPOSITION = 4, SB_THUMBTRACK = 5, SB_TOP = 6, SB_BOTTOM = 7, SB_ENDSCROLL = 8 };
 constexpr LRESULT E_INVALIDARG_ = (LRESULT)(LONG)0x80070057;
+constexpr LRESULT E_UNEXPECTED_ = (LRESULT)(LONG)0x8000FFFF;
 constexpr int COLOR_HOTLIGHT_ = 26;
 constexpr int SEL_BAR_WIDTH = 8;
 
@@ -139,7 +140,9 @@ struct GETTEXTLENGTHEX_ { DWORD flags; UINT codepage; };
 /* the fields are spelled out: a nested head struct would be padded to 28 bytes and move szFaceName
  * (bug: face names came back shifted by one character, empty) */
 #define CF_HEAD UINT cbSize; DWORD dwMask, dwEffects; LONG yHeight, yOffset; COLORREF crTextColor; BYTE bCharSet, bPitchAndFamily
-#define CF2_FIELDS WORD wWeight; SHORT sSpacing; COLORREF crBackColor; DWORD lcid, dwReserved; SHORT sStyle; WORD wKerning; BYTE bUnderlineType, bAnimation, bRevAuthor, bUnderlineColor
+/* CHARFORMAT2 is the C++ SDK layout (it derives from CHARFORMAT, padded to 4): wWeight at 60 (A) / 92 (W). The C SDK
+ * header puts it 2 bytes earlier; Windows reads the C++ offsets (bug: a C++ caller's CFM_WEIGHT read the padding) */
+#define CF2_FIELDS WORD pad_, wWeight; SHORT sSpacing; COLORREF crBackColor; DWORD lcid, dwReserved; SHORT sStyle; WORD wKerning; BYTE bUnderlineType, bAnimation, bRevAuthor, bUnderlineColor
 struct CHARFORMAT_HEAD { CF_HEAD; };
 struct CHARFORMATW_ { CF_HEAD; WCHAR face[32]; };
 struct CHARFORMATA_ { CF_HEAD; char face[32]; };
@@ -155,7 +158,7 @@ struct MSGFILTER_ { NMHDR_ hdr; UINT msg; WPARAM wParam; LPARAM lParam; };
 struct SELCHANGE_ { NMHDR_ hdr; CHARRANGE_ chrg; WORD seltyp; };
 struct REQRESIZE_ { NMHDR_ hdr; RECT rc; };
 #pragma pack(pop)
-static_assert(offsetof(CHARFORMATW_, face) == 26 && offsetof(CHARFORMAT2W_, wWeight) == 90 && offsetof(CHARFORMAT2A_, wWeight) == 58 &&
+static_assert(offsetof(CHARFORMATW_, face) == 26 && offsetof(CHARFORMAT2W_, wWeight) == 92 && offsetof(CHARFORMAT2A_, wWeight) == 60 &&
               offsetof(CHARFORMAT2W_, crBackColor) == 96 && offsetof(CHARFORMAT2W_, bUnderlineType) == 112, "CHARFORMAT offsets");
 static_assert(sizeof(CHARFORMATA_) == 60 && sizeof(CHARFORMATW_) == 92 && sizeof(CHARFORMAT2A_) == 84 && sizeof(CHARFORMAT2W_) == 116, "CHARFORMAT layout");
 static_assert(sizeof(PARAFORMAT2_) == 188, "PARAFORMAT2 layout");
@@ -202,6 +205,7 @@ struct re {
     uint32_t refs = 1;             /* tt::CtlRef pins it across guest callbacks (no base: text_services needs offsetof) */
     bool dead = false;             /* after WM_NCDESTROY */
     HWND hwnd = nullptr;
+    HWND parent = nullptr;         /* CREATESTRUCT.hwndParent: notifications and dialog keys go there even after SetParent */
     int version = 2;               /* 1: riched32's RichEdit, 2: riched20, 4: msftedit */
     doc d;
     int anchor = 0, caret = 0;     /* the selection: 0..length + 1 */
@@ -230,7 +234,7 @@ struct re {
     bool target_set = false;
     RECT user_rect = {}; bool use_user_rect = false;
     int lmargin = 0, rmargin = 0;
-    DWORD options = 0;             /* ECO_AUTOWORDSELECTION (the style holds the rest) */
+    DWORD options = 0;             /* ECO_*: from the creation style; EM_SETOPTIONS changes the style too, not the reverse */
     bool want_vscroll = false, want_hscroll = false;
     std::vector<snapshot> undo, redo;
     int undo_limit = 100;
@@ -321,7 +325,7 @@ LRESULT re_selection_type(re *e);
 bool unicode_window(HWND h) { tt_window *w = tt_window_get(h); return !w || w->proc_unicode; }
 bool multiline(HWND h) { return !h || (style_of(h) & ES_MULTILINE) != 0; }
 bool is_multiline(const re *e) { return e->windowless ? (e->wl_props & 2 /* TXTBIT_MULTILINE */) != 0 : multiline(e->hwnd); }
-bool readonly(HWND h) { return h && (style_of(h) & ES_READONLY) != 0; }
+bool readonly(const re *e) { return (e->options & ES_READONLY) != 0; }
 int len(re *e) { return e->d.size(); }
 int sel_lo(re *e) { return std::min(e->anchor, e->caret); }
 int sel_hi(re *e) { return std::max(e->anchor, e->caret); }
@@ -756,19 +760,19 @@ int char_under(re *e, POINT pt)
 
 /* ------------------------------------------------------------------ scrolling and painting */
 
-/* notifications go to the parent, or the owner of a popup */
-HWND notify_target(HWND h) { tt_window *w = tt_window_get(h); return !w ? nullptr : w->parent ? w->parent : w->owner; }
+/* notifications go to the window's parent (or popup owner) as of its creation: Windows' RichEdit keeps it, a later
+ * SetParent or GWLP_HWNDPARENT change does not move them */
 void notify_cmd(re *e, UINT code)
 {
     if (e->dead || e->windowless || !e->hwnd) return;
-    HWND p = notify_target(e->hwnd);
+    HWND p = e->parent;
     if (p) send(p, 0x0111, (WPARAM)(DWORD)UI_MAKELONG(id_of(e->hwnd), code), (LPARAM)e->hwnd);
 }
 LRESULT send_notify(re *e, NMHDR_ *nm, UINT code)
 {
     if (e->dead || e->windowless || !e->hwnd) return 0;
     nm->hwndFrom = e->hwnd; nm->idFrom = id_of(e->hwnd); nm->code = code;
-    HWND p = notify_target(e->hwnd);
+    HWND p = e->parent;
     return p ? send(p, 0x004E /* WM_NOTIFY */, nm->idFrom, (LPARAM)nm) : 0;
 }
 void update_scrollbars(re *e)
@@ -967,8 +971,15 @@ void notify_selchange(re *e)
 }
 void notify_changed(re *e)
 {
-    if (e->event_mask & ENM_UPDATE) notify_cmd(e, EN_UPDATE);
-    if (e->event_mask & ENM_CHANGE) notify_cmd(e, EN_CHANGE);
+    /* EN_UPDATE only while the control is visible; ENM_CHANGE is masked while the parent handles EN_CHANGE, so an
+     * edit from the handler does not recurse (Windows) */
+    if ((e->event_mask & ENM_UPDATE) && e->hwnd && (style_of(e->hwnd) & WS_VISIBLE_)) notify_cmd(e, EN_UPDATE);
+    if (e->event_mask & ENM_CHANGE) {
+        e->event_mask &= ~(DWORD)ENM_CHANGE;
+        DWORD during = e->event_mask;
+        notify_cmd(e, EN_CHANGE);
+        if (e->event_mask == during) e->event_mask |= ENM_CHANGE;   /* unless the parent set a new mask meanwhile */
+    }
 }
 void request_resize(re *e)
 {
@@ -1021,7 +1032,9 @@ void sel_changed(re *e, bool scroll)
 void set_sel(re *e, int a, int c, bool scroll = true)
 {
     int oa = e->anchor, oc = e->caret;
+    CF keep = e->ins_cf;
     set_sel_raw(e, a, c);
+    if (oa == e->anchor && oc == e->caret) e->ins_cf = keep;   /* Windows: setting the same selection again keeps the insertion format */
     if (oa != e->anchor || oc != e->caret || scroll) sel_changed(e, scroll);
 }
 void push_undo(re *e, bool typing, std::vector<re_ole_item> *dead_out = nullptr)
@@ -1143,12 +1156,12 @@ bool insert_text(re *e, std::u16string s, bool undoable, bool typing, bool check
     re_ole_release_items(dead);
     return true;
 }
-void delete_sel(re *e, bool undoable)
+void delete_sel(re *e, bool undoable, bool typing = false)
 {
     int lo = std::min(sel_lo(e), len(e)), hi = std::min(sel_hi(e), len(e));
     if (lo == hi) return;
     std::vector<re_ole_item> dead;
-    if (undoable) push_undo(e, false, &dead);
+    if (undoable) push_undo(e, typing, &dead);
     replace_range(e, lo, hi, doc(), &dead);
     if (len(e) == 0) e->d.end_pf = e->d.pf_index(e->def_pf);
     set_sel_raw(e, lo, lo);
@@ -1227,12 +1240,14 @@ void set_document(re *e, doc nd, bool keep_undo)
     e->d = std::move(nd);
     free_fonts(e);
     if (e->limit >= 0 && len(e) > e->limit) e->limit = len(e);
+    bool moved = e->anchor || e->caret;
     e->anchor = e->caret = 0;
     set_sel_raw(e, 0, 0);
     e->yscroll = e->xscroll = 0;
     if (e->auto_url) auto_detect(e);
     doc_changed(e);
     caret_update(e);
+    if (moved) notify_selchange(e);   /* the selection went back to 0 (Windows: EN_SELCHANGE) */
     re_ole_release_items(dead);
 }
 doc text_doc(re *e, const std::u16string &s)
@@ -1286,9 +1301,9 @@ int load_rtf(re *e, const char *data, size_t n, bool selection, bool keep_undo)
 bool cf_size_ok(UINT cb) { return cb == sizeof(CHARFORMATA_) || cb == sizeof(CHARFORMATW_) || cb == sizeof(CHARFORMAT2A_) || cb == sizeof(CHARFORMAT2W_); }
 bool cf_is_w(UINT cb) { return cb == sizeof(CHARFORMATW_) || cb == sizeof(CHARFORMAT2W_); }
 bool cf_is_2(UINT cb) { return cb == sizeof(CHARFORMAT2A_) || cb == sizeof(CHARFORMAT2W_); }
-/* the CHARFORMAT2 fields after the face name (offset 90 in the W layout, 58 in the A one) */
-#pragma pack(push, 2)
-struct CF2_TAIL { WORD wWeight; SHORT sSpacing; WORD pad_; COLORREF crBackColor; DWORD lcid, dwReserved; SHORT sStyle; WORD wKerning; BYTE bUnderlineType, bAnimation, bRevAuthor, bUnderlineColor; };
+/* the CHARFORMAT2 fields from wWeight on (offset 92 in the W layout, 60 in the A one) */
+#pragma pack(push, 4)
+struct CF2_TAIL { WORD wWeight; SHORT sSpacing; COLORREF crBackColor; DWORD lcid, dwReserved; SHORT sStyle; WORD wKerning; BYTE bUnderlineType, bAnimation, bRevAuthor, bUnderlineColor; };
 #pragma pack(pop)
 static_assert(offsetof(CHARFORMAT2W_, crBackColor) - offsetof(CHARFORMAT2W_, wWeight) == offsetof(CF2_TAIL, crBackColor) &&
               offsetof(CHARFORMAT2A_, crBackColor) - offsetof(CHARFORMAT2A_, wWeight) == offsetof(CF2_TAIL, crBackColor) &&
@@ -1345,8 +1360,9 @@ void cf_fill(const CF &c, void *p, DWORD mask)
     if (CF2_TAIL *t = cf_tail(p, cb)) {
         t->wWeight = (WORD)(c.weight ? c.weight : 400);
         if ((c.effects & CFE_BOLD) && t->wWeight < 700) t->wWeight = 700;
-        t->sSpacing = 0; t->crBackColor = c.back; t->lcid = c.lcid; t->dwReserved = 0; t->sStyle = -1; t->wKerning = 0;
-        t->bUnderlineType = (c.effects & CFE_UNDERLINE) ? (c.ultype ? c.ultype : 1) : 0;
+        t->sSpacing = 0; t->crBackColor = c.back; t->lcid = c.lcid; t->dwReserved = 0; t->sStyle = 0; t->wKerning = 0;
+        /* the type is kept apart from CFE_UNDERLINE: clearing the effect leaves CFU_UNDERLINEDOUBLE etc. */
+        t->bUnderlineType = (c.effects & CFE_UNDERLINE) && !c.ultype ? 1 : c.ultype;
         t->bAnimation = 0; t->bRevAuthor = 0; t->bUnderlineColor = 0;
     }
 }
@@ -1395,6 +1411,8 @@ int word_end(re *e, int p) { int n = len(e); while (p < n && is_word_char(e->d.t
 LRESULT set_char_format(re *e, WPARAM flags, const void *p)
 {
     if (!p || !cf_size_ok(((const CHARFORMAT_HEAD *)p)->cbSize)) return 0;
+    /* plain text has one format: only SCF_ALL and SCF_DEFAULT apply */
+    if ((e->text_mode & TM_PLAINTEXT) && (flags & (SCF_SELECTION | SCF_WORD)) && !(flags & SCF_ALL)) return 0;
     doc &d = e->d;
     int n = d.size();
     std::vector<re_ole_item> dead;
@@ -1402,6 +1420,9 @@ LRESULT set_char_format(re *e, WPARAM flags, const void *p)
         for (int i = lo; i < hi && i < n; i++) { CF c = d.cfs[d.cf[(size_t)i]]; cf_apply(c, p); d.cf[(size_t)i] = d.cf_index(c); }
     };
     if (flags & SCF_ALL) {
+        /* undoable and a modification even on an empty control (Windows) */
+        if (!e->in_notify) push_undo(e, false, &dead);
+        e->modified = true;
         apply_range(0, n);
         CF c = d.cfs[d.end_cf]; cf_apply(c, p); d.end_cf = d.cf_index(c);
         cf_apply(e->ins_cf, p);
@@ -1525,7 +1546,7 @@ LRESULT set_para_format(re *e, const PARAFORMAT2_ *p)
         if (pe < d.size()) d.pf[(size_t)pe] = i; else d.end_pf = i;
         if (!d.size()) e->def_pf = f;   /* Win11: on an empty control it becomes the format later WM_SETTEXT text gets */
     }
-    e->modified = true;
+    /* unlike EM_SETCHARFORMAT, EM_SETPARAFORMAT leaves EM_GETMODIFY alone (Windows) */
     doc_changed(e, false);
     caret_update(e);
     re_ole_release_items(dead);
@@ -1634,6 +1655,7 @@ LRESULT stream_in(re *e, WPARAM fmt, EDITSTREAM_ *es)
             return 0;
         }
         int r = load_rtf(e, data.data(), data.size(), sel, false);
+        if (r >= 0) e->modified = true;   /* unlike WM_SETTEXT, a stream marks the text modified (Windows) */
         return r < 0 ? 0 : r;
     }
     std::u16string s;
@@ -1648,6 +1670,7 @@ LRESULT stream_in(re *e, WPARAM fmt, EDITSTREAM_ *es)
     for (auto &c : s) if (!c) c = u' ';
     if (sel) insert_text(e, s, true, false, false);
     else set_document(e, text_doc(e, s), false);
+    e->modified = true;
     return (LRESULT)data.size();
 }
 LRESULT stream_out(re *e, WPARAM fmt, EDITSTREAM_ *es)
@@ -1722,7 +1745,7 @@ void copy_sel(re *e)
     UI("kernel32", GlobalUnlock, BOOL (WINAPI *)(HANDLE));
     if (!OpenClipboard_(e->hwnd)) return;
     EmptyClipboard_();
-    std::u16string s = range_text(e, lo, hi, true, true);
+    std::u16string s = range_text(e, lo, hi, true, false);   /* the final paragraph mark is not copied as text (Windows) */
     HANDLE g = GlobalAlloc_(2, (s.size() + 1) * 2);
     if (g) { memcpy(GlobalLock_(g), s.c_str(), (s.size() + 1) * 2); GlobalUnlock_(g); SetClipboardData_(13 /* CF_UNICODETEXT */, g); }
     std::string r = rtf_write(e->d, lo, hi);
@@ -1737,7 +1760,7 @@ bool can_paste()
 }
 void paste(re *e, UINT format)
 {
-    if (readonly(e->hwnd)) { UI("user32", MessageBeep, BOOL (WINAPI *)(UINT)); MessageBeep_(0); return; }
+    if (readonly(e)) { UI("user32", MessageBeep, BOOL (WINAPI *)(UINT)); MessageBeep_(0); return; }
     UI("user32", OpenClipboard, BOOL (WINAPI *)(HWND));
     UI("user32", GetClipboardData, HANDLE (WINAPI *)(UINT));
     UI("user32", CloseClipboard, BOOL (WINAPI *)(void));
@@ -1802,9 +1825,9 @@ int word_right(re *e, int p)
     while (p < n && !is_word_char(e->d.text[(size_t)p]) && e->d.text[(size_t)p] != u'\r') p++;
     return p;
 }
+void handle_enter(re *e, bool shift, bool ctrl);
 void on_key_down(re *e, WPARAM vk)
 {
-    HWND h = e->hwnd;
     bool shift = key_down(0x10), ctrl = key_down(0x11);
     int n = len(e), c = std::min(e->caret, n);
     layout(e);
@@ -1866,56 +1889,68 @@ void on_key_down(re *e, WPARAM vk)
         break;
     }
     case 0x2E:   /* VK_DELETE */
-        if (readonly(h)) { beep(); return; }
+        if (readonly(e)) { beep(); return; }
         if (shift) { copy_sel(e); delete_sel(e, true); return; }
         if (sel_lo(e) == sel_hi(e)) { if (c >= n) return; e->anchor = ctrl ? word_right(e, c) : c + 1; }
         delete_sel(e, true);
         return;
-    case 0x08:   /* VK_BACK */
-        if (readonly(h)) { beep(); return; }
-        if (sel_lo(e) == sel_hi(e)) { if (!c) return; e->anchor = ctrl ? word_left(e, c) : c - 1; }
-        delete_sel(e, true);
+    case 0x08:   /* VK_BACK: a single character joins the typing undo group (Windows) */
+        if (readonly(e)) { beep(); return; }
+        if (sel_lo(e) == sel_hi(e)) {
+            if (!c) return;
+            e->anchor = ctrl ? word_left(e, c) : c - 1;
+            delete_sel(e, true, !ctrl);
+        } else delete_sel(e, true);
         return;
+    case 0x0D: handle_enter(e, shift, ctrl); return;   /* VK_RETURN */
     case 0x2D:   /* VK_INSERT */
         if (ctrl) copy_sel(e);
         else if (shift) paste(e, 0);
         return;
     case 'A': if (ctrl) { set_sel(e, 0, n + 1); } return;
     case 'C': if (ctrl) copy_sel(e); return;
-    case 'X': if (ctrl) { if (readonly(h)) { beep(); return; } copy_sel(e); delete_sel(e, true); } return;
+    case 'X': if (ctrl) { if (readonly(e)) { beep(); return; } copy_sel(e); delete_sel(e, true); } return;
     case 'V': if (ctrl) paste(e, 0); return;
-    case 'Z': if (ctrl) { if (!readonly(h)) do_undo(e, false); } return;
-    case 'Y': if (ctrl) { if (!readonly(h)) do_undo(e, true); } return;
+    case 'Z': if (ctrl) { if (!readonly(e)) do_undo(e, false); } return;
+    case 'Y': if (ctrl) { if (!readonly(e)) do_undo(e, true); } return;
     case 0x09:   /* VK_TAB */
-        if (e->dialog_mode && !ctrl) { HWND p = parent_of(h); if (p) post(p, 0x0028 /* WM_NEXTDLGCTL */, shift, 0); }
+        if (e->dialog_mode && !ctrl && e->parent) send(e->parent, 0x0028 /* WM_NEXTDLGCTL */, shift, 0);
         return;
     case 0x1B:   /* VK_ESCAPE */
-        if (e->dialog_mode) { HWND p = parent_of(h); if (p) post(p, 0x0010 /* WM_CLOSE */, 0, 0); }
+        if (e->dialog_mode && e->parent) post(e->parent, 0x0010 /* WM_CLOSE */, 0, 0);
         return;
     default: return;
     }
     int a = shift ? e->anchor : c;
     set_sel(e, a, c);
 }
-void key_char(re *e, WPARAM ch)
+/* Enter. In dialog mode without ES_WANTRETURN it goes to the parent's default button: focus it (WM_NEXTDLGCTL) and
+ * post it the key, as Windows does */
+void handle_enter(re *e, bool shift, bool ctrl)
 {
     HWND h = e->hwnd;
-    if (ch < 0x20 && ch != u'\t' && ch != u'\r' && ch != u'\n') return;
-    if (readonly(h)) { beep(); return; }
-    if (ch == u'\r' || ch == u'\n') {
-        if (!multiline(h)) return;
-        if (e->dialog_mode && !(style_of(h) & ES_WANTRETURN) && !key_down(0x11)) {
-            HWND p = parent_of(h);
-            if (p) {
-                LRESULT id = send(p, 0x0400 /* DM_GETDEFID */, 0, 0);
-                if (UI_HIWORD(id) == 0x534B /* DC_HASDEFID */) post(p, 0x0111, UI_MAKELONG(UI_LOWORD(id), 0), 0);
-            }
-            return;
+    if (e->dialog_mode && !(style_of(h) & ES_WANTRETURN) && !ctrl) {
+        HWND p = e->parent;
+        if (!p) return;
+        LRESULT id = send(p, 0x0400 /* DM_GETDEFID */, 0, 0);
+        if (e->dead || UI_HIWORD(id) != 0x534B /* DC_HASDEFID */) return;
+        UI("user32", GetDlgItem, HWND (WINAPI *)(HWND, int));
+        if (HWND def = GetDlgItem_(p, UI_LOWORD(id))) {
+            send(p, 0x0028 /* WM_NEXTDLGCTL */, (WPARAM)def, TRUE);
+            post(def, 0x0100 /* WM_KEYDOWN */, 0x0D, 0);
         }
-        insert_text(e, key_down(0x10) ? std::u16string(1, (char16_t)0x0B) : u"\r", true, true, true);
-        if (key_down(0x10)) {}
         return;
     }
+    if (!multiline(h)) return;
+    if (readonly(e)) { beep(); return; }
+    insert_text(e, shift ? std::u16string(1, (char16_t)0x0B) : u"\r", true, true, true);
+}
+void key_char(re *e, WPARAM ch)
+{
+    /* Enter is taken at WM_KEYDOWN: like the other control characters, WM_CHAR '\r' or '\n' inserts nothing (Windows; a
+     * parent that swallows VK_RETURN gets no line break) */
+    if (ch < 0x20 && ch != u'\t') return;
+    if (readonly(e)) { beep(); return; }
     if (ch == u'\t' && e->dialog_mode && !key_down(0x11)) return;
     if (!insert_text(e, std::u16string(1, (char16_t)ch), true, true, true)) beep();
 }
@@ -2050,6 +2085,7 @@ void init(re *e, HWND h, int version)
     e->hwnd = h;
     e->version = version;
     DWORD st = style_of(h);
+    e->options = (st & ECO_STYLES) | ((st & WS_VSCROLL) ? (DWORD)ES_AUTOVSCROLL : 0u) | ((st & WS_HSCROLL) ? (DWORD)ES_AUTOHSCROLL : 0u);
     e->want_vscroll = (st & WS_VSCROLL) != 0;
     e->want_hscroll = (st & WS_HSCROLL) != 0;
     window_dc wdc(h, false);
@@ -2083,6 +2119,7 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
         if (!e) return FALSE;
         er = tt::CtlRef<re>(e);
         init(e, h, version);
+        if (lp) e->parent = ((const CREATESTRUCTW_ *)lp)->parent;
         return r;
     }
     case 0x0001: {   /* WM_CREATE: the window name is the initial text */
@@ -2100,10 +2137,16 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
     case 0x0005: relayout(e); invalidate(h); return 0;   /* WM_SIZE */
     case 0x007D: { LRESULT r = defproc(h, m, wp, lp); if (wp == (WPARAM)-16) relayout(e); invalidate(h); return r; }   /* WM_STYLECHANGED */
     case 0x000A: invalidate(h); return 0;   /* WM_ENABLE */
-    case 0x0030: e->font = (HANDLE)wp; apply_font(e, (HANDLE)wp); doc_changed(e, false); caret_update(e); if (lp) invalidate(h); return 0;   /* WM_SETFONT */
+    case 0x0030: {   /* WM_SETFONT; NULL selects the system font (Windows: face "System") */
+        UI("gdi32", GetStockObject, HANDLE (WINAPI *)(int));
+        e->font = (HANDLE)wp;
+        apply_font(e, wp ? (HANDLE)wp : GetStockObject_(13 /* SYSTEM_FONT */));
+        doc_changed(e, false); caret_update(e); if (lp) invalidate(h); return 0;
+    }
     case 0x0031: return (LRESULT)e->font;   /* WM_GETFONT */
     case 0x000C: {   /* WM_SETTEXT */
         const char *a = (const char *)lp;
+        e->modified = false;   /* before the notifications: their handlers see unmodified text */
         if (a && is_rtf(a, strnlen(a, 6))) { load_rtf(e, a, strlen(a), false, false); }
         else set_document(e, text_doc(e, from_param(e, (const void *)lp)), false);
         e->modified = false;
@@ -2137,8 +2180,9 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
         invalidate(h);
         notify_cmd(e, EN_SETFOCUS);
         return 0;
-    case 0x0008: {   /* WM_KILLFOCUS */
+    case 0x0008: {   /* WM_KILLFOCUS: also ends the typing undo group */
         e->focused = false;
+        e->typing = false;
         UI("user32", DestroyCaret, BOOL (WINAPI *)(void));
         DestroyCaret_();
         if (style_of(h) & ES_SAVESEL) {}
@@ -2233,7 +2277,7 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
         caret_update(e);
         return 0;
     }
-    case 0x0300: if (readonly(h)) { beep(); return 0; } copy_sel(e); delete_sel(e, true); return 0;   /* WM_CUT */
+    case 0x0300: if (readonly(e)) { beep(); return 0; } copy_sel(e); delete_sel(e, true); return 0;   /* WM_CUT */
     case 0x0301: copy_sel(e); return 0;   /* WM_COPY */
     case 0x0302: paste(e, 0); return 0;   /* WM_PASTE */
     case 0x0303: delete_sel(e, true); return 0;   /* WM_CLEAR */
@@ -2244,7 +2288,7 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
     case EM_EMPTYUNDOBUFFER_: re_ole_clear_undo(e); e->typing = false; e->undo_fresh = false; return 0;
     case EM_STOPGROUPTYPING_: e->typing = false; return 0;
     case EM_SETUNDOLIMIT_: {
-        e->undo_limit = (int)std::min<WPARAM>(wp, 0x7FFFFFFF);
+        e->undo_limit = (int)wp < 0 ? 100 : (int)std::min<WPARAM>(wp, 0x7FFFFFFF);   /* a negative int: the default 100 */
         if (e->undo_limit > 0) { e->undo_disabled = false; e->last_undo_status = true; }
         if (!e->undo_limit) { e->last_undo_status = e->last_redo_status = false; e->undo_fresh = false; re_ole_clear_undo(e); e->typing = false; }
         else re_ole_trim_undo(e);
@@ -2392,12 +2436,13 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
     case EM_GETAUTOURLDETECT_: return e->auto_url;
     case EM_SETREADONLY_: {
         DWORD st = style_of(h);
+        if (wp) e->options |= ES_READONLY; else e->options &= ~(DWORD)ES_READONLY;
         set_long(h, -16, (LONG)(wp ? st | ES_READONLY : st & ~ES_READONLY));
         invalidate(h);
         return TRUE;
     }
     case EM_SETOPTIONS_: {
-        DWORD st = style_of(h), opts = (st & ECO_STYLES) | e->options;
+        DWORD st = style_of(h), opts = e->options;
         switch (wp) {
         case 1: opts = (DWORD)lp; break;   /* ECOOP_SET */
         case 2: opts |= (DWORD)lp; break;   /* ECOOP_OR */
@@ -2405,13 +2450,13 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
         case 4: opts ^= (DWORD)lp; break;   /* ECOOP_XOR */
         default: return 0;
         }
-        e->options = opts & ECO_AUTOWORDSELECTION;
+        e->options = opts & (ECO_STYLES | ECO_AUTOWORDSELECTION);
         set_long(h, -16, (LONG)((st & ~ECO_STYLES) | (opts & ECO_STYLES)));
         relayout(e);
         invalidate(h);
-        return (style_of(h) & ECO_STYLES) | e->options;
+        return e->options;
     }
-    case EM_GETOPTIONS_: return (style_of(h) & ECO_STYLES) | e->options;
+    case EM_GETOPTIONS_: return e->options;
     case EM_LIMITTEXT_: case EM_EXLIMITTEXT_: {
         long v = m == EM_LIMITTEXT_ ? (long)(int)wp : (long)(int)lp;
         e->limit = v == 0 ? 65536 : v;
@@ -2600,8 +2645,10 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
     case EM_GETWORDBREAKPROC_: case EM_GETWORDBREAKPROCEX_: return (LRESULT)e->wordbreak;
     case EM_SETTEXTMODE_: {
         /* only while the control is empty; plain/rich and the undo modes */
-        if (len(e)) return 1;   /* E_UNEXPECTED-like failure: the control must be empty */
         int mode = (int)wp, nm = e->text_mode;
+        if (len(e)) return E_UNEXPECTED_;
+        for (int pair : { TM_PLAINTEXT | TM_RICHTEXT, TM_SINGLELEVELUNDO | TM_MULTILEVELUNDO, TM_SINGLECODEPAGE | TM_MULTICODEPAGE })
+            if ((mode & pair) == pair) return E_INVALIDARG_;
         if (mode & TM_PLAINTEXT) nm = (nm & ~TM_RICHTEXT) | TM_PLAINTEXT;
         if (mode & TM_RICHTEXT) nm = (nm & ~TM_PLAINTEXT) | TM_RICHTEXT;
         if (mode & TM_SINGLELEVELUNDO) nm = (nm & ~TM_MULTILEVELUNDO) | TM_SINGLELEVELUNDO;
@@ -2613,7 +2660,7 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
         return 0;
     }
     case EM_GETTEXTMODE_: return e->text_mode;
-    case EM_CANPASTE_: return !readonly(h) && can_paste();
+    case EM_CANPASTE_: return !readonly(e) && can_paste();
     case EM_PASTESPECIAL_: paste(e, (UINT)wp); return 0;
     case EM_REQUESTRESIZE_: request_resize(e); return 0;
     case EM_SHOWSCROLLBAR_: {
@@ -3477,7 +3524,7 @@ HRESULT RE_THISCALL ts_TxSendMessage(re_ITextServices *iface, UINT msg, WPARAM w
     case EM_CANREDO_: res = !e->redo.empty(); break;
     case EM_EMPTYUNDOBUFFER_: re_ole_clear_undo(e); e->typing = false; e->undo_fresh = false; break;
     case EM_SETUNDOLIMIT_:
-        e->undo_limit = std::max(0, (int)wp);
+        e->undo_limit = (int)wp < 0 ? 100 : (int)wp;   /* as the window: a negative int is the default 100 */
         if (e->undo_limit > 0) { e->undo_disabled = false; e->last_undo_status = true; }
         if (!e->undo_limit) { e->last_undo_status = e->last_redo_status = false; e->undo_fresh = false; re_ole_clear_undo(e); e->typing = false; }
         else re_ole_trim_undo(e);
@@ -3693,7 +3740,10 @@ HRESULT RE_THISCALL ts_TxSetText(re_ITextServices *iface, LPCWSTR pszText)
     if (s->host && s->host->lpVtbl && s->host->lpVtbl->TxViewChange) s->host->lpVtbl->TxViewChange(s->host, TRUE);
     if ((s->editor.event_mask & ENM_CHANGE) && s->host && s->host->lpVtbl && s->host->lpVtbl->TxNotify) {
         struct { DWORD dwChangeType; void *pvCookieData; } cn = { 0, nullptr };
+        s->editor.event_mask &= ~(DWORD)ENM_CHANGE;   /* as notify_changed: no re-entrant EN_CHANGE from the handler */
+        DWORD during = s->editor.event_mask;
         s->host->lpVtbl->TxNotify(s->host, EN_CHANGE, &cn);
+        if (s->editor.event_mask == during) s->editor.event_mask |= ENM_CHANGE;
     }
     return 0;
 }
@@ -4216,7 +4266,7 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
     {
         if (!ed) return E_CO_RELEASED;
         tt::CtlRef<re> pin = tom_pin(ed);
-        if (readonly(ed->hwnd)) return E_ACCESS_DENIED_;
+        if (readonly(ed)) return E_ACCESS_DENIED_;
         LONG lo, hi; get_bounds(lo, hi);
         int n = len(ed);
         int rlo = std::min<int>((int)lo, n), rhi = std::min<int>((int)hi, n);
@@ -4243,7 +4293,7 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
     {
         if (!ed) return E_CO_RELEASED;
         tt::CtlRef<re> pin = tom_pin(ed);
-        if (readonly(ed->hwnd)) return E_ACCESS_DENIED_;
+        if (readonly(ed)) return E_ACCESS_DENIED_;
         LONG lo, hi; get_bounds(lo, hi);
         int n = len(ed);
         int pos = std::min<int>((int)lo, n);
@@ -4471,7 +4521,7 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
         if (delta) *delta = 0;
         if (!ed) return E_CO_RELEASED;
         tt::CtlRef<re> pin = tom_pin(ed);
-        if (readonly(ed->hwnd)) return E_ACCESS_DENIED_;
+        if (readonly(ed)) return E_ACCESS_DENIED_;
         LONG lo, hi; get_bounds(lo, hi);
         int n = len(ed);
         int dlo = std::min<int>((int)lo, n), dhi = std::min<int>((int)hi, n);
@@ -4495,7 +4545,7 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
     HRESULT WINAPI Cut(PROPVARIANT *var) override
     {
         if (!ed) return E_CO_RELEASED;
-        if (readonly(ed->hwnd)) return E_ACCESS_DENIED_;
+        if (readonly(ed)) return E_ACCESS_DENIED_;
         HRESULT hr = Copy(var);
         if (hr < 0) return hr;
         LONG d = 0;
@@ -4517,7 +4567,7 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
     HRESULT WINAPI Paste(PROPVARIANT *, LONG fmt) override
     {
         if (!ed) return E_CO_RELEASED;
-        if (readonly(ed->hwnd)) return E_ACCESS_DENIED_;
+        if (readonly(ed)) return E_ACCESS_DENIED_;
         tt::CtlRef<re> pin = tom_pin(ed);
         LONG lo, hi; get_bounds(lo, hi);
         set_selection(ed, (int)lo, (int)hi);
@@ -4528,11 +4578,11 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
     HRESULT WINAPI CanPaste(PROPVARIANT *, LONG, LONG *pb) override
     {
         if (!ed) return E_CO_RELEASED;
-        bool ok = !readonly(ed->hwnd) && can_paste();
+        bool ok = !readonly(ed) && can_paste();
         if (pb) *pb = ok ? -1 : 0;
         return ok ? S_OK : S_FALSE;
     }
-    HRESULT WINAPI CanEdit(LONG *pb) override { if (!ed) return E_CO_RELEASED; bool ok = !readonly(ed->hwnd); if (pb) *pb = ok ? -1 : 0; return ok ? S_OK : S_FALSE; }
+    HRESULT WINAPI CanEdit(LONG *pb) override { if (!ed) return E_CO_RELEASED; bool ok = !readonly(ed); if (pb) *pb = ok ? -1 : 0; return ok ? S_OK : S_FALSE; }
     HRESULT WINAPI ChangeCase(LONG) override { return ed ? S_OK : E_CO_RELEASED; }
     HRESULT WINAPI GetPoint(LONG, LONG *x, LONG *y) override { if (x) *x = 0; if (y) *y = 0; return ed ? S_OK : E_CO_RELEASED; }
     HRESULT WINAPI SetPoint(LONG, LONG, LONG, LONG) override { return ed ? S_OK : E_CO_RELEASED; }
