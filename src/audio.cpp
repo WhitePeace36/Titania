@@ -54,6 +54,7 @@
 #include <unistd.h>
 
 extern "C" WINAPI uint64_t tt_qpc_fast_100ns(void);
+bool tt_audio_ensure_mmdevices_registry();   /* the endpoint store, once per process (below; registry.cpp) */
 
 using namespace tt_wasapi;
 
@@ -3243,9 +3244,9 @@ public:
 /* HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\{Render,Capture}\{guid}: Windows' endpoint store
  * (Audio Endpoint Builder; Wine's mmdevapi keeps it too), which programs read without IMMDeviceEnumerator. Written
  * from the endpoint list (MMDevices is shared by both registry views since Windows 10 2004); an unchanged value is not
- * rewritten (each process start would grow the registry log otherwise).
- * shortcut: only when a process makes its first enumerator (a fresh prefix has empty Render/Capture keys until then),
- * later state changes are not mirrored; upgrade: post a notification-thread job from be_device_update. */
+ * rewritten (each process start would grow the registry log otherwise). Once per process, before its first enumerator
+ * or its first open of an MMDevices key (tt_audio_ensure_mmdevices_registry).
+ * shortcut: later state changes are not mirrored; upgrade: post a notification-thread job from be_device_update. */
 void sync_endpoint_registry()
 {
     tt_reg_system reg_sys_;   /* the Audio Endpoint Builder's own store, also for a filtered token (titania.h) */
@@ -3329,6 +3330,8 @@ void sync_endpoint_registry()
             for (const std::string &g : gone) put(g, { { "DeviceState", dword(DEVICE_STATE_NOTPRESENT) } });
         }
     }
+    put(base + "Render", {});    /* both are there on Windows, also with no endpoint of their flow (no microphone) */
+    put(base + "Capture", {});
     for (const Ep &e : eps) {
         std::string dev_desc, iface, friendly;
         endpoint_names(e.desc, &dev_desc, &iface, &friendly);
@@ -3346,7 +3349,7 @@ void sync_endpoint_registry()
 class DeviceEnumerator final : public tt::Com<DeviceEnumerator, IMMDeviceEnumerator> {
     LONG sref_ = 1;
 public:
-    DeviceEnumerator() { backend_init(); sync_endpoint_registry(); }
+    DeviceEnumerator() { backend_init(); tt_audio_ensure_mmdevices_registry(); }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&sref_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
     {
@@ -3449,5 +3452,28 @@ HRESULT create_enumerator(const GUID &iid, void **out)
 }
 
 } // namespace
+
+/* Windows' Audio Endpoint Builder fills the endpoint store at boot: a program reads populated Render/Capture keys without
+ * ever making an IMMDeviceEnumerator (AION 2's bb64.dll opens MMDevices\Audio\Render first). Here once per process, at
+ * its first enumerator or its first open of an MMDevices key (registry.cpp open_key); false: called from inside the sync
+ * (its own registry writes), nothing done */
+bool tt_audio_ensure_mmdevices_registry()
+{
+    static bool done;
+    static __thread bool busy;
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    if (__atomic_load_n(&done, __ATOMIC_ACQUIRE)) return true;
+    if (busy) return false;
+    pthread_mutex_lock(&mu);
+    if (!done) {
+        busy = true;
+        backend_init();
+        sync_endpoint_registry();
+        busy = false;
+        __atomic_store_n(&done, true, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&mu);
+    return true;
+}
 
 TT_COM_CLASS(MMDeviceEnumerator, CLSID_MMDeviceEnumerator, create_enumerator)

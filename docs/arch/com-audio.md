@@ -78,12 +78,13 @@ ALSA path (maintainer decision, Dec 2026; the libpulse backend was removed).
   device in Plasma or pavucontrol. The lists follow the server: new devices are added, removed
   ones become `DEVICE_STATE_NOTPRESENT`, and `IMMNotificationClient` hears about both and about
   default-device changes.
-- The first `IMMDeviceEnumerator` of a process writes each endpoint to Windows' store,
+- A process's first `IMMDeviceEnumerator`, or its first registry open of a path through `MMDevices` (as Windows' Audio
+  Endpoint Builder fills the store at boot: `registry.cpp` `mmdevices_open`), writes each endpoint to Windows' store,
   `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\{Render,Capture}\{guid}` (`DeviceState`,
   `Properties` with description, interface name, form factor, GUID; a key shared by both registry views, as since
   Windows 10 2004); programs read it directly. Endpoints of earlier sessions that are gone become `NOTPRESENT`.
-  Unchanged values are not rewritten. Later state changes are not mirrored, and a fresh prefix has empty keys until
-  the first enumerator (`sync_endpoint_registry`).
+  Unchanged values are not rewritten. Later state changes are not mirrored (`sync_endpoint_registry`,
+  `tt_audio_ensure_mmdevices_registry`).
 - `mmdevapi.dll` (`src/mmdevapi.cpp`, on the public interfaces above): `ActivateAudioInterfaceAsync`
   resolves `{DEVINTERFACE_AUDIO_RENDER/CAPTURE}` (the default endpoint, following changes), MediaDevice's
   `\\?\SWD#MMDEVAPI#<id>#{class}` paths and endpoint ids, activates on a thread-pool thread and calls the

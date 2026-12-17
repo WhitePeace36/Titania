@@ -67,7 +67,7 @@ template <class F> static F k32(const char *n) { return (F)tt_builtin_lookup("ke
 template <class F> static F adv(const char *n) { return (F)tt_builtin_lookup("advapi32", n); }
 
 uint64_t tt_proc_start(pid_t pid);   /* hbroker.cpp: /proc/<pid>/stat's start time, 0: gone */
-static DWORD shared_host_pid(bool wait);
+static DWORD shared_host_pid(const char *group_cmd, bool wait);
 namespace {
 std::string w8(const WCHAR *w, int n = -1) { if (!w) return ""; char *s = tt_w2u(w, n); std::string r = s ? s : ""; free(s); return r; }
 /* the A functions: their strings are in the ANSI code page, Titania keeps UTF-8 */
@@ -660,7 +660,7 @@ bool service_of(HANDLE h, svc_handle &out)
 
 /* one view over both kinds */
 struct view { std::string name, display, binary, account, description, group, deps, privileges; DWORD type, start, error, delayed = 0, preshutdown = 180000, failflag = 0, sidtype = 0, prot = 0; status st;
-              bool shared = false; };   /* shared: a running standard service of the shared svchost (status_pid) */
+              bool shared = false; };   /* shared: a running standard service of its group's shared svchost (status_pid) */
 bool view_of(const svc_handle &h, view &v)
 {
     if (h.builtin >= 0) {
@@ -692,7 +692,7 @@ bool view_of(const svc_handle &h, view &v)
     return true;
 }
 /* SERVICE_STATUS_PROCESS.dwProcessId */
-DWORD status_pid(const view &v) { return v.st.state == SVC_STOPPED ? 0 : v.shared ? shared_host_pid(true) : v.st.pid; }
+DWORD status_pid(const view &v) { return v.st.state == SVC_STOPPED ? 0 : v.shared ? shared_host_pid(v.binary.c_str(), true) : v.st.pid; }
 void fill_status(const status &s, DWORD *out)   /* SERVICE_STATUS */
 {
     out[0] = s.type; out[1] = s.state; out[2] = s.controls; out[3] = s.exit; out[4] = s.specific; out[5] = s.checkpoint; out[6] = s.wait;
@@ -1391,26 +1391,63 @@ bool tt_service_demand_start(const char *name, const std::vector<std::string> &a
     if (pid) reap_later(pid);
     return ok;
 }
-/* The standard services that always run live in one real svchost.exe per prefix (Windows' svchost groups, shared): the
- * PID their status reports (bug: invented ones, 900 + 4n, that no process had: an anti-cheat opening a service's
- * process found none). Started at the start of a session's process (tt_services_process_start) or by the first query
- * of such a status, it holds svchost.lock, locked by its starter and inherited, for its life and ends with the session
- * (tt_svchost_main); svchost.pid names it. */
-constexpr char SHARED_HOST_CMD[] = "C:\\windows\\system32\\svchost.exe -k netsvcs -p", SHARED_HOST_SVC[] = "netsvcs";
-static DWORD shared_host_running(int lock)
+/* The standard services that always run live in real svchost.exe processes, one per svchost group, its command line the
+ * group's ImagePath (Windows' grouped hosts): the PID a service's status reports is a process whose
+ * Win32_Process.CommandLine is that service's Win32_Service.PathName, and services of two groups never share one (bug:
+ * one "-k netsvcs -p" host for all 7 groups, RpcSs' "-k rpcss -p" in it; before that invented PIDs, 900 + 4n, that no
+ * process had: an anti-cheat opening a service's process found none). Started together at the start of a session's
+ * process (tt_services_process_start) or by the first query of such a status, they share svchost.lock, locked by their
+ * starter and inherited: held while any of them lives; each ends with the session (tt_svchost_main). svchost.pid names
+ * them, a "pid start" line per group in shared_hosts() order. */
+struct host_groups { const char *cmd[NBUILTIN]; int n; };
+static const host_groups &shared_hosts()
 {
-    if (!flock(lock, LOCK_SH | LOCK_NB)) { flock(lock, LOCK_UN); return 0; }
-    unsigned long pid = 0; unsigned long long start = 0;
-    std::string t = read_text(dir() + "/svchost.pid");
-    return sscanf(t.c_str(), "%lu %llu", &pid, &start) == 2 && pid && tt_proc_start((pid_t)pid) == start ? (DWORD)pid : 0;
+    static const host_groups g = [] {
+        host_groups r = {};
+        for (const std_svc &b : builtins) {
+            if (b.type != 0x20) continue;
+            int i = 0;
+            while (i < r.n && strcmp(r.cmd[i], b.binary)) i++;
+            if (i == r.n) r.cmd[r.n++] = b.binary;
+        }
+        return r;
+    }();
+    return g;
 }
-static DWORD shared_host_pid(bool wait)
+/* the group's name ("netsvcs"): the host's TITANIA_SERVICE */
+static std::string host_group_name(const char *cmd)
 {
+    const char *k = strstr(cmd, " -k ");
+    if (!k) return "";
+    k += 4;
+    return std::string(k, strcspn(k, " "));
+}
+/* the hosts svchost.pid names while the lock is held (0: none, or gone) */
+static bool shared_hosts_running(int lock, DWORD *pids)
+{
+    if (!flock(lock, LOCK_SH | LOCK_NB)) { flock(lock, LOCK_UN); return false; }
+    std::string t = read_text(dir() + "/svchost.pid");
+    const char *p = t.c_str();
+    bool any = false;
+    for (int i = 0; i < shared_hosts().n; i++) {
+        unsigned long pid = 0; unsigned long long start = 0; int used = 0;
+        if (sscanf(p, "%lu %llu\n%n", &pid, &start, &used) < 2 || !used) break;
+        p += used;
+        pids[i] = pid && tt_proc_start((pid_t)pid) == start ? (DWORD)pid : 0;
+        any |= pids[i] != 0;
+    }
+    return any;
+}
+static DWORD shared_host_pid(const char *group_cmd, bool wait)
+{
+    const host_groups &hs = shared_hosts();
+    int g = 0;
+    while (g < hs.n && strcasecmp(hs.cmd[g], group_cmd)) g++;
+    if (g == hs.n) return 0;
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    static DWORD pid; static uint64_t start, retry_at; static bool failed;
+    static DWORD pid[NBUILTIN]; static uint64_t start[NBUILTIN], retry_at; static bool failed;
     tt::ScopedLock l(mu);
-    if (pid && tt_proc_start((pid_t)pid) == start) return pid;
-    pid = 0;
+    if (pid[g] && tt_proc_start((pid_t)pid[g]) == start[g]) return pid[g];
     if (failed || !tt_prefix) return 0;   /* (no retry from a process whose start failed: no svchost.exe to run) */
     /* a lookup that found no host (its pid file never validated) is not repeated for 5 s: each one waits up to 1 s, and
      * EnumServicesStatusEx asks once per service (rev-829) */
@@ -1418,26 +1455,32 @@ static DWORD shared_host_pid(bool wait)
     int fd = open((dir() + "/svchost.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     if (fd >= 0 && fd < 10) { int f2 = fcntl(fd, F_DUPFD_CLOEXEC, 10); close(fd); fd = f2; }   /* (never the child's 0-3) */
     if (fd < 0) return 0;
-    for (int i = 0; i < (wait ? 100 : 1) && !pid; i++) {   /* another process may be starting it: its pid file comes right after the lock */
+    DWORD got[NBUILTIN] = {};
+    for (int i = 0; i < (wait ? 100 : 1) && !got[g]; i++) {   /* another process may be starting them: their pid file comes right after the lock */
         if (!flock(fd, LOCK_EX | LOCK_NB)) {
-            pid_t child; char *exe = nullptr;
-            int r = spawn_service_host(SHARED_HOST_CMD, SHARED_HOST_SVC, fd, &child, &exe);
-            if (r) { tt_log("svchost: cannot start the service host (%s)\n", strerror(r)); failed = true; break; }
-            tt::U16 cmd(SHARED_HOST_CMD);
-            tt_proclist_register_child(child, 0, exe, cmd.c_str(), true);   /* listed before anybody knows its id */
-            free(exe);
-            char b[64]; snprintf(b, sizeof b, "%u %llu\n", (unsigned)child, (unsigned long long)tt_proc_start(child));
-            write_atomic(dir() + "/svchost.pid", b);
-            reap_later(child);
-            pid = (DWORD)child;
+            std::string b;
+            for (int h = 0; h < hs.n; h++) {
+                pid_t child; char *exe = nullptr;
+                int r = spawn_service_host(hs.cmd[h], host_group_name(hs.cmd[h]).c_str(), fd, &child, &exe);
+                if (r) { tt_log("svchost: cannot start the service host %s (%s)\n", hs.cmd[h], strerror(r)); failed = true; break; }
+                tt::U16 cmd(hs.cmd[h]);
+                tt_proclist_register_child(child, 0, exe, cmd.c_str(), true);   /* listed before anybody knows its id */
+                free(exe);
+                char e[64]; snprintf(e, sizeof e, "%u %llu\n", (unsigned)child, (unsigned long long)tt_proc_start(child));
+                b += e;
+                reap_later(child);
+                got[h] = (DWORD)child;
+            }
+            if (!b.empty()) write_atomic(dir() + "/svchost.pid", b);
             break;
         }
-        if (!(pid = shared_host_running(fd)) && wait) usleep(10000);
+        if (!shared_hosts_running(fd, got) && wait) usleep(10000);
+        else if (!got[g]) break;   /* the set runs without this group's host (it ended): no wait for one */
     }
-    close(fd);   /* (the host's descriptor keeps the lock) */
-    start = pid ? tt_proc_start((pid_t)pid) : 0;
-    if (!pid && wait) retry_at = tt_monotonic_100ns() + 5 * 10000000ull;   /* (no wait: a lost start race is no failed lookup) */
-    return pid;
+    close(fd);   /* (the hosts' descriptors keep the lock) */
+    for (int h = 0; h < hs.n; h++) { pid[h] = got[h]; start[h] = got[h] ? tt_proc_start((pid_t)got[h]) : 0; }
+    if (!pid[g] && wait) retry_at = tt_monotonic_100ns() + 5 * 10000000ull;   /* (no wait: a lost start race is no failed lookup) */
+    return pid[g];
 }
 /* Process start (process.cpp, before any DllMain or entry point): Windows' always-running services are up before any
  * program of the session, so their host is in every process list a program takes. Bug: started by the first service
@@ -1446,7 +1489,7 @@ static DWORD shared_host_pid(bool wait)
  * Cost once it runs: an open, two flocks and a pid file read. */
 void tt_services_process_start(void)
 {
-    if (!tt_service_name && !tt_session0) shared_host_pid(false);   /* only started: no wait for a pid it does not need */
+    if (!tt_service_name && !tt_session0) shared_host_pid(shared_hosts().cmd[0], false);   /* only started (all groups): no wait for a pid it does not need */
 }
 extern bool tt_sched_running(void) __attribute__((weak));   /* taskschd_engine.cpp */
 static bool sched_running(void) { return tt_sched_running && tt_sched_running(); }

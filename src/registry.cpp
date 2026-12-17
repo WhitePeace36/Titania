@@ -88,6 +88,7 @@ DWORD tt_key_access(const std::vector<std::vector<BYTE>> &chain, const std::vect
 bool tt_key_creation_sd(const void *sa, std::vector<BYTE> *sd, bool *dyn);
 char *tt_user_sid_string(void);          /* security.cpp, malloc'd */
 std::vector<BYTE> tt_perf_key_value(const char16_t *name, DWORD *type);   /* pdh.cpp */
+bool tt_audio_ensure_mmdevices_registry();   /* audio.cpp: the audio endpoint store, once per process */
 
 namespace {
 #define PRIVATE_KEY u"SECURITY\\Runtime"   /* Titania's own per-prefix data (seed_defaults, tt_reg_private_*) */
@@ -3102,6 +3103,27 @@ LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out,
 }
 bool is_performance(HANDLE h);
 LONG performance_key(HANDLE h, LONG text);
+/* A path through HKLM\...\CurrentVersion\MMDevices (any open of a key below it names it once): the audio endpoint store
+ * is filled first, as Windows' Audio Endpoint Builder has it at boot, so a fresh prefix's Render/Capture keys are not
+ * empty for a program that reads them before (or without) an IMMDeviceEnumerator. Its writes are the system's, not
+ * this call's program's: a call of their own (tt_reg_depth 0). Once done: a flag check. */
+static void mmdevices_open(const char16_t *sub)
+{
+    static bool done;
+    if (__atomic_load_n(&done, __ATOMIC_ACQUIRE) || !sub) return;
+    static const char16_t k[] = u"mmdevices";
+    for (const char16_t *s = sub; *s; s++) {
+        size_t i = 0;
+        while (k[i] && (s[i] | 0x20) == k[i]) i++;   /* (ASCII letters: a terminator never matches) */
+        if (k[i]) continue;
+        int depth = tt_reg_depth; bool app = tt_reg_app;
+        tt_reg_depth = 0;
+        bool ok = tt_audio_ensure_mmdevices_registry();
+        tt_reg_depth = depth; tt_reg_app = app;
+        if (ok) __atomic_store_n(&done, true, __ATOMIC_RELEASE);
+        return;
+    }
+}
 /* ... and a key a program looks for a Microsoft runtime with (src/redist.cpp: WebView2Loader's EdgeUpdate key)
  * that is not there may start that runtime's install; outside the registry lock */
 LONG open_key(HANDLE parent, const char16_t *sub, bool create, HANDLE *out, DWORD *disp, DWORD opt = 0, DWORD sam = 0,
@@ -3109,6 +3131,7 @@ LONG open_key(HANDLE parent, const char16_t *sub, bool create, HANDLE *out, DWOR
 {
     if (!out) return ERROR_INVALID_PARAMETER;
     if (is_performance(parent) && (create || sub)) return performance_key(parent, ERROR_INVALID_HANDLE);
+    mmdevices_open(sub);
     HANDLE h = nullptr;   /* the program's variables are written without the lock */
     DWORD d = 0;
     LONG r = open_key_impl(parent, sub, create, &h, &d, opt, sam, init_sd, init_sd_dyn, cls);
