@@ -2983,3 +2983,6 @@ src/crypt_keys.cpp        ^(crypt32|wave_1061_wine_conf_crypt32)\b
 src/crypt32.cpp           ^(crypt32|wave_1061_wine_conf_crypt32)\b
 src/cryptnet.cpp          ^(wintrust_cryptnet|wave_1061_wine_conf_crypt32)\b
 src/crypt_msg.cpp         ^(crypt32|authenticode|wave_1061_wine_conf_crypt32)\b
+# wave_1072: AoE3:DE: __wine_dbg_output to TITANIA_LOG, its unfinished line and the caller chain at MessageBox
+tests/wave_1072_dbglog_msgbox.c ^wave_1072_dbglog_msgbox\b
+src/msgbox.cpp            ^wave_1072_dbglog_msgbox\b

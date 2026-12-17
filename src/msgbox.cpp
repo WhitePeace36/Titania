@@ -25,6 +25,7 @@
 
 using namespace tt_ui;
 void tt_relay_dump(int n);   /* TITANIA_RELAY: the calls that led to a message box */
+void tt_wine_dbg_flush(void);   /* unixlib.cpp: the thread's unfinished __wine_dbg_output line */
 
 /* the button texts by ID - 1 (IDOK .. IDCONTINUE): the dialog's, MB_GetString's and user32's string bundle 51 */
 const char16_t *const tt_mb_button_text[11] = { u"OK", u"Cancel", u"&Abort", u"&Retry", u"&Ignore", u"&Yes", u"&No", u"&Close",
@@ -324,8 +325,14 @@ int show_box(const MSGBOXPARAMSW_ *p, DWORD timeout)
     {
         std::u16string a = m.caption, b = m.text;
         char *c = tt_w2u((const WCHAR *)a.c_str(), -1), *t = tt_w2u((const WCHAR *)b.c_str(), -1);
+        tt_wine_dbg_flush();   /* a program's err: text that explains the box comes first */
         tt_log("MessageBox [%s]: %s\n", c, t);
         free(c); free(t);
+#ifdef __x86_64__
+        /* TITANIA_DEBUG: the program's call chain (module+offset), from seh.cpp's SIG_STACKDUMP (SIGRTMIN + 6) handler,
+         * which walks this thread's host frames up to the program's and unwinds those; i386 has no such handler */
+        if (tt_debug) tgkill(getpid(), gettid(), SIGRTMIN + 6);
+#endif
         if (getenv("TITANIA_RELAY")) tt_relay_dump(300);   /* the calls that led to the message */
     }
     if (tt_msgbox_auto()) return auto_answer(p->dwStyle);
