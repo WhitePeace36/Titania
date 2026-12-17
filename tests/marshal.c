@@ -332,9 +332,9 @@ static void test_variant(void)
     ITest obj = { &test_vtbl, 1, 3, NULL };
     V_UNKNOWN(&v) = (IUnknown *)&obj;
     ULONG sz = VARIANT_UserSize(&flags_inproc, 0, &v);
-    CHECK(sz == 24 + 8 + 64);
+    CHECK(sz == 24 + 8 + 216);   /* Win11 26100 CoGetMarshalSizeMax(INPROC) = 216 */
     end = VARIANT_UserMarshal(&flags_inproc, wire, &v);
-    CHECK(end == wire + sz && w[6] == 64 && w[7] == 64 && w[8] == 0x574f454d && obj.refs == 2);
+    CHECK(end == wire + 24 + 8 + 64 && end <= wire + sz && w[6] == 64 && w[7] == 64 && w[8] == 0x574f454d && obj.refs == 2);
     VariantInit(&back);
     CHECK(VARIANT_UserUnmarshal(&flags_inproc, wire, &back) == end && V_VT(&back) == VT_UNKNOWN && V_UNKNOWN(&back) == (IUnknown *)&obj);
     VARIANT_UserFree(&flags_inproc, &back);
@@ -651,9 +651,9 @@ static void test_wdtp(void)
     ITest obj = { &test_vtbl, 1, 9, NULL };
     IUnknown *unk = (IUnknown *)&obj, *back = NULL;
     ULONG sz = WdtpInterfacePointer_UserSize(&flags_inproc, flags_inproc, 0, unk, &IID_ITest);
-    CHECK(sz == 8 + 64);
+    CHECK(sz == 8 + 216);   /* Win11 26100 CoGetMarshalSizeMax(INPROC) = 216 */
     BYTE *end = WdtpInterfacePointer_UserMarshal(&flags_inproc, flags_inproc, wire, unk, &IID_ITest);
-    CHECK(end == wire + sz && ((DWORD *)wire)[0] == 64 && ((DWORD *)wire)[1] == 64 && obj.refs == 2);
+    CHECK(end == wire + 8 + 64 && end <= wire + sz && ((DWORD *)wire)[0] == 64 && ((DWORD *)wire)[1] == 64 && obj.refs == 2);
     CHECK(WdtpInterfacePointer_UserUnmarshal(&flags_inproc, wire, &back, &IID_ITest) == end && back == unk && obj.refs == 2);
     WdtpInterfacePointer_UserFree(back);
     CHECK(obj.refs == 1);
@@ -861,7 +861,7 @@ static void test_usrmarshal_audit(void)
         CHECK(SafeArrayPutElement(sa, &idx, (IUnknown *)&obj) == S_OK && obj.refs == 2);
         ULONG sz = LPSAFEARRAY_UserSize(&flags_inproc, 0, &sa);
         BYTE *end = LPSAFEARRAY_UserMarshal(&flags_inproc, wire, &sa);
-        CHECK(end == wire + sz);
+        CHECK(end > wire && end <= wire + sz);
         sm.BufferStart = wire; sm.BufferEnd = end;
         CHECK(LPSAFEARRAY_UserUnmarshal(&cb.Flags, wire, &back) == end && back);
         if (back) {

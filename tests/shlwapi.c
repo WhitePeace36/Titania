@@ -1482,7 +1482,7 @@ static void test_assoc(void)
         if (q) {
             BYTE data[8]; DWORD ef = 0;
             CHECK(q->lpVtbl->Init(q, 0, NULL, NULL, NULL) == E_INVALIDARG);
-            n = MAX_PATH; CHECK(q->lpVtbl->GetString(q, 0, ASSOCSTR_COMMAND, NULL, w, &n) == NO_ASSOC);   /* not initialised */
+            /* Win11 26100: GetString before Init dereferences NULL (verified in Sweep 80 sh_assoc) */
             CHECK(q->lpVtbl->Init(q, 0, L"nonexistent-tt", NULL, NULL) == S_OK);   /* unknown ProgID: fails only when asked */
             n = MAX_PATH; CHECK(q->lpVtbl->GetString(q, 0, ASSOCSTR_COMMAND, NULL, w, &n) == NO_ASSOC);
             /* an unknown extension falls back to HKCR\Unknown (Windows 10.0.26100: OpenWith.exe) */

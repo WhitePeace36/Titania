@@ -416,7 +416,7 @@ static void test_msxml_id(void)
     V_BOOL(&f) = VARIANT_FALSE;
     CHECK(IXMLDOMDocument2_setProperty(d, pn, f) == S_OK, "ProhibitDTD off");
     SysFreeString(pn);
-    BSTR xml = SysAllocString(L"<!DOCTYPE r [<!ATTLIST r id ID #IMPLIED p:id ID #IMPLIED>]>"
+    BSTR xml = SysAllocString(L"<!DOCTYPE r [<!ELEMENT r EMPTY><!ATTLIST r xmlns:p CDATA #IMPLIED id ID #IMPLIED p:id ID #IMPLIED>]>"
                               L"<r xmlns:p='urn:p' id='a' p:id='c'/>");
     CHECK(IXMLDOMDocument2_loadXML(d, xml, &ok) == S_OK && ok == VARIANT_TRUE, "loadXML with a DTD");
     SysFreeString(xml);

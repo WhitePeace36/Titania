@@ -240,7 +240,7 @@ static void test_names(void)
     el = sizeof enc;
     CHECKERR(CertStrToNameW(X509_ASN_ENCODING, L"CN=\"unterminated", CERT_X500_NAME_STR, NULL, enc, &el, &err), CRYPT_E_INVALID_X500_STRING);
     el = sizeof enc;
-    CHECKERR(CertStrToNameW(X509_ASN_ENCODING, NULL, CERT_X500_NAME_STR, NULL, enc, &el, NULL), ERROR_INVALID_PARAMETER);
+    CHECK(CertStrToNameW(X509_ASN_ENCODING, NULL, CERT_X500_NAME_STR, NULL, enc, &el, NULL) && el == 2);   /* Win11 26100: NULL is empty X.500 name */
     el = 4;
     CHECKERR(CertStrToNameW(X509_ASN_ENCODING, L"CN=Juan Lang", CERT_X500_NAME_STR, NULL, enc, &el, NULL), ERROR_MORE_DATA);
     CHECK(el > 4);
