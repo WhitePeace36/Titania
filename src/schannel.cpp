@@ -10,11 +10,12 @@
  * stream buffers describe. Server certificates are verified against the host's CA store and the
  * target name unless the program validates them itself (SCH_CRED_MANUAL_CRED_VALIDATION or
  * ISC_REQ_MANUAL_CRED_VALIDATION); SECPKG_ATTR_REMOTE_CERT_CONTEXT returns a crypt32 context whose
- * store holds the chain the server sent. Client certificates, servers (AcceptSecurityContext),
- * ALPN and NTLM/Kerberos/Negotiate are not implemented.
+ * store holds the chain the server sent. NTLM: same-process loopback handshakes, and an NTLMv2 client
+ * ([MS-NLMP]) with explicit credentials against real servers; Kerberos is not implemented.
  */
 #include "titania.h"
 #include "fingerprint.h"
+#include "nls.h"
 unsigned tt_tls_trust_generation(void);                                              /* src/crypt32.cpp */
 bool tt_tls_has_disallowed(void);                                                    /* src/crypt32.cpp */
 bool tt_tls_is_disallowed_der(const unsigned char *der, size_t len);                 /* src/crypt32.cpp */
@@ -102,6 +103,7 @@ struct ConnectionInfo { DWORD dwProtocol; DWORD aiCipher, dwCipherStrength, aiHa
 namespace cr {
 EVP_PKEY *capi_prov_key(ULONG_PTR hprov, DWORD keyspec, bool *exportable = nullptr);
 EVP_PKEY *ncrypt_key_pkey(ULONG_PTR h);
+EVP_MD *md_fetch(const char *name);
 }
 
 namespace {
@@ -120,7 +122,12 @@ struct sch_cred {
     ULONG cred_use = 0;
     DWORD enabled_protocols = 0;
     std::string user_name;
+    std::u16string nt_user, nt_domain;   /* explicit NTLM credentials: names and the NT hash (MD4 of the password) */
+    uint8_t nt_hash[16] = {};
+    bool has_nt_hash = false;
 };
+/* one direction of an NTLMv2 session with a real server ([MS-NLMP] 3.4.4.2, extended session security) */
+struct nlmp_dir { uint8_t sign[16]; uint8_t S[256]; uint8_t i, j; uint32_t seq; };
 struct sch_ctx {
     uint32_t slot_idx = UINT32_MAX;
     SecHandle handle = {};
@@ -150,6 +157,11 @@ struct sch_ctx {
     std::vector<uint8_t> dtls_hello;
     uint8_t dtls_retrans_seq = 0;
     uint8_t sign_key[32] = {};
+    /* client authenticated to a real NTLM server: MS-NLMP sign/seal instead of the loopback scheme */
+    bool ntlm_remote = false, has_ntowf = false;
+    nlmp_dir nl_out = {}, nl_in = {};
+    std::u16string nt_user, nt_domain;
+    uint8_t ntowf2[16] = {};             /* NTOWFv2: the response key of the explicit credentials */
 };
 
 /* Process-wide SSL_CTX cache (keyed by (min_ver, max_ver)) sharing one initialized X509_STORE
@@ -422,6 +434,7 @@ static void cred_destroy(sch_cred *c)
 {
     if (!c) return;
     if (c->ssl_ctx) SSL_CTX_free(c->ssl_ctx);   /* reference-counted: live contexts keep it */
+    explicit_bzero(c->nt_hash, sizeof c->nt_hash);
     delete c;
 }
 static void ctx_destroy(sch_ctx *c)
@@ -439,6 +452,9 @@ static void ctx_destroy(sch_ctx *c)
     if (c->pending_sess) SSL_SESSION_free(c->pending_sess);   /* never accepted: never cached */
     free_chain(c->pending_chain);
     explicit_bzero(c->sign_key, sizeof c->sign_key);
+    explicit_bzero(c->ntowf2, sizeof c->ntowf2);
+    explicit_bzero(&c->nl_out, sizeof c->nl_out);
+    explicit_bzero(&c->nl_in, sizeof c->nl_in);
     pthread_mutex_destroy(&c->lock);
     delete c;
 }
@@ -780,6 +796,8 @@ static std::string capture_current_sam_user()
     return {};
 }
 
+bool ntlm_cred_secret(const void *auth, sch_cred *c);   /* after decode_auth_identity */
+
 static bool parse_winnt_auth_id(const void *auth, std::string *out_user)
 {
     if (!auth || !tt_mem_readable(auth, sizeof(ULONG) * 2)) return false;
@@ -933,6 +951,7 @@ SECURITY_STATUS acquire(const std::string &package, ULONG use, void *auth, SecHa
         c->cred_use = use & 3u;
         if (auth && parse_winnt_auth_id(auth, &c->user_name)) {
             c->has_auth_id = true;
+            c->has_nt_hash = ntlm_cred_secret(auth, c);
         } else {
             c->user_name = capture_current_sam_user();
         }
@@ -1079,22 +1098,162 @@ static uint8_t ntlm_loopback_secret[32] = {};
 static bool ntlm_secret_ok = false;
 static void init_ntlm_secret() { ntlm_secret_ok = RAND_bytes(ntlm_loopback_secret, sizeof ntlm_loopback_secret) == 1; }
 
-bool hmac_sha256_parts(const uint8_t *key, size_t klen, std::initializer_list<std::pair<const void *, size_t>> parts, uint8_t out[32])
+using byte_parts = std::initializer_list<std::pair<const void *, size_t>>;
+
+static EVP_MAC_CTX *hmac_new(const char *md, const uint8_t *key, size_t klen)
 {
     EVP_MAC *mac_alg = EVP_MAC_fetch(nullptr, "HMAC", nullptr);
-    if (!mac_alg) return false;
-    EVP_MAC_CTX *mctx = EVP_MAC_CTX_new(mac_alg);
+    EVP_MAC_CTX *mctx = mac_alg ? EVP_MAC_CTX_new(mac_alg) : nullptr;
     EVP_MAC_free(mac_alg);
-    if (!mctx) return false;
-    char digest[] = "SHA256";
-    OSSL_PARAM params[] = { OSSL_PARAM_construct_utf8_string("digest", digest, 0), OSSL_PARAM_construct_end() };
-    bool ok = EVP_MAC_init(mctx, key, klen, params) == 1;
-    for (auto &p : parts)
-        if (ok && p.second) ok = EVP_MAC_update(mctx, (const unsigned char *)p.first, p.second) == 1;
+    OSSL_PARAM params[] = { OSSL_PARAM_construct_utf8_string("digest", (char *)md, 0), OSSL_PARAM_construct_end() };
+    if (mctx && EVP_MAC_init(mctx, key, klen, params) != 1) { EVP_MAC_CTX_free(mctx); mctx = nullptr; }
+    return mctx;
+}
+
+/* frees mctx */
+static bool hmac_final(EVP_MAC_CTX *mctx, bool ok, uint8_t *out, size_t olen)
+{
     size_t mlen = 0;
-    if (ok) ok = EVP_MAC_final(mctx, out, &mlen, 32) == 1 && mlen == 32;
+    if (ok) ok = EVP_MAC_final(mctx, out, &mlen, olen) == 1 && mlen == olen;
     EVP_MAC_CTX_free(mctx);
     return ok;
+}
+
+static bool hmac_parts(const char *md, size_t olen, const uint8_t *key, size_t klen, byte_parts parts, uint8_t *out)
+{
+    EVP_MAC_CTX *mctx = hmac_new(md, key, klen);
+    if (!mctx) return false;
+    bool ok = true;
+    for (auto &p : parts)
+        if (ok && p.second) ok = EVP_MAC_update(mctx, (const unsigned char *)p.first, p.second) == 1;
+    return hmac_final(mctx, ok, out, olen);
+}
+
+bool hmac_sha256_parts(const uint8_t *key, size_t klen, byte_parts parts, uint8_t out[32])
+{
+    return hmac_parts("SHA256", 32, key, klen, parts, out);
+}
+
+static bool hmac_md5_parts(const uint8_t *key, size_t klen, byte_parts parts, uint8_t out[16])
+{
+    return hmac_parts("MD5", 16, key, klen, parts, out);
+}
+
+static bool md5_parts(byte_parts parts, uint8_t out[16])
+{
+    EVP_MD_CTX *m = EVP_MD_CTX_new();
+    bool ok = m && EVP_DigestInit_ex(m, EVP_md5(), nullptr) == 1;
+    for (auto &p : parts)
+        if (ok && p.second) ok = EVP_DigestUpdate(m, p.first, p.second) == 1;
+    unsigned n = 0;
+    if (ok) ok = EVP_DigestFinal_ex(m, out, &n) == 1 && n == 16;
+    EVP_MD_CTX_free(m);
+    return ok;
+}
+
+/* ---- [MS-NLMP] NTLMv2 with extended session security, for a client talking to a real server ---- */
+static void rc4_init(nlmp_dir &d, const uint8_t key[16])
+{
+    for (int i = 0; i < 256; i++) d.S[i] = (uint8_t)i;
+    for (int i = 0, j = 0; i < 256; i++) {
+        j = (j + d.S[i] + key[i & 15]) & 0xFF;
+        std::swap(d.S[i], d.S[j]);
+    }
+    d.i = d.j = 0;
+}
+
+static void rc4_run(nlmp_dir &d, uint8_t *p, size_t n)
+{
+    for (size_t k = 0; k < n; k++) {
+        d.i = (uint8_t)(d.i + 1);
+        d.j = (uint8_t)(d.j + d.S[d.i]);
+        std::swap(d.S[d.i], d.S[d.j]);
+        p[k] ^= d.S[(uint8_t)(d.S[d.i] + d.S[d.j])];
+    }
+}
+
+/* SIGNKEY/SEALKEY ([MS-NLMP] 3.4.5.2-3, 128-bit): the magic constants include their terminating NUL */
+static bool nlmp_derive_keys(sch_ctx *c, const uint8_t esk[16])
+{
+    static const char cs_sign[] = "session key to client-to-server signing key magic constant";
+    static const char sc_sign[] = "session key to server-to-client signing key magic constant";
+    static const char cs_seal[] = "session key to client-to-server sealing key magic constant";
+    static const char sc_seal[] = "session key to server-to-client sealing key magic constant";
+    uint8_t out_seal[16], in_seal[16];
+    bool ok = md5_parts({ { esk, 16 }, { cs_sign, sizeof cs_sign } }, c->nl_out.sign) &&
+              md5_parts({ { esk, 16 }, { sc_sign, sizeof sc_sign } }, c->nl_in.sign) &&
+              md5_parts({ { esk, 16 }, { cs_seal, sizeof cs_seal } }, out_seal) &&
+              md5_parts({ { esk, 16 }, { sc_seal, sizeof sc_seal } }, in_seal);
+    if (ok) {
+        rc4_init(c->nl_out, out_seal);
+        rc4_init(c->nl_in, in_seal);
+        c->nl_out.seq = c->nl_in.seq = 0;
+    }
+    explicit_bzero(out_seal, sizeof out_seal);
+    explicit_bzero(in_seal, sizeof in_seal);
+    return ok;
+}
+
+/* HMAC_MD5(SigningKey, SeqNum || every DATA buffer, read-only ones too)[0..7] */
+static bool nlmp_checksum(const nlmp_dir &d, SecBufferDesc *m, uint8_t cks[8])
+{
+    EVP_MAC_CTX *mctx = hmac_new("MD5", d.sign, sizeof d.sign);
+    if (!mctx) return false;
+    uint8_t seq[4], mac[16];
+    wr_le32(seq, d.seq);
+    bool ok = EVP_MAC_update(mctx, seq, 4) == 1;
+    for (ULONG i = 0; ok && i < m->cBuffers; i++) {
+        const SecBuffer &b = m->pBuffers[i];
+        if (btype(b) != SECBUFFER_DATA || !b.cbBuffer) continue;
+        ok = b.cbBuffer <= 64u * 1024u * 1024u && b.pvBuffer && tt_mem_readable(b.pvBuffer, b.cbBuffer) &&
+             EVP_MAC_update(mctx, (const unsigned char *)b.pvBuffer, b.cbBuffer) == 1;
+    }
+    ok = hmac_final(mctx, ok, mac, sizeof mac);
+    memcpy(cks, mac, 8);
+    explicit_bzero(mac, sizeof mac);
+    return ok;
+}
+
+/* NTLMSSP_MESSAGE_SIGNATURE: Version 1, the checksum (RC4-sealed after a key exchange), SeqNum */
+static void nlmp_signature(nlmp_dir &d, bool key_exch, uint8_t cks[8], uint8_t sig[16])
+{
+    if (key_exch) rc4_run(d, cks, 8);
+    wr_le32(sig, 1u);
+    memcpy(sig + 4, cks, 8);
+    wr_le32(sig + 12, d.seq++);
+}
+
+/* RC4 over the writable DATA buffers (read-only and READONLY_WITH_CHECKSUM ones are only signed) */
+static void nlmp_crypt_data(nlmp_dir &d, SecBufferDesc *m)
+{
+    for (ULONG i = 0; i < m->cBuffers; i++) {
+        SecBuffer &b = m->pBuffers[i];
+        if (btype(b) == SECBUFFER_DATA && !(b.BufferType & 0x90000000u)) rc4_run(d, (uint8_t *)b.pvBuffer, b.cbBuffer);
+    }
+}
+
+/* MakeSignature/VerifySignature/EncryptMessage/DecryptMessage of a real-server context (c->lock held, buffers
+ * validated); connection-oriented NTLM numbers the messages itself, the caller's MessageSeqNo is not used */
+static SECURITY_STATUS nlmp_sign(sch_ctx *c, SecBufferDesc *m, bool seal, uint8_t sig[16])
+{
+    uint8_t cks[8];
+    if (!nlmp_checksum(c->nl_out, m, cks)) return SEC_E_INVALID_TOKEN;
+    if (seal) nlmp_crypt_data(c->nl_out, m);
+    nlmp_signature(c->nl_out, (c->ntlm_flags & 0x40000000u) != 0, cks, sig);
+    explicit_bzero(cks, sizeof cks);
+    return SEC_E_OK;
+}
+
+static SECURITY_STATUS nlmp_verify(sch_ctx *c, SecBufferDesc *m, bool sealed, const uint8_t got[16])
+{
+    if (sealed) nlmp_crypt_data(c->nl_in, m);
+    uint8_t cks[8], sig[16];
+    if (!nlmp_checksum(c->nl_in, m, cks)) return SEC_E_INVALID_TOKEN;
+    nlmp_signature(c->nl_in, (c->ntlm_flags & 0x40000000u) != 0, cks, sig);
+    int diff = CRYPTO_memcmp(sig, got, 16);
+    explicit_bzero(cks, sizeof cks);
+    explicit_bzero(sig, sizeof sig);
+    return diff ? SEC_E_MESSAGE_ALTERED : SEC_E_OK;
 }
 
 SECURITY_STATUS ntlm_read_in_token(SecBufferDesc *in, const uint8_t **ptr, size_t *len)
@@ -1161,6 +1320,110 @@ static ULONG ntlm_server_attr(ULONG req, ULONG flags, bool stage1)
     return ret;
 }
 
+/* AUTHENTICATE_MESSAGE with an NTLMv2 response ([MS-NLMP] 3.1.5.1.2, 3.3.2) to a real server's CHALLENGE (tlen >= 48)
+ * shortcut: no MIC/MsvAvFlags, an empty workstation name and ASCII-only OEM strings (all optional for servers);
+ * add them if a server insists. */
+static SECURITY_STATUS ntlm_client_remote(sch_ctx *c, ULONG req, const uint8_t *tok, size_t tlen, uint32_t our_flags,
+                                          SecBufferDesc *out, uint32_t *neg_out)
+{
+    if (!c->has_ntowf) return SEC_E_UNSUPPORTED_FUNCTION;   /* no password (EX2 packed credentials) */
+    uint32_t neg = rd_le32(tok + 20) & (our_flags | 0x00800000u /* NEGOTIATE_TARGET_INFO */);
+    if (neg & 0x00080000u /* EXTENDED_SESSIONSECURITY */) neg &= ~0x80u /* LM_KEY */;
+    /* Windows' default NtlmMinClientSec asks for 128-bit keys; signing and sealing are only done with extended
+     * session security (NTLMv1-style CRC32 signatures are not implemented) */
+    if ((neg & 0x30u /* SIGN | SEAL */) && (neg & 0x20080000u) != 0x20080000u) return SEC_E_UNSUPPORTED_FUNCTION;
+    const uint8_t *ti = nullptr;
+    size_t tilen = 0;
+    if (neg & 0x00800000u) {
+        uint32_t off = rd_le32(tok + 44);
+        tilen = rd_le16(tok + 40);
+        if (off > tlen || tilen > tlen - off) return SEC_E_INVALID_TOKEN;
+        ti = tok + off;
+    }
+    uint64_t now = 0;   /* the server's MsvAvTimestamp, else the current FILETIME */
+    bool av_time = false;
+    for (size_t p = 0; ti && p + 4 <= tilen;) {
+        uint16_t id = rd_le16(ti + p), len = rd_le16(ti + p + 2);
+        if (id == 0 /* MsvAvEOL */ || len > tilen - p - 4) break;
+        if (id == 7 /* MsvAvTimestamp */ && len == 8) { memcpy(&now, ti + p + 4, 8); av_time = true; }
+        p += 4 + (size_t)len;
+    }
+    if (!av_time) {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        now = (uint64_t)(ts.tv_sec + 11644473600LL) * 10000000u + (uint64_t)ts.tv_nsec / 100;
+    }
+    /* NtChallengeResponse = NTProofStr || temp, temp = 1, 1, Z(6), Time, ClientChallenge, Z(4), ServerName, Z(4) */
+    std::vector<uint8_t> nt(16 + 28 + tilen + 4, 0);
+    uint8_t *temp = nt.data() + 16, cc[8], lm[24] = {}, sbk[16], esk[16], enc_key[16];
+    temp[0] = temp[1] = 1;
+    memcpy(temp + 8, &now, 8);
+    if (RAND_bytes(cc, sizeof cc) != 1) return SEC_E_INTERNAL_ERROR;
+    memcpy(temp + 16, cc, 8);
+    if (tilen) memcpy(temp + 28, ti, tilen);
+    bool ok = hmac_md5_parts(c->ntowf2, 16, { { tok + 24, 8 }, { temp, nt.size() - 16 } }, nt.data()) &&
+              hmac_md5_parts(c->ntowf2, 16, { { nt.data(), 16 } }, sbk);   /* SessionBaseKey = KeyExchangeKey */
+    /* LMv2 only without a server timestamp ([MS-NLMP] 3.1.5.1.2: Z(24) otherwise) */
+    if (ok && !av_time) {
+        ok = hmac_md5_parts(c->ntowf2, 16, { { tok + 24, 8 }, { cc, 8 } }, lm);
+        memcpy(lm + 16, cc, 8);
+    }
+    if (ok && (neg & 0x40000000u /* KEY_EXCH */)) {
+        ok = RAND_bytes(esk, sizeof esk) == 1;
+        nlmp_dir k;
+        rc4_init(k, sbk);
+        memcpy(enc_key, esk, 16);
+        rc4_run(k, enc_key, 16);
+        explicit_bzero(&k, sizeof k);
+    } else {
+        memcpy(esk, sbk, 16);
+    }
+    explicit_bzero(sbk, sizeof sbk);
+    if (!ok) { explicit_bzero(esk, sizeof esk); return SEC_E_INTERNAL_ERROR; }
+
+    bool uni = neg & 1u /* NEGOTIATE_UNICODE */;
+    auto enc = [uni](const std::u16string &str) {
+        std::vector<uint8_t> v;
+        for (char16_t ch : str) {
+            if (uni) { v.push_back((uint8_t)ch); v.push_back((uint8_t)(ch >> 8)); }
+            else v.push_back(ch < 0x80 ? (uint8_t)ch : (uint8_t)'?');
+        }
+        return v;
+    };
+    std::vector<uint8_t> dom = enc(c->nt_domain), usr = enc(c->nt_user), m(72, 0);
+    memcpy(m.data(), "NTLMSSP\0", 8);
+    wr_le32(&m[8], 3u);
+    auto field = [&m](size_t at, const uint8_t *p, size_t n) {
+        if (n > 0xFFFF) return false;
+        wr_le16(&m[at], (uint16_t)n); wr_le16(&m[at + 2], (uint16_t)n); wr_le32(&m[at + 4], (uint32_t)m.size());
+        m.insert(m.end(), p, p + n);
+        return true;
+    };
+    ok = field(12, lm, sizeof lm) && field(20, nt.data(), nt.size()) && field(28, dom.data(), dom.size()) &&
+         field(36, usr.data(), usr.size()) && field(44, nullptr, 0) &&
+         field(52, enc_key, (neg & 0x40000000u) ? 16 : 0);
+    wr_le32(&m[60], neg);
+    const uint8_t ver[8] = { TT_WIN_MAJOR, TT_WIN_MINOR, TT_WIN_BUILD & 0xFF, TT_WIN_BUILD >> 8, 0, 0, 0, 15 };
+    memcpy(&m[64], ver, 8);
+    SECURITY_STATUS st = ok ? ntlm_write_out_token(out, req, m.data(), m.size()) : SEC_E_INVALID_TOKEN;
+    if (st == SEC_E_OK) {
+        tt::ScopedLock l(c->lock);
+        if (c->ntlm_server || c->ntlm_stage != 1) st = SEC_E_INVALID_HANDLE;
+        else if (!nlmp_derive_keys(c, esk)) st = SEC_E_INTERNAL_ERROR;
+        else {
+            memset(c->sign_key, 0, sizeof c->sign_key);
+            memcpy(c->sign_key, esk, 16);   /* SECPKG_ATTR_SESSION_KEY: the exported session key */
+            c->ntlm_flags = neg;
+            c->ntlm_remote = true;
+            c->ntlm_stage = 2;
+            c->done = true;
+        }
+    }
+    explicit_bzero(esk, sizeof esk);
+    *neg_out = neg;
+    return st;
+}
+
 SECURITY_STATUS ntlm_client_init(sch_cred *cr, ctx_ref &c, SecHandle *ctx, ULONG req, SecBufferDesc *in, SecHandle *newctx, SecBufferDesc *out, ULONG *attr)
 {
     if (!c) {
@@ -1179,6 +1442,16 @@ SECURITY_STATUS ntlm_client_init(sch_cred *cr, ctx_ref &c, SecHandle *ctx, ULONG
         nc->ntlm = true;
         nc->ntlm_mutual = (req & 2u /* ISC_REQ_MUTUAL_AUTH */) != 0;
         nc->has_auth_id = cr->has_auth_id;
+        if (cr->has_nt_hash) {
+            /* NTOWFv2 = HMAC_MD5(NT hash, UNICODE(Uppercase(User)) || UNICODE(UserDom)) */
+            std::u16string up = cr->nt_user;
+            for (char16_t &ch : up) ch = (char16_t)tt_upcase16_hot((WCHAR)ch);
+            nc->nt_user = cr->nt_user;
+            nc->nt_domain = cr->nt_domain;
+            nc->has_ntowf = hmac_md5_parts(cr->nt_hash, sizeof cr->nt_hash,
+                                           { { up.data(), up.size() * sizeof(char16_t) },
+                                             { cr->nt_domain.data(), cr->nt_domain.size() * sizeof(char16_t) } }, nc->ntowf2);
+        }
         nc->ntlm_stage = 1;
         nc->ntlm_flags = m.flags;
         SecHandle nh{};
@@ -1208,10 +1481,18 @@ SECURITY_STATUS ntlm_client_init(sch_cred *cr, ctx_ref &c, SecHandle *ctx, ULONG
         return SEC_E_INTERNAL_ERROR;
     int match = CRYPTO_memcmp(tag, tok + 32, 8);
     explicit_bzero(tag, sizeof tag);
-    /* a challenge from a real server needs an NTLMv2 response from the caller's credentials, which is not
-       implemented: fail honestly so the caller falls back to another scheme (bug: an anonymous dummy
-       AUTHENTICATE came back with SEC_E_OK, and HTTP clients looped on the server's next 401/407) */
-    if (match != 0) return has_auth_id ? SEC_E_UNSUPPORTED_FUNCTION : SEC_E_NO_CREDENTIALS;
+    /* a challenge from a real server: an NTLMv2 response from the caller's explicit credentials; without them
+       fail honestly so the caller falls back to another scheme (bug: an anonymous dummy AUTHENTICATE came back
+       with SEC_E_OK, and HTTP clients looped on the server's next 401/407) */
+    if (match != 0) {
+        if (!has_auth_id) return SEC_E_NO_CREDENTIALS;
+        uint32_t neg = 0;
+        st = ntlm_client_remote(c.get(), req, tok, tlen, ntlm_flags, out, &neg);
+        if (st != SEC_E_OK) return st;
+        if (newctx && newctx != ctx && tt_mem_writable(newctx, sizeof *newctx)) *newctx = c->handle;
+        if (attr && tt_mem_writable(attr, sizeof *attr)) *attr = ntlm_client_attr(req, neg, false, ntlm_mutual);
+        return SEC_E_OK;
+    }
 
     uint32_t neg_flags = ntlm_flags | 0x02004000u;
     uint8_t client_nonce[16] = {}, sess_key[32] = {}, proof[32] = {};
@@ -1575,6 +1856,12 @@ SECURITY_STATUS ntlm_encrypt(sch_ctx *c, ULONG qop, SecBufferDesc *d, ULONG seq)
     if (!tt_mem_writable(tok, sizeof *tok) || !tt_mem_writable(tok->pvBuffer, NTLM_TRAILER_SIZE)) return SEC_E_INVALID_TOKEN;
     if (!validate_ntlm_data_bufs(d, nullptr)) return SEC_E_INVALID_TOKEN;
     (void)qop;
+    if (c->ntlm_remote) {   /* sealed when SEAL was negotiated, else only signed */
+        uint8_t sig[16];
+        SECURITY_STATUS st = nlmp_sign(c, d, (c->ntlm_flags & 0x20u) != 0, sig);
+        if (st == SEC_E_OK) { memcpy(tok->pvBuffer, sig, sizeof sig); tok->cbBuffer = NTLM_TRAILER_SIZE; }
+        return st;
+    }
     uint32_t counter = __atomic_add_fetch(&c->ntlm_counter, 1u, __ATOMIC_RELAXED);
     uint8_t iv_full[32] = {}, c_le[4], s_le[4];
     wr_le32(c_le, counter); wr_le32(s_le, seq);
@@ -1617,6 +1904,7 @@ SECURITY_STATUS ntlm_decrypt(sch_ctx *c, SecBufferDesc *d, ULONG seq, ULONG *pfQ
     if (rd_le32(src) != 1u) return SEC_E_MESSAGE_ALTERED;
     uint32_t counter = rd_le32(src + 12);
     if (!validate_ntlm_data_bufs(d, nullptr)) return SEC_E_INVALID_TOKEN;
+    if (c->ntlm_remote) return nlmp_verify(c, d, (c->ntlm_flags & 0x20u) != 0, src);
     const char *dir = c->ntlm_server ? "C" : "S";
     uint8_t mac[32] = {};
     if (!ntlm_compute_cipher_mac(c->sign_key, counter, seq, dir, d, mac)) {
@@ -2522,13 +2810,16 @@ static WINAPI SECURITY_STATUS tt_MakeSignature(SecHandle *h, ULONG fQOP, SecBuff
     if (tok->cbBuffer < sig_sz) return SEC_E_BUFFER_TOO_SMALL;
     if (!tt_mem_writable(tok, sizeof(SecBuffer)) || !tt_mem_writable(tok->pvBuffer, sig_sz))
         return SEC_E_INVALID_TOKEN;
-    uint8_t mac[32] = {};
+    uint8_t mac[32] = {}, nsig[NTLM_SIG_SIZE] = {};
     bool dummy_ntlm = false;
     {
         tt::ScopedLock l(c->lock);
         if (c->ntlm && !c->done) return SEC_E_INVALID_HANDLE;
         if (c->ntlm && !(c->ntlm_flags & 0x30u)) {
             dummy_ntlm = true;
+        } else if (c->ntlm_remote) {
+            SECURITY_STATUS st = nlmp_sign(c.get(), d, false, nsig);
+            if (st != SEC_E_OK) return st;
         } else if (!compute_sspi_mac(c->sign_key, seq, c->ntlm ? 0 : fQOP, d, mac)) {
             explicit_bzero(mac, sizeof mac);
             return SEC_E_INVALID_TOKEN;
@@ -2538,7 +2829,9 @@ static WINAPI SECURITY_STATUS tt_MakeSignature(SecHandle *h, ULONG fQOP, SecBuff
     if (c->ntlm) {
         memset(dst, 0, NTLM_SIG_SIZE);
         wr_le32(dst, 1u /* NTLMSSP Version = 1 */);
-        if (!dummy_ntlm) {
+        if (c->ntlm_remote && !dummy_ntlm) {
+            memcpy(dst, nsig, NTLM_SIG_SIZE);
+        } else if (!dummy_ntlm) {
             memcpy(dst + 4, mac, 8);
             wr_le32(dst + 12, seq);
         }
@@ -2572,6 +2865,7 @@ static WINAPI SECURITY_STATUS tt_VerifySignature(SecHandle *h, SecBufferDesc *d,
         {
             tt::ScopedLock l(c->lock);
             if (!c->done) return SEC_E_INVALID_HANDLE;
+            if (c->ntlm_remote && (c->ntlm_flags & 0x30u)) return nlmp_verify(c.get(), d, false, src);
             if (c->ntlm_flags & 0x30u) {
                 uint8_t mac[32] = {};
                 if (!compute_sspi_mac(c->sign_key, seq, 0, d, mac)) {
@@ -3089,6 +3383,24 @@ bool decode_auth_identity(const void *opaque, DecodedAuthId &out)
     return decode_legacy_field(h.User, h.UserLength, uni, out.user) &&
            decode_legacy_field(h.Domain, h.DomainLength, uni, out.domain) &&
            decode_legacy_field(h.Password, h.PasswordLength, uni, out.packed);
+}
+
+/* the names and NT hash (MD4 of the UTF-16 password) of explicit NTLM credentials; EX2's packed credentials
+ * are an opaque structure, not a password */
+bool ntlm_cred_secret(const void *auth, sch_cred *c)
+{
+    ULONG ver = 0;
+    memcpy(&ver, auth, sizeof ver);   /* parse_winnt_auth_id read it */
+    DecodedAuthId id;
+    if (ver == SSPI_ID_VER_2 || !decode_auth_identity(auth, id)) return false;
+    EVP_MD *md4 = cr::md_fetch("MD4");
+    unsigned n = 0;
+    bool ok = md4 && EVP_Digest(id.packed.data(), id.packed.size() * sizeof(char16_t), c->nt_hash, &n, md4, nullptr) == 1 && n == 16;
+    EVP_MD_free(md4);
+    if (!ok) { explicit_bzero(c->nt_hash, sizeof c->nt_hash); return false; }
+    c->nt_user = id.user;
+    c->nt_domain = id.domain;
+    return true;
 }
 
 WCHAR *sspi_dup_u16(const std::u16string &s)

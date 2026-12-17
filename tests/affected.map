@@ -3164,3 +3164,6 @@ src/richedit_rtf.cpp      ^(richedit|wave_918|wave_1089_wine_conf_richedit_usp10
 tests/wave_1088_audit44_core_heap_seh_vm.c ^wave_1088_audit44_core_heap_seh_vm\b
 src/seh32.cpp             ^(seh32|wave_1088_audit44_core_heap_seh_vm)\b
 src/ntdll_vm.cpp          ^(vm|wave_1088_audit44_core_heap_seh_vm)\b
+# Wave 1090 (Wine secur32:ntlm: NTLMv2 client against real servers, MS-NLMP sign/seal)
+tests/wave_1090_wine_conf_crypto_trust_sec.c ^wave_1090_wine_conf_crypto_trust_sec\b
+src/schannel.cpp          ^(wave_1090_wine_conf_crypto_trust_sec|wave_1002_ntlm_cab|wave_852|wave_813|schannel|security)\b
