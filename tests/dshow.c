@@ -1586,9 +1586,86 @@ static void test_raw_avis(void)
     test_raw_avi(L"dshow_rawyuy2.avi", 8, 4, MAKEFOURCC('Y','U','Y','2'), 16, yuy2, sizeof yuy2, &MEDIASUBTYPE_RGB32);
 }
 
+/* the AVI Splitter with streams [vids, txts, auds]: movi chunk ids count every stream, its pins only the
+ * A/V ones (bug: the 01tx text chunks went to the audio pin and the 02wb audio chunks were dropped) */
+static void test_avi_text_stream(void)
+{
+    static const GUID clsid_avi_splitter = { 0x1b544c20, 0xfd0b, 0x11ce, { 0x8c, 0x63, 0x00, 0xaa, 0x00, 0x44, 0xb5, 0x1e } };
+    static BYTE buf[1024];
+    BYTE *p = buf, *riff, *hdrl, *movi;
+    DWORD v;
+    put_fcc(&p, "RIFF"); riff = p; put32(&p, 0); put_fcc(&p, "AVI ");
+    put_fcc(&p, "LIST"); hdrl = p; put32(&p, 0); put_fcc(&p, "hdrl");
+    put_fcc(&p, "avih"); put32(&p, 56); memset(p, 0, 56); p += 56;
+    static const char *const kinds[3] = { "vids", "txts", "auds" };
+    for (int i = 0; i < 3; i++) {
+        put_fcc(&p, "LIST"); put32(&p, 4 + 64 + (i == 0 ? 48 : i == 2 ? 24 : 0)); put_fcc(&p, "strl");
+        put_fcc(&p, "strh"); put32(&p, 56); memset(p, 0, 56);
+        memcpy(p, kinds[i], 4); v = 1; memcpy(p + 20, &v, 4); v = i == 2 ? 8000 : 10; memcpy(p + 24, &v, 4); p += 56;
+        if (i == 0) { BITMAPINFOHEADER bih = { sizeof bih, 4, 4, 1, 24, BI_RGB, 48 }; put_fcc(&p, "strf"); put32(&p, 40); memcpy(p, &bih, 40); p += 40; }
+        if (i == 2) { WAVEFORMATEX wf = { WAVE_FORMAT_PCM, 1, 8000, 8000, 1, 8, 0 }; put_fcc(&p, "strf"); put32(&p, 16); memcpy(p, &wf, 16); p += 16; }
+    }
+    v = (DWORD)(p - hdrl - 4); memcpy(hdrl, &v, 4);
+    put_fcc(&p, "LIST"); BYTE *movi_size = p; put32(&p, 0); movi = p; put_fcc(&p, "movi");
+    put_fcc(&p, "00db"); put32(&p, 48); memset(p, 0, 48); p += 48;
+    put_fcc(&p, "01tx"); put32(&p, 16); memset(p, 'T', 16); p += 16;
+    put_fcc(&p, "02wb"); put32(&p, 16); memset(p, 0xA5, 16); p += 16;
+    v = (DWORD)(p - movi); memcpy(movi_size, &v, 4);
+    v = (DWORD)(p - riff - 4); memcpy(riff, &v, 4);
+    HANDLE f = CreateFileW(L"dshow_txts.avi", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    DWORD done = 0;
+    CHECK(f != INVALID_HANDLE_VALUE && WriteFile(f, buf, (DWORD)(p - buf), &done, NULL) && done == (DWORD)(p - buf));
+    CloseHandle(f);
+
+    IGraphBuilder *g = new_graph();
+    IBaseFilter *src = NULL, *spl = new_filter(&clsid_avi_splitter), *gf = new_filter(&CLSID_SampleGrabber), *nr = new_filter(&CLSID_NullRenderer);
+    CHECK_HR(IGraphBuilder_AddSourceFilter(g, L"dshow_txts.avi", L"source", &src), S_OK);
+    CHECK_HR(IGraphBuilder_AddFilter(g, spl, L"splitter"), S_OK);
+    IPin *so = src ? find_pin(src, PINDIR_OUTPUT, 0) : NULL, *si = find_pin(spl, PINDIR_INPUT, 0);
+    CHECK(so && IGraphBuilder_ConnectDirect(g, so, si, NULL) == S_OK);
+    ISampleGrabber *sg;
+    IMediaControl *mc; IMediaEventEx *me; IMediaFilter *mf;
+    Grab grab = { { &cb_vtbl } };
+    IGraphBuilder_QueryInterface(g, &IID_IMediaControl, (void **)&mc);
+    IGraphBuilder_QueryInterface(g, &IID_IMediaEventEx, (void **)&me);
+    IGraphBuilder_QueryInterface(g, &IID_IMediaFilter, (void **)&mf);
+    IBaseFilter_QueryInterface(gf, &IID_ISampleGrabber, (void **)&sg);
+    AM_MEDIA_TYPE mt = { 0 };
+    mt.majortype = MEDIATYPE_Audio; mt.subtype = MEDIASUBTYPE_PCM;
+    ISampleGrabber_SetMediaType(sg, &mt);
+    ISampleGrabber_SetCallback(sg, &grab.iface, 0);
+    IGraphBuilder_AddFilter(g, gf, L"grabber");
+    IGraphBuilder_AddFilter(g, nr, L"null");
+    IPin *ap = NULL, *tp = NULL, *gin = find_pin(gf, PINDIR_INPUT, 0), *gout = find_pin(gf, PINDIR_OUTPUT, 0), *nin = find_pin(nr, PINDIR_INPUT, 0);
+    CHECK(IBaseFilter_FindPin(spl, L"Stream 01", &tp) == VFW_E_NOT_FOUND);   /* no pin for the text stream */
+    CHECK(IBaseFilter_FindPin(spl, L"Stream 02", &ap) == S_OK);
+    if (ap) {
+        CHECK_HR(IGraphBuilder_ConnectDirect(g, ap, gin, NULL), S_OK);
+        CHECK_HR(IGraphBuilder_ConnectDirect(g, gout, nin, NULL), S_OK);
+        IMediaFilter_SetSyncSource(mf, NULL);
+        CHECK(SUCCEEDED(IMediaControl_Run(mc)));
+        CHECK(wait_end(me, 10000) == EC_COMPLETE);
+        IMediaControl_Stop(mc);
+        CHECK(grab.frames >= 1 && grab.first_len == 16 && grab.first[0] == 0xA5 && grab.first[15] == 0xA5);
+        IPin_Release(ap);
+    }
+    if (tp) IPin_Release(tp);
+    if (so) IPin_Release(so);
+    IPin_Release(si); IPin_Release(gin); IPin_Release(gout); IPin_Release(nin);
+    ISampleGrabber_SetCallback(sg, NULL, 0);
+    ISampleGrabber_Release(sg);
+    IMediaFilter_Release(mf); IMediaEventEx_Release(me); IMediaControl_Release(mc);
+    if (src) IBaseFilter_Release(src);
+    IBaseFilter_Release(spl);
+    CHECK(IGraphBuilder_Release(g) == 0);
+    IBaseFilter_Release(gf); IBaseFilter_Release(nr);
+    CHECK(DeleteFileW(L"dshow_txts.avi"));
+}
+
 static void test_media(void)
 {
     test_raw_avis();
+    test_avi_text_stream();
     test_renderfile(L"dshow.mp4", TRUE, TRUE, 2.0);
     test_renderfile(L"dshow.wav", FALSE, TRUE, 0.5);
     test_audio_splitter_restart();

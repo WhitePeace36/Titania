@@ -3839,6 +3839,13 @@ static void test_audio_mft_fifo_edges(void)
                            &IID_IMFTransform, (void **)&res) == S_OK && res);
     if (res) {
         IMFMediaType *pcm = make_pcm_type_387(&MFAudioFormat_PCM, 48000, 2, 16);
+        /* bug: a block alignment smaller than a frame was accepted and FFmpeg read bits/8*ch per frame past the buffer */
+        IMFMediaType_SetUINT32(pcm, &MF_MT_AUDIO_BLOCK_ALIGNMENT, 1);
+        CHECK(IMFTransform_SetInputType(res, 0, pcm, MFT_SET_TYPE_TEST_ONLY) == MF_E_INVALIDMEDIATYPE);
+        CHECK(IMFTransform_SetInputType(res, 0, pcm, 0) == MF_E_INVALIDMEDIATYPE);
+        IMFMediaType_SetUINT32(pcm, &MF_MT_AUDIO_BLOCK_ALIGNMENT, 8);
+        CHECK(IMFTransform_SetInputType(res, 0, pcm, 0) == MF_E_INVALIDMEDIATYPE);
+        IMFMediaType_SetUINT32(pcm, &MF_MT_AUDIO_BLOCK_ALIGNMENT, 4);
         CHECK(IMFTransform_SetInputType(res, 0, pcm, 0) == S_OK);
         CHECK(IMFTransform_SetOutputType(res, 0, pcm, 0) == S_OK);
 

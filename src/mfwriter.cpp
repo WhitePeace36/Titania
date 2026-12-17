@@ -513,7 +513,7 @@ public:
             s->in_ch = (int)get_u32(in, MF_MT_AUDIO_NUM_CHANNELS, 0);
             if (s->in_sfmt == AV_SAMPLE_FMT_NONE || !s->in_rate || !s->in_ch || s->in_ch > 64) return MF_E_INVALIDMEDIATYPE;
             s->in_block = (int)get_u32(in, MF_MT_AUDIO_BLOCK_ALIGNMENT, (UINT)(bits / 8 * s->in_ch));
-            if (s->in_block != (int)(bits / 8) * s->in_ch) return MF_E_INVALIDMEDIATYPE;
+            if (!s->in_block || s->in_block != (int)(bits / 8) * s->in_ch) return MF_E_INVALIDMEDIATYPE;   /* 0: len / in_block faulted */
         }
         if (target_raw && !(fmt_ && target_pcm)) {
             if (fmt_) return MF_E_TOPO_CODEC_NOT_FOUND;

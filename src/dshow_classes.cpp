@@ -5682,6 +5682,7 @@ public:
         };
         scan(scan, 12, buf.size(), 0);
         if (streams.empty()) return VFW_E_TYPE_NOT_ACCEPTED;
+        std::vector<int> pin_of(streams.size(), -1);   /* AVI stream number -> outs_ index (skipped streams: -1) */
         for (size_t idx = 0; idx < streams.size(); ++idx) {
             const auto &s = streams[idx];
             if (!s.is_vid && !s.is_aud) continue;
@@ -5746,6 +5747,7 @@ public:
                 op->add_type(mt);
                 ds::mt_free(&mt);
             }
+            pin_of[idx] = (int)outs_.size();
             outs_.push_back(op);
         }
         if (outs_.empty()) return VFW_E_TYPE_NOT_ACCEPTED;
@@ -5759,7 +5761,9 @@ public:
                 if (csz > movi_end - data) break;
                 if (buf[pos] >= '0' && buf[pos] <= '9' && buf[pos + 1] >= '0' && buf[pos + 1] <= '9') {
                     size_t sid = (size_t)((buf[pos] - '0') * 10 + (buf[pos + 1] - '0'));
-                    if (sid < outs_.size()) {
+                    /* chunk ids count every strl, outs_ only the A/V ones (bug: a text stream shifted audio onto it) */
+                    if (sid < pin_of.size() && pin_of[sid] >= 0) {
+                        sid = (size_t)pin_of[sid];
                         auto *op = outs_[sid];
                         PullSplitterOutPin::Packet pkt;
                         pkt.data.assign(buf.data() + data, buf.data() + data + csz);

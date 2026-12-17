@@ -269,7 +269,9 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
         f->format = fl ? (bits == 64 ? AV_SAMPLE_FMT_DBL : AV_SAMPLE_FMT_FLT) : bits == 8 ? AV_SAMPLE_FMT_U8 : bits == 32 ? AV_SAMPLE_FMT_S32 : AV_SAMPLE_FMT_S16;
         f->sample_rate = (int)rate;
         av.av_channel_layout_default(&f->ch_layout, (int)ch);
-        f->nb_samples = align ? (int)(len / align) : 0;
+        /* FFmpeg reads nb_samples whole frames of f->format; an align that disagrees would over-read */
+        if (!align || align != (uint64_t)av.av_get_bytes_per_sample((AVSampleFormat)f->format) * ch) return false;
+        f->nb_samples = (int)(len / align);
         f->data[0] = p; f->extended_data = f->data; f->linesize[0] = (int)len;
         return true;
     }
@@ -649,11 +651,12 @@ public:
                         if (!(UINT32)(fs >> 32) || !(UINT32)fs) return MF_E_INVALIDMEDIATYPE;
                     }
                     if (is_resampler()) {
-                        UINT32 tmp = 0;
-                        if (type->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &tmp) < 0 || !tmp ||
+                        UINT32 tmp = 0, ch = 0, bits = 0;
+                        /* block align must be one whole frame (bug: a smaller one made FFmpeg read past the buffer) */
+                        if (type->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &ch) < 0 || !ch ||
                             type->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &tmp) < 0 || !tmp ||
-                            type->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &tmp) < 0 || !tmp ||
-                            type->GetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, &tmp) < 0 || !tmp ||
+                            type->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &bits) < 0 || !bits ||
+                            type->GetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, &tmp) < 0 || tmp != (uint64_t)(bits / 8) * ch || !tmp ||
                             type->GetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, &tmp) < 0 || !tmp)
                             return MF_E_INVALIDMEDIATYPE;
                     }

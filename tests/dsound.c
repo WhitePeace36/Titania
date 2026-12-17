@@ -1231,6 +1231,22 @@ static void test_writeprimary(IDirectSound8 *ds)
     CHECK_HR(IDirectSoundBuffer_Lock(p, c.dwBufferBytes - 8, 16, &p1, &n1, &p2, &n2, 0), DS_OK);
     CHECK(n1 == 8 && n2 == 8 && p2 != NULL);
     CHECK_HR(IDirectSoundBuffer_Unlock(p, p1, n1, p2, n2), DS_OK);
+    /* bug: SetFormat freed the memory a Lock() pointer still pointed into; now it is kept and silenced in place */
+    {
+        void *q;
+        WAVEFORMATEX w8;
+        make_wfx(&w8, WAVE_FORMAT_PCM, 22050, 8, 1);
+        CHECK_HR(IDirectSoundBuffer_Lock(p, 0, 16, &p1, &n1, NULL, NULL, 0), DS_OK);
+        memset(p1, 0x55, n1);
+        CHECK_HR(IDirectSoundBuffer_SetFormat(p, &w8), DS_OK);
+        CHECK(((BYTE *)p1)[0] == 0x80 && ((BYTE *)p1)[15] == 0x80);   /* 8-bit silence, written where the lock points */
+        memset(p1, 0x55, n1);
+        CHECK_HR(IDirectSoundBuffer_Unlock(p, p1, n1, NULL, 0), DS_OK);
+        CHECK_HR(IDirectSoundBuffer_Lock(p, 0, 16, &q, &n1, NULL, NULL, 0), DS_OK);
+        CHECK(q == p1);
+        CHECK_HR(IDirectSoundBuffer_Unlock(p, q, n1, NULL, 0), DS_OK);
+        CHECK_HR(IDirectSoundBuffer_SetFormat(p, &w), DS_OK);
+    }
     CHECK_HR(IDirectSoundBuffer_Lock(p, 0, 0, &p1, &n1, NULL, NULL, DSBLOCK_ENTIREBUFFER), DS_OK);
     for (DWORD i = 0; i < n1 / 2; i++) ((short *)p1)[i] = (short)(3000 * sin(2 * M_PI * 441 * (i / 2) / 44100.0));
     CHECK_HR(IDirectSoundBuffer_Unlock(p, p1, n1, NULL, 0), DS_OK);

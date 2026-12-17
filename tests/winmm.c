@@ -1355,6 +1355,20 @@ int main(int argc, char **argv)
         CloseHandle(f);
         static BYTE junk[64] = "RIFX not a wave file";
         CHECK(!PlaySoundW((LPCWSTR)junk, NULL, SND_MEMORY | SND_NODEFAULT));
+        {   /* bug: an 18-byte fmt chunk's cbSize (22, extensible) was trusted and its tail read past the chunk: from
+             * the bytes after the RIFF end (a file) or past the heap copy (memory); now a truncated header, rejected */
+            static const BYTE trunc_ext[84] = { 'R','I','F','F', 54,0,0,0, 'W','A','V','E',
+                'd','a','t','a', 16,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0,
+                'f','m','t',' ', 18,0,0,0, 0xFE,0xFF, 1,0, 0x40,0x1F,0,0, 0x80,0x3E,0,0, 2,0, 16,0, 22,0,
+                16,0, 4,0,0,0, 1,0,0,0, 0,0, 0x10,0, 0x80,0,0,0xAA,0,0x38,0x9B,0x71 };   /* a valid tail after the RIFF */
+            HANDLE tf = CreateFileW(L"winmm_trunc_ext.wav", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+            DWORD wr = 0;
+            CHECK(tf != INVALID_HANDLE_VALUE && WriteFile(tf, trunc_ext, sizeof trunc_ext, &wr, NULL) && wr == sizeof trunc_ext);
+            CloseHandle(tf);
+            CHECK(!PlaySoundW(L"winmm_trunc_ext.wav", NULL, SND_FILENAME | SND_SYNC | SND_NODEFAULT));
+            CHECK(!PlaySoundW((LPCWSTR)trunc_ext, NULL, SND_MEMORY | SND_SYNC | SND_NODEFAULT));
+            CHECK(DeleteFileW(L"winmm_trunc_ext.wav"));
+        }
         t0 = GetTickCount();
         CHECK(PlaySoundW((LPCWSTR)wav, NULL, SND_MEMORY | SND_ASYNC | SND_NODEFAULT));
         CHECK(GetTickCount() - t0 < 150);                                                   /* SND_ASYNC returns at once */

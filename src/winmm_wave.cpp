@@ -1487,7 +1487,9 @@ bool parse_wave(player *p)
         DWORD sz = d[off + 4] | d[off + 5] << 8 | d[off + 6] << 16 | (DWORD)d[off + 7] << 24;
         if (sz > n - off - 8) sz = (DWORD)(n - off - 8);   /* a truncated last chunk plays what is there */
         if (!memcmp(d + off, "fmt ", 4) && sz >= 16) {
-            if (sz >= 18) p->fmt = (const WAVEFORMATEX_ *)(d + off + 8);
+            WORD cb = sz >= 18 ? (WORD)(d[off + 24] | d[off + 25] << 8) : 0;
+            /* cbSize must fit the chunk (bug: trusted, readers ran past the file copy); else plain 16-byte header */
+            if (sz >= 18 && 18u + cb <= sz) p->fmt = (const WAVEFORMATEX_ *)(d + off + 8);
             else { memcpy(&p->fmt_copy, d + off + 8, 16); p->fmt_copy.cbSize = 0; p->fmt = &p->fmt_copy; }
         }
         if (!memcmp(d + off, "data", 4)) { p->pcm = d + off + 8; p->pcm_len = sz; }

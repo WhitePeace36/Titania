@@ -619,12 +619,15 @@ public:
     {
         /* its size stays what it was first, whatever SetFormat sets later (Windows; Wine's ds3d.c) */
         DWORD n = data && data->len ? data->len : nf.rate / 10 * nf.block;
-        BYTE *mem = (BYTE *)calloc(1, n ? n : nf.block);
-        if (!mem) return DSERR_OUTOFMEMORY;
-        if (nf.kind == K_U8) memset(mem, 0x80, n);
-        if (!data) data = new Shared();
-        free(data->mem);
-        data->mem = mem; data->len = n ? n : nf.block;
+        if (!n) n = nf.block;
+        if (!data || !data->mem) {
+            BYTE *mem = (BYTE *)malloc(n);
+            if (!mem) return DSERR_OUTOFMEMORY;
+            if (!data) data = new Shared();
+            data->mem = mem; data->len = n;
+        }
+        /* reused, never reallocated: a DSSCL_WRITEPRIMARY app may still hold a Lock() pointer (bug: freed under it) */
+        memset(data->mem, nf.kind == K_U8 ? 0x80 : 0, n);
         fmt = nf;
         pos = 0;
         return DS_OK_;
