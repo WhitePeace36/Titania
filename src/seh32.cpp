@@ -698,7 +698,7 @@ extern "C" void __attribute__((noreturn)) tt_raise_exception_impl32(DWORD code, 
         ctx->Ebp = ctx->Esp;
     }
     EXCEPTION_RECORD rec = {};
-    rec.ExceptionCode = code;
+    rec.ExceptionCode = code & ~0x10000000u;   /* Win11 x86 RaiseException clears reserved bit 28 (x64 keeps it); no 0x80 flag */
     rec.ExceptionFlags = flags & EXCEPTION_NONCONTINUABLE;
     rec.ExceptionAddress = (void *)(uintptr_t)ctx->Eip;
     if (nargs > EXCEPTION_MAXIMUM_PARAMETERS) nargs = EXCEPTION_MAXIMUM_PARAMETERS;

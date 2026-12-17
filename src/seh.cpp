@@ -2142,7 +2142,8 @@ extern "C" WINAPI void tt_raise_exception_impl(DWORD code, DWORD flags, DWORD na
      * with the return address on the stack (bug: ExceptionAddress was the caller's, and the .NET Framework took a
      * managed fault that clr.dll re-raises for a fault of its own and failed fast on every NullReferenceException) */
     if (uintptr_t pc = __atomic_load_n(&tt_raise_return_pc, __ATOMIC_ACQUIRE)) { ctx->Rip = pc; ctx->Rsp -= 8; }
-    EXCEPTION_RECORD rec = { code, flags & EXCEPTION_NONCONTINUABLE, NULL, (void *)ctx->Rip, 0, { 0 } };
+    /* Win11 x64 RaiseException marks the record EXCEPTION_SOFTWARE_ORIGINATE (0x80): handlers see 0x80 / 0x81 */
+    EXCEPTION_RECORD rec = { code, (flags & EXCEPTION_NONCONTINUABLE) | 0x80u, NULL, (void *)ctx->Rip, 0, { 0 } };
     if (nargs > EXCEPTION_MAXIMUM_PARAMETERS) nargs = EXCEPTION_MAXIMUM_PARAMETERS;
     if (args) { rec.NumberParameters = nargs; memcpy(rec.ExceptionInformation, args, nargs * sizeof(ULONG_PTR)); }
     dispatch_exception(&rec, ctx, false, false, resume);

@@ -1778,7 +1778,8 @@ static void test_delete_on_close(void)
     SetLastError(0);                                         /* the flag asks for DELETE: share delete needed */
     SCHECK(CreateFileA("doc.bin", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_SHARING_VIOLATION);
     CloseHandle(h);
-    SCHECK(exists("doc.bin"));
+    SetLastError(0);                                         /* there, but delete-pending: STATUS_DELETE_PENDING (Sweep 54) */
+    SCHECK(!exists("doc.bin") && GetLastError() == ERROR_ACCESS_DENIED);
     SetLastError(0);
     SCHECK(CreateFileA("doc.bin", GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED);
     CloseHandle(h2);
@@ -1832,7 +1833,8 @@ static void test_disposition(void)
     SetLastError(0);
     SCHECK(!DeleteFileA("disp.bin") && GetLastError() == ERROR_ACCESS_DENIED);
     CloseHandle(h);
-    SCHECK(exists("disp.bin"));
+    SetLastError(0);                                         /* still delete-pending through h2 */
+    SCHECK(!exists("disp.bin") && GetLastError() == ERROR_ACCESS_DENIED);
     CloseHandle(h2);
     SCHECK(gone("disp.bin"));
     /* FileDispositionInfo(FALSE) does not undo FILE_FLAG_DELETE_ON_CLOSE; FILE_DISPOSITION_FLAG_ON_CLOSE does */

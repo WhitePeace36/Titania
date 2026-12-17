@@ -2261,6 +2261,7 @@ run "wave_998 (Wave 998: Deep Audit #16 Part 2 WinHTTP WebSocket/WinINet Cache/W
 run "wave_997 (Wave 997: Deep Audit #16 Part 1 HID/DInput/XInput/MF-DXGI/Vulkan P0/P1 Hardening)" "WAVE_997 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_997.exe
 run "wave_1000 (Wave 1000: Deep Audit #17 Part 2 TaskSched/WMI/MSI/EventLog/Cabinet P0/P1 Hardening)" "WAVE_1000 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_1000.exe
 run "wave_999 (Wave 999: Deep Audit #17 Part 1 Clipboard/OleClip/OleDrag/Menu/DComp P0/P1 Hardening)" "WAVE_999 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wave_999.exe
+run "wave_1001_sweep53_54 (Wave 1001: Win11 26100 Sweep 53/54 parity for WinHTTP/pipe APC+IOCP/RaiseException/DuplicateHandle/jobs/file sections/delete-pending)" "WAVE_1001 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_1001_sweep53_54.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

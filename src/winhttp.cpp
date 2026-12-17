@@ -95,6 +95,7 @@ struct whandle {
     std::vector<resolved_proxy_entry> proxy_entries;
     std::string host; WORD port = 0;                      /* connect */
     std::string verb, url; bool secure = false;           /* request */
+    bool refresh = false;                                 /* request: WINHTTP_FLAG_REFRESH, no-cache headers added at send */
     std::string user, pass;
     std::vector<std::pair<std::string, std::string>> headers;
     tt_http_req *req = nullptr;
@@ -133,6 +134,7 @@ href get_quiet(void *hh, int kind, DWORD *out_err)
 {
     whandle *w = nullptr;
     pthread_mutex_lock(&hmap_mu);
+    bool inited = hmap != nullptr;
     if (hmap) {
         auto it = hmap->find((uintptr_t)hh);
         if (it != hmap->end() && !__atomic_load_n(&it->second->closed, __ATOMIC_ACQUIRE)) {
@@ -142,7 +144,8 @@ href get_quiet(void *hh, int kind, DWORD *out_err)
         }
     }
     pthread_mutex_unlock(&hmap_mu);
-    if (!w) { if (out_err) *out_err = 6 /* ERROR_INVALID_HANDLE */; return {}; }
+    /* before the first WinHttpOpen Windows has no handle table yet: ERROR_WINHTTP_NOT_INITIALIZED */
+    if (!w) { if (out_err) *out_err = inited ? 6u /* ERROR_INVALID_HANDLE */ : ERROR_WINHTTP(172); return {}; }
     return href(w);
 }
 href get(void *hh, int kind = 0)
@@ -1056,7 +1059,7 @@ static WINAPI void *tt_WinHttpOpenRequest(void *c, const WCHAR *verb, const WCHA
     std::string acc;
     for (int i = 0; accept && accept[i]; i++) { std::string t = u8(accept[i]); if (!t.empty()) acc += (acc.empty() ? "" : ", ") + t; }
     if (!acc.empty()) h->headers.emplace_back("Accept", acc);
-    if (flags & 0x100 /* REFRESH */) { h->headers.emplace_back("Pragma", "no-cache"); h->headers.emplace_back("Cache-Control", "no-cache"); }
+    h->refresh = flags & 0x100;   /* Windows adds Pragma/Cache-Control when sending; WinHttpQueryHeaders does not show them before */
     void *ret = publish(h.get());
     created(h.get());
     TT_TRACE("WinHTTP: %s %s\n", h->verb.c_str(), h->url.c_str());
@@ -1128,6 +1131,12 @@ static bool start(whandle *h, const void *opt, DWORD optlen, DWORD total)
     {
         pthread_mutex_lock(&h->mu);
         r->headers = h->headers;
+        if (h->refresh)
+            for (const char *n : { "Pragma", "Cache-Control" }) {
+                bool have = false;
+                for (auto &kv : r->headers) have = have || !strcasecmp(kv.first.c_str(), n);
+                if (!have) r->headers.emplace_back(n, "no-cache");
+            }
         r->hold_send = h->cb && (h->mask & 0x10 /* SENDING_REQUEST */);   /* tt_http_send_go once the callback returned */
         pthread_mutex_unlock(&h->mu);
     }
@@ -1751,6 +1760,7 @@ static WINAPI BOOL tt_WinHttpQueryOption(void *hh, DWORD opt, void *buf, DWORD *
 
     uint8_t cls = opt <= 150 ? k_wh_qopt.v[opt] : (opt == 151 ? (uint8_t)WQ_REQ : (uint8_t)WQ_INVAL);
     if (!hh) {
+        if (opt > 209 /* WINHTTP_LAST_OPTION */) { tt_set_last_error(ERROR_WINHTTP_INVALID_OPTION); return FALSE; }
         switch (cls) {
         case WQ_ZERO: tt_set_last_error(ERROR_WINHTTP_INVALID_OPTION); return FALSE;
         case WQ_G_INVAL: tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
@@ -1877,12 +1887,14 @@ static WINAPI BOOL tt_WinHttpSetOption(void *hh, DWORD opt, void *buf, DWORD len
         tt_set_last_error(0);
         return TRUE;
     }
+    /* Windows rejects an empty buffer before it looks at the handle (strings: length 0 = NUL-terminated) */
+    if (buf && !len && !(opt >= 0x1000 && opt <= 0x1003)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     href h;
     if (hh) {
         h = get(hh);
         if (!h) return FALSE;
     } else {
-        if (!opt) { tt_set_last_error(ERROR_WINHTTP_INVALID_OPTION); return FALSE; }
+        if (!opt || opt > 209 /* WINHTTP_LAST_OPTION */) { tt_set_last_error(ERROR_WINHTTP_INVALID_OPTION); return FALSE; }
         tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE);
         return FALSE;
     }
@@ -1965,7 +1977,8 @@ static WINAPI BOOL tt_WinHttpSetOption(void *hh, DWORD opt, void *buf, DWORD len
             else if (opt == 5) h->send_ms = v;
             else h->recv_ms = v;
             break;
-        case 31:
+        case 31:   /* request-only, like its query */
+            if (h->kind != K_REQUEST) { tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE); return FALSE; }
             if (v & ~0x3300u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
             h->sec_flags = v;
             break;
@@ -2956,6 +2969,10 @@ static WINAPI BOOL tt_WinHttpCrackUrl(const WCHAR *url, DWORD n, DWORD flags, tt
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    if ((flags & 0x80000000u /* ICU_ESCAPE */) && !uc->lpszUrlPath && uc->dwUrlPathLength) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);   /* ICU_ESCAPE needs a caller buffer to write the escaped path to */
+        return FALSE;
+    }
     WCHAR *in_path = uc->lpszUrlPath;
     DWORD in_path_cap = in_path ? uc->dwUrlPathLength : 0;
     WCHAR *in_extra = uc->lpszExtraInfo;
@@ -3065,7 +3082,7 @@ static WINAPI BOOL tt_WinHttpCreateUrl(tt_url_components<WCHAR> *uc, DWORD flags
     u += host;
     int def = scheme_lo == "https" ? 443 : scheme_lo == "http" ? 80 : scheme_lo == "ftp" ? 21 : 0;
     bool emit_port = (uc->nPort && uc->nPort != def) ||
-                     (!explicit_scheme && uc->nScheme == 0 && uc->nPort == 0 && !host.empty());
+                     (!explicit_scheme && uc->nPort == 0 && !host.empty());   /* Win11: "h:0" for any nScheme */
     if (emit_port) {
         std::string ps = std::to_string(uc->nPort);
         u.push_back(u':');

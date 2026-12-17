@@ -2260,3 +2260,16 @@ src/ole32_ext.cpp         ^(stubburn_game_core|p3_com_450|wave_889)\b
 src/shell32_ui.cpp        ^(stubburn_game_core|p3_shell32_444)\b
 src/winspool_ext.cpp      ^(stubburn_game_core|printing|p3_ui_print_449)\b
 src/winspool.cpp          ^(stubburn_game_core|printing)\b
+tests/wave_1001_sweep53_54.c ^wave_1001_sweep53_54\b
+src/winhttp.cpp           ^(winhttp|winhttpws|wave_934|wave_947|wave_962|wave_967|wave_1001_sweep53_54)\b
+src/pipe.cpp              ^(pipe|iocp|wave_1001_sweep53_54)\b
+src/iocp.cpp              ^(iocp|pipe|wave_1001_sweep53_54)\b
+src/uring.cpp             ^(iocp|pipe|files|wave_1001_sweep53_54)\b
+src/file.cpp              ^(files|pipe|wave_1001_sweep53_54)\b
+src/seh.cpp               ^(wave_851|seh_parity_577|wave_1001_sweep53_54)\b
+src/seh32.cpp             ^(wave_851|seh_parity_577|wave_1001_sweep53_54)\b
+src/sync.cpp              ^(process|sync|wave_1001_sweep53_54)\b
+src/spawn.cpp             ^(process|wave_1001_sweep53_54)\b
+src/file_map.cpp          ^(vm|lmdb_env_poe2|wave_1001_sweep53_54)\b
+src/file_path.cpp         ^(files|wave_1001_sweep53_54)\b
+src/share.cpp             ^(files|ntdll|wave_1001_sweep53_54)\b

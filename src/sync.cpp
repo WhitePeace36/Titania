@@ -565,8 +565,9 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
         tt_set_last_error(e);
         return false;
     };
-    /* no target process: only closing, with no target handle (a NULL one: the close-only form) */
-    if (!tpid && (tp || dst || !close_src)) return fail(ERROR_INVALID_HANDLE);
+    /* no target process: only closing, with no target handle (a NULL one: the close-only form). A NULL target
+     * process otherwise is ERROR_INVALID_PARAMETER (NtDuplicateObject's STATUS_INVALID_PARAMETER, Win11 26100) */
+    if (!tpid && (tp || dst || !close_src)) return fail(tp ? ERROR_INVALID_HANDLE : ERROR_INVALID_PARAMETER);
     /* S1: both process handles need PROCESS_DUP_HANDLE (Windows; the pseudo handle has every right). Without it on the
      * source nothing happens; without it on the target the source handle is still closed (Wine's server: "close the
      * handle no matter what happened"). This is Windows' check, not a boundary: the other process's broker serves any
@@ -680,6 +681,7 @@ NTSTATUS tt_dup_error_status(DWORD err)
     if (err == ERROR_TOO_MANY_OPEN_FILES) return (NTSTATUS)0xC000011F;   /* STATUS_TOO_MANY_OPENED_FILES */
     if (err == 1008 /* ERROR_NO_TOKEN */) return (NTSTATUS)0xC000007C;    /* STATUS_NO_TOKEN */
     if (err == 998 /* ERROR_NOACCESS */) return (NTSTATUS)0xC0000005;     /* STATUS_ACCESS_VIOLATION */
+    if (err == ERROR_INVALID_PARAMETER) return (NTSTATUS)0xC000000D;     /* STATUS_INVALID_PARAMETER */
     return (NTSTATUS)0xC0000008;                                         /* STATUS_INVALID_HANDLE */
 }
 /* the TEB's LastStatusValue (RtlGetLastNtStatus), as BaseSetLastNTError records it next to the error code */

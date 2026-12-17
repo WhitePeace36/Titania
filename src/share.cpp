@@ -453,6 +453,9 @@ NTSTATUS tt_share_set_disposition(tt_object *o, ULONG flags)
     }
     struct stat st;
     if (fstat(o->u.file.fd, &st)) return ST_INVALID_PARAMETER;
+    /* the name is already gone (a POSIX delete through another open): it cannot be kept any more. Win32 sees
+     * ERROR_ACCESS_DENIED (Sweep 54 xproc_share.026); shortcut: the exact NTSTATUS is unprobed, probe it if a caller checks it */
+    if (!(flags & 1) && !st.st_nlink) return ST_ACCESS_DENIED;
     std::string name;
     bool named = tt_fd_path(o->u.file.fd, &name);
     if (flags & 1) {

@@ -55,6 +55,7 @@ struct op {
     void (*done)(void *ctx) = nullptr;
     void *ctx = nullptr;
     bool cancelled = false;   /* CancelIo(Ex) asked (lock): a readiness request is not polled again */
+    DWORD cancel_status = ST_CANCELLED;   /* what a cancelled readiness request completes with (set with cancelled) */
     /* file transfers (fd set, no ready): where the rest of a transfer goes after a short one (a partial RWF_NOWAIT read
      * or a short completion), and the bytes done so far */
     char *buf = nullptr; uint64_t off = 0; DWORD got = 0;
@@ -279,12 +280,12 @@ void *tt_uring_reaper(void *)
             if (x->ready) {   /* a readiness request: transfer now, or poll again */
                 DWORD status = ST_CANCELLED, bytes = 0;
                 bool fin = true;
-                if (__atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE)) fin = true;   /* cancelled: no transfer (status stays CANCELLED) */
+                if (__atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE)) status = __atomic_load_n(&x->cancel_status, __ATOMIC_RELAXED);   /* cancelled: no transfer */
                 else if (c.res >= 0) fin = x->ready(x->ctx, c.res, &status, &bytes);
                 else if (c.res != -ECANCELED && c.res != -EINTR) status = 0xC0000185;   /* STATUS_IO_DEVICE_ERROR */
                 if (!fin) {
                     tt::ScopedLock l(lock);
-                    if (__atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE)) status = ST_CANCELLED;
+                    if (__atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE)) status = __atomic_load_n(&x->cancel_status, __ATOMIC_RELAXED);
                     else {
                         submit_res sr = submit_locked(IORING_OP_POLL_ADD, x->fd, 0, 0, 0, x->id, (unsigned)x->events, x, &cqe_buf);
                         if (sr == SUBMIT_OK) continue;
@@ -482,7 +483,7 @@ bool tt_uring_poll(HANDLE h, tt_object *o, void *ovp, int fd, short events, comp
 }
 
 /* CancelIo/CancelIoEx: true if a pending request of the object matched (only: issued by that thread) */
-bool tt_uring_cancel(HANDLE h, tt_object *o, void *ov, tt_thread *only)
+bool tt_uring_cancel(HANDLE h, tt_object *o, void *ov, tt_thread *only, DWORD status)
 {
     (void)h;
     if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) <= 0) return false;
@@ -490,6 +491,7 @@ bool tt_uring_cancel(HANDLE h, tt_object *o, void *ov, tt_thread *only)
     tt::ScopedLock l(lock);
     for (auto &kv : pending)
         if (op *x = kv.second; x->o == o && (!ov || x->ov == ov) && (!only || x->issuer == only->serial) && !__atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&x->cancel_status, status, __ATOMIC_RELAXED);   /* published by the release below */
             __atomic_store_n(&x->cancelled, true, __ATOMIC_RELEASE);   /* a second CancelIoEx of it finds nothing (ERROR_NOT_FOUND), as on Windows */
             ids.push_back(x->id);
         }

@@ -3666,14 +3666,15 @@ static void test_dup_null_target(void)
     CHECK(DuplicateHandle(self_p, ev, self_p, NULL, 0, FALSE, DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE));
     SetLastError(0);
     CHECK(!GetHandleInformation(ev, &info) && GetLastError() == ERROR_INVALID_HANDLE);
-    /* no target process: only closing works */
+    /* no target process: only closing works; else ERROR_INVALID_PARAMETER (NtDuplicateObject's STATUS_INVALID_PARAMETER,
+     * Win11 26100 Sweep 54 fuzz.xproc_ipc dup_invalid:2) */
     ev = CreateEventW(NULL, TRUE, FALSE, NULL);
     SetLastError(0);
-    CHECK(!DuplicateHandle(self_p, ev, NULL, NULL, 0, FALSE, DUPLICATE_SAME_ACCESS) && GetLastError() == ERROR_INVALID_HANDLE);
+    CHECK(!DuplicateHandle(self_p, ev, NULL, NULL, 0, FALSE, DUPLICATE_SAME_ACCESS) && GetLastError() == ERROR_INVALID_PARAMETER);
     CHECK(GetHandleInformation(ev, &info));
     HANDLE out = (HANDLE)0x1234;
     SetLastError(0);
-    CHECK(!DuplicateHandle(self_p, ev, NULL, &out, 0, FALSE, DUPLICATE_SAME_ACCESS) && GetLastError() == ERROR_INVALID_HANDLE);
+    CHECK(!DuplicateHandle(self_p, ev, NULL, &out, 0, FALSE, DUPLICATE_SAME_ACCESS) && GetLastError() == ERROR_INVALID_PARAMETER);
     CHECK(DuplicateHandle(self_p, ev, NULL, NULL, 0, FALSE, DUPLICATE_CLOSE_SOURCE));
     CHECK(!GetHandleInformation(ev, &info));
     /* DUPLICATE_CLOSE_SOURCE closes the source even when the duplication fails (Windows; bug: it stayed open) */

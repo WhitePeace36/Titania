@@ -65,7 +65,7 @@ void tt_memory_mark_no_change(void *alloc_base);   /* kernel32_vm.cpp */
 DWORD tt_virtual_protect(void *addr, SIZE_T size, DWORD prot, DWORD *old);   /* kernel32_vm.cpp */
 NTSTATUS tt_vm_map_placeholder_view(void *base, size_t size, int fd, uint64_t off, DWORD wp, void *rsec, bool file_backed);   /* kernel32_vm.cpp */
 NTSTATUS tt_vm_unmap_view_preserve(const void *p);   /* kernel32_vm.cpp */
-void *tt_memory_file_view_section(int fd, uint64_t size, uint64_t file_size);   /* kernel32_vm.cpp */
+void *tt_memory_file_view_section(int fd, uint64_t size, uint64_t file_size, bool commit_tail);   /* kernel32_vm.cpp */
 void tt_memory_section_put(void *sec);   /* kernel32_vm.cpp */
 uintptr_t tt_vm_find(size_t size, uintptr_t lo, uintptr_t hi, size_t align, bool top_down);
 
@@ -696,7 +696,8 @@ NTSTATUS map_view(HANDLE sec, HANDLE process, void **base, uint64_t offset, SIZE
         struct stat st;
         if (fstat(o->u.mapping.fd, &st)) return from_error(tt_errno_to_win(errno));
         vis = std::max<uint64_t>(total, offset + n);
-        if (!(rsec = tt_memory_file_view_section(o->u.mapping.fd, vis, std::min<uint64_t>(total, (uint64_t)st.st_size)))) return ST_NO_MEMORY;
+        if (!(rsec = tt_memory_file_view_section(o->u.mapping.fd, vis, std::min<uint64_t>(total, (uint64_t)st.st_size),
+                                                 (o->u.mapping.prot & SEC_COMMIT) != 0))) return ST_NO_MEMORY;
     }
     void *p = tt_map_view_raw(o->u.mapping.fd, vis, o->u.mapping.prot, rsec, o.get(), access, offset, n, *base, *base ? 0 : hi_limit, &err);
     if (file_rsv) tt_memory_section_put(rsec);   /* the view holds its own reference */

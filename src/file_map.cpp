@@ -349,6 +349,7 @@ static HANDLE create_file_mapping_u8(HANDLE file, void *sa, DWORD prot, DWORD hi
     if (file != INVALID_HANDLE_VALUE) prot |= 0x800000u /* SEC_FILE */;
     /* SEC_RESERVE has no effect on a file's section (its views: all committed). A named section's views come out
      * committed too: its commit state is not shared with the other processes (kernel32_vm.cpp rsec) */
+    if (file != INVALID_HANDLE_VALUE && !(prot & S_RESERVE)) prot |= S_COMMIT;   /* kept for a MEM_RESERVE view's VirtualQuery */
     if (file != INVALID_HANDLE_VALUE || nm) prot &= ~(DWORD)S_RESERVE;
     if (file == INVALID_HANDLE_VALUE && nm) return named_section(nm, pn, -1, size, prot, sa, access, from_cfm);   /* shared with other processes */
     if (file == INVALID_HANDLE_VALUE) {

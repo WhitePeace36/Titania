@@ -661,7 +661,8 @@ typedef void (WINAPI *completion_t)(DWORD, DWORD, void *);
 /* fd: the operation's own duplicate of the object's fd. DisconnectNamedPipe closes the object's fd and
  * a new client brings another; transfers on the object's current fd took the next client's data. */
 struct pending { tt_object *o; OVERLAPPED_ *ov; void *buf; DWORD n; bool write; int cancel; HANDLE h; int listen_fd = -1; int fd = -1; int accepted = -1;
-                 completion_t apc = nullptr; tt_thread *thread = nullptr; uint64_t issuer = 0 /* tt_issuer() */; bool cancelled = false; };
+                 completion_t apc = nullptr; tt_thread *thread = nullptr; uint64_t issuer = 0 /* tt_issuer() */; bool cancelled = false;
+                 DWORD cancel_status = ST_CANCELLED; /* set with cancelled (pend_lock): a pipe end's last close says PIPE_BROKEN */ };
 pthread_mutex_t pend_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<pending *> pend;
 
@@ -723,7 +724,7 @@ DWORD accept_client(pending *p)
     for (;;) {
         struct pollfd pf[2] = { { p->listen_fd, POLLIN, 0 }, { p->cancel, POLLIN, 0 } };
         if (poll(pf, 2, -1) < 0) { if (errno == EINTR) continue; return 0xC0000185; }
-        if (pf[1].revents) return ST_CANCELLED;
+        if (pf[1].revents) return __atomic_load_n(&p->cancel_status, __ATOMIC_ACQUIRE);
         int c = accept4(p->listen_fd, NULL, NULL, SOCK_CLOEXEC);
         if (c >= 0) { p->accepted = c; tt_pipe_accepted(p->o); return 0; }
         if (errno != EAGAIN && errno != EINTR && errno != ECONNABORTED) return 0xC0000185;
@@ -780,7 +781,7 @@ void *worker(void *arg)
     else for (;;) {
         struct pollfd pf[2] = { { fd, (short)(p->write ? POLLOUT : POLLIN), 0 }, { p->cancel, POLLIN, 0 } };
         if (poll(pf, 2, -1) < 0) { if (errno == EINTR) continue; status = 0xC0000185; break; }
-        if (pf[1].revents) { status = ST_CANCELLED; break; }
+        if (pf[1].revents) { status = __atomic_load_n(&p->cancel_status, __ATOMIC_ACQUIRE); break; }
         /* a pipe end reads what is still queued first: AF_UNIX reports a peer that closed with data of its own unread
          * as POLLERR (bug: the answer the server wrote before it disconnected was lost; pipe.cpp's recv_locked) */
         bool pipe_end = p->o->type == TT_OBJ_FILE && p->o->u.file.pipe;
@@ -804,7 +805,7 @@ void *worker(void *arg)
  * Returns 1 (completed now), 0 (failed now: error set), -1 (pending: ERROR_IO_PENDING set). */
 extern bool tt_uring_poll(HANDLE h, tt_object *o, void *ovp, int fd, short events, completion_t apc,
                           bool (*ready)(void *, int, DWORD *, DWORD *), void (*done)(void *), void *ctx);
-extern bool tt_uring_cancel(HANDLE h, tt_object *o, void *ov, tt_thread *only);
+extern bool tt_uring_cancel(HANDLE h, tt_object *o, void *ov, tt_thread *only, DWORD status = ST_CANCELLED);
 /* apc: ReadFileEx/WriteFileEx's completion routine (queued to this thread instead of the event/port) */
 extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool write, DWORD *done, completion_t apc)
 {
@@ -818,7 +819,7 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
     int fd;
     if (is_pipe) {
         fd = tt_pipe_fd_acquire(o);
-        if (fd < 0) { tt_set_last_error(233 /* ERROR_PIPE_NOT_CONNECTED */); return 0; }
+        if (fd < 0) return 0;   /* error set: listening, disconnected */
         pipe_pin.on = true;
     } else {
         fd = o->u.file.fd;
@@ -844,6 +845,8 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
                 if (apc) complete_pending(&probe, status, bytes);
                 else tt_overlapped_complete(o, ov, status, bytes, false);
                 transfer_done(o);
+                /* Win11: on a handle bound to a port the warning is the packet's alone, the call says ERROR_IO_PENDING */
+                if (!apc && o->port) { tt_set_last_error(997 /* ERROR_IO_PENDING */); return -1; }
                 tt_set_last_error(234 /* ERROR_MORE_DATA */);
                 return 0;
             }
@@ -951,19 +954,20 @@ extern "C++" bool tt_async_accept(HANDLE h, tt_object *o, void *ovp, int listen_
     }
     return ok;
 }
-/* DisconnectNamedPipe: end the operations still waiting on a handle */
-extern "C++" void tt_async_cancel_all(HANDLE h, tt_object *o);
+/* DisconnectNamedPipe: end the operations still waiting on a handle (with status: STATUS_PIPE_DISCONNECTED) */
+extern "C++" void tt_async_cancel_all(HANDLE h, tt_object *o, DWORD status);
 
 extern bool tt_comm_cancel(tt_object *o, void *ov, tt_thread *only);   /* comm.cpp */
 extern bool tt_flocks_cancel(tt_object *o, void *ov, tt_thread *only);   /* file_lock.cpp: waiting LockFileEx */
 /* the object's pending operations: all, the one with this OVERLAPPED, or those a thread issued */
-static bool cancel_matching(tt_object *o, OVERLAPPED_ *ov, tt_thread *only)
+static bool cancel_matching(tt_object *o, OVERLAPPED_ *ov, tt_thread *only, DWORD status = ST_CANCELLED)
 {
     bool any = false;
     tt::ScopedLock l(pend_lock);
     for (pending *p : pend)
         if (p->o == o && (!ov || p->ov == ov) && (!only || p->issuer == only->serial) && !p->cancelled) {
             p->cancelled = true;
+            __atomic_store_n(&p->cancel_status, status, __ATOMIC_RELEASE);
             uint64_t one = 1; if (write(p->cancel, &one, 8) == 8) any = true;
         }
     return any;
@@ -982,17 +986,19 @@ static bool cancel_all_kinds(tt_object *o, OVERLAPPED_ *ov, tt_thread *only)
     if (tt_flocks_cancel(o, ov, only)) any = true;
     return any;
 }
-void tt_async_cancel_all(HANDLE h, tt_object *o) { (void)h; cancel_matching(o, NULL, NULL); tt_uring_cancel(NULL, o, NULL, NULL); }
+void tt_async_cancel_all(HANDLE h, tt_object *o, DWORD status) { (void)h; cancel_matching(o, NULL, NULL, status); tt_uring_cancel(NULL, o, NULL, NULL, status); }
 extern void tt_sock_last_close(tt_object *o);
 extern void tt_pipe_last_close(tt_object *o);
 /* the last handle of the object was closed (sync.cpp): every pending operation ends with
- * STATUS_CANCELLED, whichever thread issued it (Windows: IRP_MJ_CLEANUP). The operations keep
+ * STATUS_CANCELLED, whichever thread issued it (Windows: IRP_MJ_CLEANUP); on a pipe end with STATUS_PIPE_BROKEN,
+ * as NPFS completes the reads, writes and listens it still holds (Win11: ERROR_BROKEN_PIPE, not 995). The operations keep
  * their references until they complete, so the object goes away after the last completion.
  * Not a synchronous ReadDirectoryChangesW: Windows' CloseHandle waits for those. */
 void tt_io_last_close(tt_object *o)
 {
-    cancel_matching(o, NULL, NULL);
-    tt_uring_cancel(NULL, o, NULL, NULL);
+    DWORD st = o->type == TT_OBJ_FILE && o->u.file.pipe ? ST_PIPE_BROKEN : ST_CANCELLED;
+    cancel_matching(o, NULL, NULL, st);
+    tt_uring_cancel(NULL, o, NULL, NULL, st);
     if (o->type != TT_OBJ_FILE) return;
     if (o->u.file.sock) tt_sock_last_close(o);
     if (o->u.file.pipe) tt_pipe_last_close(o);

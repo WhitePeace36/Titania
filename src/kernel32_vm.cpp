@@ -1241,7 +1241,8 @@ void tt_memory_mark_no_change(void *alloc_base)
  * came out committed and writable; then (review 247) an executable view's picked-up pages were not executable, and
  * commit was rebuilt from the data file after the last view was unmapped (committed pages never written came back
  * reserved). (mem_lock; the fault path's first look at nrviews is unlocked) */
-struct rsec { uint64_t pages; uint64_t *bits; uint64_t gen; int refs; bool shared; int fd; /* a file's view: tt_memory_file_view_section */ };
+struct rsec { uint64_t pages; uint64_t *bits; uint64_t gen; int refs; bool shared; int fd; /* a file's view: tt_memory_file_view_section */
+              uint64_t tail_gen;   /* a SEC_COMMIT file's view: its pages past the file read committed while gen is this */ };
 struct reserve_view { uint8_t *base; size_t size; uint64_t off; DWORD prot; rsec *sec; uint64_t seen_gen; };
 static reserve_view *rviews; static int nrviews, caprviews;
 static int rview_find(const void *a)
@@ -1271,7 +1272,7 @@ void *tt_memory_section_new(uint64_t size)
     rsec *s = (rsec *)calloc(1, sizeof *s);
     uint64_t *bits = s ? (uint64_t *)calloc((size_t)words + 1, 8) : nullptr;
     if (!bits) { free(s); return nullptr; }
-    *s = (rsec){ pages, bits, 1, 1, false, -1 };
+    *s = (rsec){ pages, bits, 1, 1, false, -1, 0 };
     return s;
 }
 /* a MEM_RESERVE view of a file's data section (ntdll_vm.cpp map_view): commit state over the section's first size
@@ -1282,10 +1283,14 @@ void *tt_memory_section_new(uint64_t size)
  * Each view has its own commit state; another view's (or process's) growth of the file shows at the first touch
  * (rsec_cover_file). shortcut: VirtualQuery reports such pages reserved until touched; share the state through the
  * section object if a program needs it exact. */
-void *tt_memory_file_view_section(int fd, uint64_t size, uint64_t file_size)
+void *tt_memory_file_view_section(int fd, uint64_t size, uint64_t file_size, bool commit_tail)
 {
     rsec *s = (rsec *)tt_memory_section_new(size);
     if (!s) return nullptr;
+    /* Win11 26100 VirtualQuery: a SEC_COMMIT file's MEM_RESERVE view reads committed (the view's protection) past the
+     * file until the section changes (NtExtendSection, a commit: then per page). shortcut: Windows' answer follows its
+     * page tables (a touch also ends it); upgrade if a program needs that exact */
+    s->tail_gen = commit_tail ? s->gen : 0;
     s->fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
     if (s->fd < 0) { free(s->bits); free(s); return nullptr; }
     uint64_t n = std::min(s->pages, (file_size + 0xFFF) >> 12);
@@ -1358,10 +1363,13 @@ static void rview_sync(int k)
     }
 }
 /* region n (holding a) after the reserve view it may lie in caught up (rview_sync): its node now */
+static void rsec_cover_file(rsec *s);
 static region_node *rview_sync_at(const void *a, region_node *n)
 {
     if (!n || n->r.type != 0x40000 /* MEM_MAPPED */ || !nrviews) return n;
     int k = rview_find(a);
+    /* a file view sees the file's growth here too, not only at a touch (Win11: NtExtendSection's pages committed) */
+    if (k >= 0 && rviews[k].sec->fd >= 0) rsec_cover_file(rviews[k].sec);
     if (k < 0 || rviews[k].seen_gen == rviews[k].sec->gen) return n;
     rview_sync(k);
     return region_find(a);
@@ -3527,11 +3535,16 @@ SIZE_T tt_virtual_query(const void *addr, void *mbi_, SIZE_T len, DWORD *err)
                 kind = 2;
                 return true;
             }
+            /* a SEC_COMMIT file's reserve view whose section has not changed: its reserved pages read committed */
+            int rk = locked && r.type == 0x40000 /* MEM_MAPPED */ ? rview_find(addr) : -1;
+            bool tail = rk >= 0 && rviews[rk].sec->tail_gen && rviews[rk].sec->gen == rviews[rk].sec->tail_gen;
+            auto st_of = [&](const region &x) -> DWORD { return tail && x.state == MEM_RESERVE ? (DWORD)MEM_COMMIT : x.state; };
+            auto pr_of = [&](const region &x) -> DWORD { return tail && x.state == MEM_RESERVE ? rviews[rk].prot : x.prot; };
             int steps = 0;   /* (bounded for a racing vm_read; a run this long is reported in parts) */
-            for (region_node *k = region_next(n); k && ++steps < 4096 && k->r.base == end && k->r.alloc_base == r.alloc_base && k->r.state == r.state &&
-                                k->r.type == r.type && (r.state != MEM_COMMIT || k->r.prot == r.prot); k = region_next(k)) end = k->r.base + k->r.size;
+            for (region_node *k = region_next(n); k && ++steps < 4096 && k->r.base == end && k->r.alloc_base == r.alloc_base && st_of(k->r) == st_of(r) &&
+                                k->r.type == r.type && (st_of(r) != MEM_COMMIT || pr_of(k->r) == pr_of(r)); k = region_next(k)) end = k->r.base + k->r.size;
             q.AllocationBase = r.alloc_base; q.AllocationProtect = r.alloc_prot;
-            q.RegionSize = (SIZE_T)(end - (uint8_t *)page); q.State = r.state; q.Protect = r.state == MEM_COMMIT ? r.prot : 0; q.Type = r.type;
+            q.RegionSize = (SIZE_T)(end - (uint8_t *)page); q.State = st_of(r); q.Protect = q.State == MEM_COMMIT ? pr_of(r) : 0; q.Type = r.type;
             kind = 1;
             return true;
         }

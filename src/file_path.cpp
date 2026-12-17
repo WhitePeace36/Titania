@@ -335,6 +335,7 @@ static int device_attrs(const char *wpath)
     if (kind == TT_PATH_DEVICE_NODIR) tt_set_last_error(ERROR_PATH_NOT_FOUND);
     return kind;
 }
+extern bool tt_share_path_delete_pending(dev_t dev, ino_t ino);   /* share.cpp */
 static WINAPI DWORD u8_GetFileAttributes(LPCSTR p)
 {
     if (!p || !*p) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_FILE_ATTRIBUTES; }
@@ -347,6 +348,7 @@ static WINAPI DWORD u8_GetFileAttributes(LPCSTR p)
     if (DWORD err = tt_ads_resolve_unix(p, &u, nullptr, nullptr)) { tt_set_last_error(err); return INVALID_FILE_ATTRIBUTES; }
     struct stat st; DWORD rp; bool is_file_link = false;
     if (stat_win(u, &st, &rp, nullptr, &is_file_link) != 0) { tt_set_last_error(tt_path_error(u, errno)); free(u); return INVALID_FILE_ATTRIBUTES; }
+    if (tt_share_path_delete_pending(st.st_dev, st.st_ino)) { free(u); tt_set_last_error(ERROR_ACCESS_DENIED); return INVALID_FILE_ATTRIBUTES; }   /* STATUS_DELETE_PENDING */
     if (is_file_link && !rp && !S_ISDIR(st.st_mode)) rp = 0x400 /* FILE_ATTRIBUTE_REPARSE_POINT */;
     DWORD a = attrs_from_stat(&st, u) | rp;
     free(u);
@@ -407,6 +409,7 @@ static WINAPI BOOL u8_GetFileAttributesEx(LPCSTR p, int lvl, WIN32_FILE_ATTRIBUT
     if (DWORD err = tt_ads_resolve_unix(p, &u, nullptr, nullptr)) { tt_set_last_error(err); return FALSE; }
     struct stat st; DWORD rp; struct timespec birth;
     if (stat_win(u, &st, &rp, &birth) != 0) { TT_TRACE("GetFileAttributesEx(%s -> %s) failed: %s\n", p, u, strerror(errno)); tt_set_last_error(tt_path_error(u, errno)); free(u); return FALSE; }
+    if (tt_share_path_delete_pending(st.st_dev, st.st_ino)) { free(u); tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }   /* STATUS_DELETE_PENDING */
     if (!d || !tt_mem_writable(d, sizeof(*d))) { free(u); tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     d->dwFileAttributes = attrs_from_stat(&st, u) | rp; free(u);
     unix_to_ft(&birth, &d->ftCreationTime); unix_to_ft(&st.st_atim, &d->ftLastAccessTime); unix_to_ft(&st.st_mtim, &d->ftLastWriteTime);

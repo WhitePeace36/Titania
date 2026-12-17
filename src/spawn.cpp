@@ -2577,7 +2577,10 @@ HANDLE tt_spawn_open(DWORD pid) { return tt_spawn_open_access(pid, 0); }
 namespace {
 /* procs: the running members (one reference each); a member that ends leaves the list but keeps the
  * job's id, so IsProcessInJob still names the job (Windows: the process object points at its job) */
-struct job { std::vector<tt_object *> procs; std::vector<pid_t> member_pids; bool has_self = false, bound = false; DWORD limit_flags = 0, active_process_limit = 0, ui = 0, end_of_job_action = 0; tt_object *port = NULL; ULONG_PTR key = 0; uint32_t id = 0, parent_id = 0; DWORD total = 0; };
+struct job { std::vector<tt_object *> procs; std::vector<pid_t> member_pids; bool has_self = false, bound = false; DWORD limit_flags = 0, active_process_limit = 0, ui = 0, end_of_job_action = 0; tt_object *port = NULL; ULONG_PTR key = 0; uint32_t id = 0, parent_id = 0; DWORD total = 0;
+             /* recorded limits, read back as set (Win11 26100): PriorityClass (NORMAL until set), memory limits, CPU rate */
+             DWORD priority_class = 0x20, cpu_flags = 0, cpu_rate = 0; ULONG_PTR proc_mem = 0, job_mem = 0;
+             std::vector<tt_object *> term_kill;   /* members TerminateJobObject ended: their end posts no EXIT_PROCESS */ };
 std::vector<job *> all_jobs;   /* under job_lock */
 std::vector<job *> self_jobs;  /* parent jobs this process belongs to, outer -> inner; under job_lock */
 uint32_t job_serial;           /* under job_lock */
@@ -2638,7 +2641,10 @@ static void jobs_process_exited(tt_object *o, DWORD code)
             if (j->procs[i] == o) { member = true; j->procs[i] = j->procs.back(); j->procs.pop_back(); tt_object_release(o); }   /* the monitor holds another */
             else { if (!j->procs[i]->u.process.exited) alive++; i++; }
         if (!member) continue;
-        job_post(j, code >= 0xC0000000 ? JOB_MSG_ABNORMAL_EXIT_PROCESS : JOB_MSG_EXIT_PROCESS, (ULONG_PTR)o->u.process.pid);
+        bool killed = false;   /* Win11: a member TerminateJobObject ended sends no EXIT_PROCESS, only ACTIVE_PROCESS_ZERO */
+        for (size_t i = 0; i < j->term_kill.size(); i++)
+            if (j->term_kill[i] == o) { killed = true; j->term_kill[i] = j->term_kill.back(); j->term_kill.pop_back(); break; }
+        if (!killed) job_post(j, code >= 0xC0000000 ? JOB_MSG_ABNORMAL_EXIT_PROCESS : JOB_MSG_EXIT_PROCESS, (ULONG_PTR)o->u.process.pid);
         if (!alive && !j->has_self) job_post(j, JOB_MSG_ACTIVE_PROCESS_ZERO, 0);
     }
 }
@@ -2663,7 +2669,8 @@ constexpr DWORD JOB_ACCESS_ASSIGN_PROCESS = 0x0001u,
     JOB_ACCESS_TRACKED = 0x00800000u;
 struct JOA { ULONG Length; HANDLE RootDirectory; void *ObjectName; ULONG Attributes; void *SecurityDescriptor, *SecurityQualityOfService; };
 /* JOBOBJECT_BASIC_LIMIT_INFORMATION / _EXTENDED_: 64 / 144 bytes on x64, 48 / 112 on x86 (LimitFlags at 16 on both) */
-constexpr DWORD JOB_BASIC_LIMIT = TT_64 ? 64 : 48, JOB_EXT_LIMIT = TT_64 ? 144 : 112, JOB_ACTIVE_LIMIT_OFF = TT_64 ? 40 : 28;
+constexpr DWORD JOB_BASIC_LIMIT = TT_64 ? 64 : 48, JOB_EXT_LIMIT = TT_64 ? 144 : 112, JOB_ACTIVE_LIMIT_OFF = TT_64 ? 40 : 28,
+    JOB_PRIORITY_OFF = TT_64 ? 56 : 36;   /* JOBOBJECT_BASIC_LIMIT_INFORMATION.PriorityClass */
 /* JOB_OBJECT_BASIC_LIMIT_VALID_FLAGS, JOB_OBJECT_EXTENDED_LIMIT_VALID_FLAGS (winnt.h) */
 constexpr DWORD JOB_BASIC_FLAGS = 0xFF, JOB_EXT_FLAGS = 0x7FFF;
 bool is_job(const tt_object *o) { return o->type == TT_OBJ_CUSTOM && o->u.custom.kind == 'J'; }
@@ -3073,7 +3080,7 @@ NTSTATUS job_set(HANDLE jh, ULONG cls, const void *info, ULONG len)
         ULONG_PTR key = 0; HANDLE ph = NULL;
         memcpy(&key, info, sizeof key);
         memcpy(&ph, (const BYTE *)info + sizeof(void *), sizeof ph);
-        if (!ph) return J_INVALID_HANDLE;
+        if (!ph) return J_SUCCESS;   /* Win11 26100: no port is accepted and associates nothing */
         if (is_pseudo_handle(ph)) return J_OBJECT_TYPE_MISMATCH;
         tt::Ref pr = tt::handle(ph, 0);
         if (!pr) return J_INVALID_HANDLE;
@@ -3083,6 +3090,9 @@ NTSTATUS job_set(HANDLE jh, ULONG cls, const void *info, ULONG len)
         tt::ScopedLock l(job_lock);
         if (j->port) return J_INVALID_PARAMETER;   /* Windows: completion port can only be associated once */
         j->port = pr.release(); j->key = key;
+        /* the processes already in the job are announced on the new port (Win11: JOB_OBJECT_MSG_NEW_PROCESS each) */
+        if (j->has_self) job_post(j, JOB_MSG_NEW_PROCESS, (ULONG_PTR)getpid());
+        for (tt_object *o : j->procs) if (!o->u.process.exited) job_post(j, JOB_MSG_NEW_PROCESS, (ULONG_PTR)o->u.process.pid);
         return J_SUCCESS;
     }
     case 2: case 9: {   /* basic / extended limits: the flags are kept (KILL_ON_JOB_CLOSE acts) */
@@ -3091,9 +3101,19 @@ NTSTATUS job_set(HANDLE jh, ULONG cls, const void *info, ULONG len)
         memcpy(&f, (const BYTE *)info + 16, sizeof f);
         memcpy(&apl, (const BYTE *)info + JOB_ACTIVE_LIMIT_OFF, sizeof apl);
         if (f & ~(cls == 2 ? JOB_BASIC_FLAGS : JOB_EXT_FLAGS)) return J_INVALID_PARAMETER;
+        DWORD pc = 0; ULONG_PTR pm = 0, jm = 0;
+        memcpy(&pc, (const BYTE *)info + JOB_PRIORITY_OFF, sizeof pc);
+        if (cls == 9) {
+            memcpy(&pm, (const BYTE *)info + JOB_BASIC_LIMIT + 48 /* IO_COUNTERS */, sizeof pm);
+            memcpy(&jm, (const BYTE *)info + JOB_BASIC_LIMIT + 48 + sizeof pm, sizeof jm);
+        }
         tt::ScopedLock l(job_lock);
-        j->limit_flags = f;
+        /* the basic class sets the basic flags only: the extended ones stay (Win11: 0x1100 kept by a basic 0x28) */
+        j->limit_flags = cls == 2 ? (j->limit_flags & ~JOB_BASIC_FLAGS) | f : f;
         j->active_process_limit = (f & 0x00000008u /* JOB_OBJECT_LIMIT_ACTIVE_PROCESS */) ? apl : 0;
+        if (f & 0x20u /* JOB_OBJECT_LIMIT_PRIORITY_CLASS */) j->priority_class = pc;
+        if (f & 0x100u /* JOB_OBJECT_LIMIT_PROCESS_MEMORY */) j->proc_mem = pm & ~(ULONG_PTR)0xFFF;   /* kept in pages */
+        if (f & 0x200u /* JOB_OBJECT_LIMIT_JOB_MEMORY */) j->job_mem = jm & ~(ULONG_PTR)0xFFF;
         return J_SUCCESS;
     }
     case 4: {   /* JobObjectBasicUIRestrictions: { UIRestrictionsClass } */
@@ -3112,9 +3132,24 @@ NTSTATUS job_set(HANDLE jh, ULONG cls, const void *info, ULONG len)
         { tt::ScopedLock l(job_lock); j->end_of_job_action = action; }
         return J_SUCCESS;
     }
+    case 15: {   /* JobObjectCpuRateControlInformation: { ControlFlags, CpuRate | Weight | MinRate:MaxRate }, recorded */
+        if (!tt_probe_read_range(info, 8, &pst)) return pst;
+        DWORD f = 0, r = 0;
+        memcpy(&f, info, sizeof f);
+        memcpy(&r, (const BYTE *)info + 4, sizeof r);
+        if (f & ~0x1Fu) return J_INVALID_PARAMETER;
+        if (!(f & 1u /* ENABLE */)) f = r = 0;   /* not enabled: rate control off (Win11 reads back 0, 0) */
+        else if (f & 2u /* WEIGHT_BASED */) { if ((f & 0x14u) || r < 1 || r > 9) return J_INVALID_PARAMETER; }
+        else if (f & 0x10u /* MIN_MAX_RATE */) {
+            DWORD mn = r & 0xFFFF, mx = r >> 16;
+            if ((f & 4u) || mx < 1 || mx > 10000 || mn > mx) return J_INVALID_PARAMETER;
+        } else if (r < 1 || r > 10000) return J_INVALID_PARAMETER;
+        { tt::ScopedLock l(job_lock); j->cpu_flags = f; j->cpu_rate = r; }
+        return J_SUCCESS;
+    }
     default:
         if (len && !tt_probe_read_range(info, len, &pst)) return pst;
-        return J_SUCCESS;   /* the other limits (CPU rates, network, notifications) are accepted, not enforced */
+        return J_SUCCESS;   /* the other limits (network, notifications) are accepted, not enforced */
     }
 }
 NTSTATUS job_query(HANDLE jh, ULONG cls, void *info, ULONG len, ULONG *ret, bool probe_ret = true)
@@ -3166,6 +3201,7 @@ NTSTATUS job_query(HANDLE jh, ULONG cls, void *info, ULONG len, ULONG *ret, bool
     case 9: if (len != JOB_EXT_LIMIT) return len_mismatch(); break;
     case 11: if (len < 2) return len_mismatch(); break;
     case 14: break;   /* handle validated first */
+    case 15: if (len != 8) return len_mismatch(); break;   /* JOBOBJECT_CPU_RATE_CONTROL_INFORMATION */
     case 20: case 37: if (len != 64) return len_mismatch(); break;
     case 25: case 27: case 35: if (len != 0) return len_mismatch(); break;
     default: return len_mismatch();   /* remaining classes expect fixed sizes != 0/4/64 */
@@ -3191,12 +3227,14 @@ NTSTATUS job_query(HANDLE jh, ULONG cls, void *info, ULONG len, ULONG *ret, bool
     };
     /* the job's values are read under job_lock, the caller's buffer is written after it is dropped (a fault or a
      * blocking page there never holds up every other job call) */
-    DWORD tot = 0, act = 0, lf = 0, apl = 0, ui = 0, eoj = 0;
+    DWORD tot = 0, act = 0, lf = 0, apl = 0, ui = 0, eoj = 0, pc = 0, cpu[2] = { 0, 0 };
+    ULONG_PTR mem[2] = { 0, 0 };   /* ProcessMemoryLimit, JobMemoryLimit */
     std::vector<ULONG_PTR> pids;
     if (j) {
         tt::ScopedLock l(job_lock);
         tot = j->total; act = (DWORD)j->procs.size() + j->has_self;
         lf = j->limit_flags; apl = j->active_process_limit; ui = j->ui; eoj = j->end_of_job_action;
+        pc = j->priority_class; cpu[0] = j->cpu_flags; cpu[1] = j->cpu_rate; mem[0] = j->proc_mem; mem[1] = j->job_mem;
         if (cls == 3) {
             if (j->has_self) pids.push_back((ULONG_PTR)getpid());
             for (tt_object *o : j->procs) pids.push_back((ULONG_PTR)o->u.process.pid);
@@ -3211,8 +3249,16 @@ NTSTATUS job_query(HANDLE jh, ULONG cls, void *info, ULONG len, ULONG *ret, bool
             memcpy(b + 40, &act, sizeof act);
         }
         return J_SUCCESS;
-    case 2: if ((st = exact(JOB_BASIC_LIMIT))) return st; if (j) { memcpy(b + 16, &lf, sizeof lf); memcpy(b + JOB_ACTIVE_LIMIT_OFF, &apl, sizeof apl); } return J_SUCCESS;
-    case 9: if ((st = exact(JOB_EXT_LIMIT))) return st; if (j) { memcpy(b + 16, &lf, sizeof lf); memcpy(b + JOB_ACTIVE_LIMIT_OFF, &apl, sizeof apl); } return J_SUCCESS;
+    case 2: case 9:
+        if ((st = exact(cls == 2 ? JOB_BASIC_LIMIT : JOB_EXT_LIMIT))) return st;
+        if (j) {
+            memcpy(b + 16, &lf, sizeof lf);
+            memcpy(b + JOB_ACTIVE_LIMIT_OFF, &apl, sizeof apl);
+            memcpy(b + JOB_PRIORITY_OFF, &pc, sizeof pc);
+            if (cls == 9) memcpy(b + JOB_BASIC_LIMIT + 48 /* IO_COUNTERS */, mem, sizeof mem);
+        }
+        return J_SUCCESS;
+    case 15: if ((st = exact(8))) return st; if (j) memcpy(b, cpu, sizeof cpu); return J_SUCCESS;
     case 4: if ((st = exact(4))) return st; if (j) memcpy(b, &ui, sizeof ui); return J_SUCCESS;
     case 5: {   /* JobObjectSecurityLimitInformation */
         ULONG out_n = TT_64 ? len : 20u;
@@ -3269,7 +3315,15 @@ NTSTATUS job_terminate(HANDLE jh, UINT code)
     if (!job_access_ok(jh, JOB_ACCESS_TERMINATE)) return J_ACCESS_DENIED;
     std::vector<tt_object *> procs;
     bool self;
-    { tt::ScopedLock l(job_lock); procs = j->procs; for (tt_object *o : procs) __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL); self = j->has_self; }
+    {
+        tt::ScopedLock l(job_lock);
+        procs = j->procs;
+        for (tt_object *o : procs) {
+            __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
+            if (!o->u.process.exited) j->term_kill.push_back(o);   /* jobs_process_exited takes it out again */
+        }
+        self = j->has_self;
+    }
     for (tt_object *o : procs) {
         if (!o->u.process.exited && (!o->u.process.shared || tt_spawn_claim_exit(o->u.process.shared, code)) && o->u.process.pidfd >= 0)
             pidfd_kill(o->u.process.pidfd, SIGKILL);   /* (claim fails: it ended first) */

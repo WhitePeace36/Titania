@@ -213,8 +213,8 @@ static void test_connect_gone_client(void)
     CloseHandle(cli); CloseHandle(o.hEvent); CloseHandle(srv);
 }
 
-/* CloseHandle of the last handle cancels the object's pending operations: STATUS_CANCELLED to the
- * OVERLAPPED, its event, the port and a ReadFileEx routine, and nothing lands in the buffers later
+/* CloseHandle of the last handle ends the object's pending operations: STATUS_PIPE_BROKEN (Win11 26100, Sweep 53
+ * fuzz.cb_pipe_iocp iopipe:1, as NPFS's closing state) to the OVERLAPPED, its event, the port and a ReadFileEx routine, and nothing lands in the buffers later
  * (bug: the pending operations kept the object alive and never completed, so an IOCP server that
  * closes a connection and waits for the aborted packet hung, and late data could be written into
  * buffers the program had freed). Closing one of two handles cancels nothing. */
@@ -234,13 +234,13 @@ static void test_close_cancels(void)
     got = NULL;
     CHECK(!GetQueuedCompletionStatus(port, &bytes, &key, &got, 100) && GetLastError() == WAIT_TIMEOUT && got == NULL);
     CHECK(o.Internal == STATUS_PENDING && WaitForSingleObject(o.hEvent, 0) == WAIT_TIMEOUT);
-    /* the last one: the read ends with ERROR_OPERATION_ABORTED on the port, the event, the OVERLAPPED */
+    /* the last one: the read ends with ERROR_BROKEN_PIPE on the port, the event, the OVERLAPPED */
     CHECK(CloseHandle(dup));
     bytes = 99; key = 0; got = NULL;
     SetLastError(0);
-    CHECK(!GetQueuedCompletionStatus(port, &bytes, &key, &got, 2000) && GetLastError() == ERROR_OPERATION_ABORTED);
+    CHECK(!GetQueuedCompletionStatus(port, &bytes, &key, &got, 2000) && GetLastError() == ERROR_BROKEN_PIPE);
     CHECK(got == &o && key == 0x77 && bytes == 0);
-    CHECK(o.Internal == (ULONG_PTR)STATUS_CANCELLED && o.InternalHigh == 0);
+    CHECK(o.Internal == (ULONG_PTR)0xC000014B /* STATUS_PIPE_BROKEN */ && o.InternalHigh == 0);
     CHECK(WaitForSingleObject(o.hEvent, 0) == WAIT_OBJECT_0);
     /* the client writes now: nothing reaches the cancelled read's buffer */
     WriteFile(cli, "late", 4, &n, NULL);
@@ -249,14 +249,14 @@ static void test_close_cancels(void)
     CHECK(!GetQueuedCompletionStatus(port, &bytes, &key, &got, 50) && GetLastError() == WAIT_TIMEOUT);
     CloseHandle(cli); CloseHandle(o.hEvent); CloseHandle(port);
 
-    /* ReadFileEx: the routine gets ERROR_OPERATION_ABORTED in the next alertable wait */
+    /* ReadFileEx: the routine gets ERROR_BROKEN_PIPE in the next alertable wait */
     make_pair("closecancel_ex", &srv, &cli);
     memset(&o, 0, sizeof o);
     ex_calls = 0;
     CHECK(ReadFileEx(srv, buf, sizeof buf, &o, ex_done));
     CHECK(CloseHandle(srv));
     for (int i = 0; i < 100 && !ex_calls; i++) SleepEx(20, TRUE);
-    CHECK(ex_calls == 1 && ex_err == ERROR_OPERATION_ABORTED && ex_bytes == 0);
+    CHECK(ex_calls == 1 && ex_err == ERROR_BROKEN_PIPE && ex_bytes == 0);
     CloseHandle(cli);
 
     /* a pending ConnectNamedPipe ends the same way */
@@ -265,7 +265,7 @@ static void test_close_cancels(void)
     memset(&o, 0, sizeof o); o.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
     CHECK(!ConnectNamedPipe(srv, &o) && GetLastError() == ERROR_IO_PENDING);
     CHECK(CloseHandle(srv));
-    CHECK(WaitForSingleObject(o.hEvent, 2000) == WAIT_OBJECT_0 && o.Internal == (ULONG_PTR)STATUS_CANCELLED);
+    CHECK(WaitForSingleObject(o.hEvent, 2000) == WAIT_OBJECT_0 && o.Internal == (ULONG_PTR)0xC000014B /* STATUS_PIPE_BROKEN */);
     CloseHandle(o.hEvent);
 }
 
@@ -465,12 +465,12 @@ static void test_connect_then_read(void)
         CloseHandle(cli); CloseHandle(c1.hEvent); CloseHandle(c2.hEvent); CloseHandle(ro.hEvent);
     }
 
-    /* DisconnectNamedPipe ends a pending connect before it returns: OVERLAPPED and event are written.
-     * (Windows completes it with STATUS_PIPE_DISCONNECTED; Titania still says STATUS_CANCELLED.) */
+    /* DisconnectNamedPipe ends a pending connect before it returns: OVERLAPPED and event are written,
+     * with STATUS_PIPE_DISCONNECTED as on Windows */
     OVERLAPPED co = { 0 }; co.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
     CHECK(!ConnectNamedPipe(srv, &co) && GetLastError() == ERROR_IO_PENDING);
     CHECK(DisconnectNamedPipe(srv));
-    CHECK(co.Internal != STATUS_PENDING && co.Internal != 0 && WaitForSingleObject(co.hEvent, 0) == WAIT_OBJECT_0);
+    CHECK(co.Internal == (ULONG_PTR)0xC00000B0 /* STATUS_PIPE_DISCONNECTED */ && WaitForSingleObject(co.hEvent, 0) == WAIT_OBJECT_0);
     SetLastError(0xdeadbeef);
     CHECK(!DisconnectNamedPipe(srv) && GetLastError() == ERROR_PIPE_NOT_CONNECTED);   /* twice: nothing to end */
     CloseHandle(co.hEvent);

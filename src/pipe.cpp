@@ -50,7 +50,7 @@
 #include <vector>
 
 extern bool tt_async_accept(HANDLE h, tt_object *o, void *ov, int listen_fd);
-extern void tt_async_cancel_all(HANDLE h, tt_object *o);
+extern void tt_async_cancel_all(HANDLE h, tt_object *o, DWORD status);
 extern int tt_async_io(HANDLE h, tt_object *o, void *ov, void *buf, DWORD n, bool write, DWORD *done, void (WINAPI *apc)(DWORD, DWORD, void *));
 
 namespace {
@@ -706,8 +706,9 @@ int tt_pipe_fd_acquire(tt_object *o)
     tt_pipe *p = o && o->type == TT_OBJ_FILE ? o->u.file.pipe : nullptr;
     if (!p) return -1;
     __atomic_add_fetch(&p->fd_inflight, 1u, __ATOMIC_SEQ_CST);
-    int fd = __atomic_load_n(&o->u.file.fd, __ATOMIC_SEQ_CST);
-    if (fd < 0) { pipe_fd_unref(p); return -1; }
+    int fd = -1;   /* a server end takes its connected client here, as ReadFile does (ReadFileEx came first) */
+    NTSTATUS st = end_fd(o, p, &fd);
+    if (st || fd < 0) { pipe_fd_unref(p); tt_set_last_error(status_error(st ? st : ST_PIPE_DISCONNECTED)); return -1; }
     return fd;
 }
 void tt_pipe_fd_release(tt_object *o)
@@ -1053,7 +1054,7 @@ static WINAPI BOOL tt_DisconnectNamedPipe(HANDLE h)
      * Windows. Not under the guard: the io_uring reaper that completes it may be releasing another pipe end, which
      * takes the guard, and the cancel can wait for the reaper (bug: both waited for each other) */
     unguard(p->n);
-    tt_async_cancel_all(h, ref.get());
+    tt_async_cancel_all(h, ref.get(), (DWORD)ST_PIPE_DISCONNECTED);   /* Windows: ERROR_PIPE_NOT_CONNECTED, not 995 */
     if (__atomic_load_n(&p->accepts, __ATOMIC_ACQUIRE)) wait_accepts(p, NULL);
     guard(p->n);
     if (s->state == S_DISCONNECTED) { unguard(p->n); tt_set_last_error(ERROR_PIPE_NOT_CONNECTED_); return FALSE; }   /* another thread's DisconnectNamedPipe */
@@ -1265,7 +1266,8 @@ static BOOL pipe_io_on(HANDLE h, tt_object *o, int fd, void *buf, DWORD n, DWORD
     if (st && st != ST_BUFFER_OVERFLOW) { tt_set_last_error(write && st == ST_PIPE_CLOSING ? ERROR_NO_DATA_ : status_error(st)); return FALSE; }
     if (ov) { tt_overlapped_complete(o, ov, (DWORD)st, got, !st); tt_pipe_transfer_done(o); }
     if (done) *done = ov && st ? 0 : got;
-    if (st) { tt_set_last_error(ERROR_MORE_DATA); return FALSE; }
+    /* as iocp.cpp's tt_async_io: a partial message on an overlapped handle bound to a port is ERROR_IO_PENDING */
+    if (st) { tt_set_last_error(ov && o->u.file.overlapped && o->port ? ERROR_IO_PENDING : ERROR_MORE_DATA); return FALSE; }
     return TRUE;
 }
 
@@ -1613,28 +1615,39 @@ static WINAPI BOOL tt_TransactNamedPipe(HANDLE h, void *in, DWORD in_len, void *
      * the read right sent the question, then failed); the I/O manager checks that before the pipe looks at its read mode
      * (bug: ERROR_BAD_PIPE for a write-only end in byte read mode) */
     if (ref->u.file.access && (ref->u.file.access & 3u) != 3u) { tt_set_last_error(ERROR_ACCESS_DENIED); return fail_trace(); }
-    if (!p->message || !p->read_mode) { tt_set_last_error(ERROR_BAD_PIPE_); return fail_trace(); }
+    /* What the pipe refuses (not connected, then byte read mode, then unread data) an overlapped call learns from its
+     * completion: Win11 returns FALSE/ERROR_IO_PENDING and completes the OVERLAPPED with the error (event, port packet) */
+    OVERLAPPED_ *o = (OVERLAPPED_ *)ov;
+    auto refuse = [&](NTSTATUS rst) -> BOOL {
+        if (!o || !ref->u.file.overlapped) { tt_set_last_error(status_error(rst)); return fail_trace(); }
+        tt_overlapped_start(o);
+        tt_overlapped_complete(ref.get(), o, (DWORD)rst, 0, false);
+        tt_set_last_error(ERROR_IO_PENDING);
+        return FALSE;
+    };
     PipeFdPin pin;
     NTSTATUS st = end_fd_pin(ref.get(), p, pin);
-    if (st) { tt_set_last_error(status_error(st)); return fail_trace(); }
+    if (st) return refuse(st);
+    if (!p->message || !p->read_mode) return refuse((NTSTATUS)0xC00000AD /* STATUS_INVALID_PIPE_STATE */);
     int fd = pin.fd;
+    bool busy = false;
     {
         tt::ScopedLock l(p->rl);
         int q = 0;
         if (p->left_size() || (ioctl(fd, FIONREAD, &q) == 0 && q > 0) || recv(fd, NULL, 0, MSG_PEEK | MSG_DONTWAIT | MSG_TRUNC) == 0) {
             struct pollfd pf = { fd, POLLRDHUP, 0 };
             bool hup = poll(&pf, 1, 0) == 1 && (pf.revents & (POLLRDHUP | POLLHUP));
-            if (!hup || p->left_size() || q) { tt_set_last_error(ERROR_PIPE_BUSY_); return fail_trace(); }
+            busy = !hup || p->left_size() || q;
         }
     }
+    if (busy) return refuse((NTSTATUS)0xC00000AE /* STATUS_PIPE_BUSY */);   /* completes outside the read lock */
     DWORD w = 0;
     st = pipe_send(p, fd, in, in_len, true, &w, !ref->u.file.overlapped, ref.get());
-    if (st) { tt_set_last_error(status_error(st)); return fail_trace(); }
+    if (st) return refuse(st);
     if (read) *read = 0;
     /* the read is part of the transaction, pending from the write on (Windows' FSCTL_PIPE_TRANSCEIVE): the answer is
      * ours even when the server has already disconnected again (bug: the read checked the end anew and failed with
      * ERROR_PIPE_NOT_CONNECTED, so crashpad's registration failed) */
-    OVERLAPPED_ *o = (OVERLAPPED_ *)ov;
     if (o) { tt_overlapped_start(o); __atomic_store_n(&o->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE); }
     BOOL r = pipe_io_on(h, ref.get(), fd, out, out_len, read, o, false);
     return r ? TRUE : fail_trace();
@@ -1997,7 +2010,9 @@ NTSTATUS tt_pipe_query_info(tt_object *o, int cls, void *buf, ULONG len, ULONG_P
         b[4] = s ? s->in_size : 4096;                                 /* InboundQuota */
         int q = 0, oq = 0;
         size_t lft = 0;
+        DWORD le = tt_get_last_error();
         int pfd = tt_pipe_fd_acquire(o);
+        if (pfd < 0) tt_set_last_error(le);   /* a query: no end yet is not an error of the caller's */
         {
             tt::ScopedLock l(p->rl);
             if (pfd >= 0) {

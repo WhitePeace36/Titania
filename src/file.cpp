@@ -1125,8 +1125,10 @@ static BOOL file_io_ex(HANDLE h, void *b, DWORD n, OVERLAPPED *ov, io_completion
     int fd = o->u.file.fd;
     bool file = fd > 2 && !o->u.file.sock && !o->u.file.hid && !o->u.file.comm && !o->u.file.pipe && !o->u.file.append && seekable(o.get(), fd);
     DWORD last = tt_get_last_error();
-    if (!file && !o->u.file.sock && !o->u.file.hid && !o->u.file.comm && fd >= 0) {
-        if (o->u.file.overlapped && fd > 2) {   /* pipes, devices: pend without a thread, the routine as an APC */
+    /* a server end whose client is not accepted yet has no fd: still a pipe (bug: it went the device path, FALSE/997) */
+    bool is_pipe = o->u.file.pipe != nullptr;
+    if (!file && !o->u.file.sock && !o->u.file.hid && !o->u.file.comm && (fd >= 0 || is_pipe)) {
+        if (o->u.file.overlapped && (fd > 2 || is_pipe)) {   /* pipes, devices: pend without a thread, the routine as an APC */
             int u = tt_async_io(h, o.get(), ov, b, n, write, NULL, cb);
             if (u == 0) return FALSE;
             tt_set_last_error(last);
@@ -2031,7 +2033,9 @@ static WINAPI BOOL tt_GetFileInformationByHandle(HANDLE h, BY_HANDLE_FILE_INFORM
     unix_to_ft(&birth, &fi->ftCreationTime); unix_to_ft(&st.st_atim, &fi->ftLastAccessTime); unix_to_ft(&st.st_mtim, &fi->ftLastWriteTime);
     uint64_t sz = S_ISDIR(st.st_mode) ? 0 : (uint64_t)st.st_size;
     fi->dwVolumeSerialNumber = tt_fp::volume_serial(st.st_dev, fd, fp); fi->nFileSizeHigh = (DWORD)(sz >> 32); fi->nFileSizeLow = (DWORD)sz;
-    fi->nNumberOfLinks = (DWORD)st.st_nlink; fi->nFileIndexHigh = (DWORD)(st.st_ino >> 32); fi->nFileIndexLow = (DWORD)st.st_ino;
+    extern bool tt_share_delete_pending(tt_object *o);
+    fi->nNumberOfLinks = (DWORD)st.st_nlink - (st.st_nlink && tt_share_delete_pending(o.get()) ? 1u : 0u);   /* a delete-pending name no longer counts */
+    fi->nFileIndexHigh = (DWORD)(st.st_ino >> 32); fi->nFileIndexLow = (DWORD)st.st_ino;
     return TRUE;
 }
 static WINAPI BOOL tt_GetFileTime(HANDLE h, FILETIME *c, FILETIME *a, FILETIME *w)
@@ -2175,8 +2179,9 @@ static WINAPI BOOL tt_GetFileInformationByHandleEx(HANDLE h, int cls, void *buf,
         *(DWORD *)(b + 32) = attrs_from_stat(&st, fp) | rp;
     } else if (cls == 1 && size >= 24) {   /* FileStandardInfo */
         uint8_t *b = ((uint8_t*)buf);
-        *(LONGLONG *)b = (st.st_blocks * 512); *(LONGLONG *)(b + 8) = st.st_size; *(DWORD *)(b + 16) = (DWORD)st.st_nlink;
-        extern bool tt_share_delete_pending(tt_object *o); b[20] = tt_share_delete_pending(o.get()); b[21] = S_ISDIR(st.st_mode);
+        extern bool tt_share_delete_pending(tt_object *o); bool dp = tt_share_delete_pending(o.get());
+        *(LONGLONG *)b = (st.st_blocks * 512); *(LONGLONG *)(b + 8) = st.st_size; *(DWORD *)(b + 16) = (DWORD)st.st_nlink - (dp && st.st_nlink ? 1u : 0u);
+        b[20] = dp; b[21] = S_ISDIR(st.st_mode);
     } else if ((cls == 2 || cls == 24) && size >= 8) { /* FileNameInfo / FileNormalizedNameInfo */
         char *wp = fp ? tt_unix_to_win(fp) : strdup("\\");
         char *np = wp[1] == ':' ? wp + 2 : wp;

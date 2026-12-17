@@ -842,7 +842,8 @@ static void fill_basic(const struct stat &st, const struct timespec &birth, cons
 static void fill_standard(const struct stat &st, bool delete_pending, FSTANDARD *s)
 {
     s->AllocationSize = (int64_t)st.st_blocks * 512; s->EndOfFile = S_ISDIR(st.st_mode) ? 0 : st.st_size;
-    s->NumberOfLinks = (ULONG)st.st_nlink; s->DeletePending = delete_pending; s->Directory = S_ISDIR(st.st_mode); s->pad = 0;
+    /* a delete-pending name no longer counts (NTFS; Sweep 54 xproc_share) */
+    s->NumberOfLinks = (ULONG)st.st_nlink - (delete_pending && st.st_nlink ? 1u : 0u); s->DeletePending = delete_pending; s->Directory = S_ISDIR(st.st_mode); s->pad = 0;
 }
 /* FILE_NETWORK_OPEN_INFORMATION (56 bytes): a directory has no size (NTFS; review 258 L2: st_size, 4096 on ext4) */
 static void fill_network_open(const struct stat &st, const FBASIC &bi, uint8_t *b)
@@ -1336,8 +1337,9 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
         if (!need(12)) return io->Status;
         memset(b, 0, 12);
         ULONG nl = fi.st.st_nlink ? (ULONG)fi.st.st_nlink : 1u;
-        ((ULONG *)b)[0] = nl; ((ULONG *)b)[1] = nl;
-        b[8] = tt_share_delete_pending(o.get()) ? 1 : 0;
+        bool dp = tt_share_delete_pending(o.get());
+        ((ULONG *)b)[0] = nl - (dp && fi.st.st_nlink ? 1u : 0u); ((ULONG *)b)[1] = nl;   /* accessible: without the delete-pending name */
+        b[8] = dp ? 1 : 0;
         b[9] = S_ISDIR(fi.st.st_mode) ? 1 : 0;
         break;
     }
