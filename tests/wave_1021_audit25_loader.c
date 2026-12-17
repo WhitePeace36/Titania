@@ -8,7 +8,10 @@
  *  4. NtQuerySection on an invalid handle: x64 leaves ReturnLength alone, i386 (WoW64) writes 0 - (24 - 16) as
  *     Win11 26100 does (golden p7.ntinfo.qsec.*.bogus_h_wlen: x64 rl=UNCHANGED, x86 rl=0xfffffff8).
  *  5. ResolveDelayLoadedAPI of a missing export: the failure function keeps ESP balanced on i386 (it pops the
- *     stdcall argument bytes). It is an unimplemented-function stub, so this test runs without TITANIA_STRICT.
+ *     stdcall argument bytes) and gives 0 / ERROR_PROC_NOT_FOUND on both architectures, also under TITANIA_STRICT;
+ *     repeated hook calls share one stub per argument byte count.
+ *  6. An RtlActivateActivationContextUnsafeFast frame below the stack's growth point: the caller's frame stays in the
+ *     TEB's chain with its Previous rebased into the grown stack, and everything unwinds.
  * The same source builds wave_1021_dll.dll (-DWAVE1021_DLL), the forwarders' target; MinGW links a TLS directory
  * into it (tlssup), so its copies are the TLS-using DLLs of 3. Prints WAVE_1021 OK. */
 #include <windows.h>
@@ -83,6 +86,79 @@ static void test_actctx_depth(void)
     CHECK(DeactivateActCtx(0, ck));
     SetLastError(0);
     CHECK(!ActivateActCtx(h, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    ReleaseActCtx(h);
+    DeleteFileA(path);
+}
+
+/* frame 16 (the stack's first capacity) is the caller's own UnsafeFast frame; 2 more activations grow the stack: the
+ * caller's frame keeps its place in the chain, its Previous moved into the grown stack (else it reads freed memory) */
+struct caller_frame { SIZE_T Size; ULONG Format; struct rtl_frame Frame; void *Extra[4]; };
+#ifdef _WIN64
+typedef struct rtl_frame *(WINAPI *uf_act_t)(struct caller_frame *, HANDLE);
+typedef void (WINAPI *uf_deact_t)(struct caller_frame *);
+#else
+typedef struct rtl_frame *(__fastcall *uf_act_t)(struct caller_frame *, HANDLE);
+typedef void (__fastcall *uf_deact_t)(struct caller_frame *);
+#endif
+static void test_actctx_unsafe_fast_growth(void)
+{
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    uf_act_t act = (uf_act_t)(void *)GetProcAddress(nt, "RtlActivateActivationContextUnsafeFast");
+    uf_deact_t deact = (uf_deact_t)(void *)GetProcAddress(nt, "RtlDeactivateActivationContextUnsafeFast");
+    CHECK(act && deact);
+    if (!act || !deact) return;
+    char dir[MAX_PATH], path[MAX_PATH];
+    GetTempPathA(sizeof dir, dir);
+    snprintf(path, sizeof path, "%swave1021uf.manifest", dir);
+    static const char manifest[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+        "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">"
+        "<assemblyIdentity type=\"win32\" name=\"Titania.Wave1021uf\" version=\"1.0.0.0\"/></assembly>\n";
+    HANDLE f = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    DWORD wr = 0;
+    CHECK(f != INVALID_HANDLE_VALUE && WriteFile(f, manifest, sizeof manifest - 1, &wr, NULL));
+    CloseHandle(f);
+    ACTCTXA ac = { sizeof ac };
+    ac.lpSource = path;
+    HANDLE h = CreateActCtxA(&ac);
+    CHECK(h != INVALID_HANDLE_VALUE);
+    if (h == INVALID_HANDLE_VALUE) { DeleteFileA(path); return; }
+
+    ULONG_PTR ck[17] = { 0 };
+    int n = 0;
+    for (; n < 15; n++) if (!ActivateActCtx(h, &ck[n])) break;
+    CHECK(n == 15);
+    struct caller_frame cf;
+    memset(&cf, 0, sizeof cf);
+    cf.Size = sizeof cf;
+    cf.Format = 1;   /* RTL_CALLER_ALLOCATED_ACTIVATION_CONTEXT_STACK_FRAME_FORMAT_WHISTLER */
+    CHECK(act(&cf, h) == &cf.Frame);
+    CHECK(cf.Frame.Previous != NULL);
+    for (int i = 15; i < 17; i++) if (ActivateActCtx(h, &ck[i])) n++;
+    CHECK(n == 17);
+    void *stk = *(void **)((BYTE *)NtCurrentTeb() + (sizeof(void *) == 8 ? 0x2c8 : 0x1a8));
+    const struct rtl_frame *fr = stk ? *(struct rtl_frame **)stk : NULL;
+    int chain = 0, other = 0, seen = 0;
+    for (; fr && chain < 64; fr = fr->Previous, chain++) {
+        if (fr->ActivationContext != h) other++;
+        if (fr == &cf.Frame) seen = chain + 1;
+    }
+    CHECK(chain == 18 && !other && seen == 3);
+    int bad = 0;
+    for (int i = 16; i >= 15; i--) if (!DeactivateActCtx(0, ck[i])) bad++;
+    CHECK(!bad);
+    deact(&cf);
+    stk = *(void **)((BYTE *)NtCurrentTeb() + (sizeof(void *) == 8 ? 0x2c8 : 0x1a8));
+    CHECK(stk && *(void **)stk == cf.Frame.Previous);   /* the live frame below, not one in the freed stack */
+    HANDLE cur = NULL;
+    CHECK(GetCurrentActCtx(&cur) && cur == h);
+    if (cur) ReleaseActCtx(cur);
+    for (int i = 14; i >= 0; i--) if (!DeactivateActCtx(0, ck[i])) bad++;
+    CHECK(!bad);
+    cur = (HANDLE)1;
+    CHECK(GetCurrentActCtx(&cur) && cur == NULL);
+    stk = *(void **)((BYTE *)NtCurrentTeb() + (sizeof(void *) == 8 ? 0x2c8 : 0x1a8));
+    CHECK(stk && !*(void **)stk);
     ReleaseActCtx(h);
     DeleteFileA(path);
 }
@@ -238,8 +314,17 @@ static void test_delay_failure(void)
         CHECK(((int (*)(int, int, int))f)(1, 2, 3) == 0 && GetLastError() == ERROR_PROC_NOT_FOUND);
 #else
         long delta = -1;
-        CHECK(call3_stdcall(f, &delta) == 0 && delta == 0 && GetLastError() == ERROR_CALL_NOT_IMPLEMENTED);
+        CHECK(call3_stdcall(f, &delta) == 0 && delta == 0 && GetLastError() == ERROR_PROC_NOT_FOUND);
 #endif
+    }
+    /* the public hook: same failure function on every call (no stub allocated per call on i386) */
+    typedef void *(WINAPI *dlfh_t)(LPCSTR, LPCSTR);
+    dlfh_t hook = (dlfh_t)(void *)GetProcAddress(kb ? kb : GetModuleHandleA("kernel32.dll"), "DelayLoadFailureHook");
+    CHECK(hook != NULL);
+    if (hook) {
+        void *h1 = hook("w1021nodll.dll", "W1021Missing@12"), *h2 = hook("w1021nodll.dll", "W1021Other@12");
+        CHECK(h1 && h1 == h2);
+        for (int i = 0; i < 1000 && h1; i++) if (hook("w1021nodll.dll", "W1021Missing@12") != h1) { CHECK(!"stub per call"); break; }
     }
     CHECK(!rdla(b, &d, NULL, NULL, thunk, 1) && !rdla(NULL, &d, NULL, NULL, thunk, 0));   /* flags, base */
     VirtualFree(b, 0, MEM_RELEASE);
@@ -271,6 +356,7 @@ int main(void)
     test_tls_slots();
     test_query_section();
     test_delay_failure();
+    test_actctx_unsafe_fast_growth();
     if (fails) { printf("WAVE_1021 FAILED (%d)\n", fails); return 1; }
     printf("WAVE_1021 OK\n");
     return 0;

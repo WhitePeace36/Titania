@@ -2537,3 +2537,5 @@ src/gdi_misc.cpp          ^wave_1018_audit23_24\b
 src/metafile.cpp          ^wave_1018_audit23_24\b
 tests/wave_1021_audit25_loader.c ^wave_1021_audit25_loader\b
 src/actctx.cpp            ^(sxs|fiber|wave_1021_audit25_loader)\b
+src/loader_api.cpp        ^(kernelbase_w1_542|wave_905|wave_1021_audit25_loader)\b
+src/loader_builtin.cpp    ^(kernelbase_w1_542|wave_905|wave_1021_audit25_loader)\b

@@ -921,12 +921,14 @@ static FARPROC manual_pe_get_proc_address(HMODULE h, LPCSTR name, bool *valid_pe
             ord = (WORD)o;
         }
         /* a loaded target (API sets resolved) takes no new reference (one per call leaked); a first use loads it like
-         * LoadLibrary, so its DllMain and TLS callbacks run (the manual image cannot own that one reference) */
+         * LoadLibrary, so its DllMain and TLS callbacks run (the manual image cannot own that one reference). Under the
+         * (recursive) loader lock: two threads' first lookups load it once, and a native target stays pinned against a
+         * concurrent FreeLibrary, as gpa_slow */
+        tt::ScopedLock l(tt_loader_lock);
         DWORD le = tt_get_last_error();
         HMODULE th = u8_GetModuleHandle(dll);
         if (!th) { tt_set_last_error(le); th = u8_LoadLibrary(dll); }
         if (!th) return NULL;
-        tt::ScopedLock l(tt_loader_lock);   /* pins a native target against a concurrent FreeLibrary, as gpa_slow */
         tt_module *tm = tt::find_module_by_addr_locked(th);
         if (!tm) return NULL;
         return (FARPROC)(ord ? tt_get_proc_address(tm, NULL, ord) : tt_get_proc_address(tm, sym, 0));
@@ -1295,7 +1297,7 @@ static WINAPI void *tt_DelayLoadFailureHook(LPCSTR dll, LPCSTR proc)
      * resolve_imports' stubs) keeps ESP balanced, delay_failed_proc would pop none */
     char ord[8];
     const char *fn = (uintptr_t)proc >> 16 ? proc : (snprintf(ord, sizeof ord, "#%u", (unsigned)(uintptr_t)proc), ord);
-    if (void *s = make_stub(dll ? dll : "?", fn)) return s;
+    if (void *s = make_delay_fail_stub(dll ? dll : "?", fn)) return s;
 #endif
     return (void *)delay_failed_proc;
 }

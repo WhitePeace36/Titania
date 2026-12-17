@@ -1261,7 +1261,8 @@ static uint16_t stub_arg_bytes(const char *dll, const char *func)
 #ifndef MFD_NOEXEC_SEAL
 #define MFD_NOEXEC_SEAL 0x0008U
 #endif
-void *tt_loader::make_stub(const char *dll, const char *func)
+/* a stub of dll!func that calls target(stub_info *): tt_unimplemented, or the delay-load failure function */
+static void *stub_build(const char *dll, const char *func, void *target)
 {
     static uint8_t *pool; static size_t used, cap;
     static int pool_fd = -1;
@@ -1303,15 +1304,14 @@ void *tt_loader::make_stub(const char *dll, const char *func)
     snprintf(si->dll, sizeof si->dll, "%s", dll);
     snprintf(si->func, sizeof si->func, "%s", func);
     si->kind = stub_return_kind(dll, func);
-    void *target = (void *)tt_unimplemented;
 #ifdef __x86_64__
-    /* movabs rcx, si ; movabs rax, tt_unimplemented ; jmp rax */
+    /* movabs rcx, si ; movabs rax, target ; jmp rax */
     w[0] = 0x48; w[1] = 0xB9; memcpy(w + 2, &si, 8);
     w[10] = 0x48; w[11] = 0xB8; memcpy(w + 12, &target, 8);
     w[20] = 0xFF; w[21] = 0xE0;
 #else
     /* push ebp ; mov ebp, esp ; and esp, -16 ; sub esp, 12 ;
-     * push si ; mov eax, tt_unimplemented (stdcall: pops si) ; call eax ; mov esp, ebp ; pop ebp ; ret [N]
+     * push si ; mov eax, target (stdcall: pops si) ; call eax ; mov esp, ebp ; pop ebp ; ret [N]
      * N: the stdcall argument bytes of the real function (src/stub_args.inc, from Wine's specs);
      * unknown functions (cdecl, ordinals) return without popping. Fits in the 32-byte pool slot (<= 27 bytes). */
     uint16_t pop = stub_arg_bytes(dll, func);
@@ -1320,7 +1320,7 @@ void *tt_loader::make_stub(const char *dll, const char *func)
     w[3] = 0x83; w[4] = 0xE4; w[5] = 0xF0;         /* and esp, -16 */
     w[6] = 0x83; w[7] = 0xEC; w[8] = 0x0C;         /* sub esp, 12 */
     w[9] = 0x68; memcpy(w + 10, &si, 4);           /* push si */
-    w[14] = 0xB8; memcpy(w + 15, &target, 4);      /* mov eax, tt_unimplemented */
+    w[14] = 0xB8; memcpy(w + 15, &target, 4);      /* mov eax, target */
     w[19] = 0xFF; w[20] = 0xD0;                    /* call eax (esp = 0 mod 16 before call) */
     w[21] = 0x89; w[22] = 0xEC;                    /* mov esp, ebp */
     w[23] = 0x5D;                                  /* pop ebp */
@@ -1332,4 +1332,23 @@ void *tt_loader::make_stub(const char *dll, const char *func)
     else tt_vm_hide_range(p, page);
     return p;
 }
+void *tt_loader::make_stub(const char *dll, const char *func) { return stub_build(dll, func, (void *)tt_unimplemented); }
+#ifndef __x86_64__
+/* the delay-load failure function: ERROR_PROC_NOT_FOUND and 0 (edx too), not an unimplemented call (no log, no
+ * TITANIA_STRICT abort) */
+static WINAPI uint64_t delay_failed(stub_info *) { tt_set_last_error(ERROR_PROC_NOT_FOUND); return 0; }
+/* i386: DelayLoadFailureHook's function for dll!func, popping its stdcall argument bytes; one per byte count, as the
+ * hook is a public export a program may call in a loop */
+void *tt_loader::make_delay_fail_stub(const char *dll, const char *func)
+{
+    static void *by_pop[65];   /* 0, 4, ..., 256 bytes; any other count gets a stub of its own */
+    uint16_t pop = stub_arg_bytes(dll, func);
+    tt::ScopedLock l(tt_loader_lock);
+    void **slot = pop <= 256 && !(pop & 3) ? &by_pop[pop / 4] : nullptr;
+    if (slot && *slot) return *slot;
+    void *s = stub_build(dll, func, (void *)delay_failed);
+    if (slot) *slot = s;
+    return s;
+}
+#endif
 
