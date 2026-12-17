@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """libgit2's offline Clar suite (libgit2_tests.exe: static libgit2, /MT static CRT) as a Windows oracle for Titania.
 
-  replay_libgit2.py windows BINDIR --out TSV [--logs DIR] [--timeout 60]
+  replay_libgit2.py windows BINDIR --out TSV [--logs DIR] [-j 4] [--timeout 60]
       CI on windows-latest (.github/workflows/win-probe-libgit2.yml): every test of BINDIR/clar.suite (the table
       the build generated, online/stress/perf off as in libgit2's own "offline" ctest), one process each
-      (libgit2_tests.exe -t -s<suite>::<test>$: TAP output, exact name), from a fresh working directory. The
-      fixtures are where the build put them, C:/lg2/tests/resources (CLAR_FIXTURE_PATH is compiled in); CLAR_TMP
-      is a short fixed root for Clar's sandbox, so path lengths stay close to those under Titania.
+      (libgit2_tests.exe -t -s<suite>::<test>$: TAP output, exact name), from a fresh working directory, -j at a
+      time. The fixtures are where the build put them, C:/lg2/tests/resources (CLAR_FIXTURE_PATH is compiled in);
+      CLAR_TMP, the root of Clar's sandbox, is a short fixed directory per worker (TEMP/lg/w0..), emptied after
+      each test, so path lengths stay close to those under Titania.
   replay_libgit2.py replay RESULTS [--arch x64 x86] [-j 4] [--timeout 60] [--out DIR] [--only REGEX]
       the same binaries from a fetched win-probe-results tree under build/titania (x64) and build32/titania (x86),
       each test in a bwrap sandbox (host / read-only, homes hidden, private PID/IPC/network namespaces), each
@@ -135,9 +136,36 @@ def run(cmd, cwd, log, timeout, env=None):
         return code, timed_out, f.read(1 << 20)
 
 
+def rmtree(path):
+    """shutil.rmtree for what a crashed or killed test left (Clar's clar_unsandbox never ran): 0555 dirs and
+    read-only files (.git/objects; on Windows the read-only attribute) are made writable on the first error;
+    symlinks are removed, never followed (a prefix's dosdevices link to /)"""
+    def writable(p):
+        if not os.path.islink(p):
+            os.chmod(p, 0o700 if os.path.isdir(p) else 0o600)
+
+    def retry(fn, p, _):
+        if not os.path.lexists(p):
+            return
+        if p != path:       # unlinking needs a writable parent; never touch the parent of PATH itself
+            writable(os.path.dirname(p))
+        writable(p)
+        if os.path.isdir(p) and not os.path.islink(p):     # unlistable or not empty: all of it, then again
+            for root, dirs, files in os.walk(p):    # top-down: a dir is made listable before os.walk enters it
+                for x in dirs + files:
+                    writable(os.path.join(root, x))
+            shutil.rmtree(p)
+        else:
+            fn(p)
+    try:
+        shutil.rmtree(path, **{'onexc' if sys.version_info >= (3, 12) else 'onerror': retry})
+    except FileNotFoundError:
+        pass
+
+
 def fresh_workdir(parent, name):
     d = os.path.join(parent, name)
-    shutil.rmtree(d, ignore_errors=True)
+    rmtree(d)
     os.makedirs(d)
     return d
 
@@ -182,19 +210,35 @@ def cmd_windows(a):
         names, left = parse_suite(f.read())
     temp = os.environ.get('RUNNER_TEMP') or os.environ.get('TEMP') or bindir
     work = os.path.join(temp, 'lgwork')
-    env = dict(os.environ, CLAR_TMP=os.path.join(temp, 'lg'))   # Clar's sandbox root (else GetTempPath)
-    os.makedirs(env['CLAR_TMP'], exist_ok=True)
+    # one CLAR_TMP (Clar's sandbox root, else GetTempPath) per worker: no two tests race for _mktemp_s names
+    slots = queue.Queue()
+    for i in range(a.jobs):
+        slot = fresh_workdir(os.path.join(temp, 'lg'), 'w%d' % i)
+        slots.put(slot)
     print('%d tests, %d left out: %s' % (len(names), len(left), sorted({w for _, w in left})), flush=True)
-    rows = []
-    for n in names:
-        start = time.time()
-        wd = fresh_workdir(work, logname(n))
-        code, timed_out, text = run([exe] + args_for(n), wd, os.path.join(logs, logname(n) + '.txt'), a.timeout, env)
-        shutil.rmtree(wd, ignore_errors=True)
-        st = status_of(text, code, timed_out, n)
-        rows.append((n, st, code))
-        if st not in ('PASS', 'SKIP'):
-            print('%-7s %s (exit %s, %.1fs): %s' % (st, n, code, time.time() - start, detail(text)), flush=True)
+
+    def one(n):
+        slot = slots.get()
+        try:
+            start = time.time()
+            wd = fresh_workdir(work, logname(n))
+            code, timed_out, text = run([exe] + args_for(n), wd, os.path.join(logs, logname(n) + '.txt'),
+                                        a.timeout, dict(os.environ, CLAR_TMP=slot))
+            for d in (wd, slot):    # a crashed or killed test leaves its sandbox behind
+                try:
+                    rmtree(d)
+                except OSError as e:    # a file still held open: only disk space, the next test's names differ
+                    print('cleanup: %s' % e, flush=True)
+            os.makedirs(slot, exist_ok=True)
+            st = status_of(text, code, timed_out, n)
+            if st not in ('PASS', 'SKIP'):
+                print('%-7s %s (exit %s, %.1fs): %s' % (st, n, code, time.time() - start, detail(text)), flush=True)
+            return n, st, code
+        finally:
+            slots.put(slot)
+
+    with ThreadPoolExecutor(a.jobs) as pool:
+        rows = list(pool.map(one, names))
     write_tsv(a.out, 'libgit2 libgit2_tests %s on Windows %s' % (os.path.basename(bindir), platform.version()), rows)
     print('%s: %s' % (a.out, summary(rows)))
 
@@ -274,14 +318,14 @@ def replay_arch(a, arch, bwrap, scope, homes):
     out = os.path.abspath(a.out)
     logs = os.path.join(out, 'logs', arch)
     os.makedirs(logs, exist_ok=True)
-    # one slot per worker: our own directory, rebuilt each run (shutil.rmtree does not follow the prefix's symlinks)
+    # one slot per worker: our own directory, rebuilt each run (rmtree does not follow the prefix's symlinks)
     slots = queue.Queue()
     for i in range(a.jobs):
         slot = os.path.join(out, 'work', '%s-w%d' % (arch, i))
-        shutil.rmtree(slot, ignore_errors=True)
+        rmtree(slot)
         shutil.copytree(bindir, os.path.join(slot, 'bin'))
         for d in ('pfx', 'tmp', 'run'):
-            os.makedirs(os.path.join(slot, d))
+            os.makedirs(os.path.join(slot, d), exist_ok=True)
         slots.put(slot)
 
     def warm(slot):     # creates the worker's prefix outside any test's timeout, then C:\lg2\tests\resources in it
@@ -305,7 +349,9 @@ def replay_arch(a, arch, bwrap, scope, homes):
             code, timed_out, text = run(scope + sandbox(bwrap, homes, titania, slot, 'run/' + logname(n),
                                                         args_for(n)),
                                         wd, os.path.join(logs, logname(n) + '.txt'), a.timeout)
-            shutil.rmtree(wd, ignore_errors=True)
+            rmtree(wd)
+            rmtree(os.path.join(slot, 'tmp'))      # CLAR_TMP: a crashed or killed test leaves its sandbox there
+            os.makedirs(os.path.join(slot, 'tmp'))
             return n, status_of(text, code, timed_out, n), code, time.time() - start, detail(text)
         finally:
             slots.put(slot)
@@ -447,6 +493,22 @@ static const size_t _clar_suite_count = 6;
             assert False, 'load accepted a path as a test name'
         except ValueError:
             pass
+        # what a killed test leaves: a 0555 dir holding a 0444 file, an unlistable dir, a link out of the tree
+        k = os.path.join(d, 'k')
+        os.makedirs(os.path.join(k, 'ro', 'objects'))
+        os.makedirs(os.path.join(k, 'none', 'x'))
+        os.makedirs(os.path.join(d, 'keep'))
+        open(os.path.join(k, 'ro', 'objects', 'f'), 'w').close()
+        open(os.path.join(d, 'keep', 'g'), 'w').close()
+        os.chmod(os.path.join(k, 'ro', 'objects', 'f'), 0o444)
+        for x in ('ro/objects', 'ro', 'none'):
+            os.chmod(os.path.join(k, x), 0o555 if x != 'none' else 0)
+        if os.name != 'nt':
+            os.symlink(os.path.join(d, 'keep'), os.path.join(k, 'link'))
+        rmtree(k)
+        rmtree(k)       # gone: no error
+        assert not os.path.lexists(k) and os.path.isfile(os.path.join(d, 'keep', 'g'))
+        assert fresh_workdir(d, 'k') == k and os.listdir(k) == []
     if os.path.isfile(os.path.join(ROOT, 'gen', 'wtest', 'run.py')):     # a full checkout (CI has tools/win_probe)
         sys.path.insert(0, ROOT)
         cmd = sandbox('bwrap', ['/home/u'], '/r/build/titania', '/o/w', 'run/t', ['-l'])
@@ -465,6 +527,7 @@ def main():
     w.add_argument('bindir', help='holds libgit2_tests.exe and the clar.suite its build generated')
     w.add_argument('--out', required=True)
     w.add_argument('--logs', default='logs')
+    w.add_argument('-j', '--jobs', type=int, default=4)
     w.add_argument('--timeout', type=float, default=60, help='seconds per test')
     w.set_defaults(fn=cmd_windows)
     r = sub.add_parser('replay')

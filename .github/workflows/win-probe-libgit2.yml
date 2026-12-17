@@ -1,4 +1,4 @@
-# libgit2's offline Clar suite on real Windows 11 (windows-latest, 10.0.26100), one test at a time (Blueprint #11).
+# libgit2's offline Clar suite on real Windows 11 (windows-latest, 10.0.26100), one process per test, 4 at a time (Blueprint #11).
 # libgit2_tests.exe is the static-libgit2 test program, built with CMake + MSVC and /MT (static CRT) with bundled
 # zlib, the builtin regex and HTTP parser, WinHTTP and CNG (SHA1/SHA256 "Win32") and no SSH, so it is one
 # self-contained .exe that imports Windows system DLLs only. It exercises the Win32 file system (CreateFile share
@@ -31,7 +31,7 @@ jobs:
         arch: [x64, x86]
     name: libgit2 ${{ matrix.arch }}
     runs-on: windows-latest
-    timeout-minutes: 150
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
         with:
@@ -90,7 +90,7 @@ jobs:
             Out-File -Encoding utf8 "$d\VERSION.txt"
 
       - name: replay_libgit2.py windows
-        run: python -I tools/win_probe/replay_libgit2.py windows out/bin/libgit2/${{ matrix.arch }} --out out/libgit2_win26100_${{ matrix.arch }}.tsv --logs out/logs/libgit2/${{ matrix.arch }} --timeout 60
+        run: python -I tools/win_probe/replay_libgit2.py windows out/bin/libgit2/${{ matrix.arch }} --out out/libgit2_win26100_${{ matrix.arch }}.tsv --logs out/logs/libgit2/${{ matrix.arch }} --jobs 4 --timeout 60
       - if: always()
         uses: actions/upload-artifact@v4
         with:
