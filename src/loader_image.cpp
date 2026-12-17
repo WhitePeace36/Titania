@@ -167,6 +167,7 @@ static __attribute__((unused)) tt_module *map_il_only(const char *path, const ui
     o->DataDirectory[12].VirtualAddress = o->DataDirectory[12].Size = 0;                    /* IAT */
     memcpy((uint8_t *)o + sizeof *o, sec, (size_t)fh->NumberOfSections * 40);              /* the section table follows */
     tt_module *m = (tt_module *)calloc(1, sizeof *m);
+    if (!m) { tt_vm_unmap(base, size); *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
     m->base = base; m->size = size;
     m->unix_path = realpath(path, NULL);
     extern void tt_share_image_add(const void *key, const char *path);
@@ -611,6 +612,7 @@ tt_module *tt_loader::map_pe(const char *path, DWORD *err)
         }
     }
     tt_module *m = ((tt_module*)calloc(1, sizeof *m));
+    if (!m) { tt_vm_unmap(base, size); *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
     m->base = base; m->size = size;
     m->original_base = (uintptr_t)oh->ImageBase;
     m->relocated = (delta != 0);

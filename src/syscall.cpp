@@ -1487,6 +1487,14 @@ void tt_self_context_leave(tt_self_context *self, uint64_t rax)
     if (void *cb = __atomic_load_n(&tt_instr_callback, __ATOMIC_ACQUIRE)) { c->R10 = c->Rip; c->Rcx = c->Rip = (DWORD64)(uintptr_t)cb; }   /* rcx = where the syscall returns: the callback */
     tt_restore_context_step(c, (tt_xstate_flags() & TT_XS_AVX) ? self->ymmh : NULL);   /* (as the entry's own return would) */
 }
+/* a fatal message from the SIGSYS handler: into TITANIA_LOG when set (Steam's logs hold no stderr), else stderr;
+ * async-signal-safe (the log fd is opened at startup) */
+namespace tt_process { int tt_log_fd_cached(void); }
+static void sud_fatal_log(const char *msg, size_t n)
+{
+    int fd = tt_process::tt_log_fd_cached();
+    ssize_t w = write(fd >= 0 ? fd : 2, msg, n); (void)w;
+}
 /* host code's system call made inside the SIGSYS handler: what goes on after it is pc, its result in rax (rcx and r11
  * as the instruction leaves them). rt_sigprocmask acts on the mask the handler's return puts back; a new thread or
  * a vfork cannot be made from here */
@@ -1496,12 +1504,12 @@ static void sud_call_here(ucontext_t *uc, uintptr_t pc)
     static int once;
     if (!__atomic_exchange_n(&once, 1, __ATOMIC_RELAXED)) {
         static const char msg[] = "titania: syscall: host system calls nested too deeply: made in the SIGSYS handler\n";
-        ssize_t w = write(2, msg, sizeof msg - 1); (void)w;
+        sud_fatal_log(msg, sizeof msg - 1);
     }
     long nr = (long)g[REG_RAX], r;
     if (nr == SYS_clone || nr == SYS_clone3 || nr == SYS_vfork) {
         static const char msg[] = "titania: syscall: clone nested too deeply (tt_sud_resume overflow): abort\n";
-        ssize_t w = write(2, msg, sizeof msg - 1); (void)w;
+        sud_fatal_log(msg, sizeof msg - 1);
         abort();
     }
     if (nr == SYS_rt_sigprocmask) {
@@ -1568,7 +1576,7 @@ static void sigsys_handler(int sig, siginfo_t *si, void *ucv)
         tt_fault_exec(ucv);
         if ((uintptr_t)g[REG_RIP] != pc - 2) return;
         static const char msg[] = "titania: syscall: a host system call entry reached without its slot: abort\n";
-        ssize_t w = write(2, msg, sizeof msg - 1); (void)w;
+        sud_fatal_log(msg, sizeof msg - 1);
         abort();
     }
     if (si->si_arch != 0xC000003E) {        /* int 0x80 (AUDIT_ARCH_I386) */

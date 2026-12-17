@@ -225,6 +225,7 @@ static char *resolve_ci(const char *path, size_t keep = 0)
                     if (!hit) return strdup(path);
                     size_t mlen = strlen(matched);
                     char *out = (char *)malloc(dir_len + 1 + mlen + 1);
+                    if (!out) return NULL;
                     if (dir_len) memcpy(out, path, dir_len);
                     out[dir_len] = '/';
                     memcpy(out + dir_len + 1, matched, mlen + 1);
@@ -236,6 +237,7 @@ static char *resolve_ci(const char *path, size_t keep = 0)
     }
 
     char *out = ((char*)malloc(plen + 2));
+    if (!out) return NULL;
     size_t ol = 0;
     const char *p = path;
     if (keep) {   /* the first keep bytes (a base such as the prefix) as they are, only what follows is matched */
@@ -255,6 +257,7 @@ static char *resolve_ci(const char *path, size_t keep = 0)
         if (parent_exists) {
             size_t need = ol + cl + 1;
             char *cand = need <= sizeof cand_stack ? cand_stack : (char *)malloc(need);
+            if (!cand) { free(out); return NULL; }
             memcpy(cand, out, ol); memcpy(cand + ol, comp, cl + 1);
             if (lstat(cand, &st) != 0) {
                 char matched[NAME_MAX + 1];
@@ -295,7 +298,7 @@ const char *tt_prefix_path(char *buf, size_t n, const char *prefix, const char *
     size_t pl = strlen(prefix);
     while (pl > 1 && prefix[pl - 1] == '/') pl--;
     char *r = resolve_ci(tmp, pl <= l ? pl : 0);
-    if (strlen(r) < n) strcpy(buf, r);
+    if (r && strlen(r) < n) strcpy(buf, r);
     free(r);
     return buf;
 }
@@ -398,29 +401,26 @@ static void normalize_win_path(char *p, bool rooted)
  * \??\ paths, which arrive here as drive paths), root-relative (\windows\system32 on drive C:) and
  * relative paths that the current directory completes into it. As on Windows, another route to the
  * same directory (Z:\<prefix>\drive_c\...) is not redirected.
- * rest: the path after "C:\", normalised, '/'-separated; a malloc'd rewritten path, or NULL. */
+ * rest: the path after "C:\", normalised, '/'-separated, in a writable buffer: rewritten in place (never longer, so
+ * no allocation that could fail). */
 __thread DWORD tt_wow64_fsredir_off;   /* the value itself is kept: RtlWow64EnableFsRedirectionEx returns it */
-static char *wow64_redirect(const char *rest)
+static void wow64_redirect(char *rest)
 {
-    if (TT_64 || strncasecmp(rest, "windows/", 8)) return NULL;
-    const char *r = rest + 8;
-    size_t n = strlen(rest) + 16;
-    char *out;
+    if (TT_64 || strncasecmp(rest, "windows/", 8)) return;
+    char *r = rest + 8;
     if (!strncasecmp(r, "sysnative", 9) && (!r[9] || r[9] == '/')) {
-        out = (char *)malloc(n);
-        snprintf(out, n, "windows/system32%s", r + 9);
-        return out;
+        memcpy(r, "system32", 8);
+        memmove(r + 8, r + 9, strlen(r + 9) + 1);
+        return;
     }
-    if (tt_wow64_fsredir_off || strncasecmp(r, "system32", 8) || (r[8] && r[8] != '/')) return NULL;
+    if (tt_wow64_fsredir_off || strncasecmp(r, "system32", 8) || (r[8] && r[8] != '/')) return;
     const char *sub = r[8] ? r + 9 : "";
     static const char *const exempt[] = { "catroot", "catroot2", "driverstore", "drivers/etc", "logfiles", "spool" };
     for (const char *e : exempt) {
         size_t l = strlen(e);
-        if (!strncasecmp(sub, e, l) && (!sub[l] || sub[l] == '/')) return NULL;
+        if (!strncasecmp(sub, e, l) && (!sub[l] || sub[l] == '/')) return;
     }
-    out = (char *)malloc(n);
-    snprintf(out, n, "windows/SysWOW64%s", r + 8);
-    return out;
+    memcpy(r, "SysWOW64", 8);
 }
 
 /* The current directory of a 32-bit process as SetCurrentDirectory set it (Windows keeps the string:
@@ -432,6 +432,7 @@ static char *cwd_win, *cwd_host;
 void tt_cwd_set(const char *win, const char *host)
 {
     char *w = strdup(win), *h = strdup(host);
+    if (!w || !h) { free(w); free(h); w = h = NULL; }   /* out of memory: tt_cwd_get converts the host cwd */
     pthread_mutex_lock(&cwd_lock);
     char *ow = cwd_win, *oh = cwd_host;
     cwd_win = w; cwd_host = h;
@@ -596,27 +597,26 @@ char *tt_win_to_unix(const char *win)
         char *rest = s + 2;
         while (*rest == '/') rest++;
         if (!verbatim && *rest) { rest--; *rest = '/'; normalize_win_path(rest, true); rest++; }
-        char *redir = drive == 'c' ? wow64_redirect(rest) : NULL;
-        if (redir) rest = redir;
+        if (drive == 'c') wow64_redirect(rest);
         size_t rlen = strlen(rest);
         if (drive == 'z') {
             res = alloc_res(rlen + 2);
-            if (!res) { free(redir); free_tmp(); return NULL; }
+            if (!res) { free_tmp(); return NULL; }
             res[0] = '/'; memcpy(res + 1, rest, rlen + 1);
             l = rlen + 1;
         } else {
-            if (!tt_prefix || !*tt_prefix) { free(redir); free_tmp(); return NULL; }
+            if (!tt_prefix || !*tt_prefix) { free_tmp(); return NULL; }
             size_t plen = strlen(tt_prefix);
             if (drive == 'c') {
                 res = alloc_res(plen + 9 + rlen + 1);
-                if (!res) { free(redir); free_tmp(); return NULL; }
+                if (!res) { free_tmp(); return NULL; }
                 memcpy(res, tt_prefix, plen);
                 memcpy(res + plen, "/drive_c/", 9);
                 memcpy(res + plen + 9, rest, rlen + 1);
                 l = plen + 9 + rlen;
             } else {
                 res = alloc_res(plen + 15 + rlen + 1);
-                if (!res) { free(redir); free_tmp(); return NULL; }
+                if (!res) { free_tmp(); return NULL; }
                 memcpy(res, tt_prefix, plen);
                 memcpy(res + plen, "/dosdevices/", 12);
                 res[plen + 12] = drive; res[plen + 13] = ':'; res[plen + 14] = '/';
@@ -626,21 +626,19 @@ char *tt_win_to_unix(const char *win)
             keep = plen;
             while (keep > 1 && tt_prefix[keep - 1] == '/') keep--;
         }
-        free(redir);
     } else if (s[0] == '/' && tt_prefix && *tt_prefix && strncmp(s, tt_prefix, strlen(tt_prefix)) && access(s, F_OK) != 0 &&
                s[1] != 0 && strncmp(s, "/tmp", 4) && strncmp(s, "/home", 5) && strncmp(s, "/usr", 4)) {
         /* "\foo" = root of the current drive (C:) */
         if (!verbatim && s[1] != '/') normalize_win_path(s, true);
-        char *redir = s[1] != '/' ? wow64_redirect(s + 1) : NULL;
-        const char *r = redir ? redir : s + 1;
+        if (s[1] != '/') wow64_redirect(s + 1);
+        const char *r = s + 1;
         size_t plen = strlen(tt_prefix), rlen = strlen(r);
         res = alloc_res(plen + 9 + rlen + 1);
-        if (!res) { free(redir); free_tmp(); return NULL; }
+        if (!res) { free_tmp(); return NULL; }
         memcpy(res, tt_prefix, plen);
         memcpy(res + plen, "/drive_c/", 9);
         memcpy(res + plen + 9, r, rlen + 1);
         l = plen + 9 + rlen;
-        free(redir);
         keep = plen;
         while (keep > 1 && tt_prefix[keep - 1] == '/') keep--;
     } else {
@@ -722,6 +720,7 @@ const char *tt_user_name(void)
     if (!usable(u)) { struct passwd *pw = getpwuid(getuid()); u = pw ? pw->pw_name : nullptr; }
     if (!usable(u)) u = "user";
     char *d = strdup(u);
+    if (!d) return "user";   /* out of memory: not cached, the next call tries again */
     const char *expect = NULL;
     if (!cached.compare_exchange_strong(expect, d, std::memory_order_acq_rel)) { free(d); return expect; }
     return d;
@@ -1462,6 +1461,13 @@ static void append_arg(char **cl, size_t *len, const char *a)
     *len = o - *cl;
 }
 
+/* process start without memory for the command line or the environment: the program cannot run (on Windows its
+ * creation fails), so say why and stop instead of crashing on a NULL argv or command line later */
+template <class T> static T *start_need(T *p)
+{
+    if (!p) { tt_log("out of memory at process start\n"); abort(); }
+    return p;
+}
 /* argv by the MSVC CRT's rules: 2n backslashes + quote -> n backslashes and a quote toggle,
  * 2n+1 backslashes + quote -> n backslashes and a literal quote, "" inside quotes -> a quote */
 static void split_command_line(const char *cl)
@@ -1485,10 +1491,10 @@ static void split_command_line(const char *cl)
             if (bs) { a.append(bs, '\\'); p += bs; continue; }
             a += *p++;
         }
-        out.push_back(strdup(a.c_str()));
+        out.push_back(start_need(strdup(a.c_str())));
     }
     tt_argc = (int)out.size();
-    tt_argv = ((char**)calloc(out.size() + 1, sizeof(char *)));
+    tt_argv = (char **)start_need(calloc(out.size() + 1, sizeof(char *)));
     for (size_t i = 0; i < out.size(); i++) tt_argv[i] = out[i];
 }
 /* The variables WOW64 gives a process of its own bitness, whatever the parent passed (Windows sets them at
@@ -1578,15 +1584,15 @@ static void spawn_environment(void)
     }
     while (e < end && *e) {
         size_t n = tt_wcslen(e);
-        char *kv = tt_w2u(e, (int)n), *eq = strchr(kv + 1, '=');   /* "=C:=C:\x" entries start with '=' */
+        char *kv = start_need(tt_w2u(e, (int)n)), *eq = strchr(kv + 1, '=');   /* "=C:=C:\x" entries start with '=' */
         if (eq) { *eq = 0; tt_env_set(kv, eq + 1); }
         free(kv);
         e += n + 1;
     }
     const WCHAR *c = (const WCHAR *)(base + tt_spawn_info->cmdline_off);
-    tt_cmdline_w = (WCHAR *)malloc((tt_spawn_info->cmdline_chars + 1) * 2);
+    tt_cmdline_w = (WCHAR *)start_need(malloc((tt_spawn_info->cmdline_chars + 1) * 2));
     memcpy(tt_cmdline_w, c, (tt_spawn_info->cmdline_chars + 1) * 2);
-    tt_cmdline_a = tt_w2u(tt_cmdline_w, -1);
+    tt_cmdline_a = start_need(tt_w2u(tt_cmdline_w, -1));
     split_command_line(tt_cmdline_a);
     wow64_environment();
 }
@@ -1694,7 +1700,7 @@ void tt_init_environment(int argc, char **argv, const char *exe_unix)
 
     /* titania --open of a .lnk: the shortcut's arguments verbatim, as Windows passes them */
     if (const char *raw = getenv("TITANIA_RAW_ARGS")) {
-        char *w = tt_unix_to_win(exe_unix);
+        char *w = start_need(tt_unix_to_win(exe_unix));
         size_t len = 0;
         append_arg(&tt_cmdline_a, &len, w);
         free(w);
@@ -1703,21 +1709,21 @@ void tt_init_environment(int argc, char **argv, const char *exe_unix)
             if (*raw) { tt_cmdline_a[len] = ' '; strcpy(tt_cmdline_a + len + 1, raw); }
             else if (!len) tt_cmdline_a[0] = 0;
         }
-        if (!tt_cmdline_a) tt_cmdline_a = strdup("");
+        if (!tt_cmdline_a) tt_cmdline_a = start_need(strdup(""));
         split_command_line(tt_cmdline_a);
-        tt_cmdline_w = tt_u2w(tt_cmdline_a, -1);
+        tt_cmdline_w = start_need(tt_u2w(tt_cmdline_a, -1));
         tt_env_set("TITANIA_RAW_ARGS", NULL);   /* not for child processes */
         unsetenv("TITANIA_RAW_ARGS");
         return;
     }
     tt_argc = argc;
-    tt_argv = ((char**)calloc(argc + 1, sizeof(char *)));
-    tt_argv[0] = tt_unix_to_win(exe_unix);
-    for (int i = 1; i < argc; i++) tt_argv[i] = strdup(argv[i]);
+    tt_argv = (char **)start_need(calloc(argc + 1, sizeof(char *)));
+    tt_argv[0] = start_need(tt_unix_to_win(exe_unix));
+    for (int i = 1; i < argc; i++) tt_argv[i] = start_need(strdup(argv[i]));
     size_t len = 0;
     for (int i = 0; i < argc; i++) append_arg(&tt_cmdline_a, &len, tt_argv[i]);
-    if (!tt_cmdline_a) tt_cmdline_a = strdup("");
-    tt_cmdline_w = tt_u2w(tt_cmdline_a, -1);
+    if (!tt_cmdline_a) tt_cmdline_a = start_need(strdup(""));
+    tt_cmdline_w = start_need(tt_u2w(tt_cmdline_a, -1));
 }
 
 /* ------------------------------------------------------------------ environment APIs */

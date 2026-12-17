@@ -79,6 +79,7 @@ tt_object *tt_object_new(int type)
      * never share a line */
     size_t sz = (sizeof *o + 63) & ~(size_t)63;
     o = (tt_object *)aligned_alloc(64, sz);
+    if (!o) return NULL;
     memset(o, 0, sz);
     o->type = type; o->refs = 1;
     return o;
@@ -2262,6 +2263,7 @@ static WINAPI NTSTATUS tt_NtDelayExecution(BOOLEAN alertable, const LONGLONG *in
 tt_object *tt_thread_object_new(tt_thread *t)
 {
     tt_object *o = tt_object_new(TT_OBJ_THREAD);
+    if (!o) { tt_log("out of memory for a thread's object\n"); abort(); }   /* callers (process.cpp) have no failure path */
     o->u.thread.t = t;
     tt_thread_ref(t);   /* the object's reference to the tt_thread (tt_thread_object_destroy drops it) */
     o->refs++;   /* the running thread keeps one reference */
@@ -2611,6 +2613,7 @@ static HANDLE open_named(const char *name, int type, BOOL inherit, DWORD tracked
 static HANDLE u8_CreateEvent(void *sa, BOOL manual, BOOL initial, LPCSTR name, DWORD access)
 {
     tt_object *o = tt_object_new(TT_OBJ_EVENT);
+    if (!o) { tt_set_last_nt_error((NTSTATUS)0xC0000017); return NULL; }   /* STATUS_NO_MEMORY */
     tt_evs(o)->manual = manual; tt_evs(o)->signaled = initial;
     return create_named(o, name, TT_OBJ_EVENT, sa, event_rights(access));
 }
@@ -2668,6 +2671,7 @@ static WINAPI BOOL tt_PulseEvent(HANDLE h) { return event_op(h, 2); }
 static HANDLE u8_CreateMutex(void *sa, BOOL owned, LPCSTR name, DWORD access)
 {
     tt_object *o = tt_object_new(TT_OBJ_MUTEX);
+    if (!o) { tt_set_last_nt_error((NTSTATUS)0xC0000017); return NULL; }   /* STATUS_NO_MEMORY */
     tt_thread *me = tt_current();
     if (owned) { tt_mxs(o)->owner = me->tid; tt_mxs(o)->recursion = 1; }   /* ignored when the name exists */
     HANDLE h = create_named(o, name, TT_OBJ_MUTEX, sa, mutex_rights(access));
@@ -2750,6 +2754,7 @@ static HANDLE u8_CreateSemaphore(void *sa, LONG init, LONG max, LPCSTR name, DWO
 {
     if (max <= 0 || init < 0 || init > max) { tt_set_last_nt_error((NTSTATUS)0xC000000D); return NULL; }
     tt_object *o = tt_object_new(TT_OBJ_SEMAPHORE);
+    if (!o) { tt_set_last_nt_error((NTSTATUS)0xC0000017); return NULL; }   /* STATUS_NO_MEMORY */
     tt_sms(o)->count = init; tt_sms(o)->max = max;
     return create_named(o, name, TT_OBJ_SEMAPHORE, sa, sem_rights(access));
 }
@@ -3281,6 +3286,7 @@ static void *timer_main(void *)
 static HANDLE create_timer_w(void *sa, BOOL manual, LPCWSTR name, DWORD access)
 {
     tt_object *o = tt_object_new(TT_OBJ_TIMER);
+    if (!o) { tt_set_last_nt_error((NTSTATUS)0xC0000017); return NULL; }   /* STATUS_NO_MEMORY */
     o->u.timer.st.manual = manual != 0;
     char *n = tt_w2u(name, -1);
     HANDLE h = create_named(o, n, TT_OBJ_TIMER, sa, timer_rights(access));
@@ -3412,6 +3418,7 @@ static WINAPI BOOL tt_CancelWaitableTimer(HANDLE h)
 HANDLE tt_timer2_create(void *sa, bool manual, LPCWSTR name, DWORD access)
 {
     tt_object *o = tt_object_new(TT_OBJ_TIMER);
+    if (!o) { tt_set_last_nt_error((NTSTATUS)0xC0000017); return NULL; }   /* STATUS_NO_MEMORY */
     o->u.timer.st.manual = manual;
     o->u.timer.is_ir_timer = true;
     char *n = tt_w2u(name, -1);
