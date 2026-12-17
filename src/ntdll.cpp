@@ -436,6 +436,17 @@ static bool read_host_oa(const OBJECT_ATTRIBUTES_ *oa, tt_oa &oac)
 }
 void tt_reg_counted_name(std::u16string *n);   /* registry.cpp: a name that may hold NULs, for its functions */
 namespace {
+/* x64 Windows probes OBJECT_ATTRIBUTES for ULONG alignment and, past the header check, the name's buffer for WCHAR
+ * alignment before reading either (ProbeForRead: STATUS_DATATYPE_MISALIGNMENT); WoW64 copies both into aligned
+ * memory first, so a 32-bit caller never gets it (Win11 26100). Anything unreadable: the capture that follows says so. */
+NTSTATUS_ oa_misaligned(const OBJECT_ATTRIBUTES_ *oa)
+{
+    if (!TT_64) return ST_SUCCESS;
+    if ((uintptr_t)oa & 3) return (NTSTATUS_)0x80000002;
+    OBJECT_ATTRIBUTES_ a; UNICODE_STRING us; NTSTATUS pst = 0;
+    if (!tt_probe_read_val(oa, &a, &pst) || !tt_oa_header_ok(a.Length, a.Attributes) || !a.ObjectName || !tt_probe_read_val(a.ObjectName, &us, &pst)) return ST_SUCCESS;
+    return us.Length && ((uintptr_t)us.Buffer & 1) ? (NTSTATUS_)0x80000002 : ST_SUCCESS;
+}
 /* "\Registry\Machine\Software\X" -> (HKLM, "Software\X"); "\Registry\User\<sid>\X" -> HKCU; "\Registry" -> (NULL, "") */
 NTSTATUS_ reg_path(const OBJECT_ATTRIBUTES_ *oa, HANDLE *root, std::u16string &sub, tt_oa *oa_out = nullptr, bool probe_oa = true)
 {
@@ -443,6 +454,7 @@ NTSTATUS_ reg_path(const OBJECT_ATTRIBUTES_ *oa, HANDLE *root, std::u16string &s
     tt_oa oac;
     if (probe_oa) {
         NTSTATUS pst = 0;
+        if (NTSTATUS_ st = oa_misaligned(oa)) return st;
         if (!tt_probe_oa(oa, oac, &pst)) return (NTSTATUS_)pst;
     } else {
         if (!read_host_oa(oa, oac)) return ST_INVALID_PARAMETER;
@@ -687,6 +699,7 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
         return ST_ACCESS_VIOLATION;
     }
     if (!oa) return ST_INVALID_PARAMETER;
+    if (NTSTATUS_ st = oa_misaligned(oa)) return st;
     tt_oa oac;
     if (!tt_probe_oa(oa, oac, &pst)) return (NTSTATUS_)pst;
     if (is_open) oac.SecurityDescriptor = NULL;   /* NtOpenFile ignores oa->SecurityDescriptor */

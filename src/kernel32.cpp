@@ -573,7 +573,7 @@ static int utf8_to_wide(const char *src, int n, WCHAR *out, int outlen, bool *in
             k++;
         } else {
             if (out) {
-                if (outlen - k < 2) { *invalid |= bad; return -1; }
+                if (outlen - k < 2) { if (k < outlen) out[k] = (WCHAR)(0xD800 + ((cp - 0x10000) >> 10)); *invalid |= bad; return -1; }   /* the high surrogate fits: written (Win11) */
                 out[k] = (WCHAR)(0xD800 + ((cp - 0x10000) >> 10)); out[k + 1] = (WCHAR)(0xDC00 + (cp & 0x3FF));
             }
             k += 2;

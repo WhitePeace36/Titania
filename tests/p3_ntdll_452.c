@@ -678,7 +678,7 @@ static void test_time_context_heap_tp_actctx_misc(void)
     CHECK(pDos83(&d_ok, NULL, &has_sp) && !has_sp, "RtlIsNameLegalDOS8Dot3 valid");
     CHECK(pDos83(&d_sp, NULL, &has_sp) && has_sp, "RtlIsNameLegalDOS8Dot3 spaces");
     CHECK(!pDos83(&d_bad, NULL, NULL), "RtlIsNameLegalDOS8Dot3 too long");
-    CHECK(pMaxPath() == 277, "RtlGetLongestNtPathLength");
+    CHECK(pMaxPath() == 269, "RtlGetLongestNtPathLength");   /* Win11 26100 (ReactOS apitest) */
 
     ULONG_PTR fm_args[2] = { (ULONG_PTR)L"Hello", (ULONG_PTR)42 };
     WCHAR fm_buf[128] = {0}; ULONG fm_ret = 0;

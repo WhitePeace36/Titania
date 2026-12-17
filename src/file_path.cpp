@@ -686,9 +686,9 @@ static WINAPI DWORD tt_GetCurrentDirectoryW(DWORD n, LPWSTR buf)
 DWORD tt_cwd_w(DWORD n, WCHAR *buf) { return tt_GetCurrentDirectoryW(n, buf); }   /* (rtl_path.cpp) */
 DWORD tt_rtl_full_path(const WCHAR *name, ULONG size, WCHAR *buf, WCHAR **file_part, ULONG *type_out);   /* rtl_path.cpp */
 static void full_path(const char *in, char *out, size_t n);
-/* a 32-bit process keeps the Windows string (C:\windows\system32 is not reported as the SysWOW64 that
- * redirection made of it, and relative names resolve through the string with the redirection state
- * of the moment: tt_win_to_unix) */
+/* the process keeps the Windows string, as given ("c:\\" stays lowercase, Win11), and a 32-bit one does not report
+ * C:\windows\system32 as the SysWOW64 that redirection made of it (relative names resolve through the string with
+ * the redirection state of the moment: tt_win_to_unix) */
 static WINAPI BOOL u8_SetCurrentDirectory(LPCSTR p)
 {
     if (!p || !*p) { tt_set_last_error(p ? ERROR_PATH_NOT_FOUND : ERROR_INVALID_PARAMETER); return FALSE; }
@@ -712,16 +712,18 @@ static WINAPI BOOL u8_SetCurrentDirectory(LPCSTR p)
         p = root;
     }
     char full[PATH_MAX * 2] = "";
-    if (!TT_64) full_path(p, full, sizeof full);
-    char *u = tt_win_to_unix(TT_64 || !full[0] ? p : full);
+    full_path(p, full, sizeof full);
+    char *u = tt_win_to_unix(!full[0] ? p : full);
     BOOL r = u && chdir(u) == 0;
     if (!r) tt_set_last_error(!u ? ERROR_PATH_NOT_FOUND : errno == ENOTDIR ? 267 /* ERROR_DIRECTORY */ : errno == ENOENT ? name_error(p, tt_path_error(u, errno)) : tt_errno_to_win(errno));
     free(u);
-    if (r && !TT_64 && full[0] && full[1] == ':') {
+    if (r && full[0] && full[1] == ':') {
         size_t l = strlen(full);
         while (l > 3 && full[l - 1] == '\\') full[--l] = 0;
-        char host[PATH_MAX];
-        if (getcwd(host, sizeof host)) tt_cwd_set(full, host);
+        char host[PATH_MAX], cur[PATH_MAX * 2];
+        /* the same directory in another case keeps the current string (Win11) */
+        bool same = u8_GetCurrentDirectory(sizeof cur, cur) - 1 < sizeof cur - 1 && !strcasecmp(cur, full);
+        if (!same && getcwd(host, sizeof host)) tt_cwd_set(full, host);
     }
     if (r) tt_cwd_publish();
     return r;
@@ -1741,24 +1743,24 @@ static void fill_find_w(WIN32_FIND_DATAW *fd, const char *name, const struct sta
     tt_utf8_to_utf16(name, -1, fd->cFileName, MAX_PATH - 1);
 }
 
-/* FindFirstFile on a device name: one entry, the name as given, the attributes of an empty file (Windows) */
-static tt_object *find_device(const char *wpat, char *name, size_t n, bool *is_dev)
+/* FindFirstFile on a device name: no search but the special handle 1 (FindNextFile has nothing more, FindClose
+ * succeeds), one entry, the name as given, the attributes of an empty file (Windows) */
+#define FIND_DEVICE_HANDLE ((HANDLE)1)
+static bool find_device(const char *wpat, char *name, size_t n, bool *is_dev)
 {
     find_is_pipe = false;
     char dev[8];
     *is_dev = false;
     int kind = tt_path_device(wpat, dev);
-    if (!kind) return NULL;
+    if (!kind) return false;
     *is_dev = true;
-    if (kind == TT_PATH_DEVICE_NODIR) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return NULL; }
+    if (kind == TT_PATH_DEVICE_NODIR) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return false; }
     const char *c = wpat;
     for (const char *q = wpat; *q; q++) if (*q == '\\' || *q == '/' || (*q == ':' && q == wpat + 1)) c = q + 1;
     size_t l = 0;
     while (c[l] && c[l] != '.' && c[l] != ':' && c[l] != ' ' && l + 1 < n) { name[l] = c[l]; l++; }
     name[l] = 0;
-    tt_object *o = tt_object_new(TT_OBJ_FIND);   /* no directory: FindNextFile has nothing more */
-    if (!o) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-    return o;
+    return true;
 }
 static tt_object *find_open(const char *wpat)
 {
@@ -1782,6 +1784,18 @@ static tt_object *find_open(const char *wpat)
         if (find_pipe_map->emplace(o, std::move(st)).second) __atomic_add_fetch(&find_pipe_count, 1, __ATOMIC_RELEASE);
         return o;
     }
+    /* ".", ".." and a bare "X:" name the folder their full path leads to (Windows splits the full path: "C:" in
+     * C:\Windows finds "Windows"; "." in C:\ is the root "C:\", whose empty name matches nothing: ERROR_FILE_NOT_FOUND);
+     * a "\\" without a server is no name */
+    const char *last = wpat;
+    for (const char *q = wpat; *q; q++) if (*q == '\\' || *q == '/') last = q + 1;
+    char resolved[PATH_MAX];
+    if ((isalpha((unsigned char)wpat[0]) && wpat[1] == ':' && !wpat[2]) || !strcmp(last, ".") || !strcmp(last, "..")) {
+        full_path(wpat, resolved, sizeof resolved);
+        if (resolved[0]) wpat = resolved;
+    }
+    auto slash = [](char c) { return c == '\\' || c == '/'; };
+    if (slash(wpat[0]) && slash(wpat[1]) && (!wpat[2] || slash(wpat[2]))) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return NULL; }
     char tmp[PATH_MAX]; snprintf(tmp, sizeof tmp, "%s", wpat);
     char *sep = strrchr(tmp, '\\'); char *sep2 = strrchr(tmp, '/'); if (sep2 > sep) sep = sep2;
     const char *pat; char dir[PATH_MAX];
@@ -1858,8 +1872,8 @@ static WINAPI HANDLE tt_FindFirstFileA(LPCSTR pat, WIN32_FIND_DATAA *fd)
     tt::AU u8pat(pat, tt_file_cp());
     char name[NAME_MAX + 1]; struct stat st;
     bool dev;
-    if (tt_object *o = find_device(u8pat, name, sizeof name, &dev)) { memset(&st, 0, sizeof st); find_full_path[0] = 0; fill_find_a(fd, name, &st); fd->dwFileAttributes = FILE_ATTRIBUTE_ARCHIVE;
-        memset(&fd->ftCreationTime, 0, 3 * sizeof(FILETIME)); return find_handle(o); }
+    if (find_device(u8pat, name, sizeof name, &dev)) { memset(&st, 0, sizeof st); find_full_path[0] = 0; fill_find_a(fd, name, &st); fd->dwFileAttributes = FILE_ATTRIBUTE_ARCHIVE;
+        memset(&fd->ftCreationTime, 0, 3 * sizeof(FILETIME)); return FIND_DEVICE_HANDLE; }
     if (dev) return INVALID_HANDLE_VALUE;
     tt::Ref o(find_open(u8pat));
     if (!o) return INVALID_HANDLE_VALUE;
@@ -1882,8 +1896,8 @@ static WINAPI HANDLE tt_FindFirstFileW(LPCWSTR pat, WIN32_FIND_DATAW *fd)
     tt::U8 u8pat(pat);
     char name[NAME_MAX + 1]; struct stat st;
     bool dev;
-    if (tt_object *o = find_device(u8pat, name, sizeof name, &dev)) { memset(&st, 0, sizeof st); find_full_path[0] = 0; fill_find_w(fd, name, &st); fd->dwFileAttributes = FILE_ATTRIBUTE_ARCHIVE;
-        memset(&fd->ftCreationTime, 0, 3 * sizeof(FILETIME)); return find_handle(o); }
+    if (find_device(u8pat, name, sizeof name, &dev)) { memset(&st, 0, sizeof st); find_full_path[0] = 0; fill_find_w(fd, name, &st); fd->dwFileAttributes = FILE_ATTRIBUTE_ARCHIVE;
+        memset(&fd->ftCreationTime, 0, 3 * sizeof(FILETIME)); return FIND_DEVICE_HANDLE; }
     if (dev) return INVALID_HANDLE_VALUE;
     tt::Ref o(find_open(u8pat));
     if (!o) return INVALID_HANDLE_VALUE;
@@ -1915,6 +1929,7 @@ static WINAPI HANDLE tt_FindFirstFileExA(LPCSTR pat, int lvl, WIN32_FIND_DATAA *
 }
 static WINAPI BOOL tt_FindNextFileA(HANDLE h, WIN32_FIND_DATAA *fd)
 {
+    if (h == FIND_DEVICE_HANDLE) { tt_set_last_error(ERROR_NO_MORE_FILES); return FALSE; }
     tt::Ref o = tt::handle(h, TT_OBJ_FIND);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     char name[NAME_MAX + 1]; struct stat st;
@@ -1925,6 +1940,7 @@ static WINAPI BOOL tt_FindNextFileA(HANDLE h, WIN32_FIND_DATAA *fd)
 }
 static WINAPI BOOL tt_FindNextFileW(HANDLE h, WIN32_FIND_DATAW *fd)
 {
+    if (h == FIND_DEVICE_HANDLE) { tt_set_last_error(ERROR_NO_MORE_FILES); return FALSE; }
     tt::Ref o = tt::handle(h, TT_OBJ_FIND);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     char name[NAME_MAX + 1]; struct stat st;
@@ -1935,6 +1951,7 @@ static WINAPI BOOL tt_FindNextFileW(HANDLE h, WIN32_FIND_DATAW *fd)
 }
 static WINAPI BOOL tt_FindClose(HANDLE h)
 {
+    if (h == FIND_DEVICE_HANDLE) return TRUE;
     tt::Ref o = tt::handle(h, TT_OBJ_FIND);
     if (!o || !tt_handle_close_if(h, o.get())) {
         /* Windows FindClose checks INVALID_HANDLE_VALUE -> ERROR_INVALID_HANDLE and dereferences the find pointer under SEH -> ERROR_NOACCESS */

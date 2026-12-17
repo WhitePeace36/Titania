@@ -3370,15 +3370,13 @@ LONG query_value(HANDLE h, const char16_t *name, DWORD *type, BYTE *data, DWORD 
     }
     tt::ScopedLock l(reg.lock);
     Cr cr;
+    /* a failed query of a non-NULL handle: REG_NONE (W) and, without a buffer, size 0 (Win11 26100) */
+    auto none = [&](LONG e) { if (!ansi) put_u32(type, 0); if (!data) put_u32(len, 0); return e; };
     Key *k = key_of(h, nullptr, &cr, false, KEY_QUERY);
-    if (!k) return no_key();
+    if (!k) return h ? none(no_key()) : no_key();
     if (LONG e = need(h, k, KEY_QUERY)) return e;
     const Value *found = find_value(k, cr, name);
-    if (!found) {
-        if (!ansi) put_u32(type, 0);
-        if (ansi && !data) put_u32(len, 0);   /* RegQueryValueExA (Windows) */
-        return ERROR_FILE_NOT_FOUND;
-    }
+    if (!found) return none(ERROR_FILE_NOT_FOUND);
     const Value &v = *found;
     if (ansi && is_string_type(v.type)) return copy_out(to_ansi(v.data), v.type, type, data, len, true);
     return copy_out(v.data, v.type, type, data, len, ansi);
@@ -4869,6 +4867,7 @@ static LONG query_info_key(HANDLE k, void *cls, DWORD *cl, DWORD *nsub, DWORD *m
     for (DWORD *p : outs) if (!out_ok(p)) return ERROR_NOACCESS;
     if (!out_ok((uint64_t *)ft)) return ERROR_NOACCESS;
     if (cls && !cl) return ERROR_INVALID_PARAMETER;
+    put_u32(sd, 0);   /* 0 also when the call fails (Win11: a handle without KEY_QUERY_VALUE) */
     u16 name;
     DWORD ms = 0, mc = 0, mvn = 0, mvd = 0, sd_len = 0, sd_err = 0;
     size_t nk = 0, nv = 0;

@@ -87,9 +87,26 @@ size_t unc_prefix(const WCHAR *p)
     return i;
 }
 
+/* the root of a UNC name for collapse: "\\server\share\" as unc_prefix, but a server or share named "." or ".." is
+ * none and goes ("\\foo\.." is "\\foo\", "//.." is "\\"); *share: a share is part of it (Win11 26100) */
+size_t unc_root(const WCHAR *p, bool *share)
+{
+    size_t i = 2;
+    *share = false;
+    for (int part = 0; part < 2; part++) {
+        size_t s = i;
+        while (p[i] && !sep(p[i])) i++;
+        if (p[s] == '.' && (i == s + 1 || (i == s + 2 && p[s + 1] == '.'))) return s;
+        *share = part == 1 && i > s;
+        while (sep(p[i])) i++;
+    }
+    return i;
+}
+
 /* "." and ".." components, doubled separators, the last dot of a directory name and the trailing dots and spaces
- * of the whole path, in place; nothing before mark (the root) is touched, ".." never goes above it */
-void collapse(WCHAR *path, size_t mark)
+ * of the whole path, in place; nothing before mark (the root) is touched, ".." never goes above it. unc_share: a
+ * final ".." that reaches "\\server\share\" takes its last separator too ("\\f\b\.." is "\\f\b", Win11 26100). */
+void collapse(WCHAR *path, size_t mark, bool unc_share = false)
 {
     for (WCHAR *p = path; *p; p++) if (*p == '/') *p = '\\';
     WCHAR *w = path + (mark > 1 ? mark : 1);
@@ -108,7 +125,7 @@ void collapse(WCHAR *path, size_t mark)
             WCHAR *next = p + (p[2] ? 3 : 2);
             bool last = !p[2];
             if (p > root) { p--; while (p > root && p[-1] != '\\') p--; }
-            if (last) { if (p > root) p--; *p = 0; break; }
+            if (last) { if (p > root || (unc_share && p > path && p[-1] == '\\')) p--; *p = 0; break; }
             cut(p, next);
             continue;
         }
@@ -152,8 +169,9 @@ WCHAR *full_name(const WCHAR *name, ULONG type, size_t *raw)
     WCHAR *cwd = NULL, *env = NULL, *out = NULL;
     const WCHAR *pre = W_EMPTY; size_t prelen = 0, skip = 0, mark = 0;
     WCHAR drive[4] = { 0 };
+    bool share = false;
     switch (type) {
-    case PT_UNC: mark = unc_prefix(name); break;
+    case PT_UNC: mark = unc_root(name, &share); break;
     case PT_LOCAL_DEVICE: mark = 4; break;
     case PT_DRIVE_ABS: mark = 3; break;
     case PT_ROOT_LOCAL_DEVICE: pre = W_DEV; prelen = 4; skip = 3; mark = 4; break;
@@ -195,7 +213,7 @@ WCHAR *full_name(const WCHAR *name, ULONG type, size_t *raw)
         memcpy(out + prelen, name + skip, (rest + 1) * sizeof(WCHAR));
         if (mark > prelen + rest) mark = prelen + rest;
         *raw = prelen + rest;
-        collapse(out, mark);
+        collapse(out, mark, share);
     }
     free(cwd); free(env);
     return out;
@@ -371,11 +389,20 @@ NTSTATUS_ dos_to_nt(const WCHAR *dos, UNICODE_STRING *nt, WCHAR **file_part)
     return ST_SUCCESS;
 }
 
-WINAPI ULONG tt_RtlDetermineDosPathNameType_U(const WCHAR *p) { return p ? path_type(p) : PT_UNKNOWN; }
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
+/* NULL: the access violation of reading it (Win11 26100; a caller's SEH sees it) */
+WINAPI ULONG tt_RtlDetermineDosPathNameType_U(const WCHAR *p)
+{
+    if (!p) { ULONG_PTR info[2] = { 0, 0 }; tt_RaiseException(0xC0000005u, 0, 2, info); return PT_UNKNOWN; }
+    return path_type(p);
+}
 WINAPI ULONG tt_RtlIsDosDeviceName_U(const WCHAR *p) { return p ? dos_device(p) : 0; }
 WINAPI ULONG tt_RtlGetFullPathName_U(const WCHAR *name, ULONG size, WCHAR *buf, WCHAR **file_part)
 {
-    return tt_rtl_full_path(name, size, buf, file_part, NULL);
+    DWORD r = tt_rtl_full_path(name, size, buf, file_part, NULL);
+    /* a path that fits: the rest of the buffer is zeroed (Win11 26100) */
+    if (buf && r && r + sizeof(WCHAR) < size) memset((char *)buf + r + sizeof(WCHAR), 0, size - r - sizeof(WCHAR));
+    return r;
 }
 /* the newer form: a status, and the size needed (with the NUL) when the buffer is too small */
 WINAPI NTSTATUS_ tt_RtlGetFullPathName_UEx(const WCHAR *name, ULONG size, WCHAR *buf, WCHAR **file_part, ULONG *needed)

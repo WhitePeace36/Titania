@@ -801,7 +801,9 @@ static void blocking_hooks(void)
     closesocket(c); closesocket(s);
     WSACleanup();
     CHECK(WSAStartup(MAKEWORD(2, 2), &d) == 0);
-    CHECK(WSACancelBlockingCall() == SOCKET_ERROR && WSAGetLastError() == WSAEOPNOTSUPP);
+    /* the process keeps the lowest version asked for while Winsock is started (main's 2.2 is): the 1.x functions stay
+     * (Win11 26100, ReactOS WSAStartup apitest: 1.1 then 2.2 keeps them) */
+    CHECK(WSACancelBlockingCall() == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL);
 }
 
 /* ------------------------------------------------------------------ WsControl, GetAddressByName */

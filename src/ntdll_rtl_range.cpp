@@ -1104,12 +1104,19 @@ static WINAPI BOOLEAN tt_RtlIsZeroMemory(const void *buf, SIZE_T len)
     return TRUE;
 }
 
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
+/* Windows catches only an in-page error of a mapped file here: a bad pointer raises the fault of the copy
+ * (Win11 26100: STATUS_ACCESS_VIOLATION; the caller's SEH sees it) */
 static WINAPI NTSTATUS tt_RtlCopyMappedMemory(void *dst, const void *src, SIZE_T len)
 {
     NTSTATUS pst = 0;
     if (len == 0) return ST_SUCCESS;
-    if (!tt_probe_read_range(src, len, &pst)) return pst;
-    if (!tt_probe_write_range(dst, len, &pst)) return pst;
+    bool rd = tt_probe_read_range(src, len, &pst);
+    if (!rd || !tt_probe_write_range(dst, len, &pst)) {
+        ULONG_PTR info[2] = { rd ? 1u : 0u, (ULONG_PTR)(rd ? dst : src) };
+        tt_RaiseException((DWORD)pst, 0, 2, info);   /* (a guard page: STATUS_GUARD_PAGE_VIOLATION) */
+        return pst;
+    }
     memcpy(dst, src, len);
     return ST_SUCCESS;
 }

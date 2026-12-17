@@ -3206,3 +3206,16 @@ src/oleaut32_var.cpp      ^(oleaut32|wave_1098_sweep88_console_ole_iocp)\b
 src/iocp.cpp              ^(iocp|kernelext|wave_1098_sweep88_console_ole_iocp)\b
 # wave_1099: comctl32 SetWindowSubclass procedure is Unicode on ANSI-made built-in controls (GetWindowTextA/SetWindowTextA, UpDown buddy, SetWindowLongPtrW/A + CallWindowProcA/W)
 tests/wave_1099_user32_ansi_subclass_text.c ^wave_1099_user32_ansi_subclass_text\b
+# wave_1095: ReactOS apitest diffs vs Win11 26100: advapi32 token/registry, kernel32 find/codepage/cwd, ntdll Rtl paths and OA alignment, ws2_32 bind/WSAStartup
+tests/wave_1095_reactos_nt_k32_ws2.c ^wave_1095_reactos_nt_k32_ws2\b
+src/security.cpp          ^wave_1095_reactos_nt_k32_ws2\b
+src/registry.cpp          ^wave_1095_reactos_nt_k32_ws2\b
+src/file_path.cpp         ^wave_1095_reactos_nt_k32_ws2\b
+src/kernel32.cpp          ^wave_1095_reactos_nt_k32_ws2\b
+src/ntdll.cpp             ^wave_1095_reactos_nt_k32_ws2\b
+src/rtl_path.cpp          ^wave_1095_reactos_nt_k32_ws2\b
+src/ntdll_rtl_range.cpp   ^wave_1095_reactos_nt_k32_ws2\b
+src/ntdll_rtl_ext.cpp     ^wave_1095_reactos_nt_k32_ws2\b
+src/ntdll_rtl_str_ext.cpp ^wave_1095_reactos_nt_k32_ws2\b
+src/ws2_32_sock.cpp       ^wave_1095_reactos_nt_k32_ws2\b
+src/ws2_32.cpp            ^wave_1095_reactos_nt_k32_ws2\b

@@ -427,9 +427,34 @@ static WINAPI NTSTATUS tt_RtlGetLengthWithoutLastFullDosOrNtPathElement(ULONG fl
     if (!probe_ustr_read(path, &u, &st)) return st;
     ULONG n = u.Length / sizeof(WCHAR);
     if (n == 0) { *out_chars = 0; return ST_SUCCESS; }
-    while (n > 0 && is_sep_any(u.Buffer[n - 1])) n--;
-    while (n > 0 && !is_sep_any(u.Buffer[n - 1])) n--;
-    *out_chars = n;
+    /* Win11 26100 (ReactOS apitest): only a full DOS or an NT path has elements to drop; what can not go is its root
+     * -- "C:\", "\\?\" before "X:\", "\\server\share", an NT path's first element ("\SystemRoot") -- and nothing
+     * beyond the root gives 0. The result keeps one separator after what is left ("C://test" is 3, "\??\UNC\x" 8). */
+    const WCHAR *b = u.Buffer;
+    auto at = [&](ULONG i) { return i < n ? b[i] : (WCHAR)0; };
+    ULONG root;
+    if (n >= 2 && b[1] == ':') {
+        if (!is_sep_any(at(2))) return ST_INVALID_PARAMETER;   /* "C:", "C:x": relative to a drive */
+        root = 3;
+    } else if (!is_sep_any(b[0])) {
+        return ST_INVALID_PARAMETER;                             /* relative: "xyz", "CON", ":" */
+    } else if (!is_sep_any(at(1))) {
+        for (root = 1; root < n && !is_sep_any(b[root]); root++) {}
+    } else if ((at(2) == '?' || at(2) == '.') && is_sep_any(at(3))) {
+        if (at(5) != ':' || !is_sep_any(at(6))) return ST_INVALID_PARAMETER;   /* "\\?\CC", "\\?\C:" */
+        root = 4;
+    } else {
+        root = 2;
+        for (int part = 0; part < 2; part++) {
+            while (root < n && is_sep_any(b[root])) root++;
+            while (root < n && !is_sep_any(b[root])) root++;
+        }
+    }
+    while (n > 0 && is_sep_any(b[n - 1])) n--;
+    if (n <= root) { *out_chars = 0; return ST_SUCCESS; }
+    while (n > 0 && !is_sep_any(b[n - 1])) n--;
+    while (n > 0 && is_sep_any(b[n - 1])) n--;
+    *out_chars = n + 1;
     return ST_SUCCESS;
 }
 

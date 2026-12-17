@@ -317,7 +317,7 @@ typedef struct { WORD wVersion, wHighVersion; char szDescription[257]; char szSy
 static_assert(sizeof(WS_WSADATA) == 400, "WSADATA layout");
 #endif
 #define WSAVERNOTSUPPORTED 10092
-static WORD wsa_version = 0x0202;   /* the version the last WSAStartup agreed on */
+static WORD wsa_version = 0x0202;   /* the lowest version a WSAStartup agreed on since Winsock was started */
 /* Windows fills the data also for a version below 1.0 (which fails), and leaves lpVendorInfo alone;
  * 1.x is 1.0 or 1.1, 2.x up to 2.2, anything above 2.2 (or below 1.0) 2.2 (Wine's protocol.c
  * test_startup, checked on Windows) */
@@ -330,14 +330,15 @@ static WINAPI int tt_WSAStartup(WORD ver, WS_WSADATA *d)
         d->wVersion = agreed;
         d->wHighVersion = 0x0202;
         d->iMaxSockets = major == 1 ? 32767 : 0; d->iMaxUdpDg = major == 1 ? 65467 : 0;   /* Winsock 1.1 fields, 0 for 2.x callers */
-        memset(d->szDescription, 0, sizeof d->szDescription); memset(d->szSystemStatus, 0, sizeof d->szSystemStatus);
-        snprintf(d->szDescription, sizeof d->szDescription, "WinSock 2.0");
-        snprintf(d->szSystemStatus, sizeof d->szSystemStatus, "Running");
+        memcpy(d->szDescription, "WinSock 2.0", sizeof "WinSock 2.0");   /* the rest of both stays as it was (Win11) */
+        memcpy(d->szSystemStatus, "Running", sizeof "Running");
     }
     if (!major) return WSAVERNOTSUPPORTED;   /* below 1.0 */
     if (!d) return WSAEFAULT;
-    wsa_version = agreed;
-    __atomic_add_fetch(&wsa_started, 1, __ATOMIC_RELAXED);
+    /* the legacy (1.x) functions work while any WSAStartup asked for 1.x: 1.1 then 2.2 keeps them (Win11) */
+    auto rank = [](WORD v) { return (v & 0xFF) << 8 | v >> 8; };
+    if (__atomic_fetch_add(&wsa_started, 1, __ATOMIC_RELAXED) <= 0 || rank(agreed) < rank(wsa_version)) wsa_version = agreed;
+    set_wsa(0);
     return 0;
 }
 static void close_all_sockets();   /* below */

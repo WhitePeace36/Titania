@@ -22,6 +22,7 @@
 #include "titania.h"
 #include "nt_internal.h"
 #include "nls.h"
+#include "codepage.h"
 #include "timezones.h"
 #include "cab.h"
 #include <algorithm>
@@ -1921,7 +1922,7 @@ static WINAPI NTSTATUS tt_RtlWow64GetCurrentCpuArea(USHORT *machine, void **ctx,
 
 static WINAPI DWORD tt_RtlGetLongestNtPathLength(void)
 {
-    return 277; /* MAX_NT_PATH_LENGTH on Windows */
+    return 269;   /* MAX_PATH + "\??\UNC\" with its NUL (Win11 26100) */
 }
 
 static WINAPI BOOLEAN tt_RtlIsNameLegalDOS8Dot3(const UNICODE_STRING *unicode, STRING_ *oem, BOOLEAN *spaces)
@@ -1943,8 +1944,15 @@ static WINAPI BOOLEAN tt_RtlIsNameLegalDOS8Dot3(const UNICODE_STRING *unicode, S
         if (tt_rtl_upcase_ustr_to_counted_oem_internal(&local_oem, unicode, FALSE) != ST_SUCCESS) return FALSE;
     }
     if (use_oem->Length == 0 || use_oem->Length > 12) return FALSE;
-    const char *s = use_oem->Buffer;
+    char *s = use_oem->Buffer;
     USHORT n = use_oem->Length;
+    /* the name was upcased, but a best fit can still give a lowercase letter ("\u00AE" -> 'r' in 437): the OEM name is
+     * uppercase ('R', Win11 26100); a DBCS trail byte stays */
+    const cp_table *ot = tt_cp_find(tt_oemcp);
+    for (USHORT i = 0; i < n; i++) {
+        if (ot && ot->maxchar == 2 && tt_cp_lead(ot, (unsigned char)s[i])) { i++; continue; }
+        if (s[i] >= 'a' && s[i] <= 'z') s[i] = (char)(s[i] - 32);
+    }
     if (s[0] == '.') {
         if (n == 1 || (n == 2 && s[1] == '.')) {
             if (spaces) tt_probe_write_val(spaces, (BOOLEAN)FALSE, &st);

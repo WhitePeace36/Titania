@@ -538,7 +538,9 @@ DWORD tt_sec::duplicate_token(HANDLE src, DWORD access, int level, int type, boo
     if (level < 0 || level > 3) return ERROR_BAD_IMPERSONATION_LEVEL_;
     /* an impersonation token cannot become one with a higher level, nor a primary one below SecurityImpersonation */
     if ((k >> 8 & 0xFF) == 2 && ((type == 2 && level > (int)(k & 0xFF)) || (type == 1 && (k & 0xFF) < 2))) return ERROR_BAD_IMPERSONATION_LEVEL_;
-    token *n = token_copy(s, type == 1 ? KIND_PRIMARY | (k & IMP_ANONYMOUS) : imp_kind(level) | (k & IMP_ANONYMOUS));
+    /* a primary token keeps the requested level too (TokenStatistics reports it, Win11) */
+    token *n = token_copy(s, (type == 1 ? KIND_PRIMARY | (DWORD)level : imp_kind(level)) | (k & IMP_ANONYMOUS));
+    { tt::ScopedLock l(s->lock); n->modified = s->modified; }   /* a duplicate keeps the source's ModifiedId (Win11) */
     if (effective_only) {
         int m = 0;
         for (int i = 0; i < n->nprivs; i++) if (n->p[i].attrs & 2) n->p[m++] = n->p[i];
@@ -739,7 +741,7 @@ static BOOL token_info(token *tk, int cls, out_buf &o)
             memset(s, 0, 56);
             tt::ScopedLock l(tk->lock);
             memcpy(s, &tk->id, 8); *(DWORD *)(s + 8) = 0x3e7 + 0x1000; *(int64_t *)(s + 16) = INT64_MAX;
-            *(DWORD *)(s + 24) = kind >> 8 & 0xFF; *(DWORD *)(s + 28) = (kind >> 8 & 0xFF) == 2 ? kind & 0xFF : 0;
+            *(DWORD *)(s + 24) = kind >> 8 & 0xFF; *(DWORD *)(s + 28) = kind & 0xFF;
             *(DWORD *)(s + 40) = (DWORD)token_groups(tk, g); *(DWORD *)(s + 44) = (DWORD)tk->nprivs; memcpy(s + 48, &tk->modified, 8);
         }
         return TRUE;
@@ -853,7 +855,7 @@ static BOOL token_info(token *tk, int cls, out_buf &o)
             hdr->Privileges = pbuf;
             hdr->AuthIdLow = 0x13e7;
             hdr->TokenType = kind >> 8 & 0xFF;
-            hdr->ImpersonationLevel = (kind >> 8 & 0xFF) == 2 ? (kind & 0xFF) : 0;
+            hdr->ImpersonationLevel = kind & 0xFF;
             hdr->MandatoryPolicy = 1;
         }
         return TRUE;

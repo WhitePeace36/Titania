@@ -257,6 +257,8 @@ WINAPI int tt_ws2::tt_bind(SOCKET h, const void *a, int len)
     sockaddr_storage ss; socklen_t n = addr_in(a, len, &ss);
     un_host uh;
     if (ss.ss_family == AF_UNIX) if (int e = un_path_in(ss, n, &uh)) { set_wsa(e); return SOCKET_ERROR; }
+    /* 255.255.255.255 is no local address (Win11 26100; Linux binds to it) */
+    if (ss.ss_family == AF_INET && ((sockaddr_in *)&ss)->sin_addr.s_addr == INADDR_BROADCAST) { set_wsa(WSAEADDRNOTAVAIL); return SOCKET_ERROR; }
     if (ss.ss_family == AF_INET6) {
         auto *a6 = (sockaddr_in6 *)&ss;
         if (a6->sin6_scope_id && !IN6_IS_ADDR_LINKLOCAL(&a6->sin6_addr) && a6->sin6_addr.s6_addr[0] != 0xFF) {

@@ -128,8 +128,8 @@ int main(void)
         h = FindFirstFileW(pat, &fd);
         CHECK(h == INVALID_HANDLE_VALUE, "FindFirstFile(dir) = %p", h); EXPECT_ERR("FindFirstFile(dir)", ERROR_NOT_ENOUGH_MEMORY);
         SetLastError(0xdead);
-        h = FindFirstFileW(L"NUL", &fd);
-        CHECK(h == INVALID_HANDLE_VALUE, "FindFirstFile(NUL) = %p", h); EXPECT_ERR("FindFirstFile(NUL)", ERROR_NOT_ENOUGH_MEMORY);
+        h = FindFirstFileW(L"NUL", &fd);   /* a device: the special handle 1, no table entry (Win11 26100) */
+        CHECK(h == (HANDLE)1, "FindFirstFile(NUL) = %p", h);
 
         if (have_vol) {
             SetLastError(0xdead);
