@@ -111,11 +111,21 @@ static void test_dom_create(IXMLDOMDocument *doc)
     CHECK(IXMLDOMDocument_createEntityReference(doc, NULL, &r) == E_FAIL, "createEntityReference(NULL)");
     CHECK(IXMLDOMDocument_createEntityReference(doc, B(L""), &r) == E_FAIL, "createEntityReference(\"\")");
     CHECK(IXMLDOMDocument_createEntityReference(doc, B(L"ent"), NULL) == E_INVALIDARG, "createEntityReference(NULL out)");
+    r = NULL;
+    CHECK(IXMLDOMDocument_createEntityReference(doc, B(L"ent"), &r) == S_OK && r, "createEntityReference(ent)");
+    if (r) {
+        BSTR s = NULL;
+        CHECK(IXMLDOMEntityReference_get_baseName(r, &s) == S_OK && s && !wcscmp(s, L"ent"), "entityref get_baseName");
+        SysFreeString(s);
+        IXMLDOMEntityReference_Release(r);
+    }
     static const DOMNodeType named[] = { NODE_ELEMENT, NODE_ATTRIBUTE, NODE_ENTITY_REFERENCE, NODE_PROCESSING_INSTRUCTION };
     BSTR first_nul = B(L"str1");
     first_nul[0] = 0;
     for (int i = 0; i < 4; i++) {
         V_VT(&t) = VT_I4; V_I4(&t) = named[i];
+        CHECK(IXMLDOMDocument_createNode(doc, t, NULL, NULL, NULL) == E_INVALIDARG, "createNode(%d, NULL, NULL out)", named[i]);
+        CHECK(IXMLDOMDocument_createNode(doc, t, B(L""), NULL, NULL) == E_INVALIDARG, "createNode(%d, \"\", NULL out)", named[i]);
         n = BAD;
         CHECK(IXMLDOMDocument_createNode(doc, t, NULL, NULL, &n) == E_FAIL && n == BAD, "createNode(%d, NULL)", named[i]);
         CHECK(IXMLDOMDocument_createNode(doc, t, B(L""), NULL, &n) == E_FAIL && n == BAD, "createNode(%d, \"\")", named[i]);
@@ -257,6 +267,7 @@ static void test_dom_pi(IXMLDOMDocument *doc)
         CHECK(IXMLDOMProcessingInstruction_put_data(pi, B(L"version=\"1.0\" encoding=\"UTF-8\"")) == E_FAIL, "xml PI put_data");
         V_VT(&v) = VT_BSTR; V_BSTR(&v) = B(L"open");
         CHECK(IXMLDOMProcessingInstruction_put_nodeValue(pi, v) == E_FAIL, "xml PI put_nodeValue");
+        CHECK(IXMLDOMProcessingInstruction_put_text(pi, B(L"open")) == E_FAIL, "xml PI put_text");
         IXMLDOMProcessingInstruction_Release(pi);
     }
 }

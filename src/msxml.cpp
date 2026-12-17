@@ -427,7 +427,8 @@ std::string qname(xmlNodePtr n)
     return s;
 }
 /* the <?xml ...?> declaration: a processing instruction "xml" that is the document's first child, as in MSXML */
-bool is_xml_decl(xmlNodePtr n) { return n && n->type == XML_PI_NODE && n->name && !strcmp((const char *)n->name, "xml") && n->parent && n->parent->type == XML_DOCUMENT_NODE; }
+bool is_xml_pi(xmlNodePtr n) { return n->type == XML_PI_NODE && n->name && !strcmp((const char *)n->name, "xml"); }
+bool is_xml_decl(xmlNodePtr n) { return n && is_xml_pi(n) && n->parent && n->parent->type == XML_DOCUMENT_NODE; }
 std::string content(xmlNodePtr n) { xmlChar *c = xmlNodeGetContent(n); std::string s = c ? (const char *)c : ""; xmlFree(c); return s; }
 /* text a comment ("--", a final '-') or a processing instruction ("?>") cannot hold: Windows refuses it (E_INVALIDARG) */
 static bool ends_markup(int type, const std::string &s)
@@ -743,7 +744,7 @@ template <class I> struct NodeImpl : I {
     {
         int ty;
         bool xml_decl;
-        { LOCK; ty = node->type; xml_decl = ty == XML_PI_NODE && node->name && !strcmp((const char *)node->name, "xml"); }
+        { LOCK; ty = node->type; xml_decl = is_xml_pi(node); }
         if ((ty != XML_TEXT_NODE && ty != XML_CDATA_SECTION_NODE && ty != XML_COMMENT_NODE && ty != XML_PI_NODE && ty != XML_ATTRIBUTE_NODE) || xml_decl)
             return E_FAIL;   /* also the <?xml?> declaration (Windows) */
         std::string s = variant_string(v);   /* outside msx_lock: VariantChangeType may invoke guest IDispatch */
@@ -860,7 +861,7 @@ template <class I> struct NodeImpl : I {
     HRESULT WINAPI put_text(BSTR t) override
     {
         LOCK;
-        if (node->type == XML_DOCUMENT_NODE) return E_FAIL;
+        if (node->type == XML_DOCUMENT_NODE || is_xml_pi(node)) return E_FAIL;   /* the <?xml?> declaration is fixed */
         std::string s = utf8(t);
         if (ends_markup(node->type, s)) return E_INVALIDARG;
         if (node->type != XML_ATTRIBUTE_NODE) s = normalize_xml_lf(s);
@@ -961,16 +962,16 @@ template <class I> struct NodeImpl : I {
     {
         if (!out || !tt_mem_writable(out, sizeof(BSTR))) return E_INVALIDARG;
         std::string s;
-        bool named;   /* elements, attributes and PIs have a base name (v3 "xmlns": empty); other nodes: S_FALSE, NULL */
+        bool named;   /* elements, attributes, PIs and entity references have a base name (v3 "xmlns": empty); other nodes: S_FALSE, NULL */
         {
             LOCK;
-            named = node->type == XML_ELEMENT_NODE || node->type == XML_ATTRIBUTE_NODE || node->type == XML_PI_NODE;
+            named = node->type == XML_ELEMENT_NODE || node->type == XML_ATTRIBUTE_NODE || node->type == XML_PI_NODE || node->type == XML_ENTITY_REF_NODE;
             if (node->type == XML_ATTRIBUTE_NODE && !node->ns && node->name) {
                 const char *nm = (const char *)node->name;
                 if (!strcmp(nm, "xmlns")) { if (doc_ver(doc) >= 6) s = "xmlns"; }
                 else if (!strncmp(nm, "xmlns:", 6)) s = nm + 6;
                 else s = nm;
-            } else if ((node->type == XML_ELEMENT_NODE || node->type == XML_ATTRIBUTE_NODE || node->type == XML_PI_NODE) && node->name) {
+            } else if ((node->type == XML_ELEMENT_NODE || node->type == XML_ATTRIBUTE_NODE || node->type == XML_PI_NODE || node->type == XML_ENTITY_REF_NODE) && node->name) {
                 s = (const char *)node->name;
             }
         }
@@ -1591,6 +1592,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
     HRESULT WINAPI getElementsByTagName(BSTR name, IXMLDOMNodeList **out) override;
     HRESULT WINAPI createNode(VARIANT type, BSTR name, BSTR uri, IXMLDOMNode **out) override
     {
+        if (!out) return E_INVALIDARG;
         /* VariantChangeType / variant_string outside msx_lock */
         VARIANT t; tt_VariantInit(&t);
         if (tt_VariantChangeType(&t, &type, 0, VT_I4) < 0) {
@@ -1965,7 +1967,7 @@ struct PI : NodeImpl<IXMLDOMProcessingInstruction> {
     {
         std::string s = normalize_xml_lf(utf8(d));
         LOCK;
-        if (node->name && !strcmp((const char *)node->name, "xml")) return E_FAIL;   /* the <?xml?> declaration is fixed */
+        if (is_xml_pi(node)) return E_FAIL;   /* the <?xml?> declaration is fixed */
         if (ends_markup(XML_PI_NODE, s)) return E_INVALIDARG;
         xmlNodeSetContent(node, X(s));
         return S_OK;
@@ -3639,7 +3641,7 @@ template <class I> HRESULT WINAPI NodeImpl<I>::get_attributes(IXMLDOMNamedNodeMa
         *out = new (std::nothrow) AttrMap(node, (NodeImpl<IXMLDOMNode> *)this);
         return *out ? S_OK : E_OUTOFMEMORY;
     }
-    if (node->type == XML_PI_NODE && node->name && !strcmp((const char *)node->name, "xml")) {
+    if (is_xml_pi(node)) {
         *out = new (std::nothrow) PiAttrMap(node, (NodeImpl<IXMLDOMNode> *)this);
         return *out ? S_OK : E_OUTOFMEMORY;
     }
