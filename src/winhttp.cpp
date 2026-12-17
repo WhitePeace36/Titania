@@ -3096,10 +3096,11 @@ static WINAPI BOOL tt_WinHttpCreateUrl(tt_url_components<WCHAR> *uc, DWORD flags
         u.push_back(u'@');
     }
     std::u16string host = comp_u16(uc->lpszHostName, uc->dwHostNameLength);
-    u += host;
+    bool v6 = host.find(u':') != std::u16string::npos && host[0] != u'[';
+    u += v6 ? u"[" + host + u"]" : host;   /* Win11 26100: an IPv6 literal gets its brackets back */
     int def = scheme_lo == "https" ? 443 : scheme_lo == "http" ? 80 : scheme_lo == "ftp" ? 21 : 0;
-    bool emit_port = (uc->nPort && uc->nPort != def) ||
-                     (!explicit_scheme && uc->nPort == 0 && !host.empty());   /* Win11: "h:0" for any nScheme */
+    bool emit_port = !host.empty() && ((uc->nPort && uc->nPort != def) ||
+                                       (!explicit_scheme && uc->nPort == 0));   /* Win11: "h:0" for any nScheme; no host, no port */
     if (emit_port) {
         std::string ps = std::to_string(uc->nPort);
         u.push_back(u':');
@@ -3116,7 +3117,8 @@ static WINAPI BOOL tt_WinHttpCreateUrl(tt_url_components<WCHAR> *uc, DWORD flags
         path = std::move(ep);
         extra = std::move(ee);
     }
-    if (!host.empty() && !path.empty() && path[0] != u'/') u.push_back(u'/');
+    /* Win11 26100: after a user or host, a given path ("" too) starts with '/'; no path, no slash */
+    if (u.size() > scheme.size() + 3 && uc->lpszUrlPath && (path.empty() || path[0] != u'/')) u.push_back(u'/');
     u += path + extra;
     size_t wl = u.size();
     if (!out || *len < wl + 1) { *len = (DWORD)(wl + 1); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
@@ -3153,7 +3155,12 @@ static WINAPI BOOL tt_WinHttpTimeToSystemTime(const WCHAR *s, tt_systemtime *st)
         tt_set_last_error(0);
         return TRUE;
     }
-    if (!tt_http_parse_date(u8(s).c_str(), st)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::string a = u8(s);
+    if (!tt_http_parse_date(a.c_str(), st)) {
+        if (!tt_http_lone_word(a.c_str())) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        tt_http_parse_time_api("", st);   /* Win11 26100: a lone word ("garbage") is the current time */
+        st->wMilliseconds = 0;
+    }
     tt_set_last_error(0);
     return TRUE;
 }

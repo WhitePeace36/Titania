@@ -2536,12 +2536,12 @@ static WINAPI int tt_GetDateFormatEx(const WCHAR *loc, DWORD flags, const SYSTEM
 {
     if (cal) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
     if (loc && !tt_mem_readable(loc, sizeof(WCHAR))) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
-    return date_format(tt_nls_from_name(loc), flags, d, fmt, buf, len);
+    return date_format(tt_nls_from_name_any(loc), flags, d, fmt, buf, len);
 }
 static WINAPI int tt_GetTimeFormatEx(const WCHAR *loc, DWORD flags, const SYSTEMTIME_ *t, const WCHAR *fmt, WCHAR *buf, int len)
 {
     if (loc && !tt_mem_readable(loc, sizeof(WCHAR))) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
-    return time_format(tt_nls_from_name(loc), flags, t, fmt, buf, len);
+    return time_format(tt_nls_from_name_any(loc), flags, t, fmt, buf, len);
 }
 static WINAPI int tt_GetDateFormatA(DWORD lcid, DWORD flags, const SYSTEMTIME_ *d, const char *fmt, char *buf, int len)
 {

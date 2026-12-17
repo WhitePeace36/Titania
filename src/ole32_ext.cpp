@@ -571,7 +571,8 @@ public:
         if (!out) return E_POINTER;
         *out = nullptr;
         if (!other) return E_INVALIDARG;
-        return MK_E_NOTBINDABLE_;
+        /* Windows answers with the generic walk (MK_S_HIM: the other moniker) */
+        return api<HRESULT (WINAPI *)(IMoniker *, IMoniker *, IMoniker **, BOOL)>("ole32", "MonikerRelativePathTo")(this, other, out, TRUE);
     }
     HRESULT WINAPI GetDisplayName(IBindCtx *, IMoniker *, WCHAR **out) override
     {

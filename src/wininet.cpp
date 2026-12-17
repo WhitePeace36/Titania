@@ -2425,6 +2425,8 @@ template <class C> static DWORD crack_url_impl(const C *url, DWORD n, DWORD flag
     bool needs_host = scheme == "http" || scheme == "https" || scheme == "ftp" || scheme == "gopher";
     if ((winhttp || needs_host) && (!p.authority || p.host[1] == p.host[0]))
         return winhttp ? 12005 /* ERROR_WINHTTP_INVALID_URL */ : ERROR_INTERNET_UNRECOGNIZED_SCHEME;
+    /* WinHTTP ICU_REJECT_USERPWD: a user name or password in the URL is invalid, before any buffer check (Win11 26100) */
+    if (winhttp && (flags & 0x4000u) && (p.user[1] > p.user[0] || p.pass[1] > p.pass[0])) return 12005;
     /* WinINet "file://...": no host; the path is all after "file://" (pointers), or a DOS/UNC path in a buffer */
     size_t fstart = p.scheme[1] + 3, fdrive = fstart + (fstart < n && url[fstart] == '/');
     bool is_file_sl = !winhttp && scheme == "file" && fstart <= n && !url_cmp_ascii(url + p.scheme[1], "://");
@@ -2551,7 +2553,7 @@ template <class C> static DWORD crack_url_impl(const C *url, DWORD n, DWORD flag
     put(uc->lpszScheme, uc->dwSchemeLength, p.scheme, false);
     if (is_file_sl) {
         put(uc->lpszHostName, uc->dwHostNameLength, none, false, true);
-    } else put(uc->lpszHostName, uc->dwHostNameLength, p.host, false, !winhttp && !p.authority);   /* "C:\\x": no host */
+    } else put(uc->lpszHostName, uc->dwHostNameLength, p.host, winhttp, !winhttp && !p.authority);   /* "C:\\x": no host; WinHTTP ICU_DECODE decodes it too */
     put(uc->lpszUserName, uc->dwUserNameLength, p.user, true, true);   /* no user or password: NULL pointers */
     put(uc->lpszPassword, uc->dwPasswordLength, p.pass, true, true);
     /* WinHTTP: without the extra info asked for, the path carries it (EdgeUpdate cracks its URLs into host and path
@@ -2846,32 +2848,36 @@ static WINAPI DWORD tt_InternetErrorDlg(HANDLE w, HANDLE r, DWORD e, DWORD f, vo
         return (f & FILTER_FOR_ERRORS) ? 0u : (DWORD)CANCELLED;
     }
 }
+/* a time the RFC 1123 formatter takes (Win11 26100: month 13 or hour 25 is ERROR_INVALID_PARAMETER) */
+static bool http_time_ok(const tt_systemtime *st)
+{
+    return st->wYear >= 1601 && st->wMonth >= 1 && st->wMonth <= 12 && st->wDay >= 1 && st->wDay <= 31 &&
+           st->wHour <= 23 && st->wMinute <= 59 && st->wSecond <= 59 && st->wDayOfWeek <= 6;
+}
 static WINAPI BOOL tt_InternetTimeFromSystemTimeA(const tt_systemtime *st, DWORD rfc, char *out, DWORD n)
 {
     char b[64];
     if (n < 30 /* INTERNET_RFC1123_BUFSIZE */) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    if (!st || !out || rfc != 0 /* INTERNET_RFC1123_FORMAT */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!st || !out || rfc != 0 /* INTERNET_RFC1123_FORMAT */ || !http_time_ok(st)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt_http_format_date(st, b); snprintf(out, n, "%s", b); return TRUE;
 }
 static WINAPI BOOL tt_InternetTimeFromSystemTime(const tt_systemtime *st, DWORD rfc, char *out, DWORD n) { return tt_InternetTimeFromSystemTimeA(st, rfc, out, n); }
 static WINAPI BOOL tt_InternetTimeFromSystemTimeW(const tt_systemtime *st, DWORD rfc, WCHAR *out, DWORD n)
 {
     char b[64];
-    if (n < 30 * sizeof(WCHAR) /* INTERNET_RFC1123_BUFSIZE, in bytes */) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    if (!st || !out || rfc != 0 /* INTERNET_RFC1123_FORMAT */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    /* Win11 26100: 60 bytes (INTERNET_RFC1123_BUFSIZE characters) is still too small, as WinHttp's 62-byte minimum */
+    if (n < 31 * sizeof(WCHAR)) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (!st || !out || rfc != 0 /* INTERNET_RFC1123_FORMAT */ || !http_time_ok(st)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt_http_format_date(st, b); size_t i = 0; for (; b[i] && (i + 1) * 2 < n; i++) out[i] = (WCHAR)b[i]; out[i] = 0; return TRUE; }
 static WINAPI BOOL tt_InternetTimeToSystemTimeA(const char *s, tt_systemtime *st, DWORD r)
 {
     if (r != 0 || !s || !*s || !st) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (tt_http_parse_date(s, st)) return TRUE;
-    /* Win11: lenient weekday prefix (e.g. "Fr") succeeds starting from current UTC time */
-    const char *p = s;
-    while (*p == ' ' || *p == '\t') p++;
-    const char *w = p;
-    while (isalpha((unsigned char)*p)) p++;
-    size_t wl = (size_t)(p - w);
-    while (*p == ' ' || *p == '\t' || *p == ',') p++;
-    if (wl >= 2 && wl <= 9 && !*p) {
+    /* Win11: a lone weekday prefix ("Fr") succeeds with the current UTC time and that weekday */
+    size_t wl = 0;
+    if (tt_http_lone_word(s, &wl) && wl <= 9) {
+        const char *w = s;
+        while (*w == ' ' || *w == '\t') w++;
         static const char *const wd[] = { "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
         for (int i = 0; i < 7; i++) {
             if (!strncasecmp(w, wd[i], wl)) {
@@ -2888,7 +2894,13 @@ static WINAPI BOOL tt_InternetTimeToSystemTime(const char *s, tt_systemtime *st,
 static WINAPI BOOL tt_InternetTimeToSystemTimeW(const WCHAR *s, tt_systemtime *st, DWORD r)
 {
     if (r != 0 || !s || !*s || !st) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    return tt_InternetTimeToSystemTimeA(u8(s).c_str(), st, 0);
+    std::string a = u8(s);
+    /* Win11 26100: unlike the A form, the W form takes any lone word ("garbage") as the current time */
+    if (tt_InternetTimeToSystemTimeA(a.c_str(), st, 0)) return TRUE;
+    if (!tt_http_lone_word(a.c_str())) return FALSE;
+    tt_http_parse_time_api("", st);
+    tt_set_last_error(0);
+    return TRUE;
 }
 /* the path of an absolute URL without its "." and ".." segments (RFC 3986), as Windows' InternetCanonicalizeUrl
  * unless ICU_NO_META: "http://h/a/../b" is "http://h/b" */

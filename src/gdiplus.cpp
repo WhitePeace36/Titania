@@ -192,26 +192,26 @@ void pack_row(const BYTE *s, UINT bpp, UINT x, UINT w, BYTE *d)
 const wic_pf *pf_i8() { return wic_pf_find(GUID_WICPixelFormat8bppIndexed); }
 }
 
+/* GDI+'s own PARGB -> ARGB: a 16.16 reciprocal of alpha, truncating (WIC rounds; Win11 26100 LockBits) */
+static void unpremul_row(const BYTE *s, BYTE *o, UINT w)
+{
+    for (UINT x = 0; x < w; x++, s += 4, o += 4) {
+        BYTE a = s[3];
+        if (!a) { memcpy(o, s, 4); continue; }
+        uint32_t inv = (255u << 16) / a;
+        o[0] = (BYTE)std::min<uint32_t>(255u, (s[0] * inv) >> 16);
+        o[1] = (BYTE)std::min<uint32_t>(255u, (s[1] * inv) >> 16);
+        o[2] = (BYTE)std::min<uint32_t>(255u, (s[2] * inv) >> 16);
+        o[3] = a;
+    }
+}
+
 /* rc must lie inside b; dst a WIC format: the bitmap's own, a wider indexed one, or one wic_convert writes */
 GpStatus gp_bitmap_read(GpBitmap *b, const GpRect &rc, const wic_pf *dst, BYTE *d, INT dstride, const WICColor *dpal, UINT ndpal)
 {
     if (b->fmt == PF_32bppPARGB && *dst->guid == GUID_WICPixelFormat32bppBGRA) {
-        UINT w = (UINT)rc.Width;
-        for (INT y = 0; y < rc.Height; y++) {
-            const BYTE *s = b->bits + (intptr_t)(rc.Y + y) * b->stride + (size_t)rc.X * 4;
-            BYTE *o = d + (intptr_t)y * dstride;
-            for (UINT x = 0; x < w; x++, s += 4, o += 4) {
-                BYTE a = s[3];
-                if (!a) { memcpy(o, s, 4); }
-                else {
-                    uint32_t inv = (255u << 16) / a;
-                    o[0] = (BYTE)std::min<uint32_t>(255u, (s[0] * inv) >> 16);
-                    o[1] = (BYTE)std::min<uint32_t>(255u, (s[1] * inv) >> 16);
-                    o[2] = (BYTE)std::min<uint32_t>(255u, (s[2] * inv) >> 16);
-                    o[3] = a;
-                }
-            }
-        }
+        for (INT y = 0; y < rc.Height; y++)
+            unpremul_row(b->bits + (intptr_t)(rc.Y + y) * b->stride + (size_t)rc.X * 4, d + (intptr_t)y * dstride, (UINT)rc.Width);
         return Ok;
     }
     const wic_pf *spf = b->pf;
@@ -244,6 +244,12 @@ GpStatus gp_bitmap_write(GpBitmap *b, const GpRect &rc, const wic_pf *src, const
 {
     const wic_pf *dpf = b->pf;
     UINT w = (UINT)rc.Width;
+    if (b->fmt == PF_32bppARGB && *src->guid == GUID_WICPixelFormat32bppPBGRA) {
+        for (INT y = 0; y < rc.Height; y++)
+            unpremul_row(s + (intptr_t)y * sstride, b->bits + (intptr_t)(rc.Y + y) * b->stride + (size_t)rc.X * 4, w);
+        b->dirty();
+        return Ok;
+    }
     bool didx = dpf->flags & PF_INDEXED, sidx = src->flags & PF_INDEXED;
     if (didx && (!sidx || src->bpp > dpf->bpp)) return NotImplemented;
     if (!didx && !wic_can_convert(sidx ? pf_i8() : src, dpf)) return NotImplemented;

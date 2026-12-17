@@ -1614,7 +1614,9 @@ static GpMatrix rotation(REAL deg)
 }
 static WINAPI GpStatus tt_GdipMultiplyMatrix(GpMatrix *m, const GpMatrix *m2, INT order)
 {
-    if (!gp_obj_valid(m, GP_KIND_MATRIX) || !gp_obj_valid(m2, GP_KIND_MATRIX) || !order_ok(order)) return InvalidParameter;
+    if (!gp_obj_valid(m, GP_KIND_MATRIX) || !gp_obj_valid(m2, GP_KIND_MATRIX)) return InvalidParameter;
+    if (m == m2) return ObjectBusy;   /* Win11 26100: a matrix times itself is the object in use */
+    if (!order_ok(order)) return InvalidParameter;
     apply(*m, *m2, order);
     return Ok;
 }

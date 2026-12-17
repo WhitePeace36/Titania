@@ -197,8 +197,9 @@ template <class C> int to_int(const C *s)
  * hex digits (the sign does not apply to hex) */
 template <class C> BOOL to_int64_ex(const C *s, DWORD flags, LONGLONG *out)
 {
-    if (out) *out = 0;   /* Win11 26100 zeroes output even on NULL/parse failure */
-    if (!s || !out) return FALSE;
+    if (!s) return FALSE;   /* Win11 26100: a NULL string leaves the output alone (StrToIntEx still zeroes it) */
+    if (out) *out = 0;      /* ...but a parse failure zeroes it */
+    if (!out) return FALSE;
     while (*s == ' ' || *s == '\t' || *s == '\n') s++;
     bool neg = false;
     if (*s == '-' || *s == '+') { neg = *s == '-'; s++; }

@@ -198,6 +198,11 @@ static WINAPI COLORREF tt_GetPixel(HDC h, int x, int y)
     if (px < dc->vis.left || py < dc->vis.top || px >= dc->vis.right || py >= dc->vis.bottom) return 0xFFFFFFFF;
     px += dc->origin.x; py += dc->origin.y;
     if (px < 0 || py < 0 || px >= dc->surface->w || py >= dc->surface->h) return 0xFFFFFFFF;
+    /* outside the clipping region: CLR_INVALID (documented; bug: read through the clip). As gdi_clip_region, per point */
+    int cx = px - dc->origin.x, cy = py - dc->origin.y;
+    if ((dc->visrgn && !pixman_region32_contains_point(dc->visrgn, px, py, nullptr)) ||
+        (dc->s.clip && !pixman_region32_contains_point(&dc->s.clip->r, cx, cy, nullptr)) ||
+        (dc->s.meta && !pixman_region32_contains_point(&dc->s.meta->r, cx, cy, nullptr))) return 0xFFFFFFFF;
     uint32_t v; bitmap_to32(dc->surface, px, py, 1, 1, &v, 1);
     return gdi_colorref(v);
 }

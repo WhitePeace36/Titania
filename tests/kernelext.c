@@ -347,7 +347,8 @@ static void test_nls(void)
     CHECK(LocaleNameToLCID(L"en-DE", 0) == LOCALE_CUSTOM_UNSPECIFIED);       /* valid name without an LCID */
     CHECK(LocaleNameToLCID(L"", 0) == LOCALE_INVARIANT && LocaleNameToLCID(NULL, 0) == user);
     SetLastError(0xdeadbeef);
-    CHECK(LocaleNameToLCID(L"xx-YY", 0) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(LocaleNameToLCID(L"zzzz", 0) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(LocaleNameToLCID(L"xx-YY", 0) == 0x1000);   /* well-formed: a transient custom locale (Win11 26100) */
     SetLastError(0xdeadbeef);
     CHECK(LocaleNameToLCID(L"de_DE", 0) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
     SetLastError(0xdeadbeef);
@@ -365,7 +366,7 @@ static void test_nls(void)
     SetLastError(0xdeadbeef);
     CHECK(LCIDToLocaleName(0x1000, b, 128, 0) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
     CHECK(IsValidLocale(0x0407, LCID_SUPPORTED) && IsValidLocale(0x0411, LCID_INSTALLED) && !IsValidLocale(0x0fff, LCID_SUPPORTED));
-    CHECK(IsValidLocaleName(L"fr-CA") && IsValidLocaleName(L"") && !IsValidLocaleName(L"xx-YY") && !IsValidLocaleName(NULL));
+    CHECK(IsValidLocaleName(L"fr-CA") && IsValidLocaleName(L"") && IsValidLocaleName(L"xx-YY") && !IsValidLocaleName(L"zzzz") && !IsValidLocaleName(NULL));
     CHECK(ResolveLocaleName(L"de", b, 128) && !wcscmp(b, L"de-DE"));
     CHECK(ResolveLocaleName(L"fr-FR", b, 128) && !wcscmp(b, L"fr-FR"));
     CHECK(ConvertDefaultLocale(LOCALE_USER_DEFAULT) == user && ConvertDefaultLocale(0x0007) == 0x0407 && ConvertDefaultLocale(0x0c07) == 0x0c07);
@@ -433,7 +434,8 @@ static void test_nls(void)
     CHECK(GetTimeFormatEx(L"en-US", TIME_NOSECONDS, &st, NULL, b, 128) && !wcscmp(b, L"1:05 PM"));
     CHECK(GetTimeFormatEx(L"en-US", TIME_NOTIMEMARKER, &st, NULL, b, 128) && !wcscmp(b, L"1:05:09"));
     SetLastError(0xdeadbeef);
-    CHECK(GetDateFormatEx(L"xx-YY", 0, &st, NULL, b, 128, NULL) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(GetDateFormatEx(L"zzzz", 0, &st, NULL, b, 128, NULL) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(GetDateFormatEx(L"xx-YY", 0, &st, NULL, b, 128, NULL) > 0);
 
     /* CompareString: linguistic, not ordinal */
     CHECK(cmpw(L"en-US", 0, L"a", L"B") == CSTR_LESS_THAN);          /* ordinal: 'B' < 'a' */

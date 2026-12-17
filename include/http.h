@@ -122,6 +122,7 @@ void tt_ws_free(tt_ws_conn *c);
 int tt_http_query(tt_http_req *r, DWORD level, const char *custom, DWORD *index, std::string &out);
 bool tt_http_parse_date(const char *s, tt_systemtime *st);
 void tt_http_parse_time_api(const char *s, tt_systemtime *st);   /* never fails; see http.cpp */
+bool tt_http_lone_word(const char *s, size_t *len = nullptr);   /* "garbage", " Fri, ": one word of letters */
 void tt_http_format_date(const tt_systemtime *st, char out[64]);
 /* add/replace request headers from "Name: value\r\n..." with HTTP_ADDREQ_FLAG_* semantics; 0: ok, 1: syntax, 2: ADD_IF_NEW exists, 3: REPLACE missing */
 /* keep_trailing: WinHTTP sends a value's trailing blanks as given (WinINet drops them, Win11 26100) */

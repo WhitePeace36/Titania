@@ -43,6 +43,10 @@ static bool paint_for_brush(gdi_dc *dc, HGDIOBJ hb, gdi_paint *p)
         *p = gdi_paint(); p->color = gdi_pixel(gsc ? gsc((int)(uintptr_t)hb - 1) : 0xFFFFFF); p->rop2 = 13;
         return true;
     }
+    /* Windows selects the brush in and back out: a selected brush deleted meanwhile goes with the first step, the
+     * second one then fails and the brush stays selected */
+    gdi_obj *cur = gdi_get(dc->s.brush), *nb = hb ? gdi_get(hb, G_BRUSH) : nullptr;
+    if (cur && cur->doomed && nb && nb != cur) { nb->selected++; dc->s.brush = nb->handle; deselect(cur); }
     HGDIOBJ old = dc->s.brush; int rop = dc->s.rop2;
     if (hb) dc->s.brush = hb;
     dc->s.rop2 = 13;

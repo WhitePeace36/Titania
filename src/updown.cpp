@@ -256,11 +256,11 @@ HWND set_buddy(updown *u, HWND bud)
     return old;
 }
 
-int get_pos(updown *u, BOOL *err)
+int get_pos(updown *u, BOOL *err, bool clamp)
 {
     bool ok = get_buddy_int(u);
     int v = u->cur;
-    if (!in_bounds(u, v)) { v = clamp_val(u, v); ok = false; }
+    if (!in_bounds(u, v)) { if (clamp) v = clamp_val(u, v); ok = false; }
     if (err) *err = !ok;
     return v;
 }
@@ -379,13 +379,13 @@ LRESULT WINAPI updown_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x0400 + 106: return (LRESULT)u->buddy;              /* UDM_GETBUDDY */
     case 0x0400 + 105: return (LRESULT)set_buddy(u, (HWND)wp); /* UDM_SETBUDDY */
-    case 0x0400 + 104: { BOOL err; int p = get_pos(u, &err); return (LRESULT)(DWORD)UI_MAKELONG(p, err); }   /* UDM_GETPOS */
+    case 0x0400 + 104: { BOOL err; int p = get_pos(u, &err, true); return (LRESULT)(DWORD)UI_MAKELONG(p, err); }   /* UDM_GETPOS */
     case 0x0400 + 103: return set_pos(u, (short)UI_LOWORD(lp));   /* UDM_SETPOS */
     case 0x0400 + 102: return (LRESULT)(DWORD)UI_MAKELONG(u->hi, u->lo);   /* UDM_GETRANGE: LOWORD upper, HIWORD lower */
     case 0x0400 + 101: u->hi = (short)UI_LOWORD(lp); u->lo = (short)UI_HIWORD(lp); return 0;   /* UDM_SETRANGE */
     case 0x0400 + 112: if (wp) *(int *)wp = u->lo; if (lp) *(int *)lp = u->hi; return 0;    /* UDM_GETRANGE32 */
     case 0x0400 + 111: u->lo = (int)wp; u->hi = (int)lp; return 0;                         /* UDM_SETRANGE32 */
-    case 0x0400 + 114: return get_pos(u, (BOOL *)lp);    /* UDM_GETPOS32 */
+    case 0x0400 + 114: return get_pos(u, (BOOL *)lp, false);   /* UDM_GETPOS32: unlike UDM_GETPOS, Windows does not clamp to a range set later */
     case 0x0400 + 113: return set_pos(u, (int)lp);       /* UDM_SETPOS32 */
     case 0x2005: { bool o = u->unicode; u->unicode = wp != 0; return o; }
     case 0x2006: return u->unicode;

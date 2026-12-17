@@ -2419,15 +2419,16 @@ static WINAPI BOOL tt_CryptDecodeObject(DWORD enc, const char *type, const BYTE 
 /* ================================================================== OID information */
 namespace {
 struct oid_info_row { const char *oid; const char *name; DWORD group; DWORD algid; DWORD extra[2]; };
-/* groups: 1 hash, 2 encrypt, 3 public key, 4 signature, 5 RDN attribute, 6 extension/attribute, 7 enhanced key usage, 8 policy */
+/* algid 0xffffffff: CALG_OID_INFO_CNG_ONLY (SHA-2, AES, ECDSA, as Windows lists them).
+ * groups: 1 hash, 2 encrypt, 3 public key, 4 signature, 5 RDN attribute, 6 extension/attribute, 7 enhanced key usage, 8 policy */
 const oid_info_row oid_table[] = {
     { "1.2.840.113549.2.5", "md5", 1, 0x8003, { 0, 0 } }, { "1.3.14.3.2.26", "sha1", 1, 0x8004, { 0, 0 } },
     { "2.16.840.1.101.3.4.2.1", "sha256", 1, 0xffffffff, { 0, 0 } }, { "2.16.840.1.101.3.4.2.2", "sha384", 1, 0xffffffff, { 0, 0 } },
     { "2.16.840.1.101.3.4.2.3", "sha512", 1, 0xffffffff, { 0, 0 } }, { "1.2.840.113549.2.2", "md2", 1, 0x8001, { 0, 0 } },
     { "1.2.840.113549.2.4", "md4", 1, 0x8002, { 0, 0 } }, { "1.3.14.3.2.18", "sha", 1, 0x8004, { 0, 0 } },
     { "1.2.840.113549.3.4", "rc4", 2, 0x6801, { 0, 0 } }, { "1.2.840.113549.3.2", "rc2", 2, 0x6602, { 0, 0 } }, { "1.3.14.3.2.7", "des", 2, 0x6601, { 0, 0 } },
-    { "1.2.840.113549.3.7", "3des", 2, 0x6603, { 0, 0 } }, { "2.16.840.1.101.3.4.1.2", "aes128", 2, 0x660e, { 0, 0 } },
-    { "2.16.840.1.101.3.4.1.22", "aes192", 2, 0x660f, { 0, 0 } }, { "2.16.840.1.101.3.4.1.42", "aes256", 2, 0x6610, { 0, 0 } },
+    { "1.2.840.113549.3.7", "3des", 2, 0x6603, { 0, 0 } }, { "2.16.840.1.101.3.4.1.2", "aes128", 2, 0xffffffff, { 0, 0 } },
+    { "2.16.840.1.101.3.4.1.22", "aes192", 2, 0xffffffff, { 0, 0 } }, { "2.16.840.1.101.3.4.1.42", "aes256", 2, 0xffffffff, { 0, 0 } },
     { "1.2.840.113549.1.9.16.3.6", "CMS3DESwrap", 2, 0x6603, { 0, 0 } }, { "1.2.840.113549.1.9.16.3.7", "CMSRC2wrap", 2, 0x6602, { 0, 0 } },
     { "1.2.840.113549.1.1.1", "RSA", 3, 0xa400, { 0, 0 } }, { "1.2.840.10040.4.1", "DSA", 3, 0x2200, { 0, 0 } },
     { "1.2.840.10046.2.1", "DH", 3, 0xaa01, { 0, 0 } }, { "1.2.840.113549.1.3.1", "DH", 3, 0xaa01, { 0, 0 } },
@@ -2435,8 +2436,8 @@ const oid_info_row oid_table[] = {
     { "1.3.14.3.2.22", "RSA_KEYX", 3, 0xa400, { 0, 0 } }, { "2.16.840.1.101.2.1.1.20", "mosaicKMandUpdSig", 3, 0x2200, { 0, 0 } },
     { "1.2.840.10045.2.1", "ECC", 3, 0xfffffffe, { 0, 0 } }, { "1.2.840.113549.1.1.10", "RSASSA-PSS", 3, 0xa400, { 0, 0 } },
     { "1.2.840.113549.1.1.4", "md5RSA", 4, 0x8003, { 0x2400, 0 } }, { "1.2.840.113549.1.1.5", "sha1RSA", 4, 0x8004, { 0x2400, 0 } },
-    { "1.2.840.113549.1.1.11", "sha256RSA", 4, 0x800c, { 0x2400, 0 } }, { "1.2.840.113549.1.1.12", "sha384RSA", 4, 0x800d, { 0x2400, 0 } },
-    { "1.2.840.113549.1.1.13", "sha512RSA", 4, 0x800e, { 0x2400, 0 } }, { "1.2.840.113549.1.1.2", "md2RSA", 4, 0x8001, { 0x2400, 0 } },
+    { "1.2.840.113549.1.1.11", "sha256RSA", 4, 0xffffffff, { 0x2400, 0 } }, { "1.2.840.113549.1.1.12", "sha384RSA", 4, 0xffffffff, { 0x2400, 0 } },
+    { "1.2.840.113549.1.1.13", "sha512RSA", 4, 0xffffffff, { 0x2400, 0 } }, { "1.2.840.113549.1.1.2", "md2RSA", 4, 0x8001, { 0x2400, 0 } },
     { "1.2.840.113549.1.1.3", "md4RSA", 4, 0x8002, { 0x2400, 0 } }, { "1.3.14.3.2.2", "md4RSA", 4, 0x8002, { 0x2400, 0 } },
     { "1.3.14.3.2.3", "md5RSA", 4, 0x8003, { 0x2400, 0 } }, { "1.3.14.3.2.4", "md4RSA", 4, 0x8002, { 0x2400, 0 } },
     { "1.3.14.3.2.13", "shaDSA", 4, 0x8004, { 0x2200, 0 } }, { "1.3.14.3.2.15", "shaRSA", 4, 0x8004, { 0x2400, 0 } },
@@ -2489,6 +2490,9 @@ const EVP_MD *md_of_oid(const char *oid)
     if (!strcmp(oid, "2.16.840.1.101.3.4.2.2")) return EVP_sha384();
     if (!strcmp(oid, "2.16.840.1.101.3.4.2.3")) return EVP_sha512();
     if (!strcmp(oid, "1.2.840.10045.4.1")) return EVP_sha1();
+    if (!strcmp(oid, "1.2.840.113549.1.1.11")) return EVP_sha256();
+    if (!strcmp(oid, "1.2.840.113549.1.1.12")) return EVP_sha384();
+    if (!strcmp(oid, "1.2.840.113549.1.1.13")) return EVP_sha512();
     if (!strcmp(oid, "1.2.840.10045.4.3.2")) return EVP_sha256();
     if (!strcmp(oid, "1.2.840.10045.4.3.3")) return EVP_sha384();
     if (!strcmp(oid, "1.2.840.10045.4.3.4")) return EVP_sha512();
@@ -2545,21 +2549,22 @@ void oid_init()
         if (r.group == 4) {
             if (r.algid == 0xffffffff) {
                 if (!strcmp(r.oid, "1.2.840.10045.4.1")) cng = "SHA1";
-                else if (!strcmp(r.oid, "1.2.840.10045.4.3.2")) cng = "SHA256";
-                else if (!strcmp(r.oid, "1.2.840.10045.4.3.3")) cng = "SHA384";
-                else if (!strcmp(r.oid, "1.2.840.10045.4.3.4")) cng = "SHA512";
-                cng2 = "CryptOIDInfoECCParameters";
+                else if (!strcmp(r.oid, "1.2.840.10045.4.3.2") || !strcmp(r.oid, "1.2.840.113549.1.1.11")) cng = "SHA256";
+                else if (!strcmp(r.oid, "1.2.840.10045.4.3.3") || !strcmp(r.oid, "1.2.840.113549.1.1.12")) cng = "SHA384";
+                else if (!strcmp(r.oid, "1.2.840.10045.4.3.4") || !strcmp(r.oid, "1.2.840.113549.1.1.13")) cng = "SHA512";
+                cng2 = r.extra[0] == 0x2400 ? "RSA" : "CryptOIDInfoECCParameters";
             } else {
                 cng = cng_of(r.algid);
                 cng2 = cng_of(r.extra[0]);
             }
             e->extra[0] = r.extra[0]; e->extra[1] = r.extra[1];
-            e->info.ExtraInfo.cbData = 8;
+            e->info.ExtraInfo.cbData = r.extra[0] == 0x2400 ? 4 : 8;   /* RSA: { CALG_RSA_SIGN } alone (Win11 26100) */
             e->info.ExtraInfo.pbData = (BYTE *)e->extra;
         } else if (r.group <= 3) {
             if (r.algid == 0xfffffffe) { cng = "CryptOIDInfoECCParameters"; cng2 = ""; }
             else if (r.algid == 0xffffffff) {
-                if (!strcmp(r.oid, "2.16.840.1.101.3.4.2.1")) cng = "SHA256";
+                if (!strncmp(r.oid, "2.16.840.1.101.3.4.1.", 21)) cng = "AES";
+                else if (!strcmp(r.oid, "2.16.840.1.101.3.4.2.1")) cng = "SHA256";
                 else if (!strcmp(r.oid, "2.16.840.1.101.3.4.2.2")) cng = "SHA384";
                 else if (!strcmp(r.oid, "2.16.840.1.101.3.4.2.3")) cng = "SHA512";
             } else cng = cng_of(r.algid);
@@ -2585,7 +2590,7 @@ static WINAPI const OID_INFO_ *tt_CryptFindOIDInfo(DWORD keytype, void *key, DWO
         case 1: m = key && !strcmp((const char *)key, e.info.pszOID); break;                       /* CRYPT_OID_INFO_OID_KEY */
         case 2: m = key && e.info.pwszName && !cr::wicmp((const WCHAR *)key, e.info.pwszName); break; /* NAME_KEY */
         case 3: { DWORD a = *(const DWORD *)key;
-                  m = e.info.dwGroupId >= 1 && e.info.dwGroupId <= 3 && a && a != 0xffffffffu && a != 0xfffffffeu && a == e.info.Algid; break; } /* ALGID_KEY */
+                  m = e.info.dwGroupId >= 1 && e.info.dwGroupId <= 4 && a && a != 0xffffffffu && a != 0xfffffffeu && a == e.info.Algid; break; } /* ALGID_KEY */
         case 4: m = key && ((const DWORD *)key)[0] == e.info.Algid && e.info.ExtraInfo.cbData >= 4 &&
                     memcmp(e.info.ExtraInfo.pbData, (const DWORD *)key + 1, 4) == 0; break;         /* SIGN_KEY */
         case 5: m = key && e.info.pwszCNGAlgid && !cr::wicmp((const WCHAR *)key, e.info.pwszCNGAlgid); break; /* CNG_ALGID_KEY */
@@ -2744,12 +2749,12 @@ bool needs_quotes(const std::vector<WCHAR> &w)
 void append_str(std::vector<WCHAR> &o, const char *s) { while (*s) o.push_back((WCHAR)*s++); }
 }
 namespace cr {
-std::vector<WCHAR> name_to_str(const BLOB &name, DWORD type)
+std::vector<WCHAR> name_to_str(const BLOB &name, DWORD type, DWORD *decode_err)
 {
     std::vector<WCHAR> o;
-    DWORD err;
+    DWORD err = 0;
     NAME_INFO *ni = name.pbData ? (NAME_INFO *)decode_alloc(x509_type(7), name.pbData, name.cbData, &err) : nullptr;
-    if (!ni) return o;
+    if (!ni) { if (decode_err) *decode_err = err; return o; }
     DWORD fmt = type & 0xFFFF;
     const char *sep = (type & STR_SEMICOLON) ? "; " : (type & STR_CRLF) ? "\r\n" : ", ";
     const char *plus = (type & STR_NO_PLUS) ? " " : " + ";
@@ -2801,8 +2806,10 @@ static DWORD out_astr(const std::vector<WCHAR> &s, char *out, DWORD cch)
 static std::vector<WCHAR> name_text(DWORD enc, const BLOB *name, DWORD type)
 {
     if ((enc & 0xFFFF) != 1 /* X509_ASN_ENCODING */) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return {}; }
-    tt_set_last_error(0);
-    return name ? name_to_str(*name, type) : std::vector<WCHAR>();
+    DWORD err = 0;   /* a blob that does not decode: the empty string and the decoder's error (Win11 26100) */
+    std::vector<WCHAR> s = name ? name_to_str(*name, type, &err) : std::vector<WCHAR>();
+    tt_set_last_error(err);
+    return s;
 }
 static WINAPI DWORD tt_CertNameToStrW(DWORD enc, const BLOB *name, DWORD type, WCHAR *out, DWORD cch)
 {
@@ -2860,7 +2867,7 @@ static BOOL str_to_name(DWORD enc, const WCHAR *x500, DWORD type, BYTE *out, DWO
     if (err_at) *err_at = nullptr;
     if (!x500 || !len) return fail(ERROR_INVALID_PARAMETER);
     DWORD fmt = type & 0xFFFF;
-    if (fmt == STR_SIMPLE) return fail(E_INVALIDARG_);   /* Win11 26100: CERT_SIMPLE_NAME_STR cannot be parsed back */
+    if (fmt == STR_SIMPLE && *x500) return fail(E_INVALIDARG_);   /* Win11 26100: CERT_SIMPLE_NAME_STR cannot be parsed back (but "" is an empty name) */
     struct item { std::string oid; std::vector<WCHAR> val; bool plus; bool quoted; };
     std::vector<item> items;
     const WCHAR *p = x500;
@@ -2872,7 +2879,7 @@ static BOOL str_to_name(DWORD enc, const WCHAR *x500, DWORD type, BYTE *out, DWO
     };
     bool plus_next = false;
     while (*p) {
-        while (*p == ' ' || *p == '\t' || (*p && is_sep(*p) && !items.empty())) p++;
+        while (*p == ' ' || *p == '\t') p++;   /* a second separator ("CN=a,,O=b") is an empty key: an error there */
         if (!*p) break;
         const WCHAR *ks = p;
         std::vector<WCHAR> key;
@@ -2895,9 +2902,9 @@ static BOOL str_to_name(DWORD enc, const WCHAR *x500, DWORD type, BYTE *out, DWO
         std::vector<WCHAR> val;
         bool quoted = *p == '"' && !(type & STR_NO_QUOTING);
         if (quoted) {
-            p++;
+            const WCHAR *qs = p++;
             for (;;) {
-                if (!*p) { if (err_at) *err_at = p; return fail(E_INVALID_X500); }
+                if (!*p) { if (err_at) *err_at = qs; return fail(E_INVALID_X500); }   /* unterminated: at the opening quote */
                 if (*p == '"') { if (p[1] == '"') { val.push_back('"'); p += 2; continue; } p++; break; }
                 val.push_back(*p++);
             }

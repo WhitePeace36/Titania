@@ -483,7 +483,7 @@ static void test_bcrypt_pseudo(void)
     /* single-use hash: finished is finished */
     CHECK(BCryptCreateHash(BCRYPT_SHA1_ALG_HANDLE, &hh, NULL, 0, NULL, 0, 0) == 0);
     CHECK(BCryptHashData(hh, (UCHAR *)"test", 5, 0) == 0 && BCryptFinishHash(hh, h, 20, 0) == 0);
-    CHECK(BCryptHashData(hh, (UCHAR *)"test", 5, 0) == STATUS_INVALID_PARAMETER);
+    CHECK(BCryptHashData(hh, (UCHAR *)"test", 5, 0) == STATUS_INVALID_HANDLE);   /* Win11 26100 */
     BCryptDestroyHash(hh);
     /* BCryptGenRandom: an RNG provider, its pseudo-handle, or BCRYPT_USE_SYSTEM_PREFERRED_RNG */
     CHECK(BCryptGenRandom(NULL, rnd, sizeof rnd, 0) == STATUS_INVALID_HANDLE);

@@ -515,8 +515,9 @@ static NTSTATUS_ open_alg(void **out, const WCHAR *id, const WCHAR *impl, ULONG 
     if (!d) { std::string u = n; for (auto &c : u) c = (char)toupper((unsigned char)c); d = alg_find(u); }
     if (!d) return ST_NOT_FOUND;
     if (flags & ~(0x8u | 0x20u | 0x40u)) return ST_INVALID_PARAMETER;   /* after the name: Win11 ECDSA_P999 + bad flags -> NOT_FOUND */
+    if ((flags & 0x8) && d->cls == CLS_KDF) return ST_INVALID_PARAMETER;   /* Win11 26100: HMAC flag on a KDF (HKDF) */
     if ((flags & 0x8) && d->cls != CLS_HASH && strcmp(d->name, "AES")) return ST_NOT_SUPPORTED;   /* HMAC flag on a non-hash (Windows takes it for AES, where it means nothing) */
-    if ((flags & 0x20) && d->cls != CLS_HASH) return ST_NOT_SUPPORTED;  /* BCRYPT_HASH_REUSABLE_FLAG on a non-hash */
+    if ((flags & 0x20) && d->cls != CLS_HASH) return ST_INVALID_PARAMETER;  /* Win11 26100: BCRYPT_HASH_REUSABLE_FLAG on a non-hash (AES, RNG) */
     if ((flags & 0x8) && (d->hash == H_AES_CMAC || d->hash == H_AES_GMAC)) return ST_NOT_SUPPORTED;
     cng_alg *a = alg_new(d, flags);
     publish(a, MAGIC_ALG);
@@ -592,7 +593,7 @@ static WINAPI NTSTATUS_ tt_BCryptCreateHash(void *alg, void **out, BYTE *obj, UL
 }
 static NTSTATUS_ hash_update(cng_hash *x, const BYTE *in, ULONG n)
 {
-    if (x->done) return ST_INVALID_PARAMETER;   /* a finished single-use hash */
+    if (x->done) return ST_INVALID_HANDLE;   /* Win11 26100: a finished single-use hash, before the arguments */
     if (n && (!in || !tt_mem_readable(in, n))) return ST_INVALID_PARAMETER;
     if (!n) return ST_OK;
     if (x->mac) return x->mac_started && EVP_MAC_update(x->mac, in, n) ? ST_OK : ST_INVALID_PARAMETER;
@@ -608,8 +609,8 @@ static WINAPI NTSTATUS_ tt_BCryptHashData(void *h, BYTE *in, ULONG n, ULONG flag
 }
 static NTSTATUS_ hash_finish(cng_hash *x, BYTE *out, ULONG cb)
 {
+    if (x->done) return ST_INVALID_HANDLE;
     if (!out || cb != x->size() || (cb && !tt_mem_writable(out, cb))) return ST_INVALID_PARAMETER;
-    if (x->done) return ST_INVALID_PARAMETER;
     bool ok;
     if (x->mac) { size_t l = 0; ok = x->mac_started && EVP_MAC_final(x->mac, out, &l, cb); }
     else if (x->d->hash == H_AES_GMAC) ok = false;

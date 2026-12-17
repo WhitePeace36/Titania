@@ -281,7 +281,7 @@ static void test_shlwapi(void)
     CHECK(pMatch(L"ab", L"a?"), "PathMatchSpecW ab vs a?");
     CHECK(!pMatch(L"abc", L"a?"), "PathMatchSpecW abc vs a?");
 
-    /* StrToIntExW / StrToInt64ExW zero output on failure/NULL */
+    /* StrToIntExW zeroes output on failure/NULL; StrToInt64ExW only on failure (Win11 26100) */
     int iv = 0x55AA55AA;
     CHECK(!pStrInt(L"abc", 0, &iv) && iv == 0, "StrToIntExW alpha zeroes");
     iv = 0x55AA55AA;
@@ -291,7 +291,7 @@ static void test_shlwapi(void)
     iv = 0x55AA55AA;
     CHECK(!pStrInt(L"0x", 1 /* STIF_SUPPORT_HEX */, &iv) && iv == 0, "StrToIntExW 0x zeroes");
     LONGLONG ll = 0x123456789LL;
-    CHECK(!pStrInt64(NULL, 0, &ll) && ll == 0, "StrToInt64ExW NULL zeroes");
+    CHECK(!pStrInt64(NULL, 0, &ll) && ll == 0x123456789LL, "StrToInt64ExW NULL leaves output (Win11 26100)");
 }
 
 int main(void)

@@ -2181,6 +2181,8 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
         ((addr && !(type & MEM_RESERVE)) ? !tt_valid_protect_prot(prot) : !tt_valid_alloc_prot(prot))) {
         *err = (ERROR_INVALID_PARAMETER); return NULL;
     }
+    /* MEM_RESET ignores flProtect, but it must be a valid protection (documented; Win11 26100) */
+    if ((type & MEM_RESET) && !tt_valid_alloc_prot(prot)) { *err = ERROR_INVALID_PARAMETER; return NULL; }
     /* PAGE_GUARD goes with an access: not with PAGE_NOACCESS (Windows: ERROR_INVALID_PARAMETER) */
     if ((type & MEM_COMMIT) && (prot & 0x100) && (prot & 0xFF) == 0x01) { *err = (ERROR_INVALID_PARAMETER); return NULL; }
     /* Reject unknown allocation type bits, zero/no-op type, or MEM_RESET/MEM_RESET_UNDO combined with other flags. */

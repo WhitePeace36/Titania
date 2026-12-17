@@ -99,7 +99,8 @@ void init_thumb(trackbar *t)
     update_thumb(t);
 }
 void redraw(trackbar *t) { update_thumb(t); invalidate(t->hwnd); }
-void clamp(trackbar *t) { if (t->pos < t->lo) t->pos = t->lo; if (t->pos > t->hi) t->pos = t->hi; }
+/* max first, then min: with an inverted range (lo > hi) Windows leaves the thumb at lo */
+void clamp(trackbar *t) { if (t->pos > t->hi) t->pos = t->hi; if (t->pos < t->lo) t->pos = t->lo; }
 
 LONG place_to_pos(trackbar *t, int place)
 {

@@ -1966,6 +1966,13 @@ void seed_defaults()
                 set_sz(walk(k, v, true), u"", c.cmd);
         }
     }
+    /* the shell link class's ProgID (HKCR\lnkfile\CLSID -> CLSID_ShellLink), which CLSIDFromProgID("lnkfile") finds
+     * on Windows. Once, where missing. */
+    if (!has(tk, u"LinkProgId")) {
+        set_dword(tk, u"LinkProgId", 1);
+        Key *c = walk(m, u"Software\\Classes\\lnkfile\\CLSID", true);
+        if (!has(c, u"")) set_sz(c, u"", "{00021401-0000-0000-C000-000000000046}");
+    }
     /* the OLE Automation type library (stdole2.tlb, src/builtin_programs.cpp) as Windows registers it: TypeLib is shared
      * by both views (win32: SysWOW64, win64: system32); its dispinterfaces in both views' Interface keys go through
      * IDispatch (PSDispatch). Type libraries that import stdole2 find OLE_COLOR, IFontDisp, ... through it. Values

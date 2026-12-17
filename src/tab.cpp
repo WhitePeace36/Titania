@@ -6,7 +6,7 @@
  *    application data (TCM_SETITEMEXTRA bytes, lParam by default).
  *  - Selection and focus: TCM_SETCURSEL (no notifications), TCM_SETCURFOCUS (TCN_SELCHANGING, which
  *    may refuse, then TCN_SELCHANGE, unless TCS_BUTTONS), TCM_GETCURSEL / GETCURFOCUS, DESELECTALL,
- *    HIGHLIGHTITEM; the first item inserted is selected as on Windows.
+ *    HIGHLIGHTITEM; the first item inserted (outside TCS_BUTTONS: any inserted while nothing has the focus) is selected.
  *  - Layout: tab width from the text, the image and the padding (TCM_SETPADDING), the minimum width
  *    (TCM_SETMINTABWIDTH), TCS_FIXEDWIDTH with TCM_SETITEMSIZE, multi-line rows (TCS_MULTILINE,
  *    evened out unless TCS_RAGGEDRIGHT), TCS_BUTTONS / TCS_FLATBUTTONS, TCS_BOTTOM;
@@ -337,8 +337,11 @@ int insert(tabctl *t, int at, const TCITEM_ *ti, bool ansi)
     it.extra.assign(t->extra, 0);
     if ((ti->mask & TCIF_PARAM) && t->extra > 0) memcpy(it.extra.data(), &ti->lParam, t->extra);   /* the extra bytes follow iImage */
     t->items.insert(t->items.begin() + at, it);
-    if (t->items.size() == 1) { t->sel = 0; t->items[0].state |= TCIS_BUTTONPRESSED; }
-    else if (at <= t->sel) t->sel++;
+    if (at <= t->sel) t->sel++;
+    /* Windows focuses a new item while nothing has the focus, which selects it outside TCS_BUTTONS */
+    if (t->items.size() == 1 || (t->focus == -1 && t->sel == -1 && !(tc_style(t) & TCS_BUTTONS))) {
+        t->sel = at; t->items[(size_t)at].state |= TCIS_BUTTONPRESSED;
+    }
     set_bounds(t);
     tip_sync(t);
     redraw(t);

@@ -27,6 +27,9 @@
 #ifndef STATUS_NOT_SUPPORTED
 #define STATUS_NOT_SUPPORTED ((NTSTATUS)0xC00000BBu)
 #endif
+#ifndef STATUS_INVALID_PARAMETER
+#define STATUS_INVALID_PARAMETER ((NTSTATUS)0xC000000Du)
+#endif
 #ifndef CRYPT_DEFAULT_CONTAINER_OPTIONAL
 #define CRYPT_DEFAULT_CONTAINER_OPTIONAL 0x00000080u
 #endif
@@ -774,7 +777,7 @@ static void test_crypt_acquire_context(void)
             CHECK(st != 0 && alg == NULL, "CR-7: BCryptOpenAlgorithmProvider error did not zero *out (%p)", alg);
             alg = (void *)(uintptr_t)0xDEADBEEF;
             st = pBOpen(&alg, L"AES", NULL, BCRYPT_HASH_REUSABLE_FLAG);
-            CHECK(st == STATUS_NOT_SUPPORTED && alg == NULL,
+            CHECK(st == STATUS_INVALID_PARAMETER && alg == NULL,   /* Win11 26100 */
                   "CR-7: BCryptOpenAlgorithmProvider(AES, REUSABLE)=0x%08lx out=%p", (unsigned long)st, alg);
             void *hh = (void *)(uintptr_t)0xDEADBEEF;
             st = pBHash((void *)(uintptr_t)0x123456, &hh, NULL, 0, NULL, 0, 0);

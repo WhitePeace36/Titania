@@ -163,14 +163,14 @@ static WINAPI char *tt_StrFormatByteSize64A(LONGLONG n, char *buf, UINT cap) { r
 static WINAPI char *tt_StrFormatByteSizeA(DWORD n, char *buf, UINT cap) { return to_ansi_size(byte_size_text(n, false), buf, cap); }
 static WINAPI WCHAR *tt_StrFormatKBSizeW(LONGLONG n, WCHAR *buf, UINT cap)
 {
-    /* rounded up to whole kilobytes; negative sizes above -1024 give "0 KB" */
-    long long k = n > 0 ? (long long)(((unsigned long long)n + 1023) / 1024) : (n + 1023) / 1024;
-    std::string digits = std::to_string(k < 0 ? -k : k);
+    /* Windows: signed (n + 1023) / 1024, wrapping near LLONG_MAX; a negative result is shown in parentheses */
+    long long k = (long long)((unsigned long long)n + 1023) / 1024;
+    std::string digits = std::to_string(k < 0 ? 0 - (unsigned long long)k : (unsigned long long)k);
     WCHAR sep = locale_sep(0x0F /* LOCALE_STHOUSAND */, ',');
     std::u16string s;
-    if (k < 0) s += u'-';
+    if (k < 0) s += u'(';
     for (size_t i = 0; i < digits.size(); i++) { s += (char16_t)digits[i]; if ((digits.size() - i - 1) % 3 == 0 && i + 1 < digits.size()) s += (char16_t)sep; }
-    s += u" KB";
+    s += k < 0 ? u") KB" : u" KB";
     return put_text(s, buf, cap, false);
 }
 
@@ -389,7 +389,10 @@ static WINAPI DWORD tt_ColorAdjustLuma(DWORD rgb, int n, BOOL scale)
 {
     if (!n) return rgb;
     WORD h, l, s; tt_ColorRGBToHLS(rgb, &h, &l, &s);
-    int nl = scale ? l + (n > 0 ? (240 - l) * n / 1000 : l * n / 1000) : l + n;
+    /* Windows: the scale branch blends towards 241 (HLSMAX + 1) or 0 unclamped; the absolute branch adds n/1000 of 240 and clamps */
+    if (scale) return tt_ColorHLSToRGB(h, (WORD)(n > 0 ? ((int64_t)l * (1000 - (int64_t)n) + 241 * (int64_t)n) / 1000
+                                                       : (int64_t)l * ((int64_t)n + 1000) / 1000), s);
+    int64_t nl = l + (int64_t)n * 240 / 1000;
     if (nl < 0) nl = 0; if (nl > 240) nl = 240;
     return tt_ColorHLSToRGB(h, (WORD)nl, s);
 }

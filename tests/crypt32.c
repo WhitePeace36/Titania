@@ -460,7 +460,7 @@ static void test_extensions_asn1(void)
 static void test_oid_info(void)
 {
     PCCRYPT_OID_INFO oi = CryptFindOIDInfo(CRYPT_OID_INFO_OID_KEY, (void *)szOID_RSA_SHA256RSA, 0);
-    CHECK(oi && oi->dwGroupId == CRYPT_SIGN_ALG_OID_GROUP_ID && oi->Algid == CALG_SHA_256 && !wcscmp(oi->pwszName, L"sha256RSA") && !wcscmp(oi->pwszCNGAlgid, L"SHA256"));
+    CHECK(oi && oi->dwGroupId == CRYPT_SIGN_ALG_OID_GROUP_ID && oi->Algid == CALG_OID_INFO_CNG_ONLY && oi->ExtraInfo.cbData == 4 && !wcscmp(oi->pwszName, L"sha256RSA") && !wcscmp(oi->pwszCNGAlgid, L"SHA256"));
     DWORD alg = CALG_SHA1;
     oi = CryptFindOIDInfo(CRYPT_OID_INFO_ALGID_KEY, &alg, CRYPT_HASH_ALG_OID_GROUP_ID);
     CHECK(oi && !strcmp(oi->pszOID, szOID_OIWSEC_sha1));

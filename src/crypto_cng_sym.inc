@@ -572,9 +572,15 @@ NTSTATUS_ sym_crypt(cng_key *k, bool enc, BYTE *in, ULONG cbin, void *pad, BYTE 
         return ST_INVALID_PARAMETER;
     }
     if (auth) { if (NTSTATUS_ st = check_auth_info(k, (auth_info *)pad, enc, flags)) return st; }
-    if (k->mode == MODE_ECB && iv) return ST_INVALID_PARAMETER;
-    if ((k->mode == MODE_CBC || k->mode == MODE_CFB) && iv && cbiv != bl) return ST_INVALID_PARAMETER;
-    if (iv && !cbiv && k->d->cipher != C_XTS) return ST_INVALID_PARAMETER;
+    /* Win11 26100 checks the IV and the input only when it works on data: a size query (no output) passes,
+     * and the size is set first */
+    auto bad_args = [&]() -> NTSTATUS_ {
+        if (iv && !cbiv && k->d->cipher != C_XTS) return ST_INVALID_PARAMETER;
+        if (iv && cbiv != bl && (k->mode == MODE_CBC || k->mode == MODE_CFB || k->mode == MODE_ECB)) return ST_INVALID_BUFFER_SIZE;
+        if (k->mode == MODE_ECB && iv) return ST_INVALID_PARAMETER;
+        if (!auth && !in) return ST_INVALID_PARAMETER;   /* no input, but an output buffer */
+        return ST_OK;
+    };
     /* authenticated modes: an empty message with an input buffer and no output buffer is a size query
      * and leaves the tag alone; with an output buffer, or with no input (GMAC), it makes or checks the
      * tag (bug: any non-NULL input skipped it, so decryption accepted a forged tag) */
@@ -584,12 +590,14 @@ NTSTATUS_ sym_crypt(cng_key *k, bool enc, BYTE *in, ULONG cbin, void *pad, BYTE 
         *res = need;
         if (auth && !cbin) { if (in && !out) return ST_OK; }
         else if (!out) return ST_OK;   /* the size */
+        if (NTSTATUS_ st = bad_args()) return st;
         if (out && cbout < need) return ST_BUFFER_TOO_SMALL;
         if (need && (!out || !tt_mem_writable(out, need))) return ST_INVALID_PARAMETER;
     } else {
         if (cbin % (padding ? bl : unit)) return ST_INVALID_BUFFER_SIZE;
         if (auth && !cbin) { if (in && !out) return ST_OK; }
         else if (!out) return ST_OK;
+        if (NTSTATUS_ st = bad_args()) return st;
         if (padding) { if (cbin < bl || (uint64_t)cbout + bl < cbin) return ST_BUFFER_TOO_SMALL; }
         else {
             if (out && cbout < cbin) return ST_BUFFER_TOO_SMALL;
@@ -633,6 +641,7 @@ NTSTATUS_ check_secret(const alg_desc *d, ULONG *cb)
     case C_XTS: return n == 32 || n == 64 ? ST_OK : ST_INVALID_PARAMETER;
     case C_CHACHA: return n == 32 ? ST_OK : ST_INVALID_PARAMETER;
     }
+    if (d->kdf == K_HKDF && !n) return ST_INVALID_PARAMETER;   /* Win11 26100: an HKDF key needs key material */
     if (d->cls == CLS_KDF) return n <= 2048 ? ST_OK : ST_INVALID_PARAMETER;
     return ST_NOT_SUPPORTED;
 }

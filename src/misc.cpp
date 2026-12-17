@@ -1241,7 +1241,7 @@ static bool guid_hex_u(const WCHAR *s, int n, uint32_t *out)
     *out = v;
     return true;
 }
-/* Win11 combase GUIDFromString writes each parsed field directly into *g without pre-zeroing */
+/* Win11 combase GUIDFromString writes each parsed field directly into *g without pre-zeroing (Data4: whole bytes only) */
 static bool guid_from_string_inplace(LPCWSTR s, GUID *g)
 {
     if (s[0] != '{') return false;
@@ -1256,12 +1256,12 @@ static bool guid_from_string_inplace(LPCWSTR s, GUID *g)
     g->d3 = (WORD)v;
     if (s[19] != '-') return false;
     for (int i = 0; i < 2; i++) {
-        if (!guid_hex_u(s + 20 + i * 2, 2, &v)) { g->d4[i] = (BYTE)v; return false; }
+        if (!guid_hex_u(s + 20 + i * 2, 2, &v)) return false;   /* a bad byte pair is not stored */
         g->d4[i] = (BYTE)v;
     }
     if (s[24] != '-') return false;
     for (int i = 0; i < 6; i++) {
-        if (!guid_hex_u(s + 25 + i * 2, 2, &v)) { g->d4[2 + i] = (BYTE)v; return false; }
+        if (!guid_hex_u(s + 25 + i * 2, 2, &v)) return false;
         g->d4[2 + i] = (BYTE)v;
     }
     return s[37] == '}' && s[38] == 0;

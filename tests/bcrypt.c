@@ -228,7 +228,7 @@ static void test_des_family(void)
     BYTE iv[8]; unhex("0001020304050607", iv);
     CHECK(!BCryptEncrypt(key, (UCHAR *)"\x00\x01\x02\x03\x04\x05\x06\x07", 8, NULL, iv, 8, buf, 8, &n, 0) && hexeq(iv, 8, "4eba739c998bcb60"));
     CHECK(!BCryptEncrypt(key, (UCHAR *)"\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f", 8, NULL, iv, 8, buf, 8, &n, 0) && hexeq(buf, 8, "2012c4745ee86610"));
-    CHECK(BCryptEncrypt(key, buf, 8, NULL, iv, 16, buf, 8, &n, 0) == STATUS_INVALID_PARAMETER);   /* the IV is one block */
+    CHECK(BCryptEncrypt(key, buf, 8, NULL, iv, 16, buf, 8, &n, 0) == STATUS_INVALID_BUFFER_SIZE);   /* the IV is one block (Win11 26100) */
     CHECK(alg_name_is(key, L"3DES"));
     BCryptDestroyKey(key);
     CHECK(BCryptGenerateSymmetricKey(BCRYPT_3DES_CBC_ALG_HANDLE, &key, NULL, 0, buf, 16, 0) == STATUS_INVALID_PARAMETER);
@@ -477,7 +477,7 @@ static void test_key_blobs(void)
     memcpy(kb.k, k, 24);
     CHECK(!BCryptImportKey(BCRYPT_3DES_ECB_ALG_HANDLE, NULL, BCRYPT_KEY_DATA_BLOB, &key, NULL, 0, (UCHAR *)&kb, sizeof kb, 0));
     BCryptDestroyKey(key);
-    CHECK(BCryptImportKey(BCRYPT_SHA256_ALG_HANDLE, NULL, BCRYPT_KEY_DATA_BLOB, &key, NULL, 0, (UCHAR *)&kb, sizeof kb, 0) == STATUS_INVALID_HANDLE);
+    CHECK(BCryptImportKey(BCRYPT_SHA256_ALG_HANDLE, NULL, BCRYPT_KEY_DATA_BLOB, &key, NULL, 0, (UCHAR *)&kb, sizeof kb, 0) == STATUS_NOT_SUPPORTED);   /* Win11 26100: a hash provider has no keys */
 }
 
 /* ---- MD2, MD4 */

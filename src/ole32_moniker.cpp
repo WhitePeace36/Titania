@@ -483,13 +483,14 @@ public:
             }
             return v;
         };
-        if (anti || o->anti) { other->AddRef(); *out = other; return MK_S_HIM; }
+        /* shortcut: only equal ".." counts are related (Windows: "..\x" to itself is S_OK, empty); upgrade with oracle data */
+        if (anti != o->anti) { other->AddRef(); *out = other; return MK_S_HIM; }
         bool unc_a = false, unc_b = false, rooted_a = false, rooted_b = false;
         std::vector<ustr> a = split_segs(path, unc_a, rooted_a), b = split_segs(o->path, unc_b, rooted_b);
         if (unc_a != unc_b || rooted_a != rooted_b) { other->AddRef(); *out = other; return MK_S_HIM; }
         size_t k = 0;
         while (k < a.size() && k < b.size() && ieq(a[k], b[k])) k++;
-        size_t min_prefix = unc_a ? 2 : 1;
+        size_t min_prefix = anti ? 0 : unc_a ? 2 : 1;   /* the shared leading ".." are a common prefix */
         if (k < min_prefix) { other->AddRef(); *out = other; return MK_S_HIM; }
         FileMoniker *m = new (std::nothrow) FileMoniker();
         if (!m) return E_OUTOFMEMORY;
@@ -1205,7 +1206,12 @@ public:
         if (!out) return E_INVALIDARG;
         *out = nullptr;
         if (!other) return E_INVALIDARG;
-        return MK_E_NOTBINDABLE;
+        /* Windows passes on the first piece's failure (item: MK_E_NOTBINDABLE, pointer: E_NOTIMPL).
+         * shortcut: a first piece that relates is still MK_E_NOTBINDABLE; upgrade with oracle data */
+        IMoniker *rel = nullptr;
+        HRESULT hr = parts[0]->RelativePathTo(other, &rel);
+        if (rel) rel->Release();
+        return hr < 0 ? hr : MK_E_NOTBINDABLE;
     }
     HRESULT WINAPI GetDisplayName(IBindCtx *bc, IMoniker *left, WCHAR **out) override
     {
@@ -1327,6 +1333,25 @@ TT_COM_CLASS(composite_moniker, CLSID_CompositeMoniker, make_moniker<CompositeMo
 
 /* ------------------------------------------------------------------ exports */
 
+/* "name\..\" inside a path cancels out, as Windows stores it ("C:\a\dir\..\f" -> "C:\a\f"); a drive, an empty
+ * segment or another ".." stays */
+static ustr collapse_dotdot(const ustr &p)
+{
+    if (p.find(u"..") == ustr::npos) return p;
+    std::vector<ustr> segs;
+    for (size_t i = 0;;) {
+        size_t j = p.find(u'\\', i);
+        ustr seg = p.substr(i, j == ustr::npos ? ustr::npos : j - i);
+        if (seg == u".." && !segs.empty() && !segs.back().empty() && segs.back() != u".." && segs.back().back() != u':') segs.pop_back();
+        else segs.push_back(seg);
+        if (j == ustr::npos) break;
+        i = j + 1;
+    }
+    ustr r;
+    for (size_t i = 0; i < segs.size(); i++) { if (i) r += u'\\'; r += segs[i]; }
+    return r;
+}
+
 static WINAPI HRESULT tt_CreateFileMoniker(const WCHAR *path, IMoniker **out)
 {
     if (!out) return E_INVALIDARG;
@@ -1337,7 +1362,7 @@ static WINAPI HRESULT tt_CreateFileMoniker(const WCHAR *path, IMoniker **out)
     ustr p = wz(path);
     /* leading "..\" become the anti count */
     while (p.size() >= 3 && p[0] == u'.' && p[1] == u'.' && (p[2] == u'\\' || p[2] == u'/')) { m->anti++; p.erase(0, 3); }
-    m->path = p;
+    m->path = collapse_dotdot(p);
     *out = m;
     return S_OK;
 }

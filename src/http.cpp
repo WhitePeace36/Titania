@@ -1647,6 +1647,17 @@ void tt_http_parse_time_api(const char *s, tt_systemtime *st)
             (WORD)tm.tm_min, (WORD)tm.tm_sec, (WORD)(ts.tv_nsec / 1000000) };
     tt_http_parse_date(s, st);
 }
+/* a lone word ("garbage", "Fr"): Windows' time parsers take it as the current time (Win11 26100) */
+bool tt_http_lone_word(const char *s, size_t *len)
+{
+    while (*s == ' ' || *s == '\t') s++;
+    const char *w = s;
+    while (isalpha((unsigned char)*s)) s++;
+    size_t wl = (size_t)(s - w);
+    while (*s == ' ' || *s == '\t' || *s == ',') s++;
+    if (len) *len = wl;
+    return wl >= 2 && !*s;
+}
 void tt_http_format_date(const tt_systemtime *st, char out[64])
 {
     struct tm tm = {}; tm.tm_year = st->wYear - 1900; tm.tm_mon = st->wMonth - 1; tm.tm_mday = st->wDay;

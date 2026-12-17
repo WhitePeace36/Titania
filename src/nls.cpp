@@ -193,6 +193,12 @@ const std::vector<std::string> &available()
     return *v;
 }
 bool is_available(const char *id) { const auto &v = available(); return std::binary_search(v.begin(), v.end(), std::string(id)); }
+bool known_language(const tt_nls_locale *L)
+{
+    char lang[16]; UErrorCode e = U_ZERO_ERROR;
+    uloc_getLanguage(L->icu, lang, sizeof lang, &e);
+    return U_SUCCESS(e) && is_available(lang);
+}
 
 const tt_nls_locale *make_invariant()
 {
@@ -570,6 +576,8 @@ ustr compute(const tt_nls_locale *L, DWORD t, bool gen, bool *ok)
 {
     *ok = true;
     if (L->invariant) if (const char16_t *v = invariant_value(t)) return v;
+    /* a transient locale of a language ICU does not know ("xx-XX") formats dates and times like the invariant one (Win11 26100) */
+    if (L->transient && (t == 0x1f || t == 0x20 || t == 0x1003 || t == 0x79 || t == 0x1006) && !known_language(L)) return invariant_value(t);
     const char *icu = L->icu, *full = L->full;
     char lang[16], region[16];
     switch (t) {
@@ -1603,10 +1611,14 @@ static const tt_nls_locale *from_bcp47_transient(const WCHAR *name)
     WCHAR wname[86]; widen(tag, wname, 86);
     return add_locale(icu, wname, 0x1000, !has_region, false, true);
 }
-static const tt_nls_locale *name_or_transient(const WCHAR *name)
+const tt_nls_locale *tt_nls_from_name_any(const WCHAR *name)
 {
     const tt_nls_locale *l = tt_nls_from_name(name);
-    if (!l) l = from_bcp47_transient(name);
+    return l ? l : from_bcp47_transient(name);
+}
+static const tt_nls_locale *name_or_transient(const WCHAR *name)
+{
+    const tt_nls_locale *l = tt_nls_from_name_any(name);
     if (!l) tt_set_last_error(ERROR_INVALID_PARAMETER);
     return l;
 }
@@ -1668,7 +1680,7 @@ static WINAPI BOOL tt_IsValidLocale(DWORD lcid, DWORD flags)
     if (lcid == 0x400 || lcid == 0x800 || lcid == 0) return TRUE;
     return tt_nls_from_lcid(lcid) != nullptr;
 }
-static WINAPI BOOL tt_IsValidLocaleName(const WCHAR *name) { return name && tt_nls_from_name(name) != nullptr; }
+static WINAPI BOOL tt_IsValidLocaleName(const WCHAR *name) { return name && tt_nls_from_name_any(name) != nullptr; }
 
 static const tt_nls_locale *specific(const tt_nls_locale *l);
 static WINAPI int tt_GetLocaleInfoW(DWORD lcid, DWORD type, WCHAR *b, int n)
@@ -1723,7 +1735,7 @@ static const tt_nls_locale *specific(const tt_nls_locale *l)
 static WINAPI DWORD tt_LocaleNameToLCID(const WCHAR *name, DWORD flags)
 {
     if (flags & ~ALLOW_NEUTRAL) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    const tt_nls_locale *l = name_or_fail(name);
+    const tt_nls_locale *l = name_or_transient(name);   /* "xx-XX": LOCALE_CUSTOM_UNSPECIFIED (Win11 26100) */
     if (!l) return 0;
     if (l->neutral && !(flags & ALLOW_NEUTRAL)) l = specific(l);
     return l->lcid;
@@ -2424,7 +2436,7 @@ typedef BOOL (WINAPI *CALINFO_ENUMPROCEXEX_)(WCHAR *, DWORD, WCHAR *, LPARAM);
 static WINAPI int tt_GetCalendarInfoW(DWORD lcid, DWORD calid, DWORD type, WCHAR *buf, int len, DWORD *value)
 { return calendar_info(lcid_or_fail(lcid), calid, type, buf, len, value); }
 static WINAPI int tt_GetCalendarInfoEx(const WCHAR *loc, DWORD calid, const WCHAR *reserved, DWORD type, WCHAR *buf, int len, DWORD *value)
-{ (void)reserved; return calendar_info(name_or_fail(loc), calid, type, buf, len, value); }
+{ (void)reserved; return calendar_info(name_or_transient(loc), calid, type, buf, len, value); }
 static WINAPI int tt_GetCalendarInfoA(DWORD lcid, DWORD calid, DWORD type, char *buf, int len, DWORD *value)
 { return calendar_info_a(lcid_or_fail(lcid), calid, type, buf, len, value); }
 static WINAPI BOOL tt_EnumCalendarInfoW(CALINFO_ENUMPROCW_ p, DWORD lcid, DWORD calid, DWORD type)

@@ -1038,7 +1038,8 @@ static WINAPI NTSTATUS_ tt_BCryptImportKey(void *alg, void *import_key, const WC
 {
     ref<cng_alg> held(small_handle(alg) ? nullptr : alg_get(alg));
     cng_alg *a = small_handle(alg) ? pseudo_alg((uintptr_t)alg) : held.get();
-    if (!a || a->d->cls != CLS_CIPHER) return ST_INVALID_HANDLE;
+    if (!a) return ST_INVALID_HANDLE;
+    if (a->d->cls != CLS_CIPHER) return ST_NOT_SUPPORTED;   /* Win11 26100: a provider without symmetric keys (a hash) */
     ref<cng_key> wk(import_key ? key_get(import_key) : nullptr);
     if (import_key && !wk) return ST_INVALID_HANDLE;
     if (!out || !in || !type) return ST_INVALID_PARAMETER;

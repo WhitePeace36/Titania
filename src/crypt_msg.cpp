@@ -51,7 +51,8 @@ std::string to_base64(const BYTE *d, DWORD n, bool wrap, bool cr, bool eol_end)
     if (eol_end && (!wrap || col || n == 0)) { if (cr) o += '\r'; o += '\n'; }
     return o;
 }
-bool from_base64(const char *s, size_t n, std::vector<unsigned char> &out)
+/* stop_at_junk: CRYPT_STRING_BASE64 ends the data at a foreign character after whole 4-character groups (Win11 26100) */
+bool from_base64(const char *s, size_t n, std::vector<unsigned char> &out, bool stop_at_junk = false)
 {
     uint32_t acc = 0; int bits = 0, grp = 0;
     size_t i = 0;
@@ -72,7 +73,7 @@ bool from_base64(const char *s, size_t n, std::vector<unsigned char> &out)
             return true;
         }
         const char *p = c ? strchr(b64, c) : nullptr;
-        if (!p) return false;
+        if (!p) return stop_at_junk && grp == 0 && !out.empty();
         acc = (acc << 6) | (uint32_t)(p - b64);
         bits += 6;
         grp = (grp + 1) & 3;
@@ -228,7 +229,7 @@ static WINAPI BOOL tt_CryptBinaryToStringA(const BYTE *d, DWORD n, DWORD flags, 
                 }
             } else if (type != 4) {
                 memcpy(out, o.c_str(), std::min<size_t>(*cch, o.size()));
-                if (*cch + 1 == need) *cch = need;   /* Win11: only one short reports the size; else unchanged */
+                if (*cch + 1 == need && type != 0xa) *cch = need;   /* Win11: only one short reports the size (not HEXADDR); else unchanged */
             }
         }
         tt_set_last_error(ERROR_MORE_DATA);
@@ -257,7 +258,7 @@ static WINAPI BOOL tt_CryptBinaryToStringW(const BYTE *d, DWORD n, DWORD flags, 
         return FALSE;
     }
     if (*cch < need) {
-        if (type != 4 && type != 0xc && *cch + 1 == need) *cch = need;   /* as the A form */
+        if (type != 4 && type != 0xa && type != 0xc && *cch + 1 == need) *cch = need;   /* as the A form */
         tt_set_last_error(ERROR_MORE_DATA);
         return FALSE;
     }
@@ -311,6 +312,7 @@ static BOOL string_to_binary(const std::string &s, bool wide, DWORD flags, BYTE 
                 }
                 /* the ASCII column sits 3+ blanks after the hex (Win11 26100: a 17th byte rejects the line) */
                 if (!row_bytes || (p < eol && (!has_ascii || sp < 3))) return false;
+                if (has_ascii && eol - p > (size_t)row_bytes) return false;   /* the ASCII column holds one character per byte */
             }
             pos = eol;
             while (pos < slen && (s[pos] == '\r' || s[pos] == '\n')) pos++;
@@ -322,7 +324,7 @@ static BOOL string_to_binary(const std::string &s, bool wide, DWORD flags, BYTE 
     bool ok = false;
     switch (type) {
     case 1:
-        ok = from_base64(s.data(), s.size(), v);
+        ok = from_base64(s.data(), s.size(), v, true);
         resolved = 1;
         break;
     case 0xd: {   /* CRYPT_STRING_BASE64URI */

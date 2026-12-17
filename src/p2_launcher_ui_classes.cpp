@@ -12724,6 +12724,14 @@ TT_COM_CLASS(Printers,                           CLSID_Printers_,               
 TT_COM_CLASS(RecycleBin,                         CLSID_RecycleBin_,                         (create_com_obj_clsid<VirtualShellFolderImpl, &CLSID_RecycleBin_>))
 TT_COM_CLASS(Shell,                              CLSID_Shell_,                              create_com_obj<ShellDispatchImpl>)
 TT_COM_CLASS(ShellDispatchInproc,                CLSID_ShellDispatchInproc_,                create_com_obj<ShellDispatchImpl>)
+
+extern void tt_com_register_progid(const char *progid, const GUID *clsid);
+/* Shell.Application and its versioned name (the one ProgIDFromCLSID returns), as Windows registers them */
+__attribute__((constructor)) static void p2ui_shell_progids(void)
+{
+    tt_com_register_progid("Shell.Application", &CLSID_Shell_);
+    tt_com_register_progid("Shell.Application.1", &CLSID_Shell_);
+}
 static HRESULT create_shell_folder_view_oc(const GUID &iid, void **out)
 {
     if (!probe_out_ptr(out)) return E_POINTER;
