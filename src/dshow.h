@@ -493,7 +493,7 @@ HRESULT mt_copy(AM_MEDIA_TYPE *dst, const AM_MEDIA_TYPE *src);     /* CopyMediaT
 AM_MEDIA_TYPE *mt_dup(const AM_MEDIA_TYPE *src);                   /* CreateMediaType (CoTaskMemAlloc'd struct) */
 void mt_delete(AM_MEDIA_TYPE *mt);                                 /* DeleteMediaType */
 bool mt_match(const AM_MEDIA_TYPE *partial, const AM_MEDIA_TYPE *full);   /* GUID_NULL fields match anything */
-void mt_set_format(AM_MEDIA_TYPE *mt, const GUID &fmt, const void *data, ULONG size);
+HRESULT mt_set_format(AM_MEDIA_TYPE *mt, const GUID &fmt, const void *data, ULONG size);   /* E_OUTOFMEMORY: format left empty */
 /* the BITMAPINFOHEADER of a VideoInfo/VideoInfo2 type (nullptr: neither) */
 const BITMAPINFOHEADER_ *mt_bih(const AM_MEDIA_TYPE *mt);
 REFERENCE_TIME mt_frame_time(const AM_MEDIA_TYPE *mt);

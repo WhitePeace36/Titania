@@ -257,8 +257,9 @@ HRESULT AsyncReader::RequestAllocator(IMemAllocator_ *preferred, ALLOCATOR_PROPE
     if (req.cbAlign < 1) req.cbAlign = 1;
     if (preferred && preferred->SetProperties(&req, &got) >= 0) { preferred->AddRef(); *actual = preferred; return S_OK; }
     IMemAllocator_ *a;
-    create_mem_allocator(&a);
-    HRESULT hr = a->SetProperties(&req, &got);
+    HRESULT hr = create_mem_allocator(&a);
+    if (hr < 0) return hr;
+    hr = a->SetProperties(&req, &got);
     if (hr < 0) { a->Release(); return hr; }
     *actual = a;
     return S_OK;
@@ -374,7 +375,7 @@ HRESULT FileSource::GetCurFile(WCHAR **file, AM_MEDIA_TYPE *mt)
     tt::ScopedLock l(f_->lock_);
     if (!f_->path_) { *file = nullptr; if (mt) memset(mt, 0, sizeof *mt); return S_OK; }
     *file = co_wcsdup(f_->path_);
-    if (mt) mt_copy(mt, &f_->type_);
+    if (mt && mt_copy(mt, &f_->type_) < 0) { tt_heap_free(*file); *file = nullptr; return E_OUTOFMEMORY; }
     return S_OK;
 }
 
@@ -604,8 +605,15 @@ public:
         reader_ = r; r->AddRef();
         io_pos_ = 0;
         fmt_ = av.avformat_alloc_context();
-        unsigned char *buf = (unsigned char *)av.av_malloc(65536);
-        io_ = av.avio_alloc_context(buf, 65536, 0, this, io_read, nullptr, io_seek);
+        unsigned char *buf = fmt_ ? (unsigned char *)av.av_malloc(65536) : nullptr;
+        io_ = buf ? av.avio_alloc_context(buf, 65536, 0, this, io_read, nullptr, io_seek) : nullptr;
+        if (!io_) {
+            if (buf) av.av_free(buf);
+            if (fmt_) av.avformat_free_context(fmt_);
+            fmt_ = nullptr;
+            close();
+            return E_OUTOFMEMORY;
+        }
         fmt_->pb = io_;
         if (av.avformat_open_input(&fmt_, nullptr, nullptr, nullptr) < 0) { fmt_ = nullptr; close(); return VFW_E_UNSUPPORTED_STREAM; }
         if (av.avformat_find_stream_info(fmt_, nullptr) < 0) { close(); return VFW_E_UNSUPPORTED_STREAM; }
@@ -671,7 +679,7 @@ public:
             if (s->quit_) { pthread_mutex_unlock(&s->q_lock_); break; }
             pthread_mutex_unlock(&s->q_lock_);
             AVPacket *pkt = av.av_packet_alloc();
-            int r = av.av_read_frame(s->fmt_, pkt);
+            int r = pkt ? av.av_read_frame(s->fmt_, pkt) : AVERROR(ENOMEM);   /* out of memory ends the stream */
             pthread_mutex_lock(&s->q_lock_);
             if (r < 0) {
                 for (auto *o : act) o->eof_ = true;
@@ -785,8 +793,7 @@ HRESULT SplitOut::get_type(int i, AM_MEDIA_TYPE *mt)
         if (f->compression == 3) { vi.masks[0] = 0xF800; vi.masks[1] = 0x07E0; vi.masks[2] = 0x001F; size = sizeof vi; }
         mt->majortype = MEDIATYPE_Video; mt->subtype = *f->sub;
         mt->bFixedSizeSamples = TRUE; mt->lSampleSize = b.biSizeImage;
-        mt_set_format(mt, FORMAT_VideoInfo, &vi, size);
-        return S_OK;
+        return mt_set_format(mt, FORMAT_VideoInfo, &vi, size);
     }
     if (i != 0) return VFW_S_NO_MORE_ITEMS;
     WAVEFORMATEX_DS wf = {};
@@ -795,8 +802,7 @@ HRESULT SplitOut::get_type(int i, AM_MEDIA_TYPE *mt)
     wf.nBlockAlign = (WORD)(2 * ch); wf.nAvgBytesPerSec = wf.nBlockAlign * wf.nSamplesPerSec;
     mt->majortype = MEDIATYPE_Audio; mt->subtype = MEDIASUBTYPE_PCM;
     mt->bFixedSizeSamples = TRUE; mt->lSampleSize = wf.nBlockAlign;
-    mt_set_format(mt, FORMAT_WaveFormatEx, &wf, sizeof wf);
-    return S_OK;
+    return mt_set_format(mt, FORMAT_WaveFormatEx, &wf, sizeof wf);
 }
 HRESULT SplitOut::check_type(const AM_MEDIA_TYPE *mt)
 {

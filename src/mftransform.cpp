@@ -207,6 +207,7 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
         const AVCodec *codec = id != AV_CODEC_ID_NONE ? av.avcodec_find_decoder(id) : nullptr;
         if (!codec) return MF_E_INVALIDMEDIATYPE;
         AVCodecContext *c = av.avcodec_alloc_context3(codec);
+        if (!c) return E_OUTOFMEMORY;
         c->pkt_timebase = TB_100NS;
         UINT32 v = 0; ULONGLONG fs = 0;
         if (t->GetUINT64(MF_MT_FRAME_SIZE, &fs) >= 0) { c->width = (int)(fs >> 32); c->height = (int)(UINT)fs; }
@@ -224,6 +225,7 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
             if (guid_eq(sub, MFAudioFormat_AAC) && n >= 12 && !p[1] && p[0] <= 3) { p += 12; len -= 12; }
             if (len) {
                 c->extradata = (uint8_t *)av.av_mallocz(len + AV_INPUT_BUFFER_PADDING_SIZE);
+                if (!c->extradata) { tt_heap_free(blob); av.avcodec_free_context(&c); return E_OUTOFMEMORY; }
                 memcpy(c->extradata, p, len);
                 c->extradata_size = (int)len;
             }

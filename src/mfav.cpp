@@ -215,13 +215,21 @@ HRESULT tt_av_open(const char *url, IMFByteStream_ *bs, AVFormatContext **fmt, A
 {
     *fmt = av.avformat_alloc_context();
     *io = nullptr;
+    if (!*fmt) return E_OUTOFMEMORY;
     if (bs) {
         /* the container starts at the beginning, wherever the stream was left; one that cannot seek starts where it is */
         bool seekable = bs->SetCurrentPosition(0) >= 0;
         QWORD len = io_length(bs);
-        AvIo *ctx = new AvIo{ bs, len, len, 0, 0, seekable };
-        unsigned char *buf = (unsigned char *)av.av_malloc(65536);
-        *io = av.avio_alloc_context(buf, 65536, 0, ctx, io_read, nullptr, io_seek);
+        AvIo *ctx = new (std::nothrow) AvIo{ bs, len, len, 0, 0, seekable };
+        unsigned char *buf = ctx ? (unsigned char *)av.av_malloc(65536) : nullptr;
+        *io = buf ? av.avio_alloc_context(buf, 65536, 0, ctx, io_read, nullptr, io_seek) : nullptr;
+        if (!*io) {
+            if (buf) av.av_free(buf);
+            delete ctx;
+            av.avformat_free_context(*fmt);
+            *fmt = nullptr;
+            return E_OUTOFMEMORY;
+        }
         if (!seekable) (*io)->seekable = 0;
         (*fmt)->pb = *io;
     }

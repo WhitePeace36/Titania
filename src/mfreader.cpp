@@ -163,7 +163,7 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
     bool demux()
     {
         AVPacket *p = av.av_packet_alloc();
-        int r = av.av_read_frame(fmt_, p);
+        int r = p ? av.av_read_frame(fmt_, p) : AVERROR(ENOMEM);   /* out of memory ends the stream */
         if (r < 0) {
             av.av_packet_free(&p);
             for (auto &s : streams_) s.demux_eof = true;

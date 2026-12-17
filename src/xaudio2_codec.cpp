@@ -9,6 +9,7 @@
  * lengths; a WMAUDIO2WAVEFORMAT/WMAUDIO3WAVEFORMAT tail (as in ASF files) is used as given.
  */
 #include "titania.h"
+#include <new>
 #include <vector>
 
 struct tt_xa_codec;
@@ -69,9 +70,11 @@ tt_xa_codec *tt_xa_codec_open(WORD tag, unsigned ch, unsigned rate, unsigned blo
     AVCodecID id = tag == 0x161 ? AV_CODEC_ID_WMAV2 : tag == 0x162 ? AV_CODEC_ID_WMAPRO : AV_CODEC_ID_XMA2;
     const AVCodec *codec = xav.avcodec_find_decoder(id);
     if (!codec) { tt_log("xaudio2: this FFmpeg has no decoder for format 0x%x\n", tag); return nullptr; }
-    tt_xa_codec *c = new tt_xa_codec();
+    tt_xa_codec *c = new (std::nothrow) tt_xa_codec();
+    if (!c) return nullptr;
     c->ch = ch;
     c->ctx = xav.avcodec_alloc_context3(codec);
+    if (!c->ctx) { tt_xa_codec_close(c); return nullptr; }   /* out of memory: CreateSourceVoice fails */
     AVCodecContext *x = c->ctx;
     x->sample_rate = (int)rate;
     xav.av_channel_layout_default(&x->ch_layout, (int)ch);
@@ -92,6 +95,7 @@ tt_xa_codec *tt_xa_codec_open(WORD tag, unsigned ch, unsigned rate, unsigned blo
     }
     if (n) {
         x->extradata = (uint8_t *)xav.av_malloc(n + AV_INPUT_BUFFER_PADDING_SIZE);
+        if (!x->extradata) { tt_xa_codec_close(c); return nullptr; }
         memset(x->extradata, 0, n + AV_INPUT_BUFFER_PADDING_SIZE);
         memcpy(x->extradata, ed, n);
         x->extradata_size = (int)n;

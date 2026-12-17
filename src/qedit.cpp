@@ -395,8 +395,7 @@ HRESULT GrabberImpl::SetMediaType(const AM_MEDIA_TYPE *mt)
     if (!mt) return E_POINTER;
     tt::ScopedLock l(g->lock_);
     mt_free(&g->want_);
-    mt_copy(&g->want_, mt);
-    return S_OK;
+    return mt_copy(&g->want_, mt);
 }
 HRESULT GrabberImpl::GetConnectedMediaType(AM_MEDIA_TYPE *mt)
 {

@@ -1414,7 +1414,7 @@ public:
     void demux()
     {
         AVPacket *p = av.av_packet_alloc();
-        if (av.av_read_frame(fmt_, p) < 0) { av.av_packet_free(&p); demux_eof_ = true; return; }
+        if (!p || av.av_read_frame(fmt_, p) < 0) { av.av_packet_free(&p); demux_eof_ = true; return; }   /* OOM ends it too */
         for (auto *s : streams_)
             if (s->av_index == p->stream_index && s->active && !s->eos) { s->push_packet(p); return; }
         av.av_packet_free(&p);

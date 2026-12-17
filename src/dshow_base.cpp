@@ -214,7 +214,9 @@ HRESULT mt_copy(AM_MEDIA_TYPE *dst, const AM_MEDIA_TYPE *src)
 {
     *dst = *src;
     if (src->cbFormat && src->pbFormat) {
+        /* cbFormat comes from the program: out of memory leaves dst empty (CopyMediaType: E_OUTOFMEMORY) */
         dst->pbFormat = (BYTE *)co_alloc(src->cbFormat);
+        if (!dst->pbFormat) { dst->cbFormat = 0; dst->pUnk = nullptr; return E_OUTOFMEMORY; }
         memcpy(dst->pbFormat, src->pbFormat, src->cbFormat);
     } else { dst->pbFormat = nullptr; dst->cbFormat = 0; }
     if (dst->pUnk) dst->pUnk->AddRef();
@@ -223,7 +225,7 @@ HRESULT mt_copy(AM_MEDIA_TYPE *dst, const AM_MEDIA_TYPE *src)
 AM_MEDIA_TYPE *mt_dup(const AM_MEDIA_TYPE *src)
 {
     AM_MEDIA_TYPE *m = (AM_MEDIA_TYPE *)co_alloc(sizeof *m);
-    mt_copy(m, src);
+    if (m && mt_copy(m, src) < 0) { tt_heap_free(m); m = nullptr; }
     return m;
 }
 void mt_delete(AM_MEDIA_TYPE *mt) { if (mt) { mt_free(mt); tt_heap_free(mt); } }
@@ -238,13 +240,15 @@ bool mt_match(const AM_MEDIA_TYPE *p, const AM_MEDIA_TYPE *f)
     }
     return true;
 }
-void mt_set_format(AM_MEDIA_TYPE *mt, const GUID &fmt, const void *data, ULONG size)
+HRESULT mt_set_format(AM_MEDIA_TYPE *mt, const GUID &fmt, const void *data, ULONG size)
 {
     if (mt->pbFormat) tt_heap_free(mt->pbFormat);
     mt->formattype = fmt;
-    mt->cbFormat = size;
     mt->pbFormat = size ? (BYTE *)co_alloc(size) : nullptr;
-    if (size) memcpy(mt->pbFormat, data, size);
+    mt->cbFormat = mt->pbFormat ? size : 0;
+    if (!mt->cbFormat) return size ? E_OUTOFMEMORY : S_OK;
+    memcpy(mt->pbFormat, data, size);
+    return S_OK;
 }
 const BITMAPINFOHEADER_ *mt_bih(const AM_MEDIA_TYPE *mt)
 {
@@ -321,13 +325,19 @@ public:
         if (!mt) return E_POINTER;
         if (!mt_) { *mt = nullptr; return S_FALSE; }
         *mt = mt_dup(mt_);
-        return S_OK;
+        return *mt ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI SetMediaType(AM_MEDIA_TYPE *mt) override
     {
+        if (mt && (!tt_mem_readable(mt, sizeof *mt) ||
+                   (mt->cbFormat && mt->pbFormat && !tt_mem_readable(mt->pbFormat, mt->cbFormat))))
+            return E_POINTER;
         mt_delete(mt_); mt_ = nullptr;
         flags_ &= ~AM_SAMPLE_TYPECHANGED;
-        if (mt) { mt_ = mt_dup(mt); flags_ |= AM_SAMPLE_TYPECHANGED; }
+        if (mt) {
+            if (!(mt_ = mt_dup(mt))) return E_OUTOFMEMORY;
+            flags_ |= AM_SAMPLE_TYPECHANGED;
+        }
         return S_OK;
     }
     HRESULT WINAPI IsDiscontinuity() override { return flags_ & AM_SAMPLE_DATADISCONTINUITY ? S_OK : S_FALSE; }
@@ -499,7 +509,7 @@ ULONG Sample::Release()
 }
 } // namespace
 
-HRESULT create_mem_allocator(IMemAllocator_ **out) { *out = new Allocator(); return S_OK; }
+HRESULT create_mem_allocator(IMemAllocator_ **out) { *out = new (std::nothrow) Allocator(); return *out ? S_OK : E_OUTOFMEMORY; }
 
 namespace {
 class DsDispatchTypeInfo final : public tt::Com<DsDispatchTypeInfo, ITypeInfo> {
@@ -629,7 +639,14 @@ public:
         if (!out) return E_POINTER;
         if (n > 1 && !got) return E_INVALIDARG;
         ULONG i = 0;
-        for (; i < n && pos_ < types_.size(); i++) out[i] = mt_dup(&types_[pos_++]);
+        for (; i < n && pos_ < types_.size(); i++) {
+            if (!(out[i] = mt_dup(&types_[pos_]))) {
+                while (i) mt_delete(out[--i]);
+                if (got) *got = 0;
+                return E_OUTOFMEMORY;
+            }
+            pos_++;
+        }
         if (got) *got = i;
         return i == n ? S_OK : S_FALSE;
     }
@@ -771,7 +788,7 @@ HRESULT BasePin::QueryInternalConnections(IPin_ **, ULONG *n) { if (n) *n = 0; r
 HRESULT OutputPin::try_connect(IPin_ *receiver, const AM_MEDIA_TYPE *mt)
 {
     if (check_type(mt) != S_OK) return VFW_E_TYPE_NOT_ACCEPTED;
-    mt_copy(&mt_, mt);
+    if (mt_copy(&mt_, mt) < 0) { memset(&mt_, 0, sizeof mt_); return E_OUTOFMEMORY; }
     receiver->AddRef();
     auto pbox = slot_make(receiver);
     if (!pbox) { receiver->Release(); mt_free(&mt_); memset(&mt_, 0, sizeof mt_); return E_OUTOFMEMORY; }
@@ -844,9 +861,10 @@ HRESULT OutputPin::on_connect(IPin_ *peer)
         if (a->SetProperties(&req, &act) >= 0 && act.cbBuffer >= req.cbBuffer && input_->NotifyAllocator(a, FALSE) >= 0) { alloc_ = a; return S_OK; }
         a->Release();
     }
-    create_mem_allocator(&a);
-    if (a->SetProperties(&req, &act) >= 0 && input_->NotifyAllocator(a, FALSE) >= 0) { alloc_ = a; return S_OK; }
-    a->Release();
+    if (create_mem_allocator(&a) >= 0) {
+        if (a->SetProperties(&req, &act) >= 0 && input_->NotifyAllocator(a, FALSE) >= 0) { alloc_ = a; return S_OK; }
+        a->Release();
+    }
     input_->Release(); input_ = nullptr;
     return VFW_E_NO_ALLOCATOR;
 }
@@ -973,8 +991,8 @@ HRESULT InputPin::ReceiveConnection(IPin_ *connector, const AM_MEDIA_TYPE *mt)
             else {
                 HRESULT chk = check_type(mt);
                 if (chk != S_OK) { hr = chk < 0 ? chk : VFW_E_TYPE_NOT_ACCEPTED; drop = std::move(pbox); }
+                else if (mt_copy(&mt_, mt) < 0) { memset(&mt_, 0, sizeof mt_); hr = E_OUTOFMEMORY; drop = std::move(pbox); }
                 else {
-                    mt_copy(&mt_, mt);
                     peer_ = connector;
                     drop = slot_swap(&peer_, std::move(pbox));
                     hr = on_connect(connector);
