@@ -991,6 +991,31 @@ static bool sync_waits(tt_object *o, int fd)
     }
     return w == 1;
 }
+static bool regular_fd(int fd) { struct stat st; return !fstat(fd, &st) && S_ISREG(st.st_mode); }
+/* TITANIA_IO_URING=short + TITANIA_TEST_HOOKS=1 (as uring.cpp's short parts): a regular file's synchronous read comes
+ * back half first, as the 0x7ffff000 cap or a signal cuts one */
+static bool sync_rshort_hook(void)
+{
+    static int h = -1;
+    if (h < 0) { const char *e = getenv("TITANIA_IO_URING"), *k = getenv("TITANIA_TEST_HOOKS"); h = e && !strcmp(e, "short") && k && !strcmp(k, "1"); }
+    return h;
+}
+/* A regular file's read that came back short: the rest up to the end of the file, as one NTFS request returns it
+ * (Linux caps a transfer at 0x7ffff000 bytes, FUSE/NFS and signals cut it; bug: a whole-file NtReadFile got part of
+ * it). Pipes, sockets and devices keep their partial reads. An error after some data: the data, as there.
+ * at < 0: at the file pointer. */
+static ssize_t read_rest(int fd, void *buf, DWORD n, ssize_t r, off_t at)
+{
+    if (r <= 0 || (DWORD)r >= n || !regular_fd(fd)) return r;
+    while ((DWORD)r < n) {
+        ssize_t k;
+        do k = at >= 0 ? pread(fd, (char *)buf + r, n - (DWORD)r, at + r) : read(fd, (char *)buf + r, n - (DWORD)r);
+        while (k < 0 && errno == EINTR);
+        if (k <= 0) break;   /* the end of the file */
+        r += k;
+    }
+    return r;
+}
 /* key: NtReadFile's Key (0 for ReadFile): the transfer may enter exclusive locks its handle took with that key */
 static BOOL file_read(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov, ULONG key)
 {
@@ -1030,10 +1055,11 @@ static BOOL file_read(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov
     if (ov && seek && o->u.file.overlapped) { int u = tt_uring_file_io(h, o.get(), ov, buf, n, false, nread, NULL); if (u != -2) return u == 1; }
     ssize_t r;
     off_t at = seek ? ((off_t)ov->OffsetHigh << 32) | ov->Offset : 0;
-    if (seek) do r = pread(fd, buf, n, at); while (r < 0 && errno == EINTR);
+    DWORD first = n > 1 && fd > 2 && sync_rshort_hook() && regular_fd(fd) ? n / 2 : n;
+    if (seek) { do r = pread(fd, buf, first, at); while (r < 0 && errno == EINTR); r = read_rest(fd, buf, n, r, at); }
     else if (!ov && console_conv(fd, false)) r = console_read(fd, buf, n);
     else if (sync_waits(o.get(), fd)) { tt_sio_on on(o.get()); tt::SyncIo sio; r = sio.read(fd, buf, n, &o->u.file.waits); }
-    else do r = read(fd, buf, n); while (r < 0 && errno == EINTR);
+    else { do r = read(fd, buf, first); while (r < 0 && errno == EINTR); r = read_rest(fd, buf, n, r, -1); }
     if (r < 0) { DWORD e = errno == EBADF ? ERROR_ACCESS_DENIED /* no read access (bug: ERROR_INVALID_HANDLE) */ : tt_errno_to_win(errno); set_file_win_err(e); if (nread) *nread = 0; return FALSE; }
     if (seek && !o->u.file.overlapped) lseek(fd, at + r, SEEK_SET);   /* a synchronous handle: the file pointer follows the transfer */
     if (nread) *nread = (DWORD)r;
@@ -1105,7 +1131,6 @@ static bool sync_wfail_hook(void)
     if (h < 0) { const char *e = getenv("TITANIA_IO_URING"), *k = getenv("TITANIA_TEST_HOOKS"); h = e && !strcmp(e, "wfail") && k && !strcmp(k, "1"); }
     return h;
 }
-static bool regular_fd(int fd) { struct stat st; return !fstat(fd, &st) && S_ISREG(st.st_mode); }
 /* A regular file's write that came back short (a full disk): the rest, or the write fails as the ring path's does
  * (uring.cpp; NTFS reserves the space first, so Windows fails it with ERROR_DISK_FULL; bug: it succeeded with the
  * short count, which a program takes for the whole write). What went in stays. at < 0: at the file pointer. */
@@ -1276,7 +1301,10 @@ static BOOL file_io_ex(HANDLE h, void *b, DWORD n, OVERLAPPED *ov, io_completion
     off_t off = (off_t)((uint64_t)ov->OffsetHigh << 32 | ov->Offset);
     ssize_t r;
     if (write && off == -1) r = write_at_end(fd, b, n, false);   /* FILE_WRITE_TO_END_OF_FILE (uring.cpp leaves it here) */
-    else do r = write ? pwrite(fd, b, n, off) : pread(fd, b, n, off); while (r < 0 && errno == EINTR);
+    else {
+        do r = write ? pwrite(fd, b, n, off) : pread(fd, b, n, off); while (r < 0 && errno == EINTR);
+        r = write ? write_rest(fd, b, n, r, off) : read_rest(fd, b, n, r, off);   /* (as file_read/file_write) */
+    }
     if (r < 0) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
     if (!r && n && !write) {
         ov->InternalHigh = 0;

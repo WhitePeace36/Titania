@@ -453,7 +453,9 @@ void tt_kuser_init(void)
     put<uint32_t>(0x26C, TT_WIN_MAJOR); put<uint32_t>(0x270, TT_WIN_MINOR);   /* NtMajorVersion, NtMinorVersion */
     for (DWORD i = 0; i < 64; i++) put<uint8_t>(0x274 + i, tt_processor_feature(i) ? 1 : 0);   /* ProcessorFeatures */
     put<uint32_t>(0x2D0, 0x100);                    /* SuiteMask: VER_SUITE_SINGLEUSERTS */
-    put<uint8_t>(0x2D5, 1);                         /* MitigationPolicies: NXSupportPolicy AlwaysOn (= GetSystemDEPPolicy), SEHOP on */
+    /* MitigationPolicies: NXSupportPolicy (bits 0-1) 1 = NX_SUPPORT_POLICY_ALWAYSON (= GetSystemDEPPolicy), SEHValidationPolicy
+     * (bits 2-3) 0 = SEH_VALIDATION_POLICY_ON (WDK: ON 0, OFF 1, TELEMETRY 2, DEFER 3), CurDirDevicesSkippedForDlls 0 */
+    put<uint8_t>(0x2D5, 1);
     put<uint16_t>(0x2D6, 1);                        /* CyclesPerYield */
     put<uint32_t>(0x2D8, 1);                        /* ActiveConsoleId */
     put<uint32_t>(0x2E8, (uint32_t)(tt_phys_total() / 4096));   /* NumberOfPhysicalPages */

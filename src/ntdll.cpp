@@ -4594,11 +4594,14 @@ static __attribute__((noinline, cold)) void trace_query_info_thread(HANDLE h, in
     if (st == 0 && tt_code_is_titania(caller)) return;
     void tt_code_name(const void *pc, char *out, size_t n);
     char c[96]; tt_code_name(caller, c, sizeof c);
-    if (st == 0 && buf && (cls == 9 || len == sizeof(void *) || len == 4)) {
+    if (st == 0 && buf && (cls == 9 || len == sizeof(void *) || len == 4 || len == 1)) {
         uint64_t val = 0;
         NTSTATUS pst = 0;
         bool have = false;
-        if (len == 4) {
+        if (len == 1) {   /* BOOLEANs, e.g. ThreadHideFromDebugger (17) */
+            uint8_t v8 = 0;
+            if (tt_probe_read_val((const uint8_t *)buf, &v8, &pst)) { val = v8; have = true; }
+        } else if (len == 4) {
             uint32_t v32 = 0;
             if (tt_probe_read_val((const uint32_t *)buf, &v32, &pst)) { val = v32; have = true; }
         } else if (len >= sizeof(void *)) {
@@ -4896,9 +4899,18 @@ static NTSTATUS_ nt_set_info_thread_impl(HANDLE h, int cls, void *buf, ULONG len
         return ST_INVALID_INFO_CLASS;
     }
 }
+static __attribute__((noinline, cold)) void trace_set_info_thread(HANDLE h, int cls, ULONG len, NTSTATUS_ st, const void *ra)
+{
+    void tt_code_name(const void *pc, char *out, size_t n);
+    char c[96]; tt_code_name(tt_sud_unwrap_caller(ra), c, sizeof c);
+    TT_TRACE("NtSetInformationThread(h=%p, cls=%d, len=%u) -> %#x from %s\n", h, cls, (unsigned)len, (unsigned)st, c);
+}
 static WINAPI NTSTATUS_ tt_NtSetInformationThread(HANDLE h, int cls, void *buf, ULONG len)
 {
-    return nt_set_info_thread_impl(h, cls, buf, len, true);
+    NTSTATUS_ st = nt_set_info_thread_impl(h, cls, buf, len, true);
+    if (__builtin_expect(cls == 17 && tt_debug >= 2, 0))   /* ThreadHideFromDebugger: who hides which thread */
+        trace_set_info_thread(h, cls, len, st, __builtin_return_address(0));
+    return st;
 }
 /* STATUS_SUCCESS when another thread got the processor, STATUS_NO_YIELD_PERFORMED when none was ready */
 static WINAPI NTSTATUS_ tt_NtYieldExecution(void) { extern bool tt_yield(void); return tt_yield() ? ST_SUCCESS : 0x40000024; }

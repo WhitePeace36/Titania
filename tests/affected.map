@@ -3219,3 +3219,8 @@ src/ntdll_rtl_ext.cpp     ^wave_1095_reactos_nt_k32_ws2\b
 src/ntdll_rtl_str_ext.cpp ^wave_1095_reactos_nt_k32_ws2\b
 src/ws2_32_sock.cpp       ^wave_1095_reactos_nt_k32_ws2\b
 src/ws2_32.cpp            ^wave_1095_reactos_nt_k32_ws2\b
+# wave_1101: BO4: KUSER MitigationPolicies SEHOP bits, whole-length regular-file reads/writes, ThreadHideFromDebugger round trip
+tests/wave_1101_bo4_file_kuser_parity.c ^wave_1101_bo4_file_kuser_parity\b
+src/file.cpp              ^(files|wave_1101_bo4_file_kuser_parity)\b
+src/kuser.cpp             ^(wave_1101_bo4_file_kuser_parity)\b
+src/ntdll.cpp             ^(wave_1101_bo4_file_kuser_parity)\b
