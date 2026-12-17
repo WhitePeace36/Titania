@@ -669,7 +669,7 @@ bool has_rev_pointers(const CERT_CONTEXT *c)
  * revocation provider (cryptnet) fetches it: http(s) only, its disk cache; cache_only keeps it off the wire */
 void *fetch_crl_store(const CERT_CONTEXT *c, const CERT_CONTEXT *issuer, bool cache_only, DWORD timeout_ms)
 {
-    if (!timeout_ms || !find_ext(c->pCertInfo, "2.5.29.31")) return nullptr;
+    if ((!timeout_ms && !cache_only) || !find_ext(c->pCertInfo, "2.5.29.31")) return nullptr;   /* cache_only: no wire, no timeout needed */
     typedef BOOL (WINAPI *tvo_t)(const char *, void *, const CERT_CONTEXT *, FT *, DWORD, DWORD, void **, void *, void *);
     typedef BOOL (WINAPI *add_t)(void *, const CRL_CONTEXT *, DWORD, const CRL_CONTEXT **);
     void *crl = nullptr;
@@ -1091,7 +1091,8 @@ again:
             if (i == n - 1 && self_issued(path[i]) && !(rflags & 0x10000000)) continue;   /* a root has nothing above it to revoke it */
             uint64_t now_ms = mono_ms();
             revs[i] = check_revocation(path[i], i + 1 < n ? path[i + 1] : nullptr, rstores, when, now_ms < deadline ? (DWORD)(deadline - now_ms) : 0,
-                                       (flags | e->flags) & (0x80000000 /* REVOCATION_CHECK_CACHE_ONLY */ | 0x4 /* CACHE_ONLY_URL_RETRIEVAL */));
+                                       ((flags | e->flags) & (0x80000000 /* REVOCATION_CHECK_CACHE_ONLY */ | 0x4 /* CACHE_ONLY_URL_RETRIEVAL */)) ||
+                                       now_ms >= deadline /* out of time: the disk cache still answers */);
             if (revs[i].error == E_REVOKED) errs[i] |= T_REVOKED;
             else if (revs[i].error) errs[i] |= T_REV_UNKNOWN | T_OFFLINE_REV;
             revs[i].checked = true;

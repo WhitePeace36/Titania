@@ -679,10 +679,13 @@ const CERT_CONTEXT *resolve_issuer_cert(const CERT_CONTEXT *cert, DWORD idx, DWO
     return nullptr;
 }
 
+uint64_t mono_ms() { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000; }
+
 BOOL retrieve_object_by_url_impl(const WCHAR *pszUrl, const char *pszObjectOid, DWORD dwRetrievalFlags,
                                  DWORD dwTimeout, void **ppvObject, CRYPT_RETRIEVE_AUX_INFO_ *pAuxInfo,
-                                 bool allow_file_scheme)
+                                 bool allow_file_scheme, bool *from_cache_out = nullptr)
 {
+    if (from_cache_out) *from_cache_out = false;
     if (ppvObject && tt_mem_readable(ppvObject, sizeof *ppvObject)) *ppvObject = nullptr;
     if (!pszUrl || !*pszUrl || !ppvObject || !tt_mem_readable(ppvObject, sizeof *ppvObject))
         return fail(ERROR_INVALID_PARAMETER);
@@ -723,6 +726,7 @@ BOOL retrieve_object_by_url_impl(const WCHAR *pszUrl, const char *pszObjectOid, 
             if (!fetch_http_url(url, dwTimeout, max_bytes, raw, http_status_ptr, err)) return fail(err);
             if (!(dwRetrievalFlags & CRYPT_DONT_CACHE_RESULT_)) cache_write(url, raw);
         }
+        if (from_cache_out) *from_cache_out = from_cache;
     } else {
         return fail(ERROR_FILE_NOT_FOUND_);
     }
@@ -946,17 +950,26 @@ static WINAPI BOOL tt_CryptGetTimeValidObject(const char *pszTimeValidOid, void 
         return FALSE;
 
     DWORD rflags = dwFlags & ~CRYPT_RETRIEVE_MULTIPLE_OBJECTS_;
+    /* dwTimeout bounds the whole call, so unreachable distribution points do not add up */
+    uint64_t deadline = mono_ms() + (dwTimeout ? dwTimeout : DEFAULT_TIMEOUT_MS);
     for (DWORD i = 0; i < arr->cUrl; i++) {
         void *obj = nullptr;
+        bool cached = false;
+        uint64_t now = mono_ms();
+        /* out of time: the disk cache still answers for the remaining URLs (a 0 timeout would mean the default) */
+        DWORD f = rflags | (now >= deadline ? CRYPT_CACHE_ONLY_RETRIEVAL_ : 0);
+        DWORD left = now < deadline ? (DWORD)(deadline - now) : 1;
         /* Never follow file:// URLs extracted from untrusted cert/CRL/CTL extensions */
-        if (retrieve_object_by_url_impl(arr->rgwszUrl[i], ctx_oid, rflags, dwTimeout, &obj, nullptr, false) && obj) {
+        if (retrieve_object_by_url_impl(arr->rgwszUrl[i], ctx_oid, f, left, &obj, nullptr, false, &cached) && obj) {
             if (ctx_oid == (const char *)2 && !(dwFlags & CRYPT_DONT_CHECK_TIME_VALIDITY_)) {
                 if (!crl_valid_at((const CRL_CONTEXT *)obj, when)) {
                     crl_free((const CRL_CONTEXT *)obj);
                     obj = nullptr;
-                    /* a stale cached copy: fetch it afresh (unless the caller keeps to the cache) */
-                    if ((rflags & (CRYPT_CACHE_ONLY_RETRIEVAL_ | CRYPT_WIRE_ONLY_RETRIEVAL_)) ||
-                        !retrieve_object_by_url_impl(arr->rgwszUrl[i], ctx_oid, rflags | CRYPT_WIRE_ONLY_RETRIEVAL_, dwTimeout, &obj, nullptr, false) ||
+                    /* a stale cached copy: fetch it afresh (unless the caller keeps to the cache, or the stale
+                     * copy just came off the wire) */
+                    now = mono_ms();
+                    if (!cached || (f & CRYPT_CACHE_ONLY_RETRIEVAL_) || now >= deadline ||
+                        !retrieve_object_by_url_impl(arr->rgwszUrl[i], ctx_oid, f | CRYPT_WIRE_ONLY_RETRIEVAL_, (DWORD)(deadline - now), &obj, nullptr, false) ||
                         !obj || !crl_valid_at((const CRL_CONTEXT *)obj, when)) {
                         if (obj) crl_free((const CRL_CONTEXT *)obj);
                         continue;

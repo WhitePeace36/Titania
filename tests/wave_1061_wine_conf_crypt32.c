@@ -7,7 +7,9 @@
  *   EKU check of its own; the Microsoft root policy does not check the time;
  *   PFXImportCertStore(PKCS12_NO_PERSIST_KEY) gives an RSA key an ephemeral CryptoAPI AT_KEYEXCHANGE key context
  *   (NCrypt with PKCS12_ALWAYS_CNG_KSP);
- *   CurrentUser\My keeps its certificates as files in %APPDATA%\Microsoft\SystemCertificates\My\Certificates.
+ *   CurrentUser\My keeps its certificates as files in %APPDATA%\Microsoft\SystemCertificates\My\Certificates
+ *   (CERT_STORE_DELETE_FLAG removes them; a read-only open creates no directory); a stale CRL that just came off
+ *   the wire is not fetched twice.
  */
 #define _WIN32_WINNT 0x0A00
 #include <winsock2.h>
@@ -242,7 +244,9 @@ static void test_revocation_and_policies(void)
     InterlockedExchange(&srv.serve_stale, 1);
     memset(&rs, 0, sizeof rs); rs.cbSize = sizeof rs;
     CHECK(!CertVerifyRevocation(X509_ASN_ENCODING, CERT_CONTEXT_REVOCATION_TYPE, 1, (void **)&aged, 0, &rp, &rs) &&
-          rs.dwError == (DWORD)CRYPT_E_REVOCATION_OFFLINE && srv.hits_stale >= 1, "stale CRL: offline (err %#lx)", rs.dwError);
+          rs.dwError == (DWORD)CRYPT_E_REVOCATION_OFFLINE, "stale CRL: offline (err %#lx)", rs.dwError);
+    /* uncached, the stale copy came off the wire just now: not fetched a second time */
+    CHECK(srv.hits_stale == 1, "stale CRL fetched once (%ld)", srv.hits_stale);
     InterlockedExchange(&srv.serve_stale, 0);
     memset(&rs, 0, sizeof rs); rs.cbSize = sizeof rs;
     CHECK(CertVerifyRevocation(X509_ASN_ENCODING, CERT_CONTEXT_REVOCATION_TYPE, 1, (void **)&aged, 0, &rp, &rs) && !rs.dwError,
@@ -385,6 +389,40 @@ static void test_my_store_files(void)
     CHECK(ro && !CertAddCertificateContextToStore(ro, c, CERT_STORE_ADD_REPLACE_EXISTING, NULL) && GetLastError() == (DWORD)E_ACCESSDENIED &&
           GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES, "read-only: refused, no file");
     if (ro) CertCloseStore(ro, 0);
+    /* CERT_STORE_DELETE_FLAG takes the certificate files with the store */
+    my = CertOpenStore(CERT_STORE_PROV_SYSTEM_REGISTRY_W, 0, 0, CERT_SYSTEM_STORE_CURRENT_USER, L"My");
+    CHECK(my && CertAddCertificateContextToStore(my, c, CERT_STORE_ADD_REPLACE_EXISTING, NULL) && GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES,
+          "re-added as a file");
+    if (my) CertCloseStore(my, 0);
+    SetLastError(0xdeadbeef);
+    CHECK(!CertOpenStore(CERT_STORE_PROV_SYSTEM_REGISTRY_W, 0, 0, CERT_SYSTEM_STORE_CURRENT_USER | CERT_STORE_DELETE_FLAG, L"My") && GetLastError() == 0,
+          "delete My (err %lu)", GetLastError());
+    CHECK(GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES, "delete: the certificate file is gone");
+    my = CertOpenStore(CERT_STORE_PROV_SYSTEM_REGISTRY_W, 0, 0, CERT_SYSTEM_STORE_CURRENT_USER, L"My");
+    int n = 0;
+    for (PCCERT_CONTEXT e = NULL; my && (e = CertEnumCertificatesInStore(my, e)) != NULL;) n++;
+    CHECK(my && n == 0, "reopened after delete: empty (%d)", n);
+    if (my) CertCloseStore(my, 0);
+    /* a read-only open with no certificate directory yet: opens, and creates nothing; a writable one creates it */
+    WCHAR old[MAX_PATH], tmp[MAX_PATH], sub[MAX_PATH];
+    DWORD ol = GetEnvironmentVariableW(L"APPDATA", old, MAX_PATH);
+    GetTempPathW(MAX_PATH, tmp);
+    swprintf(tmp + wcslen(tmp), MAX_PATH - wcslen(tmp), L"wave1061-appdata-%lu", GetCurrentProcessId());
+    swprintf(sub, MAX_PATH, L"%ls\\Microsoft", tmp);
+    CHECK(CreateDirectoryW(tmp, NULL) && SetEnvironmentVariableW(L"APPDATA", tmp), "fresh APPDATA");
+    ro = CertOpenStore(CERT_STORE_PROV_SYSTEM_REGISTRY_W, 0, 0, CERT_SYSTEM_STORE_CURRENT_USER | CERT_STORE_READONLY_FLAG, L"My");
+    CHECK(ro != NULL, "read-only open without a certificate directory (err %lu)", GetLastError());
+    CHECK(GetFileAttributesW(sub) == INVALID_FILE_ATTRIBUTES, "read-only open created no directory");
+    if (ro) CertCloseStore(ro, 0);
+    my = CertOpenStore(CERT_STORE_PROV_SYSTEM_REGISTRY_W, 0, 0, CERT_SYSTEM_STORE_CURRENT_USER, L"My");
+    WCHAR certs[MAX_PATH];
+    swprintf(certs, MAX_PATH, L"%ls\\SystemCertificates\\My\\Certificates", sub);
+    CHECK(my && GetFileAttributesW(certs) != INVALID_FILE_ATTRIBUTES, "writable open created the directory");
+    if (my) CertCloseStore(my, 0);
+    static const WCHAR *const tail[] = { L"\\SystemCertificates\\My\\Certificates", L"\\SystemCertificates\\My", L"\\SystemCertificates", L"" };
+    for (int i = 0; i < 4; i++) { swprintf(certs, MAX_PATH, L"%ls%ls", sub, tail[i]); RemoveDirectoryW(certs); }
+    RemoveDirectoryW(tmp);
+    SetEnvironmentVariableW(L"APPDATA", ol && ol < MAX_PATH ? old : NULL);
     CertFreeCertificateContext(c);
     CryptDestroyKey(key);
     CryptReleaseContext(prov, 0);
