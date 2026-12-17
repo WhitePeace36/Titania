@@ -1826,7 +1826,9 @@ static void test_streams_and_com(void)
         /* SHPropertyBag_ReadLONG */
         { LONG v = 0xfeedface;
           CHECK(pBagReadLONG(&a.pb, L"val", &v) == S_OK && v == 0x55);
-          a.bag_vt = VT_BSTR - VT_BSTR + VT_I2; v = 0xfeedface; CHECK(pBagReadLONG(&a.pb, L"val", &v) == DISP_E_BADVARTYPE && v == (LONG)0xfeedface);
+          /* another type is coerced to VT_I4 (SHPropertyBag_ReadType); one VariantChangeType rejects stays DISP_E_BADVARTYPE */
+          a.bag_vt = VT_I2; v = 0xfeedface; CHECK(pBagReadLONG(&a.pb, L"val", &v) == S_OK && v == 0x55);
+          a.bag_vt = VT_BLOB | VT_BYREF; v = 0xfeedface; CHECK(pBagReadLONG(&a.pb, L"val", &v) == DISP_E_BADVARTYPE && v == (LONG)0xfeedface);
           CHECK(pBagReadLONG(NULL, L"val", &v) == E_INVALIDARG && pBagReadLONG(&a.pb, NULL, &v) == E_INVALIDARG && pBagReadLONG(&a.pb, L"val", NULL) == E_INVALIDARG);
           CHECK(pBagReadLONG(&a.pb, L"other", &v) == E_FAIL); }
     }

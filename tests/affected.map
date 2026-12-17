@@ -2910,3 +2910,8 @@ src/richedit.cpp          ^wave_1049_wine_conf_ui_gdi\b
 src/stdctrls.cpp          ^wave_1049_wine_conf_ui_gdi\b
 src/user32_ui_ext.cpp     ^wave_1049_wine_conf_ui_gdi\b
 src/wlhints.cpp           ^wave_1049_wine_conf_ui_gdi\b
+tests/wave_1055_stub_burn_w5.c ^wave_1055_stub_burn_w5\b
+src/shlwapi_com.cpp       ^(shlwapi|wave_1055_stub_burn_w5)\b
+src/shlwapi_misc.cpp      ^(shlwapi|wave_1055_stub_burn_w5)\b
+src/shlwapi_ext.cpp       ^wave_1055_stub_burn_w5\b
+src/oleaut32.cpp          ^wave_1055_stub_burn_w5\b

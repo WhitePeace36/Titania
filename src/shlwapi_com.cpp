@@ -2,7 +2,7 @@
  * shlwapi's COM helpers: IUnknown_* (sites, services, windows, command targets, input objects,
  * control sites), SHIsSameObject, SHWeakQueryInterface/SHWeakReleaseInterface, connection points
  * (ConnectToConnectionPoint, IConnectionPoint_SimpleInvoke/OnChanged, IUnknown_CPContainer*),
- * SHPackDispParams and SHPropertyBag_ReadLONG. Each helper queries the object for the interface
+ * SHPackDispParams and the typed property-bag helpers SHPropertyBag_*. Each helper queries the object for the interface
  * and calls one method; methods are called through their vtable slot (objidl/ocidl/shobjidl
  * order), so no interface declarations are needed for objects Titania only calls.
  */
@@ -365,24 +365,283 @@ static CDECL HRESULT tt_IUnknown_CPContainerInvokeParam(IUnknown *container, con
     ((IUnknown *)point)->Release();
     return hr;
 }
-/* SHPropertyBag_ReadLONG: IPropertyBag::Read as VT_I4; another type is DISP_E_BADVARTYPE */
-static WINAPI HRESULT tt_SHPropertyBag_ReadLONG(IUnknown *bag, const WCHAR *name, LONG *out)
+/* SHPropertyBag_* (#493-#535; ReadLONG also by name): typed IPropertyBag::Read (slot 3) / Write (slot 4). A bag
+ * that answers in another type is coerced to the one asked for (VariantChangeType; an unusable type stays
+ * DISP_E_BADVARTYPE), and outputs are only written on success. POINTL/POINTS/RECTL are LONG sub-properties
+ * "name.x"/"name.y" and "name.left"/".top"/".right"/".bottom"; a failed write removes the parts already written. */
+namespace {
+#define W_(s) ((const WCHAR *)u##s)
+struct POINTL_ { LONG x, y; };
+struct POINTS_ { SHORT x, y; };
+struct RECTL_ { LONG left, top, right, bottom; };
+TT_GUID(IID_IStream_, 0x0000000c, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+const WCHAR *const k_xy[] = { W_(".x"), W_(".y") };
+const WCHAR *const k_rect[] = { W_(".left"), W_(".top"), W_(".right"), W_(".bottom") };
+
+/* the object and its IPropertyBag vtable (IUnknown + Read + Write) are readable */
+bool bag_ok(const void *bag)
 {
-    if (!bag || !name || !out) return E_INVALIDARG;
+    if (!bag || !tt_mem_readable(bag, sizeof(void *))) return false;
+    void *const *vt = *(void *const *const *)bag;
+    return vt && tt_mem_readable(vt, 5 * sizeof(void *));
+}
+template <class T> bool out_ok(T *p) { return p && tt_mem_writable(p, sizeof *p); }
+template <class T> bool in_ok(const T *p) { return p && tt_mem_readable(p, sizeof *p); }
+
+/* SHPropertyBag_ReadType's core; *v is VT_EMPTY on failure (a failed Read may leave anything behind) */
+HRESULT bag_read(void *bag, const WCHAR *name, VARIANT *v, VARTYPE vt)
+{
+    memset(v, 0, sizeof *v);
+    v->vt = vt;
+    HRESULT hr = call<HRESULT>(bag, 3 /* Read */, name, v, (void *)nullptr);
+    if (!failed(hr) && vt != VT_EMPTY && v->vt != vt && failed(hr = tt_VariantChangeType(v, v, 0, vt)))
+        tt_VariantClear(v);                     /* frees a valid value; an invalid type is left alone */
+    if (failed(hr)) memset(v, 0, sizeof *v);
+    return hr;
+}
+HRESULT bag_write(void *bag, const WCHAR *name, VARIANT *v) { return call<HRESULT>(bag, 4 /* Write */, name, v); }
+
+/* VT_I4/VT_UI4/VT_UI2 into a LONG/DWORD/SHORT: each value starts the VARIANT's union */
+template <class T> HRESULT read_scalar(void *bag, const WCHAR *name, T *out, VARTYPE vt)
+{
+    if (!bag_ok(bag) || !name || !out_ok(out)) return E_INVALIDARG;
+    VARIANT v;
+    HRESULT hr = bag_read(bag, name, &v, vt);
+    if (!failed(hr)) memcpy(out, &v.lVal, sizeof *out);
+    return hr;
+}
+HRESULT write_scalar(void *bag, const WCHAR *name, VARTYPE vt, LONG val)
+{
+    if (!bag_ok(bag) || !name) return E_INVALIDARG;
     VARIANT v;
     memset(&v, 0, sizeof v);
-    v.vt = VT_I4;
-    HRESULT hr = call<HRESULT>(bag, 3 /* Read */, name, &v, (void *)nullptr);
-    if (failed(hr)) return hr;
-    if (v.vt != VT_I4) { tt_VariantClear(&v); return DISP_E_BADVARTYPE_; }
-    *out = v.lVal;
+    v.vt = vt;
+    if (vt == VT_UI2) v.uiVal = (USHORT)val;
+    else if (vt == VT_BOOL) v.boolVal = val ? VARIANT_TRUE : VARIANT_FALSE;
+    else v.lVal = val;
+    return bag_write(bag, name, &v);
+}
+HRESULT write_str(void *bag, const WCHAR *name, const WCHAR *s, size_t n)
+{
+    VARIANT v;
+    memset(&v, 0, sizeof v);
+    v.vt = VT_BSTR;
+    if (!(v.bstrVal = tt_SysAllocStringLen(s, (UINT)n))) return E_OUTOFMEMORY;
+    HRESULT hr = bag_write(bag, name, &v);
+    tt_SysFreeString(v.bstrVal);
     return hr;
+}
+
+/* name + suffix in buf (MAX_PATH characters, as Windows); false when the name is unreadable or too long */
+bool sub_name(WCHAR (&buf)[260], const WCHAR *name, const WCHAR *suffix)
+{
+    size_t n = 0, s = tt_wcslen(suffix);
+    if (!tt_safe_cwcsnlen(name, 260, &n) || n + s >= 260) return false;
+    memcpy(buf, name, n * sizeof(WCHAR));
+    memcpy(buf + n, suffix, (s + 1) * sizeof(WCHAR));
+    return true;
+}
+HRESULT read_longs(void *bag, const WCHAR *name, const WCHAR *const *suffix, int n, LONG *out)
+{
+    WCHAR buf[260];
+    for (int i = 0; i < n; i++) {
+        VARIANT v;
+        if (!sub_name(buf, name, suffix[i])) return E_FAIL;
+        HRESULT hr = bag_read(bag, buf, &v, VT_I4);
+        if (failed(hr)) return hr;
+        out[i] = v.lVal;
+    }
+    return S_OK;
+}
+HRESULT write_longs(void *bag, const WCHAR *name, const WCHAR *const *suffix, int n, const LONG *val)
+{
+    WCHAR buf[260];
+    for (int i = 0; i < n; i++) {
+        VARIANT v;
+        memset(&v, 0, sizeof v);
+        v.vt = VT_I4;
+        v.lVal = val[i];
+        HRESULT hr = sub_name(buf, name, suffix[i]) ? bag_write(bag, buf, &v) : E_FAIL;
+        if (!failed(hr)) continue;
+        while (i-- > 0) {                       /* no half-written point or rectangle stays behind */
+            VARIANT e;
+            memset(&e, 0, sizeof e);
+            if (sub_name(buf, name, suffix[i])) bag_write(bag, buf, &e);
+        }
+        return hr;
+    }
+    return S_OK;
+}
+} // namespace
+
+static WINAPI HRESULT tt_SHPropertyBag_ReadType(IUnknown *bag, const WCHAR *name, VARIANT *v, VARTYPE vt)
+{
+    if (!bag_ok(bag) || !name || !out_ok(v)) return E_INVALIDARG;
+    return bag_read(bag, name, v, vt);
+}
+static WINAPI HRESULT tt_SHPropertyBag_ReadLONG(IUnknown *bag, const WCHAR *name, LONG *out) { return read_scalar(bag, name, out, VT_I4); }
+static WINAPI HRESULT tt_SHPropertyBag_ReadInt(IUnknown *bag, const WCHAR *name, INT *out) { return read_scalar(bag, name, out, VT_I4); }
+static WINAPI HRESULT tt_SHPropertyBag_ReadDWORD(IUnknown *bag, const WCHAR *name, DWORD *out) { return read_scalar(bag, name, out, VT_UI4); }
+static WINAPI HRESULT tt_SHPropertyBag_ReadSHORT(IUnknown *bag, const WCHAR *name, SHORT *out) { return read_scalar(bag, name, out, VT_UI2); }
+static WINAPI HRESULT tt_SHPropertyBag_WriteLONG(IUnknown *bag, const WCHAR *name, LONG val) { return write_scalar(bag, name, VT_I4, val); }
+static WINAPI HRESULT tt_SHPropertyBag_WriteInt(IUnknown *bag, const WCHAR *name, INT val) { return write_scalar(bag, name, VT_I4, val); }
+static WINAPI HRESULT tt_SHPropertyBag_WriteDWORD(IUnknown *bag, const WCHAR *name, DWORD val) { return write_scalar(bag, name, VT_UI4, (LONG)val); }
+static WINAPI HRESULT tt_SHPropertyBag_WriteSHORT(IUnknown *bag, const WCHAR *name, SHORT val) { return write_scalar(bag, name, VT_UI2, (USHORT)val); }
+static WINAPI HRESULT tt_SHPropertyBag_WriteBOOL(IUnknown *bag, const WCHAR *name, BOOL val) { return write_scalar(bag, name, VT_BOOL, val); }
+static WINAPI HRESULT tt_SHPropertyBag_ReadBOOL(IUnknown *bag, const WCHAR *name, BOOL *out)
+{
+    if (!bag_ok(bag) || !name || !out_ok(out)) return E_INVALIDARG;
+    VARIANT v;
+    HRESULT hr = bag_read(bag, name, &v, VT_BOOL);
+    if (!failed(hr)) *out = v.boolVal == VARIANT_TRUE;
+    return hr;
+}
+/* #498: the value, or def when it cannot be read */
+static WINAPI BOOL tt_SHPropertyBag_ReadBOOLOld(IUnknown *bag, const WCHAR *name, BOOL def)
+{
+    BOOL b = FALSE;
+    return failed(tt_SHPropertyBag_ReadBOOL(bag, name, &b)) ? def : b;
+}
+/* Delete: a VT_EMPTY write */
+static WINAPI HRESULT tt_SHPropertyBag_Delete(IUnknown *bag, const WCHAR *name)
+{
+    if (!bag_ok(bag) || !name) return E_INVALIDARG;
+    VARIANT v;
+    memset(&v, 0, sizeof v);
+    return bag_write(bag, name, &v);
+}
+/* ReadStr: at most cch - 1 characters, always terminated */
+static WINAPI HRESULT tt_SHPropertyBag_ReadStr(IUnknown *bag, const WCHAR *name, WCHAR *buf, int cch)
+{
+    if (!bag_ok(bag) || !name || !buf || cch <= 0 || !tt_mem_writable(buf, (size_t)cch * sizeof(WCHAR))) return E_INVALIDARG;
+    VARIANT v;
+    HRESULT hr = bag_read(bag, name, &v, VT_BSTR);
+    if (failed(hr)) return hr;
+    size_t n = 0;
+    if (v.bstrVal && !tt_safe_wcsnlen(v.bstrVal, (size_t)cch - 1, &n)) hr = E_FAIL;
+    else {
+        if (n) memcpy(buf, v.bstrVal, n * sizeof(WCHAR));
+        buf[n] = 0;
+    }
+    tt_VariantClear(&v);
+    return hr;
+}
+/* ReadBSTR: the caller owns the string (SysFreeString) */
+static WINAPI HRESULT tt_SHPropertyBag_ReadBSTR(IUnknown *bag, const WCHAR *name, BSTR *out)
+{
+    if (!bag_ok(bag) || !name || !out_ok(out)) return E_INVALIDARG;
+    *out = nullptr;
+    VARIANT v;
+    HRESULT hr = bag_read(bag, name, &v, VT_BSTR);
+    if (!failed(hr)) *out = v.bstrVal;
+    return hr;
+}
+static WINAPI HRESULT tt_SHPropertyBag_WriteStr(IUnknown *bag, const WCHAR *name, const WCHAR *s)
+{
+    size_t n = 0;
+    if (!bag_ok(bag) || !name || !s || !tt_safe_cwcsnlen(s, 0x7ffffffe, &n)) return E_INVALIDARG;
+    return write_str(bag, name, s, n);
+}
+/* ReadGUID: a 16-byte (or longer) VT_UI1 array, or a "{...}" string */
+static WINAPI HRESULT tt_SHPropertyBag_ReadGUID(IUnknown *bag, const WCHAR *name, GUID *out)
+{
+    if (!bag_ok(bag) || !name || !out_ok(out)) return E_INVALIDARG;
+    VARIANT v;
+    HRESULT hr = bag_read(bag, name, &v, VT_EMPTY);
+    if (failed(hr)) return hr;
+    GUID g;
+    bool ok = false;
+    if (v.vt == (VT_ARRAY | VT_UI1)) {
+        const SAFEARRAY *sa = v.parray;
+        ok = in_ok(sa) && sa->cDims == 1 && sa->rgsabound[0].cElements >= sizeof g && sa->pvData &&
+             tt_mem_readable(sa->pvData, sizeof g);
+        if (ok) memcpy(&g, sa->pvData, sizeof g);
+    } else if (v.vt == VT_BSTR) {
+        size_t n = 0;
+        ok = v.bstrVal && tt_safe_cwcsnlen(v.bstrVal, 64, &n) &&
+             SHL_API("shlwapi", GUIDFromStringW, BOOL, const WCHAR *, GUID *)(v.bstrVal, &g);
+    }
+    tt_VariantClear(&v);
+    if (!ok) return E_FAIL;
+    *out = g;
+    return hr;
+}
+/* WriteGUID: the "{...}" string form */
+static WINAPI HRESULT tt_SHPropertyBag_WriteGUID(IUnknown *bag, const WCHAR *name, const GUID *g)
+{
+    if (!bag_ok(bag) || !name || !in_ok(g)) return E_INVALIDARG;
+    WCHAR s[39];
+    int n = SHL_API("shlwapi", SHStringFromGUIDW, int, const GUID *, WCHAR *, int)(g, s, 39);
+    return n > 0 ? write_str(bag, name, s, (size_t)n - 1) : E_FAIL;
+}
+/* ReadStream: the property's object, queried for IStream */
+static WINAPI HRESULT tt_SHPropertyBag_ReadStream(IUnknown *bag, const WCHAR *name, void **out)
+{
+    if (!bag_ok(bag) || !name || !out_ok(out)) return E_INVALIDARG;
+    *out = nullptr;
+    VARIANT v;
+    HRESULT hr = bag_read(bag, name, &v, VT_UNKNOWN);
+    if (failed(hr)) return hr;
+    hr = v.punkVal ? v.punkVal->QueryInterface(IID_IStream_, out) : E_FAIL;
+    tt_VariantClear(&v);
+    return hr;
+}
+static WINAPI HRESULT tt_SHPropertyBag_WriteStream(IUnknown *bag, const WCHAR *name, IUnknown *stm)
+{
+    if (!bag_ok(bag) || !name || !stm) return E_INVALIDARG;
+    VARIANT v;
+    memset(&v, 0, sizeof v);
+    v.vt = VT_UNKNOWN;
+    v.punkVal = stm;
+    return bag_write(bag, name, &v);
+}
+static WINAPI HRESULT tt_SHPropertyBag_ReadPOINTL(IUnknown *bag, const WCHAR *name, POINTL_ *pt)
+{
+    if (!bag_ok(bag) || !name || !out_ok(pt)) return E_INVALIDARG;
+    LONG l[2];
+    HRESULT hr = read_longs(bag, name, k_xy, 2, l);
+    if (!failed(hr)) { pt->x = l[0]; pt->y = l[1]; }
+    return hr;
+}
+static WINAPI HRESULT tt_SHPropertyBag_ReadPOINTS(IUnknown *bag, const WCHAR *name, POINTS_ *pt)
+{
+    if (!bag_ok(bag) || !name || !out_ok(pt)) return E_INVALIDARG;
+    LONG l[2];
+    HRESULT hr = read_longs(bag, name, k_xy, 2, l);
+    if (!failed(hr)) { pt->x = (SHORT)l[0]; pt->y = (SHORT)l[1]; }
+    return hr;
+}
+static WINAPI HRESULT tt_SHPropertyBag_ReadRECTL(IUnknown *bag, const WCHAR *name, RECTL_ *rc)
+{
+    if (!bag_ok(bag) || !name || !out_ok(rc)) return E_INVALIDARG;
+    LONG l[4];
+    HRESULT hr = read_longs(bag, name, k_rect, 4, l);
+    if (!failed(hr)) memcpy(rc, l, sizeof l);
+    return hr;
+}
+static WINAPI HRESULT tt_SHPropertyBag_WritePOINTL(IUnknown *bag, const WCHAR *name, const POINTL_ *pt)
+{
+    if (!bag_ok(bag) || !name || !in_ok(pt)) return E_INVALIDARG;
+    const LONG l[2] = { pt->x, pt->y };
+    return write_longs(bag, name, k_xy, 2, l);
+}
+static WINAPI HRESULT tt_SHPropertyBag_WritePOINTS(IUnknown *bag, const WCHAR *name, const POINTS_ *pt)
+{
+    if (!bag_ok(bag) || !name || !in_ok(pt)) return E_INVALIDARG;
+    const LONG l[2] = { pt->x, pt->y };
+    return write_longs(bag, name, k_xy, 2, l);
+}
+static WINAPI HRESULT tt_SHPropertyBag_WriteRECTL(IUnknown *bag, const WCHAR *name, const RECTL_ *rc)
+{
+    if (!bag_ok(bag) || !name || !in_ok(rc)) return E_INVALIDARG;
+    LONG l[4];
+    memcpy(l, rc, sizeof l);
+    return write_longs(bag, name, k_rect, 4, l);
 }
 
 /* SHSimulateDrop (#186): a drop without dragging. DragEnter with the effects allowed (link, move, copy unless
  * given); if DragEnter fails return its HRESULT without calling Drop; else Drop when the target accepts an
  * effect (returning Drop's HRESULT), or DragLeave and S_FALSE when *effect is DROPEFFECT_NONE. */
-namespace { struct POINTL_ { LONG x, y; }; }
 static WINAPI HRESULT tt_SHSimulateDrop(void *target, void *data, DWORD keys, const POINTL_ *pt, DWORD *effect)
 {
     if (!target) return E_INVALIDARG;
@@ -475,4 +734,17 @@ TT_EXPORTS("shlwapi", shlwapi_com,
     TT_X(IUnknown_HasFocusIO), TT_X(IUnknown_TranslateAcceleratorIO), TT_X(IUnknown_OnFocusChangeIS), TT_X(IUnknown_TranslateAcceleratorOCS),
     TT_X(IUnknown_OnFocusOCS), TT_X(IUnknown_SetOwner), TT_X(SHIsSameObject), TT_X(SHWeakQueryInterface), TT_X(SHWeakReleaseInterface),
     TT_X(ConnectToConnectionPoint), TT_X(IConnectionPoint_SimpleInvoke), TT_X(IConnectionPoint_InvokeWithCancel), TT_X(IConnectionPoint_OnChanged), TT_X(IUnknown_CPContainerOnChanged),
-    TT_X(SHPackDispParams), TT_X(IUnknown_CPContainerInvokeParam), TT_X(SHPropertyBag_ReadLONG))
+    TT_X(SHPackDispParams), TT_X(IUnknown_CPContainerInvokeParam), TT_X(SHPropertyBag_ReadLONG),
+    { "#493", (void *)tt_SHPropertyBag_ReadType }, { "#494", (void *)tt_SHPropertyBag_ReadStr },
+    { "#495", (void *)tt_SHPropertyBag_WriteStr }, { "#497", (void *)tt_SHPropertyBag_WriteLONG },
+    { "#498", (void *)tt_SHPropertyBag_ReadBOOLOld }, { "#499", (void *)tt_SHPropertyBag_WriteBOOL },
+    { "#505", (void *)tt_SHPropertyBag_ReadGUID }, { "#506", (void *)tt_SHPropertyBag_WriteGUID },
+    { "#507", (void *)tt_SHPropertyBag_ReadDWORD }, { "#508", (void *)tt_SHPropertyBag_WriteDWORD },
+    { "#520", (void *)tt_SHPropertyBag_ReadBSTR }, { "#521", (void *)tt_SHPropertyBag_ReadPOINTL },
+    { "#522", (void *)tt_SHPropertyBag_WritePOINTL }, { "#523", (void *)tt_SHPropertyBag_ReadRECTL },
+    { "#524", (void *)tt_SHPropertyBag_WriteRECTL }, { "#525", (void *)tt_SHPropertyBag_ReadPOINTS },
+    { "#526", (void *)tt_SHPropertyBag_WritePOINTS }, { "#527", (void *)tt_SHPropertyBag_ReadSHORT },
+    { "#528", (void *)tt_SHPropertyBag_WriteSHORT }, { "#529", (void *)tt_SHPropertyBag_ReadInt },
+    { "#530", (void *)tt_SHPropertyBag_WriteInt }, { "#531", (void *)tt_SHPropertyBag_ReadStream },
+    { "#532", (void *)tt_SHPropertyBag_WriteStream }, { "#534", (void *)tt_SHPropertyBag_ReadBOOL },
+    { "#535", (void *)tt_SHPropertyBag_Delete })
