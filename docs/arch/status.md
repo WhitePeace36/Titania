@@ -141,7 +141,7 @@
 
 **Not yet implemented** (priority order for running real games and desktop apps):
 1. Auto-starting installed `SERVICE_AUTO_START` user services at prefix session boot (services currently start when explicitly launched via `StartService` / MSI `StartServices` / `sc start`).
-2. comctl32 list view groups, `amstream`, and DirectWrite/D2D1 (`ID2D1Factory7`) features needed by WPF / paint.net.
+2. comctl32 list view groups, `amstream`, and DirectWrite/D2D1 features (sprite batches, SVG, ink, image sources) WPF / paint.net may need.
 3. PipeWire route volume for hardware sinks (volume is the node's `Props` today).
 4. 32-bit: ray tracing and descriptor-heap extensions (union selectors in the Vulkan conversion).
 5. GL in child windows at their offset, `WGL_ARB_pbuffer`.

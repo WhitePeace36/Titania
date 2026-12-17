@@ -5,6 +5,7 @@
 #include <new>
 
 namespace d2d {
+TT_GUID(CLSID_D2D1Blend_, 0x81c5b77b, 0x13f8, 0x4cdd, 0xad, 0x20, 0xc8, 0x90, 0x54, 0x7a, 0xc6, 0x5d);
 
 /* ---- render targets ---- */
 enum RTKind { RT_DXGI, RT_HWND, RT_DC, RT_WIC, RT_BITMAP, RT_CONTEXT };
@@ -1598,7 +1599,7 @@ template <class I> struct RTFront : I {
     }
 };
 
-/* ---- ID2D1DeviceContext and ID2D1DeviceContext1 ---- */
+/* ---- ID2D1DeviceContext and its versions 1..6 ---- */
 /* the context an effect is drawn on (src/d2d1_effect_render.cpp) */
 struct ContextHost final : EffectHost {
     RT *r;
@@ -2059,11 +2060,123 @@ template <class I> struct DCFront : RTFront<I> {
     }
     void WINAPI FillOpacityMask1(ID2D1Bitmap *mask, ID2D1Brush *b, const D2D1_RECT_F *dst, const D2D1_RECT_F *src) override
     { RTL; RECORD(opacity_mask(mask, b, dst, src)); r->fill_opacity_mask(mask, b, dst, src); }
+
+    /* ---- ID2D1DeviceContext2..6 ---- */
+    /* objects Titania does not make yet: ink, gradient meshes, image sources, 3D lookup tables, sprite batches, SVG */
+    static HRESULT not_made(tt::IUnknown **out, const char *what)
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        TT_FIXME("d2d1: %s are not implemented\n", what);
+        return E_NOTIMPL;
+    }
+    /* so whatever is drawn of them is not one of ours */
+    void not_ours() { RTL; r->set_error(E_INVALIDARG); }
+    HRESULT WINAPI CreateInk(const void *, tt::IUnknown **out) override { return not_made(out, "ink objects"); }
+    HRESULT WINAPI CreateInkStyle(const void *, tt::IUnknown **out) override { return not_made(out, "ink styles"); }
+    HRESULT WINAPI CreateGradientMesh(const void *, UINT32, tt::IUnknown **out) override { return not_made(out, "gradient meshes"); }
+    HRESULT WINAPI CreateImageSourceFromWic(IWICBitmapSource_ *, UINT32, UINT32, tt::IUnknown **out) override { return not_made(out, "image sources"); }
+    HRESULT WINAPI CreateLookupTable3D(UINT32, const UINT32 *, const BYTE *, UINT32, const UINT32 *, tt::IUnknown **out) override
+    { return not_made(out, "3D lookup tables"); }
+    HRESULT WINAPI CreateImageSourceFromDxgi(tt::IUnknown **, UINT32, UINT32, UINT32, tt::IUnknown **out) override { return not_made(out, "image sources"); }
+    HRESULT WINAPI GetGradientMeshWorldBounds(tt::IUnknown *, D2D1_RECT_F *) override { return E_INVALIDARG; }
+    void WINAPI DrawInk(tt::IUnknown *, ID2D1Brush *, tt::IUnknown *) override { not_ours(); }
+    void WINAPI DrawGradientMesh(tt::IUnknown *) override { not_ours(); }
+    void WINAPI DrawGdiMetafile1(tt::IUnknown *, const D2D1_RECT_F *, const D2D1_RECT_F *) override { TT_FIXME("d2d1: DrawGdiMetafile is not implemented\n"); }
+    HRESULT WINAPI CreateTransformedImageSource(tt::IUnknown *, const void *, tt::IUnknown **out) override { return not_made(out, "image sources"); }
+    HRESULT WINAPI CreateSpriteBatch(tt::IUnknown **out) override { return not_made(out, "sprite batches"); }
+    void WINAPI DrawSpriteBatch(tt::IUnknown *, UINT32, UINT32, ID2D1Bitmap *, UINT32, UINT32) override { not_ours(); }
+    HRESULT WINAPI CreateSvgGlyphStyle(tt::IUnknown **out) override { return not_made(out, "SVG glyph styles"); }
+    /* the SVG glyph style and palette only change SVG and colour glyphs, which are drawn as outlines here */
+    void WINAPI DrawText2(const WCHAR *s, UINT32 n, IDWriteTextFormat *fmt, const D2D1_RECT_F *rect, ID2D1Brush *b, tt::IUnknown *, UINT32, UINT32 options, UINT32 measuring) override
+    { this->DrawText(s, n, fmt, rect, b, options, measuring); }
+    void WINAPI DrawTextLayout2(D2D1_POINT_2F origin, IDWriteTextLayout *layout, ID2D1Brush *b, tt::IUnknown *, UINT32, UINT32 options) override
+    { this->DrawTextLayout(origin, layout, b, options); }
+    /* shortcut: DirectWrite has no glyph images (IDWriteFontFace4::GetGlyphImageData) yet, so no glyph has one to draw */
+    void WINAPI DrawColorBitmapGlyphRun(UINT32, D2D1_POINT_2F, const DWRITE_GLYPH_RUN *run, UINT32, UINT32) override
+    { if (!run) not_ours(); else TT_FIXME("d2d1: colour bitmap glyphs are not drawn\n"); }
+    void WINAPI DrawSvgGlyphRun(D2D1_POINT_2F, const DWRITE_GLYPH_RUN *run, ID2D1Brush *, tt::IUnknown *, UINT32, UINT32) override
+    { if (!run) not_ours(); else TT_FIXME("d2d1: SVG glyphs are not drawn\n"); }
+    HRESULT WINAPI GetColorBitmapGlyphImage(UINT32, D2D1_POINT_2F, IDWriteFontFace *, FLOAT, UINT16, BOOL, const D2D1_MATRIX_3X2_F *, FLOAT, FLOAT,
+                                            D2D1_MATRIX_3X2_F *, ID2D1Image **out) override
+    { return not_made((tt::IUnknown **)out, "colour bitmap glyph images"); }
+    HRESULT WINAPI GetSvgGlyphImage(D2D1_POINT_2F, IDWriteFontFace *, FLOAT, UINT16, BOOL, const D2D1_MATRIX_3X2_F *, ID2D1Brush *, tt::IUnknown *, UINT32,
+                                    D2D1_MATRIX_3X2_F *, ID2D1CommandList **out) override
+    { return not_made((tt::IUnknown **)out, "SVG glyph images"); }
+    HRESULT WINAPI CreateSvgDocument(tt::IUnknown *, D2D1_SIZE_F, tt::IUnknown **out) override { return not_made(out, "SVG documents"); }
+    void WINAPI DrawSvgDocument(tt::IUnknown *) override { not_ours(); }
+    HRESULT WINAPI CreateColorContextFromDxgiColorSpace(UINT32 space, ID2D1ColorContext1 **out) override { return color_context_from_dxgi(r->factory, space, out); }
+    HRESULT WINAPI CreateColorContextFromSimpleColorProfile(const D2D1_SIMPLE_COLOR_PROFILE *p, ID2D1ColorContext1 **out) override
+    { return color_context_simple(r->factory, p, out); }
+    /* documented: what the Blend effect makes of the target (destination) and the image (source, placed like DrawImage
+     * places it). Both are copied into textures of the image's pixel box; the result replaces that box. */
+    void WINAPI BlendImage(ID2D1Image *img, UINT32 mode, const D2D1_POINT_2F *offset, const D2D1_RECT_F *rect, UINT32 interp) override
+    {
+        RTL;
+        if (!img || mode > 25 /* D2D1_BLEND_MODE_DIVISION */ || interp > 5) { r->set_error(E_INVALIDARG); return; }
+        if (r->list) { TT_FIXME("d2d1: BlendImage into a command list is not implemented\n"); r->set_error(E_NOTIMPL); return; }
+        if (!r->can_draw()) return;
+        D2D1_RECT_F lb;
+        HRESULT hr = this->GetImageLocalBounds(img, &lb);
+        if (FAILED(hr)) { r->set_error(hr); return; }
+        if (rect) lb = { fmaxf(lb.left, rect->left), fmaxf(lb.top, rect->top), fminf(lb.right, rect->right), fminf(lb.bottom, rect->bottom) };
+        if (!(lb.left < lb.right && lb.top < lb.bottom)) return;
+        D2D1_POINT_2F o = offset ? *offset : D2D1_POINT_2F{ 0, 0 };
+        D2D1_RECT_F px = bounds_of(mul(Mat{ 1, 0, 0, 1, o.x - (rect ? rect->left : 0), o.y - (rect ? rect->top : 0) }, r->dev_xf()), lb);
+        /* NaN (an infinite image under a turn) is the whole target */
+        float x0 = fmaxf(floorf(px.left), 0), y0 = fmaxf(floorf(px.top), 0);
+        float x1 = fminf(ceilf(px.right), (float)r->width()), y1 = fminf(ceilf(px.bottom), (float)r->height());
+        if (!(x0 < x1 && y0 < y1)) return;
+        D2D1_SIZE_U size = { (UINT32)(x1 - x0), (UINT32)(y1 - y0) };
+        D2D1_PIXEL_FORMAT f = { r->target->pf.format, D2D1_ALPHA_MODE_PREMULTIPLIED };
+        if (f.format == DXGI_FORMAT_B8G8R8X8_UNORM_) f.format = DXGI_FORMAT_B8G8R8A8_UNORM_;
+        Bitmap *dst = nullptr, *src = nullptr;
+        tt::IUnknown *fx = nullptr;
+        hr = bitmap_create(r->dev, size, nullptr, 0, r->target->pf, r->dpix, r->dpiy, 0, &dst);
+        if (SUCCEEDED(hr)) {
+            D2D1_POINT_2U at = { 0, 0 };
+            D2D1_RECT_U from = { (UINT32)x0, (UINT32)y0, (UINT32)x1, (UINT32)y1 };
+            hr = dst->CopyFromBitmap(&at, r->target, &from);
+        }
+        if (SUCCEEDED(hr)) hr = bitmap_create(r->dev, size, nullptr, 0, f, r->dpix, r->dpiy, D2D1_BITMAP_OPTIONS_TARGET, &src);
+        float sx = r->unit == D2D1_UNIT_MODE_PIXELS ? 1 : r->dpix / 96, sy = r->unit == D2D1_UNIT_MODE_PIXELS ? 1 : r->dpiy / 96;
+        Mat xf = r->xf;
+        if (SUCCEEDED(hr)) hr = r->on_texture(src, [&](auto &c) {
+            c.core.xf = mul(xf, Mat{ 1, 0, 0, 1, -x0 / sx, -y0 / sy });   /* the box's corner at the texture's */
+            c.DrawImage(img, offset, rect, interp, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+        });
+        if (SUCCEEDED(hr)) hr = effect_create(r->dev, CLSID_D2D1Blend_, &fx);
+        if (SUCCEEDED(hr)) {
+            Effect *e = effect_of(fx);
+            e->SetInput(0, dst, FALSE);
+            e->SetInput(1, src, FALSE);
+            hr = e->SetValue(0 /* Mode */, 0, (const BYTE *)&mode, sizeof mode);
+        }
+        if (SUCCEEDED(hr)) {
+            UINT32 unit = r->unit;
+            r->xf = Mat{ 1, 0, 0, 1, x0, y0 };
+            r->unit = D2D1_UNIT_MODE_PIXELS;
+            D2D1_RECT_F all = { 0, 0, (float)size.width, (float)size.height };
+            draw_effect(effect_of(fx), { 0, 0 }, &all, 0, D2D1_COMPOSITE_MODE_BOUNDED_SOURCE_COPY);
+            r->xf = xf;
+            r->unit = unit;
+        }
+        if (fx) fx->Release();
+        if (src) src->Release();
+        if (dst) dst->Release();
+        if (FAILED(hr)) r->set_error(hr);
+    }
 };
 
-/* every render target also answers ID2D1DeviceContext and ID2D1DeviceContext1, with a tear-off over the same core */
-static bool is_context_iid(const GUID &iid) { return iid == IID_ID2D1DeviceContext || iid == IID_ID2D1DeviceContext1; }
-struct DCTearOff final : DCFront<ID2D1DeviceContext1> {
+/* every render target also answers ID2D1DeviceContext..ID2D1DeviceContext6, with a tear-off over the same core */
+static bool is_context_iid(const GUID &iid)
+{
+    for (const GUID *g : { &IID_ID2D1DeviceContext, &IID_ID2D1DeviceContext1, &IID_ID2D1DeviceContext2, &IID_ID2D1DeviceContext3,
+                           &IID_ID2D1DeviceContext4, &IID_ID2D1DeviceContext5, &IID_ID2D1DeviceContext6 })
+        if (iid == *g) return true;
+    return false;
+}
+struct DCTearOff final : DCFront<ID2D1DeviceContext6> {
     tt::IUnknown *outer;
     LONG refs = 1;
     DCTearOff(RT *core, tt::IUnknown *o) : outer(o) { r = core; outer->AddRef(); }
@@ -2196,7 +2309,7 @@ template <class T> static HRESULT rt_qi(T *self, RT *core, const GUID &iid, void
     if (is_context_iid(*piid)) {
         auto *d = new (std::nothrow) DCTearOff(core, self);
         if (!d) return E_OUTOFMEMORY;
-        *out = static_cast<ID2D1DeviceContext1 *>(d);
+        *out = static_cast<ID2D1DeviceContext6 *>(d);
         return S_OK;
     }
     if (*piid == IID_ID2D1GdiInteropRenderTarget_) {
@@ -2267,7 +2380,7 @@ struct DCRTObj final : tt::Com<DCRTObj, RTFront<ID2D1DCRenderTarget>> {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return rt_qi(this, &core, iid, out, { &IID_ID2D1DCRenderTarget }); }
     HRESULT WINAPI BindDC(HDC dc, const RECT *rc) override;
 };
-struct ContextObj final : tt::Com<ContextObj, DCFront<ID2D1DeviceContext1>> {
+struct ContextObj final : tt::Com<ContextObj, DCFront<ID2D1DeviceContext6>> {
     RT core;
     ContextObj() { r = &core; core.self = this; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -2276,7 +2389,7 @@ struct ContextObj final : tt::Com<ContextObj, DCFront<ID2D1DeviceContext1>> {
         *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        if (is_context_iid(*piid)) { AddRef(); *out = static_cast<ID2D1DeviceContext1 *>(this); return S_OK; }
+        if (is_context_iid(*piid)) { AddRef(); *out = static_cast<ID2D1DeviceContext6 *>(this); return S_OK; }
         return rt_qi(this, &core, iid, out, {});
     }
 };

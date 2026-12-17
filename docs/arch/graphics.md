@@ -268,10 +268,15 @@ d2d1.dll is a builtin on Direct3D 11 (DXVK). Geometry is done on the CPU, pixels
   submit and flush (amdgpu resets the GPU for the whole desktop after 2 s), bands of 2^27, 2^34 and 8192 passes per top-level draw
   (more: `E_OUTOFMEMORY`); shader loops have fixed bounds. Bitmaps below a colour management effect keep their encoding (lists do not). Unknown and missing effects (turbulence, lighting,
   convolve, histogram, the photo effects, custom ones) are `D2DERR_EFFECT_IS_NOT_REGISTERED`; ICC profiles count as sRGB (FIXME). Tested in `tests/d2d1_effect.c`.
-- **Interface versions**: `ID2D1Factory2`, `ID2D1Device1`, `ID2D1DeviceContext1`. Geometry realisations hold the geometry and stroke and are
-  drawn through the mask cache. `QueryInterface` refuses the next versions because most of their methods are missing.
-  `ID2D1DeviceContext2` needs ink, gradient meshes, image sources, 3D lookup tables, metafiles and transformed image sources.
-  Version 3 adds sprite batches, 4 SVG glyphs and colour bitmap glyphs, 5 SVG documents and `ID2D1ColorContext1`, 6 `BlendImage`.
+- **Interface versions**: up to `ID2D1Factory7`, `ID2D1Device6`, `ID2D1DeviceContext6` and `ID2D1ColorContext1` (one object each answers
+  every version; every `CreateDevice`/`CreateDeviceContext` makes the same object). Geometry realisations hold the geometry and stroke and are
+  drawn through the mask cache. `ID2D1Device2::GetDxgiDevice` refuses (`D2DERR_INVALID_CALL`) on the device HWND, DC and WIC targets share,
+  like Windows; `FlushDeviceContexts` submits the device's batch. `BlendImage` draws the image (placed as `DrawImage` places it) into a
+  texture of its pixel box, copies the target's box into another and writes the Blend effect of the two back over the box
+  (`BOUNDED_SOURCE_COPY`); into a command list it is `E_NOTIMPL`. Colour contexts from a DXGI colour space (RGB ones only) or a simple
+  profile have no ICC profile. Not made yet (`E_NOTIMPL`, out pointer cleared; drawing a foreign one is `E_INVALIDARG` at `EndDraw`): ink,
+  gradient meshes, image sources, 3D lookup tables, transformed image sources, sprite batches, SVG glyph styles and documents, colour bitmap
+  and SVG glyph images (DirectWrite has no glyph images, so those runs draw nothing). Tested in `tests/d2d1_factory7.c`.
 - Not implemented (FIXME, E_NOTIMPL): effects, printing, SVG, ink. Grayscale antialiasing only (no ClearType). Tested in `tests/d2d1.c`.
 
 ## GDI (`src/gdi.cpp`, `src/gdi_draw.cpp`, `src/gdi_text.cpp`)

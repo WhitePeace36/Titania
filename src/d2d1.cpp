@@ -20,7 +20,8 @@
  * DrawText/DrawTextLayout go through IDWriteTextLayout::Draw with Titania's text renderer. DirectWrite
  * is used through its COM interfaces only.
  *
- * Not yet: custom effects (ID2D1EffectImpl), printing, SVG, ink, gradient meshes, ID2D1Factory3+ / ID2D1Device2+ / ID2D1DeviceContext2+.
+ * Not yet: custom effects (ID2D1EffectImpl), printing, SVG, ink, gradient meshes, sprite batches, image sources, colour glyphs
+ * (their ID2D1DeviceContext2..6 methods say E_NOTIMPL).
  */
 #include "d2d1_effect.h"
 namespace d2d {
@@ -41,7 +42,8 @@ HRESULT WINAPI Factory::QueryInterface(const GUID &iid, void **out)
         *out = static_cast<ID2D1Multithread *>(mt);
         return S_OK;
     }
-    return qi(*piid, out, { &IID_ID2D1Factory, &IID_ID2D1Factory1, &IID_ID2D1Factory2 });
+    return qi(*piid, out, { &IID_ID2D1Factory, &IID_ID2D1Factory1, &IID_ID2D1Factory2, &IID_ID2D1Factory3, &IID_ID2D1Factory4,
+                            &IID_ID2D1Factory5, &IID_ID2D1Factory6, &IID_ID2D1Factory7 });
 }
 
 UINT system_dpi()
@@ -487,6 +489,38 @@ HRESULT color_context_create(Factory *f, UINT32 space, const BYTE *profile, UINT
     } else if (space > D2D1_COLOR_SPACE_SCRGB) return E_INVALIDARG;   /* the others ignore the profile */
     *out = new (std::nothrow) ColorContext(f, space, std::move(p));
     return *out ? S_OK : E_OUTOFMEMORY;
+}
+/* ID2D1DeviceContext5: colour contexts without an ICC profile (GetProfileSize 0); drawing ignores them like the others */
+HRESULT color_context_from_dxgi(Factory *f, UINT32 space, ID2D1ColorContext1 **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    /* documented: RGB colour spaces only (DXGI_COLOR_SPACE_RGB_*); YCbCr, reserved and custom ones are refused */
+    const UINT32 rgb = 1u << 0 | 1u << 1 | 1u << 2 | 1u << 3 | 1u << 12 | 1u << 14 | 1u << 17 | 1u << 20 | 1u << 21;
+    if (space > 31 || !(rgb >> space & 1)) return E_INVALIDARG;
+    UINT32 d2d_space = space == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709_ ? D2D1_COLOR_SPACE_SRGB
+                     : space == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709_ ? D2D1_COLOR_SPACE_SCRGB : D2D1_COLOR_SPACE_CUSTOM;
+    auto *c = new (std::nothrow) ColorContext(f, d2d_space, {});
+    if (!c) return E_OUTOFMEMORY;
+    c->type = D2D1_COLOR_CONTEXT_TYPE_DXGI;
+    c->dxgi = space;
+    *out = c;
+    return S_OK;
+}
+HRESULT color_context_simple(Factory *f, const D2D1_SIMPLE_COLOR_PROFILE *p, ID2D1ColorContext1 **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    if (!p || !tt_mem_readable(p, sizeof(*p))) return E_INVALIDARG;
+    D2D1_SIMPLE_COLOR_PROFILE sp;
+    memcpy(&sp, p, sizeof sp);
+    if (sp.gamma > D2D1_GAMMA1_G2084) return E_INVALIDARG;
+    auto *c = new (std::nothrow) ColorContext(f, D2D1_COLOR_SPACE_CUSTOM, {});
+    if (!c) return E_OUTOFMEMORY;
+    c->type = D2D1_COLOR_CONTEXT_TYPE_SIMPLE;
+    c->simple = sp;
+    *out = c;
+    return S_OK;
 }
 HRESULT color_context_from_file(Factory *f, const WCHAR *name, ID2D1ColorContext **out)
 {
