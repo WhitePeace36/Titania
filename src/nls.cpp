@@ -1095,6 +1095,12 @@ BYTE width_of(DWORD flags, WCHAR c)
     bool wide = hira || c <= 0x3002 || c == 0x300C || c == 0x300D || (c >= 0x30A1 && c <= 0x30FC) || (c >= 0xFF01 && c <= 0xFF5E) || (c >= 0xFFE0 && c <= 0xFFE6);
     return (BYTE)(2 + (wide && !(flags & NORM_IGNOREWIDTH) ? 1 : 0) + (hira && !(flags & NORM_IGNOREKANATYPE) ? 2 : 0));
 }
+/* NORM_IGNOREWIDTH: a Latin ligature is its letters (Win11 26100: U+FB01 == "fi"); nullptr for any other character */
+const char16_t *width_ligature(DWORD flags, WCHAR c)
+{
+    static const char16_t lig[7][4] = { u"ff", u"fi", u"fl", u"ffi", u"ffl", u"\u017Ft", u"st" };
+    return (flags & NORM_IGNOREWIDTH) && c >= 0xFB00 && c <= 0xFB06 ? lig[c - 0xFB00] : nullptr;
+}
 /* width: those; sp: the word sort's characters */
 void collect_specials(DWORD flags, const WCHAR *s, int n, specials &width, specials &sp)
 {
@@ -1105,7 +1111,8 @@ void collect_specials(DWORD flags, const WCHAR *s, int n, specials &width, speci
         if (word && is_special(c)) { sp.add_char(kept, c, (flags & NORM_IGNOREWIDTH) != 0); continue; }
         if (is_ctrl_tie(c)) { sp.add_ctrl(kept, c); continue; }
         if (widths) width.add_width(kept, width_of(flags, c));
-        kept++;
+        const char16_t *lig = fold ? width_ligature(flags, c) : nullptr;
+        kept += lig ? (lig[2] ? 3 : 2) : 1;   /* positions in the folded text prepare() hands the collator */
     }
 }
 /* nothing for collect_specials in it, as in nearly every string */
@@ -1135,10 +1142,8 @@ void prepare(DWORD flags, bool native_ws, const WCHAR *s, int n, prepared &p)
             /* the kind of kana is left to the width weights (katakana first, as Windows), not ICU's tertiary order
              * (Win11 26100: U+30AB < U+304B with NORM_IGNOREWIDTH) */
             if (c >= 0x30A1 && c <= 0x30F6) c = (WCHAR)(c - 0x60);
-            /* NORM_IGNOREWIDTH: a Latin ligature is its letters (Win11 26100: U+FB01 == "fi") */
-            if ((flags & NORM_IGNOREWIDTH) && c >= 0xFB00 && c <= 0xFB06) {
-                static const char16_t lig[7][4] = { u"ff", u"fi", u"fl", u"ffi", u"ffl", u"\u017Ft", u"st" };
-                for (const char16_t *q = lig[c - 0xFB00]; *q; q++) out[o++] = (WCHAR)*q;
+            if (const char16_t *lig = width_ligature(flags, c)) {
+                for (; *lig; lig++) out[o++] = (WCHAR)*lig;
                 continue;
             }
         }

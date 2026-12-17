@@ -79,6 +79,7 @@ static ULONG sddl_w_len(const WCHAR *in, const WCHAR *want)
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(in, SDDL_REVISION_1, &sd, NULL)) return 0xFFFFFFFF;
     BOOL ok = ConvertSecurityDescriptorToStringSecurityDescriptorW(sd, SDDL_REVISION_1, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &s, &len);
     if (!ok || wcscmp(s, want)) len = 0xFFFFFFFE;
+    else if (LocalSize(s) < (SIZE_T)len * sizeof(WCHAR)) len = 0xFFFFFFFD;   /* a caller copying len characters stays in the block */
     LocalFree(s); LocalFree(sd);
     return len;
 }
@@ -204,6 +205,14 @@ static void test_nls(void)
     int r;
     CHECK((r = CompareStringEx(L"tr-TR", NORM_IGNOREWIDTH, L"\xFB01", 1, L"fi", 2, NULL, NULL, 0)) == CSTR_EQUAL, "fi ligature == fi with NORM_IGNOREWIDTH (%d)", r);
     CHECK((r = CompareStringEx(L"en-US", NORM_IGNOREWIDTH, L"x\xFB00y", 3, L"xffy", 4, NULL, NULL, 0)) == CSTR_EQUAL, "ff ligature (%d)", r);
+    /* the ligature's letters count as places for the kana width weights after it */
+    CHECK((r = CompareStringEx(L"en-US", NORM_IGNOREWIDTH, L"\xFB01\x304B", 2, L"fi\x304B", 3, NULL, NULL, 0)) == CSTR_EQUAL, "fi ligature + kana (%d)", r);
+    {
+        BYTE k1[64], k2[64];
+        int n1 = LCMapStringEx(L"en-US", LCMAP_SORTKEY | NORM_IGNOREWIDTH, L"\xFB01\x304B", 2, (WCHAR *)k1, sizeof k1, NULL, NULL, 0);
+        int n2 = LCMapStringEx(L"en-US", LCMAP_SORTKEY | NORM_IGNOREWIDTH, L"fi\x304B", 3, (WCHAR *)k2, sizeof k2, NULL, NULL, 0);
+        CHECK(n1 > 0 && n1 == n2 && !memcmp(k1, k2, (size_t)n1), "fi ligature + kana sort key (%d, %d)", n1, n2);
+    }
     CHECK((r = CompareStringEx(L"tr-TR", NORM_IGNOREWIDTH, L"\x30AB", 1, L"\x304B", 1, NULL, NULL, 0)) == CSTR_LESS_THAN, "katakana < hiragana (%d)", r);
     CHECK((r = CompareStringEx(L"tr-TR", NORM_IGNOREWIDTH, L"\x304B", 1, L"\x30AB", 1, NULL, NULL, 0)) == CSTR_GREATER_THAN, "hiragana > katakana (%d)", r);
     CHECK((r = CompareStringEx(L"en-US", NORM_IGNOREWIDTH | NORM_IGNOREKANATYPE, L"\x30AB", 1, L"\x304B", 1, NULL, NULL, 0)) == CSTR_EQUAL, "kana type ignored (%d)", r);
@@ -236,6 +245,8 @@ static void test_time(void)
     char a[32];
     SetLastError(0);
     CHECK(GetDateFormatA(0x409, LOCALE_NOUSEROVERRIDE, &st, "yyyy", a, 32) == 0 && GetLastError() == ERROR_INVALID_FLAGS, "A: picture + NOUSEROVERRIDE");
+    SetLastError(0);
+    CHECK(GetDateFormatA(0x12345678, LOCALE_NOUSEROVERRIDE, &st, "yyyy", a, 32) == 0 && GetLastError() == ERROR_INVALID_PARAMETER, "A: locale before flags (%lu)", GetLastError());
 
     SetLastError(0);
     CHECK(GetTimeFormatEx(L"en-US", LOCALE_NOUSEROVERRIDE, &st, L"HH", b, 128) == 0 && GetLastError() == ERROR_INVALID_FLAGS, "time picture + NOUSEROVERRIDE");

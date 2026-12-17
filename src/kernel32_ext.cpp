@@ -2545,7 +2545,6 @@ static WINAPI int tt_GetTimeFormatEx(const WCHAR *loc, DWORD flags, const SYSTEM
 }
 static WINAPI int tt_GetDateFormatA(DWORD lcid, DWORD flags, const SYSTEMTIME_ *d, const char *fmt, char *buf, int len)
 {
-    if (date_flags_bad(flags, fmt)) return (int)set_error_ret(ERROR_INVALID_FLAGS, 0);
     if (len < 0 || (len && !buf)) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
     if (fmt && !tt_mem_readable(fmt, 1)) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
     WCHAR *f = fmt ? tt_acp2w(fmt, -1) : NULL, w[512];

@@ -485,7 +485,8 @@ static WINAPI BOOL tt_ConvertSecurityDescriptorToStringSecurityDescriptorW(const
     std::string o;
     ULONG slack = 0;
     if (!sd_to_sddl_checked(sd, rev, what, out, o, slack)) return FALSE;
-    WCHAR *w = (WCHAR *)tt_local_alloc((o.size() + 1) * 2, false);
+    /* sized from the reported estimate below, as Windows, so a caller copying *len characters stays inside the block */
+    WCHAR *w = (WCHAR *)tt_local_alloc((o.size() + std::max<ULONG>(slack, 1)) * 2, true);
     if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     for (size_t i = 0; i <= o.size(); i++) w[i] = (WCHAR)(BYTE)o.c_str()[i];
     *out = w;
