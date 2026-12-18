@@ -309,7 +309,7 @@ static void test_mscms(void)
     CHECK(p_CreateColorTransformW(&bad_lcs, hprof, NULL, 2) == NULL && GetLastError() == ERROR_INVALID_PARAMETER,
           "bad LCS sig err=%lu", (unsigned long)GetLastError());
     SetLastError(0);
-    CHECK(p_CreateColorTransformW(&lcs, hprof, (HANDLE)(uintptr_t)0xDEAD, 2) == NULL && GetLastError() == ERROR_INVALID_PARAMETER,
+    CHECK(p_CreateColorTransformW(&lcs, hprof, (HANDLE)(uintptr_t)0xDEAD, 2) == NULL && GetLastError() == ERROR_INVALID_HANDLE,
           "bad target profile err=%lu", (unsigned long)GetLastError());
 
     HANDLE hxf = p_CreateColorTransformW(&lcs, hprof, NULL, 2);
@@ -476,9 +476,7 @@ static void test_ole_typelib(void)
 
 /* ================================================================ 4. WebServices */
 typedef struct { ULONG id; void *value; ULONG valueSize; } T_WS_PROP;
-typedef struct { ULONG bufferType; BYTE *bytes; ULONG length; } T_WS_BYTES;
-typedef struct { ULONG bufferType; T_WS_BYTES bytes; } T_WS_XML_BUF_TEXT;
-typedef struct { ULONG inputType; T_WS_BYTES encodedData; } T_WS_XML_READER_BUF_IN;
+typedef struct { ULONG inputType; const void *encodedData; ULONG encodedDataSize; } T_WS_XML_READER_BUF_IN;
 typedef struct { ULONG encodingType; ULONG charSet; } T_WS_XML_TEXT_ENC;
 typedef struct { ULONG nodeType; } T_WS_XML_NODE;
 
@@ -497,13 +495,14 @@ static void test_webservices(void)
     WFN(HRESULT, WsCreateChannel, (ULONG, ULONG, const T_WS_PROP *, ULONG, const void *, void **, void *));
     WFN(void, WsFreeChannel, (void *));
     WFN(HRESULT, WsCreateReader, (const T_WS_PROP *, ULONG, void **, void *));
-    WFN(HRESULT, WsSetInputToBuffer, (void *, const void *, ULONG, const T_WS_XML_TEXT_ENC *, const T_WS_PROP *, ULONG, void *));
+    WFN(HRESULT, WsSetInput, (void *, const T_WS_XML_TEXT_ENC *, const T_WS_XML_READER_BUF_IN *, const T_WS_PROP *, ULONG, void *));
     WFN(HRESULT, WsReadNode, (void *, void *));
     WFN(HRESULT, WsGetReaderNode, (void *, const T_WS_XML_NODE **, void *));
     WFN(HRESULT, WsReadStartElement, (void *, void *));
     WFN(HRESULT, WsReadEndElement, (void *, void *));
     WFN(HRESULT, WsReadToStartElement, (void *, const void *, const void *, BOOL *, void *));
     WFN(HRESULT, WsMoveReader, (void *, ULONG, BOOL *, void *));
+    WFN(HRESULT, WsSkipNode, (void *, void *));
     WFN(void, WsFreeReader, (void *));
 #undef WFN
     if (g_fails) return;
@@ -543,7 +542,8 @@ static void test_webservices(void)
     if (reader) {
         T_WS_XML_TEXT_ENC enc = { 1 /* WS_XML_READER_ENCODING_TYPE_TEXT */, 1 /* UTF8 */ };
         const char dummy[1] = { 0 };
-        CHECK(p_WsSetInputToBuffer(reader, dummy, 0, &enc, NULL, 0, NULL) == S_OK, "WsSetInputToBuffer(empty)");
+        T_WS_XML_READER_BUF_IN empty_in = { 1 /* WS_XML_READER_INPUT_TYPE_BUFFER */, dummy, 0 };
+        CHECK(p_WsSetInput(reader, &enc, &empty_in, NULL, 0, NULL) == S_OK, "WsSetInput(empty)");
         CHECK(p_WsReadNode(reader, NULL) == (HRESULT)0x803D0000u, "WsReadNode(empty) -> WS_E_INVALID_FORMAT");
         const T_WS_XML_NODE *node = NULL;
         CHECK(p_WsGetReaderNode(reader, &node, NULL) == S_OK && node && node->nodeType == 9 /* BOF */,
@@ -551,12 +551,14 @@ static void test_webservices(void)
         CHECK(p_WsReadNode(reader, NULL) == (HRESULT)0x803D0001u, "faulted WsReadNode -> WS_E_OBJECT_FAULTED");
         CHECK(p_WsReadStartElement(reader, NULL) == (HRESULT)0x803D0001u, "faulted WsReadStartElement -> WS_E_OBJECT_FAULTED");
         CHECK(p_WsReadEndElement(reader, NULL) == (HRESULT)0x803D0001u, "faulted WsReadEndElement -> WS_E_OBJECT_FAULTED");
+        CHECK(p_WsSkipNode(reader, NULL) == (HRESULT)0x803D0001u, "faulted WsSkipNode -> WS_E_OBJECT_FAULTED");
         BOOL found = FALSE;
         CHECK(p_WsMoveReader(reader, 0, &found, NULL) == (HRESULT)0x803D0001u, "faulted WsMoveReader -> WS_E_OBJECT_FAULTED");
 
         /* Resetting input clears faulted state */
         const char xml[] = "<a/>";
-        CHECK(p_WsSetInputToBuffer(reader, xml, (ULONG)(sizeof(xml) - 1), &enc, NULL, 0, NULL) == S_OK, "WsSetInputToBuffer(valid)");
+        T_WS_XML_READER_BUF_IN valid_in = { 1 /* WS_XML_READER_INPUT_TYPE_BUFFER */, xml, (ULONG)(sizeof(xml) - 1) };
+        CHECK(p_WsSetInput(reader, &enc, &valid_in, NULL, 0, NULL) == S_OK, "WsSetInput(valid)");
         CHECK(p_WsReadNode(reader, NULL) == S_OK, "WsReadNode after reset");
         CHECK(p_WsGetReaderNode(reader, &node, NULL) == S_OK && node && node->nodeType == 1 /* ELEMENT */,
               "valid element nodeType=%lu", node ? (unsigned long)node->nodeType : 99ul);

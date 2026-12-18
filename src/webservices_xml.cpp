@@ -2689,6 +2689,7 @@ HRESULT WINAPI WsMoveReader(WS_XML_READER *reader, WS_MOVE_TO moveTo, BOOL *foun
 HRESULT WINAPI WsSkipNode(WS_XML_READER *reader, WS_ERROR *error) {
     if (!valid_reader(reader)) return E_INVALIDARG;
     if (!reader->hasInput) return WS_E_INVALID_OPERATION;
+    if (reader->faulted) return WS_E_OBJECT_FAULTED;
     if (reader->streamReadCb && !reader->streamEof) {
         HRESULT hr = reader_ensure_stream_loaded(reader, error);
         if (FAILED(hr)) return hr;

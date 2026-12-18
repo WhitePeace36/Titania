@@ -4385,6 +4385,7 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
         }
         return false;
     }
+    void pin_ref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
     {
@@ -4895,20 +4896,14 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
 
 ULONG WINAPI CreateTypeInfo2Impl::AddRef()
 {
-    ULONG r = 0;
-    CreateTypeLib2Impl *add_lib = nullptr;
-    {
-        tt::ScopedLock l(lock);
-        uint32_t ext = (state & TI_REF_MASK) + 1u;
-        state = (state & TI_OWNED_BIT) | ext;
-        if (ext == 1u && owner && !holds_owner) {
-            holds_owner = true;
-            add_lib = owner;
-        }
-        r = ext;
+    tt::ScopedLock l(lock);
+    uint32_t ext = (state & TI_REF_MASK) + 1u;
+    state = (state & TI_OWNED_BIT) | ext;
+    if (ext == 1u && owner && !holds_owner) {
+        holds_owner = true;
+        owner->pin_ref();
     }
-    if (add_lib) add_lib->AddRef();
-    return r;
+    return ext;
 }
 
 ULONG WINAPI CreateTypeInfo2Impl::Release()
