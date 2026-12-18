@@ -2795,6 +2795,8 @@
 { "uxtheme", 137, "IsDarkModeAllowedForWindow" },
 { "uxtheme", 138, "ShouldSystemUseDarkMode" },
 { "uxtheme", 139, "IsDarkModeAllowedForApp" },
+{ "winbio", 1, "WinBioNotifyPasswordChange" },
+{ "winbio", 2, "_BioLogonIdentifiedUser" },
 { "wininet", 101, "DoConnectoidsExist" },
 { "wininet", 102, "GetDiskInfoA" },
 { "wininet", 103, "PerformOperationOverUrlCacheA" },

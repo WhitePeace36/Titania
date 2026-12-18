@@ -3930,3 +3930,10 @@ src/pdh.cpp               ^(perflib|p2_diag_441|eat_sparse_p1_468|wave_1151_fuzz
 src/esent.cpp             ^(esent|eat_sparse_p3_470|wave_1139_sweep93_esent_mscms_tlb_ws|wave_1158_p1_p2_rpc_dbg_esent_pdh|wave_1179_s98_rpc_dbg_esent_pdh)\b
 src/ndr_ext.cpp           ^(rpcrt4|rpcndr|p3_com_450|p1_stub_zero_ndrmarshal_493|wave_1073_wine_conf_ole_rpc|wave_1158_p1_p2_rpc_dbg_esent_pdh|wave_1179_s98_rpc_dbg_esent_pdh)\b
 src/rpcrt4_ext.cpp        ^(rpcrt4|rpcndr|eat_sparse_p4_471|p3_com_450|wave_869|wave_1148_guardpage_faults|wave_1158_p1_p2_rpc_dbg_esent_pdh|wave_1179_s98_rpc_dbg_esent_pdh)\b
+# wave_1174: P3 samlib (65), winbio (74), pstorec (+2), ntdsapi (3 free tracking), activeds (2 SD converters)
+tests/wave_1174_p3_samlib_winbio_sec.c ^wave_1174_p3_samlib_winbio_sec\b
+src/samlib.cpp            ^(wave_1174_p3_samlib_winbio_sec|export_parity|builtin)\b
+src/winbio.cpp            ^(wave_1174_p3_samlib_winbio_sec|export_parity|builtin)\b
+src/activeds.cpp          ^(activeds|wave_1174_p3_samlib_winbio_sec)\b
+src/p4_satellites.cpp     ^(p4_other_460|wave_1174_p3_samlib_winbio_sec)\b
+src/p2_security_ext.cpp   ^(p2_sec_439|wave_1174_p3_samlib_winbio_sec)\b

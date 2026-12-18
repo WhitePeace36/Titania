@@ -10,7 +10,383 @@
  */
 #include "titania.h"
 #include "com.h"
+#include "security_internal.h"
+#include <atomic>
+#include <new>
+#include <string>
+#include <unordered_set>
 #include <vector>
+
+namespace tt_activeds {
+
+TT_GUID(IID_IDispatch_ads_,            0x00020400, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IADsSecurityDescriptor_,   0xb8c787ca, 0x9bdd, 0x11d0, 0x85, 0x2c, 0x00, 0xc0, 0x4f, 0xd8, 0xd5, 0x03);
+
+struct IDispatch_ads : tt::IUnknown {
+    virtual HRESULT WINAPI GetTypeInfoCount(UINT *pctinfo) = 0;
+    virtual HRESULT WINAPI GetTypeInfo(UINT iTInfo, DWORD lcid, void **ppTInfo) = 0;
+    virtual HRESULT WINAPI GetIDsOfNames(const GUID &riid, WCHAR **rgszNames, UINT cNames, DWORD lcid, LONG *rgDispId) = 0;
+    virtual HRESULT WINAPI Invoke(LONG dispIdMember, const GUID &riid, DWORD lcid, WORD wFlags,
+                                  void *pDispParams, void *pVarResult, void *pExcepInfo, UINT *puArgErr) = 0;
+};
+
+struct IADsSecurityDescriptor_ : IDispatch_ads {
+    virtual HRESULT WINAPI get_Revision(LONG *retval) = 0;
+    virtual HRESULT WINAPI put_Revision(LONG lnRevision) = 0;
+    virtual HRESULT WINAPI get_Control(LONG *retval) = 0;
+    virtual HRESULT WINAPI put_Control(LONG lnControl) = 0;
+    virtual HRESULT WINAPI get_Owner(WCHAR **retval) = 0;
+    virtual HRESULT WINAPI put_Owner(WCHAR *bstrOwner) = 0;
+    virtual HRESULT WINAPI get_OwnerDefaulted(SHORT *retval) = 0;
+    virtual HRESULT WINAPI put_OwnerDefaulted(SHORT fOwnerDefaulted) = 0;
+    virtual HRESULT WINAPI get_Group(WCHAR **retval) = 0;
+    virtual HRESULT WINAPI put_Group(WCHAR *bstrGroup) = 0;
+    virtual HRESULT WINAPI get_GroupDefaulted(SHORT *retval) = 0;
+    virtual HRESULT WINAPI put_GroupDefaulted(SHORT fGroupDefaulted) = 0;
+    virtual HRESULT WINAPI get_DiscretionaryAcl(IDispatch_ads **retval) = 0;
+    virtual HRESULT WINAPI put_DiscretionaryAcl(IDispatch_ads *pDiscretionaryAcl) = 0;
+    virtual HRESULT WINAPI get_DaclDefaulted(SHORT *retval) = 0;
+    virtual HRESULT WINAPI put_DaclDefaulted(SHORT fDaclDefaulted) = 0;
+    virtual HRESULT WINAPI get_SystemAcl(IDispatch_ads **retval) = 0;
+    virtual HRESULT WINAPI put_SystemAcl(IDispatch_ads *pSystemAcl) = 0;
+    virtual HRESULT WINAPI get_SaclDefaulted(SHORT *retval) = 0;
+    virtual HRESULT WINAPI put_SaclDefaulted(SHORT fSaclDefaulted) = 0;
+    virtual HRESULT WINAPI CopySecurityDescriptor(IDispatch_ads **ppSecurityDescriptor) = 0;
+};
+
+static pthread_mutex_t g_ads_sd_mu = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_set<void *> g_ads_sd_live;
+
+static WCHAR *ads_alloc_bstr(const std::u16string &s)
+{
+    auto fn = (WCHAR *(WINAPI *)(const WCHAR *))tt_builtin_lookup("oleaut32", "SysAllocString");
+    if (!fn) return nullptr;
+    std::vector<WCHAR> tmp(s.size() + 1, 0);
+    for (size_t i = 0; i < s.size(); i++) tmp[i] = (WCHAR)s[i];
+    return fn(tmp.data());
+}
+
+static bool ads_read_bstr(const WCHAR *s, std::u16string &out)
+{
+    out.clear();
+    if (!s) return true;
+    for (size_t i = 0; i < 4096; i++) {
+        if (!tt_mem_readable(s + i, sizeof(WCHAR))) return false;
+        if (!s[i]) return true;
+        out.push_back((char16_t)s[i]);
+    }
+    return false;
+}
+
+static std::u16string ads_sid_to_u16(const BYTE *sid)
+{
+    if (!sid) return {};
+    char *str = tt_sec::sid_string(sid);
+    if (!str) return {};
+    std::u16string out;
+    for (const char *p = str; *p; ++p) out.push_back((char16_t)(unsigned char)*p);
+    free(str);
+    return out;
+}
+
+static bool probe_com_vtable(void *p)
+{
+    if (!p || !tt_mem_readable(p, sizeof(void *))) return false;
+    void **vt = *(void ***)p;
+    if (!vt || !tt_mem_readable(vt, 3 * sizeof(void *))) return false;
+    return vt[1] && tt_mem_readable(vt[1], 1) && vt[2] && tt_mem_readable(vt[2], 1);
+}
+
+struct ADsSecurityDescriptorObj final : IADsSecurityDescriptor_ {
+    std::atomic<ULONG> ref_{1};
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    LONG revision_ = 1;
+    LONG control_ = 0x8000; /* SE_SELF_RELATIVE */
+    std::u16string owner_;
+    std::u16string group_;
+    std::vector<BYTE> raw_sd_;
+    IDispatch_ads *dacl_ = nullptr;
+    IDispatch_ads *sacl_ = nullptr;
+
+    ADsSecurityDescriptorObj() {
+        tt::ScopedLock lk(g_ads_sd_mu);
+        g_ads_sd_live.insert(static_cast<IADsSecurityDescriptor_ *>(this));
+    }
+    ~ADsSecurityDescriptorObj() {
+        {
+            tt::ScopedLock lk(g_ads_sd_mu);
+            g_ads_sd_live.erase(static_cast<IADsSecurityDescriptor_ *>(this));
+        }
+        IDispatch_ads *d = nullptr, *s = nullptr;
+        {
+            tt::ScopedLock lk(mu_);
+            d = dacl_; dacl_ = nullptr;
+            s = sacl_; sacl_ = nullptr;
+        }
+        if (d) { tt::AppCall app; d->Release(); }
+        if (s) { tt::AppCall app; s->Release(); }
+    }
+
+    bool init_from_sd(const BYTE *sd, DWORD sd_len) {
+        sd_view v{};
+        if (!tt_sec::view_sd((const SD_ *)sd, sd_len, v)) return false;
+        std::vector<BYTE> norm = tt_sec::build_sd(v, 0xFu);
+        if (norm.empty()) return false;
+        revision_ = sd[0];
+        control_ = (LONG)(v.ctrl | 0x8000u);
+        owner_ = ads_sid_to_u16(v.part[0]);
+        group_ = ads_sid_to_u16(v.part[1]);
+        raw_sd_ = std::move(norm);
+        return true;
+    }
+
+    std::vector<BYTE> export_sd(DWORD info) {
+        std::vector<BYTE> raw;
+        LONG ctrl = 0;
+        std::u16string ow, gr;
+        {
+            tt::ScopedLock lk(mu_);
+            raw = raw_sd_;
+            ctrl = control_;
+            ow = owner_;
+            gr = group_;
+        }
+        sd_view v{};
+        if (!raw.empty()) tt_sec::view_sd((const SD_ *)raw.data(), raw.size(), v);
+        v.ctrl = (WORD)(ctrl | 0x8000u);
+        tt_sec::sid_buf ow_buf{}, gr_buf{};
+        if (!ow.empty()) {
+            std::string a;
+            a.reserve(ow.size());
+            for (char16_t c : ow) a.push_back(c < 0x80 ? (char)c : '?');
+            const char *p = a.c_str();
+            if (tt_sec::sddl_sid(p, &ow_buf)) v.part[0] = ow_buf.b;
+        }
+        if (!gr.empty()) {
+            std::string a;
+            a.reserve(gr.size());
+            for (char16_t c : gr) a.push_back(c < 0x80 ? (char)c : '?');
+            const char *p = a.c_str();
+            if (tt_sec::sddl_sid(p, &gr_buf)) v.part[1] = gr_buf.b;
+        }
+        DWORD what = info ? (info & 0xFu) : 0xFu;
+        return tt_sec::build_sd(v, what);
+    }
+
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
+        if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+        *ppv = nullptr;
+        const GUID *volatile piid = &riid;
+        if (!piid || !tt_mem_readable((const void *)piid, sizeof(GUID))) return E_INVALIDARG;
+        GUID g = *piid;
+        if (g == IID_IUnknown || g == IID_IDispatch_ads_ || g == IID_IADsSecurityDescriptor_) {
+            AddRef();
+            *ppv = static_cast<IADsSecurityDescriptor_ *>(this);
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
+    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) delete this; return r; }
+
+    HRESULT WINAPI GetTypeInfoCount(UINT *pctinfo) override {
+        if (!pctinfo || !tt_mem_writable(pctinfo, sizeof(UINT))) return E_POINTER;
+        *pctinfo = 0;
+        return S_OK;
+    }
+    HRESULT WINAPI GetTypeInfo(UINT, DWORD, void **ppTInfo) override {
+        if (ppTInfo && tt_mem_writable(ppTInfo, sizeof(void *))) *ppTInfo = nullptr;
+        return (HRESULT)0x8002000B; /* DISP_E_BADINDEX */
+    }
+    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT cNames, DWORD, LONG *rgDispId) override {
+        if (rgDispId && cNames && tt_mem_writable(rgDispId, cNames * sizeof(LONG)))
+            for (UINT i = 0; i < cNames; i++) rgDispId[i] = -1;
+        return (HRESULT)0x80020006; /* DISP_E_UNKNOWNNAME */
+    }
+    HRESULT WINAPI Invoke(LONG, const GUID &, DWORD, WORD, void *, void *, void *, UINT *) override {
+        return (HRESULT)0x80020003; /* DISP_E_MEMBERNOTFOUND */
+    }
+
+    HRESULT WINAPI get_Revision(LONG *retval) override {
+        if (!retval || !tt_mem_writable(retval, sizeof(LONG))) return E_POINTER;
+        LONG v = 0;
+        { tt::ScopedLock lk(mu_); v = revision_; }
+        *retval = v;
+        return S_OK;
+    }
+    HRESULT WINAPI put_Revision(LONG lnRevision) override {
+        tt::ScopedLock lk(mu_);
+        revision_ = lnRevision;
+        return S_OK;
+    }
+    HRESULT WINAPI get_Control(LONG *retval) override {
+        if (!retval || !tt_mem_writable(retval, sizeof(LONG))) return E_POINTER;
+        LONG v = 0;
+        { tt::ScopedLock lk(mu_); v = control_; }
+        *retval = v;
+        return S_OK;
+    }
+    HRESULT WINAPI put_Control(LONG lnControl) override {
+        tt::ScopedLock lk(mu_);
+        control_ = lnControl;
+        return S_OK;
+    }
+    HRESULT WINAPI get_Owner(WCHAR **retval) override {
+        if (!retval || !tt_mem_writable(retval, sizeof(WCHAR *))) return E_POINTER;
+        *retval = nullptr;
+        std::u16string s;
+        { tt::ScopedLock lk(mu_); s = owner_; }
+        WCHAR *b = ads_alloc_bstr(s);
+        if (!b) return E_OUTOFMEMORY;
+        *retval = b;
+        return S_OK;
+    }
+    HRESULT WINAPI put_Owner(WCHAR *bstrOwner) override {
+        std::u16string s;
+        if (!ads_read_bstr(bstrOwner, s)) return E_INVALIDARG;
+        tt::ScopedLock lk(mu_);
+        owner_ = std::move(s);
+        return S_OK;
+    }
+    HRESULT WINAPI get_OwnerDefaulted(SHORT *retval) override {
+        if (!retval || !tt_mem_writable(retval, sizeof(SHORT))) return E_POINTER;
+        LONG c = 0;
+        { tt::ScopedLock lk(mu_); c = control_; }
+        *retval = (c & 0x0001) ? -1 : 0;
+        return S_OK;
+    }
+    HRESULT WINAPI put_OwnerDefaulted(SHORT f) override {
+        tt::ScopedLock lk(mu_);
+        if (f) control_ |= 0x0001; else control_ &= ~0x0001;
+        return S_OK;
+    }
+    HRESULT WINAPI get_Group(WCHAR **retval) override {
+        if (!retval || !tt_mem_writable(retval, sizeof(WCHAR *))) return E_POINTER;
+        *retval = nullptr;
+        std::u16string s;
+        { tt::ScopedLock lk(mu_); s = group_; }
+        WCHAR *b = ads_alloc_bstr(s);
+        if (!b) return E_OUTOFMEMORY;
+        *retval = b;
+        return S_OK;
+    }
+    HRESULT WINAPI put_Group(WCHAR *bstrGroup) override {
+        std::u16string s;
+        if (!ads_read_bstr(bstrGroup, s)) return E_INVALIDARG;
+        tt::ScopedLock lk(mu_);
+        group_ = std::move(s);
+        return S_OK;
+    }
+    HRESULT WINAPI get_GroupDefaulted(SHORT *retval) override {
+        if (!retval || !tt_mem_writable(retval, sizeof(SHORT))) return E_POINTER;
+        LONG c = 0;
+        { tt::ScopedLock lk(mu_); c = control_; }
+        *retval = (c & 0x0002) ? -1 : 0;
+        return S_OK;
+    }
+    HRESULT WINAPI put_GroupDefaulted(SHORT f) override {
+        tt::ScopedLock lk(mu_);
+        if (f) control_ |= 0x0002; else control_ &= ~0x0002;
+        return S_OK;
+    }
+    HRESULT WINAPI get_DiscretionaryAcl(IDispatch_ads **retval) override {
+        if (!retval || !tt_mem_writable(retval, sizeof(void *))) return E_POINTER;
+        *retval = nullptr;
+        IDispatch_ads *d = nullptr;
+        { tt::ScopedLock lk(mu_); d = dacl_; }
+        if (d) {
+            { tt::AppCall app; d->AddRef(); }
+            *retval = d;
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI put_DiscretionaryAcl(IDispatch_ads *p) override {
+        if (p) {
+            if (!probe_com_vtable(p)) return E_INVALIDARG;
+            tt::AppCall app;
+            p->AddRef();
+        }
+        IDispatch_ads *old = nullptr;
+        { tt::ScopedLock lk(mu_); old = dacl_; dacl_ = p; }
+        if (old) { tt::AppCall app; old->Release(); }
+        return S_OK;
+    }
+    HRESULT WINAPI get_DaclDefaulted(SHORT *retval) override {
+        if (!retval || !tt_mem_writable(retval, sizeof(SHORT))) return E_POINTER;
+        LONG c = 0;
+        { tt::ScopedLock lk(mu_); c = control_; }
+        *retval = (c & 0x0008) ? -1 : 0;
+        return S_OK;
+    }
+    HRESULT WINAPI put_DaclDefaulted(SHORT f) override {
+        tt::ScopedLock lk(mu_);
+        if (f) control_ |= 0x0008; else control_ &= ~0x0008;
+        return S_OK;
+    }
+    HRESULT WINAPI get_SystemAcl(IDispatch_ads **retval) override {
+        if (!retval || !tt_mem_writable(retval, sizeof(void *))) return E_POINTER;
+        *retval = nullptr;
+        IDispatch_ads *s = nullptr;
+        { tt::ScopedLock lk(mu_); s = sacl_; }
+        if (s) {
+            { tt::AppCall app; s->AddRef(); }
+            *retval = s;
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI put_SystemAcl(IDispatch_ads *p) override {
+        if (p) {
+            if (!probe_com_vtable(p)) return E_INVALIDARG;
+            tt::AppCall app;
+            p->AddRef();
+        }
+        IDispatch_ads *old = nullptr;
+        { tt::ScopedLock lk(mu_); old = sacl_; sacl_ = p; }
+        if (old) { tt::AppCall app; old->Release(); }
+        return S_OK;
+    }
+    HRESULT WINAPI get_SaclDefaulted(SHORT *retval) override {
+        if (!retval || !tt_mem_writable(retval, sizeof(SHORT))) return E_POINTER;
+        LONG c = 0;
+        { tt::ScopedLock lk(mu_); c = control_; }
+        *retval = (c & 0x0020) ? -1 : 0;
+        return S_OK;
+    }
+    HRESULT WINAPI put_SaclDefaulted(SHORT f) override {
+        tt::ScopedLock lk(mu_);
+        if (f) control_ |= 0x0020; else control_ &= ~0x0020;
+        return S_OK;
+    }
+    HRESULT WINAPI CopySecurityDescriptor(IDispatch_ads **pp) override {
+        if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
+        *pp = nullptr;
+        auto *c = new (std::nothrow) ADsSecurityDescriptorObj();
+        if (!c) return E_OUTOFMEMORY;
+        IDispatch_ads *d = nullptr, *s = nullptr;
+        {
+            tt::ScopedLock lk(mu_);
+            c->revision_ = revision_;
+            c->control_ = control_;
+            c->owner_ = owner_;
+            c->group_ = group_;
+            c->raw_sd_ = raw_sd_;
+            d = dacl_;
+            s = sacl_;
+        }
+        if (d) { { tt::AppCall app; d->AddRef(); } c->dacl_ = d; }
+        if (s) { { tt::AppCall app; s->AddRef(); } c->sacl_ = s; }
+        *pp = static_cast<IDispatch_ads *>(c);
+        return S_OK;
+    }
+};
+
+static bool is_tracked_ads_sd(void *p)
+{
+    tt::ScopedLock lk(g_ads_sd_mu);
+    return g_ads_sd_live.count(p) > 0;
+}
+
+} /* namespace tt_activeds */
 
 namespace {
 
@@ -449,20 +825,65 @@ static WINAPI HRESULT tt_ConvertSecDescriptorToVariant(const WCHAR *server, void
     (void)server; (void)creds; (void)flags;
     if (!out_var || !tt_mem_writable(out_var, sizeof(*out_var))) return E_ADS_BAD_PARAMETER;
     memset(out_var, 0, sizeof(*out_var));
-    if (!sd || !sd_len || !tt_mem_readable(sd, sd_len)) return E_ADS_BAD_PARAMETER;
-    return E_NOTIMPL;
+    if (!sd || sd_len < 20 || sd_len > 65536 || !tt_mem_readable(sd, sd_len)) return E_ADS_BAD_PARAMETER;
+    std::vector<BYTE> copy(sd, sd + sd_len);
+    auto *obj = new (std::nothrow) tt_activeds::ADsSecurityDescriptorObj();
+    if (!obj) return E_OUTOFMEMORY;
+    if (!obj->init_from_sd(copy.data(), (DWORD)copy.size())) {
+        obj->Release();
+        return E_ADS_BAD_PARAMETER;
+    }
+    out_var->vt = 9 /* VT_DISPATCH */;
+    out_var->byref = static_cast<tt_activeds::IDispatch_ads *>(obj);
+    return S_OK;
 }
 
 static WINAPI HRESULT tt_ConvertSecurityDescriptorToSecDes(const WCHAR *server, void *creds, DWORD flags,
     void *secdes_obj, BYTE **out_sd, DWORD *out_len, DWORD info)
 {
-    (void)server; (void)creds; (void)flags; (void)info;
+    (void)server; (void)creds; (void)flags;
     if (!out_sd || !out_len || !tt_mem_writable(out_sd, sizeof(*out_sd)) || !tt_mem_writable(out_len, sizeof(*out_len)))
         return E_ADS_BAD_PARAMETER;
     *out_sd = nullptr;
     *out_len = 0;
     if (!secdes_obj) return E_ADS_BAD_PARAMETER;
-    return E_NOTIMPL;
+
+    void *qi_obj = nullptr;
+    bool tracked = tt_activeds::is_tracked_ads_sd(secdes_obj);
+    tt_activeds::ADsSecurityDescriptorObj *sd_impl = nullptr;
+    if (tracked) {
+        sd_impl = static_cast<tt_activeds::ADsSecurityDescriptorObj *>(
+            static_cast<tt_activeds::IADsSecurityDescriptor_ *>(secdes_obj));
+    } else if (tt_mem_readable(secdes_obj, sizeof(void *))) {
+        void **vt = *(void ***)secdes_obj;
+        if (vt && tt_mem_readable(vt, 3 * sizeof(void *)) && vt[0] && tt_mem_readable(vt[0], 1)) {
+            HRESULT qhr = E_FAIL;
+            {
+                tt::AppCall app;
+                qhr = com_qi(secdes_obj, tt_activeds::IID_IADsSecurityDescriptor_, &qi_obj);
+            }
+            if (qhr == S_OK && qi_obj) {
+                if (tt_activeds::is_tracked_ads_sd(qi_obj)) {
+                    sd_impl = static_cast<tt_activeds::ADsSecurityDescriptorObj *>(
+                        static_cast<tt_activeds::IADsSecurityDescriptor_ *>(qi_obj));
+                }
+            }
+        }
+    }
+    if (!sd_impl) {
+        if (qi_obj) com_release(qi_obj);
+        return E_ADS_BAD_PARAMETER;
+    }
+
+    std::vector<BYTE> bytes = sd_impl->export_sd(info);
+    if (qi_obj) com_release(qi_obj);
+    if (bytes.empty()) return E_FAIL;
+    BYTE *mem = (BYTE *)tt_AllocADsMem((DWORD)bytes.size());
+    if (!mem) return E_OUTOFMEMORY;
+    memcpy(mem, bytes.data(), bytes.size());
+    *out_sd = mem;
+    *out_len = (DWORD)bytes.size();
+    return S_OK;
 }
 
 /* a VT_ARRAY | VT_VARIANT of `count` items made by `item` */

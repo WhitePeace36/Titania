@@ -1476,6 +1476,8 @@ struct DsAllocState {
     std::unordered_set<void *> spn_allocs;
     std::unordered_set<void *> res_allocs;
     std::unordered_set<void *> dc_info_allocs;
+    std::unordered_set<void *> schema_guid_allocs;
+    std::unordered_set<void *> replica_info_allocs;
     std::unordered_map<void *, size_t> cred_allocs;
 };
 DsAllocState &ds_alloc_state() { static DsAllocState s; return s; }
@@ -2820,8 +2822,21 @@ static WINAPI DWORD tt_DsMapSchemaGuidsW(HANDLE hDs, DWORD cGuids, void *rGuids,
 }
 static WINAPI DWORD tt_DsMapSchemaGuidsA(HANDLE hDs, DWORD cGuids, void *rGuids, void **ppGuidMap)
 { return tt_DsMapSchemaGuidsW(hDs, cGuids, rGuids, ppGuidMap); }
-static WINAPI void tt_DsFreeSchemaGuidMapW(void *p) { (void)p; }
-static WINAPI void tt_DsFreeSchemaGuidMapA(void *p) { (void)p; }
+static WINAPI void tt_DsFreeSchemaGuidMapW(void *p)
+{
+    if (!p) return;
+    bool owned = false;
+    {
+        auto &ds = ds_alloc_state();
+        tt::ScopedLock lk(ds.mu);
+        owned = ds.schema_guid_allocs.erase(p) > 0;
+    }
+    if (owned) free(p);
+}
+static WINAPI void tt_DsFreeSchemaGuidMapA(void *p)
+{
+    tt_DsFreeSchemaGuidMapW(p);
+}
 
 static WINAPI DWORD tt_DsListSitesW(HANDLE hDs, DS_NAME_RESULTW_ **ppSites)
 {
@@ -3030,7 +3045,17 @@ static WINAPI DWORD tt_DsReplicaDelA(HANDLE hDs, const char *nc, const char *dsa
     return ERR_NO_SUCH_DOMAIN_;
 }
 
-static WINAPI void tt_DsReplicaFreeInfo(DWORD infoType, void *pInfo) { (void)infoType; (void)pInfo; }
+static WINAPI void tt_DsReplicaFreeInfo(DWORD infoType, void *pInfo)
+{
+    if (!pInfo || infoType > 10) return;
+    bool owned = false;
+    {
+        auto &ds = ds_alloc_state();
+        tt::ScopedLock lk(ds.mu);
+        owned = ds.replica_info_allocs.erase(pInfo) > 0;
+    }
+    if (owned) free(pInfo);
+}
 
 static WINAPI DWORD tt_DsReplicaGetInfoW(HANDLE hDs, DWORD infoType, const WCHAR *obj, void *uuid, void **ppInfo)
 {

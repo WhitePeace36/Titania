@@ -82,6 +82,7 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "bcrypt", "bcrypt" }, { "bcryptprimitives", "kernel32" }, { "ncrypt", "ncrypt" }, { "crypt32", "crypt32" },
     { "secur32", "kernel32" }, { "credui", "credui" }, { "cryptui", "cryptui" }, { "cryptnet", "cryptnet" }, { "softpub", "softpub" }, { "cryptdlg", "cryptdlg" }, { "cryptxml", "cryptxml" }, { "msasn1", "msasn1" }, { "mssign32", "mssign32" }, { "mssip32", "mssip32" }, { "dhcpcsvc", "dhcpcsvc" }, { "dhcpcsvc6", "dhcpcsvc6" }, { "dxva2", "kernel32" }, { "esent", "esent" }, { "wevtapi", "wevtapi" }, { "sspicli", "kernel32" }, { "security", "kernel32" }, { "schannel", "kernel32" }, { "ktmw32", "ktmw32" }, { "mscms", "mscms" }, { "wintrust", "wintrust" }, { "winscard", "winscard" },
     { "authz", "authz" }, { "ntdsapi", "ntdsapi" }, { "davclnt", "davclnt" }, { "scardsvr", "scardsvr" }, { "scarddlg", "scarddlg" }, { "dhcpsapi", "dhcpsapi" },
+    { "samlib", "samlib" }, { "winbio", "winbio" },
     { "kerberos", "kerberos" }, { "msv1_0", "msv1_0" },
     { "slc", "slc" }, { "clipc", "slc" }, { "sppc", "sppc" }, { "amsi", "amsi" }, { "wldp", "wldp" }, { "wscapi", "wscapi" }, { "apphelp", "apphelp" },
     { "cryptsp", "kernel32" }, { "cryptbase", "kernel32" },   /* Windows 7+: the CryptoAPI (CryptAcquireContext &c.) and SystemFunction036 live here; advapi32 forwards */

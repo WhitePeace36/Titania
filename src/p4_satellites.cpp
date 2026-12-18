@@ -2722,8 +2722,9 @@ static HRESULT create_wia_devmgr(const GUID &riid, void **ppv)
 }
 
 /* ---- PStoreC: Real in-memory IPStore COM implementation ---- */
-TT_GUID(IID_IPStore_,         0x5a6f1ec0, 0x2db1, 0x11d0, 0x8c, 0x39, 0x00, 0xc0, 0x4f, 0xd9, 0x12, 0x6b);
-TT_GUID(CLSID_PStoreBase_,    0xdf9d8cd0, 0x1501, 0x11d1, 0x8c, 0x7a, 0x00, 0xc0, 0x4f, 0xc2, 0x97, 0xeb);
+TT_GUID(IID_IPStore_,             0x5a6f1ec0, 0x2db1, 0x11d0, 0x8c, 0x39, 0x00, 0xc0, 0x4f, 0xd9, 0x12, 0x6b);
+TT_GUID(IID_IEnumPStoreProviders_, 0x789c1cbf, 0x31ee, 0x11d0, 0x8c, 0x39, 0x00, 0xc0, 0x4f, 0xd9, 0x12, 0x6b);
+TT_GUID(CLSID_PStoreBase_,        0xdf9d8cd0, 0x1501, 0x11d1, 0x8c, 0x7a, 0x00, 0xc0, 0x4f, 0xc2, 0x97, 0xeb);
 
 struct PST_PROVIDERINFO_ {
     DWORD cbSize;
@@ -2910,6 +2911,94 @@ struct PStoreImpl final : IPStore_sat {
     HRESULT WINAPI EnumItems(DWORD, const GUID *, const GUID *, DWORD, void **pp) override {
         if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr;
         return S_FALSE;
+    }
+};
+
+struct IEnumPStoreProviders_sat : tt::IUnknown {
+    virtual HRESULT WINAPI Next(DWORD celt, PST_PROVIDERINFO_ **rgelt, DWORD *pceltFetched) = 0;
+    virtual HRESULT WINAPI Skip(DWORD celt) = 0;
+    virtual HRESULT WINAPI Reset(void) = 0;
+    virtual HRESULT WINAPI Clone(IEnumPStoreProviders_sat **ppenum) = 0;
+};
+
+static PST_PROVIDERINFO_ *alloc_pstore_base_info()
+{
+    typedef void *(WINAPI *coalloc_t)(SIZE_T);
+    auto coalloc = sat_api<coalloc_t>("ole32", "CoTaskMemAlloc");
+    static const WCHAR pname[] = { 'B','a','s','e',' ','P','r','o','v','i','d','e','r',0 };
+    size_t sz = sizeof(PST_PROVIDERINFO_) + sizeof(pname);
+    PST_PROVIDERINFO_ *info = (PST_PROVIDERINFO_ *)(coalloc ? coalloc(sz) : tt_heap_alloc(sz, true));
+    if (!info) return nullptr;
+    info->cbSize = sizeof(PST_PROVIDERINFO_);
+    info->ID = CLSID_PStoreBase_;
+    info->Capabilities = 0;
+    info->szProviderName = (LPWSTR)(info + 1);
+    memcpy(info->szProviderName, pname, sizeof(pname));
+    return info;
+}
+
+struct EnumPStoreProvidersImpl final : IEnumPStoreProviders_sat {
+    std::atomic<ULONG> ref_{1};
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    DWORD pos_ = 0;
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
+        HRESULT err = E_POINTER;
+        const GUID *piid = sat_probe_qi(riid, ppv, &err);
+        if (!piid) return err;
+        if (*piid == IID_IUnknown || *piid == IID_IEnumPStoreProviders_) {
+            AddRef(); *ppv = static_cast<IEnumPStoreProviders_sat *>(this); return S_OK;
+        }
+        *ppv = nullptr; return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
+    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) delete this; return r; }
+    HRESULT WINAPI Next(DWORD celt, PST_PROVIDERINFO_ **rgelt, DWORD *pceltFetched) override {
+        if (pceltFetched && !tt_mem_writable(pceltFetched, sizeof(DWORD))) return E_POINTER;
+        if (pceltFetched) *pceltFetched = 0;
+        if (celt == 0) return S_OK;
+        if (celt > 1 && !pceltFetched) return E_INVALIDARG;
+        size_t bytes = 0;
+        if (!rgelt || !tt::checked_mul((size_t)celt, sizeof(PST_PROVIDERINFO_ *), &bytes) ||
+            !tt_mem_writable(rgelt, bytes))
+            return E_POINTER;
+        bool take = false;
+        {
+            tt::ScopedLock lk(mu_);
+            if (pos_ == 0) { pos_ = 1; take = true; }
+        }
+        if (!take) return S_FALSE;
+        PST_PROVIDERINFO_ *info = alloc_pstore_base_info();
+        if (!info) {
+            tt::ScopedLock lk(mu_);
+            pos_ = 0;
+            return E_OUTOFMEMORY;
+        }
+        rgelt[0] = info;
+        if (pceltFetched) *pceltFetched = 1;
+        return celt == 1 ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI Skip(DWORD celt) override {
+        tt::ScopedLock lk(mu_);
+        if (celt == 0) return S_OK;
+        if (pos_ == 0) { pos_ = 1; return celt == 1 ? S_OK : S_FALSE; }
+        return S_FALSE;
+    }
+    HRESULT WINAPI Reset(void) override {
+        tt::ScopedLock lk(mu_);
+        pos_ = 0;
+        return S_OK;
+    }
+    HRESULT WINAPI Clone(IEnumPStoreProviders_sat **ppenum) override {
+        if (!ppenum || !tt_mem_writable(ppenum, sizeof(void *))) return E_POINTER;
+        *ppenum = nullptr;
+        auto *c = new (std::nothrow) EnumPStoreProvidersImpl();
+        if (!c) return E_OUTOFMEMORY;
+        {
+            tt::ScopedLock lk(mu_);
+            c->pos_ = pos_;
+        }
+        *ppenum = c;
+        return S_OK;
     }
 };
 
@@ -4833,15 +4922,38 @@ static WINAPI uint16_t tt_DSM_Entry(TW_IDENTITY_ *pOrigin, TW_IDENTITY_ *pDest, 
     return rc;
 }
 
-/* pstorec (1 + COM plumbing) */
+/* pstorec (3 + COM plumbing) */
 static WINAPI HRESULT tt_PStoreCreateInstance(void **ppProvider, const GUID *pProviderID, void *pReserved, DWORD dwFlags)
 {
-    (void)pProviderID; (void)dwFlags;
-    if (pReserved != nullptr) return E_INVALIDARG;
+    (void)dwFlags;
     if (!ppProvider || !tt_mem_writable(ppProvider, sizeof(void *))) return E_POINTER;
+    *ppProvider = nullptr;
+    if (pReserved != nullptr) return E_INVALIDARG;
+    if (pProviderID != nullptr) {
+        if (!tt_mem_readable(pProviderID, sizeof(GUID))) return E_INVALIDARG;
+        GUID id = *pProviderID;
+        GUID zero{};
+        if (!(id == zero) && !(id == CLSID_PStoreBase_)) return (HRESULT)0x80040111; /* CLASS_E_CLASSNOTAVAILABLE */
+    }
     PStoreImpl *ps = new (std::nothrow) PStoreImpl();
-    if (!ps) { *ppProvider = nullptr; return E_OUTOFMEMORY; }
+    if (!ps) return E_OUTOFMEMORY;
     *ppProvider = static_cast<IPStore_sat *>(ps);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_GetPStoreProvider(const GUID *pProviderID, void *pReserved, DWORD dwFlags, void **ppProvider)
+{
+    return tt_PStoreCreateInstance(ppProvider, pProviderID, pReserved, dwFlags);
+}
+
+static WINAPI HRESULT tt_PStoreEnumProviders(DWORD dwFlags, void **ppenum)
+{
+    if (!ppenum || !tt_mem_writable(ppenum, sizeof(void *))) return E_POINTER;
+    *ppenum = nullptr;
+    if (dwFlags != 0) return E_INVALIDARG;
+    auto *en = new (std::nothrow) EnumPStoreProvidersImpl();
+    if (!en) return E_OUTOFMEMORY;
+    *ppenum = static_cast<IEnumPStoreProviders_sat *>(en);
     return S_OK;
 }
 
@@ -5089,7 +5201,9 @@ TT_EXPORTS("pstorec", pstorec,
     { "DllGetClassObject", (void *)tt_pstorec_DllGetClassObject },
     { "DllRegisterServer", (void *)tt_inetcomm_DllRegisterServer },
     { "DllUnregisterServer", (void *)tt_inetcomm_DllUnregisterServer },
-    TT_X(PStoreCreateInstance))
+    TT_X(GetPStoreProvider),
+    TT_X(PStoreCreateInstance),
+    TT_X(PStoreEnumProviders))
 
 TT_EXPORTS("joy.cpl", joy_cpl,
     { "CPlApplet", (void *)tt_joy_CPlApplet })
