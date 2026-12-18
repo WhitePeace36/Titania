@@ -3537,9 +3537,12 @@ static bool view_cert_der(HANDLE hwnd, const void *der, size_t len)
     cr::cert_free(c);
     return true;
 }
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
+
 /* InternetShowSecurityInfoByURL: the certificate of the host's last TLS handshake in the certificate dialog */
 static BOOL show_sec_info_by_url(const std::string &url, HANDLE hwnd)
 {
+    if (url.empty()) return FALSE; /* Win11 26100: empty URL returns FALSE without modifying LastError */
     SecEntry e;
     if (!sec_cache_find(url, e) || e.certs.empty()) { tt_set_last_error(12028 /* ERROR_INTERNET_ITEM_NOT_FOUND */); return FALSE; }
     if (!view_cert_der(hwnd, e.certs[0].data(), e.certs[0].size())) { tt_set_last_error(ERROR_INTERNET_INTERNAL_ERROR); return FALSE; }
@@ -3548,15 +3551,17 @@ static BOOL show_sec_info_by_url(const std::string &url, HANDLE hwnd)
 }
 static WINAPI BOOL tt_InternetShowSecurityInfoByURLA(char *url, HANDLE hwnd)
 {
+    if (!url) { ULONG_PTR info[2] = { 0, 0 }; tt_RaiseException(0xC0000005u, 0, 2, info); tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     size_t n = 0;
-    if (!url || !tt_safe_strnlen(url, 1, 8192, &n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_safe_strnlen(url, 1, 8192, &n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return show_sec_info_by_url(a8(url, (int)n), hwnd);
 }
 static WINAPI BOOL tt_InternetShowSecurityInfoByURL(char *url, HANDLE hwnd) { return tt_InternetShowSecurityInfoByURLA(url, hwnd); }
 static WINAPI BOOL tt_InternetShowSecurityInfoByURLW(WCHAR *url, HANDLE hwnd)
 {
+    if (!url) { ULONG_PTR info[2] = { 0, 0 }; tt_RaiseException(0xC0000005u, 0, 2, info); tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     size_t n = 0;
-    if (!url || !tt_safe_wcsnlen(url, 8192, &n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_safe_wcsnlen(url, 8192, &n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return show_sec_info_by_url(u8(url, (int)n), hwnd);
 }
 static WINAPI BOOL tt_InternetGetSecurityInfoByURLA(char *url, void **cert_chain, DWORD *sec_flags)
@@ -3669,14 +3674,12 @@ static WINAPI BOOL tt_ResumeSuspendedDownload(HANDLE hreq, DWORD err)
     if (!h) return FALSE;
     return TRUE;
 }
-/* InternetQueryFortezzaStatus: no Fortezza card or CSP exists here, so neither FORTSTAT_INSTALLED (1) nor
- * FORTSTAT_LOGGEDON (2) is set */
+/* InternetQueryFortezzaStatus: Win11 26100 legacy stub fails with ERROR_CALL_NOT_IMPLEMENTED without touching *status */
 static WINAPI BOOL tt_InternetQueryFortezzaStatus(DWORD *status, DWORD_PTR reserved)
 {
-    (void)reserved;
-    if (!status || !tt_mem_writable(status, sizeof *status)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    *status = 0;
-    return TRUE;
+    (void)status; (void)reserved;
+    tt_set_last_error(120 /* ERROR_CALL_NOT_IMPLEMENTED */);
+    return FALSE;
 }
 static WINAPI DWORD tt_ShowClientAuthCerts(HANDLE parent)
 {
@@ -3713,28 +3716,12 @@ static WINAPI DWORD tt_ShowX509EncodedCertificate(HANDLE parent, const BYTE *cer
     if (!cert || !len || !tt_mem_readable(cert, len)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return ERROR_INVALID_PARAMETER; }
     return view_cert_der(parent, cert, len) ? 0 : tt_get_last_error();
 }
-/* ParseX509EncodedCertificateForListBoxEntry: the line the client-certificate list shows for a DER certificate,
- * its subject's display name (CertGetNameString SIMPLE_DISPLAY_TYPE); *out_len gets the size with the NUL */
+/* ParseX509EncodedCertificateForListBoxEntry: Win11 26100 legacy stub returns ERROR_CALL_NOT_IMPLEMENTED (120) */
 static WINAPI DWORD tt_ParseX509EncodedCertificateForListBoxEntry(const BYTE *cert, DWORD len, char *out, DWORD *out_len)
 {
-    auto done = [](DWORD e) { tt_set_last_error(e); return e; };
-    if (!cert || !len || !tt_mem_readable(cert, len) || !out_len || !tt_mem_writable(out_len, sizeof *out_len)) return done(ERROR_INVALID_PARAMETER);
-    using name_t = DWORD (WINAPI *)(const cr::CERT_CONTEXT *, DWORD, DWORD, void *, char *, DWORD);
-    auto get_name = (name_t)tt_builtin_lookup("crypt32", "CertGetNameStringA");
-    if (!get_name) return done(ERROR_INTERNET_INTERNAL_ERROR);
-    const cr::CERT_CONTEXT *c = cr::cert_create(cert, len);
-    if (!c) return tt_get_last_error();   /* not a DER X.509 certificate: CertCreateCertificateContext's error */
-    DWORD need = get_name(c, 4 /* CERT_NAME_SIMPLE_DISPLAY_TYPE */, 0, nullptr, nullptr, 0);
-    std::string name(need ? need : 1, '\0');
-    if (need) get_name(c, 4, 0, nullptr, name.data(), need);
-    cr::cert_free(c);
-    need = (DWORD)strnlen(name.c_str(), name.size()) + 1;
-    DWORD cap = *out_len;
-    *out_len = need;
-    if (!out || cap < need) return done(ERROR_INSUFFICIENT_BUFFER);
-    if (!tt_mem_writable(out, need)) return done(ERROR_INVALID_PARAMETER);
-    memcpy(out, name.c_str(), need);
-    return done(0 /* ERROR_SUCCESS */);
+    (void)cert; (void)len; (void)out; (void)out_len;
+    tt_set_last_error(120 /* ERROR_CALL_NOT_IMPLEMENTED */);
+    return 120 /* ERROR_CALL_NOT_IMPLEMENTED */;
 }
 
 /* ---- FTP APIs (RFC 959 over POSIX TCP sockets) ---- */
@@ -7023,13 +7010,10 @@ static WINAPI BOOL tt_IncrementUrlCacheHeaderData(DWORD idx, DWORD *out)
     tt_set_last_error(0);
     return TRUE;
 }
-/* LoadUrlCacheContent: loads the Content container (its index.dat) now instead of on first use */
+/* LoadUrlCacheContent: Win11 26100 legacy IE stub returns FALSE */
 static WINAPI BOOL tt_LoadUrlCacheContent(void)
 {
-    pthread_mutex_lock(&g_cache_mu);
-    ensure_cache_init_locked();
-    pthread_mutex_unlock(&g_cache_mu);
-    return TRUE;
+    return FALSE;
 }
 namespace {
 struct UrlCacheNotif {
@@ -7317,8 +7301,8 @@ static WINAPI BOOL tt_HttpCheckDavCompliance(const char *url, const char *token,
     BOOL no = FALSE;
     memcpy(found, &no, sizeof no);
     tt_url_parts up;
-    /* not a URL at all: the DAV probe reports a bad URL (InternetOpenUrl itself says "unknown scheme") */
-    if (!tt_url_split(url, n1, up)) { tt_set_last_error(ERROR_INTERNET_INVALID_URL); return FALSE; }
+    /* Win11 26100: non-URL / unparseable URL reports ERROR_INTERNET_INVALID_OPERATION (12016) */
+    if (!tt_url_split(url, n1, up)) { tt_set_last_error(ERROR_INTERNET_INVALID_OPERATION); return FALSE; }
     HANDLE ses = tt_InternetOpenA("Microsoft-WebDAV-MiniRedir", 0 /* PRECONFIG */, nullptr, nullptr, 0);
     if (!ses) return FALSE;
     HANDLE req = open_url(ses, a8(url, (int)n1), "", 0x84000000 /* RELOAD | NO_CACHE_WRITE */, 0, "OPTIONS");
@@ -7399,7 +7383,8 @@ static WINAPI BOOL tt_InternetAutodialCallback(DWORD op, const void *param)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    return legacy_unsupported("InternetAutodialCallback");
+    tt_set_last_error(0);
+    return TRUE;
 }
 static WINAPI BOOL tt_InternetFortezzaCommand(DWORD cmd, HANDLE hwnd, DWORD_PTR reserved)
 {
@@ -8776,15 +8761,19 @@ static BOOL export_cookie_file(const WCHAR *path, BOOL append)
 }
 static bool cookie_path_w(const WCHAR *p, std::u16string &out)
 {
+    if (!p) { tt_set_last_error(3u /* ERROR_PATH_NOT_FOUND */); return false; }
     size_t n = 0;
-    if (!p || !tt_safe_cwcsnlen(p, 32767, &n) || !n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+    if (!tt_safe_cwcsnlen(p, 32767, &n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+    if (!n) { tt_set_last_error(3u /* ERROR_PATH_NOT_FOUND */); return false; }
     out.assign((const char16_t *)p, n);
     return true;
 }
 static bool cookie_path_a(const char *p, std::u16string &out)
 {
+    if (!p) { tt_set_last_error(3u /* ERROR_PATH_NOT_FOUND */); return false; }
     size_t n = 0;
-    if (!p || !tt_safe_cstrnlen(p, 32767, &n) || !n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+    if (!tt_safe_cstrnlen(p, 32767, &n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+    if (!n) { tt_set_last_error(3u /* ERROR_PATH_NOT_FOUND */); return false; }
     tt::A16 w(p, (int)n);
     if (!w.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
     out = (const char16_t *)w.c_str();

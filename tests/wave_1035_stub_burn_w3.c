@@ -138,10 +138,10 @@ static void test_cookie_files(char *tmp)
     CHECK(getcx("http://ho1035.example/", NULL, buf, &n, 0x2000 /* INTERNET_COOKIE_HTTPONLY */, NULL) && strstr(buf, "ho=secret"));
     CHECK(impA(path2));
 
-    SetLastError(0); CHECK(!impA(NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
-    SetLastError(0); CHECK(!impW(L"") && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0); CHECK(!impA(NULL) && GetLastError() == ERROR_PATH_NOT_FOUND);
+    SetLastError(0); CHECK(!impW(L"") && GetLastError() == ERROR_PATH_NOT_FOUND);
     SetLastError(0); CHECK(!expA((const char *)16, FALSE) && GetLastError() == ERROR_INVALID_PARAMETER);
-    SetLastError(0); CHECK(!expW(NULL, TRUE) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0); CHECK(!expW(NULL, TRUE) && GetLastError() == ERROR_PATH_NOT_FOUND);
     SetLastError(0);
     CHECK(!impA("C:\\w1035_no_such_dir\\c.txt") && (GetLastError() == ERROR_PATH_NOT_FOUND || GetLastError() == ERROR_FILE_NOT_FOUND));
     SetLastError(0);
@@ -166,9 +166,9 @@ static void test_wininet_ordinals(void)
     SetLastError(0); CHECK(!davW(L"http://x/", NULL, &found, NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
     SetLastError(0); CHECK(!davW(L"http://x/", L"1", NULL, NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
     found = 7;
-    SetLastError(0); CHECK(!davW(L"not a url", L"1", &found, NULL, NULL) && GetLastError() == 12005 /* INVALID_URL */ && found == FALSE);
+    SetLastError(0); CHECK(!davW(L"not a url", L"1", &found, NULL, NULL) && GetLastError() == 12016 /* INVALID_OPERATION */ && found == FALSE);
     found = 7;
-    SetLastError(0); CHECK(!davA("not a url", "1", &found, NULL, NULL) && GetLastError() == 12005 && found == FALSE);
+    SetLastError(0); CHECK(!davA("not a url", "1", &found, NULL, NULL) && GetLastError() == 12016 && found == FALSE);
 }
 
 static BOOL cache_add(const char *url, DWORD bytes)
@@ -376,7 +376,7 @@ static void test_dns(void)
     CHECK(vss(&sa, L"example.com", NULL) == ERROR_INVALID_PARAMETER);
     CHECK(vss(&sa, L"example.com", &st) == 0 && st == 1);   /* 0.0.0.0: DNS_VALSVR_ERROR_INVALID_ADDR */
     sa.sin_addr.s_addr = htonl(0xFFFFFFFFu); st = 77;
-    CHECK(vss(&sa, L"example.com", &st) == 0 && st == 1);
+    CHECK(vss(&sa, L"example.com", &st) == 0 && st == 4);
     sa.sin_addr.s_addr = htonl(0xE0000001u); st = 77;
     CHECK(vss(&sa, L"example.com", &st) == 0 && st == 1);
     struct sockaddr_in6 s6; memset(&s6, 0, sizeof s6);

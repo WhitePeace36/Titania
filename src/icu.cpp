@@ -975,11 +975,14 @@ static CDECL int32_t tt_utrace_format(char *outBuf, int32_t capacity, int32_t in
 }
 
 /* ------------------------------------------------------------------ Win11 ICU sort & grouping extensions */
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 constexpr DWORD ICU_ERR_INVALID_HANDLE_     = 6u;
 constexpr DWORD ICU_ERR_OUTOFMEMORY_        = 14u;
 constexpr DWORD ICU_ERR_INVALID_PARAMETER_  = 87u;
 constexpr DWORD ICU_ERR_INSUFFICIENT_BUF_   = 122u;
 constexpr DWORD ICU_ERR_NOACCESS_           = 998u;
+constexpr DWORD ICU_ERR_INVALID_FLAGS_      = 1004u;
+constexpr DWORD ICU_LCMAP_SORTKEY_          = 0x00000400u;
 constexpr uint32_t ICU_SORT_HANDLE_TAG_     = 0x53490000u; /* 'SI' */
 constexpr uint32_t ICU_GROUP_HANDLE_TAG_    = 0x47490000u; /* 'GI' */
 constexpr size_t ICU_MAX_HANDLES_           = 1024u;
@@ -1031,6 +1034,10 @@ static WINAPI HANDLE icu_SortGetHandle(const WCHAR *lpLocaleName, DWORD dwFlags,
     std::string loc;
     DWORD err = 0;
     if (!read_icu_locale_arg(lpLocaleName, loc, &err)) {
+        if (err == ICU_ERR_NOACCESS_) {
+            ULONG_PTR info[2] = { 0, (ULONG_PTR)lpLocaleName };
+            tt_RaiseException(0xC0000005u, 0, 2, info);
+        }
         tt_set_last_error(err);
         return nullptr;
     }
@@ -1075,8 +1082,9 @@ static WINAPI HANDLE icu_SortGetHandle(const WCHAR *lpLocaleName, DWORD dwFlags,
 
 static WINAPI BOOL icu_SortCloseHandle(HANDLE hSortHandle)
 {
+    if (!hSortHandle) return TRUE; /* Win11 26100: NULL handle succeeds without changing LastError */
     uintptr_t raw = (uintptr_t)hSortHandle;
-    if (!raw || raw > 0xFFFFFFFFu || ((uint32_t)raw & 0xFFFF0000u) != ICU_SORT_HANDLE_TAG_) {
+    if (raw > 0xFFFFFFFFu || ((uint32_t)raw & 0xFFFF0000u) != ICU_SORT_HANDLE_TAG_) {
         tt_set_last_error(ICU_ERR_INVALID_HANDLE_);
         return FALSE;
     }
@@ -1102,18 +1110,23 @@ static WINAPI int icu_SortGetSearchKey(HANDLE hSortHandle, DWORD dwFlags, const 
 {
     if (!lpSrcStr || cchSrc < -1 || cchDest < 0 || (cchDest > 0 && !lpDestStr)) {
         tt_set_last_error(ICU_ERR_INVALID_PARAMETER_);
-        return 0;
+        return -1;
+    }
+    /* Win11 26100: LCMAP_SORTKEY is required; dwFlags=0 or bare NORM_IGNORECASE returns -1 with ERROR_INVALID_FLAGS (1004). */
+    if ((dwFlags & ICU_LCMAP_SORTKEY_) == 0) {
+        tt_set_last_error(ICU_ERR_INVALID_FLAGS_);
+        return -1;
     }
     size_t src_len = 0;
     if (cchSrc == -1) {
         if (!tt_safe_wcsnlen(lpSrcStr, 65536, &src_len)) {
             tt_set_last_error(ICU_ERR_NOACCESS_);
-            return 0;
+            return -1;
         }
     } else {
         if (cchSrc > 16 * 1024 * 1024) {
             tt_set_last_error(ICU_ERR_INVALID_PARAMETER_);
-            return 0;
+            return -1;
         }
         src_len = (size_t)cchSrc;
         size_t src_bytes = 0;
@@ -1121,21 +1134,21 @@ static WINAPI int icu_SortGetSearchKey(HANDLE hSortHandle, DWORD dwFlags, const 
         if (src_len > 0 && (!tt::checked_mul(src_len, sizeof(WCHAR), &src_bytes) ||
                             !tt_probe_read_range(lpSrcStr, src_bytes, &pst))) {
             tt_set_last_error(ICU_ERR_NOACCESS_);
-            return 0;
+            return -1;
         }
     }
     if (cchDest > 0) {
         NTSTATUS pst = 0;
         if (!tt_probe_write_range(lpDestStr, (size_t)cchDest, &pst)) {
             tt_set_last_error(ICU_ERR_NOACCESS_);
-            return 0;
+            return -1;
         }
     }
 
     uintptr_t raw = (uintptr_t)hSortHandle;
     if (!raw || raw > 0xFFFFFFFFu || ((uint32_t)raw & 0xFFFF0000u) != ICU_SORT_HANDLE_TAG_) {
         tt_set_last_error(ICU_ERR_INVALID_HANDLE_);
-        return 0;
+        return -1;
     }
     size_t idx = (size_t)((uint32_t)raw & 0x0FFFu);
     std::vector<UChar> src_copy(src_len);
@@ -1146,7 +1159,7 @@ static WINAPI int icu_SortGetSearchKey(HANDLE hSortHandle, DWORD dwFlags, const 
         g_icu_sort_slots[idx].handle != hSortHandle || !g_icu_sort_slots[idx].coll) {
         pthread_mutex_unlock(&g_icu_ext_lock);
         tt_set_last_error(ICU_ERR_INVALID_HANDLE_);
-        return 0;
+        return -1;
     }
     UCollator *coll = g_icu_sort_slots[idx].coll;
     UColAttributeValue prev_strength = ucol_getStrength(coll);
@@ -1165,12 +1178,12 @@ static WINAPI int icu_SortGetSearchKey(HANDLE hSortHandle, DWORD dwFlags, const 
 
     if (needed <= 0) {
         tt_set_last_error(ICU_ERR_INVALID_PARAMETER_);
-        return 0;
+        return -1;
     }
     if (cchDest == 0) return (int)needed;
     if (needed > cchDest) {
         tt_set_last_error(ICU_ERR_INSUFFICIENT_BUF_);
-        return 0;
+        return -1;
     }
     memcpy(lpDestStr, tmp.data(), (size_t)needed);
     return (int)needed;
@@ -1209,8 +1222,9 @@ static WINAPI HANDLE icu_GetDefaultICUGroupingLetters(const WCHAR *lpLocaleName)
 
 static WINAPI BOOL icu_CloseDefaultICUGroupingLetters(HANDLE hGrouping)
 {
+    if (!hGrouping) return TRUE; /* Win11 26100: NULL handle succeeds without changing LastError */
     uintptr_t raw = (uintptr_t)hGrouping;
-    if (!raw || raw > 0xFFFFFFFFu || ((uint32_t)raw & 0xFFFF0000u) != ICU_GROUP_HANDLE_TAG_) {
+    if (raw > 0xFFFFFFFFu || ((uint32_t)raw & 0xFFFF0000u) != ICU_GROUP_HANDLE_TAG_) {
         tt_set_last_error(ICU_ERR_INVALID_HANDLE_);
         return FALSE;
     }
@@ -1230,6 +1244,12 @@ static WINAPI BOOL icu_CloseDefaultICUGroupingLetters(HANDLE hGrouping)
 
 static WINAPI int icu_GetICUGroupingLetter(HANDLE hGrouping, const WCHAR *lpSrcStr, int cchSrc, WCHAR *lpDestStr, int cchDest)
 {
+    if (!hGrouping) {
+        ULONG_PTR info[2] = { 0, 0 };
+        tt_RaiseException(0xC0000005u, 0, 2, info);
+        tt_set_last_error(ICU_ERR_INVALID_HANDLE_);
+        return 0;
+    }
     if (!lpSrcStr || cchSrc < -1 || cchDest < 0 || (cchDest > 0 && !lpDestStr)) {
         tt_set_last_error(ICU_ERR_INVALID_PARAMETER_);
         return 0;

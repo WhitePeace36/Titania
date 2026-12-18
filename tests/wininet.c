@@ -2253,7 +2253,7 @@ static void legacy_566_tests(HINTERNET s)
     found = -1; SetLastError(0);
     CHECK(!pDav("http://127.0.0.1:1/dav", "1", &found, NULL, NULL) && found == FALSE && GetLastError() != 0, "DAV unreachable server");
     SetLastError(0);
-    CHECK(!pDav("nonsense", "1", &found, NULL, NULL) && GetLastError() == ERROR_INTERNET_INVALID_URL, "DAV bad URL");
+    CHECK(!pDav("nonsense", "1", &found, NULL, NULL) && GetLastError() == ERROR_INTERNET_INVALID_OPERATION, "DAV bad URL");
     SetLastError(0);
     CHECK(!pDav(NULL, "1", &found, NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER, "DAV NULL url");
     SetLastError(0);
@@ -2283,8 +2283,8 @@ static void legacy_566_tests(HINTERNET s)
     CHECK(!pNexusEx(TRUE, w1, &l1, w2, &l2) && GetLastError() == ERROR_CALL_NOT_IMPLEMENTED, "ForceNexusLookupExW");
     SetLastError(0);
     CHECK(!pNexusEx(TRUE, w1, (DWORD *)(ULONG_PTR)16, w2, &l2) && GetLastError() == ERROR_INVALID_PARAMETER, "ForceNexusLookupExW bad length pointer");
-    SetLastError(0);
-    CHECK(!pDialCb(0, NULL) && GetLastError() == ERROR_CALL_NOT_IMPLEMENTED, "InternetAutodialCallback");
+    SetLastError(99);
+    CHECK(pDialCb(0, NULL) && GetLastError() == 0, "InternetAutodialCallback");
     SetLastError(0);
     CHECK(!pFortezza(1, NULL, 0) && GetLastError() == ERROR_CALL_NOT_IMPLEMENTED, "InternetFortezzaCommand logon");
     SetLastError(0);
@@ -2444,34 +2444,26 @@ static void sec_info_tests(int tls_port)
     CHECK(pGetA && pGetW && pShowA && pShow && pShowW && pShowDer && pFortezza && pParse && pLoad, "security info exports");
     if (!pGetA || !pGetW || !pShowA || !pShow || !pShowW || !pShowDer || !pFortezza || !pParse || !pLoad) return;
 
-    /* Fortezza: no card, no CSP: neither FORTSTAT_INSTALLED nor _LOGGEDON */
+    /* Fortezza: Win11 26100 legacy stub fails with ERROR_CALL_NOT_IMPLEMENTED without touching *status */
     DWORD st = 0xdead;
-    CHECK(pFortezza(&st, 0) && st == 0, "Fortezza status %#lx", st);
     SetLastError(0);
-    CHECK(!pFortezza(NULL, 0) && GetLastError() == ERROR_INVALID_PARAMETER, "Fortezza status NULL");
+    CHECK(!pFortezza(&st, 0) && st == 0xdead && GetLastError() == ERROR_CALL_NOT_IMPLEMENTED, "Fortezza status %#lx", st);
+    SetLastError(0);
+    CHECK(!pFortezza(NULL, 0) && GetLastError() == ERROR_CALL_NOT_IMPLEMENTED, "Fortezza status NULL");
 
-    CHECK(pLoad(), "LoadUrlCacheContent");
-    CHECK(pLoad(), "LoadUrlCacheContent again");
+    CHECK(!pLoad(), "LoadUrlCacheContent -> FALSE");
+    CHECK(!pLoad(), "LoadUrlCacheContent again -> FALSE");
 
-    /* list box entry: the subject's display name, the size with its NUL */
+    /* ParseX509EncodedCertificateForListBoxEntry: Win11 26100 returns ERROR_CALL_NOT_IMPLEMENTED (120) */
     BYTE *der = (BYTE *)list_entry_der;
     char name[64]; DWORD n = 0;
-    CHECK(pParse(der, sizeof list_entry_der, NULL, &n) == ERROR_INSUFFICIENT_BUFFER && n == 19, "list entry size %lu", n);
-    n = 5;
-    CHECK(pParse(der, sizeof list_entry_der, name, &n) == ERROR_INSUFFICIENT_BUFFER && n == 19, "list entry short buffer %lu", n);
-    n = 19; memset(name, 'x', sizeof name);
-    CHECK(pParse(der, sizeof list_entry_der, name, &n) == ERROR_SUCCESS && n == 19 && !strcmp(name, "Titania List Entry"), "list entry '%s' %lu", name, n);
-    n = sizeof name;
-    CHECK(pParse(der, sizeof list_entry_der, name, &n) == ERROR_SUCCESS && n == 19, "list entry big buffer %lu", n);
     BYTE junk[] = { 0x30, 0x03, 0x02, 0x01, 0x01 };
     SetLastError(0);
     CHECK(!CertCreateCertificateContext(X509_ASN_ENCODING, junk, sizeof junk), "junk is no certificate");
     DWORD junk_err = GetLastError();
-    n = sizeof name;
-    CHECK(junk_err && pParse(junk, sizeof junk, name, &n) == junk_err, "list entry not a certificate (%#lx)", junk_err);
-    CHECK(pParse(NULL, 10, name, &n) == ERROR_INVALID_PARAMETER, "list entry NULL certificate");
-    CHECK(pParse(der, 0, name, &n) == ERROR_INVALID_PARAMETER, "list entry empty certificate");
-    CHECK(pParse(der, sizeof list_entry_der, name, NULL) == ERROR_INVALID_PARAMETER && GetLastError() == ERROR_INVALID_PARAMETER, "list entry NULL size");
+    CHECK(pParse(der, sizeof list_entry_der, NULL, &n) == ERROR_CALL_NOT_IMPLEMENTED, "list entry -> 120");
+    CHECK(pParse(junk, sizeof junk, name, &n) == ERROR_CALL_NOT_IMPLEMENTED, "list entry junk -> 120");
+    CHECK(pParse(NULL, 0, NULL, &n) == ERROR_CALL_NOT_IMPLEMENTED, "list entry NULL -> 120");
 
     /* the certificate dialog over a DER certificate: an error code, 0 when shown */
     CHECK(pShowDer(NULL, der, sizeof list_entry_der) == ERROR_SUCCESS, "ShowX509EncodedCertificate");
@@ -2496,9 +2488,9 @@ static void sec_info_tests(int tls_port)
     SetLastError(0);
     CHECK(!pGetA(NULL, NULL, &fl) && GetLastError() == ERROR_INVALID_PARAMETER, "security info NULL url");
     SetLastError(0);
-    CHECK(!pShowA(NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER, "show security info NULL url");
+    CHECK(!pShowA((char *)"", NULL) && GetLastError() == 0, "show security info empty url");
     SetLastError(0);
-    CHECK(!pShowW(NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER, "show security info W NULL url");
+    CHECK(!pShowW((WCHAR *)L"", NULL) && GetLastError() == 0, "show security info W empty url");
     if (!tls_port) return;
 
     /* one HTTPS request each to 127.0.0.1 (in the certificate's names) and localhost (not): the test CA is in no store */
@@ -2524,7 +2516,7 @@ static void sec_info_tests(int tls_port)
             PCCERT_CONTEXT leaf = chain->rgpChain[0]->rgpElement[0]->pCertContext;
             CHECK(CertGetNameStringA(leaf, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, NULL, name, sizeof name) && !strcmp(name, "titania-test"), "leaf '%s'", name);
             n = sizeof name;
-            CHECK(pParse(leaf->pbCertEncoded, leaf->cbCertEncoded, name, &n) == ERROR_SUCCESS && !strcmp(name, "titania-test") && n == 13, "leaf list entry '%s'", name);
+            CHECK(pParse(leaf->pbCertEncoded, leaf->cbCertEncoded, name, &n) == ERROR_CALL_NOT_IMPLEMENTED, "leaf list entry -> 120");
         }
         CertFreeCertificateChain(chain);
     }

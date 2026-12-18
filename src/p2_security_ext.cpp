@@ -3760,10 +3760,15 @@ static WINAPI BOOL tt_KerbIsInitialized(void)
     return g_krb_initialized.load(std::memory_order_acquire) ? TRUE : FALSE;
 }
 
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
+
 static WINAPI NTSTATUS tt_KerbKdcCallBack(void *ctx)
 {
-    if (ctx && !tt_mem_readable(ctx, sizeof(ULONG)))
+    if (!g_krb_initialized.load(std::memory_order_acquire) || !ctx || !tt_mem_readable(ctx, sizeof(ULONG))) {
+        ULONG_PTR info[2] = { 0, (ULONG_PTR)ctx };
+        tt_RaiseException(0xC0000005u, 0, 2, info);
         return STATUS_INVALID_PARAM_;
+    }
     g_krb_kdc_cb_count.fetch_add(1u, std::memory_order_acq_rel);
     return STATUS_SUCCESS_;
 }
@@ -3800,8 +3805,16 @@ static std::unordered_set<uint64_t> g_ntlm_terminated_logons;
 
 static WINAPI NTSTATUS ntlm_SpInitialize(ULONG_PTR pkg_id, void *params, void *lsa_fns)
 {
-    if (params && !tt_mem_readable(params, sizeof(ULONG))) return STATUS_INVALID_PARAM_;
-    if (lsa_fns && !tt_mem_readable(lsa_fns, sizeof(void *))) return STATUS_INVALID_PARAM_;
+    if (params && !tt_mem_readable(params, sizeof(ULONG))) {
+        ULONG_PTR info[2] = { 0, (ULONG_PTR)params };
+        tt_RaiseException(0xC0000005u, 0, 2, info);
+        return STATUS_INVALID_PARAM_;
+    }
+    if (lsa_fns && !tt_mem_readable(lsa_fns, sizeof(void *))) {
+        ULONG_PTR info[2] = { 0, (ULONG_PTR)lsa_fns };
+        tt_RaiseException(0xC0000005u, 0, 2, info);
+        return STATUS_INVALID_PARAM_;
+    }
     g_ntlm_pkg_id.store(pkg_id, std::memory_order_release);
     g_ntlm_initialized.store(1, std::memory_order_release);
     return STATUS_SUCCESS_;
@@ -3963,6 +3976,12 @@ static WINAPI NTSTATUS tt_Msv1_0ExportSubAuthenticationRoutine(ULONG logon_level
 
 static WINAPI BOOL tt_Msv1_0SubAuthenticationPresent(ULONG sub_auth_pkg)
 {
+    if (!g_ntlm_initialized.load(std::memory_order_acquire)) {
+        /* Win11 26100: outside LSASS (uninitialized MSV1_0 package state), dereferencing internal LSA state faults. */
+        ULONG_PTR info[2] = { 0, 0 };
+        tt_RaiseException(0xC0000005u, 0, 2, info);
+        return FALSE;
+    }
     if (sub_auth_pkg > 255u) return FALSE;
     typedef LONG (WINAPI *RegOpenKeyExW_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
     typedef LONG (WINAPI *RegQueryValueExW_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
@@ -4015,19 +4034,8 @@ static WINAPI BOOL tt_MsvIsLocalhostAliases(const WCHAR *name)
 
 static WINAPI NTSTATUS tt_MsvSamLogoff(void *sam_handle, void *logon_info, void *user_sid)
 {
-    if (!sam_handle && !logon_info)
-        return STATUS_INVALID_PARAM_;
-    if (logon_info && !tt_mem_readable(logon_info, sizeof(ULONG)))
-        return STATUS_INVALID_PARAM_;
-    if (user_sid) {
-        BYTE hdr[8] = {};
-        NTSTATUS pst = 0;
-        if (!tt_probe_read_range(user_sid, sizeof(hdr), &pst))
-            return STATUS_INVALID_PARAM_;
-        memcpy(hdr, user_sid, sizeof(hdr));
-        if (hdr[0] != 1u || hdr[1] > 15u)
-            return STATUS_INVALID_PARAM_;
-    }
+    (void)sam_handle; (void)logon_info; (void)user_sid;
+    /* Win11 26100: MsvSamLogoff returns STATUS_SUCCESS regardless of arguments. */
     return STATUS_SUCCESS_;
 }
 

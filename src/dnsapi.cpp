@@ -4922,7 +4922,7 @@ static WINAPI const char *tt_DnsRecordStringForType(WORD wType)
 {
     for (const dns_type_entry &e : g_dns_types)
         if (e.type == wType) return e.name;
-    return nullptr;
+    return "UNKNOWN";
 }
 static WINAPI const char *tt_DnsRecordStringForWritableType(WORD wType)
 {
@@ -6058,7 +6058,10 @@ static WINAPI DWORD tt_DnsValidateServerStatus(const void *sa, const WCHAR *quer
         uint32_t ip = ntohl(a.sin_addr.s_addr);
         a.sin_family = AF_INET;
         if (!a.sin_port) a.sin_port = htons(53);
-        if (ip && ip != 0xFFFFFFFFu && (ip >> 28) != 0xE) { memcpy(&ss, &a, sizeof a); sl = sizeof a; st = VALSVR_OK_; }
+        if (ip == 0xFFFFFFFFu) {
+            /* Win11 26100: INADDR_BROADCAST is accepted as an address and fails with DNS_VALSVR_ERROR_NO_RESPONSE (4). */
+            st = VALSVR_NO_RESPONSE_;
+        } else if (ip && (ip >> 28) != 0xE) { memcpy(&ss, &a, sizeof a); sl = sizeof a; st = VALSVR_OK_; }
     } else if (fam == 23 /* AF_INET6 (Windows) */ && tt_mem_readable(sa, sizeof(sockaddr_in6))) {
         sockaddr_in6 a;
         memcpy(&a, sa, sizeof a);

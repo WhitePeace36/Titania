@@ -9,8 +9,32 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
+#include <setjmp.h>
 
 static int g_fail = 0;
+static volatile LONG g_av_armed = 0;
+static volatile DWORD g_av_code = 0;
+static DWORD g_av_tid = 0;
+static jmp_buf g_av_jb;
+
+static LONG CALLBACK w1163_veh(EXCEPTION_POINTERS *ep)
+{
+    if (!g_av_armed || GetCurrentThreadId() != g_av_tid) return EXCEPTION_CONTINUE_SEARCH;
+    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
+    g_av_armed = 0;
+    g_av_code = ep->ExceptionRecord->ExceptionCode;
+    longjmp(g_av_jb, 1);
+}
+
+#define EXPECT_AV(call_expr, label) do { \
+    g_av_code = 0; \
+    if (setjmp(g_av_jb) == 0) { \
+        g_av_armed = 1; \
+        (void)(call_expr); \
+        g_av_armed = 0; \
+    } \
+    CHECK(g_av_code == EXCEPTION_ACCESS_VIOLATION, "%s expected AV (got 0x%08lX)", label, (unsigned long)g_av_code); \
+} while (0)
 
 #define CHECK(cond, fmt, ...) do { \
     if (!(cond)) { \
@@ -130,10 +154,10 @@ static void test_winspool(void)
     CHECK(pMsgW && pAFC && pA2W && pW2A && pOpen && pClose, "winspool exports resolve");
     if (!pMsgW || !pAFC || !pA2W || !pW2A || !pOpen || !pClose) return;
 
-    /* Invalid handle checks */
+    /* Win11 26100: PrinterMessageBoxW returns ERROR_NOT_SUPPORTED (50) without modifying LastError */
     SetLastError(0);
-    CHECK(pMsgW(NULL, 0, NULL, L"msg", L"cap", MB_OK) == 0 && GetLastError() == ERROR_INVALID_HANDLE,
-          "PrinterMessageBoxW NULL handle");
+    CHECK(pMsgW(NULL, 0, NULL, L"msg", L"cap", MB_OK) == ERROR_NOT_SUPPORTED && GetLastError() == 0,
+          "PrinterMessageBoxW NULL handle -> ERROR_NOT_SUPPORTED");
     SetLastError(0);
     CHECK(pAFC(NULL, 0, 0, 0, 0) == FALSE && GetLastError() == ERROR_INVALID_HANDLE,
           "SetAllocFailCount NULL handle");
@@ -142,12 +166,9 @@ static void test_winspool(void)
     BOOL opened = pOpen(NULL, &hp, NULL);
     CHECK(opened && hp != NULL, "OpenPrinterW local server");
     if (opened && hp) {
-        CHECK(pMsgW(hp, 0, NULL, L"hello", L"title", MB_OK) == IDOK, "PrinterMessageBoxW MB_OK");
-        CHECK(pMsgW(hp, 0, NULL, L"hello", L"title", MB_YESNO | MB_DEFBUTTON2) == IDNO, "PrinterMessageBoxW MB_YESNO def2");
-        CHECK(pMsgW(hp, 0, NULL, L"hello", L"title", MB_OKCANCEL | MB_DEFBUTTON2) == IDCANCEL, "PrinterMessageBoxW MB_OKCANCEL def2");
-        SetLastError(0);
-        CHECK(pMsgW(hp, 0, NULL, (LPWSTR)bad_ptr(), NULL, MB_OK) == 0 && GetLastError() == ERROR_INVALID_PARAMETER,
-              "PrinterMessageBoxW bad text ptr");
+        SetLastError(0x1234u);
+        CHECK(pMsgW(hp, 0, NULL, L"hello", L"title", MB_OK) == ERROR_NOT_SUPPORTED && GetLastError() == 0x1234u,
+              "PrinterMessageBoxW valid handle -> ERROR_NOT_SUPPORTED");
 
         CHECK(pAFC(hp, 1, 2, 0, 0) == TRUE, "SetAllocFailCount valid");
         SetLastError(0);
@@ -157,7 +178,7 @@ static void test_winspool(void)
         pClose(hp);
     }
 
-    /* Real Win11 lowercase-'m' Convert*Devmode round-trip */
+    /* Real Win11 lowercase-'m' Convert*Devmode round-trip; NULL src faults with C0000005 on Win11 26100 */
     DEVMODEA dma;
     DEVMODEW dmw;
     DEVMODEA dma2;
@@ -172,7 +193,7 @@ static void test_winspool(void)
     memset(&dma2, 0, sizeof(dma2));
     CHECK(pW2A(&dmw, &dma2, sizeof(dma2), 0) == TRUE && strcmp((char *)dma2.dmDeviceName, "TestPrinter") == 0 &&
           dma2.dmOrientation == DMORIENT_LANDSCAPE, "ConvertUnicodeDevModeToAnsiDevmode");
-    CHECK(pA2W(NULL, &dmw, sizeof(dmw), 0) == FALSE, "ConvertAnsiDevModeToUnicodeDevmode NULL");
+    EXPECT_AV(pA2W(NULL, &dmw, sizeof(dmw), 0), "ConvertAnsiDevModeToUnicodeDevmode NULL");
     CHECK(pW2A(&dmw, &dma2, 4, 0) == FALSE, "ConvertUnicodeDevModeToAnsiDevmode small buf");
 }
 
@@ -198,41 +219,54 @@ static void test_icu(void)
     CHECK(pSGet && pSClose && pSKey && pGGet && pGClose && pGLet, "icu Win11 exports resolve");
     if (!pSGet || !pSClose || !pSKey || !pGGet || !pGClose || !pGLet) return;
 
-    /* SortGetHandle / SortGetSearchKey / SortCloseHandle */
+    /* SortGetHandle / SortGetSearchKey / SortCloseHandle (Win11 26100 parity) */
+    EXPECT_AV(pSGet((LPCWSTR)bad_ptr(), 0, NULL), "SortGetHandle bad locale");
     SetLastError(0);
-    CHECK(pSGet((LPCWSTR)bad_ptr(), 0, NULL) == NULL && GetLastError() == ERROR_NOACCESS, "SortGetHandle bad locale");
+    CHECK(pSClose(NULL) == TRUE && GetLastError() == 0, "SortCloseHandle(NULL) -> TRUE");
     HANDLE hs = pSGet(L"en-US", 0, NULL);
     CHECK(hs != NULL, "SortGetHandle en-US");
     if (hs) {
-        int need_a = pSKey(hs, 0, L"apple", -1, NULL, 0);
-        int need_b = pSKey(hs, 0, L"banana", -1, NULL, 0);
-        CHECK(need_a > 0 && need_b > 0, "SortGetSearchKey size query (%d, %d)", need_a, need_b);
         BYTE ka[128] = {0}, kb[128] = {0}, kA_ci[128] = {0}, ka_ci[128] = {0};
         SetLastError(0);
-        CHECK(pSKey(hs, 0, L"apple", -1, ka, 1) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER,
+        CHECK(pSKey(hs, 0, L"apple", -1, ka, 1) == -1 && GetLastError() == ERROR_INVALID_FLAGS,
+              "SortGetSearchKey flags=0 -> -1/1004");
+        SetLastError(0);
+        CHECK(pSKey(NULL, 0, L"abc", -1, ka, (int)sizeof(ka)) == -1 && GetLastError() == ERROR_INVALID_FLAGS,
+              "SortGetSearchKey NULL handle flags=0 -> -1/1004");
+        int need_a = pSKey(hs, LCMAP_SORTKEY, L"apple", -1, NULL, 0);
+        int need_b = pSKey(hs, LCMAP_SORTKEY, L"banana", -1, NULL, 0);
+        CHECK(need_a > 0 && need_b > 0, "SortGetSearchKey size query (%d, %d)", need_a, need_b);
+        SetLastError(0);
+        CHECK(pSKey(hs, LCMAP_SORTKEY, L"apple", -1, ka, 1) == -1 && GetLastError() == ERROR_INSUFFICIENT_BUFFER,
               "SortGetSearchKey small buf");
-        int na = pSKey(hs, 0, L"apple", -1, ka, (int)sizeof(ka));
-        int nb = pSKey(hs, 0, L"banana", -1, kb, (int)sizeof(kb));
+        int na = pSKey(hs, LCMAP_SORTKEY, L"apple", -1, ka, (int)sizeof(ka));
+        int nb = pSKey(hs, LCMAP_SORTKEY, L"banana", -1, kb, (int)sizeof(kb));
         CHECK(na == need_a && nb == need_b, "SortGetSearchKey lengths match");
         int ml = na < nb ? na : nb;
         CHECK(memcmp(ka, kb, (size_t)ml) < 0, "SortGetSearchKey apple < banana");
 
-        int n1 = pSKey(hs, NORM_IGNORECASE, L"Apple", -1, kA_ci, (int)sizeof(kA_ci));
-        int n2 = pSKey(hs, NORM_IGNORECASE, L"apple", -1, ka_ci, (int)sizeof(ka_ci));
+        int n1 = pSKey(hs, LCMAP_SORTKEY | NORM_IGNORECASE, L"Apple", -1, kA_ci, (int)sizeof(kA_ci));
+        int n2 = pSKey(hs, LCMAP_SORTKEY | NORM_IGNORECASE, L"apple", -1, ka_ci, (int)sizeof(ka_ci));
         CHECK(n1 > 0 && n1 == n2 && memcmp(kA_ci, ka_ci, (size_t)n1) == 0, "SortGetSearchKey IGNORECASE");
 
         SetLastError(0);
-        CHECK(pSKey(hs, 0, NULL, -1, ka, (int)sizeof(ka)) == 0 && GetLastError() == ERROR_INVALID_PARAMETER,
+        CHECK(pSKey(hs, 0, NULL, -1, ka, (int)sizeof(ka)) == -1 && GetLastError() == ERROR_INVALID_PARAMETER,
               "SortGetSearchKey NULL src");
         CHECK(pSClose(hs) == TRUE, "SortCloseHandle valid");
         SetLastError(0);
         CHECK(pSClose(hs) == FALSE && GetLastError() == ERROR_INVALID_HANDLE, "SortCloseHandle double-close");
         SetLastError(0);
-        CHECK(pSKey(hs, 0, L"apple", -1, ka, (int)sizeof(ka)) == 0 && GetLastError() == ERROR_INVALID_HANDLE,
+        CHECK(pSKey(hs, LCMAP_SORTKEY, L"apple", -1, ka, (int)sizeof(ka)) == -1 && GetLastError() == ERROR_INVALID_HANDLE,
               "SortGetSearchKey closed handle");
     }
 
     /* Grouping letters */
+    SetLastError(0);
+    CHECK(pGClose(NULL) == TRUE && GetLastError() == 0, "CloseDefaultICUGroupingLetters(NULL) -> TRUE");
+    {
+        WCHAR gbuf0[8] = {0};
+        EXPECT_AV(pGLet(NULL, L"apple", -1, gbuf0, 8), "GetICUGroupingLetter NULL handle");
+    }
     HANDLE hg = pGGet(L"en-US");
     CHECK(hg != NULL, "GetDefaultICUGroupingLetters en-US");
     if (hg) {
@@ -261,20 +295,21 @@ static void test_kerberos_msv1_0(void)
 
     typedef LONG (WINAPI *fn_KerbDom)(DWORD);
     typedef LONG (WINAPI *fn_KerbKdc)(void *);
+    typedef LONG (WINAPI *fn_SpInit)(ULONG_PTR, void *, void *);
     fn_KerbDom pDom = (fn_KerbDom)gpa(hK, "KerbDomainChangeCallback");
     fn_KerbKdc pKdc = (fn_KerbKdc)gpa(hK, "KerbKdcCallBack");
-    CHECK(pDom && pKdc, "kerberos exports resolve");
-    if (pDom && pKdc) {
-        CHECK(pDom(0) == (LONG)0xC000000Du, "KerbDomainChangeCallback(0) -> STATUS_INVALID_PARAMETER");
-        CHECK(pDom(99) == (LONG)0xC000000Du, "KerbDomainChangeCallback(99) -> STATUS_INVALID_PARAMETER");
+    fn_SpInit  pKInit = (fn_SpInit)gpa(hK, "SpInitialize");
+    CHECK(pDom && pKdc && pKInit, "kerberos exports resolve");
+    if (pDom && pKdc && pKInit) {
         CHECK(pDom(12) == 0, "KerbDomainChangeCallback(12) -> STATUS_SUCCESS");
         DWORD dummy = 1;
-        CHECK(pKdc(NULL) == 0, "KerbKdcCallBack(NULL) -> STATUS_SUCCESS");
-        CHECK(pKdc(&dummy) == 0, "KerbKdcCallBack(valid) -> STATUS_SUCCESS");
-        CHECK(pKdc(bad_ptr()) == (LONG)0xC000000Du, "KerbKdcCallBack(bad) -> STATUS_INVALID_PARAMETER");
+        EXPECT_AV(pKdc(NULL), "KerbKdcCallBack(NULL) uninit");
+        EXPECT_AV(pKdc(&dummy), "KerbKdcCallBack(valid) uninit");
+        EXPECT_AV(pKdc(bad_ptr()), "KerbKdcCallBack(bad) uninit");
+        CHECK(pKInit(1, NULL, NULL) == 0, "kerberos SpInitialize");
+        CHECK(pKdc(&dummy) == 0, "KerbKdcCallBack(valid) after SpInitialize");
     }
 
-    typedef LONG (WINAPI *fn_SpInit)(ULONG_PTR, void *, void *);
     typedef void (WINAPI *fn_LogonTerm)(void *);
     typedef BOOL (WINAPI *fn_SubAuth)(ULONG);
     typedef LONG (WINAPI *fn_SamLogoff)(void *, void *, void *);
@@ -285,9 +320,10 @@ static void test_kerberos_msv1_0(void)
     fn_SamLogoff pLogoff = (fn_SamLogoff)gpa(hM, "MsvSamLogoff");
     CHECK(pSpInit && pTerm && pSubA && pLogoff, "msv1_0 exports resolve");
     if (pSpInit && pTerm && pSubA && pLogoff) {
+        EXPECT_AV(pSpInit(2, bad_ptr(), NULL), "msv1_0 SpInitialize bad params");
+        EXPECT_AV(pSpInit(2, NULL, bad_ptr()), "msv1_0 SpInitialize bad lsa_fns");
+        EXPECT_AV(pSubA(0), "Msv1_0SubAuthenticationPresent uninit");
         CHECK(pSpInit(2, NULL, NULL) == 0, "msv1_0 SpInitialize valid");
-        CHECK(pSpInit(2, bad_ptr(), NULL) == (LONG)0xC000000Du, "msv1_0 SpInitialize bad params");
-        CHECK(pSpInit(2, NULL, bad_ptr()) == (LONG)0xC000000Du, "msv1_0 SpInitialize bad lsa_fns");
 
         LUID luid = { 0x11223344u, 0 };
         pTerm(NULL);
@@ -310,10 +346,10 @@ static void test_kerberos_msv1_0(void)
         BYTE good_sid[12] = { 1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0 };
         BYTE bad_sid[8]   = { 2, 1, 0, 0, 0, 0, 0, 5 };
         DWORD info = 1;
-        CHECK(pLogoff(NULL, NULL, NULL) == (LONG)0xC000000Du, "MsvSamLogoff all-NULL");
-        CHECK(pLogoff((void *)(uintptr_t)1, bad_ptr(), NULL) == (LONG)0xC000000Du, "MsvSamLogoff bad info");
-        CHECK(pLogoff((void *)(uintptr_t)1, &info, bad_sid) == (LONG)0xC000000Du, "MsvSamLogoff bad sid rev");
-        CHECK(pLogoff((void *)(uintptr_t)1, &info, good_sid) == 0, "MsvSamLogoff valid");
+        CHECK(pLogoff(NULL, NULL, NULL) == 0, "MsvSamLogoff all-NULL -> STATUS_SUCCESS");
+        CHECK(pLogoff((void *)(uintptr_t)1, bad_ptr(), NULL) == 0, "MsvSamLogoff bad info -> STATUS_SUCCESS");
+        CHECK(pLogoff((void *)(uintptr_t)1, &info, bad_sid) == 0, "MsvSamLogoff bad sid -> STATUS_SUCCESS");
+        CHECK(pLogoff((void *)(uintptr_t)1, &info, good_sid) == 0, "MsvSamLogoff valid -> STATUS_SUCCESS");
     }
 }
 
@@ -335,31 +371,39 @@ static void test_urlmon_ole32_shdocvw_msi(void)
     CHECK(pPF && pCI_u && pPCI_u && pCI_o, "urlmon/ole32 exports resolve");
     if (pPF && pCI_u && pPCI_u && pCI_o) {
         DWORD fl = 0xDEADBEEFu;
-        CHECK(pPF(NULL, &fl, 0) == E_INVALIDARG, "CoInternetGetProtocolFlags NULL url");
-        CHECK(pPF(L"https://example.com", NULL, 0) == E_INVALIDARG, "CoInternetGetProtocolFlags NULL flags");
-        CHECK(pPF(L"https://example.com", &fl, 1) == E_INVALIDARG, "CoInternetGetProtocolFlags reserved!=0");
-        CHECK(pPF(L"https://example.com", (DWORD *)bad_ptr(), 0) == E_POINTER, "CoInternetGetProtocolFlags bad out");
-        CHECK(pPF(L"https://example.com/a", &fl, 0) == S_OK && fl == 0, "CoInternetGetProtocolFlags https");
-        CHECK(pPF(L"file:///C:/a.txt", &fl, 0) == S_OK && fl == 0, "CoInternetGetProtocolFlags file");
-        CHECK(pPF(L"xyzproto://foo", &fl, 0) == (HRESULT)0x800C000Du, "CoInternetGetProtocolFlags unknown scheme");
+        CHECK(pPF(NULL, &fl, 0) == E_NOTIMPL && fl == 0xDEADBEEFu, "CoInternetGetProtocolFlags NULL url -> E_NOTIMPL");
+        CHECK(pPF(L"https://example.com", NULL, 0) == E_NOTIMPL, "CoInternetGetProtocolFlags NULL flags -> E_NOTIMPL");
+        CHECK(pPF(L"https://example.com", &fl, 1) == E_NOTIMPL && fl == 0xDEADBEEFu, "CoInternetGetProtocolFlags reserved!=0 -> E_NOTIMPL");
+        CHECK(pPF(L"https://example.com/a", &fl, 0) == E_NOTIMPL && fl == 0xDEADBEEFu, "CoInternetGetProtocolFlags https -> E_NOTIMPL");
+        CHECK(pPF(L"file:///C:/a.txt", &fl, 0) == E_NOTIMPL && fl == 0xDEADBEEFu, "CoInternetGetProtocolFlags file -> E_NOTIMPL");
 
         struct { DWORD tyspec; GUID clsid; } spec;
         memset(&spec, 0, sizeof(spec));
         spec.clsid.Data1 = 0xDEADBEEFu;
-        CHECK(pCI_u(NULL, 0, NULL, NULL, NULL) == E_INVALIDARG, "urlmon!CoInstall NULL");
-        CHECK(pPCI_u(NULL, 0, NULL, NULL, NULL) == E_INVALIDARG, "urlmon!PrivateCoInstall NULL");
-        CHECK(pCI_o(NULL, 0, NULL, NULL, NULL) == E_INVALIDARG, "ole32!CoInstall NULL");
-        CHECK(pCI_u(NULL, 0, &spec, NULL, NULL) == (HRESULT)0x80040154u, "urlmon!CoInstall unknown CLSID");
-        CHECK(pPCI_u(NULL, 0, &spec, NULL, NULL) == (HRESULT)0x80040154u, "urlmon!PrivateCoInstall unknown CLSID");
-        CHECK(pCI_o(NULL, 0, &spec, NULL, NULL) == (HRESULT)0x80040154u, "ole32!CoInstall forwards to urlmon");
+        EXPECT_AV(pCI_u(NULL, 0, NULL, NULL, NULL), "urlmon!CoInstall NULL pbc");
+        EXPECT_AV(pPCI_u(NULL, 0, NULL, NULL, NULL), "urlmon!PrivateCoInstall NULL pbc");
+        EXPECT_AV(pCI_o(NULL, 0, &spec, NULL, NULL), "ole32!CoInstall NULL pbc");
+
+        typedef HRESULT (WINAPI *fn_CreateBC)(DWORD, void **);
+        fn_CreateBC pCreateBC = (fn_CreateBC)gpa(hOle, "CreateBindCtx");
+        void *pbc = NULL;
+        if (pCreateBC && SUCCEEDED(pCreateBC(0, &pbc)) && pbc) {
+            CHECK(pCI_u(pbc, 0, NULL, NULL, NULL) == E_INVALIDARG, "urlmon!CoInstall NULL spec");
+            CHECK(pPCI_u(pbc, 0, NULL, NULL, NULL) == E_INVALIDARG, "urlmon!PrivateCoInstall NULL spec");
+            CHECK(pCI_o(pbc, 0, NULL, NULL, NULL) == E_INVALIDARG, "ole32!CoInstall NULL spec");
+            CHECK(pCI_u(pbc, 0, &spec, NULL, NULL) == (HRESULT)0x80040154u, "urlmon!CoInstall unknown CLSID");
+            CHECK(pPCI_u(pbc, 0, &spec, NULL, NULL) == (HRESULT)0x80040154u, "urlmon!PrivateCoInstall unknown CLSID");
+            CHECK(pCI_o(pbc, 0, &spec, NULL, NULL) == (HRESULT)0x80040154u, "ole32!CoInstall forwards to urlmon");
+            typedef ULONG (WINAPI *fn_Rel)(void *);
+            (*(fn_Rel **)pbc)[2](pbc);
+        }
     }
 
     typedef BOOL (WINAPI *fn_RegWC)(const void *);
     fn_RegWC pRegWC = (fn_RegWC)gpa(hShd, "DllRegisterWindowClasses");
     CHECK(pRegWC != NULL, "shdocvw!DllRegisterWindowClasses resolves");
     if (pRegWC) {
-        SetLastError(0);
-        CHECK(pRegWC(bad_ptr()) == FALSE && GetLastError() == ERROR_INVALID_PARAMETER, "DllRegisterWindowClasses bad ptr");
+        EXPECT_AV(pRegWC(bad_ptr()), "DllRegisterWindowClasses bad ptr");
         CHECK(pRegWC(NULL) == TRUE, "DllRegisterWindowClasses(NULL) succeeds");
         WNDCLASSW wc;
         memset(&wc, 0, sizeof(wc));
@@ -373,8 +417,9 @@ static void test_urlmon_ole32_shdocvw_msi(void)
     CHECK(pOff != NULL, "msi!MsiSetOfflineContextW resolves");
     if (pOff) {
         CHECK(pOff(0) == ERROR_SUCCESS, "MsiSetOfflineContextW(0)");
-        CHECK(pOff(1) == ERROR_SUCCESS, "MsiSetOfflineContextW(1)");
-        CHECK(pOff(0x10000ULL) == ERROR_INVALID_PARAMETER, "MsiSetOfflineContextW invalid upper bit");
+        CHECK(pOff(1) == 1627u /* ERROR_FUNCTION_FAILED */, "MsiSetOfflineContextW(1) -> ERROR_FUNCTION_FAILED");
+        CHECK(pOff(0x10000ULL) == ERROR_INVALID_PARAMETER, "MsiSetOfflineContextW invalid bit");
+        CHECK(pOff(0xFFFFFFFF00000000ULL) == ERROR_SUCCESS, "MsiSetOfflineContextW upper32 ignored");
         CHECK(pOff(0) == ERROR_SUCCESS, "MsiSetOfflineContextW restore 0");
     }
 }
@@ -422,6 +467,8 @@ static void test_d3dcompiler_d3d10(void)
 
 int main(void)
 {
+    g_av_tid = GetCurrentThreadId();
+    PVOID veh = AddVectoredExceptionHandler(1, w1163_veh);
     test_ntdll();
     test_kernel32();
     test_winspool();
@@ -429,6 +476,7 @@ int main(void)
     test_kerberos_msv1_0();
     test_urlmon_ole32_shdocvw_msi();
     test_d3dcompiler_d3d10();
+    if (veh) RemoveVectoredExceptionHandler(veh);
 
     if (g_fail) {
         fprintf(stderr, "WAVE_1163 FAILED (%d errors)\n", g_fail);

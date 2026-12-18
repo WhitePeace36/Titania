@@ -3973,12 +3973,16 @@ static WINAPI HRESULT tt_SHAddSubscribeFavorite(HWND hwnd, const WCHAR *url, con
     return S_OK;
 }
 
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
+
 static WINAPI BOOL tt_DllRegisterWindowClasses(const void *init)
 {
     if (init) {
         DWORD sz = 0;
         NTSTATUS pst = 0;
         if (!tt_probe_read_range(init, sizeof(sz), &pst)) {
+            ULONG_PTR info[2] = { 0, (ULONG_PTR)init };
+            tt_RaiseException(0xC0000005u, 0, 2, info);
             tt_set_last_error(87u /* ERROR_INVALID_PARAMETER */);
             return FALSE;
         }

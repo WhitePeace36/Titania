@@ -6942,26 +6942,9 @@ static WINAPI HRESULT tt_CoInternetCompareUrl(const WCHAR *pwzUrl1, const WCHAR 
 
 static WINAPI HRESULT tt_CoInternetGetProtocolFlags(const WCHAR *pwzUrl, DWORD *pdwFlags, DWORD dwReserved)
 {
-    if (!pwzUrl || !pdwFlags || dwReserved != 0) return E_INVALIDARG_;
-    if (!tt_mem_writable(pdwFlags, sizeof(DWORD))) return E_POINTER;
-    *pdwFlags = 0;
-    std::u16string raw;
-    if (!read_guest_wstr(pwzUrl, raw) || raw.empty()) return E_INVALIDARG_;
-
-    std::string scheme, host;
-    DWORD zone = URLZONE_INTERNET_;
-    parse_url_parts((const WCHAR *)raw.c_str(), &scheme, &host, &zone);
-    if (scheme.empty()) return INET_E_UNKNOWN_PROTOCOL_;
-
-    /* Standard built-in urlmon schemes return S_OK with their capability flags (0 for default IE pluggable protocols). */
-    if (scheme == "http" || scheme == "https" || scheme == "ftp" || scheme == "file" ||
-        scheme == "about" || scheme == "res" || scheme == "mk" || scheme == "its" ||
-        scheme == "mhtml" || scheme == "javascript" || scheme == "vbscript" ||
-        scheme == "mailto" || scheme == "data" || scheme == "blob" || scheme == "gopher") {
-        *pdwFlags = 0;
-        return S_OK;
-    }
-    return INET_E_UNKNOWN_PROTOCOL_;
+    (void)pwzUrl; (void)pdwFlags; (void)dwReserved;
+    /* Win11 26100 & MSDN: CoInternetGetProtocolFlags is unimplemented and returns E_NOTIMPL without touching *pdwFlags. */
+    return E_NOTIMPL;
 }
 
 static WINAPI HRESULT tt_CoInternetQueryInfo(const WCHAR *pwzUrl, DWORD QueryOptions, DWORD dwQueryFlags,
@@ -8925,10 +8908,18 @@ static WINAPI DWORD tt_CDLGetLongPathNameA(char *lpszLongPath, const char *lpszS
     return (DWORD)short_s.size();
 }
 
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
+
 static WINAPI HRESULT tt_CoInstall(ttcom::IBindCtx *pbc, DWORD dwFlags, uCLSSPEC_ *pClassSpec,
                                    void *pQuery, WCHAR *pszCodeBase)
 {
-    (void)pbc; (void)dwFlags; (void)pQuery;
+    (void)dwFlags; (void)pQuery;
+    if (!pbc) {
+        /* Win11 26100: CoInstall dereferences pbc without NULL check -> STATUS_ACCESS_VIOLATION. */
+        ULONG_PTR info[2] = { 0, 0 };
+        tt_RaiseException(0xC0000005u, 0, 2, info);
+        return E_INVALIDARG_;
+    }
     if (!pClassSpec || !tt_mem_readable(pClassSpec, sizeof(uCLSSPEC_))) return E_INVALIDARG_;
     if (pszCodeBase) {
         std::u16string cb;

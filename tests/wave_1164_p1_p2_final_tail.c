@@ -131,8 +131,8 @@ static void test_wininet(void)
 
     CHECK(pAutoCb && pFort && pShowA && pShowW && pLoadCache && pParseCert, "wininet exports present");
     if (pAutoCb) {
-        SetLastError(0);
-        CHECK(!pAutoCb(0, NULL) && GetLastError() == ERROR_CALL_NOT_IMPLEMENTED, "InternetAutodialCallback(0, NULL)");
+        SetLastError(99);
+        CHECK(pAutoCb(0, NULL) && GetLastError() == 0, "InternetAutodialCallback(0, NULL) -> TRUE");
         SetLastError(0);
         CHECK(!pAutoCb(99, NULL) && GetLastError() == ERROR_INVALID_PARAMETER, "InternetAutodialCallback(99, NULL) invalid op");
         SetLastError(0);
@@ -140,24 +140,25 @@ static void test_wininet(void)
     }
     if (pFort) {
         DWORD st = 0xDEADBEEFu;
-        CHECK(pFort(&st, 0) && st == 0, "InternetQueryFortezzaStatus valid");
         SetLastError(0);
-        CHECK(!pFort(NULL, 0) && GetLastError() == ERROR_INVALID_PARAMETER, "InternetQueryFortezzaStatus NULL");
+        CHECK(!pFort(&st, 0) && st == 0xDEADBEEFu && GetLastError() == ERROR_CALL_NOT_IMPLEMENTED, "InternetQueryFortezzaStatus valid");
+        SetLastError(0);
+        CHECK(!pFort(NULL, 0) && GetLastError() == ERROR_CALL_NOT_IMPLEMENTED, "InternetQueryFortezzaStatus NULL");
     }
     if (pShowA) {
         SetLastError(0);
-        CHECK(!pShowA(NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER, "InternetShowSecurityInfoByURLA NULL");
+        CHECK(!pShowA((LPSTR)"", NULL) && GetLastError() == 0, "InternetShowSecurityInfoByURLA empty");
     }
     if (pShowW) {
         SetLastError(0);
-        CHECK(!pShowW(NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER, "InternetShowSecurityInfoByURLW NULL");
+        CHECK(!pShowW((LPWSTR)L"", NULL) && GetLastError() == 0, "InternetShowSecurityInfoByURLW empty");
     }
     if (pLoadCache) {
-        CHECK(pLoadCache(), "LoadUrlCacheContent");
+        CHECK(!pLoadCache(), "LoadUrlCacheContent -> FALSE");
     }
     if (pParseCert) {
         DWORD outlen = 0;
-        CHECK(pParseCert(NULL, 0, NULL, &outlen) == ERROR_INVALID_PARAMETER, "ParseX509EncodedCertificateForListBoxEntry NULL");
+        CHECK(pParseCert(NULL, 0, NULL, &outlen) == ERROR_CALL_NOT_IMPLEMENTED, "ParseX509EncodedCertificateForListBoxEntry NULL -> 120");
     }
     FreeLibrary(hm);
 }
@@ -204,10 +205,11 @@ static void test_comdlg32(void)
     CHECK(pLab != NULL, "comdlg32!LoadAlterBitmap");
     if (pLab) {
         SetLastError(0);
-        CHECK(pLab(0, 0, 0) == NULL && GetLastError() == ERROR_INVALID_PARAMETER, "LoadAlterBitmap(0) invalid");
+        CHECK(pLab(0, 0, 0) == NULL && GetLastError() == ERROR_RESOURCE_TYPE_NOT_FOUND, "LoadAlterBitmap(0) -> 1813");
         SetLastError(0);
-        CHECK(pLab(-1, 0, 0) == NULL && GetLastError() == ERROR_INVALID_PARAMETER, "LoadAlterBitmap(-1) invalid");
-        CHECK(pLab(9999, 0x00FFFFFF, 0x00000000) == NULL, "LoadAlterBitmap missing resource");
+        CHECK(pLab(-1, 0, 0) == NULL && GetLastError() == ERROR_RESOURCE_TYPE_NOT_FOUND, "LoadAlterBitmap(-1) -> 1813");
+        SetLastError(0);
+        CHECK(pLab(9999, 0x00FFFFFF, 0x00000000) == NULL && GetLastError() == ERROR_RESOURCE_TYPE_NOT_FOUND, "LoadAlterBitmap missing resource -> 1813");
     }
     FreeLibrary(hm);
 }

@@ -25,6 +25,7 @@
 #include <string>
 #include <unistd.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 extern bool tt_privilege_enabled(DWORD luid);
@@ -1144,8 +1145,21 @@ static WINAPI void tt_RtlUpdateClonedCriticalSection(void *cs)
     if (fn) fn(cs);
 }
 
-static WINAPI void *tt_RtlRcuAllocate(SIZE_T size) { return calloc(1, size ? size : 1); }
-static WINAPI void tt_RtlRcuFree(void *p) { free(p); }
+static pthread_mutex_t g_rtl_rcu_mu = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_set<void *> g_rtl_rcu_allocs;
+static WINAPI void *tt_RtlRcuAllocate(SIZE_T size)
+{
+    void *p = calloc(1, size ? size : 1);
+    if (p) { tt::ScopedLock l(g_rtl_rcu_mu); g_rtl_rcu_allocs.insert(p); }
+    return p;
+}
+static WINAPI void tt_RtlRcuFree(void *p)
+{
+    if (!p) return;
+    bool owned = false;
+    { tt::ScopedLock l(g_rtl_rcu_mu); owned = (g_rtl_rcu_allocs.erase(p) != 0); }
+    if (owned) free(p);
+}
 static WINAPI void *tt_RtlRcuReadLock(void *domain) { return domain; }
 static WINAPI void tt_RtlRcuReadUnlock(void *domain, void *token) { (void)domain; (void)token; }
 static WINAPI void tt_RtlRcuSynchronize(void *domain) { (void)domain; __atomic_thread_fence(__ATOMIC_SEQ_CST); }
@@ -1750,8 +1764,23 @@ static WINAPI NTSTATUS tt_RtlDecodeRemotePointer(HANDLE proc, void *ptr, void **
     return ST_SUCCESS;
 }
 
-static WINAPI void *tt_RtlCommitDebugInfo(void *buf, SIZE_T size) { (void)buf; return calloc(1, size ? size : 1); }
-static WINAPI void tt_RtlDeCommitDebugInfo(void *buf, void *p, SIZE_T size) { (void)buf; (void)size; free(p); }
+static pthread_mutex_t g_rtl_dbg_mu = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_set<void *> g_rtl_dbg_allocs;
+static WINAPI void *tt_RtlCommitDebugInfo(void *buf, SIZE_T size)
+{
+    (void)buf;
+    void *p = calloc(1, size ? size : 1);
+    if (p) { tt::ScopedLock l(g_rtl_dbg_mu); g_rtl_dbg_allocs.insert(p); }
+    return p;
+}
+static WINAPI void tt_RtlDeCommitDebugInfo(void *buf, void *p, SIZE_T size)
+{
+    (void)buf; (void)size;
+    if (!p) return;
+    bool owned = false;
+    { tt::ScopedLock l(g_rtl_dbg_mu); owned = (g_rtl_dbg_allocs.erase(p) != 0); }
+    if (owned) free(p);
+}
 static WINAPI NTSTATUS tt_RtlSetProcessDebugInformation(HANDLE pid, ULONG flags, void *buf)
 { (void)pid; (void)flags; (void)buf; return ST_SUCCESS; }
 static WINAPI NTSTATUS tt_RtlpQueryProcessDebugInformationRemote(void *param) { (void)param; return ST_SUCCESS; }

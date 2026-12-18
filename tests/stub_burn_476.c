@@ -381,8 +381,17 @@ static void test_urlmon(void)
     CHECK(pCdlW(longW, L"C:\\short.txt", 64) > 0 && wcscmp(longW, L"C:\\short.txt") == 0, "CDLGetLongPathNameW");
     CHECK(pCdlA(NULL, NULL, 0) == 0 && pCdlW(NULL, NULL, 0) == 0, "CDLGetLongPathName NULL");
 
-    CHECK(pCoInst(NULL, 0, &spec, NULL, NULL) == (HRESULT)0x80040154, "CoInstall unregistered CLSID");
-    CHECK(pPrivInst(NULL, 0, NULL, NULL, NULL) == E_INVALIDARG, "PrivateCoInstall NULL");
+    {
+        HMODULE hOle = LoadLibraryA("ole32.dll");
+        HRESULT (WINAPI *pCreateBC)(DWORD, void **) = hOle ? (void *)GetProcAddress(hOle, "CreateBindCtx") : NULL;
+        void *pbc = NULL;
+        if (pCreateBC && SUCCEEDED(pCreateBC(0, &pbc)) && pbc) {
+            CHECK(pCoInst(pbc, 0, &spec, NULL, NULL) == (HRESULT)0x80040154, "CoInstall unregistered CLSID");
+            CHECK(pPrivInst(pbc, 0, NULL, NULL, NULL) == E_INVALIDARG, "PrivateCoInstall NULL");
+            typedef ULONG (WINAPI *fn_Rel)(void *);
+            (*(fn_Rel **)pbc)[2](pbc);
+        }
+    }
     CHECK(pAsyncBits(&g_in, NULL, NULL, 0, 0, NULL, NULL, 1, NULL, NULL, 0) == (HRESULT)0x80040154, "AsyncGetClassBits");
     CHECK(pAsyncBits(NULL, NULL, NULL, 0, 0, NULL, NULL, 1, NULL, NULL, 0) == E_INVALIDARG, "AsyncGetClassBits NULL");
     CHECK(pPullA(NULL, NULL, 0, NULL) == E_INVALIDARG, "URLOpenPullStreamA NULL");

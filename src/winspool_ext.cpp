@@ -3330,17 +3330,13 @@ static DWORD ws_default_msgbox_result(DWORD type)
     default:                           return 1 /* IDOK */;
     }
 }
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
+
 static WINAPI DWORD spl_PrinterMessageBoxW(HANDLE h, DWORD err, HWND hwnd, LPWSTR text, LPWSTR caption, DWORD type)
 {
-    (void)err; (void)hwnd;
-    if (!tt_ws_is_valid_handle(h, nullptr, nullptr, nullptr)) return 0;
-    NTSTATUS st = 0;
-    if ((text && !tt_probe_read_range(text, sizeof(WCHAR), &st)) ||
-        (caption && !tt_probe_read_range(caption, sizeof(WCHAR), &st))) {
-        tt_set_last_error(ERR_INVALID_PARAM_);
-        return 0;
-    }
-    return ws_default_msgbox_result(type);
+    (void)h; (void)err; (void)hwnd; (void)text; (void)caption; (void)type;
+    /* Win11 26100: legacy Win9x API returns ERROR_NOT_SUPPORTED (50) without modifying LastError. */
+    return 50u /* ERROR_NOT_SUPPORTED */;
 }
 static WINAPI BOOL spl_AddPerMachineConnectionW(LPCWSTR server, LPCWSTR printer, LPCWSTR print_server, LPCWSTR provider)
 {
@@ -4555,7 +4551,13 @@ static WINAPI BOOL tt_ConvertAnsiDevModeToUnicodeDevmode(const void *ansi_dm, vo
 {
     (void)reserved;
     NTSTATUS st = 0;
-    if (!ansi_dm || !uni_dm || uni_sz < sizeof(tt_devmodew)) {
+    if (!ansi_dm || !uni_dm) {
+        ULONG_PTR info[2] = { ansi_dm ? 1u : 0u, 0 };
+        tt_RaiseException(0xC0000005u, 0, 2, info);
+        tt_set_last_error(ERR_INVALID_PARAM_);
+        return FALSE;
+    }
+    if (uni_sz < sizeof(tt_devmodew)) {
         tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
     }
     if (!tt_probe_read_range(ansi_dm, offsetof(tt_devmodea, dmFields) + 4, &st) ||
@@ -4572,7 +4574,13 @@ static WINAPI BOOL tt_ConvertUnicodeDevModeToAnsiDevmode(const void *uni_dm, voi
 {
     (void)reserved;
     NTSTATUS st = 0;
-    if (!uni_dm || !ansi_dm || ansi_sz < sizeof(tt_devmodea)) {
+    if (!uni_dm || !ansi_dm) {
+        ULONG_PTR info[2] = { uni_dm ? 1u : 0u, 0 };
+        tt_RaiseException(0xC0000005u, 0, 2, info);
+        tt_set_last_error(ERR_INVALID_PARAM_);
+        return FALSE;
+    }
+    if (ansi_sz < sizeof(tt_devmodea)) {
         tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
     }
     if (!tt_probe_read_range(uni_dm, offsetof(tt_devmodew, dmFields) + 4, &st) ||

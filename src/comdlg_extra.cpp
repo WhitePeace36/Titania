@@ -837,10 +837,6 @@ static WINAPI BOOL tt_ChooseFontA(void *cf) { return choose_font_common((CHOOSEF
 
 static WINAPI HANDLE tt_LoadAlterBitmap(int id, DWORD rgbReplace, DWORD rgbInstead)
 {
-    if (id <= 0 || id > 0xFFFF) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return nullptr;
-    }
     UI("kernel32", GetModuleHandleW, HMODULE (WINAPI *)(const WCHAR *));
     UI("kernel32", FindResourceW, HANDLE (WINAPI *)(HMODULE, const WCHAR *, const WCHAR *));
     UI("kernel32", LoadResource, HANDLE (WINAPI *)(HMODULE, HANDLE));
@@ -859,7 +855,13 @@ static WINAPI HANDLE tt_LoadAlterBitmap(int id, DWORD rgbReplace, DWORD rgbInste
         hmod = GetModuleHandleW_(nullptr);
         hres = hmod ? FindResourceW_(hmod, res_name, rt_bitmap) : nullptr;
     }
-    if (!hres) return nullptr;
+    if (!hres) {
+        /* Win11 26100: comdlg32 has no RT_BITMAP resources so FindResourceW reports ERROR_RESOURCE_TYPE_NOT_FOUND (1813). */
+        DWORD gle = tt_get_last_error();
+        if (gle == 0 || gle == 1812u /* ERROR_RESOURCE_DATA_NOT_FOUND */)
+            tt_set_last_error(1813u /* ERROR_RESOURCE_TYPE_NOT_FOUND */);
+        return nullptr;
+    }
 
     DWORD rsize = SizeofResource_(hmod, hres);
     HANDLE hglob = LoadResource_(hmod, hres);

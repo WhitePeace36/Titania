@@ -1682,10 +1682,15 @@ static ULONG64 g_msi_offline_context = 0;
 
 static WINAPI UINT tt_MsiSetOfflineContextW(ULONG64 flags)
 {
-    /* MSI_OFFLINE_CONTEXT flags: 0 (online/clear) or valid low-word offline flags; reject undefined upper bits. */
-    if (flags & ~0x0000FFFFULL) return ERROR_INVALID_PARAMETER;
-    __atomic_store_n(&g_msi_offline_context, flags, __ATOMIC_RELEASE);
-    return ERROR_SUCCESS;
+    /* Win11 26100: inspects low 32-bit context word (upper 32 bits ignored): 0 -> ERROR_SUCCESS,
+     * unknown bits outside low 16 bits -> ERROR_INVALID_PARAMETER (87), non-zero low-word context -> ERROR_FUNCTION_FAILED (1627). */
+    DWORD low = (DWORD)flags;
+    if (low == 0) {
+        __atomic_store_n(&g_msi_offline_context, 0ULL, __ATOMIC_RELEASE);
+        return ERROR_SUCCESS;
+    }
+    if (low & ~0x0000FFFFu) return ERROR_INVALID_PARAMETER;
+    return 1627u /* ERROR_FUNCTION_FAILED */;
 }
 
 static WINAPI UINT tt_QueryInstanceCount(const WCHAR *prod_code, DWORD *count)
