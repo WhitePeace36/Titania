@@ -864,7 +864,7 @@ typedef struct {
 } TEXTMETRICW_;
 static_assert(sizeof(TEXTMETRICW_) == 60, "TEXTMETRICW layout");
 static bool virtual_symbol_font(gdi_face *f, const LOGFONTW_ &lf);
-static bool virtual_oem_font(gdi_face *f, const LOGFONTW_ &lf);
+static bool virtual_oem_font(const LOGFONTW_ &lf);
 static BYTE realized_charset(gdi_face *f, const LOGFONTW_ &lf);
 namespace { BYTE family_bits(FT_Face face); }
 static bool is_raster_bitmap_face(const WCHAR *face, bool *is_fixed)
@@ -1300,7 +1300,7 @@ static WINAPI int tt_GetTextCharsetInfo(HDC h, void *sig, DWORD flags)
     if (sig_ok) {
         DWORD s[6]; font_signature(f->main.face, s);
         if (virtual_symbol_font(f, font->lf)) { s[4] = 0x80000000u; s[5] = 0; }
-        else if (virtual_oem_font(f, font->lf)) { s[4] |= 0x40000000u; }
+        else if (virtual_oem_font(font->lf)) { s[4] |= 0x40000000u; }
         memcpy(sig, s, 24);
     }
     return realized_charset(f, font->lf);
@@ -2239,10 +2239,9 @@ static bool virtual_symbol_font(gdi_face *f, const LOGFONTW_ &lf)
     if (!lf.lfFaceName[0]) return lf.lfCharSet == 2 /* SYMBOL_CHARSET */;
     return is_symbol_family(lower(tt::U8(lf.lfFaceName).c_str()));
 }
-/* a Windows OEM raster face (Terminal, OEM Fixed Font, or another raster face with OEM_CHARSET) backed by a host font without OS/2 bit 30 */
-static bool virtual_oem_font(gdi_face *f, const LOGFONTW_ &lf)
+/* a Windows OEM raster face (Terminal, OEM Fixed Font, or another raster face with OEM_CHARSET) always realizes OEM_CHARSET */
+static bool virtual_oem_font(const LOGFONTW_ &lf)
 {
-    if (codepage_bits(f->main.face) & (1u << 30)) return false;
     if (!lf.lfFaceName[0]) return lf.lfCharSet == 255 /* OEM_CHARSET */;
     std::string l = lower(tt::U8(lf.lfFaceName).c_str());
     if (l == "terminal" || l == "oem fixed font") return true;
@@ -2253,7 +2252,7 @@ static bool virtual_oem_font(gdi_face *f, const LOGFONTW_ &lf)
 static BYTE realized_charset(gdi_face *f, const LOGFONTW_ &lf)
 {
     if (virtual_symbol_font(f, lf)) return 2 /* SYMBOL_CHARSET */;
-    if (virtual_oem_font(f, lf)) return 255 /* OEM_CHARSET */;
+    if (virtual_oem_font(lf)) return 255 /* OEM_CHARSET */;
     BYTE requested = lf.lfCharSet;
     DWORD csb = codepage_bits(f->main.face);
     if (!csb) return 255;
