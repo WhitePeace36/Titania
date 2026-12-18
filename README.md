@@ -159,11 +159,11 @@ titania [OPTIONS] [--] program.exe [args...]
 | Variable | Default | Description |
 |---|---|---|
 | `TITANIA_SCALING` | `fit` | Mode-emulation scaling: `fit` (aspect-preserving), `stretch`, or `integer`. |
-| `TITANIA_ALLOW_TEARING` | `0` (off) | `1` requests async presentation (`tearing-control-v1`) for OpenGL and cross-process frames. |
+| `TITANIA_ALLOW_TEARING` | `0` (off) | `1` requests async presentation (`tearing-control-v1`) for **OpenGL (EGL) and cross-process frames only** — does not affect Vulkan, DXVK, or VKD3D-Proton, which already tear automatically via Vulkan WSI when VSync is disabled. |
 | `TITANIA_COMMIT_PACING` | *(off)* | `fifo`, `time`, `both`, or `track`: Wayland `fifo-v1` / `commit-timing-v1` pacing for GDI frames. |
 | `TITANIA_CONTENT_TYPE` | `game` | Wayland `wp_content_type_v1` hint: `game`, `video`, `photo`, or `none`. |
 | `TITANIA_INHIBIT_SHORTCUTS` | `0` (off) | `1` inhibits compositor shortcuts (Alt+Tab, Super) for focused fullscreen windows. |
-| `TITANIA_EXPLICIT_SYNC` | `1` (on) | `0` disables `linux-drm-syncobj-v1` explicit sync on cross-process swapchains. |
+| `TITANIA_EXPLICIT_SYNC` | `1` (on) | `0` disables `linux-drm-syncobj-v1` explicit sync on cross-process swapchains (local Vulkan/DXVK/VKD3D-Proton and EGL swapchains use driver Wayland WSI explicit sync automatically). |
 | `TITANIA_DCOMP` | `1` (on) | `0` disables DirectComposition (`DCompositionCreateDevice*` returns `E_NOTIMPL`). |
 | `TITANIA_XDG_POPUP` | `1` (on) | `0` disables native `xdg_popup` surfaces for menus/tooltips. |
 | `TITANIA_GL_EXE_NAME` | `1` (on) | `0` disables reporting the Windows `.exe` name to OpenGL/Mesa driver profiles. |
