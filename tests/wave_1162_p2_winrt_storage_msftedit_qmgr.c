@@ -365,8 +365,14 @@ static void test_windows_storage(void)
     void *arrObj = NULL;
     CHECK(pArrCreate && pArrCreate(NULL, &IID_IShellItemArray_t, &arrObj) == S_OK && arrObj != NULL, "CShellItemArray_CreateInstance failed");
     if (arrObj) {
-        DWORD st = 99;
+        void **avt = *(void ***)arrObj;
+        DWORD st = 99, cnt = 99;
+        void *it0 = (void *)(uintptr_t)1, *en = NULL;
         CHECK(pSelState && pSelState(arrObj, &st) == S_OK && st == 0, "GetSelectionStateFromItemArray(empty) != 0");
+        CHECK(((HRESULT (WINAPI *)(void *, DWORD *))avt[7])(arrObj, &cnt) == S_OK && cnt == 0, "IShellItemArray::GetCount != 0");
+        CHECK(((HRESULT (WINAPI *)(void *, DWORD, void **))avt[8])(arrObj, 0, &it0) == E_INVALIDARG && it0 == NULL, "IShellItemArray::GetItemAt(0) != E_INVALIDARG");
+        CHECK(((HRESULT (WINAPI *)(void *, void **))avt[9])(arrObj, &en) == S_OK && en != NULL, "IShellItemArray::EnumItems failed");
+        if (en) ((IUnknown *)en)->lpVtbl->Release((IUnknown *)en);
         ((IUnknown *)arrObj)->lpVtbl->Release((IUnknown *)arrObj);
     }
     void *ef = NULL;

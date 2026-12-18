@@ -1399,6 +1399,97 @@ struct EmptyEnumIDListObj final : IEnumIDList_ws {
     }
 };
 
+/* Real empty IShellItemArray (+ IObjectArray tear-off) for CShellItemArray_CreateInstance */
+struct EmptyShellItemArrayObj final : IShellItemArray_ws {
+    struct ObjectArrayTearOff final : IObjectArray_ws {
+        EmptyShellItemArrayObj *outer;
+        explicit ObjectArrayTearOff(EmptyShellItemArrayObj *o) : outer(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &i, void **o) override { return outer->QueryInterface(i, o); }
+        ULONG WINAPI AddRef() override { return outer->AddRef(); }
+        ULONG WINAPI Release() override { return outer->Release(); }
+        HRESULT WINAPI GetCount(UINT *pcObjects) override
+        {
+            if (!pcObjects || !tt_mem_writable(pcObjects, sizeof(*pcObjects))) return E_POINTER;
+            *pcObjects = 0;
+            return S_OK;
+        }
+        HRESULT WINAPI GetAt(UINT, const GUID &riid, void **ppv) override
+        {
+            if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
+            *ppv = nullptr;
+            const GUID *piid = tt_refiid_ptr(riid);
+            if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+            return E_INVALIDARG;
+        }
+    };
+    std::atomic<ULONG> ref{1};
+    ObjectArrayTearOff oa{this};
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (*piid == IID_IUnknown || *piid == IID_IShellItemArray_) {
+            AddRef(); *out = static_cast<IShellItemArray_ws *>(this); return S_OK;
+        }
+        if (*piid == IID_IObjectArray_) {
+            AddRef(); *out = static_cast<IObjectArray_ws *>(&oa); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return ++ref; }
+    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) delete this; return r; }
+    HRESULT WINAPI BindToHandler(void *, const GUID *bhid, const GUID *riid, void **ppv) override
+    {
+        if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
+        *ppv = nullptr;
+        if (!bhid || !tt_mem_readable(bhid, sizeof(*bhid)) || !riid || !tt_mem_readable(riid, sizeof(*riid)))
+            return E_INVALIDARG;
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI GetPropertyStore(DWORD, const GUID *riid, void **ppv) override
+    {
+        if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
+        *ppv = nullptr;
+        if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG;
+        auto fn = (HRESULT (WINAPI *)(const GUID *, void **))tt_builtin_lookup("propsys", "PSCreateMemoryPropertyStore");
+        return fn ? fn(riid, ppv) : E_FAIL;
+    }
+    HRESULT WINAPI GetPropertyDescriptionList(const void *, const GUID *riid, void **ppv) override
+    {
+        if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
+        *ppv = nullptr;
+        if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG;
+        return E_NOTIMPL;
+    }
+    HRESULT WINAPI GetAttributes(DWORD, ULONG, ULONG *psfgaoAttribs) override
+    {
+        if (!psfgaoAttribs || !tt_mem_writable(psfgaoAttribs, sizeof(*psfgaoAttribs))) return E_POINTER;
+        *psfgaoAttribs = 0;
+        return S_FALSE;
+    }
+    HRESULT WINAPI GetCount(DWORD *pdwNumItems) override
+    {
+        if (!pdwNumItems || !tt_mem_writable(pdwNumItems, sizeof(*pdwNumItems))) return E_POINTER;
+        *pdwNumItems = 0;
+        return S_OK;
+    }
+    HRESULT WINAPI GetItemAt(DWORD, IShellItem_ws **ppsi) override
+    {
+        if (!ppsi || !tt_mem_writable(ppsi, sizeof(*ppsi))) return E_POINTER;
+        *ppsi = nullptr;
+        return E_INVALIDARG;
+    }
+    HRESULT WINAPI EnumItems(void **ppenum) override
+    {
+        if (!ppenum || !tt_mem_writable(ppenum, sizeof(*ppenum))) return E_POINTER;
+        *ppenum = new (std::nothrow) EnumShellItemsObj(nullptr);
+        return *ppenum ? S_OK : E_OUTOFMEMORY;
+    }
+};
+
 /* Real IRunnableTask for CTaskAddDoc_Create */
 struct TaskAddDocObj final : IRunnableTask_ws {
     std::atomic<ULONG> ref{1};
@@ -2303,13 +2394,11 @@ static WINAPI HRESULT tt_ws_CShellItemArray_CreateInstance(tt::IUnknown *pUnkOut
     *ppv = nullptr;
     if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG;
     if (pUnkOuter && *riid != IID_IUnknown) return tt_windows_storage::CLASS_E_NOAGGREGATION_;
-    void *arr = nullptr;
-    HRESULT hr = tt_ws_SHCreateShellItemArrayFromIDLists(0, nullptr, &arr);
-    if (SUCCEEDED(hr) && arr) {
-        hr = ((tt::IUnknown *)arr)->QueryInterface(*riid, ppv);
-        ((tt::IUnknown *)arr)->Release();
-        if (SUCCEEDED(hr)) return hr;
-    }
+    auto *obj = new (std::nothrow) tt_windows_storage::EmptyShellItemArrayObj();
+    if (!obj) return E_OUTOFMEMORY;
+    HRESULT hr = obj->QueryInterface(*riid, ppv);
+    obj->Release();
+    if (SUCCEEDED(hr)) return hr;
     return tt_windows_storage::ws_cocreate(tt_windows_storage::CLSID_EnumerableObjectCollection_, pUnkOuter, riid, ppv);
 }
 static WINAPI HRESULT tt_ws_CShellItemArrayAsCollection_CreateInstance(tt::IUnknown *pUnkOuter, const GUID *riid, void **ppv)
@@ -2387,8 +2476,9 @@ static WINAPI HRESULT tt_ws_CreateItemArrayFromObjectArray(tt_windows_storage::I
             item->Release();
         }
     }
+    if (pidls.empty()) return tt_ws_CShellItemArray_CreateInstance(nullptr, riid, ppv);
     void *arr = nullptr;
-    hr = tt_ws_SHCreateShellItemArrayFromIDLists((UINT)pidls.size(), pidls.empty() ? nullptr : (const void *const *)pidls.data(), &arr);
+    hr = tt_ws_SHCreateShellItemArrayFromIDLists((UINT)pidls.size(), (const void *const *)pidls.data(), &arr);
     for (void *p : pidls) tt_ws_ILFree(p);
     if (FAILED(hr) || !arr) return FAILED(hr) ? hr : E_FAIL;
     hr = ((tt::IUnknown *)arr)->QueryInterface(*riid, ppv);
