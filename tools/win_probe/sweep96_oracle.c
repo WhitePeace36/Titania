@@ -1000,7 +1000,7 @@ static void fuzz_msasn1_wintrust(void)
         p_ASN1BERDecU32Val && p_ASN1BERDecOctetString && p_ASN1BERDecObjectIdentifier2) {
         static const SW_ASN1FreeFn frees[1] = { a2_free_pdu0 };
         static const uint32_t sizes[1] = { (uint32_t)sizeof(SW_PDU0) };
-        SW_ASN1GenFn encs[1], decs[1];
+        static SW_ASN1GenFn encs[1], decs[1];
         SW_ASN1BerEncFn ef = a2_enc_pdu0;
         SW_ASN1BerDecFn df = a2_dec_pdu0;
         memcpy(&encs[0], &ef, sizeof(ef));

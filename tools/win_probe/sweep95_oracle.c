@@ -477,8 +477,8 @@ static void r1_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
     }
     case 3: {
         CHARRANGE cr, got;
-        WCHAR sel[128];
-        LRESULT rset, stype, slen;
+        WCHAR sel[512];
+        LRESULT rset, stype, slen = -2;
         LONG p1 = (LONG)(b % 40) - 2;
         LONG p2 = (c % 5 == 0) ? -1 : ((LONG)(c % 40) - 2);
         cr.cpMin = p1; cr.cpMax = p2;
@@ -487,24 +487,29 @@ static void r1_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
         p_SendMessageW(h, EM_EXGETSEL, 0, (LPARAM)&got);
         stype = p_SendMessageW(h, EM_SELECTIONTYPE, 0, 0);
         memset(sel, 0, sizeof(sel));
-        slen = p_SendMessageW(h, EM_GETSELTEXT, 0, (LPARAM)sel);
+        if (got.cpMax >= got.cpMin && (got.cpMax - got.cpMin) < 200) {
+            slen = p_SendMessageW(h, EM_GETSELTEXT, 0, (LPARAM)sel);
+        }
         snprintf(v, vn, "sel:%d,(%ld,%ld):r%ld,(%ld,%ld),t%ld,n%ld,h%08lX",
                  idx, (long)p1, (long)p2, (long)rset, (long)got.cpMin, (long)got.cpMax, (long)stype, (long)slen,
-                 H(slen > 0 ? afnv(sel, (size_t)(slen < 127 ? slen : 127) * sizeof(WCHAR)) : 0));
+                 H(slen > 0 ? afnv(sel, (size_t)(slen < 511 ? slen : 511) * sizeof(WCHAR)) : 0));
         break;
     }
     case 4: {
         TEXTRANGEW tr;
-        WCHAR buf[128];
+        GETTEXTLENGTHEX gtl = { GTL_NUMCHARS, 1200 };
+        LRESULT tot = p_SendMessageW(h, EM_GETTEXTLENGTHEX, (WPARAM)&gtl, 0);
+        WCHAR buf[512];
         LRESULT n;
         memset(buf, 0, sizeof(buf));
         tr.chrg.cpMin = (LONG)(b % 30);
-        tr.chrg.cpMax = (c % 4 == 0) ? -1 : (LONG)(c % 35);
+        if (c % 4 == 0) tr.chrg.cpMax = (tot >= 0 && tot <= 200) ? -1 : (tr.chrg.cpMin + 64);
+        else tr.chrg.cpMax = (LONG)(c % 35);
         tr.lpstrText = buf;
         n = p_SendMessageW(h, EM_GETTEXTRANGE, 0, (LPARAM)&tr);
         snprintf(v, vn, "trng:%d,(%ld,%ld):n%ld,h%08lX",
                  idx, (long)tr.chrg.cpMin, (long)tr.chrg.cpMax, (long)n,
-                 H(n > 0 ? afnv(buf, (size_t)(n < 127 ? n : 127) * sizeof(WCHAR)) : 0));
+                 H(n > 0 ? afnv(buf, (size_t)(n < 511 ? n : 511) * sizeof(WCHAR)) : 0));
         break;
     }
     case 5: {
@@ -826,8 +831,8 @@ static int CALLBACK c2_ps_cb(HWND h, UINT msg, LPARAM lp)
 {
     (void)h;
     if (msg == PSCB_PRECREATE && lp) {
-        DLGTEMPLATE *dt = (DLGTEMPLATE *)lp;
-        dt->style &= ~(DWORD)WS_VISIBLE;
+        if (((const WORD *)lp)[1] == 0xFFFF) ((DWORD *)lp)[3] &= ~(DWORD)WS_VISIBLE;
+        else ((DLGTEMPLATE *)lp)->style &= ~(DWORD)WS_VISIBLE;
     }
     return 0;
 }
@@ -1201,8 +1206,11 @@ static void fuzz_comctl_cal_link_ps(void)
             st0.wYear = 2025; st0.wMonth = 6; st0.wDay = 15; st0.wHour = 10; st0.wMinute = 20; st0.wSecond = 30;
             C2.cal = p_CreateWindowExW(0, MONTHCAL_CLASSW, L"", WS_CHILD | MCS_MULTISELECT, 0, 0, 260, 200, C2.host, (HMENU)201, hi, NULL);
             if (C2.cal) {
+                SYSTEMTIME sr0[2];
+                sr0[0] = st0; sr0[1] = st0;
                 p_SendMessageW(C2.cal, MCM_SETTODAY, 0, (LPARAM)&st0);
                 p_SendMessageW(C2.cal, MCM_SETCURSEL, 0, (LPARAM)&st0);
+                p_SendMessageW(C2.cal, MCM_SETSELRANGE, 0, (LPARAM)sr0);
             }
             C2.dtp = p_CreateWindowExW(0, DATETIMEPICK_CLASSW, L"", WS_CHILD | DTS_SHOWNONE, 0, 0, 200, 28, C2.host, (HMENU)202, hi, NULL);
             if (C2.dtp) p_SendMessageW(C2.dtp, DTM_SETSYSTEMTIME, GDT_VALID, (LPARAM)&st0);
@@ -1728,9 +1736,11 @@ static BOOL (WINAPI *p_SinglePhaseReject)(HANDLE, PLARGE_INTEGER);
 
 static struct {
     HANDLE tx[K4_TX];
+    int tx_en[K4_TX];
     HANDLE tm;
     HANDLE rm;
     HANDLE en[K4_EN];
+    int en_tx[K4_EN];
 } K4;
 
 static int k4_guid_nz(const GUID *g)
@@ -1745,6 +1755,24 @@ static void k4_close(HANDLE *h)
     *h = NULL;
 }
 
+static void k4_close_en(int es)
+{
+    int ts = K4.en_tx[es];
+    k4_close(&K4.en[es]);
+    if (ts >= 0 && ts < K4_TX && K4.tx_en[ts] > 0) K4.tx_en[ts]--;
+    K4.en_tx[es] = -1;
+}
+
+static void k4_close_tx(int sl)
+{
+    int i;
+    k4_close(&K4.tx[sl]);
+    K4.tx_en[sl] = 0;
+    for (i = 0; i < K4_EN; i++) {
+        if (K4.en_tx[i] == sl) K4.en_tx[i] = -1;
+    }
+}
+
 static void k4_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d, char *v, size_t vn)
 {
     switch (op) {
@@ -1753,13 +1781,13 @@ static void k4_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
         WCHAR desc[32];
         DWORD opts = (b % 7 == 0) ? 0x80000000u : 0u;
         DWORD iso = (b % 7 == 1) ? 0x1234u : 0u;
-        DWORD to = (c % 3 == 0) ? 0u : ((c % 3 == 1) ? 5000u : INFINITE);
+        DWORD to = (c % 3 == 0) ? 0u : ((c % 3 == 1) ? 2000u : 5000u);
         HANDLE h;
         _snwprintf(desc, 32, L"tx_%u", d % 100u);
         SetLastError(0);
         h = p_CreateTransaction(NULL, NULL, opts, iso, 0, to, (c & 4) ? desc : NULL);
         if (h != INVALID_HANDLE_VALUE && h != NULL) {
-            k4_close(&K4.tx[sl]);
+            k4_close_tx(sl);
             K4.tx[sl] = h;
             snprintf(v, vn, "tx_mk:%d,o%lX,i%lX:ok", sl, H(opts), H(iso));
         } else {
@@ -1814,25 +1842,27 @@ static void k4_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
     case 4: {
         int sl = (int)(a % K4_TX);
         HANDLE h = (b % 8 == 0) ? INVALID_HANDLE_VALUE : K4.tx[sl];
+        int use_async = ((c & 1) || (h == K4.tx[sl] && K4.tx_en[sl] > 0)) ? 1 : 0;
         BOOL ok;
         SetLastError(0);
-        ok = (c & 1) ? p_CommitTransactionAsync(h) : p_CommitTransaction(h);
-        snprintf(v, vn, "tx_com:%d,as%u:ok%d,e%lu", sl, c & 1u, (int)ok, ok ? 0UL : H(GetLastError()));
+        ok = use_async ? p_CommitTransactionAsync(h) : p_CommitTransaction(h);
+        snprintf(v, vn, "tx_com:%d,as%d:ok%d,e%lu", sl, use_async, (int)ok, ok ? 0UL : H(GetLastError()));
         break;
     }
     case 5: {
         int sl = (int)(a % K4_TX);
         HANDLE h = (b % 8 == 0) ? NULL : K4.tx[sl];
+        int use_async = ((c & 1) || (h == K4.tx[sl] && K4.tx_en[sl] > 0)) ? 1 : 0;
         BOOL ok;
         SetLastError(0);
-        ok = (c & 1) ? p_RollbackTransactionAsync(h) : p_RollbackTransaction(h);
-        snprintf(v, vn, "tx_rb:%d,as%u:ok%d,e%lu", sl, c & 1u, (int)ok, ok ? 0UL : H(GetLastError()));
+        ok = use_async ? p_RollbackTransactionAsync(h) : p_RollbackTransaction(h);
+        snprintf(v, vn, "tx_rb:%d,as%d:ok%d,e%lu", sl, use_async, (int)ok, ok ? 0UL : H(GetLastError()));
         break;
     }
     case 6: {
         int sl = (int)(a % K4_TX);
         int had = K4.tx[sl] != NULL;
-        k4_close(&K4.tx[sl]);
+        k4_close_tx(sl);
         snprintf(v, vn, "tx_cls:%d:had%d", sl, had);
         break;
     }
@@ -1878,8 +1908,10 @@ static void k4_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
         SetLastError(0);
         en = p_CreateEnlistment(NULL, K4.rm, K4.tx[ts], mask, 0, (PVOID)(ULONG_PTR)(0x100u + (unsigned)es));
         if (en != INVALID_HANDLE_VALUE && en != NULL) {
-            k4_close(&K4.en[es]);
+            k4_close_en(es);
             K4.en[es] = en;
+            K4.en_tx[es] = ts;
+            K4.tx_en[ts]++;
             snprintf(v, vn, "en_mk:%d/%d,m%lX:ok", ts, es, H(mask));
         } else {
             snprintf(v, vn, "en_mk:%d/%d,m%lX:err%lu", ts, es, H(mask), H(GetLastError()));
@@ -1954,7 +1986,7 @@ static void k4_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
     case 13: {
         int es = (int)(a % K4_EN);
         int had = K4.en[es] != NULL;
-        k4_close(&K4.en[es]);
+        k4_close_en(es);
         snprintf(v, vn, "en_cls:%d:had%d", es, had);
         break;
     }
@@ -1967,6 +1999,7 @@ static void fuzz_ktmw32_tx(void)
     HMODULE m = LoadLibraryA("ktmw32.dll");
     int ok = 0;
     memset(&K4, 0, sizeof(K4));
+    for (int i = 0; i < K4_EN; i++) K4.en_tx[i] = -1;
     LOAD(m, CreateTransaction); LOAD(m, CommitTransaction); LOAD(m, CommitTransactionAsync);
     LOAD(m, RollbackTransaction); LOAD(m, RollbackTransactionAsync); LOAD(m, GetTransactionId);
     LOAD(m, GetTransactionInformation); LOAD(m, SetTransactionInformation);
@@ -2026,7 +2059,7 @@ typedef struct {
     LONG (STDMETHODCALLTYPE *Add)(O5_OBJ *, LONG, LONG);
     LONG (STDMETHODCALLTYPE *GetProp)(O5_OBJ *);
     void (STDMETHODCALLTYPE *PutProp)(O5_OBJ *, LONG);
-    HRESULT (STDMETHODCALLTYPE *Echo)(O5_OBJ *, BSTR, BSTR *);
+    BSTR (STDMETHODCALLTYPE *Echo)(O5_OBJ *, BSTR);
 } O5_VTBL;
 
 struct O5_OBJ {
@@ -2037,14 +2070,13 @@ struct O5_OBJ {
 static LONG STDMETHODCALLTYPE o5_add(O5_OBJ *self, LONG x, LONG y) { (void)self; return x + y * 3; }
 static LONG STDMETHODCALLTYPE o5_get_prop(O5_OBJ *self) { return self->prop; }
 static void STDMETHODCALLTYPE o5_put_prop(O5_OBJ *self, LONG v) { self->prop = v; }
-static HRESULT STDMETHODCALLTYPE o5_echo(O5_OBJ *self, BSTR in, BSTR *out)
+static BSTR STDMETHODCALLTYPE o5_echo(O5_OBJ *self, BSTR in)
 {
     WCHAR buf[64];
     (void)self;
-    if (!out) return E_POINTER;
     _snwprintf(buf, 64, L"<%ls>", in ? in : L"");
-    *out = p_SysAllocString ? p_SysAllocString(buf) : NULL;
-    return *out ? S_OK : E_OUTOFMEMORY;
+    buf[63] = 0;
+    return p_SysAllocString ? p_SysAllocString(buf) : NULL;
 }
 
 static const O5_VTBL g_o5_vtbl = { o5_add, o5_get_prop, o5_put_prop, o5_echo };
