@@ -119,6 +119,8 @@ static void step_exc(const char *key, DWORD code)
 #define STEP_TRY __try { for (int once_ = 1; once_; once_ = 0) {
 #define STEP_END(k) } } __except (step_catch(GetExceptionCode()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) \
     { step_exc(k, GetExceptionCode()); }
+#define SAFE_CALL(tag, expr) do { __try { expr; } __except (step_catch(GetExceptionCode()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) \
+    { fprintf(stderr, "[sweep95] exc %08lX in %s\n", (unsigned long)GetExceptionCode(), (tag)); fflush(stderr); } } while (0)
 #else
 static volatile LONG g_step_armed;
 static volatile DWORD g_step_code;
@@ -135,6 +137,7 @@ static LONG CALLBACK step_veh(EXCEPTION_POINTERS *ep)
 }
 #define STEP_TRY if (setjmp(g_step_jb) == 0) { g_step_armed = 1; for (int once_ = 1; once_; once_ = 0) {
 #define STEP_END(k) } g_step_armed = 0; } else step_exc(k, g_step_code);
+#define SAFE_CALL(tag, expr) do { (void)(tag); expr; } while (0)
 #endif
 
 #define LOAD(mod, fn) do { FARPROC fp_ = (mod) ? GetProcAddress((mod), #fn) : NULL; \
@@ -791,10 +794,11 @@ static void fuzz_richedit_rtf(void)
         if (R1.scratch) r1_init_ctrl(R1.scratch);
     }
     run_domain("richedit_rtf", seed, 20, ok, (m50 || m20) ? "noctrl" : "nodll", r1_step);
-    for (int i = 0; i < 2; i++) com_clear((void **)&R1.doc[i]);
-    if (R1.host && p_DestroyWindow) p_DestroyWindow(R1.host);
-    if (p_UnregisterClassW) p_UnregisterClassW(L"SW95RichHost", GetModuleHandleW(NULL));
-    if (co && p_CoUninitialize) p_CoUninitialize();
+    SAFE_CALL("r1_rel_doc0", com_clear((void **)&R1.doc[0]));
+    SAFE_CALL("r1_rel_doc1", com_clear((void **)&R1.doc[1]));
+    if (R1.host && p_DestroyWindow) SAFE_CALL("r1_destroy_host", p_DestroyWindow(R1.host));
+    if (p_UnregisterClassW) SAFE_CALL("r1_unreg", p_UnregisterClassW(L"SW95RichHost", GetModuleHandleW(NULL)));
+    if (co && p_CoUninitialize) SAFE_CALL("r1_couninit", p_CoUninitialize());
 }
 
 /* =========================================================================
@@ -1234,7 +1238,7 @@ static void fuzz_comctl_cal_link_ps(void)
                     psh.nPages = 2;
                     psh.phpage = pages;
                     psh.pfnCallback = c2_ps_cb;
-                    C2.ps = (HWND)p_PropertySheetW(&psh);
+                    SAFE_CALL("c2_PropertySheetW", C2.ps = (HWND)p_PropertySheetW(&psh));
                     if (C2.ps && p_IsWindow && p_IsWindow(C2.ps)) {
                         C2.ps_pages = 2;
                     } else {
@@ -1249,9 +1253,9 @@ static void fuzz_comctl_cal_link_ps(void)
         }
     }
     run_domain("comctl_cal_link_ps", seed, 17, ok, m ? "noapi" : "nodll", c2_step);
-    if (C2.ps && p_DestroyWindow) p_DestroyWindow(C2.ps);
-    if (C2.host && p_DestroyWindow) p_DestroyWindow(C2.host);
-    if (p_UnregisterClassW) p_UnregisterClassW(L"SW95ComCtlHost", GetModuleHandleW(NULL));
+    if (C2.ps && p_DestroyWindow) SAFE_CALL("c2_destroy_ps", p_DestroyWindow(C2.ps));
+    if (C2.host && p_DestroyWindow) SAFE_CALL("c2_destroy_host", p_DestroyWindow(C2.host));
+    if (p_UnregisterClassW) SAFE_CALL("c2_unreg", p_UnregisterClassW(L"SW95ComCtlHost", GetModuleHandleW(NULL)));
 }
 
 /* =========================================================================
@@ -2654,11 +2658,11 @@ int main(void)
 #endif
     common_init();
     printf("# sweep95_oracle: 5 stateful RichEdit-RTF/ComCtl-Cal-Link-PS/UIA-MSCTF/KTMW32/OLE32-ComCat-Disp fuzzers x 200 steps = 1000 transitions\n");
-    fuzz_richedit_rtf();
-    fuzz_comctl_cal_link_ps();
-    fuzz_uiautomation_msctf();
-    fuzz_ktmw32_tx();
-    fuzz_ole32_comcat_disp();
+    SAFE_CALL("dom_richedit_rtf", fuzz_richedit_rtf());
+    SAFE_CALL("dom_comctl_cal_link_ps", fuzz_comctl_cal_link_ps());
+    SAFE_CALL("dom_uiautomation_msctf", fuzz_uiautomation_msctf());
+    SAFE_CALL("dom_ktmw32_tx", fuzz_ktmw32_tx());
+    SAFE_CALL("dom_ole32_comcat_disp", fuzz_ole32_comcat_disp());
     fflush(stdout);
     return 0;
 }
