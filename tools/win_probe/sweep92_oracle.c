@@ -686,10 +686,12 @@ static void a1_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
             A1.cookie[ci] = ck;
             snprintf(v, vn, "adddir:k%d,c%d:%d,e%lu", k, ci, ck != NULL, H(e));
         } else if (k == 4) {
-            SetLastError(0);
-            r = A1.cookie[ci] ? p_RemoveDllDirectory(A1.cookie[ci]) : p_RemoveDllDirectory(NULL);
-            e = r ? 0 : GetLastError();
+            /* Never pass NULL to RemoveDllDirectory: on Win11 ntdll!LdrRemoveDllDirectory acquires
+             * LdrpDllDirectoryLock before dereferencing the cookie, so an AV there leaks the lock and deadlocks. */
             int had = A1.cookie[ci] != NULL;
+            SetLastError(0);
+            r = had ? p_RemoveDllDirectory(A1.cookie[ci]) : 9;
+            e = had && !r ? GetLastError() : 0;
             A1.cookie[ci] = NULL;
             snprintf(v, vn, "rmdir:c%d,had%d:%d,e%lu", ci, had, r, H(e));
         } else {
