@@ -247,10 +247,53 @@ static WINAPI BOOL tt_SetKeyboardState(const BYTE *s)
     return TRUE;
 }
 /* the layout functions work on the xkb keymap (kbdlayout.cpp) */
+static bool kbd_log_take(unsigned *ctr, bool *last)
+{
+    if (__atomic_load_n(ctr, __ATOMIC_RELAXED) >= 32) return false;
+    unsigned k = __atomic_add_fetch(ctr, 1, __ATOMIC_RELAXED);
+    if (k > 32) return false;
+    *last = (k == 32);
+    return true;
+}
+static __attribute__((noinline)) void log_map_vk(UINT c, UINT t, HANDLE hkl, UINT r)
+{
+    static unsigned n; bool last = false;
+    if (!kbd_log_take(&n, &last)) return;
+    tt_log("user32: MapVirtualKey(code=0x%X type=%u hkl=%p) -> 0x%X%s\n", c, t, hkl, r, last ? " (no more logged)" : "");
+}
+static __attribute__((noinline)) void log_key_name_text(LONG lp, HANDLE hkl, const WCHAR *out, int copy)
+{
+    static unsigned n; bool last = false;
+    if (!kbd_log_take(&n, &last)) return;
+    char u8[64];
+    int u8len = (copy > 0) ? tt_utf16_to_utf8(out, copy, u8, (int)sizeof u8 - 1) : 0;
+    u8[u8len > 0 ? u8len : 0] = 0;
+    tt_log("user32: GetKeyNameText(lp=0x%08lX scan=0x%02X ext=%d dc=%d hkl=%p) -> %d \"%s\"%s\n",
+           (unsigned long)(uint32_t)lp, (unsigned)((lp >> 16) & 0xFF), (int)((lp >> 24) & 1), (int)((lp >> 25) & 1),
+           hkl, copy, u8, last ? " (no more logged)" : "");
+}
+static __attribute__((noinline)) void log_get_kbd_layout(const char *fn, DWORD arg, HANDLE hkl, int count)
+{
+    static unsigned n; bool last = false;
+    if (!kbd_log_take(&n, &last)) return;
+    if (count >= 0)
+        tt_log("user32: %s(n=%u) -> %d first=%p%s\n", fn, (unsigned)arg, count, hkl, last ? " (no more logged)" : "");
+    else
+        tt_log("user32: %s(tid=%u) -> %p%s\n", fn, (unsigned)arg, hkl, last ? " (no more logged)" : "");
+}
+static __attribute__((noinline)) void log_to_unicode(UINT vk, UINT scan, UINT flags, HANDLE hkl, WCHAR ch0, int ret)
+{
+    static unsigned n; bool last = false;
+    if (!kbd_log_take(&n, &last)) return;
+    tt_log("user32: ToUnicode(vk=0x%02X scan=0x%X flags=0x%X hkl=%p) -> %d ch0=0x%04X%s\n",
+           vk, scan, flags, hkl, ret, (unsigned)ch0, last ? " (no more logged)" : "");
+}
 static WINAPI UINT tt_MapVirtualKeyExW(UINT c, UINT t, HANDLE l)
 {
-    UINT r = tt_kbd_map_vk(l ? l : tt_user_thread_hkl(), c, t);
+    HANDLE eff = l ? l : tt_user_thread_hkl();
+    UINT r = tt_kbd_map_vk(eff, c, t);
     if (!r && t == 2) tt_set_last_error(ERROR_INVALID_PARAMETER);   /* MAPVK_VK_TO_CHAR without a character, as Windows */
+    if (__builtin_expect(tt_debug >= 1, 0)) log_map_vk(c, t, eff, r);
     return r;
 }
 static WINAPI UINT tt_MapVirtualKeyW(UINT c, UINT t) { return tt_MapVirtualKeyExW(c, t, NULL); }
@@ -297,7 +340,6 @@ const key_name key_names_ext[] = {
     { 0x5C, "Right Windows", "Rechte Windows" }, { 0x5D, "Application", "Anwendung" },
 };
 }
-static WINAPI HANDLE tt_GetKeyboardLayout(DWORD t);
 static WINAPI int tt_GetKeyNameTextW(LONG lp, LPWSTR buf, int n)
 {
     if (n <= 0 || !buf) return 0;
@@ -305,7 +347,7 @@ static WINAPI int tt_GetKeyNameTextW(LONG lp, LPWSTR buf, int n)
     if (!tt_probe_write_range(buf, sizeof(WCHAR), &pst)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     UINT scan = (lp >> 16) & 0xFF;
     bool ext = (lp >> 24) & 1, dont_care = (lp >> 25) & 1;
-    HANDLE hkl = tt_GetKeyboardLayout(0);
+    HANDLE hkl = tt_user_thread_hkl();
     bool de = ((uintptr_t)hkl & 0x3FF) == 0x07;                 /* LANG_GERMAN */
     if (dont_care) {                                            /* left and right are one key */
         if (scan == 0x36) scan = 0x2A;
@@ -332,6 +374,7 @@ static WINAPI int tt_GetKeyNameTextW(LONG lp, LPWSTR buf, int n)
     if (!tt_probe_write_range(buf, write_n * sizeof(WCHAR), &pst)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     memcpy(buf, out, (size_t)copy * sizeof(WCHAR));
     if (copy < n) buf[copy] = 0;
+    if (__builtin_expect(tt_debug >= 1, 0)) log_key_name_text(lp, hkl, out, copy);
     return copy;
 }
 static WINAPI SHORT tt_VkKeyScanExW(WCHAR c, HANDLE l) { return tt_kbd_vk_scan(l ? l : tt_user_thread_hkl(), c); }
@@ -398,10 +441,16 @@ static void thread_hkl_set(uint64_t ser, HANDLE hkl, bool for_process)
 static WINAPI HANDLE tt_GetKeyboardLayout(DWORD t)
 {
     uint64_t ser = find_live_thread_serial_kbd(t);
-    if (!ser) return NULL;   /* no such thread: NULL, the last error as it was (Windows) */
-    return thread_hkl_get(ser);
+    HANDLE r = ser ? thread_hkl_get(ser) : NULL;   /* no such thread: NULL, the last error as it was (Windows) */
+    if (__builtin_expect(tt_debug >= 1, 0)) log_get_kbd_layout("GetKeyboardLayout", t, r, -1);
+    return r;
 }
-static WINAPI int tt_GetKeyboardLayoutList(int n, HANDLE *l) { return tt_kbd_list(n, l); }
+static WINAPI int tt_GetKeyboardLayoutList(int n, HANDLE *l)
+{
+    int r = tt_kbd_list(n, l);
+    if (__builtin_expect(tt_debug >= 1, 0)) log_get_kbd_layout("GetKeyboardLayoutList", (DWORD)n, (r > 0 && n > 0 && l) ? l[0] : NULL, r);
+    return r;
+}
 /* the focus window hears about a new layout (WM_INPUTLANGCHANGE: charset, HKL) */
 static void layout_changed(HANDLE hkl)
 {
@@ -514,7 +563,9 @@ int tt_user32::to_unicode_ex_impl(UINT vk, UINT scan, const BYTE *st, LPWSTR buf
 }
 WINAPI int tt_user32::tt_ToUnicodeEx(UINT vk, UINT scan, const BYTE *st, LPWSTR buf, int n, UINT flags, HANDLE l)
 {
-    return to_unicode_ex_core(vk, scan, st, buf, n, flags, l, true);
+    int r = to_unicode_ex_core(vk, scan, st, buf, n, flags, l, true);
+    if (__builtin_expect(tt_debug >= 1, 0)) log_to_unicode(vk, scan, flags, l ? l : tt_user_thread_hkl(), (r != 0 && buf) ? buf[0] : 0, r);
+    return r;
 }
 static WINAPI int tt_ToUnicode(UINT vk, UINT scan, const BYTE *st, LPWSTR buf, int n, UINT f) { return tt_ToUnicodeEx(vk, scan, st, buf, n, f, NULL); }
 

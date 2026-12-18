@@ -2553,6 +2553,25 @@ run "wave_1242_conf_user32 (Wave 1242: Win11 26100 user32 conformance burn-down 
 run "wave_1243_conf_k32_ntdll (Wave 1243: kernel32 & ntdll Win11 26100 conformance burndown — locale sortHandle/GUID, volume mount reparse/path/info, CreateSymbolicLinkW, custom/raw reparse points, ntdll:file SYNCHRONIZE/EA/mapped-delete/rename/fsinfo, ntdll:om OA/zero-access/symlinks/QueryDir/QueryObj/Dup/pipe/mailslot)" "WAVE_1243 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1243_conf_k32_ntdll.exe
 run "wave_1249_bo4_diag_hooks (Wave 1249: BO4 TITANIA_DEBUG>=1 diagnostics — trace_vp_exec head+tail+multi-frame code across PAGE_NOACCESS boundary, VEH-pre + VEH-NtContinue on x64+i386, NtTerminateProcess self-exit 32-entry stack-hex + caller code)" "WAVE_1249_ALL OK" sh -c "rm -f w1249.log w1249_0.log; ok=1; o0=\$(env -u TITANIA_DEBUG -u TITANIA_TRACE_SYSCALLS TITANIA_LOG=w1249_0.log WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1249_bo4_diag_hooks.exe 2>/dev/null | tr -d '\\r'); echo \"\$o0\" | grep -q '^WAVE_1249 OK\$' || ok=0; [ ! -s w1249_0.log ] || ok=0; o1=\$(env TITANIA_DEBUG=1 TITANIA_LOG=w1249.log WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1249_bo4_diag_hooks.exe diag 2>/dev/null | tr -d '\\r'); echo \"\$o1\" | grep -q '^WAVE_1249_DIAG OK\$' || ok=0; grep -q '  vp buf 0x.*\\[+0\\.\\.+0x200\\]:' w1249.log || ok=0; grep -q 'dead1249aabbccdd' w1249.log || ok=0; grep -q '  vp tail 0x.*\\[+0xe00\\.\\.+0x1000\\]:' w1249.log || ok=0; grep -q 'cafe1249eeff1122' w1249.log || ok=0; grep -qE '  vp code\\[1\\] .* \\[-0x80\\.\\.\\+0x40\\]: [0-9a-f]{384}\$' w1249.log || ok=0; grep -qE 'VEH-pre code=0xc0000096 pc=0x.* fn=0x.* \\(wave_1249_bo4_diag_hooks\\.exe\\+0x[0-9a-f]+\\) .*bytes\\[32\\]=[0-9a-f]{64}\$' w1249.log || ok=0; grep -qE 'VEH-pre code=0xc000001d pc=0x.* fn=0x.* \\(wave_1249_bo4_diag_hooks\\.exe\\+0x[0-9a-f]+\\) .*bytes\\[32\\]=[0-9a-f]{64}\$' w1249.log || ok=0; grep -qE 'VEH-NtContinue (rip|eip)=0x.* \\(wave_1249_bo4_diag_hooks\\.exe\\+0x[0-9a-f]+\\) (rsp|esp)=0x.* (rax|eax)=0x12490001 (rcx|ecx)=0x12490002 (rdx|edx)=0x12490003 (rbx|ebx)=0x12490004 code\\[64\\]=[0-9a-f]{128}\$' w1249.log || ok=0; grep -q 'NtTerminateProcess(.*, 0) from ' w1249.log || ok=0; grep -qE '  stack-hex rsp \\[@0x[0-9a-f]+ \\+0\\.\\.\\+0x(100|80)\\]:' w1249.log || ok=0; grep -qE '  caller code wave_1249_bo4_diag_hooks\\.exe\\+0x[0-9a-f]+ \\[@0x' w1249.log || ok=0; [ \$ok = 1 ] && echo 'WAVE_1249_ALL OK' || { echo \"o0=\$o0 o1=\$o1\"; cat w1249_0.log w1249.log 2>/dev/null; }; rm -f w1249.log w1249_0.log"
 run "wave_1247_path_url_unify (Wave 1247: unified canonical file: URL parsing across oleaut32, urlmon, shlwapi, cryptnet, dshow, mf, wmvcore, inseng, shdocvw, wpcap, winsqlite3)" "WAVE_1247 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1247_path_url_unify.exe
+run "wave_1250_kbd_klid (Wave 1250: Windows 11 26100 regional KLID/HKL parity for at/au/za + bounded TITANIA_DEBUG=1 keyboard diagnostics)" "WAVE_1250_ALL OK" sh -c '
+    ok=1
+    o0=$(env -u XKB_DEFAULT_RULES -u XKB_DEFAULT_MODEL -u XKB_DEFAULT_VARIANT -u XKB_DEFAULT_OPTIONS WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server XKB_DEFAULT_LAYOUT=at,au,za TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_DEBUG=0 ../titania wave_1250_kbd_klid.exe 2>&1)
+    echo "$o0" | tr -d "\015" | grep -q "^WAVE_1250 OK$" || ok=0
+    echo "$o0" | grep -qE "kbdlayout: install_keymap|user32: (key_deliver|MapVirtualKey|GetKeyboardLayout|GetKeyNameText|ToUnicode)" && ok=0
+    o1=$(env -u XKB_DEFAULT_RULES -u XKB_DEFAULT_MODEL -u XKB_DEFAULT_VARIANT -u XKB_DEFAULT_OPTIONS WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server XKB_DEFAULT_LAYOUT=at,au,za TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_DEBUG=1 ../titania wave_1250_kbd_klid.exe 2>w1250_$$.log)
+    echo "$o1" | tr -d "\015" | grep -q "^WAVE_1250 OK$" || ok=0
+    grep -q "kbdlayout: install_keymap .*ng=3" w1250_$$.log || ok=0
+    grep -q "lang=0x0C07 klid=00000407" w1250_$$.log || ok=0
+    grep -q "lang=0x0C09 klid=00000409" w1250_$$.log || ok=0
+    grep -q "lang=0x1C09 klid=00000409" w1250_$$.log || ok=0
+    [ "$(grep -c "user32: key_deliver " w1250_$$.log)" -eq 64 ] || ok=0
+    [ "$(grep -c "user32: MapVirtualKey(" w1250_$$.log)" -eq 32 ] || ok=0
+    [ "$(grep -c "user32: GetKeyboardLayout" w1250_$$.log)" -eq 32 ] || ok=0
+    [ "$(grep -c "user32: GetKeyNameText(" w1250_$$.log)" -eq 32 ] || ok=0
+    [ "$(grep -c "user32: ToUnicode(" w1250_$$.log)" -eq 32 ] || ok=0
+    if [ "$ok" = 1 ]; then echo "WAVE_1250_ALL OK"; else echo "o0=$o0 o1=$o1"; tail -n 60 w1250_$$.log; fi
+    rm -f w1250_$$.log
+'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

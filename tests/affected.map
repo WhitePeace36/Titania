@@ -4597,3 +4597,8 @@ src/winsqlite3.cpp        ^wave_1247_path_url_unify\b
 src/wpcap.cpp             ^wave_1247_path_url_unify\b
 src/urlmon.cpp            ^wave_1247_path_url_unify\b
 src/shlwapi_url.cpp       ^wave_1247_path_url_unify\b
+# wave_1250_kbd_klid: Windows 11 26100 regional KLID/HKL parity + TITANIA_DEBUG=1 keyboard diagnostics
+tests/wave_1250_kbd_klid.c ^wave_1250_kbd_klid\b
+src/kbdlayout.cpp         ^wave_1250_kbd_klid\b
+src/user32_events.cpp     ^wave_1250_kbd_klid\b
+src/user32_input.cpp      ^wave_1250_kbd_klid\b

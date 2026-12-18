@@ -1268,6 +1268,18 @@ static WINAPI BOOL tt_UnregisterHotKey(HWND h, int id)
  * altgr_ctrl, the layout group, Num Lock. */
 enum { ALTGR_CTRL_SCAN = 0x21D };   /* Windows' scan code in KBDLLHOOKSTRUCT for the left Ctrl that AltGr presses */
 struct key_event { uint32_t evdev, utf32; HANDLE hkl; uint16_t scan; uint8_t vk; bool ext, down, repeat; };
+static __attribute__((noinline)) void log_key_deliver(const key_event &k, bool was, bool sys, HWND target)
+{
+    static unsigned n;
+    if (__atomic_load_n(&n, __ATOMIC_RELAXED) >= 64) return;
+    unsigned c = __atomic_add_fetch(&n, 1, __ATOMIC_RELAXED);
+    if (c > 64) return;
+    bool alt = (__atomic_load_n(&key_state[0x12], __ATOMIC_RELAXED) & 0x80) != 0;
+    LPARAM lp = 1 | ((LPARAM)(uint8_t)k.scan << 16) | ((LPARAM)k.ext << 24) | ((LPARAM)(alt ? 1 : 0) << 29) | ((LPARAM)(was ? 1 : 0) << 30) | ((LPARAM)(k.down ? 0 : 1) << 31);
+    tt_log("user32: key_deliver evdev=%u scan=0x%X vk=0x%02X lParam=0x%08lX down=%d sys=%d focus=%p target=%p hkl=%p mods=0x%X%s\n",
+           k.evdev, (unsigned)k.scan, (unsigned)k.vk, (unsigned long)(uint32_t)lp, (int)k.down, (int)sys,
+           focus_hwnd, target, k.hkl, current_mods(), c == 64 ? " (no more logged)" : "");
+}
 static void key_deliver(tt_window *w, const key_event &k)
 {
     constexpr uint32_t ll = HOOK_BIT(WH_KEYBOARD_LL_) | HOOK_LL_BUSY;
@@ -1283,6 +1295,7 @@ static void key_deliver(tt_window *w, const key_event &k)
      * active window when nothing has the focus */
     tt_window *f = tt_window_get(focus_hwnd);
     if (!f) f = alive(w);
+    if (__builtin_expect(tt_debug >= 1, 0)) log_key_deliver(k, was, sys, f ? f->hwnd : NULL);
     if (f) post_key_msg(f, k.vk, (uint8_t)k.scan, k.ext, k.down, was, sys, k.down && !altgr ? key_chars(k.hkl, k.evdev, k.vk, k.utf32, sys) : 0);
 }
 static uint32_t locks_waiting;   /* tt_user_on_kb_locks calls behind waiting keys, the last one's Num Lock */

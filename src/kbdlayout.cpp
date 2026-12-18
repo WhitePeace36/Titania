@@ -4,8 +4,8 @@
  * The compositor's keymap (wl_keyboard.keymap, one layout per xkb group) is the source; before one
  * arrives (or without Wayland) the keymap is compiled from the XKB_DEFAULT_* environment ("us" when
  * unset). Each group becomes a Windows layout:
- *  - HKL and KLID from the xkb layout code ("de" -> 0x04070407 / "00000407"), parsed from the
- *    keymap's symbols section ("pc+de+us:2+inet(evdev)").
+ *  - HKL and KLID from the xkb layout code ("de" -> 0x04070407 / "00000407", "at" -> 0x04070C07 / "00000407"),
+ *    parsed from the keymap's symbols section ("pc+de+us:2+inet(evdev)").
  *  - Virtual keys per physical key: the US positions, the OEM keys of the Windows layout for German
  *    (KBDGR), Swiss German (KBDSG) and French (KBDFR), letters from the key's xkb keysym (Dvorak etc.).
  *  - Characters like a Windows layout table: Shift, Caps Lock, AltGr (Ctrl+Alt, only on layouts whose
@@ -71,31 +71,40 @@ uint8_t tt_kbd_numpad_nav(uint32_t evdev)
     return 0;
 }
 
-/* xkb layout code -> Windows language id (the layout's KLID is 0000<langid>) */
-static const struct { const char *code; uint16_t lang; } lang_codes[] = {
-    { "us", 0x0409 }, { "de", 0x0407 }, { "at", 0x0C07 }, { "ch", 0x0807 }, { "fr", 0x040C }, { "be", 0x080C }, { "gb", 0x0809 },
-    { "ie", 0x1809 }, { "ca", 0x1009 }, { "au", 0x0C09 }, { "es", 0x040A }, { "latam", 0x080A }, { "pt", 0x0816 }, { "br", 0x0416 },
-    { "it", 0x0410 }, { "nl", 0x0413 }, { "se", 0x041D }, { "no", 0x0414 }, { "dk", 0x0406 }, { "fi", 0x040B }, { "is", 0x040F },
-    { "pl", 0x0415 }, { "cz", 0x0405 }, { "sk", 0x041B }, { "hu", 0x040E }, { "si", 0x0424 }, { "hr", 0x041A }, { "rs", 0x081A },
-    { "ro", 0x0418 }, { "bg", 0x0402 }, { "gr", 0x0408 }, { "tr", 0x041F }, { "ru", 0x0419 }, { "ua", 0x0422 }, { "by", 0x0423 },
-    { "ee", 0x0425 }, { "lv", 0x0426 }, { "lt", 0x0427 }, { "il", 0x040D }, { "ara", 0x0401 }, { "ir", 0x0429 }, { "jp", 0x0411 },
-    { "kr", 0x0412 }, { "cn", 0x0804 }, { "tw", 0x0404 }, { "th", 0x041E }, { "vn", 0x042A }, { "in", 0x0439 }, { "za", 0x1C09 },
+/* xkb layout code -> Windows (language id, keyboard layout id); regional codes without their own
+ * Windows KLID (at, au, za) pair their LANGID with the base layout's KLID (e.g. de-AT: 0x04070C07 / "00000407"). */
+struct LangCode { const char *code; uint16_t lang, klid; };
+static const LangCode lang_codes[] = {
+    { "us", 0x0409, 0x0409 }, { "de", 0x0407, 0x0407 }, { "at", 0x0C07, 0x0407 }, { "ch", 0x0807, 0x0807 },
+    { "fr", 0x040C, 0x040C }, { "be", 0x080C, 0x080C }, { "gb", 0x0809, 0x0809 }, { "ie", 0x1809, 0x1809 },
+    { "ca", 0x1009, 0x1009 }, { "au", 0x0C09, 0x0409 }, { "es", 0x040A, 0x040A }, { "latam", 0x080A, 0x080A },
+    { "pt", 0x0816, 0x0816 }, { "br", 0x0416, 0x0416 }, { "it", 0x0410, 0x0410 }, { "nl", 0x0413, 0x0413 },
+    { "se", 0x041D, 0x041D }, { "no", 0x0414, 0x0414 }, { "dk", 0x0406, 0x0406 }, { "fi", 0x040B, 0x040B },
+    { "is", 0x040F, 0x040F }, { "pl", 0x0415, 0x0415 }, { "cz", 0x0405, 0x0405 }, { "sk", 0x041B, 0x041B },
+    { "hu", 0x040E, 0x040E }, { "si", 0x0424, 0x0424 }, { "hr", 0x041A, 0x041A }, { "rs", 0x081A, 0x081A },
+    { "ro", 0x0418, 0x0418 }, { "bg", 0x0402, 0x0402 }, { "gr", 0x0408, 0x0408 }, { "tr", 0x041F, 0x041F },
+    { "ru", 0x0419, 0x0419 }, { "ua", 0x0422, 0x0422 }, { "by", 0x0423, 0x0423 }, { "ee", 0x0425, 0x0425 },
+    { "lv", 0x0426, 0x0426 }, { "lt", 0x0427, 0x0427 }, { "il", 0x040D, 0x040D }, { "ara", 0x0401, 0x0401 },
+    { "ir", 0x0429, 0x0429 }, { "jp", 0x0411, 0x0411 }, { "kr", 0x0412, 0x0412 }, { "cn", 0x0804, 0x0804 },
+    { "tw", 0x0404, 0x0404 }, { "th", 0x041E, 0x041E }, { "vn", 0x042A, 0x042A }, { "in", 0x0439, 0x0439 },
+    { "za", 0x1C09, 0x0409 },
 };
-static uint16_t lang_of_code(const char *c, size_t n)
+static const LangCode *entry_of_code(const char *c, size_t n)
 {
-    for (auto &e : lang_codes) if (strlen(e.code) == n && !memcmp(e.code, c, n)) return e.lang;
-    return 0;
+    for (auto &e : lang_codes) if (strlen(e.code) == n && !memcmp(e.code, c, n)) return &e;
+    return nullptr;
 }
-static const char *code_of_lang(uint16_t lang)
+static const LangCode *entry_of_klid(uint16_t klid)
 {
-    for (auto &e : lang_codes) if (e.lang == lang) return e.code;
+    for (auto &e : lang_codes) if (e.klid == klid && e.lang == klid) return &e;
+    for (auto &e : lang_codes) if (e.klid == klid) return &e;
     return nullptr;
 }
 
 enum Family { FAM_QWERTY, FAM_DE, FAM_CH, FAM_FR };
 struct Layout {
     HANDLE hkl;
-    uint32_t klid;                 /* 0000<langid> */
+    uint32_t klid;                 /* 0000<layout_id> */
     uint16_t lang;
     Family fam;
     struct xkb_keymap *km;
@@ -142,13 +151,13 @@ static xkb_mod_mask_t mod_bit(struct xkb_keymap *km, const char *name)
     xkb_mod_index_t i = xkb_keymap_mod_get_index(km, name);
     return i == XKB_MOD_INVALID ? 0 : (xkb_mod_mask_t)1 << i;
 }
-static Layout *make_layout(struct xkb_keymap *km, xkb_layout_index_t group, uint16_t lang, bool compositor)
+static Layout *make_layout(struct xkb_keymap *km, xkb_layout_index_t group, uint16_t lang, uint16_t klid, bool compositor)
 {
     init_base();
     Layout *l = new Layout();
     l->km = xkb_keymap_ref(km); l->st = xkb_state_new(km); l->group = group;
     l->lang = lang ? lang : 0x0409;
-    l->klid = l->lang;
+    l->klid = klid ? klid : l->lang;
     l->compositor = compositor;
     l->fam = (l->lang & 0x3FF) == 0x07 ? (l->lang == 0x0807 ? FAM_CH : FAM_DE) : (l->lang == 0x040C || l->lang == 0x080C) ? FAM_FR : FAM_QWERTY;
     l->shift = mod_bit(km, XKB_MOD_NAME_SHIFT); l->ctrl = mod_bit(km, XKB_MOD_NAME_CTRL); l->caps = mod_bit(km, XKB_MOD_NAME_CAPS);
@@ -181,22 +190,26 @@ static Layout *find(HANDLE hkl)
 }
 static void assign_hkl(Layout *l)
 {
-    /* a second layout of the same language gets a layout id in the high word (0xF00n) */
+    /* HIWORD is the layout id (l->klid), LOWORD is the language id (l->lang); a second layout of the
+     * same language gets a synthetic device handle in the high word (0xF00n). */
     int same = 0;
     for (int i = 0; i < nlayouts; i++) if (layouts[i] != l && layouts[i]->lang == l->lang) same++;
-    l->hkl = (HANDLE)(uintptr_t)(same ? (((uint32_t)(0xF000 | same) << 16) | l->lang) : (((uint32_t)l->lang << 16) | l->lang));
+    uint32_t hi = same ? (uint32_t)(0xF000 | same) : (l->klid & 0xFFFFu);
+    l->hkl = (HANDLE)(uintptr_t)((hi << 16) | l->lang);
 }
-static void add(Layout *l)
+static bool add(Layout *l)
 {
-    if (nlayouts == MAX_LAYOUTS) { free_layout(l); return; }
+    if (nlayouts == MAX_LAYOUTS) { free_layout(l); return false; }
     assign_hkl(l);
     layouts[nlayouts++] = l;
+    return true;
 }
 
 /* the layout codes of the groups, from the symbols section name: "pc+de+us:2+inet(evdev)" as compiled,
  * "pc_de_us_2_inet(evdev)" once serialized (what compositors send) */
-static void parse_symbols(const char *text, uint16_t *langs, int ngroups)
+static void parse_symbols(const char *text, uint16_t *langs, uint16_t *klids, int ngroups, char *hdr, size_t hdr_sz)
 {
+    if (hdr && hdr_sz) hdr[0] = 0;
     const char *s = text ? strstr(text, "xkb_symbols") : nullptr;
     if (!s) return;
     s = strchr(s, '"');
@@ -204,6 +217,12 @@ static void parse_symbols(const char *text, uint16_t *langs, int ngroups)
     s++;
     const char *end = strchr(s, '"');
     if (!end) return;
+    if (hdr && hdr_sz > 1) {
+        size_t hn = (size_t)(end - s);
+        if (hn >= hdr_sz) hn = hdr_sz - 1;
+        memcpy(hdr, s, hn);
+        hdr[hn] = 0;
+    }
     const char *tok[32]; size_t len[32]; int n = 0;
     while (s < end && n < 32) {   /* tokens split at '+', '_' and ':' outside parentheses */
         const char *t = s; int depth = 0;
@@ -214,12 +233,28 @@ static void parse_symbols(const char *text, uint16_t *langs, int ngroups)
     for (int i = 0; i < n; i++) {
         size_t base = 0;
         while (base < len[i] && tok[i][base] != '(') base++;
-        uint16_t lang = lang_of_code(tok[i], base);
-        if (!lang) continue;
+        const LangCode *e = entry_of_code(tok[i], base);
+        if (!e) continue;
         int grp = 1;
         if (i + 1 < n && len[i + 1] && tok[i + 1][0] >= '1' && tok[i + 1][0] <= '9' && len[i + 1] <= 2) grp = atoi(tok[i + 1]);
-        if (grp >= 1 && grp <= ngroups && !langs[grp - 1]) langs[grp - 1] = lang;
+        if (grp >= 1 && grp <= ngroups && !langs[grp - 1]) { langs[grp - 1] = e->lang; klids[grp - 1] = e->klid; }
     }
+}
+
+static __attribute__((noinline)) void log_keymap_hdr(const char *hdr, xkb_layout_index_t ng)
+{
+    tt_log("kbdlayout: install_keymap symbols=\"%s\" ng=%u\n", hdr[0] ? hdr : "<none>", (unsigned)ng);
+}
+static __attribute__((noinline)) void log_layout(const Layout *l)
+{
+    auto ch = [](uint8_t vk) -> char { return (vk >= 0x20 && vk < 0x7F) ? (char)vk : '.'; };
+    tt_log("kbdlayout: grp=%u lang=0x%04X klid=%08X hkl=%p fam=%d altgr=%d "
+           "vk[Q=%02X(%c) W=%02X(%c) E=%02X(%c) A=%02X(%c) S=%02X(%c) D=%02X(%c) Y=%02X(%c) Z=%02X(%c) 1=%02X(%c) 2=%02X(%c) 3=%02X(%c)]\n",
+           (unsigned)l->group, (unsigned)l->lang, (unsigned)l->klid, l->hkl, (int)l->fam, (int)l->altgr,
+           l->vk[16], ch(l->vk[16]), l->vk[17], ch(l->vk[17]), l->vk[18], ch(l->vk[18]),
+           l->vk[30], ch(l->vk[30]), l->vk[31], ch(l->vk[31]), l->vk[32], ch(l->vk[32]),
+           l->vk[21], ch(l->vk[21]), l->vk[44], ch(l->vk[44]),
+           l->vk[2], ch(l->vk[2]), l->vk[3], ch(l->vk[3]), l->vk[4], ch(l->vk[4]));
 }
 
 static void install_keymap_locked(struct xkb_keymap *km)
@@ -232,15 +267,19 @@ static void install_keymap_locked(struct xkb_keymap *km)
     nlayouts = j;
     xkb_layout_index_t ng = xkb_keymap_num_layouts(km);
     if (ng > 8) ng = 8;
-    uint16_t langs[8] = { 0 };
+    uint16_t langs[8] = { 0 }, klids[8] = { 0 };
+    char hdr[128] = "";
     char *text = xkb_keymap_get_as_string(km, XKB_KEYMAP_FORMAT_TEXT_V1);
-    parse_symbols(text, langs, (int)ng);
+    parse_symbols(text, langs, klids, (int)ng, hdr, sizeof hdr);
     free(text);
+    if (__builtin_expect(tt_debug >= 1, 0)) log_keymap_hdr(hdr, ng);
     Layout *first = nullptr;
     for (xkb_layout_index_t g = 0; g < ng; g++) {
-        Layout *l = make_layout(km, g, langs[g], true);
-        add(l);
-        if (!first && find(l->hkl) == l) first = l;
+        Layout *l = make_layout(km, g, langs[g], klids[g], true);
+        if (add(l)) {
+            if (!first) first = l;
+            if (__builtin_expect(tt_debug >= 1, 0)) log_layout(l);
+        }
     }
     last_group = ~0u;
     if (active_was_compositor || !find(old_active)) active_hkl = first ? first->hkl : (nlayouts ? layouts[0]->hkl : nullptr);
@@ -573,21 +612,21 @@ HANDLE tt_kbd_load(const WCHAR *klid_str, UINT flags)
         klid = klid << 4 | (uint32_t)d;
     }
     if (!digits) return nullptr;
-    uint16_t lang = (uint16_t)(klid & 0xFFFF);
+    uint16_t id = (uint16_t)(klid & 0xFFFF);
     KbdLock g;
     ensure_locked();
     Layout *l = nullptr;
     for (int i = 0; i < nlayouts && !l; i++) if (layouts[i]->klid == klid) l = layouts[i];
     if (!l) {
-        const char *code = code_of_lang(lang);
+        const LangCode *e = entry_of_klid(id);
         if (!ctx) ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
-        if (!code || !ctx || nlayouts == MAX_LAYOUTS) return nullptr;
-        struct xkb_rule_names names = { nullptr, "pc105", code, nullptr, nullptr };
+        if (!e || !ctx || nlayouts == MAX_LAYOUTS) return nullptr;
+        struct xkb_rule_names names = { nullptr, "pc105", e->code, nullptr, nullptr };
         struct xkb_keymap *km = xkb_keymap_new_from_names(ctx, &names, XKB_KEYMAP_COMPILE_NO_FLAGS);
         if (!km) return nullptr;
-        l = make_layout(km, 0, lang, false);
+        l = make_layout(km, 0, e->lang, e->klid, false);
         xkb_keymap_unref(km);
-        add(l);
+        if (!add(l)) return nullptr;
     }
     if (flags & 0x1 /* KLF_ACTIVATE */) active_hkl = l->hkl;
     return l->hkl;
