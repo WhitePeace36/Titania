@@ -3906,9 +3906,18 @@ static WINAPI LONG tt_JetTruncateLogInstance(ULONG_PTR instance)
 static WINAPI LONG tt_JetTruncateLog(void) { return tt_JetTruncateLogInstance(0); }
 
 /* Backup, Restore, External Backup/File, Log, Snapshot, Defrag, Compact, Upgrade, Maintenance */
+static void jet_call_status(void *pfn, ULONG_PTR sesid, ULONG snp, ULONG snt, JET_SNPROG_ *prog)
+{
+    typedef LONG (WINAPI *pfn_status_t)(ULONG_PTR, ULONG, ULONG, void *);
+    tt::AppCall app;
+    ((pfn_status_t)pfn)(sesid, snp, snt, prog);
+}
+
 static LONG jet_backup_impl(ULONG_PTR inst_h, bool allow_default, const WCHAR *szBackupPath, ULONG grbit, void *pfnStatus)
 {
     (void)grbit;
+    if (pfnStatus && !tt_mem_readable((const void *)pfnStatus, 1))
+        return JET_errInvalidParameter;
     std::string bpath_utf8;
     if (!szBackupPath || !read_guest_wstr_ese(szBackupPath, bpath_utf8) || bpath_utf8.empty())
         return JET_errInvalidParameter;
@@ -3945,10 +3954,9 @@ static LONG jet_backup_impl(ULONG_PTR inst_h, bool allow_default, const WCHAR *s
             return ce;
     }
     if (pfnStatus) {
-        typedef LONG (WINAPI *pfn_status_t)(ULONG_PTR, ULONG, ULONG, void *);
         JET_SNPROG_ prog = { sizeof(JET_SNPROG_), 100, 100 };
-        ((pfn_status_t)pfnStatus)(0, 0 /* JET_snpBackup */, 0 /* JET_sntBegin */, &prog);
-        ((pfn_status_t)pfnStatus)(0, 0 /* JET_snpBackup */, 2 /* JET_sntComplete */, &prog);
+        jet_call_status(pfnStatus, 0, 0 /* JET_snpBackup */, 0 /* JET_sntBegin */, &prog);
+        jet_call_status(pfnStatus, 0, 0 /* JET_snpBackup */, 2 /* JET_sntComplete */, &prog);
     }
     return JET_errSuccess;
 }
@@ -4201,6 +4209,7 @@ static WINAPI LONG tt_JetCloseFile(ULONG_PTR hf) { return tt_JetCloseFileInstanc
 
 static LONG jet_restore_impl(ULONG_PTR inst_h, bool check_inst, const WCHAR *szSrc, const WCHAR *szDest, void *pfn)
 {
+    if (pfn && !tt_mem_readable((const void *)pfn, 1)) return JET_errInvalidParameter;
     std::string src_s, dst_s;
     if (!szSrc || !read_guest_wstr_ese(szSrc, src_s) || src_s.empty()) return JET_errInvalidParameter;
     if (szDest && !read_guest_wstr_ese(szDest, dst_s)) return JET_errInvalidParameter;
@@ -4243,9 +4252,8 @@ static LONG jet_restore_impl(ULONG_PTR inst_h, bool check_inst, const WCHAR *szS
         }
     }
     if (pfn) {
-        typedef LONG (WINAPI *pfn_status_t)(ULONG_PTR, ULONG, ULONG, void *);
         JET_SNPROG_ prog = { sizeof(JET_SNPROG_), 100, 100 };
-        ((pfn_status_t)pfn)(0, 1 /* JET_snpRestore */, 2 /* JET_sntComplete */, &prog);
+        jet_call_status(pfn, 0, 1 /* JET_snpRestore */, 2 /* JET_sntComplete */, &prog);
     }
     return JET_errSuccess;
 }
@@ -4449,6 +4457,7 @@ static WINAPI LONG tt_JetSnapshotStop(ULONG_PTR inst_h, ULONG grbit)
 static WINAPI LONG tt_JetCompactW(ULONG_PTR sesid, const WCHAR *szSrc, const WCHAR *szDst, void *pfn, void *pConv, ULONG grbit)
 {
     (void)pConv; (void)grbit;
+    if (pfn && !tt_mem_readable((const void *)pfn, 1)) return JET_errInvalidParameter;
     std::string src_s, dst_s;
     if (!szSrc || !szDst || !read_guest_wstr_ese(szSrc, src_s) || !read_guest_wstr_ese(szDst, dst_s) ||
         src_s.empty() || dst_s.empty()) return JET_errInvalidParameter;
@@ -4468,9 +4477,8 @@ static WINAPI LONG tt_JetCompactW(ULONG_PTR sesid, const WCHAR *szSrc, const WCH
     err = save_database_to_disk(db);
     if (err < 0) return err;
     if (pfn) {
-        typedef LONG (WINAPI *pfn_status_t)(ULONG_PTR, ULONG, ULONG, void *);
         JET_SNPROG_ prog = { sizeof(JET_SNPROG_), 100, 100 };
-        ((pfn_status_t)pfn)(sesid, 2 /* JET_snpCompact */, 2 /* JET_sntComplete */, &prog);
+        jet_call_status(pfn, sesid, 2 /* JET_snpCompact */, 2 /* JET_sntComplete */, &prog);
     }
     return JET_errSuccess;
 }
@@ -4483,6 +4491,7 @@ static WINAPI LONG tt_JetCompactA(ULONG_PTR sesid, const char *szSrc, const char
 static WINAPI LONG tt_JetDefragment3W(ULONG_PTR sesid, ULONG dbid, const WCHAR *szTable, ULONG *pcPasses, ULONG *pcSec, ULONG csecMax, void *pfn, ULONG grbit)
 {
     (void)csecMax; (void)grbit;
+    if (pfn && !tt_mem_readable((const void *)pfn, 1)) return JET_errInvalidParameter;
     std::string tbl_s;
     if (szTable && !read_guest_wstr_ese(szTable, tbl_s)) return JET_errInvalidParameter;
     if (pcPasses && !tt_mem_writable(pcPasses, sizeof(ULONG))) return JET_errInvalidParameter;
@@ -4503,9 +4512,8 @@ static WINAPI LONG tt_JetDefragment3W(ULONG_PTR sesid, ULONG dbid, const WCHAR *
     if (pcPasses) *pcPasses = 1;
     if (pcSec) *pcSec = 0;
     if (pfn) {
-        typedef LONG (WINAPI *pfn_status_t)(ULONG_PTR, ULONG, ULONG, void *);
         JET_SNPROG_ prog = { sizeof(JET_SNPROG_), 100, 100 };
-        ((pfn_status_t)pfn)(sesid, 4 /* JET_snpDefragment */, 2 /* JET_sntComplete */, &prog);
+        jet_call_status(pfn, sesid, 4 /* JET_snpDefragment */, 2 /* JET_sntComplete */, &prog);
     }
     return JET_errSuccess;
 }
@@ -4584,6 +4592,7 @@ static WINAPI LONG tt_JetDBUtilitiesA(void *pdbutil) { return tt_JetDBUtilitiesW
 static WINAPI LONG tt_JetDatabaseScan(ULONG_PTR sesid, ULONG dbid, ULONG *pcsecMax, ULONG csecSleep, void *pfn, ULONG grbit)
 {
     (void)csecSleep; (void)grbit;
+    if (pfn && !tt_mem_readable((const void *)pfn, 1)) return JET_errInvalidParameter;
     if (pcsecMax && !tt_mem_writable(pcsecMax, sizeof(ULONG))) return JET_errInvalidParameter;
     ULONG rows_checked = 0;
     {
@@ -4600,9 +4609,8 @@ static WINAPI LONG tt_JetDatabaseScan(ULONG_PTR sesid, ULONG dbid, ULONG *pcsecM
     }
     if (pcsecMax) *pcsecMax = 0;
     if (pfn) {
-        typedef LONG (WINAPI *pfn_status_t)(ULONG_PTR, ULONG, ULONG, void *);
         JET_SNPROG_ prog = { sizeof(JET_SNPROG_), rows_checked, rows_checked };
-        ((pfn_status_t)pfn)(sesid, 8 /* JET_snpScrub */, 2 /* JET_sntComplete */, &prog);
+        jet_call_status(pfn, sesid, 8 /* JET_snpScrub */, 2 /* JET_sntComplete */, &prog);
     }
     return JET_errSuccess;
 }

@@ -1063,30 +1063,27 @@ struct RpcSsThreadState {
     void *(WINAPI *alloc_fn)(SIZE_T) = nullptr;
     void (WINAPI *free_fn)(void *) = nullptr;
     std::unordered_set<void *> allocs;
-    RpcSsThreadState();
-    ~RpcSsThreadState();
+    ~RpcSsThreadState() { pthread_mutex_destroy(&mu); }
 };
-static std::unordered_set<void *> g_live_rpcss;
-RpcSsThreadState::RpcSsThreadState()
-{
-    tt::ScopedLock l(g_rpc_ext_lock);
-    g_live_rpcss.insert(this);
-}
-RpcSsThreadState::~RpcSsThreadState()
-{
-    tt::ScopedLock l(g_rpc_ext_lock);
-    g_live_rpcss.erase(this);
-}
-thread_local RpcSsThreadState t_rpcss;
-thread_local RpcSsThreadState *t_rpcss_active = nullptr;
-static RpcSsThreadState *rpcss_cur(void)
-{
-    if (t_rpcss_active) {
+static std::unordered_map<void *, std::weak_ptr<RpcSsThreadState>> g_live_rpcss;
+struct RpcSsThreadSlot {
+    std::shared_ptr<RpcSsThreadState> own;
+    std::weak_ptr<RpcSsThreadState> active;
+    RpcSsThreadSlot() : own(std::make_shared<RpcSsThreadState>()) {
         tt::ScopedLock l(g_rpc_ext_lock);
-        if (g_live_rpcss.count(t_rpcss_active)) return t_rpcss_active;
-        t_rpcss_active = nullptr;
+        g_live_rpcss[own.get()] = own;
     }
-    return &t_rpcss;
+    ~RpcSsThreadSlot() {
+        tt::ScopedLock l(g_rpc_ext_lock);
+        g_live_rpcss.erase(own.get());
+    }
+};
+thread_local RpcSsThreadSlot t_rpcss;
+static std::shared_ptr<RpcSsThreadState> rpcss_cur(void)
+{
+    if (auto sp = t_rpcss.active.lock()) return sp;
+    t_rpcss.active.reset();
+    return t_rpcss.own;
 }
 thread_local HANDLE t_trans_event = nullptr;
 
@@ -1351,13 +1348,13 @@ static WINAPI void tt_tree_size_ndr(void *s, RPC_MESSAGE_ *m, char *fmt, unsigne
 /* ---- RpcSs* / RpcSm* / NdrRpcS* memory allocator family ---- */
 static WINAPI void tt_RpcSsEnableAllocate(void)
 {
-    RpcSsThreadState *st = rpcss_cur();
+    auto st = rpcss_cur();
     tt::ScopedLock l(st->mu);
     st->enabled = true;
 }
 static WINAPI void tt_RpcSsDisableAllocate(void)
 {
-    RpcSsThreadState *st = rpcss_cur();
+    auto st = rpcss_cur();
     std::unordered_set<void *> local_allocs;
     void (WINAPI *fn)(void *) = nullptr;
     {
@@ -1373,7 +1370,7 @@ static WINAPI void tt_RpcSsDisableAllocate(void)
 }
 static WINAPI void *tt_RpcSsAllocate(SIZE_T sz)
 {
-    RpcSsThreadState *st = rpcss_cur();
+    auto st = rpcss_cur();
     void *(WINAPI *af)(SIZE_T) = nullptr;
     {
         tt::ScopedLock l(st->mu);
@@ -1389,7 +1386,7 @@ static WINAPI void *tt_RpcSsAllocate(SIZE_T sz)
 static WINAPI void tt_RpcSsFree(void *p)
 {
     if (!p) return;
-    RpcSsThreadState *st = rpcss_cur();
+    auto st = rpcss_cur();
     void (WINAPI *ff)(void *) = nullptr;
     {
         tt::ScopedLock l(st->mu);
@@ -1399,16 +1396,21 @@ static WINAPI void tt_RpcSsFree(void *p)
     if (ff) ff(p);
     else tt_heap_free(p);
 }
-static WINAPI void *tt_RpcSsGetThreadHandle(void) { return rpcss_cur(); }
+static WINAPI void *tt_RpcSsGetThreadHandle(void) { return rpcss_cur().get(); }
 static WINAPI void tt_RpcSsSetThreadHandle(void *id)
 {
-    if (!id) { t_rpcss_active = nullptr; return; }
-    tt::ScopedLock l(g_rpc_ext_lock);
-    if (g_live_rpcss.count(id)) t_rpcss_active = (RpcSsThreadState *)id;
+    if (!id) { t_rpcss.active.reset(); return; }
+    std::shared_ptr<RpcSsThreadState> target;
+    {
+        tt::ScopedLock l(g_rpc_ext_lock);
+        auto it = g_live_rpcss.find(id);
+        if (it != g_live_rpcss.end()) target = it->second.lock();
+    }
+    if (target) t_rpcss.active = target;
 }
 static WINAPI void tt_RpcSsSetClientAllocFree(void *(WINAPI *af)(SIZE_T), void (WINAPI *ff)(void *))
 {
-    RpcSsThreadState *st = rpcss_cur();
+    auto st = rpcss_cur();
     tt::ScopedLock l(st->mu);
     st->alloc_fn = af;
     st->free_fn = ff;
@@ -1416,7 +1418,7 @@ static WINAPI void tt_RpcSsSetClientAllocFree(void *(WINAPI *af)(SIZE_T), void (
 static WINAPI void tt_RpcSsSwapClientAllocFree(void *(WINAPI *af)(SIZE_T), void (WINAPI *ff)(void *),
                                                void *(WINAPI **old_af)(SIZE_T), void (WINAPI **old_ff)(void *))
 {
-    RpcSsThreadState *st = rpcss_cur();
+    auto st = rpcss_cur();
     void *(WINAPI *prev_a)(SIZE_T) = nullptr;
     void (WINAPI *prev_f)(void *) = nullptr;
     {
@@ -1946,9 +1948,12 @@ struct IPSF_ : tt::IUnknown {
 
 static WINAPI HRESULT tt_NdrpCreateProxy(const GUID *riid, void *outer, void **proxy, void **pv)
 {
-    if (proxy && tt_mem_writable(proxy, sizeof(void *))) *proxy = nullptr;
-    if (pv && tt_mem_writable(pv, sizeof(void *))) *pv = nullptr;
-    if (!riid || !proxy || !pv || !tt_mem_readable(riid, sizeof(GUID))) return (HRESULT)0x80070057u;
+    bool proxy_ok = proxy && tt_mem_writable(proxy, sizeof(void *));
+    bool pv_ok = pv && tt_mem_writable(pv, sizeof(void *));
+    if (proxy_ok) *proxy = nullptr;
+    if (pv_ok) *pv = nullptr;
+    if (!proxy_ok || !pv_ok) return (HRESULT)0x80004003u /* E_POINTER */;
+    if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return (HRESULT)0x80070057u;
     GUID clsid{};
     auto pGetPS = api<HRESULT (WINAPI *)(const GUID &, GUID *)>("ole32", "CoGetPSClsid");
     if (!pGetPS) return (HRESULT)0x80004002u;
@@ -1966,8 +1971,9 @@ static WINAPI HRESULT tt_NdrpCreateProxy(const GUID *riid, void *outer, void **p
 }
 static WINAPI HRESULT tt_rpc_ndr_create_sbuf(const GUID *riid, void *server, void **stub)
 {
-    if (stub && tt_mem_writable(stub, sizeof(void *))) *stub = nullptr;
-    if (!riid || !stub || !tt_mem_readable(riid, sizeof(GUID))) return (HRESULT)0x80070057u;
+    if (!stub || !tt_mem_writable(stub, sizeof(void *))) return (HRESULT)0x80004003u /* E_POINTER */;
+    *stub = nullptr;
+    if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return (HRESULT)0x80070057u;
     GUID clsid{};
     auto pGetPS = api<HRESULT (WINAPI *)(const GUID &, GUID *)>("ole32", "CoGetPSClsid");
     if (!pGetPS) return (HRESULT)0x80004002u;
@@ -1991,9 +1997,12 @@ static WINAPI HRESULT tt_NdrpGetProcFormatString(void *cookie, void *ti, void *f
 }
 static WINAPI HRESULT tt_NdrpGetTypeFormatString(void *cookie, void **fmt, USHORT *len)
 {
-    if (fmt && tt_mem_writable(fmt, sizeof(void *))) *fmt = nullptr;
-    if (len && tt_mem_writable(len, sizeof(USHORT))) *len = 0;
-    if (!cookie || !fmt || !len) return (HRESULT)0x80070057u;
+    bool fmt_ok = fmt && tt_mem_writable(fmt, sizeof(void *));
+    bool len_ok = len && tt_mem_writable(len, sizeof(USHORT));
+    if (fmt_ok) *fmt = nullptr;
+    if (len_ok) *len = 0;
+    if (!fmt_ok || !len_ok) return (HRESULT)0x80004003u /* E_POINTER */;
+    if (!cookie) return (HRESULT)0x80070057u;
     std::vector<uint8_t> copy;
     {
         tt::ScopedLock l(g_rpc_ext_lock);
@@ -2794,27 +2803,38 @@ static WINAPI void tt_NdrMesSimpleTypeEncodeAll(void *h, const void *stub_desc, 
     auto fn = api<void (WINAPI *)(void *, const void *, const void *, short)>("rpcrt4", "NdrMesSimpleTypeEncode");
     if (fn) fn(h, stub_desc, obj, size);
 }
+static const void *ndr_mes_type_offset(const void **type_offset, ULONG index)
+{
+    if (!type_offset) return nullptr;
+    size_t count = 0, bytes = 0;
+    uintptr_t end = 0;
+    if (__builtin_add_overflow((size_t)index, (size_t)1, &count)) return nullptr;
+    if (!tt::checked_mul(count, sizeof(void *), &bytes)) return nullptr;
+    if (__builtin_add_overflow((uintptr_t)type_offset, bytes, &end)) return nullptr;
+    if (!tt_mem_readable(type_offset, bytes)) return nullptr;
+    return type_offset[index];
+}
 static WINAPI SIZE_T tt_NdrMesTypeAlignSize3(void *h, const void *pickling_info, const void *stub_desc, const void **type_offset, ULONG index, const void *obj)
 {
-    const void *fmt = (type_offset && tt_mem_readable(type_offset, (size_t)(index + 1) * sizeof(void *))) ? type_offset[index] : nullptr;
+    const void *fmt = ndr_mes_type_offset(type_offset, index);
     auto fn = api<SIZE_T (WINAPI *)(void *, const void *, const void *, const void *, const void *)>("rpcrt4", "NdrMesTypeAlignSize2");
     return (fn && fmt) ? fn(h, pickling_info, stub_desc, fmt, obj) : 0;
 }
 static WINAPI void tt_NdrMesTypeDecode3(void *h, const void *pickling_info, const void *stub_desc, const void **type_offset, ULONG index, void *obj)
 {
-    const void *fmt = (type_offset && tt_mem_readable(type_offset, (size_t)(index + 1) * sizeof(void *))) ? type_offset[index] : nullptr;
+    const void *fmt = ndr_mes_type_offset(type_offset, index);
     auto fn = api<void (WINAPI *)(void *, const void *, const void *, const void *, void *)>("rpcrt4", "NdrMesTypeDecode2");
     if (fn && fmt) fn(h, pickling_info, stub_desc, fmt, obj);
 }
 static WINAPI void tt_NdrMesTypeEncode3(void *h, const void *pickling_info, const void *stub_desc, const void **type_offset, ULONG index, const void *obj)
 {
-    const void *fmt = (type_offset && tt_mem_readable(type_offset, (size_t)(index + 1) * sizeof(void *))) ? type_offset[index] : nullptr;
+    const void *fmt = ndr_mes_type_offset(type_offset, index);
     auto fn = api<void (WINAPI *)(void *, const void *, const void *, const void *, const void *)>("rpcrt4", "NdrMesTypeEncode2");
     if (fn && fmt) fn(h, pickling_info, stub_desc, fmt, obj);
 }
 static WINAPI void tt_NdrMesTypeFree3(void *h, const void *pickling_info, const void *stub_desc, const void **type_offset, ULONG index, void *obj)
 {
-    const void *fmt = (type_offset && tt_mem_readable(type_offset, (size_t)(index + 1) * sizeof(void *))) ? type_offset[index] : nullptr;
+    const void *fmt = ndr_mes_type_offset(type_offset, index);
     auto fn = api<void (WINAPI *)(void *, const void *, const void *, const void *, void *)>("rpcrt4", "NdrMesTypeFree2");
     if (fn && fmt) fn(h, pickling_info, stub_desc, fmt, obj);
 }

@@ -2175,7 +2175,7 @@ static WINAPI LONG_PTR tt_NdrDcomAsyncClientCall(const MIDL_STUB_DESC_ *desc, co
     __builtin_ms_va_list ap;
     __builtin_ms_va_start(ap, fmt);
     uint8_t *frame = (uint8_t *)ap;
-    void *this_ptr = frame ? *(void **)frame : nullptr;
+    void *this_ptr = (frame && tt_mem_readable(frame, sizeof(void *))) ? *(void **)frame : nullptr;
     if (!this_ptr) {
         __builtin_ms_va_end(ap);
         return (LONG_PTR)(HRESULT)E_INVALIDARG;
@@ -2191,14 +2191,12 @@ static __attribute__((cdecl)) LONG_PTR tt_NdrDcomAsyncClientCall(const MIDL_STUB
         return (LONG_PTR)(HRESULT)E_INVALIDARG;
     __builtin_va_list ap;
     __builtin_va_start(ap, fmt);
-    uint8_t *frame = (uint8_t *)ap;
-    void *this_ptr = frame ? *(void **)frame : nullptr;
-    if (!this_ptr) {
-        __builtin_va_end(ap);
-        return (LONG_PTR)(HRESULT)E_INVALIDARG;
-    }
-    uint64_t r = tt_ndr_client_entry(desc, desc->pFormatTypes, fmt, frame, false);
+    uint8_t *frame = __builtin_va_arg(ap, uint8_t *);
     __builtin_va_end(ap);
+    void *this_ptr = (frame && tt_mem_readable(frame, sizeof(void *))) ? *(void **)frame : nullptr;
+    if (!this_ptr)
+        return (LONG_PTR)(HRESULT)E_INVALIDARG;
+    uint64_t r = tt_ndr_client_entry(desc, desc->pFormatTypes, fmt, frame, false);
     return (LONG_PTR)r;
 }
 #endif

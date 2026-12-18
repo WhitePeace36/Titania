@@ -650,6 +650,7 @@ static void test_esent_apis(void)
     fn_InstOp pStopSvcI = (fn_InstOp)GPA(h, "JetStopServiceInstance");
 
     CHECK(pCmpW && pCmpW(ses, db_path, cmp_path, NULL, NULL, 0) == 0 && GetFileAttributesW(cmp_path) != INVALID_FILE_ATTRIBUTES, "JetCompactW");
+    CHECK(pCmpW(ses, db_path, cmp_path, (void *)(uintptr_t)0x1000, NULL, 0) == -1003, "JetCompactW bad pfnStatus");
     CHECK(pCmpA && pCmpA(ses, db_a, cmp_a, NULL, NULL, 0) == 0, "JetCompactA");
     ULONG passes = 0, secs = 99;
     CHECK(pDfW && pDfW(ses, dbid, L"Users", &passes, &secs, 0) == 0 && passes == 1 && secs == 0, "JetDefragmentW");
@@ -660,6 +661,7 @@ static void test_esent_apis(void)
     CHECK(pUpgW && pUpgW(ses, db_path, NULL, 0) == 0 && pUpgA && pUpgA(ses, db_a, NULL, 0) == 0, "JetUpgradeDatabaseW/A");
     ULONG scan_sec = 7;
     CHECK(pScan && pScan(ses, dbid, &scan_sec, 0, NULL, 0) == 0 && scan_sec == 0, "JetDatabaseScan");
+    CHECK(pScan(ses, dbid, &scan_sec, 0, (void *)(uintptr_t)0x1000, 0) == -1003, "JetDatabaseScan bad pfn");
     CHECK(pCddl && pCddl(ses, dbid, 0, NULL, 0) == -1003 && pCddl(ses, dbid, 1, NULL, 0) == -1001, "JetConvertDDLW");
     ULONG dbu_hdr[2] = { 8, 1 };
     CHECK(pDbu && pDbu(NULL) == -1003 && pDbu(dbu_hdr) == -1001, "JetDBUtilitiesW");
@@ -868,7 +870,13 @@ static void test_rpcrt4_apis(void)
     pStubInitM(&smsg, &ssm, NULL);
     CHECK(ssm.RpcMsg == &smsg && ssm.BufferLength == 0, "NdrStubInitializeMarshall");
     CHECK(pDcomCli(NULL, NULL) == (LONG_PTR)(HRESULT)E_INVALIDARG, "NdrDcomAsyncClientCall(NULL)");
+    CHECK(pDcomCli(&desc, fmt_u32, (void *)NULL) == (LONG_PTR)(HRESULT)E_INVALIDARG, "NdrDcomAsyncClientCall(NULL frame/this)");
     CHECK(pDcomStub(NULL, NULL, NULL, NULL) == (LONG)E_INVALIDARG, "NdrDcomAsyncStubCall(NULL)");
+    typedef SIZE_T (WINAPI *fn_MesAl3)(void *, const void *, const void *, const void **, ULONG, const void *);
+    fn_MesAl3 pMesAl3 = (fn_MesAl3)GPA(h, "NdrMesTypeAlignSize3");
+    const void *type_tbl[1] = { fmt_u32 };
+    CHECK(pMesAl3 && pMesAl3(NULL, NULL, &desc, type_tbl, 0xFFFFFFFFu, &param_u32) == 0 &&
+          pMesAl3(NULL, NULL, &desc, type_tbl, 0x3FFFFFFFu, &param_u32) == 0, "NdrMesTypeAlignSize3 overflow index safe");
 
     /* 6. Legacy DCE 1.0 data_*_ndr / tree_*_ndr */
     typedef void (WINAPI *fn_DataFrom)(PRPC_MESSAGE, void *, char *, unsigned char);
@@ -1005,10 +1013,13 @@ static void test_rpcrt4_apis(void)
     void *stub_out = (void *)0xDEAD;
     CHECK(pCrStub(NULL, NULL, &stub_out) == E_INVALIDARG && stub_out == NULL, "NdrpCreateStub(NULL)");
     GUID bogus_iid = { 0x11581158, 0x1234, 0x5678, {1,2,3,4,5,6,7,8} };
+    CHECK(pCrStub(&bogus_iid, NULL, (void **)(uintptr_t)0x1000) == E_POINTER, "NdrpCreateStub unwritable out");
     CHECK(FAILED(pCrStub(&bogus_iid, NULL, &stub_out)) && stub_out == NULL, "NdrpCreateStub unknown IID");
 
     void *ck = NULL, *tfs = NULL; USHORT tfs_len = 0;
     CHECK(pGetCk(&ck) == S_OK && ck != NULL, "NdrpGetTypeGenCookie");
+    CHECK(pGetTfs(ck, (void **)(uintptr_t)0x1000, &tfs_len) == E_POINTER, "NdrpGetTypeFormatString unwritable fmt");
+    CHECK(pGetTfs(ck, &tfs, (USHORT *)(uintptr_t)0x1000) == E_POINTER, "NdrpGetTypeFormatString unwritable len");
     CHECK(pGetTfs(ck, &tfs, &tfs_len) == S_OK && tfs != NULL && tfs_len >= 2, "NdrpGetTypeFormatString");
     CHECK(pRelTfs(tfs) == S_OK, "NdrpReleaseTypeFormatString");
     CHECK(pRelCk(ck) == S_OK && pRelCk(ck) == E_INVALIDARG, "NdrpReleaseTypeGenCookie + double release");

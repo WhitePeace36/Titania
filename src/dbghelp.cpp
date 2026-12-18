@@ -7267,7 +7267,10 @@ static void wdbg_emit(const char *text)
         tt::ScopedLock l(sym_lock);
         out_fn = windbg_ext_hdr.lpOutputRoutine;
     }
-    if (out_fn) out_fn("%s", text);
+    if (out_fn && tt_mem_readable((const void *)out_fn, 1)) {
+        tt::AppCall app;
+        out_fn("%s", text);
+    }
 }
 
 static bool wdbg_read_args(const char *args, std::string &out)
@@ -7306,7 +7309,8 @@ static ULONG64 wdbg_eval_addr(const std::string &arg, ULONG64 fallback_pc)
             tt::ScopedLock l(sym_lock);
             eval_fn = windbg_ext_hdr.lpGetExpressionRoutine;
         }
-        if (eval_fn) {
+        if (eval_fn && tt_mem_readable((const void *)eval_fn, 1)) {
+            tt::AppCall app;
             v = eval_fn(arg.c_str());
             if (v) return v;
         }
