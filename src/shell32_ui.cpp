@@ -1150,7 +1150,7 @@ public:
     HRESULT WINAPI SetCurrentViewMode(UINT mode) override
     {
         if (mode == (UINT)-1) mode = 1 /* FVM_ICON */;
-        else if (mode < 1 /* FVM_FIRST */ || mode > 8 /* FVM_LAST */) return S_OK;
+        else if (mode < 1 /* FVM_FIRST */ || mode > 8 /* FVM_LAST */) return E_INVALIDARG;   /* Win11 26100 */
         fs_.ViewMode = mode;
         if (list_hwnd_) {
             if (auto sm = TT_BUILTIN_FN("user32", SendMessageW, LRESULT, HWND, UINT, WPARAM, LPARAM)) {
@@ -1172,7 +1172,7 @@ public:
     {
         if (!ppidl || !tt_mem_writable(ppidl, sizeof(*ppidl))) return E_POINTER;
         *ppidl = nullptr;
-        return E_INVALIDARG;
+        return list_hwnd_ ? E_INVALIDARG : E_FAIL;   /* Win11 26100: E_FAIL before view window exists */
     }
     HRESULT WINAPI ItemCount(UINT, int *items) override
     {
@@ -1211,7 +1211,7 @@ public:
     }
     HRESULT WINAPI GetSpacing(POINT_u32 *pt) override
     {
-        if (!pt) return list_hwnd_ ? S_OK : S_FALSE;
+        if (!pt) return S_OK;   /* Win7..Win11 26100: NULL pt returns S_OK even before window creation */
         if (!tt_mem_writable(pt, sizeof(*pt))) return E_POINTER;
         *pt = { 75, 75 };
         return S_OK;
@@ -1525,7 +1525,8 @@ static WINAPI HANDLE tt_ExtractAssociatedIconExW(HINSTANCE hInst, WCHAR *lpIconP
                 WCHAR sys[260] = { 0 };
                 auto gsd = TT_BUILTIN_FN("kernel32", GetSystemDirectoryW, UINT, WCHAR *, UINT);
                 UINT sn = gsd ? gsd(sys, 240) : 0;
-                wstr fb = (sn > 0 && sn < 240) ? (wstr(sys, sn) + W(u"\\shell32.dll")) : wstr(W(u"C:\\Windows\\System32\\shell32.dll"));
+                /* Win10/Win11: fallback icons live in imageres.dll (shelllink.c:1354/1366) */
+                wstr fb = (sn > 0 && sn < 240) ? (wstr(sys, sn) + W(u"\\imageres.dll")) : wstr(W(u"C:\\Windows\\System32\\imageres.dll"));
                 if (fb.size() < 260 && tt_mem_writable(lpIconPath, (fb.size() + 1) * sizeof(WCHAR)))
                     memcpy(lpIconPath, fb.c_str(), (fb.size() + 1) * sizeof(WCHAR));
             }

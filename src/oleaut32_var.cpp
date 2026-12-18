@@ -646,7 +646,8 @@ static HRESULT parse_num_from_str_core(const WCHAR *strIn, LCID lcid, ULONG dwFl
     }
     auto is_thou = [&](WCHAR c) {
         if (!thou_ch) return false;
-        if (thou_ch == 0x00A0 || thou_ch == 0x202F) return c == thou_ch || c == ' ' || c == 0x00A0;
+        /* Win11 26100: ASCII space aliases NBSP/NNBSP thousands sep, but NBSP does not alias NNBSP (fr-FR) */
+        if (thou_ch == 0x00A0 || thou_ch == 0x202F) return c == thou_ch || c == ' ';
         return c == thou_ch;
     };
     auto is_mon_thou = [&](WCHAR c) { return (inFlags & NUMPRS_CURRENCY) && mon_thou_ch && c == mon_thou_ch; };

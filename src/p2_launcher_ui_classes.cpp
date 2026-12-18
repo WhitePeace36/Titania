@@ -11839,8 +11839,9 @@ public:
         if (!probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
         if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        /* XP..Win11 26100: FolderItems exposes FolderItems and FolderItems3, not FolderItems2 (shelldispatch.c:509) */
         if (id == IID_IUnknown || id == IID_IDispatch_ || id == IID_FolderItems_p2 ||
-            id == IID_FolderItems2_p2 || id == IID_FolderItems3_p2) {
+            id == IID_FolderItems3_p2) {
             AddRef(); *ppv = static_cast<FolderItems3_p2 *>(this); return S_OK;
         }
         return E_NOINTERFACE;

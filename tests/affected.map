@@ -4281,3 +4281,21 @@ src/seh32.cpp             ^wave_1219_peb_crossproc_teb_flags\b
 src/spawn.cpp             ^wave_1219_peb_crossproc_teb_flags\b
 src/kernel32_more.cpp     ^wave_1219_peb_crossproc_teb_flags\b
 src/fiber.cpp             ^wave_1219_peb_crossproc_teb_flags\b
+
+# wave_1223: Win11 26100 Wineism burn-down (oleaut32, gdi32, ddraw, shell32, jscript, user32)
+tests/wave_1223_wineism_ui_com.c ^wave_1223_wineism_ui_com\b
+src/usrmarshal.cpp        ^(wave_1223_wineism_ui_com|marshal)\b
+src/oleaut32_var.cpp      ^(wave_1223_wineism_ui_com|oleaut32)\b
+src/oleaut32_typelib.cpp  ^(wave_1223_wineism_ui_com|typelib)\b
+src/gdi_region.cpp        ^(wave_1223_wineism_ui_com|gdi)\b
+src/gdi.cpp               ^(wave_1223_wineism_ui_com|gdi)\b
+src/gdi_misc.cpp          ^(wave_1223_wineism_ui_com|gdi)\b
+src/ddraw.cpp             ^(wave_1223_wineism_ui_com|ddraw)\b
+src/p2_launcher_ui_classes.cpp ^(wave_1223_wineism_ui_com|p2_1_launcher_ui_classes_484)\b
+src/shell32_ui.cpp        ^(wave_1223_wineism_ui_com|shelllink)\b
+src/p2_web_script_classes.cpp ^(wave_1223_wineism_ui_com|sec_crash_624|script_task_612)\b
+src/clipboard.cpp         ^(wave_1223_wineism_ui_com|clipboard)\b
+src/dialog.cpp            ^(wave_1223_wineism_ui_com|dialog|wave_1002_sweep57_58)\b
+src/user32_rawinput.cpp   ^(wave_1223_wineism_ui_com|rawinput)\b
+src/menu.cpp              ^(wave_1223_wineism_ui_com|user32ext)\b
+src/user32_display.cpp    ^(wave_1223_wineism_ui_com|display|wave_1049_wine_conf_ui_gdi)\b

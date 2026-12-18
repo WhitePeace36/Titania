@@ -505,25 +505,22 @@ static WINAPI int tt_GetRandomRgn(HDC h, HGDIOBJ rgn, INT which)
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return -1; }
     gdi_region *r = get_region(rgn);
+    if (!r) return -1;   /* Win11 26100: NULL/invalid target region returns -1 even without a clip region */
     switch (which) {
     case 1:   /* CLIPRGN */
         if (!dc->s.clip) return 0;
-        if (!r) return -1;
         pixman_region32_copy(&r->r, &dc->s.clip->r);
         return 1;
     case 2:   /* METARGN */
         if (!dc->s.meta) return 0;
-        if (!r) return -1;
         pixman_region32_copy(&r->r, &dc->s.meta->r);
         return 1;
     case 3:   /* APIRGN: intersection of clip and meta */
         if (!dc->s.clip && !dc->s.meta) return 0;
-        if (!r) return -1;
         if (dc->s.clip && dc->s.meta) pixman_region32_intersect(&r->r, &dc->s.clip->r, &dc->s.meta->r);
         else pixman_region32_copy(&r->r, dc->s.clip ? &dc->s.clip->r : &dc->s.meta->r);
         return 1;
     case 4:   /* SYSRGN: the visible area in screen coordinates */
-        if (!r) return -1;
         pixman_region32_fini(&r->r);
         if (dc->visrgn) {
             pixman_region32_init(&r->r);

@@ -1474,6 +1474,7 @@ extern "C" WINAPI HRESULT tt_DispCallFunc(void *inst, ULONG_PTR ovft, int cc, VA
     if (!f) return E_INVALIDARG;
     bool hidden = rvt == VT_VARIANT || rvt == VT_DECIMAL;   /* returned in memory: a pointer after this */
     if (hidden && !res) return E_INVALIDARG;
+    if (TT_64 && rvt == VT_VARIANT) res->vt = VT_VARIANT;   /* Win64 DispCallFunc tags hidden VARIANT return before call */
     std::vector<uintptr_t> s;
     s.reserve(n * (TT_64 ? 1 : 4) + 2);
     if (inst) s.push_back((uintptr_t)inst);
@@ -1496,7 +1497,7 @@ extern "C" WINAPI HRESULT tt_DispCallFunc(void *inst, ULONG_PTR ovft, int cc, VA
         case VT_I1: s.push_back((uintptr_t)(intptr_t)a->cVal); break;
         case VT_UI1: s.push_back(a->bVal); break;
         case VT_I2: s.push_back((uintptr_t)(uint32_t)a->ulVal); break;
-        case VT_BOOL: s.push_back((uintptr_t)(intptr_t)a->iVal); break;
+        case VT_BOOL: s.push_back(TT_64 ? (uintptr_t)(uint32_t)a->ulVal : (uintptr_t)(intptr_t)a->iVal); break;
         case VT_UI2: s.push_back(a->uiVal); break;
         case VT_I4: case VT_INT: case VT_ERROR: case VT_HRESULT: s.push_back((uintptr_t)(intptr_t)a->lVal); break;
         case VT_UI4: case VT_UINT: s.push_back(a->ulVal); break;

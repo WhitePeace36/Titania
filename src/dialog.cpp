@@ -685,9 +685,9 @@ HWND create(HINSTANCE inst, const void *tpl, size_t limit, HWND owner, DLGPROC p
         if (d->dead || !is_window(h)) return bail();
         if (!c) {
             if (t.style & DS_NOFAILCREATE) continue;
-            /* Win11: the control's error (ERROR_CANNOT_FIND_WND_CLASS) survives only when no earlier control was
-             * created; destroying those leaves 0 (observed with CreateDialogIndirectParamW) */
-            DWORD err = made_child ? 0 : tt_get_last_error();
+            /* Win11 26100: modeless CreateDialogIndirectParam keeps ERROR_CANNOT_FIND_WND_CLASS when no earlier
+             * control was created; modal DialogBoxParam and multi-control teardown leave 0 (dialog.c:1949) */
+            DWORD err = (made_child || modal) ? 0 : tt_get_last_error();
             destroy_window(h);
             tt_set_last_error(err);
             return bail();

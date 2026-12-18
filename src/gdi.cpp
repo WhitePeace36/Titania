@@ -1500,7 +1500,18 @@ static int get_object(HGDIOBJ h, int n, void *out, bool ansi)
 }
 static WINAPI int tt_GetObjectW(HGDIOBJ h, int n, void *out) { return get_object(h, n, out, false); }
 static WINAPI int tt_GetObjectA(HGDIOBJ h, int n, void *out) { return get_object(h, n, out, true); }
-static WINAPI DWORD tt_GetObjectType(HGDIOBJ h) { gdi_guard g; gdi_obj *o = gdi_get(h); if (!o) { if (!h) tt_set_last_error(ERROR_INVALID_HANDLE); return 0; } return (DWORD)o->type; }
+static WINAPI DWORD tt_GetObjectType(HGDIOBJ h)
+{
+    gdi_guard g;
+    gdi_obj *o = gdi_get(h);
+    if (!o) {
+        if (!h) tt_set_last_error(ERROR_INVALID_HANDLE);
+        /* Win10 1607+ / Win11 26100: GetObjectType decodes client-side WMF METADC handles even after CloseMetaFile */
+        else if ((((uintptr_t)h >> 16) & 0x7Fu) == 0x66u && ((uintptr_t)h & 0xFFFFu)) return (DWORD)G_METADC;
+        return 0;
+    }
+    return (DWORD)o->type;
+}
 WINAPI BOOL tt_gdi::tt_DeleteObject(HGDIOBJ h)
 {
     gdi_guard g;

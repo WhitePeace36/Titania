@@ -226,17 +226,17 @@ static void test_jscript_and_vbscript(void)
             CHECK(hr == S_OK && V_VT(&dst) == VT_I4 && V_I4(&dst) == 10, "ChangeType(obj->I4) hr=0x%08lx val=%ld", (unsigned long)hr, (long)V_I4(&dst));
             VariantClear(&dst);
 
-            /* Invalid dst vt -> DISP_E_BADVARTYPE without clobbering dst */
+            /* Win11 26100 jscript9legacy (windows-26100-x86_64.tsv jscript:caller 241/242): pvarDst is [out] */
             V_VT(&src) = VT_BOOL; V_BOOL(&src) = VARIANT_FALSE;
             V_VT(&dst) = 0xdead;
             hr = IVariantChangeType_ChangeType(g_script_vct, &dst, &src, 0, VT_I4);
-            CHECK(hr == DISP_E_BADVARTYPE && V_VT(&dst) == 0xdead, "ChangeType(0xdead) hr=0x%08lx vt=0x%x", (unsigned long)hr, V_VT(&dst));
+            CHECK(hr == S_OK && V_VT(&dst) == VT_I4 && V_I4(&dst) == 0, "ChangeType(0xdead) hr=0x%08lx vt=0x%x", (unsigned long)hr, V_VT(&dst));
 
-            /* In-place BSTR allocates new BSTR */
+            /* Win11 26100 jscript9legacy (jscript:caller 250): in-place same-type BSTR is a no-op */
             BSTR orig = SysAllocString(L"test");
             V_VT(&src) = VT_BSTR; V_BSTR(&src) = orig;
             hr = IVariantChangeType_ChangeType(g_script_vct, &src, &src, 0, VT_BSTR);
-            CHECK(hr == S_OK && V_VT(&src) == VT_BSTR && V_BSTR(&src) != orig && !lstrcmpW(V_BSTR(&src), L"test"), "in-place BSTR");
+            CHECK(hr == S_OK && V_VT(&src) == VT_BSTR && V_BSTR(&src) == orig && !lstrcmpW(V_BSTR(&src), L"test"), "in-place BSTR");
             VariantClear(&src);
         }
         if (g_stored_obj) { IDispatch_Release(g_stored_obj); g_stored_obj = NULL; }
@@ -268,18 +268,24 @@ static void test_jscript_and_vbscript(void)
         }
 
         if (g_script_vct) {
-            /* H3: BSTR -> BSTR ChangeType preserves embedded NULs */
+            /* H3: BSTR -> BSTR ChangeType preserves embedded NULs (both in-place no-op and out-of-place copy) */
             const WCHAR emb[3] = { L'a', 0, L'b' };
-            VARIANT v;
-            VariantInit(&v);
+            VARIANT v, vout;
+            VariantInit(&v); VariantInit(&vout);
             V_VT(&v) = VT_BSTR;
             V_BSTR(&v) = SysAllocStringLen(emb, 3);
             BSTR orig = V_BSTR(&v);
             hr = IVariantChangeType_ChangeType(g_script_vct, &v, &v, 0, VT_BSTR);
-            CHECK(hr == S_OK && V_VT(&v) == VT_BSTR && V_BSTR(&v) && V_BSTR(&v) != orig &&
+            CHECK(hr == S_OK && V_VT(&v) == VT_BSTR && V_BSTR(&v) == orig &&
                   SysStringLen(V_BSTR(&v)) == 3 && memcmp(V_BSTR(&v), emb, sizeof(emb)) == 0,
-                  "VCT BSTR embedded NUL preserved hr=0x%08lx len=%u", (unsigned long)hr,
+                  "VCT in-place BSTR embedded NUL preserved hr=0x%08lx len=%u", (unsigned long)hr,
                   V_BSTR(&v) ? (unsigned)SysStringLen(V_BSTR(&v)) : 0u);
+            hr = IVariantChangeType_ChangeType(g_script_vct, &vout, &v, 0, VT_BSTR);
+            CHECK(hr == S_OK && V_VT(&vout) == VT_BSTR && V_BSTR(&vout) && V_BSTR(&vout) != orig &&
+                  SysStringLen(V_BSTR(&vout)) == 3 && memcmp(V_BSTR(&vout), emb, sizeof(emb)) == 0,
+                  "VCT out-of-place BSTR embedded NUL preserved hr=0x%08lx len=%u", (unsigned long)hr,
+                  V_BSTR(&vout) ? (unsigned)SysStringLen(V_BSTR(&vout)) : 0u);
+            VariantClear(&vout);
             VariantClear(&v);
             IVariantChangeType_Release(g_script_vct);
             g_script_vct = NULL;

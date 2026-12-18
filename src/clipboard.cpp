@@ -1227,12 +1227,21 @@ HANDLE synthesize(UINT want)
         }
     } else if (is_image(want)) {
         std::string dib;
+        bool from_v5 = false;
         if (real(CF_DIB) && want != CF_DIB) dib = global_bytes(get(CF_DIB));
-        else if (real(CF_DIBV5) && want != CF_DIBV5) dib = global_bytes(get(CF_DIBV5));
+        else if (real(CF_DIBV5) && want != CF_DIBV5) { dib = global_bytes(get(CF_DIBV5)); from_v5 = true; }
         else if (real(CF_BITMAP) && want != CF_BITMAP) dib = dib_of_bitmap(get(CF_BITMAP));
         if (dib.empty()) return nullptr;
         if (want == CF_BITMAP) out = bitmap_of_dib(dib);
-        else if (want == CF_DIB) out = global_from_fixed(dib.data(), dib.size());
+        else if (want == CF_DIB) {
+            /* Vista+ / Win11 26100: synthesizing CF_DIB from CF_DIBV5 with unspecified bV5CSType==0 fails (clipboard.c:829) */
+            if (from_v5 && dib.size() >= 124) {
+                DWORD cs = 0;
+                memcpy(&cs, dib.data() + 56, 4);
+                if (cs == 0) return nullptr;
+            }
+            out = global_from_fixed(dib.data(), dib.size());
+        }
         else {   /* CF_DIBV5: the same pixels behind a BITMAPV5HEADER */
             int w, h; std::vector<uint32_t> px;
             if (!dib_pixels(dib, &w, &h, px)) return nullptr;

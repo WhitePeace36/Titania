@@ -2322,6 +2322,11 @@ HRESULT SurfIface::GetDC(HDC *out)
     *out = nullptr;
     if (s->lost) return DDERR_SURFACELOST;
     if (s->locked && !(s->lock_flags & DDLOCK_READONLY) && !is_dataexchange(s)) return DDERR_SURFACEBUSY;
+    /* Vista+ / Win11 26100: GetDC is unsupported on 4444 and ABGR/XBGR 8888 surfaces */
+    if (s->fmt.kind == K_RGB &&
+        ((s->fmt.bpp == 16 && s->fmt.masks[0] == 0x0f00u && s->fmt.masks[1] == 0x00f0u && s->fmt.masks[2] == 0x000fu) ||
+         (s->fmt.bpp == 32 && s->fmt.masks[0] == 0x000000ffu && s->fmt.masks[1] == 0x0000ff00u && s->fmt.masks[2] == 0x00ff0000u)))
+        return DDERR_CANTCREATEDC;
     if (!ensure_dib_synced(s)) return DDERR_CANTCREATEDC;
     sync_palette(s, s->st);
     HDC dc = storage_dc(s->st);
@@ -3317,7 +3322,8 @@ void fill_caps(DDCAPS *c, bool is_hel, DirectDraw *d)
     DWORD size = c->dwSize;
     DDCAPS x = {};
     x.dwSize = size;
-    if ((!is_hel && d->emulation_only) || (is_hel && d->hardware_only)) {
+    /* Win8+ / Win11 26100: DDCREATE_HARDWAREONLY still populates HEL caps */
+    if (!is_hel && d->emulation_only) {
         memcpy(c, &x, size);
         return;
     }

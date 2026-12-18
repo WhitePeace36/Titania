@@ -2093,7 +2093,7 @@ static WINAPI BOOL tt_TrackPopupMenuEx(HMENU h, UINT flags, int x, int y, HWND w
     if (tpm && tpm->cbSize != sizeof *tpm) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tracker t; t.owner = w; t.flags = flags;
     if (tpm) t.exclude = tpm->rcExclude;
-    tt_set_last_error(0);
+    DWORD saved_err = tt_get_last_error();
     bool prev_aborted = menu_aborted; menu_aborted = false;
     cur = &t;   /* set before WM_ENTERMENULOOP so recursive TrackPopupMenu fails instead of overflowing the stack */
     begin(&t, h);
@@ -2107,8 +2107,10 @@ static WINAPI BOOL tt_TrackPopupMenuEx(HMENU h, UINT flags, int x, int y, HWND w
     if (!opened) {
         if (notify_ok(&t)) guarded_send(w, 0x0212 /* WM_EXITMENULOOP */, TRUE, 0);
         menu_aborted = prev_aborted;
+        tt_set_last_error(saved_err);   /* Win11 26100: empty popup menu leaves LastError unchanged (menu.c:3529) */
         return FALSE;
     }
+    tt_set_last_error(0);
     bool chosen = run(&t);
     bool aborted = menu_aborted;
     menu_aborted = prev_aborted;

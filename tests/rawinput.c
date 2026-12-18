@@ -224,8 +224,9 @@ static void test_buffer(void)
     CHECK(GetRawInputBuffer((RAWINPUT *)buf, &size, sizeof(RAWINPUTHEADER)) == (UINT)-1 && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
     CHECK(b64->header.dwType == RIM_TYPEMOUSE && b64->header.dwSize == MOUSE_BLOCK && b64->data.mouse.lLastX == 5 && b64->data.mouse.lLastY == 0);
     CHECK(b64->header.hDevice == 0 && b64->header.wParam == RIM_INPUT && b64->data.mouse.ulExtraInformation == 0xdeadbeef);   /* Windows: NULL hDevice + dwExtraInfo for SendInput/mouse_event */
+    /* Win11 26100 (tests/conformance/windows-26100-x86_64.tsv user32:input 2612/2673): GetRawInputBuffer does not advance GetMessageTime */
     LONG t3 = GetMessageTime();
-    CHECK(t3 > (LONG)t1 && t3 <= (LONG)GetTickCount());           /* the event's time */
+    CHECK(t3 == (LONG)t1);
     size = sizeof buf;
     CHECK(GetRawInputBuffer(NULL, &size, sizeof(RAWINPUTHEADER)) == 0 && size == 0);   /* nothing left */
     CHECK(queued_inputs() == 0);                                  /* the WM_INPUT left the queue */

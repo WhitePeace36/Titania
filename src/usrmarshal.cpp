@@ -112,7 +112,7 @@ struct Wire {
         return true;
     }
 };
-/* bounds-checked wire write cursor enforcing BufferEnd (leaves alignment padding bytes untouched, matching Windows) */
+/* bounds-checked wire write cursor enforcing BufferEnd (zero-fills alignment padding, matching Win11 26100) */
 struct WireWrite {
     unsigned char *p;
     unsigned char *end;
@@ -127,6 +127,7 @@ struct WireWrite {
         uintptr_t next = (cur + a) & ~(uintptr_t)a;
         if (next < cur || (end && (unsigned char *)next > end)) return fail(RPC_X_BAD_STUB_DATA);
         if (next > cur && !tt_mem_writable(p, next - cur)) return fail(RPC_X_BAD_STUB_DATA);
+        if (next > cur) memset(p, 0, next - cur);
         p = (unsigned char *)next;
         return true;
     }

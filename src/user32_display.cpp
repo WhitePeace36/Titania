@@ -1400,6 +1400,32 @@ static void spi_reg_set_sz(const WCHAR *subkey, const WCHAR *valname, const char
     tt_set_last_error(saved_err);
 }
 
+static bool spi_has_screensaver(void)
+{
+    DWORD saved_err = tt_get_last_error();
+    bool has = false;
+    typedef LONG (WINAPI *rok_t)(HANDLE, LPCWSTR, DWORD, DWORD, HANDLE *);
+    typedef LONG (WINAPI *rqv_t)(HANDLE, LPCWSTR, DWORD *, DWORD *, BYTE *, DWORD *);
+    typedef LONG (WINAPI *rckc_t)(HANDLE);
+    auto rok = (rok_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
+    auto rqv = (rqv_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
+    auto rclose = (rckc_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    if (rok && rqv && rclose) {
+        HANDLE hk = nullptr;
+        if (rok((HANDLE)(LONG_PTR)(LONG)0x80000001u /* HKEY_CURRENT_USER */, (const WCHAR *)u"Control Panel\\Desktop", 0, 0x20019u /* KEY_READ */, &hk) == 0 && hk) {
+            WCHAR val[8] = {};
+            DWORD type = 0, cb = sizeof val;
+            LONG r = rqv(hk, (const WCHAR *)u"SCRNSAVE.EXE", nullptr, &type, (BYTE *)val, &cb);
+            if ((r == 0 || r == 234 /* ERROR_MORE_DATA */) && (type == 1 /* REG_SZ */ || type == 2 /* REG_EXPAND_SZ */) &&
+                (r == 234 || (cb >= sizeof(WCHAR) && val[0] != 0)))
+                has = true;
+            rclose(hk);
+        }
+    }
+    tt_set_last_error(saved_err);
+    return has;
+}
+
 static void spi_broadcast_change(UINT action)
 {
     DWORD saved_err = tt_get_last_error();
@@ -1513,7 +1539,9 @@ static BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
         if (!p || !tt_mem_readable(p, sizeof(spi_mouse))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         {
             int mv[3]; memcpy(mv, p, sizeof mv);
-            pthread_mutex_lock(&access_lock); memcpy(spi_mouse, mv, sizeof mv); pthread_mutex_unlock(&access_lock);
+            /* Win10 1709+ / Win11 26100: SPI_GETMOUSE clamps non-zero acceleration to 1 while registry keeps raw value */
+            int store[3] = { mv[0], mv[1], mv[2] ? 1 : 0 };
+            pthread_mutex_lock(&access_lock); memcpy(spi_mouse, store, sizeof store); pthread_mutex_unlock(&access_lock);
             if (f & 1) {
                 char buf[32];
                 snprintf(buf, sizeof buf, "%d", mv[0]); spi_reg_set_sz((const WCHAR *)u"Control Panel\\Mouse", (const WCHAR *)u"MouseThreshold1", buf);
@@ -1524,6 +1552,10 @@ static BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
         maybe_broadcast();
         return TRUE;
     case 0x05: /* SPI_GETBORDER */ return spi_get_const(1);
+    case 0x10: /* SPI_GETSCREENSAVEACTIVE: Win7..Win11 26100 returns FALSE unless SCRNSAVE.EXE is configured (sysparams.c:1019) */
+        if (!p || !tt_mem_writable(p, sizeof(DWORD))) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+        *(DWORD *)p = (__atomic_load_n(&spi_ss_active, __ATOMIC_RELAXED) && spi_has_screensaver()) ? TRUE : FALSE;
+        return TRUE;
     case 0x12: /* SPI_GETGRIDGRANULARITY: writes 0 and fails with ERROR_INVALID_SPI_VALUE on Win11 */
         if (!p || !tt_mem_writable(p, sizeof(DWORD))) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
         *(DWORD *)p = 0;

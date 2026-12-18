@@ -5826,14 +5826,28 @@ struct ScriptDepthGuard {
     ScriptDepthGuard() : ok(g_script_call_depth < 64) { if (ok) g_script_call_depth++; }
     ~ScriptDepthGuard() { if (ok) g_script_call_depth--; }
 };
+static thread_local int g_script_enter_depth = 0;
 struct ScriptEnterGuard {
     IActiveScriptSite_ *site;
-    explicit ScriptEnterGuard(IActiveScriptSite_ *s) : site(s) {
-        if (site) site->OnEnterScript();
+    bool fired = false;
+    bool tracked = false;
+    explicit ScriptEnterGuard(IActiveScriptSite_ *s, bool track_nesting = true) : site(s), tracked(track_nesting) {
+        if (site) {
+            if (!tracked || g_script_enter_depth == 0) { fired = true; site->OnEnterScript(); }
+            if (tracked) g_script_enter_depth++;
+        }
     }
     ~ScriptEnterGuard() {
-        if (site) site->OnLeaveScript();
+        if (site) {
+            if (tracked) g_script_enter_depth--;
+            if (fired) site->OnLeaveScript();
+        }
     }
+};
+struct ScriptEnterSuppress {
+    bool active;
+    explicit ScriptEnterSuppress(bool on) : active(on) { if (active) g_script_enter_depth++; }
+    ~ScriptEnterSuppress() { if (active) g_script_enter_depth--; }
 };
 
 static inline std::u16string script_ascii_lower(const std::u16string &s)
@@ -7326,7 +7340,7 @@ public:
             site_ref = state_->site;
             pthread_mutex_unlock(&state_->mu);
         }
-        ScriptEnterGuard eg(enter_script && site_ref ? site_ref->ptr : nullptr);
+        ScriptEnterGuard eg(enter_script && site_ref ? site_ref->ptr : nullptr, !is_vbs());
         HRESULT hr = S_OK;
         if (!body.empty()) {
             auto *frame = new (std::nothrow) ScriptDispatchObj(state_, u"CallFrame");
@@ -14916,9 +14930,12 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
                 return E_INVALIDARG;
             ScriptDepthGuard dg;
             if (!dg.ok) return E_FAIL;
-            VARTYPE dst_base = (VARTYPE)(pvarDst->vt & 0x0FFFu);
-            if ((pvarDst->vt & 0x8000u) || dst_base > 0x25u)
-                return (HRESULT)0x80020008 /* DISP_E_BADVARTYPE */;
+            /* Win11 26100 (jscript9legacy): pvarDst is [out] (no pre-check on 0xdead), in-place same-type is a no-op,
+             * and object coercion does not fire OnEnterScript/OnLeaveScript (jscript:caller 118/119/241/242/250) */
+            VARTYPE src_base = (VARTYPE)(pvarSrc->vt & 0x0FFFu);
+            if (pvarDst == pvarSrc && pvarSrc->vt == vtNew && !(pvarSrc->vt & 0x8000u) && src_base <= 0x25u)
+                return S_OK;
+            ScriptEnterSuppress enter_sup(!p_->rt_ || !p_->rt_->is_vbscript);
             VARIANT src;
             tt_VariantInit(&src);
             HRESULT hr = tt_VariantCopy(&src, pvarSrc);
@@ -16235,7 +16252,7 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
         ScriptDepthGuard dg;
         HRESULT hr = S_OK;
         if (gd && dg.ok) {
-            ScriptEnterGuard eg(site_ref ? site_ref->ptr : nullptr);
+            ScriptEnterGuard eg(site_ref ? site_ref->ptr : nullptr, !rt_->is_vbscript);
             ScriptCallerGuard caller_guard(false, nullptr);
             ScriptVbsErrorScope vbs_err_scope(rt_, true);
             bool is_expr = (flags & 0x20u /* SCRIPTTEXT_ISEXPRESSION */) != 0;

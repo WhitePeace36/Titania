@@ -320,7 +320,8 @@ static WINAPI __attribute__((noinline)) UINT get_raw_input_buffer_slow(void *dat
     pthread_mutex_unlock(&q->lock);
     if (!data) { *size = found ? next : 0; return 0; }
     if (total) memcpy(data, rib_buf, total);
-    if (count) last_msg_time = time;
+    /* Win11 26100: GetRawInputBuffer does not advance GetMessageTime() (user32:input 2612/2673) */
+    (void)time;
     if (!next) {
         if (!count) { *size = 0; return 0; }
         next = big;

@@ -673,9 +673,17 @@ static bool gamma_dc_ok(HDC h)
     gdi_dc *dc = gdi_get_dc(h);
     return dc && dc->kind != 4 && dc->kind != 5 && dc->kind != 6 && !dc->print;
 }
-static WINAPI BOOL tt_GetDeviceGammaRamp(HDC dc, WORD *r)
+static WINAPI BOOL tt_GetDeviceGammaRamp(HDC h, WORD *r)
 {
-    if (!r || !tt_mem_writable(r, 3u * 256u * sizeof(WORD)) || !gamma_dc_ok(dc)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!r || !tt_mem_writable(r, 3u * 256u * sizeof(WORD))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    {
+        gdi_guard g;
+        gdi_dc *dc = gdi_get_dc(h);
+        if (!dc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        /* Win10 1909+ / Win11 26100: printer DC (kind == 6, dc->print != NULL) fails with NO_ERROR */
+        if (dc->print) { tt_set_last_error(0); return FALSE; }
+        if (dc->kind == 4 || dc->kind == 5 || dc->kind == 6) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    }
     for (int c = 0; c < 3; c++) for (int i = 0; i < 256; i++) r[c * 256 + i] = (WORD)(i * 257);
     return TRUE;
 }

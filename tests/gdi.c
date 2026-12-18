@@ -1741,7 +1741,9 @@ static void test_topic_390_gdi(void)
     RECT box;
 
     CHECK(GetMetaRgn(NULL, out) == -1);
-    CHECK(GetMetaRgn(dc, NULL) == 0);
+    /* Win11 26100 (windows-26100-{x86_64,i386}.tsv gdi32:clipping:46,291,343):
+     * NtGdiGetRandomRgn validates hrgn before checking whether a region is set, so NULL hrgn returns -1. */
+    CHECK(GetMetaRgn(dc, NULL) == -1);
     CHECK(SetMetaRgn(NULL) == 0);
     CHECK(GetMetaRgn(dc, out) == 0);
     CHECK(GetRandomRgn(dc, out, 2 /* METARGN */) == 0);
