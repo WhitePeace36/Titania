@@ -222,7 +222,7 @@ bool read_guest_str_w(const WCHAR *p, std::string &out)
 {
     if (!p) return false;
     size_t len = 0;
-    if (!tt_safe_wcsnlen(p, PDH_MAX_STR, &len)) return false;
+    if (!tt_safe_wcsnlen(p, PDH_MAX_STR, &len) || len > PDH_MAX_STR) return false;
     std::vector<WCHAR> tmp(len + 1);
     if (len) memcpy(tmp.data(), p, len * sizeof(WCHAR));
     tmp[len] = 0;
@@ -404,19 +404,25 @@ PDH_FILETIME_ to_pdh_filetime(LONGLONG t)
 
 bool wild_match_ci(const char *pat, const char *s)
 {
-    while (*pat) {
+    const char *star = nullptr, *back = nullptr;
+    while (*s) {
         if (*pat == '*') {
             while (*pat == '*') pat++;
             if (!*pat) return true;
-            for (; *s; s++) if (wild_match_ci(pat, s)) return true;
+            star = pat;
+            back = s;
+        } else if (*pat == '?' || tolower((unsigned char)*pat) == tolower((unsigned char)*s)) {
+            pat++;
+            s++;
+        } else if (star) {
+            pat = star;
+            s = ++back;
+        } else {
             return false;
         }
-        if (!*s) return false;
-        if (*pat != '?' && tolower((unsigned char)*pat) != tolower((unsigned char)*s)) return false;
-        pat++;
-        s++;
     }
-    return *s == 0;
+    while (*pat == '*') pat++;
+    return *pat == 0;
 }
 
 /* ---- Windows English Performance Counter Index Table (Perflib 009) ---- */

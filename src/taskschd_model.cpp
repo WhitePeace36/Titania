@@ -17,6 +17,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <algorithm>
+#include <limits>
 
 namespace ts {
 
@@ -360,6 +361,7 @@ static bool digits(const std::string &s, size_t at, size_t n)
 static int num(const std::string &s, size_t at, size_t n) { int v = 0; for (size_t k = at; k < at + n; k++) v = v * 10 + (s[k] - '0'); return v; }
 int days_in_month(int y, int m)
 {
+    if (m < 1 || m > 12) return 0;
     static const int d[] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
     return m == 2 && ((y % 4 == 0 && y % 100) || y % 400 == 0) ? 29 : d[m - 1];
 }
@@ -392,14 +394,16 @@ bool parse_time(const std::string &s, time_t *t)
 }
 std::string format_time(time_t t)
 {
-    struct tm tm; localtime_r(&t, &tm);
+    struct tm tm;
+    if (!localtime_r(&t, &tm)) return "";
     char b[32];
     snprintf(b, sizeof b, "%04d-%02d-%02dT%02d:%02d:%02d", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
     return b;
 }
 double to_date(time_t t)
 {
-    struct tm tm; localtime_r(&t, &tm);
+    struct tm tm;
+    if (!localtime_r(&t, &tm)) return 0.0;
     return (double)timegm(&tm) / 86400.0 + 25569.0;   /* the local wall clock in days from 1899-12-30 */
 }
 
@@ -524,12 +528,22 @@ int trigger_type(const Node *t)
     return TT_CUSTOM;
 }
 
-static int64_t day_number(time_t t) { struct tm tm; localtime_r(&t, &tm); return (int64_t)(timegm(&tm) / 86400); }
+static int64_t day_number(time_t t)
+{
+    struct tm tm;
+    if (!localtime_r(&t, &tm)) return 0;
+    return (int64_t)(timegm(&tm) / 86400);
+}
 /* the local wall-clock time `hms` (seconds of the day) on day number d */
 static time_t at_day(int64_t d, int hms)
 {
-    time_t u = (time_t)(d * 86400);
-    struct tm tm; gmtime_r(&u, &tm);
+    int64_t sec = 0;
+    if (__builtin_mul_overflow(d, (int64_t)86400, &sec) ||
+        sec < (int64_t)std::numeric_limits<time_t>::min() || sec > (int64_t)std::numeric_limits<time_t>::max())
+        return (time_t)-1;
+    time_t u = (time_t)sec;
+    struct tm tm;
+    if (!gmtime_r(&u, &tm)) return (time_t)-1;
     tm.tm_hour = hms / 3600; tm.tm_min = hms / 60 % 60; tm.tm_sec = hms % 60; tm.tm_isdst = -1;
     return mktime(&tm);
 }
@@ -552,27 +566,39 @@ time_t next_fire(Node *t, time_t after, bool starts_only)
     auto series = [&](time_t a) -> time_t {
         if (a > after) return a;
         if (!iv) return 0;
-        time_t k = (after - a) / iv + 1, x = a + k * iv;
-        if (dur && x >= a + dur) return 0;
-        return x;
+        int64_t diff = 0, step = 0, x = 0;
+        if (__builtin_sub_overflow((int64_t)after, (int64_t)a, &diff)) return 0;
+        int64_t k = diff / iv + 1;
+        if (__builtin_mul_overflow(k, iv, &step) || __builtin_add_overflow((int64_t)a, step, &x)) return 0;
+        if (dur) {
+            int64_t lim = 0;
+            if (!__builtin_add_overflow((int64_t)a, dur, &lim) && x >= lim) return 0;
+        }
+        if (x < (int64_t)std::numeric_limits<time_t>::min() || x > (int64_t)std::numeric_limits<time_t>::max()) return 0;
+        return (time_t)x;
     };
     int type = trigger_type(t);
     time_t best = 0;
     if (type == TT_TIME) best = series(start);
     else if (type == TT_DAILY || type == TT_WEEKLY) {
-        struct tm st; localtime_r(&start, &st);
+        struct tm st;
+        if (!localtime_r(&start, &st)) return 0;
         int hms = st.tm_hour * 3600 + st.tm_min * 60 + st.tm_sec;
         int64_t d0 = day_number(start), da = day_number(after);
-        int every = 1, mask = 0;
-        if (type == TT_DAILY) every = atoi(text(t, "ScheduleByDay/DaysInterval", "1").c_str());
+        int64_t every = 1;
+        int mask = 0;
+        if (type == TT_DAILY) every = strtoll(text(t, "ScheduleByDay/DaysInterval", "1").c_str(), nullptr, 10);
         else {
-            every = atoi(text(t, "ScheduleByWeek/WeeksInterval", "1").c_str());
+            every = strtoll(text(t, "ScheduleByWeek/WeeksInterval", "1").c_str(), nullptr, 10);
             static const char *const names[] = { "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
             for (int i = 0; i < 7; i++) if (has(t, std::string("ScheduleByWeek/DaysOfWeek/") + names[i])) mask |= 1 << i;
             if (!mask) mask = 1 << st.tm_wday;
         }
         if (every < 1) every = 1;
-        int64_t back = (dur ? dur / 86400 + 2 : (type == TT_DAILY ? every : 7 * every)) + 1;
+        if (every > 36600) every = 36600;
+        constexpr int64_t kMaxBack = 366 * 8 + 2;
+        int64_t step_days = type == TT_DAILY ? every : 7 * every;
+        int64_t back = (dur ? std::min<int64_t>(dur / 86400 + 2, kMaxBack) : step_days) + 1;
         int64_t first = std::max(d0, da - back), sunday0 = d0 - st.tm_wday;
         for (int64_t d = first; d <= da + 7 * every + 1 && d <= d0 + 366 * 50; d++) {
             if (type == TT_DAILY) { if ((d - d0) % every) continue; }
@@ -581,7 +607,7 @@ time_t next_fire(Node *t, time_t after, bool starts_only)
                 if (!(mask & (1 << wd)) || ((d - sunday0) / 7) % every) continue;
             }
             time_t a = at_day(d, hms);
-            if (a < start) continue;
+            if (a == (time_t)-1 || a < start) continue;
             time_t x = series(a);
             if (x && (!best || x < best)) best = x;
             if (best && a > after) break;   /* later starts only come later */
@@ -591,7 +617,8 @@ time_t next_fire(Node *t, time_t after, bool starts_only)
         static const char *const months[] = { "January", "February", "March", "April", "May", "June", "July", "August", "September",
                                               "October", "November", "December" };
         static const char *const names[] = { "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
-        struct tm st; localtime_r(&start, &st);
+        struct tm st;
+        if (!localtime_r(&start, &st)) return 0;
         int hms = st.tm_hour * 3600 + st.tm_min * 60 + st.tm_sec;
         std::string by = type == TT_MONTHLY ? "ScheduleByMonth/" : "ScheduleByMonthDayOfWeek/";
         int mmask = 0, wmask = 0, dow = 0;
@@ -618,12 +645,20 @@ time_t next_fire(Node *t, time_t after, bool starts_only)
             for (int i = 0; i < 7; i++) if (has(t, by + "DaysOfWeek/" + names[i])) dow |= 1 << i;
             if (!dow) dow = 1 << st.tm_wday;
         }
-        int64_t d0 = day_number(start), da = day_number(after), back = (dur ? dur / 86400 + 2 : 0) + 1;
+        constexpr int64_t kMaxBack = 366 * 8 + 2;
+        int64_t d0 = day_number(start), da = day_number(after);
+        int64_t back = (dur ? std::min<int64_t>(dur / 86400 + 2, kMaxBack) : 0) + 1;
         /* a day that exists only every 4 years (29 February) is within 8 */
         for (int64_t d = std::max(d0, da - back); d <= da + 366 * 8 + 1; d++) {
-            time_t u = (time_t)(d * 86400);
-            struct tm g; gmtime_r(&u, &g);
+            int64_t sec = 0;
+            if (__builtin_mul_overflow(d, (int64_t)86400, &sec) ||
+                sec < (int64_t)std::numeric_limits<time_t>::min() || sec > (int64_t)std::numeric_limits<time_t>::max())
+                break;
+            time_t u = (time_t)sec;
+            struct tm g;
+            if (!gmtime_r(&u, &g)) continue;
             int dim = days_in_month(g.tm_year + 1900, g.tm_mon + 1);
+            if (dim <= 0) continue;
             if (!(mmask & (1 << g.tm_mon))) { d += dim - g.tm_mday; continue; }   /* (the rest of the month) */
             bool hit;
             /* a day the month does not have (31 in a 30-day month) is skipped, as on Windows; Last is the month's last */
@@ -634,7 +669,7 @@ time_t next_fire(Node *t, time_t after, bool starts_only)
             }
             if (!hit) continue;
             time_t a = at_day(d, hms);
-            if (a < start) continue;
+            if (a == (time_t)-1 || a < start) continue;
             time_t x = series(a);
             if (x && (!best || x < best)) best = x;
             if (best && a > after) break;

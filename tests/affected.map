@@ -3634,3 +3634,7 @@ src/ole32_ole1.cpp        ^(storage|ole_wave1_573|wave_1149_tsan_gp_followups)\b
 src/ole32_propset.cpp     ^(storage|ole_wave1_573|wave_1149_tsan_gp_followups)\b
 src/oleaut32.cpp          ^(oleaut32|wave_1149_tsan_gp_followups)\b
 src/oleaut32_ext.cpp      ^(oleaut32|typelib|wave_1149_tsan_gp_followups)\b
+# wave_1151: libFuzzer Wave 3 parser sweep (12 new harnesses + pdh wild_match_ci & taskschd_model next_fire fixes)
+tests/wave_1151_fuzz_parsers_3.c ^wave_1151_fuzz_parsers_3\b
+src/pdh.cpp               ^(perflib|wave_1151_fuzz_parsers_3)\b
+src/taskschd_model.cpp    ^(tasksched|com_task_wmi_619|wave_1151_fuzz_parsers_3)\b

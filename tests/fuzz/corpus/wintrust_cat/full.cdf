@@ -1,0 +1,9 @@
+[CatalogHeader]
+Name=test.cat
+PublicVersion=0x0000001
+EncodingType=0x00010001
+CATATTR1=0x10010001:OSAttr:2:6.1
+[CatalogFiles]
+<HASH>file1=foo.dll
+<HASH>file1ATTR1=0x10010001:Tag:Val
+<HASH>file1ALTSIPID={C689AAB8-8E78-11D0-8C47-00C04FC295EE}
