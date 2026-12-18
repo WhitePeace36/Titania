@@ -1896,6 +1896,7 @@ struct wvt_state {
     void *pSigState = nullptr;
     void *pSigSettings = nullptr;
     DWORD magic = WVT_MAGIC;
+    std::atomic<int> refs{1};
     DWORD steps[38] = {};
     void *msg = nullptr;
     void *primary_msg = nullptr;
@@ -1911,22 +1912,6 @@ static_assert(offsetof(wvt_state, pSigState) == sizeof(PROV_DATA), "CRYPT_PROVID
 static_assert(offsetof(wvt_state, pSigSettings) == sizeof(PROV_DATA) + sizeof(void *), "CRYPT_PROVIDER_DATA.pSigSettings ABI");
 pthread_mutex_t wvt_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<wvt_state *> *wvt_states;
-wvt_state *as_wvt(const void *h)
-{
-    tt::ScopedLock l(wvt_lock);
-    if (!h || !wvt_states) return nullptr;
-    for (wvt_state *s : *wvt_states) if (s == h) return s;
-    return nullptr;
-}
-wvt_state *take_wvt(const void *h)
-{
-    tt::ScopedLock l(wvt_lock);
-    if (!h || !wvt_states) return nullptr;
-    for (auto it = wvt_states->begin(); it != wvt_states->end(); ++it) {
-        if (*it == h) { wvt_state *s = *it; wvt_states->erase(it); return s; }
-    }
-    return nullptr;
-}
 void free_prov_sgnrs(PROV_SGNR *sgnrs, DWORD count)
 {
     if (!sgnrs) return;
@@ -1941,9 +1926,8 @@ void free_prov_sgnrs(PROV_SGNR *sgnrs, DWORD count)
     }
     free(sgnrs);
 }
-void wvt_free(wvt_state *s)
+void wvt_destroy(wvt_state *s)
 {
-    { tt::ScopedLock l(wvt_lock); if (wvt_states) for (auto it = wvt_states->begin(); it != wvt_states->end(); ++it) if (*it == s) { wvt_states->erase(it); break; } }
     free_prov_sgnrs(s->pd.pasSigners, s->pd.csSigners);
     if (s->pd.pahStores) {
         for (DWORD i = 0; i < s->pd.chStores; i++) {
@@ -1958,6 +1942,38 @@ void wvt_free(wvt_state *s)
     if (s->msg) msg_close(s->msg);
     tt::kill_magic(s->magic);
     delete s;
+}
+void wvt_put(wvt_state *s)
+{
+    if (s && s->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) wvt_destroy(s);
+}
+struct wvt_ref {
+    wvt_state *s = nullptr;
+    explicit wvt_ref(wvt_state *p = nullptr) : s(p) {}
+    ~wvt_ref() { wvt_put(s); }
+    wvt_ref(const wvt_ref &) = delete;
+    wvt_ref &operator=(const wvt_ref &) = delete;
+    wvt_ref(wvt_ref &&o) noexcept : s(o.s) { o.s = nullptr; }
+    wvt_state *operator->() const { return s; }
+    explicit operator bool() const { return s != nullptr; }
+};
+wvt_ref get_wvt(const void *h)
+{
+    tt::ScopedLock l(wvt_lock);
+    if (!h || !wvt_states) return wvt_ref();
+    for (wvt_state *s : *wvt_states) {
+        if (s == h) { s->refs.fetch_add(1, std::memory_order_relaxed); return wvt_ref(s); }
+    }
+    return wvt_ref();
+}
+wvt_ref take_wvt(const void *h)
+{
+    tt::ScopedLock l(wvt_lock);
+    if (!h || !wvt_states) return wvt_ref();
+    for (auto it = wvt_states->begin(); it != wvt_states->end(); ++it) {
+        if (*it == h) { wvt_state *s = *it; wvt_states->erase(it); return wvt_ref(s); }
+    }
+    return wvt_ref();
 }
 /* Build provider data from PKCS#7 SignedData bytes (embedded signature or catalog file).
  * When OpenSSL already verified the signer, pass its DER so pasCertChain is built from the
@@ -1975,7 +1991,7 @@ wvt_state *wvt_make_from_sig(HWND hwnd, Bytes sig, void *data, const GUID *actio
     s->pd.hWndParent = hwnd;
     s->pd.dwEncoding = 0x10001;
     WINTRUST_DATA_ *wd = (WINTRUST_DATA_ *)data;
-    if (wd && wd->cbStruct >= sizeof(WINTRUST_DATA_) && tt_mem_readable(wd, sizeof(WINTRUST_DATA_)))
+    if (wd && tt_mem_readable(wd, sizeof(WINTRUST_DATA_)) && wd->cbStruct >= sizeof(WINTRUST_DATA_))
         s->pSigSettings = wd->pSignatureSettings;
     if (action && tt_mem_readable(action, sizeof s->action)) memcpy(&s->action, action, sizeof s->action);
     s->pd.pgActionID = &s->action;
@@ -2246,7 +2262,7 @@ static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
         return (LONG)0x80070057;
     }
     if (d->dwStateAction == 2 /* WTD_STATEACTION_CLOSE */) {
-        if (wvt_state *s = take_wvt(d->hWVTStateData)) wvt_free(s);
+        { wvt_ref s = take_wvt(d->hWVTStateData); }
         if (tt_mem_writable(&d->hWVTStateData, sizeof(d->hWVTStateData)))
             d->hWVTStateData = NULL;
         /* Windows preserves LastError on WTD_STATEACTION_CLOSE (Wine wintrust:softpub line 867) */
@@ -2471,19 +2487,23 @@ static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
     return r;
 }
 static WINAPI LONG tt_WinVerifyTrustEx(HWND h, const GUID *action, void *data) { return tt_WinVerifyTrust(h, action, data); }
-static WINAPI void *tt_WTHelperProvDataFromStateData(HANDLE h) { wvt_state *s = as_wvt(h); return s ? &s->pd : nullptr; }
+static WINAPI void *tt_WTHelperProvDataFromStateData(HANDLE h) { wvt_ref s = get_wvt(h); return s ? &s->pd : nullptr; }
 static WINAPI void *tt_WTHelperGetProvSignerFromChain(void *pd, DWORD idx, BOOL counter, DWORD cidx)
 {
+    if (!pd) return nullptr;
+    wvt_ref hold = get_wvt(pd);
+    if (!hold && !tt_mem_readable(pd, sizeof(PROV_DATA))) return nullptr;
     PROV_DATA *p = (PROV_DATA *)pd;
-    if (!p || idx >= p->csSigners) return nullptr;
+    if (idx >= p->csSigners || !p->pasSigners) return nullptr;
     PROV_SGNR *s = &p->pasSigners[idx];
-    if (counter) return cidx < s->csCounterSigners ? &s->pasCounterSigners[cidx] : nullptr;
+    if (counter) return cidx < s->csCounterSigners && s->pasCounterSigners ? &s->pasCounterSigners[cidx] : nullptr;
     return s;
 }
 static WINAPI void *tt_WTHelperGetProvCertFromChain(void *sgnr, DWORD idx)
 {
+    if (!sgnr || !tt_mem_readable(sgnr, sizeof(PROV_SGNR))) return nullptr;
     PROV_SGNR *s = (PROV_SGNR *)sgnr;
-    if (!s || idx >= s->csCertChain) return nullptr;
+    if (idx >= s->csCertChain || !s->pasCertChain) return nullptr;
     return &s->pasCertChain[idx];
 }
 

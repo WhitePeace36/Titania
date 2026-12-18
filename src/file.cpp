@@ -914,32 +914,40 @@ static pthread_mutex_t console_wlock = PTHREAD_MUTEX_INITIALIZER, console_rlock 
 static unsigned char console_lead[3];
 static ssize_t console_write(int fd, const void *buf, DWORD n)
 {
-    tt::ScopedLock l(console_wlock);   /* the pending byte, and the order of the writes */
-    unsigned cp = tt_console_cp(true);
-    const cp_table *t = tt_cp_find(cp);
-    std::string in;
-    if (console_lead[fd]) { in += (char)console_lead[fd]; console_lead[fd] = 0; }
-    in.append((const char *)buf, n);
-    if (t && t->maxchar == 2) {   /* a lead byte at the very end waits */
-        size_t i = 0;
-        while (i < in.size()) {
-            if (!tt_cp_lead(t, (unsigned char)in[i])) { i++; continue; }
-            if (i + 1 == in.size()) { console_lead[fd] = (unsigned char)in[i]; in.pop_back(); break; }
-            i += 2;
+    if (!n) return 0;
+    if (!buf || !tt_mem_readable(buf, n)) { errno = EFAULT; return -1; }
+    constexpr size_t CHUNK = 1u << 20;
+    for (size_t done = 0; done < n;) {
+        size_t chunk = std::min<size_t>(n - done, CHUNK);
+        std::string staged((const char *)buf + done, chunk);   /* copy guest memory outside console_wlock */
+        tt::ScopedLock l(console_wlock);   /* the pending byte, and the order of the writes */
+        unsigned cp = tt_console_cp(true);
+        const cp_table *t = tt_cp_find(cp);
+        std::string in;
+        if (console_lead[fd]) { in += (char)console_lead[fd]; console_lead[fd] = 0; }
+        in.append(staged);
+        if (t && t->maxchar == 2) {   /* a lead byte at the very end waits */
+            size_t i = 0;
+            while (i < in.size()) {
+                if (!tt_cp_lead(t, (unsigned char)in[i])) { i++; continue; }
+                if (i + 1 == in.size()) { console_lead[fd] = (unsigned char)in[i]; in.pop_back(); break; }
+                i += 2;
+            }
         }
-    }
-    std::string u;
-    if (!in.empty()) {
-        int wn = tt_mb_to_utf16(cp, in.data(), (int)in.size(), nullptr, 0);
-        std::vector<WCHAR> w((size_t)(wn > 0 ? wn : 0) + 1);
-        if (wn > 0) tt_mb_to_utf16(cp, in.data(), (int)in.size(), w.data(), wn);
-        int un = wn > 0 ? tt_utf16_to_utf8(w.data(), wn, nullptr, 0) : 0;
-        if (un > 0) { u.resize((size_t)un); tt_utf16_to_utf8(w.data(), wn, &u[0], un); }
-    }
-    for (size_t off = 0; off < u.size();) {
-        ssize_t r = write(fd, u.data() + off, u.size() - off);
-        if (r < 0) { if (errno == EINTR) continue; return -1; }
-        off += (size_t)r;
+        std::string u;
+        if (!in.empty()) {
+            int wn = tt_mb_to_utf16(cp, in.data(), (int)in.size(), nullptr, 0);
+            std::vector<WCHAR> w((size_t)(wn > 0 ? wn : 0) + 1);
+            if (wn > 0) tt_mb_to_utf16(cp, in.data(), (int)in.size(), w.data(), wn);
+            int un = wn > 0 ? tt_utf16_to_utf8(w.data(), wn, nullptr, 0) : 0;
+            if (un > 0) { u.resize((size_t)un); tt_utf16_to_utf8(w.data(), wn, &u[0], un); }
+        }
+        for (size_t off = 0; off < u.size();) {
+            ssize_t r = write(fd, u.data() + off, u.size() - off);
+            if (r < 0) { if (errno == EINTR) continue; return -1; }
+            off += (size_t)r;
+        }
+        done += chunk;
     }
     return (ssize_t)n;
 }
@@ -951,23 +959,31 @@ static std::string console_out;
 static ssize_t console_read(int fd, void *buf, DWORD n)
 {
     if (!n) return 0;
-    std::vector<char> raw((size_t)n + sizeof console_pending);
+    size_t cap = std::min<size_t>(n, 1u << 20);
+    if (!buf || !tt_mem_writable(buf, cap)) { errno = EFAULT; return -1; }
+    std::vector<char> raw(cap + sizeof console_pending);
+    std::string out_chunk;
     size_t got = 0, end = 0;
     {
         tt::ScopedLock l(console_rlock);
         if (!console_out.empty()) {
-            size_t k = std::min<size_t>(n, console_out.size());
-            memcpy(buf, console_out.data(), k); console_out.erase(0, k);
-            return (ssize_t)k;
+            size_t k = std::min<size_t>(cap, console_out.size());
+            out_chunk.assign(console_out, 0, k);
+            console_out.erase(0, k);
+        } else {
+            got = console_npending;
+            if (got) memcpy(raw.data(), console_pending, got);
+            console_npending = 0;
         }
-        got = console_npending;
-        if (got) memcpy(raw.data(), console_pending, got);
-        console_npending = 0;
+    }
+    if (!out_chunk.empty()) {
+        memcpy(buf, out_chunk.data(), out_chunk.size());
+        return (ssize_t)out_chunk.size();
     }
     tt::SyncIo sio;   /* a terminal read: CancelSynchronousIo ends it (outside console_rlock) */
     uint8_t tty = tt::SyncIo::NO_NOWAIT;   /* (a terminal refuses RWF_NOWAIT) */
     for (;;) {
-        ssize_t r = sio.read(fd, raw.data() + got, n, &tty);
+        ssize_t r = sio.read(fd, raw.data() + got, cap, &tty);
         if (r < 0) {
             int e = errno;
             if (got) {
@@ -989,7 +1005,7 @@ static ssize_t console_read(int fd, void *buf, DWORD n)
             break;
         }
         if (end || !r) break;   /* something complete, or the end of the input */
-        if (got + n > raw.size()) raw.resize(got + n);
+        if (got + cap > raw.size()) raw.resize(got + cap);
     }
     if (!end) {
         if (got) {
@@ -1010,7 +1026,7 @@ static ssize_t console_read(int fd, void *buf, DWORD n)
         o.resize((size_t)k);
         tt_utf16_to_mb(cp, w.data(), wn, &o[0], k);
     }
-    size_t give = std::min<size_t>(n, o.size());
+    size_t give = std::min<size_t>(cap, o.size());
     {
         tt::ScopedLock l(console_rlock);
         if (got > end) {
@@ -1477,7 +1493,7 @@ static BOOL scatter_gather(HANDLE h, FILE_SEGMENT_ELEMENT_ *seg, DWORD n, DWORD 
 static __attribute__((noinline)) WINAPI BOOL scatter_gather_via_nt(void *fn, HANDLE h, FILE_SEGMENT_ELEMENT_ *seg, DWORD n, DWORD *reserved, OVERLAPPED *ov)
 {
     if (!ov || reserved) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    tt::GuestScratch<LONGLONG> off;
+    tt::GuestScratch<long long> off;
     if (!off) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     *off.get() = (LONGLONG)(((uint64_t)ov->OffsetHigh << 32) | ov->Offset);
     ov->Internal = 0x103 /* STATUS_PENDING */;

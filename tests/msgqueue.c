@@ -1147,7 +1147,7 @@ static void test_msg_waiting_gating(void)
 #endif
 struct ismex_ctx {
     HWND hwnd;
-    HANDLE ready, ev_unblocked, ev_done;
+    HANDLE ready, ev_replied, ev_unblocked, ev_done;
     DWORD seen_same_ex, seen_send_ex, seen_send_rsvd, seen_reply_before, seen_reply_after, seen_smto_ex;
     DWORD seen_notify_ex, seen_notify_after, seen_cb_ex, seen_cb_after, seen_cb_null_ex;
     DWORD seen_outer_before, seen_inner_ex, seen_outer_after;
@@ -1186,6 +1186,7 @@ static LRESULT CALLBACK ismex_proc(HWND h, UINT m, WPARAM w, LPARAM l)
         c->reply_rc1 = ReplyMessage(0x12345);
         c->seen_reply_after = InSendMessageEx(NULL);
         c->reply_rc2 = ReplyMessage(0x99999);
+        SetEvent(c->ev_replied);
         /* Sender MUST already be unblocked by ReplyMessage(0x12345) before we return! */
         WaitForSingleObject(c->ev_unblocked, 5000);
         return 0x55555;
@@ -1273,6 +1274,7 @@ static void test_in_send_message_and_reply(void)
     RegisterClassW(&pwc);
     ctx.peer_hwnd = CreateWindowW(L"IsmexPeer", L"p", WS_OVERLAPPEDWINDOW, 0, 0, 40, 40, NULL, NULL, NULL, NULL);
     ctx.ready = CreateEventW(NULL, TRUE, FALSE, NULL);
+    ctx.ev_replied = CreateEventW(NULL, TRUE, FALSE, NULL);
     ctx.ev_unblocked = CreateEventW(NULL, TRUE, FALSE, NULL);
     ctx.ev_done = CreateEventW(NULL, TRUE, FALSE, NULL);
     HANDLE th = CreateThread(NULL, 0, ismex_receiver_thread, &ctx, 0, NULL);
@@ -1288,6 +1290,7 @@ static void test_in_send_message_and_reply(void)
     /* Cross-thread SendMessage with early ReplyMessage unblocking sender immediately */
     LRESULT r = SendMessageW(ctx.hwnd, WM_USER + 203, 0, 0);
     CHECK(r == 0x12345);
+    CHECK(WaitForSingleObject(ctx.ev_replied, 5000) == WAIT_OBJECT_0);
     CHECK(ctx.seen_reply_before == ISMEX_SEND && ctx.reply_rc1);
     CHECK(ctx.seen_reply_after == (ISMEX_SEND | ISMEX_REPLIED) && ctx.reply_rc2);
     SetEvent(ctx.ev_unblocked);
@@ -1335,7 +1338,7 @@ static void test_in_send_message_and_reply(void)
     CHECK(WaitForSingleObject(ctx.ev_done, 5000) == WAIT_OBJECT_0);
     CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0);
     DestroyWindow(ctx.peer_hwnd);
-    CloseHandle(th); CloseHandle(ctx.ready); CloseHandle(ctx.ev_unblocked); CloseHandle(ctx.ev_done);
+    CloseHandle(th); CloseHandle(ctx.ready); CloseHandle(ctx.ev_replied); CloseHandle(ctx.ev_unblocked); CloseHandle(ctx.ev_done);
 }
 
 /* H1 & H2: cross-process SendMessageCallbackW(..., NULL, 0) + WM_COPYDATA with early ReplyMessage */

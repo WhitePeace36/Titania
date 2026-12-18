@@ -1639,13 +1639,27 @@ static WINAPI BOOL sym_CryptGetKeyParam(ULONG_PTR kk, DWORD param, BYTE *d, DWOR
     case 7: v = k->algid; break;                                                      /* KP_ALGID */
     case 8: v = sym_block(k->algid) * 8; break;                                       /* KP_BLOCKLEN */
     case 9: v = (DWORD)k->key.size() * 8; break;                                      /* KP_KEYLEN (Win11 rsaenh includes DES/3DES parity bits) */
-    case 4: v = sym_block(k->algid) ? k->mode : 0; break;                              /* KP_MODE: 0 for RC4 */
+    case 4: { tt::ScopedLock lk(k->lock); v = sym_block(k->algid) ? k->mode : 0; break; }      /* KP_MODE: 0 for RC4 */
     case 5: if (!sym_block(k->algid)) return fail(NTE_BAD_TYPE); v = 8; break;         /* KP_MODE_BITS */
     case 3: v = sym_block(k->algid) ? 1 : 0; break;                                    /* KP_PADDING: PKCS5 for block ciphers, 0 for stream (RC4) */
     case 6: v = 0x3B | ((k->flags & CRYPT_EXPORTABLE_) ? 4 : 0); break;              /* KP_PERMISSIONS */
-    case 1: { unsigned b = sym_block(k->algid); return put_param(k->iv, b, d, l); }   /* KP_IV */
-    case 2: return put_param(k->salt.data(), (DWORD)k->salt.size(), d, l);            /* KP_SALT */
-    case 19: if (k->algid != CALG_RC2_) return fail(NTE_BAD_KEY); v = k->eff_bits ? k->eff_bits : (DWORD)k->key.size() * 8u; break; /* KP_EFFECTIVE_KEYLEN */
+    case 1: {
+        unsigned b = sym_block(k->algid);
+        unsigned char iv[16] = {};
+        { tt::ScopedLock lk(k->lock); memcpy(iv, k->iv, sizeof iv); }
+        return put_param(iv, b, d, l);
+    }   /* KP_IV */
+    case 2: {
+        std::vector<unsigned char> salt;
+        { tt::ScopedLock lk(k->lock); salt = k->salt; }
+        return put_param(salt.data(), (DWORD)salt.size(), d, l);
+    }   /* KP_SALT */
+    case 19: {
+        if (k->algid != CALG_RC2_) return fail(NTE_BAD_KEY);
+        tt::ScopedLock lk(k->lock);
+        v = k->eff_bits ? k->eff_bits : (DWORD)k->key.size() * 8u;
+        break;
+    } /* KP_EFFECTIVE_KEYLEN */
     default: return fail(NTE_BAD_TYPE);
     }
     return put_param(&v, 4, d, l);
@@ -1671,9 +1685,11 @@ static WINAPI BOOL tt_CryptSetKeyParam(ULONG_PTR kk, DWORD param, const BYTE *d,
         CRYPT_DATA_BLOB_ b = {}; memcpy(&b, d, sizeof b);
         if (b.cbData > 1024u || (b.cbData && (!b.pbData || !tt_mem_readable(b.pbData, b.cbData))))
             return fail(ERROR_INVALID_PARAMETER);
+        std::vector<unsigned char> staged;
+        if (b.cbData) staged.assign(b.pbData, b.pbData + b.cbData);
         tt::ScopedLock l(k->lock);
         auto &dst = (param == 21) ? k->client_random : k->server_random;
-        if (b.cbData) dst.assign(b.pbData, b.pbData + b.cbData); else dst.clear();
+        dst = std::move(staged);
         if (!k->master_secret.empty()) { OPENSSL_cleanse(k->master_secret.data(), k->master_secret.size()); k->master_secret.clear(); }
         return TRUE;
     }
@@ -1691,16 +1707,21 @@ static WINAPI BOOL tt_CryptSetKeyParam(ULONG_PTR kk, DWORD param, const BYTE *d,
     }
     unsigned b = sym_block(k->algid);
     switch (param) {
-    case 1:
+    case 1: {
         if (!b) return fail(NTE_BAD_TYPE);
         if (!tt_mem_readable(d, b)) return fail(ERROR_INVALID_PARAMETER);
-        memcpy(k->iv, d, b); sym_reset(k.get()); return TRUE;   /* KP_IV */
+        unsigned char iv_tmp[16] = {};
+        memcpy(iv_tmp, d, b);
+        tt::ScopedLock l(k->lock);
+        memcpy(k->iv, iv_tmp, b); sym_reset(k.get()); return TRUE;   /* KP_IV */
+    }
     case 4: {                                                                                       /* KP_MODE */
         if (!tt_mem_readable(d, 4)) return fail(ERROR_INVALID_PARAMETER);
         DWORD m; memcpy(&m, d, 4);
         if (!b) return fail(NTE_BAD_TYPE);
         if (m == 3 /* CRYPT_MODE_OFB */) return fail(1359 /* ERROR_INTERNAL_ERROR */);
         if (m != 1 && m != 2 && m != 4) return fail(NTE_BAD_DATA_);   /* CBC, ECB, CFB */
+        tt::ScopedLock l(k->lock);
         k->mode = m; sym_reset(k.get()); return TRUE;
     }
     case 3: {
@@ -1710,16 +1731,23 @@ static WINAPI BOOL tt_CryptSetKeyParam(ULONG_PTR kk, DWORD param, const BYTE *d,
     }
     case 2: {   /* KP_SALT */
         if (k->enhanced) {
+            tt::ScopedLock l(k->lock);
             k->salt.clear();
             sym_reset(k.get());
             return TRUE;
         }
         /* Windows rsaenh uses 11-byte salt for <128-bit RC2/RC4 keys in Base/Strong providers (even 56-bit). */
-        size_t want = !k->salt.empty() ? k->salt.size() :
-                      ((k->algid == CALG_RC2_ || k->algid == CALG_RC4_) && k->key.size() < 16 ? 11u : 0u);
+        size_t want = 0;
+        {
+            tt::ScopedLock l(k->lock);
+            want = !k->salt.empty() ? k->salt.size() :
+                   ((k->algid == CALG_RC2_ || k->algid == CALG_RC4_) && k->key.size() < 16 ? 11u : 0u);
+        }
         if (want) {
             if (!tt_mem_readable(d, want)) return fail(ERROR_INVALID_PARAMETER);
-            k->salt.assign(d, d + want);
+            std::vector<unsigned char> staged(d, d + want);
+            tt::ScopedLock l(k->lock);
+            k->salt = std::move(staged);
             sym_reset(k.get());
         }
         return TRUE;
@@ -1730,8 +1758,10 @@ static WINAPI BOOL tt_CryptSetKeyParam(ULONG_PTR kk, DWORD param, const BYTE *d,
         CRYPT_DATA_BLOB_ blob = {}; memcpy(&blob, d, sizeof(blob));
         if (blob.cbData > 24u) return fail(NTE_BAD_DATA_);
         if (blob.cbData && (!blob.pbData || !tt_mem_readable(blob.pbData, blob.cbData))) return fail(ERROR_INVALID_PARAMETER);
-        if (blob.cbData) k->salt.assign(blob.pbData, blob.pbData + blob.cbData);
-        else k->salt.clear();
+        std::vector<unsigned char> staged;
+        if (blob.cbData) staged.assign(blob.pbData, blob.pbData + blob.cbData);
+        tt::ScopedLock l(k->lock);
+        k->salt = std::move(staged);
         sym_reset(k.get());
         return TRUE;
     }
@@ -1741,6 +1771,7 @@ static WINAPI BOOL tt_CryptSetKeyParam(ULONG_PTR kk, DWORD param, const BYTE *d,
         DWORD eb = 0; memcpy(&eb, d, 4);
         if (eb < 1u || eb > 1024u) return fail(NTE_BAD_DATA_);
         if (k->base && eb > 40u) return fail(NTE_BAD_DATA_);
+        tt::ScopedLock l(k->lock);
         k->eff_bits = eb; sym_reset(k.get()); return TRUE;
     }
     default: return fail(NTE_BAD_TYPE);

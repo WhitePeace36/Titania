@@ -3856,3 +3856,15 @@ src/msdmo.cpp             ^(wave_1171_sibling_heaplock_condwait)\b
 src/shelllink.cpp         ^(shelllink|wave_1171_sibling_heaplock_condwait)\b
 src/urlmon.cpp            ^(urlmon|wave_1171_sibling_heaplock_condwait)\b
 src/p2_inst_ext.cpp       ^(p2_inst_440|tasksched|wave_1171_sibling_heaplock_condwait)\b
+# wave_1173: File/Lock/Console, BCrypt/NCrypt/CAPI, Crypt32/WinTrust, OLE1/PropSet audit fixes
+tests/wave_1173_reg_file_crypto_com_fixes.c ^wave_1173_reg_file_crypto_com_fixes\b
+src/crypto.cpp            ^(crypt32|bcrypt|ncrypt|security|wave_1173_reg_file_crypto_com_fixes)\b
+src/crypto_cng_props.inc  ^(bcrypt|ncrypt|wave_1173_reg_file_crypto_com_fixes)\b
+src/crypto_ncrypt.inc     ^(bcrypt|ncrypt|wave_1173_reg_file_crypto_com_fixes)\b
+src/crypt32.cpp           ^(crypt32|security|wave_1173_reg_file_crypto_com_fixes)\b
+src/crypt32_ext.cpp       ^(crypt32|p3_sec_442|wave_1025_audit27_28|wave_1030_sweep80_msxml|wave_1173_reg_file_crypto_com_fixes)\b
+src/crypt_msg.cpp         ^(authenticode|wintrust_cryptnet|wave_1173_reg_file_crypto_com_fixes)\b
+src/file_lock.cpp         ^(files|wave_1173_reg_file_crypto_com_fixes)\b
+src/file.cpp              ^(files|console|wave_1173_reg_file_crypto_com_fixes)\b
+src/ole32_ole1.cpp        ^(ole_wave1_573|wave_1173_reg_file_crypto_com_fixes)\b
+src/ole32_propset.cpp     ^(storage|wave_1173_reg_file_crypto_com_fixes)\b

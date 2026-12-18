@@ -1439,6 +1439,45 @@ static WINAPI BOOL tt_CertControlStore(void *h, DWORD flags, DWORD ctrl, const v
     default: return fail(ERROR_CALL_NOT_IMPLEMENTED);
     }
 }
+static pthread_mutex_t coll_graph_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool coll_contains(store *root, store *target)
+{
+    if (!root || !target) return false;
+    if (root == target) return true;
+    std::vector<store *> stack;
+    std::vector<store *> visited;
+    stack.push_back(root);
+    visited.push_back(root);
+    while (!stack.empty()) {
+        store *cur = stack.back();
+        stack.pop_back();
+        if (cur->kind != SK_COLLECTION) continue;
+        std::vector<store *> children;
+        {
+            tt::ScopedLock l(cur->lock);
+            children.reserve(cur->sibs.size());
+            for (const auto &sb : cur->sibs) {
+                store_addref(sb.s);
+                children.push_back(sb.s);
+            }
+        }
+        bool found = false;
+        for (store *ch : children) {
+            if (ch == target) found = true;
+            if (!found) {
+                bool seen = false;
+                for (store *v : visited) if (v == ch) { seen = true; break; }
+                if (!seen) {
+                    if (visited.size() >= 1024) { found = true; }
+                    else { visited.push_back(ch); stack.push_back(ch); }
+                }
+            }
+            store_release(ch);
+        }
+        if (found) return true;
+    }
+    return false;
+}
 static WINAPI BOOL tt_CertAddStoreToCollection(void *coll, void *sib, DWORD flags, DWORD prio)
 {
     store_ref c = as_store(coll);
@@ -1446,7 +1485,8 @@ static WINAPI BOOL tt_CertAddStoreToCollection(void *coll, void *sib, DWORD flag
     if (!sib) return TRUE;
     store_ref s = as_store(sib);
     if (!s) return fail(E_INVALIDARG_);
-    if (c.get() == s.get()) return TRUE;
+    tt::ScopedLock gl(coll_graph_lock);
+    if (coll_contains(s.get(), c.get())) return fail(E_INVALIDARG_);
     coll_add(c.get(), s.get(), flags, prio);
     return TRUE;
 }
@@ -1467,9 +1507,16 @@ static WINAPI BOOL tt_CertSetStoreProperty(void *h, DWORD id, DWORD flags, const
     (void)flags;
     store_ref s = as_store(h);
     if (!s) return fail(E_INVALIDARG_);
+    std::vector<BYTE> payload;
+    if (data) {
+        if (!tt_mem_readable(data, sizeof(BLOB))) return fail(E_INVALIDARG_);
+        BLOB b{}; memcpy(&b, data, sizeof b);
+        if (b.cbData && (!b.pbData || !tt_mem_readable(b.pbData, b.cbData))) return fail(E_INVALIDARG_);
+        if (b.cbData) payload.assign(b.pbData, b.pbData + b.cbData);
+    }
     tt::ScopedLock l(s->lock);
     for (auto it = s->props.begin(); it != s->props.end(); ++it) if (it->id == id) { s->props.erase(it); break; }
-    if (data) { const BLOB *b = (const BLOB *)data; s->props.push_back({ id, std::vector<BYTE>(b->pbData, b->pbData + b->cbData) }); }
+    if (data) s->props.push_back({ id, std::move(payload) });
     return TRUE;
 }
 static WINAPI BOOL tt_CertGetStoreProperty(void *h, DWORD id, void *out, DWORD *len)
@@ -1480,8 +1527,13 @@ static WINAPI BOOL tt_CertGetStoreProperty(void *h, DWORD id, void *out, DWORD *
         DWORD v = s->access;
         return put_bytes(&v, 4, out, len);
     }
-    tt::ScopedLock l(s->lock);
-    for (auto &p : s->props) if (p.id == id) return put_bytes(p.v.data(), p.v.size(), out, len);
+    std::vector<BYTE> found;
+    bool hit = false;
+    {
+        tt::ScopedLock l(s->lock);
+        for (auto &p : s->props) if (p.id == id) { found = p.v; hit = true; break; }
+    }
+    if (hit) return put_bytes(found.data(), found.size(), out, len);
     return fail(E_NOT_FOUND);
 }
 
@@ -1676,39 +1728,45 @@ struct store_kpi { DWORD container, prov, type, flags, nparam, params, keyspec; 
 struct store_kpp { DWORD param, data, cb, flags; };
 bool kpi_flatten(const KEY_PROV_INFO *k, std::vector<BYTE> &o)
 {
-    if (!k || (k->cProvParam && !k->rgProvParam)) return false;
+    if (!k || !tt_mem_readable(k, sizeof(*k))) return false;
+    KEY_PROV_INFO kv{}; memcpy(&kv, k, sizeof kv);
+    if (kv.cProvParam && !kv.rgProvParam) return false;
     auto wl = [](const WCHAR *w, size_t *out) -> bool {
         if (!w) { *out = 0; return true; }
         size_t n = 0;
-        while (w[n]) {
-            if (n >= (SIZE_MAX / 2) - 1) return false;
-            n++;
-        }
+        if (!tt_safe_cwcsnlen(w, 65536, &n) || n >= 65536) return false;
         *out = (n + 1) * 2;
         return true;
     };
-    size_t cn_len = 0, pn_len = 0, pp_bytes = 0, size = sizeof(store_kpi);
-    if (!wl(k->pwszContainerName, &cn_len) || !wl(k->pwszProvName, &pn_len) ||
-        !tt::checked_mul((size_t)k->cProvParam, sizeof(store_kpp), &pp_bytes) ||
+    size_t cn_len = 0, pn_len = 0, pp_bytes = 0, rpp_bytes = 0, size = sizeof(store_kpi);
+    if (!wl(kv.pwszContainerName, &cn_len) || !wl(kv.pwszProvName, &pn_len) ||
+        !tt::checked_mul((size_t)kv.cProvParam, sizeof(store_kpp), &pp_bytes) ||
+        !tt::checked_mul((size_t)kv.cProvParam, sizeof(KEY_PROV_PARAM), &rpp_bytes) ||
         !tt::checked_add(size, cn_len, &size) || !tt::checked_add(size, pn_len, &size) ||
         !tt::checked_add(size, pp_bytes, &size))
         return false;
-    for (DWORD i = 0; i < k->cProvParam; i++) {
-        if (k->rgProvParam[i].cbData && !k->rgProvParam[i].pbData) return false;
-        if (!tt::checked_add(size, (size_t)k->rgProvParam[i].cbData, &size)) return false;
+    if (kv.cProvParam && !tt_mem_readable(kv.rgProvParam, rpp_bytes)) return false;
+    std::vector<KEY_PROV_PARAM> params;
+    if (kv.cProvParam) {
+        params.resize(kv.cProvParam);
+        memcpy(params.data(), kv.rgProvParam, rpp_bytes);
+    }
+    for (DWORD i = 0; i < kv.cProvParam; i++) {
+        if (params[i].cbData && (!params[i].pbData || !tt_mem_readable(params[i].pbData, params[i].cbData))) return false;
+        if (!tt::checked_add(size, (size_t)params[i].cbData, &size)) return false;
     }
     if (size > UINT32_MAX) return false;
     o.assign(size, 0);
     store_kpi *h = (store_kpi *)o.data();
     store_kpp *pp = (store_kpp *)(h + 1);
     size_t at = sizeof(store_kpi) + pp_bytes;
-    if (k->pwszContainerName) { h->container = (DWORD)at; memcpy(o.data() + at, k->pwszContainerName, cn_len); at += cn_len; }
-    if (k->pwszProvName) { h->prov = (DWORD)at; memcpy(o.data() + at, k->pwszProvName, pn_len); at += pn_len; }
-    h->type = k->dwProvType; h->flags = k->dwFlags; h->nparam = k->cProvParam; h->params = k->cProvParam ? (DWORD)sizeof(store_kpi) : 0; h->keyspec = k->dwKeySpec;
-    for (DWORD i = 0; i < k->cProvParam; i++) {
-        pp[i] = { k->rgProvParam[i].dwParam, k->rgProvParam[i].cbData ? (DWORD)at : 0, k->rgProvParam[i].cbData, k->rgProvParam[i].dwFlags };
-        if (k->rgProvParam[i].cbData) memcpy(o.data() + at, k->rgProvParam[i].pbData, k->rgProvParam[i].cbData);
-        at += k->rgProvParam[i].cbData;
+    if (kv.pwszContainerName) { h->container = (DWORD)at; memcpy(o.data() + at, kv.pwszContainerName, cn_len); at += cn_len; }
+    if (kv.pwszProvName) { h->prov = (DWORD)at; memcpy(o.data() + at, kv.pwszProvName, pn_len); at += pn_len; }
+    h->type = kv.dwProvType; h->flags = kv.dwFlags; h->nparam = kv.cProvParam; h->params = kv.cProvParam ? (DWORD)sizeof(store_kpi) : 0; h->keyspec = kv.dwKeySpec;
+    for (DWORD i = 0; i < kv.cProvParam; i++) {
+        pp[i] = { params[i].dwParam, params[i].cbData ? (DWORD)at : 0, params[i].cbData, params[i].dwFlags };
+        if (params[i].cbData) memcpy(o.data() + at, params[i].pbData, params[i].cbData);
+        at += params[i].cbData;
     }
     return true;
 }
@@ -1750,9 +1808,11 @@ bool find_prop(cprops *p, DWORD id, std::vector<BYTE> &out)
 }
 void set_prop_raw(cprops *p, DWORD id, const BYTE *d, size_t n)
 {
+    std::vector<BYTE> v;
+    if (n) v.assign(d, d + n);
     tt::ScopedLock l(p->lock);
-    for (auto &x : p->list) if (x.id == id) { x.v.assign(d, d + n); return; }
-    p->list.push_back({ id, std::vector<BYTE>(d, d + n) });
+    for (auto &x : p->list) if (x.id == id) { x.v = std::move(v); return; }
+    p->list.push_back({ id, std::move(v) });
 }
 /* computed properties, cached as stored ones the way Windows does */
 const char *cng_sig_alg_of_oid(const char *oid)
@@ -1901,15 +1961,29 @@ BOOL get_prop(context *c0, DWORD id, void *out, DWORD *len)
     switch (id) {
     case 0: case PROP_CERT: case PROP_CRL: case PROP_CTL: return fail_prop(E_NOT_FOUND);
     case 1: case 78: case 79: {   /* KEY_PROV_HANDLE, NCRYPT_KEY_HANDLE, HCRYPTPROV_OR_NCRYPT_KEY_HANDLE: from the key context */
-        tt::ScopedLock l(p->lock);
-        if (!p->has_key_ctx || (id == 1 && p->key_ncrypt) || (id == 78 && !p->key_ncrypt)) return fail_prop(E_NOT_FOUND);
-        ULONG_PTR h = p->key_handle;
+        ULONG_PTR h = 0;
+        bool ok = false;
+        {
+            tt::ScopedLock l(p->lock);
+            if (p->has_key_ctx && !(id == 1 && p->key_ncrypt) && !(id == 78 && !p->key_ncrypt)) {
+                h = p->key_handle;
+                ok = true;
+            }
+        }
+        if (!ok) return fail_prop(E_NOT_FOUND);
         return put_bytes(&h, sizeof h, out, len);
     }
     case 5: {   /* CERT_KEY_CONTEXT */
-        tt::ScopedLock l(p->lock);
-        if (!p->has_key_ctx) return fail_prop(E_NOT_FOUND);
-        KEY_CONTEXT k = { sizeof(KEY_CONTEXT), p->key_handle, p->key_spec };
+        KEY_CONTEXT k{};
+        bool ok = false;
+        {
+            tt::ScopedLock l(p->lock);
+            if (p->has_key_ctx) {
+                k = { sizeof(KEY_CONTEXT), p->key_handle, p->key_spec };
+                ok = true;
+            }
+        }
+        if (!ok) return fail_prop(E_NOT_FOUND);
         return put_bytes(&k, sizeof k, out, len);
     }
     case 6: {   /* KEY_SPEC: the key context's, else the key provider info's */
@@ -1955,6 +2029,13 @@ BOOL set_prop(context *c, DWORD id, DWORD flags, const void *data)
     switch (id) {
     case 0: case PROP_CERT: case PROP_CRL: case PROP_CTL: return fail(E_INVALIDARG_);
     case 1: case 78: case 79: case 5: {   /* the key context */
+        KEY_CONTEXT kc{};
+        if (id == 5 && data) {
+            if (!tt_mem_readable(data, sizeof(KEY_CONTEXT))) return fail(E_INVALIDARG_);
+            memcpy(&kc, data, sizeof kc);
+            if (kc.cbSize != sizeof(KEY_CONTEXT)) return fail(E_INVALIDARG_);
+        }
+        bool is_nc = (id == 78) || (id == 79 && data && ncrypt_is_key((ULONG_PTR)data));
         tt::ScopedLock l(p->lock);
         bool had_ctx = p->has_key_ctx;
         DWORD old_spec = p->key_spec;
@@ -1971,13 +2052,11 @@ BOOL set_prop(context *c, DWORD id, DWORD flags, const void *data)
             return TRUE;
         }
         if (id == 5) {
-            const KEY_CONTEXT *k = (const KEY_CONTEXT *)data;
-            if (k->cbSize != sizeof(KEY_CONTEXT)) return fail(E_INVALIDARG_);
-            p->key_handle = k->hCryptProv; p->key_spec = k->dwKeySpec;
-            p->key_ncrypt = k->dwKeySpec == 0xFFFFFFFF /* CERT_NCRYPT_KEY_SPEC */;
+            p->key_handle = kc.hCryptProv; p->key_spec = kc.dwKeySpec;
+            p->key_ncrypt = kc.dwKeySpec == 0xFFFFFFFF /* CERT_NCRYPT_KEY_SPEC */;
         } else {
             p->key_handle = (ULONG_PTR)data;
-            p->key_ncrypt = id == 78 || (id == 79 && ncrypt_is_key(p->key_handle));
+            p->key_ncrypt = is_nc;
             p->key_spec = p->key_ncrypt ? 0xFFFFFFFFu : (had_ctx && old_spec && old_spec != 0xFFFFFFFFu ? old_spec : 1u);
         }
         p->has_key_ctx = true;
@@ -2002,13 +2081,19 @@ BOOL set_prop(context *c, DWORD id, DWORD flags, const void *data)
         if (!kpi_flatten((const KEY_PROV_INFO *)data, v)) return fail(E_INVALIDARG_);
         set_prop_raw(p, id, v.data(), v.size());
     } else if (id == 6) {
-        set_prop_raw(p, id, (const BYTE *)data, 4);
-        tt::ScopedLock l(p->lock); if (p->has_key_ctx) p->key_spec = *(const DWORD *)data;
-    } else if (id == 27) set_prop_raw(p, id, (const BYTE *)data, sizeof(FT));   /* DATE_STAMP: a FILETIME */
-    else {
-        const BLOB *b = (const BLOB *)data;
-        if (b->cbData && !b->pbData) return fail(E_INVALIDARG_);
-        set_prop_raw(p, id, b->pbData, b->cbData);
+        if (!tt_mem_readable(data, sizeof(DWORD))) return fail(E_INVALIDARG_);
+        DWORD spec = 0; memcpy(&spec, data, sizeof spec);
+        set_prop_raw(p, id, (const BYTE *)&spec, sizeof spec);
+        tt::ScopedLock l(p->lock); if (p->has_key_ctx) p->key_spec = spec;
+    } else if (id == 27) {
+        if (!tt_mem_readable(data, sizeof(FT))) return fail(E_INVALIDARG_);
+        FT ft{}; memcpy(&ft, data, sizeof ft);
+        set_prop_raw(p, id, (const BYTE *)&ft, sizeof ft);   /* DATE_STAMP: a FILETIME */
+    } else {
+        if (!tt_mem_readable(data, sizeof(BLOB))) return fail(E_INVALIDARG_);
+        BLOB b{}; memcpy(&b, data, sizeof b);
+        if (b.cbData && (!b.pbData || !tt_mem_readable(b.pbData, b.cbData))) return fail(E_INVALIDARG_);
+        set_prop_raw(p, id, b.pbData, b.cbData);
     }
     context *t = ctx_target(c);
     /* bug: 0x80000000 (IGNORE_PERSIST_ERROR) was taken for INHIBIT_PERSIST (0x40000000) */

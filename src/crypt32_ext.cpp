@@ -129,6 +129,79 @@ bool keyid_corrupt(const std::vector<keyid_prop> &v)
     for (const auto &p : v) if (!p.id) return true;
     return false;
 }
+HANDLE keyid_reg_root(DWORD loc)
+{
+    return (loc & CERT_SYS_STORE_LOCAL_MACHINE_)
+        ? (HANDLE)(LONG_PTR)(int)0x80000002 : (HANDLE)(LONG_PTR)(int)0x80000001;
+}
+bool keyid_load_subkey_locked(HANDLE root, const keyid_name &k)
+{
+    typedef LONG (WINAPI *ro_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
+    typedef LONG (WINAPI *rv_t)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, DWORD *, BYTE *, DWORD *);
+    typedef LONG (WINAPI *cl_t)(HANDLE);
+    auto ropen = api<ro_t>("advapi32", "RegOpenKeyExW");
+    auto renumv = api<rv_t>("advapi32", "RegEnumValueW");
+    auto rclose = api<cl_t>("advapi32", "RegCloseKey");
+    if (!ropen || !renumv || !rclose) return false;
+    std::vector<WCHAR> wsub = u2w("Software\\Microsoft\\SystemCertificates\\Keys\\" + k.second);
+    HANDLE hk = nullptr;
+    if (ropen(root, wsub.data(), 0, 0x20019 /* KEY_READ */, &hk) != 0 || !hk) return false;
+    std::vector<keyid_prop> props;
+    for (DWORD i = 0; ; i++) {
+        WCHAR vname[64] = {};
+        DWORD vlen = 64, type = 0, dlen = 0;
+        LONG r = renumv(hk, i, vname, &vlen, nullptr, &type, nullptr, &dlen);
+        if (r != 0 && r != 234 /* ERROR_MORE_DATA */) break;
+        vname[vlen < 64 ? vlen : 63] = 0;
+        std::string nm = w2u(vname);
+        if (nm.compare(0, 5, "Prop_") != 0 || nm.size() == 5) continue;
+        char *ep = nullptr;
+        unsigned long pid = strtoul(nm.c_str() + 5, &ep, 10);
+        if (!ep || *ep) continue;
+        std::vector<BYTE> data(dlen);
+        vlen = 64;
+        if (dlen > 0) {
+            r = renumv(hk, i, vname, &vlen, nullptr, &type, data.data(), &dlen);
+            if (r != 0) continue;
+            data.resize(dlen);
+        }
+        props.push_back({ (DWORD)pid, std::move(data) });
+    }
+    rclose(hk);
+    g_keyids[k] = std::move(props);
+    return true;
+}
+void keyid_load_one_locked(const keyid_name &k)
+{
+    if (g_keyids.find(k) != g_keyids.end()) return;
+    keyid_load_subkey_locked(keyid_reg_root(k.first), k);
+}
+void keyid_load_all_locked(DWORD loc)
+{
+    typedef LONG (WINAPI *ro_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
+    typedef LONG (WINAPI *rk_t)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *, FT *);
+    typedef LONG (WINAPI *cl_t)(HANDLE);
+    auto ropen = api<ro_t>("advapi32", "RegOpenKeyExW");
+    auto renumk = api<rk_t>("advapi32", "RegEnumKeyExW");
+    auto rclose = api<cl_t>("advapi32", "RegCloseKey");
+    if (!ropen || !renumk || !rclose) return;
+    HANDLE root = keyid_reg_root(loc);
+    std::vector<WCHAR> wbase = u2w("Software\\Microsoft\\SystemCertificates\\Keys");
+    HANDLE hk = nullptr;
+    if (ropen(root, wbase.data(), 0, 0x20019 /* KEY_READ */, &hk) != 0 || !hk) return;
+    for (DWORD i = 0; ; i++) {
+        WCHAR kname[260] = {};
+        DWORD klen = 260;
+        if (renumk(hk, i, kname, &klen, nullptr, nullptr, nullptr, nullptr) != 0) break;
+        kname[klen < 260 ? klen : 259] = 0;
+        std::string hex = w2u(kname);
+        if (hex.empty() || (hex.size() & 1)) continue;
+        for (char &ch : hex) if (ch >= 'a' && ch <= 'f') ch = (char)(ch - 'a' + 'A');
+        keyid_name k{ loc, hex };
+        if (g_keyids.find(k) == g_keyids.end()) keyid_load_subkey_locked(root, k);
+    }
+    rclose(hk);
+}
 
 /* ---- LRU Cache ---- */
 constexpr DWORD LRU_SUPPRESS_REMOVAL_NOTIFICATION_ = 0x1u;
@@ -654,8 +727,7 @@ static WINAPI BOOL tt_CryptSetKeyIdentifierProperty(const BLOB *key_id, DWORD pr
     keyid_name k{ flags & 0x00FF0000u, id_hex };
 
     /* Registry persistence path under SystemCertificates\Keys\<id_hex> */
-    HANDLE reg_root = (flags & CERT_SYS_STORE_LOCAL_MACHINE_)
-        ? (HANDLE)(LONG_PTR)(int)0x80000002 : (HANDLE)(LONG_PTR)(int)0x80000001;
+    HANDLE reg_root = keyid_reg_root(flags);
     std::vector<WCHAR> wsub = u2w("Software\\Microsoft\\SystemCertificates\\Keys\\" + id_hex);
     std::vector<WCHAR> wval = u2w("Prop_" + std::to_string(prop_id));
 
@@ -664,24 +736,22 @@ static WINAPI BOOL tt_CryptSetKeyIdentifierProperty(const BLOB *key_id, DWORD pr
     typedef LONG (WINAPI *cl_t)(HANDLE);
     auto rclose = api<cl_t>("advapi32", "RegCloseKey");
     if (flags & KEYID_DELETE) {   /* the identifier with all its properties; it must exist */
-        {
-            tt::ScopedLock lk(keyid_lock);
-            auto it = g_keyids.find(k);
-            if (it == g_keyids.end()) return fail(ERROR_FILE_NOT_FOUND);
-            g_keyids.erase(it);
-        }
+        tt::ScopedLock lk(keyid_lock);
+        keyid_load_one_locked(k);
+        auto it = g_keyids.find(k);
+        if (it == g_keyids.end()) return fail(ERROR_FILE_NOT_FOUND);
+        g_keyids.erase(it);
         auto rdel = api<rd_t>("advapi32", "RegDeleteKeyW");
         if (rdel) rdel(reg_root, wsub.data());
         return TRUE;
     }
     if (!data) {   /* one property; an unknown identifier is created empty (Win11 26100) */
-        {
-            tt::ScopedLock lk(keyid_lock);
-            auto &props = g_keyids[k];
-            if (keyid_corrupt(props)) return fail(E_FILE_ERROR);
-            for (size_t i = 0; i < props.size(); i++)
-                if (props[i].id == prop_id) { props.erase(props.begin() + (long)i); break; }
-        }
+        tt::ScopedLock lk(keyid_lock);
+        keyid_load_one_locked(k);
+        auto &props = g_keyids[k];
+        if (keyid_corrupt(props)) return fail(E_FILE_ERROR);
+        for (size_t i = 0; i < props.size(); i++)
+            if (props[i].id == prop_id) { props.erase(props.begin() + (long)i); break; }
         auto rcreate = api<rc_t>("advapi32", "RegCreateKeyExW");
         auto rdelv = api<rd_t>("advapi32", "RegDeleteValueW");
         if (rcreate && rdelv && rclose) {
@@ -741,6 +811,7 @@ static WINAPI BOOL tt_CryptSetKeyIdentifierProperty(const BLOB *key_id, DWORD pr
 
     {
         tt::ScopedLock lk(keyid_lock);
+        keyid_load_one_locked(k);
         auto it = g_keyids.find(k);
         if (it != g_keyids.end() && keyid_corrupt(it->second)) return fail(E_FILE_ERROR);
         auto &props = g_keyids[k];
@@ -751,17 +822,17 @@ static WINAPI BOOL tt_CryptSetKeyIdentifierProperty(const BLOB *key_id, DWORD pr
             break;
         }
         props.push_back({ prop_id, payload });
-    }
-    typedef LONG (WINAPI *rs_t)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
-    auto rcreate = api<rc_t>("advapi32", "RegCreateKeyExW");
-    auto rset = api<rs_t>("advapi32", "RegSetValueExW");
-    /* handle properties (HCRYPTPROV, KEY_CONTEXT, NCRYPT_KEY_HANDLE) are process-local: never persist them */
-    bool local = prop_id == 1 || prop_id == 5 || prop_id == 78 || prop_id == 79;
-    if (!local && rcreate && rset && rclose) {
-        HANDLE hk = nullptr;
-        if (rcreate(reg_root, wsub.data(), 0, nullptr, 0, 0x20006, nullptr, &hk, nullptr) == 0 && hk) {
-            rset(hk, wval.data(), 0, 3 /* REG_BINARY */, payload.empty() ? (const BYTE *)"" : payload.data(), (DWORD)payload.size());
-            rclose(hk);
+        typedef LONG (WINAPI *rs_t)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
+        auto rcreate = api<rc_t>("advapi32", "RegCreateKeyExW");
+        auto rset = api<rs_t>("advapi32", "RegSetValueExW");
+        /* handle properties (HCRYPTPROV, KEY_CONTEXT, NCRYPT_KEY_HANDLE) are process-local: never persist them */
+        bool local = prop_id == 1 || prop_id == 5 || prop_id == 78 || prop_id == 79;
+        if (!local && rcreate && rset && rclose) {
+            HANDLE hk = nullptr;
+            if (rcreate(reg_root, wsub.data(), 0, nullptr, 0, 0x20006, nullptr, &hk, nullptr) == 0 && hk) {
+                rset(hk, wval.data(), 0, 3 /* REG_BINARY */, payload.empty() ? (const BYTE *)"" : payload.data(), (DWORD)payload.size());
+                rclose(hk);
+            }
         }
     }
     return TRUE;
@@ -2112,6 +2183,7 @@ static WINAPI BOOL tt_CryptGetKeyIdentifierProperty(const BLOB *key_id, DWORD pr
     bool hit = false;
     DWORD err = ERROR_FILE_NOT_FOUND;   /* no such identifier (Win11 26100) */
     pthread_mutex_lock(&keyid_lock);
+    keyid_load_one_locked(k);
     auto it = g_keyids.find(k);
     if (it != g_keyids.end()) {
         err = keyid_corrupt(it->second) ? E_FILE_ERROR : E_NOT_FOUND;
@@ -2156,11 +2228,13 @@ static WINAPI BOOL tt_CryptEnumKeyIdentifierProperties(const BLOB *key_id, DWORD
         if (!prop_id || !sel.empty()) snap.emplace_back(hex, std::move(sel));
     };
     if (key_id) {
+        keyid_load_one_locked(one);
         auto it = g_keyids.find(one);
         DWORD err = it == g_keyids.end() ? ERROR_FILE_NOT_FOUND : keyid_corrupt(it->second) ? E_FILE_ERROR : 0;
         if (err) { pthread_mutex_unlock(&keyid_lock); return fail(err); }
         take(it->first.second, it->second);
     } else {
+        keyid_load_all_locked(one.first);
         for (const auto &e : g_keyids)
             if (e.first.first == one.first && !keyid_corrupt(e.second)) take(e.first.second, e.second);
     }

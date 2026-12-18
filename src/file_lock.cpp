@@ -562,8 +562,16 @@ static BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, bool wai
     tt::Ref o = lock_target(h);
     if (!o) return FALSE;
     if (off && len > 0 - off) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* wraps around */
+    if (ov && !tt_mem_writable(ov, sizeof(*ov))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     struct stat st;
     if (fstat(o->u.file.fd, &st)) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
+    bool ov_started = false;
+    if (ov && wait && o->u.file.overlapped) {
+        tt_overlapped_start(ov);
+        ov->InternalHigh = 0;
+        __atomic_store_n(&ov->Internal, (ULONG_PTR)0x103 /* STATUS_PENDING */, __ATOMIC_RELEASE);
+        ov_started = true;
+    }
     hint_ensure_init();
     fl_lock();
     tt_flocks *l = o->u.file.locks;
@@ -607,11 +615,6 @@ static BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, bool wai
             lk_wait *w = new lk_wait{ l, o.get(), ov, nt ? *nt : lk_nt{}, off, len, excl, key, me ? me->serial : 0, me_obj, false, false };
             if (w->nt.ev) __atomic_add_fetch(&w->nt.ev->refs, 1, __ATOMIC_ACQ_REL);
             __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
-            if (ov) {
-                tt_overlapped_start(ov);
-                ov->InternalHigh = 0;
-                __atomic_store_n(&ov->Internal, (ULONG_PTR)0x103 /* STATUS_PENDING */, __ATOMIC_RELEASE);
-            }
             flocks_waits.push_back(w);
             __atomic_store_n(&flocks_nwaits, (int)flocks_waits.size(), __ATOMIC_RELEASE);
             fl_unlock();
@@ -645,7 +648,7 @@ static BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, bool wai
         else fl_pause();                                    /* another process: no wakeup, poll */
     }
     fl_unlock();
-    if (ov) { tt_overlapped_start(ov); tt_overlapped_complete(o.get(), ov, 0, 0, true); }   /* event, completion port */
+    if (ov) { if (!ov_started) tt_overlapped_start(ov); tt_overlapped_complete(o.get(), ov, 0, 0, true); }   /* event, completion port */
     else if (nt) nt_lock_complete(o.get(), *nt, 0, tt_thread_has_teb() ? tt_current() : nullptr, true);
     return TRUE;
 }
@@ -725,6 +728,7 @@ static void overlapped_done(OVERLAPPED *o)
 static WINAPI BOOL tt_LockFileEx(HANDLE h, DWORD flags, DWORD reserved, DWORD nlo, DWORD nhi, OVERLAPPED *o)
 {
     if (!o || reserved || (flags & ~3u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_mem_writable(o, sizeof(*o))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     static void *s_ntlf;
     if (void *fn = tt_ntdll_hooked(&s_ntlf, "NtLockFile"))
         return lock_file_via_nt(fn, h, u64(o->Offset, o->OffsetHigh), u64(nlo, nhi), flags & 2, !(flags & 1), o);
@@ -733,6 +737,7 @@ static WINAPI BOOL tt_LockFileEx(HANDLE h, DWORD flags, DWORD reserved, DWORD nl
 static WINAPI BOOL tt_UnlockFileEx(HANDLE h, DWORD reserved, DWORD nlo, DWORD nhi, OVERLAPPED *o)
 {
     if (!o || reserved) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_mem_writable(o, sizeof(*o))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     static void *s_ntuf;
     if (void *fn = tt_ntdll_hooked(&s_ntuf, "NtUnlockFile")) {
         BOOL ok = unlock_file_via_nt(fn, h, u64(o->Offset, o->OffsetHigh), u64(nlo, nhi), o);

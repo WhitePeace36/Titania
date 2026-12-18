@@ -646,8 +646,8 @@ struct FillLockBytes final : IFillLockBytes_, ILockBytes {
         return (ULONG)r;
     }
     /* The array is a program's object and may call back into this one from WriteAt: it is written without the
-     * lock. Appends are serialised by their own lock, so the mark read before the write is still the end after it. */
-    pthread_mutex_t append_lock = PTHREAD_MUTEX_INITIALIZER;
+     * lock. Appends are serialised by a recursive lock so re-entrant WriteAt -> FillAppend never self-deadlocks. */
+    pthread_mutex_t append_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
     HRESULT WINAPI FillAppend(const void *pv, ULONG cb, ULONG *written) override
     {
         if (written) *written = 0;
@@ -667,7 +667,7 @@ struct FillLockBytes final : IFillLockBytes_, ILockBytes {
             if (put > cb) put = cb;   /* a foreign array's count is not trusted */
             {
                 tt::ScopedLock l(lock);
-                high = off + put;
+                if (off + put > high) high = off + put;
             }
         }
         if (written) *written = put;

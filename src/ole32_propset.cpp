@@ -219,6 +219,56 @@ HRESULT pv_clear(PV *p)
     return S_OK;
 }
 
+bool pv_probe_readable(const PV &s, int depth = 0);
+bool elem_probe_readable(USHORT vt, const void *s, int depth = 0)
+{
+    if (depth > 8) return false;
+    switch (vt) {
+    case VT_LPSTR: {
+        const char *x = *(char *const *)s;
+        size_t n = 0;
+        return !x || tt_safe_cstrnlen(x, 0x100000, &n);
+    }
+    case VT_LPWSTR: case VT_BSTR: {
+        const WCHAR *x = *(WCHAR *const *)s;
+        size_t n = 0;
+        return !x || tt_safe_cwcsnlen(x, 0x100000, &n);
+    }
+    case VT_CF_: {
+        const CLIPDATA_ *c = (const CLIPDATA_ *)s;
+        return !c->pClipData || c->cbSize <= 4 || tt_mem_readable(c->pClipData, c->cbSize - 4);
+    }
+    case VT_VARIANT: return pv_probe_readable(*(const PV *)s, depth + 1);
+    default: return true;
+    }
+}
+bool pv_probe_readable(const PV &s, int depth)
+{
+    if (depth > 8) return false;
+    USHORT vt = s.vt;
+    if (vt & VT_VECTOR) {
+        USHORT b = vt & (USHORT)~VT_VECTOR;
+        size_t es = elem_size(b);
+        if (!es) return true;
+        if (s.ca.n && s.ca.p) {
+            size_t total = 0;
+            if (!tt::checked_mul((size_t)s.ca.n, es, &total) || total > (size_t)PTRDIFF_MAX / 2 || !tt_mem_readable(s.ca.p, total))
+                return false;
+            for (ULONG i = 0; i < s.ca.n; i++)
+                if (!elem_probe_readable(b, (const uint8_t *)s.ca.p + i * es, depth + 1)) return false;
+        }
+        return true;
+    }
+    switch (vt) {
+    case VT_LPSTR: case VT_LPWSTR: case VT_BSTR: return elem_probe_readable(vt, &s.pszVal, depth);
+    case VT_CLSID: return !s.puuid || tt_mem_readable(s.puuid, 16);
+    case VT_BLOB: case 70: return !s.blob.cb || !s.blob.p || tt_mem_readable(s.blob.p, s.blob.cb);
+    case VT_CF_:
+        if (!s.pclipdata) return true;
+        return tt_mem_readable(s.pclipdata, sizeof(CLIPDATA_)) && elem_probe_readable(VT_CF_, s.pclipdata, depth);
+    default: return true;
+    }
+}
 HRESULT pv_copy(PV *d, const PV *s);
 HRESULT elem_copy(USHORT vt, void *d, const void *s)
 {
@@ -837,106 +887,181 @@ public:
         dirty = true;
         return (flags & PROPSETFLAG_UNBUFFERED) ? save() : S_OK;
     }
-    bool find_name(const WCHAR *w, ULONG *id)
+    struct StagedSpec {
+        ULONG kind = 0;
+        ULONG propid = 0;
+        bool has_name = false;
+        ustr name;
+    };
+    static HRESULT stage_specs(ULONG n, const PROPSPEC_ *spec, std::vector<StagedSpec> &out)
     {
-        ustr n = wz(w);
+        if (n > 0x100000u) return E_OUTOFMEMORY;
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)n, sizeof(PROPSPEC_), &bytes) || !tt_mem_readable(spec, bytes))
+            return E_POINTER;
+        out.resize(n);
+        for (ULONG i = 0; i < n; i++) {
+            PROPSPEC_ ps{};
+            memcpy(&ps, &spec[i], sizeof ps);
+            out[i].kind = ps.ulKind;
+            if (ps.ulKind == PRSPEC_PROPID) {
+                out[i].propid = ps.propid;
+            } else if (ps.ulKind == PRSPEC_LPWSTR && ps.lpwstr) {
+                size_t wlen = 0;
+                if (!tt_safe_cwcsnlen(ps.lpwstr, 0x10000, &wlen)) return E_POINTER;
+                out[i].has_name = true;
+                out[i].name.resize(wlen);
+                for (size_t k = 0; k < wlen; k++) out[i].name[k] = (char16_t)ps.lpwstr[k];
+            }
+        }
+        return S_OK;
+    }
+    bool find_name_u(const ustr &n, ULONG *id)
+    {
         for (auto &x : names) {
-            bool eq = (flags & PROPSETFLAG_CASE_SENSITIVE) ? x.second == n : !cfb::name_cmp(x.second, n) ;
+            bool eq = (flags & PROPSETFLAG_CASE_SENSITIVE) ? x.second == n : !cfb::name_cmp(x.second, n);
             if (eq) { *id = x.first; return true; }
         }
         return false;
     }
+    bool find_name(const WCHAR *w, ULONG *id) { return find_name_u(wz(w), id); }
 
     HRESULT WINAPI ReadMultiple(ULONG n, const PROPSPEC_ *spec, PV *out) override
     {
         if (!n) return S_FALSE;
         if (!spec || !out) return E_INVALIDARG;
+        if (n > 0x100000u) return E_OUTOFMEMORY;
+        size_t ob = 0;
+        if (!tt::checked_mul((size_t)n, sizeof(PV), &ob) || !tt_mem_writable(out, ob)) return E_POINTER;
+        std::vector<StagedSpec> specs;
+        HRESULT shr = stage_specs(n, spec, specs);
+        if (shr < 0) return shr;
         /* the dictionary and an empty name cannot be read (Win11 26100) */
         for (ULONG i = 0; i < n; i++)
-            if ((spec[i].ulKind == PRSPEC_PROPID && spec[i].propid == PID_DICTIONARY) ||
-                (spec[i].ulKind == PRSPEC_LPWSTR && spec[i].lpwstr && !spec[i].lpwstr[0]))
+            if ((specs[i].kind == PRSPEC_PROPID && specs[i].propid == PID_DICTIONARY) ||
+                (specs[i].kind == PRSPEC_LPWSTR && specs[i].has_name && specs[i].name.empty()))
                 return cfb::STG_E_INVALIDPARAMETER;
-        tt::ScopedLock l(lock);
-        if (reverted()) return cfb::STG_E_REVERTED;
+        std::vector<PV> staged_out(n);
         bool any = false;
-        for (ULONG i = 0; i < n; i++) {
-            memset(&out[i], 0, sizeof out[i]);
-            ULONG id;
-            if (spec[i].ulKind == PRSPEC_LPWSTR) { if (!spec[i].lpwstr || !find_name(spec[i].lpwstr, &id)) continue; }
-            else if (spec[i].ulKind == PRSPEC_PROPID) id = spec[i].propid;
-            else { for (ULONG k = 0; k < i; k++) pv_clear(&out[k]); return E_INVALIDARG; }
-            if (id == PID_CODEPAGE) { out[i].vt = VT_I2; out[i].iVal = (short)cp; any = true; continue; }
-            if (id == PID_LOCALE && have_locale) { out[i].vt = VT_UI4; out[i].ulVal = locale; any = true; continue; }
-            auto it = props.find(id);
-            if (it == props.end()) continue;
-            HRESULT hr = pv_copy(&out[i], &it->second);
-            if (hr < 0) { for (ULONG k = 0; k < i; k++) pv_clear(&out[k]); return hr; }
-            any = true;
+        HRESULT hr = S_OK;
+        {
+            tt::ScopedLock l(lock);
+            if (reverted()) return cfb::STG_E_REVERTED;
+            for (ULONG i = 0; i < n; i++) {
+                ULONG id;
+                if (specs[i].kind == PRSPEC_LPWSTR) { if (!specs[i].has_name || !find_name_u(specs[i].name, &id)) continue; }
+                else if (specs[i].kind == PRSPEC_PROPID) id = specs[i].propid;
+                else { hr = E_INVALIDARG; break; }
+                if (id == PID_CODEPAGE) { staged_out[i].vt = VT_I2; staged_out[i].iVal = (short)cp; any = true; continue; }
+                if (id == PID_LOCALE && have_locale) { staged_out[i].vt = VT_UI4; staged_out[i].ulVal = locale; any = true; continue; }
+                auto it = props.find(id);
+                if (it == props.end()) continue;
+                hr = pv_copy(&staged_out[i], &it->second);
+                if (hr < 0) break;
+                any = true;
+            }
         }
+        if (hr < 0) {
+            for (ULONG i = 0; i < n; i++) pv_clear(&staged_out[i]);
+            return hr;
+        }
+        for (ULONG i = 0; i < n; i++) out[i] = staged_out[i];
         return any ? S_OK : S_FALSE;
     }
     HRESULT WINAPI WriteMultiple(ULONG n, const PROPSPEC_ *spec, const PV *in, ULONG first) override
     {
         if (!n) return S_OK;
         if (!spec || !in) return E_INVALIDARG;
-        tt::ScopedLock l(lock);
-        if (reverted()) return cfb::STG_E_REVERTED;
-        if (!writable()) return cfb::STG_E_ACCESSDENIED;
-        /* validate every entry first: Windows writes nothing when one of them is bad (Win11 26100) */
-        bool grows = false;   /* an earlier entry of this call adds a property */
-        for (int pass = 0; pass < 2; pass++)
-            for (ULONG i = 0; i < n; i++) {
-                ULONG id;
-                if (spec[i].ulKind == PRSPEC_LPWSTR) {
-                    if (!spec[i].lpwstr) return E_INVALIDARG;
-                    if (!find_name(spec[i].lpwstr, &id)) {
-                        if (first < PID_FIRST_USABLE || first >= PID_LOCALE) return cfb::STG_E_INVALIDPARAMETER;
-                        if (!pass) id = PID_FIRST_USABLE;   /* a new name gets an ordinary ID */
-                        else {
-                            for (id = first; id < PID_LOCALE && (props.count(id) || names.count(id)); id++) {}
-                            if (id >= PID_LOCALE) return cfb::STG_E_INVALIDPARAMETER;
-                            names[id] = wz(spec[i].lpwstr);
-                        }
-                    }
-                } else if (spec[i].ulKind == PRSPEC_PROPID) id = spec[i].propid;
-                else return E_INVALIDARG;
-                PV v = in[i], ref;
-                if (byref_value(v, &ref)) v = ref;
-                if (id == PID_DICTIONARY || id == PID_BEHAVIOR || id == PID_ILLEGAL || id == PID_MODIFY_TIME || id == PID_SECURITY)
-                    return cfb::STG_E_INVALIDPARAMETER;
-                if (id == PID_CODEPAGE) {
-                    if (!pass && (v.vt != VT_I2 || grows || !props.empty() || !names.empty())) return cfb::STG_E_INVALIDPARAMETER;
-                    if (pass) cp = (USHORT)v.iVal;
-                    continue;
-                }
-                if (id == PID_LOCALE) {
-                    if (!pass && (v.vt != VT_UI4 || grows || !props.empty())) return cfb::STG_E_INVALIDPARAMETER;
-                    if (pass) { locale = v.ulVal; have_locale = true; }
-                    continue;
-                }
-                if (!vt_ok(v.vt)) return cfb::STG_E_INVALIDPARAMETER;
-                grows = true;
-                if (!pass) continue;
-                PV c;
-                HRESULT hr = pv_copy(&c, &v);
-                if (hr < 0) return hr;
-                auto it = props.find(id);
-                if (it != props.end()) pv_clear(&it->second);
-                props[id] = c;
+        if (n > 0x100000u) return E_OUTOFMEMORY;
+        size_t ib = 0;
+        if (!tt::checked_mul((size_t)n, sizeof(PV), &ib) || !tt_mem_readable(in, ib)) return E_POINTER;
+        std::vector<StagedSpec> specs;
+        HRESULT shr = stage_specs(n, spec, specs);
+        if (shr < 0) return shr;
+        std::vector<PV> staged_in(n);
+        std::vector<bool> staged_owned(n, false);
+        auto cleanup_staged = [&]() {
+            for (ULONG i = 0; i < n; i++) if (staged_owned[i]) { pv_clear(&staged_in[i]); staged_owned[i] = false; }
+        };
+        for (ULONG i = 0; i < n; i++) {
+            PV v{};
+            memcpy(&v, &in[i], sizeof v);
+            PV ref{};
+            if (byref_value(v, &ref)) v = ref;
+            if (!vt_ok(v.vt)) {
+                staged_in[i].vt = v.vt;   /* validated under lock after reverted/writable checks */
+                continue;
             }
-        return changed();
+            if (!pv_probe_readable(v)) { cleanup_staged(); return E_POINTER; }
+            HRESULT hr = pv_copy(&staged_in[i], &v);
+            if (hr < 0) { cleanup_staged(); return hr; }
+            staged_owned[i] = true;
+        }
+        HRESULT res = S_OK;
+        {
+            tt::ScopedLock l(lock);
+            if (reverted()) { res = cfb::STG_E_REVERTED; }
+            else if (!writable()) { res = cfb::STG_E_ACCESSDENIED; }
+            else {
+                /* validate every entry first: Windows writes nothing when one of them is bad (Win11 26100) */
+                bool grows = false;   /* an earlier entry of this call adds a property */
+                for (int pass = 0; pass < 2 && res >= 0; pass++)
+                    for (ULONG i = 0; i < n; i++) {
+                        ULONG id;
+                        if (specs[i].kind == PRSPEC_LPWSTR) {
+                            if (!specs[i].has_name) { res = E_INVALIDARG; break; }
+                            if (!find_name_u(specs[i].name, &id)) {
+                                if (first < PID_FIRST_USABLE || first >= PID_LOCALE) { res = cfb::STG_E_INVALIDPARAMETER; break; }
+                                if (!pass) id = PID_FIRST_USABLE;   /* a new name gets an ordinary ID */
+                                else {
+                                    for (id = first; id < PID_LOCALE && (props.count(id) || names.count(id)); id++) {}
+                                    if (id >= PID_LOCALE) { res = cfb::STG_E_INVALIDPARAMETER; break; }
+                                    names[id] = specs[i].name;
+                                }
+                            }
+                        } else if (specs[i].kind == PRSPEC_PROPID) id = specs[i].propid;
+                        else { res = E_INVALIDARG; break; }
+                        const PV &v = staged_in[i];
+                        if (id == PID_DICTIONARY || id == PID_BEHAVIOR || id == PID_ILLEGAL || id == PID_MODIFY_TIME || id == PID_SECURITY)
+                            { res = cfb::STG_E_INVALIDPARAMETER; break; }
+                        if (id == PID_CODEPAGE) {
+                            if (!pass && (v.vt != VT_I2 || grows || !props.empty() || !names.empty())) { res = cfb::STG_E_INVALIDPARAMETER; break; }
+                            if (pass) cp = (USHORT)v.iVal;
+                            continue;
+                        }
+                        if (id == PID_LOCALE) {
+                            if (!pass && (v.vt != VT_UI4 || grows || !props.empty())) { res = cfb::STG_E_INVALIDPARAMETER; break; }
+                            if (pass) { locale = v.ulVal; have_locale = true; }
+                            continue;
+                        }
+                        if (!vt_ok(v.vt)) { res = cfb::STG_E_INVALIDPARAMETER; break; }
+                        grows = true;
+                        if (!pass) continue;
+                        auto it = props.find(id);
+                        if (it != props.end()) pv_clear(&it->second);
+                        props[id] = staged_in[i];
+                        staged_owned[i] = false;
+                    }
+                if (res >= 0) res = changed();
+            }
+        }
+        cleanup_staged();
+        return res;
     }
     HRESULT WINAPI DeleteMultiple(ULONG n, const PROPSPEC_ *spec) override
     {
         if (!n) return S_OK;
         if (!spec) return E_INVALIDARG;
+        std::vector<StagedSpec> specs;
+        HRESULT shr = stage_specs(n, spec, specs);
+        if (shr < 0) return shr;
         tt::ScopedLock l(lock);
         if (reverted()) return cfb::STG_E_REVERTED;
         if (!writable()) return cfb::STG_E_ACCESSDENIED;
         for (ULONG i = 0; i < n; i++) {
             ULONG id;
-            if (spec[i].ulKind == PRSPEC_LPWSTR) { if (!spec[i].lpwstr) return E_INVALIDARG; if (!find_name(spec[i].lpwstr, &id)) continue; }
-            else if (spec[i].ulKind == PRSPEC_PROPID) id = spec[i].propid;
+            if (specs[i].kind == PRSPEC_LPWSTR) { if (!specs[i].has_name) return E_INVALIDARG; if (!find_name_u(specs[i].name, &id)) continue; }
+            else if (specs[i].kind == PRSPEC_PROPID) id = specs[i].propid;
             else return E_INVALIDARG;
             if (id == PID_DICTIONARY) return cfb::STG_E_INVALIDPARAMETER;
             if (id == PID_CODEPAGE) continue;   /* Win11 26100: S_OK, the code page stays */
@@ -950,6 +1075,10 @@ public:
         if (!n) return S_FALSE;
         if (!ids || !out) return E_INVALIDARG;
         if (n > 0x100000u) return E_OUTOFMEMORY;
+        size_t idb = 0, ob = 0;
+        if (!tt::checked_mul((size_t)n, sizeof(ULONG), &idb) || !tt_mem_readable(ids, idb) ||
+            !tt::checked_mul((size_t)n, sizeof(WCHAR *), &ob) || !tt_mem_writable(out, ob))
+            return E_POINTER;
         std::vector<ULONG> klist(ids, ids + n);
         std::vector<WCHAR *> res(n, nullptr);
         bool any = false;
@@ -970,12 +1099,22 @@ public:
         if (!n) return S_OK;
         if (!ids || !nm) return E_INVALIDARG;
         if (n > 0x100000u) return E_OUTOFMEMORY;
+        size_t idb = 0, nmb = 0;
+        if (!tt::checked_mul((size_t)n, sizeof(ULONG), &idb) || !tt_mem_readable(ids, idb) ||
+            !tt::checked_mul((size_t)n, sizeof(WCHAR *), &nmb) || !tt_mem_readable(nm, nmb))
+            return E_POINTER;
         std::vector<ULONG> klist(ids, ids + n);
         std::vector<cfb::ustr> nlist(n);
         std::vector<bool> has_nm(n, false);
         for (ULONG i = 0; i < n; i++) {
             if (klist[i] == PID_DICTIONARY) continue;
-            if (nm[i]) { has_nm[i] = true; nlist[i] = wz(nm[i]); }
+            if (nm[i]) {
+                size_t wlen = 0;
+                if (!tt_safe_cwcsnlen(nm[i], 0x10000, &wlen)) return E_POINTER;
+                has_nm[i] = true;
+                nlist[i].resize(wlen);
+                for (size_t k = 0; k < wlen; k++) nlist[i][k] = (char16_t)nm[i][k];
+            }
         }
         tt::ScopedLock l(lock);
         if (reverted()) return cfb::STG_E_REVERTED;
@@ -984,7 +1123,7 @@ public:
             if (klist[i] == PID_DICTIONARY) continue;   /* skipped, S_OK (Win11 26100) */
             if (klist[i] == PID_CODEPAGE || klist[i] >= PID_LOCALE || !has_nm[i]) return cfb::STG_E_INVALIDPARAMETER;
             ULONG other;
-            if (find_name((const WCHAR *)nlist[i].c_str(), &other) && other != klist[i]) return cfb::STG_E_INVALIDPARAMETER;
+            if (find_name_u(nlist[i], &other) && other != klist[i]) return cfb::STG_E_INVALIDPARAMETER;
             names[klist[i]] = nlist[i];
         }
         return changed();
@@ -994,6 +1133,8 @@ public:
         if (!n) return S_OK;
         if (!ids) return E_INVALIDARG;
         if (n > 0x100000u) return E_OUTOFMEMORY;
+        size_t idb = 0;
+        if (!tt::checked_mul((size_t)n, sizeof(ULONG), &idb) || !tt_mem_readable(ids, idb)) return E_POINTER;
         std::vector<ULONG> klist(ids, ids + n);
         tt::ScopedLock l(lock);
         if (reverted()) return cfb::STG_E_REVERTED;
@@ -1004,10 +1145,13 @@ public:
     HRESULT WINAPI Commit(DWORD f) override
     {
         if (f & ~0xFu) return cfb::STG_E_INVALIDFLAG;
-        tt::ScopedLock l(lock);
-        if (reverted()) return cfb::STG_E_REVERTED;
-        if (!writable()) return cfb::STG_E_ACCESSDENIED;   /* opened for reading (Win11 26100) */
-        HRESULT hr = dirty ? save() : S_OK;
+        HRESULT hr = S_OK;
+        {
+            tt::ScopedLock l(lock);
+            if (reverted()) return cfb::STG_E_REVERTED;
+            if (!writable()) return cfb::STG_E_ACCESSDENIED;   /* opened for reading (Win11 26100) */
+            hr = dirty ? save() : S_OK;
+        }
         if (hr >= 0 && holder) hr = holder->Commit(f);
         return hr;
     }
@@ -1022,15 +1166,19 @@ public:
     HRESULT WINAPI Enum(IEnumSTATPROPSTG_ **out) override
     {
         if (!out) return E_INVALIDARG;
+        if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
-        tt::ScopedLock l(lock);
-        if (reverted()) return cfb::STG_E_REVERTED;
-        PropEnum *e = new (std::nothrow) PropEnum();
-        if (!e) return E_OUTOFMEMORY;
-        e->items = std::make_shared<std::vector<PropEnum::Item>>();
-        for (auto &p : props) {
-            auto it = names.find(p.first);
-            e->items->push_back({ it == names.end() ? ustr() : it->second, it != names.end(), p.first, p.second.vt });
+        PropEnum *e = nullptr;
+        {
+            tt::ScopedLock l(lock);
+            if (reverted()) return cfb::STG_E_REVERTED;
+            e = new (std::nothrow) PropEnum();
+            if (!e) return E_OUTOFMEMORY;
+            e->items = std::make_shared<std::vector<PropEnum::Item>>();
+            for (auto &p : props) {
+                auto it = names.find(p.first);
+                e->items->push_back({ it == names.end() ? ustr() : it->second, it != names.end(), p.first, p.second.vt });
+            }
         }
         *out = e;
         return S_OK;
@@ -1038,15 +1186,19 @@ public:
     HRESULT WINAPI SetTimes(const FILETIME_ *, const FILETIME_ *, const FILETIME_ *) override { return S_OK; }
     HRESULT WINAPI SetClass(const GUID &c) override
     {
+        const GUID *pc = tt_refiid_ptr(c);
+        if (!pc || !tt_mem_readable(pc, sizeof(GUID))) return E_POINTER;
+        GUID g{}; memcpy(&g, pc, sizeof g);
         tt::ScopedLock l(lock);
         if (reverted()) return cfb::STG_E_REVERTED;
         if (!writable()) return cfb::STG_E_ACCESSDENIED;
-        clsid = c;
+        clsid = g;
         return changed();
     }
     HRESULT WINAPI Stat(STATPROPSETSTG_ *st) override
     {
         if (!st) return E_INVALIDARG;
+        if (!tt_mem_writable(st, sizeof(*st))) return E_POINTER;
         STATPROPSETSTG_ local = {};
         {
             tt::ScopedLock l(lock);
