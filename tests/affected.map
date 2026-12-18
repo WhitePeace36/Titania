@@ -4045,3 +4045,8 @@ src/comdlg.cpp            ^(filedlg|dialog|wave_1189_shell_com_100)\b
 src/shdocvw.cpp           ^(p2_web_436|wave_1189_shell_com_100)\b
 src/shell_ext.cpp         ^(shelldefaults|shfileop|wave_1189_shell_com_100)\b
 src/p2_launcher_ui_classes.cpp ^(p2_1_launcher_ui_classes_484|wave_1189_shell_com_100)\b
+# wave_1194: UI Automation 100% COM closure (125/125 interfaces, Element2..9, Automation2..6, all 34 patterns, ProxyFactoryMapping/Entry, EventHandlerGroup)
+tests/wave_1194_uia_com_100.c ^wave_1194_uia_com_100\b
+src/uiautomation.cpp      ^(propsys|winrt_uia_616|wave_856|wave_873|wave_1146_sweep95_re_comctl_uia_ktm_ole|wave_1194_uia_com_100)\b
+src/uia_com_ifaces.inc    ^(propsys|winrt_uia_616|wave_1146_sweep95_re_comctl_uia_ktm_ole|wave_1194_uia_com_100)\b
+src/uia_patterns.inc      ^(propsys|winrt_uia_616|wave_1146_sweep95_re_comctl_uia_ktm_ole|wave_1194_uia_com_100)\b

@@ -107,6 +107,7 @@ constexpr int EVT_AsyncContentLoaded        = 20006;
 constexpr int EVT_TextEdit_TextChanged      = 20032;
 constexpr int EVT_Changes                   = 20034;
 constexpr int EVT_Notification              = 20035;
+constexpr int EVT_ActiveTextPositionChanged = 20036;
 
 /* Common Control Type IDs */
 constexpr int CT_Button      = 50000;
@@ -651,6 +652,11 @@ struct IUIAutomation2_ : IUIAutomation_ {
     virtual HRESULT WINAPI put_TransactionTimeout(DWORD timeout) = 0;
 };
 
+#include "uia_com_ifaces.inc"
+
+static IUIAutomationTextRange_ *make_com_text_range(ITextRangeProvider_ *p, bool is_v8);
+static HRESULT wrap_pattern_provider(int pid, IUnknown *prov_pat, bool is_v8, IUnknown **out);
+
 struct IClassFactory_uia_ : IUnknown {
     virtual HRESULT WINAPI CreateInstance(IUnknown *pUnkOuter, const GUID &riid, void **ppvObject) = 0;
     virtual HRESULT WINAPI LockServer(BOOL fLock) = 0;
@@ -1104,7 +1110,19 @@ struct UiaEventSub {
     IUIAutomationPropertyChangedEventHandler_ *com_prop_handler = nullptr;
     IUIAutomationStructureChangedEventHandler_ *com_struct_handler = nullptr;
     IUIAutomationFocusChangedEventHandler_ *com_focus_handler = nullptr;
+    IUIAutomationTextEditTextChangedEventHandler_ *com_textedit_handler = nullptr;
+    IUIAutomationChangesEventHandler_ *com_changes_handler = nullptr;
+    IUIAutomationNotificationEventHandler_ *com_notif_handler = nullptr;
+    IUIAutomationActiveTextPositionChangedEventHandler_ *com_activetext_handler = nullptr;
+    int textedit_change_type = 0;
+    std::vector<int> change_types;
+    bool is_v8_sub = false;
 
+    bool has_com_handler() const
+    {
+        return com_ev_handler || com_prop_handler || com_struct_handler || com_focus_handler ||
+               com_textedit_handler || com_changes_handler || com_notif_handler || com_activetext_handler;
+    }
     void add_ref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     void release()
     {
@@ -1114,6 +1132,10 @@ struct UiaEventSub {
             if (com_prop_handler) com_prop_handler->Release();
             if (com_struct_handler) com_struct_handler->Release();
             if (com_focus_handler) com_focus_handler->Release();
+            if (com_textedit_handler) com_textedit_handler->Release();
+            if (com_changes_handler) com_changes_handler->Release();
+            if (com_notif_handler) com_notif_handler->Release();
+            if (com_activetext_handler) com_activetext_handler->Release();
             delete this;
         }
     }
@@ -2777,7 +2799,8 @@ void query_provider_runtime_id(IRawElementProviderSimple_ *prov, std::vector<int
 
 void dispatch_uia_event(IRawElementProviderSimple_ *provider, int event_id, int prop_id,
                         UiaEventArgs_ *args, const VARIANT *new_prop_val,
-                        int struct_change_type, const int *rt_ids, int rt_len)
+                        int struct_change_type, const int *rt_ids, int rt_len,
+                        ITextRangeProvider_ *active_tr = nullptr)
 {
     if (__atomic_load_n(&g_event_listener_count, __ATOMIC_ACQUIRE) <= 0) return;
 
@@ -2901,8 +2924,34 @@ void dispatch_uia_event(IRawElementProviderSimple_ *provider, int event_id, int 
             if (el) el->Release();
         }
         if (sub->com_focus_handler) {
-            IUIAutomationElement_ *el = sender_node ? make_com_element_from_node(sender_node) : nullptr;
+            IUIAutomationElement_ *el = sender_node ? make_com_element_from_node(sender_node, sub->is_v8_sub) : nullptr;
             sub->com_focus_handler->HandleFocusChangedEvent(el);
+            if (el) el->Release();
+        }
+        if (sub->com_textedit_handler && args && args->Type == EvArgs_TextEditTextChanged) {
+            auto *ta = reinterpret_cast<UiaTextEditTextChangedEventArgs_ *>(args);
+            IUIAutomationElement_ *el = sender_node ? make_com_element_from_node(sender_node, sub->is_v8_sub) : nullptr;
+            sub->com_textedit_handler->HandleTextEditTextChangedEvent(el, ta->TextEditChangeType, ta->pTextChange);
+            if (el) el->Release();
+        }
+        if (sub->com_changes_handler && args && args->Type == EvArgs_Changes) {
+            auto *ca = reinterpret_cast<UiaChangesEventArgs_ *>(args);
+            IUIAutomationElement_ *el = sender_node ? make_com_element_from_node(sender_node, sub->is_v8_sub) : nullptr;
+            sub->com_changes_handler->HandleChangesEvent(el, ca->pUiaChanges, ca->EventIdCount);
+            if (el) el->Release();
+        }
+        if (sub->com_notif_handler && args && args->Type == EvArgs_Notification) {
+            auto *na = reinterpret_cast<UiaNotificationEventArgs_ *>(args);
+            IUIAutomationElement_ *el = sender_node ? make_com_element_from_node(sender_node, sub->is_v8_sub) : nullptr;
+            sub->com_notif_handler->HandleNotificationEvent(el, na->NotificationKind, na->NotificationProcessing,
+                                                            na->DisplayString, na->ActivityId);
+            if (el) el->Release();
+        }
+        if (sub->com_activetext_handler) {
+            IUIAutomationElement_ *el = sender_node ? make_com_element_from_node(sender_node, sub->is_v8_sub) : nullptr;
+            IUIAutomationTextRange_ *tr = active_tr ? tt_uia::make_com_text_range(active_tr, sub->is_v8_sub) : nullptr;
+            sub->com_activetext_handler->HandleActiveTextPositionChangedEvent(el, tr);
+            if (tr) tr->Release();
             if (el) el->Release();
         }
         sub->release();
@@ -2998,7 +3047,7 @@ static WINAPI void uia_win_event_proc(HANDLE, DWORD ev, HWND hwnd, LONG obj, LON
     for (const auto &kv : g_events) {
         UiaEventSub *s = kv.second;
         if (!s) continue;
-        if (s->com_ev_handler || s->com_prop_handler || s->com_struct_handler || s->com_focus_handler) {
+        if (s->has_com_handler()) {
             s->add_ref();
             subs.push_back(s);
         }
@@ -3465,7 +3514,9 @@ static bool is_element_array_prop(int pid)
     }
 }
 
-class ComElement final : public tt::Com<ComElement, IUIAutomationElement2_> {
+static UiaNode *acquire_node_from_com_element(IUIAutomationElement_ *el);
+
+class ComElement final : public tt::Com<ComElement, IUIAutomationElement9_> {
     void *hnode_ = nullptr;
     bool is_v8_ = false;
 
@@ -3556,8 +3607,14 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-        if (is_v8_) return qi(iid, out, { &IID_IUIAutomationElement_, &IID_IUIAutomationElement2_ });
-        return qi(iid, out, { &IID_IUIAutomationElement_ });
+        HRESULT hr = is_v8_
+            ? qi(iid, out, { &IID_IUIAutomationElement_, &IID_IUIAutomationElement2_,
+                             &IID_IUIAutomationElement3_, &IID_IUIAutomationElement4_,
+                             &IID_IUIAutomationElement5_, &IID_IUIAutomationElement6_,
+                             &IID_IUIAutomationElement7_, &IID_IUIAutomationElement8_,
+                             &IID_IUIAutomationElement9_ })
+            : qi(iid, out, { &IID_IUIAutomationElement_ });
+        return hr == E_NOINTERFACE ? tt_com_qi_ftm(this, iid, out) : hr;
     }
     HRESULT WINAPI SetFocus() override
     {
@@ -3688,9 +3745,11 @@ public:
         snapshot_node_provider(n, &prov, &h, &disc);
         n->Release();
         if (disc || !prov) { if (prov) prov->Release(); return disc ? UIA_E_ELEMENTNOTAVAILABLE_ : S_OK; }
-        HRESULT hr = prov->GetPatternProvider(pid, p);
+        IUnknown *prov_pat = nullptr;
+        HRESULT hr = prov->GetPatternProvider(pid, &prov_pat);
         prov->Release();
-        return hr;
+        if (hr != S_OK || !prov_pat) return hr;
+        return tt_uia::wrap_pattern_provider(pid, prov_pat, is_v8_, p);
     }
     HRESULT WINAPI GetCachedPattern(int pid, IUnknown **p) override { return GetCurrentPattern(pid, p); }
     HRESULT WINAPI GetCachedParent(IUIAutomationElement_ **p) override
@@ -3848,6 +3907,144 @@ public:
         return get_elem_array_prop(30148 /* UIA_FlowsFromPropertyId */, r);
     }
     HRESULT WINAPI get_CachedFlowsFrom(IUIAutomationElementArray_ **r) override { return get_CurrentFlowsFrom(r); }
+    /* IUIAutomationElement3 methods */
+    HRESULT WINAPI ShowContextMenu() override
+    {
+        UiaNode *n = acquire_node(hnode_);
+        if (!n) return UIA_E_ELEMENTNOTAVAILABLE_;
+        IRawElementProviderSimple_ *p = nullptr;
+        HWND h = nullptr;
+        bool disc = false;
+        snapshot_node_provider(n, &p, &h, &disc);
+        n->Release();
+        if (disc) { if (p) p->Release(); return UIA_E_ELEMENTNOTAVAILABLE_; }
+        HRESULT hr = UIA_E_NOTSUPPORTED_;
+        if (p) {
+            IRawElementProviderSimple2_ *p2 = nullptr;
+            if (p->QueryInterface(IID_IRawElementProviderSimple2_, (void **)&p2) == S_OK && p2) {
+                hr = p2->ShowContextMenu();
+                p2->Release();
+            }
+            p->Release();
+        }
+        return hr;
+    }
+    HRESULT WINAPI get_CurrentIsPeripheral(BOOL *r) override { return get_bool_prop(30150, r, FALSE); }
+    HRESULT WINAPI get_CachedIsPeripheral(BOOL *r) override { return get_CurrentIsPeripheral(r); }
+    /* IUIAutomationElement4 methods */
+    HRESULT WINAPI get_CurrentPositionInSet(int *r) override { return get_int_prop(30152, r, 0); }
+    HRESULT WINAPI get_CurrentSizeOfSet(int *r) override { return get_int_prop(30153, r, 0); }
+    HRESULT WINAPI get_CurrentLevel(int *r) override { return get_int_prop(30154, r, 0); }
+    HRESULT WINAPI get_CurrentAnnotationTypes(SAFEARRAY **r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof *r)) return E_POINTER;
+        *r = nullptr;
+        VARIANT v = {};
+        HRESULT hr = tt_UiaGetPropertyValue(hnode_, 30155, &v);
+        if (hr < 0) return hr;
+        if (v.vt == (VARTYPE)(VT_ARRAY | VT_I4) && v.parray) {
+            *r = v.parray;
+            return S_OK;
+        }
+        tt_VariantClear(&v);
+        *r = sa_create_vec(VT_I4, 0, 0);
+        return *r ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT WINAPI get_CurrentAnnotationObjects(IUIAutomationElementArray_ **r) override { return get_elem_array_prop(30156, r); }
+    HRESULT WINAPI get_CachedPositionInSet(int *r) override { return get_CurrentPositionInSet(r); }
+    HRESULT WINAPI get_CachedSizeOfSet(int *r) override { return get_CurrentSizeOfSet(r); }
+    HRESULT WINAPI get_CachedLevel(int *r) override { return get_CurrentLevel(r); }
+    HRESULT WINAPI get_CachedAnnotationTypes(SAFEARRAY **r) override { return get_CurrentAnnotationTypes(r); }
+    HRESULT WINAPI get_CachedAnnotationObjects(IUIAutomationElementArray_ **r) override { return get_CurrentAnnotationObjects(r); }
+    /* IUIAutomationElement5 methods */
+    HRESULT WINAPI get_CurrentLandmarkType(int *r) override { return get_int_prop(30157, r, 0); }
+    HRESULT WINAPI get_CurrentLocalizedLandmarkType(BSTR *r) override { return get_bstr_prop(30158, r); }
+    HRESULT WINAPI get_CachedLandmarkType(int *r) override { return get_CurrentLandmarkType(r); }
+    HRESULT WINAPI get_CachedLocalizedLandmarkType(BSTR *r) override { return get_CurrentLocalizedLandmarkType(r); }
+    /* IUIAutomationElement6 methods */
+    HRESULT WINAPI get_CurrentFullDescription(BSTR *r) override { return get_bstr_prop(30159, r); }
+    HRESULT WINAPI get_CachedFullDescription(BSTR *r) override { return get_CurrentFullDescription(r); }
+    /* IUIAutomationElement7 methods */
+    HRESULT WINAPI FindFirstWithOptions(int scope, IUIAutomationCondition_ *cond, int traversalOptions,
+                                        IUIAutomationElement_ *root, IUIAutomationElement_ **found) override
+    {
+        if (!found || !tt_mem_writable(found, sizeof *found)) return E_POINTER;
+        *found = nullptr;
+        if (!cond) return E_INVALIDARG;
+        void *start = hnode_;
+        UiaNode *root_n = root ? acquire_node_from_com_element(root) : nullptr;
+        if (root && !root_n) return E_INVALIDARG;
+        if (root_n) start = static_cast<void *>(root_n);
+        std::vector<IUIAutomationElement_ *> res;
+        bool reverse = (traversalOptions & 2 /* LastToFirstOrder */) != 0;
+        collect_matches(start, scope, cond, !reverse, 0, res);
+        if (root_n) root_n->Release();
+        if (!res.empty()) {
+            size_t pick = reverse ? (res.size() - 1) : 0;
+            *found = res[pick];
+            for (size_t i = 0; i < res.size(); ++i) if (i != pick && res[i]) res[i]->Release();
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI FindAllWithOptions(int scope, IUIAutomationCondition_ *cond, int traversalOptions,
+                                      IUIAutomationElement_ *root, IUIAutomationElementArray_ **found) override
+    {
+        if (!found || !tt_mem_writable(found, sizeof *found)) return E_POINTER;
+        *found = nullptr;
+        if (!cond) return E_INVALIDARG;
+        void *start = hnode_;
+        UiaNode *root_n = root ? acquire_node_from_com_element(root) : nullptr;
+        if (root && !root_n) return E_INVALIDARG;
+        if (root_n) start = static_cast<void *>(root_n);
+        std::vector<IUIAutomationElement_ *> res;
+        collect_matches(start, scope, cond, false, 0, res);
+        if (root_n) root_n->Release();
+        if (traversalOptions & 2 /* LastToFirstOrder */) std::reverse(res.begin(), res.end());
+        *found = new (std::nothrow) ComElementArray(std::move(res));
+        if (!*found) { for (auto *e : res) if (e) e->Release(); return E_OUTOFMEMORY; }
+        return S_OK;
+    }
+    HRESULT WINAPI FindFirstWithOptionsBuildCache(int scope, IUIAutomationCondition_ *cond, IUIAutomationCacheRequest_ *,
+                                                  int traversalOptions, IUIAutomationElement_ *root,
+                                                  IUIAutomationElement_ **found) override
+    {
+        return FindFirstWithOptions(scope, cond, traversalOptions, root, found);
+    }
+    HRESULT WINAPI FindAllWithOptionsBuildCache(int scope, IUIAutomationCondition_ *cond, IUIAutomationCacheRequest_ *,
+                                                int traversalOptions, IUIAutomationElement_ *root,
+                                                IUIAutomationElementArray_ **found) override
+    {
+        return FindAllWithOptions(scope, cond, traversalOptions, root, found);
+    }
+    HRESULT WINAPI GetCurrentMetadataValue(int targetId, int metadataId, VARIANT *returnVal) override
+    {
+        if (!returnVal || !tt_mem_writable(returnVal, sizeof *returnVal)) return E_POINTER;
+        tt_VariantInit(returnVal);
+        UiaNode *n = acquire_node(hnode_);
+        if (!n) return UIA_E_ELEMENTNOTAVAILABLE_;
+        IRawElementProviderSimple_ *p = nullptr;
+        HWND h = nullptr;
+        bool disc = false;
+        snapshot_node_provider(n, &p, &h, &disc);
+        n->Release();
+        if (disc) { if (p) p->Release(); return UIA_E_ELEMENTNOTAVAILABLE_; }
+        HRESULT hr = UIA_E_NOTSUPPORTED_;
+        if (p) {
+            IRawElementProviderSimple3_ *p3 = nullptr;
+            if (p->QueryInterface(IID_IRawElementProviderSimple3_, (void **)&p3) == S_OK && p3) {
+                hr = p3->GetMetadataValue(targetId, metadataId, returnVal);
+                p3->Release();
+            }
+            p->Release();
+        }
+        return hr;
+    }
+    /* IUIAutomationElement8 methods */
+    HRESULT WINAPI get_CurrentHeadingLevel(int *r) override { return get_int_prop(30173, r, 80050); }
+    HRESULT WINAPI get_CachedHeadingLevel(int *r) override { return get_CurrentHeadingLevel(r); }
+    /* IUIAutomationElement9 methods */
+    HRESULT WINAPI get_CurrentIsDialog(BOOL *r) override { return get_bool_prop(30174, r, FALSE); }
+    HRESULT WINAPI get_CachedIsDialog(BOOL *r) override { return get_CurrentIsDialog(r); }
 };
 
 static IUIAutomationElement_ *make_com_element_from_node(void *hnode, bool is_v8)
@@ -3871,6 +4068,44 @@ static UiaNode *acquire_node_from_com_element(IUIAutomationElement_ *el)
     pthread_mutex_unlock(&g_uia_lock);
     return node;
 }
+
+} // namespace
+
+#include "uia_patterns.inc"
+
+namespace tt_uia {
+
+static IUIAutomationElementArray_ *uia_make_elem_array(std::vector<IUIAutomationElement_ *> &&elems)
+{
+    return new (std::nothrow) ComElementArray(std::move(elems));
+}
+
+static IUIAutomationElement_ *uia_wrap_raw_prov(IRawElementProviderSimple_ *prov, bool is_v8)
+{
+    if (!prov) return nullptr;
+    void *hn = nullptr;
+    if (tt_UiaNodeFromProvider(prov, &hn) < 0 || !hn) return nullptr;
+    IUIAutomationElement_ *el = make_com_element_from_node(hn, is_v8);
+    tt_UiaNodeRelease(hn);
+    return el;
+}
+
+static IRawElementProviderSimple_ *uia_extract_raw_prov(IUIAutomationElement_ *el)
+{
+    UiaNode *n = acquire_node_from_com_element(el);
+    if (!n) return nullptr;
+    IRawElementProviderSimple_ *p = nullptr;
+    HWND h = nullptr;
+    bool disc = false;
+    snapshot_node_provider(n, &p, &h, &disc);
+    n->Release();
+    if (disc) { if (p) p->Release(); return nullptr; }
+    return p;
+}
+
+} // namespace tt_uia
+
+namespace {
 
 class ComTreeWalker final : public tt::Com<ComTreeWalker, IUIAutomationTreeWalker_> {
     IUIAutomationCondition_ *cond_;
@@ -3936,11 +4171,15 @@ public:
     }
 };
 
-class CUIAutomationImpl final : public tt::Com<CUIAutomationImpl, IUIAutomation2_> {
+class CUIAutomationImpl final : public tt::Com<CUIAutomationImpl, IUIAutomation6_> {
     bool is_v8_;
     BOOL auto_set_focus_ = TRUE;
     DWORD conn_timeout_ = 2000;
     DWORD tx_timeout_ = 20000;
+    int conn_recovery_ = 0;
+    int coalesce_events_ = 0;
+    pthread_mutex_t map_mu_ = PTHREAD_MUTEX_INITIALIZER;
+    ComProxyFactoryMapping *proxy_map_ = nullptr;
 
     static bool capture_com_element_root(IUIAutomationElement_ *el, UiaEventSub *sub)
     {
@@ -3968,11 +4207,18 @@ class CUIAutomationImpl final : public tt::Com<CUIAutomationImpl, IUIAutomation2
     }
 public:
     explicit CUIAutomationImpl(bool v8) : is_v8_(v8) {}
+    ~CUIAutomationImpl()
+    {
+        if (proxy_map_) proxy_map_->Release();
+        pthread_mutex_destroy(&map_mu_);
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-        HRESULT hr = is_v8_ ? qi(iid, out, { &IID_IUIAutomation_, &IID_IUIAutomation2_ })
-                            : qi(iid, out, { &IID_IUIAutomation_ });
+        HRESULT hr = is_v8_
+            ? qi(iid, out, { &IID_IUIAutomation_, &IID_IUIAutomation2_, &IID_IUIAutomation3_,
+                             &IID_IUIAutomation4_, &IID_IUIAutomation5_, &IID_IUIAutomation6_ })
+            : qi(iid, out, { &IID_IUIAutomation_ });
         return hr == E_NOINTERFACE ? tt_com_qi_ftm(this, iid, out) : hr;
     }
     HRESULT WINAPI CompareElements(IUIAutomationElement_ *el1, IUIAutomationElement_ *el2, BOOL *areSame) override
@@ -4457,7 +4703,7 @@ public:
         pthread_mutex_lock(&g_uia_lock);
         for (auto it = g_events.begin(); it != g_events.end(); ) {
             UiaEventSub *s = it->second;
-            if (s->com_ev_handler || s->com_prop_handler || s->com_struct_handler || s->com_focus_handler) {
+            if (s->has_com_handler()) {
                 removed.push_back(s);
                 it = g_events.erase(it);
                 __atomic_sub_fetch(&g_event_listener_count, 1, __ATOMIC_ACQ_REL);
@@ -4561,17 +4807,33 @@ public:
         *cnt = (int)rcnt;
         return S_OK;
     }
-    HRESULT WINAPI CreateProxyFactoryEntry(IUnknown *, IUnknown **out) override
+    HRESULT WINAPI CreateProxyFactoryEntry(IUnknown *factory, IUnknown **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
         *out = nullptr;
-        return E_NOTIMPL;
+        if (!factory) return E_POINTER;
+        IUIAutomationProxyFactory_ *pf = nullptr;
+        if (factory->QueryInterface(IID_IUIAutomationProxyFactory_, (void **)&pf) != S_OK || !pf)
+            return E_INVALIDARG;
+        auto *e = new (std::nothrow) ComProxyFactoryEntry(pf);
+        pf->Release();
+        if (!e) return E_OUTOFMEMORY;
+        *out = static_cast<IUnknown *>(e);
+        return S_OK;
     }
     HRESULT WINAPI get_ProxyFactoryMapping(IUnknown **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
         *out = nullptr;
-        return E_NOTIMPL;
+        pthread_mutex_lock(&map_mu_);
+        if (!proxy_map_) proxy_map_ = new (std::nothrow) ComProxyFactoryMapping();
+        ComProxyFactoryMapping *m = proxy_map_;
+        pthread_mutex_unlock(&map_mu_);
+        if (!m) return E_OUTOFMEMORY;
+        /* proxy_map_ stays alive for the lifetime of this CUIAutomationImpl */
+        m->AddRef();
+        *out = static_cast<IUnknown *>(m);
+        return S_OK;
     }
     HRESULT WINAPI GetPropertyProgrammaticName(int prop, BSTR *name) override
     {
@@ -4603,10 +4865,35 @@ public:
         case 10002: s = u"ValuePattern"; break;
         case 10003: s = u"RangeValuePattern"; break;
         case 10004: s = u"ScrollPattern"; break;
+        case 10005: s = u"ExpandCollapsePattern"; break;
+        case 10006: s = u"GridPattern"; break;
+        case 10007: s = u"GridItemPattern"; break;
+        case 10008: s = u"MultipleViewPattern"; break;
         case 10009: s = u"WindowPattern"; break;
+        case 10010: s = u"SelectionItemPattern"; break;
+        case 10011: s = u"DockPattern"; break;
+        case 10012: s = u"TablePattern"; break;
+        case 10013: s = u"TableItemPattern"; break;
         case 10014: s = u"TextPattern"; break;
         case 10015: s = u"TogglePattern"; break;
+        case 10016: s = u"TransformPattern"; break;
+        case 10017: s = u"ScrollItemPattern"; break;
         case 10018: s = u"LegacyIAccessiblePattern"; break;
+        case 10019: s = u"ItemContainerPattern"; break;
+        case 10020: s = u"VirtualizedItemPattern"; break;
+        case 10021: s = u"SynchronizedInputPattern"; break;
+        case 10022: s = u"ObjectModelPattern"; break;
+        case 10023: s = u"AnnotationPattern"; break;
+        case 10024: s = u"TextPattern2"; break;
+        case 10025: s = u"StylesPattern"; break;
+        case 10026: s = u"SpreadsheetPattern"; break;
+        case 10027: s = u"SpreadsheetItemPattern"; break;
+        case 10028: s = u"TransformPattern2"; break;
+        case 10029: s = u"TextChildPattern"; break;
+        case 10030: s = u"DragPattern"; break;
+        case 10031: s = u"DropTargetPattern"; break;
+        case 10032: s = u"TextEditPattern"; break;
+        case 10033: s = u"CustomNavigationPattern"; break;
         default: *name = nullptr; return E_INVALIDARG;
         }
         *name = bstr_lit(s);
@@ -4703,6 +4990,296 @@ public:
     HRESULT WINAPI put_TransactionTimeout(DWORD timeout) override
     {
         __atomic_store_n(&tx_timeout_, timeout, __ATOMIC_RELEASE);
+        return S_OK;
+    }
+    /* IUIAutomation3 methods */
+    HRESULT WINAPI AddTextEditTextChangedEventHandler(IUIAutomationElement_ *el, int scope, int changeType,
+                                                      IUIAutomationCacheRequest_ *,
+                                                      IUIAutomationTextEditTextChangedEventHandler_ *handler) override
+    {
+        if (!el || !handler) return E_POINTER;
+        UiaEventSub *sub = new (std::nothrow) UiaEventSub();
+        if (!sub) return E_OUTOFMEMORY;
+        sub->event_id = EVT_TextEdit_TextChanged;
+        sub->scope = scope;
+        sub->textedit_change_type = changeType;
+        sub->is_v8_sub = is_v8_;
+        sub->com_textedit_handler = handler;
+        handler->AddRef();
+        if (!capture_com_element_root(el, sub)) { sub->release(); return E_OUTOFMEMORY; }
+        pthread_mutex_lock(&g_uia_lock);
+        sub->handle = g_next_event_handle++;
+        g_events[sub->handle] = sub;
+        __atomic_add_fetch(&g_event_listener_count, 1, __ATOMIC_ACQ_REL);
+        pthread_mutex_unlock(&g_uia_lock);
+        uia_com_event_hook_inc();
+        return S_OK;
+    }
+    HRESULT WINAPI RemoveTextEditTextChangedEventHandler(IUIAutomationElement_ *el,
+                                                         IUIAutomationTextEditTextChangedEventHandler_ *handler) override
+    {
+        if (!handler) return S_OK;
+        HWND el_hwnd = nullptr;
+        IRawElementProviderSimple_ *el_prov = nullptr;
+        if (el) {
+            if (UiaNode *n = acquire_node_from_com_element(el)) {
+                bool disc = false;
+                snapshot_node_provider(n, &el_prov, &el_hwnd, &disc);
+                n->Release();
+            }
+        }
+        std::vector<UiaEventSub *> removed;
+        pthread_mutex_lock(&g_uia_lock);
+        for (auto it = g_events.begin(); it != g_events.end(); ) {
+            if (it->second->com_textedit_handler == handler &&
+                sub_matches_element(it->second, el_hwnd, el_prov)) {
+                removed.push_back(it->second);
+                it = g_events.erase(it);
+                __atomic_sub_fetch(&g_event_listener_count, 1, __ATOMIC_ACQ_REL);
+            } else ++it;
+        }
+        pthread_mutex_unlock(&g_uia_lock);
+        if (el_prov) el_prov->Release();
+        uia_com_event_hook_dec((int)removed.size());
+        for (auto *s : removed) s->release();
+        return S_OK;
+    }
+    /* IUIAutomation4 methods */
+    HRESULT WINAPI AddChangesEventHandler(IUIAutomationElement_ *el, int scope, int *changeTypes, int changesCount,
+                                          IUIAutomationCacheRequest_ *,
+                                          IUIAutomationChangesEventHandler_ *handler) override
+    {
+        if (!el || !handler) return E_POINTER;
+        size_t bytes = 0;
+        if (changesCount < 0 || changesCount > 512 ||
+            (changesCount > 0 && (__builtin_mul_overflow((size_t)changesCount, sizeof(int), &bytes) || !changeTypes || !tt_mem_readable(changeTypes, bytes))))
+            return E_INVALIDARG;
+        UiaEventSub *sub = new (std::nothrow) UiaEventSub();
+        if (!sub) return E_OUTOFMEMORY;
+        sub->event_id = EVT_Changes;
+        sub->scope = scope;
+        sub->is_v8_sub = is_v8_;
+        if (changesCount > 0) { sub->change_types.resize((size_t)changesCount); memcpy(sub->change_types.data(), changeTypes, bytes); }
+        sub->com_changes_handler = handler;
+        handler->AddRef();
+        if (!capture_com_element_root(el, sub)) { sub->release(); return E_OUTOFMEMORY; }
+        pthread_mutex_lock(&g_uia_lock);
+        sub->handle = g_next_event_handle++;
+        g_events[sub->handle] = sub;
+        __atomic_add_fetch(&g_event_listener_count, 1, __ATOMIC_ACQ_REL);
+        pthread_mutex_unlock(&g_uia_lock);
+        uia_com_event_hook_inc();
+        return S_OK;
+    }
+    HRESULT WINAPI RemoveChangesEventHandler(IUIAutomationElement_ *el,
+                                             IUIAutomationChangesEventHandler_ *handler) override
+    {
+        if (!handler) return S_OK;
+        HWND el_hwnd = nullptr;
+        IRawElementProviderSimple_ *el_prov = nullptr;
+        if (el) {
+            if (UiaNode *n = acquire_node_from_com_element(el)) {
+                bool disc = false;
+                snapshot_node_provider(n, &el_prov, &el_hwnd, &disc);
+                n->Release();
+            }
+        }
+        std::vector<UiaEventSub *> removed;
+        pthread_mutex_lock(&g_uia_lock);
+        for (auto it = g_events.begin(); it != g_events.end(); ) {
+            if (it->second->com_changes_handler == handler &&
+                sub_matches_element(it->second, el_hwnd, el_prov)) {
+                removed.push_back(it->second);
+                it = g_events.erase(it);
+                __atomic_sub_fetch(&g_event_listener_count, 1, __ATOMIC_ACQ_REL);
+            } else ++it;
+        }
+        pthread_mutex_unlock(&g_uia_lock);
+        if (el_prov) el_prov->Release();
+        uia_com_event_hook_dec((int)removed.size());
+        for (auto *s : removed) s->release();
+        return S_OK;
+    }
+    /* IUIAutomation5 methods */
+    HRESULT WINAPI AddNotificationEventHandler(IUIAutomationElement_ *el, int scope,
+                                               IUIAutomationCacheRequest_ *,
+                                               IUIAutomationNotificationEventHandler_ *handler) override
+    {
+        if (!el || !handler) return E_POINTER;
+        UiaEventSub *sub = new (std::nothrow) UiaEventSub();
+        if (!sub) return E_OUTOFMEMORY;
+        sub->event_id = EVT_Notification;
+        sub->scope = scope;
+        sub->is_v8_sub = is_v8_;
+        sub->com_notif_handler = handler;
+        handler->AddRef();
+        if (!capture_com_element_root(el, sub)) { sub->release(); return E_OUTOFMEMORY; }
+        pthread_mutex_lock(&g_uia_lock);
+        sub->handle = g_next_event_handle++;
+        g_events[sub->handle] = sub;
+        __atomic_add_fetch(&g_event_listener_count, 1, __ATOMIC_ACQ_REL);
+        pthread_mutex_unlock(&g_uia_lock);
+        uia_com_event_hook_inc();
+        return S_OK;
+    }
+    HRESULT WINAPI RemoveNotificationEventHandler(IUIAutomationElement_ *el,
+                                                  IUIAutomationNotificationEventHandler_ *handler) override
+    {
+        if (!handler) return S_OK;
+        HWND el_hwnd = nullptr;
+        IRawElementProviderSimple_ *el_prov = nullptr;
+        if (el) {
+            if (UiaNode *n = acquire_node_from_com_element(el)) {
+                bool disc = false;
+                snapshot_node_provider(n, &el_prov, &el_hwnd, &disc);
+                n->Release();
+            }
+        }
+        std::vector<UiaEventSub *> removed;
+        pthread_mutex_lock(&g_uia_lock);
+        for (auto it = g_events.begin(); it != g_events.end(); ) {
+            if (it->second->com_notif_handler == handler &&
+                sub_matches_element(it->second, el_hwnd, el_prov)) {
+                removed.push_back(it->second);
+                it = g_events.erase(it);
+                __atomic_sub_fetch(&g_event_listener_count, 1, __ATOMIC_ACQ_REL);
+            } else ++it;
+        }
+        pthread_mutex_unlock(&g_uia_lock);
+        if (el_prov) el_prov->Release();
+        uia_com_event_hook_dec((int)removed.size());
+        for (auto *s : removed) s->release();
+        return S_OK;
+    }
+    /* IUIAutomation6 methods */
+    HRESULT WINAPI CreateEventHandlerGroup(IUIAutomationEventHandlerGroup_ **group) override
+    {
+        if (!group || !tt_mem_writable(group, sizeof *group)) return E_POINTER;
+        *group = new (std::nothrow) ComEventHandlerGroup();
+        return *group ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT WINAPI AddEventHandlerGroup(IUIAutomationElement_ *el, IUIAutomationEventHandlerGroup_ *group) override
+    {
+        if (!el || !group) return E_POINTER;
+        ComEventHandlerGroup *g = ComEventHandlerGroup::acquire_group(group);
+        if (!g) return E_INVALIDARG;
+        /* Group entries are append-only until ~ComEventHandlerGroup, so holding `g` keeps every handler alive. */
+        pthread_mutex_lock(&g->mu);
+        auto ev = g->ev_items;
+        auto pr = g->prop_items;
+        auto st = g->struct_items;
+        auto te = g->textedit_items;
+        auto ch = g->changes_items;
+        auto nf = g->notif_items;
+        auto at = g->activetext_items;
+        pthread_mutex_unlock(&g->mu);
+        HRESULT hr = S_OK;
+        for (auto &x : ev) if (hr == S_OK) hr = AddAutomationEventHandler(x.eventId, el, x.scope, nullptr, x.h);
+        for (auto &x : pr) if (hr == S_OK) hr = AddPropertyChangedEventHandlerNativeArray(el, x.scope, nullptr, x.h, x.props.empty() ? nullptr : x.props.data(), (int)x.props.size());
+        for (auto &x : st) if (hr == S_OK) hr = AddStructureChangedEventHandler(el, x.scope, nullptr, x.h);
+        for (auto &x : te) if (hr == S_OK) hr = AddTextEditTextChangedEventHandler(el, x.scope, x.changeType, nullptr, x.h);
+        for (auto &x : ch) if (hr == S_OK) hr = AddChangesEventHandler(el, x.scope, x.types.empty() ? nullptr : x.types.data(), (int)x.types.size(), nullptr, x.h);
+        for (auto &x : nf) if (hr == S_OK) hr = AddNotificationEventHandler(el, x.scope, nullptr, x.h);
+        for (auto &x : at) if (hr == S_OK) hr = AddActiveTextPositionChangedEventHandler(el, x.scope, nullptr, x.h);
+        g->Release();
+        return hr;
+    }
+    HRESULT WINAPI RemoveEventHandlerGroup(IUIAutomationElement_ *el, IUIAutomationEventHandlerGroup_ *group) override
+    {
+        if (!el || !group) return E_POINTER;
+        ComEventHandlerGroup *g = ComEventHandlerGroup::acquire_group(group);
+        if (!g) return E_INVALIDARG;
+        pthread_mutex_lock(&g->mu);
+        auto ev = g->ev_items;
+        auto pr = g->prop_items;
+        auto st = g->struct_items;
+        auto te = g->textedit_items;
+        auto ch = g->changes_items;
+        auto nf = g->notif_items;
+        auto at = g->activetext_items;
+        pthread_mutex_unlock(&g->mu);
+        for (auto &x : ev) RemoveAutomationEventHandler(x.eventId, el, x.h);
+        for (auto &x : pr) RemovePropertyChangedEventHandler(el, x.h);
+        for (auto &x : st) RemoveStructureChangedEventHandler(el, x.h);
+        for (auto &x : te) RemoveTextEditTextChangedEventHandler(el, x.h);
+        for (auto &x : ch) RemoveChangesEventHandler(el, x.h);
+        for (auto &x : nf) RemoveNotificationEventHandler(el, x.h);
+        for (auto &x : at) RemoveActiveTextPositionChangedEventHandler(el, x.h);
+        g->Release();
+        return S_OK;
+    }
+    HRESULT WINAPI get_ConnectionRecoveryBehavior(int *opt) override
+    {
+        if (!opt || !tt_mem_writable(opt, sizeof *opt)) return E_POINTER;
+        *opt = __atomic_load_n(&conn_recovery_, __ATOMIC_ACQUIRE);
+        return S_OK;
+    }
+    HRESULT WINAPI put_ConnectionRecoveryBehavior(int opt) override
+    {
+        if (opt != 0 && opt != 1) return E_INVALIDARG;
+        __atomic_store_n(&conn_recovery_, opt, __ATOMIC_RELEASE);
+        return S_OK;
+    }
+    HRESULT WINAPI get_CoalesceEvents(int *opt) override
+    {
+        if (!opt || !tt_mem_writable(opt, sizeof *opt)) return E_POINTER;
+        *opt = __atomic_load_n(&coalesce_events_, __ATOMIC_ACQUIRE);
+        return S_OK;
+    }
+    HRESULT WINAPI put_CoalesceEvents(int opt) override
+    {
+        if (opt != 0 && opt != 1) return E_INVALIDARG;
+        __atomic_store_n(&coalesce_events_, opt, __ATOMIC_RELEASE);
+        return S_OK;
+    }
+    HRESULT WINAPI AddActiveTextPositionChangedEventHandler(IUIAutomationElement_ *el, int scope,
+                                                            IUIAutomationCacheRequest_ *,
+                                                            IUIAutomationActiveTextPositionChangedEventHandler_ *handler) override
+    {
+        if (!el || !handler) return E_POINTER;
+        UiaEventSub *sub = new (std::nothrow) UiaEventSub();
+        if (!sub) return E_OUTOFMEMORY;
+        sub->event_id = EVT_ActiveTextPositionChanged;
+        sub->scope = scope;
+        sub->is_v8_sub = is_v8_;
+        sub->com_activetext_handler = handler;
+        handler->AddRef();
+        if (!capture_com_element_root(el, sub)) { sub->release(); return E_OUTOFMEMORY; }
+        pthread_mutex_lock(&g_uia_lock);
+        sub->handle = g_next_event_handle++;
+        g_events[sub->handle] = sub;
+        __atomic_add_fetch(&g_event_listener_count, 1, __ATOMIC_ACQ_REL);
+        pthread_mutex_unlock(&g_uia_lock);
+        uia_com_event_hook_inc();
+        return S_OK;
+    }
+    HRESULT WINAPI RemoveActiveTextPositionChangedEventHandler(IUIAutomationElement_ *el,
+                                                               IUIAutomationActiveTextPositionChangedEventHandler_ *handler) override
+    {
+        if (!handler) return S_OK;
+        HWND el_hwnd = nullptr;
+        IRawElementProviderSimple_ *el_prov = nullptr;
+        if (el) {
+            if (UiaNode *n = acquire_node_from_com_element(el)) {
+                bool disc = false;
+                snapshot_node_provider(n, &el_prov, &el_hwnd, &disc);
+                n->Release();
+            }
+        }
+        std::vector<UiaEventSub *> removed;
+        pthread_mutex_lock(&g_uia_lock);
+        for (auto it = g_events.begin(); it != g_events.end(); ) {
+            if (it->second->com_activetext_handler == handler &&
+                sub_matches_element(it->second, el_hwnd, el_prov)) {
+                removed.push_back(it->second);
+                it = g_events.erase(it);
+                __atomic_sub_fetch(&g_event_listener_count, 1, __ATOMIC_ACQ_REL);
+            } else ++it;
+        }
+        pthread_mutex_unlock(&g_uia_lock);
+        if (el_prov) el_prov->Release();
+        uia_com_event_hook_dec((int)removed.size());
+        for (auto *s : removed) s->release();
         return S_OK;
     }
 };
@@ -5838,12 +6415,6 @@ static WINAPI HRESULT tt_uia_DllUnregisterServer(void) { return S_OK; }
 /* COM-backed HUIAPATTERNOBJECT / HUIATEXTRANGE (named namespace per Check 10) */
 namespace tt_uia {
 
-struct alignas(8) UiaPoint_ {
-    double x;
-    double y;
-};
-static_assert(sizeof(UiaPoint_) == 16, "UiaPoint size");
-
 class UiaPatternObj;
 class UiaTextRangeObj;
 
@@ -6196,8 +6767,15 @@ static WINAPI HRESULT tt_UiaProviderForNonClient(HWND hwnd, LONG idObject, LONG 
 
 static WINAPI HRESULT tt_UiaRaiseActiveTextPositionChangedEvent(IRawElementProviderSimple_ *provider, void *textRange)
 {
-    (void)textRange;
     if (!provider || !tt_mem_readable(provider, sizeof(void *))) return E_INVALIDARG;
+    ITextRangeProvider_ *trp = nullptr;
+    if (textRange) {
+        if (!tt_mem_readable(textRange, sizeof(void *))) return E_INVALIDARG;
+        reinterpret_cast<IUnknown *>(textRange)->QueryInterface(IID_ITextRangeProvider_, (void **)&trp);
+    }
+    UiaEventArgs_ args = { EvArgs_Simple, EVT_ActiveTextPositionChanged };
+    dispatch_uia_event(provider, EVT_ActiveTextPositionChanged, 0, &args, nullptr, 0, nullptr, 0, trp);
+    if (trp) trp->Release();
     return S_OK;
 }
 
