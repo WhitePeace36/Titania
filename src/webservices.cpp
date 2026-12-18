@@ -314,12 +314,37 @@ const WS_XML_STRING *lookup_static_dict_by_id(ULONG id) {
  * Heap Management
  * ========================================================================= */
 
+static pthread_mutex_t g_ws_obj_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<const void *, uint32_t> g_ws_objs;
+
+void ws_obj_register(void *ptr, uint32_t magic) {
+    if (!ptr) return;
+    tt::ScopedLock l(g_ws_obj_lock);
+    g_ws_objs[ptr] = magic;
+}
+
+bool ws_obj_valid(const void *ptr, uint32_t magic) {
+    if (!ptr) return false;
+    tt::ScopedLock l(g_ws_obj_lock);
+    auto it = g_ws_objs.find(ptr);
+    return it != g_ws_objs.end() && it->second == magic;
+}
+
+bool ws_obj_unregister(void *ptr, uint32_t magic) {
+    if (!ptr) return false;
+    tt::ScopedLock l(g_ws_obj_lock);
+    auto it = g_ws_objs.find(ptr);
+    if (it == g_ws_objs.end() || it->second != magic) return false;
+    g_ws_objs.erase(it);
+    return true;
+}
+
 static bool valid_heap(const WS_HEAP *h) {
-    return h && probe_read_t(h) && h->magic == MAGIC_HEAP;
+    return ws_obj_valid(h, MAGIC_HEAP);
 }
 
 static bool valid_error(const WS_ERROR *e) {
-    return e && probe_read_t(e) && e->magic == MAGIC_ERROR;
+    return ws_obj_valid(e, MAGIC_ERROR);
 }
 
 static SIZE_T align_up_8(SIZE_T sz) {
@@ -428,6 +453,7 @@ HRESULT WINAPI WsCreateHeap(SIZE_T maxSize, SIZE_T trimSize, const WS_HEAP_PROPE
     if (!h) return E_OUTOFMEMORY;
     h->maxSize = maxSize;
     h->trimSize = trimSize;
+    ws_obj_register(h, MAGIC_HEAP);
     *heap = h;
     return S_OK;
 }
@@ -446,7 +472,7 @@ static void heap_clear_locked(WS_HEAP *h) {
 }
 
 void WINAPI WsFreeHeap(WS_HEAP *heap) {
-    if (!valid_heap(heap)) return;
+    if (!ws_obj_unregister(heap, MAGIC_HEAP)) return;
     pthread_mutex_lock(&heap->lock);
     heap_clear_locked(heap);
     heap->magic = 0;
@@ -633,12 +659,13 @@ HRESULT WINAPI WsCreateError(const WS_ERROR_PROPERTY *properties, ULONG property
     WS_ERROR *e = new (std::nothrow) WS_ERROR();
     if (!e) return E_OUTOFMEMORY;
     e->langId = langId;
+    ws_obj_register(e, MAGIC_ERROR);
     *error = e;
     return S_OK;
 }
 
 void WINAPI WsFreeError(WS_ERROR *error) {
-    if (!valid_error(error)) return;
+    if (!ws_obj_unregister(error, MAGIC_ERROR)) return;
     pthread_mutex_lock(&error->lock);
     error_clear_locked(error);
     error->magic = 0;

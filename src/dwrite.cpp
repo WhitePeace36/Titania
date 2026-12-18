@@ -936,10 +936,24 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace3> {
             if (!buf) return E_OUTOFMEMORY;
             if (FT_Load_Sfnt_Table(data->face, ft_tag, 0, buf, &len)) { free(buf); return S_OK; }
         }
+        {
+            tt::ScopedLock fl(font_tables_lock());
+            font_tables_set().insert(buf);
+        }
         *out = buf; *size = (UINT32)len; *ctx = buf; *exists = TRUE;
         return S_OK;
     }
-    void WINAPI ReleaseFontTable(void *ctx) override { free(ctx); }
+    static pthread_mutex_t &font_tables_lock() { static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER; return m; }
+    static std::unordered_set<void *> &font_tables_set() { static std::unordered_set<void *> s; return s; }
+    void WINAPI ReleaseFontTable(void *ctx) override
+    {
+        if (!ctx) return;
+        {
+            tt::ScopedLock fl(font_tables_lock());
+            if (!font_tables_set().erase(ctx)) return;
+        }
+        free(ctx);
+    }
     HRESULT WINAPI GetGlyphRunOutline(FLOAT em, const UINT16 *glyphs, const FLOAT *adv, const DWRITE_GLYPH_OFFSET_ *offs, UINT32 n, BOOL sideways, BOOL rtl, IDWriteGeometrySink *sink) override;
     HRESULT WINAPI GetRecommendedRenderingMode(FLOAT em, FLOAT ppd, int measuring, IDWriteRenderingParams *params, int *mode) override
     {

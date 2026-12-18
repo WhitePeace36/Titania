@@ -33,6 +33,7 @@
 #include <string>
 #include <vector>
 #include <algorithm>
+#include <unordered_set>
 
 typedef USHORT USAGE;
 #define GENERIC_READ  0x80000000u
@@ -1952,6 +1953,8 @@ static WINAPI BOOLEAN tt_HidD_GetAttributes(HANDLE file, HIDD_ATTRIBUTES *a)
     a->Size = sizeof *a; a->VendorID = d->vid; a->ProductID = d->pid; a->VersionNumber = d->ver;
     return TRUE;
 }
+static pthread_mutex_t g_hid_pp_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_set<void *> g_hid_pp_bufs;
 static WINAPI BOOLEAN tt_HidD_GetPreparsedData(HANDLE file, void **pd)
 {
     tt::Ref o = hid_handle(file);
@@ -1961,12 +1964,17 @@ static WINAPI BOOLEAN tt_HidD_GetPreparsedData(HANDLE file, void **pd)
     void *p = malloc(c->pp_len);
     if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     memcpy(p, c->pp, c->pp_len);
+    { tt::ScopedLock l(g_hid_pp_lock); g_hid_pp_bufs.insert(p); }
     *pd = p;
     return TRUE;
 }
 static WINAPI BOOLEAN tt_HidD_FreePreparsedData(void *pd)
 {
-    if (!pp_valid(pd)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!pd) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    {
+        tt::ScopedLock l(g_hid_pp_lock);
+        if (!g_hid_pp_bufs.erase(pd)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    }
     memset(pd, 0, 8);
     free(pd);
     return TRUE;

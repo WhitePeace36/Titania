@@ -1731,6 +1731,10 @@ constexpr uint32_t MAGIC_POLICY  = 0x5753504Cu; /* WSPL */
 constexpr uint32_t MAGIC_TOKEN   = 0x5753544Bu; /* WSTK */
 constexpr uint32_t MAGIC_SECCTX  = 0x57535343u; /* WSSC */
 
+void ws_obj_register(void *ptr, uint32_t magic);
+bool ws_obj_valid(const void *ptr, uint32_t magic);
+bool ws_obj_unregister(void *ptr, uint32_t magic);
+
 /* ---- Internal Heap ---- */
 struct WS_HEAP {
     uint32_t magic = MAGIC_HEAP;

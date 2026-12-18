@@ -734,10 +734,13 @@ struct chain_holder {
     LONG refs = 1;
     DWORD magic = CHAIN_MAGIC;
 };
+pthread_mutex_t g_chains_lock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_set<chain_holder *> g_chains;
 chain_holder *holder_of_safe(const CHAIN *c) {
-    if (!c || !tt_mem_readable(c, sizeof(chain_holder))) return nullptr;
+    if (!c) return nullptr;
     chain_holder *h = (chain_holder *)c;
-    return h->magic == CHAIN_MAGIC ? h : nullptr;
+    tt::ScopedLock l(g_chains_lock);
+    return g_chains.count(h) && h->magic == CHAIN_MAGIC ? h : nullptr;
 }
 
 const CERT_CONTEXT *dupc(const CERT_CONTEXT *c) { return api<const CERT_CONTEXT *(WINAPI *)(const CERT_CONTEXT *)>("crypt32", "CertDuplicateCertificateContext")(c); }
@@ -1127,6 +1130,7 @@ again:
     memset(&h->ctx, 0, sizeof h->ctx);
     h->ctx.cbSize = sizeof h->ctx; h->ctx.TrustStatus = { all_err, all_info }; h->ctx.cChain = 1; h->ctx.rgpChain = &h->simple_p; h->ctx.dwCreateFlags = flags;
     RAND_bytes((unsigned char *)&h->ctx.ChainId, sizeof h->ctx.ChainId);
+    { tt::ScopedLock l(g_chains_lock); g_chains.insert(h); }
     return h;
 }
 } // namespace
@@ -1219,14 +1223,26 @@ static WINAPI BOOL tt_CertGetCertificateChain(void *eng, const CERT_CONTEXT *lea
 }
 static WINAPI void tt_CertFreeCertificateChain(const CHAIN *c)
 {
-    chain_holder *h = holder_of_safe(c);
-    if (!h) return;
-    if (__atomic_sub_fetch(&h->refs, 1, __ATOMIC_ACQ_REL)) return;
-    h->magic = 0;
+    if (!c) return;
+    chain_holder *h = (chain_holder *)c;
+    {
+        tt::ScopedLock l(g_chains_lock);
+        if (!g_chains.count(h) || h->magic != CHAIN_MAGIC) return;
+        if (__atomic_sub_fetch(&h->refs, 1, __ATOMIC_ACQ_REL)) return;
+        g_chains.erase(h);
+        h->magic = 0;
+    }
     for (auto &el : h->elems) cert_free(el.pCertContext);
     delete h;
 }
-static WINAPI const CHAIN *tt_CertDuplicateCertificateChain(const CHAIN *c) { if (chain_holder *h = holder_of_safe(c)) __atomic_add_fetch(&h->refs, 1, __ATOMIC_ACQ_REL); return c; }
+static WINAPI const CHAIN *tt_CertDuplicateCertificateChain(const CHAIN *c)
+{
+    if (!c) return nullptr;
+    chain_holder *h = (chain_holder *)c;
+    tt::ScopedLock l(g_chains_lock);
+    if (g_chains.count(h) && h->magic == CHAIN_MAGIC) __atomic_add_fetch(&h->refs, 1, __ATOMIC_ACQ_REL);
+    return c;
+}
 
 /* ================================================================== policies */
 namespace {

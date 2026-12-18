@@ -2967,6 +2967,20 @@ static void init_crc32_tab(void)
     }
 }
 
+enum KrbCtxKind : uint8_t { KRB_CTX_CRC32 = 1, KRB_CTX_MD5 = 2, KRB_CTX_HMAC = 3, KRB_CTX_AES = 4, KRB_CTX_RC4 = 5 };
+static pthread_mutex_t g_krb_ctx_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<void *, KrbCtxKind> g_krb_ctxs;
+static void krb_ctx_track(void *p, KrbCtxKind k) { tt::ScopedLock l(g_krb_ctx_lock); g_krb_ctxs[p] = k; }
+static bool krb_ctx_valid(void *p, KrbCtxKind k) { tt::ScopedLock l(g_krb_ctx_lock); auto it = g_krb_ctxs.find(p); return it != g_krb_ctxs.end() && it->second == k; }
+static bool krb_ctx_take(void *p, KrbCtxKind k)
+{
+    tt::ScopedLock l(g_krb_ctx_lock);
+    auto it = g_krb_ctxs.find(p);
+    if (it == g_krb_ctxs.end() || it->second != k) return false;
+    g_krb_ctxs.erase(it);
+    return true;
+}
+
 static WINAPI NTSTATUS krb_crc32_init(ULONG, void **ctx)
 {
     if (!ctx || !tt_mem_writable(ctx, sizeof(void *))) return STATUS_INVALID_PARAMETER;
@@ -2974,12 +2988,13 @@ static WINAPI NTSTATUS krb_crc32_init(ULONG, void **ctx)
     uint32_t *st = (uint32_t *)malloc(sizeof(uint32_t));
     if (!st) return (NTSTATUS)0xC0000017;
     *st = 0xFFFFFFFFu;
+    krb_ctx_track(st, KRB_CTX_CRC32);
     *ctx = st;
     return STATUS_SUCCESS;
 }
 static WINAPI NTSTATUS krb_crc32_sum(void *ctx, ULONG cb, const BYTE *data)
 {
-    if (!ctx || (cb && (!data || !tt_mem_readable(data, cb)))) return STATUS_INVALID_PARAMETER;
+    if (!ctx || !krb_ctx_valid(ctx, KRB_CTX_CRC32) || (cb && (!data || !tt_mem_readable(data, cb)))) return STATUS_INVALID_PARAMETER;
     uint32_t c = *(uint32_t *)ctx;
     for (ULONG i = 0; i < cb; i++) c = g_crc32_tab[(c ^ data[i]) & 0xFFu] ^ (c >> 8);
     *(uint32_t *)ctx = c;
@@ -2987,7 +3002,7 @@ static WINAPI NTSTATUS krb_crc32_sum(void *ctx, ULONG cb, const BYTE *data)
 }
 static WINAPI NTSTATUS krb_crc32_final(void *ctx, BYTE *out)
 {
-    if (!ctx || !out || !tt_mem_writable(out, 4)) return STATUS_INVALID_PARAMETER;
+    if (!ctx || !krb_ctx_valid(ctx, KRB_CTX_CRC32) || !out || !tt_mem_writable(out, 4)) return STATUS_INVALID_PARAMETER;
     uint32_t v = ~(*(uint32_t *)ctx);
     memcpy(out, &v, 4);
     return STATUS_SUCCESS;
@@ -2995,7 +3010,11 @@ static WINAPI NTSTATUS krb_crc32_final(void *ctx, BYTE *out)
 static WINAPI NTSTATUS krb_crc32_finish(void **ctx)
 {
     if (!ctx || !tt_mem_writable(ctx, sizeof(void *))) return STATUS_INVALID_PARAMETER;
-    if (*ctx) { free(*ctx); *ctx = nullptr; }
+    if (*ctx) {
+        if (!krb_ctx_take(*ctx, KRB_CTX_CRC32)) return STATUS_INVALID_PARAMETER;
+        free(*ctx);
+        *ctx = nullptr;
+    }
     return STATUS_SUCCESS;
 }
 
@@ -3009,18 +3028,19 @@ static WINAPI NTSTATUS krb_md5_init(ULONG, void **ctx)
         EVP_MD_CTX_free(c);
         return (NTSTATUS)0xC0000001;
     }
+    krb_ctx_track(c, KRB_CTX_MD5);
     *ctx = c;
     return STATUS_SUCCESS;
 }
 static WINAPI NTSTATUS krb_md5_sum(void *ctx, ULONG cb, const BYTE *data)
 {
-    if (!ctx || (cb && (!data || !tt_mem_readable(data, cb)))) return STATUS_INVALID_PARAMETER;
+    if (!ctx || !krb_ctx_valid(ctx, KRB_CTX_MD5) || (cb && (!data || !tt_mem_readable(data, cb)))) return STATUS_INVALID_PARAMETER;
     if (cb && EVP_DigestUpdate((EVP_MD_CTX *)ctx, data, cb) != 1) return (NTSTATUS)0xC0000001;
     return STATUS_SUCCESS;
 }
 static WINAPI NTSTATUS krb_md5_final(void *ctx, BYTE *out)
 {
-    if (!ctx || !out || !tt_mem_writable(out, 16)) return STATUS_INVALID_PARAMETER;
+    if (!ctx || !krb_ctx_valid(ctx, KRB_CTX_MD5) || !out || !tt_mem_writable(out, 16)) return STATUS_INVALID_PARAMETER;
     unsigned int len = 16;
     if (EVP_DigestFinal_ex((EVP_MD_CTX *)ctx, out, &len) != 1) return (NTSTATUS)0xC0000001;
     return STATUS_SUCCESS;
@@ -3028,7 +3048,11 @@ static WINAPI NTSTATUS krb_md5_final(void *ctx, BYTE *out)
 static WINAPI NTSTATUS krb_md5_finish(void **ctx)
 {
     if (!ctx || !tt_mem_writable(ctx, sizeof(void *))) return STATUS_INVALID_PARAMETER;
-    if (*ctx) { EVP_MD_CTX_free((EVP_MD_CTX *)*ctx); *ctx = nullptr; }
+    if (*ctx) {
+        if (!krb_ctx_take(*ctx, KRB_CTX_MD5)) return STATUS_INVALID_PARAMETER;
+        EVP_MD_CTX_free((EVP_MD_CTX *)*ctx);
+        *ctx = nullptr;
+    }
     return STATUS_SUCCESS;
 }
 
@@ -3074,20 +3098,21 @@ static WINAPI NTSTATUS krb_hmac_init_ex2(const BYTE *key, ULONG key_len, ULONG, 
         return (NTSTATUS)0xC0000001;
     }
     memset(ipad, 0, sizeof(ipad));
+    krb_ctx_track(c, KRB_CTX_HMAC);
     *ctx = c;
     return STATUS_SUCCESS;
 }
 static WINAPI NTSTATUS krb_hmac_init(ULONG f, void **ctx) { return krb_hmac_init_ex2(nullptr, 0, f, 0, ctx); }
 static WINAPI NTSTATUS krb_hmac_sum(void *ctx, ULONG cb, const BYTE *data)
 {
-    if (!ctx || (cb && (!data || !tt_mem_readable(data, cb)))) return STATUS_INVALID_PARAMETER;
+    if (!ctx || !krb_ctx_valid(ctx, KRB_CTX_HMAC) || (cb && (!data || !tt_mem_readable(data, cb)))) return STATUS_INVALID_PARAMETER;
     auto *c = (KrbHmacCtx *)ctx;
     if (cb && EVP_DigestUpdate(c->inner, data, cb) != 1) return (NTSTATUS)0xC0000001;
     return STATUS_SUCCESS;
 }
 static WINAPI NTSTATUS krb_hmac_final(void *ctx, BYTE *out)
 {
-    if (!ctx || !out || !tt_mem_writable(out, 12)) return STATUS_INVALID_PARAMETER;
+    if (!ctx || !krb_ctx_valid(ctx, KRB_CTX_HMAC) || !out || !tt_mem_writable(out, 12)) return STATUS_INVALID_PARAMETER;
     auto *c = (KrbHmacCtx *)ctx;
     EVP_MD_CTX *icopy = EVP_MD_CTX_new();
     EVP_MD_CTX *outer = EVP_MD_CTX_new();
@@ -3114,7 +3139,11 @@ static WINAPI NTSTATUS krb_hmac_final(void *ctx, BYTE *out)
 static WINAPI NTSTATUS krb_hmac_finish(void **ctx)
 {
     if (!ctx || !tt_mem_writable(ctx, sizeof(void *))) return STATUS_INVALID_PARAMETER;
-    if (*ctx) { delete (KrbHmacCtx *)*ctx; *ctx = nullptr; }
+    if (*ctx) {
+        if (!krb_ctx_take(*ctx, KRB_CTX_HMAC)) return STATUS_INVALID_PARAMETER;
+        delete (KrbHmacCtx *)*ctx;
+        *ctx = nullptr;
+    }
     return STATUS_SUCCESS;
 }
 
@@ -3140,6 +3169,7 @@ static WINAPI NTSTATUS krb_aes_init(const BYTE *key, ULONG key_len, ULONG, void 
     if (!c) return (NTSTATUS)0xC0000017;
     memcpy(c->key, key, key_len);
     c->key_len = (int)key_len;
+    krb_ctx_track(c, KRB_CTX_AES);
     *ctx = c;
     return STATUS_SUCCESS;
 }
@@ -3160,7 +3190,7 @@ static bool aes_ecb_block(const KrbAesCtx *c, const uint8_t in[16], uint8_t out[
 
 static WINAPI NTSTATUS krb_aes_crypt(void *ctx, const BYTE *in, ULONG in_len, BYTE *out, ULONG *out_len, bool enc)
 {
-    if (!ctx || !out_len || !tt_mem_writable(out_len, sizeof(ULONG))) return STATUS_INVALID_PARAMETER;
+    if (!ctx || !krb_ctx_valid(ctx, KRB_CTX_AES) || !out_len || !tt_mem_writable(out_len, sizeof(ULONG))) return STATUS_INVALID_PARAMETER;
     if (in_len < 16 || in_len > (ULONG)INT32_MAX || !in || !out ||
         !tt_mem_readable(in, in_len) || !tt_mem_writable(out, in_len))
         return STATUS_INVALID_PARAMETER;
@@ -3241,7 +3271,12 @@ static WINAPI NTSTATUS krb_aes_enc(void *ctx, const BYTE *in, ULONG len, BYTE *o
 static WINAPI NTSTATUS krb_aes_dec(void *ctx, const BYTE *in, ULONG len, BYTE *out, ULONG *olen) { return krb_aes_crypt(ctx, in, len, out, olen, false); }
 static WINAPI NTSTATUS krb_aes_finish(void **ctx) {
     if (!ctx || !tt_mem_writable(ctx, sizeof(void *))) return STATUS_INVALID_PARAMETER;
-    if (*ctx) { memset(*ctx, 0, sizeof(KrbAesCtx)); delete (KrbAesCtx *)*ctx; *ctx = nullptr; }
+    if (*ctx) {
+        if (!krb_ctx_take(*ctx, KRB_CTX_AES)) return STATUS_INVALID_PARAMETER;
+        memset(*ctx, 0, sizeof(KrbAesCtx));
+        delete (KrbAesCtx *)*ctx;
+        *ctx = nullptr;
+    }
     return STATUS_SUCCESS;
 }
 static WINAPI NTSTATUS krb_aes_randkey(const BYTE *, ULONG, BYTE *key) { return krb_gen_random(key, 16) ? STATUS_SUCCESS : (NTSTATUS)0xC0000001; }
@@ -3261,12 +3296,13 @@ static WINAPI NTSTATUS krb_rc4_init(const BYTE *key, ULONG key_len, ULONG, void 
     if (!c) return (NTSTATUS)0xC0000017;
     memcpy(c->key, key, key_len);
     c->key_len = key_len;
+    krb_ctx_track(c, KRB_CTX_RC4);
     *ctx = c;
     return STATUS_SUCCESS;
 }
 static WINAPI NTSTATUS krb_rc4_crypt(void *ctx, const BYTE *in, ULONG in_len, BYTE *out, ULONG *out_len)
 {
-    if (!ctx || !out_len || !tt_mem_writable(out_len, sizeof(ULONG))) return STATUS_INVALID_PARAMETER;
+    if (!ctx || !krb_ctx_valid(ctx, KRB_CTX_RC4) || !out_len || !tt_mem_writable(out_len, sizeof(ULONG))) return STATUS_INVALID_PARAMETER;
     if (in_len > 0 && (!in || !out || !tt_mem_readable(in, in_len) || !tt_mem_writable(out, in_len)))
         return STATUS_INVALID_PARAMETER;
     KrbRc4Ctx *c = (KrbRc4Ctx *)ctx;
@@ -3291,7 +3327,12 @@ static WINAPI NTSTATUS krb_rc4_crypt(void *ctx, const BYTE *in, ULONG in_len, BY
 static WINAPI NTSTATUS krb_rc4_finish(void **ctx)
 {
     if (!ctx || !tt_mem_writable(ctx, sizeof(void *))) return STATUS_INVALID_PARAMETER;
-    if (*ctx) { memset(*ctx, 0, sizeof(KrbRc4Ctx)); delete (KrbRc4Ctx *)*ctx; *ctx = nullptr; }
+    if (*ctx) {
+        if (!krb_ctx_take(*ctx, KRB_CTX_RC4)) return STATUS_INVALID_PARAMETER;
+        memset(*ctx, 0, sizeof(KrbRc4Ctx));
+        delete (KrbRc4Ctx *)*ctx;
+        *ctx = nullptr;
+    }
     return STATUS_SUCCESS;
 }
 

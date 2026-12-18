@@ -316,11 +316,25 @@ static WINAPI NTSTATUS_ tt_RtlUnsubscribeWnfNotificationWaitForCompletion(void *
     sub *s = (sub *)p;
     if (!s) return ST_INVALID_PARAMETER;
     pthread_mutex_lock(&sub_lock);
+    bool found = false;
+    if (subs) {
+        for (sub *cur : *subs) if (cur == s) { found = true; break; }
+    }
+    if (!found) {
+        pthread_mutex_unlock(&sub_lock);
+        return ST_INVALID_PARAMETER;
+    }
+    uint64_t state = s->state;
     s->dead = true;
     while (running == s && !on_watcher) pthread_cond_wait(&sub_cond, &sub_lock);
-    if (s->state != WNF_SHEL_FOREGROUND) {   /* never on the watcher's list walk: freed now */
-        for (size_t i = 0; i < subs->size(); i++) if ((*subs)[i] == s) { subs->erase(subs->begin() + (long)i); break; }
-        delete s;
+    if (state != WNF_SHEL_FOREGROUND && subs) {   /* never on the watcher's list walk: freed now */
+        for (size_t i = 0; i < subs->size(); i++) {
+            if ((*subs)[i] == s) {
+                subs->erase(subs->begin() + (long)i);
+                delete s;
+                break;
+            }
+        }
     }
     pthread_mutex_unlock(&sub_lock);
     return ST_SUCCESS;

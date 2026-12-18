@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -832,11 +833,15 @@ inline ULONG ht_idx(HT_TABLE_ *ht, ULONG_PTR sig)
     return (ULONG)((sig ^ (sig >> 16)) & (ht->TableSize - 1u));
 }
 
+pthread_mutex_t g_ht_lock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_set<void *> g_ht_tables;
+std::unordered_set<void *> g_ht_dirs;
+
 } // namespace
 
 static WINAPI BOOLEAN tt_RtlCreateHashTableEx(HT_TABLE_ **out_ht, ULONG init_size, ULONG shift, ULONG flags)
 {
-    if (!out_ht) return FALSE;
+    if (!out_ht || !tt_mem_writable(out_ht, sizeof(*out_ht))) return FALSE;
     ULONG sz = 128u;
     if (init_size > sz) {
         sz = 1u;
@@ -849,11 +854,17 @@ static WINAPI BOOLEAN tt_RtlCreateHashTableEx(HT_TABLE_ **out_ht, ULONG init_siz
         if (!ht) return FALSE;
         owned = true;
     } else {
+        if (!tt_mem_writable(ht, sizeof(HT_TABLE_))) return FALSE;
         memset(ht, 0, sizeof(HT_TABLE_));
     }
     LIST_ENTRY_ *buckets = (LIST_ENTRY_ *)calloc(sz, sizeof(LIST_ENTRY_));
     if (!buckets) { if (owned) free(ht); return FALSE; }
     for (ULONG i = 0; i < sz; i++) { buckets[i].Flink = &buckets[i]; buckets[i].Blink = &buckets[i]; }
+    {
+        tt::ScopedLock l(g_ht_lock);
+        g_ht_dirs.insert(buckets);
+        if (owned) g_ht_tables.insert(ht);
+    }
     ht->Flags = (flags & ~1u) | (owned ? 1u : 0u);
     ht->Shift = shift;
     ht->TableSize = sz;
@@ -870,10 +881,20 @@ static WINAPI BOOLEAN tt_RtlCreateHashTable(HT_TABLE_ **out_ht, ULONG shift, ULO
 
 static WINAPI void tt_RtlDeleteHashTable(HT_TABLE_ *ht)
 {
-    if (!ht) return;
-    free(ht->Directory);
-    ht->Directory = nullptr;
-    if (ht->Flags & 1u) free(ht);
+    if (!ht || !tt_mem_writable(ht, sizeof(*ht))) return;
+    void *dir = ht->Directory;
+    ULONG flags = ht->Flags;
+    bool own_dir = false, own_ht = false;
+    {
+        tt::ScopedLock l(g_ht_lock);
+        if (dir) own_dir = (g_ht_dirs.erase(dir) != 0);
+        if (flags & 1u) own_ht = (g_ht_tables.erase(ht) != 0);
+    }
+    if (own_dir) {
+        ht->Directory = nullptr;
+        free(dir);
+    }
+    if (own_ht) free(ht);
 }
 
 static WINAPI BOOLEAN tt_RtlInsertEntryHashTable(HT_TABLE_ *ht, HT_ENTRY_ *entry, ULONG_PTR sig, HT_CONTEXT_ *ctx)
@@ -932,12 +953,16 @@ static WINAPI HT_ENTRY_ *tt_RtlGetNextEntryHashTable(HT_TABLE_ *ht, HT_CONTEXT_ 
 
 static WINAPI BOOLEAN tt_RtlExpandHashTable(HT_TABLE_ *ht)
 {
-    if (!ht || !ht->Directory || ht->NumEnumerators || ht->TableSize >= (1u << 20)) return FALSE;
+    if (!ht || !tt_mem_writable(ht, sizeof(*ht)) || !ht->Directory || ht->NumEnumerators || ht->TableSize >= (1u << 20)) return FALSE;
+    LIST_ENTRY_ *ob = (LIST_ENTRY_ *)ht->Directory;
+    {
+        tt::ScopedLock l(g_ht_lock);
+        if (!g_ht_dirs.count(ob)) return FALSE;
+    }
     ULONG new_sz = ht->TableSize << 1;
     LIST_ENTRY_ *nb = (LIST_ENTRY_ *)calloc(new_sz, sizeof(LIST_ENTRY_));
     if (!nb) return FALSE;
     for (ULONG i = 0; i < new_sz; i++) { nb[i].Flink = &nb[i]; nb[i].Blink = &nb[i]; }
-    LIST_ENTRY_ *ob = (LIST_ENTRY_ *)ht->Directory;
     ULONG old_sz = ht->TableSize;
     ht->Directory = nb;
     ht->TableSize = new_sz;
@@ -953,7 +978,13 @@ static WINAPI BOOLEAN tt_RtlExpandHashTable(HT_TABLE_ *ht)
             list_insert_before(head, node);
         }
     }
-    free(ob);
+    bool own_ob = false;
+    {
+        tt::ScopedLock l(g_ht_lock);
+        own_ob = (g_ht_dirs.erase(ob) != 0);
+        g_ht_dirs.insert(nb);
+    }
+    if (own_ob) free(ob);
     return TRUE;
 }
 

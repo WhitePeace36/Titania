@@ -2,6 +2,7 @@
 #include "ws2_32_internal.h"
 #include "iphlpapi_shared.h"
 #include <new>
+#include <unordered_set>
 
 /* ------------------------------------------------------------------ name resolution */
 
@@ -75,6 +76,23 @@ static bool ipv6_out_of_reach(const addrinfo *res)
     freeifaddrs(ifs);
     return !have;
 }
+static pthread_mutex_t g_ai_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_set<void *> g_ai_nodes;
+static void *ai_alloc(size_t sz)
+{
+    void *p = calloc(1, sz);
+    if (p) { tt::ScopedLock l(g_ai_lock); g_ai_nodes.insert(p); }
+    return p;
+}
+template <class T> static void ai_free_list(T *a)
+{
+    while (a) {
+        { tt::ScopedLock l(g_ai_lock); if (!g_ai_nodes.erase(a)) break; }
+        T *n = a->ai_next;
+        free(a);
+        a = n;
+    }
+}
 static WINAPI void tt_freeaddrinfo(ws_addrinfo *a);
 /* drop_ipv6: without the global IPv6 addresses (the canonical name stays with the first entry); 0 or
  * WSA_NOT_ENOUGH_MEMORY (*out NULL) */
@@ -87,7 +105,7 @@ static int convert_ai(const addrinfo *res, bool drop_ipv6, ws_addrinfo **out)
         if (drop_ipv6 && global_ipv6(a->ai_addr)) continue;
         const char *name = a->ai_canonname ? a->ai_canonname : head ? nullptr : canon;
         size_t cn = name ? strlen(name) + 1 : 0;
-        uint8_t *blk = (uint8_t *)calloc(1, sizeof(ws_addrinfo) + a->ai_addrlen + cn + 8);
+        uint8_t *blk = (uint8_t *)ai_alloc(sizeof(ws_addrinfo) + a->ai_addrlen + cn + 8);
         if (!blk) { tt_freeaddrinfo(head); return 8 /* WSA_NOT_ENOUGH_MEMORY */; }
         ws_addrinfo *w = (ws_addrinfo *)blk;
         w->ai_flags = 0; w->ai_family = family_to_win(a->ai_family); w->ai_socktype = a->ai_socktype; w->ai_protocol = a->ai_protocol;
@@ -244,7 +262,7 @@ static bool clone_ai(const ws_addrinfo *src, ws_addrinfo **out)
     ws_addrinfo *head = nullptr, **tail = &head;
     for (const ws_addrinfo *a = src; a; a = a->ai_next) {
         size_t cn = a->ai_canonname ? strlen(a->ai_canonname) + 1 : 0;
-        uint8_t *blk = (uint8_t *)calloc(1, sizeof(ws_addrinfo) + a->ai_addrlen + cn + 8);
+        uint8_t *blk = (uint8_t *)ai_alloc(sizeof(ws_addrinfo) + a->ai_addrlen + cn + 8);
         if (!blk) { tt_freeaddrinfo(head); return false; }
         ws_addrinfo *w = (ws_addrinfo *)blk;
         *w = *a; w->ai_next = nullptr; w->ai_canonname = nullptr;
@@ -357,7 +375,7 @@ static WINAPI int tt_getaddrinfo(const char *node, const char *service, const ws
     set_wsa(r);   /* 0 on success, as Windows */
     return r;
 }
-static WINAPI void tt_freeaddrinfo(ws_addrinfo *a) { while (a) { ws_addrinfo *n = a->ai_next; free(a); a = n; } }
+static WINAPI void tt_freeaddrinfo(ws_addrinfo *a) { ai_free_list(a); }
 
 static WINAPI void tt_FreeAddrInfoW(ws_addrinfow *a);
 static int getaddrinfow_core(LPCWSTR node, LPCWSTR service, const ws_addrinfow *hints, ws_addrinfow **out)
@@ -390,7 +408,7 @@ static int getaddrinfow_core(LPCWSTR node, LPCWSTR service, const ws_addrinfow *
     for (ws_addrinfo *a = res; a; a = a->ai_next) {
         tt::U16 cn(a->ai_canonname);
         size_t cl = cn.c_str() ? (tt_wcslen(cn.c_str()) + 1) * 2 : 0;
-        uint8_t *blk = (uint8_t *)calloc(1, sizeof(ws_addrinfow) + a->ai_addrlen + cl + 8);
+        uint8_t *blk = (uint8_t *)ai_alloc(sizeof(ws_addrinfow) + a->ai_addrlen + cl + 8);
         if (!blk) { tt_FreeAddrInfoW(head); tt_freeaddrinfo(res); return 8 /* WSA_NOT_ENOUGH_MEMORY */; }
         ws_addrinfow *w = (ws_addrinfow *)blk;
         w->ai_flags = a->ai_flags; w->ai_family = a->ai_family; w->ai_socktype = a->ai_socktype; w->ai_protocol = a->ai_protocol;
@@ -410,7 +428,7 @@ static WINAPI int tt_GetAddrInfoW(LPCWSTR node, LPCWSTR service, const ws_addrin
     set_wsa(r);   /* 0 on success, as Windows */
     return r;
 }
-static WINAPI void tt_FreeAddrInfoW(ws_addrinfow *a) { while (a) { ws_addrinfow *n = a->ai_next; free(a); a = n; } }
+static WINAPI void tt_FreeAddrInfoW(ws_addrinfow *a) { ai_free_list(a); }
 
 static int serv_port_name(int port, bool udp, char *out, DWORD len);   /* below */
 WINAPI int tt_ws2::tt_getnameinfo(const void *sa, int salen, char *host, DWORD hl, char *serv, DWORD sl, int flags)
@@ -1009,7 +1027,7 @@ typedef struct ws_addrinfoexw {
 } ws_addrinfoexw;
 TT_ASSERT64(sizeof(ws_addrinfoexw) == 72, "ADDRINFOEXW layout");
 
-static WINAPI void tt_FreeAddrInfoExW(ws_addrinfoexw *a) { while (a) { ws_addrinfoexw *n = a->ai_next; free(a); a = n; } }
+static WINAPI void tt_FreeAddrInfoExW(ws_addrinfoexw *a) { ai_free_list(a); }
 static int gai_ex(const WCHAR *name, const WCHAR *service, const ws_addrinfoexw *hints, ws_addrinfoexw **out)
 {
     ws_addrinfow h = {}, *res = nullptr;
@@ -1020,7 +1038,7 @@ static int gai_ex(const WCHAR *name, const WCHAR *service, const ws_addrinfoexw 
     ws_addrinfoexw *head = nullptr, **tail = &head;
     for (ws_addrinfow *a = res; a; a = a->ai_next) {
         size_t cl = a->ai_canonname ? (tt_wcslen(a->ai_canonname) + 1) * 2 : 0;
-        uint8_t *blk = (uint8_t *)calloc(1, sizeof(ws_addrinfoexw) + a->ai_addrlen + cl + 8);
+        uint8_t *blk = (uint8_t *)ai_alloc(sizeof(ws_addrinfoexw) + a->ai_addrlen + cl + 8);
         if (!blk) { tt_FreeAddrInfoExW(head); tt_FreeAddrInfoW(res); return 8 /* WSA_NOT_ENOUGH_MEMORY */; }
         ws_addrinfoexw *w = (ws_addrinfoexw *)blk;
         w->ai_flags = a->ai_flags; w->ai_family = a->ai_family; w->ai_socktype = a->ai_socktype; w->ai_protocol = a->ai_protocol;

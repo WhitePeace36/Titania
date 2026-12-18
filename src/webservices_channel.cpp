@@ -108,11 +108,11 @@ struct WS_MESSAGE {
 };
 
 static bool valid_message(const WS_MESSAGE *m) {
-    return m && probe_read_t(m) && m->magic == MAGIC_MSG;
+    return ws_obj_valid(m, MAGIC_MSG);
 }
 
 static bool valid_heap(const WS_HEAP *h) {
-    return h && probe_read_t(h) && h->magic == MAGIC_HEAP;
+    return ws_obj_valid(h, MAGIC_HEAP);
 }
 
 HRESULT WINAPI WsGetHeaderAttributes(WS_MESSAGE *message, WS_XML_READER *reader, ULONG *headerAttributes, WS_ERROR *error);
@@ -217,12 +217,13 @@ HRESULT WINAPI WsCreateMessage(WS_ENVELOPE_VERSION envelopeVersion,
     if (FAILED(hr)) { delete m; return hr; }
     hr = WsCreateHeap(m->heapMaxSize, 0, nullptr, 0, &m->heap, error);
     if (FAILED(hr)) { delete m; return hr; }
+    ws_obj_register(m, MAGIC_MSG);
     *message = m;
     return S_OK;
 }
 
 void WINAPI WsFreeMessage(WS_MESSAGE *message) {
-    if (!valid_message(message)) return;
+    if (!ws_obj_unregister(message, MAGIC_MSG)) return;
     message->magic = 0;
     delete message;
 }
@@ -1571,11 +1572,11 @@ struct WS_LISTENER {
 };
 
 static bool valid_channel(const WS_CHANNEL *c) {
-    return c && probe_read_t(c) && c->magic == MAGIC_CHAN;
+    return ws_obj_valid(c, MAGIC_CHAN);
 }
 
 static bool valid_listener(const WS_LISTENER *l) {
-    return l && probe_read_t(l) && l->magic == MAGIC_LIST;
+    return ws_obj_valid(l, MAGIC_LIST);
 }
 
 static size_t channel_max_msg_bytes(const WS_CHANNEL *ch) {
@@ -1811,6 +1812,7 @@ HRESULT WINAPI WsCreateChannel(WS_CHANNEL_TYPE channelType, WS_CHANNEL_BINDING c
         if (FAILED(hr)) { delete ch; return hr; }
     }
 
+    ws_obj_register(ch, MAGIC_CHAN);
     *channel = ch;
     return S_OK;
 }
@@ -1833,6 +1835,7 @@ HRESULT WINAPI WsCreateChannelForListener(WS_LISTENER *listener, const WS_CHANNE
         if (FAILED(hr)) { delete ch; return hr; }
         ch->isCustom = true;
     }
+    ws_obj_register(ch, MAGIC_CHAN);
     *channel = ch;
     return S_OK;
 }
@@ -1844,7 +1847,7 @@ HRESULT WINAPI WsCreateMessageForChannel(WS_CHANNEL *channel, const WS_MESSAGE_P
 }
 
 void WINAPI WsFreeChannel(WS_CHANNEL *channel) {
-    if (!valid_channel(channel)) return;
+    if (!ws_obj_unregister(channel, MAGIC_CHAN)) return;
     pthread_mutex_lock(&channel->lock);
     channel->aborted = true;
     if (channel->sockFd >= 0) shutdown(channel->sockFd, SHUT_RDWR);
@@ -2827,12 +2830,13 @@ HRESULT WINAPI WsCreateListener(WS_CHANNEL_TYPE channelType, WS_CHANNEL_BINDING 
                                                  &l->customInstance, error);
         if (FAILED(hr)) { delete l; return hr; }
     }
+    ws_obj_register(l, MAGIC_LIST);
     *listener = l;
     return S_OK;
 }
 
 void WINAPI WsFreeListener(WS_LISTENER *listener) {
-    if (!valid_listener(listener)) return;
+    if (!ws_obj_unregister(listener, MAGIC_LIST)) return;
     if (listener->isCustom && listener->customCbs.freeListenerCallback && listener->customInstance)
         listener->customCbs.freeListenerCallback(listener->customInstance);
     listener->magic = 0;
@@ -3165,7 +3169,7 @@ struct WS_SERVICE_PROXY {
 };
 
 static bool valid_proxy(const WS_SERVICE_PROXY *p) {
-    return p && probe_read_t(p) && p->magic == MAGIC_PROXY;
+    return ws_obj_valid(p, MAGIC_PROXY);
 }
 
 static HRESULT apply_proxy_properties(WS_SERVICE_PROXY *p, const WS_PROXY_PROPERTY *props, ULONG count) {
@@ -3219,6 +3223,7 @@ HRESULT WINAPI WsCreateServiceProxy(WS_CHANNEL_TYPE channelType, WS_CHANNEL_BIND
                              securityDescription, &p->channel, error);
     }
     if (FAILED(hr)) { delete p; return hr; }
+    ws_obj_register(p, MAGIC_PROXY);
     *serviceProxy = p;
     return S_OK;
 }
@@ -3278,7 +3283,7 @@ HRESULT WINAPI WsCreateServiceProxyFromTemplate(WS_CHANNEL_TYPE channelType,
 }
 
 void WINAPI WsFreeServiceProxy(WS_SERVICE_PROXY *serviceProxy) {
-    if (!valid_proxy(serviceProxy)) return;
+    if (!ws_obj_unregister(serviceProxy, MAGIC_PROXY)) return;
     serviceProxy->magic = 0;
     delete serviceProxy;
 }
@@ -3612,7 +3617,7 @@ struct WS_SERVICE_HOST {
 };
 
 static bool valid_host(const WS_SERVICE_HOST *h) {
-    return h && probe_read_t(h) && h->magic == MAGIC_HOST;
+    return ws_obj_valid(h, MAGIC_HOST);
 }
 
 static bool valid_opctx(const WS_OPERATION_CONTEXT *c) {
@@ -3709,6 +3714,7 @@ HRESULT WINAPI WsCreateServiceHost(const WS_SERVICE_ENDPOINT **endpoints, const 
         h->endpoints.push_back(e);
     }
 
+    ws_obj_register(h, MAGIC_HOST);
     *serviceHost = h;
     return S_OK;
 }
@@ -3864,7 +3870,7 @@ HRESULT WINAPI WsResetServiceHost(WS_SERVICE_HOST *serviceHost, WS_ERROR *error)
 }
 
 void WINAPI WsFreeServiceHost(WS_SERVICE_HOST *serviceHost) {
-    if (!valid_host(serviceHost)) return;
+    if (!ws_obj_unregister(serviceHost, MAGIC_HOST)) return;
     host_stop_all(serviceHost, true);
     serviceHost->magic = 0;
     delete serviceHost;
@@ -3980,7 +3986,7 @@ struct WS_METADATA {
 };
 
 static bool valid_metadata(const WS_METADATA *m) {
-    return m && probe_read_t(m) && m->magic == MAGIC_META;
+    return ws_obj_valid(m, MAGIC_META);
 }
 
 static bool valid_policy(const WS_POLICY *p) {
@@ -4004,12 +4010,13 @@ HRESULT WINAPI WsCreateMetadata(const WS_METADATA_PROPERTY *properties, ULONG pr
         else if (p.id == WS_METADATA_PROPERTY_VERIFY_HOST_NAMES && p.valueSize == sizeof(BOOL))
             memcpy(&m->verifyHostNames, p.value, sizeof(BOOL));
     }
+    ws_obj_register(m, MAGIC_META);
     *metadata = m;
     return S_OK;
 }
 
 void WINAPI WsFreeMetadata(WS_METADATA *metadata) {
-    if (!valid_metadata(metadata)) return;
+    if (!ws_obj_unregister(metadata, MAGIC_META)) return;
     metadata->magic = 0;
     delete metadata;
 }
@@ -4221,7 +4228,7 @@ struct WS_SECURITY_CONTEXT {
 };
 
 static bool valid_token(const WS_SECURITY_TOKEN *t) {
-    return t && probe_read_t(t) && t->magic == MAGIC_TOKEN;
+    return ws_obj_valid(t, MAGIC_TOKEN);
 }
 
 static bool valid_secctx(const WS_SECURITY_CONTEXT *c) {
@@ -4251,12 +4258,13 @@ HRESULT WINAPI WsCreateXmlSecurityToken(WS_XML_BUFFER *tokenXml, WS_SECURITY_KEY
         }
     }
     if (tokenKey && probe_read_t(tokenKey)) t->keyType = tokenKey->keyHandleType;
+    ws_obj_register(t, MAGIC_TOKEN);
     *token = t;
     return S_OK;
 }
 
 void WINAPI WsFreeSecurityToken(WS_SECURITY_TOKEN *token) {
-    if (!valid_token(token)) return;
+    if (!ws_obj_unregister(token, MAGIC_TOKEN)) return;
     token->magic = 0;
     delete token;
 }

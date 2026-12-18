@@ -29,6 +29,7 @@
 #include <unistd.h>
 #include <algorithm>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace tt_wpcap {
@@ -690,9 +691,18 @@ static void *clone_win_sockaddr(const struct sockaddr *sa)
     return nullptr;
 }
 
+static pthread_mutex_t g_pcap_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_set<PcapHandle *> g_pcap_handles;
+static std::unordered_set<PcapDumper *> g_pcap_dumpers;
+static std::unordered_set<win_pcap_if *> g_pcap_if_nodes;
+static std::unordered_set<void *> g_pcap_datalinks;
+static std::unordered_set<void *> g_pcap_tstamptypes;
+static std::unordered_set<void *> g_pcap_bpf_insns;
+
 static void free_win_if_list(win_pcap_if *head)
 {
     while (head) {
+        { tt::ScopedLock l(g_pcap_lock); if (!g_pcap_if_nodes.erase(head)) break; }
         win_pcap_if *next = head->next;
         free(head->name);
         free(head->description);
@@ -790,6 +800,7 @@ static CDECL int tt_pcap_findalldevs(win_pcap_if **alldevsp, char *errbuf)
         if (!dev) {
             dev = (win_pcap_if *)calloc(1, sizeof(win_pcap_if));
             if (!dev) { freeifaddrs(ifap); free_win_if_list(head); set_err(errbuf, "out of memory"); return PCAP_ERROR; }
+            { tt::ScopedLock l(g_pcap_lock); g_pcap_if_nodes.insert(dev); }
             dev->name = strdup(ifa->ifa_name);
             char desc[128];
             snprintf(desc, sizeof(desc), "Linux interface %s", ifa->ifa_name);
@@ -879,6 +890,7 @@ static CDECL PcapHandle *tt_pcap_open_dead(int linktype, int snaplen)
     p->activated = true;
     p->linktype = linktype;
     p->snaplen = snaplen > 0 ? snaplen : 65535;
+    { tt::ScopedLock l(g_pcap_lock); g_pcap_handles.insert(p); }
     return p;
 }
 
@@ -925,6 +937,7 @@ static CDECL PcapHandle *tt_pcap_open_offline(const char *fname, char *errbuf)
     p->snaplen = (int)snap;
     p->linktype = (int)link;
     p->fp = fp;
+    { tt::ScopedLock l(g_pcap_lock); g_pcap_handles.insert(p); }
     return p;
 }
 
@@ -949,6 +962,7 @@ static CDECL PcapHandle *tt_pcap_create(const char *source, char *errbuf)
             return nullptr;
         }
     }
+    { tt::ScopedLock l(g_pcap_lock); g_pcap_handles.insert(p); }
     return p;
 }
 
@@ -977,6 +991,7 @@ static CDECL PcapHandle *tt_pcap_open_live(const char *source, int snaplen, int 
         p->timeout_ms = to_ms;
         p->device = src;
         if (h.datalink) p->linktype = h.datalink(hp);
+        { tt::ScopedLock l(g_pcap_lock); g_pcap_handles.insert(p); }
         return p;
     }
     set_err(errbuf, "live capture requires libpcap and CAP_NET_RAW");
@@ -1015,6 +1030,7 @@ static CDECL int tt_pcap_activate(PcapHandle *p)
 static CDECL void tt_pcap_close(PcapHandle *p)
 {
     if (!p) return;
+    { tt::ScopedLock l(g_pcap_lock); if (!g_pcap_handles.erase(p)) return; }
     HostPcapApi &h = host_pcap();
     if (p->host && h.close_fn) h.close_fn(p->host);
     if (p->fp) fclose(p->fp);
@@ -1094,17 +1110,24 @@ static CDECL int tt_pcap_list_datalinks(PcapHandle *p, int **dlt_buf)
         if (!copy) { h.free_datalinks(hbuf); return PCAP_ERROR; }
         if (n > 0 && hbuf) memcpy(copy, hbuf, (size_t)n * sizeof(int));
         h.free_datalinks(hbuf);
+        { tt::ScopedLock l(g_pcap_lock); g_pcap_datalinks.insert(copy); }
         *dlt_buf = copy;
         return n;
     }
     int *copy = (int *)malloc(sizeof(int));
     if (!copy) return PCAP_ERROR;
     copy[0] = p->linktype;
+    { tt::ScopedLock l(g_pcap_lock); g_pcap_datalinks.insert(copy); }
     *dlt_buf = copy;
     return 1;
 }
 
-static CDECL void tt_pcap_free_datalinks(int *dlt_list) { free(dlt_list); }
+static CDECL void tt_pcap_free_datalinks(int *dlt_list)
+{
+    if (!dlt_list) return;
+    { tt::ScopedLock l(g_pcap_lock); if (!g_pcap_datalinks.erase(dlt_list)) return; }
+    free(dlt_list);
+}
 
 static CDECL int tt_pcap_list_tstamp_types(PcapHandle *p, int **tstamp_typesp)
 {
@@ -1118,17 +1141,24 @@ static CDECL int tt_pcap_list_tstamp_types(PcapHandle *p, int **tstamp_typesp)
         if (!copy) { h.free_tstamp_types(hbuf); return PCAP_ERROR; }
         if (n > 0 && hbuf) memcpy(copy, hbuf, (size_t)n * sizeof(int));
         h.free_tstamp_types(hbuf);
+        { tt::ScopedLock l(g_pcap_lock); g_pcap_tstamptypes.insert(copy); }
         *tstamp_typesp = copy;
         return n;
     }
     int *copy = (int *)malloc(sizeof(int));
     if (!copy) return PCAP_ERROR;
     copy[0] = PCAP_TSTAMP_HOST;
+    { tt::ScopedLock l(g_pcap_lock); g_pcap_tstamptypes.insert(copy); }
     *tstamp_typesp = copy;
     return 1;
 }
 
-static CDECL void tt_pcap_free_tstamp_types(int *tstamp_types) { free(tstamp_types); }
+static CDECL void tt_pcap_free_tstamp_types(int *tstamp_types)
+{
+    if (!tstamp_types) return;
+    { tt::ScopedLock l(g_pcap_lock); if (!g_pcap_tstamptypes.erase(tstamp_types)) return; }
+    free(tstamp_types);
+}
 
 static CDECL int tt_pcap_tstamp_type_name_to_val(const char *name)
 {
@@ -1306,6 +1336,7 @@ static CDECL int tt_pcap_compile(PcapHandle *p, win_bpf_program *fp, const char 
                 win_bpf_insn *copy = (win_bpf_insn *)malloc((tmp.bf_len ? (size_t)tmp.bf_len : 1u) * sizeof(win_bpf_insn));
                 if (copy) {
                     if (tmp.bf_len && tmp.bf_insns) memcpy(copy, tmp.bf_insns, (size_t)tmp.bf_len * sizeof(win_bpf_insn));
+                    { tt::ScopedLock l(g_pcap_lock); g_pcap_bpf_insns.insert(copy); }
                     fp->bf_len = tmp.bf_len;
                     fp->bf_insns = copy;
                     h.freecode(&tmp);
@@ -1324,6 +1355,7 @@ static CDECL int tt_pcap_compile(PcapHandle *p, win_bpf_program *fp, const char 
     win_bpf_insn *copy = (win_bpf_insn *)malloc(insns.size() * sizeof(win_bpf_insn));
     if (!copy) return PCAP_ERROR;
     memcpy(copy, insns.data(), insns.size() * sizeof(win_bpf_insn));
+    { tt::ScopedLock l(g_pcap_lock); g_pcap_bpf_insns.insert(copy); }
     fp->bf_len = (uint32_t)insns.size();
     fp->bf_insns = copy;
     return 0;
@@ -1332,7 +1364,10 @@ static CDECL int tt_pcap_compile(PcapHandle *p, win_bpf_program *fp, const char 
 static CDECL void tt_pcap_freecode(win_bpf_program *fp)
 {
     if (!fp || !tt_mem_writable(fp, sizeof(win_bpf_program))) return;
-    free(fp->bf_insns);
+    void *insns = fp->bf_insns;
+    bool owned = false;
+    if (insns) { tt::ScopedLock l(g_pcap_lock); owned = (g_pcap_bpf_insns.erase(insns) != 0); }
+    if (owned) free(insns);
     fp->bf_insns = nullptr;
     fp->bf_len = 0;
 }
@@ -1480,6 +1515,7 @@ static CDECL PcapDumper *tt_pcap_dump_open(PcapHandle *p, const char *fname)
     PcapDumper *d = new (std::nothrow) PcapDumper();
     if (!d) { if (fp != stdout) fclose(fp); return nullptr; }
     d->fp = fp;
+    { tt::ScopedLock l(g_pcap_lock); g_pcap_dumpers.insert(d); }
     return d;
 }
 
@@ -1498,6 +1534,7 @@ static CDECL void tt_pcap_dump(uint8_t *user, const win_pcap_pkthdr *h, const ui
 static CDECL void tt_pcap_dump_close(PcapDumper *d)
 {
     if (!d) return;
+    { tt::ScopedLock l(g_pcap_lock); if (!g_pcap_dumpers.erase(d)) return; }
     if (d->fp && d->fp != stdout) fclose(d->fp);
     delete d;
 }

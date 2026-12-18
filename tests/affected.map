@@ -3890,3 +3890,29 @@ src/crypt_message.cpp     ^wave_1176_callback_probe_appcall_1\b
 src/cryptnet.cpp          ^wave_1176_callback_probe_appcall_1\b
 src/cryptxml.cpp          ^wave_1176_callback_probe_appcall_1\b
 src/ole32_ext.cpp         ^wave_1176_callback_probe_appcall_1\b
+
+# wave_1175: Class 1A/1B host free/delete/realloc validation & Class 3 p3_com_sat lock-held guest ptr derefs
+tests/wave_1175_host_free_validation_1.c ^wave_1175_host_free_validation_1\b
+src/iphlpapi.cpp          ^(iphlpapi|wave_1175_host_free_validation_1)\b
+src/credman.cpp           ^(credman|wave_1175_host_free_validation_1)\b
+src/ntdll_ldr.cpp         ^(ntdll|wave_1175_host_free_validation_1)\b
+src/ntdll_rtl_range.cpp   ^(ntdll|wave_1175_host_free_validation_1)\b
+src/ws2_32_dns.cpp        ^(sockets|wave_1175_host_free_validation_1)\b
+src/wpcap.cpp             ^wave_1175_host_free_validation_1\b
+src/p4_satellites.cpp     ^wave_1175_host_free_validation_1\b
+src/kernel32_ext.cpp      ^(kernelext|wave_1175_host_free_validation_1)\b
+src/p2_web_ext.cpp        ^wave_1175_host_free_validation_1\b
+src/dwrite.cpp            ^(dwrite|wave_1175_host_free_validation_1)\b
+src/msvcrt.cpp            ^(crt|wave_1175_host_free_validation_1)\b
+src/wnf.cpp               ^(ntdll|wave_1175_host_free_validation_1)\b
+src/webservices_internal.h ^(webservices|wave_1175_host_free_validation_1)\b
+src/webservices.cpp       ^(webservices|wave_1175_host_free_validation_1)\b
+src/webservices_channel.cpp ^(webservices|wave_1175_host_free_validation_1)\b
+src/webservices_xml.cpp   ^(webservices|wave_1175_host_free_validation_1)\b
+src/crypt_chain.cpp       ^(crypt32|wave_1175_host_free_validation_1)\b
+src/ntdll_trace_ext.cpp   ^(ntdll|wave_1175_host_free_validation_1)\b
+src/atom.cpp              ^(atom|wave_1175_host_free_validation_1)\b
+src/shobj.cpp             ^(shared|wave_1175_host_free_validation_1)\b
+src/hid.cpp               ^(hid|wave_1175_host_free_validation_1)\b
+src/kernel32_more.cpp     ^(files|wave_1175_host_free_validation_1)\b
+src/p3_com_sat.cpp        ^(p3_com_450|wave_1175_host_free_validation_1)\b

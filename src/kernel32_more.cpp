@@ -61,12 +61,14 @@ bool copy_w(const std::string &s, WCHAR *out, DWORD n)
     return true;
 }
 struct vol_iter { DWORD magic; int next; };
-/* a closed iterator fails with ERROR_INVALID_HANDLE as on Windows: its magic is read after the delete on purpose
- * (no_sanitize_address/thread: make asan/tsan) */
-__attribute__((no_sanitize_address, no_sanitize_thread)) vol_iter *as_vol(HANDLE h)
+pthread_mutex_t g_vol_lock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_set<vol_iter *> g_vol_iters;
+vol_iter *as_vol(HANDLE h)
 {
+    if (!h || h == INVALID_HANDLE_VALUE) return nullptr;
     vol_iter *it = (vol_iter *)h;
-    return it && h != INVALID_HANDLE_VALUE && it->magic == 0x564F4C49 ? it : nullptr;
+    tt::ScopedLock l(g_vol_lock);
+    return g_vol_iters.count(it) && it->magic == 0x564F4C49 ? it : nullptr;
 }
 }
 
@@ -77,6 +79,7 @@ static WINAPI HANDLE tt_FindFirstVolumeW(WCHAR *out, DWORD n)
     if (!copy_w(volume_name(d[0]), out, n)) { tt_set_last_error(ERROR_FILENAME_EXCED_RANGE_); return INVALID_HANDLE_VALUE; }
     vol_iter *it = new (std::nothrow) vol_iter{ 0x564F4C49, 1 };
     if (!it) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+    { tt::ScopedLock l(g_vol_lock); g_vol_iters.insert(it); }
     return (HANDLE)it;
 }
 static WINAPI BOOL tt_FindNextVolumeW(HANDLE h, WCHAR *out, DWORD n)
@@ -92,8 +95,12 @@ static WINAPI BOOL tt_FindNextVolumeW(HANDLE h, WCHAR *out, DWORD n)
 }
 static WINAPI BOOL tt_FindVolumeClose(HANDLE h)
 {
-    vol_iter *it = as_vol(h);
-    if (!it) { tt_set_last_error(ERROR_INVALID_HANDLE_); return FALSE; }
+    if (!h || h == INVALID_HANDLE_VALUE) { tt_set_last_error(ERROR_INVALID_HANDLE_); return FALSE; }
+    vol_iter *it = (vol_iter *)h;
+    {
+        tt::ScopedLock l(g_vol_lock);
+        if (!g_vol_iters.erase(it)) { tt_set_last_error(ERROR_INVALID_HANDLE_); return FALSE; }
+    }
     tt::kill_magic(it->magic);
     delete it;
     return TRUE;

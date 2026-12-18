@@ -17,6 +17,7 @@
 #include "crt_locale.h"
 #include "crt_x87.h"
 #include <limits.h>
+#include <unordered_set>
 /* ------------------------------------------------------------------ errno / locks / startup */
 
 /* errno is the host's thread-local errno: Titania's CRT functions report through it, and the program's
@@ -413,6 +414,7 @@ static CDECL void __attribute__((noreturn)) tt_terminate(void) { crt_terminate(f
 static CDECL void __attribute__((noreturn)) ucrt_terminate(void) { crt_terminate(true); }
 typedef struct { vfn *first, *last, *end; } onexit_table;
 static pthread_mutex_t onexit_table_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_set<uintptr_t> onexit_table_bufs;
 static CDECL int tt__initialize_onexit_table(onexit_table *t)
 {
     if (!t) return -1;
@@ -425,13 +427,21 @@ static CDECL int tt__register_onexit_function(onexit_table *t, vfn f)
     if (!t) return -1;
     (void)*(vfn *volatile *)&t->last;   /* a bad table faults here, not with the lock held */
     pthread_mutex_lock(&onexit_table_lock);
+    if (t->first && !onexit_table_bufs.count((uintptr_t)t->first)) { pthread_mutex_unlock(&onexit_table_lock); return -1; }
     if (t->last == t->end) {
         size_t used = t->first ? (size_t)(t->last - t->first) : 0;
         size_t cap = t->first ? (size_t)(t->end - t->first) : 0;
         if (cap > SIZE_MAX / (2 * sizeof(vfn))) { pthread_mutex_unlock(&onexit_table_lock); return -1; }
         size_t ncap = cap ? cap * 2 : 32;
-        vfn *b = (vfn *)realloc(t->first, ncap * sizeof(vfn));
+        vfn *old = t->first;
+        uintptr_t old_key = (uintptr_t)old;
+        vfn *b = (vfn *)realloc(old, ncap * sizeof(vfn));
         if (!b) { pthread_mutex_unlock(&onexit_table_lock); return -1; }
+        uintptr_t new_key = (uintptr_t)b;
+        if (old_key != new_key) {
+            if (old_key) onexit_table_bufs.erase(old_key);
+            onexit_table_bufs.insert(new_key);
+        }
         t->first = b; t->last = b + used; t->end = b + ncap;
     }
     *t->last++ = f;
@@ -444,8 +454,14 @@ static CDECL int tt__execute_onexit_table(onexit_table *t)
     (void)*(vfn *volatile *)&t->last;
     for (;;) {
         pthread_mutex_lock(&onexit_table_lock);
+        if (t->first && !onexit_table_bufs.count((uintptr_t)t->first)) {
+            bool sentinel = (t->first == (vfn *)(uintptr_t)-1 && t->last == t->first && t->end == t->first);
+            pthread_mutex_unlock(&onexit_table_lock);
+            return sentinel ? 0 : -1;
+        }
         if (!t->first || t->last <= t->first) {
             vfn *buf = t->first;
+            if (buf) onexit_table_bufs.erase((uintptr_t)buf);
             t->first = t->last = t->end = NULL;
             pthread_mutex_unlock(&onexit_table_lock);
             free(buf);

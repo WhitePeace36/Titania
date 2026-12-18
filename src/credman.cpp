@@ -718,7 +718,7 @@ template <class C> BOOL cred_read(const C *target, DWORD type, DWORD flags, CRED
     std::vector<cred_rec> v; DWORD err = 0;
     if (!store_list(&key, &v, &err)) { tt_set_last_error(err); return FALSE; }
     if (v.empty()) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
-    char *b = (char *)malloc(out_size<C>(v[0]));
+    char *b = (char *)tt_heap_alloc(out_size<C>(v[0]), false);
     if (!b) { tt_set_last_error(ERROR_OUTOFMEMORY_); return FALSE; }
     *out = out_fill<C>(v[0], b);
     for (cred_rec &r : v) OPENSSL_cleanse(r.blob.data(), r.blob.size());
@@ -765,7 +765,7 @@ template <class C> BOOL cred_enumerate(const C *filter, DWORD flags, DWORD *coun
     if (v.empty()) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
     size_t total = align8(v.size() * sizeof(void *));
     for (const cred_rec &r : v) total += out_size<C>(r);
-    char *b = (char *)malloc(total);
+    char *b = (char *)tt_heap_alloc(total, false);
     if (!b) { tt_set_last_error(ERROR_OUTOFMEMORY_); return FALSE; }
     CREDENTIAL_<C> **arr = (CREDENTIAL_<C> **)b;
     char *p = b + align8(v.size() * sizeof(void *));
@@ -790,7 +790,6 @@ static WINAPI void tt_CredFree(void *p)
 {
     if (!p) return;
     if (tt_heap_size(p) != (size_t)-1) tt_heap_free(p);
-    else free(p);
 }
 /* the most persistent Persist each type allows: a standalone (non-domain) Windows 10/11 machine */
 static WINAPI BOOL tt_CredGetSessionTypes(DWORD n, DWORD *persist)
@@ -936,7 +935,7 @@ static WINAPI BOOL tt_CredMarshalCredentialW(DWORD type, void *cred, WCHAR **out
         memcpy(&ci, cred, sizeof ci);
         if (ci.cbSize < sizeof(ci)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         size_t chars = 3 + cred_b64_len(CERT_HASH_LENGTH_) + 1;
-        p = (WCHAR *)malloc(chars * sizeof(WCHAR));
+        p = (WCHAR *)tt_heap_alloc(chars * sizeof(WCHAR), false);
         if (!p) { tt_set_last_error(ERROR_OUTOFMEMORY_); return FALSE; }
         p[0] = '@'; p[1] = '@'; p[2] = (WCHAR)('A' + type);
         size_t n = cred_b64_encode(ci.rgbHashOfCert, CERT_HASH_LENGTH_, p + 3);
@@ -953,7 +952,7 @@ static WINAPI BOOL tt_CredMarshalCredentialW(DWORD type, void *cred, WCHAR **out
         }
         DWORD bytes = (DWORD)(wlen * sizeof(WCHAR));
         size_t chars = 3 + cred_b64_len(sizeof(DWORD)) + cred_b64_len(bytes) + 1;
-        p = (WCHAR *)malloc(chars * sizeof(WCHAR));
+        p = (WCHAR *)tt_heap_alloc(chars * sizeof(WCHAR), false);
         if (!p) { tt_set_last_error(ERROR_OUTOFMEMORY_); return FALSE; }
         p[0] = '@'; p[1] = '@'; p[2] = (WCHAR)('A' + type);
         size_t n = cred_b64_encode((const BYTE *)&bytes, sizeof(DWORD), p + 3);
@@ -968,7 +967,7 @@ static WINAPI BOOL tt_CredMarshalCredentialW(DWORD type, void *cred, WCHAR **out
             return FALSE;
         }
         size_t chars = 3 + cred_b64_len(sizeof(DWORD)) + cred_b64_len(bi.cbBlob) + 1;
-        p = (WCHAR *)malloc(chars * sizeof(WCHAR));
+        p = (WCHAR *)tt_heap_alloc(chars * sizeof(WCHAR), false);
         if (!p) { tt_set_last_error(ERROR_OUTOFMEMORY_); return FALSE; }
         p[0] = '@'; p[1] = '@'; p[2] = (WCHAR)('A' + type);
         size_t n = cred_b64_encode((const BYTE *)&bi.cbBlob, sizeof(DWORD), p + 3);
@@ -988,16 +987,16 @@ static WINAPI BOOL tt_CredMarshalCredentialA(DWORD type, void *cred, char **out)
     WCHAR *w = nullptr;
     if (!tt_CredMarshalCredentialW(type, cred, &w)) return FALSE;
     size_t len = tt_wcslen(w);
-    char *a = (char *)malloc(len + 1);
+    char *a = (char *)tt_heap_alloc(len + 1, false);
     if (!a) {
         explicit_bzero(w, (len + 1) * sizeof(WCHAR));
-        free(w);
+        tt_heap_free(w);
         tt_set_last_error(ERROR_OUTOFMEMORY_);
         return FALSE;
     }
     for (size_t i = 0; i <= len; i++) a[i] = (char)(w[i] & 0x7fu);
     explicit_bzero(w, (len + 1) * sizeof(WCHAR));
-    free(w);
+    tt_heap_free(w);
     *out = a;
     return TRUE;
 }
@@ -1025,7 +1024,7 @@ static WINAPI BOOL tt_CredUnmarshalCredentialW(const WCHAR *cred, DWORD *type_ou
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
-        auto *ci = (CERT_CREDENTIAL_INFO_ *)malloc(sizeof(CERT_CREDENTIAL_INFO_));
+        auto *ci = (CERT_CREDENTIAL_INFO_ *)tt_heap_alloc(sizeof(CERT_CREDENTIAL_INFO_), false);
         if (!ci) { explicit_bzero(hash, sizeof hash); tt_set_last_error(ERROR_OUTOFMEMORY_); return FALSE; }
         ci->cbSize = sizeof(*ci);
         memcpy(ci->rgbHashOfCert, hash, CERT_HASH_LENGTH_);
@@ -1046,12 +1045,12 @@ static WINAPI BOOL tt_CredUnmarshalCredentialW(const WCHAR *cred, DWORD *type_ou
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
-        auto *ui = (USERNAME_TARGET_CREDENTIAL_INFO_ *)malloc(alloc_sz);
+        auto *ui = (USERNAME_TARGET_CREDENTIAL_INFO_ *)tt_heap_alloc(alloc_sz, false);
         if (!ui) { tt_set_last_error(ERROR_OUTOFMEMORY_); return FALSE; }
         WCHAR *buf = (WCHAR *)(ui + 1);
         if (!cred_b64_decode(cred + 9, len - 6, (BYTE *)buf)) {
             explicit_bzero(ui, alloc_sz);
-            free(ui);
+            tt_heap_free(ui);
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
@@ -1073,12 +1072,12 @@ static WINAPI BOOL tt_CredUnmarshalCredentialW(const WCHAR *cred, DWORD *type_ou
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
-        auto *bi = (BINARY_BLOB_CREDENTIAL_INFO_ *)malloc(alloc_sz);
+        auto *bi = (BINARY_BLOB_CREDENTIAL_INFO_ *)tt_heap_alloc(alloc_sz, false);
         if (!bi) { tt_set_last_error(ERROR_OUTOFMEMORY_); return FALSE; }
         BYTE *buf = (BYTE *)(bi + 1);
         if (!cred_b64_decode(cred + 9, len - 6, buf)) {
             explicit_bzero(bi, alloc_sz);
-            free(bi);
+            tt_heap_free(bi);
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
@@ -1208,7 +1207,7 @@ template <class C> static BOOL cred_read_domain(CRED_TARGET_INFO_<C> *ti, DWORD 
     if (v.empty()) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
     size_t total = align8(v.size() * sizeof(void *));
     for (const cred_rec &r : v) total += out_size<C>(r);
-    char *b = (char *)malloc(total);
+    char *b = (char *)tt_heap_alloc(total, false);
     if (!b) {
         for (cred_rec &r : v) OPENSSL_cleanse(r.blob.data(), r.blob.size());
         tt_set_last_error(ERROR_OUTOFMEMORY_);

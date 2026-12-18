@@ -20,6 +20,7 @@
 #include <string>
 #include <algorithm>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 /* ================================================================== COM interfaces & ABI structs
@@ -158,14 +159,18 @@ struct NpInstanceState {
     std::string mime_type;
     std::vector<uint8_t> stream_buf;
 };
+static pthread_mutex_t g_npp_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_set<NpInstanceState *> g_npp_states;
 
 static int16_t CDECL npp_new(char *pluginType, NPP_t_ *instance, uint16_t mode, int16_t argc,
                              char **argn, char **argv, NPSavedData_ *saved)
 {
     (void)mode; (void)argc; (void)argn; (void)argv; (void)saved;
     if (!instance || !tt_mem_writable(instance, sizeof(NPP_t_))) return NPERR_INVALID_INSTANCE_;
-    auto *st = new NpInstanceState();
+    auto *st = new (std::nothrow) NpInstanceState();
+    if (!st) return NPERR_GENERIC_ERROR_;
     if (pluginType) read_guest_astr_web(pluginType, st->mime_type);
+    { tt::ScopedLock l(g_npp_lock); g_npp_states.insert(st); }
     instance->pdata = st;
     return NPERR_NO_ERROR_;
 }
@@ -176,7 +181,9 @@ static int16_t CDECL npp_destroy(NPP_t_ *instance, NPSavedData_ **save)
     if (!instance || !tt_mem_writable(instance, sizeof(NPP_t_))) return NPERR_INVALID_INSTANCE_;
     auto *st = (NpInstanceState *)instance->pdata;
     instance->pdata = nullptr;
-    delete st;
+    bool owned = false;
+    if (st) { tt::ScopedLock l(g_npp_lock); owned = (g_npp_states.erase(st) != 0); }
+    if (owned) delete st;
     return NPERR_NO_ERROR_;
 }
 
@@ -184,7 +191,10 @@ static int16_t CDECL npp_setwindow(NPP_t_ *instance, void *window)
 {
     if (!instance || !tt_mem_readable(instance, sizeof(NPP_t_))) return NPERR_INVALID_INSTANCE_;
     auto *st = (NpInstanceState *)instance->pdata;
-    if (st) st->window = window;
+    if (st) {
+        tt::ScopedLock l(g_npp_lock);
+        if (g_npp_states.count(st)) st->window = window;
+    }
     return NPERR_NO_ERROR_;
 }
 
@@ -225,9 +235,11 @@ static int32_t CDECL npp_write(NPP_t_ *instance, NPStream_ *stream, int32_t offs
     if (len == 0) return 0;
     if (!buffer || !tt_mem_readable(buffer, (size_t)len)) return -1;
     auto *st = (NpInstanceState *)instance->pdata;
-    if (st && st->stream_buf.size() + (size_t)len <= 0x1000000) {
-        const uint8_t *p = (const uint8_t *)buffer;
-        st->stream_buf.insert(st->stream_buf.end(), p, p + len);
+    if (st) {
+        std::vector<uint8_t> tmp((const uint8_t *)buffer, (const uint8_t *)buffer + len);
+        tt::ScopedLock l(g_npp_lock);
+        if (g_npp_states.count(st) && st->stream_buf.size() + tmp.size() <= 0x1000000)
+            st->stream_buf.insert(st->stream_buf.end(), tmp.begin(), tmp.end());
     }
     return len;
 }

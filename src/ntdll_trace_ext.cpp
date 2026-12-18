@@ -20,6 +20,7 @@
 #include <string.h>
 #include <sys/resource.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 extern "C" WINAPI USHORT tt_backtrace_from(void *ctxp, ULONG skip, ULONG n, void **frames, ULONG *hash);
@@ -434,11 +435,14 @@ ULONG default_trace_hash(ULONG count, void **trace)
     return (ULONG)(h ^ (h >> 32));
 }
 
+pthread_mutex_t g_trace_db_lock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_set<RTL_TRACE_DATABASE_ *> g_trace_dbs;
+
 bool valid_trace_db(RTL_TRACE_DATABASE_ *db)
 {
-    NTSTATUS pst = 0;
-    if (!db || !tt_probe_read_range(db, sizeof(*db), &pst)) return false;
-    return __atomic_load_n(&db->Magic, __ATOMIC_ACQUIRE) == kTraceDbMagic && db->NoOfBuckets > 0 && db->Buckets != nullptr;
+    if (!db) return false;
+    tt::ScopedLock l(g_trace_db_lock);
+    return g_trace_dbs.count(db) && __atomic_load_n(&db->Magic, __ATOMIC_ACQUIRE) == kTraceDbMagic && db->NoOfBuckets > 0 && db->Buckets != nullptr;
 }
 
 ULONG compute_trace_hash(RTL_TRACE_DATABASE_ *db, ULONG count, void **trace)
@@ -490,17 +494,18 @@ static WINAPI RTL_TRACE_DATABASE_ *tt_RtlTraceDatabaseCreate(ULONG buckets, SIZE
     db->LockOwner = 0;
     db->LockDepth = 0;
     __atomic_store_n(&db->Magic, kTraceDbMagic, __ATOMIC_RELEASE);
+    { tt::ScopedLock l(g_trace_db_lock); g_trace_dbs.insert(db); }
     return db;
 }
 
 static WINAPI BOOLEAN tt_RtlTraceDatabaseDestroy(RTL_TRACE_DATABASE_ *db)
 {
-    if (!valid_trace_db(db)) return FALSE;
-    pthread_mutex_lock(&db->Lock);
-    if (__atomic_load_n(&db->Magic, __ATOMIC_ACQUIRE) != kTraceDbMagic) {
-        pthread_mutex_unlock(&db->Lock);
-        return FALSE;
+    if (!db) return FALSE;
+    {
+        tt::ScopedLock l(g_trace_db_lock);
+        if (!g_trace_dbs.erase(db)) return FALSE;
     }
+    pthread_mutex_lock(&db->Lock);
     __atomic_store_n(&db->Magic, 0u, __ATOMIC_RELEASE);
     for (ULONG i = 0; i < db->NoOfBuckets; i++) {
         RTL_TRACE_BLOCK_ *b = db->Buckets[i];

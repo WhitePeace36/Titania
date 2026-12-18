@@ -37,6 +37,7 @@
 #include <unistd.h>
 #include <algorithm>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 extern void tt_obj_wake(tt_object *o);   /* sync.cpp: run the wake logic for this process's waiters */
@@ -849,7 +850,14 @@ constexpr uint32_t BD_MAGIC = 0x444E4254;   /* "TBND" */
 enum { BD_NAME = 1, BD_SID = 2, BD_LABEL = 3 };
 struct bd_head { uint32_t magic, items, total, flags; };
 struct bd_entry { uint32_t type, size; };
-bool bd_valid(const void *p) { return p && ((const bd_head *)p)->magic == BD_MAGIC; }
+pthread_mutex_t g_bd_lock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_set<uintptr_t> g_bds;
+bool bd_valid(const void *p)
+{
+    if (!p) return false;
+    tt::ScopedLock l(g_bd_lock);
+    return g_bds.count((uintptr_t)p) && ((const bd_head *)p)->magic == BD_MAGIC;
+}
 bool sid_ok(const void *s)
 {
     const uint8_t *b = (const uint8_t *)s;
@@ -858,14 +866,20 @@ bool sid_ok(const void *s)
 size_t sid_len(const void *s) { return 8 + 4 * (size_t)((const uint8_t *)s)[1]; }
 bool bd_add(void **bd, uint32_t type, const void *data, uint32_t size)
 {
+    std::vector<uint8_t> copy((const uint8_t *)data, (const uint8_t *)data + size);
+    tt::ScopedLock l(g_bd_lock);
     bd_head *h = (bd_head *)*bd;
+    uintptr_t h_key = (uintptr_t)h;
+    if (!h || !g_bds.count(h_key) || h->magic != BD_MAGIC) return false;
     uint32_t add = (uint32_t)sizeof(bd_entry) + ((size + 3) & ~3u);
     bd_head *n = (bd_head *)realloc(h, h->total + add);
     if (!n) return false;
+    uintptr_t n_key = (uintptr_t)n;
+    if (n_key != h_key) { g_bds.erase(h_key); g_bds.insert(n_key); }
     bd_entry *e = (bd_entry *)((uint8_t *)n + n->total);
     e->type = type; e->size = size;
     memset(e + 1, 0, (size + 3) & ~3u);
-    memcpy(e + 1, data, size);
+    memcpy(e + 1, copy.data(), size);
     n->total += add; n->items++;
     *bd = n;
     return true;
@@ -1029,8 +1043,14 @@ static WINAPI HANDLE tt_CreateBoundaryDescriptorW(LPCWSTR name, ULONG flags)
     void *bd = malloc(sizeof(bd_head));
     if (!bd) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     *(bd_head *)bd = { BD_MAGIC, 0, (uint32_t)sizeof(bd_head), flags };
+    { tt::ScopedLock l(g_bd_lock); g_bds.insert((uintptr_t)bd); }
     size_t len = 0; while (name[len]) len++;
-    if (len > 0x7FFF || !bd_add(&bd, BD_NAME, name, (uint32_t)(len * sizeof(WCHAR)))) { free(bd); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    if (len > 0x7FFF || !bd_add(&bd, BD_NAME, name, (uint32_t)(len * sizeof(WCHAR)))) {
+        { tt::ScopedLock l(g_bd_lock); g_bds.erase((uintptr_t)bd); }
+        free(bd);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return NULL;
+    }
     return bd;
 }
 static WINAPI HANDLE tt_CreateBoundaryDescriptorA(LPCSTR name, ULONG flags)
@@ -1040,7 +1060,16 @@ static WINAPI HANDLE tt_CreateBoundaryDescriptorA(LPCSTR name, ULONG flags)
     free(w);
     return h;
 }
-static WINAPI void tt_DeleteBoundaryDescriptor(HANDLE bd) { if (bd_valid(bd)) { ((bd_head *)bd)->magic = 0; free(bd); } }
+static WINAPI void tt_DeleteBoundaryDescriptor(HANDLE bd)
+{
+    if (!bd) return;
+    {
+        tt::ScopedLock l(g_bd_lock);
+        if (!g_bds.erase((uintptr_t)bd)) return;
+    }
+    ((bd_head *)bd)->magic = 0;
+    free(bd);
+}
 static WINAPI BOOL bd_add_sid(HANDLE *bd, void *sid, uint32_t type)
 {
     if (!bd || !bd_valid(*bd) || !sid_ok(sid)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }

@@ -10487,7 +10487,7 @@ public:
     HRESULT WINAPI GetTypeAttr(TYPEATTR **pp) override
     {
         if (!pp || !tt_mem_writable(pp, sizeof(TYPEATTR *))) return E_POINTER;
-        auto *ta = new (std::nothrow) TYPEATTR{};
+        auto *ta = (TYPEATTR *)tt_heap_alloc(sizeof(TYPEATTR), true);
         if (!ta) { *pp = nullptr; return E_OUTOFMEMORY; }
         ta->guid = guid_;
         ta->typekind = 4; /* TKIND_DISPATCH */
@@ -10510,7 +10510,7 @@ public:
     HRESULT WINAPI CreateInstance(tt::IUnknown *, const GUID &, void **) override { return E_NOTIMPL; }
     HRESULT WINAPI GetMops(MEMBERID, BSTR *) override { return E_NOTIMPL; }
     HRESULT WINAPI GetContainingTypeLib(ITypeLib **, UINT *) override { return E_NOTIMPL; }
-    void WINAPI ReleaseTypeAttr(TYPEATTR *ta) override { delete ta; }
+    void WINAPI ReleaseTypeAttr(TYPEATTR *ta) override { if (ta) tt_heap_free(ta); }
     void WINAPI ReleaseFuncDesc(FUNCDESC *) override {}
     void WINAPI ReleaseVarDesc(VARDESC *) override {}
 };

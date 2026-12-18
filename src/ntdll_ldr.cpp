@@ -21,6 +21,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <wctype.h>
 
@@ -1307,6 +1308,9 @@ static bool is_self_process_handle(HANDLE h, NTSTATUS *err_out)
     return true;
 }
 
+static pthread_mutex_t g_oop_img_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_set<void *> g_oop_img_bufs;
+
 static WINAPI NTSTATUS tt_LdrCreateOutOfProcessImage(ULONG flags, HANDLE process, uint64_t dll_handle, LDR_OUT_OF_PROCESS_IMAGE_ *image)
 {
     NTSTATUS pst = 0;
@@ -1333,6 +1337,7 @@ static WINAPI NTSTATUS tt_LdrCreateOutOfProcessImage(ULONG flags, HANDLE process
     uint8_t *copy = (uint8_t *)malloc(hdr_sz);
     if (!copy) return ST_NO_MEMORY;
     memcpy(copy, base, hdr_sz);
+    { tt::ScopedLock l(g_oop_img_lock); g_oop_img_bufs.insert(copy); }
 
     memset(image, 0, sizeof(*image));
     image->HeadersBuffer.Buffer = copy;
@@ -1348,8 +1353,11 @@ static WINAPI void tt_LdrDestroyOutOfProcessImage(LDR_OUT_OF_PROCESS_IMAGE_ *ima
 {
     NTSTATUS pst = 0;
     if (!image || !tt_probe_write_range(image, sizeof(LDR_OUT_OF_PROCESS_IMAGE_), &pst)) return;
-    if (image->HeadersBuffer.Buffer && image->HeadersBuffer.Buffer != image->HeadersBuffer.StaticBuffer) {
-        free(image->HeadersBuffer.Buffer);
+    void *buf = image->HeadersBuffer.Buffer;
+    if (buf && buf != image->HeadersBuffer.StaticBuffer) {
+        bool owned = false;
+        { tt::ScopedLock l(g_oop_img_lock); owned = (g_oop_img_bufs.erase(buf) != 0); }
+        if (owned) free(buf);
     }
     memset(image, 0, sizeof(*image));
 }

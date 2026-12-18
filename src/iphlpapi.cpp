@@ -33,6 +33,7 @@
 #include <unistd.h>
 #include <dirent.h>
 #include <algorithm>
+#include <unordered_set>
 #include <map>
 #include <new>
 #include <set>
@@ -540,6 +541,9 @@ static void fill_row(IF_ROW2 *r, const ifc &i)
     r->OutOctets = stat_of(i, "tx_bytes"); r->OutUcastPkts = stat_of(i, "tx_packets");
     r->OutDiscards = stat_of(i, "tx_dropped"); r->OutErrors = stat_of(i, "tx_errors"); r->OutUcastOctets = r->OutOctets;
 }
+static pthread_mutex_t g_mib_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_set<void *> g_mib_tables;
+static void mib_track(void *p) { if (!p) return; tt::ScopedLock l(g_mib_lock); g_mib_tables.insert(p); }
 static WINAPI DWORD tt_GetIfTable2(void **table)
 {
     if (!table) {
@@ -553,6 +557,7 @@ static WINAPI DWORD tt_GetIfTable2(void **table)
     if (!t) return 8;
     *(ULONG *)t = (ULONG)list.size();
     for (size_t k = 0; k < list.size(); k++) fill_row((IF_ROW2 *)(t + 8) + k, list[k]);
+    mib_track(t);
     *table = t;
     tt_set_last_error(0);
     return NO_ERROR_;
@@ -562,7 +567,12 @@ static WINAPI DWORD tt_GetIfTable2Ex(int level, void **table)
     if ((unsigned)level > 2) return ERR_INVALID_PARAMETER;
     return tt_GetIfTable2(table);
 }
-static WINAPI void tt_FreeMibTable(void *p) { free(p); }
+static WINAPI void tt_FreeMibTable(void *p)
+{
+    if (!p) return;
+    { tt::ScopedLock l(g_mib_lock); if (!g_mib_tables.erase(p)) return; }
+    free(p);
+}
 bool tt_net::find_if(const std::vector<ifc> &list, uint64_t luid, DWORD index, const ifc **out)
 {
     for (const ifc &i : list) if ((luid && luid_of(i) == luid) || (!luid && index && i.index == index)) { *out = &i; return true; }
@@ -1817,6 +1827,7 @@ template <class T> static DWORD mib_table(const std::vector<T> &rows, void **out
     if (!t) return ERR_NOT_ENOUGH_MEMORY;
     *(ULONG *)t = (ULONG)rows.size();
     if (!rows.empty()) memcpy(t + 8, rows.data(), rows.size() * sizeof(T));
+    mib_track(t);
     *out = t;
     tt_set_last_error(0);
     return NO_ERROR_;
@@ -2184,7 +2195,7 @@ static WINAPI DWORD tt_GetIpStatisticsEx(IPSTATS_ *st, ULONG family)
         st->ReasmOks = (DWORD)s["Ip6ReasmOKs"]; st->ReasmFails = (DWORD)s["Ip6ReasmFails"]; st->FragOks = (DWORD)s["Ip6FragOKs"];
         st->FragFails = (DWORD)s["Ip6FragFails"]; st->FragCreates = (DWORD)s["Ip6FragCreates"];
         void *t = nullptr;
-        if (!tt_GetIpForwardTable2(WS_AF_INET6, &t)) { st->NumRoutes = *(ULONG *)t; free(t); }
+        if (!tt_GetIpForwardTable2(WS_AF_INET6, &t)) { st->NumRoutes = *(ULONG *)t; tt_FreeMibTable(t); }
     }
     return NO_ERROR_;
 }
@@ -2581,6 +2592,7 @@ static WINAPI DWORD tt_CreateSortedAddressPairs(const void *srcs, ULONG nsrc, co
     }
     std::stable_sort(order.begin(), order.end(), [](const std::pair<int, ULONG> &a, const std::pair<int, ULONG> &b) { return a.first < b.first; });
     for (ULONG k = 0; k < ndst; k++) { p[k].src = &addrs[2 * order[k].second]; p[k].dst = &addrs[2 * order[k].second + 1]; }
+    mib_track(mem);
     *pairs = p; *count = ndst;
     return NO_ERROR_;
 }
@@ -2926,10 +2938,14 @@ void *echo_thread(void *p)   /* native thread: no TEB access */
     return nullptr;
 }
 }
+static pthread_mutex_t g_icmp_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_set<icmp_h *> g_icmp_handles;
 static icmp_h *icmp_get(HANDLE h, int fam)
 {
     icmp_h *i = (icmp_h *)h;
-    if (!h || h == (HANDLE)(LONG_PTR)-1 || i->magic != ICMP_MAGIC || i->family != fam) return nullptr;
+    if (!h || h == (HANDLE)(LONG_PTR)-1) return nullptr;
+    tt::ScopedLock gl(g_icmp_lock);
+    if (!g_icmp_handles.count(i) || i->magic != ICMP_MAGIC || i->family != fam) return nullptr;
     return i;
 }
 static HANDLE icmp_create(int fam)
@@ -2938,6 +2954,7 @@ static HANDLE icmp_create(int fam)
     if (cfd < 0) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     icmp_h *h = new (std::nothrow) icmp_h{ ICMP_MAGIC, fam, cfd };
     if (!h) { close(cfd); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+    { tt::ScopedLock gl(g_icmp_lock); g_icmp_handles.insert(h); }
     tt_set_last_error(0);
     return (HANDLE)h;
 }
@@ -2946,10 +2963,10 @@ static WINAPI HANDLE tt_Icmp6CreateFile(void) { return icmp_create(AF_INET6); }
 static WINAPI BOOL tt_IcmpCloseHandle(HANDLE h)
 {
     icmp_h *i = (icmp_h *)h;
-    if (!h || h == (HANDLE)(LONG_PTR)-1 || i->magic != ICMP_MAGIC) { tt_set_last_error(ERR_INVALID_PARAMETER); return FALSE; }
     {
+        tt::ScopedLock gl(g_icmp_lock);
+        if (!h || h == (HANDLE)(LONG_PTR)-1 || !g_icmp_handles.erase(i)) { tt_set_last_error(ERR_INVALID_PARAMETER); return FALSE; }
         tt::ScopedLock l(i->mu);
-        if (i->closing) { tt_set_last_error(ERR_INVALID_PARAMETER); return FALSE; }
         i->closing = true;
         if (i->cancel_fd >= 0) {
             uint64_t one = 1;
@@ -2957,6 +2974,9 @@ static WINAPI BOOL tt_IcmpCloseHandle(HANDLE h)
             do r = write(i->cancel_fd, &one, 8); while (r < 0 && errno == EINTR);
             (void)r;
         }
+    }
+    {
+        tt::ScopedLock l(i->mu);
         while (i->inflight > 0) pthread_cond_wait(&i->cv, &i->mu);
     }
     if (i->cancel_fd >= 0) close(i->cancel_fd);
@@ -3492,6 +3512,7 @@ static DWORD mib_table4(const std::vector<IFSTACK_ROW_> &rows, void **out)
     ULONG n = (ULONG)rows.size();
     memcpy(t, &n, 4);
     if (!rows.empty()) memcpy(t + 4, rows.data(), rows.size() * sizeof(IFSTACK_ROW_));
+    mib_track(t);
     *out = t;
     tt_set_last_error(0);
     return NO_ERROR_;

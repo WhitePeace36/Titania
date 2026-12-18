@@ -1937,7 +1937,7 @@ struct WS_XML_READER {
 };
 
 bool valid_reader(const WS_XML_READER *r) {
-    return r && probe_read_t(r) && r->magic == MAGIC_READER;
+    return ws_obj_valid(r, MAGIC_READER);
 }
 
 static XmlNode *reader_bof(WS_XML_READER *r) {
@@ -2316,12 +2316,13 @@ HRESULT WINAPI WsCreateReader(const WS_XML_READER_PROPERTY *properties, ULONG pr
     if (!r) return E_OUTOFMEMORY;
     HRESULT hr = apply_reader_properties(r, properties, propertyCount);
     if (FAILED(hr)) { delete r; return hr; }
+    ws_obj_register(r, MAGIC_READER);
     *reader = r;
     return S_OK;
 }
 
 void WINAPI WsFreeReader(WS_XML_READER *reader) {
-    if (!valid_reader(reader)) return;
+    if (!ws_obj_unregister(reader, MAGIC_READER)) return;
     reader->magic = 0;
     delete reader;
 }
@@ -3492,7 +3493,7 @@ struct WS_XML_WRITER {
 };
 
 bool valid_writer(const WS_XML_WRITER *w) {
-    return w && probe_read_t(w) && w->magic == MAGIC_WRITER;
+    return ws_obj_valid(w, MAGIC_WRITER);
 }
 
 static HRESULT apply_writer_properties(WS_XML_WRITER *w, const WS_XML_WRITER_PROPERTY *props, ULONG count) {
@@ -4008,12 +4009,13 @@ HRESULT WINAPI WsCreateWriter(const WS_XML_WRITER_PROPERTY *properties, ULONG pr
     if (!w) return E_OUTOFMEMORY;
     HRESULT hr = apply_writer_properties(w, properties, propertyCount);
     if (FAILED(hr)) { delete w; return hr; }
+    ws_obj_register(w, MAGIC_WRITER);
     *writer = w;
     return S_OK;
 }
 
 void WINAPI WsFreeWriter(WS_XML_WRITER *writer) {
-    if (!valid_writer(writer)) return;
+    if (!ws_obj_unregister(writer, MAGIC_WRITER)) return;
     writer->magic = 0;
     delete writer;
 }

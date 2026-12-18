@@ -628,7 +628,7 @@ public:
     {
         if (!ppTypeAttr || !tt_mem_writable(ppTypeAttr, sizeof(void *))) return E_INVALIDARG;
         *ppTypeAttr = nullptr;
-        auto *a = new (std::nothrow) TYPEATTR{};
+        auto *a = (TYPEATTR *)tt_heap_alloc(sizeof(TYPEATTR), true);
         if (!a) return E_OUTOFMEMORY;
         a->guid = clsid_;
         a->lcid = 0;
@@ -709,9 +709,9 @@ public:
         if (pIndex && tt_mem_writable(pIndex, sizeof(UINT))) *pIndex = 0;
         return E_NOTIMPL;
     }
-    void WINAPI ReleaseTypeAttr(TYPEATTR *pTypeAttr) override { delete pTypeAttr; }
-    void WINAPI ReleaseFuncDesc(FUNCDESC *pFuncDesc) override { delete pFuncDesc; }
-    void WINAPI ReleaseVarDesc(VARDESC *pVarDesc) override { delete pVarDesc; }
+    void WINAPI ReleaseTypeAttr(TYPEATTR *pTypeAttr) override { if (pTypeAttr) tt_heap_free(pTypeAttr); }
+    void WINAPI ReleaseFuncDesc(FUNCDESC *) override {}
+    void WINAPI ReleaseVarDesc(VARDESC *) override {}
 };
 
 class ProvideClassInfoTearOff final : public IProvideClassInfo_ {
@@ -5702,7 +5702,7 @@ public:
     }
     static FUNCDESC *alloc_dispatch_funcdesc(int idx)
     {
-        auto *fd = new (std::nothrow) FUNCDESC{};
+        auto *fd = (FUNCDESC *)tt_heap_alloc(sizeof(FUNCDESC), true);
         if (!fd) return nullptr;
         fd->memid = (MEMBERID)(0x60000000 + idx);
         fd->funckind = 4 /* FUNC_DISPATCH */;
@@ -5730,7 +5730,7 @@ public:
     {
         if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_INVALIDARG;
         *pp = nullptr;
-        auto *a = new (std::nothrow) TYPEATTR{};
+        auto *a = (TYPEATTR *)tt_heap_alloc(sizeof(TYPEATTR), true);
         if (!a) return E_OUTOFMEMORY;
         a->guid = IID_IDispatch_;
         a->memidConstructor = -1;
@@ -5814,9 +5814,9 @@ public:
         if (idx && tt_mem_writable(idx, sizeof(UINT))) *idx = 0;
         return E_NOTIMPL;
     }
-    void WINAPI ReleaseTypeAttr(TYPEATTR *a) override { delete a; }
-    void WINAPI ReleaseFuncDesc(FUNCDESC *f) override { if (!f) return; delete[] f->lprgelemdescParam; delete f; }
-    void WINAPI ReleaseVarDesc(VARDESC *v) override { delete v; }
+    void WINAPI ReleaseTypeAttr(TYPEATTR *a) override { if (a) tt_heap_free(a); }
+    void WINAPI ReleaseFuncDesc(FUNCDESC *f) override { if (f) tt_heap_free(f); }
+    void WINAPI ReleaseVarDesc(VARDESC *) override {}
 };
 
 struct ScriptTypeMember {
@@ -5935,7 +5935,7 @@ public:
     {
         if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_INVALIDARG;
         *pp = nullptr;
-        auto *a = new (std::nothrow) TYPEATTR{};
+        auto *a = (TYPEATTR *)tt_heap_alloc(sizeof(TYPEATTR), true);
         if (!a) return E_OUTOFMEMORY;
         a->guid = IID_IScriptTypeInfo_;
         a->lcid = lcid_;
@@ -5965,7 +5965,8 @@ public:
         *pp = nullptr;
         if (idx >= funcs_.size()) return TYPE_E_ELEMENTNOTFOUND_;
         const auto &fn = funcs_[idx];
-        auto *fd = new (std::nothrow) FUNCDESC{};
+        size_t alloc_sz = sizeof(FUNCDESC) + fn.params.size() * sizeof(ELEMDESC);
+        auto *fd = (FUNCDESC *)tt_heap_alloc(alloc_sz, true);
         if (!fd) return E_OUTOFMEMORY;
         fd->memid = fn.memid;
         fd->funckind = 4 /* FUNC_DISPATCH */;
@@ -5974,8 +5975,7 @@ public:
         fd->cParams = (SHORT)fn.params.size();
         fd->elemdescFunc.tdesc.vt = fn.is_sub ? VT_VOID : VT_VARIANT;
         if (!fn.params.empty()) {
-            fd->lprgelemdescParam = new (std::nothrow) ELEMDESC[fn.params.size()]{};
-            if (!fd->lprgelemdescParam) { delete fd; return E_OUTOFMEMORY; }
+            fd->lprgelemdescParam = (ELEMDESC *)(fd + 1);
             for (size_t i = 0; i < fn.params.size(); i++)
                 fd->lprgelemdescParam[i].tdesc.vt = VT_VARIANT;
         }
@@ -5987,7 +5987,7 @@ public:
         if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_INVALIDARG;
         *pp = nullptr;
         if (idx >= vars_.size()) return TYPE_E_ELEMENTNOTFOUND_;
-        auto *vd = new (std::nothrow) VARDESC{};
+        auto *vd = (VARDESC *)tt_heap_alloc(sizeof(VARDESC), true);
         if (!vd) return E_OUTOFMEMORY;
         vd->memid = vars_[idx].memid;
         vd->varkind = 3 /* VAR_DISPATCH */;
@@ -6132,9 +6132,9 @@ public:
         if (idx && tt_mem_writable(idx, sizeof(UINT))) *idx = 0;
         return E_NOTIMPL;
     }
-    void WINAPI ReleaseTypeAttr(TYPEATTR *a) override { delete a; }
-    void WINAPI ReleaseFuncDesc(FUNCDESC *f) override { if (!f) return; delete[] f->lprgelemdescParam; delete f; }
-    void WINAPI ReleaseVarDesc(VARDESC *v) override { delete v; }
+    void WINAPI ReleaseTypeAttr(TYPEATTR *a) override { if (a) tt_heap_free(a); }
+    void WINAPI ReleaseFuncDesc(FUNCDESC *f) override { if (f) tt_heap_free(f); }
+    void WINAPI ReleaseVarDesc(VARDESC *v) override { if (v) tt_heap_free(v); }
 };
 
 class ScriptDispatchObj;

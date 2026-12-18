@@ -3927,7 +3927,7 @@ struct TomTypeInfo final : tt::Com<TomTypeInfo, tt_tom::ITypeInfo_> {
     HRESULT WINAPI GetTypeAttr(tt_tom::TYPEATTR_ **pp) override
     {
         if (!pp) return E_INVALIDARG;
-        auto *a = new (std::nothrow) tt_tom::TYPEATTR_{};
+        auto *a = (tt_tom::TYPEATTR_ *)tt_heap_alloc(sizeof(tt_tom::TYPEATTR_), true);
         if (!a) { *pp = nullptr; return E_OUTOFMEMORY; }
         a->guid = guid_;
         a->typekind = 4; /* TKIND_DISPATCH */
@@ -3949,7 +3949,7 @@ struct TomTypeInfo final : tt::Com<TomTypeInfo, tt_tom::ITypeInfo_> {
     HRESULT WINAPI CreateInstance(tt::IUnknown *, const GUID &, void **pp) override { if (pp) *pp = nullptr; return E_NOTIMPL; }
     HRESULT WINAPI GetMops(LONG, WCHAR **b) override { if (b) *b = nullptr; return E_NOTIMPL; }
     HRESULT WINAPI GetContainingTypeLib(void **tl, UINT *i) override { if (tl) *tl = nullptr; if (i) *i = 0; return E_NOTIMPL; }
-    void WINAPI ReleaseTypeAttr(tt_tom::TYPEATTR_ *p) override { delete p; }
+    void WINAPI ReleaseTypeAttr(tt_tom::TYPEATTR_ *p) override { if (p) tt_heap_free(p); }
     void WINAPI ReleaseFuncDesc(void *) override {}
     void WINAPI ReleaseVarDesc(void *) override {}
 };

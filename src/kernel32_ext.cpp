@@ -20,6 +20,7 @@
 #include <vector>
 #include <map>
 #include <unordered_map>
+#include <unordered_set>
 #include <deque>
 #include <algorithm>
 #include <sys/stat.h>
@@ -611,21 +612,44 @@ static WINAPI DWORD tt_GetDllDirectoryA(DWORD len, char *buf)
  * Win32 error codes. */
 struct pss_allocator { void *ctx; void *(WINAPI *alloc)(void *ctx, DWORD size); void (WINAPI *free)(void *ctx, void *p); };
 struct pss_marker { ULONG_PTR pos; pss_allocator a; bool own; };
+static pthread_mutex_t g_pss_marker_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_set<pss_marker *> g_pss_own_markers;
+static std::unordered_map<pss_marker *, pss_allocator> g_pss_custom_markers;
 static WINAPI DWORD tt_PssWalkMarkerCreate(const pss_allocator *a, pss_marker **out)
 {
-    if (!out || (a && (!a->alloc || !a->free))) return ERROR_INVALID_PARAMETER;
+    if (!out || !tt_mem_writable(out, sizeof(*out)) || (a && (!tt_mem_readable(a, sizeof(*a)) || !a->alloc || !a->free)))
+        return ERROR_INVALID_PARAMETER;
     *out = nullptr;
     pss_marker *m = a ? (pss_marker *)a->alloc(a->ctx, sizeof *m) : (pss_marker *)malloc(sizeof *m);
     if (!m) return ERROR_NOT_ENOUGH_MEMORY;
     m->pos = 0; m->own = !a;
     if (a) m->a = *a; else m->a = {};
+    {
+        tt::ScopedLock l(g_pss_marker_lock);
+        if (!a) g_pss_own_markers.insert(m);
+        else g_pss_custom_markers[m] = *a;
+    }
     *out = m;
     return ERROR_SUCCESS;
 }
 static WINAPI DWORD tt_PssWalkMarkerFree(pss_marker *m)
 {
     if (!m) return ERROR_INVALID_PARAMETER;
-    if (m->own) free(m); else { pss_allocator a = m->a; a.free(a.ctx, m); }
+    bool own = false;
+    pss_allocator a = {};
+    {
+        tt::ScopedLock l(g_pss_marker_lock);
+        if (g_pss_own_markers.erase(m)) {
+            own = true;
+        } else {
+            auto it = g_pss_custom_markers.find(m);
+            if (it == g_pss_custom_markers.end()) return ERROR_INVALID_PARAMETER;
+            a = it->second;
+            g_pss_custom_markers.erase(it);
+        }
+    }
+    if (own) free(m);
+    else a.free(a.ctx, m);
     return ERROR_SUCCESS;
 }
 static WINAPI DWORD tt_PssWalkMarkerGetPosition(pss_marker *m, ULONG_PTR *pos)

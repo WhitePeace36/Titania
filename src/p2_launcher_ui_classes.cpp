@@ -10156,7 +10156,7 @@ public:
     HRESULT WINAPI GetTypeAttr(void **ppTypeAttr) override
     {
         if (!probe_out_ptr(ppTypeAttr)) return E_POINTER;
-        TYPEATTR_p2 *ta = (TYPEATTR_p2 *)calloc(1, sizeof(TYPEATTR_p2));
+        TYPEATTR_p2 *ta = (TYPEATTR_p2 *)tt_heap_alloc(sizeof(TYPEATTR_p2), true);
         if (!ta) return E_OUTOFMEMORY;
         ta->guid = guid_;
         ta->memidConstructor = -1 /* MEMBERID_NIL */;
@@ -10181,9 +10181,9 @@ public:
     HRESULT WINAPI CreateInstance(tt::IUnknown *, const GUID &, void **p) override { if (probe_out_ptr(p)) *p = nullptr; return E_NOTIMPL; }
     HRESULT WINAPI GetMops(LONG, BSTR *p) override { if (probe_out_ptr((void **)p)) *p = nullptr; return E_NOTIMPL; }
     HRESULT WINAPI GetContainingTypeLib(void **p, UINT *) override { if (probe_out_ptr(p)) *p = nullptr; return E_NOTIMPL; }
-    void WINAPI ReleaseTypeAttr(void *p) override { free(p); }
-    void WINAPI ReleaseFuncDesc(void *p) override { free(p); }
-    void WINAPI ReleaseVarDesc(void *p) override { free(p); }
+    void WINAPI ReleaseTypeAttr(void *p) override { if (p) tt_heap_free(p); }
+    void WINAPI ReleaseFuncDesc(void *) override {}
+    void WINAPI ReleaseVarDesc(void *) override {}
 };
 
 struct IEnumVARIANT_p2 : tt::IUnknown {

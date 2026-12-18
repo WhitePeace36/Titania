@@ -37,6 +37,7 @@ bool tt_pid_alive(pid_t pid);   /* hbroker.cpp */
 #include <wctype.h>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 typedef WORD ATOM_;
@@ -134,8 +135,15 @@ struct local_table {
     std::unordered_map<std::u16string, ATOM_> by_name;   /* uppercase name -> atom */
     std::vector<local_entry> slots;                      /* atom - 0xC000; refs 0 = free */
 };
+pthread_mutex_t g_atom_tables_lock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_set<local_table *> g_atom_tables;
 std::u16string upper(const char16_t *s, size_t n) { std::u16string r(s, n); for (auto &c : r) c = upcase(c); return r; }
-bool valid_table(local_table *t) { return t && t->signature == TABLE_SIGNATURE; }
+bool valid_table(local_table *t)
+{
+    if (!t) return false;
+    tt::ScopedLock l(g_atom_tables_lock);
+    return g_atom_tables.count(t) && t->signature == TABLE_SIGNATURE;
+}
 local_entry *local_slot(local_table *t, ATOM_ a)
 {
     size_t i = (size_t)a - MAXINTATOM_;
@@ -263,7 +271,12 @@ static local_table *get_local_table()
     local_table *t = __atomic_load_n(&local_atoms, __ATOMIC_ACQUIRE);
     if (t) return t;
     local_table *n = new local_table, *expected = nullptr;
-    if (!__atomic_compare_exchange_n(&local_atoms, &expected, n, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { delete n; return expected; }
+    { tt::ScopedLock l(g_atom_tables_lock); g_atom_tables.insert(n); }
+    if (!__atomic_compare_exchange_n(&local_atoms, &expected, n, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        { tt::ScopedLock l(g_atom_tables_lock); g_atom_tables.erase(n); }
+        delete n;
+        return expected;
+    }
     return n;
 }
 
@@ -555,6 +568,7 @@ static WINAPI NTST tt_RtlCreateAtomTable(ULONG size, local_table **ret)
     if (*ret) return size ? ST_INVALID_PARAMETER : ST_SUCCESS;
     local_table *t = new (std::nothrow) local_table;
     if (!t) return ST_NO_MEMORY;
+    { tt::ScopedLock l(g_atom_tables_lock); g_atom_tables.insert(t); }
     *ret = t;
     return ST_SUCCESS;
 }
@@ -568,8 +582,11 @@ static WINAPI NTST tt_RtlEmptyAtomTable(local_table *t, BOOLEAN pinned_too)
 }
 static WINAPI NTST tt_RtlDestroyAtomTable(local_table *t)
 {
-    if (!valid_table(t)) return ST_INVALID_PARAMETER;
-    if (t == local_atoms) return ST_INVALID_PARAMETER;   /* kernel32's own table stays */
+    if (!t || t == __atomic_load_n(&local_atoms, __ATOMIC_ACQUIRE)) return ST_INVALID_PARAMETER;   /* kernel32's own table stays */
+    {
+        tt::ScopedLock l(g_atom_tables_lock);
+        if (!g_atom_tables.erase(t)) return ST_INVALID_PARAMETER;
+    }
     tt::kill_magic(t->signature);
     delete t;
     return ST_SUCCESS;
