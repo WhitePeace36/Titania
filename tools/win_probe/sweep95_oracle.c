@@ -829,11 +829,9 @@ static INT_PTR CALLBACK c2_page_dlgproc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 
 static int CALLBACK c2_ps_cb(HWND h, UINT msg, LPARAM lp)
 {
-    (void)h;
-    if (msg == PSCB_PRECREATE && lp) {
-        if (((const WORD *)lp)[1] == 0xFFFF) ((DWORD *)lp)[3] &= ~(DWORD)WS_VISIBLE;
-        else ((DLGTEMPLATE *)lp)->style &= ~(DWORD)WS_VISIBLE;
-    }
+    /* Note: PSCB_PRECREATE passes comctl32.dll's read-only .rsrc template on Win11 v5;
+     * never write to lp without copying/protecting it (causes 0xC0000005). */
+    (void)h; (void)msg; (void)lp;
     return 0;
 }
 
