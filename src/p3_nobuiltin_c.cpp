@@ -34,8 +34,16 @@
 #include <utility>
 #include <vector>
 
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
+
 /* Named namespace for all COM interfaces/classes (prevents GCC IPA devirtualization on guest pointers). */
 namespace tt_p3_nobuiltin_c {
+
+static void raise_av(bool write = false, uintptr_t addr = 0)
+{
+    ULONG_PTR info[2] = { write ? 1u : 0u, (ULONG_PTR)addr };
+    tt_RaiseException(0xC0000005u /* STATUS_ACCESS_VIOLATION */, 0, 2, info);
+}
 
 using tt::IUnknown;
 
@@ -830,13 +838,13 @@ static bool js_obj_set_prop(JsValueObj *obj, JsPropIdObj *pid, JsValueObj *val)
         if (pid->name == u"length") {
             double d = js_to_number_internal(val);
             if (!std::isnan(d) && d >= 0.0 && d <= 1048576.0)
-                obj->array_elems.resize((size_t)d, obj->ctx->val_undef);
+                obj->array_elems.resize((size_t)d, nullptr);
             return true;
         }
         uint32_t idx = 0;
         if (js_parse_array_index(pid->name, &idx) && idx < 1048576u) {
             if (idx >= obj->array_elems.size())
-                obj->array_elems.resize((size_t)idx + 1u, obj->ctx->val_undef);
+                obj->array_elems.resize((size_t)idx + 1u, nullptr);
             obj->array_elems[idx] = val;
             return true;
         }
@@ -894,7 +902,8 @@ static bool js_obj_has_prop(JsValueObj *obj, JsPropIdObj *pid)
     if (obj->type == JsArray && pid->id_type == JsPropertyIdTypeString) {
         if (pid->name == u"length") return true;
         uint32_t idx = 0;
-        if (js_parse_array_index(pid->name, &idx)) return idx < obj->array_elems.size();
+        if (js_parse_array_index(pid->name, &idx))
+            return idx < obj->array_elems.size() && obj->array_elems[idx] != nullptr;
     }
     JsValueObj *cur = obj;
     int depth = 0;
@@ -2050,7 +2059,6 @@ static WINAPI JsErrorCode tt_JsBoolToBoolean(bool value, JsValueRef *booleanValu
 static WINAPI JsErrorCode tt_JsBooleanToBool(JsValueRef value, bool *boolValue)
 {
     if (!boolValue || !tt_mem_writable(boolValue, sizeof(*boolValue))) return JsErrorNullArgument;
-    *boolValue = false;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, true);
     if (e != JsNoError) return e;
@@ -2090,7 +2098,6 @@ static WINAPI JsErrorCode tt_JsDoubleToNumber(double doubleValue, JsValueRef *va
 static WINAPI JsErrorCode tt_JsNumberToInt(JsValueRef value, int *intValue)
 {
     if (!intValue || !tt_mem_writable(intValue, sizeof(*intValue))) return JsErrorNullArgument;
-    *intValue = 0;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, true);
     if (e != JsNoError) return e;
@@ -2104,7 +2111,6 @@ static WINAPI JsErrorCode tt_JsNumberToInt(JsValueRef value, int *intValue)
 static WINAPI JsErrorCode tt_JsNumberToDouble(JsValueRef value, double *doubleValue)
 {
     if (!doubleValue || !tt_mem_writable(doubleValue, sizeof(*doubleValue))) return JsErrorNullArgument;
-    *doubleValue = 0.0;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, true);
     if (e != JsNoError) return e;
@@ -2135,8 +2141,6 @@ static WINAPI JsErrorCode tt_JsStringToPointer(JsValueRef value, const WCHAR **s
     if (!stringValue || !stringLength ||
         !tt_mem_writable(stringValue, sizeof(*stringValue)) ||
         !tt_mem_writable(stringLength, sizeof(*stringLength))) return JsErrorNullArgument;
-    *stringValue = nullptr;
-    *stringLength = 0;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, true);
     if (e != JsNoError) return e;
@@ -2152,7 +2156,6 @@ static WINAPI JsErrorCode tt_JsStringToPointer(JsValueRef value, const WCHAR **s
 static WINAPI JsErrorCode tt_JsGetStringLength(JsValueRef stringValue, int *length)
 {
     if (!length || !tt_mem_writable(length, sizeof(*length))) return JsErrorNullArgument;
-    *length = 0;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, true);
     if (e != JsNoError) return e;
@@ -2165,7 +2168,6 @@ static WINAPI JsErrorCode tt_JsGetStringLength(JsValueRef stringValue, int *leng
 static WINAPI JsErrorCode tt_JsGetValueType(JsValueRef value, JsValueType *type)
 {
     if (!type || !tt_mem_writable(type, sizeof(*type))) return JsErrorNullArgument;
-    *type = JsUndefined;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, true);
     if (e != JsNoError) return e;
@@ -2687,7 +2689,7 @@ static WINAPI JsErrorCode tt_JsCreateArray(uint32_t length, JsValueRef *result)
     if (length > 1048576u) return JsErrorOutOfMemory;
     JsValueObj *arr = js_alloc_value(ctx, JsArray);
     if (!arr) return JsErrorOutOfMemory;
-    arr->array_elems.assign(length, ctx->val_undef);
+    arr->array_elems.assign(length, nullptr);
     *result = (JsValueRef)arr;
     return JsNoError;
 }
@@ -2753,7 +2755,7 @@ static WINAPI JsErrorCode tt_JsDeleteIndexedProperty(JsValueRef object, JsValueR
     if (obj->type == JsArray) {
         uint32_t i = 0;
         if (js_parse_array_index(js_to_string_internal(idx), &i) && i < obj->array_elems.size()) {
-            obj->array_elems[i] = ctx->val_undef;
+            obj->array_elems[i] = nullptr;
             return JsNoError;
         }
     }
@@ -2964,12 +2966,14 @@ static WINAPI JsErrorCode tt_JsCreateDataView(JsValueRef arrayBuffer, uint32_t b
     if (e != JsNoError) return e;
     JsValueObj *ab = nullptr;
     if (!is_valid_value(arrayBuffer, &ab) || ab->type != JsArrayBuffer) return JsErrorInvalidArgument;
-    if (byteOffset > ab->buf_len || byteLength > ab->buf_len - byteOffset) return JsErrorInvalidArgument;
+    if (byteOffset > ab->buf_len) return JsErrorInvalidArgument;
+    /* Win11 chakra.dll accepts byteOffset + byteLength > buf_len; clamp to stay bounds-safe. */
+    uint32_t avail = ab->buf_len - byteOffset;
     JsValueObj *dv = js_alloc_value(ctx, JsDataView);
     if (!dv) return JsErrorOutOfMemory;
     dv->backing_ab = ab;
     dv->view_byte_offset = byteOffset;
-    dv->view_byte_length = byteLength;
+    dv->view_byte_length = (byteLength <= avail) ? byteLength : avail;
     *result = (JsValueRef)dv;
     return JsNoError;
 }
@@ -3188,7 +3192,7 @@ static WINAPI JsErrorCode tt_JsParseScript(const WCHAR *script, JsSourceContext 
 static WINAPI JsErrorCode tt_JsRunScript(const WCHAR *script, JsSourceContext sourceContext, const WCHAR *sourceUrl, JsValueRef *result)
 {
     (void)sourceContext;
-    if (!script) return JsErrorNullArgument;
+    if (!script) { raise_av(); return JsErrorNullArgument; }
     if (result) {
         if (!tt_mem_writable(result, sizeof(*result))) return JsErrorInvalidArgument;
         *result = nullptr;

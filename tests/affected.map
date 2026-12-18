@@ -4323,3 +4323,8 @@ src/crypt_cert.cpp        ^(wave_1225_wineism_tail|crypt32)\b
 src/dbghelp.cpp           ^(wave_1225_wineism_tail|dbghelp)\b
 src/crt_locale.cpp        ^(wave_1225_wineism_tail|crt|crtconf|codepage)\b
 src/usrmarshal.cpp        ^(wave_1225_wineism_tail|marshal|p1_stub_zero_ndrmarshal_493|sibling_com_ipa_457|wave_913|wave_958)\b
+
+# wave_1226: Wave #24 sweep107 P3 parity (chakra, wdscore, regapi, feclient, odbcbcp)
+tests/wave_1226_w24_s107_p3.c ^wave_1226_w24_s107_p3\b
+src/p3_nobuiltin_a.cpp    ^(wave_1226_w24_s107_p3|wave_1215_p3_nobuiltin_a)\b
+src/p3_nobuiltin_c.cpp    ^(wave_1226_w24_s107_p3|wave_1220_p3_nobuiltin_c)\b

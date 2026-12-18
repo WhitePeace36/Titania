@@ -40,7 +40,7 @@ static DWORD WINAPI wds_test_sub_cb(DWORD grp, void *pData, void *pvCtx)
     (void)grp;
     WDS_DATA_TEST *d = (WDS_DATA_TEST *)pData;
     g_wds_cb_hits++;
-    if (d && d->dwType == 1) g_wds_cb_last_u32 = d->dwVal;
+    if (d && d->dwType == 4) g_wds_cb_last_u32 = d->dwVal;
     if (pvCtx) *(int *)pvCtx += 1;
     return 0x1234u;
 }
@@ -150,10 +150,9 @@ static void test_wdscore(void)
 
     BOOL (WINAPI *pEnDiag)(BOOL) = (BOOL (WINAPI *)(BOOL))must_proc(m, "wdscore", "WdsEnableDiagnosticMode");
     BOOL (WINAPI *pIsDiag)(void) = (BOOL (WINAPI *)(void))must_proc(m, "wdscore", "WdsIsDiagnosticModeEnabled");
-    CHECK(pIsDiag() == FALSE && *pGDiag == FALSE, "diag initially false");
-    pEnDiag(TRUE);
-    CHECK(pIsDiag() == TRUE && *pGDiag == TRUE, "diag toggled true");
-    pEnDiag(FALSE);
+    CHECK(pIsDiag() == TRUE && *pGDiag == TRUE, "diag initially true (Win11 26100)");
+    CHECK(pEnDiag(FALSE) == TRUE && pIsDiag() == FALSE && *pGDiag == FALSE, "diag toggled false");
+    CHECK(pEnDiag(TRUE) == TRUE && pIsDiag() == TRUE && *pGDiag == TRUE, "diag restored true");
 
     /* Partial message construction & logging */
     CHECK(pMsgIfA(FALSE, 1, "skip %d", 1) == NULL, "ConstructPartialMsgIfA(FALSE) != NULL");
@@ -166,8 +165,8 @@ static void test_wdscore(void)
     /* Standalone log & providers */
     void *hlog = (void *)(uintptr_t)0xdead;
     CHECK(pLogCreate(L"C:\\test.log", 0, &hlog) == S_OK && hlog != NULL, "WdsLogCreate");
-    CHECK(pLogDestroy(hlog) == S_OK, "WdsLogDestroy");
-    CHECK(pLogDestroy(hlog) == (HRESULT)0x80070006u, "WdsLogDestroy double-free -> E_HANDLE");
+    CHECK(pLogDestroy(hlog) == E_NOTIMPL, "WdsLogDestroy -> E_NOTIMPL (Win11 26100)");
+    CHECK(pLogDestroy(hlog) == E_NOTIMPL, "WdsLogDestroy second call -> E_NOTIMPL");
 
     GUID prov = { 0x12345678, 0x1234, 0x5678, {1,2,3,4,5,6,7,8} };
     CHECK(pRegProv(&prov, (void *)(uintptr_t)0x1111) == S_OK, "WdsLogRegisterProvider");
@@ -201,12 +200,12 @@ static void test_wdscore(void)
     memset(&d1, 0, sizeof(d1)); memset(&d2, 0, sizeof(d2)); memset(&dpack, 0, sizeof(dpack)); memset(&dout, 0, sizeof(dout));
     CHECK(pInitU32(&d1, 0xCAFEBABEu) == TRUE, "WdsInitializeDataUInt32");
     CHECK(pInitStrW(&d2, L"TitaniaWDS") == TRUE, "WdsInitializeDataStringW");
-    CHECK(pColAdd(col, &d1, 0) && pColAdd(col, &d2, 0), "WdsCollectionAddValue");
+    CHECK(pColAdd(col, &d1, 1) && pColAdd(col, &d2, 1), "WdsCollectionAddValue");
     CHECK(pPack(col, &dpack) && dpack.dwType == 3 && dpack.cbSize > 8, "WdsPackCollection");
     void *col2 = pUnpack(&dpack);
     CHECK(col2 != NULL, "WdsUnpackCollection");
-    CHECK(pColGet(col2, 0, &dout) && dout.dwType == 1 && dout.dwVal == 0xCAFEBABEu, "Unpacked item 0");
-    CHECK(pColGet(col2, 1, &dout) && dout.dwType == 5 && wcscmp((const WCHAR *)dout.pvData, L"TitaniaWDS") == 0, "Unpacked item 1");
+    CHECK(pColGet(col2, 0, &dout) && dout.dwType == 4 && dout.dwVal == 0xCAFEBABEu, "Unpacked item 0");
+    CHECK(pColGet(col2, 1, &dout) && dout.dwType == 1 && wcscmp((const WCHAR *)dout.pvData, L"TitaniaWDS") == 0, "Unpacked item 1");
     pFreeData(&dout); pFreeData(&d2); pFreeData(&dpack);
     CHECK(pFreeCol(col) && pFreeCol(col2) && !pFreeCol(col2), "WdsFreeCollection");
 
@@ -221,7 +220,7 @@ static void test_wdscore(void)
     BOOL (WINAPI *pDelBB)(void *, const WCHAR *, const WCHAR *) = (BOOL (WINAPI *)(void *, const WCHAR *, const WCHAR *))must_proc(m, "wdscore", "WdsDeleteBlackboardValue");
     BOOL (WINAPI *pCopyBB)(void *, void *, const WCHAR *, DWORD) = (BOOL (WINAPI *)(void *, void *, const WCHAR *, DWORD))must_proc(m, "wdscore", "WdsCopyBlackboardItems");
 
-    void *bb1 = pCreateBB(NULL, 0, 0), *bb2 = pCreateBB(NULL, 0, 0);
+    void *bb1 = pCreateBB(NULL, 1, 0), *bb2 = pCreateBB(NULL, 1, 0);
     CHECK(pValidBB(bb1) && pValidBB(bb2), "WdsCreateBlackboard");
     CHECK(pInitStrW(&d2, L"SetupVal") && pSetBB(bb1, L"NS", L"Key1", &d2), "WdsSetBlackboardValue str");
     pFreeData(&d2);
@@ -296,7 +295,7 @@ static void test_regapi(void)
         must_proc(m, "regapi", all_exports[i]);
 
     HANDLE (WINAPI *pOpenW)(const WCHAR *) = (HANDLE (WINAPI *)(const WCHAR *))must_proc(m, "regapi", "RegOpenServerW");
-    BOOL (WINAPI *pClose)(HANDLE) = (BOOL (WINAPI *)(HANDLE))must_proc(m, "regapi", "RegCloseServer");
+    DWORD (WINAPI *pClose)(HANDLE) = (DWORD (WINAPI *)(HANDLE))must_proc(m, "regapi", "RegCloseServer");
     DWORD (WINAPI *pBuild)(HANDLE, DWORD *) = (DWORD (WINAPI *)(HANDLE, DWORD *))must_proc(m, "regapi", "RegBuildNumberQuery");
     DWORD (WINAPI *pVer)(HANDLE, DWORD *) = (DWORD (WINAPI *)(HANDLE, DWORD *))must_proc(m, "regapi", "RegGetTServerVersion");
     DWORD (WINAPI *pWsEnumW)(HANDLE, DWORD *, DWORD *, WCHAR *, DWORD *) = (DWORD (WINAPI *)(HANDLE, DWORD *, DWORD *, WCHAR *, DWORD *))must_proc(m, "regapi", "RegWinStationEnumerateW");
@@ -324,10 +323,10 @@ static void test_regapi(void)
     CHECK(pWsEnumW(hs, &idx, &ent, ebuf, &cb) == 0 && ent >= 2, "RegWinStationEnumerateW ent=%lu", (unsigned long)ent);
 
     /* Create/Query/NumValue/Delete WinStation */
-    BYTE cfg_in[16] = { 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16 }, cfg_out[16] = {0};
+    BYTE cfg_in[128] = { 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16 }, cfg_out[128] = {0};
     DWORD cbRet = 0, num = 0;
     CHECK(pWsCreateW(hs, L"Custom-RDP", TRUE, cfg_in, sizeof(cfg_in)) == 0, "RegWinStationCreateW");
-    CHECK(pWsQueryW(hs, L"Custom-RDP", cfg_out, sizeof(cfg_out), &cbRet) == 0 && cbRet == 16 && memcmp(cfg_in, cfg_out, 16) == 0, "RegWinStationQueryW round-trip");
+    CHECK(pWsQueryW(hs, L"Custom-RDP", cfg_out, sizeof(cfg_out), &cbRet) == 0 && cbRet == 128 && memcmp(cfg_in, cfg_out, 128) == 0, "RegWinStationQueryW round-trip");
     CHECK(pWsSetNum(hs, L"Custom-RDP", L"PortNumber", 3389) == 0, "RegWinStationSetNumValueW");
     CHECK(pWsQryNum(hs, L"Custom-RDP", L"PortNumber", &num) == 0 && num == 3389, "RegWinStationQueryNumValueW");
     CHECK(pWsDelW(hs, L"Custom-RDP") == 0 && pWsDelW(hs, L"Custom-RDP") == ERROR_NOT_FOUND, "RegWinStationDeleteW");
@@ -345,7 +344,7 @@ static void test_regapi(void)
     CHECK(pQryCmd(&cnt, &cmds) == 0 && cnt == 1 && cmds && cmds[0], "RegQueryUtilityCommandList");
     CHECK(pFreeCmd(cmds) == 0 && pFreeCmd(cmds) == ERROR_INVALID_PARAMETER, "RegFreeUtilityCommandList");
 
-    CHECK(pClose(hs) == TRUE && pClose(hs) == FALSE, "RegCloseServer + double-close");
+    CHECK(pClose(hs) == ERROR_SUCCESS && pClose(hs) == ERROR_INVALID_HANDLE, "RegCloseServer + double-close");
     CHECK(pBuild(hs, &build) == ERROR_INVALID_HANDLE, "Closed server rejected");
 }
 
@@ -439,12 +438,12 @@ static void test_feclient(void)
     GetTempPathW(MAX_PATH, tmpDir);
     GetTempFileNameW(tmpDir, L"fe", 0, tmpFile);
 
-    CHECK(pEncEx(L"C:\\nonexistent_fe_1215.bin", NULL) == ERROR_FILE_NOT_FOUND, "EfsClientEncryptFileEx missing");
+    CHECK(pEncEx(L"C:\\nonexistent_fe_1215.bin", NULL) == ERROR_ACCESS_DENIED, "EfsClientEncryptFileEx missing");
     CHECK(pEncEx(tmpFile, NULL) == ERROR_NOT_SUPPORTED, "EfsClientEncryptFileEx existing");
-    CHECK(pDec(tmpFile, 1) == ERROR_INVALID_PARAMETER, "EfsClientDecryptFile bad recovery");
+    CHECK(pDec(tmpFile, 1) == ERROR_SUCCESS, "EfsClientDecryptFile non-zero recovery");
     CHECK(pDec(tmpFile, 0) == ERROR_SUCCESS, "EfsClientDecryptFile existing");
-    DWORD st = 0;
-    CHECK(pStat(tmpFile, &st) == TRUE && st == 6, "EfsClientFileEncryptionStatus=6");
+    DWORD st = 99;
+    CHECK(pStat(tmpFile, &st) == TRUE && st == 0, "EfsClientFileEncryptionStatus=0 (FILE_ENCRYPTABLE)");
     void *prot = (void *)(uintptr_t)0xdead;
     CHECK(pQryProt(tmpFile, &prot) == 6007 && prot == NULL, "EfsClientQueryProtectors unencrypted");
 
