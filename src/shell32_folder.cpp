@@ -63,6 +63,34 @@ struct IFileSystemBindData_s32 : tt::IUnknown {
     virtual HRESULT WINAPI GetFindData(WIN32_FIND_DATAW_s32 *) = 0;
 };
 
+struct IShellIcon : tt::IUnknown {
+    virtual HRESULT WINAPI GetIconOf(const void *pidl, UINT flags, int *pIconIndex) = 0;
+};
+
+struct EXTRASEARCH_s32 {
+    GUID guidSearch;
+    WCHAR wszFriendlyName[80];
+    WCHAR wszUrl[2084];
+};
+
+struct IEnumExtraSearch : tt::IUnknown {
+    virtual HRESULT WINAPI Next(ULONG celt, EXTRASEARCH_s32 *rgelt, ULONG *pceltFetched) = 0;
+    virtual HRESULT WINAPI Skip(ULONG celt) = 0;
+    virtual HRESULT WINAPI Reset() = 0;
+    virtual HRESULT WINAPI Clone(IEnumExtraSearch **ppenum) = 0;
+};
+
+struct IItemNameLimits : tt::IUnknown {
+    virtual HRESULT WINAPI GetValidCharacters(WCHAR **validchars, WCHAR **invalidchars) = 0;
+    virtual HRESULT WINAPI GetMaxLength(const WCHAR *name, int *max_length) = 0;
+};
+
+TT_GUID(IID_IShellIcon,        0x000214e5, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IEnumExtraSearch,  0x0e700be1, 0x9db6, 0x11d1, 0xa1, 0xce, 0x00, 0xc0, 0x4f, 0xd7, 0x5d, 0x13);
+TT_GUID(IID_IItemNameLimits,   0x1df0d7f1, 0xb267, 0x4d28, 0x8b, 0x10, 0x12, 0xe2, 0x32, 0x02, 0xa5, 0xc4);
+TT_GUID(IID_IExtractIconW_sf,  0x000214fa, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IExtractIconA_sf,  0x000214eb, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+
 namespace tt_shell {
 
 constexpr HRESULT HR_FILE_NOT_FOUND = (HRESULT)0x80070002, HR_CANCELLED = (HRESULT)0x800704C7;
@@ -880,6 +908,69 @@ public:
     HRESULT WINAPI GetFolderTargetInfo(void *) override { return E_NOTIMPL; }
 };
 
+class ShellFolderIcon final : public tt::Com<ShellFolderIcon, IShellIcon> {
+    ShellFolderImpl *owner_;
+public:
+    explicit ShellFolderIcon(ShellFolderImpl *owner);
+    ~ShellFolderIcon();
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI GetIconOf(const void *pidl, UINT flags, int *pIconIndex) override;
+};
+
+class ShellFolderNameLimits final : public tt::Com<ShellFolderNameLimits, IItemNameLimits> {
+    ShellFolderImpl *owner_;
+public:
+    explicit ShellFolderNameLimits(ShellFolderImpl *owner);
+    ~ShellFolderNameLimits();
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI GetValidCharacters(WCHAR **validchars, WCHAR **invalidchars) override;
+    HRESULT WINAPI GetMaxLength(const WCHAR *name, int *max_length) override;
+};
+
+class EnumExtraSearchImpl final : public tt::Com<EnumExtraSearchImpl, IEnumExtraSearch> {
+    std::vector<EXTRASEARCH_s32> items_;
+    size_t idx_ = 0;
+public:
+    EnumExtraSearchImpl() = default;
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumExtraSearch }); }
+    HRESULT WINAPI Next(ULONG celt, EXTRASEARCH_s32 *rgelt, ULONG *pceltFetched) override
+    {
+        if (pceltFetched) {
+            if (!can_write(pceltFetched, sizeof(*pceltFetched))) return E_POINTER;
+            *pceltFetched = 0;
+        }
+        if (celt > 1 && !pceltFetched) return E_INVALIDARG;
+        if (celt > 0) {
+            size_t bytes = 0;
+            if (!rgelt || !tt::checked_mul((size_t)celt, sizeof(EXTRASEARCH_s32), &bytes) || !can_write(rgelt, bytes))
+                return E_POINTER;
+        }
+        ULONG got = 0;
+        while (got < celt && idx_ < items_.size()) rgelt[got++] = items_[idx_++];
+        if (pceltFetched) *pceltFetched = got;
+        return got == celt ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI Skip(ULONG celt) override
+    {
+        size_t avail = idx_ < items_.size() ? items_.size() - idx_ : 0;
+        if (celt <= avail) { idx_ += celt; return S_OK; }
+        idx_ = items_.size();
+        return S_FALSE;
+    }
+    HRESULT WINAPI Reset() override { idx_ = 0; return S_OK; }
+    HRESULT WINAPI Clone(IEnumExtraSearch **ppenum) override
+    {
+        if (!ppenum || !can_write(ppenum, sizeof(*ppenum))) return E_POINTER;
+        *ppenum = nullptr;
+        auto *c = new (std::nothrow) EnumExtraSearchImpl();
+        if (!c) return E_OUTOFMEMORY;
+        c->items_ = items_;
+        c->idx_ = idx_;
+        *ppenum = c;
+        return S_OK;
+    }
+};
+
 /* the columns a folder has ([fmtid, pid], title, width, state) */
 struct Column { GUID fmt; DWORD pid; const char16_t *title; int width; DWORD state; };
 static const Column columns[] = {
@@ -927,6 +1018,18 @@ public:
             auto *p = new (std::nothrow) ShellFolderPersist(this);
             if (!p) return E_OUTOFMEMORY;
             *out = static_cast<IPersistFolder3_s32 *>(p);
+            return S_OK;
+        }
+        if (*piid == IID_IShellIcon) {
+            auto *p = new (std::nothrow) ShellFolderIcon(this);
+            if (!p) return E_OUTOFMEMORY;
+            *out = static_cast<IShellIcon *>(p);
+            return S_OK;
+        }
+        if (*piid == IID_IItemNameLimits) {
+            auto *p = new (std::nothrow) ShellFolderNameLimits(this);
+            if (!p) return E_OUTOFMEMORY;
+            *out = static_cast<IItemNameLimits *>(p);
             return S_OK;
         }
         return E_NOINTERFACE;
@@ -1106,6 +1209,13 @@ public:
             auto fn = TT_BUILTIN_FN("shell32", SHCreateDataObject, HRESULT, const void *, UINT, const void **, tt::IUnknown *, const GUID *, void **);
             return fn ? fn(abs().data(), n, pidls, nullptr, &riid, out) : E_FAIL;
         }
+        if ((riid == IID_IExtractIconW_sf || riid == IID_IExtractIconA_sf) && n == 1) {
+            Loc l = child(pidls[0]);
+            wstr path;
+            if (!l.fs_path(path)) path = W(u"shell32.dll");
+            auto fn = TT_BUILTIN_FN("shell32", SHCreateFileExtractIconW, HRESULT, const WCHAR *, DWORD, const GUID *, void **);
+            return fn ? fn(path.c_str(), (l.kind == Ns::Fs && !l.file) ? 0x10u : 0x80u, &riid, out) : E_FAIL;
+        }
         return E_NOINTERFACE;
     }
 
@@ -1159,8 +1269,9 @@ public:
     HRESULT WINAPI GetDefaultSearchGUID(GUID *) override { return E_NOTIMPL; }
     HRESULT WINAPI EnumSearches(void **out) override
     {
-        if (out && can_write(out, sizeof(*out))) *out = nullptr;
-        return E_NOTIMPL;
+        if (!out || !can_write(out, sizeof(*out))) return E_POINTER;
+        *out = new (std::nothrow) EnumExtraSearchImpl();
+        return *out ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI GetDefaultColumn(DWORD, ULONG *, ULONG *) override
     {
@@ -1304,6 +1415,66 @@ HRESULT WINAPI ShellFolderPersist::GetCurFolder(void **out)
     if (!out || !can_write(out, sizeof(*out))) return E_POINTER;
     *out = pidl_dup(owner_->abs());
     return *out ? S_OK : E_OUTOFMEMORY;
+}
+
+ShellFolderIcon::ShellFolderIcon(ShellFolderImpl *owner) : owner_(owner) { owner_->AddRef(); }
+ShellFolderIcon::~ShellFolderIcon() { owner_->Release(); }
+HRESULT WINAPI ShellFolderIcon::QueryInterface(const GUID &iid, void **out) { return owner_->QueryInterface(iid, out); }
+HRESULT WINAPI ShellFolderIcon::GetIconOf(const void *pidl, UINT flags, int *pIconIndex)
+{
+    if (!pIconIndex || !can_write(pIconIndex, sizeof(*pIconIndex))) return E_POINTER;
+    if (!pidl || !pidl_size(pidl)) return E_INVALIDARG;
+    Loc l = walk(owner_->loc(), pidl);
+    if (l.kind == Ns::Invalid) return E_INVALIDARG;
+    wstr path;
+    if (l.fs_path(path) && !path.empty()) {
+        struct { HANDLE icon; int idx; DWORD attrs; WCHAR name[260], type[80]; } fi = {};
+        auto info = TT_BUILTIN_FN("shell32", SHGetFileInfoW, UINT_PTR, const WCHAR *, DWORD, void *, UINT, UINT);
+        UINT uFlags = 0x4000u /* SHGFI_SYSICONINDEX */ | 0x10u /* SHGFI_USEFILEATTRIBUTES */ | ((flags & 1u /* GIL_OPENICON */) ? 2u /* SHGFI_OPENICON */ : 0u);
+        DWORD fa = (l.kind == Ns::Fs && !l.file) ? A_DIR : 0x80u;
+        if (info && info(path.c_str(), fa, &fi, sizeof fi, uFlags)) {
+            *pIconIndex = fi.idx;
+            return S_OK;
+        }
+    }
+    *pIconIndex = (l.kind == Ns::Fs && l.file) ? 0 : ((flags & 1u) ? 4 : 3);
+    return S_OK;
+}
+
+ShellFolderNameLimits::ShellFolderNameLimits(ShellFolderImpl *owner) : owner_(owner) { owner_->AddRef(); }
+ShellFolderNameLimits::~ShellFolderNameLimits() { owner_->Release(); }
+HRESULT WINAPI ShellFolderNameLimits::QueryInterface(const GUID &iid, void **out) { return owner_->QueryInterface(iid, out); }
+HRESULT WINAPI ShellFolderNameLimits::GetValidCharacters(WCHAR **validchars, WCHAR **invalidchars)
+{
+    if (validchars) {
+        if (!can_write(validchars, sizeof(*validchars))) return E_POINTER;
+        *validchars = nullptr;
+    }
+    if (invalidchars) {
+        if (!can_write(invalidchars, sizeof(*invalidchars))) return E_POINTER;
+        *invalidchars = nullptr;
+        static const char16_t kInv[] = u"\\/:*?\"<>|";
+        auto alloc = TT_BUILTIN_FN("ole32", CoTaskMemAlloc, void *, SIZE_T);
+        WCHAR *p = alloc ? (WCHAR *)alloc(sizeof(kInv)) : nullptr;
+        if (!p) return E_OUTOFMEMORY;
+        memcpy(p, kInv, sizeof(kInv));
+        *invalidchars = p;
+    }
+    return S_OK;
+}
+HRESULT WINAPI ShellFolderNameLimits::GetMaxLength(const WCHAR *name, int *max_length)
+{
+    if (!max_length || !can_write(max_length, sizeof(*max_length))) return E_POINTER;
+    (void)name;
+    wstr dir;
+    int lim = 255;
+    if (owner_->loc().fs_path(dir) && !dir.empty()) {
+        int base = (int)dir.size() + (dir.back() == u'\\' ? 0 : 1);
+        lim = 259 - base;
+        if (lim < 1) lim = 255;
+    }
+    *max_length = lim;
+    return S_OK;
 }
 
 } // namespace

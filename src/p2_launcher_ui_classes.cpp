@@ -3751,11 +3751,27 @@ TT_GUID(IID_IObjMgr_,                0x00bb2761, 0x6a77, 0x11d0, 0xa5, 0x35, 0x0
 TT_GUID(IID_IACList_,                0x77a130b0, 0x94fd, 0x11d0, 0xa5, 0x44, 0x00, 0xc0, 0x4f, 0xd7, 0xd0, 0x62);
 TT_GUID(IID_IACList2_,               0x470141a0, 0x5186, 0x11d2, 0xbb, 0xb6, 0x00, 0x60, 0x97, 0x7b, 0x46, 0x4c);
 TT_GUID(IID_IProgressDialog_,        0xebbc7c04, 0x315e, 0x11d2, 0xb6, 0x2f, 0x00, 0x60, 0x97, 0xdf, 0x5b, 0xd4);
+TT_GUID(IID_IOperationsProgressDialog, 0x0c9fb851, 0xe5c9, 0x43eb, 0xa3, 0x70, 0xf0, 0x67, 0x7b, 0x13, 0x87, 0x4c);
 TT_GUID(IID_IRunnableTask_,          0x85788d00, 0x6807, 0x11d0, 0xb8, 0x10, 0x00, 0xc0, 0x4f, 0xd7, 0x06, 0xec);
 TT_GUID(IID_INameSpaceTreeControl_,  0x028212a3, 0xb627, 0x47e9, 0x88, 0x56, 0xc1, 0x42, 0x65, 0x55, 0x4e, 0x4f);
 TT_GUID(IID_INameSpaceTreeControl2_, 0x7cc7aed8, 0x290e, 0x49bc, 0x89, 0x45, 0xc1, 0x40, 0x1c, 0xc9, 0x30, 0x6c);
 TT_GUID(IID_INameSpaceTreeControlEvents_, 0x93d77985, 0xb3d8, 0x4484, 0x83, 0x18, 0x67, 0x2c, 0xdd, 0xa0, 0x02, 0xce);
 TT_GUID(IID_INameSpaceTreeControlCustomDraw_, 0x2d3ba758, 0x33ee, 0x42d5, 0xbb, 0x7b, 0x5f, 0x34, 0x31, 0xd8, 0x6c, 0x78);
+TT_GUID(IID_INameSpaceTreeControlDropHandler, 0xf9c665d6, 0xc2f2, 0x4c19, 0xbf, 0x33, 0x83, 0x22, 0xd7, 0x35, 0x2f, 0x51);
+TT_GUID(IID_IDropTarget_p2,          0x00000122, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_ISearchContext,          0x09f656a2, 0x41af, 0x480c, 0x88, 0xf7, 0x16, 0xcc, 0x0d, 0x16, 0x46, 0x15);
+TT_GUID(IID_IEnumObjects,            0x2c1c7e2e, 0x2d0e, 0x4059, 0x83, 0x1e, 0x1e, 0x6f, 0x82, 0x33, 0x5c, 0x2e);
+TT_GUID(IID_IDockingWindow,          0x012dd920, 0x7b26, 0x11d0, 0x8c, 0xa9, 0x00, 0xa0, 0xc9, 0x2d, 0xbf, 0xe8);
+TT_GUID(IID_IDockingWindowFrame,     0x47d2657a, 0x7b27, 0x11d0, 0x8c, 0xa9, 0x00, 0xa0, 0xc9, 0x2d, 0xbf, 0xe8);
+TT_GUID(IID_INewWindowManager,       0xd2bc4c84, 0x3f72, 0x4a52, 0xa6, 0x04, 0x7b, 0xcb, 0xf3, 0x98, 0x2c, 0xbb);
+TT_GUID(IID_IPreviewHandler,         0x8895b1c6, 0xb41f, 0x4c1c, 0xa5, 0x62, 0x0d, 0x56, 0x42, 0x50, 0x83, 0x6f);
+TT_GUID(IID_IPreviewHandlerVisuals,  0x196bf9a5, 0xb346, 0x4ef0, 0xaa, 0x1e, 0x5d, 0xcd, 0xb7, 0x67, 0x68, 0xb1);
+TT_GUID(IID_IPreviewHandlerFrame,    0xfec87aaf, 0x35f9, 0x447a, 0xad, 0xb7, 0x20, 0x23, 0x44, 0x91, 0x40, 0x1a);
+TT_GUID(IID_IApplicationActivationManager, 0x2e941141, 0x7f97, 0x4756, 0xba, 0x1d, 0x9d, 0xec, 0xde, 0x89, 0x4a, 0x3d);
+TT_GUID(IID_IQueryCancelAutoPlay,    0xddefe873, 0x6997, 0x4e68, 0xbe, 0x26, 0x39, 0xb6, 0x33, 0xad, 0xbe, 0x12);
+TT_GUID(CLSID_ApplicationActivationManager_, 0x45ba127d, 0x10a8, 0x46ea, 0x8a, 0xb7, 0x56, 0xea, 0x90, 0x78, 0x94, 0x3c);
+TT_GUID(CLSID_QueryCancelAutoPlay_,  0x331f1768, 0x05a9, 0x4ddd, 0xb8, 0x6e, 0xda, 0xe3, 0x4d, 0xdc, 0x99, 0x8a);
+TT_GUID(CLSID_TxtPreviewHandler_,    0x1531d583, 0x8375, 0x4d3f, 0xb5, 0xfb, 0xd2, 0x3b, 0xbd, 0x16, 0x9f, 0x22);
 TT_GUID(BHID_EnumItems_nstc_, 0x94f60519, 0x2850, 0x4924, 0xaa, 0x5a, 0xd1, 0x5e, 0x84, 0x86, 0x80, 0x39);
 TT_GUID(IID_IEnumShellItems_nstc_, 0x70629033, 0xe363, 0x4a28, 0xa5, 0x67, 0x0d, 0xb7, 0x80, 0x06, 0xe6, 0xd7);
 
@@ -3820,6 +3836,104 @@ struct IProgressDialog_ : tt::IUnknown {
     virtual HRESULT WINAPI SetLine(DWORD dwLineNum, const WCHAR *pwzString, BOOL fCompactPath, const void *pvReserved) = 0;
     virtual HRESULT WINAPI SetCancelMsg(const WCHAR *pwzCancelMsg, const void *pvReserved) = 0;
     virtual HRESULT WINAPI Timer(DWORD dwTimerAction, const void *pvReserved) = 0;
+};
+
+struct IOperationsProgressDialog : tt::IUnknown {
+    virtual HRESULT WINAPI StartProgressDialog(HWND owner, DWORD flags) = 0;
+    virtual HRESULT WINAPI StopProgressDialog() = 0;
+    virtual HRESULT WINAPI SetOperation(DWORD action) = 0;
+    virtual HRESULT WINAPI SetMode(DWORD mode) = 0;
+    virtual HRESULT WINAPI UpdateProgress(ULONGLONG current_points, ULONGLONG total_points,
+                                          ULONGLONG current_size, ULONGLONG total_size,
+                                          ULONGLONG current_item, ULONGLONG total_item) = 0;
+    virtual HRESULT WINAPI UpdateLocations(IShellItem_ *source, IShellItem_ *target, IShellItem_ *item) = 0;
+    virtual HRESULT WINAPI ResetTimer() = 0;
+    virtual HRESULT WINAPI PauseTimer() = 0;
+    virtual HRESULT WINAPI ResumeTimer() = 0;
+    virtual HRESULT WINAPI GetMilliseconds(ULONGLONG *elapsed, ULONGLONG *remaining) = 0;
+    virtual HRESULT WINAPI GetOperationStatus(DWORD *status) = 0;
+};
+
+struct INameSpaceTreeControlDropHandler : tt::IUnknown {
+    virtual HRESULT WINAPI OnDragEnter(IShellItem_ *psiOver, IShellItemArray_ *psiaData, BOOL fOutsideSource, DWORD grfKeyState, DWORD *pdwEffect) = 0;
+    virtual HRESULT WINAPI OnDragOver(IShellItem_ *psiOver, IShellItemArray_ *psiaData, DWORD grfKeyState, DWORD *pdwEffect) = 0;
+    virtual HRESULT WINAPI OnDragPosition(IShellItem_ *psiOver, IShellItemArray_ *psiaData, int iNewPosition, int iOldPosition) = 0;
+    virtual HRESULT WINAPI OnDrop(IShellItem_ *psiOver, IShellItemArray_ *psiaData, int iPosition, DWORD grfKeyState, DWORD *pdwEffect) = 0;
+    virtual HRESULT WINAPI OnDropPosition(IShellItem_ *psiOver, IShellItemArray_ *psiaData, int iNewPosition, int iOldPosition) = 0;
+    virtual HRESULT WINAPI OnDragLeave(IShellItem_ *psiOver) = 0;
+};
+
+struct IDropTarget_p2 : tt::IUnknown {
+    virtual HRESULT WINAPI DragEnter(tt::IUnknown *pDataObj, DWORD grfKeyState, POINT_ pt, DWORD *pdwEffect) = 0;
+    virtual HRESULT WINAPI DragOver(DWORD grfKeyState, POINT_ pt, DWORD *pdwEffect) = 0;
+    virtual HRESULT WINAPI DragLeave() = 0;
+    virtual HRESULT WINAPI Drop(tt::IUnknown *pDataObj, DWORD grfKeyState, POINT_ pt, DWORD *pdwEffect) = 0;
+};
+
+struct ISearchContext : tt::IUnknown {
+    virtual HRESULT WINAPI GetSearchUrl(BSTR *pbstrSearchUrl) = 0;
+    virtual HRESULT WINAPI GetSearchText(BSTR *pbstrSearchText) = 0;
+    virtual HRESULT WINAPI GetSearchStyle(DWORD *pdwSearchStyle) = 0;
+};
+
+struct IEnumObjects : tt::IUnknown {
+    virtual HRESULT WINAPI Next(ULONG celt, const GUID &riid, void **rgelt, ULONG *pceltFetched) = 0;
+    virtual HRESULT WINAPI Skip(ULONG celt) = 0;
+    virtual HRESULT WINAPI Reset() = 0;
+    virtual HRESULT WINAPI Clone(IEnumObjects **ppenum) = 0;
+};
+
+struct IDockingWindow : IOleWindow_ {
+    virtual HRESULT WINAPI ShowDW(BOOL fShow) = 0;
+    virtual HRESULT WINAPI CloseDW(DWORD dwReserved) = 0;
+    virtual HRESULT WINAPI ResizeBorderDW(const RECT_ *prcBorder, tt::IUnknown *punkToolbarSite, BOOL fReserved) = 0;
+};
+
+struct IDockingWindowFrame : IOleWindow_ {
+    virtual HRESULT WINAPI AddToolbar(tt::IUnknown *punkSrc, const WCHAR *pwszItem, DWORD dwAddFlags) = 0;
+    virtual HRESULT WINAPI RemoveToolbar(tt::IUnknown *punkSrc, DWORD dwRemoveFlags) = 0;
+    virtual HRESULT WINAPI FindToolbar(const WCHAR *pwszItem, const GUID &riid, void **ppvObj) = 0;
+};
+
+struct INewWindowManager : tt::IUnknown {
+    virtual HRESULT WINAPI EvaluateNewWindow(const WCHAR *pszUrl, const WCHAR *pszName, const WCHAR *pszUrlContext,
+                                             const WCHAR *pszFeatures, BOOL fReplace, DWORD dwFlags, DWORD dwUserActionTime) = 0;
+};
+
+struct PREVIEWHANDLERFRAMEINFO_ {
+    HANDLE haccel;
+    UINT cAccelEntries;
+};
+
+struct IPreviewHandlerFrame : tt::IUnknown {
+    virtual HRESULT WINAPI GetWindowContext(PREVIEWHANDLERFRAMEINFO_ *info) = 0;
+    virtual HRESULT WINAPI TranslateAccelerator(MSG_ *msg) = 0;
+};
+
+struct IPreviewHandler : tt::IUnknown {
+    virtual HRESULT WINAPI SetWindow(HWND hwnd, const RECT_ *rect) = 0;
+    virtual HRESULT WINAPI SetRect(const RECT_ *rect) = 0;
+    virtual HRESULT WINAPI DoPreview() = 0;
+    virtual HRESULT WINAPI Unload() = 0;
+    virtual HRESULT WINAPI SetFocus() = 0;
+    virtual HRESULT WINAPI QueryFocus(HWND *hwnd) = 0;
+    virtual HRESULT WINAPI TranslateAccelerator(MSG_ *msg) = 0;
+};
+
+struct IPreviewHandlerVisuals : tt::IUnknown {
+    virtual HRESULT WINAPI SetBackgroundColor(DWORD color) = 0;
+    virtual HRESULT WINAPI SetFont(const void *logfont) = 0;
+    virtual HRESULT WINAPI SetTextColor(DWORD color) = 0;
+};
+
+struct IApplicationActivationManager : tt::IUnknown {
+    virtual HRESULT WINAPI ActivateApplication(const WCHAR *appusermodelid, const WCHAR *arguments, DWORD options, DWORD *processid) = 0;
+    virtual HRESULT WINAPI ActivateForFile(const WCHAR *appusermodelid, IShellItemArray_ *itemarray, const WCHAR *verb, DWORD *processid) = 0;
+    virtual HRESULT WINAPI ActivateForProtocol(const WCHAR *appusermodelid, IShellItemArray_ *itemarray, DWORD *processid) = 0;
+};
+
+struct IQueryCancelAutoPlay : tt::IUnknown {
+    virtual HRESULT WINAPI AllowAutoPlay(const WCHAR *path, DWORD content_type, const WCHAR *label, DWORD serial_number) = 0;
 };
 
 struct INameSpaceTreeControl_ : tt::IUnknown {
@@ -4184,16 +4298,106 @@ class ProgressDialogImpl final : public IProgressDialog_ {
         HRESULT WINAPI ContextSensitiveHelp(BOOL) override { return E_NOTIMPL; }
     };
 
+    struct OpsProgressTearOff final : public IOperationsProgressDialog {
+        ProgressDialogImpl *owner_;
+        explicit OpsProgressTearOff(ProgressDialogImpl *o) : owner_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return owner_->QueryInterface(riid, ppv); }
+        ULONG WINAPI AddRef() override { return owner_->AddRef(); }
+        ULONG WINAPI Release() override { return owner_->Release(); }
+        HRESULT WINAPI StartProgressDialog(HWND owner, DWORD flags) override
+        {
+            return owner_->StartProgressDialog(owner, nullptr, flags, nullptr);
+        }
+        HRESULT WINAPI StopProgressDialog() override { return owner_->StopProgressDialog(); }
+        HRESULT WINAPI SetOperation(DWORD action) override
+        {
+            pthread_mutex_lock(&owner_->mu_);
+            owner_->op_action_ = action;
+            pthread_mutex_unlock(&owner_->mu_);
+            return S_OK;
+        }
+        HRESULT WINAPI SetMode(DWORD mode) override
+        {
+            pthread_mutex_lock(&owner_->mu_);
+            owner_->op_mode_ = mode;
+            pthread_mutex_unlock(&owner_->mu_);
+            return S_OK;
+        }
+        HRESULT WINAPI UpdateProgress(ULONGLONG current_points, ULONGLONG total_points,
+                                      ULONGLONG current_size, ULONGLONG total_size,
+                                      ULONGLONG current_item, ULONGLONG total_item) override
+        {
+            pthread_mutex_lock(&owner_->mu_);
+            owner_->completed_ = current_points;
+            owner_->total_ = total_points;
+            owner_->cur_size_ = current_size;
+            owner_->tot_size_ = total_size;
+            owner_->cur_item_ = current_item;
+            owner_->tot_item_ = total_item;
+            pthread_mutex_unlock(&owner_->mu_);
+            return S_OK;
+        }
+        HRESULT WINAPI UpdateLocations(IShellItem_ *source, IShellItem_ *target, IShellItem_ *item) override
+        {
+            (void)source; (void)target; (void)item;
+            return S_OK;
+        }
+        HRESULT WINAPI ResetTimer() override { return owner_->Timer(1, nullptr); }
+        HRESULT WINAPI PauseTimer() override { return owner_->Timer(2, nullptr); }
+        HRESULT WINAPI ResumeTimer() override { return owner_->Timer(3, nullptr); }
+        HRESULT WINAPI GetMilliseconds(ULONGLONG *elapsed, ULONGLONG *remaining) override
+        {
+            if (elapsed && !probe_write(elapsed)) return E_POINTER;
+            if (remaining && !probe_write(remaining)) return E_POINTER;
+            ULONGLONG now = owner_->now_ms();
+            pthread_mutex_lock(&owner_->mu_);
+            ULONGLONG el = owner_->start_ms_ ? (now >= owner_->start_ms_ ? now - owner_->start_ms_ : 0) : 0;
+            ULONGLONG rem = 0;
+            if (owner_->completed_ > 0 && owner_->total_ > owner_->completed_)
+                rem = (el * (owner_->total_ - owner_->completed_)) / owner_->completed_;
+            pthread_mutex_unlock(&owner_->mu_);
+            if (elapsed) *elapsed = el;
+            if (remaining) *remaining = rem;
+            return S_OK;
+        }
+        HRESULT WINAPI GetOperationStatus(DWORD *status) override
+        {
+            if (!probe_write(status)) return E_POINTER;
+            pthread_mutex_lock(&owner_->mu_);
+            DWORD st = owner_->cancelled_ ? 3u /* PDOPS_CANCELLED */
+                     : !owner_->running_  ? 4u /* PDOPS_STOPPED */
+                     : owner_->paused_    ? 2u /* PDOPS_PAUSED */
+                                          : 1u /* PDOPS_RUNNING */;
+            pthread_mutex_unlock(&owner_->mu_);
+            *status = st;
+            return S_OK;
+        }
+    };
+
+    static ULONGLONG now_ms()
+    {
+        auto gtc = lookup_api<ULONGLONG (WINAPI *)()>("kernel32", "GetTickCount64");
+        return gtc ? gtc() : 0;
+    }
+
     LONG refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     OleWinTearOff olewin_;
+    OpsProgressTearOff ops_prog_;
     HWND parent_ = nullptr;
     DWORD flags_ = 0;
+    DWORD op_action_ = 0;
+    DWORD op_mode_ = 0;
     bool running_ = false;
     bool cancelled_ = false;
     bool paused_ = false;
+    ULONGLONG start_ms_ = 0;
     ULONGLONG completed_ = 0;
     ULONGLONG total_ = 0;
+    ULONGLONG cur_size_ = 0;
+    ULONGLONG tot_size_ = 0;
+    ULONGLONG cur_item_ = 0;
+    ULONGLONG tot_item_ = 0;
     std::u16string title_;
     std::u16string cancel_msg_;
     std::u16string lines_[3];
@@ -4201,7 +4405,7 @@ class ProgressDialogImpl final : public IProgressDialog_ {
     ~ProgressDialogImpl() { pthread_mutex_destroy(&mu_); }
 
 public:
-    ProgressDialogImpl() : olewin_(this) {}
+    ProgressDialogImpl() : olewin_(this), ops_prog_(this) {}
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
@@ -4211,6 +4415,11 @@ public:
         if (id == IID_IUnknown || id == IID_IProgressDialog_) {
             AddRef();
             *ppv = static_cast<IProgressDialog_ *>(this);
+            return S_OK;
+        }
+        if (id == IID_IOperationsProgressDialog) {
+            AddRef();
+            *ppv = static_cast<IOperationsProgressDialog *>(&ops_prog_);
             return S_OK;
         }
         if (id == IID_IOleWindow_) {
@@ -4237,6 +4446,7 @@ public:
         running_ = true;
         cancelled_ = false;
         paused_ = false;
+        start_ms_ = now_ms();
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }
@@ -4302,7 +4512,7 @@ public:
         if (pvReserved != nullptr) return E_INVALIDARG;
         if (dwTimerAction < 1 || dwTimerAction > 3) return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
-        if (dwTimerAction == 1 /* PDTIMER_RESET */) paused_ = false;
+        if (dwTimerAction == 1 /* PDTIMER_RESET */) { paused_ = false; start_ms_ = now_ms(); }
         else if (dwTimerAction == 2 /* PDTIMER_PAUSE */) paused_ = true;
         else if (dwTimerAction == 3 /* PDTIMER_RESUME */) paused_ = false;
         pthread_mutex_unlock(&mu_);
@@ -4447,6 +4657,66 @@ class NameSpaceTreeControlImpl final : public INameSpaceTreeControl2_ {
         }
         HRESULT WINAPI ContextSensitiveHelp(BOOL) override { return E_NOTIMPL; }
     };
+    struct DropTargetTearOff final : public IDropTarget_p2 {
+        NameSpaceTreeControlImpl *owner_;
+        explicit DropTargetTearOff(NameSpaceTreeControlImpl *o) : owner_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return owner_->QueryInterface(riid, ppv); }
+        ULONG WINAPI AddRef() override { return owner_->AddRef(); }
+        ULONG WINAPI Release() override { return owner_->Release(); }
+        HRESULT WINAPI DragEnter(tt::IUnknown *, DWORD grfKeyState, POINT_, DWORD *pdwEffect) override
+        {
+            if (!probe_write(pdwEffect)) return E_POINTER;
+            ComBox *dhb = owner_->acquire_drop_handler();
+            HRESULT hr = S_OK;
+            if (dhb && dhb->ptr) {
+                auto *dh = static_cast<INameSpaceTreeControlDropHandler *>(dhb->ptr);
+                hr = dh->OnDragEnter(nullptr, nullptr, TRUE, grfKeyState, pdwEffect);
+            } else {
+                *pdwEffect = 0;
+            }
+            if (dhb) dhb->unpin();
+            return hr;
+        }
+        HRESULT WINAPI DragOver(DWORD grfKeyState, POINT_, DWORD *pdwEffect) override
+        {
+            if (!probe_write(pdwEffect)) return E_POINTER;
+            ComBox *dhb = owner_->acquire_drop_handler();
+            HRESULT hr = S_OK;
+            if (dhb && dhb->ptr) {
+                auto *dh = static_cast<INameSpaceTreeControlDropHandler *>(dhb->ptr);
+                hr = dh->OnDragOver(nullptr, nullptr, grfKeyState, pdwEffect);
+            } else {
+                *pdwEffect = 0;
+            }
+            if (dhb) dhb->unpin();
+            return hr;
+        }
+        HRESULT WINAPI DragLeave() override
+        {
+            ComBox *dhb = owner_->acquire_drop_handler();
+            HRESULT hr = S_OK;
+            if (dhb && dhb->ptr) {
+                auto *dh = static_cast<INameSpaceTreeControlDropHandler *>(dhb->ptr);
+                hr = dh->OnDragLeave(nullptr);
+            }
+            if (dhb) dhb->unpin();
+            return hr;
+        }
+        HRESULT WINAPI Drop(tt::IUnknown *, DWORD grfKeyState, POINT_, DWORD *pdwEffect) override
+        {
+            if (!probe_write(pdwEffect)) return E_POINTER;
+            ComBox *dhb = owner_->acquire_drop_handler();
+            HRESULT hr = S_OK;
+            if (dhb && dhb->ptr) {
+                auto *dh = static_cast<INameSpaceTreeControlDropHandler *>(dhb->ptr);
+                hr = dh->OnDrop(nullptr, nullptr, 0, grfKeyState, pdwEffect);
+            } else {
+                *pdwEffect = 0;
+            }
+            if (dhb) dhb->unpin();
+            return hr;
+        }
+    };
     struct TreeNode {
         ComBox *box = nullptr;
         int parent = -1;
@@ -4459,6 +4729,7 @@ class NameSpaceTreeControlImpl final : public INameSpaceTreeControl2_ {
     LONG refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     OleWindowTearOff ow_{ this };
+    DropTargetTearOff dt_{ this };
     HWND parent_ = nullptr;
     HWND hwnd_host_ = nullptr;
     HWND hwnd_tv_ = nullptr;
@@ -4469,8 +4740,18 @@ class NameSpaceTreeControlImpl final : public INameSpaceTreeControl2_ {
     DWORD style2_ = 0;
     std::u16string theme_;
     ComBox *events_box_ = nullptr;
+    ComBox *drop_handler_box_ = nullptr;
     std::vector<TreeNode> nodes_;
     std::unordered_map<uintptr_t, int32_t> item_custom_;
+
+    ComBox *acquire_drop_handler()
+    {
+        pthread_mutex_lock(&mu_);
+        ComBox *b = drop_handler_box_;
+        if (b) b->pin();
+        pthread_mutex_unlock(&mu_);
+        return b;
+    }
 
     ComBox *acquire_events()
     {
@@ -4927,6 +5208,7 @@ private:
         hwnd_host_ = nullptr;
         hwnd_tv_ = nullptr;
         if (events_box_) events_box_->unpin();
+        if (drop_handler_box_) drop_handler_box_->unpin();
         for (auto &n : nodes_) if (n.box) n.box->unpin();
         pthread_mutex_destroy(&mu_);
     }
@@ -4942,6 +5224,9 @@ public:
         }
         if (id == IID_IOleWindow_) {
             AddRef(); *ppv = static_cast<IOleWindow_ *>(&ow_); return S_OK;
+        }
+        if (id == IID_IDropTarget_p2) {
+            AddRef(); *ppv = static_cast<IDropTarget_p2 *>(&dt_); return S_OK;
         }
         return E_NOINTERFACE;
     }
@@ -5034,20 +5319,26 @@ public:
         pthread_mutex_unlock(&mu_);
         if (already) return E_FAIL;
         INameSpaceTreeControlEvents_ *ev = nullptr;
+        INameSpaceTreeControlDropHandler *dh = nullptr;
         tt::IUnknown *cd = nullptr;
         (void)punk->QueryInterface(IID_INameSpaceTreeControlEvents_, (void **)&ev);
+        (void)punk->QueryInterface(IID_INameSpaceTreeControlDropHandler, (void **)&dh);
         (void)punk->QueryInterface(IID_INameSpaceTreeControlCustomDraw_, (void **)&cd);
         if (cd) cd->Release();
-        if (!ev) return E_FAIL;
-        ComBox *box = new (std::nothrow) ComBox(ev);
-        if (!box) { ev->Release(); return E_OUTOFMEMORY; }
+        if (!ev && !dh) return E_FAIL;
+        ComBox *box = ev ? new (std::nothrow) ComBox(ev) : nullptr;
+        if (ev && !box) { ev->Release(); if (dh) dh->Release(); return E_OUTOFMEMORY; }
+        ComBox *dhbox = dh ? new (std::nothrow) ComBox(dh) : nullptr;
+        if (dh && !dhbox) { if (box) box->unpin(); dh->Release(); return E_OUTOFMEMORY; }
         pthread_mutex_lock(&mu_);
-        if (events_box_) {
+        if (events_box_ || drop_handler_box_) {
             pthread_mutex_unlock(&mu_);
-            box->unpin();
+            if (box) box->unpin();
+            if (dhbox) dhbox->unpin();
             return E_FAIL;
         }
         events_box_ = box;
+        drop_handler_box_ = dhbox;
         pthread_mutex_unlock(&mu_);
         *pdwCookie = 1;
         return S_OK;
@@ -5055,11 +5346,15 @@ public:
     HRESULT WINAPI TreeUnadvise(DWORD) override
     {
         ComBox *old = nullptr;
+        ComBox *old_dh = nullptr;
         pthread_mutex_lock(&mu_);
         old = events_box_;
         events_box_ = nullptr;
+        old_dh = drop_handler_box_;
+        drop_handler_box_ = nullptr;
         pthread_mutex_unlock(&mu_);
         if (old) old->unpin();
+        if (old_dh) old_dh->unpin();
         return S_OK;
     }
     HRESULT insert_root_at(int32_t iIndex, bool append, IShellItem_ *psiRoot, DWORD grfRootStyle)
@@ -6070,10 +6365,46 @@ public:
 };
 
 class SearchAssistantOCImpl final : public ISearchAssistantOC_ {
+    struct SearchContextTearOff final : public ISearchContext {
+        SearchAssistantOCImpl *owner_;
+        explicit SearchContextTearOff(SearchAssistantOCImpl *o) : owner_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return owner_->QueryInterface(riid, ppv); }
+        ULONG WINAPI AddRef() override { return owner_->AddRef(); }
+        ULONG WINAPI Release() override { return owner_->Release(); }
+        HRESULT WINAPI GetSearchUrl(BSTR *pbstrSearchUrl) override
+        {
+            if (!probe_out_ptr((void **)pbstrSearchUrl)) return E_POINTER;
+            pthread_mutex_lock(&owner_->mu_);
+            std::u16string s = owner_->search_url_;
+            pthread_mutex_unlock(&owner_->mu_);
+            *pbstrSearchUrl = tt_SysAllocStringLen((const WCHAR *)s.data(), (UINT)s.size());
+            return *pbstrSearchUrl ? S_OK : E_OUTOFMEMORY;
+        }
+        HRESULT WINAPI GetSearchText(BSTR *pbstrSearchText) override
+        {
+            if (!probe_out_ptr((void **)pbstrSearchText)) return E_POINTER;
+            pthread_mutex_lock(&owner_->mu_);
+            std::u16string s = owner_->find_text_;
+            pthread_mutex_unlock(&owner_->mu_);
+            *pbstrSearchText = tt_SysAllocStringLen((const WCHAR *)s.data(), (UINT)s.size());
+            return *pbstrSearchText ? S_OK : E_OUTOFMEMORY;
+        }
+        HRESULT WINAPI GetSearchStyle(DWORD *pdwSearchStyle) override
+        {
+            if (!probe_write(pdwSearchStyle)) return E_POINTER;
+            pthread_mutex_lock(&owner_->mu_);
+            *pdwSearchStyle = (DWORD)owner_->as_setting_;
+            pthread_mutex_unlock(&owner_->mu_);
+            return S_OK;
+        }
+    };
     LONG refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    SearchContextTearOff ctx_{ this };
     int32_t as_setting_ = 0;
     std::u16string provider_;
+    std::u16string search_url_;
+    std::u16string find_text_;
     std::map<std::u16string, std::u16string> props_;
     ~SearchAssistantOCImpl() { pthread_mutex_destroy(&mu_); }
 public:
@@ -6085,13 +6416,22 @@ public:
         if (id == IID_IUnknown || id == IID_IDispatch_ || id == IID_ISearchAssistantOC_) {
             AddRef(); *ppv = static_cast<ISearchAssistantOC_ *>(this); return S_OK;
         }
+        if (id == IID_ISearchContext) {
+            AddRef(); *ppv = static_cast<ISearchContext *>(&ctx_); return S_OK;
+        }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
     TT_DISPATCH_BOILERPLATE
     HRESULT WINAPI AddNextMenuItem(BSTR, LONG) override { return S_OK; }
-    HRESULT WINAPI SetDefaultSearchUrl(BSTR) override { return S_OK; }
+    HRESULT WINAPI SetDefaultSearchUrl(BSTR u) override
+    {
+        std::u16string s;
+        if (u && !probe_wstr_strict(u, s)) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_); search_url_ = std::move(s); pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
     HRESULT WINAPI NavigateToDefaultSearch() override { return S_OK; }
     HRESULT WINAPI IsRestricted(BSTR, VARIANT_BOOL *pVal) override { if (!probe_write(pVal)) return E_POINTER; *pVal = VARIANT_FALSE; return S_OK; }
     HRESULT WINAPI get_ShellFeaturesEnabled(VARIANT_BOOL *pVal) override { if (!probe_write(pVal)) return E_POINTER; *pVal = VARIANT_TRUE; return S_OK; }
@@ -6149,7 +6489,13 @@ public:
     HRESULT WINAPI put_ASSetting(int32_t s) override { pthread_mutex_lock(&mu_); as_setting_ = s; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI get_ASSetting(int32_t *s) override { if (!probe_write(s)) return E_POINTER; pthread_mutex_lock(&mu_); *s = as_setting_; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI NETDetectNextNavigate() override { return S_OK; }
-    HRESULT WINAPI PutFindText(BSTR) override { return S_OK; }
+    HRESULT WINAPI PutFindText(BSTR t) override
+    {
+        std::u16string s;
+        if (t && !probe_wstr_strict(t, s)) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_); find_text_ = std::move(s); pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
     HRESULT WINAPI get_Version(int32_t *v) override { if (!probe_write(v)) return E_POINTER; *v = 6; return S_OK; }
     HRESULT WINAPI EncodeString(BSTR val, BSTR, VARIANT_BOOL, BSTR *out) override
     {
@@ -6161,9 +6507,48 @@ public:
     }
 };
 
+class NewWindowManagerImpl final : public INewWindowManager {
+    LONG refs_ = 1;
+public:
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!probe_out_ptr(ppv)) return E_POINTER;
+        GUID id;
+        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_INewWindowManager) {
+            AddRef(); *ppv = static_cast<INewWindowManager *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI EvaluateNewWindow(const WCHAR *pszUrl, const WCHAR *, const WCHAR *, const WCHAR *, BOOL, DWORD dwFlags, DWORD) override
+    {
+        std::u16string u;
+        if (!pszUrl || !probe_wstr_strict(pszUrl, u) || u.empty()) return E_INVALIDARG;
+        /* NWMF_USERALLOWED (0x10) / NWMF_FORCEWINDOW (0x20) / default allow -> S_OK; NWMF_SUGGESTWINDOW / popup block if unsupported -> S_OK */
+        (void)dwFlags;
+        return S_OK;
+    }
+};
+
 class ShellBrowserWindowImpl final : public IWebBrowser2_ {
+    struct NewWinMgrTearOff final : public INewWindowManager {
+        ShellBrowserWindowImpl *owner_;
+        explicit NewWinMgrTearOff(ShellBrowserWindowImpl *o) : owner_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return owner_->QueryInterface(riid, ppv); }
+        ULONG WINAPI AddRef() override { return owner_->AddRef(); }
+        ULONG WINAPI Release() override { return owner_->Release(); }
+        HRESULT WINAPI EvaluateNewWindow(const WCHAR *pszUrl, const WCHAR *, const WCHAR *, const WCHAR *, BOOL, DWORD, DWORD) override
+        {
+            std::u16string u;
+            if (!pszUrl || !probe_wstr_strict(pszUrl, u) || u.empty()) return E_INVALIDARG;
+            return S_OK;
+        }
+    };
     LONG refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    NewWinMgrTearOff nwm_{ this };
     LONG left_ = 0, top_ = 0, width_ = 800, height_ = 600;
     VARIANT_BOOL visible_ = VARIANT_FALSE, statusbar_ = VARIANT_TRUE, menubar_ = VARIANT_TRUE;
     VARIANT_BOOL fullscreen_ = VARIANT_FALSE, offline_ = VARIANT_FALSE, silent_ = VARIANT_FALSE;
@@ -6187,6 +6572,9 @@ public:
         if (id == IID_IUnknown || id == IID_IDispatch_ || id == IID_IWebBrowser_ ||
             id == IID_IWebBrowserApp_ || id == IID_IWebBrowser2_) {
             AddRef(); *ppv = static_cast<IWebBrowser2_ *>(this); return S_OK;
+        }
+        if (id == IID_INewWindowManager) {
+            AddRef(); *ppv = static_cast<INewWindowManager *>(&nwm_); return S_OK;
         }
         return E_NOINTERFACE;
     }
@@ -6588,9 +6976,86 @@ class ObjectCollectionImpl final : public IObjectCollection_ {
         }
     };
 
+    struct EnumObjectsTearOff final : public IEnumObjects {
+        ObjectCollectionImpl *owner_;
+        size_t pos_ = 0;
+        explicit EnumObjectsTearOff(ObjectCollectionImpl *o) : owner_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return owner_->QueryInterface(riid, ppv); }
+        ULONG WINAPI AddRef() override { return owner_->AddRef(); }
+        ULONG WINAPI Release() override { return owner_->Release(); }
+        HRESULT WINAPI Next(ULONG celt, const GUID &riid, void **rgelt, ULONG *pceltFetched) override
+        {
+            if (celt > 1 && !pceltFetched) return E_INVALIDARG;
+            if (pceltFetched) {
+                if (!probe_write(pceltFetched)) return E_POINTER;
+                *pceltFetched = 0;
+            }
+            GUID id;
+            if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+            if (celt > 0) {
+                size_t bytes = 0;
+                if (!rgelt || !tt::checked_mul((size_t)celt, sizeof(void *), &bytes) || !tt_mem_writable(rgelt, bytes))
+                    return E_POINTER;
+                memset(rgelt, 0, bytes);
+            }
+            std::vector<ComBox *> snap;
+            pthread_mutex_lock(&owner_->mu_);
+            while (snap.size() < celt && pos_ < owner_->items_.size()) {
+                ComBox *b = owner_->items_[pos_++];
+                b->pin();
+                snap.push_back(b);
+            }
+            pthread_mutex_unlock(&owner_->mu_);
+            ULONG got = 0;
+            for (size_t i = 0; i < snap.size(); i++) {
+                void *qi_out = nullptr;
+                if (snap[i]->ptr && snap[i]->ptr->QueryInterface(id, &qi_out) == S_OK && qi_out)
+                    rgelt[got++] = qi_out;
+                snap[i]->unpin();
+            }
+            if (pceltFetched) *pceltFetched = got;
+            return got == celt ? S_OK : S_FALSE;
+        }
+        HRESULT WINAPI Skip(ULONG celt) override
+        {
+            pthread_mutex_lock(&owner_->mu_);
+            size_t avail = pos_ < owner_->items_.size() ? owner_->items_.size() - pos_ : 0;
+            bool ok = (size_t)celt <= avail;
+            pos_ += ok ? (size_t)celt : avail;
+            pthread_mutex_unlock(&owner_->mu_);
+            return ok ? S_OK : S_FALSE;
+        }
+        HRESULT WINAPI Reset() override
+        {
+            pthread_mutex_lock(&owner_->mu_);
+            pos_ = 0;
+            pthread_mutex_unlock(&owner_->mu_);
+            return S_OK;
+        }
+        HRESULT WINAPI Clone(IEnumObjects **ppenum) override
+        {
+            if (!probe_out_ptr((void **)ppenum)) return E_POINTER;
+            auto *clone = new (std::nothrow) ObjectCollectionImpl();
+            if (!clone) return E_OUTOFMEMORY;
+            std::vector<ComBox *> snap;
+            size_t cur_pos = 0;
+            pthread_mutex_lock(&owner_->mu_);
+            snap = owner_->items_;
+            for (auto *b : snap) b->pin();
+            cur_pos = pos_;
+            pthread_mutex_unlock(&owner_->mu_);
+            clone->items_ = std::move(snap);
+            clone->enum_objs_.pos_ = cur_pos;
+            HRESULT hr = clone->QueryInterface(IID_IEnumObjects, (void **)ppenum);
+            clone->Release();
+            return hr;
+        }
+    };
+
     LONG refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     EnumTearOff enum_unk_;
+    EnumObjectsTearOff enum_objs_;
     std::vector<ComBox *> items_;
 
     ~ObjectCollectionImpl()
@@ -6600,7 +7065,7 @@ class ObjectCollectionImpl final : public IObjectCollection_ {
     }
 
 public:
-    ObjectCollectionImpl() : enum_unk_(this) {}
+    ObjectCollectionImpl() : enum_unk_(this), enum_objs_(this) {}
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
@@ -6615,6 +7080,11 @@ public:
         if (id == IID_IEnumUnknown_) {
             AddRef();
             *ppv = static_cast<IEnumUnknown_ *>(&enum_unk_);
+            return S_OK;
+        }
+        if (id == IID_IEnumObjects) {
+            AddRef();
+            *ppv = static_cast<IEnumObjects *>(&enum_objs_);
             return S_OK;
         }
         return E_NOINTERFACE;
@@ -7825,6 +8295,17 @@ class ExplorerBrowserImpl final : public IExplorerBrowser_ {
             *ppv = nullptr;
             GUID svc, id;
             if (!probe_guid_ref(guidService, &svc) || !probe_guid_ref(riid, &id)) return E_INVALIDARG;
+            if (svc == IID_INewWindowManager || id == IID_INewWindowManager) {
+                auto *nwm = new (std::nothrow) NewWindowManagerImpl();
+                if (!nwm) return E_OUTOFMEMORY;
+                HRESULT nhr = nwm->QueryInterface(id, ppv);
+                nwm->Release();
+                return nhr;
+            }
+            if (svc == IID_IPreviewHandlerFrame || id == IID_IPreviewHandlerFrame)
+                return owner_->QueryInterface(id, ppv);
+            if (svc == IID_IDockingWindowFrame || id == IID_IDockingWindowFrame)
+                return owner_->QueryInterface(id, ppv);
             pthread_mutex_lock(&owner_->mu_);
             ComBox *b = owner_->site_;
             if (b) b->pin();
@@ -7936,6 +8417,123 @@ class ExplorerBrowserImpl final : public IExplorerBrowser_ {
         HRESULT WINAPI EnumConnectionPoints(void **pp) override { if (probe_out_ptr(pp)) *pp = nullptr; return E_NOTIMPL; }
         HRESULT WINAPI FindConnectionPoint(const GUID &, void **pp) override { if (probe_out_ptr(pp)) *pp = nullptr; return (HRESULT)0x80040200 /* CONNECT_E_NOCONNECTION */; }
     };
+    struct DockingWinTearOff final : public IDockingWindow {
+        ExplorerBrowserImpl *owner_;
+        bool shown_ = false;
+        explicit DockingWinTearOff(ExplorerBrowserImpl *o) : owner_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return owner_->QueryInterface(riid, ppv); }
+        ULONG WINAPI AddRef() override { return owner_->AddRef(); }
+        ULONG WINAPI Release() override { return owner_->Release(); }
+        HRESULT WINAPI GetWindow(HWND *phwnd) override { return owner_->sb_.GetWindow(phwnd); }
+        HRESULT WINAPI ContextSensitiveHelp(BOOL f) override { return owner_->sb_.ContextSensitiveHelp(f); }
+        HRESULT WINAPI ShowDW(BOOL fShow) override
+        {
+            pthread_mutex_lock(&owner_->mu_);
+            shown_ = fShow != FALSE;
+            HWND hw = owner_->hwnd_;
+            pthread_mutex_unlock(&owner_->mu_);
+            if (hw) {
+                if (auto sw = lookup_api<BOOL (WINAPI *)(HWND, int)>("user32", "ShowWindow"))
+                    sw(hw, fShow ? 5 /* SW_SHOW */ : 0 /* SW_HIDE */);
+            }
+            return S_OK;
+        }
+        HRESULT WINAPI CloseDW(DWORD) override
+        {
+            pthread_mutex_lock(&owner_->mu_);
+            shown_ = false;
+            pthread_mutex_unlock(&owner_->mu_);
+            return S_OK;
+        }
+        HRESULT WINAPI ResizeBorderDW(const RECT_ *prcBorder, tt::IUnknown *, BOOL) override
+        {
+            if (prcBorder && probe_read(prcBorder)) {
+                pthread_mutex_lock(&owner_->mu_);
+                owner_->rect_ = *prcBorder;
+                pthread_mutex_unlock(&owner_->mu_);
+            }
+            return S_OK;
+        }
+    };
+    struct DockingFrameTearOff final : public IDockingWindowFrame {
+        ExplorerBrowserImpl *owner_;
+        explicit DockingFrameTearOff(ExplorerBrowserImpl *o) : owner_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return owner_->QueryInterface(riid, ppv); }
+        ULONG WINAPI AddRef() override { return owner_->AddRef(); }
+        ULONG WINAPI Release() override { return owner_->Release(); }
+        HRESULT WINAPI GetWindow(HWND *phwnd) override { return owner_->sb_.GetWindow(phwnd); }
+        HRESULT WINAPI ContextSensitiveHelp(BOOL f) override { return owner_->sb_.ContextSensitiveHelp(f); }
+        HRESULT WINAPI AddToolbar(tt::IUnknown *punkSrc, const WCHAR *pwszItem, DWORD) override
+        {
+            if (!punkSrc) return E_INVALIDARG;
+            std::u16string nm;
+            if (!pwszItem || !probe_wstr_strict(pwszItem, nm) || nm.empty()) return E_INVALIDARG;
+            punkSrc->AddRef();
+            ComBox *box = new (std::nothrow) ComBox(punkSrc);
+            if (!box) { punkSrc->Release(); return E_OUTOFMEMORY; }
+            ComBox *old = nullptr;
+            pthread_mutex_lock(&owner_->mu_);
+            auto it = owner_->toolbars_.find(nm);
+            if (it != owner_->toolbars_.end()) { old = it->second; it->second = box; }
+            else owner_->toolbars_.emplace(std::move(nm), box);
+            pthread_mutex_unlock(&owner_->mu_);
+            if (old) old->unpin();
+            return S_OK;
+        }
+        HRESULT WINAPI RemoveToolbar(tt::IUnknown *punkSrc, DWORD) override
+        {
+            if (!punkSrc) return E_INVALIDARG;
+            ComBox *drop = nullptr;
+            pthread_mutex_lock(&owner_->mu_);
+            for (auto it = owner_->toolbars_.begin(); it != owner_->toolbars_.end(); ++it) {
+                if (it->second && it->second->ptr == punkSrc) {
+                    drop = it->second;
+                    owner_->toolbars_.erase(it);
+                    break;
+                }
+            }
+            pthread_mutex_unlock(&owner_->mu_);
+            if (!drop) return E_FAIL;
+            drop->unpin();
+            return S_OK;
+        }
+        HRESULT WINAPI FindToolbar(const WCHAR *pwszItem, const GUID &riid, void **ppvObj) override
+        {
+            if (!probe_out_ptr(ppvObj)) return E_POINTER;
+            std::u16string nm;
+            if (!pwszItem || !probe_wstr_strict(pwszItem, nm) || nm.empty()) return E_INVALIDARG;
+            GUID id;
+            if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+            ComBox *b = nullptr;
+            pthread_mutex_lock(&owner_->mu_);
+            auto it = owner_->toolbars_.find(nm);
+            if (it != owner_->toolbars_.end() && it->second) { b = it->second; b->pin(); }
+            pthread_mutex_unlock(&owner_->mu_);
+            if (!b) return E_FAIL;
+            HRESULT hr = b->ptr ? b->ptr->QueryInterface(id, ppvObj) : E_FAIL;
+            b->unpin();
+            return hr;
+        }
+    };
+    struct PreviewFrameTearOff final : public IPreviewHandlerFrame {
+        ExplorerBrowserImpl *owner_;
+        explicit PreviewFrameTearOff(ExplorerBrowserImpl *o) : owner_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return owner_->QueryInterface(riid, ppv); }
+        ULONG WINAPI AddRef() override { return owner_->AddRef(); }
+        ULONG WINAPI Release() override { return owner_->Release(); }
+        HRESULT WINAPI GetWindowContext(PREVIEWHANDLERFRAMEINFO_ *info) override
+        {
+            if (!probe_write(info)) return E_POINTER;
+            info->haccel = nullptr;
+            info->cAccelEntries = 0;
+            return S_OK;
+        }
+        HRESULT WINAPI TranslateAccelerator(MSG_ *msg) override
+        {
+            if (!probe_read(msg)) return E_INVALIDARG;
+            return S_FALSE;
+        }
+    };
 
     LONG refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
@@ -7945,7 +8543,11 @@ class ExplorerBrowserImpl final : public IExplorerBrowser_ {
     SiteTearOff site_if_{ this };
     InputTearOff input_if_{ this };
     CpcTearOff cpc_if_{ this };
+    DockingWinTearOff dw_if_{ this };
+    DockingFrameTearOff dwf_if_{ this };
+    PreviewFrameTearOff phf_if_{ this };
     P2PersistTearOff<ExplorerBrowserImpl> persist_if_{ this, &CLSID_ExplorerBrowser_ };
+    std::map<std::u16string, ComBox *> toolbars_;
     HWND parent_ = nullptr;
     HWND hwnd_ = nullptr;
     RECT_ rect_ = { 0, 0, 0, 0 };
@@ -8122,6 +8724,7 @@ private:
     ~ExplorerBrowserImpl()
     {
         Destroy();
+        for (auto &kv : toolbars_) if (kv.second) kv.second->unpin();
         if (site_) site_->unpin();
         pthread_mutex_destroy(&mu_);
     }
@@ -8158,6 +8761,15 @@ public:
         }
         if (id == IID_IPersist_) {
             AddRef(); *ppv = static_cast<IPersist_ *>(&persist_if_); return S_OK;
+        }
+        if (id == IID_IDockingWindow) {
+            AddRef(); *ppv = static_cast<IDockingWindow *>(&dw_if_); return S_OK;
+        }
+        if (id == IID_IDockingWindowFrame) {
+            AddRef(); *ppv = static_cast<IDockingWindowFrame *>(&dwf_if_); return S_OK;
+        }
+        if (id == IID_IPreviewHandlerFrame) {
+            AddRef(); *ppv = static_cast<IPreviewHandlerFrame *>(&phf_if_); return S_OK;
         }
         return E_NOINTERFACE;
     }
@@ -8726,7 +9338,7 @@ class FileOperationImpl final : public IFileOperation_ {
     HWND owner_ = nullptr;
     BOOL aborted_ = FALSE;
     std::u16string progress_msg_;
-    tt::IUnknown *progress_dlg_ = nullptr;
+    ComBox *progress_dlg_ = nullptr;
     tt::IUnknown *props_ = nullptr;
     DWORD next_cookie_ = 1;
     std::map<DWORD, ComBox *> sinks_;
@@ -8863,7 +9475,7 @@ class FileOperationImpl final : public IFileOperation_ {
         release_ops(queue_);
         for (auto *d : cached_dsts_) if (d) d->Release();
         cached_dsts_.clear();
-        if (progress_dlg_) progress_dlg_->Release();
+        if (progress_dlg_) progress_dlg_->unpin();
         if (props_) props_->Release();
         for (auto &kv : sinks_) if (kv.second) kv.second->unpin();
         pthread_mutex_destroy(&mu_);
@@ -8922,8 +9534,10 @@ public:
     HRESULT WINAPI SetProgressDialog(tt::IUnknown *popd) override
     {
         if (popd) popd->AddRef();
-        pthread_mutex_lock(&mu_); tt::IUnknown *old = progress_dlg_; progress_dlg_ = popd; pthread_mutex_unlock(&mu_);
-        if (old) old->Release();
+        ComBox *nb = popd ? new (std::nothrow) ComBox(popd) : nullptr;
+        if (popd && !nb) { popd->Release(); return E_OUTOFMEMORY; }
+        pthread_mutex_lock(&mu_); ComBox *old = progress_dlg_; progress_dlg_ = nb; pthread_mutex_unlock(&mu_);
+        if (old) old->unpin();
         return S_OK;
     }
     HRESULT WINAPI SetProperties(tt::IUnknown *p) override
@@ -9087,6 +9701,7 @@ public:
         std::vector<ComBox *> global_sink_boxes;
         DWORD op_flags = 0;
         HWND owner = nullptr;
+        ComBox *pd_box = nullptr;
         pthread_mutex_lock(&mu_);
         if (queue_.empty()) {
             pthread_mutex_unlock(&mu_);
@@ -9095,10 +9710,20 @@ public:
         ops.swap(queue_);
         op_flags = flags_;
         owner = owner_;
+        if (progress_dlg_) { pd_box = progress_dlg_; pd_box->pin(); }
         for (auto &kv : sinks_) {
             if (kv.second) { kv.second->pin(); global_sink_boxes.push_back(kv.second); }
         }
         pthread_mutex_unlock(&mu_);
+        IOperationsProgressDialog *opd = nullptr;
+        if (pd_box) {
+            if (pd_box->ptr) (void)pd_box->ptr->QueryInterface(IID_IOperationsProgressDialog, (void **)&opd);
+            pd_box->unpin();
+        }
+        if (opd) {
+            opd->StartProgressDialog(owner, 0);
+            opd->UpdateProgress(0, (ULONGLONG)ops.size(), 0, 0, 0, (ULONGLONG)ops.size());
+        }
         std::vector<IFileOperationProgressSink_ *> global_sinks;
         for (auto *b : global_sink_boxes) {
             if (b->ptr) global_sinks.push_back(static_cast<IFileOperationProgressSink_ *>(b->ptr));
@@ -9322,6 +9947,11 @@ public:
             aborted_ = TRUE;
             pthread_mutex_unlock(&mu_);
         }
+        if (opd) {
+            opd->UpdateProgress((ULONGLONG)ops.size(), (ULONGLONG)ops.size(), 0, 0, (ULONGLONG)ops.size(), (ULONGLONG)ops.size());
+            opd->StopProgressDialog();
+            opd->Release();
+        }
         for (auto *s : global_sinks) s->FinishOperations(final_hr);
         for (auto *b : global_sink_boxes) b->unpin();
         release_ops(ops);
@@ -9332,6 +9962,376 @@ public:
         if (!probe_write(pf)) return E_POINTER;
         pthread_mutex_lock(&mu_); *pf = aborted_; pthread_mutex_unlock(&mu_);
         return S_OK;
+    }
+};
+
+/* ---- 8.5b ApplicationActivationManager, QueryCancelAutoPlay, TxtPreviewHandler ---- */
+
+class ApplicationActivationManagerImpl final : public IApplicationActivationManager {
+    LONG refs_ = 1;
+
+    static HRESULT launch_target(const std::u16string &exe, const std::u16string &args, DWORD *pid_out)
+    {
+        auto gfa = lookup_api<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
+        if (!gfa || gfa((const WCHAR *)exe.c_str()) == 0xFFFFFFFFu)
+            return (HRESULT)0x80070002u /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */;
+        struct STARTUPINFOW_p2 {
+            DWORD cb; WCHAR *r1, *desk, *title;
+            DWORD x, y, xs, ys, xcc, ycc, fill, flags;
+            WORD show, r2; BYTE *r3; HANDLE in, out, err;
+        };
+        struct PROCESS_INFORMATION_p2 { HANDLE hProc, hThread; DWORD pid, tid; };
+        auto cp = lookup_api<BOOL (WINAPI *)(const WCHAR *, WCHAR *, void *, void *, BOOL, DWORD, void *, const WCHAR *, void *, void *)>("kernel32", "CreateProcessW");
+        auto ch = lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+        if (!cp) return E_FAIL;
+        std::u16string cmd = u"\"" + exe + u"\"";
+        if (!args.empty()) { cmd += u" "; cmd += args; }
+        std::vector<WCHAR> cmdbuf(cmd.size() + 1);
+        memcpy(cmdbuf.data(), cmd.data(), cmd.size() * sizeof(WCHAR));
+        cmdbuf[cmd.size()] = 0;
+        STARTUPINFOW_p2 si = {};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION_p2 pi = {};
+        if (!cp((const WCHAR *)exe.c_str(), cmdbuf.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+            DWORD e = tt_get_last_error();
+            return e ? hresult_from_win32_err(e) : E_FAIL;
+        }
+        if (ch) { ch(pi.hThread); ch(pi.hProc); }
+        *pid_out = pi.pid;
+        return S_OK;
+    }
+
+public:
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!probe_out_ptr(ppv)) return E_POINTER;
+        GUID id;
+        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IApplicationActivationManager) {
+            AddRef(); *ppv = static_cast<IApplicationActivationManager *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI ActivateApplication(const WCHAR *appusermodelid, const WCHAR *arguments, DWORD, DWORD *processid) override
+    {
+        if (!probe_write(processid)) return E_POINTER;
+        *processid = 0;
+        std::u16string aumid, args;
+        if (!appusermodelid || !probe_wstr_strict(appusermodelid, aumid) || aumid.empty()) return E_INVALIDARG;
+        if (arguments && !probe_wstr_strict(arguments, args)) return E_INVALIDARG;
+        return launch_target(aumid, args, processid);
+    }
+    HRESULT WINAPI ActivateForFile(const WCHAR *appusermodelid, IShellItemArray_ *itemarray, const WCHAR *verb, DWORD *processid) override
+    {
+        if (!probe_write(processid)) return E_POINTER;
+        *processid = 0;
+        std::u16string aumid, v;
+        if (!appusermodelid || !probe_wstr_strict(appusermodelid, aumid) || aumid.empty()) return E_INVALIDARG;
+        if (!itemarray) return E_INVALIDARG;
+        if (verb && !probe_wstr_strict(verb, v)) return E_INVALIDARG;
+        std::u16string arg;
+        DWORD cnt = 0;
+        if (itemarray->GetCount(&cnt) == S_OK && cnt > 0) {
+            IShellItem_ *it = nullptr;
+            if (itemarray->GetItemAt(0, &it) == S_OK && it) {
+                WCHAR *p = nullptr;
+                if (it->GetDisplayName(0x80058000u /* SIGDN_FILESYSPATH */, &p) == S_OK && p) {
+                    std::u16string fp;
+                    if (probe_wstr_strict(p, fp)) arg = u"\"" + fp + u"\"";
+                    tt_heap_free(p);
+                }
+                it->Release();
+            }
+        }
+        return launch_target(aumid, arg, processid);
+    }
+    HRESULT WINAPI ActivateForProtocol(const WCHAR *appusermodelid, IShellItemArray_ *itemarray, DWORD *processid) override
+    {
+        if (!probe_write(processid)) return E_POINTER;
+        *processid = 0;
+        std::u16string aumid;
+        if (!appusermodelid || !probe_wstr_strict(appusermodelid, aumid) || aumid.empty()) return E_INVALIDARG;
+        if (!itemarray) return E_INVALIDARG;
+        std::u16string arg;
+        DWORD cnt = 0;
+        if (itemarray->GetCount(&cnt) == S_OK && cnt > 0) {
+            IShellItem_ *it = nullptr;
+            if (itemarray->GetItemAt(0, &it) == S_OK && it) {
+                WCHAR *p = nullptr;
+                if (it->GetDisplayName(0x80068000u /* SIGDN_URL */, &p) == S_OK && p) {
+                    probe_wstr_strict(p, arg);
+                    tt_heap_free(p);
+                }
+                it->Release();
+            }
+        }
+        return launch_target(aumid, arg, processid);
+    }
+};
+
+class QueryCancelAutoPlayImpl final : public IQueryCancelAutoPlay {
+    LONG refs_ = 1;
+public:
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!probe_out_ptr(ppv)) return E_POINTER;
+        GUID id;
+        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IQueryCancelAutoPlay) {
+            AddRef(); *ppv = static_cast<IQueryCancelAutoPlay *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI AllowAutoPlay(const WCHAR *path, DWORD, const WCHAR *label, DWORD) override
+    {
+        std::u16string p, l;
+        if (!path || !probe_wstr_strict(path, p) || p.empty()) return E_INVALIDARG;
+        if (label && !probe_wstr_strict(label, l)) return E_INVALIDARG;
+        return S_OK;
+    }
+};
+
+struct IInitializeWithFile_ph : tt::IUnknown {
+    virtual HRESULT WINAPI Initialize(const WCHAR *pszFilePath, DWORD grfMode) = 0;
+};
+struct IInitializeWithStream_ph : tt::IUnknown {
+    virtual HRESULT WINAPI Initialize(tt::IUnknown *pstream, DWORD grfMode) = 0;
+};
+TT_GUID(IID_IInitializeWithFile_ph,   0xb7d14566, 0x0509, 0x4cce, 0xa7, 0x1f, 0x0a, 0x55, 0x42, 0x33, 0xbd, 0x9b);
+TT_GUID(IID_IInitializeWithStream_ph, 0xb824b49d, 0x22ac, 0x4161, 0xac, 0x8a, 0x99, 0x16, 0xe8, 0xfa, 0x3f, 0x7f);
+
+class TxtPreviewHandlerImpl final : public IPreviewHandler {
+    struct VisualsTearOff final : public IPreviewHandlerVisuals {
+        TxtPreviewHandlerImpl *owner_;
+        explicit VisualsTearOff(TxtPreviewHandlerImpl *o) : owner_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return owner_->QueryInterface(riid, ppv); }
+        ULONG WINAPI AddRef() override { return owner_->AddRef(); }
+        ULONG WINAPI Release() override { return owner_->Release(); }
+        HRESULT WINAPI SetBackgroundColor(DWORD color) override
+        {
+            pthread_mutex_lock(&owner_->mu_); owner_->bg_color_ = color; pthread_mutex_unlock(&owner_->mu_);
+            return S_OK;
+        }
+        HRESULT WINAPI SetFont(const void *lf) override
+        {
+            if (!lf || !tt_mem_readable(lf, 92)) return E_INVALIDARG;
+            pthread_mutex_lock(&owner_->mu_); owner_->has_font_ = true; pthread_mutex_unlock(&owner_->mu_);
+            return S_OK;
+        }
+        HRESULT WINAPI SetTextColor(DWORD color) override
+        {
+            pthread_mutex_lock(&owner_->mu_); owner_->fg_color_ = color; pthread_mutex_unlock(&owner_->mu_);
+            return S_OK;
+        }
+    };
+    struct SiteTearOff final : public IObjectWithSite_p2 {
+        TxtPreviewHandlerImpl *owner_;
+        explicit SiteTearOff(TxtPreviewHandlerImpl *o) : owner_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return owner_->QueryInterface(riid, ppv); }
+        ULONG WINAPI AddRef() override { return owner_->AddRef(); }
+        ULONG WINAPI Release() override { return owner_->Release(); }
+        HRESULT WINAPI SetSite(tt::IUnknown *pSite) override
+        {
+            if (pSite) pSite->AddRef();
+            ComBox *nb = pSite ? new (std::nothrow) ComBox(pSite) : nullptr;
+            if (pSite && !nb) { pSite->Release(); return E_OUTOFMEMORY; }
+            pthread_mutex_lock(&owner_->mu_);
+            ComBox *old = owner_->site_;
+            owner_->site_ = nb;
+            pthread_mutex_unlock(&owner_->mu_);
+            if (old) old->unpin();
+            return S_OK;
+        }
+        HRESULT WINAPI GetSite(const GUID &riid, void **ppvSite) override
+        {
+            if (!probe_out_ptr(ppvSite)) return E_POINTER;
+            GUID id;
+            if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+            pthread_mutex_lock(&owner_->mu_);
+            ComBox *b = owner_->site_;
+            if (b) b->pin();
+            pthread_mutex_unlock(&owner_->mu_);
+            if (!b) return E_FAIL;
+            HRESULT hr = b->ptr ? b->ptr->QueryInterface(id, ppvSite) : E_FAIL;
+            b->unpin();
+            return hr;
+        }
+    };
+    struct InitFileTearOff final : public IInitializeWithFile_ph {
+        TxtPreviewHandlerImpl *owner_;
+        explicit InitFileTearOff(TxtPreviewHandlerImpl *o) : owner_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return owner_->QueryInterface(riid, ppv); }
+        ULONG WINAPI AddRef() override { return owner_->AddRef(); }
+        ULONG WINAPI Release() override { return owner_->Release(); }
+        HRESULT WINAPI Initialize(const WCHAR *pszFilePath, DWORD) override
+        {
+            std::u16string p;
+            if (!pszFilePath || !probe_wstr_strict(pszFilePath, p) || p.empty()) return E_INVALIDARG;
+            pthread_mutex_lock(&owner_->mu_);
+            owner_->file_path_ = std::move(p);
+            owner_->initialized_ = true;
+            pthread_mutex_unlock(&owner_->mu_);
+            return S_OK;
+        }
+    };
+    struct InitStreamTearOff final : public IInitializeWithStream_ph {
+        TxtPreviewHandlerImpl *owner_;
+        explicit InitStreamTearOff(TxtPreviewHandlerImpl *o) : owner_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return owner_->QueryInterface(riid, ppv); }
+        ULONG WINAPI AddRef() override { return owner_->AddRef(); }
+        ULONG WINAPI Release() override { return owner_->Release(); }
+        HRESULT WINAPI Initialize(tt::IUnknown *pstream, DWORD) override
+        {
+            if (!pstream) return E_INVALIDARG;
+            pstream->AddRef();
+            ComBox *nb = new (std::nothrow) ComBox(pstream);
+            if (!nb) { pstream->Release(); return E_OUTOFMEMORY; }
+            pthread_mutex_lock(&owner_->mu_);
+            ComBox *old = owner_->stream_;
+            owner_->stream_ = nb;
+            owner_->initialized_ = true;
+            pthread_mutex_unlock(&owner_->mu_);
+            if (old) old->unpin();
+            return S_OK;
+        }
+    };
+
+    LONG refs_ = 1;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    VisualsTearOff visuals_{ this };
+    SiteTearOff site_if_{ this };
+    InitFileTearOff init_file_{ this };
+    InitStreamTearOff init_stream_{ this };
+    HWND parent_ = nullptr;
+    HWND preview_hwnd_ = nullptr;
+    RECT_ rect_ = { 0, 0, 0, 0 };
+    DWORD bg_color_ = 0x00FFFFFFu;
+    DWORD fg_color_ = 0x00000000u;
+    bool has_font_ = false;
+    bool initialized_ = false;
+    bool previewing_ = false;
+    std::u16string file_path_;
+    ComBox *stream_ = nullptr;
+    ComBox *site_ = nullptr;
+
+    ~TxtPreviewHandlerImpl()
+    {
+        Unload();
+        if (site_) site_->unpin();
+        pthread_mutex_destroy(&mu_);
+    }
+
+public:
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!probe_out_ptr(ppv)) return E_POINTER;
+        GUID id;
+        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IPreviewHandler) {
+            AddRef(); *ppv = static_cast<IPreviewHandler *>(this); return S_OK;
+        }
+        if (id == IID_IPreviewHandlerVisuals) {
+            AddRef(); *ppv = static_cast<IPreviewHandlerVisuals *>(&visuals_); return S_OK;
+        }
+        if (id == IID_IObjectWithSite_p2) {
+            AddRef(); *ppv = static_cast<IObjectWithSite_p2 *>(&site_if_); return S_OK;
+        }
+        if (id == IID_IInitializeWithFile_ph) {
+            AddRef(); *ppv = static_cast<IInitializeWithFile_ph *>(&init_file_); return S_OK;
+        }
+        if (id == IID_IInitializeWithStream_ph) {
+            AddRef(); *ppv = static_cast<IInitializeWithStream_ph *>(&init_stream_); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI SetWindow(HWND hwnd, const RECT_ *rect) override
+    {
+        if (!hwnd || !rect || !probe_read(rect)) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_);
+        parent_ = hwnd;
+        rect_ = *rect;
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI SetRect(const RECT_ *rect) override
+    {
+        if (!rect || !probe_read(rect)) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_);
+        rect_ = *rect;
+        HWND hw = preview_hwnd_;
+        pthread_mutex_unlock(&mu_);
+        if (hw) {
+            if (auto mv = lookup_api<BOOL (WINAPI *)(HWND, int, int, int, int, BOOL)>("user32", "MoveWindow"))
+                mv(hw, rect->left, rect->top, rect->right - rect->left, rect->bottom - rect->top, TRUE);
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI DoPreview() override
+    {
+        pthread_mutex_lock(&mu_);
+        if (!parent_ || !initialized_) { pthread_mutex_unlock(&mu_); return E_FAIL; }
+        previewing_ = true;
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI Unload() override
+    {
+        ComBox *old_s = nullptr;
+        HWND hw = nullptr;
+        pthread_mutex_lock(&mu_);
+        previewing_ = false;
+        initialized_ = false;
+        file_path_.clear();
+        old_s = stream_;
+        stream_ = nullptr;
+        hw = preview_hwnd_;
+        preview_hwnd_ = nullptr;
+        pthread_mutex_unlock(&mu_);
+        if (hw) {
+            if (auto dw = lookup_api<BOOL (WINAPI *)(HWND)>("user32", "DestroyWindow")) dw(hw);
+        }
+        if (old_s) old_s->unpin();
+        return S_OK;
+    }
+    HRESULT WINAPI SetFocus() override
+    {
+        pthread_mutex_lock(&mu_);
+        HWND hw = preview_hwnd_ ? preview_hwnd_ : parent_;
+        pthread_mutex_unlock(&mu_);
+        if (!hw) return E_FAIL;
+        if (auto sf = lookup_api<HWND (WINAPI *)(HWND)>("user32", "SetFocus")) sf(hw);
+        return S_OK;
+    }
+    HRESULT WINAPI QueryFocus(HWND *hwnd) override
+    {
+        if (!probe_write(hwnd)) return E_POINTER;
+        auto gf = lookup_api<HWND (WINAPI *)()>("user32", "GetFocus");
+        *hwnd = gf ? gf() : nullptr;
+        return S_OK;
+    }
+    HRESULT WINAPI TranslateAccelerator(MSG_ *msg) override
+    {
+        if (!msg || !probe_read(msg)) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_);
+        ComBox *b = site_;
+        if (b) b->pin();
+        pthread_mutex_unlock(&mu_);
+        HRESULT hr = S_FALSE;
+        if (b && b->ptr) {
+            IPreviewHandlerFrame *frame = nullptr;
+            if (b->ptr->QueryInterface(IID_IPreviewHandlerFrame, (void **)&frame) == S_OK && frame) {
+                hr = frame->TranslateAccelerator(msg);
+                frame->Release();
+            }
+        }
+        if (b) b->unpin();
+        return hr;
     }
 };
 
@@ -12708,6 +13708,9 @@ TT_COM_CLASS(ShellUIHelper,                      CLSID_ShellUIHelper_,          
 /* shell32 (26) */
 TT_COM_CLASS(ActiveDesktop,                      CLSID_ActiveDesktop_,                      create_com_obj<ActiveDesktopImpl>)
 TT_COM_CLASS(ApplicationAssociationRegistration, CLSID_ApplicationAssociationRegistration_, create_com_obj<AppAssocRegImpl>)
+TT_COM_CLASS(ApplicationActivationManager,       CLSID_ApplicationActivationManager_,       create_com_obj<ApplicationActivationManagerImpl>)
+TT_COM_CLASS(QueryCancelAutoPlay,                CLSID_QueryCancelAutoPlay_,                create_com_obj<QueryCancelAutoPlayImpl>)
+TT_COM_CLASS(TxtPreviewHandler,                  CLSID_TxtPreviewHandler_,                  create_com_obj<TxtPreviewHandlerImpl>)
 TT_COM_CLASS(ApplicationDestinations,            CLSID_ApplicationDestinations_,            create_com_obj<AppDestinationsImpl>)
 TT_COM_CLASS(ApplicationDocumentLists,           CLSID_ApplicationDocumentLists_,           create_com_obj<AppDocumentListsImpl>)
 TT_COM_CLASS(AutoComplete,                       CLSID_AutoComplete_,                       create_com_obj<AutoCompleteImpl>)

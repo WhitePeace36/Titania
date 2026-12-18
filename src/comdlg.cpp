@@ -170,7 +170,8 @@ struct IShellItemArray_ : tt::IUnknown {
     virtual HRESULT WINAPI EnumItems(void **out) = 0;
 };
 struct IFileDialog_;
-struct IFileDialogEvents_ : tt::IUnknown {
+struct IFileDialogCustomize_;
+struct IFileDialogEvents : tt::IUnknown {
     virtual HRESULT WINAPI OnFileOk(IFileDialog_ *fd) = 0;
     virtual HRESULT WINAPI OnFolderChanging(IFileDialog_ *fd, IShellItem_ *folder) = 0;
     virtual HRESULT WINAPI OnFolderChange(IFileDialog_ *fd) = 0;
@@ -179,6 +180,20 @@ struct IFileDialogEvents_ : tt::IUnknown {
     virtual HRESULT WINAPI OnTypeChange(IFileDialog_ *fd) = 0;
     virtual HRESULT WINAPI OnOverwrite(IFileDialog_ *fd, IShellItem_ *item, int *resp) = 0;
 };
+using IFileDialogEvents_ = IFileDialogEvents;
+struct IFileDialogControlEvents : tt::IUnknown {
+    virtual HRESULT WINAPI OnItemSelected(IFileDialogCustomize_ *pfdc, DWORD dwIDCtl, DWORD dwIDItem) = 0;
+    virtual HRESULT WINAPI OnButtonClicked(IFileDialogCustomize_ *pfdc, DWORD dwIDCtl) = 0;
+    virtual HRESULT WINAPI OnCheckButtonToggled(IFileDialogCustomize_ *pfdc, DWORD dwIDCtl, BOOL bChecked) = 0;
+    virtual HRESULT WINAPI OnControlActivating(IFileDialogCustomize_ *pfdc, DWORD dwIDCtl) = 0;
+};
+struct IShellItemFilter : tt::IUnknown {
+    virtual HRESULT WINAPI IncludeItem(IShellItem_ *psi) = 0;
+    virtual HRESULT WINAPI GetEnumFlagsForItem(IShellItem_ *psi, DWORD *pgrfFlags) = 0;
+};
+TT_GUID(IID_IFileDialogEvents,        0x973510db, 0x7d7f, 0x452b, 0x89, 0x75, 0x74, 0xa8, 0x58, 0x28, 0xd3, 0x54);
+TT_GUID(IID_IFileDialogControlEvents, 0x36116642, 0xd713, 0x4b97, 0x9b, 0x83, 0x74, 0x84, 0xa9, 0xd0, 0x04, 0x33);
+TT_GUID(IID_IShellItemFilter,         0x2659b475, 0xeeb8, 0x48b7, 0x8f, 0x07, 0xb3, 0x78, 0x81, 0x0f, 0x48, 0xcf);
 struct COMDLG_FILTERSPEC_ { const WCHAR *pszName, *pszSpec; };
 struct IModalWindow_ : tt::IUnknown { virtual HRESULT WINAPI Show(HWND owner) = 0; };
 struct IFileDialog_ : IModalWindow_ {
@@ -1160,6 +1175,8 @@ protected:
     HWND hwnd_ = nullptr;
     HeadlessDlgState *active_state_ = nullptr;
     std::vector<std::pair<DWORD, IFileDialogEvents_ *>> events_;
+    std::vector<std::pair<DWORD, IFileDialogControlEvents *>> ctrl_events_;
+    IShellItemFilter *item_filter_ = nullptr;
     DWORD next_cookie_ = 1;
     std::map<DWORD, CustomCtrl> ctrls_;
     bool has_open_dropdown_ = false;
@@ -1326,6 +1343,30 @@ protected:
                     st.done = true; st.ok = false; st.hr = HR_CANCELLED;
                     break;
                 }
+                if (msg.m == 0x0111 /* WM_COMMAND */ && msg.h == w) {
+                    DWORD cid = (DWORD)(msg.wp & 0xFFFFu);
+                    DWORD notify = (DWORD)((msg.wp >> 16) & 0xFFFFu);
+                    auto cit = ctrls_.find(cid);
+                    if (cid != 1 && cid != 2 && cit != ctrls_.end()) {
+                        std::vector<IFileDialogControlEvents *> cs;
+                        for (auto &ce : ctrl_events_) { ce.second->AddRef(); cs.push_back(ce.second); }
+                        for (auto *ce : cs) {
+                            if (cit->second.kind == CtrlKind::PushButton)
+                                ce->OnButtonClicked(static_cast<IFileDialogCustomize_ *>(this), cid);
+                            else if (cit->second.kind == CtrlKind::CheckButton) {
+                                cit->second.checked = !cit->second.checked;
+                                ce->OnCheckButtonToggled(static_cast<IFileDialogCustomize_ *>(this), cid, cit->second.checked);
+                            } else if (is_container(cit->second.kind)) {
+                                ce->OnControlActivating(static_cast<IFileDialogCustomize_ *>(this), cid);
+                                if (cit->second.has_sel)
+                                    ce->OnItemSelected(static_cast<IFileDialogCustomize_ *>(this), cid, cit->second.sel_item);
+                            } else if (notify == 0) {
+                                ce->OnControlActivating(static_cast<IFileDialogCustomize_ *>(this), cid);
+                            }
+                            ce->Release();
+                        }
+                    }
+                }
                 if (tm) tm(&msg);
                 dm(&msg);
                 if (st.done) break;
@@ -1380,6 +1421,13 @@ protected:
                             ov_item->Release();
                         }
                     }
+                    if (!refused && item_filter_ && !full.empty()) {
+                        IShellItem_ *fi_item = nullptr;
+                        if (item_out(full, IID_IShellItem, (void **)&fi_item) == S_OK && fi_item) {
+                            if (item_filter_->IncludeItem(fi_item) == S_FALSE) refused = true;
+                            fi_item->Release();
+                        }
+                    }
                     if (!refused) {
                         auto ok_evs = snap_events();
                         for (auto *ev : ok_evs) {
@@ -1411,7 +1459,12 @@ protected:
 public:
     explicit DialogBase(bool save) : save_(save), options_(save ? FOS_OVERWRITEPROMPT | FOS_NOREADONLYRETURN | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR
                                                                  : FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST | FOS_NOCHANGEDIR) {}
-    virtual ~DialogBase() { for (auto &e : events_) e.second->Release(); }
+    virtual ~DialogBase()
+    {
+        for (auto &e : ctrl_events_) e.second->Release();
+        for (auto &e : events_) e.second->Release();
+        if (item_filter_) item_filter_->Release();
+    }
 
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
@@ -1501,13 +1554,24 @@ public:
     HRESULT WINAPI Advise(IFileDialogEvents_ *ev, DWORD *cookie) override
     {
         if (!ev || !cookie) return E_INVALIDARG;
+        DWORD c = next_cookie_++;
         ev->AddRef();
-        events_.push_back({ next_cookie_, ev });
-        *cookie = next_cookie_++;
+        events_.push_back({ c, ev });
+        IFileDialogControlEvents *cev = nullptr;
+        if (ev->QueryInterface(IID_IFileDialogControlEvents, (void **)&cev) == S_OK && cev)
+            ctrl_events_.push_back({ c, cev });
+        *cookie = c;
         return S_OK;
     }
     HRESULT WINAPI Unadvise(DWORD cookie) override
     {
+        for (size_t i = 0; i < ctrl_events_.size(); i++) {
+            if (ctrl_events_[i].first == cookie) {
+                ctrl_events_[i].second->Release();
+                ctrl_events_.erase(ctrl_events_.begin() + (long)i);
+                break;
+            }
+        }
         for (size_t i = 0; i < events_.size(); i++)
             if (events_[i].first == cookie) { events_[i].second->Release(); events_.erase(events_.begin() + (long)i); return S_OK; }
         return E_INVALIDARG;
@@ -1582,7 +1646,18 @@ public:
     }
     HRESULT WINAPI SetClientGuid(const GUID &) override { has_client_guid_ = true; return S_OK; }
     HRESULT WINAPI ClearClientData() override { return has_client_guid_ ? S_OK : E_FAIL; }
-    HRESULT WINAPI SetFilter(void *) override { return S_OK; }
+    HRESULT WINAPI SetFilter(void *pFilter) override
+    {
+        IShellItemFilter *nf = nullptr;
+        if (pFilter) {
+            auto *unk = static_cast<tt::IUnknown *>(pFilter);
+            if (unk->QueryInterface(IID_IShellItemFilter, (void **)&nf) < 0 || !nf)
+                return E_NOINTERFACE;
+        }
+        if (item_filter_) item_filter_->Release();
+        item_filter_ = nf;
+        return S_OK;
+    }
 
     /* IFileDialogCustomize */
     HRESULT WINAPI EnableOpenDropDown(DWORD id) override

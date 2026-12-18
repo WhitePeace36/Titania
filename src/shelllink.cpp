@@ -88,6 +88,10 @@ struct IPropertyStore_sl : tt::IUnknown {
     virtual HRESULT WINAPI Commit() = 0;
 };
 
+struct IResolveShellLink : tt::IUnknown {
+    virtual HRESULT WINAPI ResolveShellLink(tt::IUnknown *punk, HWND hwnd, DWORD fFlags) = 0;
+};
+
 } // namespace tt_shelllink_com
 
 struct IShellLinkDataList_ : tt::IUnknown {
@@ -109,6 +113,7 @@ TT_GUID(IID_IPersistFile_, 0x0000010B, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0
 TT_GUID(IID_IShellLinkDataList_, 0x45e2b4ae, 0xb1c3, 0x11d0, 0xb9, 0x2f, 0x00, 0xa0, 0xc9, 0x03, 0x12, 0xe1);
 TT_GUID(IID_IPersistStream_, 0x00000109, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IPropertyStore_, 0x886d8eeb, 0x8cf2, 0x4446, 0x8d, 0x02, 0xcd, 0xba, 0x1d, 0xbd, 0xcf, 0x99);
+TT_GUID(IID_IResolveShellLink, 0x5cd52983, 0x9449, 0x11d2, 0x96, 0x3a, 0x00, 0xc0, 0x4f, 0x79, 0xad, 0xf0);
 
 #define HR_WIN32(e) ((HRESULT)(0x80070000u | ((e) & 0xFFFF)))
 #define SLGP_RAWPATH 0x4
@@ -249,6 +254,10 @@ struct PropStore final : TearOff<IPropertyStore_sl> {
     HRESULT WINAPI Commit() override;
 };
 
+struct ResolveLink final : TearOff<IResolveShellLink> {
+    HRESULT WINAPI ResolveShellLink(tt::IUnknown *punk, HWND hwnd, DWORD fFlags) override;
+};
+
 class ShellLink final : public tt::Com<ShellLink, IShellLinkW_> {
 public:
     tt_lnk l;
@@ -260,12 +269,13 @@ public:
     PersistStream ps;
     DataList dl;
     PropStore props;
+    ResolveLink rsl;
     IPropertyStore_sl *inner_props = nullptr;
     uint32_t props_readers = 0;
     std::vector<IPropertyStore_sl *> props_retired;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 
-    ShellLink() { a.o = this; pf.o = this; ps.o = this; dl.o = this; props.o = this; }
+    ShellLink() { a.o = this; pf.o = this; ps.o = this; dl.o = this; props.o = this; rsl.o = this; }
     ~ShellLink()
     {
         IPropertyStore_sl *p = __atomic_exchange_n(&inner_props, nullptr, __ATOMIC_ACQ_REL);
@@ -313,6 +323,7 @@ public:
         else if (id == IID_IPersistStream_) r = static_cast<IPersistStream_ *>(&ps);
         else if (id == IID_IShellLinkDataList_) r = static_cast<IShellLinkDataList_ *>(&dl);
         else if (id == IID_IPropertyStore_) r = static_cast<IPropertyStore_sl *>(&props);
+        else if (id == IID_IResolveShellLink) r = static_cast<IResolveShellLink *>(&rsl);
         if (!r) return tt_com_qi_ftm(static_cast<IShellLinkW_ *>(this), id, out);
         *out = r;
         AddRef();
@@ -616,6 +627,17 @@ HRESULT WINAPI LinkA::SetIconLocation(const char *s, int idx) { tt_wstr w = from
 HRESULT WINAPI LinkA::SetRelativePath(const char *s, DWORD r) { tt_wstr w = from_a(s); return o->SetRelativePath(s ? w.c_str() : nullptr, r); }
 HRESULT WINAPI LinkA::Resolve(HWND h, DWORD f) { return o->Resolve(h, f); }
 HRESULT WINAPI LinkA::SetPath(const char *s) { if (!s) return E_INVALIDARG; tt_wstr w = from_a(s); return o->SetPath(w.c_str()); }
+
+HRESULT WINAPI ResolveLink::ResolveShellLink(tt::IUnknown *punk, HWND hwnd, DWORD fFlags)
+{
+    if (!punk) return o->Resolve(hwnd, fFlags);
+    IShellLinkW_ *sl = nullptr;
+    HRESULT hr = punk->QueryInterface(IID_IShellLinkW_, (void **)&sl);
+    if (hr < 0 || !sl) return hr < 0 ? hr : E_NOINTERFACE;
+    hr = sl->Resolve(hwnd, fFlags);
+    sl->Release();
+    return hr;
+}
 
 /* ---- IPersistFile ---- */
 HRESULT WINAPI PersistFile::GetClassID(GUID *c) { if (!c) return E_POINTER; *c = CLSID_ShellLink_; return S_OK; }

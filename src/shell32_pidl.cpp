@@ -487,8 +487,20 @@ public:
     }
 };
 
+struct ITransferAdviseSink : tt::IUnknown {
+    virtual HRESULT WINAPI UpdateProgress(uint64_t size_current, uint64_t size_total,
+                                          int files_current, int files_total,
+                                          int folders_current, int folders_total) = 0;
+    virtual HRESULT WINAPI UpdateTransferState(DWORD state) = 0;
+    virtual HRESULT WINAPI ConfirmOverwrite(IShellItem_s32 *source, IShellItem_s32 *dest_parent, const WCHAR *name) = 0;
+    virtual HRESULT WINAPI ConfirmEncryptionLoss(IShellItem_s32 *source) = 0;
+    virtual HRESULT WINAPI FileFailure(IShellItem_s32 *item, const WCHAR *itemname, HRESULT hr, WCHAR *rename, ULONG crename) = 0;
+    virtual HRESULT WINAPI SubStreamFailure(IShellItem_s32 *item, const WCHAR *stream, HRESULT hr) = 0;
+    virtual HRESULT WINAPI PropertyFailure(IShellItem_s32 *item, const PROPERTYKEY *key, HRESULT hr) = 0;
+};
+
 struct ITransferSource_s32 : tt::IUnknown {
-    virtual HRESULT WINAPI Advise(void *, DWORD *) = 0;
+    virtual HRESULT WINAPI Advise(ITransferAdviseSink *, DWORD *) = 0;
     virtual HRESULT WINAPI Unadvise(DWORD) = 0;
     virtual HRESULT WINAPI SetProperties(void *) = 0;
     virtual HRESULT WINAPI OpenItem(void *, DWORD, const GUID &, void **) = 0;
@@ -504,22 +516,58 @@ struct ITransferSource_s32 : tt::IUnknown {
 };
 
 struct ITransferDestination_s32 : tt::IUnknown {
-    virtual HRESULT WINAPI Advise(void *, DWORD *) = 0;
+    virtual HRESULT WINAPI Advise(ITransferAdviseSink *, DWORD *) = 0;
     virtual HRESULT WINAPI Unadvise(DWORD) = 0;
     virtual HRESULT WINAPI CreateItem(const WCHAR *, DWORD, uint64_t, DWORD, const GUID &, void **, const GUID &, void **) = 0;
 };
 
+static const GUID IID_ITransferAdviseSink = { 0xd594d0d8, 0x8da7, 0x457b, { 0xb3, 0xb4, 0xce, 0x5d, 0xba, 0xac, 0x0b, 0x88 } };
 static const GUID IID_ITransferSource_s32 = { 0x00adb003, 0xbde9, 0x45c6, { 0x8e, 0x29, 0xd0, 0x9f, 0x93, 0x53, 0xe1, 0x08 } };
 static const GUID IID_ITransferDestination_s32 = { 0x48addd32, 0x3ca5, 0x4124, { 0xab, 0xe3, 0xb5, 0xa7, 0x25, 0x31, 0xb2, 0x07 } };
 
 class TransferStub_s32 final : public ITransferSource_s32, public ITransferDestination_s32 {
+    struct SinkBox {
+        LONG refs = 1;
+        ITransferAdviseSink *ptr;
+        explicit SinkBox(ITransferAdviseSink *p) : ptr(p) {}
+        void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
+        void unpin()
+        {
+            if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+                if (ptr) ptr->Release();
+                delete this;
+            }
+        }
+    };
+
     LONG refs_ = 1;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    DWORD next_cookie_ = 1;
+    std::vector<std::pair<DWORD, SinkBox *>> sinks_;
+
+    std::vector<SinkBox *> snap_sinks()
+    {
+        std::vector<SinkBox *> out;
+        pthread_mutex_lock(&mu_);
+        for (auto &kv : sinks_) {
+            if (kv.second) { kv.second->pin(); out.push_back(kv.second); }
+        }
+        pthread_mutex_unlock(&mu_);
+        return out;
+    }
+
+    ~TransferStub_s32()
+    {
+        for (auto &kv : sinks_) if (kv.second) kv.second->unpin();
+        pthread_mutex_destroy(&mu_);
+    }
 public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_shell::can_write(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_POINTER; }
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
         if (*piid == IID_IUnknown || *piid == IID_ITransferSource_s32) {
             AddRef();
             *out = static_cast<ITransferSource_s32 *>(this);
@@ -530,7 +578,6 @@ public:
             *out = static_cast<ITransferDestination_s32 *>(this);
             return S_OK;
         }
-        *out = nullptr;
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -540,9 +587,42 @@ public:
         if (r == 0) delete this;
         return (ULONG)r;
     }
-    HRESULT WINAPI Advise(void *, DWORD *c) override { if (c && tt_shell::can_write(c, sizeof(*c))) *c = 0; return E_NOTIMPL; }
-    HRESULT WINAPI Unadvise(DWORD) override { return E_NOTIMPL; }
-    HRESULT WINAPI SetProperties(void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI Advise(ITransferAdviseSink *psink, DWORD *pdwCookie) override
+    {
+        if (!pdwCookie || !tt_shell::can_write(pdwCookie, sizeof(*pdwCookie))) return E_POINTER;
+        *pdwCookie = 0;
+        if (!psink) return E_INVALIDARG;
+        ITransferAdviseSink *sink = nullptr;
+        if (psink->QueryInterface(IID_ITransferAdviseSink, (void **)&sink) < 0 || !sink) {
+            sink = psink;
+            sink->AddRef();
+        }
+        SinkBox *box = new (std::nothrow) SinkBox(sink);
+        if (!box) { sink->Release(); return E_OUTOFMEMORY; }
+        pthread_mutex_lock(&mu_);
+        DWORD c = next_cookie_++;
+        sinks_.push_back({ c, box });
+        pthread_mutex_unlock(&mu_);
+        *pdwCookie = c;
+        return S_OK;
+    }
+    HRESULT WINAPI Unadvise(DWORD dwCookie) override
+    {
+        SinkBox *drop = nullptr;
+        pthread_mutex_lock(&mu_);
+        for (size_t i = 0; i < sinks_.size(); i++) {
+            if (sinks_[i].first == dwCookie) {
+                drop = sinks_[i].second;
+                sinks_.erase(sinks_.begin() + (long)i);
+                break;
+            }
+        }
+        pthread_mutex_unlock(&mu_);
+        if (!drop) return E_INVALIDARG;
+        drop->unpin();
+        return S_OK;
+    }
+    HRESULT WINAPI SetProperties(void *) override { return S_OK; }
     HRESULT WINAPI OpenItem(void *, DWORD, const GUID &, void **p) override { if (p && tt_shell::can_write(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
     HRESULT WINAPI MoveItem(void *, void *, const WCHAR *, DWORD, void **p) override { if (p && tt_shell::can_write(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
     HRESULT WINAPI RecycleItem(void *, void *, DWORD, void **p) override { if (p && tt_shell::can_write(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
@@ -551,8 +631,18 @@ public:
     HRESULT WINAPI LinkItem(void *, void *, const WCHAR *, DWORD, void **p) override { if (p && tt_shell::can_write(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
     HRESULT WINAPI ApplyPropertiesToItem(void *, void **p) override { if (p && tt_shell::can_write(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
     HRESULT WINAPI GetDefaultDestinationName(void *, void *, WCHAR **p) override { if (p && tt_shell::can_write(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI EnterFolder(void *) override { return E_NOTIMPL; }
-    HRESULT WINAPI LeaveFolder(void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI EnterFolder(void *) override
+    {
+        auto ss = snap_sinks();
+        for (auto *b : ss) { if (b->ptr) b->ptr->UpdateTransferState(1 /* TS_PERFORMING */); b->unpin(); }
+        return S_OK;
+    }
+    HRESULT WINAPI LeaveFolder(void *) override
+    {
+        auto ss = snap_sinks();
+        for (auto *b : ss) { if (b->ptr) b->ptr->UpdateTransferState(0 /* TS_NONE */); b->unpin(); }
+        return S_OK;
+    }
     HRESULT WINAPI CreateItem(const WCHAR *, DWORD, uint64_t, DWORD, const GUID &, void **p1, const GUID &, void **p2) override
     {
         if (p1 && tt_shell::can_write(p1, sizeof(*p1))) *p1 = nullptr;

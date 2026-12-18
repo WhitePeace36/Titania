@@ -729,12 +729,74 @@ static int shell_execute(SEIW *e, int depth = 0)
     int r = host_open_path(file, 0);
     return r == 0 ? 42 : r == 2 ? 2 : 31;
 }
+namespace tt_shell_ext_com {
+struct IShellExecuteHookA : tt::IUnknown {
+    virtual HRESULT WINAPI Execute(void *pei) = 0;
+};
+struct IShellExecuteHookW : tt::IUnknown {
+    virtual HRESULT WINAPI Execute(void *pei) = 0;
+};
+TT_GUID(IID_IShellExecuteHookA, 0x000214f5, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IShellExecuteHookW, 0x000214fb, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+} /* namespace tt_shell_ext_com */
+
+/* Consult HKLM\Software\Microsoft\Windows\CurrentVersion\Explorer\ShellExecuteHooks:
+ * returns S_OK if a hook handled execution, S_FALSE to continue normal execution, or error HRESULT to abort. */
+static HRESULT try_shellexecute_hooks(void *pei, bool wide)
+{
+    auto open_k = TT_BUILTIN_FN("advapi32", RegOpenKeyExW, LONG, HANDLE, LPCWSTR, DWORD, DWORD, HANDLE *);
+    auto enum_v = TT_BUILTIN_FN("advapi32", RegEnumValueW, LONG, HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, DWORD *, BYTE *, DWORD *);
+    auto close_k = TT_BUILTIN_FN("advapi32", RegCloseKey, LONG, HANDLE);
+    if (!open_k || !enum_v || !close_k) return S_FALSE;
+    HANDLE hk = nullptr;
+    static const char16_t kPath[] = u"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\ShellExecuteHooks";
+    if (open_k((HANDLE)(uintptr_t)0x80000002u /* HKEY_LOCAL_MACHINE */, (LPCWSTR)kPath, 0, 0x20019u /* KEY_READ */, &hk) != 0 || !hk)
+        return S_FALSE;
+    auto clsid_from_str = TT_BUILTIN_FN("ole32", CLSIDFromString, HRESULT, LPCWSTR, GUID *);
+    auto cci = TT_BUILTIN_FN("ole32", CoCreateInstance, HRESULT, const GUID *, tt::IUnknown *, DWORD, const GUID *, void **);
+    HRESULT final_hr = S_FALSE;
+    for (DWORD idx = 0; clsid_from_str && cci; idx++) {
+        WCHAR name[64] = {};
+        DWORD cch = 64;
+        if (enum_v(hk, idx, name, &cch, nullptr, nullptr, nullptr, nullptr) != 0) break;
+        GUID clsid = {};
+        if (clsid_from_str(name, &clsid) < 0) continue;
+        if (wide) {
+            tt_shell_ext_com::IShellExecuteHookW *hw = nullptr;
+            if (cci(&clsid, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &tt_shell_ext_com::IID_IShellExecuteHookW, (void **)&hw) == S_OK && hw) {
+                HRESULT hr = hw->Execute(pei);
+                hw->Release();
+                if (hr != S_FALSE) { final_hr = hr; break; }
+            }
+        } else {
+            tt_shell_ext_com::IShellExecuteHookA *ha = nullptr;
+            if (cci(&clsid, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &tt_shell_ext_com::IID_IShellExecuteHookA, (void **)&ha) == S_OK && ha) {
+                HRESULT hr = ha->Execute(pei);
+                ha->Release();
+                if (hr != S_FALSE) { final_hr = hr; break; }
+            }
+        }
+    }
+    close_k(hk);
+    return final_hr;
+}
+
 static WINAPI BOOL tt_ShellExecuteExW(SEIW *e)
 {
     /* a wrong cbSize: ERROR_ACCESS_DENIED, as Windows (audit2 3.5: was ERROR_INVALID_PARAMETER) */
     if (!e) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (e->cbSize != sizeof(SEIW)) { e->hInstApp = (HINSTANCE)5 /* SE_ERR_ACCESSDENIED */; tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     e->hProcess = nullptr;
+    HRESULT hook_hr = try_shellexecute_hooks(e, true);
+    if (hook_hr == S_OK) {
+        if ((intptr_t)e->hInstApp <= 32) e->hInstApp = (HINSTANCE)42;
+        return TRUE;
+    }
+    if (hook_hr < 0) {
+        e->hInstApp = (HINSTANCE)5;
+        tt_set_last_error((DWORD)(hook_hr & 0xFFFFu));
+        return FALSE;
+    }
     int r = shell_execute(e);
     e->hInstApp = (HINSTANCE)(intptr_t)r;
     if (r <= 32) {
@@ -761,6 +823,16 @@ static WINAPI BOOL tt_ShellExecuteExA(SEIA *a)
 {
     if (!a) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (a->cbSize != sizeof(SEIA)) { a->hInstApp = (HINSTANCE)5 /* SE_ERR_ACCESSDENIED */; tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    HRESULT hook_hr = try_shellexecute_hooks(a, false);
+    if (hook_hr == S_OK) {
+        if ((intptr_t)a->hInstApp <= 32) a->hInstApp = (HINSTANCE)42;
+        return TRUE;
+    }
+    if (hook_hr < 0) {
+        a->hInstApp = (HINSTANCE)5;
+        tt_set_last_error((DWORD)(hook_hr & 0xFFFFu));
+        return FALSE;
+    }
     tt::A16 verb(a->lpVerb), file(a->lpFile), par(a->lpParameters), dir(a->lpDirectory), cls(a->lpClass);
     SEIW w = {};
     w.cbSize = sizeof w; w.fMask = a->fMask; w.hwnd = a->hwnd; w.nShow = a->nShow; w.lpIDList = a->lpIDList;

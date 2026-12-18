@@ -103,6 +103,33 @@ struct IPersistFolder3_sd : tt::IUnknown {
     virtual HRESULT WINAPI InitializeEx(void *pbc, const void *pidlRoot, const void *ppfti) = 0;
     virtual HRESULT WINAPI GetFolderTargetInfo(void *ppfti) = 0;
 };
+struct INewShortcutHookA : tt::IUnknown {
+    virtual HRESULT WINAPI SetReferent(LPCSTR pcszReferent, HWND hwnd) = 0;
+    virtual HRESULT WINAPI GetReferent(LPSTR pcszReferent, int cchReferent) = 0;
+    virtual HRESULT WINAPI SetFolder(LPCSTR pcszFolder) = 0;
+    virtual HRESULT WINAPI GetFolder(LPSTR pcszFolder, int cchFolder) = 0;
+    virtual HRESULT WINAPI GetName(LPSTR pszName, int cchName) = 0;
+    virtual HRESULT WINAPI GetExtension(LPSTR pszExtension, int cchExtension) = 0;
+};
+struct INewShortcutHookW : tt::IUnknown {
+    virtual HRESULT WINAPI SetReferent(LPCWSTR pcszReferent, HWND hwnd) = 0;
+    virtual HRESULT WINAPI GetReferent(LPWSTR pcszReferent, int cchReferent) = 0;
+    virtual HRESULT WINAPI SetFolder(LPCWSTR pcszFolder) = 0;
+    virtual HRESULT WINAPI GetFolder(LPWSTR pcszFolder, int cchFolder) = 0;
+    virtual HRESULT WINAPI GetName(LPWSTR pszName, int cchName) = 0;
+    virtual HRESULT WINAPI GetExtension(LPWSTR pszExtension, int cchExtension) = 0;
+};
+struct ISearchContext_sd : tt::IUnknown {
+    virtual HRESULT WINAPI GetSearchUrl(WCHAR **pbstrSearchUrl) = 0;
+    virtual HRESULT WINAPI GetSearchText(WCHAR **pbstrSearchText) = 0;
+    virtual HRESULT WINAPI GetSearchStyle(DWORD *pdwSearchStyle) = 0;
+};
+struct IURLSearchHook : tt::IUnknown {
+    virtual HRESULT WINAPI Translate(LPWSTR lpwszSearchURL, DWORD cchBufferSize) = 0;
+};
+struct IURLSearchHook2 : IURLSearchHook {
+    virtual HRESULT WINAPI TranslateWithSearchContext(LPWSTR lpwszSearchURL, DWORD cchBufferSize, ISearchContext_sd *pSearchContext) = 0;
+};
 } /* namespace tt_shdocvw_com */
 
 namespace {
@@ -124,6 +151,11 @@ TT_GUID(IID_IPersist_,                    0x0000010c, 0x0000, 0x0000, 0xc0, 0x00
 TT_GUID(IID_IPersistFile_,                0x0000010b, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IUniformResourceLocatorA_,    0xfbf23b80, 0xe3f0, 0x101b, 0x84, 0x88, 0x00, 0xaa, 0x00, 0x3e, 0x56, 0xf8);
 TT_GUID(IID_IUniformResourceLocatorW_,    0xcabb0da0, 0xda57, 0x11cf, 0x99, 0x74, 0x00, 0x20, 0xaf, 0xd7, 0x97, 0x62);
+TT_GUID(IID_INewShortcutHookA,            0x000214e1, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_INewShortcutHookW,            0x000214f7, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IURLSearchHook,               0xac60f6a0, 0x0fd9, 0x11d0, 0x99, 0xcb, 0x00, 0xc0, 0x4f, 0xd6, 0x44, 0x97);
+TT_GUID(IID_IURLSearchHook2,              0x5ee44da4, 0x6d32, 0x46e3, 0x86, 0xbc, 0x07, 0x54, 0x0d, 0xed, 0xd0, 0xe0);
+TT_GUID(CLSID_URLSearchHook_,             0xcfbfae00, 0x17a6, 0x11d0, 0x99, 0xcb, 0x00, 0xc0, 0x4f, 0xd6, 0x44, 0x97);
 
 constexpr DWORD IURL_SETURL_FL_GUESS_PROTOCOL_ = 0x0001;
 constexpr DWORD IURL_INVOKECOMMAND_FL_ALLOW_UI_ = 0x0001;
@@ -391,6 +423,7 @@ class InternetShortcut final : public IUniformResourceLocatorW_shdoc {
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     std::u16string url_;
     std::u16string cur_file_;
+    std::u16string hook_folder_;
     bool dirty_ = false;
 
     struct PersistTearoff final : IPersistFile_shdoc {
@@ -523,8 +556,141 @@ class InternetShortcut final : public IUniformResourceLocatorW_shdoc {
         }
     } urla_;
 
+    static HRESULT copy_w_out(LPWSTR dst, int cch, const std::u16string &src)
+    {
+        if (!dst || cch <= 0 || !tt_mem_writable(dst, (size_t)cch * sizeof(WCHAR))) return E_INVALIDARG;
+        size_t n = src.size() < (size_t)(cch - 1) ? src.size() : (size_t)(cch - 1);
+        if (n) memcpy(dst, src.data(), n * sizeof(WCHAR));
+        dst[n] = 0;
+        return S_OK;
+    }
+
+    static HRESULT copy_a_out(LPSTR dst, int cch, const std::u16string &src)
+    {
+        if (!dst || cch <= 0 || !tt_mem_writable(dst, (size_t)cch)) return E_INVALIDARG;
+        std::string a = u16_to_acp(src);
+        size_t n = a.size() < (size_t)(cch - 1) ? a.size() : (size_t)(cch - 1);
+        if (n) memcpy(dst, a.data(), n);
+        dst[n] = 0;
+        return S_OK;
+    }
+
+    std::u16string derive_shortcut_name()
+    {
+        pthread_mutex_lock(&lock_);
+        std::u16string u = url_;
+        pthread_mutex_unlock(&lock_);
+        size_t pos = u.find(u"://");
+        if (pos != std::u16string::npos) u = u.substr(pos + 3);
+        while (!u.empty() && (u.back() == u'/' || u.back() == u'\\')) u.pop_back();
+        for (auto &ch : u) {
+            if (ch == u'/' || ch == u'\\' || ch == u':' || ch == u'*' || ch == u'?' || ch == u'"' || ch == u'<' || ch == u'>' || ch == u'|')
+                ch = u'_';
+        }
+        return u.empty() ? std::u16string(u"Internet Shortcut") : u;
+    }
+
+    struct NewShortcutHookWTearoff final : tt_shdocvw_com::INewShortcutHookW {
+        InternetShortcut *owner;
+        explicit NewShortcutHookWTearoff(InternetShortcut *o) : owner(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return owner->AddRef(); }
+        ULONG WINAPI Release() override { return owner->Release(); }
+        HRESULT WINAPI SetReferent(LPCWSTR pcszReferent, HWND) override
+        {
+            if (!pcszReferent) return E_INVALIDARG;
+            size_t len = 0;
+            if (!tt_safe_cwcsnlen(pcszReferent, 32768, &len) || len == 0) return E_INVALIDARG;
+            std::u16string u((const char16_t *)pcszReferent, len);
+            if (u.find(u"://") == std::u16string::npos && u.find(u"mailto:") != 0) return S_FALSE;
+            return owner->SetURL(pcszReferent, 0);
+        }
+        HRESULT WINAPI GetReferent(LPWSTR pcszReferent, int cchReferent) override
+        {
+            pthread_mutex_lock(&owner->lock_);
+            std::u16string u = owner->url_;
+            pthread_mutex_unlock(&owner->lock_);
+            if (u.empty()) return S_FALSE;
+            return copy_w_out(pcszReferent, cchReferent, u);
+        }
+        HRESULT WINAPI SetFolder(LPCWSTR pcszFolder) override
+        {
+            if (!pcszFolder) return E_INVALIDARG;
+            size_t len = 0;
+            if (!tt_safe_cwcsnlen(pcszFolder, 32768, &len)) return E_INVALIDARG;
+            pthread_mutex_lock(&owner->lock_);
+            owner->hook_folder_.assign((const char16_t *)pcszFolder, len);
+            pthread_mutex_unlock(&owner->lock_);
+            return S_OK;
+        }
+        HRESULT WINAPI GetFolder(LPWSTR pcszFolder, int cchFolder) override
+        {
+            pthread_mutex_lock(&owner->lock_);
+            std::u16string f = owner->hook_folder_;
+            pthread_mutex_unlock(&owner->lock_);
+            if (f.empty()) return S_FALSE;
+            return copy_w_out(pcszFolder, cchFolder, f);
+        }
+        HRESULT WINAPI GetName(LPWSTR pszName, int cchName) override
+        {
+            return copy_w_out(pszName, cchName, owner->derive_shortcut_name());
+        }
+        HRESULT WINAPI GetExtension(LPWSTR pszExtension, int cchExtension) override
+        {
+            return copy_w_out(pszExtension, cchExtension, u".url");
+        }
+    } nshw_;
+
+    struct NewShortcutHookATearoff final : tt_shdocvw_com::INewShortcutHookA {
+        InternetShortcut *owner;
+        explicit NewShortcutHookATearoff(InternetShortcut *o) : owner(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return owner->AddRef(); }
+        ULONG WINAPI Release() override { return owner->Release(); }
+        HRESULT WINAPI SetReferent(LPCSTR pcszReferent, HWND hwnd) override
+        {
+            if (!pcszReferent) return E_INVALIDARG;
+            size_t len = 0;
+            if (!tt_safe_strnlen(pcszReferent, 1, 32768, &len) || len == 0) return E_INVALIDARG;
+            std::u16string w = acp_to_u16(std::string(pcszReferent, len));
+            return owner->nshw_.SetReferent((LPCWSTR)w.c_str(), hwnd);
+        }
+        HRESULT WINAPI GetReferent(LPSTR pcszReferent, int cchReferent) override
+        {
+            pthread_mutex_lock(&owner->lock_);
+            std::u16string u = owner->url_;
+            pthread_mutex_unlock(&owner->lock_);
+            if (u.empty()) return S_FALSE;
+            return copy_a_out(pcszReferent, cchReferent, u);
+        }
+        HRESULT WINAPI SetFolder(LPCSTR pcszFolder) override
+        {
+            if (!pcszFolder) return E_INVALIDARG;
+            size_t len = 0;
+            if (!tt_safe_strnlen(pcszFolder, 1, 32768, &len)) return E_INVALIDARG;
+            std::u16string w = acp_to_u16(std::string(pcszFolder, len));
+            return owner->nshw_.SetFolder((LPCWSTR)w.c_str());
+        }
+        HRESULT WINAPI GetFolder(LPSTR pcszFolder, int cchFolder) override
+        {
+            pthread_mutex_lock(&owner->lock_);
+            std::u16string f = owner->hook_folder_;
+            pthread_mutex_unlock(&owner->lock_);
+            if (f.empty()) return S_FALSE;
+            return copy_a_out(pcszFolder, cchFolder, f);
+        }
+        HRESULT WINAPI GetName(LPSTR pszName, int cchName) override
+        {
+            return copy_a_out(pszName, cchName, owner->derive_shortcut_name());
+        }
+        HRESULT WINAPI GetExtension(LPSTR pszExtension, int cchExtension) override
+        {
+            return copy_a_out(pszExtension, cchExtension, u".url");
+        }
+    } nsha_;
+
 public:
-    InternetShortcut() : persist_(this), urla_(this)
+    InternetShortcut() : persist_(this), urla_(this), nshw_(this), nsha_(this)
     {
         __atomic_add_fetch(&g_shdocvw_objs, 1, __ATOMIC_ACQ_REL);
     }
@@ -548,6 +714,10 @@ public:
             *out = static_cast<IUniformResourceLocatorA_shdoc *>(&urla_);
         } else if (*piid == IID_IPersist_ || *piid == IID_IPersistFile_) {
             *out = static_cast<IPersistFile_shdoc *>(&persist_);
+        } else if (*piid == IID_INewShortcutHookW) {
+            *out = static_cast<tt_shdocvw_com::INewShortcutHookW *>(&nshw_);
+        } else if (*piid == IID_INewShortcutHookA) {
+            *out = static_cast<tt_shdocvw_com::INewShortcutHookA *>(&nsha_);
         } else {
             return E_NOINTERFACE;
         }
@@ -651,9 +821,78 @@ public:
     HRESULT WINAPI LockServer(BOOL lock) override { return shdocvw_lock_server(lock); }
 };
 
+class UrlSearchHookImpl final : public tt::Com<UrlSearchHookImpl, tt_shdocvw_com::IURLSearchHook2> {
+public:
+    UrlSearchHookImpl() { __atomic_add_fetch(&g_shdocvw_objs, 1, __ATOMIC_ACQ_REL); }
+    ~UrlSearchHookImpl() { __atomic_sub_fetch(&g_shdocvw_objs, 1, __ATOMIC_ACQ_REL); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return qi(iid, out, { &IID_IURLSearchHook, &IID_IURLSearchHook2 });
+    }
+    HRESULT WINAPI Translate(LPWSTR lpwszSearchURL, DWORD cchBufferSize) override
+    {
+        if (!lpwszSearchURL || cchBufferSize == 0 || !tt_mem_writable(lpwszSearchURL, (size_t)cchBufferSize * sizeof(WCHAR)))
+            return E_INVALIDARG;
+        size_t len = 0;
+        if (!tt_safe_wcsnlen(lpwszSearchURL, cchBufferSize, &len) || len == 0) return S_FALSE;
+        std::u16string cur((const char16_t *)lpwszSearchURL, len);
+        if (cur.find(u"://") != std::u16string::npos) return S_OK;
+        std::u16string full = u"http://" + cur;
+        if (full.size() + 1 > cchBufferSize) return E_FAIL;
+        memcpy(lpwszSearchURL, full.data(), (full.size() + 1) * sizeof(WCHAR));
+        return S_OK;
+    }
+    HRESULT WINAPI TranslateWithSearchContext(LPWSTR lpwszSearchURL, DWORD cchBufferSize, tt_shdocvw_com::ISearchContext_sd *pSearchContext) override
+    {
+        if (!lpwszSearchURL || cchBufferSize == 0 || !tt_mem_writable(lpwszSearchURL, (size_t)cchBufferSize * sizeof(WCHAR)))
+            return E_INVALIDARG;
+        if (pSearchContext) {
+            WCHAR *bstr = nullptr;
+            if (pSearchContext->GetSearchUrl(&bstr) == S_OK && bstr) {
+                size_t len = 0;
+                HRESULT hr = E_FAIL;
+                if (tt_safe_wcsnlen(bstr, cchBufferSize, &len) && len > 0 && len + 1 <= cchBufferSize) {
+                    memcpy(lpwszSearchURL, bstr, (len + 1) * sizeof(WCHAR));
+                    hr = S_OK;
+                }
+                if (auto sf = (void (WINAPI *)(WCHAR *))tt_builtin_lookup("oleaut32", "SysFreeString")) sf(bstr);
+                if (hr == S_OK) return S_OK;
+            }
+        }
+        return Translate(lpwszSearchURL, cchBufferSize);
+    }
+};
+
+static HRESULT create_url_search_hook(const GUID &iid, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+    *out = nullptr;
+    auto *obj = new (std::nothrow) UrlSearchHookImpl();
+    if (!obj) return E_OUTOFMEMORY;
+    HRESULT hr = obj->QueryInterface(iid, out);
+    obj->Release();
+    return hr;
+}
+
+class UrlSearchHookFactory final : public tt::Com<UrlSearchHookFactory, IClassFactory_shdoc> {
+public:
+    UrlSearchHookFactory() { __atomic_add_fetch(&g_shdocvw_objs, 1, __ATOMIC_ACQ_REL); }
+    ~UrlSearchHookFactory() { __atomic_sub_fetch(&g_shdocvw_objs, 1, __ATOMIC_ACQ_REL); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IClassFactory }); }
+    HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        *out = nullptr;
+        if (outer) return CLASS_E_NOAGGREGATION;
+        return create_url_search_hook(iid, out);
+    }
+    HRESULT WINAPI LockServer(BOOL lock) override { return shdocvw_lock_server(lock); }
+};
+
 } // namespace
 
 TT_COM_CLASS(shdocvw_internet_shortcut, CLSID_InternetShortcut_, create_internet_shortcut)
+TT_COM_CLASS(shdocvw_url_search_hook, CLSID_URLSearchHook_, create_url_search_hook)
 
 /* ===================================================================== exports */
 
@@ -840,6 +1079,14 @@ static WINAPI HRESULT tt_shdocvw_DllGetClassObject(const GUID *rclsid, const GUI
 
     if (*rclsid == CLSID_InternetShortcut_) {
         ShortcutClassFactory *cf = new (std::nothrow) ShortcutClassFactory();
+        if (!cf) return E_OUTOFMEMORY;
+        HRESULT hr = cf->QueryInterface(*riid, ppv);
+        cf->Release();
+        return hr;
+    }
+
+    if (*rclsid == CLSID_URLSearchHook_) {
+        UrlSearchHookFactory *cf = new (std::nothrow) UrlSearchHookFactory();
         if (!cf) return E_OUTOFMEMORY;
         HRESULT hr = cf->QueryInterface(*riid, ppv);
         cf->Release();

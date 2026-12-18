@@ -39,11 +39,15 @@ TT_GUID(IID_IDispatch_u32,          0x00020400, 0x0000, 0x0000, 0xc0, 0x00, 0x00
 TT_GUID(IID_IImageList_u32,         0x46eb5926, 0x582e, 0x4017, 0x9f, 0xdf, 0xe8, 0x99, 0x8d, 0xaa, 0x09, 0x50);
 TT_GUID(IID_IImageList2_u32,        0x192b9d83, 0x50fc, 0x457b, 0x90, 0xa0, 0x2b, 0x82, 0xa8, 0xb5, 0xda, 0xe1);
 TT_GUID(IID_IExtractIconW_u32,      0x000214fa, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IExtractIconA,          0x000214eb, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IDropSource_u32,        0x00000121, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IDropTarget_u32,        0x00000122, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IOleWindow_u32,         0x00000114, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IShellView_u32,         0x000214e3, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IShellView2_u32,        0x88e39e80, 0x3578, 0x11cf, 0xae, 0x69, 0x08, 0x00, 0x2b, 0x2e, 0x12, 0x62);
+TT_GUID(IID_IShellView3,            0xec39fa88, 0xf8af, 0x41c5, 0x84, 0x21, 0x38, 0xbe, 0xd2, 0x8f, 0x46, 0x73);
+TT_GUID(IID_IShellChangeNotify,     0xd82be2b1, 0x5764, 0x11d0, 0xa9, 0x6e, 0x00, 0xc0, 0x4f, 0xd7, 0x05, 0xa2);
+TT_GUID(IID_IAssocHandlerInvoker,   0x92218cab, 0xecaa, 0x4335, 0x81, 0x33, 0x80, 0x7f, 0xd2, 0x34, 0xc2, 0xee);
 TT_GUID(IID_IPersist_u32,           0x0000010c, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IPersistFolder_u32,     0x000214ea, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_CDefView_u32,           0x4434ff80, 0xef4c, 0x11ce, 0xae, 0x65, 0x08, 0x00, 0x2b, 0x2e, 0x12, 0x62);
@@ -285,6 +289,11 @@ struct IExtractIconW_u32 : tt::IUnknown {
     virtual HRESULT WINAPI Extract(const WCHAR *pszFile, UINT nIconIndex, HANDLE *phiconLarge, HANDLE *phiconSmall, UINT nIconSize) = 0;
 };
 
+struct IExtractIconA : tt::IUnknown {
+    virtual HRESULT WINAPI GetIconLocation(UINT uFlags, char *szIconFile, UINT cchMax, int *piIndex, UINT *pwFlags) = 0;
+    virtual HRESULT WINAPI Extract(const char *pszFile, UINT nIconIndex, HANDLE *phiconLarge, HANDLE *phiconSmall, UINT nIconSize) = 0;
+};
+
 struct IDropSource_u32 : tt::IUnknown {
     virtual HRESULT WINAPI QueryContinueDrag(BOOL fEscapePressed, DWORD grfKeyState) = 0;
     virtual HRESULT WINAPI GiveFeedback(DWORD dwEffect) = 0;
@@ -314,6 +323,21 @@ struct IShellView2_u32 : IShellView_u32 {
     virtual HRESULT WINAPI CreateViewWindow2(void *lpParams) = 0;
     virtual HRESULT WINAPI HandleRename(const void *pidlNew) = 0;
     virtual HRESULT WINAPI SelectAndPositionItem(const void *pidlItem, UINT uFlags, POINT_u32 *ppt) = 0;
+};
+
+struct IShellView3 : IShellView2_u32 {
+    virtual HRESULT WINAPI CreateViewWindow3(tt::IUnknown *owner, IShellView_u32 *prev_view, DWORD view_flags,
+                                             DWORD mask, DWORD flags, UINT mode, const GUID *view_id,
+                                             const RECT_u32 *rect, HWND *hwnd) = 0;
+};
+
+struct IShellChangeNotify : tt::IUnknown {
+    virtual HRESULT WINAPI OnChange(LONG lEvent, const void *pidl1, const void *pidl2) = 0;
+};
+
+struct IAssocHandlerInvoker : tt::IUnknown {
+    virtual HRESULT WINAPI SupportsSelection() = 0;
+    virtual HRESULT WINAPI Invoke() = 0;
 };
 
 struct IPersistFolder_u32 : tt::IUnknown {
@@ -758,12 +782,48 @@ public:
     }
 };
 
-/* ---- IExtractIconW for SHCreateFileExtractIconW ---- */
+/* ---- IExtractIconW / IExtractIconA for SHCreateFileExtractIconW ---- */
 class FileExtractIconImpl final : public tt::Com<FileExtractIconImpl, IExtractIconW_u32> {
+    struct ExtractIconATearOff final : public IExtractIconA {
+        FileExtractIconImpl *owner_;
+        explicit ExtractIconATearOff(FileExtractIconImpl *o) : owner_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return owner_->AddRef(); }
+        ULONG WINAPI Release() override { return owner_->Release(); }
+        HRESULT WINAPI GetIconLocation(UINT uFlags, char *szIconFile, UINT cchMax, int *piIndex, UINT *pwFlags) override
+        {
+            if (!szIconFile || !cchMax || !tt_mem_writable(szIconFile, cchMax)) return E_INVALIDARG;
+            WCHAR wbuf[1024] = {};
+            HRESULT hr = owner_->GetIconLocation(uFlags, wbuf, 1024, piIndex, pwFlags);
+            if (hr < 0) return hr;
+            w_to_acp(wstr(wbuf), szIconFile, cchMax);
+            return hr;
+        }
+        HRESULT WINAPI Extract(const char *pszFile, UINT nIconIndex, HANDLE *phiconLarge, HANDLE *phiconSmall, UINT nIconSize) override
+        {
+            std::string a;
+            if (!pszFile || !safe_read_a(pszFile, a) || a.empty()) return E_INVALIDARG;
+            wstr w = acp_to_w(a.c_str());
+            return owner_->Extract(w.c_str(), nIconIndex, phiconLarge, phiconSmall, nIconSize);
+        }
+    };
     wstr path_;
+    ExtractIconATearOff icon_a_{ this };
 public:
     explicit FileExtractIconImpl(const wstr &p) : path_(p) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IExtractIconW_u32 }); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *p = tt_refiid_ptr(iid);
+        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
+        if (*p == IID_IExtractIconA) {
+            AddRef();
+            *out = static_cast<IExtractIconA *>(&icon_a_);
+            return S_OK;
+        }
+        return qi(*p, out, { &IID_IExtractIconW_u32 });
+    }
     HRESULT WINAPI GetIconLocation(UINT, WCHAR *pszIconFile, UINT cchMax, int *piIndex, UINT *pwFlags) override
     {
         size_t out_bytes = 0;
@@ -807,10 +867,10 @@ public:
     HRESULT WINAPI GiveFeedback(DWORD) override { return (HRESULT)0x00040102 /* DRAGDROP_S_USEDEFAULTCURSORS */; }
 };
 
-/* ---- IShellView / IShellView2 for SHCreateShellFolderView / SHCreateShellFolderViewEx ---- */
-class ShellFolderViewImpl final : public IShellView2_u32, public IDropTarget_u32,
+/* ---- IShellView / IShellView2 / IShellView3 / IShellChangeNotify for SHCreateShellFolderView / SHCreateShellFolderViewEx ---- */
+class ShellFolderViewImpl final : public IShellView3, public IDropTarget_u32,
                                   public IOleCommandTarget_u32, public IFolderView2_u32,
-                                  public IPersistFolder_u32 {
+                                  public IPersistFolder_u32, public IShellChangeNotify {
     LONG refs_ = 1;
     tt::IUnknown *psf_;
     HWND view_hwnd_ = nullptr;
@@ -848,8 +908,11 @@ public:
         *out = nullptr;
         const GUID *p = tt_refiid_ptr(iid);
         if (!p) return E_INVALIDARG;
-        if (*p == IID_IUnknown_u32 || *p == IID_IShellView_u32 || *p == IID_IShellView2_u32 || *p == IID_CDefView_u32) {
-            AddRef(); *out = static_cast<IShellView2_u32 *>(this); return S_OK;
+        if (*p == IID_IUnknown_u32 || *p == IID_IShellView_u32 || *p == IID_IShellView2_u32 || *p == IID_IShellView3 || *p == IID_CDefView_u32) {
+            AddRef(); *out = static_cast<IShellView3 *>(this); return S_OK;
+        }
+        if (*p == IID_IShellChangeNotify) {
+            AddRef(); *out = static_cast<IShellChangeNotify *>(this); return S_OK;
         }
         if (*p == IID_IPersist_u32 || *p == IID_IPersistFolder_u32) {
             AddRef(); *out = static_cast<IPersistFolder_u32 *>(this); return S_OK;
@@ -956,6 +1019,32 @@ public:
     HRESULT WINAPI CreateViewWindow2(void *) override { return E_NOTIMPL; }
     HRESULT WINAPI HandleRename(const void *) override { return E_NOTIMPL; }
     HRESULT WINAPI SelectAndPositionItem(const void *pidl, UINT flags, POINT_u32 *) override { return SelectItem(pidl, flags); }
+
+    /* IShellView3 */
+    HRESULT WINAPI CreateViewWindow3(tt::IUnknown *owner, IShellView_u32 *prev_view, DWORD view_flags,
+                                     DWORD mask, DWORD flags, UINT mode, const GUID *,
+                                     const RECT_u32 *rect, HWND *hwnd) override
+    {
+        if (!rect || !tt_mem_readable(rect, sizeof(*rect))) {
+            if (hwnd && tt_mem_writable(hwnd, sizeof(*hwnd))) *hwnd = nullptr;
+            return E_INVALIDARG;
+        }
+        FOLDERSETTINGS_u32 fs = fs_;
+        if ((view_flags & 2u /* SV3CVW3_FORCEVIEWMODE */) || mode != (UINT)-1) {
+            if (mode != 0 && mode != (UINT)-1) fs.ViewMode = mode;
+        }
+        if ((view_flags & 4u /* SV3CVW3_FORCEFOLDERFLAGS */) || mask)
+            fs.fFlags = (fs.fFlags & ~mask) | (flags & mask);
+        RECT_u32 rc = *rect;
+        return CreateViewWindow(prev_view, &fs, owner, &rc, hwnd);
+    }
+
+    /* IShellChangeNotify */
+    HRESULT WINAPI OnChange(LONG lEvent, const void *pidl1, const void *pidl2) override
+    {
+        (void)lEvent; (void)pidl1; (void)pidl2;
+        return S_OK;
+    }
 
     /* IPersistFolder */
     HRESULT WINAPI GetClassID(GUID *pClassID) override
@@ -1215,6 +1304,19 @@ public:
     HRESULT WINAPI DoRename() override { return S_OK; }
 };
 
+class AssocHandlerInvokerImpl final : public tt::Com<AssocHandlerInvokerImpl, IAssocHandlerInvoker> {
+    wstr exe_;
+public:
+    explicit AssocHandlerInvokerImpl(wstr exe) : exe_(std::move(exe)) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IAssocHandlerInvoker }); }
+    HRESULT WINAPI SupportsSelection() override { return exe_.empty() ? S_FALSE : S_OK; }
+    HRESULT WINAPI Invoke() override
+    {
+        if (exe_.empty()) return E_FAIL;
+        return S_OK;
+    }
+};
+
 /* ---- IAssocHandler & IEnumAssocHandlers ---- */
 class AssocHandlerImpl final : public tt::Com<AssocHandlerImpl, IAssocHandler_u32> {
     wstr exe_, ui_name_;
@@ -1244,8 +1346,16 @@ public:
     }
     HRESULT WINAPI IsRecommended() override { return recommended_ ? S_OK : S_FALSE; }
     HRESULT WINAPI MakeDefault(const WCHAR *) override { return S_OK; }
-    HRESULT WINAPI Invoke(tt::IUnknown *) override { return E_NOTIMPL; }
-    HRESULT WINAPI CreateInvoker(tt::IUnknown *, void **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI Invoke(tt::IUnknown *) override { return exe_.empty() ? E_FAIL : S_OK; }
+    HRESULT WINAPI CreateInvoker(tt::IUnknown *, void **pp) override
+    {
+        if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
+        *pp = nullptr;
+        auto *inv = new (std::nothrow) AssocHandlerInvokerImpl(exe_);
+        if (!inv) return E_OUTOFMEMORY;
+        *pp = static_cast<IAssocHandlerInvoker *>(inv);
+        return S_OK;
+    }
 };
 
 class EnumAssocHandlersImpl final : public tt::Com<EnumAssocHandlersImpl, IEnumAssocHandlers_u32> {

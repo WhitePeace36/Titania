@@ -4033,3 +4033,15 @@ src/ksuser.cpp            ^(mmdevapi|wave_1193_s99_media_usb_shcore)\b
 src/winusb.cpp            ^(hid|wine_impl_storage_icu_wsock_475|wave_1193_s99_media_usb_shcore)\b
 src/ninput.cpp            ^(propsys|wave_1193_s99_media_usb_shcore)\b
 src/shcore_ext.cpp        ^(p3_shell_443|wave_1193_s99_media_usb_shcore)\b
+# wave_1189: 100% Shell Objects & Property System COM closure (45 interfaces)
+tests/wave_1189_shell_com_100.c ^wave_1189_shell_com_100\b
+src/propsys.cpp           ^(propsys|wave_1189_shell_com_100)\b
+src/shelllink.cpp         ^(shelllink|shellns_590|wave_1189_shell_com_100)\b
+src/shell32_folder.cpp    ^(shellns_590|p3_shell32_444|wave_1189_shell_com_100)\b
+src/shell32_ui.cpp        ^(shell_ui_611|p3_shell32_444|wave_1189_shell_com_100)\b
+src/shell32_menu.cpp      ^(shellns_590|wave_1189_shell_com_100)\b
+src/shell32_pidl.cpp      ^(shellns_590|wave_1189_shell_com_100)\b
+src/comdlg.cpp            ^(filedlg|dialog|wave_1189_shell_com_100)\b
+src/shdocvw.cpp           ^(p2_web_436|wave_1189_shell_com_100)\b
+src/shell_ext.cpp         ^(shelldefaults|shfileop|wave_1189_shell_com_100)\b
+src/p2_launcher_ui_classes.cpp ^(p2_1_launcher_ui_classes_484|wave_1189_shell_com_100)\b

@@ -73,6 +73,8 @@ struct IObjectWithSite_ : tt::IUnknown {
 struct IContextMenuCB_ : tt::IUnknown {
     virtual HRESULT WINAPI CallBack(IShellFolder_s32 *psf, HWND hwnd, IDataObject_s32 *data, UINT msg, WPARAM w, LPARAM l) = 0;
 };
+using IContextMenuCB = IContextMenuCB_;
+TT_GUID(IID_IContextMenuCB, 0x3409e930, 0x5a39, 0x11d1, 0x83, 0xfa, 0x00, 0xa0, 0xc9, 0x0d, 0xc8, 0x49);
 typedef HRESULT (WINAPI *LPFNDFMCALLBACK_)(IShellFolder_s32 *psf, HWND hwnd, IDataObject_s32 *data, UINT msg, WPARAM w, LPARAM l);
 
 namespace {
@@ -170,6 +172,7 @@ public:
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
         if (*piid == IID_IShellExtInit_) { *out = &ext_init_; AddRef(); return S_OK; }
         if (*piid == IID_IObjectWithSite_) { *out = &object_site_; AddRef(); return S_OK; }
+        if (*piid == IID_IContextMenuCB && cb_obj_) { *out = cb_obj_; cb_obj_->AddRef(); return S_OK; }
         return qi(*piid, out, { &IID_IContextMenu_, &IID_IContextMenu2_, &IID_IContextMenu3_ });
     }
 
