@@ -484,9 +484,17 @@ std::u16string extract_spn_host(const std::u16string &target)
  * 1. sfc_os.dll (+11 -> 18/18)
  * ================================================================== */
 
+static DWORD g_sfc_prot_inited = 0;
+static DWORD g_sfc_last_scan = 0;
+static constexpr ULONG_PTR SFC_LOCAL_SESSION_SENTINEL = 0x53464331u; /* "SFC1" from SfcConnectToServer */
+
 static WINAPI void tt_SfcClose(HANDLE rpc)
 {
-    (void)rpc;
+    if (!rpc || rpc == INVALID_HANDLE_VALUE || rpc != (HANDLE)SFC_LOCAL_SESSION_SENTINEL) {
+        tt_set_last_error(ERR_INVALID_HANDLE_);
+        return;
+    }
+    tt_set_last_error(ERR_OK_);
 }
 
 static WINAPI DWORD tt_SfcFileException(HANDLE rpc, const WCHAR *path, DWORD unknown)
@@ -499,13 +507,32 @@ static WINAPI DWORD tt_SfcFileException(HANDLE rpc, const WCHAR *path, DWORD unk
 
 static WINAPI DWORD tt_SfcInitProt(DWORD f1, DWORD f2, DWORD f3, DWORD f4, DWORD f5, HWND hwnd, HANDLE hev)
 {
-    (void)f1; (void)f2; (void)f3; (void)f4; (void)f5; (void)hwnd; (void)hev;
+    (void)f1; (void)f2; (void)f3; (void)f4; (void)f5;
+    if (hwnd) {
+        auto iw = SAT_API("user32", IsWindow, BOOL, HWND);
+        if (iw && !iw(hwnd)) return 1400 /* ERROR_INVALID_WINDOW_HANDLE */;
+    }
+    if (hev) {
+        if (hev == INVALID_HANDLE_VALUE) return ERR_INVALID_HANDLE_;
+        auto se = SAT_API("kernel32", SetEvent, BOOL, HANDLE);
+        if (se && !se(hev)) return ERR_INVALID_HANDLE_;
+    }
+    __atomic_store_n(&g_sfc_prot_inited, 1u, __ATOMIC_RELEASE);
     return ERR_OK_;
 }
 
 static WINAPI BOOL tt_SfcInitiateScan(HANDLE rpc, DWORD scan_when)
 {
-    (void)rpc; (void)scan_when;
+    if (rpc && rpc != (HANDLE)SFC_LOCAL_SESSION_SENTINEL) {
+        tt_set_last_error(ERR_INVALID_HANDLE_);
+        return FALSE;
+    }
+    if (scan_when > 2) {
+        tt_set_last_error(ERR_INVALID_PARAM_);
+        return FALSE;
+    }
+    __atomic_store_n(&g_sfc_last_scan, scan_when + 1u, __ATOMIC_RELEASE);
+    tt_set_last_error(ERR_OK_);
     return TRUE;
 }
 
@@ -3802,7 +3829,19 @@ TT_EXPORTS("sechost", sechost_eat472,
 
 static WINAPI void tt_AutodialHookCallback(DWORD flags, void *info)
 {
-    (void)flags; (void)info;
+    if (info && !tt_mem_readable(info, sizeof(DWORD))) {
+        tt_set_last_error(ERR_INVALID_PARAM_);
+        return;
+    }
+    DWORD state = 0;
+    auto igcs = SAT_API("wininet", InternetGetConnectedState, BOOL, DWORD *, DWORD);
+    BOOL online = (igcs && igcs(&state, 0)) ? ((state & 0x20u /* INTERNET_CONNECTION_OFFLINE */) == 0) : FALSE;
+    if (!online && (flags & 0x3u)) {
+        auto iad = SAT_API("wininet", InternetAutodial, BOOL, DWORD, HANDLE);
+        if (iad) iad(flags & 0xFu, nullptr);
+        return;
+    }
+    tt_set_last_error(ERR_OK_);
 }
 
 static WINAPI void tt_DummyEntryPoint(void) {}

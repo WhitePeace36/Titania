@@ -3821,3 +3821,7 @@ src/mfsinks.cpp           ^wave_1169_audio_pw_mf_deadlocks\b
 src/mfsource.cpp          ^wave_1169_audio_pw_mf_deadlocks\b
 src/mfwriter.cpp          ^wave_1169_audio_pw_mf_deadlocks\b
 src/quartz.cpp            ^wave_1169_audio_pw_mf_deadlocks\b
+# wave_1172: P3 printing (spoolss, localspl, printui), url, and sfc_os stub burn-down
+tests/wave_1172_p3_spool_url_sec.c ^wave_1172_p3_spool_url_sec\b
+src/winspool_ext.cpp      ^(printing|wave_1172_p3_spool_url_sec)\b
+src/eat_grouped_sat.cpp   ^(eat_sparse_grouped_472|wave_1172_p3_spool_url_sec)\b

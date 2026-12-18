@@ -211,6 +211,10 @@ struct spooler_state {
      * shortcut: per process (Windows keeps it in the registry, so other processes see it); persist it there
      * when a launcher's DOCUMENTDEFAULTS must reach the game. */
     std::map<tt_wstr, tt_devmodew> default_devmodes;
+    std::map<tt_wstr, tt_devmodew> user_devmodes;          /* bSetDevModePerUser / bGetDevModePerUser */
+    std::set<tt_wstr> unloaded_drivers;                    /* SplDriverUnloadComplete */
+    DWORD pnp_generation = 0;
+    DWORD logged_events = 0;
     std::set<tt_wstr> deleted_printers;                   /* key: lower_w(name) */
     std::set<tt_wstr> connected_printers;                 /* key: lower_w(name) */
 
@@ -3310,6 +3314,22 @@ static WINAPI DWORD spl_WaitForPrinterChange(HANDLE h, DWORD flags)
     if (!h) { tt_set_last_error(ERR_INVALID_HANDLE_); return 0; }
     return 0;
 }
+static DWORD ws_default_msgbox_result(DWORD type)
+{
+    /* Non-blocking default button matching MB_TYPEMASK / MB_DEFMASK so headless callers never stall. */
+    DWORD buttons = type & 0x0Fu;
+    DWORD def_idx = (type >> 8) & 0x0Fu;
+    switch (buttons) {
+    case 0: /* MB_OK */                return 1 /* IDOK */;
+    case 1: /* MB_OKCANCEL */          return def_idx == 1 ? 2 /* IDCANCEL */ : 1 /* IDOK */;
+    case 2: /* MB_ABORTRETRYIGNORE */  return def_idx == 1 ? 4 /* IDRETRY */ : (def_idx == 2 ? 5 /* IDIGNORE */ : 3 /* IDABORT */);
+    case 3: /* MB_YESNOCANCEL */       return def_idx == 1 ? 7 /* IDNO */ : (def_idx == 2 ? 2 /* IDCANCEL */ : 6 /* IDYES */);
+    case 4: /* MB_YESNO */             return def_idx == 1 ? 7 /* IDNO */ : 6 /* IDYES */;
+    case 5: /* MB_RETRYCANCEL */       return def_idx == 1 ? 2 /* IDCANCEL */ : 4 /* IDRETRY */;
+    case 6: /* MB_CANCELTRYCONTINUE */ return def_idx == 1 ? 10 /* IDTRYAGAIN */ : (def_idx == 2 ? 11 /* IDCONTINUE */ : 2 /* IDCANCEL */);
+    default:                           return 1 /* IDOK */;
+    }
+}
 static WINAPI DWORD spl_PrinterMessageBoxW(HANDLE h, DWORD err, HWND hwnd, LPWSTR text, LPWSTR caption, DWORD type)
 {
     (void)err; (void)hwnd;
@@ -3320,19 +3340,7 @@ static WINAPI DWORD spl_PrinterMessageBoxW(HANDLE h, DWORD err, HWND hwnd, LPWST
         tt_set_last_error(ERR_INVALID_PARAM_);
         return 0;
     }
-    /* Return non-blocking default button matching MB_TYPEMASK / MB_DEFMASK so headless callers never stall. */
-    DWORD buttons = type & 0x0Fu;
-    DWORD def_idx = (type >> 8) & 0x0Fu;
-    switch (buttons) {
-    case 0: /* MB_OK */               return 1 /* IDOK */;
-    case 1: /* MB_OKCANCEL */         return def_idx == 1 ? 2 /* IDCANCEL */ : 1 /* IDOK */;
-    case 2: /* MB_ABORTRETRYIGNORE */ return def_idx == 1 ? 4 /* IDRETRY */ : (def_idx == 2 ? 5 /* IDIGNORE */ : 3 /* IDABORT */);
-    case 3: /* MB_YESNOCANCEL */      return def_idx == 1 ? 7 /* IDNO */ : (def_idx == 2 ? 2 /* IDCANCEL */ : 6 /* IDYES */);
-    case 4: /* MB_YESNO */            return def_idx == 1 ? 7 /* IDNO */ : 6 /* IDYES */;
-    case 5: /* MB_RETRYCANCEL */      return def_idx == 1 ? 2 /* IDCANCEL */ : 4 /* IDRETRY */;
-    case 6: /* MB_CANCELTRYCONTINUE */return def_idx == 1 ? 10 /* IDTRYAGAIN */ : (def_idx == 2 ? 11 /* IDCONTINUE */ : 2 /* IDCANCEL */);
-    default:                          return 1 /* IDOK */;
-    }
+    return ws_default_msgbox_result(type);
 }
 static WINAPI BOOL spl_AddPerMachineConnectionW(LPCWSTR server, LPCWSTR printer, LPCWSTR print_server, LPCWSTR provider)
 {
@@ -3570,7 +3578,23 @@ static WINAPI HANDLE spl_LoadDriver(LPCWSTR file) { return (HANDLE)spl_load_driv
 static WINAPI HANDLE spl_LoadDriverFiletoConvertDevmode(LPCWSTR file) { return (HANDLE)spl_load_driver(file); }
 static WINAPI BOOL spl_UnloadDriver(HANDLE h) { return spl_refcnt_unload_driver((HMODULE)h, FALSE); }
 static WINAPI BOOL spl_UnloadDriverFile(HANDLE h) { return spl_refcnt_unload_driver((HMODULE)h, FALSE); }
-static WINAPI BOOL spl_SplDriverUnloadComplete(LPCWSTR driver_file) { (void)driver_file; return TRUE; }
+static WINAPI BOOL spl_SplDriverUnloadComplete(LPCWSTR driver_file)
+{
+    size_t len = 0;
+    if (!driver_file || !tt_safe_wcsnlen(driver_file, 32768, &len) || len == 0 || len >= 32768) {
+        tt_set_last_error(ERR_INVALID_PARAM_);
+        return FALSE;
+    }
+    tt_wstr key = lower_w(tt_wstr(driver_file, len));
+    {
+        spooler_state &s = S();
+        tt::ScopedLock g(s.mu);
+        s.unloaded_drivers.insert(key);
+    }
+    tt_ext_notify_printer_change(nullptr, 0x04000000u /* PRINTER_CHANGE_DELETE_PRINTER_DRIVER */);
+    tt_set_last_error(ERR_SUCCESS_);
+    return TRUE;
+}
 static WINAPI BOOL spl_SplStartPhase2Init(void) { ensure_spooler_defaults(); return TRUE; }
 /* the calling user's HKEY_CURRENT_USER as a key of its own (RegCloseKey); NULL with the registry's error */
 static WINAPI HANDLE spl_GetClientUserHandle(DWORD access)
@@ -3596,23 +3620,103 @@ static WINAPI BOOL spl_SetAllocFailCount(HANDLE h, DWORD num_alloc, DWORD fail_c
     __atomic_store_n(&g_spl_alloc_fail_count, fail_count, __ATOMIC_RELEASE);
     return TRUE;
 }
+extern int tt_dbg_vsnprintf(char *buf, size_t size, const char *fmt, const void *args);
 #if TT_64
-static WINAPI char *spl_pszDbgAllocMsgA(const char *fmt, ...) { (void)fmt; return nullptr; }
-static WINAPI void spl_vDbgLogError(UINT status, const char *fmt, ...) { (void)status; (void)fmt; }
+static WINAPI char *spl_pszDbgAllocMsgA(const char *fmt, ...)
 #else
-static __attribute__((cdecl)) char *spl_pszDbgAllocMsgA(const char *fmt, ...) { (void)fmt; return nullptr; }
-static __attribute__((cdecl)) void spl_vDbgLogError(UINT status, const char *fmt, ...) { (void)status; (void)fmt; }
+static __attribute__((cdecl)) char *spl_pszDbgAllocMsgA(const char *fmt, ...)
 #endif
+{
+    if (!fmt) { tt_set_last_error(ERR_INVALID_PARAM_); return nullptr; }
+    char buf[2048] = {};
+    tt_va_list ap;
+    tt_va_start(ap, fmt);
+    int r = tt_dbg_vsnprintf(buf, sizeof(buf) - 1, fmt, (const void *)ap);
+    tt_va_end(ap);
+    if (r == -3 || r == -2) { tt_set_last_error(ERR_INVALID_PARAM_); return nullptr; }
+    size_t len = (r < 0) ? (sizeof(buf) - 1) : (size_t)r;
+    buf[len] = '\0';
+    char *out = (char *)tt_DllAllocSplMem((DWORD)(len + 1));
+    if (!out) return nullptr;
+    memcpy(out, buf, len + 1);
+    return out;
+}
+#if TT_64
+static WINAPI void spl_vDbgLogError(UINT status, const char *fmt, ...)
+#else
+static __attribute__((cdecl)) void spl_vDbgLogError(UINT status, const char *fmt, ...)
+#endif
+{
+    if (!fmt) return;
+    char buf[1024] = {};
+    tt_va_list ap;
+    tt_va_start(ap, fmt);
+    int r = tt_dbg_vsnprintf(buf, sizeof(buf) - 1, fmt, (const void *)ap);
+    tt_va_end(ap);
+    if (r == -3 || r == -2) return;
+    size_t len = (r < 0) ? (sizeof(buf) - 1) : (size_t)r;
+    buf[len] = '\0';
+    TT_TRACE("spoolss[0x%08x]: %s\n", (unsigned)status, buf);
+}
 
 static WINAPI BOOL spl_CallDrvDevModeConversion(LPCWSTR driver, LPCWSTR printer, void *in_dm, void **out_dm, DWORD *out_sz, DWORD req_ver, DWORD flags)
 {
     (void)driver; (void)printer; (void)in_dm; (void)out_dm; (void)out_sz; (void)req_ver; (void)flags;
     tt_set_last_error(ERR_NOT_SUPPORTED_); return FALSE;
 }
-static WINAPI BOOL spl_CallRouterFindFirstPrinterChangeNotification(HANDLE h, DWORD flags, DWORD opts, void *opts_ptr, void *cond)
+static WINAPI DWORD spl_CallRouterFindFirstPrinterChangeNotification(HANDLE h, DWORD flags, DWORD opts, HANDLE notify, void *opts_ptr)
 {
-    (void)h; (void)flags; (void)opts; (void)opts_ptr; (void)cond;
-    tt_set_last_error(ERR_NOT_SUPPORTED_); return FALSE;
+    (void)opts;
+    bool is_srv = false;
+    tt_printer_desc d;
+    if (!tt_ws_is_valid_handle(h, &is_srv, &d, nullptr)) return ERR_INVALID_HANDLE_;
+    if (!notify || notify == INVALID_HANDLE_VALUE) {
+        tt_set_last_error(ERR_INVALID_HANDLE_);
+        return ERR_INVALID_HANDLE_;
+    }
+    if (!flags && !opts_ptr) {
+        tt_set_last_error(ERR_INVALID_PARAM_);
+        return ERR_INVALID_PARAM_;
+    }
+    if (opts_ptr) {
+        NTSTATUS st = 0;
+        if (!tt_probe_read_range(opts_ptr, sizeof(DWORD) * 3, &st)) {
+            tt_set_last_error(ERR_INVALID_PARAM_);
+            return ERR_INVALID_PARAM_;
+        }
+        DWORD ver = 0;
+        memcpy(&ver, opts_ptr, sizeof(ver));
+        if (ver != 2) {
+            tt_set_last_error(ERR_INVALID_PARAM_);
+            return ERR_INVALID_PARAM_;
+        }
+    }
+    tt::Ref ev_obj = tt::handle(notify, TT_OBJ_EVENT);
+    {
+        spooler_state &s = S();
+        tt::ScopedLock g(s.mu);
+        DWORD mask = flags ? flags : 0xFFFFFFFFu;
+        bool found = false;
+        for (auto &n : s.notifies) {
+            if (n.event == notify) {
+                if (ev_obj) {
+                    n.ev_obj = std::move(ev_obj);
+                    n.printer = d.name;
+                    n.is_server = is_srv;
+                    n.watch_flags = mask;
+                    n.pending_changes = 0;
+                } else {
+                    n.watch_flags = mask;
+                }
+                found = true;
+                break;
+            }
+        }
+        if (!found && ev_obj)
+            s.notifies.push_back(notify_entry{ notify, std::move(ev_obj), d.name, is_srv, mask, 0 });
+    }
+    tt_set_last_error(ERR_SUCCESS_);
+    return ERR_SUCCESS_;
 }
 static WINAPI BOOL spl_ClusterSplClose(HANDLE h) { return h ? TRUE : (tt_set_last_error(ERR_INVALID_HANDLE_), FALSE); }
 static WINAPI BOOL spl_ClusterSplIsAlive(HANDLE h) { return h ? TRUE : (tt_set_last_error(ERR_INVALID_HANDLE_), FALSE); }
@@ -3739,7 +3843,20 @@ static WINAPI BOOL spl_SplGetSpoolFileInfo(HANDLE hp, HANDLE hproc, DWORD lvl, L
 }
 static WINAPI BOOL spl_SplProcessPnPEvent(DWORD ev_type, DWORD cb_data, LPBYTE data)
 {
-    (void)ev_type; (void)cb_data; (void)data;
+    if (ev_type == 0) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
+    NTSTATUS st = 0;
+    if (cb_data && (!data || !tt_probe_read_range(data, cb_data, &st))) {
+        tt_set_last_error(ERR_INVALID_PARAM_);
+        return FALSE;
+    }
+    ensure_spooler_defaults();
+    {
+        spooler_state &s = S();
+        tt::ScopedLock g(s.mu);
+        s.pnp_generation++;
+    }
+    tt_ext_notify_printer_change(nullptr, 0x00000001u | 0x00000002u /* PRINTER_CHANGE_ADD_PRINTER | SET_PRINTER */);
+    tt_set_last_error(ERR_SUCCESS_);
     return TRUE;
 }
 static WINAPI BOOL spl_SplReadPrinter(HANDLE h, LPBYTE *buf, DWORD cb)
@@ -3794,20 +3911,97 @@ static WINAPI DWORD spl_UpdatePrinterRegAll(HANDLE h, LPCWSTR key, LPCWSTR val, 
 }
 static WINAPI DWORD spl_UpdatePrinterRegUser(HKEY root, LPCWSTR subkey, LPCWSTR prn, LPCWSTR val, DWORD flags)
 {
-    (void)root; (void)subkey; (void)prn; (void)val; (void)flags;
+    if (!root) return ERR_INVALID_HANDLE_;
+    size_t plen = 0;
+    if (!prn || !tt_safe_wcsnlen(prn, 32768, &plen) || plen == 0 || plen >= 32768)
+        return ERR_INVALID_PARAM_;
+    tt_wstr sk;
+    if (subkey) {
+        size_t slen = 0;
+        if (!tt_safe_wcsnlen(subkey, 32768, &slen) || slen >= 32768) return ERR_INVALID_PARAM_;
+        sk.assign(subkey, slen);
+    } else {
+        sk = w_of(u"User");
+    }
+    tt_wstr vn;
+    if (val) {
+        size_t vlen = 0;
+        if (!tt_safe_wcsnlen(val, 32768, &vlen) || vlen >= 32768) return ERR_INVALID_PARAM_;
+        vn.assign(val, vlen);
+    } else {
+        vn = w_of(u"Flags");
+    }
+    tt_wstr pname(prn, plen);
+    reg_value rv;
+    rv.type = 4 /* REG_DWORD */;
+    rv.data.resize(sizeof(DWORD));
+    memcpy(rv.data.data(), &flags, sizeof(DWORD));
+    {
+        spooler_state &s = S();
+        tt::ScopedLock g(s.mu);
+        auto &bag = s.reg[lower_w(pname)][lower_w(sk)];
+        if (bag.orig_subkey.empty()) bag.orig_subkey = sk;
+        bag.values[lower_w(vn)] = { vn, std::move(rv) };
+    }
+    tt_ext_notify_printer_change(pname.c_str(), 0x00000002u /* PRINTER_CHANGE_SET_PRINTER */);
     return ERR_SUCCESS_;
 }
 static WINAPI BOOL spl_bGetDevModePerUser(HKEY root, LPCWSTR prn, void **dm)
 {
-    (void)root; (void)prn;
     NTSTATUS st = 0;
-    if (dm && tt_probe_write_range(dm, sizeof(void *), &st)) *dm = nullptr;
-    tt_set_last_error(ERR_FILE_NOT_FOUND_);
-    return FALSE;
+    if (!dm || !tt_probe_write_range(dm, sizeof(void *), &st)) {
+        tt_set_last_error(ERR_INVALID_PARAM_);
+        return FALSE;
+    }
+    *dm = nullptr;
+    if (!root) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
+    size_t plen = 0;
+    if (!prn || !tt_safe_wcsnlen(prn, 32768, &plen) || plen == 0 || plen >= 32768) {
+        tt_set_last_error(ERR_INVALID_PARAM_);
+        return FALSE;
+    }
+    tt_wstr key = lower_w(tt_wstr(prn, plen));
+    tt_devmodew copy = {};
+    bool found = false;
+    {
+        spooler_state &s = S();
+        tt::ScopedLock g(s.mu);
+        auto it = s.user_devmodes.find(key);
+        if (it != s.user_devmodes.end()) { copy = it->second; found = true; }
+    }
+    if (!found) { tt_set_last_error(ERR_FILE_NOT_FOUND_); return FALSE; }
+    void *out = tt_DllAllocSplMem(sizeof(tt_devmodew));
+    if (!out) { tt_set_last_error(ERR_NOT_ENOUGH_MEM_); return FALSE; }
+    memcpy(out, &copy, sizeof(copy));
+    *dm = out;
+    return TRUE;
 }
 static WINAPI BOOL spl_bSetDevModePerUser(HKEY root, LPCWSTR prn, void *dm)
 {
-    (void)root; (void)prn; (void)dm;
+    if (!root) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
+    size_t plen = 0;
+    if (!prn || !tt_safe_wcsnlen(prn, 32768, &plen) || plen == 0 || plen >= 32768) {
+        tt_set_last_error(ERR_INVALID_PARAM_);
+        return FALSE;
+    }
+    tt_wstr pname(prn, plen);
+    tt_wstr key = lower_w(pname);
+    if (!dm) {
+        spooler_state &s = S();
+        tt::ScopedLock g(s.mu);
+        s.user_devmodes.erase(key);
+    } else {
+        tt_devmodew parsed = {};
+        if (!read_devmode_safe(dm, true, &parsed)) {
+            tt_set_last_error(ERR_INVALID_PARAM_);
+            return FALSE;
+        }
+        spooler_state &s = S();
+        tt::ScopedLock g(s.mu);
+        s.user_devmodes[key] = parsed;
+    }
+    tt_ext_notify_printer_change(pname.c_str(), 0x00000002u /* PRINTER_CHANGE_SET_PRINTER */);
+    tt_set_last_error(ERR_SUCCESS_);
     return TRUE;
 }
 
@@ -3883,7 +4077,21 @@ static WINAPI BOOL lspl_SplEnumPorts(LPWSTR name, DWORD lvl, LPBYTE buf, DWORD c
     (void)hs;
     return tt_EnumPortsW(name, lvl, buf, cb, need, ret);
 }
-static WINAPI BOOL lspl_SplReenumeratePorts(HANDLE hs) { (void)hs; return TRUE; }
+static WINAPI BOOL lspl_SplReenumeratePorts(HANDLE hs)
+{
+    if (!hs || hs == INVALID_HANDLE_VALUE) {
+        tt_set_last_error(ERR_INVALID_HANDLE_);
+        return FALSE;
+    }
+    {
+        spooler_state &s = S();
+        tt::ScopedLock g(s.mu);
+        s.init_defaults_locked();
+    }
+    tt_ext_notify_printer_change(nullptr, 0x00100000u /* PRINTER_CHANGE_ADD_PORT */);
+    tt_set_last_error(ERR_SUCCESS_);
+    return TRUE;
+}
 static WINAPI BOOL lspl_SplAddPrintProcessor(LPWSTR name, LPWSTR env, LPWSTR path, LPWSTR proc, HANDLE hs)
 {
     (void)hs;
@@ -3986,13 +4194,91 @@ static WINAPI BOOL lspl_SplXcvData(HANDLE h, LPCWSTR name, LPBYTE inb, DWORD cbi
 {
     return tt_XcvDataW(h, name, inb, cbin, outb, cbout, need, status);
 }
-static WINAPI void lspl_SplBroadcastChange(HANDLE h, DWORD msg, WPARAM wp, LPARAM lp) { (void)h; (void)msg; (void)wp; (void)lp; }
-static WINAPI void lspl_SplConfigChange(HANDLE h, DWORD flags) { (void)h; (void)flags; }
+static WINAPI void lspl_SplBroadcastChange(HANDLE h, DWORD msg, WPARAM wp, LPARAM lp)
+{
+    tt_printer_desc d;
+    bool is_srv = false;
+    if (h && tt_ws_is_valid_handle(h, &is_srv, &d, nullptr))
+        tt_ext_notify_printer_change(is_srv ? nullptr : d.name.c_str(), 0x00000002u /* PRINTER_CHANGE_SET_PRINTER */);
+    if (msg != 0) {
+        typedef BOOL (WINAPI *snm_t)(HWND, UINT, WPARAM, LPARAM);
+        static void *slot_;
+        auto pSnm = (snm_t)tt_cached_builtin(&slot_, "user32", "SendNotifyMessageW");
+        if (pSnm) pSnm((HWND)(ULONG_PTR)0xFFFFu /* HWND_BROADCAST */, (UINT)msg, wp, lp);
+    }
+}
+static WINAPI void lspl_SplConfigChange(HANDLE h, DWORD flags)
+{
+    bool is_srv = false;
+    tt_printer_desc d;
+    if (!tt_ws_is_valid_handle(h, &is_srv, &d, nullptr)) return;
+    tt_ext_notify_printer_change(is_srv ? nullptr : d.name.c_str(), flags ? flags : 0x00000002u /* PRINTER_CHANGE_SET_PRINTER */);
+}
 static WINAPI BOOL lspl_SplCopyFileEvent(HANDLE h, LPCWSTR key, DWORD ev) { (void)key; (void)ev; return h ? TRUE : FALSE; }
-static WINAPI BOOL lspl_SplCopyNumberOfFiles(DWORD cnt, LPCWSTR *files, LPCWSTR src, LPCWSTR dst) { (void)cnt; (void)files; (void)src; (void)dst; return TRUE; }
-static WINAPI BOOL lspl_SplDriverEvent(LPWSTR name, int ev, DWORD flags, LPARAM lp) { (void)name; (void)ev; (void)flags; (void)lp; return TRUE; }
+static WINAPI BOOL lspl_SplCopyNumberOfFiles(DWORD cnt, LPCWSTR *files, LPCWSTR src, LPCWSTR dst)
+{
+    if (cnt == 0) { tt_set_last_error(ERR_SUCCESS_); return TRUE; }
+    if (cnt > 4096 || !files || !non_empty_wstr(src) || !non_empty_wstr(dst)) {
+        tt_set_last_error(ERR_INVALID_PARAM_);
+        return FALSE;
+    }
+    NTSTATUS st = 0;
+    size_t arr_bytes = 0;
+    if (!tt::checked_mul<size_t>(cnt, sizeof(LPCWSTR), &arr_bytes) ||
+        !tt_probe_read_range(files, arr_bytes, &st)) {
+        tt_set_last_error(ERR_INVALID_PARAM_);
+        return FALSE;
+    }
+    tt_wstr sdir = read_str_arg(src, true), ddir = read_str_arg(dst, true);
+    if (sdir.empty() || ddir.empty()) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
+    if (sdir.back() != '\\' && sdir.back() != '/') sdir.push_back('\\');
+    if (ddir.back() != '\\' && ddir.back() != '/') ddir.push_back('\\');
+    UI("kernel32", CopyFileW, BOOL (WINAPI *)(LPCWSTR, LPCWSTR, BOOL));
+    if (!CopyFileW_) { tt_set_last_error(ERR_NOT_SUPPORTED_); return FALSE; }
+    for (DWORD i = 0; i < cnt; i++) {
+        size_t flen = 0;
+        LPCWSTR fname = files[i];
+        if (!fname || !tt_safe_wcsnlen(fname, 32768, &flen) || flen == 0 || flen >= 32768) {
+            tt_set_last_error(ERR_INVALID_PARAM_);
+            return FALSE;
+        }
+        tt_wstr sp = sdir + tt_wstr(fname, flen);
+        tt_wstr dp = ddir + tt_wstr(fname, flen);
+        if (!CopyFileW_(sp.c_str(), dp.c_str(), FALSE)) return FALSE;
+    }
+    return TRUE;
+}
+static WINAPI BOOL lspl_SplDriverEvent(LPWSTR name, int ev, DWORD flags, LPARAM lp)
+{
+    (void)flags; (void)lp;
+    size_t nlen = 0;
+    if (!name || !tt_safe_wcsnlen(name, 32768, &nlen) || nlen == 0 || nlen >= 32768 || ev <= 0) {
+        tt_set_last_error(ERR_INVALID_PARAM_);
+        return FALSE;
+    }
+    tt_wstr pname(name, nlen);
+    DWORD chg = 0x00000002u /* PRINTER_CHANGE_SET_PRINTER */;
+    if (ev == 1 || ev == 3) chg = 0x00000001u /* PRINTER_CHANGE_ADD_PRINTER */;
+    else if (ev == 2 || ev == 4) chg = 0x00000004u /* PRINTER_CHANGE_DELETE_PRINTER */;
+    tt_ext_notify_printer_change(pname.c_str(), chg);
+    tt_set_last_error(ERR_SUCCESS_);
+    return TRUE;
+}
 static WINAPI HMODULE lspl_SplLoadLibraryTheCopyFileModule(LPCWSTR dll) { return spl_load_driver(dll); }
-static WINAPI void lspl_PrintProcLogEvent(DWORD type, DWORD id, LPCWSTR s1, LPCWSTR s2) { (void)type; (void)id; (void)s1; (void)s2; }
+static WINAPI void lspl_PrintProcLogEvent(DWORD type, DWORD id, LPCWSTR s1, LPCWSTR s2)
+{
+    tt_wstr w1 = read_str_arg(s1, true);
+    tt_wstr w2 = read_str_arg(s2, true);
+    std::string a1 = tt_ws_to_acp(w1);
+    std::string a2 = tt_ws_to_acp(w2);
+    {
+        spooler_state &s = S();
+        tt::ScopedLock g(s.mu);
+        s.logged_events++;
+    }
+    TT_TRACE("localspl: PrintProcLogEvent type=%u id=0x%x s1='%s' s2='%s'\n",
+             (unsigned)type, (unsigned)id, a1.c_str(), a2.c_str());
+}
 
 /* ================================================================== printui extensions (+20 -> 21/21) */
 
@@ -4018,21 +4304,58 @@ static WINAPI BOOL pui_ConstructPrinterFriendlyName(LPCWSTR prn_name, LPWSTR buf
 }
 static WINAPI BOOL pui_ConnectToPrinterPropertyPage(HWND hwnd, DWORD flags)
 {
-    (void)hwnd; (void)flags;
-    tt_set_last_error(ERR_CANCELLED_); return FALSE;
+    if (flags & ~0xFFFFu) {
+        tt_set_last_error(ERR_INVALID_PARAM_);
+        return FALSE;
+    }
+    if (hwnd) {
+        typedef BOOL (WINAPI *iw_t)(HWND);
+        static void *slot_;
+        auto pIw = (iw_t)tt_cached_builtin(&slot_, "user32", "IsWindow");
+        if (pIw && !pIw(hwnd)) {
+            tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */);
+            return FALSE;
+        }
+    }
+    tt_set_last_error(ERR_CANCELLED_);
+    return FALSE;
 }
 static WINAPI LONG pui_DocumentPropertiesWrap(HWND hwnd, HANDLE h, LPWSTR dev, void *dm_out, void *dm_in, DWORD mode)
 {
     auto fn = ws_drv_fn<LONG (WINAPI *)(HWND, HANDLE, LPWSTR, void *, void *, DWORD)>("DocumentPropertiesW");
     return fn ? fn(hwnd, h, dev, dm_out, dm_in, mode) : -1;
 }
-static WINAPI DWORD pui_PnPInterface(DWORD cmd, void *ctx) { (void)cmd; (void)ctx; return ERR_NOT_SUPPORTED_; }
+static WINAPI DWORD pui_PnPInterface(DWORD cmd, void *ctx)
+{
+    NTSTATUS st = 0;
+    if (cmd == 0 || !ctx || !tt_probe_read_range(ctx, sizeof(DWORD), &st))
+        return ERR_INVALID_PARAM_;
+    ensure_spooler_defaults();
+    return ERR_NOT_SUPPORTED_;
+}
 static WINAPI BOOL pui_PrintNotifyTray_Init(void) { return TRUE; }
 static WINAPI BOOL pui_PrintNotifyTray_Exit(void) { return TRUE; }
 static WINAPI BOOL pui_PrinterPropPageProvider(void *info, void *add_fn, LPARAM lp)
 {
-    (void)info; (void)add_fn; (void)lp;
-    tt_set_last_error(ERR_NOT_SUPPORTED_); return FALSE;
+    (void)lp;
+    struct sp_psp_req_ { DWORD cbSize; DWORD PageRequested; HANDLE DeviceInfoSet; void *DeviceInfoData; };
+    NTSTATUS st = 0;
+    if (!info || !tt_probe_read_range(info, sizeof(sp_psp_req_), &st)) {
+        tt_set_last_error(ERR_INVALID_PARAM_);
+        return FALSE;
+    }
+    if (!add_fn || !tt_mem_readable(add_fn, 1)) {
+        tt_set_last_error(ERR_INVALID_PARAM_);
+        return FALSE;
+    }
+    sp_psp_req_ req = {};
+    memcpy(&req, info, sizeof(req));
+    if (req.cbSize < sizeof(sp_psp_req_) || req.PageRequested != 1 /* SPPSR_ENUM_ADV_DEVICE_PROPERTIES */) {
+        tt_set_last_error(ERR_INVALID_PARAM_);
+        return FALSE;
+    }
+    tt_set_last_error(ERR_SUCCESS_);
+    return TRUE;
 }
 static WINAPI HRESULT pui_RegisterPrintNotify(LPCWSTR prn, void *guid, void *cb, void *filter, void *opts, HANDLE *ph)
 {
@@ -4044,13 +4367,31 @@ static WINAPI HRESULT pui_RegisterPrintNotify(LPCWSTR prn, void *guid, void *cb,
 static WINAPI HRESULT pui_UnregisterPrintNotify(HANDLE h) { return h ? SPL_S_OK_ : (HRESULT)0x80070057u; }
 static WINAPI INT pui_ShowErrorMessageHR(HINSTANCE hinst, HWND hwnd, LPCWSTR title, LPCWSTR msg, HRESULT hr, UINT type)
 {
-    (void)hinst; (void)hwnd; (void)title; (void)msg; (void)hr; (void)type;
-    return 0;
+    (void)hinst;
+    if (hwnd) {
+        typedef BOOL (WINAPI *iw_t)(HWND);
+        static void *slot_;
+        auto pIw = (iw_t)tt_cached_builtin(&slot_, "user32", "IsWindow");
+        if (pIw && !pIw(hwnd)) {
+            tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */);
+            return 0;
+        }
+    }
+    size_t tlen = 0, mlen = 0;
+    if ((title && (!tt_safe_wcsnlen(title, 32768, &tlen) || tlen >= 32768)) ||
+        (msg && (!tt_safe_wcsnlen(msg, 32768, &mlen) || mlen >= 32768))) {
+        tt_set_last_error(ERR_INVALID_PARAM_);
+        return 0;
+    }
+    std::string at = title ? tt_ws_to_acp(tt_wstr(title, tlen)) : std::string();
+    std::string am = msg ? tt_ws_to_acp(tt_wstr(msg, mlen)) : std::string();
+    TT_TRACE("printui: ShowErrorMessageHR hr=0x%08x title='%s' msg='%s'\n", (unsigned)hr, at.c_str(), am.c_str());
+    return (INT)ws_default_msgbox_result(type);
 }
 static WINAPI INT pui_ShowErrorMessageSC(HINSTANCE hinst, HWND hwnd, LPCWSTR title, LPCWSTR msg, DWORD sc, UINT type)
 {
-    (void)hinst; (void)hwnd; (void)title; (void)msg; (void)sc; (void)type;
-    return 0;
+    HRESULT hr = sc ? (HRESULT)(0x80070000u | (sc & 0xFFFFu)) : 0;
+    return pui_ShowErrorMessageHR(hinst, hwnd, title, msg, hr, type);
 }
 static WINAPI BOOL pui_bFolderEnumPrinters(HANDLE hfolder, DWORD lvl, LPBYTE buf, DWORD cb, LPDWORD need, LPDWORD ret)
 {
@@ -4078,8 +4419,49 @@ static WINAPI BOOL pui_bFolderRefresh(HANDLE hfolder, BOOL *updated)
 }
 static WINAPI BOOL pui_bPrinterSetup(HWND hwnd, UINT action, UINT cch, LPWSTR name, UINT *out_cch, LPCWSTR server)
 {
-    (void)hwnd; (void)action; (void)cch; (void)name; (void)out_cch; (void)server;
-    tt_set_last_error(ERR_CANCELLED_); return FALSE;
+    NTSTATUS st = 0;
+    if (action == 0) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
+    if (hwnd) {
+        typedef BOOL (WINAPI *iw_t)(HWND);
+        static void *slot_;
+        auto pIw = (iw_t)tt_cached_builtin(&slot_, "user32", "IsWindow");
+        if (pIw && !pIw(hwnd)) {
+            tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */);
+            return FALSE;
+        }
+    }
+    if (!is_local_server(server)) { tt_set_last_error(ERR_INVALID_PRN_NAME_); return FALSE; }
+    if (out_cch && !tt_probe_write_range(out_cch, sizeof(UINT), &st)) {
+        tt_set_last_error(ERR_INVALID_PARAM_);
+        return FALSE;
+    }
+    if (cch > 0) {
+        size_t bytes = 0;
+        if (!name || !tt::checked_mul<size_t>(cch, sizeof(WCHAR), &bytes) ||
+            !tt_probe_write_range(name, bytes, &st)) {
+            tt_set_last_error(ERR_INVALID_USER_BUF_);
+            return FALSE;
+        }
+    }
+    if (action == 3 /* MSP_REMOVEPRINTER */ && name) {
+        size_t nlen = 0;
+        if (!tt_safe_wcsnlen(name, 32768, &nlen) || nlen == 0 || nlen >= 32768) {
+            tt_set_last_error(ERR_INVALID_PARAM_);
+            return FALSE;
+        }
+        tt_wstr pname(name, nlen);
+        HANDLE hp = nullptr;
+        if (!spl_OpenPrinterW(&pname[0], &hp, nullptr) || !hp) return FALSE;
+        BOOL ok = tt_DeletePrinter(hp);
+        DWORD e = tt_get_last_error();
+        spl_ClosePrinter(hp);
+        if (!ok) tt_set_last_error(e);
+        else if (out_cch) *out_cch = 0;
+        return ok;
+    }
+    if (out_cch) *out_cch = 0;
+    tt_set_last_error(ERR_CANCELLED_);
+    return FALSE;
 }
 /* the printer windows SHInvokePrinterCommand's PRINTACTION_* open on Windows (shell32 calls these); Titania keeps
  * them in shell32, so these hand the action back. A failure is in the last error (an unknown printer:
