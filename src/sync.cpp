@@ -1177,11 +1177,19 @@ static TT_AI bool obj_maybe_signaled(tt_object *o, pid_t tid)
 }
 static TT_AI bool obj_abandoned(tt_object *o) { return o->type == TT_OBJ_MUTEX && tt_mxs(o)->abandoned; }
 
+/* a no-suspend region: SuspendThread never stops a thread holding a thread's APC / owned-mutex lock
+ * (the target's own waits and every other queuer would wait for it). Uses ms_nosuspend_slow so
+ * inlining into WINAPI wait/mutex hot paths stays free of SysV calls and XMM6-15 spills. */
+static TT_AI void apc_lock(tt_thread *t) { tt_nosuspend_enter(); lk(&t->apc_lock); }
+static TT_AI void apc_unlock(tt_thread *t)
+{
+    unlk(&t->apc_lock);
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    if (--tt_nosuspend == 0 && tt_suspend_pending) ms_nosuspend_slow();
+}
 /* the thread's owned-mutex list holds a reference; guarded by t->apc_lock (pure leaf lock inside
  * tt_nosuspend) so Special User APCs running during wait_core cannot race with signallers handing
  * over a mutex on another thread */
-static TT_AI void apc_lock(tt_thread *t);
-static TT_AI void apc_unlock(tt_thread *t);
 static TT_AI void own_link(tt_thread *t, tt_object *o)
 {
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
@@ -1385,10 +1393,6 @@ static WINAPI bool signal_apply_locked(tt_object *o, tt_thread *me, DWORD *err, 
 /* ---- APCs ---- */
 /* the queue's head keeps its tail: appending is O(1) without a field in tt_thread */
 struct tt_apc { void (WINAPI *fn)(ULONG_PTR); ULONG_PTR arg; struct tt_apc *next, *tail; };
-/* a no-suspend region: SuspendThread never stops a thread holding a thread's APC lock (the target's own waits and
- * every other queuer would wait for it) */
-static TT_AI void apc_lock(tt_thread *t) { tt_nosuspend_enter(); lk(&t->apc_lock); }
-static TT_AI void apc_unlock(tt_thread *t) { unlk(&t->apc_lock); tt_nosuspend_leave(); }
 
 static WINAPI __attribute__((noinline)) void run_apc_list(tt_thread *t, struct tt_apc **slot)
 {
