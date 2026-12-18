@@ -202,6 +202,7 @@ static void test_odbc(void)
     SQLRETURN (WINAPI *p_SQLSetEnvAttr)(SQLHENV, SQLINTEGER, SQLPOINTER, SQLINTEGER) = NULL;
     SQLRETURN (WINAPI *p_SQLGetEnvAttr)(SQLHENV, SQLINTEGER, SQLPOINTER, SQLINTEGER, SQLINTEGER *) = NULL;
     SQLRETURN (WINAPI *p_SQLSetConnectAttrW)(SQLHDBC, SQLINTEGER, SQLPOINTER, SQLINTEGER) = NULL;
+    SQLRETURN (WINAPI *p_SQLSetConnectAttrA)(SQLHDBC, SQLINTEGER, SQLPOINTER, SQLINTEGER) = NULL;
     SQLRETURN (WINAPI *p_SQLGetConnectAttrW)(SQLHDBC, SQLINTEGER, SQLPOINTER, SQLINTEGER, SQLINTEGER *) = NULL;
     SQLRETURN (WINAPI *p_SQLDriversW)(SQLHENV, SQLUSMALLINT, SQLWCHAR *, SQLSMALLINT, SQLSMALLINT *, SQLWCHAR *, SQLSMALLINT, SQLSMALLINT *) = NULL;
     SQLRETURN (WINAPI *p_SQLDataSourcesW)(SQLHENV, SQLUSMALLINT, SQLWCHAR *, SQLSMALLINT, SQLSMALLINT *, SQLWCHAR *, SQLSMALLINT, SQLSMALLINT *) = NULL;
@@ -211,7 +212,7 @@ static void test_odbc(void)
     SQLRETURN (WINAPI *p_SQLGetFunctions)(SQLHDBC, SQLUSMALLINT, SQLUSMALLINT *) = NULL;
 
     { FARPROC fp = GetProcAddress(m, "SQLAllocHandle"); memcpy(&p_SQLAllocHandle, &fp, sizeof(fp)); }
-    LOAD(m, SQLFreeHandle); LOAD(m, SQLSetEnvAttr); LOAD(m, SQLGetEnvAttr); LOAD(m, SQLSetConnectAttrW);
+    LOAD(m, SQLFreeHandle); LOAD(m, SQLSetEnvAttr); LOAD(m, SQLGetEnvAttr); LOAD(m, SQLSetConnectAttrW); LOAD(m, SQLSetConnectAttrA);
     LOAD(m, SQLGetConnectAttrW); LOAD(m, SQLDriversW); LOAD(m, SQLDataSourcesW); LOAD(m, SQLGetDiagRecW);
     LOAD(m, SQLDriverConnectW); LOAD(m, SQLEndTran); LOAD(m, SQLGetFunctions);
 
@@ -260,6 +261,10 @@ static void test_odbc(void)
     CHECK(p_SQLGetDiagRecW(SQL_HANDLE_DBC, dbc, 1, st, &nat, msg, 128, &ml) == SQL_SUCCESS && wcscmp(st, L"HY024") == 0, "cursors=3 HY024");
     SQLUINTEGER uv = 0; SQLINTEGER sl = -1;
     CHECK(p_SQLGetConnectAttrW(dbc, SQL_ATTR_ODBC_CURSORS, &uv, sizeof(uv), &sl) == SQL_SUCCESS && uv == 2, "cursors still 2");
+
+    /* Unconnected SetConnectAttrA(CURRENT_CATALOG) succeeds (matches SetConnectAttrW) */
+    CHECK(p_SQLSetConnectAttrA(dbc, SQL_ATTR_CURRENT_CATALOG, (SQLPOINTER)"sw94_cat", SQL_NTS) == SQL_SUCCESS,
+          "unconn SetConnectAttrA(CURRENT_CATALOG)");
 
     /* Unconnected GetConnectAttrW(CONNECTION_DEAD / CONNECTION_TIMEOUT / CURRENT_CATALOG / 88888) -> 08003 */
     const SQLINTEGER kUnconn[] = { SQL_ATTR_CONNECTION_DEAD, SQL_ATTR_CONNECTION_TIMEOUT, SQL_ATTR_CURRENT_CATALOG, 88888 };

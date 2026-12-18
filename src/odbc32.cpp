@@ -1183,15 +1183,7 @@ static SQLRETURN sql_set_connect_attr_str(SQLHDBC ConnectionHandle, SQLINTEGER A
     if (!dbc) return SQL_INVALID_HANDLE_;
     clear_diags(dbc);
     if (!is_known_conn_attr(Attribute)) {
-        if (!dbc->connected) {
-            return push_diag(dbc, SQL_ERROR_, "08003", 0, u"[Microsoft][ODBC Driver Manager] Connection not open");
-        }
         return push_diag(dbc, SQL_ERROR_, "HY092", 0, u"[Microsoft][ODBC Driver Manager] Invalid attribute/option identifier");
-    }
-    if (!dbc->connected && (Attribute == SQL_ATTR_CONNECTION_DEAD_ ||
-                            Attribute == SQL_ATTR_CONNECTION_TIMEOUT_ ||
-                            Attribute == SQL_ATTR_CURRENT_CATALOG_)) {
-        return push_diag(dbc, SQL_ERROR_, "08003", 0, u"[Microsoft][ODBC Driver Manager] Connection not open");
     }
     if (Attribute == SQL_ATTR_CONNECTION_DEAD_) {
         return push_diag(dbc, SQL_ERROR_, "HY092", 0, u"[Microsoft][ODBC Driver Manager] Attribute is read-only");

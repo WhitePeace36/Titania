@@ -2676,10 +2676,11 @@ static void test_avifil32(void)
                             CHECK(AVIStreamLength_p(edA) == 6);
                             /* AVIStreamLengthTime = AVIStreamSampleToTime(edA, 6) at 25fps = 240ms (not clamped to dwStart=10!) */
                             CHECK(AVIStreamSampleToTime_p(edA, 6) == 240);
-                            /* Large dwScale/dwRate muldiv without u64 overflow */
+                            /* Large dwScale/dwRate muldiv without u64 overflow; Win11 clamps past dwStart+dwLength (10+6=16) */
                             esi.dwScale = 100000000; esi.dwRate = 100000000;
                             CHECK(EditStreamSetInfoW_p(edA, &esi, sizeof esi) == AVIERR_OK);
-                            CHECK(AVIStreamSampleToTime_p(edA, 500) == 500000);
+                            CHECK(AVIStreamSampleToTime_p(edA, 16) == 16000);
+                            CHECK(AVIStreamSampleToTime_p(edA, 500) == 16000);
 
                             /* C3: MAX_EDIT_SEGS cap prevents exponential OOM bomb on non-coalescing self-paste */
                             PAVISTREAM bomb = NULL;
