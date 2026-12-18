@@ -4,6 +4,7 @@
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
@@ -50,6 +51,24 @@ static BOOL WINAPI wds_test_iter_cb(const WCHAR *ev, void *pData, void *pvCtx)
     (void)ev; (void)pData; (void)pvCtx;
     g_wds_iter_hits++;
     return TRUE;
+}
+
+static void *call_msg_va(void *(WINAPI *fn)(DWORD, const char *, va_list), DWORD sev, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    void *r = fn(sev, fmt, ap);
+    va_end(ap);
+    return r;
+}
+
+static void *call_msg_vw(void *(WINAPI *fn)(DWORD, const WCHAR *, va_list), DWORD sev, const WCHAR *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    void *r = fn(sev, fmt, ap);
+    va_end(ap);
+    return r;
 }
 
 /* ================================================================ 1. wdscore.dll */
@@ -114,8 +133,8 @@ static void test_wdscore(void)
     HRESULT (WINAPI *pRegProv)(const GUID *, void *) = (HRESULT (WINAPI *)(const GUID *, void *))must_proc(m, "wdscore", "WdsLogRegisterProvider");
     HRESULT (WINAPI *pUnregProv)(const GUID *) = (HRESULT (WINAPI *)(const GUID *))must_proc(m, "wdscore", "WdsLogUnRegisterProvider");
     void *(WINAPI *pCurrentIP)(void) = (void *(WINAPI *)(void))must_proc(m, "wdscore", "CurrentIP");
-    void *(__cdecl *pMsgVA)(DWORD, const char *, ...) = (void *(__cdecl *)(DWORD, const char *, ...))must_proc(m, "wdscore", "ConstructPartialMsgVA");
-    void *(__cdecl *pMsgVW)(DWORD, const WCHAR *, ...) = (void *(__cdecl *)(DWORD, const WCHAR *, ...))must_proc(m, "wdscore", "ConstructPartialMsgVW");
+    void *(WINAPI *pMsgVA)(DWORD, const char *, va_list) = (void *(WINAPI *)(DWORD, const char *, va_list))must_proc(m, "wdscore", "ConstructPartialMsgVA");
+    void *(WINAPI *pMsgVW)(DWORD, const WCHAR *, va_list) = (void *(WINAPI *)(DWORD, const WCHAR *, va_list))must_proc(m, "wdscore", "ConstructPartialMsgVW");
     void *(__cdecl *pMsgIfA)(BOOL, DWORD, const char *, ...) = (void *(__cdecl *)(BOOL, DWORD, const char *, ...))must_proc(m, "wdscore", "ConstructPartialMsgIfA");
     BOOL (WINAPI *pSetLogA)(void *, DWORD, const char *, const char *, DWORD, const char *, void *) = (BOOL (WINAPI *)(void *, DWORD, const char *, const char *, DWORD, const char *, void *))must_proc(m, "wdscore", "WdsSetLogMessageA");
     BOOL (WINAPI *pSetLogW)(void *, DWORD, const WCHAR *, const WCHAR *, DWORD, const WCHAR *, void *) = (BOOL (WINAPI *)(void *, DWORD, const WCHAR *, const WCHAR *, DWORD, const WCHAR *, void *))must_proc(m, "wdscore", "WdsSetLogMessageW");
@@ -138,8 +157,8 @@ static void test_wdscore(void)
 
     /* Partial message construction & logging */
     CHECK(pMsgIfA(FALSE, 1, "skip %d", 1) == NULL, "ConstructPartialMsgIfA(FALSE) != NULL");
-    void *pm1 = pMsgVA(0x04000000u, "hello %d %s", 42, "wds");
-    void *pm2 = pMsgVW(0x04000000u, L"wide %u", 7u);
+    void *pm1 = call_msg_va(pMsgVA, 0x04000000u, "hello %d %s", 42, "wds");
+    void *pm2 = call_msg_vw(pMsgVW, 0x04000000u, L"wide %u", 7u);
     CHECK(pm1 != NULL && pm2 != NULL, "ConstructPartialMsgVA/VW");
     CHECK(pSetLogA(pm1, 0, "mod", "fn", 10, "f.c", pCurrentIP()) == TRUE, "WdsSetLogMessageA");
     CHECK(pSetLogW(pm2, 0, L"mod", L"fn", 20, L"f.c", pCurrentIP()) == TRUE, "WdsSetLogMessageW");
@@ -158,13 +177,11 @@ static void test_wdscore(void)
     /* Tasks */
     BOOL (WINAPI *pStartMaj)(const WCHAR *) = (BOOL (WINAPI *)(const WCHAR *))must_proc(m, "wdscore", "StartMajorTask");
     BOOL (WINAPI *pEndMaj)(void) = (BOOL (WINAPI *)(void))must_proc(m, "wdscore", "EndMajorTask");
-    BOOL (WINAPI *pGetMaj)(WCHAR *, DWORD) = (BOOL (WINAPI *)(WCHAR *, DWORD))must_proc(m, "wdscore", "GetMajorTask");
-    BOOL (WINAPI *pGetMajA)(char *, DWORD) = (BOOL (WINAPI *)(char *, DWORD))must_proc(m, "wdscore", "GetMajorTaskA");
+    const WCHAR *(WINAPI *pGetMaj)(void) = (const WCHAR *(WINAPI *)(void))must_proc(m, "wdscore", "GetMajorTask");
+    const char *(WINAPI *pGetMajA)(void) = (const char *(WINAPI *)(void))must_proc(m, "wdscore", "GetMajorTaskA");
     CHECK(pStartMaj(L"InstallOS") == TRUE, "StartMajorTask");
-    WCHAR tw[64] = {0};
-    char ta[64] = {0};
-    CHECK(pGetMaj(tw, 64) && wcscmp(tw, L"InstallOS") == 0, "GetMajorTask");
-    CHECK(pGetMajA(ta, 64) && strcmp(ta, "InstallOS") == 0, "GetMajorTaskA");
+    CHECK(wcscmp(pGetMaj(), L"InstallOS") == 0, "GetMajorTask");
+    CHECK(strcmp(pGetMajA(), "InstallOS") == 0, "GetMajorTaskA");
     CHECK(pEndMaj() == TRUE && pEndMaj() == FALSE, "EndMajorTask pop & underflow");
 
     /* Collections & pack/unpack */
@@ -173,42 +190,38 @@ static void test_wdscore(void)
     BOOL (WINAPI *pFreeData)(void *) = (BOOL (WINAPI *)(void *))must_proc(m, "wdscore", "WdsFreeData");
     void *(WINAPI *pAllocCol)(void) = (void *(WINAPI *)(void))must_proc(m, "wdscore", "WdsAllocCollection");
     BOOL (WINAPI *pFreeCol)(void *) = (BOOL (WINAPI *)(void *))must_proc(m, "wdscore", "WdsFreeCollection");
-    BOOL (WINAPI *pColAdd)(void *, const void *) = (BOOL (WINAPI *)(void *, const void *))must_proc(m, "wdscore", "WdsCollectionAddValue");
+    BOOL (WINAPI *pColAdd)(void *, const void *, DWORD) = (BOOL (WINAPI *)(void *, const void *, DWORD))must_proc(m, "wdscore", "WdsCollectionAddValue");
     BOOL (WINAPI *pColGet)(void *, DWORD, void *) = (BOOL (WINAPI *)(void *, DWORD, void *))must_proc(m, "wdscore", "WdsCollectionGetValue");
-    BOOL (WINAPI *pPack)(void *, void **, DWORD *) = (BOOL (WINAPI *)(void *, void **, DWORD *))must_proc(m, "wdscore", "WdsPackCollection");
-    BOOL (WINAPI *pUnpack)(const void *, DWORD, void **) = (BOOL (WINAPI *)(const void *, DWORD, void **))must_proc(m, "wdscore", "WdsUnpackCollection");
-    BOOL (WINAPI *pSeqFree)(void *) = (BOOL (WINAPI *)(void *))must_proc(m, "wdscore", "WdsSeqFree");
+    BOOL (WINAPI *pPack)(void *, void *) = (BOOL (WINAPI *)(void *, void *))must_proc(m, "wdscore", "WdsPackCollection");
+    void *(WINAPI *pUnpack)(const void *) = (void *(WINAPI *)(const void *))must_proc(m, "wdscore", "WdsUnpackCollection");
 
     void *col = pAllocCol();
     CHECK(col != NULL, "WdsAllocCollection");
-    WDS_DATA_TEST d1, d2, dout;
-    memset(&d1, 0, sizeof(d1)); memset(&d2, 0, sizeof(d2)); memset(&dout, 0, sizeof(dout));
+    WDS_DATA_TEST d1, d2, dpack, dout;
+    memset(&d1, 0, sizeof(d1)); memset(&d2, 0, sizeof(d2)); memset(&dpack, 0, sizeof(dpack)); memset(&dout, 0, sizeof(dout));
     CHECK(pInitU32(&d1, 0xCAFEBABEu) == TRUE, "WdsInitializeDataUInt32");
     CHECK(pInitStrW(&d2, L"TitaniaWDS") == TRUE, "WdsInitializeDataStringW");
-    CHECK(pColAdd(col, &d1) && pColAdd(col, &d2), "WdsCollectionAddValue");
-    void *packed = NULL;
-    DWORD cbPacked = 0;
-    CHECK(pPack(col, &packed, &cbPacked) && packed != NULL && cbPacked > 8, "WdsPackCollection");
-    void *col2 = NULL;
-    CHECK(pUnpack(packed, cbPacked, &col2) && col2 != NULL, "WdsUnpackCollection");
+    CHECK(pColAdd(col, &d1, 0) && pColAdd(col, &d2, 0), "WdsCollectionAddValue");
+    CHECK(pPack(col, &dpack) && dpack.dwType == 3 && dpack.cbSize > 8, "WdsPackCollection");
+    void *col2 = pUnpack(&dpack);
+    CHECK(col2 != NULL, "WdsUnpackCollection");
     CHECK(pColGet(col2, 0, &dout) && dout.dwType == 1 && dout.dwVal == 0xCAFEBABEu, "Unpacked item 0");
     CHECK(pColGet(col2, 1, &dout) && dout.dwType == 5 && wcscmp((const WCHAR *)dout.pvData, L"TitaniaWDS") == 0, "Unpacked item 1");
-    pFreeData(&dout); pFreeData(&d2);
-    CHECK(pSeqFree(packed) == TRUE, "WdsSeqFree packed");
+    pFreeData(&dout); pFreeData(&d2); pFreeData(&dpack);
     CHECK(pFreeCol(col) && pFreeCol(col2) && !pFreeCol(col2), "WdsFreeCollection");
 
     /* Blackboard */
-    void *(WINAPI *pCreateBB)(const WCHAR *, DWORD) = (void *(WINAPI *)(const WCHAR *, DWORD))must_proc(m, "wdscore", "WdsCreateBlackboard");
+    void *(WINAPI *pCreateBB)(const WCHAR *, DWORD, DWORD) = (void *(WINAPI *)(const WCHAR *, DWORD, DWORD))must_proc(m, "wdscore", "WdsCreateBlackboard");
     BOOL (WINAPI *pDestroyBB)(void *) = (BOOL (WINAPI *)(void *))must_proc(m, "wdscore", "WdsDestroyBlackboard");
     BOOL (WINAPI *pValidBB)(void *) = (BOOL (WINAPI *)(void *))must_proc(m, "wdscore", "WdsValidBlackboard");
     BOOL (WINAPI *pSetBB)(void *, const WCHAR *, const WCHAR *, const void *) = (BOOL (WINAPI *)(void *, const WCHAR *, const WCHAR *, const void *))must_proc(m, "wdscore", "WdsSetBlackboardValue");
     BOOL (WINAPI *pGetBBStrA)(void *, const WCHAR *, const WCHAR *, char *, DWORD) = (BOOL (WINAPI *)(void *, const WCHAR *, const WCHAR *, char *, DWORD))must_proc(m, "wdscore", "WdsGetBlackboardStringA");
     BOOL (WINAPI *pGetBBUint)(void *, const WCHAR *, const WCHAR *, ULONG_PTR *) = (BOOL (WINAPI *)(void *, const WCHAR *, const WCHAR *, ULONG_PTR *))must_proc(m, "wdscore", "WdsGetBlackboardUintPtr");
-    BOOL (WINAPI *pLockBB)(void *, const WCHAR *, const WCHAR *) = (BOOL (WINAPI *)(void *, const WCHAR *, const WCHAR *))must_proc(m, "wdscore", "WdsLockBlackboardValue");
+    BOOL (WINAPI *pLockBB)(void *, const WCHAR *, const WCHAR *, DWORD) = (BOOL (WINAPI *)(void *, const WCHAR *, const WCHAR *, DWORD))must_proc(m, "wdscore", "WdsLockBlackboardValue");
     BOOL (WINAPI *pDelBB)(void *, const WCHAR *, const WCHAR *) = (BOOL (WINAPI *)(void *, const WCHAR *, const WCHAR *))must_proc(m, "wdscore", "WdsDeleteBlackboardValue");
-    BOOL (WINAPI *pCopyBB)(void *, void *, const WCHAR *) = (BOOL (WINAPI *)(void *, void *, const WCHAR *))must_proc(m, "wdscore", "WdsCopyBlackboardItems");
+    BOOL (WINAPI *pCopyBB)(void *, void *, const WCHAR *, DWORD) = (BOOL (WINAPI *)(void *, void *, const WCHAR *, DWORD))must_proc(m, "wdscore", "WdsCopyBlackboardItems");
 
-    void *bb1 = pCreateBB(NULL, 0), *bb2 = pCreateBB(NULL, 0);
+    void *bb1 = pCreateBB(NULL, 0, 0), *bb2 = pCreateBB(NULL, 0, 0);
     CHECK(pValidBB(bb1) && pValidBB(bb2), "WdsCreateBlackboard");
     CHECK(pInitStrW(&d2, L"SetupVal") && pSetBB(bb1, L"NS", L"Key1", &d2), "WdsSetBlackboardValue str");
     pFreeData(&d2);
@@ -217,32 +230,32 @@ static void test_wdscore(void)
     ULONG_PTR bb_u = 0;
     CHECK(pGetBBStrA(bb1, L"ns", L"key1", bb_s, 64) && strcmp(bb_s, "SetupVal") == 0, "WdsGetBlackboardStringA case-insensitive");
     CHECK(pGetBBUint(bb1, L"NS", L"Num1", &bb_u) && bb_u == 0xCAFEBABEu, "WdsGetBlackboardUintPtr");
-    CHECK(pLockBB(bb1, L"NS", L"Num1") == TRUE, "WdsLockBlackboardValue");
+    CHECK(pLockBB(bb1, L"NS", L"Num1", 0) == TRUE, "WdsLockBlackboardValue");
     CHECK(pDelBB(bb1, L"NS", L"Num1") == FALSE, "Locked BB value rejects delete");
-    CHECK(pCopyBB(bb1, bb2, L"NS") == TRUE, "WdsCopyBlackboardItems");
+    CHECK(pCopyBB(bb1, bb2, L"NS", 0) == TRUE, "WdsCopyBlackboardItems");
     bb_u = 0;
     CHECK(pGetBBUint(bb2, L"NS", L"Num1", &bb_u) && bb_u == 0xCAFEBABEu, "Copied BB item");
     CHECK(pDestroyBB(bb1) && !pValidBB(bb1) && pDestroyBB(bb2), "WdsDestroyBlackboard");
 
     /* Pub/Sub & work queue */
-    BOOL (WINAPI *pWdsInit)(const WCHAR *, DWORD, void *) = (BOOL (WINAPI *)(const WCHAR *, DWORD, void *))must_proc(m, "wdscore", "WdsInitialize");
+    BOOL (WINAPI *pWdsInit)(const WCHAR *, DWORD, const WCHAR *, const WCHAR *, void *, void *, void *) = (BOOL (WINAPI *)(const WCHAR *, DWORD, const WCHAR *, const WCHAR *, void *, void *, void *))must_proc(m, "wdscore", "WdsInitialize");
     BOOL (WINAPI *pWdsTerm)(void) = (BOOL (WINAPI *)(void))must_proc(m, "wdscore", "WdsTerminate");
-    ULONG_PTR (WINAPI *pSub)(DWORD, const WCHAR *, DWORD, void *, void *, DWORD) = (ULONG_PTR (WINAPI *)(DWORD, const WCHAR *, DWORD, void *, void *, DWORD))must_proc(m, "wdscore", "WdsSubscribeEx");
+    ULONG_PTR (WINAPI *pSub)(DWORD, const WCHAR *, DWORD, void *, void *) = (ULONG_PTR (WINAPI *)(DWORD, const WCHAR *, DWORD, void *, void *))must_proc(m, "wdscore", "WdsSubscribeEx");
     BOOL (WINAPI *pUnsub)(ULONG_PTR) = (BOOL (WINAPI *)(ULONG_PTR))must_proc(m, "wdscore", "WdsUnsubscribe");
-    BOOL (WINAPI *pPub)(const WCHAR *, const void *) = (BOOL (WINAPI *)(const WCHAR *, const void *))must_proc(m, "wdscore", "WdsPublish");
+    BOOL (WINAPI *pPub)(const WCHAR *, const void *, DWORD, DWORD, DWORD, DWORD) = (BOOL (WINAPI *)(const WCHAR *, const void *, DWORD, DWORD, DWORD, DWORD))must_proc(m, "wdscore", "WdsPublish");
     BOOL (WINAPI *pPubImm)(DWORD, const WCHAR *, const void *, DWORD, DWORD *) = (BOOL (WINAPI *)(DWORD, const WCHAR *, const void *, DWORD, DWORD *))must_proc(m, "wdscore", "WdsPublishImmediateEx");
-    BOOL (WINAPI *pExecQ)(void) = (BOOL (WINAPI *)(void))must_proc(m, "wdscore", "WdsExecuteWorkQueue");
-    BOOL (WINAPI *pPubOff)(const WCHAR *, const void *, DWORD) = (BOOL (WINAPI *)(const WCHAR *, const void *, DWORD))must_proc(m, "wdscore", "WdsPublishOffline");
-    BOOL (WINAPI *pIterOff)(void *, void *) = (BOOL (WINAPI *)(void *, void *))must_proc(m, "wdscore", "WdsIterateOfflineQueue");
+    BOOL (WINAPI *pExecQ)(DWORD, DWORD, DWORD, void *, void *, void *) = (BOOL (WINAPI *)(DWORD, DWORD, DWORD, void *, void *, void *))must_proc(m, "wdscore", "WdsExecuteWorkQueue");
+    BOOL (WINAPI *pPubOff)(const WCHAR *, const void *, DWORD, DWORD, DWORD, DWORD) = (BOOL (WINAPI *)(const WCHAR *, const void *, DWORD, DWORD, DWORD, DWORD))must_proc(m, "wdscore", "WdsPublishOffline");
+    BOOL (WINAPI *pIterOff)(DWORD, const WCHAR *, void *, void *, DWORD, void *, void *) = (BOOL (WINAPI *)(DWORD, const WCHAR *, void *, void *, DWORD, void *, void *))must_proc(m, "wdscore", "WdsIterateOfflineQueue");
 
-    CHECK(pWdsInit(NULL, 0, NULL) == TRUE, "WdsInitialize");
+    CHECK(pWdsInit(NULL, 0, NULL, NULL, NULL, NULL, NULL) == TRUE, "WdsInitialize");
     int ctx_hits = 0;
-    ULONG_PTR cookie = pSub(0, L"OnBoot", 1, (void *)wds_test_sub_cb, &ctx_hits, 0);
+    ULONG_PTR cookie = pSub(0, L"OnBoot", 1, (void *)wds_test_sub_cb, &ctx_hits);
     CHECK(cookie != 0, "WdsSubscribeEx");
     DWORD imm_rc = 0;
     CHECK(pPubImm(0, L"OnBoot", &d1, 0, &imm_rc) && imm_rc == 0x1234u && g_wds_cb_hits == 1 && g_wds_cb_last_u32 == 0xCAFEBABEu, "WdsPublishImmediateEx");
-    CHECK(pPub(L"OnBoot", &d1) && pExecQ() && g_wds_cb_hits == 2 && ctx_hits == 2, "WdsPublish + WdsExecuteWorkQueue");
-    CHECK(pPubOff(L"OffEv", &d1, 0) && pIterOff((void *)wds_test_iter_cb, NULL) && g_wds_iter_hits == 1, "WdsPublishOffline + WdsIterateOfflineQueue");
+    CHECK(pPub(L"OnBoot", &d1, 0, 0, 0, 0) && pExecQ(0, 0, 0, NULL, NULL, NULL) && g_wds_cb_hits == 2 && ctx_hits == 2, "WdsPublish + WdsExecuteWorkQueue");
+    CHECK(pPubOff(L"OffEv", &d1, 0, 0, 0, 0) && pIterOff(0, NULL, (void *)wds_test_iter_cb, NULL, 0, NULL, NULL) && g_wds_iter_hits == 1, "WdsPublishOffline + WdsIterateOfflineQueue");
     CHECK(pUnsub(cookie) && !pUnsub(cookie), "WdsUnsubscribe");
     CHECK(pWdsTerm() == TRUE && pSetupLogDestroy() == TRUE, "WdsTerminate + WdsSetupLogDestroy");
 }
@@ -406,17 +419,17 @@ static void test_feclient(void)
     BOOL (WINAPI *pStat)(const WCHAR *, DWORD *) = (BOOL (WINAPI *)(const WCHAR *, DWORD *))must_proc(m, "feclient", "EfsClientFileEncryptionStatus");
     DWORD (WINAPI *pOpenRaw)(const WCHAR *, ULONG, void **) = (DWORD (WINAPI *)(const WCHAR *, ULONG, void **))must_proc(m, "feclient", "EfsClientOpenFileRaw");
     DWORD (WINAPI *pReadRaw)(void *, void *, void *) = (DWORD (WINAPI *)(void *, void *, void *))must_proc(m, "feclient", "EfsClientReadFileRaw");
-    DWORD (WINAPI *pWriteHdrRaw)(void *, void *, void *, const void *, ULONG) = (DWORD (WINAPI *)(void *, void *, void *, const void *, ULONG))must_proc(m, "feclient", "EfsClientWriteFileWithHeaderRaw");
+    DWORD (WINAPI *pWriteHdrRaw)(void *, void *, void *, const void *, ULONG, ULONG, ULONG, ULONG) = (DWORD (WINAPI *)(void *, void *, void *, const void *, ULONG, ULONG, ULONG, ULONG))must_proc(m, "feclient", "EfsClientWriteFileWithHeaderRaw");
     void (WINAPI *pCloseRaw)(void *) = (void (WINAPI *)(void *))must_proc(m, "feclient", "EfsClientCloseFileRaw");
     DWORD (WINAPI *pQryProt)(const WCHAR *, void **) = (DWORD (WINAPI *)(const WCHAR *, void **))must_proc(m, "feclient", "EfsClientQueryProtectors");
-    HRESULT (WINAPI *pCredCreate)(DWORD, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *) = (HRESULT (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *))must_proc(m, "feclient", "EdpCredentialCreate");
+    HRESULT (WINAPI *pCredCreate)(DWORD, const WCHAR *, const WCHAR *, const WCHAR *) = (HRESULT (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, const WCHAR *))must_proc(m, "feclient", "EdpCredentialCreate");
     HRESULT (WINAPI *pCredExists)(DWORD, const WCHAR *, const WCHAR *, BOOL *) = (HRESULT (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, BOOL *))must_proc(m, "feclient", "EdpCredentialExists");
     HRESULT (WINAPI *pCredQuery)(DWORD, const WCHAR *, const WCHAR *, WCHAR **) = (HRESULT (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, WCHAR **))must_proc(m, "feclient", "EdpCredentialQuery");
-    HRESULT (WINAPI *pCredDel)(DWORD, const WCHAR *, const WCHAR *) = (HRESULT (WINAPI *)(DWORD, const WCHAR *, const WCHAR *))must_proc(m, "feclient", "EdpCredentialDelete");
+    HRESULT (WINAPI *pCredDel)(DWORD, const WCHAR *, const WCHAR *, const WCHAR *, DWORD) = (HRESULT (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, const WCHAR *, DWORD))must_proc(m, "feclient", "EdpCredentialDelete");
     void (WINAPI *pEdpFree)(void *) = (void (WINAPI *)(void *))must_proc(m, "feclient", "EdpFree");
-    HRESULT (WINAPI *pCont)(const WCHAR *, const WCHAR *, DWORD) = (HRESULT (WINAPI *)(const WCHAR *, const WCHAR *, DWORD))must_proc(m, "feclient", "EdpContainerizeFile");
+    HRESULT (WINAPI *pCont)(const WCHAR *, const WCHAR *, DWORD, void *, void *) = (HRESULT (WINAPI *)(const WCHAR *, const WCHAR *, DWORD, void *, void *))must_proc(m, "feclient", "EdpContainerizeFile");
     HRESULT (WINAPI *pGetCont)(const WCHAR *, WCHAR **) = (HRESULT (WINAPI *)(const WCHAR *, WCHAR **))must_proc(m, "feclient", "EdpGetContainerIdentity");
-    HRESULT (WINAPI *pDecont)(const WCHAR *, DWORD) = (HRESULT (WINAPI *)(const WCHAR *, DWORD))must_proc(m, "feclient", "EdpDecontainerizeFile");
+    HRESULT (WINAPI *pDecont)(const WCHAR *, DWORD, void *) = (HRESULT (WINAPI *)(const WCHAR *, DWORD, void *))must_proc(m, "feclient", "EdpDecontainerizeFile");
 
     void *disp = NULL;
     CHECK(pInit(0, &disp) == FALSE && disp == NULL, "FeClientInitialize(0) fails");
@@ -441,7 +454,7 @@ static void test_feclient(void)
     const BYTE hdr[] = "HDR:";
     const BYTE body[] = "EFS_RAW_PAYLOAD_1215";
     FE_IMPORT_STATE ist = { body, (ULONG)(sizeof(body) - 1), 0 };
-    CHECK(pWriteHdrRaw((void *)fe_test_import_cb, &ist, ctx, hdr, 4) == 0, "EfsClientWriteFileWithHeaderRaw");
+    CHECK(pWriteHdrRaw((void *)fe_test_import_cb, &ist, ctx, hdr, 4, 0, 0, 0) == 0, "EfsClientWriteFileWithHeaderRaw");
     pCloseRaw(ctx);
 
     ctx = NULL;
@@ -455,17 +468,17 @@ static void test_feclient(void)
     /* EDP credentials & file containerization */
     BOOL ex = FALSE;
     WCHAR *outW = NULL;
-    CHECK(pCredCreate(1, L"user@corp", L"corp.com", L"pw", L"cred_main") == S_OK, "EdpCredentialCreate");
+    CHECK(pCredCreate(1, L"user@corp", L"corp.com", L"cred_main") == S_OK, "EdpCredentialCreate");
     CHECK(pCredExists(1, L"USER@CORP", L"CORP.COM", &ex) == S_OK && ex == TRUE, "EdpCredentialExists");
     CHECK(pCredQuery(1, L"user@corp", L"corp.com", &outW) == S_OK && outW && wcscmp(outW, L"cred_main") == 0, "EdpCredentialQuery");
     pEdpFree(outW);
-    CHECK(pCredDel(1, L"user@corp", L"corp.com") == S_OK, "EdpCredentialDelete");
+    CHECK(pCredDel(1, L"user@corp", L"corp.com", NULL, 0) == S_OK, "EdpCredentialDelete");
 
-    CHECK(pCont(tmpFile, L"corp.com", 0) == S_OK, "EdpContainerizeFile");
+    CHECK(pCont(tmpFile, L"corp.com", 0, NULL, NULL) == S_OK, "EdpContainerizeFile");
     outW = NULL;
     CHECK(pGetCont(tmpFile, &outW) == S_OK && outW && wcscmp(outW, L"corp.com") == 0, "EdpGetContainerIdentity");
     pEdpFree(outW);
-    CHECK(pDecont(tmpFile, 0) == S_OK, "EdpDecontainerizeFile");
+    CHECK(pDecont(tmpFile, 0, NULL) == S_OK, "EdpDecontainerizeFile");
     CHECK(pGetCont(tmpFile, &outW) == (HRESULT)0x80071777u && outW == NULL, "EdpGetContainerIdentity after decontainerize");
 
     DeleteFileW(tmpFile);
