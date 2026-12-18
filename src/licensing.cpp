@@ -142,6 +142,7 @@ constexpr HRESULT SL_E_VALUE_NOT_FOUND            = (HRESULT)0xC004F012;
 constexpr HRESULT SL_E_RIGHT_NOT_GRANTED          = (HRESULT)0xC004F013;
 constexpr HRESULT SL_E_PKEY_NOT_INSTALLED         = (HRESULT)0xC004F014;
 constexpr HRESULT SL_E_PRODUCT_SKU_NOT_INSTALLED  = (HRESULT)0xC004F015;
+constexpr HRESULT SL_E_NOT_SUPPORTED              = (HRESULT)0xC004F016;
 constexpr HRESULT SL_E_DATATYPE_MISMATCHED        = (HRESULT)0xC004F01E;
 constexpr HRESULT SL_E_REARM_COUNT_EXCEEDED       = (HRESULT)0xC004D307;
 constexpr HRESULT SL_HRESULT_INVALID_HANDLE       = (HRESULT)0x80070006;
@@ -229,6 +230,7 @@ struct SLPluginEntry {
 pthread_mutex_t sl_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_mutex_t sl_ev_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_set<uintptr_t> sl_handles;
+std::unordered_set<uintptr_t> sl_consumed_handles;
 uint32_t sl_next_id = 1;
 
 std::unordered_map<GUID, SLLicenseEntry, GuidHash> sl_licenses;
@@ -516,11 +518,13 @@ static WINAPI HRESULT tt_SLOpen(HSLC *phSLC)
 
 static WINAPI HRESULT tt_SLClose(HSLC hSLC)
 {
-    if (!hSLC) return E_INVALIDARG;
+    /* Win11 26100: SLClose(NULL) is a no-op returning S_OK on both slc.dll and sppc.dll. */
+    if (!hSLC) return S_OK;
     std::vector<HANDLE> to_close;
     pthread_mutex_lock(&sl_lock);
     size_t erased = sl_handles.erase((uintptr_t)hSLC);
     if (erased) {
+        sl_consumed_handles.erase((uintptr_t)hSLC);
         sl_auth_data.erase((uintptr_t)hSLC);
         for (auto it = sl_events.begin(); it != sl_events.end(); ) {
             if (it->hSLC == hSLC) {
@@ -578,12 +582,28 @@ static WINAPI HRESULT tt_SLGetWindowsInformationDWORD(LPCWSTR pwszValueName, DWO
 static WINAPI HRESULT tt_SLGetPolicyInformation(HSLC hSLC, LPCWSTR pwszValueName, SLDATATYPE *peDataType, UINT *pcbValue, BYTE **ppbValue)
 {
     if (!sl_valid_handle(hSLC)) return E_INVALIDARG;
+    if (!pwszValueName || !pcbValue || !ppbValue) return E_INVALIDARG;
+    if (!tt_mem_writable(pcbValue, sizeof(UINT)) || !tt_mem_writable(ppbValue, sizeof(BYTE *))) return E_POINTER;
+    if (peDataType && !tt_mem_writable(peDataType, sizeof(SLDATATYPE))) return E_POINTER;
+    if (!probe_wstr(pwszValueName)) return E_POINTER;
+    /* Win11 26100: policy queries on an HSLC require a right consumed via SLConsumeRight. */
+    pthread_mutex_lock(&sl_lock);
+    bool granted = sl_consumed_handles.find((uintptr_t)hSLC) != sl_consumed_handles.end();
+    pthread_mutex_unlock(&sl_lock);
+    if (!granted) return SL_E_RIGHT_NOT_GRANTED;
     return tt_SLGetWindowsInformation(pwszValueName, peDataType, pcbValue, ppbValue);
 }
 
 static WINAPI HRESULT tt_SLGetPolicyInformationDWORD(HSLC hSLC, LPCWSTR pwszValueName, DWORD *pdwValue)
 {
     if (!sl_valid_handle(hSLC)) return E_INVALIDARG;
+    if (!pwszValueName || !pdwValue) return E_INVALIDARG;
+    if (!tt_mem_writable(pdwValue, sizeof(DWORD))) return E_POINTER;
+    if (!probe_wstr(pwszValueName)) return E_POINTER;
+    pthread_mutex_lock(&sl_lock);
+    bool granted = sl_consumed_handles.find((uintptr_t)hSLC) != sl_consumed_handles.end();
+    pthread_mutex_unlock(&sl_lock);
+    if (!granted) return SL_E_RIGHT_NOT_GRANTED;
     return tt_SLGetWindowsInformationDWORD(pwszValueName, pdwValue);
 }
 
@@ -608,7 +628,7 @@ static WINAPI HRESULT tt_SLGetLicensingStatusInformation(HSLC hSLC, const SLID *
     if (pwszRightName && !probe_wstr(pwszRightName)) return E_POINTER;
 
     if ((has_app && !(app_id == WINDOWS_APP_ID)) || (has_sku && !(sku_id == WINDOWS_PRO_SKU_ID)))
-        return SL_E_VALUE_NOT_FOUND;
+        return SL_E_PRODUCT_SKU_NOT_INSTALLED;
 
     SL_LICENSING_STATUS *st = (SL_LICENSING_STATUS *)tt_local_alloc(sizeof(SL_LICENSING_STATUS), true);
     if (!st) return E_OUTOFMEMORY;
@@ -639,7 +659,6 @@ static WINAPI HRESULT tt_SLGetApplicationInformation(HSLC hSLC, const SLID *pApp
     if (name.empty()) return E_INVALIDARG;
     if (!(app_id == WINDOWS_APP_ID)) return SL_E_VALUE_NOT_FOUND;
 
-    if (ascii_ieq(name, u"Name"))                   return sl_return_sz(u"Windows", peDataType, pcbValue, ppbValue);
     if (ascii_ieq(name, u"Description"))            return sl_return_sz(u"Windows Operating System", peDataType, pcbValue, ppbValue);
     if (ascii_ieq(name, u"Version"))                return sl_return_sz(u"10.0." TT_WIN_BUILD_U16 u"." TT_FP_U16(TT_FP_STR(TT_WIN_UBR)), peDataType, pcbValue, ppbValue);
     if (ascii_ieq(name, u"RemainingRearmCount") ||
@@ -1006,6 +1025,13 @@ static WINAPI HRESULT tt_SLGetPKeyInformation(HSLC hSLC, const SLID *pPKeyId, LP
     if (!read_wstr(pwszValueName, name)) return E_POINTER;
     if (name.empty()) return E_INVALIDARG;
 
+    /* Win11 26100: unsupported PKey property names return SL_E_NOT_SUPPORTED before PKey lookup. */
+    bool known_prop = ascii_ieq(name, u"PartialProductKey") || ascii_ieq(name, u"Channel") ||
+                      ascii_ieq(name, u"Algorithm") || ascii_ieq(name, u"Description") ||
+                      ascii_ieq(name, u"ProductKeyType") || ascii_ieq(name, u"DigitalProductId") ||
+                      ascii_ieq(name, u"DigitalProductId4");
+    if (!known_prop) return SL_E_NOT_SUPPORTED;
+
     SLPKeyEntry entry;
     bool found = false;
     pthread_mutex_lock(&sl_lock);
@@ -1105,8 +1131,12 @@ static WINAPI HRESULT tt_SLConsumeRight(HSLC hSLC, const SLID *pAppId, const SLI
     if (pwszRightName && !probe_wstr(pwszRightName)) return E_POINTER;
 
     if ((has_app && !(app_id == WINDOWS_APP_ID)) || (has_sku && !(sku_id == WINDOWS_PRO_SKU_ID)))
-        return SL_E_VALUE_NOT_FOUND;
-    return S_OK;
+        return SL_E_PRODUCT_SKU_NOT_INSTALLED;
+    pthread_mutex_lock(&sl_lock);
+    bool alive = sl_handles.find((uintptr_t)hSLC) != sl_handles.end();
+    if (alive) sl_consumed_handles.insert((uintptr_t)hSLC);
+    pthread_mutex_unlock(&sl_lock);
+    return alive ? S_OK : E_INVALIDARG;
 }
 
 static WINAPI HRESULT tt_SLConsumeWindowsRight(DWORD dwFlags)
@@ -1127,7 +1157,8 @@ static WINAPI HRESULT tt_SLGetServiceInformation(HSLC hSLC, LPCWSTR pwszValueNam
     if (!read_wstr(pwszValueName, name)) return E_POINTER;
     if (name.empty()) return E_INVALIDARG;
 
-    if (ascii_ieq(name, u"ServiceVersion"))       return sl_return_sz(u"10.0." TT_WIN_BUILD_U16 u"." TT_FP_U16(TT_FP_STR(TT_WIN_UBR)), peDataType, pcbValue, ppbValue);
+    if (ascii_ieq(name, u"Version") || ascii_ieq(name, u"ServiceVersion"))
+        return sl_return_sz(u"10.0." TT_WIN_BUILD_U16 u"." TT_FP_U16(TT_FP_STR(TT_WIN_UBR)), peDataType, pcbValue, ppbValue);
     if (ascii_ieq(name, u"ClientMachineID"))      return sl_return_sz(u"{55c92734-d682-4d71-983e-d6ec3f16059f}", peDataType, pcbValue, ppbValue);
     if (ascii_ieq(name, u"TrustedStoreId"))       return sl_return_sz(u"{4de7cb65-cdf1-4de9-8ae8-e3cce27b9f2c}", peDataType, pcbValue, ppbValue);
     if (ascii_ieq(name, u"VLActivationInterval")) return sl_return_dword(120u, peDataType, pcbValue, ppbValue);
@@ -1542,7 +1573,7 @@ static WINAPI HRESULT tt_SLGetGenuineInformation(const SLID *pAppId, LPCWSTR pws
         if (ascii_ieq(name, u"GenuineStatus"))
             return sl_return_sz(u"Genuine", peDataType, pcbValue, ppbValue);
     }
-    return SL_E_VALUE_NOT_FOUND;
+    return SL_E_NOT_SUPPORTED;
 }
 
 static WINAPI HRESULT tt_SLSetGenuineInformation(const SLID *pAppId, LPCWSTR pwszValueName,
@@ -1583,7 +1614,7 @@ static WINAPI HRESULT tt_SLIsGenuineLocalEx(const SLID *pAppId, const SLID *pSku
 
     if (!(app_id == WINDOWS_APP_ID) || (has_sku && !(sku_id == WINDOWS_PRO_SKU_ID))) {
         store_u32(pGenuineState, SL_GEN_STATE_INVALID_LICENSE);
-        return SL_E_VALUE_NOT_FOUND;
+        return SL_E_PRODUCT_SKU_NOT_INSTALLED;
     }
 
     store_u32(pGenuineState, SL_GEN_STATE_IS_GENUINE);
@@ -2492,8 +2523,41 @@ enum WLDP_EXECUTION_POLICY : DWORD {
     WLDP_EXECUTION_POLICY_REQUIRE_SANDBOX = 2,
 };
 
-constexpr HRESULT HRESULT_INSUFFICIENT_BUFFER_ = (HRESULT)0x8007007A;
 constexpr HRESULT HRESULT_NOT_FOUND_           = (HRESULT)0x80070490;
+constexpr HRESULT HRESULT_NT_INVALID_PARAM_    = (HRESULT)0xD000000D;
+constexpr DWORD   WLDP_POLICY_SETTING_AV_PERF_MODE_ = 1000u;
+
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
+
+void wldp_raise_av(ULONG_PTR is_write, const void *addr)
+{
+    ULONG_PTR info[2] = { is_write, (ULONG_PTR)addr };
+    tt_RaiseException(0xC0000005u /* STATUS_ACCESS_VIOLATION */, 0, 2, info);
+}
+
+/* Standard WLDP_HOST_* GUIDs from Windows 11 SDK wldp.h. */
+TT_GUID(WLDP_HOST_RUNDLL32_GUID,  0x9c205a39, 0x1250, 0x487d, 0xab, 0xd7, 0xe8, 0x31, 0xc6, 0x29, 0x05, 0x39);
+TT_GUID(WLDP_HOST_SVCHOST_GUID,   0x39d10d90, 0x2413, 0x4821, 0x8f, 0x2a, 0x18, 0x72, 0x5a, 0x5b, 0x26, 0x51);
+TT_GUID(WLDP_HOST_CMD_GUID,       0x5baea1d6, 0x6f1c, 0x488e, 0x84, 0x90, 0x34, 0x7f, 0xa5, 0xc5, 0x06, 0x7f);
+TT_GUID(WLDP_HOST_POWERSHELL_GUID,0x8e9aaa7c, 0x198b, 0x4879, 0xae, 0x41, 0xa5, 0x0d, 0x47, 0xad, 0x64, 0x58);
+TT_GUID(WLDP_HOST_PYTHON_GUID,    0xbfd557ef, 0x2448, 0x42ec, 0x81, 0x0b, 0x0d, 0x9f, 0x09, 0x35, 0x2d, 0x4a);
+TT_GUID(WLDP_HOST_VBA_GUID,       0xd4d44341, 0x37be, 0x4a35, 0x82, 0xb0, 0x75, 0x9f, 0x73, 0x16, 0x6f, 0x05);
+TT_GUID(WLDP_HOST_WSH_GUID,       0xd30b84c5, 0x29ce, 0x4ff3, 0x86, 0xec, 0xa3, 0x00, 0x07, 0xa8, 0x2e, 0x49);
+TT_GUID(WLDP_HOST_JS_GUID,        0x5629f0d5, 0x1cca, 0x4fed, 0xa1, 0xa3, 0x36, 0xa8, 0xc1, 0x8d, 0x74, 0xc0);
+TT_GUID(WLDP_HOST_HTML_GUID,      0xb35a71b6, 0xfe56, 0x48d6, 0x95, 0x43, 0x2d, 0xff, 0x0e, 0xcd, 0xed, 0x66);
+TT_GUID(WLDP_HOST_XML_GUID,       0x5594be58, 0xc6bf, 0x4295, 0x82, 0xf4, 0xd4, 0x94, 0xd2, 0x0e, 0x3a, 0x36);
+TT_GUID(WLDP_HOST_MSI_GUID,       0x624eb611, 0x6e7e, 0x4eec, 0x9b, 0xfe, 0xf0, 0xec, 0xdb, 0xfc, 0xf3, 0x90);
+TT_GUID(WLDP_HOST_OTHER_GUID,     0x626cbec3, 0xe1fa, 0x4227, 0x98, 0x00, 0xed, 0x21, 0x02, 0x74, 0xcf, 0x7c);
+
+bool wldp_is_known_host(const GUID &g)
+{
+    return g == WLDP_HOST_CMD_GUID || g == WLDP_HOST_POWERSHELL_GUID ||
+           g == WLDP_HOST_PYTHON_GUID || g == WLDP_HOST_VBA_GUID ||
+           g == WLDP_HOST_WSH_GUID || g == WLDP_HOST_JS_GUID ||
+           g == WLDP_HOST_HTML_GUID || g == WLDP_HOST_XML_GUID ||
+           g == WLDP_HOST_MSI_GUID || g == WLDP_HOST_OTHER_GUID ||
+           g == WLDP_HOST_RUNDLL32_GUID || g == WLDP_HOST_SVCHOST_GUID;
+}
 
 pthread_mutex_t wldp_lock = PTHREAD_MUTEX_INITIALIZER;
 DWORD g_wldp_restriction = WLDP_WINDOWS_LOCKDOWN_RESTRICTION_NONE;
@@ -2529,7 +2593,8 @@ HRESULT wldp_read_host_info(const WLDP_HOST_INFORMATION *info, WLDP_HOST_INFORMA
 
 static WINAPI HRESULT tt_WldpQueryWindowsLockdownMode(WLDP_WINDOWS_LOCKDOWN_MODE *lockdownMode)
 {
-    if (!lockdownMode) return E_INVALIDARG;
+    /* Win11 26100: dereferences output pointer without NULL check -> STATUS_ACCESS_VIOLATION. */
+    if (!lockdownMode) { wldp_raise_av(1, nullptr); return E_POINTER; }
     if (!tt_mem_writable(lockdownMode, sizeof(WLDP_WINDOWS_LOCKDOWN_MODE))) return E_POINTER;
     store_u32(lockdownMode, WLDP_WINDOWS_LOCKDOWN_MODE_UNLOCKED);
     return S_OK;
@@ -2551,7 +2616,8 @@ static WINAPI HRESULT tt_WldpGetLockdownPolicy(const WLDP_HOST_INFORMATION *host
 
 static WINAPI HRESULT tt_WldpIsDynamicCodePolicyEnabled(BOOL *isEnabled)
 {
-    if (!isEnabled) return E_INVALIDARG;
+    /* Win11 26100: dereferences output pointer without NULL check -> STATUS_ACCESS_VIOLATION. */
+    if (!isEnabled) { wldp_raise_av(1, nullptr); return E_POINTER; }
     if (!tt_mem_writable(isEnabled, sizeof(BOOL))) return E_POINTER;
     store_u32(isEnabled, FALSE);
     return S_OK;
@@ -2593,7 +2659,9 @@ static WINAPI HRESULT tt_WldpSetDynamicCodeTrust2(HANDLE fileHandle, const BYTE 
 static WINAPI HRESULT tt_WldpIsClassInApprovedList(const GUID *classId, const WLDP_HOST_INFORMATION *hostInformation,
                                                    BOOL *isApproved, ULONG reserved)
 {
-    if (!classId || !hostInformation || !isApproved || reserved != 0) return E_INVALIDARG;
+    if (!classId || !hostInformation || reserved != 0) return E_INVALIDARG;
+    /* Win11 26100: dereferences isApproved without NULL check -> STATUS_ACCESS_VIOLATION. */
+    if (!isApproved) { wldp_raise_av(1, nullptr); return E_POINTER; }
     GUID clsid = {};
     if (!read_guid(classId, &clsid)) return E_POINTER;
     WLDP_HOST_INFORMATION hi = {};
@@ -2616,7 +2684,7 @@ static WINAPI HRESULT tt_WldpIsAppApprovedByPolicy(const WCHAR *packageFamilyNam
 
 static WINAPI HRESULT tt_WldpIsProductionConfiguration(BOOL *isProduction)
 {
-    if (!isProduction) return E_INVALIDARG;
+    if (!isProduction) { wldp_raise_av(1, nullptr); return E_POINTER; }
     if (!tt_mem_writable(isProduction, sizeof(BOOL))) return E_POINTER;
     pthread_mutex_lock(&wldp_lock);
     BOOL v = g_wldp_prod_config;
@@ -2627,7 +2695,7 @@ static WINAPI HRESULT tt_WldpIsProductionConfiguration(BOOL *isProduction)
 
 static WINAPI HRESULT tt_WldpIsWcosProductionConfiguration(BOOL *isProduction)
 {
-    if (!isProduction) return E_INVALIDARG;
+    if (!isProduction) { wldp_raise_av(1, nullptr); return E_POINTER; }
     if (!tt_mem_writable(isProduction, sizeof(BOOL))) return E_POINTER;
     pthread_mutex_lock(&wldp_lock);
     BOOL v = g_wldp_wcos_prod;
@@ -2659,9 +2727,9 @@ static WINAPI HRESULT tt_WldpResetWcosProductionConfiguration(void)
 
 static WINAPI HRESULT tt_WldpQueryPolicySettingEnabled(DWORD setting, BOOL *enabled)
 {
-    (void)setting;
     if (!enabled) return E_INVALIDARG;
     if (!tt_mem_writable(enabled, sizeof(BOOL))) return E_POINTER;
+    if (setting != WLDP_POLICY_SETTING_AV_PERF_MODE_) return HRESULT_NT_INVALID_PARAM_;
     store_u32(enabled, FALSE);
     return S_OK;
 }
@@ -2777,15 +2845,19 @@ static WINAPI HRESULT tt_WldpIsDebugAllowed(const GUID *hostId, BOOL *isAllowed)
 
 static WINAPI HRESULT tt_WldpQueryDeviceSecurityInformation(WLDP_DEVICE_SECURITY_INFORMATION *info, DWORD size, DWORD *returnLength)
 {
+    if (!info && !returnLength) return E_INVALIDARG;
     if (returnLength) {
         if (!tt_mem_writable(returnLength, sizeof(DWORD))) return E_POINTER;
-        store_u32(returnLength, (DWORD)sizeof(WLDP_DEVICE_SECURITY_INFORMATION));
+        /* Win11 26100 unlocked desktop: 0 device security entries -> *returnLength = 0, S_OK. */
+        store_u32(returnLength, 0u);
     }
-    if (!info) return returnLength ? HRESULT_INSUFFICIENT_BUFFER_ : E_INVALIDARG;
-    if (size < sizeof(WLDP_DEVICE_SECURITY_INFORMATION)) return HRESULT_INSUFFICIENT_BUFFER_;
-    if (!tt_mem_writable(info, sizeof(WLDP_DEVICE_SECURITY_INFORMATION))) return E_POINTER;
-    WLDP_DEVICE_SECURITY_INFORMATION out{};
-    memcpy(info, &out, sizeof(out));
+    if (info && size > 0) {
+        if (!tt_mem_writable(info, size)) return E_POINTER;
+        if (size >= sizeof(WLDP_DEVICE_SECURITY_INFORMATION)) {
+            WLDP_DEVICE_SECURITY_INFORMATION out{};
+            memcpy(info, &out, sizeof(out));
+        }
+    }
     return S_OK;
 }
 
@@ -2811,18 +2883,18 @@ static WINAPI HRESULT tt_WldpQuerySecurityPolicy(const WLDP_UNICODE_STRING_ *pro
     if (value && cap > 0 && !tt_mem_writable(value, cap)) return E_POINTER;
     store_u32(valueType, 0);
     store_u32(valueSize, 0);
-    return HRESULT_NOT_FOUND_;
+    /* Win11 26100: kernel CI returns STATUS_INVALID_PARAMETER -> HRESULT_FROM_NT (0xD000000D). */
+    return HRESULT_NT_INVALID_PARAM_;
 }
 
 static WINAPI HRESULT tt_WldpCanExecuteBuffer(const GUID *host, DWORD options, const BYTE *buffer, ULONG bufferSize,
                                               const WCHAR *auditInfo, WLDP_EXECUTION_POLICY *result)
 {
-    (void)options;
-    if (!host || !result) return E_INVALIDARG;
-    if (bufferSize > 0 && !buffer) return E_INVALIDARG;
+    if (!host || !result || !buffer || bufferSize == 0 || (options & ~1u)) return E_INVALIDARG;
     GUID g{};
     if (!read_guid(host, &g)) return E_POINTER;
-    if (bufferSize > 0 && !tt_mem_readable(buffer, bufferSize)) return E_POINTER;
+    if (!wldp_is_known_host(g)) return E_INVALIDARG;
+    if (!tt_mem_readable(buffer, bufferSize)) return E_POINTER;
     if (auditInfo && !probe_wstr(auditInfo)) return E_POINTER;
     if (!tt_mem_writable(result, sizeof(DWORD))) return E_POINTER;
     store_u32(result, WLDP_EXECUTION_POLICY_ALLOWED);
@@ -2832,10 +2904,10 @@ static WINAPI HRESULT tt_WldpCanExecuteBuffer(const GUID *host, DWORD options, c
 static WINAPI HRESULT tt_WldpCanExecuteFile(const GUID *host, DWORD options, HANDLE fileHandle,
                                             const WCHAR *auditInfo, WLDP_EXECUTION_POLICY *result)
 {
-    (void)options;
-    if (!host || !result || !fileHandle || fileHandle == INVALID_HANDLE_VALUE) return E_INVALIDARG;
+    if (!host || !result || !fileHandle || fileHandle == INVALID_HANDLE_VALUE || (options & ~1u)) return E_INVALIDARG;
     GUID g{};
     if (!read_guid(host, &g)) return E_POINTER;
+    if (!wldp_is_known_host(g)) return E_INVALIDARG;
     if (!is_valid_file_handle(fileHandle)) return HRESULT_INVALID_HANDLE_;
     if (auditInfo && !probe_wstr(auditInfo)) return E_POINTER;
     if (!tt_mem_writable(result, sizeof(DWORD))) return E_POINTER;
@@ -2846,10 +2918,10 @@ static WINAPI HRESULT tt_WldpCanExecuteFile(const GUID *host, DWORD options, HAN
 static WINAPI HRESULT tt_WldpCanExecuteStream(const GUID *host, DWORD options, void *stream,
                                               const WCHAR *auditInfo, WLDP_EXECUTION_POLICY *result)
 {
-    (void)options;
-    if (!host || !stream || !result) return E_INVALIDARG;
+    if (!host || !stream || !result || (options & ~1u)) return E_INVALIDARG;
     GUID g{};
     if (!read_guid(host, &g)) return E_POINTER;
+    if (!wldp_is_known_host(g)) return E_INVALIDARG;
     if (!tt_mem_readable(stream, sizeof(void *))) return E_POINTER;
     if (auditInfo && !probe_wstr(auditInfo)) return E_POINTER;
     if (!tt_mem_writable(result, sizeof(DWORD))) return E_POINTER;
@@ -2865,7 +2937,7 @@ static WINAPI HRESULT tt_WldpGetApplicationSettingBoolean(const WCHAR *id, const
     if (e1 || e2) return E_INVALIDARG;
     if (!tt_mem_writable(result, sizeof(BOOL))) return E_POINTER;
     store_u32(result, FALSE);
-    return S_OK;
+    return HRESULT_NOT_FOUND_;
 }
 
 static WINAPI HRESULT tt_WldpGetApplicationSettingStringList(const WCHAR *id, const WCHAR *setting, SIZE_T dataCount,
@@ -2885,7 +2957,7 @@ static WINAPI HRESULT tt_WldpGetApplicationSettingStringList(const WCHAR *id, co
     }
     SIZE_T zero = 0;
     memcpy(requiredCount, &zero, sizeof(SIZE_T));
-    return S_OK;
+    return HRESULT_NOT_FOUND_;
 }
 
 static WINAPI HRESULT tt_WldpGetApplicationSettingStringSet(const WCHAR *id, const WCHAR *setting, SIZE_T dataCount,

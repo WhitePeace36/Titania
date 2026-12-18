@@ -19,6 +19,27 @@
 #include <stddef.h>
 #include <stdio.h>
 #include <string.h>
+#include <setjmp.h>
+
+static volatile LONG g_av_armed;
+static volatile DWORD g_av_code;
+static jmp_buf g_av_jb;
+static LONG CALLBACK lic_av_veh(EXCEPTION_POINTERS *ep)
+{
+    if (g_av_armed && ep->ExceptionRecord->ExceptionCode == STATUS_ACCESS_VIOLATION) {
+        g_av_armed = 0;
+        g_av_code = ep->ExceptionRecord->ExceptionCode;
+        longjmp(g_av_jb, 1);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+#define EXPECT_AV(expr) do { \
+    PVOID vh_ = AddVectoredExceptionHandler(1, lic_av_veh); \
+    g_av_code = 0; \
+    if (setjmp(g_av_jb) == 0) { g_av_armed = 1; (void)(expr); g_av_armed = 0; } \
+    RemoveVectoredExceptionHandler(vh_); \
+    CHECK(g_av_code == STATUS_ACCESS_VIOLATION); \
+} while (0)
 
 static int fails;
 #define CHECK(c) do { \
@@ -86,6 +107,8 @@ _Static_assert(offsetof(SL_LICENSING_STATUS_, qwValidityExpiration) == 32, "qwVa
 #define SL_E_VALUE_NOT_FOUND_            ((HRESULT)0xC004F012)
 #define SL_E_RIGHT_NOT_GRANTED_          ((HRESULT)0xC004F013)
 #define SL_E_PKEY_NOT_INSTALLED_         ((HRESULT)0xC004F014)
+#define SL_E_PRODUCT_SKU_NOT_INSTALLED_  ((HRESULT)0xC004F015)
+#define SL_E_NOT_SUPPORTED_              ((HRESULT)0xC004F016)
 #define SL_E_DATATYPE_MISMATCHED_        ((HRESULT)0xC004F01E)
 
 typedef PVOID HSLP_;
@@ -199,7 +222,7 @@ static void test_slc_sppc(void *bad)
     /* Handle open/close & validation (including cross-DLL sppc!SLOpen -> slc!SLClose) */
     CHECK(pSLOpen(NULL) == E_INVALIDARG);
     CHECK(pSLOpen((HSLC *)bad) == E_POINTER);
-    CHECK(pSLClose(NULL) == E_INVALIDARG);
+    CHECK(pSLClose(NULL) == S_OK); /* Win11 26100: SLClose(NULL) is a no-op returning S_OK */
     CHECK(pSLClose((HSLC)(uintptr_t)0xdeadbeef) == E_INVALIDARG);
 
     HSLC h1 = NULL, h2 = NULL, h3 = NULL;
@@ -330,7 +353,13 @@ static void test_slc_sppc(void *bad)
         }
     }
 
-    /* SLGetPolicyInformation / SLGetPolicyInformationDWORD handle checks */
+    /* SLGetPolicyInformation / SLGetPolicyInformationDWORD handle checks (Win11 26100: requires SLConsumeRight) */
+    CHECK(pSLGetPolInfoDW(h1, L"Kernel-ProductInfo", &dw) == SL_E_RIGHT_NOT_GRANTED_);
+    CHECK(pSLGetPolInfo(h1, L"Kernel-MUI-Language-Allowed", &dtype, &cb, &pb) == SL_E_RIGHT_NOT_GRANTED_);
+    {
+        HRESULT (WINAPI *pConsume)(HSLC, const SLID *, const SLID *, LPCWSTR, PVOID) = (void *)GetProcAddress(hslc, "SLConsumeRight");
+        CHECK(pConsume && pConsume(h1, &WINDOWS_APP_ID_, &WINDOWS_PRO_SKU_ID_, NULL, NULL) == S_OK);
+    }
     CHECK(pSLGetPolInfoDW(h1, L"Kernel-ProductInfo", &dw) == S_OK && dw == 0x30u);
     CHECK(pSLGetPolInfoDW(h2, L"Kernel-ProductInfo", &dw) == E_INVALIDARG);
     CHECK(pSLGetPolInfoDW(NULL, L"Kernel-ProductInfo", &dw) == E_INVALIDARG);
@@ -369,8 +398,8 @@ static void test_slc_sppc(void *bad)
     CHECK(ucnt == 1 && ust != NULL);
     if (ust) CHECK(LocalFree(ust) == NULL);
 
-    CHECK(pSLGetLicStatus(h1, &UNKNOWN_GUID_, NULL, NULL, &count, &st) == SL_E_VALUE_NOT_FOUND_);
-    CHECK(pSLGetLicStatus(h1, NULL, &UNKNOWN_GUID_, NULL, &count, &st) == SL_E_VALUE_NOT_FOUND_);
+    CHECK(pSLGetLicStatus(h1, &UNKNOWN_GUID_, NULL, NULL, &count, &st) == SL_E_PRODUCT_SKU_NOT_INSTALLED_);
+    CHECK(pSLGetLicStatus(h1, NULL, &UNKNOWN_GUID_, NULL, &count, &st) == SL_E_PRODUCT_SKU_NOT_INSTALLED_);
     CHECK(pSLGetLicStatus(h2, NULL, NULL, NULL, &count, &st) == E_INVALIDARG);
     CHECK(pSLGetLicStatus(NULL, NULL, NULL, NULL, &count, &st) == E_INVALIDARG);
     CHECK(pSLGetLicStatus(h1, NULL, NULL, NULL, NULL, &st) == E_INVALIDARG);
@@ -380,10 +409,11 @@ static void test_slc_sppc(void *bad)
     CHECK(pSLGetLicStatus(h1, NULL, NULL, NULL, (UINT *)bad, &st) == E_POINTER);
     CHECK(pSLGetLicStatus(h1, NULL, NULL, NULL, &count, (SL_LICENSING_STATUS_ **)bad) == E_POINTER);
 
-    /* SLGetApplicationInformation */
+    /* SLGetApplicationInformation (Win11 26100: "Name" is not an Application property) */
+    CHECK(pSLGetAppInfo(h1, &WINDOWS_APP_ID_, L"Name", &dtype, &cb, &pb) == SL_E_VALUE_NOT_FOUND_);
     pb = NULL; cb = 0; dtype = 0;
-    CHECK(pSLGetAppInfo(h1, &WINDOWS_APP_ID_, L"Name", &dtype, &cb, &pb) == S_OK);
-    CHECK(dtype == SL_DATA_SZ_ && pb != NULL && wcscmp((const WCHAR *)pb, L"Windows") == 0);
+    CHECK(pSLGetAppInfo(h1, &WINDOWS_APP_ID_, L"Description", &dtype, &cb, &pb) == S_OK);
+    CHECK(dtype == SL_DATA_SZ_ && pb != NULL);
     if (pb) CHECK(LocalFree(pb) == NULL);
 
     pb = NULL; cb = 0; dtype = 0;
@@ -700,10 +730,10 @@ static void test_wldp(void *bad)
     if (!pQueryMode || !pGetPolicy || !pIsDynEnabled || !pQueryTrust || !pSetTrust || !pIsApproved)
         return;
 
-    /* WldpQueryWindowsLockdownMode */
+    /* WldpQueryWindowsLockdownMode (Win11 26100: NULL raises AV) */
     DWORD mode = 0xdeadbeef;
     CHECK(pQueryMode(&mode) == S_OK && mode == WLDP_WINDOWS_LOCKDOWN_MODE_UNLOCKED_);
-    CHECK(pQueryMode(NULL) == E_INVALIDARG);
+    EXPECT_AV(pQueryMode(NULL));
     CHECK(pQueryMode((DWORD *)bad) == E_POINTER);
     BYTE umode[8];
     memset(umode, 0xaa, sizeof(umode));
@@ -711,10 +741,10 @@ static void test_wldp(void *bad)
     memcpy(&mode, umode + 1, sizeof(DWORD));
     CHECK(mode == WLDP_WINDOWS_LOCKDOWN_MODE_UNLOCKED_);
 
-    /* WldpIsDynamicCodePolicyEnabled */
+    /* WldpIsDynamicCodePolicyEnabled (Win11 26100: NULL raises AV) */
     BOOL enabled = TRUE;
     CHECK(pIsDynEnabled(&enabled) == S_OK && enabled == FALSE);
-    CHECK(pIsDynEnabled(NULL) == E_INVALIDARG);
+    EXPECT_AV(pIsDynEnabled(NULL));
     CHECK(pIsDynEnabled((BOOL *)bad) == E_POINTER);
 
     /* WldpGetLockdownPolicy */
@@ -797,7 +827,7 @@ static void test_wldp(void *bad)
 
     CHECK(pIsApproved(NULL, &info, &approved, 0) == E_INVALIDARG);
     CHECK(pIsApproved(&WINDOWS_APP_ID_, NULL, &approved, 0) == E_INVALIDARG);
-    CHECK(pIsApproved(&WINDOWS_APP_ID_, &info, NULL, 0) == E_INVALIDARG);
+    EXPECT_AV(pIsApproved(&WINDOWS_APP_ID_, &info, NULL, 0));
     CHECK(pIsApproved(&WINDOWS_APP_ID_, &info, &approved, 1) == E_INVALIDARG);
     CHECK(pIsApproved(&WINDOWS_APP_ID_, &bad_rev, &approved, 0) == E_INVALIDARG);
     CHECK(pIsApproved((const GUID *)bad, &info, &approved, 0) == E_POINTER);
@@ -869,9 +899,10 @@ static void test_wldp(void *bad)
 
             WLDP_DEVSEC_INFO_ dsi;
             memset(&dsi, 0xCC, sizeof(dsi));
-            DWORD ret_len = 0;
-            CHECK(pQueryDevSec(NULL, 0, &ret_len) == (HRESULT)0x8007007A && ret_len == sizeof(dsi));
-            CHECK(pQueryDevSec(&dsi, sizeof(dsi), &ret_len) == S_OK &&
+            DWORD ret_len = 99;
+            CHECK(pQueryDevSec(NULL, 0, &ret_len) == S_OK && ret_len == 0);
+            ret_len = 99;
+            CHECK(pQueryDevSec(&dsi, sizeof(dsi), &ret_len) == S_OK && ret_len == 0 &&
                   dsi.UnlockIdSize == 0 && dsi.UnlockId == NULL &&
                   dsi.ManufacturerIDLength == 0 && dsi.ManufacturerID == NULL);
 
@@ -880,23 +911,25 @@ static void test_wldp(void *bad)
             WLDP_USTR_ uk = { sizeof(kstr) - 2, sizeof(kstr), kstr };
             WLDP_USTR_ uv = { sizeof(vstr) - 2, sizeof(vstr), vstr };
             DWORD vt = 9, vsz = 0;
-            CHECK(pQuerySecPol(&up, &uk, &uv, &vt, NULL, &vsz) == (HRESULT)0x80070490);
+            CHECK(pQuerySecPol(&up, &uk, &uv, &vt, NULL, &vsz) == (HRESULT)0xD000000D);
             CHECK(pQuerySecPol(NULL, &uk, &uv, &vt, NULL, &vsz) == E_INVALIDARG);
 
+            static const GUID WLDP_HOST_PS_ = { 0x8e9aaa7c, 0x198b, 0x4879, { 0xae, 0x41, 0xa5, 0x0d, 0x47, 0xad, 0x64, 0x58 } };
             DWORD exec_pol = 0;
             BYTE script[] = "Write-Host ok";
-            CHECK(pCanExecBuf(&WINDOWS_APP_ID_, 0, script, sizeof(script), L"test.ps1", &exec_pol) == S_OK && exec_pol == 1);
-            CHECK(pCanExecBuf(&WINDOWS_APP_ID_, 0, (const BYTE *)bad, 16, NULL, &exec_pol) == E_POINTER);
+            CHECK(pCanExecBuf(&WLDP_HOST_PS_, 0, script, sizeof(script), L"test.ps1", &exec_pol) == S_OK && exec_pol == 1);
+            CHECK(pCanExecBuf(&WINDOWS_APP_ID_, 0, script, sizeof(script), L"test.ps1", &exec_pol) == E_INVALIDARG);
+            CHECK(pCanExecBuf(&WLDP_HOST_PS_, 0, (const BYTE *)bad, 16, NULL, &exec_pol) == E_POINTER);
             void *dummy_stream = (void *)&exec_pol;
             exec_pol = 0;
-            CHECK(pCanExecStream(&WINDOWS_APP_ID_, 0, dummy_stream, NULL, &exec_pol) == S_OK && exec_pol == 1);
+            CHECK(pCanExecStream(&WLDP_HOST_PS_, 0, dummy_stream, NULL, &exec_pol) == S_OK && exec_pol == 1);
 
-            b = TRUE; CHECK(pAppBool(L"App1", L"Setting1", &b) == S_OK && b == FALSE);
+            b = TRUE; CHECK(pAppBool(L"App1", L"Setting1", &b) == (HRESULT)0x80070490 && b == FALSE);
             SIZE_T req = 99;
             WCHAR list_buf[16] = { L'X', 0 };
-            CHECK(pAppList(L"App1", L"List1", 16, &req, list_buf) == S_OK && req == 0 && list_buf[0] == 0);
+            CHECK(pAppList(L"App1", L"List1", 16, &req, list_buf) == (HRESULT)0x80070490 && req == 0 && list_buf[0] == 0);
             req = 99;
-            CHECK(pAppSet(L"App1", L"Set1", 16, &req, list_buf) == S_OK && req == 0);
+            CHECK(pAppSet(L"App1", L"Set1", 16, &req, list_buf) == (HRESULT)0x80070490 && req == 0);
 
             CHECK(pIsAppApp(L"Microsoft.App_8wekyb3d8bbwe", 0x0001000200030004ULL) == S_OK);
             CHECK(pIsAppApp(NULL, 1) == E_INVALIDARG);
@@ -2163,7 +2196,7 @@ static void test_slc_sppc_extended(void *bad)
     DWORD gstate = 99;
     CHECK(pIsGenEx(&WINDOWS_APP_ID_, NULL, &gstate) == S_OK && gstate == SL_GEN_STATE_IS_GENUINE_);
     CHECK(pIsGenEx(&WINDOWS_APP_ID_, &WINDOWS_PRO_SKU_ID_, &gstate) == S_OK && gstate == SL_GEN_STATE_IS_GENUINE_);
-    CHECK(pIsGenEx(&UNKNOWN_GUID_, NULL, &gstate) == SL_E_VALUE_NOT_FOUND_ && gstate == SL_GEN_STATE_INVALID_LICENSE_);
+    CHECK(pIsGenEx(&UNKNOWN_GUID_, NULL, &gstate) == SL_E_PRODUCT_SKU_NOT_INSTALLED_ && gstate == SL_GEN_STATE_INVALID_LICENSE_);
     CHECK(pIsGenEx(NULL, NULL, &gstate) == E_INVALIDARG);
     CHECK(pIsGenEx(&WINDOWS_APP_ID_, NULL, (DWORD *)bad) == E_POINTER);
 
@@ -2191,7 +2224,7 @@ static void test_slc_sppc_extended(void *bad)
 
     CHECK(pConsumeRight(h, &WINDOWS_APP_ID_, &WINDOWS_PRO_SKU_ID_, L"msft:sl/right/run", NULL) == S_OK);
     CHECK(pConsumeRight(h, &WINDOWS_APP_ID_, NULL, NULL, (PVOID)1) == E_INVALIDARG);
-    CHECK(pConsumeRight(h, &UNKNOWN_GUID_, NULL, NULL, NULL) == SL_E_VALUE_NOT_FOUND_);
+    CHECK(pConsumeRight(h, &UNKNOWN_GUID_, NULL, NULL, NULL) == SL_E_PRODUCT_SKU_NOT_INSTALLED_);
     CHECK(pConsumeWinRight(0) == S_OK);
     CHECK(pConsumeWinRight(1) == E_INVALIDARG);
 

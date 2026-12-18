@@ -287,9 +287,270 @@ static void test_d3(void)
 
 
 /* ===== D4: sppc / slc / wldp ===== */
+#include <setjmp.h>
+
+static volatile LONG d4_av_armed;
+static volatile DWORD d4_av_code;
+static jmp_buf d4_av_jb;
+
+static LONG CALLBACK d4_av_veh(EXCEPTION_POINTERS *ep)
+{
+    if (d4_av_armed && ep->ExceptionRecord->ExceptionCode == STATUS_ACCESS_VIOLATION) {
+        d4_av_armed = 0;
+        d4_av_code = ep->ExceptionRecord->ExceptionCode;
+        longjmp(d4_av_jb, 1);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+#define D4_EXPECT_AV(expr, msg) do { \
+    PVOID vh_ = AddVectoredExceptionHandler(1, d4_av_veh); \
+    d4_av_code = 0; \
+    if (setjmp(d4_av_jb) == 0) { d4_av_armed = 1; (void)(expr); d4_av_armed = 0; } \
+    RemoveVectoredExceptionHandler(vh_); \
+    CHECK(d4_av_code == STATUS_ACCESS_VIOLATION, msg); \
+} while (0)
+
+typedef struct d4_wldp_host_ {
+    DWORD dwRevision;
+    DWORD dwHostId;
+    PCWSTR szSource;
+    HANDLE hSource;
+} d4_wldp_host;
+
+typedef struct d4_wldp_ustr_ {
+    USHORT Length;
+    USHORT MaximumLength;
+    PWSTR  Buffer;
+} d4_wldp_ustr;
+
+static void test_d4_sl_dll(const char *dll_name, int is_sppc)
+{
+    static const GUID kWinApp =
+        { 0x55c92734, 0xd682, 0x4d71, { 0x98, 0x3e, 0xd6, 0xec, 0x3f, 0x16, 0x05, 0x9f } };
+    static const GUID kDummy =
+        { 0x11223344, 0x5566, 0x7788, { 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01 } };
+
+    HMODULE m = LoadLibraryA(dll_name);
+    CHECK(m != NULL, "LoadLibrary slc/sppc");
+    if (!m) return;
+
+    HRESULT (WINAPI *pOpen)(HANDLE *) = (void *)GetProcAddress(m, "SLOpen");
+    HRESULT (WINAPI *pClose)(HANDLE) = (void *)GetProcAddress(m, "SLClose");
+    HRESULT (WINAPI *pPol)(HANDLE, LPCWSTR, DWORD *, UINT *, BYTE **) = (void *)GetProcAddress(m, "SLGetPolicyInformation");
+    HRESULT (WINAPI *pPolDW)(HANDLE, LPCWSTR, DWORD *) = (void *)GetProcAddress(m, "SLGetPolicyInformationDWORD");
+    HRESULT (WINAPI *pLicSt)(HANDLE, const GUID *, const GUID *, LPCWSTR, UINT *, void **) = (void *)GetProcAddress(m, "SLGetLicensingStatusInformation");
+    HRESULT (WINAPI *pAppInf)(HANDLE, const GUID *, LPCWSTR, DWORD *, UINT *, BYTE **) = (void *)GetProcAddress(m, "SLGetApplicationInformation");
+    HRESULT (WINAPI *pSvcInf)(HANDLE, LPCWSTR, DWORD *, UINT *, BYTE **) = (void *)GetProcAddress(m, "SLGetServiceInformation");
+    HRESULT (WINAPI *pPKeyInf)(HANDLE, const GUID *, LPCWSTR, DWORD *, UINT *, BYTE **) = (void *)GetProcAddress(m, "SLGetPKeyInformation");
+    HRESULT (WINAPI *pConsume)(HANDLE, const GUID *, const GUID *, LPCWSTR, void *) = (void *)GetProcAddress(m, "SLConsumeRight");
+    HRESULT (WINAPI *pGenInf)(const GUID *, LPCWSTR, DWORD *, UINT *, BYTE **) = (void *)GetProcAddress(m, "SLGetGenuineInformation");
+    HRESULT (WINAPI *pIsGenEx)(const GUID *, const GUID *, DWORD *) = (void *)GetProcAddress(m, "SLIsGenuineLocalEx");
+
+    CHECK(pOpen && pClose && pPol && pPolDW && pLicSt && pAppInf && pSvcInf && pPKeyInf && pConsume && pGenInf,
+          "SL core exports resolved");
+    if (!pOpen || !pClose || !pPol || !pPolDW || !pLicSt || !pAppInf || !pSvcInf || !pPKeyInf || !pConsume || !pGenInf) {
+        FreeLibrary(m);
+        return;
+    }
+
+    /* SLClose(NULL) == S_OK on Win11 26100; non-NULL bogus handle == E_INVALIDARG */
+    CHECK(pClose(NULL) == S_OK, "SLClose(NULL) == S_OK");
+    CHECK(pClose((HANDLE)(uintptr_t)0xdeadbeef) == E_INVALIDARG, "SLClose(bogus) == E_INVALIDARG");
+
+    HANDLE h = NULL;
+    CHECK(pOpen(&h) == S_OK && h != NULL, "SLOpen");
+
+    /* Before SLConsumeRight, SLGetPolicyInformation* returns SL_E_RIGHT_NOT_GRANTED (0xC004F013) */
+    DWORD dt = 0, dw = 0;
+    UINT cb = 0;
+    BYTE *pb = NULL;
+    CHECK(pPol(h, L"Kernel-ProductInfo", &dt, &cb, &pb) == (HRESULT)0xC004F013,
+          "SLGetPolicyInformation before ConsumeRight == SL_E_RIGHT_NOT_GRANTED");
+    CHECK(pPolDW(h, L"Kernel-ProductInfo", &dw) == (HRESULT)0xC004F013,
+          "SLGetPolicyInformationDWORD before ConsumeRight == SL_E_RIGHT_NOT_GRANTED");
+    CHECK(pPol(h, L"Titania-NoSuchPolicy", &dt, &cb, &pb) == (HRESULT)0xC004F013,
+          "SLGetPolicyInformation(unknown) before ConsumeRight == SL_E_RIGHT_NOT_GRANTED");
+
+    /* SLConsumeRight with unknown AppId -> SL_E_PRODUCT_SKU_NOT_INSTALLED (0xC004F015) */
+    CHECK(pConsume(h, &kDummy, NULL, L"NonExistentRight", NULL) == (HRESULT)0xC004F015,
+          "SLConsumeRight(unknown) == SL_E_PRODUCT_SKU_NOT_INSTALLED");
+    /* Failed ConsumeRight must NOT grant policy queries */
+    CHECK(pPolDW(h, L"Kernel-ProductInfo", &dw) == (HRESULT)0xC004F013,
+          "SLGetPolicyInformationDWORD still SL_E_RIGHT_NOT_GRANTED after failed ConsumeRight");
+
+    /* Successful SLConsumeRight unlocks SLGetPolicyInformation* on that HSLC */
+    CHECK(pConsume(h, &kWinApp, NULL, NULL, NULL) == S_OK, "SLConsumeRight(WinApp) == S_OK");
+    CHECK(pPolDW(h, L"Kernel-ProductInfo", &dw) == S_OK, "SLGetPolicyInformationDWORD after ConsumeRight == S_OK");
+    CHECK(pPol(h, L"Kernel-ProductInfo", &dt, &cb, &pb) == S_OK && pb != NULL,
+          "SLGetPolicyInformation after ConsumeRight == S_OK");
+    if (pb) { LocalFree(pb); pb = NULL; }
+    CHECK(pPol(h, L"Titania-NoSuchPolicy", &dt, &cb, &pb) == (HRESULT)0xC004F012,
+          "SLGetPolicyInformation(unknown) after ConsumeRight == SL_E_VALUE_NOT_FOUND");
+
+    /* SLGetLicensingStatusInformation unknown AppId -> SL_E_PRODUCT_SKU_NOT_INSTALLED (0xC004F015) */
+    UINT cnt = 0;
+    void *st = NULL;
+    CHECK(pLicSt(h, &kDummy, NULL, NULL, &cnt, &st) == (HRESULT)0xC004F015,
+          "SLGetLicensingStatusInformation(unknown) == SL_E_PRODUCT_SKU_NOT_INSTALLED");
+    CHECK(pLicSt(h, &kWinApp, NULL, NULL, &cnt, &st) == S_OK && cnt == 1 && st != NULL,
+          "SLGetLicensingStatusInformation(WinApp) == S_OK");
+    if (st) { LocalFree(st); st = NULL; }
+
+    /* SLGetApplicationInformation(WinApp, "Name") -> SL_E_VALUE_NOT_FOUND (0xC004F012) */
+    CHECK(pAppInf(h, &kWinApp, L"Name", &dt, &cb, &pb) == (HRESULT)0xC004F012,
+          "SLGetApplicationInformation(WinApp, Name) == SL_E_VALUE_NOT_FOUND");
+
+    /* SLGetServiceInformation("Version") -> S_OK */
+    pb = NULL; cb = 0; dt = 0;
+    CHECK(pSvcInf(h, L"Version", &dt, &cb, &pb) == S_OK && dt == 1 && pb != NULL,
+          "SLGetServiceInformation(Version) == S_OK");
+    if (pb) { LocalFree(pb); pb = NULL; }
+    CHECK(pSvcInf(h, L"NonExistentSvcProp", &dt, &cb, &pb) == (HRESULT)0xC004F012,
+          "SLGetServiceInformation(unknown) == SL_E_VALUE_NOT_FOUND");
+
+    /* SLGetPKeyInformation unsupported prop -> SL_E_NOT_SUPPORTED (0xC004F016); known prop + unknown pkey -> 0xC004F014 */
+    CHECK(pPKeyInf(h, &kDummy, L"Name", &dt, &cb, &pb) == (HRESULT)0xC004F016,
+          "SLGetPKeyInformation(Name) == SL_E_NOT_SUPPORTED");
+    CHECK(pPKeyInf(h, &kDummy, L"PartialProductKey", &dt, &cb, &pb) == (HRESULT)0xC004F014,
+          "SLGetPKeyInformation(PartialProductKey, unknown) == SL_E_PKEY_NOT_INSTALLED");
+
+    /* SLGetGenuineInformation unknown prop -> SL_E_NOT_SUPPORTED (0xC004F016) */
+    CHECK(pGenInf(&kDummy, L"NonExistentGenProp", &dt, &cb, &pb) == (HRESULT)0xC004F016,
+          "SLGetGenuineInformation(unknown) == SL_E_NOT_SUPPORTED");
+
+    /* SLIsGenuineLocalEx (sppc) unknown AppId -> SL_E_PRODUCT_SKU_NOT_INSTALLED (0xC004F015) */
+    if (is_sppc) {
+        DWORD gs = 99;
+        CHECK(pIsGenEx != NULL, "sppc!SLIsGenuineLocalEx resolved");
+        if (pIsGenEx) {
+            CHECK(pIsGenEx(&kDummy, NULL, &gs) == (HRESULT)0xC004F015 && gs == 1,
+                  "SLIsGenuineLocalEx(unknown) == SL_E_PRODUCT_SKU_NOT_INSTALLED");
+            CHECK(pIsGenEx(&kWinApp, NULL, &gs) == S_OK && gs == 0,
+                  "SLIsGenuineLocalEx(WinApp) == S_OK");
+        }
+    }
+
+    /* Closing h clears consumed state */
+    CHECK(pClose(h) == S_OK, "SLClose(h) == S_OK");
+    CHECK(pClose(h) == E_INVALIDARG, "SLClose(h) double close == E_INVALIDARG");
+    CHECK(pPolDW(h, L"Kernel-ProductInfo", &dw) == E_INVALIDARG, "SLGetPolicyInformationDWORD(closed) == E_INVALIDARG");
+    FreeLibrary(m);
+}
 
 static void test_d4(void)
 {
+    static const GUID kDummy =
+        { 0x11223344, 0x5566, 0x7788, { 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01 } };
+    static const GUID kHostPS =
+        { 0x8e9aaa7c, 0x198b, 0x4879, { 0xae, 0x41, 0xa5, 0x0d, 0x47, 0xad, 0x64, 0x58 } };
+    static const GUID kHostOther =
+        { 0x626cbec3, 0xe1fa, 0x4227, { 0x98, 0x00, 0xed, 0x21, 0x02, 0x74, 0xcf, 0x7c } };
+
+    test_d4_sl_dll("slc.dll", 0);
+    test_d4_sl_dll("sppc.dll", 1);
+
+    HMODULE mw = LoadLibraryA("wldp.dll");
+    CHECK(mw != NULL, "LoadLibrary wldp.dll");
+    if (!mw) return;
+
+    HRESULT (WINAPI *pGetLP)(const d4_wldp_host *, DWORD *, DWORD) = (void *)GetProcAddress(mw, "WldpGetLockdownPolicy");
+    HRESULT (WINAPI *pIsClass)(const GUID *, const d4_wldp_host *, BOOL *, ULONG) = (void *)GetProcAddress(mw, "WldpIsClassInApprovedList");
+    HRESULT (WINAPI *pIsDyn)(BOOL *) = (void *)GetProcAddress(mw, "WldpIsDynamicCodePolicyEnabled");
+    HRESULT (WINAPI *pQMode)(DWORD *) = (void *)GetProcAddress(mw, "WldpQueryWindowsLockdownMode");
+    HRESULT (WINAPI *pQRestr)(DWORD *) = (void *)GetProcAddress(mw, "WldpQueryWindowsLockdownRestriction");
+    HRESULT (WINAPI *pQPolEn)(DWORD, BOOL *) = (void *)GetProcAddress(mw, "WldpQueryPolicySettingEnabled");
+    HRESULT (WINAPI *pQSecPol)(const d4_wldp_ustr *, const d4_wldp_ustr *, const d4_wldp_ustr *, DWORD *, void *, DWORD *) = (void *)GetProcAddress(mw, "WldpQuerySecurityPolicy");
+    HRESULT (WINAPI *pCanBuf)(const GUID *, DWORD, const BYTE *, ULONG, PCWSTR, DWORD *) = (void *)GetProcAddress(mw, "WldpCanExecuteBuffer");
+    HRESULT (WINAPI *pCanStream)(const GUID *, DWORD, void *, PCWSTR, DWORD *) = (void *)GetProcAddress(mw, "WldpCanExecuteStream");
+    HRESULT (WINAPI *pIsProd)(BOOL *) = (void *)GetProcAddress(mw, "WldpIsProductionConfiguration");
+    HRESULT (WINAPI *pIsProdIn)(BOOL *) = (void *)GetProcAddress(mw, "WldpIsProductionConfigurationInProc");
+    HRESULT (WINAPI *pQDevSec)(void *, DWORD, DWORD *) = (void *)GetProcAddress(mw, "WldpQueryDeviceSecurityInformation");
+    HRESULT (WINAPI *pAppBool)(PCWSTR, PCWSTR, BOOL *) = (void *)GetProcAddress(mw, "WldpGetApplicationSettingBoolean");
+    HRESULT (WINAPI *pAppList)(PCWSTR, PCWSTR, SIZE_T, SIZE_T *, PWSTR) = (void *)GetProcAddress(mw, "WldpGetApplicationSettingStringList");
+    HRESULT (WINAPI *pAppSet)(PCWSTR, PCWSTR, SIZE_T, SIZE_T *, PWSTR) = (void *)GetProcAddress(mw, "WldpGetApplicationSettingStringSet");
+
+    CHECK(pGetLP && pIsClass && pIsDyn && pQMode && pQRestr && pQPolEn && pQSecPol &&
+          pCanBuf && pCanStream && pIsProd && pIsProdIn && pQDevSec && pAppBool && pAppList && pAppSet,
+          "wldp exports resolved");
+    if (!pGetLP || !pIsClass || !pIsDyn || !pQMode || !pQRestr || !pQPolEn || !pQSecPol ||
+        !pCanBuf || !pCanStream || !pIsProd || !pIsProdIn || !pQDevSec || !pAppBool || !pAppList || !pAppSet) {
+        FreeLibrary(mw);
+        return;
+    }
+
+    /* NULL output pointer AV parity vs E_INVALIDARG parity */
+    d4_wldp_host hi = { 1, 2, L"probe.ps1", NULL };
+    CHECK(pGetLP(&hi, NULL, 0) == E_INVALIDARG, "WldpGetLockdownPolicy(NULL state) == E_INVALIDARG");
+    CHECK(pQRestr(NULL) == E_INVALIDARG, "WldpQueryWindowsLockdownRestriction(NULL) == E_INVALIDARG");
+    D4_EXPECT_AV(pIsClass(&kDummy, &hi, NULL, 0), "WldpIsClassInApprovedList(NULL isApproved) raises AV");
+    D4_EXPECT_AV(pIsDyn(NULL), "WldpIsDynamicCodePolicyEnabled(NULL) raises AV");
+    D4_EXPECT_AV(pQMode(NULL), "WldpQueryWindowsLockdownMode(NULL) raises AV");
+    D4_EXPECT_AV(pIsProd(NULL), "WldpIsProductionConfiguration(NULL) raises AV");
+    D4_EXPECT_AV(pIsProdIn(NULL), "WldpIsProductionConfigurationInProc(NULL) raises AV");
+
+    /* WldpQueryPolicySettingEnabled: 1000 -> S_OK/FALSE, others -> 0xD000000D */
+    BOOL en = TRUE;
+    CHECK(pQPolEn(1000, &en) == S_OK && en == FALSE, "WldpQueryPolicySettingEnabled(1000) == S_OK");
+    CHECK(pQPolEn(1001, &en) == (HRESULT)0xD000000D, "WldpQueryPolicySettingEnabled(1001) == 0xD000000D");
+    CHECK(pQPolEn(1002, &en) == (HRESULT)0xD000000D, "WldpQueryPolicySettingEnabled(1002) == 0xD000000D");
+    CHECK(pQPolEn(1003, &en) == (HRESULT)0xD000000D, "WldpQueryPolicySettingEnabled(1003) == 0xD000000D");
+
+    /* WldpQuerySecurityPolicy: NULL provider -> E_INVALIDARG, unknown provider -> 0xD000000D */
+    WCHAR sp[] = L"W20Prov", sk[] = L"W20Key", sv[] = L"W20Val";
+    d4_wldp_ustr up = { sizeof(sp) - 2, sizeof(sp), sp };
+    d4_wldp_ustr uk = { sizeof(sk) - 2, sizeof(sk), sk };
+    d4_wldp_ustr uv = { sizeof(sv) - 2, sizeof(sv), sv };
+    DWORD vt = 0, vsz = 0;
+    CHECK(pQSecPol(NULL, &uk, &uv, &vt, NULL, &vsz) == E_INVALIDARG, "WldpQuerySecurityPolicy(NULL) == E_INVALIDARG");
+    CHECK(pQSecPol(&up, &uk, &uv, &vt, NULL, &vsz) == (HRESULT)0xD000000D, "WldpQuerySecurityPolicy(unknown) == 0xD000000D");
+
+    /* WldpCanExecuteBuffer / Stream: rejects unknown host GUID & NULL/0 buffer; accepts WLDP_HOST_* */
+    BYTE script[] = "Write-Output 1\r\n";
+    DWORD res = 99;
+    CHECK(pCanBuf(&kDummy, 0, script, sizeof(script) - 1, L"w20.ps1", &res) == E_INVALIDARG,
+          "WldpCanExecuteBuffer(unknown host) == E_INVALIDARG");
+    CHECK(pCanBuf(&kHostPS, 0, NULL, 0, L"w20.ps1", &res) == E_INVALIDARG,
+          "WldpCanExecuteBuffer(NULL/0 buf) == E_INVALIDARG");
+    CHECK(pCanBuf(&kHostPS, 2, script, sizeof(script) - 1, L"w20.ps1", &res) == E_INVALIDARG,
+          "WldpCanExecuteBuffer(bad options) == E_INVALIDARG");
+    CHECK(pCanBuf(&kHostPS, 0, script, sizeof(script) - 1, L"w20.ps1", &res) == S_OK && res == 1,
+          "WldpCanExecuteBuffer(WLDP_HOST_POWERSHELL) == S_OK/ALLOWED");
+    res = 0;
+    CHECK(pCanBuf(&kHostOther, 1, script, sizeof(script) - 1, NULL, &res) == S_OK && res == 1,
+          "WldpCanExecuteBuffer(WLDP_HOST_OTHER, interactive) == S_OK/ALLOWED");
+    CHECK(pCanStream(&kDummy, 0, &res, NULL, &res) == E_INVALIDARG,
+          "WldpCanExecuteStream(unknown host) == E_INVALIDARG");
+    res = 0;
+    CHECK(pCanStream(&kHostPS, 0, &res, NULL, &res) == S_OK && res == 1,
+          "WldpCanExecuteStream(WLDP_HOST_POWERSHELL) == S_OK/ALLOWED");
+
+    /* WldpQueryDeviceSecurityInformation: unlocked desktop returns S_OK with returnLength == 0 */
+    DWORD retlen = 99;
+    ULONGLONG dev_buf[16];
+    memset(dev_buf, 0, sizeof(dev_buf));
+    CHECK(pQDevSec(NULL, 0, &retlen) == S_OK && retlen == 0,
+          "WldpQueryDeviceSecurityInformation(NULL, 0) == S_OK, retlen=0");
+    retlen = 99;
+    CHECK(pQDevSec(dev_buf, sizeof(dev_buf), &retlen) == S_OK && retlen == 0,
+          "WldpQueryDeviceSecurityInformation(buf) == S_OK, retlen=0");
+
+    /* WldpGetApplicationSetting*: NULL id -> E_INVALIDARG, unknown setting -> 0x80070490 (ERROR_NOT_FOUND) */
+    BOOL bres = TRUE;
+    SIZE_T req = 99;
+    WCHAR sbuf[32];
+    CHECK(pAppBool(NULL, L"W20Setting", &bres) == E_INVALIDARG, "WldpGetApplicationSettingBoolean(NULL) == E_INVALIDARG");
+    CHECK(pAppBool(L"W20App", L"W20Setting", &bres) == (HRESULT)0x80070490 && bres == FALSE,
+          "WldpGetApplicationSettingBoolean(unknown) == ERROR_NOT_FOUND");
+    CHECK(pAppList(NULL, L"W20List", 32, &req, sbuf) == E_INVALIDARG, "WldpGetApplicationSettingStringList(NULL) == E_INVALIDARG");
+    CHECK(pAppList(L"W20App", L"W20List", 32, &req, sbuf) == (HRESULT)0x80070490 && req == 0,
+          "WldpGetApplicationSettingStringList(unknown) == ERROR_NOT_FOUND");
+    req = 99;
+    CHECK(pAppSet(NULL, L"W20Set", 32, &req, sbuf) == E_INVALIDARG, "WldpGetApplicationSettingStringSet(NULL) == E_INVALIDARG");
+    CHECK(pAppSet(L"W20App", L"W20Set", 32, &req, sbuf) == (HRESULT)0x80070490 && req == 0,
+          "WldpGetApplicationSettingStringSet(unknown) == ERROR_NOT_FOUND");
+
+    FreeLibrary(mw);
 }
 
 /* ===== end D4 ===== */
