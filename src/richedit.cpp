@@ -2727,22 +2727,26 @@ LRESULT WINAPI re10_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) { return re_proc_
 static LRESULT WINAPI re_listbox_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     static WNDPROC lb = nullptr;
-    if (!lb) {
+    WNDPROC p = __atomic_load_n(&lb, __ATOMIC_ACQUIRE);
+    if (!p) {
         int ex = 0, kind = 0; UINT st = 0;
-        lb = ::tt_system_class_proc((const WCHAR *)u"ListBox", &ex, &st, &kind);
+        p = ::tt_system_class_proc((const WCHAR *)u"ListBox", &ex, &st, &kind);
+        if (p) __atomic_store_n(&lb, p, __ATOMIC_RELEASE);
     }
-    if (lb) return lb(h, m, wp, lp);
+    if (p) return p(h, m, wp, lp);
     UI("user32", DefWindowProcW, LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM));
     return DefWindowProcW_ ? DefWindowProcW_(h, m, wp, lp) : 0;
 }
 static LRESULT WINAPI re_combobox_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     static WNDPROC cb = nullptr;
-    if (!cb) {
+    WNDPROC p = __atomic_load_n(&cb, __ATOMIC_ACQUIRE);
+    if (!p) {
         int ex = 0, kind = 0; UINT st = 0;
-        cb = ::tt_system_class_proc((const WCHAR *)u"ComboBox", &ex, &st, &kind);
+        p = ::tt_system_class_proc((const WCHAR *)u"ComboBox", &ex, &st, &kind);
+        if (p) __atomic_store_n(&cb, p, __ATOMIC_RELEASE);
     }
-    if (cb) return cb(h, m, wp, lp);
+    if (p) return p(h, m, wp, lp);
     UI("user32", DefWindowProcW, LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM));
     return DefWindowProcW_ ? DefWindowProcW_(h, m, wp, lp) : 0;
 }
@@ -5482,11 +5486,11 @@ static WINAPI LONG tt_msftedit_DllGetActivationFactory(void *activatableClassId,
     return (LONG)0x80040111; /* CLASS_E_CLASSNOTAVAILABLE */
 }
 
-static WINAPI void tt_DisableOleinitCheck(void) { g_re_disable_oleinit_check = true; }
+static WINAPI void tt_DisableOleinitCheck(void) { __atomic_store_n(&g_re_disable_oleinit_check, true, __ATOMIC_RELAXED); }
 static WINAPI LONG tt_SetCustomTextOutHandlerEx(void *handler, DWORD flags)
-{ (void)flags; g_re_custom_textout = handler; return 0; }
+{ (void)flags; __atomic_store_n(&g_re_custom_textout, handler, __ATOMIC_RELAXED); return 0; }
 static WINAPI LONG tt_SetTextServicesDpiCalculationOverride(DWORD mode)
-{ g_re_dpi_override = mode; return 0; }
+{ __atomic_store_n(&g_re_dpi_override, mode, __ATOMIC_RELAXED); return 0; }
 
 /* Unicode Mathematical Alphanumeric Symbols mapping (U+1D400..U+1D7FF) */
 static WINAPI DWORD tt_GetMathAlphanumeric(DWORD ch, DWORD style)

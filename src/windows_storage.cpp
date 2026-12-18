@@ -1210,8 +1210,12 @@ struct StorageItemAccessListObj final : IStorageItemAccessList_ws {
         uint32_t len = 0;
         const WCHAR *buf = token ? tt_hstring_buffer(token, &len) : nullptr;
         if (!buf || !len) return S_OK;
-        tt::ScopedLock lk(mu);
-        *value = entries.count(std::u16string((const char16_t *)buf, len)) ? 1 : 0;
+        uint8_t found = 0;
+        {
+            tt::ScopedLock lk(mu);
+            found = entries.count(std::u16string((const char16_t *)buf, len)) ? 1 : 0;
+        }
+        *value = found;
         return S_OK;
     }
     HRESULT WINAPI Clear(void) override
@@ -1227,10 +1231,14 @@ struct StorageItemAccessListObj final : IStorageItemAccessList_ws {
         std::u16string path;
         if (!extract_item_path(file, path)) return E_INVALIDARG;
         std::u16string lp = lower_u16(path);
-        tt::ScopedLock lk(mu);
-        for (const auto &kv : entries) {
-            if (lower_u16(kv.second) == lp) { *value = 1; break; }
+        uint8_t allowed = 0;
+        {
+            tt::ScopedLock lk(mu);
+            for (const auto &kv : entries) {
+                if (lower_u16(kv.second) == lp) { allowed = 1; break; }
+            }
         }
+        *value = allowed;
         return S_OK;
     }
     HRESULT WINAPI get_Entries(tt::IInspectable **value) override { if (value && tt_mem_writable(value, sizeof(*value))) *value = nullptr; return E_NOTIMPL; }
@@ -1308,7 +1316,11 @@ struct EnumShellItemsObj final : IEnumShellItems_ws {
     HRESULT WINAPI Next(ULONG celt, IShellItem_ws **rgelt, ULONG *pceltFetched) override
     {
         if (!rgelt || (celt > 1 && !pceltFetched)) return E_INVALIDARG;
-        if (celt && !tt_mem_writable(rgelt, celt * sizeof(*rgelt))) return E_POINTER;
+        if (celt) {
+            size_t bytes = 0;
+            if (!tt::checked_mul((size_t)celt, sizeof(*rgelt), &bytes) || !tt_mem_writable(rgelt, bytes))
+                return E_POINTER;
+        }
         if (pceltFetched) {
             if (!tt_mem_writable(pceltFetched, sizeof(*pceltFetched))) return E_POINTER;
             *pceltFetched = 0;
@@ -1366,7 +1378,11 @@ struct EmptyEnumIDListObj final : IEnumIDList_ws {
     HRESULT WINAPI Next(ULONG celt, void **rgelt, ULONG *pceltFetched) override
     {
         if (celt > 1 && !pceltFetched) return E_INVALIDARG;
-        if (celt && (!rgelt || !tt_mem_writable(rgelt, celt * sizeof(*rgelt)))) return E_POINTER;
+        if (celt) {
+            size_t bytes = 0;
+            if (!rgelt || !tt::checked_mul((size_t)celt, sizeof(*rgelt), &bytes) || !tt_mem_writable(rgelt, bytes))
+                return E_POINTER;
+        }
         if (pceltFetched) {
             if (!tt_mem_writable(pceltFetched, sizeof(*pceltFetched))) return E_POINTER;
             *pceltFetched = 0;
@@ -1431,14 +1447,14 @@ static std::atomic<uint64_t> g_verbs_cache_gen{1};
 /* Backing globals for Global_WindowsStorage_* accessors */
 static int g_ws_MaxIcons = 500;
 static void *g_ws_FileClassSRWLock = nullptr;
-static BYTE g_ws_MountPoint[64] = {};
+alignas(8) static BYTE g_ws_MountPoint[64] = {};
 static void *g_ws_pFileClassCacheTable = nullptr;
 static void *g_ws_pFileHanderMap = nullptr;
 static void *g_ws_rgshil[6] = {};
 static BOOL g_ws_afNotRedirected[8] = {};
 static int g_ws_ccIcon = 0;
-static BYTE g_ws_csIconCache[64] = {};
-static BYTE g_ws_csSCN[64] = {};
+alignas(8) static BYTE g_ws_csIconCache[64] = {};
+alignas(8) static BYTE g_ws_csSCN[64] = {};
 static std::atomic<int> g_ws_cs_init{0};
 static DWORD g_ws_dwThreadBindCtx = 0xFFFFFFFFu;
 static DWORD g_ws_dwThreadInitializing = 0;
@@ -1479,9 +1495,9 @@ static DWORD *ensure_ws_tls_slot(DWORD &slot)
 {
     if (__atomic_load_n(&slot, __ATOMIC_ACQUIRE) == 0xFFFFFFFFu) {
         tt::ScopedLock lk(g_ws_state_mu);
-        if (slot == 0xFFFFFFFFu) {
+        if (__atomic_load_n(&slot, __ATOMIC_RELAXED) == 0xFFFFFFFFu) {
             auto tls_alloc = (DWORD (WINAPI *)(void))tt_builtin_lookup("kernel32", "TlsAlloc");
-            if (tls_alloc) slot = tls_alloc();
+            if (tls_alloc) __atomic_store_n(&slot, tls_alloc(), __ATOMIC_RELEASE);
         }
     }
     return &slot;
@@ -2362,7 +2378,7 @@ static WINAPI HRESULT tt_ws_CreateItemArrayFromObjectArray(tt_windows_storage::I
     HRESULT hr = poa->GetCount(&count);
     if (FAILED(hr)) return hr;
     std::vector<void *> pidls;
-    pidls.reserve(count);
+    pidls.reserve(std::min<UINT>(count, 65536u));
     for (UINT i = 0; i < count && i < 65536u; i++) {
         tt::IUnknown *item = nullptr;
         if (SUCCEEDED(poa->GetAt(i, tt_windows_storage::IID_IShellItem_, (void **)&item)) && item) {
@@ -2567,13 +2583,17 @@ static WINAPI HRESULT tt_ws_QueryStorageAccess_FullTrustCaller_ForPackage(const 
     if (!tt_windows_storage::read_wstr(pszPath, path) || path.empty()) return E_INVALIDARG;
     if (!tt_windows_storage::read_wstr(pszPkg, pkg, 1024) || pkg.empty()) return E_INVALIDARG;
     std::u16string lp = tt_windows_storage::lower_u16(pkg);
-    tt::ScopedLock lk(tt_windows_storage::g_ws_state_mu);
-    for (const auto &kv : tt_windows_storage::g_pkg_path_grants) {
-        if (kv.first == lp && tt_windows_storage::path_is_equal_or_under(path, kv.second)) {
-            *pfAccess = TRUE;
-            return S_OK;
+    BOOL allowed = FALSE;
+    {
+        tt::ScopedLock lk(tt_windows_storage::g_ws_state_mu);
+        for (const auto &kv : tt_windows_storage::g_pkg_path_grants) {
+            if (kv.first == lp && tt_windows_storage::path_is_equal_or_under(path, kv.second)) {
+                allowed = TRUE;
+                break;
+            }
         }
     }
+    *pfAccess = allowed;
     return S_OK;
 }
 static WINAPI HRESULT tt_ws_QueryStorageAccess_FullTrustCaller_ForToken(const WCHAR *pszPath, HANDLE hToken, DWORD dwFlags, BOOL *pfAccess)
@@ -2747,7 +2767,9 @@ static WINAPI BOOL tt_ws_HideExtension(const WCHAR *pszPath)
 }
 static WINAPI HRESULT tt_ws_RebaseOnDriveLetter(const WCHAR *pszOldPath, const WCHAR *pszNewDrive, WCHAR *pszOut, UINT cchOut)
 {
-    if (!pszOut || cchOut == 0 || !tt_mem_writable(pszOut, cchOut * sizeof(WCHAR))) return E_POINTER;
+    size_t bytes = 0;
+    if (!pszOut || cchOut == 0 || !tt::checked_mul((size_t)cchOut, sizeof(WCHAR), &bytes) || !tt_mem_writable(pszOut, bytes))
+        return E_POINTER;
     pszOut[0] = 0;
     std::u16string oldp, drv;
     if (!tt_windows_storage::read_wstr(pszOldPath, oldp) || oldp.size() < 2 || oldp[1] != u':') return E_INVALIDARG;
@@ -2761,7 +2783,9 @@ static WINAPI HRESULT tt_ws_RebaseOnDriveLetter(const WCHAR *pszOldPath, const W
 }
 static WINAPI HRESULT tt_ws_RebaseOnVolumeID(const WCHAR *pszPath, const GUID *pVolumeGuid, WCHAR *pszOut, UINT cchOut)
 {
-    if (!pszOut || cchOut == 0 || !tt_mem_writable(pszOut, cchOut * sizeof(WCHAR))) return E_POINTER;
+    size_t bytes = 0;
+    if (!pszOut || cchOut == 0 || !tt::checked_mul((size_t)cchOut, sizeof(WCHAR), &bytes) || !tt_mem_writable(pszOut, bytes))
+        return E_POINTER;
     pszOut[0] = 0;
     std::u16string path;
     if (!tt_windows_storage::read_wstr(pszPath, path) || path.empty()) return E_INVALIDARG;
@@ -3106,8 +3130,10 @@ static WINAPI HRESULT tt_ws_RegisterChangeNotifications(HWND hwnd, DWORD dwFlags
     if (pidl && !tt_mem_readable(pidl, sizeof(WORD))) return E_INVALIDARG;
     DWORD cookie = tt_windows_storage::g_next_change_cookie.fetch_add(1, std::memory_order_relaxed);
     if (cookie == 0) cookie = tt_windows_storage::g_next_change_cookie.fetch_add(1, std::memory_order_relaxed);
-    tt::ScopedLock lk(tt_windows_storage::g_ws_state_mu);
-    tt_windows_storage::g_change_reg_cookies[cookie] = 0;
+    {
+        tt::ScopedLock lk(tt_windows_storage::g_ws_state_mu);
+        tt_windows_storage::g_change_reg_cookies[cookie] = 0;
+    }
     *pCookie = cookie;
     return S_OK;
 }
@@ -3323,7 +3349,9 @@ static WINAPI HRESULT tt_ws_CPrivateProfileCache_Save(const WCHAR *pszFile)
 }
 static WINAPI HRESULT tt_ws_GetFileUndoText(DWORD dwOp, WCHAR *pszBuf, UINT cchBuf)
 {
-    if (!pszBuf || cchBuf == 0 || !tt_mem_writable(pszBuf, cchBuf * sizeof(WCHAR))) return E_POINTER;
+    size_t bytes = 0;
+    if (!pszBuf || cchBuf == 0 || !tt::checked_mul((size_t)cchBuf, sizeof(WCHAR), &bytes) || !tt_mem_writable(pszBuf, bytes))
+        return E_POINTER;
     const char16_t *label = u"Undo";
     switch (dwOp) {
     case 1: label = u"Move"; break;

@@ -4332,8 +4332,12 @@ public:
     HRESULT WINAPI get_IsInputEnabled(uint8_t *value) override
     {
         if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
-        tt::ScopedLock lk(mu_);
-        *value = input_enabled_ ? 1 : 0;
+        uint8_t enabled = 0;
+        {
+            tt::ScopedLock lk(mu_);
+            enabled = input_enabled_ ? 1 : 0;
+        }
+        *value = enabled;
         return S_OK;
     }
     HRESULT WINAPI put_IsInputEnabled(uint8_t value) override
