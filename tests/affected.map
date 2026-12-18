@@ -4069,3 +4069,13 @@ tests/wave_1197_kuser_vm_tail_hide.c ^wave_1197_kuser_vm_tail_hide\b
 src/kuser.cpp             ^(kernelext|ntdll|vm|wave_1197_kuser_vm_tail_hide)\b
 src/syscall.cpp           ^(syscall|vm|wave_1197_kuser_vm_tail_hide)\b
 src/kernel32_vm.cpp       ^(vm|addrspace|wave_1197_kuser_vm_tail_hide)\b
+# wave_1192: Win11 26100 sweep99 D3/D4/D5 (bcryptprimitives/rsaenh/sspicli, sppc/slc/wldp, mssign32/mssip32/softpub/cryptnet)
+tests/wave_1192_s99_crypto_sppc_sign.c ^wave_1192_s99_crypto_sppc_sign\b
+src/bcryptprimitives.cpp  ^wave_1192_s99_crypto_sppc_sign\b
+src/crypto.cpp            ^wave_1192_s99_crypto_sppc_sign\b
+src/eat_grouped_sat.cpp   ^wave_1192_s99_crypto_sppc_sign\b
+src/licensing.cpp         ^wave_1192_s99_crypto_sppc_sign\b
+src/mssign32.cpp          ^wave_1192_s99_crypto_sppc_sign\b
+src/crypt_sip.cpp         ^wave_1192_s99_crypto_sppc_sign\b
+src/wintrust_cat.cpp      ^wave_1192_s99_crypto_sppc_sign\b
+src/cryptnet.cpp          ^wave_1192_s99_crypto_sppc_sign\b
