@@ -154,7 +154,7 @@ def test_binary(b, names, launch, logs):
         batch += 1
         log = '%s/_batch%d.txt' % (b, batch)
         start = time.time()
-        code, killed, text = launch(['-test.run', run_regex(take)], os.path.join(logs, log), False)
+        code, killed, text = launch(['-test.run', run_regex(take)], os.path.join(logs, b, '_batch%d.txt' % batch), False)
         results, started, notes, done = parse(text)
         for t in take:
             if t in results:
@@ -176,7 +176,7 @@ def test_binary(b, names, launch, logs):
         for t in solo:
             log = '%s/%s.txt' % (b, t)
             start = time.time()
-            code, killed, text = launch(['-test.run', run_regex([t])], os.path.join(logs, log), True)
+            code, killed, text = launch(['-test.run', run_regex([t])], os.path.join(logs, b, '%s.txt' % t), True)
             st = solo_status(text, code, killed, t)
             res, _, notes, _ = parse(text)
             why = '' if st == 'PASS' else notes.get(t, '') if t in res else crash_note(text, notes, t)
@@ -686,7 +686,22 @@ def cmd_selftest(_):
                    'go_os::TestZ': ('FAIL', 1, '', 'go_os/_batch2.txt'),
                    'go_os::TestQ': ('FAIL', 3221225477, 'solo: Exception 0xc0000005 0x0 0x0 0x7ff6',
                                     'go_os/TestQ.txt')}, got
-    assert [c[1] for c in calls] == [False, True, True, True, False, True] and calls[0][2] == '/l/go_os/_batch1.txt'
+    assert [c[1] for c in calls] == [False, True, True, True, False, True]
+    assert calls[0][2] == os.path.join('/l', 'go_os', '_batch1.txt')
+    assert calls[1][2] == os.path.join('/l', 'go_os', 'TestP1.txt')
+    # regression: on Windows (ntpath), launch receives native '\' log paths while row[5] keeps '/' for markdown links
+    import ntpath
+    saved_path = os.path
+    try:
+        os.path = ntpath
+        win_calls = []
+        win_rows = test_binary('go_os', ['TestP1'], lambda a, l, s: win_calls.append(l) or (
+            (2, True, V + '=== RUN   TestP1\n') if not s else
+            (0, False, V + '=== RUN   TestP1\n' + V + '--- PASS: TestP1 (0.00s)\n' + V + 'PASS\n')), r'C:\l')
+        assert win_calls == [r'C:\l\go_os\_batch1.txt', r'C:\l\go_os\TestP1.txt'], win_calls
+        assert win_rows[0][5] == 'go_os/TestP1.txt', win_rows
+    finally:
+        os.path = saved_path
     # a binary dying before its first test: every test FAIL from that one batch, no lone runs
     calls.clear()
     rows = test_binary('go_net', ['TestA', 'TestB'], lambda *x: calls.append(x) or (2, False, 'fatal error: x\n'), 'l')
