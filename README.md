@@ -1,4 +1,10 @@
-<!-- Logo placeholder: project logo will be added here once selected -->
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/titania-logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/titania-logo-light.svg">
+    <img alt="Titania" src="assets/titania-logo-light.svg" width="480">
+  </picture>
+</p>
 
 # Titania
 

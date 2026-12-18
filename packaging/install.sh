@@ -133,11 +133,13 @@ do_install() {
     desktop=$(mktemp)
     printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=Titania' 'GenericName=Windows program runner' \
         'Comment=Run Windows programs and shortcuts on Wayland' "Exec=$BINDIR/titania --open %f" \
-        'Icon=application-x-ms-dos-executable' 'Terminal=false' 'NoDisplay=true' \
+        'Icon=titania' 'Terminal=false' 'NoDisplay=true' \
         'MimeType=application/x-ms-dos-executable;application/x-msdownload;application/vnd.microsoft.portable-executable;application/x-msdos-program;application/x-ms-ne-executable;application/x-msi;application/x-ms-shortcut;application/x-bat;' \
         >"$desktop"
     file 644 "$desktop" "$DATADIR/applications/titania.desktop"
     rm -f "$desktop"
+    if [ -f "assets/titania-icon.svg" ]; then file 644 "assets/titania-icon.svg" "$DATADIR/icons/hicolor/scalable/apps/titania.svg"; fi
+    if [ -f "assets/titania-icon-512.png" ]; then file 644 "assets/titania-icon-512.png" "$DATADIR/icons/hicolor/512x512/apps/titania.png"; fi
     # Titania's own components (packaging/deps.sh), found by the runtime at ../<name> (src/proton.cpp tt_bundled_path);
     # tree skips the build scripts' dot files (.stamp, .commit, ...)
     for c in dxvk vkd3d-proton vkd3d lib fonts; do if [ -d "$DEPS/$c" ]; then tree "$DEPS/$c" "$TTLIB/$c"; fi; done
