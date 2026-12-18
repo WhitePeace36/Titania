@@ -163,16 +163,33 @@ static void test_fonts(void)
         }
     }
 
-    /* Terminal + OEM_CHARSET realizes OEM_CHARSET */
+    /* Terminal (OEM/DEFAULT) and raster + OEM_CHARSET realize OEM_CHARSET; Fixedsys + DEFAULT stays ANSI */
     {
         LOGFONTA lf;
+        FONTSIGNATURE fs;
         ZeroMemory(&lf, sizeof lf);
         lf.lfHeight = 12;
         lf.lfCharSet = OEM_CHARSET;
         lf.lfPitchAndFamily = FIXED_PITCH | FF_MODERN;
         lstrcpyA(lf.lfFaceName, "Terminal");
         HFONT f = CreateFontIndirectA(&lf), old = SelectObject(dc, f);
+        CHECK(f && GetTextCharsetInfo(dc, &fs, 0) == OEM_CHARSET && (fs.fsCsb[0] & 0x40000000u));
+        SelectObject(dc, old); DeleteObject(f);
+
+        lf.lfCharSet = DEFAULT_CHARSET;
+        f = CreateFontIndirectA(&lf); old = SelectObject(dc, f);
         CHECK(f && GetTextCharset(dc) == OEM_CHARSET);
+        SelectObject(dc, old); DeleteObject(f);
+
+        lstrcpyA(lf.lfFaceName, "Fixedsys");
+        lf.lfCharSet = OEM_CHARSET;
+        f = CreateFontIndirectA(&lf); old = SelectObject(dc, f);
+        CHECK(f && GetTextCharset(dc) == OEM_CHARSET);
+        SelectObject(dc, old); DeleteObject(f);
+
+        lf.lfCharSet = DEFAULT_CHARSET;
+        f = CreateFontIndirectA(&lf); old = SelectObject(dc, f);
+        CHECK(f && GetTextCharset(dc) == ANSI_CHARSET);
         SelectObject(dc, old); DeleteObject(f);
     }
 
