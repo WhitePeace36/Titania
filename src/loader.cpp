@@ -5645,11 +5645,13 @@ static bool is_exec_page(const void *v)
 }
 /* the return addresses into program modules (and executable memory of no module: BO4's trampolines on the heap, with
  * its region) among the stack words w[0..nw), innermost first, at most 24, appended to line; x caches sections */
-static void stack_callers(const void *const *w, size_t nw, exec_ranges &x, std::string &line)
+static void stack_callers(const void *const *w, size_t nw, exec_ranges &x, std::string &line,
+                          const void **top_addrs = nullptr, size_t max_top = 0, size_t *n_top = nullptr)
 {
     char c[96];
     int found = 0;
     x.base = nullptr;
+    if (n_top) *n_top = 0;
     for (size_t i = 0; i < nw && found < 24; i++) {
         const void *v = w[i];
         bool mod = false, non_builtin = false;
@@ -5668,8 +5670,46 @@ static void stack_callers(const void *const *w, size_t nw, exec_ranges &x, std::
             if (!tt_virtual_query(v, &mbi, sizeof mbi, &err) || mbi.State != 0x1000 /* MEM_COMMIT */ || !(mbi.Protect & 0xF0 /* PAGE_EXECUTE* */)) continue;
             snprintf(c, sizeof c, "%p[region %p+%#zx prot %#x]", v, mbi.BaseAddress, (size_t)mbi.RegionSize, (unsigned)mbi.Protect);
         }
+        if (top_addrs && n_top && *n_top < max_top && v) {
+            bool dup = false;
+            for (size_t j = 0; j < *n_top; j++) if (top_addrs[j] == v) { dup = true; break; }
+            if (!dup) top_addrs[(*n_top)++] = v;
+        }
         line += ' '; line += c;
         found++;
+    }
+}
+/* Fault-safe hex dump of live bytes around a caller PC (reveals code decrypted in RAM by Arxan etc. without
+ * faulting or consuming PAGE_GUARD: each 4 KiB page chunk is read via process_vm_readv). */
+static void dump_caller_code(const void *addr)
+{
+    uintptr_t a = (uintptr_t)addr;
+    uintptr_t start = a > 0x180 ? a - 0x180 : 0;
+    uintptr_t end = UINTPTR_MAX - a >= 0x20 ? a + 0x20 : UINTPTR_MAX;
+    size_t want = (size_t)(end - start);
+    uint8_t buf[0x1a0];
+    if (want > sizeof buf) want = sizeof buf;
+    size_t first = 0x1000 - (size_t)(start & 0xFFF);
+    if (first > want) first = want;
+    size_t second = want - first;
+    bool ok0 = self_read((const void *)start, buf, first);
+    bool ok1 = second && self_read((const void *)(start + first), buf + first, second);
+    uintptr_t base;
+    const uint8_t *p;
+    size_t got;
+    if (ok0) { base = start; p = buf; got = first + (ok1 ? second : 0); }
+    else if (ok1) { base = start + first; p = buf + first; got = second; }
+    else return;
+    char name[96];
+    tt_code_name(addr, name, sizeof name);
+    tt_log("  caller code %s [@0x%lx -0x180..+0x20]:\n", name, (unsigned long)a);
+    static const char hex[] = "0123456789abcdef";
+    for (size_t off = 0; off < got; off += 32) {
+        size_t n = got - off < 32 ? got - off : 32;
+        char row[65];
+        for (size_t i = 0; i < n; i++) { row[i * 2] = hex[p[off + i] >> 4]; row[i * 2 + 1] = hex[p[off + i] & 0xF]; }
+        row[n * 2] = '\0';
+        tt_log("    0x%lx: %s\n", (unsigned long)(base + off), row);
     }
 }
 /* TITANIA_DEBUG (msgbox.cpp): this thread's caller chain from a scan of its TEB stack above this frame, as
@@ -5682,8 +5722,11 @@ void tt_log_stack_callers(const char *what)
     if (!lo || sp < lo || sp >= hi) return;   /* not on the TEB's stack (a signal or system call stack) */
     exec_ranges x;
     std::string line = what;
-    stack_callers((const void *const *)sp, (hi - sp) / sizeof(void *), x, line);
+    const void *top_addrs[3];
+    size_t n_top = 0;
+    stack_callers((const void *const *)sp, (hi - sp) / sizeof(void *), x, line, top_addrs, 3, &n_top);
     tt_log("%s\n", line.c_str());
+    for (size_t i = 0; i < n_top; i++) dump_caller_code(top_addrs[i]);
 }
 /* TITANIA_DEBUG=1: who ends the process (ExitProcess, TerminateProcess or NtTerminateProcess on itself, RtlExitUserProcess):
  * the caller as module+offset, the return addresses into program modules found on the calling thread's stack (a scan,

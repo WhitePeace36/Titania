@@ -4079,3 +4079,7 @@ src/mssign32.cpp          ^wave_1192_s99_crypto_sppc_sign\b
 src/crypt_sip.cpp         ^wave_1192_s99_crypto_sppc_sign\b
 src/wintrust_cat.cpp      ^wave_1192_s99_crypto_sppc_sign\b
 src/cryptnet.cpp          ^wave_1192_s99_crypto_sppc_sign\b
+# wave_1201: AoE3:DE MessageBox live caller code dump
+tests/wave_1201_msgbox_caller_code.c ^wave_1201_msgbox_caller_code\b
+src/loader.cpp            ^wave_1201_msgbox_caller_code\b
+src/msgbox.cpp            ^wave_1201_msgbox_caller_code\b
