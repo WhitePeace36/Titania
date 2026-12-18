@@ -3390,7 +3390,11 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         PBI o = {};
         o.ExitStatus = 0x103;                    /* STATUS_PENDING: still running */
         o.PebBaseAddress = tt_peb;
-        int n = tt_ncpus(); o.AffinityMask = n >= (int)(8 * sizeof(ULONG_PTR)) ? ~(ULONG_PTR)0 : ((ULONG_PTR)1 << n) - 1;
+        extern LONG tt_process_sched_info(bool set, HANDLE h, int cls, void *buf, ULONG len, ULONG *ret);
+        if (tt_process_sched_info(false, h, 21, &o.AffinityMask, (ULONG)sizeof o.AffinityMask, NULL) != 0 || !o.AffinityMask) {
+            int n = tt_ncpus();
+            o.AffinityMask = n >= (int)(8 * sizeof(ULONG_PTR)) ? ~(ULONG_PTR)0 : ((ULONG_PTR)1 << n) - 1;
+        }
         o.BasePriority = 8;
         o.UniqueProcessId = (ULONG_PTR)getpid(); o.InheritedFromUniqueProcessId = (ULONG_PTR)tt_parent_pid();
         if (h != (HANDLE)(LONG_PTR)-1) {   /* the process the handle names (bug: always ours) */
@@ -3587,7 +3591,8 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
     }
     case 12: {   /* ProcessDefaultHardErrorMode: the error mode with SEM_FAILCRITICALERRORS inverted (kernelbase flips it back) */
         if (!exact(4)) return ST_INFO_LENGTH_MISMATCH;
-        *(ULONG *)b = (self_process(h) ? k32<UINT (WINAPI *)(void)>("kernel32", "GetErrorMode")() : 0) ^ 1u;
+        extern UINT tt_error_mode_get(void);
+        *(ULONG *)b = (self_process(h) ? tt_error_mode_get() : 0) ^ 1u;
         return ST_SUCCESS;
     }
     case 14: {   /* ProcessPooledUsageAndLimits: POOLED_USAGE_AND_LIMITS; no pool charged (Titania has no kernel pool), the
@@ -4136,12 +4141,14 @@ static NTSTATUS_ nt_set_info_process(HANDLE h, int cls, void *buf, ULONG len, bo
     switch (cls) {
     case 18: case 21: case 22: case 33:   /* priority class, affinity, priority boost, I/O priority (process_thread.cpp) */
         return tt_process_sched_info(true, h, cls, buf, len, NULL);
-    case 12:   /* ProcessDefaultHardErrorMode: the process's error mode (SetErrorMode), SEM_FAILCRITICALERRORS inverted as
-                * on Windows (kernelbase flips bit 0 between the Win32 mode and the NT value) */
+    case 12: {   /* ProcessDefaultHardErrorMode: the process's error mode (SetErrorMode), SEM_FAILCRITICALERRORS inverted as
+                  * on Windows (kernelbase flips bit 0 between the Win32 mode and the NT value) */
         if (!buf || !ulong_in(v)) return ST_INFO_LENGTH_MISMATCH;
         if (!self_process(h)) return ST_ACCESS_DENIED;
-        k32<UINT (WINAPI *)(UINT)>("kernel32", "SetErrorMode")(v ^ 1u);
+        extern UINT tt_error_mode_set(UINT m);
+        tt_error_mode_set(v ^ 1u);
         return ST_SUCCESS;
+    }
     case 29:   /* ProcessBreakOnTermination: needs SeDebugPrivilege; the flag is kept (and reads back), but ending a
                 * critical process does not take the system down here */
         if (!buf) return ST_INFO_LENGTH_MISMATCH;
@@ -4710,12 +4717,12 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationThread(HANDLE h, int cls, void *buf
  * The caller's last error is kept, kernel32's turned into the status. */
 static NTSTATUS_ set_thread_k32(HANDLE h, int cls, void *buf, ULONG len, bool probe_guest)
 {
+    extern BOOL tt_set_thread_priority_local(HANDLE h, int p);
     FN(sti, "kernel32", SetThreadInformation, BOOL (WINAPI *SetThreadInformation_t)(HANDLE, int, void *, DWORD));
-    FN(stp, "kernel32", SetThreadPriority, BOOL (WINAPI *SetThreadPriority_t)(HANDLE, int));
     FN(sip, "kernel32", SetThreadIdealProcessor, DWORD (WINAPI *SetThreadIdealProcessor_t)(HANDLE, DWORD));
     FN(sipx, "kernel32", SetThreadIdealProcessorEx, BOOL (WINAPI *SetThreadIdealProcessorEx_t)(HANDLE, void *, void *));
     FN(sga, "kernel32", SetThreadGroupAffinity, BOOL (WINAPI *SetThreadGroupAffinity_t)(HANDLE, const void *, void *));
-    if (!sti || !stp || !sip || !sipx || !sga) return ST_UNSUCCESSFUL;
+    if (!sti || !sip || !sipx || !sga) return ST_UNSUCCESSFUL;
     uint8_t v[16] = {};
     memcpy(v, buf, len < sizeof v ? len : sizeof v);
     LONG l; memcpy(&l, v, 4);
@@ -4725,7 +4732,7 @@ static NTSTATUS_ set_thread_k32(HANDLE h, int cls, void *buf, ULONG len, bool pr
     switch (cls) {
     case 3:   /* ThreadBasePriority: the increment -2..2, or -16 / 16 for IDLE / TIME_CRITICAL */
         if (l != 16 && l != -16 && (l < -2 || l > 2)) { st = ST_INVALID_PARAMETER; break; }
-        ok = stp(h, l == 16 ? 15 : l == -16 ? -15 : l);
+        ok = tt_set_thread_priority_local(h, l == 16 ? 15 : l == -16 ? -15 : l);
         break;
     case 25: ok = sti(h, 1 /* ThreadAbsoluteCpuPriority */, v, 4); break;   /* ThreadActualBasePriority */
     case 24: ok = sti(h, 0 /* ThreadMemoryPriority */, v, 4); break;        /* ThreadPagePriority */
@@ -4875,7 +4882,7 @@ static NTSTATUS_ nt_set_info_thread_impl(HANDLE h, int cls, void *buf, ULONG len
         bool remote = !t && tt_thread_obj_remote(href.get());
         if (!t && !remote) return ST_INVALID_HANDLE;
         DWORD want = cls == 5 ? 0x0080u /* THREAD_SET_THREAD_TOKEN */
-                   : cls == 38 ? 0x0420u /* THREAD_SET_(LIMITED_)INFORMATION */
+                   : (cls == 3 || cls == 38) ? 0x0420u /* THREAD_SET_(LIMITED_)INFORMATION */
                    : 0x0020u /* THREAD_SET_INFORMATION */;
         if (!tt_process_access_ok(h, want)) return ST_ACCESS_DENIED;
         if (remote) return ST_NOT_SUPPORTED;
@@ -4923,8 +4930,8 @@ static NTSTATUS_ nt_set_info_thread_impl(HANDLE h, int cls, void *buf, ULONG len
         } else if (!buf || !read_host_us((const UNICODE_STRING *)buf, n)) {
             return ST_INVALID_PARAMETER;
         }
-        FN(std_, "kernel32", SetThreadDescription, LONG (WINAPI *SetThreadDescription_t)(HANDLE, const WCHAR *));
-        std_(h, (const WCHAR *)n.c_str());
+        extern LONG tt_set_thread_description_local(HANDLE h, LPCWSTR d);
+        tt_set_thread_description_local(h, (const WCHAR *)n.c_str());
         return ST_SUCCESS;
     }
     /* the settings kernel32 keeps per thread (process_thread.cpp; never the host's scheduling): set through it, so
@@ -5759,6 +5766,39 @@ static __attribute__((noinline, cold)) void trace_protect_vm_fail(HANDLE p, void
     TT_TRACE("NtProtectVirtualMemory(h=%p, base=%p, size=%#zx, prot=%#x) -> %#x from %s\n",
              p, base, (size_t)size, (unsigned)prot, (unsigned)st, c);
 }
+static uintptr_t trace_decode_hook_jmp(const uint8_t *at)
+{
+    uint8_t b[20] = {};
+    for (size_t i = 0; i < sizeof b; i++) {
+        if (!tt_peek_u8(at + i, &b[i])) return 0;
+    }
+    size_t k = 0;
+    while (k < 4 && (b[k] == 0x90 || b[k] == 0x66)) k++;
+    const uint8_t *c = b + k, *pc = at + k;
+    if (c[0] == 0xE9) {
+        int32_t d = 0; memcpy(&d, c + 1, 4);
+        return (uintptr_t)(pc + 5 + (intptr_t)d);
+    }
+    if (c[0] == 0xFF && c[1] == 0x25) {
+        int32_t d = 0; memcpy(&d, c + 2, 4);
+#ifdef __x86_64__
+        const void *slot = pc + 6 + (intptr_t)d;
+#else
+        const void *slot = (const void *)(uintptr_t)(uint32_t)d;
+#endif
+        size_t to = 0;
+        if (tt_peek_word((const size_t *)slot, &to)) return (uintptr_t)to;
+        return 0;
+    }
+#ifdef __x86_64__
+    if ((c[0] == 0x48 && c[1] == 0xB8 && c[10] == 0xFF && c[11] == 0xE0) ||
+        (c[0] == 0x49 && c[1] == 0xBB && c[10] == 0x41 && c[11] == 0xFF && c[12] == 0xE3)) {
+        uintptr_t to = 0; memcpy(&to, c + 2, 8);
+        return to;
+    }
+#endif
+    return 0;
+}
 static __attribute__((noinline, cold)) void trace_protect_vm_ntdll(void *base, SIZE_T size, ULONG prot, NTSTATUS_ st, const void *ra)
 {
     tt::module_loc loc = tt::locate_module_by_addr(base);
@@ -5803,8 +5843,24 @@ static __attribute__((noinline, cold)) void trace_protect_vm_ntdll(void *base, S
     void tt_code_name(const void *pc, char *out, size_t n);
     char c[96];
     tt_code_name(tt_sud_unwrap_caller(ra), c, sizeof c);
-    TT_TRACE("NtProtectVirtualMemory(ntdll: base=%p size=%#zx prot=%#x -> %#x) nearest=%s+%#x from %s\n",
-             base, (size_t)size, (unsigned)prot, (unsigned)st, best_name, (unsigned)best_off, c);
+    char hook_info[224] = "";
+    if (st >= 0 && ((prot & 0xFFu) == 0x20u /* PAGE_EXECUTE_READ */ || (prot & 0xFFu) == 0x40u /* PAGE_EXECUTE_READWRITE */)) {
+        const uint8_t *exp_at = best_off <= 16u ? (loc.base + (target_rva - best_off)) : (const uint8_t *)base;
+        uintptr_t to1 = trace_decode_hook_jmp(exp_at);
+        if (to1 && !tt_code_is_titania((const void *)to1)) {
+            char t1[96], t2[96];
+            tt_code_name((const void *)to1, t1, sizeof t1);
+            uintptr_t to2 = trace_decode_hook_jmp((const uint8_t *)to1);
+            if (to2 && to2 != to1 && !tt_code_is_titania((const void *)to2)) {
+                tt_code_name((const void *)to2, t2, sizeof t2);
+                snprintf(hook_info, sizeof hook_info, " hook=%s->%s", t1, t2);
+            } else {
+                snprintf(hook_info, sizeof hook_info, " hook=%s", t1);
+            }
+        }
+    }
+    TT_TRACE("NtProtectVirtualMemory(ntdll: base=%p size=%#zx prot=%#x -> %#x) nearest=%s+%#x%s from %s\n",
+             base, (size_t)size, (unsigned)prot, (unsigned)st, best_name, (unsigned)best_off, hook_info, c);
 }
 static WINAPI NTSTATUS_ tt_NtProtectVirtualMemory(HANDLE p, void **base, SIZE_T *size, ULONG prot, ULONG *old)
 {

@@ -11,6 +11,7 @@
 #include "titania.h"
 #include "proclist.h"
 #include "nt_internal.h"
+#include "nt_hook_call.h"
 #include "module_lookup.h"
 #include "fingerprint.h"
 #include <fcntl.h>
@@ -1828,8 +1829,40 @@ static WINAPI DWORD tt_K32GetModuleFileNameExA(HANDLE p, HMODULE h, char *buf, D
 }
 /* GetProcessImageFileName: the NT name ("\Device\HarddiskVolumeN\..."), as NtQueryInformationProcess(ProcessImageFileName)
  * and QueryDosDevice name the drive (bug, review 136 F1: the DOS name); too small a buffer: 0, ERROR_INSUFFICIENT_BUFFER */
+static __attribute__((noinline)) DWORD get_proc_image_filename_via_nt(void *fn, HANDLE p, WCHAR *buf, DWORD len)
+{
+    DWORD saved = tt_get_last_error();
+    tt::GuestScratch<ULONG> ret_len;
+    if (!ret_len) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
+    ULONG cap = (ULONG)sizeof(UNICODE_STRING) + 1024u;
+    uint8_t *qbuf = (uint8_t *)tt_heap_alloc(cap, true);
+    if (!qbuf) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
+    *ret_len.get() = 0;
+    NTSTATUS st = tt_hooked_nt(fn, p, 27 /* ProcessImageFileName */, qbuf, cap, ret_len.get());
+    if (st == (NTSTATUS)0xC0000004 && *ret_len.get() > cap && *ret_len.get() <= 0x10000u) {
+        tt_heap_free(qbuf);
+        cap = *ret_len.get();
+        qbuf = (uint8_t *)tt_heap_alloc(cap, true);
+        if (!qbuf) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
+        st = tt_hooked_nt(fn, p, 27 /* ProcessImageFileName */, qbuf, cap, ret_len.get());
+    }
+    if (st < 0) { tt_heap_free(qbuf); tt_set_last_nt_error(st); return 0; }
+    UNICODE_STRING us = {};
+    memcpy(&us, qbuf, sizeof us);
+    size_t n = us.Length / 2u;
+    if (!buf || n >= len) { tt_heap_free(qbuf); return set_error_ret(ERROR_INSUFFICIENT_BUFFER, 0); }
+    if (n && us.Buffer && tt_mem_readable(us.Buffer, n * 2u)) memcpy(buf, us.Buffer, n * 2u);
+    else n = 0;
+    buf[n] = 0;
+    tt_heap_free(qbuf);
+    tt_set_last_error(saved);
+    return (DWORD)n;
+}
 static WINAPI DWORD tt_K32GetProcessImageFileNameW(HANDLE p, WCHAR *buf, DWORD len)
 {
+    static void *s_qip;
+    if (void *fn = tt_ntdll_hooked(&s_qip, "NtQueryInformationProcess"))
+        return get_proc_image_filename_via_nt(fn, p, buf, len);
     if (!psapi_check_proc(p, 0x1400u /* PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION */, true)) return 0;
     DWORD saved = tt_get_last_error();
     WCHAR w[1024];
@@ -2966,8 +2999,22 @@ static WINAPI BOOL tt_GetProductInfo(DWORD major, DWORD minor, DWORD spmaj, DWOR
     return major >= 6;
 }
 /* the host is AMD64; a process of the 32-bit runtime is a WOW64 (i386) one, a 64-bit one has IMAGE_FILE_MACHINE_UNKNOWN */
+static __attribute__((noinline)) BOOL is_wow64_proc2_via_nt(void *fn, HANDLE p, USHORT *proc_machine, USHORT *native_machine)
+{
+    tt::GuestScratch<ULONG_PTR> peb32;
+    if (!peb32) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, FALSE);
+    NTSTATUS st = tt_hooked_nt(fn, p, 26 /* ProcessWow64Information */, peb32.get(), (ULONG)sizeof(ULONG_PTR), (ULONG *)NULL);
+    if (st < 0) { tt_set_last_nt_error(st); return FALSE; }
+    if (!proc_machine) { ULONG_PTR info[2] = { 1, 0 }; tt_RaiseException(0xC0000005u, 0, 2, info); return FALSE; }
+    *proc_machine = *peb32.get() ? 0x014C /* IMAGE_FILE_MACHINE_I386 */ : 0;
+    if (native_machine) *native_machine = 0x8664;
+    return TRUE;
+}
 static WINAPI BOOL tt_IsWow64Process2(HANDLE p, USHORT *proc_machine, USHORT *native_machine)
 {
+    static void *s_qip;
+    if (void *fn = tt_ntdll_hooked(&s_qip, "NtQueryInformationProcess"))
+        return is_wow64_proc2_via_nt(fn, p, proc_machine, native_machine);
     extern int tt_process_is_32bit(HANDLE h);
     int r = tt_process_is_32bit(p);
     if (r < 0) { tt_set_last_nt_error((NTSTATUS)0xC0000008); return FALSE; }
@@ -3427,8 +3474,15 @@ static BOOL nt_process_info(bool set, HANDLE p, int cls, void *info, DWORD size)
     if (cls == 8 && !info) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     if (size != want) return set_error_ret(ERROR_BAD_LENGTH, FALSE);   /* STATUS_INFO_LENGTH_MISMATCH */
     if (!info) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    LONG st = set ? ((sip_t)tt_builtin_lookup("ntdll", "NtSetInformationProcess"))(p, nt, info, size)
-                  : ((qip_t)tt_builtin_lookup("ntdll", "NtQueryInformationProcess"))(p, nt, info, size, NULL);
+    LONG st;
+    static void *s_sip, *s_qip;
+    if (void *fn = set ? tt_ntdll_hooked(&s_sip, "NtSetInformationProcess") : tt_ntdll_hooked(&s_qip, "NtQueryInformationProcess")) {
+        st = set ? (LONG)tt_hooked_nt(fn, p, nt, info, (ULONG)size)
+                 : (LONG)tt_hooked_nt(fn, p, nt, info, (ULONG)size, (ULONG *)NULL);
+    } else {
+        st = set ? ((sip_t)tt_builtin_lookup("ntdll", "NtSetInformationProcess"))(p, nt, info, size)
+                 : ((qip_t)tt_builtin_lookup("ntdll", "NtQueryInformationProcess"))(p, nt, info, size, NULL);
+    }
     if (st) return set_error_ret(((conv_t)tt_builtin_lookup("ntdll", "RtlNtStatusToDosError"))(st), FALSE);
     return TRUE;
 }
@@ -3507,8 +3561,24 @@ static WINAPI BOOL tt_SetProcessInformation(HANDLE p, int cls, void *info, DWORD
  * the one state (ntdll.cpp: recorded, not enforced, never cleared). DEP is always on and permanent
  * (SetProcessDEPPolicy): reported as such, and a 64-bit process cannot set it (ERROR_NOT_SUPPORTED), a 32-bit one
  * is refused (ERROR_ACCESS_DENIED); the options mask reports none. */
+static __attribute__((noinline)) BOOL mitigation_via_nt(void *fn, bool set, HANDLE p, int policy, DWORD *flags)
+{
+    struct mit_t { DWORD policy, flags; };
+    tt::GuestScratch<mit_t> sc;
+    if (!sc) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, FALSE);
+    sc->policy = (DWORD)policy;
+    sc->flags = set ? *flags : 0;
+    NTSTATUS st = set ? tt_hooked_nt(fn, p, 52 /* ProcessMitigationPolicy */, sc.get(), (ULONG)sizeof(mit_t))
+                      : tt_hooked_nt(fn, p, 52 /* ProcessMitigationPolicy */, sc.get(), (ULONG)sizeof(mit_t), (ULONG *)NULL);
+    if (st < 0) { tt_set_last_nt_error(st); return FALSE; }
+    if (!set) *flags = sc->flags;
+    return TRUE;
+}
 static BOOL mitigation_nt(bool set, HANDLE p, int policy, DWORD *flags)
 {
+    static void *s_sip, *s_qip;
+    if (void *fn = set ? tt_ntdll_hooked(&s_sip, "NtSetInformationProcess") : tt_ntdll_hooked(&s_qip, "NtQueryInformationProcess"))
+        return mitigation_via_nt(fn, set, p, policy, flags);
     typedef ULONG (WINAPI *conv_t)(LONG);
     DWORD info[2] = { (DWORD)policy, set ? *flags : 0 };
     LONG st = set ? (LONG)tt_nt_set_info_process_internal(p, 52, info, 8)
@@ -3545,8 +3615,22 @@ static WINAPI BOOL tt_SetProcessMitigationPolicy(int policy, void *buf, SIZE_T l
     DWORD f = *(DWORD *)buf;
     return mitigation_nt(true, (HANDLE)(LONG_PTR)-1, policy, &f);
 }
+static __attribute__((noinline)) BOOL get_handle_count_via_nt(void *fn, HANDLE p, DWORD *count)
+{
+    tt::GuestScratch<ULONG> sc;
+    if (!sc) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, FALSE);
+    LONG st = (LONG)tt_hooked_nt(fn, p, 20 /* ProcessHandleCount */, sc.get(), (ULONG)sizeof(ULONG), (ULONG *)NULL);
+    if (st) return set_error_ret(st == (LONG)0xC0000008 ? ERROR_INVALID_HANDLE : st == (LONG)0xC0000022 ? ERROR_ACCESS_DENIED : st == (LONG)0xC0000024 ? ERROR_INVALID_HANDLE : ERROR_NOT_SUPPORTED, FALSE);
+    if (!count) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (!tt_mem_writable(count, sizeof *count)) return set_error_ret(ERROR_NOACCESS, FALSE);
+    *count = *sc.get();
+    return TRUE;
+}
 static WINAPI BOOL tt_GetProcessHandleCount(HANDLE p, DWORD *count)
 {
+    static void *s_qip;
+    if (void *fn = tt_ntdll_hooked(&s_qip, "NtQueryInformationProcess"))
+        return get_handle_count_via_nt(fn, p, count);
     ULONG n = 0;   /* (bug: a static buffer that every caller wrote at once, and the process handle was ignored) */
     LONG st = (LONG)tt_nt_query_info_process_internal(p, 20 /* ProcessHandleCount */, &n, sizeof n, NULL);
     if (st) return set_error_ret(st == (LONG)0xC0000008 ? ERROR_INVALID_HANDLE : st == (LONG)0xC0000022 ? ERROR_ACCESS_DENIED : st == (LONG)0xC0000024 ? ERROR_INVALID_HANDLE : ERROR_NOT_SUPPORTED, FALSE);
@@ -3858,9 +3942,14 @@ static BOOL wow64_context(HANDLE h, void *c, bool set)
 static WINAPI BOOL tt_Wow64GetThreadContext(HANDLE t, void *c) { return wow64_context(t, c, false); }
 static WINAPI BOOL tt_Wow64SetThreadContext(HANDLE t, const void *c) { return wow64_context(t, (void *)c, true); }
 
+TT_NT_BRIDGE(GetProcessInformation)
+TT_NT_BRIDGE(SetProcessInformation)
+TT_NT_BRIDGE(GetProcessMitigationPolicy)
+TT_NT_BRIDGE(SetProcessMitigationPolicy)
+TT_NT_BRIDGE(GetProcessHandleCount)
 TT_EXPORTS("kernel32", kernel32_info,
-    TT_X(GetProcessInformation), TT_X(SetProcessInformation),
-    TT_X(GetProcessMitigationPolicy), TT_X(SetProcessMitigationPolicy), TT_X(GetProcessHandleCount),
+    TT_XNT(GetProcessInformation), TT_XNT(SetProcessInformation),
+    TT_XNT(GetProcessMitigationPolicy), TT_XNT(SetProcessMitigationPolicy), TT_XNT(GetProcessHandleCount),
     TT_X(SetProcessShutdownParameters), TT_X(GetProcessShutdownParameters), TT_X(PrefetchVirtualMemory),
     TT_X(K32GetMappedFileNameW), TT_X(K32GetMappedFileNameA), TT_X(K32QueryWorkingSetEx), TT_X(CreateRemoteThread),
     TT_X(CreateRemoteThreadEx), TT_X(Wow64GetThreadContext), TT_X(Wow64SetThreadContext))
@@ -4798,7 +4887,8 @@ TT_EXPORTS("kernel32", kernel32_memhints, TT_X(DiscardVirtualMemory), TT_X(Offer
 TT_EXPORTS("user32", user32_power, TT_X(RegisterSuspendResumeNotification), TT_X(UnregisterSuspendResumeNotification),
     TT_X(RegisterPowerSettingNotification), TT_X(UnregisterPowerSettingNotification))
 
-TT_EXPORTS("kernel32", kernel32_machine, TT_X(GetProductInfo), TT_X(IsWow64Process2), TT_X(IsWow64GuestMachineSupported),
+TT_NT_BRIDGE(IsWow64Process2)
+TT_EXPORTS("kernel32", kernel32_machine, TT_X(GetProductInfo), TT_XNT(IsWow64Process2), TT_X(IsWow64GuestMachineSupported),
     TT_X(GetMachineTypeAttributes))
 
 TT_EXPORTS("kernel32", kernel32_lang, TT_X(GetThreadUILanguage), TT_X(SetThreadUILanguage), TT_X(GetThreadPreferredUILanguages),
@@ -4809,6 +4899,8 @@ TT_EXPORTS("kernel32", kernel32_lang, TT_X(GetThreadUILanguage), TT_X(SetThreadU
 TT_EXPORTS("kernelbase", kernelbase_lang_snapshot, TT_X(SetThreadPreferredUILanguages2), TT_X(RestoreThreadPreferredUILanguages))
 TT_EXPORTS("ntdll", ntdll_lang_snapshot, TT_X(RtlSetThreadPreferredUILanguages2), TT_X(RtlRestoreThreadPreferredUILanguages))
 
+TT_NT_BRIDGE(K32GetProcessImageFileNameW)
+TT_NT_BRIDGE(K32GetProcessImageFileNameA)
 TT_EXPORTS("kernel32", kernel32_ext,
     TT_X(MulDiv), TT_X(GetCurrentThreadStackLimits),
     TT_X(SetThreadStackGuarantee), TT_X(GetProcessGroupAffinity),
@@ -4826,7 +4918,7 @@ TT_EXPORTS("kernel32", kernel32_ext,
     TT_X(Module32FirstW), TT_X(Module32NextW), TT_X(Module32First), TT_X(Module32Next), TT_X(Thread32First), TT_X(Thread32Next),
     TT_X(Heap32ListFirst), TT_X(Heap32ListNext), TT_X(Heap32First), TT_X(Heap32Next), TT_X(Toolhelp32ReadProcessMemory),
     TT_X(OpenThread), TT_X(K32GetModuleBaseNameW), TT_X(K32GetModuleBaseNameA), TT_X(K32GetModuleFileNameExW),
-    TT_X(K32GetModuleFileNameExA), TT_X(K32GetProcessImageFileNameW), TT_X(K32GetProcessImageFileNameA), TT_X(K32EnumProcessModules),
+    TT_X(K32GetModuleFileNameExA), TT_XNT(K32GetProcessImageFileNameW), TT_XNT(K32GetProcessImageFileNameA), TT_X(K32EnumProcessModules),
     TT_X(K32EnumProcessModulesEx), TT_X(K32GetModuleInformation), TT_X(K32EnumProcesses), TT_X(K32GetProcessMemoryInfo),
     TT_X(K32GetPerformanceInfo), TT_X(K32EmptyWorkingSet), TT_X(K32InitializeProcessForWsWatch),
     TT_X(K32EnumDeviceDrivers), TT_X(K32EnumPageFilesA), TT_X(K32EnumPageFilesW),
@@ -4840,7 +4932,11 @@ TT_EXPORTS("kernel32", kernel32_ext,
 TT_EXPORTS("psapi", psapi,
     { "GetModuleBaseNameW", (void *)tt_K32GetModuleBaseNameW }, { "GetModuleBaseNameA", (void *)tt_K32GetModuleBaseNameA },
     { "GetModuleFileNameExW", (void *)tt_K32GetModuleFileNameExW }, { "GetModuleFileNameExA", (void *)tt_K32GetModuleFileNameExA },
+#ifdef __x86_64__
+    { "GetProcessImageFileNameW", (void *)tt_ntb_K32GetProcessImageFileNameW }, { "GetProcessImageFileNameA", (void *)tt_ntb_K32GetProcessImageFileNameA },
+#else
     { "GetProcessImageFileNameW", (void *)tt_K32GetProcessImageFileNameW }, { "GetProcessImageFileNameA", (void *)tt_K32GetProcessImageFileNameA },
+#endif
     { "EnumProcessModules", (void *)tt_K32EnumProcessModules }, { "EnumProcessModulesEx", (void *)tt_K32EnumProcessModulesEx },
     { "GetModuleInformation", (void *)tt_K32GetModuleInformation }, { "EnumProcesses", (void *)tt_K32EnumProcesses },
     { "GetProcessMemoryInfo", (void *)tt_K32GetProcessMemoryInfo }, { "GetPerformanceInfo", (void *)tt_K32GetPerformanceInfo },

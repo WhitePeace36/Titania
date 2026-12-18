@@ -3138,6 +3138,9 @@ static void log_icb_cold_branches(uintptr_t rip)
         }
         crash_write_line(tt_process::tt_log_fd_cached(), buf, p);
     }
+    struct icb_writer_fn { uintptr_t entry, writer; uint8_t n_refs; };
+    icb_writer_fn wfuncs[8] = {};
+    int n_wfuncs = 0;
     size_t budget = 0x1000000;   /* <= 16 MiB executable scan clamp */
     for (unsigned s = 0; s < n_exec && budget > 0; s++) {
         bool need = false;
@@ -3210,10 +3213,153 @@ static void log_icb_cold_branches(uintptr_t rip)
                     uintptr_t whi = UINTPTR_MAX - writer >= 0x10 ? writer + 0x10 : UINTPTR_MAX;
                     if (whi > r_hi) whi = r_hi;
                     icb_hex_dump(wlo, whi);
+                    /* Resolve mov reg, [rip+disp32] (+ optional mov reg, [reg+disp8]) in the writer window. */
+                    if (mod_size) {
+                        uintptr_t plo = writer > 0x40 ? writer - 0x40 : 0;
+                        if (plo < r_lo) plo = r_lo;
+                        size_t pwant = (size_t)(whi - plo);
+                        if (pwant > 80) pwant = 80;
+                        uint8_t wwin[80];
+                        size_t pf0 = 0x1000 - (size_t)(plo & 0xFFF);
+                        if (pf0 > pwant) pf0 = pwant;
+                        size_t pf1 = pwant - pf0;
+                        bool pok0 = pf0 && tt_seh_safe_read(plo, wwin, pf0);
+                        bool pok1 = pf1 && tt_seh_safe_read(plo + pf0, wwin + pf0, pf1);
+                        uintptr_t pbase = pok0 ? plo : plo + pf0;
+                        const uint8_t *pp = pok0 ? wwin : wwin + pf0;
+                        size_t pgot = pok0 ? (pf0 + (pok1 ? pf1 : 0)) : (pok1 ? pf1 : 0);
+                        for (size_t wi = 0; wi + 7 <= pgot; wi++) {
+                            if ((pp[wi] != 0x48 && pp[wi] != 0x4C) || pp[wi + 1] != 0x8B || (pp[wi + 2] & 0xC7) != 0x05) continue;
+                            int32_t d = 0; memcpy(&d, pp + wi + 3, 4);
+                            uintptr_t gptr = (pbase + wi + 7) + (uintptr_t)(int64_t)d;
+                            if (gptr < (uintptr_t)mod_base || gptr - (uintptr_t)mod_base > mod_size - 8) continue;
+                            uint64_t p1 = 0;
+                            if (!tt_seh_safe_read(gptr, &p1, 8)) continue;
+                            bool logged_deref = false;
+                            for (size_t dj = wi + 7; dj + 4 <= pgot && dj <= wi + 15; dj++) {
+                                if ((pp[dj] & 0xFA) == 0x48 && pp[dj + 1] == 0x8B &&
+                                    (pp[dj + 2] & 0xC0) == 0x40 && (pp[dj + 2] & 7) != 4) {
+                                    int8_t off8 = (int8_t)pp[dj + 3];
+                                    uint64_t p2 = 0;
+                                    if (off8 >= 0 && p1 >= 0x10000 && tt_seh_safe_read((uintptr_t)(p1 + (uint64_t)off8), &p2, 8)) {
+                                        size_t lp = crash_append_str(buf, sizeof buf, 0, "    icb writer-ptr");
+                                        lp = append_code_addr(buf, sizeof buf, lp, gptr);
+                                        lp = crash_append_str(buf, sizeof buf, lp, " -> 0x");
+                                        lp = crash_append_hex(buf, sizeof buf, lp, p1);
+                                        lp = crash_append_str(buf, sizeof buf, lp, ", [+0x");
+                                        lp = crash_append_hex2(buf, sizeof buf, lp, (uint8_t)off8);
+                                        lp = crash_append_str(buf, sizeof buf, lp, "] =");
+                                        lp = append_code_addr(buf, sizeof buf, lp, (uintptr_t)p2);
+                                        crash_write_line(tt_process::tt_log_fd_cached(), buf, lp);
+                                        logged_deref = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (!logged_deref && p1) {
+                                size_t lp = crash_append_str(buf, sizeof buf, 0, "    icb writer-ptr");
+                                lp = append_code_addr(buf, sizeof buf, lp, gptr);
+                                lp = crash_append_str(buf, sizeof buf, lp, " ->");
+                                lp = append_code_addr(buf, sizeof buf, lp, (uintptr_t)p1);
+                                crash_write_line(tt_process::tt_log_fd_cached(), buf, lp);
+                            }
+                        }
+                    }
+                    /* Record writer function start (.pdata first, else backward prologue scan / 16B align). */
+                    if (n_wfuncs < 8) {
+                        uintptr_t wentry = 0;
+                        DWORD64 wmb = 0; bool wk = false;
+                        RUNTIME_FUNCTION *wfe = lookup_entry(writer, &wmb, &wk, false);
+                        uint32_t wbeg = 0;
+                        if (wfe && wmb == mod_base && tt_peek_u32(&wfe->BeginAddress, &wbeg)) {
+                            uintptr_t cand = (uintptr_t)mod_base + wbeg;
+                            if (cand <= writer && writer - cand <= 0x4000) wentry = cand;
+                        }
+                        if (!wentry) {
+                            uintptr_t slo = writer > 0x40 ? writer - 0x40 : 0;
+                            if (slo < r_lo) slo = r_lo;
+                            uint8_t pb[68] = {};
+                            size_t plen = (size_t)(writer - slo);
+                            if (plen > 64) plen = 64;
+                            if (plen >= 4 && tt_seh_safe_read(writer - plen, pb, plen)) {
+                                for (size_t k = plen; k >= 4; k--) {
+                                    size_t idx = k - 4;
+                                    uint8_t prev = idx > 0 ? pb[idx - 1] : 0xCC;
+                                    if (prev != 0xCC && prev != 0x90 && prev != 0xC3) continue;
+                                    if ((pb[idx] == 0x48 && pb[idx + 1] == 0x89 && pb[idx + 2] == 0x5C && pb[idx + 3] == 0x24) ||
+                                        (pb[idx] == 0x48 && (pb[idx + 1] == 0x83 || pb[idx + 1] == 0x81) && pb[idx + 2] == 0xEC) ||
+                                        (pb[idx] == 0x40 && (pb[idx + 1] >= 0x53 && pb[idx + 1] <= 0x57)) ||
+                                        pb[idx] == 0x55 || pb[idx] == 0x53) {
+                                        wentry = (writer - plen) + idx;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (!wentry) wentry = writer & ~(uintptr_t)15u;
+                        }
+                        bool dup = false;
+                        for (int wf = 0; wf < n_wfuncs; wf++) if (wfuncs[wf].entry == wentry) { dup = true; break; }
+                        if (!dup && wentry >= r_lo && wentry <= writer) wfuncs[n_wfuncs++] = { wentry, writer, 0 };
+                    }
                 }
             }
             if (cur + chunk < r_hi) {
                 carry = len > 10 ? 10 : len;
+                memmove(page, page + len - carry, carry);
+            }
+            cur += chunk;
+        }
+    }
+    if (!n_wfuncs) return;
+    /* Scan module executable sections for lea reg, [rip+disp32] referencing each writer's function start (up to 2 sites each). */
+    size_t ref_budget = 0x1000000;
+    for (unsigned s = 0; s < n_exec && ref_budget > 0; s++) {
+        bool need = false;
+        for (int wf = 0; wf < n_wfuncs; wf++) if (wfuncs[wf].n_refs < 2) need = true;
+        if (!need) break;
+        uintptr_t r_lo = exec_secs[s].lo, r_hi = exec_secs[s].hi;
+        if (r_hi <= r_lo) continue;
+        if (r_hi - r_lo > ref_budget) r_hi = r_lo + ref_budget;
+        ref_budget -= (size_t)(r_hi - r_lo);
+        carry = 0;
+        for (uintptr_t cur = r_lo; cur < r_hi; ) {
+            need = false;
+            for (int wf = 0; wf < n_wfuncs; wf++) if (wfuncs[wf].n_refs < 2) need = true;
+            if (!need) break;
+            size_t chunk = 0x1000 - (size_t)(cur & 0xFFF);
+            if (chunk > r_hi - cur) chunk = (size_t)(r_hi - cur);
+            if (!tt_seh_safe_read(cur, page + carry, chunk)) {
+                carry = 0;
+                cur += chunk;
+                continue;
+            }
+            uintptr_t buf_va = cur - carry;
+            size_t len = carry + chunk;
+            size_t scan_end = (cur + chunk < r_hi) ? (len > 6 ? len - 6 : 0) : len;
+            for (size_t i = 0; i < scan_end && i + 7 <= len; i++) {
+                uint8_t b0 = page[i];
+                if ((b0 != 0x48 && b0 != 0x4C) || page[i + 1] != 0x8D || (page[i + 2] & 0xC7) != 0x05) continue;
+                int32_t d = 0; memcpy(&d, page + i + 3, 4);
+                uintptr_t ltarget = (buf_va + i + 7) + (uintptr_t)(int64_t)d;
+                for (int wf = 0; wf < n_wfuncs; wf++) {
+                    if (wfuncs[wf].n_refs >= 2 || wfuncs[wf].entry != ltarget) continue;
+                    wfuncs[wf].n_refs++;
+                    uintptr_t site = buf_va + i;
+                    size_t p = crash_append_str(buf, sizeof buf, 0, "  icb writer-ref");
+                    p = append_code_addr(buf, sizeof buf, p, site);
+                    p = crash_append_str(buf, sizeof buf, p, " ->");
+                    p = append_code_addr(buf, sizeof buf, p, ltarget);
+                    p = crash_append_str(buf, sizeof buf, p, ":");
+                    crash_write_line(tt_process::tt_log_fd_cached(), buf, p);
+                    uintptr_t dlo = site > 0x30 ? site - 0x30 : 0;
+                    if (dlo < r_lo) dlo = r_lo;
+                    uintptr_t dhi = UINTPTR_MAX - site >= 0x30 ? site + 0x30 : UINTPTR_MAX;
+                    if (dhi > r_hi) dhi = r_hi;
+                    icb_hex_dump(dlo, dhi);
+                }
+            }
+            if (cur + chunk < r_hi) {
+                carry = len > 6 ? 6 : len;
                 memmove(page, page + len - carry, carry);
             }
             cur += chunk;

@@ -1,5 +1,6 @@
 /* kernel32_sysinfo.cpp: system information, versions, computer and user names, processor topology (split from kernel32.cpp) */
 #include "kernel32_internal.h"
+#include "nt_hook_call.h"
 #include <limits.h>
 
 /* ------------------------------------------------------------------ system information */
@@ -710,8 +711,16 @@ static WINAPI BOOL tt_GetThreadTimes(HANDLE h, FILETIME *c, FILETIME *e, FILETIM
 typedef struct { ULONGLONG ReadOperationCount, WriteOperationCount, OtherOperationCount, ReadTransferCount, WriteTransferCount, OtherTransferCount; } IO_COUNTERS;
 /* /proc/<pid>/io: read/write system calls and bytes (rchar/wchar count every read and write, as
  * Windows' counters do, not only the ones that reached the disk) */
+static __attribute__((noinline)) BOOL get_proc_io_via_nt(void *fn, HANDLE h, IO_COUNTERS *io)
+{
+    NTSTATUS st = tt_hooked_nt(fn, h, 2 /* ProcessIoCounters */, io, (ULONG)sizeof(IO_COUNTERS), (ULONG *)NULL);
+    if (st < 0) { tt_set_last_nt_error(st); return FALSE; }
+    return TRUE;
+}
 static WINAPI BOOL tt_GetProcessIoCounters(HANDLE h, IO_COUNTERS *io)
 {
+    static void *s_qip;
+    if (void *fn = tt_ntdll_hooked(&s_qip, "NtQueryInformationProcess")) return get_proc_io_via_nt(fn, h, io);
     typedef DWORD (WINAPI *gpi_t)(HANDLE);
     static gpi_t gpi = (gpi_t)tt_builtin_lookup("kernel32", "GetProcessId");
     DWORD pid = h == (HANDLE)(LONG_PTR)-1 ? (DWORD)getpid() : gpi(h);
@@ -775,9 +784,10 @@ static WINAPI DWORD tt_SetThreadExecutionState(DWORD s)
     return prev;
 }
 
+TT_NT_BRIDGE(GetProcessIoCounters)
 TT_EXPORTS("kernel32", k32misc_sysinfo, TT_X(QueryIdleProcessorCycleTime), TT_X(QueryIdleProcessorCycleTimeEx), TT_X(GetSystemInfo), TT_X(GetNativeSystemInfo), TT_X(GetSystemTimeAdjustment),
     TT_X(IsProcessorFeaturePresent), TT_X(GetVersionExA), TT_X(GetVersionExW), TT_X(RtlGetVersion), TT_X(GetVersion), TT_X(VerifyVersionInfoW),
     TT_X(RtlVerifyVersionInfo), TT_X(VerSetConditionMask), TT_X(RtlGetNtVersionNumbers), TT_X(RtlGetDeviceFamilyInfoEnum), TT_X(GetComputerNameA),
     TT_X(GetComputerNameW), TT_X(GetComputerNameExW), TT_X(GetUserNameA), TT_X(GetUserNameW), TT_X(GetLogicalProcessorInformation),
     TT_X(GetLogicalProcessorInformationEx), TT_X(GetSystemTimes), TT_X(GetProcessTimes), TT_X(GetThreadTimes), TT_X(SetThreadExecutionState),
-    TT_X(GetProcessIoCounters), TT_X(GetFirmwareType))
+    TT_XNT(GetProcessIoCounters), TT_X(GetFirmwareType))

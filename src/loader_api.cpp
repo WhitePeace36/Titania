@@ -1,5 +1,6 @@
 /* loader_api.cpp: the kernel32/ntdll module APIs: LoadLibrary, GetModuleHandle, GetProcAddress, resources, Ldr* (split from loader.cpp) */
 #include "loader_internal.h"
+#include "nt_hook_call.h"
 #include "nls.h"
 #include "proclist.h"
 #include "fingerprint.h"
@@ -1519,13 +1520,46 @@ static bool query_process_image(HANDLE process, DWORD flags, std::u16string &out
     if ((flags & 1u) && out.size() > 2) out = tt_fp::nt_path(out);
     return true;
 }
+static __attribute__((noinline)) bool query_process_image_via_nt(void *fn, HANDLE process, DWORD flags, std::u16string &out)
+{
+    tt::GuestScratch<ULONG> ret_len;
+    if (!ret_len) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
+    ULONG cap = (ULONG)sizeof(UNICODE_STRING) + 1024u;
+    uint8_t *qbuf = (uint8_t *)tt_heap_alloc(cap, true);
+    if (!qbuf) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
+    int cls = (flags & 1u) ? 27 /* ProcessImageFileName */ : 43 /* ProcessImageFileNameWin32 */;
+    *ret_len.get() = 0;
+    NTSTATUS st = tt_hooked_nt(fn, process, cls, qbuf, cap, ret_len.get());
+    if (st == (NTSTATUS)0xC0000004 /* STATUS_INFO_LENGTH_MISMATCH */ && *ret_len.get() > cap && *ret_len.get() <= 0x10000u) {
+        tt_heap_free(qbuf);
+        cap = *ret_len.get();
+        qbuf = (uint8_t *)tt_heap_alloc(cap, true);
+        if (!qbuf) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
+        st = tt_hooked_nt(fn, process, cls, qbuf, cap, ret_len.get());
+    }
+    if (st < 0) { tt_heap_free(qbuf); tt_set_last_nt_error(st); return false; }
+    UNICODE_STRING us = {};
+    memcpy(&us, qbuf, sizeof us);
+    size_t n = us.Length / 2u;
+    if (n && us.Buffer && tt_mem_readable(us.Buffer, n * 2u))
+        out.assign((const char16_t *)us.Buffer, n);
+    else
+        out.clear();
+    tt_heap_free(qbuf);
+    return true;
+}
 static WINAPI BOOL tt_QueryFullProcessImageNameW(HANDLE process, DWORD flags, LPWSTR buf, DWORD *size)
 {
     if ((flags & ~1u) || !size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     DWORD cap = *size;
     if (!buf && cap) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::u16string img;
-    if (!query_process_image(process, flags, img)) return FALSE;
+    static void *s_qip;
+    if (void *fn = tt_ntdll_hooked(&s_qip, "NtQueryInformationProcess")) {
+        if (!query_process_image_via_nt(fn, process, flags, img)) return FALSE;
+    } else if (!query_process_image(process, flags, img)) {
+        return FALSE;
+    }
     size_t n = img.size();
     if (!buf || n + 1 > cap) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     memcpy(buf, img.c_str(), (n + 1) * 2);
@@ -1539,7 +1573,12 @@ static WINAPI BOOL tt_QueryFullProcessImageNameA(HANDLE process, DWORD flags, LP
     DWORD cap = *size;
     if (!buf && cap) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::u16string img;
-    if (!query_process_image(process, flags, img)) return FALSE;
+    static void *s_qip;
+    if (void *fn = tt_ntdll_hooked(&s_qip, "NtQueryInformationProcess")) {
+        if (!query_process_image_via_nt(fn, process, flags, img)) return FALSE;
+    } else if (!query_process_image(process, flags, img)) {
+        return FALSE;
+    }
     char *s = tt_w2acp((const WCHAR *)img.c_str(), -1);
     if (!s) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     size_t n = strlen(s);
@@ -2157,10 +2196,12 @@ static WINAPI BOOL tt_FreeResource(HANDLE h)
 #else
 #define GPA_EXPORT { "GetProcAddress", (void *)tt_gpa_entry32 }   /* the wine-name test in front (seh_asm.S) */
 #endif
+TT_NT_BRIDGE(QueryFullProcessImageNameA)
+TT_NT_BRIDGE(QueryFullProcessImageNameW)
 TT_EXPORTS("kernel32", loader, TT_X(LoadLibraryA), TT_X(LoadLibraryW), TT_X(LoadLibraryExA), TT_X(LoadLibraryExW), TT_X(FreeLibrary),
     TT_X(ResolveDelayLoadedAPI), TT_X(DelayLoadFailureHook), TT_X(GetModuleHandleA), TT_X(GetModuleHandleW), TT_X(GetModuleHandleExA),
-    TT_X(GetModuleHandleExW), GPA_EXPORT, TT_X(GetModuleFileNameA), TT_X(GetModuleFileNameW), TT_X(QueryFullProcessImageNameA),
-    TT_X(QueryFullProcessImageNameW), TT_X(DisableThreadLibraryCalls), TT_X(RtlPcToFileHeader), TT_X(FindResourceA),
+    TT_X(GetModuleHandleExW), GPA_EXPORT, TT_X(GetModuleFileNameA), TT_X(GetModuleFileNameW), TT_XNT(QueryFullProcessImageNameA),
+    TT_XNT(QueryFullProcessImageNameW), TT_X(DisableThreadLibraryCalls), TT_X(RtlPcToFileHeader), TT_X(FindResourceA),
     TT_X(FindResourceW), TT_X(FindResourceExA), TT_X(FindResourceExW), TT_X(LoadResource), TT_X(LockResource), TT_X(EnumResourceTypesW), TT_X(EnumResourceTypesA),
     TT_X(EnumResourceNamesW), TT_X(EnumResourceNamesA), TT_X(EnumResourceLanguagesW), TT_X(EnumResourceLanguagesA), TT_X(EnumResourceLanguagesExW),
     TT_X(EnumResourceLanguagesExA), TT_X(SizeofResource), TT_X(FreeResource))

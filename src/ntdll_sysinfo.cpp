@@ -26,6 +26,7 @@
 #include "titania.h"
 #include "proclist.h"
 #include "fingerprint.h"
+extern int tt_process_is_32bit(HANDLE h);
 #include <cpuid.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -489,9 +490,8 @@ NTSTATUS supported_architectures(HANDLE process, void *buf, ULONG len, ULONG *re
     if (process) if (NTSTATUS st = process_handle_nt(process)) return st;
     bool self64 = TT_64;   /* other processes of the prefix: 64-bit unless we know better */
     if (process && process != (HANDLE)(LONG_PTR)-1) {
-        typedef BOOL (WINAPI *iw_t)(HANDLE, BOOL *);
-        BOOL wow = FALSE;
-        if (((iw_t)tt_builtin_lookup("kernel32", "IsWow64Process"))(process, &wow)) self64 = !wow;
+        int r = ::tt_process_is_32bit(process);
+        if (r >= 0) self64 = !r;
     }
     ULONG in64 = process && self64 ? 1u << 19 : 0, in32 = process && !self64 ? 1u << 19 : 0;
     ULONG e[3] = { 0x8664u | 1u << 16 | 1u << 17 | 1u << 18 | in64, 0x14Cu | 1u << 17 | 1u << 20 | in32, 0 };

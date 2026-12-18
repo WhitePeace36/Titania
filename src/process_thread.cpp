@@ -2,6 +2,7 @@
  * thread operations by id (split from process.cpp) */
 #include "process_internal.h"
 #include "proclist.h"
+#include "nt_hook_call.h"
 #include <unordered_map>
 
 /* ---- priorities and affinity: Windows program priority APIs (SetThreadPriority, SetPriorityClass,
@@ -175,7 +176,8 @@ static void set_affinity(DWORD_PTR m)
 }
 static void set_io_priority(ULONG v) { __atomic_store_n(&proc_io_priority, v, __ATOMIC_RELAXED); }
 void tt_process::apply_pending(tt_thread *t) { if (t->affinity || t->cpu_sets || t->affinity_applied || proc_affinity || tt_proc_cpu_sets) apply_thread(t); }
-static WINAPI BOOL tt_SetThreadPriority(HANDLE h, int p)
+static const DWORD nt_classes[7] = { 0, 0x40, 0x20, 0x80, 0x100, 0x4000, 0x8000 };   /* PROCESS_PRIORITY_CLASS_* */
+BOOL tt_set_thread_priority_local(HANDLE h, int p)
 {
     tt::Ref href; tt_thread *t = thread_of(h, href);
     if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
@@ -190,6 +192,23 @@ static WINAPI BOOL tt_SetThreadPriority(HANDLE h, int p)
     if (!(p == -15 || p == 15 || (p >= -2 && p <= 2))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     t->priority = p;
     return TRUE;
+}
+static __attribute__((noinline)) BOOL set_thread_priority_via_nt(void *fn, HANDLE h, int p)
+{
+    if (p == 0x10000 || p == 0x20000) return tt_set_thread_priority_local(h, p);
+    if (!(p == -15 || p == 15 || (p >= -2 && p <= 2))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    tt::GuestScratch<LONG> sc;
+    if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    *sc.get() = (p == 15) ? 16 : (p == -15) ? -16 : p;
+    NTSTATUS st = tt_hooked_nt(fn, h, 3 /* ThreadBasePriority */, sc.get(), (ULONG)sizeof(LONG));
+    if (st < 0) { tt_set_last_nt_error(st); return FALSE; }
+    return TRUE;
+}
+static WINAPI BOOL tt_SetThreadPriority(HANDLE h, int p)
+{
+    static void *s_sit;
+    if (void *fn = tt_ntdll_hooked(&s_sit, "NtSetInformationThread")) return set_thread_priority_via_nt(fn, h, p);
+    return tt_set_thread_priority_local(h, p);
 }
 static WINAPI int tt_GetThreadPriority(HANDLE h)
 {
@@ -206,7 +225,7 @@ static WINAPI BOOL tt_SetThreadPriorityBoost(HANDLE h, BOOL b)
     thread_boost_set(t, b != 0);
     return TRUE;
 }
-static WINAPI BOOL tt_SetPriorityClass(HANDLE h, DWORD c)
+static BOOL set_priority_class_local(HANDLE h, DWORD c)
 {
     extern bool tt_privilege_held(DWORD luid);
     if (!is_current_process(h)) {   /* another process: set there (its threads follow), with this caller's rights */
@@ -241,6 +260,31 @@ static WINAPI BOOL tt_SetPriorityClass(HANDLE h, DWORD c)
     } else { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return TRUE;
 }
+static __attribute__((noinline)) BOOL set_priority_class_via_nt(void *fn, HANDLE h, DWORD c)
+{
+    if (c == 0x100000 || c == 0x200000) return set_priority_class_local(h, c);
+    DWORD dc = decode_priority_class(c);
+    if (!dc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    uint8_t cls_id = 2;
+    for (int i = 1; i < 7; i++) if (nt_classes[i] == dc) { cls_id = (uint8_t)i; break; }
+    struct ppc_t { uint8_t fg, cls; };
+    tt::GuestScratch<ppc_t> sc;
+    if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    sc->fg = 0; sc->cls = cls_id;
+    NTSTATUS st = tt_hooked_nt(fn, h, 18 /* ProcessPriorityClass */, sc.get(), (ULONG)2);
+    if (st == (NTSTATUS)0xC0000061 && cls_id == 4) {
+        sc->cls = 3;
+        st = tt_hooked_nt(fn, h, 18 /* ProcessPriorityClass */, sc.get(), (ULONG)2);
+    }
+    if (st < 0) { tt_set_last_nt_error(st); return FALSE; }
+    return TRUE;
+}
+static WINAPI BOOL tt_SetPriorityClass(HANDLE h, DWORD c)
+{
+    static void *s_sip;
+    if (void *fn = tt_ntdll_hooked(&s_sip, "NtSetInformationProcess")) return set_priority_class_via_nt(fn, h, c);
+    return set_priority_class_local(h, c);
+}
 /* another process's priority class (its rights checked); one that does not answer: NORMAL */
 static DWORD remote_class(HANDLE h)
 {
@@ -248,8 +292,19 @@ static DWORD remote_class(HANDLE h)
     if (!tt_process_info_remote(h, false, 18, d, &reached) && reached) memcpy(&c, d, 4);
     return class_ok(c) ? c : 0x20;
 }
+static __attribute__((noinline)) DWORD get_priority_class_via_nt(void *fn, HANDLE h)
+{
+    struct ppc_t { uint8_t fg, cls; };
+    tt::GuestScratch<ppc_t> sc;
+    if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    NTSTATUS st = tt_hooked_nt(fn, h, 18 /* ProcessPriorityClass */, sc.get(), (ULONG)2, (ULONG *)NULL);
+    if (st < 0) { tt_set_last_nt_error(st); return 0; }
+    return (sc->cls >= 1 && sc->cls < 7) ? nt_classes[sc->cls] : 0x20u;
+}
 static WINAPI DWORD tt_GetPriorityClass(HANDLE h)
 {
+    static void *s_qip;
+    if (void *fn = tt_ntdll_hooked(&s_qip, "NtQueryInformationProcess")) return get_priority_class_via_nt(fn, h);
     if (is_current_process(h)) return __atomic_load_n(&prio_class, __ATOMIC_RELAXED);
     if (!tt::handle(h, TT_OBJ_PROCESS)) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
     if (!tt_process_access_ok(h, 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return 0; }
@@ -269,8 +324,24 @@ ULONG_PTR tt_thread_get_affinity(const tt_thread *t)
     ULONG_PTR pm = process_mask();
     return (t && (t->affinity & pm)) ? (t->affinity & pm) : pm;
 }
+static __attribute__((noinline)) DWORD_PTR set_thread_affinity_via_nt(void *fn, HANDLE h, DWORD_PTR m)
+{
+    DWORD_PTR prev = 0;
+    {
+        tt::Ref href;
+        if (tt_thread *t = thread_of(h, href)) prev = tt_thread_get_affinity(t);
+    }
+    tt::GuestScratch<ULONG_PTR> sc;
+    if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    *sc.get() = m;
+    NTSTATUS st = tt_hooked_nt(fn, h, 4 /* ThreadAffinityMask */, sc.get(), (ULONG)sizeof(ULONG_PTR));
+    if (st < 0) { tt_set_last_nt_error(st); return 0; }
+    return prev ? prev : process_mask();
+}
 static WINAPI DWORD_PTR tt_SetThreadAffinityMask(HANDLE h, DWORD_PTR m)
 {
+    static void *s_sit;
+    if (void *fn = tt_ntdll_hooked(&s_sit, "NtSetInformationThread")) return set_thread_affinity_via_nt(fn, h, m);
     tt::Ref href; tt_thread *t = thread_of(h, href);
     if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
     if (!thread_access_ok(h, 0x20u /* THREAD_SET_INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return 0; }
@@ -334,8 +405,23 @@ static WINAPI BOOL tt_SetProcessAffinityMask(HANDLE h, DWORD_PTR m)
     set_affinity(m);
     return TRUE;
 }
+static __attribute__((noinline)) BOOL get_proc_affinity_via_nt(void *fn, HANDLE h, DWORD_PTR *pm, DWORD_PTR *sm)
+{
+    struct pbi_t { LONG ExitStatus; void *PebBaseAddress; ULONG_PTR AffinityMask; LONG BasePriority; ULONG_PTR UniqueProcessId, InheritedFromUniqueProcessId; };
+    static_assert(sizeof(pbi_t) == (TT_64 ? 48 : 24), "PROCESS_BASIC_INFORMATION");
+    tt::GuestScratch<pbi_t> sc;
+    if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    NTSTATUS st = tt_hooked_nt(fn, h, 0 /* ProcessBasicInformation */, sc.get(), (ULONG)sizeof(pbi_t), (ULONG *)NULL);
+    if (st < 0) { tt_set_last_nt_error(st); return FALSE; }
+    if (!pm || !sm) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    *sm = system_mask();
+    *pm = (sc->AffinityMask & *sm) ? (sc->AffinityMask & *sm) : *sm;
+    return TRUE;
+}
 static WINAPI BOOL tt_GetProcessAffinityMask(HANDLE h, DWORD_PTR *pm, DWORD_PTR *sm)
 {
+    static void *s_qip;
+    if (void *fn = tt_ntdll_hooked(&s_qip, "NtQueryInformationProcess")) return get_proc_affinity_via_nt(fn, h, pm, sm);
     if (!is_current_process(h) && !tt::handle(h, TT_OBJ_PROCESS)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!pm || !sm) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     *sm = system_mask();
@@ -396,7 +482,7 @@ static tt_thread *desc_thread(HANDLE h, tt::Ref &o, LONG *hr)
 /* both return HRESULT_FROM_NT(NtSetInformationThread's status): success is 0x10000000 (FACILITY_NT_BIT), not S_OK */
 constexpr LONG S_OK_NT = 0x10000000;
 /* a NULL description clears it (Windows) */
-static WINAPI LONG tt_SetThreadDescription(HANDLE h, LPCWSTR d)
+LONG tt_set_thread_description_local(HANDLE h, LPCWSTR d)
 {
     tt::Ref o; LONG hr = 0;
     tt_thread *t = desc_thread(h, o, &hr);
@@ -437,8 +523,64 @@ static WINAPI LONG tt_SetThreadDescription(HANDLE h, LPCWSTR d)
     }
     return S_OK_NT;
 }
+static __attribute__((noinline)) LONG set_thread_desc_via_nt(void *fn, HANDLE h, LPCWSTR d)
+{
+    tt::GuestScratch<UNICODE_STRING> sc;
+    if (!sc) return (LONG)0xD0000017;
+    if (d) {
+        size_t n = tt_wcslen(d);
+        if (n > 0x7FFEu) n = 0x7FFEu;
+        sc->Length = (USHORT)(n * 2u);
+        sc->MaximumLength = (USHORT)((n + 1u) * 2u);
+        sc->Buffer = (WCHAR *)d;
+    } else {
+        sc->Length = sc->MaximumLength = 0;
+        sc->Buffer = NULL;
+    }
+    NTSTATUS st = tt_hooked_nt(fn, h, 38 /* ThreadNameInformation */, sc.get(), (ULONG)sizeof(UNICODE_STRING));
+    return (LONG)((ULONG)st | 0x10000000u);
+}
+static WINAPI LONG tt_SetThreadDescription(HANDLE h, LPCWSTR d)
+{
+    static void *s_sit;
+    if (void *fn = tt_ntdll_hooked(&s_sit, "NtSetInformationThread")) return set_thread_desc_via_nt(fn, h, d);
+    return tt_set_thread_description_local(h, d);
+}
+static __attribute__((noinline)) LONG get_thread_desc_via_nt(void *fn, HANDLE h, WCHAR **out)
+{
+    if (!out) return (LONG)0x80070057;
+    *out = NULL;
+    tt::GuestScratch<ULONG> ret_len;
+    if (!ret_len) return (LONG)0x8007000E;
+    ULONG cap = (ULONG)sizeof(UNICODE_STRING) + 256u;
+    uint8_t *qbuf = (uint8_t *)tt_heap_alloc(cap, true);
+    if (!qbuf) return (LONG)0x8007000E;
+    *ret_len.get() = 0;
+    NTSTATUS st = tt_hooked_nt(fn, h, 38 /* ThreadNameInformation */, qbuf, cap, ret_len.get());
+    if ((st == (NTSTATUS)0xC0000023 || st == (NTSTATUS)0xC0000004) && *ret_len.get() > cap && *ret_len.get() <= 0x20000u) {
+        tt_heap_free(qbuf);
+        cap = *ret_len.get();
+        qbuf = (uint8_t *)tt_heap_alloc(cap, true);
+        if (!qbuf) return (LONG)0x8007000E;
+        st = tt_hooked_nt(fn, h, 38 /* ThreadNameInformation */, qbuf, cap, ret_len.get());
+    }
+    if (st < 0) { tt_heap_free(qbuf); return (LONG)((ULONG)st | 0x10000000u); }
+    UNICODE_STRING us = {};
+    memcpy(&us, qbuf, sizeof us);
+    size_t n = us.Length / 2u;
+    WCHAR *r = (WCHAR *)tt_local_alloc((n + 1u) * 2u, false);
+    if (!r) { tt_heap_free(qbuf); return (LONG)0x8007000E; }
+    if (n && us.Buffer && tt_mem_readable(us.Buffer, n * 2u)) memcpy(r, us.Buffer, n * 2u);
+    else n = 0;
+    r[n] = 0;
+    tt_heap_free(qbuf);
+    *out = r;
+    return (LONG)((ULONG)st | 0x10000000u);
+}
 static WINAPI LONG tt_GetThreadDescription(HANDLE h, WCHAR **out)
 {
+    static void *s_qit;
+    if (void *fn = tt_ntdll_hooked(&s_qit, "NtQueryInformationThread")) return get_thread_desc_via_nt(fn, h, out);
     if (!out) return (LONG)0x80070057;   /* E_INVALIDARG */
     *out = NULL;
     tt::Ref o; LONG hr = 0;
@@ -519,8 +661,20 @@ int tt_process_is_32bit(HANDLE h)
 }
 extern DWORD tt_set_last_nt_error(NTSTATUS s);
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
+static __attribute__((noinline)) BOOL is_wow64_proc_via_nt(void *fn, HANDLE h, BOOL *w)
+{
+    tt::GuestScratch<ULONG_PTR> peb32;
+    if (!peb32) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    NTSTATUS st = tt_hooked_nt(fn, h, 26 /* ProcessWow64Information */, peb32.get(), (ULONG)sizeof(ULONG_PTR), (ULONG *)NULL);
+    if (st < 0) { tt_set_last_nt_error(st); return FALSE; }
+    if (!w) { ULONG_PTR info[2] = { 1, 0 }; tt_RaiseException(0xC0000005u, 0, 2, info); return FALSE; }
+    *w = *peb32.get() ? TRUE : FALSE;
+    return TRUE;
+}
 static WINAPI BOOL tt_IsWow64Process(HANDLE h, BOOL *w)
 {
+    static void *s_qip;
+    if (void *fn = tt_ntdll_hooked(&s_qip, "NtQueryInformationProcess")) return is_wow64_proc_via_nt(fn, h, w);
     int r = tt_process_is_32bit(h);
     if (r < 0) { tt_set_last_nt_error((NTSTATUS)0xC0000008); return FALSE; }
     if (!w) { ULONG_PTR info[2] = { 1, 0 }; tt_RaiseException(0xC0000005u, 0, 2, info); return FALSE; }
@@ -1126,7 +1280,6 @@ static WINAPI BOOL tt_GetProcessPriorityBoost(HANDLE h, BOOL *disabled)
 /* NtQuery/NtSetInformationProcess's scheduling classes (ntdll.cpp checked the handle and its access):
  * ProcessPriorityClass (18), ProcessAffinityMask (21), ProcessPriorityBoost (22), ProcessIoPriority (33).
  * Returns an NTSTATUS. Another process's are set and read there (tt_process_sched_serve, through its handle broker). */
-static const DWORD nt_classes[7] = { 0, 0x40, 0x20, 0x80, 0x100, 0x4000, 0x8000 };   /* PROCESS_PRIORITY_CLASS_* */
 extern bool tt_privilege_enabled(DWORD luid);
 LONG tt_process_sched_serve(bool set, int cls, uint8_t *d, DWORD il);
 LONG tt_process_sched_info(bool set, HANDLE h, int cls, void *buf, ULONG len, ULONG *ret)
@@ -1149,7 +1302,7 @@ LONG tt_process_sched_info(bool set, HANDLE h, int cls, void *buf, ULONG len, UL
         }
         if (b[1] < 1 || b[1] > 6) return bad_param;
         if (b[1] == 4 && !tt_privilege_enabled(14 /* SeIncreaseBasePriorityPrivilege */)) return no_priv;
-        return tt_SetPriorityClass(h, nt_classes[b[1]]) ? ok : denied;
+        return set_priority_class_local(h, nt_classes[b[1]]) ? ok : denied;
     case 21: {
         if (!set) {
             uint8_t d[24] = {}; bool reached = true;
@@ -1294,9 +1447,17 @@ static WINAPI BOOL tt_GetThreadInformation(HANDLE h, int cls, void *info, DWORD 
     return TRUE;
 }
 
-TT_EXPORTS("kernel32", process_thread, TT_X(SetProcessAffinityMask), TT_X(SetThreadPriority), TT_X(GetThreadPriority), TT_X(SetThreadPriorityBoost),
-    TT_X(SetPriorityClass), TT_X(GetPriorityClass), TT_X(SetThreadAffinityMask), TT_X(GetProcessAffinityMask), TT_X(SwitchToThread),
-    TT_X(GetCurrentProcessorNumber), TT_X(SetThreadDescription), TT_X(GetThreadDescription), TT_X(IsWow64Process), TT_X(ExitProcess),
+TT_NT_BRIDGE(SetThreadPriority)
+TT_NT_BRIDGE(SetPriorityClass)
+TT_NT_BRIDGE(GetPriorityClass)
+TT_NT_BRIDGE(SetThreadAffinityMask)
+TT_NT_BRIDGE(GetProcessAffinityMask)
+TT_NT_BRIDGE(SetThreadDescription)
+TT_NT_BRIDGE(GetThreadDescription)
+TT_NT_BRIDGE(IsWow64Process)
+TT_EXPORTS("kernel32", process_thread, TT_X(SetProcessAffinityMask), TT_XNT(SetThreadPriority), TT_X(GetThreadPriority), TT_X(SetThreadPriorityBoost),
+    TT_XNT(SetPriorityClass), TT_XNT(GetPriorityClass), TT_XNT(SetThreadAffinityMask), TT_XNT(GetProcessAffinityMask), TT_X(SwitchToThread),
+    TT_X(GetCurrentProcessorNumber), TT_XNT(SetThreadDescription), TT_XNT(GetThreadDescription), TT_XNT(IsWow64Process), TT_X(ExitProcess),
     TT_X(TerminateProcess), TT_X(TerminateThread), TT_X(SetThreadIdealProcessor), TT_X(SetThreadIdealProcessorEx),
     TT_X(GetThreadIdealProcessorEx), TT_X(GetThreadIOPendingFlag), TT_X(SetProcessPriorityBoost), TT_X(GetProcessPriorityBoost),
     TT_X(SetThreadInformation), TT_X(GetThreadInformation), TT_X(GetThreadGroupAffinity), TT_X(SetThreadGroupAffinity))

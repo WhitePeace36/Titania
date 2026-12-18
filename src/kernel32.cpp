@@ -7,6 +7,7 @@
 #include <emmintrin.h>
 #include "kernel32_internal.h"
 #include "nt_internal.h"
+#include "nt_hook_call.h"
 #include "proclist.h"
 #include "module_lookup.h"
 #include "nls.h"
@@ -21,8 +22,48 @@ static WINAPI void tt_RestoreLastError(DWORD e) { tt_set_last_error(e); }
 /* error modes only control which dialogs Windows shows; Titania shows none, but the values round-trip */
 static UINT process_error_mode;
 static thread_local DWORD thread_error_mode;
-static WINAPI UINT tt_SetErrorMode(UINT m) { UINT o = process_error_mode; process_error_mode = m; return o; }
-static WINAPI UINT tt_GetErrorMode(void) { return process_error_mode; }
+UINT tt_error_mode_get(void) { return __atomic_load_n(&process_error_mode, __ATOMIC_RELAXED); }
+UINT tt_error_mode_set(UINT m) { return __atomic_exchange_n(&process_error_mode, m, __ATOMIC_RELAXED); }
+static __attribute__((noinline)) UINT set_error_mode_via_nt(UINT m)
+{
+    static void *s_qip, *s_sip;
+    void *qip = tt_ntdll_export_in_image(&s_qip, "NtQueryInformationProcess");
+    void *sip = tt_ntdll_export_in_image(&s_sip, "NtSetInformationProcess");
+    tt::GuestScratch<ULONG> sc;
+    UINT old_win = tt_error_mode_get();
+    if (sc && qip) {
+        *sc.get() = 0;
+        if (tt_hooked_nt(qip, (HANDLE)(LONG_PTR)-1, 12 /* ProcessDefaultHardErrorMode */, sc.get(), (ULONG)sizeof(ULONG), (ULONG *)NULL) >= 0)
+            old_win = (UINT)(*sc.get() ^ 1u);
+    }
+    if (sc && sip) {
+        *sc.get() = (ULONG)(m ^ 1u);
+        tt_hooked_nt(sip, (HANDLE)(LONG_PTR)-1, 12 /* ProcessDefaultHardErrorMode */, sc.get(), (ULONG)sizeof(ULONG));
+    } else {
+        tt_error_mode_set(m);
+    }
+    return old_win;
+}
+static __attribute__((noinline)) UINT get_error_mode_via_nt(void *fn)
+{
+    tt::GuestScratch<ULONG> sc;
+    if (sc && tt_hooked_nt(fn, (HANDLE)(LONG_PTR)-1, 12 /* ProcessDefaultHardErrorMode */, sc.get(), (ULONG)sizeof(ULONG), (ULONG *)NULL) >= 0)
+        return (UINT)(*sc.get() ^ 1u);
+    return tt_error_mode_get();
+}
+static WINAPI UINT tt_SetErrorMode(UINT m)
+{
+    static void *s_qip, *s_sip;
+    if (tt_ntdll_hooked(&s_sip, "NtSetInformationProcess") || tt_ntdll_hooked(&s_qip, "NtQueryInformationProcess"))
+        return set_error_mode_via_nt(m);
+    return tt_error_mode_set(m);
+}
+static WINAPI UINT tt_GetErrorMode(void)
+{
+    static void *s_qip;
+    if (void *fn = tt_ntdll_hooked(&s_qip, "NtQueryInformationProcess")) return get_error_mode_via_nt(fn);
+    return tt_error_mode_get();
+}
 static WINAPI DWORD tt_GetThreadErrorMode(void) { return thread_error_mode; }
 static WINAPI BOOL tt_SetThreadErrorMode(DWORD m, DWORD *old)
 {
@@ -1326,7 +1367,9 @@ static bool fill_random(void *buf, size_t n)
 static WINAPI BOOLEAN tt_SystemFunction036(void *buf, ULONG n) { return fill_random(buf, n); }
 static WINAPI BOOL tt_ProcessPrng(BYTE *buf, SIZE_T n) { return fill_random(buf, n); }
 
-TT_EXPORTS("kernel32", k32misc, TT_X(GetLastError), TT_X(SetLastError), TT_X(RestoreLastError), TT_X(SetErrorMode), TT_X(GetErrorMode),
+TT_NT_BRIDGE(SetErrorMode)
+TT_NT_BRIDGE(GetErrorMode)
+TT_EXPORTS("kernel32", k32misc, TT_X(GetLastError), TT_X(SetLastError), TT_X(RestoreLastError), TT_XNT(SetErrorMode), TT_XNT(GetErrorMode),
     TT_X(GetThreadErrorMode), TT_X(SetThreadErrorMode), TT_X(RtlNtStatusToDosError), TT_X(QueryPerformanceCounter), TT_X(QueryPerformanceFrequency),
     TT_X(GetTickCount), TT_X(GetTickCount64), TT_X(timeGetTime), TT_X(GetSystemTimeAsFileTime), TT_X(GetSystemTimePreciseAsFileTime),
     TT_X(QueryInterruptTime), TT_X(QueryUnbiasedInterruptTime), TT_X(NtQuerySystemTime), TT_X(NtQueryPerformanceCounter), TT_X(GetSystemTime),

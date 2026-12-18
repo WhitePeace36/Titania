@@ -4440,3 +4440,14 @@ src/spawn.cpp             ^wave_1235_ldr_lifecycle_hooks\b
 src/ntdll.cpp             ^wave_1235_ldr_lifecycle_hooks\b
 src/sync.cpp              ^wave_1235_ldr_lifecycle_hooks\b
 src/instrcb.cpp           ^wave_1235_ldr_lifecycle_hooks\b
+# wave_1236: ARC Raiders kernelbase!kb_ntcall Nt*InformationProcess/Thread hook routing + TITANIA_DEBUG diagnostics
+tests/wave_1236_kb_ntinfo_hook.c ^wave_1236_kb_ntinfo_hook\b
+src/loader.cpp            ^(wave_1236_kb_ntinfo_hook|wave_1124_arc_ntcall_guest_stack_iat|wave_1196_kb_ntcall_regs_file_opts)\b
+src/kernel32.cpp          ^(wave_1236_kb_ntinfo_hook|threads|ntdll)\b
+src/kernel32_ext.cpp      ^(wave_1236_kb_ntinfo_hook|kernelext|process)\b
+src/kernel32_sysinfo.cpp  ^(wave_1236_kb_ntinfo_hook|process)\b
+src/loader_api.cpp        ^(wave_1236_kb_ntinfo_hook|process)\b
+src/process_thread.cpp    ^(wave_1236_kb_ntinfo_hook|process|threads)\b
+src/ntdll.cpp             ^(wave_1236_kb_ntinfo_hook|ntdll|process|threads)\b
+src/ntdll_sysinfo.cpp     ^(wave_1236_kb_ntinfo_hook|ntdll)\b
+src/seh.cpp               ^(wave_1236_kb_ntinfo_hook|wave_1210_diag_callee_global|seh)\b
