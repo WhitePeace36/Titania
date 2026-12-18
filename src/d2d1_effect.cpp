@@ -2318,6 +2318,7 @@ HRESULT custom_effect_draw(ID2D1DeviceContext *dc, const EffectHost &h, tt::IUnk
     HRESULT hr = custom_effect_bounds(h, o, &bounds);
     if (FAILED(hr)) return hr;
     /* Re-snapshot output node after bounds/PrepareForRender in case graph changed. */
+    node_ref.reset();
     {
         FLock l(ce->dev->factory);
         node_ref = ce->graph ? ce->graph->output_ : nullptr;

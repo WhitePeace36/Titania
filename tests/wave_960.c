@@ -642,6 +642,10 @@ static void test_actctx(void)
         pw->cbSize = part_w;
         pw->dwFlags = ACTCTX_FLAG_RESOURCE_NAME_VALID;
         pw->lpSource = L"C:\\nonexistent_wave960.manifest";
+        /* Win11 26100 (9e8d3e034 / wave_1134): cbSize shorter than the flagged field fails ERROR_INVALID_PARAMETER
+         * without reading OOB into the guard page; dwFlags=0 proceeds to manifest lookup (ERROR_FILE_NOT_FOUND). */
+        CHECK(CreateActCtxW(pw) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_PARAMETER, "CreateActCtxW partial cbSize page-boundary (flagged)");
+        pw->dwFlags = 0;
         CHECK(CreateActCtxW(pw) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND, "CreateActCtxW partial cbSize page-boundary");
         ULONG part_a = (ULONG)(offsetof(ACTCTXA, lpResourceName) + 1);
         ACTCTXA *pa = (ACTCTXA *)(two + 4096 - part_a);
@@ -649,6 +653,8 @@ static void test_actctx(void)
         pa->cbSize = part_a;
         pa->dwFlags = ACTCTX_FLAG_RESOURCE_NAME_VALID;
         pa->lpSource = "C:\\nonexistent_wave960.manifest";
+        CHECK(CreateActCtxA(pa) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_PARAMETER, "CreateActCtxA partial cbSize page-boundary (flagged)");
+        pa->dwFlags = 0;
         CHECK(CreateActCtxA(pa) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND, "CreateActCtxA partial cbSize page-boundary");
         VirtualFree(two, 0, MEM_RELEASE);
     }

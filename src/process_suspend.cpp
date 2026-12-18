@@ -355,7 +355,8 @@ static bool at_syscall(void *uc, uintptr_t *caller)
     return true;
 }
 /* true: do not stop here, the suspender asks again */
-static int guard_fault_test, guard_faults __attribute__((unused));   /* test hook op 44 (x86-64) */
+static int guard_fault_test, guard_faults __attribute__((unused));   /* test hook op 45 (x86-64) */
+static unsigned susp_host_entry_stops __attribute__((unused));       /* test hook op 42 arg 1 (x86-64) */
 static bool pc_no_stop(void *uc)
 {
     uintptr_t pc = UC_PC(uc), caller;
@@ -1424,6 +1425,14 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
         t->susp_rgn = true;
     }
     susp_ctx_unlock(t);
+#ifdef __x86_64__
+    if (fresh) {
+        uintptr_t hc;
+        extern int tt_syscall_host_entry_pc(uintptr_t, uintptr_t *);
+        if (tt_syscall_host_entry_pc(UC_PC(ucv), &hc))
+            __atomic_add_fetch(&susp_host_entry_stops, 1, __ATOMIC_RELAXED);
+    }
+#endif
     __atomic_store_n(&t->susp_in, 1, __ATOMIC_SEQ_CST);
     /* declared terminated while it was still inside a region (tt_thread_terminated_at_exit): out of it now (this is
      * its own stop, outside every lock), bounce out of SIG_SUSPEND to normal context before tearing down */
@@ -1962,7 +1971,11 @@ static WINAPI LONGLONG tt_TitaniaRegionTest(int op, DWORD arg)
             for (int k = 0; k < 64; k++) { long r; __asm__ volatile("syscall" : "=a"(r) : "a"((long)SYS_getppid) : "rcx", "r11", "memory"); }
         return n;
     }
-    if (op == 42) { extern char tt_sud_host_entry[]; return (LONG)((uintptr_t)tt_sud_host_entry & 0xFFFFFFFFu); }
+    if (op == 42) {
+        if (arg == 1) return (LONG)__atomic_load_n(&susp_host_entry_stops, __ATOMIC_RELAXED);
+        extern char tt_sud_host_entry[];
+        return (LONG)((uintptr_t)tt_sud_host_entry & 0xFFFFFFFFu);
+    }
     if (op == 43) { extern long tt_syscall_resume_depth(void); return (LONG)tt_syscall_resume_depth(); }   /* resume slots in use */
     if (op == 44) { extern uintptr_t tt_syscall_host_syscall_pc(void); return (LONG)(uint32_t)(tt_syscall_host_syscall_pc() >> (arg ? 32 : 0)); }   /* the host entry's syscall (arg 0 low, 1 high half) */
     if (op == 45) {   /* stops in the host entry answer "busy" and fault under tt_unwind_guard (arg 1) or not (0): the faults so far */

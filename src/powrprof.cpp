@@ -1208,13 +1208,15 @@ static WINAPI BOOLEAN tt_DevicePowerEnumDevices(ULONG query_index, ULONG interp_
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    bool open = false;
     {
         tt::ScopedLock lk(g_pwr_lock);
-        if (!pwr_ext().device_power_open) {
-            *buf_size = 0;
-            tt_set_last_error(ERROR_FILE_NOT_FOUND);
-            return FALSE;
-        }
+        open = pwr_ext().device_power_open;
+    }
+    if (!open) {
+        *buf_size = 0;
+        tt_set_last_error(ERROR_FILE_NOT_FOUND);
+        return FALSE;
     }
     if ((interp_flags & 0x08000000u /* DEVICEPOWER_FILTER_WAKEENABLED */) || query_index >= 1) {
         *buf_size = 0;

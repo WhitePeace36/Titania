@@ -1575,11 +1575,17 @@ HRESULT tt_rtwq_register_platform_events(IRtwqPlatformEvents_ *events)
     if (!box) return E_OUTOFMEMORY;
     events->AddRef();
     bool dup = false;
+    bool started = false;
     {
         tt::ScopedLock l(platform_lock_m);
-        for (auto *e : platform_events) if (e->p == events) { dup = true; break; }
-        if (!dup) platform_events.push_back(box);
+        if (startup_count > 0) {
+            started = true;
+        } else {
+            for (auto *e : platform_events) if (e->p == events) { dup = true; break; }
+            if (!dup) platform_events.push_back(box);
+        }
     }
+    if (started) { box->unpin(); return (HRESULT)0x8000FFFFu; }
     if (dup) box->unpin();
     return S_OK;
 }

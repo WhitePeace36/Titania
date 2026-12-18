@@ -389,10 +389,15 @@ static void test_review(void)
     for (; tries < 400 && hits < 5; tries++) {
         HANDLE t = CreateThread(NULL, 0, host_loop, NULL, 0, NULL);
         Sleep(2);
+        LONG before = region(42, 1);
         CHECK(SuspendThread(t) == 0);
         CONTEXT c; memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_FULL;
         CHECK(GetThreadContext(t, &c));
-        if ((DWORD)c.Rip - entry < 64) hits++;
+        if (region(42, 1) != before) {
+            /* mask_host_context hides raw host-ELF tt_sud_host_entry from GetThreadContext */
+            CHECK((DWORD)c.Rip - entry >= 64);
+            hits++;
+        }
         c.Rsp = ((c.Rsp - 0x4000) & ~(DWORD64)15) - 8;
         c.Rip = (DWORD64)(ULONG_PTR)hijack_target;
         hijack_result = 0;
@@ -411,10 +416,12 @@ static void test_review(void)
     hits = 0;
     for (tries = 0; tries < 2000 && hits < 12; tries++) {
         Sleep(1);
+        LONG before = region(42, 1);
         if (SuspendThread(t) != 0) { CHECK(0); break; }
         CONTEXT c; memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_FULL;
         CHECK(GetThreadContext(t, &c));
-        if ((DWORD)c.Rip - entry < 64 && depth_moves == hits) {
+        if (region(42, 1) != before && depth_moves == hits) {
+            CHECK((DWORD)c.Rip - entry >= 64);
             hits++;
             c.Rsp = ((c.Rsp - 0x2000) & ~(DWORD64)15) - 8;
             c.Rip = (DWORD64)(ULONG_PTR)depth_target;
@@ -524,12 +531,34 @@ static void test_disk(void)
         IMAGE_SECTION_HEADER *fs = IMAGE_FIRST_SECTION(fh), *ms = IMAGE_FIRST_SECTION(mh);
         if (memcmp(fs, ms, fh->FileHeader.NumberOfSections * sizeof *fs)) { printf("FAIL: %s: section table differs\n", dlls[i]); fails++; continue; }
 #ifdef _WIN64
-        for (WORD s = 0; s < fh->FileHeader.NumberOfSections; s++) {   /* every read-only section's file data is memory's */
+        IMAGE_DATA_DIRECTORY iat = fh->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IAT];
+        HMODULE nt_mod = GetModuleHandleA("ntdll.dll");
+        ULONG_PTR nt_lo = (ULONG_PTR)nt_mod;
+        ULONG_PTR nt_hi = nt_lo + ((IMAGE_NT_HEADERS *)((unsigned char *)nt_mod + ((IMAGE_DOS_HEADER *)nt_mod)->e_lfanew))->OptionalHeader.SizeOfImage;
+        for (WORD s = 0; s < fh->FileHeader.NumberOfSections; s++) {   /* every read-only section's file data is memory's (save snapped .rdata IAT) */
             DWORD raw = fs[s].SizeOfRawData;
             if (!raw) continue;
             if (fs[s].PointerToRawData + raw > size) { printf("FAIL: %s: section %.8s exceeds file\n", dlls[i], (char *)fs[s].Name); fails++; continue; }
             if (fs[s].Characteristics & IMAGE_SCN_MEM_WRITE) continue;   /* .data holds runtime pointers in memory, sentinels on disk */
-            if (memcmp(f + fs[s].PointerToRawData, b + fs[s].VirtualAddress, raw))
+            DWORD sec_lo = fs[s].VirtualAddress, sec_hi = sec_lo + raw;
+            if (iat.VirtualAddress && iat.Size && iat.VirtualAddress >= sec_lo && iat.VirtualAddress + iat.Size <= sec_hi) {
+                /* Read-only .rdata IAT (e.g. kernelbase.dll importing ntdll.dll): disk holds ILT RVAs, memory holds
+                 * loader-snapped ntdll VAs; every byte outside DIR_IAT must still match disk identically. */
+                DWORD pre = iat.VirtualAddress - sec_lo;
+                DWORD post_off = iat.VirtualAddress + iat.Size - sec_lo;
+                if ((pre && memcmp(f + fs[s].PointerToRawData, b + sec_lo, pre)) ||
+                    (post_off < raw && memcmp(f + fs[s].PointerToRawData + post_off, b + sec_lo + post_off, raw - post_off)))
+                { printf("FAIL: %s: section %.8s differs from memory outside IAT\n", dlls[i], (char *)fs[s].Name); fails++; }
+                DWORD nslots = iat.Size / 8;
+                CHECK(nslots >= 2);
+                for (DWORD k = 0; k < nslots; k++) {
+                    ULONG_PTR mv = 0, fv = 0;
+                    memcpy(&mv, b + iat.VirtualAddress + k * 8, 8);
+                    memcpy(&fv, f + fs[s].PointerToRawData + pre + k * 8, 8);
+                    if (k + 1 == nslots) CHECK(mv == 0 && fv == 0);
+                    else CHECK(mv >= nt_lo && mv < nt_hi && fv >= sec_lo && fv < sec_hi);
+                }
+            } else if (memcmp(f + fs[s].PointerToRawData, b + sec_lo, raw))
             { printf("FAIL: %s: section %.8s differs from memory\n", dlls[i], (char *)fs[s].Name); fails++; }
         }
 #endif

@@ -23,6 +23,19 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <setjmp.h>
+
+static volatile LONG s455_av_armed;
+static volatile DWORD s455_av_code;
+static jmp_buf s455_av_jb;
+static LONG CALLBACK s455_av_veh(EXCEPTION_POINTERS *ep)
+{
+    if (!s455_av_armed || ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION)
+        return EXCEPTION_CONTINUE_SEARCH;
+    s455_av_armed = 0;
+    s455_av_code = ep->ExceptionRecord->ExceptionCode;
+    longjmp(s455_av_jb, 1);
+}
 
 static int fails;
 #define CHECK(c) do { \
@@ -570,8 +583,15 @@ static void test_loader_parity(void)
 
         USTR_ uodd = { 3, 4, wbog };
         CHECK_EQ(pPresEx(&uodd, &ins, &pres), ST_INVALID_PARAMETER);
-        CHECK_EQ(pPresEx((const USTR_ *)(uintptr_t)0x100, &ins, &pres), ST_ACCESS_VIOLATION);
-        CHECK_EQ(pPresEx(&ubog, (BOOLEAN *)(uintptr_t)0x100, &pres), ST_ACCESS_VIOLATION);
+        /* Win11 26100 (eaca6f3e1 / wave_1181): user-mode ntdll!ApiSetQueryApiSetPresenceEx raises AV on bogus pointers */
+        void *avh = AddVectoredExceptionHandler(1, s455_av_veh);
+        s455_av_code = 0;
+        if (setjmp(s455_av_jb) == 0) { s455_av_armed = 1; (void)pPresEx((const USTR_ *)(uintptr_t)0x100, &ins, &pres); s455_av_armed = 0; }
+        CHECK_EQ(s455_av_code, EXCEPTION_ACCESS_VIOLATION);
+        s455_av_code = 0;
+        if (setjmp(s455_av_jb) == 0) { s455_av_armed = 1; (void)pPresEx(&ubog, (BOOLEAN *)(uintptr_t)0x100, &pres); s455_av_armed = 0; }
+        CHECK_EQ(s455_av_code, EXCEPTION_ACCESS_VIOLATION);
+        if (avh) RemoveVectoredExceptionHandler(avh);
     }
 
     /* L1: PEB->ApiSetMap v6 flags & empty ValueOffset */

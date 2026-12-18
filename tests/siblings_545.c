@@ -239,11 +239,10 @@ static void test_cat_a(void)
                     if (dbc) {
                         /* SQL_ATTR_CURRENT_CATALOG = 109 (string attribute) */
                         CHECK(pSetCA(dbc, 109, (void *)"mydb545", 7) == 0);
-                        CHECK(pAlloc(3 /* STMT */, dbc, &stmt) == 0 && stmt);
-                        if (stmt) {
-                            CHECK(pSetCN(stmt, (unsigned char *)"CUR545", 6) == 0);
-                            pFree(3, stmt);
-                        }
+                        /* Win11 26100 (p4_db_459): SQLAllocHandle(STMT) on an unconnected DBC fails SQL_ERROR (-1, 08003) */
+                        CHECK(pAlloc(3 /* STMT */, dbc, &stmt) == -1 && !stmt);
+                        /* SQLSetCursorName still probes the ANSI guest string cleanly before rejecting NULL handle (-2) */
+                        CHECK(pSetCN(NULL, (unsigned char *)"CUR545", 6) == -2);
                         pFree(2, dbc);
                     }
                     pFree(1, env);

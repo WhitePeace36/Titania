@@ -336,15 +336,23 @@ static void test_crypt_asn1_and_kpi(void)
           "5-byte 0x100000003 err=%#lx (want CRYPT_E_ASN1_LARGE %#lx)",
           (unsigned long)GetLastError(), (unsigned long)CRYPT_E_ASN1_LARGE);
 
-    /* Negative INTEGER (-1) in unsigned DWORD field MUST fail with CRYPT_E_ASN1_LARGE */
+    /* Win11 26100 (79582d34a / wave_1010_sweep61_63): dwPathLenConstraint is encoded/decoded as a signed 32-bit
+     * INTEGER, so -1 (02 01 FF) decodes back to 0xFFFFFFFFu; a 5-byte negative INTEGER still fails CRYPT_E_ASN1_LARGE. */
     const BYTE bc_neg[] = { 0x30, 0x06, 0x01, 0x01, 0xFF, 0x02, 0x01, 0xFF };
+    memset(&info, 0, sizeof(info));
+    cb = sizeof(info);
+    CHECK(CryptDecodeObjectEx(X509_ASN_ENCODING, X509_BASIC_CONSTRAINTS2, bc_neg, sizeof(bc_neg),
+                              0, NULL, &info, &cb) && info.fPathLenConstraint && info.dwPathLenConstraint == 0xFFFFFFFFu,
+          "signed -1 pathLen decode failed (got %#lx err=%#lx)",
+          (unsigned long)info.dwPathLenConstraint, (unsigned long)GetLastError());
+    const BYTE bc_neg5[] = { 0x30, 0x0A, 0x01, 0x01, 0xFF, 0x02, 0x05, 0xFF, 0x7F, 0xFF, 0xFF, 0xFF };
     cb = sizeof(info);
     SetLastError(0);
-    CHECK(!CryptDecodeObjectEx(X509_ASN_ENCODING, X509_BASIC_CONSTRAINTS2, bc_neg, sizeof(bc_neg),
+    CHECK(!CryptDecodeObjectEx(X509_ASN_ENCODING, X509_BASIC_CONSTRAINTS2, bc_neg5, sizeof(bc_neg5),
                                0, NULL, &info, &cb),
-          "negative pathLen unexpectedly succeeded");
+          "5-byte negative pathLen unexpectedly succeeded");
     CHECK(GetLastError() == (DWORD)CRYPT_E_ASN1_LARGE,
-          "negative pathLen err=%#lx", (unsigned long)GetLastError());
+          "5-byte negative pathLen err=%#lx", (unsigned long)GetLastError());
 
     /* X509_INTEGER 5-byte rejection */
     const BYTE int5[] = { 0x02, 0x05, 0x01, 0x00, 0x00, 0x00, 0x01 };
