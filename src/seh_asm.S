@@ -688,6 +688,47 @@ tt_ntb_bridge_ret:
     .cfi_endproc
     .size tt_ntb_bridge, .-tt_ntb_bridge
 
+/* Tail of kernelbase.dll's kb_ntcall (loader.cpp): jumped to via kernelbase .data+KB_DATA_PTRS_OFF
+ * after call [rip + iat_slot] returns. Restores host rsp from tt_ntb_host_rec->kb_host_rsp when
+ * kb_ntcall pivoted onto the guest stack (tt_ntb_host_rec->guest_rec == rbp), or uses rbp directly
+ * when kb_ntcall stayed on its caller's stack (live == NULL); then restores host xmm6-15 and GP
+ * non-volatiles and returns rax (NTSTATUS) to tt_hooked_nt. */
+    .globl tt_kb_ntcall_ret
+    .type tt_kb_ntcall_ret, @function
+tt_kb_ntcall_ret:
+    .cfi_startproc
+    movq %rbp, %rcx
+    movq %fs:tt_ntb_host_rec@tpoff, %rdx
+    testq %rdx, %rdx
+    jz 1f
+    cmpq 0x18(%rdx), %rbp
+    jne 1f
+    movq 0x28(%rdx), %rcx
+    movq $0, 0x28(%rdx)
+1:  movq %rcx, %rsp
+    movups 0x00(%rsp), %xmm6
+    movups 0x10(%rsp), %xmm7
+    movups 0x20(%rsp), %xmm8
+    movups 0x30(%rsp), %xmm9
+    movups 0x40(%rsp), %xmm10
+    movups 0x50(%rsp), %xmm11
+    movups 0x60(%rsp), %xmm12
+    movups 0x70(%rsp), %xmm13
+    movups 0x80(%rsp), %xmm14
+    movups 0x90(%rsp), %xmm15
+    addq $0xa8, %rsp
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rdi
+    popq %rsi
+    popq %rbx
+    popq %rbp
+    ret
+    .cfi_endproc
+    .size tt_kb_ntcall_ret, .-tt_kb_ntcall_ret
+
 /* void RtlRaiseException(EXCEPTION_RECORD *rec) */
     .globl tt_RtlRaiseException
     .type tt_RtlRaiseException, @function

@@ -2903,16 +2903,20 @@ static void log_icb_fault(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, const
     if (!exec_ret) return;
     /* an execute fault (not a reserved page): the call that jumped there and the branch before it, i.e. the 64 bytes
      * before [rsp], the stack it left (return address, home area) and its operands */
-    auto bytes_before = [&](const char *what, uintptr_t at) {
-        p = crash_append_str(buf, sizeof buf, 0, what);
-        for (uintptr_t a = at - 64; a < at; a += 8) {
-            size_t w;
-            if (!tt_seh_safe_read(a, &w, sizeof w)) { p = crash_append_str(buf, sizeof buf, p, " ?? ?? ?? ?? ?? ?? ?? ??"); continue; }
-            for (int i = 0; i < 8; i++) { p = crash_append_str(buf, sizeof buf, p, " "); p = crash_append_hex2(buf, sizeof buf, p, (uint8_t)(w >> 8 * i)); }
+    auto bytes_before = [&](const char *what, uintptr_t at, size_t nbytes) {
+        for (size_t off = nbytes; off > 0; off -= 64) {
+            p = crash_append_str(buf, sizeof buf, 0, off == nbytes ? what : "    +");
+            if (off != nbytes) { p = crash_append_hex(buf, sizeof buf, p, (uint64_t)(nbytes - off)); p = crash_append_str(buf, sizeof buf, p, ":"); }
+            uintptr_t end = at - (off - 64);
+            for (uintptr_t a = at - off; a < end; a += 8) {
+                size_t w;
+                if (!tt_seh_safe_read(a, &w, sizeof w)) { p = crash_append_str(buf, sizeof buf, p, " ?? ?? ?? ?? ?? ?? ?? ??"); continue; }
+                for (int i = 0; i < 8; i++) { p = crash_append_str(buf, sizeof buf, p, " "); p = crash_append_hex2(buf, sizeof buf, p, (uint8_t)(w >> 8 * i)); }
+            }
+            crash_write_line(tt_process::tt_log_fd_cached(), buf, p);
         }
-        crash_write_line(tt_process::tt_log_fd_cached(), buf, p);
     };
-    bytes_before("  64 bytes before [rsp]:", ret);
+    bytes_before("  64 bytes before [rsp]:", ret, 64);
     p = crash_append_str(buf, sizeof buf, 0, "  [rsp..rsp+0x28]:");
     for (int i = 0; i < 6; i++) {
         size_t w;
@@ -2949,7 +2953,7 @@ static void log_icb_fault(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, const
             p = append_code_addr(buf, sizeof buf, p, c.Rip);
             p = crash_append_str(buf, sizeof buf, p, ", rsp 0x");
             crash_write_line(tt_process::tt_log_fd_cached(), buf, crash_append_hex(buf, sizeof buf, p, c.Rsp));
-            bytes_before("  64 bytes before the caller's return address:", c.Rip);
+            bytes_before("  256 bytes before the caller's return address:", c.Rip, 256);
         }
         if (kb && c.Rip > kb && (c.Rip ^ kb) < 0x1000) {   /* kernelbase's raise page past kb_ntcall's entry is all kb_ntcall */
             p = crash_append_str(buf, sizeof buf, 0, "  kb_ntcall frame: rsp 0x");

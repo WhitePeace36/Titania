@@ -4056,3 +4056,11 @@ src/msctf.cpp             ^(msctf_scard|wave_1195_msctf_tsf_aion2)\b
 # wave_1187: Direct2D 100% interface closure (17 remaining interfaces)
 tests/wave_1187_d2d1_complete_100.c ^wave_1187_d2d1_complete_100\b
 src/d2d1*                 ^wave_1187_d2d1_complete_100\b
+
+# Wave 1196: ARC Raiders kb_ntcall non-volatile GP+XMM6-15 reload, off-register host rsp, create_file_via_nt CreateOptions/OA parity
+tests/wave_1196_kb_ntcall_regs_file_opts.c ^wave_1196_kb_ntcall_regs_file_opts\b
+src/loader.cpp            ^(wave_1050_kb_hook_trampoline|wave_1124_arc_ntcall_guest_stack_iat|wave_1196_kb_ntcall_regs_file_opts)\b
+src/seh_asm.S             ^(wave_1050_kb_hook_trampoline|wave_1124_arc_ntcall_guest_stack_iat|wave_1196_kb_ntcall_regs_file_opts)\b
+src/nt_hook_call.h        ^(wave_1050_kb_hook_trampoline|wave_1124_arc_ntcall_guest_stack_iat|wave_1196_kb_ntcall_regs_file_opts)\b
+src/file.cpp              ^(files|wave_1196_kb_ntcall_regs_file_opts)\b
+src/seh.cpp               ^(wave_1050_kb_hook_trampoline|wave_1124_arc_ntcall_guest_stack_iat|wave_1196_kb_ntcall_regs_file_opts)\b

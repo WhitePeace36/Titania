@@ -1146,6 +1146,7 @@ enum : uint32_t {
     NT_DATA_INITBLK_OFF = 0x100,  /* ntdll!LdrSystemDllInitBlock (PS_SYSTEM_DLL_INIT_BLOCK, 0xF0 bytes) */
     NT_DATA_PTRS_OFF    = 0x200,  /* ntdll nt_body_ptrs[] off .data + 0 so blind .data + 0 writes cannot clobber RtlUserThreadStart */
     K32_DATA_PTRS_OFF   = 0x200,  /* kernel32 k32_body_ptrs (GetProcAddress) off .data + 0 */
+    KB_DATA_PTRS_OFF    = 0x200,  /* kernelbase kb_ntcall tail pointer (tt_kb_ntcall_ret) off .data + 0 */
     U32_DATA_SHAREDINFO_OFF = 0x000, /* user32!gSharedInfo (SHAREDINFO, <= 0x240 bytes) */
     U32_DATA_SC_SENDMSG_OFF = 0x300, /* user32!gapfnScSendMessage (32 dispatch slots, <= 0x100 bytes) */
     U32_DATA_SERVERINFO_OFF = 0x500, /* user32 in-image SERVERINFO target for gSharedInfo.psi */
@@ -1155,14 +1156,17 @@ enum : uint32_t {
 };
 static_assert(U32_DATA_KCB_OFF + TT_U32_KCB_COUNT * sizeof(void *) == 0x1000u, "user32 KernelCallbackTable fits in .data page");
 void **tt_u32_kcb_table = nullptr;
-/* WINAPI uintptr_t kb_ntcall(void *fn, const uintptr_t args[11], void *rec): calls fn(args[0..10]) from kernelbase's
- * .text, as Windows' kernelbase calls ntdll: a program's hook on an ntdll export (ARC Raiders' runtime.dll on
- * NtCreateFile) sees a return address in a listed MEM_IMAGE module whose .pdata unwinds to the Win32 caller, never
- * Titania's ELF. Always 11 arguments (the most an Nt* takes); rbx restores the host stack whatever the callee pops.
+/* WINAPI uintptr_t kb_ntcall(void *fn, const uintptr_t args[11], void *rec, uintptr_t *save_rsp): calls fn(args[0..10])
+ * from kernelbase's .text, as Windows' kernelbase calls ntdll: a program's hook on an ntdll export (ARC Raiders'
+ * runtime.dll on NtCreateFile) sees a return address in a listed MEM_IMAGE module whose .pdata unwinds to the Win32
+ * caller, never Titania's ELF. Always 11 arguments (the most an Nt* takes).
  * x86-64: an MSVC-shaped frame (push rbp..r15, sub 0xa8, xmm6-15 at +0, then rbp) whose UNWIND_INFO (+100) the hook's
  * walker reverses; when rec != NULL (the record seh_asm.S's tt_ntb_bridge pushed on the guest stack right below the
- * Win32 caller's return address), rbp is set to rec AND rsp is switched back to the guest stack right below the zeroed
- * 0x180-byte guest scratch area [(rec & -16) - 0x1e0 .. rec), so zero host ELF frames exist anywhere on the guest stack.
+ * Win32 caller's return address), host rsp is saved off-register to *save_rsp (tt_ntb_host_rec->kb_host_rsp), rbp is
+ * set to rec, rsp switches to the guest stack right below the zeroed 0x180-byte guest scratch area
+ * [(rec & -16) - 0x1e0 .. rec), and all guest non-volatiles (rbx, rsi, rdi, r12-r15, xmm6-15) are reloaded from rec
+ * (with r11 cleared) so zero host-stack or host-ELF pointers exist in any register or on the guest stack; after the
+ * call returns, KB_NT_DONE jumps via .data+KB_DATA_PTRS_OFF to tt_kb_ntcall_ret to restore host rsp and non-volatiles.
  * The call is Windows' kernelbase import call, "FF 15 rel32" (call [rip + iat_slot]) directly through kernelbase.dll's
  * real read-only .rdata IMAGE_DIRECTORY_ENTRY_IAT (resolved to ntdll.dll's exports before mprotect(PROT_READ)), backed
  * by a real IMAGE_DIRECTORY_ENTRY_IMPORT descriptor for ntdll.dll. */
@@ -1190,9 +1194,10 @@ static constexpr const char *kb_nt_imports[] = {
 enum : uint32_t {
     KB_NT_SLOTS = (uint32_t)(sizeof(kb_nt_imports) / sizeof(kb_nt_imports[0])),
     KB_NT_STUB = 16,                     /* stub i: call [rip + iat slot i]; jmp KB_NT_DONE; int3 x5 */
-    KB_NT_SLOTS_LEA = 0xb2,              /* lea r9, [rip + iat]: rel32 at +3 */
-    KB_NT_FULL_JMP = 0xdd,               /* jmp KB_NT_DONE: rel32 at +1 */
-    KB_NT_STUBS = 0x100, KB_NT_DONE = KB_NT_STUBS + KB_NT_SLOTS * KB_NT_STUB,
+    KB_NT_SLOTS_LEA = 0x11e,             /* lea r9, [rip + iat]: rel32 at +3 */
+    KB_NT_FULL_JMP = 0x14c,              /* jmp KB_NT_DONE: rel32 at +1 */
+    KB_NT_STUBS = 0x180, KB_NT_DONE = KB_NT_STUBS + KB_NT_SLOTS * KB_NT_STUB,
+    KB_NT_TAIL_LEN = 6,                  /* jmp qword ptr [rip + disp32] -> tt_kb_ntcall_ret */
     KB_IMP_RESERVE = 0x1000,             /* dedicated 4 KiB page in kernelbase .rdata (at L.kb_imp_rva = L.dir_end - 0x2000) */
     KB_IMP_IAT_OFF = 0x000,              /* IMAGE_THUNK_DATA64[KB_NT_SLOTS + 1] (DIR_IAT) */
     KB_IMP_DESC_OFF = 0x140,             /* IMAGE_IMPORT_DESCRIPTOR[2] (DIR_IMPORT) */
@@ -1247,11 +1252,13 @@ static constexpr uint8_t kb_ntcall_code[] = {
 #undef KB_XMM
     0x44, 0x0F, 0x11, 0xB4, 0x24, 0x80, 0, 0, 0,   /* movups [rsp + 0x80], xmm14 (@0x49) */
     0x44, 0x0F, 0x11, 0xBC, 0x24, 0x90, 0, 0, 0,   /* movups [rsp + 0x90], xmm15 (@0x52) */
-    0x48, 0x89, 0xE3,                   /* mov rbx, rsp (saves HOST rsp) */
     0x4D, 0x85, 0xC0,                   /* test r8, r8 */
     0x4C, 0x0F, 0x44, 0xC4,             /* cmovz r8, rsp */
-    0x4C, 0x89, 0xC5,                   /* mov rbp, r8 (prolog end: @0x5f, UWOP_SET_FPREG) */
-    0x48, 0x89, 0xEC,                   /* @0x5f: mov rsp, rbp (switches to GUEST stack when rec != NULL) */
+    0x4C, 0x89, 0xC5,                   /* mov rbp, r8 (prolog end: @0x5c, UWOP_SET_FPREG) */
+    0x4D, 0x85, 0xC9,                   /* @0x5c: test r9, r9 (save_rsp slot on host bridge frame) */
+    0x74, 0x03,                         /* jz +3 (@0x64) */
+    0x49, 0x89, 0x21,                   /* mov [r9], rsp (save host rsp off-register) */
+    0x48, 0x89, 0xEC,                   /* @0x64: mov rsp, rbp (switches to GUEST stack when rec != NULL) */
     0x48, 0x83, 0xE4, 0xF0,             /* and rsp, -16 (16-byte align) */
     0x48, 0x81, 0xEC, 0xE0, 0x01, 0, 0, /* sub rsp, 0x1e0 (0x180 guest scratch + 0x60 shadow/args) */
     0x49, 0x89, 0xCA,                   /* mov r10, rcx (fn) */
@@ -1259,42 +1266,46 @@ static constexpr uint8_t kb_ntcall_code[] = {
 #define KB_ARG(d) 0x49, 0x8B, 0x43, d, 0x48, 0x89, 0x44, 0x24, d   /* mov rax, [r11 + d]; mov [rsp + d], rax */
     KB_ARG(0x20), KB_ARG(0x28), KB_ARG(0x30), KB_ARG(0x38), KB_ARG(0x40), KB_ARG(0x48), KB_ARG(0x50),
 #undef KB_ARG
-    /* @0xb2: look up fn in kernelbase's read-only .rdata IAT (zero writes!) */
+    /* @0xb7: reload guest caller's non-volatile GP + XMM6-15 from [rbp + ...] so zero host pointers enter the hook */
+    0x4C, 0x8B, 0xBD, 0xA8, 0, 0, 0,    /* mov r15, [rbp + 0xa8] */
+    0x4C, 0x8B, 0xB5, 0xB0, 0, 0, 0,    /* mov r14, [rbp + 0xb0] */
+    0x4C, 0x8B, 0xAD, 0xB8, 0, 0, 0,    /* mov r13, [rbp + 0xb8] */
+    0x4C, 0x8B, 0xA5, 0xC0, 0, 0, 0,    /* mov r12, [rbp + 0xc0] */
+    0x48, 0x8B, 0xBD, 0xC8, 0, 0, 0,    /* mov rdi, [rbp + 0xc8] */
+    0x48, 0x8B, 0xB5, 0xD0, 0, 0, 0,    /* mov rsi, [rbp + 0xd0] */
+    0x48, 0x8B, 0x9D, 0xD8, 0, 0, 0,    /* mov rbx, [rbp + 0xd8] */
+    0x0F, 0x10, 0x75, 0x00,             /* movups xmm6, [rbp + 0x00] */
+    0x0F, 0x10, 0x7D, 0x10,             /* movups xmm7, [rbp + 0x10] */
+#define KB_XMM_BP(r, d) 0x44, 0x0F, 0x10, r, d   /* movups xmm8+, [rbp + d] */
+    KB_XMM_BP(0x45, 0x20), KB_XMM_BP(0x4D, 0x30), KB_XMM_BP(0x55, 0x40), KB_XMM_BP(0x5D, 0x50), KB_XMM_BP(0x65, 0x60), KB_XMM_BP(0x6D, 0x70),
+#undef KB_XMM_BP
+    0x44, 0x0F, 0x10, 0xB5, 0x80, 0, 0, 0,   /* movups xmm14, [rbp + 0x80] */
+    0x44, 0x0F, 0x10, 0xBD, 0x90, 0, 0, 0,   /* movups xmm15, [rbp + 0x90] */
+    /* @0x11e: look up fn in kernelbase's read-only .rdata IAT (zero writes!) */
     0x4C, 0x8D, 0x0D, 0, 0, 0, 0,       /* lea r9, [rip + iat] (raise_page_code) */
     0x31, 0xC9,                         /* xor ecx, ecx */
-    0x49, 0x8B, 0x04, 0xC9,             /* @0xbb: mov rax, [r9 + rcx*8] */
+    0x49, 0x8B, 0x04, 0xC9,             /* @0x127: mov rax, [r9 + rcx*8] */
     0x4C, 0x39, 0xD0,                   /* cmp rax, r10 */
-    0x74, 0x1E,                         /* je found (@0xe2) */
+    0x74, 0x21,                         /* je found (@0x151) */
     0xFF, 0xC1,                         /* inc ecx */
     0x83, 0xF9, (uint8_t)KB_NT_SLOTS,   /* cmp ecx, KB_NT_SLOTS */
-    0x72, 0xF0,                         /* jb @0xbb */
-    KB_REGS,                            /* @0xcb: fallback if fn is outside fixed IAT */
+    0x72, 0xF0,                         /* jb @0x127 */
+    KB_REGS,                            /* @0x137: fallback if fn is outside fixed IAT */
+    0x45, 0x31, 0xDB,                   /* xor r11d, r11d (clear host args ptr) */
     0x41, 0xFF, 0xD2,                   /* call r10 */
-    0xE9, 0, 0, 0, 0,                   /* @0xdd: jmp done (raise_page_code) */
-    0x48, 0x8D, 0x05, KB_NT_STUBS - 0xe9, 0, 0, 0,   /* @0xe2 found: lea rax, [rip + stubs] */
+    0xE9, 0, 0, 0, 0,                   /* @0x14c: jmp done (raise_page_code) */
+    0x48, 0x8D, 0x05, KB_NT_STUBS - 0x158, 0, 0, 0,   /* @0x151 found: lea rax, [rip + stubs] */
     0xC1, 0xE1, 0x04,                   /* shl ecx, 4 (KB_NT_STUB) */
     0x48, 0x01, 0xC8,                   /* add rax, rcx */
     KB_REGS,
-    0xFF, 0xE0,                         /* @0xfe: jmp rax (stub i); stubs start at @0x100 (KB_NT_STUBS) */
-};
-static constexpr uint8_t kb_ntcall_tail[] = {
-    0x48, 0x89, 0xDC,                   /* mov rsp, rbx (restore HOST rsp; walker reads UNWIND_INFO via rbp) */
-    0x0F, 0x10, 0x34, 0x24,             /* movups xmm6, [rsp] */
-    0x0F, 0x10, 0x7C, 0x24, 0x10,       /* movups xmm7, [rsp + 0x10] */
-#define KB_XMM_LD(r, d) 0x44, 0x0F, 0x10, r, 0x24, d
-    KB_XMM_LD(0x44, 0x20), KB_XMM_LD(0x4C, 0x30), KB_XMM_LD(0x54, 0x40), KB_XMM_LD(0x5C, 0x50), KB_XMM_LD(0x64, 0x60), KB_XMM_LD(0x6C, 0x70),
-#undef KB_XMM_LD
-    0x44, 0x0F, 0x10, 0xB4, 0x24, 0x80, 0, 0, 0,   /* movups xmm14, [rsp + 0x80] */
-    0x44, 0x0F, 0x10, 0xBC, 0x24, 0x90, 0, 0, 0,   /* movups xmm15, [rsp + 0x90] */
-    0x48, 0x81, 0xC4, 0xA8, 0, 0, 0,    /* add rsp, 0xa8 */
-    0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C,   /* pop r15; pop r14; pop r13; pop r12 */
-    0x5F, 0x5E, 0x5B, 0x5D,             /* pop rdi; pop rsi; pop rbx; pop rbp */
-    0xC3,                               /* ret */
+    0x45, 0x31, 0xDB,                   /* xor r11d, r11d (clear host args ptr) */
+    0xFF, 0xE0,                         /* @0x170: jmp rax (stub i); pad to @0x180 (KB_NT_STUBS) */
+    0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC,
 };
 #undef KB_REGS
 static_assert(sizeof kb_ntcall_code == KB_NT_STUBS && kb_ntcall_code[KB_NT_SLOTS_LEA] == 0x4C && kb_ntcall_code[KB_NT_FULL_JMP] == 0xE9 &&
-              kb_ntcall_code[0xbb] == 0x49 && kb_ntcall_code[0xe2] == 0x48, "kb_ntcall_code's jump offsets");
-constexpr uint32_t KB_NTCALL_LEN = KB_NT_DONE + sizeof kb_ntcall_tail;
+              kb_ntcall_code[0x127] == 0x49 && kb_ntcall_code[0x151] == 0x48, "kb_ntcall_code's jump offsets");
+constexpr uint32_t KB_NTCALL_LEN = KB_NT_DONE + KB_NT_TAIL_LEN;
 #else
 static const uint8_t kb_ntcall_code[] = {
     0x55,                               /* push ebp */
@@ -2372,7 +2383,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
          *  +52 (8B): KiUserCallbackDispatcher (Windows': UWOP_ALLOC_SMALL 0x28, UWOP_PUSH_MACHFRAME)
          *  +60 (40B): NT_BODY_VEH_OFF (PrologSize=12: FrameRegister=RBP, UWOP_SET_FPREG + 8x UWOP_SAVE_NONVOL
          *             restoring RBX/RSI/RDI/R12-R15/RBP from fault_frame.ctx at frame + 8)
-         *  +100 (68B): KB_RAISE_NTCALL_OFF (PrologSize=0x5f, FrameRegister=RBP: UWOP_SET_FPREG, 10x UWOP_SAVE_XMM128,
+         *  +100 (68B): KB_RAISE_NTCALL_OFF (PrologSize=0x5c, FrameRegister=RBP: UWOP_SET_FPREG, 10x UWOP_SAVE_XMM128,
          *             UWOP_ALLOC_LARGE 0xa8, 8x UWOP_PUSH_NONVOL: kb_ntcall_code's prolog, MSVC's shape) */
         static const uint8_t unwind_tbl[168] = {
             0x01, 0x00, 0x00, 0x00,
@@ -2393,8 +2404,8 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
             0x08, 0xF4, 31, 0x00,   /* R15: (8 + 0xF0) / 8 */
             0x08, 0x54, 21, 0x00,   /* RBP: (8 + 0xA0) / 8 */
             0x00, 0x00,
-            0x01, 0x5F, 31, 0x05,
-            0x5F, 0x03,                                     /* SET_FPREG (rbp: this frame, or tt_ntb_bridge's record) */
+            0x01, 0x5C, 31, 0x05,
+            0x5C, 0x03,                                     /* SET_FPREG (rbp: this frame, or tt_ntb_bridge's record) */
             0x52, 0xF8, 9, 0,  0x49, 0xE8, 8, 0,  0x40, 0xD8, 7, 0,  0x3A, 0xC8, 6, 0,  0x34, 0xB8, 5, 0,   /* SAVE_XMM128 xmm15..xmm11 */
             0x2E, 0xA8, 4, 0,  0x28, 0x98, 3, 0,  0x22, 0x88, 2, 0,  0x1C, 0x78, 1, 0,  0x17, 0x68, 0, 0,   /* SAVE_XMM128 xmm10..xmm6 */
             0x13, 0x01, 0xA8 / 8, 0,                        /* ALLOC_LARGE 0xa8 */
@@ -2693,7 +2704,7 @@ static void layout_rsrc(builtin_layout &L, uint32_t rsrc_size)
         L.size += L.reloc_span;
     }
     L.data_rva = (uint32_t)L.size;
-    L.table_rva = L.data_rva + ((L.body || L.nt_body || L.w32_data || L.u32_data) ? 0x1000u : 0u);
+    L.table_rva = L.data_rva + ((L.body || L.nt_body || L.w32_data || L.u32_data || (TT_64 && L.raise)) ? 0x1000u : 0u);
     L.size = (size_t)L.table_rva + L.table_span;
 }
 /* The layout of a builtin's image, the same in memory and in its system32/SysWOW64 file (tt_builtin_image_file).
@@ -3220,7 +3231,7 @@ static void u32_kcb_code(uint8_t *at)
 }
 /* the code of the page after kernelbase's thunks: where RaiseException raises from, and (KB_RAISE_NTCALL_OFF)
  * kb_ntcall_code. x86-64: raise_rva and iat_rva place its read-only .rdata IAT slots (L.kb_imp_rva + KB_IMP_IAT_OFF). */
-static void raise_page_code(uint8_t *at, uint32_t raise_rva, uint32_t iat_rva)
+static void raise_page_code(uint8_t *at, uint32_t raise_rva, uint32_t iat_rva, uint32_t ret_ptr_rva)
 {
     memset(at, 0xCC, 0x1000);
     static_assert(KB_RAISE_NTCALL_OFF + KB_NTCALL_LEN <= 0x1000, "kb_ntcall_code fits the raise page");
@@ -3239,9 +3250,10 @@ static void raise_page_code(uint8_t *at, uint32_t raise_rva, uint32_t iat_rva)
         k[s + 6] = 0xE9;                /* jmp done: inside the function, so no unwinder takes it for an epilog */
         rel32(s + 7, code + KB_NT_DONE);
     }
-    memcpy(k + KB_NT_DONE, kb_ntcall_tail, sizeof kb_ntcall_tail);
+    k[KB_NT_DONE] = 0xFF; k[KB_NT_DONE + 1] = 0x25;   /* jmp [rip + .data+KB_DATA_PTRS_OFF] -> tt_kb_ntcall_ret */
+    rel32(KB_NT_DONE + 2, (int64_t)ret_ptr_rva);
 #else
-    (void)raise_rva; (void)iat_rva;
+    (void)raise_rva; (void)iat_rva; (void)ret_ptr_rva;
     static const uint8_t code[] = { 0x55, 0x89, 0xE5, 0xC9, 0xC2, 0x10, 0x00 };   /* push ebp; mov ebp,esp; leave; ret $16 */
     memcpy(at, code, sizeof(code));
     memcpy(at + KB_RAISE_NTCALL_OFF, kb_ntcall_code, KB_NTCALL_LEN);
@@ -3312,9 +3324,12 @@ bool tt_builtin_image_file(const char *lname, std::vector<uint8_t> &out)
         if (L.nt_body) nt_body_code32(b + L.nt_body_rva, (uint32_t)image_base, L.data_rva + NT_DATA_PTRS_OFF);
 #endif
 #ifdef __x86_64__
-        if (L.raise) raise_page_code(b + L.raise_rva, L.raise_rva, L.kb_imp_rva + KB_IMP_IAT_OFF);
+        if (L.raise) {
+            raise_page_code(b + L.raise_rva, L.raise_rva, L.kb_imp_rva + KB_IMP_IAT_OFF, L.data_rva + KB_DATA_PTRS_OFF);
+            memcpy(b + L.data_rva + KB_DATA_PTRS_OFF, &TT_MANUAL_BUILTIN_SENTINEL, 8);
+        }
 #else
-        if (L.raise) raise_page_code(b + L.raise_rva, L.raise_rva, 0u);
+        if (L.raise) raise_page_code(b + L.raise_rva, L.raise_rva, 0u, 0u);
 #endif
         if (L.u32_data) u32_kcb_code(b + L.u32_kcb_rva);
     }
@@ -3688,6 +3703,10 @@ static int builtin_view_fill(uint8_t *base, size_t size, bool manual, uintptr_t 
         uint32_t c_handles = 16u;
         memcpy(base + table_rva + U32_DATA_SERVERINFO_OFF + (TT_64 ? 8u : 4u), &c_handles, sizeof c_handles);
     }
+#ifdef __x86_64__
+    if (ret > 0 && L.raise && table_rva == L.data_rva && table_size >= KB_DATA_PTRS_OFF + 8u)
+        put((int64_t)table_rva + KB_DATA_PTRS_OFF, (void *)tt_kb_ntcall_ret);
+#endif
     if (dir) munmap(dir, span);
     if (thunks) munmap(thunks, tspan);
     if (table) munmap(table, L.table_span);
@@ -3945,9 +3964,14 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
                         __atomic_store_n(&kb_iat_resolved[i], fn, __ATOMIC_RELEASE);
                 }
             }
-            raise_page_code(at, L.raise_rva, L.kb_imp_rva + KB_IMP_IAT_OFF);
+            uint8_t *data_pg = m->base + L.data_rva;
+            mprotect(data_pg, 0x1000, PROT_READ | PROT_WRITE);
+            raise_page_code(at, L.raise_rva, L.kb_imp_rva + KB_IMP_IAT_OFF, L.data_rva + KB_DATA_PTRS_OFF);
+            pe_sum_at(disk_sum, L.data_rva + KB_DATA_PTRS_OFF, &TT_MANUAL_BUILTIN_SENTINEL, 8);
+            void *fn_kbret = (void *)tt_kb_ntcall_ret;
+            memcpy(data_pg + KB_DATA_PTRS_OFF, &fn_kbret, sizeof fn_kbret);
 #else
-            raise_page_code(at, L.raise_rva, 0u);
+            raise_page_code(at, L.raise_rva, 0u, 0u);
 #endif
             pe_sum_at(disk_sum, L.raise_rva, at, 0x1000);
             mprotect(at, 0x1000, PROT_READ | PROT_EXEC);

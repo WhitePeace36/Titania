@@ -661,18 +661,21 @@ static __attribute__((noinline)) WINAPI HANDLE create_file_via_nt(void *fn, cons
     DWORD nt_acc = acc | 0x00100080u /* SYNCHRONIZE | FILE_READ_ATTRIBUTES */;
     ULONG opts = 0;
     if (!(flags & 0x40000000u /* FILE_FLAG_OVERLAPPED */)) opts |= 0x20u /* FILE_SYNCHRONOUS_IO_NONALERT */;
-    if (!(flags & FILE_FLAG_BACKUP_SEMANTICS)) opts |= 0x40u /* FILE_NON_DIRECTORY_FILE */;
+    if (flags & FILE_FLAG_BACKUP_SEMANTICS) opts |= 0x4000u /* FILE_OPEN_FOR_BACKUP_INTENT */;
+    else opts |= 0x40u /* FILE_NON_DIRECTORY_FILE */;
     if (flags & 0x80000000u /* WRITE_THROUGH */) opts |= 0x2u;
     if (flags & 0x08000000u /* SEQUENTIAL_SCAN */) opts |= 0x4u;
     if (flags & 0x20000000u /* NO_BUFFERING */) opts |= 0x8u;
     if (flags & 0x10000000u /* RANDOM_ACCESS */) opts |= 0x800u;
     if (flags & FILE_FLAG_DELETE_ON_CLOSE) { opts |= 0x1000u; nt_acc |= 0x00010000u /* DELETE */; }
     if (flags & FILE_FLAG_OPEN_REPARSE_POINT) opts |= 0x200000u;
+    if (flags & 0x00100000u /* FILE_FLAG_OPEN_NO_RECALL */) opts |= 0x00400000u /* FILE_OPEN_NO_RECALL */;
     struct sa_t { DWORD n; void *sd; BOOL inherit; };
     sc->oa.Length = sizeof(oa_t);
     sc->oa.ObjectName = &sc->nt_name;
     bool sa_ok = sa && tt_mem_readable(sa, sizeof(sa_t));
-    sc->oa.Attributes = 0x40u /* OBJ_CASE_INSENSITIVE */ | ((sa_ok && tt_sa_inherit(sa)) ? 2u /* OBJ_INHERIT */ : 0u);
+    sc->oa.Attributes = ((flags & 0x01000000u /* FILE_FLAG_POSIX_SEMANTICS */) ? 0u : 0x40u /* OBJ_CASE_INSENSITIVE */) |
+                        ((sa_ok && tt_sa_inherit(sa)) ? 2u /* OBJ_INHERIT */ : 0u);
     if (sa_ok) sc->oa.SecurityDescriptor = ((const sa_t *)sa)->sd;
     if (flags & 0x00100000u /* SECURITY_SQOS_PRESENT: the pipe client's impersonation level (pipe.cpp) */) {
         sc->sqos = { 12, flags >> 16 & 3, (BYTE)(flags & 0x00040000u ? 1 : 0), (BYTE)(flags & 0x00080000u ? 1 : 0), {} };

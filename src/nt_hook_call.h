@@ -17,9 +17,10 @@ struct tt_ntb_host_frame {
     void *guest_rec;                 /* +0x18: this bridge call's guest rec (matching tt_ntb_frame & ~1) */
     uint32_t scratch_off;            /* +0x20: bump offset in [guest_rec - TT_NTB_SCRATCH_SZ .. guest_rec) */
     uint32_t pad0;                   /* +0x24 */
-    uint64_t pad1;                   /* +0x28 */
+    uintptr_t kb_host_rsp;           /* +0x28: host bridge rsp saved by kb_ntcall while running on guest stack */
 };
-static_assert(sizeof(tt_ntb_host_frame) == 0x30, "tt_ntb_host_frame matches seh_asm.S offsets");
+static_assert(sizeof(tt_ntb_host_frame) == 0x30 && offsetof(tt_ntb_host_frame, guest_rec) == 0x18 &&
+              offsetof(tt_ntb_host_frame, kb_host_rsp) == 0x28, "tt_ntb_host_frame matches seh_asm.S offsets");
 /* The innermost live guest record of seh_asm.S's tt_ntb_bridge (the Win32 caller's registers below its return address);
  * bit 0 set while a hook runs: the runtime calls it makes are not that caller's. tt_seh_frames_left drops dead ones. */
 extern __attribute__((visibility("hidden"))) __thread void *tt_ntb_frame __attribute__((tls_model("local-exec")));
@@ -29,6 +30,7 @@ extern __attribute__((visibility("hidden"))) __thread uintptr_t tt_ntb_stack_cur
 extern __attribute__((visibility("hidden"))) __thread tt_ntb_host_frame *tt_ntb_host_rec __attribute__((tls_model("local-exec")));
 extern __attribute__((visibility("hidden"))) __thread int tt_ntb_fiber_parked __attribute__((tls_model("local-exec")));
 extern "C" char tt_ntb_bridge_ret[];
+extern "C" void tt_kb_ntcall_ret(void);
 enum : unsigned {
     TT_NTB_RET = 0xe8,             /* saved Win32 caller return address in guest rec */
     TT_NTB_SCRATCH_SZ = 0x180,     /* zeroed guest-stack scratch right below guest rec */
@@ -90,6 +92,9 @@ template <class... A> inline NTSTATUS tt_hooked_nt(void *fn, A... a)
 #ifdef __x86_64__
         void *rec = tt_ntb_frame;
         void *live = tt_ntb_live(rec);
+        tt_ntb_host_frame *hf = tt_ntb_host_rec;
+        if (live && (!hf || hf->guest_rec != live)) live = nullptr;
+        uintptr_t *save_rsp = live ? &hf->kb_host_rsp : nullptr;
         uintptr_t prev_cur = tt_ntb_stack_cur, lowered = 0;
         if (rec) tt_ntb_frame = (void *)((uintptr_t)rec | 1);
         if (live) {
@@ -103,7 +108,7 @@ template <class... A> inline NTSTATUS tt_hooked_nt(void *fn, A... a)
                 }
             }
         }
-        NTSTATUS st = (NTSTATUS)((uintptr_t (WINAPI *)(void *, const uintptr_t *, void *))t)(fn, args, live);
+        NTSTATUS st = (NTSTATUS)((uintptr_t (WINAPI *)(void *, const uintptr_t *, void *, uintptr_t *))t)(fn, args, live, save_rsp);
         if (lowered && !tt_ntb_fiber_parked && tt_ntb_stack_cur == lowered) tt_ntb_stack_cur = prev_cur;
         tt_ntb_frame = rec;
         return st;
