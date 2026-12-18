@@ -819,6 +819,22 @@ static void a1_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
     }
 }
 
+static void a1_deactivate_safe(DWORD flags, ULONG_PTR ck)
+{
+#ifdef _MSC_VER
+    __try {
+        p_DeactivateActCtx(flags, ck);
+    } __except (step_catch(GetExceptionCode()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+    }
+#else
+    if (setjmp(g_step_jb) == 0) {
+        g_step_armed = 1;
+        p_DeactivateActCtx(flags, ck);
+        g_step_armed = 0;
+    }
+#endif
+}
+
 static void fuzz_k32_actctx_ldr(void)
 {
     const uint64_t seed = 0x9201AC7C7A000001ULL;
@@ -873,7 +889,8 @@ static void fuzz_k32_actctx_ldr(void)
         else for (int i = 0; i < A1_SLOTS; i++) { char t[48]; a1_create(i, i < 3 ? i : 0, t, sizeof(t)); }
     }
     run_domain("k32_actctx_ldr", seed, 20, ok, stage, a1_step);
-    if (A1.depth) p_DeactivateActCtx(DEACTIVATE_ACTCTX_FLAG_FORCE_EARLY_DEACTIVATION, A1.ck[0]);
+    while (A1.depth > 0) a1_deactivate_safe(0, A1.ck[--A1.depth]);
+    a1_deactivate_safe(DEACTIVATE_ACTCTX_FLAG_FORCE_EARLY_DEACTIVATION, 0);
     for (int i = 0; i < A1_SLOTS; i++) if (A1.ctx[i]) p_ReleaseActCtx(A1.ctx[i]);
     for (int i = 0; i < 3; i++) if (A1.cookie[i]) p_RemoveDllDirectory(A1.cookie[i]);
     if (A1.dlldir_set) p_SetDllDirectoryW(NULL);
