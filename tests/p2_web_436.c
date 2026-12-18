@@ -363,7 +363,12 @@ static void test_hlink(void)
     CoTaskMemFree(turl);
     turl = NULL;
     CHECK(pTrans(L"https://already.ok/", HLTRANSLATEF_DEFAULT, &turl) == S_FALSE && turl == NULL);
-    CHECK(pTrans(L"www.example.com", HLTRANSLATEF_DONTAPPLYDEFAULTPREFIX, &turl) == S_FALSE && turl == NULL);
+    /* Win11: HLTRANSLATEF_DONTAPPLYDEFAULTPREFIX still guesses known prefixes (www./ftp./drive),
+     * suppressing only the fallback default http:// prefix on unprefixed hosts. */
+    CHECK(pTrans(L"www.example.com", HLTRANSLATEF_DONTAPPLYDEFAULTPREFIX, &turl) == S_OK && turl && wcscmp(turl, L"http://www.example.com") == 0);
+    CoTaskMemFree(turl);
+    turl = NULL;
+    CHECK(pTrans(L"example.com", HLTRANSLATEF_DONTAPPLYDEFAULTPREFIX, &turl) == S_FALSE && turl == NULL);
 
     /* HlinkCreateFromString + split #fragment + getters + HlinkClone */
     IHlink *hl = NULL;
@@ -515,8 +520,8 @@ static void test_hlink(void)
 typedef HRESULT (WINAPI *pfn_CreateUri)(LPCWSTR, DWORD, DWORD_PTR, IUri **);
 typedef HRESULT (WINAPI *pfn_CreateUriWithFragment)(LPCWSTR, LPCWSTR, DWORD, DWORD_PTR, IUri **);
 typedef HRESULT (WINAPI *pfn_CreateIUriBuilder)(IUri *, DWORD, DWORD_PTR, IUriBuilder **);
-typedef HRESULT (WINAPI *pfn_PrivateCombineIUri)(IUri *, IUri *, DWORD, IUri **, DWORD_PTR, void *, DWORD, DWORD);
-typedef HRESULT (WINAPI *pfn_PrivateParseIUri)(IUri *, PARSEACTION, DWORD, LPWSTR, DWORD, DWORD *, DWORD_PTR, void *, DWORD);
+typedef HRESULT (WINAPI *pfn_PrivateCombineIUri)(IUri *, IUri *, DWORD, IUri **, DWORD_PTR);
+typedef HRESULT (WINAPI *pfn_PrivateParseIUri)(IUri *, PARSEACTION, DWORD, LPWSTR, DWORD, DWORD *, DWORD_PTR);
 
 static void test_iertutil(void)
 {
@@ -535,10 +540,10 @@ static void test_iertutil(void)
     IUri *base = NULL, *rel = NULL, *comb = NULL, *frag = NULL;
     CHECK(pCU(L"https://example.com/a/b", Uri_CREATE_CANONICALIZE, 0, &base) == S_OK && base);
     CHECK(pCU(L"../c", Uri_CREATE_ALLOW_RELATIVE, 0, &rel) == S_OK && rel);
-    CHECK(pComb(base, rel, 0, &comb, 0, NULL, 0, 0) == S_OK && comb);
+    CHECK(pComb(base, rel, 0, &comb, 0) == S_OK && comb);
     if (comb) {
         WCHAR out[256] = {0}; DWORD cch = 0;
-        CHECK(pParse(comb, PARSE_DOMAIN, 0, out, 256, &cch, 0, NULL, 0) == S_OK && wcscmp(out, L"example.com") == 0);
+        CHECK(pParse(comb, PARSE_DOMAIN, 0, out, 256, &cch, 0) == S_OK && wcscmp(out, L"example.com") == 0);
         IUri_Release(comb);
     }
     CHECK(pCUF(L"https://example.com/p", L"#frag", Uri_CREATE_CANONICALIZE, 0, &frag) == S_OK && frag);

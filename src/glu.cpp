@@ -123,21 +123,7 @@ static WINAPI const GLubyte *tt_gluGetString(GLenum name)
     }
     return nullptr;
 }
-/* GLU 1.3: whether extName is one whole space-separated word of extString */
-static WINAPI GLboolean tt_gluCheckExtension(const GLubyte *name, const GLubyte *list)
-{
-    if (!name || !list) return GL_FALSE;
-    const char *ext = (const char *)name, *p = (const char *)list;
-    size_t len = strlen(ext);
-    if (!len || strchr(ext, ' ')) return GL_FALSE;
-    for (;;) {
-        while (*p == ' ') p++;
-        if (!*p) return GL_FALSE;
-        size_t word = strcspn(p, " ");
-        if (word == len && !memcmp(p, ext, len)) return GL_TRUE;
-        p += word;
-    }
-}
+/* Windows glu32.dll is GLU 1.2.2.0 and does not export GLU 1.3's gluCheckExtension (verified Win11 26100). */
 
 /* without a context SGI's code would parse glGetString's NULL; Windows returns GL_OUT_OF_MEMORY (Wine's tests) */
 extern "C" {
@@ -215,4 +201,4 @@ TT_EXPORTS("glu32", glu32,
     { "gluTessProperty", (void *)gluTessProperty },
     { "gluTessVertex", (void *)gluTessVertex },
     { "gluUnProject", (void *)gluUnProject },
-    TT_X(gluBuild1DMipmaps), TT_X(gluBuild2DMipmaps), TT_X(gluErrorString), TT_X(gluErrorUnicodeStringEXT), TT_X(gluGetString), TT_X(gluCheckExtension))
+    TT_X(gluBuild1DMipmaps), TT_X(gluBuild2DMipmaps), TT_X(gluErrorString), TT_X(gluErrorUnicodeStringEXT), TT_X(gluGetString))

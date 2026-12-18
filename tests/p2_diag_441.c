@@ -329,8 +329,8 @@ static void test_sxs(void)
         }
         nm->vtbl->Release(nm);
     }
-    /* Unknown attribute fails with ERROR_SXS_INVALID_ASSEMBLY_IDENTITY_ATTRIBUTE_NAME */
-    CHECK(pName(&nm, L"Foo,bogusAttr=\"1\"", 1 /* CANOF_PARSE_DISPLAY_NAME */, NULL) == (HRESULT)0x800736C1u, "CreateAssemblyNameObject rejects bogus attr");
+    /* Unknown attribute fails with ERROR_SXS_INVALID_ASSEMBLY_IDENTITY_ATTRIBUTE_NAME (14080 = 0x3700) */
+    CHECK(pName(&nm, L"Foo,bogusAttr=\"1\"", 1 /* CANOF_PARSE_DISPLAY_NAME */, NULL) == (HRESULT)0x80073700u, "CreateAssemblyNameObject rejects bogus attr");
 
     /* SxspGenerateManifestPathOnAssemblyIdentity */
     WCHAR mpath[256] = {};

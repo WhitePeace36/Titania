@@ -716,19 +716,16 @@ static WINAPI HRESULT tt_iertutil_CreateIUriBuilder(void *pIUri, DWORD dwFlags, 
 }
 
 static WINAPI HRESULT tt_iertutil_PrivateCoInternetCombineIUri(void *pBaseUri, void *pRelativeUri, DWORD dwCombineFlags,
-                                                               void **ppCombinedUri, ULONG_PTR dwReserved,
-                                                               void *pReserved2, DWORD dwReserved3, DWORD dwReserved4)
+                                                               void **ppCombinedUri, ULONG_PTR dwReserved)
 {
-    (void)pReserved2; (void)dwReserved3; (void)dwReserved4;
     auto fn = api_web<HRESULT (WINAPI *)(void *, void *, DWORD, void **, ULONG_PTR)>("urlmon", "CoInternetCombineIUri");
     return fn ? fn(pBaseUri, pRelativeUri, dwCombineFlags, ppCombinedUri, dwReserved) : E_FAIL_;
 }
 
 static WINAPI HRESULT tt_iertutil_PrivateCoInternetParseIUri(void *pIUri, DWORD ParseAction, DWORD dwFlags,
                                                              WCHAR *pwzResult, DWORD cchResult, DWORD *pcchResult,
-                                                             ULONG_PTR dwReserved, void *pReserved2, DWORD dwReserved3)
+                                                             ULONG_PTR dwReserved)
 {
-    (void)pReserved2; (void)dwReserved3;
     auto fn = api_web<HRESULT (WINAPI *)(void *, DWORD, DWORD, WCHAR *, DWORD, DWORD *, ULONG_PTR)>("urlmon", "CoInternetParseIUri");
     return fn ? fn(pIUri, ParseAction, dwFlags, pwzResult, cchResult, pcchResult, dwReserved) : E_FAIL_;
 }
@@ -887,7 +884,7 @@ static WINAPI HRESULT tt_iertutil_FastMimeGetFileExtension(const WCHAR *mime, WC
     if (ext && cch && tt_mem_writable(ext, sizeof(WCHAR))) ext[0] = 0;
     return E_FAIL_;
 }
-static int g_iertutil_mime_filter = 0;
+static int g_iertutil_mime_filter = 1;
 static WINAPI BOOL tt_iertutil_FastMimeGetIsMimeFilterEnabled(void) { return __atomic_load_n(&g_iertutil_mime_filter, __ATOMIC_RELAXED) != 0; }
 static WINAPI void tt_iertutil_FastMimeSetIsMimeFilterEnabled(BOOL en) { __atomic_store_n(&g_iertutil_mime_filter, en ? 1 : 0, __ATOMIC_RELAXED); }
 static WINAPI HRESULT tt_iertutil_ImpersonateUser(HANDLE tok) { return tok ? S_OK : E_INVALIDARG_; }

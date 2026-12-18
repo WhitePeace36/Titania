@@ -32,21 +32,8 @@ static void test_strings(void)
     CHECK(gluGetString(GLU_EXTENSIONS) && !gluGetString(GLU_EXTENSIONS)[0]);
     CHECK(gluGetString(GL_VENDOR) == NULL);
 
-    GLboolean (WINAPI *check)(const GLubyte *, const GLubyte *) =
-        (void *)GetProcAddress(GetModuleHandleA("glu32.dll"), "gluCheckExtension");
-    CHECK(check != NULL);
-    if (check) {
-        const GLubyte *list = (const GLubyte *)"  GL_ARB_a GL_ARB_ab  GL_EXT_c";
-        CHECK(check((const GLubyte *)"GL_ARB_a", list));
-        CHECK(check((const GLubyte *)"GL_ARB_ab", list));
-        CHECK(check((const GLubyte *)"GL_EXT_c", list));
-        CHECK(!check((const GLubyte *)"GL_ARB", list));
-        CHECK(!check((const GLubyte *)"GL_EXT_cd", list));
-        CHECK(!check((const GLubyte *)"", list));
-        CHECK(!check((const GLubyte *)"GL_ARB_a GL_ARB_ab", list));
-        CHECK(!check((const GLubyte *)"GL_ARB_a", (const GLubyte *)""));
-        CHECK(!check(NULL, list) && !check((const GLubyte *)"GL_ARB_a", NULL));
-    }
+    /* Windows glu32.dll is GLU 1.2.2.0 and does not export GLU 1.3's gluCheckExtension (Win11 26100). */
+    CHECK(GetProcAddress(GetModuleHandleA("glu32.dll"), "gluCheckExtension") == NULL);
 }
 
 /* ---- projection without GL */
@@ -462,7 +449,7 @@ static void test_nurbs(void)
 
 static const char *const exports[] = {
     "gluBeginCurve", "gluBeginPolygon", "gluBeginSurface", "gluBeginTrim", "gluBuild1DMipmaps", "gluBuild2DMipmaps",
-    "gluCheckExtension", "gluCylinder", "gluDeleteNurbsRenderer", "gluDeleteQuadric", "gluDeleteTess", "gluDisk",
+    "gluCylinder", "gluDeleteNurbsRenderer", "gluDeleteQuadric", "gluDeleteTess", "gluDisk",
     "gluEndCurve", "gluEndPolygon", "gluEndSurface", "gluEndTrim", "gluErrorString", "gluErrorUnicodeStringEXT",
     "gluGetNurbsProperty", "gluGetString", "gluGetTessProperty", "gluLoadSamplingMatrices", "gluLookAt",
     "gluNewNurbsRenderer", "gluNewQuadric", "gluNewTess", "gluNextContour", "gluNurbsCallback", "gluNurbsCurve",

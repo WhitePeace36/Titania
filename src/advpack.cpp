@@ -739,9 +739,11 @@ WINAPI LONG tt_TranslateInfStringExA(void *hinf, const char *inf_file, const cha
     if (hr != HR_S_OK) return hr;
     std::string a = u16_to_ansi(wz(wbuf.data()));
     DWORD need = (DWORD)a.size() + 1;
+    /* Win11 advpack!TranslateInfStringExA uses the caller's *pdwRequiredSize as the ANSI output capacity. */
+    DWORD eff_sz = (buf && *req_sz < buf_sz) ? *req_sz : buf_sz;
     *req_sz = need;
     if (!buf) return HR_S_OK;
-    if (buf_sz < need) return HR_E_NOT_SUFFICIENT_BUFFER;
+    if (eff_sz < need) return HR_E_NOT_SUFFICIENT_BUFFER;
     memcpy(buf, a.c_str(), need);
     return HR_S_OK;
 }
@@ -1463,12 +1465,17 @@ WINAPI LONG tt_RegisterOCX(HANDLE hwnd, HANDLE hinst, const char *cmdline, INT s
     return hr;
 }
 
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
+
 static const char16_t kActiveSetupKey[] = u"SOFTWARE\\Microsoft\\Active Setup\\Installed Components";
 
 WINAPI LONG tt_SetPerUserSecValuesW(PERUSERSECTIONW_ *pu)
 {
-    if (!pu) return HR_S_OK;
-    if (!tt_mem_readable(pu, sizeof(*pu))) return HR_E_INVALIDARG;
+    if (!pu || !tt_mem_readable(pu, sizeof(*pu))) {
+        ULONG_PTR info[2] = { 0, (ULONG_PTR)pu };
+        tt_RaiseException(0xC0000005u /* STATUS_ACCESS_VIOLATION */, 0, 2, info);
+        return HR_E_INVALIDARG;
+    }
     ustr guid;
     size_t n = 0;
     while (n < 59 && pu->szGUID[n]) n++;
@@ -1553,7 +1560,11 @@ WINAPI LONG tt_SetPerUserSecValuesW(PERUSERSECTIONW_ *pu)
 
 WINAPI LONG tt_SetPerUserSecValuesA(PERUSERSECTIONA_ *pu)
 {
-    if (!pu || !tt_mem_readable(pu, sizeof(*pu))) return HR_E_INVALIDARG;
+    if (!pu || !tt_mem_readable(pu, sizeof(*pu))) {
+        ULONG_PTR info[2] = { 0, (ULONG_PTR)pu };
+        tt_RaiseException(0xC0000005u /* STATUS_ACCESS_VIOLATION */, 0, 2, info);
+        return HR_E_INVALIDARG;
+    }
     PERUSERSECTIONW_ w = {};
     auto cvt = [](const char *src, size_t cap, WCHAR *dst) {
         size_t n = 0;

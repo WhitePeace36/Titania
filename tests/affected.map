@@ -4003,3 +4003,13 @@ src/dcomp_effects.inc     ^(dcomp|wave_1185_dcomp_effects_100)\b
 tests/wave_1190_s100_fwpuclnt_apphelp.c ^wave_1190_s100_fwpuclnt_apphelp\b
 src/fwpuclnt.cpp          ^(qwave|wintrust_cryptnet|p1_stub_zero_ndrmarshal_493|wave_1190_s100_fwpuclnt_apphelp)\b
 src/apphelp.cpp           ^(licensing|wave_857|wave_859b|wave_876|wave_1190_s100_fwpuclnt_apphelp)\b
+# wave_1191: Sweep100 D3/D4/D5 Win11 26100 parity (advpack, hlink, iertutil, powrprof, cfgmgr32, imagehlp, sxs, faultrep, glu32)
+tests/wave_1191_s100_adv_pwr_misc.c ^wave_1191_s100_adv_pwr_misc\b
+src/advpack.cpp           ^(p2_inst_440|wave_1191_s100_adv_pwr_misc)\b
+src/hlink.cpp             ^(p2_web_436|eat_sparse_p4_471|wave_876|wave_1191_s100_adv_pwr_misc)\b
+src/p2_web_ext.cpp        ^(p2_web_436|wave_1191_s100_adv_pwr_misc)\b
+src/powrprof.cpp          ^(p3_kernel_sat_445|wave_867|wave_1191_s100_adv_pwr_misc)\b
+src/devenum.cpp           ^(setupapi|setupapi_and_stubs_477|xusb|wave_938|wave_1191_s100_adv_pwr_misc)\b
+src/imagehlp.cpp          ^(dbghelp|wave_1191_s100_adv_pwr_misc)\b
+src/p2_inst_ext.cpp       ^(p2_diag_441|eat_sparse_p1_468|wave_1191_s100_adv_pwr_misc)\b
+src/glu.cpp               ^(glu|wave_1191_s100_adv_pwr_misc)\b

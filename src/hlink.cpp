@@ -2320,16 +2320,26 @@ static WINAPI HRESULT tt_HlinkTranslateURL(const WCHAR *pwzURL, DWORD grfFlags, 
     if (!read_guest_wstr_hl(pwzURL, url)) return E_INVALIDARG_;
 
     if (has_url_scheme_hl(url)) return S_FALSE;
-    if (grfFlags & HLTRANSLATEF_DONTAPPLYDEFAULTPREFIX_) return S_FALSE;
 
     std::u16string translated;
     if (is_dos_path_hl(url)) {
         translated = u"file:///";
         for (char16_t c : url) translated.push_back(c == '\\' ? '/' : c);
     } else if (url.size() >= 4 &&
+               (url[0] == 'w' || url[0] == 'W') && (url[1] == 'w' || url[1] == 'W') &&
+               (url[2] == 'w' || url[2] == 'W') && url[3] == '.') {
+        translated = u"http://" + url;
+    } else if (url.size() >= 4 &&
                (url[0] == 'f' || url[0] == 'F') && (url[1] == 't' || url[1] == 'T') &&
                (url[2] == 'p' || url[2] == 'P') && url[3] == '.') {
         translated = u"ftp://" + url;
+    } else if (url.size() >= 7 &&
+               (url[0] == 'g' || url[0] == 'G') && (url[1] == 'o' || url[1] == 'O') &&
+               (url[2] == 'p' || url[2] == 'P') && (url[3] == 'h' || url[3] == 'H') &&
+               (url[4] == 'e' || url[4] == 'E') && (url[5] == 'r' || url[5] == 'R') && url[6] == '.') {
+        translated = u"gopher://" + url;
+    } else if (grfFlags & HLTRANSLATEF_DONTAPPLYDEFAULTPREFIX_) {
+        return S_FALSE;
     } else {
         translated = u"http://" + url;
     }
@@ -2494,19 +2504,24 @@ static WINAPI HRESULT tt_HlinkGetValueFromParams(const WCHAR *pwzParams, const W
         return E_INVALIDARG_;
 
     size_t i = 0;
-    if (i < params.size() && params[i] == '?') i++;
     while (i < params.size()) {
-        while (i < params.size() && (params[i] == '&' || params[i] == ';' || params[i] == ' ')) i++;
+        while (i < params.size() && (params[i] == ' ' || params[i] == '\t' || params[i] == '\r' || params[i] == '\n' || params[i] == '&' || params[i] == ';')) i++;
+        if (i >= params.size()) break;
         size_t key_start = i;
-        while (i < params.size() && params[i] != '=' && params[i] != '&' && params[i] != ';') i++;
+        while (i < params.size() && params[i] != '=' && params[i] != ' ' && params[i] != '\t' && params[i] != '\r' && params[i] != '\n') i++;
         size_t key_end = i;
-        std::u16string val;
-        if (i < params.size() && params[i] == '=') {
-            i++;
-            size_t val_start = i;
-            while (i < params.size() && params[i] != '&' && params[i] != ';') i++;
-            val = params.substr(val_start, i - val_start);
-        }
+        while (i < params.size() && (params[i] == ' ' || params[i] == '\t')) i++;
+        if (key_end == key_start || i >= params.size() || params[i] != '=') return E_INVALIDARG_;
+        i++;
+        while (i < params.size() && (params[i] == ' ' || params[i] == '\t')) i++;
+        /* Win11 hlink!HlinkGetValueFromParams expects ActiveX hyperlink attribute syntax: name="value". */
+        if (i >= params.size() || params[i] != '"') return E_INVALIDARG_;
+        i++;
+        size_t val_start = i;
+        while (i < params.size() && params[i] != '"') i++;
+        if (i >= params.size()) return E_INVALIDARG_;
+        std::u16string val = params.substr(val_start, i - val_start);
+        i++;
         if (key_end - key_start == name.size()) {
             bool eq = true;
             for (size_t k = 0; k < name.size(); k++) {
@@ -2563,7 +2578,7 @@ static WINAPI HRESULT tt_HlinkCreateShortcutFromString(DWORD grfHLSHORTCUTF, con
                         w_ieq_hl(full[full.size() - 3], 'u') &&
                         w_ieq_hl(full[full.size() - 2], 'r') &&
                         w_ieq_hl(full[full.size() - 1], 'l'));
-    if (!has_url_ext) full += u".url";
+    if (!has_url_ext && (grfHLSHORTCUTF & 0x2u /* HLSHORTCUTF_USEFILENAMEFROMFRIENDLYNAME */)) full += u".url";
 
     auto create_file = api_hl<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
     auto write_file = api_hl<BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *)>("kernel32", "WriteFile");
@@ -2641,6 +2656,7 @@ static WINAPI HRESULT tt_HlinkResolveShortcutToString(const WCHAR *pwzShortcutFi
 
     std::u16string fname;
     if (!read_guest_wstr_hl(pwzShortcutFileName, fname) || fname.empty()) return E_INVALIDARG_;
+    if (tt_HlinkIsShortcut((const WCHAR *)fname.c_str()) != S_OK) return E_FAIL_;
 
     auto create_file = api_hl<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
     auto read_file = api_hl<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *)>("kernel32", "ReadFile");

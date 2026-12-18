@@ -1225,7 +1225,8 @@ bool node_prop_impl(const Node &n, int ni, const DEVPROPKEY &k, Prop &p, bool ch
     const GUID &g = k.fmtid;
     if (guid_eq(g, DEVPKEY_INSTANCEID) && k.pid == 256) { prop_wstr(p, n.id); return true; }
     if (guid_eq(g, DEVPKEY_NAME_) && k.pid == 10) {
-        if (i.desc.empty()) return false;
+        /* Win11 HTREE\ROOT\0 does not expose DEVPKEY_NAME (returns CR_NO_SUCH_VALUE). */
+        if (n.kind == K_ROOT || i.desc.empty()) return false;
         prop_wstr(p, i.desc); return true;
     }
     if (guid_eq(g, DEVPKEY_DEVICE)) {

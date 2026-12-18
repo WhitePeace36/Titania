@@ -663,7 +663,13 @@ static WINAPI BOOLEAN tt_GetPwrDiskSpindownRange(UINT *max_val, UINT *min_val)
     return TRUE;
 }
 
-static WINAPI BOOLEAN tt_IsPwrSuspendAllowed(void)   { tt_set_last_error(0); return TRUE; }
+static WINAPI BOOLEAN tt_IsPwrSuspendAllowed(void)
+{
+    SYSTEM_POWER_CAPABILITIES_ cap;
+    fill_capabilities(&cap);
+    tt_set_last_error(0);
+    return (cap.SystemS1 || cap.SystemS2 || cap.SystemS3) ? TRUE : FALSE;
+}
 static WINAPI BOOLEAN tt_IsPwrHibernateAllowed(void) { tt_set_last_error(0); return FALSE; }
 static WINAPI BOOLEAN tt_IsPwrShutdownAllowed(void)  { tt_set_last_error(0); return TRUE; }
 
@@ -1197,14 +1203,41 @@ static WINAPI BOOLEAN tt_DevicePowerClose(void)
 static WINAPI BOOLEAN tt_DevicePowerEnumDevices(ULONG query_index, ULONG interp_flags, ULONG query_flags,
                                                 BYTE *ret_buf, ULONG *buf_size)
 {
-    (void)query_index; (void)interp_flags; (void)query_flags; (void)ret_buf;
+    (void)query_flags;
     if (!buf_size || !tt_mem_writable(buf_size, sizeof(ULONG))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    *buf_size = 0;
-    tt_set_last_error(ERROR_NO_MORE_ITEMS);
-    return FALSE;
+    {
+        tt::ScopedLock lk(g_pwr_lock);
+        if (!pwr_ext().device_power_open) {
+            *buf_size = 0;
+            tt_set_last_error(ERROR_FILE_NOT_FOUND);
+            return FALSE;
+        }
+    }
+    if ((interp_flags & 0x08000000u /* DEVICEPOWER_FILTER_WAKEENABLED */) || query_index >= 1) {
+        *buf_size = 0;
+        tt_set_last_error(ERROR_NO_MORE_ITEMS);
+        return FALSE;
+    }
+    static const char16_t kDevName[] = u"System ACPI Power Device";
+    static const char16_t kDevHwid[] = u"ACPI\\PNP0C0C\\0";
+    const char16_t *src = (interp_flags & 0x80000000u /* DEVICEPOWER_HARDWAREID */) ? kDevHwid : kDevName;
+    ULONG need = (ULONG)((std::char_traits<char16_t>::length(src) + 1) * sizeof(char16_t));
+    if (!ret_buf || *buf_size < need) {
+        *buf_size = need;
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    if (!tt_mem_writable(ret_buf, need)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    memcpy(ret_buf, src, need);
+    *buf_size = need;
+    tt_set_last_error(0);
+    return TRUE;
 }
 static WINAPI DWORD tt_DevicePowerSetDeviceState(const WCHAR *desc, ULONG flags, const void *data)
 {
@@ -1418,9 +1451,21 @@ static WINAPI DWORD tt_PowerOpenUserPowerKey(HANDLE *phKey, DWORD access, BOOL c
 }
 static WINAPI DWORD tt_PowerSettingAccessCheck(DWORD access_flags, const GUID *power_guid)
 {
-    (void)access_flags;
-    if (power_guid && !tt_mem_readable(power_guid, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
-    return ERROR_SUCCESS;
+    if (access_flags > 27u) return ERROR_INVALID_PARAMETER;
+    if (power_guid) {
+        if (!tt_mem_readable(power_guid, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+        return ERROR_SUCCESS;
+    }
+    /* Global accessors allow NULL PowerGuid; per-setting/scheme/subgroup accessors require a GUID (Win11). */
+    switch (access_flags) {
+    case 19u /* ACCESS_ACTIVE_SCHEME */:
+    case 20u /* ACCESS_CREATE_SCHEME */:
+    case 25u /* ACCESS_PROFILE */:
+    case 27u /* ACCESS_ACTIVE_OVERLAY_SCHEME */:
+        return ERROR_SUCCESS;
+    default:
+        return ERROR_INVALID_PARAMETER;
+    }
 }
 static WINAPI DWORD tt_PowerSettingAccessCheckEx(DWORD access_flags, const GUID *power_guid, DWORD regsam)
 {

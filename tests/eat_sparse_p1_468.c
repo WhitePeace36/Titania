@@ -345,7 +345,8 @@ static void test_p2_inst(void)
         md_t   pMdA  = (md_t)GetProcAddress(fr, "CreateMinidumpA");
         CHECK(SUCCEEDED(pHang(GetCurrentProcessId(), GetCurrentThreadId(), 0, NULL)), "ReportHang valid");
         CHECK(FAILED(pHang(0, 0, 0, NULL)), "ReportHang pid=0");
-        CHECK(!pMdA(0, NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER, "CreateMinidumpA invalid");
+        /* Win11 faultrep!CreateMinidumpA/W are legacy compatibility stubs returning TRUE. */
+        CHECK(pMdA(0, NULL, NULL) == TRUE, "CreateMinidumpA returns TRUE (Win11)");
     }
 
     static const char *const wim_must[] = {

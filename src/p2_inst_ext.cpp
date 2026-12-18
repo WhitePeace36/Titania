@@ -515,30 +515,17 @@ static WINAPI DWORD tt_ReportFault(void *pep, DWORD dwOpt)
 
 static WINAPI HRESULT tt_faultrep_DllCanUnloadNow(void) { return S_OK; }
 
+/* Win11 faultrep!CreateMinidumpA/W are deprecated legacy compatibility stubs that return TRUE. */
 static WINAPI BOOL tt_CreateMinidumpW(DWORD dwPid, const WCHAR *wszPath, void *pep)
 {
-    u16str pw;
-    if (!dwPid || !probe_wstr(wszPath, pw) || pw.empty()) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    if (pep && !tt_mem_readable(pep, 2 * sizeof(void *))) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    tt_set_last_error(ERROR_NOT_SUPPORTED);
-    return FALSE;
+    (void)dwPid; (void)wszPath; (void)pep;
+    return TRUE;
 }
 
 static WINAPI BOOL tt_CreateMinidumpA(DWORD dwPid, const char *szPath, void *pep)
 {
-    std::string pa;
-    if (!dwPid || !probe_astr(szPath, pa) || pa.empty()) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    u16str pw = ansi_to_u16(pa);
-    return tt_CreateMinidumpW(dwPid, (const WCHAR *)pw.c_str(), pep);
+    (void)dwPid; (void)szPath; (void)pep;
+    return TRUE;
 }
 
 static WINAPI DWORD tt_ReportEREvent(DWORD dwType, const WCHAR *wszAppName, void *pEventInfo)
@@ -1428,7 +1415,7 @@ static WINAPI BOOL tt_WIMSplitFile(HANDLE wim, const WCHAR *part_path, int64_t *
  * 3. sxs.dll
  * ================================================================== */
 
-constexpr HRESULT E_SXS_INVALID_ATTR_NAME = (HRESULT)0x800736C1u; /* HRESULT_FROM_WIN32(14017) */
+constexpr HRESULT E_SXS_INVALID_ATTR_NAME = (HRESULT)0x80073700u; /* HRESULT_FROM_WIN32(ERROR_SXS_INVALID_ASSEMBLY_IDENTITY_ATTRIBUTE_NAME = 14080) */
 
 enum : DWORD {
     ASM_NAME_PUBLIC_KEY = 0,
@@ -1664,28 +1651,27 @@ static HRESULT sxs_parse_display_name(SxsNameImpl &n, const u16str &disp)
 
     pos = comma + 1;
     while (pos < disp.size()) {
-        while (pos < disp.size() && (disp[pos] == u' ' || disp[pos] == u'\t')) pos++;
-        if (pos >= disp.size()) break;
         size_t eq = disp.find(u'=', pos);
         if (eq == u16str::npos) return E_INVALIDARG;
-        u16str key = sxs_trim(disp.substr(pos, eq - pos));
+        u16str key = disp.substr(pos, eq - pos);
+        if (key.empty()) return E_SXS_INVALID_ATTR_NAME;
+        for (char16_t kc : key) {
+            if (kc == u' ' || kc == u'\t' || kc == u',' || kc == u'"')
+                return E_SXS_INVALID_ATTR_NAME;
+        }
         pos = eq + 1;
-        while (pos < disp.size() && (disp[pos] == u' ' || disp[pos] == u'\t')) pos++;
+        if (pos >= disp.size() || disp[pos] != u'"') return E_INVALIDARG;
+        pos++;
         u16str val;
-        if (pos < disp.size() && disp[pos] == u'"') {
+        while (pos < disp.size() && disp[pos] != u'"') {
+            if (disp[pos] == u'\\' && pos + 1 < disp.size()) pos++;
+            val.push_back(disp[pos++]);
+        }
+        if (pos >= disp.size() || disp[pos] != u'"') return E_INVALIDARG;
+        pos++;
+        if (pos < disp.size()) {
+            if (disp[pos] != u',') return E_INVALIDARG;
             pos++;
-            while (pos < disp.size() && disp[pos] != u'"') {
-                if (disp[pos] == u'\\' && pos + 1 < disp.size()) pos++;
-                val.push_back(disp[pos++]);
-            }
-            if (pos >= disp.size() || disp[pos] != u'"') return E_INVALIDARG;
-            pos++;
-            while (pos < disp.size() && disp[pos] != u',') pos++;
-            if (pos < disp.size() && disp[pos] == u',') pos++;
-        } else {
-            size_t nc = disp.find(u',', pos);
-            if (nc == u16str::npos) { val = sxs_trim(disp.substr(pos)); pos = disp.size(); }
-            else { val = sxs_trim(disp.substr(pos, nc - pos)); pos = nc + 1; }
         }
         if (key == u"processorArchitecture") n.arch_ = val;
         else if (key == u"publicKeyToken")   n.token_ = val;

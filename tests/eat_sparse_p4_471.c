@@ -160,11 +160,13 @@ static void test_hlink(void)
     gvp_t pGvp = (gvp_t)GetProcAddress(hm, "HlinkGetValueFromParams");
     if (pGvp) {
         LPWSTR val = NULL;
-        CHECK(pGvp(L"?foo=bar&Alpha=42", L"alpha", &val) == S_OK && val && wcscmp(val, L"42") == 0, "HlinkGetValueFromParams hit");
+        /* Win11 hlink!HlinkGetValueFromParams uses quoted ActiveX attribute syntax name="value". */
+        CHECK(pGvp(L"foo=\"bar\" Alpha=\"42\"", L"alpha", &val) == S_OK && val && wcscmp(val, L"42") == 0, "HlinkGetValueFromParams hit");
         if (val && pCoFree) pCoFree(val);
         val = (LPWSTR)(uintptr_t)1;
-        CHECK(pGvp(L"foo=bar", L"missing", &val) == S_FALSE && val == NULL, "HlinkGetValueFromParams miss");
-        CHECK(pGvp(L"foo=bar", L"foo", (LPWSTR *)(uintptr_t)0x100) == E_INVALIDARG, "HlinkGetValueFromParams bad ptr");
+        CHECK(pGvp(L"foo=\"bar\"", L"missing", &val) == S_FALSE && val == NULL, "HlinkGetValueFromParams miss");
+        CHECK(pGvp(L"foo=bar&baz=42", L"baz", &val) == E_INVALIDARG && val == NULL, "HlinkGetValueFromParams unquoted invalid");
+        CHECK(pGvp(L"foo=\"bar\"", L"foo", (LPWSTR *)(uintptr_t)0x100) == E_INVALIDARG, "HlinkGetValueFromParams bad ptr");
     }
 
     typedef HRESULT (WINAPI *csfs_t)(DWORD, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, LPWSTR *, DWORD);
@@ -175,7 +177,7 @@ static void test_hlink(void)
         WCHAR tmpdir[MAX_PATH] = {};
         GetTempPathW(MAX_PATH, tmpdir);
         LPWSTR scpath = NULL;
-        HRESULT hr = pCreateSc(0, L"https://example.com/test", L"sec1", tmpdir, L"tt_471_sc", &scpath, 0);
+        HRESULT hr = pCreateSc(0, L"https://example.com/test", L"sec1", tmpdir, L"tt_471_sc.url", &scpath, 0);
         CHECK(hr == S_OK && scpath != NULL, "HlinkCreateShortcutFromString hr=0x%lx", (unsigned long)hr);
         if (scpath) {
             LPWSTR tgt = NULL, loc = NULL;
@@ -185,6 +187,16 @@ static void test_hlink(void)
             DeleteFileW(scpath);
             if (tgt && pCoFree) pCoFree(tgt);
             if (loc && pCoFree) pCoFree(loc);
+            if (pCoFree) pCoFree(scpath);
+        }
+        /* Win11: without .url extension and without USEFILENAMEFROMFRIENDLYNAME, ResolveShortcut returns E_FAIL */
+        scpath = NULL;
+        hr = pCreateSc(0, L"https://example.com/test", L"sec1", tmpdir, L"tt_471_noext", &scpath, 0);
+        CHECK(hr == S_OK && scpath != NULL, "HlinkCreateShortcutFromString noext");
+        if (scpath) {
+            LPWSTR tgt = NULL, loc = NULL;
+            CHECK(pResolveSc(scpath, &tgt, &loc) == E_FAIL, "HlinkResolveShortcutToString non-.url -> E_FAIL");
+            DeleteFileW(scpath);
             if (pCoFree) pCoFree(scpath);
         }
         /* L3: UTF-8 BOM + 4-byte UTF-8 (surrogate pair U+1F600 = D83D DE00) in .url */

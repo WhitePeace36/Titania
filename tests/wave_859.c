@@ -68,8 +68,9 @@ static void test_abi_delta(void)
     check_abi("combase.dll", "InternalIrotGetObject", 5);
     check_abi("cryptext.dll", "CryptExtAddPFX", 4);
     check_abi("cryptext.dll", "CryptExtAddPFXW", 4);
-    check_abi("iertutil.dll", "PrivateCoInternetCombineIUri", 8);
-    check_abi("iertutil.dll", "PrivateCoInternetParseIUri", 9);
+    /* Win11 26100 & Wine iertutil.spec: 5 args (20 bytes) and 7 args (28 bytes) */
+    check_abi("iertutil.dll", "PrivateCoInternetCombineIUri", 5);
+    check_abi("iertutil.dll", "PrivateCoInternetParseIUri", 7);
     check_abi("mscat32.dll", "CryptCATCDFEnumMembersByCDFTag", 4);
     check_abi("olecli32.dll", "OleCreate", 8);
     check_abi("olecli32.dll", "OleCreateFromFile", 9);

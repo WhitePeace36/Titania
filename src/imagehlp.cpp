@@ -2597,9 +2597,21 @@ static WINAPI BOOL tt_ImageGetCertificateDataEx(HANDLE FileHandle, DWORD Certifi
     if (Flags && tt_mem_writable(Flags, sizeof(DWORD))) *Flags = 0;
     return tt_ImageGetCertificateData(FileHandle, CertificateIndex, Certificate, RequiredLength);
 }
-static WINAPI BOOL tt_IsBufferCleanOfInvalidMarkers(const void *buf, DWORD size)
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
+
+static WINAPI BOOL tt_IsBufferCleanOfInvalidMarkers(const void *buf, DWORD size, DWORD *out_invalid_marker)
 {
-    if (size && (!buf || !tt_mem_readable(buf, size))) return fail(ERROR_INVALID_PARAMETER);
+    if (!out_invalid_marker || !tt_mem_writable(out_invalid_marker, sizeof(DWORD))) {
+        ULONG_PTR info[2] = { 1, (ULONG_PTR)out_invalid_marker };
+        tt_RaiseException(0xC0000005u /* STATUS_ACCESS_VIOLATION */, 0, 2, info);
+        return FALSE;
+    }
+    if (size && (!buf || !tt_mem_readable(buf, size))) {
+        ULONG_PTR info[2] = { 0, (ULONG_PTR)buf };
+        tt_RaiseException(0xC0000005u /* STATUS_ACCESS_VIOLATION */, 0, 2, info);
+        return FALSE;
+    }
+    *out_invalid_marker = 0;
     return TRUE;
 }
 static WINAPI BOOL tt_RemovePrivateCvSymbolicEx(char *DebugData, ULONG DebugSize, char **NewDebugData, ULONG *NewDebugSize)
