@@ -136,7 +136,7 @@ constexpr int32_t ASYNC_COMPLETED_ = 1;
 constexpr HRESULT E_ILLEGAL_METHOD_CALL_ = (HRESULT)0x8000000E;
 constexpr HRESULT E_ILLEGAL_DELEGATE_ASSIGNMENT_ = (HRESULT)0x80000018;
 constexpr HRESULT CLASS_E_CLASSNOTAVAILABLE_CM_ = (HRESULT)0x80040111;
-constexpr HRESULT HRESULT_ALREADY_EXISTS_ = (HRESULT)0x800700B7;
+constexpr HRESULT RPC_E_WRONG_THREAD_CM_ = (HRESULT)0x8001010E;
 
 constexpr UINT WM_DQ_WAKE_ = 0x0400 + 0x51;       /* WM_USER + 0x51 */
 constexpr UINT WM_DQ_SHUTDOWN_ = 0x0400 + 0x52;   /* WM_USER + 0x52 */
@@ -666,6 +666,7 @@ class DispatcherQueueImpl final : public IDispatcherQueue_CM {
     bool dedicated_ = false;
     QState state_ = QState::Running;
     int draining_ = 0;
+    bool shutdown_msg_ref_ = false;
     std::deque<IDispatcherQueueHandler_ *> q_high_;
     std::deque<IDispatcherQueueHandler_ *> q_normal_;
     std::deque<IDispatcherQueueHandler_ *> q_low_;
@@ -935,6 +936,18 @@ public:
         Release();
     }
 
+    void consume_shutdown_msg_ref()
+    {
+        bool drop = false;
+        pthread_mutex_lock(&lock_);
+        if (shutdown_msg_ref_) {
+            shutdown_msg_ref_ = false;
+            drop = true;
+        }
+        pthread_mutex_unlock(&lock_);
+        if (drop) Release();
+    }
+
     HRESULT request_shutdown(IAsyncAction_CM **out_action)
     {
         if (out_action) *out_action = nullptr;
@@ -963,18 +976,26 @@ public:
         }
         bool first_request = (state_ == QState::Running);
         state_ = QState::ShutdownRequested;
-        bool has_pending = !q_high_.empty() || !q_normal_.empty() || !q_low_.empty();
         bool in_drain = draining_ > 0;
         HWND h = msg_hwnd_;
         DWORD tid = owner_tid_;
         bool is_dedicated = dedicated_;
+        bool post_pinned = false;
+        if (first_request && h && (out_action != nullptr || is_dedicated || cm_current_tid() != tid || in_drain)) {
+            shutdown_msg_ref_ = true;
+            AddRef();   /* released when WM_DQ_SHUTDOWN_ or WM_NCDESTROY_ runs */
+            post_pinned = true;
+        }
         pthread_mutex_unlock(&lock_);
 
-        if (!is_dedicated && cm_current_tid() == tid && !has_pending && !in_drain) {
-            /* Current-thread queue with empty work queue outside Invoke(): shut down synchronously */
+        if (post_pinned) {
+            if (!cm_post_message(h, WM_DQ_SHUTDOWN_, 0, 1)) {
+                consume_shutdown_msg_ref();
+                if (!is_dedicated && cm_current_tid() == tid) perform_shutdown_on_thread();
+            }
+        } else if (!out_action && !is_dedicated && cm_current_tid() == tid && !in_drain && first_request) {
+            /* Controller released without ShutdownQueueAsync: clean up synchronously on owner thread */
             perform_shutdown_on_thread();
-        } else if (h && first_request) {
-            cm_post_message(h, WM_DQ_SHUTDOWN_, 0, 0);
         } else if (!h && cm_current_tid() == tid) {
             perform_shutdown_on_thread();
         }
@@ -1234,7 +1255,10 @@ LRESULT WINAPI dq_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         pthread_mutex_unlock(&g_dq_table_lock);
         if (q) {
             if (msg == WM_DQ_WAKE_) q->drain_work_items(64);
-            else if (msg == WM_DQ_SHUTDOWN_) q->perform_shutdown_on_thread();
+            else if (msg == WM_DQ_SHUTDOWN_) {
+                q->perform_shutdown_on_thread();
+                q->consume_shutdown_msg_ref();
+            }
             else if (msg == WM_DQ_TIMER_CTL_) q->handle_timer_ctl((UINT_PTR)wp, lp);
             else if (msg == WM_TIMER_) q->handle_wm_timer((UINT_PTR)wp);
             q->Release();
@@ -1247,11 +1271,20 @@ LRESULT WINAPI dq_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
     }
     if (msg == WM_NCDESTROY_) {
+        DispatcherQueueImpl *q_nc = nullptr;
         pthread_mutex_lock(&g_dq_table_lock);
         for (auto it = g_hwnd_queues.begin(); it != g_hwnd_queues.end(); ++it) {
-            if (it->first == hwnd) { g_hwnd_queues.erase(it); break; }
+            if (it->first == hwnd) {
+                if (it->second->try_addref()) q_nc = it->second;
+                g_hwnd_queues.erase(it);
+                break;
+            }
         }
         pthread_mutex_unlock(&g_dq_table_lock);
+        if (q_nc) {
+            q_nc->consume_shutdown_msg_ref();
+            q_nc->Release();
+        }
     }
     typedef LRESULT (WINAPI *def_t)(HWND, UINT, WPARAM, LPARAM);
     static void *slot_;
@@ -1448,7 +1481,7 @@ HRESULT create_dq_controller_impl(DispatcherQueueOptions_ options, IDispatcherQu
         for (const auto &p : g_tid_queues) {
             if (p.first == tid) {
                 pthread_mutex_unlock(&g_dq_table_lock);
-                return HRESULT_ALREADY_EXISTS_;
+                return RPC_E_WRONG_THREAD_CM_;
             }
         }
         pthread_mutex_unlock(&g_dq_table_lock);

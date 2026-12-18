@@ -270,17 +270,17 @@ static void test_peb_apiset_map(void)
 /* ---- 1C: Sibling Non-Base PE EATs + Forwarder Target Preloading ---- */
 static void test_sibling_eats_and_forwarders(void)
 {
-    /* synchronization.dll */
-    HMODULE syn = LoadLibraryA("synchronization.dll");
+    /* synchronization.dll (Win11 26100 sweep102 fuzz.s102_p1p2_remaining_tail.000: not a runtime DLL;
+     * synchronization.lib imports from api-ms-win-core-synch-l1-2-0.dll -> kernelbase.dll) */
+    HMODULE syn_absent = LoadLibraryA("synchronization.dll");
+    CHECK(syn_absent == NULL);
+    HMODULE syn = LoadLibraryA("api-ms-win-core-synch-l1-2-0.dll");
     HMODULE kb = GetModuleHandleA("kernelbase.dll");
     CHECK(syn != NULL);
     if (syn) {
-        int fwd = 0;
-        void *woa_raw = eat_find(syn, "WaitOnAddress", &fwd);
-        CHECK(woa_raw != NULL && fwd && !strcmp((const char *)woa_raw, "KERNELBASE.WaitOnAddress"));
-        CHECK(eat_resolve(syn, "WaitOnAddress") == (void *)GetProcAddress(kb, "WaitOnAddress"));
-        CHECK(eat_resolve(syn, "WakeByAddressAll") == (void *)GetProcAddress(kb, "WakeByAddressAll"));
-        CHECK(eat_resolve(syn, "WakeByAddressSingle") == (void *)GetProcAddress(kb, "WakeByAddressSingle"));
+        CHECK(GetProcAddress(syn, "WaitOnAddress") == GetProcAddress(kb, "WaitOnAddress"));
+        CHECK(GetProcAddress(syn, "WakeByAddressAll") == GetProcAddress(kb, "WakeByAddressAll"));
+        CHECK(GetProcAddress(syn, "WakeByAddressSingle") == GetProcAddress(kb, "WakeByAddressSingle"));
         FreeLibrary(syn);
     }
 

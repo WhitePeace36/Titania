@@ -228,10 +228,12 @@ int main(void)
     CHECK(VT(dev3, DEV3_GAUSSIAN_BLUR, FnOut)(dev3, &blur) == S_OK && blur, "CreateGaussianBlurEffect");
     CHECK(VT(dev3_b, DEV3_GAUSSIAN_BLUR, FnOut)(dev3_b, &blur_b) == S_OK && blur_b, "CreateGaussianBlurEffect B");
     check_effect_common("GaussianBlur", blur, &IID_IDCompGaussianBlur, &IID_IDCompShadow, vis, vis_b, eg);
-    check_prop_pair("Blur.StdDev", blur, 4, 5, 6.5f, -0.1f, 1, anim_ok, anim_empty, anim_other);
+    /* Win11 26100 (sweep101 fuzz.s101_shell_net_com.022/.091): GaussianBlur setters accept negative finite floats and any border mode */
+    check_prop_pair("Blur.StdDev", blur, 4, 5, 6.5f, 0.0f, 0, anim_ok, anim_empty, anim_other);
+    CHECK(VT(blur, 5, FnSetFloat)(blur, -1.0f) == S_OK, "Blur.SetStandardDeviation(-1.0)");
     CHECK(VT(blur, 6, FnSetUInt)(blur, 0) == S_OK, "Blur.SetBorderMode(SOFT)");
     CHECK(VT(blur, 6, FnSetUInt)(blur, 1) == S_OK, "Blur.SetBorderMode(HARD)");
-    CHECK(VT(blur, 6, FnSetUInt)(blur, 2) == E_INVALIDARG, "Blur.SetBorderMode(2)");
+    CHECK(VT(blur, 6, FnSetUInt)(blur, 99) == S_OK, "Blur.SetBorderMode(99)");
 
     /* 2. BrightnessEffect */
     void *bright = NULL;
@@ -362,6 +364,7 @@ int main(void)
     CHECK(VT(comp, 4, FnSetUInt)(comp, 0) == S_OK && VT(comp, 4, FnSetUInt)(comp, 12) == S_OK &&
           VT(comp, 4, FnSetUInt)(comp, 13) == E_INVALIDARG, "Composite.SetMode");
     CHECK(fx_set_input(comp, 0, blur, 0) == S_OK && fx_set_input(comp, 3, sat, 0) == S_OK &&
+          fx_set_input(comp, 99, NULL, 0) == E_INVALIDARG &&
           fx_set_input(comp, 256, NULL, 0) == E_INVALIDARG, "Composite multi-input");
 
     /* 11. BlendEffect */
@@ -407,16 +410,17 @@ int main(void)
     check_prop_pair("Affine.Sharpness", aff, 9, 10, 0.5f, 1.5f, 1, anim_ok, anim_empty, anim_other);
     CHECK(VT(aff, 10, FnSetFloat)(aff, -0.1f) == E_INVALIDARG, "Affine.Sharpness(<0)");
 
-    /* 14. IDCompositionFilterEffect::SetInput graph, cycle detection, invalid args */
+    /* 14. IDCompositionFilterEffect::SetInput graph, cycle handling, invalid args */
     CHECK(fx_set_input(blur, 0, NULL, 1) == E_INVALIDARG, "SetInput nonzero flags");
     CHECK(fx_set_input(blur, 1, NULL, 0) == E_INVALIDARG, "SetInput 1-input oob");
-    CHECK(fx_set_input(blur, 0, blur, 0) == E_INVALIDARG, "SetInput self-cycle");
+    /* Win11 26100 (sweep101 fuzz.s101_shell_net_com.003/.022): SetInput accepts cyclic filter inputs (S_OK) */
+    CHECK(fx_set_input(blur, 0, blur, 0) == S_OK, "SetInput self-cycle");
     CHECK(fx_set_input(blur, 0, blur_b, 0) == E_INVALIDARG, "SetInput cross-device");
     CHECK(fx_set_input(blur, 0, vis, 0) == E_INVALIDARG, "SetInput non-effect Visual");
     CHECK(fx_set_input(blur, 0, bright, 0) == S_OK, "SetInput blur <- bright");
-    CHECK(fx_set_input(bright, 0, blur, 0) == E_INVALIDARG, "SetInput 2-hop cycle rejected");
+    CHECK(fx_set_input(bright, 0, blur, 0) == S_OK, "SetInput 2-hop cycle");
     CHECK(fx_set_input(cm, 0, blur, 0) == S_OK, "SetInput cm <- blur <- bright");
-    CHECK(fx_set_input(bright, 0, cm, 0) == E_INVALIDARG, "SetInput 3-hop cycle rejected");
+    CHECK(fx_set_input(bright, 0, cm, 0) == S_OK, "SetInput 3-hop cycle");
     CHECK(fx_set_input(blur, 0, NULL, 0) == S_OK, "SetInput clear blur");
     CHECK(fx_set_input(cm, 0, NULL, 0) == S_OK, "SetInput clear cm");
 

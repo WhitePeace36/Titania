@@ -3511,7 +3511,34 @@ TT_EXPORTS("wintypes", wintypes,
     TT_X(RoIsApiContractMajorVersionPresent), TT_X(RoIsApiContractPresent),
     TT_X(RoParseTypeName), TT_X(RoResolveNamespace))
 
+static WINAPI HRESULT tt_olepro_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+    *ppv = nullptr;
+    if (!rclsid || !riid || !tt_mem_readable(rclsid, sizeof(GUID)) || !tt_mem_readable(riid, sizeof(GUID)))
+        return E_INVALIDARG;
+    /* Win11 26100 SysWOW64 olepro32!DllGetClassObject returns E_UNEXPECTED (0x8000FFFF). */
+    return (HRESULT)0x8000FFFF;
+}
+static WINAPI HRESULT tt_olepro_DllCanUnloadNow(void) { return S_FALSE; }
+static WINAPI HRESULT tt_olepro_DllRegisterServer(void) { return S_OK; }
+
+static WINAPI HRESULT tt_actxprxy_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+    *ppv = nullptr;
+    if (!rclsid || !riid || !tt_mem_readable(rclsid, sizeof(GUID)) || !tt_mem_readable(riid, sizeof(GUID)))
+        return E_INVALIDARG;
+    return (HRESULT)0x80040111; /* CLASS_E_CLASSNOTAVAILABLE */
+}
+static WINAPI HRESULT tt_actxprxy_DllCanUnloadNow(void) { return S_FALSE; }
+static WINAPI HRESULT tt_actxprxy_DllRegisterServer(void) { return S_OK; }
+
 TT_EXPORTS("olepro32", olepro32,
+    { "DllCanUnloadNow", (void *)tt_olepro_DllCanUnloadNow },
+    { "DllGetClassObject", (void *)tt_olepro_DllGetClassObject },
+    { "DllRegisterServer", (void *)tt_olepro_DllRegisterServer },
+    { "DllUnregisterServer", (void *)tt_olepro_DllRegisterServer },
     { "OleCreateFontIndirect", (void *)tt_olepro_OleCreateFontIndirect },
     { "OleCreatePictureIndirect", (void *)tt_olepro_OleCreatePictureIndirect },
     { "OleCreatePropertyFrame", (void *)tt_olepro_OleCreatePropertyFrame },
@@ -3534,7 +3561,17 @@ TT_EXPORTS("xolehlp", xolehlp,
     TT_X(DtcGetTransactionManager), TT_X(DtcGetTransactionManagerExA), TT_X(DtcGetTransactionManagerExW))
 
 TT_EXPORTS("actxprxy", actxprxy,
+    { "DllCanUnloadNow", (void *)tt_actxprxy_DllCanUnloadNow },
+    { "DllGetClassObject", (void *)tt_actxprxy_DllGetClassObject },
+    { "DllRegisterServer", (void *)tt_actxprxy_DllRegisterServer },
+    { "DllUnregisterServer", (void *)tt_actxprxy_DllRegisterServer },
     TT_X(GetProxyDllInfo))
+
+TT_EXPORTS("dispex", dispex,
+    { "DllCanUnloadNow", (void *)tt_actxprxy_DllCanUnloadNow },
+    { "DllGetClassObject", (void *)tt_actxprxy_DllGetClassObject },
+    { "DllRegisterServer", (void *)tt_actxprxy_DllRegisterServer },
+    { "DllUnregisterServer", (void *)tt_actxprxy_DllRegisterServer })
 
 TT_EXPORTS("mtxdm", mtxdm,
     TT_X(GetDispenserManager))

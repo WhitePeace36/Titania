@@ -160,7 +160,11 @@ static void test_windows_ui_and_qmgr(void)
         FreeLibrary(hui);
     }
 
+    /* Win11 26100 (sweep101 fuzz.s101_shell_net_com.002): qmgr.dll is 64-bit System32 only, absent from SysWOW64. */
     HMODULE hqm = LoadLibraryA("qmgr.dll");
+#ifndef _WIN64
+    CHECK(hqm == NULL, "qmgr.dll absent on Win11 i386");
+#else
     CHECK(hqm != NULL, "load qmgr.dll");
     if (hqm) {
         CHECK(GetProcAddress(hqm, "ServiceMain") != NULL, "qmgr!ServiceMain exported");
@@ -170,6 +174,7 @@ static void test_windows_ui_and_qmgr(void)
         CHECK(GetProcAddress(hqm, "DllUnregisterServer") == NULL, "qmgr!DllUnregisterServer absent");
         FreeLibrary(hqm);
     }
+#endif
 }
 
 static void test_windows_storage(void)

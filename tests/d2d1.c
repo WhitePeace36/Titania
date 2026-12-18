@@ -5,6 +5,7 @@
 #define CINTERFACE
 #include <stdio.h>
 #include <math.h>
+#include <setjmp.h>
 #include <windows.h>
 #include <initguid.h>
 #include <d3d11.h>
@@ -2878,6 +2879,17 @@ DEFINE_GUID(IID_Realization, 0xa16907d7, 0xbc02, 0x4801, 0x99, 0xe8, 0x8c, 0xf7,
 #define DC1_FILLED(dc, g, out) VT(dc, SLOTS(ID2D1DeviceContextVtbl), void *, FLOAT, IUnknown **)(dc, g, 0.25f, out)
 #define DC1_STROKED(dc, g, w, s, out) VT(dc, SLOTS(ID2D1DeviceContextVtbl) + 1, void *, FLOAT, FLOAT, void *, IUnknown **)(dc, g, 0.25f, w, s, out)
 #define DC1_DRAW(dc, gr, b) VT(dc, SLOTS(ID2D1DeviceContextVtbl) + 2, void *, void *)(dc, gr, b)
+static volatile LONG g_d2d_veh_armed;
+static volatile DWORD g_d2d_veh_code;
+static jmp_buf g_d2d_veh_jb;
+static LONG CALLBACK d2d_veh(EXCEPTION_POINTERS *ep)
+{
+    if (!g_d2d_veh_armed) return EXCEPTION_CONTINUE_SEARCH;
+    g_d2d_veh_armed = 0;
+    g_d2d_veh_code = ep->ExceptionRecord->ExceptionCode;
+    longjmp(g_d2d_veh_jb, 1);
+}
+
 static void test_versions(void)
 {
     IUnknown *f2 = NULL, *d1 = NULL, *dc1 = NULL, *unk = NULL, *fill = NULL, *stroke = NULL;
@@ -2890,8 +2902,18 @@ static void test_versions(void)
     ID3D11Device_QueryInterface(dev, &IID_IDXGIDevice, (void **)&xd);
     hr = VT(f2, SLOTS(ID2D1Factory1Vtbl), void *, IUnknown **)(f2, xd, &d1);
     ok(hr == S_OK && d1, "ID2D1Factory2::CreateDevice: %#lx", hr);
-    hr = VT(f2, SLOTS(ID2D1Factory1Vtbl), void *, IUnknown **)(f2, NULL, &unk);
-    ok(hr == E_INVALIDARG && !unk, "CreateDevice(NULL): %#lx", hr);
+    /* Win11 26100 (sweep101 fuzz.s101_shell_net_com.007): Factory::CreateDevice(NULL) raises STATUS_ACCESS_VIOLATION */
+    {
+        PVOID vh = AddVectoredExceptionHandler(1, d2d_veh);
+        g_d2d_veh_code = 0;
+        if (setjmp(g_d2d_veh_jb) == 0) {
+            g_d2d_veh_armed = 1;
+            VT(f2, SLOTS(ID2D1Factory1Vtbl), void *, IUnknown **)(f2, NULL, &unk);
+            g_d2d_veh_armed = 0;
+        }
+        if (vh) RemoveVectoredExceptionHandler(vh);
+        ok(g_d2d_veh_code == EXCEPTION_ACCESS_VIOLATION && !unk, "CreateDevice(NULL) AV: %#lx", (unsigned long)g_d2d_veh_code);
+    }
     IDXGIDevice_Release(xd);
     IUnknown_Release(f2);
     if (!d1) return;

@@ -658,12 +658,6 @@ static bool dxva2_name(const char *n)
            !strncmp(n, "RestoreMonitorFactory", 21) || !strncmp(n, "SaveCurrent", 11);
 }
 static bool wevtapi_name(const char *n) { return !strncmp(n, "Evt", 3) && n[3] >= 'A' && n[3] <= 'Z'; }
-static bool synchronization_name(const char *n)
-{
-    return !strcmp(n, "WaitOnAddress") || !strcmp(n, "WakeByAddressAll") || !strcmp(n, "WakeByAddressSingle") ||
-           !strcmp(n, "InitializeSynchronizationBarrier") || !strcmp(n, "EnterSynchronizationBarrier") ||
-           !strcmp(n, "DeleteSynchronizationBarrier");
-}
 static bool shcore_dpi_name(const char *n)
 {
     return !strcmp(n, "GetDpiForMonitor") || !strcmp(n, "GetScaleFactorForMonitor") ||
@@ -836,7 +830,6 @@ static void visit_nonbase_sources(const char *lname, F &&fn)
     else if (!strcmp(lname, "lz32")) fn("kernel32", lz32_name);
     else if (!strcmp(lname, "dxva2")) fn("kernel32", dxva2_name);
     else if (!strcmp(lname, "wevtapi")) fn("kernel32", wevtapi_name);
-    else if (!strcmp(lname, "synchronization")) fn("kernel32", synchronization_name);
     else if (!strcmp(lname, "shcore")) { fn("user32", shcore_dpi_name); fn("shlwapi", shcore_shlwapi_name); fn("shell32", shcore_shell32_name); }
     else if (!strcmp(lname, "sechost")) fn("advapi32", sechost_advapi_name);
     else if (!strcmp(lname, "urlmon")) fn("propsys", urlmon_propsys_name);

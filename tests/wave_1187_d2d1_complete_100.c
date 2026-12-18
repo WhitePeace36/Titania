@@ -12,6 +12,7 @@
 #define COBJMACROS
 #define CINTERFACE
 #include <math.h>
+#include <setjmp.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -708,6 +709,17 @@ static void test_factory8_and_metafile_nogpu(void)
     ok(REL(f8) == 0, "F8 released cleanly");
 }
 
+static volatile LONG g_w1187_veh_armed;
+static volatile DWORD g_w1187_veh_code;
+static jmp_buf g_w1187_veh_jb;
+static LONG CALLBACK w1187_veh(EXCEPTION_POINTERS *ep)
+{
+    if (!g_w1187_veh_armed) return EXCEPTION_CONTINUE_SEARCH;
+    g_w1187_veh_armed = 0;
+    g_w1187_veh_code = ep->ExceptionRecord->ExceptionCode;
+    longjmp(g_w1187_veh_jb, 1);
+}
+
 static void test_gpu(void)
 {
     void *f8 = NULL, *f8_other = NULL, *dev7 = NULL, *dc7 = NULL;
@@ -721,8 +733,19 @@ static void test_gpu(void)
     typedef HRESULT (WINAPI *cdc_t)(void *, UINT32, void **);
     hr = ((cdev_t)SLOT(f8, F8_CREATE_DEVICE))(f8, g_dxgi, &dev7);
     ok(hr == S_OK && dev7, "ID2D1Factory8::CreateDevice -> ID2D1Device7: %#lx", hr);
-    void *bad_d = GARBAGE;
-    ok(((cdev_t)SLOT(f8, F8_CREATE_DEVICE))(f8, NULL, &bad_d) == E_INVALIDARG && !bad_d, "F8::CreateDevice(NULL)");
+    /* Win11 26100 (sweep101 fuzz.s101_shell_net_com.007): ID2D1Factory8::CreateDevice(NULL) raises STATUS_ACCESS_VIOLATION */
+    {
+        void *bad_d = GARBAGE;
+        PVOID vh = AddVectoredExceptionHandler(1, w1187_veh);
+        g_w1187_veh_code = 0;
+        if (setjmp(g_w1187_veh_jb) == 0) {
+            g_w1187_veh_armed = 1;
+            ((cdev_t)SLOT(f8, F8_CREATE_DEVICE))(f8, NULL, &bad_d);
+            g_w1187_veh_armed = 0;
+        }
+        if (vh) RemoveVectoredExceptionHandler(vh);
+        ok(g_w1187_veh_code == EXCEPTION_ACCESS_VIOLATION && !bad_d, "F8::CreateDevice(NULL) AV: %#lx", (unsigned long)g_w1187_veh_code);
+    }
     if (!dev7) { REL(f8_other); REL(f8); return; }
     void *q = NULL;
     ok(QI(dev7, &IID_Device0, &q) == S_OK && q, "Dev7 -> Dev0"); if (q) REL(q);

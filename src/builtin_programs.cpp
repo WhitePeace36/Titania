@@ -167,17 +167,25 @@ bool is_kernel_stub_file(const char *file)
  * the stub DLLs: their images. Not the DirectX redistributable's xinput1_1-1_3 (an installer looks for them), not
  * winevulkan or the "winspool" alias: those, and every other builtin, get theirs once loaded (tt_builtin_image_ensure). */
 const char *const image_dlls[] = {
-    "ntdll", "kernel32", "kernelbase", "advapi32", "sechost", "powrprof", "version", "psapi", "userenv", "profapi", "pdh", "loadperf", "cfgmgr32", "netapi32", "dsrole", "netutils", "wkscli", "srvcli", "logoncli", "samcli",
+    "ntdll", "kernel32", "kernelbase", "advapi32", "sechost", "powrprof", "version", "psapi", "devobj", "userenv", "profapi", "pdh", "loadperf", "cfgmgr32", "netapi32", "dsrole", "netutils", "wkscli", "srvcli", "logoncli", "samcli",
     "winsta", "vssapi", "tbs", "virtdisk", "cldapi", "vdmdbg", "srclient", "wofutil", "resutils", "utildll", "atl", "atlthunk",
     "mpr", "dnsapi", "wldap32", "wtsapi32", "ntmarta", "bcrypt", "bcryptprimitives", "ncrypt", "crypt32", "cryptsp", "cryptbase", "secur32", "credui", "cryptui", "cryptnet", "softpub", "cryptdlg", "cryptxml", "msasn1", "mssign32", "mssip32",
     "dhcpcsvc", "dhcpcsvc6", "dxva2", "esent", "wevtapi", "wmi", "tdh", "fltlib", "sspicli", "security", "schannel", "ktmw32", "mscms", "wintrust", "winscard",
     "authz", "ntdsapi", "davclnt", "scardsvr", "scarddlg", "dhcpsapi", "kerberos", "msv1_0", "samlib", "winbio",
     "slc", "sppc", "amsi", "wldp", "wscapi", "apphelp", "rsaenh", "rsabase", "dssenh",
     "msvcrt", "crtdll", "msvcirt", "msvcrt40", "msvcrt20", "ucrtbase", "user32", "gdi32", "gdi32full", "gdiplus", "win32u", "imm32", "msctf", "dwmapi", "uxtheme", "shcore", "shell32", "shfolder", "windows.storage", "combase", "shlwapi", "ole32",
-    "oleaut32", "olecli32", "coml2", "olesvr32", "wintypes", "olepro32", "iprop", "xolehlp", "actxprxy", "mtxdm", "rometadata",
+    "oleaut32", "olecli32", "coml2", "olesvr32", "wintypes",
+#ifndef __x86_64__
+    "olepro32",
+#endif
+    "iprop", "xolehlp", "actxprxy", "dispex", "mtxdm", "rometadata",
     "comctl32", "comdlg32", "oledlg", "msimg32", "usp10", "propsys", "mfplat", "mfreadwrite", "wmvcore", "wmasf", "mf", "evr",
     "mfmediaengine", "mfplay", "mfsrcsnk", "mfasfsrcsnk", "mfmp4srcsnk", "mfh264enc", "msmpeg2vdec", "mp3dmod", "msauddecmft", "mfksproxy", "mfsensorgroup", "rtworkq", "winspool.drv", "spoolss", "localspl", "winprint", "localui", "printui", "prntvpt", "xpsprint", "xpssvcs", "t2embed", "fontsub", "fntcache", "msls31", "wing32", "dciman32", "compstui", "magnification", "icmui", "dwrite", "d2d1", "dcomp", "windowscodecs", "windowscodecsext", "shdocvw", "uiautomationcore", "ninput", "oleacc", "coremessaging", "twinapi.appcore", "setupapi", "updspapi",
-    "advpack", "sfc", "sfc_os", "difxapi", "newdev", "dbghelp", "dbgeng", "imagehlp", "wer", "faultrep", "msi", "msisip", "mspatcha", "mstask", "qmgr", "sxs", "wimgapi", "cabinet", "rstrtmgr", "riched20", "riched32", "msftedit", "opengl32", "glu32", "d3d10",
+    "advpack", "sfc", "sfc_os", "difxapi", "newdev", "dbghelp", "dbgeng", "imagehlp", "wer", "faultrep", "msi", "msisip", "mspatcha", "mstask",
+#ifdef __x86_64__
+    "qmgr",
+#endif
+    "sxs", "wimgapi", "cabinet", "rstrtmgr", "riched20", "riched32", "msftedit", "opengl32", "glu32", "d3d10",
     "d3d10_1", "d3drm", "d3dcompiler_47", "ddraw", "dinput8", "dxcore", "winmm", "mmdevapi", "audioses", "avrt", "ksuser", "httpapi", "msacm32", "dsound", "xaudio2_8", "xaudio2_9", "hrtfapo", "quartz", "qedit", "msdmo", "msvfw32", "avifil32", "avicap32", "hid", "winusb",
     "dmusic32", "dmusic", "dmloader", "dmsynth", "dswave", "dsdmo",
 #if !TT_64
@@ -187,7 +195,7 @@ const char *const image_dlls[] = {
     "amstream", "devenum", "qcap", "qasf", "qdvd", "l3codecx.ax", "vidreszr", "wmp", "ksproxy.ax", "strmdll",
     "mcicda", "mciseq", "mciwave", "iccvid", "ir50_32", "iyuv_32", "msrle32", "msvidc32", "mciavi32", "mciqtz32",
     "dplay", "dplayx", "dpnet", "dpnaddr", "dpnlobby", "dpnhpast", "dpnhupnp", "dpvoice", "dpwsockx",
-    "xinput1_4", "xinput9_1_0", "gamingtcui", "ws2_32", "wsock32", "mswsock", "iphlpapi", "nsi", "winnsi", "icmp", "sensapi", "qwave", "rasapi32", "tapi32", "wlanapi", "fwpuclnt", "hnetcfg", "webservices", "windows.networking", "windows.networking.connectivity", "windows.networking.hostname", "netprofm",
+    "xinput1_4", "xinput9_1_0", "xinputuap", "gamingtcui", "ws2_32", "wsock32", "mswsock", "iphlpapi", "nsi", "winnsi", "icmp", "sensapi", "qwave", "rasapi32", "tapi32", "wlanapi", "fwpuclnt", "hnetcfg", "webservices", "windows.networking", "windows.networking.connectivity", "windows.networking.hostname", "netprofm",
     "winhttp", "wininet", "urlmon", "url", "hlink", "iertutil", "ieframe", "mshtml", "npmshtml", "scrrun", "bcp47langs", "websocket", "jsproxy", "hhctrl.ocx",
     "wshom.ocx", "vbscript", "jscript", "jscript9",
 #if !TT_64
@@ -198,7 +206,11 @@ const char *const image_dlls[] = {
     "winsqlite3", "odbc32", "odbccp32", "odbccu32",
     "mapi32", "mapistub", "wpcap", "wintab32", "nddeapi", "ctl3d32", "wminet_utils", "inetcomm",
     "capi2032", "serialui", "wnaspi32", "inetcpl.cpl", "cards", "cryptext", "sti", "ntprint",
-    "cryptdll", "winnls32", "rtutils", "mscat32", "pidgen", "atmlib", "winbrand", "wiaservc",
+    "cryptdll", "winnls32", "rtutils", "mscat32", "pidgen", "atmlib", "winbrand",
+#ifdef __x86_64__
+    "wiaservc",
+#endif
+    "locationapi", "portabledeviceapi",
     "twaindsm", "twain_32", "srvsvc", "pstorec", "joy.cpl", "desk.cpl", "connect", "appwiz.cpl",
     "aclui", "acledit",
     "bluetoothapis", "bthprops.cpl", "irprops.cpl",

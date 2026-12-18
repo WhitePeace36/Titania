@@ -207,6 +207,7 @@ TT_GUID(IID_IMimeAllocator_,       0xc5588351, 0x7f86, 0x11d0, 0x82, 0x52, 0x00,
 TT_GUID(IID_IMimeSecurity_,        0xc5588353, 0x7f86, 0x11d0, 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4);
 TT_GUID(IID_IMimeInternational_,   0xc5588349, 0x7f86, 0x11d0, 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4);
 TT_GUID(IID_IMultiLanguage_,       0x275c23e1, 0x3747, 0x11d0, 0x9f, 0xea, 0x00, 0xaa, 0x00, 0x3f, 0x86, 0x46);
+TT_GUID(IID_IMultiLanguage2_,      0xdccfc164, 0x2b38, 0x11d2, 0xb7, 0xec, 0x00, 0xc0, 0x4f, 0x8f, 0x5d, 0x9a);
 TT_GUID(IID_IMLangConvertCharset_, 0xd66d6f98, 0xcdaa, 0x11d0, 0xb8, 0x22, 0x00, 0xc0, 0x4f, 0xc9, 0xb3, 0x1f);
 TT_GUID(CLSID_CMultiLanguage_,     0x275c23e2, 0x3747, 0x11d0, 0x9f, 0xea, 0x00, 0xaa, 0x00, 0x3f, 0x86, 0x46);
 TT_GUID(IID_IMimePropertySchema_,  0xfd853cec, 0x7f86, 0x11d0, 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4);
@@ -809,6 +810,48 @@ struct IMultiLanguage_sat : tt::IUnknown {
                                                 DWORD dwProperty, void **ppMLangConvertCharset) = 0;
 };
 
+struct IMultiLanguage2_sat : tt::IUnknown {
+    virtual HRESULT WINAPI GetNumberOfCodePageInfo(UINT *pcCodePage) = 0;
+    virtual HRESULT WINAPI GetCodePageInfo(UINT uiCodePage, WORD LangId, MIMECPINFO_sat *pCodePageInfo) = 0;
+    virtual HRESULT WINAPI GetFamilyCodePage(UINT uiCodePage, UINT *puiFamilyCodePage) = 0;
+    virtual HRESULT WINAPI EnumCodePages(DWORD grfFlags, WORD LangId, void **ppEnumCodePage) = 0;
+    virtual HRESULT WINAPI GetCharsetInfo(WCHAR *Charset, MIMECSETINFO_sat *pCharsetInfo) = 0;
+    virtual HRESULT WINAPI IsConvertible(DWORD dwSrcEncoding, DWORD dwDstEncoding) = 0;
+    virtual HRESULT WINAPI ConvertString(DWORD *pdwMode, DWORD dwSrcEncoding, DWORD dwDstEncoding,
+                                         BYTE *pSrcStr, UINT *pcSrcSize, BYTE *pDstStr, UINT *pcDstSize) = 0;
+    virtual HRESULT WINAPI ConvertStringToUnicode(DWORD *pdwMode, DWORD dwEncoding, char *pSrcStr,
+                                                  UINT *pcSrcSize, WCHAR *pDstStr, UINT *pcDstSize) = 0;
+    virtual HRESULT WINAPI ConvertStringFromUnicode(DWORD *pdwMode, DWORD dwEncoding, WCHAR *pSrcStr,
+                                                    UINT *pcSrcSize, char *pDstStr, UINT *pcDstSize) = 0;
+    virtual HRESULT WINAPI ConvertStringReset() = 0;
+    virtual HRESULT WINAPI GetRfc1766FromLcid(LCID Locale, WCHAR **pbstrRfc1766) = 0;
+    virtual HRESULT WINAPI GetLcidFromRfc1766(LCID *pLocale, WCHAR *bstrRfc1766) = 0;
+    virtual HRESULT WINAPI EnumRfc1766(WORD LangId, void **ppEnumRfc1766) = 0;
+    virtual HRESULT WINAPI GetRfc1766Info(LCID Locale, WORD LangId, void *pRfc1766Info) = 0;
+    virtual HRESULT WINAPI CreateConvertCharset(UINT uiSrcCodePage, UINT uiDstCodePage,
+                                                DWORD dwProperty, void **ppMLangConvertCharset) = 0;
+    virtual HRESULT WINAPI ConvertStringInIStream(DWORD *pdwMode, DWORD dwFlag, WCHAR *lpFallBack,
+                                                  DWORD dwSrcEncoding, DWORD dwDstEncoding,
+                                                  void *pstmIn, void *pstmOut) = 0;
+    virtual HRESULT WINAPI ConvertStringToUnicodeEx(DWORD *pdwMode, DWORD dwEncoding, char *pSrcStr,
+                                                    UINT *pcSrcSize, WCHAR *pDstStr, UINT *pcDstSize,
+                                                    DWORD dwFlag, WCHAR *lpFallBack) = 0;
+    virtual HRESULT WINAPI ConvertStringFromUnicodeEx(DWORD *pdwMode, DWORD dwEncoding, WCHAR *pSrcStr,
+                                                      UINT *pcSrcSize, char *pDstStr, UINT *pcDstSize,
+                                                      DWORD dwFlag, WCHAR *lpFallBack) = 0;
+    virtual HRESULT WINAPI DetectCodepageInIStream(DWORD dwFlag, DWORD dwPrefWinCodePage, void *pstmIn,
+                                                   void *lpEncoding, int *pnScores) = 0;
+    virtual HRESULT WINAPI DetectInputCodepage(DWORD dwFlag, DWORD dwPrefWinCodePage, char *pSrcStr,
+                                               int *pcSrcSize, void *lpEncoding, int *pnScores) = 0;
+    virtual HRESULT WINAPI ValidateCodePage(UINT uiCodePage, HWND hwnd) = 0;
+    virtual HRESULT WINAPI GetCodePageDescription(UINT uiCodePage, LCID lcid, WCHAR *lpWideCharStr, int cchWideChar) = 0;
+    virtual HRESULT WINAPI IsCodePageInstallable(UINT uiCodePage) = 0;
+    virtual HRESULT WINAPI SetMimeDBSource(DWORD dwSource) = 0;
+    virtual HRESULT WINAPI GetNumberOfScripts(UINT *pnScripts) = 0;
+    virtual HRESULT WINAPI EnumScripts(DWORD dwFlags, WORD LangId, void **ppEnumScript) = 0;
+    virtual HRESULT WINAPI ValidateCodePageEx(UINT uiCodePage, HWND hwnd, DWORD dwfIODControl) = 0;
+};
+
 struct IMLangConvertCharset_sat : tt::IUnknown {
     virtual HRESULT WINAPI Initialize(UINT uiSrcCodePage, UINT uiDstCodePage, DWORD dwProperty) = 0;
     virtual HRESULT WINAPI GetSourceCodePage(UINT *puiSrcCodePage) = 0;
@@ -989,8 +1032,56 @@ struct MLangConvertCharsetImpl final : IMLangConvertCharset_sat {
     }
 };
 
+struct MultiLanguageImpl;
+struct MultiLanguage2Tearoff final : IMultiLanguage2_sat {
+    MultiLanguageImpl *owner_;
+    explicit MultiLanguage2Tearoff(MultiLanguageImpl *o) : owner_(o) {}
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI GetNumberOfCodePageInfo(UINT *pc) override;
+    HRESULT WINAPI GetCodePageInfo(UINT cp, WORD, MIMECPINFO_sat *info) override;
+    HRESULT WINAPI GetFamilyCodePage(UINT cp, UINT *fam) override;
+    HRESULT WINAPI EnumCodePages(DWORD fl, WORD, void **pp) override;
+    HRESULT WINAPI GetCharsetInfo(WCHAR *charset, MIMECSETINFO_sat *info) override;
+    HRESULT WINAPI IsConvertible(DWORD s, DWORD d) override;
+    HRESULT WINAPI ConvertString(DWORD *m, DWORD s, DWORD d, BYTE *src, UINT *cs, BYTE *dst, UINT *cd) override;
+    HRESULT WINAPI ConvertStringToUnicode(DWORD *m, DWORD cp, char *src, UINT *cs, WCHAR *dst, UINT *cd) override;
+    HRESULT WINAPI ConvertStringFromUnicode(DWORD *m, DWORD cp, WCHAR *src, UINT *cs, char *dst, UINT *cd) override;
+    HRESULT WINAPI ConvertStringReset() override;
+    HRESULT WINAPI GetRfc1766FromLcid(LCID lcid, WCHAR **p) override;
+    HRESULT WINAPI GetLcidFromRfc1766(LCID *p, WCHAR *rfc) override;
+    HRESULT WINAPI EnumRfc1766(WORD, void **p) override;
+    HRESULT WINAPI GetRfc1766Info(LCID lcid, WORD, void *info) override;
+    HRESULT WINAPI CreateConvertCharset(UINT src, UINT dst, DWORD prop, void **p) override;
+    HRESULT WINAPI ConvertStringInIStream(DWORD *, DWORD, WCHAR *, DWORD, DWORD, void *, void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI ConvertStringToUnicodeEx(DWORD *m, DWORD cp, char *src, UINT *cs, WCHAR *dst, UINT *cd, DWORD, WCHAR *) override
+    { return ConvertStringToUnicode(m, cp, src, cs, dst, cd); }
+    HRESULT WINAPI ConvertStringFromUnicodeEx(DWORD *m, DWORD cp, WCHAR *src, UINT *cs, char *dst, UINT *cd, DWORD, WCHAR *) override
+    { return ConvertStringFromUnicode(m, cp, src, cs, dst, cd); }
+    HRESULT WINAPI DetectCodepageInIStream(DWORD, DWORD, void *, void *, int *) override { return E_NOTIMPL; }
+    HRESULT WINAPI DetectInputCodepage(DWORD, DWORD, char *, int *, void *, int *) override { return E_NOTIMPL; }
+    HRESULT WINAPI ValidateCodePage(UINT cp, HWND) override { return find_charset_by_cp(cp) ? S_OK : S_FALSE; }
+    HRESULT WINAPI GetCodePageDescription(UINT cp, LCID, WCHAR *buf, int cap) override
+    {
+        if (!buf || cap <= 0 || !tt_mem_writable(buf, (size_t)cap * sizeof(WCHAR))) return E_INVALIDARG;
+        const CharsetEntry *c = find_charset_by_cp(cp);
+        if (!c) return E_FAIL;
+        size_t i = 0;
+        for (; i + 1 < (size_t)cap && c->name[i]; i++) buf[i] = (WCHAR)(unsigned char)c->name[i];
+        buf[i] = 0;
+        return S_OK;
+    }
+    HRESULT WINAPI IsCodePageInstallable(UINT cp) override { return find_charset_by_cp(cp) ? S_OK : S_FALSE; }
+    HRESULT WINAPI SetMimeDBSource(DWORD) override { return S_OK; }
+    HRESULT WINAPI GetNumberOfScripts(UINT *pn) override { if (!pn || !tt_mem_writable(pn, sizeof(*pn))) return E_POINTER; *pn = 0; return S_OK; }
+    HRESULT WINAPI EnumScripts(DWORD, WORD, void **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI ValidateCodePageEx(UINT cp, HWND, DWORD) override { return find_charset_by_cp(cp) ? S_OK : S_FALSE; }
+};
+
 struct MultiLanguageImpl final : IMultiLanguage_sat {
     std::atomic<ULONG> ref_{1};
+    MultiLanguage2Tearoff ml2_{ this };
     static void copy_ascii_w(WCHAR *dst, size_t cap, const char *src) {
         size_t i = 0;
         for (; i + 1 < cap && src[i]; i++) dst[i] = (WCHAR)(unsigned char)src[i];
@@ -1002,6 +1093,9 @@ struct MultiLanguageImpl final : IMultiLanguage_sat {
         if (!piid) return err;
         if (*piid == IID_IUnknown || *piid == IID_IMultiLanguage_) {
             AddRef(); *ppv = static_cast<IMultiLanguage_sat *>(this); return S_OK;
+        }
+        if (*piid == IID_IMultiLanguage2_) {
+            AddRef(); *ppv = static_cast<IMultiLanguage2_sat *>(&ml2_); return S_OK;
         }
         *ppv = nullptr; return E_NOINTERFACE;
     }
@@ -1055,15 +1149,72 @@ struct MultiLanguageImpl final : IMultiLanguage_sat {
         return S_OK;
     }
     HRESULT WINAPI IsConvertible(DWORD, DWORD) override { return S_OK; }
-    HRESULT WINAPI ConvertString(DWORD *, DWORD, DWORD, BYTE *, UINT *, BYTE *, UINT *) override { return E_NOTIMPL; }
-    HRESULT WINAPI ConvertStringToUnicode(DWORD *, DWORD, char *, UINT *, WCHAR *, UINT *) override { return E_NOTIMPL; }
-    HRESULT WINAPI ConvertStringFromUnicode(DWORD *, DWORD, WCHAR *, UINT *, char *, UINT *) override { return E_NOTIMPL; }
-    HRESULT WINAPI ConvertStringReset() override { return S_OK; }
-    HRESULT WINAPI GetRfc1766FromLcid(LCID, WCHAR **p) override {
-        if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr;
-        return E_NOTIMPL;
+    HRESULT WINAPI ConvertString(DWORD *pdwMode, DWORD dwSrc, DWORD dwDst, BYTE *src, UINT *pcSrc, BYTE *dst, UINT *pcDst) override {
+        if (pdwMode && !tt_mem_writable(pdwMode, sizeof(*pdwMode))) return E_POINTER;
+        MLangConvertCharsetImpl conv;
+        HRESULT hr = conv.Initialize(dwSrc, dwDst, 0);
+        if (FAILED(hr)) return hr;
+        return conv.DoConversion(src, pcSrc, dst, pcDst);
     }
-    HRESULT WINAPI GetLcidFromRfc1766(LCID *, WCHAR *) override { return E_NOTIMPL; }
+    HRESULT WINAPI ConvertStringToUnicode(DWORD *pdwMode, DWORD dwEnc, char *src, UINT *pcSrc, WCHAR *dst, UINT *pcDst) override {
+        if (pdwMode && !tt_mem_writable(pdwMode, sizeof(*pdwMode))) return E_POINTER;
+        MLangConvertCharsetImpl conv;
+        HRESULT hr = conv.Initialize(dwEnc, 1200u, 0);
+        if (FAILED(hr)) return hr;
+        return conv.DoConversionToUnicode(src, pcSrc, dst, pcDst);
+    }
+    HRESULT WINAPI ConvertStringFromUnicode(DWORD *pdwMode, DWORD dwEnc, WCHAR *src, UINT *pcSrc, char *dst, UINT *pcDst) override {
+        if (pdwMode && !tt_mem_writable(pdwMode, sizeof(*pdwMode))) return E_POINTER;
+        MLangConvertCharsetImpl conv;
+        HRESULT hr = conv.Initialize(1200u, dwEnc, 0);
+        if (FAILED(hr)) return hr;
+        return conv.DoConversionFromUnicode(src, pcSrc, dst, pcDst);
+    }
+    HRESULT WINAPI ConvertStringReset() override { return S_OK; }
+    HRESULT WINAPI GetRfc1766FromLcid(LCID lcid, WCHAR **p) override {
+        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_INVALIDARG;
+        *p = nullptr;
+        static const struct { LCID id; const char16_t *tag; } kTags[] = {
+            { 0x0409, u"en-us" }, { 0x0809, u"en-gb" }, { 0x0009, u"en" },
+            { 0x0407, u"de-de" }, { 0x040C, u"fr-fr" }, { 0x0411, u"ja" },
+            { 0x0804, u"zh-cn" }, { 0x0404, u"zh-tw" }, { 0x0412, u"ko" },
+            { 0x0419, u"ru" }, { 0x0410, u"it" }, { 0x0C0A, u"es" },
+        };
+        const char16_t *tag = nullptr;
+        for (const auto &e : kTags) if (e.id == lcid) { tag = e.tag; break; }
+        if (!tag) {
+            for (const auto &e : kTags) if ((e.id & 0x3FFu) == (lcid & 0x3FFu)) { tag = e.tag; break; }
+        }
+        if (!tag) return E_FAIL;
+        using sas_t = WCHAR *(WINAPI *)(const WCHAR *);
+        auto sas = (sas_t)tt_builtin_lookup("oleaut32", "SysAllocString");
+        if (!sas) return E_OUTOFMEMORY;
+        *p = sas((const WCHAR *)tag);
+        return *p ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT WINAPI GetLcidFromRfc1766(LCID *p, WCHAR *rfc) override {
+        if (!p || !tt_mem_writable(p, sizeof(LCID)) || !rfc) return E_INVALIDARG;
+        size_t wlen = 0;
+        if (!tt_safe_wcsnlen(rfc, 64, &wlen) || wlen == 0) return E_INVALIDARG;
+        char buf[64];
+        size_t n = wlen < 63 ? wlen : 63;
+        for (size_t i = 0; i < n; i++) {
+            WCHAR c = rfc[i];
+            if (c >= 'A' && c <= 'Z') c = (WCHAR)(c - 'A' + 'a');
+            buf[i] = c < 128 ? (char)c : '?';
+        }
+        buf[n] = 0;
+        static const struct { const char *tag; LCID id; } kTags[] = {
+            { "en-us", 0x0409 }, { "en", 0x0009 }, { "en-gb", 0x0809 },
+            { "de-de", 0x0407 }, { "de", 0x0407 }, { "fr-fr", 0x040C }, { "fr", 0x040C },
+            { "ja", 0x0411 }, { "ja-jp", 0x0411 }, { "zh-cn", 0x0804 }, { "zh-tw", 0x0404 },
+            { "ko", 0x0412 }, { "ru", 0x0419 }, { "it", 0x0410 }, { "es", 0x0C0A },
+        };
+        for (const auto &e : kTags) {
+            if (!strcmp(buf, e.tag)) { *p = e.id; return S_OK; }
+        }
+        return E_FAIL;
+    }
     HRESULT WINAPI EnumRfc1766(void **p) override {
         if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr;
         return E_NOTIMPL;
@@ -1081,6 +1232,25 @@ struct MultiLanguageImpl final : IMultiLanguage_sat {
         return hr;
     }
 };
+
+HRESULT WINAPI MultiLanguage2Tearoff::QueryInterface(const GUID &riid, void **ppv) { return owner_->QueryInterface(riid, ppv); }
+ULONG WINAPI MultiLanguage2Tearoff::AddRef() { return owner_->AddRef(); }
+ULONG WINAPI MultiLanguage2Tearoff::Release() { return owner_->Release(); }
+HRESULT WINAPI MultiLanguage2Tearoff::GetNumberOfCodePageInfo(UINT *pc) { return owner_->GetNumberOfCodePageInfo(pc); }
+HRESULT WINAPI MultiLanguage2Tearoff::GetCodePageInfo(UINT cp, WORD, MIMECPINFO_sat *info) { return owner_->GetCodePageInfo(cp, info); }
+HRESULT WINAPI MultiLanguage2Tearoff::GetFamilyCodePage(UINT cp, UINT *fam) { return owner_->GetFamilyCodePage(cp, fam); }
+HRESULT WINAPI MultiLanguage2Tearoff::EnumCodePages(DWORD fl, WORD, void **pp) { return owner_->EnumCodePages(fl, pp); }
+HRESULT WINAPI MultiLanguage2Tearoff::GetCharsetInfo(WCHAR *charset, MIMECSETINFO_sat *info) { return owner_->GetCharsetInfo(charset, info); }
+HRESULT WINAPI MultiLanguage2Tearoff::IsConvertible(DWORD s, DWORD d) { return owner_->IsConvertible(s, d); }
+HRESULT WINAPI MultiLanguage2Tearoff::ConvertString(DWORD *m, DWORD s, DWORD d, BYTE *src, UINT *cs, BYTE *dst, UINT *cd) { return owner_->ConvertString(m, s, d, src, cs, dst, cd); }
+HRESULT WINAPI MultiLanguage2Tearoff::ConvertStringToUnicode(DWORD *m, DWORD cp, char *src, UINT *cs, WCHAR *dst, UINT *cd) { return owner_->ConvertStringToUnicode(m, cp, src, cs, dst, cd); }
+HRESULT WINAPI MultiLanguage2Tearoff::ConvertStringFromUnicode(DWORD *m, DWORD cp, WCHAR *src, UINT *cs, char *dst, UINT *cd) { return owner_->ConvertStringFromUnicode(m, cp, src, cs, dst, cd); }
+HRESULT WINAPI MultiLanguage2Tearoff::ConvertStringReset() { return owner_->ConvertStringReset(); }
+HRESULT WINAPI MultiLanguage2Tearoff::GetRfc1766FromLcid(LCID lcid, WCHAR **p) { return owner_->GetRfc1766FromLcid(lcid, p); }
+HRESULT WINAPI MultiLanguage2Tearoff::GetLcidFromRfc1766(LCID *p, WCHAR *rfc) { return owner_->GetLcidFromRfc1766(p, rfc); }
+HRESULT WINAPI MultiLanguage2Tearoff::EnumRfc1766(WORD, void **p) { return owner_->EnumRfc1766(p); }
+HRESULT WINAPI MultiLanguage2Tearoff::GetRfc1766Info(LCID lcid, WORD, void *info) { return owner_->GetRfc1766Info(lcid, info); }
+HRESULT WINAPI MultiLanguage2Tearoff::CreateConvertCharset(UINT src, UINT dst, DWORD prop, void **p) { return owner_->CreateConvertCharset(src, dst, prop, p); }
 
 static HRESULT create_mlang_obj(const GUID &iid, void **out)
 {
@@ -5224,3 +5394,210 @@ TT_EXPORTS("aclui", aclui,
 
 TT_EXPORTS("acledit", acledit,
     TT_X(FMExtensionProcW))
+
+/* ================================================================== locationapi, portabledeviceapi, devobj */
+namespace tt_w21_sat {
+
+using tt::IUnknown;
+
+TT_GUID(CLSID_Location_,             0xE5B8E079, 0xEE6D, 0x4E33, 0xA4, 0x38, 0xC8, 0x7F, 0x2E, 0x95, 0x92, 0x54);
+TT_GUID(IID_ILocation_,              0xAB2ECE69, 0x56D9, 0x4F28, 0xB5, 0x25, 0xDE, 0x1B, 0x0E, 0xE4, 0x42, 0x37);
+TT_GUID(CLSID_PortableDeviceMgr_,    0x0AF10CEC, 0x2ECD, 0x4B92, 0x95, 0x81, 0x34, 0xF6, 0xAE, 0x06, 0x37, 0xF3);
+TT_GUID(IID_IPortableDeviceMgr_,     0xA1567595, 0x4C2F, 0x4574, 0xA6, 0xFA, 0xEC, 0xEF, 0x91, 0x7B, 0x9A, 0x40);
+
+struct ILocation_sat : IUnknown {
+    virtual HRESULT WINAPI RegisterForReport(void *pEvents, const GUID &reportType, DWORD dwRequestedReportInterval) = 0;
+    virtual HRESULT WINAPI UnregisterForReport(const GUID &reportType) = 0;
+    virtual HRESULT WINAPI GetReport(const GUID &reportType, void **ppLocationReport) = 0;
+    virtual HRESULT WINAPI GetReportStatus(const GUID &reportType, DWORD *pStatus) = 0;
+    virtual HRESULT WINAPI GetReportInterval(const GUID &reportType, DWORD *pMilliseconds) = 0;
+    virtual HRESULT WINAPI SetReportInterval(const GUID &reportType, DWORD millisecondsRequested) = 0;
+    virtual HRESULT WINAPI GetDesiredAccuracy(const GUID &reportType, DWORD *pDesiredAccuracy) = 0;
+    virtual HRESULT WINAPI SetDesiredAccuracy(const GUID &reportType, DWORD desiredAccuracy) = 0;
+    virtual HRESULT WINAPI RequestPermissions(HWND hParent, GUID *pReportTypes, ULONG count, BOOL fModal) = 0;
+};
+
+struct LocationImpl final : tt::Com<LocationImpl, ILocation_sat> {
+    DWORD interval_ = 0;
+    DWORD accuracy_ = 0;
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        const GUID *p = tt_refiid_ptr(iid);
+        if (!p || !tt_mem_readable(p, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
+        return qi(*p, out, { &IID_ILocation_ });
+    }
+    HRESULT WINAPI RegisterForReport(void *ev, const GUID &, DWORD) override { return ev ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI UnregisterForReport(const GUID &) override { return S_OK; }
+    HRESULT WINAPI GetReport(const GUID &, void **pp) override
+    {
+        if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
+        *pp = nullptr;
+        return (HRESULT)0x80070490; /* HRESULT_FROM_WIN32(ERROR_NOT_FOUND) */
+    }
+    HRESULT WINAPI GetReportStatus(const GUID &, DWORD *st) override
+    {
+        if (!st || !tt_mem_writable(st, sizeof(*st))) return E_POINTER;
+        *st = 0; /* REPORT_NOT_SUPPORTED */
+        return S_OK;
+    }
+    HRESULT WINAPI GetReportInterval(const GUID &, DWORD *ms) override
+    {
+        if (!ms || !tt_mem_writable(ms, sizeof(*ms))) return E_POINTER;
+        *ms = interval_;
+        return S_OK;
+    }
+    HRESULT WINAPI SetReportInterval(const GUID &, DWORD ms) override { interval_ = ms; return S_OK; }
+    HRESULT WINAPI GetDesiredAccuracy(const GUID &, DWORD *acc) override
+    {
+        if (!acc || !tt_mem_writable(acc, sizeof(*acc))) return E_POINTER;
+        *acc = accuracy_;
+        return S_OK;
+    }
+    HRESULT WINAPI SetDesiredAccuracy(const GUID &, DWORD acc) override { accuracy_ = acc; return S_OK; }
+    HRESULT WINAPI RequestPermissions(HWND, GUID *, ULONG, BOOL) override { return S_OK; }
+};
+
+struct IPortableDeviceManager_sat : IUnknown {
+    virtual HRESULT WINAPI GetDevices(LPWSTR *pPnPDeviceIDs, DWORD *pcPnPDeviceIDs) = 0;
+    virtual HRESULT WINAPI RefreshDeviceList() = 0;
+    virtual HRESULT WINAPI GetDeviceFriendlyName(LPCWSTR pszPnPDeviceID, WCHAR *pDeviceFriendlyName, DWORD *pcchDeviceFriendlyName) = 0;
+    virtual HRESULT WINAPI GetDeviceDescription(LPCWSTR pszPnPDeviceID, WCHAR *pDeviceDescription, DWORD *pcchDeviceDescription) = 0;
+    virtual HRESULT WINAPI GetDeviceManufacturer(LPCWSTR pszPnPDeviceID, WCHAR *pDeviceManufacturer, DWORD *pcchDeviceManufacturer) = 0;
+    virtual HRESULT WINAPI GetDeviceProperty(LPCWSTR pszPnPDeviceID, LPCWSTR pszDevicePropertyName, BYTE *pData, DWORD *pcbData, DWORD *pdwType) = 0;
+    virtual HRESULT WINAPI GetPrivateDevices(LPWSTR *pPnPDeviceIDs, DWORD *pcPnPDeviceIDs) = 0;
+};
+
+struct PortableDeviceMgrImpl final : tt::Com<PortableDeviceMgrImpl, IPortableDeviceManager_sat> {
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        const GUID *p = tt_refiid_ptr(iid);
+        if (!p || !tt_mem_readable(p, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
+        return qi(*p, out, { &IID_IPortableDeviceMgr_ });
+    }
+    HRESULT WINAPI GetDevices(LPWSTR *, DWORD *pc) override
+    {
+        if (!pc || !tt_mem_writable(pc, sizeof(*pc))) return E_POINTER;
+        *pc = 0;
+        return S_OK;
+    }
+    HRESULT WINAPI RefreshDeviceList() override { return S_OK; }
+    HRESULT WINAPI GetDeviceFriendlyName(LPCWSTR, WCHAR *, DWORD *) override { return (HRESULT)0x80070490; }
+    HRESULT WINAPI GetDeviceDescription(LPCWSTR, WCHAR *, DWORD *) override { return (HRESULT)0x80070490; }
+    HRESULT WINAPI GetDeviceManufacturer(LPCWSTR, WCHAR *, DWORD *) override { return (HRESULT)0x80070490; }
+    HRESULT WINAPI GetDeviceProperty(LPCWSTR, LPCWSTR, BYTE *, DWORD *, DWORD *) override { return (HRESULT)0x80070490; }
+    HRESULT WINAPI GetPrivateDevices(LPWSTR *, DWORD *pc) override
+    {
+        if (!pc || !tt_mem_writable(pc, sizeof(*pc))) return E_POINTER;
+        *pc = 0;
+        return S_OK;
+    }
+};
+
+static HRESULT create_location_obj(const GUID &iid, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    auto *o = new (std::nothrow) LocationImpl();
+    if (!o) return E_OUTOFMEMORY;
+    HRESULT hr = o->QueryInterface(iid, out);
+    o->Release();
+    return hr;
+}
+
+static HRESULT create_pda_mgr_obj(const GUID &iid, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    auto *o = new (std::nothrow) PortableDeviceMgrImpl();
+    if (!o) return E_OUTOFMEMORY;
+    HRESULT hr = o->QueryInterface(iid, out);
+    o->Release();
+    return hr;
+}
+
+static pthread_mutex_t g_devobj_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::vector<uintptr_t> g_devobj_handles;
+static uintptr_t g_devobj_next = 0x444F0001u;
+
+} // namespace tt_w21_sat
+
+TT_COM_CLASS(Location,              tt_w21_sat::CLSID_Location_,          tt_w21_sat::create_location_obj)
+TT_COM_CLASS(PortableDeviceManager, tt_w21_sat::CLSID_PortableDeviceMgr_, tt_w21_sat::create_pda_mgr_obj)
+
+extern HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
+
+static WINAPI HRESULT tt_locationapi_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+    *ppv = nullptr;
+    if (!rclsid || !riid || !tt_mem_readable(rclsid, sizeof(GUID)) || !tt_mem_readable(riid, sizeof(GUID)))
+        return E_INVALIDARG;
+    if (*rclsid == tt_w21_sat::CLSID_Location_) return tt_com_builtin_class_object(*rclsid, *riid, ppv);
+    return (HRESULT)0x80040111;
+}
+
+static WINAPI HRESULT tt_pda_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+    *ppv = nullptr;
+    if (!rclsid || !riid || !tt_mem_readable(rclsid, sizeof(GUID)) || !tt_mem_readable(riid, sizeof(GUID)))
+        return E_INVALIDARG;
+    if (*rclsid == tt_w21_sat::CLSID_PortableDeviceMgr_) return tt_com_builtin_class_object(*rclsid, *riid, ppv);
+    return (HRESULT)0x80040111;
+}
+
+static WINAPI HANDLE tt_DevObjCreateDeviceInfoList(const GUID *ClassGuid, HWND hwndParent, LPCWSTR MachineName, LPCWSTR Reserved, void *Reserved2)
+{
+    (void)hwndParent; (void)Reserved; (void)Reserved2;
+    if (ClassGuid && !tt_mem_readable(ClassGuid, sizeof(GUID))) {
+        tt_set_last_error(87 /* ERROR_INVALID_PARAMETER */);
+        return INVALID_HANDLE_VALUE;
+    }
+    if (MachineName) {
+        size_t len = 0;
+        if (!tt_safe_cwcsnlen(MachineName, 256, &len)) {
+            tt_set_last_error(87);
+            return INVALID_HANDLE_VALUE;
+        }
+    }
+    tt::ScopedLock l(tt_w21_sat::g_devobj_lock);
+    uintptr_t h = tt_w21_sat::g_devobj_next;
+    tt_w21_sat::g_devobj_next += 4;
+    tt_w21_sat::g_devobj_handles.push_back(h);
+    return (HANDLE)h;
+}
+
+static WINAPI BOOL tt_DevObjDestroyDeviceInfoList(HANDLE DeviceInfoList)
+{
+    if (!DeviceInfoList || DeviceInfoList == INVALID_HANDLE_VALUE) {
+        tt_set_last_error(6 /* ERROR_INVALID_HANDLE */);
+        return FALSE;
+    }
+    tt::ScopedLock l(tt_w21_sat::g_devobj_lock);
+    for (auto it = tt_w21_sat::g_devobj_handles.begin(); it != tt_w21_sat::g_devobj_handles.end(); ++it) {
+        if (*it == (uintptr_t)DeviceInfoList) {
+            tt_w21_sat::g_devobj_handles.erase(it);
+            return TRUE;
+        }
+    }
+    tt_set_last_error(6 /* ERROR_INVALID_HANDLE */);
+    return FALSE;
+}
+
+TT_EXPORTS("locationapi", locationapi,
+    { "DllCanUnloadNow", (void *)tt_inetcomm_DllCanUnloadNow },
+    { "DllGetClassObject", (void *)tt_locationapi_DllGetClassObject },
+    { "DllRegisterServer", (void *)tt_inetcomm_DllRegisterServer },
+    { "DllUnregisterServer", (void *)tt_inetcomm_DllUnregisterServer })
+
+TT_EXPORTS("portabledeviceapi", portabledeviceapi,
+    { "DllCanUnloadNow", (void *)tt_inetcomm_DllCanUnloadNow },
+    { "DllGetClassObject", (void *)tt_pda_DllGetClassObject },
+    { "DllRegisterServer", (void *)tt_inetcomm_DllRegisterServer },
+    { "DllUnregisterServer", (void *)tt_inetcomm_DllUnregisterServer })
+
+TT_EXPORTS("devobj", devobj,
+    TT_X(DevObjCreateDeviceInfoList),
+    TT_X(DevObjDestroyDeviceInfoList))

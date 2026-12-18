@@ -1507,8 +1507,9 @@ static void test_coremessaging_and_twinapi(void)
             DQ_OPTIONS_T cur_opt = { sizeof cur_opt, DQTYPE_THREAD_CURRENT_T, DQTAT_COM_NONE_T };
             CHECK(pCreateDQC(cur_opt, &ctrl) == S_OK && ctrl != NULL);
             if (ctrl) {
+                /* Win11 26100 (sweep102 fuzz.s102_p1p2_remaining_tail.022): duplicate on same thread -> RPC_E_WRONG_THREAD */
                 __x_ABI_CWindows_CSystem_CIDispatcherQueueController *dup = NULL;
-                CHECK(pCreateDQC(cur_opt, &dup) == HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS) && !dup);
+                CHECK(pCreateDQC(cur_opt, &dup) == (HRESULT)0x8001010E && !dup);
 
                 __x_ABI_CWindows_CSystem_CIDispatcherQueue *dq = NULL;
                 CHECK(ctrl->lpVtbl->get_DispatcherQueue(ctrl, &dq) == S_OK && dq);
@@ -1537,7 +1538,11 @@ static void test_coremessaging_and_twinapi(void)
                     IAsyncInfo *info = NULL;
                     CHECK(act->lpVtbl->QueryInterface(act, &k_IID_IAsyncInfo, (void **)&info) == S_OK && info);
                     if (info) {
-                        AsyncStatus st = Started;
+                        /* Win11 26100: DQTYPE_THREAD_CURRENT shutdown completes asynchronously on the message loop */
+                        AsyncStatus st = Completed;
+                        CHECK(info->lpVtbl->get_Status(info, &st) == S_OK && st == Started);
+                        MSG sm;
+                        while (PeekMessageW(&sm, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&sm);
                         CHECK(info->lpVtbl->get_Status(info, &st) == S_OK && st == Completed);
                         info->lpVtbl->Release(info);
                     }
@@ -1581,6 +1586,8 @@ static void test_coremessaging_and_twinapi(void)
 
                         __x_ABI_CWindows_CFoundation_CIAsyncAction *act = NULL;
                         CHECK(c2->lpVtbl->ShutdownQueueAsync(c2, &act) == S_OK && act);
+                        MSG rm;
+                        while (PeekMessageW(&rm, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&rm);
                         /* c2 was released inside rss_invoke; verify single ShutdownStarting, cleanup ran, ShutdownCompleted ran, both actions completed */
                         CHECK(c2 == NULL);
                         CHECK(rss.called == 1);

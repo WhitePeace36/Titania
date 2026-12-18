@@ -4119,3 +4119,18 @@ src/wgi_ff.cpp            ^(wave_1204_w21_winrt|gameinput)\b
 src/coremessaging.cpp     ^(wave_1204_w21_winrt|winrt_classes_closure_488)\b
 src/p2_launcher_ui_classes.cpp ^(wave_1204_w21_winrt|p2_1_launcher_ui_classes_484)\b
 src/mmdevapi.cpp          ^(wave_1204_w21_winrt|mmdevapi)\b
+# wave_1203: Wave #21 sweep101 D5 + sweep102 D9/D10 Win11 26100 parity
+tests/wave_1203_w21_ui_com_tail.c ^wave_1203_w21_ui_com_tail\b
+src/qmgr.cpp              ^wave_1203_w21_ui_com_tail\b
+src/dcomp_effects.inc     ^wave_1203_w21_ui_com_tail\b
+src/d2d1_target.cpp       ^wave_1203_w21_ui_com_tail\b
+src/dxva2.cpp             ^wave_1203_w21_ui_com_tail\b
+src/coremessaging.cpp     ^wave_1203_w21_ui_com_tail\b
+src/hnetcfg.cpp           ^wave_1203_w21_ui_com_tail\b
+src/shdocvw.cpp           ^wave_1203_w21_ui_com_tail\b
+src/p3_com_sat.cpp        ^wave_1203_w21_ui_com_tail\b
+src/p4_satellites.cpp     ^wave_1203_w21_ui_com_tail\b
+src/p4_com_classes.cpp    ^wave_1203_w21_ui_com_tail\b
+src/xinput.cpp            ^wave_1203_w21_ui_com_tail\b
+src/loader_builtin.cpp    ^wave_1203_w21_ui_com_tail\b
+src/builtin_programs.cpp  ^wave_1203_w21_ui_com_tail\b

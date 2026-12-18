@@ -566,16 +566,18 @@ static void test_shdocvw(void)
     g = TRUE; s = TRUE;
     CHECK(p_ImportPrivacySettings(bad_path, &g, &s) == FALSE && g == FALSE && s == FALSE, "ImportPrivacySettings non-XML");
 
-    /* CLSID_InternetShortcut via shdocvw!DllGetClassObject */
+    /* Win11 26100 (sweep102 fuzz.s102_com_proxy_misc.061): CLSID_InternetShortcut is hosted in ieframe.dll
+     * and shdocvw!DllGetClassObject returns 0x80070002 (ERROR_FILE_NOT_FOUND); CoCreateInstance succeeds. */
     IClassFactory *cf = NULL;
     HRESULT hr = p_DllGetClassObject(&TEST_CLSID_InternetShortcut, &IID_IClassFactory, (void **)&cf);
-    CHECK(hr == S_OK && cf != NULL, "shdocvw DllGetClassObject(InternetShortcut) hr=0x%lx", (unsigned long)hr);
-    if (cf) {
-        CHECK(p_DllCanUnloadNow() == S_FALSE, "DllCanUnloadNow active");
+    CHECK(hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) && cf == NULL, "shdocvw DllGetClassObject(InternetShortcut) hr=0x%lx", (unsigned long)hr);
+    {
+        HRESULT hr_co = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
         IUrlW *u = NULL;
-        hr = IClassFactory_CreateInstance(cf, NULL, &TEST_IID_IUniformResourceLocatorW, (void **)&u);
-        CHECK(hr == S_OK && u != NULL, "CreateInstance(IUniformResourceLocatorW) hr=0x%lx", (unsigned long)hr);
+        hr = CoCreateInstance(&TEST_CLSID_InternetShortcut, NULL, CLSCTX_INPROC_SERVER, &TEST_IID_IUniformResourceLocatorW, (void **)&u);
+        CHECK(hr == S_OK && u != NULL, "CoCreateInstance(IUniformResourceLocatorW) hr=0x%lx", (unsigned long)hr);
         if (u) {
+            CHECK(p_DllCanUnloadNow() == S_FALSE, "DllCanUnloadNow active");
             CHECK(u->lpVtbl->SetURL(u, L"https://example.org/titania", 0) == S_OK, "SetURL");
             LPWSTR got_url = NULL;
             CHECK(u->lpVtbl->GetURL(u, &got_url) == S_OK && got_url && wcscmp(got_url, L"https://example.org/titania") == 0, "GetURL");
@@ -591,7 +593,7 @@ static void test_shdocvw(void)
 
             /* Reload into a fresh shortcut instance */
             IUrlW *u2 = NULL;
-            if (SUCCEEDED(IClassFactory_CreateInstance(cf, NULL, &TEST_IID_IUniformResourceLocatorW, (void **)&u2)) && u2) {
+            if (SUCCEEDED(CoCreateInstance(&TEST_CLSID_InternetShortcut, NULL, CLSCTX_INPROC_SERVER, &TEST_IID_IUniformResourceLocatorW, (void **)&u2)) && u2) {
                 IPersistFile *pf2 = NULL;
                 if (SUCCEEDED(u2->lpVtbl->QueryInterface(u2, &IID_IPersistFile, (void **)&pf2)) && pf2) {
                     CHECK(IPersistFile_Load(pf2, url_path, 0) == S_OK, "IPersistFile::Load");
@@ -604,7 +606,7 @@ static void test_shdocvw(void)
                 u2->lpVtbl->Release(u2);
             }
         }
-        IClassFactory_Release(cf);
+        if (SUCCEEDED(hr_co)) CoUninitialize();
     }
     CHECK(p_DllCanUnloadNow() == S_OK, "DllCanUnloadNow after release");
     /* Server isolation: unrelated CLSID must return CLASS_E_CLASSNOTAVAILABLE */

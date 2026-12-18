@@ -5,6 +5,7 @@
 #define INITGUID
 #include <stdio.h>
 #include <string.h>
+#include <setjmp.h>
 #include <windows.h>
 #include <d3d9.h>
 #include <dxva2api.h>
@@ -234,6 +235,17 @@ static void test_device_manager(void)
     CHECK(dev.refs == 1);   /* the managers released the device */
 }
 
+static volatile LONG g_dxva2_veh_armed;
+static volatile DWORD g_dxva2_veh_code;
+static jmp_buf g_dxva2_veh_jb;
+static LONG CALLBACK dxva2_veh(EXCEPTION_POINTERS *ep)
+{
+    if (!g_dxva2_veh_armed) return EXCEPTION_CONTINUE_SEARCH;
+    g_dxva2_veh_armed = 0;
+    g_dxva2_veh_code = ep->ExceptionRecord->ExceptionCode;
+    longjmp(g_dxva2_veh_jb, 1);
+}
+
 static void test_services(void)
 {
     IDirectXVideoDecoderService *ds = NULL;
@@ -244,7 +256,18 @@ static void test_services(void)
     GUID *g = (GUID *)1;
     D3DFORMAT *f = (D3DFORMAT *)1;
 
-    CHECK(DXVA2CreateVideoService(NULL, &IID_IDirectXVideoDecoderService, (void **)&ds) == E_INVALIDARG && !ds);
+    /* Win11 26100 (sweep102 fuzz.s102_p1p2_remaining_tail.001): DXVA2CreateVideoService(NULL) raises STATUS_ACCESS_VIOLATION */
+    {
+        PVOID vh = AddVectoredExceptionHandler(1, dxva2_veh);
+        g_dxva2_veh_code = 0;
+        if (setjmp(g_dxva2_veh_jb) == 0) {
+            g_dxva2_veh_armed = 1;
+            DXVA2CreateVideoService(NULL, &IID_IDirectXVideoDecoderService, (void **)&ds);
+            g_dxva2_veh_armed = 0;
+        }
+        if (vh) RemoveVectoredExceptionHandler(vh);
+        CHECK(g_dxva2_veh_code == EXCEPTION_ACCESS_VIOLATION && !ds);
+    }
     CHECK(DXVA2CreateVideoService((IDirect3DDevice9 *)&dev, &IID_IDirect3DDevice9, (void **)&ds) == E_NOINTERFACE && !ds);
     CHECK(DXVA2CreateVideoService((IDirect3DDevice9 *)&dev, &IID_IDirectXVideoDecoderService, NULL) == E_POINTER);
     CHECK(DXVA2CreateVideoService((IDirect3DDevice9 *)&dev, &IID_IDirectXVideoDecoderService, (void **)&ds) == S_OK && ds);

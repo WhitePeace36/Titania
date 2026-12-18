@@ -73,7 +73,7 @@ const char *tt_builtin_symbol(const void *addr, const char **dll)
 static const struct { const char *name; const char *group; } builtins[] = {
     /* core */
     { "kernel32", "kernel32" }, { "kernelbase", "kernel32" }, { "kernel.appcore", "kernel32" }, { "ntdll", "kernel32" }, { "advapi32", "kernel32" }, { "sechost", "kernel32" },
-    { "synchronization", "kernel32" }, { "powrprof", "powrprof" }, { "version", "version" }, { "psapi", "psapi" },
+    { "powrprof", "powrprof" }, { "version", "version" }, { "psapi", "psapi" }, { "devobj", "devobj" },
     { "userenv", "userenv" }, { "profapi", "profapi" }, { "pdh", "pdh" }, { "loadperf", "loadperf" }, { "wmi", "wmi" }, { "tdh", "tdh" }, { "fltlib", "fltlib" }, { "cfgmgr32", "cfgmgr32" }, { "netapi32", "netapi32" },
     { "winsta", "winsta" }, { "vssapi", "vssapi" }, { "tbs", "tbs" }, { "virtdisk", "virtdisk" }, { "cldapi", "cldapi" }, { "vdmdbg", "vdmdbg" }, { "srclient", "srclient" }, { "wofutil", "wofutil" }, { "resutils", "resutils" }, { "utildll", "utildll" },
     { "atl", "atl" }, { "atlthunk", "atlthunk" },
@@ -93,8 +93,11 @@ static const struct { const char *name; const char *group; } builtins[] = {
     /* windowing, shell, COM */
     { "user32", "user32" }, { "ism", "user32" }, { "gdi32", "gdi32" }, { "gdi32full", "gdi32" }, { "win32u", "win32u" }, { "imm32", "imm32" }, { "msctf", "msctf" }, { "dwmapi", "dwmapi" }, { "uxtheme", "uxtheme" },
     { "shcore", "user32" }, { "shell32", "user32" }, { "shfolder", "user32" }, { "windows.storage", "windows.storage" }, { "combase", "user32" }, { "shlwapi", "user32" }, { "ole32", "user32" }, { "oleaut32", "user32" },
-    { "olecli32", "olecli32" }, { "coml2", "coml2" }, { "olesvr32", "olesvr32" }, { "wintypes", "wintypes" }, { "olepro32", "olepro32" },
-    { "iprop", "iprop" }, { "xolehlp", "xolehlp" }, { "actxprxy", "actxprxy" }, { "mtxdm", "mtxdm" }, { "rometadata", "rometadata" },
+    { "olecli32", "olecli32" }, { "coml2", "coml2" }, { "olesvr32", "olesvr32" }, { "wintypes", "wintypes" },
+#ifndef __x86_64__
+    { "olepro32", "olepro32" },
+#endif
+    { "iprop", "iprop" }, { "xolehlp", "xolehlp" }, { "actxprxy", "actxprxy" }, { "dispex", "dispex" }, { "mtxdm", "mtxdm" }, { "rometadata", "rometadata" },
     { "comctl32", "user32" }, { "comdlg32", "comdlg32" }, { "oledlg", "oledlg" }, { "msimg32", "msimg32" }, { "usp10", "usp10" }, { "propsys", "propsys" }, { "mfplat", "mfplat" }, { "mfreadwrite", "mfreadwrite" }, { "wmvcore", "wmvcore" }, { "wmasf", "wmasf" }, { "mf", "mfplat" }, { "evr", "evr" }, { "mfmediaengine", "mfmediaengine" }, { "mfplay", "mfplay" }, { "mfsrcsnk", "mfsrcsnk" }, { "mfasfsrcsnk", "mfasfsrcsnk" }, { "mfmp4srcsnk", "mfmp4srcsnk" }, { "mfh264enc", "mfh264enc" }, { "msmpeg2vdec", "msmpeg2vdec" }, { "mp3dmod", "mp3dmod" }, { "msauddecmft", "msauddecmft" }, { "mfksproxy", "mfksproxy" }, { "mfsensorgroup", "mfsensorgroup" }, { "rtworkq", "rtworkq" },
     { "winspool.drv", "winspool.drv" }, { "winspool", "winspool.drv" },
     { "spoolss", "spoolss" }, { "localspl", "localspl" }, { "winprint", "winprint" }, { "localui", "localui" }, { "printui", "printui" },
@@ -102,7 +105,11 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "wing32", "wing32" }, { "dciman32", "dciman32" }, { "compstui", "compstui" }, { "magnification", "magnification" }, { "icmui", "icmui" },
     { "dwrite", "dwrite" }, { "d2d1", "d2d1" }, { "dcomp", "dcomp" }, { "windowscodecs", "windowscodecs" }, { "windowscodecsext", "windowscodecsext" },
     { "shdocvw", "shdocvw" },
-    { "uiautomationcore", "uiautomationcore" }, { "ninput", "ninput" }, { "oleacc", "oleacc" }, { "coremessaging", "coremessaging" }, { "twinapi.appcore", "twinapi.appcore" }, { "setupapi", "setupapi" }, { "updspapi", "updspapi" }, { "advpack", "advpack" }, { "sfc", "sfc" }, { "sfc_os", "sfc" }, { "difxapi", "difxapi" }, { "newdev", "newdev" }, { "dbghelp", "dbghelp" }, { "dbgeng", "dbgeng" }, { "imagehlp", "dbghelp" }, { "wer", "wer" }, { "faultrep", "faultrep" }, { "msi", "msi" }, { "msisip", "msisip" }, { "mspatcha", "mspatcha" }, { "mstask", "mstask" }, { "qmgr", "qmgr" }, { "sxs", "sxs" }, { "wimgapi", "wimgapi" }, { "cabinet", "cabinet" }, { "rstrtmgr", "rstrtmgr" },
+    { "uiautomationcore", "uiautomationcore" }, { "ninput", "ninput" }, { "oleacc", "oleacc" }, { "coremessaging", "coremessaging" }, { "twinapi.appcore", "twinapi.appcore" }, { "setupapi", "setupapi" }, { "updspapi", "updspapi" }, { "advpack", "advpack" }, { "sfc", "sfc" }, { "sfc_os", "sfc" }, { "difxapi", "difxapi" }, { "newdev", "newdev" }, { "dbghelp", "dbghelp" }, { "dbgeng", "dbgeng" }, { "imagehlp", "dbghelp" }, { "wer", "wer" }, { "faultrep", "faultrep" }, { "msi", "msi" }, { "msisip", "msisip" }, { "mspatcha", "mspatcha" }, { "mstask", "mstask" },
+#ifdef __x86_64__
+    { "qmgr", "qmgr" },
+#endif
+    { "sxs", "sxs" }, { "wimgapi", "wimgapi" }, { "cabinet", "cabinet" }, { "rstrtmgr", "rstrtmgr" },
     /* RichEdit (src/richedit.cpp): loading one registers its window classes */
     { "riched20", "riched20" }, { "riched32", "riched32" }, { "msftedit", "riched20" },
     { "opengl32", "opengl32" }, { "glu32", "glu32" }, { "d3d10", "d3d10" }, { "d3d10_1", "d3d10" }, { "d3drm", "d3drm" },
@@ -123,7 +130,7 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "mcicda", "mcicda" }, { "mciseq", "mciseq" }, { "mciwave", "mciwave" },
     { "iccvid", "iccvid" }, { "ir50_32", "ir50_32" }, { "iyuv_32", "iyuv_32" },
     { "msrle32", "msrle32" }, { "msvidc32", "msvidc32" }, { "mciavi32", "mciavi32" }, { "mciqtz32", "mciqtz32" },
-    { "xinput1_2", "xinput1_2" }, { "xinput1_3", "xinput1_3" }, { "xinput1_4", "xinput1_4" }, { "xinput9_1_0", "xinput9_1_0" },
+    { "xinput1_2", "xinput1_2" }, { "xinput1_3", "xinput1_3" }, { "xinput1_4", "xinput1_4" }, { "xinput9_1_0", "xinput9_1_0" }, { "xinputuap", "xinputuap" },
     { "gamingtcui", "gamingtcui" },
     /* network and web */
     { "ws2_32", "ws2_32" }, { "wsock32", "ws2_32" }, { "mswsock", "mswsock" }, { "iphlpapi", "iphlpapi" }, { "firewallapi", "iphlpapi" }, { "nsi", "nsi" }, { "winnsi", "winnsi" }, { "icmp", "iphlpapi" }, { "sensapi", "sensapi" }, { "qwave", "qwave" }, { "rasapi32", "rasapi32" }, { "tapi32", "tapi32" }, { "winhttp", "winhttp" },
@@ -160,7 +167,11 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "capi2032", "capi2032" }, { "serialui", "serialui" }, { "wnaspi32", "wnaspi32" }, { "inetcpl.cpl", "inetcpl.cpl" },
     { "cards", "cards" }, { "cryptext", "cryptext" }, { "sti", "sti" }, { "ntprint", "ntprint" },
     { "cryptdll", "cryptdll" }, { "winnls32", "winnls32" }, { "rtutils", "rtutils" }, { "mscat32", "mscat32" },
-    { "pidgen", "pidgen" }, { "atmlib", "atmlib" }, { "winbrand", "winbrand" }, { "wiaservc", "wiaservc" },
+    { "pidgen", "pidgen" }, { "atmlib", "atmlib" }, { "winbrand", "winbrand" },
+#ifdef __x86_64__
+    { "wiaservc", "wiaservc" },
+#endif
+    { "locationapi", "locationapi" }, { "portabledeviceapi", "portabledeviceapi" },
     { "twaindsm", "twaindsm" }, { "twain_32", "twain_32" }, { "srvsvc", "srvsvc" }, { "pstorec", "pstorec" },
     { "joy.cpl", "joy.cpl" }, { "desk.cpl", "desk.cpl" }, { "connect", "connect" }, { "appwiz.cpl", "appwiz.cpl" },
     { "aclui", "aclui" }, { "acledit", "acledit" },

@@ -90,11 +90,16 @@ static void test_hnetcfg(void)
             CHECK(dgco(&CLSID_NetFwPolicy2, &IID_IClassFactory, NULL) == E_POINTER);
             CHECK(dgco(NULL, &IID_IClassFactory, (void **)&cf) == E_INVALIDARG);
             CHECK(dgco(&IID_IUnknown, &IID_IClassFactory, (void **)&cf) == CLASS_E_CLASSNOTAVAILABLE && !cf);
-            CHECK(dgco(&CLSID_NetFwPolicy2, &IID_IClassFactory, (void **)&cf) == S_OK && cf != NULL);
+            /* Win11 26100 (sweep101 fuzz.s101_shell_net_com.005/.020): NetFwPolicy2 & NetFwMgr are hosted in
+             * FirewallAPI.dll, so hnetcfg!DllGetClassObject returns CLASS_E_CLASSNOTAVAILABLE while
+             * CLSID_NetFwRule / CLSID_UPnPNAT succeed. */
+            CHECK(dgco(&CLSID_NetFwPolicy2, &IID_IClassFactory, (void **)&cf) == CLASS_E_CLASSNOTAVAILABLE && !cf);
+            CHECK(dgco(&CLSID_NetFwMgr, &IID_IClassFactory, (void **)&cf) == CLASS_E_CLASSNOTAVAILABLE && !cf);
+            CHECK(dgco(&CLSID_NetFwRule, &IID_IClassFactory, (void **)&cf) == S_OK && cf != NULL);
             if (cf) {
-                INetFwPolicy2 *p2 = NULL;
-                CHECK(IClassFactory_CreateInstance(cf, NULL, &IID_INetFwPolicy2, (void **)&p2) == S_OK && p2 != NULL);
-                if (p2) INetFwPolicy2_Release(p2);
+                INetFwRule *r = NULL;
+                CHECK(IClassFactory_CreateInstance(cf, NULL, &IID_INetFwRule, (void **)&r) == S_OK && r != NULL);
+                if (r) INetFwRule_Release(r);
                 IClassFactory_Release(cf);
             }
         }

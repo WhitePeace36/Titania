@@ -1412,7 +1412,152 @@ public:
     {
         return qi(iid, out, { &IID_IDispatch_fw, &IID_INetFwRule, &IID_INetFwRule2, &IID_INetFwRule3 });
     }
-    FW_DISPATCH_IMPL
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n) return E_POINTER; *n = 0; return S_OK; }
+    HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override { if (ti) *ti = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetIDsOfNames(const GUID &iid, WCHAR **names, UINT n, LCID, DISPID *ids) override
+    {
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (!(*piid == IID_NULL_fw)) return DISP_E_UNKNOWNINTERFACE;
+        if (n > 0 && (!names || !ids || !tt_mem_readable(names, (size_t)n * sizeof(*names)) ||
+                      !tt_mem_writable(ids, (size_t)n * sizeof(*ids))))
+            return E_INVALIDARG;
+        static const struct { const char16_t *name; DISPID id; } kProps[] = {
+            { u"Name", 1 }, { u"Description", 2 }, { u"ApplicationName", 3 }, { u"ServiceName", 4 },
+            { u"Protocol", 5 }, { u"LocalPorts", 6 }, { u"RemotePorts", 7 }, { u"LocalAddresses", 8 },
+            { u"RemoteAddresses", 9 }, { u"IcmpTypesAndCodes", 10 }, { u"Direction", 11 }, { u"Interfaces", 12 },
+            { u"InterfaceTypes", 13 }, { u"Enabled", 14 }, { u"Grouping", 15 }, { u"Profiles", 16 },
+            { u"EdgeTraversal", 17 }, { u"Action", 18 }, { u"EdgeTraversalOptions", 19 },
+            { u"LocalAppPackageId", 20 }, { u"LocalUserOwner", 21 }, { u"LocalUserAuthorizedList", 22 },
+            { u"RemoteUserAuthorizedList", 23 }, { u"RemoteMachineAuthorizedList", 24 }, { u"SecureFlags", 25 },
+        };
+        HRESULT hr = S_OK;
+        for (UINT i = 0; i < n; i++) {
+            ids[i] = DISPID_UNKNOWN;
+            size_t len = 0;
+            if (!names[i] || !tt_safe_cwcsnlen(names[i], 256, &len)) { hr = DISP_E_UNKNOWNNAME; continue; }
+            std::u16string nm((const char16_t *)names[i], len);
+            for (const auto &p : kProps) {
+                if (ieq_u16(nm, p.name)) { ids[i] = p.id; break; }
+            }
+            if (ids[i] == DISPID_UNKNOWN) hr = DISP_E_UNKNOWNNAME;
+        }
+        return hr;
+    }
+    HRESULT WINAPI Invoke(DISPID id, const GUID &iid, LCID, WORD flags, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *, UINT *) override
+    {
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (!(*piid == IID_NULL_fw)) return DISP_E_UNKNOWNINTERFACE;
+        if (res && !tt_mem_writable(res, sizeof(*res))) return E_POINTER;
+        bool is_get = (flags & 2 /* DISPATCH_PROPERTYGET */) != 0;
+        bool is_put = (flags & (4 | 8) /* DISPATCH_PROPERTYPUT | PUTREF */) != 0;
+        if (!is_get && !is_put) return DISP_E_MEMBERNOTFOUND;
+        if (is_put) {
+            if (!dp || !tt_mem_readable(dp, sizeof(*dp)) || dp->cArgs != 1 ||
+                !dp->rgvarg || !tt_mem_readable(dp->rgvarg, sizeof(VARIANT)))
+                return (HRESULT)0x8002000E; /* DISP_E_BADPARAMCOUNT */
+            const VARIANT &v = dp->rgvarg[0];
+            auto as_bstr = [&](BSTR *b) -> HRESULT {
+                if (v.vt == VT_BSTR) { *b = v.bstrVal; return S_OK; }
+                if (v.vt == VT_EMPTY || v.vt == VT_NULL) { *b = nullptr; return S_OK; }
+                return (HRESULT)0x80020005; /* DISP_E_TYPEMISMATCH */
+            };
+            auto as_long = [&](LONG *lv) -> HRESULT {
+                if (v.vt == VT_I4 || v.vt == VT_INT) { *lv = v.lVal; return S_OK; }
+                if (v.vt == VT_I2) { *lv = v.iVal; return S_OK; }
+                if (v.vt == VT_UI4 || v.vt == VT_UINT) { *lv = (LONG)v.ulVal; return S_OK; }
+                return (HRESULT)0x80020005;
+            };
+            auto as_bool = [&](VARIANT_BOOL *bv) -> HRESULT {
+                if (v.vt == VT_BOOL) { *bv = v.boolVal; return S_OK; }
+                if (v.vt == VT_I4) { *bv = v.lVal ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
+                return (HRESULT)0x80020005;
+            };
+            BSTR b = nullptr; LONG lv = 0; VARIANT_BOOL bv = VARIANT_FALSE; HRESULT hr;
+            switch (id) {
+            case 1:  return (hr = as_bstr(&b)) < 0 ? hr : put_Name(b);
+            case 2:  return (hr = as_bstr(&b)) < 0 ? hr : put_Description(b);
+            case 3:  return (hr = as_bstr(&b)) < 0 ? hr : put_ApplicationName(b);
+            case 4:  return (hr = as_bstr(&b)) < 0 ? hr : put_ServiceName(b);
+            case 5:  return (hr = as_long(&lv)) < 0 ? hr : put_Protocol(lv);
+            case 6:  return (hr = as_bstr(&b)) < 0 ? hr : put_LocalPorts(b);
+            case 7:  return (hr = as_bstr(&b)) < 0 ? hr : put_RemotePorts(b);
+            case 8:  return (hr = as_bstr(&b)) < 0 ? hr : put_LocalAddresses(b);
+            case 9:  return (hr = as_bstr(&b)) < 0 ? hr : put_RemoteAddresses(b);
+            case 10: return (hr = as_bstr(&b)) < 0 ? hr : put_IcmpTypesAndCodes(b);
+            case 11: return (hr = as_long(&lv)) < 0 ? hr : put_Direction((NET_FW_RULE_DIRECTION)lv);
+            case 12: return put_Interfaces(v);
+            case 13: return (hr = as_bstr(&b)) < 0 ? hr : put_InterfaceTypes(b);
+            case 14: return (hr = as_bool(&bv)) < 0 ? hr : put_Enabled(bv);
+            case 15: return (hr = as_bstr(&b)) < 0 ? hr : put_Grouping(b);
+            case 16: return (hr = as_long(&lv)) < 0 ? hr : put_Profiles(lv);
+            case 17: return (hr = as_bool(&bv)) < 0 ? hr : put_EdgeTraversal(bv);
+            case 18: return (hr = as_long(&lv)) < 0 ? hr : put_Action((NET_FW_ACTION)lv);
+            case 19: return (hr = as_long(&lv)) < 0 ? hr : put_EdgeTraversalOptions(lv);
+            case 20: return (hr = as_bstr(&b)) < 0 ? hr : put_LocalAppPackageId(b);
+            case 21: return (hr = as_bstr(&b)) < 0 ? hr : put_LocalUserOwner(b);
+            case 22: return (hr = as_bstr(&b)) < 0 ? hr : put_LocalUserAuthorizedList(b);
+            case 23: return (hr = as_bstr(&b)) < 0 ? hr : put_RemoteUserAuthorizedList(b);
+            case 24: return (hr = as_bstr(&b)) < 0 ? hr : put_RemoteMachineAuthorizedList(b);
+            case 25: return (hr = as_long(&lv)) < 0 ? hr : put_SecureFlags(lv);
+            default: return DISP_E_MEMBERNOTFOUND;
+            }
+        }
+        auto ret_bstr = [&](HRESULT hr, BSTR &b) -> HRESULT {
+            if (hr < 0) return hr;
+            if (!res) { tt_SysFreeString(b); return S_OK; }
+            tt_VariantInit(res);
+            res->vt = VT_BSTR;
+            res->bstrVal = b;
+            return S_OK;
+        };
+        auto ret_long = [&](HRESULT hr, LONG &lv) -> HRESULT {
+            if (hr < 0) return hr;
+            if (!res) return S_OK;
+            tt_VariantInit(res);
+            res->vt = VT_I4;
+            res->lVal = lv;
+            return S_OK;
+        };
+        auto ret_bool = [&](HRESULT hr, VARIANT_BOOL &bv) -> HRESULT {
+            if (hr < 0) return hr;
+            if (!res) return S_OK;
+            tt_VariantInit(res);
+            res->vt = VT_BOOL;
+            res->boolVal = bv;
+            return S_OK;
+        };
+        BSTR b = nullptr; LONG lv = 0; VARIANT_BOOL bv = VARIANT_FALSE;
+        switch (id) {
+        case 1:  return ret_bstr(get_Name(&b), b);
+        case 2:  return ret_bstr(get_Description(&b), b);
+        case 3:  return ret_bstr(get_ApplicationName(&b), b);
+        case 4:  return ret_bstr(get_ServiceName(&b), b);
+        case 5:  return ret_long(get_Protocol(&lv), lv);
+        case 6:  return ret_bstr(get_LocalPorts(&b), b);
+        case 7:  return ret_bstr(get_RemotePorts(&b), b);
+        case 8:  return ret_bstr(get_LocalAddresses(&b), b);
+        case 9:  return ret_bstr(get_RemoteAddresses(&b), b);
+        case 10: return ret_bstr(get_IcmpTypesAndCodes(&b), b);
+        case 11: { NET_FW_RULE_DIRECTION d = NET_FW_RULE_DIR_IN; HRESULT hr = get_Direction(&d); lv = (LONG)d; return ret_long(hr, lv); }
+        case 12: if (!res) return S_OK; tt_VariantInit(res); return get_Interfaces(res);
+        case 13: return ret_bstr(get_InterfaceTypes(&b), b);
+        case 14: return ret_bool(get_Enabled(&bv), bv);
+        case 15: return ret_bstr(get_Grouping(&b), b);
+        case 16: return ret_long(get_Profiles(&lv), lv);
+        case 17: return ret_bool(get_EdgeTraversal(&bv), bv);
+        case 18: { NET_FW_ACTION a = NET_FW_ACTION_ALLOW; HRESULT hr = get_Action(&a); lv = (LONG)a; return ret_long(hr, lv); }
+        case 19: return ret_long(get_EdgeTraversalOptions(&lv), lv);
+        case 20: return ret_bstr(get_LocalAppPackageId(&b), b);
+        case 21: return ret_bstr(get_LocalUserOwner(&b), b);
+        case 22: return ret_bstr(get_LocalUserAuthorizedList(&b), b);
+        case 23: return ret_bstr(get_RemoteUserAuthorizedList(&b), b);
+        case 24: return ret_bstr(get_RemoteMachineAuthorizedList(&b), b);
+        case 25: return ret_long(get_SecureFlags(&lv), lv);
+        default: return DISP_E_MEMBERNOTFOUND;
+        }
+    }
 
     HRESULT WINAPI get_Name(BSTR *v) override { return get_str(v, &RuleData::name); }
     HRESULT WINAPI put_Name(BSTR v) override
@@ -3160,8 +3305,11 @@ static WINAPI HRESULT tt_hnetcfg_DllGetClassObject(const GUID *clsid, const GUID
     if (!out) return E_POINTER;
     *out = nullptr;
     if (!clsid || !iid) return E_INVALIDARG;
+    /* On Win11 26100, CLSID_NetFwMgr and CLSID_NetFwPolicy2 are hosted by FirewallAPI.dll,
+     * so hnetcfg!DllGetClassObject returns CLASS_E_CLASSNOTAVAILABLE for them (CoCreateInstance
+     * still activates them via TT_COM_CLASS). */
     static const GUID *const known[] = {
-        &CLSID_NetFwMgr, &CLSID_NetFwPolicy2, &CLSID_NetFwRule, &CLSID_NetFwAuthorizedApplication,
+        &CLSID_NetFwRule, &CLSID_NetFwAuthorizedApplication,
         &CLSID_NetFwOpenPort, &CLSID_NetFwProduct, &CLSID_NetFwProducts, &CLSID_UPnPNAT,
     };
     bool ok = false;

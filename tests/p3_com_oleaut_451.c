@@ -853,8 +853,11 @@ static void test_com_satellites(void)
         FreeLibrary(h_iprop);
     }
 
-    /* 5. olepro32 */
+    /* 5. olepro32 (Win11 26100 sweep102 fuzz.s102_com_proxy_misc.086/.145: 32-bit SysWOW64 only, absent on x64) */
     HMODULE h_olepro = LoadLibraryA("olepro32.dll");
+#ifdef _WIN64
+    CHECK(h_olepro == NULL, "olepro32 absent on Win11 x64");
+#else
     CHECK(h_olepro != NULL, "LoadLibrary olepro32");
     if (h_olepro) {
         typedef HRESULT (WINAPI *otc_t)(OLE_COLOR, HPALETTE, COLORREF *);
@@ -863,6 +866,7 @@ static void test_com_satellites(void)
         CHECK(otc && otc(0x00112233, NULL, &cr) == S_OK && cr == 0x00112233, "olepro32!OleTranslateColor");
         FreeLibrary(h_olepro);
     }
+#endif
 
     /* 6. wintypes */
     HMODULE h_wintypes = LoadLibraryA("wintypes.dll");

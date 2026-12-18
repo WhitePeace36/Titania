@@ -139,6 +139,7 @@ TT_GUID(IID_IDownloadResult_,          0xDAA4FDD0, 0x4727, 0x4DBE, 0xA1, 0xE7, 0
 TT_GUID(IID_IUpdateDownloader_,        0x68F1C6F9, 0x7ECC, 0x4666, 0xA4, 0x64, 0x24, 0x7F, 0xE1, 0x24, 0x96, 0xC3);
 TT_GUID(IID_IUpdateSession_,           0x816858A4, 0x260D, 0x4260, 0x93, 0x3A, 0x25, 0x85, 0xF1, 0xAB, 0xC7, 0x6B);
 TT_GUID(IID_IWindowsUpdateAgentInfo_,  0x85713FA1, 0x7796, 0x4FA2, 0xBE, 0x3B, 0xE2, 0xD6, 0x12, 0x4D, 0xD3, 0x73);
+TT_GUID(IID_IStringCollection_,        0xEFF90582, 0x2DDC, 0x480F, 0xA0, 0x6D, 0x60, 0xF3, 0xFB, 0xC3, 0x62, 0xC3);
 
 /* msado15 */
 TT_GUID(IID__ADO_,                     0x00000534, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x6D, 0x2E, 0xA4);
@@ -232,6 +233,7 @@ TT_GUID(CLSID_SystemInformation_,      0xC01B9BA0, 0xBEA7, 0x41BA, 0xB6, 0x04, 0
 TT_GUID(CLSID_UpdateInstaller_,        0xD2E0FE7F, 0xD23E, 0x48E1, 0x93, 0xC0, 0x6F, 0xA8, 0xCC, 0x34, 0x64, 0x74);
 TT_GUID(CLSID_UpdateSession_,          0x4CB43D7F, 0x7EEE, 0x4906, 0x86, 0x98, 0x60, 0xDA, 0x1C, 0x38, 0xF2, 0xFE);
 TT_GUID(CLSID_WindowsUpdateAgentInfo_, 0xC2E88C2F, 0x6F5B, 0x4AAA, 0x89, 0x4B, 0x55, 0xC8, 0x47, 0xAD, 0x3A, 0x2D);
+TT_GUID(CLSID_StringCollection_,       0x72C97D74, 0x7C3B, 0x40AE, 0xB7, 0x7D, 0xAB, 0xDB, 0x22, 0xEB, 0xA6, 0xFB);
 
 /* msado15 (6) */
 TT_GUID(CLSID_ADOCommand_,             0x00000507, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x6D, 0x2E, 0xA4);
@@ -2126,6 +2128,141 @@ public:
             retval->vt = VT_BSTR; retval->bstrVal = b; return S_OK;
         }
         return E_INVALIDARG;
+    }
+};
+
+struct IStringCollection_ : IDispatch {
+    virtual HRESULT WINAPI get_Item(LONG index, BSTR *retval) = 0;
+    virtual HRESULT WINAPI put_Item(LONG index, BSTR value) = 0;
+    virtual HRESULT WINAPI get__NewEnum(IUnknown **retval) = 0;
+    virtual HRESULT WINAPI get_Count(LONG *retval) = 0;
+    virtual HRESULT WINAPI get_ReadOnly(VARIANT_BOOL *retval) = 0;
+    virtual HRESULT WINAPI Add(BSTR value, LONG *retval) = 0;
+    virtual HRESULT WINAPI Clear() = 0;
+    virtual HRESULT WINAPI Copy(IStringCollection_ **retval) = 0;
+    virtual HRESULT WINAPI Insert(LONG index, BSTR value) = 0;
+    virtual HRESULT WINAPI RemoveAt(LONG index) = 0;
+};
+
+class StringCollectionObj final : public tt::Com<StringCollectionObj, IStringCollection_> {
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<std::u16string> items_;
+public:
+    ~StringCollectionObj() { pthread_mutex_destroy(&lock_); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
+        if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID_IStringCollection_) {
+            AddRef(); *out = static_cast<IStringCollection_ *>(this); return S_OK;
+        }
+        return tt_com_qi_ftm(static_cast<IStringCollection_ *>(this), *riid, out);
+    }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
+    HRESULT WINAPI GetIDsOfNames(const GUID &g, WCHAR **nm, UINT n, LCID, DISPID *ids) override { return default_get_ids_of_names(g, nm, n, ids); }
+    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
+    HRESULT WINAPI get_Item(LONG index, BSTR *retval) override
+    {
+        if (!retval || !tt_mem_writable(retval, sizeof(*retval))) return E_POINTER;
+        *retval = nullptr;
+        std::u16string s;
+        {
+            tt::ScopedLock l(lock_);
+            if (index < 0 || (size_t)index >= items_.size()) return E_INVALIDARG;
+            s = items_[(size_t)index];
+        }
+        BSTR b = tt_SysAllocStringLen((const WCHAR *)s.c_str(), (UINT)s.size());
+        if (!b) return E_OUTOFMEMORY;
+        *retval = b;
+        return S_OK;
+    }
+    HRESULT WINAPI put_Item(LONG index, BSTR value) override
+    {
+        std::u16string s;
+        if (value) {
+            size_t len = 0;
+            if (!tt_safe_cwcsnlen(value, kMaxGuestStr, &len)) return E_POINTER;
+            s.assign((const char16_t *)value, len);
+        }
+        tt::ScopedLock l(lock_);
+        if (index < 0 || (size_t)index >= items_.size()) return E_INVALIDARG;
+        items_[(size_t)index] = std::move(s);
+        return S_OK;
+    }
+    HRESULT WINAPI get__NewEnum(IUnknown **retval) override
+    {
+        if (!retval || !tt_mem_writable(retval, sizeof(*retval))) return E_POINTER;
+        *retval = nullptr;
+        return E_NOTIMPL;
+    }
+    HRESULT WINAPI get_Count(LONG *retval) override
+    {
+        if (!retval || !tt_mem_writable(retval, sizeof(*retval))) return E_POINTER;
+        tt::ScopedLock l(lock_);
+        *retval = (LONG)items_.size();
+        return S_OK;
+    }
+    HRESULT WINAPI get_ReadOnly(VARIANT_BOOL *retval) override
+    {
+        if (!retval || !tt_mem_writable(retval, sizeof(*retval))) return E_POINTER;
+        *retval = VARIANT_FALSE;
+        return S_OK;
+    }
+    HRESULT WINAPI Add(BSTR value, LONG *retval) override
+    {
+        if (!retval || !tt_mem_writable(retval, sizeof(*retval))) return E_POINTER;
+        std::u16string s;
+        if (value) {
+            size_t len = 0;
+            if (!tt_safe_cwcsnlen(value, kMaxGuestStr, &len)) return E_POINTER;
+            s.assign((const char16_t *)value, len);
+        }
+        tt::ScopedLock l(lock_);
+        LONG idx = (LONG)items_.size();
+        items_.push_back(std::move(s));
+        *retval = idx;
+        return S_OK;
+    }
+    HRESULT WINAPI Clear() override
+    {
+        tt::ScopedLock l(lock_);
+        items_.clear();
+        return S_OK;
+    }
+    HRESULT WINAPI Copy(IStringCollection_ **retval) override
+    {
+        if (!retval || !tt_mem_writable(retval, sizeof(*retval))) return E_POINTER;
+        *retval = nullptr;
+        auto *cp = new (std::nothrow) StringCollectionObj();
+        if (!cp) return E_OUTOFMEMORY;
+        {
+            tt::ScopedLock l(lock_);
+            cp->items_ = items_;
+        }
+        *retval = cp;
+        return S_OK;
+    }
+    HRESULT WINAPI Insert(LONG index, BSTR value) override
+    {
+        std::u16string s;
+        if (value) {
+            size_t len = 0;
+            if (!tt_safe_cwcsnlen(value, kMaxGuestStr, &len)) return E_POINTER;
+            s.assign((const char16_t *)value, len);
+        }
+        tt::ScopedLock l(lock_);
+        if (index < 0 || (size_t)index > items_.size()) return E_INVALIDARG;
+        items_.insert(items_.begin() + index, std::move(s));
+        return S_OK;
+    }
+    HRESULT WINAPI RemoveAt(LONG index) override
+    {
+        tt::ScopedLock l(lock_);
+        if (index < 0 || (size_t)index >= items_.size()) return E_INVALIDARG;
+        items_.erase(items_.begin() + index);
+        return S_OK;
     }
 };
 
@@ -14659,6 +14796,8 @@ static HRESULT create_sp_voice(const GUID &i, void **o) { return create_com_obj<
 static HRESULT create_d3dx8(const GUID &i, void **o) { return create_com_obj<D3DX8Obj>(i, o); }
 static HRESULT create_directx8(const GUID &i, void **o) { return create_com_obj<DirectX8Obj>(i, o); }
 
+static HRESULT create_str_coll(const GUID &i, void **o) { return create_com_obj<StringCollectionObj>(i, o); }
+
 TT_COM_CLASS(p4_DxDiagProvider,           CLSID_DxDiagProvider_,          create_dxdiag_provider)
 TT_COM_CLASS(p4_GameExplorer,             CLSID_GameExplorer_,            create_game_explorer)
 TT_COM_CLASS(p4_GameStatistics,           CLSID_GameStatistics_,          create_game_statistics)
@@ -14667,6 +14806,7 @@ TT_COM_CLASS(p4_SystemInformation,        CLSID_SystemInformation_,       create
 TT_COM_CLASS(p4_UpdateInstaller,          CLSID_UpdateInstaller_,         create_upd_installer)
 TT_COM_CLASS(p4_UpdateSession,            CLSID_UpdateSession_,           create_upd_session)
 TT_COM_CLASS(p4_WindowsUpdateAgentInfo,   CLSID_WindowsUpdateAgentInfo_,  create_wua_info)
+TT_COM_CLASS(p4_StringCollection,         CLSID_StringCollection_,        create_str_coll)
 TT_COM_CLASS(p4_ADOCommand,               CLSID_ADOCommand_,              create_ado_command)
 TT_COM_CLASS(p4_ADOConnection,            CLSID_ADOConnection_,           create_ado_connection)
 TT_COM_CLASS(p4_ADOParameter,             CLSID_ADOParameter_,            create_ado_parameter)
@@ -14725,6 +14865,8 @@ static void register_p4_com_progids()
     tt_com_register_progid("Microsoft.Update.Session.1",      &CLSID_UpdateSession_);
     tt_com_register_progid("Microsoft.Update.AgentInfo",      &CLSID_WindowsUpdateAgentInfo_);
     tt_com_register_progid("Microsoft.Update.AgentInfo.1",    &CLSID_WindowsUpdateAgentInfo_);
+    tt_com_register_progid("Microsoft.Update.StringColl",     &CLSID_StringCollection_);
+    tt_com_register_progid("Microsoft.Update.StringColl.1",   &CLSID_StringCollection_);
     tt_com_register_progid("ADODB.Command",                   &CLSID_ADOCommand_);
     tt_com_register_progid("ADODB.Command.6.0",               &CLSID_ADOCommand_);
     tt_com_register_progid("ADODB.Connection",                &CLSID_ADOConnection_);
@@ -14811,9 +14953,9 @@ static WINAPI HRESULT tt_wuapi_DllGetClassObject(const GUID *c, const GUID *i, v
 {
     static const GUID *const kList[] = {
         &CLSID_AutomaticUpdates_, &CLSID_SystemInformation_, &CLSID_UpdateInstaller_,
-        &CLSID_UpdateSession_, &CLSID_WindowsUpdateAgentInfo_,
+        &CLSID_UpdateSession_, &CLSID_WindowsUpdateAgentInfo_, &CLSID_StringCollection_,
     };
-    return dll_get_class_object_checked(kList, 5, c, i, o);
+    return dll_get_class_object_checked(kList, 6, c, i, o);
 }
 
 static WINAPI HRESULT tt_msado15_DllGetClassObject(const GUID *c, const GUID *i, void **o)

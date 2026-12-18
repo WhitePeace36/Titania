@@ -101,7 +101,16 @@ template <class I> struct FilterObj : Obj<I>, FilterBase {
         {
             Lock l;
             if (in_fe && filter_reaches_locked(in_fe, this)) {
+                /* Win11 dcomp.dll accepts self/cyclic inputs in SetInput (returning S_OK) and defers
+                 * cycle checks to Commit(). Drop the cyclic reference without storing a cycle edge so
+                 * COM refcounts never leak and graph traversal stays acyclic. */
                 cycle = true;
+                if (index < inputs.size()) {
+                    old = inputs[index];
+                    inputs[index] = NULL;
+                    filter_inputs[index] = NULL;
+                }
+                this->touch();
             } else {
                 if (index >= inputs.size()) {
                     inputs.resize((size_t)index + 1, NULL);
@@ -113,7 +122,7 @@ template <class I> struct FilterObj : Obj<I>, FilterBase {
                 this->touch();
             }
         }
-        if (cycle) { in_ref->Release(); return E_INVALIDARG; }
+        if (cycle) { in_ref->Release(); }
         if (old) old->Release();
         return S_OK;
     }
@@ -132,8 +141,13 @@ struct GaussianBlurEffect final : FilterObj<IDCompGaussianBlurEffect> {
     UINT border_mode = 0;
     explicit GaussianBlurEffect(Core *c) : FilterObj(c, F_GAUSSIAN_BLUR, &IID_IDCompositionGaussianBlurEffect, 1) {}
     HRESULT WINAPI SetStandardDeviationA(void *a) override { return follow(std_dev, a); }
-    HRESULT WINAPI SetStandardDeviation(float amount) override { return set_nonneg(std_dev, amount); }
-    HRESULT WINAPI SetBorderMode(UINT mode) override { return set_enum(border_mode, mode, 0, 1); }
+    /* Win11 dcomp.dll accepts negative finite floats and out-of-range border modes in setter calls (S_OK). */
+    HRESULT WINAPI SetStandardDeviation(float amount) override
+    {
+        if (!isfinite(amount)) return E_INVALIDARG;
+        return this->set(std_dev, amount < 0.0f ? 0.0f : amount);
+    }
+    HRESULT WINAPI SetBorderMode(UINT mode) override { Lock l; this->touch(); border_mode = mode; return S_OK; }
 };
 
 struct BrightnessEffect final : FilterObj<IDCompBrightnessEffect> {
@@ -326,7 +340,7 @@ struct TableTransferEffect final : FilterObj<IDCompTableTransferEffect> {
 
 struct CompositeEffect final : FilterObj<IDCompCompositeEffect> {
     UINT mode = 0;
-    explicit CompositeEffect(Core *c) : FilterObj(c, F_COMPOSITE, &IID_IDCompositionCompositeEffect, 256) {}
+    explicit CompositeEffect(Core *c) : FilterObj(c, F_COMPOSITE, &IID_IDCompositionCompositeEffect, 64) {}
     HRESULT WINAPI SetMode(UINT m) override { return set_enum(mode, m, 0, 12); }
 };
 

@@ -897,8 +897,55 @@ public:
 
 } // namespace
 
+namespace tt_shdocvw_hist {
+TT_GUID(IID_IUrlHistoryStg_,  0x3c374a41, 0xbae4, 0x11cf, 0xbf, 0x7d, 0x00, 0xaa, 0x00, 0x69, 0x46, 0xee);
+TT_GUID(IID_IUrlHistoryStg2_, 0xafa0dc11, 0xc313, 0x11d0, 0x83, 0x1a, 0x00, 0xc0, 0x4f, 0xd5, 0xae, 0x38);
+
+struct IUrlHistoryStg2_shdoc : tt::IUnknown {
+    virtual HRESULT WINAPI AddUrl(LPCWSTR pocsUrl, LPCWSTR pocsTitle, DWORD dwFlags) = 0;
+    virtual HRESULT WINAPI DeleteUrl(LPCWSTR pocsUrl, DWORD dwFlags) = 0;
+    virtual HRESULT WINAPI QueryUrl(LPCWSTR pocsUrl, DWORD dwFlags, void *lpSTATURL) = 0;
+    virtual HRESULT WINAPI BindToObject(LPCWSTR pocsUrl, const GUID &riid, void **ppvOut) = 0;
+    virtual HRESULT WINAPI EnumUrls(void **ppEnum) = 0;
+    virtual HRESULT WINAPI AddUrlAndNotify(LPCWSTR pocsUrl, LPCWSTR pocsTitle, DWORD dwFlags, BOOL fWriteHistory, void *poctNotify, tt::IUnknown *punkISFolder) = 0;
+    virtual HRESULT WINAPI ClearHistory() = 0;
+};
+
+class UrlHistoryObj final : public tt::Com<UrlHistoryObj, IUrlHistoryStg2_shdoc> {
+public:
+    UrlHistoryObj() { __atomic_add_fetch(&g_shdocvw_objs, 1, __ATOMIC_ACQ_REL); }
+    ~UrlHistoryObj() { __atomic_sub_fetch(&g_shdocvw_objs, 1, __ATOMIC_ACQ_REL); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        const GUID *p = tt_refiid_ptr(iid);
+        if (!p || !tt_mem_readable(p, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
+        return qi(*p, out, { &IID_IUrlHistoryStg_, &IID_IUrlHistoryStg2_ });
+    }
+    HRESULT WINAPI AddUrl(LPCWSTR pocsUrl, LPCWSTR, DWORD) override { return pocsUrl ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI DeleteUrl(LPCWSTR pocsUrl, DWORD) override { return pocsUrl ? (HRESULT)0x80070002 : E_INVALIDARG; }
+    HRESULT WINAPI QueryUrl(LPCWSTR pocsUrl, DWORD, void *st) override { return (pocsUrl && st) ? (HRESULT)0x80070002 : E_INVALIDARG; }
+    HRESULT WINAPI BindToObject(LPCWSTR, const GUID &, void **ppvOut) override { if (ppvOut && tt_mem_writable(ppvOut, sizeof(*ppvOut))) *ppvOut = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI EnumUrls(void **ppEnum) override { if (ppEnum && tt_mem_writable(ppEnum, sizeof(*ppEnum))) *ppEnum = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI AddUrlAndNotify(LPCWSTR pocsUrl, LPCWSTR, DWORD, BOOL, void *, tt::IUnknown *) override { return pocsUrl ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI ClearHistory() override { return S_OK; }
+};
+
+static HRESULT create_url_history(const GUID &iid, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    auto *o = new (std::nothrow) UrlHistoryObj();
+    if (!o) return E_OUTOFMEMORY;
+    HRESULT hr = o->QueryInterface(iid, out);
+    o->Release();
+    return hr;
+}
+} // namespace tt_shdocvw_hist
+
 TT_COM_CLASS(shdocvw_internet_shortcut, CLSID_InternetShortcut_, create_internet_shortcut)
 TT_COM_CLASS(shdocvw_url_search_hook, CLSID_URLSearchHook_, create_url_search_hook)
+TT_COM_CLASS(shdocvw_url_history, CLSID_CUrlHistory_, tt_shdocvw_hist::create_url_history)
 
 /* ===================================================================== exports */
 
@@ -1083,13 +1130,10 @@ static WINAPI HRESULT tt_shdocvw_DllGetClassObject(const GUID *rclsid, const GUI
         return E_INVALIDARG;
     *ppv = nullptr;
 
-    if (*rclsid == CLSID_InternetShortcut_) {
-        ShortcutClassFactory *cf = new (std::nothrow) ShortcutClassFactory();
-        if (!cf) return E_OUTOFMEMORY;
-        HRESULT hr = cf->QueryInterface(*riid, ppv);
-        cf->Release();
-        return hr;
-    }
+    /* On Win11 26100, CLSID_InternetShortcut is hosted in ieframe.dll and shdocvw!DllGetClassObject
+     * returns HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) (0x80070002). CoCreateInstance still succeeds
+     * via TT_COM_CLASS(shdocvw_internet_shortcut). */
+    if (*rclsid == CLSID_InternetShortcut_) return (HRESULT)0x80070002;
 
     if (*rclsid == CLSID_URLSearchHook_) {
         UrlSearchHookFactory *cf = new (std::nothrow) UrlSearchHookFactory();

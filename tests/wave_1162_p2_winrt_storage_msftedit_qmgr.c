@@ -202,7 +202,12 @@ static void test_msftedit(void)
 /* ---- 4. qmgr ---- */
 static void test_qmgr(void)
 {
+    /* Win11 26100 (sweep101 fuzz.s101_shell_net_com.002): qmgr.dll is 64-bit System32 only, absent from SysWOW64. */
     HMODULE h = LoadLibraryW(L"qmgr.dll");
+#ifndef _WIN64
+    CHECK(h == NULL, "qmgr.dll absent on Win11 i386");
+    return;
+#else
     CHECK(h != NULL, "LoadLibraryW(qmgr.dll) failed: %lu", GetLastError());
     if (!h) return;
 
@@ -220,6 +225,7 @@ static void test_qmgr(void)
         pServiceMain(1, NULL);
     }
     FreeLibrary(h);
+#endif
 }
 
 /* ---- 5. windows.storage (all 147 new exports + 6 ordinals + behavior) ---- */

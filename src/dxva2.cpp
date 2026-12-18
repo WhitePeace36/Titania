@@ -911,10 +911,18 @@ static WINAPI HRESULT tt_DXVA2CreateDirect3DDeviceManager9(UINT *token, IDirect3
     *out = m;
     return S_OK;
 }
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
+
 static WINAPI HRESULT tt_DXVA2CreateVideoService(tt::IUnknown *dev, const GUID *iid, void **out)
 {
     if (out) *out = nullptr;
-    if (!dev || !iid) return E_INVALIDARG;
+    if (!dev) {
+        /* Win11 26100 dxva2.dll dereferences pDD directly (STATUS_ACCESS_VIOLATION). */
+        ULONG_PTR info[2] = { 0, 0 };
+        tt_RaiseException(0xC0000005u, 0, 2, info);
+        return E_INVALIDARG;
+    }
+    if (!iid) return E_INVALIDARG;
     return create_service(dev, *iid, out);
 }
 

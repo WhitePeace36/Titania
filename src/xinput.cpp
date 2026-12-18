@@ -1265,3 +1265,7 @@ TT_EXPORTS("xinput1_4", xinput1_4,
     { "#102", (void *)tt_XInputCancelGuideButtonWait }, { "#103", (void *)tt_XInputPowerOffController },
     { "#104", (void *)tt_XInputGetBaseBusInformation }, { "#108", (void *)tt_XInputGetCapabilitiesEx },
     { "#109", (void *)tt_xinput14_ord109_stub })
+
+TT_EXPORTS("xinputuap", xinputuap,
+    TT_X(XInputGetState), TT_X(XInputSetState), TT_X(XInputGetCapabilities), TT_X(XInputEnable),
+    TT_X(XInputGetBatteryInformation), TT_X(XInputGetKeystroke), TT_X(XInputGetAudioDeviceIds))
