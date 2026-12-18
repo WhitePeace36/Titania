@@ -357,6 +357,18 @@ static void test_user32(void)
         CHECK(IsZoomed(g_slot[6]) && cr.right == p4cr.right && cr.bottom == p4cr.bottom && (gwp.flags & WPF_RESTORETOMAXIMIZED),
               "maximized child: zoomed=%d client=%ldx%ld want=%ldx%ld flags=%u",
               IsZoomed(g_slot[6]), (long)cr.right, (long)cr.bottom, (long)p4cr.right, (long)p4cr.bottom, gwp.flags);
+
+        /* Maximized -> minimized -> SW_RESTORE restores child back to maximized geometry (not stuck at 160x28) */
+        ShowWindow(g_slot[6], SW_MINIMIZE);
+        GetWindowRect(g_slot[6], &wr);
+        CHECK(IsIconic(g_slot[6]) && (wr.right - wr.left) == 160 && (wr.bottom - wr.top) == 28,
+              "max->min child: iconic=%d size=%ldx%ld", IsIconic(g_slot[6]), (long)(wr.right - wr.left), (long)(wr.bottom - wr.top));
+        ShowWindow(g_slot[6], SW_RESTORE);
+        GetClientRect(g_slot[6], &cr);
+        CHECK(IsZoomed(g_slot[6]) && !IsIconic(g_slot[6]) && cr.right == p4cr.right && cr.bottom == p4cr.bottom,
+              "max->min->SW_RESTORE child: zoomed=%d iconic=%d client=%ldx%ld want=%ldx%ld",
+              IsZoomed(g_slot[6]), IsIconic(g_slot[6]), (long)cr.right, (long)cr.bottom, (long)p4cr.right, (long)p4cr.bottom);
+
         ShowWindow(g_slot[6], SW_RESTORE);
     }
 

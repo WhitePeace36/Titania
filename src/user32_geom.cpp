@@ -443,7 +443,8 @@ BOOL tt_user32::set_window_pos_internal(HWND h, HWND after, int x, int y, int cx
             if (tt_window *ow = tt_window_get(oh); ow && !ow->destroyed) {
                 WINDOWPOS owp = { oh, NULL, ow->rect.left, ow->rect.top, ow->rect.right - ow->rect.left, ow->rect.bottom - ow->rect.top,
                                   SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE };
-                call_wndproc(ow, WM_WINDOWPOSCHANGING, 0, (LPARAM)&owp);
+                if (!ow->thread || ow->thread == tt_ensure_thread()) call_wndproc(ow, WM_WINDOWPOSCHANGING, 0, (LPARAM)&owp);
+                else send_message(oh, WM_WINDOWPOSCHANGING, 0, (LPARAM)&owp);
             }
         }
         if (!tt_window_get(h) || w->destroyed) return TRUE;
@@ -493,7 +494,8 @@ BOOL tt_user32::set_window_pos_internal(HWND h, HWND after, int x, int y, int cx
             promote_owner = ow->hwnd;
             WINDOWPOS owp = { promote_owner, NULL, ow->rect.left, ow->rect.top, ow->rect.right - ow->rect.left, ow->rect.bottom - ow->rect.top,
                               SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE };
-            call_wndproc(ow, WM_WINDOWPOSCHANGING, 0, (LPARAM)&owp);
+            if (!ow->thread || ow->thread == tt_ensure_thread()) call_wndproc(ow, WM_WINDOWPOSCHANGING, 0, (LPARAM)&owp);
+            else send_message(promote_owner, WM_WINDOWPOSCHANGING, 0, (LPARAM)&owp);
             if (!tt_window_get(h) || w->destroyed) return TRUE;
             if ((ow = tt_window_get(promote_owner)) && !ow->destroyed)
                 set_zorder(ow, (HWND)0 /* HWND_TOP */, true, nullptr);

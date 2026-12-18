@@ -957,7 +957,7 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
                 tt_SetWindowPos(h, NULL, mp.x, mp.y, 160, 28, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
                 size_needed = false;
             }
-        } else if (!w->minimized && w->maximized && !was_max) {
+        } else if (!w->minimized && w->maximized && (!was_max || was_min)) {
             if (tt_window *pw = tt_window_get(w->parent)) {
                 int pcw = pw->client.right - pw->client.left, pch = pw->client.bottom - pw->client.top;
                 RECT ins; frame_insets(w, &ins);
