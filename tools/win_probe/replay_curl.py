@@ -989,6 +989,10 @@ def cmd_selftest(_):
         assert cmd[cmd.index('HOME') + 1] == BOX and cmd[cmd.index('TITANIA_VCREDIST') + 1] == '0'
         assert cmd[cmd.index('--chdir') + 1] == BOX + '/run/curl9' and cmd[cmd.index('--bind') + 1] == '/o/w'
         assert cmd[cmd.index('/r/bin') + 1] == BOX + '/bin' and cmd[cmd.index('/r/bin') - 1] == '--ro-bind'
+        wf = os.path.join(ROOT, '.github', 'workflows', 'win-probe-curl.yml')
+        with open(wf, encoding='utf-8') as f:
+            y = f.read()
+        assert '-DENABLE_DEBUG=ON' in y and '-DCMAKE_C_FLAGS_RELEASE=/O2 /Ob2' in y and '/DNDEBUG' not in y.split('cmake -S cu', 1)[1].split('\n          if', 1)[0], wf
     print('selftest ok')
 
 

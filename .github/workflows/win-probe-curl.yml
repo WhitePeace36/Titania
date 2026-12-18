@@ -53,9 +53,10 @@ jobs:
           $log = "out\curl\build_curl_${{ matrix.arch }}.log"
           # CURL_STATIC_CRT: /MT for every target (static libcurl only); no zlib/brotli/zstd/nghttp2/libpsl/libssh2/
           # libidn2 even where the runner has them: the same build on every runner. Release + ENABLE_DEBUG: optimized
-          # code and the release CRT with curl's DEBUGBUILD test hooks (only a single-config generator insists on
-          # the Debug configuration; Debug's /MTd would add CRT assert dialogs and /RTC1)
-          cmake -S cu -B cub -A $plat -DCMAKE_UNITY_BUILD=ON -DBUILD_SHARED_LIBS=OFF -DBUILD_STATIC_LIBS=ON `
+          # code and the release CRT (/MT, avoiding Debug's /MTd assert dialogs and /RTC1) with curl's DEBUGBUILD
+          # test hooks; drop /DNDEBUG from CMAKE_C_FLAGS_RELEASE because lib/curl_setup.h rejects DEBUGBUILD+NDEBUG
+          cmake -S cu -B cub -A $plat "-DCMAKE_C_FLAGS_RELEASE=/O2 /Ob2" -DCMAKE_UNITY_BUILD=ON `
+            -DBUILD_SHARED_LIBS=OFF -DBUILD_STATIC_LIBS=ON `
             -DCURL_STATIC_CRT=ON -DBUILD_CURL_EXE=ON -DBUILD_TESTING=ON -DBUILD_EXAMPLES=OFF -DBUILD_LIBCURL_DOCS=OFF `
             -DBUILD_MISC_DOCS=OFF -DENABLE_CURL_MANUAL=ON -DENABLE_DEBUG=ON -DENABLE_UNICODE=ON -DCURL_USE_SCHANNEL=ON `
             -DCURL_WINDOWS_SSPI=ON -DUSE_WIN32_IDN=ON -DUSE_LIBIDN2=OFF -DCURL_USE_LIBPSL=OFF -DCURL_USE_LIBSSH2=OFF `
