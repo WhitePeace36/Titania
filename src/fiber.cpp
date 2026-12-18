@@ -42,6 +42,7 @@ struct tt_fiber {
     void *guards;                 /* x64: the fiber's tt_seh_guard frames while not running (seh.cpp) */
 #ifdef __x86_64__
     void *ntb_frame;              /* x64: its tt_ntb_frame while not running (nt_hook_call.h) */
+    tt_ntb_host_frame *ntb_host_rec; /* x64: its tt_ntb_host_rec while not running */
 #endif
     void *stack_base, *stack_limit, *dealloc;
     void **so_slot, *so_ret, *so_addr;   /* while not running: its pending stack overflow (tt_thread) */
@@ -423,11 +424,13 @@ static WINAPI void tt_SwitchToFiber(void *target)
     from->ntb_frame = tt_ntb_frame;   /* its tt_ntb_bridge records are on its own stack */
     tt_ntb_frame = to->ntb_frame;
     to->ntb_frame = NULL;
+    from->ntb_host_rec = tt_ntb_host_rec;
+    tt_ntb_host_rec = to->ntb_host_rec;
+    to->ntb_host_rec = NULL;
 #endif
 #ifdef __x86_64__
-    /* H-1: if switching away while running on SYSSTACK (e.g. from an APC/WndProc inside a direct
-     * syscall or instrumented stub), keep tt_sys_stack_cur below this fiber's live SYSSTACK frame
-     * so the target fiber's syscalls cannot clobber it. */
+    /* H-1: if switching away while running on SYSSTACK or NTB host bridge stack, keep watermarks
+     * below this fiber's live host frame so the target fiber's calls cannot clobber it. */
     uintptr_t cur_sp = (uintptr_t)__builtin_frame_address(0);
     bool parked_sys = tt_syscall_on_stack(cur_sp);
     uintptr_t prev_sys_cur = 0, lowered_sys_cur = 0;
@@ -440,9 +443,20 @@ static WINAPI void tt_SwitchToFiber(void *target)
             lowered_sys_cur = prev_sys_cur;
         tt_syscall_fiber_park(1);
     }
+    bool parked_ntb = tt_ntb_on_stack(cur_sp);
+    uintptr_t prev_ntb_cur = 0, lowered_ntb_cur = 0;
+    if (parked_ntb) {
+        prev_ntb_cur = tt_ntb_stack_cur;
+        lowered_ntb_cur = (cur_sp - 512u) & ~(uintptr_t)15u;
+        if (lowered_ntb_cur >= tt_ntb_stack_lo && lowered_ntb_cur < prev_ntb_cur)
+            tt_ntb_stack_cur = lowered_ntb_cur;
+        else
+            lowered_ntb_cur = prev_ntb_cur;
+    }
 #endif
     tt_fiber_switch(&from->rsp, to->rsp);
 #ifdef __x86_64__
+    if (parked_ntb && tt_ntb_stack_cur == lowered_ntb_cur) tt_ntb_stack_cur = prev_ntb_cur;
     if (parked_sys) {
         tt_syscall_fiber_park(-1);
         if (tt_sys_stack_cur == lowered_sys_cur) tt_sys_stack_cur = prev_sys_cur;

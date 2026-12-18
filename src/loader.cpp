@@ -9,6 +9,7 @@
 #include "loader_internal.h"
 #include "nls.h"
 #include "builtin_image.h"
+#include "nt_hook_call.h"
 #include <sys/random.h>
 #include <sys/uio.h>
 #include <dlfcn.h>
@@ -909,7 +910,7 @@ struct builtin_layout {
     uint32_t thunk_rva, thunk_end, stubs_rva, stubs_span;
     uint32_t n_procs;   /* TT_IMAGE_PROCS thunks: the last slots before thunk_end */
     uint32_t raise_rva, nt_body_rva, body_rva, u32_kcb_rva, text_end;
-    uint32_t dir_rva, dir_end, unwind_rva;
+    uint32_t dir_rva, dir_end, unwind_rva, kb_imp_rva;
     uint32_t pdata_rva, pdata_span;
     uint32_t rsrc_rva, rsrc_size, rsrc_span;
     uint32_t reloc_rva, reloc_span;
@@ -1149,24 +1150,82 @@ void **tt_u32_kcb_table = nullptr;
 /* WINAPI uintptr_t kb_ntcall(void *fn, const uintptr_t args[11], void *rec): calls fn(args[0..10]) from kernelbase's
  * .text, as Windows' kernelbase calls ntdll: a program's hook on an ntdll export (ARC Raiders' runtime.dll on
  * NtCreateFile) sees a return address in a listed MEM_IMAGE module whose .pdata unwinds to the Win32 caller, never
- * Titania's ELF. Always 11 arguments (the most an Nt* takes); rbx restores the stack whatever the callee pops.
+ * Titania's ELF. Always 11 arguments (the most an Nt* takes); rbx restores the host stack whatever the callee pops.
  * x86-64: an MSVC-shaped frame (push rbp..r15, sub 0xa8, xmm6-15 at +0, then rbp) whose UNWIND_INFO (+100) the hook's
- * walker reverses; rbp is set to rec when given: the record of the same layout that seh_asm.S's tt_ntb_bridge pushed
- * right below the Win32 caller's return address (nt_hook_call.h), so the walk steps over every host frame between
- * and lands in the caller with its own non-volatile registers. rec NULL: rbp is this frame (the host caller).
- * The call is Windows' kernelbase import call, "FF 15 rel32" (call [rip + slot]) through an IAT-style slot of
- * kernelbase's .data holding the ntdll export: a hook that decodes its call site (ARC Raiders' runtime.dll) finds
- * kernelbase's import of that export. One slot and one stub per distinct fn (KB_NT_SLOTS), claimed lock-free on first
- * use (0 -> fn, never changed again), so threads calling different Nt* exports never share a slot.
- * shortcut: more than KB_NT_SLOTS distinct targets call through "call r10" (31 call sites reach ~18 exports today). */
+ * walker reverses; when rec != NULL (the record seh_asm.S's tt_ntb_bridge pushed on the guest stack right below the
+ * Win32 caller's return address), rbp is set to rec AND rsp is switched back to the guest stack right below the zeroed
+ * 0x180-byte guest scratch area [(rec & -16) - 0x1e0 .. rec), so zero host ELF frames exist anywhere on the guest stack.
+ * The call is Windows' kernelbase import call, "FF 15 rel32" (call [rip + iat_slot]) directly through kernelbase.dll's
+ * real read-only .rdata IMAGE_DIRECTORY_ENTRY_IAT (resolved to ntdll.dll's exports before mprotect(PROT_READ)), backed
+ * by a real IMAGE_DIRECTORY_ENTRY_IMPORT descriptor for ntdll.dll. */
 #ifdef __x86_64__
-enum : uint32_t {
-    KB_NT_SLOTS = 32, KB_NT_STUB = 16,   /* stub i: call [rip + slot i]; jmp KB_NT_DONE; int3 x5 */
-    KB_NT_SLOTS_LEA = 0xac,              /* lea r9, [rip + slots]: rel32 at +3 */
-    KB_NT_FULL_JMP = 0xe9,               /* jmp KB_NT_DONE: rel32 at +1 */
-    KB_NT_STUBS = 0x110, KB_NT_DONE = KB_NT_STUBS + KB_NT_SLOTS * KB_NT_STUB,
-    KB_DATA_SLOTS_OFF = 0,               /* kernelbase .data: the slots (KB_NT_SLOTS x 8) */
+static constexpr const char *kb_nt_imports[] = {
+    "NtCancelIoFile",
+    "NtCancelIoFileEx",
+    "NtClose",
+    "NtCreateFile",
+    "NtFlushBuffersFile",
+    "NtFsControlFile",
+    "NtLockFile",
+    "NtOpenFile",
+    "NtQueryDirectoryFile",
+    "NtQueryInformationFile",
+    "NtQueryVolumeInformationFile",
+    "NtReadFile",
+    "NtReadFileScatter",
+    "NtSetInformationFile",
+    "NtUnlockFile",
+    "NtWaitForSingleObject",
+    "NtWriteFile",
+    "NtWriteFileGather",
 };
+enum : uint32_t {
+    KB_NT_SLOTS = (uint32_t)(sizeof(kb_nt_imports) / sizeof(kb_nt_imports[0])),
+    KB_NT_STUB = 16,                     /* stub i: call [rip + iat slot i]; jmp KB_NT_DONE; int3 x5 */
+    KB_NT_SLOTS_LEA = 0xb2,              /* lea r9, [rip + iat]: rel32 at +3 */
+    KB_NT_FULL_JMP = 0xdd,               /* jmp KB_NT_DONE: rel32 at +1 */
+    KB_NT_STUBS = 0x100, KB_NT_DONE = KB_NT_STUBS + KB_NT_SLOTS * KB_NT_STUB,
+    KB_IMP_RESERVE = 0x1000,             /* dedicated 4 KiB page in kernelbase .rdata (at L.kb_imp_rva = L.dir_end - 0x2000) */
+    KB_IMP_IAT_OFF = 0x000,              /* IMAGE_THUNK_DATA64[KB_NT_SLOTS + 1] (DIR_IAT) */
+    KB_IMP_DESC_OFF = 0x140,             /* IMAGE_IMPORT_DESCRIPTOR[2] (DIR_IMPORT) */
+    KB_IMP_ILT_OFF = 0x180,              /* IMAGE_THUNK_DATA64[KB_NT_SLOTS + 1] (OriginalFirstThunk) */
+    KB_IMP_STR_OFF = 0x2C0,              /* "ntdll.dll\0" + IMAGE_IMPORT_BY_NAME entries */
+};
+static_assert((KB_NT_SLOTS + 1u) * 8u <= KB_IMP_DESC_OFF, "kernelbase IAT fits before import descriptor");
+static_assert(KB_IMP_DESC_OFF + 2u * sizeof(IMAGE_IMPORT_DESCRIPTOR) <= KB_IMP_ILT_OFF, "import descriptor fits before ILT");
+static_assert(KB_IMP_ILT_OFF + (KB_NT_SLOTS + 1u) * 8u <= KB_IMP_STR_OFF, "kernelbase ILT fits before strings");
+static void *kb_iat_resolved[KB_NT_SLOTS];
+static void *kb_iat_addr(uint32_t i)
+{
+    void *fn = __atomic_load_n(&kb_iat_resolved[i], __ATOMIC_ACQUIRE);
+    if (fn) return fn;
+    if (uint8_t *st = tt_ntdll_stubs()) {
+        int sn = tt_syscall_stub_index(TT_STUBS_NTDLL, kb_nt_imports[i]);
+        if (sn >= 0) return st + 32u * (unsigned)sn;
+    }
+    return nullptr;
+}
+static void kb_import_dir_fill(uint8_t *buf, uint32_t base_rva, bool resolve_iat)
+{
+    memset(buf, 0, KB_IMP_RESERVE);
+    static constexpr char dll_name[] = "ntdll.dll";
+    memcpy(buf + KB_IMP_STR_OFF, dll_name, sizeof dll_name);
+    uint32_t str_off = (KB_IMP_STR_OFF + (uint32_t)sizeof dll_name + 1u) & ~1u;
+    for (uint32_t i = 0; i < KB_NT_SLOTS; i++) {
+        uint64_t ilt = (uint64_t)(base_rva + str_off);
+        uint64_t iat = resolve_iat ? (uint64_t)(uintptr_t)kb_iat_addr(i) : ilt;
+        memcpy(buf + KB_IMP_ILT_OFF + 8u * i, &ilt, 8);
+        memcpy(buf + KB_IMP_IAT_OFF + 8u * i, &iat, 8);
+        size_t nl = strlen(kb_nt_imports[i]) + 1u;
+        memcpy(buf + str_off + 2u, kb_nt_imports[i], nl);
+        str_off = (str_off + 2u + (uint32_t)nl + 1u) & ~1u;
+    }
+    IMAGE_IMPORT_DESCRIPTOR desc = {};
+    desc.OriginalFirstThunk = base_rva + KB_IMP_ILT_OFF;
+    desc.Name = base_rva + KB_IMP_STR_OFF;
+    desc.FirstThunk = base_rva + KB_IMP_IAT_OFF;
+    memcpy(buf + KB_IMP_DESC_OFF, &desc, sizeof desc);
+}
 #define KB_REGS 0x49, 0x8B, 0x0B, 0x49, 0x8B, 0x53, 0x08, 0x4D, 0x8B, 0x43, 0x10, 0x4D, 0x8B, 0x4B, 0x18   /* rcx, rdx, r8, r9 = args[0..3] (r11) */
 static constexpr uint8_t kb_ntcall_code[] = {
     0x55, 0x53, 0x56, 0x57,             /* push rbp; push rbx; push rsi; push rdi (@1..@4) */
@@ -1180,52 +1239,53 @@ static constexpr uint8_t kb_ntcall_code[] = {
 #undef KB_XMM
     0x44, 0x0F, 0x11, 0xB4, 0x24, 0x80, 0, 0, 0,   /* movups [rsp + 0x80], xmm14 (@0x49) */
     0x44, 0x0F, 0x11, 0xBC, 0x24, 0x90, 0, 0, 0,   /* movups [rsp + 0x90], xmm15 (@0x52) */
-    0x48, 0x89, 0xE3,                   /* mov rbx, rsp */
+    0x48, 0x89, 0xE3,                   /* mov rbx, rsp (saves HOST rsp) */
     0x4D, 0x85, 0xC0,                   /* test r8, r8 */
     0x4C, 0x0F, 0x44, 0xC4,             /* cmovz r8, rsp */
     0x4C, 0x89, 0xC5,                   /* mov rbp, r8 (prolog end: @0x5f, UWOP_SET_FPREG) */
-    0x48, 0x83, 0xE4, 0xF0,             /* and rsp, -16 (inline hooks may enter misaligned) */
-    0x48, 0x83, 0xEC, 0x60,             /* sub rsp, 0x60 (shadow 0x20 + 7 stack args + pad) */
+    0x48, 0x89, 0xEC,                   /* @0x5f: mov rsp, rbp (switches to GUEST stack when rec != NULL) */
+    0x48, 0x83, 0xE4, 0xF0,             /* and rsp, -16 (16-byte align) */
+    0x48, 0x81, 0xEC, 0xE0, 0x01, 0, 0, /* sub rsp, 0x1e0 (0x180 guest scratch + 0x60 shadow/args) */
     0x49, 0x89, 0xCA,                   /* mov r10, rcx (fn) */
     0x49, 0x89, 0xD3,                   /* mov r11, rdx (args) */
 #define KB_ARG(d) 0x49, 0x8B, 0x43, d, 0x48, 0x89, 0x44, 0x24, d   /* mov rax, [r11 + d]; mov [rsp + d], rax */
     KB_ARG(0x20), KB_ARG(0x28), KB_ARG(0x30), KB_ARG(0x38), KB_ARG(0x40), KB_ARG(0x48), KB_ARG(0x50),
 #undef KB_ARG
-    /* @0xac: fn's slot index in ecx (r9 = slots) */
-    0x4C, 0x8D, 0x0D, 0, 0, 0, 0,       /* lea r9, [rip + slots] (raise_page_code) */
+    /* @0xb2: look up fn in kernelbase's read-only .rdata IAT (zero writes!) */
+    0x4C, 0x8D, 0x0D, 0, 0, 0, 0,       /* lea r9, [rip + iat] (raise_page_code) */
     0x31, 0xC9,                         /* xor ecx, ecx */
-    0x49, 0x8B, 0x04, 0xC9,             /* @0xb5: mov rax, [r9 + rcx*8] */
+    0x49, 0x8B, 0x04, 0xC9,             /* @0xbb: mov rax, [r9 + rcx*8] */
     0x4C, 0x39, 0xD0,                   /* cmp rax, r10 */
-    0x74, 0x30,                         /* je found (@0xee) */
-    0x48, 0x85, 0xC0,                   /* test rax, rax */
-    0x75, 0x0D,                         /* jnz next (@0xd0) */
-    0xF0, 0x4D, 0x0F, 0xB1, 0x14, 0xC9, /* lock cmpxchg [r9 + rcx*8], r10 (claim the free slot) */
-    0x74, 0x23,                         /* je found */
-    0x4C, 0x39, 0xD0,                   /* cmp rax, r10 (another thread claimed it: for fn?) */
-    0x74, 0x1E,                         /* je found */
-    0xFF, 0xC1,                         /* @0xd0 next: inc ecx */
-    0x83, 0xF9, KB_NT_SLOTS,            /* cmp ecx, KB_NT_SLOTS */
-    0x72, 0xDE,                         /* jb @0xb5 */
-    KB_REGS,                            /* @0xd7: every slot taken by another fn */
+    0x74, 0x1E,                         /* je found (@0xe2) */
+    0xFF, 0xC1,                         /* inc ecx */
+    0x83, 0xF9, (uint8_t)KB_NT_SLOTS,   /* cmp ecx, KB_NT_SLOTS */
+    0x72, 0xF0,                         /* jb @0xbb */
+    KB_REGS,                            /* @0xcb: fallback if fn is outside fixed IAT */
     0x41, 0xFF, 0xD2,                   /* call r10 */
-    0xE9, 0, 0, 0, 0,                   /* @0xe9: jmp done (raise_page_code) */
-    0x48, 0x8D, 0x05, KB_NT_STUBS - 0xf5, 0, 0, 0,   /* @0xee found: lea rax, [rip + stubs] */
+    0xE9, 0, 0, 0, 0,                   /* @0xdd: jmp done (raise_page_code) */
+    0x48, 0x8D, 0x05, KB_NT_STUBS - 0xe9, 0, 0, 0,   /* @0xe2 found: lea rax, [rip + stubs] */
     0xC1, 0xE1, 0x04,                   /* shl ecx, 4 (KB_NT_STUB) */
     0x48, 0x01, 0xC8,                   /* add rax, rcx */
     KB_REGS,
-    0xFF, 0xE0,                         /* jmp rax (stub i) */
-    0xCC, 0xCC, 0xCC, 0xCC,             /* @0x10c: stubs at KB_NT_STUBS, done at KB_NT_DONE (raise_page_code) */
+    0xFF, 0xE0,                         /* @0xfe: jmp rax (stub i); stubs start at @0x100 (KB_NT_STUBS) */
 };
 static constexpr uint8_t kb_ntcall_tail[] = {
-    0x48, 0x89, 0xDC,                   /* mov rsp, rbx (no epilog shape: the walker reads the codes, rbp = rec) */
-    0x48, 0x81, 0xC4, 0xA8, 0, 0, 0,    /* add rsp, 0xa8 (xmm6-15 are the callee's to keep) */
+    0x48, 0x89, 0xDC,                   /* mov rsp, rbx (restore HOST rsp; walker reads UNWIND_INFO via rbp) */
+    0x0F, 0x10, 0x34, 0x24,             /* movups xmm6, [rsp] */
+    0x0F, 0x10, 0x7C, 0x24, 0x10,       /* movups xmm7, [rsp + 0x10] */
+#define KB_XMM_LD(r, d) 0x44, 0x0F, 0x10, r, 0x24, d
+    KB_XMM_LD(0x44, 0x20), KB_XMM_LD(0x4C, 0x30), KB_XMM_LD(0x54, 0x40), KB_XMM_LD(0x5C, 0x50), KB_XMM_LD(0x64, 0x60), KB_XMM_LD(0x6C, 0x70),
+#undef KB_XMM_LD
+    0x44, 0x0F, 0x10, 0xB4, 0x24, 0x80, 0, 0, 0,   /* movups xmm14, [rsp + 0x80] */
+    0x44, 0x0F, 0x10, 0xBC, 0x24, 0x90, 0, 0, 0,   /* movups xmm15, [rsp + 0x90] */
+    0x48, 0x81, 0xC4, 0xA8, 0, 0, 0,    /* add rsp, 0xa8 */
     0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C,   /* pop r15; pop r14; pop r13; pop r12 */
     0x5F, 0x5E, 0x5B, 0x5D,             /* pop rdi; pop rsi; pop rbx; pop rbp */
     0xC3,                               /* ret */
 };
 #undef KB_REGS
 static_assert(sizeof kb_ntcall_code == KB_NT_STUBS && kb_ntcall_code[KB_NT_SLOTS_LEA] == 0x4C && kb_ntcall_code[KB_NT_FULL_JMP] == 0xE9 &&
-              kb_ntcall_code[0xb5] == 0x49 && kb_ntcall_code[0xd0] == 0xFF && kb_ntcall_code[0xee] == 0x48, "kb_ntcall_code's jump offsets");
+              kb_ntcall_code[0xbb] == 0x49 && kb_ntcall_code[0xe2] == 0x48, "kb_ntcall_code's jump offsets");
 constexpr uint32_t KB_NTCALL_LEN = KB_NT_DONE + sizeof kb_ntcall_tail;
 #else
 static const uint8_t kb_ntcall_code[] = {
@@ -1244,7 +1304,44 @@ constexpr uint32_t KB_NTCALL_LEN = sizeof kb_ntcall_code;
 #endif
 void *tt_kb_nt_call_pc = nullptr;   /* src/nt_hook_call.h: kernelbase's mapped kb_ntcall_code, once placed */
 #ifdef __x86_64__
-__attribute__((visibility("hidden"))) __thread void *tt_ntb_frame __attribute__((tls_model("local-exec")));   /* src/nt_hook_call.h, seh_asm.S tt_ntb_bridge */
+__attribute__((visibility("hidden"))) __thread void *tt_ntb_frame __attribute__((tls_model("local-exec")));
+__attribute__((visibility("hidden"))) __thread uintptr_t tt_ntb_stack_lo __attribute__((tls_model("local-exec")));
+__attribute__((visibility("hidden"))) __thread uintptr_t tt_ntb_stack_top __attribute__((tls_model("local-exec")));
+__attribute__((visibility("hidden"))) __thread uintptr_t tt_ntb_stack_cur __attribute__((tls_model("local-exec")));
+__attribute__((visibility("hidden"))) __thread tt_ntb_host_frame *tt_ntb_host_rec __attribute__((tls_model("local-exec")));
+extern "C" uintptr_t tt_ntb_stack_ensure(void)
+{
+    if (tt_ntb_stack_cur) return tt_ntb_stack_cur;
+    if (!tt_thread_has_teb()) return 0;
+    tt_thread *t = tt_current();
+    if (!t) return 0;
+    constexpr size_t GUARD = 0x1000, SIZE = 0x40000, TOTAL = GUARD + SIZE;
+    uint8_t *base = (uint8_t *)mmap(NULL, TOTAL, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (base == MAP_FAILED) return 0;
+    mprotect(base, GUARD, PROT_NONE);
+    t->ntb_stack = base;
+    t->ntb_stack_size = TOTAL;
+    tt_ntb_stack_lo = (uintptr_t)(base + GUARD);
+    tt_ntb_stack_top = (uintptr_t)(base + TOTAL);
+    tt_ntb_stack_cur = tt_ntb_stack_top;
+    return tt_ntb_stack_cur;
+}
+extern "C" bool tt_ntb_on_stack_fn(uintptr_t sp) { return tt_ntb_on_stack(sp); }
+extern "C" void *tt_ntb_guest_scratch(size_t sz, size_t align)
+{
+    tt_ntb_host_frame *h = tt_ntb_host_rec;
+    if (!h || !h->guest_rec) return nullptr;
+    void *cur = tt_ntb_frame;
+    if (!cur || ((uintptr_t)cur & 1) || cur != h->guest_rec) return nullptr;
+    uintptr_t rec_aligned = (uintptr_t)h->guest_rec & ~(uintptr_t)15u;
+    size_t a = align < 8u ? 8u : align;
+    size_t off = (h->scratch_off + a - 1u) & ~(a - 1u);
+    if (off + sz > TT_NTB_SCRATCH_SZ) return nullptr;
+    h->scratch_off = (uint32_t)(off + sz);
+    uint8_t *p = (uint8_t *)(rec_aligned - TT_NTB_SCRATCH_SZ + off);
+    memset(p, 0, sz);
+    return p;
+}
 #endif
 static_assert(NT_DATA_UNIXCALL_OFF + 8 <= NT_DATA_FLTUSED_OFF, "__wine_unix_call_dispatcher fits before _fltused");
 static_assert(NT_DATA_INITBLK_OFF + sizeof(PS_SYSTEM_DLL_INIT_BLOCK) <= NT_DATA_PTRS_OFF, "nt_body_ptrs past LdrSystemDllInitBlock");
@@ -1883,7 +1980,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
     char label[104];   /* the relay's "kernel32.dll!Name" */
     if (!join_str(label, sizeof label, lname, lname_has_ext(lname) ? "" : ".dll")) label[0] = 0;
     const uint32_t at = L.dir_rva;
-    const uint32_t dir_limit = TT_64 ? (L.dir_end - NT_UNWIND_RESERVE) : L.dir_end;
+    const uint32_t dir_limit = TT_64 ? (L.kb_imp_rva ? L.kb_imp_rva : (L.dir_end - NT_UNWIND_RESERVE)) : L.dir_end;
     const size_t span = dir_limit - at;
 #ifdef __x86_64__
     const uint32_t body_rva = L.body ? L.body_rva : 0;
@@ -2301,6 +2398,14 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
             if (dir) memcpy(dir + (L.unwind_rva - at), unwind_tbl, sizeof unwind_tbl);
             if (disk_sum) pe_sum_at(sum, L.unwind_rva, unwind_tbl, sizeof unwind_tbl);
         }
+        if (L.kb_imp_rva) {
+            if (dir) kb_import_dir_fill(dir + (L.kb_imp_rva - at), L.kb_imp_rva, !sentinel_table);
+            if (disk_sum) {
+                uint8_t kbuf[KB_IMP_RESERVE];
+                kb_import_dir_fill(kbuf, L.kb_imp_rva, false);
+                pe_sum_at(sum, L.kb_imp_rva, kbuf, sizeof kbuf);
+            }
+        }
         /* Remaining .text code regions in strictly ascending RVA order: raise, nt_body, kernel32 body. */
         if (L.raise) {
             pdata_add(L.raise_rva, L.raise_rva + 1u);
@@ -2579,7 +2684,7 @@ static void layout_rsrc(builtin_layout &L, uint32_t rsrc_size)
         L.size += L.reloc_span;
     }
     L.data_rva = (uint32_t)L.size;
-    L.table_rva = L.data_rva + ((L.body || L.nt_body || L.w32_data || L.u32_data || (TT_64 && L.raise)) ? 0x1000u : 0u);
+    L.table_rva = L.data_rva + ((L.body || L.nt_body || L.w32_data || L.u32_data) ? 0x1000u : 0u);
     L.size = (size_t)L.table_rva + L.table_span;
 }
 /* The layout of a builtin's image, the same in memory and in its system32/SysWOW64 file (tt_builtin_image_file).
@@ -2642,6 +2747,7 @@ static builtin_layout layout_of(const char *lname, bool dir_slot, uint32_t rsrc_
     L.dir_rva = L.text_end;
     L.dir_end = L.dir_rva + dir_span;
     L.unwind_rva = TT_64 ? (L.dir_end - NT_UNWIND_RESERVE) : 0u;
+    L.kb_imp_rva = (TT_64 && L.raise) ? (L.dir_end - 0x2000u) : 0u;
     L.size = L.dir_end;
     if (pdata_span) {
         L.pdata_rva = (uint32_t)L.size;
@@ -3075,7 +3181,15 @@ static void builtin_headers(uint8_t *b, const builtin_layout &L, uint64_t image_
 #endif
     }
     nt->OptionalHeader.DataDirectory[DIR_EXPORT].VirtualAddress = L.dir_rva;
-    nt->OptionalHeader.DataDirectory[DIR_EXPORT].Size = (TT_64 ? (L.dir_end - NT_UNWIND_RESERVE) : L.dir_end) - L.dir_rva;
+    nt->OptionalHeader.DataDirectory[DIR_EXPORT].Size = (TT_64 ? (L.kb_imp_rva ? L.kb_imp_rva : (L.dir_end - NT_UNWIND_RESERVE)) : L.dir_end) - L.dir_rva;
+#ifdef __x86_64__
+    if (L.kb_imp_rva) {
+        nt->OptionalHeader.DataDirectory[DIR_IMPORT].VirtualAddress = L.kb_imp_rva + KB_IMP_DESC_OFF;
+        nt->OptionalHeader.DataDirectory[DIR_IMPORT].Size = 2u * (uint32_t)sizeof(IMAGE_IMPORT_DESCRIPTOR);
+        nt->OptionalHeader.DataDirectory[DIR_IAT].VirtualAddress = L.kb_imp_rva + KB_IMP_IAT_OFF;
+        nt->OptionalHeader.DataDirectory[DIR_IAT].Size = (KB_NT_SLOTS + 1u) * 8u;
+    }
+#endif
     if (L.pdata_span) {
         nt->OptionalHeader.DataDirectory[DIR_EXCEPTION].VirtualAddress = L.pdata_rva;
         nt->OptionalHeader.DataDirectory[DIR_EXCEPTION].Size = L.pdata_span;
@@ -3096,29 +3210,29 @@ static void u32_kcb_code(uint8_t *at)
     memcpy(at, code, sizeof code);
 }
 /* the code of the page after kernelbase's thunks: where RaiseException raises from, and (KB_RAISE_NTCALL_OFF)
- * kb_ntcall_code. x86-64: raise_rva and data_rva place its import slots (KB_DATA_SLOTS_OFF of kernelbase's .data). */
-static void raise_page_code(uint8_t *at, uint32_t raise_rva, uint32_t data_rva)
+ * kb_ntcall_code. x86-64: raise_rva and iat_rva place its read-only .rdata IAT slots (L.kb_imp_rva + KB_IMP_IAT_OFF). */
+static void raise_page_code(uint8_t *at, uint32_t raise_rva, uint32_t iat_rva)
 {
     memset(at, 0xCC, 0x1000);
     static_assert(KB_RAISE_NTCALL_OFF + KB_NTCALL_LEN <= 0x1000, "kb_ntcall_code fits the raise page");
 #ifdef __x86_64__
     at[0] = 0xC3;   /* ret */
     uint8_t *k = at + KB_RAISE_NTCALL_OFF;
-    const int64_t code = (int64_t)raise_rva + KB_RAISE_NTCALL_OFF, slots = (int64_t)data_rva + KB_DATA_SLOTS_OFF;
+    const int64_t code = (int64_t)raise_rva + KB_RAISE_NTCALL_OFF, slots = (int64_t)iat_rva;
     auto rel32 = [&](uint32_t field, int64_t to) { int32_t d = (int32_t)(to - (code + field + 4)); memcpy(k + field, &d, 4); };
     memcpy(k, kb_ntcall_code, sizeof kb_ntcall_code);
     rel32(KB_NT_SLOTS_LEA + 3, slots);
     rel32(KB_NT_FULL_JMP + 1, code + KB_NT_DONE);
     for (uint32_t i = 0; i < KB_NT_SLOTS; i++) {
         uint32_t s = KB_NT_STUBS + i * KB_NT_STUB;
-        k[s] = 0xFF; k[s + 1] = 0x15;   /* call [rip + slot i] */
+        k[s] = 0xFF; k[s + 1] = 0x15;   /* call [rip + iat slot i] */
         rel32(s + 2, slots + 8 * i);
         k[s + 6] = 0xE9;                /* jmp done: inside the function, so no unwinder takes it for an epilog */
         rel32(s + 7, code + KB_NT_DONE);
     }
     memcpy(k + KB_NT_DONE, kb_ntcall_tail, sizeof kb_ntcall_tail);
 #else
-    (void)raise_rva; (void)data_rva;
+    (void)raise_rva; (void)iat_rva;
     static const uint8_t code[] = { 0x55, 0x89, 0xE5, 0xC9, 0xC2, 0x10, 0x00 };   /* push ebp; mov ebp,esp; leave; ret $16 */
     memcpy(at, code, sizeof(code));
     memcpy(at + KB_RAISE_NTCALL_OFF, kb_ntcall_code, KB_NTCALL_LEN);
@@ -3188,7 +3302,11 @@ bool tt_builtin_image_file(const char *lname, std::vector<uint8_t> &out)
         if (L.reloc_rva) patch_reloc_header(b, reloc_bytes);
         if (L.nt_body) nt_body_code32(b + L.nt_body_rva, (uint32_t)image_base, L.data_rva + NT_DATA_PTRS_OFF);
 #endif
-        if (L.raise) raise_page_code(b + L.raise_rva, L.raise_rva, L.data_rva);
+#ifdef __x86_64__
+        if (L.raise) raise_page_code(b + L.raise_rva, L.raise_rva, L.kb_imp_rva + KB_IMP_IAT_OFF);
+#else
+        if (L.raise) raise_page_code(b + L.raise_rva, L.raise_rva, 0u);
+#endif
         if (L.u32_data) u32_kcb_code(b + L.u32_kcb_rva);
     }
     if (!rsrc.empty()) memcpy(b + L.rsrc_rva, rsrc.data(), rsrc.size());
@@ -3234,12 +3352,25 @@ void tt_builtin_file_back_base_dlls(void)
         if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || (size_t)st.st_size != L.size) { close(fd); continue; }
         /* The file may be another runtime's or stale (write_image failed, kept or renamed one in between): its thunks
          * would jump through this table's wrong slots. Compare everything mapped but page 0 (restored from memory below)
-         * and map this same fd: write_image only renames, so what was compared is what gets mapped. */
+         * and kernelbase's snapped read-only .rdata IAT slots (disk holds ILT RVAs, memory holds resolved ntdll VAs),
+         * then map this same fd: write_image only renames, so what was compared is what gets mapped. */
+        uint64_t saved_iat[KB_NT_SLOTS + 1] = {};
+        const uint32_t iat_lo = L.kb_imp_rva ? (L.kb_imp_rva + KB_IMP_IAT_OFF) : 0u;
+        const uint32_t iat_hi = iat_lo ? (iat_lo + (uint32_t)sizeof saved_iat) : 0u;
+        if (iat_lo) memcpy(saved_iat, loc.base + iat_lo, sizeof saved_iat);
         bool same = true;
         static uint8_t buf[0x10000];   /* main PE thread only, once per process */
         for (size_t at = LAZY_TEXT_AT; same && at < map_len; at += sizeof buf) {
             size_t len = std::min(sizeof buf, map_len - at);
-            same = pread_eintr(fd, buf, len, (off_t)at) == (ssize_t)len && !memcmp(buf, loc.base + at, len);
+            if (pread_eintr(fd, buf, len, (off_t)at) != (ssize_t)len) { same = false; break; }
+            if (iat_lo && at < iat_hi && at + len > iat_lo) {
+                size_t s0 = std::max(at, (size_t)iat_lo) - at;
+                size_t s1 = std::min(at + len, (size_t)iat_hi) - at;
+                same = (!s0 || !memcmp(buf, loc.base + at, s0)) &&
+                       (s1 == len || !memcmp(buf + s1, loc.base + at + s1, len - s1));
+            } else {
+                same = !memcmp(buf, loc.base + at, len);
+            }
         }
         if (!same) {
             static bool told;
@@ -3264,7 +3395,12 @@ void tt_builtin_file_back_base_dlls(void)
             tt_log("file-back %s from %s failed: %s\n", loc.name, path, strerror(e));
             continue;
         }
-        /* Restore page 0 (live ImageBase) and drop execute permission from headers, .rdata, .pdata and .rsrc. */
+        /* Restore kernelbase's snapped .rdata IAT (COW on one page), page 0 (live ImageBase), and drop execute from non-.text. */
+        if (iat_lo) {
+            uint8_t *iat_pg = loc.base + (iat_lo & ~0xFFFu);
+            if (mprotect(iat_pg, 0x1000, PROT_READ | PROT_WRITE) == 0)
+                memcpy(loc.base + iat_lo, saved_iat, sizeof saved_iat);
+        }
         if (mprotect(loc.base, 0x1000, PROT_READ | PROT_WRITE) == 0) memcpy(loc.base, hdr, sizeof hdr);
         mprotect(loc.base, 0x1000, PROT_READ);
         if (map_len > L.dir_rva) mprotect(loc.base + L.dir_rva, map_len - L.dir_rva, PROT_READ);
@@ -3792,9 +3928,18 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             uint8_t *at = m->base + L.raise_rva;
             mprotect(at, 0x1000, PROT_READ | PROT_WRITE);
 #ifdef __x86_64__
-            mprotect(m->base + L.data_rva, 0x1000, PROT_READ | PROT_WRITE);   /* kb_ntcall's import slots, zero until claimed */
+            /* Resolve kernelbase's ntdll.dll IAT targets now (locks allowed; ntdll is loaded first) so
+             * lazy_dir_build can snap the read-only .rdata IAT lock-free even inside a page-fault handler. */
+            if (tt_module *nt = tt::with_module_by_name("ntdll", [](tt_module *nm) { return nm && nm->builtin ? nm : nullptr; })) {
+                for (uint32_t i = 0; i < KB_NT_SLOTS; i++) {
+                    if (void *fn = tt_get_proc_address(nt, kb_nt_imports[i], 0))
+                        __atomic_store_n(&kb_iat_resolved[i], fn, __ATOMIC_RELEASE);
+                }
+            }
+            raise_page_code(at, L.raise_rva, L.kb_imp_rva + KB_IMP_IAT_OFF);
+#else
+            raise_page_code(at, L.raise_rva, 0u);
 #endif
-            raise_page_code(at, L.raise_rva, L.data_rva);
             pe_sum_at(disk_sum, L.raise_rva, at, 0x1000);
             mprotect(at, 0x1000, PROT_READ | PROT_EXEC);
 #ifdef __x86_64__
@@ -4956,7 +5101,10 @@ static bool relay_alloc_slot(size_t slot_size, relay_slot *out)
     size_t page = (size_t)sysconf(_SC_PAGESIZE);
     if (!relay_no_memfd && (!relay_pool || relay_used + slot_size > relay_cap)) {
         size_t cap = 1 << 20;
-        int fd = memfd_create("titania-relay", MFD_CLOEXEC | MFD_NOEXEC_SEAL);
+#ifndef MFD_EXEC
+#define MFD_EXEC 0x0010U
+#endif
+        int fd = memfd_create("titania-relay", MFD_CLOEXEC | MFD_EXEC);
         if (fd < 0 && errno == EINVAL) fd = memfd_create("titania-relay", MFD_CLOEXEC);
         void *x = MAP_FAILED;
         /* Reserve 1 MiB virtual pool with ftruncate; commit pages lazily via tt_fd_fill below. */

@@ -1023,14 +1023,18 @@ static void __attribute__((noreturn)) restore_context(CONTEXT *ctx, EXCEPTION_RE
          * walks went on into dead contexts ("target frame not found"). */
         uint8_t *teb = tt_teb();
         uintptr_t lo = *(uintptr_t *)(teb + TEB_DeallocationStack), hi = *(uintptr_t *)(teb + TEB_StackBase), sp = (uintptr_t)safe_ctx.Rsp;
-        uintptr_t slo = 0, shi = 0;
+        uintptr_t slo = 0, shi = 0, nlo = 0, nhi = 0;
         bool has_sys = tt_syscall_stack_bounds(&slo, &shi);
+        bool has_ntb = tt_ntb_stack_bounds(&nlo, &nhi);
         if (has_sys && sp >= slo && sp <= shi) {
             while (ddepth > 0 && (uintptr_t)dstack_ctx(ddepth - 1) >= slo && (uintptr_t)dstack_ctx(ddepth - 1) < sp) ddepth--;
+        } else if (has_ntb && sp >= nlo && sp <= nhi) {
+            while (ddepth > 0 && (uintptr_t)dstack_ctx(ddepth - 1) >= nlo && (uintptr_t)dstack_ctx(ddepth - 1) < sp) ddepth--;
         } else if (lo && hi && sp > lo && sp <= hi) {
             while (ddepth > 0) {
                 uintptr_t dc = (uintptr_t)dstack_ctx(ddepth - 1);
-                if ((dc >= lo && dc < sp) || (has_sys && dc >= slo && dc <= shi)) ddepth--;
+                if ((dc >= lo && dc < sp) || (has_sys && dc >= slo && dc <= shi) ||
+                    (has_ntb && dc >= nlo && dc < tt_ntb_stack_cur)) ddepth--;
                 else break;
             }
         }
@@ -1217,7 +1221,7 @@ static __thread bool top_filter_unhandled;    /* entered via unhandled() dispatc
  * call deeper on the stack, which includes most real crashes) */
 static bool on_this_stack(uintptr_t a)
 {
-    if (tt_syscall_on_stack(a)) return true;
+    if (tt_syscall_on_stack(a) || tt_ntb_on_stack(a)) return true;
     uintptr_t lo = *(uintptr_t *)(tt_teb() + TEB_DeallocationStack), hi = *(uintptr_t *)(tt_teb() + TEB_StackBase);
     return !lo || !hi || (a >= lo && a < hi);
 }
@@ -1231,14 +1235,19 @@ static size_t walk_limit(void)
 static bool frame_left(uintptr_t a, uintptr_t sp)
 {
     uintptr_t lo = *(uintptr_t *)(tt_teb() + TEB_DeallocationStack), hi = *(uintptr_t *)(tt_teb() + TEB_StackBase);
-    uintptr_t slo = 0, shi = 0;
+    uintptr_t slo = 0, shi = 0, nlo = 0, nhi = 0;
     bool has_sys = tt_syscall_stack_bounds(&slo, &shi);
+    bool has_ntb = tt_ntb_stack_bounds(&nlo, &nhi);
     if (has_sys && sp >= slo && sp <= shi)
         return a >= slo && a <= shi && a < sp;
+    if (has_ntb && sp >= nlo && sp <= nhi)
+        return a >= nlo && a <= nhi && a < sp;
     if (lo && hi && !(sp >= lo && sp <= hi))
         return false;   /* cross-stack target (another fiber) */
     if (has_sys && a >= slo && a <= shi)
         return true;    /* unwinding from SYSSTACK back to guest stack */
+    if (has_ntb && a >= nlo && a <= nhi)
+        return a < tt_ntb_stack_cur;   /* only unwound bridge frames; outer live bridge frames stay above tt_ntb_stack_cur */
     return (!lo || !hi || (a >= lo && a < hi)) && a < sp;
 }
 /* tt_seh_guard's catch frames (innermost first): where a phase-1 walk reaches host code inside a guarded call, the
@@ -1310,6 +1319,20 @@ void veh_call_stack::leave(uintptr_t sp, bool pushed, veh *head, veh *v, uint64_
 }
 extern "C" void tt_seh_frames_left(uintptr_t sp)
 {
+    /* tt_ntb_bridge host frames left (exception or longjmp out of a hook/export): pop FIRST so
+     * tt_ntb_stack_cur reflects the exact floor of still-live host frames for frame_left() below. */
+    uintptr_t nlo = 0, nhi = 0;
+    bool has_ntb = tt_ntb_stack_bounds(&nlo, &nhi);
+    bool on_ntb_target = has_ntb && sp >= nlo && sp <= nhi;
+    while (tt_ntb_host_rec) {
+        uintptr_t gf = (uintptr_t)tt_ntb_host_rec->guest_rec;
+        uintptr_t hf = (uintptr_t)tt_ntb_host_rec;
+        bool left = on_ntb_target ? (hf >= nlo && hf <= nhi && hf < sp) : (gf ? frame_left(gf, sp) : frame_left(hf, sp));
+        if (!left) break;
+        tt_ntb_frame = tt_ntb_host_rec->prev_ntb_frame;
+        tt_ntb_stack_cur = tt_ntb_host_rec->prev_stack_cur;
+        tt_ntb_host_rec = tt_ntb_host_rec->prev_host;
+    }
     unwind_locks_drop(sp);
     tt_unix_call_unwind(sp, frame_left);
     if (tt_heap_noser && frame_left(tt_heap_noser, sp)) tt_heap_noser = 0;
@@ -1319,8 +1342,6 @@ extern "C" void tt_seh_frames_left(uintptr_t sp)
     while (guard_top && frame_left(guard_top->sp, sp)) guard_top = guard_top->prev;
     veh_calls.unwind(sp);
     if (nt_continue_apc_ctx && frame_left((uintptr_t)nt_continue_apc_ctx, sp)) nt_continue_apc_ctx = NULL;
-    /* tt_ntb_bridge records of the frames left (an exception out of a hook, a longjmp out of the export) */
-    for (uintptr_t f; (f = (uintptr_t)tt_ntb_frame & ~(uintptr_t)1) && frame_left(f, sp);) tt_ntb_frame = *(void **)(f + TT_NTB_PREV);
     tt_syscall_stack_unwind(sp);
     tt_thread *t = tt_current();
     if (__builtin_expect(__atomic_load_n(&t->wait_q, __ATOMIC_RELAXED) != NULL, 0)) tt_wait_unwound(t, sp);
@@ -3301,6 +3322,10 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     if (tt_syscall_on_stack((uintptr_t)rsp) && (uintptr_t)ff >= 256u) {
         uintptr_t nxt = ((uintptr_t)ff - 256u) & ~(uintptr_t)15u;
         if (nxt >= tt_sys_stack_lo && nxt < tt_sys_stack_cur) tt_sys_stack_cur = nxt;
+    }
+    if (tt_ntb_on_stack((uintptr_t)rsp) && (uintptr_t)ff >= 256u) {
+        uintptr_t nxt = ((uintptr_t)ff - 256u) & ~(uintptr_t)15u;
+        if (nxt >= tt_ntb_stack_lo && nxt < tt_ntb_stack_cur) tt_ntb_stack_cur = nxt;
     }
     memset(&ff->rec, 0, sizeof ff->rec);
     ucontext_to_context(uc, &ff->ctx);

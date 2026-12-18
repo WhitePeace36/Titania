@@ -2327,11 +2327,13 @@ extern "C" void tt_wait_unwound(tt_thread *t, uintptr_t sp)
     if (!teb) return;
 #ifdef __x86_64__
     uintptr_t lo = *(uintptr_t *)(teb + TEB_DeallocationStack), hi = *(uintptr_t *)(teb + TEB_StackBase);
-    uintptr_t slo = 0, shi = 0;
+    uintptr_t slo = 0, shi = 0, nlo = 0, nhi = 0;
     bool has_sys = tt_syscall_stack_bounds(&slo, &shi);
+    bool has_ntb = tt_ntb_stack_bounds(&nlo, &nhi);
     bool on_sys = has_sys && sp >= slo && sp <= shi;
+    bool on_ntb = has_ntb && sp >= nlo && sp <= nhi;
     bool on_guest = (!lo || !hi || (sp >= lo && sp <= hi));
-    if (!on_sys && !on_guest) return;   /* cross-stack target (another fiber/stack) */
+    if (!on_sys && !on_ntb && !on_guest) return;   /* cross-stack target (another fiber/stack) */
 #else
     uintptr_t lo = *(uintptr_t *)(teb + TEB_DeallocationStack), hi = *(uintptr_t *)(teb + TEB_StackBase);
     if (lo && hi && !(sp >= lo && sp <= hi)) return;   /* cross-stack target (another fiber/stack) */
@@ -2342,7 +2344,10 @@ extern "C" void tt_wait_unwound(tt_thread *t, uintptr_t sp)
 #ifdef __x86_64__
         bool drop = on_sys
             ? (qa >= slo && qa <= shi && qa < sp)
-            : ((has_sys && qa >= slo && qa <= shi) || ((!lo || !hi || (qa >= lo && qa < hi)) && qa < sp));
+            : on_ntb
+            ? (qa >= nlo && qa <= nhi && qa < sp)
+            : ((has_sys && qa >= slo && qa <= shi) || (has_ntb && qa >= nlo && qa < tt_ntb_stack_cur) ||
+               ((!lo || !hi || (qa >= lo && qa < hi)) && qa < sp));
         if (!drop) break;
 #else
         if (lo && hi && !(qa >= lo && qa < hi)) break;   /* another fiber's stack */

@@ -67,6 +67,7 @@ typedef struct { PE_ULONG_PTR StartAddressOfRawData, EndAddressOfRawData, Addres
 #define DIR_EXCEPTION 3
 #define DIR_BASERELOC 5
 #define DIR_TLS 9
+#define DIR_IAT 12
 #define SCN_MEM_EXECUTE 0x20000000
 #define SCN_MEM_READ    0x40000000
 #define SCN_MEM_WRITE   0x80000000

@@ -794,6 +794,13 @@ static void thread_free_memory(tt_thread *t)
         t->owned_stack = NULL;
         t->owned_stack_size = 0;
     }
+#ifdef __x86_64__
+    if (t->ntb_stack) {
+        syscall(SYS_munmap, t->ntb_stack, t->ntb_stack_size);
+        t->ntb_stack = NULL;
+        t->ntb_stack_size = 0;
+    }
+#endif
     dead_lock_enter();
     if (block_pool_n < (int)(sizeof block_pool / sizeof block_pool[0])) { block_pool[block_pool_n++] = blk; blk = NULL; }
     dead_lock_leave();

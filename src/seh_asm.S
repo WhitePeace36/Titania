@@ -479,11 +479,13 @@ SEH_PASS tt__lsearch
 SEH_PASS tt__lsearch_s
 
 /* tt_ntb_bridge: a Win32 export that may call a program's hook on an ntdll export (nt_hook_call.h TT_NT_BRIDGE: only
- * while ntdll is patched) runs its implementation (%rax) under a record of the Win32 caller's non-volatile registers,
- * pushed right below its return address in the layout of kernelbase's kb_ntcall frame (loader.cpp): xmm6-15 at +0,
- * the previous tt_ntb_frame at +0xa0, r15..rbp at +0xa8, the return address at +0xe8. kb_ntcall points rbp at it,
- * so the hook's .pdata walk goes hook -> kernelbase -> the caller, no host frame between (ARC Raiders' runtime.dll
- * failed fast on Titania's frames under its NtCreateFile hook). Up to 8 arguments; the return value in rax. */
+ * while ntdll is patched) saves the Win32 caller's non-volatile registers on the guest stack right below its return
+ * address in the layout of kernelbase's kb_ntcall frame (loader.cpp): xmm6-15 at +0, zero pad at +0xa0 (ZERO host or
+ * internal pointers on the guest stack), r15..rbp at +0xa8, return address at +0xe8; then switches %rsp to the
+ * per-thread host bridge stack (tt_ntb_stack_cur, lazily allocated via tt_ntb_stack_ensure) to run the C++
+ * implementation (%rax). When tt_hooked_nt calls kb_ntcall, kb_ntcall switches %rsp back to the guest stack right
+ * below the zeroed 0x180-byte guest scratch area [(rec & -16) - 0x1e0 .. rec), so the hook sees zero host ELF frames
+ * anywhere on the guest stack and its .pdata walk goes hook -> kernelbase -> Win32 caller. Up to 8 args; return in rax. */
     .globl tt_ntb_bridge
     .type tt_ntb_bridge, @function
 tt_ntb_bridge:
@@ -524,12 +526,85 @@ tt_ntb_bridge:
     movups %xmm13, 0x70(%rsp)
     movups %xmm14, 0x80(%rsp)
     movups %xmm15, 0x90(%rsp)
-    movq %rsp, %rbx
+    movq $0, 0xa0(%rsp)                 /* keep +0xa0 zero: no host/internal pointers on guest stack */
+    movq %rsp, %rbx                     /* %rbx = guest rec (preserved across ms_abi call) */
     .cfi_def_cfa_register %rbx
+    /* If already running on the host bridge stack (internal bridged call), stay on it */
+    movq %fs:tt_ntb_stack_lo@tpoff, %r10
+    testq %r10, %r10
+    jz .Lntb_alloc_stack
+    cmpq %r10, %rbx
+    jb .Lntb_check_room
+    cmpq %fs:tt_ntb_stack_top@tpoff, %rbx
+    jbe .Lntb_fallback
+.Lntb_check_room:
+    movq %fs:tt_ntb_stack_cur@tpoff, %r11
+    addq $0x4000, %r10
+    cmpq %r10, %r11
+    jb .Lntb_fallback
+    jmp .Lntb_use_host
+.Lntb_alloc_stack:
+    /* Cold path (once per thread): lazily allocate the guard-bounded host bridge stack */
+    andq $-16, %rsp
+    subq $0x30, %rsp
+    movq %rax, 0x00(%rsp)
+    movq %rcx, 0x08(%rsp)
+    movq %rdx, 0x10(%rsp)
+    movq %r8,  0x18(%rsp)
+    movq %r9,  0x20(%rsp)
+    call tt_ntb_stack_ensure
+    movq %rax, %r11
+    movq 0x00(%rsp), %rax
+    movq 0x08(%rsp), %rcx
+    movq 0x10(%rsp), %rdx
+    movq 0x18(%rsp), %r8
+    movq 0x20(%rsp), %r9
+    movq %rbx, %rsp
+    testq %r11, %r11
+    jz .Lntb_fallback
+.Lntb_use_host:
+    /* Switch %rsp to host bridge stack (%r11, 16-byte aligned) and build tt_ntb_host_frame at %r12 */
+    movq %r11, %rsp
+    subq $0x30, %rsp
+    movq %rsp, %r12
     movq %fs:tt_ntb_frame@tpoff, %r10
-    movq %r10, 0xa0(%rbx)
+    movq %r10, 0x00(%r12)               /* prev_ntb_frame */
+    movq %r11, 0x08(%r12)               /* prev_stack_cur */
+    movq %fs:tt_ntb_host_rec@tpoff, %r10
+    movq %r10, 0x10(%r12)               /* prev_host */
+    movq %rbx, 0x18(%r12)               /* guest_rec */
+    movq $0,   0x20(%r12)               /* scratch_off = 0 */
+    movq $0,   0x28(%r12)
     movq %rbx, %fs:tt_ntb_frame@tpoff
-    andq $-16, %rsp                    /* Windows callers do not guarantee alignment */
+    movq %r12, %fs:tt_ntb_host_rec@tpoff
+    /* Zero [(%rbx & -16) - 0x1e0 .. %rbx) on guest stack (0x180 guest scratch + 0x60 kb_ntcall args/shadow)
+     * so zero stale host ELF return addresses from earlier non-bridged calls remain on the guest stack. */
+    movq %rbx, %r13
+    andq $-16, %r13
+    subq $0x1e0, %r13
+    xorl %r14d, %r14d
+1:  movq %r14, (%r13)
+    addq $8, %r13
+    cmpq %rbx, %r13
+    jb 1b
+    jmp .Lntb_call
+.Lntb_fallback:
+    andq $-16, %rsp
+    subq $0x30, %rsp
+    movq %rsp, %r12
+    movq %fs:tt_ntb_frame@tpoff, %r10
+    movq %r10, 0x00(%r12)
+    movq %fs:tt_ntb_stack_cur@tpoff, %r11
+    movq %r11, 0x08(%r12)
+    movq %fs:tt_ntb_host_rec@tpoff, %r11
+    movq %r11, 0x10(%r12)
+    /* Keep outer guest_rec if already on host bridge stack; else record %rbx as guest_rec */
+    andq $-2, %r10
+    movq %r10, 0x18(%r12)
+    movq $0,   0x20(%r12)
+    movq $0,   0x28(%r12)
+    movq %r12, %fs:tt_ntb_host_rec@tpoff
+.Lntb_call:
     subq $0x40, %rsp                   /* home, arguments 5-8 (the caller's, past its home area at +0xf0) */
     movq 0x110(%rbx), %r10
     movq %r10, 0x20(%rsp)
@@ -539,13 +614,27 @@ tt_ntb_bridge:
     movq %r10, 0x30(%rsp)
     movq 0x128(%rbx), %r10
     movq %r10, 0x38(%rsp)
-    call *%rax                         /* ms_abi: keeps rbx and xmm6-15 */
+    call *%rax                         /* ms_abi: keeps rbx, r12, and xmm6-15 */
     .globl tt_ntb_bridge_ret
 tt_ntb_bridge_ret:
-    movq 0xa0(%rbx), %r10
+    movq 0x00(%r12), %r10
     movq %r10, %fs:tt_ntb_frame@tpoff
+    movq 0x08(%r12), %r10
+    movq %r10, %fs:tt_ntb_stack_cur@tpoff
+    movq 0x10(%r12), %r10
+    movq %r10, %fs:tt_ntb_host_rec@tpoff
     movq %rbx, %rsp
     .cfi_def_cfa_register %rsp
+    movups 0x00(%rsp), %xmm6
+    movups 0x10(%rsp), %xmm7
+    movups 0x20(%rsp), %xmm8
+    movups 0x30(%rsp), %xmm9
+    movups 0x40(%rsp), %xmm10
+    movups 0x50(%rsp), %xmm11
+    movups 0x60(%rsp), %xmm12
+    movups 0x70(%rsp), %xmm13
+    movups 0x80(%rsp), %xmm14
+    movups 0x90(%rsp), %xmm15
     addq $0xa8, %rsp
     .cfi_adjust_cfa_offset -0xa8
     popq %r15

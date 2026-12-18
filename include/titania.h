@@ -655,6 +655,10 @@ typedef struct tt_thread {
     void *stack_base, *stack_limit;
     void *owned_stack;              /* 32-bit non-LAA explicit pthread_attr_setstack allocation (process.cpp) */
     size_t owned_stack_size;
+#ifdef __x86_64__
+    void *ntb_stack;                /* lazy per-thread host bridge stack (guard + 256 KiB, loader.cpp) */
+    size_t ntb_stack_size;
+#endif
     struct tt_msgq *msgq;           /* user32 message queue (lazily created) */
     uint32_t alert_word;            /* NtAlertThreadByThreadId (futex; ntdll_obj.cpp) */
     uint32_t user_alerted;          /* KTHREAD.Alerted[UserMode]: NtAlertResumeThread / NtTestAlert / alertable waits */
@@ -2695,15 +2699,33 @@ inline FnPtr builtin_fn(void *&cache, const char *dll, const char *sym) noexcept
     return reinterpret_cast<FnPtr>(f);
 }
 
-/* Guest-addressable scratch (< tt_probe_user_max()): uses stack on guest threads, tt_heap_alloc fallback on host stacks. */
+#ifdef __x86_64__
+extern "C" void *tt_ntb_guest_scratch(size_t sz, size_t align);   /* loader.cpp: guest-stack scratch inside tt_ntb_bridge */
+extern "C" bool tt_ntb_on_stack_fn(uintptr_t sp);                 /* loader.cpp: sp is on host bridge stack */
+extern bool tt_syscall_on_stack(uintptr_t sp);                    /* syscall.cpp: sp is on host syscall stack */
+#endif
+
+/* Guest-addressable scratch (< tt_probe_user_max()): uses tt_ntb_bridge's guest-stack scratch when
+ * running on the host bridge stack, local stack on guest threads, and tt_heap_alloc fallback otherwise. */
 template <typename T>
 struct GuestScratch {
     T local;
     T *ptr;
     bool heap;
     GuestScratch() noexcept : local{}, ptr(&local), heap(false) {
+#ifdef __x86_64__
+        if (void *gs = tt_ntb_guest_scratch(sizeof(T), alignof(T))) {
+            ptr = (T *)gs;
+            return;
+        }
+#endif
         uintptr_t umax = tt_probe_user_max();
-        if ((uintptr_t)ptr > umax || umax - (uintptr_t)ptr < sizeof(T) - 1u) {
+        uintptr_t p = (uintptr_t)ptr;
+        bool on_host = false;
+#ifdef __x86_64__
+        on_host = tt_ntb_on_stack_fn(p) || tt_syscall_on_stack(p);
+#endif
+        if (on_host || p > umax || umax - p < sizeof(T) - 1u) {
             ptr = (T *)tt_heap_alloc(sizeof(T), true);
             heap = (ptr != nullptr);
         }

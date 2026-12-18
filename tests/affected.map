@@ -3412,3 +3412,11 @@ src/ws2_32.cpp            ^(sockets|sockasync|sockext|wave_1120_cpython_reactos_
 src/ws2_32_sock.cpp       ^(sockets|sockasync|sockext|wave_841|wave_1120_cpython_reactos_pipe_async_vol)\b
 src/ntdll_thread.cpp      ^(threads|wave_1120_cpython_reactos_pipe_async_vol)\b
 src/builtin_programs.cpp  ^(builtinprog|wave_1120_cpython_reactos_pipe_async_vol)\b
+# wave_1124: ARC Raiders runtime.dll: host bridge stack for tt_ntb_bridge, guest-stack scratch, read-only .rdata IMPORT+IAT on kernelbase.dll
+tests/wave_1124_arc_ntcall_guest_stack_iat.c ^wave_1124_arc_ntcall_guest_stack_iat\b
+src/seh_asm.S             ^(wave_1050_kb_hook_trampoline|wave_1124_arc_ntcall_guest_stack_iat)\b
+src/nt_hook_call.h        ^(wave_1050_kb_hook_trampoline|wave_1124_arc_ntcall_guest_stack_iat)\b
+src/loader.cpp            ^(wave_1050_kb_hook_trampoline|wave_1124_arc_ntcall_guest_stack_iat)\b
+src/seh.cpp               ^(wave_1050_kb_hook_trampoline|wave_1124_arc_ntcall_guest_stack_iat)\b
+src/fiber.cpp             ^(fiber|wave_1124_arc_ntcall_guest_stack_iat)\b
+src/process.cpp           ^(process|threads|wave_1124_arc_ntcall_guest_stack_iat)\b
