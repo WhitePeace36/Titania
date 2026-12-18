@@ -613,7 +613,7 @@ static void test_fwpuclnt(void)
     FWPM_SESSION0 bad_sess = { 0 };
     bad_sess.flags = 0x80000000u;
     CHECK(p_FwpmEngineOpen0(NULL, RPC_C_AUTHN_WINNT, NULL, &bad_sess, &eng) == (DWORD)FWP_E_INVALID_FLAGS);
-    CHECK(p_FwpmEngineClose0(NULL) == (DWORD)FWP_E_INVALID_PARAMETER);
+    CHECK(p_FwpmEngineClose0(NULL) == ERROR_SUCCESS);
     CHECK(p_FwpmEngineClose0((HANDLE)(ULONG_PTR)0x1234) == (DWORD)FWP_E_INVALID_PARAMETER);
 
     CHECK(p_FwpmEngineOpen0(NULL, RPC_C_AUTHN_WINNT, NULL, NULL, &eng) == ERROR_SUCCESS && eng != NULL);
@@ -670,14 +670,18 @@ static void test_fwpuclnt(void)
         CHECK(p_out == NULL);
     }
 
-    /* Providers enum */
+    /* Providers enum (built-in providers + added kProvKey) */
     {
         HANDLE penum = NULL;
         CHECK(p_FwpmProviderCreateEnumHandle0(eng, NULL, &penum) == ERROR_SUCCESS && penum);
         if (penum) {
             FWPM_PROVIDER0 **pb = NULL; UINT32 got = 0;
-            CHECK(p_FwpmProviderEnum0(eng, penum, 8, &pb, &got) == ERROR_SUCCESS && got == 1 && pb);
-            if (pb && got == 1) CHECK(IsEqualGUID(&pb[0]->providerKey, &kProvKey));
+            CHECK(p_FwpmProviderEnum0(eng, penum, 8, &pb, &got) == ERROR_SUCCESS && got >= 2 && pb);
+            int found_ours = 0;
+            for (UINT32 pi = 0; pb && pi < got; pi++) {
+                if (IsEqualGUID(&pb[pi]->providerKey, &kProvKey)) found_ours = 1;
+            }
+            CHECK(found_ours);
             p_FwpmFreeMemory0((void **)&pb);
             CHECK(p_FwpmProviderDestroyEnumHandle0(eng, penum) == ERROR_SUCCESS);
         }

@@ -3999,3 +3999,7 @@ src/eat_grouped_sat.cpp   ^(eat_sparse_grouped_472|wave_1164_p1_p2_final_tail|wa
 tests/wave_1185_dcomp_effects_100.c ^wave_1185_dcomp_effects_100\b
 src/dcomp.cpp             ^(dcomp|p2_ui_435|wave_1144_sweep96_asn1_etw_dcomp|wave_1185_dcomp_effects_100)\b
 src/dcomp_effects.inc     ^(dcomp|wave_1185_dcomp_effects_100)\b
+# wave_1190: Sweep100 D1 fwpuclnt + D2 apphelp Win11 26100 parity
+tests/wave_1190_s100_fwpuclnt_apphelp.c ^wave_1190_s100_fwpuclnt_apphelp\b
+src/fwpuclnt.cpp          ^(qwave|wintrust_cryptnet|p1_stub_zero_ndrmarshal_493|wave_1190_s100_fwpuclnt_apphelp)\b
+src/apphelp.cpp           ^(licensing|wave_857|wave_859b|wave_876|wave_1190_s100_fwpuclnt_apphelp)\b

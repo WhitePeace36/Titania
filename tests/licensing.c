@@ -14,6 +14,7 @@
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <setjmp.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -23,6 +24,19 @@ static int fails;
 #define CHECK(c) do { \
     if (!(c)) { printf("FAIL %s:%d: %s (err=%lu)\n", __FILE__, __LINE__, #c, GetLastError()); fails++; } \
 } while (0)
+
+static jmp_buf g_lic_jmp;
+static volatile int g_lic_armed = 0;
+static volatile DWORD g_lic_exc = 0;
+static LONG CALLBACK lic_veh(EXCEPTION_POINTERS *ep)
+{
+    if (g_lic_armed) {
+        g_lic_exc = ep->ExceptionRecord->ExceptionCode;
+        g_lic_armed = 0;
+        longjmp(g_lic_jmp, 1);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
 
 /* ---- ABI structs & constants ---- */
 
@@ -943,8 +957,19 @@ static void test_apphelp(void *bad)
     memcpy(&flags, uflags + 1, sizeof(ULONGLONG));
     CHECK(flags == 0);
 
-    SetLastError(0);
-    CHECK(pCheckShell(NULL, FALSE, &flags) == FALSE && GetLastError() == ERROR_INVALID_PARAMETER);
+    /* Win11 26100: ApphelpCheckShellObject(NULL, ...) dereferences clsid -> AV (0xC0000005) */
+    {
+        PVOID veh = AddVectoredExceptionHandler(1, lic_veh);
+        g_lic_exc = 0;
+        if (setjmp(g_lic_jmp) == 0) {
+            g_lic_armed = 1;
+            volatile BOOL r = pCheckShell(NULL, FALSE, &flags);
+            (void)r;
+            g_lic_armed = 0;
+        }
+        if (veh) RemoveVectoredExceptionHandler(veh);
+        CHECK(g_lic_exc == 0xC0000005u);
+    }
     SetLastError(0);
     CHECK(pCheckShell((const GUID *)bad, FALSE, &flags) == FALSE && GetLastError() == ERROR_NOACCESS);
     SetLastError(0);
@@ -1610,7 +1635,7 @@ static void test_apphelp(void *bad)
                     DB_INFORMATION_T dbi;
                     memset(&dbi, 0xCC, sizeof(dbi));
                     CHECK(pGetDbInfo(rdb, &dbi) == TRUE);
-                    CHECK(dbi.dwMajor == 2 && dbi.dwMinor == 1);
+                    CHECK(dbi.dwMajor == 3 && dbi.dwMinor == 0);
                     CHECK(memcmp(&dbi.guidDB, &WINDOWS_APP_ID_, sizeof(GUID)) == 0);
                     CHECK(dbi.pszDescription != NULL && wcscmp(dbi.pszDescription, L"TitaniaTestDB") == 0);
                     pFreeDbInfo(&dbi);
@@ -1618,7 +1643,7 @@ static void test_apphelp(void *bad)
 
                     memset(&dbi, 0xDD, sizeof(dbi));
                     CHECK(pGetDbInfoByName(sdb_file, &dbi) == TRUE);
-                    CHECK(dbi.dwMajor == 2 && dbi.dwMinor == 1 && dbi.pszDescription != NULL &&
+                    CHECK(dbi.dwMajor == 3 && dbi.dwMinor == 0 && dbi.pszDescription != NULL &&
                           wcscmp(dbi.pszDescription, L"TitaniaTestDB") == 0);
                     pFreeDbInfo(&dbi);
                     CHECK(dbi.pszDescription == NULL);

@@ -60,6 +60,7 @@ constexpr DWORD FWP_E_INCOMPATIBLE_AUTH_METHOD_   = 0x80320030u;
 constexpr DWORD FWP_E_EM_NOT_SUPPORTED_           = 0x80320032u;
 constexpr DWORD FWP_E_PROVIDER_CONTEXT_MISMATCH_  = 0x80320034u;
 constexpr DWORD FWP_E_INVALID_PARAMETER_          = 0x80320035u;
+constexpr DWORD FWP_E_CONNECTIONS_DISABLED_       = 0x80320041u;
 constexpr DWORD ERROR_ACCESS_DENIED_              = 5u;
 constexpr DWORD ERROR_INVALID_ACL_                = 1336u;
 constexpr DWORD ERROR_INVALID_SID_                = 1337u;
@@ -1676,6 +1677,7 @@ struct ProviderRec {
     std::u16string name, desc, service_name;
     UINT32 flags = 0;
     std::vector<uint8_t> provider_data;
+    bool builtin = false;
     SecurityDescRec sd = default_security_desc();
     HANDLE owner_session = nullptr; /* non-null if added in dynamic session */
 };
@@ -2068,6 +2070,21 @@ struct FwpEngine {
 
     FwpEngine()
     {
+        /* Built-in standard Windows WFP providers */
+        auto add_provider = [&](const GUID &g, const char16_t *nm, const char16_t *ds, const char16_t *svc) {
+            ProviderRec p;
+            p.key = g; p.has_name = true; p.name = nm;
+            p.has_desc = true; p.desc = ds;
+            if (svc) { p.has_svc = true; p.service_name = svc; }
+            p.flags = FWPM_PROVIDER_FLAG_PERSISTENT_;
+            p.builtin = true;
+            db.providers.push_back(std::move(p));
+        };
+        static constexpr GUID kProvTcpIp = { 0x1bebc969, 0x61a5, 0x4732, { 0xa1, 0x77, 0x84, 0x7a, 0x08, 0x17, 0x86, 0x2a } };
+        static constexpr GUID kProvMpsSvc = { 0xdecc16ca, 0x3f33, 0x4346, { 0xbe, 0x1e, 0x8f, 0xb4, 0xae, 0x0f, 0x3d, 0x62 } };
+        add_provider(kProvTcpIp,  u"Microsoft Corporation", u"Microsoft TCP/IP WFP Provider", nullptr);
+        add_provider(kProvMpsSvc, u"Microsoft Corporation", u"Windows Defender Firewall", u"mpssvc");
+
         /* Built-in universal sublayer */
         SubLayerRec univ;
         univ.key = FWPM_SUBLAYER_UNIVERSAL_GUID;
@@ -2107,6 +2124,7 @@ struct FwpEngine {
         return (HANDLE)next_handle;
     }
 
+    static DWORD invalid_engine_err(HANDLE h) { return h ? FWP_E_INVALID_PARAMETER_ : FWP_E_NULL_POINTER_; }
     SessionRec *find_session_locked(HANDLE h)
     {
         auto it = sessions.find(h);
@@ -2115,7 +2133,7 @@ struct FwpEngine {
     DWORD check_writable_locked(HANDLE h, SessionRec **out_s)
     {
         SessionRec *s = find_session_locked(h);
-        if (!s) return FWP_E_INVALID_PARAMETER_;
+        if (!s) return invalid_engine_err(h);
         if (s->in_txn && s->txn_read_only) return FWP_E_INCOMPATIBLE_TXN_;
         if (active_write_txn && active_write_txn != h) return FWP_E_TXN_IN_PROGRESS_;
         *out_s = s;
@@ -2391,7 +2409,7 @@ DWORD generic_enum_next(HANDLE engineHandle, HANDLE enumHandle, EnumKind expecte
     {
         FwpEngine &eng = engine();
         tt::ScopedLock g(eng.lock);
-        if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
+        if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
         auto it = eng.enums.find(enumHandle);
         if (it == eng.enums.end() || it->second.engine != engineHandle || it->second.kind != expected_kind)
             return FWP_E_INVALID_ENUMERATOR_;
@@ -2408,7 +2426,7 @@ DWORD generic_enum_destroy(HANDLE engineHandle, HANDLE enumHandle, EnumKind expe
     if (!enumHandle) return FWP_E_NULL_POINTER_;
     FwpEngine &eng = engine();
     tt::ScopedLock g(eng.lock);
-    if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
+    if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
     auto it = eng.enums.find(enumHandle);
     if (it == eng.enums.end() || it->second.engine != engineHandle || it->second.kind != expected_kind)
         return FWP_E_INVALID_ENUMERATOR_;
@@ -2425,7 +2443,7 @@ DWORD get_object(HANDLE engineHandle, Out **out, Fn &&find_and_marshal)
     {
         FwpEngine &eng = engine();
         tt::ScopedLock g(eng.lock);
-        if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
+        if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
         if (DWORD err = find_and_marshal(eng, eng.read_db_locked(engineHandle), &res)) return err;
     }
     *out = res;
@@ -2441,7 +2459,7 @@ DWORD create_enum(HANDLE engineHandle, EnumKind kind, HANDLE *enumHandle, Fill &
     {
         FwpEngine &eng = engine();
         tt::ScopedLock g(eng.lock);
-        if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
+        if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
         EnumRec er;
         er.kind = kind;
         er.engine = engineHandle;
@@ -3310,7 +3328,7 @@ DWORD generic_subscribe(HANDLE engineHandle, SubKind kind, UINT32 flags, SubTemp
         FwpEngine &eng = engine();
         tt::ScopedLock g(eng.lock);
         SessionRec *s = eng.find_session_locked(engineHandle);
-        if (!s) return FWP_E_INVALID_PARAMETER_;
+        if (!s) return FwpEngine::invalid_engine_err(engineHandle);
         auto sub = std::make_shared<SubscriptionRec>();
         h = eng.alloc_handle_locked();
         sub->handle = h;
@@ -3332,7 +3350,7 @@ DWORD generic_unsubscribe(HANDLE engineHandle, HANDLE changeHandle, SubKind expe
     if (!changeHandle) return FWP_E_NULL_POINTER_;
     FwpEngine &eng = engine();
     tt::ScopedLock lk(eng.lock);
-    if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
+    if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
     auto it = eng.subs.find(changeHandle);
     if (it == eng.subs.end() || it->second->engine != engineHandle || it->second->kind != expected_kind)
         return FWP_E_NOT_FOUND_;
@@ -3355,7 +3373,7 @@ DWORD generic_subscriptions_get(HANDLE engineHandle, SubKind kind, OutSub ***ent
     {
         FwpEngine &eng = engine();
         tt::ScopedLock g(eng.lock);
-        if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
+        if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
         for (const auto &kv : eng.subs) {
             if (!kv.second->unsubscribed && kv.second->kind == kind)
                 snap.push_back(*kv.second);
@@ -3426,7 +3444,7 @@ static WINAPI DWORD tt_FwpmEngineOpen0(const WCHAR *serverName, UINT32 authnServ
 
 static WINAPI DWORD tt_FwpmEngineClose0(HANDLE engineHandle)
 {
-    if (!engineHandle) return FWP_E_INVALID_PARAMETER_;
+    if (!engineHandle) return 0;
     DbSnapshot dropped;   /* an uncommitted transaction's objects, freed after the lock is released */
     std::vector<DispatchedNotif> notifs;
     {
@@ -3504,7 +3522,7 @@ static WINAPI DWORD tt_FwpmTransactionBegin0(HANDLE engineHandle, UINT32 flags)
     FwpEngine &eng = engine();
     tt::ScopedLock g(eng.lock);
     SessionRec *s = eng.find_session_locked(engineHandle);
-    if (!s) return FWP_E_INVALID_PARAMETER_;
+    if (!s) return FwpEngine::invalid_engine_err(engineHandle);
     if (s->in_txn) return FWP_E_TXN_IN_PROGRESS_;
     if (!(flags & FWPM_TXN_READ_ONLY_) && eng.active_write_txn) return FWP_E_TXN_IN_PROGRESS_;
     s->in_txn = true;
@@ -3525,7 +3543,7 @@ static WINAPI DWORD tt_FwpmTransactionCommit0(HANDLE engineHandle)
         FwpEngine &eng = engine();
         tt::ScopedLock g(eng.lock);
         SessionRec *s = eng.find_session_locked(engineHandle);
-        if (!s) return FWP_E_INVALID_PARAMETER_;
+        if (!s) return FwpEngine::invalid_engine_err(engineHandle);
         if (!s->in_txn) return FWP_E_NO_TXN_IN_PROGRESS_;
         s->in_txn = false;
         s->txn_read_only = false;
@@ -3548,7 +3566,7 @@ static WINAPI DWORD tt_FwpmTransactionAbort0(HANDLE engineHandle)
     FwpEngine &eng = engine();
     tt::ScopedLock g(eng.lock);
     SessionRec *s = eng.find_session_locked(engineHandle);
-    if (!s) return FWP_E_INVALID_PARAMETER_;
+    if (!s) return FwpEngine::invalid_engine_err(engineHandle);
     if (!s->in_txn) return FWP_E_NO_TXN_IN_PROGRESS_;
     if (eng.active_write_txn == engineHandle) {
         dropped = std::move(eng.txn_staging);
@@ -3624,6 +3642,7 @@ static WINAPI DWORD tt_FwpmProviderDeleteByKey0(HANDLE engineHandle, const GUID 
         bool found = false;
         for (auto it = db.providers.begin(); it != db.providers.end(); ++it) {
             if (it->key == k) {
+                if (it->builtin) return FWP_E_BUILTIN_OBJECT_;
                 PendingChange ch = make_provider_change(FWPM_CHANGE_DELETE_, *it);
                 db.providers.erase(it);
                 eng.record_change_locked(engineHandle, ch, notifs);
@@ -4410,7 +4429,7 @@ static WINAPI DWORD tt_FwpmEngineGetOption0(HANDLE engineHandle, UINT32 option, 
     {
         FwpEngine &eng = engine();
         tt::ScopedLock g(eng.lock);
-        if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
+        if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
         cur = eng.engine_options[option];
     }
     FWP_VALUE0_W *out = (FWP_VALUE0_W *)fwp_alloc(sizeof(FWP_VALUE0_W));
@@ -4448,7 +4467,7 @@ static WINAPI DWORD tt_FwpmEngineSetOption0(HANDLE engineHandle, UINT32 option, 
     FwpEngine &eng = engine();
     tt::ScopedLock g(eng.lock);
     SessionRec *s = eng.find_session_locked(engineHandle);
-    if (!s) return FWP_E_INVALID_PARAMETER_;
+    if (!s) return FwpEngine::invalid_engine_err(engineHandle);
     if (s->flags & FWPM_SESSION_FLAG_DYNAMIC_) return FWP_E_DYNAMIC_SESSION_IN_PROGRESS_;
     if (s->in_txn || eng.active_write_txn) return FWP_E_TXN_IN_PROGRESS_;
     eng.engine_options[option] = v.uint32;
@@ -4464,7 +4483,7 @@ static WINAPI DWORD tt_FwpmEngineGetSecurityInfo0(HANDLE engineHandle, UINT32 se
     {
         FwpEngine &eng = engine();
         tt::ScopedLock g(eng.lock);
-        if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
+        if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
         snap = eng.engine_sd;
     }
     SecurityInfoOut res;
@@ -4481,7 +4500,7 @@ static WINAPI DWORD tt_FwpmEngineSetSecurityInfo0(HANDLE engineHandle, UINT32 se
     FwpEngine &eng = engine();
     tt::ScopedLock g(eng.lock);
     SessionRec *s = eng.find_session_locked(engineHandle);
-    if (!s) return FWP_E_INVALID_PARAMETER_;
+    if (!s) return FwpEngine::invalid_engine_err(engineHandle);
     if (s->in_txn || eng.active_write_txn) return FWP_E_TXN_IN_PROGRESS_;
     apply_security_info_patch(eng.engine_sd, patch);
     return 0;
@@ -4495,7 +4514,7 @@ static WINAPI DWORD tt_FwpmNetEventsGetSecurityInfo0(HANDLE engineHandle, UINT32
     {
         FwpEngine &eng = engine();
         tt::ScopedLock g(eng.lock);
-        if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
+        if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
         snap = eng.net_events_sd;
     }
     SecurityInfoOut res;
@@ -4512,7 +4531,7 @@ static WINAPI DWORD tt_FwpmNetEventsSetSecurityInfo0(HANDLE engineHandle, UINT32
     FwpEngine &eng = engine();
     tt::ScopedLock g(eng.lock);
     SessionRec *s = eng.find_session_locked(engineHandle);
-    if (!s) return FWP_E_INVALID_PARAMETER_;
+    if (!s) return FwpEngine::invalid_engine_err(engineHandle);
     if (s->in_txn || eng.active_write_txn) return FWP_E_TXN_IN_PROGRESS_;
     apply_security_info_patch(eng.net_events_sd, patch);
     return 0;
@@ -4528,7 +4547,7 @@ static WINAPI DWORD tt_FwpmCalloutGetSecurityInfoByKey0(HANDLE engineHandle, con
     {
         FwpEngine &eng = engine();
         tt::ScopedLock g(eng.lock);
-        if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
+        if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
         const DbSnapshot &db = eng.read_db_locked(engineHandle);
         bool found = false;
         for (const auto &c : db.callouts) if (c.key == k) { snap = c.sd; found = true; break; }
@@ -4566,7 +4585,7 @@ static WINAPI DWORD tt_FwpmFilterGetSecurityInfoByKey0(HANDLE engineHandle, cons
     {
         FwpEngine &eng = engine();
         tt::ScopedLock g(eng.lock);
-        if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
+        if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
         const DbSnapshot &db = eng.read_db_locked(engineHandle);
         bool found = false;
         for (const auto &f : db.filters) if (f.key == k) { snap = f.sd; found = true; break; }
@@ -4604,7 +4623,7 @@ static WINAPI DWORD tt_FwpmLayerGetSecurityInfoByKey0(HANDLE engineHandle, const
     {
         FwpEngine &eng = engine();
         tt::ScopedLock g(eng.lock);
-        if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
+        if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
         bool found = false;
         for (const auto &l : eng.layers) if (l.key == k) { snap = l.sd; found = true; break; }
         if (!found) return FWP_E_LAYER_NOT_FOUND_;
@@ -4625,7 +4644,7 @@ static WINAPI DWORD tt_FwpmLayerSetSecurityInfoByKey0(HANDLE engineHandle, const
     FwpEngine &eng = engine();
     tt::ScopedLock g(eng.lock);
     SessionRec *s = eng.find_session_locked(engineHandle);
-    if (!s) return FWP_E_INVALID_PARAMETER_;
+    if (!s) return FwpEngine::invalid_engine_err(engineHandle);
     if (s->in_txn || eng.active_write_txn) return FWP_E_TXN_IN_PROGRESS_;
     for (auto &l : eng.layers) if (l.key == k) { apply_security_info_patch(l.sd, patch); return 0; }
     return FWP_E_LAYER_NOT_FOUND_;
@@ -4641,7 +4660,7 @@ static WINAPI DWORD tt_FwpmProviderGetSecurityInfoByKey0(HANDLE engineHandle, co
     {
         FwpEngine &eng = engine();
         tt::ScopedLock g(eng.lock);
-        if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
+        if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
         const DbSnapshot &db = eng.read_db_locked(engineHandle);
         bool found = false;
         for (const auto &p : db.providers) if (p.key == k) { snap = p.sd; found = true; break; }
@@ -4679,7 +4698,7 @@ static WINAPI DWORD tt_FwpmProviderContextGetSecurityInfoByKey0(HANDLE engineHan
     {
         FwpEngine &eng = engine();
         tt::ScopedLock g(eng.lock);
-        if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
+        if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
         const DbSnapshot &db = eng.read_db_locked(engineHandle);
         bool found = false;
         for (const auto &pc : db.provider_contexts) if (pc.key == k) { snap = pc.sd; found = true; break; }
@@ -4717,7 +4736,7 @@ static WINAPI DWORD tt_FwpmSubLayerGetSecurityInfoByKey0(HANDLE engineHandle, co
     {
         FwpEngine &eng = engine();
         tt::ScopedLock g(eng.lock);
-        if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
+        if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
         const DbSnapshot &db = eng.read_db_locked(engineHandle);
         bool found = false;
         for (const auto &sl : db.sublayers) if (sl.key == k) { snap = sl.sd; found = true; break; }
@@ -5358,7 +5377,7 @@ static WINAPI DWORD tt_FwpsOpenToken0(HANDLE engineHandle, LUID_W modifiedId, DW
     {
         FwpEngine &eng = engine();
         tt::ScopedLock g(eng.lock);
-        if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
+        if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
     }
     if (modifiedId.LowPart == 0 && modifiedId.HighPart == 0) return FWP_E_NOT_FOUND_;
     if (desiredAccess == 0) return ERROR_ACCESS_DENIED_;
@@ -5412,7 +5431,7 @@ static WINAPI DWORD tt_IPsecGetStatistics0(HANDLE engineHandle, IPSEC_STATISTICS
     {
         FwpEngine &eng = engine();
         tt::ScopedLock g(eng.lock);
-        if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
+        if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
         UINT32 active_sas = 0;
         for (const auto &ctx : eng.sa_contexts) {
             if (ctx.has_inbound) active_sas += ctx.inbound_bundle.sas.empty() ? 1u : (UINT32)ctx.inbound_bundle.sas.size();
@@ -5443,7 +5462,7 @@ static WINAPI DWORD tt_IPsecSaContextCreate0(HANDLE engineHandle, const IPSEC_TR
         FwpEngine &eng = engine();
         tt::ScopedLock g(eng.lock);
         SessionRec *s = eng.find_session_locked(engineHandle);
-        if (!s) return FWP_E_INVALID_PARAMETER_;
+        if (!s) return FwpEngine::invalid_engine_err(engineHandle);
         if (s->in_txn) return FWP_E_TXN_IN_PROGRESS_;
         if (s->flags & FWPM_SESSION_FLAG_DYNAMIC_) return FWP_E_DYNAMIC_SESSION_IN_PROGRESS_;
         SaContextRec rec;
@@ -5466,7 +5485,7 @@ static WINAPI DWORD tt_IPsecSaContextAddInbound0(HANDLE engineHandle, UINT64 id,
     FwpEngine &eng = engine();
     tt::ScopedLock g(eng.lock);
     SessionRec *s = eng.find_session_locked(engineHandle);
-    if (!s) return FWP_E_INVALID_PARAMETER_;
+    if (!s) return FwpEngine::invalid_engine_err(engineHandle);
     if (s->in_txn) return FWP_E_TXN_IN_PROGRESS_;
     for (auto &ctx : eng.sa_contexts) {
         if (ctx.sa_context_id == id) {
@@ -5489,7 +5508,7 @@ static WINAPI DWORD tt_IPsecSaContextAddOutbound0(HANDLE engineHandle, UINT64 id
     FwpEngine &eng = engine();
     tt::ScopedLock g(eng.lock);
     SessionRec *s = eng.find_session_locked(engineHandle);
-    if (!s) return FWP_E_INVALID_PARAMETER_;
+    if (!s) return FwpEngine::invalid_engine_err(engineHandle);
     if (s->in_txn) return FWP_E_TXN_IN_PROGRESS_;
     for (auto &ctx : eng.sa_contexts) {
         if (ctx.sa_context_id == id) {
@@ -5510,7 +5529,7 @@ static WINAPI DWORD tt_IPsecSaContextDeleteById0(HANDLE engineHandle, UINT64 id)
     FwpEngine &eng = engine();
     tt::ScopedLock g(eng.lock);
     SessionRec *s = eng.find_session_locked(engineHandle);
-    if (!s) return FWP_E_INVALID_PARAMETER_;
+    if (!s) return FwpEngine::invalid_engine_err(engineHandle);
     if (s->in_txn) return FWP_E_TXN_IN_PROGRESS_;
     for (auto it = eng.sa_contexts.begin(); it != eng.sa_contexts.end(); ++it) {
         if (it->sa_context_id == id) {
@@ -5590,7 +5609,7 @@ static WINAPI DWORD tt_IPsecSaContextGetById0(HANDLE engineHandle, UINT64 id, IP
     {
         FwpEngine &eng = engine();
         tt::ScopedLock g(eng.lock);
-        if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
+        if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
         for (const auto &ctx : eng.sa_contexts) {
             if (ctx.sa_context_id == id) { found = ctx; ok = true; break; }
         }
@@ -5605,7 +5624,7 @@ static WINAPI DWORD tt_IPsecSaContextGetSpi0(HANDLE engineHandle, UINT64 id, con
     if (DWORD e = probe_write_out(inboundSpi)) return e;
     FwpEngine &eng = engine();
     tt::ScopedLock g(eng.lock);
-    if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
+    if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
     for (const auto &ctx : eng.sa_contexts) {
         if (ctx.sa_context_id == id) {
             static std::atomic<UINT32> spi_seq{ 0x1000u };
@@ -5661,7 +5680,7 @@ static WINAPI DWORD tt_IPsecSaInitiateAsync0(HANDLE engineHandle, void *traffic,
     if (traffic && !tt_mem_readable(traffic, sizeof(UINT32))) return FWP_E_INVALID_PARAMETER_;
     FwpEngine &eng = engine();
     tt::ScopedLock g(eng.lock);
-    if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
+    if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
     return ERROR_NOT_SUPPORTED;
 }
 
@@ -5671,7 +5690,7 @@ static WINAPI DWORD tt_IPsecKeyModuleAdd0(HANDLE engineHandle, const void *keyMo
     if (!keyModule || !tt_mem_readable(keyModule, sizeof(GUID))) return FWP_E_INVALID_PARAMETER_;
     FwpEngine &eng = engine();
     tt::ScopedLock g(eng.lock);
-    if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
+    if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
     return 0;
 }
 
@@ -5680,7 +5699,7 @@ static WINAPI DWORD tt_IPsecKeyModuleDelete0(HANDLE engineHandle, const void *ke
     if (!keyModuleId || !tt_mem_readable(keyModuleId, sizeof(GUID))) return FWP_E_INVALID_PARAMETER_;
     FwpEngine &eng = engine();
     tt::ScopedLock g(eng.lock);
-    if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
+    if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
     return 0;
 }
 
@@ -5689,7 +5708,7 @@ static WINAPI DWORD tt_IPsecKeyModuleCompleteAcquire0(HANDLE engineHandle, UINT6
     (void)acquireId; (void)saContext;
     FwpEngine &eng = engine();
     tt::ScopedLock g(eng.lock);
-    if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
+    if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
     return 0;
 }
 
@@ -5716,7 +5735,7 @@ static WINAPI DWORD tt_IkeextGetStatistics0(HANDLE engineHandle, void *ikeextSta
     {
         FwpEngine &eng = engine();
         tt::ScopedLock g(eng.lock);
-        if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
+        if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
     }
     memset(ikeextStatistics, 0, IKEEXT_STATS_SZ);
     return 0;
@@ -5752,7 +5771,7 @@ static WINAPI DWORD tt_IkeextSaGetById0(HANDLE engineHandle, UINT64 id, void **s
     *sa = nullptr;
     FwpEngine &eng = engine();
     tt::ScopedLock g(eng.lock);
-    if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
+    if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
     return FWP_E_NOT_FOUND_;
 }
 
@@ -5761,7 +5780,7 @@ static WINAPI DWORD tt_IkeextSaDeleteById0(HANDLE engineHandle, UINT64 id)
     (void)id;
     FwpEngine &eng = engine();
     tt::ScopedLock g(eng.lock);
-    if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
+    if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
     return FWP_E_NOT_FOUND_;
 }
 
@@ -5789,7 +5808,7 @@ static WINAPI DWORD tt_FwpmDiagnoseNetFailure0(HANDLE engineHandle, const void *
     if (!failureInfo || !tt_mem_readable(failureInfo, sizeof(UINT32))) return FWP_E_INVALID_PARAMETER_;
     FwpEngine &eng = engine();
     tt::ScopedLock g(eng.lock);
-    if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
+    if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
     return ERROR_NOT_SUPPORTED;
 }
 
@@ -5844,7 +5863,7 @@ static WINAPI DWORD tt_FwpsClassifyUser0(HANDLE engineHandle, UINT16 layerId, co
         return FWP_E_INVALID_PARAMETER_;
     FwpEngine &eng = engine();
     tt::ScopedLock g(eng.lock);
-    if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
+    if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
     /* FWP_ACTION_PERMIT = 0x00001002 */
     memset(classifyOut, 0, FWPS_CLASSIFY_OUT0_SZ);
     UINT32 action = 0x00001002u;
@@ -5859,7 +5878,7 @@ static WINAPI DWORD tt_FwpsAleExplicitCredentialsQuery0(HANDLE engineHandle, UIN
     *creds = nullptr;
     FwpEngine &eng = engine();
     tt::ScopedLock g(eng.lock);
-    if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
+    if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
     return FWP_E_NOT_FOUND_;
 }
 
@@ -6175,6 +6194,11 @@ bool wfp_has_session(HANDLE eng_h)
     return eng.sessions.find(eng_h) != eng.sessions.end();
 }
 
+DWORD wfp_ext_session_err(HANDLE eng_h)
+{
+    return eng_h ? ERROR_INVALID_HANDLE : FWP_E_NULL_POINTER_;
+}
+
 pthread_mutex_t g_wfp_ext_mu = PTHREAD_MUTEX_INITIALIZER;
 uintptr_t g_wfp_ext_next = 0x57460002u;
 std::unordered_map<uintptr_t, uint32_t> g_wfp_ext_handles; /* id -> tag */
@@ -6209,7 +6233,7 @@ DWORD wfp_enum_empty(HANDLE eng_h, HANDLE eh, uint32_t tag, void ***entries, UIN
         return FWP_E_NULL_POINTER_;
     *entries = nullptr;
     *num = 0;
-    if (!wfp_has_session(eng_h)) return ERROR_INVALID_HANDLE;
+    if (!wfp_has_session(eng_h)) return eng_h ? ERROR_INVALID_HANDLE : FWP_E_NULL_POINTER_;
     if (!wfp_ext_valid(eh, tag)) return FWP_E_INVALID_ENUMERATOR_;
     return 0;
 }
@@ -6238,25 +6262,37 @@ static WINAPI DWORD tt_FwpiVpnTriggerUninitializeNrptTriggering(void *a1) { (voi
 
 /* ---- 2. FwpmConnection* / DynamicKeyword / Engine / EventProvider / Filter / OnlineId / S2S / Tunnel (25) ---- */
 static WINAPI DWORD tt_FwpmConnectionCreateEnumHandle0(HANDLE eng, const void *tmpl, HANDLE *eh)
-{ (void)tmpl; if (!eh || !tt_mem_writable(eh, sizeof *eh)) return FWP_E_NULL_POINTER_; *eh = nullptr; if (!wfp_has_session(eng)) return ERROR_INVALID_HANDLE; *eh = wfp_ext_alloc(2); return 0; }
+{
+    (void)tmpl;
+    if (!eh || !tt_mem_writable(eh, sizeof *eh)) return FWP_E_NULL_POINTER_;
+    *eh = nullptr;
+    {
+        FwpEngine &e = engine();
+        tt::ScopedLock g(e.lock);
+        if (!e.find_session_locked(eng)) return FwpEngine::invalid_engine_err(eng);
+        if (!e.engine_options[FWPM_ENGINE_MONITOR_IPSEC_CONNECTIONS_]) return FWP_E_CONNECTIONS_DISABLED_;
+    }
+    *eh = wfp_ext_alloc(2);
+    return 0;
+}
 static WINAPI DWORD tt_FwpmConnectionDestroyEnumHandle0(HANDLE eng, HANDLE eh)
-{ if (!wfp_has_session(eng)) return ERROR_INVALID_HANDLE; return wfp_ext_free(eh, 2) ? 0 : FWP_E_INVALID_ENUMERATOR_; }
+{ if (!wfp_has_session(eng)) return eng ? ERROR_INVALID_HANDLE : FWP_E_NULL_POINTER_; return wfp_ext_free(eh, 2) ? 0 : FWP_E_INVALID_ENUMERATOR_; }
 static WINAPI DWORD tt_FwpmConnectionEnum0(HANDLE eng, HANDLE eh, UINT32 req, void ***entries, UINT32 *num)
 { (void)req; return wfp_enum_empty(eng, eh, 2, entries, num); }
 static WINAPI DWORD tt_FwpmConnectionGetById0(HANDLE eng, UINT64 id, void **out)
-{ (void)id; if (!out || !tt_mem_writable(out, sizeof *out)) return FWP_E_NULL_POINTER_; *out = nullptr; return wfp_has_session(eng) ? FWP_E_NOT_FOUND_ : ERROR_INVALID_HANDLE; }
+{ (void)id; if (!out || !tt_mem_writable(out, sizeof *out)) return FWP_E_NULL_POINTER_; *out = nullptr; return wfp_has_session(eng) ? FWP_E_NOT_FOUND_ : wfp_ext_session_err(eng); }
 static WINAPI DWORD tt_FwpmConnectionGetSecurityInfo0(HANDLE eng, UINT32 si, void **so, void **sg, void **dacl, void **sacl, void **sd)
 { return tt_FwpmEngineGetSecurityInfo0(eng, si, so, sg, dacl, sacl, sd); }
 static WINAPI DWORD tt_FwpmConnectionSetSecurityInfo0(HANDLE eng, UINT32 si, void *so, void *sg, void *dacl, void *sacl)
-{ (void)si; (void)so; (void)sg; (void)dacl; (void)sacl; return wfp_has_session(eng) ? 0 : ERROR_INVALID_HANDLE; }
+{ (void)si; (void)so; (void)sg; (void)dacl; (void)sacl; return wfp_has_session(eng) ? 0 : wfp_ext_session_err(eng); }
 static WINAPI DWORD tt_FwpmConnectionSubscribe0(HANDLE eng, const void *sub, void *cb, void *ctx, HANDLE *out)
-{ (void)sub; (void)cb; (void)ctx; if (!out || !tt_mem_writable(out, sizeof *out)) return FWP_E_NULL_POINTER_; *out = nullptr; if (!wfp_has_session(eng)) return ERROR_INVALID_HANDLE; *out = wfp_ext_alloc(3); return 0; }
+{ (void)sub; (void)cb; (void)ctx; if (!out || !tt_mem_writable(out, sizeof *out)) return FWP_E_NULL_POINTER_; *out = nullptr; if (!wfp_has_session(eng)) return wfp_ext_session_err(eng); *out = wfp_ext_alloc(3); return 0; }
 static WINAPI DWORD tt_FwpmConnectionUnsubscribe0(HANDLE eng, HANDLE sub)
-{ if (!wfp_has_session(eng)) return ERROR_INVALID_HANDLE; return wfp_ext_free(sub, 3) ? 0 : ERROR_INVALID_HANDLE; }
+{ if (!wfp_has_session(eng)) return wfp_ext_session_err(eng); return wfp_ext_free(sub, 3) ? 0 : ERROR_INVALID_HANDLE; }
 static WINAPI DWORD tt_FwpmConnectionPolicyAdd0(HANDLE eng, const void *pol, UINT32 ip_ver, UINT64 weight, UINT32 num_conds, const void *conds, void *sd)
-{ (void)pol; (void)ip_ver; (void)weight; (void)num_conds; (void)conds; (void)sd; return wfp_has_session(eng) ? 0 : ERROR_INVALID_HANDLE; }
+{ (void)pol; (void)ip_ver; (void)weight; (void)num_conds; (void)conds; (void)sd; return wfp_has_session(eng) ? 0 : wfp_ext_session_err(eng); }
 static WINAPI DWORD tt_FwpmConnectionPolicyDeleteByKey0(HANDLE eng, const GUID *key)
-{ (void)key; return wfp_has_session(eng) ? FWP_E_NOT_FOUND_ : ERROR_INVALID_HANDLE; }
+{ (void)key; return wfp_has_session(eng) ? FWP_E_NOT_FOUND_ : wfp_ext_session_err(eng); }
 static WINAPI DWORD tt_FwpmDynamicKeywordSubscribe0(UINT32 flags, void *cb, void *ctx, HANDLE *sub)
 { (void)flags; (void)cb; (void)ctx; if (!sub || !tt_mem_writable(sub, sizeof *sub)) return FWP_E_NULL_POINTER_; *sub = wfp_ext_alloc(4); return 0; }
 static WINAPI DWORD tt_FwpmDynamicKeywordUnsubscribe0(HANDLE sub)
@@ -6270,15 +6306,15 @@ static WINAPI DWORD tt_FwpmFilterCreatePreciseEnumHandle(HANDLE eng, const void 
 static WINAPI DWORD tt_FwpmGetSidFromOnlineId0(const WCHAR *id, void **sid)
 { (void)id; if (!sid || !tt_mem_writable(sid, sizeof *sid)) return FWP_E_NULL_POINTER_; *sid = nullptr; return FWP_E_NOT_FOUND_; }
 static WINAPI DWORD tt_FwpmIPsecS2STunnelAddConditions0(HANDLE eng, UINT64 id, UINT32 a3, const void *a4, UINT32 a5, const void *a6)
-{ (void)id; (void)a3; (void)a4; (void)a5; (void)a6; return wfp_has_session(eng) ? 0 : ERROR_INVALID_HANDLE; }
+{ (void)id; (void)a3; (void)a4; (void)a5; (void)a6; return wfp_has_session(eng) ? 0 : wfp_ext_session_err(eng); }
 static WINAPI DWORD tt_FwpmIPsecS2STunnelAddInterfaceToCompartment0(HANDLE eng, UINT32 comp, UINT64 *luid)
-{ (void)comp; (void)luid; return wfp_has_session(eng) ? 0 : ERROR_INVALID_HANDLE; }
+{ (void)comp; (void)luid; return wfp_has_session(eng) ? 0 : wfp_ext_session_err(eng); }
 static WINAPI DWORD tt_FwpmIPsecS2STunnelGetInterfaceForCompartment0(HANDLE eng, UINT32 comp, UINT64 *luid)
-{ (void)comp; if (luid && tt_mem_writable(luid, sizeof *luid)) *luid = 0; return wfp_has_session(eng) ? FWP_E_NOT_FOUND_ : ERROR_INVALID_HANDLE; }
+{ (void)comp; if (luid && tt_mem_writable(luid, sizeof *luid)) *luid = 0; return wfp_has_session(eng) ? FWP_E_NOT_FOUND_ : wfp_ext_session_err(eng); }
 static WINAPI DWORD tt_FwpmIPsecS2STunnelRemoveConditions0(HANDLE eng, UINT64 id, UINT32 a3, const void *a4, UINT32 a5, const void *a6)
-{ (void)id; (void)a3; (void)a4; (void)a5; (void)a6; return wfp_has_session(eng) ? 0 : ERROR_INVALID_HANDLE; }
+{ (void)id; (void)a3; (void)a4; (void)a5; (void)a6; return wfp_has_session(eng) ? 0 : wfp_ext_session_err(eng); }
 static WINAPI DWORD tt_FwpmIPsecS2STunnelRemoveInterfaceFromCompartment0(HANDLE eng, UINT32 comp)
-{ (void)comp; return wfp_has_session(eng) ? 0 : ERROR_INVALID_HANDLE; }
+{ (void)comp; return wfp_has_session(eng) ? 0 : wfp_ext_session_err(eng); }
 static WINAPI DWORD tt_FwpmIPsecTunnelAdd1(HANDLE eng, UINT32 flags, const void *mm, const void *qm, UINT32 n, const void *conds, const GUID *key, void *sd)
 { (void)key; return tt_FwpmIPsecTunnelAdd0(eng, flags, (const FWPM_PROVIDER_CONTEXT0_W *)mm, (const FWPM_PROVIDER_CONTEXT0_W *)qm, n, (const FWPM_FILTER_CONDITION0_W *)conds, sd); }
 static WINAPI DWORD tt_FwpmIPsecTunnelAdd2(HANDLE eng, UINT32 flags, const void *mm, const void *qm, UINT32 n, const void *conds, const GUID *key, void *sd)
@@ -6286,7 +6322,7 @@ static WINAPI DWORD tt_FwpmIPsecTunnelAdd2(HANDLE eng, UINT32 flags, const void 
 static WINAPI DWORD tt_FwpmIPsecTunnelAdd3(HANDLE eng, UINT32 flags, const void *mm, const void *qm, UINT32 n, const void *conds, const GUID *key, void *sd)
 { return tt_FwpmIPsecTunnelAdd1(eng, flags, mm, qm, n, conds, key, sd); }
 static WINAPI DWORD tt_FwpmIPsecTunnelAddConditions0(HANDLE eng, UINT64 id, UINT32 n, const void *conds)
-{ (void)id; (void)n; (void)conds; return wfp_has_session(eng) ? 0 : ERROR_INVALID_HANDLE; }
+{ (void)id; (void)n; (void)conds; return wfp_has_session(eng) ? 0 : wfp_ext_session_err(eng); }
 
 /* ---- 3. FwpmNetEvent* / ProviderContext1..3 / SystemPorts / vSwitch (35) ---- */
 static WINAPI DWORD tt_FwpmNetEventCreateEnumHandleEx(HANDLE eng, const void *tmpl, UINT32 flags, HANDLE *eh)
@@ -6302,7 +6338,7 @@ static WINAPI DWORD tt_FwpmNetEventEnum4(HANDLE eng, HANDLE eh, UINT32 req, void
 static WINAPI DWORD tt_FwpmNetEventEnum5(HANDLE eng, HANDLE eh, UINT32 req, void ***entries, UINT32 *num)
 { return tt_FwpmNetEventEnum0(eng, eh, req, entries, num); }
 static WINAPI DWORD tt_FwpmNetEventSubscribe0(HANDLE eng, const void *sub, void *cb, void *ctx, HANDLE *out)
-{ (void)sub; (void)cb; (void)ctx; if (!out || !tt_mem_writable(out, sizeof *out)) return FWP_E_NULL_POINTER_; *out = nullptr; if (!wfp_has_session(eng)) return ERROR_INVALID_HANDLE; *out = wfp_ext_alloc(5); return 0; }
+{ (void)sub; (void)cb; (void)ctx; if (!out || !tt_mem_writable(out, sizeof *out)) return FWP_E_NULL_POINTER_; *out = nullptr; if (!wfp_has_session(eng)) return wfp_ext_session_err(eng); *out = wfp_ext_alloc(5); return 0; }
 static WINAPI DWORD tt_FwpmNetEventSubscribe1(HANDLE eng, const void *sub, void *cb, void *ctx, HANDLE *out)
 { return tt_FwpmNetEventSubscribe0(eng, sub, cb, ctx, out); }
 static WINAPI DWORD tt_FwpmNetEventSubscribe2(HANDLE eng, const void *sub, void *cb, void *ctx, HANDLE *out)
@@ -6312,13 +6348,13 @@ static WINAPI DWORD tt_FwpmNetEventSubscribe3(HANDLE eng, const void *sub, void 
 static WINAPI DWORD tt_FwpmNetEventSubscribe4(HANDLE eng, const void *sub, void *cb, void *ctx, HANDLE *out)
 { return tt_FwpmNetEventSubscribe0(eng, sub, cb, ctx, out); }
 static WINAPI DWORD tt_FwpmNetEventSubscriptionsGet0(HANDLE eng, void ***entries, UINT32 *num)
-{ if (!entries || !tt_mem_writable(entries, sizeof *entries) || !num || !tt_mem_writable(num, sizeof *num)) return FWP_E_NULL_POINTER_; *entries = nullptr; *num = 0; return wfp_has_session(eng) ? 0 : ERROR_INVALID_HANDLE; }
+{ if (!entries || !tt_mem_writable(entries, sizeof *entries) || !num || !tt_mem_writable(num, sizeof *num)) return FWP_E_NULL_POINTER_; *entries = nullptr; *num = 0; return wfp_has_session(eng) ? 0 : wfp_ext_session_err(eng); }
 static WINAPI DWORD tt_FwpmNetEventUnsubscribe0(HANDLE eng, HANDLE sub)
-{ if (!wfp_has_session(eng)) return ERROR_INVALID_HANDLE; return wfp_ext_free(sub, 5) ? 0 : ERROR_INVALID_HANDLE; }
+{ if (!wfp_has_session(eng)) return wfp_ext_session_err(eng); return wfp_ext_free(sub, 5) ? 0 : ERROR_INVALID_HANDLE; }
 static WINAPI DWORD tt_FwpmNetEventsLost0(HANDLE eng, UINT64 *lost)
-{ if (lost && tt_mem_writable(lost, sizeof *lost)) *lost = 0; return wfp_has_session(eng) ? 0 : ERROR_INVALID_HANDLE; }
+{ if (lost && tt_mem_writable(lost, sizeof *lost)) *lost = 0; return wfp_has_session(eng) ? 0 : wfp_ext_session_err(eng); }
 static WINAPI DWORD tt_FwpmProcessNameResolutionEvent0(HANDLE eng, UINT32 flags, const void *a3, const void *a4)
-{ (void)flags; (void)a3; (void)a4; return wfp_has_session(eng) ? 0 : ERROR_INVALID_HANDLE; }
+{ (void)flags; (void)a3; (void)a4; return wfp_has_session(eng) ? 0 : wfp_ext_session_err(eng); }
 
 static WINAPI DWORD tt_FwpmProviderContextAdd1(HANDLE eng, const void *pc, void *sd, UINT64 *id)
 { return tt_FwpmProviderContextAdd0(eng, (const FWPM_PROVIDER_CONTEXT0_W *)pc, sd, id); }
@@ -6349,7 +6385,7 @@ static WINAPI DWORD tt_FwpmSystemPortsGet0(HANDLE eng, void **ports)
 {
     if (!ports || !tt_mem_writable(ports, sizeof *ports)) return FWP_E_NULL_POINTER_;
     *ports = nullptr;
-    if (!wfp_has_session(eng)) return ERROR_INVALID_HANDLE;
+    if (!wfp_has_session(eng)) return wfp_ext_session_err(eng);
     struct FwpmSysPorts0_ { UINT32 numTypes; void *types; };
     void *mem = fwp_alloc(sizeof(FwpmSysPorts0_));
     if (!mem) return ERROR_NOT_ENOUGH_MEMORY;
@@ -6358,25 +6394,25 @@ static WINAPI DWORD tt_FwpmSystemPortsGet0(HANDLE eng, void **ports)
     return 0;
 }
 static WINAPI DWORD tt_FwpmSystemPortsSubscribe0(HANDLE eng, void *r, void *cb, void *ctx, HANDLE *sub)
-{ (void)r; (void)cb; (void)ctx; if (!sub || !tt_mem_writable(sub, sizeof *sub)) return FWP_E_NULL_POINTER_; *sub = nullptr; if (!wfp_has_session(eng)) return ERROR_INVALID_HANDLE; *sub = wfp_ext_alloc(6); return 0; }
+{ (void)r; (void)cb; (void)ctx; if (!sub || !tt_mem_writable(sub, sizeof *sub)) return FWP_E_NULL_POINTER_; *sub = nullptr; if (!wfp_has_session(eng)) return wfp_ext_session_err(eng); *sub = wfp_ext_alloc(6); return 0; }
 static WINAPI DWORD tt_FwpmSystemPortsUnsubscribe0(HANDLE eng, HANDLE sub)
-{ if (!wfp_has_session(eng)) return ERROR_INVALID_HANDLE; return wfp_ext_free(sub, 6) ? 0 : ERROR_INVALID_HANDLE; }
+{ if (!wfp_has_session(eng)) return wfp_ext_session_err(eng); return wfp_ext_free(sub, 6) ? 0 : ERROR_INVALID_HANDLE; }
 static WINAPI DWORD tt_FwpmvSwitchEventSubscribe0(HANDLE eng, const void *sub, void *cb, void *ctx, HANDLE *out)
-{ (void)sub; (void)cb; (void)ctx; if (!out || !tt_mem_writable(out, sizeof *out)) return FWP_E_NULL_POINTER_; *out = nullptr; if (!wfp_has_session(eng)) return ERROR_INVALID_HANDLE; *out = wfp_ext_alloc(7); return 0; }
+{ (void)sub; (void)cb; (void)ctx; if (!out || !tt_mem_writable(out, sizeof *out)) return FWP_E_NULL_POINTER_; *out = nullptr; if (!wfp_has_session(eng)) return wfp_ext_session_err(eng); *out = wfp_ext_alloc(7); return 0; }
 static WINAPI DWORD tt_FwpmvSwitchEventUnsubscribe0(HANDLE eng, HANDLE sub)
-{ if (!wfp_has_session(eng)) return ERROR_INVALID_HANDLE; return wfp_ext_free(sub, 7) ? 0 : ERROR_INVALID_HANDLE; }
+{ if (!wfp_has_session(eng)) return wfp_ext_session_err(eng); return wfp_ext_free(sub, 7) ? 0 : ERROR_INVALID_HANDLE; }
 static WINAPI DWORD tt_FwpmvSwitchEventsGetSecurityInfo0(HANDLE eng, UINT32 si, void **so, void **sg, void **dacl, void **sacl, void **sd)
 { return tt_FwpmEngineGetSecurityInfo0(eng, si, so, sg, dacl, sacl, sd); }
 static WINAPI DWORD tt_FwpmvSwitchEventsSetSecurityInfo0(HANDLE eng, UINT32 si, void *so, void *sg, void *dacl, void *sacl)
-{ (void)si; (void)so; (void)sg; (void)dacl; (void)sacl; return wfp_has_session(eng) ? 0 : ERROR_INVALID_HANDLE; }
+{ (void)si; (void)so; (void)sg; (void)dacl; (void)sacl; return wfp_has_session(eng) ? 0 : wfp_ext_session_err(eng); }
 
 /* ---- 4. Fwpp* / Fwps* / GetUnifiedTraceHandle (15) ---- */
 static WINAPI DWORD tt_FwppConnectionGetByIPsecInfo(HANDLE eng, const void *a2, const void *a3, UINT32 a4, void **out)
-{ (void)a2; (void)a3; (void)a4; if (out && tt_mem_writable(out, sizeof *out)) *out = nullptr; return wfp_has_session(eng) ? FWP_E_NOT_FOUND_ : ERROR_INVALID_HANDLE; }
+{ (void)a2; (void)a3; (void)a4; if (out && tt_mem_writable(out, sizeof *out)) *out = nullptr; return wfp_has_session(eng) ? FWP_E_NOT_FOUND_ : wfp_ext_session_err(eng); }
 static WINAPI DWORD tt_FwppConnectionGetByS2STunnelId(HANDLE eng, UINT64 id, void **out)
-{ (void)id; if (out && tt_mem_writable(out, sizeof *out)) *out = nullptr; return wfp_has_session(eng) ? FWP_E_NOT_FOUND_ : ERROR_INVALID_HANDLE; }
+{ (void)id; if (out && tt_mem_writable(out, sizeof *out)) *out = nullptr; return wfp_has_session(eng) ? FWP_E_NOT_FOUND_ : wfp_ext_session_err(eng); }
 static WINAPI DWORD tt_FwppConnectionGetS2STunnelId(HANDLE eng, UINT64 id, UINT64 *out)
-{ (void)id; if (out && tt_mem_writable(out, sizeof *out)) *out = 0; return wfp_has_session(eng) ? FWP_E_NOT_FOUND_ : ERROR_INVALID_HANDLE; }
+{ (void)id; if (out && tt_mem_writable(out, sizeof *out)) *out = 0; return wfp_has_session(eng) ? FWP_E_NOT_FOUND_ : wfp_ext_session_err(eng); }
 static WINAPI DWORD tt_FwppGetMD5HashBytes(const BYTE *in, DWORD in_len, BYTE *out, DWORD out_len)
 {
     if (!out || out_len < 16 || !tt_mem_writable(out, 16)) return ERROR_INVALID_PARAMETER;
@@ -6401,43 +6437,43 @@ static WINAPI DWORD tt_FwppGetMD5HashBytes(const BYTE *in, DWORD in_len, BYTE *o
     return 0;
 }
 static WINAPI DWORD tt_FwppIPsecSaContextCreate(HANDLE eng, const void *a2, const void *a3, UINT32 a4, UINT32 a5, void *a6, void *a7, UINT64 *id, void *a9)
-{ (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; (void)a9; if (id && tt_mem_writable(id, sizeof *id)) *id = 0; return wfp_has_session(eng) ? ERROR_NOT_SUPPORTED : ERROR_INVALID_HANDLE; }
+{ (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; (void)a9; if (id && tt_mem_writable(id, sizeof *id)) *id = 0; return wfp_has_session(eng) ? ERROR_NOT_SUPPORTED : wfp_ext_session_err(eng); }
 
 static WINAPI DWORD tt_FwpsAleEndpointCreateEnumHandle0(HANDLE eng, const void *tmpl, HANDLE *eh)
-{ (void)tmpl; if (!eh || !tt_mem_writable(eh, sizeof *eh)) return FWP_E_NULL_POINTER_; *eh = nullptr; if (!wfp_has_session(eng)) return ERROR_INVALID_HANDLE; *eh = wfp_ext_alloc(8); return 0; }
+{ (void)tmpl; if (!eh || !tt_mem_writable(eh, sizeof *eh)) return FWP_E_NULL_POINTER_; *eh = nullptr; if (!wfp_has_session(eng)) return wfp_ext_session_err(eng); *eh = wfp_ext_alloc(8); return 0; }
 static WINAPI DWORD tt_FwpsAleEndpointDestroyEnumHandle0(HANDLE eng, HANDLE eh)
-{ if (!wfp_has_session(eng)) return ERROR_INVALID_HANDLE; return wfp_ext_free(eh, 8) ? 0 : FWP_E_INVALID_ENUMERATOR_; }
+{ if (!wfp_has_session(eng)) return wfp_ext_session_err(eng); return wfp_ext_free(eh, 8) ? 0 : FWP_E_INVALID_ENUMERATOR_; }
 static WINAPI DWORD tt_FwpsAleEndpointEnum0(HANDLE eng, HANDLE eh, UINT32 req, void ***entries, UINT32 *num)
 { (void)req; return wfp_enum_empty(eng, eh, 8, entries, num); }
 static WINAPI DWORD tt_FwpsAleEndpointGetById0(HANDLE eng, UINT64 id, void **out)
-{ (void)id; if (!out || !tt_mem_writable(out, sizeof *out)) return FWP_E_NULL_POINTER_; *out = nullptr; return wfp_has_session(eng) ? FWP_E_NOT_FOUND_ : ERROR_INVALID_HANDLE; }
+{ (void)id; if (!out || !tt_mem_writable(out, sizeof *out)) return FWP_E_NULL_POINTER_; *out = nullptr; return wfp_has_session(eng) ? FWP_E_NOT_FOUND_ : wfp_ext_session_err(eng); }
 static WINAPI DWORD tt_FwpsAleEndpointGetSecurityInfo0(HANDLE eng, UINT32 si, void **so, void **sg, void **dacl, void **sacl, void **sd)
 { return tt_FwpmEngineGetSecurityInfo0(eng, si, so, sg, dacl, sacl, sd); }
 static WINAPI DWORD tt_FwpsAleEndpointSetSecurityInfo0(HANDLE eng, UINT32 si, void *so, void *sg, void *dacl, void *sacl)
-{ (void)si; (void)so; (void)sg; (void)dacl; (void)sacl; return wfp_has_session(eng) ? 0 : ERROR_INVALID_HANDLE; }
+{ (void)si; (void)so; (void)sg; (void)dacl; (void)sacl; return wfp_has_session(eng) ? 0 : wfp_ext_session_err(eng); }
 static WINAPI DWORD tt_FwpsAleGetPortStatus0(HANDLE eng, UINT32 proto, UINT32 *status)
-{ (void)proto; if (status && tt_mem_writable(status, sizeof *status)) *status = 0; return wfp_has_session(eng) ? 0 : ERROR_INVALID_HANDLE; }
+{ (void)proto; if (status && tt_mem_writable(status, sizeof *status)) *status = 0; return wfp_has_session(eng) ? 0 : wfp_ext_session_err(eng); }
 static WINAPI DWORD tt_FwpsQueryIPsecDosFWUsed0(HANDLE eng, UINT32 *used)
-{ if (used && tt_mem_writable(used, sizeof *used)) *used = 0; return wfp_has_session(eng) ? 0 : ERROR_INVALID_HANDLE; }
+{ if (used && tt_mem_writable(used, sizeof *used)) *used = 0; return wfp_has_session(eng) ? 0 : wfp_ext_session_err(eng); }
 static WINAPI DWORD tt_FwpsQueryIPsecOffloadDone0(HANDLE eng, UINT32 *done)
-{ if (done && tt_mem_writable(done, sizeof *done)) *done = 0; return wfp_has_session(eng) ? 0 : ERROR_INVALID_HANDLE; }
+{ if (done && tt_mem_writable(done, sizeof *done)) *done = 0; return wfp_has_session(eng) ? 0 : wfp_ext_session_err(eng); }
 static WINAPI ULONG64 tt_GetUnifiedTraceHandle(DWORD flags) { (void)flags; return 0; }
 
 /* ---- 5. IPsec* / Ikeext* (37) ---- */
 static WINAPI DWORD tt_IPsecDospGetSecurityInfo0(HANDLE eng, UINT32 si, void **so, void **sg, void **dacl, void **sacl, void **sd)
 { return tt_FwpmEngineGetSecurityInfo0(eng, si, so, sg, dacl, sacl, sd); }
 static WINAPI DWORD tt_IPsecDospGetStatistics0(HANDLE eng, void **stats)
-{ if (!stats || !tt_mem_writable(stats, sizeof *stats)) return FWP_E_NULL_POINTER_; *stats = nullptr; return wfp_has_session(eng) ? ERROR_NOT_SUPPORTED : ERROR_INVALID_HANDLE; }
+{ if (!stats || !tt_mem_writable(stats, sizeof *stats)) return FWP_E_NULL_POINTER_; *stats = nullptr; return wfp_has_session(eng) ? ERROR_NOT_SUPPORTED : wfp_ext_session_err(eng); }
 static WINAPI DWORD tt_IPsecDospSetSecurityInfo0(HANDLE eng, UINT32 si, void *so, void *sg, void *dacl, void *sacl)
-{ (void)si; (void)so; (void)sg; (void)dacl; (void)sacl; return wfp_has_session(eng) ? 0 : ERROR_INVALID_HANDLE; }
+{ (void)si; (void)so; (void)sg; (void)dacl; (void)sacl; return wfp_has_session(eng) ? 0 : wfp_ext_session_err(eng); }
 static WINAPI DWORD tt_IPsecDospStateCreateEnumHandle0(HANDLE eng, const void *tmpl, HANDLE *eh)
-{ (void)tmpl; if (!eh || !tt_mem_writable(eh, sizeof *eh)) return FWP_E_NULL_POINTER_; *eh = nullptr; if (!wfp_has_session(eng)) return ERROR_INVALID_HANDLE; *eh = wfp_ext_alloc(9); return 0; }
+{ (void)tmpl; if (!eh || !tt_mem_writable(eh, sizeof *eh)) return FWP_E_NULL_POINTER_; *eh = nullptr; if (!wfp_has_session(eng)) return wfp_ext_session_err(eng); *eh = wfp_ext_alloc(9); return 0; }
 static WINAPI DWORD tt_IPsecDospStateDestroyEnumHandle0(HANDLE eng, HANDLE eh)
-{ if (!wfp_has_session(eng)) return ERROR_INVALID_HANDLE; return wfp_ext_free(eh, 9) ? 0 : FWP_E_INVALID_ENUMERATOR_; }
+{ if (!wfp_has_session(eng)) return wfp_ext_session_err(eng); return wfp_ext_free(eh, 9) ? 0 : FWP_E_INVALID_ENUMERATOR_; }
 static WINAPI DWORD tt_IPsecDospStateEnum0(HANDLE eng, HANDLE eh, UINT32 req, void ***entries, UINT32 *num)
 { (void)req; return wfp_enum_empty(eng, eh, 9, entries, num); }
 static WINAPI DWORD tt_IPsecGetKeyFromDictator0(HANDLE eng, const void *a2, void *a3, void *a4)
-{ (void)a2; (void)a3; (void)a4; return wfp_has_session(eng) ? ERROR_NOT_SUPPORTED : ERROR_INVALID_HANDLE; }
+{ (void)a2; (void)a3; (void)a4; return wfp_has_session(eng) ? ERROR_NOT_SUPPORTED : wfp_ext_session_err(eng); }
 static WINAPI DWORD tt_IPsecGetStatistics1(HANDLE eng, void *stats)
 {
     constexpr size_t IPSEC_STATISTICS1_SZ = 216;
@@ -6446,7 +6482,7 @@ static WINAPI DWORD tt_IPsecGetStatistics1(HANDLE eng, void *stats)
     {
         FwpEngine &e = engine();
         tt::ScopedLock g(e.lock);
-        if (!e.find_session_locked(eng)) return FWP_E_INVALID_PARAMETER_;
+        if (!e.find_session_locked(eng)) return FwpEngine::invalid_engine_err(eng);
         UINT32 active_sas = 0;
         for (const auto &ctx : e.sa_contexts) {
             if (ctx.has_inbound) active_sas += ctx.inbound_bundle.sas.empty() ? 1u : (UINT32)ctx.inbound_bundle.sas.size();
@@ -6464,21 +6500,21 @@ static WINAPI DWORD tt_IPsecGetStatistics1(HANDLE eng, void *stats)
     return 0;
 }
 static WINAPI DWORD tt_IPsecKeyDictationCheck0(HANDLE eng, const void *a2, const void *a3, UINT32 *a4)
-{ (void)a2; (void)a3; if (a4 && tt_mem_writable(a4, sizeof *a4)) *a4 = 0; return wfp_has_session(eng) ? 0 : ERROR_INVALID_HANDLE; }
+{ (void)a2; (void)a3; if (a4 && tt_mem_writable(a4, sizeof *a4)) *a4 = 0; return wfp_has_session(eng) ? 0 : wfp_ext_session_err(eng); }
 static WINAPI DWORD tt_IPsecKeyManagerAddAndRegister0(HANDLE eng, const void *km, void *sd, HANDLE *out)
-{ (void)km; (void)sd; if (!out || !tt_mem_writable(out, sizeof *out)) return FWP_E_NULL_POINTER_; *out = nullptr; if (!wfp_has_session(eng)) return ERROR_INVALID_HANDLE; *out = wfp_ext_alloc(10); return 0; }
+{ (void)km; (void)sd; if (!out || !tt_mem_writable(out, sizeof *out)) return FWP_E_NULL_POINTER_; *out = nullptr; if (!wfp_has_session(eng)) return wfp_ext_session_err(eng); *out = wfp_ext_alloc(10); return 0; }
 static WINAPI DWORD tt_IPsecKeyManagerGetSecurityInfoByKey0(HANDLE eng, const GUID *key, UINT32 si, void **so, void **sg, void **dacl, void **sacl, void **sd)
 { (void)key; return tt_FwpmEngineGetSecurityInfo0(eng, si, so, sg, dacl, sacl, sd); }
 static WINAPI DWORD tt_IPsecKeyManagerSetSecurityInfoByKey0(HANDLE eng, const GUID *key, UINT32 si, void *so, void *sg, void *dacl, void *sacl)
-{ (void)key; (void)si; (void)so; (void)sg; (void)dacl; (void)sacl; return wfp_has_session(eng) ? 0 : ERROR_INVALID_HANDLE; }
+{ (void)key; (void)si; (void)so; (void)sg; (void)dacl; (void)sacl; return wfp_has_session(eng) ? 0 : wfp_ext_session_err(eng); }
 static WINAPI DWORD tt_IPsecKeyManagerUnregisterAndDelete0(HANDLE eng, HANDLE km)
-{ if (!wfp_has_session(eng)) return ERROR_INVALID_HANDLE; return wfp_ext_free(km, 10) ? 0 : ERROR_INVALID_HANDLE; }
+{ if (!wfp_has_session(eng)) return wfp_ext_session_err(eng); return wfp_ext_free(km, 10) ? 0 : ERROR_INVALID_HANDLE; }
 static WINAPI DWORD tt_IPsecKeyManagersGet0(HANDLE eng, void ***entries, UINT32 *num)
-{ if (!entries || !tt_mem_writable(entries, sizeof *entries) || !num || !tt_mem_writable(num, sizeof *num)) return FWP_E_NULL_POINTER_; *entries = nullptr; *num = 0; return wfp_has_session(eng) ? 0 : ERROR_INVALID_HANDLE; }
+{ if (!entries || !tt_mem_writable(entries, sizeof *entries) || !num || !tt_mem_writable(num, sizeof *num)) return FWP_E_NULL_POINTER_; *entries = nullptr; *num = 0; return wfp_has_session(eng) ? 0 : wfp_ext_session_err(eng); }
 static WINAPI DWORD tt_IPsecKeyModuleUpdateAcquire0(HANDLE eng, UINT64 id, const void *a3, UINT32 a4)
-{ (void)id; (void)a3; (void)a4; return wfp_has_session(eng) ? 0 : ERROR_INVALID_HANDLE; }
+{ (void)id; (void)a3; (void)a4; return wfp_has_session(eng) ? 0 : wfp_ext_session_err(eng); }
 static WINAPI DWORD tt_IPsecKeyNotification0(HANDLE eng, const void *a2, const void *a3)
-{ (void)a2; (void)a3; return wfp_has_session(eng) ? 0 : ERROR_INVALID_HANDLE; }
+{ (void)a2; (void)a3; return wfp_has_session(eng) ? 0 : wfp_ext_session_err(eng); }
 
 static WINAPI DWORD tt_IPsecSaContextAddInbound1(HANDLE eng, UINT64 id, const void *bundle)
 { return tt_IPsecSaContextAddInbound0(eng, id, (const IPSEC_SA_BUNDLE0_W *)bundle); }
@@ -6499,7 +6535,7 @@ static WINAPI DWORD tt_IPsecSaContextEnum1(HANDLE eng, HANDLE eh, UINT32 req, vo
     *num = 0;
     FwpEngine &e = engine();
     tt::ScopedLock g(e.lock);
-    if (!e.find_session_locked(eng)) return FWP_E_INVALID_PARAMETER_;
+    if (!e.find_session_locked(eng)) return FwpEngine::invalid_engine_err(eng);
     auto it = e.enums.find(eh);
     if (it == e.enums.end() || it->second.engine != eng) return FWP_E_INVALID_ENUMERATOR_;
     return 0;
@@ -6509,20 +6545,20 @@ static WINAPI DWORD tt_IPsecSaContextGetById1(HANDLE eng, UINT64 id, void **out)
     (void)id;
     if (!out || !tt_mem_writable(out, sizeof *out)) return FWP_E_NULL_POINTER_;
     *out = nullptr;
-    return wfp_has_session(eng) ? FWP_E_NOT_FOUND_ : FWP_E_INVALID_PARAMETER_;
+    return wfp_has_session(eng) ? FWP_E_NOT_FOUND_ : FwpEngine::invalid_engine_err(eng);
 }
 static WINAPI DWORD tt_IPsecSaContextGetSpi1(HANDLE eng, UINT64 id, const void *get_spi, UINT32 *spi)
 { return tt_IPsecSaContextGetSpi0(eng, id, get_spi, spi); }
 static WINAPI DWORD tt_IPsecSaContextSetSpi0(HANDLE eng, UINT64 id, const void *get_spi, UINT32 spi)
-{ (void)id; (void)get_spi; (void)spi; return wfp_has_session(eng) ? 0 : ERROR_INVALID_HANDLE; }
+{ (void)id; (void)get_spi; (void)spi; return wfp_has_session(eng) ? 0 : wfp_ext_session_err(eng); }
 static WINAPI DWORD tt_IPsecSaContextSubscribe0(HANDLE eng, const void *sub, void *cb, void *ctx, HANDLE *out)
-{ (void)sub; (void)cb; (void)ctx; if (!out || !tt_mem_writable(out, sizeof *out)) return FWP_E_NULL_POINTER_; *out = nullptr; if (!wfp_has_session(eng)) return ERROR_INVALID_HANDLE; *out = wfp_ext_alloc(11); return 0; }
+{ (void)sub; (void)cb; (void)ctx; if (!out || !tt_mem_writable(out, sizeof *out)) return FWP_E_NULL_POINTER_; *out = nullptr; if (!wfp_has_session(eng)) return wfp_ext_session_err(eng); *out = wfp_ext_alloc(11); return 0; }
 static WINAPI DWORD tt_IPsecSaContextSubscriptionsGet0(HANDLE eng, void ***entries, UINT32 *num)
-{ if (!entries || !tt_mem_writable(entries, sizeof *entries) || !num || !tt_mem_writable(num, sizeof *num)) return FWP_E_NULL_POINTER_; *entries = nullptr; *num = 0; return wfp_has_session(eng) ? 0 : ERROR_INVALID_HANDLE; }
+{ if (!entries || !tt_mem_writable(entries, sizeof *entries) || !num || !tt_mem_writable(num, sizeof *num)) return FWP_E_NULL_POINTER_; *entries = nullptr; *num = 0; return wfp_has_session(eng) ? 0 : wfp_ext_session_err(eng); }
 static WINAPI DWORD tt_IPsecSaContextUnsubscribe0(HANDLE eng, HANDLE sub)
-{ if (!wfp_has_session(eng)) return ERROR_INVALID_HANDLE; return wfp_ext_free(sub, 11) ? 0 : ERROR_INVALID_HANDLE; }
+{ if (!wfp_has_session(eng)) return wfp_ext_session_err(eng); return wfp_ext_free(sub, 11) ? 0 : ERROR_INVALID_HANDLE; }
 static WINAPI DWORD tt_IPsecSaContextUpdate0(HANDLE eng, UINT64 id, const void *params)
-{ (void)id; (void)params; return wfp_has_session(eng) ? 0 : ERROR_INVALID_HANDLE; }
+{ (void)id; (void)params; return wfp_has_session(eng) ? 0 : wfp_ext_session_err(eng); }
 static WINAPI DWORD tt_IPsecSaEnum1(HANDLE eng, HANDLE eh, UINT32 req, void ***entries, UINT32 *num)
 { return tt_IPsecSaEnum0(eng, eh, req, entries, num); }
 
@@ -6530,7 +6566,7 @@ static WINAPI DWORD tt_IkeextGetStatistics1(HANDLE eng, void *stats)
 {
     constexpr size_t IKEEXT_STATISTICS1_SZ = 1660;
     if (!stats || !tt_mem_writable(stats, IKEEXT_STATISTICS1_SZ)) return FWP_E_NULL_POINTER_;
-    if (!wfp_has_session(eng)) return FWP_E_INVALID_PARAMETER_;
+    if (!wfp_has_session(eng)) return FwpEngine::invalid_engine_err(eng);
     memset(stats, 0, IKEEXT_STATISTICS1_SZ);
     return 0;
 }
@@ -6543,9 +6579,9 @@ static WINAPI DWORD tt_IkeextSaGetById1(HANDLE eng, UINT64 id, const GUID *sa_ct
 static WINAPI DWORD tt_IkeextSaGetById2(HANDLE eng, UINT64 id, const GUID *sa_ctx, void **out)
 { (void)sa_ctx; return tt_IkeextSaGetById0(eng, id, out); }
 static WINAPI DWORD tt_IkeextSaUpdateAdditionalAddressesByTunnelId0(HANDLE eng, UINT64 tid, UINT32 flags, const void *addrs, void *r5)
-{ (void)tid; (void)flags; (void)addrs; (void)r5; return wfp_has_session(eng) ? 0 : ERROR_INVALID_HANDLE; }
+{ (void)tid; (void)flags; (void)addrs; (void)r5; return wfp_has_session(eng) ? 0 : wfp_ext_session_err(eng); }
 static WINAPI DWORD tt_IkeextSaUpdatePreferredAddressesByTunnelId0(HANDLE eng, UINT64 tid, UINT32 flags, const void *addrs, void *r5)
-{ (void)tid; (void)flags; (void)addrs; (void)r5; return wfp_has_session(eng) ? 0 : ERROR_INVALID_HANDLE; }
+{ (void)tid; (void)flags; (void)addrs; (void)r5; return wfp_has_session(eng) ? 0 : wfp_ext_session_err(eng); }
 
 /* ---- 6. NamespaceCallout / WfpDP / WfpRIO* (18) ---- */
 static WINAPI DWORD tt_NamespaceCallout(void *a1, void *a2, void *a3) { (void)a1; (void)a2; (void)a3; return 0; }

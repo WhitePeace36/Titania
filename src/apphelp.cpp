@@ -244,6 +244,7 @@ constexpr DWORD SDB_MAX_EXES_              = 16u;
 constexpr DWORD SDB_MAX_LAYERS_            = 8u;
 constexpr DWORD SDB_MAX_SDBS_              = 16u;
 constexpr DWORD HID_DATABASE_FULLPATH_     = 0x00000002u;
+constexpr DWORD HID_NO_DATABASE_           = 0x00000004u;
 constexpr DWORD SDB_DATABASE_MAIN_SHIM_    = 0x80030000u;
 constexpr DWORD SDB_DATABASE_MAIN_MSI_     = 0x80020000u;
 constexpr DWORD SDB_DATABASE_MAIN_DRIVERS_ = 0x80040000u;
@@ -1307,7 +1308,7 @@ const WCHAR *sdb_tag_to_wstr(TAG tag)
     case TAG_INDEX_FLAGS_:            return (const WCHAR *)u"INDEX_FLAGS";
     case TAG_DATA_VALUETYPE_:         return (const WCHAR *)u"DATA_VALUETYPE";
     case TAG_DATA_DWORD_:             return (const WCHAR *)u"DATA_DWORD";
-    case TAG_OS_PLATFORM_:            return (const WCHAR *)u"OS_PLATFORM";
+    case TAG_OS_PLATFORM_:            return (const WCHAR *)u"GUEST_TARGET_PLATFORM"; /* Win10/11 renamed 0x4023 */
     case TAG_LINKER_VERSION_:         return (const WCHAR *)u"LINKER_VERSION";
     case TAG_LINK_DATE_:              return (const WCHAR *)u"LINK_DATE";
     case TAG_TIME_:                   return (const WCHAR *)u"TIME";
@@ -1479,8 +1480,8 @@ static WINAPI PDB tt_SdbOpenDatabase(LPCWSTR path, DWORD type)
 static WINAPI PDB tt_SdbCreateDatabase(LPCWSTR path, DWORD type)
 {
     if (!path) {
-        /* Win11 26100: NULL path creates an in-memory SDB handle without modifying GLE */
-        DWORD hdr[3] = { 2u, 1u, SDB_MAGIC_ };
+        /* Win11 26100: NULL path creates an in-memory SDB v3.0 handle without modifying GLE */
+        DWORD hdr[3] = { 3u, 0u, SDB_MAGIC_ };
         PdbEntry entry;
         entry.data.resize(sizeof(hdr));
         memcpy(entry.data.data(), hdr, sizeof(hdr));
@@ -1496,7 +1497,7 @@ static WINAPI PDB tt_SdbCreateDatabase(LPCWSTR path, DWORD type)
     std::u16string open_path = normalize_sdb_path(raw_path, type);
     if (open_path.empty()) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return nullptr; }
 
-    DWORD hdr[3] = { 2u, 1u, SDB_MAGIC_ };
+    DWORD hdr[3] = { 3u, 0u, SDB_MAGIC_ };
     std::vector<BYTE> data(sizeof(hdr));
     memcpy(data.data(), hdr, sizeof(hdr));
     if (!pdb_write_file_to_disk(open_path, data)) {
@@ -2342,6 +2343,10 @@ static WINAPI HSDB tt_SdbInitDatabase(DWORD flags, LPCWSTR path)
     }
     if ((flags & HID_DATABASE_FULLPATH_) && db_path.empty())
         return nullptr;
+    /* Non-main DB type bits (0x000F0000 without 0xF0000000) require a database path unless HID_NO_DATABASE. */
+    if (db_path.empty() && !(flags & HID_NO_DATABASE_) &&
+        (flags & 0x000F0000u) != 0 && (flags & 0xF0000000u) == 0)
+        return nullptr;
     /* If a real SDB file exists at db_path, load it into main_pdb so matching/queries work */
     PDB main_pdb = nullptr;
     if (!db_path.empty()) {
@@ -2746,7 +2751,12 @@ static WINAPI BOOL tt_SdbGetDatabaseVersion(LPCWSTR path, DWORD *pdwMajor, DWORD
 
 static WINAPI BOOL tt_SdbGetDatabaseInformation(PDB pdb, DB_INFORMATION_ *pInfo)
 {
-    if (!pdb || !pInfo || !tt_mem_writable(pInfo, sizeof(DB_INFORMATION_))) return FALSE;
+    if (!pdb || !pInfo) {
+        ULONG_PTR info[2] = { !pInfo ? 1u : 0u, 0u };
+        tt_RaiseException(0xC0000005u, 0, 2, info);
+        return FALSE;
+    }
+    if (!tt_mem_writable(pInfo, sizeof(DB_INFORMATION_))) return FALSE;
     DB_INFORMATION_ info{};
     pthread_mutex_lock(&pdb_lock);
     auto it = pdb_handles.find((uintptr_t)pdb);
@@ -2811,6 +2821,12 @@ static WINAPI BOOL tt_SdbGetDatabaseInformationByName(LPCWSTR path, DB_INFORMATI
 {
     PDB pdb = tt_SdbOpenDatabase(path, SDB_PATH_DOS_);
     if (!pdb) return FALSE;
+    if (!pInfo) {
+        tt_SdbCloseDatabase(pdb);
+        ULONG_PTR info[2] = { 1u, 0u };
+        tt_RaiseException(0xC0000005u, 0, 2, info);
+        return FALSE;
+    }
     BOOL ok = tt_SdbGetDatabaseInformation(pdb, pInfo);
     tt_SdbCloseDatabase(pdb);
     return ok;
@@ -3916,7 +3932,11 @@ static WINAPI BOOL tt_SdbSetApphelpDebugParameters(DWORD dwLevel, DWORD dwUnk)
 static WINAPI BOOL tt_ApphelpCheckShellObject(const GUID *clsid, BOOL shim, ULONGLONG *flags)
 {
     (void)shim;
-    if (!clsid) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!clsid) {
+        ULONG_PTR info[2] = { 0, 0 };
+        tt_RaiseException(0xC0000005u, 0, 2, info);
+        return FALSE;
+    }
     GUID g = {};
     if (!read_guid(clsid, &g)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (flags) {
