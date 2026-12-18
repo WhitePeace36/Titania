@@ -331,6 +331,25 @@ struct PipeFdPin {
         pipe_fd_unref(q);
     }
 };
+/* Bound AF_UNIX SO_SNDBUF on connected named-pipe sockets so hosts with large net.core.wmem_default
+ * (e.g. 8 MiB -> 16 MiB kernel SO_SNDBUF) still give Windows backpressure for large writes (CPython
+ * test_stdin_broken_pipe 4 MiB write on an 8 KiB pipe), while keeping >= 128 KiB (256 KiB kernel)
+ * on SOCK_SEQPACKET message pipes so 64 KiB framed chunks never fail with EMSGSIZE. */
+void pipe_apply_bufsize(int fd, bool message, uint32_t hint)
+{
+    if (fd < 0) return;
+    uint32_t v;
+    if (message) {
+        v = hint ? hint : 131072u;
+        if (v < 131072u) v = 131072u;
+    } else {
+        v = hint ? hint : 65536u;
+        if (v < 16384u) v = 16384u;
+    }
+    if (v > (1u << 20)) v = (1u << 20);
+    int sz = (int)v;
+    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof sz);
+}
 /* the server's connected socket; a client that connected before ConnectNamedPipe is accepted now */
 int server_fd(tt_object *o, tt_pipe *p)
 {
@@ -350,6 +369,8 @@ int server_fd(tt_object *o, tt_pipe *p)
     for (int i = 0; i < 1000; i++) {   /* the client connects before it marks the slot: it is queued */
         int c = accept4(p->listen_fd, NULL, NULL, SOCK_CLOEXEC);
         if (c >= 0) {
+            ns_slot *sl = slot_of(p);
+            pipe_apply_bufsize(c, p->message, sl ? sl->out_size : 0);
             int expected = -1;
             if (!__atomic_compare_exchange_n(&o->u.file.fd, &expected, c, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
                 close(c);
@@ -895,11 +916,12 @@ static void end_disconnect(tt_object *o, tt_pipe *p);
  * the client's socket fd or -1 */
 void tt_pipe_accept_done(tt_object *o, int fd)
 {
+    tt_pipe *p = o->u.file.pipe;
     if (fd >= 0) {
+        if (p) { ns_slot *sl = slot_of(p); pipe_apply_bufsize(fd, p->message, sl ? sl->out_size : 0); }
         int expected = -1;
         if (!__atomic_compare_exchange_n(&o->u.file.fd, &expected, fd, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) close(fd);
     }
-    tt_pipe *p = o->u.file.pipe;
     if (!p) return;
     if (fd >= 0 && __atomic_load_n(&p->closed, __ATOMIC_SEQ_CST)) end_disconnect(o, p);   /* a connect that completed after the last CloseHandle */
     pipe_idle_wake(o, &p->accepts);
@@ -1254,6 +1276,7 @@ static int install_accepted_fd(tt_object *o, tt_pipe *p, int c)
             close(c);
             return -1;
         }
+        pipe_apply_bufsize(c, p->message, s ? s->out_size : 0);
         int expected = -1;
         if (!__atomic_compare_exchange_n(&o->u.file.fd, &expected, c, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
             unguard(p->n);
@@ -1468,11 +1491,13 @@ HANDLE tt_pipe_open_client(const char *name, DWORD access, DWORD flags)
         bump(n);
     }
     bool message = pg->pipe_mode & 4;
+    uint32_t in_size = (!err && slot >= 0) ? pg->slots[slot].in_size : 0;
     unguard(n);
     if (err) {
         if (__builtin_expect(tt_debug >= 2, 0)) { int se = errno; TT_TRACE("pipe_open_client('%s' acc=%#x) failed err=%u live=%d slot=%d\n", name, (unsigned)access, (unsigned)err, live, slot); errno = se; }
         tt_object_release(o); ns_release(n); tt_set_last_error(err); return INVALID_HANDLE_VALUE;
     }
+    pipe_apply_bufsize(s, message, in_size);
     wait_accepted(n, slot, gen, pending);
     o->u.file.fd = s;
     o->u.file.overlapped = (flags & 0x40000000) != 0;

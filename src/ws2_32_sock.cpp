@@ -367,7 +367,28 @@ static WINAPI int tt_listen(SOCKET h, int backlog)
     /* an unbound stream socket: WSAEINVAL (bug: Linux binds it to a random port and listens, so a
        later accept waited forever) */
     if (r.s->type == SOCK_STREAM && r.s->state != ST_LISTENING && (r.s->family == AF_INET || r.s->family == AF_INET6) && unbound(r.s, r.fd)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
-    if (listen(r.fd, backlog == 0x7FFFFFFF /* SOMAXCONN */ || backlog > SOMAXCONN ? SOMAXCONN : backlog)) return fail();
+    int bl = backlog == 0x7FFFFFFF /* SOMAXCONN */ || backlog > SOMAXCONN ? SOMAXCONN : backlog;
+    if (listen(r.fd, bl)) {
+        int e = errno;
+        /* Linux inet_csk_listen_start() re-checks SO_REUSEADDR after tt_bind restored it to 0;
+         * retry over TIME_WAIT-only conflicts with temporary SO_REUSEADDR=1, restoring 0 right after. */
+        if (e == EADDRINUSE && r.s->type == SOCK_STREAM && (r.s->family == AF_INET || r.s->family == AF_INET6)) {
+            int ru = 0; socklen_t rl = sizeof ru;
+            sockaddr_storage ss = {}; socklen_t sl = sizeof ss;
+            if (!getsockopt(r.fd, SOL_SOCKET, SO_REUSEADDR, &ru, &rl) && !ru &&
+                !getsockname(r.fd, (sockaddr *)&ss, &sl) &&
+                tcp_conflict_only_timewait(r.fd, ss)) {
+                int one = 1, zero = 0;
+                if (!setsockopt(r.fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one)) {
+                    int rc = listen(r.fd, bl);
+                    int re = errno;
+                    setsockopt(r.fd, SOL_SOCKET, SO_REUSEADDR, &zero, sizeof zero);
+                    e = rc ? re : 0;
+                }
+            }
+        }
+        if (e) { errno = e; return fail(); }
+    }
     set_state(r.s, ST_LISTENING);
     return wsa_ok(0);
 }
