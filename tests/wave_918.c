@@ -437,11 +437,11 @@ static void test_riched20(void)
         DestroyWindow(hw);
     }
 
-    /* Single-line EM_REPLACESEL returns original length */
+    /* Single-line EM_REPLACESEL returns post-normalization length (truncated at \r\n -> 5) */
     HWND hws = CreateWindowExA(0, "RichEdit20A", "", WS_POPUP, 0, 0, 200, 30, NULL, NULL, NULL, NULL);
     if (hws) {
         LRESULT r = SendMessageA(hws, EM_REPLACESEL, 0, (LPARAM)"line1\r\nline2");
-        CHECK(r == 12, "single-line EM_REPLACESEL returned %ld, expected 12", (long)r);
+        CHECK(r == 5, "single-line EM_REPLACESEL returned %ld, expected 5", (long)r);
         DestroyWindow(hws);
     }
 }
