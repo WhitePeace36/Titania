@@ -4328,3 +4328,9 @@ src/usrmarshal.cpp        ^(wave_1225_wineism_tail|marshal|p1_stub_zero_ndrmarsh
 tests/wave_1226_w24_s107_p3.c ^wave_1226_w24_s107_p3\b
 src/p3_nobuiltin_a.cpp    ^(wave_1226_w24_s107_p3|wave_1215_p3_nobuiltin_a)\b
 src/p3_nobuiltin_c.cpp    ^(wave_1226_w24_s107_p3|wave_1220_p3_nobuiltin_c)\b
+
+# wave_1227: Wave #24 sweep108 Win11 26100 parity (p3_nobuiltin_b + RtlRunOnce/InitOnce)
+tests/wave_1227_w24_s108_p3.c ^wave_1227_w24_s108_p3\b
+src/p3_nobuiltin_b.cpp    ^(wave_1227_w24_s108_p3|wave_1216_p3_nobuiltin_b)\b
+src/rtl_sync.cpp          ^(wave_1227_w24_s108_p3|wave_1222_w23_s105_core|sync)\b
+src/sync.cpp              ^(wave_1227_w24_s108_p3|wave_1222_w23_s105_core|sync)\b

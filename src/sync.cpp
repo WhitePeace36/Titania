@@ -4811,35 +4811,49 @@ static WINAPI TT_NOSP void tt_WakeByAddressSingle(void *addr)
 typedef union { void *Ptr; } INIT_ONCE;
 TT_COLD_FN static uintptr_t init_once_wait(uintptr_t p, uintptr_t v) { return (uintptr_t)tt_WaitOnAddress((void *)p, &v, sizeof v, INFINITE); }
 
+TT_COLD_FN static uintptr_t init_once_bad_pending(uintptr_t p, uintptr_t st)
+{
+    ULONG_PTR info[2] = { 1, (ULONG_PTR)p };
+    tt_RaiseException(st == 0x80000001u ? 0x80000001u : 0xC0000005u, 0, 2, info);
+    return FALSE;
+}
+
+static inline BOOL init_once_store_pending(BOOL *pending, BOOL val)
+{
+    NTSTATUS st = 0;
+    if (__builtin_expect(!pending || !tt_probe_write_range(pending, sizeof(BOOL), &st), 0))
+        return (BOOL)TT_COLD_CALL(init_once_bad_pending, pending, (uintptr_t)st);
+    *pending = val;
+    return TRUE;
+}
+
 static WINAPI BOOL tt_InitOnceBeginInitialize(INIT_ONCE *once, DWORD flags, BOOL *pending, void **ctx)
 {
-    if (!once || !pending || (flags & ~3u) || (flags & 3u) == 3u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!once || (flags & ~3u) || (flags & 3u) == 3u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     uintptr_t *p = (uintptr_t *)&once->Ptr;
     if (flags & 1 /* CHECK_ONLY: never begins an initialisation */) {
         uintptr_t v = __atomic_load_n(p, __ATOMIC_ACQUIRE);
         if ((v & 3) != 2) { tt_set_last_error(31 /* ERROR_GEN_FAILURE: STATUS_UNSUCCESSFUL */); return FALSE; }
-        *pending = FALSE;
         if (ctx) *ctx = (void *)(v & ~(uintptr_t)3);
-        return TRUE;
+        return init_once_store_pending(pending, FALSE);
     }
     for (;;) {
         uintptr_t v = __atomic_load_n(p, __ATOMIC_ACQUIRE);
         switch (v & 3) {
         case 0:
-            if (__atomic_compare_exchange_n(p, &v, (flags & 2) ? 3 : 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) { *pending = TRUE; return TRUE; }
+            if (__atomic_compare_exchange_n(p, &v, (flags & 2) ? 3 : 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+                return init_once_store_pending(pending, TRUE);
             continue;
         case 1:   /* a synchronous initialisation in progress: wait for it */
             if (flags & 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
             TT_COLD_CALL(init_once_wait, p, v);
             continue;
         case 2:
-            *pending = FALSE;
             if (ctx) *ctx = (void *)(v & ~(uintptr_t)3);
-            return TRUE;
+            return init_once_store_pending(pending, FALSE);
         default:  /* an asynchronous one: only async callers may join */
             if (!(flags & 2)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-            *pending = TRUE;
-            return TRUE;
+            return init_once_store_pending(pending, TRUE);
         }
     }
 }
@@ -4855,7 +4869,10 @@ static WINAPI BOOL tt_InitOnceComplete(INIT_ONCE *once, DWORD flags, void *ctx)
     for (;;) {
         uintptr_t v = __atomic_load_n(p, __ATOMIC_ACQUIRE);
         if ((v & 3) == 1 || (v & 3) == 3) {
-            if ((v & 3) == 3 && !(flags & 2)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+            if (((v & 3) == 3 && !(flags & 2)) || ((v & 3) == 1 && (flags & 2))) {
+                tt_set_last_error(ERROR_INVALID_PARAMETER);
+                return FALSE;
+            }
             if (!__atomic_compare_exchange_n(p, &v, nv, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) continue;
             tt_WakeByAddressAll(p);
             return TRUE;

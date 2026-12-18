@@ -41,9 +41,16 @@
 #include <vector>
 
 extern HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 
 /* Named namespace for all COM interfaces/classes (prevents GCC IPA devirtualization on guest pointers). */
 namespace tt_p3_nobuiltin_b {
+
+static __attribute__((noinline, cold)) void raise_av(ULONG_PTR is_write, ULONG_PTR addr)
+{
+    ULONG_PTR info[2] = { is_write, addr };
+    tt_RaiseException(0xC0000005u /* STATUS_ACCESS_VIOLATION */, 0, 2, info);
+}
 
 using tt::IUnknown;
 
@@ -2489,13 +2496,14 @@ static HRESULT create_netcfg(const GUID &iid, void **out)
 
 TT_COM_CLASS(CNetCfg, CLSID_CNetCfg_, create_netcfg)
 
-static WINAPI HRESULT tt_netcfgx_DllCanUnloadNow(void) { return S_FALSE; }
+static WINAPI HRESULT tt_netcfgx_DllCanUnloadNow(void) { return S_OK; }
 static WINAPI HRESULT tt_netcfgx_DllRegisterServer(void) { return S_OK; }
 static WINAPI HRESULT tt_netcfgx_DllUnregisterServer(void) { return S_OK; }
 static WINAPI HRESULT tt_netcfgx_DllGetClassObject(const GUID *c, const GUID *i, void **o)
 {
-    static const GUID *const kList[] = { &CLSID_CNetCfg_ };
-    return dll_get_class_object_list(kList, 1, c, i, o);
+    /* Win11 26100: netcfgx!DllGetClassObject returns CLASS_E_CLASSNOTAVAILABLE for CLSID_CNetCfg
+     * (while CoCreateInstance(CLSID_CNetCfg) still succeeds via TT_COM_CLASS). */
+    return dll_get_class_object_list(nullptr, 0, c, i, o);
 }
 
 static WINAPI HRESULT tt_HrDiAddComponentToINetCfg(INetCfg_ *pnc, INetCfgComponent_ **ppncc,
@@ -2592,7 +2600,12 @@ static WINAPI DWORD tt_NetClassInstaller(DWORD InstallFunction, HANDLE DeviceInf
 static WINAPI BOOL tt_NetPropPageProvider(void *lpPropSheetPageRequest, void *lpfnAddPropSheetPageProc, LPARAM lParam)
 {
     (void)lParam;
-    if (!lpPropSheetPageRequest || !tt_mem_readable(lpPropSheetPageRequest, sizeof(DWORD)) || !lpfnAddPropSheetPageProc) {
+    if (!lpPropSheetPageRequest || !tt_mem_readable(lpPropSheetPageRequest, sizeof(DWORD))) {
+        raise_av(0, (ULONG_PTR)lpPropSheetPageRequest);
+        tt_set_last_error(ERROR_INVALID_PARAM_);
+        return FALSE;
+    }
+    if (!lpfnAddPropSheetPageProc) {
         tt_set_last_error(ERROR_INVALID_PARAM_);
         return FALSE;
     }
@@ -2680,10 +2693,18 @@ static std::atomic<DWORD> g_ps_last_completion_err{ 0 };
 
 static WINAPI DWORD tt_GetCLRVersionForPSVersion(const WCHAR *psVersion, WCHAR *clrVersion, DWORD *cchClrVersion)
 {
+    if (!psVersion || !cchClrVersion) {
+#if TT_64
+        return 0xFFFA0000u;
+#else
+        raise_av(0, (ULONG_PTR)(psVersion ? (const void *)cchClrVersion : (const void *)psVersion));
+        return ERROR_INVALID_PARAM_;
+#endif
+    }
     std::u16string ver;
     if (!read_guest_wstr(psVersion, &ver, 64u) || ver.empty())
         return ERROR_INVALID_PARAM_;
-    if (!cchClrVersion || !tt_mem_writable(cchClrVersion, sizeof(DWORD)))
+    if (!tt_mem_writable(cchClrVersion, sizeof(DWORD)))
         return ERROR_INVALID_PARAM_;
 
     const char16_t *out = u"v4.0.30319";
@@ -2703,8 +2724,14 @@ static WINAPI DWORD tt_GetCLRVersionForPSVersion(const WCHAR *psVersion, WCHAR *
 static WINAPI DWORD tt_PerformWSManPluginReportCompletion(void *requestDetails, DWORD flags, DWORD errorCode,
                                                           const WCHAR *extendedInformation)
 {
-    if (!requestDetails || !tt_mem_readable(requestDetails, sizeof(void *)))
-        return ERROR_INVALID_PARAM_;
+    if (!requestDetails || !tt_mem_readable(requestDetails, sizeof(void *))) {
+#if TT_64
+        return 1u; /* ERROR_INVALID_FUNCTION on Win11 26100 x64 */
+#else
+        raise_av(0, (ULONG_PTR)requestDetails);
+        return 1u;
+#endif
+    }
     std::u16string ext;
     if (extendedInformation && !read_guest_wstr(extendedInformation, &ext, 4096u))
         return ERROR_INVALID_PARAM_;
@@ -2716,8 +2743,10 @@ static WINAPI DWORD tt_PerformWSManPluginReportCompletion(void *requestDetails, 
 static WINAPI DWORD tt_WSManPluginStartup(DWORD flags, const WCHAR *applicationIdentification,
                                           const WCHAR *extraInfo, void **pluginContext)
 {
-    if (!pluginContext || !tt_mem_writable(pluginContext, sizeof(void *)))
+    if (!pluginContext || !tt_mem_writable(pluginContext, sizeof(void *))) {
+        raise_av(1, (ULONG_PTR)pluginContext);
         return ERROR_INVALID_PARAM_;
+    }
     *pluginContext = nullptr;
     std::u16string app_id, extra;
     if (applicationIdentification && !read_guest_wstr(applicationIdentification, &app_id, 1024u))
@@ -2764,7 +2793,8 @@ static WINAPI void tt_WSManPluginShell(void *pluginContext, void *requestDetails
                                        void *startupInfo, void *inboundShellInformation)
 {
     (void)flags; (void)startupInfo; (void)inboundShellInformation;
-    if (!pluginContext || !requestDetails || !tt_mem_readable(requestDetails, sizeof(void *))) {
+    if (!pluginContext || !requestDetails) return;
+    if (!tt_mem_readable(requestDetails, sizeof(void *))) {
         tt_set_last_error(ERROR_INVALID_PARAM_);
         return;
     }
@@ -2797,7 +2827,8 @@ static WINAPI void tt_WSManPluginCommand(void *requestDetails, DWORD flags, void
                                          const WCHAR *commandLine, void *arguments)
 {
     (void)flags; (void)arguments;
-    if (!requestDetails || !tt_mem_readable(requestDetails, sizeof(void *)) || !shellContext) {
+    if (!requestDetails || !shellContext) return;
+    if (!tt_mem_readable(requestDetails, sizeof(void *))) {
         tt_set_last_error(ERROR_INVALID_PARAM_);
         return;
     }
@@ -2832,7 +2863,8 @@ static WINAPI void tt_WSManPluginSend(void *requestDetails, DWORD flags, void *s
                                       void *commandContext, const WCHAR *stream, void *inboundData)
 {
     (void)flags; (void)inboundData;
-    if (!requestDetails || !tt_mem_readable(requestDetails, sizeof(void *)) || !shellContext) {
+    if (!requestDetails || !shellContext) return;
+    if (!tt_mem_readable(requestDetails, sizeof(void *))) {
         tt_set_last_error(ERROR_INVALID_PARAM_);
         return;
     }
@@ -2855,7 +2887,8 @@ static WINAPI void tt_WSManPluginReceive(void *requestDetails, DWORD flags, void
                                          void *commandContext, void *streamSet)
 {
     (void)flags; (void)streamSet;
-    if (!requestDetails || !tt_mem_readable(requestDetails, sizeof(void *)) || !shellContext) {
+    if (!requestDetails || !shellContext) return;
+    if (!tt_mem_readable(requestDetails, sizeof(void *))) {
         tt_set_last_error(ERROR_INVALID_PARAM_);
         return;
     }
@@ -2875,7 +2908,8 @@ static WINAPI void tt_WSManPluginSignal(void *requestDetails, DWORD flags, void 
                                         void *commandContext, const WCHAR *code)
 {
     (void)flags;
-    if (!requestDetails || !tt_mem_readable(requestDetails, sizeof(void *)) || !shellContext) {
+    if (!requestDetails || !shellContext) return;
+    if (!tt_mem_readable(requestDetails, sizeof(void *))) {
         tt_set_last_error(ERROR_INVALID_PARAM_);
         return;
     }
@@ -2899,7 +2933,8 @@ static WINAPI void tt_WSManPluginConnect(void *requestDetails, DWORD flags, void
                                          void *commandContext, void *inboundConnectInformation)
 {
     (void)flags; (void)inboundConnectInformation;
-    if (!requestDetails || !tt_mem_readable(requestDetails, sizeof(void *)) || !shellContext) {
+    if (!requestDetails || !shellContext) return;
+    if (!tt_mem_readable(requestDetails, sizeof(void *))) {
         tt_set_last_error(ERROR_INVALID_PARAM_);
         return;
     }
@@ -3162,6 +3197,10 @@ static WINAPI void tt_DXDitherArray(const DXDitherDesc *pDesc)
         !tt_mem_readable(desc.pSamples, bytes) || !tt_mem_writable(desc.pSamples, bytes))
         return;
 
+    DWORD fmt_id = desc.DestSurfaceFmt & 0xFFu;
+    /* Win11 26100: DXDitherArray only dithers lower-bit-depth target formats (RGB555/RGB565/RGB8/ARGB4444/ARGB1555). */
+    if (fmt_id < 5u || fmt_id > 9u) return;
+
     /* 4x4 Bayer ordered dither matrix (0..15) */
     static const BYTE kBayer[4][4] = {
         {  0,  8,  2, 10 },
@@ -3170,7 +3209,8 @@ static WINAPI void tt_DXDitherArray(const DXDitherDesc *pDesc)
         { 15,  7, 13,  5 }
     };
     const BYTE *row = kBayer[desc.y & 3u];
-    bool is565 = (desc.DestSurfaceFmt & 0xFFu) == 3u;
+    int rb_shift = (fmt_id == 8u) ? 4 : 3;
+    int g_shift  = (fmt_id == 6u) ? 2 : rb_shift;
     for (ULONG i = 0; i < desc.cSamples; i++) {
         DXSample s{};
         memcpy(&s, desc.pSamples + i, sizeof(DXSample));
@@ -3180,9 +3220,9 @@ static WINAPI void tt_DXDitherArray(const DXDitherDesc *pDesc)
             if (v > 255) v = 255;
             return (BYTE)(v & ~((1 << shift) - 1));
         };
-        s.Red   = clamp_q((int)s.Red   + (t >> 1), 3);
-        s.Green = clamp_q((int)s.Green + (t >> (is565 ? 2 : 1)), is565 ? 2 : 3);
-        s.Blue  = clamp_q((int)s.Blue  + (t >> 1), 3);
+        s.Red   = clamp_q((int)s.Red   + (t >> 1), rb_shift);
+        s.Green = clamp_q((int)s.Green + (t >> (g_shift == 2 ? 2 : 1)), g_shift);
+        s.Blue  = clamp_q((int)s.Blue  + (t >> 1), rb_shift);
         memcpy(desc.pSamples + i, &s, sizeof(DXSample));
     }
 }
@@ -3202,15 +3242,15 @@ static WINAPI void tt_DXLinearInterpolateArray(const DXSample *pSrc, DXLiMapInfo
 
     ULONG max_idx = 0;
     for (ULONG i = 0; i < nCount; i++) {
-        ULONG idx1 = (ULONG)info_copy[i].Index + 1u;
-        if (idx1 > max_idx) max_idx = idx1;
+        ULONG idx = (ULONG)info_copy[i].Index + (i + 1u < nCount ? 1u : 0u);
+        if (idx > max_idx) max_idx = idx;
     }
     size_t src_bytes = 0;
     if (!tt::checked_mul((size_t)max_idx + 1u, sizeof(DXSample), &src_bytes) ||
         !tt_mem_readable(pSrc, src_bytes))
         return;
 
-    for (ULONG i = 0; i < nCount; i++) {
+    for (ULONG i = 0; i + 1u < nCount; i++) {
         const DXLiMapInfo &mi = info_copy[i];
         DXSample a{}, b{};
         memcpy(&a, pSrc + mi.Index, sizeof(DXSample));
@@ -3218,14 +3258,56 @@ static WINAPI void tt_DXLinearInterpolateArray(const DXSample *pSrc, DXLiMapInfo
         unsigned w = mi.Weight;
         unsigned iw = 255u - w;
         DXSample r{
-            (BYTE)(((unsigned)a.Blue  * iw + (unsigned)b.Blue  * w + 127u) / 255u),
-            (BYTE)(((unsigned)a.Green * iw + (unsigned)b.Green * w + 127u) / 255u),
-            (BYTE)(((unsigned)a.Red   * iw + (unsigned)b.Red   * w + 127u) / 255u),
-            (BYTE)(((unsigned)a.Alpha * iw + (unsigned)b.Alpha * w + 127u) / 255u)
+            (BYTE)(((unsigned)a.Blue  * w + (unsigned)b.Blue  * iw + 127u) / 255u),
+            (BYTE)(((unsigned)a.Green * w + (unsigned)b.Green * iw + 127u) / 255u),
+            (BYTE)(((unsigned)a.Red   * w + (unsigned)b.Red   * iw + 127u) / 255u),
+            (BYTE)(((unsigned)a.Alpha * w + (unsigned)b.Alpha * iw + 127u) / 255u)
         };
         memcpy(pDest + i, &r, sizeof(DXSample));
     }
+    /* Final sample copies pSrc[Index] directly without reading pSrc[Index + 1] (matches Win11 26100). */
+    DXSample last{};
+    memcpy(&last, pSrc + info_copy[nCount - 1u].Index, sizeof(DXSample));
+    memcpy(pDest + nCount - 1u, &last, sizeof(DXSample));
 }
+
+TT_GUID(CLSID_DXTransformFactory_, 0xD1FE6762, 0xFC48, 0x11D0, 0x88, 0x3A, 0x3C, 0x8B, 0x00, 0xC1, 0x00, 0x00);
+
+static std::atomic<int32_t> g_dxt_objects{ 0 };
+static std::atomic<int32_t> g_dxt_locks{ 0 };
+
+struct IDXTransClassFactory_ : IUnknown {
+    virtual HRESULT WINAPI CreateInstance(IUnknown *outer, const GUID &iid, void **out) = 0;
+    virtual HRESULT WINAPI LockServer(BOOL lock) = 0;
+};
+
+class DXTransClassFactory final : public tt::Com<DXTransClassFactory, IDXTransClassFactory_> {
+public:
+    DXTransClassFactory() { g_dxt_objects.fetch_add(1, std::memory_order_relaxed); }
+    ~DXTransClassFactory() { g_dxt_objects.fetch_sub(1, std::memory_order_relaxed); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return qi(iid, out, { &IID_IClassFactory });
+    }
+    HRESULT WINAPI CreateInstance(IUnknown *outer, const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        *out = nullptr;
+        (void)iid;
+        if (outer) return CLASS_E_NOAGGREGATION;
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI LockServer(BOOL lock) override
+    {
+        if (lock) {
+            g_dxt_locks.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            int32_t c = g_dxt_locks.load(std::memory_order_relaxed);
+            while (c > 0 && !g_dxt_locks.compare_exchange_weak(c, c - 1, std::memory_order_relaxed)) {}
+        }
+        return S_OK;
+    }
+};
 
 static WINAPI HRESULT tt_dxtrans_DllEnumClassObjects(ULONG i, GUID *pclsid, IUnknown **ppUnk)
 {
@@ -3234,15 +3316,39 @@ static WINAPI HRESULT tt_dxtrans_DllEnumClassObjects(ULONG i, GUID *pclsid, IUnk
         return E_POINTER;
     *ppUnk = nullptr;
     memset(pclsid, 0, sizeof(GUID));
-    (void)i;
-    return S_FALSE; /* 0 class objects remaining */
+    if (i == 0u) {
+        auto *cf = new (std::nothrow) DXTransClassFactory();
+        if (!cf) return E_OUTOFMEMORY;
+        *pclsid = CLSID_DXTransformFactory_;
+        *ppUnk = static_cast<IUnknown *>(cf);
+        return S_OK;
+    }
+    return S_FALSE;
 }
 
 static WINAPI HRESULT tt_dxtrans_DllGetClassObject(const GUID *c, const GUID *i, void **o)
 {
-    return dll_get_class_object_list(nullptr, 0, c, i, o);
+    if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER;
+    *o = nullptr;
+    if (!c || !tt_mem_readable(c, sizeof(GUID)) || !i || !tt_mem_readable(i, sizeof(GUID)))
+        return E_INVALIDARG;
+    GUID cg{}, ig{};
+    memcpy(&cg, c, sizeof(GUID));
+    memcpy(&ig, i, sizeof(GUID));
+    if (cg == CLSID_DXTransformFactory_) {
+        auto *cf = new (std::nothrow) DXTransClassFactory();
+        if (!cf) return E_OUTOFMEMORY;
+        HRESULT hr = cf->QueryInterface(ig, o);
+        cf->Release();
+        return hr;
+    }
+    return CLASS_E_CLASSNOTAVAILABLE_;
 }
-static WINAPI HRESULT tt_dxtrans_DllCanUnloadNow(void) { return S_OK; }
+static WINAPI HRESULT tt_dxtrans_DllCanUnloadNow(void)
+{
+    return g_dxt_objects.load(std::memory_order_relaxed) == 0 &&
+           g_dxt_locks.load(std::memory_order_relaxed) == 0 ? S_OK : S_FALSE;
+}
 static WINAPI HRESULT tt_dxtrans_DllRegisterServer(void) { return S_OK; }
 static WINAPI HRESULT tt_dxtrans_DllUnregisterServer(void) { return S_OK; }
 
@@ -3300,6 +3406,10 @@ static WINAPI HRESULT tt_WLInvokeProfileUI(HWND hwndParent, const GUID *pInterfa
                                            DWORD *pdwReasonCode)
 {
     (void)hwndParent; (void)dwFlags; (void)pReserved1; (void)pReserved2;
+    if (!pInterfaceGuid || !tt_mem_readable(pInterfaceGuid, sizeof(GUID))) {
+        raise_av(0, (ULONG_PTR)pInterfaceGuid);
+        return E_INVALIDARG;
+    }
     if (pdwReasonCode) {
         if (!tt_mem_writable(pdwReasonCode, sizeof(DWORD))) return E_POINTER;
         *pdwReasonCode = 0;
@@ -3307,7 +3417,6 @@ static WINAPI HRESULT tt_WLInvokeProfileUI(HWND hwndParent, const GUID *pInterfa
     if (dwStartPage > 2u) return E_INVALIDARG;
     std::u16string pname;
     if (!read_guest_wstr(pwszProfileName, &pname, 256u) || pname.empty()) return E_INVALIDARG;
-    if (!pInterfaceGuid || !tt_mem_readable(pInterfaceGuid, sizeof(GUID))) return E_INVALIDARG;
     return (HRESULT)(0x80070000u | ERROR_CANCELLED_);
 }
 
@@ -3328,9 +3437,9 @@ static WINAPI HRESULT tt_WLInvokeProfileUIFromXMLFile(HWND hwndParent, const WCH
         if (!tt_mem_writable(ppwszOutXml, sizeof(WCHAR *))) return E_POINTER;
         *ppwszOutXml = nullptr;
     }
-    if (pInterfaceGuid && !tt_mem_readable(pInterfaceGuid, sizeof(GUID))) return E_INVALIDARG;
     std::u16string file;
-    if (!read_guest_wstr(pwszXmlFile, &file, 1024u) || file.empty()) return E_INVALIDARG;
+    if (!read_guest_wstr(pwszXmlFile, &file, 1024u) || file.empty()) return (HRESULT)ERROR_OUTOFMEMORY_;
+    if (pInterfaceGuid && !tt_mem_readable(pInterfaceGuid, sizeof(GUID))) return (HRESULT)ERROR_OUTOFMEMORY_;
     if (ppwszOutXml) {
         std::u16string xml = u"<WLANProfile xmlns=\"http://www.microsoft.com/networking/WLAN/profile/v1\"><name>" +
                              file + u"</name></WLANProfile>";
@@ -3388,7 +3497,7 @@ public:
             return E_INVALIDARG;
         OpenQueryWindowStruct oqw{};
         memcpy(&oqw, pQueryWnd, sizeof(oqw));
-        if (oqw.cbStruct < sizeof(OpenQueryWindowStruct)) return E_INVALIDARG;
+        if (oqw.cbStruct < sizeof(OpenQueryWindowStruct)) return S_OK; /* Win11 26100 dsquery */
         /* Non-blocking dialog dismissal: S_FALSE indicates user cancelled / no selection */
         return S_FALSE;
     }
@@ -3445,8 +3554,16 @@ static WINAPI void tt_OpenSavedDsQueryW(HWND hwnd, HINSTANCE hinst, const WCHAR 
 
 static WINAPI HRESULT tt_dsquery_DllGetClassObject(const GUID *c, const GUID *i, void **o)
 {
-    static const GUID *const kList[] = { &CLSID_CommonQuery_ };
-    return dll_get_class_object_list(kList, 1, c, i, o);
+    if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER;
+    *o = nullptr;
+    if (!c || !tt_mem_readable(c, sizeof(GUID)) || !i || !tt_mem_readable(i, sizeof(GUID)))
+        return E_INVALIDARG;
+    GUID cg{}, ig{};
+    memcpy(&cg, c, sizeof(GUID));
+    memcpy(&ig, i, sizeof(GUID));
+    if (cg == CLSID_CommonQuery_ && (ig == IID_IClassFactory || ig == IID_IUnknown))
+        return tt_com_builtin_class_object(cg, ig, o);
+    return CLASS_E_CLASSNOTAVAILABLE_;
 }
 static WINAPI HRESULT tt_dsquery_DllCanUnloadNow(void) { return S_FALSE; }
 static WINAPI HRESULT tt_dsquery_DllRegisterServer(void) { return S_OK; }

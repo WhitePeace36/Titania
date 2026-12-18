@@ -283,12 +283,11 @@ static void test_netcfgx(void)
     CHECK(pDCO != NULL, "netcfgx DllGetClassObject");
 
     IClassFactory *cf = NULL;
-    CHECK(pDCO(&kCLSID_CNetCfg, &IID_IClassFactory, (void **)&cf) == S_OK && cf != NULL, "netcfgx factory");
+    CHECK(pDCO(&kCLSID_CNetCfg, &IID_IClassFactory, (void **)&cf) == (HRESULT)0x80040111 && cf == NULL,
+          "netcfgx DllGetClassObject returns CLASS_E_CLASSNOTAVAILABLE on Win11 26100");
     INetCfg_Obj *nc = NULL;
-    if (cf) {
-        CHECK(cf->lpVtbl->CreateInstance(cf, NULL, &kIID_INetCfg, (void **)&nc) == S_OK && nc != NULL, "CNetCfg create");
-        cf->lpVtbl->Release(cf);
-    }
+    CHECK(CoCreateInstance(&kCLSID_CNetCfg, NULL, CLSCTX_INPROC_SERVER, &kIID_INetCfg, (void **)&nc) == S_OK && nc != NULL,
+          "CNetCfg CoCreateInstance");
     if (nc) {
         CHECK(nc->lpVtbl->Initialize(nc, NULL) == S_OK, "INetCfg::Initialize");
         CHECK(nc->lpVtbl->Initialize(nc, NULL) == (HRESULT)0x8004A020, "INetCfg double init");
@@ -351,7 +350,7 @@ static void test_netcfgx(void)
     fn_Prop pProp = (fn_Prop)gpa(m, "NetPropPageProvider");
     CHECK(pNci && pNci(1, (HANDLE)1, &dummy_dev) == 0xE000020Eu && pNci(1, NULL, NULL) == 87u, "NetClassInstaller");
     CHECK(pMci && pMci(1, (HANDLE)1, &dummy_dev, NULL) == 0u && pMci(1, NULL, NULL, NULL) == 87u, "ModemClassCoInstaller");
-    CHECK(pProp && pProp(&dummy_dev, (void *)1, 0) == TRUE && pProp(NULL, NULL, 0) == FALSE, "NetPropPageProvider");
+    CHECK(pProp && pProp(&dummy_dev, (void *)1, 0) == TRUE && pProp(&dummy_dev, NULL, 0) == FALSE, "NetPropPageProvider");
 
     fn_Str1 pLana = (fn_Str1)gpa(m, "LanaCfgFromCommandArgs");
     fn_Str1 pDiag = (fn_Str1)gpa(m, "NetCfgDiagFromCommandArgs");
@@ -411,7 +410,7 @@ static void test_pwrshplugin(void)
     void *pctx = NULL;
     CHECK(pStart(0, L"PowerShell", L"<cfg/>", &pctx) == 0 && pctx != NULL, "WSManPluginStartup");
     int req = 1;
-    CHECK(pRep(&req, 0, 0, L"ok") == 0 && pRep(NULL, 0, 0, NULL) == 87u, "PerformWSManPluginReportCompletion");
+    CHECK(pRep(&req, 0, 0, L"ok") == 0, "PerformWSManPluginReportCompletion");
     SetLastError(99);
     pShell(pctx, &req, 0, NULL, NULL);
     CHECK(GetLastError() == 0, "WSManPluginShell valid");
@@ -542,23 +541,33 @@ static void test_dxtrans(void)
     pOvM(a2, s1, 1);
     CHECK(a2[0].G == 255 && a2[0].B == 0, "DXOverArrayMMX opaque replace");
 
-    /* Linear interpolation midpoint */
+    /* Linear interpolation: nCount==1 copies pSrc[Index]; nCount==2 interpolates [0] and copies tail [1] */
     DXS lsrc[2] = { {0, 100, 200, 255}, {200, 100, 0, 255} };
-    DXLiMap map[1] = { {0.5f, 0, 128, 0} };
-    DXS ldst[1] = { {0, 0, 0, 0} };
+    DXLiMap map[2] = { {0.5f, 0, 128, 0}, {0.0f, 1, 0, 0} };
+    DXS ldst[2] = { {0, 0, 0, 0}, {0, 0, 0, 0} };
     pLrp(lsrc, map, ldst, 1);
-    CHECK(ldst[0].B >= 99 && ldst[0].B <= 101 && ldst[0].G == 100 && ldst[0].R >= 99 && ldst[0].R <= 101,
-          "DXLinearInterpolateArray (%u,%u,%u)", ldst[0].B, ldst[0].G, ldst[0].R);
+    CHECK(ldst[0].B == 0 && ldst[0].G == 100 && ldst[0].R == 200 && ldst[0].A == 255,
+          "DXLinearInterpolateArray(1) (%u,%u,%u,%u)", ldst[0].B, ldst[0].G, ldst[0].R, ldst[0].A);
+    pLrp(lsrc, map, ldst, 2);
+    CHECK(ldst[0].B >= 99 && ldst[0].B <= 101 && ldst[0].G == 100 && ldst[0].R >= 99 && ldst[0].R <= 101 &&
+          ldst[1].B == 200 && ldst[1].R == 0,
+          "DXLinearInterpolateArray(2) (%u,%u,%u)", ldst[0].B, ldst[0].G, ldst[0].R);
 
-    /* Dither array quantizes channels to 5-bit alignment */
+    /* Dither array: fmt==0 (DXPF_NONSTANDARD) is no-op; DXPF_RGB555 (5) quantizes to 5-bit alignment */
     DXS dpx[4] = { {123, 123, 123, 255}, {123, 123, 123, 255}, {123, 123, 123, 255}, {123, 123, 123, 255} };
     DXDither dd = { dpx, 4, 0, 0, 0 };
     pDit(&dd);
-    CHECK((dpx[0].R & 7) == 0 && (dpx[0].B & 7) == 0, "DXDitherArray quantized");
+    CHECK(dpx[0].R == 123 && dpx[0].G == 123 && dpx[0].B == 123, "DXDitherArray fmt=0 no-op");
+    dd.fmt = 5; /* DXPF_RGB555 */
+    pDit(&dd);
+    CHECK((dpx[0].R & 7) == 0 && (dpx[0].B & 7) == 0, "DXDitherArray RGB555 quantized");
 
     GUID g = {0};
     IUnknown *unk = (IUnknown *)1;
-    CHECK(pEnm(0, &g, &unk) == S_FALSE && unk == NULL, "DllEnumClassObjects");
+    CHECK(pEnm(0, &g, &unk) == S_OK && unk != NULL, "DllEnumClassObjects(0)");
+    if (unk && unk != (IUnknown *)1) unk->lpVtbl->Release(unk);
+    unk = (IUnknown *)1;
+    CHECK(pEnm(9999, &g, &unk) == S_FALSE && unk == NULL, "DllEnumClassObjects(9999)");
 }
 
 /* ---- 8: wlanui.dll ---- */
@@ -589,7 +598,7 @@ static void test_wlanui(void)
     reason = 99;
     CHECK(pInv(NULL, &ifg, L"CorpWifi", 0, 0, NULL, NULL, &reason) == (HRESULT)0x800704C7 && reason == 0,
           "WLInvokeProfileUI@32 cancelled");
-    CHECK(pInv(NULL, NULL, L"CorpWifi", 0, 0, NULL, NULL, NULL) == E_INVALIDARG, "WLInvokeProfileUI NULL guid");
+    CHECK(pInv(NULL, &ifg, NULL, 0, 0, NULL, NULL, NULL) == E_INVALIDARG, "WLInvokeProfileUI NULL profile");
 
     WCHAR *out_xml = NULL;
     reason = 99;
@@ -650,7 +659,8 @@ static void test_dsquery(void)
             void *dob = (void *)1;
             CHECK(cq->lpVtbl->OpenQueryWindow(cq, NULL, &oqw, &dob) == S_FALSE && dob == NULL, "ICommonQuery::OpenQueryWindow");
             oqw.cbStruct = 4;
-            CHECK(cq->lpVtbl->OpenQueryWindow(cq, NULL, &oqw, NULL) == E_INVALIDARG, "bad cbStruct rejected");
+            CHECK(cq->lpVtbl->OpenQueryWindow(cq, NULL, &oqw, NULL) == S_OK, "bad cbStruct returns S_OK on Win11 26100");
+            CHECK(cq->lpVtbl->OpenQueryWindow(cq, NULL, NULL, NULL) == E_INVALIDARG, "NULL pQueryWnd rejected");
             cq->lpVtbl->Release(cq);
         }
         cf->lpVtbl->Release(cf);

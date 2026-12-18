@@ -1656,9 +1656,9 @@ static void test_rtl_sync(void)
     INIT_ONCE once; void *ctx = NULL;
     pOnceInit(&once);
     CHECK(pBegin(&once, 1 /* CHECK_ONLY */, &ctx) == (NTSTATUS_)0xC0000001);
-    CHECK(pBegin(&once, 8, &ctx) == (NTSTATUS_)0xC000000D);
+    CHECK(pBegin(&once, 8, &ctx) == (NTSTATUS_)0xC00000F0);
     CHECK(pBegin(&once, 0, &ctx) == 0x103);
-    CHECK(pComplete(&once, 8, NULL) == (NTSTATUS_)0xC000000D);
+    CHECK(pComplete(&once, 8, NULL) == (NTSTATUS_)0xC00000F0);
     CHECK(pComplete(&once, 0, (void *)0x1230) == 0);
     SetLastError(0x13572468);
     CHECK(pBegin(&once, 0, &ctx) == 0 && ctx == (void *)0x1230 && GetLastError() == 0x13572468);
@@ -1666,7 +1666,7 @@ static void test_rtl_sync(void)
     CHECK(pBegin(&once, 1 /* CHECK_ONLY */, &ctx) == 0 && ctx == (void *)0x1230 && GetLastError() == 0x13572468);
     ctx = NULL;
     CHECK(pBegin(&once, 2 /* ASYNC */, &ctx) == 0 && ctx == (void *)0x1230 && GetLastError() == 0x13572468);
-    CHECK(pBegin(&once, 3 /* CHECK_ONLY | ASYNC */, &ctx) == (NTSTATUS_)0xC000000D && GetLastError() == 0x13572468);
+    CHECK(pBegin(&once, 3 /* CHECK_ONLY | ASYNC */, &ctx) == (NTSTATUS_)0xC00000F0 && GetLastError() == 0x13572468);
     CHECK(pBegin(NULL, 0, &ctx) == (NTSTATUS_)0xC000000D);
     CHECK(pComplete(&once, 0, NULL) != 0);                                              /* already done */
     pOnceInit(&once); ctx = NULL;

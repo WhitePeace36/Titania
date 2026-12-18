@@ -57,13 +57,17 @@ inline DWORD my_tid(void) { return (DWORD)*(ULONG_PTR *)(tt_teb() + TEB_ClientId
 
 /* ================================================================== run once */
 
+static constexpr NTSTATUS ST_INVALID_PARAMETER_2 = (NTSTATUS)0xC00000F0u;
+static constexpr NTSTATUS ST_INVALID_PARAMETER_3 = (NTSTATUS)0xC00000F1u;
+
 static WINAPI __attribute__((noinline, cold)) NTSTATUS rtl_run_once_begin_slow(void *once, ULONG flags, void **ctx)
 {
     KeepLastError keep;
-    if (!once || (flags & ~3u)) return ST_INVALID_PARAMETER;
+    if (!once) return ST_INVALID_PARAMETER;
+    if ((flags & ~3u) || (flags & 3u) == 3u) return ST_INVALID_PARAMETER_2;
     BOOL pending = FALSE;
     if (!tt_sync_init_once_begin(once, flags, &pending, ctx))
-        return tt_get_last_error() == ERROR_INVALID_PARAMETER ? ST_INVALID_PARAMETER : ST_UNSUCCESSFUL;
+        return tt_get_last_error() == ERROR_INVALID_PARAMETER ? ST_INVALID_PARAMETER_2 : ST_UNSUCCESSFUL;
     return pending ? ST_PENDING : ST_SUCCESS;
 }
 static WINAPI TT_NOSP NTSTATUS tt_RtlRunOnceBeginInitialize(void *once, ULONG flags, void **ctx)
@@ -80,10 +84,11 @@ static WINAPI TT_NOSP NTSTATUS tt_RtlRunOnceBeginInitialize(void *once, ULONG fl
 static WINAPI TT_NOSP NTSTATUS tt_RtlRunOnceComplete(void *once, ULONG flags, void *ctx)
 {
     KeepLastError keep;
-    if (flags & ~6u) return ST_INVALID_PARAMETER;
-    if ((uintptr_t)ctx & 3) return (NTSTATUS)0xC00000F1u; /* STATUS_INVALID_PARAMETER_3 */
+    if (!once) return ST_INVALID_PARAMETER;
+    if ((flags & ~6u) || (flags & 6u) == 6u) return ST_INVALID_PARAMETER_2;
+    if (((uintptr_t)ctx & 3) || ((flags & 4u) && ctx)) return ST_INVALID_PARAMETER_3;
     if (tt_sync_init_once_complete(once, flags, ctx)) return ST_SUCCESS;
-    return tt_get_last_error() == ERROR_INVALID_PARAMETER ? ST_INVALID_PARAMETER : ST_UNSUCCESSFUL;
+    return tt_get_last_error() == ERROR_INVALID_PARAMETER ? ST_INVALID_PARAMETER_2 : ST_UNSUCCESSFUL;
 }
 static WINAPI TT_NOSP NTSTATUS tt_RtlRunOnceExecuteOnce(void *once, void *fn, void *param, void **ctx)
 {
