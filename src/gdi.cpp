@@ -150,7 +150,13 @@ extern "C" void tt_gdi_ext_dc_erase(HDC h);
 void tt_gdi::destroy(gdi_obj *o)
 {
     uint32_t i = (uint32_t)(uintptr_t)o->handle & 0xFFFFu;
-    if (i < table.size() && table[i] == o) { table[i] = nullptr; free_slots.push_back(i); }
+    if (i < table.size() && table[i] == o) {
+        table[i] = nullptr;
+        free_slots.push_back(i);
+        /* Win11 batches DeleteObject(HRGN) (Wine gdi32:gdiobj & user_gdi_610 expect its entry kept
+         * until reuse); clear PEB->GdiSharedHandleTable immediately for all other GDI object types. */
+        if (gdi_shared_entries && i < GDI_MAX_HANDLES && o->type != G_REGION) gdi_shared_entries[i] = {};
+    }
     if (o->type == G_BRUSH) { dib_pal_brush_idx.erase(o->handle); brush_orig_hatch.erase(o->handle); }
     if (type_matches(G_DC, o->type)) {
         tt_gdi_icm_mode_erase((HDC)o->handle);
@@ -253,14 +259,18 @@ static WINAPI HGDIOBJ tt_CreatePen(int style, int width, COLORREF c)
     if (style == 5 /* PS_NULL */) return stock[8];
     return gdi_add(new_pen(style, width < 0 ? (int)(0u - (unsigned)width) : width, c));   /* the width's magnitude */
 }
-static WINAPI HGDIOBJ tt_CreatePenIndirect(const LOGPEN_ *lp) { return lp ? tt_CreatePen((int)lp->lopnStyle, lp->lopnWidth.x, lp->lopnColor) : nullptr; }
+static WINAPI HGDIOBJ tt_CreatePenIndirect(const LOGPEN_ *lp)
+{
+    if (!lp || !tt_mem_readable(lp, sizeof *lp)) return nullptr;
+    return tt_CreatePen((int)lp->lopnStyle, lp->lopnWidth.x, lp->lopnColor);
+}
 /* ExtCreatePen validates as win32k does: style entries only for PS_USERSTYLE (1..16 of them, for
  * geometric pens not all zero and none negative), PS_INSIDEFRAME only geometric, PS_ALTERNATE only
  * cosmetic, cosmetic pens 1 wide with a solid brush; a NULL brush makes a geometric pen PS_NULL. */
 static WINAPI HGDIOBJ tt_ExtCreatePen(DWORD style, DWORD width, const LOGBRUSH_ *lb, DWORD nstyle, const DWORD *ustyle)
 {
     ensure_stock();
-    if (!lb) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (!lb || !tt_mem_readable(lb, sizeof *lb)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     bool geometric = (style & 0xF0000) == 0x10000 /* PS_GEOMETRIC */;
     auto invalid = [] { tt_set_last_error(ERROR_INVALID_PARAMETER); return (HGDIOBJ)nullptr; };
     if ((nstyle || ustyle) && (style & 0xF) != 7 /* PS_USERSTYLE */) return invalid();
@@ -269,7 +279,7 @@ static WINAPI HGDIOBJ tt_ExtCreatePen(DWORD style, DWORD width, const LOGBRUSH_ 
     case 0: case 1: case 2: case 3: case 4: break;
     case 7:
         if ((int)nstyle <= 0) return nullptr;   /* no error code, as on Windows */
-        if (nstyle > 16 || !ustyle) return invalid();
+        if (nstyle > 16 || !ustyle || !tt_mem_readable(ustyle, (size_t)nstyle * sizeof(DWORD))) return invalid();
         if (geometric) {
             bool all_zero = true;
             for (DWORD i = 0; i < nstyle; i++) { if ((int)ustyle[i] < 0) return invalid(); if (ustyle[i]) all_zero = false; }
@@ -374,7 +384,7 @@ HGDIOBJ tt_gdi::create_dib_pattern_brush_hglobal(void *g, UINT usage)
 }
 static WINAPI HGDIOBJ tt_CreateBrushIndirect(const LOGBRUSH_ *lb)
 {
-    if (!lb) return nullptr;
+    if (!lb || !tt_mem_readable(lb, sizeof *lb)) return nullptr;
     switch (lb->lbStyle) {
     case 0: return tt_CreateSolidBrush(lb->lbColor);
     case 1: ensure_stock(); return stock[5];                                                   /* BS_NULL -> stock NULL_BRUSH */
@@ -419,21 +429,38 @@ static WINAPI HGDIOBJ tt_CreateHalftonePalette(HDC dc)
 }
 static WINAPI UINT tt_GetPaletteEntries(HGDIOBJ h, UINT start, UINT n, DWORD *out)
 {
-    gdi_guard g;
-    gdi_palette *p = static_cast<gdi_palette *>(gdi_get(h, G_PAL));
-    if (!p) { if (!(n == 0 && out != nullptr)) tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
-    if (!out) return (UINT)p->entries.size();
-    UINT c = 0;
-    for (; c < n && start + c < p->entries.size(); c++) out[c] = p->entries[start + c];
-    return c;
+    std::vector<DWORD> tmp;
+    {
+        gdi_guard g;
+        gdi_palette *p = static_cast<gdi_palette *>(gdi_get(h, G_PAL));
+        if (!p) { if (!(n == 0 && out != nullptr)) tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+        if (!out) return (UINT)p->entries.size();
+        UINT c = start < p->entries.size() ? (UINT)std::min<size_t>(n, p->entries.size() - start) : 0;
+        if (c) tmp.assign(p->entries.begin() + start, p->entries.begin() + start + c);
+    }
+    if (!tmp.empty()) {
+        size_t bytes = 0;
+        if (!tt::checked_mul(tmp.size(), sizeof(DWORD), &bytes) || !tt_mem_writable(out, bytes)) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return 0;
+        }
+        memcpy(out, tmp.data(), bytes);
+    }
+    return (UINT)tmp.size();
 }
 static WINAPI UINT tt_SetPaletteEntries(HGDIOBJ h, UINT start, UINT n, const DWORD *in)
 {
+    if (!in) return 0;
     gdi_guard g;
     gdi_palette *p = static_cast<gdi_palette *>(gdi_get(h, G_PAL));
-    if (!p || p->stock || !in) return 0;
-    UINT c = 0;
-    for (; c < n && start + c < p->entries.size(); c++) p->entries[start + c] = in[c];
+    if (!p || p->stock) return 0;
+    UINT c = start < p->entries.size() ? (UINT)std::min<size_t>(n, p->entries.size() - start) : 0;
+    size_t bytes = 0;
+    if (c && (!tt::checked_mul((size_t)c, sizeof(DWORD), &bytes) || !tt_mem_readable(in, bytes))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return 0;
+    }
+    for (UINT i = 0; i < c; i++) p->entries[start + i] = in[i];
     return c;
 }
 /* ResizePalette: new entries are black (PC flags 0); 1..1024 entries, stock palettes refuse */
@@ -765,6 +792,7 @@ static WINAPI LONG tt_GetBitmapBits(HGDIOBJ h, LONG n, void *out)
     LONG total = (LONG)ws * b->h;
     if (!out) return total;
     DWORD want = std::min<DWORD>((DWORD)n, (DWORD)total);
+    if (want && !tt_mem_writable(out, want)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     DWORD done = 0;
     for (int y = 0; y < b->h && done < want; y++) {
         DWORD c = std::min<DWORD>((DWORD)ws, want - done);
@@ -780,6 +808,9 @@ static WINAPI LONG tt_SetBitmapBits(HGDIOBJ h, DWORD n, const void *in)
     gdi_bitmap *b = static_cast<gdi_bitmap *>(gdi_get(h, G_BITMAP));
     if (!b) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
     long ws = (long)(((long long)b->w * b->bpp + 15) / 16) * 2;
+    uint64_t total = (uint64_t)ws * (uint64_t)b->h;
+    size_t want = (size_t)std::min<uint64_t>(n, total);
+    if (want && !tt_mem_readable(in, want)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     DWORD done = 0;
     for (int y = 0; y < b->h && done < n; y++) {
         DWORD c = std::min((DWORD)ws, n - done);
@@ -788,8 +819,8 @@ static WINAPI LONG tt_SetBitmapBits(HGDIOBJ h, DWORD n, const void *in)
     }
     return (LONG)done;
 }
-static WINAPI BOOL tt_GetBitmapDimensionEx(HGDIOBJ h, SIZE *s) { if (!s) return FALSE; gdi_guard g; gdi_bitmap *b = static_cast<gdi_bitmap *>(gdi_get(h, G_BITMAP)); if (!b) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; } *s = b->dim; return TRUE; }
-static WINAPI BOOL tt_SetBitmapDimensionEx(HGDIOBJ h, int x, int y, SIZE *old) { if (!h) return FALSE; gdi_guard g; gdi_bitmap *b = static_cast<gdi_bitmap *>(gdi_get(h, G_BITMAP)); if (!b) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; } if (old) *old = b->dim; b->dim = { x, y }; return TRUE; }
+static WINAPI BOOL tt_GetBitmapDimensionEx(HGDIOBJ h, SIZE *s) { if (!s || !tt_mem_writable(s, sizeof *s)) return FALSE; gdi_guard g; gdi_bitmap *b = static_cast<gdi_bitmap *>(gdi_get(h, G_BITMAP)); if (!b) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; } *s = b->dim; return TRUE; }
+static WINAPI BOOL tt_SetBitmapDimensionEx(HGDIOBJ h, int x, int y, SIZE *old) { if (!h || (old && !tt_mem_writable(old, sizeof *old))) return FALSE; gdi_guard g; gdi_bitmap *b = static_cast<gdi_bitmap *>(gdi_get(h, G_BITMAP)); if (!b) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; } if (old) *old = b->dim; b->dim = { x, y }; return TRUE; }
 
 /* ---- DIBs: BITMAPINFO in, bitmaps out */
 /* the default colour tables of DIBs without one (GetDIBits of another depth) */
@@ -918,8 +949,11 @@ static bool dib_view(const BIH *bi, UINT usage, gdi_dc *dc, const void *bits, gd
 static WINAPI HGDIOBJ tt_CreateDIBSection(HDC hdc, const BIH *bi, UINT usage, void **bits, HANDLE section, DWORD offset)
 {
     ensure_stock();
+    if (bits) {
+        if (!tt_mem_writable(bits, sizeof *bits)) { tt_set_last_error(ERROR_NOACCESS); return nullptr; }
+        *bits = nullptr;
+    }
     gdi_guard g;
-    if (bits) *bits = nullptr;
     dib_info d;
     if (!bi) return nullptr;
     if (usage > 1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
@@ -1258,6 +1292,17 @@ static WINAPI int tt_SetDIBits(HDC hdc, HGDIOBJ hb, UINT start, UINT n, const vo
     /* buffer row j (memory order): bottom-up it is scan line start + j, y = H - 1 - start - j */
     long long jlo = d.h > 0 ? H - start - b->h : -off, jhi = d.h > 0 ? H - start : b->h - off;   /* [jlo, jhi) */
     jlo = std::max(jlo, 0LL); jhi = std::min(jhi, lines);
+    if (jlo < jhi && cw > 0) {
+        size_t off_bytes = 0, last_row_off = 0;
+        size_t row_bytes = (size_t)(((uint64_t)cw * (uint64_t)d.bpp + 7u) / 8u);
+        if (!tt::checked_mul((size_t)jlo, (size_t)d.stride, &off_bytes) ||
+            !tt::checked_mul((size_t)(jhi - jlo - 1), (size_t)d.stride, &last_row_off) ||
+            last_row_off > SIZE_MAX - row_bytes ||
+            !tt_mem_readable((const uint8_t *)bits + off_bytes, last_row_off + row_bytes)) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return 0;
+        }
+    }
     for (long long j = jlo; j < jhi; j++) {
         long long y = d.h > 0 ? H - 1 - (start + j) : j + off;
         if (y < 0 || y >= b->h) continue;
@@ -1290,6 +1335,12 @@ WINAPI HGDIOBJ tt_gdi::tt_CreateDIBPatternBrushPt(const void *packed, UINT usage
     dib_info d;
     if (usage > 2 || !dib_parse((const BIH *)packed, usage, nullptr, false, &d)) return nullptr;
     if (d.w <= 0 || d.h == 0 || (uint64_t)d.w * (uint64_t)(d.h < 0 ? -(int64_t)d.h : (int64_t)d.h) > (64u << 20)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    size_t bits_bytes = 0;
+    if (!tt::checked_mul((size_t)d.stride, (size_t)(d.h < 0 ? -(int64_t)d.h : (int64_t)d.h), &bits_bytes) ||
+        !tt_mem_readable((const uint8_t *)packed + d.info_size, bits_bytes)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
     gdi_bitmap view; dib_to_view(d, (const uint8_t *)packed + d.info_size, &view);
     gdi_brush *br = new_brush(5, 0, 0);
     br->pw = view.w; br->ph = view.h;

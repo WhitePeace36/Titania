@@ -7,11 +7,14 @@ typedef struct { BYTE peRed, peGreen, peBlue, peFlags; } PALETTEENTRY_;
 /* AnimatePalette: only entries created with PC_RESERVED change */
 static WINAPI BOOL tt_AnimatePalette(HGDIOBJ hp, UINT start, UINT n, const PALETTEENTRY_ *e)
 {
+    if (n && !e) return FALSE;
     gdi_guard g;
     gdi_palette *p = static_cast<gdi_palette *>(gdi_get(hp, G_PAL));
-    if (!p || (e == nullptr && n) || hp == stock[15]) return FALSE;
+    if (!p || hp == stock[15]) return FALSE;
     if (start >= p->entries.size()) return FALSE;
     n = (UINT)std::min<size_t>(n, p->entries.size() - start);
+    size_t bytes = 0;
+    if (n && (!tt::checked_mul((size_t)n, sizeof *e, &bytes) || !tt_mem_readable(e, bytes))) return FALSE;
     for (UINT i = 0; i < n; i++) {
         uint32_t &cur = p->entries[start + i];
         if (!((cur >> 24) & 1 /* PC_RESERVED */)) continue;
@@ -302,16 +305,19 @@ WINAPI UINT tt_gdi::tt_GetDIBColorTable(HDC h, UINT start, UINT n, uint8_t *out)
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
     /* a mono DDB (the default 1x1 one too) has the black and white table (Win11) */
     if (dc->kind != 0 || !dc->surface || (!dc->surface->dib && dc->surface->bpp != 1) || dc->surface->bpp > 8) return 0;
-    UINT c = 0;
-    for (; c < n && start + c < (UINT)dc->surface->ncolors; c++) {
-        uint32_t p = dc->surface->pal[start + c];
-        out[c * 4] = (uint8_t)p; out[c * 4 + 1] = (uint8_t)(p >> 8); out[c * 4 + 2] = (uint8_t)(p >> 16); out[c * 4 + 3] = 0;
+    UINT c = start < (UINT)dc->surface->ncolors ? std::min<UINT>(n, (UINT)dc->surface->ncolors - start) : 0;
+    size_t bytes = 0;
+    if (c && (!tt::checked_mul((size_t)c, 4u, &bytes) || !tt_mem_writable(out, bytes))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    for (UINT i = 0; i < c; i++) {
+        uint32_t p = dc->surface->pal[start + i];
+        out[i * 4] = (uint8_t)p; out[i * 4 + 1] = (uint8_t)(p >> 8); out[i * 4 + 2] = (uint8_t)(p >> 16); out[i * 4 + 3] = 0;
     }
     return c;
 }
 WINAPI UINT tt_gdi::tt_SetDIBColorTable(HDC h, UINT start, UINT n, const uint8_t *in)
 {
-    if (!n || !in || !tt_mem_readable(in, 4) || n > 256) return 0;
+    size_t bytes = 0;
+    if (!n || !in || n > 256 || !tt::checked_mul((size_t)n, 4u, &bytes) || !tt_mem_readable(in, bytes)) return 0;
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
     if (dc->kind != 0 || !dc->surface || !dc->surface->dib || dc->surface->bpp > 8) return 0;
@@ -327,6 +333,7 @@ WINAPI UINT tt_gdi::tt_SetDIBColorTable(HDC h, UINT start, UINT n, const uint8_t
 static inline bool bounds_set(const RECT &r) { return r.left < r.right && r.top < r.bottom; }
 static WINAPI UINT tt_SetBoundsRect(HDC h, const RECT *r, UINT flags)
 {
+    if ((flags & 2u /* DCB_ACCUMULATE */) && r && !tt_mem_readable(r, sizeof *r)) return 0;
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc || dc->type == G_METADC) return 0;
     UINT old = (dc->track_bounds ? 4u /* DCB_ENABLE */ : 8u /* DCB_DISABLE */) |
@@ -353,6 +360,7 @@ static WINAPI UINT tt_SetBoundsRect(HDC h, const RECT *r, UINT flags)
 }
 static WINAPI UINT tt_GetBoundsRect(HDC h, RECT *r, UINT flags)
 {
+    if (r && !tt_mem_writable(r, sizeof *r)) return 0;
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc || dc->type == G_METADC) return 0;
     if (!r) {
@@ -561,13 +569,19 @@ static WINAPI int tt_Escape(HDC h, int esc, int n, const void *in, void *out)
     }
     switch (esc) {
     case 8:   /* QUERYESCSUPPORT */
-        if (!in || n < 2) return 0;
+        if (!in || n < 2 || !tt_mem_readable(in, n >= 4 ? sizeof(int) : sizeof(WORD))) return 0;
         return print_escape_supported(n >= 4 ? *(const int *)in : *(const WORD *)in) ? 1 : 0;
     case 1: { int r = tt_EndPage(h); return r > 0 ? tt_StartPage(h) : r; }   /* NEWFRAME */
     case 2: return tt_AbortDoc(h);                                            /* ABORTDOC */
     case 9: return tt_SetAbortProc(h, (void *)in);                            /* SETABORTPROC */
     case 10: {                                                                /* STARTDOC: in = the name (n characters), out = DOCINFOA or NULL */
-        std::string name = in && n > 0 ? std::string((const char *)in, strnlen((const char *)in, (size_t)n)) : std::string();
+        std::string name;
+        if (in && n > 0) {
+            size_t nlen = 0;
+            if (!tt_safe_strnlen(in, 1, (size_t)std::min(n, 65536), &nlen)) return 0;
+            name.assign((const char *)in, nlen);
+        }
+        if (out && !tt_mem_readable(out, sizeof(DOCINFOA_))) return 0;
         DOCINFOA_ di = { sizeof(DOCINFOA_), name.c_str(), out ? ((const DOCINFOA_ *)out)->lpszOutput : nullptr, nullptr, 0 };
         int r = tt_StartDocA(h, &di);
         if (r <= 0) return r;
@@ -575,15 +589,16 @@ static WINAPI int tt_Escape(HDC h, int esc, int n, const void *in, void *out)
         return s > 0 ? r : s;
     }
     case 11: return tt_EndDoc(h);                                             /* ENDDOC (an open page is ended) */
-    case 12: if (!out) return 0; *(POINT *)out = { m.phys_w, m.phys_h }; return 1;   /* GETPHYSPAGESIZE */
-    case 13: if (!out) return 0; *(POINT *)out = { m.off_x, m.off_y }; return 1;     /* GETPRINTINGOFFSET */
-    case 14: if (!out) return 0; *(POINT *)out = { 0, 0 }; return 1;                 /* GETSCALINGFACTOR */
+    case 12: if (!out || !tt_mem_writable(out, sizeof(POINT))) return 0; *(POINT *)out = { m.phys_w, m.phys_h }; return 1;   /* GETPHYSPAGESIZE */
+    case 13: if (!out || !tt_mem_writable(out, sizeof(POINT))) return 0; *(POINT *)out = { m.off_x, m.off_y }; return 1;     /* GETPRINTINGOFFSET */
+    case 14: if (!out || !tt_mem_writable(out, sizeof(POINT))) return 0; *(POINT *)out = { 0, 0 }; return 1;                 /* GETSCALINGFACTOR */
     }
     return 0;
 }
 static WINAPI int tt_ExtEscape(HDC h, int esc, int n, const void *in, int on, void *out)
 {
     (void)on; (void)out;
+    if (esc == 8 && in && n >= 4 && !tt_mem_readable(in, sizeof(int))) return 0;
     gdi_guard g;
     gdi_dc *dc = gdi_get_dc(h);
     if (!dc) { if (n < 0x10000000) tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
@@ -593,7 +608,7 @@ static WINAPI int tt_ExtEscape(HDC h, int esc, int n, const void *in, int on, vo
 }
 static WINAPI BOOL tt_GetICMProfileW(HDC h, DWORD *n, LPWSTR name)
 {
-    if (!n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!n || !tt_mem_writable(n, sizeof *n)) { tt_set_last_error(n ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER); return FALSE; }
     {
         gdi_guard g;
         if (!gdi_get_dc(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
@@ -606,13 +621,14 @@ static WINAPI BOOL tt_GetICMProfileW(HDC h, DWORD *n, LPWSTR name)
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
+    if (!tt_mem_writable(name, sizeof path)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     memcpy(name, path, sizeof path);
     *n = need;
     return TRUE;
 }
 static WINAPI BOOL tt_GetICMProfileA(HDC h, DWORD *n, LPSTR name)
 {
-    if (!n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!n || !tt_mem_writable(n, sizeof *n)) { tt_set_last_error(n ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER); return FALSE; }
     {
         gdi_guard g;
         if (!gdi_get_dc(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
@@ -624,6 +640,7 @@ static WINAPI BOOL tt_GetICMProfileA(HDC h, DWORD *n, LPSTR name)
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
+    if (!tt_mem_writable(name, sizeof path)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     memcpy(name, path, sizeof path);
     *n = need;
     return TRUE;
@@ -658,13 +675,13 @@ static bool gamma_dc_ok(HDC h)
 }
 static WINAPI BOOL tt_GetDeviceGammaRamp(HDC dc, WORD *r)
 {
-    if (!r || !gamma_dc_ok(dc)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!r || !tt_mem_writable(r, 3u * 256u * sizeof(WORD)) || !gamma_dc_ok(dc)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     for (int c = 0; c < 3; c++) for (int i = 0; i < 256; i++) r[c * 256 + i] = (WORD)(i * 257);
     return TRUE;
 }
 static WINAPI BOOL tt_SetDeviceGammaRamp(HDC dc, const WORD *r)
 {
-    if (!r || !gamma_dc_ok(dc)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!r || !tt_mem_readable(r, 3u * 256u * sizeof(WORD)) || !gamma_dc_ok(dc)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     /* Reject degenerate all-dark / all-bright ramps as Windows does, while allowing standard,
      * wrapped, and stair-stepped ramps (Wine gdi32:dc test_gamma). */
     for (int c = 0; c < 3; c++) {
@@ -689,6 +706,7 @@ static WINAPI BOOL tt_GdiIsMetaPrintDC(HDC h)
  * mode would apply it; Titania's halftone stretch does not) */
 static WINAPI BOOL tt_GetColorAdjustment(HDC h, void *ca)
 {
+    if (ca && !tt_mem_writable(ca, 24)) return FALSE;
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!ca) return FALSE;
@@ -697,6 +715,7 @@ static WINAPI BOOL tt_GetColorAdjustment(HDC h, void *ca)
 }
 static WINAPI BOOL tt_SetColorAdjustment(HDC h, const void *ca)
 {
+    if (ca && !tt_mem_readable(ca, 24)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     const int16_t *v = (const int16_t *)ca;
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }

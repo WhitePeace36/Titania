@@ -42,6 +42,8 @@ static WINAPI TT_NOSP LRESULT tt_SendMessageA(HWND h, UINT m, WPARAM w, LPARAM l
 static BOOL smto(HWND h, UINT m, WPARAM w, LPARAM l, UINT f, UINT t, DWORD_PTR *r, uint8_t from)
 {
     if (f & ~(SMTO_BLOCK_ | SMTO_ABORTIFHUNG_ | SMTO_NOTIMEOUTIFNOTHUNG_ | SMTO_ERRORONEXIT_)) return FALSE;
+    NTSTATUS pst = 0;
+    if (r && !tt_probe_write_range(r, sizeof *r, &pst)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     LRESULT x;
     if (is_broadcast_hwnd(h)) { broadcast_send(m, w, l, from, f, t); if (r) *r = 0; return TRUE; }
     if (!send_message_ex(h, m, w, l, from ? from : 2, f, t == XM_NO_TIMEOUT ? t - 1 : t, &x)) {
@@ -489,7 +491,7 @@ static bool peek_queue(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove,
             if (extra) *extra = q->extra[i];
             if (in_src) *in_src = q->input_src[i];
             if (q->xc[i]) key_chars_stash(out, q->xc[i]);   /* for TranslateMessage */
-            if (remove) {
+            if (remove || (c & QS_INTERNAL_)) {
                 if ((c & QS_POINTER_) && q->pointer_frame_id[i])
                     pointer_note_retrieved(q->pointer_frame_id[i], (uint16_t)(out->wParam & 0xFFFFu));
                 remove_entry(q, i);
@@ -938,8 +940,8 @@ static WINAPI __attribute__((noinline)) BOOL peek_message_w_slow(MSG *dst, HWND 
         uint16_t src = 0;
         uint32_t qs = flags >> 16;   /* PM_QS_*: which classes */
         if (!peek(m, h, a, b, flags & PM_REMOVE, &hw, qs, &extra, &src)) return FALSE;
-        if (m->message == TT_WM_CONFIGURE) { if (!(flags & PM_REMOVE)) peek(m, h, a, b, true, nullptr, qs); handle_internal(m); continue; }
-        if (m->message == TT_WM_CALL) { if (!(flags & PM_REMOVE)) peek(m, h, a, b, true, nullptr, qs); ((void (*)(void *))m->wParam)((void *)m->lParam); continue; }
+        if (m->message == TT_WM_CONFIGURE) { handle_internal(m); continue; }
+        if (m->message == TT_WM_CALL) { ((void (*)(void *))m->wParam)((void *)m->lParam); continue; }
         MSG seen;
         if (!(flags & PM_REMOVE)) seen = *m;
         if (hw && !hit_test_input(m, flags & PM_REMOVE, src, extra)) { if (!(flags & PM_REMOVE)) drop_input(&seen); continue; }   /* nowhere to go, or a WH_MOUSE hook: dropped */
@@ -1225,6 +1227,11 @@ static __attribute__((noinline, cold)) LRESULT dispatch_timer_slow(const MSG *m)
 /* DispatchMessageA/W: the message translated from the retrieving API's kind to the procedure's */
 static WINAPI TT_NOSP LRESULT dispatch_message(const MSG *m, bool unicode)
 {
+    NTSTATUS pst = 0;
+    if (!m || !tt_probe_read_range(m, sizeof *m, &pst)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return 0;
+    }
     if (__builtin_expect(m->message == WM_TIMER && m->lParam, 0)) return dispatch_timer_slow(m);
     tt_window *w = tt_window_get(m->hwnd);
     if (!w) { if (m->hwnd) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }

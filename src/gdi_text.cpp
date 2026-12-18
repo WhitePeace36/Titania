@@ -1039,6 +1039,13 @@ static WINAPI BOOL tt_GetTextExtentPointI(HDC h, const WORD *gi, int n, SIZE *sz
 static WINAPI BOOL tt_GetTextExtentExPointI(HDC h, const WORD *gi, int n, int max, int *fit, int *dx, SIZE *sz) { return sz && extent(h, (const WCHAR *)gi, n, true, fit ? max : -1, fit, dx, sz); }
 static WINAPI BOOL tt_GetCharWidth32W(HDC h, UINT first, UINT last, int *out)
 {
+    if (out && last >= first && last <= 0xFFFF) {
+        size_t out_bytes = 0;
+        if (!tt::checked_mul((size_t)(last - first) + 1u, sizeof *out, &out_bytes) || !tt_mem_writable(out, out_bytes)) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return FALSE;
+        }
+    }
     gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
     if (!dc_font(h, &dc, &font, &f)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!out || last < first || last > 0xFFFF) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -1109,6 +1116,18 @@ static WINAPI BOOL tt_GetCharWidth32A(HDC h, UINT first, UINT last, int *out)
 }
 static WINAPI BOOL tt_GetCharWidthI(HDC h, UINT first, UINT n, const WORD *gis, int *out)
 {
+    if (n > 65536u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (n > 0) {
+        size_t gis_bytes = 0, out_bytes = 0;
+        if (gis && (!tt::checked_mul((size_t)n, sizeof *gis, &gis_bytes) || !tt_mem_readable(gis, gis_bytes))) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return FALSE;
+        }
+        if (out && (!tt::checked_mul((size_t)n, sizeof *out, &out_bytes) || !tt_mem_writable(out, out_bytes))) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return FALSE;
+        }
+    }
     gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
     if (!dc_font(h, &dc, &font, &f)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -1133,6 +1152,13 @@ static void abc_of(gdi_dc *dc, gdi_face_impl &fi, FT_UInt gi, ABC_ *abc)
 }
 static WINAPI BOOL tt_GetCharABCWidthsW(HDC h, UINT first, UINT last, ABC_ *out)
 {
+    if (out && last >= first && last <= 0xFFFF) {
+        size_t out_bytes = 0;
+        if (!tt::checked_mul((size_t)(last - first) + 1u, sizeof *out, &out_bytes) || !tt_mem_writable(out, out_bytes)) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return FALSE;
+        }
+    }
     gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
     if (!dc_font(h, &dc, &font, &f)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!out || last < first || last > 0xFFFF) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -1149,6 +1175,18 @@ static WINAPI BOOL tt_GetCharABCWidthsA(HDC h, UINT first, UINT last, ABC_ *out)
 }
 static WINAPI BOOL tt_GetCharABCWidthsI(HDC h, UINT first, UINT n, const WORD *gis, ABC_ *out)
 {
+    if (n > 65536u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (n > 0) {
+        size_t gis_bytes = 0, out_bytes = 0;
+        if (gis && (!tt::checked_mul((size_t)n, sizeof *gis, &gis_bytes) || !tt_mem_readable(gis, gis_bytes))) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return FALSE;
+        }
+        if (out && (!tt::checked_mul((size_t)n, sizeof *out, &out_bytes) || !tt_mem_writable(out, out_bytes))) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return FALSE;
+        }
+    }
     gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
     if (!dc_font(h, &dc, &font, &f)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -1167,6 +1205,14 @@ static WINAPI BOOL tt_GetCharABCWidthsFloatW(HDC h, UINT first, UINT last, ABCFL
 static WINAPI DWORD tt_GetGlyphIndicesW(HDC h, LPCWSTR s, int n, WORD *out, DWORD flags)
 {
     if (!s || !out || n < 0 || n > 16 * 1024 * 1024) return 0xFFFFFFFF;
+    if (n > 0) {
+        size_t sb = 0, ob = 0;
+        if (!tt::checked_mul((size_t)n, sizeof *s, &sb) || !tt_mem_readable(s, sb) ||
+            !tt::checked_mul((size_t)n, sizeof *out, &ob) || !tt_mem_writable(out, ob)) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return 0xFFFFFFFF;
+        }
+    }
     gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
     if (!dc_font(h, &dc, &font, &f)) return 0xFFFFFFFF;
     for (int i = 0; i < n; i++) {
@@ -1564,9 +1610,14 @@ int o_cubic(const FT_Vector *a, const FT_Vector *b, const FT_Vector *to, void *u
 }
 static WINAPI DWORD tt_GetGlyphOutlineW(HDC h, UINT ch, UINT fmt, GLYPHMETRICS_ *gm, DWORD n, void *buf, const MAT2_ *mat)
 {
+    if (!h || !gm || !mat) return 0xFFFFFFFF;
+    if (!tt_mem_writable(gm, sizeof *gm) || !tt_mem_readable(mat, sizeof *mat)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return 0xFFFFFFFF;
+    }
     gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
     /* Win11: no DC and a raster font fail without an error code, a singular matrix with ERROR_CAN_NOT_COMPLETE */
-    if (!h || !gm || !mat || !dc_font(h, &dc, &font, &f) || raster_font(font)) return 0xFFFFFFFF;
+    if (!dc_font(h, &dc, &font, &f) || raster_font(font)) return 0xFFFFFFFF;
     {
         int32_t m11, m12, m21, m22;
         memcpy(&m11, &mat->eM11, 4); memcpy(&m12, &mat->eM12, 4); memcpy(&m21, &mat->eM21, 4); memcpy(&m22, &mat->eM22, 4);
@@ -1622,6 +1673,7 @@ static WINAPI DWORD tt_GetGlyphOutlineW(HDC h, UINT ch, UINT fmt, GLYPHMETRICS_ 
         if (w.out.empty() && buf && n) return 0xFFFFFFFF;
         if (!buf || !n) { *gm = out_gm; return (DWORD)w.out.size(); }
         if (n < w.out.size()) return 0xFFFFFFFF;
+        if (!tt_mem_writable(buf, w.out.size())) { tt_set_last_error(ERROR_NOACCESS); return 0xFFFFFFFF; }
         memcpy(buf, w.out.data(), w.out.size());
         *gm = out_gm;
         return (DWORD)w.out.size();
@@ -1652,6 +1704,7 @@ static WINAPI DWORD tt_GetGlyphOutlineW(HDC h, UINT ch, UINT fmt, GLYPHMETRICS_ 
     FT_Bitmap px; FT_Bitmap_Init(&px);
     if (FT_Bitmap_Convert(s->library, &b, &px, 1) || (int)px.width != bw || (int)px.rows != bh) { FT_Bitmap_Done(s->library, &px); return 0xFFFFFFFF; }
     int top = std::max(1, (int)px.num_grays - 1);
+    if (!tt_mem_writable(buf, size)) { FT_Bitmap_Done(s->library, &px); tt_set_last_error(ERROR_NOACCESS); return 0xFFFFFFFF; }
     memset(buf, 0, size);
     for (int y = 0; y < bh; y++)
         for (int x = 0; x < bw; x++) {
@@ -1702,11 +1755,20 @@ void blend_glyph(gdi_view &v, pixman_region32_t &clip, const glyph &gl, int x, i
 }
 static BOOL text_out(HDC h, int x, int y, UINT opts, const RECT *rc, const WCHAR *s, int n, const int *dx)
 {
-    gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
-    if (!dc_font(h, &dc, &font, &f)) return FALSE;
     if (n < 0 || n > 16 * 1024 * 1024) return FALSE;
     bool gi = opts & 0x10 /* ETO_GLYPH_INDEX */, pdy = opts & 0x2000 /* ETO_PDY */;
     if (pdy && !dx && n > 0) return FALSE;
+    if (rc && !tt_mem_readable(rc, sizeof *rc)) return FALSE;
+    if (n > 0) {
+        size_t sb = 0;
+        if (!s || !tt::checked_mul((size_t)n, sizeof *s, &sb) || !tt_mem_readable(s, sb)) return FALSE;
+        if (dx) {
+            size_t dxb = 0;
+            if (!tt::checked_mul((size_t)n, pdy ? 2u * sizeof *dx : sizeof *dx, &dxb) || !tt_mem_readable(dx, dxb)) return FALSE;
+        }
+    }
+    gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
+    if (!dc_font(h, &dc, &font, &f)) return FALSE;
     if (dc->mf) {
         std::vector<int> syn_dx;
         const int *edx = dx;

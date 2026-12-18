@@ -396,6 +396,7 @@ static WINAPI int tt_GetRelAbs(HDC h, DWORD f) { (void)f; gdi_guard g; gdi_dc *d
 static WINAPI int tt_SetRelAbs(HDC h, int m) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) return 0; int o = dc->s.relabs; dc->s.relabs = m; return o; }
 static WINAPI BOOL tt_SetMiterLimit(HDC h, float l, float *old)
 {
+    if (old && !tt_mem_writable(old, sizeof *old)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!(l >= 1.0f) || !std::isfinite(l)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -403,12 +404,12 @@ static WINAPI BOOL tt_SetMiterLimit(HDC h, float l, float *old)
     dc->s.miter = l;
     return TRUE;
 }
-static WINAPI BOOL tt_GetMiterLimit(HDC h, float *l) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc || !l) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } *l = dc->s.miter; return TRUE; }
-static WINAPI BOOL tt_GetBrushOrgEx(HDC h, POINT *p) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc || !p) return FALSE; *p = dc->s.brush_org; return TRUE; }
-static WINAPI BOOL tt_SetBrushOrgEx(HDC h, int x, int y, POINT *old) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) return FALSE; if (old) *old = dc->s.brush_org; dc->s.brush_org = { x, y }; return TRUE; }
+static WINAPI BOOL tt_GetMiterLimit(HDC h, float *l) { if (l && !tt_mem_writable(l, sizeof *l)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; } gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc || !l) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } *l = dc->s.miter; return TRUE; }
+static WINAPI BOOL tt_GetBrushOrgEx(HDC h, POINT *p) { if (!p || !tt_mem_writable(p, sizeof *p)) return FALSE; gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) return FALSE; *p = dc->s.brush_org; return TRUE; }
+static WINAPI BOOL tt_SetBrushOrgEx(HDC h, int x, int y, POINT *old) { if (old && !tt_mem_writable(old, sizeof *old)) return FALSE; gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) return FALSE; if (old) *old = dc->s.brush_org; dc->s.brush_org = { x, y }; return TRUE; }
 static WINAPI BOOL tt_SetTextJustification(HDC h, int extra, int count) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) return FALSE; dc->s.break_extra = extra; dc->s.break_count = count; return TRUE; }
-static WINAPI BOOL tt_GetCurrentPositionEx(HDC h, POINT *p) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc || !p) return FALSE; p->x = lround(dc->s.cur_x); p->y = lround(dc->s.cur_y); return TRUE; }
-static WINAPI BOOL tt_GetDCOrgEx(HDC h, POINT *p) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc || !p) return FALSE; *p = dc->origin; return TRUE; }
+static WINAPI BOOL tt_GetCurrentPositionEx(HDC h, POINT *p) { if (!p || !tt_mem_writable(p, sizeof *p)) return FALSE; gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) return FALSE; p->x = lround(dc->s.cur_x); p->y = lround(dc->s.cur_y); return TRUE; }
+static WINAPI BOOL tt_GetDCOrgEx(HDC h, POINT *p) { if (!p || !tt_mem_writable(p, sizeof *p)) return FALSE; gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) return FALSE; *p = dc->origin; return TRUE; }
 
 /* ---- coordinates */
 static void mapping(const gdi_dc *dc, double *sx, double *sy, double *ox, double *oy)
@@ -490,6 +491,10 @@ RECT gdi_rect_to_dev(const gdi_dc *dc, const RECT *lr)
 static WINAPI BOOL tt_LPtoDP(HDC h, POINT *pts, int n)
 {
     if (n == 0) return TRUE;
+    if (n > 0) {
+        size_t bytes = 0;
+        if (!pts || !tt::checked_mul((size_t)n, sizeof *pts, &bytes) || !tt_mem_writable(pts, bytes)) return FALSE;
+    }
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc || !pts) return FALSE;
     for (int i = 0; i < n; i++) { double x, y; gdi_lp_to_dp(dc, pts[i].x, pts[i].y, &x, &y); pts[i].x = (LONG)rnd(x); pts[i].y = (LONG)rnd(y); }
@@ -498,6 +503,13 @@ static WINAPI BOOL tt_LPtoDP(HDC h, POINT *pts, int n)
 static WINAPI BOOL tt_DPtoLP(HDC h, POINT *pts, int n)
 {
     if (n == 0) return TRUE;
+    if (n > 0) {
+        size_t bytes = 0;
+        if (!pts || !tt::checked_mul((size_t)n, sizeof *pts, &bytes) || !tt_mem_writable(pts, bytes)) {
+            tt_set_last_error(pts ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+    }
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc || !pts) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     for (int i = 0; i < n; i++) pts[i] = gdi_dp_to_lp_api(dc, pts[i].x, pts[i].y);
@@ -542,16 +554,17 @@ static WINAPI int tt_SetMapMode(HDC h, int m)
     s.mapmode = (s.layout & 1 /* LAYOUT_RTL */) ? 8 /* MM_ANISOTROPIC */ : m;
     return o;
 }
-static WINAPI BOOL tt_GetWindowOrgEx(HDC h, POINT *p) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc || !p) return FALSE; *p = dc->s.wnd_org; return TRUE; }
-static WINAPI BOOL tt_SetWindowOrgEx(HDC h, int x, int y, POINT *old) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) return FALSE; if (dc->mf) tt_mf_xy(dc, MF_WINORG, x, y); if (old) *old = dc->s.wnd_org; dc->s.wnd_org = { x, y }; return TRUE; }
-static WINAPI BOOL tt_OffsetWindowOrgEx(HDC h, int x, int y, POINT *old) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) return FALSE; if (dc->mf) tt_mf_xy(dc, MF_WINORG, dc->s.wnd_org.x + x, dc->s.wnd_org.y + y); if (old) *old = dc->s.wnd_org; dc->s.wnd_org.x += x; dc->s.wnd_org.y += y; return TRUE; }
-static WINAPI BOOL tt_GetViewportOrgEx(HDC h, POINT *p) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc || !p) return FALSE; *p = dc->s.vp_org; return TRUE; }
-static WINAPI BOOL tt_SetViewportOrgEx(HDC h, int x, int y, POINT *old) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) return FALSE; if (dc->mf) tt_mf_xy(dc, MF_VPORG, x, y); if (old) *old = dc->s.vp_org; dc->s.vp_org = { x, y }; return TRUE; }
-static WINAPI BOOL tt_OffsetViewportOrgEx(HDC h, int x, int y, POINT *old) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) return FALSE; if (dc->mf) tt_mf_xy(dc, MF_VPORG, dc->s.vp_org.x + x, dc->s.vp_org.y + y); if (old) *old = dc->s.vp_org; dc->s.vp_org.x += x; dc->s.vp_org.y += y; return TRUE; }
-static WINAPI BOOL tt_GetWindowExtEx(HDC h, SIZE *p) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc || !p) return FALSE; *p = dc->s.wnd_ext; return TRUE; }
-static WINAPI BOOL tt_GetViewportExtEx(HDC h, SIZE *p) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc || !p) return FALSE; *p = dc->s.vp_ext; return TRUE; }
+static WINAPI BOOL tt_GetWindowOrgEx(HDC h, POINT *p) { if (!p || !tt_mem_writable(p, sizeof *p)) return FALSE; gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) return FALSE; *p = dc->s.wnd_org; return TRUE; }
+static WINAPI BOOL tt_SetWindowOrgEx(HDC h, int x, int y, POINT *old) { if (old && !tt_mem_writable(old, sizeof *old)) return FALSE; gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) return FALSE; if (dc->mf) tt_mf_xy(dc, MF_WINORG, x, y); if (old) *old = dc->s.wnd_org; dc->s.wnd_org = { x, y }; return TRUE; }
+static WINAPI BOOL tt_OffsetWindowOrgEx(HDC h, int x, int y, POINT *old) { if (old && !tt_mem_writable(old, sizeof *old)) return FALSE; gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) return FALSE; if (dc->mf) tt_mf_xy(dc, MF_WINORG, dc->s.wnd_org.x + x, dc->s.wnd_org.y + y); if (old) *old = dc->s.wnd_org; dc->s.wnd_org.x += x; dc->s.wnd_org.y += y; return TRUE; }
+static WINAPI BOOL tt_GetViewportOrgEx(HDC h, POINT *p) { if (!p || !tt_mem_writable(p, sizeof *p)) return FALSE; gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) return FALSE; *p = dc->s.vp_org; return TRUE; }
+static WINAPI BOOL tt_SetViewportOrgEx(HDC h, int x, int y, POINT *old) { if (old && !tt_mem_writable(old, sizeof *old)) return FALSE; gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) return FALSE; if (dc->mf) tt_mf_xy(dc, MF_VPORG, x, y); if (old) *old = dc->s.vp_org; dc->s.vp_org = { x, y }; return TRUE; }
+static WINAPI BOOL tt_OffsetViewportOrgEx(HDC h, int x, int y, POINT *old) { if (old && !tt_mem_writable(old, sizeof *old)) return FALSE; gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) return FALSE; if (dc->mf) tt_mf_xy(dc, MF_VPORG, dc->s.vp_org.x + x, dc->s.vp_org.y + y); if (old) *old = dc->s.vp_org; dc->s.vp_org.x += x; dc->s.vp_org.y += y; return TRUE; }
+static WINAPI BOOL tt_GetWindowExtEx(HDC h, SIZE *p) { if (!p || !tt_mem_writable(p, sizeof *p)) return FALSE; gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) return FALSE; *p = dc->s.wnd_ext; return TRUE; }
+static WINAPI BOOL tt_GetViewportExtEx(HDC h, SIZE *p) { if (!p || !tt_mem_writable(p, sizeof *p)) return FALSE; gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) return FALSE; *p = dc->s.vp_ext; return TRUE; }
 static WINAPI BOOL tt_SetWindowExtEx(HDC h, int x, int y, SIZE *old)
 {
+    if (old && !tt_mem_writable(old, sizeof *old)) return FALSE;
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) return FALSE;
     if (old) *old = dc->s.wnd_ext;
@@ -563,6 +576,7 @@ static WINAPI BOOL tt_SetWindowExtEx(HDC h, int x, int y, SIZE *old)
 }
 static WINAPI BOOL tt_SetViewportExtEx(HDC h, int x, int y, SIZE *old)
 {
+    if (old && !tt_mem_writable(old, sizeof *old)) return FALSE;
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) return FALSE;
     if (old) *old = dc->s.vp_ext;
@@ -574,6 +588,7 @@ static WINAPI BOOL tt_SetViewportExtEx(HDC h, int x, int y, SIZE *old)
 }
 static WINAPI BOOL tt_ScaleViewportExtEx(HDC h, int xn, int xd, int yn, int yd, SIZE *old)
 {
+    if (old && !tt_mem_writable(old, sizeof *old)) return FALSE;
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc || !xd || !yd) return FALSE;
     if (old) *old = dc->s.vp_ext;
@@ -585,6 +600,7 @@ static WINAPI BOOL tt_ScaleViewportExtEx(HDC h, int xn, int xd, int yn, int yd, 
 }
 static WINAPI BOOL tt_ScaleWindowExtEx(HDC h, int xn, int xd, int yn, int yd, SIZE *old)
 {
+    if (old && !tt_mem_writable(old, sizeof *old)) return FALSE;
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc || !xd || !yd) return FALSE;
     if (old) *old = dc->s.wnd_ext;
@@ -596,8 +612,9 @@ static WINAPI BOOL tt_ScaleWindowExtEx(HDC h, int xn, int xd, int yn, int yd, SI
 }
 static WINAPI BOOL tt_GetWorldTransform(HDC h, XFORM_ *x)
 {
+    if (!x || !tt_mem_writable(x, sizeof *x)) return FALSE;
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc || !x) return FALSE;
+    if (!dc) return FALSE;
     const gdi_xform &w = dc->s.world;
     *x = { (float)w.m11, (float)w.m12, (float)w.m21, (float)w.m22, (float)w.dx, (float)w.dy };
     return TRUE;
@@ -606,8 +623,9 @@ static WINAPI BOOL tt_GetWorldTransform(HDC h, XFORM_ *x)
  * 0x402 device-to-world (the inverse of 0x204) */
 static WINAPI BOOL tt_GetTransform(HDC h, DWORD which, XFORM_ *x)
 {
+    if (!x || !tt_mem_writable(x, sizeof *x)) return FALSE;
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc || !x) return FALSE;
+    if (!dc) return FALSE;
     const gdi_xform &w = dc->s.world;
     double sx, sy, tx, ty;
     mapping(dc, &sx, &sy, &tx, &ty);
@@ -643,9 +661,10 @@ static bool valid_xform(const gdi_xform &m)
 }
 static WINAPI BOOL tt_SetWorldTransform(HDC h, const XFORM_ *x)
 {
-    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc || !x || dc->s.graphics != 2) return FALSE;
+    if (!x || !tt_mem_readable(x, sizeof *x)) return FALSE;
     gdi_xform t = { x->eM11, x->eM12, x->eM21, x->eM22, x->eDx, x->eDy };
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc || dc->s.graphics != 2) return FALSE;
     if (!valid_xform(t)) return FALSE;
     dc->s.world = t;
     return TRUE;
@@ -667,14 +686,18 @@ static gdi_xform mul(const gdi_xform &a, const gdi_xform &b)   /* a then b */
 }
 static WINAPI BOOL tt_ModifyWorldTransform(HDC h, const XFORM_ *x, DWORD mode)
 {
+    gdi_xform t;
+    if (mode != 1) {
+        if (!x || !tt_mem_readable(x, sizeof *x)) return FALSE;
+        t = { x->eM11, x->eM12, x->eM21, x->eM22, x->eDx, x->eDy };
+    }
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc || dc->s.graphics != 2) return FALSE;
-    gdi_xform t; if (x) t = { x->eM11, x->eM12, x->eM21, x->eM22, x->eDx, x->eDy };
     switch (mode) {
     case 1: dc->s.world = gdi_xform(); return TRUE;                                   /* MWT_IDENTITY */
-    case 2: if (!x) return FALSE; { gdi_xform r = mul(t, dc->s.world); if (!valid_xform(r)) return FALSE; dc->s.world = r; return TRUE; }   /* MWT_LEFTMULTIPLY */
-    case 3: if (!x) return FALSE; { gdi_xform r = mul(dc->s.world, t); if (!valid_xform(r)) return FALSE; dc->s.world = r; return TRUE; }   /* MWT_RIGHTMULTIPLY */
-    case 4: if (!x || !valid_xform(t)) return FALSE; dc->s.world = t; return TRUE;    /* MWT_SET */
+    case 2: { gdi_xform r = mul(t, dc->s.world); if (!valid_xform(r)) return FALSE; dc->s.world = r; return TRUE; }   /* MWT_LEFTMULTIPLY */
+    case 3: { gdi_xform r = mul(dc->s.world, t); if (!valid_xform(r)) return FALSE; dc->s.world = r; return TRUE; }   /* MWT_RIGHTMULTIPLY */
+    case 4: if (!valid_xform(t)) return FALSE; dc->s.world = t; return TRUE;          /* MWT_SET */
     }
     return FALSE;
 }

@@ -3768,3 +3768,20 @@ tests/wave_1166_p3_spool_com_url.c ^wave_1166_p3_spool_com_url\b
 src/ui_satellites.cpp     ^(eat_sparse_p2_469|wave_1166_p3_spool_com_url)\b
 src/comsvcs.cpp           ^(com_task_wmi_619|crash_sweep_636|wave_1166_p3_spool_com_url)\b
 src/xps.cpp               ^(wave_1166_p3_spool_com_url)\b
+
+# wave_1167: Wayland WSI / Input / Clipboard / User32 / GDI deep audit fixes
+tests/wave_1167_wayland_u32_gdi_clip_repeat.c ^wave_1167_wayland_u32_gdi_clip_repeat\b
+src/user32_msg.cpp        ^(msgqueue|user32_585|user32_hooks|wave_1167_wayland_u32_gdi_clip_repeat)\b
+src/user32_input.cpp      ^(keyboard|rawinput|user32ext|wave_1167_wayland_u32_gdi_clip_repeat)\b
+src/clipboard.cpp         ^(clipboard|oledrag|wave_1167_wayland_u32_gdi_clip_repeat)\b
+src/oleclip.cpp           ^(clipboard|oledrag|wave_1167_wayland_u32_gdi_clip_repeat)\b
+src/wayland.cpp           ^(window|gdiwl|keyboard|clipboard|wave_1167_wayland_u32_gdi_clip_repeat)\b
+src/wayland_clipboard.cpp ^(clipboard|oledrag|wave_1167_wayland_u32_gdi_clip_repeat)\b
+src/wayland_input.cpp     ^(keyboard|rawinput|window|wave_1167_wayland_u32_gdi_clip_repeat)\b
+src/wayland_surface.cpp   ^(window|gdiwl|wlhints|wave_1167_wayland_u32_gdi_clip_repeat)\b
+src/gdi.cpp               ^(gdi|gdifont|user_gdi_610|wave_1167_wayland_u32_gdi_clip_repeat)\b
+src/gdi_dc.cpp            ^(gdi|user_gdi_610|wave_1167_wayland_u32_gdi_clip_repeat)\b
+src/gdi_misc.cpp          ^(gdi|printing|user_gdi_610|wave_1167_wayland_u32_gdi_clip_repeat)\b
+src/gdi_region.cpp        ^(gdi|user_gdi_610|wave_1167_wayland_u32_gdi_clip_repeat)\b
+src/gdi_draw.cpp          ^(gdi|user_gdi_610|wave_1167_wayland_u32_gdi_clip_repeat)\b
+src/gdi_text.cpp          ^(gdi|gdifont|user_gdi_610|wave_1167_wayland_u32_gdi_clip_repeat)\b

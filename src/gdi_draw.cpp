@@ -524,6 +524,7 @@ void normalize(gdi_dc *dc, int *l, int *t, int *r, int *b, bool for_path)
 
 static WINAPI BOOL tt_MoveToEx(HDC h, int x, int y, POINT *old)
 {
+    if (old && !tt_mem_writable(old, sizeof *old)) return FALSE;
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) return FALSE;
     if (dc->mf) { if (old) { old->x = rnd(dc->s.cur_x); old->y = rnd(dc->s.cur_y); } tt_mf_xy(dc, MF_MOVETO, x, y); dc->s.cur_x = x; dc->s.cur_y = y; return TRUE; }
@@ -1176,12 +1177,19 @@ static WINAPI BOOL tt_SelectClipPath(HDC h, int mode)
 }
 static WINAPI int tt_GetPath(HDC h, POINT *pts, BYTE *types, int n)
 {
+    if (n < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) return -1;
     if (!dc->path.closed) { path_state_err(); return -1; }   /* also while the path is still open (Win11 26100) */
     int total = (int)dc->path.type.size();
     if (!n) return total;
     if (n < total || !pts || !types) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
+    size_t pts_bytes = 0;
+    if (total > 0 && (!tt::checked_mul((size_t)total, sizeof *pts, &pts_bytes) ||
+                      !tt_mem_writable(pts, pts_bytes) || !tt_mem_writable(types, (size_t)total))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return -1;
+    }
     for (int i = 0; i < total; i++) {
         double x, y; gdi_dp_to_lp(dc, dc->path.x[i], dc->path.y[i], &x, &y);
         pts[i] = { (LONG)rnd(x), (LONG)rnd(y) }; types[i] = dc->path.type[i];

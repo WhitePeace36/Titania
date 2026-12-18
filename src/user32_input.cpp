@@ -464,7 +464,7 @@ static WINAPI BOOL tt_UnloadKeyboardLayout(HANDLE l)
  * the characters of real keys are worked out when the key comes, with the input path's own state,
  * so a program calling ToUnicode on WM_KEYDOWN sees the dead key exactly once; TranslateMessage uses
  * this state only for key messages a program made itself). flags & 4: do not change that state. */
-static WCHAR tu_dead;
+static __thread WCHAR tu_dead;
 static int to_unicode_ex_core(UINT vk, UINT scan, const BYTE *st, LPWSTR buf, int n, UINT flags, HANDLE l, bool probe_guest)
 {
     if (n <= 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }   /* no room at all (Windows) */
@@ -1190,10 +1190,15 @@ static WINAPI int tt_GetMouseMovePointsEx(UINT cbSize, MOUSEMOVEPOINT_ *lppt, MO
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return -1;
     }
-    if (!lppt || !lpptBuf) {
+    NTSTATUS pst = 0;
+    size_t buf_bytes = 0;
+    if (!lppt || !lpptBuf || !tt_probe_read_range(lppt, sizeof *lppt, &pst) ||
+        !tt::checked_mul((size_t)nBufPoints, sizeof *lpptBuf, &buf_bytes) ||
+        !tt_probe_write_range(lpptBuf, buf_bytes, &pst)) {
         tt_set_last_error(ERROR_NOACCESS);
         return -1;
     }
+    MOUSEMOVEPOINT_ in_pt = *lppt;
     if (resolution != GMMP_USE_DISPLAY_POINTS_ && resolution != GMMP_USE_HIGH_RESOLUTION_POINTS_) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return -1;
@@ -1223,7 +1228,7 @@ static WINAPI int tt_GetMouseMovePointsEx(UINT cbSize, MOUSEMOVEPOINT_ *lppt, MO
     for (uint32_t age = 0; age < cnt; age++) {
         int wx = snap[age].x & 0xFFFF;
         int wy = snap[age].y & 0xFFFF;
-        if (wx == lppt->x && wy == lppt->y && (!lppt->time || snap[age].time == lppt->time)) {
+        if (wx == in_pt.x && wy == in_pt.y && (!in_pt.time || snap[age].time == in_pt.time)) {
             match = (int)age;
             break;
         }
@@ -1232,7 +1237,7 @@ static WINAPI int tt_GetMouseMovePointsEx(UINT cbSize, MOUSEMOVEPOINT_ *lppt, MO
         for (uint32_t age = 0; age < cnt; age++) {
             int hx = scale_hires_coord(snap[age].x, v.left, vw);
             int hy = scale_hires_coord(snap[age].y, v.top, vh);
-            if (hx == lppt->x && hy == lppt->y && (!lppt->time || snap[age].time == lppt->time)) {
+            if (hx == in_pt.x && hy == in_pt.y && (!in_pt.time || snap[age].time == in_pt.time)) {
                 match = (int)age;
                 break;
             }

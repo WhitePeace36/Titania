@@ -234,8 +234,9 @@ static WINAPI int tt_OffsetRgn(HGDIOBJ h, int x, int y)
 }
 static WINAPI int tt_GetRgnBox(HGDIOBJ h, RECT *out)
 {
+    if (!out || !tt_mem_writable(out, sizeof *out)) return 0;
     gdi_guard g; gdi_region *r = get_region(h);
-    if (!r || !out) return 0;
+    if (!r) return 0;
     pixman_box32_t *e = pixman_region32_extents(&r->r);
     if (!pixman_region32_not_empty(&r->r)) *out = { 0, 0, 0, 0 };
     else *out = { e->x1, e->y1, e->x2, e->y2 };
@@ -244,8 +245,9 @@ static WINAPI int tt_GetRgnBox(HGDIOBJ h, RECT *out)
 static WINAPI BOOL tt_PtInRegion(HGDIOBJ h, int x, int y) { gdi_guard g; gdi_region *r = get_region(h); if (!r) { if (TT_64) tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; } return pixman_region32_contains_point(&r->r, x, y, nullptr); }
 static WINAPI BOOL tt_RectInRegion(HGDIOBJ h, const RECT *rc)
 {
+    if (!rc || !tt_mem_readable(rc, sizeof *rc)) return FALSE;
     gdi_guard g; gdi_region *r = get_region(h);
-    if (!r || !rc) return FALSE;
+    if (!r) return FALSE;
     pixman_box32_t b = { std::min(rc->left, rc->right), std::min(rc->top, rc->bottom), std::max(rc->left, rc->right), std::max(rc->top, rc->bottom) };
     /* Win32 RectInRegion treats zero-width/height rects as 1px so degenerate points inside the region match */
     if (b.x1 == b.x2 && b.x2 < INT_MAX) b.x2++;
@@ -269,6 +271,7 @@ static WINAPI DWORD tt_GetRegionData(HGDIOBJ h, DWORD size, void *out)
     DWORD need = (DWORD)(sizeof(RGNDATAHEADER_) + n * sizeof(RECT));
     if (!out) return need;
     if (size < need) { if (TT_64) tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }   /* (WOW64 leaves LastError alone) */
+    if (!tt_mem_writable(out, need)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     RGNDATAHEADER_ *hd = (RGNDATAHEADER_ *)out;
     hd->dwSize = sizeof *hd; hd->iType = 1; hd->nCount = (DWORD)n; hd->nRgnSize = (DWORD)(n * sizeof(RECT));
     pixman_box32_t *e = pixman_region32_extents(&r->r);
@@ -469,6 +472,7 @@ static WINAPI int tt_OffsetClipRgn(HDC h, int x, int y)
 }
 static WINAPI int tt_GetClipBox(HDC h, RECT *out)
 {
+    if (out && !tt_mem_writable(out, sizeof *out)) return 0;
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) { if (TT_64) tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }   /* (WOW64 leaves the error alone) */
     if (!out || dc->type == G_METADC) return 0;
@@ -583,8 +587,9 @@ static WINAPI BOOL tt_PtVisible(HDC h, int x, int y)
 }
 static WINAPI BOOL tt_RectVisible(HDC h, const RECT *lr)
 {
+    if (!lr || !tt_mem_readable(lr, sizeof *lr)) return FALSE;
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc || !lr) return FALSE;
+    if (!dc) return FALSE;
     RECT d = gdi_rect_to_dev(dc, lr);
     pixman_box32_t b = { d.left + dc->origin.x, d.top + dc->origin.y, d.right + dc->origin.x, d.bottom + dc->origin.y };
     pixman_region32_t c; gdi_clip_region(dc, &c);

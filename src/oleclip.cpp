@@ -490,8 +490,10 @@ public:
         if (ClipBox *b = get_live_src()) {
             ClipRef ref(b);
             HRESULT lhr = b->p->GetData(f, m);
-            if (lhr >= 0 || !(f->tymed & (TYMED_ISTREAM_ | TYMED_ISTORAGE_))) return lhr;
+            if (lhr >= 0) return lhr;
             *m = {};
+            U32(IsClipboardFormatAvailable, BOOL (WINAPI *)(UINT));
+            if (f->dwAspect != 1 || f->lindex != -1 || !IsClipboardFormatAvailable_(f->cfFormat)) return lhr;
         }
         DWORD ty; HRESULT hr = check(f, &ty);
         if (hr < 0) return hr == DV_E_CLIPFORMAT ? DV_E_FORMATETC : hr;

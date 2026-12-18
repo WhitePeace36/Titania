@@ -860,7 +860,14 @@ static void *event_thread(void *p)
         if (cb_dispatch() < 0) break;
         warp_dispatch();
         if (wl.repeat_fd >= 0 && (fds[1].revents & POLLIN)) {
-            uint64_t n; if (read(wl.repeat_fd, &n, sizeof n) == sizeof n && wl.repeat_key) key_event(wl.repeat_key, true, true);
+            uint64_t n;
+            if (read(wl.repeat_fd, &n, sizeof n) == sizeof n) {
+                tt_wl_lock();
+                uint32_t rkey = wl.keyboard_focus ? wl.repeat_key : 0;
+                if (!wl.keyboard_focus) stop_repeat();
+                tt_wl_unlock();
+                if (rkey) key_event(rkey, true, true);
+            }
         }
     }
     /* the cause libwayland printed only to stderr, through TITANIA_LOG too */

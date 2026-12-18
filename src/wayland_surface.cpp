@@ -1370,7 +1370,7 @@ static void attn_done(void *d, struct xdg_activation_token_v1 *t, const char *to
     tt_wl_unlock();
     xdg_activation_token_v1_destroy(t);
     delete a;
-    flush();
+    wl_mark_flush();
 }
 static const struct xdg_activation_token_v1_listener attn_listener = { attn_done };
 /* under the lock: a token without a serial for ww, activated as it comes */

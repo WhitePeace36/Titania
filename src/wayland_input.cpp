@@ -944,7 +944,14 @@ static void kb_enter(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_
     update_constraint();
     if (dismiss_layer) tt_user_on_popup_done(dismiss_layer);
 }
-void tt_wl::stop_repeat(void) { struct itimerspec its = { 0 }; if (wl.repeat_fd >= 0) timerfd_settime(wl.repeat_fd, 0, &its, NULL); wl.repeat_key = 0; }
+void tt_wl::stop_repeat(void)
+{
+    tt_wl_lock();
+    struct itimerspec its = { 0 };
+    if (wl.repeat_fd >= 0) timerfd_settime(wl.repeat_fd, 0, &its, NULL);
+    wl.repeat_key = 0;
+    tt_wl_unlock();
+}
 /* Deferred layer-surface dismissals and post-grab focus loss, drained at the end of the event_thread
  * dispatch batch so focus moving between two is_layer surfaces or returning from a dismissed grabbing
  * popup to its parent in the same batch does not spuriously dismiss or unfocus. Protected by tt_wl_lock(). */
@@ -992,8 +999,8 @@ void tt_wl::flush_layer_kb_leaves(void)
 }
 static void kb_leave(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_surface *s)
 {
-    stop_repeat();
     tt_wl_lock();
+    stop_repeat();
     struct tt_wl_window *ww = surface_window(s);
     if (!ww || ww->is_popup) {
         if (ngrab == 0 && keyboard_grabbed_away) mark_grab_focus_loss_locked();
@@ -1064,13 +1071,17 @@ static void kb_key(void *d, struct wl_keyboard *k, uint32_t serial, uint32_t t, 
     if (state == 2 /* WL_KEYBOARD_KEY_STATE_REPEATED (v10): the compositor's own repeat */) { key_event(key, true, true); return; }
     bool down = state == WL_KEYBOARD_KEY_STATE_PRESSED;
     key_event(key, down, false);
-    if (down && wl.keymap && xkb_keymap_key_repeats(wl.keymap, key + 8) && wl.repeat_rate > 0 && wl.repeat_fd >= 0) {
+    tt_wl_lock();
+    if (down && wl.keyboard_focus && wl.keymap && xkb_keymap_key_repeats(wl.keymap, key + 8) && wl.repeat_rate > 0 && wl.repeat_fd >= 0) {
         wl.repeat_key = key;
         /* rate 1: { 1, 0 } (a tv_nsec of 1e9 is EINVAL); delay <= 0: 1 ns (an all-zero it_value disarms the timer) */
         struct itimerspec its = { wl.repeat_rate == 1 ? timespec{ 1, 0 } : timespec{ 0, 1000000000L / wl.repeat_rate },
                                   wl.repeat_delay > 0 ? timespec{ wl.repeat_delay / 1000, (wl.repeat_delay % 1000) * 1000000L } : timespec{ 0, 1 } };
         timerfd_settime(wl.repeat_fd, 0, &its, NULL);
-    } else if (!down && key == wl.repeat_key) stop_repeat();
+    } else if (!down && key == wl.repeat_key) {
+        stop_repeat();
+    }
+    tt_wl_unlock();
 }
 static void sync_locks(void)
 {
@@ -1093,7 +1104,14 @@ bool tt_wl_test_key(uint32_t evdev, bool down)
     sync_locks();
     return true;
 }
-static void kb_repeat_info(void *d, struct wl_keyboard *k, int32_t rate, int32_t delay) { wl.repeat_rate = rate; wl.repeat_delay = delay; }
+static void kb_repeat_info(void *d, struct wl_keyboard *k, int32_t rate, int32_t delay)
+{
+    tt_wl_lock();
+    wl.repeat_rate = rate;
+    wl.repeat_delay = delay;
+    if (rate <= 0) stop_repeat();
+    tt_wl_unlock();
+}
 const struct wl_keyboard_listener tt_wl::keyboard_listener = { kb_keymap, kb_enter, kb_leave, kb_key, kb_modifiers, kb_repeat_info };
 
 /* ------------------------------------------------------------------ the input method: text-input-v3

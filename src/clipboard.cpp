@@ -1088,7 +1088,9 @@ void bridge_kick_locked()
 /* someone else's selection replaces ours (event thread -> the next clipboard call) */
 void apply_foreign()
 {
+    if (clip_open_tid) return;
     wait_resend_locked();
+    if (clip_open_tid) return;
     if (!foreign_pending) { sync_shm_clip(); return; }
     foreign_pending = false;
     for (clip_entry &e : clip) free_entry(e);
@@ -1117,22 +1119,20 @@ HANDLE render_foreign(UINT fmt, const std::string &mime)
     }
     pthread_mutex_lock(&clip_lock);
     if (!ok || !h) return nullptr;
-    if (clip_seq != seq || foreign_pending) {
+    /* Keep the open transaction's entries intact even if a newer foreign offer arrived concurrently;
+     * only discard if the clipboard closed or the entry was removed/replaced locally. */
+    clip_entry *e = clip_open_tid ? find(fmt) : nullptr;
+    if (!e || e->mime != mime) {
         global_free(h);
         return nullptr;
     }
     if (fmt == CF_UNICODETEXT && foreign_clip_seq == seq) foreign_text_hash = text_hash(b);
-    clip_entry *e = find(fmt);
-    if (!e) {
-        global_free(h);
-        return nullptr;
-    }
     if (e->data) {
         global_free(h);
         return e->data;
     }
     e->data = h;
-    if (fmt == CF_UNICODETEXT && foreign_clip_seq == clip_seq && bridged_clip_seq != clip_seq) {   /* the bridge's own read failed or is still running */
+    if (fmt == CF_UNICODETEXT && clip_seq == seq && foreign_clip_seq == clip_seq && bridged_clip_seq != clip_seq) {   /* the bridge's own read failed or is still running */
         bridge_text = std::move(d); bridge_text_seq = clip_seq;
         bridge_kick_locked();
     }
@@ -1630,8 +1630,6 @@ static WINAPI BOOL tt_EmptyClipboard(void)
     {
         tt::ScopedLock l(clip_lock);
         if (!clip_open_tid || clip_open_tid != me) { tt_set_last_error(1418); return FALSE; }
-        apply_foreign();
-        if (!clip_open_tid || clip_open_tid != me) { tt_set_last_error(1418); return FALSE; }
         old = clip_owner;
         for (clip_entry &e : clip) free_entry(e);
         clip.clear();
@@ -1662,9 +1660,6 @@ static WINAPI HANDLE tt_SetClipboardData(UINT fmt, HANDLE h)
         rendering = tid_is_rendering(tid);
         if (!can_set()) { tt_set_last_error(1418); return nullptr; }
         if (!fmt) { tt_set_last_error(1418 /* ERROR_CLIPBOARD_NOT_OPEN */); return nullptr; }
-        apply_foreign();
-        rendering = tid_is_rendering(tid);
-        if (!can_set()) { tt_set_last_error(1418); return nullptr; }
     }
     /* Windows forces NUL termination on the final char/WCHAR of stored text handles; probe and write outside clip_lock */
     if (h && is_text(fmt)) {
@@ -1724,8 +1719,6 @@ static WINAPI HANDLE tt_GetClipboardData(UINT fmt)
     tt::ScopedLock l(clip_lock);
     DWORD me = cur_tid();
     if (!clip_open_tid || clip_open_tid != me) { tt_set_last_error(1418); return nullptr; }
-    apply_foreign();
-    if (!clip_open_tid || clip_open_tid != me) { tt_set_last_error(1418); return nullptr; }
     HANDLE h = get(fmt);
     if (!h) tt_set_last_error(1168 /* ERROR_NOT_FOUND */);
     return h;
@@ -1737,8 +1730,6 @@ static WINAPI UINT tt_EnumClipboardFormats(UINT fmt)
     tt::ScopedLock l(clip_lock);
     DWORD me = cur_tid();
     tt_set_last_error(0);
-    if (!clip_open_tid || clip_open_tid != me) { tt_set_last_error(1418); return 0; }
-    apply_foreign();
     if (!clip_open_tid || clip_open_tid != me) { tt_set_last_error(1418); return 0; }
     std::vector<UINT> f = format_list();
     if (!fmt) return f.empty() ? 0 : f[0];
