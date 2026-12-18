@@ -2205,13 +2205,12 @@ static void test_mfplay(void)
     CHECK(pCreate != NULL && eat_fn != NULL && eat_fn == (void *)pCreate);
     if (!pCreate) { FreeLibrary(hmfp); return; }
 
-    /* Create 0.6s and 0.12s test WAV files via MFCreateWAVEMediaSink (PID-qualified for parallel runs) */
-    WCHAR wav_long[MAX_PATH], wav_short[MAX_PATH], rel_long[64], rel_short[64];
+    /* Create 0.6s and 0.12s test WAV files in per-prefix temp dir (avoids bwrap --unshare-pid PID==3 CWD collision) */
+    WCHAR tdir[MAX_PATH], wav_long[MAX_PATH], wav_short[MAX_PATH];
+    if (!GetTempPathW(MAX_PATH, tdir)) lstrcpyW(tdir, L".\\");
     DWORD pid = GetCurrentProcessId();
-    wsprintfW(rel_long, L"mfplay_long_%lu.wav", (unsigned long)pid);
-    wsprintfW(rel_short, L"mfplay_short_%lu.wav", (unsigned long)pid);
-    GetFullPathNameW(rel_long, MAX_PATH, wav_long, NULL);
-    GetFullPathNameW(rel_short, MAX_PATH, wav_short, NULL);
+    wsprintfW(wav_long, L"%smfplay_long_%lu.wav", tdir, (unsigned long)pid);
+    wsprintfW(wav_short, L"%smfplay_short_%lu.wav", tdir, (unsigned long)pid);
     CHECK(write_test_wav_file(wav_long, 28800));   /* 0.60 s at 48 kHz */
     CHECK(write_test_wav_file(wav_short, 5760));   /* 0.12 s at 48 kHz */
 

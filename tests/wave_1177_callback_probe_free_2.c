@@ -366,20 +366,24 @@ static void test_wintrust_alloc_free(void)
     CHECK(WintrustLoadFunctionPointers(&act, &pf) && pf.pfnAlloc && pf.pfnFree,
           "WintrustLoadFunctionPointers returns wt_alloc & wt_free");
     if (pf.pfnAlloc && pf.pfnFree) {
-        BYTE *buf = (BYTE *)pf.pfnAlloc(64);
+        typedef void *(WINAPI *wt_alloc_t)(DWORD);
+        typedef void (WINAPI *wt_free_t)(void *);
+        wt_alloc_t fn_alloc = (wt_alloc_t)(void *)pf.pfnAlloc;
+        wt_free_t fn_free = (wt_free_t)(void *)pf.pfnFree;
+        BYTE *buf = (BYTE *)fn_alloc(64);
         CHECK(buf != NULL, "wt_alloc(64) succeeds");
         if (buf) {
             int all_zero = 1;
             for (int i = 0; i < 64; i++) if (buf[i] != 0) all_zero = 0;
             CHECK(all_zero, "wt_alloc(64) is zero-initialized");
             buf[0] = 0x5A; buf[63] = 0xA5;
-            pf.pfnFree(buf);
+            fn_free(buf);
         }
         /* Must safely ignore NULL, unmapped, and stack pointers without crashing host glibc */
-        pf.pfnFree(NULL);
-        pf.pfnFree(BAD_FN);
+        fn_free(NULL);
+        fn_free(BAD_FN);
         int stack_var = 0x12345678;
-        pf.pfnFree(&stack_var);
+        fn_free(&stack_var);
     }
 
     /* WTHelperProvDataFromStateData on invalid state returns NULL cleanly */
