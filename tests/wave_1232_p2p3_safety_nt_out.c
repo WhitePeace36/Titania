@@ -378,7 +378,7 @@ static BOOLEAN WINAPI pwr_enum_cb(UINT idx, DWORD name_sz, WCHAR *name, DWORD de
 
 static int g_rm_cb_calls = 0;
 static UINT g_rm_last_pct = 999;
-static void WINAPI rm_status_cb(UINT pct)
+static void __cdecl rm_status_cb(UINT pct)
 {
     if (GetCurrentThreadId() != 0) {
         g_rm_cb_calls++;
@@ -448,8 +448,8 @@ static void test_appcall_callbacks(void)
     CHECK(rm != NULL, "LoadLibrary(rstrtmgr)");
     if (rm) {
         typedef DWORD (WINAPI *fn_start_t)(DWORD *, DWORD, WCHAR *);
-        typedef DWORD (WINAPI *fn_shut_t)(DWORD, ULONG, void (WINAPI *)(UINT));
-        typedef DWORD (WINAPI *fn_rest_t)(DWORD, DWORD, void (WINAPI *)(UINT));
+        typedef DWORD (WINAPI *fn_shut_t)(DWORD, ULONG, void (__cdecl *)(UINT));
+        typedef DWORD (WINAPI *fn_rest_t)(DWORD, DWORD, void (__cdecl *)(UINT));
         typedef DWORD (WINAPI *fn_end_t)(DWORD);
         fn_start_t pStart = (fn_start_t)GetProcAddress(rm, "RmStartSession");
         fn_shut_t pShut = (fn_shut_t)GetProcAddress(rm, "RmShutdown");
