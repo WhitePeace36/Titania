@@ -670,15 +670,18 @@ static WINAPI NTSTATUS tt_RtlFormatMessageEx(LPCWSTR src, ULONG max_width, BOOLE
     }
     std::u16string res;
     DWORD err = 0;
-    if (!format(msg, fm_flags, ap, ansi != 0, &res, &err, true, max_width)) {
-        return (NTSTATUS)0xC000000D;
+    size_t cap_w = size / sizeof(WCHAR);
+    size_t stop_limit = cap_w ? cap_w : 1;
+    bool overflow = false;
+    if (!format(msg, fm_flags, ap, ansi != 0, &res, &err, true, max_width, stop_limit)) {
+        if (err == ERROR_INSUFFICIENT_BUFFER) overflow = true;
+        else return (NTSTATUS)0xC000000D;
     }
     ULONG need_bytes = (ULONG)((res.size() + 1) * sizeof(WCHAR));
-    if (retsize && !tt_probe_write_val(retsize, need_bytes, &pst)) return pst;
-    if (size < need_bytes) {
-        if (buf && size >= sizeof(WCHAR)) {
-            ULONG copy_w = (size / sizeof(WCHAR)) - 1;
-            if (!tt_probe_write_range(buf, (size_t)(copy_w + 1) * sizeof(WCHAR), &pst)) return pst;
+    if (overflow || size < need_bytes) {
+        if (buf && cap_w >= 1) {
+            size_t copy_w = std::min<size_t>(res.size(), cap_w - 1);
+            if (!tt_probe_write_range(buf, (copy_w + 1) * sizeof(WCHAR), &pst)) return pst;
             if (copy_w) memcpy(buf, res.data(), copy_w * sizeof(WCHAR));
             buf[copy_w] = 0;
         }
@@ -688,6 +691,7 @@ static WINAPI NTSTATUS tt_RtlFormatMessageEx(LPCWSTR src, ULONG max_width, BOOLE
     if (!tt_probe_write_range(buf, need_bytes, &pst)) return pst;
     if (!res.empty()) memcpy(buf, res.data(), res.size() * sizeof(WCHAR));
     buf[res.size()] = 0;
+    if (retsize && !tt_probe_write_val(retsize, need_bytes, &pst)) return pst;
     return 0;
 }
 

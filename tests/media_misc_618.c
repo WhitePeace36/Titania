@@ -9,6 +9,7 @@
 #include <ole2.h>
 #include <oaidl.h>
 #include <ocidl.h>
+#include <setjmp.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -929,6 +930,22 @@ typedef struct T_IWMWriterVtbl {
 } T_IWMWriterVtbl;
 typedef struct { T_IWMWriterVtbl *lpVtbl; } T_IWMWriter;
 
+static volatile LONG g_wmv_av_armed = 0;
+static volatile DWORD g_wmv_av_code = 0;
+static DWORD g_wmv_av_tid = 0;
+static jmp_buf g_wmv_av_jb;
+
+static LONG CALLBACK wmv_av_veh(EXCEPTION_POINTERS *ep)
+{
+    if (!g_wmv_av_armed || GetCurrentThreadId() != g_wmv_av_tid) return EXCEPTION_CONTINUE_SEARCH;
+    if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
+        g_wmv_av_armed = 0;
+        g_wmv_av_code = ep->ExceptionRecord->ExceptionCode;
+        longjmp(g_wmv_av_jb, 1);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 static void test_wmvcore_writer(void)
 {
     HMODULE mod = LoadLibraryW(L"wmvcore.dll");
@@ -937,13 +954,21 @@ static void test_wmvcore_writer(void)
 
     typedef HRESULT (WINAPI *p_WMCreateWriter)(IUnknown *, T_IWMWriter **);
     typedef HRESULT (WINAPI *p_WMCreateWriterPriv)(T_IWMWriter **);
-    p_WMCreateWriter fn_w = (p_WMCreateWriter)(void *)GetProcAddress(mod, "WMCreateWriter");
-    p_WMCreateWriterPriv fn_wp = (p_WMCreateWriterPriv)(void *)GetProcAddress(mod, "WMCreateWriterPriv");
+    p_WMCreateWriter volatile fn_w = (p_WMCreateWriter)(void *)GetProcAddress(mod, "WMCreateWriter");
+    p_WMCreateWriterPriv volatile fn_wp = (p_WMCreateWriterPriv)(void *)GetProcAddress(mod, "WMCreateWriterPriv");
     CHECK(fn_w != NULL && fn_wp != NULL, "GetProcAddress WMCreateWriter(Priv)");
     if (!fn_w || !fn_wp) { FreeLibrary(mod); return; }
 
-    CHECK_HR(fn_w(NULL, NULL), E_INVALIDARG, "WMCreateWriter NULL out");
-    CHECK_HR(fn_wp(NULL), E_INVALIDARG, "WMCreateWriterPriv NULL out");
+    /* Win11 26100: WMCreateWriter(NULL, NULL) and WMCreateWriterPriv(NULL) raise STATUS_ACCESS_VIOLATION. */
+    g_wmv_av_tid = GetCurrentThreadId();
+    PVOID veh = AddVectoredExceptionHandler(1, wmv_av_veh);
+    g_wmv_av_code = 0;
+    if (setjmp(g_wmv_av_jb) == 0) { g_wmv_av_armed = 1; (void)fn_w(NULL, NULL); g_wmv_av_armed = 0; }
+    CHECK(g_wmv_av_code == EXCEPTION_ACCESS_VIOLATION, "WMCreateWriter NULL out raises AV");
+    g_wmv_av_code = 0;
+    if (setjmp(g_wmv_av_jb) == 0) { g_wmv_av_armed = 1; (void)fn_wp(NULL); g_wmv_av_armed = 0; }
+    CHECK(g_wmv_av_code == EXCEPTION_ACCESS_VIOLATION, "WMCreateWriterPriv NULL out raises AV");
+    if (veh) RemoveVectoredExceptionHandler(veh);
 
     T_IWMWriter *w = NULL, *w2 = NULL;
     CHECK_HR(fn_w(NULL, &w), S_OK, "WMCreateWriter");

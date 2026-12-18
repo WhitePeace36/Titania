@@ -4148,3 +4148,16 @@ src/dwrite.cpp            ^(dwrite|dwrite2|dwrite3|wave_1186_dwrite_modern_100|w
 src/dwrite_fontset.cpp    ^(dwrite|dwrite2|dwrite3|wave_1186_dwrite_modern_100|wave_1207_conf_p0_crashes)\b
 src/p2_web_script_classes.cpp ^(p2_2_web_xml_script_486|wave_1207_conf_p0_crashes)\b
 src/crypt_chain.cpp       ^(crypt32|wave_1061_wine_conf_crypt32|wave_1207_conf_p0_crashes)\b
+# wave_1206: Win11 26100 conformance regressions
+tests/wave_1206_conf_regressions.c ^wave_1206_conf_regressions\b
+src/formatmsg.cpp         ^(wave_1206_conf_regressions|formatmsg|p3_ntdll_452)\b
+src/console_input.cpp     ^(wave_1206_conf_regressions|console|siblings_545)\b
+src/file.cpp              ^(wave_1206_conf_regressions|files|console)\b
+src/file_path.cpp         ^(wave_1206_conf_regressions|files|shfileop)\b
+src/shell_fileop.cpp      ^(wave_1206_conf_regressions|shfileop|files)\b
+src/gdi_text.cpp          ^(wave_1206_conf_regressions|gdifont|gdi|comctl32)\b
+src/odbc32.cpp            ^(wave_1206_conf_regressions|p4_db_459|wave_1200_p3_stubs_rest|wave_1138_sweep94_ws_odbc_ldap_avi_wic)\b
+src/richedit.cpp          ^(wave_1206_conf_regressions|richedit|wave_1089_wine_conf_richedit_usp10|wave_1146_sweep95_re_comctl_uia_ktm_ole)\b
+src/p2_inst_ext.cpp       ^(wave_1206_conf_regressions|p2_diag_441|wave_874)\b
+src/process.cpp           ^(wave_1206_conf_regressions|process|ntdll)\b
+src/xaudio2_voice.cpp     ^(wave_1206_conf_regressions|xaudio2|wave_861)\b

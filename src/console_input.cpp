@@ -613,9 +613,18 @@ HANDLE tt_console_open_conin(void)
 static WINAPI BOOL tt_ReadConsoleW(HANDLE h, WCHAR *buf, DWORD n, DWORD *nread, void *ctl)
 {
     (void)ctl;
-    if (nread) *nread = 0;
     if (!input_handle(h, true)) return FALSE;
-    if (!buf && n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (n) {
+        size_t bytes = 0;
+        if (!buf || !tt::checked_mul((size_t)n, sizeof(WCHAR), &bytes) || !tt_mem_writable(buf, bytes)) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return FALSE;
+        }
+    }
+    if (nread) {
+        if (!tt_mem_writable(nread, sizeof *nread)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        *nread = 0;
+    }
     if (!n) return TRUE;
     bool line = tt_console_input_mode() & ENABLE_LINE_INPUT;
     DWORD q = 0;

@@ -240,6 +240,8 @@ struct IClassFactory_ : tt::IUnknown {
 
 using namespace p2_inst_com;
 
+extern DWORD tt_path_error(const char *unix_path, int e);
+
 namespace {
 
 template <class F> F lookup_api(const char *dll, const char *name) { return (F)tt_builtin_lookup(dll, name); }
@@ -339,15 +341,16 @@ u16str lower_u16(const u16str &s)
     return o;
 }
 
-bool read_all_unix(const std::string &path, std::vector<uint8_t> &out, size_t max_bytes = 256u * 1024u * 1024u)
+bool read_all_unix(const std::string &path, std::vector<uint8_t> &out, size_t max_bytes = 256u * 1024u * 1024u, DWORD *out_err = nullptr)
 {
     out.clear();
-    if (path.empty()) return false;
+    if (path.empty()) { if (out_err) *out_err = 3 /* ERROR_PATH_NOT_FOUND */; return false; }
     int fd;
     do { fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW); } while (fd < 0 && errno == EINTR);
-    if (fd < 0) return false;
+    if (fd < 0) { if (out_err) *out_err = ::tt_path_error(path.c_str(), errno); return false; }
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > max_bytes) {
+        if (out_err) *out_err = ERROR_ACCESS_DENIED;
         close(fd);
         return false;
     }
@@ -3966,13 +3969,15 @@ static BOOL apply_pa19_files(const u16str &patch_w, const u16str *old_w, const u
                              ULONG apply_flags, patch_progress_cb_t cb, void *cb_ctx, bool test_only)
 {
     std::vector<uint8_t> patch_data, old_data;
-    if (patch_w.empty() || !read_all_unix(win_to_unix_u16(patch_w), patch_data)) {
-        tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */);
+    DWORD open_err = 3 /* ERROR_PATH_NOT_FOUND */;
+    if (patch_w.empty() || !read_all_unix(win_to_unix_u16(patch_w), patch_data, 256u * 1024u * 1024u, &open_err)) {
+        tt_set_last_error(open_err);
         return FALSE;
     }
     if (old_w && !old_w->empty()) {
-        if (!read_all_unix(win_to_unix_u16(*old_w), old_data)) {
-            tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */);
+        open_err = 3 /* ERROR_PATH_NOT_FOUND */;
+        if (!read_all_unix(win_to_unix_u16(*old_w), old_data, 256u * 1024u * 1024u, &open_err)) {
+            tt_set_last_error(open_err);
             return FALSE;
         }
     }

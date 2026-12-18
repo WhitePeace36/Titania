@@ -1247,6 +1247,7 @@ static WINAPI UINT tt_GetDriveTypeW(LPCWSTR r)
 static WINAPI UINT tt_GetDriveTypeA(LPCSTR r) { WCHAR *w = r ? tt_a2w(r, -1, tt_file_cp()) : NULL; UINT t = tt_GetDriveTypeW(w); free(w); return t; }
 static WINAPI BOOL tt_GetDiskFreeSpaceExW(LPCWSTR p, ULONGLONG *avail, ULONGLONG *total, ULONGLONG *free_)
 {
+    if (p && !p[0]) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
     char *a = tt_w2u(p ? p : (LPCWSTR)u"C:\\", -1); char *u = a ? tt_win_to_unix(a) : nullptr; free(a);
     if (!u) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
     struct statvfs s; struct stat st; int r = statvfs(u, &s);

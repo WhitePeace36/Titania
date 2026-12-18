@@ -1139,6 +1139,12 @@ static BOOL file_read(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov
     if (io_locked(o.get(), fd, ov, seek, n, false, key)) { if (nread) *nread = 0; set_file_win_err(ERROR_LOCK_VIOLATION); return FALSE; }
     if (ov && !seek && o->u.file.overlapped) return tt_async_io(h, o.get(), ov, buf, n, false, nread) == 1;
     if (ov && seek && o->u.file.overlapped) { int u = tt_uring_file_io(h, o.get(), ov, buf, n, false, nread, NULL); if (u != -2) return u == 1; }
+    extern int tt_console_kind(HANDLE h);
+    if (n && tt_console_kind(h) == 'i' && (!buf || !tt_mem_writable(buf, n))) {
+        if (nread) *nread = 0;
+        set_file_win_err(ERROR_NOACCESS);
+        return FALSE;
+    }
     int64_t r;
     off_t at = seek ? ((off_t)ov->OffsetHigh << 32) | ov->Offset : 0;
     DWORD first = n > 1 && fd > 2 && sync_rshort_hook() && regular_fd(fd) ? n / 2 : n;
@@ -2634,7 +2640,16 @@ static WINAPI BOOL tt_CreatePipe(HANDLE *r, HANDLE *w, void *sa, DWORD sz)
 }
 
 /* WriteConsole: console_output.cpp */
-static WINAPI BOOL tt_ReadConsoleA(HANDLE h, void *b, DWORD n, DWORD *r, void *c) { (void)c; return tt_ReadFile(h, b, n, r, NULL); }
+static WINAPI BOOL tt_ReadConsoleA(HANDLE h, void *b, DWORD n, DWORD *r, void *c)
+{
+    (void)c;
+    extern int tt_console_kind(HANDLE h);
+    if (tt_console_kind(h) == 'i') {
+        if (n && (!b || !tt_mem_writable(b, n))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        if (r && !tt_mem_writable(r, sizeof *r)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    }
+    return tt_ReadFile(h, b, n, r, NULL);
+}
 
 /* x86-64: through tt_ntb_bridge while ntdll is patched (they may call a program hook on an ntdll export) */
 TT_NT_BRIDGE(CreateFileA)

@@ -252,7 +252,7 @@ const char *const *metric_family(const std::string &lface)   /* constant tables:
         { "times new roman", serif }, { "times", serif }, { "ms serif", serif },
         { "courier new", mono }, { "courier", mono },
         { "calibri", carlito }, { "cambria", caladea }, { "segoe ui", selawik }, { "arial narrow", narrow },
-        { "georgia", gelasio }, { "tahoma", dejavu }, { "verdana", dejavu },
+        { "georgia", gelasio }, { "tahoma", dejavu }, { "verdana", dejavu }, { "system", dejavu },
     };
     for (auto &m : map) if (lface == m.win) return m.to;
     return nullptr;

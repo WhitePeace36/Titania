@@ -795,7 +795,7 @@ HRESULT WINAPI XAudio2::QueryInterface(const GUID &iid, void **out)
     const GUID *piid = tt_refiid_ptr(iid);
     if (!piid) { *out = nullptr; return E_POINTER; }
     if (*piid == IID_IXAudio2Extension) { *out = static_cast<IXAudio2Extension *>(new (std::nothrow) XAudio2Ext(this)); return *out ? S_OK : E_OUTOFMEMORY; }
-    return qi(*piid, out, { &IID_IXAudio2_29, &IID_IXAudio2_28 });
+    return qi(*piid, out, { &IID_IXAudio2_29 });
 }
 
 HRESULT xa2_create(IXAudio2 **out, UINT32 flags)

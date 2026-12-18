@@ -114,6 +114,7 @@ static WINAPI UINT tt_IsDlgButtonChecked(HWND dlg, int id) { return (UINT)tt_Sen
 
 static WINAPI BOOL tt_GetDiskFreeSpaceW(LPCWSTR root, DWORD *spc, DWORD *bps, DWORD *free_clusters, DWORD *total_clusters)
 {
+    if (root && !root[0]) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
     tt::U8 r(root ? root : (LPCWSTR)u"C:\\");
     char *u = tt_win_to_unix(r.c_str());
     struct statvfs st;

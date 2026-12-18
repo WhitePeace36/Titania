@@ -235,7 +235,7 @@ struct re {
     RECT user_rect = {}; bool use_user_rect = false;
     int lmargin = 0, rmargin = 0;
     DWORD options = 0;             /* ECO_*: from the creation style; EM_SETOPTIONS changes the style too, not the reverse */
-    bool want_vscroll = false, want_hscroll = false;
+    bool want_vscroll = false, want_hscroll = false, no_wrap_v1 = false;
     std::vector<snapshot> undo, redo;
     int undo_limit = 100;
     bool undo_disabled = false, undo_suspended = false;
@@ -468,6 +468,7 @@ bool wraps(re *e)
     if (!is_multiline(e)) return false;
     if (e->target_set) return !e->no_wrap_device;
     if (e->windowless) return (e->wl_props & 0x400 /* TXTBIT_WORDWRAP */) != 0;
+    if (e->version == 1) return !e->no_wrap_v1;
     DWORD st = style_of(e->hwnd);
     return !(e->want_hscroll || (st & ES_AUTOHSCROLL));
 }
@@ -1905,7 +1906,7 @@ void on_key_down(re *e, WPARAM vk)
             delete_sel(e, true, !ctrl);
         } else delete_sel(e, true);
         return;
-    case 0x0D: handle_enter(e, shift, ctrl); return;   /* VK_RETURN */
+    case 0x0D: if (e->version != 1) handle_enter(e, shift, ctrl); return;   /* VK_RETURN */
     case 0x2D:   /* VK_INSERT */
         if (ctrl) copy_sel(e);
         else if (shift) paste(e, 0);
@@ -1950,8 +1951,8 @@ void handle_enter(re *e, bool shift, bool ctrl)
 }
 void key_char(re *e, WPARAM ch)
 {
-    /* Enter is taken at WM_KEYDOWN: like the other control characters, WM_CHAR '\r' or '\n' inserts nothing (Windows; a
-     * parent that swallows VK_RETURN gets no line break) */
+    /* Enter is taken at WM_KEYDOWN in RichEdit 2.0+, and at WM_CHAR '\r' in RichEdit 1.0 (Win11) */
+    if (e->version == 1 && ch == u'\r') { handle_enter(e, key_down(0x10), key_down(0x11)); return; }
     if (ch < 0x20 && ch != u'\t') return;
     if (readonly(e)) { beep(); return; }
     if (ch == u'\t' && e->dialog_mode && !key_down(0x11)) return;
@@ -2088,9 +2089,11 @@ void init(re *e, HWND h, int version)
     e->hwnd = h;
     e->version = version;
     DWORD st = style_of(h);
-    e->options = (st & ECO_STYLES) | ((st & WS_VSCROLL) ? (DWORD)ES_AUTOVSCROLL : 0u) | ((st & WS_HSCROLL) ? (DWORD)ES_AUTOHSCROLL : 0u);
+    e->options = (st & ECO_STYLES) | ((st & WS_VSCROLL) ? (DWORD)ES_AUTOVSCROLL : 0u)
+               | (version != 1 && (st & WS_HSCROLL) ? (DWORD)ES_AUTOHSCROLL : 0u);
     e->want_vscroll = (st & WS_VSCROLL) != 0;
     e->want_hscroll = (st & WS_HSCROLL) != 0;
+    e->no_wrap_v1 = (st & ES_AUTOHSCROLL) != 0;
     window_dc wdc(h, false);
     UI("gdi32", GetDeviceCaps, int (WINAPI *)(HDC, int));
     if (wdc.dc) { int dpi = GetDeviceCaps_(wdc.dc, 90); if (dpi > 0) e->dpi = dpi; }

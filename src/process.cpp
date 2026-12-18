@@ -385,9 +385,7 @@ static void peb_init(void)
     *(ULONG *)(tt_peb + PEB_MaximumNumberOfHeaps) = PEB_ProcessHeapsCap;
     *(HANDLE **)(tt_peb + PEB_ProcessHeaps) = peb_heaps;
     tt_crt_ioinfo_init();   /* block0 on the <8 TB process heap before tt_crt_inherit_fds */
-    DWORD pp_err = 0;
-    RTL_USER_PROCESS_PARAMETERS *pp = (RTL_USER_PROCESS_PARAMETERS *)tt_virtual_alloc(
-        NULL, 0x1000, 0x3000 /* MEM_RESERVE | MEM_COMMIT */, 0x04 /* PAGE_READWRITE */, &pp_err);
+    RTL_USER_PROCESS_PARAMETERS *pp = (RTL_USER_PROCESS_PARAMETERS *)tt_heap_alloc(sizeof *pp, true);
     if (!pp) pp = (RTL_USER_PROCESS_PARAMETERS *)calloc(1, sizeof *pp);
     pp->MaximumLength = pp->Length = sizeof *pp;
     *(RTL_USER_PROCESS_PARAMETERS **)(tt_peb + PEB_ProcessParameters) = pp;
@@ -564,6 +562,44 @@ static void process_params_fill(void)
     pp->ShowWindowFlags = 1;   /* SW_SHOWNORMAL */
     { extern void tt_spawn_apply_startup(RTL_USER_PROCESS_PARAMETERS *pp); tt_spawn_apply_startup(pp); }
     pp->StdInput = tt_std_handle(0); pp->StdOutput = tt_std_handle(1); pp->StdError = tt_std_handle(2);
+    /* Pack the initial process parameters and all strings contiguously into a single process-heap
+     * block (Win11 layout: header followed by ImagePathName, CommandLine, WindowTitle, DesktopInfo,
+     * ShellInfo, RuntimeData). */
+    UNICODE_STRING *const src_fields[] = {
+        &pp->ImagePathName, &pp->CommandLine, &pp->WindowTitle,
+        &pp->DesktopInfo, &pp->ShellInfo, &pp->RuntimeData
+    };
+    size_t total_sz = sizeof(RTL_USER_PROCESS_PARAMETERS);
+    for (const UNICODE_STRING *u : src_fields)
+        if (u->MaximumLength && u->Buffer) total_sz += u->MaximumLength;
+    if (RTL_USER_PROCESS_PARAMETERS *packed = (RTL_USER_PROCESS_PARAMETERS *)tt_heap_alloc(total_sz, true)) {
+        *packed = *pp;
+        packed->MaximumLength = packed->Length = (ULONG)total_sz;
+        uint8_t *cur = (uint8_t *)packed + sizeof(RTL_USER_PROCESS_PARAMETERS);
+        UNICODE_STRING *const dst_fields[] = {
+            &packed->ImagePathName, &packed->CommandLine, &packed->WindowTitle,
+            &packed->DesktopInfo, &packed->ShellInfo, &packed->RuntimeData
+        };
+        for (size_t i = 0; i < 6; i++) {
+            UNICODE_STRING *s = src_fields[i], *d = dst_fields[i];
+            if (s->MaximumLength && s->Buffer) {
+                if (s->Length) memcpy(cur, s->Buffer, s->Length);
+                if (s->Length + 2 <= s->MaximumLength) memset(cur + s->Length, 0, s->MaximumLength - s->Length);
+                d->Buffer = (WCHAR *)cur;
+                cur += s->MaximumLength;
+            } else {
+                d->Buffer = NULL; d->Length = 0; d->MaximumLength = 0;
+            }
+        }
+        /* Free temporary malloc buffers (keep tt_cmdline_w which is owned separately). */
+        if (pp->ImagePathName.Buffer) free(pp->ImagePathName.Buffer);
+        if (pp->WindowTitle.Buffer) free(pp->WindowTitle.Buffer);
+        if (pp->DesktopInfo.Buffer) free(pp->DesktopInfo.Buffer);
+        if (pp->ShellInfo.Buffer) free(pp->ShellInfo.Buffer);
+        if (pp->RuntimeData.Buffer) free(pp->RuntimeData.Buffer);
+        *(RTL_USER_PROCESS_PARAMETERS **)(tt_peb + PEB_ProcessParameters) = packed;
+        tt_heap_free(pp);
+    }
     tt_cwd_publish();
     peb_env_sync();
 }
