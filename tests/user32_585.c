@@ -262,7 +262,8 @@ static void test_class_modules(void)
     CHECK(reg(L"ScrollBar", other_proc, 0, dll, 0));
     h = mk(L"ScrollBar", WS_POPUP, NULL);
     CHECK(h && SendMessageW(h, WM_APP, 0, 0) == 0 && DestroyWindow(h));
-    CHECK(UnregisterClassW(L"ScrollBar", dll));
+    CHECK(UnregisterClassW(L"ScrollBar", dll));   /* dll's local class */
+    CHECK(UnregisterClassW(L"ScrollBar", dll));   /* system ScrollBar (Win11 26100) */
     FAILS_WITH(UnregisterClassW(L"ScrollBar", dll), ERROR_CLASS_DOES_NOT_EXIST);
     /* BMP non-ASCII case folding matches RtlUpcaseUnicodeChar / atom table: Sigma == sigma, final sigma distinct */
     ATOM ga1 = GlobalAddAtomW(L"t585_\x03A3"), ga2 = GlobalAddAtomW(L"t585_\x03C3"), ga3 = GlobalAddAtomW(L"t585_\x03C2");

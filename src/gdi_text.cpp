@@ -2132,7 +2132,7 @@ unsigned charset_matches_gen;
 bool find_file_for_charset(BYTE charset, uint32_t need_bit, int weight, bool italic, int pitch, std::string *path, int *index)
 {
     if (charset_matches_gen != font_generation) { charset_matches.clear(); charset_matches_gen = font_generation; }
-    uint64_t key = (uint64_t)charset | ((uint64_t)(weight & 0xFFFF) << 8) | ((uint64_t)(italic ? 1 : 0) << 24) | ((uint64_t)(pitch & 3) << 25);
+    uint64_t key = (uint64_t)charset | ((uint64_t)(weight & 0xFFFF) << 8) | ((uint64_t)(italic ? 1 : 0) << 24) | ((uint64_t)(pitch & 0xFF) << 25);
     auto it = charset_matches.find(key);
     if (it != charset_matches.end()) {
         if (!it->second.ok) return false;
