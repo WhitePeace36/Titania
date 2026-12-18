@@ -235,7 +235,7 @@ static int32_t CDECL npp_write(NPP_t_ *instance, NPStream_ *stream, int32_t offs
     if (len == 0) return 0;
     if (!buffer || !tt_mem_readable(buffer, (size_t)len)) return -1;
     auto *st = (NpInstanceState *)instance->pdata;
-    if (st) {
+    if (st && (size_t)len <= 0x1000000) {
         std::vector<uint8_t> tmp((const uint8_t *)buffer, (const uint8_t *)buffer + len);
         tt::ScopedLock l(g_npp_lock);
         if (g_npp_states.count(st) && st->stream_buf.size() + tmp.size() <= 0x1000000)

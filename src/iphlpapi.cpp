@@ -2940,13 +2940,22 @@ void *echo_thread(void *p)   /* native thread: no TEB access */
 }
 static pthread_mutex_t g_icmp_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_set<icmp_h *> g_icmp_handles;
-static icmp_h *icmp_get(HANDLE h, int fam)
+static icmp_h *icmp_acquire(HANDLE h, int fam)
 {
     icmp_h *i = (icmp_h *)h;
     if (!h || h == (HANDLE)(LONG_PTR)-1) return nullptr;
     tt::ScopedLock gl(g_icmp_lock);
     if (!g_icmp_handles.count(i) || i->magic != ICMP_MAGIC || i->family != fam) return nullptr;
+    tt::ScopedLock l(i->mu);
+    if (i->closing) return nullptr;
+    i->inflight++;
     return i;
+}
+static void icmp_release(icmp_h *i)
+{
+    if (!i) return;
+    tt::ScopedLock l(i->mu);
+    if (--i->inflight == 0) pthread_cond_broadcast(&i->cv);
 }
 static HANDLE icmp_create(int fam)
 {
@@ -2997,8 +3006,12 @@ static DWORD send_echo(int fam, HANDLE h, HANDLE event, void *apc, void *apc_ctx
                      is_v2 ? "2" : "", ip, (unsigned)reqlen, (unsigned)size, (unsigned)timeout, (event || apc) ? 1 : 0, (unsigned)ret, (unsigned)err);
         }
     };
-    icmp_h *ih = icmp_get(h, fam);
+    icmp_h *ih = icmp_acquire(h, fam);
     if (!ih) { tt_set_last_error(ERR_INVALID_PARAMETER); trace_echo(0, ERR_INVALID_PARAMETER); return 0; }
+    struct IcmpGuard {
+        icmp_h *h;
+        ~IcmpGuard() { icmp_release(h); }
+    } ih_guard{ ih };
     if (!reply || !size || (reqlen && !req)) { tt_set_last_error(ERR_INVALID_PARAMETER); trace_echo(0, ERR_INVALID_PARAMETER); return 0; }
     /* an unspecified destination, or a source that is no address of this host: ERROR_INVALID_NETNAME (both families) */
     static const uint8_t zero16[16] = {};
@@ -3040,7 +3053,6 @@ static DWORD send_echo(int fam, HANDLE h, HANDLE event, void *apc, void *apc_ctx
                 trace_echo(0, ERR_INVALID_PARAMETER);
                 return 0;
             }
-            ih->inflight++;
         }
         j->fam = fam; j->src = src ? *src : sockaddr_storage(); j->dst = dst; j->req.assign((const uint8_t *)req, (const uint8_t *)req + reqlen);
         j->has_opt = opt; if (opt) j->opt = *opt;
@@ -3056,9 +3068,9 @@ static DWORD send_echo(int fam, HANDLE h, HANDLE event, void *apc, void *apc_ctx
             if (j->event) tt_object_release(j->event);
             if (j->thread_obj) tt_object_release(j->thread_obj);
             delete j;
-            { tt::ScopedLock l(ih->mu); if (--ih->inflight == 0) pthread_cond_broadcast(&ih->cv); }
             tt_set_last_error(ERR_NOT_ENOUGH_MEMORY); trace_echo(0, ERR_NOT_ENOUGH_MEMORY); return 0;
         }
+        ih_guard.h = nullptr;   /* handed off to echo_thread */
         tt_set_last_error(ERR_IO_PENDING);
         trace_echo(0, ERR_IO_PENDING);
         return 0;
@@ -3066,11 +3078,11 @@ static DWORD send_echo(int fam, HANDLE h, HANDLE event, void *apc, void *apc_ctx
     {
         tt::ScopedLock l(ih->mu);
         if (ih->closing) { tt_set_last_error(ERR_INVALID_PARAMETER); trace_echo(0, ERR_INVALID_PARAMETER); return 0; }
-        ih->inflight++;
     }
     echo_result e = do_echo(fam, src, dst, req, reqlen, opt, timeout, ih->cancel_fd);
     DWORD n = e.cancelled ? 0 : (fam == AF_INET ? put_reply4(e, dst, reply, size) : put_reply6(e, reply, size));
-    { tt::ScopedLock l(ih->mu); if (--ih->inflight == 0) pthread_cond_broadcast(&ih->cv); }
+    icmp_release(ih);
+    ih_guard.h = nullptr;
     tt_set_last_error(n ? 0 : e.status);
     trace_echo(n, n ? 0 : e.status);
     return n;

@@ -983,7 +983,7 @@ bool xmlbuf_owns_node(const WS_XML_BUFFER *buf, const XmlNode *n) {
 }
 
 WS_XML_BUFFER *xmlbuf_create_internal(WS_HEAP *heap) {
-    if (!heap || !probe_read_t(heap) || heap->magic != MAGIC_HEAP) return nullptr;
+    if (!ws_obj_valid(heap, MAGIC_HEAP)) return nullptr;
     WS_XML_BUFFER *b = new (std::nothrow) WS_XML_BUFFER();
     if (!b) return nullptr;
     b->heap = heap;
@@ -1018,7 +1018,7 @@ bool valid_xmlbuf(const WS_XML_BUFFER *b) {
 
 HRESULT WINAPI WsCreateXmlBuffer(WS_HEAP *heap, const WS_XML_BUFFER_PROPERTY *properties,
                                  ULONG propertyCount, WS_XML_BUFFER **buffer, WS_ERROR *error) {
-    if (!heap || !probe_read_t(heap) || heap->magic != MAGIC_HEAP || !probe_write_t(buffer))
+    if (!ws_obj_valid(heap, MAGIC_HEAP) || !probe_write_t(buffer))
         return E_INVALIDARG;
     *buffer = nullptr;
     if (propertyCount > 0) return E_INVALIDARG;
@@ -2821,8 +2821,8 @@ HRESULT WINAPI WsFindAttribute(WS_XML_READER *reader, const WS_XML_STRING *local
 HRESULT WINAPI WsGetXmlAttribute(WS_XML_READER *reader, const WS_XML_STRING *localName,
                                  WS_HEAP *heap, WCHAR **valueChars, ULONG *valueCharCount,
                                  WS_ERROR *error) {
-    if (!valid_reader(reader) || !probe_xml_string(localName) || !heap || !probe_read_t(heap) ||
-        heap->magic != MAGIC_HEAP || !probe_write_t(valueChars) || !probe_write_t(valueCharCount))
+    if (!valid_reader(reader) || !probe_xml_string(localName) || !ws_obj_valid(heap, MAGIC_HEAP) ||
+        !probe_write_t(valueChars) || !probe_write_t(valueCharCount))
         return E_INVALIDARG;
     *valueChars = nullptr;
     *valueCharCount = 0;
@@ -3312,7 +3312,7 @@ HRESULT WINAPI WsReadValue(WS_XML_READER *reader, WS_VALUE_TYPE valueType, void 
 
 HRESULT WINAPI WsReadQualifiedName(WS_XML_READER *reader, WS_HEAP *heap, WS_XML_STRING *prefix,
                                    WS_XML_STRING *localName, WS_XML_STRING *ns, WS_ERROR *error) {
-    if (!valid_reader(reader) || !heap || !probe_read_t(heap) || heap->magic != MAGIC_HEAP ||
+    if (!valid_reader(reader) || !ws_obj_valid(heap, MAGIC_HEAP) ||
         !probe_write_t(localName) || !probe_write_t(ns))
         return E_INVALIDARG;
     if (prefix && !probe_write_t(prefix)) return E_INVALIDARG;
@@ -5036,7 +5036,7 @@ HRESULT xml_reader_read_header_into_buffer(WS_XML_READER *reader, WS_HEAP *heap,
 
 HRESULT WINAPI WsReadXmlBuffer(WS_XML_READER *reader, WS_HEAP *heap,
                                WS_XML_BUFFER **xmlBuffer, WS_ERROR *error) {
-    if (!valid_reader(reader) || !heap || !probe_read_t(heap) || heap->magic != MAGIC_HEAP)
+    if (!valid_reader(reader) || !ws_obj_valid(heap, MAGIC_HEAP))
         return E_INVALIDARG;
     if (!xmlBuffer) return E_FAIL;
     if (!probe_write_t(xmlBuffer)) return E_INVALIDARG;
@@ -5065,7 +5065,7 @@ HRESULT WINAPI WsReadXmlBufferFromBytes(WS_XML_READER *reader, const WS_XML_READ
                                         const WS_XML_READER_PROPERTY *properties, ULONG propertyCount,
                                         const void *bytes, ULONG byteCount, WS_HEAP *heap,
                                         WS_XML_BUFFER **xmlBuffer, WS_ERROR *error) {
-    if (!heap || !probe_read_t(heap) || heap->magic != MAGIC_HEAP || !probe_write_t(xmlBuffer))
+    if (!ws_obj_valid(heap, MAGIC_HEAP) || !probe_write_t(xmlBuffer))
         return E_INVALIDARG;
     *xmlBuffer = nullptr;
     if (byteCount > 0 && !probe_read(bytes, byteCount)) return E_INVALIDARG;
@@ -5112,7 +5112,7 @@ HRESULT WINAPI WsWriteXmlBufferToBytes(WS_XML_WRITER *writer, WS_XML_BUFFER *xml
                                        const WS_XML_WRITER_ENCODING *encoding,
                                        const WS_XML_WRITER_PROPERTY *properties, ULONG propertyCount,
                                        WS_HEAP *heap, void **bytes, ULONG *byteCount, WS_ERROR *error) {
-    if (!valid_xmlbuf(xmlBuffer) || !heap || !probe_read_t(heap) || heap->magic != MAGIC_HEAP ||
+    if (!valid_xmlbuf(xmlBuffer) || !ws_obj_valid(heap, MAGIC_HEAP) ||
         !probe_write_t(bytes) || !probe_write_t(byteCount))
         return E_INVALIDARG;
     *bytes = nullptr;
@@ -6737,7 +6737,7 @@ HRESULT WINAPI WsReadEndpointAddressExtension(WS_XML_READER *reader, WS_ENDPOINT
                                               WS_ENDPOINT_ADDRESS_EXTENSION_TYPE extensionType,
                                               WS_READ_OPTION readOption, WS_HEAP *heap, void *value,
                                               ULONG valueSize, WS_ERROR *error) {
-    if (!probe_read_t(endpointAddress) || !heap || !probe_read_t(heap) || heap->magic != MAGIC_HEAP ||
+    if (!probe_read_t(endpointAddress) || !ws_obj_valid(heap, MAGIC_HEAP) ||
         !value || !probe_write(value, valueSize))
         return E_INVALIDARG;
     if (extensionType != WS_ENDPOINT_ADDRESS_EXTENSION_METADATA_ADDRESS) return E_INVALIDARG;

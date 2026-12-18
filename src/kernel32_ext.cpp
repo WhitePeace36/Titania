@@ -617,17 +617,31 @@ static std::unordered_set<pss_marker *> g_pss_own_markers;
 static std::unordered_map<pss_marker *, pss_allocator> g_pss_custom_markers;
 static WINAPI DWORD tt_PssWalkMarkerCreate(const pss_allocator *a, pss_marker **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out)) || (a && (!tt_mem_readable(a, sizeof(*a)) || !a->alloc || !a->free)))
-        return ERROR_INVALID_PARAMETER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return ERROR_INVALID_PARAMETER;
+    pss_allocator a_copy = {};
+    if (a) {
+        if (!tt_mem_readable(a, sizeof(*a))) return ERROR_INVALID_PARAMETER;
+        memcpy(&a_copy, a, sizeof(a_copy));
+        if (!a_copy.alloc || !a_copy.free ||
+            !tt_mem_readable((const void *)a_copy.alloc, 1) ||
+            !tt_mem_readable((const void *)a_copy.free, 1))
+            return ERROR_INVALID_PARAMETER;
+    }
     *out = nullptr;
-    pss_marker *m = a ? (pss_marker *)a->alloc(a->ctx, sizeof *m) : (pss_marker *)malloc(sizeof *m);
+    pss_marker *m = nullptr;
+    if (a) {
+        tt::AppCall app;
+        m = (pss_marker *)a_copy.alloc(a_copy.ctx, sizeof *m);
+    } else {
+        m = (pss_marker *)malloc(sizeof *m);
+    }
     if (!m) return ERROR_NOT_ENOUGH_MEMORY;
     m->pos = 0; m->own = !a;
-    if (a) m->a = *a; else m->a = {};
+    m->a = a_copy;
     {
         tt::ScopedLock l(g_pss_marker_lock);
         if (!a) g_pss_own_markers.insert(m);
-        else g_pss_custom_markers[m] = *a;
+        else g_pss_custom_markers[m] = a_copy;
     }
     *out = m;
     return ERROR_SUCCESS;
@@ -648,8 +662,12 @@ static WINAPI DWORD tt_PssWalkMarkerFree(pss_marker *m)
             g_pss_custom_markers.erase(it);
         }
     }
-    if (own) free(m);
-    else a.free(a.ctx, m);
+    if (own) {
+        free(m);
+    } else if (a.free && tt_mem_readable((const void *)a.free, 1)) {
+        tt::AppCall app;
+        a.free(a.ctx, m);
+    }
     return ERROR_SUCCESS;
 }
 static WINAPI DWORD tt_PssWalkMarkerGetPosition(pss_marker *m, ULONG_PTR *pos)

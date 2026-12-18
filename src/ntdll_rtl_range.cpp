@@ -835,7 +835,7 @@ inline ULONG ht_idx(HT_TABLE_ *ht, ULONG_PTR sig)
 
 pthread_mutex_t g_ht_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_set<void *> g_ht_tables;
-std::unordered_set<void *> g_ht_dirs;
+std::unordered_map<void *, ULONG> g_ht_dirs;
 
 } // namespace
 
@@ -862,7 +862,7 @@ static WINAPI BOOLEAN tt_RtlCreateHashTableEx(HT_TABLE_ **out_ht, ULONG init_siz
     for (ULONG i = 0; i < sz; i++) { buckets[i].Flink = &buckets[i]; buckets[i].Blink = &buckets[i]; }
     {
         tt::ScopedLock l(g_ht_lock);
-        g_ht_dirs.insert(buckets);
+        g_ht_dirs[buckets] = sz;
         if (owned) g_ht_tables.insert(ht);
     }
     ht->Flags = (flags & ~1u) | (owned ? 1u : 0u);
@@ -953,17 +953,19 @@ static WINAPI HT_ENTRY_ *tt_RtlGetNextEntryHashTable(HT_TABLE_ *ht, HT_CONTEXT_ 
 
 static WINAPI BOOLEAN tt_RtlExpandHashTable(HT_TABLE_ *ht)
 {
-    if (!ht || !tt_mem_writable(ht, sizeof(*ht)) || !ht->Directory || ht->NumEnumerators || ht->TableSize >= (1u << 20)) return FALSE;
+    if (!ht || !tt_mem_writable(ht, sizeof(*ht)) || !ht->Directory || ht->NumEnumerators) return FALSE;
     LIST_ENTRY_ *ob = (LIST_ENTRY_ *)ht->Directory;
+    ULONG old_sz = ht->TableSize;
+    if (old_sz == 0 || old_sz >= (1u << 20)) return FALSE;
     {
         tt::ScopedLock l(g_ht_lock);
-        if (!g_ht_dirs.count(ob)) return FALSE;
+        auto it = g_ht_dirs.find(ob);
+        if (it == g_ht_dirs.end() || it->second != old_sz) return FALSE;
     }
-    ULONG new_sz = ht->TableSize << 1;
+    ULONG new_sz = old_sz << 1;
     LIST_ENTRY_ *nb = (LIST_ENTRY_ *)calloc(new_sz, sizeof(LIST_ENTRY_));
     if (!nb) return FALSE;
     for (ULONG i = 0; i < new_sz; i++) { nb[i].Flink = &nb[i]; nb[i].Blink = &nb[i]; }
-    ULONG old_sz = ht->TableSize;
     ht->Directory = nb;
     ht->TableSize = new_sz;
     ht->DivisorMask = new_sz - 1u;
@@ -982,7 +984,7 @@ static WINAPI BOOLEAN tt_RtlExpandHashTable(HT_TABLE_ *ht)
     {
         tt::ScopedLock l(g_ht_lock);
         own_ob = (g_ht_dirs.erase(ob) != 0);
-        g_ht_dirs.insert(nb);
+        g_ht_dirs[nb] = new_sz;
     }
     if (own_ob) free(ob);
     return TRUE;

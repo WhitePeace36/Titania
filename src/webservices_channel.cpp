@@ -3633,7 +3633,7 @@ HRESULT WINAPI WsCreateServiceEndpointFromTemplate(WS_CHANNEL_TYPE channelType,
                                                    void *templateValue, ULONG templateSize,
                                                    const void *templateDescription, ULONG templateDescriptionSize,
                                                    WS_SERVICE_ENDPOINT **serviceEndpoint, WS_ERROR *error) {
-    if (!heap || !probe_read_t(heap) || heap->magic != MAGIC_HEAP || !probe_write_t(serviceEndpoint))
+    if (!ws_obj_valid(heap, MAGIC_HEAP) || !probe_write_t(serviceEndpoint))
         return E_INVALIDARG;
     *serviceEndpoint = nullptr;
 
@@ -4189,8 +4189,7 @@ HRESULT WINAPI WsGetPolicyProperty(WS_POLICY *policy, WS_POLICY_PROPERTY_ID id,
 HRESULT WINAPI WsMatchPolicyAlternative(WS_POLICY *policy, ULONG alternativeIndex,
                                         WS_POLICY_CONSTRAINTS *policyConstraints, BOOL matchRequired,
                                         WS_HEAP *heap, WS_ERROR *error) {
-    if (!valid_policy(policy) || !probe_read_t(policyConstraints) || !heap || !probe_read_t(heap) ||
-        heap->magic != MAGIC_HEAP)
+    if (!valid_policy(policy) || !probe_read_t(policyConstraints) || !ws_obj_valid(heap, MAGIC_HEAP))
         return E_INVALIDARG;
     if (alternativeIndex >= policy->alternatives.size()) return E_INVALIDARG;
     const auto &alt = policy->alternatives[alternativeIndex];
@@ -4274,7 +4273,7 @@ HRESULT WINAPI WsGetSecurityTokenProperty(WS_SECURITY_TOKEN *securityToken,
                                           void *value, ULONG valueSize,
                                           WS_HEAP *heap, WS_ERROR *error) {
     if (!valid_token(securityToken) || !value || !probe_write(value, valueSize)) return E_INVALIDARG;
-    if (heap && (!probe_read_t(heap) || heap->magic != MAGIC_HEAP)) return E_INVALIDARG;
+    if (heap && !ws_obj_valid(heap, MAGIC_HEAP)) return E_INVALIDARG;
     switch (id) {
         case WS_SECURITY_TOKEN_PROPERTY_KEY_TYPE:
             if (valueSize != sizeof(ULONG)) return E_INVALIDARG;

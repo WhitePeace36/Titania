@@ -779,18 +779,21 @@ static WINAPI LONG tt_OleEnumObjects(LONG_PTR lhDoc, void **ppObj)
 {
     if (!ppObj || !tt_mem_writable(ppObj, sizeof(*ppObj))) return OLE_ERROR_OBJECT;
     void *cur = *ppObj;
-    tt::ScopedLock l(g_olecli_lock);
-    if (g_olecli_docs.find(lhDoc) == g_olecli_docs.end()) return OLE_ERROR_HANDLE;
-    bool take_next = (cur == nullptr);
-    for (OleCliObj *o : g_olecli_objs) {
-        if (o->lh_doc != lhDoc) continue;
-        if (take_next) {
-            *ppObj = o;
-            return OLE_OK;
+    void *next = nullptr;
+    {
+        tt::ScopedLock l(g_olecli_lock);
+        if (g_olecli_docs.find(lhDoc) == g_olecli_docs.end()) return OLE_ERROR_HANDLE;
+        bool take_next = (cur == nullptr);
+        for (OleCliObj *o : g_olecli_objs) {
+            if (o->lh_doc != lhDoc) continue;
+            if (take_next) {
+                next = o;
+                break;
+            }
+            if ((void *)o == cur) take_next = true;
         }
-        if ((void *)o == cur) take_next = true;
     }
-    *ppObj = nullptr;
+    *ppObj = next;
     return OLE_OK;
 }
 
@@ -802,16 +805,19 @@ static WINAPI LONG tt_OleClone(void *pObj, void *pClient, LONG_PTR lhDoc, const 
     if (!pObj) return OLE_ERROR_OBJECT;
     std::string new_name;
     if (pszObjName && !olecli_read_cstr(pszObjName, new_name)) return OLE_ERROR_NAME;
-    tt::ScopedLock l(g_olecli_lock);
-    if (g_olecli_docs.find(lhDoc) == g_olecli_docs.end()) return OLE_ERROR_HANDLE;
-    auto it = g_olecli_objs.find((OleCliObj *)pObj);
-    if (it == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
-    OleCliObj *copy = new (std::nothrow) OleCliObj(**it);
-    if (!copy) return OLE_ERROR_MEMORY;
-    copy->lpvtbl = &g_olecli_vtbl;
-    copy->lh_doc = lhDoc;
-    if (pszObjName) copy->name = std::move(new_name);
-    g_olecli_objs.insert(copy);
+    OleCliObj *copy = nullptr;
+    {
+        tt::ScopedLock l(g_olecli_lock);
+        if (g_olecli_docs.find(lhDoc) == g_olecli_docs.end()) return OLE_ERROR_HANDLE;
+        auto it = g_olecli_objs.find((OleCliObj *)pObj);
+        if (it == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
+        copy = new (std::nothrow) OleCliObj(**it);
+        if (!copy) return OLE_ERROR_MEMORY;
+        copy->lpvtbl = &g_olecli_vtbl;
+        copy->lh_doc = lhDoc;
+        if (pszObjName) copy->name = std::move(new_name);
+        g_olecli_objs.insert(copy);
+    }
     *ppObj = copy;
     return OLE_OK;
 }
@@ -826,18 +832,21 @@ static WINAPI LONG tt_OleCopyFromLink(void *pObj, const char *pszProtocol, void 
     if (!olecli_read_cstr(pszProtocol, proto) || proto.empty()) return OLE_ERROR_PROTOCOL;
     if (pszObjName && !olecli_read_cstr(pszObjName, name)) return OLE_ERROR_NAME;
     if (!pObj) return OLE_ERROR_OBJECT;
-    tt::ScopedLock l(g_olecli_lock);
-    if (g_olecli_docs.find(lhDoc) == g_olecli_docs.end()) return OLE_ERROR_HANDLE;
-    auto it = g_olecli_objs.find((OleCliObj *)pObj);
-    if (it == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
-    if ((*it)->type != OT_LINK) return OLE_ERROR_NOT_LINK;
-    OleCliObj *copy = new (std::nothrow) OleCliObj(**it);
-    if (!copy) return OLE_ERROR_MEMORY;
-    copy->lpvtbl = &g_olecli_vtbl;
-    copy->type = OT_EMBEDDED;
-    copy->lh_doc = lhDoc;
-    if (pszObjName) copy->name = std::move(name);
-    g_olecli_objs.insert(copy);
+    OleCliObj *copy = nullptr;
+    {
+        tt::ScopedLock l(g_olecli_lock);
+        if (g_olecli_docs.find(lhDoc) == g_olecli_docs.end()) return OLE_ERROR_HANDLE;
+        auto it = g_olecli_objs.find((OleCliObj *)pObj);
+        if (it == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
+        if ((*it)->type != OT_LINK) return OLE_ERROR_NOT_LINK;
+        copy = new (std::nothrow) OleCliObj(**it);
+        if (!copy) return OLE_ERROR_MEMORY;
+        copy->lpvtbl = &g_olecli_vtbl;
+        copy->type = OT_EMBEDDED;
+        copy->lh_doc = lhDoc;
+        if (pszObjName) copy->name = std::move(name);
+        g_olecli_objs.insert(copy);
+    }
     *ppObj = copy;
     return OLE_OK;
 }
@@ -895,11 +904,15 @@ static WINAPI LONG tt_OleQueryBounds(void *pObj, RECT_ *prc)
 {
     if (!pObj) return OLE_ERROR_OBJECT;
     if (!prc || !tt_mem_writable(prc, sizeof(RECT_))) return OLE_ERROR_GENERIC;
-    tt::ScopedLock l(g_olecli_lock);
-    auto it = g_olecli_objs.find((OleCliObj *)pObj);
-    if (it == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
-    if (!(*it)->has_bounds) return OLE_ERROR_BLANK;
-    memcpy(prc, &(*it)->bounds, sizeof(RECT_));
+    RECT_ rc = {};
+    {
+        tt::ScopedLock l(g_olecli_lock);
+        auto it = g_olecli_objs.find((OleCliObj *)pObj);
+        if (it == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
+        if (!(*it)->has_bounds) return OLE_ERROR_BLANK;
+        rc = (*it)->bounds;
+    }
+    memcpy(prc, &rc, sizeof(RECT_));
     return OLE_OK;
 }
 
@@ -967,11 +980,15 @@ static WINAPI LONG tt_OleGetLinkUpdateOptions(void *pObj, DWORD *pOpt)
 {
     if (!pObj) return OLE_ERROR_OBJECT;
     if (!pOpt || !tt_mem_writable(pOpt, sizeof(*pOpt))) return OLE_ERROR_OPTION;
-    tt::ScopedLock l(g_olecli_lock);
-    auto it = g_olecli_objs.find((OleCliObj *)pObj);
-    if (it == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
-    if ((*it)->type != OT_LINK) return OLE_ERROR_NOT_LINK;
-    *pOpt = (*it)->link_update_opt;
+    DWORD opt = 0;
+    {
+        tt::ScopedLock l(g_olecli_lock);
+        auto it = g_olecli_objs.find((OleCliObj *)pObj);
+        if (it == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
+        if ((*it)->type != OT_LINK) return OLE_ERROR_NOT_LINK;
+        opt = (*it)->link_update_opt;
+    }
+    *pOpt = opt;
     return OLE_OK;
 }
 
@@ -1015,12 +1032,16 @@ static WINAPI LONG tt_OleGetData(void *pObj, UINT cfFormat, HANDLE *phData)
     if (!phData || !tt_mem_writable(phData, sizeof(*phData))) return OLE_ERROR_GENERIC;
     *phData = nullptr;
     if (!pObj) return OLE_ERROR_OBJECT;
-    tt::ScopedLock l(g_olecli_lock);
-    auto it = g_olecli_objs.find((OleCliObj *)pObj);
-    if (it == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
-    auto fit = (*it)->formats.find(cfFormat);
-    if (fit == (*it)->formats.end()) return OLE_ERROR_FORMAT;
-    *phData = fit->second;
+    HANDLE data = nullptr;
+    {
+        tt::ScopedLock l(g_olecli_lock);
+        auto it = g_olecli_objs.find((OleCliObj *)pObj);
+        if (it == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
+        auto fit = (*it)->formats.find(cfFormat);
+        if (fit == (*it)->formats.end()) return OLE_ERROR_FORMAT;
+        data = fit->second;
+    }
+    *phData = data;
     return OLE_OK;
 }
 
@@ -1067,17 +1088,20 @@ static WINAPI LONG tt_OleObjectConvert(void *pObj, const char *pszProtocol, void
     if (!olecli_read_cstr(pszProtocol, proto) || proto.empty()) return OLE_ERROR_PROTOCOL;
     if (pszObjName && !olecli_read_cstr(pszObjName, name)) return OLE_ERROR_NAME;
     if (!pObj) return OLE_ERROR_OBJECT;
-    tt::ScopedLock l(g_olecli_lock);
-    if (g_olecli_docs.find(lhDoc) == g_olecli_docs.end()) return OLE_ERROR_HANDLE;
-    auto it = g_olecli_objs.find((OleCliObj *)pObj);
-    if (it == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
-    OleCliObj *conv = new (std::nothrow) OleCliObj(**it);
-    if (!conv) return OLE_ERROR_MEMORY;
-    conv->lpvtbl = &g_olecli_vtbl;
-    conv->type = !strcasecmp(proto.c_str(), "Static") ? OT_STATIC : OT_EMBEDDED;
-    conv->lh_doc = lhDoc;
-    if (pszObjName) conv->name = std::move(name);
-    g_olecli_objs.insert(conv);
+    OleCliObj *conv = nullptr;
+    {
+        tt::ScopedLock l(g_olecli_lock);
+        if (g_olecli_docs.find(lhDoc) == g_olecli_docs.end()) return OLE_ERROR_HANDLE;
+        auto it = g_olecli_objs.find((OleCliObj *)pObj);
+        if (it == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
+        conv = new (std::nothrow) OleCliObj(**it);
+        if (!conv) return OLE_ERROR_MEMORY;
+        conv->lpvtbl = &g_olecli_vtbl;
+        conv->type = !strcasecmp(proto.c_str(), "Static") ? OT_STATIC : OT_EMBEDDED;
+        conv->lh_doc = lhDoc;
+        if (pszObjName) conv->name = std::move(name);
+        g_olecli_objs.insert(conv);
+    }
     *ppObj = conv;
     return OLE_OK;
 }
@@ -1093,8 +1117,6 @@ static WINAPI LONG tt_OleCreateFromTemplate(const char *pszProtocol, void *pClie
     if (!olecli_read_cstr(pszProtocol, proto) || proto.empty()) return OLE_ERROR_PROTOCOL;
     if (!olecli_read_cstr(pszTemplate, tmpl) || tmpl.empty()) return OLE_ERROR_NAME;
     if (pszObjName && !olecli_read_cstr(pszObjName, name)) return OLE_ERROR_NAME;
-    tt::ScopedLock l(g_olecli_lock);
-    if (g_olecli_docs.find(lhDoc) == g_olecli_docs.end()) return OLE_ERROR_HANDLE;
     OleCliObj *obj = new (std::nothrow) OleCliObj();
     if (!obj) return OLE_ERROR_MEMORY;
     obj->lpvtbl = &g_olecli_vtbl;
@@ -1102,7 +1124,11 @@ static WINAPI LONG tt_OleCreateFromTemplate(const char *pszProtocol, void *pClie
     obj->lh_doc = lhDoc;
     obj->source_file = std::move(tmpl);
     obj->name = std::move(name);
-    g_olecli_objs.insert(obj);
+    {
+        tt::ScopedLock l(g_olecli_lock);
+        if (g_olecli_docs.find(lhDoc) == g_olecli_docs.end()) { delete obj; return OLE_ERROR_HANDLE; }
+        g_olecli_objs.insert(obj);
+    }
     *ppObj = obj;
     return OLE_OK;
 }
@@ -1120,8 +1146,6 @@ static WINAPI LONG tt_OleCreateLinkFromFile(const char *pszProtocol, void *pClie
     if (pszClass && !olecli_read_cstr(pszClass, cls)) return OLE_ERROR_NAME;
     if (pszItem && !olecli_read_cstr(pszItem, item)) return OLE_ERROR_NAME;
     if (pszObjName && !olecli_read_cstr(pszObjName, name)) return OLE_ERROR_NAME;
-    tt::ScopedLock l(g_olecli_lock);
-    if (g_olecli_docs.find(lhDoc) == g_olecli_docs.end()) return OLE_ERROR_HANDLE;
     OleCliObj *obj = new (std::nothrow) OleCliObj();
     if (!obj) return OLE_ERROR_MEMORY;
     obj->lpvtbl = &g_olecli_vtbl;
@@ -1131,7 +1155,11 @@ static WINAPI LONG tt_OleCreateLinkFromFile(const char *pszProtocol, void *pClie
     obj->source_file = std::move(file);
     obj->source_item = std::move(item);
     obj->name = std::move(name);
-    g_olecli_objs.insert(obj);
+    {
+        tt::ScopedLock l(g_olecli_lock);
+        if (g_olecli_docs.find(lhDoc) == g_olecli_docs.end()) { delete obj; return OLE_ERROR_HANDLE; }
+        g_olecli_objs.insert(obj);
+    }
     *ppObj = obj;
     return OLE_OK;
 }
@@ -1147,8 +1175,6 @@ static WINAPI LONG tt_OleCreateInvisible(const char *pszProtocol, void *pClient,
     if (!olecli_read_cstr(pszProtocol, proto) || proto.empty()) return OLE_ERROR_PROTOCOL;
     if (!olecli_read_cstr(pszClass, cls) || cls.empty()) return OLE_ERROR_NAME;
     if (pszObjName && !olecli_read_cstr(pszObjName, name)) return OLE_ERROR_NAME;
-    tt::ScopedLock l(g_olecli_lock);
-    if (g_olecli_docs.find(lhDoc) == g_olecli_docs.end()) return OLE_ERROR_HANDLE;
     OleCliObj *obj = new (std::nothrow) OleCliObj();
     if (!obj) return OLE_ERROR_MEMORY;
     obj->lpvtbl = &g_olecli_vtbl;
@@ -1157,7 +1183,11 @@ static WINAPI LONG tt_OleCreateInvisible(const char *pszProtocol, void *pClient,
     obj->cls = std::move(cls);
     obj->name = std::move(name);
     obj->is_open = (fActivate != 0);
-    g_olecli_objs.insert(obj);
+    {
+        tt::ScopedLock l(g_olecli_lock);
+        if (g_olecli_docs.find(lhDoc) == g_olecli_docs.end()) { delete obj; return OLE_ERROR_HANDLE; }
+        g_olecli_objs.insert(obj);
+    }
     *ppObj = obj;
     return OLE_OK;
 }
@@ -1203,17 +1233,21 @@ static WINAPI LONG tt_OleQueryName(void *pObj, char *lpBuf, UINT *lpcbBuf)
 {
     if (!lpcbBuf || !tt_mem_writable(lpcbBuf, sizeof(*lpcbBuf))) return OLE_ERROR_OBJECT;
     if (!pObj) return OLE_ERROR_OBJECT;
-    tt::ScopedLock l(g_olecli_lock);
-    auto it = g_olecli_objs.find((OleCliObj *)pObj);
-    if (it == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
-    size_t need = (*it)->name.size() + 1;
     UINT cur = *lpcbBuf;
+    std::string name;
+    {
+        tt::ScopedLock l(g_olecli_lock);
+        auto it = g_olecli_objs.find((OleCliObj *)pObj);
+        if (it == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
+        name = (*it)->name;
+    }
+    size_t need = name.size() + 1;
     if (!lpBuf || cur < need) {
         *lpcbBuf = (UINT)need;
         return OLE_ERROR_MEMORY;
     }
     if (!tt_mem_writable(lpBuf, need)) return OLE_ERROR_MEMORY;
-    memcpy(lpBuf, (*it)->name.c_str(), need);
+    memcpy(lpBuf, name.c_str(), need);
     *lpcbBuf = (UINT)need;
     return OLE_OK;
 }
@@ -1244,12 +1278,15 @@ static WINAPI LONG tt_OleLockServer(void *pObj, LONG_PTR *plhSrvr)
     if (!plhSrvr || !tt_mem_writable(plhSrvr, sizeof(*plhSrvr))) return OLE_ERROR_OBJECT;
     *plhSrvr = 0;
     if (!pObj) return OLE_ERROR_OBJECT;
-    tt::ScopedLock l(g_olecli_lock);
-    auto it = g_olecli_objs.find((OleCliObj *)pObj);
-    if (it == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
-    if ((*it)->type == OT_STATIC) return OLE_ERROR_STATIC;
-    LONG_PTR lh = ++g_olecli_next_lh;
-    g_olecli_srv_locks[lh] = *it;
+    LONG_PTR lh = 0;
+    {
+        tt::ScopedLock l(g_olecli_lock);
+        auto it = g_olecli_objs.find((OleCliObj *)pObj);
+        if (it == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
+        if ((*it)->type == OT_STATIC) return OLE_ERROR_STATIC;
+        lh = ++g_olecli_next_lh;
+        g_olecli_srv_locks[lh] = *it;
+    }
     *plhSrvr = lh;
     return OLE_OK;
 }
@@ -1268,10 +1305,13 @@ static WINAPI LONG tt_OleQuerySize(void *pObj, DWORD *pdwSize)
     if (!pdwSize || !tt_mem_writable(pdwSize, sizeof(*pdwSize))) return OLE_ERROR_OBJECT;
     *pdwSize = 0;
     if (!pObj) return OLE_ERROR_OBJECT;
-    tt::ScopedLock l(g_olecli_lock);
-    auto it = g_olecli_objs.find((OleCliObj *)pObj);
-    if (it == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
-    DWORD sz = (DWORD)(sizeof(OleCliObj) + (*it)->name.size() + (*it)->cls.size() + (*it)->formats.size() * 16);
+    DWORD sz = 0;
+    {
+        tt::ScopedLock l(g_olecli_lock);
+        auto it = g_olecli_objs.find((OleCliObj *)pObj);
+        if (it == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
+        sz = (DWORD)(sizeof(OleCliObj) + (*it)->name.size() + (*it)->cls.size() + (*it)->formats.size() * 16);
+    }
     *pdwSize = sz;
     return OLE_OK;
 }
@@ -2245,8 +2285,12 @@ struct RoPropertySetImpl final : IMap_PropertySet_wt_ {
     HRESULT WINAPI get_Size(UINT32 *size) override
     {
         if (!size || !tt_mem_writable(size, sizeof(*size))) return E_POINTER;
-        tt::ScopedLock l(lock);
-        *size = (UINT32)entries.size();
+        UINT32 n = 0;
+        {
+            tt::ScopedLock l(lock);
+            n = (UINT32)entries.size();
+        }
+        *size = n;
         return S_OK;
     }
     HRESULT WINAPI HasKey(HSTRING key, BOOLEAN *found) override
@@ -2255,8 +2299,12 @@ struct RoPropertySetImpl final : IMap_PropertySet_wt_ {
         uint32_t len = 0;
         const WCHAR *buf = tt_hstring_buffer(key, &len);
         std::u16string k = buf ? std::u16string((const char16_t *)buf, len) : std::u16string();
-        tt::ScopedLock l(lock);
-        *found = entries.count(k) ? 1 : 0;
+        BOOLEAN has = 0;
+        {
+            tt::ScopedLock l(lock);
+            has = entries.count(k) ? 1 : 0;
+        }
+        *found = has;
         return S_OK;
     }
     HRESULT WINAPI GetView(IMapView_PropertySet_wt_ **view) override
@@ -3324,7 +3372,9 @@ struct RoMetaDataDispenserImpl final : IMetaDataDispenserEx_ {
     }
     HRESULT WINAPI SetOption(const GUID &optionid, const VARIANT *value) override
     {
-        if (!value) return E_INVALIDARG;
+        const GUID *popt = tt_refiid_ptr(optionid);
+        if (!popt || !tt_mem_readable(popt, sizeof(GUID)) || !value) return E_INVALIDARG;
+        GUID opt_id = *popt;
         RoOptSlot *ns = new (std::nothrow) RoOptSlot();
         if (!ns) return E_OUTOFMEMORY;
         HRESULT hr = tt_VariantCopy(&ns->val, value);
@@ -3334,27 +3384,29 @@ struct RoMetaDataDispenserImpl final : IMetaDataDispenserEx_ {
             tt::ScopedLock l(lock);
             bool found = false;
             for (auto &kv : options) {
-                if (kv.first == optionid) {
+                if (kv.first == opt_id) {
                     old = kv.second;
                     kv.second = ns;
                     found = true;
                     break;
                 }
             }
-            if (!found) options.push_back({ optionid, ns });
+            if (!found) options.push_back({ opt_id, ns });
         }
         if (old) old->release();
         return S_OK;
     }
     HRESULT WINAPI GetOption(const GUID &optionid, VARIANT *pvalue) override
     {
-        if (!pvalue) return E_INVALIDARG;
+        const GUID *popt = tt_refiid_ptr(optionid);
+        if (!popt || !tt_mem_readable(popt, sizeof(GUID)) || !pvalue) return E_INVALIDARG;
+        GUID opt_id = *popt;
         tt_VariantInit(pvalue);
         RoOptSlot *slot = nullptr;
         {
             tt::ScopedLock l(lock);
             for (const auto &kv : options) {
-                if (kv.first == optionid) {
+                if (kv.first == opt_id) {
                     slot = kv.second;
                     slot->addref();
                     break;
