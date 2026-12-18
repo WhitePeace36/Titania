@@ -1,0 +1,249 @@
+# Upstream OpenSSL 3.x standalone C test suite on real Windows 11 (windows-latest, 10.0.26100), x64 and x86
+# (Blueprint #21). Builds OpenSSL 3.5.0 with MSVC VC-WIN64A-HYBRIDCRT / VC-WIN32-HYBRIDCRT (no-asm, static
+# libvcruntime + dynamic Universal CRT ucrtbase.dll: zero vcruntime140.dll dependency while exercising ucrtbase
+# stdio/time/errno across shared DLL boundaries) producing libcrypto, libssl, dynamic providers (legacy, p_test,
+# p_minimal), dynamic engines (capi, dasync, ossltest), openssl.exe, and 70+ standalone test/*_test.exe binaries.
+# Exercises BCrypt/CNG entropy (rand_test, drbgtest, rand_status_test, openssl rand), CryptoAPI capi store engine
+# (capi.dll, enginetest, openssl engine capi), dynamic Win32 DLL LoadLibrary/GetProcAddress/atexit (shlibloadtest,
+# moduleloadtest, provider_test, provider_status_test), Winsock2 TLS/DTLS/UDP BIO loopback (bio_addr_test,
+# bio_dgram_test, sslapitest, dtlstest, recordlentest, sslbuffertest, http_test), multi-threaded Win32
+# SRWLock/TLS/InitOnce/Fibers (threadstest, threadpool_test, asynctest, exdatatest, errtest), and ucrtbase
+# stdio/time/errno/FindFirstFile (time_test, time_offset_test, strtoultest, conf_include_test, bioprinttest).
+# publish: everything under openssl/ in win-probe-results: openssl_win26100_<arch>.tsv, bin/<arch>/ (with
+# VERSION.txt and SHA256SUMS: `cd openssl && sha256sum -c bin/<arch>/SHA256SUMS`), arch-independent fixtures once
+# in data/, and the tail of each build log; every other directory in win-probe-results stays intact.
+# Titania replays the same binaries: tools/win_probe/replay_openssl.py titania RESULTS (see its docstring).
+# OpenSSL is pinned below: update version, tag, and SHA-256 together (results and binaries change together).
+name: win-probe-openssl
+on:
+  push:
+    branches:
+      - 'win-probe/openssl'
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  OPENSSL_VERSION: '3.5.0'
+  OPENSSL_TAG: 'openssl-3.5.0'
+  OPENSSL_SHA256: '344d0a79f1a9b08029b0744e2cc401a43f9c90acd1044d09a530b4885a8e9fc0'
+
+jobs:
+  run:
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, x86]
+    name: OpenSSL 3.x ${{ matrix.arch }}
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tools/win_probe
+      - name: replay_openssl.py selftest
+        run: python -I tools/win_probe/replay_openssl.py selftest
+
+      - name: build OpenSSL 3.x (HYBRIDCRT, no-asm)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $v = $env:OPENSSL_VERSION
+          $url = "https://github.com/openssl/openssl/releases/download/$env:OPENSSL_TAG/openssl-$v.tar.gz"
+          $dl = Join-Path $env:RUNNER_TEMP 'ossl-dl'
+          New-Item -ItemType Directory -Force -Path $dl, 'src' | Out-Null
+          $tarball = Join-Path $dl "openssl-$v.tar.gz"
+          curl.exe -fsSL --retry 3 --retry-delay 5 -o $tarball $url
+          if ($LASTEXITCODE) { throw "download openssl-$v.tar.gz failed ($LASTEXITCODE)" }
+          $got = (Get-FileHash $tarball -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($got -ne $env:OPENSSL_SHA256) { throw "openssl-$v.tar.gz: SHA-256 $got, pinned $env:OPENSSL_SHA256" }
+          $tar = Join-Path $env:SystemRoot 'System32\tar.exe'
+          & $tar -xzf $tarball -C src
+          if ($LASTEXITCODE) { throw "extract openssl-$v.tar.gz failed ($LASTEXITCODE)" }
+          $srcDir = Join-Path (Get-Location) "src\openssl-$v"
+
+          # OpenSSL VC-WIN* Configure requires native MSWin32 Strawberry Perl (not Git's MSYS2 perl)
+          $strawBin = 'C:\Strawberry\perl\bin'
+          if (-not (Test-Path (Join-Path $strawBin 'perl.exe'))) {
+            choco install strawberryperl -y --no-progress | Out-Null
+            if ($LASTEXITCODE) { throw "choco install strawberryperl failed ($LASTEXITCODE)" }
+          }
+          $env:PATH = "$strawBin;$env:PATH"
+          $perlOs = & "$strawBin\perl.exe" -e 'print $^O'
+          if ($LASTEXITCODE -or $perlOs -ne 'MSWin32') { throw "expected MSWin32 perl, got '$perlOs'" }
+
+          # jom parallelizes OpenSSL's nmake makefile across runner cores (falls back to nmake if unavailable)
+          if (-not (Get-Command jom -ErrorAction SilentlyContinue)) {
+            choco install jom -y --no-progress | Out-Null
+          }
+          $jomExe = (Get-Command jom -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * `
+            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw "Visual Studio VC tools not found" }
+          # vcvarsamd64_x86.bat uses the 64-bit host cl/link targeting x86 (avoids 32-bit linker OOM)
+          $vc = Join-Path $vs ("VC\Auxiliary\Build\" + $(if ('${{ matrix.arch }}' -eq 'x64') { 'vcvars64.bat' } else { 'vcvarsamd64_x86.bat' }))
+          $cfgTarget = if ('${{ matrix.arch }}' -eq 'x64') { 'VC-WIN64A-HYBRIDCRT' } else { 'VC-WIN32-HYBRIDCRT' }
+
+          $targets = (python -I tools/win_probe/replay_openssl.py targets) -join ' '
+          if ($LASTEXITCODE -or -not $targets) { throw "replay_openssl.py targets failed" }
+
+          $d = "out\openssl\bin\${{ matrix.arch }}"
+          New-Item -ItemType Directory -Force -Path $d | Out-Null
+          $log = "out\openssl\build_openssl_${{ matrix.arch }}.log"
+          $jobs = [Math]::Max(2, [int]$env:NUMBER_OF_PROCESSORS)
+          $makeLibs = if ($jomExe) {
+            """$jomExe"" /NOLOGO /J $jobs build_libs_nodep || nmake /NOLOGO build_libs_nodep || exit /b 1"
+          } else {
+            "nmake /NOLOGO build_libs_nodep || exit /b 1"
+          }
+          $makeMods = if ($jomExe) {
+            """$jomExe"" /NOLOGO /J $jobs build_modules_nodep || nmake /NOLOGO build_modules_nodep || exit /b 1"
+          } else {
+            "nmake /NOLOGO build_modules_nodep || exit /b 1"
+          }
+          $makeBins = if ($jomExe) {
+            """$jomExe"" /NOLOGO /J $jobs $targets || nmake /NOLOGO $targets || exit /b 1"
+          } else {
+            "nmake /NOLOGO $targets || exit /b 1"
+          }
+          $buildCmd = @"
+          @echo off
+          call "$vc" >nul || exit /b 1
+          set "PATH=$strawBin;%PATH%"
+          set "CL=/FS"
+          pushd "$srcDir" || exit /b 1
+          perl Configure $cfgTarget no-asm no-docs no-makedepend || exit /b 1
+          nmake /NOLOGO build_generated || exit /b 1
+          $makeLibs
+          $makeMods
+          $makeBins
+          popd
+          "@
+          Set-Content -Path build.cmd -Value $buildCmd -Encoding ascii
+          cmd /c "build.cmd 2>&1" | Tee-Object -FilePath $log
+          if ($LASTEXITCODE) { throw "OpenSSL build failed ($LASTEXITCODE)" }
+
+          python -I tools/win_probe/replay_openssl.py package "$srcDir" "$d"
+          if ($LASTEXITCODE) { throw "replay_openssl.py package failed ($LASTEXITCODE)" }
+
+          $dumpbin = (Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -Last 1).FullName
+          $wantMach = if ('${{ matrix.arch }}' -eq 'x64') { 'machine \(x64\)' } else { 'machine \(x86\)' }
+          $libcrypto = (Get-ChildItem "$d\libcrypto-3*.dll" | Select-Object -First 1).FullName
+          $libssl = (Get-ChildItem "$d\libssl-3*.dll" | Select-Object -First 1).FullName
+          if (-not $libcrypto -or -not $libssl) { throw "missing libcrypto/libssl DLL in $d" }
+          $ownDlls = @((Split-Path -Leaf $libcrypto), (Split-Path -Leaf $libssl)) | ForEach-Object { $_.ToLowerInvariant() }
+          $checkBins = @($libcrypto, $libssl, "$d\engines\capi.dll", "$d\modules\legacy.dll", "$d\openssl.exe", "$d\threadstest.exe")
+          $dumpReport = ""
+          foreach ($bin in $checkBins) {
+            if (-not (Test-Path $bin)) { throw "missing packaged binary $bin" }
+            $hdr = & $dumpbin /nologo /headers $bin | Select-String 'machine \(' | Out-String
+            if ($hdr -notmatch $wantMach) { throw "$bin wrong arch:`n$hdr" }
+            $deps = & $dumpbin /nologo /dependents $bin | Out-String
+            if ($LASTEXITCODE -or $deps -notmatch '(?i)kernel32\.dll') { throw "dumpbin $bin failed:`n$deps" }
+            if ($deps -match '(?i)vcruntime|msvcp') { throw "$bin imports non-OS MSVC runtime (expected HYBRIDCRT):`n$deps" }
+            if ($deps -notmatch '(?i)api-ms-win-crt-|ucrtbase\.dll') { throw "$bin does not import UCRT:`n$deps" }
+            $dlls = [regex]::Matches($deps, '(?im)^\s+(\S+\.dll)\s*$') | ForEach-Object { $_.Groups[1].Value }
+            $other = $dlls | Where-Object {
+              $low = $_.ToLowerInvariant()
+              $low -notin $ownDlls -and $_ -notmatch '^(api|ext)-ms-' -and
+                -not (Test-Path (Join-Path $env:SystemRoot "System32\$_"))
+            }
+            if ($other) { throw "$bin imports unexpected DLL(s): $($other -join ', ')`n$deps" }
+            $leaf = Split-Path -Leaf $bin
+            if ($bin -eq $libcrypto -and $deps -notmatch '(?i)ws2_32\.dll') { throw "libcrypto missing ws2_32.dll import:`n$deps" }
+            if ($bin -eq $libcrypto -and $deps -notmatch '(?i)(bcrypt|advapi32)\.dll') { throw "libcrypto missing bcrypt/advapi32 import:`n$deps" }
+            if ($leaf -eq 'capi.dll' -and ($deps -notmatch '(?i)crypt32\.dll' -or $deps -notmatch '(?i)advapi32\.dll')) {
+              throw "capi.dll missing crypt32/advapi32 import:`n$deps"
+            }
+            $dumpReport += "=== $leaf ===`n$hdr$deps`n"
+          }
+
+          $mb = ((Get-ChildItem -Recurse -File $d | Measure-Object -Property Length -Sum).Sum) / 1MB
+          if ($mb -gt 55) { Write-Host "::warning title=size::bin/${{ matrix.arch }} is $('{0:N1}' -f $mb) MB (budget 55)" }
+          Add-Content -Path $log -Value ("`n=== dumpbin ===`n$dumpReport`nbin/${{ matrix.arch }}: {0:N1} MB" -f $mb)
+          ("OpenSSL $v ($env:OPENSSL_TAG, sha256 $env:OPENSSL_SHA256), $cfgTarget no-asm, ${{ matrix.arch }}`n" +
+            $dumpReport) | Out-File -Encoding utf8 "$d\VERSION.txt"
+
+      - name: replay_openssl.py windows
+        run: python -I tools/win_probe/replay_openssl.py windows out/openssl/bin/${{ matrix.arch }} --out out/openssl/openssl_win26100_${{ matrix.arch }}.tsv --logs out/logs/${{ matrix.arch }} --jobs 4 --timeout 30 --batch-timeout 180
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: openssl-${{ matrix.arch }}
+          path: out/
+          retention-days: 14
+          if-no-files-found: ignore
+
+  publish:
+    needs: run
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # the group win-probe.yml's publish uses: both rewrite win-probe-results, one after the other
+    concurrency:
+      group: win-probe-publish
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: openssl-*
+          path: res
+          merge-multiple: true
+      - name: OpenSSL results and binaries into win-probe-results
+        shell: bash
+        run: |
+          set -euo pipefail
+          # the merged tree in an index of its own (the checkout's stays as it is)
+          export GIT_INDEX_FILE="$RUNNER_TEMP/win-probe-openssl.index"
+          # another publish (a blueprint outside this concurrency group) may move the branch between our fetch and
+          # push: the lease then refuses and we merge onto the new tip again
+          for attempt in 1 2 3 4 5; do
+              rc=0; git ls-remote --exit-code origin refs/heads/win-probe-results >/dev/null || rc=$?
+              [ "$rc" = 0 ] || [ "$rc" = 2 ] || { echo "::error::git ls-remote failed ($rc)"; exit 1; }
+              tree="$RUNNER_TEMP/tree" base=
+              rm -rf "$tree" "$GIT_INDEX_FILE"
+              mkdir -p "$tree"
+              if [ "$rc" = 0 ]; then
+                  git fetch -q --depth=1 origin win-probe-results
+                  base=$(git rev-parse FETCH_HEAD)
+                  git archive "$base" | tar -x -C "$tree"
+              fi
+              dst="$tree/openssl"
+              mkdir -p "$dst/bin"
+              n=0
+              logs=0
+              for arch in x64 x86; do
+                  if [ -f "res/openssl/build_openssl_$arch.log" ]; then
+                      tail -n 120 "res/openssl/build_openssl_$arch.log" > "$dst/build_openssl_$arch.log"
+                      logs=$((logs + 1))
+                  fi
+                  tsv="res/openssl/openssl_win26100_$arch.tsv"
+                  # only an arch whose run wrote its TSV replaces its files; otherwise the last results stay
+                  [ -f "$tsv" ] && [ -f "res/openssl/bin/$arch/VERSION.txt" ] || continue
+                  rm -rf "${dst:?}/bin/$arch" "$dst/data"
+                  cp -r "res/openssl/bin/$arch" "$dst/bin/"
+                  # data/ holds arch-independent fixtures only, identical for both arches: stored once, beside bin/
+                  mv "$dst/bin/$arch/data" "$dst/data"
+                  (cd "$dst" && find "bin/$arch" data -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0r sha256sum > "bin/$arch/SHA256SUMS")
+                  cp "$tsv" "$dst/"
+                  echo "OpenSSL $arch: $(grep -vc '^#' "$tsv") rows, $(du -sh "$dst/bin/$arch" | cut -f1) (data/ $(du -sh "$dst/data" | cut -f1))"
+                  n=$((n + 1))
+              done
+              [ "$n" -gt 0 ] || [ "$logs" -gt 0 ] || { echo "::warning title=publish::no OpenSSL results"; exit 0; }
+              (cd "$tree" && git --git-dir="$GITHUB_WORKSPACE/.git" --work-tree=. add -A .)
+              new=$(git write-tree)
+              if [ -n "$base" ] && [ "$new" = "$(git rev-parse "$base^{tree}")" ]; then echo "no change"; exit 0; fi
+              commit=$(git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+                  commit-tree "$new" -m "win-probe OpenSSL 3.x results for $GITHUB_SHA (run $GITHUB_RUN_ID)")
+              # the lease: never replace a tip someone pushed after our fetch (or create over one that appeared)
+              if git push --force-with-lease="refs/heads/win-probe-results:$base" origin "$commit:refs/heads/win-probe-results"; then
+                  exit 0
+              fi
+              echo "::warning title=publish::push attempt $attempt lost a race, retrying"
+              sleep $((attempt * 3))
+          done
+          echo "::error::git push failed 5 times"
+          exit 1
