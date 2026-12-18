@@ -2099,11 +2099,18 @@ static WINAPI BOOL tt_mciSetYieldProc(UINT id, void *proc, DWORD data)
 }
 static WINAPI void *tt_mciGetYieldProc(UINT id, DWORD *data)
 {
-    tt::ScopedLock l(cmd_lock);
-    Device *d = by_id(id);
-    if (!d) return nullptr;
-    if (data) *data = d->yield_data;
-    return d->yield_proc;
+    if (data && !tt_mem_writable(data, sizeof *data)) return nullptr;
+    void *proc = nullptr;
+    DWORD ydata = 0;
+    {
+        tt::ScopedLock l(cmd_lock);
+        Device *d = by_id(id);
+        if (!d) return nullptr;
+        proc = d->yield_proc;
+        ydata = d->yield_data;
+    }
+    if (data) *data = ydata;
+    return proc;
 }
 static WINAPI HANDLE tt_mciGetCreatorTask(UINT id)
 {

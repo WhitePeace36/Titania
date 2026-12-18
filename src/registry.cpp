@@ -3917,6 +3917,13 @@ LONG load_key(HANDLE h, const char16_t *sub, const char16_t *file)
 static LONG unload_key_impl(HANDLE h, const char16_t *sub, bool *live_handle)
 {
     if (live_handle) *live_handle = false;
+    std::u16string sub_copy;
+    if (sub) {
+        size_t slen = 0;
+        if (!tt_safe_cwcsnlen((const WCHAR *)sub, 32768, &slen)) return ERROR_NOACCESS;
+        sub_copy.assign(sub, slen);
+        sub = sub_copy.c_str();
+    }
     if (LONG e = need_privilege(18 /* SeRestorePrivilege */)) return e;
     tt::ScopedLock l(reg.lock);
     Key *p = key_of(h);

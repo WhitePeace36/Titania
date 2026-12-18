@@ -149,22 +149,27 @@ static NTST local_add(local_table *t, const WCHAR *name, ATOM_ *atom)
     size_t len = name_len(name);
     NTST s = classify(name, len, atom);
     if (s != ST_MORE_ENTRIES) return s;
-    tt::ScopedLock l(t->lock);
-    std::u16string k = upper((const char16_t *)name, len);
-    auto it = t->by_name.find(k);
-    if (it != t->by_name.end()) {
-        local_entry &e = t->slots[it->second - MAXINTATOM_];
-        if (e.refs < 0xFFFF) e.refs++; else e.pinned = true;
-        *atom = it->second;
-        return ST_SUCCESS;
+    std::u16string orig((const char16_t *)name, len);
+    std::u16string k = upper(orig.data(), orig.size());
+    ATOM_ out = 0;
+    {
+        tt::ScopedLock l(t->lock);
+        auto it = t->by_name.find(k);
+        if (it != t->by_name.end()) {
+            local_entry &e = t->slots[it->second - MAXINTATOM_];
+            if (e.refs < 0xFFFF) e.refs++; else e.pinned = true;
+            out = it->second;
+        } else {
+            size_t i = 0;
+            while (i < t->slots.size() && t->slots[i].refs) i++;
+            if (i >= MAX_ATOMS) return ST_NO_MEMORY;
+            if (i == t->slots.size()) t->slots.emplace_back();
+            t->slots[i] = { std::move(orig), 1, false };
+            out = (ATOM_)(MAXINTATOM_ + i);
+            t->by_name[k] = out;
+        }
     }
-    size_t i = 0;
-    while (i < t->slots.size() && t->slots[i].refs) i++;
-    if (i >= MAX_ATOMS) return ST_NO_MEMORY;
-    if (i == t->slots.size()) t->slots.emplace_back();
-    t->slots[i] = { std::u16string((const char16_t *)name, len), 1, false };
-    *atom = (ATOM_)(MAXINTATOM_ + i);
-    t->by_name[k] = *atom;
+    *atom = out;
     return ST_SUCCESS;
 }
 static NTST local_find(local_table *t, const WCHAR *name, ATOM_ *atom)
@@ -175,10 +180,15 @@ static NTST local_find(local_table *t, const WCHAR *name, ATOM_ *atom)
     /* a name too long to add is just not there (Win11 26100: FindAtomW, 256 characters: ERROR_FILE_NOT_FOUND) */
     if (s == ST_INVALID_PARAMETER && (uintptr_t)name >= 0x10000 && len > MAX_ATOM_LEN) return ST_OBJECT_NAME_NOT_FOUND;
     if (s != ST_MORE_ENTRIES) return s;
-    tt::ScopedLock l(t->lock);
-    auto it = t->by_name.find(upper((const char16_t *)name, len));
-    if (it == t->by_name.end()) return ST_OBJECT_NAME_NOT_FOUND;
-    *atom = it->second;
+    std::u16string k = upper((const char16_t *)name, len);
+    ATOM_ out = 0;
+    {
+        tt::ScopedLock l(t->lock);
+        auto it = t->by_name.find(k);
+        if (it == t->by_name.end()) return ST_OBJECT_NAME_NOT_FOUND;
+        out = it->second;
+    }
+    *atom = out;
     return ST_SUCCESS;
 }
 static NTST local_delete(local_table *t, ATOM_ a)
@@ -567,12 +577,25 @@ static WINAPI NTST tt_RtlDestroyAtomTable(local_table *t)
 static WINAPI NTST tt_RtlAddAtomToAtomTable(local_table *t, const WCHAR *name, ATOM_ *atom)
 {
     if (!valid_table(t) || !atom) return ST_INVALID_PARAMETER;
+    if (!tt_mem_writable(atom, sizeof *atom)) return (NTST)STATUS_ACCESS_VIOLATION;
     if ((uintptr_t)name >= MAXINTATOM_ && (uintptr_t)name < 0x10000) {
         if (!tt_mem_readable(name, sizeof(WCHAR))) return (NTST)STATUS_ACCESS_VIOLATION;
+    } else if ((uintptr_t)name >= 0x10000 && !tt_safe_wcsnlen(name, MAX_ATOM_LEN + 2, nullptr)) {
+        return (NTST)STATUS_ACCESS_VIOLATION;
     }
     return local_add(t, name, atom);
 }
-static WINAPI NTST tt_RtlLookupAtomInAtomTable(local_table *t, const WCHAR *name, ATOM_ *atom) { return atom ? local_find(t, name, atom) : ST_INVALID_PARAMETER; }
+static WINAPI NTST tt_RtlLookupAtomInAtomTable(local_table *t, const WCHAR *name, ATOM_ *atom)
+{
+    if (!atom) return ST_INVALID_PARAMETER;
+    if (!tt_mem_writable(atom, sizeof *atom)) return (NTST)STATUS_ACCESS_VIOLATION;
+    if ((uintptr_t)name >= MAXINTATOM_ && (uintptr_t)name < 0x10000) {
+        if (!tt_mem_readable(name, sizeof(WCHAR))) return (NTST)STATUS_ACCESS_VIOLATION;
+    } else if ((uintptr_t)name >= 0x10000 && !tt_safe_wcsnlen(name, MAX_ATOM_LEN + 2, nullptr)) {
+        return (NTST)STATUS_ACCESS_VIOLATION;
+    }
+    return local_find(t, name, atom);
+}
 static WINAPI NTST tt_RtlDeleteAtomFromAtomTable(local_table *t, ATOM_ a) { return local_delete(t, a); }
 static WINAPI NTST tt_RtlQueryAtomInAtomTable(local_table *t, ATOM_ a, ULONG *ref, ULONG *pin, WCHAR *name, ULONG *len) { return local_query(t, a, ref, pin, name, len, true); }
 static WINAPI NTST tt_RtlPinAtomInAtomTable(local_table *t, ATOM_ a)

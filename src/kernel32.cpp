@@ -368,22 +368,30 @@ static DWORD zone_for_year(int year, TIME_ZONE_INFORMATION *tz, WCHAR *key)
 {
     time_t now = time(NULL);
     const char *e = getenv("TZ"); char env[128]; snprintf(env, sizeof env, "%s", e ? e : "");
-    pthread_mutex_lock(&zcache_lock);
-    for (zone_cache &c : zcache)
-        if (c.at && c.year == year && now - c.at < 60 && now >= c.at && !strcmp(c.tzenv, env)) {
-            *tz = c.tz; if (key) memcpy(key, c.key, sizeof c.key);
-            DWORD id = c.id;
-            pthread_mutex_unlock(&zcache_lock);
-            if (id) id = gmtoff_at(now) == -(long)(tz->Bias + tz->DaylightBias) * 60 && tz->DaylightBias ? 2 : 1;
-            return id;
-        }
-    pthread_mutex_unlock(&zcache_lock);
+    zone_cache hit = {};
+    bool found = false;
+    {
+        pthread_mutex_lock(&zcache_lock);
+        for (zone_cache &c : zcache)
+            if (c.at && c.year == year && now - c.at < 60 && now >= c.at && !strcmp(c.tzenv, env)) {
+                hit = c;
+                found = true;
+                break;
+            }
+        pthread_mutex_unlock(&zcache_lock);
+    }
+    if (found) {
+        *tz = hit.tz; if (key) memcpy(key, hit.key, sizeof hit.key);
+        DWORD id = hit.id;
+        if (id) id = gmtoff_at(now) == -(long)(hit.tz.Bias + hit.tz.DaylightBias) * 60 && hit.tz.DaylightBias ? 2 : 1;
+        return id;
+    }
     zone_cache c = {}; c.year = year; c.at = now; snprintf(c.tzenv, sizeof c.tzenv, "%s", env);
     c.id = zone_for_year_uncached(year, &c.tz, c.key);
-    *tz = c.tz; if (key) memcpy(key, c.key, sizeof c.key);
     pthread_mutex_lock(&zcache_lock);
     zcache[1] = zcache[0]; zcache[0] = c;
     pthread_mutex_unlock(&zcache_lock);
+    *tz = c.tz; if (key) memcpy(key, c.key, sizeof c.key);
     return c.id;
 }
 static void pack_tzi(const TIME_ZONE_INFORMATION &tz, uint8_t tzi[44])
@@ -408,6 +416,7 @@ bool tt_tz_host_registry(uint8_t tzi[44], uint8_t years[][44], WCHAR key[128], W
 static WINAPI DWORD tt_GetTimeZoneInformation(TIME_ZONE_INFORMATION *tz)
 {
     if (!tz) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (DWORD)-1; }
+    if (!tt_mem_writable(tz, sizeof *tz)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return (DWORD)-1; }
     extern bool tt_get_tz_override(void *tzi_out);
     if (tt_get_tz_override(tz)) {
         if (tz->StandardDate.wMonth == 0 || tz->DaylightDate.wMonth == 0) return 0 /* TIME_ZONE_ID_UNKNOWN */;
@@ -420,6 +429,7 @@ static WINAPI DWORD tt_GetTimeZoneInformation(TIME_ZONE_INFORMATION *tz)
 static WINAPI DWORD tt_GetDynamicTimeZoneInformation(DYNAMIC_TIME_ZONE_INFORMATION *dtz)
 {
     if (!dtz) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (DWORD)-1; }
+    if (!tt_mem_writable(dtz, sizeof *dtz)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return (DWORD)-1; }
     memset(dtz, 0, sizeof *dtz);
     extern bool tt_get_dtz_override(void *dtzi_out);
     if (tt_get_dtz_override(dtz)) {
@@ -443,6 +453,7 @@ static WINAPI DWORD tt_GetDynamicTimeZoneInformation(DYNAMIC_TIME_ZONE_INFORMATI
 static WINAPI BOOL tt_GetTimeZoneInformationForYear(USHORT year, DYNAMIC_TIME_ZONE_INFORMATION *dtz, TIME_ZONE_INFORMATION *out)
 {
     if (!out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_mem_writable(out, sizeof *out) || (dtz && !tt_mem_readable(dtz, sizeof *dtz))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     WCHAR key[128] = {};
     TIME_ZONE_INFORMATION tz;
     zone_for_year(year, &tz, key);
@@ -466,6 +477,7 @@ static WINAPI BOOL tt_GetTimeZoneInformationForYear(USHORT year, DYNAMIC_TIME_ZO
 static WINAPI DWORD tt_GetDynamicTimeZoneInformationEffectiveYears(const DYNAMIC_TIME_ZONE_INFORMATION *dtz, DWORD *first, DWORD *last)
 {
     if (!dtz || !first || !last) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_readable(dtz, sizeof *dtz) || !tt_mem_writable(first, sizeof *first) || !tt_mem_writable(last, sizeof *last)) return 998 /* ERROR_NOACCESS */;
     return tt_tz_registry_years(dtz->TimeZoneKeyName, first, last);
 }
 

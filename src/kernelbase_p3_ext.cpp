@@ -551,11 +551,12 @@ static WINAPI BOOL tt_SetTimeZoneInformation(const TIME_ZONE_INFORMATION_K32 *tz
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    TIME_ZONE_INFORMATION_K32 copy = *tzi;
+    copy.StandardName[31] = 0;
+    copy.DaylightName[31] = 0;
     {
         tt::ScopedLock lk(g_tz_override_lock);
-        g_tz_override = *tzi;
-        g_tz_override.StandardName[31] = 0;
-        g_tz_override.DaylightName[31] = 0;
+        g_tz_override = copy;
         g_tz_has_override = true;
     }
     tt_clear_dtz_override();
@@ -3001,19 +3002,25 @@ void tt_get_system_time_adjustment_state(DWORD *adj, BOOL *disabled)
 
 bool tt_get_tz_override(void *tzi_out)
 {
-    tt::ScopedLock lk(g_tz_override_lock);
-    if (!g_tz_has_override) return false;
-    if (tzi_out) memcpy(tzi_out, &g_tz_override, sizeof(g_tz_override));
+    TIME_ZONE_INFORMATION_K32 copy{};
+    {
+        tt::ScopedLock lk(g_tz_override_lock);
+        if (!g_tz_has_override) return false;
+        copy = g_tz_override;
+    }
+    if (tzi_out) memcpy(tzi_out, &copy, sizeof(copy));
     return true;
 }
 
 void tt_set_tz_override(const void *tzi_in)
 {
     if (!tzi_in) return;
+    TIME_ZONE_INFORMATION_K32 copy{};
+    memcpy(&copy, tzi_in, sizeof(copy));
+    copy.StandardName[31] = 0;
+    copy.DaylightName[31] = 0;
     tt::ScopedLock lk(g_tz_override_lock);
-    memcpy(&g_tz_override, tzi_in, sizeof(g_tz_override));
-    g_tz_override.StandardName[31] = 0;
-    g_tz_override.DaylightName[31] = 0;
+    g_tz_override = copy;
     g_tz_has_override = true;
 }
 

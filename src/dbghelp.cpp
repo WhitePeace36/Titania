@@ -448,11 +448,17 @@ static WINAPI BOOL tt_SymSetExtendedOption(DWORD option, BOOL value)
 }
 static WINAPI BOOL tt_SymSetSearchPathW(HANDLE process, const WCHAR *path)
 {
+    std::basic_string<WCHAR> path_copy;
+    if (path) {
+        size_t plen = 0;
+        if (!tt_safe_cwcsnlen(path, 32768, &plen)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+        path_copy.assign(path, plen);
+    }
     tt::ScopedLock l(sym_lock);
     sym_process *p = find_proc(process);
     if (!p) return FALSE;
     bool had_env = false;
-    p->search = path ? std::basic_string<WCHAR>(path) : default_search_path(&had_env);
+    p->search = path ? std::move(path_copy) : default_search_path(&had_env);
     tt_set_last_error((path || had_env) ? 0 : 0xCB /* ERROR_ENVVAR_NOT_FOUND */);
     return TRUE;
 }
@@ -463,12 +469,16 @@ static WINAPI BOOL tt_SymSetSearchPath(HANDLE process, const char *path)
 }
 static WINAPI BOOL tt_SymGetSearchPathW(HANDLE process, WCHAR *out, DWORD n)
 {
-    tt::ScopedLock l(sym_lock);
-    sym_process *p = find_proc(process);
-    if (!p) return FALSE;
-    if (!out || !n) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    std::basic_string<WCHAR> snap;
+    {
+        tt::ScopedLock l(sym_lock);
+        sym_process *p = find_proc(process);
+        if (!p) return FALSE;
+        if (!out || !n) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+        snap = p->search;
+    }
     size_t i = 0;
-    for (; i < p->search.size() && i + 1 < n; i++) out[i] = p->search[i];
+    for (; i < snap.size() && i + 1 < n; i++) out[i] = snap[i];
     out[i] = 0;
     return TRUE;
 }
@@ -909,12 +919,17 @@ bool fill_sym64(IMAGEHLP_SYMBOL64_ *s, const std::string &name, DWORD64 addr, DW
 }
 static WINAPI BOOL tt_SymGetSymFromAddr64(HANDLE process, DWORD64 addr, DWORD64 *disp, IMAGEHLP_SYMBOL64_ *s)
 {
-    tt::ScopedLock l(sym_lock);
-    sym_process *p = find_proc(process);
-    if (!p) return FALSE;
-    if (!s) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    std::string name; DWORD64 start, base; const sym *hit = nullptr;
-    if (!lookup(p, addr, &name, &start, &base, nullptr, &hit) || !(hit ? fill_sym64(s, name, start, hit->size, hit->flags) : fill_sym64(s, name, start))) return FALSE;
+    std::string name; DWORD64 start = 0, base = 0; DWORD sz = 0, fl = 0x200;
+    {
+        tt::ScopedLock l(sym_lock);
+        sym_process *p = find_proc(process);
+        if (!p) return FALSE;
+        if (!s) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+        const sym *hit = nullptr;
+        if (!lookup(p, addr, &name, &start, &base, nullptr, &hit)) return FALSE;
+        if (hit) { sz = hit->size; fl = hit->flags; }
+    }
+    if (!fill_sym64(s, name, start, sz, fl)) return FALSE;
     if (disp) *disp = addr - start;
     return TRUE;
 }
@@ -956,12 +971,21 @@ bool sym_step(HANDLE process, DWORD64 cur_addr, bool next, std::string *name, DW
 static WINAPI BOOL tt_SymGetSymFromAddr(HANDLE process, DWORD addr, DWORD *disp, IMAGEHLP_SYMBOL_ *s)
 {
     if (!s) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    tt::ScopedLock l(sym_lock);
-    sym_process *p = find_proc(process);
-    if (!p) return FALSE;
+    std::string name; DWORD64 start = 0, base = 0; DWORD sz = 0, fl = 0x200;
+    {
+        tt::ScopedLock l(sym_lock);
+        if (!find_proc(process)) return FALSE;
+    }
     if (s->SizeOfStruct < sizeof(IMAGEHLP_SYMBOL_) - 1) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    std::string name; DWORD64 start, base; const sym *hit = nullptr;
-    if (!lookup(p, addr, &name, &start, &base, nullptr, &hit) || !(hit ? fill_sym32(s, name, start, hit->size, hit->flags) : fill_sym32(s, name, start))) return FALSE;
+    {
+        tt::ScopedLock l(sym_lock);
+        sym_process *p = find_proc(process);
+        if (!p) return FALSE;
+        const sym *hit = nullptr;
+        if (!lookup(p, addr, &name, &start, &base, nullptr, &hit)) return FALSE;
+        if (hit) { sz = hit->size; fl = hit->flags; }
+    }
+    if (!fill_sym32(s, name, start, sz, fl)) return FALSE;
     if (disp) *disp = (DWORD)(addr - start);
     return TRUE;
 }
@@ -2394,209 +2418,244 @@ static WINAPI BOOL tt_SymGetTypeFromName(HANDLE process, ULONG64 base, const cha
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return FALSE;
     }
-    tt::ScopedLock l(sym_lock);
-    sym_process *p = find_proc(process);
-    if (!p) return FALSE;
-    module_info *m = module_at(p, base);
-    if (!m) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return FALSE; }
-    load_pdb(p, *m);
-    auto it = m->types_by_name.find(name);
-    if (it == m->types_by_name.end()) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
-    const pdb_type &t = m->types[it->second];
+    std::string name_copy(name);
     ULONG max = si->MaxNameLen;
-    si->TypeIndex = t.id;
-    si->Index = t.id;
-    si->Size = t.has_length ? (ULONG)t.length : 0;
-    si->ModBase = m->base;
+    ULONG tid = 0, tsz = 0, ttag = 0;
+    ULONG64 mbase = 0;
+    std::string tname;
+    {
+        tt::ScopedLock l(sym_lock);
+        sym_process *p = find_proc(process);
+        if (!p) return FALSE;
+        module_info *m = module_at(p, base);
+        if (!m) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return FALSE; }
+        load_pdb(p, *m);
+        auto it = m->types_by_name.find(name_copy);
+        if (it == m->types_by_name.end()) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+        const pdb_type &t = m->types[it->second];
+        tid = t.id;
+        tsz = t.has_length ? (ULONG)t.length : 0;
+        mbase = m->base;
+        ttag = t.tag;
+        tname = t.name;
+    }
+    si->TypeIndex = tid;
+    si->Index = tid;
+    si->Size = tsz;
+    si->ModBase = mbase;
     si->Flags = 0;
     si->Value = 0;
     si->Address = 0;
     si->Register = 0;
     si->Scope = 0;
-    si->Tag = t.tag;
-    si->NameLen = (ULONG)t.name.size();
-    if (max) put(si->Name, t.name, max);
+    si->Tag = ttag;
+    si->NameLen = (ULONG)tname.size();
+    if (max) put(si->Name, tname, max);
     return TRUE;
 }
 
 static WINAPI BOOL tt_SymGetTypeInfo(HANDLE process, DWORD64 mod_base, ULONG type_id, DWORD get_type, void *info)
 {
-    tt::ScopedLock l(sym_lock);
-    sym_process *p = find_proc(process);
-    if (!p) return FALSE;
     if (!info) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    module_info *m = module_at(p, mod_base);
-    if (!m) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return FALSE; }
-    load_pdb(p, *m);
-    if (!m->has_tpi) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+    ULONG fc_count = 0, fc_start = 0;
+    if (get_type == 7 /* TI_FINDCHILDREN */) {
+        if (!tt_mem_readable(info, 8)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+        const TI_FINDCHILDREN_PARAMS_ *fp = (const TI_FINDCHILDREN_PARAMS_ *)info;
+        fc_count = fp->Count;
+        fc_start = fp->Start;
+        if (fc_count > 0 && !tt_mem_writable((BYTE *)info + 8, (size_t)fc_count * sizeof(ULONG))) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER_);
+            return FALSE;
+        }
+    }
+    DWORD out_dw = 0;
+    DWORD64 out_u64 = 0;
+    WCHAR *out_w = nullptr;
+    VARIANT_MINI_ out_var = {};
+    BOOL out_bool = FALSE;
+    std::vector<ULONG> out_children;
+    int out_kind = 0; /* 1=dw, 2=wstr, 3=u64, 4=children, 5=variant, 6=bool */
+    {
+        tt::ScopedLock l(sym_lock);
+        sym_process *p = find_proc(process);
+        if (!p) return FALSE;
+        module_info *m = module_at(p, mod_base);
+        if (!m) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return FALSE; }
+        load_pdb(p, *m);
+        if (!m->has_tpi) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
 
-    pdb_type prim_storage;
-    auto lookup_type = [&](ULONG tid, pdb_type &prim_buf) -> const pdb_type * {
-        auto it = m->types.find(tid);
-        if (it != m->types.end()) return &it->second;
-        return resolve_primitive_type(tid, prim_buf) ? &prim_buf : nullptr;
-    };
-    const pdb_type *tp = lookup_type(type_id, prim_storage);
-    if (!tp) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
-    /* Unwrap LF_MODIFIER chains (bounded to 8 hops with cycle guard) for non-type-id queries */
-    pdb_type mod_prim_storage;
-    const pdb_type *eff = tp;
-    if (eff->is_modifier) {
-        ULONG seen[8]; int nseen = 0;
-        for (int hop = 0; hop < 8 && eff && eff->is_modifier && eff->has_type; hop++) {
-            bool dup = false;
-            for (int k = 0; k < nseen; k++) if (seen[k] == eff->id) { dup = true; break; }
-            if (dup) break;
-            seen[nseen++] = eff->id;
-            const pdb_type *next = lookup_type(eff->type_id, mod_prim_storage);
-            if (!next) break;
-            eff = next;
+        pdb_type prim_storage;
+        auto lookup_type = [&](ULONG tid, pdb_type &prim_buf) -> const pdb_type * {
+            auto it = m->types.find(tid);
+            if (it != m->types.end()) return &it->second;
+            return resolve_primitive_type(tid, prim_buf) ? &prim_buf : nullptr;
+        };
+        const pdb_type *tp = lookup_type(type_id, prim_storage);
+        if (!tp) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+        /* Unwrap LF_MODIFIER chains (bounded to 8 hops with cycle guard) for non-type-id queries */
+        pdb_type mod_prim_storage;
+        const pdb_type *eff = tp;
+        if (eff->is_modifier) {
+            ULONG seen[8]; int nseen = 0;
+            for (int hop = 0; hop < 8 && eff && eff->is_modifier && eff->has_type; hop++) {
+                bool dup = false;
+                for (int k = 0; k < nseen; k++) if (seen[k] == eff->id) { dup = true; break; }
+                if (dup) break;
+                seen[nseen++] = eff->id;
+                const pdb_type *next = lookup_type(eff->type_id, mod_prim_storage);
+                if (!next) break;
+                eff = next;
+            }
         }
-    }
 
-    switch (get_type) {
-    case 0: /* TI_GET_SYMTAG */
-        if (eff->is_modifier) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
-        *(DWORD *)info = eff->tag;
-        return TRUE;
-    case 1: /* TI_GET_SYMNAME */ {
-        const std::string &nm = !tp->name.empty() ? tp->name : eff->name;
-        if (nm.empty()) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
-        WCHAR *w = alloc_dbg_wstr(nm);
-        if (!w) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
-        *(WCHAR **)info = w;
-        return TRUE;
-    }
-    case 2: /* TI_GET_LENGTH */ {
-        ULONG seen[8]; int nseen = 0;
-        pdb_type cur_prim;
-        const pdb_type *cur = tp;
-        for (int hop = 0; hop < 8 && cur; hop++) {
-            if (cur->has_length) { *(DWORD64 *)info = cur->length; return TRUE; }
-            if (!cur->has_type) break;
-            bool dup = false;
-            for (int k = 0; k < nseen; k++) if (seen[k] == cur->id) { dup = true; break; }
-            if (dup) break;
-            seen[nseen++] = cur->id;
-            cur = lookup_type(cur->type_id, cur_prim);
+        switch (get_type) {
+        case 0: /* TI_GET_SYMTAG */
+            if (eff->is_modifier) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+            out_dw = eff->tag; out_kind = 1; break;
+        case 1: /* TI_GET_SYMNAME */ {
+            const std::string &nm = !tp->name.empty() ? tp->name : eff->name;
+            if (nm.empty()) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+            out_w = alloc_dbg_wstr(nm);
+            if (!out_w) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+            out_kind = 2; break;
         }
-        tt_set_last_error(ERROR_NOT_FOUND_);
-        return FALSE;
-    }
-    case 3: /* TI_GET_TYPE */
-    case 4: /* TI_GET_TYPEID */
-        if (!tp->has_type) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
-        *(DWORD *)info = tp->type_id;
-        return TRUE;
-    case 5: /* TI_GET_BASETYPE */
-        if (!eff->has_base_type) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
-        *(DWORD *)info = eff->base_type;
-        return TRUE;
-    case 6: /* TI_GET_ARRAYINDEXTYPEID */
-        if (!eff->has_array_idx) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
-        *(DWORD *)info = eff->array_idx_type;
-        return TRUE;
-    case 7: /* TI_FINDCHILDREN */ {
-        TI_FINDCHILDREN_PARAMS_ *fp = (TI_FINDCHILDREN_PARAMS_ *)info;
-        for (ULONG i = 0; i < fp->Count; i++) {
-            if (fp->Start < eff->children.size() && i < eff->children.size() - fp->Start)
-                fp->ChildId[i] = eff->children[fp->Start + i];
-            else
-                fp->ChildId[i] = 0;
+        case 2: /* TI_GET_LENGTH */ {
+            ULONG seen[8]; int nseen = 0;
+            pdb_type cur_prim;
+            const pdb_type *cur = tp;
+            bool got_len = false;
+            for (int hop = 0; hop < 8 && cur; hop++) {
+                if (cur->has_length) { out_u64 = cur->length; got_len = true; break; }
+                if (!cur->has_type) break;
+                bool dup = false;
+                for (int k = 0; k < nseen; k++) if (seen[k] == cur->id) { dup = true; break; }
+                if (dup) break;
+                seen[nseen++] = cur->id;
+                cur = lookup_type(cur->type_id, cur_prim);
+            }
+            if (!got_len) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+            out_kind = 3; break;
         }
-        return TRUE;
+        case 3: /* TI_GET_TYPE */
+        case 4: /* TI_GET_TYPEID */
+            if (!tp->has_type) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+            out_dw = tp->type_id; out_kind = 1; break;
+        case 5: /* TI_GET_BASETYPE */
+            if (!eff->has_base_type) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+            out_dw = eff->base_type; out_kind = 1; break;
+        case 6: /* TI_GET_ARRAYINDEXTYPEID */
+            if (!eff->has_array_idx) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+            out_dw = eff->array_idx_type; out_kind = 1; break;
+        case 7: /* TI_FINDCHILDREN */
+            out_children.resize(fc_count, 0);
+            for (ULONG i = 0; i < fc_count; i++) {
+                if (fc_start < eff->children.size() && i < eff->children.size() - fc_start)
+                    out_children[i] = eff->children[fc_start + i];
+            }
+            out_kind = 4; break;
+        case 8: /* TI_GET_DATAKIND */
+            if (!tp->has_data_kind) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+            out_dw = tp->data_kind; out_kind = 1; break;
+        case 10: /* TI_GET_OFFSET */
+            if (!tp->has_offset) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+            out_dw = tp->offset; out_kind = 1; break;
+        case 11: /* TI_GET_VALUE */
+            if (!tp->has_value) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+            out_var.vt = tp->val_signed ? 20 /* VT_I8 */ : 21 /* VT_UI8 */;
+            out_var.val = tp->value;
+            out_kind = 5; break;
+        case 12: /* TI_GET_COUNT */
+            if (eff->has_count) { out_dw = eff->count; out_kind = 1; break; }
+            if (eff->tag == SymTagUDT_ || eff->tag == SymTagEnum_) { out_dw = (DWORD)eff->children.size(); out_kind = 1; break; }
+            tt_set_last_error(ERROR_NOT_FOUND_);
+            return FALSE;
+        case 13: /* TI_GET_CHILDRENCOUNT */
+            out_dw = (DWORD)eff->children.size(); out_kind = 1; break;
+        case 14: /* TI_GET_BITPOSITION */
+            if (!tp->has_bitpos) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+            out_dw = tp->bit_pos; out_kind = 1; break;
+        case 20: /* TI_GET_SYMINDEX */
+            out_dw = tp->id; out_kind = 1; break;
+        case 24: /* TI_GET_UDTKIND */
+            if (!eff->has_udt_kind) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+            out_dw = eff->udt_kind; out_kind = 1; break;
+        case 26: /* TI_GET_CALLING_CONVENTION */
+            if (!eff->has_call_conv) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+            out_dw = eff->call_conv; out_kind = 1; break;
+        case 31: /* TI_GET_IS_REFERENCE */
+            if (!eff->has_is_ref) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+            out_bool = eff->is_ref; out_kind = 6; break;
+        default:
+            tt_set_last_error(ERROR_INVALID_PARAMETER_);
+            return FALSE;
+        }
     }
-    case 8: /* TI_GET_DATAKIND */
-        if (!tp->has_data_kind) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
-        *(DWORD *)info = tp->data_kind;
-        return TRUE;
-    case 10: /* TI_GET_OFFSET */
-        if (!tp->has_offset) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
-        *(DWORD *)info = tp->offset;
-        return TRUE;
-    case 11: /* TI_GET_VALUE */ {
-        if (!tp->has_value) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+    switch (out_kind) {
+    case 1: *(DWORD *)info = out_dw; break;
+    case 2: *(WCHAR **)info = out_w; break;
+    case 3: *(DWORD64 *)info = out_u64; break;
+    case 4:
+        if (fc_count > 0) memcpy(((TI_FINDCHILDREN_PARAMS_ *)info)->ChildId, out_children.data(), (size_t)fc_count * sizeof(ULONG));
+        break;
+    case 5:
         memset(info, 0, TT_64 ? 24 : 16); /* full VARIANT size: 24 B on x64, 16 B on i386 */
-        VARIANT_MINI_ v = {};
-        v.vt = tp->val_signed ? 20 /* VT_I8 */ : 21 /* VT_UI8 */;
-        v.val = tp->value;
-        memcpy(info, &v, sizeof v);
-        return TRUE;
+        memcpy(info, &out_var, sizeof out_var);
+        break;
+    case 6: *(BOOL *)info = out_bool; break;
     }
-    case 12: /* TI_GET_COUNT */
-        if (eff->has_count) { *(DWORD *)info = eff->count; return TRUE; }
-        if (eff->tag == SymTagUDT_ || eff->tag == SymTagEnum_) { *(DWORD *)info = (DWORD)eff->children.size(); return TRUE; }
-        tt_set_last_error(ERROR_NOT_FOUND_);
-        return FALSE;
-    case 13: /* TI_GET_CHILDRENCOUNT */
-        *(DWORD *)info = (DWORD)eff->children.size();
-        return TRUE;
-    case 14: /* TI_GET_BITPOSITION */
-        if (!tp->has_bitpos) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
-        *(DWORD *)info = tp->bit_pos;
-        return TRUE;
-    case 20: /* TI_GET_SYMINDEX */
-        *(DWORD *)info = tp->id;
-        return TRUE;
-    case 24: /* TI_GET_UDTKIND */
-        if (!eff->has_udt_kind) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
-        *(DWORD *)info = eff->udt_kind;
-        return TRUE;
-    case 26: /* TI_GET_CALLING_CONVENTION */
-        if (!eff->has_call_conv) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
-        *(DWORD *)info = eff->call_conv;
-        return TRUE;
-    case 31: /* TI_GET_IS_REFERENCE */
-        if (!eff->has_is_ref) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
-        *(BOOL *)info = eff->is_ref;
-        return TRUE;
-    default:
-        tt_set_last_error(ERROR_INVALID_PARAMETER_);
-        return FALSE;
-    }
+    return TRUE;
 }
 
 static WINAPI BOOL tt_SymGetSourceFileToken(HANDLE process, ULONG64 base, const char *src, void **token, DWORD *size)
 {
     if (!src || !*src || !token || !size) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    tt::ScopedLock l(sym_lock);
-    sym_process *p = find_proc(process);
-    if (!p) return FALSE;
+    std::string src_copy(src);
     *token = nullptr; *size = 0;
-    module_info *m = module_at(p, base);
-    if (!m) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return FALSE; }
-    load_pdb(p, *m);
-    for (auto &e : m->srcsrv) {
-        if (paths_match_srcsrv(e.file, src)) {
-            *token = (void *)e.token_a.c_str();
-            *size = (DWORD)(e.token_a.size() + 1);
-            return TRUE;
+    void *tok_out = nullptr; DWORD sz_out = 0;
+    {
+        tt::ScopedLock l(sym_lock);
+        sym_process *p = find_proc(process);
+        if (!p) return FALSE;
+        module_info *m = module_at(p, base);
+        if (!m) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return FALSE; }
+        load_pdb(p, *m);
+        for (auto &e : m->srcsrv) {
+            if (paths_match_srcsrv(e.file, src_copy.c_str())) {
+                tok_out = (void *)e.token_a.c_str();
+                sz_out = (DWORD)(e.token_a.size() + 1);
+                break;
+            }
         }
     }
-    tt_set_last_error(ERROR_NOT_FOUND_);
-    return FALSE;
+    if (!tok_out) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+    *token = tok_out; *size = sz_out;
+    return TRUE;
 }
 
 static WINAPI BOOL tt_SymGetSourceFileTokenW(HANDLE process, ULONG64 base, const WCHAR *src, void **token, DWORD *size)
 {
     if (!src || !*src || !token || !size) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    tt::ScopedLock l(sym_lock);
-    sym_process *p = find_proc(process);
-    if (!p) return FALSE;
-    *token = nullptr; *size = 0;
-    module_info *m = module_at(p, base);
-    if (!m) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return FALSE; }
-    load_pdb(p, *m);
     tt::U8 u(src);
-    for (auto &e : m->srcsrv) {
-        if (paths_match_srcsrv(e.file, u.c_str())) {
-            *token = (void *)e.token_w.c_str();
-            *size = (DWORD)((e.token_w.size() + 1) * sizeof(WCHAR));
-            return TRUE;
+    *token = nullptr; *size = 0;
+    void *tok_out = nullptr; DWORD sz_out = 0;
+    {
+        tt::ScopedLock l(sym_lock);
+        sym_process *p = find_proc(process);
+        if (!p) return FALSE;
+        module_info *m = module_at(p, base);
+        if (!m) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return FALSE; }
+        load_pdb(p, *m);
+        for (auto &e : m->srcsrv) {
+            if (paths_match_srcsrv(e.file, u.c_str())) {
+                tok_out = (void *)e.token_w.c_str();
+                sz_out = (DWORD)((e.token_w.size() + 1) * sizeof(WCHAR));
+                break;
+            }
         }
     }
-    tt_set_last_error(ERROR_NOT_FOUND_);
-    return FALSE;
+    if (!tok_out) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+    *token = tok_out; *size = sz_out;
+    return TRUE;
 }
 
 namespace {

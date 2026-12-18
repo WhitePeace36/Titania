@@ -1231,24 +1231,27 @@ static WINAPI LONG tt_RpcServerUseProtseqW(const WCHAR *ps, unsigned max, void *
 struct BindingVector { ULONG Count; void *BindingH[1]; };
 static WINAPI LONG tt_RpcServerInqBindings(BindingVector **out)
 {
-    if (!out) return RPC_S_INVALID_ARG;
+    if (!out || !tt_mem_writable(out, sizeof *out)) return RPC_S_INVALID_ARG;
     *out = nullptr;
-    tt::ScopedLock l(srv_lock);
-    if (!endpoints || endpoints->empty()) return RPC_S_NO_BINDINGS;
-    size_t n = endpoints->size();
-    BindingVector *v = (BindingVector *)tt_heap_alloc(sizeof(BindingVector) + n * sizeof(void *), true);
-    if (!v) return RPC_S_OUT_OF_MEMORY;
-    v->Count = (ULONG)n;
-    for (size_t i = 0; i < n; i++) {
-        Binding *b = new (std::nothrow) Binding;
-        if (!b) {
-            for (size_t j = 0; j < i; j++) binding_release((Binding *)v->BindingH[j]);
-            tt_heap_free(v);
-            return RPC_S_OUT_OF_MEMORY;
+    BindingVector *v = nullptr;
+    {
+        tt::ScopedLock l(srv_lock);
+        if (!endpoints || endpoints->empty()) return RPC_S_NO_BINDINGS;
+        size_t n = endpoints->size();
+        v = (BindingVector *)tt_heap_alloc(sizeof(BindingVector) + n * sizeof(void *), true);
+        if (!v) return RPC_S_OUT_OF_MEMORY;
+        v->Count = (ULONG)n;
+        for (size_t i = 0; i < n; i++) {
+            Binding *b = new (std::nothrow) Binding;
+            if (!b) {
+                for (size_t j = 0; j < i; j++) binding_release((Binding *)v->BindingH[j]);
+                tt_heap_free(v);
+                return RPC_S_OUT_OF_MEMORY;
+            }
+            b->protseq = (*endpoints)[i].protseq;
+            b->endpoint = (*endpoints)[i].name;
+            v->BindingH[i] = binding_publish(b);
         }
-        b->protseq = (*endpoints)[i].protseq;
-        b->endpoint = (*endpoints)[i].name;
-        v->BindingH[i] = binding_publish(b);
     }
     *out = v;
     return 0;

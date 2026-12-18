@@ -1518,27 +1518,33 @@ static WINAPI DWORD tt_WlanOpenHandle(DWORD dwClientVersion, void *pReserved, DW
         return ERR_INVALID_PARAMETER_;
     if (dwClientVersion != 1 && dwClientVersion != 2)
         return ERR_NOT_SUPPORTED_;
+    if (!tt_mem_writable(pdwNegotiatedVersion, sizeof *pdwNegotiatedVersion) ||
+        !tt_mem_writable(phClientHandle, sizeof *phClientHandle))
+        return 998 /* ERROR_NOACCESS */;
 
-    wlan_state &st = state();
-    tt::ScopedLock l(st.lock);
-    size_t slot = st.handles.size();
-    for (size_t i = 0; i < st.handles.size(); i++) {
-        if (!st.handles[i].active && st.handles[i].active_cbs.empty() && st.handles[i].waiters == 0) { slot = i; break; }
+    HANDLE out_h = nullptr;
+    {
+        wlan_state &st = state();
+        tt::ScopedLock l(st.lock);
+        size_t slot = st.handles.size();
+        for (size_t i = 0; i < st.handles.size(); i++) {
+            if (!st.handles[i].active && st.handles[i].active_cbs.empty() && st.handles[i].waiters == 0) { slot = i; break; }
+        }
+        if (slot == st.handles.size()) {
+            if (st.handles.size() >= 1024) return ERR_REMOTE_SESSION_LIMIT_;
+            st.handles.push_back(wlan_handle{});
+        }
+        uint32_t gen = st.next_gen++;
+        if ((gen & 0xFFFFFu) == 0) gen = st.next_gen++;
+        wlan_handle &e = st.handles[slot];
+        e = wlan_handle{};
+        e.active = true;
+        e.gen = gen & 0xFFFFFu;
+        e.version = dwClientVersion;
+        out_h = encode_handle(slot, e.gen);
     }
-    if (slot == st.handles.size()) {
-        if (st.handles.size() >= 1024) return ERR_REMOTE_SESSION_LIMIT_;
-        st.handles.push_back(wlan_handle{});
-    }
-    uint32_t gen = st.next_gen++;
-    if ((gen & 0xFFFFFu) == 0) gen = st.next_gen++;
-    wlan_handle &e = st.handles[slot];
-    e = wlan_handle{};
-    e.active = true;
-    e.gen = gen & 0xFFFFFu;
-    e.version = dwClientVersion;
-
     *pdwNegotiatedVersion = dwClientVersion;
-    *phClientHandle = encode_handle(slot, e.gen);
+    *phClientHandle = out_h;
     return ERR_SUCCESS_;
 }
 

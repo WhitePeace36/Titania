@@ -244,12 +244,16 @@ static WINAPI UINT tt_joyGetPosEx(UINT id, JOYINFOEX *info) { return pos_ex(id, 
 static WINAPI UINT tt_joyGetPos(UINT id, JOYINFO *info) { return pos(id, info); }
 static WINAPI UINT tt_joyGetThreshold(UINT id, UINT *t)
 {
-    if (!t) return MMSYSERR_INVALPARAM;
+    if (!t || !tt_mem_writable(t, sizeof *t)) return MMSYSERR_INVALPARAM;
     if (id >= MAX_JOY) return JOYERR_PARMS;
-    tt::ScopedLock l(lock);
-    refresh();
-    if (slots[id].unplugged) return MMSYSERR_INVALPARAM;
-    *t = slots[id].threshold;
+    UINT out = 0;
+    {
+        tt::ScopedLock l(lock);
+        refresh();
+        if (slots[id].unplugged) return MMSYSERR_INVALPARAM;
+        out = slots[id].threshold;
+    }
+    *t = out;
     return JOYERR_NOERROR;
 }
 static WINAPI UINT tt_joySetThreshold(UINT id, UINT t)

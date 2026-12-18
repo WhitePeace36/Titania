@@ -720,12 +720,19 @@ static WINAPI LONG tt_RpcProtseqVectorFreeW(RPC_PROTSEQ_VECTORW_ **vec)
 static WINAPI LONG tt_RpcObjectSetType(const GUID *obj, const GUID *type)
 {
     static const GUID nil_g = {};
-    if (!obj || *obj == nil_g) return RPC_S_INVALID_OBJECT;
+    if (!obj || !tt_mem_readable(obj, sizeof *obj)) return RPC_S_INVALID_OBJECT;
+    GUID o = *obj;
+    if (o == nil_g) return RPC_S_INVALID_OBJECT;
+    GUID t = nil_g;
+    if (type) {
+        if (!tt_mem_readable(type, sizeof *type)) return RPC_S_INVALID_ARG;
+        t = *type;
+    }
     tt::ScopedLock l(g_rpc_ext_lock);
-    if (!type || *type == nil_g) {
-        g_obj_types.erase(*obj);
+    if (t == nil_g) {
+        g_obj_types.erase(o);
     } else {
-        g_obj_types[*obj] = *type;
+        g_obj_types[o] = t;
     }
     return RPC_S_OK_LOCAL;
 }

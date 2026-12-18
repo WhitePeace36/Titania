@@ -1615,28 +1615,36 @@ static WINAPI HRESULT tt_ScriptGetGlyphABCWidth(HDC hdc, void **psc, WORD glyph,
 static WINAPI HRESULT tt_ScriptGetCMap(HDC hdc, void **psc, const WCHAR *chars, int n, DWORD flags, WORD *out)
 {
     if (!psc || !chars || !out || n < 0) return E_INVALIDARG;
+    if (n > 0 && (!tt_mem_readable(chars, (size_t)n * sizeof(WCHAR)) || !tt_mem_writable(out, (size_t)n * sizeof(WORD))))
+        return E_INVALIDARG;
+    std::vector<WCHAR> in_chars((size_t)n);
+    if (n > 0) memcpy(in_chars.data(), chars, (size_t)n * sizeof(WCHAR));
+    std::vector<WORD> glyphs((size_t)n);
     usp_cache *c;
     HRESULT hr = get_cache(hdc, psc, &c);
     if (hr != S_OK) return hr;
-    tt::ScopedLock l(c->lock);
-    hr = S_OK;
-    for (int i = 0; i < n; i++) {
-        uint32_t ch = pair_at(chars, i, n);
-        bool pair = ch != 0;
-        if (!pair) ch = chars[i];
-        if (flags & 1 /* SGCM_RTL */) ch = (uint32_t)u_charMirror((UChar32)ch);
-        WORD g = 0;
-        if (c->sfnt) g = cmap_lookup(c, ch);
-        else {
-            auto it = c->gdi_glyph.find(ch);
-            if (it != c->gdi_glyph.end()) g = it->second;
-            else if (!hdc) return E_PENDING_;
-            else { WCHAR w = (WCHAR)ch; if (ch < 0x10000) gdi.GetGlyphIndicesW(hdc, &w, 1, &g, 0); c->gdi_glyph[ch] = g; }
+    {
+        tt::ScopedLock l(c->lock);
+        hr = S_OK;
+        for (int i = 0; i < n; i++) {
+            uint32_t ch = pair_at(in_chars.data(), i, n);
+            bool pair = ch != 0;
+            if (!pair) ch = in_chars[i];
+            if (flags & 1 /* SGCM_RTL */) ch = (uint32_t)u_charMirror((UChar32)ch);
+            WORD g = 0;
+            if (c->sfnt) g = cmap_lookup(c, ch);
+            else {
+                auto it = c->gdi_glyph.find(ch);
+                if (it != c->gdi_glyph.end()) g = it->second;
+                else if (!hdc) return E_PENDING_;
+                else { WCHAR w = (WCHAR)ch; if (ch < 0x10000) gdi.GetGlyphIndicesW(hdc, &w, 1, &g, 0); c->gdi_glyph[ch] = g; }
+            }
+            glyphs[i] = g;
+            if (!g) hr = S_FALSE;
+            if (pair) glyphs[++i] = 0;
         }
-        out[i] = g;
-        if (!g) hr = S_FALSE;
-        if (pair) out[++i] = 0;
     }
+    if (n > 0) memcpy(out, glyphs.data(), (size_t)n * sizeof(WORD));
     return hr;
 }
 

@@ -414,6 +414,11 @@ int64_t advance(OrderGroup *g)
 BOOL to_create(HANDLE * ctx, const int64_t * period, GUID *id, const int64_t * timeout, const WCHAR *task)
 {
     if (!ctx || !period || !id) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_mem_writable(ctx, sizeof *ctx) || !tt_mem_readable(period, sizeof *period) ||
+        !tt_mem_writable(id, sizeof *id) || (timeout && !tt_mem_readable(timeout, sizeof *timeout))) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
     if (task) {   /* the task the group's service thread runs as on Windows: it has to exist */
         Task t;
         if (!read_task(task, &t)) { tt_set_last_error(ERR_INVALID_TASK_NAME); return FALSE; }
@@ -423,28 +428,31 @@ BOOL to_create(HANDLE * ctx, const int64_t * period, GUID *id, const int64_t * t
     if (p < TO_MIN || p > TO_MAX) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     int64_t t = !timeout || !*timeout ? (p > TO_MAX / 5 ? TO_MAX : 5 * p) : *timeout;
     if (t != TO_INFINITE && (t < TO_MIN || t > TO_MAX)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    tt::ScopedLock l(to_lock);
-    to_init();
     static const GUID null_guid{};
     GUID g_id = *id;
-    if (g_id == null_guid) {
-        do {
-            if (syscall(SYS_getrandom, &g_id, sizeof g_id, 0) != (long)sizeof g_id) { tt_set_last_error(ERR_OUTOFMEMORY); return FALSE; }
-            g_id.d3 = (uint16_t)((g_id.d3 & 0x0FFF) | 0x4000);   /* a version 4 GUID */
-            g_id.d4[0] = (uint8_t)((g_id.d4[0] & 0x3F) | 0x80);
-        } while (to_group(g_id));
-    } else if (to_group(g_id)) { tt_set_last_error(ERROR_ALREADY_EXISTS); return FALSE; }
-    OrderGroup *g = new OrderGroup;
-    g->id = g_id;
-    g->period_ns = to_ns(p);
-    g->timeout_ns = t < 0 ? -1 : to_ns(t);
-    g->start = g->phase_start = mono_ns();
-    OrderCtx *c = new OrderCtx{ g, 1, (DWORD)gettid_() };
-    c->since = g->start;
-    g->members.push_back(c);
-    to_groups.push_back(g);
-    uintptr_t h = to_new_handle();
-    to_handles[h] = c;
+    uintptr_t h = 0;
+    {
+        tt::ScopedLock l(to_lock);
+        to_init();
+        if (g_id == null_guid) {
+            do {
+                if (syscall(SYS_getrandom, &g_id, sizeof g_id, 0) != (long)sizeof g_id) { tt_set_last_error(ERR_OUTOFMEMORY); return FALSE; }
+                g_id.d3 = (uint16_t)((g_id.d3 & 0x0FFF) | 0x4000);   /* a version 4 GUID */
+                g_id.d4[0] = (uint8_t)((g_id.d4[0] & 0x3F) | 0x80);
+            } while (to_group(g_id));
+        } else if (to_group(g_id)) { tt_set_last_error(ERROR_ALREADY_EXISTS); return FALSE; }
+        OrderGroup *g = new OrderGroup;
+        g->id = g_id;
+        g->period_ns = to_ns(p);
+        g->timeout_ns = t < 0 ? -1 : to_ns(t);
+        g->start = g->phase_start = mono_ns();
+        OrderCtx *c = new OrderCtx{ g, 1, (DWORD)gettid_() };
+        c->since = g->start;
+        g->members.push_back(c);
+        to_groups.push_back(g);
+        h = to_new_handle();
+        to_handles[h] = c;
+    }
     *id = g_id;
     *ctx = (HANDLE)h;
     return TRUE;
@@ -484,21 +492,29 @@ static WINAPI BOOL tt_AvRtCreateThreadOrderingGroupExA(HANDLE * ctx, const int64
 static WINAPI BOOL tt_AvRtJoinThreadOrderingGroup(HANDLE * ctx, GUID *id, BOOL before)
 {
     if (!ctx || !id) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    tt::ScopedLock l(to_lock);
-    to_init();
-    OrderGroup *g = to_group(*id);
-    if (!g || g->dead) { tt_set_last_error(ERR_NOT_FOUND); return FALSE; }
-    DWORD tid = (DWORD)gettid_();
-    for (OrderCtx *c : g->members)   /* a thread joins a group once (its parent cannot join it either) */
-        if (c->tid == tid) { tt_set_last_error(ERROR_ALREADY_EXISTS); return FALSE; }
-    OrderCtx *c = new (std::nothrow) OrderCtx{ g, before ? 0 : 2, tid };
-    if (!c) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    c->joined = g->phase <= c->role ? g->k : g->k + 1;   /* its phase of this cycle has not passed yet: from this one */
-    c->since = mono_ns();
-    g->members.push_back(c);
-    g->refs++;
-    uintptr_t h = to_new_handle();
-    to_handles[h] = c;
+    if (!tt_mem_writable(ctx, sizeof *ctx) || !tt_mem_readable(id, sizeof *id)) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
+    GUID g_id = *id;
+    uintptr_t h = 0;
+    {
+        tt::ScopedLock l(to_lock);
+        to_init();
+        OrderGroup *g = to_group(g_id);
+        if (!g || g->dead) { tt_set_last_error(ERR_NOT_FOUND); return FALSE; }
+        DWORD tid = (DWORD)gettid_();
+        for (OrderCtx *c : g->members)   /* a thread joins a group once (its parent cannot join it either) */
+            if (c->tid == tid) { tt_set_last_error(ERROR_ALREADY_EXISTS); return FALSE; }
+        OrderCtx *c = new (std::nothrow) OrderCtx{ g, before ? 0 : 2, tid };
+        if (!c) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        c->joined = g->phase <= c->role ? g->k : g->k + 1;   /* its phase of this cycle has not passed yet: from this one */
+        c->since = mono_ns();
+        g->members.push_back(c);
+        g->refs++;
+        h = to_new_handle();
+        to_handles[h] = c;
+    }
     *ctx = (HANDLE)h;
     return TRUE;
 }

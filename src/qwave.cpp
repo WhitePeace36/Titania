@@ -93,25 +93,31 @@ static WINAPI BOOL tt_QOSCloseHandle(HANDLE h)
 static WINAPI BOOL tt_QOSAddSocketToFlow(HANDLE h, SOCKET s, void *dest, int type, DWORD flags, DWORD *flow_id)
 {
     (void)dest;   /* the destination selects the flow's path for bandwidth estimation, which is not done */
-    tt::ScopedLock g(lock);
-    qos *q = find(h);
-    if (!q) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!flow_id || type < 0 || type >= TYPES || (flags & ~(DWORD)NON_ADAPTIVE)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    flow *f = nullptr;
-    if (*flow_id) {
-        f = find_flow(q, *flow_id);
-        if (!f) { tt_set_last_error(ERROR_NOT_FOUND); return FALSE; }
-        if (f->type != type) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* a flow has one traffic type */
+    if (!tt_mem_writable(flow_id, sizeof *flow_id)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    DWORD in_id = *flow_id;
+    DWORD out_id = 0;
+    {
+        tt::ScopedLock g(lock);
+        qos *q = find(h);
+        if (!q) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        flow *f = nullptr;
+        if (in_id) {
+            f = find_flow(q, in_id);
+            if (!f) { tt_set_last_error(ERROR_NOT_FOUND); return FALSE; }
+            if (f->type != type) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* a flow has one traffic type */
+        }
+        prune(q);
+        int old = 0;
+        uint64_t serial = 0;
+        if (int e = tt_sock_traffic_class(s, -1, &old, 0, &serial)) { tt_set_last_error((DWORD)e); return FALSE; }
+        for (flow &o : q->flows) for (member &m : o.socks) if (is(m, s, serial)) { tt_set_last_error(ERROR_ALREADY_EXISTS); return FALSE; }
+        if (int e = tt_sock_traffic_class(s, dscp_of[type] << 2, nullptr, serial, nullptr)) { tt_set_last_error((DWORD)e); return FALSE; }
+        if (!f) { q->flows.push_back(flow{ q->next_id++, type, {} }); f = &q->flows.back(); }
+        f->socks.push_back(member{ s, serial, old });
+        out_id = f->id;
     }
-    prune(q);
-    int old = 0;
-    uint64_t serial = 0;
-    if (int e = tt_sock_traffic_class(s, -1, &old, 0, &serial)) { tt_set_last_error((DWORD)e); return FALSE; }
-    for (flow &o : q->flows) for (member &m : o.socks) if (is(m, s, serial)) { tt_set_last_error(ERROR_ALREADY_EXISTS); return FALSE; }
-    if (int e = tt_sock_traffic_class(s, dscp_of[type] << 2, nullptr, serial, nullptr)) { tt_set_last_error((DWORD)e); return FALSE; }
-    if (!f) { q->flows.push_back(flow{ q->next_id++, type, {} }); f = &q->flows.back(); }
-    f->socks.push_back(member{ s, serial, old });
-    *flow_id = f->id;
+    *flow_id = out_id;
     return TRUE;
 }
 
@@ -150,6 +156,12 @@ enum { SET_TRAFFIC_TYPE = 0, SET_OUTGOING_RATE = 1, SET_OUTGOING_DSCP = 2 };
 static WINAPI BOOL tt_QOSSetFlow(HANDLE h, DWORD flow_id, int op, ULONG size, void *buf, DWORD flags, void *ov)
 {
     (void)ov;
+    DWORD v = 0;
+    bool have_val = !flags && buf && (op == SET_TRAFFIC_TYPE || op == SET_OUTGOING_DSCP) && size == sizeof(DWORD);
+    if (have_val) {
+        if (!tt_mem_readable(buf, sizeof(DWORD))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+        v = *(const DWORD *)buf;
+    }
     tt::ScopedLock g(lock);
     qos *q = find(h);
     if (!q) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
@@ -158,7 +170,6 @@ static WINAPI BOOL tt_QOSSetFlow(HANDLE h, DWORD flow_id, int op, ULONG size, vo
     if (flags || !buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (op == SET_OUTGOING_RATE) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
     if ((op != SET_TRAFFIC_TYPE && op != SET_OUTGOING_DSCP) || size != sizeof(DWORD)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    DWORD v = *(const DWORD *)buf;
     if (op == SET_TRAFFIC_TYPE) {
         if (v >= TYPES) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         f->type = (int)v; mark(*f, dscp_of[v]);
@@ -171,14 +182,22 @@ static WINAPI BOOL tt_QOSSetFlow(HANDLE h, DWORD flow_id, int op, ULONG size, vo
 /* the handle's flow ids (QOS_FLOWID each); *size: the bytes needed */
 static WINAPI BOOL tt_QOSEnumerateFlows(HANDLE h, ULONG *size, void *buf)
 {
-    tt::ScopedLock g(lock);
-    qos *q = find(h);
-    if (!q) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    ULONG need = (ULONG)(q->flows.size() * sizeof(DWORD));
-    if (*size < need || (need && !buf)) { *size = need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (!tt_mem_writable(size, sizeof *size)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    ULONG cap = *size;
+    std::vector<DWORD> ids;
+    {
+        tt::ScopedLock g(lock);
+        qos *q = find(h);
+        if (!q) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        ids.reserve(q->flows.size());
+        for (const flow &fl : q->flows) ids.push_back(fl.id);
+    }
+    ULONG need = (ULONG)(ids.size() * sizeof(DWORD));
+    if (cap < need || (need && !buf)) { *size = need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (need && !tt_mem_writable(buf, need)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     *size = need;
-    for (size_t i = 0; i < q->flows.size(); i++) ((DWORD *)buf)[i] = q->flows[i].id;
+    if (need) memcpy(buf, ids.data(), need);
     return TRUE;
 }
 static BOOL not_supported(HANDLE h)

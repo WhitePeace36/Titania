@@ -875,9 +875,14 @@ static WINAPI LONG tt_GetHGlobalFromStream(IStream_ *st, void **out)
     if (!tt_mem_readable((const char *)st + offsetof(Stream, magic), 4) || static_cast<Stream *>(st)->magic != Stream::MAGIC) return E_INVALIDARG;
 #pragma GCC diagnostic pop
     Stream *s = static_cast<Stream *>(st);
-    tt::ScopedLock l(s->mb->m);
-    if (!s->mb->hg) return E_INVALIDARG;   /* SHCreateMemStream: not an HGLOBAL stream */
-    *out = s->mb->hg;
+    void *hg = nullptr;
+    {
+        tt::ScopedLock l(s->mb->m);
+        hg = s->mb->hg;
+    }
+    if (!hg) return E_INVALIDARG;   /* SHCreateMemStream: not an HGLOBAL stream */
+    if (!tt_mem_writable(out, sizeof *out)) return E_POINTER;
+    *out = hg;
     return S_OK;
 }
 TT_EXPORTS("ole32", ole32_streams, TT_X(CreateStreamOnHGlobal), TT_X(GetHGlobalFromStream))

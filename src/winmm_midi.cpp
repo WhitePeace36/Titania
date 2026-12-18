@@ -1082,9 +1082,10 @@ static WINAPI MMRESULT tt_midiOutGetVolume(HANDLE h, DWORD *v)
 {
     UINT dev;
     if (!resolve(h, &dev)) return MMSYSERR_INVALHANDLE;
-    if (!v) return MMSYSERR_INVALPARAM;
-    tt::ScopedLock l(g.lock);
-    *v = dev == MIDI_MAPPER ? g.mapper_volume : g.volume.load();
+    if (!v || !tt_mem_writable(v, sizeof *v)) return MMSYSERR_INVALPARAM;
+    DWORD out = 0;
+    { tt::ScopedLock l(g.lock); out = dev == MIDI_MAPPER ? g.mapper_volume : g.volume.load(); }
+    *v = out;
     return MMSYSERR_NOERROR;
 }
 static WINAPI MMRESULT tt_midiOutSetVolume(HANDLE h, DWORD v)
@@ -1235,32 +1236,36 @@ static WINAPI MMRESULT tt_midiStreamPosition(HANDLE h, MMTIME_ *t, UINT size)
     MidiOutUse u(h);
     MidiOut *o = u.get();
     if (!o || !o->strm) return MMSYSERR_INVALHANDLE;
-    if (!t || size != sizeof(MMTIME_)) return MMSYSERR_INVALPARAM;
+    if (!t || size != sizeof(MMTIME_) || !tt_mem_writable(t, sizeof(MMTIME_))) return MMSYSERR_INVALPARAM;
+    MMTIME_ local = *t;
     Stream *s = o->strm;
-    tt::ScopedLock l(s->lock);
-    uint64_t now = tt_monotonic_100ns();
-    double ticks = s->ticks(now), ms = s->ms(now);
-    switch (t->wType) {
-    case TIME_TICKS: t->u.ticks = (DWORD)ticks; break;
-    case TIME_MIDI:
-        if (!s->smpte() && (s->timediv & 0x7FFF) >= 4) {   /* song position pointer: sixteenth notes, rounded */
-            DWORD q = (s->timediv & 0x7FFF) / 4;
-            t->u.midi.songptrpos = (DWORD)(((DWORD)ticks + q / 2) / q);
+    {
+        tt::ScopedLock l(s->lock);
+        uint64_t now = tt_monotonic_100ns();
+        double ticks = s->ticks(now), ms = s->ms(now);
+        switch (local.wType) {
+        case TIME_TICKS: local.u.ticks = (DWORD)ticks; break;
+        case TIME_MIDI:
+            if (!s->smpte() && (s->timediv & 0x7FFF) >= 4) {   /* song position pointer: sixteenth notes, rounded */
+                DWORD q = (s->timediv & 0x7FFF) / 4;
+                local.u.midi.songptrpos = (DWORD)(((DWORD)ticks + q / 2) / q);
+                break;
+            }
+            local.wType = TIME_MS; local.u.ms = (DWORD)ms;
             break;
+        case TIME_SMPTE:
+            if (s->smpte()) {
+                int fps = -(signed char)(s->timediv >> 8);
+                DWORD total = (DWORD)ms;
+                local.u.smpte.hour = (BYTE)(total / 3600000); local.u.smpte.min = (BYTE)(total / 60000 % 60); local.u.smpte.sec = (BYTE)(total / 1000 % 60);
+                local.u.smpte.frame = (BYTE)(total % 1000 * (DWORD)fps / 1000); local.u.smpte.fps = (BYTE)fps;
+                break;
+            }
+            [[fallthrough]];
+        default: local.wType = TIME_MS; local.u.ms = (DWORD)ms; break;
         }
-        t->wType = TIME_MS; t->u.ms = (DWORD)ms;
-        break;
-    case TIME_SMPTE:
-        if (s->smpte()) {
-            int fps = -(signed char)(s->timediv >> 8);
-            DWORD total = (DWORD)ms;
-            t->u.smpte.hour = (BYTE)(total / 3600000); t->u.smpte.min = (BYTE)(total / 60000 % 60); t->u.smpte.sec = (BYTE)(total / 1000 % 60);
-            t->u.smpte.frame = (BYTE)(total % 1000 * (DWORD)fps / 1000); t->u.smpte.fps = (BYTE)fps;
-            break;
-        }
-        [[fallthrough]];
-    default: t->wType = TIME_MS; t->u.ms = (DWORD)ms; break;
     }
+    *t = local;
     return MMSYSERR_NOERROR;
 }
 static WINAPI MMRESULT tt_midiStreamProperty(HANDLE h, BYTE *data, DWORD prop)
@@ -1271,23 +1276,28 @@ static WINAPI MMRESULT tt_midiStreamProperty(HANDLE h, BYTE *data, DWORD prop)
     bool set = prop & MIDIPROP_SET, get = prop & MIDIPROP_GET;
     DWORD what = prop & ~(MIDIPROP_SET | MIDIPROP_GET);
     if (!data || set == get || (what != MIDIPROP_TEMPO && what != MIDIPROP_TIMEDIV)) return MMSYSERR_INVALPARAM;
-    MIDIPROP_ *p = (MIDIPROP_ *)data;
-    if (p->cbStruct != sizeof(MIDIPROP_)) return MMSYSERR_INVALPARAM;
+    if (get ? !tt_mem_writable(data, sizeof(MIDIPROP_)) : !tt_mem_readable(data, sizeof(MIDIPROP_))) return MMSYSERR_INVALPARAM;
+    MIDIPROP_ local = {};
+    memcpy(&local, data, sizeof local);
+    if (local.cbStruct != sizeof(MIDIPROP_)) return MMSYSERR_INVALPARAM;
     Stream *s = o->strm;
-    tt::ScopedLock l(s->lock);
-    if (what == MIDIPROP_TEMPO) {
-        if (get) p->value = s->tempo;
-        else {
-            if (!p->value) return MMSYSERR_INVALPARAM;   /* bug: a tempo of 0 made the clock inf/NaN */
-            s->rebase(tt_monotonic_100ns()); s->tempo = p->value;
-        }
-    } else {
-        if (get) p->value = s->timediv;
-        else {
-            if (s->playing || !p->value) return MMSYSERR_INVALPARAM;   /* not while playing (Windows) */
-            s->timediv = p->value;
+    {
+        tt::ScopedLock l(s->lock);
+        if (what == MIDIPROP_TEMPO) {
+            if (get) local.value = s->tempo;
+            else {
+                if (!local.value) return MMSYSERR_INVALPARAM;   /* bug: a tempo of 0 made the clock inf/NaN */
+                s->rebase(tt_monotonic_100ns()); s->tempo = local.value;
+            }
+        } else {
+            if (get) local.value = s->timediv;
+            else {
+                if (s->playing || !local.value) return MMSYSERR_INVALPARAM;   /* not while playing (Windows) */
+                s->timediv = local.value;
+            }
         }
     }
+    if (get) memcpy(data, &local, sizeof local);
     pthread_cond_broadcast(&s->cv);
     return MMSYSERR_NOERROR;
 }

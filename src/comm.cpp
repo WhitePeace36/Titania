@@ -582,33 +582,34 @@ static WINAPI BOOL tt_SetCommState(HANDLE h, const DCB_ *d)
 {
     tt::Ref r; tt_comm *c = comm_of(h, r);
     if (!c) return FALSE;
-    if (!d) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (!d || !tt_mem_readable(d, sizeof *d)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    DCB_ dcb = *d;
     /* what the Windows serial driver refuses (STATUS_INVALID_PARAMETER) */
-    if (!d->BaudRate || d->ByteSize < 5 || d->ByteSize > 8 || d->Parity > 4 || d->StopBits > 2 ||
-        (d->ByteSize == 5 && d->StopBits == 2) || (d->ByteSize != 5 && d->StopBits == 1) ||
-        ((d->fOutX || d->fInX) && d->XonChar == d->XoffChar)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!dcb.BaudRate || dcb.ByteSize < 5 || dcb.ByteSize > 8 || dcb.Parity > 4 || dcb.StopBits > 2 ||
+        (dcb.ByteSize == 5 && dcb.StopBits == 2) || (dcb.ByteSize != 5 && dcb.StopBits == 1) ||
+        ((dcb.fOutX || dcb.fInX) && dcb.XonChar == dcb.XoffChar)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     k_termios2 t;
     if (!get_tio(c, &t)) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
     t.c_cflag &= ~(tcflag_t)(CBAUD | CSIZE | CSTOPB | PARENB | PARODD | CMSPAR | CRTSCTS);
-    t.c_cflag |= BOTHER | (d->ByteSize == 5 ? CS5 : d->ByteSize == 6 ? CS6 : d->ByteSize == 7 ? CS7 : CS8);
-    t.c_ispeed = t.c_ospeed = d->BaudRate;
-    if (d->StopBits) t.c_cflag |= CSTOPB;
-    switch (d->Parity) {
+    t.c_cflag |= BOTHER | (dcb.ByteSize == 5 ? CS5 : dcb.ByteSize == 6 ? CS6 : dcb.ByteSize == 7 ? CS7 : CS8);
+    t.c_ispeed = t.c_ospeed = dcb.BaudRate;
+    if (dcb.StopBits) t.c_cflag |= CSTOPB;
+    switch (dcb.Parity) {
     case 1: t.c_cflag |= PARENB | PARODD; break;
     case 2: t.c_cflag |= PARENB; break;
     case 3: t.c_cflag |= PARENB | PARODD | CMSPAR; break;
     case 4: t.c_cflag |= PARENB | CMSPAR; break;
     }
     t.c_iflag &= ~(tcflag_t)(INPCK | IXON | IXOFF | IXANY);
-    if (d->fParity) t.c_iflag |= INPCK;
-    if (d->fOutX) t.c_iflag |= IXON;
-    if (d->fInX) t.c_iflag |= IXOFF;
-    if (d->fOutxCtsFlow || d->fRtsControl == 2) t.c_cflag |= CRTSCTS;
-    t.c_cc[K_VSTART] = (cc_t)d->XonChar; t.c_cc[K_VSTOP] = (cc_t)d->XoffChar;
+    if (dcb.fParity) t.c_iflag |= INPCK;
+    if (dcb.fOutX) t.c_iflag |= IXON;
+    if (dcb.fInX) t.c_iflag |= IXOFF;
+    if (dcb.fOutxCtsFlow || dcb.fRtsControl == 2) t.c_cflag |= CRTSCTS;
+    t.c_cc[K_VSTART] = (cc_t)dcb.XonChar; t.c_cc[K_VSTOP] = (cc_t)dcb.XoffChar;
     if (ioctl(c->fd, TCSETS2_, &t) < 0) { tt_set_last_error(errno == EINVAL ? ERROR_INVALID_PARAMETER : tt_errno_to_win(errno)); return FALSE; }
     tt::ScopedLock l(c->m);
-    c->kept = *d;
-    set_lines(c, (d->fDtrControl ? TIOCM_DTR : 0) | (d->fRtsControl ? TIOCM_RTS : 0), (d->fDtrControl ? 0 : TIOCM_DTR) | (d->fRtsControl ? 0 : TIOCM_RTS));
+    c->kept = dcb;
+    set_lines(c, (dcb.fDtrControl ? TIOCM_DTR : 0) | (dcb.fRtsControl ? TIOCM_RTS : 0), (dcb.fDtrControl ? 0 : TIOCM_DTR) | (dcb.fRtsControl ? 0 : TIOCM_RTS));
     return TRUE;
 }
 
@@ -616,22 +617,24 @@ static WINAPI BOOL tt_GetCommTimeouts(HANDLE h, COMMTIMEOUTS_ *to)
 {
     tt::Ref r; tt_comm *c = comm_of(h, r);
     if (!c) return FALSE;
-    if (!to) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    tt::ScopedLock l(c->m);
-    *to = c->to;
+    if (!to || !tt_mem_writable(to, sizeof *to)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    COMMTIMEOUTS_ out;
+    { tt::ScopedLock l(c->m); out = c->to; }
+    *to = out;
     return TRUE;
 }
 static WINAPI BOOL tt_SetCommTimeouts(HANDLE h, const COMMTIMEOUTS_ *to)
 {
     tt::Ref r; tt_comm *c = comm_of(h, r);
     if (!c) return FALSE;
-    if (!to) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (!to || !tt_mem_readable(to, sizeof *to)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    COMMTIMEOUTS_ in = *to;
     /* MAXDWORD for both read totals is not a valid combination (serial driver) */
-    if (to->ReadIntervalTimeout == 0xFFFFFFFF && to->ReadTotalTimeoutMultiplier == 0xFFFFFFFF && to->ReadTotalTimeoutConstant == 0xFFFFFFFF) {
+    if (in.ReadIntervalTimeout == 0xFFFFFFFF && in.ReadTotalTimeoutMultiplier == 0xFFFFFFFF && in.ReadTotalTimeoutConstant == 0xFFFFFFFF) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
     }
     tt::ScopedLock l(c->m);
-    c->to = *to;
+    c->to = in;
     return TRUE;
 }
 
@@ -655,7 +658,7 @@ static WINAPI BOOL tt_GetCommProperties(HANDLE h, COMMPROP_ *p)
 {
     tt::Ref r; tt_comm *c = comm_of(h, r);
     if (!c) return FALSE;
-    if (!p) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (!p || !tt_mem_writable(p, sizeof *p)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     memset(p, 0, sizeof *p);
     p->wPacketLength = sizeof *p;
     p->wPacketVersion = 2;
@@ -667,9 +670,10 @@ static WINAPI BOOL tt_GetCommProperties(HANDLE h, COMMPROP_ *p)
     p->dwSettableBaud = 0x1007FFFF;        /* BAUD_075 .. BAUD_57600 and BAUD_USER */
     p->wSettableData = 0x0F;               /* DATABITS_5 .. DATABITS_8 */
     p->wSettableStopParity = 0x1F07;       /* STOPBITS_10/15/20, PARITY_NONE/ODD/EVEN/MARK/SPACE */
-    tt::ScopedLock l(c->m);
-    p->dwCurrentTxQueue = c->out_queue;
-    p->dwCurrentRxQueue = (DWORD)c->ring.size();
+    DWORD out_q = 0, rx_q = 0;
+    { tt::ScopedLock l(c->m); out_q = c->out_queue; rx_q = (DWORD)c->ring.size(); }
+    p->dwCurrentTxQueue = out_q;
+    p->dwCurrentRxQueue = rx_q;
     return TRUE;
 }
 
@@ -691,21 +695,30 @@ static WINAPI BOOL tt_ClearCommError(HANDLE h, DWORD *errors, COMSTAT_ *st)
 {
     tt::Ref r; tt_comm *c = comm_of(h, r);
     if (!c) return FALSE;
-    tt::ScopedLock l(c->m);
-    service(c);
-    if (errors) *errors = c->errors;
-    c->errors = 0;
-    if (st) {
-        int inq = 0, outq = 0;
-        if (ioctl(c->fd, TIOCINQ, &inq) < 0) inq = 0;
-        if (ioctl(c->fd, TIOCOUTQ, &outq) < 0) outq = 0;
-        DWORD pending = 0;
-        for (comm_op *op : c->writes) pending += op->n - op->done;
-        st->flags = 0;
-        st->cbInQue = (DWORD)c->count + (DWORD)inq;
-        st->cbOutQue = (DWORD)outq + pending;
+    if ((errors && !tt_mem_writable(errors, sizeof *errors)) || (st && !tt_mem_writable(st, sizeof *st))) {
+        tt_set_last_error(ERROR_NOACCESS); return FALSE;
     }
-    if (!c->done_ovl.empty()) complete_overlapped(c);
+    DWORD err_out = 0;
+    COMSTAT_ st_out = {};
+    {
+        tt::ScopedLock l(c->m);
+        service(c);
+        err_out = c->errors;
+        c->errors = 0;
+        if (st) {
+            int inq = 0, outq = 0;
+            if (ioctl(c->fd, TIOCINQ, &inq) < 0) inq = 0;
+            if (ioctl(c->fd, TIOCOUTQ, &outq) < 0) outq = 0;
+            DWORD pending = 0;
+            for (comm_op *op : c->writes) pending += op->n - op->done;
+            st_out.flags = 0;
+            st_out.cbInQue = (DWORD)c->count + (DWORD)inq;
+            st_out.cbOutQue = (DWORD)outq + pending;
+        }
+        if (!c->done_ovl.empty()) complete_overlapped(c);
+    }
+    if (errors) *errors = err_out;
+    if (st) *st = st_out;
     return TRUE;
 }
 
@@ -736,9 +749,9 @@ static WINAPI BOOL tt_GetCommModemStatus(HANDLE h, DWORD *st)
 {
     tt::Ref r; tt_comm *c = comm_of(h, r);
     if (!c) return FALSE;
-    if (!st) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    tt::ScopedLock l(c->m);
-    int b = modem_bits(c);
+    if (!st || !tt_mem_writable(st, sizeof *st)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    int b = 0;
+    { tt::ScopedLock l(c->m); b = modem_bits(c); }
     *st = ((b & TIOCM_CTS) ? MS_CTS_ON : 0) | ((b & TIOCM_DSR) ? MS_DSR_ON : 0) | ((b & TIOCM_RNG) ? MS_RING_ON : 0) | ((b & TIOCM_CD) ? MS_RLSD_ON : 0);
     return TRUE;
 }
@@ -747,9 +760,10 @@ static WINAPI BOOL tt_GetCommMask(HANDLE h, DWORD *mask)
 {
     tt::Ref r; tt_comm *c = comm_of(h, r);
     if (!c) return FALSE;
-    if (!mask) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    tt::ScopedLock l(c->m);
-    *mask = c->mask;
+    if (!mask || !tt_mem_writable(mask, sizeof *mask)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    DWORD out = 0;
+    { tt::ScopedLock l(c->m); out = c->mask; }
+    *mask = out;
     return TRUE;
 }
 /* a new mask ends a pending WaitCommEvent (its mask 0) and forgets recorded events it no longer asks for */

@@ -1094,6 +1094,7 @@ static bool provider_enabled_check(ULONGLONG h, UCHAR level, ULONGLONG keyword)
 
 static ULONG start_trace_impl(ULONG64 *h, const std::string &name_u8, void *props_ptr, bool wide)
 {
+    if (!h || !tt_mem_writable(h, sizeof *h)) return ERROR_NOACCESS;
     ULONG total_sz = 0;
     if (ULONG e = trace_props_check(props_ptr, &total_sz)) return e;
     etw_trace_properties p;
@@ -1137,55 +1138,60 @@ static ULONG start_trace_impl(ULONG64 *h, const std::string &name_u8, void *prop
     if (log_file.empty() && !(p.LogFileMode & (0x100u | 0x400u | 0x800u)))
         return 161 /* ERROR_BAD_PATHNAME */;
 
-    tt::ScopedLock lock(etw_lock);
-    if (find_session_by_name_locked(name_u8)) {
-        *h = 0;
-        return ERROR_ALREADY_EXISTS;
-    }
-    ULONG slot = MAX_SESSIONS;
-    for (ULONG i = 0; i < MAX_SESSIONS; i++) {
-        if (!sessions[i].active) { slot = i; break; }
-    }
-    if (slot == MAX_SESSIONS) {
-        *h = 0;
-        return ERROR_NO_SYSTEM_RESOURCES;
-    }
-    uint32_t gen;
-    do { gen = __atomic_add_fetch(&session_next_gen, 1, __ATOMIC_RELAXED) & 0x7FFFFFFFu; } while (!gen);
-    TraceSession &s = sessions[slot];
-    s.active = true;
-    s.logger_id = (USHORT)(slot + 1);
-    s.handle = ((ULONG64)gen << 16) | s.logger_id;
-    s.name = name_u8;
-    s.log_file = log_file;
-    s.guid = guid_is_zero(p.Wnode.Guid) ? [&] { GUID g; new_unique_guid(&g); return g; }() : p.Wnode.Guid;
-    ULONG bsz = p.BufferSize ? p.BufferSize : 64;
-    if (bsz > 1024) bsz = 1024;
-    s.buffer_size = bsz;
-    s.min_buffers = p.MinimumBuffers ? p.MinimumBuffers : 2;
-    s.max_buffers = p.MaximumBuffers >= s.min_buffers ? p.MaximumBuffers : s.min_buffers + 20;
-    s.max_file_size = p.MaximumFileSize;
-    s.log_file_mode = p.LogFileMode;
-    s.flush_timer = p.FlushTimer;
-    s.enable_flags = p.EnableFlags;
-    s.last_enable_flags = p.EnableFlags;
-    s.last_enable_level = 0;
-    s.age_limit = p.AgeLimit;
-    s.client_context = p.Wnode.ClientContext ? p.Wnode.ClientContext : 1;
-    s.events_written = 0;
-    s.buffers_written = 0;
-    s.events_lost = 0;
-    s.start_time = (ULONG64)now_filetime();
-    s.enables.clear();
-    s.events.clear();
+    ULONG64 out_h = 0;
+    ULONG rc = ERROR_SUCCESS;
+    {
+        tt::ScopedLock lock(etw_lock);
+        if (find_session_by_name_locked(name_u8)) {
+            rc = ERROR_ALREADY_EXISTS;
+        } else {
+            ULONG slot = MAX_SESSIONS;
+            for (ULONG i = 0; i < MAX_SESSIONS; i++) {
+                if (!sessions[i].active) { slot = i; break; }
+            }
+            if (slot == MAX_SESSIONS) {
+                rc = ERROR_NO_SYSTEM_RESOURCES;
+            } else {
+                uint32_t gen;
+                do { gen = __atomic_add_fetch(&session_next_gen, 1, __ATOMIC_RELAXED) & 0x7FFFFFFFu; } while (!gen);
+                TraceSession &s = sessions[slot];
+                s.active = true;
+                s.logger_id = (USHORT)(slot + 1);
+                s.handle = ((ULONG64)gen << 16) | s.logger_id;
+                s.name = name_u8;
+                s.log_file = log_file;
+                s.guid = guid_is_zero(p.Wnode.Guid) ? [&] { GUID g; new_unique_guid(&g); return g; }() : p.Wnode.Guid;
+                ULONG bsz = p.BufferSize ? p.BufferSize : 64;
+                if (bsz > 1024) bsz = 1024;
+                s.buffer_size = bsz;
+                s.min_buffers = p.MinimumBuffers ? p.MinimumBuffers : 2;
+                s.max_buffers = p.MaximumBuffers >= s.min_buffers ? p.MaximumBuffers : s.min_buffers + 20;
+                s.max_file_size = p.MaximumFileSize;
+                s.log_file_mode = p.LogFileMode;
+                s.flush_timer = p.FlushTimer;
+                s.enable_flags = p.EnableFlags;
+                s.last_enable_flags = p.EnableFlags;
+                s.last_enable_level = 0;
+                s.age_limit = p.AgeLimit;
+                s.client_context = p.Wnode.ClientContext ? p.Wnode.ClientContext : 1;
+                s.events_written = 0;
+                s.buffers_written = 0;
+                s.events_lost = 0;
+                s.start_time = (ULONG64)now_filetime();
+                s.enables.clear();
+                s.events.clear();
 
-    if (ULONG we = write_session_props(s, props_ptr, wide)) {
-        s.active = false;
-        *h = 0;
-        return we;
+                if (ULONG we = write_session_props(s, props_ptr, wide)) {
+                    s.active = false;
+                    rc = we;
+                } else {
+                    out_h = s.handle;
+                }
+            }
+        }
     }
-    *h = s.handle;
-    return ERROR_SUCCESS;
+    *h = out_h;
+    return rc;
 }
 
 static ULONG control_trace_impl(ULONG64 h, const std::string &name_u8, bool has_name, void *props_ptr, ULONG code, bool wide)
@@ -1974,6 +1980,11 @@ static WINAPI ULONG tt_EnumerateTraceGuidsEx(ULONG cls, void *in, ULONG in_size,
 static WINAPI ULONG tt_TraceSetInformation(ULONG64 h, int cls, void *info, ULONG len)
 {
     if (!info && len) return ERROR_INVALID_PARAMETER;
+    ULONG enable_flags_val = 0;
+    if (cls == 4 && info && len >= sizeof(ULONG)) {
+        if (!tt_mem_readable(info, sizeof(ULONG))) return ERROR_NOACCESS;
+        memcpy(&enable_flags_val, info, sizeof(ULONG));
+    }
     tt::ScopedLock lock(etw_lock);
     if (h) {
         TraceSession *s = find_session_by_handle_locked(h);
@@ -1985,7 +1996,7 @@ static WINAPI ULONG tt_TraceSetInformation(ULONG64 h, int cls, void *info, ULONG
             return ERROR_SUCCESS;
         case 4:  /* TraceSystemTraceEnableFlagsInfo */
             if (!info || len < sizeof(ULONG)) return ERROR_BAD_LENGTH;
-            memcpy(&s->enable_flags, info, sizeof(ULONG));
+            s->enable_flags = enable_flags_val;
             return ERROR_SUCCESS;
         default:
             return ERROR_NOT_SUPPORTED;
@@ -2270,9 +2281,14 @@ static WINAPI ULONG tt_QueryTraceProcessingHandle(ULONG64 h, ULONG cls, void *in
 
 static WINAPI ULONG tt_EventAccessControl(GUID *guid, ULONG op, void *sid, ULONG rights, BOOLEAN allow)
 {
-    if (!guid || !sid || op >= 4 || !tt_sec::sid_valid(sid)) return ERROR_INVALID_PARAMETER;
+    if (!guid || !sid || op >= 4) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_readable(guid, sizeof(GUID)) || !tt_mem_readable(sid, 8)) return ERROR_NOACCESS;
+    if (!tt_sec::sid_valid(sid)) return ERROR_INVALID_PARAMETER;
     DWORD slen = tt_sec::sid_len(sid);
+    if (!tt_mem_readable(sid, slen)) return ERROR_NOACCESS;
     if (slen > 0xFFFFu - 16u) return ERROR_INVALID_ACL;
+    GUID g = {};
+    memcpy(&g, guid, sizeof g);
     EtwAce ace;
     ace.type = (op == 1 || op == 3) ? 2 /* SYSTEM_AUDIT_ACE_TYPE */ : (allow ? 0 /* ALLOWED */ : 1 /* DENIED */);
     ace.flags = (op == 1 || op == 3) ? (allow ? 0x40 /* SUCCESSFUL_ACCESS_ACE_FLAG */ : 0x80 /* FAILED_ACCESS_ACE_FLAG */) : 0;
@@ -2282,11 +2298,11 @@ static WINAPI ULONG tt_EventAccessControl(GUID *guid, ULONG op, void *sid, ULONG
 
     tt::ScopedLock lock(etw_lock);
     EtwAclEntry *ent = nullptr;
-    for (auto &e : etw_acls) if (e.guid == *guid) { ent = &e; break; }
+    for (auto &e : etw_acls) if (e.guid == g) { ent = &e; break; }
     if (!ent) {
         etw_acls.push_back({});
         ent = &etw_acls.back();
-        ent->guid = *guid;
+        ent->guid = g;
         ent->has_dacl = false;
         ent->has_sacl = false;
     }
@@ -2327,13 +2343,19 @@ static WINAPI ULONG tt_EventAccessControl(GUID *guid, ULONG op, void *sid, ULONG
 static WINAPI ULONG tt_EventAccessQuery(GUID *guid, void *buf, ULONG *buf_size)
 {
     if (!buf_size) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(buf_size, sizeof *buf_size)) return ERROR_NOACCESS;
+    GUID g = {};
+    if (guid) {
+        if (!tt_mem_readable(guid, sizeof(GUID))) return ERROR_NOACCESS;
+        memcpy(&g, guid, sizeof g);
+    }
     std::vector<EtwAce> dacl_aces, sacl_aces;
     bool has_dacl = false, has_sacl = false;
     {
         tt::ScopedLock lock(etw_lock);
         if (guid) {
             for (const auto &e : etw_acls) {
-                if (e.guid == *guid) {
+                if (e.guid == g) {
                     has_dacl = e.has_dacl;
                     has_sacl = e.has_sacl;
                     dacl_aces = e.dacl;
@@ -2364,6 +2386,7 @@ static WINAPI ULONG tt_EventAccessQuery(GUID *guid, void *buf, ULONG *buf_size)
         *buf_size = (ULONG)sd.size();
         return ERROR_MORE_DATA;
     }
+    if (!tt_mem_writable(buf, sd.size())) return ERROR_NOACCESS;
     memcpy(buf, sd.data(), sd.size());
     *buf_size = (ULONG)sd.size();
     return ERROR_SUCCESS;
@@ -2372,9 +2395,12 @@ static WINAPI ULONG tt_EventAccessQuery(GUID *guid, void *buf, ULONG *buf_size)
 static WINAPI ULONG tt_EventAccessRemove(GUID *guid)
 {
     if (!guid) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_readable(guid, sizeof(GUID))) return ERROR_NOACCESS;
+    GUID g = {};
+    memcpy(&g, guid, sizeof g);
     tt::ScopedLock lock(etw_lock);
     for (auto it = etw_acls.begin(); it != etw_acls.end(); ++it) {
-        if (it->guid == *guid) { etw_acls.erase(it); break; }
+        if (it->guid == g) { etw_acls.erase(it); break; }
     }
     return ERROR_SUCCESS;
 }

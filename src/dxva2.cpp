@@ -968,13 +968,16 @@ static WINAPI BOOL tt_GetNumberOfPhysicalMonitorsFromHMONITOR(HMONITOR m, DWORD 
 static WINAPI BOOL tt_GetPhysicalMonitorsFromHMONITOR(HMONITOR m, DWORD size, PHYSICAL_MONITOR_ *out)
 {
     if (!out || size != 1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_mem_writable(out, sizeof *out)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (!valid_monitor(m)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    uintptr_t h = 0;
     {
         tt::ScopedLock l(phys_lock);
-        out->hPhysicalMonitor = (HANDLE)next_phys;
+        h = next_phys;
         phys_handles.push_back(next_phys);
         next_phys += 4;
     }
+    out->hPhysicalMonitor = (HANDLE)h;
     static const char desc[] = "Generic PnP Monitor";
     for (size_t i = 0; i < sizeof(desc); i++) out->szPhysicalMonitorDescription[i] = (WCHAR)desc[i];
     return TRUE;

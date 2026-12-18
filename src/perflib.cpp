@@ -208,7 +208,6 @@ std::vector<Query *> queries;
 
 static inline size_t align8(size_t n) { return (n + 7u) & ~(size_t)7u; }
 
-static size_t wlen(const WCHAR *s) { size_t n = 0; while (s[n]) n++; return n; }
 
 static bool u16_ieq(const std::u16string &a, const std::u16string &b)
 {
@@ -445,13 +444,18 @@ static void fill_perf_timestamps(PerfDataHeader &hdr)
 
 static WINAPI ULONG tt_PerfStartProviderEx(GUID *guid, PerfProviderContext *ctx, HANDLE *out)
 {
-    if (!guid || !ctx || !out || ctx->ContextSize < sizeof *ctx) return ERR_INVALID_PARAMETER;
+    if (!guid || !ctx || !out) return ERR_INVALID_PARAMETER;
+    if (!tt_mem_readable(guid, sizeof *guid) || !tt_mem_readable(ctx, sizeof *ctx) || !tt_mem_writable(out, sizeof *out))
+        return 998 /* ERROR_NOACCESS */;
+    if (ctx->ContextSize < sizeof *ctx) return ERR_INVALID_PARAMETER;
     Provider *p = new (std::nothrow) Provider();
     if (!p) return ERR_OUTOFMEMORY;
     p->magic = PROVIDER_MAGIC;
     p->guid = *guid;
-    tt::ScopedLock l(perf_lock);
-    providers.push_back(p);
+    {
+        tt::ScopedLock l(perf_lock);
+        providers.push_back(p);
+    }
     *out = (HANDLE)p;
     return 0;
 }
@@ -504,32 +508,38 @@ static WINAPI ULONG tt_PerfSetCounterSetInfo(HANDLE h, PerfCountersetInfo *tmpl,
 static WINAPI PerfCountersetInstance *tt_PerfCreateInstance(HANDLE h, const GUID *set, const WCHAR *name, ULONG id)
 {
     if (!h || !set || !name) { tt_set_last_error(ERR_INVALID_PARAMETER); return nullptr; }
+    size_t nl = 0;
+    if (!tt_mem_readable(set, sizeof *set) || !tt_safe_cwcsnlen(name, 0x10001u, &nl)) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return nullptr;
+    }
+    if (nl > 0x10000) { tt_set_last_error(ERR_INVALID_PARAMETER); return nullptr; }
+    GUID set_g = *set;
+    std::u16string name_copy((const char16_t *)name, nl);
     tt::ScopedLock l(perf_lock);
     Provider *p = provider_locked(h);
     if (!p) { tt_set_last_error(ERR_INVALID_PARAMETER); return nullptr; }
-    Counterset *s = set_locked(p, *set);
+    Counterset *s = set_locked(p, set_g);
     if (!s) { tt_set_last_error(ERR_NOT_FOUND); return nullptr; }
-    size_t nl = wlen(name);
     bool single = s->info.InstanceType == PERF_COUNTERSET_SINGLE_INSTANCE || s->info.InstanceType == PERF_COUNTERSET_SINGLE_AGGREGATE;
     for (PerfCountersetInstance *x : p->instances) {
-        if (!(x->CounterSetGuid == *set)) continue;
+        if (!(x->CounterSetGuid == set_g)) continue;
         const WCHAR *xn = (const WCHAR *)((BYTE *)x + x->InstanceNameOffset);
-        if (single || (x->InstanceId == id && x->InstanceNameSize == (nl + 1) * 2 && !memcmp(xn, name, nl * 2))) {
+        if (single || (x->InstanceId == id && x->InstanceNameSize == (nl + 1) * 2 && !memcmp(xn, name_copy.data(), nl * 2))) {
             tt_set_last_error(ERR_ALREADY_EXISTS);
             return nullptr;
         }
     }
-    if (nl > 0x10000) { tt_set_last_error(ERR_INVALID_PARAMETER); return nullptr; }
     size_t name_size = ((nl + 1) * 2 + 7) & ~(size_t)7;
     size_t total = sizeof(PerfCountersetInstance) + s->data_size + name_size;
     PerfCountersetInstance *i = (PerfCountersetInstance *)calloc(1, total);
     if (!i) { tt_set_last_error(ERR_OUTOFMEMORY); return nullptr; }
-    i->CounterSetGuid = *set;
+    i->CounterSetGuid = set_g;
     i->dwSize = (ULONG)total;
     i->InstanceId = id;
     i->InstanceNameOffset = (ULONG)(sizeof *i + s->data_size);
     i->InstanceNameSize = (ULONG)((nl + 1) * 2);
-    memcpy((BYTE *)i + i->InstanceNameOffset, name, (nl + 1) * 2);
+    memcpy((BYTE *)i + i->InstanceNameOffset, name_copy.c_str(), (nl + 1) * 2);
     p->instances.push_back(i);
     return i;
 }
@@ -546,13 +556,19 @@ static WINAPI ULONG tt_PerfDeleteInstance(HANDLE h, PerfCountersetInstance *inst
 static WINAPI PerfCountersetInstance *tt_PerfQueryInstance(HANDLE h, const GUID *set, const WCHAR *name, ULONG id)
 {
     if (!h || !set || !name) { tt_set_last_error(ERR_INVALID_PARAMETER); return nullptr; }
+    size_t nl = 0;
+    if (!tt_mem_readable(set, sizeof *set) || !tt_safe_cwcsnlen(name, 0x10001u, &nl)) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return nullptr;
+    }
+    GUID set_g = *set;
+    std::u16string name_copy((const char16_t *)name, nl);
     tt::ScopedLock l(perf_lock);
     Provider *p = provider_locked(h);
     if (!p) { tt_set_last_error(ERR_INVALID_PARAMETER); return nullptr; }
-    size_t nl = wlen(name);
     for (PerfCountersetInstance *x : p->instances)
-        if (x->CounterSetGuid == *set && x->InstanceId == id && x->InstanceNameSize == (nl + 1) * 2 &&
-            !memcmp((BYTE *)x + x->InstanceNameOffset, name, nl * 2)) return x;
+        if (x->CounterSetGuid == set_g && x->InstanceId == id && x->InstanceNameSize == (nl + 1) * 2 &&
+            !memcmp((BYTE *)x + x->InstanceNameOffset, name_copy.data(), nl * 2)) return x;
     tt_set_last_error(ERR_NOT_FOUND);
     return nullptr;
 }
@@ -600,13 +616,16 @@ static WINAPI ULONG tt_PerfDecrementULongLongCounterValue(HANDLE h, PerfCounters
 static WINAPI ULONG tt_PerfOpenQueryHandle(const WCHAR *szMachine, HANDLE *phQuery)
 {
     if (!phQuery) return ERR_INVALID_PARAMETER;
+    if (!tt_mem_writable(phQuery, sizeof *phQuery)) return 998 /* ERROR_NOACCESS */;
     *phQuery = nullptr;
     if (ULONG err = check_local_machine(szMachine)) return err;
     Query *q = new (std::nothrow) Query();
     if (!q) return ERR_OUTOFMEMORY;
     q->magic = QUERY_MAGIC;
-    tt::ScopedLock l(perf_lock);
-    queries.push_back(q);
+    {
+        tt::ScopedLock l(perf_lock);
+        queries.push_back(q);
+    }
     *phQuery = (HANDLE)q;
     return ERROR_SUCCESS;
 }

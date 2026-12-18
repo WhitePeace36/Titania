@@ -511,12 +511,13 @@ static WINAPI int tt_GetMenuStringW(HMENU h, UINT pos, LPWSTR buf, int n, UINT f
     MenuRef m = get_menu(h);
     if (!m) return menu_string_fail(buf, n, ERROR_INVALID_PARAMETER);
     std::u16string text;
+    bool found = false;
     {
         tt::ScopedLock l(menu_lock);
         item *i = find_item(m.get(), pos, flags & MF_BYPOSITION_);
-        if (!i) return menu_string_fail(buf, n, 1456 /* ERROR_MENU_ITEM_NOT_FOUND */);
-        text = i->text;
+        if (i) { found = true; text = i->text; }
     }
+    if (!found) return menu_string_fail(buf, n, 1456 /* ERROR_MENU_ITEM_NOT_FOUND */);
     int len = (int)text.size();
     if (!buf || n <= 0) return len;
     if (len > n - 1) len = n - 1;
@@ -2295,12 +2296,13 @@ static WINAPI int tt_GetMenuStringA(HMENU h, UINT pos, LPSTR buf, int n, UINT fl
     MenuRef m = get_menu(h);
     if (!m) return menu_string_fail(buf, n, ERROR_INVALID_PARAMETER);
     std::u16string text;
+    bool found = false;
     {
         tt::ScopedLock l(menu_lock);
         item *i = find_item(m.get(), pos, flags & MF_BYPOSITION_);
-        if (!i) return menu_string_fail(buf, n, 1456 /* ERROR_MENU_ITEM_NOT_FOUND */);
-        text = i->text;
+        if (i) { found = true; text = i->text; }
     }
+    if (!found) return menu_string_fail(buf, n, 1456 /* ERROR_MENU_ITEM_NOT_FOUND */);
     tt::A8 s((const WCHAR *)text.c_str());
     int len = (int)strlen(s.c_str());
     if (!buf || n <= 0) return len;

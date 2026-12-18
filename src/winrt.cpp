@@ -123,23 +123,34 @@ static void *new_cookie(void)
 }
 static WINAPI HRESULT tt_RoRegisterActivationFactories(HSTRING *ids, get_factory_t *fns, uint32_t n, void **cookie)
 {
-    if (!cookie) return E_POINTER;
+    if (!cookie || !tt_mem_writable(cookie, sizeof *cookie)) return E_POINTER;
     *cookie = nullptr;
     if (!n || !ids || !fns) return E_INVALIDARG;
-    for (uint32_t i = 0; i < n; i++) if (!ids[i] || !fns[i]) return E_INVALIDARG;
+    if (n > 65536u || !tt_mem_readable(ids, (size_t)n * sizeof(HSTRING)) || !tt_mem_readable(fns, (size_t)n * sizeof(get_factory_t)))
+        return E_INVALIDARG;
+    std::vector<std::u16string> names;
+    std::vector<get_factory_t> fn_copy(n);
+    names.reserve(n);
+    for (uint32_t i = 0; i < n; i++) {
+        if (!ids[i] || !fns[i]) return E_INVALIDARG;
+        names.push_back(hstring_u16(ids[i]));
+        fn_copy[i] = fns[i];
+    }
     long apt = tt_com_apartment();
     if (apt < 0) return (HRESULT)0x800401F0;   /* CO_E_NOTINITIALIZED */
-    tt::ScopedLock l(reg_lock);
-    if (!registered) {
-        registered = new (std::nothrow) std::vector<reg_factory>;
-        if (!registered) return E_OUTOFMEMORY;
+    void *c = nullptr;
+    {
+        tt::ScopedLock l(reg_lock);
+        if (!registered) {
+            registered = new (std::nothrow) std::vector<reg_factory>;
+            if (!registered) return E_OUTOFMEMORY;
+        }
+        for (uint32_t i = 0; i < n; i++) {
+            for (auto &r : *registered) if (r.name == names[i]) return (HRESULT)0x800401FC;   /* CO_E_OBJISREG: already registered */
+        }
+        c = new_cookie();
+        for (uint32_t i = 0; i < n; i++) registered->push_back({ std::move(names[i]), fn_copy[i], c, apt });
     }
-    for (uint32_t i = 0; i < n; i++) {
-        std::u16string name = hstring_u16(ids[i]);
-        for (auto &r : *registered) if (r.name == name) return (HRESULT)0x800401FC;   /* CO_E_OBJISREG: already registered */
-    }
-    void *c = new_cookie();
-    for (uint32_t i = 0; i < n; i++) registered->push_back({ hstring_u16(ids[i]), fns[i], c, apt });
     *cookie = c;
     return S_OK;
 }
@@ -377,22 +388,27 @@ static WINAPI HRESULT tt_RoGetApartmentIdentifier(uint64_t *id)
 static WINAPI HRESULT tt_RoRegisterForApartmentShutdown(IApartmentShutdown_ *cb, uint64_t *id, void **cookie)
 {
     if (!cb || !id || !cookie) return E_INVALIDARG;
+    if (!tt_mem_writable(id, sizeof *id) || !tt_mem_writable(cookie, sizeof *cookie)) return E_POINTER;
     long apt = tt_com_apartment();
     if (apt < 0) return (HRESULT)0x800401F0;
     void *c = new_cookie();
     cb->AddRef();
+    bool ok = false;
     {
         tt::ScopedLock l(reg_lock);
         if (!shutdowns) shutdowns = new (std::nothrow) std::vector<shutdown_reg>;
         if (shutdowns) {
             shutdowns->push_back({ cb, apt, c });
-            *id = apartment_id(apt);
-            *cookie = c;
-            return S_OK;
+            ok = true;
         }
     }
-    cb->Release();
-    return E_OUTOFMEMORY;
+    if (!ok) {
+        cb->Release();
+        return E_OUTOFMEMORY;
+    }
+    *id = apartment_id(apt);
+    *cookie = c;
+    return S_OK;
 }
 static WINAPI HRESULT tt_RoUnregisterForApartmentShutdown(void *cookie)
 {

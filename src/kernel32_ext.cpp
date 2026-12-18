@@ -1964,9 +1964,13 @@ static WINAPI BOOL tt_K32GetPerformanceInfo(PERFORMANCE_INFORMATION_ *pi, DWORD 
     static DWORD p, t, h; static int64_t at;   /* lk; kept for a second: overlays and performance HUDs poll this */
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
     int64_t now = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-    tt::ScopedLock l(lk);
-    if (!p || now - at >= 1000) { tt_visible_totals(&p, &t, &h); at = now; }
-    pi->ProcessCount = p; pi->ThreadCount = t; pi->HandleCount = h;
+    DWORD out_p = 0, out_t = 0, out_h = 0;
+    {
+        tt::ScopedLock l(lk);
+        if (!p || now - at >= 1000) { tt_visible_totals(&p, &t, &h); at = now; }
+        out_p = p; out_t = t; out_h = h;
+    }
+    pi->ProcessCount = out_p; pi->ThreadCount = out_t; pi->HandleCount = out_h;
     return TRUE;
 }
 /* EmptyWorkingSet is SetProcessWorkingSetSizeEx(-1, -1): the same handle and PROCESS_SET_QUOTA checks (rtl.cpp) */

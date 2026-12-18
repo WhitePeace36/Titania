@@ -742,13 +742,14 @@ static WINAPI MMRESULT tt_waveOutGetPosition(HANDLE h, MMTIME_ *t, UINT size)
 }
 static WINAPI MMRESULT tt_waveOutGetVolume(HANDLE h, DWORD *vol)
 {
-    if (!vol) return MMSYSERR_INVALPARAM;
+    if (!vol || !tt_mem_writable(vol, sizeof *vol)) return MMSYSERR_INVALPARAM;
     if ((ULONG_PTR)h == 0 || (ULONG_PTR)h == WAVE_MAPPER) { *vol = device_volume; return MMSYSERR_NOERROR; }
     WaveOutUse u(h);
     wave_out *w = u.get();
     if (!w) return MMSYSERR_BADDEVICEID;
-    tt::ScopedLock l(w->lock);
-    *vol = w->volume;
+    DWORD out = 0;
+    { tt::ScopedLock l(w->lock); out = w->volume; }
+    *vol = out;
     return MMSYSERR_NOERROR;
 }
 static WINAPI MMRESULT tt_waveOutSetVolume(HANDLE h, DWORD vol)

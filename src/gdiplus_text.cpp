@@ -272,11 +272,14 @@ static WINAPI GpStatus tt_GdipNewInstalledFontCollection(GpFontCollection **out)
 static WINAPI GpStatus tt_GdipNewPrivateFontCollection(GpFontCollection **out)
 {
     if (!gp_initialized()) return GdiplusNotInitialized;
-    if (!out) return InvalidParameter;
-    *out = new (std::nothrow) GpFontCollection();
-    if (!*out) return OutOfMemory;
-    tt::ScopedLock lk(family_mu);
-    live_private().push_back(*out);
+    if (!out || !tt_mem_writable(out, sizeof *out)) return InvalidParameter;
+    GpFontCollection *col = new (std::nothrow) GpFontCollection();
+    if (!col) return OutOfMemory;
+    {
+        tt::ScopedLock lk(family_mu);
+        live_private().push_back(col);
+    }
+    *out = col;
     return Ok;
 }
 static WINAPI GpStatus tt_GdipDeletePrivateFontCollection(GpFontCollection **c)
@@ -346,9 +349,10 @@ static WINAPI GpStatus tt_GdipPrivateAddMemoryFont(GpFontCollection *c, const vo
 }
 static WINAPI GpStatus tt_GdipGetFontCollectionFamilyCount(GpFontCollection *c, INT *n)
 {
-    if (!c || !n) return InvalidParameter;
-    tt::ScopedLock lk(c->mu);
-    *n = (INT)c->families.size();
+    if (!c || !n || !tt_mem_writable(n, sizeof *n)) return InvalidParameter;
+    INT cnt = 0;
+    { tt::ScopedLock lk(c->mu); cnt = (INT)c->families.size(); }
+    *n = cnt;
     return Ok;
 }
 static WINAPI GpStatus tt_GdipGetFontCollectionFamilyList(GpFontCollection *c, INT want, GpFontFamily **list, INT *found)

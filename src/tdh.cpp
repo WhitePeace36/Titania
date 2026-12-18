@@ -995,19 +995,26 @@ static WINAPI ULONG tt_TdhCreatePayloadFilter(const GUID *provider, const tdh_ev
 
 static WINAPI ULONG tt_TdhDeletePayloadFilter(void **filter)
 {
-    if (!filter || !*filter) return ERROR_INVALID_PARAMETER;
-    tt::ScopedLock lock(tdh_lock);
-    for (size_t i = 0; i < active_filters.size(); i++) {
-        if (active_filters[i] == *filter) {
-            TdhPayloadFilter *f = active_filters[i];
-            active_filters.erase(active_filters.begin() + i);
-            tt::kill_magic(f->magic);
-            delete f;
-            *filter = nullptr;
-            return ERROR_SUCCESS;
+    if (!filter || !tt_mem_writable(filter, sizeof *filter)) return ERROR_INVALID_PARAMETER;
+    void *target = *filter;
+    if (!target) return ERROR_INVALID_PARAMETER;
+    bool deleted = false;
+    {
+        tt::ScopedLock lock(tdh_lock);
+        for (size_t i = 0; i < active_filters.size(); i++) {
+            if (active_filters[i] == target) {
+                TdhPayloadFilter *f = active_filters[i];
+                active_filters.erase(active_filters.begin() + i);
+                tt::kill_magic(f->magic);
+                delete f;
+                deleted = true;
+                break;
+            }
         }
     }
-    return ERROR_INVALID_PARAMETER;
+    if (!deleted) return ERROR_INVALID_PARAMETER;
+    *filter = nullptr;
+    return ERROR_SUCCESS;
 }
 
 static WINAPI ULONG tt_TdhAggregatePayloadFilters(ULONG count, void **filters, BOOLEAN *match_all_flags,
@@ -1016,30 +1023,35 @@ static WINAPI ULONG tt_TdhAggregatePayloadFilters(ULONG count, void **filters, B
     (void)match_all_flags;
     constexpr ULONG MAX_AGGREGATE_FILTERS = 4096;
     if (!count || count > MAX_AGGREGATE_FILTERS || !filters || !out_desc) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_readable(filters, (size_t)count * sizeof(void *)) || !tt_mem_writable(out_desc, sizeof *out_desc))
+        return ERROR_INVALID_PARAMETER;
+    std::vector<void *> fps(count);
+    memcpy(fps.data(), filters, (size_t)count * sizeof(void *));
     uint64_t sz64 = 24ull + (uint64_t)count * 16ull;
     if (sz64 > 0x7FFFFFFFu) return ERROR_INVALID_PARAMETER;
     ULONG blob_sz = (ULONG)sz64;
 
-    tt::ScopedLock lock(tdh_lock);
-    GUID prov = {};
-    for (ULONG i = 0; i < count; i++) {
-        void *fp = nullptr;
-        memcpy(&fp, &filters[i], sizeof fp);
-        if (!filter_valid_locked(fp)) return ERROR_INVALID_PARAMETER;
-        const TdhPayloadFilter *f = (const TdhPayloadFilter *)fp;
-        if (i == 0) prov = f->provider;
-        else if (!(f->provider == prov)) return ERROR_INVALID_PARAMETER;
-    }
-    /* Allocate a serialized aggregated payload filter header (EVENT_FILTER_HEADER = 24 bytes + count) */
-    BYTE *blob = (BYTE *)calloc(1, blob_sz);
-    if (!blob) return ERROR_OUTOFMEMORY;
-    memcpy(blob + 16, &blob_sz, 4);
-    active_aggregates.push_back(blob);
-
     tdh_event_filter_descriptor d = {};
-    d.Ptr = (ULONGLONG)(uintptr_t)blob;
-    d.Size = blob_sz;
-    d.Type = EVENT_FILTER_TYPE_PAYLOAD;
+    {
+        tt::ScopedLock lock(tdh_lock);
+        GUID prov = {};
+        for (ULONG i = 0; i < count; i++) {
+            void *fp = fps[i];
+            if (!filter_valid_locked(fp)) return ERROR_INVALID_PARAMETER;
+            const TdhPayloadFilter *f = (const TdhPayloadFilter *)fp;
+            if (i == 0) prov = f->provider;
+            else if (!(f->provider == prov)) return ERROR_INVALID_PARAMETER;
+        }
+        /* Allocate a serialized aggregated payload filter header (EVENT_FILTER_HEADER = 24 bytes + count) */
+        BYTE *blob = (BYTE *)calloc(1, blob_sz);
+        if (!blob) return ERROR_OUTOFMEMORY;
+        memcpy(blob + 16, &blob_sz, 4);
+        active_aggregates.push_back(blob);
+
+        d.Ptr = (ULONGLONG)(uintptr_t)blob;
+        d.Size = blob_sz;
+        d.Type = EVENT_FILTER_TYPE_PAYLOAD;
+    }
     memcpy(out_desc, &d, sizeof d);
     return ERROR_SUCCESS;
 }
