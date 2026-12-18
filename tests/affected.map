@@ -4572,3 +4572,9 @@ src/ntdll_obj.cpp         ^wave_1243_conf_k32_ntdll\b
 src/ntdll_syscalls_ext.cpp ^wave_1243_conf_k32_ntdll\b
 src/ntdll_thread.cpp      ^wave_1243_conf_k32_ntdll\b
 src/ntdll_vm.cpp          ^wave_1243_conf_k32_ntdll\b
+# wave_1249_bo4_diag_hooks: BO4 TITANIA_DEBUG>=1 VM/VEH/NtContinue/exit diagnostics
+tests/wave_1249_bo4_diag_hooks.c ^wave_1249_bo4_diag_hooks\b
+src/kernel32_vm.cpp       ^wave_1249_bo4_diag_hooks\b
+src/seh.cpp               ^wave_1249_bo4_diag_hooks\b
+src/seh32.cpp             ^wave_1249_bo4_diag_hooks\b
+src/loader.cpp            ^wave_1249_bo4_diag_hooks\b

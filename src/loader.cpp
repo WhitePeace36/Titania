@@ -6148,7 +6148,7 @@ static void dump_caller_code(const void *addr)
 static void dump_stack_window(const char *label, uintptr_t sp)
 {
     if (sp < 0x10000u) return;
-    uint8_t sbuf[128];
+    uint8_t sbuf[32 * sizeof(uintptr_t)];
     size_t want = sizeof sbuf;
     size_t first = 0x1000u - (size_t)(sp & 0xFFFu);
     if (first > want) first = want;
@@ -6522,7 +6522,7 @@ void tt_trace_exit(const char *what, const void *caller, const void *h, unsigned
     tt_log("  stack scanned: %s, sp %p, %zu words\n", !nw ? "none (no program stack)" : w == trace_exit_off_teb ? "a copy from sp off the TEB's stack" : "the TEB's stack", (void *)sp, nw);
     bool off_teb_stack = (w == trace_exit_off_teb);
     bool forged_ra = !caller || (!tt_code_is_titania(caller) && !tt::with_module_by_addr(caller, [](tt_module *m) { return m != nullptr; }));
-    bool dump_diag = (code != 0) || off_teb_stack || forged_ra;
+    bool dump_diag = (code != 0) || off_teb_stack || forged_ra || !strcmp(what, "NtTerminateProcess");
     const void *top_addrs[4];
     size_t n_top = 0;
     const void *teb_top_addrs[4];
@@ -6617,15 +6617,22 @@ void tt_trace_exit(const char *what, const void *caller, const void *h, unsigned
     if (dump_diag) {
         if (nw) dump_stack_window(off_teb_stack ? "off-teb-sp" : "rsp", sp);
         if (off_teb_stack && teb_saved_sp) dump_stack_window("saved-teb-sp", teb_saved_sp);
-        if (n_top == 0 && caller && !tt_code_is_titania(caller)) {
-            bool builtin = tt::with_module_by_addr(caller, [](tt_module *m) { return m && m->builtin; });
-            if (!builtin) top_addrs[n_top++] = caller;
+        bool caller_dumped = false;
+        for (size_t i = 0; i < n_top; i++) {
+            if (top_addrs[i] == caller) caller_dumped = true;
+            dump_caller_code(top_addrs[i]);
         }
-        for (size_t i = 0; i < n_top; i++) dump_caller_code(top_addrs[i]);
         for (size_t i = 0; i < n_teb_top; i++) {
             bool dup = false;
             for (size_t j = 0; j < n_top; j++) if (top_addrs[j] == teb_top_addrs[i]) { dup = true; break; }
-            if (!dup) dump_caller_code(teb_top_addrs[i]);
+            if (!dup) {
+                if (teb_top_addrs[i] == caller) caller_dumped = true;
+                dump_caller_code(teb_top_addrs[i]);
+            }
+        }
+        if (!caller_dumped && caller && !tt_code_is_titania(caller)) {
+            bool builtin = tt::with_module_by_addr(caller, [](tt_module *m) { return m && m->builtin; });
+            if (!builtin) dump_caller_code(caller);
         }
     }
     if (relay) { tt_relay_dump(80); tt_relay_dump_all(40); }

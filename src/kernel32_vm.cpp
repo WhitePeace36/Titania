@@ -3195,6 +3195,13 @@ static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz,
     if (!is_private || !tt_thread_has_teb()) return;
     uintptr_t lo = TEB_FIELD(uintptr_t, TEB_StackLimit), hi = TEB_FIELD(uintptr_t, TEB_StackBase);
     uintptr_t sp = (uintptr_t)__builtin_frame_address(0) & ~(uintptr_t)(sizeof(void *) - 1);
+#ifdef __x86_64__
+    extern __attribute__((visibility("hidden"))) __thread uintptr_t tt_sud_last_guest_rsp __attribute__((tls_model("local-exec")));
+    if (tt_syscall_on_stack(sp)) {
+        uintptr_t gsp = tt_sud_last_guest_rsp & ~(uintptr_t)(sizeof(void *) - 1);
+        if (gsp && !tt_syscall_on_stack(gsp)) sp = gsp;
+    }
+#endif
     if (!lo || hi <= lo) return;
     const size_t MAX_SCAN = 65536;
     uintptr_t start = (sp >= lo && sp < hi) ? sp : (hi - lo > MAX_SCAN ? hi - MAX_SCAN : lo);
@@ -3246,26 +3253,42 @@ static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz,
     };
     add_pc(caller);
     for (int i = 0; i < found && npcs < 4; i++) add_pc(frame_pcs[i]);
-    for (int i = 0; i < npcs; i++) {
-        uintptr_t pc = (uintptr_t)pcs[i];
-        uintptr_t base = pc >= 0x40 ? pc - 0x40 : 0;
-        unsigned char code[96];
-        size_t want = sizeof code;
-        struct iovec lv = { code, want }, rv = { (void *)base, want };
-        ssize_t got = process_vm_readv(getpid(), &lv, 1, &rv, 1, 0);
-        if (got <= 0 && (base & ~(uintptr_t)0xFFF) != (pc & ~(uintptr_t)0xFFF)) {
-            base = pc & ~(uintptr_t)0xFFF;
-            want = (size_t)(pc - base) + 0x20;
-            if (want > sizeof code) want = sizeof code;
-            lv = { code, want }; rv = { (void *)base, want };
-            got = process_vm_readv(getpid(), &lv, 1, &rv, 1, 0);
-        }
-        if (got > 0) {
-            char hex[96 * 2 + 1], nm[96];
-            for (ssize_t k = 0; k < got; k++) snprintf(hex + k * 2, 3, "%02x", code[k]);
-            hex[got * 2] = 0;
-            tt_code_name(pcs[i], nm, sizeof nm);
-            tt_log("  vp code[%d] %s [-0x%zx..+0x%zx]: %s\n", i, nm, (size_t)(pc - base), (size_t)(got > (ssize_t)(pc - base) ? got - (pc - base) : 0), hex);
+    static uint32_t vp_code_n;
+    if (npcs && __atomic_load_n(&vp_code_n, __ATOMIC_RELAXED) < 16u &&
+        __atomic_fetch_add(&vp_code_n, 1u, __ATOMIC_RELAXED) < 16u) {
+        static const char hx[] = "0123456789abcdef";
+        for (int i = 0; i < npcs; i++) {
+            uintptr_t pc = (uintptr_t)pcs[i];
+            uintptr_t start_c = pc >= 0x80u ? pc - 0x80u : 0;
+            uintptr_t end_c = (UINTPTR_MAX - pc >= 0x40u) ? pc + 0x40u : UINTPTR_MAX;
+            size_t want = (size_t)(end_c - start_c);
+            if (want > 0xC0u) want = 0xC0u;
+            unsigned char code[0xC0];
+            size_t first = 0x1000u - (size_t)(start_c & 0xFFFu);
+            if (first > want) first = want;
+            size_t second = want - first;
+            struct iovec lv0 = { code, first }, rv0 = { (void *)start_c, first };
+            ssize_t g0 = process_vm_readv(getpid(), &lv0, 1, &rv0, 1, 0);
+            uintptr_t base = start_c;
+            size_t got = g0 > 0 ? (size_t)g0 : 0;
+            if (got == first && second) {
+                struct iovec lv1 = { code + first, second }, rv1 = { (void *)(start_c + first), second };
+                ssize_t g1 = process_vm_readv(getpid(), &lv1, 1, &rv1, 1, 0);
+                if (g1 > 0) got += (size_t)g1;
+            } else if (!got && second) {
+                struct iovec lv1 = { code, second }, rv1 = { (void *)(start_c + first), second };
+                ssize_t g1 = process_vm_readv(getpid(), &lv1, 1, &rv1, 1, 0);
+                if (g1 > 0) { got = (size_t)g1; base = start_c + first; }
+            }
+            if (got) {
+                char hex[0xC0 * 2 + 1], nm[96];
+                for (size_t k = 0; k < got; k++) { hex[k * 2] = hx[code[k] >> 4]; hex[k * 2 + 1] = hx[code[k] & 0xF]; }
+                hex[got * 2] = '\0';
+                tt_code_name(pcs[i], nm, sizeof nm);
+                size_t pre = pc >= base ? (size_t)(pc - base) : 0;
+                size_t post = (pc >= base && got > pre) ? got - pre : 0;
+                tt_log("  vp code[%d] %s [-0x%zx..+0x%zx]: %s\n", i, nm, pre, post, hex);
+            }
         }
     }
     uintptr_t sw[16];
@@ -3278,26 +3301,35 @@ static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz,
             lp += (size_t)snprintf(line + lp, sizeof line - lp, " %p", (void *)sw[k]);
         tt_log("  vp sp[%p]:%s\n", (void *)start, line);
     }
-    if (tt_debug >= 2 && !(old_prot & 0xF0u) && (prot & 0xF0u) && !(prot & 0x100u)) {
+    if ((tt_debug >= 1 || tt_trace_syscalls) && !(old_prot & 0xF0u) && (prot & 0xF0u) && !(prot & 0x100u)) {
         static uint32_t vp_buf_n;
-        if (__atomic_fetch_add(&vp_buf_n, 1u, __ATOMIC_RELAXED) < 16u) {
-            uint8_t hbuf[0x200];
-            uintptr_t ba = (uintptr_t)addr;
-            size_t want = sizeof hbuf;
-            size_t first = 0x1000u - (size_t)(ba & 0xFFFu);
-            if (first > want) first = want;
-            size_t second = want - first;
-            struct iovec bl0 = { hbuf, first }, br0 = { (void *)ba, first };
-            ssize_t g0 = process_vm_readv(getpid(), &bl0, 1, &br0, 1, 0);
-            size_t got = g0 > 0 ? (size_t)g0 : 0;
-            if (got == first && second) {
-                struct iovec bl1 = { hbuf + first, second }, br1 = { (void *)(ba + first), second };
-                ssize_t g1 = process_vm_readv(getpid(), &bl1, 1, &br1, 1, 0);
-                if (g1 > 0) got += (size_t)g1;
-            }
-            if (got) {
+        if (__atomic_load_n(&vp_buf_n, __ATOMIC_RELAXED) < 16u &&
+            __atomic_fetch_add(&vp_buf_n, 1u, __ATOMIC_RELAXED) < 16u) {
+            auto dump_vp_slice = [](const char *tag, uintptr_t sa, size_t want, size_t off_in_vp) {
+                uint8_t hbuf[0x200];
+                if (!want) return;
+                if (want > sizeof hbuf) want = sizeof hbuf;
+                size_t first = 0x1000u - (size_t)(sa & 0xFFFu);
+                if (first > want) first = want;
+                size_t second = want - first;
+                struct iovec bl0 = { hbuf, first }, br0 = { (void *)sa, first };
+                ssize_t g0 = process_vm_readv(getpid(), &bl0, 1, &br0, 1, 0);
+                size_t got = g0 > 0 ? (size_t)g0 : 0;
+                uintptr_t dump_base = sa;
+                size_t dump_off = off_in_vp;
+                if (got == first && second) {
+                    struct iovec bl1 = { hbuf + first, second }, br1 = { (void *)(sa + first), second };
+                    ssize_t g1 = process_vm_readv(getpid(), &bl1, 1, &br1, 1, 0);
+                    if (g1 > 0) got += (size_t)g1;
+                } else if (!got && second) {
+                    struct iovec bl1 = { hbuf, second }, br1 = { (void *)(sa + first), second };
+                    ssize_t g1 = process_vm_readv(getpid(), &bl1, 1, &br1, 1, 0);
+                    if (g1 > 0) { got = (size_t)g1; dump_base = sa + first; dump_off = off_in_vp + first; }
+                }
+                if (!got) return;
                 static const char hx[] = "0123456789abcdef";
-                tt_log("  vp buf %p [+0..+0x%zx]:\n", addr, got);
+                if (dump_off == 0) tt_log("  %s %p [+0..+0x%zx]:\n", tag, (void *)dump_base, got);
+                else tt_log("  %s %p [+0x%zx..+0x%zx]:\n", tag, (void *)dump_base, dump_off, dump_off + got);
                 for (size_t off = 0; off < got; off += 32) {
                     size_t n = got - off < 32 ? got - off : 32;
                     char row[65];
@@ -3306,8 +3338,16 @@ static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz,
                         row[k * 2 + 1] = hx[hbuf[off + k] & 0xF];
                     }
                     row[n * 2] = '\0';
-                    tt_log("    0x%lx: %s\n", (unsigned long)(ba + off), row);
+                    tt_log("    0x%lx: %s\n", (unsigned long)(dump_base + off), row);
                 }
+            };
+            uintptr_t ba = (uintptr_t)addr;
+            size_t head_len = (size_t)sz < 0x200u ? (size_t)sz : 0x200u;
+            dump_vp_slice("vp buf", ba, head_len, 0);
+            if ((size_t)sz > 0x200u) {
+                size_t tail_len = ((size_t)sz - 0x200u) < 0x200u ? ((size_t)sz - 0x200u) : 0x200u;
+                size_t tail_off = (size_t)sz - tail_len;
+                dump_vp_slice("vp tail", ba + tail_off, tail_len, tail_off);
             }
         }
     }
@@ -3417,7 +3457,7 @@ static NTSTATUS tt_virtual_protect_nt_impl(void *addr, SIZE_T size, DWORD prot, 
             hnoacc_add_locked(lo_a, hi_a);
         }
         mem_lock_leave();
-        if (__builtin_expect((tt_debug >= 2 || tt_trace_syscalls) && caller && (np & 0xF0) && !(cur & 0xF0), 0))
+        if (__builtin_expect((tt_debug >= 1 || tt_trace_syscalls) && caller && (np & 0xF0) && !(cur & 0xF0), 0))
             trace_vp_exec(addr, size, cur, np, caller, true);
         if (probe_user) tt_protect_put_out(old, &cur, sizeof cur, a, len, guard ? (np | 0x100u) : np);   /* probed up front; never on a fresh guard */
         else *old = cur;
@@ -3494,7 +3534,7 @@ static NTSTATUS tt_virtual_protect_nt_impl(void *addr, SIZE_T size, DWORD prot, 
     region_ensure_slack_locked();
     mem_lock_leave();
     if (__builtin_expect((prot & 0xCC) != 0, 0)) tt_note_ntdll_write(a, len);
-    if (__builtin_expect((tt_debug >= 2 || tt_trace_syscalls) && caller && (prot & 0xF0) && !(old_prot & 0xF0), 0))
+    if (__builtin_expect((tt_debug >= 1 || tt_trace_syscalls) && caller && (prot & 0xF0) && !(old_prot & 0xF0), 0))
         trace_vp_exec(addr, size, old_prot, prot, caller, rtype == MEM_PRIVATE);
     if (probe_user) tt_protect_put_out(old, &old_prot, sizeof old_prot, a, len, prot);   /* (as above) */
     else *old = old_prot;

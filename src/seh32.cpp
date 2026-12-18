@@ -171,6 +171,33 @@ static ULONG remove_veh(veh *head, void *h)
     pthread_rwlock_unlock(&veh_lock);
     return 0;
 }
+static __attribute__((noinline, cold)) void trace_veh_pre32(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, const void *fn)
+{
+    DWORD code = rec ? rec->ExceptionCode : 0;
+    if (code == 0xC0000096u || code == 0xC000001Du) {
+        static uint32_t rare_n;
+        if (__atomic_load_n(&rare_n, __ATOMIC_RELAXED) >= 64u ||
+            __atomic_fetch_add(&rare_n, 1u, __ATOMIC_RELAXED) >= 64u) return;
+    } else {
+        if (code == 0x80000003u || code == 0x406D1388u || code == 0x40010006u || code == 0x4001000Au) return;
+        static uint32_t gen_n;
+        if (__atomic_load_n(&gen_n, __ATOMIC_RELAXED) >= 32u ||
+            __atomic_fetch_add(&gen_n, 1u, __ATOMIC_RELAXED) >= 32u) return;
+    }
+    extern void tt_code_name(const void *pc, char *out, size_t n);
+    uintptr_t pc = ctx ? (uintptr_t)ctx->Eip : (rec ? (uintptr_t)rec->ExceptionAddress : 0);
+    char hnm[96], pcnm[96];
+    tt_code_name(fn, hnm, sizeof hnm);
+    tt_code_name((const void *)pc, pcnm, sizeof pcnm);
+    uint8_t ibuf[32];
+    size_t got = tt_seh_safe_read_partial(pc, ibuf, sizeof ibuf);
+    static const char hx[] = "0123456789abcdef";
+    char hex[32 * 2 + 1];
+    for (size_t k = 0; k < got; k++) { hex[k * 2] = hx[ibuf[k] >> 4]; hex[k * 2 + 1] = hx[ibuf[k] & 0xF]; }
+    hex[got * 2] = '\0';
+    tt_log("VEH-pre code=0x%x pc=%p fn=%p (%s) at=%s bytes[%zu]=%s\n",
+           (unsigned)code, (const void *)pc, fn, hnm, pcnm, got, hex);
+}
 static LONG call_veh(veh *head, EXCEPTION_RECORD *rec, CONTEXT *ctx, void **handled_fn_out = nullptr)
 {
     if (__atomic_load_n(&head->flink, __ATOMIC_ACQUIRE) == head) return 0;
@@ -230,6 +257,8 @@ static LONG call_veh(veh *head, EXCEPTION_RECORD *rec, CONTEXT *ctx, void **hand
         bool pushed = veh_calls.push(vsp, head, cur, snap[i].id);
         if (fn) {
             last_fn = (void *)fn;
+            if (__builtin_expect(tt_debug >= 1 && head == &veh_list, 0))
+                trace_veh_pre32(rec, ctx, (const void *)fn);
             if (fn(&ep) == -1) r = -1;
         }
         veh_calls.leave(vsp, pushed, head, cur, snap[i].id);
@@ -1751,12 +1780,34 @@ static WINAPI void tt_RaiseFailFastException(EXCEPTION_RECORD *r, CONTEXT *c, DW
 
 /* NtContinue: the thread resumes with ctx; alert: deliver queued user APCs first, as NtTestAlert.
  * Programs call it directly via ntdll!NtContinue/ZwContinue or through WOW64 syscall 0x43 (syscall.cpp). */
+static __attribute__((noinline, cold)) void trace_veh_ntcontinue32(const CONTEXT *ctx)
+{
+    static uint32_t cont_n;
+    if (__atomic_load_n(&cont_n, __ATOMIC_RELAXED) >= 64u ||
+        __atomic_fetch_add(&cont_n, 1u, __ATOMIC_RELAXED) >= 64u) return;
+    extern void tt_code_name(const void *pc, char *out, size_t n);
+    uintptr_t eip = (uintptr_t)ctx->Eip;
+    char nm[96];
+    tt_code_name((const void *)eip, nm, sizeof nm);
+    uint8_t cbuf[64];
+    size_t got = tt_seh_safe_read_partial(eip, cbuf, sizeof cbuf);
+    static const char hx[] = "0123456789abcdef";
+    char hex[64 * 2 + 1];
+    for (size_t k = 0; k < got; k++) { hex[k * 2] = hx[cbuf[k] >> 4]; hex[k * 2 + 1] = hx[cbuf[k] & 0xF]; }
+    hex[got * 2] = '\0';
+    tt_log("VEH-NtContinue eip=%p (%s) esp=%p eax=0x%x ecx=0x%x edx=0x%x ebx=0x%x code[%zu]=%s\n",
+           (const void *)eip, nm, (const void *)(uintptr_t)ctx->Esp,
+           (unsigned)ctx->Eax, (unsigned)ctx->Ecx,
+           (unsigned)ctx->Edx, (unsigned)ctx->Ebx, got, hex);
+}
 static NTSTATUS nt_continue_impl(CONTEXT *ctx, bool test_alert, bool deliver_apc)
 {
     alignas(16) CONTEXT local_ctx;
     memcpy(&local_ctx, ctx, sizeof local_ctx);
     if (test_alert) { typedef NTSTATUS (WINAPI *test_t)(void); if (test_t t = (test_t)tt_builtin_lookup("ntdll", "NtTestAlert")) t(); }
     else if (deliver_apc) tt_run_apcs();
+    if (__builtin_expect(tt_debug >= 1 && veh_calls.n > 0, 0))
+        trace_veh_ntcontinue32(&local_ctx);
     restore_context(&local_ctx, nullptr, ctx);   /* (the XSTATE part: behind the program's context) */
 }
 extern "C" WINAPI NTSTATUS tt_NtContinue(CONTEXT *ctx, BOOLEAN alert)

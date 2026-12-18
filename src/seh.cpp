@@ -1476,6 +1476,33 @@ static WINAPI LONG tt_UnhandledExceptionFilter(EXCEPTION_POINTERS *ep)
  * pass so concurrent VEH threads never serialize and the common 1-handler case takes one rdlock + zero
  * unlock-path locks (lock-free CAS in veh_drop_ref). Unlinks only when refs drops to 0 under wrlock
  * (matching Win11 RtlpRemoveVectoredHandler); removed guards against double-remove stealing a live ref. */
+static __attribute__((noinline, cold)) void trace_veh_pre(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, const void *fn)
+{
+    DWORD code = rec ? rec->ExceptionCode : 0;
+    if (code == 0xC0000096u || code == 0xC000001Du) {
+        static uint32_t rare_n;
+        if (__atomic_load_n(&rare_n, __ATOMIC_RELAXED) >= 64u ||
+            __atomic_fetch_add(&rare_n, 1u, __ATOMIC_RELAXED) >= 64u) return;
+    } else {
+        if (code == 0x80000003u || code == 0x406D1388u || code == 0x40010006u || code == 0x4001000Au) return;
+        static uint32_t gen_n;
+        if (__atomic_load_n(&gen_n, __ATOMIC_RELAXED) >= 32u ||
+            __atomic_fetch_add(&gen_n, 1u, __ATOMIC_RELAXED) >= 32u) return;
+    }
+    extern void tt_code_name(const void *pc, char *out, size_t n);
+    uintptr_t pc = ctx ? (uintptr_t)ctx->Rip : (rec ? (uintptr_t)rec->ExceptionAddress : 0);
+    char hnm[96], pcnm[96];
+    tt_code_name(fn, hnm, sizeof hnm);
+    tt_code_name((const void *)pc, pcnm, sizeof pcnm);
+    uint8_t ibuf[32];
+    size_t got = tt_seh_safe_read_partial(pc, ibuf, sizeof ibuf);
+    static const char hx[] = "0123456789abcdef";
+    char hex[32 * 2 + 1];
+    for (size_t k = 0; k < got; k++) { hex[k * 2] = hx[ibuf[k] >> 4]; hex[k * 2 + 1] = hx[ibuf[k] & 0xF]; }
+    hex[got * 2] = '\0';
+    tt_log("VEH-pre code=0x%x pc=%p fn=%p (%s) at=%s bytes[%zu]=%s\n",
+           (unsigned)code, (const void *)pc, fn, hnm, pcnm, got, hex);
+}
 static __attribute__((noinline)) LONG call_veh(veh *head, EXCEPTION_RECORD *rec, CONTEXT *ctx, void **handled_fn_out = nullptr)
 {
     if (__atomic_load_n(&head->flink, __ATOMIC_ACQUIRE) == head) return 0;
@@ -1548,6 +1575,8 @@ static __attribute__((noinline)) LONG call_veh(veh *head, EXCEPTION_RECORD *rec,
         tt_unix_call_pause(ucall_slot, (uintptr_t)ucall_slot);
         if (fn) {
             last_fn = (void *)fn;
+            if (__builtin_expect(tt_debug >= 1 && head == &veh_list, 0))
+                trace_veh_pre(rec, ctx, (const void *)fn);
             if (((tramp && kued_ret_slot) ? tramp(fn, &ep, kued_ret_slot) : fn(&ep)) == -1) r = -1;
         }
         tt_unix_call_unpause(ucall_slot);
@@ -4373,6 +4402,26 @@ static WINAPI void __attribute__((noreturn)) tt_RtlExitUserThread(DWORD code)
  * kernel's probe of the record answers. */
 extern WINAPI CONTEXT *tt_instr_ldr_continue(const CONTEXT *ctx, uintptr_t cur_sp, int ddepth);   /* instrcb.cpp */
 extern "C" __attribute__((visibility("hidden"))) WINAPI NTSTATUS tt_NtContinue(CONTEXT *ctx, BOOLEAN alert);   /* (instrcb.cpp) */
+static __attribute__((noinline, cold)) void trace_veh_ntcontinue(const CONTEXT *ctx)
+{
+    static uint32_t cont_n;
+    if (__atomic_load_n(&cont_n, __ATOMIC_RELAXED) >= 64u ||
+        __atomic_fetch_add(&cont_n, 1u, __ATOMIC_RELAXED) >= 64u) return;
+    extern void tt_code_name(const void *pc, char *out, size_t n);
+    uintptr_t rip = (uintptr_t)ctx->Rip;
+    char nm[96];
+    tt_code_name((const void *)rip, nm, sizeof nm);
+    uint8_t cbuf[64];
+    size_t got = tt_seh_safe_read_partial(rip, cbuf, sizeof cbuf);
+    static const char hx[] = "0123456789abcdef";
+    char hex[64 * 2 + 1];
+    for (size_t k = 0; k < got; k++) { hex[k * 2] = hx[cbuf[k] >> 4]; hex[k * 2 + 1] = hx[cbuf[k] & 0xF]; }
+    hex[got * 2] = '\0';
+    tt_log("VEH-NtContinue rip=%p (%s) rsp=%p rax=0x%llx rcx=0x%llx rdx=0x%llx rbx=0x%llx code[%zu]=%s\n",
+           (const void *)rip, nm, (const void *)(uintptr_t)ctx->Rsp,
+           (unsigned long long)ctx->Rax, (unsigned long long)ctx->Rcx,
+           (unsigned long long)ctx->Rdx, (unsigned long long)ctx->Rbx, got, hex);
+}
 static NTSTATUS nt_continue_impl(CONTEXT *ctx, bool test_alert, bool deliver_apc, uintptr_t cur_sp)
 {
     NTSTATUS pst = 0;
@@ -4388,6 +4437,8 @@ static NTSTATUS nt_continue_impl(CONTEXT *ctx, bool test_alert, bool deliver_apc
     if (test_alert) { typedef NTSTATUS (WINAPI *test_t)(void); if (test_t t = (test_t)tt_builtin_lookup("ntdll", "NtTestAlert")) t(); }
     else if (deliver_apc) tt_run_apcs();
     nt_continue_apc_ctx = prev_apc_ctx;
+    if (__builtin_expect(tt_debug >= 1 && veh_calls.n > 0, 0))
+        trace_veh_ntcontinue(&local_ctx);
     restore_context(&local_ctx, NULL, false, ymmh);
 }
 extern "C" WINAPI NTSTATUS tt_NtContinue(CONTEXT *ctx, BOOLEAN alert)
