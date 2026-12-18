@@ -255,6 +255,7 @@ bool tt_dir_is_empty(const char *path)
  * that does not share delete blocks it (ERROR_SHARING_VIOLATION), the name goes at once */
 extern DWORD tt_share_delete_path(const char *path, bool dir);
 extern bool tt_drive_root_path(const char *u);
+extern void tt_reparse_raw_del(dev_t dev, ino_t ino);
 /* w names a drive root (u: its unix path): never deleted, as on Windows (ERROR_ACCESS_DENIED), so a drive's
  * dosdevices link stays. Through Z:\ the host path of a dosdevices link is a link like any other (not Z:\ itself). */
 static bool drive_root_refused(const char *w, const char *u)
@@ -267,15 +268,15 @@ static BOOL delete_path(const char *w, const char *u, bool dir)
 {
     if (!u || !*u) { tt_set_last_error(name_error(w, ERROR_PATH_NOT_FOUND)); return FALSE; }
     if (drive_root_refused(w, u)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
-    if (!dir) {
-        struct stat st;
-        if (!lstat(u, &st) && S_ISREG(st.st_mode) && (attrs_from_stat(&st, u) & FILE_ATTRIBUTE_READONLY)) {
-            tt_set_last_error(ERROR_ACCESS_DENIED);
-            return FALSE;
-        }
+    struct stat del_st{};
+    bool has_del_st = !lstat(u, &del_st);
+    if (!dir && has_del_st && S_ISREG(del_st.st_mode) && (attrs_from_stat(&del_st, u) & FILE_ATTRIBUTE_READONLY)) {
+        tt_set_last_error(ERROR_ACCESS_DENIED);
+        return FALSE;
     }
     DWORD e = tt_share_delete_path(u, dir);
     if (e) { tt_set_last_error(name_error(w, e)); return FALSE; }
+    if (has_del_st) tt_reparse_raw_del(del_st.st_dev, del_st.st_ino);
     return TRUE;
 }
 /* a device name ("C:\\dir\\nul", "CON", "lpt1"; tt_path_device) in a call that changes the namespace: it names the
@@ -427,6 +428,8 @@ static WINAPI BOOL u8_CreateDirectory(LPCSTR p, void *sa)
     BOOL r = mkdir(u, 0755) == 0;
     if (!r) tt_set_last_error(errno == EEXIST ? ERROR_ALREADY_EXISTS : errno == ENOENT ? ERROR_PATH_NOT_FOUND : tt_errno_to_win(errno));
     else {
+        struct stat nst{};
+        if (!lstat(u, &nst)) tt_reparse_raw_del(nst.st_dev, nst.st_ino);
         tt_dir_created(u, sa);   /* the directory keeps what its descriptor says */
         if (sd_denies_dir_write(sa)) chmod(u, 0555);
         tt_dirwatch_flush();
@@ -1351,7 +1354,41 @@ static __attribute__((noinline)) bool volume_root(LPCWSTR r, int *drive)
             tt_set_last_error(123 /* ERROR_INVALID_NAME */);
             return false;
         }
-        char *u = tt_w2u(p, -1); char *ux = tt_win_to_unix(u); free(u);
+        extern std::string tt_resolve_mount_path(const WCHAR *mount);
+        extern bool tt_lookup_custom_vol_mount(const char *mount_path, std::string &vol_out);
+        std::string rp = tt_resolve_mount_path(p);
+        if (!rp.empty()) {
+            /* Follow final symlink component(s) for GetVolumeInformation (e.g. symlink -> mount point). */
+            for (int hops = 0; hops < 16; hops++) {
+                std::string vol;
+                if (tt_lookup_custom_vol_mount(rp.c_str(), vol)) {
+                    size_t b = vol.find('{'), e = vol.find('}');
+                    char l = b != std::string::npos && e != std::string::npos && e > b ? tt_fp::volume_letter(vol.substr(b, e - b + 1)) : 0;
+                    if (l && drive_present(l - 'A')) { *drive = l - 'A'; return true; }
+                    tt_set_last_error(ERROR_PATH_NOT_FOUND);
+                    return false;
+                }
+                if (rp.size() == 3 && isalpha((unsigned char)rp[0]) && rp[1] == ':' && rp[2] == '\\') {
+                    int nd = (rp[0] | 0x20) - 'a';
+                    if (drive_present(nd)) { *drive = nd; return true; }
+                    tt_set_last_error(ERROR_PATH_NOT_FOUND);
+                    return false;
+                }
+                char *lu = tt_win_to_unix(rp.substr(0, rp.size() - 1).c_str());
+                char lt[PATH_MAX];
+                ssize_t ln = lu ? readlink(lu, lt, sizeof lt - 1) : -1;
+                if (ln <= 0) { free(lu); break; }
+                lt[ln] = 0;
+                std::string abs = lt[0] == '/' ? std::string(lt) : std::string(lu).substr(0, std::string(lu).rfind('/') + 1) + lt;
+                free(lu);
+                char *lw = tt_unix_to_win(abs.c_str());
+                if (!lw) break;
+                rp = lw; free(lw);
+                if (!rp.empty() && rp.back() != '\\') rp += '\\';
+            }
+        }
+        char *u = rp.empty() ? tt_w2u(p, -1) : strdup(rp.c_str());
+        char *ux = tt_win_to_unix(u); free(u);
         struct stat st;
         bool exists = ux && !stat(ux, &st);
         DWORD err = exists ? 144u /* ERROR_DIR_NOT_ROOT */ : ERROR_PATH_NOT_FOUND;

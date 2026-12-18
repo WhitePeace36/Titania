@@ -359,9 +359,13 @@ struct DosDevEntry {
     std::vector<std::string> targets;
 };
 
+struct VolMountEntry {
+    std::string orig_mp;
+    std::string vol_name;
+};
 static pthread_mutex_t g_dosdev_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<std::string, DosDevEntry> g_dosdev_map;
-static std::unordered_map<std::string, std::string> g_vol_mounts;
+static std::unordered_map<std::string, VolMountEntry> g_vol_mounts;
 static std::unordered_map<std::string, std::u16string> g_vol_labels;
 
 static BOOL define_dos_device_impl(DWORD flags, const std::u16string &dev_w, const std::u16string *tgt_w)
@@ -461,8 +465,42 @@ static BOOL set_volume_mount_point_impl(const std::u16string &mp_w, const std::u
         tt_set_last_error(ERROR_PATH_NOT_FOUND);
         return FALSE;
     }
+    /* Create a real IO_REPARSE_TAG_MOUNT_POINT reparse point on the directory (Win11 parity). */
+    typedef HANDLE (WINAPI *cfw_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
+    typedef BOOL (WINAPI *dioc_t)(HANDLE, DWORD, void *, DWORD, void *, DWORD, DWORD *, void *);
+    typedef BOOL (WINAPI *ch_t)(HANDLE);
+    static cfw_t pCFW = (cfw_t)tt_builtin_lookup("kernel32", "CreateFileW");
+    static dioc_t pDIOC = (dioc_t)tt_builtin_lookup("kernel32", "DeviceIoControl");
+    static ch_t pCH = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
+    if (pCFW && pDIOC && pCH) {
+        std::u16string dir_w = mp_w;
+        if (dir_w.size() > 3 && dir_w.back() == u'\\') dir_w.pop_back();
+        HANDLE h = pCFW((const WCHAR *)dir_w.c_str(), 0x40000000u /* GENERIC_WRITE */, 7, nullptr,
+                        3 /* OPEN_EXISTING */, 0x02200000u /* BACKUP_SEMANTICS | OPEN_REPARSE_POINT */, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return FALSE;
+        std::u16string nt_vol = vn_w;
+        if (nt_vol.size() >= 2 && nt_vol[0] == u'\\' && nt_vol[1] == u'\\') nt_vol[1] = u'?';
+        uint16_t sl = (uint16_t)(nt_vol.size() * 2);
+        uint16_t pl = sl;
+        uint16_t dlen = (uint16_t)(8 + sl + 2 + pl + 2);
+        std::vector<uint8_t> rbuf(8 + dlen, 0);
+        uint32_t tag = 0xA0000003u; /* IO_REPARSE_TAG_MOUNT_POINT */
+        uint16_t poff = (uint16_t)(sl + 2);
+        memcpy(&rbuf[0], &tag, 4);
+        memcpy(&rbuf[4], &dlen, 2);
+        memcpy(&rbuf[10], &sl, 2);
+        memcpy(&rbuf[12], &poff, 2);
+        memcpy(&rbuf[14], &pl, 2);
+        memcpy(&rbuf[16], nt_vol.data(), sl);
+        memcpy(&rbuf[16 + poff], nt_vol.data(), pl);
+        DWORD br = 0;
+        BOOL ok = pDIOC(h, 0x900A4u /* FSCTL_SET_REPARSE_POINT */, rbuf.data(), (DWORD)rbuf.size(), nullptr, 0, &br, nullptr);
+        DWORD err = ok ? 0 : tt_get_last_error();
+        pCH(h);
+        if (!ok) { tt_set_last_error(err); return FALSE; }
+    }
     tt::ScopedLock lk(g_dosdev_lock);
-    g_vol_mounts[to_lower_ascii(ms)] = vs;
+    g_vol_mounts[to_lower_ascii(ms)] = { ms, vs };
     return TRUE;
 }
 
@@ -494,13 +532,33 @@ static BOOL delete_volume_mount_point_impl(const std::u16string &mp_w)
     std::string ms = u16_to_utf8(mp_w);
     if (ms.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (ms.back() != '\\') { tt_set_last_error(ERROR_INVALID_NAME); return FALSE; }
-    tt::ScopedLock lk(g_dosdev_lock);
-    auto it = g_vol_mounts.find(to_lower_ascii(ms));
-    if (it == g_vol_mounts.end()) {
-        tt_set_last_error(ERROR_FILE_NOT_FOUND);
-        return FALSE;
+    typedef HANDLE (WINAPI *cfw_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
+    typedef BOOL (WINAPI *dioc_t)(HANDLE, DWORD, void *, DWORD, void *, DWORD, DWORD *, void *);
+    typedef BOOL (WINAPI *ch_t)(HANDLE);
+    static cfw_t pCFW = (cfw_t)tt_builtin_lookup("kernel32", "CreateFileW");
+    static dioc_t pDIOC = (dioc_t)tt_builtin_lookup("kernel32", "DeviceIoControl");
+    static ch_t pCH = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
+    {
+        tt::ScopedLock lk(g_dosdev_lock);
+        auto it = g_vol_mounts.find(to_lower_ascii(ms));
+        if (it == g_vol_mounts.end()) {
+            tt_set_last_error(ERROR_FILE_NOT_FOUND);
+            return FALSE;
+        }
+        g_vol_mounts.erase(it);
     }
-    g_vol_mounts.erase(it);
+    if (pCFW && pDIOC && pCH) {
+        std::u16string dir_w = mp_w;
+        if (dir_w.size() > 3 && dir_w.back() == u'\\') dir_w.pop_back();
+        HANDLE h = pCFW((const WCHAR *)dir_w.c_str(), 0x40000000u /* GENERIC_WRITE */, 7, nullptr,
+                        3 /* OPEN_EXISTING */, 0x02200000u /* BACKUP_SEMANTICS | OPEN_REPARSE_POINT */, nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            uint8_t hdr[8] = { 0x03, 0x00, 0x00, 0xA0, 0, 0, 0, 0 }; /* IO_REPARSE_TAG_MOUNT_POINT */
+            DWORD br = 0;
+            pDIOC(h, 0x900ACu /* FSCTL_DELETE_REPARSE_POINT */, hdr, sizeof(hdr), nullptr, 0, &br, nullptr);
+            pCH(h);
+        }
+    }
     return TRUE;
 }
 
@@ -538,9 +596,9 @@ static HANDLE find_first_volume_mount_point_impl(const std::u16string &rp_w, WCH
     std::vector<std::string> found;
     {
         tt::ScopedLock lk(g_dosdev_lock);
-        for (const auto &[mp, vol] : g_vol_mounts) {
+        for (const auto &[mp, entry] : g_vol_mounts) {
             if (mp.size() > rs.size() && mp.compare(0, rs.size(), rs) == 0)
-                found.push_back(mp.substr(rs.size()));
+                found.push_back(entry.orig_mp.substr(rs.size()));
         }
     }
     if (found.empty()) {
@@ -1980,10 +2038,49 @@ NTSTATUS tt_mailslot_create_nt(HANDLE *out, ULONG access, const std::u16string &
     return 0;
 }
 
+bool tt_mailslot_object_name(tt_object *o, std::u16string &out)
+{
+    if (!o || !__atomic_load_n(&g_mailslot_count, __ATOMIC_ACQUIRE)) return false;
+    std::string key;
+    {
+        tt::ScopedLock lk(g_mailslot_lock);
+        auto it = g_mailslot_objs.find(o);
+        if (it == g_mailslot_objs.end() || !it->second || !it->second->core) return false;
+        key = it->second->core->key;
+    }
+    std::string full = key.empty() ? "\\Device\\Mailslot" : ("\\Device\\Mailslot\\" + key);
+    WCHAR *w = tt_u2w(full.c_str(), -1);
+    if (!w) return false;
+    out.assign((const char16_t *)w);
+    free(w);
+    return true;
+}
+
 HANDLE tt_mailslot_open_client(const char *subname, DWORD acc, DWORD share, DWORD disp, DWORD flags)
 {
     (void)disp; (void)flags;
-    if (!subname || !*subname) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return INVALID_HANDLE_VALUE; }
+    if (!subname) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return INVALID_HANDLE_VALUE; }
+    if (!*subname) {
+        /* Opening \\.\mailslot root device (Win11 26100, ntdll:om:1982). */
+        tt_object *o = tt_object_new(TT_OBJ_FILE);
+        mailslot_core *c = new (std::nothrow) mailslot_core();
+        mailslot_handle *mh = new (std::nothrow) mailslot_handle{ c, false, false };
+        if (!o || !c || !mh) {
+            delete mh; delete c; if (o) tt_object_release(o);
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return INVALID_HANDLE_VALUE;
+        }
+        o->u.file.fd = -1;
+        {
+            tt::ScopedLock lk(g_mailslot_lock);
+            g_mailslot_objs[o] = mh;
+            __atomic_add_fetch(&g_mailslot_count, 1, __ATOMIC_RELEASE);
+        }
+        HANDLE h = tt_handle_alloc_access(o, acc ? acc : 0x00120116u);
+        if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+        tt_set_last_error(0);
+        return h;
+    }
     std::string key = to_lower_ascii(subname);
     for (char &c : key) if (c == '/') c = '\\';
     mailslot_core *c = nullptr;
@@ -4048,8 +4145,18 @@ bool tt_lookup_custom_vol_mount(const char *mount_path, std::string &vol_out)
     tt::ScopedLock lk(g_dosdev_lock);
     auto it = g_vol_mounts.find(to_lower_ascii(mount_path));
     if (it == g_vol_mounts.end()) return false;
-    vol_out = it->second;
+    vol_out = it->second.vol_name;
     return true;
+}
+
+void tt_list_custom_vol_mounts(const char *vol_name, std::vector<std::string> &out)
+{
+    if (!vol_name) return;
+    std::string want = to_lower_ascii(vol_name);
+    tt::ScopedLock lk(g_dosdev_lock);
+    for (const auto &[mp, entry] : g_vol_mounts) {
+        if (to_lower_ascii(entry.vol_name) == want) out.push_back(entry.orig_mp);
+    }
 }
 
 bool tt_lookup_custom_vol_label(const char *root_path, std::u16string &label_out)

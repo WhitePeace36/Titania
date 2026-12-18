@@ -355,8 +355,14 @@ static WINAPI BOOLEAN tt_CreateSymbolicLinkW(const WCHAR *link, const WCHAR *tar
      * privilege here. Any other bit: ERROR_INVALID_PARAMETER. */
     if (!link || !target || (flags & ~3u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* bug: a NULL target crashed */
     if (!target[0] || !link[0]) { tt_set_last_error(!link[0] ? ERROR_PATH_NOT_FOUND : ERROR_INVALID_PARAMETER); return FALSE; }
-    if (w_has_trailing_sep(link)) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return FALSE; }
-    char *lu = tt_w2u(link, -1), *tu = tt_w2u(target, -1), *l = nullptr, *t = nullptr;
+    bool is_dir_link = (flags & 1u) != 0;
+    if (w_has_trailing_sep(link) && !is_dir_link) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return FALSE; }
+    std::u16string link_clean((const char16_t *)link);
+    if (is_dir_link) {
+        while (link_clean.size() > 1 && (link_clean.back() == u'\\' || link_clean.back() == u'/'))
+            link_clean.pop_back();
+    }
+    char *lu = tt_w2u((const WCHAR *)link_clean.c_str(), -1), *tu = tt_w2u(target, -1), *l = nullptr, *t = nullptr;
     DWORD lerr = lu ? tt_ads_resolve_unix(lu, &l, nullptr, nullptr) : ERROR_PATH_NOT_FOUND;
     free(lu);
     if (lerr || !l) { free(l); free(tu); tt_set_last_error(lerr ? lerr : ERROR_PATH_NOT_FOUND); return FALSE; }
@@ -404,14 +410,34 @@ static WINAPI BOOLEAN tt_CreateSymbolicLinkW(const WCHAR *link, const WCHAR *tar
     }
     if (!t) {
         bool absolute = (tu[0] && tu[1] == ':') || tu[0] == '\\' || tu[0] == '/';
-        if (absolute) { t = tt_win_to_unix(tu); free(tu); }
-        else { t = tu; for (char *p = t; *p; p++) if (*p == '\\') *p = '/'; }
+        if (absolute) {
+            if (!save_rt && tu[0] && tu[1] == ':') {
+                /* Preserve Windows SubstituteName ("\??\<normalized>") and caller PrintName (e.g. mixed slashes / trailing \). */
+                std::string norm_sub = orig_t;
+                for (char &ch : norm_sub) if (ch == '/') ch = '\\';
+                std::string collapsed;
+                for (size_t i = 0; i < norm_sub.size(); i++) {
+                    if (norm_sub[i] == '\\' && !collapsed.empty() && collapsed.back() == '\\') continue;
+                    collapsed.push_back(norm_sub[i]);
+                }
+                save_rt = true; rt_flags = 0;
+                rt_sub = "\\??\\" + collapsed;
+                rt_print = orig_t;
+            }
+            t = tt_win_to_unix(tu); free(tu);
+        } else {
+            save_rt = true; rt_flags = 1;
+            rt_sub = orig_t;
+            rt_print = orig_t;
+            t = tu; for (char *p = t; *p; p++) if (*p == '\\') *p = '/';
+        }
     }
     if (!t) { free(l); tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
     int r = symlink(t, l), e = errno;
     if (!r) {
         tt_link_mark_set(l, TT_REPARSE_TAG_SYMLINK, flags & 1);
         if (save_rt) tt_link_rtarget_set(l, rt_flags, rt_sub, rt_print);
+        tt_set_last_error(0);
     }
     free(l); free(t);
     if (r) { tt_set_last_error(e == EEXIST ? ERROR_ALREADY_EXISTS : tt_errno_to_win(e)); return FALSE; }

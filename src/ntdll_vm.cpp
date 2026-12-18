@@ -839,7 +839,12 @@ static NTSTATUS create_section(HANDLE *out, DWORD access, const OA *oa, const LA
     int64_t max_val = 0;
     if (max && !tt_probe_read_i64(&max->QuadPart, &max_val, &pst)) return pst;
     probed_oa poa;
-    if (NTSTATUS st = probe_oa_copy(oa, &poa, true)) return st;
+    /* Win11 26100 (ntdll:om:604): invalid page protection is rejected before ObjectName length limits,
+     * while invalid OA/ObjectName pointers still fault with STATUS_ACCESS_VIOLATION. */
+    if (NTSTATUS st = probe_oa_copy(oa, &poa, true)) {
+        if (st == (NTSTATUS)0xC0000033 && !valid_section_prot(prot)) return ST_INVALID_PAGE_PROTECTION;
+        return st;
+    }
     const OA *safe_oa = poa.present ? &poa.local_oa : NULL;
     auto finish = [&](NTSTATUS st) {
         if (__builtin_expect(tt_debug, 0)) {
@@ -920,6 +925,7 @@ static NTSTATUS create_section(HANDLE *out, DWORD access, const OA *oa, const LA
     if (!h) return finish(from_error(tt_get_last_error()));
     if (tt_get_last_error() == ERROR_ALREADY_EXISTS && !(safe_oa && (safe_oa->Attributes & OBJ_OPENIF))) { tt_handle_close(h); return finish(ST_OBJECT_NAME_COLLISION); }
     bool existed = tt_get_last_error() == ERROR_ALREADY_EXISTS;
+    if (existed && !access) { tt_handle_close(h); return finish(ST_ACCESS_DENIED); }
     if (!existed && (attrs & SEC_NO_CHANGE)) if (tt::Ref mo = tt::handle(h, TT_OBJ_MAPPING)) mo->u.mapping.prot |= SEC_NO_CHANGE;
     memcpy(out, &h, sizeof h);
     return finish(existed ? ST_OBJECT_NAME_EXISTS : ST_SUCCESS);
@@ -1104,6 +1110,7 @@ static NTSTATUS open_section(HANDLE *out, DWORD access, const OA *oa, const void
     HANDLE h = tt_open_section_nt(access, safe_oa && (safe_oa->Attributes & OBJ_INHERIT) != 0, (const WCHAR *)n.c_str());
     if (!h && tt_get_last_error() == ERROR_INVALID_HANDLE) return finish(ST_OBJECT_TYPE_MISMATCH);   /* another type's name (review 244 L3) */
     if (!h) return finish(from_error(tt_get_last_error()));
+    if (!access) { tt_handle_close(h); return finish(ST_ACCESS_DENIED); }
     memcpy(out, &h, sizeof h);
     return finish(ST_SUCCESS);
 }

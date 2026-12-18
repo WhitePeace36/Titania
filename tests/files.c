@@ -2764,9 +2764,9 @@ static int test_reparse_points(void)
     CloseHandle(h);
     RPCHECK(GetFileAttributesExA("rp_tree\\sf", GetFileExInfoStandard, &ad) && !ad.nFileSizeLow && ad.dwFileAttributes == 0x420);   /* a symlink, as made */
     h = CreateFileA("rp_tree\\junc", GENERIC_WRITE, 7, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
-    len = rp_mount(rp, L"rp_out", 0xA0000003, 0);   /* a junction's target is an NT path */
-    SetLastError(0xdeadbeef);
-    RPCHECK(!DeviceIoControl(h, 0x900A4, rp, len, NULL, 0, &got, NULL) && GetLastError() == 4392);
+    len = rp_mount(rp, L"rp_out", 0xA0000003, 0);   /* Win11 26100 NTFS accepts non-NT junction target on SET; open fails */
+    RPCHECK(DeviceIoControl(h, 0x900A4, rp, len, NULL, 0, &got, NULL));
+    RPCHECK(GetFileAttributesA("rp_tree\\junc\\keep.txt") == INVALID_FILE_ATTRIBUTES);
     len = rp_mount(rp, nt, 0xA0000003, 0);
     RPCHECK(DeviceIoControl(h, 0x900A4, rp, len, NULL, 0, &got, NULL));
     RPCHECK(GetFileAttributesA("rp_tree\\junc") == 0x410 && GetFileAttributesA("rp_tree\\junc\\keep.txt") == FILE_ATTRIBUTE_ARCHIVE);

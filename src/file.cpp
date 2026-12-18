@@ -14,6 +14,7 @@
 #include <sys/ioctl.h>
 #include <linux/fs.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 static HANDLE std_handles[3];
 static bool std_handles_set[3];
@@ -64,6 +65,29 @@ extern bool tt_mailslot_write_win32(tt_object *o, const void *buf, DWORD n, DWOR
 extern bool tt_mailslot_write_nt(tt_object *o, tt_object *ev, void *iosb, const void *buf, ULONG len, NTSTATUS *st_out);
 extern bool tt_mailslot_read_nt(tt_object *o, tt_object *ev, void *iosb, void *buf, ULONG len, NTSTATUS *st_out);
 
+static pthread_mutex_t pipe_noslash_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_set<const tt_object *> *pipe_noslash_set = nullptr;
+static std::atomic<uint32_t> pipe_noslash_cnt{ 0 };
+static void pipe_noslash_add(const tt_object *o)
+{
+    if (!o) return;
+    tt::ScopedLock l(pipe_noslash_lock);
+    if (!pipe_noslash_set) pipe_noslash_set = new std::unordered_set<const tt_object *>();
+    if (pipe_noslash_set->insert(o).second) pipe_noslash_cnt.fetch_add(1, std::memory_order_release);
+}
+static void pipe_noslash_del(const tt_object *o)
+{
+    if (!o || !pipe_noslash_cnt.load(std::memory_order_acquire)) return;
+    tt::ScopedLock l(pipe_noslash_lock);
+    if (pipe_noslash_set && pipe_noslash_set->erase(o)) pipe_noslash_cnt.fetch_sub(1, std::memory_order_release);
+}
+bool tt_pipe_dir_no_slash_has(const tt_object *o)
+{
+    if (!o || !pipe_noslash_cnt.load(std::memory_order_acquire)) return false;
+    tt::ScopedLock l(pipe_noslash_lock);
+    return pipe_noslash_set && pipe_noslash_set->count(o) != 0;
+}
+
 void tt_file_object_destroy(tt_object *o)
 {
     if (o->type == TT_OBJ_FILE) {
@@ -81,10 +105,21 @@ void tt_file_object_destroy(tt_object *o)
         if (o->u.file.hid) tt_hid_release(o);   /* stops the reader before the fd closes */   /* completes a pending ReadDirectoryChangesW */
         if (o->u.file.xusb) tt_xusb_release(o);   /* unlists the handle, ends its waits */
         if (o->u.file.comm) { extern void tt_comm_release(tt_object *o); tt_comm_release(o); }   /* stops the engine before the fd closes */
-        if (o->u.file.pipe) tt_pipe_release(o);
+        if (o->u.file.pipe) { pipe_noslash_del(o); tt_pipe_release(o); }
         if (o->u.file.sock) tt_sock_destroy(o);   /* closes the fd */
         extern void tt_share_close(tt_object *o);
+        extern void tt_reparse_raw_del(dev_t dev, ino_t ino);
+        struct stat del_st{};
+        bool check_reparse_del = !o->u.file.pipe && !o->u.file.sock && !o->u.file.hid && !o->u.file.comm &&
+                                 (o->u.file.delete_on_close || o->u.file.posix_delete) &&
+                                 o->u.file.fd >= 0 && !fstat(o->u.file.fd, &del_st);
+        std::string del_path = check_reparse_del && o->u.file.path ? o->u.file.path : "";
         if (!o->u.file.pipe && !o->u.file.sock && !o->u.file.hid && !o->u.file.comm) tt_share_close(o);   /* delete on close; needs the fd */
+        if (check_reparse_del) {
+            struct stat chk{};
+            if (del_path.empty() || lstat(del_path.c_str(), &chk) != 0 || chk.st_dev != del_st.st_dev || chk.st_ino != del_st.st_ino)
+                tt_reparse_raw_del(del_st.st_dev, del_st.st_ino);
+        }
         if (o->u.file.fd > 2) close(o->u.file.fd);   /* releases its byte-range locks too */
         extern void tt_flocks_release(tt_object *);
         if (o->u.file.locks) tt_flocks_release(o);
@@ -356,8 +391,12 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
     }
     if ((!strncmp(wpath, "\\\\.\\", 4) || !strncmp(wpath, "\\\\?\\", 4)) &&
         (!strncasecmp(wpath + 4, "pipe\\", 5) || !strcasecmp(wpath + 4, "pipe"))) {
+        bool no_slash = !wpath[8];
         const char *pname = wpath[8] ? wpath + 9 : "";
         HANDLE h = tt_pipe_open_client(pname, acc, flags);
+        if (h != INVALID_HANDLE_VALUE && no_slash) {
+            if (tt::Ref po = tt::handle(h, TT_OBJ_FILE)) pipe_noslash_add(po.get());
+        }
         if (__builtin_expect(h == INVALID_HANDLE_VALUE && tt_debug >= 2, 0)) {
             DWORD e = tt_get_last_error();
             TT_TRACE("CreateFile pipe client '%s' failed err=%u\n", pname, (unsigned)e);
@@ -365,8 +404,9 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         }
         return h;
     }
-    if ((!strncmp(wpath, "\\\\.\\", 4) || !strncmp(wpath, "\\\\?\\", 4)) && !strncasecmp(wpath + 4, "mailslot\\", 9)) {
-        return ::tt_mailslot_open_client(wpath + 13, acc, share, disp, flags);
+    if ((!strncmp(wpath, "\\\\.\\", 4) || !strncmp(wpath, "\\\\?\\", 4)) &&
+        (!strncasecmp(wpath + 4, "mailslot\\", 9) || !strcasecmp(wpath + 4, "mailslot"))) {
+        return ::tt_mailslot_open_client(wpath[12] ? wpath + 13 : "", acc, share, disp, flags);
     }
     /* "\\?\...#{ec87f1e3-...}" (xusb.cpp) first: the XUSB side of a HID pad is "\\?\hid#...&ig_00#...#{ec87f1e3-...}" */
     if (HANDLE xusb = tt_xusb_open(wpath, acc, flags)) return xusb;
@@ -454,32 +494,124 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
      * directory, dangling or Windows-made link) opens the link itself; any other open of a link reaches its target but
      * remembers the link, which a delete or rename through the handle acts on (never the target: Z: is the host's /) */
     struct stat st;
+    extern bool tt_reparse_custom_any(void);
+    extern bool tt_reparse_custom_get(dev_t dev, ino_t ino, ULONG *tag_out);
+    extern bool tt_reparse_bad_target_status(const char *unix_path, NTSTATUS *st_out);
+    extern bool tt_reparse_dev_target(const char *unix_path, std::string &dev_out);
+    if (tt_reparse_custom_any()) {
+        /* Any parent directory with a non-directory-traversable custom reparse point blocks traversal even with FILE_OPEN_REPARSE_POINT. */
+        std::string cur(up);
+        while (cur.size() > 1 && cur.back() == '/') cur.pop_back();
+        size_t p = cur.rfind('/');
+        while (p != std::string::npos && p > 0) {
+            std::string par = cur.substr(0, p);
+            struct stat pst{};
+            ULONG ctag = 0;
+            if (!lstat(par.c_str(), &pst) && tt_reparse_custom_get(pst.st_dev, pst.st_ino, &ctag) &&
+                !(ctag & 0x10000000u /* IO_REPARSE_TAG_DIRECTORY */)) {
+                free(up);
+                set_file_err(1920 /* ERROR_CANT_ACCESS_FILE */, (NTSTATUS)0xC0000279 /* STATUS_IO_REPARSE_TAG_NOT_HANDLED */);
+                return INVALID_HANDLE_VALUE;
+            }
+            p = par.rfind('/');
+        }
+    }
     bool existed = lstat(up, &st) == 0;
-    int link = TT_LINK_NONE;
-    if (existed && S_ISLNK(st.st_mode)) {
-        struct stat ls = st;
-        link = tt_link_kind(up, &st, nullptr);
-        existed = link != TT_LINK_NONE && link != TT_LINK_DANGLING;
-        if (link == TT_LINK_NONE) link = TT_LINK_DANGLING;   /* removed meanwhile: as dangling, the open below decides */
-        bool as_dir = link == TT_LINK_DIR;
-        ULONG mtag = link != TT_LINK_PLAIN ? tt_link_mark_get(up, &ls, &as_dir) : 0;
-        if (trailing && (!existed || !S_ISDIR(st.st_mode)) && !((flags & FILE_FLAG_OPEN_REPARSE_POINT) && as_dir)) {
+    {
+        ULONG ctag = 0;
+        if (existed && !S_ISLNK(st.st_mode) && !(flags & FILE_FLAG_OPEN_REPARSE_POINT) &&
+            tt_reparse_custom_get(st.st_dev, st.st_ino, &ctag) && !(ctag & 0x10000000u /* IO_REPARSE_TAG_DIRECTORY */)) {
             free(up);
-            set_file_win_err(!existed ? ERROR_PATH_NOT_FOUND : 123 /* ERROR_INVALID_NAME */);
+            set_file_err(1920 /* ERROR_CANT_ACCESS_FILE */, (NTSTATUS)0xC0000279 /* STATUS_IO_REPARSE_TAG_NOT_HANDLED */);
             return INVALID_HANDLE_VALUE;
         }
+    }
+    int link = TT_LINK_NONE;
+    bool created_dir = false;
+    if (existed && S_ISLNK(st.st_mode)) {
+        struct stat ls = st;
+        bool as_dir = false;
+        ULONG mtag = tt_link_mark_get(up, &ls, &as_dir);
         bool marked = (flags & FILE_FLAG_OPEN_REPARSE_POINT) && mtag != 0;
-        if ((flags & FILE_FLAG_OPEN_REPARSE_POINT) && (marked || link == TT_LINK_DIR || link == TT_LINK_DANGLING || (nofollow && link == TT_LINK_FILE))) {
+        if (marked) {
             HANDLE h = open_link(up, rights, granted, share, disp, flags, as_dir);
             free(up);
             return h;
         }
+        NTSTATUS bad_st = 0;
+        if (!(flags & FILE_FLAG_OPEN_REPARSE_POINT) && tt_reparse_bad_target_status(up, &bad_st)) {
+            free(up);
+            set_file_err(bad_st == (NTSTATUS)0xC000003A ? ERROR_PATH_NOT_FOUND :
+                         bad_st == (NTSTATUS)0xC0000278 ? 4392 /* ERROR_INVALID_REPARSE_DATA */ : 123 /* ERROR_INVALID_NAME */, bad_st);
+            return INVALID_HANDLE_VALUE;
+        }
+        std::string dev_tgt;
+        if (!(flags & FILE_FLAG_OPEN_REPARSE_POINT) && tt_reparse_dev_target(up, dev_tgt)) {
+            if (!strncasecmp(dev_tgt.c_str(), "\\Device\\NamedPipe", 17)) {
+                extern HANDLE tt_pipe_nt_dir(DWORD access, bool overlapped, bool inherit);
+                free(up);
+                HANDLE h = tt_pipe_nt_dir(granted, (flags & 0x40000000u) != 0, false);
+                if (!h || h == INVALID_HANDLE_VALUE) { set_file_err(ERROR_NOT_ENOUGH_MEMORY, (NTSTATUS)0xC000009A); return INVALID_HANDLE_VALUE; }
+                return h;
+            }
+        }
+        struct stat tst{};
+        bool loop_err = (stat(up, &tst) != 0 && errno == ELOOP);
+        link = tt_link_kind(up, &st, nullptr);
+        existed = link != TT_LINK_NONE && link != TT_LINK_DANGLING;
+        if (link == TT_LINK_NONE) link = TT_LINK_DANGLING;   /* removed meanwhile: as dangling, the open below decides */
+        if (!mtag) as_dir = link == TT_LINK_DIR;
+        if (trailing && (!existed || !S_ISDIR(st.st_mode)) && !((flags & FILE_FLAG_OPEN_REPARSE_POINT) && as_dir)) {
+            free(up);
+            if (loop_err) set_file_err(1921 /* ERROR_CANT_RESOLVE_FILENAME */, (NTSTATUS)0xC0000280 /* STATUS_REPARSE_POINT_NOT_RESOLVED */);
+            else set_file_win_err(!existed ? ERROR_PATH_NOT_FOUND : 123 /* ERROR_INVALID_NAME */);
+            return INVALID_HANDLE_VALUE;
+        }
+        if ((flags & FILE_FLAG_OPEN_REPARSE_POINT) && (link == TT_LINK_DIR || link == TT_LINK_DANGLING || (nofollow && link == TT_LINK_FILE))) {
+            HANDLE h = open_link(up, rights, granted, share, disp, flags, as_dir);
+            free(up);
+            return h;
+        }
+        if (loop_err) {
+            free(up);
+            set_file_err(1921 /* ERROR_CANT_RESOLVE_FILENAME */, (NTSTATUS)0xC0000280 /* STATUS_REPARSE_POINT_NOT_RESOLVED */);
+            return INVALID_HANDLE_VALUE;
+        }
         if (mtag == 0xA0000003u /* IO_REPARSE_TAG_MOUNT_POINT */) {
             /* Windows junctions are directory mount points: opening a junction to a file or creating through a dangling one fails. */
-            if (!existed) { free(up); set_file_win_err(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }
+            if (!existed) {
+                free(up);
+                set_file_win_err(disp == OPEN_EXISTING ? ERROR_FILE_NOT_FOUND : ERROR_PATH_NOT_FOUND);
+                return INVALID_HANDLE_VALUE;
+            }
             if (!S_ISDIR(st.st_mode)) { free(up); set_file_win_err(267 /* ERROR_DIRECTORY */); return INVALID_HANDLE_VALUE; }
-        } else if (mtag == TT_REPARSE_TAG_SYMLINK && as_dir && !existed && (disp == CREATE_NEW || disp == CREATE_ALWAYS || disp == OPEN_ALWAYS)) {
-            free(up); set_file_win_err(ERROR_ACCESS_DENIED); return INVALID_HANDLE_VALUE;
+        } else if (mtag == TT_REPARSE_TAG_SYMLINK) {
+            if (!as_dir && existed && S_ISDIR(st.st_mode)) {
+                free(up);
+                set_file_err(ERROR_ACCESS_DENIED, (NTSTATUS)0xC00000BA /* STATUS_FILE_IS_A_DIRECTORY */);
+                return INVALID_HANDLE_VALUE;
+            }
+            if (as_dir && !existed && (disp == CREATE_NEW || disp == CREATE_ALWAYS || disp == OPEN_ALWAYS)) {
+                if (!(flags & FILE_FLAG_BACKUP_SEMANTICS)) {
+                    free(up); set_file_win_err(ERROR_ACCESS_DENIED); return INVALID_HANDLE_VALUE;
+                }
+                /* Opening a dangling directory symlink with FILE_OPEN_IF | FILE_DIRECTORY_FILE creates the target directory. */
+                char rt[PATH_MAX];
+                ssize_t rn = readlink(up, rt, sizeof rt - 1);
+                if (rn > 0) {
+                    rt[rn] = 0;
+                    std::string tgt = rt[0] == '/' ? std::string(rt) : std::string(up).substr(0, std::string(up).rfind('/') + 1) + rt;
+                    if (!mkdir(tgt.c_str(), 0755) && !stat(tgt.c_str(), &st)) {
+                        extern void tt_reparse_raw_del(dev_t dev, ino_t ino);
+                        tt_reparse_raw_del(st.st_dev, st.st_ino);
+                        free(up);
+                        up = strdup(tgt.c_str());
+                        existed = true;
+                        created_dir = true;
+                        link = TT_LINK_NONE;
+                    }
+                }
+            }
         }
     }
     if (nofollow && link != TT_LINK_PLAIN) {
@@ -508,7 +640,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
     if (existed && S_ISDIR(st.st_mode)) {
         /* without FILE_FLAG_BACKUP_SEMANTICS CreateFile opens non-directories only (STATUS_FILE_IS_A_DIRECTORY) */
         if (!(flags & FILE_FLAG_BACKUP_SEMANTICS)) { free(up); set_file_err(ERROR_ACCESS_DENIED, (NTSTATUS)0xC00000BA); return INVALID_HANDLE_VALUE; }
-        if (disp == CREATE_NEW || disp == CREATE_ALWAYS) { free(up); set_file_err(ERROR_FILE_EXISTS, (NTSTATUS)0xC0000035); return INVALID_HANDLE_VALUE; }
+        if (!created_dir && (disp == CREATE_NEW || disp == CREATE_ALWAYS)) { free(up); set_file_err(ERROR_FILE_EXISTS, (NTSTATUS)0xC0000035); return INVALID_HANDLE_VALUE; }
         if (disp == TRUNCATE_EXISTING) { free(up); set_file_err(ERROR_INVALID_PARAMETER, (NTSTATUS)0xC000000D); return INVALID_HANDLE_VALUE; }
         int fd = open(up, O_RDONLY | O_DIRECTORY | O_CLOEXEC | (of & O_NOFOLLOW));
         if (fd < 0 && (of & O_NOFOLLOW) && (errno == ELOOP || errno == ENOTDIR)) { free(up); set_file_err(4395 /* ERROR_REPARSE_POINT_ENCOUNTERED */, (NTSTATUS)0xC000050B); return INVALID_HANDLE_VALUE; }
@@ -526,7 +658,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         o->u.file.delete_on_close = (flags & FILE_FLAG_DELETE_ON_CLOSE) != 0;
         HANDLE h = tt_handle_alloc_access(o, granted);
         if (!h) { o->u.file.delete_on_close = false; tt_object_release(o); set_file_err(ERROR_NOT_ENOUGH_MEMORY, (NTSTATUS)0xC0000017); return INVALID_HANDLE_VALUE; }
-        tt_set_last_error(disp == OPEN_ALWAYS ? ERROR_ALREADY_EXISTS : 0);
+        tt_set_last_error((!created_dir && disp == OPEN_ALWAYS) ? ERROR_ALREADY_EXISTS : 0);
         return h;
     }
     if (trailing && disp != OPEN_EXISTING && disp != TRUNCATE_EXISTING) { free(up); set_file_win_err(123 /* ERROR_INVALID_NAME */); return INVALID_HANDLE_VALUE; }
@@ -577,6 +709,9 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         }
         if (is_ads) fsetxattr(fd, "user.titania.ads", "1", 1, 0);   /* ours: DeleteFile of the base takes it (tt_ads_sidecar_ours) */
         if (flags & FILE_ATTRIBUTE_READONLY) fchmod(fd, 0444);
+        extern void tt_reparse_raw_del(dev_t dev, ino_t ino);
+        struct stat nst{};
+        if (!fstat(fd, &nst)) tt_reparse_raw_del(nst.st_dev, nst.st_ino);
     }
     tt_object *o = file_obj(fd, up);
     if (!o) { free(up); set_file_err(ERROR_NOT_ENOUGH_MEMORY, (NTSTATUS)0xC0000017); return INVALID_HANDLE_VALUE; }
@@ -2061,6 +2196,8 @@ static DWORD compressed_size(const char *path, DWORD *hi)
 static WINAPI DWORD tt_GetCompressedFileSizeW(const WCHAR *f, DWORD *hi) { char *p = f ? tt_w2u(f, -1) : nullptr; DWORD r = compressed_size(p, hi); free(p); return r; }
 static WINAPI DWORD tt_GetCompressedFileSizeA(const char *f, DWORD *hi) { return compressed_size(tt::AU(f, tt_file_cp()), hi); }
 /* GetVolumePathName: Win11 drive root ("C:\\"), extended-length ("\\\\?\\C:\\"), or UNC share. */
+extern bool tt_lookup_custom_vol_mount(const char *mount_path, std::string &vol_out);
+std::string tt_resolve_mount_path(const WCHAR *mount);
 template <class C> static BOOL volume_path(const C *p, C *out, DWORD n)
 {
     if (!p || !out || !n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -2107,6 +2244,37 @@ template <class C> static BOOL volume_path(const C *p, C *out, DWORD n)
         if (drv >= 'a' && drv <= 'z') drv = (char)(drv - 32);
         r = { (C)(unsigned char)drv, (C)':', (C)'\\' };
     }
+    /* Check if any prefix of the normalized path is a mounted folder (SetVolumeMountPoint). */
+    if (!is_ext && !((p[0] == '\\' || p[0] == '/') && (p[1] == '\\' || p[1] == '/'))) {
+        typedef DWORD (WINAPI *gfp_t)(const WCHAR *, DWORD, WCHAR *, WCHAR **);
+        static gfp_t gfp = (gfp_t)tt_builtin_lookup("kernel32", "GetFullPathNameW");
+        std::u16string wp;
+        if constexpr (sizeof(C) == 2) wp.assign((const char16_t *)p);
+        else { WCHAR *w = tt_a2w((const char *)p, -1, tt_file_cp()); if (w) { wp.assign((const char16_t *)w); free(w); } }
+        WCHAR full[MAX_PATH * 4];
+        DWORD fl = (gfp && !wp.empty()) ? gfp((const WCHAR *)wp.c_str(), MAX_PATH * 4, full, NULL) : 0;
+        if (fl > 3 && fl < MAX_PATH * 4 && full[1] == ':' && full[2] == '\\') {
+            std::u16string norm((const char16_t *)full, fl);
+            while (norm.size() > 3 && norm.back() == u'\\') norm.pop_back();
+            for (size_t cut = norm.size(); cut > 3; ) {
+                std::u16string cand = norm.substr(0, cut) + u"\\";
+                std::string res = tt_resolve_mount_path((const WCHAR *)cand.c_str());
+                std::string vol;
+                if (!res.empty() && tt_lookup_custom_vol_mount(res.c_str(), vol)) {
+                    r.clear();
+                    if constexpr (sizeof(C) == 2) r.assign((const C *)cand.c_str(), cand.size());
+                    else {
+                        char *a = tt_w2acp((const WCHAR *)cand.c_str(), (int)cand.size());
+                        if (a) { r.assign((const C *)a); free(a); }
+                    }
+                    break;
+                }
+                size_t sl = norm.rfind(u'\\', cut - 1);
+                if (sl == std::u16string::npos || sl <= 2) break;
+                cut = sl;
+            }
+        }
+    }
     size_t copy_len = r.size();
     if (n == copy_len && copy_len > 0 && r[copy_len - 1] == (C)'\\') copy_len--;   /* Win11: drops trailing '\' when 1 char short */
     if (copy_len + 1 > n) {
@@ -2121,10 +2289,9 @@ template <class C> static BOOL volume_path(const C *p, C *out, DWORD n)
 }
 /* GetVolumeNameForVolumeMountPoint: "\\\\?\\Volume{GUID}\\", the drive's GUID in HKLM\\SYSTEM\\MountedDevices, random per prefix
  * (src/fingerprint.cpp; bug: Volume{7174616e-6961-40xx-...}, the same on every machine). No such drive: ERROR_FILE_NOT_FOUND. */
-extern bool tt_lookup_custom_vol_mount(const char *mount_path, std::string &vol_out);
 /* the path a mount point query means (Windows): "." and ".." resolved, then the volume mount points
  * (SetVolumeMountPoint) and symbolic links among its parent directories followed; "" when it cannot be resolved */
-static std::string resolve_mount_path(const WCHAR *mount)
+std::string tt_resolve_mount_path(const WCHAR *mount)
 {
     typedef DWORD (WINAPI *gfp_t)(const WCHAR *, DWORD, WCHAR *, WCHAR **);
     static gfp_t gfp = (gfp_t)tt_builtin_lookup("kernel32", "GetFullPathNameW");
@@ -2171,7 +2338,7 @@ static WINAPI BOOL tt_GetVolumeNameForVolumeMountPointW(const WCHAR *mount, WCHA
     /* a mount point ends in a backslash (else ERROR_INVALID_NAME) */
     size_t ml = tt_wcslen(mount);
     if (!ml || (mount[ml - 1] != '\\' && mount[ml - 1] != '/')) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return FALSE; }
-    std::string p = resolve_mount_path(mount), b;
+    std::string p = tt_resolve_mount_path(mount), b;
     if (p.empty()) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
     if (!tt_lookup_custom_vol_mount(p.c_str(), b)) {
         WCHAR d = p[0] >= 'a' && p[0] <= 'z' ? (WCHAR)(p[0] - 32) : (WCHAR)p[0];

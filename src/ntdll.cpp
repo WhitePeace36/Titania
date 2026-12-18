@@ -57,6 +57,13 @@ int tt_wtf8_to_utf16(const char *s, int slen, WCHAR *out, int outlen);   /* proc
 extern "C" bool tt_lazy_export_dir(const void *addr, size_t len);   /* loader.cpp */
 extern "C" uint32_t tt_process_cookie(void);   /* kernel32.cpp */
 NTSTATUS tt_sysinfo_more(int cls, void *buf, ULONG len, ULONG *ret);   /* ntdll_sysinfo.cpp */
+extern bool tt_nt_resolve_symlinks(std::u16string &nt_path, bool ci, bool *is_dir_out, bool *trailing_dir_out);
+extern bool tt_mailslot_any(void);
+extern bool tt_mailslot_object_name(tt_object *o, std::u16string &out);
+extern bool tt_pipe_dir_no_slash_has(const tt_object *o);
+extern bool tt_reparse_custom_get(dev_t dev, ino_t ino, ULONG *tag_out);
+extern bool tt_vm_file_is_mapped(dev_t dev, ino_t ino);
+extern ULONG tt_link_mark_get(const char *path, const struct stat *ls, bool *is_dir);
 namespace {
 
 typedef LONG NTSTATUS_;
@@ -157,6 +164,14 @@ NTSTATUS_ nt_to_win32_oa(const tt_oa &oa_in, std::u16string &out)
     if (NTSTATUS_ dst = expand_dir_root(oa)) return dst;
     std::u16string n = oa.name;
     if (n.find(u'\0') != std::u16string::npos) return ST_OBJECT_NAME_INVALID;
+    /* Resolve dynamic NT symbolic links (e.g. \DosDevices\test_link -> \BaseNamedObjects) */
+    if (!oa.RootDirectory && !n.empty() && n[0] == u'\\') {
+        bool is_dir = false, trailing_dir = false;
+        if (::tt_nt_resolve_symlinks(n, (oa.Attributes & 0x40 /* OBJ_CASE_INSENSITIVE */) != 0, &is_dir, &trailing_dir)) {
+            if (trailing_dir) return ST_OBJECT_NAME_INVALID;
+            if (is_dir) return ST_OBJECT_TYPE_MISMATCH;
+        }
+    }
     if (oa.RootDirectory) {
         tt::Ref r;
         if (NTSTATUS_ st = tt_nt_ref(oa.RootDirectory, TT_OBJ_FILE, r)) return st;
@@ -189,6 +204,7 @@ NTSTATUS_ nt_to_win32_oa(const tt_oa &oa_in, std::u16string &out)
         else if (istarts(n, "\\DosDevices\\")) { n = n.substr(12); stripped_dos = true; }
         else if (istarts(n, "\\GLOBAL??\\")) { n = n.substr(10); stripped_dos = true; }
         if (stripped_dos) {
+            if (n.empty()) return ST_OBJECT_NAME_INVALID;
             had_nt_prefix = true;
             if (istarts(n, "GLOBALROOT\\")) {
                 n = n.substr(10);   /* keep the leading '\' so the loop resolves the NT-root target */
@@ -250,6 +266,9 @@ NTSTATUS_ nt_to_win32_oa(const tt_oa &oa_in, std::u16string &out)
         if (n.size() == 12 && istarts(n, "\\Device\\Null")) {
             out = u"\\\\.\\NUL";
             return ST_SUCCESS;
+        }
+        if (istarts(n, "\\\\?\\")) {
+            if (n.size() == 4) return ST_OBJECT_NAME_INVALID;
         }
         if (istarts(n, "\\Device\\")) return n.find(u'\\', 8) == std::u16string::npos ? ST_OBJECT_NAME_NOT_FOUND : ST_OBJECT_PATH_NOT_FOUND;   /* device objects (\Device\Afd ...) are not files here */
         resolved = true;
@@ -591,10 +610,25 @@ static WINAPI NTSTATUS_ tt_NtCreateNamedPipeFile(HANDLE *out, ULONG access, OBJE
     int64_t tval = 0;
     if (timeout && !tt_probe_read_i64(timeout, &tval, &pst)) return (NTSTATUS_)pst;
     /* Win11 26100 (ntdll:om:172,181): probe *out above but leave it untouched on failure */
+    if (!oac.has_name) return io->Status = oac.RootDirectory ? ST_OBJECT_NAME_INVALID : (NTSTATUS_)0xC000003B /* STATUS_OBJECT_PATH_SYNTAX_BAD */;
+    OBJECT_ATTRIBUTES_ oa_raw;
+    if (!tt_probe_read_val(oa, &oa_raw, &pst)) return (NTSTATUS_)pst;
+    if (oa_raw.ObjectName) {
+        UNICODE_STRING raw_us;
+        if (!tt_probe_read_val(oa_raw.ObjectName, &raw_us, &pst)) return (NTSTATUS_)pst;
+        if ((raw_us.Length & 1) || raw_us.Length >= 0xFFFE) return io->Status = ST_OBJECT_NAME_INVALID;
+    }
+    if (oac.name.size() >= 0x7FFFu) return io->Status = ST_OBJECT_NAME_INVALID;
     if (NTSTATUS_ dst = expand_dir_root(oac)) return io->Status = dst;
+    if (!oac.RootDirectory && oac.name.empty()) return io->Status = (NTSTATUS_)0xC000003B /* STATUS_OBJECT_PATH_SYNTAX_BAD */;
+    if (oac.RootDirectory) {
+        tt::Ref rr;
+        if (NTSTATUS_ rst = tt_nt_ref(oac.RootDirectory, 0, rr)) return io->Status = rst;
+    }
     std::string name; bool dir;
     if (!nt_pipe_name_oa(oac, &name, &dir)) return io->Status = ST_OBJECT_NAME_INVALID;
     if (dir && !oac.RootDirectory) return io->Status = ST_OBJECT_NAME_INVALID;
+    if (!access) return io->Status = ST_ACCESS_DENIED;
     HANDLE h = NULL;
     NTSTATUS_ st = tt_pipe_nt_create(&h, access, share, name.c_str(), disp, opts, type, rmode, cmode, max_inst, in_quota, out_quota, timeout ? &tval : NULL, (oac.Attributes & 2) != 0);
     if (!st) memcpy(out, &h, sizeof h);
@@ -724,7 +758,8 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
     if ((opts & 0x1u /* FILE_DIRECTORY_FILE */) && (disp == 0 || disp == 4 || disp == 5)) return io->Status = ST_INVALID_PARAMETER;
     {
         DWORD eff_acc = tt_file_access(access);
-        if ((opts & 0x30u) && !(eff_acc & 0x00100000u /* SYNCHRONIZE */)) return io->Status = ST_INVALID_PARAMETER;
+        /* Win11 IopCreateFile checks SYNCHRONIZE on raw DesiredAccess (before generic mapping) for FILE_SYNCHRONOUS_IO_*. */
+        if ((opts & 0x30u) && !(access & 0x00100000u /* SYNCHRONIZE */)) return io->Status = ST_INVALID_PARAMETER;
         if ((opts & 0x1000u /* FILE_DELETE_ON_CLOSE */) && !(eff_acc & 0x00010000u /* DELETE */)) return io->Status = ST_INVALID_PARAMETER;
     }
     /* FILE_OPEN_BY_FILE_ID (OpenFileById: a volume handle and 8 id bytes): not supported, said so (bug: the id bytes
@@ -1390,7 +1425,27 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
         fill_network_open(fi.st, bi, b);
         break;
     }
-    case 35: if (!need(8)) return io->Status; ((ULONG *)b)[0] = attrs_of(fi.st, fi.path) | fi.reparse; ((ULONG *)b)[1] = fi.reparse ? tt_file_link_tag(o.get()) : S_ISSOCK(fi.st.st_mode) ? 0x80000023u : 0; break; /* FileAttributeTagInformation */
+    case 35: {                                                                                          /* FileAttributeTagInformation */
+        if (!need(8)) return io->Status;
+        ULONG attrs = attrs_of(fi.st, fi.path) | fi.reparse;
+        ULONG tag = fi.reparse ? tt_file_link_tag(o.get()) : S_ISSOCK(fi.st.st_mode) ? 0x80000023u : 0;
+        if (!tag && ::tt_reparse_custom_get(fi.st.st_dev, fi.st.st_ino, &tag))
+            attrs |= 0x400u /* FILE_ATTRIBUTE_REPARSE_POINT */;
+        else if (!tag && o->u.file.link == 0 && !fi.path.empty()) {
+            /* If another handle turned this directory into a reparse point after this handle was opened, reflect its current tag. */
+            struct stat ls{};
+            if (!lstat(fi.path.c_str(), &ls) && S_ISLNK(ls.st_mode)) {
+                bool ad = false;
+                if (ULONG mt = ::tt_link_mark_get(fi.path.c_str(), &ls, &ad)) {
+                    attrs |= 0x400u;
+                    tag = mt;
+                }
+            }
+        }
+        ((ULONG *)b)[0] = attrs;
+        ((ULONG *)b)[1] = tag;
+        break;
+    }
     case 41: if (!need(4)) return io->Status; *(ULONG *)b = __atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE) & 3u; break; /* FileIoCompletionNotificationInformation */
     case 43: if (!need(4)) return io->Status; *(ULONG *)b = 2 /* IoPriorityNormal */; break;            /* FileIoPriorityHintInformation */
     case 46: {                                                                                          /* FileHardLinkInformation */
@@ -1590,6 +1645,11 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
         if (cls == 13) dflags = b[0] ? 1u : 0u;
         else memcpy(&dflags, b, 4);
         if (cls == 64 && (dflags & ~0x1Fu)) return io->Status = (NTSTATUS_)0xC00000BB /* STATUS_NOT_SUPPORTED */;
+        if ((dflags & 1u) && o->u.file.fd >= 0 && !o->u.file.is_dir && !o->u.file.pipe && !o->u.file.sock) {
+            struct stat st{};
+            if (!fstat(o->u.file.fd, &st) && S_ISREG(st.st_mode) && ::tt_vm_file_is_mapped(st.st_dev, st.st_ino))
+                return io->Status = ST_CANNOT_DELETE;
+        }
         extern NTSTATUS tt_share_set_disposition(tt_object *o, ULONG flags);
         NTSTATUS_ s = tt_share_set_disposition(o.get(), dflags);
         if (s) return io->Status = s;
@@ -1698,6 +1758,25 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
             if (root) {
                 std::u16string dp;
                 if (tt_nt_dir_path(root, dp)) return io->Status = ST_OBJECT_TYPE_MISMATCH;
+            } else if (!n.empty() && n[0] == u'\\') {
+                /* Win11 FileRenameInformation NT namespace validation (ntdll:file:2229..2247). */
+                if (n.size() >= 2 && n[1] == u'\\') return io->Status = ST_OBJECT_NAME_INVALID;
+                if (n.size() == 1) return io->Status = ST_OBJECT_TYPE_MISMATCH;
+                bool is_dir = false, trailing_dir = false;
+                if (::tt_nt_resolve_symlinks(n, true, &is_dir, &trailing_dir)) {
+                    if (trailing_dir) return io->Status = ST_OBJECT_NAME_INVALID;
+                    if (is_dir) return io->Status = ST_OBJECT_TYPE_MISMATCH;
+                }
+                if (n.size() >= 2 && n[1] == u'\\') return io->Status = ST_OBJECT_NAME_INVALID;
+                if (n.size() == 1) return io->Status = ST_OBJECT_TYPE_MISMATCH;
+                if (istarts(n, "\\Device\\NamedPipe") && (n.size() == 17 || n[17] == u'\\'))
+                    return io->Status = (NTSTATUS_)0xC00000D4; /* STATUS_NOT_SAME_DEVICE */
+                if (istarts(n, "\\ObjectTypes\\")) return io->Status = ST_OBJECT_TYPE_MISMATCH;
+                if (istarts(n, "\\??\\") && n.size() == 6 && n[5] == u':') return io->Status = ST_INVALID_PARAMETER;
+                if (!istarts(n, "\\??\\") && !istarts(n, "\\DosDevices\\") && !istarts(n, "\\GLOBAL??\\") &&
+                    !istarts(n, "\\SystemRoot") && !istarts(n, "\\Device\\HarddiskVolume")) {
+                    return io->Status = n.find(u'\\', 1) == std::u16string::npos ? (NTSTATUS_)0xC0000034 : ST_OBJECT_PATH_NOT_FOUND;
+                }
             }
             tt_oa oac = { sizeof(OBJECT_ATTRIBUTES_), root, 0, NULL, NULL, true, n };
             std::u16string dst; NTSTATUS_ s = nt_to_win32_oa(oac, dst);
@@ -1774,7 +1853,10 @@ static WINAPI NTSTATUS_ tt_NtQueryVolumeInformationFile(HANDLE h, IOSB *io, void
     switch (cls) {
     case 1: {   /* FileFsVolumeInformation */
         memset(b, 0, 18);
+        int64_t vct = 132539328000000000LL; /* 2021-01-01 00:00:00 UTC */
+        memcpy(b, &vct, 8);
         *(ULONG *)(b + 8) = vol_serial(h, fi);   /* VolumeSerialNumber: GetVolumeInformation's (was st_dev) */
+        b[16] = 1; /* SupportsObjects = TRUE (NTFS) */
         static const char16_t label[] = u"";   /* GetVolumeInformation's label (was "Titania" here only) */
         ULONG w; NTSTATUS_ s = put_name(label, b + 18, len - 18, (ULONG *)(b + 12), &w);
         io->Information = 18 + w;
@@ -1812,7 +1894,7 @@ static WINAPI NTSTATUS_ tt_NtQueryVolumeInformationFile(HANDLE h, IOSB *io, void
         uint64_t *q = (uint64_t *)b;
         q[0] = (uint64_t)vs.f_blocks; q[1] = (uint64_t)vs.f_bavail;
         q[3] = (uint64_t)vs.f_blocks; q[4] = (uint64_t)vs.f_bavail;
-        q[6] = (uint64_t)vs.f_bfree;  q[7] = (uint64_t)vs.f_bfree;
+        q[6] = vs.f_blocks >= vs.f_bavail ? (uint64_t)(vs.f_blocks - vs.f_bavail) : 0ull;
         *(ULONG *)(b + 88) = per; *(ULONG *)(b + 92) = sector;
         io->Information = 96;
         return io->Status = ST_SUCCESS;
@@ -2183,9 +2265,11 @@ static WINAPI NTSTATUS_ tt_NtDeviceIoControlFile(HANDLE h, HANDLE ev, void *apc,
         extern bool tt_reparse_fsctl(tt_object *o, ULONG code, const void *in, ULONG inl, void *out, ULONG outl, NTSTATUS *st, ULONG *ret);
         NTSTATUS st; ULONG n;
         if (tt_reparse_fsctl(o.get(), code, in, inl, out, outl, &st, &n)) {
-            if (io) { io->Status = st; io->Information = n; }
-            /* success and warnings (BUFFER_OVERFLOW) complete the request: its event is set */
-            if (ev && ((ULONG)st >> 30) != 3) { typedef BOOL (WINAPI *se_t)(HANDLE); ((se_t)tt_builtin_lookup("kernel32", "SetEvent"))(ev); }
+            if (((ULONG)st >> 30) != 3) {
+                if (io) { io->Status = st; io->Information = n; }
+                /* success and warnings (BUFFER_OVERFLOW) complete the request: its event is set */
+                if (ev) { typedef BOOL (WINAPI *se_t)(HANDLE); ((se_t)tt_builtin_lookup("kernel32", "SetEvent"))(ev); }
+            }
             return st;
         }
     }
@@ -5407,8 +5491,18 @@ static NTSTATUS_ nt_query_object(HANDLE h, int cls, void *buf, ULONG len, ULONG 
             std::string pn; bool pdir = false;
             if (tt_pipe_nt_root(h, "", &pn, &pdir)) {
                 if (!pn.empty() && pn[0] == '\\') pn.erase(0, 1);
-                s = u"\\Device\\NamedPipe\\" + wide(pn);
+                s = (pdir && pn.empty() && ::tt_pipe_dir_no_slash_has(o.get()))
+                    ? u"\\Device\\NamedPipe"
+                    : u"\\Device\\NamedPipe\\" + wide(pn);
             }
+        }
+        else if (o && o->type == TT_OBJ_FILE && o->u.file.fd < 0 && ::tt_mailslot_any()) {
+            ::tt_mailslot_object_name(o.get(), s);
+        }
+        else if (o && o->type == TT_OBJ_FILE && o->u.file.fd >= 0 && !o->u.file.sock && !o->u.file.comm) {
+            struct stat fst{}, nst{};
+            if (!fstat(o->u.file.fd, &fst) && S_ISCHR(fst.st_mode) && !stat("/dev/null", &nst) && fst.st_rdev == nst.st_rdev)
+                s = u"\\Device\\Null";
         }
         else if (o && o->name) {   /* U+FFFF U+0001 is a NUL in the name, U+FFFF U+FFFF a U+FFFF (ntdll_obj.cpp object_name) */
             /* the canonical name (shobj.cpp tt_pns_translate): "Global\x" in \BaseNamedObjects, "x" in the session's
@@ -5557,6 +5651,8 @@ static WINAPI NTSTATUS_ tt_NtDuplicateObject(HANDLE sp, HANDLE src, HANDLE tp, H
     } else if (dst || !(opts & 1 /* DUPLICATE_CLOSE_SOURCE */)) {
         return ST_INVALID_PARAMETER;
     }
+    if (!(opts & 2 /* DUPLICATE_SAME_ACCESS */) && (access & 0x0DE00000u))
+        return ST_ACCESS_DENIED;
     DWORD saved = tt_get_last_error();
     HANDLE tmp = NULL;
     bool ok = tt_duplicate_handle_internal(sp, src, tp, dst ? &tmp : NULL, access, (attrs & 2) != 0, opts);

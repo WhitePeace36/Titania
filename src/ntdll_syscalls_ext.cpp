@@ -183,7 +183,7 @@ bool read_us(const UNICODE_STRING *us_ptr, std::u16string &out, NTSTATUS *st)
     if (!tt_probe_read_range(us_ptr, sizeof *us_ptr, st)) return false;
     UNICODE_STRING us;
     memcpy(&us, us_ptr, sizeof us);
-    if ((us.Length & 1) || us.Length > us.MaximumLength) { *st = ST_OBJECT_NAME_INVALID; return false; }
+    if ((us.Length & 1) || us.Length >= 0xFFFE || us.Length > us.MaximumLength) { *st = ST_OBJECT_NAME_INVALID; return false; }
     if (us.Length) {
         if (!tt_probe_read_range(us.Buffer, us.Length, st)) return false;
         out.resize(us.Length / 2);
@@ -1447,7 +1447,13 @@ static WINAPI NTSTATUS tt_NtCreateMailslotFile(HANDLE *out, ULONG access, const 
     OA_ oa_copy{}; std::u16string name; bool has_name = false;
     if (!oa) return ST_INVALID_PARAMETER;
     if (!read_oa_name(oa, oa_copy, name, has_name, &st)) return st;
-    if (!has_name) return ST_OBJECT_NAME_INVALID;
+    if (!oa_copy.ObjectName) return oa_copy.RootDirectory ? ST_OBJECT_NAME_INVALID : (NTSTATUS)0xC000003B /* STATUS_OBJECT_PATH_SYNTAX_BAD */;
+    if (oa_copy.RootDirectory) {
+        tt::Ref rr = tt::handle(oa_copy.RootDirectory, 0);
+        if (!rr) return ST_INVALID_HANDLE;
+    }
+    if (!has_name) return (NTSTATUS)0xC000003B; /* STATUS_OBJECT_PATH_SYNTAX_BAD */
+    if (!access) return ST_ACCESS_DENIED;
 
     extern NTSTATUS tt_mailslot_create_nt(HANDLE *out, ULONG access, const std::u16string &name, ULONG oa_attrs,
                                           void *iosb_ptr, ULONG options, ULONG quota, ULONG max_msg_size, int64_t timeout);
@@ -1548,8 +1554,7 @@ static WINAPI NTSTATUS tt_NtQueryEaFile(HANDLE h, IOSB_ *iosb, void *buf, ULONG 
 
     std::vector<EaEntry> all;
     if (!ea_load(f->u.file.fd, all) || all.empty()) {
-        IOSB_ io = { { ST_NO_EAS_ON_FILE }, 0 };
-        memcpy(iosb, &io, sizeof io);
+        if (buf && len) memset(buf, 0, len);
         return ST_NO_EAS_ON_FILE;
     }
 

@@ -148,21 +148,46 @@ static WINAPI BOOL tt_GetVolumePathNamesForVolumeNameW(const WCHAR *vol, WCHAR *
         }
     }
     if (!drive) { tt_set_last_error(valid_guid_fmt ? 2 /* ERROR_FILE_NOT_FOUND */ : ERROR_INVALID_NAME_); return FALSE; }
-    const WCHAR list[] = { (WCHAR)drive, ':', '\\', 0, 0 };
-    if (ret) *ret = 5;
-    if (!out || n < 5) { tt_set_last_error(ERROR_MORE_DATA_); return FALSE; }
-    memcpy(out, list, sizeof list);
+    extern void tt_list_custom_vol_mounts(const char *vol_name, std::vector<std::string> &out);
+    std::vector<WCHAR> list;
+    list.push_back((WCHAR)drive); list.push_back(':'); list.push_back('\\'); list.push_back(0);
+    std::vector<std::string> extras;
+    tt_list_custom_vol_mounts(v.c_str(), extras);
+    for (const auto &mp : extras) {
+        WCHAR *wmp = tt_u2w(mp.c_str(), -1);
+        if (wmp) {
+            for (const WCHAR *q = wmp; *q; q++) list.push_back(*q);
+            list.push_back(0);
+            free(wmp);
+        }
+    }
+    list.push_back(0);
+    if (ret) *ret = (DWORD)list.size();
+    if (!out || n < (DWORD)list.size()) { tt_set_last_error(ERROR_MORE_DATA_); return FALSE; }
+    memcpy(out, list.data(), list.size() * sizeof(WCHAR));
     tt_set_last_error(ERROR_MORE_DATA_);
     return TRUE;
 }
 static WINAPI BOOL tt_GetVolumePathNamesForVolumeNameA(const char *vol, char *out, DWORD n, DWORD *ret)
 {
     if (!vol) { tt_set_last_error(ERROR_INVALID_NAME_); return FALSE; }
-    tt::A16 w(vol); WCHAR buf[8]; DWORD r = 0;
-    if (!tt_GetVolumePathNamesForVolumeNameW(w.c_str(), buf, 8, &r)) { if (ret) *ret = r; return FALSE; }
-    if (ret) *ret = 5;
-    if (!out || n < 5) { tt_set_last_error(ERROR_MORE_DATA_); return FALSE; }
-    for (int i = 0; i < 5; i++) out[i] = (char)buf[i];
+    tt::A16 w(vol); DWORD need = 0;
+    tt_GetVolumePathNamesForVolumeNameW(w.c_str(), nullptr, 0, &need);
+    if (!need) { if (ret) *ret = 0; return FALSE; }
+    std::vector<WCHAR> buf(need); DWORD r = 0;
+    if (!tt_GetVolumePathNamesForVolumeNameW(w.c_str(), buf.data(), need, &r)) { if (ret) *ret = r; return FALSE; }
+    std::string abuf;
+    for (size_t i = 0; i < r; ) {
+        if (!buf[i]) { abuf.push_back(0); break; }
+        char *a = tt_w2acp(&buf[i], -1);
+        if (a) { abuf.append(a); free(a); }
+        abuf.push_back(0);
+        while (i < r && buf[i]) i++;
+        if (i < r) i++;
+    }
+    if (ret) *ret = (DWORD)abuf.size();
+    if (!out || n < (DWORD)abuf.size()) { tt_set_last_error(ERROR_MORE_DATA_); return FALSE; }
+    memcpy(out, abuf.data(), abuf.size());
     return TRUE;
 }
 /* DOS device names: the classic devices, every drive, PhysicalDriveN for each disk (diskdev.cpp) and Volume{G} for each

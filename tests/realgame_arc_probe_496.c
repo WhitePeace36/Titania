@@ -158,7 +158,8 @@ static void test_group_a1_a2(HMODULE nt)
         VirtualFree(alpc_pg, 0, MEM_RELEASE);
     }
 
-    /* A2: Token-Open & Duplicate probe-and-zero (*out = NULL) before handle lookup */
+    /* A2: Token-Open & Duplicate write-probe (*out preserved on failure per Win11 26100 / wave_1217;
+     * NtDuplicateObject still zeros *out on failure). */
     typedef NTSTATUS (WINAPI *NtOpenProcessToken_t)(HANDLE, DWORD, HANDLE *);
     typedef NTSTATUS (WINAPI *NtOpenProcessTokenEx_t)(HANDLE, DWORD, ULONG, HANDLE *);
     typedef NTSTATUS (WINAPI *NtOpenThreadToken_t)(HANDLE, DWORD, BOOLEAN, HANDLE *);
@@ -178,25 +179,25 @@ static void test_group_a1_a2(HMODULE nt)
     CHECK_EQ(pOPT(selft, TOKEN_QUERY, (HANDLE *)badp), ST_ACCESS_VIOLATION);
     HANDLE out = (HANDLE)(uintptr_t)0xDEADBEEF;
     CHECK_EQ(pOPT(badh, TOKEN_QUERY, &out), ST_INVALID_HANDLE);
-    CHECK(out == NULL);
+    CHECK(out == (HANDLE)(uintptr_t)0xDEADBEEF);
     out = (HANDLE)(uintptr_t)0xDEADBEEF;
     CHECK_EQ(pOPTEx(selft, TOKEN_QUERY, 0, &out), ST_OBJECT_TYPE_MISMATCH);
-    CHECK(out == NULL);
+    CHECK(out == (HANDLE)(uintptr_t)0xDEADBEEF);
 
     CHECK_EQ(pOTT(badh, TOKEN_QUERY, TRUE, (HANDLE *)badp), ST_ACCESS_VIOLATION);
     CHECK_EQ(pOTT(selfp, TOKEN_QUERY, TRUE, (HANDLE *)badp), ST_ACCESS_VIOLATION);
     out = (HANDLE)(uintptr_t)0xDEADBEEF;
     CHECK_EQ(pOTT(badh, TOKEN_QUERY, TRUE, &out), ST_INVALID_HANDLE);
-    CHECK(out == NULL);
+    CHECK(out == (HANDLE)(uintptr_t)0xDEADBEEF);
     out = (HANDLE)(uintptr_t)0xDEADBEEF;
     CHECK_EQ(pOTTEx(selfp, TOKEN_QUERY, TRUE, 0, &out), ST_OBJECT_TYPE_MISMATCH);
-    CHECK(out == NULL);
+    CHECK(out == (HANDLE)(uintptr_t)0xDEADBEEF);
 
     CHECK_EQ(pDupTok(badh, TOKEN_QUERY, NULL, FALSE, 1, (HANDLE *)badp), ST_ACCESS_VIOLATION);
     CHECK_EQ(pDupTok(selfp, TOKEN_QUERY, badp, FALSE, 1, &out), ST_ACCESS_VIOLATION);
     out = (HANDLE)(uintptr_t)0xDEADBEEF;
     CHECK_EQ(pDupTok(badh, TOKEN_QUERY, NULL, FALSE, 1, &out), ST_INVALID_HANDLE);
-    CHECK(out == NULL);
+    CHECK(out == (HANDLE)(uintptr_t)0xDEADBEEF);
 
     CHECK_EQ(pDupObj(badh, selfp, selfp, (HANDLE *)badp, 0, 0, 0), ST_ACCESS_VIOLATION);
     out = (HANDLE)(uintptr_t)0xDEADBEEF;

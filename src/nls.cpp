@@ -1874,7 +1874,8 @@ static WINAPI int tt_CompareStringA(DWORD lcid, DWORD flags, const char *a, int 
 static WINAPI int tt_LCMapStringEx(const WCHAR *loc, DWORD flags, const WCHAR *s, int sl, WCHAR *d, int dl, void *v, void *r, LPARAM p)
 {
     (void)r;
-    if (p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    /* Win11 26100: non-zero sortHandle is rejected when an explicit locale name is given, ignored for LOCALE_NAME_USER_DEFAULT (NULL) */
+    if (loc && p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if (v) {
         uint32_t sz = 0;
         if (!tt_peek_u32(v, &sz)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
@@ -2038,16 +2039,20 @@ static BOOL nls_version(const tt_nls_locale *l, DWORD func, NLSVERSIONINFOEX_ *v
     v->dwNLSVersion = packed; v->dwDefinedVersion = packed;
     if (v->dwNLSVersionInfoSize >= sizeof *v) {
         v->dwEffectiveId = l->lcid;
-        memset(v->guidCustomVersion, 0, sizeof v->guidCustomVersion);
-        memcpy(v->guidCustomVersion, &packed, 4);
-        uint32_t h = 2166136261u; for (const WCHAR *p = l->name; *p; p++) h = (h ^ *p) * 16777619u;
-        memcpy(v->guidCustomVersion + 4, &h, 4);
+        /* Windows NLS sort GUID: { sort_id, 0x57ee, 0x1e5c, {0x00,0xb4,0xd0,0x00,0x0b,0xb1,0xe1,0x1e} } */
+        static const BYTE nls_guid_tail[12] = { 0xEE, 0x57, 0x5C, 0x1E, 0x00, 0xB4, 0xD0, 0x00, 0x0B, 0xB1, 0xE1, 0x1E };
+        DWORD sort_id = 1;
+        WORD primary = (WORD)(l->lcid & 0x3FFu);
+        if (primary == 0x0C /* LANG_FRENCH */) sort_id = 3;
+        else if (primary == 0x11 /* LANG_JAPANESE */) sort_id = 0x46;
+        memcpy(v->guidCustomVersion, &sort_id, 4);
+        memcpy(v->guidCustomVersion + 4, nls_guid_tail, 12);
     }
     return TRUE;
 }
 static WINAPI BOOL tt_GetNLSVersionEx(DWORD func, const WCHAR *loc, NLSVERSIONINFOEX_ *v)
 {
-    const tt_nls_locale *l = name_or_fail(loc);
+    const tt_nls_locale *l = name_or_transient(loc);
     return l && nls_version(l, func, v);
 }
 static WINAPI BOOL tt_GetNLSVersion(DWORD func, DWORD lcid, NLSVERSIONINFOEX_ *v)

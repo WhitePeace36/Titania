@@ -3325,11 +3325,13 @@ static void test_object_namespace(void)
     CHECK(pNtOpenDirectoryObject(&h, 1, &rel) == ST_NAME_INV);
     rel.ObjectName = &name;
 
-    /* Access check: open directory with 0 access -> NtQueryDirectoryObject returns STATUS_ACCESS_DENIED,
+    /* Access check: Win11 26100 NtOpenDirectoryObject(0) -> STATUS_ACCESS_DENIED (om.c:3622);
+     * DuplicateHandle(..., 0) yields a 0-access handle where NtQueryDirectoryObject returns STATUS_ACCESS_DENIED,
      * GrantedAccess == 0 (TT_ACCESS_NONE), and WaitForSingleObject is denied (no SYNCHRONIZE) */
     us(&name, L"\\");
     HANDLE no_acc = NULL;
-    CHECK(pNtOpenDirectoryObject(&no_acc, 0, &oa) == 0 && no_acc);
+    CHECK(pNtOpenDirectoryObject(&no_acc, 0, &oa) == ST_ACC_DENIED);
+    CHECK(DuplicateHandle(GetCurrentProcess(), root, GetCurrentProcess(), &no_acc, 0, FALSE, 0) && no_acc);
     unsigned char rawbuf[2048];
     ULONG ctx = 0, retlen = 0;
     CHECK(pNtQueryDirectoryObject(no_acc, rawbuf, sizeof rawbuf, TRUE, TRUE, &ctx, &retlen) == ST_ACC_DENIED);
@@ -3415,13 +3417,21 @@ static void test_object_namespace(void)
     }
     CHECK(found_dev && found_bno && root_cnt >= 5);
 
-    /* Bulk scan (ReturnSingleEntry = FALSE): 0 entries fit -> STATUS_BUFFER_TOO_SMALL with required size (M3) */
+    /* Bulk scan (ReturnSingleEntry = FALSE): 0 entries fit -> Win11 x64 STATUS_MORE_ENTRIES, WoW64 STATUS_BUFFER_TOO_SMALL */
     ctx = 0xdeadbeef; retlen = 0;
+#ifdef _WIN64
+    CHECK(pNtQueryDirectoryObject(root, rawbuf, 0, FALSE, TRUE, &ctx, &retlen) == ST_MORE_ENT);
+    CHECK(ctx == 0 && retlen == sizeof(OBJ_DIR_INFO));
+    ctx = 0xdeadbeef; retlen = 0;
+    CHECK(pNtQueryDirectoryObject(root, rawbuf, sizeof(OBJ_DIR_INFO), FALSE, TRUE, &ctx, &retlen) == ST_MORE_ENT);
+    CHECK(ctx == 0 && retlen == sizeof(OBJ_DIR_INFO));
+#else
     CHECK(pNtQueryDirectoryObject(root, rawbuf, 0, FALSE, TRUE, &ctx, &retlen) == ST_BUF_SMALL);
     CHECK(ctx == 0xdeadbeef && retlen == need1);
     ctx = 0xdeadbeef; retlen = 0;
     CHECK(pNtQueryDirectoryObject(root, rawbuf, sizeof(OBJ_DIR_INFO), FALSE, TRUE, &ctx, &retlen) == ST_BUF_SMALL);
     CHECK(ctx == 0xdeadbeef && retlen == need1);
+#endif
     ctx = 0; retlen = 0;
     CHECK(pNtQueryDirectoryObject(root, rawbuf, need1, FALSE, TRUE, &ctx, &retlen) == ST_MORE_ENT);
     CHECK(ctx == 1 && retlen == need1);
@@ -3522,7 +3532,8 @@ static void test_object_namespace(void)
     CHECK(pNtQuerySymbolicLinkObject(link, &bad_t, &slen) == ST_ACC_VIOL);
     HANDLE link_noacc = NULL;
     us(&name, L"\\??\\C:");
-    CHECK(pNtOpenSymbolicLinkObject(&link_noacc, 0, &oa) == 0 && link_noacc);
+    CHECK(pNtOpenSymbolicLinkObject(&link_noacc, 0, &oa) == ST_ACC_DENIED);
+    CHECK(DuplicateHandle(GetCurrentProcess(), link, GetCurrentProcess(), &link_noacc, 0, FALSE, 0) && link_noacc);
     CHECK(pNtQuerySymbolicLinkObject(link_noacc, &target, &slen) == ST_ACC_DENIED);
     {
         ULONG ob[14] = { 0 }; ULONG ol = 0;
@@ -6640,7 +6651,7 @@ int main(int argc, char **argv)
     WCHAR path[600]; USTR name; OA oa = { sizeof oa, NULL, &name, 0x40 /* OBJ_CASE_INSENSITIVE */ }; IOSB io; HANDLE f;
     CreateDirectoryW(L"ntdir", NULL);
     nt_path(path, L"ntdir\\nt_test.txt"); us(&name, path);
-    CHECK(NtCreateFile(&f, GENERIC_READ | GENERIC_WRITE | DELETE, &oa, &io, NULL, 0x80, FILE_SHARE_READ, 2 /* FILE_CREATE */, 0x40 | 0x20, NULL, 0) == 0 && io.Information == 2);
+    CHECK(NtCreateFile(&f, GENERIC_READ | GENERIC_WRITE | DELETE | SYNCHRONIZE, &oa, &io, NULL, 0x80, FILE_SHARE_READ, 2 /* FILE_CREATE */, 0x40 | 0x20, NULL, 0) == 0 && io.Information == 2);
     CHECK(NtWriteFile(f, NULL, NULL, NULL, &io, "hello nt", 8, NULL, NULL) == 0 && io.Information == 8);
     struct { LARGE_INTEGER Alloc, Eof; ULONG Links; BOOLEAN Delete, Dir; } std_info;
     CHECK(NtQueryInformationFile(f, &io, &std_info, sizeof std_info, 5) == 0 && std_info.Eof.QuadPart == 8 && !std_info.Dir);

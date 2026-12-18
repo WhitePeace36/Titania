@@ -6,7 +6,10 @@
  * directory, file_path.cpp tt_link_mark_get); a host link as IO_REPARSE_TAG_SYMLINK. Other tags (third-party data) are
  * not supported. */
 #include "file_internal.h"
+#include <atomic>
+#include <map>
 #include <string>
+#include <vector>
 
 void tt_share_close(tt_object *o);                     /* share.cpp */
 bool tt_dir_is_empty(const char *path);                /* file_path.cpp */
@@ -20,6 +23,52 @@ constexpr NTSTATUS ST_OK = 0, ST_OVERFLOW = (NTSTATUS)0x80000005, ST_TOO_SMALL =
     ST_INVALID_BUFFER_SIZE = (NTSTATUS)0xC0000206;
 constexpr ULONG TAG_MOUNT_POINT = 0xA0000003u, TAG_SYMLINK = TT_REPARSE_TAG_SYMLINK;
 constexpr ULONG FSCTL_SET = 0x900A4, FSCTL_GET = 0x900A8, FSCTL_DELETE = 0x900AC;
+
+struct InodeKey {
+    dev_t dev; ino_t ino;
+    bool operator<(const InodeKey &o) const { return dev < o.dev || (dev == o.dev && ino < o.ino); }
+};
+pthread_mutex_t raw_reparse_lock = PTHREAD_MUTEX_INITIALIZER;
+std::map<InodeKey, std::vector<uint8_t>> raw_reparse_map;
+std::atomic<uint32_t> custom_reparse_cnt{ 0 };
+std::atomic<uint32_t> raw_reparse_cnt{ 0 };
+
+void raw_reparse_set(dev_t dev, ino_t ino, const uint8_t *buf, size_t len)
+{
+    uint32_t tag = 0;
+    if (len >= 4) memcpy(&tag, buf, 4);
+    bool is_custom = !(tag & 0x80000000u);
+    tt::ScopedLock l(raw_reparse_lock);
+    auto it = raw_reparse_map.find({ dev, ino });
+    if (it != raw_reparse_map.end()) {
+        uint32_t old_tag = 0;
+        if (it->second.size() >= 4) memcpy(&old_tag, it->second.data(), 4);
+        if (!(old_tag & 0x80000000u)) custom_reparse_cnt.fetch_sub(1, std::memory_order_release);
+    } else {
+        raw_reparse_cnt.fetch_add(1, std::memory_order_release);
+    }
+    raw_reparse_map[{ dev, ino }].assign(buf, buf + len);
+    if (is_custom) custom_reparse_cnt.fetch_add(1, std::memory_order_release);
+}
+void raw_reparse_del(dev_t dev, ino_t ino)
+{
+    tt::ScopedLock l(raw_reparse_lock);
+    auto it = raw_reparse_map.find({ dev, ino });
+    if (it == raw_reparse_map.end()) return;
+    uint32_t old_tag = 0;
+    if (it->second.size() >= 4) memcpy(&old_tag, it->second.data(), 4);
+    if (!(old_tag & 0x80000000u)) custom_reparse_cnt.fetch_sub(1, std::memory_order_release);
+    raw_reparse_map.erase(it);
+    raw_reparse_cnt.fetch_sub(1, std::memory_order_release);
+}
+bool raw_reparse_get(dev_t dev, ino_t ino, std::vector<uint8_t> &out)
+{
+    tt::ScopedLock l(raw_reparse_lock);
+    auto it = raw_reparse_map.find({ dev, ino });
+    if (it == raw_reparse_map.end()) return false;
+    out = it->second;
+    return true;
+}
 
 NTSTATUS errno_status(int e)
 {
@@ -70,6 +119,20 @@ NTSTATUS get_reparse(tt_object *o, ULONG inl, void *out, ULONG outl, ULONG *ret)
 {
     if (inl) return ST_INVALID_PARAMETER_;
     if (!out || !outl) return ST_INVALID_USER_BUFFER;
+    struct stat ls{};
+    bool has_ls = !fstat(o->u.file.fd, &ls);
+    std::vector<uint8_t> raw;
+    if (has_ls && raw_reparse_get(ls.st_dev, ls.st_ino, raw)) {
+        if (raw.size() >= 4 && ((rd32(raw.data()) & 0x80000000u) != 0) == (o->u.file.link == TT_FILE_LINK)) {
+            if (outl < 24) return ST_TOO_SMALL;
+            ULONG total = (ULONG)raw.size();
+            ULONG c = total < outl ? total : outl;
+            memcpy(out, raw.data(), c);
+            *ret = c;
+            return c < total ? ST_OVERFLOW : ST_OK;
+        }
+        raw_reparse_del(ls.st_dev, ls.st_ino);
+    }
     if (o->u.file.link != TT_FILE_LINK) return ST_NOT_REPARSE;
     if (outl < 24) return ST_TOO_SMALL;   /* under sizeof(REPARSE_DATA_BUFFER) (Win11: 8 bytes are too small too) */
     char t[PATH_MAX];
@@ -81,8 +144,7 @@ NTSTATUS get_reparse(tt_object *o, ULONG inl, void *out, ULONG outl, ULONG *ret)
     ULONG flags = 0;
     std::string lpath, rsub, rprint;
     uint32_t rflags = 0;
-    struct stat ls;
-    if (tt_handle_name(o, &lpath) && !fstat(o->u.file.fd, &ls) && tt_link_rtarget_get(lpath.c_str(), &ls, &rflags, &rsub, &rprint)) {
+    if (tt_handle_name(o, &lpath) && has_ls && tt_link_rtarget_get(lpath.c_str(), &ls, &rflags, &rsub, &rprint)) {
         sub = u16(rsub.c_str());
         print = u16(rprint.c_str());
         flags = rflags;
@@ -148,54 +210,106 @@ NTSTATUS parse_target(const uint8_t *in, ULONG inl, ULONG tag, const std::string
     free(p8);
     std::string w = orig_sub;
     if (relative) {
-        if (w.size() > 1 && w[1] == ':') return ST_DATA_INVALID;
-        if (w[0] == '\\' || w[0] == '/') {
+        if ((w.size() > 1 && w[1] == ':') || w.find('/') != std::string::npos ||
+            w.find("\\\\") != std::string::npos || !w.compare(0, 4, "\\??\\")) {
+            *target = ".tt-nt-bad/c0000033";   /* STATUS_OBJECT_NAME_INVALID */
+            *save_rt = true; *rt_flags = 1; *rt_sub = orig_sub; *rt_print = orig_print;
+            return ST_OK;
+        }
+        if (w[0] == '\\') {
             /* Root-relative symlink ("\foo" / "\") with SYMLINK_FLAG_RELATIVE: resolve on the link's own drive for Linux traversal,
              * and keep the exact Windows SubstituteName/PrintName/Flags in rtarget metadata. */
-            if (w.size() > 1 && (w[1] == '\\' || w[1] == '/')) return ST_DATA_INVALID;
             char *lw = tt_unix_to_win(link_unix.c_str());
             char drv = (lw && isalpha((unsigned char)lw[0]) && lw[1] == ':') ? lw[0] : 'C';
             free(lw);
             std::string dw = std::string(1, drv) + ":" + w;
             char *u = tt_win_to_unix(dw.c_str());
-            if (!u) return ST_DATA_INVALID;
+            if (!u) { *target = ".tt-nt-bad/c0000033"; *save_rt = true; *rt_flags = 1; *rt_sub = orig_sub; *rt_print = orig_print; return ST_OK; }
             *target = u;
             free(u);
             *save_rt = true; *rt_flags = 1; *rt_sub = orig_sub; *rt_print = orig_print;
             return ST_OK;
         }
+        /* Check if relative ".." chain unwinds past the drive root (Win11: STATUS_IO_REPARSE_DATA_INVALID). */
+        char *lw = tt_unix_to_win(link_unix.c_str());
+        int depth = 0;
+        if (lw && isalpha((unsigned char)lw[0]) && lw[1] == ':') {
+            const char *p = lw + 2;
+            while (*p == '\\' || *p == '/') p++;
+            const char *last = strrchr(p, '\\');
+            if (last) {
+                for (const char *q = p; q <= last; q++) if (*q == '\\') depth++;
+            }
+        }
+        free(lw);
+        int cur_d = depth;
+        bool underflow = false;
+        size_t pos = 0;
+        while (pos < w.size()) {
+            size_t sl = w.find('\\', pos);
+            size_t end = sl == std::string::npos ? w.size() : sl;
+            std::string seg = w.substr(pos, end - pos);
+            if (seg == "..") { if (--cur_d < 0) { underflow = true; break; } }
+            else if (!seg.empty() && seg != ".") cur_d++;
+            if (sl == std::string::npos) break;
+            pos = sl + 1;
+        }
+        if (underflow) {
+            *target = ".tt-nt-bad/c0000278";   /* STATUS_IO_REPARSE_DATA_INVALID */
+            *save_rt = true; *rt_flags = 1; *rt_sub = orig_sub; *rt_print = orig_print;
+            return ST_OK;
+        }
         for (char &ch : w) if (ch == '\\') ch = '/';
+        while (w.size() >= 2 && w[w.size() - 2] == '/' && w.back() == '.') w.resize(w.size() - 2);
         *target = w;
+        *save_rt = true; *rt_flags = 1; *rt_sub = orig_sub; *rt_print = orig_print;
         return ST_OK;
     }
     bool had_nt = !w.compare(0, 4, "\\??\\");
-    bool had_win_q = tag == TAG_SYMLINK && !w.compare(0, 4, "\\\\?\\");
-    if (had_nt || had_win_q) w.erase(0, 4);
-    else if (tag == TAG_MOUNT_POINT) return ST_DATA_INVALID;   /* a junction names an NT path */
-    if (!strncasecmp(w.c_str(), "Volume{", 7) && w.size() >= 44 && w[43] == '}' && (w.size() == 44 || w[44] == '\\' || w[44] == '/')) {
-        std::string vp = "\\\\?\\" + w + (w.size() == 44 ? "\\" : "");
-        char *u = tt_win_to_unix(vp.c_str());
-        if (!u) return ST_DATA_INVALID;
-        *target = u;
-        free(u);
+    if (had_nt) {
+        w.erase(0, 4);
+        /* Reject raw "." or ".." components inside absolute NT reparse targets (Win11: PATH_NOT_FOUND for "\.\", NAME_INVALID for "\..\"). */
+        if (w.find("\\..\\") != std::string::npos || (w.size() >= 3 && !w.compare(w.size() - 3, 3, "\\.."))) {
+            *target = ".tt-nt-bad/c0000033";   /* STATUS_OBJECT_NAME_INVALID */
+            *save_rt = true; *rt_flags = 0; *rt_sub = orig_sub; *rt_print = orig_print;
+            return ST_OK;
+        }
+        if (w.find("\\.\\") != std::string::npos || (w.size() >= 2 && !w.compare(w.size() - 2, 2, "\\."))) {
+            *target = ".tt-nt-bad/c000003a";   /* STATUS_OBJECT_PATH_NOT_FOUND */
+            *save_rt = true; *rt_flags = 0; *rt_sub = orig_sub; *rt_print = orig_print;
+            return ST_OK;
+        }
+        if (!strncasecmp(w.c_str(), "Volume{", 7) && w.size() >= 44 && w[43] == '}' && (w.size() == 44 || w[44] == '\\' || w[44] == '/')) {
+            std::string vp = "\\\\?\\" + w + (w.size() == 44 ? "\\" : "");
+            char *u = tt_win_to_unix(vp.c_str());
+            if (!u) return ST_DATA_INVALID;
+            *target = u;
+            free(u);
+            *save_rt = true; *rt_flags = 0; *rt_sub = orig_sub; *rt_print = orig_print;
+            return ST_OK;
+        }
+        if (w.size() >= 3 && w[1] == ':' && (w[2] == '\\' || w[2] == '/') && isalpha((unsigned char)w[0])) {
+            char *u = tt_win_to_unix(w.c_str());
+            if (!u) return ST_DATA_INVALID;
+            *target = u;
+            free(u);
+            *save_rt = true; *rt_flags = 0; *rt_sub = orig_sub; *rt_print = orig_print;
+            return ST_OK;
+        }
+        *target = ".tt-nt-bad/c0000033";
         *save_rt = true; *rt_flags = 0; *rt_sub = orig_sub; *rt_print = orig_print;
         return ST_OK;
     }
-    if (w.size() >= 3 && w[1] == ':' && (w[2] == '\\' || w[2] == '/') && isalpha((unsigned char)w[0])) {
-        char *u = tt_win_to_unix(w.c_str());
-        if (!u) return ST_DATA_INVALID;
-        *target = u;
-        free(u);
-        if (had_win_q) { *save_rt = true; *rt_flags = 0; *rt_sub = orig_sub; *rt_print = orig_print; }
-        return ST_OK;
-    }
-    if (tag == TAG_SYMLINK && (had_nt || had_win_q) && !w.empty()) {
-        /* Non-drive NT/extended target (e.g. "\??\foo" or "\\?\foo"): keep exact Windows reparse data with a dangling host link. */
-        *target = ".tt-nt-target/" + w;
+    if (tag == TAG_SYMLINK && !strncasecmp(w.c_str(), "\\Device\\NamedPipe", 17)) {
+        *target = ".tt-nt-dev/" + w;
         *save_rt = true; *rt_flags = 0; *rt_sub = orig_sub; *rt_print = orig_print;
         return ST_OK;
     }
-    return ST_NOT_SUPPORTED;
+    /* Arbitrary non-NT target (e.g. "foobar", "\\?\...", "C:\...", ".\..."): Win11 accepts FSCTL_SET_REPARSE_POINT
+     * and fails later resolution with STATUS_OBJECT_NAME_INVALID. */
+    *target = ".tt-nt-bad/c0000033";
+    *save_rt = true; *rt_flags = 0; *rt_sub = orig_sub; *rt_print = orig_print;
+    return ST_OK;
 }
 
 /* SET on a directory replaces it (rmdir + rename, a short window another name can take): other handles to it keep the
@@ -203,11 +317,15 @@ NTSTATUS parse_target(const uint8_t *in, ULONG inl, ULONG tag, const std::string
 NTSTATUS set_reparse(tt_object *o, const void *in, ULONG inl)
 {
     const uint8_t *b = (const uint8_t *)in;
-    if (!b || inl < 8 || rd16(b + 4) + 8u != inl) return ST_DATA_INVALID;
+    if (!b || inl < 8) return ST_DATA_INVALID;
     ULONG tag = rd32(b);
     if (tag == 0 || tag == 1) return ST_TAG_INVALID;
-    if (!(tag & 0x80000000u) && inl < 24) return ST_DATA_INVALID;   /* a third-party tag has a GUID header (REPARSE_GUID_DATA_BUFFER) */
-    if (tag != TAG_SYMLINK && tag != TAG_MOUNT_POINT) return ST_NOT_SUPPORTED;
+    bool is_ms = (tag & 0x80000000u) != 0;
+    if (is_ms) {
+        if (rd16(b + 4) + 8u != inl) return ST_DATA_INVALID;
+    } else {
+        if (inl < 24 || rd16(b + 4) + 24u != inl) return ST_DATA_INVALID;
+    }
     if (o->u.file.access && !(o->u.file.access & (2 /* FILE_WRITE_DATA */ | 0x100 /* FILE_WRITE_ATTRIBUTES */))) return ST_ACCESS_DENIED_;
     if (o->u.file.link == TT_FILE_VIA_LINK) return ST_ACCESS_DENIED_;   /* the target behind a link: never changed through it */
     std::string path;
@@ -217,14 +335,31 @@ NTSTATUS set_reparse(tt_object *o, const void *in, ULONG inl)
     bool link = o->u.file.link == TT_FILE_LINK;
     bool plain = o->u.file.link == TT_FILE_VIA_PLAIN;   /* a prefix folder: its prefix link is replaced, the host folder stays */
     if (fstat(o->u.file.fd, &st)) return errno_status(errno);   /* a link opened as itself: the link's own stat */
+    if (!is_ms) {
+        /* Custom (third-party) reparse tag: attach raw REPARSE_GUID_DATA_BUFFER bytes to the inode without turning it into a symlink. */
+        if (link) return ST_TAG_MISMATCH;
+        bool dir = S_ISDIR(st.st_mode);
+        if (dir && !(tag & 0x10000000u /* IO_REPARSE_TAG_DIRECTORY */) && !tt_dir_is_empty(path.c_str()))
+            return ST_NOT_EMPTY;
+        std::vector<uint8_t> existing;
+        if (raw_reparse_get(st.st_dev, st.st_ino, existing) && existing.size() >= 24) {
+            if (rd32(existing.data()) != tag || memcmp(existing.data() + 8, b + 8, 16) != 0)
+                return ST_TAG_MISMATCH;
+        }
+        raw_reparse_set(st.st_dev, st.st_ino, b, inl);
+        return ST_OK;
+    }
+    if (tag != TAG_SYMLINK && tag != TAG_MOUNT_POINT) return ST_NOT_SUPPORTED;
     bool dir = link ? (tt_file_link_stat(o, nullptr) & 0x10) != 0 : S_ISDIR(st.st_mode);
     if (tag == TAG_MOUNT_POINT && !dir) return ST_NOT_A_DIRECTORY;   /* before the tag check: a file symlink (Win11) */
     ULONG made = link ? tt_link_mark_get(path.c_str(), &st, nullptr) : 0;
     if (made && made != tag) return ST_TAG_MISMATCH;   /* new data for a reparse point keeps its tag */
     if (!link) {
+        std::vector<uint8_t> existing;
+        if (raw_reparse_get(st.st_dev, st.st_ino, existing)) return ST_TAG_MISMATCH;
         if (!dir && !S_ISREG(st.st_mode)) return ST_INVALID_PARAMETER_;
         if (dir && !tt_dir_is_empty(path.c_str())) return ST_NOT_EMPTY;
-        if (!dir && st.st_size) return ST_NOT_SUPPORTED;   /* a host link holds no data of its own */
+        if (!dir && st.st_size) return ST_DATA_INVALID;   /* Win11: non-empty file returns STATUS_IO_REPARSE_DATA_INVALID */
     }
     std::string target, rt_sub, rt_print;
     bool save_rt = false;
@@ -240,9 +375,11 @@ NTSTATUS set_reparse(tt_object *o, const void *in, ULONG inl)
         unlink(tmp.c_str());
         return errno_status(e);
     }
-    if (link) tt_link_mark_drop(path.c_str(), &st);   /* the replaced link's mark (keyed by its inode) */
+    if (link) { raw_reparse_del(st.st_dev, st.st_ino); tt_link_mark_drop(path.c_str(), &st); }
     tt_link_mark_set(path.c_str(), tag, dir);
     if (save_rt) tt_link_rtarget_set(path.c_str(), rt_flags, rt_sub, rt_print);
+    struct stat nst{};
+    if (!lstat(path.c_str(), &nst)) raw_reparse_set(nst.st_dev, nst.st_ino, b, inl);
     return rebind(o, path, open(path.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC), true, dir);
 }
 
@@ -253,15 +390,28 @@ NTSTATUS delete_reparse(tt_object *o, const void *in, ULONG inl)
     if (inl < 8) return ST_DATA_INVALID;
     ULONG tag = rd32(b);
     if (tag == 0 || tag == 1) return ST_TAG_INVALID;
-    /* the bare header, of REPARSE_DATA_BUFFER (8) or REPARSE_GUID_DATA_BUFFER (24): Win11 takes either */
-    if (rd16(b + 4) != 0 || (inl != 8 && inl != 24)) return ST_DATA_INVALID;
+    bool is_ms = (tag & 0x80000000u) != 0;
+    /* Microsoft tags: REPARSE_DATA_BUFFER_HEADER_SIZE (8) or sizeof(REPARSE_DATA_BUFFER) (24);
+     * Custom tags: REPARSE_GUID_DATA_BUFFER_HEADER_SIZE (24). Never sizeof(REPARSE_GUID_DATA_BUFFER) (28). */
+    if (rd16(b + 4) != 0 || (is_ms ? (inl != 8 && inl != 24) : (inl != 24))) return ST_DATA_INVALID;
+    struct stat ls{};
+    if (fstat(o->u.file.fd, &ls)) return errno_status(errno);
+    if (!is_ms) {
+        std::vector<uint8_t> existing;
+        if (!raw_reparse_get(ls.st_dev, ls.st_ino, existing) || existing.size() < 24) {
+            return o->u.file.link == TT_FILE_LINK ? ST_TAG_MISMATCH : ST_NOT_REPARSE;
+        }
+        if (rd32(existing.data()) != tag || memcmp(existing.data() + 8, b + 8, 16) != 0)
+            return ST_TAG_MISMATCH;
+        if (o->u.file.access && !(o->u.file.access & (2 | 0x100))) return ST_ACCESS_DENIED_;
+        raw_reparse_del(ls.st_dev, ls.st_ino);
+        return ST_OK;
+    }
     if (o->u.file.link != TT_FILE_LINK) return ST_NOT_REPARSE;
     if (tag != TAG_SYMLINK && tag != TAG_MOUNT_POINT) return ST_TAG_MISMATCH;
     if (o->u.file.access && !(o->u.file.access & (2 | 0x100))) return ST_ACCESS_DENIED_;
     std::string path;
     if (!tt_handle_name(o, &path)) return ST_NAME_NOT_FOUND;
-    struct stat ls;
-    if (fstat(o->u.file.fd, &ls)) return errno_status(errno);
     ULONG made = tt_link_mark_get(path.c_str(), &ls, nullptr);
     if (made && made != tag) return ST_TAG_MISMATCH;   /* a junction is no symlink, nor the other way round */
     bool dir = (tt_file_link_stat(o, nullptr) & 0x10) != 0;
@@ -272,6 +422,7 @@ NTSTATUS delete_reparse(tt_object *o, const void *in, ULONG inl)
         if (n <= 0) return n == 0 ? ST_NOT_REPARSE : errno_status(errno);
         t[n] = 0;
         if (unlink(path.c_str())) return errno_status(errno);
+        raw_reparse_del(ls.st_dev, ls.st_ino);
         tt_link_mark_drop(path.c_str(), &ls);
         if (mkdir(path.c_str(), 0755)) { int e = errno; if (symlink(t, path.c_str())) {} return errno_status(e); }   /* the link back */
         return rebind(o, path, open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC), false, true);
@@ -280,10 +431,61 @@ NTSTATUS delete_reparse(tt_object *o, const void *in, ULONG inl)
     int fd = open(tmp.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
     if (fd < 0) return errno_status(errno);
     if (rename(tmp.c_str(), path.c_str())) { int e = errno; close(fd); unlink(tmp.c_str()); return errno_status(e); }
+    raw_reparse_del(ls.st_dev, ls.st_ino);
     tt_link_mark_drop(path.c_str(), &ls);
     return rebind(o, path, fd, false, false);
 }
 } // namespace
+
+bool tt_reparse_custom_any(void)
+{
+    return custom_reparse_cnt.load(std::memory_order_acquire) != 0;
+}
+
+void tt_reparse_raw_del(dev_t dev, ino_t ino)
+{
+    if (raw_reparse_cnt.load(std::memory_order_acquire) == 0) return;
+    raw_reparse_del(dev, ino);
+}
+
+bool tt_reparse_custom_get(dev_t dev, ino_t ino, ULONG *tag_out)
+{
+    if (!custom_reparse_cnt.load(std::memory_order_acquire)) return false;
+    tt::ScopedLock l(raw_reparse_lock);
+    auto it = raw_reparse_map.find({ dev, ino });
+    if (it == raw_reparse_map.end() || it->second.size() < 4) return false;
+    uint32_t tag = 0;
+    memcpy(&tag, it->second.data(), 4);
+    if (tag & 0x80000000u) return false;
+    if (tag_out) *tag_out = tag;
+    return true;
+}
+
+bool tt_reparse_bad_target_status(const char *unix_path, NTSTATUS *st_out)
+{
+    if (!unix_path) return false;
+    char t[PATH_MAX];
+    ssize_t n = readlink(unix_path, t, sizeof t - 1);
+    if (n <= 0) return false;
+    t[n] = 0;
+    if (!strncmp(t, ".tt-nt-bad/", 11) && n >= 19) {
+        unsigned long v = strtoul(t + 11, nullptr, 16);
+        if (st_out) *st_out = (NTSTATUS)v;
+        return true;
+    }
+    return false;
+}
+
+bool tt_reparse_dev_target(const char *unix_path, std::string &dev_out)
+{
+    if (!unix_path) return false;
+    char t[PATH_MAX];
+    ssize_t n = readlink(unix_path, t, sizeof t - 1);
+    if (n <= 11 || strncmp(t, ".tt-nt-dev/", 11) != 0) return false;
+    t[n] = 0;
+    dev_out.assign(t + 11);
+    return true;
+}
 
 /* the reparse FSCTLs on a file handle (DeviceIoControl, NtFsControlFile); false: not one of them */
 bool tt_reparse_fsctl(tt_object *o, ULONG code, const void *in, ULONG inl, void *out, ULONG outl, NTSTATUS *st, ULONG *ret)

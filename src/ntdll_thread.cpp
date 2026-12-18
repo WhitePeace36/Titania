@@ -521,6 +521,7 @@ static WINAPI NTSTATUS tt_NtGetNextThread(HANDLE process, HANDLE thread, DWORD a
         }
         have_prev = true;
     }
+    if (!access) return ST_NO_MORE_ENTRIES;
 
     std::vector<DWORD> tids;
     if (pid == getpid()) {
