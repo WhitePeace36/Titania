@@ -95,7 +95,7 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "shcore", "user32" }, { "shell32", "user32" }, { "shfolder", "user32" }, { "windows.storage", "windows.storage" }, { "combase", "user32" }, { "shlwapi", "user32" }, { "ole32", "user32" }, { "oleaut32", "user32" },
     { "olecli32", "olecli32" }, { "coml2", "coml2" }, { "olesvr32", "olesvr32" }, { "wintypes", "wintypes" }, { "olepro32", "olepro32" },
     { "iprop", "iprop" }, { "xolehlp", "xolehlp" }, { "actxprxy", "actxprxy" }, { "mtxdm", "mtxdm" }, { "rometadata", "rometadata" },
-    { "comctl32", "user32" }, { "comdlg32", "comdlg32" }, { "oledlg", "oledlg" }, { "msimg32", "msimg32" }, { "usp10", "usp10" }, { "propsys", "propsys" }, { "mfplat", "mfplat" }, { "mfreadwrite", "mfreadwrite" }, { "wmvcore", "wmvcore" }, { "wmasf", "wmasf" }, { "mf", "mfplat" }, { "evr", "evr" }, { "mfmediaengine", "mfmediaengine" }, { "mfplay", "mfplay" }, { "mfsrcsnk", "mfsrcsnk" }, { "mfasfsrcsnk", "mfasfsrcsnk" }, { "mfmp4srcsnk", "mfmp4srcsnk" }, { "mfh264enc", "mfh264enc" }, { "msmpeg2vdec", "msmpeg2vdec" }, { "mp3dmod", "mp3dmod" }, { "rtworkq", "rtworkq" },
+    { "comctl32", "user32" }, { "comdlg32", "comdlg32" }, { "oledlg", "oledlg" }, { "msimg32", "msimg32" }, { "usp10", "usp10" }, { "propsys", "propsys" }, { "mfplat", "mfplat" }, { "mfreadwrite", "mfreadwrite" }, { "wmvcore", "wmvcore" }, { "wmasf", "wmasf" }, { "mf", "mfplat" }, { "evr", "evr" }, { "mfmediaengine", "mfmediaengine" }, { "mfplay", "mfplay" }, { "mfsrcsnk", "mfsrcsnk" }, { "mfasfsrcsnk", "mfasfsrcsnk" }, { "mfmp4srcsnk", "mfmp4srcsnk" }, { "mfh264enc", "mfh264enc" }, { "msmpeg2vdec", "msmpeg2vdec" }, { "mp3dmod", "mp3dmod" }, { "msauddecmft", "msauddecmft" }, { "mfksproxy", "mfksproxy" }, { "mfsensorgroup", "mfsensorgroup" }, { "rtworkq", "rtworkq" },
     { "winspool.drv", "winspool.drv" }, { "winspool", "winspool.drv" },
     { "spoolss", "spoolss" }, { "localspl", "localspl" }, { "winprint", "winprint" }, { "localui", "localui" }, { "printui", "printui" },
     { "prntvpt", "prntvpt" }, { "xpsprint", "xpsprint" }, { "xpssvcs", "xpssvcs" }, { "t2embed", "t2embed" }, { "fontsub", "fontsub" }, { "fntcache", "fntcache" }, { "msls31", "msls31" },
@@ -112,11 +112,12 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "amstream", "amstream" }, { "devenum", "devenum" }, { "qcap", "qcap" }, { "qasf", "qasf" }, { "qdvd", "qdvd" },
     { "l3codecx.ax", "l3codecx.ax" }, { "vidreszr", "vidreszr" }, { "wmp", "wmp" }, { "ksproxy.ax", "ksproxy.ax" }, { "strmdll", "strmdll" },
     /* audio/video multimedia drivers (src/mm_drivers.cpp, src/vfw_codecs.cpp) */
-    { "dmusic32", "dmusic32" }, { "midimap", "midimap" }, { "msacm32.drv", "msacm32.drv" },
-    /* DirectMusic & DirectSoundWave (src/dmusic.cpp) */
-    { "dmusic", "dmusic" }, { "dmime", "dmime" }, { "dmloader", "dmloader" },
-    { "dmsynth", "dmsynth" }, { "dmstyle", "dmstyle" }, { "dmband", "dmband" },
-    { "dmcompos", "dmcompos" }, { "dmscript", "dmscript" }, { "dswave", "dswave" },
+    { "dmusic32", "dmusic32" }, { "midimap", "midimap" }, { "msacm32.drv", "msacm32.drv" }, { "wdmaud.drv", "wdmaud.drv" },
+    /* DirectMusic, DirectSoundWave & DirectSound FX DMOs (src/dmusic.cpp, src/dsound_fx.cpp) */
+    { "dmusic", "dmusic" }, { "dmloader", "dmloader" }, { "dmsynth", "dmsynth" }, { "dswave", "dswave" }, { "dsdmo", "dsdmo" },
+#if !TT_64
+    { "dmime", "dmime" }, { "dmstyle", "dmstyle" }, { "dmband", "dmband" }, { "dmcompos", "dmcompos" }, { "dmscript", "dmscript" },
+#endif
     { "imaadp32.acm", "imaadp32.acm" }, { "msadp32.acm", "msadp32.acm" }, { "msg711.acm", "msg711.acm" },
     { "msgsm32.acm", "msgsm32.acm" }, { "l3codeca.acm", "l3codeca.acm" },
     { "mcicda", "mcicda" }, { "mciseq", "mciseq" }, { "mciwave", "mciwave" },
@@ -130,8 +131,11 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "hlink", "hlink" }, { "iertutil", "iertutil" }, { "ieframe", "ieframe" },
     { "mshtml", "mshtml" }, { "npmshtml", "npmshtml" }, { "scrrun", "scrrun" }, { "bcp47langs", "bcp47langs" },
     { "jsproxy", "jsproxy" }, { "hhctrl.ocx", "hhctrl.ocx" },
-    { "wshom.ocx", "wshom.ocx" }, { "vbscript", "vbscript" }, { "jscript", "jscript" },
-    { "msscript.ocx", "msscript.ocx" }, { "itss", "itss" }, { "scrobj", "scrobj" }, { "infosoft", "infosoft" },
+    { "wshom.ocx", "wshom.ocx" }, { "vbscript", "vbscript" }, { "jscript", "jscript" }, { "jscript9", "jscript9" },
+#if !TT_64
+    { "msscript.ocx", "msscript.ocx" },
+#endif
+    { "itss", "itss" }, { "scrobj", "scrobj" }, { "infosoft", "infosoft" },
     { "wlanapi", "wlanapi" }, { "windows.networking", "windows.networking" },
     { "windows.networking.connectivity", "windows.networking.connectivity" }, { "windows.networking.hostname", "windows.networking.hostname" },
     { "netprofm", "netprofm" },
@@ -142,7 +146,7 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "dpvoice", "dpvoice" }, { "dpwsockx", "dpwsockx" },
     /* XML & WMI */
     { "xmllite", "xmllite" }, { "msxml3", "msxml3" }, { "msxml6", "msxml6" }, { "taskschd", "taskschd" },
-    { "wbemprox", "wbemprox" }, { "wmiutils", "wmiutils" }, { "wbemdisp", "wbemdisp" },
+    { "wbemprox", "wbemprox" }, { "wbemsvc", "wbemsvc" }, { "fastprox", "fastprox" }, { "wmiutils", "wmiutils" }, { "wbemdisp", "wbemdisp" },
     /* directory services (src/activeds.cpp) */
     { "activeds", "activeds" },
     { "lz32", "kernel32" }, { "icu", "icu" }, { "icuuc", "icuuc" }, { "icuin", "icuin" }, { "normaliz", "kernel32" },

@@ -116,6 +116,13 @@ static void check_qi_rules(IUnknown *unk, const GUID *primary_iid, int has_dmobj
     if (u1) IUnknown_Release(u1);
 }
 
+static int is_wow64_only_dm_dll(const char *dll)
+{
+    return strcmp(dll, "dmime.dll") == 0 || strcmp(dll, "dmband.dll") == 0 ||
+           strcmp(dll, "dmcompos.dll") == 0 || strcmp(dll, "dmstyle.dll") == 0 ||
+           strcmp(dll, "dmscript.dll") == 0;
+}
+
 static void test_all_48_classes_and_9_dlls(void)
 {
     static const char *const k_dlls[9] = {
@@ -123,9 +130,15 @@ static void test_all_48_classes_and_9_dlls(void)
         "dmband.dll", "dmcompos.dll", "dmstyle.dll", "dmscript.dll", "dswave.dll"
     };
 
-    /* Verify all 9 DLLs load and export exact 4 COM server functions */
+    /* Verify DLL presence matches Win11 26100 (sweep101 d4_dll: dmime/dmband/dmcompos/dmstyle/dmscript are 32-bit-only) */
     for (int i = 0; i < 9; i++) {
         HMODULE hm = LoadLibraryA(k_dlls[i]);
+#ifdef _WIN64
+        if (is_wow64_only_dm_dll(k_dlls[i])) {
+            CHECK(hm == NULL, k_dlls[i]);
+            continue;
+        }
+#endif
         CHECK(hm != NULL, k_dlls[i]);
         if (!hm) continue;
         PFN_DllGetClassObject pGCO = (PFN_DllGetClassObject)(void *)GetProcAddress(hm, "DllGetClassObject");
@@ -213,6 +226,12 @@ static void test_all_48_classes_and_9_dlls(void)
         /* 1. CoCreateInstance */
         IUnknown *unk = NULL;
         HRESULT hr = CoCreateInstance(s->clsid, NULL, CLSCTX_INPROC_SERVER, &IID_IUnknown, (void **)&unk);
+#ifdef _WIN64
+        if (is_wow64_only_dm_dll(s->dll)) {
+            CHECK(hr == REGDB_E_CLASSNOTREG && unk == NULL, s->name);
+            continue;
+        }
+#endif
         CHECK(hr == S_OK && unk != NULL, s->name);
         if (unk) {
             check_qi_rules(unk, s->primary_iid, s->has_dmobj, s->has_persist, s->name);
@@ -443,7 +462,8 @@ static void test_synth_and_sink(void)
 
 static void test_performance_segment_loader_script(void)
 {
-    /* Performance8 + Segment8 + Tracks + AudioPath */
+#ifndef _WIN64
+    /* Performance8 + Segment8 + Tracks + AudioPath (dmime/dmscript are 32-bit-only on Win11 26100, sweep101 dmusic/dm_seg) */
     IDirectMusicPerformance8 *perf = NULL;
     CHECK(CoCreateInstance(&CLSID_DirectMusicPerformance, NULL, CLSCTX_INPROC_SERVER, &IID_IDirectMusicPerformance8, (void **)&perf) == S_OK && perf, "CoCreate Performance8");
     if (!perf) return;
@@ -532,7 +552,10 @@ static void test_performance_segment_loader_script(void)
         scr->lpVtbl->Release(scr);
     }
 
-    /* Loader8: default GM collection, in-memory RIFF load + caching */
+    /* Loader8: default GM collection, in-memory RIFF load + caching (dmloader + dswave exist on both x64 and x86) */
+#else
+    /* dmime/dmscript are 32-bit-only on Win11 26100 */
+#endif
     IDirectMusicLoader8 *loader = NULL;
     CHECK(CoCreateInstance(&CLSID_DirectMusicLoader, NULL, CLSCTX_INPROC_SERVER, &IID_IDirectMusicLoader8, (void **)&loader) == S_OK && loader, "CoCreate Loader8");
     if (loader) {
@@ -584,13 +607,16 @@ static void test_performance_segment_loader_script(void)
         IDirectMusicLoader8_Release(loader);
     }
 
+#ifndef _WIN64
     CHECK(IDirectMusicPerformance8_CloseDown(perf) == S_OK, "Perf CloseDown");
     IDirectMusicPerformance8_Release(perf);
+#endif
 }
 
 static void test_band_compos_style_graph_dispatch_wave_negative(void)
 {
-    /* Band::CreateSegment */
+#ifndef _WIN64
+    /* Band::CreateSegment (dmband/dmcompos/dmstyle/dmscript are 32-bit-only on Win11 26100, sweep101 d4_dll) */
     IDirectMusicBand *band = NULL;
     CHECK(CoCreateInstance(&CLSID_DirectMusicBand, NULL, CLSCTX_INPROC_SERVER, &IID_IDirectMusicBand, (void **)&band) == S_OK && band, "CoCreate Band");
     if (band) {
@@ -662,6 +688,7 @@ static void test_band_compos_style_graph_dispatch_wave_negative(void)
         VariantClear(&vr);
         IDispatch_Release(disp);
     }
+#endif
 
     /* DirectSoundWave IPersistStream Load/Save + ParseDescriptor + Loader LoadObjectFromFile */
     {
@@ -776,6 +803,7 @@ static void test_review_regressions_r1(void)
     /* C1: IDirectMusicPerformance2 aliases v1 prefix on Windows/Wine; IDirectMusicSegment2 does NOT */
     {
         IUnknown *p = NULL;
+#ifndef _WIN64
         void *bad = (void *)(uintptr_t)0x1234;
         CHECK(CoCreateInstance(&CLSID_DirectMusicPerformance, NULL, CLSCTX_INPROC_SERVER, &IID_IUnknown, (void **)&p) == S_OK && p, "C1 CoCreate Perf");
         if (p) {
@@ -799,6 +827,7 @@ static void test_review_regressions_r1(void)
             if (s8) IUnknown_Release(s8);
             IUnknown_Release(p);
         }
+#endif
         /* DirectMusic2 shares identical vtable prefix with DirectMusic8 */
         p = NULL;
         CHECK(CoCreateInstance(&CLSID_DirectMusic, NULL, CLSCTX_INPROC_SERVER, &IID_IDirectMusic2, (void **)&p) == S_OK && p, "C1 DirectMusic QI v2 OK");
@@ -851,7 +880,8 @@ static void test_review_regressions_r1(void)
         CHECK(open_ok == 2, "M6 concurrent Synth::Open succeeded");
     }
 
-    /* H2 & L2: Script GetVariableVariant + GetVariableObject on VT_UNKNOWN + PlaySegmentEx uninit/invalid */
+    /* H2 & L2: Script GetVariableVariant + GetVariableObject on VT_UNKNOWN + PlaySegmentEx uninit/invalid (32-bit-only on Win11) */
+#ifndef _WIN64
     {
         IDirectMusicScript *scr = NULL;
         IUnknown *dummy = NULL;
@@ -890,6 +920,7 @@ static void test_review_regressions_r1(void)
         if (perf) IDirectMusicPerformance8_Release(perf);
         if (seg) CHECK(IDirectMusicSegment8_Release(seg) == 0, "H2 PlaySegmentEx did not leak seg ref");
     }
+#endif
 
     /* H3: ClonePMsg tampered dwSize & ~DirectMusicPerformanceObj live_pmsgs_ cleanup */
     {

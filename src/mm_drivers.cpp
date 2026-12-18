@@ -2319,6 +2319,33 @@ static LRESULT WINAPI tt_mciwave_DriverProc(DWORD_PTR id, HANDLE h, UINT m, LPAR
     return mci_audio_driver_proc(MciAudioKind::WAVE, id, h, m, p1, p2);
 }
 
+static DWORD WINAPI tt_wdmaud_midMessage(UINT wDevID, UINT wMsg, DWORD_PTR dwUser, DWORD_PTR dwParam1, DWORD_PTR dwParam2)
+{
+    (void)wDevID; (void)dwUser; (void)dwParam1; (void)dwParam2;
+    if (wMsg == 100 /* MIDM_GETNUMDEVS */) return 0;
+    if (wMsg == DRVM_INIT_ || wMsg == DRVM_EXIT_ || wMsg == DRVM_ENABLE_ || wMsg == DRVM_DISABLE_)
+        return MMSYSERR_NOERROR_;
+    return MMSYSERR_NOTSUPPORTED_;
+}
+
+static DWORD WINAPI tt_wdmaud_mxdMessage(UINT wDevID, UINT wMsg, DWORD_PTR dwUser, DWORD_PTR dwParam1, DWORD_PTR dwParam2)
+{
+    (void)wDevID; (void)dwUser; (void)dwParam1; (void)dwParam2;
+    if (wMsg == 1 /* MXDM_GETNUMDEVS */) return 0;
+    if (wMsg == DRVM_INIT_ || wMsg == DRVM_EXIT_ || wMsg == DRVM_ENABLE_ || wMsg == DRVM_DISABLE_)
+        return MMSYSERR_NOERROR_;
+    return MMSYSERR_NOTSUPPORTED_;
+}
+
+static DWORD WINAPI tt_wdmaud_auxMessage(UINT wDevID, UINT wMsg, DWORD_PTR dwUser, DWORD_PTR dwParam1, DWORD_PTR dwParam2)
+{
+    (void)wDevID; (void)dwUser; (void)dwParam1; (void)dwParam2;
+    if (wMsg == 3 /* AUXDM_GETNUMDEVS */) return 0;
+    if (wMsg == DRVM_INIT_ || wMsg == DRVM_EXIT_ || wMsg == DRVM_ENABLE_ || wMsg == DRVM_DISABLE_)
+        return MMSYSERR_NOERROR_;
+    return MMSYSERR_NOTSUPPORTED_;
+}
+
 }   // namespace
 
 /* ================================================================== Exports */
@@ -2334,6 +2361,15 @@ TT_EXPORTS("midimap", midimap,
     { "DriverProc", (void *)tt_midimap_DriverProc },
     { "modMessage", (void *)tt_midimap_modMessage },
     { "modmCallback", (void *)tt_midimap_modmCallback })
+
+TT_EXPORTS("wdmaud.drv", wdmaud_drv,
+    { "DriverProc", (void *)tt_wavemap_DriverProc },
+    { "auxMessage", (void *)tt_wdmaud_auxMessage },
+    { "midMessage", (void *)tt_wdmaud_midMessage },
+    { "modMessage", (void *)tt_midimap_modMessage },
+    { "mxdMessage", (void *)tt_wdmaud_mxdMessage },
+    { "widMessage", (void *)tt_wavemap_widMessage },
+    { "wodMessage", (void *)tt_wavemap_wodMessage })
 
 TT_EXPORTS("msacm32.drv", msacm32_drv,
     { "DriverProc", (void *)tt_wavemap_DriverProc },

@@ -1256,7 +1256,8 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
                 if (!tt_mem_readable(priid, sizeof(GUID))) return E_POINTER;
                 GUID g{}; memcpy(&g, priid, sizeof(GUID));
                 if (!same(g, IID_IUnknown_) && !same(g, IID_IDispatch_) && !same(g, IID_IDispatchEx_) &&
-                    !same(g, IID_Node) && !same(g, IID_Document) && !same(g, IID_Document2) && !same(g, IID_Document3)) {
+                    !same(g, IID_Node) && !same(g, IID_Document) && !same(g, IID_Document2) &&
+                    !(owner->ver >= 6 && same(g, IID_Document3))) {
                     *supported = 0; *enabled = 0; return E_NOINTERFACE;
                 }
             }
@@ -1272,7 +1273,8 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
                 if (!tt_mem_readable(priid, sizeof(GUID))) return E_POINTER;
                 GUID g{}; memcpy(&g, priid, sizeof(GUID));
                 if (!same(g, IID_IUnknown_) && !same(g, IID_IDispatch_) && !same(g, IID_IDispatchEx_) &&
-                    !same(g, IID_Node) && !same(g, IID_Document) && !same(g, IID_Document2) && !same(g, IID_Document3))
+                    !same(g, IID_Node) && !same(g, IID_Document) && !same(g, IID_Document2) &&
+                    !(owner->ver >= 6 && same(g, IID_Document3)))
                     return E_NOINTERFACE;
             }
             if (mask & ~0x0bu) return E_FAIL;
@@ -1436,7 +1438,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
         node = (xmlNodePtr)xdoc; xdoc->_private = this; doc = this;
         wrapper_add(this);
     }
-    bool supports(const GUID &iid) override { return same(iid, IID_Document) || same(iid, IID_Document2) || same(iid, IID_Document3); }
+    bool supports(const GUID &iid) override { return same(iid, IID_Document) || same(iid, IID_Document2) || (ver >= 6 && same(iid, IID_Document3)); }
     void destroy(SiteBox **drop_site, IUnknown **drop_schemas, IUnknown **, std::vector<IUnknown *> *drop_extra) override
     {
         /* every wrapper is gone (they hold references to the document): free root detached subtrees */

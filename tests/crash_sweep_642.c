@@ -790,8 +790,15 @@ static void test_dmime(void)
 {
     void *seg = NULL, *perf = NULL, *graph = NULL;
     HRESULT hr = CoCreateInstance(&CLSID_DMSeg_642, NULL, CLSCTX_INPROC_SERVER, &IID_IDMSeg_642, &seg);
+#ifdef _WIN64
+    /* Win11 26100 (sweep101 d4_dll:3 / dm_seg): dmime.dll is 32-bit WOW64-only */
+    CHECK(hr == REGDB_E_CLASSNOTREG && seg == NULL, "DirectMusicSegment x64 absent hr=%#lx", (unsigned long)hr);
+    (void)perf; (void)graph;
+    return;
+#else
     CHECK(hr == S_OK && seg != NULL, "Create DirectMusicSegment hr=%#lx", (unsigned long)hr);
     if (!seg) return;
+#endif
 
     /* Minimal SMF: ppqn=123, 1 track with SetTempo(300bpm @ t=4), ProgCh(0x30 @ t=4), NoteOn(t=8), NoteOff(t=16), CC(t=20) */
     static const uint8_t smf[] = {

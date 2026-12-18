@@ -227,10 +227,11 @@ TT_GUID(CLSID_VBScriptAuthor_,         0xB54F3742, 0x5B07, 0x11CF, 0xA4, 0xB0, 0
 TT_GUID(CLSID_VBScriptEncode_,         0xB54F3743, 0x5B07, 0x11CF, 0xA4, 0xB0, 0x00, 0xAA, 0x00, 0x4A, 0x55, 0xE8);
 TT_GUID(CLSID_VBScriptRegExp_,         0x3F4DACA4, 0x160D, 0x11D2, 0xA8, 0xE9, 0x00, 0x10, 0x4B, 0x36, 0x5C, 0x9F);
 
-/* jscript (3) */
+/* jscript (3) + jscript9 (1) */
 TT_GUID(CLSID_JScript_,                0xF414C260, 0x6AC0, 0x11CF, 0xB6, 0xD1, 0x00, 0xAA, 0x00, 0xBB, 0xBB, 0x58);
 TT_GUID(CLSID_JScriptAuthor_,          0xF414C261, 0x6AC0, 0x11CF, 0xB6, 0xD1, 0x00, 0xAA, 0x00, 0xBB, 0xBB, 0x58);
 TT_GUID(CLSID_JScriptEncode_,          0xF414C262, 0x6AC0, 0x11CF, 0xB6, 0xD1, 0x00, 0xAA, 0x00, 0xBB, 0xBB, 0x58);
+TT_GUID(CLSID_JScript9_,               0x16D51579, 0xA30B, 0x4C8B, 0xA2, 0x76, 0x0F, 0xF4, 0xDC, 0x41, 0xE7, 0x55);
 
 /* msscript.ocx (6) */
 TT_GUID(CLSID_ScriptError_,            0x0E59F1DE, 0x1FBE, 0x11D0, 0x8F, 0xF2, 0x00, 0xA0, 0xD1, 0x00, 0x38, 0xBC);
@@ -4354,7 +4355,134 @@ public:
         };
         return lookup_dispids(kNames, sizeof(kNames) / sizeof(kNames[0]), names, n, ids);
     }
-    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return E_NOTIMPL; }
+    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
+    {
+        if (!p || !tt_mem_readable(p, sizeof(DISPPARAMS))) return E_INVALIDARG;
+        if (p->cArgs > 0) {
+            size_t ab = 0;
+            if (!p->rgvarg || !tt::checked_mul((size_t)p->cArgs, sizeof(VARIANT), &ab) || !tt_mem_readable(p->rgvarg, ab))
+                return E_INVALIDARG;
+        }
+        if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
+        auto arg_bstr = [&](UINT idx, BSTR *out_b) -> HRESULT {
+            std::u16string s;
+            HRESULT h = variant_to_u16(&p->rgvarg[idx], &s);
+            if (h < 0) return h;
+            *out_b = alloc_bstr(s);
+            return *out_b ? S_OK : E_OUTOFMEMORY;
+        };
+        switch (id) {
+        case 0x64: { /* SpecialFolders */
+            IWshCollection_ *col = nullptr;
+            HRESULT hr = get_SpecialFolders(&col);
+            if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_DISPATCH; res->pdispVal = col; }
+            else if (col) col->Release();
+            return hr;
+        }
+        case 0xc8: { /* Environment */
+            VARIANT *arg = (p->cArgs >= 1) ? &p->rgvarg[0] : nullptr;
+            IWshEnvironment_ *env = nullptr;
+            HRESULT hr = get_Environment(arg, &env);
+            if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_DISPATCH; res->pdispVal = env; }
+            else if (env) env->Release();
+            return hr;
+        }
+        case 0x3e8: { /* Run(cmd, [style], [wait]) */
+            if (p->cArgs < 1 || p->cArgs > 3) return DISP_E_BADPARAMCOUNT_;
+            BSTR cmd = nullptr;
+            HRESULT hr = arg_bstr(p->cArgs - 1, &cmd);
+            if (hr < 0) return hr;
+            int32_t rc = 0;
+            hr = Run(cmd, p->cArgs >= 2 ? &p->rgvarg[p->cArgs - 2] : nullptr,
+                     p->cArgs >= 3 ? &p->rgvarg[0] : nullptr, &rc);
+            tt_SysFreeString(cmd);
+            if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_I4; res->lVal = rc; }
+            return hr;
+        }
+        case 0x3e9: { /* Popup(text, ...) */
+            if (p->cArgs < 1 || p->cArgs > 4) return DISP_E_BADPARAMCOUNT_;
+            BSTR txt = nullptr;
+            HRESULT hr = arg_bstr(p->cArgs - 1, &txt);
+            if (hr < 0) return hr;
+            int32_t btn = 0;
+            hr = Popup(txt, nullptr, nullptr, nullptr, &btn);
+            tt_SysFreeString(txt);
+            if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_I4; res->lVal = btn; }
+            return hr;
+        }
+        case 0x3ea: { /* CreateShortcut(path) */
+            if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
+            BSTR path = nullptr;
+            HRESULT hr = arg_bstr(0, &path);
+            if (hr < 0) return hr;
+            IDispatch *sc = nullptr;
+            hr = CreateShortcut(path, &sc);
+            tt_SysFreeString(path);
+            if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_DISPATCH; res->pdispVal = sc; }
+            else if (sc) sc->Release();
+            return hr;
+        }
+        case 0x3ee: { /* ExpandEnvironmentStrings(src) */
+            if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
+            BSTR src = nullptr;
+            HRESULT hr = arg_bstr(0, &src);
+            if (hr < 0) return hr;
+            BSTR dst = nullptr;
+            hr = ExpandEnvironmentStrings(src, &dst);
+            tt_SysFreeString(src);
+            if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_BSTR; res->bstrVal = dst; }
+            else if (dst) tt_SysFreeString(dst);
+            return hr;
+        }
+        case 0x7d0: { /* RegRead(name) */
+            if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
+            BSTR nm = nullptr;
+            HRESULT hr = arg_bstr(0, &nm);
+            if (hr < 0) return hr;
+            VARIANT tmp; tt_VariantInit(&tmp);
+            hr = RegRead(nm, res ? res : &tmp);
+            tt_SysFreeString(nm);
+            if (!res) tt_VariantClear(&tmp);
+            return hr;
+        }
+        case 0x7d1: { /* RegWrite(name, val, [type]) */
+            if (p->cArgs < 2 || p->cArgs > 3) return DISP_E_BADPARAMCOUNT_;
+            BSTR nm = nullptr;
+            HRESULT hr = arg_bstr(p->cArgs - 1, &nm);
+            if (hr < 0) return hr;
+            hr = RegWrite(nm, &p->rgvarg[p->cArgs - 2], p->cArgs == 3 ? &p->rgvarg[0] : nullptr);
+            tt_SysFreeString(nm);
+            return hr;
+        }
+        case 0x7d2: { /* RegDelete(name) */
+            if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
+            BSTR nm = nullptr;
+            HRESULT hr = arg_bstr(0, &nm);
+            if (hr < 0) return hr;
+            hr = RegDelete(nm);
+            tt_SysFreeString(nm);
+            return hr;
+        }
+        case 0xbc5: { /* CurrentDirectory */
+            if (flags & (DISPATCH_PROPERTYPUT_ | DISPATCH_PROPERTYPUTREF_)) {
+                if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
+                BSTR d = nullptr;
+                HRESULT hr = arg_bstr(0, &d);
+                if (hr < 0) return hr;
+                hr = put_CurrentDirectory(d);
+                tt_SysFreeString(d);
+                return hr;
+            }
+            BSTR d = nullptr;
+            HRESULT hr = get_CurrentDirectory(&d);
+            if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_BSTR; res->bstrVal = d; }
+            else if (d) tt_SysFreeString(d);
+            return hr;
+        }
+        default:
+            return DISP_E_MEMBERNOTFOUND;
+        }
+    }
 
     HRESULT WINAPI get_SpecialFolders(IWshCollection_ **out_Folders) override
     {
@@ -5280,7 +5408,103 @@ public:
         };
         return lookup_dispids(kNames, 7, names, n, ids);
     }
-    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return E_NOTIMPL; }
+    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
+    {
+        if (!p || !tt_mem_readable(p, sizeof(DISPPARAMS))) return E_INVALIDARG;
+        if (p->cArgs > 0) {
+            size_t ab = 0;
+            if (!p->rgvarg || !tt::checked_mul((size_t)p->cArgs, sizeof(VARIANT), &ab) || !tt_mem_readable(p->rgvarg, ab))
+                return E_INVALIDARG;
+        }
+        if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
+        auto arg_bstr = [&](UINT idx, BSTR *out_b) -> HRESULT {
+            std::u16string s;
+            HRESULT h = variant_to_u16(&p->rgvarg[idx], &s);
+            if (h < 0) return h;
+            *out_b = alloc_bstr(s);
+            return *out_b ? S_OK : E_OUTOFMEMORY;
+        };
+        auto arg_bool = [&](UINT idx, VARIANT_BOOL *out_vb) -> HRESULT {
+            VARIANT v;
+            HRESULT h = deref_variant(&p->rgvarg[idx], &v);
+            if (h < 0) return h;
+            if (v.vt == VT_BOOL) { *out_vb = v.boolVal ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
+            LONG n = 0;
+            h = variant_to_i4(&v, &n);
+            if (h < 0) return h;
+            *out_vb = n ? VARIANT_TRUE : VARIANT_FALSE;
+            return S_OK;
+        };
+        const bool is_put = (flags & (DISPATCH_PROPERTYPUT_ | DISPATCH_PROPERTYPUTREF_)) != 0;
+        switch (id) {
+        case 10001: { /* Pattern */
+            if (is_put) {
+                if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
+                BSTR pat = nullptr;
+                HRESULT hr = arg_bstr(0, &pat);
+                if (hr < 0) return hr;
+                hr = put_Pattern(pat);
+                tt_SysFreeString(pat);
+                return hr;
+            }
+            BSTR pat = nullptr;
+            HRESULT hr = get_Pattern(&pat);
+            if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_BSTR; res->bstrVal = pat; }
+            else if (pat) tt_SysFreeString(pat);
+            return hr;
+        }
+        case 10002: case 10003: case 10007: { /* IgnoreCase / Global / Multiline */
+            if (is_put) {
+                if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
+                VARIANT_BOOL vb = VARIANT_FALSE;
+                HRESULT hr = arg_bool(0, &vb);
+                if (hr < 0) return hr;
+                return (id == 10002) ? put_IgnoreCase(vb) : (id == 10003 ? put_Global(vb) : put_Multiline(vb));
+            }
+            VARIANT_BOOL vb = VARIANT_FALSE;
+            HRESULT hr = (id == 10002) ? get_IgnoreCase(&vb) : (id == 10003 ? get_Global(&vb) : get_Multiline(&vb));
+            if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_BOOL; res->boolVal = vb; }
+            return hr;
+        }
+        case 10004: { /* Execute(src) */
+            if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
+            BSTR src = nullptr;
+            HRESULT hr = arg_bstr(0, &src);
+            if (hr < 0) return hr;
+            IDispatch *mc = nullptr;
+            hr = Execute(src, &mc);
+            tt_SysFreeString(src);
+            if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_DISPATCH; res->pdispVal = mc; }
+            else if (mc) mc->Release();
+            return hr;
+        }
+        case 10005: { /* Test(src) */
+            if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
+            BSTR src = nullptr;
+            HRESULT hr = arg_bstr(0, &src);
+            if (hr < 0) return hr;
+            VARIANT_BOOL m = VARIANT_FALSE;
+            hr = Test(src, &m);
+            tt_SysFreeString(src);
+            if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_BOOL; res->boolVal = m; }
+            return hr;
+        }
+        case 10006: { /* Replace(src, repl) */
+            if (p->cArgs != 2) return DISP_E_BADPARAMCOUNT_;
+            BSTR src = nullptr;
+            HRESULT hr = arg_bstr(1, &src);
+            if (hr < 0) return hr;
+            BSTR dst = nullptr;
+            hr = Replace(src, p->rgvarg[0], &dst);
+            tt_SysFreeString(src);
+            if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_BSTR; res->bstrVal = dst; }
+            else if (dst) tt_SysFreeString(dst);
+            return hr;
+        }
+        default:
+            return DISP_E_MEMBERNOTFOUND;
+        }
+    }
 
     HRESULT WINAPI get_Pattern(BSTR *pPattern) override
     {
@@ -22560,6 +22784,15 @@ static HRESULT create_jscript(const GUID &iid, void **out)
     obj->Release();
     return hr;
 }
+static HRESULT create_jscript9(const GUID &iid, void **out)
+{
+    ensure_dll_loaded("jscript9.dll");
+    ActiveScriptEngineObj *obj = new (std::nothrow) ActiveScriptEngineObj("JScript");
+    if (!obj) { if (out && tt_mem_writable(out, sizeof(void *))) *out = nullptr; return E_OUTOFMEMORY; }
+    HRESULT hr = obj->QueryInterface(iid, out);
+    obj->Release();
+    return hr;
+}
 template <bool IsHtml, bool IsV6>
 static HRESULT create_mx_writer(const GUID &iid, void **out)
 {
@@ -22625,18 +22858,21 @@ TT_COM_CLASS(vbscript_Match,           CLSID_Match_,             create_vbscript
 TT_COM_CLASS(vbscript_MatchCollection, CLSID_MatchCollection_,   create_vbscript_obj<MatchCollectionObj>);
 TT_COM_CLASS(vbscript_SubMatches,      CLSID_SubMatches_,        create_vbscript_obj<SubMatchesObj>);
 
-/* jscript (3) */
+/* jscript (3) + jscript9 (1) */
 TT_COM_CLASS(jscript_JScript,          CLSID_JScript_,           create_jscript);
 TT_COM_CLASS(jscript_JScriptAuthor,    CLSID_JScriptAuthor_,     create_jscript);
 TT_COM_CLASS(jscript_JScriptEncode,    CLSID_JScriptEncode_,     create_jscript);
+TT_COM_CLASS(jscript9_JScript9,        CLSID_JScript9_,          create_jscript9);
 
-/* msscript.ocx (6) */
+/* msscript.ocx (6) — 32-bit only on Windows 11 */
+#if !TT_64
 TT_COM_CLASS(msscript_ScriptControl,   CLSID_ScriptControl_,     create_simple<ScriptControlObj>);
 TT_COM_CLASS(msscript_Module,          CLSID_ScriptModule_,      create_simple<ScriptModuleObj>);
 TT_COM_CLASS(msscript_Modules,         CLSID_ScriptModules_,     create_simple<ScriptModuleCollectionObj>);
 TT_COM_CLASS(msscript_Procedure,       CLSID_ScriptProcedure_,   create_simple<ScriptProcedureObj>);
 TT_COM_CLASS(msscript_Procedures,      CLSID_ScriptProcedures_,  create_simple<ScriptProcedureCollectionObj>);
 TT_COM_CLASS(msscript_Error,           CLSID_ScriptError_,       create_simple<ScriptErrorObj>);
+#endif
 
 /* msxml3 (13) */
 TT_COM_CLASS(msxml3_MXHTMLWriter,      CLSID_MXHTMLWriter_,      (create_mx_writer<true, false>));
@@ -22705,8 +22941,10 @@ __attribute__((constructor)) static void p2_web_script_progids(void)
     tt_com_register_progid("VBScript.RegExp", &CLSID_VBScriptRegExp_);
     tt_com_register_progid("JScript", &CLSID_JScript_);
     tt_com_register_progid("JScript.Encode", &CLSID_JScriptEncode_);
+#if !TT_64
     tt_com_register_progid("MSScriptControl.ScriptControl", &CLSID_ScriptControl_);
     tt_com_register_progid("MSScriptControl.ScriptControl.1", &CLSID_ScriptControl_);
+#endif
     tt_com_register_progid("Msxml2.SAXXMLReader", &CLSID_SAXXMLReader_);
     tt_com_register_progid("Msxml2.SAXXMLReader.3.0", &CLSID_SAXXMLReader30_);
     tt_com_register_progid("Msxml2.SAXXMLReader.6.0", &CLSID_SAXXMLReader60_);
@@ -22740,12 +22978,14 @@ static WINAPI HRESULT tt_p2ws_DllRegisterServer(void) { return S_OK; }
 static WINAPI HRESULT tt_p2ws_DllUnregisterServer(void) { return S_OK; }
 static WINAPI HRESULT tt_p2ws_DllInstall(BOOL, LPCWSTR) { return S_OK; }
 static WINAPI BOOL    tt_p2ws_DllMain(HINSTANCE, DWORD, void *) { return TRUE; }
+#if !TT_64
 static WINAPI HRESULT tt_msscript_DLLGetDocumentation(void *, void *, DWORD, DWORD, BSTR *pbstr_out)
 {
     if (!pbstr_out || !tt_mem_writable(pbstr_out, sizeof(BSTR))) return E_POINTER;
     *pbstr_out = nullptr;
     return TYPE_E_ELEMENTNOTFOUND_;
 }
+#endif
 
 static WINAPI HRESULT tt_scrrun_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
 {
@@ -22770,15 +23010,26 @@ static WINAPI HRESULT tt_vbscript_DllGetClassObject(const GUID *clsid, const GUI
         &CLSID_VBScript_, &CLSID_VBScriptAuthor_, &CLSID_VBScriptEncode_,
         &CLSID_VBScriptRegExp_, &CLSID_Match_, &CLSID_MatchCollection_, &CLSID_SubMatches_,
     };
-    return dll_get_class_object_checked(kList, sizeof(kList) / sizeof(kList[0]), clsid, iid, out);
+    HRESULT hr = dll_get_class_object_checked(kList, sizeof(kList) / sizeof(kList[0]), clsid, iid, out);
+    /* Win11 vbscript.dll returns E_INVALIDARG for unknown CLSIDs (sweep101 d1_dll:2) */
+    return hr == CLASS_E_CLASSNOTAVAILABLE_ ? E_INVALIDARG : hr;
 }
 
 static WINAPI HRESULT tt_jscript_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
 {
     static const GUID *const kList[] = { &CLSID_JScript_, &CLSID_JScriptAuthor_, &CLSID_JScriptEncode_ };
+    HRESULT hr = dll_get_class_object_checked(kList, sizeof(kList) / sizeof(kList[0]), clsid, iid, out);
+    /* Win11 jscript.dll returns E_INVALIDARG for unknown CLSIDs (sweep101 d1_dll:3) */
+    return hr == CLASS_E_CLASSNOTAVAILABLE_ ? E_INVALIDARG : hr;
+}
+
+static WINAPI HRESULT tt_jscript9_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
+{
+    static const GUID *const kList[] = { &CLSID_JScript9_ };
     return dll_get_class_object_checked(kList, sizeof(kList) / sizeof(kList[0]), clsid, iid, out);
 }
 
+#if !TT_64
 static WINAPI HRESULT tt_msscript_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
 {
     static const GUID *const kList[] = {
@@ -22787,6 +23038,7 @@ static WINAPI HRESULT tt_msscript_DllGetClassObject(const GUID *clsid, const GUI
     };
     return dll_get_class_object_checked(kList, sizeof(kList) / sizeof(kList[0]), clsid, iid, out);
 }
+#endif
 
 static WINAPI HRESULT tt_itss_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
 {
@@ -22847,12 +23099,20 @@ TT_EXPORTS("jscript", jscript_com486,
     { "DllRegisterServer",   (void *)tt_p2ws_DllRegisterServer },
     { "DllUnregisterServer", (void *)tt_p2ws_DllUnregisterServer })
 
+TT_EXPORTS("jscript9", jscript9_com,
+    { "DllCanUnloadNow",     (void *)tt_p2ws_DllCanUnloadNow },
+    { "DllGetClassObject",   (void *)tt_jscript9_DllGetClassObject },
+    { "DllRegisterServer",   (void *)tt_p2ws_DllRegisterServer },
+    { "DllUnregisterServer", (void *)tt_p2ws_DllUnregisterServer })
+
+#if !TT_64
 TT_EXPORTS("msscript.ocx", msscript_com486,
     { "DLLGetDocumentation", (void *)tt_msscript_DLLGetDocumentation },
     { "DllCanUnloadNow",     (void *)tt_p2ws_DllCanUnloadNow },
     { "DllGetClassObject",   (void *)tt_msscript_DllGetClassObject },
     { "DllRegisterServer",   (void *)tt_p2ws_DllRegisterServer },
     { "DllUnregisterServer", (void *)tt_p2ws_DllUnregisterServer })
+#endif
 
 TT_EXPORTS("itss", itss_com486,
     { "DllCanUnloadNow",     (void *)tt_p2ws_DllCanUnloadNow },

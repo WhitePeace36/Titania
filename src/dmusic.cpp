@@ -7354,14 +7354,16 @@ static HRESULT dm_dll_get_class_object(DmDllKind dll, const GUID *rclsid, const 
 
 /* Per-DLL entry points */
 static HRESULT WINAPI tt_dmusic_DllGetClassObject(const GUID *c, const GUID *i, void **p)   { return dm_dll_get_class_object(DmDllKind::DMusic, c, i, p); }
-static HRESULT WINAPI tt_dmime_DllGetClassObject(const GUID *c, const GUID *i, void **p)    { return dm_dll_get_class_object(DmDllKind::DMIme, c, i, p); }
 static HRESULT WINAPI tt_dmloader_DllGetClassObject(const GUID *c, const GUID *i, void **p) { return dm_dll_get_class_object(DmDllKind::DMLoader, c, i, p); }
 static HRESULT WINAPI tt_dmsynth_DllGetClassObject(const GUID *c, const GUID *i, void **p)  { return dm_dll_get_class_object(DmDllKind::DMSynth, c, i, p); }
+static HRESULT WINAPI tt_dswave_DllGetClassObject(const GUID *c, const GUID *i, void **p)   { return dm_dll_get_class_object(DmDllKind::DSWave, c, i, p); }
+#if !TT_64
+static HRESULT WINAPI tt_dmime_DllGetClassObject(const GUID *c, const GUID *i, void **p)    { return dm_dll_get_class_object(DmDllKind::DMIme, c, i, p); }
 static HRESULT WINAPI tt_dmband_DllGetClassObject(const GUID *c, const GUID *i, void **p)   { return dm_dll_get_class_object(DmDllKind::DMBand, c, i, p); }
 static HRESULT WINAPI tt_dmcompos_DllGetClassObject(const GUID *c, const GUID *i, void **p) { return dm_dll_get_class_object(DmDllKind::DMCompos, c, i, p); }
 static HRESULT WINAPI tt_dmstyle_DllGetClassObject(const GUID *c, const GUID *i, void **p)  { return dm_dll_get_class_object(DmDllKind::DMStyle, c, i, p); }
 static HRESULT WINAPI tt_dmscript_DllGetClassObject(const GUID *c, const GUID *i, void **p) { return dm_dll_get_class_object(DmDllKind::DMScript, c, i, p); }
-static HRESULT WINAPI tt_dswave_DllGetClassObject(const GUID *c, const GUID *i, void **p)   { return dm_dll_get_class_object(DmDllKind::DSWave, c, i, p); }
+#endif
 
 static HRESULT WINAPI tt_dm_DllCanUnloadNow(void)     { return S_FALSE; }
 static HRESULT WINAPI tt_dm_DllRegisterServer(void)   { return S_OK; }
@@ -7384,7 +7386,8 @@ using namespace tt_dmusic;
 TT_COM_CLASS(DirectMusic,           CLSID_DirectMusic_,           dm_factory_fn<&CLSID_DirectMusic_>)
 TT_COM_CLASS(DirectMusicCollection, CLSID_DirectMusicCollection_, dm_factory_fn<&CLSID_DirectMusicCollection_>)
 
-/* dmime (15) */
+/* dmime (15) — 32-bit only on Windows 11 */
+#if !TT_64
 TT_COM_CLASS(DirectMusicAudioPath,         CLSID_DirectMusicAudioPath_,         dm_factory_fn<&CLSID_DirectMusicAudioPath_>)
 TT_COM_CLASS(DirectMusicGraph,             CLSID_DirectMusicGraph_,             dm_factory_fn<&CLSID_DirectMusicGraph_>)
 TT_COM_CLASS(DirectMusicLyricsTrack,       CLSID_DirectMusicLyricsTrack_,       dm_factory_fn<&CLSID_DirectMusicLyricsTrack_>)
@@ -7400,6 +7403,7 @@ TT_COM_CLASS(DirectMusicSysExTrack,        CLSID_DirectMusicSysExTrack_,        
 TT_COM_CLASS(DirectMusicTempoTrack,        CLSID_DirectMusicTempoTrack_,        dm_factory_fn<&CLSID_DirectMusicTempoTrack_>)
 TT_COM_CLASS(DirectMusicTimeSigTrack,      CLSID_DirectMusicTimeSigTrack_,      dm_factory_fn<&CLSID_DirectMusicTimeSigTrack_>)
 TT_COM_CLASS(DirectMusicWaveTrack,         CLSID_DirectMusicWaveTrack_,         dm_factory_fn<&CLSID_DirectMusicWaveTrack_>)
+#endif
 
 /* dmloader (2) */
 TT_COM_CLASS(DirectMusicContainer, CLSID_DirectMusicContainer_, dm_factory_fn<&CLSID_DirectMusicContainer_>)
@@ -7409,6 +7413,8 @@ TT_COM_CLASS(DirectMusicLoader,    CLSID_DirectMusicLoader_,    dm_factory_fn<&C
 TT_COM_CLASS(DirectMusicSynth,     CLSID_DirectMusicSynth_,     dm_factory_fn<&CLSID_DirectMusicSynth_>)
 TT_COM_CLASS(DirectMusicSynthSink, CLSID_DirectMusicSynthSink_, dm_factory_fn<&CLSID_DirectMusicSynthSink_>)
 
+/* dmband (2), dmcompos (5), dmstyle (9), dmscript (10) — 32-bit only on Windows 11 */
+#if !TT_64
 /* dmband (2) */
 TT_COM_CLASS(DirectMusicBand,      CLSID_DirectMusicBand_,      dm_factory_fn<&CLSID_DirectMusicBand_>)
 TT_COM_CLASS(DirectMusicBandTrack, CLSID_DirectMusicBandTrack_, dm_factory_fn<&CLSID_DirectMusicBandTrack_>)
@@ -7442,6 +7448,7 @@ TT_COM_CLASS(DirectMusicScriptAutoImpSegmentState,  CLSID_DirectMusicScriptAutoI
 TT_COM_CLASS(DirectMusicScriptAutoImpSong,          CLSID_DirectMusicScriptAutoImpSong_,          dm_factory_fn<&CLSID_DirectMusicScriptAutoImpSong_>)
 TT_COM_CLASS(DirectMusicScriptSourceCodeLoader,     CLSID_DirectMusicScriptSourceCodeLoader_,     dm_factory_fn<&CLSID_DirectMusicScriptSourceCodeLoader_>)
 TT_COM_CLASS(DirectMusicScriptTrack,                CLSID_DirectMusicScriptTrack_,                dm_factory_fn<&CLSID_DirectMusicScriptTrack_>)
+#endif
 
 /* dswave (1) */
 TT_COM_CLASS(DirectSoundWave, CLSID_DirectSoundWave_, dm_factory_fn<&CLSID_DirectSoundWave_>)
@@ -7455,12 +7462,14 @@ TT_EXPORTS("dmusic", dmusic,
     { "DllUnregisterServer", (void *)tt_dm_DllUnregisterServer }
 )
 
+#if !TT_64
 TT_EXPORTS("dmime", dmime,
     { "DllCanUnloadNow",     (void *)tt_dm_DllCanUnloadNow },
     { "DllGetClassObject",   (void *)tt_dmime_DllGetClassObject },
     { "DllRegisterServer",   (void *)tt_dm_DllRegisterServer },
     { "DllUnregisterServer", (void *)tt_dm_DllUnregisterServer }
 )
+#endif
 
 TT_EXPORTS("dmloader", dmloader,
     { "DllCanUnloadNow",     (void *)tt_dm_DllCanUnloadNow },
@@ -7476,6 +7485,7 @@ TT_EXPORTS("dmsynth", dmsynth,
     { "DllUnregisterServer", (void *)tt_dm_DllUnregisterServer }
 )
 
+#if !TT_64
 TT_EXPORTS("dmband", dmband,
     { "DllCanUnloadNow",     (void *)tt_dm_DllCanUnloadNow },
     { "DllGetClassObject",   (void *)tt_dmband_DllGetClassObject },
@@ -7503,6 +7513,7 @@ TT_EXPORTS("dmscript", dmscript,
     { "DllRegisterServer",   (void *)tt_dm_DllRegisterServer },
     { "DllUnregisterServer", (void *)tt_dm_DllUnregisterServer }
 )
+#endif
 
 TT_EXPORTS("dswave", dswave,
     { "DllCanUnloadNow",     (void *)tt_dm_DllCanUnloadNow },

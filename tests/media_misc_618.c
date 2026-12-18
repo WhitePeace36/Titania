@@ -299,8 +299,14 @@ static void test_dmusic_port_download(void)
 static void test_dmband_track(void)
 {
     T_IDirectMusicTrack *trk = NULL;
+#ifdef _WIN64
+    /* Win11 26100 (sweep101 d4_dll:1 / dmusic:2): dmband.dll is 32-bit WOW64-only */
+    CHECK_HR(CoCreateInstance(&T_CLSID_DirectMusicBandTrack, NULL, CLSCTX_INPROC_SERVER, &T_IID_IDirectMusicTrack, (void **)&trk), REGDB_E_CLASSNOTREG, "CoCreate BandTrack x64 absent");
+    return;
+#else
     CHECK_HR(CoCreateInstance(&T_CLSID_DirectMusicBandTrack, NULL, CLSCTX_INPROC_SERVER, &T_IID_IDirectMusicTrack, (void **)&trk), S_OK, "CoCreate BandTrack");
     if (!trk) return;
+#endif
 
     IUnknown *b0 = NULL, *b1 = NULL, *b2 = NULL;
     CHECK_HR(CoCreateInstance(&T_CLSID_DirectMusicBand, NULL, CLSCTX_INPROC_SERVER, &T_IID_IDirectMusicBand, (void **)&b0), S_OK, "Band 0");
@@ -351,9 +357,14 @@ static void test_dmband_track(void)
 
 static void test_dmime_audiopath_and_perf_graph(void)
 {
-    /* AudioPathConfig still exposes IDirectMusicObject + IPersistStream */
+    /* AudioPathConfig still exposes IDirectMusicObject + IPersistStream (dmime.dll is 32-bit WOW64-only on Win11 26100) */
     IUnknown *apc = NULL;
+#ifdef _WIN64
+    CHECK_HR(CoCreateInstance(&T_CLSID_DirectMusicAPConfig, NULL, CLSCTX_INPROC_SERVER, &IID_IUnknown, (void **)&apc), REGDB_E_CLASSNOTREG, "CoCreate AudioPathConfig x64 absent");
+    return;
+#else
     CHECK_HR(CoCreateInstance(&T_CLSID_DirectMusicAPConfig, NULL, CLSCTX_INPROC_SERVER, &IID_IUnknown, (void **)&apc), S_OK, "CoCreate AudioPathConfig");
+#endif
     if (apc) {
         IUnknown *u = NULL;
         CHECK_HR(IUnknown_QueryInterface(apc, &T_IID_IDirectMusicObject, (void **)&u), S_OK, "AudioPathConfig QI DMObject");

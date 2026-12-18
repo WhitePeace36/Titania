@@ -446,7 +446,14 @@ static void test_dmime_perf2_and_tracks(void)
 {
     IUnknown *p = NULL, *p2 = NULL, *p8 = NULL;
     HRESULT hr = CoCreateInstance(&T_CLSID_DirectMusicPerformance, NULL, CLSCTX_INPROC_SERVER, &T_IID_IDirectMusicPerformance, (void **)&p);
+#ifdef _WIN64
+    /* Win11 26100 (sweep101 d4_dll:3 / dmusic:4): dmime.dll is 32-bit WOW64-only */
+    CHECK(hr == REGDB_E_CLASSNOTREG && !p, "CoCreateInstance(DMPerf) x64 absent hr=0x%08lx", (unsigned long)hr);
+    (void)p2; (void)p8;
+    return;
+#else
     CHECK(hr == S_OK && p, "CoCreateInstance(DMPerf) hr=0x%08lx", (unsigned long)hr);
+#endif
     if (p) {
         hr = IUnknown_QueryInterface(p, &T_IID_IDirectMusicPerformance2, (void **)&p2);
         CHECK(hr == S_OK && p2 != NULL, "QI IID_IDirectMusicPerformance2 hr=0x%08lx", (unsigned long)hr);

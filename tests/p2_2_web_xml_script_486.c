@@ -726,6 +726,13 @@ static void test_all_59_clsids_and_dlls(void)
     for (size_t i = 0; i < n; i++) {
         IUnknown *unk = NULL;
         HRESULT hr = CoCreateInstance(&kAll59[i].clsid, NULL, CLSCTX_INPROC_SERVER, &IID_IUnknown, (void **)&unk);
+#ifdef _WIN64
+        /* Win11 26100 (sweep101 msscript / d1_dll:7): msscript.ocx is 32-bit WOW64-only */
+        if (strcmp(kAll59[i].dll, "msscript.ocx") == 0) {
+            CHECK(hr == REGDB_E_CLASSNOTREG && unk == NULL);
+            continue;
+        }
+#endif
         if (hr != S_OK || !unk) {
             printf("FAIL CoCreateInstance(%s): hr=0x%08lx\n", kAll59[i].name, (unsigned long)hr);
             fails++;
@@ -751,6 +758,12 @@ static void test_all_59_clsids_and_dlls(void)
     };
     for (int d = 0; d < 11; d++) {
         HMODULE h = LoadLibraryA(kDlls[d]);
+#ifdef _WIN64
+        if (strcmp(kDlls[d], "msscript.ocx") == 0) {
+            CHECK(h == NULL);
+            continue;
+        }
+#endif
         CHECK(h != NULL);
         if (!h) continue;
         pfn_DGCO dgco = (pfn_DGCO)GetProcAddress(h, "DllGetClassObject");
@@ -790,7 +803,11 @@ static void test_all_59_clsids_and_dlls(void)
     CHECK(CLSIDFromProgID(L"WScript.Shell", &clsid) == S_OK && IsEqualGUID(&clsid, &kAll59[14].clsid));
     CHECK(CLSIDFromProgID(L"WScript.Network", &clsid) == S_OK && IsEqualGUID(&clsid, &kAll59[13].clsid));
     CHECK(CLSIDFromProgID(L"VBScript.RegExp", &clsid) == S_OK && IsEqualGUID(&clsid, &kAll59[21].clsid));
+#ifdef _WIN64
+    CHECK(CLSIDFromProgID(L"MSScriptControl.ScriptControl", &clsid) == CO_E_CLASSSTRING);
+#else
     CHECK(CLSIDFromProgID(L"MSScriptControl.ScriptControl", &clsid) == S_OK && IsEqualGUID(&clsid, &kAll59[30].clsid));
+#endif
     CHECK(CLSIDFromProgID(L"Msxml2.SAXXMLReader.6.0", &clsid) == S_OK && IsEqualGUID(&clsid, &kAll59[49].clsid));
 }
 
@@ -1216,7 +1233,8 @@ static void test_activescript_and_scriptcontrol(void)
         as->lpVtbl->Release(as);
     }
 
-    /* ScriptControl */
+    /* ScriptControl (32-bit WOW64-only on Win11 26100, sweep101 msscript) */
+#ifndef _WIN64
     IScriptControl_c *sc = NULL;
     CHECK(CoCreateInstance(&kAll59[30].clsid, NULL, CLSCTX_INPROC_SERVER, &IID_IScriptControl_, (void **)&sc) == S_OK && sc != NULL);
     if (sc) {
@@ -1233,6 +1251,7 @@ static void test_activescript_and_scriptcontrol(void)
         SysFreeString(expr);
         sc->lpVtbl->Release(sc);
     }
+#endif
 }
 
 static void test_msxml_sax_and_ns(void)
@@ -1471,7 +1490,8 @@ static void test_rev486_regressions(void)
         }
     }
 
-    /* H2: eval_simple_expr INT64_MIN / -1 and signed overflow do NOT SIGFPE */
+    /* H2: eval_simple_expr INT64_MIN / -1 and signed overflow do NOT SIGFPE (msscript.ocx is 32-bit-only on Win11) */
+#ifndef _WIN64
     {
         IScriptControl_c *sc = NULL;
         CHECK(CoCreateInstance(&kAll59[30].clsid, NULL, CLSCTX_INPROC_SERVER, &IID_IScriptControl_, (void **)&sc) == S_OK && sc != NULL);
@@ -1490,6 +1510,7 @@ static void test_rev486_regressions(void)
             sc->lpVtbl->Release(sc);
         }
     }
+#endif
 
     /* H3: SAXXMLReader60 prohibit-dtd defaults TRUE and rejects <!DOCTYPE>; SAXXMLReader30 defaults FALSE */
     {

@@ -358,12 +358,18 @@ static void test_dmusic(void)
               "Loader EnableCache(TRUE) re-enable -> S_OK");
         rel(&ldr);
     }
+#ifdef _WIN64
+    /* Win11 26100 (sweep101 d4_dll:3 / dm_seg): dmime.dll is 32-bit WOW64-only */
+    CHECK(CoCreateInstance(&k_clsid_dmsegment, NULL, CLSCTX_INPROC_SERVER, &k_iid_idmsegment, &seg) == REGDB_E_CLASSNOTREG && !seg,
+          "DM Segment absent on x64");
+#else
     CHECK(CoCreateInstance(&k_clsid_dmsegment, NULL, CLSCTX_INPROC_SERVER, &k_iid_idmsegment, &seg) == S_OK && seg, "CoCreate DM Segment");
     if (seg) {
         LONG len = -1;
         CHECK(M(seg, 3, HRESULT, (void *, LONG *))(seg, &len) == S_OK && len == 1, "Segment default length == 1");
         rel(&seg);
     }
+#endif
 }
 
 /* 11. Quartz FilterGraph Seeking */

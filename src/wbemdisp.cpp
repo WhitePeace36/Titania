@@ -22,10 +22,12 @@ namespace ttwbemdisp {
 
 TT_GUID(CLSID_SWbemLocator,       0x76a64158, 0xcb41, 0x11d1, 0x8b, 0x02, 0x00, 0x60, 0x08, 0x06, 0xd9, 0xb6);
 TT_GUID(CLSID_SWbemNamedValueSet, 0x9aed384e, 0xce8b, 0x11d1, 0x8b, 0x05, 0x00, 0x60, 0x08, 0x06, 0xd9, 0xb6);
+TT_GUID(CLSID_SWbemObjectPath,    0x5791bc26, 0xce9c, 0x11d1, 0x97, 0xbf, 0x00, 0x00, 0xf8, 0x1e, 0x84, 0x9c);
 TT_GUID(CLSID_WinMGMTS,           0x172bddf8, 0xceea, 0x11d1, 0x8b, 0x05, 0x00, 0x60, 0x08, 0x06, 0xd9, 0xb6);
 
 TT_GUID(IID_IDispatch_,           0x00020400, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IEnumVARIANT_,        0x00020404, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IObjectSafety_,       0xcb5bdc81, 0x93c1, 0x11cf, 0x8f, 0x20, 0x00, 0x80, 0x5f, 0x2c, 0xd0, 0x64);
 
 TT_GUID(IID_ISWbemEventSource,    0x27d54d92, 0x0ebe, 0x11d2, 0x8b, 0x22, 0x00, 0x60, 0x08, 0x06, 0xd9, 0xb6);
 TT_GUID(IID_ISWbemLocator,        0x76a6415b, 0xcb41, 0x11d1, 0x8b, 0x02, 0x00, 0x60, 0x08, 0x06, 0xd9, 0xb6);
@@ -59,6 +61,10 @@ constexpr HRESULT DISP_E_PARAMNOTFOUND_ = (HRESULT)0x80020004;
 /* ------------------------------------------------------------------ dual interfaces (exact wbemdisp.idl vtable order) */
 
 struct ISWbemSecurity;
+struct IObjectSafety_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetInterfaceSafetyOptions(const GUID &riid, DWORD *supported, DWORD *enabled) = 0;
+    virtual HRESULT WINAPI SetInterfaceSafetyOptions(const GUID &riid, DWORD mask, DWORD enabled) = 0;
+};
 struct ISWbemPrivilegeSet;
 struct ISWbemPrivilege;
 struct ISWbemNamedValueSet;
@@ -991,6 +997,7 @@ class SWbemObjectPath final : public tt::Com<SWbemObjectPath, ISWbemObjectPath> 
     std::u16string path_, relpath_, server_, ns_, cls_, locale_, auth_;
     bool is_class_ = false, is_singleton_ = false;
 public:
+    SWbemObjectPath() = default;
     explicit SWbemObjectPath(IWbemClassObject *obj)
     {
         auto rd = [&](const char16_t *p) -> std::u16string {
@@ -1726,8 +1733,52 @@ public:
 /* ------------------------------------------------------------------ ISWbemLocator */
 
 class SWbemLocator final : public tt::Com<SWbemLocator, ISWbemLocator> {
+    struct SafetyTearOff final : IObjectSafety_ {
+        SWbemLocator *owner_;
+        DWORD opts_ = 0;
+        explicit SafetyTearOff(SWbemLocator *o) : owner_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return owner_->AddRef(); }
+        ULONG WINAPI Release() override { return owner_->Release(); }
+        HRESULT WINAPI GetInterfaceSafetyOptions(const GUID &riid, DWORD *supported, DWORD *enabled) override
+        {
+            if (!supported || !enabled || !tt_mem_writable(supported, sizeof(DWORD)) || !tt_mem_writable(enabled, sizeof(DWORD)))
+                return E_POINTER;
+            const GUID *p = tt_refiid_ptr(riid);
+            if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
+            if (!(*p == IID_IUnknown) && !(*p == IID_IDispatch_) && !(*p == IID_ISWbemLocator)) {
+                *supported = 0; *enabled = 0;
+                return E_NOINTERFACE;
+            }
+            *supported = 0x3u; /* INTERFACESAFE_FOR_UNTRUSTED_CALLER | INTERFACESAFE_FOR_UNTRUSTED_DATA */
+            *enabled = opts_;
+            return S_OK;
+        }
+        HRESULT WINAPI SetInterfaceSafetyOptions(const GUID &riid, DWORD mask, DWORD enabled) override
+        {
+            const GUID *p = tt_refiid_ptr(riid);
+            if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
+            if (!(*p == IID_IUnknown) && !(*p == IID_IDispatch_) && !(*p == IID_ISWbemLocator))
+                return E_NOINTERFACE;
+            if (mask & ~0x3u) return E_FAIL;
+            opts_ = (opts_ & ~mask) | (enabled & mask);
+            return S_OK;
+        }
+    } safety_{ this };
 public:
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ISWbemLocator, &IID_IDispatch_ }); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        *out = nullptr;
+        if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
+        if (*riid == IID_IObjectSafety_) {
+            AddRef();
+            *out = static_cast<IObjectSafety_ *>(&safety_);
+            return S_OK;
+        }
+        return qi(*riid, out, { &IID_ISWbemLocator, &IID_IDispatch_ });
+    }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n) return E_POINTER; *n = 0; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override { if (ti) *ti = nullptr; return E_NOTIMPL; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT n, LCID, DISPID *ids) override
@@ -1877,6 +1928,7 @@ HRESULT create_wbemdisp(const GUID &iid, void **out)
 
 TT_COM_CLASS(SWbemLocator, CLSID_SWbemLocator, create_wbemdisp<SWbemLocator>)
 TT_COM_CLASS(SWbemNamedValueSet, CLSID_SWbemNamedValueSet, create_wbemdisp<SWbemNamedValueSet>)
+TT_COM_CLASS(SWbemObjectPath, CLSID_SWbemObjectPath, create_wbemdisp<SWbemObjectPath>)
 TT_COM_CLASS(WinMGMTS, CLSID_WinMGMTS, create_wbemdisp<WinMGMTS>)
 
 extern void tt_com_register_progid(const char *progid, const GUID *clsid);   /* misc.cpp */
@@ -1886,6 +1938,8 @@ __attribute__((constructor)) static void wbemdisp_progids(void)
     tt_com_register_progid("WbemScripting.SWbemLocator.1", &CLSID_SWbemLocator);
     tt_com_register_progid("WbemScripting.SWbemNamedValueSet", &CLSID_SWbemNamedValueSet);
     tt_com_register_progid("WbemScripting.SWbemNamedValueSet.1", &CLSID_SWbemNamedValueSet);
+    tt_com_register_progid("WbemScripting.SWbemObjectPath", &CLSID_SWbemObjectPath);
+    tt_com_register_progid("WbemScripting.SWbemObjectPath.1", &CLSID_SWbemObjectPath);
     tt_com_register_progid("WINMGMTS", &CLSID_WinMGMTS);
     tt_com_register_progid("WINMGMTS.1", &CLSID_WinMGMTS);
 }
@@ -1896,7 +1950,8 @@ static WINAPI HRESULT tt_wbemdisp_DllGetClassObject(const GUID *clsid, const GUI
     if (!out) return E_POINTER;
     *out = nullptr;
     if (!clsid || !iid) return E_INVALIDARG;
-    if (!(*clsid == CLSID_SWbemLocator) && !(*clsid == CLSID_SWbemNamedValueSet) && !(*clsid == CLSID_WinMGMTS))
+    if (!(*clsid == CLSID_SWbemLocator) && !(*clsid == CLSID_SWbemNamedValueSet) &&
+        !(*clsid == CLSID_SWbemObjectPath) && !(*clsid == CLSID_WinMGMTS))
         return (HRESULT)0x80040111;   /* CLASS_E_CLASSNOTAVAILABLE */
     return tt_com_builtin_class_object(*clsid, *iid, out);
 }

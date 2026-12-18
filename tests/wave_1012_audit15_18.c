@@ -499,6 +499,12 @@ static LONG load_smf(const BYTE *smf, ULONG n, double *ms)
 
 static void test_dmusic_smf(void)
 {
+#ifdef _WIN64
+    /* Win11 26100 (sweep101 d4_dll:3 / dm_seg): dmime.dll is 32-bit WOW64-only */
+    void *seg = NULL;
+    CHECK(CoCreateInstance(&CLSID_DMSeg_1012, NULL, CLSCTX_INPROC_SERVER, &IID_IDMSeg_1012, &seg) == REGDB_E_CLASSNOTREG && !seg);
+    return;
+#endif
     enum { NOTES = 20000 };
     ULONG cap = 32 + NOTES * 6 + 16, n = 0;
     BYTE *smf = HeapAlloc(GetProcessHeap(), 0, cap);

@@ -4093,3 +4093,17 @@ src/rasapi32.cpp          ^(wave_1200_p3_stubs_rest|rasapi32)\b
 # wave_1199: 317->0 stubs in src/snmp_net_ext.cpp across 11 DLLs
 tests/wave_1199_p3_stubs_snmp_net.c ^wave_1199_p3_stubs_snmp_net\b
 src/snmp_net_ext.cpp      ^(wave_1199_p3_stubs_snmp_net|wine_impl_sec_bt_snmp_474|wave_874|wave_876)\b
+# wave_1202: Win11 26100 sweep101 D1-D4 COM parity
+tests/wave_1202_w21_s101_com.c ^wave_1202_w21_s101_com\b
+src/com_runtime.cpp       ^wave_1202_w21_s101_com\b
+src/msxml.cpp             ^wave_1202_w21_s101_com\b
+src/p2_web_script_classes.cpp ^wave_1202_w21_s101_com\b
+src/wmiutils.cpp          ^wave_1202_w21_s101_com\b
+src/wbemdisp.cpp          ^wave_1202_w21_s101_com\b
+src/wmi.cpp               ^wave_1202_w21_s101_com\b
+src/mf_video_classes.cpp  ^wave_1202_w21_s101_com\b
+src/dsound_fx.cpp         ^wave_1202_w21_s101_com\b
+src/mm_drivers.cpp        ^wave_1202_w21_s101_com\b
+src/dmusic.cpp            ^wave_1202_w21_s101_com\b
+src/loader_builtin.cpp    ^wave_1202_w21_s101_com\b
+src/builtin_programs.cpp  ^wave_1202_w21_s101_com\b

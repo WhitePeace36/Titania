@@ -242,9 +242,12 @@ static void test_validate(void)
             DeleteFileA(path);
         }
     }
-    /* validateNode: NULL node, a node of another document (Win11 10.0.26100 returns E_INVALIDARG for NULL node/out) */
+    /* Win11 26100 (sweep101 xml_mut3): DOMDocument30 rejects IID_IXMLDOMDocument3; DOMDocument60 supports it */
     IXMLDOMDocument3 *d3 = NULL;
-    CHECK(IXMLDOMDocument2_QueryInterface(d, &IID_IXMLDOMDocument3, (void **)&d3) == S_OK);
+    CHECK(IXMLDOMDocument2_QueryInterface(d, &IID_IXMLDOMDocument3, (void **)&d3) == E_NOINTERFACE && d3 == NULL);
+    IXMLDOMDocument2 *d6v = new_doc(&CLSID_DOMDocument60);
+    CHECK(IXMLDOMDocument2_QueryInterface(d6v, &IID_IXMLDOMDocument3, (void **)&d3) == S_OK && d3 != NULL);
+    /* validateNode: NULL node, a node of another document (Win11 10.0.26100 returns E_INVALIDARG for NULL node/out) */
     CHECK(IXMLDOMDocument3_validateNode(d3, NULL, &pe) == E_INVALIDARG);
     if (pe) IXMLDOMParseError_Release(pe); pe = NULL;
     IXMLDOMDocument2 *other = new_doc(&clsid_doc30);
@@ -254,6 +257,7 @@ static void test_validate(void)
     CHECK(IXMLDOMDocument3_validateNode(d3, (IXMLDOMNode *)oe, &pe) == E_FAIL);
     if (pe) IXMLDOMParseError_Release(pe); pe = NULL;
     IXMLDOMElement_Release(oe); IXMLDOMDocument2_Release(other); IXMLDOMDocument3_Release(d3);
+    IXMLDOMDocument2_Release(d6v);
     IXMLDOMDocument2_Release(d);
 }
 

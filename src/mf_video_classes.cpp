@@ -59,6 +59,7 @@ TT_GUID(CLSID_WAVByteStreamPlugin,         0x42c9b9f5, 0x16fc, 0x47ef, 0xaf, 0x2
 /* Existing decoder CLSIDs registered in src/mftransform.cpp, exposed via DllGetClassObject */
 TT_GUID(CLSID_MSH264DecoderMFT_v,          0x62ce7e72, 0x4c71, 0x4d20, 0xb1, 0x5d, 0x45, 0x28, 0x31, 0xa8, 0x7d, 0x9d);
 TT_GUID(CLSID_CMP3DecMediaObject_v,        0xbbeea841, 0x0a63, 0x4f52, 0xa7, 0xab, 0xa9, 0xb3, 0xa8, 0x4e, 0xd3, 0x8a);
+TT_GUID(CLSID_MSAACDecMFT_v,               0x32d186a7, 0x218f, 0x4c75, 0x88, 0x76, 0xdd, 0x77, 0x27, 0x3a, 0x89, 0x99);
 
 /* ReadWrite / SinkFactory / RemoteDesktop / D3D9 IIDs & CLSIDs */
 TT_GUID(IID_IMFReadWriteClassFactory_,     0xe7fe2e12, 0x661c, 0x40da, 0x92, 0xf9, 0x4f, 0x00, 0x2a, 0xb6, 0x76, 0x27);
@@ -1605,6 +1606,36 @@ TT_EXPORTS("mp3dmod", mp3dmod,
     { "CreateInstance", (void *)tt_mp3dmod_CreateInstance },
     { "DllCanUnloadNow", (void *)tt_mfvid_DllCanUnloadNow },
     { "DllGetClassObject", (void *)tt_mp3dmod_DllGetClassObject },
+    { "DllRegisterServer", (void *)tt_mfvid_DllRegisterServer },
+    { "DllUnregisterServer", (void *)tt_mfvid_DllUnregisterServer })
+
+static WINAPI HRESULT tt_msauddecmft_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
+{
+    return tt_mf_video::dll_gco_allowlist(clsid, iid, out, {
+        &tt_mf_video::CLSID_MSAACDecMFT_v,
+    });
+}
+
+static WINAPI HRESULT tt_mfaux_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
+{
+    return tt_mf_video::dll_gco_allowlist(clsid, iid, out, {});
+}
+
+TT_EXPORTS("msauddecmft", msauddecmft,
+    { "DllCanUnloadNow", (void *)tt_mfvid_DllCanUnloadNow },
+    { "DllGetClassObject", (void *)tt_msauddecmft_DllGetClassObject },
+    { "DllRegisterServer", (void *)tt_mfvid_DllRegisterServer },
+    { "DllUnregisterServer", (void *)tt_mfvid_DllUnregisterServer })
+
+TT_EXPORTS("mfksproxy", mfksproxy,
+    { "DllCanUnloadNow", (void *)tt_mfvid_DllCanUnloadNow },
+    { "DllGetClassObject", (void *)tt_mfaux_DllGetClassObject },
+    { "DllRegisterServer", (void *)tt_mfvid_DllRegisterServer },
+    { "DllUnregisterServer", (void *)tt_mfvid_DllUnregisterServer })
+
+TT_EXPORTS("mfsensorgroup", mfsensorgroup,
+    { "DllCanUnloadNow", (void *)tt_mfvid_DllCanUnloadNow },
+    { "DllGetClassObject", (void *)tt_mfaux_DllGetClassObject },
     { "DllRegisterServer", (void *)tt_mfvid_DllRegisterServer },
     { "DllUnregisterServer", (void *)tt_mfvid_DllUnregisterServer })
 

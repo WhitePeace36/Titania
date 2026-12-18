@@ -389,9 +389,6 @@ public:
             }
         }
 
-        if (accept_abs && !accept_rel && !accept_all && !has_server)
-            return WBEM_E_INVALID_PARAMETER;
-
         pthread_mutex_lock(&lock_);
         clear_locked();
         orig_ = std::move(s);
@@ -402,6 +399,8 @@ public:
         keys_ = std::move(keys);
         singleton_ = singleton;
         pthread_mutex_unlock(&lock_);
+        if (accept_abs && !accept_rel && !accept_all && !has_server)
+            return WBEM_E_INVALID_PARAMETER;
         return S_OK;
     }
 

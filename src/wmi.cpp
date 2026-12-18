@@ -5421,8 +5421,41 @@ static WINAPI HRESULT tt_wbemprox_DllGetClassObject(const GUID *clsid, const GUI
 static WINAPI HRESULT tt_wbemprox_DllCanUnloadNow(void) { return S_FALSE; }
 static WINAPI HRESULT tt_wbemprox_DllRegisterServer(void) { return S_OK; }
 
+static WINAPI HRESULT tt_wbemsvc_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+    *out = nullptr;
+    if (!clsid || !iid || !tt_mem_readable(clsid, sizeof(GUID)) || !tt_mem_readable(iid, sizeof(GUID)))
+        return E_INVALIDARG;
+    return (HRESULT)0x80040111;   /* CLASS_E_CLASSNOTAVAILABLE (Win11 wbemsvc.dll) */
+}
+
+static WINAPI HRESULT tt_fastprox_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+    *out = nullptr;
+    if (!clsid || !iid || !tt_mem_readable(clsid, sizeof(GUID)) || !tt_mem_readable(iid, sizeof(GUID)))
+        return E_INVALIDARG;
+    if (!(*clsid == CLSID_WbemContext) && !(*clsid == CLSID_WbemRefresher) &&
+        !(*clsid == CLSID_UnsecuredApartment) && !(*clsid == CLSID_WbemClassObject))
+        return (HRESULT)0x80040111;   /* CLASS_E_CLASSNOTAVAILABLE */
+    return tt_com_builtin_class_object(*clsid, *iid, out);
+}
+
 TT_EXPORTS("wbemprox", wbemprox,
     { "DllGetClassObject", (void *)tt_wbemprox_DllGetClassObject },
+    { "DllCanUnloadNow", (void *)tt_wbemprox_DllCanUnloadNow },
+    { "DllRegisterServer", (void *)tt_wbemprox_DllRegisterServer },
+    { "DllUnregisterServer", (void *)tt_wbemprox_DllRegisterServer })
+
+TT_EXPORTS("wbemsvc", wbemsvc,
+    { "DllGetClassObject", (void *)tt_wbemsvc_DllGetClassObject },
+    { "DllCanUnloadNow", (void *)tt_wbemprox_DllCanUnloadNow },
+    { "DllRegisterServer", (void *)tt_wbemprox_DllRegisterServer },
+    { "DllUnregisterServer", (void *)tt_wbemprox_DllRegisterServer })
+
+TT_EXPORTS("fastprox", fastprox,
+    { "DllGetClassObject", (void *)tt_fastprox_DllGetClassObject },
     { "DllCanUnloadNow", (void *)tt_wbemprox_DllCanUnloadNow },
     { "DllRegisterServer", (void *)tt_wbemprox_DllRegisterServer },
     { "DllUnregisterServer", (void *)tt_wbemprox_DllRegisterServer })

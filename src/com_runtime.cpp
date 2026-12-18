@@ -591,7 +591,10 @@ HRESULT tt_dll_get_class_object(const GUID *clsid, const GUID *iid, void **out)
     if (!out) return E_INVALIDARG;
     *out = nullptr;
     if (!clsid || !iid) return E_INVALIDARG;
-    return tt_co_get_class_object(*clsid, CLSCTX_INPROC_SERVER, *iid, out);
+    HRESULT hr = tt_co_get_class_object(*clsid, CLSCTX_INPROC_SERVER, *iid, out);
+    if (hr == (HRESULT)0x80040154 /* REGDB_E_CLASSNOTREG */)
+        hr = (HRESULT)0x80040111 /* CLASS_E_CLASSNOTAVAILABLE */;
+    return hr;
 }
 static bool wcs_ieq_ascii(const WCHAR *w, const char *a)
 {

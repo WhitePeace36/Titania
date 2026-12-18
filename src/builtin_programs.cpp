@@ -176,17 +176,24 @@ const char *const image_dlls[] = {
     "msvcrt", "crtdll", "msvcirt", "msvcrt40", "msvcrt20", "ucrtbase", "user32", "gdi32", "gdi32full", "gdiplus", "win32u", "imm32", "msctf", "dwmapi", "uxtheme", "shcore", "shell32", "shfolder", "windows.storage", "combase", "shlwapi", "ole32",
     "oleaut32", "olecli32", "coml2", "olesvr32", "wintypes", "olepro32", "iprop", "xolehlp", "actxprxy", "mtxdm", "rometadata",
     "comctl32", "comdlg32", "oledlg", "msimg32", "usp10", "propsys", "mfplat", "mfreadwrite", "wmvcore", "wmasf", "mf", "evr",
-    "mfmediaengine", "mfplay", "mfsrcsnk", "mfasfsrcsnk", "mfmp4srcsnk", "mfh264enc", "msmpeg2vdec", "mp3dmod", "rtworkq", "winspool.drv", "spoolss", "localspl", "winprint", "localui", "printui", "prntvpt", "xpsprint", "xpssvcs", "t2embed", "fontsub", "fntcache", "msls31", "wing32", "dciman32", "compstui", "magnification", "icmui", "dwrite", "d2d1", "dcomp", "windowscodecs", "windowscodecsext", "shdocvw", "uiautomationcore", "ninput", "oleacc", "coremessaging", "twinapi.appcore", "setupapi", "updspapi",
+    "mfmediaengine", "mfplay", "mfsrcsnk", "mfasfsrcsnk", "mfmp4srcsnk", "mfh264enc", "msmpeg2vdec", "mp3dmod", "msauddecmft", "mfksproxy", "mfsensorgroup", "rtworkq", "winspool.drv", "spoolss", "localspl", "winprint", "localui", "printui", "prntvpt", "xpsprint", "xpssvcs", "t2embed", "fontsub", "fntcache", "msls31", "wing32", "dciman32", "compstui", "magnification", "icmui", "dwrite", "d2d1", "dcomp", "windowscodecs", "windowscodecsext", "shdocvw", "uiautomationcore", "ninput", "oleacc", "coremessaging", "twinapi.appcore", "setupapi", "updspapi",
     "advpack", "sfc", "sfc_os", "difxapi", "newdev", "dbghelp", "dbgeng", "imagehlp", "wer", "faultrep", "msi", "msisip", "mspatcha", "mstask", "qmgr", "sxs", "wimgapi", "cabinet", "rstrtmgr", "riched20", "riched32", "msftedit", "opengl32", "glu32", "d3d10",
     "d3d10_1", "d3drm", "d3dcompiler_47", "ddraw", "dinput8", "dxcore", "winmm", "mmdevapi", "audioses", "avrt", "ksuser", "httpapi", "msacm32", "dsound", "xaudio2_8", "xaudio2_9", "hrtfapo", "quartz", "qedit", "msdmo", "msvfw32", "avifil32", "avicap32", "hid", "winusb",
-    "dmusic32", "dmusic", "dmime", "dmloader", "dmsynth", "dmstyle", "dmband", "dmcompos", "dmscript", "dswave",
-    "midimap", "msacm32.drv", "imaadp32.acm", "msadp32.acm", "msg711.acm", "msgsm32.acm", "l3codeca.acm",
+    "dmusic32", "dmusic", "dmloader", "dmsynth", "dswave", "dsdmo",
+#if !TT_64
+    "dmime", "dmstyle", "dmband", "dmcompos", "dmscript",
+#endif
+    "midimap", "msacm32.drv", "wdmaud.drv", "imaadp32.acm", "msadp32.acm", "msg711.acm", "msgsm32.acm", "l3codeca.acm",
     "amstream", "devenum", "qcap", "qasf", "qdvd", "l3codecx.ax", "vidreszr", "wmp", "ksproxy.ax", "strmdll",
     "mcicda", "mciseq", "mciwave", "iccvid", "ir50_32", "iyuv_32", "msrle32", "msvidc32", "mciavi32", "mciqtz32",
     "dplay", "dplayx", "dpnet", "dpnaddr", "dpnlobby", "dpnhpast", "dpnhupnp", "dpvoice", "dpwsockx",
     "xinput1_4", "xinput9_1_0", "gamingtcui", "ws2_32", "wsock32", "mswsock", "iphlpapi", "nsi", "winnsi", "icmp", "sensapi", "qwave", "rasapi32", "tapi32", "wlanapi", "fwpuclnt", "hnetcfg", "webservices", "windows.networking", "windows.networking.connectivity", "windows.networking.hostname", "netprofm",
     "winhttp", "wininet", "urlmon", "url", "hlink", "iertutil", "ieframe", "mshtml", "npmshtml", "scrrun", "bcp47langs", "websocket", "jsproxy", "hhctrl.ocx",
-    "wshom.ocx", "vbscript", "jscript", "msscript.ocx", "itss", "scrobj", "infosoft",
+    "wshom.ocx", "vbscript", "jscript", "jscript9",
+#if !TT_64
+    "msscript.ocx",
+#endif
+    "itss", "scrobj", "infosoft",
     "rpcrt4", "xmllite", "msxml3", "msxml6", "activeds", "lz32", "icu", "icuuc", "icuin", "normaliz", "vulkan-1", "opencl",
     "winsqlite3", "odbc32", "odbccp32", "odbccu32",
     "mapi32", "mapistub", "wpcap", "wintab32", "nddeapi", "ctl3d32", "wminet_utils", "inetcomm",
@@ -215,7 +222,7 @@ const char *const image_dlls[] = {
     "msdrm", "rasdlg", "msctfmonitor",
 };
 /* WMI COM DLLs installed under system32\wbem\ and SysWOW64\wbem\ on Windows 10 */
-const char *const wbem_image_dlls[] = { "wbemprox", "wbemdisp", "wmiutils" };
+const char *const wbem_image_dlls[] = { "wbemprox", "wbemsvc", "fastprox", "wbemdisp", "wmiutils" };
 static int tt_winver_main(void) { return 0; }
 static WINAPI LONG_PTR msinfo32_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
@@ -950,6 +957,18 @@ void tt_builtin_images_install(const char *prefix)
             if (!lstat(stale, &sst) && S_ISREG(sst.st_mode) && file_is_image(stale)) unlink(stale);
         }
     }
+#if TT_64
+    /* Remove stale x64 Titania images of 32-bit-only Win11 DLLs left by earlier prefixes */
+    static const char *const wow64_only_dlls[] = {
+        "msscript.ocx", "dmime.dll", "dmstyle.dll", "dmband.dll", "dmcompos.dll", "dmscript.dll",
+    };
+    for (const char *d : wow64_only_dlls) {
+        char stale[4200];
+        snprintf(stale, sizeof stale, "%s/%s", sys, d);
+        struct stat sst;
+        if (!lstat(stale, &sst) && S_ISREG(sst.st_mode) && file_is_image(stale)) unlink(stale);
+    }
+#endif
     char wbem[4200];
     snprintf(wbem, sizeof wbem, "%s/wbem", sys);
     mkdir(wbem, 0755);

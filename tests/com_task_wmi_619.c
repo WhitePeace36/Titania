@@ -890,8 +890,15 @@ static const IUnknownVtbl g_siteref_vtbl = { siteref_qi, siteref_ar, siteref_rl 
 static void test_msscript(void)
 {
     IScriptCtrl_c *sc = NULL;
+#ifdef _WIN64
+    /* Win11 26100 (sweep101 msscript / d1_dll:7): msscript.ocx is 32-bit WOW64-only */
+    CHECK(CoCreateInstance(&CLSID_ScriptControl_t, NULL, CLSCTX_INPROC_SERVER, &IID_IScriptControl_t, (void **)&sc) == REGDB_E_CLASSNOTREG && !sc,
+          "msscript: ScriptControl absent on x64");
+    return;
+#else
     CHECK(CoCreateInstance(&CLSID_ScriptControl_t, NULL, CLSCTX_INPROC_SERVER, &IID_IScriptControl_t, (void **)&sc) == S_OK && sc,
           "msscript: ScriptControl");
+#endif
     if (!sc) return;
 
     SiteRef_c site = { { (IUnknownVtbl *)&g_siteref_vtbl }, 1 };

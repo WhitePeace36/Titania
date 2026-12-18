@@ -1444,3 +1444,29 @@ TT_COM_CLASS_AGG(DSFX_ParamEq, GUID_DSFX_STANDARD_PARAMEQ, create_fx_com_agg<GUI
 TT_COM_CLASS_AGG(DSFX_I3DL2Reverb, GUID_DSFX_STANDARD_I3DL2REVERB, create_fx_com_agg<GUID_DSFX_STANDARD_I3DL2REVERB>)
 TT_COM_CLASS_AGG(DSFX_WavesReverb, GUID_DSFX_WAVES_REVERB, create_fx_com_agg<GUID_DSFX_WAVES_REVERB>)
 
+extern HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
+static WINAPI HRESULT tt_dsdmo_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+    *out = nullptr;
+    if (!clsid || !iid || !tt_mem_readable(clsid, sizeof(GUID)) || !tt_mem_readable(iid, sizeof(GUID)))
+        return E_INVALIDARG;
+    static const GUID *const kFxClsids[] = {
+        &GUID_DSFX_STANDARD_GARGLE, &GUID_DSFX_STANDARD_CHORUS, &GUID_DSFX_STANDARD_FLANGER,
+        &GUID_DSFX_STANDARD_ECHO, &GUID_DSFX_STANDARD_DISTORTION, &GUID_DSFX_STANDARD_COMPRESSOR,
+        &GUID_DSFX_STANDARD_PARAMEQ, &GUID_DSFX_STANDARD_I3DL2REVERB, &GUID_DSFX_WAVES_REVERB,
+    };
+    for (const GUID *g : kFxClsids) {
+        if (*clsid == *g) return tt_com_builtin_class_object(*clsid, *iid, out);
+    }
+    return (HRESULT)0x80040111; /* CLASS_E_CLASSNOTAVAILABLE */
+}
+static WINAPI HRESULT tt_dsdmo_DllCanUnloadNow(void) { return S_FALSE; }
+static WINAPI HRESULT tt_dsdmo_DllRegisterServer(void) { return S_OK; }
+
+TT_EXPORTS("dsdmo", dsdmo,
+    { "DllCanUnloadNow", (void *)tt_dsdmo_DllCanUnloadNow },
+    { "DllGetClassObject", (void *)tt_dsdmo_DllGetClassObject },
+    { "DllRegisterServer", (void *)tt_dsdmo_DllRegisterServer },
+    { "DllUnregisterServer", (void *)tt_dsdmo_DllRegisterServer })
+
