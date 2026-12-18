@@ -1480,9 +1480,12 @@ static void w4_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
             if (SUCCEEDED(en->lpVtbl->Next(en, 8, items, &got))) {
                 cnt = (int)got;
                 for (ULONG i = 0; i < got; i++) {
-                    char t[24];
-                    w2a(items[i], 20, t, sizeof(t));
-                    l += (size_t)snprintf(s1 + l, sizeof(s1) - l, "%s%s", i ? "," : "", t);
+                    if (l < sizeof(s1)) {
+                        char t[24];
+                        w2a(items[i], 20, t, sizeof(t));
+                        int nw = snprintf(s1 + l, sizeof(s1) - l, "%s%s", i ? "," : "", t);
+                        if (nw > 0) l += ((size_t)nw < sizeof(s1) - l) ? (size_t)nw : (sizeof(s1) - l);
+                    }
                     if (items[i] && p_CoTaskMemFree) p_CoTaskMemFree(items[i]);
                 }
             }

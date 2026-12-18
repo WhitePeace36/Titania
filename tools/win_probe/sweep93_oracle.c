@@ -412,6 +412,7 @@ static void e1_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
         unsigned long cap = (a % 41) * 2, cb = 0, cb2 = 0;
         E1_RETINFO ri;
         memset(nb, 0, sizeof(nb));
+        memset(lb, 0, sizeof(lb));
         e = p_JetRetrieveColumn(E1.ses, E1.cur[k], E1.c_name, nb, cap > sizeof(nb) ? (unsigned long)sizeof(nb) : cap, &cb, 0, NULL);
         memset(&ri, 0, sizeof(ri));
         ri.cbStruct = sizeof(ri);
@@ -419,8 +420,12 @@ static void e1_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
         ri.itagSequence = 1;
         e2 = p_JetRetrieveColumn(E1.ses, E1.cur[k], E1.c_blob, lb, sizeof(lb), &cb2, 0, &ri);
         w2a(nb, e >= 0 ? (cb < cap ? cb : cap) / 2 : 0, s1, 40);
-        snprintf(v, vn, "retr:%d,cap%lu,ib%u:%ld,cb%lu,'%s';%ld,cb%lu,h%08lX", k, cap, b % 700, e, cb, s1, e2, cb2,
-                 H(e2 >= 0 ? afnv(lb, cb2 < sizeof(lb) ? cb2 : sizeof(lb)) : 0));
+        {
+            unsigned long rem = (e2 >= 0 && cb2 > ri.ibLongValue) ? (cb2 - ri.ibLongValue) : 0u;
+            if (rem > sizeof(lb)) rem = (unsigned long)sizeof(lb);
+            snprintf(v, vn, "retr:%d,cap%lu,ib%u:%ld,cb%lu,'%s';%ld,cb%lu,h%08lX", k, cap, b % 700, e, cb, s1, e2, cb2,
+                     H(rem ? afnv(lb, rem) : 0));
+        }
         break;
     }
     case 9: {
@@ -1414,8 +1419,11 @@ static void t3_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
         hr = T3.ti->lpVtbl->GetFuncDesc(T3.ti, a % 4, &fd);
         if (FAILED(hr) || !fd) { snprintf(v, vn, "funcdesc:%u:%08lX", a % 4, H(hr)); break; }
         pv[0] = 0;
-        for (int i = 0; i < fd->cParams && i < 6; i++) pl += (size_t)snprintf(pv + pl, sizeof(pv) - pl, "%s%u/%X", i ? "," : "", fd->lprgelemdescParam[i].tdesc.vt,
-                                                                                  fd->lprgelemdescParam[i].paramdesc.wParamFlags);
+        for (int i = 0; i < fd->cParams && i < 6 && pl < sizeof(pv); i++) {
+            int nw = snprintf(pv + pl, sizeof(pv) - pl, "%s%u/%X", i ? "," : "", fd->lprgelemdescParam[i].tdesc.vt,
+                              fd->lprgelemdescParam[i].paramdesc.wParamFlags);
+            if (nw > 0) pl += ((size_t)nw < sizeof(pv) - pl) ? (size_t)nw : (sizeof(pv) - pl);
+        }
         hr2 = T3.ti->lpVtbl->GetNames(T3.ti, fd->memid, nm, (b & 1) ? 4 : 1, &cn);
         {
             char n0[40], n1[40];
@@ -2398,7 +2406,8 @@ static void m5_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
         DWORD cb2 = (b & 1) ? 16u : (DWORD)sizeof(buf);
         BOOL ok2 = p_GetColorProfileFromHandle(hp, buf, &cb2);
         DWORD gle2 = ok2 ? 0 : GetLastError();
-        uint32_t h = (ok2 && M5.pkind[ps] != 0) ? afnv(buf, cb2 <= sizeof(buf) ? cb2 : sizeof(buf)) : 0;
+        /* Only hash static synthetic profiles (pkind 1..4); system sRGB (0) and CreateProfileFromLogColorSpaceW (6, wall-clock phDateTime) log size/status only. */
+        uint32_t h = (ok2 && M5.pkind[ps] >= 1 && M5.pkind[ps] <= 4) ? afnv(buf, cb2 <= sizeof(buf) ? cb2 : sizeof(buf)) : 0;
         snprintf(v, vn, "fromh:%d,k%d,sm%u:sz%d/%lu/e%lu,rd%d/%lu/e%lu,h%08lX", ps, M5.pkind[ps], b & 1, (int)ok, H(cb > 0), H(gle), (int)ok2, H(cb2 > 0), H(gle2), H(h));
         break;
     }
