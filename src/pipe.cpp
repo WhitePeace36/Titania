@@ -2046,15 +2046,36 @@ static WINAPI BOOL tt_CallNamedPipeW(const WCHAR *name, void *in, DWORD in_len, 
     typedef BOOL (WINAPI *ch_t)(HANDLE);
     static cf_t cf = (cf_t)tt_builtin_lookup("kernel32", "CreateFileW");
     static ch_t ch = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
+    uint64_t start = tt_monotonic_100ns();
+    DWORD limit = timeout;
+    bool limit_resolved = (timeout != 0);
     HANDLE h = cf(name, 0xC0000000, 0, NULL, 3 /* OPEN_EXISTING */, 0, NULL);
-    if (h == INVALID_HANDLE_VALUE) {   /* every instance busy: wait for one, then once more */
+    while (h == INVALID_HANDLE_VALUE) {   /* every instance busy: wait & retry until deadline */
         if (tt_get_last_error() != ERROR_PIPE_BUSY_) return FALSE;
-        if (!tt_WaitNamedPipeW(name, timeout)) {
+        if (timeout == 1 /* NMPWAIT_NOWAIT */) { tt_set_last_error(ERROR_PIPE_BUSY_); return FALSE; }
+        DWORD rem = INFINITE;
+        if (timeout != INFINITE) {
+            if (!limit_resolved) {
+                limit = 50;
+                tt::U8 u(name);
+                const char *pn = u.c_str() ? strip_prefix(u) : NULL;
+                if (ns *n = pn ? ns_open_guarded(pipe_base(pn), false) : NULL) {
+                    if (n->pg->timeout) limit = n->pg->timeout;
+                    unguard(n);
+                    ns_release(n);
+                }
+                limit_resolved = true;
+            }
+            uint64_t waited = (tt_monotonic_100ns() - start) / 10000;
+            if (waited >= limit) { tt_set_last_error(ERROR_PIPE_BUSY_); return FALSE; }
+            rem = (DWORD)(limit - waited);
+            if (!rem) rem = 1;
+        }
+        if (!tt_WaitNamedPipeW(name, rem)) {
             if (tt_get_last_error() == ERROR_SEM_TIMEOUT_) tt_set_last_error(ERROR_PIPE_BUSY_);
             return FALSE;
         }
         h = cf(name, 0xC0000000, 0, NULL, 3, 0, NULL);
-        if (h == INVALID_HANDLE_VALUE) return FALSE;
     }
     DWORD mode = 0x2;
     BOOL ok = tt_SetNamedPipeHandleState(h, &mode, NULL, NULL) && tt_TransactNamedPipe(h, in, in_len, out, out_len, read, NULL);

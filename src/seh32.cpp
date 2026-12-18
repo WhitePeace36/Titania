@@ -831,7 +831,8 @@ void tt_ucontext_to_context(const void *ucv, CONTEXT *c)
         const uint8_t *fp = (const uint8_t *)uc->uc_mcontext.fpregs;
         memcpy(&c->FloatSave, fp, 108);                       /* the FSAVE part */
         if (*(const uint16_t *)(fp + 110) != 0xffff) {         /* magic: an FXSAVE image follows */
-            memcpy(c->ExtendedRegisters, fp + 112, 512);
+            /* Copy only 464 bytes (0..463) so Linux's _fpx_sw_bytes ("FPXS") never leaks into ExtendedRegisters[464..511]. */
+            memcpy(c->ExtendedRegisters, fp + 112, 464);
             c->ContextFlags |= CONTEXT_EXTENDED_REGISTERS;
         }
     }
@@ -861,7 +862,8 @@ void tt_context_to_ucontext(const CONTEXT *c, void *ucv)
         const bool has_ext = (f & CONTEXT_EXTENDED_REGISTERS) == CONTEXT_EXTENDED_REGISTERS;
         const bool have_fx = *(uint16_t *)(fp + 110) != 0xffff;
         if (has_fp) memcpy(fp, &c->FloatSave, 108);
-        if (has_ext && have_fx) memcpy(fp + 112, c->ExtendedRegisters, 512);
+        /* Copy only 464 bytes (0..463) to preserve Linux's _fpx_sw_bytes ("FPXS") in 464..511. */
+        if (has_ext && have_fx) memcpy(fp + 112, c->ExtendedRegisters, 464);
         if (has_fp && have_fx && (!has_ext || float_save_nonempty(&c->FloatSave)))
             fpu_to_fpux(fp + 112, &c->FloatSave);
         if ((has_ext || has_fp) && have_fx) {
@@ -1792,6 +1794,18 @@ static WINAPI DWORD tt_TitaniaSehGuardTest(void (WINAPI *cb)(void *), void *arg,
 /* RtlWalkFrameChain / RtlGetCallersAddress (i386): asm entry passes {caller_ebp, ret_addr}
  * and walks the EBP frame chain with zero-syscall probes so corrupt stacks or invalid caller
  * buffers never fault. */
+extern "C" bool tt_pc_is_guest_code(uintptr_t pc)
+{
+    if (pc < 0x10000) return false;
+    uint8_t b = 0;
+    if (!tt_peek_u8((const void *)pc, &b)) return false;
+    if (tt::with_module_by_addr((void *)pc, [](tt_module *m) { return m != nullptr; })) return true;
+    if ((titania_len && pc - titania_lo < titania_len) || (vdso_len && pc - vdso_lo < vdso_len)) return false;
+    struct dl_find_object o;
+    if (_dl_find_object((void *)pc, &o) == 0) return false;
+    int prot = tt_vm_program_prot((const void *)pc);
+    return prot > 0 && (prot & 0xF0);
+}
 static ULONG walk_frame_chain_from_impl(void *ctxp, void **callers, ULONG count, ULONG flags, bool probe_out)
 {
     ULONG skip = flags >> 8;
@@ -1801,7 +1815,7 @@ static ULONG walk_frame_chain_from_impl(void *ctxp, void **callers, ULONG count,
     ULONG_PTR ebp = r[0], pc = r[1];
     ULONG got = 0;
     for (ULONG i = 0; i < count; i++) {
-        if (!pc || !tt::with_module_by_addr((void *)pc, [](tt_module *m) { return m != nullptr; })) break;
+        if (!tt_pc_is_guest_code((uintptr_t)pc)) break;
         if (i >= skip) {
             void *addr = (void *)pc;
             if (probe_out) {

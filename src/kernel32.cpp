@@ -1150,12 +1150,25 @@ __thread tt_exc_bt_stack tt_exc_bt = {};
 /* RtlCaptureStackBackTrace: seh_asm.S captures the caller's registers and calls this. x86-64 unwinds
  * through the PE unwind tables (a frame without one is a leaf); i386 follows the EBP chain like Windows.
  * The walk stays inside the thread's stack and stops at the first frame outside any module. */
+extern "C" bool tt_pc_is_guest_code(uintptr_t pc);   /* seh.cpp / seh32.cpp */
+#ifdef __x86_64__
+extern "C" bool tt_seh_unwind_step(CONTEXT *ctx, ULONG_PTR lo, ULONG_PTR hi);   /* seh.cpp */
+#endif
 extern "C" WINAPI USHORT tt_backtrace_from(void *ctxp, ULONG skip, ULONG n, void **frames, ULONG *hash)
 {
+    if (!tt_thread_has_teb()) return 0;
     ULONG_PTR lo = TEB_FIELD(ULONG_PTR, TEB_StackLimit), hi = TEB_FIELD(ULONG_PTR, TEB_StackBase);
     USHORT got = 0;
     ULONG sum = 0;
     if (!frames) n = 0;
+    auto emit_frame = [&](void *addr) -> bool {
+        NTSTATUS pst = 0;
+        if (!tt_probe_write_val(&frames[got], addr, &pst)) return false;
+        got++;
+        uint64_t h = (uint64_t)(uintptr_t)addr;
+        sum += (ULONG)(h & 0xFFFFFFFFu);
+        return true;
+    };
     extern void *tt_instr_kued;
     int ex_i = tt_exc_bt.n;
     auto take_exc = [&](ULONG_PTR cur_sp) -> const CONTEXT * {
@@ -1169,30 +1182,26 @@ extern "C" WINAPI USHORT tt_backtrace_from(void *ctxp, ULONG skip, ULONG n, void
     };
 #ifdef __x86_64__
     CONTEXT *ctx = (CONTEXT *)ctxp;
-    auto lookup = TT_BUILTIN_FN("kernel32", RtlLookupFunctionEntry, RUNTIME_FUNCTION *, DWORD64, DWORD64 *, void *);
-    auto unwind = TT_BUILTIN_FN("kernel32", RtlVirtualUnwind, void *, DWORD, DWORD64, DWORD64, RUNTIME_FUNCTION *, CONTEXT *, void **, DWORD64 *, void *);
     uint64_t limit = (uint64_t)skip + n;
     for (uint64_t i = 0; got < n && i < limit; i++) {
         DWORD64 pc = ctx->Rip;
-        if (!pc || !tt::with_module_by_addr((void *)pc, [](tt_module *m) { return m != nullptr; })) {
+        DWORD64 old_rsp = ctx->Rsp;
+        if (!tt_pc_is_guest_code((uintptr_t)pc)) {
             const CONTEXT *fctx = take_exc((ULONG_PTR)ctx->Rsp);
             if (!fctx) break;
             void *kued = __atomic_load_n(&tt_instr_kued, __ATOMIC_ACQUIRE);
-            if (kued && tt::with_module_by_addr(kued, [](tt_module *m) { return m != nullptr; })) {
-                DWORD64 kpc = (DWORD64)(uintptr_t)kued;
-                if (i >= skip) { frames[got++] = kued; sum += (ULONG)kpc; }
+            if (kued && tt_pc_is_guest_code((uintptr_t)kued)) {
+                if (i >= skip && !emit_frame(kued)) break;
             } else {
                 i--;
             }
             *ctx = *fctx;
             continue;
         }
-        if (i >= skip) { frames[got++] = (void *)pc; sum += (ULONG)pc; }
-        DWORD64 base = 0, frame = 0; void *data;
-        RUNTIME_FUNCTION *fe = lookup ? lookup(pc, &base, nullptr) : nullptr;
-        if (fe && unwind) unwind(0, base, pc, fe, ctx, &data, &frame, nullptr);
-        else { if (ctx->Rsp < lo || ctx->Rsp > hi || hi - ctx->Rsp < 8) break; ctx->Rip = *(DWORD64 *)ctx->Rsp; ctx->Rsp += 8; }
-        if (ctx->Rsp < lo || ctx->Rsp > hi) break;
+        if (i >= skip && !emit_frame((void *)pc)) break;
+        if (!tt_seh_unwind_step(ctx, lo, hi)) break;
+        if (ctx->Rsp < lo || ctx->Rsp > hi || ctx->Rsp < old_rsp) break;
+        if (ctx->Rsp == old_rsp && ctx->Rip == pc) break;
     }
 #else
     ULONG_PTR *r = (ULONG_PTR *)ctxp;                    /* [0] = caller's EBP, [1] = return address */
@@ -1200,13 +1209,12 @@ extern "C" WINAPI USHORT tt_backtrace_from(void *ctxp, ULONG skip, ULONG n, void
     ULONG_PTR ebp = r[0], pc = r[1];
     uint64_t limit = (uint64_t)skip + n;
     for (uint64_t i = 0; got < n && i < limit; i++) {
-        if (!pc || !tt::with_module_by_addr((void *)pc, [](tt_module *m) { return m != nullptr; })) {
+        if (!tt_pc_is_guest_code((uintptr_t)pc)) {
             const CONTEXT *fctx = take_exc(cur_sp);
             if (!fctx) break;
             void *kued = __atomic_load_n(&tt_instr_kued, __ATOMIC_ACQUIRE);
-            if (kued && tt::with_module_by_addr(kued, [](tt_module *m) { return m != nullptr; })) {
-                DWORD64 kpc = (DWORD64)(uintptr_t)kued;
-                if (i >= skip) { frames[got++] = kued; sum += (ULONG)kpc; }
+            if (kued && tt_pc_is_guest_code((uintptr_t)kued)) {
+                if (i >= skip && !emit_frame(kued)) break;
             } else {
                 i--;
             }
@@ -1215,16 +1223,20 @@ extern "C" WINAPI USHORT tt_backtrace_from(void *ctxp, ULONG skip, ULONG n, void
             cur_sp = fctx->Esp;
             continue;
         }
-        if (i >= skip) { frames[got++] = (void *)pc; sum += (ULONG)pc; }
+        if (i >= skip && !emit_frame((void *)pc)) break;
         if (ebp < lo || ebp > hi || hi - ebp < 8 || (ebp & 3)) { pc = 0; continue; }
-        pc = ((ULONG_PTR *)ebp)[1];
-        ULONG_PTR next = ((ULONG_PTR *)ebp)[0];
+        size_t next_w = 0, pc_w = 0;
+        if (!tt_peek_word((const size_t *)ebp, &next_w) || !tt_peek_word((const size_t *)(ebp + 4), &pc_w)) { pc = 0; continue; }
         cur_sp = ebp;
-        if (next <= ebp) { pc = 0; continue; }            /* frames grow upwards */
-        ebp = next;
+        if (next_w <= ebp) { pc = 0; continue; }            /* frames grow upwards */
+        pc = (ULONG_PTR)pc_w;
+        ebp = (ULONG_PTR)next_w;
     }
 #endif
-    if (hash) *hash = sum;
+    if (hash) {
+        NTSTATUS pst = 0;
+        (void)tt_probe_write_val(hash, sum, &pst);
+    }
     return got;
 }
 extern "C" WINAPI USHORT tt_RtlCaptureStackBackTrace(ULONG skip, ULONG n, void **bt, ULONG *hash);   /* seh_asm.S */

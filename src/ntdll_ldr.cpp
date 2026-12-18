@@ -41,8 +41,6 @@ template <class F> F api(const char *dll, const char *name) { return (F)tt_built
 #define API(var, dll, name, ...) typedef __VA_ARGS__; static void *var##_slot_; name##_t var = (name##_t)tt_cached_builtin(&var##_slot_, dll, #name)
 struct KeepLastError { DWORD e; KeepLastError() : e(tt_get_last_error()) {} ~KeepLastError() { tt_set_last_error(e); } };
 
-/* a NUL-terminated copy of a counted string */
-std::u16string ustr(const UNICODE_STRING *u) { return u && u->Buffer ? std::u16string((const char16_t *)u->Buffer, u->Length / 2) : std::u16string(); }
 /* "X:\..." or "\\server\..." */
 bool absolute_path(const std::u16string &p)
 {
@@ -68,7 +66,9 @@ static WINAPI NTSTATUS tt_LdrAddRefDll(ULONG flags, HMODULE h)
 namespace tt_loader { void *module_base_by_addr(const void *addr); void release_module(tt_module *m); void release_and_collect(tt_module *m); extern unsigned module_releases; }   /* loader.cpp, loader_api.cpp */
 static WINAPI NTSTATUS tt_LdrFindEntryForAddress(const void *addr, LDR_DATA_TABLE_ENTRY **out)
 {
-    if (!out) return ST_ACCESS_VIOLATION;
+    NTSTATUS pst = 0;
+    if (!out || !tt_probe_write_range(out, sizeof *out, &pst))
+        return out ? pst : ST_ACCESS_VIOLATION;
     /* Resolve outside ModListRead: module_base_by_addr may take relay_lock for TITANIA_RELAY trampolines. */
     void *base = tt_loader::module_base_by_addr(addr);
     if (!base) return ST_DLL_NOT_FOUND;
@@ -84,17 +84,25 @@ static WINAPI NTSTATUS tt_LdrEnumerateLoadedModules(void *reserved, void (WINAPI
 {
     if (reserved || !cb) return ST_INVALID_PARAMETER;
     tt::ScopedLock l(tt_loader_lock);
-    PEB_LDR_DATA *ldr = *(PEB_LDR_DATA **)(tt_peb + PEB_Ldr);
-    if (!ldr) return ST_SUCCESS;
+    void *ldr_raw = nullptr;
+    if (!tt_peek_ptr(tt_peb + PEB_Ldr, &ldr_raw) || !ldr_raw) return ST_SUCCESS;
+    PEB_LDR_DATA *ldr = (PEB_LDR_DATA *)ldr_raw;
     /* Pin dynamic modules before invoking cb so re-entrant FreeLibrary inside cb cannot free LDR_DATA_TABLE_ENTRY mid-walk. */
     struct enum_item { LDR_DATA_TABLE_ENTRY *entry; tt_module *mod; };
     std::vector<enum_item> all;
-    for (LIST_ENTRY *e = ldr->InLoadOrderModuleList.Flink; e && e != &ldr->InLoadOrderModuleList; e = e->Flink) {
-        LDR_DATA_TABLE_ENTRY *d = (LDR_DATA_TABLE_ENTRY *)e;
-        tt_module *m = d->DllBase ? tt::find_module_by_addr_locked(d->DllBase) : nullptr;
-        if (m && m->ldr == d && !m->builtin && !m->pinned && !m->unloading && m != tt_main_module && m->refcount > 0) m->refcount++;
-        else m = nullptr;
-        all.push_back({ d, m });
+    void *list_head = &ldr->InLoadOrderModuleList;
+    void *cur = nullptr;
+    if (tt_peek_ptr(&ldr->InLoadOrderModuleList.Flink, &cur)) {
+        for (int steps = 0; cur && cur != list_head && steps < 4096; steps++) {
+            LDR_DATA_TABLE_ENTRY *d = (LDR_DATA_TABLE_ENTRY *)cur;
+            void *next = nullptr, *dll_base = nullptr;
+            if (!tt_peek_ptr(&((LIST_ENTRY *)cur)->Flink, &next) || !tt_peek_ptr(&d->DllBase, &dll_base)) break;
+            tt_module *m = dll_base ? tt::find_module_by_addr_locked(dll_base) : nullptr;
+            if (m && m->ldr == d && !m->builtin && !m->pinned && !m->unloading && m != tt_main_module && m->refcount > 0) m->refcount++;
+            else m = nullptr;
+            all.push_back({ d, m });
+            cur = next;
+        }
     }
     BOOLEAN stop = FALSE;
     unsigned rel0 = tt_loader::module_releases;
@@ -111,29 +119,57 @@ struct RTL_PROCESS_MODULE_INFORMATION_ {
 TT_ASSERT64(sizeof(RTL_PROCESS_MODULE_INFORMATION_) == 296, "RTL_PROCESS_MODULE_INFORMATION");
 static WINAPI NTSTATUS tt_LdrQueryProcessModuleInformation(void *info, ULONG size, ULONG *ret)
 {
+    NTSTATUS pst = 0;
+    if (ret && !tt_probe_write_range(ret, sizeof *ret, &pst)) return pst;
+    if (size && info && !tt_probe_write_range(info, size, &pst)) return pst;
     const ULONG head = sizeof(void *), E = sizeof(RTL_PROCESS_MODULE_INFORMATION_);
     std::vector<RTL_PROCESS_MODULE_INFORMATION_> mods;
     {
         tt::ScopedLock l(tt_loader_lock);
-        PEB_LDR_DATA *ldr = *(PEB_LDR_DATA **)(tt_peb + PEB_Ldr);
-        USHORT i = 0;
-        for (LIST_ENTRY *e = ldr ? ldr->InLoadOrderModuleList.Flink : NULL; e && e != &ldr->InLoadOrderModuleList; e = e->Flink, i++) {
-            LDR_DATA_TABLE_ENTRY *d = (LDR_DATA_TABLE_ENTRY *)e;
-            RTL_PROCESS_MODULE_INFORMATION_ m = {};
-            m.MappedBaseAddress = m.ImageBaseAddress = d->DllBase; m.ImageSize = d->SizeOfImage;
-            m.LoadOrderIndex = m.InitOrderIndex = i; m.LoadCount = d->LoadCount;
-            tt::U8 p(d->FullDllName.Buffer);
-            snprintf(m.FullPathName, sizeof m.FullPathName, "%s", p.c_str() ? p.c_str() : "");
-            const char *bs = strrchr(m.FullPathName, '\\');
-            m.NameOffset = (USHORT)(bs ? bs + 1 - m.FullPathName : 0);
-            mods.push_back(m);
+        void *ldr_raw = nullptr;
+        if (tt_peek_ptr(tt_peb + PEB_Ldr, &ldr_raw) && ldr_raw) {
+            PEB_LDR_DATA *ldr = (PEB_LDR_DATA *)ldr_raw;
+            void *list_head = &ldr->InLoadOrderModuleList;
+            void *cur = nullptr;
+            if (tt_peek_ptr(&ldr->InLoadOrderModuleList.Flink, &cur)) {
+                USHORT i = 0;
+                for (int steps = 0; cur && cur != list_head && steps < 4096; steps++, i++) {
+                    LDR_DATA_TABLE_ENTRY *d = (LDR_DATA_TABLE_ENTRY *)cur;
+                    void *next = nullptr, *dll_base = nullptr, *name_buf = nullptr;
+                    uint32_t img_sz = 0;
+                    uint16_t load_cnt = 0;
+                    if (!tt_peek_ptr(&((LIST_ENTRY *)cur)->Flink, &next) ||
+                        !tt_peek_ptr(&d->DllBase, &dll_base) ||
+                        !tt_peek_u32(&d->SizeOfImage, &img_sz) ||
+                        !tt_peek_u16(&d->LoadCount, &load_cnt))
+                        break;
+                    RTL_PROCESS_MODULE_INFORMATION_ m = {};
+                    m.MappedBaseAddress = m.ImageBaseAddress = dll_base;
+                    m.ImageSize = img_sz;
+                    m.LoadOrderIndex = m.InitOrderIndex = i;
+                    m.LoadCount = load_cnt;
+                    if (tt_peek_ptr(&d->FullDllName.Buffer, &name_buf) && name_buf) {
+                        size_t wlen = 0;
+                        if (tt_safe_wcsnlen((const WCHAR *)name_buf, 32768, &wlen) && wlen < 32768) {
+                            tt::U8 p((const WCHAR *)name_buf, (int)wlen);
+                            snprintf(m.FullPathName, sizeof m.FullPathName, "%s", p.c_str() ? p.c_str() : "");
+                        }
+                    }
+                    const char *bs = strrchr(m.FullPathName, '\\');
+                    m.NameOffset = (USHORT)(bs ? bs + 1 - m.FullPathName : 0);
+                    mods.push_back(m);
+                    cur = next;
+                }
+            }
         }
     }
     ULONG need = head + E * (ULONG)mods.size();
     if (ret) *ret = need;
     if (size < need) return ST_INFO_LENGTH_MISMATCH;
     if (!info) return ST_ACCESS_VIOLATION;
-    *(ULONG *)info = (ULONG)mods.size();
+    memset(info, 0, head);
+    ULONG count = (ULONG)mods.size();
+    memcpy(info, &count, sizeof count);
     if (!mods.empty()) memcpy((BYTE *)info + head, mods.data(), E * mods.size());
     return ST_SUCCESS;
 }
@@ -143,7 +179,13 @@ static WINAPI NTSTATUS tt_LdrQueryProcessModuleInformation(void *info, ULONG siz
 static WINAPI NTSTATUS tt_LdrAddDllDirectory(const UNICODE_STRING *dir, void **cookie)
 {
     if (!dir || !cookie) return ST_INVALID_PARAMETER;
-    std::u16string d = ustr(dir);
+    NTSTATUS pst = 0;
+    UNICODE_STRING u = {};
+    if (!tt_probe_read_val(dir, &u, &pst)) return pst;
+    if (!tt_probe_write_range(cookie, sizeof *cookie, &pst)) return pst;
+    if (u.Length && (!u.Buffer || !tt_probe_read_range(u.Buffer, u.Length, &pst)))
+        return u.Buffer ? pst : ST_ACCESS_VIOLATION;
+    std::u16string d = u.Length ? std::u16string((const char16_t *)u.Buffer, u.Length / 2) : std::u16string();
     if (!absolute_path(d)) return ST_INVALID_PARAMETER;
     API(add, "kernel32", AddDllDirectory, void *(WINAPI *AddDllDirectory_t)(const WCHAR *));
     KeepLastError keep;
@@ -166,7 +208,15 @@ static WINAPI NTSTATUS tt_LdrSetDefaultDllDirectories(ULONG flags)
 }
 static WINAPI NTSTATUS tt_LdrSetDllDirectory(const UNICODE_STRING *dir)
 {
-    std::u16string d = ustr(dir);
+    std::u16string d;
+    if (dir) {
+        NTSTATUS pst = 0;
+        UNICODE_STRING u = {};
+        if (!tt_probe_read_val(dir, &u, &pst)) return pst;
+        if (u.Length && (!u.Buffer || !tt_probe_read_range(u.Buffer, u.Length, &pst)))
+            return u.Buffer ? pst : ST_ACCESS_VIOLATION;
+        if (u.Length) d.assign((const char16_t *)u.Buffer, u.Length / 2);
+    }
     API(sd, "kernel32", SetDllDirectoryW, BOOL (WINAPI *SetDllDirectoryW_t)(const WCHAR *));
     KeepLastError keep;
     return sd(d.empty() ? NULL : (const WCHAR *)d.c_str()) ? ST_SUCCESS : ST_INVALID_PARAMETER;
@@ -174,19 +224,29 @@ static WINAPI NTSTATUS tt_LdrSetDllDirectory(const UNICODE_STRING *dir)
 /* too small: Length is the size needed (with the NUL), STATUS_BUFFER_TOO_SMALL */
 static WINAPI NTSTATUS tt_LdrGetDllDirectory(UNICODE_STRING *dir)
 {
-    if (!dir) return ST_ACCESS_VIOLATION;
+    NTSTATUS pst = 0;
+    if (!dir || !tt_probe_write_range(dir, sizeof *dir, &pst))
+        return dir ? pst : ST_ACCESS_VIOLATION;
+    UNICODE_STRING d = {};
+    if (!tt_probe_read_val(dir, &d, &pst)) return pst;
     API(gd, "kernel32", GetDllDirectoryW, DWORD (WINAPI *GetDllDirectoryW_t)(DWORD, WCHAR *));
     KeepLastError keep;
     WCHAR buf[1024];
     DWORD n = gd(1024, buf);
     if (n >= 1024) n = 0;
-    dir->Length = (USHORT)((n + 1) * 2);
-    if (dir->MaximumLength < dir->Length) {
-        if (dir->MaximumLength && dir->Buffer) dir->Buffer[0] = 0;
+    USHORT need = (USHORT)((n + 1) * 2);
+    if (d.MaximumLength < need) {
+        dir->Length = need;
+        if (d.MaximumLength >= sizeof(WCHAR) && d.Buffer) {
+            if (!tt_probe_write_range(d.Buffer, sizeof(WCHAR), &pst)) return pst;
+            d.Buffer[0] = 0;
+        }
         return ST_BUFFER_TOO_SMALL;
     }
-    memcpy(dir->Buffer, buf, n * 2);
-    dir->Buffer[n] = 0;
+    if (!d.Buffer || !tt_probe_write_range(d.Buffer, need, &pst))
+        return d.Buffer ? pst : ST_ACCESS_VIOLATION;
+    memcpy(d.Buffer, buf, n * 2);
+    d.Buffer[n] = 0;
     dir->Length = (USHORT)(n * 2);
     return ST_SUCCESS;
 }

@@ -3679,3 +3679,13 @@ src/gdi_blit.cpp          ^(gdi|setupapi|wave_1147_ubsan_bughunt)\b
 src/security_aclapi.cpp   ^(security|wave_1147_ubsan_bughunt)\b
 src/misc.cpp              ^(dwm|wave_1147_ubsan_bughunt)\b
 src/vblank.cpp            ^(dwm|wave_1147_ubsan_bughunt)\b
+src/seh.cpp               ^(seh|hostfault|wave_1154_anticheat_seh_ldr_vm_sec)\b
+src/seh32.cpp             ^(seh32|hostfault|wave_1154_anticheat_seh_ldr_vm_sec)\b
+src/kernel32.cpp          ^(kernelext|seh|seh32|wave_1154_anticheat_seh_ldr_vm_sec)\b
+src/kernel32_ext.cpp      ^(kernelext|vm|xproc_vm_mapped_name_511|wave_1154_anticheat_seh_ldr_vm_sec)\b
+src/ntdll.cpp             ^(ntdll|ntdll_conf_583|vm|process|wave_1154_anticheat_seh_ldr_vm_sec)\b
+src/ntdll_ldr.cpp         ^(rtl|ntdll|wave_1154_anticheat_seh_ldr_vm_sec)\b
+src/ntdll_vm.cpp          ^(vm|ntdll|wave_1154_anticheat_seh_ldr_vm_sec)\b
+src/loader_api.cpp        ^(rtl|unload|wave_1154_anticheat_seh_ldr_vm_sec)\b
+src/security.cpp          ^(security|wave_1154_anticheat_seh_ldr_vm_sec)\b
+src/pipe.cpp              ^(pipe|wave_851|wave_1154_anticheat_seh_ldr_vm_sec)\b

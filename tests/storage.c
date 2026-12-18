@@ -2365,9 +2365,12 @@ static void test_parse_long(void)
     IMoniker *m = NULL;
     ULONG eaten = 0;
     int parts = 200000;
-    WCHAR *s = malloc((parts * 2 + 16) * sizeof(WCHAR));
-    lstrcpyW(s, L"C:\\f.doc");
-    WCHAR *p = s + lstrlenW(s);
+    WCHAR *f = path(L"parse_long.doc");
+    write_file(f, "x", 1);
+    int flen = lstrlenW(f);
+    WCHAR *s = malloc((flen + parts * 2 + 16) * sizeof(WCHAR));
+    lstrcpyW(s, f);
+    WCHAR *p = s + flen;
     for (int i = 0; i < parts; i++) { *p++ = '!'; *p++ = 'a'; }
     *p = 0;
     CHECK_HR(CreateBindCtx(0, &bc), S_OK);
@@ -2383,6 +2386,7 @@ static void test_parse_long(void)
     }
     if (bc) IBindCtx_Release(bc);
     free(s);
+    DeleteFileW(f);
 }
 
 /* regression: CFB lazy red-black tree rebuild on Commit/EnumElements after bulk create/rename/destroy */

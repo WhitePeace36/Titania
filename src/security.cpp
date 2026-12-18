@@ -1119,14 +1119,33 @@ static WINAPI BOOL tt_SetTokenInformation(HANDLE t, int cls, void *info, DWORD l
  * handle must be an impersonation token, as on Windows. Deny-only groups are no membership. */
 static WINAPI BOOL tt_CheckTokenMembership(HANDLE t, const void *sid, BOOL *is)
 {
-    if (is) *is = FALSE;   /* cleared on failure too */
+    if (is) {
+        if (!tt_mem_writable(is, sizeof *is)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+        *is = FALSE;   /* cleared on failure too */
+    }
     token *k;
     if (t) { DWORD err; k = token_of(t, 0x8, &err); if (!k) { tt_set_last_error(err); return FALSE; } }
     else if (!(k = thread_token(tt_current()))) k = process_token();   /* checked as its impersonation copy would be (no copy made) */
     struct Unref { token *k; ~Unref() { token_unref(k); } } u = { k };
     if (t && !token_type_imp(k)) { tt_set_last_error(ERROR_NO_IMPERSONATION_TOKEN_); return FALSE; }
-    if (!is || !sid_valid(sid)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    *is = token_has_sid(k, sid, false);
+    if (!is || !sid) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    NTSTATUS pst = 0;
+    if (!probe_sid_read(sid, &pst)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    if (!sid_valid(sid)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    sid_buf local_sid = {};
+    memcpy(local_sid.b, sid, sid_len(sid));
+    bool member = false;
+    {
+        tt::ScopedLock l(k->lock);
+        member = token_has_sid(k, local_sid.b, false);
+        if (member && k->nrestrict > 0) {
+            bool rmatch = false;
+            for (const sid_buf &rs : k->restrict_sids)
+                if (sid_eq(local_sid.b, rs.b)) { rmatch = true; break; }
+            member = rmatch;
+        }
+    }
+    *is = member ? TRUE : FALSE;
     return TRUE;
 }
 
@@ -1138,7 +1157,14 @@ static WINAPI BOOL tt_CheckTokenMembership(HANDLE t, const void *sid, BOOL *is)
  * with a shifted stack (a NULL read at gameinputredist.dll+0x586e4). */
 static WINAPI BOOL tt_CheckTokenMembershipEx(HANDLE t, const void *sid, DWORD flags, BOOL *is)
 {
-    if (flags & ~3u) { if (is) *is = FALSE; tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (flags & ~3u) {
+        if (is) {
+            if (!tt_mem_writable(is, sizeof *is)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+            *is = FALSE;
+        }
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     return tt_CheckTokenMembership(t, sid, is);
 }
 

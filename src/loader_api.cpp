@@ -236,7 +236,8 @@ void tt_loader::notify_dll(tt_module *m, ULONG reason)
 static WINAPI NTSTATUS tt_LdrRegisterDllNotification(ULONG flags, void (WINAPI *fn)(ULONG, const void *, void *), void *ctx, void **cookie)
 {
     if (flags || !fn || !cookie) return (NTSTATUS)0xC000000D;   /* STATUS_INVALID_PARAMETER */
-    if (!tt_mem_writable(cookie, sizeof(*cookie))) return (NTSTATUS)0xC0000005;   /* STATUS_ACCESS_VIOLATION */
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(cookie, sizeof(*cookie), &pst)) return pst;
     dll_notif *n = new (std::nothrow) dll_notif{ fn, ctx, NULL };
     if (!n) return (NTSTATUS)0xC0000017;   /* STATUS_NO_MEMORY */
     tt::ScopedLock l(tt_loader_lock);
@@ -1866,14 +1867,19 @@ static WINAPI HANDLE tt_FindResourceExW(HMODULE h, LPCWSTR type, LPCWSTR name, W
 struct LDR_RESOURCE_INFO_ { ULONG_PTR Type, Name; ULONG Language; };
 static NTSTATUS ldr_find(HMODULE h, const LDR_RESOURCE_INFO_ *info, ULONG level, bool dir, void **out)
 {
-    if (!out) return (NTSTATUS)0xC0000005;
+    NTSTATUS pst = 0;
+    if (!out || !tt_probe_write_range(out, sizeof *out, &pst))
+        return out ? pst : (NTSTATUS)0xC0000005;
     if (!h) return RES_DATA_NOT_FOUND;
     if (level > 3 || (dir && level == 3)) return (NTSTATUS)0xC000000D;
     size_t need = level == 1 ? sizeof(ULONG_PTR) : level == 2 ? 2 * sizeof(ULONG_PTR) : sizeof(LDR_RESOURCE_INFO_);
-    if (level && (!info || !tt_mem_readable(info, need))) return (NTSTATUS)0xC0000005;
+    if (level && (!info || !tt_probe_read_range(info, need, &pst)))
+        return info ? pst : (NTSTATUS)0xC0000005;
+    LPCWSTR type = level ? (LPCWSTR)info->Type : NULL;
+    LPCWSTR name = level > 1 ? (LPCWSTR)info->Name : NULL;
+    WORD lang = level > 2 ? (WORD)info->Language : 0;
     res_ctx c;
-    return res_locate(res_root(h, &c) ? &c : NULL, level ? (LPCWSTR)info->Type : NULL, level > 1 ? (LPCWSTR)info->Name : NULL,
-                      level > 2 ? (WORD)info->Language : 0, level, dir, out);
+    return res_locate(res_root(h, &c) ? &c : NULL, type, name, lang, level, dir, out);
 }
 static WINAPI NTSTATUS tt_LdrFindResource_U(HMODULE h, const LDR_RESOURCE_INFO_ *info, ULONG level, void **entry)
 {
@@ -1895,12 +1901,14 @@ static WINAPI NTSTATUS tt_LdrAccessResource(HMODULE h, const RES_DATA *entry, vo
     if (!entry || !tt_probe_read_range(entry, sizeof *entry, &pst)) return entry ? pst : (NTSTATUS)0xC0000005;
     if (ptr && !tt_probe_write_range(ptr, sizeof *ptr, &pst)) return pst;
     if (size && !tt_probe_write_range(size, sizeof *size, &pst)) return pst;
+    RES_DATA ent = {};
+    memcpy(&ent, entry, sizeof ent);
     size_t img_size = 0;
     uint8_t *base = h ? res_image(h, &img_size) : NULL;
     if (!base) return RES_DATA_NOT_FOUND;
-    if (!rva_in(img_size, entry->OffsetToData, entry->Size)) return RES_DATA_NOT_FOUND;
-    if (ptr) *ptr = base + entry->OffsetToData;
-    if (size) *size = entry->Size;
+    if (!rva_in(img_size, ent.OffsetToData, ent.Size)) return RES_DATA_NOT_FOUND;
+    if (ptr) *ptr = base + ent.OffsetToData;
+    if (size) *size = ent.Size;
     return 0;
 }
 static WINAPI HANDLE tt_FindResourceExA(HMODULE h, LPCSTR type, LPCSTR name, WORD lang)

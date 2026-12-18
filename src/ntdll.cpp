@@ -2121,6 +2121,7 @@ static WINAPI NTSTATUS_ tt_NtDeviceIoControlFile(HANDLE h, HANDLE ev, void *apc,
             case ERROR_ACCESS_DENIED: st = (NTSTATUS_)0xC0000022; break;
             case 234: st = (NTSTATUS_)0x80000005; break;    /* STATUS_BUFFER_OVERFLOW */
             case ERROR_INSUFFICIENT_BUFFER: st = (NTSTATUS_)0xC0000023; break;
+            case 55: st = (NTSTATUS_)0xC000009D; break;     /* STATUS_DEVICE_DOES_NOT_EXIST / ERROR_DEV_NOT_EXIST */
             case 1167: st = (NTSTATUS_)0xC000009D; break;   /* STATUS_DEVICE_NOT_CONNECTED */
             case 1: st = ST_INVALID_DEVICE_REQUEST; break;
             case 995: st = (NTSTATUS_)0xC0000120; break;    /* STATUS_CANCELLED (CancelSynchronousIo, CancelIoEx) */
@@ -5895,8 +5896,10 @@ static NTSTATUS_ nt_query_virtual_memory(HANDLE p, const void *base, int cls, vo
         }
         case 1: {   /* MemoryWorkingSetInformation on remote process */
             ULONG_PTR cnt = 1024;
-            if (len < (cnt + 1) * sizeof(ULONG_PTR)) {
+            SIZE_T need = (cnt + 1) * sizeof(ULONG_PTR);
+            if (len < need) {
                 memcpy(buf, &cnt, sizeof cnt);
+                if (ret) memcpy(ret, &need, sizeof need);
                 return LENGTH_MISMATCH;
             }
             memset(buf, 0, sizeof(ULONG_PTR));
@@ -5955,8 +5958,12 @@ static NTSTATUS_ nt_query_virtual_memory(HANDLE p, const void *base, int cls, vo
                 ULONG_PTR attrs = 0;
                 if (va) {
                     tt_vm_mbi v = {};
-                    if (tt_hbroker_vm(pid, TT_VM_QUERY, (uintptr_t)va, 0, 0, 0, 0, NULL, &v) == 0 && v.state == 0x1000 /* MEM_COMMIT */)
-                        attrs = 1u;   /* Valid */
+                    if (tt_hbroker_vm(pid, TT_VM_QUERY, (uintptr_t)va, 0, 0, 0, 0, NULL, &v) == 0 &&
+                        v.state == 0x1000 /* MEM_COMMIT */ && !(v.protect & 0x101u)) {
+                        bool shared = v.type != 0x20000 /* MEM_PRIVATE */;
+                        attrs = 1u | ((ULONG_PTR)(v.protect & 0x7FFu) << 4) |
+                                (shared ? ((ULONG_PTR)1u << 1) | ((ULONG_PTR)1u << 15) : 0);
+                    }
                 }
                 memcpy(eb + sizeof(void *), &attrs, sizeof attrs);
             }
@@ -7003,9 +7010,8 @@ static WINAPI NTSTATUS_ tt_RtlUnicodeStringToAnsiString(ANSI_STRING_ *dst, const
         return ST_SUCCESS;
     }
     /* A buffer that is too small gets what fits, terminated: Length is MaximumLength - 1 and the status
-     * STATUS_BUFFER_OVERFLOW (bug: nothing was written and Length kept its old value). Without any room only
-     * Length says how much there would have been. A failure leaves Length alone. */
-    if (!d.MaximumLength) { dst->Length = (USHORT)need; return ST_BUFFER_OVERFLOW; }
+     * STATUS_BUFFER_OVERFLOW. When MaximumLength == 0, Win11 26100 sets Length = 0 before returning overflow. */
+    if (!d.MaximumLength) { dst->Length = 0; return ST_BUFFER_OVERFLOW; }
     ULONG fit = need < d.MaximumLength ? need : d.MaximumLength - 1u;
     if (!d.Buffer || !tt_probe_write_range(d.Buffer, fit + 1u, &pst))
         return pst ? (NTSTATUS_)pst : ST_ACCESS_VIOLATION;

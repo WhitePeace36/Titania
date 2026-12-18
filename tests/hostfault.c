@@ -146,8 +146,9 @@ static int guarded(void *fn, void *a, void *b, void *c, const char *what)
 struct frame { struct frame *prev; void *handler; };
 static EXCEPTION_DISPOSITION __cdecl frame_handler(EXCEPTION_RECORD *rec, struct frame *f, CONTEXT *ctx, void *disp)
 {
+    (void)f; (void)ctx; (void)disp;
     if (rec->ExceptionFlags & 6) return ExceptionContinueSearch;   /* unwinding */
-    __writefsdword(0, (DWORD)f->prev);
+    /* Keep f linked in fs:[0] until after setjmp returns so longjmp's RtlUnwind finds its target frame. */
     longjmp(jb, 1);
 }
 static int guarded(void *fn, void *a, void *b, void *c, const char *what)
@@ -157,7 +158,7 @@ static int guarded(void *fn, void *a, void *b, void *c, const char *what)
     f.prev = (struct frame *)__readfsdword(0); f.handler = frame_handler;
     __writefsdword(0, (DWORD)&f);
     if (!setjmp(jb)) ((void *(__cdecl *)(void *, void *, void *))fn)(a, b, c); else caught = 1;
-    if (!caught) __writefsdword(0, (DWORD)f.prev);
+    __writefsdword(0, (DWORD)f.prev);
     return caught;
 }
 #endif

@@ -3648,21 +3648,31 @@ static WINAPI BOOL tt_K32QueryWorkingSetEx(HANDLE p, void *buf, DWORD size)
     if (!buf || !tt_mem_writable(buf, size)) { tt_set_last_nt_error((NTSTATUS)0xC0000005u /* STATUS_ACCESS_VIOLATION */); return FALSE; }
     pid_t pid = 0;
     if (DWORD e = tt_vm_target(p, 0x400 /* PROCESS_QUERY_INFORMATION */, &pid)) return set_error_ret(e, FALSE);
-    if (pid) return set_error_ret(ERROR_NOT_SUPPORTED, FALSE);
+    if (pid) {
+        typedef NTSTATUS (WINAPI *qvm_t)(HANDLE, const void *, int, void *, SIZE_T, SIZE_T *);
+        static void *qvm_slot_;
+        qvm_t const qvm = (qvm_t)tt_cached_builtin(&qvm_slot_, "ntdll", "NtQueryVirtualMemory");
+        NTSTATUS st = qvm(p, nullptr, 4 /* MemoryWorkingSetExInformation */, buf, size, nullptr);
+        if (st) { tt_set_last_nt_error(st); return FALSE; }
+        return TRUE;
+    }
+    DWORD keep_err = tt_get_last_error();
     entry *e = (entry *)buf;
-    for (DWORD i = 0; e && i < size / sizeof *e; i++) {
+    typedef SIZE_T (WINAPI *vq_t)(const void *, void *, SIZE_T);
+    static void *vq_slot_; vq_t const vq = (vq_t)tt_cached_builtin(&vq_slot_, "kernel32", "VirtualQuery");
+    for (DWORD i = 0; i < size / sizeof *e; i++) {
         unsigned char vec = 0;
         void *page = (void *)((uintptr_t)e[i].va & ~(uintptr_t)4095);
-        /* Valid, ShareCount 1, Win32Protection (11 bits from bit 4), Shared for views and images. Bug: the
-         * protection was always PAGE_READWRITE, in the wrong bits (9). A page that is not resident: all zero. */
+        /* Valid, ShareCount 1 (only when Shared), Win32Protection (11 bits from bit 4), Shared for views and images.
+         * A page that is not resident: all zero. */
         struct { void *b, *ab; DWORD ap; TT_PAD64(p0) SIZE_T size; DWORD state, prot, type; TT_PAD64(p1) } mbi;
-        typedef SIZE_T (WINAPI *vq_t)(const void *, void *, SIZE_T);
-        static void *vq_slot_; vq_t const vq = (vq_t)tt_cached_builtin(&vq_slot_, "kernel32", "VirtualQuery");
         bool resident = mincore(page, 4096, &vec) == 0 && (vec & 1);
-        if (resident && vq(page, &mbi, sizeof mbi) && mbi.state == 0x1000 /* MEM_COMMIT */ && !(mbi.prot & 0x101) /* no access, guard */)
-            e[i].attrs = 1 | (1ull << 1) | ((ULONG_PTR)(mbi.prot & 0x7FF) << 4) | (mbi.type != 0x20000 /* MEM_PRIVATE */ ? 1ull << 15 : 0);
-        else e[i].attrs = 0;
+        if (resident && vq(page, &mbi, sizeof mbi) && mbi.state == 0x1000 /* MEM_COMMIT */ && !(mbi.prot & 0x101) /* no access, guard */) {
+            bool shared = mbi.type != 0x20000 /* MEM_PRIVATE */;
+            e[i].attrs = 1u | ((ULONG_PTR)(mbi.prot & 0x7FFu) << 4) | (shared ? ((ULONG_PTR)1u << 1) | ((ULONG_PTR)1u << 15) : 0);
+        } else e[i].attrs = 0;
     }
+    tt_set_last_error(keep_err);
     return TRUE;
 }
 /* Resolve ntdll!NtCreateThreadEx through the loaded in-image ntdll export table (cached once loaded,
