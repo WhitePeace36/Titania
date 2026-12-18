@@ -1467,8 +1467,8 @@ static void u3_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
         break;
     }
     case 7: {
-        static const int pids[4] = { UIA_NamePropertyId, UIA_ControlTypePropertyId, UIA_AutomationIdPropertyId, 99999 };
-        static const int pats[4] = { UIA_InvokePatternId, UIA_ValuePatternId, UIA_SelectionPatternId, 99999 };
+        const int pids[4] = { UIA_NamePropertyId, UIA_ControlTypePropertyId, UIA_AutomationIdPropertyId, 99999 };
+        const int pats[4] = { UIA_InvokePatternId, UIA_ValuePatternId, UIA_SelectionPatternId, 99999 };
         BSTR pn = NULL, ptn = NULL;
         char s1[40] = "-", s2[40] = "-";
         HRESULT h1, h2, h3 = E_FAIL;
