@@ -3537,3 +3537,15 @@ src/ws2_32_sock.cpp       ^(sockets|sockext|sockasync|sockmsg|afd|wave_1143_go_s
 src/ws2_32_ws1.cpp        ^(sockets|sockext|sockasync|sockmsg|afd|wave_1143_go_stdlib_os_root)\b
 src/cmd_exe.cpp           ^(cmdexe|wave_1032_reparse_symlink_junction|wave_1143_go_stdlib_os_root)\b
 src/builtin_programs.cpp  ^(builtinprog|cmdexe|wave_1143_go_stdlib_os_root)\b
+# wave_1146: Sweep95 Win11 26100 oracle parity (richedit, comctl32, uiautomation, msctf, ktmw32, ole32/oleaut32)
+tests/wave_1146_sweep95_re_comctl_uia_ktm_ole.c ^wave_1146_sweep95_re_comctl_uia_ktm_ole\b
+src/richedit.cpp          ^(richedit|wave_1089_wine_conf_richedit_usp10|wave_1146_sweep95_re_comctl_uia_ktm_ole)\b
+src/richedit_rtf.cpp      ^(richedit|wave_1089_wine_conf_richedit_usp10|wave_1146_sweep95_re_comctl_uia_ktm_ole)\b
+src/comctl32.cpp          ^(comctl32|comctl32_conf_602|wave_1146_sweep95_re_comctl_uia_ktm_ole)\b
+src/uiautomation.cpp      ^(propsys|winrt_uia_616|wave_873|wave_1146_sweep95_re_comctl_uia_ktm_ole)\b
+src/msctf.cpp             ^(msctf_scard|wave_1146_sweep95_re_comctl_uia_ktm_ole)\b
+src/ktm.cpp               ^(kernel32_win10_txf_543|wave_858|wave_1146_sweep95_re_comctl_uia_ktm_ole)\b
+src/shell_ext.cpp         ^(shfileop|p3_shell32_444|wave_1146_sweep95_re_comctl_uia_ktm_ole)\b
+src/ole32_comcat.cpp      ^(ole_wave1_573|p3_com_450|wave_1146_sweep95_re_comctl_uia_ktm_ole)\b
+src/ole32_ext.cpp         ^(p3_com_450|ole_wave1_573|wave_1146_sweep95_re_comctl_uia_ktm_ole)\b
+src/oleaut32.cpp          ^(oleaut32|p3_com_oleaut_451|wave_1058_audit35_com_oleaut|wave_1146_sweep95_re_comctl_uia_ktm_ole)\b

@@ -779,6 +779,22 @@ static LRESULT WINAPI rebar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x040C /* RB_GETBANDCOUNT */:
         return rs ? (LRESULT)rs->bands.size() : 0;
+    case 0x040D /* RB_GETROWCOUNT */: {
+        if (!rs) return 0;
+        LRESULT rows = 0;
+        for (const auto &b : rs->bands) {
+            if (b.fStyle & 0x0008u /* RBBS_HIDDEN */) continue;
+            if (rows == 0 || (b.fStyle & 0x0001u /* RBBS_BREAK */)) rows++;
+        }
+        return rows;
+    }
+    case 0x0410 /* RB_IDTOINDEX */: {
+        if (!rs) return -1;
+        UINT id = (UINT)wp;
+        for (size_t i = 0; i < rs->bands.size(); i++)
+            if (rs->bands[i].wID == id) return (LRESULT)i;
+        return -1;
+    }
     case 0x0413 /* RB_SETBKCOLOR */: {
         if (!rs) return (LRESULT)0xffffffffu;
         COLORREF prev = rs->clrBk;
@@ -815,6 +831,16 @@ static LRESULT WINAPI rebar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (lp) b.fStyle &= ~0x0008u /* RBBS_HIDDEN */;
         else b.fStyle |= 0x0008u;
         if (b.hwndChild && pSw) pSw(b.hwndChild, lp ? 5 /* SW_SHOW */ : 0 /* SW_HIDE */);
+        return TRUE;
+    }
+    case 0x0427 /* RB_MOVEBAND */: {
+        if (!rs || (size_t)wp >= rs->bands.size() || (size_t)lp >= rs->bands.size()) return FALSE;
+        size_t from = (size_t)wp, to = (size_t)lp;
+        if (from != to) {
+            auto band = std::move(rs->bands[from]);
+            rs->bands.erase(rs->bands.begin() + (ptrdiff_t)from);
+            rs->bands.insert(rs->bands.begin() + (ptrdiff_t)to, std::move(band));
+        }
         return TRUE;
     }
     default: break;
@@ -950,8 +976,8 @@ static LRESULT WINAPI ipaddress_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         auto pSwt = u32<swt_t>("SetWindowTextW");
         for (int i = 0; i < 4; i++) {
             BYTE v = (BYTE)((addr >> ((3 - i) * 8)) & 0xFFu);
-            if (v < st->min_v[i]) v = st->min_v[i];
-            if (v > st->max_v[i]) v = st->max_v[i];
+            /* Win11: out-of-range fields are left unchanged (retaining previous value or blank state) */
+            if (v < st->min_v[i] || v > st->max_v[i]) continue;
             st->vals[i] = v;
             st->blank[i] = false;
             if (st->edits[i] && pSwt) {
@@ -980,9 +1006,10 @@ static LRESULT WINAPI ipaddress_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (wp >= 4) return FALSE;
         BYTE lo = (BYTE)(lp & 0xFFu), hi = (BYTE)((lp >> 8) & 0xFFu);
         if (lo > hi) std::swap(lo, hi);
+        LRESULT prev = (LRESULT)(((DWORD)st->max_v[wp] << 8) | (DWORD)st->min_v[wp]);
         st->min_v[wp] = lo;
         st->max_v[wp] = hi;
-        return TRUE;
+        return prev;
     }
     case 0x0468: /* IPM_SETFOCUS */ {
         int idx = (wp < 4) ? (int)wp : 0;

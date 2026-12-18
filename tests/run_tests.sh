@@ -2435,6 +2435,7 @@ run "wave_1139_sweep93_esent_mscms_tlb_ws (Wave 1139: Sweep93 Win11 26100 oracle
 run "wave_1141_fuzz_parsers_2 (Wave 1141: libFuzzer Wave 2 ASan/UBSan fixes — msrle32 BI_RLE8+4bpp heap OOB in rle8_decode, msrle32/msvfw32 4bpp/1bpp biClrUsed palette cap OOB, biSize palette bounds, and in-place memmove)" "WAVE_1141 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_1141_fuzz_parsers_2.exe
 run "wave_1144_sweep96_asn1_etw_dcomp (Wave 1144, Wave #18 sweep96 live Win11 26100 parity: msasn1 CER explicit tag, cryptxml alginfo/ns strip, wintrust CryptCATOpen/WinVerifyTrust NULL AV, wevtapi bookmark/publisher, tdh hex/string, dcomp dev3/surface handle, d3d10 NULL driver)" "WAVE_1144 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_1144_sweep96_asn1_etw_dcomp.exe
 run "wave_1143_go_stdlib_os_root (Wave 1143: Go 1.27.5 stdlib os/Root/filepath/net Win11 26100 parity + NtQueryDirectoryFile symlink CreationTime)" "WAVE_1143 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1143_go_stdlib_os_root.exe
+run "wave_1146_sweep95_re_comctl_uia_ktm_ole (Wave 1146: Sweep95 Win11 26100 oracle parity across richedit/TOM, comctl32 ReBar/IPAddress, uiautomation/msctf, ktmw32, and ole32/oleaut32)" "WAVE_1146 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_1146_sweep95_re_comctl_uia_ktm_ole.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

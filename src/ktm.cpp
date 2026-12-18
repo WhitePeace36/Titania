@@ -7,7 +7,9 @@
 #include "titania.h"
 #include "ktm_internal.h"
 #include <atomic>
+#include <cerrno>
 #include <cstring>
+#include <ctime>
 #include <mutex>
 #include <new>
 #include <string>
@@ -39,16 +41,19 @@ using tt_ktm::tx_state;
 constexpr DWORD KTM_ERR_INVALID_PARAMETER             = 87u;
 constexpr DWORD KTM_ERR_INSUFFICIENT_BUFFER           = 122u;
 constexpr DWORD KTM_ERR_ALREADY_EXISTS                = 183u;
+constexpr DWORD KTM_ERR_MORE_DATA                     = 234u;
 constexpr DWORD KTM_ERR_NOACCESS                      = 998u;
 constexpr DWORD KTM_ERR_TRANSACTION_NOT_ACTIVE        = 6701u;
 constexpr DWORD KTM_ERR_TRANSACTION_ALREADY_ABORTED   = 6704u;
 constexpr DWORD KTM_ERR_TRANSACTION_ALREADY_COMMITTED = 6705u;
+constexpr DWORD KTM_ERR_TM_VOLATILE                   = 6712u;
 constexpr DWORD KTM_ERR_TRANSACTION_NOT_FOUND         = 6715u;
 constexpr DWORD KTM_ERR_RESOURCEMANAGER_NOT_FOUND     = 6716u;
 constexpr DWORD KTM_ERR_ENLISTMENT_NOT_FOUND          = 6717u;
 constexpr DWORD KTM_ERR_TRANSACTIONMANAGER_NOT_FOUND  = 6718u;
 constexpr DWORD KTM_ERR_ENLISTMENT_NOT_SUPERIOR       = 6820u;
 constexpr DWORD KTM_ERR_TIMEOUT                       = 1460u;
+constexpr ULONG KTM_NOTIFY_END_OF_LOG                 = 0x00002000u;
 
 struct KtmSecAttr { DWORD nLength; void *lpSecurityDescriptor; BOOL bInheritHandle; };
 static bool ktm_probe_sid(const void *p)
@@ -174,7 +179,7 @@ int tt_ktm_tx_state(HANDLE h)
 
 static WINAPI HANDLE tt_CreateTransaction(void *sa, void *uow, DWORD opts, DWORD iso, DWORD isof, DWORD timeout, LPWSTR desc)
 {
-    if (!valid_ktm_sa(sa) || (opts & ~1u) != 0 || iso != 0 || isof != 0) {
+    if (!valid_ktm_sa(sa) || (opts & ~1u) != 0 || isof != 0) {
         tt_set_last_error(KTM_ERR_INVALID_PARAMETER);
         return INVALID_HANDLE_VALUE;
     }
@@ -282,6 +287,7 @@ static WINAPI BOOL tt_CommitTransaction(HANDLE h)
     if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     KtmGuid tx_id{};
     std::unordered_map<std::string, tt_ktm::TxStagedFile> staged;
+    std::vector<std::pair<tt_object *, tt_ktm::KtmNotification>> pending_notifs;
     {
         auto &reg = ktm_reg();
         tt::ScopedLock lk(reg.mu);
@@ -290,9 +296,29 @@ static WINAPI BOOL tt_CommitTransaction(HANDLE h)
         t->state = 1;
         tx_id = t->id;
         staged = std::move(t->staged_files);
+        for (const auto &kv : reg.enlists) {
+            tt_object *eo = kv.second;
+            if (!eo || __atomic_load_n(&eo->refs, __ATOMIC_ACQUIRE) <= 0) continue;
+            auto *es = (enlist_state *)eo->u.custom.data;
+            if (!es || !tt_ktm::guid_eq(es->tx_id, tx_id)) continue;
+            ULONG bit = (es->mask & tt_ktm::NOTIFY_PREPREPARE) ? tt_ktm::NOTIFY_PREPREPARE
+                      : (es->mask & tt_ktm::NOTIFY_PREPARE)    ? tt_ktm::NOTIFY_PREPARE
+                      : (es->mask & tt_ktm::NOTIFY_COMMIT)     ? tt_ktm::NOTIFY_COMMIT : 0u;
+            if (!bit) continue;
+            if (tt_object *rmo = tt_ktm::reg_find_addref_locked(reg.rms, es->rm_id)) {
+                tt_ktm::KtmNotification kn{};
+                kn.tx_key = es->key;
+                kn.notif_type = bit;
+                kn.vclock = 1;
+                pending_notifs.push_back({ rmo, std::move(kn) });
+            }
+        }
     }
     tt_ktm::tx_apply_staged_commit(staged);
-    tt_ktm::tx_notify_enlistments(tx_id, tt_ktm::NOTIFY_COMMIT, 1);
+    for (auto &pn : pending_notifs) {
+        tt_ktm::rm_deliver_notification(pn.first, pn.second);
+        tt_object_release(pn.first);
+    }
     return TRUE;
 }
 
@@ -368,9 +394,14 @@ static WINAPI BOOL tt_GetTransactionInformation(HANDLE h, DWORD *outcome, DWORD 
     if (timeout) *timeout = to_val;
     if (desc && n) {
         size_t copy = desc_copy.size();
-        if (copy >= (size_t)n) copy = (size_t)n - 1;
+        bool truncated = copy + 1 > (size_t)n;
+        if (truncated) copy = (size_t)n - 1;
         if (copy) memcpy(desc, desc_copy.data(), copy * sizeof(WCHAR));
         desc[copy] = 0;
+        if (truncated) {
+            tt_set_last_error(KTM_ERR_MORE_DATA);
+            return FALSE;
+        }
     }
     return TRUE;
 }
@@ -406,7 +437,7 @@ static WINAPI BOOL tt_SetTransactionInformation(HANDLE h, DWORD iso, DWORD isof,
 
 static WINAPI HANDLE tt_CreateTransactionManager(void *sa, LPWSTR log_file_name, ULONG create_opts, ULONG commit_strength)
 {
-    if (!valid_ktm_sa(sa)) {
+    if (!valid_ktm_sa(sa) || (create_opts & ~tt_ktm::TM_OPT_MAX) != 0) {
         tt_set_last_error(KTM_ERR_INVALID_PARAMETER);
         return INVALID_HANDLE_VALUE;
     }
@@ -559,6 +590,10 @@ static WINAPI BOOL tt_RecoverTransactionManager(HANDLE h)
     if (!m) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     auto &reg = ktm_reg();
     tt::ScopedLock lk(reg.mu);
+    if (m->volatile_tm) {
+        tt_set_last_error(KTM_ERR_TM_VOLATILE);
+        return FALSE;
+    }
     m->recovered = true;
     return TRUE;
 }
@@ -633,7 +668,7 @@ static WINAPI HANDLE tt_CreateResourceManager(void *sa, void *rm_id, DWORD creat
         }
         memcpy(&id, rm_id, sizeof(id));
     }
-    if (!valid_ktm_sa(sa)) {
+    if (!valid_ktm_sa(sa) || (create_opts & ~tt_ktm::RM_OPT_MAX) != 0) {
         tt_set_last_error(KTM_ERR_INVALID_PARAMETER);
         return INVALID_HANDLE_VALUE;
     }
@@ -725,9 +760,20 @@ static WINAPI BOOL tt_RecoverResourceManager(HANDLE h)
 {
     auto r = rm_get(h);
     if (!r) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    auto &reg = ktm_reg();
-    tt::ScopedLock lk(reg.mu);
-    r->recovered = true;
+    bool first = false;
+    {
+        auto &reg = ktm_reg();
+        tt::ScopedLock lk(reg.mu);
+        first = !r->recovered;
+        r->recovered = true;
+    }
+    if (first) {
+        tt_ktm::KtmNotification kn{};
+        kn.tx_key = nullptr;
+        kn.notif_type = KTM_NOTIFY_END_OF_LOG;
+        kn.vclock = 0;
+        tt_ktm::rm_deliver_notification(r.obj.get(), kn);
+    }
     return TRUE;
 }
 
@@ -767,10 +813,61 @@ static WINAPI BOOL tt_GetNotificationResourceManager(HANDLE h, void *notif, ULON
         tt_set_last_error(KTM_ERR_NOACCESS);
         return FALSE;
     }
-    (void)timeout_ms;
-    if (ret_len) *ret_len = 0;
-    tt_set_last_error(KTM_ERR_TIMEOUT);
-    return FALSE;
+    struct timespec deadline {};
+    bool has_deadline = (timeout_ms != 0 && timeout_ms != 0xFFFFFFFFu);
+    if (has_deadline) {
+        clock_gettime(CLOCK_MONOTONIC, &deadline);
+        deadline.tv_sec += (time_t)(timeout_ms / 1000u);
+        deadline.tv_nsec += (long)((timeout_ms % 1000u) * 1000000u);
+        if (deadline.tv_nsec >= 1000000000L) {
+            deadline.tv_sec++;
+            deadline.tv_nsec -= 1000000000L;
+        }
+    }
+    tt_ktm::KtmNotification item{};
+    pthread_mutex_lock(&r->nq_mu);
+    while (r->nq.empty() && !r->closed) {
+        if (timeout_ms == 0) {
+            pthread_mutex_unlock(&r->nq_mu);
+            if (ret_len) *ret_len = 0;
+            tt_set_last_error(KTM_ERR_TIMEOUT);
+            return FALSE;
+        }
+        int rc = has_deadline ? pthread_cond_clockwait(&r->nq_cv, &r->nq_mu, CLOCK_MONOTONIC, &deadline)
+                              : pthread_cond_wait(&r->nq_cv, &r->nq_mu);
+        if (rc == ETIMEDOUT && r->nq.empty()) {
+            pthread_mutex_unlock(&r->nq_mu);
+            if (ret_len) *ret_len = 0;
+            tt_set_last_error(KTM_ERR_TIMEOUT);
+            return FALSE;
+        }
+    }
+    if (r->nq.empty()) {
+        pthread_mutex_unlock(&r->nq_mu);
+        if (ret_len) *ret_len = 0;
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    ULONG need = (ULONG)(sizeof(TRANSACTION_NOTIFICATION_) + r->nq.front().args.size());
+    if (notif_len < need) {
+        pthread_mutex_unlock(&r->nq_mu);
+        if (ret_len) *ret_len = need;
+        tt_set_last_error(KTM_ERR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    item = std::move(r->nq.front());
+    r->nq.pop_front();
+    pthread_mutex_unlock(&r->nq_mu);
+
+    TRANSACTION_NOTIFICATION_ hdr{};
+    hdr.TransactionKey = item.tx_key;
+    hdr.TransactionNotification = item.notif_type;
+    hdr.TmVirtualClock = item.vclock;
+    hdr.ArgumentLength = (ULONG)item.args.size();
+    memcpy(notif, &hdr, sizeof(hdr));
+    if (!item.args.empty()) memcpy((BYTE *)notif + sizeof(hdr), item.args.data(), item.args.size());
+    if (ret_len) *ret_len = need;
+    return TRUE;
 }
 
 static WINAPI BOOL tt_GetNotificationResourceManagerAsync(HANDLE h, void *notif, ULONG notif_len, ULONG *ret_len, void *ov)
@@ -993,7 +1090,7 @@ static WINAPI BOOL tt_RecoverEnlistment(HANDLE h, void *enlist_key)
     return TRUE;
 }
 
-static BOOL enlist_phase_op(HANDLE h, void *vclock, DWORD target_phase, bool require_superior)
+static BOOL enlist_phase_op(HANDLE h, void *vclock, DWORD target_phase, bool require_superior, ULONG next_notif = 0)
 {
     auto e = enlist_get(h);
     if (!e) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
@@ -1001,13 +1098,44 @@ static BOOL enlist_phase_op(HANDLE h, void *vclock, DWORD target_phase, bool req
         tt_set_last_error(KTM_ERR_NOACCESS);
         return FALSE;
     }
-    auto &reg = ktm_reg();
-    tt::ScopedLock lk(reg.mu);
-    if (require_superior && !(e->create_opts & 0x00000001u)) {
-        tt_set_last_error(KTM_ERR_ENLISTMENT_NOT_SUPERIOR);
-        return FALSE;
+    tt_object *rmo = nullptr;
+    tt_ktm::KtmNotification kn{};
+    {
+        auto &reg = ktm_reg();
+        tt::ScopedLock lk(reg.mu);
+        if (require_superior && !(e->create_opts & 0x00000001u)) {
+            tt_set_last_error(KTM_ERR_ENLISTMENT_NOT_SUPERIOR);
+            return FALSE;
+        }
+        bool advance = (e->phase < target_phase);
+        e->phase = target_phase;
+        if (advance && next_notif) {
+            auto it = reg.txs.find(guid_key(e->tx_id));
+            bool tx_committing = false;
+            if (it != reg.txs.end() && it->second && __atomic_load_n(&it->second->refs, __ATOMIC_ACQUIRE) > 0) {
+                auto *ts = (tx_state *)it->second->u.custom.data;
+                if (ts && ts->state == 1) tx_committing = true;
+            }
+            if (tx_committing) {
+                ULONG bit = (next_notif == tt_ktm::NOTIFY_PREPARE)
+                          ? ((e->mask & tt_ktm::NOTIFY_PREPARE) ? tt_ktm::NOTIFY_PREPARE
+                             : (e->mask & tt_ktm::NOTIFY_COMMIT) ? tt_ktm::NOTIFY_COMMIT : 0u)
+                          : ((e->mask & tt_ktm::NOTIFY_COMMIT) ? tt_ktm::NOTIFY_COMMIT : 0u);
+                if (bit) {
+                    rmo = tt_ktm::reg_find_addref_locked(reg.rms, e->rm_id);
+                    if (rmo) {
+                        kn.tx_key = e->key;
+                        kn.notif_type = bit;
+                        kn.vclock = 1;
+                    }
+                }
+            }
+        }
     }
-    e->phase = target_phase;
+    if (rmo) {
+        tt_ktm::rm_deliver_notification(rmo, kn);
+        tt_object_release(rmo);
+    }
     return TRUE;
 }
 
@@ -1017,8 +1145,8 @@ static WINAPI BOOL tt_CommitEnlistment(HANDLE h, void *vc)     { return enlist_p
 static WINAPI BOOL tt_RollbackEnlistment(HANDLE h, void *vc)   { return enlist_phase_op(h, vc, 4, false); }
 static WINAPI BOOL tt_ReadOnlyEnlistment(HANDLE h, void *vc)   { return enlist_phase_op(h, vc, 5, false); }
 
-static WINAPI BOOL tt_PrePrepareComplete(HANDLE h, void *vc)   { return enlist_phase_op(h, vc, 1, false); }
-static WINAPI BOOL tt_PrepareComplete(HANDLE h, void *vc)      { return enlist_phase_op(h, vc, 2, false); }
+static WINAPI BOOL tt_PrePrepareComplete(HANDLE h, void *vc)   { return enlist_phase_op(h, vc, 1, false, tt_ktm::NOTIFY_PREPARE); }
+static WINAPI BOOL tt_PrepareComplete(HANDLE h, void *vc)      { return enlist_phase_op(h, vc, 2, false, tt_ktm::NOTIFY_COMMIT); }
 static WINAPI BOOL tt_CommitComplete(HANDLE h, void *vc)       { return enlist_phase_op(h, vc, 3, false); }
 static WINAPI BOOL tt_RollbackComplete(HANDLE h, void *vc)     { return enlist_phase_op(h, vc, 4, false); }
 static WINAPI BOOL tt_SinglePhaseReject(HANDLE h, void *vc)    { return enlist_phase_op(h, vc, 4, false); }

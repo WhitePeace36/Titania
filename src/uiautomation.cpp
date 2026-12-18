@@ -1336,7 +1336,7 @@ public:
     HRESULT WINAPI get_ProviderOptions(int *pRetVal) override
     {
         if (!pRetVal || !tt_mem_writable(pRetVal, sizeof *pRetVal)) return E_POINTER;
-        *pRetVal = ProvOpt_ServerSideProvider | ProvOpt_UseComThreading;
+        *pRetVal = ProvOpt_ServerSideProvider;
         return S_OK;
     }
     HRESULT WINAPI GetPatternProvider(int, IUnknown **pRetVal) override
@@ -1732,7 +1732,7 @@ public:
     HRESULT WINAPI get_ProviderOptions(int *pRetVal) override
     {
         if (!pRetVal || !tt_mem_writable(pRetVal, sizeof *pRetVal)) return E_POINTER;
-        *pRetVal = ProvOpt_ServerSideProvider | ProvOpt_UseComThreading;
+        *pRetVal = ProvOpt_ServerSideProvider;
         return S_OK;
     }
     HRESULT WINAPI GetPatternProvider(int patternId, IUnknown **pRetVal) override
@@ -4037,7 +4037,7 @@ public:
     {
         if (!w || !tt_mem_writable(w, sizeof *w)) return E_POINTER;
         *w = nullptr;
-        if (!cond) return E_INVALIDARG;
+        if (!cond) return E_POINTER;
         *w = new (std::nothrow) ComTreeWalker(cond, is_v8_);
         return *w ? S_OK : E_OUTOFMEMORY;
     }
@@ -4588,7 +4588,7 @@ public:
         case PROP_IsEnabled: s = u"IsEnabled"; break;
         case PROP_NativeWindowHandle: s = u"NativeWindowHandle"; break;
         case PROP_FrameworkId: s = u"FrameworkId"; break;
-        default: s = u""; break;
+        default: *name = nullptr; return E_INVALIDARG;
         }
         *name = bstr_lit(s);
         return *name ? S_OK : E_OUTOFMEMORY;
@@ -4607,7 +4607,7 @@ public:
         case 10014: s = u"TextPattern"; break;
         case 10015: s = u"TogglePattern"; break;
         case 10018: s = u"LegacyIAccessiblePattern"; break;
-        default: s = u""; break;
+        default: *name = nullptr; return E_INVALIDARG;
         }
         *name = bstr_lit(s);
         return *name ? S_OK : E_OUTOFMEMORY;

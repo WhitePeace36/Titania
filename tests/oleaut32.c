@@ -671,6 +671,7 @@ int main(void)
     SAFEARRAY *sd = NULL;
     CHECK(SafeArrayAllocDescriptorEx(VT_I4, 1, &sd) == S_OK && sd);
     if (sd) {
+        sd->cbElements = sizeof(LONG);
         sd->rgsabound[0].cElements = 0x40000000; sd->rgsabound[0].lLbound = 0;
         CHECK(SafeArrayAllocData(sd) == E_OUTOFMEMORY && sd->pvData == NULL);
         sd->rgsabound[0].cElements = 4;

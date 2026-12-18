@@ -678,11 +678,13 @@ struct reader {
 
 }   // namespace
 
-bool rtf_read(const char *data, size_t n, const CF &base, const PF &base_pf, bool strip_last, doc *out)
+bool rtf_read(const char *data, size_t n, const CF &base, const PF &base_pf, bool strip_last, doc *out, bool *eof_err)
 {
+    if (eof_err) *eof_err = false;
     if (!is_rtf(data, n)) return false;
     reader r(data, n, base, base_pf, out);
     r.run();
+    if (eof_err) *eof_err = (!r.stack.empty() || r.too_deep > 0);
     /* the paragraph of the last characters without a \par keeps the base format; a final \par
      * of a whole-document load becomes the document's final paragraph mark */
     if (strip_last && out->size() && out->text.back() == u'\r') {

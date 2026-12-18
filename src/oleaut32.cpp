@@ -776,7 +776,7 @@ static WINAPI HRESULT tt_VarBstrFromI4(LONG x, LCID l, ULONG f, BSTR *o) { if (f
 static WINAPI HRESULT tt_VarBstrFromI8(LONGLONG x, LCID l, ULONG f, BSTR *o) { if (f & ~0xD00003FFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; } VARIANT v; tt_VariantInit(&v); v.vt = VT_I8; v.llVal = x; return bstr_from(v, o, l); }
 static WINAPI HRESULT tt_VarBstrFromUI4(ULONG x, LCID l, ULONG f, BSTR *o) { if (f & ~0xD00003FFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; } VARIANT v; tt_VariantInit(&v); v.vt = VT_UI4; v.ulVal = x; return bstr_from(v, o, l); }
 static WINAPI HRESULT tt_VarBstrFromR8(double x, LCID l, ULONG f, BSTR *o) { (void)f; VARIANT v; tt_VariantInit(&v); v.vt = VT_R8; v.dblVal = x; return bstr_from(v, o, l); }
-static WINAPI HRESULT tt_VarBstrFromBool(VARIANT_BOOL x, LCID l, ULONG f, BSTR *o) { if (!o) return E_INVALIDARG; VARIANT v; tt_VariantInit(&v); v.vt = VT_BOOL; v.boolVal = x; VARIANT r; tt_VariantInit(&r); HRESULT hr = tt_VariantChangeTypeEx(&r, &v, l, (USHORT)f, VT_BSTR); if (hr >= 0) *o = r.bstrVal; return hr; }
+static WINAPI HRESULT tt_VarBstrFromBool(VARIANT_BOOL x, LCID l, ULONG f, BSTR *o) { if (!o) return E_INVALIDARG; VARIANT v; tt_VariantInit(&v); v.vt = VT_BOOL; v.boolVal = x; VARIANT r; tt_VariantInit(&r); HRESULT hr = tt_VariantChangeTypeEx(&r, &v, l, (USHORT)(f | VARIANT_ALPHABOOL), VT_BSTR); if (hr >= 0) *o = r.bstrVal; return hr; }
 static WINAPI HRESULT tt_VarR8FromI4(LONG x, double *o) { if (!o) return E_INVALIDARG; *o = x; return S_OK; }
 static WINAPI HRESULT tt_VarI4FromR8(double x, LONG *o) { num n = { false, 0, x }; int64_t i; HRESULT hr = num_to_int(n, INT32_MIN, INT32_MAX, &i); if (hr >= 0) *o = (LONG)i; return hr; }
 
@@ -866,7 +866,7 @@ static WINAPI HRESULT tt_SafeArrayAllocDescriptorEx(VARTYPE vt, UINT dims, SAFEA
         (*out)->fFeatures = FADF_HAVEVARTYPE;
         ((DWORD *)*out)[-1] = vt;
     }
-    (*out)->cbElements = vt_elemsize(vt);
+    /* Win11/MSDN: SafeArrayAllocDescriptorEx leaves cbElements == 0; caller (or SafeArrayCreateEx) sets it. */
     return S_OK;
 }
 static WINAPI HRESULT tt_SafeArrayAllocData(SAFEARRAY *psa)
@@ -1016,7 +1016,8 @@ static WINAPI SAFEARRAY *tt_SafeArrayCreateEx(VARTYPE vt, UINT dims, const SAFEA
     SAFEARRAY *psa;
     if (tt_SafeArrayAllocDescriptorEx(vt, dims, &psa) < 0) return NULL;
     psa->fFeatures |= vt_features(vt);
-    if (rsize) { psa->cbElements = rsize; ((IRecordInfo *)extra)->AddRef(); ((IRecordInfo **)psa)[-1] = (IRecordInfo *)extra; }
+    psa->cbElements = rsize ? rsize : vt_elemsize(vt);
+    if (rsize) { ((IRecordInfo *)extra)->AddRef(); ((IRecordInfo **)psa)[-1] = (IRecordInfo *)extra; }
     for (UINT i = 0; i < dims; i++) psa->rgsabound[i] = bounds[dims - 1 - i];   /* stored reversed */
     if (psa->fFeatures & FADF_HAVEIID) {
         const void *iid = extra ? extra : (vt == VT_DISPATCH ? (const void *)&IID_IDispatch_ : (const void *)&IID_IUnknown_);

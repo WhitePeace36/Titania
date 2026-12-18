@@ -1919,11 +1919,12 @@ public:
         if (changed_aspects) notify_view(changed_aspects);
         return (any || had_nonblank_kept) ? S_OK : CACHE_E_NOCACHE_UPDATED_;
     }
-    HRESULT WINAPI DiscardCache(DWORD) override
+    HRESULT WINAPI DiscardCache(DWORD opts) override
     {
         std::vector<MedBox *> drops;
         {
             tt::ScopedLock l(lock_);
+            if (opts == 0 /* DISCARDCACHE_SAVEIFDIRTY */ && !stg_) return (HRESULT)0x80040012; /* OLE_E_NOSTORAGE */
             for (auto &s : slots_) if (s.box) { drops.push_back(s.box); s.box = nullptr; }
         }
         for (auto *dm : drops) dm->release();

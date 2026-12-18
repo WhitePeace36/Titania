@@ -1724,7 +1724,7 @@ struct TaskMalloc final : IMalloc_ {
     void *WINAPI Realloc(void *p, SIZE_T n) override { auto fn = TT_BUILTIN_FN("ole32", CoTaskMemRealloc, void *, void *, SIZE_T); return fn ? fn(p, n) : nullptr; }
     void WINAPI Free(void *p) override { if (auto fn = TT_BUILTIN_FN("ole32", CoTaskMemFree, void, void *)) fn(p); }
     SIZE_T WINAPI GetSize(void *p) override { return p ? tt_heap_size(p) : (SIZE_T)-1; }
-    int WINAPI DidAlloc(void *p) override { return p ? -1 : 0; }
+    int WINAPI DidAlloc(void *p) override { return p ? (tt_heap_size(p) != (SIZE_T)-1 ? 1 : 0) : -1; }
     void WINAPI HeapMinimize() override {}
 };
 TaskMalloc task_malloc;

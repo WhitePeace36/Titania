@@ -126,7 +126,7 @@ class CategoryMgr final : public ICatRegister, public ICatInformation {
     LONG refs_ = 1;
     static HRESULT class_categories(const GUID &clsid, const char16_t *type, ULONG n, const GUID *ids, bool add)
     {
-        if (n && !ids) return E_POINTER;
+        if (n && !ids) return E_INVALIDARG;
         for (ULONG i = 0; i < n; i++) {
             ustr path = class_path(clsid, type) + u"\\" + str(ids[i]);
             LONG e = add ? Key(path, true).err : delete_tree(path);
@@ -142,6 +142,8 @@ class CategoryMgr final : public ICatRegister, public ICatInformation {
     static HRESULT enum_class(const GUID &clsid, const char16_t *type, tt::IUnknown **out)
     {
         if (!out) return E_POINTER;
+        *out = nullptr;
+        if (Key(u"CLSID\\" + str(clsid), false).err) return (HRESULT)0x80040154; /* REGDB_E_CLASSNOTREG */
         return enum_guids(Key(class_path(clsid, type), false).guids(), out);
     }
 public:
@@ -226,7 +228,7 @@ public:
     }
     HRESULT WINAPI IsClassOfCategories(const GUID &clsid, ULONG nimpl, const GUID *impl, ULONG nreq, const GUID *req) override
     {
-        if ((nimpl && nimpl != (ULONG)-1 && !impl) || (nreq && nreq != (ULONG)-1 && !req)) return E_POINTER;
+        if (!nimpl || (nimpl != (ULONG)-1 && !impl) || (nreq && nreq != (ULONG)-1 && !req)) return E_INVALIDARG;
         return class_matches(clsid, nimpl, impl, nreq, req) ? S_OK : S_FALSE;
     }
     HRESULT WINAPI EnumImplCategoriesOfClass(const GUID &clsid, tt::IUnknown **out) override { return enum_class(clsid, IMPLEMENTED, out); }

@@ -1085,6 +1085,7 @@ static CompartmentMgrImpl *get_global_comp_mgr(void)
 
 class ThreadMgrImpl;
 class DocumentMgrImpl;
+static pthread_mutex_t g_dm_ctx_lock = PTHREAD_MUTEX_INITIALIZER;
 
 class ContextImpl final : public tt::Com<ContextImpl, ITfContext_> {
     TfClientId owner_tid_;
@@ -1316,7 +1317,7 @@ public:
         ContextImpl *ctx = new (std::nothrow) ContextImpl(tidOwner, this);
         if (!ctx) return E_OUTOFMEMORY;
         *ppic = ctx;
-        *pecTextStore = 1;
+        *pecTextStore = punk ? 1 : 0;
         return S_OK;
     }
 
@@ -1387,7 +1388,7 @@ class ThreadMgrImpl final : public ITfThreadMgrEx_ {
     DWORD active_flags_ = 0;
     ComBox<ITfDocumentMgr_> focus_;
     std::vector<DocumentMgrImpl *> docs_;
-    std::unordered_map<HWND, ITfDocumentMgr_ *> hwnd_focus_;
+    std::unordered_map<HWND, std::pair<ITfDocumentMgr_ *, bool>> hwnd_focus_; /* guarded by g_dm_ctx_lock; second = weak owned DocumentMgrImpl */
     SinkTable sinks_;
     CompartmentMgrImpl *comp_mgr_ = nullptr;
 
@@ -1752,13 +1753,16 @@ public:
         std::vector<IUnknown *> old_ssinks;
         pthread_mutex_lock(&lock_);
         old_focus.swap(focus_);
-        for (auto &kv : hwnd_focus_) if (kv.second) old_hwnds.push_back(kv.second);
-        hwnd_focus_.clear();
         old_ksinks.swap(key_sinks_);
         fg_key_tid_ = 0;
         for (auto &e : single_sinks_) if (e.second) old_ssinks.push_back(e.second);
         single_sinks_.clear();
         pthread_mutex_unlock(&lock_);
+
+        pthread_mutex_lock(&g_dm_ctx_lock);
+        for (auto &kv : hwnd_focus_) if (kv.second.first && !kv.second.second) old_hwnds.push_back(kv.second.first);
+        hwnd_focus_.clear();
+        pthread_mutex_unlock(&g_dm_ctx_lock);
 
         old_focus.reset();
         for (auto *dm : old_hwnds) dm->Release();
@@ -1788,6 +1792,11 @@ public:
     void remove_doc_locked(DocumentMgrImpl *dm)
     {
         docs_.erase(std::remove(docs_.begin(), docs_.end(), dm), docs_.end());
+        ITfDocumentMgr_ *iface = static_cast<ITfDocumentMgr_ *>(dm);
+        for (auto it = hwnd_focus_.begin(); it != hwnd_focus_.end(); ) {
+            if (it->second.first == iface) it = hwnd_focus_.erase(it);
+            else ++it;
+        }
     }
 
     void notify_init_dm(ITfDocumentMgr_ *dm)
@@ -1939,16 +1948,32 @@ public:
         if (pdimNew) pdimNew->AddRef();
 
         ITfDocumentMgr_ *prev = nullptr;
-        pthread_mutex_lock(&lock_);
+        bool release_new_ref = false;
+        pthread_mutex_lock(&g_dm_ctx_lock);
+        bool new_is_own = false;
+        if (pdimNew) {
+            for (DocumentMgrImpl *d : docs_) {
+                if (static_cast<ITfDocumentMgr_ *>(d) == pdimNew) { new_is_own = true; break; }
+            }
+            release_new_ref = new_is_own;
+        }
         auto it = hwnd_focus_.find(hwnd);
         if (it != hwnd_focus_.end()) {
-            prev = it->second;
-            if (pdimNew) it->second = pdimNew;
+            if (it->second.first) {
+                if (it->second.second) {
+                    auto *dm = static_cast<DocumentMgrImpl *>(it->second.first);
+                    if (dm->try_addref()) prev = it->second.first;
+                } else {
+                    prev = it->second.first;
+                }
+            }
+            if (pdimNew) it->second = { pdimNew, new_is_own };
             else hwnd_focus_.erase(it);
         } else if (pdimNew) {
-            hwnd_focus_[hwnd] = pdimNew;
+            hwnd_focus_[hwnd] = { pdimNew, new_is_own };
         }
-        pthread_mutex_unlock(&lock_);
+        pthread_mutex_unlock(&g_dm_ctx_lock);
+        if (release_new_ref) pdimNew->Release();
         *ppdimPrev = prev; /* transfer ownership to caller */
         return S_OK;
     }
@@ -1957,7 +1982,7 @@ public:
     {
         if (!pfThreadFocus || !tt_mem_writable(pfThreadFocus, sizeof(BOOL))) return E_INVALIDARG;
         pthread_mutex_lock(&lock_);
-        *pfThreadFocus = (activate_count_ > 0 || focus_ != nullptr) ? TRUE : FALSE;
+        *pfThreadFocus = (focus_ != nullptr) ? TRUE : FALSE;
         pthread_mutex_unlock(&lock_);
         return S_OK;
     }
@@ -2115,7 +2140,7 @@ static HRESULT get_or_create_thread_mgr(bool create, const GUID &iid, void **out
     return hr;
 }
 
-static pthread_mutex_t g_dm_ctx_lock = PTHREAD_MUTEX_INITIALIZER;
+/* g_dm_ctx_lock declared above ContextImpl */
 
 ThreadMgrImpl::~ThreadMgrImpl()
 {
@@ -2278,6 +2303,10 @@ HRESULT WINAPI DocumentMgrImpl::Pop(DWORD dwFlags)
     if (dwFlags == TF_POPF_ALL_) {
         ComBox<ITfContext_> c0, c1;
         pthread_mutex_lock(&lock_);
+        if (!stack_[0] && !stack_[1]) {
+            pthread_mutex_unlock(&lock_);
+            return E_FAIL;
+        }
         c0 = std::move(stack_[0]);
         c1 = std::move(stack_[1]);
         pthread_mutex_unlock(&lock_);
@@ -2685,6 +2714,7 @@ public:
 
     HRESULT WINAPI ChangeCurrentLanguage(LANGID langid) override
     {
+        if (langid == 0) return E_FAIL;
         pthread_mutex_lock(&g_ipp_lock);
         g_override_lang = langid;
         pthread_mutex_unlock(&g_ipp_lock);
@@ -2750,7 +2780,6 @@ public:
     HRESULT WINAPI IsEnabledLanguageProfile(const GUID &rclsid, LANGID langid, const GUID &guidProfile, BOOL *pfEnable) override
     {
         if (!pfEnable || !tt_mem_writable(pfEnable, sizeof(BOOL))) return E_INVALIDARG;
-        *pfEnable = FALSE;
         pthread_mutex_lock(&g_ipp_lock);
         for (const auto &p : g_profiles) {
             if (p.clsid == rclsid && p.langid == langid && p.guidProfile == guidProfile) {
@@ -2760,7 +2789,8 @@ public:
             }
         }
         pthread_mutex_unlock(&g_ipp_lock);
-        return E_FAIL;
+        *pfEnable = TRUE;
+        return S_OK;
     }
 
     HRESULT WINAPI EnableLanguageProfileByDefault(const GUID &rclsid, LANGID langid, const GUID &guidProfile, BOOL fEnable) override
@@ -2892,7 +2922,7 @@ public:
             }
         }
         pthread_mutex_unlock(&g_cat_lock);
-        return S_FALSE;
+        return ulCount == 0 ? S_OK : S_FALSE;
     }
 
     HRESULT WINAPI RegisterGUIDDescription(const GUID &rclsid, const GUID &rguid, const WCHAR *pchDesc, ULONG cch) override
@@ -3031,9 +3061,10 @@ public:
     HRESULT WINAPI GetDisplayAttributeInfo(const GUID &guid, ITfDisplayAttributeInfo_ **ppInfo, GUID *pclsidOwner) override
     {
         (void)guid;
-        if (ppInfo && tt_mem_writable(ppInfo, sizeof(void *))) *ppInfo = nullptr;
+        if (!ppInfo || !tt_mem_writable(ppInfo, sizeof(void *))) return E_INVALIDARG;
+        *ppInfo = nullptr;
         if (pclsidOwner && tt_mem_writable(pclsidOwner, sizeof(GUID))) *pclsidOwner = GUID_NULL_;
-        return E_INVALIDARG;
+        return E_FAIL;
     }
 };
 
