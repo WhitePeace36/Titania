@@ -3465,3 +3465,11 @@ tests/wave_1136_llvm_openssl_curl_parity.c ^wave_1136_llvm_openssl_curl_parity\b
 src/file_path.cpp         ^(files|wave_1074_audit40_runtime_oom|wave_1136_llvm_openssl_curl_parity)\b
 src/normaliz.cpp          ^(compat|kernelext|hardening_safe_cstrnlen_481|wave_1136_llvm_openssl_curl_parity)\b
 src/ws2_32.cpp            ^(sockets|sockasync|sockext|sockrobust|afd|wave_1120_cpython_reactos_pipe_async_vol|wave_1136_llvm_openssl_curl_parity)\b
+# wave_1138: Sweep 94 Win11 26100 parity (websocket, odbc32, wldap32, wic, avifil32)
+tests/wave_1138_sweep94_ws_odbc_ldap_avi_wic.c ^wave_1138_sweep94_ws_odbc_ldap_avi_wic\b
+src/websocket.cpp         ^(WinHTTP|wave_1138_sweep94_ws_odbc_ldap_avi_wic)\b
+src/odbc32.cpp            ^(p4_db_459|wave_854|wave_865|wave_1138_sweep94_ws_odbc_ldap_avi_wic)\b
+src/wldap32.cpp           ^(wldap32|p2_sec_439|wave_1138_sweep94_ws_odbc_ldap_avi_wic)\b
+src/wic_codecs.cpp        ^(wic|wic_conf_603|wave_1138_sweep94_ws_odbc_ldap_avi_wic)\b
+src/wic_meta.cpp          ^(wic|wic_conf_603|wave_1138_sweep94_ws_odbc_ldap_avi_wic)\b
+src/avifil32.cpp          ^(mfwriter|wave_855|wave_865|wave_1138_sweep94_ws_odbc_ldap_avi_wic)\b

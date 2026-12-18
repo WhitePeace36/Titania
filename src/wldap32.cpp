@@ -1794,7 +1794,7 @@ static const char *ldap_err_text_a(ULONG err)
     case LDAP_AUTH_UNKNOWN:               return "Auth Unknown";
     case LDAP_FILTER_ERROR:               return "Filter Error";
     case LDAP_USER_CANCELLED:             return "User Cancelled";
-    case LDAP_PARAM_ERROR:                return "Param Error";
+    case LDAP_PARAM_ERROR:                return "Parameter Error";
     case LDAP_NO_MEMORY:                  return "No Memory";
     case LDAP_CONNECT_ERROR:              return "Connect Error";
     case LDAP_NOT_SUPPORTED:              return "Not Supported";
@@ -2386,11 +2386,15 @@ static CDECL BerElement_ *tt_ber_alloc_t(INT options)
 
 static CDECL BerElement_ *tt_ber_init(BERVAL_ *bv)
 {
-    if (!probe_read(bv, sizeof(*bv)) || !bv->bv_val || bv->bv_len > BER_MAX_BYTES) return nullptr;
-    if (bv->bv_len && !probe_read(bv->bv_val, bv->bv_len)) return nullptr;
+    if (!probe_read(bv, sizeof(*bv)) || !bv->bv_val || bv->bv_len == 0 || bv->bv_len > BER_MAX_BYTES) return nullptr;
+    if (!probe_read(bv->bv_val, bv->bv_len)) return nullptr;
+    ULONG tag = 0;
+    size_t elen = 0, vpos = 0;
+    if (!ber_read_tag_len((const uint8_t *)bv->bv_val, bv->bv_len, 0, &tag, &elen, &vpos) || tag != 0x30)
+        return nullptr;
     BerImpl *b = new (std::nothrow) BerImpl();
     if (!b) return nullptr;
-    if (bv->bv_len) b->buf.assign((const uint8_t *)bv->bv_val, (const uint8_t *)bv->bv_val + bv->bv_len);
+    b->buf.assign((const uint8_t *)bv->bv_val, (const uint8_t *)bv->bv_val + bv->bv_len);
     return ber_wrap(b);
 }
 
@@ -2479,7 +2483,7 @@ static CDECL ULONG tt_ber_first_element(BerElement_ *ber, ULONG *len, char **coo
     *cookie = (char *)(uintptr_t)end_off;
     if (b->pos >= end_off) return LBER_DEFAULT_VAL;
     ULONG itag = 0; size_t ilen = 0, ivpos = 0;
-    if (!ber_read_tag_len(b->buf.data(), end_off, b->pos, &itag, &ilen, &ivpos))
+    if (!ber_read_tag_len(b->buf.data(), lim, b->pos, &itag, &ilen, &ivpos))
         return LBER_DEFAULT_VAL;
     if (len) *len = (ULONG)ilen;
     return itag;
@@ -2492,10 +2496,11 @@ static CDECL ULONG tt_ber_next_element(BerElement_ *ber, ULONG *len, char *cooki
     if (!ber) return LDAP_PARAM_ERROR;
     BerImpl *b = ber_impl(ber);
     if (!b || (len && !probe_write(len, sizeof(*len)))) return LBER_DEFAULT_VAL;
-    size_t end_off = std::min((size_t)(uintptr_t)cookie, b->buf.size());
+    size_t lim = ber_cur_limit(b);
+    size_t end_off = std::min((size_t)(uintptr_t)cookie, lim);
     if (b->pos >= end_off) return LBER_DEFAULT_VAL;
     ULONG tag = 0; size_t elen = 0, vpos = 0;
-    if (!ber_read_tag_len(b->buf.data(), end_off, b->pos, &tag, &elen, &vpos))
+    if (!ber_read_tag_len(b->buf.data(), lim, b->pos, &tag, &elen, &vpos))
         return LBER_DEFAULT_VAL;
     if (len) *len = (ULONG)elen;
     return tag;
@@ -2673,8 +2678,18 @@ static CDECL ULONG tt_ber_scanf(BerElement_ *ber, const char *fmt, ...)
         case 'b': {
             int *out = va_arg(ap, int *);
             if (out && !probe_write(out, sizeof(*out))) { last_tag = LBER_ERROR_VAL; goto done; }
-            if (!ber_read_tag_len(b->buf.data(), lim, b->pos, &tag, &elen, &vpos) || elen < 1) { last_tag = LBER_ERROR_VAL; goto done; }
-            if (out) *out = b->buf[vpos] ? 1 : 0;
+            if (!ber_read_tag_len(b->buf.data(), lim, b->pos, &tag, &elen, &vpos) || elen < 1 || elen > 4) { last_tag = LBER_ERROR_VAL; goto done; }
+            uint8_t lead = (tag > 0xFFFFFFu) ? (uint8_t)(tag >> 24) : (tag > 0xFFFFu) ? (uint8_t)(tag >> 16) : (tag > 0xFFu) ? (uint8_t)(tag >> 8) : (uint8_t)tag;
+            if (lead & 0x20u) { last_tag = LBER_ERROR_VAL; goto done; }
+            if (out) {
+                if (tag == 0x01 && elen == 1) {
+                    *out = b->buf[vpos] ? 1 : 0;
+                } else {
+                    int64_t v = 0;
+                    if (!ber_decode_int(b->buf.data() + vpos, elen, &v)) { last_tag = LBER_ERROR_VAL; goto done; }
+                    *out = (int)v;
+                }
+            }
             b->pos = vpos + elen;
             last_tag = tag;
             break;
@@ -2683,7 +2698,9 @@ static CDECL ULONG tt_ber_scanf(BerElement_ *ber, const char *fmt, ...)
         case 'i': {
             int *out = va_arg(ap, int *);
             if (out && !probe_write(out, sizeof(*out))) { last_tag = LBER_ERROR_VAL; goto done; }
-            if (!ber_read_tag_len(b->buf.data(), lim, b->pos, &tag, &elen, &vpos)) { last_tag = LBER_ERROR_VAL; goto done; }
+            if (!ber_read_tag_len(b->buf.data(), lim, b->pos, &tag, &elen, &vpos) || elen == 0 || elen > 4) { last_tag = LBER_ERROR_VAL; goto done; }
+            uint8_t lead = (tag > 0xFFFFFFu) ? (uint8_t)(tag >> 24) : (tag > 0xFFFFu) ? (uint8_t)(tag >> 16) : (tag > 0xFFu) ? (uint8_t)(tag >> 8) : (uint8_t)tag;
+            if (lead & 0x20u) { last_tag = LBER_ERROR_VAL; goto done; }
             int64_t v = 0;
             if (!ber_decode_int(b->buf.data() + vpos, elen, &v)) { last_tag = LBER_ERROR_VAL; goto done; }
             if (out) *out = (int)v;
@@ -3404,7 +3421,10 @@ static ULONG set_option_common(LDAP_ *ld, INT option, const void *invalue, bool 
     };
     ULONG tmp = 0;
     switch (option) {
-    case LDAP_OPT_DEREF_:               if (!read_u32(tmp)) return LDAP_PARAM_ERROR; s->pub.ld_deref = tmp; return LDAP_SUCCESS;
+    case LDAP_OPT_DEREF_:
+        if (!read_u32(tmp) || tmp > 3) { set_ldap_err(&s->pub, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
+        s->pub.ld_deref = tmp;
+        return LDAP_SUCCESS;
     case LDAP_OPT_SIZELIMIT_:           if (!read_u32(tmp)) return LDAP_PARAM_ERROR; s->pub.ld_sizelimit = tmp; return LDAP_SUCCESS;
     case LDAP_OPT_TIMELIMIT_:           if (!read_u32(tmp)) return LDAP_PARAM_ERROR; s->pub.ld_timelimit = tmp; return LDAP_SUCCESS;
     /* H4: handles LDAP_OPT_OFF/ON (0/1), LDAP_CHASE_* (0x20/0x40/0x60), and pointer-to-ULONG */
@@ -4405,6 +4425,10 @@ static CDECL char **tt_ldap_explode_dnA(char *dn, ULONG notypes)
 static CDECL WCHAR **tt_ldap_explode_dnW(WCHAR *dn, ULONG notypes)
 {
     if (!dn) return nullptr;
+    std::u16string raw_w;
+    if (!safe_read_wstr(dn, raw_w) || raw_w.empty()) return nullptr;
+    /* Windows wldap32 ldap_explode_dnW requires a writable buffer (fails with NULL on read-only literals). */
+    if (!probe_write(dn, (raw_w.size() + 1) * sizeof(WCHAR))) return nullptr;
     bool ok = true;
     std::string u = wide_to_utf8_safe(dn, &ok);
     if (!ok || u.empty() || u.find('=') == std::string::npos) return nullptr;

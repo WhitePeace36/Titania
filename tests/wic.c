@@ -716,12 +716,14 @@ static void test_roundtrip(void)
             CHECK(v.vt == VT_LPSTR && !strcmp(v.pszVal, "Titania"));
             PropVariantClear(&v);
             CHECKHR(IWICMetadataQueryReader_GetMetadataByName(q, L"/tEXt/{str=Nope}", &v), WINCODEC_ERR_PROPERTYNOTFOUND);
-            CHECKHR(IWICMetadataQueryReader_GetMetadataByName(q, L"/gAMA/ImageGamma", &v), WINCODEC_ERR_PROPERTYNOTFOUND);
+            CHECKHR(IWICMetadataQueryReader_GetMetadataByName(q, L"/gAMA/ImageGamma", &v), S_OK);
+            CHECK(v.vt == VT_UI4 && v.ulVal == 45455);
+            PropVariantClear(&v);
             IWICMetadataQueryReader_Release(q);
         }
         IWICMetadataBlockReader *br = NULL; UINT cnt = 0;
         CHECKHR(IWICBitmapFrameDecode_QueryInterface(fr, &IID_IWICMetadataBlockReader, (void **)&br), S_OK);
-        if (br) { IWICMetadataBlockReader_GetCount(br, &cnt); CHECK(cnt == 1); IWICMetadataBlockReader_Release(br); }
+        if (br) { IWICMetadataBlockReader_GetCount(br, &cnt); CHECK(cnt == 3); IWICMetadataBlockReader_Release(br); }
         IWICBitmapFrameDecode_Release(fr);
         IWICPalette *p; IWICImagingFactory_CreatePalette(fac, &p);
         CHECKHR(IWICBitmapDecoder_CopyPalette(d, p), WINCODEC_ERR_PALETTEUNAVAILABLE);

@@ -909,7 +909,13 @@ public:
                 bool ok_vt = (val->vt == VT_EMPTY || val->vt == VT_UI1 || val->vt == VT_UI2 ||
                               (val->vt == (VT_UI2 | VT_VECTOR) && val->blob.cbSize == 3));
                 if (!ok_vt) return E_INVALIDARG;
+            } else if (fmt == GUID_MetadataFormatChunksRGB) {
+                if (val->vt != VT_UI1) return E_INVALIDARG;
+            } else if (fmt == GUID_MetadataFormatChunkgAMA) {
+                if (val->vt != VT_UI4) return E_INVALIDARG;
             }
+        } else if (fmt == GUID_MetadataFormatChunktEXt) {
+            if (!is_str_vt(val->vt)) return WINCODEC_ERR_UNEXPECTEDMETADATATYPE;
         }
         PROPVARIANT norm_id = *id;
         const PROPVARIANT *use_schema = schema;
@@ -1849,6 +1855,24 @@ public:
             if (nested_reader->QueryInterface(IID_IWICMetadataWriter, (void **)&cur) != S_OK || !cur)
                 return WINCODEC_ERR_UNSUPPORTEDOPERATION;
             return walk_writer_path(cur, (const char16_t *)name, v);
+        }
+        if (container == GUID_ContainerFormatPng) {
+            auto has_ci_prefix = [](const WCHAR *s, const char *p) {
+                for (; *p; s++, p++) {
+                    WCHAR c = tt_upcase16_hot(*s);
+                    WCHAR d = tt_upcase16_hot((WCHAR)(unsigned char)*p);
+                    if (c != d) return false;
+                }
+                return true;
+            };
+            if (has_ci_prefix(name, "/sRGB/")) {
+                if (v->vt != VT_UI1) return E_INVALIDARG;
+            } else if (has_ci_prefix(name, "/gAMA/")) {
+                if (v->vt != VT_UI4) return E_INVALIDARG;
+            } else if (has_ci_prefix(name, "/tEXt/")) {
+                if (v->vt != VT_LPSTR && v->vt != VT_LPWSTR && v->vt != VT_BSTR)
+                    return WINCODEC_ERR_UNEXPECTEDMETADATATYPE;
+            }
         }
         PROPVARIANT c;
         HRESULT hr = wic_pv_copy(&c, v);

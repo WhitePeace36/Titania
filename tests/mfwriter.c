@@ -2112,7 +2112,7 @@ static void test_avifil32(void)
             memset(&fia, 0, sizeof fia);
             CHECK(AVIFileInfoW_p(pf, &fiw, sizeof fiw) == AVIERR_OK);
             CHECK(fiw.dwStreams == 2 && fiw.dwWidth == 16 && fiw.dwHeight == 16 && fiw.dwLength == 4);
-            CHECK(fiw.dwScale == 1 && fiw.dwRate == 25);
+            CHECK(fiw.dwScale == 40000 && fiw.dwRate == 1000000);
             CHECK(AVIFileInfoA_p(pf, &fia, sizeof fia) == AVIERR_OK);
             CHECK(fia.dwStreams == 2 && fia.dwWidth == 16 && fia.dwHeight == 16);
 

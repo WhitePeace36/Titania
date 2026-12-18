@@ -1066,6 +1066,12 @@ public:
     bool frame_meta(UINT, std::vector<IWICMetadataReader_ *> &out) override
     {
         const BYTE *p = data->p; size_t n = data->n;
+        bool has_luma = false, has_chroma = false;
+        uint16_t luma_tbl[64] = {}, chroma_tbl[64] = {};
+        auto add_w = [](std::vector<wic_item> &items, const char *name, PROPVARIANT v) {
+            wic_item it; memset(&it, 0, sizeof it);
+            WCHAR w[32]; it.id = wic_pv_wstr(ascii_w(name, w, 32)); it.value = v; items.push_back(it);
+        };
         for (size_t o = 2; o + 4 <= n && p[o] == 0xff;) {
             BYTE m = p[o + 1];
             if (m == 0xd8 || (m >= 0xd0 && m <= 0xd7) || m == 0x01) { o += 2; continue; }
@@ -1074,7 +1080,33 @@ public:
             if (len < 2) break;   /* the length counts itself: a smaller one is corrupt */
             if (o + 2 + len > n) break;
             const BYTE *d = p + o + 4;
-            if (m == 0xe1 && len >= 16 && !memcmp(d, "Exif\0\0", 6)) {
+            if (m == 0xe0 && len >= 16 && !memcmp(d, "JFIF\0", 5)) {
+                std::vector<wic_item> items;
+                add_w(items, "Version", wic_pv_ui(VT_UI2, be16(d + 5)));
+                add_w(items, "Units", wic_pv_ui(VT_UI1, d[7]));
+                add_w(items, "XDensity", wic_pv_ui(VT_UI2, be16(d + 8)));
+                add_w(items, "YDensity", wic_pv_ui(VT_UI2, be16(d + 10)));
+                add_w(items, "XThumbnail", wic_pv_ui(VT_UI1, d[12]));
+                add_w(items, "YThumbnail", wic_pv_ui(VT_UI1, d[13]));
+                size_t tlen = len > 16 ? len - 16 : 0;
+                PROPVARIANT tv = tlen ? wic_pv_blob(VT_VECTOR | VT_UI1, d + 14, tlen) : PROPVARIANT{};
+                add_w(items, "ThumbnailData", tv);
+                out.push_back(wic_meta_reader(GUID_MetadataFormatApp0, std::move(items)));
+            } else if (m == 0xdb) {
+                for (size_t q = 0; q < len - 2;) {
+                    BYTE pt = d[q++];
+                    int pq = pt >> 4, tq = pt & 0x0f;
+                    size_t tsz = pq ? 128 : 64;
+                    if (q + tsz > len - 2) break;
+                    uint16_t *dst = (tq == 0) ? luma_tbl : (tq == 1 ? chroma_tbl : nullptr);
+                    if (dst) {
+                        for (int i = 0; i < 64; i++)
+                            dst[i] = pq ? be16(d + q + (size_t)i * 2) : (uint16_t)d[q + i];
+                        if (tq == 0) has_luma = true; else has_chroma = true;
+                    }
+                    q += tsz;
+                }
+            } else if (m == 0xe1 && len >= 16 && !memcmp(d, "Exif\0\0", 6)) {
                 if (IWICMetadataReader_ *ifd = exif_reader(d + 6, len - 8)) {
                     std::vector<wic_item> items(1);
                     memset(&items[0], 0, sizeof items[0]);
@@ -1091,6 +1123,15 @@ public:
             }
             o += 2 + len;
         }
+        auto emit_qt = [&](const GUID &fmt, const uint16_t tbl[64]) {
+            std::vector<wic_item> items;
+            PROPVARIANT pv = wic_pv_blob(VT_VECTOR | VT_UI2, tbl, 64 * sizeof(uint16_t));
+            if (pv.blob.pBlobData) pv.blob.cbSize = 64;
+            add_w(items, "QuantizationTable", pv);
+            out.push_back(wic_meta_reader(fmt, std::move(items)));
+        };
+        if (has_chroma) emit_qt(GUID_MetadataFormatJpegChrominance, chroma_tbl);
+        if (has_luma) emit_qt(GUID_MetadataFormatJpegLuminance, luma_tbl);
         return true;
     }
     DWORD caps() override { return 2 | 8; }
@@ -1540,6 +1581,7 @@ static void png_flush_nop(png_structp) {}
 struct png_job {
     std::vector<BYTE> *out; UINT w, h; int depth, ct, interlace, filter; bool bgr, swap;
     png_bytep *rows; png_color *plte; int nplte; BYTE *trns; int ntrns; png_text *texts; int ntexts; png_uint_32 ppmx, ppmy;
+    int srgb_intent; png_fixed_point gamma_fixed;
 };
 /* libpng's longjmp lands here: no C++ objects with destructors live in this frame */
 __attribute__((noinline)) static HRESULT png_write_job(const png_job *j)
@@ -1551,6 +1593,8 @@ __attribute__((noinline)) static HRESULT png_write_job(const png_job *j)
     if (setjmp(png_jmpbuf(png))) { png_destroy_write_struct(&png, &info); return WINCODEC_ERR_STREAMWRITE; }
     png_set_write_fn(png, j->out, png_write_vec, png_flush_nop);
     png_set_IHDR(png, info, j->w, j->h, j->depth, j->ct, j->interlace, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
+    png_set_sRGB(png, info, j->srgb_intent);
+    png_set_gAMA_fixed(png, info, j->gamma_fixed);
     if (j->nplte) png_set_PLTE(png, info, j->plte, j->nplte);
     if (j->ntrns) png_set_tRNS(png, info, j->trns, j->ntrns, nullptr);
     png_set_pHYs(png, info, j->ppmx, j->ppmy, PNG_RESOLUTION_METER);
@@ -1588,15 +1632,31 @@ static HRESULT png_write(std::vector<BYTE> &out, EncFrame &f)
     for (UINT y = 0; y < f.h; y++) rows[y] = f.px.p + (size_t)y * f.stride;
     std::vector<png_color> plte; std::vector<BYTE> trns;
     std::vector<png_text> texts; std::vector<std::string> strs;
+    int srgb_intent = PNG_sRGB_INTENT_PERCEPTUAL;
+    png_fixed_point gamma_fixed = 45455;
     if (f.meta) {
         std::vector<std::pair<std::u16string, PROPVARIANT>> items;
         wic_query_writer_items(f.meta, items);
+        auto ieq16 = [](const std::u16string &a, const char16_t *b) {
+            size_t i = 0;
+            for (; i < a.size() && b[i]; i++) {
+                char16_t x = a[i], y = b[i];
+                if (x >= u'A' && x <= u'Z') x += 32;
+                if (y >= u'A' && y <= u'Z') y += 32;
+                if (x != y) return false;
+            }
+            return i == a.size() && b[i] == 0;
+        };
         for (auto &it : items) {
             const std::u16string &n = it.first;
             std::u16string pre = u"/tEXt/{str=";
             if (n.size() > pre.size() + 1 && n.compare(0, pre.size(), pre) == 0 && n.back() == u'}' && it.second.vt == VT_LPSTR) {
                 std::string key; for (size_t k = pre.size(); k + 1 < n.size(); k++) key += (char)n[k];
                 strs.push_back(key); strs.push_back((const char *)it.second.pwszVal);
+            } else if (ieq16(n, u"/sRGB/RenderingIntent") && it.second.vt == VT_UI1) {
+                srgb_intent = (int)(it.second.uhVal & 0xffu);
+            } else if (ieq16(n, u"/gAMA/ImageGamma") && it.second.vt == VT_UI4) {
+                gamma_fixed = (png_fixed_point)(uint32_t)it.second.uhVal;
             }
             wic_pv_clear(&it.second);
         }
@@ -1616,7 +1676,8 @@ static HRESULT png_write(std::vector<BYTE> &out, EncFrame &f)
     int interlace = bag_num(f.bag, "InterlaceOption", 0) ? PNG_INTERLACE_ADAM7 : PNG_INTERLACE_NONE;
     int filter = (int)bag_num(f.bag, "FilterOption", 0);
     png_job job = { &out, f.w, f.h, depth, ct, interlace, filter, bgr, swap, rows.data(), plte.data(), (int)plte.size(), trns.data(), (int)trns.size(),
-                    texts.data(), (int)texts.size(), (png_uint_32)dpi_scale_u32(f.dx, 1.0 / 0.0254), (png_uint_32)dpi_scale_u32(f.dy, 1.0 / 0.0254) };
+                    texts.data(), (int)texts.size(), (png_uint_32)dpi_scale_u32(f.dx, 1.0 / 0.0254), (png_uint_32)dpi_scale_u32(f.dy, 1.0 / 0.0254),
+                    srgb_intent, gamma_fixed };
     return png_write_job(&job);
 }
 static const EncKind png_kind = { png_props, 2, true, png_negotiate, png_write };
@@ -1896,11 +1957,13 @@ static HRESULT tiff_write_multi(std::vector<BYTE> &out, const std::vector<std::s
         }
         struct Tag { uint16_t id, type; uint32_t count, val; };
         std::vector<Tag> tags;
+        tags.push_back({ 254, 4, 1, 0 });   /* NewSubfileType */
         tags.push_back({ 256, 4, 1, f.w });
         tags.push_back({ 257, 4, 1, f.h });
         tags.push_back({ 258, 3, spp, spp == 1 ? (uint32_t)bps : spp == 2 ? ((uint32_t)bps | ((uint32_t)bps << 16)) : bps_off });
         tags.push_back({ 259, 3, 1, 1 });   /* uncompressed */
         tags.push_back({ 262, 3, 1, photo });
+        tags.push_back({ 266, 3, 1, 1 });   /* FillOrder */
         tags.push_back({ 273, 4, 1, strip_off });
         tags.push_back({ 277, 3, 1, spp });
         tags.push_back({ 278, 4, 1, f.h });

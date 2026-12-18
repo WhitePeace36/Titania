@@ -1140,8 +1140,18 @@ void AviFileImpl::recompute_file_info_locked()
     if (width) file_info_.dwWidth = width;
     if (height) file_info_.dwHeight = height;
     if (have_video || have_any) {
-        file_info_.dwScale = scale;
-        file_info_.dwRate = rate;
+        if (is_wav_) {
+            file_info_.dwScale = scale;
+            file_info_.dwRate = rate;
+        } else {
+            file_info_.dwRate = 1000000;
+            if (have_video && rate > 0) {
+                uint64_t us = ((uint64_t)scale * 1000000ULL) / (uint64_t)rate;
+                file_info_.dwScale = us > UINT32_MAX ? UINT32_MAX : (DWORD)us;
+            } else {
+                file_info_.dwScale = 1000;
+            }
+        }
         file_info_.dwLength = length;
     }
     if (sugg > file_info_.dwSuggestedBufferSize) file_info_.dwSuggestedBufferSize = sugg;
@@ -1208,7 +1218,7 @@ HRESULT AviFileImpl::open_file(const WCHAR *path, UINT mode, bool from_persist_l
     /* Inspect RIFF header */
     if (file_size_ < 12) {
         reset_state_locked();
-        return AVIERR_BADFORMAT_;
+        return AVIERR_FILEREAD_;
     }
     uint8_t hdr[12];
     if (!pread_exact(fd_, 0, hdr, sizeof hdr)) {
@@ -1733,8 +1743,20 @@ HRESULT AviFileImpl::flush_avi_locked(int out_fd, bool update_offsets)
 
     /* Collect active streams with compacted stream indices 0..N-1 */
     std::vector<size_t> active_map;
+    bool has_chunks = false;
     for (size_t i = 0; i < streams_.size(); i++) {
-        if (!streams_[i].deleted) active_map.push_back(i);
+        if (!streams_[i].deleted) {
+            active_map.push_back(i);
+            if (!streams_[i].chunks.empty()) has_chunks = true;
+        }
+    }
+    if (active_map.empty() || (!has_chunks && file_extra_.empty())) {
+        if (ftruncate(out_fd, 0) != 0) return AVIERR_FILEWRITE_;
+        if (out_fd == fd_) {
+            file_size_ = 0;
+            dirty_ = false;
+        }
+        return AVIERR_OK_;
     }
 
     /* Build LIST 'hdrl' */
@@ -2479,18 +2501,26 @@ HRESULT WINAPI AviStreamImpl::SetFormat(LONG lPos, void *lpFormat, LONG cbFormat
 
 HRESULT WINAPI AviStreamImpl::Read(LONG lStart, LONG lSamples, void *lpBuffer, LONG cbBuffer, LONG *plBytes, LONG *plSamples)
 {
-    if (plBytes) *plBytes = 0;
-    if (plSamples) *plSamples = 0;
-    if (lpBuffer && cbBuffer < 0) return AVIERR_BADSIZE_;
+    if (lpBuffer && cbBuffer < 0) {
+        if (plBytes) *plBytes = 0;
+        if (plSamples) *plSamples = 0;
+        return AVIERR_BADSIZE_;
+    }
 
     MutexGuard lk(&file_->mutex_);
-    if (detached_ || stream_idx_ >= file_->streams_.size() || file_->streams_[stream_idx_].deleted)
+    if (detached_ || stream_idx_ >= file_->streams_.size() || file_->streams_[stream_idx_].deleted) {
+        if (plBytes) *plBytes = 0;
+        if (plSamples) *plSamples = 0;
         return AVIERR_BADHANDLE_;
+    }
     const StreamData &s = file_->streams_[stream_idx_];
 
     int64_t start = (int64_t)s.info.dwStart;
     int64_t end   = start + (int64_t)s.info.dwLength;
-    if ((int64_t)lStart < start || (int64_t)lStart >= end) return AVIERR_FILEREAD_;
+    if ((int64_t)lStart < start) return AVIERR_BADPARAM_;
+    if (plBytes) *plBytes = 0;
+    if (plSamples) *plSamples = 0;
+    if ((int64_t)lStart >= end) return lpBuffer ? AVIERR_FILEREAD_ : AVIERR_ERROR_;
 
     uint64_t rel_sample = (uint64_t)((int64_t)lStart - start);
     uint64_t avail_samples = (uint64_t)(end - (int64_t)lStart);
@@ -3508,7 +3538,7 @@ public:
             info_copy = info_;
             int64_t start = (int64_t)info_.dwStart;
             int64_t end   = start + (int64_t)info_.dwLength;
-            if ((int64_t)lStart < start || (int64_t)lStart >= end) return AVIERR_FILEREAD_;
+            if ((int64_t)lStart < start || (int64_t)lStart >= end) return AVIERR_BADPARAM_;
             int64_t rel = (int64_t)lStart - start;
             int64_t avail = end - (int64_t)lStart;
             if (lSamples == 0) return AVIERR_OK_;
@@ -3525,7 +3555,6 @@ public:
                 if (lpBuffer) {
                     int64_t fit = cbBuffer / (int64_t)info_.dwSampleSize;
                     if (req > 0 && fit == 0) {
-                        if (plBytes) *plBytes = (LONG)info_.dwSampleSize;
                         return AVIERR_BUFFERTOOSMALL_;
                     }
                     if (req > fit) req = fit;
@@ -3548,7 +3577,6 @@ public:
             hr = seg.src->Read(seg.src_start, seg.length, dst ? dst + total_bytes : nullptr,
                                dst ? rem_buf : 0, &got_b, &got_s);
             if (hr != AVIERR_OK_) {
-                if (hr == AVIERR_BUFFERTOOSMALL_ && total_samples == 0 && plBytes && got_b >= 0) *plBytes = got_b;
                 break;
             }
             if (got_b < 0 || got_s < 0 || (dst && got_b > rem_buf) ||
@@ -5237,6 +5265,9 @@ static LONG WINAPI tt_AVIStreamSampleToTime(IAVIStream_ *pavi, LONG lSample)
     AVISTREAMINFOW_ si{};
     if (pavi->Info(&si, sizeof si) != AVIERR_OK_ || si.dwRate == 0) return -1;
     if (si.dwScale == 0 || lSample == 0) return 0;
+    int64_t end = (int64_t)si.dwStart + (int64_t)si.dwLength;
+    if (si.dwLength > 0 && (int64_t)lSample > end)
+        lSample = (LONG)std::min<int64_t>(end, (int64_t)INT32_MAX);
 
     bool neg = (lSample < 0);
     uint64_t mag = neg ? (uint64_t)(-(int64_t)lSample) : (uint64_t)lSample;

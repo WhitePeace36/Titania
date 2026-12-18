@@ -1310,8 +1310,10 @@ static void websocket_dll_tests(void)
 
     /* 2. Global property queries */
     {
-        ULONG sz = 0, ver = 0;
+        ULONG sz = 2, ver = 0;
         HRESULT hr = a.GetGlobalProperty(TT_WS_PROP_VERSIONS, NULL, &sz);
+        CHECK(hr == E_INVALIDARG && sz == 2, "global prop NULL pvValue hr=%#lx sz=%lu", hr, sz);
+        hr = a.GetGlobalProperty(TT_WS_PROP_VERSIONS, &ver, &sz);
         CHECK(hr == (HRESULT)0x8007007AL && sz == sizeof(ULONG), "global prop size query hr=%#lx sz=%lu", hr, sz);
         hr = a.GetGlobalProperty(TT_WS_PROP_VERSIONS, &ver, &sz);
         CHECK(hr == S_OK && ver == 13 && sz == sizeof(ULONG), "global prop version=%lu hr=%#lx", ver, hr);
@@ -1483,10 +1485,14 @@ static void websocket_dll_tests(void)
         const char *pmsg = "ping42", *after = "after-ping";
         TT_WS_BUFFER sp = { .Data = { (BYTE *)pmsg, 6 } };
         TT_WS_BUFFER sa = { .Data = { (BYTE *)after, 10 } };
-        CHECK(a.Send(cli, TT_WS_BUF_PING_PONG, &sp, (PVOID)0x50) == S_OK, "cli send ping");
+        CHECK(a.Send(cli, TT_WS_BUF_PING_PONG, &sp, (PVOID)0x50) == E_INVALIDARG, "cli send ping with buffer rejected");
         CHECK(a.Send(cli, TT_WS_BUF_UTF8_MSG, &sa, (PVOID)0x51) == S_OK, "cli send after-ping");
+        /* Prepend masked wire PING("ping42") before client's text frame */
+        const BYTE ping_wire[12] = { 0x89, 0x86, 0, 0, 0, 0, 'p', 'i', 'n', 'g', '4', '2' };
+        memcpy(wire, ping_wire, sizeof ping_wire);
         size_t wlen = 0; int sdone = 0;
-        CHECK(ws_pump_send(&a, cli, wire, sizeof wire, &wlen, NULL, &sdone) == 0 && sdone == 2, "pump ping+msg");
+        CHECK(ws_pump_send(&a, cli, wire + sizeof ping_wire, sizeof wire - sizeof ping_wire, &wlen, NULL, &sdone) == 0 && sdone == 1, "pump msg");
+        wlen += sizeof ping_wire;
 
         CHECK(a.Receive(srv, NULL, (PVOID)0x52) == S_OK, "srv recv after ping");
         size_t wpos = 0, olen = 0; DWORD otype = 0;
@@ -1519,8 +1525,8 @@ static void websocket_dll_tests(void)
     {
         a.AbortHandle(cli);
         TT_WS_BUFFER sb = { .Data = { (BYTE *)"x", 1 } };
-        CHECK(a.Send(cli, TT_WS_BUF_UTF8_MSG, &sb, NULL) == (HRESULT)0x80004004L, "send after abort");
-        CHECK(a.Receive(cli, NULL, NULL) == (HRESULT)0x80004004L, "recv after abort");
+        CHECK(a.Send(cli, TT_WS_BUF_UTF8_MSG, &sb, NULL) == (HRESULT)0x8000000EL, "send after abort");
+        CHECK(a.Receive(cli, NULL, NULL) == (HRESULT)0x8000000EL, "recv after abort");
         TT_WS_BUFFER b[1]; ULONG bc = 1; int act = 99; PVOID actx = (PVOID)1;
         CHECK(a.GetAction(cli, TT_WS_QUEUE_ALL, b, &bc, &act, NULL, NULL, &actx) == S_OK && act == TT_WS_ACT_NONE,
               "GetAction after abort");
@@ -1567,15 +1573,15 @@ static void websocket_dll_tests(void)
             a.CompleteAction(s2, actx, 32);
         }
 
-        /* Now client sends two PINGs ("p1", "p2") while server is mid-frame */
-        TT_WS_BUFFER p1 = { .Data = { (BYTE *)"p1", 2 } };
-        TT_WS_BUFFER p2 = { .Data = { (BYTE *)"p2", 2 } };
+        /* Now client sends two masked wire PINGs ("p1", "p2") while server is mid-frame */
         TT_WS_BUFFER tail = { .Data = { (BYTE *)"ok", 2 } };
-        CHECK(a.Send(c2, TT_WS_BUF_PING_PONG, &p1, NULL) == S_OK &&
-              a.Send(c2, TT_WS_BUF_PING_PONG, &p2, NULL) == S_OK &&
-              a.Send(c2, TT_WS_BUF_UTF8_MSG, &tail, NULL) == S_OK, "C1 cli pings+ok");
-        BYTE c_wire[256]; size_t c_wlen = 0; int cdone = 0;
-        CHECK(ws_pump_send(&a, c2, c_wire, sizeof c_wire, &c_wlen, NULL, &cdone) == 0 && cdone == 3, "C1 pump pings");
+        CHECK(a.Send(c2, TT_WS_BUF_UTF8_MSG, &tail, NULL) == S_OK, "C1 cli ok");
+        BYTE c_wire[256];
+        const BYTE pings[16] = { 0x89, 0x82, 0, 0, 0, 0, 'p', '1', 0x89, 0x82, 0, 0, 0, 0, 'p', '2' };
+        memcpy(c_wire, pings, sizeof pings);
+        size_t c_wlen = 0; int cdone = 0;
+        CHECK(ws_pump_send(&a, c2, c_wire + sizeof pings, sizeof c_wire - sizeof pings, &c_wlen, NULL, &cdone) == 0 && cdone == 1, "C1 pump ok");
+        c_wlen += sizeof pings;
         CHECK(a.Receive(s2, NULL, NULL) == S_OK, "C1 srv recv pings");
         size_t cwpos = 0, olen = 0; DWORD otype = 0;
         CHECK(ws_pump_recv_one(&a, s2, c_wire, c_wlen, &cwpos, rbuf, sizeof rbuf, &olen, &otype, NULL, NULL) == 0 &&

@@ -540,15 +540,16 @@ static void test_odbc(void)
     CHECK(p_SQLGetEnvAttr(env, SQL_ATTR_ODBC_VERSION, &ver, sizeof(ver), NULL) == SQL_SUCCESS && ver == 3,
           "GetEnvAttr(ODBC3) got %u", ver);
 
-    /* Allocate DBC, verify unconnected STMT fails with 08003 (Win11 26100), allocate DESC */
+    /* Allocate DBC, verify unconnected STMT & DESC fail with 08003 (Win11 26100) */
     CHECK(p_SQLAllocHandle(SQL_HANDLE_DBC, env, &dbc) == SQL_SUCCESS && dbc != NULL, "AllocHandle(DBC) failed");
     CHECK(p_SQLAllocHandle(SQL_HANDLE_STMT, dbc, &stmt) == SQL_ERROR && stmt == NULL, "AllocHandle(STMT) on unconnected DBC should fail");
     CHECK(p_SQLGetDiagRecW(SQL_HANDLE_DBC, dbc, 1, state, &nat, msg, 256, &mlen) == SQL_SUCCESS && wcscmp(state, L"08003") == 0,
           "expected 08003 on unconnected STMT alloc, got %ls", state);
-    CHECK(p_SQLAllocHandle(SQL_HANDLE_DESC, dbc, &desc1) == SQL_SUCCESS && desc1 != NULL, "AllocHandle(DESC1) failed");
-    CHECK(p_SQLAllocHandle(SQL_HANDLE_DESC, dbc, &desc2) == SQL_SUCCESS && desc2 != NULL, "AllocHandle(DESC2) failed");
+    CHECK(p_SQLAllocHandle(SQL_HANDLE_DESC, dbc, &desc1) == SQL_ERROR && desc1 == NULL, "AllocHandle(DESC) on unconnected DBC should fail");
+    CHECK(p_SQLGetDiagRecW(SQL_HANDLE_DBC, dbc, 1, state, &nat, msg, 256, &mlen) == SQL_SUCCESS && wcscmp(state, L"08003") == 0,
+          "expected 08003 on unconnected DESC alloc, got %ls", state);
 
-    /* Connect attr + Stmt attr (including Win64 SQLULEN/pointer attrs #20) + Desc field + CopyDesc */
+    /* Connect attr (including Win64 SQLULEN/pointer attrs #20) */
     CHECK(p_SQLSetConnectAttrW(dbc, 103 /* LOGIN_TIMEOUT */, (void *)45, 0) == SQL_SUCCESS, "SetConnectAttrW failed");
     SQLUINTEGER lt = 0;
     SQLINTEGER slen = 0;
@@ -559,22 +560,15 @@ static void test_odbc(void)
     slen = 0;
     CHECK(p_SQLGetConnectAttrW(dbc, 111, &qm, sizeof(qm), &slen) == SQL_SUCCESS && qm == 0x123456 && slen == (SQLINTEGER)sizeof(uintptr_t),
           "GetConnectAttrW(QUIET_MODE) got %p len=%d", (void *)qm, slen);
-
-    CHECK(p_SQLSetDescFieldW(desc1, 0, SQL_DESC_ARRAY_SIZE, (void *)16, 0) == SQL_SUCCESS, "SetDescFieldW failed");
-    CHECK(p_SQLCopyDesc(desc1, desc2) == SQL_SUCCESS, "SQLCopyDesc failed");
-    SQLULEN arr_sz = 0;
-    CHECK(p_SQLGetDescFieldW(desc2, 0, SQL_DESC_ARRAY_SIZE, &arr_sz, sizeof(arr_sz), NULL) == SQL_SUCCESS && arr_sz == 16,
-          "GetDescFieldW after CopyDesc got %lu", (unsigned long)arr_sz);
-    CHECK(p_SQLFreeHandle(SQL_HANDLE_DESC, desc1) == SQL_SUCCESS, "FreeHandle(DESC1) failed");
-    desc1 = NULL;
     CHECK(cu_set_stmt(NULL, 1, (void *)123, 0) == SQL_INVALID_HANDLE, "odbccu32 SQLSetStmtAttr(NULL) should return SQL_INVALID_HANDLE");
 
-    /* SQLGetFunctions & SQLGetInfoW (including truncation 01004) */
+    /* SQLGetFunctions on unconnected DBC fails with HY010 (Win11 26100) + SQLGetInfoW truncation 01004 */
     SQLUSMALLINT bitmap[250] = {0};
-    CHECK(p_SQLGetFunctions(dbc, SQL_API_ODBC3_ALL_FUNCTIONS, bitmap) == SQL_SUCCESS, "SQLGetFunctions(ALL3) failed");
-    CHECK((bitmap[SQL_API_SQLALLOCHANDLE >> 4] & (1u << (SQL_API_SQLALLOCHANDLE & 15))) != 0, "SQLAllocHandle bit not set");
-    SQLUSMALLINT one = 0;
-    CHECK(p_SQLGetFunctions(dbc, SQL_API_SQLALLOCHANDLE, &one) == SQL_SUCCESS && one == 1, "SQLGetFunctions(single) failed");
+    CHECK(p_SQLGetFunctions(dbc, SQL_API_ODBC3_ALL_FUNCTIONS, bitmap) == SQL_ERROR, "SQLGetFunctions(ALL3) unconnected should fail");
+    CHECK(p_SQLGetDiagRecW(SQL_HANDLE_DBC, dbc, 1, state, &nat, msg, 256, &mlen) == SQL_SUCCESS && wcscmp(state, L"HY010") == 0,
+          "expected HY010 on unconnected SQLGetFunctions, got %ls", state);
+    SQLUSMALLINT one = 99;
+    CHECK(p_SQLGetFunctions(dbc, SQL_API_SQLALLOCHANDLE, &one) == SQL_ERROR && one == 99, "SQLGetFunctions(single) unconnected should fail");
 
     WCHAR info_buf[32] = {0};
     SQLSMALLINT info_len = 0;
@@ -742,7 +736,7 @@ static void test_odbc(void)
     /* Free handles in proper order + invalid handle safety */
     CHECK(cu_free_stmt(NULL, 1 /* SQL_DROP */) == SQL_INVALID_HANDLE, "odbccu32 SQLFreeStmt(NULL) failed");
     if (desc1) CHECK(p_SQLFreeHandle(SQL_HANDLE_DESC, desc1) == SQL_SUCCESS, "FreeHandle(DESC1) failed");
-    CHECK(p_SQLFreeHandle(SQL_HANDLE_DESC, desc2) == SQL_SUCCESS, "FreeHandle(DESC2) failed");
+    if (desc2) CHECK(p_SQLFreeHandle(SQL_HANDLE_DESC, desc2) == SQL_SUCCESS, "FreeHandle(DESC2) failed");
     CHECK(p_SQLFreeHandle(SQL_HANDLE_DBC, dbc) == SQL_SUCCESS, "FreeHandle(DBC) failed");
     CHECK(p_SQLFreeHandle(SQL_HANDLE_ENV, env) == SQL_SUCCESS, "FreeHandle(ENV) failed");
 
