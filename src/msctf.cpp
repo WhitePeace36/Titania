@@ -430,6 +430,105 @@ struct ITfInputScope_ : IUnknown {
     virtual HRESULT WINAPI GetXML(BSTR *pbstrXML) = 0;
 };
 
+struct ITfCompositionView_ : IUnknown {
+    virtual HRESULT WINAPI GetOwnerClsid(GUID *pclsid) = 0;
+    virtual HRESULT WINAPI GetRange(ITfRange_ **ppRange) = 0;
+};
+
+struct ITfComposition_ : IUnknown {
+    virtual HRESULT WINAPI GetRange(ITfRange_ **ppRange) = 0;
+    virtual HRESULT WINAPI ShiftStart(TfEditCookie ecWrite, ITfRange_ *pNewStart) = 0;
+    virtual HRESULT WINAPI ShiftEnd(TfEditCookie ecWrite, ITfRange_ *pNewEnd) = 0;
+    virtual HRESULT WINAPI EndComposition(TfEditCookie ecWrite) = 0;
+};
+
+struct ITfCompositionSink_ : IUnknown {
+    virtual HRESULT WINAPI OnCompositionTerminated(TfEditCookie ecWrite, ITfComposition_ *pComposition) = 0;
+};
+
+struct IEnumITfCompositionView_ : IUnknown {
+    virtual HRESULT WINAPI Clone(IEnumITfCompositionView_ **ppEnum) = 0;
+    virtual HRESULT WINAPI Next(ULONG ulCount, ITfCompositionView_ **rgCompositionView, ULONG *pcFetched) = 0;
+    virtual HRESULT WINAPI Reset() = 0;
+    virtual HRESULT WINAPI Skip(ULONG ulCount) = 0;
+};
+
+struct ITfContextComposition_ : IUnknown {
+    virtual HRESULT WINAPI StartComposition(TfEditCookie ecWrite, ITfRange_ *pCompositionRange, ITfCompositionSink_ *pSink, ITfComposition_ **ppComposition) = 0;
+    virtual HRESULT WINAPI EnumCompositions(IEnumITfCompositionView_ **ppEnum) = 0;
+    virtual HRESULT WINAPI FindComposition(TfEditCookie ecRead, ITfRange_ *pTestRange, IEnumITfCompositionView_ **ppEnum) = 0;
+    virtual HRESULT WINAPI TakeOwnership(TfEditCookie ecWrite, ITfCompositionView_ *pComposition, ITfCompositionSink_ *pSink, ITfComposition_ **ppComposition) = 0;
+};
+
+struct ITfContextOwnerCompositionServices_ : ITfContextComposition_ {
+    virtual HRESULT WINAPI TerminateComposition(ITfCompositionView_ *pComposition) = 0;
+};
+
+struct TF_PERSISTENT_PROPERTY_HEADER_ACP_;
+struct ITfPersistentPropertyLoaderACP_;
+struct ITfRangeACP_;
+
+struct ITfContextOwnerServices_ : IUnknown {
+    virtual HRESULT WINAPI OnLayoutChange() = 0;
+    virtual HRESULT WINAPI OnStatusChange(DWORD dwFlags) = 0;
+    virtual HRESULT WINAPI OnAttributeChange(const GUID &rguidAttribute) = 0;
+    virtual HRESULT WINAPI Serialize(ITfProperty_ *pProp, ITfRange_ *pRange, TF_PERSISTENT_PROPERTY_HEADER_ACP_ *pHdr, void *pStream) = 0;
+    virtual HRESULT WINAPI Unserialize(ITfProperty_ *pProp, const TF_PERSISTENT_PROPERTY_HEADER_ACP_ *pHdr, void *pStream, ITfPersistentPropertyLoaderACP_ *pLoader) = 0;
+    virtual HRESULT WINAPI ForceLoadProperty(ITfProperty_ *pProp) = 0;
+    virtual HRESULT WINAPI CreateRange(LONG acpStart, LONG acpEnd, ITfRangeACP_ **ppRange) = 0;
+};
+
+struct ITfInsertAtSelection_ : IUnknown {
+    virtual HRESULT WINAPI InsertTextAtSelection(TfEditCookie ec, DWORD dwFlags, const WCHAR *pchText, LONG cch, ITfRange_ **ppRange) = 0;
+    virtual HRESULT WINAPI InsertEmbeddedAtSelection(TfEditCookie ec, DWORD dwFlags, void *pDataObject, ITfRange_ **ppRange) = 0;
+};
+
+struct TS_STATUS_;
+struct TS_TEXTCHANGE_;
+struct TS_SELECTION_ACP_;
+struct TS_RUNINFO_;
+struct TS_ATTRVAL_;
+
+struct ITextStoreACPSink_ : IUnknown {
+    virtual HRESULT WINAPI OnTextChange(DWORD dwFlags, const TS_TEXTCHANGE_ *pChange) = 0;
+    virtual HRESULT WINAPI OnSelectionChange() = 0;
+    virtual HRESULT WINAPI OnLayoutChange(DWORD lcode, DWORD vcView) = 0;
+    virtual HRESULT WINAPI OnStatusChange(DWORD dwFlags) = 0;
+    virtual HRESULT WINAPI OnAttrsChange(LONG acpStart, LONG acpEnd, ULONG cAttrs, const GUID *paAttrs) = 0;
+    virtual HRESULT WINAPI OnLockGranted(DWORD dwLockFlags) = 0;
+    virtual HRESULT WINAPI OnStartEditTransaction() = 0;
+    virtual HRESULT WINAPI OnEndEditTransaction() = 0;
+};
+
+struct ITextStoreACP_ : IUnknown {
+    virtual HRESULT WINAPI AdviseSink(const GUID &riid, IUnknown *punk, DWORD dwMask) = 0;
+    virtual HRESULT WINAPI UnadviseSink(IUnknown *punk) = 0;
+    virtual HRESULT WINAPI RequestLock(DWORD dwLockFlags, HRESULT *phrSession) = 0;
+    virtual HRESULT WINAPI GetStatus(TS_STATUS_ *pdcs) = 0;
+    virtual HRESULT WINAPI QueryInsert(LONG acpTestStart, LONG acpTestEnd, ULONG cch, LONG *pacpResultStart, LONG *pacpResultEnd) = 0;
+    virtual HRESULT WINAPI GetSelection(ULONG ulIndex, ULONG ulCount, TS_SELECTION_ACP_ *pSelection, ULONG *pcFetched) = 0;
+    virtual HRESULT WINAPI SetSelection(ULONG ulCount, const TS_SELECTION_ACP_ *pSelection) = 0;
+    virtual HRESULT WINAPI GetText(LONG acpStart, LONG acpEnd, WCHAR *pchPlain, ULONG cchPlainReq, ULONG *pcchPlainRet, TS_RUNINFO_ *prgRunInfo, ULONG cRunInfoReq, ULONG *pcRunInfoRet, LONG *pacpNext) = 0;
+    virtual HRESULT WINAPI SetText(DWORD dwFlags, LONG acpStart, LONG acpEnd, const WCHAR *pchText, ULONG cch, TS_TEXTCHANGE_ *pChange) = 0;
+    virtual HRESULT WINAPI GetFormattedText(LONG acpStart, LONG acpEnd, void **ppDataObject) = 0;
+    virtual HRESULT WINAPI GetEmbedded(LONG acpPos, const GUID &rguidService, const GUID &riid, IUnknown **ppunk) = 0;
+    virtual HRESULT WINAPI QueryInsertEmbedded(const GUID *pguidService, const void *pFormatEtc, BOOL *pfInsertable) = 0;
+    virtual HRESULT WINAPI InsertEmbedded(DWORD dwFlags, LONG acpStart, LONG acpEnd, void *pDataObject, TS_TEXTCHANGE_ *pChange) = 0;
+    virtual HRESULT WINAPI InsertTextAtSelection(DWORD dwFlags, const WCHAR *pchText, ULONG cch, LONG *pacpStart, LONG *pacpEnd, TS_TEXTCHANGE_ *pChange) = 0;
+    virtual HRESULT WINAPI InsertEmbeddedAtSelection(DWORD dwFlags, void *pDataObject, LONG *pacpStart, LONG *pacpEnd, TS_TEXTCHANGE_ *pChange) = 0;
+    virtual HRESULT WINAPI RequestSupportedAttrs(DWORD dwFlags, ULONG cFilterAttrs, const GUID *paFilterAttrs) = 0;
+    virtual HRESULT WINAPI RequestAttrsAtPosition(LONG acpPos, ULONG cFilterAttrs, const GUID *paFilterAttrs, DWORD dwFlags) = 0;
+    virtual HRESULT WINAPI RequestAttrsTransitioningAtPosition(LONG acpPos, ULONG cFilterAttrs, const GUID *paFilterAttrs, DWORD dwFlags) = 0;
+    virtual HRESULT WINAPI FindNextAttrTransition(LONG acpStart, LONG acpHalt, ULONG cFilterAttrs, const GUID *paFilterAttrs, DWORD dwFlags, LONG *pacpNext, BOOL *pfFound, LONG *plFoundOffset) = 0;
+    virtual HRESULT WINAPI RetrieveRequestedAttrs(ULONG ulCount, TS_ATTRVAL_ *paAttrVals, ULONG *pcFetched) = 0;
+    virtual HRESULT WINAPI GetEndACP(LONG *pacp) = 0;
+    virtual HRESULT WINAPI GetActiveView(DWORD *pvcView) = 0;
+    virtual HRESULT WINAPI GetACPFromPoint(DWORD vcView, const POINT_ *ptScreen, DWORD dwFlags, LONG *pacp) = 0;
+    virtual HRESULT WINAPI GetTextExt(DWORD vcView, LONG acpStart, LONG acpEnd, RECT_ *prc, BOOL *pfClipped) = 0;
+    virtual HRESULT WINAPI GetScreenExt(DWORD vcView, RECT_ *prc) = 0;
+    virtual HRESULT WINAPI GetWnd(DWORD vcView, HWND *phwnd) = 0;
+};
+
 } // namespace tt_msctf
 
 using namespace tt_msctf;
@@ -456,6 +555,7 @@ constexpr DWORD TF_PROFILETYPE_INPUTPROCESSOR_ = 0x0001u;
 constexpr DWORD TF_PROFILETYPE_KEYBOARDLAYOUT_ = 0x0002u;
 constexpr DWORD TF_IPP_FLAG_ACTIVE_            = 0x0001u;
 constexpr DWORD TF_IPP_FLAG_ENABLED_           = 0x0002u;
+constexpr DWORD TS_AS_ALL_SINKS_               = 0x001Fu;
 
 /* CLSIDs */
 TT_GUID(CLSID_TF_ThreadMgr_,               0x529a9e6b, 0x6587, 0x4f23, 0xab, 0x9e, 0x9c, 0x7d, 0x68, 0x3e, 0x3c, 0x50);
@@ -499,6 +599,13 @@ TT_GUID(IID_ITfClientId_,                      0xd60a7b49, 0x1b9f, 0x4be2, 0xb7,
 TT_GUID(IID_ITfUIElementMgr_,                  0xea1ea135, 0x19df, 0x11d7, 0xa6, 0xd2, 0x00, 0x06, 0x5b, 0x84, 0x43, 0x5c);
 TT_GUID(IID_IEnumTfUIElements_,                0x887aa91e, 0xacba, 0x4931, 0x84, 0xda, 0x3c, 0x52, 0x08, 0xcf, 0x54, 0x3f);
 TT_GUID(IID_ITfInputScope_,                    0xfde1eaee, 0x6924, 0x4cdf, 0x91, 0xe7, 0xda, 0x38, 0xcf, 0xf5, 0x55, 0x9d);
+TT_GUID(IID_IEnumITfCompositionView_,          0x5efd22ba, 0x7838, 0x46cb, 0x88, 0xe2, 0xca, 0xdb, 0x14, 0x12, 0x4f, 0x8f);
+TT_GUID(IID_ITfContextComposition_,            0xd40c8aae, 0xac92, 0x4fc7, 0x9a, 0x11, 0x0e, 0xe0, 0xe2, 0x3a, 0xa3, 0x9b);
+TT_GUID(IID_ITfContextOwnerCompositionServices_, 0x86462810, 0x593b, 0x4916, 0x97, 0x64, 0x19, 0xc0, 0x8e, 0x9c, 0xe1, 0x10);
+TT_GUID(IID_ITfContextOwnerServices_,          0xb23eb630, 0x3e1c, 0x11d3, 0xa7, 0x45, 0x00, 0x50, 0x04, 0x0a, 0xb4, 0x07);
+TT_GUID(IID_ITfInsertAtSelection_,             0x55ce16ba, 0x3014, 0x41c1, 0x9c, 0xeb, 0xfa, 0xde, 0x14, 0x46, 0xac, 0x6c);
+TT_GUID(IID_ITextStoreACP_,                    0x28888fe3, 0xc2a0, 0x483a, 0xa3, 0xea, 0x8c, 0xb1, 0xce, 0x51, 0xff, 0x3d);
+TT_GUID(IID_ITextStoreACPSink_,                0x22d44c94, 0xa419, 0x4542, 0xa2, 0x72, 0xae, 0x26, 0x09, 0x3e, 0xce, 0xcf);
 TT_GUID(GUID_TFCAT_TIP_KEYBOARD_,              0x34745c63, 0xb2f0, 0x4784, 0x8b, 0x67, 0x5e, 0x12, 0xc8, 0x70, 0x1a, 0x31);
 TT_GUID(GUID_NULL_,                            0x00000000, 0x0000, 0x0000, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00);
 
@@ -558,6 +665,14 @@ static HRESULT probe_qi_iid(const GUID *p, void **out, GUID *gid)
     if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
     memcpy(gid, p, sizeof(GUID));
     return S_OK;
+}
+
+static bool com_vtable_readable(const void *obj, size_t slots)
+{
+    if (!obj || !tt_mem_readable(obj, sizeof(void *))) return false;
+    void *vtbl = nullptr;
+    memcpy(&vtbl, obj, sizeof(void *));
+    return vtbl && tt_mem_readable(vtbl, slots * sizeof(void *));
 }
 
 template <typename T>
@@ -1087,22 +1202,171 @@ class ThreadMgrImpl;
 class DocumentMgrImpl;
 static pthread_mutex_t g_dm_ctx_lock = PTHREAD_MUTEX_INITIALIZER;
 
+/* Standalone ITextStoreACPSink (no back-ref to ContextImpl -> zero COM ref cycles). */
+class AcpSinkImpl final : public tt::Com<AcpSinkImpl, ITextStoreACPSink_> {
+public:
+    AcpSinkImpl() { obj_inc(); }
+    ~AcpSinkImpl() { obj_dec(); }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        GUID g{};
+        HRESULT hr = probe_qi_iid(tt_refiid_ptr(iid), out, &g);
+        if (hr < 0) return hr;
+        if (g == IID_IUnknown || g == IID_ITextStoreACPSink_) {
+            AddRef();
+            *out = static_cast<ITextStoreACPSink_ *>(this);
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+
+    HRESULT WINAPI OnTextChange(DWORD, const TS_TEXTCHANGE_ *) override { return S_OK; }
+    HRESULT WINAPI OnSelectionChange() override { return S_OK; }
+    HRESULT WINAPI OnLayoutChange(DWORD, DWORD) override { return S_OK; }
+    HRESULT WINAPI OnStatusChange(DWORD) override { return S_OK; }
+    HRESULT WINAPI OnAttrsChange(LONG, LONG, ULONG, const GUID *) override { return S_OK; }
+    HRESULT WINAPI OnLockGranted(DWORD) override { return S_OK; }
+    HRESULT WINAPI OnStartEditTransaction() override { return S_OK; }
+    HRESULT WINAPI OnEndEditTransaction() override { return S_OK; }
+};
+
 class ContextImpl final : public tt::Com<ContextImpl, ITfContext_> {
     TfClientId owner_tid_;
     DocumentMgrImpl *dm_ = nullptr; /* guarded by g_dm_ctx_lock */
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     bool in_write_session_ = false;
     TfClientId write_tid_ = 0;
+    ITextStoreACP_ *text_store_ = nullptr; /* guarded by lock_; detached before guest calls */
+    AcpSinkImpl *acp_sink_ = nullptr;      /* guarded by lock_; detached before release */
     SinkTable sinks_;
     CompartmentMgrImpl *comp_mgr_ = nullptr;
     SourceTearOff<ContextImpl> source_tearoff_;
     CompartmentMgrTearOff<ContextImpl> comp_tearoff_;
 
+    class ContextCompositionTearOff final : public ITfContextOwnerCompositionServices_ {
+        ContextImpl *o_;
+    public:
+        explicit ContextCompositionTearOff(ContextImpl *o) : o_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return o_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return o_->AddRef(); }
+        ULONG WINAPI Release() override { return o_->Release(); }
+
+        HRESULT WINAPI StartComposition(TfEditCookie ecWrite, ITfRange_ *pCompositionRange,
+                                        ITfCompositionSink_ *pSink, ITfComposition_ **ppComposition) override
+        {
+            (void)ecWrite; (void)pCompositionRange; (void)pSink;
+            if (!ppComposition || !tt_mem_writable(ppComposition, sizeof(void *))) return E_INVALIDARG;
+            *ppComposition = nullptr;
+            return E_NOTIMPL;
+        }
+        HRESULT WINAPI EnumCompositions(IEnumITfCompositionView_ **ppEnum) override
+        {
+            if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_INVALIDARG;
+            auto *e = new (std::nothrow) TfObjEnum<IEnumITfCompositionView_, ITfCompositionView_, &IID_IEnumITfCompositionView_>({});
+            if (!e) { *ppEnum = nullptr; return E_OUTOFMEMORY; }
+            *ppEnum = e;
+            return S_OK;
+        }
+        HRESULT WINAPI FindComposition(TfEditCookie ecRead, ITfRange_ *pTestRange,
+                                       IEnumITfCompositionView_ **ppEnum) override
+        {
+            (void)ecRead; (void)pTestRange;
+            return EnumCompositions(ppEnum);
+        }
+        HRESULT WINAPI TakeOwnership(TfEditCookie ecWrite, ITfCompositionView_ *pComposition,
+                                     ITfCompositionSink_ *pSink, ITfComposition_ **ppComposition) override
+        {
+            (void)ecWrite; (void)pComposition; (void)pSink;
+            if (!ppComposition || !tt_mem_writable(ppComposition, sizeof(void *))) return E_INVALIDARG;
+            *ppComposition = nullptr;
+            return E_NOTIMPL;
+        }
+        HRESULT WINAPI TerminateComposition(ITfCompositionView_ *pComposition) override
+        {
+            (void)pComposition;
+            return S_OK;
+        }
+    } comp_svc_tearoff_;
+
+    class ContextOwnerServicesTearOff final : public ITfContextOwnerServices_ {
+        ContextImpl *o_;
+    public:
+        explicit ContextOwnerServicesTearOff(ContextImpl *o) : o_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return o_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return o_->AddRef(); }
+        ULONG WINAPI Release() override { return o_->Release(); }
+
+        HRESULT WINAPI OnLayoutChange() override { return S_OK; }
+        HRESULT WINAPI OnStatusChange(DWORD) override { return S_OK; }
+        HRESULT WINAPI OnAttributeChange(const GUID &) override { return S_OK; }
+        HRESULT WINAPI Serialize(ITfProperty_ *, ITfRange_ *, TF_PERSISTENT_PROPERTY_HEADER_ACP_ *, void *) override { return E_NOTIMPL; }
+        HRESULT WINAPI Unserialize(ITfProperty_ *, const TF_PERSISTENT_PROPERTY_HEADER_ACP_ *, void *, ITfPersistentPropertyLoaderACP_ *) override { return E_NOTIMPL; }
+        HRESULT WINAPI ForceLoadProperty(ITfProperty_ *) override { return S_OK; }
+        HRESULT WINAPI CreateRange(LONG, LONG, ITfRangeACP_ **ppRange) override
+        {
+            if (!ppRange || !tt_mem_writable(ppRange, sizeof(void *))) return E_INVALIDARG;
+            *ppRange = nullptr;
+            return E_NOTIMPL;
+        }
+    } owner_svc_tearoff_;
+
+    class InsertAtSelectionTearOff final : public ITfInsertAtSelection_ {
+        ContextImpl *o_;
+    public:
+        explicit InsertAtSelectionTearOff(ContextImpl *o) : o_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return o_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return o_->AddRef(); }
+        ULONG WINAPI Release() override { return o_->Release(); }
+
+        HRESULT WINAPI InsertTextAtSelection(TfEditCookie, DWORD, const WCHAR *, LONG, ITfRange_ **ppRange) override
+        {
+            if (ppRange) {
+                if (!tt_mem_writable(ppRange, sizeof(void *))) return E_INVALIDARG;
+                *ppRange = nullptr;
+            }
+            return E_NOTIMPL;
+        }
+        HRESULT WINAPI InsertEmbeddedAtSelection(TfEditCookie, DWORD, void *, ITfRange_ **ppRange) override
+        {
+            if (ppRange) {
+                if (!tt_mem_writable(ppRange, sizeof(void *))) return E_INVALIDARG;
+                *ppRange = nullptr;
+            }
+            return E_NOTIMPL;
+        }
+    } insert_tearoff_;
+
 public:
-    ContextImpl(TfClientId tidOwner, DocumentMgrImpl *dm);
+    ContextImpl(TfClientId tidOwner, DocumentMgrImpl *dm,
+                ITextStoreACP_ *text_store = nullptr, AcpSinkImpl *acp_sink = nullptr);
     ~ContextImpl();
 
     void clear_dm_locked() { dm_ = nullptr; }
+
+    void unadvise_text_store()
+    {
+        ITextStoreACP_ *acp = nullptr;
+        AcpSinkImpl *sink = nullptr;
+        pthread_mutex_lock(&lock_);
+        acp = text_store_;
+        sink = acp_sink_;
+        text_store_ = nullptr;
+        acp_sink_ = nullptr;
+        pthread_mutex_unlock(&lock_);
+
+        if (acp) {
+            if (sink && com_vtable_readable(acp, 5)) {
+                tt::AppCall app;
+                acp->UnadviseSink(sink);
+                acp->Release();
+            } else if (com_vtable_readable(acp, 3)) {
+                tt::AppCall app;
+                acp->Release();
+            }
+        }
+        if (sink) sink->Release();
+    }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -1122,6 +1386,21 @@ public:
         if (g == IID_ITfCompartmentMgr_ && comp_mgr_) {
             AddRef();
             *out = static_cast<ITfCompartmentMgr_ *>(&comp_tearoff_);
+            return S_OK;
+        }
+        if (g == IID_ITfContextComposition_ || g == IID_ITfContextOwnerCompositionServices_) {
+            AddRef();
+            *out = static_cast<ITfContextOwnerCompositionServices_ *>(&comp_svc_tearoff_);
+            return S_OK;
+        }
+        if (g == IID_ITfContextOwnerServices_) {
+            AddRef();
+            *out = static_cast<ITfContextOwnerServices_ *>(&owner_svc_tearoff_);
+            return S_OK;
+        }
+        if (g == IID_ITfInsertAtSelection_) {
+            AddRef();
+            *out = static_cast<ITfInsertAtSelection_ *>(&insert_tearoff_);
             return S_OK;
         }
         return E_NOINTERFACE;
@@ -1281,6 +1560,19 @@ public:
     {
         owned_ctxs_.erase(std::remove(owned_ctxs_.begin(), owned_ctxs_.end(), c), owned_ctxs_.end());
     }
+    ContextImpl *find_owned_ctx(ITfContext_ *pic)
+    {
+        ContextImpl *found = nullptr;
+        pthread_mutex_lock(&g_dm_ctx_lock);
+        for (ContextImpl *c : owned_ctxs_) {
+            if (static_cast<ITfContext_ *>(c) == pic) {
+                found = c;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&g_dm_ctx_lock);
+        return found;
+    }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -1308,14 +1600,68 @@ public:
     HRESULT WINAPI CreateContext(TfClientId tidOwner, DWORD dwFlags, IUnknown *punk,
                                  ITfContext_ **ppic, TfEditCookie *pecTextStore) override
     {
-        (void)dwFlags; (void)punk;
+        (void)dwFlags;
         if (!ppic || !tt_mem_writable(ppic, sizeof(void *))) return E_INVALIDARG;
         *ppic = nullptr;
         if (!pecTextStore || !tt_mem_writable(pecTextStore, sizeof(TfEditCookie))) return E_INVALIDARG;
         *pecTextStore = 0;
 
-        ContextImpl *ctx = new (std::nothrow) ContextImpl(tidOwner, this);
-        if (!ctx) return E_OUTOFMEMORY;
+        ITextStoreACP_ *acp = nullptr;
+        AcpSinkImpl *acp_sink = nullptr;
+        if (punk) {
+            if (!com_vtable_readable(punk, 3)) return E_INVALIDARG;
+            void *q = nullptr;
+            HRESULT qhr = E_NOINTERFACE;
+            {
+                tt::AppCall app;
+                qhr = punk->QueryInterface(IID_ITextStoreACP_, &q);
+            }
+            if (qhr == S_OK && q) {
+                acp = (ITextStoreACP_ *)q;
+                if (!com_vtable_readable(acp, 5)) {
+                    if (com_vtable_readable(acp, 3)) {
+                        tt::AppCall app;
+                        acp->Release();
+                    }
+                    return E_INVALIDARG;
+                }
+                acp_sink = new (std::nothrow) AcpSinkImpl();
+                if (!acp_sink) {
+                    tt::AppCall app;
+                    acp->Release();
+                    return E_OUTOFMEMORY;
+                }
+                HRESULT ahr = E_FAIL;
+                {
+                    tt::AppCall app;
+                    ahr = acp->AdviseSink(IID_ITextStoreACPSink_, acp_sink, TS_AS_ALL_SINKS_);
+                }
+                if (ahr < 0) {
+                    acp_sink->Release();
+                    {
+                        tt::AppCall app;
+                        acp->Release();
+                    }
+                    return ahr;
+                }
+            }
+        }
+
+        ContextImpl *ctx = new (std::nothrow) ContextImpl(tidOwner, this, acp, acp_sink);
+        if (!ctx) {
+            if (acp) {
+                if (acp_sink && com_vtable_readable(acp, 5)) {
+                    tt::AppCall app;
+                    acp->UnadviseSink(acp_sink);
+                    acp->Release();
+                } else if (com_vtable_readable(acp, 3)) {
+                    tt::AppCall app;
+                    acp->Release();
+                }
+            }
+            if (acp_sink) acp_sink->Release();
+            return E_OUTOFMEMORY;
+        }
         *ppic = ctx;
         *pecTextStore = punk ? 1 : 0;
         return S_OK;
@@ -2181,11 +2527,16 @@ HRESULT WINAPI ThreadMgrImpl::EnumDocumentMgrs(IEnumTfDocumentMgrs_ **ppEnum)
     return S_OK;
 }
 
-ContextImpl::ContextImpl(TfClientId tidOwner, DocumentMgrImpl *dm)
+ContextImpl::ContextImpl(TfClientId tidOwner, DocumentMgrImpl *dm,
+                         ITextStoreACP_ *text_store, AcpSinkImpl *acp_sink)
     : owner_tid_(tidOwner), dm_(dm),
+      text_store_(text_store), acp_sink_(acp_sink),
       comp_mgr_(new (std::nothrow) CompartmentMgrImpl(false)),
       source_tearoff_(this, &sinks_),
-      comp_tearoff_(this, comp_mgr_)
+      comp_tearoff_(this, comp_mgr_),
+      comp_svc_tearoff_(this),
+      owner_svc_tearoff_(this),
+      insert_tearoff_(this)
 {
     obj_inc();
     if (dm_) {
@@ -2197,6 +2548,7 @@ ContextImpl::ContextImpl(TfClientId tidOwner, DocumentMgrImpl *dm)
 
 ContextImpl::~ContextImpl()
 {
+    unadvise_text_store();
     pthread_mutex_lock(&g_dm_ctx_lock);
     if (dm_) {
         dm_->unregister_ctx_locked(this);
@@ -2314,10 +2666,12 @@ HRESULT WINAPI DocumentMgrImpl::Pop(DWORD dwFlags)
         ThreadMgrImpl *tm = lock_tm();
         if (c0) {
             if (tm) tm->notify_pop_ctx(c0->ptr);
+            if (ContextImpl *ci = find_owned_ctx(c0->ptr)) ci->unadvise_text_store();
             c0.reset();
         }
         if (c1) {
             if (tm) tm->notify_pop_ctx(c1->ptr);
+            if (ContextImpl *ci = find_owned_ctx(c1->ptr)) ci->unadvise_text_store();
             c1.reset();
         }
         if (tm) {
@@ -2341,6 +2695,7 @@ HRESULT WINAPI DocumentMgrImpl::Pop(DWORD dwFlags)
         tm->notify_pop_ctx(popped->ptr);
         tm->Release();
     }
+    if (ContextImpl *ci = find_owned_ctx(popped->ptr)) ci->unadvise_text_store();
     return S_OK;
 }
 

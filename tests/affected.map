@@ -4050,3 +4050,6 @@ tests/wave_1194_uia_com_100.c ^wave_1194_uia_com_100\b
 src/uiautomation.cpp      ^(propsys|winrt_uia_616|wave_856|wave_873|wave_1146_sweep95_re_comctl_uia_ktm_ole|wave_1194_uia_com_100)\b
 src/uia_com_ifaces.inc    ^(propsys|winrt_uia_616|wave_1146_sweep95_re_comctl_uia_ktm_ole|wave_1194_uia_com_100)\b
 src/uia_patterns.inc      ^(propsys|winrt_uia_616|wave_1146_sweep95_re_comctl_uia_ktm_ole|wave_1194_uia_com_100)\b
+# wave_1195: AION 2 UE5 TSF msctf.dll (ITfContextOwnerCompositionServices + ITextStoreACP AdviseSink/UnadviseSink)
+tests/wave_1195_msctf_tsf_aion2.c ^wave_1195_msctf_tsf_aion2\b
+src/msctf.cpp             ^(msctf_scard|wave_1195_msctf_tsf_aion2)\b
