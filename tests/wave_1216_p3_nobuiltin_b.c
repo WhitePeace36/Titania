@@ -161,6 +161,30 @@ static void test_smartcard_csp(const char *dll, const char *expected_name, int h
     CHECK(pDec(prov, sym, 0, TRUE, 0, buf, &blen) && blen == 23 &&
           memcmp(buf, "SmartCardSecretPayload!", 23) == 0, "%s AES decrypt round-trip", dll);
 
+    /* PP_ENUMALGS ERROR_MORE_DATA retry preserves cursor (does not skip entry 0) */
+    {
+        BYTE tiny[4] = {0};
+        DWORD tlen = sizeof(tiny);
+        CHECK(!pGPP(prov, 1 /* PP_ENUMALGS */, tiny, &tlen, 1 /* CRYPT_FIRST */) &&
+              GetLastError() == 234u /* ERROR_MORE_DATA */ && tlen >= 32,
+              "%s PP_ENUMALGS small buf -> ERROR_MORE_DATA", dll);
+        BYTE algbuf[64] = {0};
+        DWORD alen = sizeof(algbuf);
+        CHECK(pGPP(prov, 1 /* PP_ENUMALGS */, algbuf, &alen, 0) &&
+              *(DWORD *)algbuf == 0x0000A400u /* CALG_RSA_KEYX */,
+              "%s PP_ENUMALGS retry preserves entry 0", dll);
+    }
+
+    /* CPImportKey i386 klen overflow (0xFFFFFFF8) cleanly rejected */
+    {
+        BYTE badblob[16] = { 0x08 /* PLAINTEXTKEYBLOB */, 0x02, 0, 0,
+                             0x0E, 0x66, 0, 0, /* CALG_AES_128 */
+                             0xF8, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0 };
+        ULONG_PTR badk = 0;
+        CHECK(!pImp(prov, badblob, sizeof(badblob), 0, 0, &badk) && badk == 0,
+              "%s CPImportKey rejects huge klen wrap", dll);
+    }
+
     /* Export/Import PLAINTEXTKEYBLOB + CPHashSessionKey */
     BYTE pblob[64] = {0};
     DWORD pblen = sizeof(pblob);
@@ -276,6 +300,9 @@ static void test_netcfgx(void)
             WCHAR *holder = NULL;
             CHECK(lk->lpVtbl->IsWriteLocked(lk, &holder) == S_FALSE && holder == NULL, "unlocked initially");
             CHECK(lk->lpVtbl->AcquireWriteLock(lk, 100, L"Wave1216", NULL) == S_OK, "AcquireWriteLock");
+            CHECK(lk->lpVtbl->AcquireWriteLock(lk, 0, L"Other", &holder) == S_FALSE && holder && wcscmp(holder, L"Wave1216") == 0,
+                  "AcquireWriteLock contention returns holder");
+            if (holder) { CoTaskMemFree(holder); holder = NULL; }
             CHECK(lk->lpVtbl->IsWriteLocked(lk, &holder) == S_OK && holder && wcscmp(holder, L"Wave1216") == 0, "IsWriteLocked");
             if (holder) CoTaskMemFree(holder);
             CHECK(nc->lpVtbl->Apply(nc) == S_OK, "Apply with lock");
@@ -544,8 +571,8 @@ static void test_wlanui(void)
 
     typedef DWORD   (WINAPI *fn_Edit)(DWORD, const WCHAR *, const GUID *, HWND, DWORD, void *, DWORD *);
     typedef void    (WINAPI *fn_Free)(void *);
-    typedef HRESULT (WINAPI *fn_Inv)(HWND, const GUID *, const WCHAR *, DWORD);
-    typedef HRESULT (WINAPI *fn_InvXml)(HWND, const WCHAR *, WCHAR **);
+    typedef HRESULT (WINAPI *fn_Inv)(HWND, const GUID *, const WCHAR *, DWORD, DWORD, void *, void *, DWORD *);
+    typedef HRESULT (WINAPI *fn_InvXml)(HWND, const WCHAR *, DWORD, DWORD, const GUID *, void *, void *, void *, WCHAR **, DWORD *);
 
     fn_Edit   pEdit = (fn_Edit)gpa(m, "WlanUIEditProfile");
     fn_Free   pFP   = (fn_Free)gpa(m, "WLFreeProfile");
@@ -559,12 +586,16 @@ static void test_wlanui(void)
     CHECK(pEdit(1, L"CorpWifi", &ifg, NULL, 0, NULL, &reason) == 1168u /* ERROR_NOT_FOUND */ && reason == 0,
           "WlanUIEditProfile non-blocking");
     CHECK(pEdit(0, L"CorpWifi", &ifg, NULL, 0, NULL, NULL) == 87u, "WlanUIEditProfile bad ver");
-    CHECK(pInv(NULL, &ifg, L"CorpWifi", 0) == (HRESULT)0x800704C7, "WLInvokeProfileUI cancelled");
-    CHECK(pInv(NULL, NULL, L"CorpWifi", 0) == E_INVALIDARG, "WLInvokeProfileUI NULL guid");
+    reason = 99;
+    CHECK(pInv(NULL, &ifg, L"CorpWifi", 0, 0, NULL, NULL, &reason) == (HRESULT)0x800704C7 && reason == 0,
+          "WLInvokeProfileUI@32 cancelled");
+    CHECK(pInv(NULL, NULL, L"CorpWifi", 0, 0, NULL, NULL, NULL) == E_INVALIDARG, "WLInvokeProfileUI NULL guid");
 
     WCHAR *out_xml = NULL;
-    CHECK(pXml(NULL, L"profile.xml", &out_xml) == S_OK && out_xml && wcsstr(out_xml, L"profile.xml") != NULL,
-          "WLInvokeProfileUIFromXMLFile");
+    reason = 99;
+    CHECK(pXml(NULL, L"profile.xml", 0, 0, &ifg, NULL, NULL, NULL, &out_xml, &reason) == S_OK &&
+          reason == 0 && out_xml && wcsstr(out_xml, L"profile.xml") != NULL,
+          "WLInvokeProfileUIFromXMLFile@40");
     pFX(out_xml);
     pFP(NULL);
 }

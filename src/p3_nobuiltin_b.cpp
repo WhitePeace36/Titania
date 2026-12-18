@@ -557,7 +557,11 @@ static bool sc_bn_to_le(const BIGNUM *bn, BYTE *out, size_t len)
     return BN_bn2lebinpad(bn, out, (int)len) == (int)len;
 }
 
-static bool sc_finalize_hash(ScHashObj &h)
+static constexpr DWORD kScMaxDataBytes = 64u << 20;
+static constexpr DWORD kScMaxBlobBytes = 1u << 20;
+static constexpr DWORD kScMaxSigBytes  = 65536u;
+
+static bool sc_finalize_hash_locked(ScHashObj &h)
 {
     if (h.finalized) return true;
     if (h.algid == SC_CALG_HMAC) {
@@ -805,7 +809,6 @@ static WINAPI BOOL tt_sc_CPGetProvParam(ULONG_PTR hProv, DWORD dwParam, BYTE *pb
             idx = p->enum_alg_idx;
             if (idx >= sizeof(kScAlgs) / sizeof(kScAlgs[0]))
                 return sc_fail(ERROR_NO_MORE_ITEMS_);
-            if (pbData) p->enum_alg_idx++;
         }
         const ScAlgEntry &e = kScAlgs[idx];
         ScProvEnumAlgs out{};
@@ -814,7 +817,12 @@ static WINAPI BOOL tt_sc_CPGetProvParam(ULONG_PTR hProv, DWORD dwParam, BYTE *pb
         size_t nl = std::min<size_t>(strlen(e.name), sizeof(out.szName) - 1u);
         memcpy(out.szName, e.name, nl);
         out.dwNameLen = (DWORD)(nl + 1u);
-        return sc_copy_param_out(&out, sizeof(out), pbData, pdwDataLen);
+        BOOL ok = sc_copy_param_out(&out, sizeof(out), pbData, pdwDataLen);
+        if (ok && pbData) {
+            tt::ScopedLock lk(g_sc_lock);
+            p->enum_alg_idx = idx + 1u;
+        }
+        return ok;
     }
     case SC_PP_ENUMALGS_EX: {
         size_t idx = 0;
@@ -824,7 +832,6 @@ static WINAPI BOOL tt_sc_CPGetProvParam(ULONG_PTR hProv, DWORD dwParam, BYTE *pb
             idx = p->enum_alg_idx;
             if (idx >= sizeof(kScAlgs) / sizeof(kScAlgs[0]))
                 return sc_fail(ERROR_NO_MORE_ITEMS_);
-            if (pbData) p->enum_alg_idx++;
         }
         const ScAlgEntry &e = kScAlgs[idx];
         ScProvEnumAlgsEx out{};
@@ -839,27 +846,38 @@ static WINAPI BOOL tt_sc_CPGetProvParam(ULONG_PTR hProv, DWORD dwParam, BYTE *pb
         size_t ll = std::min<size_t>(strlen(e.long_name), sizeof(out.szLongName) - 1u);
         memcpy(out.szLongName, e.long_name, ll);
         out.dwLongNameLen = (DWORD)(ll + 1u);
-        return sc_copy_param_out(&out, sizeof(out), pbData, pdwDataLen);
+        BOOL ok = sc_copy_param_out(&out, sizeof(out), pbData, pdwDataLen);
+        if (ok && pbData) {
+            tt::ScopedLock lk(g_sc_lock);
+            p->enum_alg_idx = idx + 1u;
+        }
+        return ok;
     }
     case SC_PP_ENUMCONTAINERS: {
         std::string name;
+        size_t idx = 0;
         std::string prefix = std::to_string(p->spec->id) + ((dwFlags & SC_CRYPT_MACHINE) ? ":M:" : ":U:");
         {
             tt::ScopedLock lk(g_sc_lock);
             if (dwFlags & SC_CRYPT_FIRST) p->enum_cont_idx = 0;
+            idx = p->enum_cont_idx;
             size_t seen = 0;
             for (const auto &kv : g_sc_containers) {
                 if (kv.first.compare(0, prefix.size(), prefix) != 0) continue;
-                if (seen == p->enum_cont_idx) {
+                if (seen == idx) {
                     name = kv.first.substr(prefix.size());
                     break;
                 }
                 seen++;
             }
             if (name.empty()) return sc_fail(ERROR_NO_MORE_ITEMS_);
-            if (pbData) p->enum_cont_idx++;
         }
-        return sc_copy_param_out(name.c_str(), (DWORD)name.size() + 1u, pbData, pdwDataLen);
+        BOOL ok = sc_copy_param_out(name.c_str(), (DWORD)name.size() + 1u, pbData, pdwDataLen);
+        if (ok && pbData) {
+            tt::ScopedLock lk(g_sc_lock);
+            p->enum_cont_idx = idx + 1u;
+        }
+        return ok;
     }
     default:
         return sc_fail(SC_NTE_BAD_TYPE);
@@ -995,7 +1013,7 @@ static WINAPI BOOL tt_sc_CPGetUserKey(ULONG_PTR hProv, DWORD dwKeySpec, ULONG_PT
     if (dwKeySpec != SC_AT_KEYEXCHANGE && dwKeySpec != SC_AT_SIGNATURE)
         return sc_fail(SC_NTE_BAD_KEY);
 
-    std::shared_ptr<ScKeyObj> src;
+    ULONG_PTR kh = 0;
     {
         tt::ScopedLock lk(g_sc_lock);
         std::shared_ptr<ScContainer> cont = p->ephemeral_cont;
@@ -1004,15 +1022,12 @@ static WINAPI BOOL tt_sc_CPGetUserKey(ULONG_PTR hProv, DWORD dwKeySpec, ULONG_PT
             auto it = g_sc_containers.find(ck);
             if (it != g_sc_containers.end()) cont = it->second;
         }
+        std::shared_ptr<ScKeyObj> src;
         if (cont) src = (dwKeySpec == SC_AT_SIGNATURE) ? cont->sign : cont->keyx;
-    }
-    if (!src) return sc_fail(SC_NTE_NO_KEY);
-    auto dup = src->clone();
-    if (!dup) return sc_fail(ERROR_OUTOFMEMORY_);
-    dup->prov_handle = hProv;
-    ULONG_PTR kh = 0;
-    {
-        tt::ScopedLock lk(g_sc_lock);
+        if (!src) return sc_fail(SC_NTE_NO_KEY);
+        auto dup = src->clone();
+        if (!dup) return sc_fail(ERROR_OUTOFMEMORY_);
+        dup->prov_handle = hProv;
         kh = g_sc_next_handle++;
         g_sc_keys[kh] = dup;
     }
@@ -1038,20 +1053,27 @@ static WINAPI BOOL tt_sc_CPDeriveKey(ULONG_PTR hProv, DWORD Algid, ULONG_PTR hHa
         nbytes = bits / 8u;
     }
 
-    if (!sc_finalize_hash(*h)) return sc_fail(SC_NTE_FAIL);
+    std::vector<BYTE> digest_copy;
+    DWORD hash_algid = 0;
+    {
+        tt::ScopedLock lk(g_sc_lock);
+        if (!sc_finalize_hash_locked(*h)) return sc_fail(SC_NTE_FAIL);
+        digest_copy = h->digest;
+        hash_algid = h->algid;
+    }
     std::vector<BYTE> derived;
-    if (h->digest.size() >= nbytes) {
-        derived.assign(h->digest.begin(), h->digest.begin() + nbytes);
+    if (digest_copy.size() >= nbytes) {
+        derived.assign(digest_copy.begin(), digest_copy.begin() + nbytes);
     } else {
         /* Microsoft CryptDeriveKey XOR-0x36/0x5C expansion */
-        const EVP_MD *md = sc_evp_md(h->algid);
+        const EVP_MD *md = sc_evp_md(hash_algid);
         if (!md) md = EVP_sha1();
         BYTE b1[64], b2[64], d1[EVP_MAX_MD_SIZE], d2[EVP_MAX_MD_SIZE];
         memset(b1, 0x36, sizeof(b1));
         memset(b2, 0x5C, sizeof(b2));
-        for (size_t i = 0; i < std::min<size_t>(h->digest.size(), 64u); i++) {
-            b1[i] ^= h->digest[i];
-            b2[i] ^= h->digest[i];
+        for (size_t i = 0; i < std::min<size_t>(digest_copy.size(), 64u); i++) {
+            b1[i] ^= digest_copy[i];
+            b2[i] ^= digest_copy[i];
         }
         unsigned int l1 = 0, l2 = 0;
         if (!EVP_Digest(b1, 64, d1, &l1, md, nullptr) ||
@@ -1103,13 +1125,14 @@ static WINAPI BOOL tt_sc_CPDuplicateKey(ULONG_PTR hProv, ULONG_PTR hKey, DWORD *
     if (pdwReserved || dwFlags) return sc_fail(ERROR_INVALID_PARAM_);
     if (!phKey || !tt_mem_writable(phKey, sizeof(ULONG_PTR)))
         return sc_fail(ERROR_INVALID_PARAM_);
-    auto k = sc_get_key(hProv, hKey);
-    if (!k) return sc_fail(SC_NTE_BAD_KEY);
-    auto dup = k->clone();
-    if (!dup) return sc_fail(ERROR_OUTOFMEMORY_);
     ULONG_PTR kh = 0;
     {
         tt::ScopedLock lk(g_sc_lock);
+        if (g_sc_provs.find(hProv) == g_sc_provs.end()) return sc_fail(SC_NTE_BAD_KEY);
+        auto it = g_sc_keys.find(hKey);
+        if (it == g_sc_keys.end() || it->second->prov_handle != hProv) return sc_fail(SC_NTE_BAD_KEY);
+        auto dup = it->second->clone();
+        if (!dup) return sc_fail(ERROR_OUTOFMEMORY_);
         kh = g_sc_next_handle++;
         g_sc_keys[kh] = dup;
     }
@@ -1123,41 +1146,40 @@ static WINAPI BOOL tt_sc_CPGetKeyParam(ULONG_PTR hProv, ULONG_PTR hKey, DWORD dw
     auto k = sc_get_key(hProv, hKey);
     if (!k) return sc_fail(SC_NTE_BAD_KEY);
 
+    DWORD v = 0;
+    std::vector<BYTE> vec;
     switch (dwParam) {
     case SC_KP_ALGID:
-        return sc_copy_param_out(&k->algid, sizeof(DWORD), pbData, pdwDataLen);
-    case SC_KP_BLOCKLEN: {
-        DWORD bl = k->is_rsa() ? (DWORD)EVP_PKEY_get_bits(k->pkey) : (sc_block_bytes(k->algid) * 8u);
-        return sc_copy_param_out(&bl, sizeof(DWORD), pbData, pdwDataLen);
-    }
-    case SC_KP_KEYLEN: {
-        DWORD kl = k->is_rsa() ? (DWORD)EVP_PKEY_get_bits(k->pkey) : ((DWORD)k->key_bytes.size() * 8u);
-        return sc_copy_param_out(&kl, sizeof(DWORD), pbData, pdwDataLen);
-    }
+        v = k->algid;
+        return sc_copy_param_out(&v, sizeof(DWORD), pbData, pdwDataLen);
+    case SC_KP_BLOCKLEN:
+        v = k->is_rsa() ? (DWORD)EVP_PKEY_get_bits(k->pkey) : (sc_block_bytes(k->algid) * 8u);
+        return sc_copy_param_out(&v, sizeof(DWORD), pbData, pdwDataLen);
+    case SC_KP_KEYLEN:
+        v = k->is_rsa() ? (DWORD)EVP_PKEY_get_bits(k->pkey) : ((DWORD)k->key_bytes.size() * 8u);
+        return sc_copy_param_out(&v, sizeof(DWORD), pbData, pdwDataLen);
     case SC_KP_EFF_KEYLEN:
-        return sc_copy_param_out(&k->eff_keylen, sizeof(DWORD), pbData, pdwDataLen);
+        { tt::ScopedLock lk(g_sc_lock); v = k->eff_keylen; }
+        return sc_copy_param_out(&v, sizeof(DWORD), pbData, pdwDataLen);
     case SC_KP_MODE:
-        return sc_copy_param_out(&k->mode, sizeof(DWORD), pbData, pdwDataLen);
+        { tt::ScopedLock lk(g_sc_lock); v = k->mode; }
+        return sc_copy_param_out(&v, sizeof(DWORD), pbData, pdwDataLen);
     case SC_KP_PADDING:
-        return sc_copy_param_out(&k->padding, sizeof(DWORD), pbData, pdwDataLen);
+        { tt::ScopedLock lk(g_sc_lock); v = k->padding; }
+        return sc_copy_param_out(&v, sizeof(DWORD), pbData, pdwDataLen);
     case SC_KP_PERMISSIONS:
-        return sc_copy_param_out(&k->permissions, sizeof(DWORD), pbData, pdwDataLen);
-    case SC_KP_IV: {
-        std::vector<BYTE> iv_copy;
-        { tt::ScopedLock lk(g_sc_lock); iv_copy = k->iv; }
-        return sc_copy_param_out(iv_copy.data(), (DWORD)iv_copy.size(), pbData, pdwDataLen);
-    }
-    case SC_KP_SALT: {
-        std::vector<BYTE> salt_copy;
-        { tt::ScopedLock lk(g_sc_lock); salt_copy = k->salt; }
-        return sc_copy_param_out(salt_copy.data(), (DWORD)salt_copy.size(), pbData, pdwDataLen);
-    }
-    case SC_KP_CERTIFICATE: {
-        std::vector<BYTE> cert_copy;
-        { tt::ScopedLock lk(g_sc_lock); cert_copy = k->cert; }
-        if (cert_copy.empty()) return sc_fail(SC_NTE_NOT_FOUND_);
-        return sc_copy_param_out(cert_copy.data(), (DWORD)cert_copy.size(), pbData, pdwDataLen);
-    }
+        { tt::ScopedLock lk(g_sc_lock); v = k->permissions; }
+        return sc_copy_param_out(&v, sizeof(DWORD), pbData, pdwDataLen);
+    case SC_KP_IV:
+        { tt::ScopedLock lk(g_sc_lock); vec = k->iv; }
+        return sc_copy_param_out(vec.data(), (DWORD)vec.size(), pbData, pdwDataLen);
+    case SC_KP_SALT:
+        { tt::ScopedLock lk(g_sc_lock); vec = k->salt; }
+        return sc_copy_param_out(vec.data(), (DWORD)vec.size(), pbData, pdwDataLen);
+    case SC_KP_CERTIFICATE:
+        { tt::ScopedLock lk(g_sc_lock); vec = k->cert; }
+        if (vec.empty()) return sc_fail(SC_NTE_NOT_FOUND_);
+        return sc_copy_param_out(vec.data(), (DWORD)vec.size(), pbData, pdwDataLen);
     default:
         return sc_fail(SC_NTE_BAD_TYPE);
     }
@@ -1343,7 +1365,8 @@ static WINAPI BOOL tt_sc_CPImportKey(ULONG_PTR hProv, const BYTE *pbData, DWORD 
     if (!p) return sc_fail(SC_NTE_BAD_UID);
     if (!phKey || !tt_mem_writable(phKey, sizeof(ULONG_PTR)))
         return sc_fail(ERROR_INVALID_PARAM_);
-    if (!pbData || dwDataLen < sizeof(ScPublicKeyStruc) || !tt_mem_readable(pbData, dwDataLen))
+    if (!pbData || dwDataLen < sizeof(ScPublicKeyStruc) || dwDataLen > kScMaxBlobBytes ||
+        !tt_mem_readable(pbData, dwDataLen))
         return sc_fail(SC_NTE_BAD_DATA);
 
     std::vector<BYTE> buf(dwDataLen);
@@ -1362,7 +1385,7 @@ static WINAPI BOOL tt_sc_CPImportKey(ULONG_PTR hProv, const BYTE *pbData, DWORD 
         if (dwDataLen < sizeof(hdr) + sizeof(DWORD)) return sc_fail(SC_NTE_BAD_DATA);
         DWORD klen = 0;
         memcpy(&klen, buf.data() + sizeof(hdr), sizeof(DWORD));
-        if (klen == 0 || dwDataLen < sizeof(hdr) + sizeof(DWORD) + klen)
+        if (klen == 0 || klen > dwDataLen - (sizeof(hdr) + sizeof(DWORD)))
             return sc_fail(SC_NTE_BAD_DATA);
         k->key_bytes.assign(buf.begin() + sizeof(hdr) + sizeof(DWORD),
                             buf.begin() + sizeof(hdr) + sizeof(DWORD) + klen);
@@ -1461,7 +1484,7 @@ static WINAPI BOOL tt_sc_CPImportKey(ULONG_PTR hProv, const BYTE *pbData, DWORD 
     return TRUE;
 }
 
-static BOOL sc_hash_data_internal(ScHashObj &h, const BYTE *data, DWORD len)
+static BOOL sc_hash_data_locked(ScHashObj &h, const BYTE *data, DWORD len)
 {
     if (h.finalized) return sc_fail(SC_NTE_BAD_HASH_STATE);
     if (!len) return TRUE;
@@ -1476,6 +1499,12 @@ static BOOL sc_hash_data_internal(ScHashObj &h, const BYTE *data, DWORD len)
     if (!h.ctx || EVP_DigestUpdate(h.ctx, data, len) != 1)
         return sc_fail(SC_NTE_FAIL);
     return TRUE;
+}
+
+static BOOL sc_hash_data_sync(ScHashObj &h, const BYTE *data, DWORD len)
+{
+    tt::ScopedLock lk(g_sc_lock);
+    return sc_hash_data_locked(h, data, len);
 }
 
 static WINAPI BOOL tt_sc_CPEncrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hHash, BOOL Final,
@@ -1511,7 +1540,7 @@ static WINAPI BOOL tt_sc_CPEncrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hH
         if (!tt_mem_writable(pbData, mod_bytes)) return sc_fail(ERROR_INVALID_PARAM_);
         std::vector<BYTE> plain(in_len);
         if (in_len) memcpy(plain.data(), pbData, in_len);
-        if (h && !sc_hash_data_internal(*h, plain.data(), in_len)) return FALSE;
+        if (h && !sc_hash_data_sync(*h, plain.data(), in_len)) return FALSE;
         EVP_PKEY_CTX *ectx = EVP_PKEY_CTX_new(k->pkey, nullptr);
         if (!ectx) return sc_fail(SC_NTE_FAIL);
         size_t out_len = mod_bytes;
@@ -1537,7 +1566,7 @@ static WINAPI BOOL tt_sc_CPEncrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hH
             if (dwBufLen < in_len) return sc_fail(ERROR_MORE_DATA_);
             std::vector<BYTE> tmp(in_len);
             memcpy(tmp.data(), pbData, in_len);
-            if (h && !sc_hash_data_internal(*h, tmp.data(), in_len)) return FALSE;
+            if (h && !sc_hash_data_sync(*h, tmp.data(), in_len)) return FALSE;
             {
                 tt::ScopedLock lk(g_sc_lock);
                 sc_rc4_crypt(*k, tmp.data(), in_len, Final != FALSE);
@@ -1564,16 +1593,17 @@ static WINAPI BOOL tt_sc_CPEncrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hH
 
     std::vector<BYTE> plain(in_len);
     if (in_len) memcpy(plain.data(), pbData, in_len);
-    if (h && !sc_hash_data_internal(*h, plain.data(), in_len)) return FALSE;
+    if (h && !sc_hash_data_sync(*h, plain.data(), in_len)) return FALSE;
 
-    EVP_CIPHER *ciph = sc_fetch_cipher(k->algid, k->mode);
+    DWORD mode_local = 1u;
+    std::vector<BYTE> iv_local;
+    { tt::ScopedLock lk(g_sc_lock); mode_local = k->mode; iv_local = k->iv; }
+    if (iv_local.size() < bl) iv_local.resize(bl, 0);
+
+    EVP_CIPHER *ciph = sc_fetch_cipher(k->algid, mode_local);
     if (!ciph) return sc_fail(SC_NTE_BAD_ALGID);
     EVP_CIPHER_CTX *cctx = EVP_CIPHER_CTX_new();
     if (!cctx) { EVP_CIPHER_free(ciph); return sc_fail(SC_NTE_FAIL); }
-
-    std::vector<BYTE> iv_local;
-    { tt::ScopedLock lk(g_sc_lock); iv_local = k->iv; }
-    if (iv_local.size() < bl) iv_local.resize(bl, 0);
 
     std::vector<BYTE> out(req + bl);
     int out1 = 0, out2 = 0;
@@ -1635,7 +1665,7 @@ static WINAPI BOOL tt_sc_CPDecrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hH
         DWORD dl = (DWORD)out_len;
         if (dl) memcpy(pbData, out.data(), dl);
         memcpy(pdwDataLen, &dl, sizeof(DWORD));
-        if (h && !sc_hash_data_internal(*h, out.data(), dl)) return FALSE;
+        if (h && !sc_hash_data_sync(*h, out.data(), dl)) return FALSE;
         return TRUE;
     }
 
@@ -1648,7 +1678,7 @@ static WINAPI BOOL tt_sc_CPDecrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hH
                 sc_rc4_crypt(*k, tmp.data(), in_len, Final != FALSE);
             }
             memcpy(pbData, tmp.data(), in_len);
-            if (h && !sc_hash_data_internal(*h, tmp.data(), in_len)) return FALSE;
+            if (h && !sc_hash_data_sync(*h, tmp.data(), in_len)) return FALSE;
         }
         return TRUE;
     }
@@ -1660,14 +1690,15 @@ static WINAPI BOOL tt_sc_CPDecrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hH
     std::vector<BYTE> enc(in_len);
     memcpy(enc.data(), pbData, in_len);
 
-    EVP_CIPHER *ciph = sc_fetch_cipher(k->algid, k->mode);
+    DWORD mode_local = 1u;
+    std::vector<BYTE> iv_local;
+    { tt::ScopedLock lk(g_sc_lock); mode_local = k->mode; iv_local = k->iv; }
+    if (iv_local.size() < bl) iv_local.resize(bl, 0);
+
+    EVP_CIPHER *ciph = sc_fetch_cipher(k->algid, mode_local);
     if (!ciph) return sc_fail(SC_NTE_BAD_ALGID);
     EVP_CIPHER_CTX *cctx = EVP_CIPHER_CTX_new();
     if (!cctx) { EVP_CIPHER_free(ciph); return sc_fail(SC_NTE_FAIL); }
-
-    std::vector<BYTE> iv_local;
-    { tt::ScopedLock lk(g_sc_lock); iv_local = k->iv; }
-    if (iv_local.size() < bl) iv_local.resize(bl, 0);
 
     std::vector<BYTE> out(in_len + bl);
     int out1 = 0, out2 = 0;
@@ -1685,7 +1716,7 @@ static WINAPI BOOL tt_sc_CPDecrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hH
     DWORD total = (DWORD)(out1 + out2);
     if (total) memcpy(pbData, out.data(), total);
     memcpy(pdwDataLen, &total, sizeof(DWORD));
-    if (h && !sc_hash_data_internal(*h, out.data(), total)) return FALSE;
+    if (h && !sc_hash_data_sync(*h, out.data(), total)) return FALSE;
     return TRUE;
 }
 
@@ -1731,12 +1762,13 @@ static WINAPI BOOL tt_sc_CPHashData(ULONG_PTR hProv, ULONG_PTR hHash, const BYTE
     if (dwFlags) return sc_fail(SC_NTE_BAD_FLAGS);
     auto h = sc_get_hash(hProv, hHash);
     if (!h) return sc_fail(SC_NTE_BAD_HASH);
-    if (dwDataLen == 0) return h->finalized ? sc_fail(SC_NTE_BAD_HASH_STATE) : TRUE;
+    if (dwDataLen > kScMaxDataBytes) return sc_fail(ERROR_INVALID_PARAM_);
+    if (dwDataLen == 0) return sc_hash_data_sync(*h, nullptr, 0);
     if (!pbData || !tt_mem_readable(pbData, dwDataLen))
         return sc_fail(ERROR_INVALID_PARAM_);
     std::vector<BYTE> tmp(dwDataLen);
     memcpy(tmp.data(), pbData, dwDataLen);
-    return sc_hash_data_internal(*h, tmp.data(), dwDataLen);
+    return sc_hash_data_sync(*h, tmp.data(), dwDataLen);
 }
 
 static WINAPI BOOL tt_sc_CPHashSessionKey(ULONG_PTR hProv, ULONG_PTR hHash, ULONG_PTR hKey, DWORD dwFlags)
@@ -1746,7 +1778,7 @@ static WINAPI BOOL tt_sc_CPHashSessionKey(ULONG_PTR hProv, ULONG_PTR hHash, ULON
     if (!h) return sc_fail(SC_NTE_BAD_HASH);
     auto k = sc_get_key(hProv, hKey);
     if (!k || k->is_rsa()) return sc_fail(SC_NTE_BAD_KEY);
-    return sc_hash_data_internal(*h, k->key_bytes.data(), (DWORD)k->key_bytes.size());
+    return sc_hash_data_sync(*h, k->key_bytes.data(), (DWORD)k->key_bytes.size());
 }
 
 static WINAPI BOOL tt_sc_CPGetHashParam(ULONG_PTR hProv, ULONG_PTR hHash, DWORD dwParam, BYTE *pbData, DWORD *pdwDataLen, DWORD dwFlags)
@@ -1756,15 +1788,26 @@ static WINAPI BOOL tt_sc_CPGetHashParam(ULONG_PTR hProv, ULONG_PTR hHash, DWORD 
     if (!h) return sc_fail(SC_NTE_BAD_HASH);
 
     switch (dwParam) {
-    case SC_HP_ALGID:
-        return sc_copy_param_out(&h->algid, sizeof(DWORD), pbData, pdwDataLen);
+    case SC_HP_ALGID: {
+        DWORD aid = h->algid;
+        return sc_copy_param_out(&aid, sizeof(DWORD), pbData, pdwDataLen);
+    }
     case SC_HP_HASHSIZE: {
-        DWORD sz = (h->algid == SC_CALG_HMAC) ? sc_hash_size(h->hmac_algid) : sc_hash_size(h->algid);
+        DWORD sz = 0;
+        {
+            tt::ScopedLock lk(g_sc_lock);
+            sz = (h->algid == SC_CALG_HMAC) ? sc_hash_size(h->hmac_algid) : sc_hash_size(h->algid);
+        }
         return sc_copy_param_out(&sz, sizeof(DWORD), pbData, pdwDataLen);
     }
     case SC_HP_HASHVAL: {
-        if (!sc_finalize_hash(*h)) return sc_fail(SC_NTE_FAIL);
-        return sc_copy_param_out(h->digest.data(), (DWORD)h->digest.size(), pbData, pdwDataLen);
+        std::vector<BYTE> dig;
+        {
+            tt::ScopedLock lk(g_sc_lock);
+            if (!sc_finalize_hash_locked(*h)) return sc_fail(SC_NTE_FAIL);
+            dig = h->digest;
+        }
+        return sc_copy_param_out(dig.data(), (DWORD)dig.size(), pbData, pdwDataLen);
     }
     default:
         return sc_fail(SC_NTE_BAD_TYPE);
@@ -1779,10 +1822,16 @@ static WINAPI BOOL tt_sc_CPSetHashParam(ULONG_PTR hProv, ULONG_PTR hHash, DWORD 
     if (!pbData) return sc_fail(ERROR_INVALID_PARAM_);
 
     if (dwParam == SC_HP_HASHVAL) {
-        DWORD sz = (h->algid == SC_CALG_HMAC) ? sc_hash_size(h->hmac_algid) : sc_hash_size(h->algid);
+        DWORD sz = 0;
+        {
+            tt::ScopedLock lk(g_sc_lock);
+            sz = (h->algid == SC_CALG_HMAC) ? sc_hash_size(h->hmac_algid) : sc_hash_size(h->algid);
+        }
         if (!sz || !tt_mem_readable(pbData, sz)) return sc_fail(ERROR_INVALID_PARAM_);
-        h->digest.resize(sz);
-        memcpy(h->digest.data(), pbData, sz);
+        std::vector<BYTE> d_in(sz);
+        memcpy(d_in.data(), pbData, sz);
+        tt::ScopedLock lk(g_sc_lock);
+        h->digest = std::move(d_in);
         h->finalized = true;
         return TRUE;
     }
@@ -1792,6 +1841,7 @@ static WINAPI BOOL tt_sc_CPSetHashParam(ULONG_PTR hProv, ULONG_PTR hHash, DWORD 
         ScHmacInfo info{};
         memcpy(&info, pbData, sizeof(info));
         if (!sc_evp_md(info.HashAlgid)) return sc_fail(SC_NTE_BAD_ALGID);
+        tt::ScopedLock lk(g_sc_lock);
         h->hmac_algid = info.HashAlgid;
         return TRUE;
     }
@@ -1813,27 +1863,28 @@ static WINAPI BOOL tt_sc_CPDuplicateHash(ULONG_PTR hProv, ULONG_PTR hHash, DWORD
     if (pdwReserved || dwFlags) return sc_fail(ERROR_INVALID_PARAM_);
     if (!phHash || !tt_mem_writable(phHash, sizeof(ULONG_PTR)))
         return sc_fail(ERROR_INVALID_PARAM_);
-    auto h = sc_get_hash(hProv, hHash);
-    if (!h) return sc_fail(SC_NTE_BAD_HASH);
-
-    auto dup = std::shared_ptr<ScHashObj>(new (std::nothrow) ScHashObj());
-    if (!dup) return sc_fail(ERROR_OUTOFMEMORY_);
-    dup->prov_handle = hProv;
-    dup->algid = h->algid;
-    dup->hmac_algid = h->hmac_algid;
-    dup->hmac_key = h->hmac_key;
-    dup->hmac_data = h->hmac_data;
-    dup->finalized = h->finalized;
-    dup->digest = h->digest;
-    if (h->ctx) {
-        dup->ctx = EVP_MD_CTX_new();
-        if (!dup->ctx || EVP_MD_CTX_copy_ex(dup->ctx, h->ctx) != 1)
-            return sc_fail(SC_NTE_FAIL);
-    }
 
     ULONG_PTR hh = 0;
     {
         tt::ScopedLock lk(g_sc_lock);
+        if (g_sc_provs.find(hProv) == g_sc_provs.end()) return sc_fail(SC_NTE_BAD_HASH);
+        auto it = g_sc_hashes.find(hHash);
+        if (it == g_sc_hashes.end() || it->second->prov_handle != hProv) return sc_fail(SC_NTE_BAD_HASH);
+        auto &h = it->second;
+        auto dup = std::shared_ptr<ScHashObj>(new (std::nothrow) ScHashObj());
+        if (!dup) return sc_fail(ERROR_OUTOFMEMORY_);
+        dup->prov_handle = hProv;
+        dup->algid = h->algid;
+        dup->hmac_algid = h->hmac_algid;
+        dup->hmac_key = h->hmac_key;
+        dup->hmac_data = h->hmac_data;
+        dup->finalized = h->finalized;
+        dup->digest = h->digest;
+        if (h->ctx) {
+            dup->ctx = EVP_MD_CTX_new();
+            if (!dup->ctx || EVP_MD_CTX_copy_ex(dup->ctx, h->ctx) != 1)
+                return sc_fail(SC_NTE_FAIL);
+        }
         hh = g_sc_next_handle++;
         g_sc_hashes[hh] = dup;
     }
@@ -1856,6 +1907,8 @@ static WINAPI BOOL tt_sc_CPSignHash(ULONG_PTR hProv, ULONG_PTR hHash, DWORD dwKe
         return sc_fail(SC_NTE_BAD_KEY);
 
     std::shared_ptr<ScKeyObj> k;
+    std::vector<BYTE> digest_copy;
+    DWORD hash_algid = 0;
     {
         tt::ScopedLock lk(g_sc_lock);
         std::shared_ptr<ScContainer> cont = p->ephemeral_cont;
@@ -1865,11 +1918,13 @@ static WINAPI BOOL tt_sc_CPSignHash(ULONG_PTR hProv, ULONG_PTR hHash, DWORD dwKe
             if (it != g_sc_containers.end()) cont = it->second;
         }
         if (cont) k = (dwKeySpec == SC_AT_SIGNATURE) ? cont->sign : cont->keyx;
+        if (!k || !k->pkey) return sc_fail(SC_NTE_NO_KEY);
+        if (!sc_finalize_hash_locked(*h)) return sc_fail(SC_NTE_FAIL);
+        digest_copy = h->digest;
+        hash_algid = h->algid;
     }
-    if (!k || !k->pkey) return sc_fail(SC_NTE_NO_KEY);
-    if (!sc_finalize_hash(*h)) return sc_fail(SC_NTE_FAIL);
 
-    const EVP_MD *md = sc_evp_md(h->algid);
+    const EVP_MD *md = sc_evp_md(hash_algid);
     if (!md) return sc_fail(SC_NTE_BAD_ALGID);
 
     DWORD mod_bytes = (DWORD)EVP_PKEY_get_size(k->pkey);
@@ -1892,7 +1947,7 @@ static WINAPI BOOL tt_sc_CPSignHash(ULONG_PTR hProv, ULONG_PTR hHash, DWORD dwKe
     bool ok = EVP_PKEY_sign_init(sctx) > 0 &&
               EVP_PKEY_CTX_set_rsa_padding(sctx, RSA_PKCS1_PADDING) > 0 &&
               EVP_PKEY_CTX_set_signature_md(sctx, md) > 0 &&
-              EVP_PKEY_sign(sctx, sig.data(), &sig_len, h->digest.data(), h->digest.size()) > 0;
+              EVP_PKEY_sign(sctx, sig.data(), &sig_len, digest_copy.data(), digest_copy.size()) > 0;
     EVP_PKEY_CTX_free(sctx);
     if (!ok) return sc_fail(SC_NTE_FAIL);
     sig.resize(sig_len);
@@ -1912,10 +1967,18 @@ static WINAPI BOOL tt_sc_CPVerifySignature(ULONG_PTR hProv, ULONG_PTR hHash, con
     if (!h) return sc_fail(SC_NTE_BAD_HASH);
     auto k = sc_get_key(hProv, hPubKey);
     if (!k || !k->is_rsa() || !k->pkey) return sc_fail(SC_NTE_BAD_KEY);
+    if (dwSigLen > kScMaxSigBytes) return sc_fail(SC_NTE_BAD_LEN);
     if (!pbSignature || !dwSigLen || !tt_mem_readable(pbSignature, dwSigLen))
         return sc_fail(ERROR_INVALID_PARAM_);
-    if (!sc_finalize_hash(*h)) return sc_fail(SC_NTE_FAIL);
-    const EVP_MD *md = sc_evp_md(h->algid);
+    std::vector<BYTE> digest_copy;
+    DWORD hash_algid = 0;
+    {
+        tt::ScopedLock lk(g_sc_lock);
+        if (!sc_finalize_hash_locked(*h)) return sc_fail(SC_NTE_FAIL);
+        digest_copy = h->digest;
+        hash_algid = h->algid;
+    }
+    const EVP_MD *md = sc_evp_md(hash_algid);
     if (!md) return sc_fail(SC_NTE_BAD_ALGID);
 
     std::vector<BYTE> sig(dwSigLen);
@@ -1927,7 +1990,7 @@ static WINAPI BOOL tt_sc_CPVerifySignature(ULONG_PTR hProv, ULONG_PTR hHash, con
     bool ok = EVP_PKEY_verify_init(vctx) > 0 &&
               EVP_PKEY_CTX_set_rsa_padding(vctx, RSA_PKCS1_PADDING) > 0 &&
               EVP_PKEY_CTX_set_signature_md(vctx, md) > 0 &&
-              EVP_PKEY_verify(vctx, sig.data(), sig.size(), h->digest.data(), h->digest.size()) == 1;
+              EVP_PKEY_verify(vctx, sig.data(), sig.size(), digest_copy.data(), digest_copy.size()) == 1;
     EVP_PKEY_CTX_free(vctx);
     return ok ? TRUE : sc_fail(SC_NTE_BAD_SIGNATURE);
 }
@@ -2050,6 +2113,7 @@ class NetCfgComponentImpl final : public tt::Com<NetCfgComponentImpl, INetCfgCom
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
 public:
     explicit NetCfgComponentImpl(const NetCfgCompData &d) : data_(d) {}
+    ~NetCfgComponentImpl() { pthread_mutex_destroy(&mu_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         return qi(iid, out, { &IID_INetCfgComponent_ });
@@ -2159,6 +2223,7 @@ class EnumNetCfgComponentImpl final : public tt::Com<EnumNetCfgComponentImpl, IE
 public:
     EnumNetCfgComponentImpl(std::vector<NetCfgCompData> items, size_t pos = 0)
         : items_(std::move(items)), pos_(pos) {}
+    ~EnumNetCfgComponentImpl() { pthread_mutex_destroy(&mu_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         return qi(iid, out, { &IID_IEnumNetCfgComponent_ });
@@ -2239,13 +2304,26 @@ class NetCfgImpl final : public tt::Com<NetCfgImpl, INetCfg_> {
             }
             std::u16string d;
             if (desc && !read_guest_wstr(desc, &d, 512u)) return E_INVALIDARG;
-            tt::ScopedLock lk(owner_->mu_);
-            if (owner_->write_locked_) {
-                if (ppHolder) *ppHolder = alloc_co_u16(owner_->lock_desc_);
+            bool already = false;
+            std::u16string holder_copy;
+            {
+                tt::ScopedLock lk(owner_->mu_);
+                if (owner_->write_locked_) {
+                    already = true;
+                    holder_copy = owner_->lock_desc_;
+                } else {
+                    owner_->write_locked_ = true;
+                    owner_->lock_desc_ = d.empty() ? u"TitaniaNetCfgClient" : d;
+                }
+            }
+            if (already) {
+                if (ppHolder) {
+                    WCHAR *h = alloc_co_u16(holder_copy);
+                    if (!h) return E_OUTOFMEMORY;
+                    *ppHolder = h;
+                }
                 return S_FALSE;
             }
-            owner_->write_locked_ = true;
-            owner_->lock_desc_ = d.empty() ? u"TitaniaNetCfgClient" : d;
             return S_OK;
         }
         HRESULT WINAPI ReleaseWriteLock() override
@@ -2269,7 +2347,11 @@ class NetCfgImpl final : public tt::Com<NetCfgImpl, INetCfg_> {
                 locked = owner_->write_locked_;
                 d = owner_->lock_desc_;
             }
-            if (locked && ppHolder) *ppHolder = alloc_co_u16(d);
+            if (locked && ppHolder) {
+                WCHAR *h = alloc_co_u16(d);
+                if (!h) return E_OUTOFMEMORY;
+                *ppHolder = h;
+            }
             return locked ? S_OK : S_FALSE;
         }
     };
@@ -2279,6 +2361,7 @@ class NetCfgImpl final : public tt::Com<NetCfgImpl, INetCfg_> {
     std::u16string lock_desc_;
     LockTearOff lock_iface_{ this };
 public:
+    ~NetCfgImpl() { pthread_mutex_destroy(&mu_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
@@ -2528,8 +2611,9 @@ static WINAPI HRESULT tt_RasCountBindings(INetCfg_ *pnc, DWORD *pcBindings)
 {
     if (pnc && !tt_mem_readable(pnc, sizeof(void *))) return E_INVALIDARG;
     if (!pcBindings || !tt_mem_writable(pcBindings, sizeof(DWORD))) return E_POINTER;
-    tt::ScopedLock lk(g_netcfg_lock);
-    *pcBindings = g_netcfg_ras_bindings;
+    DWORD cnt = 0;
+    { tt::ScopedLock lk(g_netcfg_lock); cnt = g_netcfg_ras_bindings; }
+    *pcBindings = cnt;
     return S_OK;
 }
 
@@ -2906,8 +2990,9 @@ static WINAPI DWORD tt_GeneralizeForImaging(void)
 static WINAPI HRESULT tt_GetEngineStatusInfo(DWORD *pdwStatusInfo)
 {
     if (!pdwStatusInfo || !tt_mem_writable(pdwStatusInfo, sizeof(DWORD))) return E_POINTER;
-    tt::ScopedLock lk(g_wu_lock);
-    *pdwStatusInfo = g_wu_state.service_state;
+    DWORD st = 0;
+    { tt::ScopedLock lk(g_wu_lock); st = g_wu_state.service_state; }
+    *pdwStatusInfo = st;
     return S_OK;
 }
 
@@ -3104,18 +3189,21 @@ static WINAPI void tt_DXDitherArray(const DXDitherDesc *pDesc)
 
 static WINAPI void tt_DXLinearInterpolateArray(const DXSample *pSrc, DXLiMapInfo *pInfo, DXSample *pDest, ULONG nCount)
 {
-    if (!pSrc || !pInfo || !pDest || !nCount) return;
+    if (!pSrc || !pInfo || !pDest || !nCount || nCount > (16u << 20)) return;
     size_t dst_bytes = 0, info_bytes = 0;
     if (!tt::checked_mul((size_t)nCount, sizeof(DXSample), &dst_bytes) ||
         !tt::checked_mul((size_t)nCount, sizeof(DXLiMapInfo), &info_bytes) ||
         !tt_mem_writable(pDest, dst_bytes) || !tt_mem_readable(pInfo, info_bytes))
         return;
 
+    /* Snapshot pInfo once to eliminate TOCTOU between bounds check and interpolation */
+    std::vector<DXLiMapInfo> info_copy(nCount);
+    memcpy(info_copy.data(), pInfo, info_bytes);
+
     ULONG max_idx = 0;
     for (ULONG i = 0; i < nCount; i++) {
-        DXLiMapInfo mi{};
-        memcpy(&mi, pInfo + i, sizeof(mi));
-        if ((ULONG)mi.Index + 1u > max_idx) max_idx = (ULONG)mi.Index + 1u;
+        ULONG idx1 = (ULONG)info_copy[i].Index + 1u;
+        if (idx1 > max_idx) max_idx = idx1;
     }
     size_t src_bytes = 0;
     if (!tt::checked_mul((size_t)max_idx + 1u, sizeof(DXSample), &src_bytes) ||
@@ -3123,8 +3211,7 @@ static WINAPI void tt_DXLinearInterpolateArray(const DXSample *pSrc, DXLiMapInfo
         return;
 
     for (ULONG i = 0; i < nCount; i++) {
-        DXLiMapInfo mi{};
-        memcpy(&mi, pInfo + i, sizeof(mi));
+        const DXLiMapInfo &mi = info_copy[i];
         DXSample a{}, b{};
         memcpy(&a, pSrc + mi.Index, sizeof(DXSample));
         memcpy(&b, pSrc + mi.Index + 1u, sizeof(DXSample));
@@ -3206,10 +3293,17 @@ static WINAPI void tt_WLFreeProfileXml(WCHAR *pwszProfileXml)
     tt_WLFreeProfile(pwszProfileXml);
 }
 
+/* Matches Windows wlanui.dll stdcall @32 (8 DWORDs/ptrs on i386) */
 static WINAPI HRESULT tt_WLInvokeProfileUI(HWND hwndParent, const GUID *pInterfaceGuid,
-                                           const WCHAR *pwszProfileName, DWORD dwStartPage)
+                                           const WCHAR *pwszProfileName, DWORD dwStartPage,
+                                           DWORD dwFlags, void *pReserved1, void *pReserved2,
+                                           DWORD *pdwReasonCode)
 {
-    (void)hwndParent;
+    (void)hwndParent; (void)dwFlags; (void)pReserved1; (void)pReserved2;
+    if (pdwReasonCode) {
+        if (!tt_mem_writable(pdwReasonCode, sizeof(DWORD))) return E_POINTER;
+        *pdwReasonCode = 0;
+    }
     if (dwStartPage > 2u) return E_INVALIDARG;
     std::u16string pname;
     if (!read_guest_wstr(pwszProfileName, &pname, 256u) || pname.empty()) return E_INVALIDARG;
@@ -3217,14 +3311,24 @@ static WINAPI HRESULT tt_WLInvokeProfileUI(HWND hwndParent, const GUID *pInterfa
     return (HRESULT)(0x80070000u | ERROR_CANCELLED_);
 }
 
+/* Matches Windows wlanui.dll stdcall @40 (10 DWORDs/ptrs on i386) */
 static WINAPI HRESULT tt_WLInvokeProfileUIFromXMLFile(HWND hwndParent, const WCHAR *pwszXmlFile,
-                                                      WCHAR **ppwszOutXml)
+                                                      DWORD dwStartPage, DWORD dwFlags,
+                                                      const GUID *pInterfaceGuid, void *pReserved1,
+                                                      void *pReserved2, void *pReserved3,
+                                                      WCHAR **ppwszOutXml, DWORD *pdwReasonCode)
 {
-    (void)hwndParent;
+    (void)hwndParent; (void)dwStartPage; (void)dwFlags;
+    (void)pReserved1; (void)pReserved2; (void)pReserved3;
+    if (pdwReasonCode) {
+        if (!tt_mem_writable(pdwReasonCode, sizeof(DWORD))) return E_POINTER;
+        *pdwReasonCode = 0;
+    }
     if (ppwszOutXml) {
         if (!tt_mem_writable(ppwszOutXml, sizeof(WCHAR *))) return E_POINTER;
         *ppwszOutXml = nullptr;
     }
+    if (pInterfaceGuid && !tt_mem_readable(pInterfaceGuid, sizeof(GUID))) return E_INVALIDARG;
     std::u16string file;
     if (!read_guest_wstr(pwszXmlFile, &file, 1024u) || file.empty()) return E_INVALIDARG;
     if (ppwszOutXml) {
@@ -3445,9 +3549,12 @@ public:
     HRESULT WINAPI IsLoggingRequired(BOOL *pfRequired) override
     {
         if (!pfRequired || !tt_mem_writable(pfRequired, sizeof(BOOL))) return E_POINTER;
-        tt::ScopedLock lk(g_wpc_lock);
-        auto it = g_wpc_user_restrictions.find(sid_);
-        DWORD r = (it == g_wpc_user_restrictions.end()) ? 0u : it->second;
+        DWORD r = 0;
+        {
+            tt::ScopedLock lk(g_wpc_lock);
+            auto it = g_wpc_user_restrictions.find(sid_);
+            if (it != g_wpc_user_restrictions.end()) r = it->second;
+        }
         *pfRequired = (r & 1u) ? TRUE : FALSE;
         return S_OK;
     }
@@ -3460,9 +3567,13 @@ public:
     HRESULT WINAPI GetRestrictions(DWORD *pdwRestrictions) override
     {
         if (!pdwRestrictions || !tt_mem_writable(pdwRestrictions, sizeof(DWORD))) return E_POINTER;
-        tt::ScopedLock lk(g_wpc_lock);
-        auto it = g_wpc_user_restrictions.find(sid_);
-        *pdwRestrictions = (it == g_wpc_user_restrictions.end()) ? 0u : it->second;
+        DWORD r = 0;
+        {
+            tt::ScopedLock lk(g_wpc_lock);
+            auto it = g_wpc_user_restrictions.find(sid_);
+            if (it != g_wpc_user_restrictions.end()) r = it->second;
+        }
+        *pdwRestrictions = r;
         return S_OK;
     }
 };
@@ -3490,18 +3601,25 @@ public:
     HRESULT WINAPI GetRestrictions(DWORD *pdwRestrictions) override
     {
         if (!pdwRestrictions || !tt_mem_writable(pdwRestrictions, sizeof(DWORD))) return E_POINTER;
-        tt::ScopedLock lk(g_wpc_lock);
-        auto it = g_wpc_user_restrictions.find(sid_);
-        *pdwRestrictions = (it == g_wpc_user_restrictions.end()) ? 0u : it->second;
+        DWORD r = 0;
+        {
+            tt::ScopedLock lk(g_wpc_lock);
+            auto it = g_wpc_user_restrictions.find(sid_);
+            if (it != g_wpc_user_restrictions.end()) r = it->second;
+        }
+        *pdwRestrictions = r;
         return S_OK;
     }
     HRESULT WINAPI IsBlocked(GUID guidAppID, DWORD *pdwReasons) override
     {
         (void)guidAppID;
         if (!pdwReasons || !tt_mem_writable(pdwReasons, sizeof(DWORD))) return E_POINTER;
-        tt::ScopedLock lk(g_wpc_lock);
-        auto it = g_wpc_user_restrictions.find(sid_);
-        DWORD r = (it == g_wpc_user_restrictions.end()) ? 0u : it->second;
+        DWORD r = 0;
+        {
+            tt::ScopedLock lk(g_wpc_lock);
+            auto it = g_wpc_user_restrictions.find(sid_);
+            if (it != g_wpc_user_restrictions.end()) r = it->second;
+        }
         *pdwReasons = (r & 0x08u) ? 1u : 0u;
         return S_OK;
     }
@@ -3530,9 +3648,13 @@ public:
     HRESULT WINAPI GetRestrictions(DWORD *pdwRestrictions) override
     {
         if (!pdwRestrictions || !tt_mem_writable(pdwRestrictions, sizeof(DWORD))) return E_POINTER;
-        tt::ScopedLock lk(g_wpc_lock);
-        auto it = g_wpc_user_restrictions.find(sid_);
-        *pdwRestrictions = (it == g_wpc_user_restrictions.end()) ? 0u : it->second;
+        DWORD r = 0;
+        {
+            tt::ScopedLock lk(g_wpc_lock);
+            auto it = g_wpc_user_restrictions.find(sid_);
+            if (it != g_wpc_user_restrictions.end()) r = it->second;
+        }
+        *pdwRestrictions = r;
         return S_OK;
     }
     HRESULT WINAPI GetSettings(DWORD *pdwSettings) override
