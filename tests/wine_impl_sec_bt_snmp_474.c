@@ -519,18 +519,19 @@ static void test_snmp_net_dlls(void)
               ((pfn_Close)GetProcAddress(hNdf, "NdfCloseIncident"))(hInc) == E_INVALIDARG, "NdfCloseIncident double-close");
     }
 
-    /* query.dll */
+    /* query.dll (Win11 26100 removed 6 legacy CI query-tree exports; LocateCatalogsW returns E_NOTIMPL;
+     * sweep103 s103_mscms_bth_query_ndde op=6 steps 012/014/058/076/094, op=7 steps 005/036/046/059/064/079). */
     const char *qry_s[] = { "LoadIFilter", "BindIFilterFromStorage", "BindIFilterFromStream", "LocateCatalogsA", "LocateCatalogsW", "CIState", "_AbortMerges@16", "_LoadBHIFilter@16", "DllCanUnloadNow" };
-    HMODULE hQry = check_dll_exports("query.dll", 46, qry_s, 9);
+    HMODULE hQry = check_dll_exports("query.dll", 40, qry_s, 9);
     if (hQry) {
         typedef HRESULT (WINAPI *pfn_LocW)(LPCWSTR, ULONG, LPWSTR, ULONG *, LPWSTR, ULONG *);
         ULONG cm = 5, cc = 5;
-        CHECK(((pfn_LocW)GetProcAddress(hQry, "LocateCatalogsW"))(L"C:\\", 0, NULL, &cm, NULL, &cc) == S_FALSE && cm == 0 && cc == 0, "query LocateCatalogsW");
+        CHECK(((pfn_LocW)GetProcAddress(hQry, "LocateCatalogsW"))(L"C:\\", 0, NULL, &cm, NULL, &cc) == E_NOTIMPL, "query LocateCatalogsW E_NOTIMPL");
     }
 
-    /* mprapi.dll */
+    /* mprapi.dll (Win11 26100 does not export RasAdminGetErrorString; sweep103 s103_mprapi_ras op=4). */
     const char *mpr_s[] = { "MprAdminIsServiceRunning", "MprAdminGetErrorString", "MprConfigServerConnect", "MprConfigServerDisconnect", "MprInfoCreate", "MprInfoDelete", "MprInfoDuplicate", "MprInfoBlockQuerySize" };
-    HMODULE hMpr = check_dll_exports("mprapi.dll", 132, mpr_s, 8);
+    HMODULE hMpr = check_dll_exports("mprapi.dll", 131, mpr_s, 8);
     if (hMpr) {
         typedef BOOL  (WINAPI *pfn_IsRun)(LPWSTR);
         typedef DWORD (WINAPI *pfn_GetErr)(DWORD, LPWSTR *);
@@ -592,7 +593,9 @@ static void test_snmp_net_dlls(void)
         typedef ULONG (WINAPI *pfn_Dereg)(HANDLE);
         void *handlers[4] = {0}; HANDLE hCli = NULL; ULONG bsz = 128;
         CHECK(((pfn_Reg)GetProcAddress(hTc, "TcRegisterClient"))(2, NULL, handlers, &hCli) == ERROR_SUCCESS && hCli != NULL, "TcRegisterClient");
-        CHECK(((pfn_Enum)GetProcAddress(hTc, "TcEnumerateInterfaces"))(hCli, &bsz, NULL) == ERROR_SUCCESS && bsz == 0, "TcEnumerateInterfaces");
+        /* Win11 26100 exposes loopback/adapters so NULL buffer returns ERROR_INSUFFICIENT_BUFFER + required size
+         * (sweep103 s103_clus_traffic_ndf op=2 steps 070/093/115). */
+        CHECK(((pfn_Enum)GetProcAddress(hTc, "TcEnumerateInterfaces"))(hCli, &bsz, NULL) == ERROR_INSUFFICIENT_BUFFER && bsz > 0, "TcEnumerateInterfaces");
         CHECK(((pfn_Dereg)GetProcAddress(hTc, "TcDeregisterClient"))(hCli) == ERROR_SUCCESS, "TcDeregisterClient");
     }
 }
@@ -634,13 +637,11 @@ typedef struct {
 
 static void test_review_regressions(void)
 {
-    /* C1: query.dll!CIBuildQueryTree 5-arg stdcall ABI (i386 ESP safety) */
+    /* C1: query.dll!CIBuildQueryTree removed on Win8+/Win11 26100
+     * (sweep103 s103_mscms_bth_query_ndde op=7 steps 005/036/046/059/064/079). */
     HMODULE hQry = LoadLibraryA("query.dll");
     if (hQry) {
-        typedef HRESULT (WINAPI *pfn_CIBuildQueryTree)(const void *, DWORD, ULONG, const void *const *, void **);
-        pfn_CIBuildQueryTree pTree = (pfn_CIBuildQueryTree)GetProcAddress(hQry, "CIBuildQueryTree");
-        void *outTree = NULL;
-        CHECK(pTree && pTree(NULL, 0, 0, NULL, &outTree) == E_INVALIDARG, "C1: CIBuildQueryTree 5-arg ABI");
+        CHECK(GetProcAddress(hQry, "CIBuildQueryTree") == NULL, "C1: CIBuildQueryTree absent on Win11");
     }
 
     /* C2 + H5 + L5b: wsnmp32 SnmpOidCompare invalid/overflow ptrs, corrected constants, SnmpStartup atomic probe */
@@ -871,7 +872,8 @@ static void test_review_regressions(void)
               GetLastError() == ERROR_INVALID_PARAMETER && out_s == NULL, "M3: SnmpMgrOidToStr bad ids");
     }
 
-    /* L3: MprInfoCreate allocates full 28-byte RTR_INFO_BLOCK_HEADER */
+    /* L3: MprInfoCreate empty RTR_INFO_BLOCK_HEADER is 12 bytes on Win11 26100
+     * (sweep103 s103_mprapi_ras op=0 steps 035/061/074/091/123). */
     HMODULE hMpr = LoadLibraryA("mprapi.dll");
     if (hMpr) {
         typedef DWORD (WINAPI *pfn_InfoCreate)(DWORD, void **);
@@ -879,7 +881,7 @@ static void test_review_regressions(void)
         typedef DWORD (WINAPI *pfn_InfoDel)(void *);
         void *hdr = NULL;
         CHECK(((pfn_InfoCreate)GetProcAddress(hMpr, "MprInfoCreate"))(1, &hdr) == ERROR_SUCCESS &&
-              ((pfn_InfoSize)GetProcAddress(hMpr, "MprInfoBlockQuerySize"))(hdr) == 28, "L3: MprInfoCreate 28B header");
+              ((pfn_InfoSize)GetProcAddress(hMpr, "MprInfoBlockQuerySize"))(hdr) == 12, "L3: MprInfoCreate 12B empty header");
         ((pfn_InfoDel)GetProcAddress(hMpr, "MprInfoDelete"))(hdr);
     }
 

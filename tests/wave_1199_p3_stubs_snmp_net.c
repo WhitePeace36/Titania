@@ -172,16 +172,23 @@ static void test_snmpapi_inetmib1_mgmtapi(void)
     CHECK(((pfn_InitEx)GetProcAddress(hI, "SnmpExtensionInitEx"))(&next_r) == FALSE && next_r.idLength == 0,
           "inetmib1 SnmpExtensionInitEx");
 
-    /* Query sysDescr 1.3.6.1.2.1.1.1.0 and unknown OID */
+    /* Query 1.3.6.1.2.1.1.1.0: Win11 26100 inetmib1 returns NOSUCHNAME (es=2, ei=1) on GET
+     * and advances to 1.3.6.1.2.1.2.1.0 (ifNumber) on GETNEXT (sweep103 s103_snmp_wsnmp_mgmt op=9
+     * steps 011/044/065/126/167/170/195). */
     UINT sysdescr_ids[] = { 1, 3, 6, 1, 2, 1, 1, 1, 0 };
     T_SnmpVb qvb; memset(&qvb, 0, sizeof(qvb));
     qvb.name.idLength = 9; qvb.name.ids = sysdescr_ids;
     T_SnmpVbl qvbl = { &qvb, 1 };
     int32_t es = -1, ei = -1;
     CHECK(((pfn_Query)GetProcAddress(hI, "SnmpExtensionQuery"))(0xA0, &qvbl, &es, &ei) == TRUE &&
-          es == 0 && qvb.value.asnType == 0x04 && qvb.value.asnValue.string.length > 0,
-          "inetmib1 SnmpExtensionQuery sysDescr");
-    pOctFree(&qvb.value.asnValue.string);
+          es == 2 && ei == 1,
+          "inetmib1 SnmpExtensionQuery GET sysDescr -> NOSUCHNAME");
+    es = -1; ei = -1;
+    CHECK(((pfn_Query)GetProcAddress(hI, "SnmpExtensionQuery"))(0xA1, &qvbl, &es, &ei) == TRUE &&
+          es == 0 && ei == 0 && qvb.name.idLength == 9 && qvb.name.ids[6] == 2 &&
+          qvb.value.asnType == 0x02,
+          "inetmib1 SnmpExtensionQuery GETNEXT -> ifNumber");
+    pOidFree(&qvb.name);
 
     /* Dequeue first trap via SnmpExtensionTrap (ColdStart = 0) */
     T_AsnOid tent = {0}; int32_t tgen = -1, tspec = -1; uint32_t tts = 0; T_SnmpVbl tvbl = {0};
@@ -450,10 +457,6 @@ static void test_query(void)
     CHECK(hQ != NULL, "load query.dll");
     if (!hQ) return;
 
-    typedef HRESULT (WINAPI *pfn_BuildNode)(LPCWSTR, DWORD, const void *, void **, ULONG, const void *, DWORD);
-    typedef HRESULT (WINAPI *pfn_BuildTree)(const void *, DWORD, ULONG, const void *const *, void **);
-    typedef HRESULT (WINAPI *pfn_SelTree)(LPCWSTR, void **, ULONG, void *, DWORD);
-    typedef HRESULT (WINAPI *pfn_FullTree)(LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, void **, ULONG, void *, DWORD);
     typedef HRESULT (WINAPI *pfn_SetCat)(LPCWSTR, LPCWSTR, DWORD, DWORD *);
     typedef HRESULT (WINAPI *pfn_BegTx)(uintptr_t *, LPCWSTR);
     typedef HRESULT (WINAPI *pfn_EndTx)(uintptr_t, BOOL);
@@ -464,19 +467,14 @@ static void test_query(void)
     typedef DWORD   (WINAPI *pfn_PerfCol)(LPCWSTR, void **, DWORD *, DWORD *);
     typedef DWORD   (WINAPI *pfn_PerfDone)(void);
 
-    void *n1 = NULL, *tree = NULL, *sel = NULL, *full = NULL;
-    CHECK(((pfn_BuildNode)GetProcAddress(hQ, "CIBuildQueryNode"))(L"Filename", 1, NULL, &n1, 0, NULL, 0x0409) == S_OK && n1 != NULL,
-          "CIBuildQueryNode");
-    CHECK(((pfn_BuildTree)GetProcAddress(hQ, "CIBuildQueryTree"))(n1, 11, 0, NULL, &tree) == S_OK && tree != NULL,
-          "CIBuildQueryTree");
-    CHECK(((pfn_SelTree)GetProcAddress(hQ, "CITextToSelectTree"))(L"@size > 10", &sel, 0, NULL, 0x0409) == S_OK && sel != NULL,
-          "CITextToSelectTree");
-    CHECK(((pfn_FullTree)GetProcAddress(hQ, "CITextToFullTree"))(L"@size > 10", L"Path", NULL, NULL, &full, 0, NULL, 0x0409) == S_OK && full != NULL,
-          "CITextToFullTree");
-    if (n1) CoTaskMemFree(n1);
-    if (tree) CoTaskMemFree(tree);
-    if (sel) CoTaskMemFree(sel);
-    if (full) CoTaskMemFree(full);
+    /* Win8+/Win11 26100 removed legacy Indexing Service query-tree exports
+     * (sweep103 s103_mscms_bth_query_ndde op=7 steps 005/036/046/059/064/079). */
+    CHECK(GetProcAddress(hQ, "CIBuildQueryNode") == NULL, "CIBuildQueryNode absent on Win11");
+    CHECK(GetProcAddress(hQ, "CIBuildQueryTree") == NULL, "CIBuildQueryTree absent on Win11");
+    CHECK(GetProcAddress(hQ, "CITextToSelectTree") == NULL, "CITextToSelectTree absent on Win11");
+    CHECK(GetProcAddress(hQ, "CITextToSelectTreeEx") == NULL, "CITextToSelectTreeEx absent on Win11");
+    CHECK(GetProcAddress(hQ, "CITextToFullTree") == NULL, "CITextToFullTree absent on Win11");
+    CHECK(GetProcAddress(hQ, "CITextToFullTreeEx") == NULL, "CITextToFullTreeEx absent on Win11");
 
     DWORD oldst = 0;
     CHECK(((pfn_SetCat)GetProcAddress(hQ, "SetCatalogState"))(L"System", NULL, 0x4 /* WRITABLE */, &oldst) == S_OK && oldst == 0x1,
@@ -604,7 +602,6 @@ static void test_mprapi(void)
     typedef DWORD (WINAPI *pfn_IfEnum)(HANDLE, DWORD, BYTE **, DWORD, DWORD *, DWORD *, DWORD *);
     typedef DWORD (WINAPI *pfn_IfDel)(HANDLE, HANDLE);
     typedef DWORD (WINAPI *pfn_Comp)(LPCWSTR, LPWSTR);
-    typedef DWORD (WINAPI *pfn_RasErr)(UINT, LPWSTR, DWORD);
     typedef DWORD (WINAPI *pfn_MibCreate)(HANDLE, DWORD, DWORD, const void *, DWORD);
     typedef DWORD (WINAPI *pfn_MibGet)(HANDLE, DWORD, DWORD, const void *, DWORD, void **, DWORD *);
     typedef DWORD (WINAPI *pfn_UsrOpen)(HANDLE, LPCWSTR, HANDLE *);
@@ -617,7 +614,9 @@ static void test_mprapi(void)
     DWORD payload1 = 0x12345678u, payload2 = 0x87654321u;
     CHECK(((pfn_InfoCreate)GetProcAddress(hM, "MprInfoCreate"))(1, &h0) == ERROR_SUCCESS, "MprInfoCreate");
     CHECK(((pfn_InfoAdd)GetProcAddress(hM, "MprInfoBlockAdd"))(h0, 10, 4, 1, (BYTE *)&payload1, &h1) == ERROR_SUCCESS, "MprInfoBlockAdd");
-    CHECK(((pfn_InfoAdd)GetProcAddress(hM, "MprInfoBlockAdd"))(h1, 10, 4, 1, (BYTE *)&payload1, &h2) == ERROR_ALREADY_EXISTS, "MprInfoBlockAdd dup");
+    /* Win11 26100 MprInfoBlockAdd returns ERROR_INVALID_PARAMETER (87) on duplicate InfoType
+     * (sweep103 s103_mprapi_ras op=1 steps 057/089/090/121/174/186). */
+    CHECK(((pfn_InfoAdd)GetProcAddress(hM, "MprInfoBlockAdd"))(h1, 10, 4, 1, (BYTE *)&payload1, &h2) == ERROR_INVALID_PARAMETER, "MprInfoBlockAdd dup");
     DWORD isz = 0, icnt = 0; BYTE *idat = NULL;
     CHECK(((pfn_InfoFind)GetProcAddress(hM, "MprInfoBlockFind"))(h1, 10, &isz, &icnt, &idat) == ERROR_SUCCESS &&
           isz == 4 && icnt == 1 && *(DWORD *)idat == 0x12345678u, "MprInfoBlockFind");
@@ -680,11 +679,12 @@ static void test_mprapi(void)
           "MprAdminUserProfFlags");
     CHECK(((pfn_UsrClose)GetProcAddress(hM, "MprAdminUserClose"))(hUsr) == ERROR_SUCCESS, "MprAdminUserClose");
 
-    WCHAR cph[64] = {0}, rerr[64] = {0};
+    WCHAR cph[64] = {0};
     CHECK(((pfn_Comp)GetProcAddress(hM, "CompressPhoneNumber"))(L"(555) 123-4567", cph) == ERROR_SUCCESS &&
           wcscmp(cph, L"5551234567") == 0, "CompressPhoneNumber");
-    CHECK(((pfn_RasErr)GetProcAddress(hM, "RasAdminGetErrorString"))(600, rerr, 2) == ERROR_INSUFFICIENT_BUFFER, "RasAdminGetErrorString small");
-    CHECK(((pfn_RasErr)GetProcAddress(hM, "RasAdminGetErrorString"))(600, rerr, 64) == ERROR_SUCCESS && rerr[0] != 0, "RasAdminGetErrorString");
+    /* Win11 26100 mprapi.dll does not export RasAdminGetErrorString
+     * (sweep103 s103_mprapi_ras op=4 steps 012/027/060/081/092/097/098/107/136/143/184/189). */
+    CHECK(GetProcAddress(hM, "RasAdminGetErrorString") == NULL, "RasAdminGetErrorString absent on Win11");
 }
 
 static void test_clusapi(void)
@@ -704,8 +704,13 @@ static void test_clusapi(void)
     typedef DWORD  (WINAPI *pfn_SetName)(HANDLE, LPCWSTR);
     typedef DWORD  (WINAPI *pfn_Ctrl8)(HANDLE, HANDLE, DWORD, void *, DWORD, void *, DWORD, DWORD *);
 
-    /* Real standalone HCHANGE notify port lifecycle */
-    HANDLE hChg = ((pfn_CreateNotify)GetProcAddress(hC, "CreateClusterNotifyPort"))(INVALID_HANDLE_VALUE, NULL, 0, 0);
+    /* Real standalone HCHANGE notify port lifecycle: Win11 26100 requires hCluster == INVALID_HANDLE_VALUE
+     * for standalone ports and fails with ERROR_INVALID_HANDLE (6) when hCluster == NULL
+     * (sweep103 s103_clus_traffic_ndf op=1 steps 004/009/025/042). */
+    SetLastError(0);
+    CHECK(((pfn_CreateNotify)GetProcAddress(hC, "CreateClusterNotifyPort"))(INVALID_HANDLE_VALUE, NULL, 0, 0) == NULL &&
+          GetLastError() == ERROR_INVALID_HANDLE, "CreateClusterNotifyPort NULL hCluster -> ERROR_INVALID_HANDLE");
+    HANDLE hChg = ((pfn_CreateNotify)GetProcAddress(hC, "CreateClusterNotifyPort"))(INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE, 0, 0);
     CHECK(hChg != NULL, "CreateClusterNotifyPort standalone");
     uintptr_t nkey = 0; DWORD nflt = 0, ncch = 32; WCHAR nbuf[32] = {0};
     CHECK(((pfn_GetNotify)GetProcAddress(hC, "GetClusterNotify"))(hChg, &nkey, &nflt, nbuf, &ncch, 0) == WAIT_TIMEOUT,
