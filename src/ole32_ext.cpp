@@ -501,7 +501,13 @@ public:
         }
         return MK_E_NOTBINDABLE_;
     }
-    HRESULT WINAPI BindToStorage(IBindCtx *bc, IMoniker *left, const GUID &iid, void **out) override { return BindToObject(bc, left, iid, out); }
+    HRESULT WINAPI BindToStorage(IBindCtx *bc, IMoniker *, const GUID &, void **out) override
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (!bc) return E_INVALIDARG;
+        return E_UNEXPECTED_;
+    }
     HRESULT WINAPI Reduce(IBindCtx *, DWORD, IMoniker **, IMoniker **out) override
     {
         if (!out) return E_POINTER;
@@ -524,7 +530,7 @@ public:
     HRESULT WINAPI Enum(BOOL, IEnumMoniker **out) override { return enum_atomic_moniker(out, E_INVALIDARG); }
     HRESULT WINAPI IsEqual(IMoniker *other) override
     {
-        if (!other) return S_FALSE;
+        if (!other) return E_INVALIDARG;
         DWORD sys = 0;
         if (other->IsSystemMoniker(&sys) != S_OK || sys != 7) return S_FALSE;
         GUID c = {};

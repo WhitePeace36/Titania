@@ -1537,7 +1537,10 @@ static WINAPI BOOL sym_CryptEncrypt(ULONG_PTR kk, ULONG_PTR hh, BOOL fin, DWORD 
     DWORD n = *l;
     if (b && fin && n > UINT32_MAX - b) return fail(NTE_BAD_LEN_);
     DWORD need = b && fin ? (n / b + 1) * b : n;
-    if (b && !fin && n % b) return fail(NTE_BAD_DATA_);
+    if (b && !fin && n % b) {
+        if (n <= UINT32_MAX - b) *l = (n / b + 1) * b;
+        return fail(NTE_BAD_DATA_);
+    }
     if (!d) { *l = need; return TRUE; }
     if (need > bl) { *l = need; return fail(ERROR_MORE_DATA); }
     if (need && !tt_mem_writable(d, need)) return fail(ERROR_INVALID_PARAMETER);
@@ -1635,14 +1638,14 @@ static WINAPI BOOL sym_CryptGetKeyParam(ULONG_PTR kk, DWORD param, BYTE *d, DWOR
     switch (param) {
     case 7: v = k->algid; break;                                                      /* KP_ALGID */
     case 8: v = sym_block(k->algid) * 8; break;                                       /* KP_BLOCKLEN */
-    case 9: v = (DWORD)k->key.size() * 8; if (k->algid == CALG_DES_ || k->algid == CALG_3DES_ || k->algid == CALG_3DES_112_) v = v / 8 * 7; break;   /* KP_KEYLEN: without parity bits */
+    case 9: v = (DWORD)k->key.size() * 8; break;                                      /* KP_KEYLEN (Win11 rsaenh includes DES/3DES parity bits) */
     case 4: v = sym_block(k->algid) ? k->mode : 0; break;                              /* KP_MODE: 0 for RC4 */
     case 5: if (!sym_block(k->algid)) return fail(NTE_BAD_TYPE); v = 8; break;         /* KP_MODE_BITS */
-    case 3: v = 1; break;                                                             /* KP_PADDING: PKCS5_PADDING */
+    case 3: v = sym_block(k->algid) ? 1 : 0; break;                                    /* KP_PADDING: PKCS5 for block ciphers, 0 for stream (RC4) */
     case 6: v = 0x3B | ((k->flags & CRYPT_EXPORTABLE_) ? 4 : 0); break;              /* KP_PERMISSIONS */
     case 1: { unsigned b = sym_block(k->algid); return put_param(k->iv, b, d, l); }   /* KP_IV */
     case 2: return put_param(k->salt.data(), (DWORD)k->salt.size(), d, l);            /* KP_SALT */
-    case 19: if (k->algid != CALG_RC2_) return fail(NTE_BAD_TYPE); v = k->eff_bits ? k->eff_bits : (DWORD)k->key.size() * 8u; break; /* KP_EFFECTIVE_KEYLEN */
+    case 19: if (k->algid != CALG_RC2_) return fail(NTE_BAD_KEY); v = k->eff_bits ? k->eff_bits : (DWORD)k->key.size() * 8u; break; /* KP_EFFECTIVE_KEYLEN */
     default: return fail(NTE_BAD_TYPE);
     }
     return put_param(&v, 4, d, l);

@@ -282,6 +282,7 @@ void proc_init(void)
 {
     token *t = token_new(KIND_PRIMARY);
     t->elevated = tt_elevated;
+    t->owner_admins = tt_elevated;
     t->nprivs = tt_elevated ? MAX_PRIVS : STANDARD_PRIVS;
     for (int i = 0; i < t->nprivs; i++) { t->p[i].luid = privs[i].luid; t->p[i].attrs = privs[i].attrs; }
     t->group = none_group_sid();
@@ -301,6 +302,7 @@ void tt_token_refresh_elevation(void)
     if (!t) return;
     tt::ScopedLock l(t->lock);
     t->elevated = tt_elevated;
+    t->owner_admins = tt_elevated;
     t->nprivs = tt_elevated ? MAX_PRIVS : STANDARD_PRIVS;
     for (int i = 0; i < t->nprivs; i++) { t->p[i].luid = privs[i].luid; t->p[i].attrs = privs[i].attrs; }
 }

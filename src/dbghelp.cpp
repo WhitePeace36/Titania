@@ -4756,7 +4756,8 @@ static WINAPI void tt_WinDbgExtensionDllInit(void *ext_apis, WORD major, WORD mi
 /* UnDecorateSymbolName: undecorated names are copied; MSVC names go through the C++ runtime's undecorator */
 static WINAPI DWORD tt_UnDecorateSymbolName(const char *name, char *out, DWORD n, DWORD flags)
 {
-    if (!name || !out || n < 2 || !tt_safe_cstrnlen(name, 65536, nullptr)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+    size_t nlen = 0;
+    if (!name || !out || n < 2 || !tt_safe_cstrnlen(name, 65536, &nlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
     size_t rlen = 0;
     /* Windows hands the undecorator n - 1 (at most n - 2 characters come back); "" undecorates to " ?? " */
     if (!*name) name = " ?? ";
@@ -4769,6 +4770,13 @@ static WINAPI DWORD tt_UnDecorateSymbolName(const char *name, char *out, DWORD n
                 return 0;
             }
             tt_safe_strnlen(out, 1, (size_t)n, &rlen);
+            /* dbghelp prefixes truncated single-segment "?name" (no '@') with " ?? " (Win11 26100) */
+            if (!(flags & (0x1000u /* UNDNAME_NAME_ONLY */ | 0x2000u /* UNDNAME_NO_ARGUMENTS */)) &&
+                nlen > 1 && name[1] != '?' && !memchr(name + 1, '@', nlen - 1) &&
+                rlen == nlen && !memcmp(out, name, nlen)) {
+                snprintf(out, n - 1, " ?? %s", name + 1);
+                tt_safe_strnlen(out, 1, (size_t)n, &rlen);
+            }
             return (DWORD)rlen;
         }
     }

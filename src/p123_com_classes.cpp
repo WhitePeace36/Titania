@@ -7299,6 +7299,7 @@ public:
     }
     HRESULT WINAPI IsEqual(IMoniker_ *pmkOther) override
     {
+        if (!pmkOther) return S_FALSE;
         if (!probe_com_obj(pmkOther, 4)) return E_INVALIDARG;
         GUID g = {};
         if (pmkOther->GetClassID(&g) < 0 || !(g == CLSID_NewMoniker_)) return S_FALSE;

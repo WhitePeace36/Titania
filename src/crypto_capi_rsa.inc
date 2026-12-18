@@ -757,6 +757,7 @@ static WINAPI BOOL tt_CryptGetKeyParam(ULONG_PTR kk, DWORD param, BYTE *d, DWORD
     switch (param) {
     case 7: v = k->algid; break;                                          /* KP_ALGID */
     case 8: case 9: v = k->pk ? rsa_bits(k->pk) : k->orig_bitlen; break;  /* KP_BLOCKLEN, KP_KEYLEN */
+    case 3: case 4: v = 0; break;                                         /* KP_PADDING, KP_MODE: 0 on RSA keys (Win11 26100) */
     case 6: v = 0x3B | ((k->flags & CRYPT_EXPORTABLE_) ? 4 : 0); break;   /* KP_PERMISSIONS */
     case 2: return fail(NTE_BAD_KEY);                                     /* KP_SALT: unsupported on RSA */
     default: return fail(NTE_BAD_TYPE);
@@ -808,7 +809,10 @@ static WINAPI BOOL tt_CryptDecrypt(ULONG_PTR kk, ULONG_PTR hh, BOOL fin, DWORD f
     if (*l != (rsa_bits(k->pk) + 7) / 8) return fail(NTE_BAD_DATA_);
     if (*l && !tt_mem_writable(d, *l)) return fail(ERROR_INVALID_PARAMETER);
     std::vector<BYTE> in = rev(d, *l), out;
-    if (!rsa_op(k->pk, false, f & 0x40, in.data(), in.size(), out)) return fail(NTE_BAD_DATA_);
+    if (!rsa_op(k->pk, false, f & 0x40, in.data(), in.size(), out)) {
+        if (f & 0x40) { *l = 0; return fail(31 /* ERROR_GEN_FAILURE */); }
+        return fail(NTE_BAD_DATA_);
+    }
     memcpy(d, out.data(), out.size()); *l = (DWORD)out.size();
     if (hh && (!capi_start(h.get()) || !capi_hash_update(h.get(), d, *l))) return fail(NTE_BAD_HASH);
     return TRUE;

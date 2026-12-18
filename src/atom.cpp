@@ -736,8 +736,16 @@ static WINAPI ATOM_ tt_GlobalAddAtomA(const char *s)
     if (!ok_or_error(shared_add(0, w, n, &a))) return 0;
     return a;
 }
-static WINAPI ATOM_ tt_GlobalAddAtomExW(const WCHAR *s, DWORD f) { (void)f; return tt_GlobalAddAtomW(s); }
-static WINAPI ATOM_ tt_GlobalAddAtomExA(const char *s, DWORD f) { (void)f; return tt_GlobalAddAtomA(s); }
+static WINAPI ATOM_ tt_GlobalAddAtomExW(const WCHAR *s, DWORD f)
+{
+    if (f & ~2u /* ATOM_FLAG_GLOBAL */) { tt_set_last_error(87 /* ERROR_INVALID_PARAMETER */); return 0; }
+    return tt_GlobalAddAtomW(s);
+}
+static WINAPI ATOM_ tt_GlobalAddAtomExA(const char *s, DWORD f)
+{
+    if (f & ~2u /* ATOM_FLAG_GLOBAL */) { tt_set_last_error(87 /* ERROR_INVALID_PARAMETER */); return 0; }
+    return tt_GlobalAddAtomA(s);
+}
 static WINAPI ATOM_ tt_GlobalFindAtomW(const WCHAR *s)
 {
     ATOM_ a = 0;

@@ -50,7 +50,10 @@ bool tt_sec::sddl_sid(const char *&p, sid_buf *out)
     if (!isalpha((unsigned char)p[0]) || !isalpha((unsigned char)p[1])) return false;
     if (!strncasecmp(p, "UD", 2)) { *out = make_sid(5, { 84, 0, 0, 0, 0, 0 }); p += 2; return true; }   /* SDDL_USER_MODE_DRIVERS */
     for (const wk &w : known) if (w.alias && !strncasecmp(p, w.alias, 2)) { *out = wk_sid(w); p += 2; return true; }
+    /* On a standalone (non-domain-joined) Windows machine, only local-machine account domain aliases
+     * (LA=500, LG=501) resolve; AD domain aliases (DA, DU, DG, ...) fail with ERROR_INVALID_SID (Win11 26100). */
     for (auto &d : domain_rids) if (!strncasecmp(p, d.alias, 2)) {
+        if (d.rid != 500 && d.rid != 501) return false;
         *out = account_domain_sid();
         memcpy(out->b + 8 + 4 * out->b[1], &d.rid, 4); out->b[1]++;
         p += 2;

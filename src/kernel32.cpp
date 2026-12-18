@@ -1266,7 +1266,15 @@ static WINAPI BOOL tt_SetProcessDEPPolicy(DWORD f)
 static WINAPI BOOL tt_GetProcessDEPPolicy(HANDLE h, DWORD *flags, BOOL *permanent)
 {
     if (h != (HANDLE)(LONG_PTR)-1 && !tt::handle(h, TT_OBJ_PROCESS)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (!flags || !permanent) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    /* Windows writes both outputs directly without a NULL guard, faulting with STATUS_ACCESS_VIOLATION (Win11 26100) */
+    if (!flags || !tt_mem_writable(flags, sizeof *flags)) {
+        ULONG_PTR info[2] = { 1, (ULONG_PTR)flags };
+        tt_RaiseException(0xC0000005u /* STATUS_ACCESS_VIOLATION */, 0, 2, info);
+    }
+    if (!permanent || !tt_mem_writable(permanent, sizeof *permanent)) {
+        ULONG_PTR info[2] = { 1, (ULONG_PTR)permanent };
+        tt_RaiseException(0xC0000005u /* STATUS_ACCESS_VIOLATION */, 0, 2, info);
+    }
     *flags = 1;                                                    /* PROCESS_DEP_ENABLE */
     *permanent = TRUE;
     return TRUE;

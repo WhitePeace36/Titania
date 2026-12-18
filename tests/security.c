@@ -5071,7 +5071,7 @@ int main(int argc, char **argv)
         PSID everyone = (PSID)eb;
 
         EXPLICIT_ACCESS_W ea[2];
-        BuildExplicitAccessWithNameW(&ea[0], (LPWSTR)L"CURRENT_USER", GENERIC_ALL, SET_ACCESS, SUB_CONTAINERS_AND_OBJECTS_INHERIT);
+        BuildExplicitAccessWithNameW(&ea[0], (LPWSTR)L"CURRENT_USER", FILE_ALL_ACCESS, SET_ACCESS, SUB_CONTAINERS_AND_OBJECTS_INHERIT);
         CHECK(ea[0].Trustee.TrusteeForm == TRUSTEE_IS_NAME && ea[0].grfInheritance == 3);
         ea[1] = ea[0]; ea[1].grfAccessMode = DENY_ACCESS; ea[1].grfAccessPermissions = FILE_WRITE_DATA;
         BuildTrusteeWithSidW(&ea[1].Trustee, everyone);
@@ -5104,7 +5104,7 @@ int main(int argc, char **argv)
         CHECK(GetSecurityDescriptorDacl(sd, &present, &d, &defaulted) && present && d && d->AceCount == 2);
         CHECK(GetSecurityDescriptorOwner(sd, &o, &defaulted) && o && EqualSid(o, me));
 
-        /* AccessCheck: the user is granted GENERIC_ALL, Everyone (which includes the user) denied FILE_WRITE_DATA */
+        /* AccessCheck: the user is granted FILE_ALL_ACCESS, Everyone (which includes the user) denied FILE_WRITE_DATA */
         HANDLE imp; CHECK(DuplicateToken(tok, SecurityImpersonation, &imp));
         GENERIC_MAPPING map = { FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS };
         PRIVILEGE_SET ps; DWORD pslen = sizeof ps, granted = 0; BOOL ok = FALSE;

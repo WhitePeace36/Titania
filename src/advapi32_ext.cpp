@@ -748,7 +748,7 @@ static WINAPI BOOL tt_FindFirstFreeAce(ACL_ *acl, void **ace_out)
         if (sz < 4 || p + sz > end) { tt_set_last_error(ERROR_INVALID_ACL); return FALSE; }
         p += sz;
     }
-    if (p <= end) *ace_out = (p < end) ? p : nullptr;
+    if (p <= end) *ace_out = p;   /* Win11 RtlFirstFreeAce returns base+AclSize even when 0 free bytes remain */
     return TRUE;
 }
 

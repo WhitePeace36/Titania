@@ -314,7 +314,16 @@ public:
     static const GUID &cls() { return CLSID_FileMoniker; }
     ustr path;
     WORD anti = 0;   /* leading ".." components carried as a count */
+    DWORD ansi_len = 0;   /* cached ANSI byte length incl. NUL once serialized (Win11 CFileMoniker::GetSizeMax) */
     HRESULT WINAPI GetClassID(GUID *c) override { if (!c) return E_POINTER; *c = CLSID_FileMoniker; return S_OK; }
+    HRESULT WINAPI GetSizeMax(ULONGLONG *n) override
+    {
+        if (!n) return E_POINTER;
+        ULONGLONG cch = path.size();
+        ULONGLONG cb_ansi = ansi_len ? (ULONGLONG)ansi_len : cch * 2;
+        *n = 56 + cb_ansi + cch * 2;
+        return S_OK;
+    }
     HRESULT WINAPI Reduce(IBindCtx *bc, DWORD how, IMoniker **left, IMoniker **out) override
     {
         if (!out) return E_INVALIDARG;
@@ -346,7 +355,7 @@ public:
             p.assign(cb / 2, 0);
             if (cb && (hr = get(s, p.data(), cb)) < 0) return hr;
         }
-        path = p; anti = cAnti;
+        path = p; anti = cAnti; ansi_len = (DWORD)a.size() + 1;
         return S_OK;
     }
     HRESULT WINAPI Save(void *stm, BOOL) override
@@ -355,6 +364,7 @@ public:
         if (!s) return E_POINTER;
         bool lossy = false;
         std::string a = to_ansi(path, &lossy);
+        ansi_len = (DWORD)a.size() + 1;
         WORD end_server = 0xFFFF, version = 0xDEAD;
         uint8_t reserved[20] = {};
         HRESULT hr = put(s, &anti, 2);
@@ -410,7 +420,7 @@ public:
             return api<HRESULT (WINAPI *)(const WCHAR *, void *, DWORD, void *, DWORD, void **)>("ole32", "StgOpenStorage")(
                 (const WCHAR *)path.c_str(), nullptr, m, nullptr, 0, out);
         }
-        if (iid == tt_stg::IID_IStream || iid == tt_stg::IID_ILockBytes) return E_NOTIMPL;
+        if (iid == tt_stg::IID_IStream || iid == tt_stg::IID_ILockBytes) return E_FAIL;
         return BindToObject(bc, nullptr, iid, out);
     }
     HRESULT WINAPI IsEqual(IMoniker *other) override
@@ -1341,6 +1351,12 @@ TT_COM_CLASS(composite_moniker, CLSID_CompositeMoniker, make_moniker<CompositeMo
 
 } // namespace
 
+extern void tt_com_register_progid(const char *progid, const GUID *clsid);
+__attribute__((constructor)) static void register_moniker_progids(void)
+{
+    tt_com_register_progid("file", &CLSID_FileMoniker);
+}
+
 /* ------------------------------------------------------------------ exports */
 
 /* "name\..\" inside a path cancels out, as Windows stores it ("C:\a\dir\..\f" -> "C:\a\f"); a drive, an empty
@@ -1667,6 +1683,20 @@ static WINAPI HRESULT tt_MkParseDisplayName(IBindCtx *bc, const WCHAR *name, ULO
     IMoniker *m = nullptr;
     HRESULT hr = tt_CreateFileMoniker((const WCHAR *)path.c_str(), &m);
     if (hr < 0) return hr;
+    /* Win11 MkParseDisplayName (FindFileMoniker) requires the target to be running in the ROT
+     * or exist on disk; nonexistent paths fail with MK_E_SYNTAX. */
+    bool exists = false;
+    IRunningObjectTable *r = nullptr;
+    if (bc->GetRunningObjectTable(&r) >= 0 && r) {
+        if (r->IsRunning(m) == S_OK) exists = true;
+        r->Release();
+    }
+    if (!exists) {
+        typedef DWORD (WINAPI *gfa_t)(const WCHAR *);
+        auto gfa = api<gfa_t>("kernel32", "GetFileAttributesW");
+        if (gfa && gfa((const WCHAR *)path.c_str()) != 0xFFFFFFFFu /* INVALID_FILE_ATTRIBUTES */) exists = true;
+    }
+    if (!exists) { m->Release(); return MK_E_SYNTAX; }
     size_t at = path.size();
     if (at == s.size()) { *eaten = (ULONG)at; *out = m; return S_OK; }
     /* each "!item" is an item moniker; one composite of all parts (linear in the string) */

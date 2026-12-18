@@ -3444,3 +3444,19 @@ src/user32_window.cpp     ^(window|user32ext|wave_813|wave_832|wave_946|wave_980
 src/user32_geom.cpp       ^(window|user32ext|nonclient|wave_813|wave_832|wave_1132_sweep91_u32_gdi)\b
 src/user32_events.cpp     ^(window|user32ext|wave_1132_sweep91_u32_gdi)\b
 src/user32_misc.cpp       ^(user32ext|wave_1132_sweep91_u32_gdi)\b
+# wave_1133: sweep91 win11_wineism_probes + ole_moniker_bind + nt_sec_tok_acl
+tests/wave_1133_sweep91_wineism_ole_sec.c ^wave_1133_sweep91_wineism_ole_sec\b
+src/atom.cpp              ^(atom|wave_1133_sweep91_wineism_ole_sec)\b
+src/user32.cpp            ^(window|user32ext|wave_1133_sweep91_wineism_ole_sec)\b
+src/kernel32.cpp          ^(threads|kernelext|wave_1133_sweep91_wineism_ole_sec)\b
+src/dbghelp.cpp           ^(dbghelp|wave_1067_abseil_dbghelp_pdb|wave_1133_sweep91_wineism_ole_sec)\b
+src/scrollbar.cpp         ^(compat|comctl32|wave_1133_sweep91_wineism_ole_sec)\b
+src/crypto.cpp            ^(security|dssenh|wave_1114_win11_wineisms_w2_reparse|wave_1133_sweep91_wineism_ole_sec)\b
+src/crypto_capi_rsa.inc   ^(security|dssenh|wave_1114_win11_wineisms_w2_reparse|wave_1133_sweep91_wineism_ole_sec)\b
+src/ole32_moniker.cpp     ^(storage|ole_wave1_573|com_conformance_586|wave_1133_sweep91_wineism_ole_sec)\b
+src/ole32_ext.cpp         ^(storage|ole_wave1_573|com_conformance_586|wave_1133_sweep91_wineism_ole_sec)\b
+src/p123_com_classes.cpp  ^(com_task_wmi_619|p123_com_classes_489|wave_1133_sweep91_wineism_ole_sec)\b
+src/security.cpp          ^(security|wave_1025_audit27_28|wave_1133_sweep91_wineism_ole_sec)\b
+src/security_access.cpp   ^(security|wave_1133_sweep91_wineism_ole_sec)\b
+src/security_sd.cpp       ^(security|wave_1133_sweep91_wineism_ole_sec)\b
+src/advapi32_ext.cpp      ^(security|p3_sec_442|wave_1133_sweep91_wineism_ole_sec)\b

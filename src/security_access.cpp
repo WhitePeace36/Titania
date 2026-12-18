@@ -101,7 +101,7 @@ static bool snap_has_sid(const token_snap &s, const void *sid, bool deny)
 }
 /* one pass over the DACL; restricted: match the restricting SIDs instead of the user and groups */
 static DWORD dacl_pass(const ACL_ *acl, const token_snap &tk, bool is_owner, bool restricted, const void *self, DWORD want, bool max,
-                       const GENERIC_MAPPING_ *map, const GUID *const *types, int ntypes, DWORD granted, bool *denied_out)
+                       const GENERIC_MAPPING_ *map, const GUID *const *types, int ntypes, DWORD granted, bool *denied_out, bool map_ace)
 {
     sid_buf ownr = make_sid(3, { 4 }) /* OWNER RIGHTS */, ps = make_sid(5, { 10 }) /* PRINCIPAL SELF */;
     DWORD remaining = want & ~granted, denied = 0;
@@ -124,7 +124,7 @@ static DWORD dacl_pass(const ACL_ *acl, const token_snap &tk, bool is_owner, boo
                 const BYTE *sid;
                 if (ace_type_applies(p, types, ntypes, &sid) && matches(sid, is_deny)) {
                     DWORD raw_m; memcpy(&raw_m, p + 4, 4);
-                    DWORD m = map_generic(raw_m, map);
+                    DWORD m = map_ace ? map_generic(raw_m, map) : raw_m;
                     if (is_deny) {
                         if (!max && (m & remaining)) { *denied_out = true; return granted; }
                         denied |= m & ~granted;
@@ -142,7 +142,7 @@ static DWORD dacl_pass(const ACL_ *acl, const token_snap &tk, bool is_owner, boo
     return granted;
 }
 static void access_check(const SD_ *sd, const token *tk, DWORD desired, const GENERIC_MAPPING_ *map, const void *self,
-                         const GUID *const *types, int ntypes, ac_out &r)
+                         const GUID *const *types, int ntypes, ac_out &r, bool map_ace = false)
 {
     r = { 0, 0, 0, { 0, 0 } };
     token_snap snap = snap_token(tk);
@@ -178,12 +178,12 @@ static void access_check(const SD_ *sd, const token *tk, DWORD desired, const GE
         }
         DWORD implicit = has_ownr ? 0 : 0x00060000 /* READ_CONTROL | WRITE_DAC */;
         bool denied = false;
-        DWORD g1 = dacl_pass(acl, snap, is_owner, false, self, want, max, map, types, ntypes, granted | (is_owner ? implicit : 0), &denied);
+        DWORD g1 = dacl_pass(acl, snap, is_owner, false, self, want, max, map, types, ntypes, granted | (is_owner ? implicit : 0), &denied, map_ace);
         if (denied) { r.status = ST_ACCESS_DENIED_; r.nused = 0; return; }
         if (!snap.restrict_sids.empty()) {
             bool r_owner = false;
             for (size_t i = 0; i < snap.restrict_sids.size() && owner; i++) if (sid_eq(owner, snap.restrict_sids[i].b)) r_owner = true;
-            DWORD g2 = dacl_pass(acl, snap, r_owner, true, self, want, max, map, types, ntypes, granted | (r_owner ? implicit : 0), &denied);
+            DWORD g2 = dacl_pass(acl, snap, r_owner, true, self, want, max, map, types, ntypes, granted | (r_owner ? implicit : 0), &denied, map_ace);
             if (denied) { r.status = ST_ACCESS_DENIED_; r.nused = 0; return; }
             g1 &= g2;
         }
@@ -300,7 +300,7 @@ DWORD tt_sec::object_access(const SD_ *sd, DWORD desired, const GENERIC_MAPPING_
     if (!t) return ERROR_ACCESS_DENIED;
     DWORD want = map_generic(desired & ~0x02000000u, map) | (desired & 0x02000000u);
     ac_out r;
-    access_check(sd, t.t, want, map, NULL, NULL, 0, r);   /* (as nt_access_check: token_priv_enabled locks) */
+    access_check(sd, t.t, want, map, NULL, NULL, 0, r, true);   /* (as nt_access_check: token_priv_enabled locks) */
     if (r.status == ST_PRIVILEGE_NOT_HELD_) return 1314;
     if (r.status) return ERROR_ACCESS_DENIED;
     *granted = r.granted;
@@ -316,7 +316,7 @@ DWORD tt_access_check_host(const void *sd, DWORD desired, const DWORD *map, DWOR
     const GENERIC_MAPPING_ *gm = (const GENERIC_MAPPING_ *)map;
     DWORD want = map_generic(desired & ~0x02000000u, gm) | (desired & 0x02000000u);
     ac_out r;
-    access_check((const SD_ *)sd, t.t, want, gm, NULL, NULL, 0, r);
+    access_check((const SD_ *)sd, t.t, want, gm, NULL, NULL, 0, r, true);
     if (r.status == ST_PRIVILEGE_NOT_HELD_) return 1314;
     if (r.status) return ERROR_ACCESS_DENIED;
     *granted = r.granted;

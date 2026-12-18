@@ -354,9 +354,12 @@ tt_class *tt_user32::find_class(const class_key &k, bool any)
  * (Win11 26100: a module's local class over its own global one is allowed and found first) */
 static bool class_taken(const class_key &k, bool global, bool system)   /* win_lock held */
 {
-    for (tt_class *c = classes; c; c = c->next)
-        if (c->system == system && class_named(c, k) &&
-            (system || (same_module(c->inst, k.inst) && (global || !c->global)) || (global && c->global))) return true;
+    for (tt_class *c = classes; c; c = c->next) {
+        if (!class_named(c, k)) continue;
+        if (system) { if (c->system) return true; continue; }
+        if (c->system) { if (global) return true; continue; }   /* built-in system classes are global: local classes may shadow them, CS_GLOBALCLASS may not (Win11 26100) */
+        if ((same_module(c->inst, k.inst) && (global || !c->global)) || (global && c->global)) return true;
+    }
     return false;
 }
 
@@ -576,6 +579,11 @@ ATOM tt_user32::register_class(const WNDCLASSEXW *wc, bool unicode, bool dual, i
     menu_name mn;
     if (!menu_name_from(wc->lpszMenuName, unicode, &mn)) return 0;
     const bool system = dual || fixed >= 0, global = wc->style & 0x4000 /* CS_GLOBALCLASS */;
+    if (global && !system) {   /* materialize a built-in system class so CS_GLOBALCLASS cannot duplicate it */
+        int ex, skind; UINT st;
+        tt_class tmp;
+        if (server_class(k.name) || tt_system_class_proc(k.name, &ex, &st, &skind)) find_or_system_class(k, false, &tmp);
+    }
     uint8_t *extra = (uint8_t *)calloc(1, (size_t)wc->cbClsExtra + 8);
     HICON sm_intern = wc->hIconSm ? nullptr : small_icon_of(wc->hIcon);   /* (outside win_lock: CopyImage) */
     pthread_mutex_lock(&win_lock);

@@ -64,7 +64,7 @@ enum { HIT_NOWHERE, HIT_TOP_ARROW, HIT_TOP_RECT, HIT_THUMB, HIT_BOTTOM_RECT, HIT
 
 extern "C" void tt_set_real_class(HWND, const char *);
 namespace {
-struct sb_info { int min = 0, max = 100, page = 0, pos = 0; UINT flags = 0; };
+struct sb_info { int min = 0, max = 100, pos = 0; UINT page = 0, flags = 0; };
 struct sb_win { sb_info bar[3]; bool std = false, ctl = false; };
 struct flat_sb {
     int cyvscroll = 0, cxhscroll = 0, cyhscroll = 0, cxvscroll = 0;
@@ -94,8 +94,8 @@ sb_info *info_of(HWND h, int bar, bool alloc)   /* sb_lock held */
     w.bar[SB_HORZ] = w.bar[SB_VERT] = sb_info();
     return &w.bar[bar];
 }
-int max_pos(const sb_info &s) { int hi = s.max - (s.page > 1 ? s.page - 1 : 0); return hi < s.min ? s.min : hi; }
-bool scrollable(const sb_info &s) { return s.min < s.max - (s.page > 1 ? s.page - 1 : 0); }
+int max_pos(const sb_info &s) { int64_t hi = (int64_t)s.max - (s.page > 1 ? (int64_t)s.page - 1 : 0); return hi < s.min ? s.min : (int)hi; }
+bool scrollable(const sb_info &s) { return (int64_t)s.min < (int64_t)s.max - (s.page > 1 ? (int64_t)s.page - 1 : 0); }
 
 /* geometry of a bar in its rectangle: arrows, thumb (0 length: none) */
 struct geom { RECT r; bool vert; int len, arrow, thumb_pos, thumb_len; };
@@ -109,14 +109,15 @@ geom layout(const sb_info &s, const RECT &r, bool vert, bool enabled)
     if (2 * g.arrow > g.len) g.arrow = g.len / 2;
     int shaft = g.len - 2 * g.arrow;
     g.thumb_pos = g.arrow; g.thumb_len = 0;
-    int range = max_pos(s) - s.min;
+    int64_t range = (int64_t)max_pos(s) - (int64_t)s.min;
     if (!enabled || (s.flags & ESB_DISABLE_BOTH) == ESB_DISABLE_BOTH || range <= 0 || shaft < 8) return g;
-    int tl = s.page ? muldiv(shaft, s.page, s.max - s.min + 1) : metric(vert ? 9 /* SM_CYVTHUMB */ : 10 /* SM_CXHTHUMB */);
+    int64_t span = (int64_t)s.max - (int64_t)s.min + 1;
+    int tl = s.page ? (int)((int64_t)shaft * (int64_t)s.page / span) : metric(vert ? 9 /* SM_CYVTHUMB */ : 10 /* SM_CXHTHUMB */);
     if (tl < 8) tl = 8;
     if (tl > shaft) return g;   /* no room to move: no thumb */
     g.thumb_len = tl;
     int p = s.pos < s.min ? s.min : s.pos > max_pos(s) ? max_pos(s) : s.pos;
-    g.thumb_pos = g.arrow + muldiv(shaft - tl, p - s.min, range);
+    g.thumb_pos = g.arrow + (int)((int64_t)(shaft - tl) * ((int64_t)p - (int64_t)s.min) / range);
     return g;
 }
 int hit_test(const geom &g, POINT pt)
@@ -132,10 +133,12 @@ int hit_test(const geom &g, POINT pt)
 }
 int thumb_val(const sb_info &s, const geom &g, int thumb_pos)
 {
-    int shaft = g.len - 2 * g.arrow, room = shaft - g.thumb_len, range = max_pos(s) - s.min;
+    int shaft = g.len - 2 * g.arrow, room = shaft - g.thumb_len;
+    int64_t range = (int64_t)max_pos(s) - (int64_t)s.min;
     if (room <= 0) return s.min;
-    int v = s.min + muldiv(thumb_pos - g.arrow, range, room);
-    return v < s.min ? s.min : v > max_pos(s) ? max_pos(s) : v;
+    int64_t v = (int64_t)s.min + ((int64_t)(thumb_pos - g.arrow) * range) / room;
+    int hi = max_pos(s);
+    return v < s.min ? s.min : v > hi ? hi : (int)v;
 }
 RECT part_rect(const geom &g, int a, int b)   /* [a, b) along the bar */
 {
@@ -189,8 +192,9 @@ void draw(HWND h, HDC dc, int bar)
     if (!ge.thumb_len) { g.fill(part_rect(ge, a, b), sysbrush(COLOR_SCROLLBAR)); return; }
     int tp = ge.thumb_pos;
     if (tracked && track.hit == HIT_THUMB) {   /* the thumb follows the drag */
-        int range = max_pos(s) - s.min, room = (b - a) - ge.thumb_len;
-        tp = a + (range > 0 ? muldiv(room, track.val - s.min, range) : 0);
+        int64_t range = (int64_t)max_pos(s) - (int64_t)s.min;
+        int room = (b - a) - ge.thumb_len;
+        tp = a + (range > 0 ? (int)((int64_t)room * ((int64_t)track.val - (int64_t)s.min) / range) : 0);
     }
     HANDLE shaft = sysbrush(COLOR_SCROLLBAR), dark = sysbrush(COLOR_3DDKSHADOW);
     g.fill(part_rect(ge, a, tp), tracked && track.pressed && track.hit == HIT_TOP_RECT ? dark : shaft);
@@ -223,11 +227,11 @@ int set_info(HWND h, int bar, const SCROLLINFO_ *arg, BOOL redraw_now)
 {
     if (!arg) return 0;
     SCROLLINFO_ copy = {}, *si = &copy;   /* program memory is read without sb_lock: a fault would leave it locked */
-    const UINT size = arg->cbSize;
-    if (size != sizeof copy && size != sizeof copy - 4) return 0;
+    constexpr size_t in_bytes = sizeof(SCROLLINFO_) - sizeof(int);   /* Win11 ignores cbSize in SetScrollInfo; nTrackPos is output-only */
+    if (!tt_mem_readable(arg, in_bytes)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     tt_window *w = tt_window_get(h);
     if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
-    memcpy(&copy, arg, size);
+    memcpy(&copy, arg, in_bytes);
     if (si->fMask & ~(SIF_ALL | SIF_DISABLENOSCROLL | SIF_RETURNPREV)) return 0;
     int ret, action = 0;   /* 1 refresh, 2 hide, 4 show */
     UINT new_flags;
@@ -244,15 +248,14 @@ int set_info(HWND h, int bar, const SCROLLINFO_ *arg, BOOL redraw_now)
         sb_info *s = info_of(h, bar, true);
         if (!s) return 0;
         int prev = s->pos;
-        if ((si->fMask & SIF_PAGE) && s->page != (int)si->nPage) { s->page = (int)si->nPage; action |= 1; }
+        if ((si->fMask & SIF_PAGE) && s->page != si->nPage) { s->page = si->nPage; action |= 1; }
         if ((si->fMask & SIF_POS) && s->pos != si->nPos) { s->pos = si->nPos; action |= 1; }
         if (si->fMask & SIF_RANGE) {
             if (si->nMax < si->nMin) si->nMax = si->nMin;   /* an inverted range is empty at its minimum (Win11 26100) */
-            if ((UINT)(si->nMax - si->nMin) >= 0x80000000u) { s->min = s->max = 0; action |= 1; }   /* one too wide becomes 0..0 */
-            else if (s->min != si->nMin || s->max != si->nMax) { s->min = si->nMin; s->max = si->nMax; action |= 1; }
+            if (s->min != si->nMin || s->max != si->nMax) { s->min = si->nMin; s->max = si->nMax; action |= 1; }
         }
-        if (s->page < 0) s->page = 0;
-        else if (s->page > s->max - s->min + 1) s->page = s->max - s->min + 1;
+        int64_t span = (int64_t)s->max - (int64_t)s->min + 1;
+        if ((int64_t)s->page > span) s->page = (UINT)span;
         if (s->pos < s->min) s->pos = s->min;
         else if (s->pos > max_pos(*s)) s->pos = max_pos(*s);
         if ((si->fMask & SIF_ALL) && (si->fMask & (SIF_RANGE | SIF_PAGE | SIF_DISABLENOSCROLL))) {
@@ -467,6 +470,7 @@ static WINAPI BOOL tt_SetScrollRange(HWND h, int bar, int lo, int hi, BOOL redra
 static BOOL get_range(HWND h, int bar, int *lo, int *hi)
 {
     if (!tt_window_get(h) && !tt_xwin_owner(h, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (bar < 0 || bar > 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     int min = 0, max = 0;   /* no state yet: 0..0 */
     {
         tt::ScopedLock l(sb_lock);
