@@ -128,6 +128,39 @@ static HWND make_lv(DWORD style)
 {
     return CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | style, 0, 0, 300, 200, lvparent, (HMENU)5, NULL, NULL);
 }
+static HWND make_lv_v6(DWORD style)
+{
+    static const char kMan[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n"
+        "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">\r\n"
+        "<dependency><dependentAssembly><assemblyIdentity type=\"win32\" "
+        "name=\"Microsoft.Windows.Common-Controls\" version=\"6.0.0.0\" "
+        "processorArchitecture=\"*\" publicKeyToken=\"6595b64144ccf1df\" language=\"*\"/>"
+        "</dependentAssembly></dependency></assembly>\r\n";
+    WCHAR tmp[MAX_PATH], mpath[MAX_PATH + 32];
+    HWND lv = NULL;
+    if (!GetTempPathW(MAX_PATH, tmp)) return make_lv(style);
+    swprintf(mpath, MAX_PATH + 32, L"%lscc32_v6_%lu.manifest", tmp, (unsigned long)GetCurrentProcessId());
+    HANDLE fh = CreateFileW(mpath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (fh != INVALID_HANDLE_VALUE) {
+        DWORD nw = 0;
+        WriteFile(fh, kMan, (DWORD)(sizeof(kMan) - 1), &nw, NULL);
+        CloseHandle(fh);
+        ACTCTXW ac = { sizeof(ac) };
+        ac.lpSource = mpath;
+        HANDLE hctx = CreateActCtxW(&ac);
+        if (hctx != INVALID_HANDLE_VALUE) {
+            ULONG_PTR ck = 0;
+            if (ActivateActCtx(hctx, &ck)) {
+                lv = make_lv(style);
+                DeactivateActCtx(0, ck);
+            }
+            ReleaseActCtx(hctx);
+        }
+        DeleteFileW(mpath);
+    }
+    return lv;
+}
 static int insert(HWND lv, int at, const WCHAR *text, LPARAM lp)
 {
     LVITEMW it = { LVIF_TEXT | LVIF_PARAM }; it.iItem = at; it.pszText = (WCHAR *)text; it.lParam = lp;
@@ -654,8 +687,8 @@ static void test_listview_groups_more(void)
     CHECK(sum == 64 * 65 / 2);
     DPA_Destroy(d);
 
-    /* the icon and small icon layouts: a group's items in rows under its header */
-    lv = make_lv(LVS_ICON);
+    /* the icon and small icon layouts: a group's items in rows under its header (v6 for LVM_SETVIEW) */
+    lv = make_lv_v6(LVS_ICON);
     add_group(lv, 1); add_group(lv, 2);
     for (int k = 0; k < 4; k++) add_item(lv, k, k < 2 ? 1 : 2);
     CHECK(ListView_EnableGroupView(lv, TRUE) == 1);
@@ -809,8 +842,8 @@ static void test_listview_more(void)
     CHECK(SendMessageW(lv, CCM_GETUNICODEFORMAT, 0, 0) == FALSE);
     DestroyWindow(lv);
 
-    /* other views */
-    lv = make_lv(LVS_ICON);
+    /* other views (v6 for LVM_SETVIEW / LVM_GETVIEW) */
+    lv = make_lv_v6(LVS_ICON);
     for (int k = 0; k < 6; k++) insert(lv, k, L"icon", k);
     POINT p0, p1;
     CHECK(ListView_GetItemPosition(lv, 0, &p0) && ListView_GetItemPosition(lv, 1, &p1) && p1.x > p0.x && p1.y == p0.y);
@@ -2004,10 +2037,10 @@ static void test_tab(void)
     CHECK(SendMessageW(tab, TCM_GETITEMW, 1, (LPARAM)&it) && (it.dwState & TCIS_HIGHLIGHTED) && (it.dwState & TCIS_BUTTONPRESSED));
     CHECK(SendMessageW(tab, TCM_HIGHLIGHTITEM, 1, MAKELPARAM(FALSE, 0)) && !SendMessageW(tab, TCM_HIGHLIGHTITEM, 7, MAKELPARAM(TRUE, 0)));
     /* item rectangles: left to right, from the selected-tab offset, sized by the text */
-    RECT r0, r1, r2;
+    RECT r0, r1, r2, rbad;
     CHECK(SendMessageW(tab, TCM_GETITEMRECT, 0, (LPARAM)&r0) && SendMessageW(tab, TCM_GETITEMRECT, 1, (LPARAM)&r1) && SendMessageW(tab, TCM_GETITEMRECT, 2, (LPARAM)&r2));
     CHECK(r0.left == 2 && r1.left == r0.right && r2.left == r1.right && r2.right - r2.left > r0.right - r0.left && r0.top == 2 && r0.bottom > 10);
-    CHECK(!SendMessageW(tab, TCM_GETITEMRECT, 3, (LPARAM)&r0));
+    CHECK(!SendMessageW(tab, TCM_GETITEMRECT, 3, (LPARAM)&rbad));
     CHECK(SendMessageW(tab, TCM_GETROWCOUNT, 0, 0) == 1);
     /* hit-testing */
     TCHITTESTINFO hi = { { r2.left + 3, r2.top + 3 } };
