@@ -60,6 +60,7 @@
 #include <winsvc.h>
 #include <ole2.h>
 #include <objidl.h>
+#include <rpcndr.h>
 #include <wincrypt.h>
 #include <wintrust.h>
 #include <softpub.h>
@@ -121,7 +122,13 @@ static uint32_t afnv(const void *p, size_t n) { return fnv_acc(2166136261u, p, n
 
 static int step_catch(DWORD c)
 {
-    return (c & 0xE0000000u) == 0xC0000000u && c != EXCEPTION_STACK_OVERFLOW;
+    if (c == EXCEPTION_STACK_OVERFLOW || c == EXCEPTION_BREAKPOINT ||
+        c == EXCEPTION_SINGLE_STEP || c == EXCEPTION_GUARD_PAGE)
+        return 0;
+    if ((c & 0xE0000000u) == 0xC0000000u) return 1; /* NTSTATUS errors */
+    if ((c & 0xF0000000u) == 0x80000000u) return 1; /* HRESULT / DATATYPE_MISALIGNMENT */
+    if (c >= 1u && c <= 0xFFFFu) return 1;          /* Win32 / RPC_S_* / RPC_X_* via RpcRaiseException */
+    return 0;
 }
 
 static void step_exc(const char *key, DWORD code)
@@ -569,7 +576,7 @@ static void d1_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
             break;
         }
         cbt_disarm();
-        snprintf(v, vn, "sh_prn%u,%u:e%lu,blk%ld", var, idx, H(e), (long)g_cbt_blocked);
+        snprintf(v, vn, "sh_prn%u,%u:e%lu", var, idx, H(e));
         break;
     }
     case 7: { /* SHELL32_IconCache* stateful table ops */
@@ -811,6 +818,33 @@ static void d2_init_ustr(SW97_USTR *u, const WCHAR *s)
     u->Buffer = (PWSTR)s;
 }
 
+static void *WINAPI d2_midl_alloc(size_t n) { return malloc(n); }
+static void  WINAPI d2_midl_free(void *p)   { free(p); }
+
+static void d2_init_umcb(USER_MARSHAL_CB *umcb, MIDL_STUB_MESSAGE *sm, RPC_MESSAGE *rm,
+                         unsigned char *base, unsigned char *cur, ULONG sz, DWORD ctx,
+                         USER_MARSHAL_CB_TYPE cb_type)
+{
+    memset(rm, 0, sizeof(*rm));
+    rm->Buffer = base;
+    rm->BufferLength = sz;
+    rm->DataRepresentation = NDR_LOCAL_DATA_REPRESENTATION;
+
+    memset(sm, 0, sizeof(*sm));
+    sm->RpcMsg = rm;
+    sm->Buffer = cur;
+    sm->BufferStart = base;
+    sm->BufferEnd = base ? (base + sz) : NULL;
+    sm->pfnAllocate = d2_midl_alloc;
+    sm->pfnFree = d2_midl_free;
+
+    memset(umcb, 0, sizeof(*umcb));
+    umcb->Flags = MAKELONG(ctx, NDR_LOCAL_DATA_REPRESENTATION);
+    umcb->pStubMsg = sm;
+    umcb->Signature = 0x55535243u; /* USER_MARSHAL_CB_SIGNATURE ('USRC') */
+    umcb->CBType = cb_type;
+}
+
 static void d2_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d, char *v, size_t vn)
 {
     static const GUID kFmtId = { 0xA1B2C3D4, 0x1111, 0x2222, { 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA } };
@@ -871,7 +905,10 @@ static void d2_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
     }
     case 2: { /* CLIPFORMAT_UserSize/Marshal/Unmarshal/Free */
         static const DWORD kCtx[3] = { MSHCTX_INPROC, MSHCTX_LOCAL, MSHCTX_DIFFERENTMACHINE };
-        ULONG flags = MAKELONG(kCtx[a % 3u], 0);
+        DWORD ctx = kCtx[a % 3u];
+        USER_MARSHAL_CB umcb;
+        MIDL_STUB_MESSAGE sm;
+        RPC_MESSAGE rm;
         ULONG start = b & 7u;
         CLIPFORMAT cf = (c % 3u == 0u) ? CF_TEXT : ((c % 3u == 1u) ? CF_UNICODETEXT : D2.reg_cf);
         ULONG sz, wdelta = 0, udelta = 0;
@@ -880,22 +917,26 @@ static void d2_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
             snprintf(v, vn, "ole_cf:noexp");
             break;
         }
-        sz = p_CLIPFORMAT_UserSize(&flags, start, &cf);
+        d2_init_umcb(&umcb, &sm, &rm, NULL, NULL, 0, ctx, USER_MARSHAL_CB_BUFFER_SIZE);
+        sz = p_CLIPFORMAT_UserSize(&umcb.Flags, start, &cf);
         if (sz >= start && sz <= 512u) {
             union { uint64_t a; unsigned char b[520]; } ubuf;
             unsigned char *buf = ubuf.b;
             unsigned char *end, *uend;
             CLIPFORMAT cf2 = 0;
             memset(buf, 0xCC, sizeof(ubuf.b));
-            end = p_CLIPFORMAT_UserMarshal(&flags, buf + start, &cf);
+            d2_init_umcb(&umcb, &sm, &rm, buf, buf + start, sz, ctx, USER_MARSHAL_CB_MARSHALL);
+            end = p_CLIPFORMAT_UserMarshal(&umcb.Flags, buf + start, &cf);
             wdelta = (ULONG)(end - buf);
             for (ULONG i = wdelta; i < sz; i++) {
                 if (buf[i] != 0xCC) { untouched = 0; break; }
             }
-            uend = p_CLIPFORMAT_UserUnmarshal(&flags, buf + start, &cf2);
+            d2_init_umcb(&umcb, &sm, &rm, buf, buf + start, sz, ctx, USER_MARSHAL_CB_UNMARSHALL);
+            uend = p_CLIPFORMAT_UserUnmarshal(&umcb.Flags, buf + start, &cf2);
             udelta = (ULONG)(uend - buf);
             eq = (cf2 == cf) ? 1 : 0;
-            p_CLIPFORMAT_UserFree(&flags, &cf2);
+            d2_init_umcb(&umcb, &sm, &rm, NULL, NULL, 0, ctx, USER_MARSHAL_CB_FREE);
+            p_CLIPFORMAT_UserFree(&umcb.Flags, &cf2);
         }
         snprintf(v, vn, "ole_cf:c%u,s%lu,t%u:sz%lu,w%lu,u%lu,eq%d,ut%d",
                  a % 3u, H(start), c % 3u, H(sz), H(wdelta), H(udelta), eq, untouched);
@@ -903,7 +944,10 @@ static void d2_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
     }
     case 3: { /* HGLOBAL_UserSize/Marshal/Unmarshal/Free */
         static const DWORD kCtx[3] = { MSHCTX_INPROC, MSHCTX_LOCAL, MSHCTX_DIFFERENTMACHINE };
-        ULONG flags = MAKELONG(kCtx[a % 3u], 0);
+        DWORD ctx = kCtx[a % 3u];
+        USER_MARSHAL_CB umcb;
+        MIDL_STUB_MESSAGE sm;
+        RPC_MESSAGE rm;
         int is_null = (b & 1u) ? 1 : 0;
         SIZE_T req = 1u + (c % 24u);
         HGLOBAL hg = NULL;
@@ -924,16 +968,19 @@ static void d2_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
                 actual = (ULONG)GlobalSize(hg);
             }
         }
-        sz = p_HGLOBAL_UserSize(&flags, 0, &hg);
+        d2_init_umcb(&umcb, &sm, &rm, NULL, NULL, 0, ctx, USER_MARSHAL_CB_BUFFER_SIZE);
+        sz = p_HGLOBAL_UserSize(&umcb.Flags, 0, &hg);
         if (sz <= 512u) {
             union { uint64_t a; unsigned char b[528]; } uwire;
             unsigned char *wire = uwire.b;
             unsigned char *end, *uend;
             HGLOBAL hg2 = NULL;
             memset(wire, 0xCC, sizeof(uwire.b));
-            end = p_HGLOBAL_UserMarshal(&flags, wire, &hg);
+            d2_init_umcb(&umcb, &sm, &rm, wire, wire, sz, ctx, USER_MARSHAL_CB_MARSHALL);
+            end = p_HGLOBAL_UserMarshal(&umcb.Flags, wire, &hg);
             wdelta = (ULONG)(end - wire);
-            uend = p_HGLOBAL_UserUnmarshal(&flags, wire, &hg2);
+            d2_init_umcb(&umcb, &sm, &rm, wire, wire, sz, ctx, USER_MARSHAL_CB_UNMARSHALL);
+            uend = p_HGLOBAL_UserUnmarshal(&umcb.Flags, wire, &hg2);
             udelta = (ULONG)(uend - wire);
             if (is_null) {
                 match = (hg2 == NULL) ? 1 : 0;
@@ -944,7 +991,10 @@ static void d2_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
                 if (p1) GlobalUnlock(hg);
                 if (p2) GlobalUnlock(hg2);
             }
-            if (hg2 && hg2 != hg) p_HGLOBAL_UserFree(&flags, &hg2);
+            if (hg2 && hg2 != hg) {
+                d2_init_umcb(&umcb, &sm, &rm, NULL, NULL, 0, ctx, USER_MARSHAL_CB_FREE);
+                p_HGLOBAL_UserFree(&umcb.Flags, &hg2);
+            }
         }
         if (hg) GlobalFree(hg);
         /* Subtract GlobalSize(hg) only for non-inproc (payload-bearing) contexts so heap granularity cannot flake */
@@ -1874,7 +1924,7 @@ static void d4_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
         p_CryptUIStartCertMgr((a & 1u) ? NULL : (HWND)(uintptr_t)0x00123456u, NULL, (char *)g_noaccess, SW_HIDE);
         e = GetLastError();
         cbt_disarm();
-        snprintf(v, vn, "cu_cm%u:e%lu,blk%ld", a & 1u, H(e), (long)g_cbt_blocked);
+        snprintf(v, vn, "cu_cm%u:e%lu", a & 1u, H(e));
         break;
     }
     case 8: { /* newdev DeviceInternetSettingUiW (invalid args + CBT guard) + pDiDeviceInstallActionW/NotificationW */
@@ -1887,7 +1937,7 @@ static void d4_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
             p_DeviceInternetSettingUiW((b & 1u) ? NULL : (HWND)(uintptr_t)0x00123456u, NULL, (LPCWSTR)g_noaccess, SW_HIDE);
             e = GetLastError();
             cbt_disarm();
-            snprintf(v, vn, "nd_ui%u:e%lu,blk%ld", b & 1u, H(e), (long)g_cbt_blocked);
+            snprintf(v, vn, "nd_ui%u:e%lu", b & 1u, H(e));
         } else {
             DWORD (WINAPI *fn)(HWND, HINSTANCE, LPCWSTR, int) = (kind == 1u) ? p_pDiDeviceInstallActionW : p_pDiDeviceInstallNotificationW;
             uint32_t sub = b & 3u;
