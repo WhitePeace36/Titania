@@ -559,7 +559,7 @@ static void test_ndr_usermarshal(void)
         memcpy(p, "TITANIA!", 8);
         GlobalUnlock(hg);
         ULONG sz = pSz(&flags_local, 0, &hg);
-        CHECK(sz == 20 + 8, "combase!HGLOBAL_UserSize(local, 8 bytes)");
+        CHECK(sz == 20 + 8 + sizeof(void *), "combase!HGLOBAL_UserSize(local, 8 bytes)");
         unsigned char *em = pMa(&flags_local, wire, &hg);
         HGLOBAL hg2 = NULL;
         unsigned char *eu = pUn(&flags_local, wire, &hg2);

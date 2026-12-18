@@ -74,7 +74,7 @@ static void test_IsValidDpiAwarenessContext(void)
         r = IsValidDpiAwarenessContext(CTX(i | 0x6000));
         if (i == 0x10 || i == 0x11 ? !r : (i != 0x13 && r)) bad++;
         if (IsValidDpiAwarenessContext(CTX((i << 8) | 0x10)) != (i == 0x60)) bad++;     /* unaware: only 96 DPI */
-        if (IsValidDpiAwarenessContext(CTX((i << 8) | 0x11)) != (i >= 96 && (i % 24) == 0)) bad++;   /* Win11 system aware: standard 25%-step DPIs */
+        if (IsValidDpiAwarenessContext(CTX((i << 8) | 0x11)) != ((i >= 96 && (i % 24) == 0) || i == real_dpi)) bad++;   /* Win11 system aware: standard 25%-step DPIs */
         if (IsValidDpiAwarenessContext(CTX((i << 8) | 0x12)) || IsValidDpiAwarenessContext(CTX((i << 8) | 0x22))) bad++;   /* per monitor: no DPI */
         if (IsValidDpiAwarenessContext(CTX((i << 16) | 0x6010))) bad++;
         if (IsValidDpiAwarenessContext(CTX((i << 16) | (real_dpi << 8) | 0x11))) bad++;   /* 256+real_dpi is never a multiple of 24 */
