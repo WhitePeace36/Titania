@@ -718,6 +718,7 @@ bool tt_dbg_output(const char *a, const WCHAR *w)
     return true;
 }
 /* the start of a process created with DEBUG_PROCESS (before any DllMain): the port, then the events */
+extern "C" void tt_heap_apply_debug_flags(void);
 void tt_dbg_process_start(tt_module *main)
 {
     /* the creator hands the port over right after CreateProcess; a creator that ends first was our debugger */
@@ -734,7 +735,10 @@ void tt_dbg_process_start(tt_module *main)
     /* a process created by a debugger has the debug heap flags (FLG_HEAP_ENABLE_TAIL_CHECK | FREE_CHECK |
      * VALIDATE_PARAMETERS), as on Windows, unless _NO_DEBUG_HEAP=1 */
     char *nd = tt_env_get("_NO_DEBUG_HEAP");
-    if (!(nd && nd[0] == '1')) *(volatile uint32_t *)(tt_peb + PEB_NtGlobalFlag) |= 0x70;
+    if (!(nd && nd[0] == '1')) {
+        *(volatile uint32_t *)(tt_peb + PEB_NtGlobalFlag) |= 0x70;
+        tt_heap_apply_debug_flags();
+    }
     free(nd);
     tt_thread *self = tt_current();
     dbg_msg m;

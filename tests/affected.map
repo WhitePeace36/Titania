@@ -4339,3 +4339,13 @@ src/sync.cpp              ^(wave_1227_w24_s108_p3|wave_1222_w23_s105_core|sync)\
 tests/wave_1229_peb_post_process_init.c ^wave_1229_peb_post_process_init\b
 src/loader.cpp            ^wave_1229_peb_post_process_init\b
 src/process.cpp           ^wave_1229_peb_post_process_init\b
+
+# wave_1230_heap_peb_antidebug: Win11 26100 _HEAP header, PEB->ProcessHeaps sync, debug heap flags, TEB.CurrentLocale, KUSER.TimeZoneId, gdi32!pGdiSharedHandleTable
+tests/wave_1230_heap_peb_antidebug.c ^wave_1230_heap_peb_antidebug\b
+src/kernel32_heap.cpp     ^(wave_1230_heap_peb_antidebug|realgame_bdo_heap_464|heapexec|ntdll)\b
+src/process.cpp           ^(wave_1230_heap_peb_antidebug|process|wave_1219_peb_crossproc_teb_flags)\b
+src/debugapi.cpp          ^(wave_1230_heap_peb_antidebug|debugapi)\b
+src/nls.cpp               ^(wave_1230_heap_peb_antidebug|process)\b
+src/kuser.cpp             ^(wave_1230_heap_peb_antidebug)\b
+src/gdi.cpp               ^(wave_1230_heap_peb_antidebug|gdi)\b
+src/gdi_ext.cpp           ^(wave_1230_heap_peb_antidebug|gdi)\b

@@ -98,16 +98,96 @@ static inline size_t *heap_hdr(void *p) { return (size_t *)p - 2; }
 #define HEAP_CREATE_ENABLE_EXECUTE_ 0x40000
 #define HEAP_GENERATE_EXCEPTIONS_ 0x4
 #define HEAP_GROWABLE_ 0x2
+#define HEAP_DEBUG_FLAGS_ 0x40000060u   /* TAIL_CHECKING | FREE_CHECKING | VALIDATE_PARAMETERS */
 struct xheap;
 struct lfh_slab;
 struct lfh_state;
+struct nt_heap_entry { uintptr_t w[2]; };
+struct nt_heap_hdr {
+    nt_heap_entry Entry;
+    ULONG SegmentSignature;
+    ULONG SegmentFlags;
+    LIST_ENTRY SegmentListEntry;
+    void *Heap;
+    void *BaseAddress;
+    ULONG NumberOfPages;
+    TT_PAD64(pad_seg0)
+    void *FirstEntry;
+    void *LastValidEntry;
+    ULONG NumberOfUnCommittedPages;
+    ULONG NumberOfUnCommittedRanges;
+    USHORT SegmentAllocatorBackTraceIndex;
+    USHORT Reserved;
+    TT_PAD64(pad_seg1)
+    LIST_ENTRY UCRSegmentList;
+    ULONG Flags;
+    ULONG ForceFlags;
+    ULONG CompatibilityFlags;
+    ULONG EncodeFlagMask;
+    nt_heap_entry Encoding;
+    ULONG Interceptor;
+    ULONG VirtualMemoryThreshold;
+    ULONG Signature;
+    TT_PAD64(pad_hdr0)
+    SIZE_T SegmentReserve;
+    SIZE_T SegmentCommit;
+    SIZE_T DeCommitFreeBlockThreshold;
+    SIZE_T DeCommitTotalFreeThreshold;
+    SIZE_T TotalFreeSize;
+    SIZE_T MaximumAllocationSize;
+    USHORT ProcessHeapsListIndex;
+    USHORT HeaderValidateLength;
+    TT_PAD64(pad_hdr1)
+    void *HeaderValidateCopy;
+    USHORT NextAvailableTagIndex;
+    USHORT MaximumTagIndex;
+    TT_PAD64(pad_hdr2)
+    void *TagEntries;
+    LIST_ENTRY UCRList;
+    ULONG_PTR AlignRound;
+    ULONG_PTR AlignMask;
+    LIST_ENTRY VirtualAllocdBlocks;
+    LIST_ENTRY SegmentList;
+    USHORT AllocatorBackTraceIndex;
+    USHORT pad_hdr3;
+    ULONG NonDedicatedListLength;
+    void *BlocksIndex;
+    void *UCRIndex;
+    void *PseudoTagEntries;
+    LIST_ENTRY FreeLists;
+    void *LockVariable;
+    void *CommitRoutine;
+    void *StackTraceInitVar;
+    SIZE_T CommitLimitData[4];
+    void *FrontEndHeap;
+    USHORT FrontHeapLockCount;
+    uint8_t FrontEndHeapType;
+    uint8_t RequestedFrontEndHeapType;
+    TT_PAD64(pad_hdr4)
+};
+static_assert(offsetof(nt_heap_hdr, SegmentSignature) == (TT_64 ? 0x10 : 0x08), "_HEAP.SegmentSignature");
+static_assert(offsetof(nt_heap_hdr, SegmentListEntry) == (TT_64 ? 0x18 : 0x10), "_HEAP.SegmentListEntry");
+static_assert(offsetof(nt_heap_hdr, Heap) == (TT_64 ? 0x28 : 0x18), "_HEAP.Heap");
+static_assert(offsetof(nt_heap_hdr, BaseAddress) == (TT_64 ? 0x30 : 0x1C), "_HEAP.BaseAddress");
+static_assert(offsetof(nt_heap_hdr, Flags) == (TT_64 ? 0x70 : 0x40), "_HEAP.Flags");
+static_assert(offsetof(nt_heap_hdr, ForceFlags) == (TT_64 ? 0x74 : 0x44), "_HEAP.ForceFlags");
+static_assert(offsetof(nt_heap_hdr, EncodeFlagMask) == (TT_64 ? 0x7C : 0x4C), "_HEAP.EncodeFlagMask");
+static_assert(offsetof(nt_heap_hdr, Encoding) == (TT_64 ? 0x80 : 0x50), "_HEAP.Encoding");
+static_assert(offsetof(nt_heap_hdr, VirtualMemoryThreshold) == (TT_64 ? 0x94 : 0x5C), "_HEAP.VirtualMemoryThreshold");
+static_assert(offsetof(nt_heap_hdr, Signature) == (TT_64 ? 0x98 : 0x60), "_HEAP.Signature");
+static_assert(offsetof(nt_heap_hdr, ProcessHeapsListIndex) == (TT_64 ? 0xD0 : 0x7C), "_HEAP.ProcessHeapsListIndex");
+static_assert(offsetof(nt_heap_hdr, VirtualAllocdBlocks) == (TT_64 ? 0x110 : 0x9C), "_HEAP.VirtualAllocdBlocks");
+static_assert(offsetof(nt_heap_hdr, SegmentList) == (TT_64 ? 0x120 : 0xA4), "_HEAP.SegmentList");
+static_assert(offsetof(nt_heap_hdr, FreeLists) == (TT_64 ? 0x150 : 0xC0), "_HEAP.FreeLists");
+static_assert(offsetof(nt_heap_hdr, FrontEndHeapType) == (TT_64 ? 0x1A2 : 0xEA), "_HEAP.FrontEndHeapType");
 struct xchunk { size_t size; xheap *heap; };   /* then n and magic (in use) or the next link and 0 (free); the block */
-struct xseg { xseg *next, *prev; size_t size, reserved; };   /* every segment starts with one; the first segment's is the heap's */
+struct xseg { xseg *next, *prev; size_t size, reserved; };   /* every extra segment starts with one; seg0 lives after hdr */
 static const size_t XNBINS = 64 + 4 * (sizeof(size_t) * 8 - 10), XMAPW = (XNBINS + 63) / 64;
 /* (h->lock is a no-suspend region like Titania's other plain mutexes: pthread_mutex_lock is tt_mutex_lock_ns,
  * titania.h; SuspendThread never stops a thread holding it. HeapLock takes it with the plain functions:
  * the program holds it across calls) */
 struct xheap {
+    nt_heap_hdr hdr;                   /* Win11 26100 _HEAP prefix at offset 0 for raw-memory readers */
     xseg seg0;
     size_t sig;
     pthread_mutex_t lock;
@@ -140,7 +220,9 @@ static const size_t XHDR = 4 * XW;                         /* [size, heap, n, ma
 static const size_t XMIN = (6 * XW + 15) & ~(size_t)15;    /* a free chunk: + the back link (in the block) and the size at its end */
 static const size_t XSEG = 48, XFENCE = 16, XSEG_MIN = 1u << 20, XHEAP_HDR = (sizeof(xheap) + XW + 15) & ~(size_t)15;
 static const size_t XFIXED_MAX = sizeof(void *) == 8 ? 0xFE000 : 0x7F000;   /* a fixed-size heap's blocks: "slightly less" than 1 MiB / 512 KiB */
-static_assert(sizeof(xseg) + XW <= XSEG && XW <= XFENCE && XHEAP_HDR < 0x1000 && (XHDR & 15) == 0, "segment layout");
+static_assert(offsetof(xheap, hdr) == 0 && sizeof(xseg) + XW <= XSEG && XW <= XFENCE &&
+              XHEAP_HDR < 0x1000 && XHEAP_HDR + XFENCE + XMIN <= 0x400 * sizeof(void *) && (XHDR & 15) == 0,
+              "segment layout");
 static inline size_t xheap_magic(const void *user) { return heap_magic(user) ^ (size_t)0x58484541ul; }
 static inline size_t xheap_sig(const xheap *h) { return (size_t)0x5054484541504853ull ^ (size_t)(uintptr_t)h; }
 static inline xchunk *xh_chunk(const void *user) { return (xchunk *)((uint8_t *)user - XHDR); }
@@ -154,8 +236,9 @@ static inline void xh_or_size(xchunk *c, size_t f) { __atomic_store_n(&c->size, 
 static inline void xh_and_size(xchunk *c, size_t m) { __atomic_store_n(&c->size, c->size & m, __ATOMIC_RELAXED); }
 static inline xchunk *xh_next(xchunk *c) { return (xchunk *)((uint8_t *)c + xh_csize(c)); }
 static inline xchunk *xh_prev(xchunk *c) { return (xchunk *)((uint8_t *)c - ((size_t *)c)[-1]); }   /* when !PINUSE */
-static inline xchunk *xh_first(xseg *s, xheap *h) { return (xchunk *)((uint8_t *)s + (s == &h->seg0 ? XHEAP_HDR : XSEG)); }
-static inline xchunk *xh_fence(xseg *s) { return (xchunk *)((uint8_t *)s + s->size - XFENCE); }
+static inline uint8_t *xh_seg_base(const xseg *s, const xheap *h) { return s == &h->seg0 ? (uint8_t *)h : (uint8_t *)s; }
+static inline xchunk *xh_first(xseg *s, xheap *h) { return (xchunk *)(xh_seg_base(s, h) + (s == &h->seg0 ? XHEAP_HDR : XSEG)); }
+static inline xchunk *xh_fence(xseg *s, const xheap *h) { return (xchunk *)(xh_seg_base(s, h) + s->size - XFENCE); }
 static xheap *g_process_heap;
 static pthread_mutex_t ph_init_lock = PTHREAD_MUTEX_INITIALIZER;
 static xheap *heaps_first, *heaps_last;   /* the private heaps, oldest first */
@@ -253,7 +336,7 @@ static inline xseg *xh_find_seg(xheap *h, const void *p)
     uintptr_t a = (uintptr_t)p;
     if (!a || (a & 15)) return NULL;
     for (xseg *s = &h->seg0; s; s = s->next) {
-        uintptr_t lo = (uintptr_t)xh_first(s, h), hi = (uintptr_t)xh_fence(s);
+        uintptr_t lo = (uintptr_t)xh_first(s, h), hi = (uintptr_t)xh_fence(s, h);
         if (a >= lo && hi > a && hi - a >= XMIN) return s;
     }
     return NULL;
@@ -269,7 +352,7 @@ static bool xh_unlink(xheap *h, xchunk *c)   /* (c's size as it was linked; vali
     xseg *sc = xh_find_seg(h, c);
     if (!sc) { xh_corrupt_log("xh_unlink(seg)", h, c); return false; }
     size_t sz = xh_csize(c);
-    uintptr_t hi = (uintptr_t)xh_fence(sc);
+    uintptr_t hi = (uintptr_t)xh_fence(sc, h);
     if ((c->size & XH_INUSE) || sz < XMIN || (sz & 15) || sz > hi - (uintptr_t)c || xh_magic_of(c) != 0) {
         xh_corrupt_log("xh_unlink(hdr)", h, c);
         return false;
@@ -296,7 +379,7 @@ static bool xh_unlink(xheap *h, xchunk *c)   /* (c's size as it was linked; vali
  * before it says how far that is, for the free of a first chunk) */
 static xchunk *xh_format(xheap *h, xseg *s, size_t hdr, size_t area)
 {
-    xchunk *c = (xchunk *)((uint8_t *)s + hdr);
+    xchunk *c = (xchunk *)(xh_seg_base(s, h) + hdr);
     ((size_t *)c)[-1] = hdr;
     xh_set_size(c, area | XH_PINUSE | XH_FIRST);   /* nothing before it to merge with */
     xchunk *fence = xh_next(c);
@@ -311,7 +394,7 @@ static xchunk *xh_grow_commit(xheap *h, size_t need)
     if (h->fixed || h->is_process || need > (size_t)-1 / 2) return NULL;
     for (xseg *s = &h->seg0; s; s = s->next) {
         if (s->size >= s->reserved) continue;
-        xchunk *old_fence = xh_fence(s);
+        xchunk *old_fence = xh_fence(s, h);
         xchunk *tail = NULL;
         size_t tail_sz = 0;
         if (!(old_fence->size & XH_PINUSE)) {
@@ -329,9 +412,11 @@ static xchunk *xh_grow_commit(xheap *h, size_t need)
         size_t delta = (need + 0xFFFu) & ~(size_t)0xFFFu;
         if (delta > avail) delta = min_delta;
         DWORD err = 0;
-        if (!tt_virtual_alloc((uint8_t *)s + s->size, delta, MEM_COMMIT, xh_prot(h->flags), &err)) continue;
+        if (!tt_virtual_alloc(xh_seg_base(s, h) + s->size, delta, MEM_COMMIT, xh_prot(h->flags), &err)) continue;
         bool merged = tail && xh_unlink(h, tail);
         s->size += delta;
+        if (s == &h->seg0)
+            h->hdr.NumberOfUnCommittedPages = (ULONG)((s->reserved > s->size ? s->reserved - s->size : 0) / 0x1000u);
         xchunk *c;
         if (merged) {
             c = tail;
@@ -340,7 +425,7 @@ static xchunk *xh_grow_commit(xheap *h, size_t need)
             c = old_fence;
             xh_set_size(c, delta | XH_PINUSE);
         }
-        xh_set_size(xh_fence(s), XH_INUSE);
+        xh_set_size(xh_fence(s, h), XH_INUSE);
         xh_link(h, c);
         return c;
     }
@@ -571,7 +656,7 @@ static void xh_release(xheap *h, xchunk *c)
 {
     xseg *seg = xh_find_seg(h, c);
     if (!seg) { xh_corrupt_log("xh_release(seg)", h, c); return; }
-    uintptr_t lo = (uintptr_t)xh_first(seg, h), hi = (uintptr_t)xh_fence(seg);
+    uintptr_t lo = (uintptr_t)xh_first(seg, h), hi = (uintptr_t)xh_fence(seg, h);
     size_t sz = xh_csize(c);
     if (sz < XMIN || (sz & 15) || sz > hi - (uintptr_t)c) {
         xh_corrupt_log("xh_release(hdr)", h, c);
@@ -1229,9 +1314,108 @@ static bool lfh_check(xheap *h)
     return ok;
 }
 
+static HANDLE *peb_heaps_arr, *peb_heaps_dyn;
+static ULONG peb_heaps_count, peb_heaps_cap;
+static void peb_heaps_add_locked(xheap *h, void **old_dyn_out)
+{
+    if (!tt_peb || !peb_heaps_arr) return;
+    if (peb_heaps_count >= peb_heaps_cap) {
+        ULONG new_cap = peb_heaps_cap ? peb_heaps_cap * 2u : (ULONG)PEB_ProcessHeapsCap * 2u;
+        if (new_cap <= peb_heaps_cap || new_cap > (UINT32_MAX / 2u) / (ULONG)sizeof(HANDLE)) return;
+        size_t new_bytes = ((size_t)new_cap * sizeof(HANDLE) + 0xFFFu) & ~(size_t)0xFFFu;
+        DWORD err = 0;
+        HANDLE *new_arr = (HANDLE *)tt_virtual_alloc(NULL, new_bytes, MEM_RESERVE | MEM_COMMIT, 0x04 /* PAGE_READWRITE */, &err);
+        if (!new_arr) return;
+        if (peb_heaps_count) memcpy(new_arr, peb_heaps_arr, (size_t)peb_heaps_count * sizeof(HANDLE));
+        new_arr[peb_heaps_count] = (HANDLE)h;
+        if (old_dyn_out && peb_heaps_dyn) *old_dyn_out = peb_heaps_dyn;
+        peb_heaps_arr = peb_heaps_dyn = new_arr;
+        peb_heaps_cap = new_cap;
+        peb_heaps_count++;
+        __atomic_store_n((HANDLE **)(tt_peb + PEB_ProcessHeaps), new_arr, __ATOMIC_RELEASE);
+        __atomic_store_n((ULONG *)(tt_peb + PEB_MaximumNumberOfHeaps), new_cap, __ATOMIC_RELEASE);
+        __atomic_store_n((ULONG *)(tt_peb + PEB_NumberOfHeaps), peb_heaps_count, __ATOMIC_RELEASE);
+    } else {
+        peb_heaps_arr[peb_heaps_count++] = (HANDLE)h;
+        __atomic_store_n((ULONG *)(tt_peb + PEB_NumberOfHeaps), peb_heaps_count, __ATOMIC_RELEASE);
+    }
+    h->hdr.ProcessHeapsListIndex = (peb_heaps_count <= 0xFFFFu) ? (USHORT)peb_heaps_count : 0;
+}
+static void peb_heaps_remove_locked(xheap *h)
+{
+    if (!tt_peb || !peb_heaps_arr) return;
+    ULONG i = 0;
+    xheap *ph = __atomic_load_n(&g_process_heap, __ATOMIC_ACQUIRE);
+    if (ph && i < peb_heaps_cap) {
+        peb_heaps_arr[i++] = (HANDLE)ph;
+        ph->hdr.ProcessHeapsListIndex = 1;
+    }
+    for (xheap *x = heaps_first; x; x = x->next_heap) {
+        if (x == h) continue;
+        if (i < peb_heaps_cap) {
+            peb_heaps_arr[i++] = (HANDLE)x;
+            x->hdr.ProcessHeapsListIndex = (i <= 0xFFFFu) ? (USHORT)i : 0;
+        } else {
+            x->hdr.ProcessHeapsListIndex = 0;
+        }
+    }
+    for (ULONG k = i; k < peb_heaps_count && k < peb_heaps_cap; k++) peb_heaps_arr[k] = NULL;
+    peb_heaps_count = i;
+    __atomic_store_n((ULONG *)(tt_peb + PEB_NumberOfHeaps), peb_heaps_count, __ATOMIC_RELEASE);
+}
+static inline void xheap_mark_lfh(xheap *x)
+{
+    __atomic_store_n(&x->lfh_on, true, __ATOMIC_RELAXED);
+    if (!(__atomic_load_n(&x->hdr.ForceFlags, __ATOMIC_ACQUIRE) & HEAP_DEBUG_FLAGS_)) {
+        __atomic_store_n(&x->hdr.FrontEndHeapType, (uint8_t)2, __ATOMIC_RELEASE);
+        __atomic_store_n(&x->hdr.RequestedFrontEndHeapType, (uint8_t)2, __ATOMIC_RELEASE);
+    }
+}
+static void xheap_hdr_init(xheap *h, DWORD eff_flags, DWORD force_flags, bool lfh_active)
+{
+    nt_heap_hdr &hdr = h->hdr;
+    hdr.SegmentSignature = 0xFFEEFFEEu;
+    hdr.SegmentList.Flink = &hdr.SegmentListEntry;
+    hdr.SegmentList.Blink = &hdr.SegmentListEntry;
+    hdr.SegmentListEntry.Flink = &hdr.SegmentList;
+    hdr.SegmentListEntry.Blink = &hdr.SegmentList;
+    hdr.Heap = h;
+    hdr.BaseAddress = h;
+    hdr.NumberOfPages = (ULONG)(h->seg0.reserved / 0x1000u);
+    hdr.FirstEntry = xh_first(&h->seg0, h);
+    hdr.LastValidEntry = (uint8_t *)h + h->seg0.reserved;
+    hdr.NumberOfUnCommittedPages = (ULONG)((h->seg0.reserved > h->seg0.size ? h->seg0.reserved - h->seg0.size : 0) / 0x1000u);
+    hdr.UCRSegmentList.Flink = hdr.UCRSegmentList.Blink = &hdr.UCRSegmentList;
+    hdr.Flags = eff_flags;
+    hdr.ForceFlags = force_flags;
+    hdr.EncodeFlagMask = 0x00100000u;
+    uintptr_t cookie = (uintptr_t)xheap_sig(h);
+    hdr.Encoding.w[0] = (cookie ^ (uintptr_t)0xA55A5AA5u) | 1u;
+    hdr.Encoding.w[1] = (cookie >> 1) | 1u;
+    hdr.VirtualMemoryThreshold = 0xFE00u;
+    hdr.Signature = 0xEEFFEEFFu;
+    hdr.SegmentReserve = 0x00100000u;
+    hdr.SegmentCommit = 0x00002000u;
+    hdr.DeCommitFreeBlockThreshold = 0x00001000u;
+    hdr.DeCommitTotalFreeThreshold = 0x00010000u;
+    hdr.MaximumAllocationSize = h->fixed ? XFIXED_MAX : (TT_64 ? (SIZE_T)0x7FFFFFFFEFF0ull : (SIZE_T)0x7FFDEFFFul);
+    hdr.ProcessHeapsListIndex = h->is_process ? 1u : 0u;
+    hdr.UCRList.Flink = hdr.UCRList.Blink = &hdr.UCRList;
+    hdr.AlignRound = TT_64 ? 0x1Fu : 0x0Fu;
+    hdr.AlignMask = ~(ULONG_PTR)(TT_64 ? 0xFu : 0x7u);
+    hdr.VirtualAllocdBlocks.Flink = hdr.VirtualAllocdBlocks.Blink = &hdr.VirtualAllocdBlocks;
+    hdr.FreeLists.Flink = hdr.FreeLists.Blink = &hdr.FreeLists;
+    hdr.FrontEndHeapType = lfh_active ? 2u : 0u;
+    hdr.RequestedFrontEndHeapType = hdr.FrontEndHeapType;
+}
+
 static xheap *xheap_create_internal(DWORD flags, SIZE_T initial, SIZE_T maximum, bool is_process)
 {
     if (maximum && maximum < initial) maximum = initial;   /* as Windows (RtlCreateHeap) */
+    if (is_process || !maximum) flags |= HEAP_GROWABLE_;
+    else flags &= ~HEAP_GROWABLE_;
+    bool dbg = tt_peb && (*(volatile uint32_t *)(tt_peb + PEB_NtGlobalFlag) & 0x70u);
+    DWORD dbg_flags = dbg ? HEAP_DEBUG_FLAGS_ : 0u;
     size_t first = maximum ? maximum : initial;
     if (first > tt_max_app_address() / 2) { if (!is_process) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     size_t area, sz, init_commit = 0;
@@ -1270,7 +1454,7 @@ static xheap *xheap_create_internal(DWORD flags, SIZE_T initial, SIZE_T maximum,
     /* (fresh memory: every field is zero) */
     pthread_mutex_init(&h->lock, NULL);
     pthread_mutex_init(&h->inner, NULL);
-    h->flags = flags; h->fixed = maximum != 0; h->is_process = is_process;
+    h->flags = flags | dbg_flags; h->fixed = maximum != 0; h->is_process = is_process;
     h->seg0.size = XHEAP_HDR + area + XFENCE;   /* (a fixed heap's segment may be mapped a little longer) */
     h->seg0.reserved = (maximum || is_process) ? h->seg0.size : sz;
     h->keep = sz < XSEG_MIN ? XSEG_MIN : sz;   /* retain up to at least 1 MiB as the spare segment */
@@ -1296,16 +1480,20 @@ static xheap *xheap_create_internal(DWORD flags, SIZE_T initial, SIZE_T maximum,
         }
         h->lfh = lfh;
     }
+    xheap_hdr_init(h, h->flags, dbg_flags, is_process && !dbg);
     xh_format(h, &h->seg0, XHEAP_HDR, area);
+    void *old_dyn = NULL;
     pthread_mutex_lock(&heaps_lock);
     h->gen = ++heaps_gen;
     if (!is_process) {
         h->prev_heap = heaps_last;
         if (heaps_last) heaps_last->next_heap = h; else heaps_first = h;
         heaps_last = h;
+        peb_heaps_add_locked(h, &old_dyn);
     }
     __atomic_store_n(&h->sig, xheap_sig(h), __ATOMIC_RELEASE);
     pthread_mutex_unlock(&heaps_lock);
+    if (old_dyn) tt_virtual_free(old_dyn, 0, MEM_RELEASE);
     return h;
 }
 
@@ -1314,7 +1502,7 @@ static __attribute__((noinline, cold)) xheap *process_heap_init(void)
     pthread_mutex_lock(&ph_init_lock);
     xheap *h = __atomic_load_n(&g_process_heap, __ATOMIC_ACQUIRE);
     if (!h) {
-        h = xheap_create_internal(0, 0, 0, true);
+        h = xheap_create_internal(HEAP_GROWABLE_, 0, 0, true);
         if (h) __atomic_store_n(&g_process_heap, h, __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&ph_init_lock);
@@ -1326,6 +1514,43 @@ static inline xheap *process_heap(void)
     return __builtin_expect(h != NULL, 1) ? h : process_heap_init();
 }
 HANDLE tt_get_process_heap(void) { return (HANDLE)process_heap(); }
+extern "C" void tt_heap_peb_init(void)
+{
+    xheap *ph = process_heap();
+    void *old_dyn = NULL;
+    pthread_mutex_lock(&heaps_lock);
+    HANDLE *peb_heaps = (HANDLE *)(tt_peb + PEB_ProcessHeapsArray);
+    peb_heaps[0] = (HANDLE)ph;
+    if (ph) ph->hdr.ProcessHeapsListIndex = 1;
+    peb_heaps_arr = peb_heaps;
+    peb_heaps_cap = PEB_ProcessHeapsCap;
+    peb_heaps_count = ph ? 1u : 0u;
+    *(HANDLE **)(tt_peb + PEB_ProcessHeaps) = peb_heaps_arr;
+    *(ULONG *)(tt_peb + PEB_MaximumNumberOfHeaps) = peb_heaps_cap;
+    *(ULONG *)(tt_peb + PEB_NumberOfHeaps) = peb_heaps_count;
+    for (xheap *x = heaps_first; x; x = x->next_heap) {
+        void *ev = NULL;
+        peb_heaps_add_locked(x, &ev);
+        if (ev) { if (old_dyn) tt_virtual_free(old_dyn, 0, MEM_RELEASE); old_dyn = ev; }
+    }
+    pthread_mutex_unlock(&heaps_lock);
+    if (old_dyn) tt_virtual_free(old_dyn, 0, MEM_RELEASE);
+}
+extern "C" void tt_heap_apply_debug_flags(void)
+{
+    pthread_mutex_lock(&heaps_lock);
+    auto apply = [](xheap *x) {
+        if (!x) return;
+        x->flags |= HEAP_DEBUG_FLAGS_;
+        __atomic_store_n(&x->hdr.Flags, x->hdr.Flags | HEAP_DEBUG_FLAGS_, __ATOMIC_RELEASE);
+        __atomic_store_n(&x->hdr.ForceFlags, x->hdr.ForceFlags | HEAP_DEBUG_FLAGS_, __ATOMIC_RELEASE);
+        __atomic_store_n(&x->hdr.FrontEndHeapType, (uint8_t)0, __ATOMIC_RELEASE);
+        __atomic_store_n(&x->hdr.RequestedFrontEndHeapType, (uint8_t)0, __ATOMIC_RELEASE);
+    };
+    apply(__atomic_load_n(&g_process_heap, __ATOMIC_ACQUIRE));
+    for (xheap *x = heaps_first; x; x = x->next_heap) apply(x);
+    pthread_mutex_unlock(&heaps_lock);
+}
 
 static inline void *heap_alloc_raw(size_t n, bool zero)
 {
@@ -1360,6 +1585,7 @@ static bool xheap_destroy(HANDLE hh)
         return false;
     }
     __atomic_store_n(&h->sig, (size_t)0, __ATOMIC_RELEASE);
+    peb_heaps_remove_locked(h);
     if (h->prev_heap) h->prev_heap->next_heap = h->next_heap; else heaps_first = h->next_heap;
     if (h->next_heap) h->next_heap->prev_heap = h->prev_heap; else heaps_last = h->prev_heap;
     for (xseg *s = h->seg0.next, *n; s; s = n) { n = s->next; tt_virtual_free(s, 0, MEM_RELEASE); }
@@ -1386,7 +1612,7 @@ static bool xheap_destroy(HANDLE hh)
 static bool xh_check(xheap *h)
 {
     for (xseg *s = &h->seg0; s; s = s->next) {
-        xchunk *c = xh_first(s, h), *end = xh_fence(s);
+        xchunk *c = xh_first(s, h), *end = xh_fence(s, h);
         bool prev_used = true;
         while (c != end) {
             size_t sz = xh_csize(c);
@@ -1406,14 +1632,14 @@ static bool xh_check(xheap *h)
 /* O(1) cached xseg check and full-list fallback with 0-based region index (lock held) */
 static inline xseg *xh_seg_match_cached(xheap *h, const void *a, BYTE *idx_out)
 {
-    if (xseg *w = h->walk_seg; w && (uintptr_t)a - (uintptr_t)w < w->size) { *idx_out = h->walk_seg_idx; return w; }
+    if (xseg *w = h->walk_seg; w && (uintptr_t)a - (uintptr_t)xh_seg_base(w, h) < w->size) { *idx_out = h->walk_seg_idx; return w; }
     return NULL;
 }
 static xseg *xh_seg_of_idx(xheap *h, const void *a, BYTE *idx_out)
 {
     BYTE idx = 0;
     for (xseg *s = &h->seg0; s; s = s->next, idx++) {
-        if ((uintptr_t)a - (uintptr_t)s < s->size) {
+        if ((uintptr_t)a - (uintptr_t)xh_seg_base(s, h) < s->size) {
             h->walk_seg = s;
             h->walk_seg_idx = idx;
             *idx_out = idx;
@@ -1691,7 +1917,7 @@ static __attribute__((noinline, cold)) void lfh_auto_note(xheap *x, HANDLE h, si
     unsigned run = __atomic_load_n(&x->lfh_run, __ATOMIC_RELAXED) + 1;
     __atomic_store_n(&x->lfh_run, run, __ATOMIC_RELAXED);
     if (run < 0x12) return;
-    __atomic_store_n(&x->lfh_on, true, __ATOMIC_RELAXED);
+    xheap_mark_lfh(x);
     heap_compat_set(h, 2u);
 }
 static WINAPI __attribute__((noinline, cold)) void *heap_alloc_other(HANDLE h, size_t n, bool zero)
@@ -1821,7 +2047,7 @@ static WINAPI BOOL tt_HeapSetInformation(HANDLE h, int c, void *i, SIZE_T l)
         /* the value is checked first: 0/1 fail with ERROR_GEN_FAILURE on a HEAP_NO_SERIALIZE heap too (Win11 26100) */
         if (*(ULONG *)i != 2) { tt_set_last_error(31 /* ERROR_GEN_FAILURE */); return FALSE; }
         if ((x->flags & 1 /* HEAP_NO_SERIALIZE */) || x->fixed) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        __atomic_store_n(&x->lfh_on, true, __ATOMIC_RELAXED);
+        xheap_mark_lfh(x);
         heap_compat_set(h, 2u);
         return TRUE;
     }
@@ -1916,7 +2142,7 @@ static void collect_one_heap_info(xheap *x, tt_heap_debug_info *out)
         committed = 0;
         for (xseg *s = &x->seg0; s; s = s->next) {
             committed += s->size;
-            for (xchunk *c = xh_first(s, x), *end = xh_fence(s); c < end; ) {
+            for (xchunk *c = xh_first(s, x), *end = xh_fence(s, x); c < end; ) {
                 size_t cs = xh_csize(c);
                 if (cs < XHDR) break;
                 if ((c->size & XH_INUSE) && xh_magic_of(c) == xheap_magic((uint8_t *)c + XHDR)) {
@@ -2020,11 +2246,12 @@ struct PROCESS_HEAP_ENTRY_ {
 #define PROCESS_HEAP_ENTRY_BUSY_ 4
 static void xh_walk_region(xheap *h, xseg *s, BYTE idx, PROCESS_HEAP_ENTRY_ *e)
 {
+    uint8_t *base = xh_seg_base(s, h);
     xchunk *c = xh_first(s, h);
-    e->lpData = s; e->cbData = (DWORD)((uint8_t *)c - (uint8_t *)s); e->cbOverhead = 0; e->iRegionIndex = idx;
+    e->lpData = base; e->cbData = (DWORD)((uint8_t *)c - base); e->cbOverhead = 0; e->iRegionIndex = idx;
     e->wFlags = PROCESS_HEAP_REGION_;
     e->Region.dwCommittedSize = (DWORD)s->size; e->Region.dwUnCommittedSize = (DWORD)(s->reserved > s->size ? s->reserved - s->size : 0);
-    e->Region.lpFirstBlock = (uint8_t *)c + XHDR; e->Region.lpLastBlock = xh_fence(s);
+    e->Region.lpFirstBlock = (uint8_t *)c + XHDR; e->Region.lpLastBlock = xh_fence(s, h);
 }
 static void xh_walk_block(xchunk *c, BYTE idx, PROCESS_HEAP_ENTRY_ *e)
 {
@@ -2128,15 +2355,15 @@ static WINAPI BOOL tt_HeapWalk(HANDLE heap, PROCESS_HEAP_ENTRY_ *e)
             if (local.wFlags & PROCESS_HEAP_REGION_) {
                 c = xh_first(seg, h);
             } else if ((uintptr_t)local.lpData < (uintptr_t)xh_first(seg, h) + XHDR
-                       || (uintptr_t)local.lpData >= (uintptr_t)xh_fence(seg)
+                       || (uintptr_t)local.lpData >= (uintptr_t)xh_fence(seg, h)
                        || ((uintptr_t)local.lpData & 15)) {
                 err = ERROR_INVALID_PARAMETER;
             } else {
                 c = xh_next(xh_chunk(local.lpData));
-                if ((uint8_t *)c <= (uint8_t *)local.lpData || c > xh_fence(seg)) err = ERROR_INVALID_PARAMETER;
+                if ((uint8_t *)c <= (uint8_t *)local.lpData || c > xh_fence(seg, h)) err = ERROR_INVALID_PARAMETER;
             }
             if (!err) {
-                if (c != xh_fence(seg)) xh_walk_block(c, idx, &local);
+                if (c != xh_fence(seg, h)) xh_walk_block(c, idx, &local);
                 else if (seg->next) {
                     xh_walk_region(h, seg->next, (BYTE)(idx + 1), &local);
                     h->walk_seg = seg->next;
@@ -2354,7 +2581,7 @@ static WINAPI NTSTATUS tt_RtlSetHeapInformation(HANDLE h, ULONG cls, void *info,
         /* as HeapSetInformation: LFH only, not on a HEAP_NO_SERIALIZE or fixed-size heap */
         if (val != 2) return (NTSTATUS)0xC0000001; /* STATUS_UNSUCCESSFUL */
         if ((x->flags & 1) || x->fixed) return (NTSTATUS)0xC000000D; /* STATUS_INVALID_PARAMETER */
-        __atomic_store_n(&x->lfh_on, true, __ATOMIC_RELAXED);
+        xheap_mark_lfh(x);
         heap_compat_set(h, 2u);
         return 0;
     }

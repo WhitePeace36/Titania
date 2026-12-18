@@ -895,9 +895,9 @@ DWORD g_exp_gW32PID = 0;
 DWORD g_exp_g_systemCallFilterId = 0;
 HANDLE g_exp_ghICM = nullptr;
 BYTE g_exp_pGdiDevCaps[256] = {};
-BYTE g_exp_pGdiSharedHandleTable[64] = {};
 BYTE g_exp_pGdiSharedMemory[64] = {};
 } // namespace
+extern "C" void *tt_gdi_pGdiSharedHandleTable;
 
 static WINAPI HDC tt_CreateDCExW(const WCHAR *pwszDriver, const WCHAR *pwszDevice, const WCHAR *pwszPort,
                                  const void *pdm, DWORD flags)
@@ -1058,5 +1058,5 @@ TT_EXPORTS("gdi32", gdi32_ext,
     { "g_systemCallFilterId", (void *)&g_exp_g_systemCallFilterId },
     { "ghICM", (void *)&g_exp_ghICM },
     { "pGdiDevCaps", (void *)g_exp_pGdiDevCaps },
-    { "pGdiSharedHandleTable", (void *)g_exp_pGdiSharedHandleTable },
+    { "pGdiSharedHandleTable", (void *)&tt_gdi_pGdiSharedHandleTable },
     { "pGdiSharedMemory", (void *)g_exp_pGdiSharedMemory })

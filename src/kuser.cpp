@@ -306,6 +306,7 @@ static void update_clocks(void)
     if (tz) {
         time_t now = time(NULL); struct tm lt; localtime_r(&now, &lt);
         ks_write(0x020, (uint64_t)(-(int64_t)lt.tm_gmtoff * 10000000));   /* TimeZoneBias: UTC - local */
+        __atomic_store_n((uint32_t *)(rw + 0x240), lt.tm_isdst > 0 ? 2u : 1u, __ATOMIC_RELEASE);   /* TimeZoneId */
         tz_updated = it;
     }
 }

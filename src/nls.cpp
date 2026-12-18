@@ -1647,6 +1647,7 @@ static const tt_nls_locale *name_or_transient(const WCHAR *name)
     return l;
 }
 
+extern "C" DWORD tt_nls_user_lcid(void) { return tt_nls_user()->lcid; }
 static WINAPI DWORD tt_GetUserDefaultLCID(void) { return tt_nls_user()->lcid; }
 static WINAPI DWORD tt_GetSystemDefaultLCID(void) { return tt_nls_user()->lcid; }
 static WINAPI WORD tt_GetUserDefaultLangID(void) { return (WORD)tt_nls_user()->lcid; }
@@ -1658,6 +1659,8 @@ static WINAPI BOOL tt_SetThreadLocale(DWORD lcid)
     if (!l || lcid == 0x7F) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     thread_lcid = (lcid == 0x400 || lcid == 0x800 || lcid == 0) ? 0 : lcid;
     thread_acp_cache = 0;
+    if (tt_thread_has_teb())
+        *(ULONG *)(tt_teb() + (TT_64 ? 0x108 : 0xC4)) = thread_lcid ? thread_lcid : tt_nls_user()->lcid;
     return TRUE;
 }
 /* the ANSI code page of a locale's A-function strings: its own, the process's for the system locale, a Unicode-only

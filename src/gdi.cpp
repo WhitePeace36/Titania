@@ -37,13 +37,17 @@ static_assert(sizeof(gdi_handle_entry_) == 24 &&
 
 static constexpr uint32_t GDI_MAX_HANDLES = 0x10000u;
 static gdi_handle_entry_ *gdi_shared_entries;
+extern "C" { void *tt_gdi_pGdiSharedHandleTable = nullptr; }
 static pthread_once_t gdi_shared_once = PTHREAD_ONCE_INIT;
 
 static void init_gdi_shared_table(void)
 {
     void *p = tt_vm_mmap_user((size_t)GDI_MAX_HANDLES * sizeof(gdi_handle_entry_),
                               PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    if (p && p != MAP_FAILED) gdi_shared_entries = (gdi_handle_entry_ *)p;
+    if (p && p != MAP_FAILED) {
+        gdi_shared_entries = (gdi_handle_entry_ *)p;
+        __atomic_store_n(&tt_gdi_pGdiSharedHandleTable, p, __ATOMIC_RELEASE);
+    }
 }
 extern "C" void *tt_gdi_shared_table_init(void)
 {

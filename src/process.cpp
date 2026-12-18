@@ -314,6 +314,8 @@ static void set_gs(void *teb)
 
 extern "C" void tt_crt_ioinfo_init(void);
 extern "C" void *tt_gdi_shared_table_init(void);
+extern "C" void tt_heap_peb_init(void);
+extern "C" DWORD tt_nls_user_lcid(void);
 static ULONG_PTR peb_affinity_mask(int n)
 {
     int bits = (int)(sizeof(ULONG_PTR) * 8);
@@ -379,12 +381,7 @@ static void peb_init(void)
     *(void **)(tt_peb + PEB_GdiSharedHandleTable) = tt_gdi_shared_table_init();
     HANDLE proc_heap = tt_get_process_heap();
     *(HANDLE *)(tt_peb + PEB_ProcessHeap) = proc_heap;
-    /* shortcut: HeapCreate/HeapDestroy do not update PEB->NumberOfHeaps / ProcessHeaps yet */
-    HANDLE *peb_heaps = (HANDLE *)(tt_peb + PEB_ProcessHeapsArray);
-    peb_heaps[0] = proc_heap;
-    *(ULONG *)(tt_peb + PEB_NumberOfHeaps) = 1;
-    *(ULONG *)(tt_peb + PEB_MaximumNumberOfHeaps) = PEB_ProcessHeapsCap;
-    *(HANDLE **)(tt_peb + PEB_ProcessHeaps) = peb_heaps;
+    tt_heap_peb_init();
     tt_crt_ioinfo_init();   /* block0 on the <8 TB process heap before tt_crt_inherit_fds */
     RTL_USER_PROCESS_PARAMETERS *pp = (RTL_USER_PROCESS_PARAMETERS *)tt_heap_alloc(sizeof *pp, true);
     if (!pp) pp = (RTL_USER_PROCESS_PARAMETERS *)calloc(1, sizeof *pp);
@@ -813,6 +810,7 @@ static tt_thread *thread_alloc(void)
     *(void **)(t->teb + (TT_64 ? 0x20 : 0x10)) = (void *)(uintptr_t)0x1e00;   /* NT_TIB.Version / FiberData */
     *(void **)(t->teb + TEB_TlsExpansionSlots) = exp;
     *(void **)(t->teb + TEB_ReservedForOle) = NULL;   /* a pooled block may hold the last thread's */
+    *(ULONG *)(t->teb + (TT_64 ? 0x108 : 0xC4)) = tt_nls_user_lcid();   /* TEB.CurrentLocale */
     /* StaticUnicodeString: empty, its buffer the TEB's StaticUnicodeBuffer[261] (MaximumLength 522), as Windows sets it */
     *(uint16_t *)(t->teb + (TT_64 ? 0x1258 : 0xBF8)) = 0;
     *(uint16_t *)(t->teb + (TT_64 ? 0x125A : 0xBFA)) = 522;
