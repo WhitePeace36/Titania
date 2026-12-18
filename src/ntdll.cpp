@@ -5432,7 +5432,7 @@ static NTSTATUS_ nt_query_object(HANDLE h, int cls, void *buf, ULONG len, ULONG 
         ULONG fail_rl = (cls == 2 && !TT_64) ? (((104u + text + 7u) & ~7u) - 8u) : total;
         if (len < fail_rl || !b) {
             if (ret) memcpy(ret, &fail_rl, sizeof fail_rl);
-            if (!TT_64 && cls == 1 && b && len >= sizeof(UNICODE_STRING) && o && o->type == TT_OBJ_FILE) return ST_BUFFER_OVERFLOW;
+            if (cls == 1 && b && len >= sizeof(UNICODE_STRING) && o && o->type == TT_OBJ_FILE) return ST_BUFFER_OVERFLOW;
             return ST_INFO_LENGTH_MISMATCH;
         }
         if (ret) memcpy(ret, &total, sizeof total);
@@ -5523,7 +5523,7 @@ static NTSTATUS_ nt_query_object(HANDLE h, int cls, void *buf, ULONG len, ULONG 
 static __attribute__((noinline)) void trace_query_object_fail(HANDLE h, int cls, ULONG len, ULONG *ret, NTSTATUS_ st, const void *ra)
 {
     static int n;
-    if (st == ST_INFO_LENGTH_MISMATCH && ret) return;   /* expected two-call size probe */
+    if ((st == ST_INFO_LENGTH_MISMATCH || st == ST_BUFFER_OVERFLOW) && ret) return;   /* expected two-call size probe */
     const void *caller = tt_sud_unwrap_caller(ra);
     if (tt_code_is_titania(caller)) return;
     if (__atomic_load_n(&n, __ATOMIC_RELAXED) >= 200 || __atomic_fetch_add(&n, 1, __ATOMIC_RELAXED) >= 200) return;

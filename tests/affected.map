@@ -4514,3 +4514,7 @@ src/process.cpp           ^wave_1241_w25_s110_core\b
 src/process_thread.cpp    ^wave_1241_w25_s110_core\b
 src/spawn.cpp             ^wave_1241_w25_s110_core\b
 src/ws2_32_sock.cpp       ^wave_1241_w25_s110_core\b
+
+# wave_1246_ntqobj_file_overflow: NtQueryObject(ObjectNameInformation) FILE_OBJECT STATUS_BUFFER_OVERFLOW on x64+i386
+tests/wave_1246_ntqobj_file_overflow.c ^wave_1246_ntqobj_file_overflow\b
+src/ntdll.cpp             ^wave_1246_ntqobj_file_overflow\b
