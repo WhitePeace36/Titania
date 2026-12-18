@@ -15,19 +15,27 @@ fail() { echo "FAIL: $1"; fails=$((fails+1)); }
 export TITANIA_VCREDIST=0 TITANIA_PREFIX=$T/p
 S=$TITANIA_PREFIX/drive_c/windows/system32
 "$R" "$B/tests/registry.exe" child-nop x >"$T/o.txt" 2>&1 || { cat "$T/o.txt"; fail "first start"; }
-for f in schtasks.exe msiexec.exe mscoree.dll regsvr32.exe; do
+# the images: in system32 (64-bit), in SysWOW64 (32-bit); if a 32-bit start spawned 64-bit services.exe
+# in the background, wait for its one-time system32 image install to finish so it never races on system32
+if [ -f "$TITANIA_PREFIX/.titania-images-32" ]; then
+    I=$TITANIA_PREFIX/drive_c/windows/SysWOW64
+    if [ -x "$(dirname "$R")/../build/titania" ]; then
+        w=0; while [ ! -f "$TITANIA_PREFIX/.titania-images-64" ] && [ $w -lt 50 ]; do sleep 0.1; w=$((w+1)); done
+    fi
+else
+    I=$S
+fi
+for f in schtasks.exe msiexec.exe regsvr32.exe; do
     [ -f "$S/$f" ] || fail "no stub $f"
     cp "$S/$f" "$T/$f.new"
 done
-# the images: in system32, the 32-bit runtime's in SysWOW64
-I=$S; [ -f "$I/ntdll.dll" ] || I=$TITANIA_PREFIX/drive_c/windows/SysWOW64
-for f in ntdll.dll kernel32.dll user32.dll avrt.dll; do
+for f in mscoree.dll ntdll.dll kernel32.dll user32.dll avrt.dll; do
     [ -f "$I/$f" ] || fail "no image $f"
     cp "$I/$f" "$T/$f.new"
 done
-for f in schtasks.exe msiexec.exe mscoree.dll; do
-    [ "$(od -An -v -tx1 -j28 -N32 "$S/$f" | tr -d ' \n')" = "$(printf '%064d' 0)" ] || fail "$f: e_res words not zero"
-    grep -q Titania "$S/$f" && fail "$f: Titania in the file"
+for f in "$S/schtasks.exe" "$S/msiexec.exe" "$I/mscoree.dll"; do
+    [ "$(od -An -v -tx1 -j28 -N32 "$f" | tr -d ' \n')" = "$(printf '%064d' 0)" ] || fail "$(basename "$f"): e_res words not zero"
+    grep -q Titania "$f" && fail "$(basename "$f"): Titania in the file"
 done
 # the older stubs (both markers) and a program's own file
 python3 -I - "$S" "$I" <<'EOF'
@@ -37,7 +45,7 @@ def lfanew(b): return int.from_bytes(b[0x3C:0x40], 'little')
 b = bytearray(open(s + '/schtasks.exe', 'rb').read()[:0x400]); b[lfanew(b) + 6:lfanew(b) + 8] = b'\0\0'
 t = bytearray(b); t[0x28:0x3C] = b'\xC7\x5B\x1E\xA0schtasks'.ljust(20, b'\0'); open(s + '/schtasks.exe', 'wb').write(t)
 o = bytearray(b); m = b'Titania builtin program: msiexec\0'; o[0x40:0x40 + len(m)] = m; open(s + '/msiexec.exe', 'wb').write(o)
-d = bytearray(open(s + '/mscoree.dll', 'rb').read()[:0x400]); d[0x28:0x3C] = b'\xC7\x5B\x1E\xA1mscoree'.ljust(20, b'\0'); open(s + '/mscoree.dll', 'wb').write(d)
+d = bytearray(open(im + '/mscoree.dll', 'rb').read()[:0x400]); d[0x28:0x3C] = b'\xC7\x5B\x1E\xA1mscoree'.ljust(20, b'\0'); open(im + '/mscoree.dll', 'wb').write(d)
 open(s + '/netsh.exe', 'wb').write(b'MZ' + bytes(range(256)) * 8)
 # Topic 578, a stub of before: the same headers at 0x80, right after the DOS stub
 r = bytearray(open(s + '/regsvr32.exe', 'rb').read()); lf = lfanew(r); assert lf > 0x80, hex(lf)
@@ -53,10 +61,11 @@ cp "$S/netsh.exe" "$T/netsh.own"
 cp "$I/avrt.dll" "$T/avrt.own"
 # review 578 F5: a symbolic link under a stub's name is not ours: neither the link nor its target is written
 echo keep >"$T/link-target"; ln -sf "$T/link-target" "$S/svchost.exe"
-rm -f "$TITANIA_PREFIX"/.titania-stubs-* "$TITANIA_PREFIX"/.titania-images-*
+rm -f "$TITANIA_PREFIX"/.titania-stubs-*
+if [ "$I" = "$S" ]; then rm -f "$TITANIA_PREFIX"/.titania-images-64; else rm -f "$TITANIA_PREFIX"/.titania-images-32; fi
 "$R" "$B/tests/registry.exe" child-nop x >"$T/o.txt" 2>&1 || { cat "$T/o.txt"; fail "start with old stubs"; }
-for f in schtasks.exe msiexec.exe mscoree.dll regsvr32.exe; do cmp -s "$S/$f" "$T/$f.new" || fail "$f: the old stub was not rewritten"; done
-for f in ntdll.dll kernel32.dll user32.dll; do cmp -s "$I/$f" "$T/$f.new" || fail "$f: the old image was not rewritten"; done
+for f in schtasks.exe msiexec.exe regsvr32.exe; do cmp -s "$S/$f" "$T/$f.new" || fail "$f: the old stub was not rewritten"; done
+for f in mscoree.dll ntdll.dll kernel32.dll user32.dll; do cmp -s "$I/$f" "$T/$f.new" || fail "$f: the old image was not rewritten"; done
 cmp -s "$S/netsh.exe" "$T/netsh.own" || fail "a program's own netsh.exe was overwritten"
 cmp -s "$I/avrt.dll" "$T/avrt.own" || fail "a linked avrt.dll under a builtin's name was overwritten"
 { [ -L "$S/svchost.exe" ] && [ "$(cat "$T/link-target")" = keep ]; } || fail "a symbolic link under a stub's name was written through or replaced"
