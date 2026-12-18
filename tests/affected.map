@@ -3995,3 +3995,7 @@ src/ordinals.inc          ^(wave_861|export_parity|eat_sparse_p3_470|wave_1162_p
 tests/wave_1188_w19_udp6_schannel.c ^wave_1188_w19_udp6_schannel\b
 src/iphlpapi.cpp          ^(iphlpapi|wave_1152_anticheat_wmi_net_input|wave_1188_w19_udp6_schannel)\b
 src/eat_grouped_sat.cpp   ^(eat_sparse_grouped_472|wave_1164_p1_p2_final_tail|wave_1188_w19_udp6_schannel)\b
+# wave_1185: DirectComposition 100% COM closure (14 filter effect interfaces + DCompositionCreateSurfaceHandle round-trip)
+tests/wave_1185_dcomp_effects_100.c ^wave_1185_dcomp_effects_100\b
+src/dcomp.cpp             ^(dcomp|p2_ui_435|wave_1144_sweep96_asn1_etw_dcomp|wave_1185_dcomp_effects_100)\b
+src/dcomp_effects.inc     ^(dcomp|wave_1185_dcomp_effects_100)\b

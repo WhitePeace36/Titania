@@ -143,9 +143,18 @@ static void test_api(HWND w, HWND w2)
     IDCompositionSurface *s = (IDCompositionSurface *)1;
     CHECK_HR(d->CreateSurface(16, 16, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED, &s), E_INVALIDARG);
     CHECK(s == NULL);
-    /* not implemented, honestly: filter effects */
-    IDCompositionGaussianBlurEffect *bl = (IDCompositionGaussianBlurEffect *)1;
-    if (d3) { CHECK_HR(d3->CreateGaussianBlurEffect(&bl), E_NOTIMPL); CHECK(bl == NULL); }
+    /* filter effects: real objects accepted by Visual::SetEffect */
+    IDCompositionGaussianBlurEffect *bl = NULL;
+    if (d3) {
+        CHECK_HR(d3->CreateGaussianBlurEffect(&bl), S_OK);
+        CHECK(bl != NULL);
+        if (bl) {
+            CHECK_HR(bl->SetStandardDeviation(4.0f), S_OK);
+            CHECK_HR(a->SetEffect(bl), S_OK);
+            CHECK_HR(a->SetEffect(NULL), S_OK);
+            bl->Release();
+        }
+    }
     CHECK_HR(d->Commit(), S_OK);   /* nothing to show */
     a->Release(); b->Release(); c->Release(); t->Release();
     if (d3) d3->Release();

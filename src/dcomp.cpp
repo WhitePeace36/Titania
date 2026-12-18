@@ -29,7 +29,7 @@
  * frame (dcomp_animator.inc, also on why that is safe). A visual is flat in 3D, and so is what its parent sees of it
  * (DCOMPOSITION_DEPTH_MODE_TREE): projected quads. Not done: filter effects, visuals that share a 3D space.
  * Contents of one target must be of one D3D11 device (the first one's; others, e.g. another surface factory's, are traced
- * and left out), and a surface from a handle shows nothing. Honest E_NOTIMPL: filter effect objects, CreateSurfaceFromHwnd;
+ * and left out), and a surface from a handle shows nothing. Honest E_NOTIMPL: CreateSurfaceFromHwnd;
  * IDCompositionDevice4 and later are not offered (Chromium checks them and goes without).
  */
 #include "titania.h"
@@ -83,6 +83,20 @@ TT_GUID(IID_IDCompositionScaleTransform3D, 0x2a9e9ead, 0x364b, 0x4b15, 0xa7, 0xc
 TT_GUID(IID_IDCompositionRotateTransform3D, 0xd8f5b23f, 0xd429, 0x4a91, 0xb5, 0x5a, 0xd2, 0xf4, 0x5f, 0xd7, 0x5b, 0x18);
 TT_GUID(IID_IDCompositionMatrixTransform3D, 0x4b3363f0, 0x643b, 0x41b7, 0xb6, 0xe0, 0xcc, 0xf2, 0x2d, 0x34, 0x46, 0x7c);
 TT_GUID(IID_IDCompositionEffectGroup, 0xa7929a74, 0xe6b2, 0x4bd6, 0x8b, 0x95, 0x40, 0x40, 0x11, 0x9c, 0xa3, 0x4d);
+TT_GUID(IID_IDCompositionFilterEffect, 0x30c421d5, 0x8cb2, 0x4e9f, 0xb1, 0x33, 0x37, 0xbe, 0x27, 0x0d, 0x4a, 0xc2);
+TT_GUID(IID_IDCompositionGaussianBlurEffect, 0x45d4d0b7, 0x1bd4, 0x454e, 0x88, 0x94, 0x2b, 0xfa, 0x68, 0x44, 0x30, 0x33);
+TT_GUID(IID_IDCompositionBrightnessEffect, 0x6027496e, 0xcb3a, 0x49ab, 0x93, 0x4f, 0xd7, 0x98, 0xda, 0x4f, 0x7d, 0xa6);
+TT_GUID(IID_IDCompositionColorMatrixEffect, 0xc1170a22, 0x3ce2, 0x4966, 0x90, 0xd4, 0x55, 0x40, 0x8b, 0xfc, 0x84, 0xc4);
+TT_GUID(IID_IDCompositionShadowEffect, 0x4ad18ac0, 0xcfd2, 0x4c2f, 0xbb, 0x62, 0x96, 0xe5, 0x4f, 0xdb, 0x68, 0x79);
+TT_GUID(IID_IDCompositionHueRotationEffect, 0x6db9f920, 0x0770, 0x4781, 0xb0, 0xc6, 0x38, 0x19, 0x12, 0xf9, 0xd1, 0x67);
+TT_GUID(IID_IDCompositionSaturationEffect, 0xa08debda, 0x3258, 0x4fa4, 0x9f, 0x16, 0x91, 0x74, 0xd3, 0xfe, 0x93, 0xb1);
+TT_GUID(IID_IDCompositionTurbulenceEffect, 0xa6a55bda, 0xc09c, 0x49f3, 0x91, 0x93, 0xa4, 0x19, 0x22, 0xc8, 0x97, 0x15);
+TT_GUID(IID_IDCompositionLinearTransferEffect, 0x4305ee5b, 0xc4a0, 0x4c88, 0x93, 0x85, 0x67, 0x12, 0x4e, 0x01, 0x76, 0x83);
+TT_GUID(IID_IDCompositionTableTransferEffect, 0x9b7e82e2, 0x69c5, 0x4eb4, 0xa5, 0xf5, 0xa7, 0x03, 0x3f, 0x51, 0x32, 0xcd);
+TT_GUID(IID_IDCompositionCompositeEffect, 0x576616c0, 0xa231, 0x494d, 0xa3, 0x8d, 0x00, 0xfd, 0x5e, 0xc4, 0xdb, 0x46);
+TT_GUID(IID_IDCompositionBlendEffect, 0x33ecdc0a, 0x578a, 0x4a11, 0x9c, 0x14, 0x0c, 0xb9, 0x05, 0x17, 0xf9, 0xc5);
+TT_GUID(IID_IDCompositionArithmeticCompositeEffect, 0x3b67dfa8, 0xe3dd, 0x4e61, 0xb6, 0x40, 0x46, 0xc2, 0xf3, 0xd7, 0x39, 0xdc);
+TT_GUID(IID_IDCompositionAffineTransform2DEffect, 0x0b74b9e8, 0xcdd6, 0x492f, 0xbb, 0xbc, 0x5e, 0xd3, 0x21, 0x57, 0x02, 0x6d);
 TT_GUID(IID_IDCompositionSurfaceFactory, 0xe334bc12, 0x3937, 0x4e02, 0x85, 0xeb, 0xfc, 0xf4, 0xeb, 0x30, 0xd2, 0xc8);
 TT_GUID(IID_IDCompositionAnimation, 0xcbfd91d9, 0x51b2, 0x45e4, 0xb3, 0xde, 0xd1, 0x9c, 0xcf, 0xb8, 0x63, 0xc5);
 TT_GUID(IID_tt_dcomp_surface_handle, 0x44435348, 0x1234, 0x4567, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67);
@@ -99,6 +113,7 @@ uint64_t next_surface_handle_id = 1;
 TT_GUID(IID_tt_dcomp_object, 0x7a1e0d0c, 0x5b9e, 0x4c61, 0x9f, 0x2d, 0x10, 0x7d, 0xc0, 0x4d, 0x50, 0x01);
 /* ours too: an animation object, an effect group; the Xform behind a transform object */
 TT_GUID(IID_tt_dcomp_effect_group, 0x7a1e0d0c, 0x5b9e, 0x4c61, 0x9f, 0x2d, 0x10, 0x7d, 0xc0, 0x4d, 0x50, 0x05);
+TT_GUID(IID_tt_dcomp_filter_effect, 0x7a1e0d0c, 0x5b9e, 0x4c61, 0x9f, 0x2d, 0x10, 0x7d, 0xc0, 0x4d, 0x50, 0x06);
 TT_GUID(IID_tt_dcomp_animation, 0x7a1e0d0c, 0x5b9e, 0x4c61, 0x9f, 0x2d, 0x10, 0x7d, 0xc0, 0x4d, 0x50, 0x04);
 TT_GUID(IID_tt_dcomp_xform, 0x7a1e0d0c, 0x5b9e, 0x4c61, 0x9f, 0x2d, 0x10, 0x7d, 0xc0, 0x4d, 0x50, 0x03);
 
@@ -108,6 +123,10 @@ namespace tt_dcomp_com {
 
 using tt_dcomp::M44;   /* D3DMATRIX */
 struct M3x2 { float m11, m12, m21, m22, dx, dy; };
+struct Vec2F { float x, y; };
+struct Vec4F { float x, y, z, w; };
+struct M5x4 { float m[5][4]; };
+static_assert(sizeof(Vec2F) == 8 && sizeof(Vec4F) == 16 && sizeof(M5x4) == 80);
 struct RectF { float l, t, r, b; };
 struct FrameStats { int64_t last; uint32_t num, den; int64_t now, freq, next; };
 struct SwapDesc1 { UINT w, h, format; BOOL stereo; UINT count_s, quality_s, usage, buffers, scaling, effect, alpha, flags; };
@@ -179,6 +198,95 @@ struct IDCompMatrixTransform3D : IDCompTransform {
 struct IDCompEffectGroup : tt::IUnknown {
     TT_PROP(SetOpacity)
     virtual HRESULT WINAPI SetTransform3D(tt::IUnknown *t) = 0;
+};
+struct IDCompFilterEffect : tt::IUnknown {
+    virtual HRESULT WINAPI SetInput(UINT index, tt::IUnknown *input, UINT flags) = 0;
+};
+struct IDCompGaussianBlurEffect : IDCompFilterEffect {
+    TT_PROP(SetStandardDeviation)
+    virtual HRESULT WINAPI SetBorderMode(UINT mode) = 0;
+};
+struct IDCompBrightnessEffect : IDCompFilterEffect {
+    virtual HRESULT WINAPI SetWhitePoint(const Vec2F &pt) = 0;
+    virtual HRESULT WINAPI SetBlackPoint(const Vec2F &pt) = 0;
+    TT_PROP(SetWhitePointX) TT_PROP(SetWhitePointY)
+    TT_PROP(SetBlackPointX) TT_PROP(SetBlackPointY)
+};
+struct IDCompColorMatrixEffect : IDCompFilterEffect {
+    virtual HRESULT WINAPI SetMatrix(const M5x4 &m) = 0;
+    virtual HRESULT WINAPI SetMatrixElementA(int row, int col, void *anim) = 0;
+    virtual HRESULT WINAPI SetMatrixElement(int row, int col, float v) = 0;
+    virtual HRESULT WINAPI SetAlphaMode(UINT mode) = 0;
+    virtual HRESULT WINAPI SetClampOutput(BOOL clamp) = 0;
+};
+struct IDCompShadowEffect : IDCompFilterEffect {
+    TT_PROP(SetStandardDeviation)
+    virtual HRESULT WINAPI SetColor(const Vec4F &color) = 0;
+    TT_PROP(SetRed) TT_PROP(SetGreen) TT_PROP(SetBlue) TT_PROP(SetAlpha)
+};
+struct IDCompHueRotationEffect : IDCompFilterEffect {
+    TT_PROP(SetAngle)
+};
+struct IDCompSaturationEffect : IDCompFilterEffect {
+    TT_PROP(SetSaturation)
+};
+struct IDCompTurbulenceEffect : IDCompFilterEffect {
+    virtual HRESULT WINAPI SetOffset(const Vec2F &offset) = 0;
+    virtual HRESULT WINAPI SetBaseFrequency(const Vec2F &freq) = 0;
+    virtual HRESULT WINAPI SetSize(const Vec2F &size) = 0;
+    virtual HRESULT WINAPI SetNumOctaves(UINT octaves) = 0;
+    virtual HRESULT WINAPI SetSeed(UINT seed) = 0;
+    virtual HRESULT WINAPI SetNoise(UINT noise) = 0;
+    virtual HRESULT WINAPI SetStitchable(BOOL stitchable) = 0;
+};
+struct IDCompLinearTransferEffect : IDCompFilterEffect {
+    TT_PROP(SetRedYIntercept) TT_PROP(SetRedSlope)
+    virtual HRESULT WINAPI SetRedDisable(BOOL d) = 0;
+    TT_PROP(SetGreenYIntercept) TT_PROP(SetGreenSlope)
+    virtual HRESULT WINAPI SetGreenDisable(BOOL d) = 0;
+    TT_PROP(SetBlueYIntercept) TT_PROP(SetBlueSlope)
+    virtual HRESULT WINAPI SetBlueDisable(BOOL d) = 0;
+    TT_PROP(SetAlphaYIntercept) TT_PROP(SetAlphaSlope)
+    virtual HRESULT WINAPI SetAlphaDisable(BOOL d) = 0;
+    virtual HRESULT WINAPI SetClampOutput(BOOL clamp) = 0;
+};
+struct IDCompTableTransferEffect : IDCompFilterEffect {
+    virtual HRESULT WINAPI SetRedTable(const float *vals, UINT count) = 0;
+    virtual HRESULT WINAPI SetGreenTable(const float *vals, UINT count) = 0;
+    virtual HRESULT WINAPI SetBlueTable(const float *vals, UINT count) = 0;
+    virtual HRESULT WINAPI SetAlphaTable(const float *vals, UINT count) = 0;
+    virtual HRESULT WINAPI SetRedDisable(BOOL d) = 0;
+    virtual HRESULT WINAPI SetGreenDisable(BOOL d) = 0;
+    virtual HRESULT WINAPI SetBlueDisable(BOOL d) = 0;
+    virtual HRESULT WINAPI SetAlphaDisable(BOOL d) = 0;
+    virtual HRESULT WINAPI SetClampOutput(BOOL clamp) = 0;
+    virtual HRESULT WINAPI SetRedTableValueA(UINT idx, void *anim) = 0;
+    virtual HRESULT WINAPI SetRedTableValue(UINT idx, float v) = 0;
+    virtual HRESULT WINAPI SetGreenTableValueA(UINT idx, void *anim) = 0;
+    virtual HRESULT WINAPI SetGreenTableValue(UINT idx, float v) = 0;
+    virtual HRESULT WINAPI SetBlueTableValueA(UINT idx, void *anim) = 0;
+    virtual HRESULT WINAPI SetBlueTableValue(UINT idx, float v) = 0;
+    virtual HRESULT WINAPI SetAlphaTableValueA(UINT idx, void *anim) = 0;
+    virtual HRESULT WINAPI SetAlphaTableValue(UINT idx, float v) = 0;
+};
+struct IDCompCompositeEffect : IDCompFilterEffect {
+    virtual HRESULT WINAPI SetMode(UINT mode) = 0;
+};
+struct IDCompBlendEffect : IDCompFilterEffect {
+    virtual HRESULT WINAPI SetMode(UINT mode) = 0;
+};
+struct IDCompArithmeticCompositeEffect : IDCompFilterEffect {
+    virtual HRESULT WINAPI SetCoefficients(const Vec4F &coeffs) = 0;
+    virtual HRESULT WINAPI SetClampOutput(BOOL clamp) = 0;
+    TT_PROP(SetCoefficient1) TT_PROP(SetCoefficient2) TT_PROP(SetCoefficient3) TT_PROP(SetCoefficient4)
+};
+struct IDCompAffineTransform2DEffect : IDCompFilterEffect {
+    virtual HRESULT WINAPI SetInterpolationMode(UINT mode) = 0;
+    virtual HRESULT WINAPI SetBorderMode(UINT mode) = 0;
+    virtual HRESULT WINAPI SetTransformMatrix(const M3x2 &m) = 0;
+    virtual HRESULT WINAPI SetTransformMatrixElementA(int row, int col, void *anim) = 0;
+    virtual HRESULT WINAPI SetTransformMatrixElement(int row, int col, float v) = 0;
+    TT_PROP(SetSharpness)
 };
 #undef TT_PROP
 struct IDCompVisual : tt::IUnknown {
@@ -986,9 +1094,16 @@ HRESULT core_clip(Core *c, IDCompRectClip **out);
 HRESULT core_target(Core *c, HWND h, BOOL topmost, IDCompTarget **out);
 HRESULT core_surface_from_handle(Core *c, HANDLE h, tt::IUnknown **out);
 enum XKind { X_TRANSLATE, X_SCALE, X_ROTATE, X_SKEW, X_MATRIX, X_GROUP };
+enum FilterKind {
+    F_GAUSSIAN_BLUR, F_BRIGHTNESS, F_COLOR_MATRIX, F_SHADOW,
+    F_HUE_ROTATION, F_SATURATION, F_TURBULENCE, F_LINEAR_TRANSFER,
+    F_TABLE_TRANSFER, F_COMPOSITE, F_BLEND, F_ARITHMETIC_COMPOSITE,
+    F_AFFINE_TRANSFORM_2D
+};
 HRESULT core_animation(Core *c, void **out);
 std::shared_ptr<const Curve> curve_of(void *animation, Core *c);
 HRESULT core_effect_group(Core *c, void **out);
+HRESULT core_filter_effect(Core *c, FilterKind kind, void **out);
 HRESULT core_xform(Core *c, XKind kind, bool d3, void **out);
 HRESULT core_xform_group(Core *c, tt::IUnknown **in, UINT n, bool d3, void **out);
 HRESULT nimpl(void **out) { if (out) *out = NULL; return E_NOTIMPL; }
@@ -1031,12 +1146,19 @@ struct DeviceV3 final : IDCompDevice3 {
     TT_DEV2_COMMON
     HRESULT WINAPI CreateVisual(IDCompVisual **out) override { return core_visual(core, out); }
     HRESULT WINAPI CreateSurfaceFactory(tt::IUnknown *dev, void **out) override { return core_surface_factory(core, dev, out); }
-#define TT_EFFECT(n) HRESULT WINAPI n(void **out) override { return nimpl(out); }
-    TT_EFFECT(CreateGaussianBlurEffect) TT_EFFECT(CreateBrightnessEffect) TT_EFFECT(CreateColorMatrixEffect) TT_EFFECT(CreateShadowEffect)
-    TT_EFFECT(CreateHueRotationEffect) TT_EFFECT(CreateSaturationEffect) TT_EFFECT(CreateTurbulenceEffect) TT_EFFECT(CreateLinearTransferEffect)
-    TT_EFFECT(CreateTableTransferEffect) TT_EFFECT(CreateCompositeEffect) TT_EFFECT(CreateBlendEffect) TT_EFFECT(CreateArithmeticCompositeEffect)
-    TT_EFFECT(CreateAffineTransform2DEffect)
-#undef TT_EFFECT
+    HRESULT WINAPI CreateGaussianBlurEffect(void **out) override { return core_filter_effect(core, F_GAUSSIAN_BLUR, out); }
+    HRESULT WINAPI CreateBrightnessEffect(void **out) override { return core_filter_effect(core, F_BRIGHTNESS, out); }
+    HRESULT WINAPI CreateColorMatrixEffect(void **out) override { return core_filter_effect(core, F_COLOR_MATRIX, out); }
+    HRESULT WINAPI CreateShadowEffect(void **out) override { return core_filter_effect(core, F_SHADOW, out); }
+    HRESULT WINAPI CreateHueRotationEffect(void **out) override { return core_filter_effect(core, F_HUE_ROTATION, out); }
+    HRESULT WINAPI CreateSaturationEffect(void **out) override { return core_filter_effect(core, F_SATURATION, out); }
+    HRESULT WINAPI CreateTurbulenceEffect(void **out) override { return core_filter_effect(core, F_TURBULENCE, out); }
+    HRESULT WINAPI CreateLinearTransferEffect(void **out) override { return core_filter_effect(core, F_LINEAR_TRANSFER, out); }
+    HRESULT WINAPI CreateTableTransferEffect(void **out) override { return core_filter_effect(core, F_TABLE_TRANSFER, out); }
+    HRESULT WINAPI CreateCompositeEffect(void **out) override { return core_filter_effect(core, F_COMPOSITE, out); }
+    HRESULT WINAPI CreateBlendEffect(void **out) override { return core_filter_effect(core, F_BLEND, out); }
+    HRESULT WINAPI CreateArithmeticCompositeEffect(void **out) override { return core_filter_effect(core, F_ARITHMETIC_COMPOSITE, out); }
+    HRESULT WINAPI CreateAffineTransform2DEffect(void **out) override { return core_filter_effect(core, F_AFFINE_TRANSFORM_2D, out); }
 };
 struct DeviceV1 final : IDCompDevice1 {
     Core *core;
@@ -1264,12 +1386,28 @@ struct SurfaceHandleContent final : Obj<tt::IUnknown> {
     }
 };
 
+/* one of ours (of any device), as the program hands it back, with an owned COM ref; NULL: not ours */
+template <class T> T *ours_ref(tt::IUnknown *p)
+{
+    void *o = NULL;
+    if (!dcomp_vtable_ok(p) || p->QueryInterface(IID_tt_dcomp_object, &o) < 0 || !o) return NULL;
+    return static_cast<T *>(static_cast<tt::IUnknown *>(o));   /* caller owns the QI ref */
+}
+template <class T> T *ours(tt::IUnknown *p)
+{
+    T *r = ours_ref<T>(p);
+    if (r) r->Release();
+    return r;
+}
+
+#include "dcomp_effects.inc"
+
 struct Visual final : Obj<IDCompVisual> {
     Val ox, oy, opacity = { 1 };
     M3x2 m = { 1, 0, 0, 1, 0, 0 };
     Xform *xf = NULL;             /* the transform object instead of m; referenced */
     M44 m3 = ident44; Xform *xf3 = NULL;   /* IDCompositionVisual3's 3D transform, the same way */
-    EffectGroup *group = NULL; Xform *effect = NULL;   /* the effect: a group, or a transform by itself; referenced */
+    EffectGroup *group = NULL; Xform *effect = NULL; FilterBase *filter = NULL;   /* the effect: group, transform, or filter effect; referenced */
     int opacity_mode = -1, backface = -1;   /* -1: the parent's */
     bool has_clip = false; RectF clip = {};
     RectClip *clipobj = NULL;
@@ -1309,12 +1447,15 @@ struct Visual final : Obj<IDCompVisual> {
     {
         EffectGroup *g = e ? as_effect_group_ref(e, core) : NULL;
         Xform *x = (e && !g) ? as_xform_ref(e, core) : NULL;
-        if (e && !g && !x) return E_INVALIDARG;   /* (no filter effects here) */
+        FilterBase *f = (e && !g && !x) ? as_filter_effect_ref(e, core) : NULL;
+        if (e && !g && !x && !f) return E_INVALIDARG;
         EffectGroup *old_g = NULL;
         Xform *old_e = NULL;
-        { Lock l; touch(); old_g = group; group = g; old_e = effect; effect = x; }
+        FilterBase *old_f = NULL;
+        { Lock l; touch(); old_g = group; group = g; old_e = effect; effect = x; old_f = filter; filter = f; }
         if (old_g) old_g->Release();
         if (old_e) old_e->self->Release();
+        if (old_f) old_f->self->Release();
         return S_OK;
     }
     HRESULT WINAPI SetBitmapInterpolationMode(int mode) override { return mode < -1 || mode > 2 ? E_INVALIDARG : S_OK; }
@@ -1371,19 +1512,6 @@ struct Visual final : Obj<IDCompVisual> {
     }
     HRESULT WINAPI SetVisible(BOOL v) override { Lock l; touch(); visible = v != FALSE; return S_OK; }
 };
-/* one of ours (of any device), as the program hands it back, with an owned COM ref; NULL: not ours */
-template <class T> T *ours_ref(tt::IUnknown *p)
-{
-    void *o = NULL;
-    if (!dcomp_vtable_ok(p) || p->QueryInterface(IID_tt_dcomp_object, &o) < 0 || !o) return NULL;
-    return static_cast<T *>(static_cast<tt::IUnknown *>(o));   /* caller owns the QI ref */
-}
-template <class T> T *ours(tt::IUnknown *p)
-{
-    T *r = ours_ref<T>(p);
-    if (r) r->Release();
-    return r;
-}
 Visual *as_visual_ref(IDCompVisual *v) { return v ? static_cast<Visual *>(ours_ref<IDCompVisual>(v)) : NULL; }
 
 /* What a target shows: its tree as the last Commit found it, since a present composes at any time and must not
@@ -1532,6 +1660,7 @@ void Visual::destroy()
     if (clipobj) clipobj->Release();
     for (Xform *x : { xf, xf3, effect }) if (x) x->self->Release();
     if (group) group->Release();
+    if (filter) filter->self->Release();
     if (content) content->Release();
     delete this;
 }
