@@ -2433,18 +2433,31 @@ static WINAPI DWORD tt_WinHttpWebSocketSend(void *s, DWORD type, void *buf, DWOR
     ws_use use(h.get());
     if (!use.ok) return 6 /* ERROR_INVALID_HANDLE */;
     wsock *w = use.w;
-    if (w->state.load() != WS_OPEN || w->close_received) return ERROR_INVALID_OPERATION;
-    if (!ws_type_ok(w->send_frag, type)) return ERROR_INVALID_PARAMETER;
+    if (type > WS_UTF8_FRAGMENT) return ERROR_INVALID_PARAMETER;
     bool text = type >= WS_UTF8_MESSAGE, fin = type == WS_BINARY_MESSAGE || type == WS_UTF8_MESSAGE;
+    if (!h->async) {
+        pthread_mutex_lock(&w->send_mu);
+        if (w->state.load() != WS_OPEN || w->close_received) { pthread_mutex_unlock(&w->send_mu); return ERROR_INVALID_OPERATION; }
+        if (!ws_type_ok(w->send_frag, type)) { pthread_mutex_unlock(&w->send_mu); return ERROR_INVALID_PARAMETER; }
+        int op = w->send_frag ? WS_OP_CONT : text ? WS_OP_TEXT : WS_OP_BINARY;
+        size_t flen; char *f = ws_build_frame(op, fin, snap.get(), len, &flen);
+        if (!f) { pthread_mutex_unlock(&w->send_mu); return ERROR_NOT_ENOUGH_MEMORY; }
+        w->send_frag = fin ? 0 : (text ? WS_OP_TEXT : WS_OP_BINARY);
+        bool ok = tt_ws_send_all(w->conn, f, flen);
+        pthread_mutex_unlock(&w->send_mu);
+        free(f);
+        return ok ? 0 : ERROR_WINHTTP_CONNECTION_ERROR;
+    }
+    if (w->state.load() != WS_OPEN || w->close_received) return ERROR_INVALID_OPERATION;
     /* a rejected second send leaves the fragmentation state alone (bug: it flipped it, and the next
        frame went out with the wrong opcode) */
-    if (h->async && w->send_pending.exchange(true)) return ERROR_INVALID_OPERATION;   /* one send at a time */
+    if (w->send_pending.exchange(true)) return ERROR_INVALID_OPERATION;   /* one send at a time */
+    if (!ws_type_ok(w->send_frag, type)) { w->send_pending = false; return ERROR_INVALID_PARAMETER; }
     int op = w->send_frag ? WS_OP_CONT : text ? WS_OP_TEXT : WS_OP_BINARY;
     size_t flen; char *f = ws_build_frame(op, fin, snap.get(), len, &flen);   /* snapshot already taken before ws_use */
     if (!f) { w->send_pending = false; return ERROR_NOT_ENOUGH_MEMORY; }
     int prev_frag = w->send_frag;
     w->send_frag = fin ? 0 : (text ? WS_OP_TEXT : WS_OP_BINARY);
-    if (!h->async) return ws_send_built(w, f, flen);
     whandle *hp = ref(h.get());
     if (!ws_sworker(w)->post([hp, w, f, flen, len, type] {
         DWORD e = ws_send_built(w, f, flen);

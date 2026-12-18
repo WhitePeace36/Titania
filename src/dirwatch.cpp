@@ -86,6 +86,9 @@ struct tt_dirwatch {
 };
 
 static pthread_mutex_t dw_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t dw_cond = PTHREAD_COND_INITIALIZER;
+static int dw_completing = 0;   /* in-flight completions popped under dw_lock */
+static __thread bool on_dw_watcher = false;
 static pthread_mutex_t dw_drain_lock = PTHREAD_MUTEX_INITIALIZER; /* lock order: dw_drain_lock -> dw_lock */
 static std::map<uint64_t, tt_dirwatch *> live;
 static uint32_t live_count = 0;
@@ -332,11 +335,11 @@ static void complete_unlocked(const dw_completion &c)
             }
             tt_obj_unlock(c.owner);
         }
-        if (c.nt_apc && c.thread) {
+        if (c.nt_apc && c.thread && !__atomic_load_n(&c.thread->u.thread.t->finished, __ATOMIC_ACQUIRE)) {
             nt_io_apc_args *a = (nt_io_apc_args *)malloc(sizeof *a);
             if (a) {
                 *a = { (void (WINAPI *)(void *, void *, ULONG))c.nt_apc, c.nt_apc_ctx, c.nt_iosb };
-                tt_queue_apc(c.thread->u.thread.t, nt_io_apc_tramp, (ULONG_PTR)a);
+                if (!tt_queue_apc(c.thread->u.thread.t, nt_io_apc_tramp, (ULONG_PTR)a)) free(a);
             }
         }
     } else if (c.cb && c.thread) {
@@ -345,21 +348,41 @@ static void complete_unlocked(const dw_completion &c)
             __atomic_store_n(&c.ov->Internal, (ULONG_PTR)c.status, __ATOMIC_SEQ_CST);
             tt_ov_wake_if_needed(c.ov);
         }
-        apc_args *a = (apc_args *)malloc(sizeof *a);
-        if (a) {
-            *a = { c.cb, (LONG)c.status < 0 ? tt_ntstatus_to_dos_error(c.status) : 0u, c.bytes, c.ov };
-            tt_queue_apc(c.thread->u.thread.t, apc_tramp, (ULONG_PTR)a);
+        if (!__atomic_load_n(&c.thread->u.thread.t->finished, __ATOMIC_ACQUIRE)) {
+            apc_args *a = (apc_args *)malloc(sizeof *a);
+            if (a) {
+                *a = { c.cb, (LONG)c.status < 0 ? tt_ntstatus_to_dos_error(c.status) : 0u, c.bytes, c.ov };
+                if (!tt_queue_apc(c.thread->u.thread.t, apc_tramp, (ULONG_PTR)a)) free(a);
+            }
         }
     } else if (c.ov) {
         if (tt_mem_writable(c.ov, sizeof(OVERLAPPED_)))
             tt_overlapped_complete(c.owner, c.ov, (DWORD)c.status, c.bytes, false);
     }
-    if (c.thread) tt_object_release(c.thread);
-    if (c.owner_ref && c.owner) tt_object_release(c.owner);
 }
 static void complete_all_unlocked(const std::vector<dw_completion> &comps)
 {
+    if (comps.empty()) return;
     for (const auto &c : comps) complete_unlocked(c);
+    pthread_mutex_lock(&dw_lock);
+    dw_completing--;
+    pthread_cond_broadcast(&dw_cond);
+    pthread_mutex_unlock(&dw_lock);
+    /* release refs after clearing dw_completing so dropping c.owner cannot re-enter destroy while counted */
+    for (const auto &c : comps) {
+        if (c.thread) tt_object_release(c.thread);
+        if (c.owner_ref && c.owner) tt_object_release(c.owner);
+    }
+}
+static void wait_completing_unlocked()
+{
+    if (on_dw_watcher) return;
+    static BOOLEAN (WINAPI *shutdown_in_progress)(void) =
+        (BOOLEAN (WINAPI *)(void))tt_builtin_lookup("ntdll", "RtlDllShutdownInProgress");
+    if (shutdown_in_progress && shutdown_in_progress()) return;
+    pthread_mutex_lock(&dw_lock);
+    while (dw_completing > 0) pthread_cond_wait(&dw_cond, &dw_lock);
+    pthread_mutex_unlock(&dw_lock);
 }
 
 static void signal_locked(tt_dirwatch *w)
@@ -452,6 +475,7 @@ static void drain_watch_by_id(uint64_t id, char *buf, size_t bufsz)
         }
         if (!new_dirs.empty()) { wid = w->id; wroot = w->root; wfilter = w->filter; }
     }
+    if (!comps.empty()) dw_completing++;
     pthread_mutex_unlock(&dw_lock);
     /* Watch the immediate new dir(s) first (O(1), non-recursive) so a caller woken by comp can
      * immediately create files inside the new dir without racing inotify_add_watch, then complete
@@ -476,6 +500,7 @@ void tt_dirwatch_root_removed(dev_t dev, ino_t ino)
         w->deleted = true;
         deliver_locked(w, &comps, true);
     }
+    if (!comps.empty()) dw_completing++;
     pthread_mutex_unlock(&dw_lock);
     complete_all_unlocked(comps);
 }
@@ -495,6 +520,7 @@ extern "C" void tt_dirwatch_flush(void)
 
 static void *watcher(void *)
 {
+    on_dw_watcher = true;
     alignas(inotify_event) char buf[16384];
     for (;;) {
         epoll_event evs[16];
@@ -557,12 +583,15 @@ void tt_dirwatch_destroy(tt_object *o)
 {
     std::vector<dw_completion> comps;
     tt_object *ev = nullptr;
+    bool had_watch = false;
     pthread_mutex_lock(&dw_lock);
-    if (o->u.file.watch) watch_free_locked(o->u.file.watch, &comps, &ev);
+    if (o->u.file.watch) { had_watch = true; watch_free_locked(o->u.file.watch, &comps, &ev); }
     o->u.file.watch = nullptr;
+    if (!comps.empty()) dw_completing++;
     pthread_mutex_unlock(&dw_lock);
     complete_all_unlocked(comps);
     if (ev) tt_object_release(ev);
+    if (had_watch) wait_completing_unlocked();
 }
 /* cancel w's requests that match (dw_lock held) */
 template <class F> static bool cancel_reqs_locked(tt_dirwatch *w, std::vector<dw_completion> *comps, F match)
@@ -585,13 +614,18 @@ bool tt_dirwatch_cancel(tt_object *o, void *ov, tt_thread *only)
 {
     std::vector<dw_completion> comps;
     bool hit = false;
+    bool had_watch = false;
     pthread_mutex_lock(&dw_lock);
-    if (tt_dirwatch *w = o->u.file.watch)
+    if (tt_dirwatch *w = o->u.file.watch) {
+        had_watch = true;
         hit = cancel_reqs_locked(w, &comps, [&](const dw_req &r) {
             return (!ov || ov == (void *)r.ov || ov == r.nt_iosb) && (!only || r.issuer == only->serial);
         });
+    }
+    if (!comps.empty()) dw_completing++;
     pthread_mutex_unlock(&dw_lock);
     complete_all_unlocked(comps);
+    if (had_watch) wait_completing_unlocked();
     return hit;
 }
 /* iocp.cpp: CancelSynchronousIo / NtCancelSynchronousIoFile: the synchronous requests a thread (serial) waits in */
@@ -603,6 +637,7 @@ bool tt_dirwatch_cancel_sync(uint64_t serial)
     pthread_mutex_lock(&dw_lock);
     for (auto &e : live)
         hit |= cancel_reqs_locked(e.second, &comps, [&](const dw_req &r) { return r.sync_done && r.issuer == serial; });
+    if (!comps.empty()) dw_completing++;
     pthread_mutex_unlock(&dw_lock);
     complete_all_unlocked(comps);
     return hit;
@@ -667,6 +702,7 @@ static WINAPI BOOL tt_ReadDirectoryChangesW(HANDLE h, void *buf, DWORD len, BOOL
     }
     w->reqs.push_back(r);
     deliver_locked(w, &comps, false);
+    if (!comps.empty()) dw_completing++;
     pthread_mutex_unlock(&dw_lock);
     if (discard) { close(discard->ino); delete discard; }
     complete_all_unlocked(comps);
@@ -760,6 +796,7 @@ NTSTATUS tt_dirwatch_notify_nt(HANDLE h, HANDLE event, void *apc, void *apc_ctx,
     }
     w->reqs.push_back(r);
     deliver_locked(w, &comps, false);
+    if (!comps.empty()) dw_completing++;
     pthread_mutex_unlock(&dw_lock);
     if (discard) { close(discard->ino); delete discard; }
     complete_all_unlocked(comps);
@@ -817,6 +854,7 @@ static WINAPI HANDLE tt_FindFirstChangeNotificationW(const WCHAR *path, BOOL sub
         __atomic_sub_fetch(&notify_count, 1u, __ATOMIC_RELEASE);
         watch_free_locked(w, &comps, &ev_rel);
     }
+    if (!comps.empty()) dw_completing++;
     pthread_mutex_unlock(&dw_lock);
     complete_all_unlocked(comps);
     if (ev_rel) tt_object_release(ev_rel);
@@ -858,6 +896,7 @@ void tt_dirwatch_event_last_close(tt_object *o)
         notify_handles.erase(it);
         __atomic_sub_fetch(&notify_count, 1u, __ATOMIC_RELEASE);
     }
+    if (!comps.empty()) dw_completing++;
     pthread_mutex_unlock(&dw_lock);
     complete_all_unlocked(comps);
     if (ev) tt_object_release(ev);

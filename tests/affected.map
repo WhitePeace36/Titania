@@ -3689,3 +3689,15 @@ src/ntdll_vm.cpp          ^(vm|ntdll|wave_1154_anticheat_seh_ldr_vm_sec)\b
 src/loader_api.cpp        ^(rtl|unload|wave_1154_anticheat_seh_ldr_vm_sec)\b
 src/security.cpp          ^(security|wave_1154_anticheat_seh_ldr_vm_sec)\b
 src/pipe.cpp              ^(pipe|wave_851|wave_1154_anticheat_seh_ldr_vm_sec)\b
+
+# wave_1156: Network & I/O Lock Contention, Deadlock, UAF & Reliability (#1)
+tests/wave_1156_netio_lock_contention_1.c ^wave_1156_netio_lock_contention_1\b
+src/iphlpapi.cpp          ^(iphlpapi|nsi_dns|netprofm|wave_1156_netio_lock_contention_1)\b
+src/ws2_32_afd.cpp        ^(afd|sockets|sockasync|wave_1156_netio_lock_contention_1)\b
+src/ws2_32.cpp            ^(sockets|sockasync|sockmsg|sockext|sockrobust|afd|wave_1156_netio_lock_contention_1)\b
+src/dirwatch.cpp          ^(dirwatch|wave_1156_netio_lock_contention_1)\b
+src/winhttp.cpp           ^(winhttp|winhttpws|wave_1156_netio_lock_contention_1)\b
+src/wininet.cpp           ^(wininet|wave_1156_netio_lock_contention_1)\b
+src/http.cpp              ^(winhttp|wininet|winhttpws|wave_1156_netio_lock_contention_1)\b
+src/httpapi.cpp           ^(httpapi|wave_1156_netio_lock_contention_1)\b
+src/file.cpp              ^(files|console|wave_1156_netio_lock_contention_1)\b

@@ -1111,7 +1111,7 @@ std::vector<HttpUrlReg *> g_all_urls;
 std::vector<HttpQueue *> g_queues;
 std::vector<HttpServerSession *> g_sessions;
 std::vector<HttpUrlGroup *> g_groups;
-std::vector<HttpConn *> g_conns;
+std::unordered_map<uint64_t, HttpConn *> g_conns;
 
 /* Background I/O loop */
 int g_wake_fd = -1;
@@ -2223,9 +2223,7 @@ bool finish_response_locked(HttpConn *conn, std::vector<AsyncDone> &done)
     conn->reset_request();
     process_conn_rx_locked(conn, done);
     /* process_conn_rx_locked may have destroyed conn on malformed pipelined request */
-    bool still_alive = false;
-    for (HttpConn *c : g_conns)
-        if (c->conn_id == cid) { still_alive = true; break; }
+    bool still_alive = (g_conns.find(cid) != g_conns.end());
     if (still_alive) wake_io_locked();
     return !still_alive;
 }
@@ -2254,7 +2252,7 @@ void destroy_conn_locked(HttpConn *conn, std::vector<AsyncDone> &done)
 
     int fd = conn->fd;
     conn->fd = -1;
-    g_conns.erase(std::remove(g_conns.begin(), g_conns.end(), conn), g_conns.end());
+    g_conns.erase(conn->conn_id);
     delete conn;
     schedule_fd_close_locked(fd, false);
 }
@@ -2289,7 +2287,7 @@ void accept_on_listener_locked(HttpListener *l)
         socklen_t llen = sizeof conn->local_addr;
         if (getsockname(cfd, (sockaddr *)&conn->local_addr, &llen) < 0)
             conn->local_addr = {};
-        g_conns.push_back(conn);
+        g_conns[conn->conn_id] = conn;
     }
 }
 
@@ -2302,9 +2300,8 @@ HttpListener *find_listener_by_id_fd_locked(uint64_t id, int fd)
 
 HttpConn *find_conn_by_id_fd_locked(uint64_t id, int fd)
 {
-    for (HttpConn *c : g_conns)
-        if (c->conn_id == id && c->fd == fd) return c;
-    return nullptr;
+    auto it = g_conns.find(id);
+    return (it != g_conns.end() && it->second->fd == fd) ? it->second : nullptr;
 }
 
 void *io_thread_main(void *)
@@ -2331,7 +2328,8 @@ void *io_thread_main(void *)
         }
 
         /* Drain any buffered rx_buf -> decoded_body when backpressure cleared (H2) */
-        for (HttpConn *c : g_conns) {
+        for (const auto &kv : g_conns) {
+            HttpConn *c = kv.second;
             if (!c->closing && c->req_state != ReqState::ReadingHeaders &&
                 !c->body_eof && !c->body_error && !c->rx_buf.empty() &&
                 c->decoded_body.size() < MAX_READ_BUF) {
@@ -2360,7 +2358,8 @@ void *io_thread_main(void *)
             pfd_kind.push_back(1);
             pfd_id.push_back(l->id);
         }
-        for (HttpConn *c : g_conns) {
+        for (const auto &kv : g_conns) {
+            HttpConn *c = kv.second;
             short ev = 0;
             bool want_in = false;
             if (!c->peer_eof && !c->closing) {
@@ -2513,8 +2512,8 @@ HttpUrlGroup *find_group_locked(uint64_t id)
 HttpConn *find_conn_by_req_locked(HttpQueue *q, uint64_t req_id)
 {
     if (req_id == HTTP_NULL_ID_) return nullptr;
-    for (HttpConn *c : g_conns)
-        if (c->queue == q && c->req_id == req_id) return c;
+    for (const auto &kv : g_conns)
+        if (kv.second->queue == q && kv.second->req_id == req_id) return kv.second;
     return nullptr;
 }
 
@@ -2532,7 +2531,8 @@ void cancel_queue_ops_locked(HttpQueue *q, void *ov, uint64_t only_issuer, std::
             ++it;
         }
     }
-    for (HttpConn *c : g_conns) {
+    for (const auto &kv : g_conns) {
+        HttpConn *c = kv.second;
         if (c->queue != q) continue;
         for (auto it = c->body_ops.begin(); it != c->body_ops.end();) {
             PendingOp *op = *it;
@@ -2608,8 +2608,8 @@ void http_queue_last_close(void *data)
     q->v1_urls.clear();
 
     std::vector<HttpConn *> owned;
-    for (HttpConn *c : g_conns)
-        if (c->queue == q) owned.push_back(c);
+    for (const auto &kv : g_conns)
+        if (kv.second->queue == q) owned.push_back(kv.second);
     for (HttpConn *c : owned)
         destroy_conn_locked(c, done);
 
@@ -4584,10 +4584,7 @@ static WINAPI ULONG tt_HttpReceiveClientCertificate(HANDLE queue, uint64_t conn_
         pthread_mutex_unlock(&g_mu);
         return ERR_INVALID_HANDLE;
     }
-    bool found = false;
-    for (HttpConn *c : g_conns) {
-        if (c && c->conn_id == conn_id) { found = true; break; }
-    }
+    bool found = (g_conns.find(conn_id) != g_conns.end());
     pthread_mutex_unlock(&g_mu);
     if (!found) return ERR_CONNECTION_INVALID;
     if (bytes_received) *bytes_received = 0;
@@ -4652,10 +4649,8 @@ static WINAPI ULONG tt_HttpWaitForDisconnectEx(HANDLE queue, uint64_t conn_id, U
         pthread_mutex_unlock(&g_mu);
         return ERR_OPERATION_ABORTED;
     }
-    bool alive = false;
-    for (HttpConn *c : g_conns) {
-        if (c && c->conn_id == conn_id && !c->closing) { alive = true; break; }
-    }
+    auto cit = g_conns.find(conn_id);
+    bool alive = (cit != g_conns.end() && cit->second && !cit->second->closing);
     pthread_mutex_unlock(&g_mu);
     if (!alive) return ERR_CONNECTION_INVALID;
     return ERR_NOT_SUPPORTED;

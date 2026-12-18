@@ -334,7 +334,7 @@ static NTSTATUS afd_poll_ioctl(tt_object *o, tt_nt_req *r, const void *in, ULONG
         tt_sock *s = so->u.file.sock;
         pthread_mutex_lock(&s->m);
         if (s->closed) { afd_closed(s, done); pthread_mutex_unlock(&s->m); }
-        else { s->afd_mute = 0; arm_unlock(s); }
+        else { s->afd_mute = 0; afd_ready(s, 0, done); arm_unlock(s); }
         tt_object_release(so);
     }
     /* if \Device\Afd's last handle closed concurrently while linking, cancel the poll now */

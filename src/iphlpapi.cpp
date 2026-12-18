@@ -27,6 +27,7 @@
 #include <poll.h>
 #include <time.h>
 #include <ctype.h>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -1049,21 +1050,14 @@ std::vector<OV_ *> addr_waiters, route_waiters;   /* NotifyAddrChange / NotifyRo
 struct nsi_waiter { uint32_t mod_tag; uint32_t table; OV_ *ov; };
 std::vector<nsi_waiter> nsi_waiters;
 int nsi_completing = 0;   /* monitor currently completing popped NSI waiters outside note_lock */
+int ip_completing = 0;    /* currently completing popped NotifyAddr/RouteChange waiters outside note_lock */
 uint64_t nsi_gen = 0;
 std::vector<mib_sub *> subs;
 uint64_t note_gen;
-bool monitor_started;
+int monitor_state = 0;   /* 0 = stopped, 1 = starting, 2 = running */
 std::vector<std::pair<void (*)(void *), void *>> addr_hooks;   /* ws2_32's SIO_ADDRESS_LIST_CHANGE: called once at the next change */
 std::vector<std::pair<void (*)(void *), void *>> listeners;    /* netprofm: called at every change */
 HANDLE note_handle;
-
-/* completes the requests as I/O completes: Internal and InternalHigh, a GetOverlappedResult waiter woken, the event
- * set (bug: Internal was written without waking GetOverlappedResult(TRUE), which then waited for good) */
-void complete_waiters(std::vector<OV_ *> &w)
-{
-    for (OV_ *ov : w) tt_overlapped_complete(nullptr, ov, 0, 0, false);
-    w.clear();
-}
 __thread mib_sub *in_callback;   /* the subscription whose callback this thread runs */
 void sub_unref_locked(mib_sub *s) { if (!--s->refs) delete s; }
 /* calls one subscription's callback unless it is cancelled; CancelMibChangeNotify2 waits for it (bug: the callback
@@ -1138,7 +1132,14 @@ WINAPI DWORD monitor(void *)
     int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
     sockaddr_nl sa = {}; sa.nl_family = AF_NETLINK;
     sa.nl_groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR | RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_ROUTE;
-    if (fd < 0 || bind(fd, (sockaddr *)&sa, sizeof sa)) { if (fd >= 0) close(fd); return 1; }
+    if (fd < 0 || bind(fd, (sockaddr *)&sa, sizeof sa)) {
+        if (fd >= 0) close(fd);
+        tt::ScopedLock l(note_lock);
+        while (monitor_state == 1) pthread_cond_wait(&note_cond, &note_lock);
+        monitor_state = 0;
+        pthread_cond_broadcast(&note_cond);
+        return 1;
+    }
     const unsigned mask = IFF_UP | IFF_RUNNING;
     ifc_cache_invalidate();                 /* not a snapshot from before the bind */
     std::vector<ifc> prev = interfaces();   /* after bind: no change is lost between the two */
@@ -1212,6 +1213,7 @@ WINAPI DWORD monitor(void *)
             continue;
         }
         std::vector<std::pair<void (*)(void *), void *>> hooks;
+        std::vector<OV_ *> ip_done;
         std::vector<OV_ *> nsi_done;
         auto nsi_matches = [&](const nsi_waiter &w) {
             if (lost) return true;
@@ -1230,24 +1232,34 @@ WINAPI DWORD monitor(void *)
         };
         {
             tt::ScopedLock l(note_lock);
-            if (change) { complete_waiters(addr_waiters); hooks.swap(addr_hooks); }
+            if (change) {
+                ip_done.insert(ip_done.end(), addr_waiters.begin(), addr_waiters.end());
+                addr_waiters.clear();
+                hooks.swap(addr_hooks);
+            }
             /* netprofm also on routes: the Internet comes with the default route, which DHCP and SLAAC add after the
              * address (bug: a launcher started before the network stayed offline) */
             if (change || route) hooks.insert(hooks.end(), listeners.begin(), listeners.end());
-            if (route) complete_waiters(route_waiters);
+            if (route) {
+                ip_done.insert(ip_done.end(), route_waiters.begin(), route_waiters.end());
+                route_waiters.clear();
+            }
             for (auto it = nsi_waiters.begin(); it != nsi_waiters.end(); ) {
                 if (nsi_matches(*it)) { nsi_done.push_back(it->ov); it = nsi_waiters.erase(it); }
                 else ++it;
             }
+            if (!ip_done.empty()) ip_completing++;
             if (!nsi_done.empty()) nsi_completing++;
             note_gen++;
             nsi_gen++;
             pthread_cond_broadcast(&note_cond);
         }
-        if (!nsi_done.empty()) {
+        if (!ip_done.empty() || !nsi_done.empty()) {
+            for (OV_ *ov : ip_done) tt_overlapped_complete(nullptr, ov, 0, 0, false);
             for (OV_ *ov : nsi_done) tt_overlapped_complete(nullptr, ov, 0, 0, false);
             tt::ScopedLock l(note_lock);
-            nsi_completing--;
+            if (!ip_done.empty()) ip_completing--;
+            if (!nsi_done.empty()) nsi_completing--;
             pthread_cond_broadcast(&note_cond);
         }
         for (auto &hk : hooks) hk.first(hk.second);
@@ -1269,18 +1281,31 @@ WINAPI DWORD monitor(void *)
     }
     close(fd);
     tt::ScopedLock l(note_lock);
-    monitor_started = false;   /* the next caller starts another (bug: notifications stopped for good) */
+    while (monitor_state == 1) pthread_cond_wait(&note_cond, &note_lock);
+    monitor_state = 0;   /* the next caller starts another (bug: notifications stopped for good) */
+    pthread_cond_broadcast(&note_cond);
     return 0;
 }
 void start_monitor()
 {
-    tt::ScopedLock l(note_lock);
-    if (monitor_started) return;
-    monitor_started = true;
+    {
+        tt::ScopedLock l(note_lock);
+        while (monitor_state == 1) pthread_cond_wait(&note_cond, &note_lock);
+        if (monitor_state == 2) return;
+        monitor_state = 1;
+    }
     typedef HANDLE (WINAPI *ct_t)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
     HANDLE th = ((ct_t)tt_builtin_lookup("kernel32", "CreateThread"))(nullptr, 64 << 10, monitor, nullptr, 0, nullptr);
-    if (th) tt_handle_close(th);
-    else monitor_started = false;   /* (the handle table full: no thread started) the next call tries again */
+    if (th) {
+        tt_handle_close(th);
+        tt::ScopedLock l(note_lock);
+        monitor_state = 2;
+        pthread_cond_broadcast(&note_cond);
+    } else {
+        tt::ScopedLock l(note_lock);
+        monitor_state = 0;   /* (the handle table full: no thread started) the next call tries again */
+        pthread_cond_broadcast(&note_cond);
+    }
 }
 HANDLE notify_handle()   /* the handle NotifyAddrChange hands out: a manual-reset event nobody signals */
 {
@@ -1351,17 +1376,37 @@ static WINAPI BOOL tt_CancelIPChangeNotify(OV_ *ov)
 {
     tt_set_last_error(0);
     if (!ov) return FALSE;
-    tt::ScopedLock l(note_lock);
-    for (std::vector<OV_ *> *w : { &addr_waiters, &route_waiters })
-        for (size_t k = 0; k < w->size(); k++)
-            if ((*w)[k] == ov) {
-                /* the request completes cancelled, as CancelIoEx's would: the event set, GetOverlappedResult woken with
-                 * ERROR_OPERATION_ABORTED (bug: neither; a program waiting for its notification thread hung) */
-                w->erase(w->begin() + (long)k);
-                tt_overlapped_complete(nullptr, ov, 0xC0000120 /* STATUS_CANCELLED */, 0, false);
-                return TRUE;
+    {
+        tt::ScopedLock l(note_lock);
+        bool found = false;
+        for (std::vector<OV_ *> *w : { &addr_waiters, &route_waiters }) {
+            for (size_t k = 0; k < w->size(); k++) {
+                if ((*w)[k] == ov) {
+                    w->erase(w->begin() + (long)k);
+                    found = true;
+                    break;
+                }
             }
-    return FALSE;
+            if (found) break;
+        }
+        if (!found) {
+            static BOOLEAN (WINAPI *shutdown_in_progress)(void) =
+                (BOOLEAN (WINAPI *)(void))tt_builtin_lookup("ntdll", "RtlDllShutdownInProgress");
+            if (!shutdown_in_progress || !shutdown_in_progress())
+                while (ip_completing > 0) pthread_cond_wait(&note_cond, &note_lock);
+            return FALSE;
+        }
+        ip_completing++;
+    }
+    /* the request completes cancelled, as CancelIoEx's would: the event set, GetOverlappedResult woken with
+     * ERROR_OPERATION_ABORTED (bug: neither; a program waiting for its notification thread hung) */
+    tt_overlapped_complete(nullptr, ov, 0xC0000120 /* STATUS_CANCELLED */, 0, false);
+    {
+        tt::ScopedLock l(note_lock);
+        ip_completing--;
+        pthread_cond_broadcast(&note_cond);
+    }
+    return TRUE;
 }
 static DWORD subscribe(int kind, ULONG family, void *cb, void *ctx, BOOLEAN initial, HANDLE *out)
 {
@@ -2664,7 +2709,15 @@ static WINAPI DWORD tt_UnenableRouter(OV_ *ov, ULONG *count)
 /* ---- ICMP echo (ping) on unprivileged ICMP sockets (net.ipv4.ping_group_range) */
 
 namespace {
-struct icmp_h { uint32_t magic; int family; };
+struct icmp_h {
+    uint32_t magic;
+    int family;
+    int cancel_fd = -1;
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+    int inflight = 0;
+    bool closing = false;
+};
 const uint32_t ICMP_MAGIC = 0x50696e67;
 #pragma pack(push, 1)
 struct IPV6_ADDRESS_EX_ { uint16_t port; uint32_t flowinfo; uint16_t addr[8]; uint32_t scope; };
@@ -2688,8 +2741,8 @@ int64_t now_ns() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (int64
  * STATUS_INVALID_PARAMETER). IPv4 keeps the default TTL instead. */
 bool v6_ttl_zero(int fam, const IP_OPTION_INFO_ *opt) { return fam == AF_INET6 && opt && !opt->Ttl; }
 /* one echo: the status (IP_*) and what came back */
-struct echo_result { ULONG status; ULONG rtt; int ttl, tos; sockaddr_storage from; std::vector<uint8_t> data; };
-echo_result do_echo(int fam, const sockaddr_storage *src, const sockaddr_storage &dst, const void *req, size_t reqlen, const IP_OPTION_INFO_ *opt, DWORD timeout)
+struct echo_result { ULONG status; ULONG rtt; int ttl, tos; sockaddr_storage from; std::vector<uint8_t> data; bool cancelled; };
+echo_result do_echo(int fam, const sockaddr_storage *src, const sockaddr_storage &dst, const void *req, size_t reqlen, const IP_OPTION_INFO_ *opt, DWORD timeout, int cancel_fd = -1)
 {
     echo_result r = {}; r.status = IP_GENERAL_FAILURE_;
     if (v6_ttl_zero(fam, opt)) return r;   /* Win11: an ICMPv6 hop limit of 0 is refused, nothing is sent */
@@ -2741,10 +2794,18 @@ echo_result do_echo(int fam, const sockaddr_storage *src, const sockaddr_storage
         int64_t sec = rem_ns / 1000000000LL;
         if (sec > INT32_MAX) sec = INT32_MAX;
         timespec ts = { (time_t)sec, (long)(rem_ns % 1000000000LL) };
-        pollfd p = { s, POLLIN | POLLERR, 0 };
-        int pr = ppoll(&p, 1, &ts, nullptr);
+        pollfd pfds[2] = { { s, POLLIN | POLLERR, 0 }, { cancel_fd, POLLIN, 0 } };
+        nfds_t nfds = cancel_fd >= 0 ? 2 : 1;
+        int pr = ppoll(pfds, nfds, &ts, nullptr);
         if (pr < 0) { if (errno == EINTR) continue; break; }
         if (pr == 0) continue;
+        if (nfds == 2 && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
+            r.cancelled = true;
+            r.status = IP_REQ_TIMED_OUT_;
+            close(s);
+            return r;
+        }
+        pollfd p = pfds[0];
         alignas(16) char ctl[512]; sockaddr_storage from;
         iovec v = { buf.data(), buf.size() };
         msghdr m = {}; m.msg_iov = &v; m.msg_iovlen = 1; m.msg_name = &from; m.msg_namelen = sizeof from; m.msg_control = ctl; m.msg_controllen = sizeof ctl;
@@ -2819,30 +2880,49 @@ DWORD put_reply6(const echo_result &e, void *reply, DWORD size)
 struct echo_job {
     int fam; sockaddr_storage src, dst; std::vector<uint8_t> req; IP_OPTION_INFO_ opt; bool has_opt;
     void *reply; DWORD size, timeout; tt_object *event; void *apc; void *apc_ctx; tt_thread *thread; tt_object *thread_obj;
+    icmp_h *icmp = nullptr;
     struct { ULONG_PTR status; ULONG_PTR info; } iosb;
 };
-struct apc_args { void (WINAPI *fn)(void *, void *, ULONG); void *ctx; void *iosb; };
-WINAPI void echo_apc(ULONG_PTR p) { apc_args *a = (apc_args *)p; a->fn(a->ctx, a->iosb, 0); free(a); }
+WINAPI void echo_apc(ULONG_PTR p)
+{
+    echo_job *j = (echo_job *)p;
+    ((void (WINAPI *)(void *, void *, ULONG))j->apc)(j->apc_ctx, &j->iosb, 0);
+    delete j;
+}
 void *echo_thread(void *p)   /* native thread: no TEB access */
 {
     echo_job *j = (echo_job *)p;
-    echo_result e = do_echo(j->fam, &j->src, j->dst, j->req.data(), j->req.size(), j->has_opt ? &j->opt : nullptr, j->timeout);
-    DWORD n = j->fam == AF_INET ? put_reply4(e, j->dst, j->reply, j->size) : put_reply6(e, j->reply, j->size);
-    (void)n;
-    j->iosb.status = v6_ttl_zero(j->fam, j->has_opt ? &j->opt : nullptr) ? 0xC000000Du /* STATUS_INVALID_PARAMETER */ : 0;
-    size_t hdr = j->fam == AF_INET ? sizeof(ICMP_REPLY_) : sizeof(ICMPV6_REPLY_);
-    size_t dcap = j->size > hdr ? j->size - hdr : 0;
-    j->iosb.info = hdr + (e.data.size() < dcap ? e.data.size() : dcap);
-    if (j->event) { tt_event_set(j->event); tt_object_release(j->event); }
-    else if (apc_args *a = j->apc && j->thread ? (apc_args *)malloc(sizeof *a) : nullptr) {   /* OOM: no APC, the job goes */
-        a->fn = (void (WINAPI *)(void *, void *, ULONG))j->apc; a->ctx = j->apc_ctx; a->iosb = &j->iosb;
-        tt_queue_apc(j->thread, echo_apc, (ULONG_PTR)a);
-        /* the IO_STATUS_BLOCK must outlive the APC: the job is leaked to it (small, rare) */
-        if (j->thread_obj) tt_object_release(j->thread_obj);
-        return nullptr;
+    echo_result e = do_echo(j->fam, &j->src, j->dst, j->req.data(), j->req.size(), j->has_opt ? &j->opt : nullptr, j->timeout, j->icmp ? j->icmp->cancel_fd : -1);
+    if (!e.cancelled) {
+        DWORD n = j->fam == AF_INET ? put_reply4(e, j->dst, j->reply, j->size) : put_reply6(e, j->reply, j->size);
+        (void)n;
+        j->iosb.status = v6_ttl_zero(j->fam, j->has_opt ? &j->opt : nullptr) ? 0xC000000Du /* STATUS_INVALID_PARAMETER */ : 0;
+        size_t hdr = j->fam == AF_INET ? sizeof(ICMP_REPLY_) : sizeof(ICMPV6_REPLY_);
+        size_t dcap = j->size > hdr ? j->size - hdr : 0;
+        j->iosb.info = hdr + (e.data.size() < dcap ? e.data.size() : dcap);
+    } else {
+        j->iosb.status = 0xC0000120u /* STATUS_CANCELLED */;
+        j->iosb.info = 0;
     }
-    if (j->thread_obj) tt_object_release(j->thread_obj);
-    delete j;
+    tt_object *ev = j->event;
+    tt_object *tobj = j->thread_obj;
+    icmp_h *ih = j->icmp;
+    j->event = nullptr;
+    j->thread_obj = nullptr;
+    j->icmp = nullptr;
+    bool queued_apc = false;
+    if (ev) {
+        tt_event_set(ev);
+        tt_object_release(ev);
+    } else if (j->apc && j->thread && !__atomic_load_n(&j->thread->finished, __ATOMIC_ACQUIRE)) {
+        queued_apc = tt_queue_apc(j->thread, echo_apc, (ULONG_PTR)j);
+    }
+    if (!queued_apc) delete j;
+    if (tobj) tt_object_release(tobj);
+    if (ih) {
+        tt::ScopedLock l(ih->mu);
+        if (--ih->inflight == 0) pthread_cond_broadcast(&ih->cv);
+    }
     return nullptr;
 }
 }
@@ -2852,12 +2932,36 @@ static icmp_h *icmp_get(HANDLE h, int fam)
     if (!h || h == (HANDLE)(LONG_PTR)-1 || i->magic != ICMP_MAGIC || i->family != fam) return nullptr;
     return i;
 }
-static WINAPI HANDLE tt_IcmpCreateFile(void) { icmp_h *h = new (std::nothrow) icmp_h{ ICMP_MAGIC, AF_INET }; if (!h) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; } tt_set_last_error(0); return (HANDLE)h; }
-static WINAPI HANDLE tt_Icmp6CreateFile(void) { icmp_h *h = new (std::nothrow) icmp_h{ ICMP_MAGIC, AF_INET6 }; if (!h) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; } tt_set_last_error(0); return (HANDLE)h; }
+static HANDLE icmp_create(int fam)
+{
+    int cfd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (cfd < 0) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+    icmp_h *h = new (std::nothrow) icmp_h{ ICMP_MAGIC, fam, cfd };
+    if (!h) { close(cfd); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+    tt_set_last_error(0);
+    return (HANDLE)h;
+}
+static WINAPI HANDLE tt_IcmpCreateFile(void) { return icmp_create(AF_INET); }
+static WINAPI HANDLE tt_Icmp6CreateFile(void) { return icmp_create(AF_INET6); }
 static WINAPI BOOL tt_IcmpCloseHandle(HANDLE h)
 {
     icmp_h *i = (icmp_h *)h;
     if (!h || h == (HANDLE)(LONG_PTR)-1 || i->magic != ICMP_MAGIC) { tt_set_last_error(ERR_INVALID_PARAMETER); return FALSE; }
+    {
+        tt::ScopedLock l(i->mu);
+        if (i->closing) { tt_set_last_error(ERR_INVALID_PARAMETER); return FALSE; }
+        i->closing = true;
+        if (i->cancel_fd >= 0) {
+            uint64_t one = 1;
+            ssize_t r;
+            do r = write(i->cancel_fd, &one, 8); while (r < 0 && errno == EINTR);
+            (void)r;
+        }
+        while (i->inflight > 0) pthread_cond_wait(&i->cv, &i->mu);
+    }
+    if (i->cancel_fd >= 0) close(i->cancel_fd);
+    pthread_cond_destroy(&i->cv);
+    pthread_mutex_destroy(&i->mu);
     tt::kill_magic(i->magic); delete i;
     return TRUE;
 }
@@ -2873,7 +2977,8 @@ static DWORD send_echo(int fam, HANDLE h, HANDLE event, void *apc, void *apc_ctx
                      is_v2 ? "2" : "", ip, (unsigned)reqlen, (unsigned)size, (unsigned)timeout, (event || apc) ? 1 : 0, (unsigned)ret, (unsigned)err);
         }
     };
-    if (!icmp_get(h, fam)) { tt_set_last_error(ERR_INVALID_PARAMETER); trace_echo(0, ERR_INVALID_PARAMETER); return 0; }
+    icmp_h *ih = icmp_get(h, fam);
+    if (!ih) { tt_set_last_error(ERR_INVALID_PARAMETER); trace_echo(0, ERR_INVALID_PARAMETER); return 0; }
     if (!reply || !size || (reqlen && !req)) { tt_set_last_error(ERR_INVALID_PARAMETER); trace_echo(0, ERR_INVALID_PARAMETER); return 0; }
     /* an unspecified destination, or a source that is no address of this host: ERROR_INVALID_NETNAME (both families) */
     static const uint8_t zero16[16] = {};
@@ -2899,24 +3004,53 @@ static DWORD send_echo(int fam, HANDLE h, HANDLE event, void *apc, void *apc_ctx
         tt_set_last_error(IP_GENERAL_FAILURE_); trace_echo(0, IP_GENERAL_FAILURE_); return 0;
     }
     if (event || apc) {
+        tt_object *ev_obj = nullptr;
+        if (event) {
+            ev_obj = tt_handle_get(event, TT_OBJ_EVENT);
+            if (!ev_obj) { tt_set_last_error(6 /* ERROR_INVALID_HANDLE */); trace_echo(0, 6); return 0; }
+        }
         echo_job *j = new (std::nothrow) echo_job();
-        if (!j) { tt_set_last_error(ERR_NOT_ENOUGH_MEMORY); trace_echo(0, ERR_NOT_ENOUGH_MEMORY); return 0; }
+        if (!j) { if (ev_obj) tt_object_release(ev_obj); tt_set_last_error(ERR_NOT_ENOUGH_MEMORY); trace_echo(0, ERR_NOT_ENOUGH_MEMORY); return 0; }
+        {
+            tt::ScopedLock l(ih->mu);
+            if (ih->closing) {
+                if (ev_obj) tt_object_release(ev_obj);
+                delete j;
+                tt_set_last_error(ERR_INVALID_PARAMETER);
+                trace_echo(0, ERR_INVALID_PARAMETER);
+                return 0;
+            }
+            ih->inflight++;
+        }
         j->fam = fam; j->src = src ? *src : sockaddr_storage(); j->dst = dst; j->req.assign((const uint8_t *)req, (const uint8_t *)req + reqlen);
         j->has_opt = opt; if (opt) j->opt = *opt;
         j->reply = reply; j->size = size; j->timeout = timeout;
-        j->event = event ? tt_handle_get(event, TT_OBJ_EVENT) : nullptr;
+        j->event = ev_obj;
         j->apc = event ? nullptr : apc; j->apc_ctx = apc_ctx;
+        j->icmp = ih;
         if (j->apc) { j->thread = tt_current(); j->thread_obj = j->thread->handle_obj; if (j->thread_obj) __atomic_add_fetch(&j->thread_obj->refs, 1, __ATOMIC_ACQ_REL); }
         pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
         int rc = pthread_create(&t, &a, echo_thread, j);
         pthread_attr_destroy(&a);
-        if (rc) { if (j->event) tt_object_release(j->event); if (j->thread_obj) tt_object_release(j->thread_obj); delete j; tt_set_last_error(ERR_NOT_ENOUGH_MEMORY); trace_echo(0, ERR_NOT_ENOUGH_MEMORY); return 0; }
+        if (rc) {
+            if (j->event) tt_object_release(j->event);
+            if (j->thread_obj) tt_object_release(j->thread_obj);
+            delete j;
+            { tt::ScopedLock l(ih->mu); if (--ih->inflight == 0) pthread_cond_broadcast(&ih->cv); }
+            tt_set_last_error(ERR_NOT_ENOUGH_MEMORY); trace_echo(0, ERR_NOT_ENOUGH_MEMORY); return 0;
+        }
         tt_set_last_error(ERR_IO_PENDING);
         trace_echo(0, ERR_IO_PENDING);
         return 0;
     }
-    echo_result e = do_echo(fam, src, dst, req, reqlen, opt, timeout);
-    DWORD n = fam == AF_INET ? put_reply4(e, dst, reply, size) : put_reply6(e, reply, size);
+    {
+        tt::ScopedLock l(ih->mu);
+        if (ih->closing) { tt_set_last_error(ERR_INVALID_PARAMETER); trace_echo(0, ERR_INVALID_PARAMETER); return 0; }
+        ih->inflight++;
+    }
+    echo_result e = do_echo(fam, src, dst, req, reqlen, opt, timeout, ih->cancel_fd);
+    DWORD n = e.cancelled ? 0 : (fam == AF_INET ? put_reply4(e, dst, reply, size) : put_reply6(e, reply, size));
+    { tt::ScopedLock l(ih->mu); if (--ih->inflight == 0) pthread_cond_broadcast(&ih->cv); }
     tt_set_last_error(n ? 0 : e.status);
     trace_echo(n, n ? 0 : e.status);
     return n;

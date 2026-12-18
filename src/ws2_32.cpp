@@ -561,8 +561,13 @@ bool tt_ws2::reactor_ensure()
 }
 void tt_ws2::defer_release(tt_object *o)
 {
-    { tt::ScopedLock l(rel_lock); rel_list.push_back(o); __atomic_store_n(&rel_pending, 1u, __ATOMIC_RELEASE); }
-    if (!on_reactor_thread) {
+    uint32_t prev;
+    {
+        tt::ScopedLock l(rel_lock);
+        rel_list.push_back(o);
+        prev = __atomic_exchange_n(&rel_pending, 1u, __ATOMIC_ACQ_REL);
+    }
+    if (!on_reactor_thread && prev == 0) {
         uint64_t one = 1; ssize_t r = write(ep_wake, &one, 8); (void)r;
     }
 }
@@ -931,11 +936,14 @@ static int send_epipe_errno(tt_sock *s, int fd, int e);
 int tt_ws2::attempt_xmit(tt_sock *s, sock_op *op, DWORD *st)
 {
     int fd = s->o->u.file.fd;
+    const size_t max_sf = on_reactor_thread ? (64u << 10) : (1u << 20);
+    size_t sf_sent = 0;
     while (op->seg < op->segs.size()) {
         xmit_seg &x = op->segs[op->seg];
         if (op->seg_done < x.len) {
             uint64_t left = x.len - op->seg_done;
-            size_t n = left > (1u << 30) ? (1u << 30) : (size_t)left;
+            size_t cap = x.fd >= 0 ? (max_sf - sf_sent) : (1u << 30);
+            size_t n = left > cap ? cap : (size_t)left;
             ssize_t r;
             if (x.fd >= 0) { off_t o = x.off + (off_t)op->seg_done; do r = sendfile(fd, x.fd, &o, n); while (r < 0 && errno == EINTR); }
             else {
@@ -946,6 +954,13 @@ int tt_ws2::attempt_xmit(tt_sock *s, sock_op *op, DWORD *st)
             if (r < 0) { int e = send_epipe_errno(s, fd, errno); note_stream_rst(s, e); *st = errno_status(e); return 1; }
             if (r == 0 && x.fd >= 0) x.len = op->seg_done;   /* the file ended early */
             op->seg_done += (uint64_t)r; op->done += (size_t)r;
+            if (x.fd >= 0) {
+                sf_sent += (size_t)r;
+                if (sf_sent >= max_sf && (op->seg_done < x.len || op->seg + 1 < op->segs.size())) {
+                    if (op->seg_done >= x.len) { op->seg++; op->seg_done = 0; }
+                    return 0;   /* yield reactor / s->m after sendfile slice */
+                }
+            }
             if (op->seg_done < x.len && s->type == SOCK_STREAM) continue;
         }
         op->seg++; op->seg_done = 0;

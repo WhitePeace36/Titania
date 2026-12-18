@@ -5172,37 +5172,56 @@ bool read_str(const std::vector<BYTE> &b, size_t &off, std::string &s)
     return true;
 }
 
-void save_index_locked()
-{
-    if (g_cache_dir_unix.empty() || !g_cache_entries) return;
-    ensure_dir_p(g_cache_dir_unix);
+pthread_mutex_t g_cache_io_mu = PTHREAD_MUTEX_INITIALIZER;
+uint64_t g_cache_index_gen = 0;      /* monotonic generation under g_cache_mu */
+uint64_t g_cache_flushed_gen = 0;    /* highest generation flushed under g_cache_io_mu */
 
+struct CacheIndexSnap {
+    uint64_t gen = 0;
+    std::string dir;
     std::vector<BYTE> buf;
-    buf.reserve(4096);
+};
+
+CacheIndexSnap snap_index_locked()
+{
+    CacheIndexSnap s;
+    if (g_cache_dir_unix.empty() || !g_cache_entries) return s;
+    s.gen = ++g_cache_index_gen;
+    s.dir = g_cache_dir_unix;
+    s.buf.reserve(4096);
     const char magic[4] = { 'T', 'T', 'I', 'C' };
-    buf.insert(buf.end(), magic, magic + 4);
-    append_u32(buf, 1u);
-    append_u32(buf, (uint32_t)g_cache_entries->size());
+    s.buf.insert(s.buf.end(), magic, magic + 4);
+    append_u32(s.buf, 1u);
+    append_u32(s.buf, (uint32_t)g_cache_entries->size());
     for (const auto &kv : *g_cache_entries) {
         const CacheEntry &e = kv.second;
-        append_str(buf, e.url);
-        append_str(buf, e.local_file_win);
-        append_str(buf, e.ext);
-        append_str(buf, e.headers);
-        append_str(buf, e.original_url);
-        append_u32(buf, e.entry_type);
-        append_u32(buf, e.hit_rate);
-        append_u32(buf, e.exempt_delta);
-        append_u32(buf, e.owned_file ? 1u : 0u);
-        append_u64(buf, e.file_size);
-        append_u64(buf, e.last_modified);
-        append_u64(buf, e.expire_time);
-        append_u64(buf, e.last_access);
-        append_u64(buf, e.last_sync);
+        append_str(s.buf, e.url);
+        append_str(s.buf, e.local_file_win);
+        append_str(s.buf, e.ext);
+        append_str(s.buf, e.headers);
+        append_str(s.buf, e.original_url);
+        append_u32(s.buf, e.entry_type);
+        append_u32(s.buf, e.hit_rate);
+        append_u32(s.buf, e.exempt_delta);
+        append_u32(s.buf, e.owned_file ? 1u : 0u);
+        append_u64(s.buf, e.file_size);
+        append_u64(s.buf, e.last_modified);
+        append_u64(s.buf, e.expire_time);
+        append_u64(s.buf, e.last_access);
+        append_u64(s.buf, e.last_sync);
     }
+    return s;
+}
 
-    std::string idx = g_cache_dir_unix + "/index.dat";
-    tt_write_file_atomic(idx.c_str(), buf.data(), buf.size(), 0644, true);
+void flush_index_unlocked(const CacheIndexSnap &s)
+{
+    if (!s.gen || s.dir.empty()) return;
+    tt::ScopedLock io(g_cache_io_mu);
+    if (s.gen <= g_cache_flushed_gen) return;   /* newer generation already persisted */
+    ensure_dir_p(s.dir);
+    std::string idx = s.dir + "/index.dat";
+    if (tt_write_file_atomic(idx.c_str(), s.buf.data(), s.buf.size(), 0644, true))
+        g_cache_flushed_gen = s.gen;
 }
 
 void ensure_cache_init_locked()
@@ -5535,8 +5554,9 @@ BOOL cache_commit_entry(const std::string &url, const std::string &local_file_wi
     e.owned_file = !local_unix.empty() && is_inside_dir(local_unix, g_cache_dir_unix);
 
     (*g_cache_entries)[url] = std::move(e);
-    save_index_locked();
+    CacheIndexSnap idx_snap = snap_index_locked();
     pthread_mutex_unlock(&g_cache_mu);
+    flush_index_unlocked(idx_snap);
     tt_set_last_error(0);
     return TRUE;
 }
@@ -5616,8 +5636,9 @@ template <class C> BOOL cache_set_info(const std::string &url, const CacheEntryI
     if (fc & UC_FC_SYNCTIME) e.last_sync = ft_to_u64(snap.LastSyncTime);
     if (fc & UC_FC_EXEMPT_DELTA) e.exempt_delta = snap.dwExemptDelta;
     if (fc & UC_FC_HEADERINFO) e.headers = std::move(new_headers);
-    save_index_locked();
+    CacheIndexSnap idx_snap = snap_index_locked();
     pthread_mutex_unlock(&g_cache_mu);
+    flush_index_unlocked(idx_snap);
     return TRUE;
 }
 
@@ -5691,12 +5712,17 @@ BOOL cache_unlock_file(const std::string &url, DWORD reserved)
     if (it != g_cache_entries->end() && it->second.lock_count > 0) {
         it->second.lock_count--;
         if (it->second.lock_count == 0 && (it->second.entry_type & 0x00400000u /* PENDING_DELETE_CACHE_ENTRY */)) {
+            CacheIndexSnap idx_snap;
             if (it->second.owned_file) {
                 del_win = it->second.local_file_win;
                 del_unix = it->second.local_file_unix;
             }
             g_cache_entries->erase(it);
-            save_index_locked();
+            idx_snap = snap_index_locked();
+            pthread_mutex_unlock(&g_cache_mu);
+            flush_index_unlocked(idx_snap);
+            if (!del_unix.empty()) delete_cache_file_unlocked(del_win, del_unix);
+            return TRUE;
         }
         pthread_mutex_unlock(&g_cache_mu);
         if (!del_unix.empty()) delete_cache_file_unlocked(del_win, del_unix);
@@ -5743,6 +5769,7 @@ BOOL cache_unlock_stream(HANDLE h, DWORD reserved)
 
     bool found = false;
     std::string del_win, del_unix;
+    CacheIndexSnap idx_snap;
     auto eit = g_cache_entries->find(st->url);
     if (eit != g_cache_entries->end() && eit->second.id == st->entry_id && eit->second.lock_count > 0) {
         eit->second.lock_count--;
@@ -5752,7 +5779,7 @@ BOOL cache_unlock_stream(HANDLE h, DWORD reserved)
                 del_unix = eit->second.local_file_unix;
             }
             g_cache_entries->erase(eit);
-            save_index_locked();
+            idx_snap = snap_index_locked();
         }
         found = true;
     }
@@ -5773,6 +5800,7 @@ BOOL cache_unlock_stream(HANDLE h, DWORD reserved)
     }
     delete st;
     pthread_mutex_unlock(&g_cache_mu);
+    flush_index_unlocked(idx_snap);
     if (!del_unix.empty()) delete_cache_file_unlocked(del_win, del_unix);
     return TRUE;
 }
@@ -5876,15 +5904,17 @@ BOOL cache_delete_entry(const std::string &url)
     }
     if (it->second.lock_count > 0) {
         it->second.entry_type |= 0x00400000u /* PENDING_DELETE_CACHE_ENTRY */;
-        save_index_locked();
+        CacheIndexSnap idx_snap = snap_index_locked();
         pthread_mutex_unlock(&g_cache_mu);
+        flush_index_unlocked(idx_snap);
         tt_set_last_error(32 /* ERROR_SHARING_VIOLATION */);
         return FALSE;
     }
     CacheEntry e = std::move(it->second);
     g_cache_entries->erase(it);
-    save_index_locked();
+    CacheIndexSnap idx_snap = snap_index_locked();
     pthread_mutex_unlock(&g_cache_mu);
+    flush_index_unlocked(idx_snap);
     if (e.owned_file) delete_cache_file_unlocked(e.local_file_win, e.local_file_unix);
     return TRUE;
 }
@@ -6278,8 +6308,10 @@ static WINAPI BOOL tt_DeleteUrlCacheGroup(CacheGroupId gid, DWORD flags, void *r
             else if (e.owned_file) safe_unlink_cache_file(e.local_file_unix);
         }
     }
-    if (!to_delete.empty()) save_index_locked();
+    CacheIndexSnap idx_snap;
+    if (!to_delete.empty()) idx_snap = snap_index_locked();
     pthread_mutex_unlock(&g_cache_mu);
+    flush_index_unlocked(idx_snap);
     return TRUE;
 }
 
@@ -6878,7 +6910,12 @@ static BOOL free_cache_space_impl(const std::string &path, bool has_path, bool i
                 g_cache_entries->erase(it);
             }
         }
-        if (!del.empty()) save_index_locked();
+        CacheIndexSnap idx_snap;
+        if (!del.empty()) idx_snap = snap_index_locked();
+        pthread_mutex_unlock(&g_cache_mu);
+        flush_index_unlocked(idx_snap);
+        tt_set_last_error(0);
+        return TRUE;
     } else if (pct_or_kb > 0) {
         /* Evict oldest unlocked entries until pct_or_kb% (if <=100) of total size is freed */
         std::vector<std::pair<uint64_t, std::string>> order;
@@ -6918,7 +6955,12 @@ static BOOL free_cache_space_impl(const std::string &path, bool has_path, bool i
                 }
             }
         }
-        if (changed) save_index_locked();
+        CacheIndexSnap idx_snap;
+        if (changed) idx_snap = snap_index_locked();
+        pthread_mutex_unlock(&g_cache_mu);
+        flush_index_unlocked(idx_snap);
+        tt_set_last_error(0);
+        return TRUE;
     }
     pthread_mutex_unlock(&g_cache_mu);
     tt_set_last_error(0);
@@ -7071,9 +7113,13 @@ static WINAPI DWORD tt_DeleteIE3Cache(HANDLE hwnd, HANDLE hinst, char *cmd, int 
                 ++it;
             }
         }
-        if (removed_any) save_index_locked();
+        CacheIndexSnap idx_snap;
+        if (removed_any) idx_snap = snap_index_locked();
+        pthread_mutex_unlock(&g_cache_mu);
+        flush_index_unlocked(idx_snap);
+    } else {
+        pthread_mutex_unlock(&g_cache_mu);
     }
-    pthread_mutex_unlock(&g_cache_mu);
     for (const auto &p : unlink_paths) unlink(p.c_str());
     if (removed_any) notify_url_cache_listeners(0xFFFFFFFFu);
     return 0;
@@ -7097,8 +7143,9 @@ static WINAPI DWORD tt_RunOnceUrlCache(HANDLE hwnd, HANDLE hinst, char *cmd, int
             }
         }
     }
-    save_index_locked();
+    CacheIndexSnap idx_snap = snap_index_locked();
     pthread_mutex_unlock(&g_cache_mu);
+    flush_index_unlocked(idx_snap);
     for (const auto &p : unlink_paths) unlink(p.c_str());
     return 0;
 }
@@ -7127,9 +7174,13 @@ static WINAPI BOOL tt_DeleteWpadCacheForNetworks(DWORD flags)
                 ++it;
             }
         }
-        if (removed_any) save_index_locked();
+        CacheIndexSnap idx_snap;
+        if (removed_any) idx_snap = snap_index_locked();
+        pthread_mutex_unlock(&g_cache_mu);
+        flush_index_unlocked(idx_snap);
+    } else {
+        pthread_mutex_unlock(&g_cache_mu);
     }
-    pthread_mutex_unlock(&g_cache_mu);
     for (const auto &p : unlink_paths) unlink(p.c_str());
     g_wpad_cache_gen.fetch_add(1, std::memory_order_relaxed);
     if (removed_any) notify_url_cache_listeners(0xFFFFFFFFu);
@@ -8206,8 +8257,10 @@ static WINAPI DWORD tt_UrlCacheFreeGlobalSpace(ULONGLONG size, DWORD filter)
         g_cache_entries->erase(it);
         changed = true;
     }
-    if (changed) save_index_locked();
+    CacheIndexSnap idx_snap;
+    if (changed) idx_snap = snap_index_locked();
     pthread_mutex_unlock(&g_cache_mu);
+    flush_index_unlocked(idx_snap);
     return 0;
 }
 static WINAPI DWORD tt_UrlCacheGetContentPaths(WCHAR ***paths, DWORD *count)

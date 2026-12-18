@@ -951,21 +951,34 @@ static std::string console_out;
 static ssize_t console_read(int fd, void *buf, DWORD n)
 {
     if (!n) return 0;
-    tt::ScopedLock l(console_rlock);
-    if (!console_out.empty()) {
-        size_t k = std::min<size_t>(n, console_out.size());
-        memcpy(buf, console_out.data(), k); console_out.erase(0, k);
-        return (ssize_t)k;
-    }
     std::vector<char> raw((size_t)n + sizeof console_pending);
-    size_t got = console_npending, end = 0;
-    memcpy(raw.data(), console_pending, got);
-    console_npending = 0;
-    tt::SyncIo sio;   /* a terminal read: CancelSynchronousIo ends it */
+    size_t got = 0, end = 0;
+    {
+        tt::ScopedLock l(console_rlock);
+        if (!console_out.empty()) {
+            size_t k = std::min<size_t>(n, console_out.size());
+            memcpy(buf, console_out.data(), k); console_out.erase(0, k);
+            return (ssize_t)k;
+        }
+        got = console_npending;
+        if (got) memcpy(raw.data(), console_pending, got);
+        console_npending = 0;
+    }
+    tt::SyncIo sio;   /* a terminal read: CancelSynchronousIo ends it (outside console_rlock) */
     uint8_t tty = tt::SyncIo::NO_NOWAIT;   /* (a terminal refuses RWF_NOWAIT) */
     for (;;) {
         ssize_t r = sio.read(fd, raw.data() + got, n, &tty);
-        if (r < 0) { int e = errno; memcpy(console_pending, raw.data(), std::min(got, sizeof console_pending)); console_npending = std::min(got, sizeof console_pending); errno = e; return -1; }
+        if (r < 0) {
+            int e = errno;
+            if (got) {
+                tt::ScopedLock l(console_rlock);
+                size_t keep = std::min(got, sizeof console_pending);
+                memcpy(console_pending, raw.data(), keep);
+                console_npending = keep;
+            }
+            errno = e;
+            return -1;
+        }
         got += (size_t)r;
         end = got;   /* an incomplete last sequence waits for the next read */
         for (size_t k = 1; k <= 3 && k <= got; k++) {
@@ -978,19 +991,36 @@ static ssize_t console_read(int fd, void *buf, DWORD n)
         if (end || !r) break;   /* something complete, or the end of the input */
         if (got + n > raw.size()) raw.resize(got + n);
     }
-    memcpy(console_pending, raw.data() + end, std::min(got - end, sizeof console_pending)); console_npending = std::min(got - end, sizeof console_pending);
-    if (!end) return 0;
+    if (!end) {
+        if (got) {
+            tt::ScopedLock l(console_rlock);
+            size_t keep = std::min(got, sizeof console_pending);
+            memcpy(console_pending, raw.data(), keep);
+            console_npending = keep;
+        }
+        return 0;
+    }
     unsigned cp = tt_console_cp(false);
     int wn = tt_utf8_to_utf16(raw.data(), (int)end, nullptr, 0);
     std::vector<WCHAR> w((size_t)(wn > 0 ? wn : 0) + 1);
     if (wn > 0) tt_utf8_to_utf16(raw.data(), (int)end, w.data(), wn);
     int k = wn > 0 ? tt_utf16_to_mb(cp, w.data(), wn, nullptr, 0) : 0;
-    if (k <= 0) return 0;
-    std::string o((size_t)k, '\0');
-    tt_utf16_to_mb(cp, w.data(), wn, &o[0], k);
+    std::string o;
+    if (k > 0) {
+        o.resize((size_t)k);
+        tt_utf16_to_mb(cp, w.data(), wn, &o[0], k);
+    }
     size_t give = std::min<size_t>(n, o.size());
-    memcpy(buf, o.data(), give);
-    console_out.assign(o, give, std::string::npos);
+    {
+        tt::ScopedLock l(console_rlock);
+        if (got > end) {
+            size_t keep = std::min(got - end, sizeof console_pending);
+            memcpy(console_pending, raw.data() + end, keep);
+            console_npending = keep;
+        }
+        if (give < o.size()) console_out.append(o, give, std::string::npos);
+    }
+    if (give) memcpy(buf, o.data(), give);
     return (ssize_t)give;
 }
 /* Byte-range locks are mandatory for transfers (rules at the lock code below). Testing costs two loads while no
