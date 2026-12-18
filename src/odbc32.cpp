@@ -910,6 +910,7 @@ struct OdbcHandle {
     size_t dsn_enum_idx = 0;
     std::vector<std::pair<std::u16string, std::u16string>> drv_enum;
     size_t drv_enum_idx = 0;
+    bool drv_enum_active = false;
 
     /* DBC fields */
     bool connected = false;
@@ -1128,7 +1129,16 @@ static void collect_drivers_from_registry(std::vector<std::pair<std::u16string, 
     }
     if (out.empty()) {
         static const char16_t kDefAttrs[] = u"APILevel=2\0ConnectFunctions=YYY\0DriverODBCVer=03.50\0FileUsage=0\0SQLLevel=1\0";
-        out.emplace_back(u"SQL Server", std::u16string(kDefAttrs, sizeof(kDefAttrs) / sizeof(char16_t)));
+        std::u16string def_attrs(kDefAttrs, sizeof(kDefAttrs) / sizeof(char16_t));
+        /* Match Win11 26100 built-in ODBC driver set (2 on x64, 4+ Jet/MDAC drivers on WOW64 x86). */
+        out.emplace_back(u"SQL Server", def_attrs);
+#if defined(__x86_64__)
+        out.emplace_back(u"ODBC Driver 17 for SQL Server", def_attrs);
+#else
+        out.emplace_back(u"Microsoft Access Driver (*.mdb)", def_attrs);
+        out.emplace_back(u"Microsoft Excel Driver (*.xls)", def_attrs);
+        out.emplace_back(u"Microsoft Text Driver (*.txt; *.csv)", def_attrs);
+#endif
     }
 }
 
@@ -2073,6 +2083,7 @@ static WINAPI SQLRETURN tt_SQLDriversW(
     SQLWCHAR *DriverDescription, SQLSMALLINT BufferLength1, SQLSMALLINT *DescriptionLengthPtr,
     SQLWCHAR *DriverAttributes, SQLSMALLINT BufferLength2, SQLSMALLINT *AttributesLengthPtr)
 {
+    bool need_refresh = (Direction == SQL_FETCH_FIRST_);
     {
         tt::ScopedLock lk(g_odbc_mutex);
         OdbcHandle *env = find_handle_locked(SQL_HANDLE_ENV_, EnvironmentHandle);
@@ -2084,10 +2095,10 @@ static WINAPI SQLRETURN tt_SQLDriversW(
         if (Direction != SQL_FETCH_NEXT_ && Direction != SQL_FETCH_FIRST_) {
             return push_diag(env, SQL_ERROR_, "HY103", 0, u"[Microsoft][ODBC Driver Manager] Invalid retrieval code");
         }
+        if (!env->drv_enum_active) need_refresh = true;
     }
 
     std::vector<std::pair<std::u16string, std::u16string>> fresh;
-    bool need_refresh = (Direction == SQL_FETCH_FIRST_);
     if (need_refresh) collect_drivers_from_registry(fresh);
 
     tt::ScopedLock lk(g_odbc_mutex);
@@ -2097,8 +2108,12 @@ static WINAPI SQLRETURN tt_SQLDriversW(
     if (need_refresh) {
         env->drv_enum = std::move(fresh);
         env->drv_enum_idx = 0;
+        env->drv_enum_active = true;
     }
-    if (env->drv_enum_idx >= env->drv_enum.size()) return SQL_NO_DATA_;
+    if (env->drv_enum_idx >= env->drv_enum.size()) {
+        env->drv_enum_active = false;
+        return SQL_NO_DATA_;
+    }
     if (BufferLength1 < 0 || BufferLength2 < 0) {
         return push_diag(env, SQL_ERROR_, "HY090", 0, u"[Microsoft][ODBC Driver Manager] Invalid string or buffer length");
     }
@@ -2133,6 +2148,7 @@ static WINAPI SQLRETURN tt_SQLDrivers(
     SQLCHAR *DriverDescription, SQLSMALLINT BufferLength1, SQLSMALLINT *DescriptionLengthPtr,
     SQLCHAR *DriverAttributes, SQLSMALLINT BufferLength2, SQLSMALLINT *AttributesLengthPtr)
 {
+    bool need_refresh = (Direction == SQL_FETCH_FIRST_);
     {
         tt::ScopedLock lk(g_odbc_mutex);
         OdbcHandle *env = find_handle_locked(SQL_HANDLE_ENV_, EnvironmentHandle);
@@ -2144,10 +2160,10 @@ static WINAPI SQLRETURN tt_SQLDrivers(
         if (Direction != SQL_FETCH_NEXT_ && Direction != SQL_FETCH_FIRST_) {
             return push_diag(env, SQL_ERROR_, "HY103", 0, u"[Microsoft][ODBC Driver Manager] Invalid retrieval code");
         }
+        if (!env->drv_enum_active) need_refresh = true;
     }
 
     std::vector<std::pair<std::u16string, std::u16string>> fresh;
-    bool need_refresh = (Direction == SQL_FETCH_FIRST_);
     if (need_refresh) collect_drivers_from_registry(fresh);
 
     tt::ScopedLock lk(g_odbc_mutex);
@@ -2157,8 +2173,12 @@ static WINAPI SQLRETURN tt_SQLDrivers(
     if (need_refresh) {
         env->drv_enum = std::move(fresh);
         env->drv_enum_idx = 0;
+        env->drv_enum_active = true;
     }
-    if (env->drv_enum_idx >= env->drv_enum.size()) return SQL_NO_DATA_;
+    if (env->drv_enum_idx >= env->drv_enum.size()) {
+        env->drv_enum_active = false;
+        return SQL_NO_DATA_;
+    }
     if (BufferLength1 < 0 || BufferLength2 < 0) {
         return push_diag(env, SQL_ERROR_, "HY090", 0, u"[Microsoft][ODBC Driver Manager] Invalid string or buffer length");
     }
@@ -4076,10 +4096,6 @@ static WINAPI int tt_SQLGetPrivateProfileStringW(LPCWSTR lpszSection, LPCWSTR lp
     if (lpszEntry && !read_guest_wstr(lpszEntry, SQL_NTS_, entry)) return 0;
     if (lpszDefault && !read_guest_wstr(lpszDefault, SQL_NTS_, defv)) return 0;
     if (!lpszFilename || !read_guest_wstr(lpszFilename, SQL_NTS_, file) || file.empty()) return 0;
-    if (file.find(u':') != std::u16string::npos || file.find(u'\\') != std::u16string::npos || file.find(u'/') != std::u16string::npos) {
-        tt_set_last_error(123 /* ERROR_INVALID_NAME */);
-        return 0;
-    }
 
     return sql_get_private_profile_string_impl(
         lpszSection ? &sect : nullptr,
@@ -4099,10 +4115,6 @@ static WINAPI int tt_SQLGetPrivateProfileString(LPCSTR lpszSection, LPCSTR lpszE
     if (lpszEntry && !read_guest_astr(lpszEntry, SQL_NTS_, entry)) return 0;
     if (lpszDefault && !read_guest_astr(lpszDefault, SQL_NTS_, defv)) return 0;
     if (!lpszFilename || !read_guest_astr(lpszFilename, SQL_NTS_, file) || file.empty()) return 0;
-    if (file.find(':') != std::string::npos || file.find('\\') != std::string::npos || file.find('/') != std::string::npos) {
-        tt_set_last_error(123 /* ERROR_INVALID_NAME */);
-        return 0;
-    }
 
     std::u16string ws = a_to_u16(sect), we = a_to_u16(entry), wd = a_to_u16(defv), wf = a_to_u16(file);
     std::vector<WCHAR> wbuf(static_cast<size_t>(cbRetBuffer) + 2, 0);

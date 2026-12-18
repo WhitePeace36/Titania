@@ -51,7 +51,8 @@ static void test_nddeapi(void)
     CHECK(pEnum(NULL, 0, NULL, 0, NULL, NULL) == 14u && GetLastError() == SENTINEL, "NDdeShareEnumW -> 14");
     SetLastError(SENTINEL);
     CHECK(pErr(0, NULL, 0) == 14u && GetLastError() == SENTINEL, "NDdeGetErrorStringW -> 14");
-    CHECK(pValid(L"ValidShare$") == TRUE, "NDdeIsValidShareNameW still validates");
+    /* Win11 26100 (sweep103 s103_mscms_bth_query_ndde.021): all NetDDE validation exports return FALSE. */
+    CHECK(pValid(L"ValidShare$") == FALSE, "NDdeIsValidShareNameW -> FALSE on Win11");
     CHECK(pValid(L"") == FALSE, "NDdeIsValidShareNameW rejects empty");
 }
 
@@ -229,10 +230,10 @@ static void test_odbccp32(void)
     CHECK(pPost(0x7f55aa55u, L"msg") == -1, "SQLPostInstallerErrorW(>0xFFFF) -> SQL_ERROR");
     CHECK(pPost(1, L"") == -1, "SQLPostInstallerErrorW(empty) -> SQL_ERROR");
 
+    /* Win11 26100 (sweep103 s103_tapi_odbc.003): missing INI path returns lpszDefault. */
     WCHAR out[32] = { 0 };
-    SetLastError(SENTINEL);
-    CHECK(pProf(L"S", L"K", L"D", out, 32, L"Z:\\bad\\path.ini") == 0 && GetLastError() == 123u,
-          "SQLGetPrivateProfileStringW path-sep filename -> 0 + GLE 123");
+    CHECK(pProf(L"S", L"K", L"D", out, 32, L"Z:\\bad\\path.ini") == 1 && wcscmp(out, L"D") == 0,
+          "SQLGetPrivateProfileStringW missing path returns default");
 
     WORD cbo = 0;
     CHECK(pDrv(out, 1, &cbo) == FALSE, "SQLGetInstalledDriversW cbBufMax=1 -> FALSE");

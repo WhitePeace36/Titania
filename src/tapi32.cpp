@@ -70,6 +70,7 @@ constexpr LONG PHONEERR_UNINITIALIZED_          = (LONG)0x90000022u;
 constexpr LONG TAPIERR_NOREQUESTRECIPIENT_ = -2;
 constexpr LONG TAPIERR_INVALDESTADDRESS_   = -4;
 constexpr LONG TAPIERR_INVALWINDOWHANDLE_  = -7;
+constexpr LONG TAPIERR_REQUESTFAILED_      = -16;
 
 constexpr DWORD LINEINITIALIZEEXOPTION_USEHIDDENWINDOW_    = 1u;
 constexpr DWORD LINEINITIALIZEEXOPTION_USEEVENT_           = 2u;
@@ -266,6 +267,7 @@ struct TapiState {
     std::string location_name = "Default Location";
     std::string city_code = "206";
     std::string toll_list;
+    bool location_configured = false;
     std::unordered_map<DWORD, TapiApp> line_apps;
     std::unordered_map<DWORD, TapiApp> phone_apps;
     std::unordered_map<DWORD, TapiLine> open_lines;
@@ -558,12 +560,16 @@ LONG line_translate_address_impl(HLINEAPP_ app, DWORD dev_id, DWORD api_ver, con
 
     DWORD cur_cc = 1;
     std::string cur_city;
+    bool loc_cfg = false;
     {
         auto &st = tapi_st();
         tt::ScopedLock lk(st.lock);
         cur_cc = st.country_code;
         cur_city = st.city_code;
+        loc_cfg = st.location_configured;
     }
+    /* Win11 26100 (sweep103 s103_tapi_odbc op 2): fresh install without a configured TAPI location fails with INIFILECORRUPT. */
+    if (!loc_cfg) return LINEERR_INIFILECORRUPT_;
 
     DWORD dest_cc = cur_cc;
     DWORD results = 0;
@@ -834,12 +840,11 @@ static WINAPI LONG tt_lineGetMessage(HLINEAPP_ h_app, LINEMESSAGE_ *msg, DWORD t
 static WINAPI LONG tt_lineNegotiateAPIVersion(HLINEAPP_ h_app, DWORD dev_id, DWORD low_ver, DWORD high_ver,
                                               DWORD *api_ver, void *ext_id)
 {
-    (void)dev_id; (void)low_ver; (void)high_ver;
+    (void)h_app; (void)dev_id; (void)low_ver; (void)high_ver;
     if (!api_ver || !ext_id || (const void *)api_ver == ext_id ||
         !tt_mem_writable(api_ver, sizeof(*api_ver)) || !tt_mem_writable(ext_id, 16))
         return LINEERR_INVALPOINTER_;
-    if (!valid_line_app(h_app)) return line_dispatch_err(LINEERR_INVALAPPHANDLE_);
-    return LINEERR_BADDEVICEID_;
+    return line_dispatch_err(LINEERR_BADDEVICEID_);
 }
 static WINAPI LONG tt_lineNegotiateExtVersion(HLINEAPP_ h_app, DWORD dev_id, DWORD api_ver, DWORD low_ext, DWORD high_ext, DWORD *ext_ver)
 {
@@ -875,6 +880,7 @@ static WINAPI LONG tt_lineSetCurrentLocation(HLINEAPP_ app, DWORD loc_id)
     auto &st = tapi_st();
     tt::ScopedLock lk(st.lock);
     st.current_location = loc_id;
+    st.location_configured = true;
     return 0;
 }
 static WINAPI LONG tt_lineSetTollListA(HLINEAPP_ app, DWORD dev_id, const char *addr, DWORD opt)
@@ -1475,7 +1481,9 @@ static WINAPI LONG tt_phoneShutdown(HPHONEAPP_ h_app)
         auto it = st.phone_apps.find(h_app);
         if (it == st.phone_apps.end()) {
             tt_set_last_error(0);
-            return st.phone_ever_inited.load(std::memory_order_acquire) ? PHONEERR_INVALAPPHANDLE_ : PHONEERR_UNINITIALIZED_;
+            if (!st.phone_ever_inited.load(std::memory_order_acquire) || (!h_app && st.phone_apps.empty()))
+                return PHONEERR_UNINITIALIZED_;
+            return PHONEERR_INVALAPPHANDLE_;
         }
         ev = it->second.owned_event;
         st.phone_apps.erase(it);
@@ -1654,14 +1662,17 @@ static WINAPI LONG tt_phoneSetVolume(HPHONE_ p, DWORD dev, DWORD vol)
 static WINAPI LONG tt_tapiGetLocationInfoA(char *country_code, char *city_code)
 {
     std::string cc, city;
+    bool loc_cfg = false;
     {
         auto &st = tapi_st();
         tt::ScopedLock lk(st.lock);
         cc = std::to_string(st.country_code);
         city = st.city_code;
+        loc_cfg = st.location_configured;
     }
     if (country_code && !tt_mem_writable(country_code, cc.size() + 1)) return LINEERR_INVALPOINTER_;
     if (city_code && !tt_mem_writable(city_code, city.size() + 1)) return LINEERR_INVALPOINTER_;
+    if (!loc_cfg) return TAPIERR_REQUESTFAILED_;
     if (country_code) memcpy(country_code, cc.c_str(), cc.size() + 1);
     if (city_code) memcpy(city_code, city.c_str(), city.size() + 1);
     return 0;
@@ -1670,17 +1681,20 @@ static WINAPI LONG tt_tapiGetLocationInfoA(char *country_code, char *city_code)
 static WINAPI LONG tt_tapiGetLocationInfoW(WCHAR *country_code, WCHAR *city_code)
 {
     std::string cc, city;
+    bool loc_cfg = false;
     {
         auto &st = tapi_st();
         tt::ScopedLock lk(st.lock);
         cc = std::to_string(st.country_code);
         city = st.city_code;
+        loc_cfg = st.location_configured;
     }
     tt::U16 wcc(cc.c_str()), wcity(city.c_str());
     size_t nb_cc = (tt_wcslen(wcc.c_str()) + 1) * sizeof(WCHAR);
     size_t nb_city = (tt_wcslen(wcity.c_str()) + 1) * sizeof(WCHAR);
     if (country_code && !tt_mem_writable(country_code, nb_cc)) return LINEERR_INVALPOINTER_;
     if (city_code && !tt_mem_writable(city_code, nb_city)) return LINEERR_INVALPOINTER_;
+    if (!loc_cfg) return TAPIERR_REQUESTFAILED_;
     if (country_code) memcpy(country_code, wcc.c_str(), nb_cc);
     if (city_code) memcpy(city_code, wcity.c_str(), nb_city);
     return 0;
@@ -1690,7 +1704,8 @@ static WINAPI LONG tt_tapiRequestMakeCallA(const char *dest, const char *app_nam
 {
     (void)app_name; (void)called_party; (void)comment;
     std::string d;
-    if (!tapi_read_a(dest, d) || d.empty()) return TAPIERR_INVALDESTADDRESS_;
+    if (!tapi_read_a(dest, d)) return TAPIERR_INVALDESTADDRESS_;
+    if (d.empty()) return 0;
     return TAPIERR_NOREQUESTRECIPIENT_;
 }
 
@@ -1844,7 +1859,8 @@ static WINAPI LONG tt_tapiRequestMakeCallW(const WCHAR *dest, const WCHAR *app, 
 {
     (void)app; (void)party; (void)cmt;
     size_t n = 0;
-    if (!dest || !tt_safe_strnlen(dest, sizeof(WCHAR), 512, &n) || n == 0) return TAPIERR_INVALDESTADDRESS_;
+    if (!dest || !tt_safe_strnlen(dest, sizeof(WCHAR), 512, &n)) return TAPIERR_INVALDESTADDRESS_;
+    if (n == 0) return 0;
     return TAPIERR_NOREQUESTRECIPIENT_;
 }
 static WINAPI LONG tt_tapiRequestMediaCallW(void *hwnd, WPARAM wp, const WCHAR *cls, const WCHAR *id,

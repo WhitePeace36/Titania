@@ -1333,8 +1333,18 @@ static WINAPI HANDLE tt_OpenColorProfileW(const PROFILE_ *pr, DWORD access, DWOR
             free(path);
         }
         if (!ok) {
+            DWORD err = ERROR_FILE_NOT_FOUND;
+            if (p->unix_path.empty()) {
+                err = ERROR_PATH_NOT_FOUND;
+            } else {
+                size_t sl = p->unix_path.find_last_of('/');
+                std::string parent = (sl == 0) ? "/" : (sl == std::string::npos ? std::string() : p->unix_path.substr(0, sl));
+                struct stat st;
+                if (parent.empty() || stat(parent.c_str(), &st) != 0 || !S_ISDIR(st.st_mode))
+                    err = ERROR_PATH_NOT_FOUND;
+            }
             delete p;
-            tt_set_last_error(ERROR_FILE_NOT_FOUND);
+            tt_set_last_error(err);
             return nullptr;
         }
     } else {
@@ -2042,7 +2052,12 @@ static WINAPI BOOL tt_WcsGetUsePerUserProfiles(LPCWSTR device, DWORD cls, BOOL *
     std::string k = wcs_per_user_key(device, cls);
     tt::ScopedLock lk(g_cms_lock);
     auto it = g_wcs_per_user.find(k);
-    *use = (it != g_wcs_per_user.end()) ? it->second : FALSE;
+    if (it != g_wcs_per_user.end()) {
+        *use = it->second;
+    } else {
+        *use = FALSE;
+        tt_set_last_error(ERROR_FILE_NOT_FOUND);
+    }
     return TRUE;
 }
 
@@ -3093,8 +3108,24 @@ static WINAPI BOOL tt_InternalWcsAssociateColorProfileWithDevice(DWORD scope, LP
     return tt_WcsAssociateColorProfileWithDevice(scope, profile, device);
 }
 
-static WINAPI HRESULT tt_ColorCplInitialize(void) { return S_OK; }
-static WINAPI HRESULT tt_ColorCplUninitialize(void) { return S_OK; }
+static thread_local int tl_colorcpl_init_depth = 0;
+
+static WINAPI HRESULT tt_ColorCplInitialize(void)
+{
+    auto fn = TT_BUILTIN_FN("ole32", CoInitializeEx, HRESULT, void *, DWORD);
+    HRESULT hr = fn ? fn(nullptr, 2u /* COINIT_APARTMENTTHREADED */) : S_OK;
+    if (hr >= 0) ++tl_colorcpl_init_depth;
+    return hr;
+}
+static WINAPI HRESULT tt_ColorCplUninitialize(void)
+{
+    if (tl_colorcpl_init_depth > 0) {
+        --tl_colorcpl_init_depth;
+        auto fn = TT_BUILTIN_FN("ole32", CoUninitialize, void);
+        if (fn) fn();
+    }
+    return S_OK;
+}
 
 static WINAPI HRESULT tt_ColorCplGetDefaultProfileScope(LPCWSTR device, DWORD cls, DWORD *scope, BOOL *is_default)
 {
@@ -3140,12 +3171,14 @@ static WINAPI HRESULT tt_ColorCplHasSystemWideAssociationListChanged(LPCWSTR dev
     if (!changed || !tt_mem_writable(changed, sizeof(*changed))) return E_INVALIDARG;
     if (device && (!tt_safe_wcsnlen(device, 32768, &dlen) || dlen >= 32768)) return E_INVALIDARG;
     std::string k = wcs_per_user_key(device, cls);
+    bool found = false;
     bool flag = false;
     {
         tt::ScopedLock lk(g_cms_lock);
         auto it = g_colorcpl_sys_changed.find(k);
-        if (it != g_colorcpl_sys_changed.end()) flag = it->second;
+        if (it != g_colorcpl_sys_changed.end()) { found = true; flag = it->second; }
     }
+    if (!found) return (HRESULT)0x80070002u; /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */
     *changed = flag ? TRUE : FALSE;
     return S_OK;
 }

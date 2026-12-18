@@ -800,7 +800,15 @@ DWORD open_books(const WCHAR *book, std::vector<pbk::file> *out)
     if (DWORD r = pbk::books(book, out)) return r;
     for (pbk::file &f : *out) {
         if (DWORD r = pbk::load(f)) return r;
-        if (!f.exists && !f.is_default) return ERROR_CANNOT_OPEN_PHONEBOOK;
+        if (!f.exists && !f.is_default) {
+            /* Win11 26100 (sweep103 s103_mprapi_ras op 7/9): a nonexistent .pbk in an existing
+             * directory is treated as an empty phonebook; a missing parent directory fails with 621. */
+            size_t sl = f.unix_path.find_last_of('/');
+            std::string parent = (sl == 0) ? "/" : (sl == std::string::npos ? std::string() : f.unix_path.substr(0, sl));
+            struct stat st;
+            if (parent.empty() || stat(parent.c_str(), &st) != 0 || !S_ISDIR(st.st_mode))
+                return ERROR_CANNOT_OPEN_PHONEBOOK;
+        }
     }
     return 0;
 }
@@ -895,7 +903,7 @@ template <typename C> static DWORD enum_conns(rasconn<C> *buf, DWORD *cb, DWORD 
 {
     if (!cb || !count || !writable(cb, sizeof *cb) || !writable(count, sizeof *count)) return ERROR_INVALID_PARAMETER;
     if (buf && !readable(buf, sizeof(DWORD))) return ERROR_INVALID_SIZE;
-    if (buf && !conn_size<C>(buf->dwSize)) return ERROR_INVALID_SIZE;
+    if (buf && (!conn_size<C>(buf->dwSize) || *cb < buf->dwSize)) return ERROR_INVALID_SIZE;
     pthread_mutex_lock(&ras_conn_lock);
     DWORD n = (DWORD)ras_conns.size();
     if (!n) {
@@ -938,7 +946,7 @@ template <typename C> static DWORD enum_entries(const C *reserved, const C *book
     if (reserved) return ERROR_NOT_SUPPORTED;
     if (!cb || !n || !writable(cb, sizeof *cb) || !writable(n, sizeof *n)) return ERROR_INVALID_PARAMETER;
     if (e && !readable(e, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
-    if (e && !entry_size<C>(e->dwSize)) return ERROR_INVALID_SIZE;
+    if (e && (!entry_size<C>(e->dwSize) || *cb < sizeof(DWORD))) return ERROR_INVALID_SIZE;
     wstr wb(book);
     if (wb.invalid) return ERROR_INVALID_PARAMETER;
     std::vector<pbk::file> books;
@@ -972,13 +980,31 @@ template <typename C> static DWORD enum_entries(const C *reserved, const C *book
 }
 static WINAPI DWORD tt_RasEnumEntriesW(const WCHAR *reserved, const WCHAR *book, rasentryname<WCHAR> *e, DWORD *cb, DWORD *n) { return enum_entries(reserved, book, e, cb, n); }
 static WINAPI DWORD tt_RasEnumEntriesA(const char *reserved, const char *book, rasentryname<char> *e, DWORD *cb, DWORD *n) { return enum_entries(reserved, book, e, cb, n); }
-/* no device: RASDEVINFO has one size; a buffer smaller than the structure is ERROR_INVALID_SIZE (Vista and later) */
+/* Win11 ships built-in WAN Miniport virtual RAS devices (sweep103 s103_mprapi_ras op 8). */
 template <typename C> static DWORD enum_devices(rasdevinfo<C> *d, DWORD *cb, DWORD *n)
 {
+    static const struct { const WCHAR *type; const WCHAR *name; } kDevs[] = {
+        { (const WCHAR *)u"vpn",   (const WCHAR *)u"WAN Miniport (SSTP)" },
+        { (const WCHAR *)u"vpn",   (const WCHAR *)u"WAN Miniport (IKEv2)" },
+        { (const WCHAR *)u"vpn",   (const WCHAR *)u"WAN Miniport (L2TP)" },
+        { (const WCHAR *)u"vpn",   (const WCHAR *)u"WAN Miniport (PPTP)" },
+        { (const WCHAR *)u"pppoe", (const WCHAR *)u"WAN Miniport (PPPOE)" },
+        { (const WCHAR *)u"vpn",   (const WCHAR *)u"WAN Miniport (IP)" },
+    };
+    constexpr DWORD kCount = (DWORD)(sizeof(kDevs) / sizeof(kDevs[0]));
     if (!cb || !n || !writable(cb, sizeof *cb) || !writable(n, sizeof *n)) return ERROR_INVALID_PARAMETER;
     if (d && !readable(d, sizeof(DWORD))) return ERROR_INVALID_SIZE;
     if (d && (d->dwSize != sizeof *d || *cb < sizeof *d)) return ERROR_INVALID_SIZE;
-    *cb = 0; *n = 0;
+    DWORD need = kCount * (DWORD)sizeof(*d);
+    if (!d || *cb < need) { *cb = need; *n = kCount; return ERROR_BUFFER_TOO_SMALL; }
+    if (!writable(d, need)) return ERROR_INVALID_PARAMETER;
+    for (DWORD i = 0; i < kCount; i++) {
+        memset(&d[i], 0, sizeof(d[i]));
+        d[i].dwSize = sizeof(d[i]);
+        copy_wstr_to(d[i].szDeviceType, MAX_DEVTYPE + 1, kDevs[i].type);
+        copy_wstr_to(d[i].szDeviceName, MAX_DEVNAME + 1, kDevs[i].name);
+    }
+    *cb = need; *n = kCount;
     return 0;
 }
 static WINAPI DWORD tt_RasEnumDevicesW(rasdevinfo<WCHAR> *d, DWORD *cb, DWORD *n) { return enum_devices(d, cb, n); }
@@ -1102,7 +1128,13 @@ template <typename C> static DWORD get_entry_props(const C *book, const C *entry
     wstr wb(book), we(entry);
     if (wb.invalid || we.invalid) return ERROR_INVALID_PARAMETER;
     if (book && wb.w && !*wb.w) return ERROR_CANNOT_OPEN_PHONEBOOK;
-    if (e && *cb < sizeof(DWORD)) return ERROR_INVALID_SIZE;
+    DWORD s = 0;
+    if (e) {
+        if (*cb < sizeof(DWORD)) return ERROR_INVALID_SIZE;
+        if (!readable(e, sizeof(DWORD))) return ERROR_BUFFER_INVALID;
+        s = e->dwSize;
+        if (!rasentry_size<C>(s)) return ERROR_INVALID_SIZE;
+    }
     std::vector<pbk::line> lines;
     std::vector<std::string> alts;
     bool named = we.w && *we.w;
@@ -1116,9 +1148,6 @@ template <typename C> static DWORD get_entry_props(const C *book, const C *entry
     if (devcb) *devcb = 0;   /* no TAPI device configuration */
     size_t extra = alternates_size<C>(alts);
     if (!e) { *cb = (DWORD)(sizeof *e + extra); return ERROR_BUFFER_TOO_SMALL; }
-    if (!readable(e, sizeof(DWORD))) return ERROR_BUFFER_INVALID;
-    DWORD s = e->dwSize;
-    if (!rasentry_size<C>(s)) return ERROR_INVALID_SIZE;
     if (*cb < s + extra) { *cb = (DWORD)(s + extra); return ERROR_BUFFER_TOO_SMALL; }
     if (!writable(e, s + extra)) return ERROR_BUFFER_INVALID;
     if (named) entry_from_lines(lines, e, s);
@@ -1433,6 +1462,7 @@ static WINAPI DWORD tt_RasValidateEntryNameW(const WCHAR *book, const WCHAR *ent
     if (book && !*book) { tt_set_last_error(ERROR_INVALID_NAME); return ERROR_CANNOT_OPEN_PHONEBOOK; }
     std::vector<pbk::file> books;
     if (DWORD r = open_books(book, &books)) return r;
+    if (!entry) return ERROR_INVALID_PARAMETER;
     if (!name_valid(entry)) return ERROR_INVALID_NAME;
     for (const pbk::file &f : books)
         if (f.find(entry) >= 0) return ERROR_ALREADY_EXISTS;
@@ -1551,25 +1581,32 @@ static bool error_text(UINT code, WCHAR *w)
     w[n] = 0;
     return n != 0;
 }
-/* an unknown code or a NULL buffer: ERROR_INVALID_PARAMETER; a buffer shorter than the text and its NUL:
- * ERROR_INSUFFICIENT_BUFFER (512 characters always suffice) */
+/* an unknown/zero code, NULL buffer or zero cBufSize: ERROR_INVALID_PARAMETER;
+ * a small non-zero buffer: ERROR_INSUFFICIENT_BUFFER (W truncates into buf, A leaves buf untouched; Win11 26100). */
 static WINAPI DWORD tt_RasGetErrorStringW(UINT code, WCHAR *buf, DWORD size)
 {
     WCHAR w[512];
-    if (!buf || !error_text(code, w)) return ERROR_INVALID_PARAMETER;
+    if (!code || !buf || !size || !error_text(code, w)) return ERROR_INVALID_PARAMETER;
     size_t n = 0;
     while (w[n]) n++;
-    if (size <= n) return ERROR_INSUFFICIENT_BUFFER;
+    if (size <= n) {
+        if (!writable(buf, (size_t)size * sizeof(WCHAR))) return ERROR_INVALID_PARAMETER;
+        if (size > 1) memcpy(buf, w, (size_t)(size - 1) * sizeof(WCHAR));
+        buf[size - 1] = 0;
+        return ERROR_INSUFFICIENT_BUFFER;
+    }
+    if (!writable(buf, (n + 1) * sizeof(WCHAR))) return ERROR_INVALID_PARAMETER;
     memcpy(buf, w, (n + 1) * sizeof(WCHAR));
     return 0;
 }
 static WINAPI DWORD tt_RasGetErrorStringA(UINT code, char *buf, DWORD size)
 {
     WCHAR w[512];
-    if (!buf || !error_text(code, w)) return ERROR_INVALID_PARAMETER;
+    if (!code || !buf || !size || !error_text(code, w)) return ERROR_INVALID_PARAMETER;
     tt::A8 a(w);
     size_t n = a.c_str() ? strlen(a) : 0;
     if (size <= n) return ERROR_INSUFFICIENT_BUFFER;
+    if (!writable(buf, n + 1)) return ERROR_INVALID_PARAMETER;
     memcpy(buf, a.c_str() ? a.c_str() : "", n + 1);
     return 0;
 }

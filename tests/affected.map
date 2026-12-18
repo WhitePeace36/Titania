@@ -4197,3 +4197,12 @@ src/comdlg.cpp            ^(wave_1213_w22_s104_p3|filedlg|wave_856|wave_983)\b
 src/ninput.cpp            ^(wave_1213_w22_s104_p3|propsys|wave_876)\b
 src/dbgeng.cpp            ^(wave_1213_w22_s104_p3|win26100_errcodes_767)\b
 src/esent.cpp             ^(wave_1213_w22_s104_p3|eat_sparse_p3_470|wave_855|wave_881|wave_1179_s98_rpc_dbg_esent_pdh)\b
+
+# wave_1212: Wave #22 sweep103 Win11 26100 parity (rasapi32, tapi32, odbc32/odbccp32, mscms, bthprops, nddeapi)
+tests/wave_1212_w22_s103_ras_tapi.c ^wave_1212_w22_s103_ras_tapi\b
+src/rasapi32.cpp          ^(wave_1212_w22_s103_ras_tapi|rasapi32|wave_1200_p3_stubs_rest|wave_863)\b
+src/tapi32.cpp            ^(wave_1212_w22_s103_ras_tapi|wave_862|wave_1200_p3_stubs_rest|wine_impl_cng_dbg_tapi_473)\b
+src/odbc32.cpp            ^(wave_1212_w22_s103_ras_tapi|wave_1206_conf_regressions|p4_db_459|wave_872|siblings_545)\b
+src/mscms.cpp             ^(wave_1212_w22_s103_ras_tapi|wave_1200_p3_stubs_rest|wave_856|wave_867|wave_1139_sweep93_esent_mscms_tlb_ws)\b
+src/bluetooth_bth.cpp     ^(wave_1212_w22_s103_ras_tapi|wave_1200_p3_stubs_rest|wave_1178_s97_netapi_bt_cm_twin|wine_impl_sec_bt_snmp_474)\b
+src/p4_satellites.cpp     ^(wave_1212_w22_s103_ras_tapi|wave_872|p4_other_460)\b

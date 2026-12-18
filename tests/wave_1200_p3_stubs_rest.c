@@ -27,7 +27,7 @@ static void test_bluetooth(void)
     CHECK(bt && bp && ir, "load bluetoothapis/bthprops/irprops");
     if (!bt || !bp || !ir) return;
 
-    typedef DWORD (WINAPI *fn_cod)(ULONG);
+    typedef DWORD (WINAPI *fn_cod)(const ULONG *);
     typedef DWORD (WINAPI *fn_auth_agent)(void *, void *, void *, void *);
     typedef DWORD (WINAPI *fn_find_pnp)(void *, void *, void *, void *);
     typedef DWORD (WINAPI *fn_gatt_close)(HANDLE, ULONG);
@@ -43,20 +43,23 @@ static void test_bluetooth(void)
     CHECK(pImgBp && pStrBp && pImgIr && pStrIr && pAgent && pFindPnp && pGattClose, "resolve bt exports");
     if (!pImgBp || !pStrBp || !pImgIr || !pStrIr || !pAgent || !pFindPnp || !pGattClose) return;
 
-    CHECK(pImgBp(0) == 0 && pStrBp(0) == 0, "CoD 0 -> 0");
+    /* Win11 26100 (sweep103 s103_mscms_bth_query_ndde.001 + libbthprops.a @4): CoD helpers take 1 pointer arg. */
+    ULONG cZero = 0, cLap = 0x00010Cu, cPho = 0x00020Cu, cHds = 0x000404u,
+          cKbd = 0x000540u, cMou = 0x000580u, cPrt = 0x000680u;
+    CHECK(pImgBp(&cZero) == 0 && pStrBp(&cZero) == 0, "CoD 0 -> 0");
     /* Computer/Laptop (major=1, minor=3 -> 0x010C), Phone/Smartphone (major=2, minor=3 -> 0x020C),
      * Audio/Headset (major=4, minor=1 -> 0x0404), Peripheral/Keyboard (major=5, minor=0x10 -> 0x0540),
      * Peripheral/Mouse (major=5, minor=0x20 -> 0x0580), Imaging/Printer (major=6, minor=0x20 -> 0x0680) */
-    DWORD iLap = pImgBp(0x00010Cu);
-    DWORD iPho = pImgBp(0x00020Cu);
-    DWORD iHds = pImgBp(0x000404u);
-    DWORD iKbd = pImgBp(0x000540u);
-    DWORD iMou = pImgBp(0x000580u);
-    DWORD iPrt = pImgBp(0x000680u);
+    DWORD iLap = pImgBp(&cLap);
+    DWORD iPho = pImgBp(&cPho);
+    DWORD iHds = pImgBp(&cHds);
+    DWORD iKbd = pImgBp(&cKbd);
+    DWORD iMou = pImgBp(&cMou);
+    DWORD iPrt = pImgBp(&cPrt);
     CHECK(iLap != 0 && iPho != 0 && iHds != 0 && iKbd != 0 && iMou != 0 && iPrt != 0, "CoD image indices non-zero");
     CHECK(iLap != iPho && iKbd != iMou && iHds != iPrt, "CoD image indices distinct");
-    CHECK(pImgIr(0x000540u) == iKbd, "irprops CoD image index matches bthprops");
-    CHECK(pStrBp(0x000540u) != 0 && pStrIr(0x000540u) == pStrBp(0x000540u), "CoD string ID matches");
+    CHECK(pImgIr(&cKbd) == iKbd, "irprops CoD image index matches bthprops");
+    CHECK(pStrBp(&cKbd) != 0 && pStrIr(&cKbd) == pStrBp(&cKbd), "CoD string ID matches");
 
     CHECK(pAgent(NULL, NULL, NULL, NULL) == ERROR_NOT_SUPPORTED, "BluetoothAuthenticationAgent(NULL) -> NOT_SUPPORTED");
     CHECK(pAgent((void *)(uintptr_t)0x1234, NULL, (void *)"", NULL) == ERROR_CANCELLED, "BluetoothAuthenticationAgent(hwnd) -> CANCELLED");

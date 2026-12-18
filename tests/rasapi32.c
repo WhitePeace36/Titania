@@ -550,7 +550,9 @@ static void test_books(void)
 
     WCHAR custom[MAX_PATH], old[MAX_PATH];
     path_in(custom, test_dir, L"custom.pbk");
-    CHECK((r = RasEnumEntriesW(NULL, custom, names, &cb, &n)) == ERROR_CANNOT_OPEN_PHONEBOOK, "a missing named phonebook: %lu", r);
+    /* Win11 26100 (sweep103 s103_mprapi_ras.015): a nonexistent .pbk in an existing directory enumerates 0 entries. */
+    cb = sizeof names; n = 7;
+    CHECK((r = RasEnumEntriesW(NULL, custom, names, &cb, &n)) == 0 && n == 0 && cb == 0, "a missing named phonebook: %lu n %lu", r, n);
     CHECK((r = RasSetEntryPropertiesW(custom, L"TT Named", &e, sizeof e, NULL, 0)) == 0, "create a named phonebook: %lu", r);
     cb = sizeof names;
     CHECK((r = RasEnumEntriesW(NULL, custom, names, &cb, &n)) == 0 && n == 1 && names[0].dwFlags == REN_User && !lstrcmpiW(names[0].szPhonebookPath, custom),
@@ -828,12 +830,14 @@ static void test_static(void)
     ea[0].dwSize = sizeof(RASENTRYNAMEA); cb = sizeof ea; n = 7;
     CHECK((r = RasEnumEntriesA(NULL, "C:\\no-such-dir\\x.pbk", ea, &cb, &n)) == ERROR_CANNOT_OPEN_PHONEBOOK, "entries A, missing book: %lu", r);
 
-    /* RasEnumDevices: no device; RASDEVINFO has one size (Wine's rasapi tests) */
-    static RASDEVINFOW dw[2];
+    /* RasEnumDevices: Win11 26100 built-in WAN Miniport devices (sweep103 s103_mprapi_ras.009/073/116) */
+    static RASDEVINFOW dw[8];
     cb = 99; n = 7;
-    CHECK((r = RasEnumDevicesW(NULL, &cb, &n)) == 0 && cb == 0 && n == 0, "devices, size query: %lu cb %lu n %lu", r, cb, n);
-    dw[0].dwSize = sizeof(RASDEVINFOW); cb = sizeof dw; n = 7;
-    CHECK((r = RasEnumDevicesW(dw, &cb, &n)) == 0 && cb == 0 && n == 0, "devices W: %lu cb %lu n %lu", r, cb, n);
+    CHECK((r = RasEnumDevicesW(NULL, &cb, &n)) == ERROR_BUFFER_TOO_SMALL && n > 0 && cb == n * sizeof(RASDEVINFOW),
+          "devices, size query: %lu cb %lu n %lu", r, cb, n);
+    dw[0].dwSize = sizeof(RASDEVINFOW); cb = sizeof dw; n = 0;
+    CHECK((r = RasEnumDevicesW(dw, &cb, &n)) == 0 && n > 0 && cb == n * sizeof(RASDEVINFOW) && dw[0].szDeviceName[0],
+          "devices W: %lu cb %lu n %lu", r, cb, n);
     CHECK(sizeof(RASDEVINFOW) == 296 && sizeof(RASDEVINFOA) == 152, "RASDEVINFO sizes %u %u", (unsigned)sizeof(RASDEVINFOW), (unsigned)sizeof(RASDEVINFOA));
     DWORD bad[] = { 0, sizeof(RASDEVINFOW) - 1, sizeof(RASDEVINFOW) + 1, sizeof(RASDEVINFOA) };
     for (int i = 0; i < 4; i++) {
@@ -846,9 +850,9 @@ static void test_static(void)
     cb = sizeof dw;
     CHECK((r = RasEnumDevicesW(dw, &cb, NULL)) == ERROR_INVALID_PARAMETER, "devices, NULL count: %lu", r);
     CHECK((r = RasEnumDevicesW(NULL, NULL, &n)) == ERROR_INVALID_PARAMETER && n == 7, "devices, NULL both: %lu", r);
-    static RASDEVINFOA da[2];
-    da[0].dwSize = sizeof(RASDEVINFOA); cb = sizeof da; n = 7;
-    CHECK((r = RasEnumDevicesA(da, &cb, &n)) == 0 && n == 0, "devices A: %lu", r);
+    static RASDEVINFOA da[8];
+    da[0].dwSize = sizeof(RASDEVINFOA); cb = sizeof da; n = 0;
+    CHECK((r = RasEnumDevicesA(da, &cb, &n)) == 0 && n > 0 && da[0].szDeviceName[0], "devices A: %lu n %lu", r, n);
     da[0].dwSize = sizeof(RASDEVINFOW); cb = sizeof da; n = 7;
     CHECK((r = RasEnumDevicesA(da, &cb, &n)) == ERROR_INVALID_SIZE, "devices A with the W size: %lu", r);
 
@@ -918,6 +922,8 @@ static void test_static(void)
     /* RasGetEntryProperties: a named entry is missing; the default entry (NULL, "") gives a new entry's settings */
     static RASENTRYW re[2];
     DWORD dev = 77;
+    /* Win11 26100 (sweep103 s103_mprapi_ras.011/033): dwSize is validated before entry lookup (0 -> ERROR_INVALID_SIZE). */
+    re[0].dwSize = sizeof(RASENTRYW);
     cb = sizeof re;
     CHECK((r = RasGetEntryPropertiesW(NULL, L"My ISP", re, &cb, NULL, &dev)) == ERROR_CANNOT_FIND_PHONEBOOK_ENTRY && cb == sizeof re,
           "entry properties of a missing entry: %lu", r);
@@ -998,7 +1004,8 @@ static void test_static(void)
     CHECK((r = RasValidateEntryNameA(NULL, "My VPN")) == 0, "validate A: %lu", r);
     const WCHAR *badnames[] = { L"", L".dot", L"   ", L"tab\there", L"a\\b" };
     for (int i = 0; i < 5; i++) CHECK((r = RasValidateEntryNameW(NULL, badnames[i])) == ERROR_INVALID_NAME, "validate bad name %d: %lu", i, r);
-    CHECK((r = RasValidateEntryNameW(NULL, NULL)) == ERROR_INVALID_NAME, "validate NULL: %lu", r);
+    /* Win11 26100 (sweep103 s103_mprapi_ras.112): NULL entry name -> ERROR_INVALID_PARAMETER (87). */
+    CHECK((r = RasValidateEntryNameW(NULL, NULL)) == ERROR_INVALID_PARAMETER, "validate NULL: %lu", r);
     CHECK((r = RasValidateEntryNameA(NULL, "")) == ERROR_INVALID_NAME, "validate A empty: %lu", r);
     static WCHAR longname[RAS_MaxEntryName + 2];
     for (int i = 0; i < RAS_MaxEntryName; i++) longname[i] = 'a';
@@ -1021,8 +1028,10 @@ static void test_static(void)
     }
     CHECK((r = RasGetErrorStringW(0x7FFFFFFF, ws, 512)) == ERROR_INVALID_PARAMETER, "error string of an unknown code: %lu", r);
     CHECK((r = RasGetErrorStringW(ERROR_INVALID_SIZE, NULL, 512)) == ERROR_INVALID_PARAMETER, "error string, NULL buffer: %lu", r);
+    /* Win11 26100 (sweep103 s103_mprapi_ras.004): RasGetErrorStringW truncates into buf on INSUFFICIENT_BUFFER. */
     lstrcpyW(ws, L"keep");
-    CHECK((r = RasGetErrorStringW(ERROR_CANNOT_FIND_PHONEBOOK_ENTRY, ws, 10)) == ERROR_INSUFFICIENT_BUFFER && !lstrcmpW(ws, L"keep"), "error string, small buffer: %lu", r);
+    CHECK((r = RasGetErrorStringW(ERROR_CANNOT_FIND_PHONEBOOK_ENTRY, ws, 10)) == ERROR_INSUFFICIENT_BUFFER && ws[0] != 0 && lstrlenW(ws) == 9,
+          "error string, small buffer: %lu", r);
     int len = lstrlenW(L"The system could not find the phone book entry for this connection.");
     CHECK((r = RasGetErrorStringW(ERROR_CANNOT_FIND_PHONEBOOK_ENTRY, ws, len)) == ERROR_INSUFFICIENT_BUFFER, "error string, no room for the NUL: %lu", r);
     CHECK((r = RasGetErrorStringW(ERROR_CANNOT_FIND_PHONEBOOK_ENTRY, ws, len + 1)) == 0 && lstrlenW(ws) == len, "error string, exact size: %lu", r);

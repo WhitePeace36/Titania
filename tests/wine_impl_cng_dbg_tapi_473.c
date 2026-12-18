@@ -851,6 +851,7 @@ static void test_tapi32(void)
     typedef LONG (WINAPI *fn_LineCountryW)(DWORD, DWORD, T_LINE_COUNTRIES *);
     typedef LONG (WINAPI *fn_LineTCapsW)(DWORD, DWORD, T_LINE_TCAPS *);
     typedef LONG (WINAPI *fn_LineTransW)(DWORD, DWORD, DWORD, LPCWSTR, DWORD, DWORD, T_LINE_TOUT *);
+    typedef LONG (WINAPI *fn_LineSetLoc)(DWORD, DWORD);
     typedef LONG (WINAPI *fn_LineProvsW)(DWORD, T_LINE_PROVS *);
     typedef LONG (WINAPI *fn_TapiLocW)(LPWSTR, LPWSTR);
     typedef LONG (WINAPI *fn_TapiMakeCallA)(LPCSTR, LPCSTR, LPCSTR, LPCSTR);
@@ -863,6 +864,7 @@ static void test_tapi32(void)
     fn_LineCountryW pLCountry = (fn_LineCountryW)GetProcAddress(m, "lineGetCountryW");
     fn_LineTCapsW pLTCaps = (fn_LineTCapsW)GetProcAddress(m, "lineGetTranslateCapsW");
     fn_LineTransW pLTrans = (fn_LineTransW)GetProcAddress(m, "lineTranslateAddressW");
+    fn_LineSetLoc pLSetLoc = (fn_LineSetLoc)GetProcAddress(m, "lineSetCurrentLocation");
     fn_LineProvsW pLProvs = (fn_LineProvsW)GetProcAddress(m, "lineGetProviderListW");
     fn_TapiLocW pTLoc = (fn_TapiLocW)GetProcAddress(m, "tapiGetLocationInfoW");
     fn_TapiMakeCallA pTCall = (fn_TapiMakeCallA)GetProcAddress(m, "tapiRequestMakeCallA");
@@ -899,10 +901,15 @@ static void test_tapi32(void)
     CHECK(pLTCaps(hLineApp, 0x00020002, tc_full) == 0 && tc_full->dwNumLocations == 1 && tc_full->dwNumCards == 1);
     free(tc_full);
 
-    /* lineTranslateAddressW: long distance & international */
+    /* lineTranslateAddressW: Win11 26100 returns LINEERR_INIFILECORRUPT before location is configured (sweep103 s103_tapi_odbc.006);
+     * configure location 1 via lineSetCurrentLocation before exercising long distance & international translation. */
     BYTE tbuf[512];
     memset(tbuf, 0, sizeof(tbuf));
     T_LINE_TOUT *tout = (T_LINE_TOUT *)tbuf;
+    tout->dwTotalSize = sizeof(tbuf);
+    CHECK(pLTrans(hLineApp, 0, 0x00020002, L"+1 (425) 555-0199", 0, 0, tout) == (LONG)0x8000000Eu);
+    CHECK(pLSetLoc && pLSetLoc(hLineApp, 1) == 0);
+    memset(tbuf, 0, sizeof(tbuf));
     tout->dwTotalSize = sizeof(tbuf);
     CHECK(pLTrans(hLineApp, 0, 0x00020002, L"+1 (425) 555-0199", 0, 0, tout) == 0);
     CHECK(tout->dwCurrentCountry == 1 && tout->dwDestCountry == 1 && (tout->dwTranslateResults & 5u) == 5u);
@@ -927,7 +934,9 @@ static void test_tapi32(void)
     wcscpy(cc, L"KEEP");
     CHECK(pTLoc(cc, (LPWSTR)0x1234) == (LONG)0x80000035u && wcscmp(cc, L"KEEP") == 0);
     CHECK(pTCall("+1 (425) 555-0199", "App", "Bob", "Hi") == -2);
-    CHECK(pTCall("", "App", "Bob", "Hi") == -4);
+    /* Win11 26100 (sweep103 s103_tapi_odbc.017/021): empty dest -> 0, NULL dest -> TAPIERR_INVALDESTADDRESS (-4). */
+    CHECK(pTCall("", "App", "Bob", "Hi") == 0);
+    CHECK(pTCall(NULL, "App", "Bob", "Hi") == -4);
 
     /* H6 + L5: exact #pragma pack(1) 28-byte x64 / 24-byte i386 LINEINITIALIZEEXPARAMS right before guard page */
     {

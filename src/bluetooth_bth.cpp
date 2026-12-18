@@ -566,7 +566,12 @@ static WINAPI HANDLE tt_BluetoothFindFirstDevice(const BLUETOOTH_DEVICE_SEARCH_P
         tt_set_last_error(ERR_REVISION_MISMATCH_);
         return nullptr;
     }
-    tt_set_last_error(ERR_NO_MORE_ITEMS_);
+    if (pbtsp->fIssueInquiry && pbtsp->cTimeoutMultiplier > 48u) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    /* Win11 26100 (sweep103 s103_mscms_bth_query_ndde op 5): no radio handle available -> ERROR_INVALID_HANDLE. */
+    tt_set_last_error(ERROR_INVALID_HANDLE);
     return nullptr;
 }
 
@@ -970,7 +975,7 @@ static WINAPI BOOL tt_BluetoothSelectDevicesFree(void *pbtsdp)
     return TRUE;
 }
 
-static WINAPI DWORD tt_BluetoothMapClassOfDeviceToImageIndex(ULONG cod)
+static DWORD bth_cod_image_index(ULONG cod)
 {
     /* Bluetooth Baseband Assigned Numbers: bits 12:8 = Major Device Class, bits 7:2 = Minor */
     ULONG major = (cod >> 8) & 0x1Fu;
@@ -1006,10 +1011,23 @@ static WINAPI DWORD tt_BluetoothMapClassOfDeviceToImageIndex(ULONG cod)
     }
 }
 
-static WINAPI DWORD tt_BluetoothMapClassOfDeviceToString(ULONG cod)
+/* Win11 bthprops.cpl @4 stdcall signatures take 1 pointer argument and AV on non-pointer/NULL (sweep103 op 4). */
+static WINAPI DWORD tt_BluetoothMapClassOfDeviceToImageIndex(const ULONG *pCod)
 {
-    /* Returns non-zero bthprops string resource ID for recognized CoD classes, 0 for uncategorized/zero */
-    DWORD idx = tt_BluetoothMapClassOfDeviceToImageIndex(cod);
+    if (!pCod || !tt_mem_readable(pCod, sizeof(*pCod))) {
+        bth_raise_av(0, pCod);
+        return 0u;
+    }
+    return bth_cod_image_index(*pCod);
+}
+
+static WINAPI DWORD tt_BluetoothMapClassOfDeviceToString(const ULONG *pCod)
+{
+    if (!pCod || !tt_mem_readable(pCod, sizeof(*pCod))) {
+        bth_raise_av(0, pCod);
+        return 0u;
+    }
+    DWORD idx = bth_cod_image_index(*pCod);
     return idx ? (1000u + idx) : 0u;
 }
 

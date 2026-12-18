@@ -98,66 +98,6 @@ static std::string lower_str(std::string s)
  * ================================================================== */
 static constexpr UINT NDDE_NOT_IMPLEMENTED = 14;
 
-static bool ndde_valid_share_name(const std::string &name)
-{
-    if (name.empty() || name.size() > 255) return false;
-    for (unsigned char c : name) {
-        if (c < 0x20 || c == '\\' || c == '/' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|')
-            return false;
-    }
-    return true;
-}
-
-static bool ndde_valid_apptopic_a(LPCSTR list)
-{
-    if (!list) return false;
-    const char *p = list;
-    int pairs = 0;
-    size_t total = 0;
-    bool saw_end = false;
-    while (total < 4096) {
-        size_t slen = 0;
-        if (!tt_safe_cstrnlen(p, 1024, &slen)) return false;
-        if (slen == 0) {
-            saw_end = true;
-            break;
-        }
-        const char *bar = (const char *)memchr(p, '|', slen);
-        if (!bar || bar == p || bar == p + slen - 1) return false;
-        pairs++;
-        p += slen + 1;
-        total += slen + 1;
-    }
-    return saw_end && pairs > 0;
-}
-
-static bool ndde_valid_apptopic_w(LPCWSTR list)
-{
-    if (!list) return false;
-    const WCHAR *p = list;
-    int pairs = 0;
-    size_t total_chars = 0;
-    bool saw_end = false;
-    while (total_chars < 4096) {
-        size_t slen = 0;
-        if (!tt_safe_cwcsnlen(p, 1024, &slen)) return false;
-        if (slen == 0) {
-            saw_end = true;
-            break;
-        }
-        size_t bar_pos = (size_t)-1;
-        for (size_t i = 0; i < slen; i++) {
-            char ch = p[i] < 128 ? (char)p[i] : '?';
-            if (ch == '|' && bar_pos == (size_t)-1) bar_pos = i;
-        }
-        if (bar_pos == (size_t)-1 || bar_pos == 0 || bar_pos == slen - 1) return false;
-        pairs++;
-        p += slen + 1;
-        total_chars += slen + 1;
-    }
-    return saw_end && pairs > 0;
-}
-
 /* ==================================================================
  * 2. CTL3D32 (24 exports) - Real 3D Control Subclassing Registry
  * ================================================================== */
@@ -3704,24 +3644,11 @@ TT_COM_CLASS(WiaDevMgr,           CLSID_WiaDevMgr_,           create_wia_devmgr)
  * EXPORTED FUNCTIONS: 1. NDDEAPI (26 exports)
  * ================================================================== */
 
-static WINAPI BOOL tt_NDdeIsValidShareNameA(LPCSTR shareName)
-{
-    if (!shareName) return FALSE;
-    size_t len = 0;
-    if (!tt_safe_strnlen(shareName, 1, 512, &len)) return FALSE;
-    return ndde_valid_share_name(std::string(shareName, len)) ? TRUE : FALSE;
-}
-
-static WINAPI BOOL tt_NDdeIsValidShareNameW(LPCWSTR shareName)
-{
-    if (!shareName) return FALSE;
-    return ndde_valid_share_name(w2a(shareName)) ? TRUE : FALSE;
-}
-
-static WINAPI BOOL tt_NDdeIsValidAppTopicListA(LPCSTR targetTopic) { return ndde_valid_apptopic_a(targetTopic) ? TRUE : FALSE; }
-static WINAPI BOOL tt_NDdeIsValidAppTopicListW(LPCWSTR targetTopic) { return ndde_valid_apptopic_w(targetTopic) ? TRUE : FALSE; }
-
-/* Network DDE was removed in Windows Vista; Win11 26100 returns NDDE_NOT_IMPLEMENTED (0x0E) without altering GLE. */
+/* Network DDE was removed in Windows Vista; Win11 26100 stubs all 26 exports (BOOL -> FALSE, UINT -> 14). */
+static WINAPI BOOL tt_NDdeIsValidShareNameA(LPCSTR shareName) { (void)shareName; return FALSE; }
+static WINAPI BOOL tt_NDdeIsValidShareNameW(LPCWSTR shareName) { (void)shareName; return FALSE; }
+static WINAPI BOOL tt_NDdeIsValidAppTopicListA(LPCSTR targetTopic) { (void)targetTopic; return FALSE; }
+static WINAPI BOOL tt_NDdeIsValidAppTopicListW(LPCWSTR targetTopic) { (void)targetTopic; return FALSE; }
 static WINAPI UINT tt_NDdeGetErrorStringA(UINT uErrorCode, LPSTR lpszErrorString, DWORD cBufSize)
 { (void)uErrorCode; (void)lpszErrorString; (void)cBufSize; return NDDE_NOT_IMPLEMENTED; }
 static WINAPI UINT tt_NDdeGetErrorStringW(UINT uErrorCode, LPWSTR lpszErrorString, DWORD cBufSize)

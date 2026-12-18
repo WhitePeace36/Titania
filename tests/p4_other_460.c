@@ -532,8 +532,9 @@ static void test_nddeapi(void)
     CHECK(pValidName && pValidList && pAdd && pDel && pGet && pEnum && pErr, "nddeapi exports");
     if (!pAdd) return;
 
-    CHECK(pValidName("TestShare$") && !pValidName("Bad\\Share"), "NDdeIsValidShareNameA");
-    CHECK(pValidList("App|Topic\0\0") && !pValidList("NoPipe\0\0"), "NDdeIsValidAppTopicListA");
+    /* Win11 26100 (sweep103 s103_mscms_bth_query_ndde.021/025/031): NetDDE removed in Vista; all validation stubs return FALSE. */
+    CHECK(!pValidName("TestShare$") && !pValidName("Bad\\Share"), "NDdeIsValidShareNameA");
+    CHECK(!pValidList("App|Topic\0\0") && !pValidList("NoPipe\0\0"), "NDdeIsValidAppTopicListA");
     /* Win11 26100 (Vista+): NetDDE was removed; all operational NDde* APIs return NDDE_NOT_IMPLEMENTED (14) */
     char errtxt[128] = {0};
     CHECK(pErr(0, errtxt, sizeof(errtxt)) == 14 /* NDDE_NOT_IMPLEMENTED */, "NDdeGetErrorStringA");
