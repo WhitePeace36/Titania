@@ -640,7 +640,7 @@ static void test_review_regressions(void)
         typedef HRESULT (WINAPI *pfn_CIBuildQueryTree)(const void *, DWORD, ULONG, const void *const *, void **);
         pfn_CIBuildQueryTree pTree = (pfn_CIBuildQueryTree)GetProcAddress(hQry, "CIBuildQueryTree");
         void *outTree = NULL;
-        CHECK(pTree && pTree(NULL, 0, 0, NULL, &outTree) == E_NOTIMPL, "C1: CIBuildQueryTree 5-arg ABI");
+        CHECK(pTree && pTree(NULL, 0, 0, NULL, &outTree) == E_INVALIDARG, "C1: CIBuildQueryTree 5-arg ABI");
     }
 
     /* C2 + H5 + L5b: wsnmp32 SnmpOidCompare invalid/overflow ptrs, corrected constants, SnmpStartup atomic probe */
