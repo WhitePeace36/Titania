@@ -260,13 +260,24 @@ static __attribute__((noinline)) void verify_hook_stack(void *ret, const char *e
         return;
     }
 
-    /* 4. Raw guest-stack scan [kb_rsp .. caller_rsp): MUST contain ZERO non-PE/host-ELF code pointers!
-     *    Any 64-bit value in [kb_rsp .. caller_rsp) that is outside a loaded PE module must NOT be:
-     *    - an unmapped/host-ELF pointer (VirtualQuery == 0 or MEM_FREE for high canonical code-like addrs), or
-     *    - an executable non-MEM_IMAGE address! */
-    for (ULONG_PTR p = kb_rsp; p < caller_rsp; p += 8) {
+    /* 4. Raw guest-stack scan:
+     *    - On strict regcall (caller's XMM6-15 and GP non-volatiles are known sentinels), scan the entire
+     *      [kb_rsp .. caller_rsp) range for ZERO host ELF / non-VM / non-MEM_IMAGE executable pointers.
+     *    - On arbitrary C callers (whose saved register record [caller_rsp - 0xf0 .. caller_rsp) holds their own
+     *      callee-saved locals like the RWX hook trampoline `page` and live XMM constants), scan [kb_rsp .. caller_rsp - 0xf0)
+     *      (kb_ntcall frame + guest scratch) and assert the rec+0xa0 pad slot is zero (no host/internal pointer). */
+    int strict_top = (g_strict_tid == GetCurrentThreadId() && depth_get() == 1);
+    ULONG_PTR scan_hi = (!strict_top && caller_rsp > kb_rsp + 0xf0) ? (caller_rsp - 0xf0) : caller_rsp;
+    if (!strict_top && caller_rsp >= kb_rsp + 0xf0) {
+        uint64_t pad = *(const uint64_t *)(caller_rsp - 0xf0 + 0xa0);
+        if (pad != 0) {
+            fail_hook("non-zero host/internal slot at rec+0xa0", (void *)(uintptr_t)pad, (void *)(caller_rsp - 0xf0 + 0xa0));
+            return;
+        }
+    }
+    for (ULONG_PTR p = kb_rsp; p < scan_hi; p += 8) {
         uint64_t val = *(const uint64_t *)p;
-        if (val < 0x0000000100000000ULL) continue; /* small integers / flags / 32-bit constants */
+        if (val < 0x0000000100000000ULL || val >= 0x0000800000000000ULL) continue; /* small ints / non-canonical XMM/SIMD data */
         /* Skip known regcall sentinel patterns (0x11223344... or 0xA0..0xFF XMM patterns) */
         if ((val >> 32) == 0x11223344u || (val >> 56) >= 0xA0u) continue;
         if (val >= stk_lo && val <= stk_hi) continue; /* valid guest stack pointer */
@@ -288,7 +299,7 @@ static __attribute__((noinline)) void verify_hook_stack(void *ret, const char *e
     }
 
     /* 5. On top-level strict regcall, check exact caller Rip, Rsp, GP non-volatiles, and XMM6-15 */
-    if (g_strict_tid == GetCurrentThreadId() && depth_get() == 1) {
+    if (strict_top) {
         if (c.Rip != (DWORD64)regcall_ret || c.Rsp != g_call_rsp) {
             fail_hook("unwound caller Rip/Rsp mismatch", (void *)c.Rip, (void *)c.Rsp);
             return;
