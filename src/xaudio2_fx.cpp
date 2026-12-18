@@ -60,8 +60,10 @@ public:
     {
         if (nin != 1 || nout != 1 || !in || !out || !float_fmt(in->pFormat) || !float_fmt(out->pFormat)) return E_INVALIDARG;
         if (in->pFormat->nSamplesPerSec != out->pFormat->nSamplesPerSec) return E_INVALIDARG;
-        in_ch_ = in->pFormat->nChannels; out_ch_ = out->pFormat->nChannels; rate_ = in->pFormat->nSamplesPerSec; max_frames_ = in->MaxFrameCount;
-        if ((flags_ & XAPO_FLAG_CHANNELS_MUST_MATCH) && in_ch_ != out_ch_) return E_INVALIDARG;
+        UINT32 ich = in->pFormat->nChannels, och = out->pFormat->nChannels;
+        if (ich < 1 || ich > XAUDIO2_MAX_AUDIO_CHANNELS || och < 1 || och > XAUDIO2_MAX_AUDIO_CHANNELS) return E_INVALIDARG;
+        if ((flags_ & XAPO_FLAG_CHANNELS_MUST_MATCH) && ich != och) return E_INVALIDARG;
+        in_ch_ = ich; out_ch_ = och; rate_ = in->pFormat->nSamplesPerSec; max_frames_ = in->MaxFrameCount;
         locked_ = true;
         static_cast<D *>(this)->locked();
         return S_OK;
@@ -130,6 +132,7 @@ public:
         auto *lv = (XAUDIO2FX_VOLUMEMETER_LEVELS *)p;
         tt::ScopedLock l(lock_);
         UINT32 ch = lv->ChannelCount < in_ch_ ? lv->ChannelCount : in_ch_;
+        if (ch > XAUDIO2_MAX_AUDIO_CHANNELS) ch = XAUDIO2_MAX_AUDIO_CHANNELS;
         if (lv->pPeakLevels) memcpy(lv->pPeakLevels, peak_, ch * sizeof(float));
         if (lv->pRMSLevels) memcpy(lv->pRMSLevels, rms_, ch * sizeof(float));
     }
@@ -194,13 +197,14 @@ public:
     }
     void WINAPI Process(UINT32, const XAPO_PROCESS_BUFFER_PARAMETERS *in, UINT32, XAPO_PROCESS_BUFFER_PARAMETERS *out, BOOL enabled) override
     {
-        if (!in || !out) return;
+        if (!in || !out || !this->locked_ || !in->pBuffer || !out->pBuffer) return;
         UINT32 n = in->ValidFrameCount;
         const float *s = (const float *)in->pBuffer;
         float *o = (float *)out->pBuffer;
         out->ValidFrameCount = n;
         out->BufferFlags = 1;
         tt::ScopedLock l(lock_);
+        if (!locked_ || comb_[0][0].d.empty() || !s || !o) return;
         for (UINT32 i = 0; i < n; i++) {
             float x[2] = { s[i * in_ch_], s[i * in_ch_ + (in_ch_ > 1)] }, wet[2];
             float mono = (x[0] + x[1]) * 0.5f;
@@ -231,13 +235,14 @@ public:
     }
     void set_params(const void *p, UINT32 n)
     {
+        if (!p || n < sizeof(XAUDIO2FX_REVERB_PARAMETERS) - sizeof(BOOL)) return;
         tt::ScopedLock l(lock_);
-        if (n < sizeof(XAUDIO2FX_REVERB_PARAMETERS) - sizeof(BOOL)) return;
         memcpy(&p_, p, n < sizeof p_ ? n : sizeof p_);
         tune();
     }
     void get_params(void *p, UINT32 n)
     {
+        if (!p) return;
         tt::ScopedLock l(lock_);
         memcpy(p, &p_, n < sizeof p_ ? n : sizeof p_);
     }
@@ -292,7 +297,7 @@ public:
     void locked() { tt::ScopedLock l(lock_); static_cast<D *>(this)->reset_state(); static_cast<D *>(this)->tune(); }
     void WINAPI Process(UINT32, const XAPO_PROCESS_BUFFER_PARAMETERS *in, UINT32, XAPO_PROCESS_BUFFER_PARAMETERS *out, BOOL enabled) override
     {
-        if (!in || !out) return;
+        if (!in || !out || !this->locked_ || !in->pBuffer || !out->pBuffer) return;
         UINT32 n = in->ValidFrameCount, ch = this->in_ch_;
         if (out->pBuffer != in->pBuffer) memcpy(out->pBuffer, in->pBuffer, (size_t)n * ch * sizeof(float));
         out->ValidFrameCount = n;

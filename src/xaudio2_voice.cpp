@@ -119,7 +119,7 @@ public:
         {
             EngineHold l(en->lock);
             en->wait_idle(v, false, true, true);   /* wait unconditionally on fx_busy too: SetEffectChain may attach FX while waiting on dsp_busy (review 359 M1) */
-            if (std::find(en->voices.begin(), en->voices.end(), v) == en->voices.end()) return XAUDIO2_E_INVALID_CALL;
+            if (!en->alive(v)) return XAUDIO2_E_INVALID_CALL;
             old_rate = v->fx_rate;
             HRESULT hr = set_sends(en, v, sends, &old_sends);
             if (hr != S_OK) return hr;
@@ -135,15 +135,15 @@ public:
             UINT32 next_rate = 0;
             {
                 EngineHold l(en->lock);
-                if (std::find(en->voices.begin(), en->voices.end(), v) == en->voices.end()) break;
+                if (!en->alive(v)) break;
                 en->wait_idle(v, false, true, true);   /* wait for unlocked mix_to_sends before mutating sends/fx */
-                if (std::find(en->voices.begin(), en->voices.end(), v) == en->voices.end()) break;
+                if (!en->alive(v)) break;
                 if (hr != S_OK) {
                     UINT32 och = v->out_ch ? v->out_ch : v->in_ch;
                     DWORD smask = och == v->in_ch && v->in_mask ? v->in_mask : default_mask(och);
                     std::vector<Send> restored;
                     for (Send &s : old_sends) {
-                        if (std::find(en->voices.begin(), en->voices.end(), s.dst) == en->voices.end()) continue;
+                        if (!en->alive(s.dst)) continue;
                         if (s.m.size() != (size_t)och * s.dst->in_ch) {
                             s.m.resize((size_t)och * s.dst->in_ch);
                             default_matrix(och, smask, s.dst->in_ch, s.dst->in_mask, s.m.data());
@@ -179,7 +179,7 @@ public:
         UINT32 in_ch = 0, rate = 0;
         {
             EngineHold l(en->lock);
-            if (std::find(en->voices.begin(), en->voices.end(), v) == en->voices.end()) return XAUDIO2_E_INVALID_CALL;
+            if (!en->alive(v)) return XAUDIO2_E_INVALID_CALL;
             in_ch = v->in_ch;
             rate = v->kind == SOURCE ? en->out_rate(v) : v->in_rate;
         }
@@ -191,9 +191,9 @@ public:
             UINT32 relock_rate = 0;
             {
                 EngineHold l(en->lock);
-                if (std::find(en->voices.begin(), en->voices.end(), v) == en->voices.end()) { hr = XAUDIO2_E_INVALID_CALL; break; }
+                if (!en->alive(v)) { hr = XAUDIO2_E_INVALID_CALL; break; }
                 en->wait_idle(v, false, true, true);   /* the engine thread may be running the old chain or unlocked DSP */
-                if (std::find(en->voices.begin(), en->voices.end(), v) == en->voices.end()) { hr = XAUDIO2_E_INVALID_CALL; break; }
+                if (!en->alive(v)) { hr = XAUDIO2_E_INVALID_CALL; break; }
                 UINT32 cur_rate = v->kind == SOURCE ? en->out_rate(v) : v->in_rate;
                 if (!nfx.empty() && cur_rate != rate) {
                     relock_rate = cur_rate;
@@ -256,6 +256,7 @@ public:
     }
     HRESULT WINAPI GetEffectParameters(UINT32 i, void *p, UINT32 size) override
     {
+        if (!p || (size && !tt_mem_writable(p, size))) return XAUDIO2_E_INVALID_CALL;
         IXAPOParameters *params = nullptr;
         {
             EngineHold l(e()->lock);
@@ -369,21 +370,17 @@ public:
             if (!en->find(this)) return;
             Voice *v = v_;
             if (en->used_as_output(v)) { TT_TRACE("xaudio2: DestroyVoice on a voice other voices still send to; ignored\n"); return; }
-            if (v->kind == MASTER) for (Voice *o : en->voices) if (o != v) { TT_TRACE("xaudio2: DestroyVoice on the mastering voice while other voices exist; ignored\n"); return; }
-            /* Detach FX before destroy() when not actively in apply_fx(v) so UnlockForProcess/Release
-             * run outside Engine::lock. When fx_busy == v, mark dead via destroy() first so remaining
-             * effects in the chain are skipped (review 238 L2), then detach after wait_idle if still doomed. */
+            if (v->kind == MASTER && en->has_other_voices(v)) { TT_TRACE("xaudio2: DestroyVoice on the mastering voice while other voices exist; ignored\n"); return; }
+            /* Mark dead first so the engine skips further callbacks/effects/processing, while keeping v in
+             * en->voices until wait_idle finishes so downstream/master voices cannot be destroyed while v's
+             * unlocked DSP is still writing to their input buffers. */
+            v->dead = true;
+            v->cb = nullptr;
+            v->started = false;
+            en->wait_idle(v, true, true, true);
             if (!v->fx.empty() && __atomic_load_n(&en->fx_busy, __ATOMIC_ACQUIRE) != v)
                 old_fx.swap(v->fx);
-            en->destroy(v, false);   /* frees this object too, unless the voice must stay */
-            /* synchronous: no callback, effect, or unlocked DSP of it still runs on the engine thread when
-             * this returns (v is only compared: it may be freed already) */
-            if (std::find(en->voices.begin(), en->voices.end(), v) == en->voices.end()) {
-                en->wait_idle(v, true, true, true);
-                if (old_fx.empty() && std::find(en->doomed.begin(), en->doomed.end(), v) != en->doomed.end() &&
-                    !v->fx.empty() && __atomic_load_n(&en->fx_busy, __ATOMIC_ACQUIRE) != v)
-                    old_fx.swap(v->fx);
-            }
+            en->destroy(v, false);   /* frees this object too, unless in_pass defers to doomed */
         }
         release_fx_list(old_fx);
     }

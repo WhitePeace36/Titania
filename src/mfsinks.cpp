@@ -288,14 +288,27 @@ public:
     int outstanding_ = 0;   /* sample requests not yet answered */
     tt_mf_ifaces::SinkExtState *ext_ = nullptr;
 
-    void grab_ref() { tt::Com<Sink, IMFMediaSink_>::AddRef(); }
+    LONG app_refs_ = 1, int_refs_ = 1;   /* external COM refs; internal refs (+1 while app_refs_ > 0, +1 per presenter/timer) */
+    void ref() { __atomic_add_fetch(&int_refs_, 1, __ATOMIC_ACQ_REL); }
+    void unref() { if (!__atomic_sub_fetch(&int_refs_, 1, __ATOMIC_ACQ_REL)) delete this; }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&app_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&app_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) {
+            Shutdown();
+            unref();
+        }
+        return (ULONG)r;
+    }
+    void grab_ref() { AddRef(); }
 
     explicit Sink(Renderer *r) : r_(r)
     {
         r->sink = this;
-        AddRef();   /* the presenter thread's */
+        ref();   /* the presenter thread's internal ref (doesn't keep app_refs_ alive) */
         thread_running_ = true;
-        if (!tt_mf_thread(presenter, this)) { thread_running_ = false; Release(); }
+        if (!tt_mf_thread(presenter, this)) { thread_running_ = false; unref(); }
     }
     ~Sink()
     {
@@ -445,7 +458,7 @@ public:
         s->thread_running_ = false;
         pthread_cond_broadcast(&s->cond_);
         pthread_mutex_unlock(&s->lock_);
-        s->Release();
+        s->unref();
     }
     void wake() { pthread_cond_broadcast(&cond_); }
 
@@ -622,7 +635,7 @@ public:
                 if (pthread_equal(pthread_self(), tid)) { self = true; break; }
             }
             if (!self) {
-                while (!render_tids_.empty()) pthread_cond_wait(&cond_, &lock_);
+                while (!render_tids_.empty() || thread_running_) pthread_cond_wait(&cond_, &lock_);
             }
         }
         if (t && k) t.get()->CancelTimer(k.get());
@@ -1063,8 +1076,8 @@ HRESULT WINAPI SinkTimerCb::QueryInterface(const GUID &iid, void **out)
     if (*piid == IID_IUnknown || *piid == IID_IMFAsyncCallback) { *out = this; AddRef(); return S_OK; }
     return E_NOINTERFACE;
 }
-ULONG WINAPI SinkTimerCb::AddRef() { return sink->AddRef(); }
-ULONG WINAPI SinkTimerCb::Release() { return sink->Release(); }
+ULONG WINAPI SinkTimerCb::AddRef() { sink->ref(); return 1; }
+ULONG WINAPI SinkTimerCb::Release() { sink->unref(); return 0; }
 HRESULT WINAPI SinkTimerCb::Invoke(IMFAsyncResult_ *res)
 {
     SinkTimerState *st_obj = nullptr;
@@ -1515,7 +1528,13 @@ public:
         if (!shut_down_ && playing_ && client_) client_->Stop();
         playing_ = false;
     }
-    void clock_restart() override { }
+    void clock_restart() override
+    {
+        tt::ScopedLock l(lock_);
+        if (!shut_down_ && client_ && !playing_) {
+            if (client_->Start() >= 0) playing_ = true;
+        }
+    }
     void clock_rate(float r) override { tt::ScopedLock l(lock_); clock_rate_ = r; }
     bool time_source() override { return true; }
     void abort() override { tt::ScopedLock l(lock_); shut_down_ = true; }
@@ -1535,7 +1554,7 @@ public:
     AudioVolume(Sink *s, AudioRenderer *a) : sink(s), r(a) { s->AddRef(); }
     ~AudioVolume() { sink->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFSimpleAudioVolume }); }
-    HRESULT WINAPI SetMasterVolume(float v) override { if (v < 0 || v > 1) return E_INVALIDARG; tt::ScopedLock l(r->lock_); r->master_ = v; return S_OK; }
+    HRESULT WINAPI SetMasterVolume(float v) override { if (!(v >= 0.0f && v <= 1.0f)) return E_INVALIDARG; tt::ScopedLock l(r->lock_); r->master_ = v; return S_OK; }
     HRESULT WINAPI GetMasterVolume(float *v) override { if (!v) return E_POINTER; tt::ScopedLock l(r->lock_); *v = r->master_; return S_OK; }
     HRESULT WINAPI SetMute(BOOL m) override { tt::ScopedLock l(r->lock_); r->mute_ = m; return S_OK; }
     HRESULT WINAPI GetMute(BOOL *m) override { if (!m) return E_POINTER; tt::ScopedLock l(r->lock_); *m = r->mute_; return S_OK; }
@@ -1549,7 +1568,7 @@ public:
     HRESULT WINAPI GetChannelCount(UINT *n) override { if (!n) return E_POINTER; *n = r->channels_; return S_OK; }
     HRESULT WINAPI SetChannelVolume(UINT i, float v) override
     {
-        if (i >= r->channels_ || v < 0 || v > 1) return E_INVALIDARG;
+        if (i >= r->channels_ || !(v >= 0.0f && v <= 1.0f)) return E_INVALIDARG;
         tt::ScopedLock l(r->lock_);
         r->chan_[i] = v;
         return S_OK;
@@ -1566,7 +1585,7 @@ public:
     {
         if (!v) return E_POINTER;
         if (n != r->channels_) return E_INVALIDARG;
-        for (UINT i = 0; i < n; i++) if (v[i] < 0 || v[i] > 1) return E_INVALIDARG;
+        for (UINT i = 0; i < n; i++) if (!(v[i] >= 0.0f && v[i] <= 1.0f)) return E_INVALIDARG;
         tt::ScopedLock l(r->lock_);
         for (UINT i = 0; i < n; i++) r->chan_[i] = v[i];
         return S_OK;

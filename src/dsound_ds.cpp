@@ -307,6 +307,7 @@ HRESULT WINAPI DSound::CreateSoundBuffer(const DSBUFFERDESC *desc, IDirectSoundB
     DWORD len = (desc->dwBufferBytes + f.block - 1) / f.block * f.block;
     BYTE *mem = (BYTE *)calloc(1, len);
     if (!mem) return DSERR_OUTOFMEMORY;
+    if (f.kind == K_U8) memset(mem, 0x80, len);
     Shared *sh = new (std::nothrow) Shared();
     if (!sh) { free(mem); return DSERR_OUTOFMEMORY; }
     Buffer *b = new (std::nothrow) Buffer(dev, false);

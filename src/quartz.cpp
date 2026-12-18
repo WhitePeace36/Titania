@@ -440,7 +440,10 @@ public:
     bool run_pending_ = false, async_quit_ = false;
     unsigned run_gen_ = 0;
     HANDLE async_thread_ = nullptr;
-    pthread_cond_t async_cond_ = PTHREAD_COND_INITIALIZER;   /* with lock_ */
+    pthread_mutex_t async_lock_ = PTHREAD_MUTEX_INITIALIZER;   /* leaf lock for async_cond_ / run_pending_ / run_gen_ / async_quit_ */
+    pthread_cond_t async_cond_ = PTHREAD_COND_INITIALIZER;   /* with async_lock_ (non-recursive) */
+    pthread_t async_tid_{};
+    bool async_tid_set_ = false;
     REFERENCE_TIME start_ = 0, pause_stream_ = 0;
     REFERENCE_TIME resume_pos_ = -1; /* where the next start begins (after Stop) */
     LONGLONG seg_start_ = 0;         /* media time of stream time 0 */
@@ -481,14 +484,18 @@ public:
         HANDLE t;
         {
             tt::ScopedLock l(lock_);
-            async_quit_ = true;
-            cancel_run();
-            pthread_cond_broadcast(&async_cond_);
+            {
+                tt::ScopedLock al(async_lock_);
+                async_quit_ = true;
+                if (run_pending_) { run_pending_ = false; run_gen_++; }
+                pthread_cond_broadcast(&async_cond_);
+            }
             t = async_thread_;
             async_thread_ = nullptr;
         }
         thread_join(t);
-        if (state_ != State_Stopped) halt();
+        if (state_ != State_Stopped) { halt(); set_state(State_Stopped); }
+        { tt::ScopedLock el(ev_lock_); pthread_cond_broadcast(&ev_cond_); }
         /* break connections on both sides first: external filters may hold refs on our pins */
         for (auto &e : filters_) disconnect_all(e.f);
         for (auto &e : filters_) {
@@ -500,6 +507,8 @@ public:
         if (site_) site_->unpin();
         if (clock_) clock_->unpin();
         if (ev_handle_) w32.CloseHandle(ev_handle_);
+        pthread_cond_destroy(&async_cond_);
+        pthread_mutex_destroy(&async_lock_);
     }
     tt::IUnknown *ensure_mapper()
     {
@@ -1355,9 +1364,17 @@ public:
         if (clock_) static_cast<IReferenceClock_ *>(clock_->p)->GetTime(&t);
         return t;
     }
-    void set_state(FILTER_STATE s) { __atomic_store_n(&state_, s, __ATOMIC_RELEASE); }
+    void set_state(FILTER_STATE s)
+    {
+        __atomic_store_n(&state_, s, __ATOMIC_RELEASE);
+        if (s != State_Running) {
+            tt::ScopedLock el(ev_lock_);
+            pthread_cond_broadcast(&ev_cond_);
+        }
+    }
+    bool is_run_pending() { tt::ScopedLock al(async_lock_); return run_pending_; }
     /* running with the filters started (not waiting for them to cue) */
-    bool running_now() const { return state_ == State_Running && !run_pending_; }
+    bool running_now() { return state_ == State_Running && !is_run_pending(); }
     /* the stream time now (running: from the clock) */
     REFERENCE_TIME stream_time()
     {
@@ -1414,48 +1431,77 @@ public:
         return !waiting;
     }
     /* wakes get_state waiting for the pending run to end */
-    void cancel_run() { if (run_pending_) { run_pending_ = false; run_gen_++; pthread_cond_broadcast(&async_cond_); } }
+    void cancel_run()
+    {
+        tt::ScopedLock al(async_lock_);
+        if (run_pending_) { run_pending_ = false; run_gen_++; pthread_cond_broadcast(&async_cond_); }
+    }
     static void async_run_main(void *p)
     {
         Graph *g = static_cast<Graph *>(p);
-        pthread_mutex_lock(&g->lock_);
-        while (!g->async_quit_) {
-            if (!g->run_pending_) { pthread_cond_wait(&g->async_cond_, &g->lock_); continue; }
-            unsigned gen = g->run_gen_;
+        {
+            tt::ScopedLock al(g->async_lock_);
+            g->async_tid_ = pthread_self();
+            g->async_tid_set_ = true;
+        }
+        for (;;) {
+            unsigned gen;
+            {
+                tt::ScopedLock al(g->async_lock_);
+                while (!g->async_quit_ && !g->run_pending_) pthread_cond_wait(&g->async_cond_, &g->async_lock_);
+                if (g->async_quit_) return;
+                gen = g->run_gen_;
+            }
             std::vector<FilterBox *> boxes;
             LONG ver;
-            g->snapshot_filter_boxes(boxes, &ver);
-            pthread_mutex_unlock(&g->lock_);
+            {
+                tt::ScopedLock l(g->lock_);
+                g->snapshot_filter_boxes(boxes, &ver);
+            }
             /* GetState can block until a renderer gets its sample: not under the graph lock */
             std::vector<IBaseFilter_ *> fs;
             for (auto *b : boxes) fs.push_back(b->f);
             bool cued = all_cued(fs, 10);
             for (auto *b : boxes) b->unpin();
-            pthread_mutex_lock(&g->lock_);
-            if (!g->run_pending_ || gen != g->run_gen_) continue;
             if (cued) {
-                g->run_pending_ = false;
-                g->start_filters(g->default_start());
-                pthread_cond_broadcast(&g->async_cond_);   /* get_state waits for this */
+                tt::ScopedLock l(g->lock_);
+                bool start = false;
+                {
+                    tt::ScopedLock al(g->async_lock_);
+                    if (g->run_pending_ && gen == g->run_gen_) {
+                        g->run_pending_ = false;
+                        start = true;
+                    }
+                }
+                if (start) {
+                    g->start_filters(g->default_start());
+                    tt::ScopedLock al(g->async_lock_);
+                    pthread_cond_broadcast(&g->async_cond_);   /* get_state waits for this */
+                }
+            } else {
+                tt::ScopedLock al(g->async_lock_);
+                if (!g->async_quit_ && g->run_pending_ && gen == g->run_gen_)
+                    cond_wait_ms(&g->async_cond_, &g->async_lock_, 10);
             }
-            else cond_wait_ms(&g->async_cond_, &g->lock_, 10);
         }
-        pthread_mutex_unlock(&g->lock_);
     }
     HRESULT schedule_run()
     {
         if (!async_thread_) async_thread_ = thread_start(async_run_main, this);
         if (!async_thread_) return start_filters(default_start());   /* no worker: run at once */
-        run_pending_ = true;
-        run_gen_++;
-        pthread_cond_broadcast(&async_cond_);
+        {
+            tt::ScopedLock al(async_lock_);
+            run_pending_ = true;
+            run_gen_++;
+            pthread_cond_broadcast(&async_cond_);
+        }
         return S_FALSE;
     }
     /* IMediaControl::Run: pause first; while a filter is still cueing, S_FALSE and the filters run later */
     HRESULT run()
     {
         tt::ScopedLock l(lock_);
-        if (state_ == State_Running) return run_pending_ ? S_FALSE : S_OK;
+        if (state_ == State_Running) return is_run_pending() ? S_FALSE : S_OK;
         HRESULT ret = S_OK;
         if (state_ == State_Stopped && (ret = pause()) < 0) return ret;
         begin_running();
@@ -1511,14 +1557,18 @@ public:
     HRESULT get_state(DWORD ms, FILTER_STATE *st)
     {
         if (!st) return E_POINTER;
-        tt::ScopedLock l(lock_);
         REFERENCE_TIME deadline = now_100ns() + (REFERENCE_TIME)ms * 10000;
-        /* a run still cueing: let async_run_main (which needs lock_) start the filters within the timeout */
-        while (run_pending_ && ms) {
-            REFERENCE_TIME n = now_100ns();
-            if (ms != 0xFFFFFFFF && n >= deadline) break;
-            cond_wait_ms(&async_cond_, &lock_, ms == 0xFFFFFFFF ? 100 : (DWORD)((deadline - n) / 10000 + 1));
+        /* a run still cueing: wait on non-recursive async_lock_ outside lock_ so async_run_main can finish */
+        if (ms) {
+            tt::ScopedLock al(async_lock_);
+            bool on_async = async_tid_set_ && pthread_equal(pthread_self(), async_tid_);
+            while (!on_async && run_pending_) {
+                REFERENCE_TIME n = now_100ns();
+                if (ms != 0xFFFFFFFF && n >= deadline) break;
+                cond_wait_ms(&async_cond_, &async_lock_, ms == 0xFFFFFFFF ? 100 : (DWORD)((deadline - n) / 10000 + 1));
+            }
         }
+        tt::ScopedLock l(lock_);
         *st = state_;
         HRESULT ret = S_OK;
         /* by index: a filter's GetState may change the graph (filters_ reallocated) */
@@ -1777,6 +1827,7 @@ HRESULT MediaEvent::WaitForCompletion(LONG ms, LONG *code)
     pthread_mutex_lock(&g->ev_lock_);
     REFERENCE_TIME deadline = now_100ns() + (REFERENCE_TIME)(DWORD)ms * 10000;
     while (!g->completion_) {
+        if (__atomic_load_n(&g->state_, __ATOMIC_ACQUIRE) != State_Running) break;
         REFERENCE_TIME n = now_100ns();
         if (ms != -1 && n >= deadline) break;
         cond_wait_ms(&g->ev_cond_, &g->ev_lock_, ms == -1 ? 100 : (DWORD)((deadline - n) / 10000 + 1));

@@ -155,27 +155,28 @@ static WINAPI UINT tt_timeSetEvent(UINT delay, UINT resolution, void *func, DWOR
     if (period >= 16) period = 0;   /* coarser than the default tick: changes nothing */
     pthread_once(&wake_once, init_wake);
     bool down = shutting_down();
+    UINT req_period = down ? 0 : period;
+    period_ref(req_period, true);   /* before publishing t.id so a concurrent kill/expiry cannot release before acquire */
     UINT id = 0;
     {
-        if (down) { if (pthread_mutex_trylock(&lock) != 0) return 0; } else pthread_mutex_lock(&lock);   /* a frozen thread may hold it */
+        if (down) { if (pthread_mutex_trylock(&lock) != 0) { period_ref(req_period, false); return 0; } } else pthread_mutex_lock(&lock);   /* a frozen thread may hold it */
         UINT i = 0;
         while (i < MAX_TIMERS && timers[i].id) i++;
-        if (i == MAX_TIMERS) { pthread_mutex_unlock(&lock); return 0; }   /* Windows' limit (Wine's tests: the 17th fails) */
+        if (i == MAX_TIMERS) { pthread_mutex_unlock(&lock); period_ref(req_period, false); return 0; }   /* Windows' limit (Wine's tests: the 17th fails) */
         /* fresh 16-bit IDs (bug: they outgrew a WORD after ~4096 timers); i stays id % 16 */
         do id = (WORD)(MAX_TIMERS * ++created + i); while (!id);
         MmTimer &t = timers[i];
         t.id = id; t.delay = delay; t.flags = flags; t.func = func; t.user = user; t.firing = false;
-        t.period = down ? 0 : period;
+        t.period = req_period;
         t.due_ns = mono_ns() + (int64_t)delay * 1000000LL;
         if (!thread) {
             thread = k32<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("CreateThread")(
                 nullptr, 0, timer_thread, nullptr, 0, &thread_id);
-            if (!thread) { t.id = 0; pthread_mutex_unlock(&lock); return 0; }
+            if (!thread) { t.id = 0; t.period = 0; pthread_mutex_unlock(&lock); period_ref(req_period, false); return 0; }
             k32<BOOL (WINAPI *)(HANDLE, int)>("SetThreadPriority")(thread, 15 /* THREAD_PRIORITY_TIME_CRITICAL */);
         }
         pthread_mutex_unlock(&lock);
     }
-    period_ref(down ? 0 : period, true);   /* outside the lock: it takes its own */
     pthread_cond_signal(&wake);
     return id;
 }

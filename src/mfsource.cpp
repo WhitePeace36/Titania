@@ -1221,7 +1221,8 @@ static size_t av_pkt_bytes(const AVPacket *p) { return (p && p->size > 0) ? (siz
 class SourceStream final : public EventGen<SourceStream, IMFMediaStream_> {
 public:
     pthread_mutex_t source_lock_ = PTHREAD_MUTEX_INITIALIZER;
-    MediaSource *source = nullptr;   /* a reference until the source shuts down (guarded by source_lock_) */
+    MediaSource *owner = nullptr;    /* owning MediaSource (valid for SourceStream's lifetime; delegates COM refs) */
+    MediaSource *source = nullptr;   /* active until Shutdown() clears it (guarded by source_lock_, no cyclic ref) */
     IMFStreamDescriptor_ *sd = nullptr;
     int av_index = 0;
     AVStream *st = nullptr;
@@ -1283,6 +1284,8 @@ public:
         requests.clear();
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFMediaEventGenerator, &IID_IMFMediaStream }); }
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
     HRESULT WINAPI GetMediaSource(IMFMediaSource_ **out) override;
     HRESULT WINAPI GetStreamDescriptor(IMFStreamDescriptor_ **out) override
     {
@@ -1316,11 +1319,24 @@ public:
     class RateControl;
     class RateSupport;
 
-    void grab_ref() { tt::Com<MediaSource, IOrigin>::AddRef(); }
+    LONG app_refs_ = 1, int_refs_ = 1;   /* external COM refs (shared with SourceStream); internal refs (+1 while app_refs_ > 0, +1 for worker) */
+    void ref() { __atomic_add_fetch(&int_refs_, 1, __ATOMIC_ACQ_REL); }
+    void unref() { if (!__atomic_sub_fetch(&int_refs_, 1, __ATOMIC_ACQ_REL)) delete this; }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&app_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&app_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) {
+            Shutdown();
+            unref();
+        }
+        return (ULONG)r;
+    }
+    void grab_ref() { AddRef(); }
     MediaSource() { self = this; }
     ~MediaSource()
     {
-        for (auto *s : streams_) { s->clear(); s->Release(); }
+        for (auto *s : streams_) { s->clear(); delete s; }
         if (pd_) pd_->Release();
         if (d3d_mgr_) d3d_mgr_->Release();
         tt_mf_ifaces::delete_source_ext_state(ext_);
@@ -1351,6 +1367,7 @@ public:
             if (cp->codec_type != AVMEDIA_TYPE_VIDEO && cp->codec_type != AVMEDIA_TYPE_AUDIO) continue;
             if (st->disposition & AV_DISPOSITION_ATTACHED_PIC) continue;
             SourceStream *s = new SourceStream;
+            s->owner = this;
             s->av_index = (int)i; s->st = st;
             s->annexb.init(cp->codec_id, cp->extradata, cp->extradata_size);
             IMFMediaType_ *t = tt_av_native_type(st, &s->annexb);
@@ -1565,19 +1582,15 @@ public:
     }
     HRESULT WINAPI Shutdown() override
     {
-        size_t detached = 0;
-        {
-            tt::ScopedLock l(lock_);
-            if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
-            state_ = SHUTDOWN;
-            queue_->Shutdown();
-            for (auto *s : streams_) {
-                s->clear();
-                s->shutdown();
-                if (s->detach_source()) detached++;
-            }
+        tt::ScopedLock l(lock_);
+        if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
+        state_ = SHUTDOWN;
+        queue_->Shutdown();
+        for (auto *s : streams_) {
+            s->clear();
+            s->shutdown();
+            s->detach_source();
         }
-        while (detached--) Release();
         return S_OK;
     }
 
@@ -1585,7 +1598,7 @@ public:
     void kick()
     {
         if (worker_ || state_ != STARTED) return;
-        for (auto *s : streams_) if (s->active && !s->requests.empty()) { worker_ = true; AddRef(); tt_mf_queue_work(worker, this); return; }
+        for (auto *s : streams_) if (s->active && !s->requests.empty()) { worker_ = true; ref(); tt_mf_queue_work(worker, this); return; }
     }
     void demux()
     {
@@ -1671,10 +1684,12 @@ public:
             for (auto *u : drop) u->Release();
             if (done) break;
         }
-        src->Release();
+        src->unref();
     }
 };
 
+ULONG WINAPI SourceStream::AddRef() { return owner->AddRef(); }
+ULONG WINAPI SourceStream::Release() { return owner->Release(); }
 SourceStream::~SourceStream()
 {
     clear();
@@ -1887,7 +1902,7 @@ static HRESULT create_source(const char *url, IMFByteStream_ *bs, IMFMediaSource
     MediaSource *src = new MediaSource;
     HRESULT hr = src->open(url, bs);
     if (hr < 0) { src->Shutdown(); src->Release(); return hr; }
-    for (auto *s : src->streams_) { s->source = src; src->AddRef(); }
+    for (auto *s : src->streams_) s->source = src;
     *out = src;
     return S_OK;
 }

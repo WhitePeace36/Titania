@@ -335,8 +335,8 @@ public:
 
 class Writer final : public tt::Com<Writer, IMFSinkWriterEx_> {
 public:
-    enum State { INITIAL, WRITING, FINALIZING, FINALIZED, FAILED };   /* FAILED: BeginWriting failed halfway */
-    pthread_mutex_t lock_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+    enum State { INITIAL, STARTING, WRITING, FINALIZING, FINALIZED, FAILED };   /* FAILED: BeginWriting failed halfway */
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cond_ = PTHREAD_COND_INITIALIZER;   /* ops, throttling, sink requests, finalization */
     EncoderConfig config_{ this };
     FileMediaSink file_sink_{ this };
@@ -1157,8 +1157,10 @@ public:
         }
         tt_mf_create_media_type(&s->target);
         type->CopyAllItems(s->target);
-        *index = (DWORD)streams_.size();
+        DWORD idx = (DWORD)streams_.size();
         streams_.push_back(s);
+        l.unlock();
+        *index = idx;
         return S_OK;
     }
     HRESULT WINAPI SetInputMediaType(DWORD index, IMFMediaType_ *type, IMFAttributes_ *params) override
@@ -1195,12 +1197,27 @@ public:
     }
     HRESULT WINAPI BeginWriting() override
     {
-        tt::ScopedLock l(lock_);
-        if (streams_.empty() || state_ != INITIAL) return MF_E_INVALIDREQUEST;
-        for (auto *s : streams_) if (s->mode == Stream::NONE && !s->target) return MF_E_INVALIDMEDIATYPE;
+        {
+            tt::ScopedLock l(lock_);
+            if (streams_.empty() || state_ != INITIAL) return MF_E_INVALIDREQUEST;
+            for (auto *s : streams_) if (s->mode == Stream::NONE && !s->target) return MF_E_INVALIDMEDIATYPE;
+            state_ = STARTING;
+        }
         HRESULT hr = begin();
-        if (hr < 0) state_ = FAILED;   /* the muxer's streams or the sink subscriptions are half set up: no retry */
-        return hr;
+        tt::ScopedLock l(lock_);
+        if (hr < 0) {
+            state_ = FAILED;   /* the muxer's streams or the sink subscriptions are half set up: no retry */
+            return hr;
+        }
+        ref();   /* worker_thunk's internal ref until thread exit */
+        if (!tt_mf_thread(worker_thunk, this)) {
+            unref();
+            state_ = FAILED;
+            return E_OUTOFMEMORY;
+        }
+        worker_ = true;
+        state_ = WRITING;
+        return S_OK;
     }
     HRESULT begin()
     {
@@ -1239,18 +1256,20 @@ public:
             }
             if ((hr = clock_->Start(0)) < 0) return hr;
         }
-        ref();   /* worker_thunk's internal ref until thread exit */
-        if (!tt_mf_thread(worker_thunk, this)) { unref(); return E_OUTOFMEMORY; }
-        worker_ = true;
-        state_ = WRITING;
         return S_OK;
     }
     HRESULT WINAPI WriteSample(DWORD index, IMFSample_ *sample) override
     {
         if (!sample) return E_INVALIDARG;
         sample->AddRef();
-        LONGLONG t;
+        LONGLONG t = 0;
         DWORD len = 0, n = 0;
+        HRESULT hr_meta = sample->GetSampleTime(&t);
+        if (hr_meta >= 0) {
+            sample->GetBufferCount(&n);
+            sample->GetTotalLength(&len);
+            if (!n || !len) hr_meta = E_INVALIDARG;
+        }
         HRESULT hr = S_OK;
         bool queued = false;
         {
@@ -1258,12 +1277,7 @@ public:
             Stream *s;
             hr = check_writing(index, &s);
             if (hr >= 0 && error_ < 0) hr = error_;
-            if (hr >= 0) hr = sample->GetSampleTime(&t);
-            if (hr >= 0) {
-                sample->GetBufferCount(&n);
-                sample->GetTotalLength(&len);
-                if (!n || !len) hr = E_INVALIDARG;
-            }
+            if (hr >= 0) hr = hr_meta;
             if (hr >= 0) {
                 s->stats.llLastTimestampReceived = t;
                 s->stats.qwNumSamplesReceived++;
@@ -1354,50 +1368,57 @@ public:
     {
         if (!out) return E_POINTER;
         *out = nullptr;
-        IMFGetService_ *gs = nullptr;
-        HRESULT hr = MF_E_UNSUPPORTED_SERVICE;
-        {
+        IMFMediaSink_ *sk = sink_;   /* immutable after open_sink() */
+        bool use_file_sink = false;
+        if (index == MEDIASINK) {
+            if (!sk) {
+                tt::ScopedLock l(lock_);
+                if (fmt_ && state_ >= WRITING && guid_eq(service, GUID_NULL_)) use_file_sink = true;
+                else return MF_E_UNSUPPORTED_SERVICE;
+            }
+        } else {
             tt::ScopedLock l(lock_);
-            if (index == MEDIASINK) {
-                if (sink_) {
-                    if (guid_eq(service, GUID_NULL_)) return sink_->QueryInterface(iid, out);
-                    hr = sink_->QueryInterface(IID_IMFGetService, (void **)&gs);
-                    if (hr >= 0) hr = gs->GetService(service, iid, out);
-                } else if (fmt_ && state_ >= WRITING && guid_eq(service, GUID_NULL_)) {
-                    return file_sink_.QueryInterface(iid, out);
-                } else {
-                    return MF_E_UNSUPPORTED_SERVICE;
-                }
-            } else if (!stream(index)) {
-                return MF_E_INVALIDSTREAMNUMBER;
+            return stream(index) ? MF_E_UNSUPPORTED_SERVICE : MF_E_INVALIDSTREAMNUMBER;
+        }
+        if (use_file_sink) return file_sink_.QueryInterface(iid, out);
+        HRESULT hr = MF_E_UNSUPPORTED_SERVICE;
+        if (guid_eq(service, GUID_NULL_)) {
+            hr = sk->QueryInterface(iid, out);
+        } else {
+            IMFGetService_ *gs = nullptr;
+            hr = sk->QueryInterface(IID_IMFGetService, (void **)&gs);
+            if (hr >= 0 && gs) {
+                hr = gs->GetService(service, iid, out);
+                gs->Release();
             }
         }
-        if (gs) gs->Release();
         return hr;
     }
     HRESULT WINAPI GetStatistics(DWORD index, MF_SINK_WRITER_STATISTICS_ *stats) override
     {
         if (!stats) return E_POINTER;
         if (stats->cb != sizeof *stats) return E_INVALIDARG;
-        tt::ScopedLock l(lock_);
-        if (index == ALL_STREAMS) {
-            MF_SINK_WRITER_STATISTICS_ sum = {};
-            for (auto *s : streams_) {
-                const auto &x = s->stats;
-                sum.qwNumSamplesReceived += x.qwNumSamplesReceived; sum.qwNumSamplesEncoded += x.qwNumSamplesEncoded;
-                sum.qwNumSamplesProcessed += x.qwNumSamplesProcessed; sum.qwNumStreamTicksReceived += x.qwNumStreamTicksReceived;
-                sum.dwByteCountQueued += x.dwByteCountQueued; sum.qwByteCountProcessed += x.qwByteCountProcessed;
-                sum.dwNumOutstandingSinkSampleRequests += x.dwNumOutstandingSinkSampleRequests;
+        MF_SINK_WRITER_STATISTICS_ out = {};
+        {
+            tt::ScopedLock l(lock_);
+            if (index == ALL_STREAMS) {
+                for (auto *s : streams_) {
+                    const auto &x = s->stats;
+                    out.qwNumSamplesReceived += x.qwNumSamplesReceived; out.qwNumSamplesEncoded += x.qwNumSamplesEncoded;
+                    out.qwNumSamplesProcessed += x.qwNumSamplesProcessed; out.qwNumStreamTicksReceived += x.qwNumStreamTicksReceived;
+                    out.dwByteCountQueued += x.dwByteCountQueued; out.qwByteCountProcessed += x.qwByteCountProcessed;
+                    out.dwNumOutstandingSinkSampleRequests += x.dwNumOutstandingSinkSampleRequests;
+                }
+                out.cb = stats->cb;
+            } else {
+                Stream *s = stream(index);
+                if (!s) return MF_E_INVALIDSTREAMNUMBER;
+                out = s->stats;
+                out.cb = sizeof out;
+                out.dwNumOutstandingSinkSampleRequests = s->requests;
             }
-            sum.cb = stats->cb;
-            *stats = sum;
-            return S_OK;
         }
-        Stream *s = stream(index);
-        if (!s) return MF_E_INVALIDSTREAMNUMBER;
-        *stats = s->stats;
-        stats->cb = sizeof *stats;
-        stats->dwNumOutstandingSinkSampleRequests = s->requests;
+        *stats = out;
         return S_OK;
     }
     HRESULT WINAPI GetTransformForStream(DWORD index, DWORD, GUID *, IMFTransform_ **out) override
@@ -1522,8 +1543,9 @@ ULONG WINAPI FileMediaSink::Release() { return w->Release(); }
 HRESULT WINAPI FileMediaSink::GetStreamSinkCount(DWORD *n)
 {
     if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER;
-    tt::ScopedLock l(w->lock_);
-    *n = (DWORD)w->streams_.size();
+    DWORD cnt = 0;
+    { tt::ScopedLock l(w->lock_); cnt = (DWORD)w->streams_.size(); }
+    *n = cnt;
     return S_OK;
 }
 }   /* namespace */

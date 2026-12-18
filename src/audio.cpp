@@ -1232,7 +1232,8 @@ public:
         if (!parse_format(wf, &f)) return AUDCLNT_E_UNSUPPORTED_FORMAT;
         /* any multiple of 1 ms between 3 ms and 10 ms; the period thread runs at whatever is asked */
         UINT32 ms = wf->nSamplesPerSec / 1000;
-        *fund = ms; *min = 3 * ms; *max = *def = (UINT32)((UINT64)wf->nSamplesPerSec * DEF_PERIOD / 10000000);
+        *fund = ms; *min = (UINT32)(((UINT64)wf->nSamplesPerSec * MIN_PERIOD + 9999999) / 10000000);
+        *max = *def = (UINT32)((UINT64)wf->nSamplesPerSec * DEF_PERIOD / 10000000);
         return S_OK;
     }
     HRESULT WINAPI GetCurrentSharedModeEnginePeriod(WAVEFORMATEX **wf, UINT32 *period) override

@@ -402,12 +402,26 @@ struct SendSnap {
 struct EngineLock {
     pthread_mutex_t m;
     int depth = 0;
+    void acquire()
+    {
+        tt_nosuspend_enter();
+        int r = tt_mutex_trylock_plain(&m);
+        if (__builtin_expect(r == EBUSY, 0)) r = tt_mutex_lock_blocked(&m);
+        if (r && r != EOWNERDEAD) { tt_nosuspend_leave(); return; }
+        depth++;
+    }
+    void release()
+    {
+        depth--;
+        tt_mutex_unlock_plain(&m);
+        tt_nosuspend_leave();
+    }
 };
 class EngineHold {
     EngineLock &l_;
 public:
-    explicit EngineHold(EngineLock &l) : l_(l) { pthread_mutex_lock(&l_.m); l_.depth++; }
-    ~EngineHold() { l_.depth--; pthread_mutex_unlock(&l_.m); }
+    explicit EngineHold(EngineLock &l) : l_(l) { l_.acquire(); }
+    ~EngineHold() { l_.release(); }
     EngineHold(const EngineHold &) = delete;
     EngineHold &operator=(const EngineHold &) = delete;
 };
@@ -574,24 +588,34 @@ public:
 
     Voice *find(IXAudio2Voice *i)
     {
-        for (Voice *v : voices) if (v->iface == i) return v;
+        for (Voice *v : voices) if (v->iface == i && !v->dead) return v;
         return nullptr;
+    }
+    bool alive(Voice *v)
+    {
+        return std::find(voices.begin(), voices.end(), v) != voices.end() && !v->dead;
     }
     bool used_as_output(Voice *d)
     {
         for (Voice *v : voices) for (Send &s : v->sends) if (s.dst == d) return true;
+        if (Voice *dv = (Voice *)__atomic_load_n(&dsp_busy, __ATOMIC_ACQUIRE))
+            for (Voice *v : doomed) if (v == dv) for (Send &s : v->sends) if (s.dst == d) return true;
+        return false;
+    }
+    bool has_other_voices(Voice *v)
+    {
+        for (Voice *o : voices) if (o != v) return true;
+        if (Voice *dv = (Voice *)__atomic_load_n(&dsp_busy, __ATOMIC_ACQUIRE))
+            for (Voice *o : doomed) if (o == dv && o != v) return true;
         return false;
     }
     bool on_engine_thread() { return api<DWORD (WINAPI *)()>("kernel32", "GetCurrentThreadId")() == thread_id; }
     /* engine thread, lock held exactly once (run()): drops the lock around application code f */
     template <class F> void callout(F f)
     {
-        int d = lock.depth;
-        lock.depth = 0;
-        pthread_mutex_unlock(&lock.m);
+        lock.release();
         f();
-        pthread_mutex_lock(&lock.m);
-        lock.depth = d;
+        lock.acquire();
     }
     void set_busy(const void **slot, const void *obj) { __atomic_store_n(slot, obj, __ATOMIC_RELEASE); }
     void clear_busy(const void **slot)
@@ -633,12 +657,10 @@ public:
         busy_waiters++;
         while (busy()) {
             pthread_mutex_lock(&busy_mx);
-            lock.depth = 0;
-            pthread_mutex_unlock(&lock.m);
+            lock.release();
             while (busy()) pthread_cond_wait(&busy_cv, &busy_mx);
             pthread_mutex_unlock(&busy_mx);
-            pthread_mutex_lock(&lock.m);   /* the engine may have started another one meanwhile */
-            lock.depth = 1;
+            lock.acquire();   /* the engine may have started another one meanwhile */
         }
         busy_waiters--;
     }

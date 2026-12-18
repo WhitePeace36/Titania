@@ -40,6 +40,7 @@ template <class R> void async_worker(void *p)
             if (r->requests_.empty()) { r->worker_ = false; break; }
             q = r->requests_.front();
             r->requests_.pop_front();
+            if (!q.flush) r->in_flight_ = true;
         }
         if (q.flush) {   /* after the reads before it, before those after it; OnFlush on this thread */
             { tt::ScopedLock l(r->lock_); r->flush_locked(q.stream); r->flushes_--; }
@@ -48,6 +49,7 @@ template <class R> void async_worker(void *p)
         }
         DWORD actual = 0, flags = 0; LONGLONG ts = 0; IMFSample_ *s = nullptr;
         HRESULT hr = r->read_one(q.stream, q.flags, &actual, &flags, &ts, &s);
+        { tt::ScopedLock l(r->lock_); r->in_flight_ = false; }
         r->callback_->OnReadSample(hr, actual, flags, ts, s);
         if (s) s->Release();
     }
@@ -107,12 +109,14 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
     IMFSourceReaderCallback_ *callback_ = nullptr;   /* asynchronous mode */
     tt_mf_ifaces::IMFSourceReaderCallback2_ *callback2_ = nullptr;
     std::deque<ReadRequest> requests_;
-    bool worker_ = false;
+    bool worker_ = false, in_flight_ = false;
     int flushes_ = 0;                                /* asynchronous flushes queued, not yet done */
+    pthread_mutex_t tex_lock_ = PTHREAD_MUTEX_INITIALIZER;   /* guards dxgi_handle_ and pool_ outside lock_ */
     IMFDXGIDeviceManager_ *dxgi_ = nullptr;          /* MF_SOURCE_READER_D3D_MANAGER: video into D3D11 textures */
     HANDLE dxgi_handle_ = nullptr;
     TtTexturePool *pool_ = nullptr;
     UINT bind_extra_ = 0;                            /* MF_SA_D3D11_BINDFLAGS */
+    struct TexSpec { AVPixelFormat pix; int w, h; UINT bind; bool want; };
     AVFrame *frame_ = nullptr;                       /* persistent reusable decode frame */
     std::vector<uint8_t> nal_tmp_;                   /* persistent scratch for Annex B conversion */
 
@@ -178,9 +182,10 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
     AVRational fps(const Stream &s) { return s.st->avg_frame_rate.num ? s.st->avg_frame_rate : s.st->r_frame_rate; }
 
     /* the next sample of a stream: S_OK with *out, S_FALSE at its end */
-    HRESULT next_sample(Stream &s, IMFSample_ **out)
+    HRESULT next_sample(Stream &s, IMFSample_ **out, TexSpec *tex)
     {
         *out = nullptr;
+        if (tex) tex->want = false;
         if (s.eos) return S_FALSE;
         if (!s.decode) {   /* the native type: packets as they are */
             while (s.packets.empty() && !s.demux_eof) demux();
@@ -208,7 +213,7 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
             av.av_frame_unref(frame_);
             av.av_packet_free(&p);
             if (!got) continue;
-            if (hr >= 0 && dxgi_ && s.out->video) to_texture(*s.out, *out);
+            if (hr >= 0 && dxgi_ && s.out->video && tex) *tex = { s.out->pix, s.out->w, s.out->h, bind_extra_, true };
             return hr;
         }
         for (;;) {
@@ -217,7 +222,7 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
             if (r == 0) {
                 HRESULT hr = tt_av_convert(*s.out, frame_, s.st->time_base, fps(s), out);
                 av.av_frame_unref(frame_);
-                if (hr >= 0 && dxgi_ && s.out->video) to_texture(*s.out, *out);
+                if (hr >= 0 && dxgi_ && s.out->video && tex) *tex = { s.out->pix, s.out->w, s.out->h, bind_extra_, true };
                 return hr;
             }
             if (r == AVERROR_EOF) { s.eos = true; return S_FALSE; }
@@ -234,49 +239,55 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
     }
 
     /* with a DXGI device manager: the decoded frame moves into a texture of the manager's D3D11 device
-     * (a DXGI buffer replaces the memory buffer). Formats without a texture format, odd NV12 sizes and
-     * a D3D12 device keep the memory buffer. */
-    void to_texture(const TtAvOut &o, IMFSample_ *smp)
+     * (a DXGI buffer replaces the memory buffer). Runs outside lock_ (never nests lock_ -> LockDevice). */
+    void to_texture(const TexSpec &o, IMFSample_ *smp)
     {
+        if (!dxgi_) return;
         UINT fmt = o.pix == AV_PIX_FMT_NV12 ? (UINT)DXGI_NV12_ : o.pix == AV_PIX_FMT_BGR0 ? (UINT)DXGI_B8G8R8X8_UNORM_
                  : o.pix == AV_PIX_FMT_BGRA ? (UINT)DXGI_B8G8R8A8_UNORM_ : 0;
         if (!fmt || (fmt == DXGI_NV12_ && ((o.w | o.h) & 1))) return;
-        if (!dxgi_handle_ && dxgi_->OpenDeviceHandle(&dxgi_handle_) < 0) return;
-        void *dev = nullptr;
-        HRESULT hr = dxgi_->LockDevice(dxgi_handle_, IID_ID3D11Device, &dev, TRUE);
-        if (hr == MF_E_DXGI_NEW_VIDEO_DEVICE) {   /* the application reset the device: a handle on the new one */
-            dxgi_->CloseDeviceHandle(dxgi_handle_);
-            dxgi_handle_ = nullptr;
-            if (dxgi_->OpenDeviceHandle(&dxgi_handle_) < 0) return;
-            hr = dxgi_->LockDevice(dxgi_handle_, IID_ID3D11Device, &dev, TRUE);
-        }
-        if (hr < 0) return;
-        /* the reader writes through the application's immediate context from its own thread, while the
-         * application renders with it. Microsoft's docs tell applications to turn on the device's multithread
-         * protection for this; games forget it, and DXVK's context is unprotected by default. A Titania
-         * safeguard: on every lock, because the application may turn it off again or reset the device. */
-        tt_d3d::protect(dev);
         IMFMediaBuffer_ *mem = nullptr, *tex = nullptr;
-        BYTE *p; DWORD len = 0;
-        if (smp->GetBufferByIndex(0, &mem) >= 0 && mem->Lock(&p, nullptr, &len) >= 0) {
-            UINT pitch = fmt == DXGI_NV12_ ? (UINT)o.w : (UINT)o.w * 4;
-            if (!pool_) pool_ = tt_mf_texture_pool_create();
-            UINT bind = bind_extra_ ? bind_extra_ : D3D11_BIND_SHADER_RESOURCE_ | (fmt == DXGI_NV12_ ? 0u : (UINT)D3D11_BIND_RENDER_TARGET_);
-            tt_mf_texture_pool_buffer(pool_, dev, (UINT)o.w, (UINT)o.h, fmt, bind, p, pitch, &tex);
-            mem->Unlock();
+        BYTE *p = nullptr; DWORD len = 0;
+        if (smp->GetBufferByIndex(0, &mem) < 0 || !mem) return;
+        if (mem->Lock(&p, nullptr, &len) < 0) { mem->Release(); return; }
+        void *dev = nullptr;
+        {
+            tt::ScopedLock tl(tex_lock_);
+            if (!dxgi_handle_ && dxgi_->OpenDeviceHandle(&dxgi_handle_) < 0) goto unlock_mem;
+            HRESULT hr = dxgi_->LockDevice(dxgi_handle_, IID_ID3D11Device, &dev, TRUE);
+            if (hr == MF_E_DXGI_NEW_VIDEO_DEVICE) {   /* the application reset the device: a handle on the new one */
+                dxgi_->CloseDeviceHandle(dxgi_handle_);
+                dxgi_handle_ = nullptr;
+                if (dxgi_->OpenDeviceHandle(&dxgi_handle_) < 0) goto unlock_mem;
+                hr = dxgi_->LockDevice(dxgi_handle_, IID_ID3D11Device, &dev, TRUE);
+            }
+            if (hr >= 0) {
+                /* the reader writes through the application's immediate context from its own thread, while the
+                 * application renders with it. Microsoft's docs tell applications to turn on the device's multithread
+                 * protection for this; games forget it, and DXVK's context is unprotected by default. A Titania
+                 * safeguard: on every lock, because the application may turn it off again or reset the device. */
+                tt_d3d::protect(dev);
+                UINT pitch = fmt == DXGI_NV12_ ? (UINT)o.w : (UINT)o.w * 4;
+                if (!pool_) pool_ = tt_mf_texture_pool_create();
+                UINT bind = o.bind ? o.bind : D3D11_BIND_SHADER_RESOURCE_ | (fmt == DXGI_NV12_ ? 0u : (UINT)D3D11_BIND_RENDER_TARGET_);
+                tt_mf_texture_pool_buffer(pool_, dev, (UINT)o.w, (UINT)o.h, fmt, bind, p, pitch, &tex);
+                dxgi_->UnlockDevice(dxgi_handle_, FALSE);
+            }
         }
-        dxgi_->UnlockDevice(dxgi_handle_, FALSE);
-        tt_d3d::unk(dev)->Release();
-        if (mem) mem->Release();
+    unlock_mem:
+        mem->Unlock();
+        mem->Release();
+        if (dev) tt_d3d::unk(dev)->Release();
         if (!tex) return;
         smp->RemoveAllBuffers();
         smp->AddBuffer(tex);
         tex->Release();
     }
 
-    HRESULT read_locked(DWORD index, DWORD flags, DWORD *actual, DWORD *sflags, LONGLONG *ts, IMFSample_ **sample)
+    HRESULT read_locked(DWORD index, DWORD flags, DWORD *actual, DWORD *sflags, LONGLONG *ts, IMFSample_ **sample, TexSpec *tex)
     {
         *actual = index; *sflags = 0; *ts = 0; *sample = nullptr;
+        if (tex) tex->want = false;
         Stream *s = nullptr;
         if (index == ALL_STREAMS) {   /* MF_SOURCE_READER_ANY_STREAM: the stream with data first, else the next to read */
             for (auto &x : streams_) if (x.selected && !x.eos && !x.packets.empty()) { s = &x; break; }
@@ -292,7 +303,7 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
             if (s->decode && s->dec && !s->flushed) { av.avcodec_send_packet(s->dec, nullptr); s->flushed = true; }
         }
         if (s->type_changed) { *sflags |= RF_CURRENTMEDIATYPECHANGED; s->type_changed = false; }
-        HRESULT hr = next_sample(*s, sample);
+        HRESULT hr = next_sample(*s, sample, tex);
         if (hr < 0) { *sflags |= RF_ERROR; return hr; }
         if (hr == S_FALSE) { *sflags |= RF_ENDOFSTREAM; return S_OK; }
         (*sample)->GetSampleTime(ts);
@@ -301,8 +312,14 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
 
     HRESULT read_one(DWORD index, DWORD flags, DWORD *actual, DWORD *sflags, LONGLONG *ts, IMFSample_ **sample)
     {
-        tt::ScopedLock l(lock_);
-        return read_locked(index, flags, actual, sflags, ts, sample);
+        TexSpec tex = {};
+        HRESULT hr;
+        {
+            tt::ScopedLock l(lock_);
+            hr = read_locked(index, flags, actual, sflags, ts, sample, &tex);
+        }
+        if (hr >= 0 && tex.want && *sample) to_texture(tex, *sample);
+        return hr;
     }
     template <class R> friend void async_worker(void *);
     template <class R> friend void async_kick_locked(R *);
@@ -328,6 +345,7 @@ public:
         if (callback_) callback_->Release();
         tt_mf_texture_pool_release(pool_);
         if (dxgi_) { if (dxgi_handle_) dxgi_->CloseDeviceHandle(dxgi_handle_); dxgi_->Release(); }
+        pthread_mutex_destroy(&tex_lock_);
     }
     HRESULT open(const std::string &url, IMFByteStream_ *bs, IMFAttributes_ *attrs)
     {
@@ -514,7 +532,7 @@ public:
         if (!guid_eq(format, null)) return MF_E_UNSUPPORTED_TIME_FORMAT;
         if (pos.vt != VT_I8) return MF_E_INVALIDTYPE;
         tt::ScopedLock l(lock_);
-        if (!requests_.empty()) return MF_E_INVALIDREQUEST;   /* reads pending (asynchronous mode) */
+        if (!requests_.empty() || in_flight_) return MF_E_INVALIDREQUEST;   /* reads pending (asynchronous mode) */
         int64_t t = pos.hVal / 10;   /* 100 ns -> AV_TIME_BASE (us) */
         if (av.av_seek_frame(fmt_, -1, t, AVSEEK_FLAG_BACKWARD) < 0) return E_FAIL;
         for (auto &s : streams_) {
@@ -537,9 +555,10 @@ public:
             return S_OK;
         }
         if (!sflags || !sample) return E_POINTER;
-        DWORD a; LONGLONG t;
-        tt::ScopedLock l(lock_);
-        HRESULT hr = read_locked(index, flags, &a, sflags, &t, sample);
+        DWORD a = 0, sf = 0; LONGLONG t = 0; IMFSample_ *sp = nullptr;
+        HRESULT hr = read_one(index, flags, &a, &sf, &t, &sp);
+        *sflags = sf;
+        *sample = sp;
         if (actual) *actual = a;
         if (ts) *ts = t;
         return hr;
@@ -1212,7 +1231,7 @@ class GenericSourceReader final : public tt::Com<GenericSourceReader, tt_mf_ifac
     LONGLONG pending_pos_ = 0;
     IMFSourceReaderCallback_ *callback_ = nullptr;   /* asynchronous mode */
     std::deque<ReadRequest> requests_;
-    bool worker_ = false;
+    bool worker_ = false, in_flight_ = false;
     int flushes_ = 0;                                /* asynchronous flushes queued, not yet done */
     template <class R> friend void async_worker(void *);
     template <class R> friend void async_kick_locked(R *);
@@ -1771,7 +1790,7 @@ public:
     {
         (void)format;
         tt::ScopedLock l(lock_);
-        if (!requests_.empty()) return MF_E_INVALIDREQUEST;   /* reads pending (asynchronous mode) */
+        if (!requests_.empty() || in_flight_) return MF_E_INVALIDREQUEST;   /* reads pending (asynchronous mode) */
         for (auto &s : streams_) { s.eos = false; s.has_ts = false; s.last_ts = 0; }
         need_restart_ = true;
         restart_gen_++;
@@ -1996,7 +2015,7 @@ public:
                                         } else {
                                             final_t->Release();
                                         }
-                                        if (stream_flags) *stream_flags |= 0x10u /* MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED */;
+                                        if (stream_flags) *stream_flags |= RF_CURRENTMEDIATYPECHANGED;
                                         mft->GetOutputStreamInfo(0, &osi);
                                     }
                                     new_t->Release();

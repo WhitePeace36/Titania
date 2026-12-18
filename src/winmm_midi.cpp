@@ -127,7 +127,7 @@ bool ring_push(uint8_t type, const void *data, uint32_t len, uint64_t when = 0)
             put(w + 4, &stamp, 8);
             if (len) put(w + EV_HDR, data, len);
             g.w.store(w + need, std::memory_order_seq_cst);
-            if (g.idle.load(std::memory_order_seq_cst)) api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(g.event);
+            if (g.idle.load(std::memory_order_seq_cst) && g.event) api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(g.event);
             return true;
         }
         /* full: a flood faster than real time (the render thread drains due events even when the
@@ -527,20 +527,27 @@ DWORD WINAPI render_thread(void *)
 MMRESULT synth_acquire()
 {
     tt::ScopedLock l(g.life);
-    if (g.users++ == 0) {
+    bool first = false;
+    { tt::ScopedLock gl(g.lock); first = (g.users++ == 0); }
+    if (first) {
         g.quit = false; g.ready = false; g.idle = false;
-        g.event = api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW")(nullptr, FALSE, FALSE, nullptr);
-        g.thread = g.event ? api<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("kernel32", "CreateThread")(nullptr, 0, render_thread, nullptr, 0, nullptr) : nullptr;
+        HANDLE ev = api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW")(nullptr, FALSE, FALSE, nullptr);
+        { tt::ScopedLock gl(g.lock); g.event = ev; }
+        g.thread = ev ? api<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("kernel32", "CreateThread")(nullptr, 0, render_thread, nullptr, 0, nullptr) : nullptr;
         if (!g.thread) { g.init_hr = E_OUTOFMEMORY; g.ready = true; }
     }
     while (!g.ready) pthread_cond_wait(&g.cv, &g.life);
     if (g.init_hr == S_OK) return MMSYSERR_NOERROR;
-    if (--g.users == 0) {
+    bool last = false;
+    { tt::ScopedLock gl(g.lock); last = (--g.users == 0); }
+    if (last) {
         tt_log("midi: no audio stream for the synthesiser (hr %#x)\n", (unsigned)g.init_hr);
         auto close_h = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
         if (g.thread) { api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(g.thread, 0xFFFFFFFF); close_h(g.thread); }
-        if (g.event) close_h(g.event);
-        g.thread = g.event = nullptr;
+        HANDLE ev;
+        { tt::ScopedLock gl(g.lock); ev = g.event; g.event = nullptr; }
+        if (ev) close_h(ev);
+        g.thread = nullptr;
         g.ready = false;
     }
     return g.init_hr == E_OUTOFMEMORY ? MMSYSERR_NOMEM : MMSYSERR_NODRIVER;
@@ -548,13 +555,22 @@ MMRESULT synth_acquire()
 void synth_release()
 {
     tt::ScopedLock l(g.life);
-    if (--g.users) return;
+    {
+        tt::ScopedLock gl(g.lock);
+        if (--g.users) return;
+    }
     g.quit = true;
-    api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(g.event);
+    HANDLE ev = g.event;
+    if (ev) api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(ev);
     api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(g.thread, 0xFFFFFFFF);   /* no timeout: never free under it */
+    {
+        tt::ScopedLock gl(g.lock);
+        g.event = nullptr;
+    }
     auto close_h = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
-    close_h(g.thread); close_h(g.event);
-    g.thread = g.event = nullptr;
+    close_h(g.thread);
+    if (ev) close_h(ev);
+    g.thread = nullptr;
     g.ready = false;
 }
 
@@ -762,7 +778,7 @@ DWORD WINAPI player(void *arg)
             continue;
         }
         MIDIHDR_ *h = s->q.front();
-        if (s->off + 12 > h->dwBytesRecorded) {   /* the header is played */
+        if (h->dwBytesRecorded < s->off || h->dwBytesRecorded - s->off < 12) {   /* the header is played */
             s->q.pop_front();
             s->off = 0;
             h->dwFlags = (h->dwFlags & ~MHDR_INQUEUE) | MHDR_DONE;
@@ -785,7 +801,7 @@ DWORD WINAPI player(void *arg)
         s->last_tick = due;
         uint64_t when = s->wall_of(due);   /* the event's own time, not the wake-up's: no player jitter */
         DWORD size = 12 + (ev & MEVT_F_LONG ? ((ev & 0xFFFFFF) + 3) & ~3u : 0), at = s->off;
-        bool whole = s->off + size <= h->dwBytesRecorded;
+        bool whole = size <= h->dwBytesRecorded - s->off;
         s->off = whole ? s->off + size : h->dwBytesRecorded;
         BYTE type = (BYTE)(ev >> 24) & ~0x40;
         if (type == MEVT_SHORTMSG) {
@@ -1047,7 +1063,7 @@ static WINAPI MMRESULT tt_midiOutLongMsg(HANDLE h, MIDIHDR_ *hdr, UINT size)
         MidiOut *o = find_locked(h);
         if (MMRESULT r = check_hdr(o, hdr, size)) return r;
         if (hdr->dwFlags & MHDR_INQUEUE) return MIDIERR_STILLPLAYING;
-        if (!hdr->lpData && hdr->dwBufferLength) return MMSYSERR_INVALPARAM;
+        if (hdr->dwBufferLength && (!hdr->lpData || !tt_mem_readable(hdr->lpData, hdr->dwBufferLength))) return MMSYSERR_INVALPARAM;
         hdr->dwFlags = (hdr->dwFlags & ~MHDR_DONE) | MHDR_INQUEUE;
         MMRESULT r = send_long(o, (const BYTE *)hdr->lpData, hdr->dwBufferLength);
         hdr->dwFlags = (hdr->dwFlags & ~MHDR_INQUEUE) | (r ? 0 : MHDR_DONE);
@@ -1096,7 +1112,7 @@ static WINAPI MMRESULT tt_midiOutSetVolume(HANDLE h, DWORD v)
     if (dev == MIDI_MAPPER) g.mapper_volume = v;   /* the mapper forwards to the synth */
     g.volume.store(v);
     /* in step with the notes around it (it takes effect at the same latency) */
-    bool ok = g.users ? ring_push(EV_VOLUME, &v, 4) : true;
+    bool ok = (g.users && g.event) ? ring_push(EV_VOLUME, &v, 4) : true;
     return ok ? MMSYSERR_NOERROR : MIDIERR_NOTREADY;
 }
 static WINAPI MMRESULT tt_midiOutGetID(HANDLE h, UINT *id)
@@ -1176,8 +1192,9 @@ static WINAPI MMRESULT tt_midiStreamOut(HANDLE h, MIDIHDR_ *hdr, UINT size)
     MidiOutUse u(h);
     MidiOut *o = u.get();
     if (!o || !o->strm) return MMSYSERR_INVALHANDLE;
-    if (!hdr || size < HDR_MIN || !hdr->lpData) return MMSYSERR_INVALPARAM;
+    if (!hdr || size < HDR_MIN || !tt_mem_writable(hdr, HDR_MIN) || !hdr->lpData) return MMSYSERR_INVALPARAM;
     if (hdr->dwBytesRecorded > hdr->dwBufferLength || hdr->dwBytesRecorded % 4) return MMSYSERR_INVALPARAM;
+    if (hdr->dwBufferLength && !tt_mem_readable(hdr->lpData, hdr->dwBufferLength)) return MMSYSERR_INVALPARAM;
     if (!(hdr->dwFlags & MHDR_PREPARED)) return MIDIERR_UNPREPARED;
     Stream *s = o->strm;
     {

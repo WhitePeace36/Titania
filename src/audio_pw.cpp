@@ -93,7 +93,30 @@ bool is_fatal_core_error(int res)
            res == -EHOSTDOWN;
 }
 
-struct LoopLock { LoopLock() { pw.p_pw_thread_loop_lock(loop); } ~LoopLock() { pw.p_pw_thread_loop_unlock(loop); } };
+void pw_loop_lock()
+{
+    tt_nosuspend_enter();
+    tt_ns_blocked++;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    pw.p_pw_thread_loop_lock(loop);
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    tt_ns_blocked--;
+}
+void pw_loop_unlock()
+{
+    pw.p_pw_thread_loop_unlock(loop);
+    tt_nosuspend_leave();
+}
+int pw_loop_timed_wait(const timespec *until)
+{
+    tt_ns_blocked++;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    int r = pw.p_pw_thread_loop_timed_wait_full(loop, until);
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    tt_ns_blocked--;
+    return r;
+}
+struct LoopLock { LoopLock() { pw_loop_lock(); } ~LoopLock() { pw_loop_unlock(); } };
 
 /* Windows speaker bits <-> SPA positions */
 const uint32_t spa_pos[18] = { SPA_AUDIO_CHANNEL_FL, SPA_AUDIO_CHANNEL_FR, SPA_AUDIO_CHANNEL_FC, SPA_AUDIO_CHANNEL_LFE, SPA_AUDIO_CHANNEL_RL,
@@ -419,7 +442,7 @@ bool roundtrip(const timespec &until)
     if (__atomic_load_n(&core_state, __ATOMIC_ACQUIRE) == CORE_DEAD) return false;
     sync_done = false;
     sync_seq = pw_core_sync(core, PW_ID_CORE, 0);
-    while (!sync_done) if (pw.p_pw_thread_loop_timed_wait_full(loop, &until) != 0) return false;
+    while (!sync_done) if (pw_loop_timed_wait(&until) != 0) return false;
     return __atomic_load_n(&core_state, __ATOMIC_ACQUIRE) != CORE_DEAD;
 }
 /* Tear down the current pw_core / registry / metadata / settings / nodes while keeping loop and
@@ -941,9 +964,9 @@ public:
         loop = pw.p_pw_thread_loop_new("titania-pw", nullptr);
         context = loop ? pw.p_pw_context_new(pw.p_pw_thread_loop_get_loop(loop), nullptr, 0) : nullptr;
         if (!context || pw.p_pw_thread_loop_start(loop) < 0) { fail = "cannot start a PipeWire client loop"; teardown(); return false; }
-        pw.p_pw_thread_loop_lock(loop);
+        pw_loop_lock();
         bool ok = connect_core_locked(&fail);
-        pw.p_pw_thread_loop_unlock(loop);
+        pw_loop_unlock();
         if (!ok) teardown();
         return ok;
     }
@@ -1036,11 +1059,11 @@ public:
         timespec until = deadline(2);   /* in all: other streams' state changes wake this wait too */
         while (r >= 0 && !s->is_invalidated() && s->state_ != PW_STREAM_STATE_PAUSED &&
                s->state_ != PW_STREAM_STATE_STREAMING && s->state_ != PW_STREAM_STATE_ERROR)
-            if (pw.p_pw_thread_loop_timed_wait_full(loop, &until) != 0) break;
+            if (pw_loop_timed_wait(&until) != 0) break;
         if (r < 0 || s->is_invalidated() || (s->state_ != PW_STREAM_STATE_PAUSED && s->state_ != PW_STREAM_STATE_STREAMING)) {
-            pw.p_pw_thread_loop_unlock(loop);
+            pw_loop_unlock();
             delete s;
-            pw.p_pw_thread_loop_lock(loop);
+            pw_loop_lock();
             return nullptr;
         }
         return s;
