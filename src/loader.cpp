@@ -7151,6 +7151,24 @@ void tt_process_attach_module(tt_module *m)
     pthread_mutex_unlock(&tt_loader_lock);
 }
 
+static constexpr size_t kPebPostProcessInitRoutine = TT_64 ? 0x230u : 0x14Cu;
+static_assert(kPebPostProcessInitRoutine == PEB_TlsExpansionBitmap - sizeof(void *),
+              "PEB.PostProcessInitRoutine sits directly before PEB.TlsExpansionBitmap");
+
+static void post_process_init_run(void *fn)
+{
+#ifdef __i386__
+    tt_call_entry_n(fn, TT_ENTRY_DLLMAIN, 0, nullptr);
+#else
+    if (void *w = ntdll_tls_thunk()) {
+        typedef void (WINAPI *post_init_wrap_t)(void *, uintptr_t, uintptr_t, uintptr_t);
+        ((post_init_wrap_t)w)(fn, 0, 0, 0);
+    } else {
+        ((void (WINAPI *)(void))fn)();
+    }
+#endif
+}
+
 void tt_process_attach_all(void)
 {
     if (tt_thread *cur = tt_current(); cur && cur->teb)
@@ -7179,9 +7197,21 @@ void tt_process_attach_all(void)
     loader_mirror_leave();
     tl_snap_top = sf.prev;
     release_snapshot(snap, rel0);
-    if (tt_peb) __atomic_fetch_and((uint32_t *)(tt_peb + PEB_CrossProcessFlags), ~PEB_CPF_INITIALIZING, __ATOMIC_ACQ_REL);
     __atomic_store_n(&processes_attached, true, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&tt_loader_lock);
+    /* Windows LdrpInitializeProcess invokes PEB->PostProcessInitRoutine outside the loader lock,
+     * without clearing the pointer, while ProcessInitializing is still set, then clears the flag. */
+    if (tt_peb) {
+        void *post_init = nullptr;
+        if (tt_peek_ptr(tt_peb + kPebPostProcessInitRoutine, &post_init) && post_init) {
+            TT_TRACE("PostProcessInitRoutine %p\n", post_init);
+            tt::AppCall app;
+            DWORD code = 0;
+            if (!tt_seh_guard(post_process_init_run, post_init, nullptr, nullptr, &code))
+                tt_log("PostProcessInitRoutine %p raised exception %08x\n", post_init, (unsigned)code);
+        }
+        __atomic_fetch_and((uint32_t *)(tt_peb + PEB_CrossProcessFlags), ~PEB_CPF_INITIALIZING, __ATOMIC_ACQ_REL);
+    }
 }
 
 void tt_thread_attach_all(tt_thread *t, DWORD reason)

@@ -4334,3 +4334,8 @@ tests/wave_1227_w24_s108_p3.c ^wave_1227_w24_s108_p3\b
 src/p3_nobuiltin_b.cpp    ^(wave_1227_w24_s108_p3|wave_1216_p3_nobuiltin_b)\b
 src/rtl_sync.cpp          ^(wave_1227_w24_s108_p3|wave_1222_w23_s105_core|sync)\b
 src/sync.cpp              ^(wave_1227_w24_s108_p3|wave_1222_w23_s105_core|sync)\b
+
+# wave_1229_peb_post_process_init: PEB->PostProcessInitRoutine invocation in tt_process_attach_all
+tests/wave_1229_peb_post_process_init.c ^wave_1229_peb_post_process_init\b
+src/loader.cpp            ^wave_1229_peb_post_process_init\b
+src/process.cpp           ^wave_1229_peb_post_process_init\b
