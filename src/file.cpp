@@ -454,7 +454,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         if (link == TT_LINK_NONE) link = TT_LINK_DANGLING;   /* removed meanwhile: as dangling, the open below decides */
         bool as_dir = link == TT_LINK_DIR;
         ULONG mtag = link != TT_LINK_PLAIN ? tt_link_mark_get(up, &ls, &as_dir) : 0;
-        if (trailing && (!existed || !S_ISDIR(st.st_mode))) {
+        if (trailing && (!existed || !S_ISDIR(st.st_mode)) && !((flags & FILE_FLAG_OPEN_REPARSE_POINT) && as_dir)) {
             free(up);
             set_file_win_err(!existed ? ERROR_PATH_NOT_FOUND : 123 /* ERROR_INVALID_NAME */);
             return INVALID_HANDLE_VALUE;
@@ -2230,6 +2230,14 @@ static WINAPI BOOL tt_GetFileInformationByHandle(HANDLE h, BY_HANDLE_FILE_INFORM
     static void *s_qif;
     if (void *fn = tt_ntdll_hooked(&s_qif, "NtQueryInformationFile")) return get_finfo_via_nt(fn, h, fi);
     tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
+    extern bool tt_pipe_is_dir(const tt_object *o);
+    if (o && tt_pipe_is_dir(o.get())) {
+        if (!fi || !tt_mem_writable(fi, sizeof(*fi))) { tt_set_last_error(fi ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER); return FALSE; }
+        memset(fi, 0, sizeof(*fi));
+        fi->dwFileAttributes = FILE_ATTRIBUTE_DIRECTORY;
+        fi->nNumberOfLinks = 1;
+        return TRUE;
+    }
     if (fd < 0) {
         if (o) {
             bool dev = o->u.file.disk || o->u.file.nsi || o->u.file.ksecdd || o->u.file.comm || o->u.file.hid || o->u.file.xusb;

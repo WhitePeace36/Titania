@@ -15,6 +15,7 @@ bool tt_ws2::unbound_slow(tt_sock *s, int fd)
     if (getsockname(fd, (sockaddr *)&ss, &l)) return true;
     bool u = ss.ss_family == AF_INET ? !((sockaddr_in *)&ss)->sin_port
            : ss.ss_family == AF_INET6 ? !((sockaddr_in6 *)&ss)->sin6_port
+           : ss.ss_family == AF_UNIX ? l <= (socklen_t)offsetof(sockaddr_un, sun_path)
            : false;
     if (!u) mark_bound(s, fd);
     return u;
@@ -819,15 +820,17 @@ static WINAPI int tt_WSAEnumNetworkEvents(SOCKET h, HANDLE ev, WSANETWORKEVENTS_
     static BOOL (WINAPI *pResetEvent)(HANDLE);
     auto reset_ev = __atomic_load_n(&pResetEvent, __ATOMIC_ACQUIRE);
     if (!reset_ev) { reset_ev = k32<BOOL (WINAPI *)(HANDLE)>("ResetEvent"); __atomic_store_n(&pResetEvent, reset_ev, __ATOMIC_RELEASE); }
+    int errs[10] = {};
     pthread_mutex_lock(&r.s->m);
     if (r.s->deferred_reenable) flush_deferred_locked(r.s);
     LONG got = r.s->ev ? r.s->recorded & r.s->mask : 0;   /* recorded events outside the mask stay for a later selection */
-    ne->lNetworkEvents = got;
     if (tt_debug > 1 && got) TT_TRACE("WSAEnumNetworkEvents(%p) -> %#x\n", (void *)h, (unsigned)got);
-    for (int i = 0; i < 10; i++) if ((got >> i) & 1) ne->iErrorCode[i] = r.s->errs[i];   /* the codes of events not reported stay as the caller left them (Windows) */
+    for (int i = 0; i < 10; i++) if ((got >> i) & 1) errs[i] = r.s->errs[i];
     __atomic_store_n(&r.s->recorded, r.s->recorded & ~got, __ATOMIC_RELAXED);
     if (ev && reset_ev) reset_ev(ev);   /* under the lock: a new event cannot slip between */
     pthread_mutex_unlock(&r.s->m);
+    ne->lNetworkEvents = got;
+    for (int i = 0; i < 10; i++) if ((got >> i) & 1) ne->iErrorCode[i] = errs[i];   /* the codes of events not reported stay as the caller left them (Windows) */
     return 0;
 }
 WINAPI HANDLE tt_ws2::tt_WSACreateEvent(void)
@@ -1227,13 +1230,14 @@ static WINAPI DWORD tt_WahDestroyHandleContextTable(void *table)
 static WINAPI WahHandleContext_ *tt_WahInsertHandleContext(void *table, WahHandleContext_ *ctx)
 {
     if (!ctx || !user_readable(ctx, sizeof *ctx)) return nullptr;
+    HANDLE key = ctx->Handle;
     WahContextTable *wt = wah_table_get(table);
     if (!wt) return nullptr;
     pthread_mutex_lock(&wt->mu);
     WahHandleContext_ *prev = nullptr;
-    auto it = wt->entries.find(ctx->Handle);
+    auto it = wt->entries.find(key);
     if (it != wt->entries.end()) { prev = it->second; it->second = ctx; }
-    else { wt->entries[ctx->Handle] = ctx; prev = ctx; }
+    else { wt->entries[key] = ctx; prev = ctx; }
     pthread_mutex_unlock(&wt->mu);
     wah_table_release(wt);
     return prev;
@@ -1254,10 +1258,11 @@ static WINAPI WahHandleContext_ *tt_WahReferenceContextByHandle(void *table, HAN
 static WINAPI DWORD tt_WahRemoveHandleContext(void *table, WahHandleContext_ *ctx)
 {
     if (!ctx || !user_readable(ctx, sizeof *ctx)) return WSAEINVAL;
+    HANDLE key = ctx->Handle;
     WahContextTable *wt = wah_table_get(table);
     if (!wt) return WSAEINVAL;
     pthread_mutex_lock(&wt->mu);
-    auto it = wt->entries.find(ctx->Handle);
+    auto it = wt->entries.find(key);
     bool removed = (it != wt->entries.end() && it->second == ctx);
     if (removed) wt->entries.erase(it);
     pthread_mutex_unlock(&wt->mu);

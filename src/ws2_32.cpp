@@ -1336,7 +1336,7 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
             op->done = (size_t)r; *st = 0;
             return 1;
         }
-        sockaddr_storage peer, local; socklen_t pl = sizeof peer, ll = sizeof local;
+        sockaddr_storage peer = {}, local = {}; socklen_t pl = sizeof peer, ll = sizeof local;
         int nfd = -1;
         DWORD need_addr = s->family == AF_INET6 ? 28u : 16u;
         bool bad_llen = op->llen && op->llen < need_addr + 16;
@@ -1377,7 +1377,10 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
         __atomic_store_n(&as->ctx_stale, true, __ATOMIC_RELAXED); as->ex_connector = false;
         as->afd_mute = 0;
         as->family = s->family; as->type = s->type; as->proto = s->proto;
-        if (s->family == AF_UNIX) un_name_inherit(as, s);   /* its local name: the listener's */
+        if (s->family == AF_UNIX) {
+            un_name_inherit(as, s);   /* its local name: the listener's */
+            if (pl <= (socklen_t)offsetof(sockaddr_un, sun_path)) { peer.ss_family = AF_UNIX; pl = (socklen_t)offsetof(sockaddr_un, sun_path) + 2; }
+        }
         put_addr_block(op->abuf + op->rlen, op->llen, &local, ll, &s->un_name);
         put_addr_block(op->abuf + op->rlen + op->llen, op->rmlen, &peer, pl);
         op->accepted = true;

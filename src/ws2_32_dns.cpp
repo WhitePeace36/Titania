@@ -1162,9 +1162,11 @@ static WINAPI int tt_GetAddrInfoExW(const WCHAR *name, const WCHAR *service, DWO
 static WINAPI int tt_GetAddrInfoExCancel(HANDLE *h)
 {
     if (!h) return 6 /* WSA_INVALID_HANDLE */;
+    HANDLE hv = nullptr;
+    if (!tt_poke_copy(&hv, h, sizeof hv)) { set_wsa(WSAEFAULT); return WSAEFAULT; }
     tt::ScopedLock l(gai_lock);
     for (gai_req *q : gai_pending)
-        if (q->id == (uintptr_t)*h) { pthread_mutex_lock(&q->m); q->cancelled = true; pthread_cond_broadcast(&q->c); pthread_mutex_unlock(&q->m); return 0; }
+        if (q->id == (uintptr_t)hv) { pthread_mutex_lock(&q->m); q->cancelled = true; pthread_cond_broadcast(&q->c); pthread_mutex_unlock(&q->m); return 0; }
     return 6 /* WSA_INVALID_HANDLE */;   /* already finished */
 }
 /* GetAddrInfoExA: synchronous only, as on Windows; ADDRINFOEXA has the same layout with char names */

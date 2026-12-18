@@ -2036,7 +2036,17 @@ static tt_object *find_open(const char *wpat)
         free(cw);
         pat = sep + 1;
     }
-    else if (sep) { *sep = 0; pat = sep + 1; snprintf(dir, sizeof dir, "%s", tmp); if (strlen(dir) == 2 && dir[1] == ':') strcat(dir, "\\"); }
+    else if (sep) {
+        *sep = 0; pat = sep + 1; snprintf(dir, sizeof dir, "%s", tmp);
+        size_t dl = strlen(dir);
+        bool pfx = dl >= 4 && (dir[0] == '\\' || dir[0] == '/') &&
+                   (((dir[1] == '\\' || dir[1] == '/') && (dir[2] == '?' || dir[2] == '.')) || (dir[1] == '?' && dir[2] == '?')) &&
+                   (dir[3] == '\\' || dir[3] == '/');
+        bool need_sep = (dl == 2 && dir[1] == ':') ||
+                        (pfx && dl == 6 && isalpha((unsigned char)dir[4]) && dir[5] == ':') ||
+                        (pfx && dl == 48 && !strncasecmp(dir + 4, "Volume{", 7) && dir[47] == '}');
+        if (need_sep && dl + 2 <= sizeof dir) strcat(dir, "\\");
+    }
     else if (isalpha((unsigned char)tmp[0]) && tmp[1] == ':') { pat = tmp + 2; snprintf(dir, sizeof dir, "%c:", tmp[0]); }
     else { pat = tmp; snprintf(dir, sizeof dir, "."); }
     char *ud = tt_win_to_unix(dir);

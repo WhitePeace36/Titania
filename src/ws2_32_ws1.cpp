@@ -1743,13 +1743,14 @@ static WINAPI int tt_WSAAdvertiseProvider(const WS_GUID *id, const void *routine
     if (!id || !routine || !user_readable(id, sizeof *id) || !user_readable(routine, sizeof(DWORD))) {
         set_wsa(WSAEINVAL); return SOCKET_ERROR;
     }
+    WS_GUID gid = *id;
     pthread_mutex_lock(&g_nspv2_mu);
     if (!g_nspv2_list) g_nspv2_list = new (std::nothrow) std::vector<AdvProvider>;
     if (!g_nspv2_list) { pthread_mutex_unlock(&g_nspv2_mu); set_wsa(ERROR_NOT_ENOUGH_MEMORY); return SOCKET_ERROR; }
     for (const auto &e : *g_nspv2_list) {
-        if (memcmp(&e.id, id, sizeof *id) == 0) { pthread_mutex_unlock(&g_nspv2_mu); set_wsa(WSAEALREADY); return SOCKET_ERROR; }
+        if (memcmp(&e.id, &gid, sizeof gid) == 0) { pthread_mutex_unlock(&g_nspv2_mu); set_wsa(WSAEALREADY); return SOCKET_ERROR; }
     }
-    g_nspv2_list->push_back({ *id, (void *)routine });
+    g_nspv2_list->push_back({ gid, (void *)routine });
     pthread_mutex_unlock(&g_nspv2_mu);
     return 0;
 }
@@ -1757,11 +1758,12 @@ static WINAPI int tt_WSAUnadvertiseProvider(const WS_GUID *id)
 {
     if (not_started()) return SOCKET_ERROR;
     if (!id || !user_readable(id, sizeof *id)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+    WS_GUID gid = *id;
     pthread_mutex_lock(&g_nspv2_mu);
     bool removed = false;
     if (g_nspv2_list) {
         for (size_t i = 0; i < g_nspv2_list->size(); i++) {
-            if (memcmp(&(*g_nspv2_list)[i].id, id, sizeof *id) == 0) {
+            if (memcmp(&(*g_nspv2_list)[i].id, &gid, sizeof gid) == 0) {
                 g_nspv2_list->erase(g_nspv2_list->begin() + (long)i);
                 removed = true;
                 break;

@@ -169,7 +169,8 @@ NTSTATUS parse_target(const uint8_t *in, ULONG inl, ULONG tag, const std::string
         return ST_OK;
     }
     bool had_nt = !w.compare(0, 4, "\\??\\");
-    if (had_nt) w.erase(0, 4);
+    bool had_win_q = tag == TAG_SYMLINK && !w.compare(0, 4, "\\\\?\\");
+    if (had_nt || had_win_q) w.erase(0, 4);
     else if (tag == TAG_MOUNT_POINT) return ST_DATA_INVALID;   /* a junction names an NT path */
     if (!strncasecmp(w.c_str(), "Volume{", 7) && w.size() >= 44 && w[43] == '}' && (w.size() == 44 || w[44] == '\\' || w[44] == '/')) {
         std::string vp = "\\\\?\\" + w + (w.size() == 44 ? "\\" : "");
@@ -185,10 +186,11 @@ NTSTATUS parse_target(const uint8_t *in, ULONG inl, ULONG tag, const std::string
         if (!u) return ST_DATA_INVALID;
         *target = u;
         free(u);
+        if (had_win_q) { *save_rt = true; *rt_flags = 0; *rt_sub = orig_sub; *rt_print = orig_print; }
         return ST_OK;
     }
-    if (tag == TAG_SYMLINK && had_nt && !w.empty()) {
-        /* Non-drive NT target (e.g. "\??\foo" from "\\?\foo"): keep exact Windows reparse data with a dangling host link. */
+    if (tag == TAG_SYMLINK && (had_nt || had_win_q) && !w.empty()) {
+        /* Non-drive NT/extended target (e.g. "\??\foo" or "\\?\foo"): keep exact Windows reparse data with a dangling host link. */
         *target = ".tt-nt-target/" + w;
         *save_rt = true; *rt_flags = 0; *rt_sub = orig_sub; *rt_print = orig_print;
         return ST_OK;

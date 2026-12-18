@@ -3597,3 +3597,12 @@ src/winmm_midi.cpp        ^(midi|wave_1148_guardpage_faults)\b
 src/winmm_wave.cpp        ^(winmm|wave_1148_guardpage_faults)\b
 src/winmm_joy.cpp         ^(winmm|wave_1148_guardpage_faults)\b
 src/winmm_mci.cpp         ^(mci|wave_1148_guardpage_faults)\b
+# wave_1150: Go 1.27.5 stdlib AF_UNIX AcceptEx, pipe dir GetFileInformationByHandle, junction/reparse/Volume GUID, ws2_32 guard-page safety
+tests/wave_1150_go_afunix_acceptex.c ^wave_1150_go_afunix_acceptex\b
+src/ws2_32.cpp            ^(sockets|sockasync|sockmsg|sockext|afd|wave_1150_go_afunix_acceptex)\b
+src/ws2_32_ext.cpp        ^(sockets|sockasync|sockmsg|sockext|afd|wave_1143_go_stdlib_os_root|wave_1150_go_afunix_acceptex)\b
+src/ws2_32_dns.cpp        ^(sockets|sockasync|sockmsg|sockext|wave_1150_go_afunix_acceptex)\b
+src/ws2_32_ws1.cpp        ^(sockets|sockasync|sockmsg|sockext|wave_1143_go_stdlib_os_root|wave_1150_go_afunix_acceptex)\b
+src/file.cpp              ^(files|wave_1032_reparse_symlink_junction|wave_1143_go_stdlib_os_root|wave_1150_go_afunix_acceptex)\b
+src/file_path.cpp         ^(files|wave_1136_llvm_openssl_curl_parity|wave_1143_go_stdlib_os_root|wave_1150_go_afunix_acceptex)\b
+src/file_reparse.cpp      ^(files|wave_1032_reparse_symlink_junction|wave_1143_go_stdlib_os_root|wave_1150_go_afunix_acceptex)\b
