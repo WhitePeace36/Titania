@@ -617,8 +617,8 @@ static void test_dnsapi_more(void)
         if (st != vt[i].st) { printf("FAIL DnsValidateName_A(\"%s\", %d) = %lu, want %lu\n", vt[i].n, vt[i].f, st, vt[i].st); fails++; }
     }
     CHECK(vA(NULL, DnsNameDomain) == ERROR_INVALID_NAME && vW(NULL, DnsNameDomain) == ERROR_INVALID_NAME);
-    CHECK(vW(L"x\x00e9.example", DnsNameDomain) == DNS_ERROR_NON_RFC_NAME);   /* non-ASCII */
-    CHECK(vU("x\xc3\xa9.example", DnsNameHostnameFull) == DNS_ERROR_NON_RFC_NAME);
+    CHECK(vW(L"x\x00e9.example", DnsNameDomain) == ERROR_SUCCESS);   /* IDN (Win11 26100) */
+    CHECK(vU("x\xc3\xa9.example", DnsNameHostnameFull) == ERROR_SUCCESS);
     char long_name[300]; memset(long_name, 'a', sizeof long_name); for (int i = 50; i < 299; i += 51) long_name[i] = '.'; long_name[299] = 0;
     CHECK(vA(long_name, DnsNameDomain) == ERROR_INVALID_NAME);   /* over 255 characters */
     /* DnsNameCompare: case-insensitive, trailing dots ignored */

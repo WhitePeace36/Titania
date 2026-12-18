@@ -41,7 +41,8 @@
 
 typedef struct { ULONG_PTR Internal, InternalHigh; union { struct { DWORD Offset, OffsetHigh; }; void *Pointer; }; HANDLE hEvent; } OVERLAPPED_;
 typedef void (WINAPI *completion_t)(DWORD, DWORD, void *);
-constexpr DWORD ST_PENDING = 0x103, ST_CANCELLED = 0xC0000120, ST_END_OF_FILE = 0xC0000011;
+constexpr DWORD ST_PENDING = 0x103, ST_CANCELLED = 0xC0000120, ST_END_OF_FILE = 0xC0000011, ST_PIPE_BROKEN = 0xC000014B;
+constexpr uint8_t TT_PORT_IO_CLOSED = 8u;   /* bit 3 of tt_object::port_flags: set by tt_io_last_close */
 
 void *tt_uring_reaper(void *);
 void tt_cancel_finishing(bool begin);   /* iocp.cpp */
@@ -450,11 +451,16 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
     submit_res sr;
     {
         tt::ScopedLock l(lock);
-        x->id = alloc_op_id_locked();
-        pending.emplace(x->id, x);
-        sr = submit_locked(write ? IORING_OP_WRITE : IORING_OP_READ, fd, (uint64_t)(uintptr_t)((char *)buf + got),
-                           part(n - got, got == 0), off + got, x->id, 0, x);
-        if (sr != SUBMIT_OK) erase_pending_locked(x);
+        if ((__atomic_load_n(&o->port_flags, __ATOMIC_SEQ_CST) & TT_PORT_IO_CLOSED) ||
+            __atomic_load_n(&o->handles, __ATOMIC_ACQUIRE) <= 0) {
+            sr = SUBMIT_CANCELLED;
+        } else {
+            x->id = alloc_op_id_locked();
+            pending.emplace(x->id, x);
+            sr = submit_locked(write ? IORING_OP_WRITE : IORING_OP_READ, fd, (uint64_t)(uintptr_t)((char *)buf + got),
+                               part(n - got, got == 0), off + got, x->id, 0, x);
+            if (sr != SUBMIT_OK) erase_pending_locked(x);
+        }
     }
     if (sr == SUBMIT_CANCELLED) {
         finish(x, ST_CANCELLED, x->got);
@@ -495,11 +501,18 @@ bool tt_uring_poll(HANDLE h, tt_object *o, void *ovp, int fd, short events, comp
     submit_res sr;
     {
         tt::ScopedLock l(lock);
-        x->id = alloc_op_id_locked();
-        pending.emplace(x->id, x);
-        sr = submit_locked(IORING_OP_POLL_ADD, fd, 0, 0, 0, x->id, (unsigned)events, x);
-        if (sr != SUBMIT_OK) erase_pending_locked(x);
-        if (sr == SUBMIT_CANCELLED) tt_cancel_finishing(true);   /* cancelled during the SQ-full backoff: cancel_wait waits for it */
+        if ((__atomic_load_n(&o->port_flags, __ATOMIC_SEQ_CST) & TT_PORT_IO_CLOSED) ||
+            __atomic_load_n(&o->handles, __ATOMIC_ACQUIRE) <= 0) {
+            __atomic_store_n(&x->cancel_status, (o->type == TT_OBJ_FILE && o->u.file.pipe) ? ST_PIPE_BROKEN : ST_CANCELLED, __ATOMIC_RELAXED);
+            sr = SUBMIT_CANCELLED;
+            tt_cancel_finishing(true);
+        } else {
+            x->id = alloc_op_id_locked();
+            pending.emplace(x->id, x);
+            sr = submit_locked(IORING_OP_POLL_ADD, fd, 0, 0, 0, x->id, (unsigned)events, x);
+            if (sr != SUBMIT_OK) erase_pending_locked(x);
+            if (sr == SUBMIT_CANCELLED) tt_cancel_finishing(true);   /* cancelled during the SQ-full backoff: cancel_wait waits for it */
+        }
     }
     if (sr == SUBMIT_CANCELLED) {
         finish(x, __atomic_load_n(&x->cancel_status, __ATOMIC_RELAXED), 0);
@@ -510,9 +523,8 @@ bool tt_uring_poll(HANDLE h, tt_object *o, void *ovp, int fd, short events, comp
     }
     if (sr == SUBMIT_ERR) {
         if (__builtin_expect(tt_debug >= 2, 0))
-            TT_TRACE("uring: poll submit failed fd=%d -> STATUS_INSUFFICIENT_RESOURCES\n", fd);
-        __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, __ATOMIC_SEQ_CST);
-        tt_ov_wake_if_needed(ov);
+            TT_TRACE("uring: poll submit failed fd=%d -> fallback worker\n", fd);
+        /* Leave ov untouched at ST_PENDING for the caller's fallback worker (avoids premature completion UAF) */
         tt_object_release(o); delete x;
         return false;
     }

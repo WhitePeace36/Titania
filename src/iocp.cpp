@@ -131,9 +131,11 @@ bool tt_ov_wait_event(void *ovp)
     return true;
 }
 
-/* Cached fd kind in o->u.file.waits bits 5..6 (bits 0..1: sync_waits, bit 2: NO_NOWAIT, bits 3..4: seekable). */
+/* Cached fd kind in o->u.file.waits bits 5..6 (bits 0..1: sync_waits, bit 2: NO_NOWAIT, bits 3..4: seekable, bit 7: O_NONBLOCK kept). */
 enum { FD_KIND_SHIFT = 5, FD_KIND_MASK = 3u << FD_KIND_SHIFT,
-       FD_KIND_SOCK = 1u << FD_KIND_SHIFT, FD_KIND_OTHER = 2u << FD_KIND_SHIFT };
+       FD_KIND_SOCK = 1u << FD_KIND_SHIFT, FD_KIND_OTHER = 2u << FD_KIND_SHIFT,
+       FD_NONBLOCK_SET = 0x80u };
+constexpr uint8_t TT_PORT_IO_CLOSED = 8u;   /* bit 3 of tt_object::port_flags: set by tt_io_last_close */
 static inline bool fd_is_socket(tt_object *o, int fd)
 {
     if (o->type == TT_OBJ_SOCKET) return true;
@@ -707,7 +709,6 @@ static WINAPI BOOL tt_SetFileCompletionNotificationModes(HANDLE h, UCHAR flags)
 
 extern bool tt_pipe_nb_transfer(tt_object *o, int fd, void *buf, DWORD n, bool write, DWORD *status, DWORD *bytes);
 extern void tt_pipe_accept_done(tt_object *o, int fd);
-extern void tt_pipe_accepted(tt_object *o);
 extern void tt_pipe_transfer_pends(tt_object *o);
 extern void tt_pipe_transfer_done(tt_object *o);
 extern int tt_pipe_fd_acquire(tt_object *o);
@@ -753,12 +754,12 @@ bool transfer(int fd, pending *p, DWORD *status, DWORD *bytes)
     *status = 0; *bytes = (DWORD)r;
     return true;
 }
-/* A transfer that never blocks, whatever the fd's mode. Sockets (named pipes) use MSG_DONTWAIT.
- * Other fds toggle O_NONBLOCK, which lives in the shared file description, under one lock (bug: two
- * workers on one pipe toggled it unlocked, so one restored blocking mode while the other was about
- * to read: that read blocked in read() with the data gone to the first, never saw its cancel
- * eventfd, and a cancelled read never completed) */
-pthread_mutex_t nb_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Sharded O_NONBLOCK toggle locks for non-overlapped/stdio fds lacking RWF_NOWAIT; overlapped fds
+ * (> 2) keep O_NONBLOCK persistently (FD_NONBLOCK_SET) so the io_uring reaper does zero locks/fcntls. */
+struct alignas(64) nb_lock_bucket { pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER; };
+nb_lock_bucket nb_locks[64];
+/* Map stdio fds (<= 2, which share one terminal open file description) to shared bucket 0 */
+inline pthread_mutex_t &nb_lock_for(int fd) { return nb_locks[fd <= 2 ? 0u : (1u + ((unsigned)fd % 63u))].m; }
 bool nb_transfer(int fd, pending *p, DWORD *status, DWORD *bytes)
 {
     /* named pipe ends: messages, partial message reads (STATUS_BUFFER_OVERFLOW), disconnects (pipe.cpp) */
@@ -790,8 +791,21 @@ bool nb_transfer(int fd, pending *p, DWORD *status, DWORD *bytes)
         if (errno != EOPNOTSUPP && errno != EINVAL && errno != ENOSYS) { *status = errno_status(errno); *bytes = 0; return true; }
         __atomic_or_fetch(&p->o->u.file.waits, tt::SyncIo::NO_NOWAIT, __ATOMIC_RELAXED);
     }
-    tt::ScopedLock l(nb_lock);
-    int fl = fcntl(fd, F_GETFL); bool nb = fl & O_NONBLOCK;
+    if (p->o->type == TT_OBJ_FILE && p->o->u.file.overlapped && p->o->u.file.fd > 2) {
+        if (!(__atomic_load_n(&p->o->u.file.waits, __ATOMIC_ACQUIRE) & FD_NONBLOCK_SET)) {
+            tt::ScopedLock l(nb_lock_for(p->o->u.file.fd));
+            if (!(__atomic_load_n(&p->o->u.file.waits, __ATOMIC_RELAXED) & FD_NONBLOCK_SET)) {
+                int fl = fcntl(fd, F_GETFL);
+                if (fl >= 0 && ((fl & O_NONBLOCK) || !fcntl(fd, F_SETFL, fl | O_NONBLOCK)))
+                    __atomic_or_fetch(&p->o->u.file.waits, FD_NONBLOCK_SET, __ATOMIC_RELEASE);
+            }
+        }
+        if (__atomic_load_n(&p->o->u.file.waits, __ATOMIC_ACQUIRE) & FD_NONBLOCK_SET)
+            return transfer(fd, p, status, bytes);
+    }
+    int lfd = p->o->type == TT_OBJ_FILE && p->o->u.file.fd >= 0 ? p->o->u.file.fd : fd;
+    tt::ScopedLock l(nb_lock_for(lfd));
+    int fl = fcntl(fd, F_GETFL); bool nb = fl < 0 || (fl & O_NONBLOCK);
     if (!nb) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
     bool done = transfer(fd, p, status, bytes);
     if (!nb) fcntl(fd, F_SETFL, fl);
@@ -806,7 +820,7 @@ DWORD accept_client(pending *p)
         if (poll(pf, 2, -1) < 0) { if (errno == EINTR) continue; return 0xC0000185; }
         if (pf[1].revents) return __atomic_load_n(&p->cancel_status, __ATOMIC_ACQUIRE);
         int c = accept4(p->listen_fd, NULL, NULL, SOCK_CLOEXEC);
-        if (c >= 0) { p->accepted = c; tt_pipe_accepted(p->o); return 0; }
+        if (c >= 0) { p->accepted = c; return 0; }
         if (errno != EAGAIN && errno != EINTR && errno != ECONNABORTED) return 0xC0000185;
     }
 }
@@ -832,7 +846,7 @@ bool uring_ready(void *ctx, int revents, DWORD *status, DWORD *bytes)
     pending *p = (pending *)ctx;
     if (p->listen_fd >= 0) {
         int c = accept4(p->listen_fd, NULL, NULL, SOCK_CLOEXEC);
-        if (c >= 0) { p->accepted = c; tt_pipe_accepted(p->o); *status = 0; *bytes = 0; return true; }
+        if (c >= 0) { p->accepted = c; *status = 0; *bytes = 0; return true; }
         if (errno == EAGAIN || errno == EINTR || errno == ECONNABORTED) return false;
         *status = 0xC0000185; return true;
     }
@@ -990,7 +1004,25 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
     __atomic_store_n(&ov->InternalHigh, (ULONG_PTR)0, __ATOMIC_RELAXED);
     __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
-    { tt::ScopedLock l(pend_lock); pend.push_back(p); }
+    bool closed;
+    {
+        tt::ScopedLock l(pend_lock);
+        closed = (__atomic_load_n(&o->port_flags, __ATOMIC_SEQ_CST) & TT_PORT_IO_CLOSED) != 0 ||
+                 __atomic_load_n(&o->handles, __ATOMIC_ACQUIRE) <= 0;
+        if (!closed) pend.push_back(p);
+        else tt_cancel_finishing(true);
+    }
+    if (closed) {
+        complete_pending(p, is_pipe ? ST_PIPE_BROKEN : ST_CANCELLED, 0);
+        transfer_done(o);
+        if (p->pipe_rd_pend) tt_pipe_read_pend_end(o);
+        close(p->cancel); close(p->fd);
+        tt_cancel_finishing(false);
+        tt_object_release(o); delete p;
+        if (done) *done = 0;
+        tt_set_last_error(997 /* ERROR_IO_PENDING */);
+        return -1;
+    }
     pthread_t th; pthread_attr_t a; pthread_attr_init(&a);
     pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 64 << 10);
     int pt_rc = pthread_create(&th, &a, worker, p);
@@ -1035,7 +1067,22 @@ extern "C++" bool tt_async_accept(HANDLE h, tt_object *o, void *ovp, int listen_
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
     __atomic_store_n(&ov->InternalHigh, (ULONG_PTR)0, __ATOMIC_RELAXED);
     __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
-    { tt::ScopedLock l(pend_lock); pend.push_back(p); }
+    bool closed;
+    {
+        tt::ScopedLock l(pend_lock);
+        closed = (__atomic_load_n(&o->port_flags, __ATOMIC_SEQ_CST) & TT_PORT_IO_CLOSED) != 0 ||
+                 __atomic_load_n(&o->handles, __ATOMIC_ACQUIRE) <= 0;
+        if (!closed) pend.push_back(p);
+        else tt_cancel_finishing(true);
+    }
+    if (closed) {
+        complete_pending(p, (o->type == TT_OBJ_FILE && o->u.file.pipe) ? ST_PIPE_BROKEN : ST_CANCELLED, 0);
+        tt_pipe_accept_done(o, -1);
+        close(p->cancel);
+        tt_cancel_finishing(false);
+        tt_object_release(o); delete p;
+        return true;
+    }
     pthread_t th; pthread_attr_t a; pthread_attr_init(&a);
     pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 64 << 10);
     int pt_rc = pthread_create(&th, &a, worker, p);
@@ -1130,6 +1177,7 @@ extern void tt_pipe_last_close(tt_object *o);
  * A synchronous ReadDirectoryChangesW ends too (Windows' CloseHandle would wait for it: see tt_dirwatch_cancel). */
 void tt_io_last_close(tt_object *o)
 {
+    __atomic_or_fetch(&o->port_flags, TT_PORT_IO_CLOSED, __ATOMIC_SEQ_CST);
     bool pipe = o->type == TT_OBJ_FILE && o->u.file.pipe;
     DWORD st = pipe ? ST_PIPE_BROKEN : ST_CANCELLED;
     bool any = cancel_matching(o, NULL, NULL, st);
@@ -1269,6 +1317,20 @@ static bool fd_blocks(int fd) { int fl = fcntl(fd, F_GETFL); return fl < 0 || !(
 /* RWF_NOWAIT first: no syscall more than a plain read when data is there. Not for regular files, where it may
  * return less than is in the file (only what the page cache holds). Terminals refuse it (EOPNOTSUPP), remembered
  * in *hint: they poll (a ready ppoll returns at once), then read. */
+/* Non-blocking single read/write for NO_NOWAIT fds (pipes/FIFOs/terminals) after poll() reports
+ * readiness: avoids blocking inside ::read/::write while SIG_IOWAKE is masked (CancelSynchronousIo). */
+static ssize_t sio_nb_rw(int fd, void *buf, size_t n, bool write)
+{
+    tt::ScopedLock l(nb_lock_for(fd));
+    int fl = fcntl(fd, F_GETFL);
+    bool nb = fl < 0 || (fl & O_NONBLOCK);
+    if (!nb) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    ssize_t r = write ? ::write(fd, buf, n) : ::read(fd, buf, n);
+    int e = errno;
+    if (!nb) fcntl(fd, F_SETFL, fl);
+    errno = e;
+    return r;
+}
 ssize_t tt::SyncIo::read(int fd, void *buf, size_t n, uint8_t *hint)
 {
     bool nowait = !hint || !(__atomic_load_n(hint, __ATOMIC_RELAXED) & NO_NOWAIT);
@@ -1278,12 +1340,14 @@ ssize_t tt::SyncIo::read(int fd, void *buf, size_t n, uint8_t *hint)
         else {
             pollfd pf = { fd, POLLIN, 0 };
             if (poll(&pf, 1, -1) < 0) return -1;
-            r = ::read(fd, buf, n);
+            r = sio_nb_rw(fd, buf, n, false);
         }
         if (r >= 0) return r;
         if (errno == EINTR) continue;
-        if (errno == EAGAIN && !nowait) continue;   /* ready, but another reader drained it first (O_NONBLOCK): poll again */
-        if (errno == EOPNOTSUPP && nowait) { nowait = false; if (hint) __atomic_or_fetch(hint, NO_NOWAIT, __ATOMIC_RELAXED); continue; }
+        if (errno == EAGAIN && !nowait) continue;   /* ready, but another reader drained it first: poll again */
+        if ((errno == EOPNOTSUPP || errno == EINVAL || errno == ENOSYS) && nowait) {
+            nowait = false; if (hint) __atomic_or_fetch(hint, NO_NOWAIT, __ATOMIC_RELAXED); continue;
+        }
         if (errno != EAGAIN || !nowait || !fd_blocks(fd)) return -1;
         pollfd pf = { fd, POLLIN, 0 };
         if (poll(&pf, 1, -1) < 0) return -1;
@@ -1299,11 +1363,14 @@ ssize_t tt::SyncIo::write(int fd, const void *buf, size_t n, uint8_t *hint)
         else {
             pollfd pf = { fd, POLLOUT, 0 };
             if (poll(&pf, 1, -1) < 0) return errno == ECANCELED || !done ? -1 : (ssize_t)done;
-            r = ::write(fd, (const char *)buf + done, n - done);
+            r = sio_nb_rw(fd, (char *)buf + done, n - done, true);
         }
         if (r >= 0) { done += (size_t)r; if (done >= n) return (ssize_t)done; continue; }
         if (errno == EINTR) continue;
-        if (errno == EOPNOTSUPP && nowait) { nowait = false; if (hint) __atomic_or_fetch(hint, NO_NOWAIT, __ATOMIC_RELAXED); continue; }
+        if (errno == EAGAIN && !nowait) continue;   /* ready, but another writer filled it: poll again */
+        if ((errno == EOPNOTSUPP || errno == EINVAL || errno == ENOSYS) && nowait) {
+            nowait = false; if (hint) __atomic_or_fetch(hint, NO_NOWAIT, __ATOMIC_RELAXED); continue;
+        }
         if (errno != EAGAIN || !nowait || !fd_blocks(fd)) return done ? (ssize_t)done : -1;
         pollfd pf = { fd, POLLOUT, 0 };
         if (poll(&pf, 1, -1) < 0) return errno == ECANCELED || !done ? -1 : (ssize_t)done;   /* cancelled after a part: aborted (the part stays written) */

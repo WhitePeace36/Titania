@@ -3717,3 +3717,8 @@ src/shell32_fs.cpp        ^(p3_shell_443|p3_shell32_444|wave_1157_p1_shell_ole_e
 src/ole32_ext.cpp         ^(ole_wave1_573|storage|wave_1157_p1_shell_ole_exports)\b
 src/comctl32.cpp          ^(comctl32|comctl32_conf_602|wave_1157_p1_shell_ole_exports)\b
 src/dwmapi_ext.cpp        ^(dwm|user32_dwm_band_556|wave_1157_p1_shell_ole_exports)\b
+src/pipe.cpp              ^(pipe|wave_851|wave_1154_anticheat_seh_ldr_vm_sec|wave_1161_netio_pipe_iocp_uring)\b
+src/iocp.cpp              ^(iocp|pipe|wave_1161_netio_pipe_iocp_uring)\b
+src/uring.cpp             ^(iocp|pipe|files|wave_1161_netio_pipe_iocp_uring)\b
+src/ntdll_sysinfo.cpp     ^(ntdll|procscope_581|wave_1161_netio_pipe_iocp_uring)\b
+tests/wave_1161_netio_pipe_iocp_uring.c ^wave_1161_netio_pipe_iocp_uring\b

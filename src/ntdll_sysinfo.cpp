@@ -320,11 +320,9 @@ NTSTATUS process_id_info(void *buf, ULONG len, ULONG *ret)
     PII pi;
     memcpy(&pi, buf, sizeof pi);
     if (pi.ImageName.Length != 0) return ST_INVALID_PARAMETER;
-    if (ret) memcpy(ret, &sz, sizeof sz);
     DWORD pid = (DWORD)(ULONG_PTR)pi.ProcessId;
-    if (tt_system_process(pid)) {   /* System has no image file: success, empty name (Idle, pid 0: INVALID_CID) */
-        pi.ImageName = UNICODE_STRING{};
-        memcpy(buf, &pi, sizeof pi);
+    if (tt_system_process(pid)) {   /* System has no image file: success, empty name, MaximumLength/Buffer preserved */
+        if (ret) memcpy(ret, &sz, sizeof sz);
         return ST_SUCCESS;
     }
     std::u16string img;
@@ -332,6 +330,7 @@ NTSTATUS process_id_info(void *buf, ULONG len, ULONG *ret)
         img = (const char16_t *)w;
         free(w);
     } else if (pid != (DWORD)getpid()) {
+        if (ret) memcpy(ret, &sz, sizeof sz);
         return ST_INVALID_CID;
     }
     img = nt_image_name(img);
@@ -341,14 +340,16 @@ NTSTATUS process_id_info(void *buf, ULONG len, ULONG *ret)
         pi.ImageName.MaximumLength = need;
         memcpy(buf, &pi, sizeof pi);
 #endif
+        if (ret) memcpy(ret, &sz, sizeof sz);
         return ST_INFO_LENGTH_MISMATCH;
     }
-    pi.ImageName.Length = (USHORT)(need - 2);
-    pi.ImageName.MaximumLength = need;
-    memcpy(buf, &pi, sizeof pi);
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(pi.ImageName.Buffer, need, &pst)) return pst;
     memcpy(pi.ImageName.Buffer, img.c_str(), need);
+    pi.ImageName.Length = (USHORT)(need - 2);
+    /* Win11 26100 preserves caller's ImageName.MaximumLength on success */
+    memcpy(buf, &pi, sizeof pi);
+    if (ret) memcpy(ret, &sz, sizeof sz);
     return ST_SUCCESS;
 }
 
