@@ -4349,3 +4349,9 @@ src/nls.cpp               ^(wave_1230_heap_peb_antidebug|process)\b
 src/kuser.cpp             ^(wave_1230_heap_peb_antidebug)\b
 src/gdi.cpp               ^(wave_1230_heap_peb_antidebug|gdi)\b
 src/gdi_ext.cpp           ^(wave_1230_heap_peb_antidebug|gdi)\b
+
+# wave_1228: AoE IV #UD VEH flood perf & per-ExceptionCode log burst cap
+tests/wave_1228_aoe4_veh_flood_perf.c ^wave_1228_aoe4_veh_flood_perf\b
+src/seh_diag.h            ^(wave_1228_aoe4_veh_flood_perf|wave_1047_aoe3de_bcast_seh|seh|seh32|seh_parity_577)\b
+src/seh.cpp               ^(wave_1228_aoe4_veh_flood_perf|wave_1219_peb_crossproc_teb_flags|wave_1047_aoe3de_bcast_seh|seh_parity_577|seh_noaccess_unwind_509|wave_1006_trap_seh)\b
+src/seh32.cpp             ^(wave_1228_aoe4_veh_flood_perf|wave_1219_peb_crossproc_teb_flags|wave_1047_aoe3de_bcast_seh|seh_parity_577|seh_noaccess_unwind_509|wave_1006_trap_seh)\b

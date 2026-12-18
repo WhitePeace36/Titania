@@ -296,14 +296,19 @@ static inline void tt_seh_log_delphi(const EXCEPTION_RECORD *rec)
 }
 
 /* A crash handler that retries the faulting code raises the same exception forever (191 MB of log), an anti-tamper
- * ring cycles through several #UD sites (aoe3de_s.exe: 9 sites, 95 MB in 16 s): per thread, the last TT_EXC_SLOTS
- * exceptions (code and address) are counted; each is logged TT_EXC_SHOWN times, then only as a count at powers of two,
- * and in all once it goes quiet for a second or leaves the table (the least recently seen goes). The dispatch and
- * unwind walk lines of a suppressed repeat go too (tt_exc_suppressed; bug: 85 MB of "p1"/"p2" lines). */
-enum { TT_EXC_SHOWN = 8, TT_EXC_SLOTS = 16 };
+ * ring cycles through several #UD sites (aoe3de_s.exe: 9 sites, 95 MB in 16 s; RelicCardinal.exe: 3,075 sites,
+ * 795 MB): per thread, the last TT_EXC_SLOTS exceptions (code and address) are counted, and each ExceptionCode is
+ * also burst-capped at TT_EXC_CODE_SHOWN logs per quiet second across all sites. Each site is logged TT_EXC_SHOWN
+ * times, then only as a count at powers of two, and in all once it goes quiet for a second or leaves the table (the
+ * least recently seen goes); once a code hits TT_EXC_CODE_SHOWN in a second across multiple sites, further dispatches
+ * of that code emit only power-of-two summaries and a flush total. The dispatch and unwind walk lines of a suppressed
+ * repeat go too (tt_exc_suppressed; bug: 85 MB of "p1"/"p2" lines). */
+enum { TT_EXC_SHOWN = 8, TT_EXC_SLOTS = 64, TT_EXC_CODE_SHOWN = 32, TT_EXC_CODE_SLOTS = 8 };
 static constexpr uint64_t TT_EXC_QUIET_NS = 1000000000;
-struct tt_exc_seen_t { DWORD code; void *addr; uint64_t repeats, last_ns; };   /* last_ns 0: free */
+struct tt_exc_seen_t { DWORD code; void *addr; uint64_t repeats, last_ns; };       /* last_ns 0: free */
+struct tt_exc_code_t { DWORD code; uint64_t count, suppressed, last_ns; };         /* last_ns 0: free */
 inline thread_local tt_exc_seen_t tt_exc_seen[TT_EXC_SLOTS];   /* (zero-initialised: no TLS init guard, signal-handler safe) */
+inline thread_local tt_exc_code_t tt_exc_code[TT_EXC_CODE_SLOTS];
 inline uint64_t tt_exc_now_ns()
 {
     timespec t; clock_gettime(CLOCK_MONOTONIC_COARSE, &t);
@@ -315,6 +320,12 @@ inline tt_exc_seen_t *tt_exc_find(const EXCEPTION_RECORD *rec)
         if (e.last_ns && e.code == rec->ExceptionCode && e.addr == rec->ExceptionAddress) return &e;
     return nullptr;
 }
+inline tt_exc_code_t *tt_exc_find_code(DWORD code)
+{
+    for (tt_exc_code_t &c : tt_exc_code)
+        if (c.last_ns && c.code == code) return &c;
+    return nullptr;
+}
 inline bool tt_exc_log_this(const EXCEPTION_RECORD *rec)
 {
     uint64_t now = tt_exc_now_ns();
@@ -322,26 +333,62 @@ inline bool tt_exc_log_this(const EXCEPTION_RECORD *rec)
     if (e && now - e->last_ns < TT_EXC_QUIET_NS) {
         e->last_ns = now;
         uint64_t n = ++e->repeats;
-        if (n < TT_EXC_SHOWN) return true;
-        if (!(n & (n - 1)))
-            tt_log("exception %#x at %p repeated %llu times (identical lines suppressed)\n", e->code, e->addr, (unsigned long long)n);
-        return false;
+        if (n >= TT_EXC_SHOWN) {
+            if (!(n & (n - 1)))
+                tt_log("exception %#x at %p repeated %llu times (identical lines suppressed)\n", e->code, e->addr, (unsigned long long)n);
+            return false;
+        }
     }
-    if (!e) {   /* a free slot, else the least recently seen */
-        e = &tt_exc_seen[0];
-        for (tt_exc_seen_t &c : tt_exc_seen) if (c.last_ns < e->last_ns) e = &c;
+    tt_exc_code_t *c = tt_exc_find_code(rec->ExceptionCode);
+    if (c && now - c->last_ns < TT_EXC_QUIET_NS) {
+        c->last_ns = now;
+        if (c->count >= TT_EXC_CODE_SHOWN) {
+            uint64_t s = ++c->suppressed;
+            if (!(s & (s - 1)))
+                tt_log("exception %#x repeated %llu times across multiple sites (suppressed)\n", c->code, (unsigned long long)s);
+            return false;
+        }
+        c->count++;
+    } else {
+        if (!c) {   /* a free slot, else the least recently seen */
+            c = &tt_exc_code[0];
+            for (tt_exc_code_t &x : tt_exc_code) if (x.last_ns < c->last_ns) c = &x;
+        }
+        if (c->suppressed)
+            tt_log("exception %#x repeated %llu times across multiple sites in all\n", c->code, (unsigned long long)c->suppressed);
+        *c = { rec->ExceptionCode, 1, 0, now };
     }
-    if (e->repeats >= TT_EXC_SHOWN)
-        tt_log("exception %#x at %p repeated %llu times in all\n", e->code, e->addr, (unsigned long long)e->repeats);
-    *e = { rec->ExceptionCode, rec->ExceptionAddress, 0, now };
+    if (!e || now - e->last_ns >= TT_EXC_QUIET_NS) {
+        if (!e) {   /* a free slot, else the least recently seen */
+            e = &tt_exc_seen[0];
+            for (tt_exc_seen_t &x : tt_exc_seen) if (x.last_ns < e->last_ns) e = &x;
+        }
+        if (e->repeats >= TT_EXC_SHOWN)
+            tt_log("exception %#x at %p repeated %llu times in all\n", e->code, e->addr, (unsigned long long)e->repeats);
+        *e = { rec->ExceptionCode, rec->ExceptionAddress, 0, now };
+    }
     return true;
 }
 /* ahead = 1: asked before tt_exc_log_this counts this exception (a fault handler's own lines) */
 inline bool tt_exc_suppressed(const EXCEPTION_RECORD *rec, unsigned ahead = 0)
 {
-    const tt_exc_seen_t *e = rec ? tt_exc_find(rec) : nullptr;
-    if (!e || e->repeats + ahead < TT_EXC_SHOWN) return false;
-    return !ahead || tt_exc_now_ns() - e->last_ns < TT_EXC_QUIET_NS;   /* after a quiet second it is shown again */
+    if (!rec) return false;
+    uint64_t now = 0;
+    if (const tt_exc_seen_t *e = tt_exc_find(rec)) {
+        if (e->repeats + ahead >= TT_EXC_SHOWN) {
+            if (!ahead) return true;
+            now = tt_exc_now_ns();
+            if (now - e->last_ns < TT_EXC_QUIET_NS) return true;
+        }
+    }
+    if (const tt_exc_code_t *c = tt_exc_find_code(rec->ExceptionCode)) {
+        if (c->count >= TT_EXC_CODE_SHOWN) {
+            if (!ahead) return c->suppressed != 0;
+            if (!now) now = tt_exc_now_ns();
+            if (now - c->last_ns < TT_EXC_QUIET_NS) return true;
+        }
+    }
+    return false;
 }
 inline void tt_exc_flush(void)
 {
@@ -350,6 +397,13 @@ inline void tt_exc_flush(void)
             tt_log("exception %#x at %p repeated %llu times in all\n", e.code, e.addr, (unsigned long long)e.repeats);
         e.repeats = 0;
         e.last_ns = 0;
+    }
+    for (tt_exc_code_t &c : tt_exc_code) {
+        if (c.last_ns && c.suppressed)
+            tt_log("exception %#x repeated %llu times across multiple sites in all\n", c.code, (unsigned long long)c.suppressed);
+        c.count = 0;
+        c.suppressed = 0;
+        c.last_ns = 0;
     }
 }
 

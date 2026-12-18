@@ -76,11 +76,12 @@ struct veh {
     veh_fn func;            /* EncodePointer(fn) */
     ULONG_PTR refs;
     uint64_t id;
+    uint8_t removed;
 };
-static veh veh_list = { &veh_list, &veh_list, NULL, NULL, NULL, 0, 0 };
-static veh vch_list = { &vch_list, &vch_list, NULL, NULL, NULL, 0, 0 };
+static veh veh_list = { &veh_list, &veh_list, NULL, NULL, NULL, 0, 0, 0 };
+static veh vch_list = { &vch_list, &vch_list, NULL, NULL, NULL, 0, 0, 0 };
 static uint64_t veh_next_id;
-static pthread_mutex_t veh_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_rwlock_t veh_lock = PTHREAD_RWLOCK_INITIALIZER;
 static veh_fn top_filter;
 
 static void veh_unlink_locked(veh *head, veh *v)
@@ -93,18 +94,23 @@ static void veh_unlink_locked(veh *head, veh *v)
 }
 static void veh_drop_ref(veh *head, veh *target, uint64_t id)
 {
+    ULONG_PTR cur = __atomic_load_n(&target->refs, __ATOMIC_ACQUIRE);
+    while (cur > 1) {
+        if (__atomic_compare_exchange_n(&target->refs, &cur, cur - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return;
+    }
     veh *to_free = NULL;
-    pthread_mutex_lock(&veh_lock);
+    pthread_rwlock_wrlock(&veh_lock);
     for (veh *v = head->flink; v != head; v = v->flink) {
         if (v == target && v->id == id) {
-            if (v->refs && --v->refs == 0) {
+            if (__atomic_load_n(&v->refs, __ATOMIC_RELAXED) && __atomic_sub_fetch(&v->refs, 1, __ATOMIC_ACQ_REL) == 0) {
                 veh_unlink_locked(head, v);
                 to_free = v;
             }
             break;
         }
     }
-    pthread_mutex_unlock(&veh_lock);
+    pthread_rwlock_unlock(&veh_lock);
     if (to_free) free(to_free);
 }
 struct veh_call_frame { uintptr_t sp; veh *head; veh *v; uint64_t id; };
@@ -124,7 +130,7 @@ static void *add_veh(veh *head, ULONG first, veh_fn fn)
     v->count = &v->refs;
     v->func = (veh_fn)tt_encode_pointer((void *)fn);
     v->refs = 1;
-    pthread_mutex_lock(&veh_lock);
+    pthread_rwlock_wrlock(&veh_lock);
     v->id = ++veh_next_id;
     if (first) {
         v->flink = head->flink;
@@ -139,25 +145,30 @@ static void *add_veh(veh *head, ULONG first, veh_fn fn)
         else v->blink->flink = v;
     }
     if (tt_peb) __atomic_fetch_or((uint32_t *)(tt_peb + PEB_CrossProcessFlags), head == &veh_list ? PEB_CPF_USING_VEH : PEB_CPF_USING_VCH, __ATOMIC_RELEASE);
-    pthread_mutex_unlock(&veh_lock);
+    pthread_rwlock_unlock(&veh_lock);
     return v;
 }
 static ULONG remove_veh(veh *head, void *h)
 {
     if (!h) return 0;
     veh *to_free = NULL;
-    pthread_mutex_lock(&veh_lock);
+    pthread_rwlock_wrlock(&veh_lock);
     for (veh *v = head->flink; v != head; v = v->flink)
         if (v == h) {
-            if (v->refs && --v->refs == 0) {
+            if (v->removed) {
+                pthread_rwlock_unlock(&veh_lock);
+                return 0;
+            }
+            v->removed = 1;
+            if (__atomic_load_n(&v->refs, __ATOMIC_RELAXED) && __atomic_sub_fetch(&v->refs, 1, __ATOMIC_ACQ_REL) == 0) {
                 veh_unlink_locked(head, v);
                 to_free = v;
             }
-            pthread_mutex_unlock(&veh_lock);
+            pthread_rwlock_unlock(&veh_lock);
             if (to_free) free(to_free);
             return 1;
         }
-    pthread_mutex_unlock(&veh_lock);
+    pthread_rwlock_unlock(&veh_lock);
     return 0;
 }
 static LONG call_veh(veh *head, EXCEPTION_RECORD *rec, CONTEXT *ctx)
@@ -166,33 +177,54 @@ static LONG call_veh(veh *head, EXCEPTION_RECORD *rec, CONTEXT *ctx)
     struct entry { veh *v; uint64_t id; };
     entry stack_snap[32];   /* no heap allocation unless more handlers than this */
     entry *snap = stack_snap;
-    size_t n = 0;
-    pthread_mutex_lock(&veh_lock);
-    for (veh *v = head->flink; v != head; v = v->flink) n++;
-    if (!n) { pthread_mutex_unlock(&veh_lock); return 0; }
-    if (n > 32) {
-        snap = (entry *)malloc(n * sizeof(entry));
-        if (!snap) { snap = stack_snap; n = 32; }
-    }
+    veh *first_v = NULL;
+    veh_fn first_fn = NULL;
     size_t k = 0;
-    for (veh *v = head->flink; v != head && k < n; v = v->flink, k++) snap[k] = { v, v->id };
-    pthread_mutex_unlock(&veh_lock);
+    pthread_rwlock_rdlock(&veh_lock);
+    for (veh *v = head->flink; v != head; v = v->flink) {
+        if (v->removed) continue;
+        if (!first_v) {
+            first_v = v;
+            __atomic_fetch_add(&v->refs, 1, __ATOMIC_ACQ_REL);
+            first_fn = (veh_fn)tt_decode_pointer((void *)v->func);
+        }
+        if (k < 32) {
+            snap[k++] = { v, v->id };
+        } else {
+            size_t n = k;
+            for (veh *t = v; t != head; t = t->flink) if (!t->removed) n++;
+            entry *heap = (entry *)malloc(n * sizeof(entry));
+            if (!heap) break;
+            memcpy(heap, stack_snap, k * sizeof(entry));
+            snap = heap;
+            for (veh *t = v; t != head && k < n; t = t->flink)
+                if (!t->removed) snap[k++] = { t, t->id };
+            break;
+        }
+    }
+    pthread_rwlock_unlock(&veh_lock);
+    if (!first_v) return 0;
     EXCEPTION_POINTERS ep = { rec, ctx };
     LONG r = 0;
     for (size_t i = 0; i < k && !r; i++) {
         veh *cur = NULL;
         veh_fn fn = NULL;
-        pthread_mutex_lock(&veh_lock);
-        for (veh *v = head->flink; v != head; v = v->flink) {
-            if (v == snap[i].v && v->id == snap[i].id) {
-                cur = v;
-                v->refs++;
-                fn = (veh_fn)tt_decode_pointer((void *)v->func);
-                break;
+        if (i == 0) {
+            cur = first_v;
+            fn = first_fn;
+        } else {
+            pthread_rwlock_rdlock(&veh_lock);
+            for (veh *v = head->flink; v != head; v = v->flink) {
+                if (v == snap[i].v && v->id == snap[i].id && !v->removed) {
+                    cur = v;
+                    __atomic_fetch_add(&v->refs, 1, __ATOMIC_ACQ_REL);
+                    fn = (veh_fn)tt_decode_pointer((void *)v->func);
+                    break;
+                }
             }
+            pthread_rwlock_unlock(&veh_lock);
+            if (!cur) continue;
         }
-        pthread_mutex_unlock(&veh_lock);
-        if (!cur) continue;
         uintptr_t vsp = (uintptr_t)&cur;
         bool pushed = veh_calls.push(vsp, head, cur, snap[i].id);
         if (fn && fn(&ep) == -1) r = -1;
@@ -1703,17 +1735,16 @@ static WINAPI void tt_RaiseFailFastException(EXCEPTION_RECORD *r, CONTEXT *c, DW
  * Programs call it directly via ntdll!NtContinue/ZwContinue or through WOW64 syscall 0x43 (syscall.cpp). */
 static NTSTATUS nt_continue_impl(CONTEXT *ctx, bool test_alert, bool deliver_apc)
 {
-    NTSTATUS pst = 0;
-    if (!tt_probe_read_range(ctx, sizeof(CONTEXT), &pst)) return pst;
     alignas(16) CONTEXT local_ctx;
-    if (!tt_seh_safe_read((uintptr_t)ctx, &local_ctx, sizeof local_ctx))
-        return (NTSTATUS)0xC0000005;
+    memcpy(&local_ctx, ctx, sizeof local_ctx);
     if (test_alert) { typedef NTSTATUS (WINAPI *test_t)(void); if (test_t t = (test_t)tt_builtin_lookup("ntdll", "NtTestAlert")) t(); }
     else if (deliver_apc) tt_run_apcs();
     restore_context(&local_ctx, nullptr, ctx);   /* (the XSTATE part: behind the program's context) */
 }
 extern "C" WINAPI NTSTATUS tt_NtContinue(CONTEXT *ctx, BOOLEAN alert)
 {
+    NTSTATUS pst = 0;
+    if (!tt_probe_read_range(ctx, sizeof(CONTEXT), &pst)) return pst;
     return nt_continue_impl(ctx, alert != 0, false);
 }
 struct KCONTINUE_ARGUMENT_ {
