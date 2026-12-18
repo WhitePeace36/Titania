@@ -872,14 +872,10 @@ static void test_winrt_6_classes(void)
                 if (u2) ((IInspectable_ *)u2)->lpVtbl->Release(u2);
                 st->lpVtbl->Release(st);
             }
-            HSTRING_ rcn = NULL;
-            CHECK(af->lpVtbl->GetRuntimeClassName(af, &rcn) == S_OK && rcn != NULL, "WinRT#%u GetRuntimeClassName", (unsigned)i);
-            if (rcn) {
-                UINT32 rlen = 0;
-                const WCHAR *rb = fn_gb(rcn, &rlen);
-                CHECK(rb && wcscmp(rb, kWinRT[i].cls) == 0, "WinRT#%u class name match", (unsigned)i);
-                fn_ds(rcn);
-            }
+            /* Win11 26100 (sweep102 ro_fac6:4,8,9 / winrt_ui:2): activation factories fail GetRuntimeClassName with E_ILLEGAL_METHOD_CALL. */
+            HSTRING_ rcn = (HSTRING_)(uintptr_t)0x1;
+            CHECK(af->lpVtbl->GetRuntimeClassName(af, &rcn) == (HRESULT)0x8000000E && rcn == NULL,
+                  "WinRT#%u factory GetRuntimeClassName expected E_ILLEGAL_METHOD_CALL", (unsigned)i);
             af->lpVtbl->Release(af);
         }
         fn_ds(hs);

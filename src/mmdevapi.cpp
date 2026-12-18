@@ -662,7 +662,7 @@ public:
     ULONG WINAPI AddRef() override { return 2; }
     ULONG WINAPI Release() override { return 1; }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return tt_winrt_iids(c, g, { &IID_IActivationFactory, &IID_IMediaDeviceStatics }); }
-    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return class_name(u"Windows.Media.Devices.MediaDevice", n); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_winrt_factory_class_name(n); }
     HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
     HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override { if (out) *out = nullptr; return E_NOTIMPL; }   /* a static class */
 } media_device;

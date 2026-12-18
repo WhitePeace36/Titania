@@ -641,10 +641,10 @@ static void test_all_57_activation_and_dlls(void)
                   "E_NOINTERFACE failed for %ls", kAll57Classes[i].cls);
             CHECK(af->v->base.QueryInterface(af, &kIID_IUnknown, NULL) == E_POINTER,
                   "QI NULL out failed for %ls", kAll57Classes[i].cls);
-            HSTRING rcn = NULL;
-            CHECK(af->v->base.GetRuntimeClassName(af, &rcn) == S_OK && hstr_eq(rcn, kAll57Classes[i].cls),
-                  "GetRuntimeClassName mismatch for %ls", kAll57Classes[i].cls);
-            if (rcn) fn_WindowsDeleteString(rcn);
+            /* Win11 26100 (sweep102 ro_fac6/winrt_stor/winrt_ui/winrt_dmg): activation factories return E_ILLEGAL_METHOD_CALL with *rcn=NULL. */
+            HSTRING rcn = (HSTRING)(uintptr_t)0x1;
+            CHECK(af->v->base.GetRuntimeClassName(af, &rcn) == (HRESULT)0x8000000E && rcn == NULL,
+                  "factory GetRuntimeClassName expected E_ILLEGAL_METHOD_CALL for %ls", kAll57Classes[i].cls);
             if (u1) ((IInsp *)u1)->v->Release(u1);
             if (ag) ((IInsp *)ag)->v->Release(ag);
             af->v->base.Release(af);

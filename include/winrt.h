@@ -16,6 +16,14 @@ TT_GUID(IID_IActivationFactory, 0x00000035, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x
 TT_GUID(IID_IAgileObject, 0x94EA2B94, 0xE9CC, 0x49E0, 0xC0, 0xFF, 0xEE, 0x64, 0xCA, 0x8F, 0x5B, 0x90);
 #define E_BOUNDS ((HRESULT)0x8000000B)
 
+/* Win11 26100 (WRL ActivationFactory): GetRuntimeClassName on an activation factory fails with E_ILLEGAL_METHOD_CALL. */
+inline HRESULT tt_winrt_factory_class_name(HSTRING *name)
+{
+    if (!name || !tt_mem_writable(name, sizeof *name)) return E_POINTER;
+    *name = nullptr;
+    return (HRESULT)0x8000000E; /* E_ILLEGAL_METHOD_CALL */
+}
+
 namespace tt {
 struct IInspectable : IUnknown {
     virtual HRESULT WINAPI GetIids(ULONG *count, GUID **iids) = 0;
@@ -37,6 +45,7 @@ HRESULT tt_winrt_iids(ULONG *count, GUID **out, std::initializer_list<const GUID
 typedef HRESULT (*tt_winrt_factory)(const GUID &iid, void **out);
 struct tt_winrt_class { const char16_t *name; tt_winrt_factory get; tt_winrt_class *next; };
 void tt_winrt_register(tt_winrt_class *c);
+HRESULT tt_winrt_get_class_factory(const char16_t *name, const GUID &iid, void **out);
 #define TT_WINRT_CLASS(tag, name, factory)                                                \
     static tt_winrt_class tt_wrc_##tag = { name, factory, nullptr };                     \
     __attribute__((constructor)) static void tt_wrcreg_##tag(void) { tt_winrt_register(&tt_wrc_##tag); }

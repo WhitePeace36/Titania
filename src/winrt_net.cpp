@@ -986,11 +986,15 @@ bool parse_domain(const std::u16string &raw, parsed_host &out)
     /* Reject invalid IPv4-like strings or all-numeric final labels (e.g. "999.999.999.999", "12345") */
     if (last_all_digits) return false;
 
+    out.canonical = raw;
+    for (char16_t &c : out.canonical) c = ascii_lower(c);
+    /* Win11 26100 (RFC 6761 §6.4): .invalid TLD (e.g. "example.invalid") is rejected with E_INVALIDARG. */
+    size_t last_dot = out.canonical.rfind('.', check_len - 1);
+    size_t tld_pos = (last_dot == std::u16string::npos) ? 0 : last_dot + 1;
+    if (check_len - tld_pos == 7 && out.canonical.compare(tld_pos, 7, u"invalid") == 0) return false;
     out.type = HOST_DOMAIN;
     out.raw = raw;
     out.display = raw;
-    out.canonical = raw;
-    for (char16_t &c : out.canonical) c = ascii_lower(c);
     return true;
 }
 
@@ -1568,7 +1572,7 @@ public:
     {
         return tt_winrt_iids(c, g, { &IID_IActivationFactory, &IID_IHostNameFactory_, &IID_IHostNameStatics_ });
     }
-    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return class_name(u"Windows.Networking.HostName", n); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_winrt_factory_class_name(n); }
     HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
     HRESULT WINAPI ActivateInstance(IInspectable **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
 } hostname_factory;
@@ -1660,7 +1664,7 @@ public:
     ULONG WINAPI AddRef() override { return 2; }
     ULONG WINAPI Release() override { return 1; }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return tt_winrt_iids(c, g, { &IID_IActivationFactory, &IID_IEndpointPairFactory_ }); }
-    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return class_name(u"Windows.Networking.EndpointPair", n); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_winrt_factory_class_name(n); }
     HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
     HRESULT WINAPI ActivateInstance(IInspectable **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
 } endpoint_pair_factory;
@@ -1954,7 +1958,7 @@ public:
     {
         return tt_winrt_iids(c, g, { &IID_IActivationFactory, &IID_INetworkInformationStatics_ });
     }
-    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return class_name(u"Windows.Networking.Connectivity.NetworkInformation", n); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_winrt_factory_class_name(n); }
     HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
     HRESULT WINAPI ActivateInstance(IInspectable **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
 } netinfo_factory;

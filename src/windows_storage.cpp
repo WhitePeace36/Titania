@@ -692,7 +692,7 @@ struct InMemoryRasFactory final : tt::IActivationFactory {
     HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override { return ws_get_iids(c, iids, { &IID_IActivationFactory }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override
     {
-        return tt_hstring_create(u"Windows.Storage.Streams.InMemoryRandomAccessStream", n);
+        return tt_winrt_factory_class_name(n);
     }
     HRESULT WINAPI GetTrustLevel(int *l) override
     {
@@ -790,7 +790,7 @@ struct RasRefFactory final : tt::IActivationFactory {
     }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override
     {
-        return tt_hstring_create(u"Windows.Storage.Streams.RandomAccessStreamReference", n);
+        return tt_winrt_factory_class_name(n);
     }
     HRESULT WINAPI GetTrustLevel(int *l) override
     {
@@ -1698,6 +1698,9 @@ static WINAPI HRESULT tt_ws_DllGetActivationFactory(HSTRING classid, tt::IActiva
     }
     if (cls == u"Windows.Storage.Streams.RandomAccessStreamReference") {
         return tt_windows_storage::get_ras_ref_factory(IID_IActivationFactory, (void **)factory);
+    }
+    if (cls == u"Windows.Storage.KnownFolders" || cls == u"Windows.Storage.PathIO") {
+        return tt_winrt_get_class_factory(cls.c_str(), IID_IActivationFactory, (void **)factory);
     }
     return CLASS_E_CLASSNOTAVAILABLE;
 }

@@ -190,6 +190,7 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "windows.devices.bluetooth", "windows.devices.bluetooth" }, { "windows.devices.enumeration", "windows.devices.enumeration" },
     { "windows.devices.radios", "windows.devices.radios" }, { "windows.devices.usb", "windows.devices.usb" },
     { "windows.globalization", "windows.globalization" }, { "windows.graphics", "windows.graphics" },
+    { "windows.gaming.input", "windows.gaming.input" }, { "windows.media.devices", "windows.media.devices" },
     { "windows.media", "windows.media" }, { "windows.media.mediacontrol", "windows.media.mediacontrol" },
     { "windows.media.playback.backgroundmediaplayer", "windows.media.playback.backgroundmediaplayer" },
     { "windows.media.playback.mediaplayer", "windows.media.playback.mediaplayer" },

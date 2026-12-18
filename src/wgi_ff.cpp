@@ -723,12 +723,7 @@ public:
     {
         return kind_iid() ? tt_winrt_iids(c, g, { &IID_IActivationFactory, kind_iid() }) : tt_winrt_iids(c, g, { &IID_IActivationFactory });
     }
-    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override
-    {
-        static const char16_t *const names[] = { u"Windows.Gaming.Input.ForceFeedback.ConstantForceEffect", u"Windows.Gaming.Input.ForceFeedback.RampForceEffect",
-                                                 u"Windows.Gaming.Input.ForceFeedback.PeriodicForceEffect", u"Windows.Gaming.Input.ForceFeedback.ConditionForceEffect" };
-        return class_name(names[type], n);
-    }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_winrt_factory_class_name(n); }
     HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
     /* constant and ramp effects have a default constructor; periodic and condition effects need their kind */
     HRESULT WINAPI ActivateInstance(IInspectable **out) override

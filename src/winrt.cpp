@@ -46,16 +46,32 @@ HRESULT tt_winrt_iids(ULONG *count, GUID **out, std::initializer_list<const GUID
     return S_OK;
 }
 
+static tt_winrt_class *find_class_u16(const char16_t *s, uint32_t len)
+{
+    for (tt_winrt_class *c = classes; c; c = c->next) {
+        uint32_t i = 0;
+        while (c->name[i] && i < len && c->name[i] == s[i]) i++;
+        if (i == len && !c->name[i]) return c;
+    }
+    return nullptr;
+}
+
 static tt_winrt_class *find_class(HSTRING cls)
 {
     uint32_t len = 0;
     const WCHAR *s = tt_hstring_buffer(cls, &len);
-    for (tt_winrt_class *c = classes; c; c = c->next) {
-        uint32_t i = 0;
-        while (c->name[i] && i < len && (WCHAR)c->name[i] == s[i]) i++;
-        if (i == len && !c->name[i]) return c;
-    }
-    return nullptr;
+    return find_class_u16((const char16_t *)s, len);
+}
+
+HRESULT tt_winrt_get_class_factory(const char16_t *name, const GUID &iid, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+    *out = nullptr;
+    if (!name) return E_INVALIDARG;
+    uint32_t len = 0;
+    while (name[len]) len++;
+    tt_winrt_class *c = find_class_u16(name, len);
+    return c ? c->get(iid, out) : (HRESULT)0x80040111 /* CLASS_E_CLASSNOTAVAILABLE */;
 }
 
 /* RoRegisterActivationFactories: factories a program serves itself; RoGetActivationFactory asks them

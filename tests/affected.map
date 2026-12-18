@@ -4107,3 +4107,15 @@ src/mm_drivers.cpp        ^wave_1202_w21_s101_com\b
 src/dmusic.cpp            ^wave_1202_w21_s101_com\b
 src/loader_builtin.cpp    ^wave_1202_w21_s101_com\b
 src/builtin_programs.cpp  ^wave_1202_w21_s101_com\b
+# wave_1204: Win11 26100 sweep102 D1-D3 WinRT parity
+tests/wave_1204_w21_winrt.c ^wave_1204_w21_winrt\b
+include/winrt.h           ^(wave_1204_w21_winrt|winrt_classes_closure_488|p2_1_launcher_ui_classes_484|netprofm|gameinput|mmdevapi)\b
+src/winrt.cpp             ^(wave_1204_w21_winrt|winrt_classes_closure_488|comrt)\b
+src/winrt_classes_ext.cpp ^(wave_1204_w21_winrt|winrt_classes_closure_488)\b
+src/winrt_net.cpp         ^(wave_1204_w21_winrt|netprofm)\b
+src/windows_storage.cpp   ^(wave_1204_w21_winrt|wine_impl_storage_icu_wsock_475)\b
+src/wgi.cpp               ^(wave_1204_w21_winrt|gameinput)\b
+src/wgi_ff.cpp            ^(wave_1204_w21_winrt|gameinput)\b
+src/coremessaging.cpp     ^(wave_1204_w21_winrt|winrt_classes_closure_488)\b
+src/p2_launcher_ui_classes.cpp ^(wave_1204_w21_winrt|p2_1_launcher_ui_classes_484)\b
+src/mmdevapi.cpp          ^(wave_1204_w21_winrt|mmdevapi)\b

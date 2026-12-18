@@ -12908,7 +12908,7 @@ public:
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { return winrt_singleton_release(&refs_); }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IActivationFactory, &IID_IAdvertisingManagerStatics_ }); }
-    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return winrt_make_hstring_out(u"Windows.System.UserProfile.AdvertisingManager", n); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_winrt_factory_class_name(n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
     HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override { if (probe_out_ptr((void **)out)) return E_NOTIMPL; return E_POINTER; }
 };
@@ -13017,7 +13017,7 @@ public:
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { return winrt_singleton_release(&refs_); }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IActivationFactory, &IID_IAnalyticsInfoStatics_ }); }
-    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return winrt_make_hstring_out(u"Windows.System.Profile.AnalyticsInfo", n); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_winrt_factory_class_name(n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
     HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override { if (probe_out_ptr((void **)out)) return E_NOTIMPL; return E_POINTER; }
 };
@@ -13119,7 +13119,7 @@ public:
     {
         return winrt_iids_out(c, g, { &IID_IActivationFactory, &IID_IApplicationViewStatics_, &IID_IApplicationViewStatics2_, &IID_IApplicationViewStatics3_ });
     }
-    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return winrt_make_hstring_out(u"Windows.UI.ViewManagement.ApplicationView", n); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_winrt_factory_class_name(n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
     HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override { if (probe_out_ptr((void **)out)) return E_NOTIMPL; return E_POINTER; }
 };
@@ -13324,7 +13324,7 @@ public:
     {
         return winrt_iids_out(c, g, { &IID_IActivationFactory, &IID_ICoreApplication_, &IID_ICoreApplicationExit_, &IID_ICoreApplicationUseCount_ });
     }
-    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return winrt_make_hstring_out(u"Windows.ApplicationModel.Core.CoreApplication", n); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_winrt_factory_class_name(n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
     HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override { if (probe_out_ptr((void **)out)) return E_NOTIMPL; return E_POINTER; }
 };
@@ -13484,7 +13484,7 @@ public:
     {
         return winrt_iids_out(c, g, { &IID_IActivationFactory, &IID_IDataTransferManagerStatics_, &IID_IDataTransferManagerStatics2_ });
     }
-    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return winrt_make_hstring_out(u"Windows.ApplicationModel.DataTransfer.DataTransferManager", n); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_winrt_factory_class_name(n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
     HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override { if (probe_out_ptr((void **)out)) return E_NOTIMPL; return E_POINTER; }
 };
@@ -13596,7 +13596,7 @@ public:
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { return winrt_singleton_release(&refs_); }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IActivationFactory }); }
-    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return winrt_make_hstring_out(u"Windows.Security.ExchangeActiveSyncProvisioning.EasClientDeviceInformation", n); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_winrt_factory_class_name(n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
     HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override
     {

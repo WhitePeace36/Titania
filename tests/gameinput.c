@@ -393,7 +393,8 @@ static void test_activation(void)
     CHECK_HR(factory(RuntimeClass_Windows_Gaming_Input_Custom_GameControllerFactoryManager, &IID_IGamepadStatics, &p), E_NOINTERFACE);
     CHECK_HR(factory(RuntimeClass_Windows_Gaming_Input_Custom_GameControllerFactoryManager, &IID_IActivationFactory, (void **)&af), S_OK);
     if (af) {
-        CHECK(class_is((IInspectable *)af, L"Windows.Gaming.Input.Custom.GameControllerFactoryManager"));
+        /* Win11 26100 (sweep102 winrt_wgi:5): activation factories fail GetRuntimeClassName with E_ILLEGAL_METHOD_CALL. */
+        { HSTRING rcn = (HSTRING)(uintptr_t)1; CHECK_HR(IActivationFactory_GetRuntimeClassName(af, &rcn), (HRESULT)0x8000000E); CHECK(rcn == NULL); }
         CHECK(has_iface(af, &IID_IAgileObject) && has_iface(af, &IID_IInspectable) && has_iface(af, &IID_IUnknown));
         CHECK(has_iface(af, &IID_IGameControllerFactoryManagerStatics) && has_iface(af, &IID_IGameControllerFactoryManagerStatics2));
         CHECK_HR(IActivationFactory_QueryInterface(af, &IID_IActivationFactory, NULL), E_POINTER);
@@ -415,7 +416,8 @@ static void test_activation(void)
     /* the factory: static classes cannot be activated */
     CHECK_HR(factory(RuntimeClass_Windows_Gaming_Input_Gamepad, &IID_IActivationFactory, (void **)&af), S_OK);
     if (af) {
-        CHECK(class_is((IInspectable *)af, L"Windows.Gaming.Input.Gamepad"));
+        /* Win11 26100 (sweep102 winrt_wgi:0): activation factories fail GetRuntimeClassName with E_ILLEGAL_METHOD_CALL. */
+        { HSTRING rcn = (HSTRING)(uintptr_t)1; CHECK_HR(IActivationFactory_GetRuntimeClassName(af, &rcn), (HRESULT)0x8000000E); CHECK(rcn == NULL); }
         CHECK(has_iface(af, &IID_IAgileObject) && has_iface(af, &IID_IInspectable));
         ULONG n = 0; IID *iids = NULL; TrustLevel tl = 7;
         CHECK_HR(IActivationFactory_GetIids(af, &n, &iids), S_OK);
@@ -457,7 +459,8 @@ static void test_gamebar(void)
     CHECK(h.refs == 0 && h.calls == 0);
     CHECK_HR(IGameBarStatics_QueryInterface(gb, &IID_IActivationFactory, (void **)&af), S_OK);
     if (af) {
-        CHECK(class_is((IInspectable *)af, L"Windows.Gaming.UI.GameBar"));
+        /* Win11 26100: activation factories fail GetRuntimeClassName with E_ILLEGAL_METHOD_CALL. */
+        { HSTRING rcn = (HSTRING)(uintptr_t)1; CHECK_HR(IActivationFactory_GetRuntimeClassName(af, &rcn), (HRESULT)0x8000000E); CHECK(rcn == NULL); }
         CHECK_HR(IActivationFactory_ActivateInstance(af, &insp), E_NOTIMPL);
         IActivationFactory_Release(af);
     }

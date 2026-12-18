@@ -1627,7 +1627,7 @@ public:
         const KindInfo &ki = kinds[k];
         return ki.statics2 ? tt_winrt_iids(c, g, { &IID_IActivationFactory, ki.statics, ki.statics2 }) : tt_winrt_iids(c, g, { &IID_IActivationFactory, ki.statics });
     }
-    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return class_name(kinds[k].name, n); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_winrt_factory_class_name(n); }
     HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
     HRESULT WINAPI ActivateInstance(IInspectable **out) override { if (out) *out = nullptr; return E_NOTIMPL; }   /* static classes */
 };
@@ -1683,7 +1683,7 @@ public:
     {
         return tt_winrt_iids(c, g, { &IID_IActivationFactory, &IID_IGameControllerFactoryManagerStatics, &IID_IGameControllerFactoryManagerStatics2 });
     }
-    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return class_name(u"Windows.Gaming.Input.Custom.GameControllerFactoryManager", n); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_winrt_factory_class_name(n); }
     HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
     HRESULT WINAPI ActivateInstance(IInspectable **out) override { if (out) *out = nullptr; return E_NOTIMPL; }   /* static class */
 } factory_mgr;
@@ -1746,7 +1746,7 @@ public:
         return (ULONG)(r > 1 ? r - 1 : 1);
     }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return tt_winrt_iids(c, g, { &IID_IActivationFactory, &IID_IGameBarStatics }); }
-    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return class_name(u"Windows.Gaming.UI.GameBar", n); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_winrt_factory_class_name(n); }
     HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
     HRESULT WINAPI ActivateInstance(IInspectable **out) override { if (out) *out = nullptr; return E_NOTIMPL; }   /* a static class */
 } gamebar;

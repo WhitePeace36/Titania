@@ -1554,7 +1554,7 @@ public:
     }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *name) override
     {
-        return tt_hstring_create(u"Windows.System.DispatcherQueue", name);
+        return tt_winrt_factory_class_name(name);
     }
     HRESULT WINAPI GetTrustLevel(int *level) override { if (!level) return E_POINTER; *level = 0; return S_OK; }
     HRESULT WINAPI ActivateInstance(IInspectable **out) override
@@ -1628,7 +1628,7 @@ public:
     }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *name) override
     {
-        return tt_hstring_create(u"Windows.System.DispatcherQueueController", name);
+        return tt_winrt_factory_class_name(name);
     }
     HRESULT WINAPI GetTrustLevel(int *level) override { if (!level) return E_POINTER; *level = 0; return S_OK; }
     HRESULT WINAPI ActivateInstance(IInspectable **out) override
