@@ -125,6 +125,7 @@ struct Effect final : PropsT<ID2D1Effect> {
 };
 /* the effect whose interface (or whose output) this is, or NULL */
 Effect *effect_of(tt::IUnknown *o);
+bool is_custom_effect(tt::IUnknown *o);
 HRESULT effect_create(Device *d, const GUID &clsid, tt::IUnknown **out);
 /* a frozen copy of the effect and all effects below it, for a command list on `dev`; *depth: of the lists in it */
 HRESULT effect_snapshot(Effect *e, Device *dev, Effect **out, int *depth);
@@ -172,4 +173,9 @@ HRESULT effect_required(const EffectHost &h, Effect *e, const D2D1_RECT_F &regio
 HRESULT effect_invalidate(const EffectHost &h, Effect *e, UINT32 input, const D2D1_RECT_F &r);
 /* the rectangles that changed since the effect was drawn */
 HRESULT effect_dirty(const EffectHost &h, Effect *e, std::vector<D2D1_RECT_F> *out);
+HRESULT custom_effect_bounds(const EffectHost &h, tt::IUnknown *o, D2D1_RECT_F *out);
+HRESULT custom_effect_draw(ID2D1DeviceContext *dc, const EffectHost &h, tt::IUnknown *o, D2D1_POINT_2F offset, const D2D1_RECT_F *rect, UINT32 interp, UINT32 composite);
+HRESULT custom_effect_invalidate(const EffectHost &h, tt::IUnknown *o, UINT32 input, const D2D1_RECT_F &r);
+HRESULT custom_effect_dirty(const EffectHost &h, tt::IUnknown *o, std::vector<D2D1_RECT_F> *out);
+HRESULT custom_effect_required(const EffectHost &h, tt::IUnknown *o, const D2D1_RECT_F &region, const EffectInput *in, D2D1_RECT_F *out, UINT32 n);
 } // namespace d2d

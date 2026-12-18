@@ -274,6 +274,30 @@ HRESULT CommandList::sprites(tt::IUnknown *batch, UINT32 start, UINT32 n, ID2D1B
     o.o[0] = keep(batch); o.o[1] = keep(bmp);
     return S_OK;
 }
+HRESULT CommandList::gradient_mesh(tt::IUnknown *mesh)
+{
+    TRY(gradient_mesh_patches(mesh, dev, nullptr, nullptr));
+    ListOp &o = add_draw(ListOp::GRADIENT_MESH);
+    o.o[0] = keep(mesh);
+    return S_OK;
+}
+HRESULT CommandList::gdi_metafile(tt::IUnknown *mf, const D2D1_POINT_2F *offset)
+{
+    TRY(gdi_metafile_check(mf, dev->factory));
+    ListOp &o = add_draw(ListOp::GDI_METAFILE);
+    o.o[0] = keep(mf);
+    if (offset) { o.has0 = true; o.p[0] = *offset; }
+    return S_OK;
+}
+HRESULT CommandList::gdi_metafile1(tt::IUnknown *mf, const D2D1_RECT_F *dst, const D2D1_RECT_F *src)
+{
+    TRY(gdi_metafile_check(mf, dev->factory));
+    ListOp &o = add_draw(ListOp::GDI_METAFILE1);
+    o.o[0] = keep(mf);
+    if (dst) { o.has0 = true; o.r[0] = *dst; }
+    if (src) { o.has1 = true; o.r[1] = *src; }
+    return S_OK;
+}
 HRESULT CommandList::fill_geometry(ID2D1Geometry *g, ID2D1Brush *b, ID2D1Brush *opacity)
 {
     void *br, *ob = nullptr;
@@ -395,6 +419,16 @@ static HRESULT sink_op(ID2D1CommandSink *k, const ListOp &o)
         return sink_later<ID2D1CommandSink3>(k, IID_ID2D1CommandSink3, [&](ID2D1CommandSink3 *s) {
             return s->DrawSpriteBatch((tt::IUnknown *)o.o[0], o.n[0], o.n[1], (ID2D1Bitmap *)o.o[1], o.u, o.u2);
         });
+    case ListOp::GRADIENT_MESH:
+        return sink_later<ID2D1CommandSink2>(k, IID_ID2D1CommandSink2, [&](ID2D1CommandSink2 *s) {
+            return s->DrawGradientMesh((tt::IUnknown *)o.o[0]);
+        });
+    case ListOp::GDI_METAFILE:
+        return k->DrawGdiMetafile((tt::IUnknown *)o.o[0], o.has0 ? &o.p[0] : nullptr);
+    case ListOp::GDI_METAFILE1:
+        return sink_later<ID2D1CommandSink2>(k, IID_ID2D1CommandSink2, [&](ID2D1CommandSink2 *s) {
+            return s->DrawGdiMetafile1((tt::IUnknown *)o.o[0], r0, r1);
+        });
     }
     return D2DERR_INTERNAL_ERROR;
 }
@@ -473,6 +507,9 @@ struct Player final : SinkT<Player> {
     HRESULT WINAPI DrawInk(tt::IUnknown *i, ID2D1Brush *b, tt::IUnknown *st) override { dc->DrawInk(i, b, st); return done(); }
     HRESULT WINAPI DrawSpriteBatch(tt::IUnknown *sb, UINT32 a, UINT32 n, ID2D1Bitmap *bm, UINT32 interp, UINT32 opt) override
     { dc->DrawSpriteBatch(sb, a, n, bm, interp, opt); return done(); }
+    HRESULT WINAPI DrawGradientMesh(tt::IUnknown *m) override { dc->DrawGradientMesh(m); return done(); }
+    HRESULT WINAPI DrawGdiMetafile(tt::IUnknown *mf, const D2D1_POINT_2F *o) override { dc->DrawGdiMetafile(mf, o); return done(); }
+    HRESULT WINAPI DrawGdiMetafile1(tt::IUnknown *mf, const D2D1_RECT_F *dst, const D2D1_RECT_F *src) override { dc->DrawGdiMetafile1(mf, dst, src); return done(); }
     HRESULT WINAPI FillGeometry(ID2D1Geometry *g, ID2D1Brush *b, ID2D1Brush *ob) override { dc->FillGeometry(g, b, ob); return done(); }
     HRESULT WINAPI FillRectangle(const D2D1_RECT_F *r, ID2D1Brush *b) override { dc->FillRectangle(r, b); return done(); }
     HRESULT WINAPI PushAxisAlignedClip(const D2D1_RECT_F *r, UINT32 a) override { dc->PushAxisAlignedClip(r, a); return S_OK; }
@@ -632,6 +669,27 @@ struct Measure final : SinkT<Measure> {
         HRESULT hr = sprites_of(sb, nullptr, a, n, &s);
         for (UINT32 i = 0; SUCCEEDED(hr) && i < n; i++) put(bounds_of(mul(s[i].xf, xf()), s[i].dst));
         return hr;
+    }
+    HRESULT WINAPI DrawGradientMesh(tt::IUnknown *m) override
+    {
+        D2D1_RECT_F r;
+        HRESULT hr = gradient_mesh_bounds(m, nullptr, xf(), &r);
+        return FAILED(hr) ? hr : put(r);
+    }
+    HRESULT WINAPI DrawGdiMetafile(tt::IUnknown *mf, const D2D1_POINT_2F *o) override
+    {
+        D2D1_RECT_F b;
+        HRESULT hr = gdi_metafile_check(mf, factory, &b);
+        if (FAILED(hr)) return hr;
+        Mat m = o ? mul(Mat{ 1, 0, 0, 1, o->x, o->y }, xf()) : xf();
+        return put(bounds_of(m, b));
+    }
+    HRESULT WINAPI DrawGdiMetafile1(tt::IUnknown *mf, const D2D1_RECT_F *dst, const D2D1_RECT_F *) override
+    {
+        D2D1_RECT_F b;
+        HRESULT hr = gdi_metafile_check(mf, factory, &b);
+        if (FAILED(hr)) return hr;
+        return put(bounds_of(xf(), dst ? *dst : b));
     }
     HRESULT WINAPI FillGeometry(ID2D1Geometry *g, ID2D1Brush *, ID2D1Brush *) override
     {

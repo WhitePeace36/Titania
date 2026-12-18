@@ -57,17 +57,30 @@ TT_GUID(IID_ID2D1Factory4, 0xbd4ec2d2, 0x0662, 0x4bee, 0xba, 0x8e, 0x6f, 0x29, 0
 TT_GUID(IID_ID2D1Factory5, 0xc4349994, 0x838e, 0x4b0f, 0x8c, 0xab, 0x44, 0x99, 0x7d, 0x9e, 0xea, 0xcc);
 TT_GUID(IID_ID2D1Factory6, 0xf9976f46, 0xf642, 0x44c1, 0x97, 0xca, 0xda, 0x32, 0xea, 0x2a, 0x26, 0x35);
 TT_GUID(IID_ID2D1Factory7, 0xbdc2bdd3, 0xb96c, 0x4de6, 0xbd, 0xf7, 0x99, 0xd4, 0x74, 0x54, 0x54, 0xde);
+TT_GUID(IID_ID2D1Factory8, 0x677c9311, 0xf36d, 0x4b1f, 0xae, 0x86, 0x86, 0xd1, 0x22, 0x3f, 0xfd, 0x3a);
 TT_GUID(IID_ID2D1Device2, 0xa44472e1, 0x8dfb, 0x4e60, 0x84, 0x92, 0x6e, 0x28, 0x61, 0xc9, 0xca, 0x8b);
 TT_GUID(IID_ID2D1Device3, 0x852f2087, 0x802c, 0x4037, 0xab, 0x60, 0xff, 0x2e, 0x7e, 0xe6, 0xfc, 0x01);
 TT_GUID(IID_ID2D1Device4, 0xd7bdb159, 0x5683, 0x4a46, 0xbc, 0x9c, 0x72, 0xdc, 0x72, 0x0b, 0x85, 0x8b);
 TT_GUID(IID_ID2D1Device5, 0xd55ba0a4, 0x6405, 0x4694, 0xae, 0xf5, 0x08, 0xee, 0x1a, 0x43, 0x58, 0xb4);
 TT_GUID(IID_ID2D1Device6, 0x7bfef914, 0x2d75, 0x4bad, 0xbe, 0x87, 0xe1, 0x8d, 0xdb, 0x07, 0x7b, 0x6d);
+TT_GUID(IID_ID2D1Device7, 0xf07c8968, 0xdd4e, 0x4ba6, 0x9c, 0xbd, 0xeb, 0x6d, 0x37, 0x52, 0xdc, 0xbb);
 TT_GUID(IID_ID2D1DeviceContext2, 0x394ea6a3, 0x0c34, 0x4321, 0x95, 0x0b, 0x6c, 0xa2, 0x0f, 0x0b, 0xe6, 0xc7);
 TT_GUID(IID_ID2D1DeviceContext3, 0x235a7496, 0x8351, 0x414c, 0xbc, 0xd4, 0x66, 0x72, 0xab, 0x2d, 0x8e, 0x00);
 TT_GUID(IID_ID2D1DeviceContext4, 0x8c427831, 0x3d90, 0x4476, 0xb6, 0x47, 0xc4, 0xfa, 0xe3, 0x49, 0xe4, 0xdb);
 TT_GUID(IID_ID2D1DeviceContext5, 0x7836d248, 0x68cc, 0x4df6, 0xb9, 0xe8, 0xde, 0x99, 0x1b, 0xf6, 0x2e, 0xb7);
 TT_GUID(IID_ID2D1DeviceContext6, 0x985f7e37, 0x4ed0, 0x4a19, 0x98, 0xa3, 0x15, 0xb0, 0xed, 0xfd, 0xe3, 0x06);
+TT_GUID(IID_ID2D1DeviceContext7, 0xec891cf7, 0x9b69, 0x4851, 0x9d, 0xef, 0x4e, 0x09, 0x15, 0x77, 0x1e, 0x62);
 TT_GUID(IID_ID2D1ColorContext1, 0x1ab42875, 0xc57f, 0x4be9, 0xbd, 0x85, 0x9c, 0xd7, 0x8d, 0x6f, 0x55, 0xee);
+TT_GUID(IID_ID2D1SvgGlyphStyle, 0xaf671749, 0xd241, 0x4db8, 0x8e, 0x41, 0xdc, 0xc2, 0xe5, 0xc1, 0xa4, 0x38);
+TT_GUID(IID_ID2D1GradientMesh, 0xf292e401, 0xc050, 0x4cde, 0x83, 0xd7, 0x04, 0x96, 0x2d, 0x3b, 0x23, 0xc2);
+TT_GUID(IID_ID2D1GdiMetafile, 0x2f543dc3, 0xcfc1, 0x4211, 0x86, 0x4f, 0xcf, 0xd9, 0x1c, 0x6f, 0x33, 0x95);
+TT_GUID(IID_ID2D1GdiMetafile1, 0x2e69f9e8, 0xdd3f, 0x4bf9, 0x95, 0xba, 0xc0, 0x4f, 0x49, 0xd7, 0x88, 0xdf);
+TT_GUID(IID_ID2D1GdiMetafileSink, 0x82237326, 0x8111, 0x4f7c, 0xbc, 0xf4, 0xb5, 0xc1, 0x17, 0x55, 0x64, 0xfe);
+TT_GUID(IID_ID2D1GdiMetafileSink1, 0xfd0ecb6b, 0x91e6, 0x411e, 0x86, 0x55, 0x39, 0x5e, 0x76, 0x0f, 0x91, 0xb4);
+TT_GUID(IID_ID2D1PrintControl, 0x2c1d867d, 0xc290, 0x41c8, 0xae, 0x7e, 0x34, 0xa9, 0x87, 0x02, 0xe9, 0xa5);
+TT_GUID(IID_TT_D2D1SvgGlyphStyle, 0x7a17a2e5, 0x9e0a, 0x4c11, 0x8f, 0x3e, 0x54, 0x69, 0x74, 0x61, 0x6e, 0x69);
+TT_GUID(IID_TT_D2D1GradientMesh, 0x7a17a2e6, 0x9e0a, 0x4c11, 0x8f, 0x3e, 0x54, 0x69, 0x74, 0x61, 0x6e, 0x69);
+TT_GUID(IID_TT_D2D1GdiMetafile, 0x7a17a2e7, 0x9e0a, 0x4c11, 0x8f, 0x3e, 0x54, 0x69, 0x74, 0x61, 0x6e, 0x69);
 TT_GUID(IID_ID2D1GeometryRealization, 0xa16907d7, 0xbc02, 0x4801, 0x99, 0xe8, 0x8c, 0xf7, 0xf4, 0x85, 0xf7, 0x74);
 TT_GUID(IID_TT_D2D1Realization, 0x7a17a2db, 0x9e0a, 0x4c11, 0x8f, 0x3e, 0x54, 0x69, 0x74, 0x61, 0x6e, 0x69);
 TT_GUID(IID_TT_D2D1CommandList, 0x7a17a2d9, 0x9e0a, 0x4c11, 0x8f, 0x3e, 0x54, 0x69, 0x74, 0x61, 0x6e, 0x69);
@@ -521,8 +534,43 @@ struct ID2D1DeviceContext5 : ID2D1DeviceContext4 {
     virtual HRESULT WINAPI CreateColorContextFromDxgiColorSpace(UINT32 space, ID2D1ColorContext1 **out) = 0;
     virtual HRESULT WINAPI CreateColorContextFromSimpleColorProfile(const D2D1_SIMPLE_COLOR_PROFILE *p, ID2D1ColorContext1 **out) = 0;
 };
+struct ID2D1SvgGlyphStyle : ID2D1Resource {
+    virtual HRESULT WINAPI SetFill(ID2D1Brush *brush) = 0;
+    virtual void WINAPI GetFill(ID2D1Brush **brush) = 0;
+    virtual HRESULT WINAPI SetStroke(ID2D1Brush *brush, FLOAT stroke_width, const FLOAT *dashes, UINT32 dashes_count, FLOAT dash_offset) = 0;
+    virtual UINT32 WINAPI GetStrokeDashesCount() = 0;
+    virtual void WINAPI GetStroke(ID2D1Brush **brush, FLOAT *stroke_width, FLOAT *dashes, UINT32 dashes_count, FLOAT *dash_offset) = 0;
+};
+struct ID2D1GradientMesh : ID2D1Resource {
+    virtual UINT32 WINAPI GetPatchCount() = 0;
+    virtual HRESULT WINAPI GetPatches(UINT32 start_index, D2D1_GRADIENT_MESH_PATCH *patches, UINT32 patches_count) = 0;
+};
+struct ID2D1GdiMetafileSink : tt::IUnknown {
+    virtual HRESULT WINAPI ProcessRecord(DWORD record_type, const void *record_data, DWORD record_data_size) = 0;
+};
+struct ID2D1GdiMetafileSink1 : ID2D1GdiMetafileSink {
+    virtual HRESULT WINAPI ProcessRecord1(DWORD record_type, const void *record_data, DWORD record_data_size, UINT32 flags) = 0;
+};
+struct ID2D1GdiMetafile : ID2D1Resource {
+    virtual HRESULT WINAPI Stream(ID2D1GdiMetafileSink *sink) = 0;
+    virtual HRESULT WINAPI GetBounds(D2D1_RECT_F *bounds) = 0;
+};
+struct ID2D1GdiMetafile1 : ID2D1GdiMetafile {
+    virtual HRESULT WINAPI GetDpi(FLOAT *dpi_x, FLOAT *dpi_y) = 0;
+    virtual HRESULT WINAPI GetSourceBounds(D2D1_RECT_F *bounds) = 0;
+};
+struct ID2D1PrintControl : tt::IUnknown {
+    virtual HRESULT WINAPI AddPage(ID2D1CommandList *command_list, D2D1_SIZE_F page_size, tt::IUnknown *ticket_stream, D2D1_TAG *tag1, D2D1_TAG *tag2) = 0;
+    virtual HRESULT WINAPI Close() = 0;
+};
 struct ID2D1DeviceContext6 : ID2D1DeviceContext5 {
     virtual void WINAPI BlendImage(ID2D1Image *img, UINT32 mode, const D2D1_POINT_2F *offset, const D2D1_RECT_F *rect, UINT32 interp) = 0;
+};
+struct ID2D1DeviceContext7 : ID2D1DeviceContext6 {
+    virtual UINT32 WINAPI GetPaintFeatureLevel() = 0;
+    virtual void WINAPI DrawPaintGlyphRun(D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN *run, ID2D1Brush *brush, UINT32 palette_index, UINT32 measuring_mode) = 0;
+    virtual void WINAPI DrawGlyphRunWithColorSupport(D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN *run, const DWRITE_GLYPH_RUN_DESCRIPTION *desc,
+                                                     ID2D1Brush *brush, tt::IUnknown *svg_style, UINT32 palette_index, UINT32 measuring_mode, UINT32 snap_option) = 0;
 };
 struct ID2D1Device : ID2D1Resource {
     virtual HRESULT WINAPI CreateDeviceContext(UINT32 options, ID2D1DeviceContext **out) = 0;
@@ -549,6 +597,7 @@ struct ID2D1Device4 : ID2D1Device3 {
 };
 struct ID2D1Device5 : ID2D1Device4 { virtual HRESULT WINAPI CreateDeviceContext5(UINT32 options, ID2D1DeviceContext5 **out) = 0; };
 struct ID2D1Device6 : ID2D1Device5 { virtual HRESULT WINAPI CreateDeviceContext6(UINT32 options, ID2D1DeviceContext6 **out) = 0; };
+struct ID2D1Device7 : ID2D1Device6 { virtual HRESULT WINAPI CreateDeviceContext7(UINT32 options, ID2D1DeviceContext7 **out) = 0; };
 struct ID2D1Factory : tt::IUnknown {
     virtual HRESULT WINAPI ReloadSystemMetrics() = 0;
     virtual void WINAPI GetDesktopDpi(FLOAT *x, FLOAT *y) = 0;
@@ -590,7 +639,8 @@ struct ID2D1Factory4 : ID2D1Factory3 { virtual HRESULT WINAPI CreateDevice3(tt::
 struct ID2D1Factory5 : ID2D1Factory4 { virtual HRESULT WINAPI CreateDevice4(tt::IUnknown *dxgi_device, ID2D1Device4 **out) = 0; };
 struct ID2D1Factory6 : ID2D1Factory5 { virtual HRESULT WINAPI CreateDevice5(tt::IUnknown *dxgi_device, ID2D1Device5 **out) = 0; };
 struct ID2D1Factory7 : ID2D1Factory6 { virtual HRESULT WINAPI CreateDevice6(tt::IUnknown *dxgi_device, ID2D1Device6 **out) = 0; };
-struct Factory final : tt::Com<Factory, ID2D1Factory7> {
+struct ID2D1Factory8 : ID2D1Factory7 { virtual HRESULT WINAPI CreateDevice7(tt::IUnknown *dxgi_device, ID2D1Device7 **out) = 0; };
+struct Factory final : tt::Com<Factory, ID2D1Factory8> {
     bool mt;
     pthread_mutex_t lock;
     void *d3d = nullptr;   /* the D3D11 device of HWND, DC and WIC targets (created on first use) */
@@ -642,11 +692,12 @@ struct Factory final : tt::Com<Factory, ID2D1Factory7> {
     HRESULT WINAPI CreateDevice4(tt::IUnknown *d, ID2D1Device4 **out) override { return CreateDevice1(d, (ID2D1Device1 **)out); }
     HRESULT WINAPI CreateDevice5(tt::IUnknown *d, ID2D1Device5 **out) override { return CreateDevice1(d, (ID2D1Device1 **)out); }
     HRESULT WINAPI CreateDevice6(tt::IUnknown *d, ID2D1Device6 **out) override { return CreateDevice1(d, (ID2D1Device1 **)out); }
+    HRESULT WINAPI CreateDevice7(tt::IUnknown *d, ID2D1Device7 **out) override { return CreateDevice1(d, (ID2D1Device1 **)out); }
     HRESULT WINAPI CreateStrokeStyle1(const D2D1_STROKE_STYLE_PROPERTIES1 *p, const FLOAT *dashes, UINT32 n, ID2D1StrokeStyle1 **out) override
     { if (!out) return E_POINTER; if (!p) return E_INVALIDARG; *out = nullptr; return create_stroke_style(this, *p, dashes, n, out); }
     HRESULT WINAPI CreatePathGeometry1(ID2D1PathGeometry1 **out) override { if (!out) return E_POINTER; return create_path_geometry(this, out); }
     HRESULT WINAPI CreateDrawingStateBlock1(const D2D1_DRAWING_STATE_DESCRIPTION1 *d, IDWriteRenderingParams *p, ID2D1DrawingStateBlock1 **out) override;
-    HRESULT WINAPI CreateGdiMetafile(tt::IUnknown *, tt::IUnknown **out) override { if (out) *out = nullptr; TT_FIXME("d2d1: GDI metafiles are not implemented\n"); return E_NOTIMPL; }
+    HRESULT WINAPI CreateGdiMetafile(tt::IUnknown *stream, tt::IUnknown **out) override;
     HRESULT WINAPI RegisterEffectFromStream(const GUID &clsid, tt::IUnknown *xml, const void *b, UINT32 n, void *factory) override;
     HRESULT WINAPI RegisterEffectFromString(const GUID &clsid, const WCHAR *xml, const void *b, UINT32 n, void *factory) override;
     HRESULT WINAPI UnregisterEffect(const GUID &clsid) override;
@@ -719,7 +770,7 @@ template <class K> struct BytesHash {
     }
 };
 enum : size_t { MASK_CACHE_BYTES = 32u << 20, MASK_CACHE_MAX_AREA = 2048 * 2048, MASK_CACHE_ENTRIES = 4096 };
-struct Device final : tt::Com<Device, ID2D1Device6> {
+struct Device final : tt::Com<Device, ID2D1Device7> {
     Factory *factory;
     void *dev = nullptr, *ctx = nullptr, *ctx1 = nullptr, *state = nullptr;
     void *vs = nullptr, *ps = nullptr, *rs = nullptr, *cb = nullptr, *mask = nullptr, *mask_srv = nullptr;
@@ -772,6 +823,8 @@ struct Device final : tt::Com<Device, ID2D1Device6> {
     UINT composite_blend(UINT32 mode);   /* the index in blend[] */
     int replay_depth = 0;                /* command lists being drawn from inside each other */
     std::vector<GUID> loaded_shaders;    /* custom effect shaders loaded via ID2D1EffectContext */
+    std::vector<std::pair<GUID, tt::IUnknown *>> resource_textures; /* cached by resourceId */
+    std::vector<std::pair<GUID, tt::IUnknown *>> vertex_buffers;    /* cached by resourceId */
     void submit();
     bool full() const { return cmds.size() >= 16384 || data.size() >= (32u << 20); }
     /* Effects (src/d2d1_effect_render.cpp): texel fetches and bytes of new textures recorded since the last submit;
@@ -833,7 +886,7 @@ struct Device final : tt::Com<Device, ID2D1Device6> {
         ULONG r;
         {
             FLock l(f);
-            r = tt::Com<Device, ID2D1Device6>::Release();
+            r = tt::Com<Device, ID2D1Device7>::Release();
         }
         f->Release();
         return r;
@@ -841,6 +894,8 @@ struct Device final : tt::Com<Device, ID2D1Device6> {
     ~Device()
     {
         if (factory->idev == this) factory->idev = nullptr;
+        for (auto &kv : resource_textures) if (kv.second) kv.second->Release();
+        for (auto &kv : vertex_buffers) if (kv.second) kv.second->Release();
         for (void *p : { state, vs, ps, ps_op, cb_op, ps_fx, ps_kernel, rs, cb, mask, mask_srv }) d3d::release(p);
         for (void *b : blend) d3d::release(b);
         for (auto &a : samplers) for (auto &b : a) for (void *s : b) d3d::release(s);
@@ -856,13 +911,12 @@ struct Device final : tt::Com<Device, ID2D1Device6> {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         return qi(iid, out, { &IID_ID2D1Resource_, &IID_ID2D1Device, &IID_ID2D1Device1, &IID_ID2D1Device2, &IID_ID2D1Device3,
-                              &IID_ID2D1Device4, &IID_ID2D1Device5, &IID_ID2D1Device6 });
+                              &IID_ID2D1Device4, &IID_ID2D1Device5, &IID_ID2D1Device6, &IID_ID2D1Device7 });
     }
     void WINAPI GetFactory(ID2D1Factory **f) override { *f = factory; factory->AddRef(); }
     HRESULT WINAPI CreateDeviceContext(UINT32 options, ID2D1DeviceContext **out) override { return CreateDeviceContext1(options, (ID2D1DeviceContext1 **)out); }
     HRESULT WINAPI CreateDeviceContext1(UINT32 options, ID2D1DeviceContext1 **out) override;
-    HRESULT WINAPI CreatePrintControl(tt::IUnknown *, tt::IUnknown *, const void *, tt::IUnknown **out) override
-    { if (out) *out = nullptr; TT_FIXME("d2d1: printing is not implemented\n"); return E_NOTIMPL; }
+    HRESULT WINAPI CreatePrintControl(tt::IUnknown *wic, tt::IUnknown *target, const void *props, tt::IUnknown **out) override;
     /* 64-bit values: under the lock, a plain store tears on i386 */
     void WINAPI SetMaximumTextureMemory(UINT64 n) override { FLock l(factory); max_texture_memory = n; }
     UINT64 WINAPI GetMaximumTextureMemory() override { FLock l(factory); return max_texture_memory; }
@@ -876,6 +930,7 @@ struct Device final : tt::Com<Device, ID2D1Device6> {
     HRESULT WINAPI CreateDeviceContext4(UINT32 o, ID2D1DeviceContext4 **out) override { return CreateDeviceContext1(o, (ID2D1DeviceContext1 **)out); }
     HRESULT WINAPI CreateDeviceContext5(UINT32 o, ID2D1DeviceContext5 **out) override { return CreateDeviceContext1(o, (ID2D1DeviceContext1 **)out); }
     HRESULT WINAPI CreateDeviceContext6(UINT32 o, ID2D1DeviceContext6 **out) override { return CreateDeviceContext1(o, (ID2D1DeviceContext1 **)out); }
+    HRESULT WINAPI CreateDeviceContext7(UINT32 o, ID2D1DeviceContext7 **out) override { return CreateDeviceContext1(o, (ID2D1DeviceContext1 **)out); }
     /* the contexts of a device share one batch: submitting it flushes all that draw into the bitmap */
     void WINAPI FlushDeviceContexts(ID2D1Bitmap *) override { FLock l(factory); submit(); }
     HRESULT WINAPI GetDxgiDevice(tt::IUnknown **out) override
@@ -1252,7 +1307,8 @@ struct ListState {
 };
 struct ListOp {
     enum : UINT32 { AA, TEXT_AA, TAGS, PARAMS, TRANSFORM, BLEND, UNIT, CLEAR, GLYPHS, LINE, GEOMETRY, RECTANGLE, BITMAP, IMAGE,
-                    OPACITY_MASK, MESH, FILL_GEOMETRY, FILL_RECTANGLE, PUSH_CLIP, PUSH_LAYER, POP_CLIP, POP_LAYER, INK, SPRITES };
+                    OPACITY_MASK, MESH, FILL_GEOMETRY, FILL_RECTANGLE, PUSH_CLIP, PUSH_LAYER, POP_CLIP, POP_LAYER, INK, SPRITES,
+                    GRADIENT_MESH, GDI_METAFILE, GDI_METAFILE1 };
     UINT32 op = 0, u = 0, u2 = 0;
     bool has0 = false, has1 = false;   /* r[0], r[1] (p[0]) were given */
     float f = 0;
@@ -1301,6 +1357,9 @@ struct CommandList final : tt::Com<CommandList, ID2D1CommandList> {
     HRESULT mesh(tt::IUnknown *m, ID2D1Brush *b);
     HRESULT ink(tt::IUnknown *i, ID2D1Brush *b, tt::IUnknown *style);
     HRESULT sprites(tt::IUnknown *batch, UINT32 start, UINT32 n, ID2D1Bitmap *bmp, UINT32 interp, UINT32 options);
+    HRESULT gradient_mesh(tt::IUnknown *mesh);
+    HRESULT gdi_metafile(tt::IUnknown *mf, const D2D1_POINT_2F *offset);
+    HRESULT gdi_metafile1(tt::IUnknown *mf, const D2D1_RECT_F *dst, const D2D1_RECT_F *src);
     HRESULT fill_geometry(ID2D1Geometry *g, ID2D1Brush *b, ID2D1Brush *opacity);
     HRESULT fill_rectangle(const D2D1_RECT_F &r, ID2D1Brush *b);
     HRESULT push_clip(const D2D1_RECT_F &r, UINT32 aa);
@@ -1363,6 +1422,14 @@ HRESULT make_device(Factory *f, void *d3d_dev, bool own, Device **out);
 /* SVG documents (src/d2d1_svg.cpp): out is an ID2D1SvgDocument; drawing fails with what EndDraw reports */
 HRESULT svg_create_document(Factory *f, tt::IUnknown *stream, D2D1_SIZE_F viewport, tt::IUnknown **out);
 HRESULT svg_draw_document(ID2D1DeviceContext *dc, Factory *f, tt::IUnknown *doc);
+/* SVG glyph styles, gradient meshes, GDI metafiles, print control (src/d2d1.cpp) */
+HRESULT svg_glyph_style_create(Factory *f, tt::IUnknown **out);
+HRESULT svg_glyph_style_check(tt::IUnknown *style, Factory *f, ID2D1Brush **fill_out = nullptr);
+HRESULT gradient_mesh_create(Device *d, const D2D1_GRADIENT_MESH_PATCH *patches, UINT32 n, tt::IUnknown **out);
+HRESULT gradient_mesh_patches(tt::IUnknown *mesh, Device *d, const D2D1_GRADIENT_MESH_PATCH **out, UINT32 *count);
+HRESULT gradient_mesh_bounds(tt::IUnknown *mesh, Device *d, const Mat &xf, D2D1_RECT_F *bounds);
+HRESULT gdi_metafile_check(tt::IUnknown *mf, Factory *f, D2D1_RECT_F *bounds = nullptr);
+HRESULT gdi_metafile_play(tt::IUnknown *mf, Factory *f);
 StateBlock *state_block_of(ID2D1DrawingStateBlock *b);
 UINT system_dpi();
 } // namespace d2d

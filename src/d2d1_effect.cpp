@@ -426,6 +426,16 @@ TT_GUID(IID_ID2D1BorderTransform_, 0x4998735c, 0x3a19, 0x473c, 0x97, 0x81, 0x65,
 TT_GUID(IID_ID2D1OffsetTransform_, 0x3fe6adea, 0x7643, 0x4f53, 0xbd, 0x14, 0xa0, 0xce, 0x63, 0xf2, 0x40, 0x42);
 TT_GUID(IID_ID2D1BoundsAdjustmentTransform_, 0x90f732e2, 0x5092, 0x4606, 0xa8, 0x19, 0x86, 0x51, 0x97, 0x0b, 0xac, 0xcd);
 TT_GUID(IID_ID2D1VertexBuffer_,    0x9b8b1336, 0x00a5, 0x4668, 0x92, 0xb7, 0xce, 0xd5, 0xd8, 0xbf, 0x9b, 0x7b);
+TT_GUID(IID_ID2D1ResourceTexture,  0x688d15c3, 0x02b0, 0x438d, 0xb1, 0x3a, 0xd1, 0xb4, 0x4c, 0x32, 0xc3, 0x9a);
+TT_GUID(IID_ID2D1RenderInfo,       0x519ae1bd, 0xd19a, 0x420d, 0xb8, 0x49, 0x36, 0x4f, 0x59, 0x47, 0x76, 0xb7);
+TT_GUID(IID_ID2D1DrawInfo,         0x693ce632, 0x7f2f, 0x45de, 0x93, 0xfe, 0x18, 0xd8, 0x8b, 0x37, 0xaa, 0x21);
+TT_GUID(IID_ID2D1ComputeInfo,      0x5598b14b, 0x9fd7, 0x48b7, 0x9b, 0xdb, 0x8f, 0x09, 0x64, 0xeb, 0x38, 0xbc);
+TT_GUID(IID_ID2D1Transform,        0xef1a287d, 0x342a, 0x4f76, 0x8f, 0xdb, 0xda, 0x0d, 0x6e, 0xa9, 0xf9, 0x2b);
+TT_GUID(IID_ID2D1DrawTransform,    0x36bfdcb6, 0x9739, 0x435d, 0xa3, 0x0d, 0xa6, 0x53, 0xbe, 0xff, 0x6a, 0x6f);
+TT_GUID(IID_ID2D1ComputeTransform, 0x0d85573c, 0x01e3, 0x4f7d, 0xbf, 0xd9, 0x0d, 0x60, 0x60, 0x8b, 0xf3, 0xc3);
+TT_GUID(IID_ID2D1SourceTransform,  0xdb1800dd, 0x0c34, 0x4cf9, 0xbe, 0x90, 0x31, 0xcc, 0x0a, 0x56, 0x53, 0xe1);
+TT_GUID(IID_ID2D1AnalysisTransform, 0x0359dc30, 0x95e6, 0x4568, 0x90, 0x55, 0x27, 0x72, 0x0d, 0x13, 0x0e, 0x93);
+TT_GUID(IID_TT_D2D1CustomEffect,   0x7a17a2e8, 0x9e0a, 0x4c11, 0x8f, 0x3e, 0x54, 0x69, 0x74, 0x61, 0x6e, 0x69);
 
 typedef HRESULT (WINAPI *effect_factory_fn)(tt::IUnknown **effect_impl);
 typedef HRESULT (WINAPI *prop_set_fn)(tt::IUnknown *effect, const BYTE *data, UINT32 size);
@@ -437,12 +447,69 @@ struct PropertyBinding_ {
 };
 struct D2D1_POINT_2L_ { int32_t x, y; };
 struct D2D1_RECT_L_ { int32_t left, top, right, bottom; };
+struct D2D1_INPUT_DESCRIPTION_ { UINT32 filter; UINT32 levelOfDetailCount; };
+struct D2D1_VERTEX_RANGE_ { UINT32 startVertex; UINT32 vertexCount; };
+struct D2D1_RESOURCE_TEXTURE_PROPERTIES_ {
+    const UINT32 *extents;
+    UINT32 dimensions;
+    UINT32 bufferPrecision;
+    UINT32 channelDepth;
+    UINT32 filter;
+    const UINT32 *extendModes;
+};
 struct D2D1_BLEND_DESC_ {
     UINT32 src, dst, op, src_a, dst_a, op_a;
     float factor[4];
 };
+struct ID2D1ResourceTexture : tt::IUnknown {
+    virtual HRESULT WINAPI Update(const UINT32 *min_extents, const UINT32 *max_extents, const UINT32 *strides,
+                                  UINT32 dimensions, const BYTE *data, UINT32 data_count) = 0;
+};
+struct ID2D1RenderInfo : tt::IUnknown {
+    virtual HRESULT WINAPI SetInputDescription(UINT32 index, D2D1_INPUT_DESCRIPTION_ description) = 0;
+    virtual HRESULT WINAPI SetOutputBuffer(UINT32 precision, UINT32 depth) = 0;
+    virtual void WINAPI SetCached(BOOL is_cached) = 0;
+    virtual void WINAPI SetInstructionCountHint(UINT32 count) = 0;
+};
+struct ID2D1VertexBuffer_ : tt::IUnknown {
+    virtual HRESULT WINAPI Map(BYTE **data, UINT32 size) = 0;
+    virtual HRESULT WINAPI Unmap() = 0;
+};
+struct ID2D1DrawInfo : ID2D1RenderInfo {
+    virtual HRESULT WINAPI SetPixelShaderConstantBuffer(const BYTE *buffer, UINT32 size) = 0;
+    virtual HRESULT WINAPI SetResourceTexture(UINT32 index, ID2D1ResourceTexture *texture) = 0;
+    virtual HRESULT WINAPI SetVertexShaderConstantBuffer(const BYTE *buffer, UINT32 size) = 0;
+    virtual HRESULT WINAPI SetPixelShader(const GUID &id, UINT32 options) = 0;
+    virtual HRESULT WINAPI SetVertexProcessing(ID2D1VertexBuffer_ *buffer, UINT32 options, const D2D1_BLEND_DESC_ *desc,
+                                               const D2D1_VERTEX_RANGE_ *range, const GUID *shader) = 0;
+};
+struct ID2D1ComputeInfo : ID2D1RenderInfo {
+    virtual HRESULT WINAPI SetComputeShaderConstantBuffer(const BYTE *buffer, UINT32 size) = 0;
+    virtual HRESULT WINAPI SetComputeShader(const GUID &id) = 0;
+    virtual HRESULT WINAPI SetResourceTexture(UINT32 index, ID2D1ResourceTexture *texture) = 0;
+};
 struct ID2D1TransformNode_ : tt::IUnknown {
     virtual UINT32 WINAPI GetInputCount() = 0;
+};
+struct ID2D1Transform : ID2D1TransformNode_ {
+    virtual HRESULT WINAPI MapOutputRectToInputRects(const D2D1_RECT_L_ *output_rect, D2D1_RECT_L_ *input_rects, UINT32 input_rects_count) = 0;
+    virtual HRESULT WINAPI MapInputRectsToOutputRect(const D2D1_RECT_L_ *input_rects, const D2D1_RECT_L_ *input_opaque_rects,
+                                                     UINT32 input_rect_count, D2D1_RECT_L_ *output_rect, D2D1_RECT_L_ *output_opaque_rect) = 0;
+    virtual HRESULT WINAPI MapInvalidRect(UINT32 index, D2D1_RECT_L_ input_rect, D2D1_RECT_L_ *output_rect) = 0;
+};
+struct ID2D1DrawTransform : ID2D1Transform {
+    virtual HRESULT WINAPI SetDrawInfo(ID2D1DrawInfo *info) = 0;
+};
+struct ID2D1ComputeTransform : ID2D1Transform {
+    virtual HRESULT WINAPI SetComputeInfo(ID2D1ComputeInfo *info) = 0;
+    virtual HRESULT WINAPI CalculateThreadgroups(const D2D1_RECT_L_ *output_rect, UINT32 *dim_x, UINT32 *dim_y, UINT32 *dim_z) = 0;
+};
+struct ID2D1SourceTransform : ID2D1Transform {
+    virtual HRESULT WINAPI SetRenderInfo(ID2D1RenderInfo *info) = 0;
+    virtual HRESULT WINAPI Draw(ID2D1Bitmap1 *target, const D2D1_RECT_L_ *draw_rect, D2D1_POINT_2U target_origin) = 0;
+};
+struct ID2D1AnalysisTransform : tt::IUnknown {
+    virtual HRESULT WINAPI ProcessAnalysisResults(const BYTE *data, UINT32 size) = 0;
 };
 struct ID2D1ConcreteTransform_ : ID2D1TransformNode_ {
     virtual HRESULT WINAPI SetOutputBuffer(UINT32 precision, UINT32 depth) = 0;
@@ -471,10 +538,6 @@ struct D2D1_VERTEX_BUFFER_PROPS_ {
     UINT32 usage;
     const BYTE *data;
     UINT32 byteWidth;
-};
-struct ID2D1VertexBuffer_ : tt::IUnknown {
-    virtual HRESULT WINAPI Map(BYTE **data, UINT32 size) = 0;
-    virtual HRESULT WINAPI Unmap() = 0;
 };
 struct ID2D1TransformGraph_ : tt::IUnknown {
     virtual UINT32 WINAPI GetInputCount() = 0;
@@ -782,7 +845,7 @@ public:
     UINT32 WINAPI GetInputCount() override { return num_inputs_; }
     HRESULT WINAPI SetOutputBuffer(UINT32 p, UINT32 d) override
     {
-        if (p > 5u || d > 2u) return E_INVALIDARG;
+        if (p > 5u || (d != 0u && d != 1u && d != 4u)) return E_INVALIDARG;
         precision_ = p; depth_ = d; return S_OK;
     }
     void WINAPI SetCached(BOOL c) override { cached_ = c ? TRUE : FALSE; }
@@ -808,7 +871,7 @@ public:
     UINT32 WINAPI GetInputCount() override { return 1; }
     HRESULT WINAPI SetOutputBuffer(UINT32 p, UINT32 d) override
     {
-        if (p > 5u || d > 2u) return E_INVALIDARG;
+        if (p > 5u || (d != 0u && d != 1u && d != 4u)) return E_INVALIDARG;
         precision_ = p; depth_ = d; return S_OK;
     }
     void WINAPI SetCached(BOOL c) override { cached_ = c ? TRUE : FALSE; }
@@ -854,20 +917,262 @@ public:
     }
 };
 
+class ResourceTextureImpl final : public tt::Com<ResourceTextureImpl, ID2D1ResourceTexture> {
+public:
+    UINT32 dims_ = 1, extents_[3] = { 1, 1, 1 }, bpp_ = 4, precision_ = 0, depth_ = 0, filter_ = 0, extend_[3] = {};
+    std::vector<BYTE> data_;
+    ResourceTextureImpl(UINT32 dims, const UINT32 ext[3], UINT32 bpp, UINT32 prec, UINT32 depth, UINT32 filter, const UINT32 em[3], std::vector<BYTE> &&buf)
+        : dims_(dims), bpp_(bpp), precision_(prec), depth_(depth), filter_(filter), data_(std::move(buf))
+    {
+        for (int i = 0; i < 3; i++) { extents_[i] = ext[i]; extend_[i] = em[i]; }
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ID2D1ResourceTexture }); }
+    HRESULT WINAPI Update(const UINT32 *min_ext, const UINT32 *max_ext, const UINT32 *strides, UINT32 dimensions,
+                          const BYTE *data, UINT32 data_count) override
+    {
+        if (dimensions != dims_ || !data || !data_count || !tt_mem_readable(data, data_count)) return E_INVALIDARG;
+        if ((min_ext != nullptr) != (max_ext != nullptr)) return E_INVALIDARG;
+        UINT32 lo[3] = { 0, 0, 0 }, hi[3] = { extents_[0], extents_[1], extents_[2] };
+        if (min_ext) {
+            if (!tt_mem_readable(min_ext, dimensions * sizeof(UINT32)) || !tt_mem_readable(max_ext, dimensions * sizeof(UINT32)))
+                return E_INVALIDARG;
+            for (UINT32 i = 0; i < dimensions; i++) {
+                lo[i] = min_ext[i]; hi[i] = max_ext[i];
+                if (lo[i] >= hi[i] || hi[i] > extents_[i]) return E_INVALIDARG;
+            }
+        }
+        UINT32 w = hi[0] - lo[0], h = dims_ >= 2 ? hi[1] - lo[1] : 1u, dep = dims_ >= 3 ? hi[2] - lo[2] : 1u;
+        UINT32 row_bytes = w * bpp_;
+        UINT32 src_row_stride = row_bytes, src_slice_stride = row_bytes * h;
+        if (dims_ >= 2) {
+            if (strides) {
+                if (!tt_mem_readable(strides, (dims_ - 1) * sizeof(UINT32))) return E_INVALIDARG;
+                src_row_stride = strides[0];
+                if (h > 1 && src_row_stride < row_bytes) return E_INVALIDARG;
+                if (dims_ == 3) {
+                    src_slice_stride = strides[1];
+                    if (dep > 1 && (uint64_t)src_slice_stride < (uint64_t)(h - 1) * src_row_stride + row_bytes) return E_INVALIDARG;
+                }
+            }
+        }
+        uint64_t need = (uint64_t)(dep - 1) * src_slice_stride + (uint64_t)(h - 1) * src_row_stride + row_bytes;
+        if (need > data_count) return E_INVALIDARG;
+        size_t dst_row_stride = (size_t)extents_[0] * bpp_;
+        size_t dst_slice_stride = dst_row_stride * extents_[1];
+        for (UINT32 z = 0; z < dep; z++) {
+            for (UINT32 y = 0; y < h; y++) {
+                const BYTE *sp = data + (size_t)z * src_slice_stride + (size_t)y * src_row_stride;
+                BYTE *dp = data_.data() + (size_t)(lo[2] + z) * dst_slice_stride + (size_t)(lo[1] + y) * dst_row_stride + (size_t)lo[0] * bpp_;
+                memcpy(dp, sp, row_bytes);
+            }
+        }
+        return S_OK;
+    }
+};
+
+template <class D, class I> class RenderInfoBase : public tt::Com<D, I> {
+public:
+    Device *dev_;
+    UINT32 input_count_;
+    std::vector<D2D1_INPUT_DESCRIPTION_> input_descs_;
+    UINT32 precision_ = 0, depth_ = 0, hint_ = 0;
+    BOOL cached_ = FALSE;
+    RenderInfoBase(Device *d, UINT32 n) : dev_(d), input_count_(n), input_descs_(n, D2D1_INPUT_DESCRIPTION_{ 0, 0 }) { d->AddRef(); }
+    ~RenderInfoBase() { dev_->Release(); }
+    bool shader_loaded(const GUID &id) const
+    {
+        FLock l(dev_->factory);
+        for (const GUID &g : dev_->loaded_shaders) if (g == id) return true;
+        return false;
+    }
+    HRESULT WINAPI SetInputDescription(UINT32 idx, D2D1_INPUT_DESCRIPTION_ desc) override
+    {
+        if (idx >= input_count_) return E_INVALIDARG;
+        input_descs_[idx] = desc;
+        return S_OK;
+    }
+    HRESULT WINAPI SetOutputBuffer(UINT32 p, UINT32 d) override
+    {
+        if (p > 5u || (d != 0u && d != 1u && d != 4u)) return E_INVALIDARG;
+        precision_ = p; depth_ = d;
+        return S_OK;
+    }
+    void WINAPI SetCached(BOOL c) override { cached_ = c ? TRUE : FALSE; }
+    void WINAPI SetInstructionCountHint(UINT32 c) override { hint_ = c; }
+};
+
+class RenderInfoImpl final : public RenderInfoBase<RenderInfoImpl, ID2D1RenderInfo> {
+public:
+    using RenderInfoBase::RenderInfoBase;
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ID2D1RenderInfo }); }
+};
+
+class DrawInfoImpl final : public RenderInfoBase<DrawInfoImpl, ID2D1DrawInfo> {
+public:
+    std::vector<BYTE> ps_cb_, vs_cb_;
+    ID2D1ResourceTexture *textures_[16] = {};
+    GUID ps_id_ = {}, vs_id_ = {};
+    bool has_ps_ = false, has_vs_ = false;
+    UINT32 pixel_opts_ = 0, vertex_opts_ = 0;
+    ID2D1VertexBuffer_ *vbuf_ = nullptr;
+    D2D1_BLEND_DESC_ blend_ = {};
+    D2D1_VERTEX_RANGE_ vrange_ = {};
+    using RenderInfoBase::RenderInfoBase;
+    ~DrawInfoImpl()
+    {
+        for (auto *t : textures_) if (t) t->Release();
+        if (vbuf_) vbuf_->Release();
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ID2D1RenderInfo, &IID_ID2D1DrawInfo }); }
+    HRESULT WINAPI SetPixelShaderConstantBuffer(const BYTE *buf, UINT32 sz) override
+    {
+        if ((sz && (!buf || !tt_mem_readable(buf, sz))) || sz > 65536u) return E_INVALIDARG;
+        ps_cb_.assign(buf, buf + sz);
+        return S_OK;
+    }
+    HRESULT WINAPI SetResourceTexture(UINT32 idx, ID2D1ResourceTexture *tex) override
+    {
+        if (idx >= 16u) return E_INVALIDARG;
+        ID2D1ResourceTexture *nt = nullptr;
+        if (tex) {
+            if (!safe_com_vtable(tex) || FAILED(tex->QueryInterface(IID_ID2D1ResourceTexture, (void **)&nt)) || !nt) return E_INVALIDARG;
+        }
+        if (textures_[idx]) textures_[idx]->Release();
+        textures_[idx] = nt;
+        return S_OK;
+    }
+    HRESULT WINAPI SetVertexShaderConstantBuffer(const BYTE *buf, UINT32 sz) override
+    {
+        if ((sz && (!buf || !tt_mem_readable(buf, sz))) || sz > 65536u) return E_INVALIDARG;
+        vs_cb_.assign(buf, buf + sz);
+        return S_OK;
+    }
+    HRESULT WINAPI SetPixelShader(const GUID &id, UINT32 opts) override
+    {
+        const GUID *pid = tt_refiid_ptr(id);
+        if (!pid || !tt_mem_readable(pid, sizeof(GUID)) || opts > 1u) return E_INVALIDARG;
+        if (!shader_loaded(*pid)) return (HRESULT)0x80070490u;
+        ps_id_ = *pid; has_ps_ = true; pixel_opts_ = opts;
+        return S_OK;
+    }
+    HRESULT WINAPI SetVertexProcessing(ID2D1VertexBuffer_ *buf, UINT32 opts, const D2D1_BLEND_DESC_ *blend,
+                                       const D2D1_VERTEX_RANGE_ *range, const GUID *shader) override
+    {
+        if (opts > 7u) return E_INVALIDARG;
+        if (blend && !tt_mem_readable(blend, sizeof(*blend))) return E_INVALIDARG;
+        if (range && !tt_mem_readable(range, sizeof(*range))) return E_INVALIDARG;
+        if (shader) {
+            if (!tt_mem_readable(shader, sizeof(GUID))) return E_INVALIDARG;
+            if (!shader_loaded(*shader)) return (HRESULT)0x80070490u;
+        }
+        ID2D1VertexBuffer_ *nb = nullptr;
+        if (buf) {
+            if (!safe_com_vtable(buf) || FAILED(buf->QueryInterface(IID_ID2D1VertexBuffer_, (void **)&nb)) || !nb) return E_INVALIDARG;
+        }
+        if (vbuf_) vbuf_->Release();
+        vbuf_ = nb;
+        vertex_opts_ = opts;
+        if (blend) memcpy(&blend_, blend, sizeof(blend_));
+        if (range) memcpy(&vrange_, range, sizeof(vrange_));
+        if (shader) { vs_id_ = *shader; has_vs_ = true; } else has_vs_ = false;
+        return S_OK;
+    }
+};
+
+class ComputeInfoImpl final : public RenderInfoBase<ComputeInfoImpl, ID2D1ComputeInfo> {
+public:
+    std::vector<BYTE> cs_cb_;
+    ID2D1ResourceTexture *textures_[16] = {};
+    GUID cs_id_ = {};
+    bool has_cs_ = false;
+    using RenderInfoBase::RenderInfoBase;
+    ~ComputeInfoImpl() { for (auto *t : textures_) if (t) t->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ID2D1RenderInfo, &IID_ID2D1ComputeInfo }); }
+    HRESULT WINAPI SetComputeShaderConstantBuffer(const BYTE *buf, UINT32 sz) override
+    {
+        if ((sz && (!buf || !tt_mem_readable(buf, sz))) || sz > 65536u) return E_INVALIDARG;
+        cs_cb_.assign(buf, buf + sz);
+        return S_OK;
+    }
+    HRESULT WINAPI SetComputeShader(const GUID &id) override
+    {
+        const GUID *pid = tt_refiid_ptr(id);
+        if (!pid || !tt_mem_readable(pid, sizeof(GUID))) return E_INVALIDARG;
+        if (!shader_loaded(*pid)) return (HRESULT)0x80070490u;
+        cs_id_ = *pid; has_cs_ = true;
+        return S_OK;
+    }
+    HRESULT WINAPI SetResourceTexture(UINT32 idx, ID2D1ResourceTexture *tex) override
+    {
+        if (idx >= 16u) return E_INVALIDARG;
+        ID2D1ResourceTexture *nt = nullptr;
+        if (tex) {
+            if (!safe_com_vtable(tex) || FAILED(tex->QueryInterface(IID_ID2D1ResourceTexture, (void **)&nt)) || !nt) return E_INVALIDARG;
+        }
+        if (textures_[idx]) textures_[idx]->Release();
+        textures_[idx] = nt;
+        return S_OK;
+    }
+};
+
 class TransformGraphImpl final : public tt::Com<TransformGraphImpl, ID2D1TransformGraph_> {
 public:
+    struct NodeInfo {
+        ID2D1TransformNode_ *node = nullptr;
+        tt::IUnknown *info = nullptr;
+    };
+    Device *dev_;
     UINT32 input_count_;
-    std::vector<ID2D1TransformNode_ *> nodes_;
+    std::vector<NodeInfo> nodes_;
     ID2D1TransformNode_ *output_ = nullptr;
     bool single_ = false;
-    explicit TransformGraphImpl(UINT32 n) : input_count_(n) {}
-    ~TransformGraphImpl() { clear_nodes(); }
+    UINT32 passthrough_idx_ = 0;
+    bool passthrough_ = false;
+    TransformGraphImpl(Device *d, UINT32 n) : dev_(d), input_count_(n) { d->AddRef(); }
+    ~TransformGraphImpl() { clear_nodes(); dev_->Release(); }
     void clear_nodes()
     {
-        for (auto *n : nodes_) n->Release();
+        for (auto &e : nodes_) { if (e.info) e.info->Release(); if (e.node) e.node->Release(); }
         nodes_.clear();
         output_ = nullptr;
         single_ = false;
+        passthrough_ = false;
+    }
+    HRESULT bind_node_info(ID2D1TransformNode_ *tn, tt::IUnknown **out_info)
+    {
+        *out_info = nullptr;
+        UINT32 n_in = tn->GetInputCount();
+        ID2D1DrawTransform *dt = nullptr;
+        if (SUCCEEDED(tn->QueryInterface(IID_ID2D1DrawTransform, (void **)&dt)) && dt) {
+            auto *di = new (std::nothrow) DrawInfoImpl(dev_, n_in);
+            if (!di) { dt->Release(); return E_OUTOFMEMORY; }
+            HRESULT hr = dt->SetDrawInfo(di);
+            dt->Release();
+            if (FAILED(hr)) { di->Release(); return hr; }
+            *out_info = di;
+            return S_OK;
+        }
+        ID2D1ComputeTransform *ct = nullptr;
+        if (SUCCEEDED(tn->QueryInterface(IID_ID2D1ComputeTransform, (void **)&ct)) && ct) {
+            auto *ci = new (std::nothrow) ComputeInfoImpl(dev_, n_in);
+            if (!ci) { ct->Release(); return E_OUTOFMEMORY; }
+            HRESULT hr = ct->SetComputeInfo(ci);
+            ct->Release();
+            if (FAILED(hr)) { ci->Release(); return hr; }
+            *out_info = ci;
+            return S_OK;
+        }
+        ID2D1SourceTransform *st = nullptr;
+        if (SUCCEEDED(tn->QueryInterface(IID_ID2D1SourceTransform, (void **)&st)) && st) {
+            auto *ri = new (std::nothrow) RenderInfoImpl(dev_, n_in);
+            if (!ri) { st->Release(); return E_OUTOFMEMORY; }
+            HRESULT hr = st->SetRenderInfo(ri);
+            st->Release();
+            if (FAILED(hr)) { ri->Release(); return hr; }
+            *out_info = ri;
+            return S_OK;
+        }
+        return S_OK;
     }
     bool has_node(tt::IUnknown *u, ID2D1TransformNode_ **out_tn = nullptr)
     {
@@ -875,7 +1180,7 @@ public:
         ID2D1TransformNode_ *tn = nullptr;
         if (u->QueryInterface(IID_ID2D1TransformNode_, (void **)&tn) < 0 || !tn) return false;
         bool found = false;
-        for (auto *n : nodes_) if (n == tn) { found = true; break; }
+        for (auto &e : nodes_) if (e.node == tn) { found = true; break; }
         if (found && out_tn) *out_tn = tn;
         else tn->Release();
         return found;
@@ -888,8 +1193,11 @@ public:
         ID2D1TransformNode_ *tn = nullptr;
         if (u->QueryInterface(IID_ID2D1TransformNode_, (void **)&tn) < 0 || !tn) return E_INVALIDARG;
         if (tn->GetInputCount() != input_count_) { tn->Release(); return E_INVALIDARG; }
+        tt::IUnknown *info = nullptr;
+        HRESULT hr = bind_node_info(tn, &info);
+        if (FAILED(hr)) { tn->Release(); return hr; }
         clear_nodes();
-        nodes_.push_back(tn);
+        nodes_.push_back({ tn, info });
         output_ = tn;
         single_ = true;
         return S_OK;
@@ -899,8 +1207,11 @@ public:
         if (!u || single_) return E_INVALIDARG;
         ID2D1TransformNode_ *tn = nullptr;
         if (u->QueryInterface(IID_ID2D1TransformNode_, (void **)&tn) < 0 || !tn) return E_INVALIDARG;
-        for (auto *n : nodes_) if (n == tn) { tn->Release(); return E_INVALIDARG; }
-        nodes_.push_back(tn);
+        for (auto &e : nodes_) if (e.node == tn) { tn->Release(); return E_INVALIDARG; }
+        tt::IUnknown *info = nullptr;
+        HRESULT hr = bind_node_info(tn, &info);
+        if (FAILED(hr)) { tn->Release(); return hr; }
+        nodes_.push_back({ tn, info });
         return S_OK;
     }
     HRESULT WINAPI RemoveNode(tt::IUnknown *u) override
@@ -909,9 +1220,10 @@ public:
         ID2D1TransformNode_ *tn = nullptr;
         if (u->QueryInterface(IID_ID2D1TransformNode_, (void **)&tn) < 0 || !tn) return (HRESULT)0x80070490u; /* ERROR_NOT_FOUND */
         for (size_t i = 0; i < nodes_.size(); i++) {
-            if (nodes_[i] == tn) {
+            if (nodes_[i].node == tn) {
                 if (output_ == tn) output_ = nullptr;
-                nodes_[i]->Release();
+                if (nodes_[i].info) nodes_[i].info->Release();
+                nodes_[i].node->Release();
                 nodes_.erase(nodes_.begin() + (long)i);
                 if (nodes_.empty()) single_ = false;
                 tn->Release();
@@ -953,6 +1265,8 @@ public:
     {
         if (idx >= input_count_) return E_INVALIDARG;
         clear_nodes();
+        passthrough_ = true;
+        passthrough_idx_ = idx;
         return S_OK;
     }
 };
@@ -975,14 +1289,8 @@ public:
 class EffectContextImpl final : public tt::Com<EffectContextImpl, ID2D1EffectContext_> {
 public:
     Device *dev_;
-    std::vector<std::pair<GUID, VertexBufferImpl *>> vbufs_;
     explicit EffectContextImpl(Device *d) : dev_(d) { dev_->AddRef(); }
-    ~EffectContextImpl()
-    {
-        for (auto &kv : vbufs_) kv.second->Release();
-        vbufs_.clear();
-        dev_->Release();
-    }
+    ~EffectContextImpl() { dev_->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ID2D1EffectContext_ }); }
     void WINAPI GetDpi(float *dx, float *dy) override { if (dx) *dx = 96.0f; if (dy) *dy = 96.0f; }
     HRESULT WINAPI CreateEffect(const GUID &clsid, tt::IUnknown **effect) override { return effect_create(dev_, clsid, effect); }
@@ -1059,8 +1367,73 @@ public:
         for (const GUID &g : dev_->loaded_shaders) if (g == *pid) return TRUE;
         return FALSE;
     }
-    HRESULT WINAPI CreateResourceTexture(const GUID *, const void *, const BYTE *, const UINT32 *, UINT32, tt::IUnknown **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI FindResourceTexture(const GUID *, tt::IUnknown **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI CreateResourceTexture(const GUID *resource_id, const void *props_raw, const BYTE *data, const UINT32 *strides,
+                                         UINT32 data_size, tt::IUnknown **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        if (!props_raw || !tt_mem_readable(props_raw, sizeof(D2D1_RESOURCE_TEXTURE_PROPERTIES_))) return E_INVALIDARG;
+        D2D1_RESOURCE_TEXTURE_PROPERTIES_ p{};
+        memcpy(&p, props_raw, sizeof(p));
+        if (p.dimensions < 1u || p.dimensions > 3u || p.bufferPrecision > 5u ||
+            (p.channelDepth != 0u && p.channelDepth != 1u && p.channelDepth != 4u))
+            return E_INVALIDARG;
+        if (!p.extents || !tt_mem_readable(p.extents, p.dimensions * sizeof(UINT32))) return E_INVALIDARG;
+        if (!p.extendModes || !tt_mem_readable(p.extendModes, p.dimensions * sizeof(UINT32))) return E_INVALIDARG;
+        UINT32 ext[3] = { 1, 1, 1 }, em[3] = { 0, 0, 0 };
+        for (UINT32 i = 0; i < p.dimensions; i++) {
+            ext[i] = p.extents[i]; em[i] = p.extendModes[i];
+            if (!ext[i] || ext[i] > 16384u || em[i] > 2u) return E_INVALIDARG;
+        }
+        GUID id{};
+        bool has_id = false;
+        if (resource_id) {
+            if (!tt_mem_readable(resource_id, sizeof(GUID))) return E_INVALIDARG;
+            id = *resource_id;
+            has_id = true;
+            FLock l(dev_->factory);
+            for (auto &kv : dev_->resource_textures) {
+                if (kv.first == id) { kv.second->AddRef(); *out = kv.second; return S_OK; }
+            }
+        }
+        UINT32 bpc = p.bufferPrecision >= 5u ? 4u : p.bufferPrecision >= 3u ? 2u : 1u;
+        UINT32 ch = p.channelDepth == 1u ? 1u : 4u;
+        UINT32 bpp = bpc * ch;
+        uint64_t total = (uint64_t)ext[0] * ext[1] * ext[2] * bpp;
+        if (!total || total > (64u << 20)) return E_INVALIDARG;
+        std::vector<BYTE> buf((size_t)total, 0);
+        auto *rt = new (std::nothrow) ResourceTextureImpl(p.dimensions, ext, bpp, p.bufferPrecision, p.channelDepth, p.filter, em, std::move(buf));
+        if (!rt) return E_OUTOFMEMORY;
+        if (data) {
+            HRESULT hr = rt->Update(nullptr, nullptr, strides, p.dimensions, data, data_size);
+            if (FAILED(hr)) { rt->Release(); return hr; }
+        }
+        if (has_id) {
+            tt::IUnknown *existing = nullptr;
+            {
+                FLock l(dev_->factory);
+                for (auto &kv : dev_->resource_textures) {
+                    if (kv.first == id) { existing = kv.second; existing->AddRef(); break; }
+                }
+                if (!existing) { rt->AddRef(); dev_->resource_textures.push_back({ id, rt }); }
+            }
+            if (existing) { rt->Release(); *out = existing; return S_OK; }
+        }
+        *out = rt;
+        return S_OK;
+    }
+    HRESULT WINAPI FindResourceTexture(const GUID *resource_id, tt::IUnknown **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        if (!resource_id || !tt_mem_readable(resource_id, sizeof(GUID))) return E_INVALIDARG;
+        GUID id = *resource_id;
+        FLock l(dev_->factory);
+        for (auto &kv : dev_->resource_textures) {
+            if (kv.first == id) { kv.second->AddRef(); *out = kv.second; return S_OK; }
+        }
+        return (HRESULT)0x80070490u;
+    }
     HRESULT WINAPI CreateVertexBuffer(const void *props_raw, const GUID *resource_id, const void *custom_props, tt::IUnknown **out) override
     {
         (void)custom_props;
@@ -1077,7 +1450,7 @@ public:
             id = *resource_id;
             has_id = true;
             FLock l(dev_->factory);
-            for (auto &kv : vbufs_) {
+            for (auto &kv : dev_->vertex_buffers) {
                 if (kv.first == id) {
                     kv.second->AddRef();
                     *out = kv.second;
@@ -1091,10 +1464,10 @@ public:
         auto *vb = new (std::nothrow) VertexBufferImpl(std::move(buf));
         if (!vb) return E_OUTOFMEMORY;
         if (has_id) {
-            VertexBufferImpl *existing = nullptr;
+            tt::IUnknown *existing = nullptr;
             {
                 FLock l(dev_->factory);
-                for (auto &kv : vbufs_) {
+                for (auto &kv : dev_->vertex_buffers) {
                     if (kv.first == id) {
                         existing = kv.second;
                         existing->AddRef();
@@ -1103,7 +1476,7 @@ public:
                 }
                 if (!existing) {
                     vb->AddRef();
-                    vbufs_.push_back({ id, vb });
+                    dev_->vertex_buffers.push_back({ id, vb });
                 }
             }
             if (existing) {
@@ -1122,7 +1495,7 @@ public:
         if (!resource_id || !tt_mem_readable(resource_id, sizeof(GUID))) return E_INVALIDARG;
         GUID id = *resource_id;
         FLock l(dev_->factory);
-        for (auto &kv : vbufs_) {
+        for (auto &kv : dev_->vertex_buffers) {
             if (kv.first == id) {
                 kv.second->AddRef();
                 *out = kv.second;
@@ -1131,10 +1504,23 @@ public:
         }
         return (HRESULT)0x80070490u; /* HRESULT_FROM_WIN32(ERROR_NOT_FOUND) */
     }
-    HRESULT WINAPI CreateColorContext(UINT32, const BYTE *, UINT32, tt::IUnknown **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI CreateColorContextFromFilename(const WCHAR *, tt::IUnknown **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI CreateColorContextFromWicColorContext(tt::IUnknown *, tt::IUnknown **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI CheckFeatureSupport(UINT32, void *, UINT32) override { return E_NOTIMPL; }
+    HRESULT WINAPI CreateColorContext(UINT32 space, const BYTE *profile, UINT32 size, tt::IUnknown **out) override
+    { return color_context_create(dev_->factory, space, profile, size, (ID2D1ColorContext **)out); }
+    HRESULT WINAPI CreateColorContextFromFilename(const WCHAR *filename, tt::IUnknown **out) override
+    { return color_context_from_file(dev_->factory, filename, (ID2D1ColorContext **)out); }
+    HRESULT WINAPI CreateColorContextFromWicColorContext(tt::IUnknown *wic_cc, tt::IUnknown **out) override
+    { return color_context_from_wic(dev_->factory, (IWICColorContext_ *)wic_cc, (ID2D1ColorContext **)out); }
+    HRESULT WINAPI CheckFeatureSupport(UINT32 feature, void *data, UINT32 size) override
+    {
+        if (!data || !tt_mem_writable(data, size)) return E_INVALIDARG;
+        if (feature == 0u /* D2D1_FEATURE_DOUBLES */ || feature == 1u /* D2D1_FEATURE_D3D10_X_HARDWARE_OPTIONS */) {
+            if (size != sizeof(BOOL)) return E_INVALIDARG;
+            BOOL v = feature == 1u ? TRUE : FALSE;
+            memcpy(data, &v, sizeof(v));
+            return S_OK;
+        }
+        return E_INVALIDARG;
+    }
     BOOL WINAPI IsBufferPrecisionSupported(UINT32 p) override { return p <= 5; }
 };
 
@@ -1154,6 +1540,9 @@ public:
     EffectContextImpl *ectx = nullptr;
     TransformGraphImpl *graph = nullptr;
     std::vector<ID2D1Image *> inputs;
+    std::vector<D2D1_RECT_F> dirty;
+    bool dirty_all = true;
+    UINT32 pending_change = 1u /* D2D1_CHANGE_TYPE_PROPERTIES */;
 
     CustomEffect(Device *d, std::shared_ptr<CustomEffectDesc> cd, ID2D1EffectImpl_ *im, EffectContextImpl *ec, TransformGraphImpl *gr)
         : dev(d), desc(std::move(cd)), impl(im), ectx(ec), graph(gr), inputs(desc->input_names_vec.size())
@@ -1212,6 +1601,7 @@ public:
         *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        if (*piid == IID_TT_D2D1CustomEffect) { AddRef(); *out = this; return S_OK; }
         if (*piid == IID_IUnknown || *piid == IID_ID2D1Effect || *piid == IID_ID2D1Properties) *out = static_cast<ID2D1Effect *>(this);
         else if (*piid == IID_ID2D1Image || *piid == IID_ID2D1Resource_) *out = &output;
         else return E_NOINTERFACE;
@@ -1354,7 +1744,7 @@ public:
         if (n < desc->min_inputs || n > desc->max_inputs) return E_INVALIDARG;
         if (n > 65536) return E_OUTOFMEMORY;
         std::vector<ID2D1Image *> gone;
-        TransformGraphImpl *ng = new (std::nothrow) TransformGraphImpl(n);
+        TransformGraphImpl *ng = new (std::nothrow) TransformGraphImpl(dev, n);
         if (!ng) return E_OUTOFMEMORY;
         TransformGraphImpl *old_g = nullptr;
         {
@@ -1468,7 +1858,7 @@ HRESULT effect_create(Device *d, const GUID &clsid, tt::IUnknown **out)
     unk->Release();
     if (FAILED(hr) || !impl) return FAILED(hr) ? hr : E_NOINTERFACE;
     auto *ectx = new (std::nothrow) EffectContextImpl(d);
-    auto *graph = new (std::nothrow) TransformGraphImpl((UINT32)cd->input_names_vec.size());
+    auto *graph = new (std::nothrow) TransformGraphImpl(d, (UINT32)cd->input_names_vec.size());
     if (!ectx || !graph) {
         if (ectx) ectx->Release();
         if (graph) graph->Release();
@@ -1562,6 +1952,208 @@ HRESULT Factory::GetEffectProperties(const GUID &clsid, tt::IUnknown **out)
     b->entries.push_back(entry(P_MIN_INPUTS, "MinInputs", T_UINT32, cd->min_inputs));
     b->entries.push_back(entry(P_MAX_INPUTS, "MaxInputs", T_UINT32, cd->max_inputs));
     *out = b;
+    return S_OK;
+}
+
+static CustomEffect *custom_effect_of(tt::IUnknown *o)
+{
+    CustomEffect *ce = nullptr;
+    if (!safe_com_vtable(o) || FAILED(o->QueryInterface(IID_TT_D2D1CustomEffect, (void **)&ce))) return nullptr;
+    ce->Release();
+    return ce;
+}
+bool is_custom_effect(tt::IUnknown *o) { return custom_effect_of(o) != nullptr; }
+
+static D2D1_RECT_L_ rectf_to_rectl(const D2D1_RECT_F &r)
+{
+    auto clamp_i = [](float v) -> int32_t {
+        if (!isfinite(v)) return v < 0 ? INT32_MIN : INT32_MAX;
+        if (v < (float)INT32_MIN) return INT32_MIN;
+        if (v > (float)INT32_MAX) return INT32_MAX;
+        return (int32_t)v;
+    };
+    return { clamp_i(floorf(r.left)), clamp_i(floorf(r.top)), clamp_i(ceilf(r.right)), clamp_i(ceilf(r.bottom)) };
+}
+static HRESULT custom_input_rectl(const EffectHost &h, ID2D1Image *img, D2D1_RECT_L_ *out)
+{
+    *out = { 0, 0, 0, 0 };
+    if (!img) return S_OK;
+    if (Bitmap *b = bitmap_of(img, h.dev->factory)) {
+        *out = { 0, 0, (int32_t)b->w, (int32_t)b->h };
+        return S_OK;
+    }
+    D2D1_RECT_F r = {};
+    HRESULT hr = E_INVALIDARG;
+    if (Effect *e = effect_of(img)) hr = effect_bounds(h, e, &r);
+    else if (is_custom_effect(img)) hr = custom_effect_bounds(h, img, &r);
+    else if (CommandList *cl = list_of(img)) hr = list_bounds(cl, IDENTITY, h.dpix, h.dpiy, &r);
+    if (FAILED(hr)) return hr;
+    *out = rectf_to_rectl(r);
+    return S_OK;
+}
+
+HRESULT custom_effect_bounds(const EffectHost &h, tt::IUnknown *o, D2D1_RECT_F *out)
+{
+    CustomEffect *ce = custom_effect_of(o);
+    if (!ce || !out) return E_INVALIDARG;
+    if (ce->dev->factory != h.dev->factory) return D2DERR_WRONG_FACTORY;
+    if (ce->impl) {
+        HRESULT hr = ce->impl->PrepareForRender(ce->pending_change);
+        if (FAILED(hr)) return hr;
+        ce->pending_change = 0;
+    }
+    if (ce->graph && ce->graph->passthrough_ && ce->graph->passthrough_idx_ < ce->inputs.size()) {
+        D2D1_RECT_L_ ir{};
+        HRESULT hr = custom_input_rectl(h, ce->inputs[ce->graph->passthrough_idx_], &ir);
+        if (FAILED(hr)) return hr;
+        *out = { (float)ir.left / (float)h.sx(), (float)ir.top / (float)h.sy(), (float)ir.right / (float)h.sx(), (float)ir.bottom / (float)h.sy() };
+        return S_OK;
+    }
+    ID2D1TransformNode_ *node = ce->graph ? ce->graph->output_ : nullptr;
+    ID2D1Transform *tr = nullptr;
+    if (node && SUCCEEDED(node->QueryInterface(IID_ID2D1Transform, (void **)&tr)) && tr) {
+        UINT32 n = tr->GetInputCount();
+        std::vector<D2D1_RECT_L_> in_rects(n, D2D1_RECT_L_{ 0, 0, 0, 0 });
+        std::vector<D2D1_RECT_L_> in_opaque(n, D2D1_RECT_L_{ 0, 0, 0, 0 });
+        for (UINT32 i = 0; i < n && i < ce->inputs.size(); i++) {
+            HRESULT hr = custom_input_rectl(h, ce->inputs[i], &in_rects[i]);
+            if (FAILED(hr)) { tr->Release(); return hr; }
+        }
+        D2D1_RECT_L_ out_r{}, out_op{};
+        HRESULT hr = tr->MapInputRectsToOutputRect(n ? in_rects.data() : nullptr, n ? in_opaque.data() : nullptr, n, &out_r, &out_op);
+        tr->Release();
+        if (FAILED(hr)) return hr;
+        *out = { (float)out_r.left / (float)h.sx(), (float)out_r.top / (float)h.sy(), (float)out_r.right / (float)h.sx(), (float)out_r.bottom / (float)h.sy() };
+        return S_OK;
+    }
+    *out = { 0, 0, 0, 0 };
+    return S_OK;
+}
+
+HRESULT custom_effect_draw(ID2D1DeviceContext *dc, const EffectHost &h, tt::IUnknown *o, D2D1_POINT_2F offset,
+                           const D2D1_RECT_F *rect, UINT32 interp, UINT32 composite)
+{
+    CustomEffect *ce = custom_effect_of(o);
+    if (!ce) return E_INVALIDARG;
+    if (ce->dev->factory != h.dev->factory) return D2DERR_WRONG_FACTORY;
+    if (ce->dev->dev != h.dev->dev) return D2DERR_WRONG_RESOURCE_DOMAIN;
+    if (ce->impl) {
+        HRESULT hr = ce->impl->PrepareForRender(ce->pending_change);
+        if (FAILED(hr)) return hr;
+        ce->pending_change = 0;
+    }
+    ce->dirty.clear();
+    ce->dirty_all = false;
+    if (ce->graph && ce->graph->passthrough_ && ce->graph->passthrough_idx_ < ce->inputs.size()) {
+        if (ID2D1Image *in = ce->inputs[ce->graph->passthrough_idx_]) dc->DrawImage(in, &offset, rect, interp, composite);
+        return S_OK;
+    }
+    ID2D1TransformNode_ *node = ce->graph ? ce->graph->output_ : nullptr;
+    if (!node) return S_OK;
+    D2D1_RECT_F bounds = {};
+    HRESULT hr = custom_effect_bounds(h, o, &bounds);
+    if (FAILED(hr)) return hr;
+    D2D1_RECT_L_ out_r = rectf_to_rectl(rect ? *rect : bounds);
+    ID2D1Transform *tr = nullptr;
+    if (SUCCEEDED(node->QueryInterface(IID_ID2D1Transform, (void **)&tr)) && tr) {
+        UINT32 n = tr->GetInputCount();
+        std::vector<D2D1_RECT_L_> req(n);
+        hr = tr->MapOutputRectToInputRects(&out_r, n ? req.data() : nullptr, n);
+        tr->Release();
+        if (FAILED(hr)) return hr;
+    }
+    ID2D1SourceTransform *st = nullptr;
+    if (SUCCEEDED(node->QueryInterface(IID_ID2D1SourceTransform, (void **)&st)) && st) {
+        int32_t w = out_r.right - out_r.left, ht = out_r.bottom - out_r.top;
+        if (w > 0 && ht > 0) {
+            UINT32 bw = (UINT32)std::min<int32_t>(w, 4096), bh = (UINT32)std::min<int32_t>(ht, 4096);
+            Bitmap *tmp = nullptr;
+            D2D1_PIXEL_FORMAT pf = { DXGI_FORMAT_B8G8R8A8_UNORM_, D2D1_ALPHA_MODE_PREMULTIPLIED };
+            hr = bitmap_create(ce->dev, { bw, bh }, nullptr, 0, pf, h.dpix, h.dpiy, 0, &tmp);
+            if (SUCCEEDED(hr)) {
+                D2D1_RECT_L_ dr = { out_r.left, out_r.top, out_r.left + (int32_t)bw, out_r.top + (int32_t)bh };
+                hr = st->Draw(tmp, &dr, { 0, 0 });
+                if (SUCCEEDED(hr)) dc->DrawImage(tmp, &offset, nullptr, interp, composite);
+                tmp->Release();
+            }
+        }
+        st->Release();
+        return hr;
+    }
+    ID2D1ComputeTransform *ct = nullptr;
+    if (SUCCEEDED(node->QueryInterface(IID_ID2D1ComputeTransform, (void **)&ct)) && ct) {
+        UINT32 dx = 0, dy = 0, dz = 0;
+        hr = ct->CalculateThreadgroups(&out_r, &dx, &dy, &dz);
+        ct->Release();
+        if (FAILED(hr)) return hr;
+    }
+    ID2D1AnalysisTransform *at = nullptr;
+    if (SUCCEEDED(node->QueryInterface(IID_ID2D1AnalysisTransform, (void **)&at)) && at) {
+        BYTE sample[16] = {};
+        hr = at->ProcessAnalysisResults(sample, sizeof(sample));
+        at->Release();
+        if (FAILED(hr)) return hr;
+    }
+    return S_OK;
+}
+
+HRESULT custom_effect_invalidate(const EffectHost &h, tt::IUnknown *o, UINT32 input, const D2D1_RECT_F &r)
+{
+    CustomEffect *ce = custom_effect_of(o);
+    if (!ce || input >= ce->inputs.size()) return E_INVALIDARG;
+    if (ce->dev->factory != h.dev->factory) return D2DERR_WRONG_FACTORY;
+    ID2D1TransformNode_ *node = ce->graph ? ce->graph->output_ : nullptr;
+    ID2D1Transform *tr = nullptr;
+    if (node && SUCCEEDED(node->QueryInterface(IID_ID2D1Transform, (void **)&tr)) && tr) {
+        D2D1_RECT_L_ out_r{};
+        HRESULT hr = tr->MapInvalidRect(input, rectf_to_rectl(r), &out_r);
+        tr->Release();
+        if (FAILED(hr)) return hr;
+        ce->dirty.push_back({ (float)out_r.left / (float)h.sx(), (float)out_r.top / (float)h.sy(), (float)out_r.right / (float)h.sx(), (float)out_r.bottom / (float)h.sy() });
+        return S_OK;
+    }
+    ce->dirty.push_back(r);
+    return S_OK;
+}
+
+HRESULT custom_effect_dirty(const EffectHost &h, tt::IUnknown *o, std::vector<D2D1_RECT_F> *out)
+{
+    CustomEffect *ce = custom_effect_of(o);
+    if (!ce || !out) return E_INVALIDARG;
+    if (ce->dev->factory != h.dev->factory) return D2DERR_WRONG_FACTORY;
+    if (ce->dirty_all) {
+        D2D1_RECT_F b{};
+        HRESULT hr = custom_effect_bounds(h, o, &b);
+        if (FAILED(hr)) return hr;
+        out->assign(1, b);
+    } else {
+        *out = ce->dirty;
+    }
+    return S_OK;
+}
+
+HRESULT custom_effect_required(const EffectHost &h, tt::IUnknown *o, const D2D1_RECT_F &region, const EffectInput *in, D2D1_RECT_F *out, UINT32 n)
+{
+    CustomEffect *ce = custom_effect_of(o);
+    if (!ce) return E_INVALIDARG;
+    if (ce->dev->factory != h.dev->factory) return D2DERR_WRONG_FACTORY;
+    ID2D1TransformNode_ *node = ce->graph ? ce->graph->output_ : nullptr;
+    ID2D1Transform *tr = nullptr;
+    if (node && SUCCEEDED(node->QueryInterface(IID_ID2D1Transform, (void **)&tr)) && tr) {
+        UINT32 cnt = tr->GetInputCount();
+        D2D1_RECT_L_ reg = rectf_to_rectl(region);
+        std::vector<D2D1_RECT_L_> req(cnt, reg);
+        HRESULT hr = tr->MapOutputRectToInputRects(&reg, cnt ? req.data() : nullptr, cnt);
+        tr->Release();
+        if (FAILED(hr)) return hr;
+        for (UINT32 i = 0; i < n; i++) {
+            UINT32 idx = in[i].index;
+            if (idx < cnt) out[i] = { (float)req[idx].left, (float)req[idx].top, (float)req[idx].right, (float)req[idx].bottom };
+            else out[i] = region;
+        }
+        return S_OK;
+    }
+    for (UINT32 i = 0; i < n; i++) out[i] = region;
     return S_OK;
 }
 } // namespace d2d

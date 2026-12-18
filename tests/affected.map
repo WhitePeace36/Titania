@@ -4053,3 +4053,6 @@ src/uia_patterns.inc      ^(propsys|winrt_uia_616|wave_1146_sweep95_re_comctl_ui
 # wave_1195: AION 2 UE5 TSF msctf.dll (ITfContextOwnerCompositionServices + ITextStoreACP AdviseSink/UnadviseSink)
 tests/wave_1195_msctf_tsf_aion2.c ^wave_1195_msctf_tsf_aion2\b
 src/msctf.cpp             ^(msctf_scard|wave_1195_msctf_tsf_aion2)\b
+# wave_1187: Direct2D 100% interface closure (17 remaining interfaces)
+tests/wave_1187_d2d1_complete_100.c ^wave_1187_d2d1_complete_100\b
+src/d2d1*                 ^wave_1187_d2d1_complete_100\b

@@ -285,20 +285,17 @@ static void test_color_contexts(void)
     if (old) { check_context(old, 0, 0xffffffff, 1, "ICC"); REL(old); }
 }
 
-/* objects Titania does not make yet fail cleanly (out pointer cleared) */
+/* objects Titania makes now vs those it still refuses cleanly (out pointer cleared) */
 static void test_not_made(void)
 {
-    static const int slots[] = { DC4_CREATE_SVG_GLYPH_STYLE };
-    for (int i = 0; i < COUNT(slots); i++) {
-        void *o = GARBAGE;
-        HRESULT hr = ((out_t)SLOT(dc, DC6_BASE + slots[i]))(dc, &o);
-        ok(FAILED(hr) && !o, "slot %d: %#lx %p", DC6_BASE + slots[i], hr, o);
-        if (SUCCEEDED(hr) && o) REL(o);
-    }
     D2D1_POINT_2F start = { 0, 0 };   /* ink, sprite batches and WIC image sources: tests/d2d1_ink.c */
     D2D1_SIZE_F vp = { 10, 10 };
     void *o = GARBAGE;
-    HRESULT hr = ((svg_doc_t)SLOT(dc, DC6_BASE + DC5_CREATE_SVG_DOCUMENT))(dc, NULL, vp, &o);   /* made now (tests/d2d1_svg.c) */
+    HRESULT hr = ((out_t)SLOT(dc, DC6_BASE + DC4_CREATE_SVG_GLYPH_STYLE))(dc, &o);   /* made now (tests/wave_1187_d2d1_complete_100.c) */
+    ok(hr == S_OK && o && o != GARBAGE, "CreateSvgGlyphStyle: %#lx %p", hr, o);
+    if (hr == S_OK && o) REL(o);
+    o = GARBAGE;
+    hr = ((svg_doc_t)SLOT(dc, DC6_BASE + DC5_CREATE_SVG_DOCUMENT))(dc, NULL, vp, &o);   /* made now (tests/d2d1_svg.c) */
     ok(hr == S_OK && o && o != GARBAGE, "CreateSvgDocument: %#lx %p", hr, o);
     if (hr == S_OK && o) REL(o);
     ID2D1Image *img = GARBAGE;
