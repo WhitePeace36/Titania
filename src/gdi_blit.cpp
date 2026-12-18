@@ -349,16 +349,22 @@ BOOL tt_gdi::blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, d
     bool same = src && src->b == db;
     gdi_paint pat; bool has_pat = rop_uses_pat(rop) && gdi_brush_paint(dc, &pat);
     int n; pixman_box32_t *bx = pixman_region32_rectangles(&clip, &n);
-    /* BLACKNESS / WHITENESS on paletted bitmaps write raw index 0 / max index (all 0s / all 1s), not palette-matched RGB */
-    if (!src && !has_pat && (r3 == 0x00 || r3 == 0xFF) && db->bpp <= 8) {
-        uint8_t idx = r3 == 0xFF ? (uint8_t)((1u << db->bpp) - 1u) : 0u;
+    /* BLACKNESS / WHITENESS write raw all-0s / all-1s bits (including unused X/A bits in 16/32bpp and raw indices in <=8bpp) */
+    if (!src && !has_pat && (r3 == 0x00 || r3 == 0xFF)) {
+        uint8_t byte_val = r3 == 0xFF ? 0xFFu : 0x00u;
         for (int i = 0; i < n; i++) {
             int x0 = std::max<int>(area.left, bx[i].x1), y0 = std::max<int>(area.top, bx[i].y1), x1 = std::min<int>(area.right, bx[i].x2), y1 = std::min<int>(area.bottom, bx[i].y2);
+            if (x0 >= x1) continue;
             for (int yy = y0; yy < y1; yy++) {
                 uint8_t *drow = db->top + (long)yy * db->pitch;
-                if (db->bpp == 8) memset(drow + x0, idx, (size_t)std::max(0, x1 - x0));
-                else if (db->bpp == 4) for (int xx = x0; xx < x1; xx++) { uint8_t m = xx & 1 ? 0x0F : 0xF0; drow[xx / 2] = (uint8_t)((drow[xx / 2] & ~m) | (idx ? m : 0)); }
-                else for (int xx = x0; xx < x1; xx++) { uint8_t m = (uint8_t)(0x80 >> (xx & 7)); if (idx) drow[xx / 8] |= m; else drow[xx / 8] &= (uint8_t)~m; }
+                if (db->bpp >= 8) {
+                    size_t bpp_bytes = (size_t)(db->bpp / 8);
+                    memset(drow + (size_t)x0 * bpp_bytes, byte_val, (size_t)(x1 - x0) * bpp_bytes);
+                } else if (db->bpp == 4) {
+                    for (int xx = x0; xx < x1; xx++) { uint8_t m = xx & 1 ? 0x0F : 0xF0; drow[xx / 2] = (uint8_t)((drow[xx / 2] & ~m) | (byte_val ? m : 0)); }
+                } else {
+                    for (int xx = x0; xx < x1; xx++) { uint8_t m = (uint8_t)(0x80 >> (xx & 7)); if (byte_val) drow[xx / 8] |= m; else drow[xx / 8] &= (uint8_t)~m; }
+                }
             }
         }
         pixman_region32_fini(&clip);

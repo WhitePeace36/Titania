@@ -516,12 +516,12 @@ void fill_ip_interface(const ifc &i, int fam, NSI_IP_IF_KEY *key, NSI_IP_IF_RW *
         rw->base_reachable_time = tt_net::proc_sys_uint(v6 ? "/proc/sys/net/ipv6/neigh/%s/base_reachable_time_ms" : "/proc/sys/net/ipv4/neigh/%s/base_reachable_time_ms", i.name, 30000);
         rw->retransmit_time = tt_net::proc_sys_uint(v6 ? "/proc/sys/net/ipv6/neigh/%s/retrans_time_ms" : "/proc/sys/net/ipv4/neigh/%s/retrans_time_ms", i.name, 1000);
         rw->path_mtu_discovery_timeout = 600000;
-        rw->dad_transmits = v6 ? tt_net::proc_sys_uint("/proc/sys/net/ipv6/conf/%s/dad_transmits", i.name, 1) : 0;
+        rw->dad_transmits = (v6 && i.iftype != 24) ? tt_net::proc_sys_uint("/proc/sys/net/ipv6/conf/%s/dad_transmits", i.name, 1) : 0;
         rw->link_local_address_behavior = v6 ? 1 : 2;
         rw->link_local_address_timeout = v6 ? 0 : 6000;
         rw->zone_indices[1] = rw->zone_indices[2] = i.index;
         rw->mtu = (ULONG)(i.iftype == 24 ? 0xFFFFFFFF : i.mtu);
-        rw->site_prefix_len = v6 ? 64 : 0;
+        rw->site_prefix_len = 64;
     }
     if (dyn) {
         memset(dyn, 0, sizeof *dyn);

@@ -324,8 +324,12 @@ static WINAPI UINT tt_MsiViewModify(DWORD hv, int mode, DWORD hrec)
 }
 static WINAPI int tt_MsiViewGetErrorW(DWORD hv, WCHAR *buf, DWORD *len)
 {
-    if (!len || !hv || !tt_mem_writable(len, sizeof(DWORD))) return -3;   /* MSIDBERROR_INVALIDARG */
-    if (DWORD rh = remote_of(hv, O_VIEW)) {
+    if (!len || !tt_mem_writable(len, sizeof(DWORD))) return -3;   /* MSIDBERROR_INVALIDARG */
+    bool ca_rpc = ca_depth > 0 || remote_client_active();
+    DWORD rh = hv ? remote_of(hv, O_VIEW) : 0;
+    if ((ca_rpc || rh) && *len == 0) return -1;                    /* MSIDBERROR_FUNCTIONERROR */
+    if (!hv) return -3;
+    if (rh) {
         ustr col;
         int e = r_view_error(rh, col);
         if (e < 0) return e;
@@ -357,8 +361,12 @@ static WINAPI int tt_MsiViewGetErrorW(DWORD hv, WCHAR *buf, DWORD *len)
 }
 static WINAPI int tt_MsiViewGetErrorA(DWORD hv, char *buf, DWORD *len)
 {
-    if (!len || !hv || !tt_mem_writable(len, sizeof(DWORD))) return -3;
-    if (DWORD rh = remote_of(hv, O_VIEW)) {
+    if (!len || !tt_mem_writable(len, sizeof(DWORD))) return -3;
+    bool ca_rpc = ca_depth > 0 || remote_client_active();
+    DWORD rh = hv ? remote_of(hv, O_VIEW) : 0;
+    if ((ca_rpc || rh) && *len == 0) return -1;                    /* MSIDBERROR_FUNCTIONERROR */
+    if (!hv) return -3;
+    if (rh) {
         ustr col;
         int e = r_view_error(rh, col);
         if (e < 0) return e;

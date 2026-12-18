@@ -553,6 +553,9 @@ UINT r_view_fetch(DWORD rh, DWORD *phrec);
 UINT r_view_close(DWORD rh);
 UINT r_view_colinfo(DWORD rh, int kind, DWORD *phrec);
 UINT r_view_modify(DWORD rh, int mode, Record *rec);
+/* custom action server (src/msi_remote.cpp) */
+bool remote_client_active();
+extern thread_local int ca_depth;   /* in-process DLL custom action nesting depth (src/msi_package.cpp) */
 int r_view_error(DWORD rh, ustr &col);
 UINT r_primary_keys(DWORD rh, const ustr &table, DWORD *phrec);
 int r_table_persistent(DWORD rh, const ustr &table);

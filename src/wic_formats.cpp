@@ -794,7 +794,7 @@ public:
     }
     HRESULT dds_blocks(UINT i, const WICRect *rc, UINT stride, UINT size, BYTE *buf) override
     {
-        if (rc && (rc->Width <= 0 || rc->Height <= 0)) return E_INVALIDARG;
+        if (rc && (rc->X < 0 || rc->Y < 0 || rc->Width <= 0 || rc->Height <= 0)) return E_INVALIDARG;
         WICDdsFormatInfo info; UINT bw, bh;
         dds_format(i, &info, &bw, &bh);
         const wic_frame_info &f = frames[i];

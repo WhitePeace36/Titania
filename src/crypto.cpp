@@ -244,7 +244,7 @@ struct capi_obj {
 uint64_t capi_prov_seq = 0;
 struct capi_prov : capi_obj {
     LONG handles = 1;               /* external handle refcount (Acquire/AddRef/Release), guarded by capi_live_lock */
-    bool base = false, enhanced = false;
+    bool base = false, enhanced = false, is_dss = false;
     bool verify = true, vc = false /* CRYPT_VERIFYCONTEXT */, machine = false; DWORD type = 24; std::string container, name;
     EVP_PKEY *keys[3] = {}; bool exportable[3] = {};   /* AT_KEYEXCHANGE (1), AT_SIGNATURE (2) */
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -259,7 +259,7 @@ struct capi_prov : capi_obj {
 struct capi_key : capi_obj {
     std::vector<unsigned char> key, salt;      /* RC4/RC2 run on key || salt */
     DWORD algid = 0, mode = 1 /* CRYPT_MODE_CBC */, flags = 0, eff_bits = 0, orig_bitlen = 0;
-    bool base = false, enhanced = false;
+    bool base = false, enhanced = false, is_dss = false;
     unsigned char iv[16] = {}, iv_cur[16] = {};   /* the configured IV and the chaining state between non-final calls */
     unsigned char S[256]; unsigned si = 0, sj = 0; bool rc4_ready = false;
     EVP_PKEY *pk = nullptr;                     /* RSA keys (CALG_RSA_KEYX / CALG_RSA_SIGN) */
@@ -284,7 +284,7 @@ struct capi_key : capi_obj {
         tt::ScopedLock l(lock);
         n->key = key; n->salt = salt;
         n->algid = algid; n->mode = mode; n->flags = flags; n->eff_bits = eff_bits; n->orig_bitlen = orig_bitlen;
-        n->base = base; n->enhanced = enhanced;
+        n->base = base; n->enhanced = enhanced; n->is_dss = is_dss;
         memcpy(n->iv, iv, sizeof iv); memcpy(n->iv_cur, iv_cur, sizeof iv_cur);
         memcpy(n->S, S, sizeof S); n->si = si; n->sj = sj; n->rc4_ready = rc4_ready;
         if (pk) { EVP_PKEY_up_ref(pk); n->pk = pk; }
@@ -1304,6 +1304,7 @@ static capi_key *sym_new(DWORD algid, const unsigned char *key, unsigned len, DW
     k->prov_id = p ? p->id : 0;
     k->base = p && p->base;
     k->enhanced = p && p->enhanced;
+    k->is_dss = p && (p->type == 3 /* PROV_DSS */ || p->type == 13 /* PROV_DSS_DH */);
     if (algid == CALG_RC2_) {
         unsigned req_bits = flags >> 16;
         /* Win11 MS_DEF_PROV (Base Provider) always defaults RC2 effective keylen to 40 bits (even for 56-bit derived keys). */
@@ -1721,7 +1722,7 @@ static WINAPI BOOL tt_CryptSetKeyParam(ULONG_PTR kk, DWORD param, const BYTE *d,
         if (!tt_mem_readable(d, 4)) return fail(ERROR_INVALID_PARAMETER);
         DWORD m; memcpy(&m, d, 4);
         if (!b) return fail(NTE_BAD_TYPE);
-        if (m == 3 /* CRYPT_MODE_OFB */) return fail(1359 /* ERROR_INTERNAL_ERROR */);
+        if (m == 3 /* CRYPT_MODE_OFB */) return fail(k->is_dss ? NTE_BAD_DATA_ : 1359 /* ERROR_INTERNAL_ERROR */);
         if (m != 1 && m != 2 && m != 4) return fail(NTE_BAD_DATA_);   /* CBC, ECB, CFB */
         tt::ScopedLock l(k->lock);
         k->mode = m; sym_reset(k.get()); return TRUE;

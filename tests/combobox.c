@@ -273,7 +273,8 @@ static void test_sorted_ownerdraw(void)
     measured_field = measured_item = drawn_field = deleted = 0;
     c = CreateWindowExW(0, L"ComboBox", NULL, WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED, 10, 100, 100, 100, parent, (HMENU)200, NULL, NULL);
     CHECK(measured_field >= 1 && measured_item >= 1);
-    CHECK(SendMessageW(c, CB_GETITEMHEIGHT, (WPARAM)-1, 0) == 22 && SendMessageW(c, CB_GETITEMHEIGHT, 0, 0) == 15);
+    /* Win11 26100: CB_GETITEMHEIGHT(-1) returns WM_MEASUREITEM's itemHeight directly (no +2). */
+    CHECK(SendMessageW(c, CB_GETITEMHEIGHT, (WPARAM)-1, 0) == 20 && SendMessageW(c, CB_GETITEMHEIGHT, 0, 0) == 15);
     CHECK(SendMessageW(c, CB_ADDSTRING, 0, 0xABCD) == 0 && SendMessageW(c, CB_GETITEMDATA, 0, 0) == 0xABCD);
     SendMessageW(c, CB_SETCURSEL, 0, 0);
     InvalidateRect(c, NULL, TRUE);

@@ -523,8 +523,8 @@ static void fix_isotropic(gdi_dc *dc)
     if (s.mapmode != 7 || !s.wnd_ext.cx || !s.wnd_ext.cy) return;
     double xr = (double)s.vp_ext.cx / s.wnd_ext.cx, yr = (double)s.vp_ext.cy / s.wnd_ext.cy;
     auto mround = [](double v, double sign) { return (LONG)(floor(fabs(v) + 0.5) * (sign < 0 ? -1.0 : 1.0)); };
-    if (fabs(xr) < fabs(yr)) s.vp_ext.cy = mround(s.wnd_ext.cy * fabs(xr), yr);
-    else s.vp_ext.cx = mround(s.wnd_ext.cx * fabs(yr), xr);
+    if (fabs(xr) < fabs(yr)) s.vp_ext.cy = mround(s.wnd_ext.cy * fabs(xr), s.vp_ext.cy);
+    else s.vp_ext.cx = mround(s.wnd_ext.cx * fabs(yr), s.vp_ext.cx);
 }
 static WINAPI int tt_GetMapMode(HDC h) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; } return dc->s.mapmode; }
 static WINAPI int tt_SetMapMode(HDC h, int m)

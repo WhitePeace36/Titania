@@ -4518,3 +4518,21 @@ src/ws2_32_sock.cpp       ^wave_1241_w25_s110_core\b
 # wave_1246_ntqobj_file_overflow: NtQueryObject(ObjectNameInformation) FILE_OBJECT STATUS_BUFFER_OVERFLOW on x64+i386
 tests/wave_1246_ntqobj_file_overflow.c ^wave_1246_ntqobj_file_overflow\b
 src/ntdll.cpp             ^wave_1246_ntqobj_file_overflow\b
+# wave_1244_conf_comctl_mid: Win11 26100 conformance burn-down (mid-tier units + comctl32:listview)
+tests/wave_1244_conf_comctl_mid.c ^wave_1244_conf_comctl_mid\b
+src/combobox.cpp          ^wave_1244_conf_comctl_mid\b
+src/crypto.cpp            ^wave_1244_conf_comctl_mid\b
+src/dmusic.cpp            ^wave_1244_conf_comctl_mid\b
+src/gdi_blit.cpp          ^wave_1244_conf_comctl_mid\b
+src/gdi_dc.cpp            ^wave_1244_conf_comctl_mid\b
+src/listview.cpp          ^wave_1244_conf_comctl_mid\b
+src/mpr.cpp               ^wave_1244_conf_comctl_mid\b
+src/msacm.cpp             ^wave_1244_conf_comctl_mid\b
+src/msi.h                 ^wave_1244_conf_comctl_mid\b
+src/msi_api.cpp           ^wave_1244_conf_comctl_mid\b
+src/msi_package.cpp       ^wave_1244_conf_comctl_mid\b
+src/msi_remote.cpp        ^wave_1244_conf_comctl_mid\b
+src/nsi.cpp               ^wave_1244_conf_comctl_mid\b
+src/treeview.cpp          ^wave_1244_conf_comctl_mid\b
+src/wic_formats.cpp       ^wave_1244_conf_comctl_mid\b
+src/wldap32.cpp           ^wave_1244_conf_comctl_mid\b

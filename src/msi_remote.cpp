@@ -189,6 +189,11 @@ Remote::~Remote()
     rpc(q, r);
 }
 
+bool remote_client_active()
+{
+    tt::ScopedLock l(srv_lock);
+    return srv_up;
+}
 DWORD remote_of(DWORD h, ObjType kind)
 {
     Obj *o = handle_get(h, O_REMOTE);

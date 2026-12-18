@@ -769,8 +769,10 @@ static WINAPI MMRESULT tt_acmFormatSuggest(HANDLE had, const void *wsrc, void *w
     /* a codec suggests its own format for PCM (Windows); a tag outside the driver is not possible */
     if (drv && !(flags & F_TAG) && s.tag == TAG_PCM && drv->support == SUPPORT_CODEC) tag = drv->tags[1];
     Format fs, fd;
-    /* a PCM source with a wrong block align or byte rate is no format (Win11 26100), but sizes the output like one */
-    bool src_valid = parse(wsrc, &fs), pcm_like = s.tag == TAG_PCM && s.ch && (s.bits == 8 || s.bits == 16);
+    /* a PCM source with a wrong block align or byte rate is no format when flags constrain it (Win11 26100),
+     * while flags==0 on a valid-aligned PCM source accepts arbitrary sample rates (e.g. 0xdeadbeef) */
+    bool pcm_like = s.tag == TAG_PCM && s.ch && s.ch <= 2 && (s.bits == 8 || s.bits == 16);
+    bool src_valid = parse(wsrc, &fs) || (!drv && !flags && pcm_like && s.rate && s.align == s.ch * s.bits / 8);
     DWORD need;
     if (flags & F_TAG) need = tag && tag_info(tag) ? format_size(tag) : 16;
     else if (drv) need = drv_max_format(drv);

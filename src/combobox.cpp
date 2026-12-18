@@ -142,9 +142,9 @@ void measure(Combo *c)
     c->field_h = fh + 2;
     int item_h = fh;
     if (owner_draw(c) && c->parent) {
-        MEASUREITEMSTRUCT_ mi = { 3 /* ODT_COMBOBOX */, (UINT)ctl_id(c->hwnd), (UINT)-1, 0, (UINT)fh, 0 };
+        MEASUREITEMSTRUCT_ mi = { 3 /* ODT_COMBOBOX */, (UINT)ctl_id(c->hwnd), (UINT)-1, 0, (UINT)(fh + 2), 0 };
         send(c->parent, 0x002C /* WM_MEASUREITEM */, (WPARAM)ctl_id(c->hwnd), (LPARAM)&mi);
-        c->field_h = (int)mi.itemHeight + 2;
+        c->field_h = (int)mi.itemHeight;
         if (c->style & CBS_OWNERDRAWFIXED) {
             MEASUREITEMSTRUCT_ m0 = { 3, (UINT)ctl_id(c->hwnd), 0, 0, (UINT)fh, 0 };
             send(c->parent, 0x002C, (WPARAM)ctl_id(c->hwnd), (LPARAM)&m0);
@@ -215,6 +215,13 @@ void sync_text(Combo *c)
 void drop(Combo *c, bool on)
 {
     if (!drops(c) || c->dropped == on) return;
+    tt_window *lw_style = tt_window_get(c->list);
+    bool keep_vscroll = lw_style && (lw_style->style & 0x00200000u /* WS_VSCROLL */);
+    auto restore_vscroll = [&]() {
+        if (keep_vscroll) {
+            if (tt_window *tw = tt_window_get(c->list)) tw->style |= 0x00200000u;
+        }
+    };
     if (on) {
         notify(c, CBN_DROPDOWN);
         c->sel_at_drop = cur(c);
@@ -231,6 +238,7 @@ void drop(Combo *c, bool on)
         int i = cur(c);
         if (i >= 0) send(c->list, LB_SETTOPINDEX, (WPARAM)i, 0);
         show(c->list, true);
+        restore_vscroll();
     } else {
         show(c->list, false);
         c->dropped = false;
@@ -238,6 +246,7 @@ void drop(Combo *c, bool on)
             c->popup = false;
             tt_window_set_popup(c->list, c->hwnd, false);
             layout(c);
+            restore_vscroll();
             notify(c, CBN_CLOSEUP);
             invalidate(c->hwnd);
             return;
@@ -248,6 +257,7 @@ void drop(Combo *c, bool on)
         set_pos(c->hwnd, nullptr, 0, 0, c->closed_w, closed_h(c), 0x16 /* SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE */);
         c->resizing = false;
         layout(c);
+        restore_vscroll();
         /* the parent repaints what the list covered */
         FN("user32", MapWindowPoints, int (WINAPI *)(HWND, HWND, POINT *, UINT));
         FN("user32", InvalidateRect, BOOL (WINAPI *)(HWND, const RECT *, BOOL));
@@ -719,6 +729,7 @@ LRESULT WINAPI combo_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return 0;
     }
     case 0x002B: case 0x002C: case 0x002D: case 0x0039: {               /* WM_DRAWITEM / MEASUREITEM / DELETEITEM / COMPAREITEM from the list */
+        if (m == 0x002C && !c->list) return 0;   /* measure() sends WM_MEASUREITEM after list creation */
         UINT id = (UINT)ctl_id(h);
         if (m == 0x002B) { DRAWITEMSTRUCT_ *d = (DRAWITEMSTRUCT_ *)lp; d->CtlType = 3; d->CtlID = id; d->hwndItem = h; }
         else if (m == 0x002C) { MEASUREITEMSTRUCT_ *d = (MEASUREITEMSTRUCT_ *)lp; d->CtlType = 3; d->CtlID = id; }
@@ -728,8 +739,7 @@ LRESULT WINAPI combo_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x0132: case 0x0133: case 0x0134: case 0x0135:                 /* WM_CTLCOLOR* */
     case 0x0136: case 0x0137: case 0x0138:
-        if (c->parent) return send(c->parent, m, wp, lp);
-        break;
+        return c->parent ? send(c->parent, m, wp, lp) : 0;
     case 0x0082: {                                                      /* WM_NCDESTROY */
         tt_combo_forget(h);
         tt::ctl_detach<Combo>(h);

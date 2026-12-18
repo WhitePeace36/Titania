@@ -291,7 +291,10 @@ static void test_listview_report(void)
     CHECK(ListView_SubItemHitTest(lv, &ht) == 1 && ht.iSubItem == 1);
     ht.pt.y = 190;
     CHECK(ListView_HitTest(lv, &ht) == -1 && ht.flags == LVHT_NOWHERE);
+    /* Win11 26100: header band (0 <= y < header_h) is LVHT_NOWHERE; y < 0 is LVHT_ABOVE. */
     ht.pt.y = 2;
+    CHECK(ListView_HitTest(lv, &ht) == -1 && ht.flags == LVHT_NOWHERE);
+    ht.pt.y = -2;
     CHECK(ListView_HitTest(lv, &ht) == -1 && (ht.flags & LVHT_ABOVE));
     CHECK(ListView_GetCountPerPage(lv) == (200 - hh) / (r0.bottom - r0.top));
     POINT org;
@@ -2362,7 +2365,8 @@ static void test_label_edit(void)
     ListView_InsertColumn(lv, 0, &col);
     insert(lv, 0, L"alpha", 1); insert(lv, 1, L"beta", 2);
     WCHAR buf[64];
-    /* LVM_EDITLABEL: LVN_BEGINLABELEDIT with the text, an EDIT child with it selected */
+    /* LVM_EDITLABEL: requires focus on Win11 26100; LVN_BEGINLABELEDIT with the text, an EDIT child with it selected */
+    SetFocus(lv);
     le_begin_count = le_end_count = 0;
     HWND e = ListView_EditLabel(lv, 1);
     CHECK(e != NULL && le_begin_count == 1 && !wcscmp(le_begin_text, L"beta"));

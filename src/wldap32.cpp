@@ -4719,7 +4719,9 @@ static CDECL ULONG tt_ldap_create_sort_controlA(LDAP_ *ld, LDAPSortKeyA_ **keys,
         return LDAP_PARAM_ERROR;
     }
     *ctrl = make_control_a(OID_SORT_REQ, val, is_crit);
-    return *ctrl ? LDAP_SUCCESS : LDAP_NO_MEMORY;
+    if (!*ctrl) return LDAP_NO_MEMORY;
+    { tt::ScopedLock l(s->lock); if (s->pub.ld_version < LDAP_VERSION3_) s->pub.ld_version = LDAP_VERSION3_; }
+    return LDAP_SUCCESS;
 }
 
 static CDECL ULONG tt_ldap_create_sort_controlW(LDAP_ *ld, LDAPSortKeyW_ **keys, UCHAR is_crit, LDAPControlW_ **ctrl)
@@ -4731,7 +4733,9 @@ static CDECL ULONG tt_ldap_create_sort_controlW(LDAP_ *ld, LDAPSortKeyW_ **keys,
         return LDAP_PARAM_ERROR;
     }
     *ctrl = make_control_w(OID_SORT_REQ, val, is_crit);
-    return *ctrl ? LDAP_SUCCESS : LDAP_NO_MEMORY;
+    if (!*ctrl) return LDAP_NO_MEMORY;
+    { tt::ScopedLock l(s->lock); if (s->pub.ld_version < LDAP_VERSION3_) s->pub.ld_version = LDAP_VERSION3_; }
+    return LDAP_SUCCESS;
 }
 
 /* M5: no partial OOM leak on ctrl */

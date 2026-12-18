@@ -84,7 +84,7 @@ struct node {
     UINT state = 0;
     int integral = 1;
     UINT state_ex = 0;
-    int exp_image = 0;
+    int exp_image = 0xFFFE;   /* (WORD)I_IMAGENONE */
     int cached_w = -1;
     bool deleting = false;
 };

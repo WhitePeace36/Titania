@@ -98,6 +98,7 @@ constexpr HRESULT DMUS_E_TRACK_NOT_FOUND_    = dm_hr(1, FAC_DMUS, 0x1166);
 constexpr HRESULT DMUS_E_NO_MASTER_CLOCK_    = dm_hr(1, FAC_DMUS, 0x1170);
 constexpr HRESULT DMUS_E_ALREADY_SENT_       = dm_hr(1, FAC_DMUS, 0x1204);
 constexpr HRESULT DMUS_E_CANNOT_FREE_        = dm_hr(1, FAC_DMUS, 0x1205);
+constexpr HRESULT DMUS_E_DESCEND_CHUNK_FAIL_ = dm_hr(1, FAC_DMUS, 0x1210);
 constexpr HRESULT DMUS_E_LOADER_NOCLASSID_   = dm_hr(1, FAC_DMUS, 0x1180);
 constexpr HRESULT DMUS_E_LOADER_BADPATH_     = dm_hr(1, FAC_DMUS, 0x1181);
 constexpr HRESULT DMUS_E_LOADER_FAILEDOPEN_  = dm_hr(1, FAC_DMUS, 0x1182);
@@ -1273,12 +1274,14 @@ struct DmObjectCore {
         return S_OK;
     }
 
-    HRESULT set_descriptor(DMUS_OBJECTDESC_ *pDesc)
+    HRESULT set_descriptor(DMUS_OBJECTDESC_ *pDesc, bool require_size = true)
     {
         if (!pDesc || !tt_mem_readable(pDesc, sizeof(DWORD))) return E_POINTER;
-        DWORD sz = 0;
-        memcpy(&sz, pDesc, sizeof(DWORD));
-        if (sz < sizeof(DMUS_OBJECTDESC_)) return E_INVALIDARG;
+        if (require_size) {
+            DWORD sz = 0;
+            memcpy(&sz, pDesc, sizeof(DWORD));
+            if (sz < sizeof(DMUS_OBJECTDESC_)) return E_INVALIDARG;
+        }
         if (!tt_mem_readable(pDesc, sizeof(DMUS_OBJECTDESC_))) return E_POINTER;
         DMUS_OBJECTDESC_ in = {};
         memcpy(&in, pDesc, sizeof(DMUS_OBJECTDESC_));
@@ -1296,7 +1299,7 @@ struct DmObjectCore {
             if (keep & DMUS_OBJ_VERSION_)  desc.vVersion = in.vVersion;
             if (keep & DMUS_OBJ_DATE_)     desc.ftDate = in.ftDate;
             desc.dwValidData |= keep;
-            dirty = true;
+            if (keep) dirty = true;
         }
         if (stripped && tt_mem_writable(&pDesc->dwValidData, sizeof(DWORD))) {
             pDesc->dwValidData = keep;
@@ -1304,9 +1307,9 @@ struct DmObjectCore {
         return stripped ? S_FALSE : S_OK;
     }
 
-    void parse_riff_metadata(const std::vector<uint8_t> &bytes, DMUS_OBJECTDESC_ &out, bool info_only = false)
+    void parse_riff_metadata(const std::vector<uint8_t> &bytes, DMUS_OBJECTDESC_ &out, bool info_only = false, bool unfo_only = false)
     {
-        /* Parse simple RIFF <size> <form> subchunks: guid (16 bytes), vers (8 bytes), LIST INFO/UNFO -> INAM/UNAM */
+        /* Parse simple RIFF <size> <form> subchunks: guid (16 bytes), vers (8 bytes), LIST INFO/UNFO -> INAM/UNAM/UCAT */
         if (bytes.size() < 12 || memcmp(bytes.data(), "RIFF", 4) != 0) return;
         size_t pos = 12;
         while (pos + 8 <= bytes.size()) {
@@ -1323,9 +1326,9 @@ struct DmObjectCore {
                 memcpy(&out.vVersion, bytes.data() + pos, 8);
                 out.dwValidData |= DMUS_OBJ_VERSION_;
             } else if (!memcmp(fcc, "LIST", 4) && ck_sz >= 4) {
-                bool is_info = !memcmp(bytes.data() + pos, "INFO", 4);
-                bool is_unfo = !memcmp(bytes.data() + pos, "UNFO", 4);
-                if (is_info || (!info_only && is_unfo)) {
+                bool is_info = !unfo_only && !memcmp(bytes.data() + pos, "INFO", 4);
+                bool is_unfo = !info_only && !memcmp(bytes.data() + pos, "UNFO", 4);
+                if (is_info || is_unfo) {
                     size_t sub = pos + 4, end = pos + ck_sz;
                     while (sub + 8 <= end) {
                         char sfcc[4];
@@ -1334,12 +1337,17 @@ struct DmObjectCore {
                         memcpy(&ssz, bytes.data() + sub + 4, 4);
                         sub += 8;
                         if (ssz > end - sub) break;
-                        if (!info_only && !memcmp(sfcc, "UNAM", 4) && ssz >= 2) {
+                        if (is_unfo && !memcmp(sfcc, "UNAM", 4) && ssz >= 2) {
                             size_t chars = std::min<size_t>(ssz / 2, DMUS_MAX_NAME_ - 1);
                             memcpy(out.wszName, bytes.data() + sub, chars * 2);
                             out.wszName[chars] = 0;
                             out.dwValidData |= DMUS_OBJ_NAME_;
-                        } else if (!memcmp(sfcc, "INAM", 4) && ssz >= 1 && !(out.dwValidData & DMUS_OBJ_NAME_)) {
+                        } else if (is_unfo && !memcmp(sfcc, "UCAT", 4) && ssz >= 2) {
+                            size_t chars = std::min<size_t>(ssz / 2, DMUS_MAX_CATEGORY_ - 1);
+                            memcpy(out.wszCategory, bytes.data() + sub, chars * 2);
+                            out.wszCategory[chars] = 0;
+                            out.dwValidData |= DMUS_OBJ_CATEGORY_;
+                        } else if (!unfo_only && !memcmp(sfcc, "INAM", 4) && ssz >= 1 && !(out.dwValidData & DMUS_OBJ_NAME_)) {
                             size_t chars = std::min<size_t>(ssz, DMUS_MAX_NAME_ - 1);
                             for (size_t i = 0; i < chars && bytes[sub + i]; i++)
                                 out.wszName[i] = (WCHAR)bytes[sub + i];
@@ -1356,10 +1364,19 @@ struct DmObjectCore {
 
     HRESULT parse_descriptor(IStream_ *pStream, DMUS_OBJECTDESC_ *pDesc,
                              const char *expect_form = nullptr, HRESULT bad_form_hr = S_OK,
-                             bool set_class_flag = true, bool info_only = false)
+                             bool set_class_flag = true, bool info_only = false,
+                             bool require_size = false, bool null_desc_invalidarg = false,
+                             bool unfo_only = false)
     {
         if (!pStream || !tt_mem_readable(pStream, sizeof(void *))) return E_POINTER;
-        if (!pDesc || !tt_mem_writable(pDesc, sizeof(DMUS_OBJECTDESC_))) return E_POINTER;
+        if (!pDesc) return null_desc_invalidarg ? E_INVALIDARG : E_POINTER;
+        if (!tt_mem_writable(pDesc, sizeof(DWORD))) return E_POINTER;
+        if (require_size) {
+            DWORD sz = 0;
+            memcpy(&sz, pDesc, sizeof(DWORD));
+            if (sz != sizeof(DMUS_OBJECTDESC_)) return E_INVALIDARG;
+        }
+        if (!tt_mem_writable(pDesc, sizeof(DMUS_OBJECTDESC_))) return E_POINTER;
 
         std::vector<uint8_t> buf;
         HRESULT hr = read_entire_stream(pStream, buf, 4u * 1024u * 1024u);
@@ -1374,7 +1391,7 @@ struct DmObjectCore {
         out.dwSize = sizeof(DMUS_OBJECTDESC_);
         out.guidClass = clsid;
         out.dwValidData = set_class_flag ? DMUS_OBJ_CLASS_ : 0;
-        parse_riff_metadata(buf, out, info_only);
+        parse_riff_metadata(buf, out, info_only, unfo_only);
         memcpy(pDesc, &out, sizeof(DMUS_OBJECTDESC_));
         return S_OK;
     }
@@ -1452,22 +1469,29 @@ class DmObjectTearOff final : public IDirectMusicObject_ {
     DMUnknown *outer_;
     DmObjectCore *core_;
     bool script_mode_ = false;
+    bool container_mode_ = false;
 public:
-    DmObjectTearOff(DMUnknown *o, DmObjectCore *c, bool script_mode = false)
-        : outer_(o), core_(c), script_mode_(script_mode) {}
+    DmObjectTearOff(DMUnknown *o, DmObjectCore *c, bool script_mode = false, bool container_mode = false)
+        : outer_(o), core_(c), script_mode_(script_mode), container_mode_(container_mode) {}
     HRESULT WINAPI QueryInterface(const GUID *riid, void **ppv) override { return outer_->QueryInterface(riid, ppv); }
     ULONG   WINAPI AddRef() override  { return outer_->AddRef(); }
     ULONG   WINAPI Release() override { return outer_->Release(); }
     HRESULT WINAPI GetDescriptor(DMUS_OBJECTDESC_ *pDesc) override
     {
         if (script_mode_) return core_->get_descriptor(pDesc, false, DMUS_OBJ_VERSION_);
+        if (container_mode_) return core_->get_descriptor(pDesc, false);
         return core_->get_descriptor(pDesc);
     }
-    HRESULT WINAPI SetDescriptor(DMUS_OBJECTDESC_ *pDesc) override { return core_->set_descriptor(pDesc); }
+    HRESULT WINAPI SetDescriptor(DMUS_OBJECTDESC_ *pDesc) override
+    {
+        return core_->set_descriptor(pDesc, !container_mode_);
+    }
     HRESULT WINAPI ParseDescriptor(IStream_ *pStream, DMUS_OBJECTDESC_ *pDesc) override
     {
         if (script_mode_)
             return core_->parse_descriptor(pStream, pDesc, "DMSC", DMUS_E_SCRIPT_INVALID_FILE_, false, false);
+        if (container_mode_)
+            return core_->parse_descriptor(pStream, pDesc, "DMCN", DMUS_E_DESCEND_CHUNK_FAIL_, true, false, true, true, true);
         return core_->parse_descriptor(pStream, pDesc);
     }
 };
@@ -6645,7 +6669,9 @@ class DirectMusicContainerObj final : public DMComBase<DirectMusicContainerObj, 
     struct Entry { DMUS_OBJECTDESC_ desc; std::u16string alias; };
     std::vector<Entry> items_;
 public:
-    DirectMusicContainerObj() : core_(CLSID_DirectMusicContainer_), dmobj_(this, &core_), persist_(this, &core_) {}
+    DirectMusicContainerObj()
+        : core_(CLSID_DirectMusicContainer_), dmobj_(this, &core_, false, true),
+          persist_(this, &core_, nullptr, nullptr, true, false) {}
 
     HRESULT WINAPI QueryInterface(const GUID *riid, void **ppv) override
     {
