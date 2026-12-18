@@ -1,0 +1,171 @@
+# curl's own test cases on real Windows 11 (windows-latest, 10.0.26100), x64 and x86, one process each, 4 at a time
+# (Blueprint #20). curl is built from its pinned release with CMake + MSVC: static libcurl, /MT (static CRT),
+# Schannel (TLS), SSPI (NTLM/Negotiate/Kerberos), WinIDN (IdnToAscii), threaded resolver, Unicode, ENABLE_DEBUG (as
+# upstream's own test builds: curl's debug hooks, CURL_MEMDEBUG and the units the test suite needs) and no third-party
+# library, so curl.exe, curlinfo.exe, units.exe, tunits.exe and libtests.exe each import Windows system DLLs only.
+# tools/win_probe/replay_curl.py cases picks every test runtests.pl would run that needs no test server and no Perl
+# (<server> none/file: the unit tests, the server-less libtests such as lib1560's URL API with WinIDN, and curl.exe's
+# command line, globbing, config, netrc and file:// cases) into bin/<arch>/cases.json; replay_curl.py windows runs them
+# (Perl is only a build tool here: curl's CMake generates the test bundles with it).
+# publish: everything under curl/ in win-probe-results: curl_win26100_<arch>.tsv, the exact binaries and cases.json in
+# bin/<arch>/ (with VERSION.txt and SHA256SUMS) and the tail of each build log; every other file there stays as it is.
+# Titania replays the same binaries and cases: tools/win_probe/replay_curl.py replay RESULTS (see its docstring).
+# curl is pinned below: update tag and commit on purpose (results and binaries change together).
+name: win-probe-curl
+on:
+  push:
+    branches:
+      - 'win-probe/curl-schannel'
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  CURL_TAG: 'curl-8_24_0'
+  CURL_COMMIT: 'e84766b621302deca6061aa5687a24e73bfaabbe'
+
+jobs:
+  run:
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, x86]
+    name: curl ${{ matrix.arch }}
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tools/win_probe
+      - name: replay_curl.py selftest
+        run: python -I tools/win_probe/replay_curl.py selftest
+
+      - name: build curl and its test programs (/MT, Schannel, SSPI, WinIDN)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git clone -q --depth 1 --branch $env:CURL_TAG https://github.com/curl/curl.git cu
+          if ($LASTEXITCODE) { throw "git clone curl failed" }
+          $head = git -C cu rev-parse HEAD
+          if ($head -ne $env:CURL_COMMIT) { throw "curl $env:CURL_TAG is $head, pinned $env:CURL_COMMIT" }
+          $plat = if ('${{ matrix.arch }}' -eq 'x64') { 'x64' } else { 'Win32' }
+          $d = "out\curl\bin\${{ matrix.arch }}"
+          New-Item -ItemType Directory -Force -Path $d | Out-Null
+          $log = "out\curl\build_curl_${{ matrix.arch }}.log"
+          # CURL_STATIC_CRT: /MT for every target (static libcurl only); no zlib/brotli/zstd/nghttp2/libpsl/libssh2/
+          # libidn2 even where the runner has them: the same build on every runner. Release + ENABLE_DEBUG: optimized
+          # code and the release CRT with curl's DEBUGBUILD test hooks (only a single-config generator insists on
+          # the Debug configuration; Debug's /MTd would add CRT assert dialogs and /RTC1)
+          cmake -S cu -B cub -A $plat -DCMAKE_UNITY_BUILD=ON -DBUILD_SHARED_LIBS=OFF -DBUILD_STATIC_LIBS=ON `
+            -DCURL_STATIC_CRT=ON -DBUILD_CURL_EXE=ON -DBUILD_TESTING=ON -DBUILD_EXAMPLES=OFF -DBUILD_LIBCURL_DOCS=OFF `
+            -DBUILD_MISC_DOCS=OFF -DENABLE_CURL_MANUAL=ON -DENABLE_DEBUG=ON -DENABLE_UNICODE=ON -DCURL_USE_SCHANNEL=ON `
+            -DCURL_WINDOWS_SSPI=ON -DUSE_WIN32_IDN=ON -DUSE_LIBIDN2=OFF -DCURL_USE_LIBPSL=OFF -DCURL_USE_LIBSSH2=OFF `
+            -DUSE_NGHTTP2=OFF -DCURL_ZLIB=OFF -DCURL_BROTLI=OFF -DCURL_ZSTD=OFF 2>&1 | Tee-Object -FilePath $log
+          if ($LASTEXITCODE) { throw "curl configure failed" }
+          cmake --build cub --config Release --parallel --target curl curlinfo units tunits libtests 2>&1 |
+            Tee-Object -Append -FilePath $log
+          if ($LASTEXITCODE) { throw "curl build failed" }
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * `
+            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dumpbin = (Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -Last 1).FullName
+          $report = ''
+          foreach ($exe in 'curl.exe', 'curlinfo.exe', 'units.exe', 'tunits.exe', 'libtests.exe') {
+            $built = @(Get-ChildItem -Path cub -Recurse -Filter $exe | Where-Object { $_.DirectoryName -match '\\Release$' })
+            if ($built.Count -ne 1) { throw "expected one $exe, found $($built.Count)" }
+            Copy-Item $built[0].FullName $d
+            $deps = & $dumpbin /nologo /dependents "$d\$exe" | Out-String
+            if ($LASTEXITCODE) { throw "dumpbin $exe failed:`n$deps" }
+            if ($deps -match '(?i)vcruntime|msvcp|ucrtbase|api-ms-win-crt|libcurl') { throw "$exe not static /MT:`n$deps" }
+            $dlls = [regex]::Matches($deps, '(?im)^\s+(\S+\.dll)\s*$') | ForEach-Object { $_.Groups[1].Value }
+            if (-not $dlls) { throw "dumpbin listed no DLLs for ${exe}:`n$deps" }
+            # api sets (api-ms-*/ext-ms-*) are Windows' own; any other import must be a System32 DLL
+            $other = $dlls | Where-Object { $_ -notmatch '^(api|ext)-ms-' -and
+              -not (Test-Path (Join-Path $env:SystemRoot "System32\$_")) }
+            if ($other) { throw "$exe imports a DLL Windows does not ship: $($other -join ', ')`n$deps" }
+            $report += "=== $exe ===`n$deps"
+            if ($exe -eq 'curl.exe') { $curldeps = $deps }
+          }
+          # Winsock 2, Schannel (crypt32), SSPI (secur32) and WinIDN (normaliz) are what this oracle is for
+          foreach ($dll in 'ws2_32', 'crypt32', 'secur32', 'normaliz') {
+            if ($curldeps -notmatch "(?im)^\s+$dll\.dll\s*$") { throw "curl.exe does not import $dll.dll:`n$curldeps" }
+          }
+          $ver = & "$d\curl.exe" --disable --version | Out-String
+          if ($LASTEXITCODE -or $ver -notmatch 'Schannel' -or $ver -notmatch 'WinIDN' -or
+              $ver -notmatch '(?m)^Features:.*\bSSPI\b' -or $ver -notmatch '(?m)^Features:.*\bDebug\b') {
+            throw "curl.exe is not the Schannel/SSPI/WinIDN debug build:`n$ver"
+          }
+          Add-Content -Path $log -Value "`n=== curl --version ===`n$ver`n=== dumpbin ===`n$report"
+          ("curl $env:CURL_TAG ($env:CURL_COMMIT), CMake Release, MSVC /MT, -A $plat, static libcurl, Schannel, " +
+            "SSPI, WinIDN, Unicode, ENABLE_DEBUG`n$ver`n$report") | Out-File -Encoding utf8 "$d\VERSION.txt"
+
+      - name: replay_curl.py cases
+        run: python -I tools/win_probe/replay_curl.py cases cu out/curl/bin/${{ matrix.arch }}
+      - name: replay_curl.py windows
+        run: python -I tools/win_probe/replay_curl.py windows out/curl/bin/${{ matrix.arch }} --out out/curl/curl_win26100_${{ matrix.arch }}.tsv --logs out/logs/${{ matrix.arch }} --jobs 4 --timeout 60
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: curl-${{ matrix.arch }}
+          path: out/
+          retention-days: 14
+          if-no-files-found: ignore
+
+  publish:
+    needs: run
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # the group win-probe.yml's publish uses: both rewrite win-probe-results, one after the other
+    concurrency:
+      group: win-probe-publish
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: curl-*
+          path: res
+          merge-multiple: true
+      - name: curl results and binaries into win-probe-results
+        shell: bash
+        run: |
+          set -euo pipefail
+          rc=0; git ls-remote --exit-code origin refs/heads/win-probe-results >/dev/null || rc=$?
+          [ "$rc" = 0 ] || [ "$rc" = 2 ] || { echo "::error::git ls-remote failed ($rc)"; exit 1; }
+          tree="$RUNNER_TEMP/tree" base=
+          mkdir -p "$tree"
+          if [ "$rc" = 0 ]; then
+              git fetch -q --depth=1 origin win-probe-results
+              base=$(git rev-parse FETCH_HEAD)
+              git archive "$base" | tar -x -C "$tree"
+          fi
+          dst="$tree/curl"
+          mkdir -p "$dst/bin"
+          n=0
+          logs=0
+          for arch in x64 x86; do
+              if [ -f "res/curl/build_curl_$arch.log" ]; then
+                  tail -n 120 "res/curl/build_curl_$arch.log" > "$dst/build_curl_$arch.log"
+                  logs=$((logs + 1))
+              fi
+              tsv="res/curl/curl_win26100_$arch.tsv"
+              # only an arch whose run wrote its TSV replaces its files; otherwise the last results stay
+              [ -f "$tsv" ] && [ -f "res/curl/bin/$arch/curl.exe" ] && [ -f "res/curl/bin/$arch/cases.json" ] || continue
+              rm -rf "${dst:?}/bin/$arch"
+              cp -r "res/curl/bin/$arch" "$dst/bin/"
+              (cd "$dst/bin/$arch" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0r sha256sum > SHA256SUMS)
+              cp "$tsv" "$dst/"
+              echo "curl $arch: $(grep -vc '^#' "$tsv") rows"
+              n=$((n + 1))
+          done
+          [ "$n" -gt 0 ] || [ "$logs" -gt 0 ] || { echo "::warning title=publish::no curl results"; exit 0; }
+          # the merged tree in an index of its own (the checkout's stays as it is)
+          export GIT_INDEX_FILE="$RUNNER_TEMP/win-probe-curl.index"
+          (cd "$tree" && git --git-dir="$GITHUB_WORKSPACE/.git" --work-tree=. add -A .)
+          new=$(git write-tree)
+          if [ -n "$base" ] && [ "$new" = "$(git rev-parse "$base^{tree}")" ]; then echo "no change"; exit 0; fi
+          commit=$(git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit-tree "$new" -m "win-probe curl results for $GITHUB_SHA (run $GITHUB_RUN_ID)")
+          # the lease: never replace a tip someone pushed after our fetch (or create over one that appeared)
+          git push --force-with-lease="refs/heads/win-probe-results:$base" origin "$commit:refs/heads/win-probe-results"
