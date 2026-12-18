@@ -181,28 +181,45 @@ static WINAPI BOOL tt_EnumDisplaySettingsExW(LPCWSTR dev, DWORD idx, DEVMODEW *d
     (void)flags;
     if (!dm) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     int mon = device_monitor(dev);
-    if (mon < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (mon < 0) return FALSE;
     tt_monitor *m = tt_wl_monitor(mon);
     int w, h, bpp = 32;
     if (idx == (DWORD)-1 /* ENUM_CURRENT_SETTINGS */) { w = monitor_w(m); h = monitor_h(m); int eb = __atomic_load_n(&m->emu_bpp, __ATOMIC_RELAXED); if (eb) bpp = eb; }
     else if (idx == (DWORD)-2 /* ENUM_REGISTRY_SETTINGS: the mode outside any program's change */) { w = monitor_w(m); h = monitor_h(m); }
     else if (!mode_at(mon, idx, &w, &h)) { tt_set_last_error(18); return FALSE; }
-    fill_devmode(dm, mon, w, h, bpp);
+    constexpr size_t disp_sz = offsetof(DEVMODEW, dmICMMethod);
+    WORD orig_sz = dm->dmSize;
+    DEVMODEW tmp = {};
+    fill_devmode(&tmp, mon, w, h, bpp);
+    if (orig_sz > 0 && orig_sz < disp_sz) {
+        tmp.dmSize = orig_sz;
+        memcpy(dm, &tmp, orig_sz);
+    } else {
+        memcpy(dm, &tmp, disp_sz);
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_EnumDisplaySettingsW(LPCWSTR dev, DWORD idx, DEVMODEW *dm) { return tt_EnumDisplaySettingsExW(dev, idx, dm, 0); }
 static WINAPI BOOL tt_EnumDisplaySettingsA(LPCSTR dev, DWORD idx, DEVMODEA *dm)
 {
     if (!dm) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    WCHAR *w = dev ? tt_acp2w(dev, -1) : NULL; DEVMODEW d = { 0 };
+    WCHAR *w = dev ? tt_acp2w(dev, -1) : NULL;
+    DEVMODEW d = {}; d.dmSize = sizeof d;
     BOOL ok = tt_EnumDisplaySettingsExW(w, idx, &d, 0); free(w);
     if (!ok) return FALSE;
     constexpr size_t disp_sz = offsetof(DEVMODEA, dmICMMethod);
-    memset(dm, 0, disp_sz);
-    dm->dmSpecVersion = d.dmSpecVersion; dm->dmDriverVersion = d.dmDriverVersion; dm->dmSize = (WORD)disp_sz;
-    tt_utf16_to_acp(d.dmDeviceName, -1, dm->dmDeviceName, 32);
-    dm->dmDisplayOrientation = d.dmDisplayOrientation;
-    dm->dmFields = d.dmFields; dm->dmPosition = d.dmPosition; dm->dmBitsPerPel = d.dmBitsPerPel; dm->dmPelsWidth = d.dmPelsWidth; dm->dmPelsHeight = d.dmPelsHeight; dm->dmDisplayFrequency = d.dmDisplayFrequency;
+    WORD orig_sz = dm->dmSize;
+    DEVMODEA tmp = {};
+    tmp.dmSpecVersion = d.dmSpecVersion; tmp.dmDriverVersion = d.dmDriverVersion; tmp.dmSize = (WORD)disp_sz;
+    tt_utf16_to_acp(d.dmDeviceName, -1, tmp.dmDeviceName, 32);
+    tmp.dmDisplayOrientation = d.dmDisplayOrientation;
+    tmp.dmFields = d.dmFields; tmp.dmPosition = d.dmPosition; tmp.dmBitsPerPel = d.dmBitsPerPel; tmp.dmPelsWidth = d.dmPelsWidth; tmp.dmPelsHeight = d.dmPelsHeight; tmp.dmDisplayFrequency = d.dmDisplayFrequency;
+    if (orig_sz > 0 && orig_sz < disp_sz) {
+        tmp.dmSize = orig_sz;
+        memcpy(dm, &tmp, orig_sz);
+    } else {
+        memcpy(dm, &tmp, disp_sz);
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_EnumDisplaySettingsExA(LPCSTR dev, DWORD idx, DEVMODEA *dm, DWORD f) { (void)f; return tt_EnumDisplaySettingsA(dev, idx, dm); }
@@ -1194,6 +1211,7 @@ static UINT spi_dblclk_w = 4, spi_dblclk_h = 4;                        /* SPI_SE
 static UINT spi_icon_hspacing = 75, spi_icon_vspacing = 75;            /* SPI_ICONHORIZONTAL/VERTICALSPACING, SM_CX/CYICONSPACING */
 static UINT spi_show_sounds = FALSE;                                   /* SPI_GET/SETSHOWSOUNDS, SM_SHOWSOUNDS */
 static UINT spi_focus_border_w = 1, spi_focus_border_h = 1;            /* SPI_GET/SETFOCUSBORDERWIDTH/HEIGHT, SM_CX/CYFOCUSBORDER */
+static UINT spi_fg_lock_timeout = 200000;                              /* SPI_GET/SETFOREGROUNDLOCKTIMEOUT */
 static inline int spi_load(const UINT &v) { return (int)__atomic_load_n(&v, __ATOMIC_RELAXED); }
 WINAPI int tt_user32::tt_GetSystemMetrics(int i)
 {
@@ -1244,7 +1262,8 @@ WINAPI int tt_user32::tt_GetSystemMetrics(int i)
     case 85: return 1;                                 /* internal Win11 metric */
     case 91: return 0;                                 /* SM_MOUSEHORIZONTALWHEELPRESENT */
     case 49: case 50: return 16;                       /* SM_CXSMICON */
-    case 59: case 60: return 32767;                    /* SM_CXMAXTRACK */
+    case 59: return (p.right - p.left) + 2 * (4 + padded_border()) + 4;   /* SM_CXMAXTRACK */
+    case 60: return (p.bottom - p.top) + 2 * (4 + padded_border()) + 4;   /* SM_CYMAXTRACK */
     case 61: return p.right - p.left;                  /* SM_CXMAXIMIZED */
     case 62: return p.bottom - p.top;
     case 75: return 1;                                 /* SM_MOUSEWHEELPRESENT */
@@ -1394,6 +1413,25 @@ static void spi_reg_set_sz(const WCHAR *subkey, const WCHAR *valname, const char
             for (; val[i] && i < 63; i++) wval[i] = (WCHAR)(unsigned char)val[i];
             wval[i] = 0;
             rsv(hk, valname, 0, 1 /* REG_SZ */, (const BYTE *)wval, (DWORD)((i + 1) * sizeof(WCHAR)));
+            rclose(hk);
+        }
+    }
+    tt_set_last_error(saved_err);
+}
+
+static void spi_reg_set_dword(const WCHAR *subkey, const WCHAR *valname, DWORD val)
+{
+    DWORD saved_err = tt_get_last_error();
+    typedef LONG (WINAPI *rck_t)(HANDLE, LPCWSTR, DWORD, LPWSTR, DWORD, DWORD, void *, HANDLE *, DWORD *);
+    typedef LONG (WINAPI *rsv_t)(HANDLE, LPCWSTR, DWORD, DWORD, const BYTE *, DWORD);
+    typedef LONG (WINAPI *rckc_t)(HANDLE);
+    auto rck = (rck_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW");
+    auto rsv = (rsv_t)tt_builtin_lookup("advapi32", "RegSetValueExW");
+    auto rclose = (rckc_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    if (rck && rsv && rclose) {
+        HANDLE hk = nullptr;
+        if (rck((HANDLE)(LONG_PTR)(LONG)0x80000001u /* HKEY_CURRENT_USER */, subkey, 0, nullptr, 0, 0x20006u /* KEY_WRITE */, nullptr, &hk, nullptr) == 0 && hk) {
+            rsv(hk, valname, 0, 4 /* REG_DWORD */, (const BYTE *)&val, sizeof(val));
             rclose(hk);
         }
     }
@@ -1672,16 +1710,33 @@ static BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
         if (f & 1) spi_reg_set_sz((const WCHAR *)u"Control Panel\\Desktop", (const WCHAR *)u"FontSmoothing", b ? "2" : "0");
         maybe_broadcast();
         return TRUE;
+    case 0x2000: /* SPI_GETFOREGROUNDLOCKTIMEOUT */
+        if (b) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        return spi_get_u32(spi_fg_lock_timeout);
+    case 0x2001: { /* SPI_SETFOREGROUNDLOCKTIMEOUT */
+        if (b) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        UINT v = (UINT)(uintptr_t)p;
+        __atomic_store_n(&spi_fg_lock_timeout, v, __ATOMIC_RELAXED);
+        if (f & 1) spi_reg_set_dword((const WCHAR *)u"Control Panel\\Desktop", (const WCHAR *)u"ForegroundLockTimeout", v);
+        maybe_broadcast();
+        return TRUE;
+    }
     case 0x200A: /* SPI_GETFONTSMOOTHINGTYPE */ return spi_get_u32(spi_font_smooth_type);
-    case 0x200B: /* SPI_SETFONTSMOOTHINGTYPE */
-        __atomic_store_n(&spi_font_smooth_type, (UINT)(uintptr_t)p, __ATOMIC_RELAXED);
+    case 0x200B: { /* SPI_SETFONTSMOOTHINGTYPE */
+        UINT v = (UINT)(uintptr_t)p;
+        __atomic_store_n(&spi_font_smooth_type, v, __ATOMIC_RELAXED);
+        if (f & 1) spi_reg_set_dword((const WCHAR *)u"Control Panel\\Desktop", (const WCHAR *)u"FontSmoothingType", v);
         maybe_broadcast();
         return TRUE;
+    }
     case 0x200C: /* SPI_GETFONTSMOOTHINGCONTRAST */ return spi_get_u32(spi_font_smooth_contrast);
-    case 0x200D: /* SPI_SETFONTSMOOTHINGCONTRAST */
-        __atomic_store_n(&spi_font_smooth_contrast, (UINT)(uintptr_t)p, __ATOMIC_RELAXED);
+    case 0x200D: { /* SPI_SETFONTSMOOTHINGCONTRAST */
+        UINT v = (UINT)(uintptr_t)p;
+        __atomic_store_n(&spi_font_smooth_contrast, v, __ATOMIC_RELAXED);
+        if (f & 1) spi_reg_set_dword((const WCHAR *)u"Control Panel\\Desktop", (const WCHAR *)u"FontSmoothingGamma", v);
         maybe_broadcast();
         return TRUE;
+    }
     case 0x200E: /* SPI_GETFOCUSBORDERWIDTH */
         if (b) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         return spi_get_u32(spi_focus_border_w);
@@ -1701,11 +1756,13 @@ static BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
     case 0x2012: /* SPI_GETFONTSMOOTHINGORIENTATION */
         if (b) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         return spi_get_u32(spi_font_smooth_orient);
-    case 0x2013: /* SPI_SETFONTSMOOTHINGORIENTATION */
-        if (b) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        __atomic_store_n(&spi_font_smooth_orient, (UINT)(uintptr_t)p, __ATOMIC_RELAXED);
+    case 0x2013: { /* SPI_SETFONTSMOOTHINGORIENTATION */
+        UINT v = (UINT)(uintptr_t)p;
+        __atomic_store_n(&spi_font_smooth_orient, v, __ATOMIC_RELAXED);
+        if (f & 1) spi_reg_set_dword((const WCHAR *)u"Control Panel\\Desktop", (const WCHAR *)u"FontSmoothingOrientation", v);
         maybe_broadcast();
         return TRUE;
+    }
     case 0x66: /* SPI_GETMOUSEHOVERTIME */ return spi_get_u32(spi_hover_time);
     case 0x67: /* SPI_SETMOUSEHOVERTIME */
         __atomic_store_n(&spi_hover_time, b, __ATOMIC_RELAXED);

@@ -190,9 +190,10 @@ bool tt_user32::xproc_send(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from, U
     case MK_EMLINE: req.arg[0] = *(const uint16_t *)lp; break;   /* the buffer's size, in its first word */
     case MK_COPYDATA: {
         const COPYDATASTRUCT_ *c = (const COPYDATASTRUCT_ *)lp;
-        uint64_t d = (uint64_t)c->dwData; uint32_t cb = c->lpData ? c->cbData : 0;
-        if (cb > TT_XM_MAX - 12) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }   /* (64 MiB: Windows has no fixed limit) */
-        put(data, &d, 8); put(data, &cb, 4);
+        uint32_t cb = c->lpData ? c->cbData : 0;
+        if (cb > TT_XM_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }   /* (64 MiB: Windows has no fixed limit) */
+        req.arg[0] = (uint64_t)c->dwData;
+        req.arg[1] = (1ull << 32) | (uint64_t)cb;
         if (cb) put(data, c->lpData, cb);
         break;
     }
@@ -287,7 +288,7 @@ static bool xm_build(const tt_xm_hdr *q, const uint8_t *d, size_t n, tt_window *
         cap = (size_t)q->arg[0]; if (cap > XM_MAX_CHARS) cap = XM_MAX_CHARS;   /* a huge claimed size: the text is cut there */
         extra = (cap + 2) * 2; break;
     case MK_LBTEXT_OUT: if (n) return false; break;   /* the buffer is made on the window's thread (lbtext_run) */
-    case MK_COPYDATA: if (n < 12) return false; extra = sizeof(COPYDATASTRUCT_) + n; break;
+    case MK_COPYDATA: if (!(q->arg[1] & (1ull << 32)) || n != (size_t)(uint32_t)q->arg[1]) return false; extra = sizeof(COPYDATASTRUCT_) + n; break;
     case MK_WINDOWPOS: if (n != sizeof(xm_wpos)) return false; extra = sizeof(WINDOWPOS); break;
     case MK_FIXED: if (n != (fixed & 0xFFFF)) return false; extra = n; break;
     /* NCCALCSIZE_PARAMS when wParam is set, a RECT when not: the payload says the same (H1: a RECT handed over as
@@ -316,10 +317,9 @@ static bool xm_build(const tt_xm_hdr *q, const uint8_t *d, size_t n, tt_window *
     case MK_EMLINE: { uint16_t c = cap > 0xFFFF ? 0xFFFF : (uint16_t)cap; memcpy(x, &c, 2); s->l = (LPARAM)x; break; }
     case MK_COPYDATA: {
         COPYDATASTRUCT_ *c = (COPYDATASTRUCT_ *)x;
-        uint64_t dw; uint32_t cb; memcpy(&dw, d, 8); memcpy(&cb, d + 8, 4);
-        if (cb > n - 12) cb = (uint32_t)(n - 12);
-        c->dwData = (ULONG_PTR)dw; c->cbData = cb; c->lpData = cb ? x + sizeof *c : NULL;
-        if (cb) memcpy(x + sizeof *c, d + 12, cb);
+        uint32_t cb = (uint32_t)n;
+        c->dwData = (ULONG_PTR)q->arg[0]; c->cbData = cb; c->lpData = cb ? x + sizeof *c : NULL;
+        if (cb) memcpy(x + sizeof *c, d, cb);
         s->l = (LPARAM)c;
         break;
     }
@@ -443,6 +443,41 @@ static bool xm_run_wait(tt_window *w, tt_sent *s, int sock)
         if (gone && sent_abandon(s)) { sent_xunref(s); return false; }
     }
 }
+extern "C" bool tt_scrollbar_xquery(HWND h, uint32_t kind, uint32_t bar_or_obj, uint32_t fmask, void *out_buf, size_t *out_len, DWORD *err);
+extern "C" LRESULT tt_scrollbar_xcall(HWND h, uint32_t op, uint32_t wp, uint32_t lp, uint64_t a0, uint64_t a1);
+extern "C" const char *tt_lookup_real_class(HWND h);
+enum { XC_SCROLL_SET = 100, XC_SCROLL_SHOW = 101, XC_SCROLL_ENABLE = 102 };
+
+extern "C" bool tt_xproc_real_class(HWND h, char *out, size_t cap)
+{
+    if (!out || cap < 2) return false;
+    tt_xm_hdr req = {}, rep = {};
+    req.op = XM_QUERY; req.msg = 3;
+    std::vector<uint8_t> buf;
+    if (!xm_call(h, &req, NULL, 0, &rep, &buf, 0, XM_NO_TIMEOUT)) return false;
+    size_t n = buf.size();
+    if (n >= cap) n = cap - 1;
+    if (n) memcpy(out, buf.data(), n);
+    out[n] = 0;
+    return true;
+}
+
+extern "C" bool tt_xproc_scroll_query(HWND h, uint32_t kind, uint32_t bar_or_obj, uint32_t fmask, void *out_buf, size_t out_cap)
+{
+    tt_xm_hdr req = {}, rep = {};
+    req.op = XM_QUERY; req.msg = kind; req.wp = bar_or_obj; req.lp = fmask;
+    std::vector<uint8_t> out;
+    if (!xm_call(h, &req, NULL, 0, &rep, &out, 0, XM_NO_TIMEOUT)) return false;
+    if (out.size() < out_cap) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+    memcpy(out_buf, out.data(), out_cap);
+    return true;
+}
+
+extern "C" bool tt_xproc_scroll_call(HWND h, uint32_t op, uint32_t wp, uint32_t lp, uint64_t a0, uint64_t a1, LRESULT *res)
+{
+    return xcall(h, XC_SCROLL_SET + (op - 1), wp, lp, a0, a1, res, false);
+}
+
 /* XM_CALL operations, on the window's thread */
 static int xc_setlong_size(uint64_t arg) { return arg == sizeof(LONG) ? (int)sizeof(LONG) : (int)sizeof(LONG_PTR); }   /* 4: SetWindowLong, else SetWindowLongPtr */
 static LRESULT xc_run(tt_sent *s)
@@ -457,6 +492,8 @@ static LRESULT xc_run(tt_sent *s)
     case XC_SETLONG: return set_window_long(s->hwnd, (int)(int32_t)s->w, (LONG_PTR)s->l, true, (unsigned)xc_setlong_size(s->arg[0]));
     case XC_DESTROY: { tt_window *w = tt_window_get(s->hwnd); return w ? destroy_window(w, DESTROY_CALL) : 0; }
     case XC_SETFOCUS: return (LRESULT)tt_SetFocus(s->hwnd);
+    case XC_SCROLL_SET: case XC_SCROLL_SHOW: case XC_SCROLL_ENABLE:
+        return tt_scrollbar_xcall(s->hwnd, (uint32_t)(s->msg - XC_SCROLL_SET + 1), (uint32_t)s->w, (uint32_t)s->l, s->arg[0], s->arg[1]);
     }
     return 0;
 }
@@ -485,8 +522,23 @@ void tt_user_xm_serve(const tt_xm_hdr *q, const uint8_t *d, size_t n, tt_xm_hdr 
     tt_window *w = tt_window_get(h);
     if (!w || w->destroyed) { r->status = ERROR_INVALID_WINDOW_HANDLE; return; }
     switch (q->op) {
-    case XM_QUERY: {   /* the stored class name and text, without asking the window (GetWindowText of another process's window) */
+    case XM_QUERY: {   /* the stored class name and text, or read-only scroll state without asking the window */
         if (n) break;
+        if (q->msg == 1 || q->msg == 2) {
+            uint8_t sbuf[64];
+            size_t slen = 0;
+            DWORD serr = 0;
+            if (!tt_scrollbar_xquery(h, q->msg, (uint32_t)q->wp, (uint32_t)q->lp, sbuf, &slen, &serr)) {
+                r->status = serr ? serr : ERROR_INVALID_PARAMETER;
+                return;
+            }
+            put(*out, sbuf, slen);
+            return;
+        }
+        if (q->msg == 3) {
+            if (const char *rc = tt_lookup_real_class(h)) put(*out, rc, strlen(rc));
+            return;
+        }
         pthread_mutex_lock(&win_lock);
         if ((w = tt_window_get(h))) {
             put(*out, w->cls->name, (tt_wcslen(w->cls->name) + 1) * 2);
@@ -570,7 +622,8 @@ void tt_user_xm_serve(const tt_xm_hdr *q, const uint8_t *d, size_t n, tt_xm_hdr 
         if (q->op == XM_CALL) {
             if (n) break;
             if (q->msg == XC_CHILD_ADD || q->msg == XC_CHILD_REMOVE) { xchild_note(h, (HWND)(uintptr_t)q->wp, q->msg == XC_CHILD_ADD); return; }
-            if ((q->msg < XC_SETPARENT || q->msg > XC_SETLONG) && q->msg != XC_SETFOCUS) break;
+            if ((q->msg < XC_SETPARENT || q->msg > XC_SETLONG) && q->msg != XC_SETFOCUS &&
+                (q->msg < XC_SCROLL_SET || q->msg > XC_SCROLL_ENABLE)) break;
             /* SetFocus on our window only from the process it is embedded in (their input is shared) */
             if (q->msg == XC_SETFOCUS) {
                 HWND root = embed_root(w);
@@ -841,9 +894,9 @@ bool tt_user32::foreign_match(const xm_win &w, const void *cls, const void *titl
     if (cls) {
         WCHAR n[128];
         if ((uintptr_t)cls < 0x10000) {   /* an atom: ours names the class (the system classes' are the same everywhere) */
-            class_key k(cls, unicode);
-            pthread_mutex_lock(&win_lock); tt_class *c = find_class(k, true); if (c) memcpy(n, c->name, sizeof n); pthread_mutex_unlock(&win_lock);
-            if (!c) return false;
+            tt_class copy;
+            if (!find_class_of(cls, NULL, unicode, &copy)) return false;
+            memcpy(n, copy.name, sizeof n);
         } else class_name_from(cls, unicode, n);
         if (wcscmp_ci(n, w.cls.data())) return false;
     }

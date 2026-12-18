@@ -211,6 +211,10 @@ static WINAPI BOOL tt_GetWindowRect(HWND h, RECT *r)
         if (!geom_rect_out(r)) return FALSE;
         *r = monitor_rect(0); return TRUE;
     }
+    if (h == HWND_FROM_INDEX(MESSAGE_INDEX)) {
+        if (!geom_rect_out(r)) return FALSE;
+        *r = (RECT){ 0, 0, 100, 100 }; return TRUE;
+    }
     tt_window *w = tt_window_get(h); tt_xwin_info xi;
     if (!w) {
         if (!foreign(h, &xi)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
@@ -228,6 +232,10 @@ static WINAPI BOOL tt_GetClientRect(HWND h, RECT *r)
     if (h == tt_GetDesktopWindow()) {
         if (!geom_rect_out(r)) return FALSE;
         RECT m = monitor_rect(0); *r = (RECT){ 0, 0, m.right - m.left, m.bottom - m.top }; return TRUE;
+    }
+    if (h == HWND_FROM_INDEX(MESSAGE_INDEX)) {
+        if (!geom_rect_out(r)) return FALSE;
+        *r = (RECT){ 0, 0, 100, 100 }; return TRUE;
     }
     tt_window *w = tt_window_get(h); tt_xwin_info xi;
     if (!w) {
@@ -387,9 +395,9 @@ static WINAPI BOOL tt_AdjustWindowRectExForDpi(RECT *r, DWORD style, BOOL menu, 
         r->left -= b; r->top -= top; r->right += b; r->bottom += b;
         return TRUE;
     }
-    int cap = ins.top - ins.bottom, d = (int)dpi, b = ins.left;
-    if (!tt_is_child_style(style)) b = toplevel_border(style, ex, MulDiv_(1, d, 96), MulDiv_(4, d, 96));
-    else if (b >= 7) b += MulDiv_(1, d, 96) + MulDiv_(4, d, 96) - 5;   /* a child's sizing border (frame_insets) */
+    int cap = ins.top - ins.bottom, d = (int)dpi, b = ins.left, pad = padded_border();
+    if (!tt_is_child_style(style)) b = toplevel_border(style, ex, MulDiv_(1, d, 96), pad ? MulDiv_(pad, d, 96) : 0);
+    else if (b >= 4) b += MulDiv_(1, d, 96) + (pad ? MulDiv_(pad, d, 96) : 0) - (1 + pad);   /* a child's sizing border (frame_insets) */
     int top = b + (cap > 0 ? MulDiv_(cap - 1, d, 96) + 1 : 0);
     if (ex & 0x200 /* WS_EX_CLIENTEDGE */) { b += 2; top += 2; }
     r->left -= b; r->top -= top + (menu ? MulDiv_(19, d, 96) + 1 : 0); r->right += b; r->bottom += b;
@@ -397,6 +405,7 @@ static WINAPI BOOL tt_AdjustWindowRectExForDpi(RECT *r, DWORD style, BOOL menu, 
 }
 
 static void update_now(tt_window *w, UINT f, int depth = 0);
+static void placement_note_max_pos(HWND h, const RECT &wr, const RECT &mr);
 BOOL tt_user32::set_window_pos_internal(HWND h, HWND after, int x, int y, int cx, int cy, UINT flags, bool force_move)
 {
     tt_window *w = tt_window_get(h);
@@ -477,6 +486,7 @@ BOOL tt_user32::set_window_pos_internal(HWND h, HWND after, int x, int y, int cx
             || (!(flags & SWP_NOSIZE) && (cx != w->rect.right - w->rect.left || cy != w->rect.bottom - w->rect.top))))
         overlay_uncover(w);   /* the old place shows the owner again */
     if (!(flags & SWP_NOMOVE) && (x != w->rect.left || y != w->rect.top) && drag_by_setwindowpos(w)) flags |= SWP_NOMOVE;   /* the compositor moves it */
+    if (w->minimized && !tt_is_child(w)) flags |= SWP_NOSIZE;   /* minimized top-level windows cannot be resized */
     if (!(flags & SWP_NOMOVE)) { int ww = w->rect.right - w->rect.left, hh = w->rect.bottom - w->rect.top; w->rect = (RECT){ x, y, x + ww, y + hh }; }
     if (!(flags & SWP_NOSIZE)) { w->rect.right = w->rect.left + (cx < 0 ? 0 : cx); w->rect.bottom = w->rect.top + (cy < 0 ? 0 : cy); }
     if (!(flags & SWP_NOMOVE)) __atomic_store_n(&w->inherited_mon1, 0, __ATOMIC_RELEASE);
@@ -559,6 +569,8 @@ BOOL tt_user32::set_window_pos_internal(HWND h, HWND after, int x, int y, int cx
         (!(flags & SWP_NOSIZE) || (!w->cfg_maximized && !(flags & SWP_NOMOVE)))) {
         w->normal_rect = w->rect;
         w->has_normal_rect = true;
+    } else if (w->maximized && !w->minimized && !tt_is_child(w) && (!(flags & SWP_NOMOVE) || !(flags & SWP_NOSIZE))) {
+        placement_note_max_pos(h, w->rect, monitor_rect(window_monitor(w)));
     }
     if (memcmp(&old, &w->rect, sizeof old)) window_event(EVENT_OBJECT_LOCATIONCHANGE_, w);
     if (changed && (tt_is_child(w)) && w->visible && !(flags & SWP_NOREDRAW)) {
@@ -612,8 +624,12 @@ static bool foreground(tt_window *w, bool flash)
 }
 static WINAPI BOOL tt_SetForegroundWindow(HWND h)
 {
+    if (h == tt_GetDesktopWindow()) {
+        set_active(nullptr);
+        return TRUE;
+    }
     tt_window *w = tt_window_get(h);
-    if (!w) { if (h != tt_GetDesktopWindow() && !tt_xwin_owner(h, NULL)) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (!w) { if (!tt_xwin_owner(h, NULL)) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     return foreground(w, true);
 }
 /* SetWindowPos(HWND_TOP, SWP_NOMOVE | SWP_NOSIZE): the top of its siblings, and activated (a child gets
@@ -695,8 +711,9 @@ static WINAPI HWND tt_SetActiveWindow(HWND h)
         __atomic_compare_exchange_n(&active_hwnd, &expected, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
         return prev;
     }
+    if (h == tt_GetDesktopWindow()) return NULL;
     tt_window *w = tt_window_get(h);
-    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
+    if (!w) { if (!tt_xwin_owner(h, NULL)) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
     if (!own_input_queue(w)) return NULL;
     if (hooked(WH_CBT_) && h != o && cbt_refuses_activation(h, false)) return NULL;
     set_active(w);
@@ -729,12 +746,33 @@ WINAPI HWND tt_user32::tt_SetFocus(HWND h)
             }
         }
     }
+    if (h == tt_GetDesktopWindow()) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
     tt_window *nw = tt_window_get(h);
-    if (nw) { if (!own_input_queue(nw)) return NULL; }
-    else if (!tt_xembed_owns_child(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
+    if (nw) { if (!own_input_queue(nw)) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; } }
+    else if (!tt_xembed_owns_child(h)) { tt_set_last_error(tt_xwin_owner(h, NULL) ? ERROR_ACCESS_DENIED : ERROR_INVALID_WINDOW_HANDLE); return NULL; }
     HWND cur = __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE);
     if (cur == h) return h;
     if (hooked(WH_CBT_) && nw && call_hooks(WH_CBT_, HCBT_SETFOCUS_, (WPARAM)h, (LPARAM)cur)) return NULL;
+    if (nw) {
+        /* If h's top-level ancestor is not active, activate it first (Win11: SetFocus on child activates parent) */
+        tt_window *top = nw;
+        for (int d = 0; d < 64 && top->parent && tt_is_child(top); d++) {
+            tt_window *p = tt_window_get(top->parent);
+            if (!p) break;
+            top = p;
+        }
+        HWND cur_act = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
+        if (top && top->hwnd != cur_act && top->visible && !top->message_only && !top->minimized && own_input_queue(top)) {
+            HWND orig_cur = cur;
+            set_active(top);
+            nw = tt_window_get(h);
+            if (!nw || nw->destroyed) return NULL;
+            if (__atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE) == h) {
+                tt_window *ow = tt_window_get(orig_cur);
+                return ow ? (own_input_queue(ow) ? orig_cur : NULL) : (orig_cur && tt_xembed_owns_child(orig_cur) ? orig_cur : NULL);
+            }
+        }
+    }
     /* a window of another process embedded in ours: its process gives it the focus (the input of parent and
      * child threads is shared, as Windows attaches their queues); GetFocus here then returns it */
     if (!nw) {
@@ -947,13 +985,29 @@ bool tt_user32::placement_get_min_pos(HWND h, POINT *pt)
     pthread_mutex_unlock(&placement_lock);
     return ok;
 }
+static void placement_note_max_pos(HWND h, const RECT &wr, const RECT &mr)
+{
+    pthread_mutex_lock(&placement_lock);
+    placement_extra &st = placement_map[h];
+    if (wr.left == mr.left && wr.top == mr.top && wr.right == mr.right && wr.bottom == mr.bottom) {
+        st.has_max_pos = false;
+    } else {
+        st.max_pos = (POINT){ wr.left, wr.top };
+        st.has_max_pos = true;
+    }
+    pthread_mutex_unlock(&placement_lock);
+}
 void tt_user32::placement_on_show(tt_window *w, bool was_min, bool was_max)
 {
     if (!w) return;
     (void)was_min; (void)was_max;
     pthread_mutex_lock(&placement_lock);
     auto it = placement_map.find(w->hwnd);
-    if (w->maximized && !w->minimized) {
+    if (w->minimized && !tt_is_child(w)) {
+        placement_extra &st = (it != placement_map.end()) ? it->second : placement_map[w->hwnd];
+        st.min_pos = (POINT){ -32000, -32000 };
+        st.has_min_pos = true;
+    } else if (w->maximized && !w->minimized) {
         placement_extra &st = (it != placement_map.end()) ? it->second : placement_map[w->hwnd];
         st.flags |= 2u /* WPF_RESTORETOMAXIMIZED */;
         if (tt_is_child(w)) {

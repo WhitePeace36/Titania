@@ -669,14 +669,30 @@ static WINAPI HICON tt_InternalGetWindowIcon(HWND hwnd, UINT iconType)
 {
     tt_window *w = tt_window_get(hwnd);
     if (!w) { if (!tt_xwin_owner(hwnd, NULL)) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return nullptr; }
-    if (iconType == 0 /* ICON_SMALL */ || iconType == 2 /* ICON_SMALL2 */) {
-        if (w->icon_small) return w->icon_small;
-        if (w->icon_small2) return w->icon_small2;
-        if (w->cls && w->cls->icon_sm) return w->cls->icon_sm;
-        if (w->cls && w->cls->icon_sm_intern) return w->cls->icon_sm_intern;
-        return w->icon_big ? w->icon_big : (w->cls ? w->cls->icon : nullptr);
+    if (iconType > 2 /* ICON_SMALL=0, ICON_BIG=1, ICON_SMALL2=2 */) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
     }
-    return w->icon_big ? w->icon_big : (w->cls ? w->cls->icon : nullptr);
+    DWORD saved = tt_get_last_error();
+    typedef HICON (WINAPI *li_t)(HINSTANCE, LPCWSTR);
+    typedef HICON (WINAPI *ci_t)(HICON);
+    static void *s_li, *s_ci;
+    auto pLi = u_fn<li_t>(&s_li, "user32", "LoadIconW");
+    auto pCi = u_fn<ci_t>(&s_ci, "user32", "CopyIcon");
+    HICON src = nullptr;
+    if (iconType == 0 /* ICON_SMALL */ || iconType == 2 /* ICON_SMALL2 */) {
+        if (w->icon_small) src = w->icon_small;
+        else if (w->icon_small2) src = w->icon_small2;
+        else if (w->cls && w->cls->icon_sm) src = w->cls->icon_sm;
+        else if (w->cls && w->cls->icon_sm_intern) src = w->cls->icon_sm_intern;
+    } else {
+        if (w->icon_big) src = w->icon_big;
+        else if (w->cls && w->cls->icon) src = w->cls->icon;
+    }
+    if (!src && pLi) src = pLi(nullptr, (LPCWSTR)(ULONG_PTR)32512 /* IDI_APPLICATION */);
+    HICON ret = (src && pCi) ? pCi(src) : src;
+    tt_set_last_error(saved);
+    return ret;
 }
 
 static WINAPI BOOL tt_DrawCaptionTempW(HWND hwnd, HDC hdc, const RECT *rect, HFONT hFont, HICON hIcon, LPCWSTR str, UINT uFlags)
@@ -713,6 +729,11 @@ static WINAPI BOOL tt_DrawCaptionTempW(HWND hwnd, HDC hdc, const RECT *rect, HFO
             int sz = std::max<int>(1, std::min<int>(16, tr.bottom - tr.top - 2));
             pDie(hdc, tr.left, tr.top + (tr.bottom - tr.top - sz) / 2, ic, sz, sz, 0, nullptr, 3 /* DI_NORMAL */);
             tr.left += sz + 4;
+        }
+        if (!hIcon && ic) {
+            typedef BOOL (WINAPI *di_t)(HICON);
+            static void *s_di;
+            if (auto pDi = u_fn<di_t>(&s_di, "user32", "DestroyIcon")) pDi(ic);
         }
     }
     if ((uFlags & 0x0008u /* DC_TEXT */) && pDt) {
@@ -987,12 +1008,8 @@ static WINAPI WORD tt_GetWindowWord(HWND hWnd, int nIndex)
     if (!w) {
         tt_xwin_info xi = {};
         if (!tt_user32::foreign(hWnd, &xi)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
-        switch (nIndex) {
-        case GWL_ID:          return (WORD)(uintptr_t)xi.id;
-        case GWLP_HINSTANCE:  return (WORD)(uintptr_t)xi.instance;
-        case GWLP_HWNDPARENT: return (WORD)(uintptr_t)(xi.parent ? xi.parent : xi.owner);
-        default: tt_set_last_error(ERROR_INVALID_INDEX); return 0;
-        }
+        tt_set_last_error(ERROR_INVALID_INDEX);
+        return 0;
     }
     if (nIndex >= 0) {
         if (!extra_ok(w, nIndex, sizeof(WORD))) {
@@ -1003,12 +1020,9 @@ static WINAPI WORD tt_GetWindowWord(HWND hWnd, int nIndex)
         memcpy(&val, w->extra + nIndex, sizeof(WORD));
         return val;
     }
-    switch (nIndex) {
-    case GWL_ID:          return (WORD)(uintptr_t)w->id;
-    case GWLP_HINSTANCE:  return (WORD)(uintptr_t)w->inst;
-    case GWLP_HWNDPARENT: return (WORD)(uintptr_t)(w->parent ? w->parent : w->owner);
-    default: tt_set_last_error(ERROR_INVALID_INDEX); return 0;
-    }
+    if (nIndex == -21 /* GWLP_USERDATA */) return (WORD)(uintptr_t)w->userdata;
+    tt_set_last_error(ERROR_INVALID_INDEX);
+    return 0;
 }
 
 static WINAPI WORD tt_SetWindowWord(HWND hWnd, int nIndex, WORD wNewWord)
@@ -1025,9 +1039,10 @@ static WINAPI WORD tt_SetWindowWord(HWND hWnd, int nIndex, WORD wNewWord)
         memcpy(w->extra + nIndex, &wNewWord, sizeof(WORD));
         return old;
     }
-    if (nIndex == GWL_ID) {
-        WORD old = (WORD)(uintptr_t)w->id;
-        w->id = (LONG_PTR)wNewWord;
+    if (nIndex == -21 /* GWLP_USERDATA */) {
+        WORD old = (WORD)(uintptr_t)w->userdata;
+        /* Win11 26100 (user32:win win.c:7229-7254): preserves bits 16..31, clears bits 32..63 on x64 */
+        w->userdata = (LONG_PTR)((((uint32_t)(uintptr_t)w->userdata) & 0xFFFF0000u) | (uint32_t)wNewWord);
         return old;
     }
     tt_set_last_error(ERROR_INVALID_INDEX);

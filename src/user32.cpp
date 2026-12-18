@@ -5,6 +5,8 @@
  */
 #include "user32_internal.h"
 #include "nls.h"
+#include <unordered_map>
+#include <string>
 
 /* ------------------------------------------------------------------ message queues */
 
@@ -322,12 +324,93 @@ void tt_user32::class_name_from(const void *name, bool unicode, WCHAR *out)
 }
 
 HINSTANCE tt_user32::class_inst(HINSTANCE i) { return i || !tt_main_module ? i : (HINSTANCE)tt_main_module->base; }
-static bool class_named(const tt_class *c, const class_key &k)
+static std::unordered_map<const tt_class *, std::u16string> class_ver_names;   /* win_lock held: ActCtx versioned name when != c->name */
+static const WCHAR *class_ver_name_locked(const tt_class *c)
 {
-    if (k.atom && c->atom == k.atom) return true;
+    auto it = class_ver_names.find(c);
+    return (it != class_ver_names.end()) ? (const WCHAR *)it->second.c_str() : c->name;
+}
+static ATOM parse_integral_atom(const WCHAR *name)
+{
+    if (!name || name[0] != '#' || name[1] < '1' || name[1] > '9') return 0;
+    unsigned v = 0;
+    for (const WCHAR *p = name + 1; *p; p++) {
+        if (*p < '0' || *p > '9') return 0;
+        v = v * 10u + (unsigned)(*p - '0');
+        if (v > 0xBFFFu) return 0;
+    }
+    return (ATOM)v;
+}
+static bool actctx_redirect_class(const WCHAR *base, WCHAR *ver_out, size_t ver_cap, WCHAR *mod_out, size_t mod_cap)
+{
+    if (mod_out && mod_cap) mod_out[0] = 0;
+    if (!base || !*base) return false;
+    typedef BOOL (WINAPI *facss_t)(DWORD, const void *, ULONG, LPCWSTR, void *);
+    static void *slot;
+    auto pFind = (facss_t)tt_cached_builtin(&slot, "kernel32", "FindActCtxSectionStringW");
+    if (!pFind) return false;
+    struct {
+        ULONG cbSize; ULONG ulDataFormatVersion; PVOID lpData; ULONG ulLength;
+        PVOID lpSectionGlobalData; ULONG ulSectionGlobalDataLength;
+        PVOID lpSectionBase; ULONG ulSectionTotalLength;
+        HANDLE hActCtx; ULONG ulAssemblyRosterIndex; ULONG ulFlags;
+        ULONG pad[16];
+    } kd = {};
+    kd.cbSize = sizeof(ULONG) * 6 + sizeof(PVOID) * 3 + sizeof(HANDLE) + sizeof(ULONG) * 2;
+    /* Match ACTCTX_SECTION_KEYED_DATA layout (x64: 112 bytes, x86: 64 bytes -> use exact minimal size 0x40/0x70) */
+    kd.cbSize = TT_64 ? 112 : 64;
+    DWORD saved = tt_get_last_error();
+    BOOL ok = pFind(0, nullptr, 3 /* ACTIVATION_CONTEXT_SECTION_WINDOW_CLASS_REDIRECTION */, base, &kd);
+    tt_set_last_error(saved);
+    if (!ok || !kd.lpData || kd.ulLength < 24) return false;
+    struct wc_redir { ULONG cbSize, res, name_len, name_off, mod_len, mod_off; };
+    const wc_redir *rec = (const wc_redir *)kd.lpData;
+    if (!rec->name_len || rec->name_off + rec->name_len > kd.ulLength) return false;
+    const WCHAR *vn = (const WCHAR *)((const BYTE *)kd.lpData + rec->name_off);
+    size_t n = rec->name_len / sizeof(WCHAR);
+    if (n >= ver_cap) n = ver_cap - 1;
+    memcpy(ver_out, vn, n * sizeof(WCHAR));
+    ver_out[n] = 0;
+    if (mod_out && mod_cap && rec->mod_len && kd.lpSectionBase && rec->mod_off + rec->mod_len <= kd.ulSectionTotalLength) {
+        const WCHAR *mn = (const WCHAR *)((const BYTE *)kd.lpSectionBase + rec->mod_off);
+        size_t m = rec->mod_len / sizeof(WCHAR);
+        if (m >= mod_cap) m = mod_cap - 1;
+        memcpy(mod_out, mn, m * sizeof(WCHAR));
+        mod_out[m] = 0;
+    }
+    return true;
+}
+extern "C" BOOL tt_user32_class_atom_name(ATOM atom, WCHAR *buf, size_t cap, size_t *len_out);
+static bool resolve_atom_base_name(ATOM atom, WCHAR *out, size_t cap);
+/* Resolve a caller class_key (string or atom) through the active ActCtx into a lookup versioned name. */
+static bool resolve_lookup_name(const class_key &k, WCHAR *base_out, size_t base_cap, WCHAR *ver_out, size_t ver_cap, WCHAR *mod_out, size_t mod_cap)
+{
+    if (mod_out && mod_cap) mod_out[0] = 0;
+    if (k.atom) {
+        if (!resolve_atom_base_name(k.atom, base_out, base_cap)) return false;
+    } else {
+        size_t n = tt_wcslen(k.name);
+        if (n >= base_cap) n = base_cap - 1;
+        memcpy(base_out, k.name, n * sizeof(WCHAR));
+        base_out[n] = 0;
+    }
+    if (!actctx_redirect_class(base_out, ver_out, ver_cap, mod_out, mod_cap)) {
+        size_t n = tt_wcslen(base_out);
+        if (n >= ver_cap) n = ver_cap - 1;
+        memcpy(ver_out, base_out, n * sizeof(WCHAR));
+        ver_out[n] = 0;
+    }
+    return true;
+}
+static bool wc_eq_ci(const WCHAR *a, const WCHAR *b)
+{
     size_t i = 0;
-    while (k.name[i] && tt_upcase16_hot(k.name[i]) == tt_upcase16_hot(c->name[i])) i++;
-    return !k.name[i] && !c->name[i];
+    while (a[i] && tt_upcase16_hot(a[i]) == tt_upcase16_hot(b[i])) i++;
+    return !a[i] && !b[i];
+}
+static bool class_named_ver(const tt_class *c, const WCHAR *ver_name)
+{
+    return wc_eq_ci(class_ver_name_locked(c), ver_name);
 }
 /* an instance names its module by the 64K-aligned base: hInstance | 0xdead finds the module's classes (Wine's class tests) */
 static bool same_module(HINSTANCE a, HINSTANCE b)
@@ -336,15 +419,28 @@ static bool same_module(HINSTANCE a, HINSTANCE b)
 }
 /* GetClassInfo's NULL instance is user32's: it finds global and system classes, never a module's own */
 static const HINSTANCE system_inst = (HINSTANCE)(uintptr_t)1;
-/* Windows' order: the module's own class, then one made with CS_GLOBALCLASS, then a system class */
+static tt_class *find_class_by_ver_locked(const WCHAR *ver_name, HINSTANCE inst, bool any)
+{
+    tt_class *global = NULL, *system = NULL, *other = NULL;
+    for (tt_class *c = classes; c; c = c->next) {
+        if (!class_named_ver(c, ver_name)) continue;
+        if (c->system) system = c;
+        else if (c->global) { if (!global) global = c; }
+        else if (inst != system_inst && same_module(c->inst, inst)) return c;   /* NULL (system_inst) never finds a module's class, not even one of hInstance 1 */
+        else if (!other) other = c;
+    }
+    return global ? global : system ? system : any ? other : NULL;
+}
+/* Windows' order: the module's own class, then one made with CS_GLOBALCLASS, then a system class (win_lock held, no ActCtx/lock calls) */
 tt_class *tt_user32::find_class(const class_key &k, bool any)
 {
     tt_class *global = NULL, *system = NULL, *other = NULL;
     for (tt_class *c = classes; c; c = c->next) {
-        if (!class_named(c, k)) continue;
+        bool match = k.atom ? (c->atom == k.atom) : wc_eq_ci(c->name, k.name);
+        if (!match) continue;
         if (c->system) system = c;
         else if (c->global) { if (!global) global = c; }
-        else if (k.inst != system_inst && same_module(c->inst, k.inst)) return c;   /* NULL (system_inst) never finds a module's class, not even one of hInstance 1 */
+        else if (k.inst != system_inst && same_module(c->inst, k.inst)) return c;
         else if (!other) other = c;
     }
     return global ? global : system ? system : any ? other : NULL;
@@ -352,13 +448,13 @@ tt_class *tt_user32::find_class(const class_key &k, bool any)
 /* a class this one could not be told from: another module's, or a system class, may have the name; for a
  * local one the same module's local one, for a global one the same module's of either kind and any global one
  * (Win11 26100: a module's local class over its own global one is allowed and found first) */
-static bool class_taken(const class_key &k, bool global, bool system)   /* win_lock held */
+static bool class_taken_ver(const WCHAR *ver_name, HINSTANCE inst, bool global, bool system)   /* win_lock held */
 {
     for (tt_class *c = classes; c; c = c->next) {
-        if (!class_named(c, k)) continue;
+        if (!class_named_ver(c, ver_name)) continue;
         if (system) { if (c->system) return true; continue; }
         if (c->system) { if (global) return true; continue; }   /* built-in system classes are global: local classes may shadow them, CS_GLOBALCLASS may not (Win11 26100) */
-        if ((same_module(c->inst, k.inst) && (global || !c->global)) || (global && c->global)) return true;
+        if ((same_module(c->inst, inst) && (global || !c->global)) || (global && c->global)) return true;
     }
     return false;
 }
@@ -414,44 +510,107 @@ static bool server_class(const WCHAR *name)
         if (!wcscmp_ci(name, (const WCHAR *)s)) return true;
     return false;
 }
+static bool resolve_atom_base_name(ATOM atom, WCHAR *out, size_t cap)
+{
+    if (!atom || !out || cap < 2) return false;
+    if (atom < 0xC000) {
+        char tmp[16];
+        int n = snprintf(tmp, sizeof tmp, "#%u", (unsigned)atom);
+        if (n <= 0 || (size_t)n >= cap) return false;
+        for (int i = 0; i <= n; i++) out[i] = (WCHAR)(unsigned char)tmp[i];
+        return true;
+    }
+    size_t len = 0;
+    if (tt_user32_class_atom_name(atom, out, cap, &len)) return true;
+    for (const auto &p : pinned_sys_classes) {
+        if (p.atom == atom) {
+            size_t n = tt_wcslen((const WCHAR *)p.name);
+            if (n >= cap) n = cap - 1;
+            memcpy(out, p.name, n * sizeof(WCHAR));
+            out[n] = 0;
+            return true;
+        }
+    }
+    DWORD saved = tt_get_last_error();
+    int r = tt_user_atom_name(atom, out, (int)cap);
+    tt_set_last_error(saved);
+    return r > 0;
+}
+static void ensure_actctx_module_loaded(const WCHAR *mod)
+{
+    if (!mod || !*mod) return;
+    /* Auto-load comctl32.dll (and other redirected DLLs) when ActCtx redirects a window class to it */
+    typedef HMODULE (WINAPI *gmh_t)(LPCWSTR);
+    typedef HMODULE (WINAPI *ll_t)(LPCWSTR);
+    static void *gmh_s, *ll_s;
+    auto gmh = (gmh_t)tt_cached_builtin(&gmh_s, "kernel32", "GetModuleHandleW");
+    auto ll = (ll_t)tt_cached_builtin(&ll_s, "kernel32", "LoadLibraryW");
+    if (!gmh || !ll) return;
+    DWORD saved = tt_get_last_error();
+    if (!gmh(mod)) ll(mod);
+    tt_set_last_error(saved);
+}
 tt_class *tt_user32::find_or_system_class(const class_key &k, bool any, tt_class *copy)
 {
-    auto find = [&](bool any_module) {
+    WCHAR base[256], ver[256], mod[256];
+    if (!resolve_lookup_name(k, base, 256, ver, 256, mod, 256)) return nullptr;
+    auto find_ver = [&](const WCHAR *vn, bool any_module) {
         pthread_mutex_lock(&win_lock);
-        tt_class *c = find_class(k, any_module);
+        tt_class *c = find_class_by_ver_locked(vn, k.inst, any_module);
         if (c) *copy = *c;
         pthread_mutex_unlock(&win_lock);
         return c;
     };
-    if (tt_class *c = find(false)) return c;
-    for (const auto &p : pinned_sys_classes)
-        if (k.atom && k.atom == p.atom) return find_or_system_class(class_key((const WCHAR *)p.name, true, k.inst), any, copy);
-    if (const WCHAR *base = unversion_class_name(k.name))
-        return find_or_system_class(class_key(base, true, k.inst), any, copy);
-    const WCHAR *n = k.name;
+    if (mod[0] && wc_eq_ci(mod, (const WCHAR *)u"comctl32.dll")) ensure_actctx_module_loaded(mod);
+    if (tt_class *c = find_ver(ver, false)) {
+        /* If it's a comctl32 class and comctl32 was unloaded via FreeLibrary, reload it as Windows does */
+        if (!copy->system && copy->global && tt_comctl32_register(copy->name)) ensure_actctx_module_loaded((const WCHAR *)u"comctl32.dll");
+        return c;
+    }
+    /* Built-in system / comctl32 classes may be requested with a version prefix (e.g. "6.0.26100.1!Button");
+     * never strip the version prefix to match an app-registered unversioned class! */
+    const WCHAR *sys_name = ver;
+    bool versioned_lookup = false;
+    if (const WCHAR *stripped = unversion_class_name(ver)) {
+        sys_name = stripped;
+        versioned_lookup = true;
+    }
     pthread_mutex_lock(&win_lock);
-    bool gone = sys_class_unregistered(n);
+    bool gone = sys_class_unregistered(sys_name);
     pthread_mutex_unlock(&win_lock);
     if (gone) return nullptr;
     int extra = 0, kind = -1; UINT style = 0;
-    WNDPROC proc = tt_system_class_proc(n, &extra, &style, &kind);
+    WNDPROC proc = tt_system_class_proc(sys_name, &extra, &style, &kind);
     /* system classes without a procedure of their own (MDICLIENT: yet), with Windows' styles and extra bytes (Wine's
      * class tests; bug: they took what a lookup above had left, RichEdit's 0xB) */
     static const struct { const char16_t *name; UINT style; int extra; } plain[] = {
         { u"mdiclient", 0, 2 * (int)sizeof(void *) }, { u"ime", 0, 2 * (int)sizeof(void *) }, { u"message", 0, 0 },
         { u"#32769", 0x8 /* CS_DBLCLKS */, 0 }, { u"#32771", 0x800 | 0x2 | 0x1 /* CS_SAVEBITS | CS_HREDRAW | CS_VREDRAW */, 0 }, { u"#32772", 0, 0 } };
     for (const auto &e : plain)
-        if (!proc && !wcscmp_ci(n, (const WCHAR *)e.name)) { proc = (WNDPROC)tt_DefWindowProcW; style = e.style; extra = e.extra; }
+        if (!proc && !wcscmp_ci(sys_name, (const WCHAR *)e.name)) { proc = (WNDPROC)tt_DefWindowProcW; style = e.style; extra = e.extra; }
     if (proc) {
+        if (versioned_lookup) {
+            if (tt_class *sc = find_ver(sys_name, false); sc && copy->system) return sc;
+        }
         proc = dual_proc(proc, true);
         typedef HCURSOR (WINAPI *lc_t)(HINSTANCE, LPCWSTR);
         static void *lc_slot;
         auto pLoadCursorW = (lc_t)tt_cached_builtin(&lc_slot, "user32", "LoadCursorW");
-        HCURSOR cur = pLoadCursorW ? pLoadCursorW(NULL, (LPCWSTR)(ULONG_PTR)(!wcscmp_ci(n, (const WCHAR *)u"Edit") ? 32513 : 32512)) : NULL;
-        WNDCLASSEXW wc = { sizeof wc, style, proc, 0, extra, NULL, NULL, cur, NULL, NULL, n, NULL };
+        HCURSOR cur = pLoadCursorW ? pLoadCursorW(NULL, (LPCWSTR)(ULONG_PTR)(!wcscmp_ci(sys_name, (const WCHAR *)u"Edit") ? 32513 : 32512)) : NULL;
+        WNDCLASSEXW wc = { sizeof wc, style, proc, 0, extra, NULL, NULL, cur, NULL, NULL, sys_name, NULL };
         register_class(&wc, true, kind < 0, kind);   /* fails harmlessly if another thread won the race */
-    } else tt_comctl32_register(n);   /* a program may use the common controls without loading comctl32, as with a manifest on Windows */
-    return find(any);
+        if (versioned_lookup) {
+            tt_class *sc = find_ver(sys_name, false);
+            return (sc && copy->system) ? sc : nullptr;
+        }
+    } else if (tt_comctl32_register(sys_name)) {
+        ensure_actctx_module_loaded((const WCHAR *)u"comctl32.dll");
+        if (versioned_lookup) {
+            tt_class *cc = find_ver(sys_name, false);
+            return (cc && copy->global) ? cc : nullptr;
+        }
+    }
+    return find_ver(ver, any);
 }
 tt_class *tt_user32::find_class_of(const void *name, HINSTANCE inst, bool unicode, tt_class *copy) { return find_or_system_class(class_key(name, unicode, inst), true, copy); }
 /* a class procedure as a caller of kind want sees it: the system classes are both kinds (their A and W
@@ -505,7 +664,8 @@ static tt_class *class_alloc(const WCHAR *name)
 {
     tt_class **pp = &class_pool;
     while (*pp && wcscmp_ci((*pp)->name, name)) pp = &(*pp)->next;
-    ATOM atom = *pp ? (*pp)->atom : 0;
+    ATOM atom = parse_integral_atom(name);
+    if (!atom && *pp) atom = (*pp)->atom;
     for (const auto &p : pinned_sys_classes) if (!atom && !wcscmp_ci((const WCHAR *)p.name, name)) atom = p.atom;
     for (tt_class *c = classes; c && !atom; c = c->next) if (!wcscmp_ci(c->name, name)) atom = c->atom;   /* another module's */
     if (!*pp) pp = &class_pool;
@@ -579,20 +739,43 @@ ATOM tt_user32::register_class(const WNDCLASSEXW *wc, bool unicode, bool dual, i
     menu_name mn;
     if (!menu_name_from(wc->lpszMenuName, unicode, &mn)) return 0;
     const bool system = dual || fixed >= 0, global = wc->style & 0x4000 /* CS_GLOBALCLASS */;
+    if (!system && wc->hInstance) {
+        typedef HMODULE (WINAPI *gmh_t)(LPCWSTR);
+        static void *gmh_s;
+        auto gmh = (gmh_t)tt_cached_builtin(&gmh_s, "kernel32", "GetModuleHandleW");
+        HMODULE u32 = gmh ? gmh((LPCWSTR)u"user32.dll") : nullptr;
+        if (u32 && same_module(wc->hInstance, (HINSTANCE)u32)) {
+            menu_name_free(mn);
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+    }
+    WCHAR base[256], ver[256];
+    if (system) {
+        size_t n = tt_wcslen(k.name); if (n > 255) n = 255;
+        memcpy(base, k.name, n * sizeof(WCHAR)); base[n] = 0;
+        memcpy(ver, k.name, (n + 1) * sizeof(WCHAR));
+    } else if (!resolve_lookup_name(k, base, 256, ver, 256, nullptr, 0)) {
+        menu_name_free(mn);
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
     if (global && !system) {   /* materialize a built-in system class so CS_GLOBALCLASS cannot duplicate it */
         int ex, skind; UINT st;
         tt_class tmp;
-        if (server_class(k.name) || tt_system_class_proc(k.name, &ex, &st, &skind)) find_or_system_class(k, false, &tmp);
+        if (server_class(ver) || tt_system_class_proc(ver, &ex, &st, &skind)) find_or_system_class(k, false, &tmp);
     }
     uint8_t *extra = (uint8_t *)calloc(1, (size_t)wc->cbClsExtra + 8);
     HICON sm_intern = wc->hIconSm ? nullptr : small_icon_of(wc->hIcon);   /* (outside win_lock: CopyImage) */
     pthread_mutex_lock(&win_lock);
     tt_class *c = nullptr;
     DWORD err = 0;
-    if (class_taken(k, global, system)) err = ERROR_CLASS_ALREADY_EXISTS;
+    if (class_taken_ver(ver, k.inst, global, system)) err = ERROR_CLASS_ALREADY_EXISTS;
     else if (!extra) err = ERROR_NOT_ENOUGH_MEMORY;
-    else if (!(c = class_alloc(k.name))) err = ERROR_NOT_ENOUGH_MEMORY;
+    else if (!(c = class_alloc(base))) err = ERROR_NOT_ENOUGH_MEMORY;
     if (err) { pthread_mutex_unlock(&win_lock); menu_name_free(mn); free(extra); destroy_small_icon(sm_intern); tt_set_last_error(err); return 0; }
+    if (!wc_eq_ci(ver, base)) class_ver_names[c] = (const char16_t *)ver;
+    else class_ver_names.erase(c);
     c->proc = proc; c->style = wc->style; c->cls_extra = wc->cbClsExtra; c->wnd_extra = wc->cbWndExtra;
     c->inst = system ? NULL : k.inst; c->icon = wc->hIcon; c->cursor = wc->hCursor; c->background = wc->hbrBackground; c->icon_sm = wc->hIconSm; c->icon_sm_intern = sm_intern;
     c->unicode = fixed >= 0 ? fixed != 0 : kind; c->dual = dual; c->system = system; c->global = global;
@@ -615,8 +798,10 @@ static BOOL unregister_class(const void *name, HINSTANCE inst, bool unicode)
     tt_class tmp;   /* a system class not used yet exists all the same: registered first, so that it can go */
     bool server = server_class(k.name);
     if (!server && tt_system_class_proc(k.name, &ex, &st, &kind)) find_or_system_class(k, false, &tmp);
+    WCHAR base[256], ver[256];
+    bool resolved = resolve_lookup_name(k, base, 256, ver, 256, nullptr, 0);
     pthread_mutex_lock(&win_lock);
-    tt_class *c = find_class(k, false);
+    tt_class *c = resolved ? find_class_by_ver_locked(ver, k.inst, false) : nullptr;
     if (!c || (c->system && server)) err = ERROR_CLASS_DOES_NOT_EXIST;
     else for (tt_window *w = win_first; w && !err; w = w->lnext) if (w->cls == c) {   /* (one being destroyed is linked until its end) */
         if (__atomic_load_n(&w->thread->finished, __ATOMIC_ACQUIRE)) orphan = true;
@@ -632,6 +817,7 @@ static BOOL unregister_class(const void *name, HINSTANCE inst, bool unicode)
         while (*pp != c) pp = &(*pp)->next;
         *pp = c->next;
         c->gone = true;
+        class_ver_names.erase(c);
     }
     if (!err && !orphan) {
         mn = { c->menu_w, c->menu_a }; c->menu_w = nullptr; c->menu_a = nullptr;

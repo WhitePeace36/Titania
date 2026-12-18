@@ -1613,7 +1613,7 @@ extern "C" void tt_clear_real_class(HWND h)
     pthread_mutex_unlock(&g_real_cls_lock);
 }
 
-static const char *lookup_real_class(HWND h)
+extern "C" const char *tt_lookup_real_class(HWND h)
 {
     pthread_mutex_lock(&g_real_cls_lock);
     auto it = g_real_cls_map.find(h);
@@ -1621,6 +1621,7 @@ static const char *lookup_real_class(HWND h)
     pthread_mutex_unlock(&g_real_cls_lock);
     return r;
 }
+extern "C" bool tt_xproc_real_class(HWND h, char *out, size_t cap);
 
 static WINAPI UINT tt_RealGetWindowClassW(HWND h, LPWSTR buf, UINT n)
 {
@@ -1631,7 +1632,9 @@ static WINAPI UINT tt_RealGetWindowClassW(HWND h, LPWSTR buf, UINT n)
     WCHAR tmp[256] = {};
     const WCHAR *src = tmp;
     int len = 0;
-    if (const char *rc = lookup_real_class(h)) {
+    char xrc[256] = {};
+    const char *rc = tt_window_get(h) ? tt_lookup_real_class(h) : (tt_xproc_real_class(h, xrc, sizeof xrc) && xrc[0] ? xrc : nullptr);
+    if (rc) {
         for (; rc[len] && len < 255; len++) tmp[len] = (WCHAR)(unsigned char)rc[len];
         tmp[len] = 0;
     } else {

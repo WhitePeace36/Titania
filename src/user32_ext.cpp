@@ -432,7 +432,88 @@ static WINAPI BOOL tt_IsWindowArranged(HWND h)
     return __atomic_load_n(&w->tiled, __ATOMIC_RELAXED) ? TRUE : FALSE;
 }
 /* drawing helpers: they draw through gdi32, whose device contexts are still placeholders */
-static WINAPI BOOL tt_PrintWindow(HWND h, HDC dc, UINT flags) { (void)dc; (void)flags; return tt_window_get(h) != nullptr || tt_xwin_owner(h, NULL) != 0; }
+static WINAPI BOOL tt_PrintWindow(HWND h, HDC dc, UINT flags)
+{
+    if (!h) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    tt_window *w = tt_window_get(h);
+    if (!w && !tt_xwin_owner(h, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (flags & ~3u /* ~(PW_CLIENTONLY | PW_RENDERFULLCONTENT) */) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (!dc) return TRUE;
+    typedef DWORD (WINAPI *got_t)(HANDLE);
+    typedef BOOL (WINAPI *pb_t)(HDC, int, int, int, int, DWORD);
+    typedef BOOL (WINAPI *bb_t)(HDC, int, int, int, int, HDC, int, int, DWORD);
+    typedef HDC (WINAPI *gdc_t)(HWND);
+    typedef int (WINAPI *rdc_t)(HWND, HDC);
+    typedef BOOL (WINAPI *isvis_t)(HWND);
+    typedef BOOL (WINAPI *rdw_t)(HWND, const RECT *, void *, UINT);
+    typedef LRESULT (WINAPI *sm_t)(HWND, UINT, WPARAM, LPARAM);
+    typedef HBRUSH (WINAPI *gscb_t)(int);
+    typedef int (WINAPI *fr_t)(HDC, const RECT *, HBRUSH);
+    auto pGot = (got_t)tt_builtin_lookup("gdi32", "GetObjectType");
+    DWORD dctype = pGot ? pGot((HANDLE)dc) : 0;
+    if ((flags & 2u /* PW_RENDERFULLCONTENT */) && (dctype == 4 /* OBJ_METADC */ || dctype == 12 /* OBJ_ENHMETADC */))
+        return FALSE;
+    if (!w) {
+        /* Cross-process window: send WM_PAINT to refresh, return TRUE */
+        u32<sm_t>("SendMessageW")(h, 0x000F /* WM_PAINT */, 0, 0);
+        return TRUE;
+    }
+    bool client_only = (flags & 1u /* PW_CLIENTONLY */) != 0;
+    bool vis = u32<isvis_t>("IsWindowVisible")(h) != 0;
+    int rw = client_only ? (w->client.right - w->client.left) : (w->rect.right - w->rect.left);
+    int rh = client_only ? (w->client.bottom - w->client.top) : (w->rect.bottom - w->rect.top);
+    if (rw < 0) rw = 0;
+    if (rh < 0) rh = 0;
+    if (w->minimized) {
+        if (flags == 3u /* PW_CLIENTONLY | PW_RENDERFULLCONTENT */) return FALSE;
+        u32<rdw_t>("RedrawWindow")(h, nullptr, nullptr, 0x0001 | 0x0400 /* RDW_INVALIDATE | RDW_FRAME */);
+        u32<sm_t>("SendMessageW")(h, 0x000F /* WM_PAINT */, 0, 0);
+        if (!client_only && rw > 0 && rh > 0) {
+            RECT r = { 0, 0, rw, rh };
+            HBRUSH br = u32<gscb_t>("GetSysColorBrush")(15 /* COLOR_BTNFACE */);
+            if (br) u32<fr_t>("FillRect")(dc, &r, br);
+        }
+        return TRUE;
+    }
+    if (!vis) {
+        u32<rdw_t>("RedrawWindow")(h, nullptr, nullptr, 0x0001 | 0x0400 /* RDW_INVALIDATE | RDW_FRAME */);
+        u32<sm_t>("SendMessageW")(h, 0x000F /* WM_PAINT */, 0, 0);
+        auto pPb = (pb_t)tt_builtin_lookup("gdi32", "PatBlt");
+        if (rw > 0 && rh > 0 && pPb) pPb(dc, 0, 0, rw, rh, 0x00000042 /* BLACKNESS */);
+        return TRUE;
+    }
+    u32<rdw_t>("RedrawWindow")(h, nullptr, nullptr, 0x0001 | 0x0004 | 0x0400 /* RDW_INVALIDATE | RDW_ERASE | RDW_FRAME */);
+    u32<sm_t>("SendMessageW")(h, 0x000F /* WM_PAINT */, 0, 0);
+    if (dctype != 4 && dctype != 12 && rw > 0 && rh > 0) {
+        HDC src = client_only ? u32<gdc_t>("GetDC")(h) : u32<gdc_t>("GetWindowDC")(h);
+        if (src) {
+            if (!client_only) {
+                /* Fill NC border in target DC before blitting if headless GetWindowDC leaves frame blank */
+                RECT r = { 0, 0, rw, rh };
+                HBRUSH br = u32<gscb_t>("GetSysColorBrush")(15 /* COLOR_BTNFACE */);
+                if (br) u32<fr_t>("FillRect")(dc, &r, br);
+            }
+            auto pBb = (bb_t)tt_builtin_lookup("gdi32", "BitBlt");
+            if (pBb) {
+                if (client_only) pBb(dc, 0, 0, rw, rh, src, 0, 0, 0x00CC0020 /* SRCCOPY */);
+                else {
+                    /* Blit full window DC (or client area into its NC offset) */
+                    HDC cdc = u32<gdc_t>("GetDC")(h);
+                    if (cdc) {
+                        int cw = w->client.right - w->client.left, ch = w->client.bottom - w->client.top;
+                        if (cw > 0 && ch > 0) pBb(dc, w->client.left, w->client.top, cw, ch, cdc, 0, 0, 0x00CC0020 /* SRCCOPY */);
+                        u32<rdc_t>("ReleaseDC")(h, cdc);
+                    }
+                }
+            }
+            u32<rdc_t>("ReleaseDC")(h, src);
+        }
+    }
+    return TRUE;
+}
 
 /* LockWindowUpdate: one window at a time; unlocking repaints it (painting is not suppressed while it
  * is locked: Titania's windows are double-buffered, the final state is what shows) */

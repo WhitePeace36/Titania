@@ -36,7 +36,6 @@ static WINAPI HRESULT ord_hr_9(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr
 static WINAPI NTSTATUS ord_nt_0(void) { return (NTSTATUS)0xC0000002; }
 #endif
 static WINAPI DWORD ord_w32_0(void) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return 0; }
-static WINAPI DWORD ord_w32_1(uintptr_t a0) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return 0; }
 
 /* Thin shell32 ordinal forwarders to existing Titania implementations */
 static WINAPI BOOL ord_s32_ILGetDisplayName(const void *a, WCHAR *b) { auto fn = TT_BUILTIN_FN("shell32", SHGetPathFromIDListW, BOOL, const void *, WCHAR *); return fn ? fn(a, b) : FALSE; }
@@ -742,7 +741,7 @@ TT_EXPORTS("user32", ord26100_user32,
     ORD_X(2564, ord_w32_0), ORD_X(2565, ord_w32_0), ORD_X(2566, ord_w32_0), ORD_X(2567, ord_w32_0),
     ORD_X(2568, ord_w32_0), ORD_X(2569, ord_w32_0), ORD_X(2570, ord_w32_0), ORD_X(2572, ord_w32_0),
     ORD_X(2573, ord_w32_0), ORD_X(2574, ord_w32_0), ORD_X(2575, ord_w32_0), ORD_X(2576, ord_w32_0),
-    ORD_X(2578, ord_w32_0), ORD_X(2579, ord_w32_0), ORD_X(2581, ord_w32_0), ORD_X(2582, ord_w32_1),
+    ORD_X(2578, ord_w32_0), ORD_X(2579, ord_w32_0), ORD_X(2581, ord_w32_0),
     ORD_X(2584, ord_w32_0), ORD_X(2585, ord_w32_0), ORD_X(2586, ord_w32_0), ORD_X(2587, ord_w32_0),
     ORD_X(2588, ord_w32_0), ORD_X(2589, ord_w32_0), ORD_X(2590, ord_w32_0), ORD_X(2591, ord_w32_0),
     ORD_X(2592, ord_w32_0), ORD_X(2593, ord_w32_0), ORD_X(2594, ord_w32_0), ORD_X(2595, ord_w32_0),

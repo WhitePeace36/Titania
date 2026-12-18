@@ -1286,7 +1286,12 @@ static WINAPI BOOL tt_GetCIMSSM(INPUT_MESSAGE_SOURCE_ *src)
     return tt_GetCurrentInputMessageSource(src);
 }
 
-TT_EXPORTS("user32", user32_input, TT_X(GetCIMSSM), TT_X(LoadBitmapW), TT_X(LoadBitmapA), TT_X(DrawIcon), TT_X(CopyImage), TT_X(GetAsyncKeyState), TT_X(GetKeyState),
+static WINAPI INT tt_ScheduleDispatchNotification(HWND hwnd)
+{
+    return (tt_window_get(hwnd) || tt_xwin_owner(hwnd, NULL)) ? 2 : 0;
+}
+
+TT_EXPORTS("user32", user32_input, TT_X(GetCIMSSM), TT_X(ScheduleDispatchNotification), TT_X(LoadBitmapW), TT_X(LoadBitmapA), TT_X(DrawIcon), TT_X(CopyImage), TT_X(GetAsyncKeyState), TT_X(GetKeyState),
     TT_X(GetKeyboardState), TT_X(SetKeyboardState), TT_X(MapVirtualKeyW), TT_X(MapVirtualKeyExW), TT_X(MapVirtualKeyA), TT_X(MapVirtualKeyExA),
     TT_X(GetKeyNameTextW), TT_X(VkKeyScanW), TT_X(GetKeyboardLayout), TT_X(GetKeyboardLayoutList), TT_X(ActivateKeyboardLayout),
     TT_X(LoadKeyboardLayoutW), TT_X(LoadKeyboardLayoutA), TT_X(UnloadKeyboardLayout), TT_X(VkKeyScanA), TT_X(VkKeyScanExA), TT_X(VkKeyScanExW),

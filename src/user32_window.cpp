@@ -351,7 +351,15 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     if (!tt_is_child_style(style) && menu) tt_menu_window_attach(w->hwnd, menu);
     w->in_create = true;
     { extern void tt_scroll_forget(HWND); tt_scroll_forget(w->hwnd); }   /* clear stale state; DefWindowProc(WM_NCCREATE) initializes WS_*SCROLL */
-    CREATESTRUCTW cs = { param, inst, menu, parent, cy, cx, y, x, (LONG)style, title, cls_name, cs_ex };
+    const void *cs_cls = cls_name;
+    if ((uintptr_t)cls_name < 0x10000) {
+        cs_cls = (const void *)(uintptr_t)cls_now.atom;
+    } else {
+        WCHAR passed_w[256];
+        class_name_from(cls_name, unicode, passed_w);
+        if (wcscmp_ci(passed_w, cls_now.name) != 0) cs_cls = (const void *)(uintptr_t)cls_now.atom;
+    }
+    CREATESTRUCTW cs = { param, inst, menu, parent, cy, cx, y, x, (LONG)style, title, cs_cls, cs_ex };
     /* an MDI child's lpCreateParams is a structure with what the program passed, not its parameter itself (Wine
      * user32:win test_mdi dereferences it) */
     struct { const void *cls, *title; HANDLE owner; int x, y, cx, cy; DWORD style; LPARAM param; } mdi = { cls_name, title, inst, x0, y0, cx0, cy0, style0, (LPARAM)param };   /* MDICREATESTRUCT */
@@ -382,8 +390,46 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
         if (cbt.insert_after) set_zorder(w, cbt.insert_after);
     }
     if ((norm_style & WS_THICKFRAME) || !(norm_style & (WS_POPUP | WS_CHILD))) {
-        MINMAXINFO mmi = { { 0, 0 }, { mr.right - mr.left, mr.bottom - mr.top }, { 0, 0 }, { 1, 1 }, { 32767, 32767 } };
+        DWORD adj_st = norm_style;
+        if ((adj_st & WS_CAPTION) == WS_CAPTION) adj_st &= ~WS_BORDER;
+        RECT maxr = mr;
+        if (w->parent && tt_is_child(w)) {
+            if (tt_window *pw = tt_window_get(w->parent))
+                maxr = (RECT){ 0, 0, pw->client.right - pw->client.left, pw->client.bottom - pw->client.top };
+            else
+                maxr = (RECT){ 0, 0, 0, 0 };
+        }
+        RECT ins; frame_insets(adj_st, norm_ex, &ins, false);
+        if (norm_ex & 0x200 /* WS_EX_CLIENTEDGE */) { ins.left += 2; ins.top += 2; ins.right += 2; ins.bottom += 2; }
+        maxr.left -= ins.left; maxr.top -= ins.top; maxr.right += ins.right; maxr.bottom += ins.bottom;
+        LONG min_x = 0, min_y = 0;
+        if (norm_style & (WS_DLGFRAME | WS_BORDER)) {
+            min_x = (norm_ex & WS_EX_TOOLWINDOW) ? 42 : tt_GetSystemMetrics(34 /* SM_CXMINTRACK */);
+            min_y = tt_GetSystemMetrics(35 /* SM_CYMINTRACK */);
+        } else if (norm_style & WS_THICKFRAME) {
+            min_x = ins.left * 2;
+            min_y = ins.top * 2;
+        }
+        MINMAXINFO mmi = {
+            { 0, 0 },
+            { maxr.right - maxr.left, maxr.bottom - maxr.top },
+            { maxr.left, maxr.top },
+            { min_x, min_y },
+            { tt_GetSystemMetrics(59 /* SM_CXMAXTRACK */), tt_GetSystemMetrics(60 /* SM_CYMAXTRACK */) }
+        };
         call_wndproc(w, WM_GETMINMAXINFO, 0, (LPARAM)&mmi);
+        if (!tt_window_get(w->hwnd) || w->destroyed) return NULL;
+        int w_cx = w->rect.right - w->rect.left, w_cy = w->rect.bottom - w->rect.top;
+        if (w_cx > mmi.ptMaxTrackSize.x) w_cx = mmi.ptMaxTrackSize.x;
+        if (w_cy > mmi.ptMaxTrackSize.y) w_cy = mmi.ptMaxTrackSize.y;
+        if (w_cx < mmi.ptMinTrackSize.x) w_cx = mmi.ptMinTrackSize.x;
+        if (w_cy < mmi.ptMinTrackSize.y) w_cy = mmi.ptMinTrackSize.y;
+        if (w_cx != w->rect.right - w->rect.left || w_cy != w->rect.bottom - w->rect.top) {
+            w->rect.right = w->rect.left + w_cx;
+            w->rect.bottom = w->rect.top + w_cy;
+            w->normal_rect = w->rect;
+            cs.cx = w_cx; cs.cy = w_cy;
+        }
     }
     /* A refused creation destroys the window as Windows does (review F2: before, the handle was only freed;
      * children created in WM_CREATE, hot keys, properties and scroll state outlived it, and a reused handle
@@ -1001,11 +1047,21 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
     /* When no mapped Wayland surface is awaiting a compositor configure (headless, parked, hidden, or not yet
      * configured maximized), apply maximize/restore geometry locally and emit WM_SIZE immediately. */
     bool unmapped = !w->wl || w->wl_parked;
-    if (!tt_is_child(w) && !w->minimized && (w->maximized != was_max || was_min)) {
+    if (!tt_is_child(w) && w->minimized && !was_min && !w->message_only) {
+        RECT old_r = w->rect, old_c = w->client;
+        w->rect = (RECT){ -32000, -32000, -32000 + 160, -32000 + 28 };
+        update_client(w, true, true, &old_r, &old_c, nullptr);
+        size_needed = true;
+    } else if (!tt_is_child(w) && !w->minimized && (w->maximized != was_max || was_min)) {
         if (w->maximized) {
             if (unmapped) {
                 RECT old_r = w->rect, old_c = w->client;
-                if (!w->message_only) w->rect = monitor_rect(window_monitor(w));
+                if (!w->message_only) {
+                    RECT mr = monitor_rect(window_monitor(w));
+                    RECT ins; frame_insets(w->style & ~WS_BORDER, w->exstyle, &ins, false);
+                    if (w->exstyle & 0x200 /* WS_EX_CLIENTEDGE */) { ins.left += 2; ins.top += 2; ins.right += 2; ins.bottom += 2; }
+                    w->rect = (RECT){ mr.left - ins.left, mr.top - ins.top, mr.right + ins.right, mr.bottom + ins.bottom };
+                }
                 update_client(w, true, true, &old_r, &old_c, nullptr);
                 size_needed = true;
             }
@@ -1630,14 +1686,23 @@ static HWND find_window_ex(HWND parent, HWND after, const void *cls, const void 
         std::vector<HWND> list;
         HWND matched = NULL;
         pthread_mutex_lock(&win_lock);
-        tt_class *found = cls ? find_class(k, true) : nullptr;
-        const ATOM want = found ? found->atom : 0;   /* every class of that name */
+        ATOM want_atom = k.atom;
+        if (!want_atom && cls && k.name[0] == '#' && k.name[1] >= '1' && k.name[1] <= '9') {
+            unsigned v = 0; bool ok = true;
+            for (const WCHAR *p = k.name + 1; *p; p++) {
+                if (*p < '0' || *p > '9') { ok = false; break; }
+                v = v * 10u + (unsigned)(*p - '0');
+                if (v > 0xBFFFu) { ok = false; break; }
+            }
+            if (ok) want_atom = (ATOM)v;
+        }
         if (msg) sorted_children(NULL, list, true);
         else if (top || tt_window_get(parent)) sorted_children(top ? NULL : parent, list);
         for (HWND h : list) {
             if (!started) { started = h == after; continue; }
             tt_window *w = tt_window_get(h);
-            if (w && (!cls || w->cls->atom == want) && (!has_title || (w->title && !wcscmp_ci(w->title, want_title.data())))) {
+            bool cls_ok = !cls || (want_atom ? (w->cls->atom == want_atom) : (wcscmp_ci(w->cls->name, k.name) == 0));
+            if (w && cls_ok && (!has_title || (w->title && !wcscmp_ci(w->title, want_title.data())))) {
                 matched = h;
                 break;
             }

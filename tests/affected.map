@@ -4544,3 +4544,17 @@ src/p2_web_script_classes.cpp ^wave_1245_sax_file_url\b
 src/msxml.cpp             ^wave_1245_sax_file_url\b
 src/p123_com_classes.cpp  ^wave_1245_sax_file_url\b
 src/p2_web_mshtml_classes.cpp ^wave_1245_sax_file_url\b
+# wave_1242_conf_user32: Win11 26100 user32 conformance burn-down
+tests/wave_1242_conf_user32.c ^wave_1242_conf_user32\b
+src/clipboard.cpp         ^wave_1242_conf_user32\b
+src/scrollbar.cpp         ^wave_1242_conf_user32\b
+src/user32.cpp            ^wave_1242_conf_user32\b
+src/user32_display.cpp    ^wave_1242_conf_user32\b
+src/user32_events.cpp     ^wave_1242_conf_user32\b
+src/user32_ext.cpp        ^wave_1242_conf_user32\b
+src/user32_geom.cpp       ^wave_1242_conf_user32\b
+src/user32_input.cpp      ^wave_1242_conf_user32\b
+src/user32_misc.cpp       ^wave_1242_conf_user32\b
+src/user32_ui_ext.cpp     ^wave_1242_conf_user32\b
+src/user32_window.cpp     ^wave_1242_conf_user32\b
+src/user32_xproc.cpp      ^wave_1242_conf_user32\b

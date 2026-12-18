@@ -1791,16 +1791,34 @@ static WINAPI UINT tt_RegisterClipboardFormatA(LPCSTR name)
     if ((uintptr_t)name < 0x10000) return tt_RegisterClipboardFormatW((LPCWSTR)name);
     tt::A16 w(name); return tt_RegisterClipboardFormatW(w.c_str());
 }
+extern "C" BOOL tt_user32_class_atom_name(ATOM atom, WCHAR *buf, size_t cap, size_t *len_out);
 static WINAPI int tt_GetClipboardFormatNameW(UINT fmt, LPWSTR buf, int n)
 {
     if (fmt < 0xC000 || fmt > 0xFFFF) { tt_set_last_error(87); return 0; }
+    DWORD saved_err = tt_get_last_error();
     if (buf && n <= 1) {
         WCHAR tmp[256];
-        if (!tt_user_atom_name(fmt, tmp, 256)) return 0;   /* unknown format: ERROR_INVALID_HANDLE */
+        if (!tt_user_atom_name(fmt, tmp, 256)) {
+            size_t clen = 0;
+            if (!tt_user32_class_atom_name((ATOM)fmt, tmp, 256, &clen)) return 0;   /* unknown format: ERROR_INVALID_HANDLE */
+        }
         tt_set_last_error(122 /* ERROR_INSUFFICIENT_BUFFER */);
         return 0;
     }
-    return tt_user_atom_name(fmt, buf, n);   /* no buffer: 0, an unknown format still ERROR_INVALID_HANDLE */
+    int r = tt_user_atom_name(fmt, buf, n);
+    if (r) return r;
+    if (!buf || n <= 0) {
+        WCHAR tmp[256];
+        size_t clen = 0;
+        if (tt_user32_class_atom_name((ATOM)fmt, tmp, 256, &clen)) { tt_set_last_error(saved_err); return 0; }
+        return 0;
+    }
+    size_t clen = 0;
+    if (tt_user32_class_atom_name((ATOM)fmt, buf, (size_t)n, &clen)) {
+        tt_set_last_error(saved_err);
+        return (int)clen;
+    }
+    return 0;   /* unknown format: ERROR_INVALID_HANDLE */
 }
 static WINAPI int tt_GetClipboardFormatNameA(UINT fmt, LPSTR buf, int n)
 {

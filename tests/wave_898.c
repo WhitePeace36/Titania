@@ -380,7 +380,8 @@ static int run_child(int argc, char **argv)
         CHECK(pIgwi(bad, 0) == NULL && GetLastError() == ERROR_INVALID_WINDOW_HANDLE, "InternalGetWindowIcon bad");
     }
     SetLastError(0);
-    CHECK(GetWindowWord(fchild, GWL_ID) == 202 && GetLastError() != ERROR_INVALID_WINDOW_HANDLE, "GetWindowWord(GWL_ID) foreign child");
+    /* Win11 26100 (user32:win test_set_window_word_size): GetWindowWord rejects GWL_ID with ERROR_INVALID_INDEX */
+    CHECK(GetWindowWord(fchild, GWL_ID) == 0 && GetLastError() == ERROR_INVALID_INDEX, "GetWindowWord(GWL_ID) foreign child");
     SetLastError(0);
     CHECK(GetWindowWord(bad, GWL_ID) == 0 && GetLastError() == ERROR_INVALID_WINDOW_HANDLE, "GetWindowWord bad");
 

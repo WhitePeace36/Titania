@@ -371,20 +371,60 @@ LRESULT WINAPI tt_user32::tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp
     }
     case 0x0240 /* WM_TOUCH */: pointer_defwndproc_touch(lp); return 0;
     case 0x024B /* WM_POINTERACTIVATE */: return 1 /* PA_ACTIVATE */;
+    case 0x0317 /* WM_PRINT */: {
+        if (!w) return 0;
+        if (lp & 0x01 /* PRF_CHECKVISIBLE */) {
+            bool vis = true;
+            for (tt_window *p = w; p; p = (p->parent && tt_is_child(p)) ? tt_window_get(p->parent) : nullptr)
+                if (!p->visible) { vis = false; break; }
+            if (!vis) return 0;
+        }
+        if (lp & 0x08 /* PRF_ERASEBKGND */) send_message(h, WM_ERASEBKGND, wp, 0);
+        if (lp & 0x04 /* PRF_CLIENT */) send_message(h, 0x0318 /* WM_PRINTCLIENT */, wp, lp);
+        if ((lp & (0x10 /* PRF_CHILDREN */ | 0x04 /* PRF_CLIENT */)) == (0x10 | 0x04)) {
+            typedef int (WINAPI *savedc_t)(HDC);
+            typedef BOOL (WINAPI *restdc_t)(HDC, int);
+            typedef int (WINAPI *icr_t)(HDC, int, int, int, int);
+            typedef BOOL (WINAPI *ovo_t)(HDC, int, int, POINT *);
+            static void *s_sd, *s_rd, *s_icr, *s_ovo;
+            auto pSave = (savedc_t)tt_cached_builtin(&s_sd, "gdi32", "SaveDC");
+            auto pRest = (restdc_t)tt_cached_builtin(&s_rd, "gdi32", "RestoreDC");
+            auto pIcr  = (icr_t)tt_cached_builtin(&s_icr, "gdi32", "IntersectClipRect");
+            auto pOvo  = (ovo_t)tt_cached_builtin(&s_ovo, "gdi32", "OffsetViewportOrgEx");
+            std::vector<HWND> kids;
+            pthread_mutex_lock(&win_lock);
+            sorted_children(h, kids);
+            pthread_mutex_unlock(&win_lock);
+            HDC dc = (HDC)wp;
+            for (int i = (int)kids.size() - 1; i >= 0; i--) {
+                tt_window *cw = tt_window_get(kids[i]);
+                if (!cw || cw->destroyed || !(cw->style & WS_VISIBLE)) continue;
+                RECT cr = cw->rect;
+                int sv = pSave ? pSave(dc) : 0;
+                if (pIcr) pIcr(dc, cr.left, cr.top, cr.right, cr.bottom);
+                if (pOvo) pOvo(dc, cr.left, cr.top, nullptr);
+                send_message(kids[i], 0x0317 /* WM_PRINT */, wp, 0x02 | 0x04 | 0x08 | 0x10);
+                if (sv && pRest) pRest(dc, sv);
+            }
+        }
+        return 1;
+    }
     case WM_WINDOWPOSCHANGING: {
         if (w && lp && tt_mem_writable((void *)lp, sizeof(WINDOWPOS))) {
             WINDOWPOS *pos = (WINDOWPOS *)lp;
             if (!(pos->flags & SWP_NOSIZE) && !w->minimized && !w->message_only &&
                 ((w->style & WS_THICKFRAME) || !(w->style & (WS_POPUP | WS_CHILD)))) {
                 LONG min_x = 0, min_y = 0;
-                if ((w->style & WS_CAPTION) == WS_CAPTION) {
-                    min_x = (w->exstyle & WS_EX_TOOLWINDOW) ? 42 : 136;
-                    min_y = 39;
+                if (w->style & (WS_DLGFRAME | WS_BORDER)) {
+                    min_x = (w->exstyle & WS_EX_TOOLWINDOW) ? 42 : tt_GetSystemMetrics(34 /* SM_CXMINTRACK */);
+                    min_y = tt_GetSystemMetrics(35 /* SM_CYMINTRACK */);
                 } else if (w->style & WS_THICKFRAME) {
-                    RECT ins; frame_insets(w, &ins);
+                    RECT ins; frame_insets(w->style, w->exstyle, &ins, false);
+                    if (w->exstyle & 0x200 /* WS_EX_CLIENTEDGE */) { ins.left += 2; ins.top += 2; }
                     min_x = ins.left * 2; min_y = ins.top * 2;
                 }
-                MINMAXINFO mmi = { { 0, 0 }, { 32767, 32767 }, { 0, 0 }, { min_x, min_y }, { 32767, 32767 } };
+                MINMAXINFO mmi = { { 0, 0 }, { 32767, 32767 }, { 0, 0 }, { min_x, min_y },
+                                   { tt_GetSystemMetrics(59 /* SM_CXMAXTRACK */), tt_GetSystemMetrics(60 /* SM_CYMAXTRACK */) } };
                 send_message(h, WM_GETMINMAXINFO, 0, (LPARAM)&mmi);
                 if (tt_window_get(h) && tt_mem_writable((void *)lp, sizeof(WINDOWPOS))) {
                     if (pos->cx > mmi.ptMaxTrackSize.x) pos->cx = mmi.ptMaxTrackSize.x;
