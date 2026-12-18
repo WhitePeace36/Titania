@@ -149,12 +149,13 @@ static void test_lfh_segregation(void)
     CHECK(!any_nonzero);
     CHECK(!any_overlap);
 
-    /* Also check another untouched small LFH size class (0x2a0 = 672 B -> class 704 B) */
-    BYTE *o2 = (BYTE *)HeapAlloc(ph, 0, 0x2a0);
-    CHECK(o2 != NULL && ((ULONG_PTR)o2 & 15) == 0 && HeapSize(ph, 0, o2) == 0x2a0);
+    /* Also check another untouched small LFH size class (0x360 = 864 B -> class 896 B;
+     * avoids i386 RTL_USER_PROCESS_PARAMETERS 0x2A4 -> 704 B and x64 0x410 -> 1152 B). */
+    BYTE *o2 = (BYTE *)HeapAlloc(ph, 0, 0x360);
+    CHECK(o2 != NULL && ((ULONG_PTR)o2 & 15) == 0 && HeapSize(ph, 0, o2) == 0x360);
     if (o2) {
         int nz = 0;
-        for (int b = 0; b < 0x2a0; b++) nz |= o2[b];
+        for (int b = 0; b < 0x360; b++) nz |= o2[b];
         CHECK(nz == 0);
         CHECK(HeapFree(ph, 0, o2));
     }
