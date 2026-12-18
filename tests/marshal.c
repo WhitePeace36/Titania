@@ -454,10 +454,11 @@ static void test_handles(void)
     CHECK(end == wire + 8 && w[0] == WDT_INPROC_CALL && w[1] == CF_TEXT);
     CHECK(CLIPFORMAT_UserUnmarshal(&flags_local, wire, &cfb) == end && cfb == CF_TEXT);
     CLIPFORMAT reg = (CLIPFORMAT)RegisterClipboardFormatW(L"Titania Marshal Format");
+    ULONG cf_wire = 8 + 12 + (22 + 1) * 2;
     ULONG sz = CLIPFORMAT_UserSize(&flags_remote, 0, &reg);
-    CHECK(sz == 8 + 12 + (22 + 1) * 2);
+    CHECK(sz == cf_wire + (sizeof(void *) == 8 ? 4 : 0));
     end = CLIPFORMAT_UserMarshal(&flags_remote, wire, &reg);
-    CHECK(end == wire + sz && w[0] == WDT_REMOTE_CALL && w[2] == 23 && w[3] == 0 && w[4] == 23 && !wcscmp((WCHAR *)(w + 5), L"Titania Marshal Format"));
+    CHECK(end == wire + cf_wire && w[0] == WDT_REMOTE_CALL && w[2] == 23 && w[3] == 0 && w[4] == 23 && !wcscmp((WCHAR *)(w + 5), L"Titania Marshal Format"));
     cfb = 0;
     CHECK(CLIPFORMAT_UserUnmarshal(&flags_remote, wire, &cfb) == end && cfb == reg);
     w[0] = 0x12345678;
@@ -473,7 +474,7 @@ static void test_handles(void)
     CHECK(HGLOBAL_UserUnmarshal(&flags_inproc, wire, &hgb) == end && hgb == hg);
     HGLOBAL_UserFree(&flags_inproc, &hgb);
     CHECK(GlobalSize(hg) == 5);   /* in-process data is the caller's handle: not freed */
-    CHECK(HGLOBAL_UserSize(&flags_local, 0, &hg) == 8 + 12 + 5);
+    CHECK(HGLOBAL_UserSize(&flags_local, 0, &hg) == 8 + sizeof(void *) + 12 + 5);
     end = HGLOBAL_UserMarshal(&flags_local, wire, &hg);
     CHECK(end == wire + 25 && w[0] == WDT_REMOTE_CALL && w[2] == 5 && w[3] == w[1] && w[4] == 5 && !memcmp(w + 5, "abcde", 5));
     hgb = NULL;
@@ -483,7 +484,7 @@ static void test_handles(void)
     w[4] = 6;   /* the two sizes disagree */
     EXPECT_RAISE(RPC_X_BAD_STUB_DATA, HGLOBAL_UserUnmarshal(&flags_local, wire, &hgb));
     HGLOBAL nullg = NULL;
-    CHECK(HGLOBAL_UserSize(&flags_local, 0, &nullg) == 8);
+    CHECK(HGLOBAL_UserSize(&flags_local, 0, &nullg) == 8 + sizeof(void *));
     end = HGLOBAL_UserMarshal(&flags_local, wire, &nullg);
     hgb = (HGLOBAL)1;
     CHECK(HGLOBAL_UserUnmarshal(&flags_local, wire, &hgb) == end && hgb == NULL);

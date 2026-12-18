@@ -964,7 +964,10 @@ static void variant_unmarshal_w(ULONG *flags, Wire &w, VARIANT *v)
             v->byref = byref_alloc(mem);
         }
         if (!v->byref) { w.fail(RPC_X_NO_MEMORY); return; }
-        if (!(vt & VT_ARRAY) && base != VT_BSTR && base != VT_VARIANT && base != VT_UNKNOWN && base != VT_DISPATCH) memcpy(v->byref, w.p, size);
+        if (!(vt & VT_ARRAY) && base != VT_BSTR && base != VT_VARIANT && base != VT_UNKNOWN && base != VT_DISPATCH) {
+            memcpy(v->byref, w.p, size);
+            if (base == VT_DECIMAL) { USHORT zero = 0; memcpy(v->byref, &zero, sizeof(zero)); }   /* Win11 zeroes DECIMAL::wReserved on BYREF unmarshal */
+        }
         w.p += wire_sz;
     } else {
         if (!w.need(size)) return;
@@ -1106,7 +1109,7 @@ extern "C" WINAPI ULONG tt_CLIPFORMAT_UserSize(ULONG *flags, ULONG start, WORD *
             WCHAR name[256];
             int n = api<cfname_t>("user32", "GetClipboardFormatNameW")(fmt, name, 255);
             if (!n) err = DV_E_CLIPFORMAT_;
-            else size = add_len_checked(size, 12ull + (uint64_t)(n + 1) * 2ull, &err);
+            else size = add_len_checked(size, (sizeof(void *) == 8 ? 16ull : 12ull) + (uint64_t)(n + 1) * 2ull, &err);   /* Win64 adds 4 extra unused bytes */
         }
     }
     if (err) raise(err);
@@ -1201,7 +1204,7 @@ extern "C" WINAPI ULONG tt_HGLOBAL_UserSize(ULONG *flags, ULONG start, HANDLE *h
         if constexpr (sizeof(HANDLE) == 8) size = align_len_checked(size, 7, &err);   /* WDT_INPROC64_CALL: 8-byte HYPER alignment */
         size = add_len_checked(size, sizeof(HANDLE), &err);
     } else {
-        size = add_len_checked(size, 4, &err);
+        size = add_len_checked(size, 4 + sizeof(HANDLE), &err);   /* Win11 reserves +4 (x86) / +8 (x64) extra unused bytes */
         if (!err && *h) size = add_len_checked(size, 12ull + (uint64_t)api<gsize_t>("kernel32", "GlobalSize")(*h), &err);
     }
     if (err) raise(err);

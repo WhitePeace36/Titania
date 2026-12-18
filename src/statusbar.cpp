@@ -264,12 +264,7 @@ LRESULT WINAPI status_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x000D: {   /* WM_GETTEXT */
         const std::u16string &t = s->parts[0].text;
         tt_window *w = tt_window_get(h);
-        bool ansi = !(w && w->proc_unicode);
-        if (!wp) {
-            if (ansi) { tt::A8 u((const WCHAR *)t.c_str()); return (LRESULT)strlen(u.c_str()); }
-            return (LRESULT)t.size();
-        }
-        return text_out(t, (void *)lp, (int)wp, ansi);
+        return text_out(t, (void *)lp, (int)wp, !(w && w->proc_unicode));
     }
     case 0x000E: {   /* WM_GETTEXTLENGTH */
         const std::u16string &t = s->parts[0].text;

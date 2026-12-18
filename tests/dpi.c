@@ -74,10 +74,10 @@ static void test_IsValidDpiAwarenessContext(void)
         r = IsValidDpiAwarenessContext(CTX(i | 0x6000));
         if (i == 0x10 || i == 0x11 ? !r : (i != 0x13 && r)) bad++;
         if (IsValidDpiAwarenessContext(CTX((i << 8) | 0x10)) != (i == 0x60)) bad++;     /* unaware: only 96 DPI */
-        if (IsValidDpiAwarenessContext(CTX((i << 8) | 0x11)) != (i != 0xff)) bad++;     /* system aware: any DPI below 0x1ff */
+        if (IsValidDpiAwarenessContext(CTX((i << 8) | 0x11)) != (i >= 96 && (i % 24) == 0)) bad++;   /* Win11 system aware: standard 25%-step DPIs */
         if (IsValidDpiAwarenessContext(CTX((i << 8) | 0x12)) || IsValidDpiAwarenessContext(CTX((i << 8) | 0x22))) bad++;   /* per monitor: no DPI */
         if (IsValidDpiAwarenessContext(CTX((i << 16) | 0x6010))) bad++;
-        if (IsValidDpiAwarenessContext(CTX((i << 16) | (real_dpi << 8) | 0x11)) != (i == 1)) bad++;   /* bit 16 is DPI bit 8 */
+        if (IsValidDpiAwarenessContext(CTX((i << 16) | (real_dpi << 8) | 0x11))) bad++;   /* 256+real_dpi is never a multiple of 24 */
         if (IsValidDpiAwarenessContext(CTX((i << 16) | 0x12)) || IsValidDpiAwarenessContext(CTX((i << 16) | 0x22))) bad++;
         if (!(i & 0x20)) {   /* 0x20000000 differs between Windows versions */
             if (IsValidDpiAwarenessContext(CTX((i << 24) | 0x6010)) != !(i & 0x1f)) bad++;   /* GDI-scaled and process flags only */
@@ -93,8 +93,8 @@ static void test_GetDpiFromDpiAwarenessContext(void)
     CHECK(GetDpiFromDpiAwarenessContext(0) == 0);
     CHECK(GetDpiFromDpiAwarenessContext(CTX(0x11)) == 0 && GetDpiFromDpiAwarenessContext(CTX(0x12)) == 0 && GetDpiFromDpiAwarenessContext(CTX(0x22)) == 0);
     CHECK(GetDpiFromDpiAwarenessContext(CTX(0x6010)) == 96 && GetDpiFromDpiAwarenessContext(CTX(0x6011)) == 96);
-    CHECK(GetDpiFromDpiAwarenessContext(CTX(0x6111)) == 97 && GetDpiFromDpiAwarenessContext(CTX(0x7811)) == 120);
-    CHECK(GetDpiFromDpiAwarenessContext(CTX(0x10011)) == 256 && GetDpiFromDpiAwarenessContext(CTX(0x40006010)) == 96);
+    CHECK(GetDpiFromDpiAwarenessContext(CTX(0x6111)) == 0 && GetDpiFromDpiAwarenessContext(CTX(0x7811)) == 120);
+    CHECK(GetDpiFromDpiAwarenessContext(CTX(0x10011)) == 0 && GetDpiFromDpiAwarenessContext(CTX(0x12011)) == 288 && GetDpiFromDpiAwarenessContext(CTX(0x40006010)) == 96);
     CHECK(GetDpiFromDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE) == 96);
     CHECK(real_dpi >= 96);
     CHECK(GetDpiFromDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE) == 0 && GetDpiFromDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) == 0);
@@ -103,7 +103,7 @@ static void test_GetDpiFromDpiAwarenessContext(void)
 static void test_AreDpiAwarenessContextsEqual(void)
 {
     CHECK(!AreDpiAwarenessContextsEqual(0, 0));
-    CHECK(AreDpiAwarenessContextsEqual(CTX(0x12), CTX(0x12)) && AreDpiAwarenessContextsEqual(CTX(0x7811), CTX(0x7811)));
+    CHECK(AreDpiAwarenessContextsEqual(CTX(0x12), CTX(0x12)) && AreDpiAwarenessContextsEqual(CTX(0x7811), CTX(0x7811)) && !AreDpiAwarenessContextsEqual(CTX(0x6111), CTX(0x6111)));
     CHECK(AreDpiAwarenessContextsEqual(DPI_AWARENESS_CONTEXT_UNAWARE, CTX(0x6010)) && AreDpiAwarenessContextsEqual(CTX(0x6010), DPI_AWARENESS_CONTEXT_UNAWARE));
     CHECK(!AreDpiAwarenessContextsEqual(DPI_AWARENESS_CONTEXT_UNAWARE, CTX(0x10)));
     CHECK(AreDpiAwarenessContextsEqual(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE, CTX(0x11 | (real_dpi << 8))));
@@ -121,7 +121,7 @@ static void test_GetAwarenessFromDpiAwarenessContext(void)
     CHECK(GetAwarenessFromDpiAwarenessContext(0) == DPI_AWARENESS_INVALID);
     CHECK(GetAwarenessFromDpiAwarenessContext(CTX(0x12)) == DPI_AWARENESS_PER_MONITOR_AWARE && GetAwarenessFromDpiAwarenessContext(CTX(0x22)) == DPI_AWARENESS_PER_MONITOR_AWARE);
     CHECK(GetAwarenessFromDpiAwarenessContext(CTX(0x6010)) == DPI_AWARENESS_UNAWARE && GetAwarenessFromDpiAwarenessContext(CTX(0x6011)) == DPI_AWARENESS_SYSTEM_AWARE);
-    CHECK(GetAwarenessFromDpiAwarenessContext(CTX(0x10011)) == DPI_AWARENESS_SYSTEM_AWARE && GetAwarenessFromDpiAwarenessContext(CTX(0x40006010)) == DPI_AWARENESS_UNAWARE);
+    CHECK(GetAwarenessFromDpiAwarenessContext(CTX(0x6111)) == DPI_AWARENESS_INVALID && GetAwarenessFromDpiAwarenessContext(CTX(0x10011)) == DPI_AWARENESS_INVALID && GetAwarenessFromDpiAwarenessContext(CTX(0x7811)) == DPI_AWARENESS_SYSTEM_AWARE && GetAwarenessFromDpiAwarenessContext(CTX(0x40006010)) == DPI_AWARENESS_UNAWARE);
     CHECK(GetAwarenessFromDpiAwarenessContext(CTX(0x80000012)) == DPI_AWARENESS_PER_MONITOR_AWARE && GetAwarenessFromDpiAwarenessContext(CTX(0x80006010)) == DPI_AWARENESS_UNAWARE);
     CHECK(GetAwarenessFromDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE) == DPI_AWARENESS_SYSTEM_AWARE);
     CHECK(GetAwarenessFromDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE_GDISCALED) == DPI_AWARENESS_UNAWARE);

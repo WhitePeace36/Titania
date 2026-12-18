@@ -957,16 +957,23 @@ static WINAPI NTSTATUS tt_ApiSetQueryApiSetPresenceEx(const UNICODE_STRING *ns, 
         return ST_ACCESS_VIOLATION;
     int rc = apiset_name(ns, name, sizeof name);
     if (rc == -2) return ST_ACCESS_VIOLATION;
-    if (rc != 0) return ST_INVALID_PARAMETER;
+    BOOLEAN ins = FALSE, pres = FALSE;
+    NTSTATUS pst = STATUS_SUCCESS;
+    if (rc != 0) {
+        if (!tt_probe_write_val(in_schema, ins, &pst) || !tt_probe_write_val(present, pres, &pst)) return pst;
+        return ST_INVALID_PARAMETER;
+    }
     base_name_lower(name, lname, sizeof lname, true);
-    if ((strncmp(lname, "api-", 4) && strncmp(lname, "ext-", 4)) || !contract_suffix(lname)) return ST_INVALID_PARAMETER;
+    if ((strncmp(lname, "api-", 4) && strncmp(lname, "ext-", 4)) || !contract_suffix(lname)) {
+        if (!tt_probe_write_val(in_schema, ins, &pst) || !tt_probe_write_val(present, pres, &pst)) return pst;
+        return ST_INVALID_PARAMETER;
+    }
     bool rev_too_high = false;
     const apiset_entry *e = apiset_schema_find(lname, &rev_too_high);
-    BOOLEAN ins = e != nullptr;
-    BOOLEAN pres = rev_too_high ? FALSE : (e ? (e->host != nullptr) : tt_IsApiSetImplemented(name));
+    ins = e != nullptr;
+    pres = rev_too_high ? FALSE : (e ? (e->host != nullptr) : tt_IsApiSetImplemented(name));
     if (pres) ins = TRUE;
-    memcpy(in_schema, &ins, sizeof ins);
-    memcpy(present, &pres, sizeof pres);
+    if (!tt_probe_write_val(in_schema, ins, &pst) || !tt_probe_write_val(present, pres, &pst)) return pst;
     return STATUS_SUCCESS;
 }
 TT_EXPORTS("kernel32", loader_apiset, TT_X(IsApiSetImplemented))

@@ -62,10 +62,10 @@ comment of a `src/` file says what it holds). Testing detail: `docs/arch/testing
   proof first: think the cause through, fix it, then test that the wrong behaviour is gone; if it is, the fix
   is good (no before-run without the fix). The test stays as the bug's regression test.
   New test programs go into `TESTS` (Makefile) and `tests/run_tests.sh`.
-- **Regression tests for every bug fixed (MANDATORY):** Whenever ANY bug is found and fixed (live games, conformance,
-  oracles, code reviews, sibling scans, or audits — not only hidden bugs), ALWAYS write and wire a focused regression
-  test (`Makefile` single-line `TESTS :=`, `tests/run_tests.sh`, `tests/affected.map`) pinning the exact root cause and
-  edge cases so it can never regress.
+- **Fix every verified bug & add a regression test (MANDATORY):** Every verified bug found (live games, conformance,
+  oracles, code reviews, sibling scans, or audits — not only hidden bugs) must be fixed (never left unfixed) and pinned
+  with a focused regression test (`Makefile` single-line `TESTS :=`, `tests/run_tests.sh`, `tests/affected.map`) testing
+  the exact fix and edge cases so it can never regress.
 - Static guardrails & Windows oracle: run `python3 -I tools/audit_guardrails.py --strict` (0 new violations; 10
   tracked baseline allowlist items) before landing, and verify Win32/NT/COM/DirectX contract parity against the
   live Windows 11 `10.0.26100` Oracle & Sweep Pack suites (`tests/win_oracle/run_oracle.py --arch both`, plus the

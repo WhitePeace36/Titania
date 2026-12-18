@@ -793,14 +793,16 @@ static uint32_t dpi_ctx_value(HANDLE h)
     }
     return (uint32_t)(uintptr_t)h;   /* real contexts are 32-bit values */
 }
-/* dpi: 0 accepts any system DPI (IsValidDpiAwarenessContext), else only that one */
+/* Win11 accepts standard 25%-step system DPIs (96..480, multiples of 24), plus the monitor's own DPI */
+static bool dpi_system_valid(UINT d) { return (d >= 96 && d <= 480 && (d % 24) == 0) || d == real_system_dpi(); }
+/* dpi: 0 accepts any valid Win11 system DPI (IsValidDpiAwarenessContext), else only that one */
 static bool dpi_ctx_valid(uint32_t c, UINT dpi)
 {
     uint32_t flags = c & 0xfffe0000u, ver = (c >> 4) & 0xf, d = (c >> 8) & 0x1ff;
     if (flags & ~(DPI_CTX_PROCESS_FLAG | DPI_CTX_GDISCALED_FLAG)) return false;
     switch (c & 0xf) {
     case 0: return ver == 1 && d == 96;
-    case 1: return !(flags & DPI_CTX_GDISCALED_FLAG) && ver == 1 && (dpi ? d == dpi : d < 0x1ff);
+    case 1: return !(flags & DPI_CTX_GDISCALED_FLAG) && ver == 1 && (dpi ? d == dpi : dpi_system_valid(d));
     case 2: return !(flags & DPI_CTX_GDISCALED_FLAG) && (ver == 1 || ver == 2) && !d;
     }
     return false;
@@ -935,11 +937,15 @@ static WINAPI int tt_GetAwarenessFromDpiAwarenessContext(HANDLE h)
     uint32_t c = dpi_ctx_value(h);
     return dpi_ctx_valid(c, 0) ? (int)(c & 0xf) : -1 /* DPI_AWARENESS_INVALID */;
 }
-static WINAPI UINT tt_GetDpiFromDpiAwarenessContext(HANDLE h) { return ctx_dpi(dpi_ctx_value(h)); }
+static WINAPI UINT tt_GetDpiFromDpiAwarenessContext(HANDLE h)
+{
+    uint32_t c = dpi_ctx_value(h);
+    return dpi_ctx_valid(c, 0) ? ctx_dpi(c) : 0;
+}
 static WINAPI BOOL tt_AreDpiAwarenessContextsEqual(HANDLE a, HANDLE b)
 {
     uint32_t x = dpi_ctx_value(a), y = dpi_ctx_value(b);
-    if (!x || !y) return FALSE;
+    if (!dpi_ctx_valid(x, 0) || !dpi_ctx_valid(y, 0)) return FALSE;
     return (x & ~DPI_CTX_PROCESS_FLAG) == (y & ~DPI_CTX_PROCESS_FLAG);
 }
 static WINAPI BOOL tt_IsValidDpiAwarenessContext(HANDLE h) { return dpi_ctx_valid(dpi_ctx_value(h), 0); }

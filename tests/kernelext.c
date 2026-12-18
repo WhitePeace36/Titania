@@ -3408,7 +3408,7 @@ static void test_apiset_quirks_wer(void)
         in = here = 7; CHECK(presx(&us, &in, &here) == 0 && in == TRUE && here == FALSE);
         tt_init_us(&us, L"kernel32");                          /* no contract name */
         here = 7; CHECK(pres(&us, &here) == 0 && here == FALSE);
-        in = here = 7; CHECK(presx(&us, &in, &here) == (LONG)0xC000000D && in == 7 && here == 7);
+        in = here = 7; CHECK(presx(&us, &in, &here) == (LONG)0xC000000D && in == FALSE && here == FALSE);
         CHECK(pres(&us, NULL) == (LONG)0xC000000D);
         CHECK(presx(&us, NULL, &here) == (LONG)0xC000000D);
     }
