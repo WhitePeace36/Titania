@@ -7,6 +7,7 @@
  */
 #include "crypt_int.h"
 #include "http.h"
+#include "file_url.h"
 
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 #include <cstring>
@@ -310,63 +311,31 @@ void cache_delete(const std::string &url)
     if (!p.empty()) unlink(p.c_str());
 }
 
-bool percent_decode_safe(const std::string &s, std::string &o)
-{
-    auto hv = [](char c) -> int {
-        if (c >= '0' && c <= '9') return c - '0';
-        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-        return -1;
-    };
-    o.clear();
-    o.reserve(s.size());
-    for (size_t i = 0; i < s.size(); i++) {
-        unsigned char ch = (unsigned char)s[i];
-        if (ch == '%' && i + 2 < s.size()) {
-            int hi = hv(s[i + 1]), lo = hv(s[i + 2]);
-            if (hi >= 0 && lo >= 0) {
-                unsigned char v = (unsigned char)((hi << 4) | lo);
-                if (v < 0x20) return false; /* reject %00 (NUL) and control chars */
-                o += (char)v;
-                i += 2;
-                continue;
-            }
-        }
-        if (ch < 0x20) return false;
-        o += (char)ch;
-    }
-    return true;
-}
-
 bool fetch_file_url(const std::string &url, size_t max_bytes, std::vector<BYTE> &out, DWORD &err_out)
 {
-    if (strncasecmp(url.c_str(), "file://", 7) != 0) { err_out = ERROR_FILE_NOT_FOUND_; return false; }
-    std::string p = url.substr(7);
-    /* Only allow local empty authority (file:///...), localhost (file://localhost/...), or direct drive (file://C:/...) */
-    if (!strncasecmp(p.c_str(), "localhost/", 10)) {
-        p = p.substr(9);
-    } else if (p.empty() || (p[0] != '/' && !(p.size() >= 2 && isalpha((unsigned char)p[0]) && p[1] == ':'))) {
-        err_out = ERROR_FILE_NOT_FOUND_;
-        return false;
+    /* Reject raw or percent-encoded NUL/control bytes (< 0x20) before conversion */
+    size_t qf = url.find_first_of("?#");
+    size_t scan_end = qf != std::string::npos ? qf : url.size();
+    for (size_t i = 0; i < scan_end; i++) {
+        unsigned char ch = (unsigned char)url[i];
+        if (ch < 0x20) { err_out = ERROR_INVALID_PARAMETER; return false; }
+        if (ch == '%' && i + 2 < scan_end && isxdigit((unsigned char)url[i + 1]) && isxdigit((unsigned char)url[i + 2])) {
+            auto hv = [](char c) -> int { return c >= '0' && c <= '9' ? c - '0' : (c | 32) - 'a' + 10; };
+            if (((hv(url[i + 1]) << 4) | hv(url[i + 2])) < 0x20) { err_out = ERROR_INVALID_PARAMETER; return false; }
+            i += 2;
+        }
     }
-    /* Strip ?query and #fragment before decoding */
-    size_t qf = p.find_first_of("?#");
-    if (qf != std::string::npos) p.resize(qf);
-
     std::string dec;
-    if (!percent_decode_safe(p, dec)) {
-        err_out = ERROR_INVALID_PARAMETER;
-        return false;
-    }
-    /* Strip leading slash before Windows drive letter: /C:/... -> C:/... */
-    if (dec.size() >= 3 && dec[0] == '/' && isalpha((unsigned char)dec[1]) && dec[2] == ':')
-        dec = dec.substr(1);
-    /* Strictly require a Windows drive path ([A-Za-z]:/...) — never pass bare Unix paths (/etc/passwd) to host */
-    if (dec.size() < 3 || !isalpha((unsigned char)dec[0]) || dec[1] != ':' || (dec[2] != '/' && dec[2] != '\\')) {
+    bool is_file = false;
+    if (!tt_file_url_to_win_path_u8(url, &dec, nullptr, &is_file) || !is_file) {
         err_out = ERROR_FILE_NOT_FOUND_;
         return false;
     }
-    for (char &c : dec) if (c == '/') c = '\\';
+    /* Strictly require a Windows drive path ([A-Za-z]:\...) — never pass bare Unix paths (/etc/passwd) to host */
+    if (dec.size() < 3 || !isalpha((unsigned char)dec[0]) || dec[1] != ':' || dec[2] != '\\') {
+        err_out = ERROR_FILE_NOT_FOUND_;
+        return false;
+    }
     char *u = tt_win_to_unix(dec.c_str());
     if (!u) { err_out = ERROR_FILE_NOT_FOUND_; return false; }
     int fd = open(u, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
@@ -723,7 +692,7 @@ BOOL retrieve_object_by_url_impl(const WCHAR *pszUrl, const char *pszObjectOid, 
     std::vector<BYTE> raw;
     DWORD err = 0;
 
-    if (!strncasecmp(url.c_str(), "file://", 7)) {
+    if (!strncasecmp(url.c_str(), "file:", 5)) {
         if (!allow_file_scheme) return fail(ERROR_FILE_NOT_FOUND_);
         if (!fetch_file_url(url, max_bytes, raw, err)) return fail(err);
     } else if (!strncasecmp(url.c_str(), "http://", 7) || !strncasecmp(url.c_str(), "https://", 8)) {

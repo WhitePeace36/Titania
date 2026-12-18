@@ -12,6 +12,7 @@
 #include "com_server.h"
 #include "shell32_ns.h"
 #include "lnk.h"
+#include "file_url.h"
 #include <fcntl.h>
 #include <signal.h>
 #include <spawn.h>
@@ -110,15 +111,17 @@ static std::u16string encode_url(const std::u16string &u)
     }
     return r;
 }
-/* file:///C:/dir/x -> C:\dir\x (PathCreateFromUrl); empty when it is no local file URL */
+/* file:///C:/dir/x -> C:\dir\x or \\server\share\x; empty when it is no local/UNC file URL */
 static std::u16string file_url_path(const std::u16string &url)
 {
-    auto pcfu = TT_BUILTIN_FN("shlwapi", PathCreateFromUrlW, HRESULT, LPCWSTR, LPWSTR, DWORD *, DWORD);
-    WCHAR buf[1024]; DWORD n = 1024;
-    if (!pcfu || pcfu((LPCWSTR)url.c_str(), buf, &n, 0) != 0) return u"";
-    std::u16string p = (const char16_t *)buf;
-    bool abs = p.size() >= 3 && p[1] == u':' && p[2] == u'\\';   /* a drive path; never the host namespace */
-    return abs ? p : u"";
+    std::u16string p;
+    bool is_file = false;
+    if (!tt_file_url_to_win_path(url, &p, nullptr, &is_file) || !is_file) return u"";
+    bool drive = p.size() >= 3 && ((p[0] >= u'A' && p[0] <= u'Z') || (p[0] >= u'a' && p[0] <= u'z')) &&
+                 p[1] == u':' && p[2] == u'\\';
+    bool unc = p.size() >= 5 && p[0] == u'\\' && p[1] == u'\\' && p[2] != u'\\' && p[2] != u'?' && p[2] != u'.' &&
+               p.find(u'\\', 3) != std::u16string::npos;
+    return (drive || unc) ? p : u"";   /* drive or UNC path; never bare host namespace */
 }
 
 /* ---- HKCR verbs: what a document or URL opens with (registry.cpp seeds Windows' handlers, with the

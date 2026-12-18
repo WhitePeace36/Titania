@@ -1411,8 +1411,8 @@ std::u16string file_uri_to_dos_path(const std::u16string &host, const std::u16st
         dos = path;
     } else if (!host.empty()) {
         std::u16string hlow = u16_lower_ascii(host);
-        bool drive_path = (path.size() >= 3 && path[0] == '/' && is_ascii_alpha(path[1]) && path[2] == ':') ||
-                          (path.size() >= 2 && is_ascii_alpha(path[0]) && path[1] == ':');
+        bool drive_path = (path.size() >= 3 && path[0] == '/' && is_ascii_alpha(path[1]) && (path[2] == ':' || path[2] == '|')) ||
+                          (path.size() >= 2 && is_ascii_alpha(path[0]) && (path[1] == ':' || path[1] == '|'));
         if (hlow == u"localhost" && drive_path) {
             dos = (path[0] == '/') ? path.substr(1) : path;
         } else {
@@ -1420,11 +1420,12 @@ std::u16string file_uri_to_dos_path(const std::u16string &host, const std::u16st
             if (!path.empty() && path[0] != '/' && path[0] != '\\') dos.push_back('\\');
             dos += path;
         }
-    } else if (path.size() >= 3 && path[0] == '/' && is_ascii_alpha(path[1]) && path[2] == ':') {
+    } else if (path.size() >= 3 && path[0] == '/' && is_ascii_alpha(path[1]) && (path[2] == ':' || path[2] == '|')) {
         dos = path.substr(1);
     } else {
         dos = path;
     }
+    if (dos.size() >= 2 && is_ascii_alpha(dos[0]) && dos[1] == '|') dos[1] = ':';
     for (char16_t &c : dos) if (c == '/') c = '\\';
     return percent_decode_str(dos, true);
 }
@@ -1474,11 +1475,15 @@ bool parse_url_parts(const WCHAR *url, std::string *scheme, std::string *host, D
     *scheme = ascii_lower(url, (size_t)(colon - url));
     const WCHAR *rest = colon + 1;
     if (*scheme == "file") {
-        if (rest[0] == '/' && rest[1] == '/') {
+        if ((rest[0] == '/' || rest[0] == '\\') && (rest[1] == '/' || rest[1] == '\\')) {
             rest += 2;
-            if (rest[0] == '/' ||
-                (((rest[0] >= 'A' && rest[0] <= 'Z') || (rest[0] >= 'a' && rest[0] <= 'z')) &&
-                 rest[1] == ':' && (rest[2] == 0 || rest[2] == '/' || rest[2] == '\\'))) {
+            if ((rest[0] == '/' || rest[0] == '\\') && (rest[1] == '/' || rest[1] == '\\')) {
+                while (*rest == '/' || *rest == '\\') rest++;
+            } else if (rest[0] == '/' || rest[0] == '\\') {
+                *host = ""; *zone = URLZONE_LOCAL_MACHINE_; return true;
+            }
+            if (((rest[0] >= 'A' && rest[0] <= 'Z') || (rest[0] >= 'a' && rest[0] <= 'z')) &&
+                (rest[1] == ':' || rest[1] == '|') && (rest[2] == 0 || rest[2] == '/' || rest[2] == '\\')) {
                 *host = ""; *zone = URLZONE_LOCAL_MACHINE_; return true;
             }
             const WCHAR *e = rest;
@@ -1826,15 +1831,18 @@ HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u, unsi
             return sub.size() >= 2 && is_ascii_alpha(sub[0]) && (sub[1] == ':' || sub[1] == '|') &&
                    (sub.size() == 2 || sub[2] == '\\' || sub[2] == '/');
         };
-        if (u.has_slashes && scheme_id == URL_SCHEME_FILE_ && is_file_drive(rest.substr(p))) {
-            /* 2-slash DOS drive form (file://C:/foo, file://C|/foo, file://C:\foo): empty host, local drive path */
-            file_drive_after_slashes = true;
-            auth_end = p;
-        } else if (u.has_slashes || is_wildcard_auth) {
-            if (scheme_id == URL_SCHEME_FILE_ && p + 2 <= rest.size() && rest[p] == '\\' && rest[p + 1] == '\\') {
+        if (u.has_slashes && scheme_id == URL_SCHEME_FILE_) {
+            if (p + 2 <= rest.size() && (rest[p] == '/' || rest[p] == '\\') && (rest[p + 1] == '/' || rest[p + 1] == '\\')) {
                 p += 2;
                 auth_end = p;
             }
+            if (is_file_drive(rest.substr(p))) {
+                /* 2-slash or 4-slash DOS drive form (file://C:/foo, file://C|/foo, file://\\C:\foo, file:////C:/foo) */
+                file_drive_after_slashes = true;
+                auth_end = p;
+            }
+        }
+        if (!file_drive_after_slashes && (u.has_slashes || is_wildcard_auth)) {
             bool stop_on_bs = (scheme_id != URL_SCHEME_RES_ && !is_unknown_scheme);
             while (auth_end < rest.size() && rest[auth_end] != '/' && rest[auth_end] != '?' &&
                    (!stop_on_bs || rest[auth_end] != '\\'))
@@ -1997,6 +2005,10 @@ HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u, unsi
         }
         if (file_drive_after_slashes && path.size() >= 2 && path[1] == '|') {
             path[1] = ':';
+        } else if (scheme_id == URL_SCHEME_FILE_ && !has_host && path.size() >= 3 &&
+                   (path[0] == '/' || path[0] == '\\') && is_ascii_alpha(path[1]) && path[2] == '|' &&
+                   (path.size() == 3 || path[3] == '/' || path[3] == '\\')) {
+            path[2] = ':';
         }
         /* Normalize path */
         if (canon) {

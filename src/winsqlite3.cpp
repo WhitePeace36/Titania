@@ -8,6 +8,7 @@
  * translated to Unix paths while preserving ":memory:", "", and "file:" URIs.
  */
 #include "titania.h"
+#include "file_url.h"
 #include <ctype.h>
 #include <dlfcn.h>
 #include <inttypes.h>
@@ -641,33 +642,6 @@ static inline bool probe_in_ptr(const void *p, size_t sz)
 }
 
 /* ---- Windows-to-Linux SQLite path translation ---- */
-static int hex_val(char c)
-{
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
-
-static std::string uri_decode_path(const std::string &s)
-{
-    std::string out;
-    out.reserve(s.size());
-    for (size_t i = 0; i < s.size(); ++i) {
-        if (s[i] == '%' && i + 2 < s.size()) {
-            int hi = hex_val(s[i + 1]);
-            int lo = hex_val(s[i + 2]);
-            if (hi >= 0 && lo >= 0) {
-                out.push_back(static_cast<char>((hi << 4) | lo));
-                i += 2;
-                continue;
-            }
-        }
-        out.push_back(s[i]);
-    }
-    return out;
-}
-
 static std::string uri_encode_path(const std::string &s)
 {
     static const char hex[] = "0123456789ABCDEF";
@@ -691,34 +665,27 @@ static std::string translate_sqlite_path_utf8(const char *in)
     if (in[0] == '\0' || strcmp(in, ":memory:") == 0) return std::string(in);
 
     /* Preserve "file:" URIs while translating the embedded Windows path */
-    if (strncmp(in, "file:", 5) == 0) {
+    if (strncasecmp(in, "file:", 5) == 0) {
         const char *rest = in + 5;
         const char *q = strpbrk(rest, "?#");
         std::string path_part = q ? std::string(rest, static_cast<size_t>(q - rest)) : std::string(rest);
         std::string suffix = q ? std::string(q) : std::string();
 
         if (path_part.empty() || path_part == ":memory:") {
-            return std::string(in);
+            return std::string("file:") + path_part + suffix;
         }
 
-        /* Strip authority prefix file:///C:/... or file://localhost/C:/... */
-        std::string raw_path = path_part;
-        bool had_slash_auth = false;
-        if (raw_path.size() >= 3 && raw_path[0] == '/' && raw_path[1] == '/' && raw_path[2] == '/') {
-            raw_path = raw_path.substr(3);
-            had_slash_auth = true;
-        } else if (raw_path.size() >= 12 && strncasecmp(raw_path.c_str(), "//localhost/", 12) == 0) {
-            raw_path = raw_path.substr(12);
-            had_slash_auth = true;
-        }
-
-        std::string decoded = uri_decode_path(raw_path);
-        /* If it looks like a Windows drive path or relative path, convert via tt_win_to_unix */
-        bool is_win_drive = decoded.size() >= 2 && isalpha(static_cast<unsigned char>(decoded[0])) && decoded[1] == ':';
-        if (is_win_drive || !had_slash_auth || decoded.find('\\') != std::string::npos) {
-            tt::Malloc<char> unix_p(tt_win_to_unix(decoded.c_str()));
-            if (unix_p.get()) {
-                return std::string("file:") + uri_encode_path(unix_p.get()) + suffix;
+        bool had_slash_auth = (path_part.size() >= 3 && path_part[0] == '/' && path_part[1] == '/' && path_part[2] == '/') ||
+                              (path_part.size() >= 12 && strncasecmp(path_part.c_str(), "//localhost/", 12) == 0);
+        std::string decoded;
+        bool is_file = false;
+        if (tt_file_url_to_win_path_u8(in, &decoded, nullptr, &is_file) && is_file && !decoded.empty()) {
+            bool is_win_drive = decoded.size() >= 2 && isalpha(static_cast<unsigned char>(decoded[0])) && decoded[1] == ':';
+            if (is_win_drive || !had_slash_auth || path_part.find('\\') != std::string::npos) {
+                tt::Malloc<char> unix_p(tt_win_to_unix(decoded.c_str()));
+                if (unix_p.get()) {
+                    return std::string("file:") + uri_encode_path(unix_p.get()) + suffix;
+                }
             }
         }
         return std::string(in);

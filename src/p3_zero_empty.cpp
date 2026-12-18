@@ -15,6 +15,7 @@
 #include "titania.h"
 #include "com.h"
 #include "com_server.h"
+#include "file_url.h"
 #include <openssl/evp.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -3655,14 +3656,17 @@ static WINAPI HRESULT tt_DownloadFile(const char *szUrl, const char *szFilename,
     std::string u, f;
     if (!read_cstr(szUrl, u, 4096) || !read_cstr(szFilename, f, 4096) || u.empty() || f.empty())
         return E_INVALIDARG_;
-    /* Support local file:// or filesystem paths; remote HTTP downloads return INET_E_DOWNLOAD_FAILURE */
-    std::string src = u;
-    if (str_lower(src.substr(0, 7)) == "file://") {
-        src = src.substr(7);
-        if (src.size() > 2 && src[0] == '/' && src[2] == ':') src = src.substr(1);
-    }
+    /* Support local file: URLs or filesystem paths; remote HTTP downloads return INET_E_DOWNLOAD_FAILURE */
+    std::u16string dec, raw;
+    bool is_file = false;
+    if (!tt_file_url_to_win_path(ansi_to_u16(u), &dec, &raw, &is_file))
+        return (HRESULT)0x800C0008; /* INET_E_DOWNLOAD_FAILURE */
+    const std::u16string &first = is_file ? dec : raw;
+    const std::u16string &second = is_file ? raw : dec;
     std::vector<uint8_t> data;
-    if (!read_file_bytes_a(src.c_str(), data)) return (HRESULT)0x800C0008; /* INET_E_DOWNLOAD_FAILURE */
+    if ((first.empty() || !read_file_bytes_w(reinterpret_cast<const WCHAR *>(first.c_str()), data)) &&
+        (second.empty() || second == first || !read_file_bytes_w(reinterpret_cast<const WCHAR *>(second.c_str()), data)))
+        return (HRESULT)0x800C0008; /* INET_E_DOWNLOAD_FAILURE */
     return write_file_bytes_a(f.c_str(), data.data(), data.size()) ? S_OK_ : E_FAIL_;
 }
 

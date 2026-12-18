@@ -11,6 +11,7 @@
 #include "nls.h"
 #include "istream.h"
 #include "snap_enum.h"
+#include "file_url.h"
 #include <math.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -2805,17 +2806,16 @@ static WINAPI HRESULT tt_OleLoadPicturePath(WCHAR *szURLorPath, IUnknown *punkCa
     *ppvRet = nullptr;
     if (!*szURLorPath) return (HRESULT)0x800C000D;   /* INET_E_UNKNOWN_PROTOCOL */
     if (!riid) return E_INVALIDARG;
-    const WCHAR *path = szURLorPath;
-    /* Strip file:// prefix if present */
-    static const WCHAR file_pfx[] = { 'f','i','l','e',':','/','/',0 };
-    bool is_file_url = true;
-    for (int i = 0; i < 7; i++) if (tt_downcase16_hot(path[i]) != file_pfx[i]) { is_file_url = false; break; }
-    if (is_file_url) {
-        path += 7;
-        if (*path == '/') path++;
-    }
-    DWORD err;
-    HRESULT hr = load_picture_file(path, *riid, ppvRet, &err);
+    std::u16string dec, raw;
+    bool is_file = false;
+    if (!tt_file_url_to_win_path(std::u16string(reinterpret_cast<const char16_t *>(szURLorPath)), &dec, &raw, &is_file))
+        return (HRESULT)0x800C0005;   /* INET_E_RESOURCE_NOT_FOUND */
+    const std::u16string &first = is_file ? dec : raw;
+    const std::u16string &second = is_file ? raw : dec;
+    DWORD err = 0;
+    HRESULT hr = first.empty() ? (err = 2, E_FAIL) : load_picture_file(reinterpret_cast<const WCHAR *>(first.c_str()), *riid, ppvRet, &err);
+    if (err && !second.empty() && second != first)
+        hr = load_picture_file(reinterpret_cast<const WCHAR *>(second.c_str()), *riid, ppvRet, &err);
     return err ? (HRESULT)0x800C0005 /* INET_E_RESOURCE_NOT_FOUND */ : hr;
 }
 

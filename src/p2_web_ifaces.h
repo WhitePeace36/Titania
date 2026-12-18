@@ -102,10 +102,4 @@ HRESULT tt_p2_web_create_parse_error_collection(tt::IUnknown *err_item_or_null,
 /* Create an IDSOControl tear-off backed by an IXMLDOMDocument owner. */
 HRESULT tt_p2_web_create_dso_control_for_doc(tt::IUnknown *doc_owner, const GUID &iid, void **out);
 
-/* Normalize a local DOS/UNC path or file: URL to Windows path(s); returns false for non-file: URI schemes. */
-bool tt_file_url_to_win_path(const std::u16string &url, std::u16string *decoded_out,
-                             std::u16string *raw_out = nullptr, bool *is_file_url_out = nullptr);
-bool tt_file_url_to_win_path_u8(const std::string &url, std::string *decoded_out,
-                                std::string *raw_out = nullptr, bool *is_file_url_out = nullptr);
-HANDLE tt_open_local_url_file(const std::u16string &url, bool require_file_scheme = false,
-                              std::u16string *opened_path = nullptr);
+#include "file_url.h"

@@ -918,7 +918,7 @@ static WINAPI HRESULT tt_UrlCreateFromPathA(const char *p, char *o, DWORD *n, DW
 static WINAPI HRESULT tt_PathCreateFromUrlW(const WCHAR *u, WCHAR *o, DWORD *n, DWORD r)
 {
     (void)r;
-    if (!u || !o || !n) return E_INVALIDARG;
+    if (!u || !o || !n || !*n) return E_INVALIDARG;
     wstr s;
     HRESULT hr = path_from_url(u, s);
     return hr == S_OK ? out_str(s, o, n, S_OK) : hr;
@@ -926,7 +926,7 @@ static WINAPI HRESULT tt_PathCreateFromUrlW(const WCHAR *u, WCHAR *o, DWORD *n, 
 static WINAPI HRESULT tt_PathCreateFromUrlA(const char *u, char *o, DWORD *n, DWORD r)
 {
     (void)r;
-    if (!u || !o || !n) return E_INVALIDARG;
+    if (!u || !o || !n || !*n) return E_INVALIDARG;
     std::string s;
     HRESULT hr = path_from_url(u, s);
     return hr == S_OK ? out_str(s, o, n, S_OK) : hr;

@@ -2183,7 +2183,7 @@ HRESULT resolve_url(const WCHAR *url, DWORD flags, tt::IUnknown *props, DWORD *t
     if (lhr >= 0) return lhr;
     char *u = tt_mf_unix_url(url);
     const char *scheme_end = strstr(u, "://");
-    bool network = scheme_end && strncmp(u, "file://", 7);
+    bool network = scheme_end && strncasecmp(u, "file://", 7) != 0;
     if (network) {
         static const char *const schemes[] = { "http", "https", "rtsp", "rtmp", "mms", nullptr };
         bool ok = false;

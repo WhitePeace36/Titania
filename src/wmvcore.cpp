@@ -22,6 +22,7 @@
  */
 #include "mf_ffmpeg.h"
 #include "istream.h"
+#include "file_url.h"
 #include <pthread.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -3126,8 +3127,8 @@ static WINAPI HRESULT tt_WMCheckURLScheme(const WCHAR *scheme)
 static WINAPI HRESULT tt_WMIsAvailableOffline(const WCHAR *url, const WCHAR *, BOOL *offline)
 {
     if (!url || !offline) return E_INVALIDARG;
-    std::string u = tt::U8(url).c_str();
-    *offline = u.find("://") == std::string::npos || !strncasecmp(u.c_str(), "file://", 7);
+    std::u16string w(reinterpret_cast<const char16_t *>(url));
+    *offline = (w.empty() || tt_file_url_to_win_path(w, nullptr)) ? TRUE : FALSE;
     return S_OK;
 }
 

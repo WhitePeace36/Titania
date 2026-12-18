@@ -14,6 +14,7 @@
 #include "titania.h"
 #include "user.h"
 #include "com.h"
+#include "file_url.h"
 #include <algorithm>
 #include <cctype>
 #include <cstring>
@@ -1365,15 +1366,14 @@ static WINAPI BOOL tt_DoFileDownload(LPWSTR filename)
         }
     }
 
-    std::string lo = to_lower_ascii(u8);
-    if (lo.rfind("file://", 0) == 0) {
-        std::string p = u8.substr(7);
-        if (!p.empty() && p[0] == '/' && p.size() >= 3 && p[2] == ':') p.erase(0, 1);
-        for (char &c : p) if (c == '/') c = '\\';
-        std::u16string pw = utf8_to_u16(p);
+    std::u16string pw, pw_raw;
+    bool is_file = false;
+    if (tt_file_url_to_win_path(w, &pw, &pw_raw, &is_file) && is_file) {
         static void *gfa_s;
         auto gfa = shdoc_fn<getfileattrw_fn>(&gfa_s, "kernel32", "GetFileAttributesW");
-        if (!gfa || gfa((LPCWSTR)pw.c_str()) == 0xFFFFFFFFu) {
+        bool ok = gfa && ((!pw.empty() && gfa((LPCWSTR)pw.c_str()) != 0xFFFFFFFFu) ||
+                          (!pw_raw.empty() && pw_raw != pw && gfa((LPCWSTR)pw_raw.c_str()) != 0xFFFFFFFFu));
+        if (!ok) {
             tt_set_last_error(ERROR_FILE_NOT_FOUND);
             return FALSE;
         }

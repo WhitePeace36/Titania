@@ -4578,3 +4578,22 @@ src/kernel32_vm.cpp       ^wave_1249_bo4_diag_hooks\b
 src/seh.cpp               ^wave_1249_bo4_diag_hooks\b
 src/seh32.cpp             ^wave_1249_bo4_diag_hooks\b
 src/loader.cpp            ^wave_1249_bo4_diag_hooks\b
+# wave_1247_path_url_unify: unified canonical file: URL parsing & urlmon/shlwapi edge cases
+tests/wave_1247_path_url_unify.c ^wave_1247_path_url_unify\b
+src/file_url.h            ^(wave_1247_path_url_unify|wave_1245_sax_file_url)\b
+src/p2_web_ifaces.cpp     ^wave_1247_path_url_unify\b
+src/mfreader.cpp          ^wave_1247_path_url_unify\b
+src/mfsource.cpp          ^wave_1247_path_url_unify\b
+src/wmvcore.cpp           ^wave_1247_path_url_unify\b
+src/oleaut32_ext.cpp      ^wave_1247_path_url_unify\b
+src/msi_product.cpp       ^wave_1247_path_url_unify\b
+src/dshow_source.cpp      ^wave_1247_path_url_unify\b
+src/shell_ext.cpp         ^wave_1247_path_url_unify\b
+src/shdocvw.cpp           ^wave_1247_path_url_unify\b
+src/cryptnet.cpp          ^wave_1247_path_url_unify\b
+src/crypt_chain.cpp       ^wave_1247_path_url_unify\b
+src/p3_zero_empty.cpp     ^wave_1247_path_url_unify\b
+src/winsqlite3.cpp        ^wave_1247_path_url_unify\b
+src/wpcap.cpp             ^wave_1247_path_url_unify\b
+src/urlmon.cpp            ^wave_1247_path_url_unify\b
+src/shlwapi_url.cpp       ^wave_1247_path_url_unify\b

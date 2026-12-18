@@ -14,6 +14,7 @@
 #include "authroot_ctl.h"
 #include "authroot_certs.h"
 #include "http.h"
+#include "file_url.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -484,9 +485,11 @@ fetch_result fetch_root_file(const std::string &url0, uint64_t deadline, std::ve
         }
         return FETCH_FAILED;
     }
-    std::string p = url0;
-    if (!strncasecmp(p.c_str(), "file://", 7)) { p = p.substr(7); while (p.size() > 2 && p[0] == '/' && p[2] == ':') p = p.substr(1); }
-    for (char &c : p) if (c == '/') c = '\\';
+    std::string dec, raw;
+    bool is_file = false;
+    if (!tt_file_url_to_win_path_u8(url0, &dec, &raw, &is_file)) return FETCH_FAILED;
+    const std::string &p = is_file ? dec : raw;
+    if (p.empty()) return FETCH_FAILED;
     char *u = tt_win_to_unix(p.c_str());
     if (!u) return FETCH_FAILED;
     int fd = open(u, O_RDONLY | O_CLOEXEC);

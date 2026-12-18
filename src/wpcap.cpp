@@ -11,6 +11,7 @@
  *   - Real BPF bytecode VM + expression compiler (ip/ip6/arp/tcp/udp/icmp/port/host/ether proto/not/and/or)
  */
 #include "titania.h"
+#include "file_url.h"
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <dlfcn.h>
@@ -1004,9 +1005,12 @@ static CDECL PcapHandle *tt_pcap_open(const char *source, int snaplen, int flags
     size_t slen = 0;
     if (!source || !tt_safe_strnlen(source, 1, 4096, &slen)) { set_err(errbuf, "invalid source"); return nullptr; }
     std::string src(source, slen);
-    if (src.rfind("file://", 0) == 0) return tt_pcap_open_offline(src.c_str() + 7, errbuf);
+    std::string file_path;
+    bool is_file = false;
+    if (tt_file_url_to_win_path_u8(src, &file_path, nullptr, &is_file) && is_file)
+        return tt_pcap_open_offline(file_path.c_str(), errbuf);
     const char *dev = src.c_str();
-    if (src.rfind("rpcap://", 0) == 0) dev += 8;
+    if (!strncasecmp(dev, "rpcap://", 8)) dev += 8;
     return tt_pcap_open_live(dev, snaplen, (flags & 1) ? 1 : 0, read_timeout, errbuf);
 }
 
@@ -1579,12 +1583,14 @@ static CDECL int tt_pcap_parsesrcstr(const char *source, int *type, char *host, 
     if (host && tt_mem_writable(host, 1)) host[0] = '\0';
     if (port && tt_mem_writable(port, 1)) port[0] = '\0';
     if (name && tt_mem_writable(name, 1)) name[0] = '\0';
-    if (src.rfind("file://", 0) == 0) {
+    std::string file_path;
+    bool is_file = false;
+    if (tt_file_url_to_win_path_u8(src, &file_path, nullptr, &is_file) && is_file) {
         if (type && tt_mem_writable(type, sizeof(int))) *type = 1; /* PCAP_SRC_FILE */
-        set_str(name, src.c_str() + 7);
+        set_str(name, file_path.c_str());
         return 0;
     }
-    if (src.rfind("rpcap://", 0) == 0) {
+    if (!strncasecmp(src.c_str(), "rpcap://", 8)) {
         const char *rest = src.c_str() + 8;
         if (rest[0] == '/' || rest[0] == '\0') {
             if (type && tt_mem_writable(type, sizeof(int))) *type = 2; /* PCAP_SRC_IFLOCAL */

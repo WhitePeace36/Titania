@@ -12,6 +12,7 @@
 #include "msi.h"
 #include "fingerprint.h"
 #include "lnk.h"
+#include "file_url.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <openssl/evp.h>
@@ -328,20 +329,11 @@ static void media_sources(HKEY_ root, const ustr &key, std::vector<std::pair<cha
  * and with no other source the result is 1612 as on Windows). file: URLs are local paths. */
 static ustr fetch_url(const ustr &base, const ustr &name, bool &downloaded)
 {
-    ustr url = base + (base.back() == u'/' ? u"" : u"/") + name;
-    if (url.size() > 5 && ieq(url.substr(0, 5), u"file:")) {
-        /* file:///C:/dir/x.msi -> C:\dir\x.msi, file://host/share/x.msi -> \\host\share\x.msi; %XX decoded */
-        ustr r = url.substr(5);
-        if (r.size() > 3 && r.compare(0, 3, u"///") == 0) r = r.substr(3);
-        else if (r.size() > 2 && r.compare(0, 2, u"//") == 0) r = u"\\\\" + r.substr(2);
-        auto hex = [](char16_t c) { return c >= u'0' && c <= u'9' ? c - u'0' : (c | 0x20) >= u'a' && (c | 0x20) <= u'f' ? (c | 0x20) - u'a' + 10 : -1; };
-        std::string bytes;
-        for (size_t i = 0; i < r.size(); i++) {
-            if (r[i] == u'%' && i + 2 < r.size() && hex(r[i + 1]) >= 0 && hex(r[i + 2]) >= 0) { bytes += (char)(hex(r[i + 1]) * 16 + hex(r[i + 2])); i += 2; continue; }
-            bytes += u8(ustr(1, r[i] == u'/' ? u'\\' : r[i]));
-        }
-        return u16(bytes.c_str());
-    }
+    ustr url = base + ((base.back() == u'/' || base.back() == u'\\') ? u"" : u"/") + name;
+    std::u16string dec;
+    bool is_file = false;
+    if (tt_file_url_to_win_path(url, &dec, nullptr, &is_file) && is_file)
+        return dec;
     typedef void *(WINAPI *open_t)(const WCHAR *, DWORD, const WCHAR *, const WCHAR *, DWORD);
     typedef void *(WINAPI *url_t)(void *, const WCHAR *, const WCHAR *, DWORD, DWORD, DWORD_PTR);
     typedef BOOL (WINAPI *read_t)(void *, void *, DWORD, DWORD *);

@@ -16,6 +16,7 @@
  */
 #include "dshow.h"
 #include "mf_ffmpeg.h"
+#include "file_url.h"
 #include <deque>
 
 namespace ds {
@@ -200,8 +201,22 @@ public:
             tt::ScopedLock l(lock_);
             if (file_) { hr = E_UNEXPECTED; }   /* loaded once */
             else {
-                HANDLE h = w32.CreateFileW(file, 0x80000000 /* GENERIC_READ */, 1 | 2 | 4 /* FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE */, nullptr,
-                                           3 /* OPEN_EXISTING */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
+                std::u16string dec, raw;
+                bool is_file = false;
+                HANDLE h = INVALID_HANDLE_VALUE;
+                if (tt_file_url_to_win_path(std::u16string(reinterpret_cast<const char16_t *>(file)), &dec, &raw, &is_file)) {
+                    const std::u16string &first = is_file ? dec : raw;
+                    const std::u16string &second = is_file ? raw : dec;
+                    if (!first.empty())
+                        h = w32.CreateFileW(reinterpret_cast<const WCHAR *>(first.c_str()), 0x80000000 /* GENERIC_READ */, 1 | 2 | 4 /* FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE */, nullptr,
+                                            3 /* OPEN_EXISTING */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
+                    if ((h == INVALID_HANDLE_VALUE || !h) && !second.empty() && second != first)
+                        h = w32.CreateFileW(reinterpret_cast<const WCHAR *>(second.c_str()), 0x80000000, 1 | 2 | 4, nullptr,
+                                            3, 0x80, nullptr);
+                } else {
+                    h = w32.CreateFileW(file, 0x80000000 /* GENERIC_READ */, 1 | 2 | 4 /* FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE */, nullptr,
+                                        3 /* OPEN_EXISTING */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
+                }
                 if (h == INVALID_HANDLE_VALUE || !h) {
                     DWORD e = w32.GetLastError();
                     hr = (HRESULT)(0x80070000 | (e ? e : 2));

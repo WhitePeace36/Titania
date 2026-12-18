@@ -15,6 +15,7 @@
 #include "mf_ffmpeg.h"
 #include "mf_d3d.h"
 #include "mf_dxva_ifaces.h"
+#include "file_url.h"
 #include <pthread.h>
 #include <errno.h>
 #include <sys/stat.h>
@@ -1129,19 +1130,15 @@ char *tt_mf_unix_url(const WCHAR *url)
     char *u = tt_w2u(url, -1);
     std::string s = u;
     free(u);
-    if (!strncasecmp(s.c_str(), "file://", 7)) {
-        s = s.substr(7);
-        if (s.size() > 2 && s[0] == '/' && s[2] == ':') s = s.substr(1);   /* file:///C:/... */
-        std::string dec;
-        for (size_t i = 0; i < s.size(); i++) {
-            if (s[i] == '%' && i + 2 < s.size() && isxdigit((unsigned char)s[i + 1]) && isxdigit((unsigned char)s[i + 2])) { dec.push_back((char)strtol(s.substr(i + 1, 2).c_str(), nullptr, 16)); i += 2; }
-            else dec.push_back(s[i]);
-        }
-        s = dec;
-    } else if (s.find("://") != std::string::npos) return strdup(s.c_str());   /* http(s), rtsp, ... */
-    char *p = tt_win_to_unix(s.c_str());
+    std::string dec, raw;
+    bool is_file = false;
+    if (!tt_file_url_to_win_path_u8(s, &dec, &raw, &is_file))
+        return strdup(s.c_str());   /* http(s), rtsp, ... */
+    const std::string &win = is_file ? dec : raw;
+    if (win.empty()) return strdup("");
+    char *p = tt_win_to_unix(win.c_str());
     if (p) return p;
-    return strdup(s.c_str());
+    return strdup(win.c_str());
 }
 
 static WINAPI HRESULT tt_MFCreateSourceReaderFromURL(const WCHAR *url, IMFAttributes_ *attrs, IMFSourceReader_ **out)
