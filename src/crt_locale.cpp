@@ -433,7 +433,7 @@ const char *crt_alias_bcp47(const std::string &base)
         { "nor", "nb-NO" }, { "norwegian", "nb-NO" }, { "norwegian-bokmal", "nb-NO" },
         { "non", "nn-NO" }, { "norwegian-nynorsk", "nn-NO" },
         { "plk", "pl-PL" }, { "polish", "pl-PL" },
-        { "ptb", "pt-BR" }, { "portuguese", "pt-BR" }, { "portuguese-brazil", "pt-BR" }, { "portuguese-brazilian", "pt-BR" },
+        { "ptb", "pt-BR" }, { "portuguese", "pt-BR" }, { "portuguese-brazilian", "pt-BR" },
         { "ptg", "pt-PT" },
         { "rus", "ru-RU" }, { "russian", "ru-RU" },
         { "sky", "sk-SK" }, { "slovak", "sk-SK" },

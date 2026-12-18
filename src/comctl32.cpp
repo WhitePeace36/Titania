@@ -1758,7 +1758,7 @@ struct strip {
 };
 /* an icon, or image `index` of a bitmap strip, drawn through its mask or with a key colour */
 struct image { HANDLE icon = nullptr; std::shared_ptr<strip> s; int index = 0; COLORREF key = 0xFFFFFFFF; int orig_cx = 0, orig_cy = 0; bool has_alpha = false; };
-struct imagelist { uint32_t magic; int cx, cy; UINT flags; int grow; std::vector<image> images; COLORREF bk; int overlay[16]; void *filter_fn = nullptr; LPARAM filter_lp = 0; DWORD palette[256] = {}; bool palette_set = false; int max_images = 1; };
+struct imagelist { uint32_t magic; int cx, cy; UINT flags; int grow; std::vector<image> images; COLORREF bk; int overlay[16]; void *filter_fn = nullptr; LPARAM filter_lp = 0; DWORD palette[256] = {}; int max_images = 1; };
 constexpr uint32_t IL_MAGIC = 0x534C4D49;   /* "IMLS" */
 constexpr COLORREF CLR_NONE_ = 0xFFFFFFFF, CLR_DEFAULT_ = 0xFF000000;
 constexpr UINT ILC_MASK = 1;
@@ -1872,32 +1872,19 @@ HANDLE il_create_bitmap(const imagelist *p, int w, int h)
     pDd(dc);
     return dib;
 }
-/* a private copy: applications delete their bitmap right after adding it */
-HANDLE copy_bitmap(HANDLE src, imagelist *p = nullptr, bool capture_palette = false)
+/* a private copy: applications delete their bitmap right after adding it
+ * (Win11 26100 comctl32 v6 does not implicitly capture DIB color tables on Add; comctl32:imagelist:2306) */
+HANDLE copy_bitmap(HANDLE src, imagelist *p = nullptr)
 {
     BITMAP_ b;
     if (!bitmap_info(src, &b)) return nullptr;
     typedef HDC (WINAPI *ccdc_t)(HDC); typedef HANDLE (WINAPI *so_t)(HDC, HANDLE); typedef BOOL (WINAPI *bb_t)(HDC, int, int, int, int, HDC, int, int, DWORD);
     typedef BOOL (WINAPI *dd_t)(HDC); typedef HANDLE (WINAPI *cb_t)(int, int, UINT, UINT, const void *);
-    typedef UINT (WINAPI *gdct_t)(HDC, UINT, UINT, DWORD *);
     static ccdc_t ccdc = g32<ccdc_t>("CreateCompatibleDC"); static so_t so = g32<so_t>("SelectObject"); static bb_t bb = g32<bb_t>("BitBlt");
     static dd_t dd = g32<dd_t>("DeleteDC"); static cb_t cb = g32<cb_t>("CreateBitmap");
-    static gdct_t gdct = g32<gdct_t>("GetDIBColorTable");
     HDC s = ccdc(NULL), d = ccdc(NULL);
     if (!s || !d) { if (s) dd(s); if (d) dd(d); return nullptr; }
     HANDLE os = so(s, src);
-    if (p && capture_palette && !p->palette_set) {
-        int dst_bpp = il_effective_bpp(p->flags);
-        if ((dst_bpp == 4 || dst_bpp == 8) && b.bits && (b.bpp == 4 || b.bpp == 8) && gdct) {
-            DWORD tmp[256] = {};
-            UINT got = gdct(s, 0, 1u << b.bpp, tmp);
-            if (got > 0) {
-                UINT n = std::min<UINT>(got, 1u << dst_bpp);
-                memcpy(p->palette, tmp, n * sizeof(DWORD));
-                p->palette_set = true;
-            }
-        }
-    }
     HANDLE c = (p && b.bpp != 1) ? il_create_bitmap(p, b.width, b.height) : cb(b.width, b.height, 1, b.bpp == 1 ? 1 : 32, NULL);
     if (c) {
         HANDLE od = so(d, c);
@@ -1978,9 +1965,8 @@ static int add_bitmap(imagelist *p, HANDLE bmp, HANDLE mask, COLORREF key)
     if (!p || p->cx <= 0 || p->cy <= 0) return -1;
     BITMAP_ b;
     if (!bitmap_info(bmp, &b)) return -1;
-    bool was_empty = p->images.empty();
     auto st = std::make_shared<strip>();
-    st->bmp = copy_bitmap(bmp, p, was_empty);
+    st->bmp = copy_bitmap(bmp, p);
     if (!st->bmp) return -1;
     if ((p->flags & ILC_MASK) && mask) st->mask = copy_bitmap(mask);
     if (!(p->flags & ILC_MASK)) key = CLR_NONE_;
@@ -2028,7 +2014,7 @@ static WINAPI BOOL tt_ImageList_Replace(void *h, int i, HANDLE bmp, HANDLE mask)
     imagelist *p = il(h);
     if (!p || i < 0 || (size_t)i >= p->images.size()) return FALSE;
     auto st = std::make_shared<strip>();
-    st->bmp = copy_bitmap(bmp, p, false);
+    st->bmp = copy_bitmap(bmp, p);
     if (!st->bmp) return FALSE;
     if ((p->flags & ILC_MASK) && mask) st->mask = copy_bitmap(mask);
     image im; im.s = st;
@@ -2133,7 +2119,6 @@ static WINAPI int tt_ImageList_SetColorTable(void *h, int start, int len, const 
     size_t bytes = 0;
     if (!tt::checked_mul((size_t)count, sizeof(DWORD), &bytes) || !tt_mem_readable(prgb, bytes)) return 0;
     memcpy(p->palette + start, prgb, bytes);
-    p->palette_set = true;
     typedef HDC (WINAPI *ccdc_t)(HDC);
     typedef HANDLE (WINAPI *so_t)(HDC, HANDLE);
     typedef UINT (WINAPI *sdct_t)(HDC, UINT, UINT, const void *);
@@ -3873,7 +3858,6 @@ HRESULT WINAPI iml_Initialize(com_IImageList *s, int cx, int cy, UINT flags, int
     for (int &o : p->overlay) o = -1;
     int init = initial > 0 ? std::min(initial, 65534) : 0;
     p->max_images = init + 1;
-    p->palette_set = false;
     memset(p->palette, 0, sizeof(p->palette));
     il_init_default_palette(p);
     if (init > 0) p->images.reserve((size_t)init);

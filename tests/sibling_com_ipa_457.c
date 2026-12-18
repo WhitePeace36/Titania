@@ -240,7 +240,8 @@ static void test_h6_h7_h8_h9_m2_m5_usrmarshal(void)
     CHECK(bmp != NULL);
     LONG nbits = GetBitmapBits(bmp, 0, NULL);
     CHECK(nbits == 8);
-    CHECK(HBITMAP_UserSize(&g_flags_local, 0, &bmp) == 32u + (ULONG)nbits);
+    /* Win11 26100 (windows-26100-x86_64.tsv ole32:usrmarshal:1247): +4 unused userBITMAP pad bytes */
+    CHECK(HBITMAP_UserSize(&g_flags_local, 0, &bmp) == 36u + (ULONG)nbits);
     BYTE *end = HBITMAP_UserMarshal(&g_flags_local, g_wire, &bmp);
     CHECK(end == g_wire + 32 + nbits);
     CHECK(w[0] == WDT_REMOTE_CALL && w[2] == (DWORD)nbits);
@@ -336,8 +337,8 @@ static void test_h6_h7_h8_h9_m2_m5_usrmarshal(void)
     VARIANT vr8;
     VariantInit(&vr8); V_VT(&vr8) = VT_R8; V_R8(&vr8) = 3.25;
     end = VARIANT_UserMarshal(&g_flags_inproc, g_wire, &vr8);
-    /* alignment padding is left untouched (Wine oleaut32 usrmarshal.c:1122/1592 "pad" rows; de377d7a) */
-    CHECK(end == g_wire + 32 && g_wire[20] == 0xAA && g_wire[21] == 0xAA && g_wire[22] == 0xAA && g_wire[23] == 0xAA);
+    /* Win11 26100 (windows-26100-x86_64.tsv oleaut32:usrmarshal:1122/1592; 7ebf4fb10): alignment padding is zero-filled */
+    CHECK(end == g_wire + 32 && g_wire[20] == 0x00 && g_wire[21] == 0x00 && g_wire[22] == 0x00 && g_wire[23] == 0x00);
 
     VARIANT vb;
     VariantInit(&vb); V_VT(&vb) = VT_BSTR; V_BSTR(&vb) = SysAllocString(L"Hi");
@@ -398,8 +399,8 @@ static void test_h6_h7_h8_h9_m2_m5_usrmarshal(void)
     CHECK(HGLOBAL_UserSize(&g_flags_inproc, 0, &hg) == expect_hg_sz);
     end = HGLOBAL_UserMarshal(&g_flags_inproc, g_wire, &hg);
     CHECK(end == g_wire + expect_hg_sz);
-    /* INPROC64 alignment padding is left untouched like all NDR padding (Wine oleaut32 usrmarshal.c:1122; de377d7a) */
-    if (sizeof(void *) == 8) CHECK(g_wire[4] == 0xEE && g_wire[5] == 0xEE && g_wire[6] == 0xEE && g_wire[7] == 0xEE);
+    /* Win11 26100 (windows-26100-x86_64.tsv oleaut32:usrmarshal:1122; 7ebf4fb10): INPROC64 alignment padding is zero-filled */
+    if (sizeof(void *) == 8) CHECK(g_wire[4] == 0x00 && g_wire[5] == 0x00 && g_wire[6] == 0x00 && g_wire[7] == 0x00);
     HGLOBAL hgb = NULL;
     CHECK(HGLOBAL_UserUnmarshal(&g_flags_inproc, g_wire, &hgb) == end && hgb == hg);
     end = HGLOBAL_UserMarshal(&g_flags_local, g_wire, &hg);

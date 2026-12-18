@@ -4313,3 +4313,13 @@ src/dbghelp.cpp           ^(wave_1222_w23_s105_core|dbghelp|wave_868|wave_922|wa
 src/loader.cpp            ^(wave_1222_w23_s105_core|wndproc_image_575|manual_map_builtin_525|ac_probes_527|ac_syscalls_528|dbghelp)\b
 src/shell_fileop.cpp      ^(wave_1222_w23_s105_core|shfileop|files)\b
 src/shobj.cpp             ^(wave_1222_w23_s105_core|ac_syscalls_528|sync)\b
+
+# wave_1225: Win11 26100 Wineism burn-down (advapi32, comctl32, crypt32, dbghelp, msvcrt, ole32)
+tests/wave_1225_wineism_tail.c ^wave_1225_wineism_tail\b
+src/crypto_capi_rsa.inc   ^(wave_1225_wineism_tail|crypt32|wave_943)\b
+src/comctl32.cpp          ^(wave_1225_wineism_tail|comctl32|comctl32_v6_520|comctl32_conf_602)\b
+src/dpa.cpp               ^(wave_1225_wineism_tail|comctl32|comctl32_conf_602)\b
+src/crypt_cert.cpp        ^(wave_1225_wineism_tail|crypt32)\b
+src/dbghelp.cpp           ^(wave_1225_wineism_tail|dbghelp)\b
+src/crt_locale.cpp        ^(wave_1225_wineism_tail|crt|crtconf|codepage)\b
+src/usrmarshal.cpp        ^(wave_1225_wineism_tail|marshal|p1_stub_zero_ndrmarshal_493|sibling_com_ipa_457|wave_913|wave_958)\b

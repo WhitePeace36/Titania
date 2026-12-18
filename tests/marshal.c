@@ -498,7 +498,8 @@ static void test_handles(void)
     CHECK(end == wire + 8 && w[0] == WDT_INPROC_CALL && w[1] == (DWORD)(ULONG_PTR)bmp);
     CHECK(HBITMAP_UserUnmarshal(&flags_inproc, wire, &bmpb) == end && bmpb == bmp);
     LONG nbits = GetBitmapBits(bmp, 0, NULL);
-    CHECK(HBITMAP_UserSize(&flags_local, 0, &bmp) == 12 + 20 + (ULONG)nbits);
+    /* Win11 26100 (windows-26100-x86_64.tsv ole32:usrmarshal:1247): remote HBITMAP_UserSize adds 4 unused pad bytes */
+    CHECK(HBITMAP_UserSize(&flags_local, 0, &bmp) == 16 + 20 + (ULONG)nbits);
     end = HBITMAP_UserMarshal(&flags_local, wire, &bmp);
     CHECK(w[0] == WDT_REMOTE_CALL && w[1] == (DWORD)(ULONG_PTR)bmp && w[2] == (DWORD)nbits);
     bmpb = NULL;

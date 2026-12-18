@@ -255,7 +255,8 @@ static void test_usrmarshal(void)
     GetObjectA(hb, sizeof(bm), &bm);
     ULONG flags = MAKELONG(MSHCTX_LOCAL, NDR_LOCAL_DATA_REPRESENTATION);
     ULONG sz = pBmpSz(&flags, 1, &hb);
-    CHECK(sz == 0x10 + 20 + 32, "HBITMAP_UserSize(MSHCTX_LOCAL, start=1) == 68");
+    /* Win11 26100 (windows-26100-x86_64.tsv ole32:usrmarshal:1247): +4 unused userBITMAP pad bytes */
+    CHECK(sz == 0x14 + 20 + 32, "HBITMAP_UserSize(MSHCTX_LOCAL, start=1) == 72");
     unsigned char *buf = (unsigned char *)calloc(1, sz + 16);
     unsigned char *end = pBmpMa(&flags, buf + 1, &hb);
     CHECK(end == buf + 0x10 + 20 + 32, "HBITMAP_UserMarshal end == buf + 68");

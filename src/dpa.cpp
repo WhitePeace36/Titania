@@ -463,30 +463,53 @@ static WINAPI BOOL tt_Str_SetPtrA(char **dst, const char *src)
     *dst = n;
     return TRUE;
 }
-/* Str_GetPtr: copies into a buffer of n characters; the length copied, or the length needed when
- * the buffer is NULL */
+/* Str_GetPtr: copies into a buffer of n characters; returns chars written incl. NUL, or needed
+ * length incl. NUL when dst is NULL or n == 0 (Win7+/Win11 26100 also NUL-terminates dst on n == 0) */
 static WINAPI int tt_Str_GetPtrW(const WCHAR *src, WCHAR *dst, int n)
 {
-    if (!dst) { if (!src) return 0; int len = 0; while (src[len]) len++; return len + 1; }
-    if (n <= 0) return 0;
-    if (!src) { dst[0] = 0; return 0; }
-    int len = 0; while (src[len] && len < n - 1) { dst[len] = src[len]; len++; }
-    dst[len] = 0;
-    return len;
+    if (!src) {
+        if (dst && n >= 0 && tt_mem_writable(dst, sizeof(WCHAR))) dst[0] = 0;
+        return 0;
+    }
+    size_t slen = 0;
+    if (!tt_safe_wcsnlen(src, 0x1000000, &slen)) {
+        if (dst && n >= 0 && tt_mem_writable(dst, sizeof(WCHAR))) dst[0] = 0;
+        return 0;
+    }
+    if (!dst) return (int)slen + 1;
+    if (n == 0) {
+        if (tt_mem_writable(dst, sizeof(WCHAR))) dst[0] = 0;
+        return (int)slen + 1;
+    }
+    if (n < 0) return 0;
+    size_t copy = slen < (size_t)(n - 1) ? slen : (size_t)(n - 1);
+    if (!tt_mem_writable(dst, (copy + 1) * sizeof(WCHAR))) return 0;
+    if (copy) memcpy(dst, src, copy * sizeof(WCHAR));
+    dst[copy] = 0;
+    return (int)copy + 1;
 }
 static WINAPI int tt_Str_GetPtrA(const char *src, char *dst, int n)
 {
-    if (!dst) {
-        if (!src) return 0;
-        size_t len = 0;
-        return tt_safe_cstrnlen(src, 0x1000000, &len) ? (int)len + 1 : 0;
+    if (!src) {
+        if (dst && n >= 0 && tt_mem_writable(dst, 1)) dst[0] = 0;
+        return 0;
     }
-    if (n <= 0) return 0;
-    if (!src) { dst[0] = 0; return 0; }
-    size_t len = 0;
-    if (!tt_safe_strnlen(src, 1, (size_t)(n - 1), &len)) { dst[0] = 0; return 0; }
-    memcpy(dst, src, len); dst[len] = 0;
-    return (int)len;
+    size_t slen = 0;
+    if (!tt_safe_cstrnlen(src, 0x1000000, &slen)) {
+        if (dst && n >= 0 && tt_mem_writable(dst, 1)) dst[0] = 0;
+        return 0;
+    }
+    if (!dst) return (int)slen + 1;
+    if (n == 0) {
+        if (tt_mem_writable(dst, 1)) dst[0] = 0;
+        return (int)slen + 1;
+    }
+    if (n < 0) return 0;
+    size_t copy = slen < (size_t)(n - 1) ? slen : (size_t)(n - 1);
+    if (!tt_mem_writable(dst, copy + 1)) return 0;
+    if (copy) memcpy(dst, src, copy);
+    dst[copy] = 0;
+    return (int)copy + 1;
 }
 
 TT_EXPORTS("comctl32", comctl32_dpa,

@@ -2587,7 +2587,8 @@ static void test_dpa_dsa(void)
     if (setp && getp) {
         WCHAR *str = NULL, buf[8];
         CHECK(setp(&str, L"hello") && str && !wcscmp(str, L"hello"));
-        CHECK(getp(str, NULL, 0) == 6 && getp(str, buf, 4) == 3 && !wcscmp(buf, L"hel"));
+        /* Win11 26100 (windows-26100-x86_64.tsv comctl32:misc:199): Str_GetPtrW returns chars written incl. NUL */
+        CHECK(getp(str, NULL, 0) == 6 && getp(str, buf, 4) == 4 && !wcscmp(buf, L"hel"));
         CHECK(setp(&str, NULL) && str == NULL);
         CHECK(!setp(NULL, L"x"));   /* failure */
     }

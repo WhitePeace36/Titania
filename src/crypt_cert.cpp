@@ -140,6 +140,8 @@ static WINAPI DWORD tt_CertGetPublicKeyLength(DWORD enc, const SPKI *k)
     if (!r.expect(0x02, mod) || !r.expect(0x02, exp)) { tt_set_last_error(r.err ? r.err : E_ASN1_BADTAG); return 0; }
     const BYTE *p = mod.v; size_t n = mod.len;
     while (n > 0 && *p == 0) { p++; n--; }
+    /* Win7+/Win11 26100 rejects sub-64-bit or non-64-bit-aligned RSA moduli with NTE_BAD_LEN (crypt32:cert:4410/4423/4429) */
+    if (n < 8 || (n % 8) != 0) { tt_set_last_error(0x80090004u /* NTE_BAD_LEN */); return 0; }
     return (DWORD)(n * 8);
 }
 static WINAPI LONG tt_CertVerifyTimeValidity(const FT *t, const CERT_INFO *i)

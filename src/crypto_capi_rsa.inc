@@ -515,7 +515,8 @@ static WINAPI BOOL tt_CryptGetProvParam(ULONG_PTR h, DWORD param, BYTE *out, DWO
             0x01, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, /* SID S-1-5-32-544 (16 bytes) */
             0x20, 0x00, 0x00, 0x00, 0x20, 0x02, 0x00, 0x00,
         };
-        if (!out) { *len = sizeof sd; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return TRUE; }
+        /* Win11 26100 rsaenh sets ERROR_INVALID_PARAMETER on PP_KEYSET_SEC_DESCR size query (advapi32:crypt:1306) */
+        if (!out) { *len = sizeof sd; tt_set_last_error(ERROR_INVALID_PARAMETER); return TRUE; }
         if (*len < sizeof sd) { *len = sizeof sd; return fail(ERROR_INSUFFICIENT_BUFFER); }
         if (!tt_mem_writable(out, sizeof sd)) return fail(ERROR_INVALID_PARAMETER);
         memcpy(out, sd, sizeof sd);

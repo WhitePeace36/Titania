@@ -1328,7 +1328,8 @@ extern "C" WINAPI ULONG tt_HBITMAP_UserSize(ULONG *flags, ULONG start, HANDLE *h
             else {
                 LONG n = api<getbits_t>("gdi32", "GetBitmapBits")(*h, 0, nullptr);
                 if (n < 0) err = RPC_X_BAD_STUB_DATA;
-                else size = add_len_checked(size, 4ull + BITMAP_HEADER + (uint64_t)(ULONG)n, &err);   /* cbSize + BITMAP_HEADER + bits */
+                /* Win11 26100 adds 4 extra unused bytes for userBITMAP padding (ole32:usrmarshal:1247) */
+                else size = add_len_checked(size, 8ull + BITMAP_HEADER + (uint64_t)(ULONG)n, &err);   /* cbSize + BITMAP_HEADER + pad + bits */
             }
         }
     }

@@ -630,7 +630,8 @@ static WINAPI DWORD64 tt_SymLoadModuleExW(HANDLE process, HANDLE file, const WCH
         module_info mi; mi.base = base; mi.size = size; mi.builtin = false;
         mi.slm_flags = flags;
         mi.deferred = is_deferred;
-        mi.timestamp = (!is_deferred && have_file_layout && !(flags & 4 /* SLMFLAG_NO_SYMBOLS */)) ? ftstamp : 0;
+        /* Win11 26100 populates PE TimeDateStamp on non-deferred loads even with SLMFLAG_NO_SYMBOLS (dbghelp:path:1897) */
+        mi.timestamp = (!is_deferred && have_file_layout) ? ftstamp : 0;
         mi.checksum = (!is_deferred && have_file_layout) ? fcsum : 0;
         mi.machine = (!is_deferred && have_file_layout) ? fmach : 0;
         char *u = image ? tt_w2u(image, -1) : nullptr; mi.image = u ? u : ""; free(u);
@@ -4546,21 +4547,19 @@ static void resolve_module_debug_info(sym_process *p, module_info &mi)
         mi.cv_sig = has_rsds ? 0x53445352u /* 'RSDS' */ : 0x3031424Eu /* 'NB10' */;
         mi.cv_data = pdb_name;
     }
+    mi.timestamp = ts;
     if (has_rsds) {
         memcpy(mi.pdb_guid, guid, 16);
         mi.pdb_age = pdb_age;
         mi.pdb_sig = 0;
-        mi.timestamp = ts;
     } else if (has_nb10) {
         mi.pdb_sig = pdb_sig;
         mi.pdb_age = pdb_age;
-        mi.timestamp = ts;
     }
     if (mi.slm_flags & 4 /* SLMFLAG_NO_SYMBOLS */) {
         mi.sym_type = 0 /* SymNone */;
         return;
     }
-    mi.timestamp = ts;
     std::string target_pdb = !pdb_name.empty() ? file_of_path(pdb_name) : (base_name(mi.loaded_image.c_str()) + ".pdb");
     std::string img_ext;
     {
