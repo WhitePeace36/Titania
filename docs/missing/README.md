@@ -1,6 +1,6 @@
 # What Titania still lacks for Windows parity
 
-Generated on Titania 770a5c5b3 against Windows' export lists (Wine's spec files, commented entries included), the COM/WinRT classes Wine registers, and the COM interfaces of Microsoft's headers for the APIs in the P1/P2 files. A function counts as implemented when the loader finds it and its body does real work; stubs that ignore their arguments and return a fixed value are listed as work.
+Generated on Titania 33710e22e against Windows' export lists (Wine's spec files, commented entries included), the COM/WinRT classes Wine registers, and the COM interfaces of Microsoft's headers for the APIs in the P1/P2 files. A function counts as implemented when the loader finds it and its body does real work; stubs that ignore their arguments and return a fixed value are listed as work.
 
 ## Priorities
 
@@ -23,7 +23,7 @@ Generated on Titania 770a5c5b3 against Windows' export lists (Wine's spec files,
 
 | File | Functions missing | Stubs | Interfaces | Classes | Other tasks |
 |---|---:|---:|---:|---:|---:|
-| [P1 Gaming: graphics](p1-1-graphics.md) | 57 | 0 | 0 | 0 | 2 |
+| [P1 Gaming: graphics](p1-1-graphics.md) | 1 | 0 | 0 | 0 | 2 |
 | [P1 Gaming: audio](p1-2-audio.md) | 0 | 0 | 0 | 0 | 0 |
 | [P1 Gaming: input devices](p1-3-input.md) | 0 | 0 | 0 | 0 | 0 |
 | [P1 Gaming: video playback and cutscenes](p1-4-video.md) | 0 | 0 | 0 | 0 | 1 |
@@ -32,17 +32,17 @@ Generated on Titania 770a5c5b3 against Windows' export lists (Wine's spec files,
 | [P1 Gaming: .NET, XNA and managed games](p1-7-dotnet.md) | 2 | 0 | 0 | 0 | 3 |
 | [P1 Gaming: core functions games call, and stubs that report success](p1-8-game-core.md) | 0 | 2 | 0 | 0 | 18 |
 | [P2 Launchers: UI, 2D rendering, accessibility and shell objects](p2-1-launcher-ui.md) | 0 | 2 | 0 | 0 | 1 |
-| [P2 Launchers: embedded browser, XML and WinRT](p2-2-launcher-web.md) | 99 | 1 | 0 | 0 | 0 |
-| [P2 Launchers: installers, updaters, services and crash reporting](p2-3-install-update.md) | 29 | 2 | 0 | 0 | 0 |
-| [P2 Launchers: sign-in, credentials and network security](p2-4-accounts-security.md) | 195 | 10 | 0 | 0 | 0 |
+| [P2 Launchers: embedded browser, XML and WinRT](p2-2-launcher-web.md) | 98 | 1 | 0 | 0 | 0 |
+| [P2 Launchers: installers, updaters, services and crash reporting](p2-3-install-update.md) | 4 | 2 | 0 | 0 | 0 |
+| [P2 Launchers: sign-in, credentials and network security](p2-4-accounts-security.md) | 0 | 10 | 0 | 0 | 0 |
 | [P3 Core Windows: kernel32, kernelbase, ntdll and system information](p3-1-kernel.md) | 0 | 0 | 0 | 0 | 0 |
 | [P3 Core Windows: user32, gdi32 and common controls](p3-2-win32-ui.md) | 4 | 2 | 0 | 0 | 0 |
-| [P3 Core Windows: COM, OLE, automation and RPC](p3-3-com.md) | 36 | 0 | 0 | 0 | 0 |
+| [P3 Core Windows: COM, OLE, automation and RPC](p3-3-com.md) | 22 | 0 | 0 | 0 | 0 |
 | [P3 Core Windows: shell and path functions](p3-4-shell.md) | 46 | 0 | 0 | 0 | 0 |
 | [P3 Core Windows: security, registry and crypto (advapi32, crypt32, bcrypt)](p3-5-security.md) | 0 | 0 | 0 | 0 | 0 |
 | [P3 Core Windows: C runtime of the OS (ucrtbase, msvcrt)](p3-6-crt.md) | 0 | 0 | 0 | 0 | 0 |
-| [P4 Everything else](p4-other.md) | 2007 | 8 | 0 | 0 | 0 |
-| **Total** | 2476 | 29 | 0 | 0 | 31 |
+| [P4 Everything else](p4-other.md) | 2007 | 9 | 0 | 0 | 0 |
+| **Total** | 2185 | 30 | 0 | 0 | 31 |
 
 ## Reading an item
 
