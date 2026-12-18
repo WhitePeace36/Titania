@@ -188,6 +188,14 @@ static void test_scrollbar(void)
     memset(&g, 0, sizeof g); g.cbSize = sizeof g; g.fMask = SIF_ALL;
     CHECK(GetScrollInfo(sbc, SB_CTL, &g) && g.nMin == -10 && g.nMax == 2147483647 && g.nPage == 10 && g.nPos == 50);
 
+    /* 3b. Full signed 32-bit range INT_MIN..INT_MAX thumb layout uses rounded 64-bit math */
+    si.cbSize = sizeof si; si.fMask = SIF_ALL;
+    si.nMin = (-2147483647 - 1); si.nMax = 2147483647; si.nPage = 0x80000000u; si.nPos = 0;
+    CHECK(SetScrollInfo(sbc, SB_CTL, &si, FALSE) == 0);
+    SCROLLBARINFO sbi;
+    memset(&sbi, 0, sizeof sbi); sbi.cbSize = sizeof sbi;
+    CHECK(GetScrollBarInfo(sbc, OBJID_CLIENT, &sbi) && sbi.xyThumbBottom > sbi.xyThumbTop);
+
     /* 4. GetScrollRange(SB_BOTH) fails with ERROR_INVALID_PARAMETER and leaves outputs untouched */
     int mn = 7, mx = 7;
     SetLastError(0);

@@ -96,6 +96,23 @@ sb_info *info_of(HWND h, int bar, bool alloc)   /* sb_lock held */
 }
 int max_pos(const sb_info &s) { int64_t hi = (int64_t)s.max - (s.page > 1 ? (int64_t)s.page - 1 : 0); return hi < s.min ? s.min : (int)hi; }
 bool scrollable(const sb_info &s) { return (int64_t)s.min < (int64_t)s.max - (s.page > 1 ? (int64_t)s.page - 1 : 0); }
+/* 64-bit rounded MulDiv for full 32-bit scrollbar ranges (INT_MIN..INT_MAX) without 32-bit overflow or truncation */
+int64_t muldiv64(int64_t a, int64_t b, int64_t c)
+{
+    if (c <= 0) return 0;
+    bool neg = (a < 0) != (b < 0);
+    uint64_t ua = a < 0 ? (uint64_t)(-(a + 1)) + 1 : (uint64_t)a;
+    uint64_t ub = b < 0 ? (uint64_t)(-(b + 1)) + 1 : (uint64_t)b;
+    uint64_t uc = (uint64_t)c;
+    uint64_t q = (ua / uc) * ub, rem = ua % uc;
+    q += (ub / uc) * rem;
+    uint64_t r2 = ub % uc;
+    uint64_t frac = (r2 == 0 || rem <= (UINT64_MAX - uc / 2) / r2)
+        ? (rem * r2 + uc / 2) / uc
+        : (uint64_t)(((long double)rem * (long double)r2 + (long double)(uc / 2)) / (long double)uc);
+    uint64_t res = q + frac;
+    return neg ? (int64_t)(0ULL - res) : (int64_t)res;
+}
 
 /* geometry of a bar in its rectangle: arrows, thumb (0 length: none) */
 struct geom { RECT r; bool vert; int len, arrow, thumb_pos, thumb_len; };
@@ -112,12 +129,12 @@ geom layout(const sb_info &s, const RECT &r, bool vert, bool enabled)
     int64_t range = (int64_t)max_pos(s) - (int64_t)s.min;
     if (!enabled || (s.flags & ESB_DISABLE_BOTH) == ESB_DISABLE_BOTH || range <= 0 || shaft < 8) return g;
     int64_t span = (int64_t)s.max - (int64_t)s.min + 1;
-    int tl = s.page ? (int)((int64_t)shaft * (int64_t)s.page / span) : metric(vert ? 9 /* SM_CYVTHUMB */ : 10 /* SM_CXHTHUMB */);
+    int tl = s.page ? (int)muldiv64(shaft, (int64_t)s.page, span) : metric(vert ? 9 /* SM_CYVTHUMB */ : 10 /* SM_CXHTHUMB */);
     if (tl < 8) tl = 8;
     if (tl > shaft) return g;   /* no room to move: no thumb */
     g.thumb_len = tl;
     int p = s.pos < s.min ? s.min : s.pos > max_pos(s) ? max_pos(s) : s.pos;
-    g.thumb_pos = g.arrow + (int)((int64_t)(shaft - tl) * ((int64_t)p - (int64_t)s.min) / range);
+    g.thumb_pos = g.arrow + (int)muldiv64(shaft - tl, (int64_t)p - (int64_t)s.min, range);
     return g;
 }
 int hit_test(const geom &g, POINT pt)
@@ -136,7 +153,7 @@ int thumb_val(const sb_info &s, const geom &g, int thumb_pos)
     int shaft = g.len - 2 * g.arrow, room = shaft - g.thumb_len;
     int64_t range = (int64_t)max_pos(s) - (int64_t)s.min;
     if (room <= 0) return s.min;
-    int64_t v = (int64_t)s.min + ((int64_t)(thumb_pos - g.arrow) * range) / room;
+    int64_t v = (int64_t)s.min + muldiv64((int64_t)(thumb_pos - g.arrow), range, room);
     int hi = max_pos(s);
     return v < s.min ? s.min : v > hi ? hi : (int)v;
 }
@@ -194,7 +211,7 @@ void draw(HWND h, HDC dc, int bar)
     if (tracked && track.hit == HIT_THUMB) {   /* the thumb follows the drag */
         int64_t range = (int64_t)max_pos(s) - (int64_t)s.min;
         int room = (b - a) - ge.thumb_len;
-        tp = a + (range > 0 ? (int)((int64_t)room * ((int64_t)track.val - (int64_t)s.min) / range) : 0);
+        tp = a + (range > 0 ? (int)muldiv64(room, (int64_t)track.val - (int64_t)s.min, range) : 0);
     }
     HANDLE shaft = sysbrush(COLOR_SCROLLBAR), dark = sysbrush(COLOR_3DDKSHADOW);
     g.fill(part_rect(ge, a, tp), tracked && track.pressed && track.hit == HIT_TOP_RECT ? dark : shaft);
