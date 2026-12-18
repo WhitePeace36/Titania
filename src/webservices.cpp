@@ -458,7 +458,11 @@ void WINAPI WsFreeHeap(WS_HEAP *heap) {
 HRESULT WINAPI WsResetHeap(WS_HEAP *heap, WS_ERROR *error) {
     if (!valid_heap(heap)) return E_INVALIDARG;
     pthread_mutex_lock(&heap->lock);
+    SIZE_T retained = (heap->trimSize > 0 && heap->actualSize > 0)
+                          ? std::min(heap->actualSize, heap->trimSize)
+                          : 0;
     heap_clear_locked(heap);
+    heap->actualSize = retained;
     pthread_mutex_unlock(&heap->lock);
     return S_OK;
 }

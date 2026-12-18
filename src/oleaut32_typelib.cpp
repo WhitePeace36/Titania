@@ -2064,6 +2064,62 @@ HRESULT file_bytes(const WCHAR *path, int res, std::vector<uint8_t> &d)
 }
 }
 
+namespace {
+struct ActiveCtlEntry {
+    std::basic_string<WCHAR> key;
+    ITypeLib *tl;
+    bool (*try_addref)(void *);
+    void *ctx;
+};
+std::vector<ActiveCtlEntry> g_active_ctls;
+
+std::basic_string<WCHAR> ctl_norm_path_key(const WCHAR *path)
+{
+    WCHAR full[1024];
+    DWORD k = 0;
+    if (path && path[0]) {
+        auto gfp = fn<DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **)>("kernel32", "GetFullPathNameW");
+        if (gfp) k = gfp(path, 1024, full, nullptr);
+    }
+    const WCHAR *use = (k > 0 && k < 1024) ? full : (path ? path : (const WCHAR *)u"");
+    std::basic_string<WCHAR> key;
+    for (const WCHAR *c = use; *c; c++)
+        key.push_back(*c >= 'a' && *c <= 'z' ? (WCHAR)(*c - 32) : *c);
+    key.push_back('\\');
+    key.push_back((WCHAR)1);
+    return key;
+}
+}
+
+void tt_typelib_ctl_register(const WCHAR *path, ITypeLib *tl, bool (*try_addref)(void *), void *ctx)
+{
+    if (!path || !path[0] || !tl || !try_addref || !ctx) return;
+    std::basic_string<WCHAR> key = ctl_norm_path_key(path);
+    tt::ScopedLock l(cache_lock);
+    g_active_ctls.push_back({ std::move(key), tl, try_addref, ctx });
+}
+
+void tt_typelib_ctl_unregister(void *ctx)
+{
+    if (!ctx) return;
+    tt::ScopedLock l(cache_lock);
+    for (auto it = g_active_ctls.begin(); it != g_active_ctls.end(); ++it) {
+        if (it->ctx == ctx) { g_active_ctls.erase(it); return; }
+    }
+}
+
+bool tt_typelib_disk_path_loaded(const WCHAR *path)
+{
+    if (!path || !path[0]) return false;
+    std::basic_string<WCHAR> key = ctl_norm_path_key(path);
+    tt::ScopedLock l(cache_lock);
+    for (TypeLibImpl *c = cache_head; c; c = c->next) {
+        if (c->key == key && __atomic_load_n(&c->refs, __ATOMIC_ACQUIRE) > 0)
+            return true;
+    }
+    return false;
+}
+
 HRESULT register_typelib(ITypeLib *tl, const WCHAR *path, const WCHAR *helpdir, bool user);
 static bool per_user_registration;
 
@@ -2073,6 +2129,25 @@ HRESULT tt_load_typelib(const WCHAR *file, DWORD regkind, ITypeLib **out)
     *out = nullptr;
     size_t n = tt_wcslen(file);
     if (!n || n >= 1024) return TYPE_E_CANTLOADLIBRARY;
+    {
+        std::basic_string<WCHAR> ckey = ctl_norm_path_key(file);
+        ITypeLib *live_ctl = nullptr;
+        {
+            tt::ScopedLock l(cache_lock);
+            for (size_t i = g_active_ctls.size(); i > 0; i--) {
+                auto &e = g_active_ctls[i - 1];
+                if (e.key == ckey && e.try_addref(e.ctx)) { live_ctl = e.tl; break; }
+            }
+        }
+        if (live_ctl) {
+            if (regkind == REGKIND_REGISTER || (regkind == REGKIND_DEFAULT && !full_path(file))) {
+                HRESULT rhr = register_typelib(live_ctl, file, nullptr, per_user_registration);
+                if (rhr < 0) { live_ctl->Release(); return rhr; }
+            }
+            *out = live_ctl;
+            return S_OK;
+        }
+    }
     WCHAR name[1024], full[1024];
     memcpy(name, file, (n + 1) * sizeof(WCHAR));
     int res = 1;

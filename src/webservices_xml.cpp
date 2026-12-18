@@ -1889,6 +1889,7 @@ struct WS_XML_READER {
     /* Input state */
     bool hasInput = false;
     bool inputFromBuffer = false;
+    bool faulted = false;
     WS_XML_BUFFER *attachedBuffer = nullptr; /* non-owning */
     XmlNode *ownedBof = nullptr;             /* owned parsed tree for buffer/stream input */
     XmlNode *ownedEof = nullptr;
@@ -2097,6 +2098,17 @@ static HRESULT reader_parse_raw_bytes(WS_XML_READER *r) {
     if (!r->ownedBof || !r->ownedEof) return E_OUTOFMEMORY;
 
     if (r->rawInputBytes.empty()) {
+        if ((r->encodingType == WS_XML_READER_ENCODING_TYPE_TEXT ||
+             r->encodingType == WS_XML_READER_ENCODING_TYPE_BINARY ||
+             r->encodingType == WS_XML_READER_ENCODING_TYPE_MTOM) &&
+            !r->allowFragment) {
+            XmlNode *en = xmlnode_create(WS_XML_NODE_TYPE_TEXT);
+            if (!en) return E_OUTOFMEMORY;
+            en->implicitEndElement = true;
+            en->typedText.i32.value = (int32_t)WS_E_INVALID_FORMAT;
+            xmlnode_sync_pub(en);
+            xmlnode_append_child(r->ownedBof, en);
+        }
         r->curNode = r->ownedBof;
         r->atEndElement = false;
         return S_OK;
@@ -2325,6 +2337,7 @@ HRESULT WINAPI WsSetInput(WS_XML_READER *reader, const WS_XML_READER_ENCODING *e
 
     reader->hasInput = false;
     reader->inputFromBuffer = false;
+    reader->faulted = false;
     reader->attachedBuffer = nullptr;
     reader->streamReadCb = nullptr;
     reader->streamReadState = nullptr;
@@ -2402,6 +2415,7 @@ HRESULT WINAPI WsSetInputToBuffer(WS_XML_READER *reader, WS_XML_BUFFER *buffer,
     if (FAILED(hr)) return hr;
     reader->hasInput = true;
     reader->inputFromBuffer = true;
+    reader->faulted = false;
     reader->attachedBuffer = buffer;
     reader->streamReadCb = nullptr;
     reader->streamEof = true;
@@ -2510,14 +2524,16 @@ HRESULT WINAPI WsSetReaderPosition(WS_XML_READER *reader, const WS_XML_NODE_POSI
     return S_OK;
 }
 
-static HRESULT reader_check_deferred_error(WS_XML_READER *r, XmlNode *node, bool atEnd) {
+static HRESULT reader_check_deferred_error(WS_XML_READER *r, XmlNode *prevNode, bool prevAtEnd,
+                                           XmlNode *node, bool atEnd) {
     if (node && node->implicitEndElement &&
         (atEnd || node->pub.base.nodeType != WS_XML_NODE_TYPE_ELEMENT)) {
         HRESULT err = node->typedText.i32.value
                           ? (HRESULT)node->typedText.i32.value
                           : WS_E_INVALID_FORMAT;
-        r->curNode = reader_eof(r);
-        r->atEndElement = false;
+        r->curNode = prevNode;
+        r->atEndElement = prevAtEnd;
+        r->faulted = true;
         return err;
     }
     return S_OK;
@@ -2526,6 +2542,7 @@ static HRESULT reader_check_deferred_error(WS_XML_READER *r, XmlNode *node, bool
 HRESULT WINAPI WsReadNode(WS_XML_READER *reader, WS_ERROR *error) {
     if (!valid_reader(reader)) return E_INVALIDARG;
     if (!reader->hasInput) return WS_E_INVALID_OPERATION;
+    if (reader->faulted) return WS_E_OBJECT_FAULTED;
     if (reader->streamReadCb && !reader->streamEof) {
         HRESULT hr = reader_ensure_stream_loaded(reader, error);
         if (FAILED(hr)) return hr;
@@ -2535,8 +2552,10 @@ HRESULT WINAPI WsReadNode(WS_XML_READER *reader, WS_ERROR *error) {
         return S_OK;
     }
     reader_reset_read_offsets(reader);
+    XmlNode *prevNode = reader->curNode;
+    bool prevAtEnd = reader->atEndElement;
     reader_step_next(reader);
-    HRESULT derr = reader_check_deferred_error(reader, reader->curNode, reader->atEndElement);
+    HRESULT derr = reader_check_deferred_error(reader, prevNode, prevAtEnd, reader->curNode, reader->atEndElement);
     if (FAILED(derr)) return derr;
     return reader_canon_current(reader, error);
 }
@@ -2556,6 +2575,7 @@ HRESULT WINAPI WsMoveReader(WS_XML_READER *reader, WS_MOVE_TO moveTo, BOOL *foun
     if (!valid_reader(reader)) return E_INVALIDARG;
     if (found && !probe_write_t(found)) return E_INVALIDARG;
     if (!reader->inputFromBuffer) return WS_E_INVALID_OPERATION;
+    if (reader->faulted) return WS_E_OBJECT_FAULTED;
     if (reader->inAttribute) return WS_E_INVALID_OPERATION;
 
     XmlNode *bof = reader_bof(reader);
@@ -2656,7 +2676,7 @@ HRESULT WINAPI WsMoveReader(WS_XML_READER *reader, WS_MOVE_TO moveTo, BOOL *foun
             return E_INVALIDARG;
     }
 
-    HRESULT derr = reader_check_deferred_error(reader, target, targetEnd);
+    HRESULT derr = reader_check_deferred_error(reader, reader->curNode, reader->atEndElement, target, targetEnd);
     if (FAILED(derr)) return derr;
 
     reader->curNode = target;
@@ -2726,20 +2746,26 @@ static HRESULT reader_skip_trivia(WS_XML_READER *r, WS_ERROR *error) {
 HRESULT WINAPI WsReadStartElement(WS_XML_READER *reader, WS_ERROR *error) {
     if (!valid_reader(reader)) return E_INVALIDARG;
     if (!reader->hasInput || reader->inAttribute) return WS_E_INVALID_OPERATION;
+    if (reader->faulted) return WS_E_OBJECT_FAULTED;
     HRESULT hr = reader_skip_trivia(reader, error);
     if (FAILED(hr)) return hr;
-    if (!reader->curNode || reader->atEndElement || reader->curNode->pub.base.nodeType != WS_XML_NODE_TYPE_ELEMENT)
+    if (!reader->curNode || reader->atEndElement || reader->curNode->pub.base.nodeType != WS_XML_NODE_TYPE_ELEMENT) {
+        reader->faulted = true;
         return WS_E_INVALID_FORMAT;
+    }
     return WsReadNode(reader, error);
 }
 
 HRESULT WINAPI WsReadEndElement(WS_XML_READER *reader, WS_ERROR *error) {
     if (!valid_reader(reader)) return E_INVALIDARG;
     if (!reader->hasInput || reader->inAttribute) return WS_E_INVALID_OPERATION;
+    if (reader->faulted) return WS_E_OBJECT_FAULTED;
     HRESULT hr = reader_skip_trivia(reader, error);
     if (FAILED(hr)) return hr;
-    if (!reader->curNode || !reader->atEndElement || reader->curNode->implicitEndElement)
+    if (!reader->curNode || !reader->atEndElement || reader->curNode->implicitEndElement) {
+        reader->faulted = true;
         return WS_E_INVALID_FORMAT;
+    }
     return WsReadNode(reader, error);
 }
 
@@ -2750,6 +2776,7 @@ HRESULT WINAPI WsReadToStartElement(WS_XML_READER *reader, const WS_XML_STRING *
     if (ns && !probe_xml_string(ns)) return E_INVALIDARG;
     if (found && !probe_write_t(found)) return E_INVALIDARG;
     if (!reader->hasInput || reader->inAttribute) return WS_E_INVALID_OPERATION;
+    if (reader->faulted) return WS_E_OBJECT_FAULTED;
 
     HRESULT hr = reader_skip_trivia(reader, error);
     if (FAILED(hr)) return hr;

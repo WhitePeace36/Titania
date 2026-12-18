@@ -1665,10 +1665,14 @@ static HRESULT apply_channel_properties(WS_CHANNEL *ch, const WS_CHANNEL_PROPERT
         const auto &p = props[i];
         if (!p.value || !probe_read(p.value, p.valueSize)) return E_INVALIDARG;
         switch (p.id) {
-            case WS_CHANNEL_PROPERTY_MAX_BUFFERED_MESSAGE_SIZE:
+            case WS_CHANNEL_PROPERTY_MAX_BUFFERED_MESSAGE_SIZE: {
                 if (p.valueSize != sizeof(ULONG)) return E_INVALIDARG;
-                memcpy(&ch->maxBufferedMsgSize, p.value, sizeof(ULONG));
+                ULONG v = 0;
+                memcpy(&v, p.value, sizeof(ULONG));
+                if (v == 0) return E_INVALIDARG;
+                ch->maxBufferedMsgSize = v;
                 break;
+            }
             case WS_CHANNEL_PROPERTY_MAX_STREAMED_MESSAGE_SIZE:
                 if (p.valueSize != sizeof(ULONG)) return E_INVALIDARG;
                 memcpy(&ch->maxStreamedMsgSize, p.value, sizeof(ULONG));
@@ -1769,6 +1773,25 @@ HRESULT WINAPI WsCreateChannel(WS_CHANNEL_TYPE channelType, WS_CHANNEL_BINDING c
     if (!probe_write_t(channel)) return E_INVALIDARG;
     *channel = nullptr;
     if (channelBinding > WS_NAMEDPIPE_CHANNEL_BINDING) return E_INVALIDARG;
+    bool validPair = false;
+    switch (channelBinding) {
+        case WS_HTTP_CHANNEL_BINDING:
+            validPair = (channelType == WS_CHANNEL_TYPE_REQUEST || channelType == WS_CHANNEL_TYPE_REPLY);
+            break;
+        case WS_TCP_CHANNEL_BINDING:
+        case WS_NAMEDPIPE_CHANNEL_BINDING:
+            validPair = (channelType == WS_CHANNEL_TYPE_DUPLEX_SESSION);
+            break;
+        case WS_UDP_CHANNEL_BINDING:
+            validPair = (channelType == WS_CHANNEL_TYPE_DUPLEX);
+            break;
+        case WS_CUSTOM_CHANNEL_BINDING:
+            validPair = (channelType != 0);
+            break;
+        default:
+            break;
+    }
+    if (!validPair) return E_INVALIDARG;
 
     WS_CHANNEL *ch = new (std::nothrow) WS_CHANNEL();
     if (!ch) return E_OUTOFMEMORY;

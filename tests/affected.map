@@ -3498,3 +3498,12 @@ src/winrt.cpp             ^(comrt|winrt_classes_closure_488|wave_1137_winrs_winr
 src/mfplat.cpp            ^(mfplat|propsys|wave_1137_winrs_winrt_hstring)\b
 src/xmllite.cpp           ^(p2_web_436|msxml|wave_1137_winrs_winrt_hstring)\b
 src/winrt_classes_ext.cpp ^(winrt_classes_closure_488|comrt|wave_1137_winrs_winrt_hstring)\b
+# wave_1139: Sweep93 Win11 26100 oracle parity (esent, mscms, ole_typelib, webservices)
+tests/wave_1139_sweep93_esent_mscms_tlb_ws.c ^wave_1139_sweep93_esent_mscms_tlb_ws\b
+src/esent.cpp             ^(esent|p3_kernel_sat_445|eat_sparse_p3_470|wave_1139_sweep93_esent_mscms_tlb_ws)\b
+src/mscms.cpp             ^(p3_kernel_sat_445|wave_1139_sweep93_esent_mscms_tlb_ws)\b
+src/oleaut32_typelib.cpp  ^(typelib|oleaut32|wave_1131_fuzz_parser_fixes|wave_1139_sweep93_esent_mscms_tlb_ws)\b
+src/oleaut32_ext.cpp      ^(typelib|oleaut32|wave_887|wave_1139_sweep93_esent_mscms_tlb_ws)\b
+src/webservices.cpp       ^(webservices|wave_1139_sweep93_esent_mscms_tlb_ws)\b
+src/webservices_channel.cpp ^(webservices|wave_1139_sweep93_esent_mscms_tlb_ws)\b
+src/webservices_xml.cpp   ^(webservices|wave_1139_sweep93_esent_mscms_tlb_ws)\b

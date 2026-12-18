@@ -953,6 +953,19 @@ void color_to_xyz(const ColorSpaceModel &m, const COLOR_ &c, DWORD type, double 
         xyz[1] = c.XYZ.Y / 32768.0;
         xyz[2] = c.XYZ.Z / 32768.0;
         break;
+    case COLOR_Yxy_: {
+        double Y = c.Yxy.Y / 65535.0;
+        double x = c.Yxy.x / 65535.0;
+        double y = c.Yxy.y / 65535.0;
+        if (y > 1e-6) {
+            xyz[0] = (x * Y) / y;
+            xyz[1] = Y;
+            xyz[2] = ((1.0 - x - y) * Y) / y;
+        } else {
+            xyz[0] = xyz[1] = xyz[2] = 0.0;
+        }
+        break;
+    }
     case COLOR_Lab_: {
         double L = c.Lab.L / 655.35;
         double a = (c.Lab.a / 256.0) - 128.0;
@@ -984,6 +997,15 @@ void xyz_to_color(const ColorSpaceModel &m, const double xyz[3], DWORD type, COL
         c.XYZ.Y = (WORD)std::clamp<int>((int)llround(xyz[1] * 32768.0), 0, 65535);
         c.XYZ.Z = (WORD)std::clamp<int>((int)llround(xyz[2] * 32768.0), 0, 65535);
         break;
+    case COLOR_Yxy_: {
+        double sum = xyz[0] + xyz[1] + xyz[2];
+        double x = sum > 1e-6 ? xyz[0] / sum : 0.0;
+        double y = sum > 1e-6 ? xyz[1] / sum : 0.0;
+        c.Yxy.Y = (WORD)std::clamp<int>((int)llround(xyz[1] * 65535.0), 0, 65535);
+        c.Yxy.x = (WORD)std::clamp<int>((int)llround(x * 65535.0), 0, 65535);
+        c.Yxy.y = (WORD)std::clamp<int>((int)llround(y * 65535.0), 0, 65535);
+        break;
+    }
     case COLOR_Lab_: {
         double L, a, b;
         xyz_to_lab(xyz, L, a, b);
@@ -1025,6 +1047,20 @@ DWORD bm_bytes_per_pixel(DWORD fmt)
     case BM_RGBTRIPLETS_: case BM_BGRTRIPLETS_: case BM_XYZTRIPLETS_: case BM_LabTRIPLETS_: return 3;
     case BM_xRGBQUADS_: case BM_xBGRQUADS_: case BM_CMYKQUADS_: case BM_10b_RGB_: return 4;
     case BM_16b_RGB_: return 6;
+    default: return 0;
+    }
+}
+
+DWORD bm_color_space(DWORD fmt)
+{
+    switch (fmt) {
+    case BM_GRAY_: case BM_16b_GRAY_: return ICC_SPACE_GRAY;
+    case BM_CMYKQUADS_: return ICC_SPACE_CMYK;
+    case BM_XYZTRIPLETS_: return ICC_SPACE_XYZ;
+    case BM_LabTRIPLETS_: return ICC_SPACE_LAB;
+    case BM_x555RGB_: case BM_565RGB_: case BM_RGBTRIPLETS_: case BM_BGRTRIPLETS_:
+    case BM_xRGBQUADS_: case BM_xBGRQUADS_: case BM_10b_RGB_: case BM_16b_RGB_:
+        return ICC_SPACE_RGB;
     default: return 0;
     }
 }
@@ -1272,6 +1308,12 @@ static WINAPI HANDLE tt_OpenColorProfileW(const PROFILE_ *pr, DWORD access, DWOR
             return nullptr;
         }
         p->data.assign((const BYTE *)pr->pProfileData, (const BYTE *)pr->pProfileData + pr->cbDataSize);
+        if ((pr->cbDataSize > 0 || p->access == PROFILE_READ_) &&
+            (p->data.size() < 128 || memcmp(p->data.data() + 36, "acsp", 4) != 0)) {
+            delete p;
+            tt_set_last_error(2011 /* ERROR_INVALID_PROFILE */);
+            return nullptr;
+        }
     } else if (pr->dwType == PROFILE_FILENAME_) {
         std::u16string name((const char16_t *)pr->pProfileData);
         if (name.find(u'\\') == std::u16string::npos && name.find(u'/') == std::u16string::npos)
@@ -1465,7 +1507,7 @@ static WINAPI BOOL tt_GetColorProfileElement(HANDLE h, DWORD tag, DWORD offset, 
     IccTagEntry e;
     bool is_ref = false;
     if (!find_icc_tag(p->data, tag, e, &is_ref)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        tt_set_last_error(2012 /* ERROR_TAG_NOT_FOUND */);
         return FALSE;
     }
     if (ref) *ref = is_ref ? TRUE : FALSE;
@@ -1475,7 +1517,7 @@ static WINAPI BOOL tt_GetColorProfileElement(HANDLE h, DWORD tag, DWORD offset, 
     }
     DWORD avail = e.size - offset;
     if (!buf) {
-        *size = avail;
+        *size = e.size;
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
@@ -2294,7 +2336,8 @@ static WINAPI BOOL tt_CreateProfileFromLogColorSpaceW(LOGCOLORSPACEW_ *lcs, BYTE
     }
     *profile_buf = nullptr;
     if (!lcs || !tt_mem_readable(lcs, sizeof(*lcs)) ||
-        lcs->lcsSignature != 0x50534F43u || lcs->lcsVersion != 0x400u || lcs->lcsSize < sizeof(*lcs)) {
+        lcs->lcsSignature != 0x50534F43u || lcs->lcsVersion != 0x400u || lcs->lcsSize < sizeof(*lcs) ||
+        lcs->lcsCSType != (LONG)LCS_CALIBRATED_RGB_) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -2314,7 +2357,8 @@ static WINAPI BOOL tt_CreateProfileFromLogColorSpaceA(LOGCOLORSPACEA_ *lcs, BYTE
     }
     *profile_buf = nullptr;
     if (!lcs || !tt_mem_readable(lcs, sizeof(*lcs)) ||
-        lcs->lcsSignature != 0x50534F43u || lcs->lcsVersion != 0x400u || lcs->lcsSize < sizeof(*lcs)) {
+        lcs->lcsSignature != 0x50534F43u || lcs->lcsVersion != 0x400u || lcs->lcsSize < sizeof(*lcs) ||
+        lcs->lcsCSType != (LONG)LCS_CALIBRATED_RGB_) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -2362,13 +2406,15 @@ static WINAPI BOOL tt_CreateDeviceLinkProfile(HANDLE *profiles, DWORD nprofiles,
 
 static WINAPI HANDLE tt_CreateColorTransformW(LOGCOLORSPACEW_ *lcs, HANDLE dest_profile, HANDLE target_profile, DWORD flags)
 {
-    (void)target_profile; (void)flags;
-    if (!lcs || !tt_mem_readable(lcs, sizeof(*lcs)) || !dest_profile) {
+    (void)flags;
+    if (!lcs || !tt_mem_readable(lcs, sizeof(*lcs)) || !dest_profile ||
+        lcs->lcsSignature != 0x50534F43u || lcs->lcsVersion != 0x400u || lcs->lcsSize < sizeof(*lcs)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
     ProfileObj *dp = get_profile(dest_profile);
     if (!dp) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
+    if (target_profile && !get_profile(target_profile)) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
     auto *t = new (std::nothrow) TransformObj();
     if (!t) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     t->cmm_id = current_selected_cmm();
@@ -2380,13 +2426,15 @@ static WINAPI HANDLE tt_CreateColorTransformW(LOGCOLORSPACEW_ *lcs, HANDLE dest_
 
 static WINAPI HANDLE tt_CreateColorTransformA(LOGCOLORSPACEA_ *lcs, HANDLE dest_profile, HANDLE target_profile, DWORD flags)
 {
-    (void)target_profile; (void)flags;
-    if (!lcs || !tt_mem_readable(lcs, sizeof(*lcs)) || !dest_profile) {
+    (void)flags;
+    if (!lcs || !tt_mem_readable(lcs, sizeof(*lcs)) || !dest_profile ||
+        lcs->lcsSignature != 0x50534F43u || lcs->lcsVersion != 0x400u || lcs->lcsSize < sizeof(*lcs)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
     ProfileObj *dp = get_profile(dest_profile);
     if (!dp) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
+    if (target_profile && !get_profile(target_profile)) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
     auto *t = new (std::nothrow) TransformObj();
     if (!t) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     t->cmm_id = current_selected_cmm();
@@ -2477,6 +2525,10 @@ static WINAPI BOOL tt_TranslateBitmapBits(HANDLE h, void *src_bits, DWORD in_fmt
     if (!ibpp || !obpp) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     TransformObj *t = get_transform(h);
     if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (bm_color_space(in_fmt) != t->src.data_space || bm_color_space(out_fmt) != t->dst.data_space) {
+        tt_set_last_error(2021 /* ERROR_TRANSFORM_NOT_SUPPORTED */);
+        return FALSE;
+    }
     uint64_t in_row = (uint64_t)width * ibpp;
     uint64_t out_row = (uint64_t)width * obpp;
     uint64_t istr64 = in_stride  ? (uint64_t)in_stride  : ((in_row + 3ull) & ~3ull);
