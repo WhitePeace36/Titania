@@ -3390,3 +3390,7 @@ src/kernel32_vm.cpp       ^wave_1127_memfd_exec_shortread_siblings\b
 src/kernel32_p3_ext.cpp   ^wave_1127_memfd_exec_shortread_siblings\b
 src/mapi32.cpp            ^wave_1127_memfd_exec_shortread_siblings\b
 src/redist_dotnet.cpp     ^wave_1127_memfd_exec_shortread_siblings\b
+# wave_1129: CI -Werror fixes (iphlpapi ParseNetworkString + actctx FindActCtxSectionStringW)
+tests/wave_1129_ci_werror_iphlpapi_actctx.c ^wave_1129_ci_werror_iphlpapi_actctx\b
+src/iphlpapi.cpp          ^(iphlpapi|wave_1129_ci_werror_iphlpapi_actctx)\b
+src/actctx.cpp            ^(sxs|compat|wave_1129_ci_werror_iphlpapi_actctx)\b

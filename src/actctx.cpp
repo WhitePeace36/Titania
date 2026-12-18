@@ -2331,6 +2331,7 @@ static WINAPI BOOL tt_FindActCtxSectionStringW(DWORD flags, const void *ext, ULO
     if (!str) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     size_t slen = 0;
     if (!tt_safe_strnlen(str, sizeof(WCHAR), 32768, &slen) || slen >= 32768) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    const size_t n = slen;
     if (!actctx_keyed_data_ok(flags, ext, data, &size)) return FALSE;
     if (ext || (id != 2 /* ACTIVATION_CONTEXT_SECTION_DLL_REDIRECTION */ &&
                 id != 3 /* ACTIVATION_CONTEXT_SECTION_WINDOW_CLASS_REDIRECTION */ &&
@@ -2338,9 +2339,9 @@ static WINAPI BOOL tt_FindActCtxSectionStringW(DWORD flags, const void *ext, ULO
         tt_set_last_error(id >= 1 && id <= 11 ? ERROR_SXS_KEY_NOT_FOUND : ERROR_SXS_SECTION_NOT_FOUND);
         return FALSE;
     }
-    std::vector<WCHAR> wbuf(slen + 1);
-    if (slen) memcpy(wbuf.data(), str, slen * sizeof(WCHAR));
-    wbuf[slen] = 0;
+    std::vector<WCHAR> wbuf(n + 1);
+    if (n) memcpy(wbuf.data(), str, n * sizeof(WCHAR));
+    wbuf[n] = 0;
     tt::U8 u(wbuf.data());
     std::string lname = lower(u.c_str());
     actctx *c = act_depth ? act_stack[act_depth - 1].ctx : nullptr, *owner = nullptr;
