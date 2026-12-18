@@ -21746,3 +21746,651 @@ Items that were ticked or listed earlier and that the measurement now finds impl
 - [x] `CreateStreamSenderOnFileHandle` · xpssvcs · ✅ verified on a63b4bf8f
 - [x] `CreateStreamSenderOnIStream` · xpssvcs · ✅ verified on a63b4bf8f
 - [x] `DDLogHelper` · xpssvcs · ✅ verified on a63b4bf8f
+- [x] `ID2D1AnalysisTransform` · Direct2D · ✅ verified on e8426f984
+- [x] `ID2D1ComputeInfo` · Direct2D · ✅ verified on e8426f984
+- [x] `ID2D1ComputeTransform` · Direct2D · ✅ verified on e8426f984
+- [x] `ID2D1Device7` · Direct2D · ✅ verified on e8426f984
+- [x] `ID2D1DeviceContext7` · Direct2D · ✅ verified on e8426f984
+- [x] `ID2D1DrawInfo` · Direct2D · ✅ verified on e8426f984
+- [x] `ID2D1DrawTransform` · Direct2D · ✅ verified on e8426f984
+- [x] `ID2D1Factory8` · Direct2D · ✅ verified on e8426f984
+- [x] `ID2D1GdiMetafile` · Direct2D · ✅ verified on e8426f984
+- [x] `ID2D1GdiMetafileSink` · Direct2D · ✅ verified on e8426f984
+- [x] `ID2D1GradientMesh` · Direct2D · ✅ verified on e8426f984
+- [x] `ID2D1PrintControl` · Direct2D · ✅ verified on e8426f984
+- [x] `ID2D1RenderInfo` · Direct2D · ✅ verified on e8426f984
+- [x] `ID2D1ResourceTexture` · Direct2D · ✅ verified on e8426f984
+- [x] `ID2D1SourceTransform` · Direct2D · ✅ verified on e8426f984
+- [x] `ID2D1SvgGlyphStyle` · Direct2D · ✅ verified on e8426f984
+- [x] `ID2D1Transform` · Direct2D · ✅ verified on e8426f984
+- [x] `IDCompositionAffineTransform2DEffect` · DirectComposition · ✅ verified on e8426f984
+- [x] `IDCompositionArithmeticCompositeEffect` · DirectComposition · ✅ verified on e8426f984
+- [x] `IDCompositionBlendEffect` · DirectComposition · ✅ verified on e8426f984
+- [x] `IDCompositionBrightnessEffect` · DirectComposition · ✅ verified on e8426f984
+- [x] `IDCompositionColorMatrixEffect` · DirectComposition · ✅ verified on e8426f984
+- [x] `IDCompositionCompositeEffect` · DirectComposition · ✅ verified on e8426f984
+- [x] `IDCompositionFilterEffect` · DirectComposition · ✅ verified on e8426f984
+- [x] `IDCompositionGaussianBlurEffect` · DirectComposition · ✅ verified on e8426f984
+- [x] `IDCompositionHueRotationEffect` · DirectComposition · ✅ verified on e8426f984
+- [x] `IDCompositionLinearTransferEffect` · DirectComposition · ✅ verified on e8426f984
+- [x] `IDCompositionSaturationEffect` · DirectComposition · ✅ verified on e8426f984
+- [x] `IDCompositionShadowEffect` · DirectComposition · ✅ verified on e8426f984
+- [x] `IDCompositionTableTransferEffect` · DirectComposition · ✅ verified on e8426f984
+- [x] `IDCompositionTurbulenceEffect` · DirectComposition · ✅ verified on e8426f984
+- [x] `IDWriteAsyncResult` · DirectWrite · ✅ verified on e8426f984
+- [x] `IDWriteBitmapRenderTarget2` · DirectWrite · ✅ verified on e8426f984
+- [x] `IDWriteBitmapRenderTarget3` · DirectWrite · ✅ verified on e8426f984
+- [x] `IDWriteColorGlyphRunEnumerator1` · DirectWrite · ✅ verified on e8426f984
+- [x] `IDWriteFactory4` · DirectWrite · ✅ verified on e8426f984
+- [x] `IDWriteFactory5` · DirectWrite · ✅ verified on e8426f984
+- [x] `IDWriteFactory6` · DirectWrite · ✅ verified on e8426f984
+- [x] `IDWriteFactory7` · DirectWrite · ✅ verified on e8426f984
+- [x] `IDWriteFactory8` · DirectWrite · ✅ verified on e8426f984
+- [x] `IDWriteFontCollection2` · DirectWrite · ✅ verified on e8426f984
+- [x] `IDWriteFontCollection3` · DirectWrite · ✅ verified on e8426f984
+- [x] `IDWriteFontFace4` · DirectWrite · ✅ verified on e8426f984
+- [x] `IDWriteFontFace5` · DirectWrite · ✅ verified on e8426f984
+- [x] `IDWriteFontFace6` · DirectWrite · ✅ verified on e8426f984
+- [x] `IDWriteFontFace7` · DirectWrite · ✅ verified on e8426f984
+- [x] `IDWriteFontFaceReference1` · DirectWrite · ✅ verified on e8426f984
+- [x] `IDWriteFontFallback1` · DirectWrite · ✅ verified on e8426f984
+- [x] `IDWriteFontFamily2` · DirectWrite · ✅ verified on e8426f984
+- [x] `IDWriteFontList2` · DirectWrite · ✅ verified on e8426f984
+- [x] `IDWriteFontResource` · DirectWrite · ✅ verified on e8426f984
+- [x] `IDWriteFontSet1` · DirectWrite · ✅ verified on e8426f984
+- [x] `IDWriteFontSet2` · DirectWrite · ✅ verified on e8426f984
+- [x] `IDWriteFontSet3` · DirectWrite · ✅ verified on e8426f984
+- [x] `IDWriteFontSet4` · DirectWrite · ✅ verified on e8426f984
+- [x] `IDWriteFontSetBuilder1` · DirectWrite · ✅ verified on e8426f984
+- [x] `IDWriteFontSetBuilder2` · DirectWrite · ✅ verified on e8426f984
+- [x] `IDWriteInMemoryFontFileLoader` · DirectWrite · ✅ verified on e8426f984
+- [x] `IDWritePaintReader` · DirectWrite · ✅ verified on e8426f984
+- [x] `IDWriteRemoteFontFileLoader` · DirectWrite · ✅ verified on e8426f984
+- [x] `IDWriteRemoteFontFileStream` · DirectWrite · ✅ verified on e8426f984
+- [x] `IDWriteTextFormat3` · DirectWrite · ✅ verified on e8426f984
+- [x] `IDWriteTextLayout4` · DirectWrite · ✅ verified on e8426f984
+- [x] `IApplicationActivationManager` · Shell objects · ✅ verified on e8426f984
+- [x] `IAssocHandlerInvoker` · Shell objects · ✅ verified on e8426f984
+- [x] `IContextMenuCB` · Shell objects · ✅ verified on e8426f984
+- [x] `ICreateObject` · Shell objects · ✅ verified on e8426f984
+- [x] `IDelayedPropertyStoreFactory` · Shell objects · ✅ verified on e8426f984
+- [x] `IDockingWindow` · Shell objects · ✅ verified on e8426f984
+- [x] `IDockingWindowFrame` · Shell objects · ✅ verified on e8426f984
+- [x] `IEnumExtraSearch` · Shell objects · ✅ verified on e8426f984
+- [x] `IEnumObjects` · Shell objects · ✅ verified on e8426f984
+- [x] `IExtractIconA` · Shell objects · ✅ verified on e8426f984
+- [x] `IFileDialogControlEvents` · Shell objects · ✅ verified on e8426f984
+- [x] `IFileDialogEvents` · Shell objects · ✅ verified on e8426f984
+- [x] `IInitializeWithFile` · Shell objects · ✅ verified on e8426f984
+- [x] `IInitializeWithStream` · Shell objects · ✅ verified on e8426f984
+- [x] `IItemNameLimits` · Shell objects · ✅ verified on e8426f984
+- [x] `INameSpaceTreeControlDropHandler` · Shell objects · ✅ verified on e8426f984
+- [x] `INewShortcutHookA` · Shell objects · ✅ verified on e8426f984
+- [x] `INewShortcutHookW` · Shell objects · ✅ verified on e8426f984
+- [x] `INewWindowManager` · Shell objects · ✅ verified on e8426f984
+- [x] `IOperationsProgressDialog` · Shell objects · ✅ verified on e8426f984
+- [x] `IPersistSerializedPropStorage2` · Shell objects · ✅ verified on e8426f984
+- [x] `IPreviewHandler` · Shell objects · ✅ verified on e8426f984
+- [x] `IPreviewHandlerFrame` · Shell objects · ✅ verified on e8426f984
+- [x] `IPreviewHandlerVisuals` · Shell objects · ✅ verified on e8426f984
+- [x] `IPropertyDescriptionAliasInfo` · Shell objects · ✅ verified on e8426f984
+- [x] `IPropertyDescriptionRelatedPropertyInfo` · Shell objects · ✅ verified on e8426f984
+- [x] `IPropertyDescriptionSearchInfo` · Shell objects · ✅ verified on e8426f984
+- [x] `IPropertyEnumType` · Shell objects · ✅ verified on e8426f984
+- [x] `IPropertyEnumType2` · Shell objects · ✅ verified on e8426f984
+- [x] `IPropertyEnumTypeList` · Shell objects · ✅ verified on e8426f984
+- [x] `IPropertyStoreCapabilities` · Shell objects · ✅ verified on e8426f984
+- [x] `IPropertyStoreFactory` · Shell objects · ✅ verified on e8426f984
+- [x] `IPropertySystemChangeNotify` · Shell objects · ✅ verified on e8426f984
+- [x] `IQueryCancelAutoPlay` · Shell objects · ✅ verified on e8426f984
+- [x] `IResolveShellLink` · Shell objects · ✅ verified on e8426f984
+- [x] `ISearchContext` · Shell objects · ✅ verified on e8426f984
+- [x] `IShellChangeNotify` · Shell objects · ✅ verified on e8426f984
+- [x] `IShellExecuteHookA` · Shell objects · ✅ verified on e8426f984
+- [x] `IShellExecuteHookW` · Shell objects · ✅ verified on e8426f984
+- [x] `IShellIcon` · Shell objects · ✅ verified on e8426f984
+- [x] `IShellItemFilter` · Shell objects · ✅ verified on e8426f984
+- [x] `IShellView3` · Shell objects · ✅ verified on e8426f984
+- [x] `ITransferAdviseSink` · Shell objects · ✅ verified on e8426f984
+- [x] `IURLSearchHook` · Shell objects · ✅ verified on e8426f984
+- [x] `IURLSearchHook2` · Shell objects · ✅ verified on e8426f984
+- [x] `IAccessibleEx` · UI Automation · ✅ verified on e8426f984
+- [x] `IAccessibleHostingElementProviders` · UI Automation · ✅ verified on e8426f984
+- [x] `IAnnotationProvider` · UI Automation · ✅ verified on e8426f984
+- [x] `ICustomNavigationProvider` · UI Automation · ✅ verified on e8426f984
+- [x] `IDockProvider` · UI Automation · ✅ verified on e8426f984
+- [x] `IDragProvider` · UI Automation · ✅ verified on e8426f984
+- [x] `IDropTargetProvider` · UI Automation · ✅ verified on e8426f984
+- [x] `IExpandCollapseProvider` · UI Automation · ✅ verified on e8426f984
+- [x] `IGridItemProvider` · UI Automation · ✅ verified on e8426f984
+- [x] `IGridProvider` · UI Automation · ✅ verified on e8426f984
+- [x] `IInvokeProvider` · UI Automation · ✅ verified on e8426f984
+- [x] `IItemContainerProvider` · UI Automation · ✅ verified on e8426f984
+- [x] `IMultipleViewProvider` · UI Automation · ✅ verified on e8426f984
+- [x] `IObjectModelProvider` · UI Automation · ✅ verified on e8426f984
+- [x] `IRangeValueProvider` · UI Automation · ✅ verified on e8426f984
+- [x] `IRawElementProviderHostingAccessibles` · UI Automation · ✅ verified on e8426f984
+- [x] `IRawElementProviderSimple2` · UI Automation · ✅ verified on e8426f984
+- [x] `IRawElementProviderSimple3` · UI Automation · ✅ verified on e8426f984
+- [x] `IRawElementProviderWindowlessSite` · UI Automation · ✅ verified on e8426f984
+- [x] `IScrollItemProvider` · UI Automation · ✅ verified on e8426f984
+- [x] `IScrollProvider` · UI Automation · ✅ verified on e8426f984
+- [x] `ISelectionItemProvider` · UI Automation · ✅ verified on e8426f984
+- [x] `ISelectionProvider` · UI Automation · ✅ verified on e8426f984
+- [x] `ISelectionProvider2` · UI Automation · ✅ verified on e8426f984
+- [x] `ISpreadsheetItemProvider` · UI Automation · ✅ verified on e8426f984
+- [x] `ISpreadsheetProvider` · UI Automation · ✅ verified on e8426f984
+- [x] `IStylesProvider` · UI Automation · ✅ verified on e8426f984
+- [x] `ISynchronizedInputProvider` · UI Automation · ✅ verified on e8426f984
+- [x] `ITableItemProvider` · UI Automation · ✅ verified on e8426f984
+- [x] `ITableProvider` · UI Automation · ✅ verified on e8426f984
+- [x] `ITextChildProvider` · UI Automation · ✅ verified on e8426f984
+- [x] `ITextEditProvider` · UI Automation · ✅ verified on e8426f984
+- [x] `ITextProvider` · UI Automation · ✅ verified on e8426f984
+- [x] `ITextProvider2` · UI Automation · ✅ verified on e8426f984
+- [x] `ITextRangeProvider` · UI Automation · ✅ verified on e8426f984
+- [x] `ITextRangeProvider2` · UI Automation · ✅ verified on e8426f984
+- [x] `IToggleProvider` · UI Automation · ✅ verified on e8426f984
+- [x] `ITransformProvider` · UI Automation · ✅ verified on e8426f984
+- [x] `ITransformProvider2` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomation3` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomation4` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomation5` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomation6` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationActiveTextPositionChangedEventHandler` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationAnnotationPattern` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationChangesEventHandler` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationCustomNavigationPattern` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationDockPattern` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationDragPattern` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationDropTargetPattern` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationElement3` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationElement4` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationElement5` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationElement6` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationElement7` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationElement8` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationElement9` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationEventHandler` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationEventHandlerGroup` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationExpandCollapsePattern` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationFocusChangedEventHandler` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationGridItemPattern` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationGridPattern` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationInvokePattern` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationItemContainerPattern` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationLegacyIAccessiblePattern` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationMultipleViewPattern` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationNotificationEventHandler` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationObjectModelPattern` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationPatternHandler` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationPatternInstance` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationPropertyChangedEventHandler` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationProxyFactory` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationProxyFactoryEntry` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationProxyFactoryMapping` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationRangeValuePattern` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationScrollItemPattern` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationScrollPattern` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationSelectionItemPattern` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationSelectionPattern` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationSpreadsheetItemPattern` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationSpreadsheetPattern` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationStructureChangedEventHandler` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationStylesPattern` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationSynchronizedInputPattern` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationTableItemPattern` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationTablePattern` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationTextChildPattern` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationTextEditPattern` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationTextEditTextChangedEventHandler` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationTextPattern` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationTextPattern2` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationTextRange` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationTextRange2` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationTextRangeArray` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationTogglePattern` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationTransformPattern` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationTransformPattern2` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationValuePattern` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationVirtualizedItemPattern` · UI Automation · ✅ verified on e8426f984
+- [x] `IUIAutomationWindowPattern` · UI Automation · ✅ verified on e8426f984
+- [x] `IValueProvider` · UI Automation · ✅ verified on e8426f984
+- [x] `IVirtualizedItemProvider` · UI Automation · ✅ verified on e8426f984
+- [x] `IWindowProvider` · UI Automation · ✅ verified on e8426f984
+- [x] `BluetoothAuthenticationAgent` · bthprops.cpl · ✅ verified on e8426f984
+- [x] `BluetoothMapClassOfDeviceToImageIndex` · bthprops.cpl · ✅ verified on e8426f984
+- [x] `BluetoothMapClassOfDeviceToString` · bthprops.cpl · ✅ verified on e8426f984
+- [x] `AddClusterResourceDependency` · clusapi · ✅ verified on e8426f984
+- [x] `AddClusterResourceNode` · clusapi · ✅ verified on e8426f984
+- [x] `BackupClusterDatabase` · clusapi · ✅ verified on e8426f984
+- [x] `CanResourceBeDependent` · clusapi · ✅ verified on e8426f984
+- [x] `ChangeClusterResourceGroup` · clusapi · ✅ verified on e8426f984
+- [x] `CloseCluster` · clusapi · ✅ verified on e8426f984
+- [x] `CloseClusterGroup` · clusapi · ✅ verified on e8426f984
+- [x] `CloseClusterNetInterface` · clusapi · ✅ verified on e8426f984
+- [x] `CloseClusterNetwork` · clusapi · ✅ verified on e8426f984
+- [x] `CloseClusterNode` · clusapi · ✅ verified on e8426f984
+- [x] `CloseClusterNotifyPort` · clusapi · ✅ verified on e8426f984
+- [x] `CloseClusterResource` · clusapi · ✅ verified on e8426f984
+- [x] `ClusterCloseEnum` · clusapi · ✅ verified on e8426f984
+- [x] `ClusterEnum` · clusapi · ✅ verified on e8426f984
+- [x] `ClusterGetEnumCount` · clusapi · ✅ verified on e8426f984
+- [x] `ClusterGroupCloseEnum` · clusapi · ✅ verified on e8426f984
+- [x] `ClusterGroupEnum` · clusapi · ✅ verified on e8426f984
+- [x] `ClusterGroupGetEnumCount` · clusapi · ✅ verified on e8426f984
+- [x] `ClusterGroupOpenEnum` · clusapi · ✅ verified on e8426f984
+- [x] `ClusterNetworkCloseEnum` · clusapi · ✅ verified on e8426f984
+- [x] `ClusterNetworkEnum` · clusapi · ✅ verified on e8426f984
+- [x] `ClusterNetworkGetEnumCount` · clusapi · ✅ verified on e8426f984
+- [x] `ClusterNetworkOpenEnum` · clusapi · ✅ verified on e8426f984
+- [x] `ClusterNodeCloseEnum` · clusapi · ✅ verified on e8426f984
+- [x] `ClusterNodeEnum` · clusapi · ✅ verified on e8426f984
+- [x] `ClusterNodeGetEnumCount` · clusapi · ✅ verified on e8426f984
+- [x] `ClusterNodeOpenEnum` · clusapi · ✅ verified on e8426f984
+- [x] `ClusterRegCloseKey` · clusapi · ✅ verified on e8426f984
+- [x] `ClusterRegCreateKey` · clusapi · ✅ verified on e8426f984
+- [x] `ClusterRegDeleteKey` · clusapi · ✅ verified on e8426f984
+- [x] `ClusterRegDeleteValue` · clusapi · ✅ verified on e8426f984
+- [x] `ClusterRegEnumKey` · clusapi · ✅ verified on e8426f984
+- [x] `ClusterRegEnumValue` · clusapi · ✅ verified on e8426f984
+- [x] `ClusterRegGetKeySecurity` · clusapi · ✅ verified on e8426f984
+- [x] `ClusterRegOpenKey` · clusapi · ✅ verified on e8426f984
+- [x] `ClusterRegQueryValue` · clusapi · ✅ verified on e8426f984
+- [x] `ClusterRegSetKeySecurity` · clusapi · ✅ verified on e8426f984
+- [x] `ClusterRegSetValue` · clusapi · ✅ verified on e8426f984
+- [x] `ClusterResourceCloseEnum` · clusapi · ✅ verified on e8426f984
+- [x] `ClusterResourceEnum` · clusapi · ✅ verified on e8426f984
+- [x] `ClusterResourceGetEnumCount` · clusapi · ✅ verified on e8426f984
+- [x] `ClusterResourceOpenEnum` · clusapi · ✅ verified on e8426f984
+- [x] `ClusterResourceTypeCloseEnum` · clusapi · ✅ verified on e8426f984
+- [x] `ClusterResourceTypeEnum` · clusapi · ✅ verified on e8426f984
+- [x] `ClusterResourceTypeGetEnumCount` · clusapi · ✅ verified on e8426f984
+- [x] `ClusterResourceTypeOpenEnum` · clusapi · ✅ verified on e8426f984
+- [x] `CreateClusterGroup` · clusapi · ✅ verified on e8426f984
+- [x] `CreateClusterNotifyPort` · clusapi · ✅ verified on e8426f984
+- [x] `CreateClusterResource` · clusapi · ✅ verified on e8426f984
+- [x] `CreateClusterResourceType` · clusapi · ✅ verified on e8426f984
+- [x] `DeleteClusterGroup` · clusapi · ✅ verified on e8426f984
+- [x] `DeleteClusterResource` · clusapi · ✅ verified on e8426f984
+- [x] `DeleteClusterResourceType` · clusapi · ✅ verified on e8426f984
+- [x] `EvictClusterNode` · clusapi · ✅ verified on e8426f984
+- [x] `EvictClusterNodeEx` · clusapi · ✅ verified on e8426f984
+- [x] `FailClusterResource` · clusapi · ✅ verified on e8426f984
+- [x] `GetClusterFromGroup` · clusapi · ✅ verified on e8426f984
+- [x] `GetClusterFromNetInterface` · clusapi · ✅ verified on e8426f984
+- [x] `GetClusterFromNetwork` · clusapi · ✅ verified on e8426f984
+- [x] `GetClusterFromNode` · clusapi · ✅ verified on e8426f984
+- [x] `GetClusterFromResource` · clusapi · ✅ verified on e8426f984
+- [x] `GetClusterGroupKey` · clusapi · ✅ verified on e8426f984
+- [x] `GetClusterGroupState` · clusapi · ✅ verified on e8426f984
+- [x] `GetClusterInformation` · clusapi · ✅ verified on e8426f984
+- [x] `GetClusterKey` · clusapi · ✅ verified on e8426f984
+- [x] `GetClusterNetInterface` · clusapi · ✅ verified on e8426f984
+- [x] `GetClusterNetInterfaceKey` · clusapi · ✅ verified on e8426f984
+- [x] `GetClusterNetInterfaceState` · clusapi · ✅ verified on e8426f984
+- [x] `GetClusterNetworkId` · clusapi · ✅ verified on e8426f984
+- [x] `GetClusterNetworkKey` · clusapi · ✅ verified on e8426f984
+- [x] `GetClusterNetworkState` · clusapi · ✅ verified on e8426f984
+- [x] `GetClusterNodeId` · clusapi · ✅ verified on e8426f984
+- [x] `GetClusterNodeKey` · clusapi · ✅ verified on e8426f984
+- [x] `GetClusterNodeState` · clusapi · ✅ verified on e8426f984
+- [x] `GetClusterNotify` · clusapi · ✅ verified on e8426f984
+- [x] `GetClusterQuorumResource` · clusapi · ✅ verified on e8426f984
+- [x] `GetClusterResourceKey` · clusapi · ✅ verified on e8426f984
+- [x] `GetClusterResourceNetworkName` · clusapi · ✅ verified on e8426f984
+- [x] `GetClusterResourceState` · clusapi · ✅ verified on e8426f984
+- [x] `GetClusterResourceTypeKey` · clusapi · ✅ verified on e8426f984
+- [x] `MoveClusterGroup` · clusapi · ✅ verified on e8426f984
+- [x] `OfflineClusterGroup` · clusapi · ✅ verified on e8426f984
+- [x] `OfflineClusterResource` · clusapi · ✅ verified on e8426f984
+- [x] `OnlineClusterGroup` · clusapi · ✅ verified on e8426f984
+- [x] `OnlineClusterResource` · clusapi · ✅ verified on e8426f984
+- [x] `OpenClusterGroup` · clusapi · ✅ verified on e8426f984
+- [x] `OpenClusterNetInterface` · clusapi · ✅ verified on e8426f984
+- [x] `OpenClusterNetwork` · clusapi · ✅ verified on e8426f984
+- [x] `OpenClusterNode` · clusapi · ✅ verified on e8426f984
+- [x] `OpenClusterResource` · clusapi · ✅ verified on e8426f984
+- [x] `PauseClusterNode` · clusapi · ✅ verified on e8426f984
+- [x] `RegisterClusterNotify` · clusapi · ✅ verified on e8426f984
+- [x] `RemoveClusterResourceDependency` · clusapi · ✅ verified on e8426f984
+- [x] `RemoveClusterResourceNode` · clusapi · ✅ verified on e8426f984
+- [x] `RestoreClusterDatabase` · clusapi · ✅ verified on e8426f984
+- [x] `ResumeClusterNode` · clusapi · ✅ verified on e8426f984
+- [x] `SetClusterGroupName` · clusapi · ✅ verified on e8426f984
+- [x] `SetClusterGroupNodeList` · clusapi · ✅ verified on e8426f984
+- [x] `SetClusterName` · clusapi · ✅ verified on e8426f984
+- [x] `SetClusterNetworkName` · clusapi · ✅ verified on e8426f984
+- [x] `SetClusterNetworkPriorityOrder` · clusapi · ✅ verified on e8426f984
+- [x] `SetClusterQuorumResource` · clusapi · ✅ verified on e8426f984
+- [x] `SetClusterResourceName` · clusapi · ✅ verified on e8426f984
+- [x] `SetClusterServiceAccountPassword` · clusapi · ✅ verified on e8426f984
+- [x] `dbghelp` · dbghelp · ✅ verified on e8426f984
+- [x] `SnmpExtensionInitEx` · inetmib1 · ✅ verified on e8426f984
+- [x] `SnmpExtensionTrap` · inetmib1 · ✅ verified on e8426f984
+- [x] `BluetoothAuthenticationAgent` · irprops.cpl · ✅ verified on e8426f984
+- [x] `BluetoothMapClassOfDeviceToImageIndex` · irprops.cpl · ✅ verified on e8426f984
+- [x] `BluetoothMapClassOfDeviceToString` · irprops.cpl · ✅ verified on e8426f984
+- [x] `SnmpMgrGetTrap` · mgmtapi · ✅ verified on e8426f984
+- [x] `CompressPhoneNumber` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminConnectionClearStats` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminConnectionEnum` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminConnectionGetInfo` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminDeregisterConnectionNotification` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminDeviceEnum` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminEstablishDomainRasServer` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminGetPDCServer` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminInterfaceConnect` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminInterfaceCreate` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminInterfaceDelete` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminInterfaceDeviceGetInfo` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminInterfaceDeviceSetInfo` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminInterfaceDisconnect` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminInterfaceEnum` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminInterfaceGetCredentials` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminInterfaceGetCredentialsEx` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminInterfaceGetHandle` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminInterfaceGetInfo` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminInterfaceQueryUpdateResult` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminInterfaceSetCredentials` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminInterfaceSetCredentialsEx` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminInterfaceSetInfo` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminInterfaceTransportAdd` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminInterfaceTransportGetInfo` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminInterfaceTransportRemove` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminInterfaceTransportSetInfo` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminInterfaceUpdatePhonebookInfo` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminInterfaceUpdateRoutes` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminIsDomainRasServer` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminMIBEntryCreate` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminMIBEntryDelete` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminMIBEntryGet` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminMIBEntryGetFirst` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminMIBEntryGetNext` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminMIBEntrySet` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminMIBServerConnect` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminMIBServerDisconnect` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminPortClearStats` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminPortDisconnect` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminPortGetInfo` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminPortReset` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminRegisterConnectionNotification` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminSendUserMessage` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminServerConnect` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminServerDisconnect` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminServerGetCredentials` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminServerGetInfo` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminServerSetCredentials` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminTransportGetInfo` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminTransportSetInfo` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminUpgradeUsers` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminUserClose` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminUserGetInfo` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminUserOpen` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminUserRead` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminUserReadProfFlags` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminUserServerConnect` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminUserServerDisconnect` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminUserSetInfo` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminUserWrite` · mprapi · ✅ verified on e8426f984
+- [x] `MprAdminUserWriteProfFlags` · mprapi · ✅ verified on e8426f984
+- [x] `MprConfigGetFriendlyName` · mprapi · ✅ verified on e8426f984
+- [x] `MprConfigGetGuidName` · mprapi · ✅ verified on e8426f984
+- [x] `MprConfigInterfaceCreate` · mprapi · ✅ verified on e8426f984
+- [x] `MprConfigInterfaceDelete` · mprapi · ✅ verified on e8426f984
+- [x] `MprConfigInterfaceEnum` · mprapi · ✅ verified on e8426f984
+- [x] `MprConfigInterfaceGetHandle` · mprapi · ✅ verified on e8426f984
+- [x] `MprConfigInterfaceGetInfo` · mprapi · ✅ verified on e8426f984
+- [x] `MprConfigInterfaceSetInfo` · mprapi · ✅ verified on e8426f984
+- [x] `MprConfigInterfaceTransportAdd` · mprapi · ✅ verified on e8426f984
+- [x] `MprConfigInterfaceTransportGetHandle` · mprapi · ✅ verified on e8426f984
+- [x] `MprConfigInterfaceTransportGetInfo` · mprapi · ✅ verified on e8426f984
+- [x] `MprConfigInterfaceTransportRemove` · mprapi · ✅ verified on e8426f984
+- [x] `MprConfigInterfaceTransportSetInfo` · mprapi · ✅ verified on e8426f984
+- [x] `MprConfigServerBackup` · mprapi · ✅ verified on e8426f984
+- [x] `MprConfigServerGetInfo` · mprapi · ✅ verified on e8426f984
+- [x] `MprConfigServerInstall` · mprapi · ✅ verified on e8426f984
+- [x] `MprConfigServerRefresh` · mprapi · ✅ verified on e8426f984
+- [x] `MprConfigServerRestore` · mprapi · ✅ verified on e8426f984
+- [x] `MprConfigTransportDelete` · mprapi · ✅ verified on e8426f984
+- [x] `MprConfigTransportEnum` · mprapi · ✅ verified on e8426f984
+- [x] `MprConfigTransportGetHandle` · mprapi · ✅ verified on e8426f984
+- [x] `MprConfigTransportGetInfo` · mprapi · ✅ verified on e8426f984
+- [x] `MprConfigTransportSetInfo` · mprapi · ✅ verified on e8426f984
+- [x] `MprDomainQueryAccess` · mprapi · ✅ verified on e8426f984
+- [x] `MprDomainQueryRasServer` · mprapi · ✅ verified on e8426f984
+- [x] `MprDomainRegisterRasServer` · mprapi · ✅ verified on e8426f984
+- [x] `MprDomainSetAccess` · mprapi · ✅ verified on e8426f984
+- [x] `MprGetUsrParams` · mprapi · ✅ verified on e8426f984
+- [x] `MprInfoBlockAdd` · mprapi · ✅ verified on e8426f984
+- [x] `MprInfoBlockFind` · mprapi · ✅ verified on e8426f984
+- [x] `MprInfoBlockRemove` · mprapi · ✅ verified on e8426f984
+- [x] `MprInfoBlockSet` · mprapi · ✅ verified on e8426f984
+- [x] `MprPortSetUsage` · mprapi · ✅ verified on e8426f984
+- [x] `MprSetupIpInIpInterfaceFriendlyNameCreate` · mprapi · ✅ verified on e8426f984
+- [x] `MprSetupIpInIpInterfaceFriendlyNameDelete` · mprapi · ✅ verified on e8426f984
+- [x] `MprSetupIpInIpInterfaceFriendlyNameEnum` · mprapi · ✅ verified on e8426f984
+- [x] `RasAdminConnectionClearStats` · mprapi · ✅ verified on e8426f984
+- [x] `RasAdminConnectionEnum` · mprapi · ✅ verified on e8426f984
+- [x] `RasAdminConnectionGetInfo` · mprapi · ✅ verified on e8426f984
+- [x] `RasAdminGetErrorString` · mprapi · ✅ verified on e8426f984
+- [x] `RasAdminGetPDCServer` · mprapi · ✅ verified on e8426f984
+- [x] `RasAdminPortClearStats` · mprapi · ✅ verified on e8426f984
+- [x] `RasAdminPortDisconnect` · mprapi · ✅ verified on e8426f984
+- [x] `RasAdminPortGetInfo` · mprapi · ✅ verified on e8426f984
+- [x] `RasAdminPortReset` · mprapi · ✅ verified on e8426f984
+- [x] `RasAdminServerConnect` · mprapi · ✅ verified on e8426f984
+- [x] `RasAdminServerDisconnect` · mprapi · ✅ verified on e8426f984
+- [x] `RasAdminUserGetInfo` · mprapi · ✅ verified on e8426f984
+- [x] `RasAdminUserSetInfo` · mprapi · ✅ verified on e8426f984
+- [x] `RasPrivilegeAndCallBackNumber` · mprapi · ✅ verified on e8426f984
+- [x] `ColorCplMergeAssociationLists` · mscms · ✅ verified on e8426f984
+- [x] `ColorCplOverwritePerUserAssociationList` · mscms · ✅ verified on e8426f984
+- [x] `ColorCplReleaseProfileProperties` · mscms · ✅ verified on e8426f984
+- [x] `ColorCplResetSystemWideAssociationListChangedWarning` · mscms · ✅ verified on e8426f984
+- [x] `ColorCplSaveAssociationList` · mscms · ✅ verified on e8426f984
+- [x] `DccwSetDisplayProfileAssociationList` · mscms · ✅ verified on e8426f984
+- [x] `InternalRefreshCalibration` · mscms · ✅ verified on e8426f984
+- [x] `ParallelPortPropPageProvider` · msports · ✅ verified on e8426f984
+- [x] `PortsClassInstaller` · msports · ✅ verified on e8426f984
+- [x] `SerialDisplayAdvancedSettings` · msports · ✅ verified on e8426f984
+- [x] `SerialPortPropPageProvider` · msports · ✅ verified on e8426f984
+- [x] `NdfRunDllDiagnoseIncident` · ndfapi · ✅ verified on e8426f984
+- [x] `NdfRunDllDiagnoseNetConnectionIncident` · ndfapi · ✅ verified on e8426f984
+- [x] `NdfRunDllDiagnoseWithAnswerFile` · ndfapi · ✅ verified on e8426f984
+- [x] `NdfRunDllDuplicateIPDefendingSystem` · ndfapi · ✅ verified on e8426f984
+- [x] `NdfRunDllDuplicateIPOffendingSystem` · ndfapi · ✅ verified on e8426f984
+- [x] `NdfRunDllHelpTopic` · ndfapi · ✅ verified on e8426f984
+- [x] `OpenODBCPerfData` · odbc32 · ✅ verified on e8426f984
+- [x] `PostComponentError` · odbc32 · ✅ verified on e8426f984
+- [x] `PostODBCComponentError` · odbc32 · ✅ verified on e8426f984
+- [x] `PostODBCError` · odbc32 · ✅ verified on e8426f984
+- [x] `SearchStatusCode` · odbc32 · ✅ verified on e8426f984
+- [x] `VFreeErrors` · odbc32 · ✅ verified on e8426f984
+- [x] `VRetrieveDriverErrorsRowCol` · odbc32 · ✅ verified on e8426f984
+- [x] `ValidateErrorQueue` · odbc32 · ✅ verified on e8426f984
+- [x] `SQLLoadDataSourcesListBox` · odbccp32 · ✅ verified on e8426f984
+- [x] `SQLLoadDriverListBox` · odbccp32 · ✅ verified on e8426f984
+- [x] `SelectTransDlg` · odbccp32 · ✅ verified on e8426f984
+- [x] `BeginCacheTransaction` · query · ✅ verified on e8426f984
+- [x] `CIBuildQueryNode` · query · ✅ verified on e8426f984
+- [x] `CIBuildQueryTree` · query · ✅ verified on e8426f984
+- [x] `CICreateCommand` · query · ✅ verified on e8426f984
+- [x] `CIGetGlobalPropertyList` · query · ✅ verified on e8426f984
+- [x] `CIMakeICommand` · query · ✅ verified on e8426f984
+- [x] `CITextToSelectTree` · query · ✅ verified on e8426f984
+- [x] `CITextToSelectTreeEx` · query · ✅ verified on e8426f984
+- [x] `CiSvcMain` · query · ✅ verified on e8426f984
+- [x] `CollectCIISAPIPerformanceData` · query · ✅ verified on e8426f984
+- [x] `CollectCIPerformanceData` · query · ✅ verified on e8426f984
+- [x] `CollectFILTERPerformanceData` · query · ✅ verified on e8426f984
+- [x] `CreateSecurityStore` · query · ✅ verified on e8426f984
+- [x] `EndCacheTransaction` · query · ✅ verified on e8426f984
+- [x] `InitializeCIISAPIPerformanceData` · query · ✅ verified on e8426f984
+- [x] `InitializeCIPerformanceData` · query · ✅ verified on e8426f984
+- [x] `InitializeFILTERPerformanceData` · query · ✅ verified on e8426f984
+- [x] `SetCatalogState` · query · ✅ verified on e8426f984
+- [x] `SetupCache` · query · ✅ verified on e8426f984
+- [x] `SetupCacheEx` · query · ✅ verified on e8426f984
+- [x] `SvcEntry_CiSvc` · query · ✅ verified on e8426f984
+- [x] `_AbortMerges@16` · query · ✅ verified on e8426f984
+- [x] `_ForceMasterMerge@16` · query · ✅ verified on e8426f984
+- [x] `_LoadBHIFilter@16` · query · ✅ verified on e8426f984
+- [x] `_StartFWCiSvcWork@12` · query · ✅ verified on e8426f984
+- [x] `_StopFWCiSvcWork@16` · query · ✅ verified on e8426f984
+- [x] `DDMComputeLuid` · rasapi32 · ✅ verified on e8426f984
+- [x] `DDMFreeDialingParam` · rasapi32 · ✅ verified on e8426f984
+- [x] `DDMFreePhonebookContext` · rasapi32 · ✅ verified on e8426f984
+- [x] `DDMFreeRemoteEndpoint` · rasapi32 · ✅ verified on e8426f984
+- [x] `DDMGetAddressesFromPhonebook` · rasapi32 · ✅ verified on e8426f984
+- [x] `DDMGetEapInfo` · rasapi32 · ✅ verified on e8426f984
+- [x] `DDMGetPhoneBookContext` · rasapi32 · ✅ verified on e8426f984
+- [x] `DDMGetProtocolStartParams` · rasapi32 · ✅ verified on e8426f984
+- [x] `DDMGetRasDialParams` · rasapi32 · ✅ verified on e8426f984
+- [x] `DDMGetRasDialingParams` · rasapi32 · ✅ verified on e8426f984
+- [x] `DDMGetTunnelEndpoints` · rasapi32 · ✅ verified on e8426f984
+- [x] `DDMRasPbkEntryCleanup` · rasapi32 · ✅ verified on e8426f984
+- [x] `DDMUpdateProtocolConfigInfoFromEntry` · rasapi32 · ✅ verified on e8426f984
+- [x] `DialEngineRequest` · rasapi32 · ✅ verified on e8426f984
+- [x] `DialInMessage` · rasapi32 · ✅ verified on e8426f984
+- [x] `RasDial16` · rasapi32 · ✅ verified on e8426f984
+- [x] `RasFreeEapUserIdentityA` · rasapi32 · ✅ verified on e8426f984
+- [x] `RasFreeEapUserIdentityW` · rasapi32 · ✅ verified on e8426f984
+- [x] `RasFreeEntryAdvancedProperties` · rasapi32 · ✅ verified on e8426f984
+- [x] `RasGetHport` · rasapi32 · ✅ verified on e8426f984
+- [x] `RasNQMStateEnteredNotification` · rasapi32 · ✅ verified on e8426f984
+- [x] `RasScriptExecute` · rasapi32 · ✅ verified on e8426f984
+- [x] `RasScriptInit` · rasapi32 · ✅ verified on e8426f984
+- [x] `RasScriptSend` · rasapi32 · ✅ verified on e8426f984
+- [x] `RasScriptTerm` · rasapi32 · ✅ verified on e8426f984
+- [x] `RasUnregisterEntryChangeNotification` · rasapi32 · ✅ verified on e8426f984
+- [x] `RnaCloseMac` · rasapi32 · ✅ verified on e8426f984
+- [x] `RnaComplete` · rasapi32 · ✅ verified on e8426f984
+- [x] `RnaDeleteConnEntry` · rasapi32 · ✅ verified on e8426f984
+- [x] `RnaDevConfigDlg` · rasapi32 · ✅ verified on e8426f984
+- [x] `RnaEngineRequest` · rasapi32 · ✅ verified on e8426f984
+- [x] `RnaFindDriver` · rasapi32 · ✅ verified on e8426f984
+- [x] `RnaFreeConnEntry` · rasapi32 · ✅ verified on e8426f984
+- [x] `RnaFreeDevConfig` · rasapi32 · ✅ verified on e8426f984
+- [x] `RnaGetConnEntry` · rasapi32 · ✅ verified on e8426f984
+- [x] `RnaGetDeviceInfo` · rasapi32 · ✅ verified on e8426f984
+- [x] `RnaGetDialSettings` · rasapi32 · ✅ verified on e8426f984
+- [x] `RnaGetIPInfo` · rasapi32 · ✅ verified on e8426f984
+- [x] `RnaGetUserProfile` · rasapi32 · ✅ verified on e8426f984
+- [x] `RnaImplicitDial` · rasapi32 · ✅ verified on e8426f984
+- [x] `RnaInstallDriver` · rasapi32 · ✅ verified on e8426f984
+- [x] `RnaRenameConnEntry` · rasapi32 · ✅ verified on e8426f984
+- [x] `RnaSMMInfoDialog` · rasapi32 · ✅ verified on e8426f984
+- [x] `RnaSaveConnEntry` · rasapi32 · ✅ verified on e8426f984
+- [x] `RnaSessInitialize` · rasapi32 · ✅ verified on e8426f984
+- [x] `RnaSetDialSettings` · rasapi32 · ✅ verified on e8426f984
+- [x] `RnaSetIPInfo` · rasapi32 · ✅ verified on e8426f984
+- [x] `RnaStartCallback` · rasapi32 · ✅ verified on e8426f984
+- [x] `RnaTerminate` · rasapi32 · ✅ verified on e8426f984
+- [x] `RnaUICallbackDialog` · rasapi32 · ✅ verified on e8426f984
+- [x] `RnaUIDial` · rasapi32 · ✅ verified on e8426f984
+- [x] `RnaUIUsernamePassword` · rasapi32 · ✅ verified on e8426f984
+- [x] `SuprvGetAccessInfo` · rasapi32 · ✅ verified on e8426f984
+- [x] `SuprvGetAdminConfig` · rasapi32 · ✅ verified on e8426f984
+- [x] `SuprvRequest` · rasapi32 · ✅ verified on e8426f984
+- [x] `SuprvSetAccessInfo` · rasapi32 · ✅ verified on e8426f984
+- [x] `I_RpcNsBindingSetEntryName` · rpcrt4 · ✅ verified on e8426f984
+- [x] `I_RpcNsBindingSetEntryNameA` · rpcrt4 · ✅ verified on e8426f984
+- [x] `I_RpcNsBindingSetEntryNameW` · rpcrt4 · ✅ verified on e8426f984
+- [x] `I_RpcSystemFunction001` · rpcrt4 · ✅ verified on e8426f984
+- [x] `SnmpSvcAddrIsIpx` · snmpapi · ✅ verified on e8426f984
+- [x] `SnmpSvcAddrToSocket` · snmpapi · ✅ verified on e8426f984
+- [x] `SnmpSvcDecodeMessage` · snmpapi · ✅ verified on e8426f984
+- [x] `SnmpSvcEncodeMessage` · snmpapi · ✅ verified on e8426f984
+- [x] `SnmpSvcGenerateAuthFailTrap` · snmpapi · ✅ verified on e8426f984
+- [x] `SnmpSvcGenerateColdStartTrap` · snmpapi · ✅ verified on e8426f984
+- [x] `SnmpSvcGenerateLinkDownTrap` · snmpapi · ✅ verified on e8426f984
+- [x] `SnmpSvcGenerateLinkUpTrap` · snmpapi · ✅ verified on e8426f984
+- [x] `SnmpSvcGenerateTrap` · snmpapi · ✅ verified on e8426f984
+- [x] `SnmpSvcGenerateWarmStartTrap` · snmpapi · ✅ verified on e8426f984
+- [x] `SnmpSvcReleaseMessage` · snmpapi · ✅ verified on e8426f984
+- [x] `SnmpSvcReportEvent` · snmpapi · ✅ verified on e8426f984
+- [x] `SnmpUtilDbgPrint` · snmpapi · ✅ verified on e8426f984
+- [x] `SnmpUtilPrintAsnAny` · snmpapi · ✅ verified on e8426f984
+- [x] `SnmpUtilPrintOid` · snmpapi · ✅ verified on e8426f984
+- [x] `lineAddToConference` · tapi32 · ✅ verified on e8426f984
+- [x] `lineClose` · tapi32 · ✅ verified on e8426f984
+- [x] `lineConfigProvider` · tapi32 · ✅ verified on e8426f984
+- [x] `lineDeallocateCall` · tapi32 · ✅ verified on e8426f984
+- [x] `lineGatherDigits` · tapi32 · ✅ verified on e8426f984
+- [x] `lineGatherDigitsA` · tapi32 · ✅ verified on e8426f984
+- [x] `lineGenerateDigits` · tapi32 · ✅ verified on e8426f984
+- [x] `lineGenerateDigitsA` · tapi32 · ✅ verified on e8426f984
+- [x] `lineHandoff` · tapi32 · ✅ verified on e8426f984
+- [x] `lineHandoffA` · tapi32 · ✅ verified on e8426f984
+- [x] `lineHold` · tapi32 · ✅ verified on e8426f984
+- [x] `lineMonitorDigits` · tapi32 · ✅ verified on e8426f984
+- [x] `lineMonitorMedia` · tapi32 · ✅ verified on e8426f984
+- [x] `lineReleaseUserUserInfo` · tapi32 · ✅ verified on e8426f984
+- [x] `lineRemoveFromConference` · tapi32 · ✅ verified on e8426f984
+- [x] `lineRemoveProvider` · tapi32 · ✅ verified on e8426f984
+- [x] `lineSecureCall` · tapi32 · ✅ verified on e8426f984
+- [x] `lineSetAppSpecific` · tapi32 · ✅ verified on e8426f984
+- [x] `lineSetCallPrivilege` · tapi32 · ✅ verified on e8426f984
+- [x] `lineSetMediaMode` · tapi32 · ✅ verified on e8426f984
+- [x] `lineSetNumRings` · tapi32 · ✅ verified on e8426f984
+- [x] `lineSetStatusMessages` · tapi32 · ✅ verified on e8426f984
+- [x] `lineSetTerminal` · tapi32 · ✅ verified on e8426f984
+- [x] `lineSwapHold` · tapi32 · ✅ verified on e8426f984
+- [x] `lineUncompleteCall` · tapi32 · ✅ verified on e8426f984
+- [x] `lineUnhold` · tapi32 · ✅ verified on e8426f984
+- [x] `phoneClose` · tapi32 · ✅ verified on e8426f984
+- [x] `phoneGetData` · tapi32 · ✅ verified on e8426f984
+- [x] `phoneSetGain` · tapi32 · ✅ verified on e8426f984
+- [x] `phoneSetLamp` · tapi32 · ✅ verified on e8426f984
+- [x] `phoneSetRing` · tapi32 · ✅ verified on e8426f984
+- [x] `phoneSetStatusMessages` · tapi32 · ✅ verified on e8426f984
+- [x] `phoneSetVolume` · tapi32 · ✅ verified on e8426f984
+- [x] `tapiRequestDrop` · tapi32 · ✅ verified on e8426f984
+- [x] `TcCloseInterface` · traffic · ✅ verified on e8426f984
+- [x] `TcDeleteFilter` · traffic · ✅ verified on e8426f984
+- [x] `TcDeleteFlow` · traffic · ✅ verified on e8426f984
+- [x] `TcGetFlowNameA` · traffic · ✅ verified on e8426f984
+- [x] `TcGetFlowNameW` · traffic · ✅ verified on e8426f984
+- [x] `TcModifyFlow` · traffic · ✅ verified on e8426f984
+- [x] `TcQueryFlowA` · traffic · ✅ verified on e8426f984
+- [x] `TcQueryFlowW` · traffic · ✅ verified on e8426f984
+- [x] `TcQueryInterface` · traffic · ✅ verified on e8426f984
+- [x] `TcSetFlowA` · traffic · ✅ verified on e8426f984
+- [x] `TcSetFlowW` · traffic · ✅ verified on e8426f984
+- [x] `TcSetInterface` · traffic · ✅ verified on e8426f984
+- [x] `WSDAddFirewallCheck` · wsdapi · ✅ verified on e8426f984
+- [x] `WSDCancelNetworkChangeNotify` · wsdapi · ✅ verified on e8426f984
+- [x] `WSDCompareEndpoints` · wsdapi · ✅ verified on e8426f984
+- [x] `WSDNotifyNetworkChange` · wsdapi · ✅ verified on e8426f984
+- [x] `WSDRemoveFirewallCheck` · wsdapi · ✅ verified on e8426f984
+- [x] `SnmpCancelMsg` · wsnmp32 · ✅ verified on e8426f984
+- [x] `SnmpContextToStr` · wsnmp32 · ✅ verified on e8426f984
+- [x] `SnmpCountVbl` · wsnmp32 · ✅ verified on e8426f984
+- [x] `SnmpCreatePdu` · wsnmp32 · ✅ verified on e8426f984
+- [x] `SnmpCreateVbl` · wsnmp32 · ✅ verified on e8426f984
+- [x] `SnmpDecodeMsg` · wsnmp32 · ✅ verified on e8426f984
+- [x] `SnmpDeleteVb` · wsnmp32 · ✅ verified on e8426f984
+- [x] `SnmpDuplicatePdu` · wsnmp32 · ✅ verified on e8426f984
+- [x] `SnmpDuplicateVbl` · wsnmp32 · ✅ verified on e8426f984
+- [x] `SnmpEncodeMsg` · wsnmp32 · ✅ verified on e8426f984
+- [x] `SnmpEntityToStr` · wsnmp32 · ✅ verified on e8426f984
+- [x] `SnmpFreeContext` · wsnmp32 · ✅ verified on e8426f984
+- [x] `SnmpFreeEntity` · wsnmp32 · ✅ verified on e8426f984
+- [x] `SnmpFreePdu` · wsnmp32 · ✅ verified on e8426f984
+- [x] `SnmpFreeVbl` · wsnmp32 · ✅ verified on e8426f984
+- [x] `SnmpGetPduData` · wsnmp32 · ✅ verified on e8426f984
+- [x] `SnmpGetVb` · wsnmp32 · ✅ verified on e8426f984
+- [x] `SnmpListen` · wsnmp32 · ✅ verified on e8426f984
+- [x] `SnmpRecvMsg` · wsnmp32 · ✅ verified on e8426f984
+- [x] `SnmpRegister` · wsnmp32 · ✅ verified on e8426f984
+- [x] `SnmpSendMsg` · wsnmp32 · ✅ verified on e8426f984
+- [x] `SnmpSetPduData` · wsnmp32 · ✅ verified on e8426f984
+- [x] `SnmpSetPort` · wsnmp32 · ✅ verified on e8426f984
+- [x] `SnmpSetRetry` · wsnmp32 · ✅ verified on e8426f984
+- [x] `SnmpSetTimeout` · wsnmp32 · ✅ verified on e8426f984
+- [x] `SnmpSetVb` · wsnmp32 · ✅ verified on e8426f984
+- [x] `SnmpStrToContext` · wsnmp32 · ✅ verified on e8426f984
+- [x] `SnmpStrToEntity` · wsnmp32 · ✅ verified on e8426f984
+- [x] `_SnmpConveyAgentAddress@4` · wsnmp32 · ✅ verified on e8426f984
+- [x] `_SnmpSetAgentAddress@4` · wsnmp32 · ✅ verified on e8426f984
