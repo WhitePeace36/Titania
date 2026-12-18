@@ -605,7 +605,7 @@ static void test_schannel_cryptbase(void)
         DWORD (WINAPI *pColP)(LPCWSTR, void **, DWORD *, DWORD *) = (void *)GetProcAddress(hsch, "CollectSslPerformanceData");
         DWORD (WINAPI *pCloseP)(void) = (void *)GetProcAddress(hsch, "CloseSslPerformanceData");
 
-        CHECK(pMaxKey(0) == 256);
+        CHECK(pMaxKey(0) == 2048);
         BYTE rbuf[32] = {0};
         pRand(rbuf, 32);
         int nz = 0;

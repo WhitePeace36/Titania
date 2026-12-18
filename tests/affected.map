@@ -3991,3 +3991,7 @@ src/crypt_msg.cpp         ^wave_1181_s97_setup_shell_ole_ac\b
 tests/wave_1184_s98_msftedit_win11.c ^wave_1184_s98_msftedit_win11\b
 src/richedit.cpp          ^(richedit|wave_1162_p2_winrt_storage_msftedit_qmgr|wave_1184_s98_msftedit_win11)\b
 src/ordinals.inc          ^(wave_861|export_parity|eat_sparse_p3_470|wave_1162_p2_winrt_storage_msftedit_qmgr|wave_1184_s98_msftedit_win11)\b
+# wave_1188: Wave 19 residuals (iphlpapi GetExtendedUdpTable ALIGN_SIZE, schannel SslGetMaximumKeySize)
+tests/wave_1188_w19_udp6_schannel.c ^wave_1188_w19_udp6_schannel\b
+src/iphlpapi.cpp          ^(iphlpapi|wave_1152_anticheat_wmi_net_input|wave_1188_w19_udp6_schannel)\b
+src/eat_grouped_sat.cpp   ^(eat_sparse_grouped_472|wave_1164_p1_p2_final_tail|wave_1188_w19_udp6_schannel)\b

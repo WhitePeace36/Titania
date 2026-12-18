@@ -360,7 +360,8 @@ static void test_ipv6_udp_basic(void)
 
     DWORD sz = 0;
     DWORD rc = GetExtendedUdpTable(NULL, &sz, FALSE, AF_INET6, UDP_TABLE_BASIC, 0);
-    CHECK(rc == ERROR_INSUFFICIENT_BUFFER && sz >= 4 + 24 && (sz - 4) % 24 == 0);
+    /* Win11 SIZEOF_UDP6TABLE(N) = 4 + N * 24 + ALIGN_SIZE(8). */
+    CHECK(rc == ERROR_INSUFFICIENT_BUFFER && sz >= 4 + 24 + 8 && (sz - 4 - 8) % 24 == 0);
 
     /* Place exact-sized buffer right before a PAGE_NOACCESS guard page to catch any 28-byte overrun */
     char *pages = (char *)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
@@ -374,7 +375,7 @@ static void test_ipv6_udp_basic(void)
         CHECK(rc == NO_ERROR && sz2 == sz);
         if (rc == NO_ERROR) {
             DWORD n = *(DWORD *)exact;
-            CHECK(n >= 1 && sz2 == 4 + n * 24);
+            CHECK(n >= 1 && sz2 == 4 + n * 24 + 8);
             int found = 0;
             for (DWORD i = 0; i < n; i++) {
                 const BYTE *row = exact + 4 + i * 24;
@@ -389,10 +390,10 @@ static void test_ipv6_udp_basic(void)
         VirtualFree(pages, 0, MEM_RELEASE);
     }
 
-    /* Compare with UDP_TABLE_OWNER_PID (28-byte rows) */
+    /* Compare with UDP_TABLE_OWNER_PID (28-byte rows + ALIGN_SIZE(8)) */
     DWORD pid_sz = 0;
     rc = GetExtendedUdpTable(NULL, &pid_sz, FALSE, AF_INET6, UDP_TABLE_OWNER_PID, 0);
-    CHECK(rc == ERROR_INSUFFICIENT_BUFFER && pid_sz >= 4 + 28 && (pid_sz - 4) % 28 == 0);
+    CHECK(rc == ERROR_INSUFFICIENT_BUFFER && pid_sz >= 4 + 28 + 8 && (pid_sz - 4 - 8) % 28 == 0);
 
     closesocket(s);
     WSACleanup();

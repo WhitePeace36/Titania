@@ -676,12 +676,8 @@ TT_EXPORTS("cryptbase", cryptbase_eat472,
 
 static WINAPI DWORD tt_SslGetMaximumKeySize(DWORD reserved)
 {
-    if (reserved != 0) {
-        tt_set_last_error(ERR_INVALID_PARAM_);
-        return 0;
-    }
-    tt_set_last_error(0);
-    return 256;
+    (void)reserved;
+    return 2048;
 }
 
 static WINAPI void tt_SslGenerateRandomBits(BYTE *buf, LONG len)

@@ -1622,9 +1622,10 @@ DWORD put_table(void *buf, DWORD *size, const std::vector<conn> &rows, size_t ro
 {
     if (!size) return ERROR_INVALID_PARAMETER;
     tt_set_last_error(0);
-    size_t head = align > 4 ? align : 4, need = head + rowsz * rows.size();
+    /* Windows SIZEOF_*TABLE(N) = FIELD_OFFSET(table[0]) + N * rowsz + ALIGN_SIZE (8). */
+    size_t head = align > 4 ? align : 4, used = head + rowsz * rows.size(), need = used + 8;
     if (!buf || *size < need) { *size = (DWORD)need; return 122 /* ERROR_INSUFFICIENT_BUFFER */; }
-    memset(buf, 0, need);
+    memset(buf, 0, used);
     DWORD cnt = (DWORD)rows.size();
     memcpy(buf, &cnt, 4);
     for (size_t i = 0; i < rows.size(); i++) row(rows[i], (BYTE *)buf + head + rowsz * i);

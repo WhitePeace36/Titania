@@ -173,9 +173,9 @@ static void test_schannel(void)
     CHECK(pMaxKey != NULL, "schannel!SslGetMaximumKeySize");
     if (pMaxKey) {
         SetLastError(99);
-        CHECK(pMaxKey(0) == 256 && GetLastError() == 0, "SslGetMaximumKeySize(0) == 256");
+        CHECK(pMaxKey(0) == 2048 && GetLastError() == 99, "SslGetMaximumKeySize(0) == 2048 preserving GLE");
         SetLastError(0);
-        CHECK(pMaxKey(1) == 0 && GetLastError() == ERROR_INVALID_PARAMETER, "SslGetMaximumKeySize(1) invalid reserved");
+        CHECK(pMaxKey(1) == 2048 && GetLastError() == 0, "SslGetMaximumKeySize(1) == 2048 preserving GLE");
     }
     FreeLibrary(hm);
 }
