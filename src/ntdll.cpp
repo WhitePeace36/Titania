@@ -8828,10 +8828,14 @@ void tt_thread_shutdown_detach(tt_thread *t)
 {
     if (!t || thread_shutdown_detached) return;
     thread_shutdown_detached = true;
-    extern void tt_fls_thread_exit(tt_thread *t);
-    tt_fls_thread_exit(t);
+    extern void tt_fls_thread_callbacks(tt_thread *t);
+    extern void tt_fls_thread_free(tt_thread *t);
+    /* Win11 26100 LdrShutdownThread: run FLS callbacks (flags=1) before DLL_THREAD_DETACH,
+     * keeping TEB->FlsSlots valid during DLL_THREAD_DETACH, then free chunks (flags=2) after. */
+    tt_fls_thread_callbacks(t);
     tt_thread_attach_all(t, 3 /* DLL_THREAD_DETACH */);
     { extern void tt_com_thread_exit(void); tt_com_thread_exit(); }   /* ole32's: the thread leaves its COM apartment */
+    tt_fls_thread_free(t);
 }
 static WINAPI void tt_LdrShutdownThread(void)
 {
@@ -8842,7 +8846,10 @@ static WINAPI void tt_LdrShutdownThread(void)
 static WINAPI void tt_LdrShutdownProcess(void)
 {
     int prev = __atomic_exchange_n(&tt_process::shutdown_in_progress, 1, __ATOMIC_ACQ_REL);
-    if (!prev && tt_thread_has_teb()) {
+    if (prev) return;
+    extern void tt_loader_mark_shutdown(void);
+    tt_loader_mark_shutdown();
+    if (tt_thread_has_teb()) {
         if (tt_thread *t = tt_current()) {
             extern void tt_fls_thread_exit(tt_thread *t);
             tt_fls_thread_exit(t);

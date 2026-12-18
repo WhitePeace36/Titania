@@ -210,7 +210,8 @@ static void test_ldr_live_truth(void)
         CHECK(c[1] == 0 && c[2] == 0, "orig DllMain NOT called for thread attach/detach (%ld/%ld)", c[1], c[2]);
         CHECK(c[4] == 1 && c[5] == 1, "new DllMain2 called for thread attach & detach (%ld/%ld)", c[4], c[5]);
         CHECK((c[7] & LDRP_IMAGE_DLL) != 0, "LDRP_IMAGE_DLL set before DLL_PROCESS_ATTACH");
-        CHECK((c[7] & LDRP_PROCESS_ATTACH_CALLED) == 0, "LDRP_PROCESS_ATTACH_CALLED NOT set yet during DLL_PROCESS_ATTACH");
+        /* Win10/11 LdrpInitializeNode sets EntryProcessed | ProcessAttachCalled before invoking DllMain */
+        CHECK((c[7] & LDRP_PROCESS_ATTACH_CALLED) != 0, "LDRP_PROCESS_ATTACH_CALLED set during DLL_PROCESS_ATTACH");
 
         /* Test FreeLibrary calls DllMain2(DLL_PROCESS_DETACH) (cannot read counts after unload,
          * so verify clean unload without faulting). */

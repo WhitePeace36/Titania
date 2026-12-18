@@ -1177,44 +1177,53 @@ static inline uint16_t thread_same_teb_flags(const tt_thread *t)
 static void thread_attach_calls(void *p)
 {
     tt_thread *t = (tt_thread *)p;
-    bool skip_attach = (thread_same_teb_flags(t) & (TEB_STF_SKIP_THREAD_ATTACH | TEB_STF_SKIP_LOADER_INIT)) != 0;
-    if (!skip_attach) tt_tls_alloc_for_thread(t);
+    uint16_t sf = thread_same_teb_flags(t);
+    if (!(sf & TEB_STF_SKIP_LOADER_INIT)) tt_tls_alloc_for_thread(t);
     apply_pending(t);   /* priority/affinity set before it ran */
     if (tt_dbg_on) tt_dbg_thread_start(t);   /* CREATE_THREAD_DEBUG_EVENT, before DLL_THREAD_ATTACH as on Windows */
-    if (!skip_attach) tt_thread_attach_all(t, 2 /* DLL_THREAD_ATTACH */);
-}
-/* A thread's first way into user mode, then thread_attach_calls. x86-64: through ntdll!LdrInitializeThunk with the
- * initial context's Rcx, Rdx, Rip and Rsp, the ones a SetThreadContext before the first resume set (instrcb.cpp: its
- * hooks and the instrumentation callback see them as on Windows); what a hook changed there is the thread's start, as
- * Windows' LdrInitializeThunk continues that CONTEXT (thread_trampoline: a moved Rip or Rsp goes there). */
-static void thread_init_calls(void *p)
-{
-    tt_thread *t = (tt_thread *)p;
-    uint16_t sf = thread_same_teb_flags(t);
-#ifdef __x86_64__
-    if (!(sf & TEB_STF_SKIP_LOADER_INIT)) {
-        extern void tt_instr_thread_start(ULONG_PTR regs[4]);
-        CONTEXT *ic = t->init_ctx;
-        const ULONG_PTR in[4] = { ic ? ic->Rcx : (ULONG_PTR)(t->win32_start ? t->win32_start : (void *)t->start), ic ? ic->Rdx : (ULONG_PTR)t->arg,
-                                  ic ? ic->Rip : (ULONG_PTR)rtl_user_thread_start_addr(), ic ? ic->Rsp : t->init_sp };
-        ULONG_PTR r[4] = { in[0], in[1], in[2], in[3] };
-        tt_instr_thread_start(r);
-        if (memcmp(r, in, sizeof in)) {
-            if (!ic && (ic = (CONTEXT *)aligned_alloc(16, (sizeof(CONTEXT) + 15) & ~(size_t)15))) { initial_context(t, ic); t->init_ctx = ic; }
-            if (ic) { ic->Rcx = r[0]; ic->Rdx = r[1]; ic->Rip = r[2]; ic->Rsp = r[3]; }
-            else TT_TRACE("thread %d: LdrInitializeThunk context change lost (no memory)\n", (int)t->tid);
-        }
-    }
-#else
-    (void)sf;
-#endif
-    thread_attach_calls(p);
+    if (!(sf & (TEB_STF_SKIP_THREAD_ATTACH | TEB_STF_SKIP_LOADER_INIT)))
+        tt_thread_attach_all(t, 2 /* DLL_THREAD_ATTACH */);
 }
 static void thread_early_apcs(void *p)
 {
     tt_thread *t = (tt_thread *)p;
     __atomic_store_n(&t->user_alerted, 0, __ATOMIC_RELEASE);
     tt_run_apcs();
+}
+static void thread_attach_and_apcs(void *p)
+{
+    tt_thread *t = (tt_thread *)p;
+    thread_attach_calls(t);
+    uint32_t st = START_GO;
+    __atomic_compare_exchange_n(&t->resume_futex, &st, START_RUNNING, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    if (st != START_KILLED && !(thread_same_teb_flags(t) & TEB_STF_SKIP_LOADER_INIT))
+        thread_early_apcs(t);
+}
+/* A thread's first way into user mode: x86-64 goes through ntdll!LdrInitializeThunk, which runs
+ * thread_attach_and_apcs (TLS, DLL_THREAD_ATTACH, NtTestAlert) and then NtContinue LAST (matching Win11 26100). */
+static void thread_init_calls(void *p)
+{
+    tt_thread *t = (tt_thread *)p;
+    uint16_t sf = thread_same_teb_flags(t);
+#ifdef __x86_64__
+    if (!(sf & TEB_STF_SKIP_LOADER_INIT)) {
+        extern void tt_instr_thread_start(ULONG_PTR regs[4], void (*on_enter)(void *), void *arg);
+        CONTEXT *ic = t->init_ctx;
+        const ULONG_PTR in[4] = { ic ? ic->Rcx : (ULONG_PTR)(t->win32_start ? t->win32_start : (void *)t->start), ic ? ic->Rdx : (ULONG_PTR)t->arg,
+                                  ic ? ic->Rip : (ULONG_PTR)rtl_user_thread_start_addr(), ic ? ic->Rsp : t->init_sp };
+        ULONG_PTR r[4] = { in[0], in[1], in[2], in[3] };
+        tt_instr_thread_start(r, thread_attach_and_apcs, t);
+        if (memcmp(r, in, sizeof in)) {
+            if (!ic && (ic = (CONTEXT *)aligned_alloc(16, (sizeof(CONTEXT) + 15) & ~(size_t)15))) { initial_context(t, ic); t->init_ctx = ic; }
+            if (ic) { ic->Rcx = r[0]; ic->Rdx = r[1]; ic->Rip = r[2]; ic->Rsp = r[3]; }
+            else TT_TRACE("thread %d: LdrInitializeThunk context change lost (no memory)\n", (int)t->tid);
+        }
+        return;
+    }
+#else
+    (void)sf;
+#endif
+    thread_attach_and_apcs(t);
 }
 /* fn(arg) with the stack pointer at sp (16-byte aligned) */
 extern "C" void tt_call_at_sp(void (*fn)(void *), void *arg, uintptr_t sp);
@@ -1377,8 +1386,6 @@ static void *thread_trampoline(void *p)
             st = START_GO;
             __atomic_compare_exchange_n(&t->resume_futex, &st, START_RUNNING, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
             if (st != START_KILLED) {
-                if (!(thread_same_teb_flags(t) & 0x4000u /* SkipLoaderInit */))
-                    tt_call_at_sp(thread_early_apcs, t, (t->init_sp - 1024) & ~(uintptr_t)15);
                 DWORD (WINAPI *start)(void *) = t->start; void *arg = t->arg;
                 if (const CONTEXT *ic = t->init_ctx) {   /* SetThreadContext before it ran */
 #ifdef __x86_64__
@@ -1415,10 +1422,10 @@ static void *thread_trampoline(void *p)
                 }
 #ifdef __x86_64__
                 if (!is_host_titania_code((const void *)start)) {
-                    if (void *ew = tt_ntdll_entry_thunk()) {
+                    if (void *ew = tt_ntdll_rtl_user_thread_start()) {
                         memset((void *)t->init_sp, 0, 0x100);
                         start_ymm(t);
-                        code = tt_call_guest_thread_x64(ew, (void *)start, arg, tt_k32_btit_thunk(), t->init_sp, &guest_entry_host_rsp);
+                        code = tt_call_guest_thread_x64(ew, (void *)start, arg, nullptr, t->init_sp, &guest_entry_host_rsp);
                     } else {
                         start_ymm(t);
                         code = tt_call_entry(start, arg, t->crt_kind ? TT_ENTRY_BEGINTHREAD : TT_ENTRY_THREAD);
@@ -2015,9 +2022,9 @@ static void *win_main_thread(void *p)
     }
 #ifdef __x86_64__
     int code;
-    if (void *ew = tt_ntdll_entry_thunk()) {
+    if (void *ew = tt_ntdll_rtl_user_thread_start()) {
         memset((void *)init_sp, 0, 0x100);
-        code = (int)tt_call_guest_thread_x64(ew, (void *)entry, entry_arg, tt_k32_btit_thunk(), init_sp, &guest_entry_host_rsp);
+        code = (int)tt_call_guest_thread_x64(ew, (void *)entry, entry_arg, nullptr, init_sp, &guest_entry_host_rsp);
     } else {
         code = (int)tt_call_entry((DWORD (WINAPI *)(void *))entry, entry_arg, TT_ENTRY_THREAD);
     }

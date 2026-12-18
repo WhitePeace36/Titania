@@ -103,8 +103,17 @@ static inline bool module_dying(const tt_module *m)
     return !m || __atomic_load_n(&m->unloading, __ATOMIC_ACQUIRE) ||
            (!m->builtin && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0);
 }
-#define LDRP_PROCESS_ATTACH_FAILED 0x00100000u   /* LDR_DATA_TABLE_ENTRY.Flags.ProcessAttachFailed: DllMain returned FALSE */
-#define LDRP_REDIRECTED 0x10000000u   /* LDR_DATA_TABLE_ENTRY.Flags.Redirected: loaded through an activation context */
+#define LDRP_LOAD_NOTIFICATIONS_SENT 0x00000008u /* LDR_DATA_TABLE_ENTRY.Flags.LoadNotificationsSent */
+#define LDRP_PROCESS_STATIC_IMPORT   0x00000020u /* LDR_DATA_TABLE_ENTRY.Flags.ProcessStaticImport */
+#define LDRP_IN_LEGACY_LISTS         0x00000040u /* LDR_DATA_TABLE_ENTRY.Flags.InLegacyLists */
+#define LDRP_IN_INDEXES              0x00000080u /* LDR_DATA_TABLE_ENTRY.Flags.InIndexes */
+#define LDRP_IN_EXCEPTION_TABLE      0x00000200u /* LDR_DATA_TABLE_ENTRY.Flags.InExceptionTable */
+#define LDRP_PROCESS_ATTACH_FAILED   0x00100000u /* LDR_DATA_TABLE_ENTRY.Flags.ProcessAttachFailed: DllMain returned FALSE */
+#define LDRP_REDIRECTED              0x10000000u /* LDR_DATA_TABLE_ENTRY.Flags.Redirected: loaded through an activation context */
+enum {
+    LdrModulesInitError = -4,
+    LdrModulesUnloading = -1,
+};
 /* a DLL an activation context redirected is not that name outside the context (Windows: LoadLibrary of the bare name
  * there is ERROR_MOD_NOT_FOUND, not the redirected module); a load under the context finds it by its file */
 static inline tt_module *find_live_module_by_name_locked(const char *name)
@@ -125,6 +134,7 @@ extern bool tt_mscoree_present(void);
 extern bool tt_amd_gpu_installed(void);
 extern bool tt_gameinput_present(void);
 extern void tt_share_image_add(const void *key, const char *path);
+extern tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked);
 
 namespace tt_loader {
 /* defined in one file of the loader.cpp group and used by the others */

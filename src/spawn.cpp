@@ -830,17 +830,21 @@ static uint32_t start_apc_n;   /* the early-bird APCs the primary thread took at
  * suspended run now, as Windows delivers them (ntdll's NtTestAlert at the end of LdrInitializeThunk) */
 void tt_spawn_run_start_apcs(void)
 {
-    if (!start_apc_n) return;
-    const tt_spawn_shared *sh = tt_spawn_info;
-    typedef NTSTATUS (WINAPI *qat_t)(HANDLE, void *, ULONG_PTR, ULONG_PTR, ULONG_PTR);
-    qat_t qat = (qat_t)tt_builtin_lookup("ntdll", "NtQueueApcThread");
-    for (uint32_t i = 0; i < start_apc_n && i < 8; i++) {
-        void *fn = (void *)(uintptr_t)sh->apc[i][0];
-        ULONG_PTR a1 = (ULONG_PTR)sh->apc[i][1], a2 = (ULONG_PTR)sh->apc[i][2], a3 = (ULONG_PTR)sh->apc[i][3];
-        if (sh->apc_user & (1u << i)) tt_queue_apc(tt_current(), (void (WINAPI *)(ULONG_PTR))fn, a1);
-        else if (qat) qat((HANDLE)(LONG_PTR)-2, fn, a1, a2, a3);
+    if (start_apc_n) {
+        const tt_spawn_shared *sh = tt_spawn_info;
+        typedef NTSTATUS (WINAPI *qat_t)(HANDLE, void *, ULONG_PTR, ULONG_PTR, ULONG_PTR);
+        qat_t qat = (qat_t)tt_builtin_lookup("ntdll", "NtQueueApcThread");
+        for (uint32_t i = 0; i < start_apc_n && i < 8; i++) {
+            void *fn = (void *)(uintptr_t)sh->apc[i][0];
+            ULONG_PTR a1 = (ULONG_PTR)sh->apc[i][1], a2 = (ULONG_PTR)sh->apc[i][2], a3 = (ULONG_PTR)sh->apc[i][3];
+            if (sh->apc_user & (1u << i)) tt_queue_apc(tt_current(), (void (WINAPI *)(ULONG_PTR))fn, a1);
+            else if (qat) qat((HANDLE)(LONG_PTR)-2, fn, a1, a2, a3);
+        }
+        start_apc_n = 0;
     }
-    start_apc_n = 0;
+    if (tt_thread_has_teb()) {
+        if (tt_thread *t = tt_current()) __atomic_store_n(&t->user_alerted, 0, __ATOMIC_RELEASE);
+    }
     tt_run_apcs();
 }
 bool tt_spawn_child_wait_resume(const CONTEXT *init, CONTEXT *start)

@@ -42,7 +42,7 @@ static WINAPI HMODULE u8_LoadLibrary(LPCSTR name, char *dir = nullptr, DWORD fla
     const char *prev_dir = load_dir;
     DWORD prev_flags = load_flags;
     load_dir = dir; load_flags = flags;
-    tt_module *m = tt_load_library(name, &err);
+    tt_module *m = tt_load_library_impl(name, &err, true);
     load_dir = prev_dir; load_flags = prev_flags;
     free(dir);
     if (!m) {
@@ -51,7 +51,12 @@ static WINAPI HMODULE u8_LoadLibrary(LPCSTR name, char *dir = nullptr, DWORD fla
         ldr_set_last_err(err);
         return NULL;
     }
-    pthread_mutex_lock(&tt_loader_lock);   /* recursive: m stays while its result is checked */
+    /* For native DLLs, load_library_impl kept tt_loader_lock held across notify_dll(LOADED) -> DllMain so
+     * no other thread can observe or FreeLibrary m before DllMain completes. */
+    if (m->builtin) {
+        if (m->nfwd_deps) tt_process_attach_module(m);
+        return m->base;
+    }
     tt_process_attach_module(m);
     if (m->init_failed) {   /* DllMain returned FALSE or ended with an exception: unloaded again */
         /* also for an exception in DllMain: STATUS_DLL_INIT_FAILED, not the exception's code (Windows 26100 oracle
@@ -234,15 +239,17 @@ struct LDR_DLL_NOTIFICATION_DATA_ { ULONG Flags; const UNICODE_STRING *FullDllNa
 void tt_loader::notify_dll(tt_module *m, ULONG reason)
 {
     if (tt_dbg_on) tt_dbg_dll(m, reason == 1);   /* LOAD_DLL/UNLOAD_DLL_DEBUG_EVENT, under the loader lock as on Windows */
-    if (!dll_notifs || !m->ldr) return;
-    LDR_DLL_NOTIFICATION_DATA_ d = { 0, &m->ldr->FullDllName, &m->ldr->BaseDllName, m->base, (ULONG)m->size };
-    std::vector<dll_notif> snap;   /* a callback may unregister itself or another */
-    for (dll_notif *n = dll_notifs; n; n = n->next) snap.push_back(*n);
-    for (dll_notif &n : snap) {
-        bool live = false;
-        for (dll_notif *k = dll_notifs; k && !live; k = k->next) live = k->fn == n.fn && k->ctx == n.ctx;
-        if (live) { tt::AppCall app; n.fn(reason, &d, n.ctx); }
+    if (dll_notifs && m->ldr) {
+        LDR_DLL_NOTIFICATION_DATA_ d = { 0, &m->ldr->FullDllName, &m->ldr->BaseDllName, m->base, (ULONG)m->size };
+        std::vector<dll_notif> snap;   /* a callback may unregister itself or another */
+        for (dll_notif *n = dll_notifs; n; n = n->next) snap.push_back(*n);
+        for (dll_notif &n : snap) {
+            bool live = false;
+            for (dll_notif *k = dll_notifs; k && !live; k = k->next) live = k->fn == n.fn && k->ctx == n.ctx;
+            if (live) { tt::AppCall app; n.fn(reason, &d, n.ctx); }
+        }
     }
+    if (reason == 1 && m->ldr) __atomic_fetch_or(&m->ldr->Flags, LDRP_LOAD_NOTIFICATIONS_SENT, __ATOMIC_RELEASE);
 }
 static WINAPI NTSTATUS tt_LdrRegisterDllNotification(ULONG flags, void (WINAPI *fn)(ULONG, const void *, void *), void *ctx, void **cookie)
 {
@@ -469,7 +476,10 @@ static void finish_unload(tt_module *m, const std::vector<tt_module *> &unit)
  * each then sends LDR_DLL_NOTIFICATION_REASON_UNLOADED (after its DETACH, before the unmap). Loader lock held. */
 static void unload_unit(std::vector<tt_module *> &unit)
 {
-    for (tt_module *m : unit) __atomic_store_n(&m->unloading, true, __ATOMIC_RELEASE);
+    for (tt_module *m : unit) {
+        __atomic_store_n(&m->unloading, true, __ATOMIC_RELEASE);
+        if (m->ldr && m->ldr->DdagNode) __atomic_store_n(&m->ldr->DdagNode->State, LdrModulesUnloading, __ATOMIC_RELEASE);
+    }
     if (unit.size() > 1) reverse_init_order(unit);
     for (tt_module *m : unit) detach_module(m);
     for (tt_module *m : unit) finish_unload(m, unit);

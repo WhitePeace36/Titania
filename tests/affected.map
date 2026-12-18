@@ -4428,3 +4428,15 @@ src/msvcrt_eh32.cpp       ^(wave_1233_hotpath_perf_debug|seh32)\b
 # wave_1234_vk_resize_suboptimal: local Vulkan swapchain VK_SUBOPTIMAL_KHR on HWND resize
 tests/wave_1234_vk_resize_suboptimal.c ^wave_1234_vk_resize_suboptimal\b
 src/vulkan.cpp            ^(vkinfo|vkclear|vkwsi|wave_1234_vk_resize_suboptimal)\b
+
+# wave_1235_ldr_lifecycle_hooks: loader lifecycle, FLS/APC/TLS/shutdown, x64 hooks, ntdll .data MEM_IMAGE & forged-RA dump
+tests/wave_1235_ldr_lifecycle_hooks.c ^wave_1235_ldr_lifecycle_hooks\b
+src/loader.cpp            ^wave_1235_ldr_lifecycle_hooks\b
+src/loader_api.cpp        ^wave_1235_ldr_lifecycle_hooks\b
+src/loader_internal.h     ^wave_1235_ldr_lifecycle_hooks\b
+src/process.cpp           ^wave_1235_ldr_lifecycle_hooks\b
+src/process_thread.cpp    ^wave_1235_ldr_lifecycle_hooks\b
+src/spawn.cpp             ^wave_1235_ldr_lifecycle_hooks\b
+src/ntdll.cpp             ^wave_1235_ldr_lifecycle_hooks\b
+src/sync.cpp              ^wave_1235_ldr_lifecycle_hooks\b
+src/instrcb.cpp           ^wave_1235_ldr_lifecycle_hooks\b

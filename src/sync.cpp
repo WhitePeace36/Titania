@@ -3998,6 +3998,24 @@ static CRITICAL_SECTION *fast_peb_lock(void)
     return exp;
 }
 extern "C" void *tt_fast_peb_lock_ptr(void) { return fast_peb_lock(); }
+extern "C" void tt_fast_peb_lock_relocate(void *dst)
+{
+    if (!dst) return;
+    CRITICAL_SECTION *nc = (CRITICAL_SECTION *)dst;
+    CRITICAL_SECTION *old = __atomic_load_n(&g_fast_peb_lock_ptr, __ATOMIC_ACQUIRE);
+    if (old == nc) return;
+    if (old) {
+        *nc = *old;
+    } else {
+        memset(nc, 0, sizeof *nc);
+        nc->DebugInfo = (void *)(LONG_PTR)-1;
+        nc->LockCount = -1;
+        nc->SpinCount = 4000;
+    }
+    __atomic_store_n(&g_fast_peb_lock_ptr, nc, __ATOMIC_RELEASE);
+    if (tt_peb) *(void **)(tt_peb + PEB_FastPebLock) = nc;
+    if (old && old != &g_fast_peb_lock_fallback) munmap(old, 0x1000);
+}
 extern "C" void tt_fast_peb_lock_acquire(void) { tt_EnterCriticalSection(fast_peb_lock()); }
 extern "C" void tt_fast_peb_lock_release(void) { tt_LeaveCriticalSection(fast_peb_lock()); }
 extern "C" BOOLEAN tt_fast_peb_lock_try(void) { return tt_TryEnterCriticalSection(fast_peb_lock()) ? TRUE : FALSE; }
@@ -5323,6 +5341,21 @@ static WINAPI void tt_RtlProcessFlsData(void *teb_fls_data, ULONG flags)
     }
 }
 void tt_fls_destroy(void **values) { tt_RtlProcessFlsData(values, 3); }
+
+void tt_fls_thread_callbacks(tt_thread *t)
+{
+    (void)t;
+    if (TEB_FLS_DATA_ *d = fls_cur_get()) tt_RtlProcessFlsData(d, 1);
+}
+
+void tt_fls_thread_free(tt_thread *t)
+{
+    (void)t;
+    if (TEB_FLS_DATA_ *d = fls_cur_get()) {
+        fls_cur_set(NULL);
+        tt_RtlProcessFlsData(d, 2);
+    }
+}
 
 void tt_fls_thread_exit(tt_thread *t)
 {

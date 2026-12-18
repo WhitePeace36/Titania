@@ -115,6 +115,50 @@ static ldr_global_mem *ldr_globals(void)
     return exp;
 }
 static inline rtl_cs &loader_lock_mirror(void) { return ldr_globals()->loader_lock; }
+/* Relocate ldr_global_mem (PEB->Ldr, ldr_hash_table[32], PEB->LoaderLock) into ntdll.dll's
+ * .data page (MEM_IMAGE) once ntdll maps, preserving any modules already linked (main EXE). */
+extern "C" void tt_fast_peb_lock_relocate(void *dst);
+static void relocate_ldr_globals_to_ntdll(ldr_global_mem *dst)
+{
+    ldr_global_mem *old = __atomic_load_n(&g_ldr_globals, __ATOMIC_ACQUIRE);
+    if (old == dst) return;
+    memset(dst, 0, sizeof *dst);
+    auto move_list = [](LIST_ENTRY *oh, LIST_ENTRY *nh) {
+        if (!oh->Flink || oh->Flink == oh) {
+            nh->Flink = nh->Blink = nh;
+        } else {
+            nh->Flink = oh->Flink;
+            nh->Blink = oh->Blink;
+            nh->Flink->Blink = nh;
+            nh->Blink->Flink = nh;
+        }
+    };
+    if (old) {
+        dst->ldr.Length = old->ldr.Length;
+        dst->ldr.Initialized = old->ldr.Initialized;
+        dst->ldr.SsHandle = old->ldr.SsHandle;
+        dst->ldr.EntryInProgress = old->ldr.EntryInProgress;
+        dst->ldr.ShutdownInProgress = old->ldr.ShutdownInProgress;
+        dst->ldr.ShutdownThreadId = old->ldr.ShutdownThreadId;
+        move_list(&old->ldr.InLoadOrderModuleList, &dst->ldr.InLoadOrderModuleList);
+        move_list(&old->ldr.InMemoryOrderModuleList, &dst->ldr.InMemoryOrderModuleList);
+        move_list(&old->ldr.InInitializationOrderModuleList, &dst->ldr.InInitializationOrderModuleList);
+        for (int i = 0; i < 32; i++) move_list(&old->hash_table[i], &dst->hash_table[i]);
+        dst->loader_lock = old->loader_lock;
+    } else {
+        dst->loader_lock = { NULL, -1, 0, NULL, NULL, 0 };
+    }
+    __atomic_store_n(&g_ldr_globals, dst, __ATOMIC_RELEASE);
+    if (ldr_data) {
+        ldr_data = &dst->ldr;
+        ldr_hash_table = dst->hash_table;
+    }
+    if (tt_peb) {
+        if (ldr_data) *(PEB_LDR_DATA **)(tt_peb + PEB_Ldr) = &dst->ldr;
+        *(rtl_cs **)(tt_peb + PEB_LoaderLock) = &dst->loader_lock;
+    }
+    if (old && old != &g_ldr_globals_fallback) munmap(old, 0x1000);
+}
 
 WCHAR *tt_ldr_dup_win_path(const char *utf8)
 {
@@ -201,14 +245,16 @@ static void module_link(tt_module *m)
     const WCHAR *bn = m->win_path;
     for (const WCHAR *p = m->win_path; *p; p++) if (*p == '\\') bn = p + 1;
     make_ustr(&e->BaseDllName, bn);
-    ULONG flags = 0;
+    ULONG flags = LDRP_IN_LEGACY_LISTS | LDRP_IN_INDEXES;
     ULONG stamp = 0;
     if (m->base) {
         IMAGE_NT_HEADERS_N *nt = nt_headers(m->base);
         if (nt->FileHeader.Characteristics & 0x2000 /* IMAGE_FILE_DLL */) flags |= LDRP_IMAGE_DLL;
         stamp = nt->FileHeader.TimeDateStamp;
+        if (TT_64 && (m->npdata > 0 || pe_dir(m->base, DIR_EXCEPTION)->Size > 0)) flags |= LDRP_IN_EXCEPTION_TABLE;
     }
-    if (m->relocated) flags |= LDRP_IMAGE_NOT_AT_BASE;
+    if (m != tt_main_module && (loading_exe_imports || (m->builtin && !__atomic_load_n(&processes_attached, __ATOMIC_ACQUIRE))))
+        flags |= LDRP_PROCESS_STATIC_IMPORT;
     if (m->builtin) flags |= LDRP_IMAGE_DLL | LDRP_ENTRY_PROCESSED | LDRP_PROCESS_ATTACH_CALLED;
     e->Flags = flags;
     e->TimeDateStamp = stamp;
@@ -220,7 +266,7 @@ static void module_link(tt_module *m)
     LDR_DDAG_NODE *dag = (LDR_DDAG_NODE *)tt_heap_alloc(sizeof *dag, true);
     if (dag) {
         dag->Modules.Flink = dag->Modules.Blink = &dag->Modules;
-        dag->State = LdrModulesReadyToRun;
+        dag->State = (m->builtin || m->initialized) ? LdrModulesReadyToRun : LdrModulesMapped;
         list_append(&dag->Modules, &e->NodeModuleLink);
         e->DdagNode = dag;
     }
@@ -1182,6 +1228,8 @@ enum : uint32_t {
     NT_DATA_FLTUSED_OFF = 0x40,   /* ntdll!_fltused (int32_t = 1) in .data page */
     NT_DATA_INITBLK_OFF = 0x100,  /* ntdll!LdrSystemDllInitBlock (PS_SYSTEM_DLL_INIT_BLOCK, 0xF0 bytes) */
     NT_DATA_PTRS_OFF    = 0x200,  /* ntdll nt_body_ptrs[] off .data + 0 so blind .data + 0 writes cannot clobber RtlUserThreadStart */
+    NT_DATA_LDR_OFF     = 0x400,  /* ntdll in-image ldr_global_mem (PEB->Ldr, LdrpHashTable[32], PEB->LoaderLock) */
+    NT_DATA_PEBLOCK_OFF = 0x800,  /* ntdll in-image PEB->FastPebLock (RTL_CRITICAL_SECTION) */
     K32_DATA_PTRS_OFF   = 0x200,  /* kernel32 k32_body_ptrs (GetProcAddress) off .data + 0 */
     KB_DATA_PTRS_OFF    = 0x200,  /* kernelbase kb_ntcall tail pointer (tt_kb_ntcall_ret) off .data + 0 */
     U32_DATA_SHAREDINFO_OFF = 0x000, /* user32!gSharedInfo (SHAREDINFO, <= 0x240 bytes) */
@@ -1403,6 +1451,9 @@ extern "C" void *tt_ntb_guest_scratch(size_t sz, size_t align)
 #endif
 static_assert(NT_DATA_UNIXCALL_OFF + 8 <= NT_DATA_FLTUSED_OFF, "__wine_unix_call_dispatcher fits before _fltused");
 static_assert(NT_DATA_INITBLK_OFF + sizeof(PS_SYSTEM_DLL_INIT_BLOCK) <= NT_DATA_PTRS_OFF, "nt_body_ptrs past LdrSystemDllInitBlock");
+static_assert(NT_DATA_PTRS_OFF + 0x40 <= NT_DATA_LDR_OFF, "ldr_global_mem past nt_body_ptrs");
+static_assert(NT_DATA_LDR_OFF + sizeof(ldr_global_mem) <= NT_DATA_PEBLOCK_OFF, "FastPebLock past ldr_global_mem");
+static_assert(NT_DATA_PEBLOCK_OFF + sizeof(rtl_cs) <= 0x1000u, "FastPebLock fits ntdll .data page");
 struct TT_USER32_WNDMSG {
     DWORD maxMsgs;
     uint8_t *abMsgs;
@@ -2293,6 +2344,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
                 int sn = use_stubs ? tt_syscall_stub_index(stub_set(lname), en) : -1;
                 if (sn >= 0) { f = L.stubs_rva + 32u * (uint32_t)sn; has_special = true; }   /* the system call stub, the address GetProcAddress gives */
                 if (body_rva && !strcmp(en, "GetProcAddress")) { f = body_rva; has_special = true; }   /* kernel32's in-image body */
+                if (body_rva && !strcmp(en, "BaseThreadInitThunk")) { f = body_rva + K32_BODY_BTIT_OFF; has_special = true; }
 #endif
                 if (ntb_rva) {
                     if (!strcmp(en, "RtlUserThreadStart")) { f = ntb_rva + NT_BODY_UTS_OFF; has_special = true; }
@@ -2512,7 +2564,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
             pdata_add(L.nt_body_rva + NT_BODY_USERBP_OFF,  L.nt_body_rva + NT_BODY_USERBP_OFF + 2u);
             pdata_add(L.nt_body_rva + NT_BODY_DBGBP_OFF,   L.nt_body_rva + NT_BODY_DBGBP_OFF + 2u);
             pdata_add(L.nt_body_rva + NT_BODY_RTLDISP_OFF, L.nt_body_rva + NT_BODY_RTLDISP_OFF + NT_BODY_JMP + 6u);
-            pdata_add(L.nt_body_rva + NT_BODY_ENTRY_OFF,   L.nt_body_rva + NT_BODY_ENTRY_OFF + 49u, L.unwind_rva + 12u);
+            pdata_add(L.nt_body_rva + NT_BODY_ENTRY_OFF,   L.nt_body_rva + NT_BODY_ENTRY_OFF + 53u, L.unwind_rva + 12u);
             pdata_add(L.nt_body_rva + NT_BODY_TLS_OFF,     L.nt_body_rva + NT_BODY_TLS_OFF + 44u,   L.unwind_rva + 4u);
             pdata_add(L.nt_body_rva + NT_BODY_SVC_OFF,     L.nt_body_rva + NT_BODY_SVC_OFF + 1u);
             pdata_add(L.nt_body_rva + NT_BODY_VEH_OFF,     L.nt_body_rva + NT_BODY_VEH_OFF + 27u,   L.unwind_rva + 60u);
@@ -2996,31 +3048,34 @@ static void nt_body_code(uint8_t *at, uint32_t code_rva, uint32_t ptr_rva)
     at[NT_BODY_DBGBP_OFF]  = 0xCC; at[NT_BODY_DBGBP_OFF + 1]  = 0xC3;   /* int3; ret */
     emit(NT_BODY_RTLDISP_OFF, 0x18);
     /* In-image x64 Windows-shaped thread/EXE entry frame (sub rsp, 0x48, matching ntdll!RtlUserThreadStart):
-     * entered via jmp at RSP = init_sp (8 mod 16, [init_sp]==0) with rcx=start, rdx=arg, r8=k32_btit (or 0)
-     * and all other GPRs zeroed. Calls kernel32!BaseThreadInitThunk (0x28 frame) -> start(arg) with zero
-     * host-ELF pointers in any register or on the guest stack, unwinding cleanly through kernel32 -> ntdll -> RIP=0.
+     * entered via RtlUserThreadStart at RSP = init_sp (8 mod 16, [init_sp]==0) with rcx=start, rdx=arg.
+     * Loads kernel32!BaseThreadInitThunk from nt_body_ptrs[0x38] (surviving inline hooks on RtlUserThreadStart
+     * that clobber volatile r8), calls BaseThreadInitThunk(0, start, arg) -> start(arg) with zero host-ELF
+     * pointers on stack, unwinding cleanly through kernel32 -> ntdll -> RIP=0.
      * On normal return, tail-jumps via nt_body_ptrs[0x30] to tt_guest_thread_return(ecx=exit_code). */
-    uint8_t entry_wrap[49] = {
+    uint8_t entry_wrap[53] = {
         0x48, 0x83, 0xEC, 0x48,             /*  0: sub rsp, 0x48 */
-        0x4D, 0x85, 0xC0,                   /*  4: test r8, r8 */
-        0x74, 0x0F,                         /*  7: jz +15 (-> 24) */
-        0x4C, 0x89, 0xC0,                   /*  9: mov rax, r8 (k32_btit) */
-        0x49, 0x89, 0xD0,                   /* 12: mov r8, rdx (arg) */
-        0x48, 0x89, 0xCA,                   /* 15: mov rdx, rcx (start) */
-        0x31, 0xC9,                         /* 18: xor ecx, ecx */
-        0xFF, 0xD0,                         /* 20: call rax (BaseThreadInitThunk) */
-        0xEB, 0x0D,                         /* 22: jmp +13 (-> 37) */
-        0x48, 0x89, 0xC8,                   /* 24: mov rax, rcx (start) */
-        0x48, 0x89, 0xD1,                   /* 27: mov rcx, rdx (arg) */
-        0x48, 0x89, 0xC2,                   /* 30: mov rdx, rax (start) */
-        0x31, 0xC0,                         /* 33: xor eax, eax */
-        0xFF, 0xD2,                         /* 35: call rdx (start) */
-        0x89, 0xC1,                         /* 37: mov ecx, eax */
-        0x48, 0x83, 0xC4, 0x48,             /* 39: add rsp, 0x48 */
-        0xFF, 0x25, 0x00, 0x00, 0x00, 0x00, /* 43: jmp [rip + nt_body_ptrs[0x30]] */
+        0x48, 0x8B, 0x05, 0, 0, 0, 0,       /*  4: mov rax, [rip + nt_body_ptrs[0x38]] */
+        0x48, 0x85, 0xC0,                   /* 11: test rax, rax */
+        0x74, 0x0C,                         /* 14: jz +12 (-> 28) */
+        0x49, 0x89, 0xD0,                   /* 16: mov r8, rdx (arg) */
+        0x48, 0x89, 0xCA,                   /* 19: mov rdx, rcx (start) */
+        0x31, 0xC9,                         /* 22: xor ecx, ecx */
+        0xFF, 0xD0,                         /* 24: call rax (BaseThreadInitThunk) */
+        0xEB, 0x0D,                         /* 26: jmp +13 (-> 41) */
+        0x48, 0x89, 0xC8,                   /* 28: mov rax, rcx (start) */
+        0x48, 0x89, 0xD1,                   /* 31: mov rcx, rdx (arg) */
+        0x48, 0x89, 0xC2,                   /* 34: mov rdx, rax (start) */
+        0x31, 0xC0,                         /* 37: xor eax, eax */
+        0xFF, 0xD2,                         /* 39: call rdx (start) */
+        0x89, 0xC1,                         /* 41: mov ecx, eax */
+        0x48, 0x83, 0xC4, 0x48,             /* 43: add rsp, 0x48 */
+        0xFF, 0x25, 0x00, 0x00, 0x00, 0x00, /* 47: jmp [rip + nt_body_ptrs[0x30]] */
     };
+    int32_t btit_disp = (int32_t)((int64_t)ptr_rva + 0x38 - ((int64_t)code_rva + NT_BODY_ENTRY_OFF + 11));
+    memcpy(entry_wrap + 7, &btit_disp, 4);
     int32_t gret_disp = (int32_t)((int64_t)ptr_rva + 0x30 - ((int64_t)code_rva + NT_BODY_ENTRY_OFF + (int64_t)sizeof entry_wrap));
-    memcpy(entry_wrap + 45, &gret_disp, 4);
+    memcpy(entry_wrap + 49, &gret_disp, 4);
     static const uint8_t tls_wrap[44] = {
         0x53,                                               /*  0: push rbx */
         0x48, 0x8B, 0x5C, 0x24, 0x08,                       /*  1: mov rbx, [rsp+8] */
@@ -4085,9 +4140,9 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             PS_SYSTEM_DLL_INIT_BLOCK init_blk;
             fill_ntdll_init_block(m->base, L.nt_body_rva, L.data_rva, &init_blk);
 #ifdef __x86_64__
-            void *fn_uts = (void *)tt_RtlUserThreadStart, *fn_tpw = (void *)tt_tp_worker_main, *fn_tpwait = (void *)tt_tp_waiter_main;
+            void *fn_uts = (void *)(at + NT_BODY_ENTRY_OFF), *fn_tpw = (void *)tt_tp_worker_main, *fn_tpwait = (void *)tt_tp_waiter_main;
             void *fn_rtldisp = (void *)tt_RtlDispatchException, *fn_kuad = (void *)tt_KiUserApcDispatcher, *fn_ldr = (void *)tt_LdrInitializeThunk;
-            void *fn_gret = (void *)tt_guest_thread_return;
+            void *fn_gret = (void *)tt_guest_thread_return, *fn_btit = tt_k32_btit_thunk();
             mprotect(at, 0x1000, PROT_READ | PROT_WRITE);
             mprotect(data_pg, 0x1000, PROT_READ | PROT_WRITE);
             nt_body_code(at, L.nt_body_rva, L.data_rva + NT_DATA_PTRS_OFF);
@@ -4105,6 +4160,7 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             memcpy(ptrs + 0x20, &fn_kuad, sizeof fn_kuad);
             memcpy(ptrs + 0x28, &fn_ldr, sizeof fn_ldr);
             memcpy(ptrs + 0x30, &fn_gret, sizeof fn_gret);
+            memcpy(ptrs + 0x38, &fn_btit, sizeof fn_btit);
             memcpy(data_pg + NT_DATA_UNIXCALL_OFF, &fn_ucall, sizeof fn_ucall);
             memcpy(data_pg + NT_DATA_FLTUSED_OFF, &flt, sizeof flt);
             memcpy(data_pg + NT_DATA_INITBLK_OFF, &init_blk, sizeof init_blk);
@@ -4144,6 +4200,10 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             __atomic_store_n(&tt_ntdll_dbgbp_pc, (uintptr_t)(at + NT_BODY_DBGBP_OFF), __ATOMIC_RELEASE);
             __atomic_store_n(&tt_instr_kued, (void *)(at + NT_BODY_KUED_OFF), __ATOMIC_RELEASE);
 #endif
+            if (!__atomic_load_n(&nt_body_base, __ATOMIC_ACQUIRE)) {
+                relocate_ldr_globals_to_ntdll((ldr_global_mem *)(data_pg + NT_DATA_LDR_OFF));
+                tt_fast_peb_lock_relocate(data_pg + NT_DATA_PEBLOCK_OFF);
+            }
             __atomic_store_n(&nt_body_ptrs, ptrs, __ATOMIC_RELAXED);
             __atomic_store_n(&nt_body, at, __ATOMIC_RELEASE);
             __atomic_store_n(&nt_body_base, m->base, __ATOMIC_RELEASE);
@@ -4198,6 +4258,10 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             k32_body_base = m->base;
             __atomic_store_n(&k32_body_ptrs, ptrs, __ATOMIC_RELAXED);
             __atomic_store_n(&k32_body, at, __ATOMIC_RELEASE);
+            if (uint8_t *np = __atomic_load_n(&nt_body_ptrs, __ATOMIC_ACQUIRE)) {
+                void *fn_btit = (void *)(at + K32_BODY_BTIT_OFF);
+                __atomic_store_n((void **)(np + 0x38), fn_btit, __ATOMIC_RELEASE);
+            }
         }
 #endif
         lazy_dir &d = lazy_dirs[lazy_dir_count];
@@ -4795,7 +4859,7 @@ static bool coreclr_il_image(tt_module *m)
     return tt::find_module_by_name_locked("coreclr.dll") != nullptr;
 }
 
-tt_module *tt_load_library(const char *name, DWORD *err)
+tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked)
 {
     DWORD dummy; if (!err) err = &dummy;
     if (!name) { *err = ERROR_MOD_NOT_FOUND; return NULL; }
@@ -4836,7 +4900,7 @@ tt_module *tt_load_library(const char *name, DWORD *err)
     } else if (!by_path) {
         m = find_live_module_by_name_locked(name);
     }
-    if (m && !module_dying(m)) { int prev = m->refcount++; tt_module_sync_loadcount(m); if (m->builtin && prev == 0) notify_dll(m, 1); pthread_mutex_unlock(&tt_loader_lock); return m; }
+    if (m && !module_dying(m)) { int prev = m->refcount++; tt_module_sync_loadcount(m); if (m->builtin && prev == 0) notify_dll(m, 1); if (!keep_locked || m->builtin) pthread_mutex_unlock(&tt_loader_lock); return m; }
     m = NULL;
     if (sxs_redirect) { name = sxs_path; by_path = true; }
 
@@ -4862,7 +4926,7 @@ tt_module *tt_load_library(const char *name, DWORD *err)
                 if (char *rp = realpath(path, NULL)) {
                     tt_module *o = module_by_file(rp);
                     free(rp);
-                    if (o) { o->refcount++; tt_module_sync_loadcount(o); pthread_mutex_unlock(&tt_loader_lock); return o; }
+                    if (o) { o->refcount++; tt_module_sync_loadcount(o); if (!keep_locked || o->builtin) pthread_mutex_unlock(&tt_loader_lock); return o; }
                 }
             }
         }
@@ -4901,7 +4965,7 @@ tt_module *tt_load_library(const char *name, DWORD *err)
                  * cancel, or another thread's window owns the entry; review 120 R1: looked up only after an install) */
                 if (!by_path) m = find_live_module_by_name_locked(name);
                 else if (char *rp = have_file ? realpath(path, NULL) : NULL) { m = module_by_file(rp); free(rp); }
-                if (m && !module_dying(m)) { int prev = m->refcount++; tt_module_sync_loadcount(m); if (m->builtin && prev == 0) notify_dll(m, 1); pthread_mutex_unlock(&tt_loader_lock); return m; }
+                if (m && !module_dying(m)) { int prev = m->refcount++; tt_module_sync_loadcount(m); if (m->builtin && prev == 0) notify_dll(m, 1); if (!keep_locked || m->builtin) pthread_mutex_unlock(&tt_loader_lock); return m; }
                 m = NULL;
                 if (installed && !have_file) have_file = find_dll(name, path, sizeof path) && !(in_system_dir(path) && tt_builtin_stub_file(path));
             }
@@ -4938,7 +5002,7 @@ tt_module *tt_load_library(const char *name, DWORD *err)
         if (char *rp = realpath(path, NULL)) {   /* this file is loaded already (under any name) */
             tt_module *o = module_by_file(rp);
             free(rp);
-            if (o) { o->refcount++; tt_module_sync_loadcount(o); free(stands_for); pthread_mutex_unlock(&tt_loader_lock); return o; }
+            if (o) { o->refcount++; tt_module_sync_loadcount(o); free(stands_for); if (!keep_locked || o->builtin) pthread_mutex_unlock(&tt_loader_lock); return o; }
         }
         TT_TRACE("loading native %s from %s\n", name, path);
         /* Microsoft's 64-bit XAudio2 2.0-2.7 keeps heap pointers in 43 bits (Windows 7's 8 TB user space): it runs on the
@@ -4976,6 +5040,7 @@ tt_module *tt_load_library(const char *name, DWORD *err)
              * LDRP_PROCESS_ATTACH_CALLED (Windows; bug: it joined the list with no DllMain run) */
             if (no_resolve) m->initialized = true;
             module_link(m);
+            if (no_resolve && m->ldr) m->ldr->LoadReason = (ULONG)LoadReasonAsImageLoad;
             if (sxs_redirect && m->ldr) __atomic_fetch_or(&m->ldr->Flags, LDRP_REDIRECTED, __ATOMIC_RELEASE);
             bool skip_imports = m->exe_as_library || steam_redirect(m, path);   /* Proton's lsteamclient bridge for the Windows Steam client */
             DWORD ierr = ERROR_MOD_NOT_FOUND, pre = 0;
@@ -5021,6 +5086,8 @@ tt_module *tt_load_library(const char *name, DWORD *err)
                 pthread_mutex_unlock(&tt_loader_lock); *err = ierr; return NULL;
             }
             protect_sections(m);
+            if (!m->initialized && m->ldr && m->ldr->DdagNode)
+                __atomic_store_n(&m->ldr->DdagNode->State, LdrModulesReadyToInit, __ATOMIC_RELEASE);
             notify_dll(m, 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */);
         }
     } else if ((builtin_group(lname) && ovr != 'n') || (only_builtin && !apiset_newer_than_reported(lname))) {
@@ -5055,7 +5122,7 @@ tt_module *tt_load_library(const char *name, DWORD *err)
          * Fills win32u's system-call table (tt_win32u_init): ~0.8 ms (x64), ~0.65 ms (x86) at start (rev-829) */
         if (!strcmp(lname, "user32") || !strcmp(lname, "gdi32") || !strcmp(lname, "shlwapi")) ensure_fwd_target("win32u");
     }
-    pthread_mutex_unlock(&tt_loader_lock);
+    if (!(keep_locked && m && !m->builtin)) pthread_mutex_unlock(&tt_loader_lock);
     /* what a builtin's DllMain would do, outside the loader lock */
     if (new_builtin && (!strcmp(lname, "riched20") || !strcmp(lname, "riched32") || !strcmp(lname, "msftedit"))) {
         extern void tt_richedit_attach(const char *lname);
@@ -5070,6 +5137,7 @@ tt_module *tt_load_library(const char *name, DWORD *err)
     if (sys_file) { extern void tt_builtin_image_ensure(const char *lname); tt_builtin_image_ensure(lname); }
     return m;
 }
+tt_module *tt_load_library(const char *name, DWORD *err) { return tt_load_library_impl(name, err, false); }
 
 /* ------------------------------------------------------------------ exports */
 
@@ -5077,7 +5145,7 @@ static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth
 
 /* "dll.name" / "dll.#ord" exported by m. As on Windows the target DLL becomes a dependency of m: loaded
  * (one reference) the first time one of m's forwarders names it, released when m unloads. */
-static bool init_module(tt_module *m);
+static bool init_module(tt_module *m, void *attach_reserved = nullptr);
 static __thread std::vector<tt_module *> *fwd_sink;   /* active tt_get_proc_address: targets newly loaded by forwarders */
 struct FwdAttachGuard {
     std::vector<tt_module *> targets;
@@ -6240,14 +6308,19 @@ void tt_trace_exit(const char *what, const void *caller, const void *h, unsigned
         if (got > 0) { w = off_teb; nw = (size_t)got / sizeof(void *); }
     }
     tt_log("  stack scanned: %s, sp %p, %zu words\n", !nw ? "none (no program stack)" : w == trace_exit_off_teb ? "a copy from sp off the TEB's stack" : "the TEB's stack", (void *)sp, nw);
+    bool off_teb_stack = (w == trace_exit_off_teb);
+    bool forged_ra = !caller || (!tt_code_is_titania(caller) && !tt::with_module_by_addr(caller, [](tt_module *m) { return m != nullptr; }));
+    bool dump_diag = (code != 0) || off_teb_stack || forged_ra;
     const void *top_addrs[2];
     size_t n_top = 0;
+    const void *teb_top_addrs[2];
+    size_t n_teb_top = 0;
     if (nw) {
         std::string line = "  stack (return addresses into program modules, innermost first):";   /* (and executable heap memory: [region]) */
         static exec_ranges x;   /* once per process (done): not on the stack being scanned, no 800 bytes more of it */
-        stack_callers(w, nw, x, line, code ? top_addrs : nullptr, code ? 2 : 0, code ? &n_top : nullptr);
+        stack_callers(w, nw, x, line, dump_diag ? top_addrs : nullptr, dump_diag ? 2 : 0, dump_diag ? &n_top : nullptr);
         tt_log("%s\n", line.c_str());
-        if (w == trace_exit_off_teb) {
+        if (off_teb_stack) {
             /* Also scan up to 128 KiB of the thread's real TEB stack (preferring a saved RSP in [lo, hi), else top 128 KiB) */
             const size_t MAX_TEB_SCAN = 128 * 1024;
             uintptr_t saved_sp = 0, scanned_lo = 0, scanned_hi = 0;
@@ -6278,6 +6351,7 @@ void tt_trace_exit(const char *what, const void *caller, const void *h, unsigned
                             });
                             if (!pe && non_builtin && is_exec_page(v)) pe = true;
                             if (!pe) continue;
+                            if (n_teb_top < 2 && (n_teb_top == 0 || teb_top_addrs[0] != v)) teb_top_addrs[n_teb_top++] = v;
                             tt_code_name(v, c, sizeof c);
                             out_line += ' '; out_line += c;
                             n++;
@@ -6317,16 +6391,21 @@ void tt_trace_exit(const char *what, const void *caller, const void *h, unsigned
                    tfound, tfound ? teb_line.c_str() : " (none)");
         }
     }
-    if (code) {
+    if (dump_diag) {
         if (n_top == 0 && caller && !tt_code_is_titania(caller)) {
             bool builtin = tt::with_module_by_addr(caller, [](tt_module *m) { return m && m->builtin; });
             if (!builtin) top_addrs[n_top++] = caller;
         }
         for (size_t i = 0; i < n_top; i++) dump_caller_code(top_addrs[i]);
+        for (size_t i = 0; i < n_teb_top; i++) {
+            bool dup = false;
+            for (size_t j = 0; j < n_top; j++) if (top_addrs[j] == teb_top_addrs[i]) { dup = true; break; }
+            if (!dup) dump_caller_code(teb_top_addrs[i]);
+        }
     }
     if (relay) { tt_relay_dump(80); tt_relay_dump_all(40); }
     tt_diag_dump_flight_recorder(what);
-    if (code) { extern void tt_diag_dump_open_files(const char *reason); tt_diag_dump_open_files(what); }
+    if (dump_diag) { extern void tt_diag_dump_open_files(const char *reason); tt_diag_dump_open_files(what); }
 }
 
 /* Proton's Steam integration: a Windows steamclient(64).dll or gameoverlayrenderer(64).dll gets a jump
@@ -6486,7 +6565,11 @@ static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth
             int i = tt_syscall_stub_index(set, lookup);
             if (i >= 0) return m->base + ld->layout.stubs_rva + 32 * i;
         }
-        if (lookup && m->base == k32_body_base && !strcmp(lookup, "GetProcAddress")) return __atomic_load_n(&k32_body, __ATOMIC_ACQUIRE);
+        if (lookup && m->base == k32_body_base) {
+            uint8_t *kb = __atomic_load_n(&k32_body, __ATOMIC_ACQUIRE);
+            if (!strcmp(lookup, "GetProcAddress")) return kb;
+            if (!strcmp(lookup, "BaseThreadInitThunk")) return kb + K32_BODY_BTIT_OFF;
+        }
 #endif
         if (lookup && m->base == __atomic_load_n(&nt_body_base, __ATOMIC_ACQUIRE)) {
             uint8_t *nb = __atomic_load_n(&nt_body, __ATOMIC_RELAXED);
@@ -7086,7 +7169,7 @@ struct tls_snap_frame { std::vector<tt_module *> *snap; unsigned rel0; tls_snap_
 static __thread tls_attaching_frame *tl_attaching_top = NULL;
 static __thread tls_snap_frame *tl_snap_top = NULL;
 
-static bool init_module_rec(tt_module *m, std::vector<tt_module *> &visiting)
+static bool init_module_rec(tt_module *m, std::vector<tt_module *> &visiting, void *attach_reserved)
 {
     if (m->init_failed) return false;
     if (m->builtin || m->initialized || m->attaching) {
@@ -7099,7 +7182,7 @@ static bool init_module_rec(tt_module *m, std::vector<tt_module *> &visiting)
         visiting.push_back(m);
         bool deps_ok = true;
         for (int i = 0; i < m->nfwd_deps; i++)
-            if (!init_module_rec(m->fwd_deps[i], visiting)) deps_ok = false;
+            if (!init_module_rec(m->fwd_deps[i], visiting, attach_reserved)) deps_ok = false;
         visiting.pop_back();
         return deps_ok;
     }
@@ -7110,28 +7193,37 @@ static bool init_module_rec(tt_module *m, std::vector<tt_module *> &visiting)
     /* dependencies first: forwarder targets, imported DLLs */
     bool deps_ok = true;
     DWORD dep_status = 0;   /* Windows reports the failed dependency's status for the DLL that needs it */
-    for (int i = 0; i < m->nfwd_deps; i++) if (!init_module_rec(m->fwd_deps[i], visiting)) { deps_ok = false; dep_status = m->fwd_deps[i]->init_status; }
+    for (int i = 0; i < m->nfwd_deps; i++) if (!init_module_rec(m->fwd_deps[i], visiting, attach_reserved)) { deps_ok = false; dep_status = m->fwd_deps[i]->init_status; }
     for (int i = 0; i < m->nimport_deps; i++)   /* the modules its imports bound to (none for a program loaded as a library) */
-        if (!init_module_rec(m->import_deps[i], visiting)) { deps_ok = false; dep_status = m->import_deps[i]->init_status; }
+        if (!init_module_rec(m->import_deps[i], visiting, attach_reserved)) { deps_ok = false; dep_status = m->import_deps[i]->init_status; }
     visiting.pop_back();
     if (!deps_ok && m != tt_main_module) {
         tt_log("%s: a dependency failed to initialise\n", m->name);
         m->init_status = dep_status;
+        if (m->ldr && m->ldr->DdagNode) __atomic_store_n(&m->ldr->DdagNode->State, LdrModulesInitError, __ATOMIC_RELEASE);
         tl_attaching_top = af.prev;
         m->attaching = false; m->initialized = false; m->init_failed = true;
         return false;
     }
-    /* Windows keeps the main executable out of InInitializationOrderModuleList (only DLLs join it). */
-    if (m != tt_main_module && m->ldr && !m->ldr->InInitializationOrderLinks.Flink)
-        list_append(&ldr_data->InInitializationOrderModuleList, &m->ldr->InInitializationOrderLinks);
+    /* Windows keeps the main executable out of InInitializationOrderModuleList (only DLLs join it),
+     * and transitions DdagNode->State -> LdrModulesInitializing + sets EntryProcessed/ProcessAttachCalled
+     * BEFORE invoking TLS callbacks / DllMain(DLL_PROCESS_ATTACH). */
+    if (m->ldr) {
+        if (m != tt_main_module && !m->ldr->InInitializationOrderLinks.Flink)
+            list_append(&ldr_data->InInitializationOrderModuleList, &m->ldr->InInitializationOrderLinks);
+        if (m->ldr->DdagNode) __atomic_store_n(&m->ldr->DdagNode->State, LdrModulesInitializing, __ATOMIC_RELEASE);
+        ULONG pre_flags = LDRP_ENTRY_PROCESSED | (m != tt_main_module && !m->exe_as_library ? LDRP_PROCESS_ATTACH_CALLED : 0u);
+        __atomic_fetch_or(&m->ldr->Flags, pre_flags, __ATOMIC_RELEASE);
+    }
     call_tls_callbacks(m, DLL_PROCESS_ATTACH);
     if (m != tt_main_module && tt_module_entry(m)) {
         TT_TRACE("DllMain(%s, PROCESS_ATTACH)\n", m->name);
-        if (!call_dllmain(m, DLL_PROCESS_ATTACH, NULL)) {
+        if (!call_dllmain(m, DLL_PROCESS_ATTACH, attach_reserved)) {
             if (!m->init_status) tt_log("DllMain of %s returned FALSE\n", m->name);   /* an exception was logged there */
             if (m->ldr) {
                 list_unlink(&m->ldr->InInitializationOrderLinks);
                 __atomic_fetch_or(&m->ldr->Flags, LDRP_PROCESS_ATTACH_FAILED, __ATOMIC_RELEASE);   /* detach_module */
+                if (m->ldr->DdagNode) __atomic_store_n(&m->ldr->DdagNode->State, LdrModulesInitError, __ATOMIC_RELEASE);
             }
             tl_attaching_top = af.prev;
             m->attaching = false; m->initialized = false; m->init_failed = true;
@@ -7141,13 +7233,13 @@ static bool init_module_rec(tt_module *m, std::vector<tt_module *> &visiting)
     tl_attaching_top = af.prev;
     m->attaching = false;
     m->initialized = true;
-    if (m->ldr) __atomic_fetch_or(&m->ldr->Flags, LDRP_ENTRY_PROCESSED | LDRP_PROCESS_ATTACH_CALLED, __ATOMIC_RELEASE);
+    if (m->ldr && m->ldr->DdagNode) __atomic_store_n(&m->ldr->DdagNode->State, LdrModulesReadyToRun, __ATOMIC_RELEASE);
     return true;
 }
-static bool init_module(tt_module *m)
+static bool init_module(tt_module *m, void *attach_reserved)
 {
     std::vector<tt_module *> visiting;
-    return init_module_rec(m, visiting);
+    return init_module_rec(m, visiting, attach_reserved);
 }
 
 void tt_loader::loader_mirror_enter(void)
@@ -7290,9 +7382,11 @@ void tt_process_attach_all(void)
     unsigned rel0 = module_releases;
     tls_snap_frame sf = { &snap, rel0, tl_snap_top };
     tl_snap_top = &sf;
+    alignas(16) CONTEXT static_ctx{};
+    static_ctx.ContextFlags = CONTEXT_FULL;
     loader_mirror_enter();
     for (tt_module *m : snap)
-        if (!init_module(m) && m->init_failed) {
+        if (!init_module(m, &static_ctx) && m->init_failed) {
             /* Windows does not start a process when a DLL it imports fails to initialise (bug: it ran on without) */
             tt_log("%s failed to initialise (%s): the program cannot start (STATUS_DLL_INIT_FAILED)\n", m->name,
                    m->init_status ? "an exception in its DllMain or in one of its imports'" : "its DllMain or one of its imports' returned FALSE");
@@ -7386,11 +7480,19 @@ void tt_thread_attach_all(tt_thread *t, DWORD reason)
  * callbacks and then DllMain with DLL_PROCESS_DETACH and lpReserved != NULL (the process is ending).
  * The caller holds the loader lock and has stopped the other threads. The scan restarts after each
  * call, as DllMain may load or unload libraries (Wine's process_detach). */
+void tt_loader_mark_shutdown(void)
+{
+    if (!ldr_data) return;
+    __atomic_store_n(&ldr_data->ShutdownThreadId,
+                     (HANDLE)(uintptr_t)(tt_thread_has_teb() && tt_current() ? tt_current()->tid : (DWORD)syscall(SYS_gettid)),
+                     __ATOMIC_RELEASE);
+    __atomic_store_n(&ldr_data->ShutdownInProgress, (BOOLEAN)1, __ATOMIC_RELEASE);
+}
+
 void tt_loader_process_detach(void)
 {
     if (!ldr_data) return;
-    ldr_data->ShutdownInProgress = 1;
-    ldr_data->ShutdownThreadId = (HANDLE)(uintptr_t)(tt_current() ? tt_current()->tid : (DWORD)syscall(SYS_gettid));
+    tt_loader_mark_shutdown();
     loader_mirror_enter();
     /* Main EXE is not on InInitializationOrderModuleList (matching Windows); detach its TLS callbacks
      * only if its DLL_PROCESS_ATTACH completed (prevents re-entering TLS callbacks when ExitProcess is
@@ -7477,6 +7579,7 @@ tt_module *tt_load_exe(const char *unix_path)
     }
     tls_register(m);   /* before protect_sections: AddressOfIndex may lie in a read-only section */
     protect_sections(m);
+    if (m->ldr && m->ldr->DdagNode) __atomic_store_n(&m->ldr->DdagNode->State, LdrModulesReadyToInit, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&tt_loader_lock);
     return m;
 }

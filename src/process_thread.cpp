@@ -710,6 +710,7 @@ void __attribute__((noreturn)) tt_process_shutdown(UINT code)
     }
     TT_TRACE("process shutdown, exit code %u\n", code);
     __atomic_store_n(&shutdown_in_progress, 1, __ATOMIC_RELEASE);   /* LdrShutdownProcess: DXVK skips its waits on threads then */
+    { extern void tt_loader_mark_shutdown(void); tt_loader_mark_shutdown(); }
     shutdown_watchdog_arm(code, true);
     bool locked = (pthread_mutex_trylock(&tt_loader_lock) == 0);
     terminate_other_threads(code);

@@ -65,6 +65,8 @@ struct ldr_init_state {
     CONTEXT *guest_ctx;
     ULONG_PTR *regs;
     uintptr_t frame_sp;
+    void (*on_enter)(void *);
+    void *on_enter_arg;
 };
 __thread CONTEXT *tt_ldr_init_host;
 static __thread ldr_init_state ldr_init;
@@ -100,7 +102,18 @@ extern "C" __attribute__((visibility("hidden"))) void tt_instr_ldr_setup(CONTEXT
 }
 extern "C" __attribute__((visibility("hidden"))) CONTEXT *tt_instr_ldr_enter(CONTEXT *ctx)
 {
-    if (tt_ldr_init_host) ldr_init.guest_ctx = ctx;
+    CONTEXT *saved_host = tt_ldr_init_host;
+    if (saved_host) {
+        ldr_init.guest_ctx = ctx;
+        if (void (*fn)(void *) = ldr_init.on_enter) {
+            void *arg = ldr_init.on_enter_arg;
+            ldr_init.on_enter = nullptr;
+            ldr_init.on_enter_arg = nullptr;
+            tt_ldr_init_host = nullptr;
+            fn(arg);
+            tt_ldr_init_host = saved_host;
+        }
+    }
     return ctx;
 }
 extern "C" char tt_instr_kiuser_resume[];
@@ -456,10 +469,12 @@ void tt_instr_apc(void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg)
         if (prev_cur) tt_sys_stack_cur = prev_cur;
     }
 }
-/* process.cpp: a new thread's first way into user mode, before its DLL_THREAD_ATTACH calls; regs: its initial Rcx, Rdx,
- * Rip and Rsp in, the ones LdrInitializeThunk continued with out */
-void tt_instr_thread_start(ULONG_PTR regs[4])
+/* process.cpp: a new thread's first way into user mode (LdrInitializeThunk -> on_enter(DLL_THREAD_ATTACH + NtTestAlert)
+ * -> NtContinue); regs: its initial Rcx, Rdx, Rip and Rsp in, the ones LdrInitializeThunk continued with out */
+void tt_instr_thread_start(ULONG_PTR regs[4], void (*on_enter)(void *), void *arg)
 {
+    ldr_init.on_enter = on_enter;
+    ldr_init.on_enter_arg = arg;
     tt_instr_kiuser_call(__atomic_load_n(&tt_instr_ldr, __ATOMIC_ACQUIRE), NULL, regs[0], regs[1], 0, regs);
     tt_instr_ldr_clear();
 }
