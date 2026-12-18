@@ -1426,6 +1426,17 @@ static WINAPI BOOL tt_EndDeferWindowPos(HANDLE d)
     BOOL ok = TRUE;
     std::vector<defer_entry> v; v.swap(s->v);
     dwp_free(s);                                                /* freed first: a window procedure may defer again */
+    /* Windows requires all deferred windows in one batch to share the same parent; mixed parents do nothing and return TRUE. */
+    if (v.size() > 1) {
+        tt_window *first = nullptr;
+        for (auto &e : v) {
+            tt_window *w = tt_window_get(e.h);
+            if (!w) continue;
+            if (!first) { first = w; continue; }
+            if (w->parent != first->parent || (!w->parent && w->message_only != first->message_only))
+                return TRUE;
+        }
+    }
     for (auto &e : v) if (tt_window_get(e.h) && !tt_SetWindowPos(e.h, e.after, e.x, e.y, e.cx, e.cy, e.flags)) ok = FALSE;
     return ok;
 }

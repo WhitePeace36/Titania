@@ -3431,3 +3431,13 @@ tests/wave_1131_fuzz_parser_fixes.c ^wave_1131_fuzz_parser_fixes\b
 src/oleaut32_typelib.cpp  ^(typelib|oleaut32|wave_1131_fuzz_parser_fixes)\b
 src/mfplat.cpp            ^(mfplat|mfsession|wave_1131_fuzz_parser_fixes)\b
 src/mfformat.cpp          ^(mfplat|mfsession|wave_1131_fuzz_parser_fixes)\b
+# wave_1132: Win11 26100 sweep91 u32_winpos_zorder + gdi_dc_clip_xform
+tests/wave_1132_sweep91_u32_gdi.c ^wave_1132_sweep91_u32_gdi\b
+src/gdi_misc.cpp          ^(gdi|wave_1113_sweep90_gdi_job_fiber|wave_1132_sweep91_u32_gdi)\b
+src/gdi_region.cpp        ^(gdi|wave_1002_sweep57_58|wave_1024_sweep75_76|wave_813|wave_1132_sweep91_u32_gdi)\b
+src/gdi_dc.cpp            ^(gdi|wave_1113_sweep90_gdi_job_fiber|wave_1132_sweep91_u32_gdi)\b
+src/user32.cpp            ^(window|user32ext|nonclient|wave_1132_sweep91_u32_gdi)\b
+src/user32_window.cpp     ^(window|user32ext|wave_813|wave_832|wave_946|wave_980|wave_1132_sweep91_u32_gdi)\b
+src/user32_geom.cpp       ^(window|user32ext|nonclient|wave_813|wave_832|wave_1132_sweep91_u32_gdi)\b
+src/user32_events.cpp     ^(window|user32ext|wave_1132_sweep91_u32_gdi)\b
+src/user32_misc.cpp       ^(user32ext|wave_1132_sweep91_u32_gdi)\b

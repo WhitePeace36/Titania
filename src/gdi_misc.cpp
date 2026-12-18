@@ -87,7 +87,8 @@ static WINAPI int tt_StretchDIBits(HDC hd, int x, int y, int w, int h, int sx, i
         return rop == 0x00CC0020u ? (dm.h == INT_MIN ? INT_MAX : abs(dm.h)) : dm.h;
     }
     dib_info d;
-    if (!dc || !bits || (sw < 0 && (int64_t)sx + sw < 0) || (sh < 0 && (int64_t)sy + sh < 0) || !dib_parse(bi, usage, dc, true, &d)) return 0;
+    /* Win11: SRCCOPY rejects a flipped source rect extending below 0; non-SRCCOPY ROPs still run and return biHeight. */
+    if (!dc || !bits || (rop == 0x00CC0020u && ((sw < 0 && (int64_t)sx + sw < 0) || (sh < 0 && (int64_t)sy + sh < 0))) || !dib_parse(bi, usage, dc, true, &d)) return 0;
     uint8_t *rle_buf = nullptr;
     if (d.compression == 1 || d.compression == 2) {
         if (!tt_gdi_rle_decode(&d, bits, &rle_buf)) return 0;

@@ -374,9 +374,17 @@ LRESULT WINAPI tt_user32::tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp
     case WM_WINDOWPOSCHANGING: {
         if (w && lp && tt_mem_writable((void *)lp, sizeof(WINDOWPOS))) {
             WINDOWPOS *pos = (WINDOWPOS *)lp;
-            if (!(pos->flags & SWP_NOSIZE) && !w->minimized &&
+            if (!(pos->flags & SWP_NOSIZE) && !w->minimized && !w->message_only &&
                 ((w->style & WS_THICKFRAME) || !(w->style & (WS_POPUP | WS_CHILD)))) {
-                MINMAXINFO mmi = { { 0, 0 }, { 32767, 32767 }, { 0, 0 }, { 0, 0 }, { 32767, 32767 } };
+                LONG min_x = 0, min_y = 0;
+                if ((w->style & WS_CAPTION) == WS_CAPTION) {
+                    min_x = (w->exstyle & WS_EX_TOOLWINDOW) ? 42 : 136;
+                    min_y = 39;
+                } else if (w->style & WS_THICKFRAME) {
+                    RECT ins; frame_insets(w, &ins);
+                    min_x = ins.left * 2; min_y = ins.top * 2;
+                }
+                MINMAXINFO mmi = { { 0, 0 }, { 32767, 32767 }, { 0, 0 }, { min_x, min_y }, { 32767, 32767 } };
                 send_message(h, WM_GETMINMAXINFO, 0, (LPARAM)&mmi);
                 if (tt_window_get(h) && tt_mem_writable((void *)lp, sizeof(WINDOWPOS))) {
                     if (pos->cx > mmi.ptMaxTrackSize.x) pos->cx = mmi.ptMaxTrackSize.x;

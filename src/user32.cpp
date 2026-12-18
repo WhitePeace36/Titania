@@ -973,7 +973,9 @@ void tt_user32::frame_insets(DWORD style, DWORD exstyle, RECT *ins, bool child)
     memset(ins, 0, sizeof *ins);
     int b = 0, cap = 0;
     if (child) {
-        if (style & WS_THICKFRAME) b = 8;
+        int pad = padded_border();
+        if (style & WS_THICKFRAME) b = 4 + pad;
+        else if (pad && (style & WS_CAPTION) == WS_CAPTION) b = 4 + pad;
         else if ((exstyle & 0x1 /* WS_EX_DLGMODALFRAME */) || (style & WS_DLGFRAME)) b = 3;
         else if (style & WS_BORDER) b = 1;
         if (exstyle & 0x20000 /* WS_EX_STATICEDGE */) b += 1;
@@ -1010,6 +1012,7 @@ void tt_user32::frame_insets(const tt_window *w, RECT *ins) { frame_insets(w->st
  * coordinates). Inside the frame come the menu bar, the client edge and the scroll bars. */
 void tt_user32::nc_calc(tt_window *w, DWORD style, DWORD ex, RECT *r)
 {
+    if (w && w->minimized) { r->right = r->left; r->bottom = r->top; return; }
     RECT ins; frame_insets(style, ex, &ins, w ? tt_is_child(w) : tt_is_child_style(style));
     if (w && w->fullscreen) memset(&ins, 0, sizeof ins);
     r->left += ins.left; r->top += ins.top; r->right -= ins.right; r->bottom -= ins.bottom;

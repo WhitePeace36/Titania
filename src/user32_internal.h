@@ -454,7 +454,11 @@ LONG_PTR set_window_long(HWND h, int idx, LONG_PTR v, bool unicode, unsigned siz
 #define ERROR_INVALID_INDEX 1413u
 #endif
 bool extra_ok(const tt_window *w, int idx, size_t size);   /* a program may touch these window extra bytes */
-void set_zorder(tt_window *w, HWND after);
+bool set_zorder(tt_window *w, HWND after, bool no_owner_zorder = false, std::vector<HWND> *owned_notified = nullptr);
+BOOL set_window_pos_internal(HWND h, HWND after, int x, int y, int cx, int cy, UINT flags, bool force_move);
+void placement_forget(HWND h);
+void placement_on_show(tt_window *w, bool was_min, bool was_max);
+bool placement_get_min_pos(HWND h, POINT *pt);
 extern int show_cursor_count;
 bool shown_on_screen(const tt_window *w);
 void sorted_children(HWND parent, std::vector<HWND> &out, bool msg_only = false);

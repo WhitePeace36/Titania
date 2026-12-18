@@ -532,6 +532,7 @@ static WINAPI int tt_SetMapMode(HDC h, int m)
     auto mdiv = [](int a, int b, int c) -> LONG { return c ? (LONG)(((long long)a * b + c / 2) / c) : 0; };
     switch (m) {
     case 1: s.wnd_ext = { 1, 1 }; s.vp_ext = { 1, 1 }; break;
+    case 7: if (o == 7) break; [[fallthrough]];   /* MM_ISOTROPIC initializes to MM_LOMETRIC when entering from another mode */
     case 2: s.wnd_ext = has_vres ? SIZE{ hs * 10, vs * 10 } : SIZE{ mdiv(hr, 254, dx), mdiv(vr, 254, dy) }; s.vp_ext = { hr, -vr }; break;
     case 3: s.wnd_ext = has_vres ? SIZE{ hs * 100, vs * 100 } : SIZE{ mdiv(hr, 2540, dx), mdiv(vr, 2540, dy) }; s.vp_ext = { hr, -vr }; break;
     case 4: s.wnd_ext = has_vres ? SIZE{ (LONG)rnd(hs * 1000 / 254.0), (LONG)rnd(vs * 1000 / 254.0) } : SIZE{ mdiv(hr, 100, dx), mdiv(vr, 100, dy) }; s.vp_ext = { hr, -vr }; break;

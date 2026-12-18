@@ -431,21 +431,24 @@ static int clip_rect_op(HDC h, int l, int t, int r, int b, bool exclude)
         rasterize_poly(px, py, &four, 1, false, push_span, &spans, -1e300, 1e300, true);
         if (!gdi_region_from_spans(&tmp.r, spans)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     }
+    bool had_clip = dc->s.clip != nullptr;
     if (!dc->s.clip) {
         dc->s.clip = new (std::nothrow) gdi_region();
         if (!dc->s.clip) return 0;
         dc->s.clip->type = G_REGION;
-        pixman_region32_init_rect(&dc->s.clip->r, dc->vis.left, dc->vis.top, (unsigned)(dc->vis.right - dc->vis.left), (unsigned)(dc->vis.bottom - dc->vis.top));
+        if (exclude)
+            pixman_region32_init_rect(&dc->s.clip->r, dc->vis.left, dc->vis.top, (unsigned)(dc->vis.right - dc->vis.left), (unsigned)(dc->vis.bottom - dc->vis.top));
     }
     pixman_box32_t prev = *pixman_region32_extents(&dc->s.clip->r);
-    bool was_rect = pixman_region32_n_rects(&dc->s.clip->r) == 1;
+    bool was_rect = had_clip && pixman_region32_n_rects(&dc->s.clip->r) == 1;
     if (exclude) pixman_region32_subtract(&dc->s.clip->r, &dc->s.clip->r, &tmp.r);
+    else if (!had_clip) pixman_region32_copy(&dc->s.clip->r, &tmp.r);
     else pixman_region32_intersect(&dc->s.clip->r, &dc->s.clip->r, &tmp.r);
     /* the type of the clip region itself (a part off the surface still counts) */
     int type = region_type(&dc->s.clip->r);
-    /* Win11: emptying a one-rectangle clip with a rectangle that overlapped it vertically still reports COMPLEXREGION
-     * (a complex clip emptied so is NULLREGION) */
-    if (type == 1 && !exclude && axis && was_rect && d.right > d.left && d.bottom > d.top && d.top < prev.y2 && prev.y1 < d.bottom) return 3;
+    /* Win11: emptying a one-rectangle clip with a non-empty rect starting above its bottom still reports COMPLEXREGION
+     * (a complex clip emptied so, or a rect below the clip, is NULLREGION) */
+    if (type == 1 && !exclude && axis && was_rect && d.right > d.left && d.bottom > d.top && d.top < prev.y2) return 3;
     return type == 2 ? 3 : type;   /* Windows reports one rectangle as complex here */
 }
 static WINAPI int tt_IntersectClipRect(HDC h, int l, int t, int r, int b) { return clip_rect_op(h, l, t, r, b, false); }
