@@ -16,8 +16,9 @@ Every unit runs alone in gen/wtest/run.py's sandbox. Files, in tests/conformance
   flaky.txt             lines (or "*": the status) that differ from run to run and are not compared
   status.txt            tests that are not built: deferred or nobuild, and why
   windows-26100-<arch>.tsv  the same columns as expected-<arch>.tsv, from a run on Windows 11 10.0.26100
-                        (.github/workflows/win-conformance.yml; the win-probe-results branch has the latest)
-Exit 1: something got worse. "missing": Titania has no such DLL, "noload": no DLL the test is linked to; "missing", "noload" and "deferred" never fail.
+                        (.github/workflows/win-conformance.yml; optional in run: lines failing on Win11 are
+                        WINDRIFT and never regressions; lines passing on Titania but failing on Win11 warn [WINEISM])
+Exit 1: something got worse (excluding WINDRIFT lines that also fail on Windows 11 26100). "missing": Titania has no such DLL, "noload": no DLL the test is linked to; "missing", "noload" and "deferred" never fail.
 """
 import argparse, os, re, subprocess, sys, tempfile, time, types
 from concurrent.futures import ThreadPoolExecutor
@@ -99,19 +100,51 @@ def load_flaky():
 
 
 # ---- comparing ----
-def worse(old, new, flaky):
-    """why `new` is worse than `old`, or None"""
+def fmt_lines(lines):
+    return ' '.join(lines[:12]) + (' ... (%d lines)' % len(lines) if len(lines) > 12 else '')
+
+
+def win_ref(win):
+    """True when `win` is a usable Windows 11 26100 reference row (completed, not crash/timeout/noload/missing)"""
+    return bool(win and win['status'] in ('ok', 'fail'))
+
+
+def windrift_lines(old, new, flaky, win):
+    """newly failing lines in `new` (relative to `old`) that also fail on real Windows 11 26100"""
+    if not win_ref(win) or '*' in flaky or new['status'] not in ('ok', 'fail'):
+        return []
+    old_lines = old['lines'] if old and old['status'] in ('ok', 'fail') else set()
+    return sorted((new['lines'] - old_lines - flaky) & win['lines'], key=line_key)
+
+
+def wineism_lines(r, win, flaky):
+    """lines failing on Windows 11 26100 that Titania passed (empty on bailout, LINES_MAX overflow, or invalid Win11 ref)"""
+    if not win_ref(win) or '*' in flaky or r['status'] not in ('ok', 'fail'):
+        return []
+    if r['more'] or len(r['lines']) > LINES_MAX or r['checks'] < win['checks'] / 2:
+        return []
+    return sorted(win['lines'] - r['lines'] - flaky, key=line_key)
+
+
+def worse(old, new, flaky, win=None):
+    """why `new` is worse than `old`, or None; lines also failing on real Windows 11 26100 are WINDRIFT, never regressions"""
+    wl = win['lines'] if win_ref(win) else set()
+    windrift_fail = (new['status'] == 'fail' and bool(new['lines']) and not new['more']
+                     and bool(new['lines'] & wl) and not (new['lines'] - wl - flaky))
     if not old:
-        return None if new['status'] in ('ok', 'missing', 'noload') else 'no expected result yet (%s)' % new['status']
+        if new['status'] in ('ok', 'missing', 'noload') or windrift_fail:
+            return None
+        return 'no expected result yet (%s)' % new['status']
     if '*' in flaky:
         return None
     if RANK[new['status']] > RANK[old['status']]:
-        return '%s -> %s' % (old['status'], new['status'])
+        if not (old['status'] == 'ok' and windrift_fail):
+            return '%s -> %s' % (old['status'], new['status'])
     if RANK[new['status']] > 1 or RANK[old['status']] > 1:
         return None
-    more = sorted(new['lines'] - old['lines'] - flaky, key=line_key)
-    if more and (not old['more'] or len(new['lines'] - flaky) > len(old['lines']) + old['more']):
-        return 'fails at ' + ' '.join(more[:12]) + (' ... (%d lines)' % len(more) if len(more) > 12 else '')
+    more = sorted(new['lines'] - old['lines'] - flaky - wl, key=line_key)
+    if more and (not old['more'] or len(new['lines'] - flaky - wl) > len(old['lines'] - wl) + old['more']):
+        return 'fails at ' + fmt_lines(more)
     if new['checks'] < old['checks'] / 2:
         return 'only %d checks, were %d' % (new['checks'], old['checks'])
     return None
@@ -217,6 +250,7 @@ def cmd_run(a):
           flush=True)
     skip, flaky, all_tests = mk.not_built(), load_flaky(), mk.tests()
     expected = load_results(os.path.join(CONF, 'expected-%s.tsv' % a.arch))
+    win_results = load_results(os.path.join(CONF, 'windows-26100-%s.tsv' % a.arch))
     wanted_list = mk.wanted([t + (':' + a.unit if a.unit else '') for t in a.tests])
     wanted_tests = {t: all_tests[t] for t, _ in wanted_list if t not in skip}
     have, jobs, rows = None, [], {}
@@ -240,19 +274,28 @@ def cmd_run(a):
     last = os.path.join(out, 'results-%s.tsv' % a.arch)
     results = load_results(last)
     results.update({u: r for u, r in rows.items() if r['status'] == 'missing'})
-    reg, fix, unsteady = [], [], {}
+    reg, fix, windrift, wineisms, unsteady = [], [], [], {}, {}
     n = dict.fromkeys(RANK, 0)
     n['missing'] = sum(r['status'] == 'missing' for r in rows.values())
 
-    def record(key, old, r, fl, why):
+    def record(key, old, r, fl, win, why):
         results[key] = merge(old, r, fl)
         n[r['status']] += 1
+        wi = wineism_lines(r, win, fl)
+        if wi:
+            wineisms[key] = wi
         if why:
             reg.append(key)
             print('%-9s %s: %s  %s' % ('WORSE' if old else 'NEW', key, why, r['note']), flush=True)
-        elif better(old, r, fl):
-            fix.append(key)
-            print('better    %s: %s' % (key, better(old, r, fl)), flush=True)
+        else:
+            b = better(old, r, fl)
+            if b:
+                fix.append(key)
+                print('better    %s: %s' % (key, b), flush=True)
+            wd = windrift_lines(old, r, fl, win)
+            if wd:
+                windrift.append(key)
+                print('windrift  %s: %s (matches Win11)' % (key, fmt_lines(wd)), flush=True)
         save_results(last, results, '')
 
     def job(j):
@@ -265,7 +308,7 @@ def cmd_run(a):
         with ThreadPoolExecutor(a.jobs) as pool:
             try:
                 for key, got in pool.map(job, jobs):
-                    r, old, fl = got[0], expected.get(key), flaky.get(key, set())
+                    r, old, fl, win = got[0], expected.get(key), flaky.get(key, set()), win_results.get(key)
                     if len({g['status'] for g in got}) > 1:
                         unsteady[key] = {'*'}
                         r = max(got, key=lambda g: RANK[g['status']])
@@ -274,37 +317,46 @@ def cmd_run(a):
                         if varying:
                             unsteady[key] = varying
                     fl = fl | unsteady.get(key, set())
-                    why = worse(old, r, fl)
+                    why = worse(old, r, fl, win)
                     if why and a.repeat == 1 and old:
-                        retry.append((key, old, r, fl, why))
+                        retry.append((key, old, r, fl, win, why))
                         continue
-                    record(key, old, r, fl, why)
+                    record(key, old, r, fl, win, why)
             except KeyboardInterrupt:
                 pool.shutdown(wait=False, cancel_futures=True)
                 for p in list(wtest.RUNNING):
                     wtest.kill(p)
                 raise
         # Once more, alone after the worker pool has drained: a load spike is no regression.
-        for key, old, r, fl, why in retry:
+        for key, old, r, fl, win, why in retry:
             r2 = run_one(sb, *job_by_key[key])
-            why2 = worse(old, r2, fl)
+            why2 = worse(old, r2, fl, win)
             if not why2:
                 print('UNSTEADY  %s: %s the first time, not the second' % (key, why), flush=True)
-                record(key, old, r2, fl, None)
+                record(key, old, r2, fl, win, None)
             else:
-                record(key, old, r2, fl, why2)
+                record(key, old, r2, fl, win, why2)
     except KeyboardInterrupt:
         for p in list(wtest.RUNNING):
             wtest.kill(p)
         sys.exit(130)
     save_results(last, results, '')
-    print('%s: %d ok, %d with failures, %d crash, %d time out, %d do not load, %d missing; %d worse, %d better   (logs: %s)' % (
-        a.arch, n['ok'], n['fail'], n['crash'], n['timeout'], n['noload'], n['missing'], len(reg), len(fix),
+    wd_s = ', %d windrift' % len(windrift) if windrift else ''
+    print('%s: %d ok, %d with failures, %d crash, %d time out, %d do not load, %d missing; %d worse, %d better%s   (logs: %s)' % (
+        a.arch, n['ok'], n['fail'], n['crash'], n['timeout'], n['noload'], n['missing'], len(reg), len(fix), wd_s,
         os.path.relpath(os.path.join(out, a.arch), ROOT)))
+    if wineisms:
+        wi_n = sum(len(v) for v in wineisms.values())
+        wi_u = len(wineisms)
+        detail = ', '.join('%s (%s)' % (k, fmt_lines(v)) for k, v in sorted(wineisms.items())[:8])
+        if wi_u > 8:
+            detail += ' ... (+%d units)' % (wi_u - 8)
+        print('[WINEISM] %d %s across %d %s pass on Titania but fail on Windows 11 26100: %s' % (
+            wi_n, 'line' if wi_n == 1 else 'lines', wi_u, 'unit' if wi_u == 1 else 'units', detail))
     if unsteady:
         add_flaky(unsteady)
         print('%d units differ from run to run: added to tests/conformance/flaky.txt' % len(unsteady))
-    if fix or reg:
+    if fix or reg or windrift:
         print('to record these results: make conformance-update%s' % (' ARCH=i386' if a.arch == 'i386' else ''))
     sys.exit(1 if reg else 0)
 
@@ -547,6 +599,10 @@ def cmd_selftest(_):
     assert worse(row('ok'), row('fail', 100, ['a.c:5']), no) and worse(row('fail'), row('crash'), no)
     assert worse(row('fail', 100, ['a.c:5']), row('fail', 100, ['a.c:5', 'a.c:7']), no) == 'fails at a.c:7'
     assert not worse(row('fail', 100, ['a.c:5']), row('fail', 100, ['a.c:5', 'a.c:7']), {'a.c:7'})
+    assert not worse(row('ok'), row('fail', 100, ['a.c:7']), no, row('fail', 100, ['a.c:7']))
+    assert worse(row('ok'), row('fail', 100, ['a.c:7']), no, row('ok', 100)) == 'ok -> fail'
+    assert wineism_lines(row('ok', 100), row('fail', 100, ['a.c:7']), no) == ['a.c:7']
+    assert wineism_lines(row('ok', 10), row('fail', 100, ['a.c:7']), no) == []
     assert not worse(row('ok'), row('crash'), {'*'}) and worse(row('ok', 100), row('ok', 40), no)
     assert worse(None, row('fail'), no) and not worse(None, row('ok'), no)
     assert not worse(None, row('noload'), no) and not worse(row('missing'), row('noload'), no) and worse(row('ok'), row('noload'), no)

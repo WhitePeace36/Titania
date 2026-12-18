@@ -5,3 +5,4 @@
 - `include/`: Titania's version of Wine's `wine/test.h` and Wine's generated `rmxftmpl.h` (LGPL-2.1-or-later).
 - `titania/<dll>/<unit>.c`: Titania's own units (GPL-2.0-only, as the rest of Titania).
 - `expected-<arch>.tsv`, `flaky.txt`, `status.txt`: expected results, see `docs/CONFORMANCE.md`.
+- `windows-26100-<arch>.tsv`: Windows 11 26100 ground truth; `conformance.py run` treats lines failing there as `WINDRIFT` (never regressions) and warns `[WINEISM]` when Titania passes them.
