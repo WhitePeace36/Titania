@@ -2760,10 +2760,18 @@ public:
         if (!read_numeric_as_double(&d)) return TYPE_E_TYPEMISMATCH_;
         if (std::isnan(d) || std::isinf(d) || d != std::trunc(d)) return TYPE_E_TYPEMISMATCH_;
         if (is_signed) {
-            if (d < (double)lo || d > (double)hi) return TYPE_E_TYPEMISMATCH_;
+            if constexpr (sizeof(IntT) == 8) {
+                if (d < -9223372036854775808.0 || d >= 9223372036854775808.0) return TYPE_E_TYPEMISMATCH_;
+            } else {
+                if (d < (double)lo || d > (double)hi) return TYPE_E_TYPEMISMATCH_;
+            }
             *v = (IntT)(int64_t)d;
         } else {
-            if (d < 0.0 || d > (double)hi) return TYPE_E_TYPEMISMATCH_;
+            if constexpr (sizeof(IntT) == 8) {
+                if (d < 0.0 || d >= 18446744073709551616.0) return TYPE_E_TYPEMISMATCH_;
+            } else {
+                if (d < 0.0 || d > (double)hi) return TYPE_E_TYPEMISMATCH_;
+            }
             *v = (IntT)(uint64_t)d;
         }
         return S_OK;
@@ -10755,7 +10763,11 @@ public:
     {
         if (!probe_out_val(actual)) return E_POINTER;
         *actual = 0;
-        if (cap > 0 && (!items || !tt_mem_writable(items, (size_t)cap * sizeof(void *)))) return E_POINTER;
+        if (cap > 0) {
+            size_t bytes = 0;
+            if (!items || !tt::checked_mul((size_t)cap, sizeof(void *), &bytes) || !tt_mem_writable(items, bytes))
+                return E_POINTER;
+        }
         uint32_t n = 0;
         while (n < cap && idx_ < items_.size()) {
             items_[idx_]->AddRef();
@@ -10806,7 +10818,11 @@ class WwwFormUrlDecoderImpl final : public IWwwFormUrlDecoderRuntimeClass_ {
         {
             if (!probe_out_val(actual)) return E_POINTER;
             *actual = 0;
-            if (cap > 0 && (!items || !tt_mem_writable(items, (size_t)cap * sizeof(void *)))) return E_POINTER;
+            if (cap > 0) {
+                size_t bytes = 0;
+                if (!items || !tt::checked_mul((size_t)cap, sizeof(void *), &bytes) || !tt_mem_writable(items, bytes))
+                    return E_POINTER;
+            }
             if (startIndex >= outer->entries_.size()) return S_OK;
             uint32_t n = 0;
             for (size_t i = startIndex; i < outer->entries_.size() && n < cap; i++) {
@@ -11959,8 +11975,9 @@ class ObservableStringMapImpl final : public IMap_S_<typename Traits::Val> {
             if (!probe_out_ptr((void **)cur)) return E_POINTER;
             if (changed()) return E_CHANGED_STATE_;
             if (idx_ >= snap_.size()) return E_BOUNDS;
-            auto *kv = new (std::nothrow) KeyValuePairSImpl<Traits>(snap_[idx_].first, Traits::clone_stored(snap_[idx_].second));
-            if (!kv) return E_OUTOFMEMORY;
+            Stored tmp = Traits::clone_stored(snap_[idx_].second);
+            auto *kv = new (std::nothrow) KeyValuePairSImpl<Traits>(snap_[idx_].first, std::move(tmp));
+            if (!kv) { Traits::drop_stored(tmp); return E_OUTOFMEMORY; }
             *cur = kv;
             return S_OK;
         }
@@ -11984,14 +12001,18 @@ class ObservableStringMapImpl final : public IMap_S_<typename Traits::Val> {
             if (!probe_out_val(actual)) return E_POINTER;
             *actual = 0;
             if (cap > 0) {
-                if (!items || !tt_mem_writable(items, (size_t)cap * sizeof(void *))) return E_POINTER;
-                memset(items, 0, (size_t)cap * sizeof(void *));
+                size_t bytes = 0;
+                if (!items || !tt::checked_mul((size_t)cap, sizeof(void *), &bytes) || !tt_mem_writable(items, bytes))
+                    return E_POINTER;
+                memset(items, 0, bytes);
             }
             if (changed()) return E_CHANGED_STATE_;
             uint32_t n = 0;
             while (n < cap && idx_ < snap_.size()) {
-                auto *kv = new (std::nothrow) KeyValuePairSImpl<Traits>(snap_[idx_].first, Traits::clone_stored(snap_[idx_].second));
+                Stored tmp = Traits::clone_stored(snap_[idx_].second);
+                auto *kv = new (std::nothrow) KeyValuePairSImpl<Traits>(snap_[idx_].first, std::move(tmp));
                 if (!kv) {
+                    Traits::drop_stored(tmp);
                     for (uint32_t j = 0; j < n; j++) { items[j]->Release(); items[j] = nullptr; }
                     return E_OUTOFMEMORY;
                 }
@@ -12527,11 +12548,14 @@ public:
     HRESULT WINAPI ReadBuffer(uint32_t len, IBuffer_ **buffer) override
     {
         if (!probe_out_ptr((void **)buffer)) return E_POINTER;
-        std::vector<uint8_t> tmp(len);
+        std::vector<uint8_t> tmp;
         {
             tt::ScopedLock l(mu_);
             if (closed_) return RO_E_CLOSED_;
-            if (!take_bytes_locked(len, tmp.data())) return E_BOUNDS;
+            if (buf_.size() - pos_ < len) return E_BOUNDS;
+            tmp.assign(buf_.begin() + pos_, buf_.begin() + pos_ + len);
+            pos_ += len;
+            if (pos_ == buf_.size()) { buf_.clear(); pos_ = 0; }
         }
         auto *b = BufferImpl::make(tmp);
         if (!b) return E_OUTOFMEMORY;
@@ -12630,6 +12654,7 @@ public:
             opts = input_options_;
         }
         if (is_closed) { stm->Release(); return RO_E_CLOSED_; }
+        if (count > kMaxWinRtBytes) { stm->Release(); return E_OUTOFMEMORY; }
         IInputStream_mem_ *is = nullptr;
         HRESULT hr = stm->QueryInterface(IID_IInputStream_mem_, (void **)&is);
         stm->Release();
@@ -12650,8 +12675,21 @@ public:
                 if (read_ibuffer_bytes(res_buf, got) >= 0) {
                     nread = (uint32_t)got.size();
                     tt::ScopedLock l(mu_);
-                    if (closed_) hr = RO_E_CLOSED_;
-                    else if (!got.empty()) buf_.insert(buf_.end(), got.begin(), got.end());
+                    if (closed_) {
+                        hr = RO_E_CLOSED_;
+                    } else if (!got.empty()) {
+                        size_t rem = buf_.size() - pos_;
+                        size_t total = 0;
+                        if (!tt::checked_add(rem, got.size(), &total) || total > kMaxWinRtBytes) {
+                            hr = E_OUTOFMEMORY;
+                        } else {
+                            if (pos_ > 0) {
+                                buf_.erase(buf_.begin(), buf_.begin() + pos_);
+                                pos_ = 0;
+                            }
+                            buf_.insert(buf_.end(), got.begin(), got.end());
+                        }
+                    }
                 }
                 res_buf->Release();
             }

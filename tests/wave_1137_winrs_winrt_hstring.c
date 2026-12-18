@@ -199,7 +199,7 @@ static void test_propsys_variants(void)
     v.bstrVal = SysAllocString(L"hello");
     LONG i32 = 99; BOOL b = TRUE; double d = 9.0;
     CHECK(pVarToI32(&v, &i32) == (HRESULT)0x80028CA0L, "VariantToInt32(BSTR 'hello') == TYPE_E_TYPEMISMATCH");
-    CHECK(pVarToBool(&v, &b) == (HRESULT)0x80028CA0L, "VariantToBoolean(BSTR 'hello') == TYPE_E_TYPEMISMATCH");
+    CHECK(pVarToBool(&v, &b) == (HRESULT)0x80020005L, "VariantToBoolean(BSTR 'hello') == DISP_E_TYPEMISMATCH");
     CHECK(pVarToDbl(&v, &d) == (HRESULT)0x80028CA0L, "VariantToDouble(BSTR 'hello') == TYPE_E_TYPEMISMATCH");
     VariantClear(&v);
 
@@ -208,7 +208,7 @@ static void test_propsys_variants(void)
     pv.vt = VT_BSTR;
     pv.bstrVal = SysAllocString(L"hello");
     CHECK(pPVToI32(&pv, &i32) == (HRESULT)0x80028CA0L, "PropVariantToInt32(BSTR 'hello') == TYPE_E_TYPEMISMATCH");
-    CHECK(pPVToBool(&pv, &b) == (HRESULT)0x80028CA0L, "PropVariantToBoolean(BSTR 'hello') == TYPE_E_TYPEMISMATCH");
+    CHECK(pPVToBool(&pv, &b) == (HRESULT)0x80020005L, "PropVariantToBoolean(BSTR 'hello') == DISP_E_TYPEMISMATCH");
     CHECK(pPVToDbl(&pv, &d) == (HRESULT)0x80028CA0L, "PropVariantToDouble(BSTR 'hello') == TYPE_E_TYPEMISMATCH");
     SysFreeString(pv.bstrVal);
 
@@ -324,6 +324,34 @@ static void test_property_value(void)
             INT16 i16 = 0;
             CHECK(VC(pv, 9, PFN_GetI16)(pv, &i16) == S_OK && i16 == 244,
                   "PropertyValue(UInt8 244)::GetInt16 == 244");
+            VC(pv, 2, PFN_Rel)(pv);
+        }
+        VC(obj, 2, PFN_Rel)(obj);
+    }
+    /* Double 2^63 / 2^64 boundary rejection for GetInt64 / GetUInt64 (no UB) */
+    typedef HRESULT (STDMETHODCALLTYPE *PFN_CrDbl)(void *, double, void **);
+    typedef HRESULT (STDMETHODCALLTYPE *PFN_GetI64)(void *, INT64 *);
+    typedef HRESULT (STDMETHODCALLTYPE *PFN_GetU64)(void *, UINT64 *);
+    obj = NULL; pv = NULL;
+    CHECK(VC(pvs, 15, PFN_CrDbl)(pvs, 9223372036854775808.0, &obj) == S_OK && obj, "CreateDouble(2^63)");
+    if (obj) {
+        if (VC(obj, 0, PFN_QI)(obj, &kIID_PV, &pv) == S_OK && pv) {
+            INT64 i64 = 77; UINT64 u64 = 0;
+            CHECK(VC(pv, 13, PFN_GetI64)(pv, &i64) == (HRESULT)0x80028CA0L && i64 == 0,
+                  "PropertyValue(Double 2^63)::GetInt64 -> TYPE_E_TYPEMISMATCH");
+            CHECK(VC(pv, 14, PFN_GetU64)(pv, &u64) == S_OK && u64 == 9223372036854775808ULL,
+                  "PropertyValue(Double 2^63)::GetUInt64 == 2^63");
+            VC(pv, 2, PFN_Rel)(pv);
+        }
+        VC(obj, 2, PFN_Rel)(obj);
+    }
+    obj = NULL; pv = NULL;
+    CHECK(VC(pvs, 15, PFN_CrDbl)(pvs, 18446744073709551616.0, &obj) == S_OK && obj, "CreateDouble(2^64)");
+    if (obj) {
+        if (VC(obj, 0, PFN_QI)(obj, &kIID_PV, &pv) == S_OK && pv) {
+            UINT64 u64 = 77;
+            CHECK(VC(pv, 14, PFN_GetU64)(pv, &u64) == (HRESULT)0x80028CA0L && u64 == 0,
+                  "PropertyValue(Double 2^64)::GetUInt64 -> TYPE_E_TYPEMISMATCH");
             VC(pv, 2, PFN_Rel)(pv);
         }
         VC(obj, 2, PFN_Rel)(obj);
@@ -663,6 +691,9 @@ static void test_streams_async(void)
             BYTE dst[3] = { 0, 0, 0 };
             CHECK(VC(r, 14, PFN_RdBytes)(r, 3, dst) == S_OK && dst[0] == 1 && dst[1] == 2 && dst[2] == 3,
                   "ReadBytes == {1, 2, 3}");
+            void *oob = (void *)1;
+            CHECK(VC(r, 15, PFN_U32Obj)(r, 0xFFFFFFFFu, &oob) == (HRESULT)0x8000000BL && oob == NULL,
+                  "ReadBuffer(0xFFFFFFFF) on empty reader -> E_BOUNDS");
             VC(r, 2, PFN_Rel)(r);
         }
     }
