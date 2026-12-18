@@ -268,10 +268,10 @@ static void test_xmllite_writer_lite(void)
             CHECK(VC(rd, 12, PFN_GetStr)(rd, &s, &sl) == S_OK && sl == 4 && wcsncmp(s, L"html", 4) == 0, "element == html");
             CHECK(VC(rd, 8, PFN_Void)(rd) == S_OK, "MoveToFirstAttribute");
             CHECK(VC(rd, 12, PFN_GetStr)(rd, &s, &sl) == S_OK && sl == 8 && wcsncmp(s, L"no-value", 8) == 0, "attr1 name");
-            CHECK(VC(rd, 14, PFN_GetStr)(rd, &s, &sl) == S_OK && sl == 0, "attr1 empty value");
+            CHECK(VC(rd, 16, PFN_GetStr)(rd, &s, &sl) == S_OK && sl == 0, "attr1 empty value");
             CHECK(VC(rd, 9, PFN_Void)(rd) == S_OK, "MoveToNextAttribute");
             CHECK(VC(rd, 12, PFN_GetStr)(rd, &s, &sl) == S_OK && sl == 10 && wcsncmp(s, L"with-value", 10) == 0, "attr2 name");
-            CHECK(VC(rd, 14, PFN_GetStr)(rd, &s, &sl) == S_OK && sl == 5 && wcsncmp(s, L"value", 5) == 0, "attr2 value");
+            CHECK(VC(rd, 16, PFN_GetStr)(rd, &s, &sl) == S_OK && sl == 5 && wcsncmp(s, L"value", 5) == 0, "attr2 value");
             VC(rd, 2, PFN_Rel)(rd);
         }
     }

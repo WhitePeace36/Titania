@@ -319,9 +319,9 @@ static void test_mscms(void)
         BYTE src[16] = { 10, 20, 30, 40, 50, 60, 70, 80 };
         BYTE dst[16] = {0};
         SetLastError(0);
-        CHECK(!p_TranslateBitmapBits(hxf, src, 7 /* BM_GRAY */, 2, 1, 0, dst, 2 /* BM_RGBTRIPLETS */, 0, NULL, 0) &&
+        CHECK(!p_TranslateBitmapBits(hxf, src, 0x0209 /* BM_GRAY */, 2, 1, 0, dst, 0x0002 /* BM_RGBTRIPLETS */, 0, NULL, 0) &&
               GetLastError() == 2021, "BM_GRAY -> RGB err=%lu", (unsigned long)GetLastError());
-        CHECK(p_TranslateBitmapBits(hxf, src, 2 /* BM_RGBTRIPLETS */, 2, 1, 0, dst, 4 /* BM_xRGBQUADS */, 0, NULL, 0),
+        CHECK(p_TranslateBitmapBits(hxf, src, 0x0002 /* BM_RGBTRIPLETS */, 2, 1, 0, dst, 0x0008 /* BM_xRGBQUADS */, 0, NULL, 0),
               "BM_RGBTRIPLETS -> BM_xRGBQUADS");
 
         /* 2f. TranslateColors with COLOR_Yxy (6) produces non-trivial conversion */
@@ -523,16 +523,16 @@ static void test_webservices(void)
     /* 4b. WsCreateChannel binding/type compatibility & maxBufferedMessageSize == 0 */
     void *ch = NULL;
     ULONG zero_sz = 0;
-    T_WS_PROP bad_sz = { 7 /* WS_CHANNEL_PROPERTY_MAX_BUFFERED_MESSAGE_SIZE */, &zero_sz, sizeof(zero_sz) };
-    CHECK(p_WsCreateChannel(1 /* REQUEST */, 0 /* HTTP */, &bad_sz, 1, NULL, &ch, NULL) == E_INVALIDARG,
+    T_WS_PROP bad_sz = { 0 /* WS_CHANNEL_PROPERTY_MAX_BUFFERED_MESSAGE_SIZE */, &zero_sz, sizeof(zero_sz) };
+    CHECK(p_WsCreateChannel(0x08 /* REQUEST */, 0 /* HTTP */, &bad_sz, 1, NULL, &ch, NULL) == E_INVALIDARG,
           "WsCreateChannel maxBufferedSize=0 -> E_INVALIDARG");
-    CHECK(p_WsCreateChannel(7 /* DUPLEX */, 0 /* HTTP */, NULL, 0, NULL, &ch, NULL) == E_INVALIDARG,
+    CHECK(p_WsCreateChannel(0x03 /* DUPLEX */, 0 /* HTTP */, NULL, 0, NULL, &ch, NULL) == E_INVALIDARG,
           "WsCreateChannel DUPLEX+HTTP -> E_INVALIDARG");
-    CHECK(p_WsCreateChannel(1 /* REQUEST */, 1 /* TCP */, NULL, 0, NULL, &ch, NULL) == E_INVALIDARG,
+    CHECK(p_WsCreateChannel(0x08 /* REQUEST */, 1 /* TCP */, NULL, 0, NULL, &ch, NULL) == E_INVALIDARG,
           "WsCreateChannel REQUEST+TCP -> E_INVALIDARG");
-    CHECK(p_WsCreateChannel(8 /* DUPLEX_SESSION */, 2 /* UDP */, NULL, 0, NULL, &ch, NULL) == E_INVALIDARG,
+    CHECK(p_WsCreateChannel(0x07 /* DUPLEX_SESSION */, 2 /* UDP */, NULL, 0, NULL, &ch, NULL) == E_INVALIDARG,
           "WsCreateChannel DUPLEX_SESSION+UDP -> E_INVALIDARG");
-    CHECK(p_WsCreateChannel(1 /* REQUEST */, 0 /* HTTP */, NULL, 0, NULL, &ch, NULL) == S_OK && ch != NULL,
+    CHECK(p_WsCreateChannel(0x08 /* REQUEST */, 0 /* HTTP */, NULL, 0, NULL, &ch, NULL) == S_OK && ch != NULL,
           "WsCreateChannel REQUEST+HTTP -> S_OK");
     if (ch) p_WsFreeChannel(ch);
 
