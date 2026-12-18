@@ -147,7 +147,8 @@ static void test_adsldpc(void)
     BOOL (WINAPI *pIsGC)(LPCWSTR) = (BOOL (WINAPI *)(LPCWSTR))GetProcAddress(h, "IsGCNamespace");
     LPWSTR ads_path = NULL, srv = NULL, dn = NULL, par = NULL, cn = NULL;
     DWORD port = 0;
-    CHECK(pBuildAds2(TRUE, L"dc1.corp", L"LDAP", 636, L"CN=Alice,DC=local", &ads_path) == S_OK &&
+    /* Win11 26100 adsldpc!BuildADsPathFromLDAPPath2 expects trailing ':' on szNamespace ("LDAP:"). */
+    CHECK(pBuildAds2(TRUE, L"dc1.corp", L"LDAP:", 636, L"CN=Alice,DC=local", &ads_path) == S_OK &&
           ads_path && wcscmp(ads_path, L"LDAP://dc1.corp:636/CN=Alice,DC=local") == 0, "BuildADsPathFromLDAPPath2");
     CHECK(pBuildLdap2(ads_path, &srv, &dn, &port) == S_OK &&
           srv && wcscmp(srv, L"dc1.corp") == 0 && dn && wcscmp(dn, L"CN=Alice,DC=local") == 0 && port == 636,
@@ -171,8 +172,9 @@ static void test_adsldpc(void)
     TEST_LDAPOBJARR lo = {0}; DWORD syn = 0;
     CHECK(pAds2Ldap(&av, 1, &lo, &syn, TRUE) == S_OK && lo.dwCount == 1 && lo.pLdapObjects[0].strVal &&
           wcscmp(lo.pLdapObjects[0].strVal, L"20261218193045.0Z") == 0, "AdsTypeToLdapType GeneralizedTime");
-    TEST_ADSVALUE *av_back = NULL; DWORD nback = 0;
-    CHECK(pLdap2Ads(&lo, 11 /* GeneralizedTime */, &av_back, &nback, NULL, NULL, 389) == S_OK &&
+    /* Win11 26100 adsldpc!LdapTypeToAdsTypeCopyConstruct requires non-NULL pdwAdsType (AVs on NULL). */
+    TEST_ADSVALUE *av_back = NULL; DWORD nback = 0, ads_ty = 0;
+    CHECK(pLdap2Ads(&lo, 11 /* GeneralizedTime */, &av_back, &nback, &ads_ty, NULL, 389) == S_OK &&
           nback == 1 && av_back[0].UTCTime.wYear == 2026 && av_back[0].UTCTime.wSecond == 45,
           "LdapTypeToAdsType GeneralizedTime round-trip");
     pFreeLdapObjs(&lo);
@@ -345,7 +347,13 @@ static void test_d3d8thk(void)
     DWORD (WINAPI *pCtxDestroy)(T_D3D_CTXDESTROY *) = (DWORD (WINAPI *)(T_D3D_CTXDESTROY *))GetProcAddress(h, "OsThunkD3dContextDestroy");
     DWORD (WINAPI *pValTSS)(T_D3D_VALTSS *) = (DWORD (WINAPI *)(T_D3D_VALTSS *))GetProcAddress(h, "OsThunkD3dValidateTextureStageState");
 
-    HANDLE hDD = pCreateDD(NULL);
+    /* Win11 26100 d3d8thk!OsThunkDdCreateDirectDrawObject(NULL) returns NULL; valid display DC succeeds. */
+    CHECK(pCreateDD(NULL) == NULL, "OsThunkDdCreateDirectDrawObject(NULL) == NULL");
+    HMODULE hGdi = LoadLibraryA("gdi32.dll");
+    HDC (WINAPI *pCreateCompatDC)(HDC) = hGdi ? (HDC (WINAPI *)(HDC))GetProcAddress(hGdi, "CreateCompatibleDC") : NULL;
+    BOOL (WINAPI *pDeleteDC)(HDC) = hGdi ? (BOOL (WINAPI *)(HDC))GetProcAddress(hGdi, "DeleteDC") : NULL;
+    HDC hdc_dd = pCreateCompatDC ? pCreateCompatDC(NULL) : (HDC)(uintptr_t)0x1;
+    HANDLE hDD = pCreateDD(hdc_dd);
     CHECK(hDD != NULL, "OsThunkDdCreateDirectDrawObject");
     T_DD_AVAILMEM am = {0};
     CHECK(pAvail(hDD, &am) == 1 && am.ddRVal == 0 && am.dwTotal > 0 && am.dwFree > 0, "OsThunkDdGetAvailDriverMemory");
@@ -382,6 +390,7 @@ static void test_d3d8thk(void)
 
     CHECK(pDestroySurf(s1, TRUE) == 1 && pDestroySurf(s2, TRUE) == 1, "OsThunkDdDestroySurface");
     CHECK(pDeleteDD(hDD) == TRUE, "OsThunkDdDeleteDirectDrawObject");
+    if (pCreateCompatDC && pDeleteDC && hdc_dd) pDeleteDC(hdc_dd);
 }
 
 /* ---- msdelta tests ---- */
@@ -440,22 +449,25 @@ static void test_msdelta(void)
     T_DELTA_OUT d_out = {0}, r_out = {0};
     FILETIME ft = { 0x12345678u, 0x01DB0000u };
 
-    CHECK(pCreateB(1 /* RAW */, 0, 0, s_in, t_in, empty_in, empty_in, empty_in, &ft, 0x800C /* SHA256 */, &d_out) &&
+    /* Win11 26100 msdelta supports CALG_MD5 (0x8003) / CALG_SHA1 (0x8004) and rejects CALG_SHA_256 (0x800C) with ERROR_INVALID_DATA (13). */
+    CHECK(pCreateB(1 /* RAW */, 0, 0, s_in, t_in, empty_in, empty_in, empty_in, &ft, 0x8004 /* SHA1 */, &d_out) &&
           d_out.lpStart && d_out.uSize > 128 && memcmp(d_out.lpStart, "PA30", 4) == 0, "CreateDeltaB PA30");
     T_DELTA_IN d_in = { d_out.lpStart, d_out.uSize, FALSE };
     T_DELTA_HDR hdr = {0};
-    CHECK(pInfoB(d_in, &hdr) && hdr.TargetSize == strlen(tgt_data) && hdr.TargetHashAlgId == 0x800C &&
-          hdr.TargetHash.HashSize == 32 && hdr.TargetFileTime.dwLowDateTime == 0x12345678u, "GetDeltaInfoB");
+    CHECK(pInfoB(d_in, &hdr) && hdr.TargetSize == strlen(tgt_data) && hdr.TargetHashAlgId == 0x8004 &&
+          hdr.TargetHash.HashSize == 20 && hdr.TargetFileTime.dwLowDateTime == 0x12345678u, "GetDeltaInfoB");
     T_DELTA_HASH sig = {0};
-    CHECK(pSigB(1, 0x800C, t_in, &sig) && sig.HashSize == 32 &&
-          memcmp(sig.HashValue, hdr.TargetHash.HashValue, 32) == 0, "GetDeltaSignatureB matches TargetHash");
+    CHECK(pSigB(1, 0x8004, t_in, &sig) && sig.HashSize == 20 &&
+          memcmp(sig.HashValue, hdr.TargetHash.HashValue, 20) == 0, "GetDeltaSignatureB matches TargetHash");
     CHECK(pApplyB(0, s_in, d_in, &r_out) && r_out.uSize == strlen(tgt_data) &&
           memcmp(r_out.lpStart, tgt_data, r_out.uSize) == 0, "ApplyDeltaB exact reconstruction");
+    /* Win11 26100 ApplyDeltaProvidedB requires exact TargetSize match, else ERROR_INVALID_DATA (13). */
     char small_buf[4] = {0}, full_buf[128] = {0};
-    CHECK(!pApplyProvB(0, s_in, d_in, small_buf, sizeof(small_buf)) && GetLastError() == ERROR_INSUFFICIENT_BUFFER,
-          "ApplyDeltaProvidedB small buffer fails");
-    CHECK(pApplyProvB(0, s_in, d_in, full_buf, sizeof(full_buf)) &&
+    CHECK(!pApplyProvB(0, s_in, d_in, small_buf, sizeof(small_buf)) && GetLastError() == ERROR_INVALID_DATA,
+          "ApplyDeltaProvidedB small buffer fails with ERROR_INVALID_DATA");
+    CHECK(pApplyProvB(0, s_in, d_in, full_buf, strlen(tgt_data)) &&
           memcmp(full_buf, tgt_data, strlen(tgt_data)) == 0, "ApplyDeltaProvidedB exact copy");
+    CHECK(pFree(NULL) == TRUE, "DeltaFree(NULL) == TRUE");
     CHECK(pFree(r_out.lpStart) == TRUE && pFree(r_out.lpStart) == FALSE, "DeltaFree valid + double-free rejected");
     CHECK(pFree(d_out.lpStart) == TRUE, "DeltaFree delta");
 
@@ -483,12 +495,12 @@ static void test_msdelta(void)
     DWORD wr = 0; WriteFile(hf, src_data, (DWORD)strlen(src_data), &wr, NULL); CloseHandle(hf);
     hf = CreateFileA(ftgt, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     WriteFile(hf, tgt_data, (DWORD)strlen(tgt_data), &wr, NULL); CloseHandle(hf);
-    CHECK(pCreateA(1, 0, 0, fsrc, ftgt, NULL, NULL, empty_in, NULL, 0x800C, fdel) == TRUE, "CreateDeltaA");
+    CHECK(pCreateA(1, 0, 0, fsrc, ftgt, NULL, NULL, empty_in, NULL, 0x8004, fdel) == TRUE, "CreateDeltaA");
     memset(&hdr, 0, sizeof(hdr));
     CHECK(pInfoA(fdel, &hdr) && hdr.TargetSize == strlen(tgt_data), "GetDeltaInfoA");
     CHECK(pApplyA(0, fsrc, fdel, fout) == TRUE, "ApplyDeltaA");
     T_DELTA_HASH sig_f = {0};
-    CHECK(pSigA(1, 0x800C, fout, &sig_f) && memcmp(sig_f.HashValue, hdr.TargetHash.HashValue, 32) == 0, "GetDeltaSignatureA matches");
+    CHECK(pSigA(1, 0x8004, fout, &sig_f) && memcmp(sig_f.HashValue, hdr.TargetHash.HashValue, 20) == 0, "GetDeltaSignatureA matches");
     DeleteFileA(fsrc); DeleteFileA(ftgt); DeleteFileA(fdel); DeleteFileA(fout);
 }
 
@@ -562,7 +574,8 @@ static void test_olethk32(void)
     DWORD (WINAPI *pCompat)(DWORD) = (DWORD (WINAPI *)(DWORD))GetProcAddress(h, "ThkAddAppCompatFlag");
     CHECK(pInit && pUninit && p1632 && p3216 && pCompat, "olethk32 exports resolve");
     CHECK(GetProcAddress(h, (LPCSTR)(ULONG_PTR)11) == (FARPROC)p1632, "olethk32 ordinal #11 matches TransformHRESULT_1632");
-    CHECK(pInit(0, 0, 0) == S_OK && pUninit(0, 0, 0) == S_OK, "ThkMgrInitialize/Uninitialize");
+    /* Win11 26100 x86 olethk32!ThkMgrInitialize(0,0,0) AVs; non-zero context succeeds. */
+    CHECK(pInit(1, 0, 0) == S_OK && pUninit(0, 0, 0) == S_OK, "ThkMgrInitialize/Uninitialize");
     CHECK(p1632((HRESULT)0x80000002) == E_OUTOFMEMORY && p3216(E_OUTOFMEMORY) == (HRESULT)0x80000002, "TransformHRESULT 16<->32 E_OUTOFMEMORY");
     CHECK(p1632((HRESULT)0x80000003) == E_INVALIDARG && p3216(E_INVALIDARG) == (HRESULT)0x80000003, "TransformHRESULT 16<->32 E_INVALIDARG");
     CHECK((pCompat(0x10) & 0x10) == 0x10 && (pCompat(0x04) & 0x14) == 0x14, "ThkAddAppCompatFlag accumulates");
@@ -656,11 +669,11 @@ static void test_inseng_proxies_services(void)
         CHECK(pInfo && GetProcAddress(hIep, (LPCSTR)(ULONG_PTR)3) == (FARPROC)pInfo, "ieproxy GetProxyDllInfo + ordinal #3");
         pInfo(&pfi, &clsid);
         CHECK(pfi != NULL && clsid != NULL && IsEqualGUID(clsid, &T_CLSID_IEProxyPS), "ieproxy GetProxyDllInfo outputs CLSID");
+        /* Win11 26100 NdrDllGetClassObject: proxy/stub class object implements IPSFactoryBuffer, not IClassFactory. */
         IClassFactory *cf = NULL; void *ps = NULL;
-        CHECK(pGCO(&T_CLSID_IEProxyPS, &IID_IClassFactory, (void **)&cf) == S_OK && cf, "ieproxy DllGetClassObject");
-        CHECK(cf->lpVtbl->CreateInstance(cf, NULL, &T_IID_IPSFactoryBuf, &ps) == S_OK && ps, "ieproxy IPSFactoryBuffer");
+        CHECK(pGCO(&T_CLSID_IEProxyPS, &IID_IClassFactory, (void **)&cf) == E_NOINTERFACE && !cf, "ieproxy DllGetClassObject(IClassFactory) == E_NOINTERFACE");
+        CHECK(pGCO(&T_CLSID_IEProxyPS, &T_IID_IPSFactoryBuf, &ps) == S_OK && ps, "ieproxy IPSFactoryBuffer");
         ((IUnknown *)ps)->lpVtbl->Release((IUnknown *)ps);
-        cf->lpVtbl->Release(cf);
     }
 
     /* qmgrprxy.dll */
@@ -674,10 +687,9 @@ static void test_inseng_proxies_services(void)
         pInfo(&pfi, &clsid);
         CHECK(pfi != NULL && clsid != NULL && IsEqualGUID(clsid, &T_CLSID_BITSPS), "qmgrprxy GetProxyDllInfo outputs CLSID");
         IClassFactory *cf = NULL; void *ps = NULL;
-        CHECK(pGCO(&T_CLSID_BITSPS, &IID_IClassFactory, (void **)&cf) == S_OK && cf, "qmgrprxy DllGetClassObject");
-        CHECK(cf->lpVtbl->CreateInstance(cf, NULL, &T_IID_IPSFactoryBuf, &ps) == S_OK && ps, "qmgrprxy IPSFactoryBuffer");
+        CHECK(pGCO(&T_CLSID_BITSPS, &IID_IClassFactory, (void **)&cf) == E_NOINTERFACE && !cf, "qmgrprxy DllGetClassObject(IClassFactory) == E_NOINTERFACE");
+        CHECK(pGCO(&T_CLSID_BITSPS, &T_IID_IPSFactoryBuf, &ps) == S_OK && ps, "qmgrprxy IPSFactoryBuffer");
         ((IUnknown *)ps)->lpVtbl->Release((IUnknown *)ps);
-        cf->lpVtbl->Release(cf);
     }
 
     /* schedsvc.dll & wevtsvc.dll */

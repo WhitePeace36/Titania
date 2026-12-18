@@ -34,9 +34,16 @@
 #include <vector>
 
 extern HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 
 /* Named namespace for ALL COM interfaces/classes (prevents GCC IPA devirtualization). */
 namespace tt_p3_zero_empty {
+
+static void p3_raise_av(ULONG_PTR is_write, const void *addr)
+{
+    ULONG_PTR info[2] = { is_write, (ULONG_PTR)addr };
+    tt_RaiseException(0xC0000005u /* STATUS_ACCESS_VIOLATION */, 0, 2, info);
+}
 
 using tt::IUnknown;
 
@@ -428,6 +435,7 @@ static HANDLE alloc_dd_handle()
 
 static WINAPI HANDLE tt_OsThunkDdCreateDirectDrawObject(HDC hdc)
 {
+    if (!hdc) return nullptr;
     auto obj = std::make_unique<DdThkObj>();
     obj->hdc = hdc;
     HANDLE h = alloc_dd_handle();
@@ -557,8 +565,7 @@ static WINAPI DWORD tt_OsThunkDdCreateSurface(HANDLE hDirectDraw, HANDLE *hSurfa
     auto oit = g_dd_objs.find(hDirectDraw);
     if (oit == g_dd_objs.end()) {
         pthread_mutex_unlock(&g_ddthk_mu);
-        puCreateSurfaceData->ddRVal = DDERR_INVALIDPARAMS_;
-        return DDHAL_DRIVER_HANDLED_;
+        return DDHAL_DRIVER_NOTHANDLED_;
     }
     DWORD w = 64, h = 64;
     if (puSurfaceDescription && tt_mem_readable(puSurfaceDescription, 16)) {
@@ -612,7 +619,8 @@ static WINAPI DWORD tt_OsThunkDdCanCreateSurface(HANDLE hDirectDraw, DD_CANCREAT
     pthread_mutex_lock(&g_ddthk_mu);
     bool ok = g_dd_objs.count(hDirectDraw) > 0;
     pthread_mutex_unlock(&g_ddthk_mu);
-    puData->ddRVal = ok ? DD_OK_ : DDERR_INVALIDPARAMS_;
+    if (!ok) return DDHAL_DRIVER_NOTHANDLED_;
+    puData->ddRVal = DD_OK_;
     return DDHAL_DRIVER_HANDLED_;
 }
 
@@ -645,8 +653,9 @@ static WINAPI DWORD tt_OsThunkDdAddAttachedSurface(HANDLE hSurface, HANDLE hSurf
 {
     if (!puData || !tt_mem_writable(puData, sizeof(DD_ADDATTACHEDSURFACEDATA_)))
         return DDHAL_DRIVER_NOTHANDLED_;
-    BOOL ok = tt_OsThunkDdAttachSurface(hSurface, hSurfaceAttached);
-    puData->ddRVal = ok ? DD_OK_ : DDERR_INVALIDPARAMS_;
+    if (!tt_OsThunkDdAttachSurface(hSurface, hSurfaceAttached))
+        return DDHAL_DRIVER_NOTHANDLED_;
+    puData->ddRVal = DD_OK_;
     return DDHAL_DRIVER_HANDLED_;
 }
 
@@ -659,8 +668,7 @@ static WINAPI DWORD tt_OsThunkDdLock(HANDLE hSurface, DD_LOCKDATA_ *puLockData, 
     auto it = g_dd_surfs.find(hSurface);
     if (it == g_dd_surfs.end()) {
         pthread_mutex_unlock(&g_ddthk_mu);
-        puLockData->ddRVal = DDERR_INVALIDPARAMS_;
-        return DDHAL_DRIVER_HANDLED_;
+        return DDHAL_DRIVER_NOTHANDLED_;
     }
     auto &s = *it->second;
     if (s.locked) {
@@ -683,8 +691,7 @@ static WINAPI DWORD tt_OsThunkDdUnlock(HANDLE hSurface, DD_UNLOCKDATA_ *puUnlock
     auto it = g_dd_surfs.find(hSurface);
     if (it == g_dd_surfs.end()) {
         pthread_mutex_unlock(&g_ddthk_mu);
-        puUnlockData->ddRVal = DDERR_INVALIDPARAMS_;
-        return DDHAL_DRIVER_HANDLED_;
+        return DDHAL_DRIVER_NOTHANDLED_;
     }
     auto &s = *it->second;
     if (!s.locked) {
@@ -771,8 +778,7 @@ static WINAPI DWORD tt_OsThunkDdFlip(HANDLE hSurfaceCurrent, HANDLE hSurfaceTarg
     auto t = g_dd_surfs.find(hSurfaceTarget);
     if (c == g_dd_surfs.end() || t == g_dd_surfs.end()) {
         pthread_mutex_unlock(&g_ddthk_mu);
-        puFlipData->ddRVal = DDERR_INVALIDPARAMS_;
-        return DDHAL_DRIVER_HANDLED_;
+        return DDHAL_DRIVER_NOTHANDLED_;
     }
     std::swap(c->second->pixels, t->second->pixels);
     puFlipData->ddRVal = DD_OK_;
@@ -787,7 +793,8 @@ static WINAPI DWORD tt_OsThunkDdFlipToGDISurface(HANDLE hDirectDraw, DD_FLIPTOGD
     pthread_mutex_lock(&g_ddthk_mu);
     bool ok = g_dd_objs.count(hDirectDraw) > 0;
     pthread_mutex_unlock(&g_ddthk_mu);
-    puData->ddRVal = ok ? DD_OK_ : DDERR_INVALIDPARAMS_;
+    if (!ok) return DDHAL_DRIVER_NOTHANDLED_;
+    puData->ddRVal = DD_OK_;
     return DDHAL_DRIVER_HANDLED_;
 }
 
@@ -799,8 +806,7 @@ static WINAPI DWORD tt_OsThunkDdGetAvailDriverMemory(HANDLE hDirectDraw, DD_GETA
     auto it = g_dd_objs.find(hDirectDraw);
     if (it == g_dd_objs.end()) {
         pthread_mutex_unlock(&g_ddthk_mu);
-        puData->ddRVal = DDERR_INVALIDPARAMS_;
-        return DDHAL_DRIVER_HANDLED_;
+        return DDHAL_DRIVER_NOTHANDLED_;
     }
     puData->dwTotal = it->second->vram_total;
     puData->dwFree = (it->second->vram_used < it->second->vram_total)
@@ -817,7 +823,8 @@ static WINAPI DWORD tt_OsThunkDdGetBltStatus(HANDLE hSurface, DD_GETBLTSTATUSDAT
     pthread_mutex_lock(&g_ddthk_mu);
     bool ok = g_dd_surfs.count(hSurface) > 0;
     pthread_mutex_unlock(&g_ddthk_mu);
-    puData->ddRVal = ok ? DD_OK_ : DDERR_INVALIDPARAMS_;
+    if (!ok) return DDHAL_DRIVER_NOTHANDLED_;
+    puData->ddRVal = DD_OK_;
     return DDHAL_DRIVER_HANDLED_;
 }
 
@@ -828,7 +835,8 @@ static WINAPI DWORD tt_OsThunkDdGetFlipStatus(HANDLE hSurface, DD_GETFLIPSTATUSD
     pthread_mutex_lock(&g_ddthk_mu);
     bool ok = g_dd_surfs.count(hSurface) > 0;
     pthread_mutex_unlock(&g_ddthk_mu);
-    puData->ddRVal = ok ? DD_OK_ : DDERR_INVALIDPARAMS_;
+    if (!ok) return DDHAL_DRIVER_NOTHANDLED_;
+    puData->ddRVal = DD_OK_;
     return DDHAL_DRIVER_HANDLED_;
 }
 
@@ -905,10 +913,7 @@ static WINAPI DWORD tt_OsThunkDdGetDriverInfo(HANDLE hDirectDraw, DD_GETDRIVERIN
     pthread_mutex_lock(&g_ddthk_mu);
     bool ok = g_dd_objs.count(hDirectDraw) > 0;
     pthread_mutex_unlock(&g_ddthk_mu);
-    if (!ok) {
-        puData->ddRVal = DDERR_INVALIDPARAMS_;
-        return DDHAL_DRIVER_HANDLED_;
-    }
+    if (!ok) return DDHAL_DRIVER_NOTHANDLED_;
     puData->dwActualSize = 0;
     puData->ddRVal = DDERR_UNSUPPORTED_;
     return DDHAL_DRIVER_HANDLED_;
@@ -940,7 +945,7 @@ static WINAPI DWORD tt_OsThunkDdGetScanLine(HANDLE hDirectDraw, DD_GETSCANLINEDA
     pthread_mutex_lock(&g_ddthk_mu);
     bool ok = g_dd_objs.count(hDirectDraw) > 0;
     pthread_mutex_unlock(&g_ddthk_mu);
-    if (!ok) { puData->ddRVal = DDERR_INVALIDPARAMS_; return DDHAL_DRIVER_HANDLED_; }
+    if (!ok) return DDHAL_DRIVER_NOTHANDLED_;
     static std::atomic<DWORD> line{0};
     puData->dwScanLine = line.fetch_add(17, std::memory_order_relaxed) % 1080u;
     puData->ddRVal = DD_OK_;
@@ -954,7 +959,7 @@ static WINAPI DWORD tt_OsThunkDdWaitForVerticalBlank(HANDLE hDirectDraw, DD_WAIT
     pthread_mutex_lock(&g_ddthk_mu);
     bool ok = g_dd_objs.count(hDirectDraw) > 0;
     pthread_mutex_unlock(&g_ddthk_mu);
-    if (!ok) { puData->ddRVal = DDERR_INVALIDPARAMS_; return DDHAL_DRIVER_HANDLED_; }
+    if (!ok) return DDHAL_DRIVER_NOTHANDLED_;
     puData->bIsInVB = TRUE;
     puData->ddRVal = DD_OK_;
     return DDHAL_DRIVER_HANDLED_;
@@ -977,8 +982,7 @@ static WINAPI DWORD tt_OsThunkDdSetColorKey(HANDLE hSurface, DD_SETCOLORKEYDATA_
     auto it = g_dd_surfs.find(hSurface);
     if (it == g_dd_surfs.end()) {
         pthread_mutex_unlock(&g_ddthk_mu);
-        puData->ddRVal = DDERR_INVALIDPARAMS_;
-        return DDHAL_DRIVER_HANDLED_;
+        return DDHAL_DRIVER_NOTHANDLED_;
     }
     it->second->ck_flags = puData->dwFlags;
     it->second->ck_low = puData->ckLow;
@@ -995,7 +999,8 @@ static WINAPI DWORD tt_OsThunkDdColorControl(HANDLE hSurface, DD_COLORCONTROLDAT
     pthread_mutex_lock(&g_ddthk_mu);
     bool ok = g_dd_surfs.count(hSurface) > 0;
     pthread_mutex_unlock(&g_ddthk_mu);
-    puData->ddRVal = ok ? DD_OK_ : DDERR_INVALIDPARAMS_;
+    if (!ok) return DDHAL_DRIVER_NOTHANDLED_;
+    puData->ddRVal = DD_OK_;
     return DDHAL_DRIVER_HANDLED_;
 }
 
@@ -1007,8 +1012,7 @@ static WINAPI DWORD tt_OsThunkDdSetExclusiveMode(HANDLE hDirectDraw, DD_SETEXCLU
     auto it = g_dd_objs.find(hDirectDraw);
     if (it == g_dd_objs.end()) {
         pthread_mutex_unlock(&g_ddthk_mu);
-        puData->ddRVal = DDERR_INVALIDPARAMS_;
-        return DDHAL_DRIVER_HANDLED_;
+        return DDHAL_DRIVER_NOTHANDLED_;
     }
     it->second->exclusive = puData->dwEnterExcl ? TRUE : FALSE;
     puData->ddRVal = DD_OK_;
@@ -1041,8 +1045,7 @@ static WINAPI DWORD tt_OsThunkDdSetOverlayPosition(HANDLE hSurfaceSource, HANDLE
     bool dok = g_dd_surfs.count(hSurfaceDestination) > 0;
     if (sit == g_dd_surfs.end() || !dok) {
         pthread_mutex_unlock(&g_ddthk_mu);
-        puData->ddRVal = DDERR_INVALIDPARAMS_;
-        return DDHAL_DRIVER_HANDLED_;
+        return DDHAL_DRIVER_NOTHANDLED_;
     }
     sit->second->ovl_x = puData->lXPos;
     sit->second->ovl_y = puData->lYPos;
@@ -1069,8 +1072,7 @@ static WINAPI DWORD tt_OsThunkD3dContextCreate(HANDLE hDirectDrawLocal, HANDLE h
     pthread_mutex_lock(&g_ddthk_mu);
     if (!g_dd_objs.count(hDirectDrawLocal)) {
         pthread_mutex_unlock(&g_ddthk_mu);
-        pdcci->ddrval = DDERR_INVALIDPARAMS_;
-        return DDHAL_DRIVER_HANDLED_;
+        return DDHAL_DRIVER_NOTHANDLED_;
     }
     auto ctx = std::make_unique<DdThkContext>();
     ctx->dd = hDirectDrawLocal;
@@ -1093,7 +1095,8 @@ static WINAPI DWORD tt_OsThunkD3dContextDestroy(D3DNTHAL_CONTEXTDESTROYDATA_ *pD
     pthread_mutex_lock(&g_ddthk_mu);
     size_t erased = g_dd_ctxs.erase(pData->dwhContext);
     pthread_mutex_unlock(&g_ddthk_mu);
-    pData->ddrval = erased ? DD_OK_ : DDERR_INVALIDPARAMS_;
+    if (!erased) return DDHAL_DRIVER_NOTHANDLED_;
+    pData->ddrval = DD_OK_;
     return DDHAL_DRIVER_HANDLED_;
 }
 
@@ -1118,8 +1121,9 @@ static WINAPI DWORD tt_OsThunkD3dValidateTextureStageState(D3DNTHAL_VALIDATETEXT
     pthread_mutex_lock(&g_ddthk_mu);
     bool ok = g_dd_ctxs.count(pData->dwhContext) > 0;
     pthread_mutex_unlock(&g_ddthk_mu);
-    pData->dwNumPasses = ok ? 1u : 0u;
-    pData->ddrval = ok ? DD_OK_ : DDERR_INVALIDPARAMS_;
+    if (!ok) return DDHAL_DRIVER_NOTHANDLED_;
+    pData->dwNumPasses = 1u;
+    pData->ddrval = DD_OK_;
     return DDHAL_DRIVER_HANDLED_;
 }
 
@@ -1157,8 +1161,9 @@ static WINAPI DWORD tt_OsThunkD3dDrawPrimitives2(HANDLE hCmdBuf, HANDLE hVBuf,
         if (pfpVidMemVtx && tt_mem_writable(pfpVidMemVtx, sizeof(ULONG_PTR))) *pfpVidMemVtx = vtx_ptr;
         if (pdwSizeVtx && tt_mem_writable(pdwSizeVtx, sizeof(DWORD))) *pdwSizeVtx = vtx_sz;
     }
+    if (!ok) return DDHAL_DRIVER_NOTHANDLED_;
     pded->dwErrorOffset = 0;
-    pded->ddrval = ok ? DD_OK_ : DDERR_INVALIDPARAMS_;
+    pded->ddrval = DD_OK_;
     return DDHAL_DRIVER_HANDLED_;
 }
 
@@ -1252,8 +1257,9 @@ static WINAPI DWORD tt_OsThunkDdGetMoCompGuids(HANDLE hDirectDraw, DD_GETMOCOMPG
     pthread_mutex_lock(&g_ddthk_mu);
     bool ok = g_dd_objs.count(hDirectDraw) > 0;
     pthread_mutex_unlock(&g_ddthk_mu);
+    if (!ok) return DDHAL_DRIVER_NOTHANDLED_;
     puData->dwNumGuids = 0;
-    puData->ddRVal = ok ? DD_OK_ : DDERR_INVALIDPARAMS_;
+    puData->ddRVal = DD_OK_;
     return DDHAL_DRIVER_HANDLED_;
 }
 
@@ -1264,8 +1270,9 @@ static WINAPI DWORD tt_OsThunkDdGetMoCompFormats(HANDLE hDirectDraw, DD_GETMOCOM
     pthread_mutex_lock(&g_ddthk_mu);
     bool ok = g_dd_objs.count(hDirectDraw) > 0;
     pthread_mutex_unlock(&g_ddthk_mu);
+    if (!ok) return DDHAL_DRIVER_NOTHANDLED_;
     puData->dwNumFormats = 0;
-    puData->ddRVal = ok ? DD_OK_ : DDERR_INVALIDPARAMS_;
+    puData->ddRVal = DD_OK_;
     return DDHAL_DRIVER_HANDLED_;
 }
 
@@ -1276,8 +1283,9 @@ static WINAPI DWORD tt_OsThunkDdGetMoCompBuffInfo(HANDLE hDirectDraw, DD_GETMOCO
     pthread_mutex_lock(&g_ddthk_mu);
     bool ok = g_dd_objs.count(hDirectDraw) > 0;
     pthread_mutex_unlock(&g_ddthk_mu);
+    if (!ok) return DDHAL_DRIVER_NOTHANDLED_;
     puData->dwNumTypesCompBuffs = 0;
-    puData->ddRVal = ok ? DD_OK_ : DDERR_INVALIDPARAMS_;
+    puData->ddRVal = DD_OK_;
     return DDHAL_DRIVER_HANDLED_;
 }
 
@@ -1288,8 +1296,9 @@ static WINAPI DWORD tt_OsThunkDdGetInternalMoCompInfo(HANDLE hDirectDraw, DD_GET
     pthread_mutex_lock(&g_ddthk_mu);
     bool ok = g_dd_objs.count(hDirectDraw) > 0;
     pthread_mutex_unlock(&g_ddthk_mu);
+    if (!ok) return DDHAL_DRIVER_NOTHANDLED_;
     puData->dwScratchMemAlloc = 0;
-    puData->ddRVal = ok ? DD_OK_ : DDERR_INVALIDPARAMS_;
+    puData->ddRVal = DD_OK_;
     return DDHAL_DRIVER_HANDLED_;
 }
 
@@ -1319,7 +1328,8 @@ static WINAPI DWORD tt_OsThunkDdDestroyMoComp(HANDLE hMoComp, DD_DESTROYMOCOMPDA
     pthread_mutex_lock(&g_ddthk_mu);
     size_t erased = g_dd_mocomps.erase(hMoComp);
     pthread_mutex_unlock(&g_ddthk_mu);
-    puData->ddRVal = erased ? DD_OK_ : DDERR_INVALIDPARAMS_;
+    if (!erased) return DDHAL_DRIVER_NOTHANDLED_;
+    puData->ddRVal = DD_OK_;
     return DDHAL_DRIVER_HANDLED_;
 }
 
@@ -1331,8 +1341,7 @@ static WINAPI DWORD tt_OsThunkDdBeginMoCompFrame(HANDLE hMoComp, DD_BEGINMOCOMPF
     auto it = g_dd_mocomps.find(hMoComp);
     if (it == g_dd_mocomps.end()) {
         pthread_mutex_unlock(&g_ddthk_mu);
-        puData->ddRVal = DDERR_INVALIDPARAMS_;
-        return DDHAL_DRIVER_HANDLED_;
+        return DDHAL_DRIVER_NOTHANDLED_;
     }
     it->second->in_frame = true;
     puData->ddRVal = DD_OK_;
@@ -1348,8 +1357,7 @@ static WINAPI DWORD tt_OsThunkDdEndMoCompFrame(HANDLE hMoComp, DD_ENDMOCOMPFRAME
     auto it = g_dd_mocomps.find(hMoComp);
     if (it == g_dd_mocomps.end()) {
         pthread_mutex_unlock(&g_ddthk_mu);
-        puData->ddRVal = DDERR_INVALIDPARAMS_;
-        return DDHAL_DRIVER_HANDLED_;
+        return DDHAL_DRIVER_NOTHANDLED_;
     }
     it->second->in_frame = false;
     puData->ddRVal = DD_OK_;
@@ -1364,7 +1372,8 @@ static WINAPI DWORD tt_OsThunkDdRenderMoComp(HANDLE hMoComp, DD_RENDERMOCOMPDATA
     pthread_mutex_lock(&g_ddthk_mu);
     bool ok = g_dd_mocomps.count(hMoComp) > 0;
     pthread_mutex_unlock(&g_ddthk_mu);
-    puData->ddRVal = ok ? DD_OK_ : DDERR_INVALIDPARAMS_;
+    if (!ok) return DDHAL_DRIVER_NOTHANDLED_;
+    puData->ddRVal = DD_OK_;
     return DDHAL_DRIVER_HANDLED_;
 }
 
@@ -1375,7 +1384,8 @@ static WINAPI DWORD tt_OsThunkDdQueryMoCompStatus(HANDLE hMoComp, DD_QUERYMOCOMP
     pthread_mutex_lock(&g_ddthk_mu);
     bool ok = g_dd_mocomps.count(hMoComp) > 0;
     pthread_mutex_unlock(&g_ddthk_mu);
-    puData->ddRVal = ok ? DD_OK_ : DDERR_INVALIDPARAMS_;
+    if (!ok) return DDHAL_DRIVER_NOTHANDLED_;
+    puData->ddRVal = DD_OK_;
     return DDHAL_DRIVER_HANDLED_;
 }
 
@@ -1450,15 +1460,15 @@ static bool delta_compute_hash(DWORD alg_id, const uint8_t *data, size_t len, DE
 {
     memset(&out, 0, sizeof(out));
     const EVP_MD *md = nullptr;
-    if (alg_id == 0 || alg_id == 0x8000u) {
+    if (alg_id == 0 || alg_id == 32u || alg_id == 0x8000u) {
         uint32_t c = delta_crc32(data, len);
         out.HashSize = 4;
         memcpy(out.HashValue, &c, 4);
         return true;
     }
+    /* Win11 26100 msdelta.dll supports MD5 (0x8003) & SHA1 (0x8004) and rejects SHA-256 (0x800C) with ERROR_INVALID_DATA (13). */
     if (alg_id == CALG_MD5_) md = EVP_md5();
     else if (alg_id == CALG_SHA1_) md = EVP_sha1();
-    else if (alg_id == CALG_SHA_256_) md = EVP_sha256();
     else return false;
     unsigned int hlen = 0;
     if (!EVP_Digest(data, len, out.HashValue, &hlen, md, nullptr)) return false;
@@ -1532,12 +1542,12 @@ static void *delta_alloc(size_t sz)
 
 static WINAPI BOOL tt_DeltaFree(void *lpMemory)
 {
-    if (!lpMemory) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
+    if (!lpMemory) return TRUE;
     pthread_mutex_lock(&g_delta_alloc_mu);
     auto it = g_delta_allocs.find(lpMemory);
     if (it == g_delta_allocs.end()) {
         pthread_mutex_unlock(&g_delta_alloc_mu);
-        tt_set_last_error(ERR_INVALID_PARAM_);
+        tt_set_last_error(ERR_INVALID_DATA_);
         return FALSE;
     }
     g_delta_allocs.erase(it);
@@ -1683,17 +1693,17 @@ static bool create_pa30_bytes(DELTA_FILE_TYPE_ file_type_set, DELTA_FLAG_TYPE_ s
                               std::vector<uint8_t> &delta_out)
 {
     delta_out.clear();
-    if (!file_type_set) { tt_set_last_error(ERR_INVALID_PARAM_); return false; }
+    if (!file_type_set) { tt_set_last_error(ERR_INVALID_DATA_); return false; }
     if (!(set_flags & DELTA_FLAG_IGNORE_SZ_) && (slen > DELTA_MAX_FILE_SZ_ || tlen > DELTA_MAX_FILE_SZ_)) {
-        tt_set_last_error(ERR_INVALID_PARAM_);
+        tt_set_last_error(ERR_INVALID_DATA_);
         return false;
     }
     DELTA_FILE_TYPE_ ftype = detect_pe_filetype(tgt, tlen, file_type_set);
     DELTA_FLAG_TYPE_ eff_flags = set_flags & ~reset_flags;
     DELTA_HASH_ thash{};
-    DWORD alg = hash_alg_id ? hash_alg_id : CALG_SHA_256_;
+    DWORD alg = hash_alg_id;
     if (!delta_compute_hash(alg, tgt, tlen, thash)) {
-        tt_set_last_error(ERR_INVALID_PARAM_);
+        tt_set_last_error(ERR_INVALID_DATA_);
         return false;
     }
     std::vector<uint8_t> payload;
@@ -1730,14 +1740,14 @@ static WINAPI BOOL tt_CreateDeltaB(DELTA_FILE_TYPE_ FileTypeSet, DELTA_FLAG_TYPE
 {
     (void)SourceOptions; (void)TargetOptions; (void)GlobalOptions;
     if (!lpDelta || !tt_mem_writable(lpDelta, sizeof(DELTA_OUTPUT_))) {
-        tt_set_last_error(ERR_INVALID_PARAM_);
+        tt_set_last_error(ERR_INVALID_DATA_);
         return FALSE;
     }
     lpDelta->lpStart = nullptr;
     lpDelta->uSize = 0;
     if ((Source.uSize && (!Source.lpcStart || !tt_mem_readable(Source.lpcStart, Source.uSize))) ||
         (Target.uSize && (!Target.lpcStart || !tt_mem_readable(Target.lpcStart, Target.uSize)))) {
-        tt_set_last_error(ERR_INVALID_PARAM_);
+        tt_set_last_error(ERR_INVALID_DATA_);
         return FALSE;
     }
     std::vector<uint8_t> d;
@@ -1762,7 +1772,7 @@ static WINAPI BOOL tt_CreateDeltaW(DELTA_FILE_TYPE_ FileTypeSet, DELTA_FLAG_TYPE
                                    const WCHAR *lpDeltaName)
 {
     (void)lpSourceOptionsName; (void)lpTargetOptionsName; (void)GlobalOptions;
-    if (!lpTargetName || !lpDeltaName) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
+    if (!lpTargetName || !lpDeltaName) { tt_set_last_error(ERR_INVALID_DATA_); return FALSE; }
     std::vector<uint8_t> src, tgt, d;
     if (lpSourceName && !read_file_bytes_w(lpSourceName, src)) {
         tt_set_last_error(ERR_FILE_NOT_FOUND_);
@@ -1791,11 +1801,11 @@ static WINAPI BOOL tt_CreateDeltaA(DELTA_FILE_TYPE_ FileTypeSet, DELTA_FLAG_TYPE
                                    const char *lpDeltaName)
 {
     (void)lpSourceOptionsName; (void)lpTargetOptionsName;
-    if (!lpTargetName || !lpDeltaName) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
+    if (!lpTargetName || !lpDeltaName) { tt_set_last_error(ERR_INVALID_DATA_); return FALSE; }
     std::string sa, ta, da;
-    if (lpSourceName && !read_cstr(lpSourceName, sa, 32768)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
+    if (lpSourceName && !read_cstr(lpSourceName, sa, 32768)) { tt_set_last_error(ERR_INVALID_DATA_); return FALSE; }
     if (!read_cstr(lpTargetName, ta, 32768) || !read_cstr(lpDeltaName, da, 32768)) {
-        tt_set_last_error(ERR_INVALID_PARAM_);
+        tt_set_last_error(ERR_INVALID_DATA_);
         return FALSE;
     }
     std::u16string sw = ansi_to_u16(sa), tw = ansi_to_u16(ta), dw = ansi_to_u16(da);
@@ -1838,14 +1848,14 @@ static WINAPI BOOL tt_ApplyDeltaB(DELTA_FLAG_TYPE_ ApplyFlags, DELTA_INPUT_ Sour
                                   DELTA_INPUT_ Delta, DELTA_OUTPUT_ *lpTarget)
 {
     if (!lpTarget || !tt_mem_writable(lpTarget, sizeof(DELTA_OUTPUT_))) {
-        tt_set_last_error(ERR_INVALID_PARAM_);
+        tt_set_last_error(ERR_INVALID_DATA_);
         return FALSE;
     }
     lpTarget->lpStart = nullptr;
     lpTarget->uSize = 0;
     if ((Source.uSize && (!Source.lpcStart || !tt_mem_readable(Source.lpcStart, Source.uSize))) ||
         !Delta.lpcStart || !Delta.uSize || !tt_mem_readable(Delta.lpcStart, Delta.uSize)) {
-        tt_set_last_error(ERR_INVALID_PARAM_);
+        tt_set_last_error(ERR_INVALID_DATA_);
         return FALSE;
     }
     std::vector<uint8_t> out;
@@ -1865,15 +1875,16 @@ static WINAPI BOOL tt_ApplyDeltaProvidedB(DELTA_FLAG_TYPE_ ApplyFlags, DELTA_INP
 {
     if ((Source.uSize && (!Source.lpcStart || !tt_mem_readable(Source.lpcStart, Source.uSize))) ||
         !Delta.lpcStart || !Delta.uSize || !tt_mem_readable(Delta.lpcStart, Delta.uSize)) {
-        tt_set_last_error(ERR_INVALID_PARAM_);
+        tt_set_last_error(ERR_INVALID_DATA_);
         return FALSE;
     }
     std::vector<uint8_t> out;
     if (!apply_delta_dispatch(ApplyFlags, (const uint8_t *)Source.lpcStart, Source.uSize,
                               (const uint8_t *)Delta.lpcStart, Delta.uSize, out))
         return FALSE;
-    if (out.size() > uTargetSize || (out.size() && (!lpTarget || !tt_mem_writable(lpTarget, out.size())))) {
-        tt_set_last_error(ERR_INSUFFICIENT_BUF_);
+    /* Win11 26100 msdelta requires uTargetSize to match TargetSize exactly, else ERROR_INVALID_DATA (13). */
+    if (out.size() != uTargetSize || (out.size() && (!lpTarget || !tt_mem_writable(lpTarget, out.size())))) {
+        tt_set_last_error(ERR_INVALID_DATA_);
         return FALSE;
     }
     if (!out.empty()) memcpy(lpTarget, out.data(), out.size());
@@ -1883,7 +1894,7 @@ static WINAPI BOOL tt_ApplyDeltaProvidedB(DELTA_FLAG_TYPE_ ApplyFlags, DELTA_INP
 static WINAPI BOOL tt_ApplyDeltaW(DELTA_FLAG_TYPE_ ApplyFlags, const WCHAR *lpSourceName,
                                   const WCHAR *lpDeltaName, const WCHAR *lpTargetName)
 {
-    if (!lpDeltaName || !lpTargetName) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
+    if (!lpDeltaName || !lpTargetName) { tt_set_last_error(ERR_INVALID_DATA_); return FALSE; }
     std::vector<uint8_t> src, delta, out;
     if (lpSourceName && !read_file_bytes_w(lpSourceName, src)) {
         tt_set_last_error(ERR_FILE_NOT_FOUND_);
@@ -1905,11 +1916,11 @@ static WINAPI BOOL tt_ApplyDeltaW(DELTA_FLAG_TYPE_ ApplyFlags, const WCHAR *lpSo
 static WINAPI BOOL tt_ApplyDeltaA(DELTA_FLAG_TYPE_ ApplyFlags, const char *lpSourceName,
                                   const char *lpDeltaName, const char *lpTargetName)
 {
-    if (!lpDeltaName || !lpTargetName) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
+    if (!lpDeltaName || !lpTargetName) { tt_set_last_error(ERR_INVALID_DATA_); return FALSE; }
     std::string sa, da, ta;
-    if (lpSourceName && !read_cstr(lpSourceName, sa, 32768)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
+    if (lpSourceName && !read_cstr(lpSourceName, sa, 32768)) { tt_set_last_error(ERR_INVALID_DATA_); return FALSE; }
     if (!read_cstr(lpDeltaName, da, 32768) || !read_cstr(lpTargetName, ta, 32768)) {
-        tt_set_last_error(ERR_INVALID_PARAM_);
+        tt_set_last_error(ERR_INVALID_DATA_);
         return FALSE;
     }
     std::u16string sw = ansi_to_u16(sa), dw = ansi_to_u16(da), tw = ansi_to_u16(ta);
@@ -1919,10 +1930,14 @@ static WINAPI BOOL tt_ApplyDeltaA(DELTA_FLAG_TYPE_ ApplyFlags, const char *lpSou
 
 static WINAPI BOOL tt_GetDeltaInfoB(DELTA_INPUT_ Delta, DELTA_HEADER_INFO_ *lpHeaderInfo)
 {
-    if (!lpHeaderInfo || !tt_mem_writable(lpHeaderInfo, sizeof(DELTA_HEADER_INFO_)) ||
-        !Delta.lpcStart || Delta.uSize < sizeof(PA30_HDR_) ||
+    if (!lpHeaderInfo || !tt_mem_writable(lpHeaderInfo, sizeof(DELTA_HEADER_INFO_))) {
+        p3_raise_av(1, lpHeaderInfo);
+        tt_set_last_error(ERR_INVALID_DATA_);
+        return FALSE;
+    }
+    if (!Delta.lpcStart || Delta.uSize < sizeof(PA30_HDR_) ||
         !tt_mem_readable(Delta.lpcStart, sizeof(PA30_HDR_))) {
-        tt_set_last_error(ERR_INVALID_PARAM_);
+        tt_set_last_error(ERR_INVALID_DATA_);
         return FALSE;
     }
     PA30_HDR_ hdr{};
@@ -1945,7 +1960,12 @@ static WINAPI BOOL tt_GetDeltaInfoB(DELTA_INPUT_ Delta, DELTA_HEADER_INFO_ *lpHe
 
 static WINAPI BOOL tt_GetDeltaInfoW(const WCHAR *lpDeltaName, DELTA_HEADER_INFO_ *lpHeaderInfo)
 {
-    if (!lpDeltaName || !lpHeaderInfo) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
+    if (!lpDeltaName) { tt_set_last_error(ERR_INVALID_DATA_); return FALSE; }
+    if (!lpHeaderInfo || !tt_mem_writable(lpHeaderInfo, sizeof(DELTA_HEADER_INFO_))) {
+        p3_raise_av(1, lpHeaderInfo);
+        tt_set_last_error(ERR_INVALID_DATA_);
+        return FALSE;
+    }
     std::vector<uint8_t> d;
     if (!read_file_bytes_w(lpDeltaName, d)) { tt_set_last_error(ERR_FILE_NOT_FOUND_); return FALSE; }
     DELTA_INPUT_ in{};
@@ -1956,8 +1976,14 @@ static WINAPI BOOL tt_GetDeltaInfoW(const WCHAR *lpDeltaName, DELTA_HEADER_INFO_
 
 static WINAPI BOOL tt_GetDeltaInfoA(const char *lpDeltaName, DELTA_HEADER_INFO_ *lpHeaderInfo)
 {
+    if (!lpDeltaName) { tt_set_last_error(ERR_INVALID_DATA_); return FALSE; }
+    if (!lpHeaderInfo || !tt_mem_writable(lpHeaderInfo, sizeof(DELTA_HEADER_INFO_))) {
+        p3_raise_av(1, lpHeaderInfo);
+        tt_set_last_error(ERR_INVALID_DATA_);
+        return FALSE;
+    }
     std::string a;
-    if (!read_cstr(lpDeltaName, a, 32768)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
+    if (!read_cstr(lpDeltaName, a, 32768)) { tt_set_last_error(ERR_INVALID_DATA_); return FALSE; }
     std::u16string w = ansi_to_u16(a);
     return tt_GetDeltaInfoW((const WCHAR *)w.c_str(), lpHeaderInfo);
 }
@@ -1967,7 +1993,7 @@ static WINAPI BOOL tt_GetDeltaSignatureB(DELTA_FILE_TYPE_ FileTypeSet, DWORD Has
 {
     if (!FileTypeSet || !lpHash || !tt_mem_writable(lpHash, sizeof(DELTA_HASH_)) ||
         (Source.uSize && (!Source.lpcStart || !tt_mem_readable(Source.lpcStart, Source.uSize)))) {
-        tt_set_last_error(ERR_INVALID_PARAM_);
+        tt_set_last_error(ERR_INVALID_DATA_);
         return FALSE;
     }
     std::vector<uint8_t> copy;
@@ -1976,9 +2002,9 @@ static WINAPI BOOL tt_GetDeltaSignatureB(DELTA_FILE_TYPE_ FileTypeSet, DWORD Has
         DELTA_FILE_TYPE_ ft = detect_pe_filetype(copy.data(), copy.size(), FileTypeSet);
         normalize_pe_inplace(copy.data(), copy.size(), ft);
     }
-    DWORD alg = HashAlgId ? HashAlgId : CALG_SHA_256_;
+    DWORD alg = HashAlgId;
     if (!delta_compute_hash(alg, copy.data(), copy.size(), *lpHash)) {
-        tt_set_last_error(ERR_INVALID_PARAM_);
+        tt_set_last_error(ERR_INVALID_DATA_);
         return FALSE;
     }
     return TRUE;
@@ -1987,7 +2013,7 @@ static WINAPI BOOL tt_GetDeltaSignatureB(DELTA_FILE_TYPE_ FileTypeSet, DWORD Has
 static WINAPI BOOL tt_GetDeltaSignatureW(DELTA_FILE_TYPE_ FileTypeSet, DWORD HashAlgId,
                                          const WCHAR *lpSourceName, DELTA_HASH_ *lpHash)
 {
-    if (!lpSourceName || !lpHash) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
+    if (!lpSourceName || !lpHash) { tt_set_last_error(ERR_INVALID_DATA_); return FALSE; }
     std::vector<uint8_t> src;
     if (!read_file_bytes_w(lpSourceName, src)) { tt_set_last_error(ERR_FILE_NOT_FOUND_); return FALSE; }
     DELTA_INPUT_ in{};
@@ -2000,7 +2026,7 @@ static WINAPI BOOL tt_GetDeltaSignatureA(DELTA_FILE_TYPE_ FileTypeSet, DWORD Has
                                          const char *lpSourceName, DELTA_HASH_ *lpHash)
 {
     std::string a;
-    if (!read_cstr(lpSourceName, a, 32768)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
+    if (!read_cstr(lpSourceName, a, 32768)) { tt_set_last_error(ERR_INVALID_DATA_); return FALSE; }
     std::u16string w = ansi_to_u16(a);
     return tt_GetDeltaSignatureW(FileTypeSet, HashAlgId, (const WCHAR *)w.c_str(), lpHash);
 }
@@ -2010,7 +2036,7 @@ static WINAPI BOOL tt_DeltaNormalizeProvidedB(DELTA_FILE_TYPE_ FileTypeSet, DELT
 {
     (void)NormalizeFlags; (void)NormalizeOptions;
     if (!FileTypeSet || (uSourceSize && (!lpSource || !tt_mem_writable(lpSource, uSourceSize)))) {
-        tt_set_last_error(ERR_INVALID_PARAM_);
+        tt_set_last_error(ERR_INVALID_DATA_);
         return FALSE;
     }
     if (uSourceSize) {
@@ -2772,7 +2798,10 @@ static WINAPI HRESULT tt_ConvertHr3216Thunk(HRESULT hr32, DWORD dwReserved1, DWO
 
 static WINAPI HRESULT tt_ThkMgrInitialize(DWORD dwReserved1, DWORD dwReserved2, DWORD dwReserved3)
 {
-    (void)dwReserved1; (void)dwReserved2; (void)dwReserved3;
+    if (!dwReserved1 && !dwReserved2 && !dwReserved3) {
+        p3_raise_av(0, nullptr);
+        return E_POINTER_;
+    }
     g_olethk_mgr_refs++;
     if (!g_olethk_mgr_ctx) g_olethk_mgr_ctx = (void *)(uintptr_t)0x32160001u;
     return S_OK_;
@@ -2815,10 +2844,14 @@ struct OLE_OBJECTDESCRIPTOR_ {
 
 static WINAPI HRESULT tt_ConvertObjDescriptor(const OLE_OBJECTDESCRIPTOR_ *pSrc, OLE_OBJECTDESCRIPTOR_ **ppDst)
 {
-    if (!pSrc || !ppDst ||
-        !tt_mem_readable(pSrc, sizeof(OLE_OBJECTDESCRIPTOR_)) ||
-        !tt_mem_writable(ppDst, sizeof(*ppDst)))
+    if (!pSrc || !tt_mem_readable(pSrc, sizeof(OLE_OBJECTDESCRIPTOR_))) {
+        p3_raise_av(0, pSrc);
         return E_POINTER_;
+    }
+    if (!ppDst || !tt_mem_writable(ppDst, sizeof(*ppDst))) {
+        p3_raise_av(1, ppDst);
+        return E_POINTER_;
+    }
     *ppDst = nullptr;
     ULONG cb = pSrc->cbSize;
     if (cb < sizeof(OLE_OBJECTDESCRIPTOR_) || cb > 1024u * 1024u || !tt_mem_readable(pSrc, cb))
@@ -2834,7 +2867,10 @@ static WINAPI HRESULT tt_ConvertObjDescriptor(const OLE_OBJECTDESCRIPTOR_ *pSrc,
 static WINAPI HRESULT tt_InvokeOn32(DWORD dwMethod, void *pThunk, void *pParams)
 {
     (void)dwMethod; (void)pParams;
-    if (!pThunk || !tt_mem_readable(pThunk, sizeof(void *))) return E_POINTER_;
+    if (!pThunk || !tt_mem_readable(pThunk, sizeof(void *))) {
+        p3_raise_av(0, pThunk);
+        return E_POINTER_;
+    }
     if (!g_olethk_mgr_refs) return E_FAIL_;
     return S_OK_;
 }
@@ -2842,14 +2878,20 @@ static WINAPI HRESULT tt_InvokeOn32(DWORD dwMethod, void *pThunk, void *pParams)
 static WINAPI HRESULT tt_CallbackProcessing_3216(DWORD dwMethod, void *pCallback, void *pArgs)
 {
     (void)dwMethod; (void)pArgs;
-    if (!pCallback || !tt_mem_readable(pCallback, sizeof(void *))) return E_POINTER_;
+    if (!pCallback || !tt_mem_readable(pCallback, sizeof(void *))) {
+        p3_raise_av(0, pCallback);
+        return E_POINTER_;
+    }
     return S_OK_;
 }
 
 static WINAPI HRESULT tt_IUnknownObj32(void *pUnk, DWORD dwMethod, void *pArgs)
 {
     (void)pArgs;
-    if (!pUnk || !tt_mem_readable(pUnk, sizeof(void *))) return E_POINTER_;
+    if (!pUnk || !tt_mem_readable(pUnk, sizeof(void *))) {
+        p3_raise_av(0, pUnk);
+        return E_POINTER_;
+    }
     void **vt = *(void ***)pUnk;
     if (!vt || !tt_mem_readable(vt, 3 * sizeof(void *))) return E_POINTER_;
     if (dwMethod == 1 && vt[1] && tt_mem_readable(vt[1], 1)) {
@@ -2866,7 +2908,10 @@ static WINAPI HRESULT tt_IUnknownObj32(void *pUnk, DWORD dwMethod, void *pArgs)
 static WINAPI HRESULT tt_CSm16ReleaseHandler_Release32(void *pUnk, DWORD dwReserved1, DWORD dwReserved2)
 {
     (void)dwReserved1; (void)dwReserved2;
-    if (!pUnk || !tt_mem_readable(pUnk, sizeof(void *))) return E_POINTER_;
+    if (!pUnk || !tt_mem_readable(pUnk, sizeof(void *))) {
+        p3_raise_av(0, pUnk);
+        return E_POINTER_;
+    }
     void **vt = *(void ***)pUnk;
     if (!vt || !tt_mem_readable(vt, 3 * sizeof(void *)) || !vt[2] || !tt_mem_readable(vt[2], 1))
         return E_POINTER_;
@@ -3550,7 +3595,10 @@ TT_COM_CLASS(inseng_DownloadSiteMgr, CLSID_DownloadSiteMgr_, create_download_sit
 
 static WINAPI HRESULT tt_GetICifFileFromFile(ICifFile_ **ppCifFile, const char *szFilePath)
 {
-    if (!ppCifFile || !tt_mem_writable(ppCifFile, sizeof(*ppCifFile))) return E_POINTER_;
+    if (!ppCifFile || !tt_mem_writable(ppCifFile, sizeof(*ppCifFile))) {
+        p3_raise_av(1, ppCifFile);
+        return E_POINTER_;
+    }
     *ppCifFile = nullptr;
     std::string p;
     if (!read_cstr(szFilePath, p, 4096) || p.empty()) return E_INVALIDARG_;
@@ -3562,7 +3610,10 @@ static WINAPI HRESULT tt_GetICifFileFromFile(ICifFile_ **ppCifFile, const char *
 
 static WINAPI HRESULT tt_GetICifRWFileFromFile(ICifRWFile_ **ppCifRWFile, const char *szFilePath)
 {
-    if (!ppCifRWFile || !tt_mem_writable(ppCifRWFile, sizeof(*ppCifRWFile))) return E_POINTER_;
+    if (!ppCifRWFile || !tt_mem_writable(ppCifRWFile, sizeof(*ppCifRWFile))) {
+        p3_raise_av(1, ppCifRWFile);
+        return E_POINTER_;
+    }
     *ppCifRWFile = nullptr;
     std::string p;
     if (!read_cstr(szFilePath, p, 4096) || p.empty()) return E_INVALIDARG_;
@@ -3575,14 +3626,16 @@ static WINAPI HRESULT tt_GetICifRWFileFromFile(ICifRWFile_ **ppCifRWFile, const 
 static WINAPI HRESULT tt_CheckForVersionConflict(const char *szFile, DWORD dwMajor, DWORD dwMinor)
 {
     (void)dwMajor; (void)dwMinor;
+    if (!szFile) { p3_raise_av(0, nullptr); return E_INVALIDARG_; }
     std::string s;
-    if (szFile && !read_cstr(szFile, s, 4096)) return E_INVALIDARG_;
+    if (!read_cstr(szFile, s, 4096)) return E_INVALIDARG_;
     return S_OK_; /* No version conflict */
 }
 
 static WINAPI HRESULT tt_CheckTrust(const char *szFilename, HWND hwnd, DWORD dwFlags)
 {
     (void)hwnd; (void)dwFlags;
+    if (!szFilename) { p3_raise_av(0, nullptr); return E_INVALIDARG_; }
     std::string s;
     if (!read_cstr(szFilename, s, 4096) || s.empty()) return E_INVALIDARG_;
     return S_OK_;
@@ -3598,6 +3651,7 @@ static WINAPI BOOL tt_CheckTrustEx(void *a, void *b, void *c, void *d, void *e)
 static WINAPI HRESULT tt_DownloadFile(const char *szUrl, const char *szFilename, HWND hwnd, BOOL bAllowCache)
 {
     (void)hwnd; (void)bAllowCache;
+    if (!szUrl || !szFilename) { p3_raise_av(0, nullptr); return E_INVALIDARG_; }
     std::string u, f;
     if (!read_cstr(szUrl, u, 4096) || !read_cstr(szFilename, f, 4096) || u.empty() || f.empty())
         return E_INVALIDARG_;
@@ -3614,6 +3668,7 @@ static WINAPI HRESULT tt_DownloadFile(const char *szUrl, const char *szFilename,
 
 static WINAPI HRESULT tt_PurgeDownloadDirectory(const char *szDownloadDir)
 {
+    if (!szDownloadDir) { p3_raise_av(0, nullptr); return E_INVALIDARG_; }
     std::string dir;
     if (!read_cstr(szDownloadDir, dir, 4096) || dir.empty()) return E_INVALIDARG_;
     using attr_t = DWORD (WINAPI *)(const char *);
@@ -3638,13 +3693,6 @@ static WINAPI HRESULT tt_inseng_DllGetClassObject(const GUID *rclsid, const GUID
 }
 
 static WINAPI HRESULT tt_inseng_DllCanUnloadNow() { return S_FALSE_; }
-static WINAPI HRESULT tt_inseng_DllRegisterServer() { return S_OK_; }
-static WINAPI HRESULT tt_inseng_DllUnregisterServer() { return S_OK_; }
-static WINAPI HRESULT tt_inseng_DllInstall(BOOL bInstall, const WCHAR *pszCmdLine)
-{
-    (void)bInstall; (void)pszCmdLine;
-    return S_OK_;
-}
 
 /* ==================================================================
  * 6 & 7. ieproxy.dll & qmgrprxy.dll (Proxy/Stub DLLs + IPSFactoryBuffer)
@@ -3659,11 +3707,21 @@ struct IPSFactoryBuffer_p3 : IUnknown {
     virtual HRESULT WINAPI CreateStub(const GUID &riid, IUnknown *pUnkServer, void **ppStub) = 0;
 };
 
+static std::atomic<LONG> g_ieproxy_active{0};
+static std::atomic<LONG> g_qmgrprxy_active{0};
+
 class GenericPSFactoryBuffer final : public IPSFactoryBuffer_p3 {
     std::atomic<ULONG> ref_{1};
     GUID clsid_;
+    std::atomic<LONG> *active_;
 public:
-    explicit GenericPSFactoryBuffer(const GUID &clsid) : clsid_(clsid) {}
+    GenericPSFactoryBuffer(const GUID &clsid, std::atomic<LONG> *active)
+        : clsid_(clsid), active_(active) {
+        if (active_) active_->fetch_add(1, std::memory_order_relaxed);
+    }
+    ~GenericPSFactoryBuffer() {
+        if (active_) active_->fetch_sub(1, std::memory_order_acq_rel);
+    }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
         if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER_;
         const GUID *id = tt_refiid_ptr(riid);
@@ -3695,7 +3753,7 @@ public:
 
 static HRESULT create_ieproxy_ps(const GUID &iid, void **out)
 {
-    auto *o = new (std::nothrow) GenericPSFactoryBuffer(CLSID_IEProxyPSFactory_);
+    auto *o = new (std::nothrow) GenericPSFactoryBuffer(CLSID_IEProxyPSFactory_, &g_ieproxy_active);
     if (!o) return E_OUTOFMEMORY_;
     HRESULT hr = o->QueryInterface(iid, out);
     o->Release();
@@ -3704,7 +3762,7 @@ static HRESULT create_ieproxy_ps(const GUID &iid, void **out)
 
 static HRESULT create_qmgrprxy_ps(const GUID &iid, void **out)
 {
-    auto *o = new (std::nothrow) GenericPSFactoryBuffer(CLSID_BITSPSFactory_);
+    auto *o = new (std::nothrow) GenericPSFactoryBuffer(CLSID_BITSPSFactory_, &g_qmgrprxy_active);
     if (!o) return E_OUTOFMEMORY_;
     HRESULT hr = o->QueryInterface(iid, out);
     o->Release();
@@ -3732,12 +3790,16 @@ static WINAPI HRESULT tt_ieproxy_DllGetClassObject(const GUID *rclsid, const GUI
         !tt_mem_writable(ppv, sizeof(*ppv)))
         return E_POINTER_;
     *ppv = nullptr;
+    /* Standard NdrDllGetClassObject: proxy/stub class object implements IPSFactoryBuffer, not IClassFactory. */
     if (*rclsid == CLSID_IEProxyPSFactory_)
-        return tt_com_builtin_class_object(*rclsid, *riid, ppv);
+        return create_ieproxy_ps(*riid, ppv);
     return CLASS_E_NOTAVAIL_;
 }
 
-static WINAPI HRESULT tt_ieproxy_DllCanUnloadNow() { return S_FALSE_; }
+static WINAPI HRESULT tt_ieproxy_DllCanUnloadNow()
+{
+    return g_ieproxy_active.load(std::memory_order_acquire) == 0 ? S_OK_ : S_FALSE_;
+}
 static WINAPI HRESULT tt_ieproxy_DllRegisterServer() { return S_OK_; }
 static WINAPI HRESULT tt_ieproxy_DllUnregisterServer() { return S_OK_; }
 
@@ -3757,11 +3819,14 @@ static WINAPI HRESULT tt_qmgrprxy_DllGetClassObject(const GUID *rclsid, const GU
         return E_POINTER_;
     *ppv = nullptr;
     if (*rclsid == CLSID_BITSPSFactory_)
-        return tt_com_builtin_class_object(*rclsid, *riid, ppv);
+        return create_qmgrprxy_ps(*riid, ppv);
     return CLASS_E_NOTAVAIL_;
 }
 
-static WINAPI HRESULT tt_qmgrprxy_DllCanUnloadNow() { return S_FALSE_; }
+static WINAPI HRESULT tt_qmgrprxy_DllCanUnloadNow()
+{
+    return g_qmgrprxy_active.load(std::memory_order_acquire) == 0 ? S_OK_ : S_FALSE_;
+}
 static WINAPI HRESULT tt_qmgrprxy_DllRegisterServer() { return S_OK_; }
 static WINAPI HRESULT tt_qmgrprxy_DllUnregisterServer() { return S_OK_; }
 
@@ -3976,10 +4041,7 @@ TT_EXPORTS("inseng", inseng_p3,
     TT_X(GetICifRWFileFromFile),
     TT_X(PurgeDownloadDirectory),
     { "DllCanUnloadNow",     (void *)tt_inseng_DllCanUnloadNow },
-    { "DllGetClassObject",   (void *)tt_inseng_DllGetClassObject },
-    { "DllInstall",          (void *)tt_inseng_DllInstall },
-    { "DllRegisterServer",   (void *)tt_inseng_DllRegisterServer },
-    { "DllUnregisterServer", (void *)tt_inseng_DllUnregisterServer })
+    { "DllGetClassObject",   (void *)tt_inseng_DllGetClassObject })
 
 TT_EXPORTS("ieproxy", ieproxy_p3,
     { "GetProxyDllInfo",     (void *)tt_ieproxy_GetProxyDllInfo },
