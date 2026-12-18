@@ -3762,3 +3762,9 @@ tests/wave_1165_p3_winsta_cld_vss.c ^wave_1165_p3_winsta_cld_vss\b
 src/p3_kernel_sat.cpp     ^(eat_sparse_p2_469|p3_kernel_sat_445|wtsapi|export_parity|builtin|wave_1165_p3_winsta_cld_vss)\b
 src/resutils.cpp          ^(wave_1165_p3_winsta_cld_vss|export_parity|builtin)\b
 src/utildll.cpp           ^(wave_1165_p3_winsta_cld_vss|export_parity|builtin)\b
+
+# wave_1166: P3 dciman32, comsvcs, xpsprint, xpssvcs burn-down
+tests/wave_1166_p3_spool_com_url.c ^wave_1166_p3_spool_com_url\b
+src/ui_satellites.cpp     ^(eat_sparse_p2_469|wave_1166_p3_spool_com_url)\b
+src/comsvcs.cpp           ^(com_task_wmi_619|crash_sweep_636|wave_1166_p3_spool_com_url)\b
+src/xps.cpp               ^(wave_1166_p3_spool_com_url)\b

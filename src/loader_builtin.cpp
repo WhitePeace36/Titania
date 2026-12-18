@@ -96,7 +96,7 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "comctl32", "user32" }, { "comdlg32", "comdlg32" }, { "oledlg", "oledlg" }, { "msimg32", "msimg32" }, { "usp10", "usp10" }, { "propsys", "propsys" }, { "mfplat", "mfplat" }, { "mfreadwrite", "mfreadwrite" }, { "wmvcore", "wmvcore" }, { "wmasf", "wmasf" }, { "mf", "mfplat" }, { "evr", "evr" }, { "mfmediaengine", "mfmediaengine" }, { "mfplay", "mfplay" }, { "mfsrcsnk", "mfsrcsnk" }, { "mfasfsrcsnk", "mfasfsrcsnk" }, { "mfmp4srcsnk", "mfmp4srcsnk" }, { "mfh264enc", "mfh264enc" }, { "msmpeg2vdec", "msmpeg2vdec" }, { "mp3dmod", "mp3dmod" }, { "rtworkq", "rtworkq" },
     { "winspool.drv", "winspool.drv" }, { "winspool", "winspool.drv" },
     { "spoolss", "spoolss" }, { "localspl", "localspl" }, { "winprint", "winprint" }, { "localui", "localui" }, { "printui", "printui" },
-    { "prntvpt", "prntvpt" }, { "t2embed", "t2embed" }, { "fontsub", "fontsub" }, { "fntcache", "fntcache" },
+    { "prntvpt", "prntvpt" }, { "xpsprint", "xpsprint" }, { "xpssvcs", "xpssvcs" }, { "t2embed", "t2embed" }, { "fontsub", "fontsub" }, { "fntcache", "fntcache" },
     { "wing32", "wing32" }, { "dciman32", "dciman32" }, { "compstui", "compstui" }, { "magnification", "magnification" }, { "icmui", "icmui" },
     { "dwrite", "dwrite" }, { "d2d1", "d2d1" }, { "dcomp", "dcomp" }, { "windowscodecs", "windowscodecs" }, { "windowscodecsext", "windowscodecsext" },
     { "shdocvw", "shdocvw" },

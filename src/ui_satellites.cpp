@@ -18,8 +18,57 @@
 
 namespace {
 constexpr int DCI_OK_ = 0;
-constexpr int DCI_FAIL_UNSUPPORTED_ = -4;
 constexpr int DCI_FAIL_GENERIC_ = -1;
+constexpr int DCI_FAIL_INVALIDSURFACE_ = -3;
+constexpr int DCI_FAIL_UNSUPPORTED_ = -4;
+constexpr int DCI_ERR_INVALIDRECT_ = -6;
+
+struct DCISURFACEINFO_ {
+    DWORD     dwSize;
+    DWORD     dwDCICaps;
+    DWORD     dwCompression;
+    DWORD     dwMask[3];
+    DWORD     dwWidth;
+    DWORD     dwHeight;
+    LONG      lStride;
+    DWORD     dwBitCount;
+    ULONG_PTR dwOffSurface;
+    WORD      wSelSurface;
+    WORD      wReserved;
+    DWORD     dwReserved1;
+    DWORD     dwReserved2;
+    DWORD     dwReserved3;
+    int       (WINAPI *BeginAccess)(void *, RECT *);
+    void      (WINAPI *EndAccess)(void *);
+    void      (WINAPI *DestroySurface)(void *);
+};
+static_assert(sizeof(DCISURFACEINFO_) == (sizeof(void *) == 8 ? 88 : 72));
+
+struct DCIOFFSCREEN_ {
+    DCISURFACEINFO_ dciInfo;
+    int (WINAPI *Draw)(void *);
+    int (WINAPI *SetClipList)(void *, void *);
+    int (WINAPI *SetDestination)(void *, RECT *, RECT *);
+};
+static_assert(sizeof(DCIOFFSCREEN_) == sizeof(DCISURFACEINFO_) + 3 * sizeof(void *));
+
+bool read_dci_surface(void *pdci, DCISURFACEINFO_ &out)
+{
+    if (!pdci) return false;
+    NTSTATUS st = 0;
+    if (!tt_probe_read_range(pdci, sizeof(DCISURFACEINFO_), &st)) return false;
+    memcpy(&out, pdci, sizeof(out));
+    return out.dwSize >= sizeof(DCISURFACEINFO_);
+}
+
+bool read_dci_offscreen(void *pdci, DCIOFFSCREEN_ &out)
+{
+    if (!pdci) return false;
+    NTSTATUS st = 0;
+    if (!tt_probe_read_range(pdci, sizeof(DCIOFFSCREEN_), &st)) return false;
+    memcpy(&out, pdci, sizeof(out));
+    return out.dciInfo.dwSize >= sizeof(DCIOFFSCREEN_);
+}
 
 struct RGNDATAHEADER_dci_ {
     DWORD dwSize;
@@ -119,16 +168,39 @@ static WINAPI int tt_DCICreateOverlay(HDC hdc, void *lpOffscreenSurf, void **lpl
 
 static WINAPI int tt_DCIBeginAccess(void *pdci, int x, int y, int dx, int dy)
 {
-    (void)x; (void)y; (void)dx; (void)dy;
-    return pdci ? DCI_FAIL_UNSUPPORTED_ : DCI_FAIL_GENERIC_;
+    if (!pdci) return DCI_FAIL_GENERIC_;
+    DCISURFACEINFO_ info = {};
+    if (!read_dci_surface(pdci, info)) return DCI_FAIL_INVALIDSURFACE_;
+    if (dx < 0 || dy < 0) return DCI_ERR_INVALIDRECT_;
+    int rx = 0, ry = 0;
+    if (__builtin_add_overflow(x, dx, &rx) || __builtin_add_overflow(y, dy, &ry))
+        return DCI_ERR_INVALIDRECT_;
+    RECT rc = { x, y, rx, ry };
+    if (info.BeginAccess) return info.BeginAccess(pdci, &rc);
+    return DCI_FAIL_UNSUPPORTED_;
 }
 
-static WINAPI void tt_DCIEndAccess(void *pdci) { (void)pdci; }
-static WINAPI void tt_DCIDestroy(void *pdci) { (void)pdci; }
+static WINAPI void tt_DCIEndAccess(void *pdci)
+{
+    DCISURFACEINFO_ info = {};
+    if (!read_dci_surface(pdci, info)) return;
+    if (info.EndAccess) info.EndAccess(pdci);
+}
+
+static WINAPI void tt_DCIDestroy(void *pdci)
+{
+    DCISURFACEINFO_ info = {};
+    if (!read_dci_surface(pdci, info)) return;
+    if (info.DestroySurface) info.DestroySurface(pdci);
+}
 
 static WINAPI int tt_DCIDraw(void *pdci)
 {
-    return pdci ? DCI_FAIL_UNSUPPORTED_ : DCI_FAIL_GENERIC_;
+    if (!pdci) return DCI_FAIL_GENERIC_;
+    DCIOFFSCREEN_ off = {};
+    if (!read_dci_offscreen(pdci, off)) return DCI_FAIL_INVALIDSURFACE_;
+    if (off.Draw) return off.Draw(pdci);
+    return DCI_FAIL_UNSUPPORTED_;
 }
 
 static WINAPI int tt_DCIEnum(HDC hdc, RECT *lprDst, RECT *lprSrc, void *lpFnCallback, void *lpContext)
@@ -139,20 +211,33 @@ static WINAPI int tt_DCIEnum(HDC hdc, RECT *lprDst, RECT *lprSrc, void *lpFnCall
 
 static WINAPI int tt_DCISetClipList(void *pdci, void *prd)
 {
-    (void)prd;
-    return pdci ? DCI_FAIL_UNSUPPORTED_ : DCI_FAIL_GENERIC_;
+    if (!pdci) return DCI_FAIL_GENERIC_;
+    DCIOFFSCREEN_ off = {};
+    if (!read_dci_offscreen(pdci, off)) return DCI_FAIL_INVALIDSURFACE_;
+    if (off.SetClipList) return off.SetClipList(pdci, prd);
+    return DCI_FAIL_UNSUPPORTED_;
 }
 
 static WINAPI int tt_DCISetDestination(void *pdci, RECT *dst, RECT *src)
 {
-    (void)dst; (void)src;
-    return pdci ? DCI_FAIL_UNSUPPORTED_ : DCI_FAIL_GENERIC_;
+    if (!pdci) return DCI_FAIL_GENERIC_;
+    DCIOFFSCREEN_ off = {};
+    if (!read_dci_offscreen(pdci, off)) return DCI_FAIL_INVALIDSURFACE_;
+    if (off.SetDestination) return off.SetDestination(pdci, dst, src);
+    return DCI_FAIL_UNSUPPORTED_;
 }
 
 static WINAPI int tt_DCISetSrcDestClip(void *pdci, RECT *srcrc, RECT *destrc, void *prd)
 {
-    (void)srcrc; (void)destrc; (void)prd;
-    return pdci ? DCI_FAIL_UNSUPPORTED_ : DCI_FAIL_GENERIC_;
+    if (!pdci) return DCI_FAIL_GENERIC_;
+    DCIOFFSCREEN_ off = {};
+    if (!read_dci_offscreen(pdci, off)) return DCI_FAIL_INVALIDSURFACE_;
+    if (off.SetClipList) {
+        int r = off.SetClipList(pdci, prd);
+        if (r < 0) return r;
+    }
+    if (off.SetDestination) return off.SetDestination(pdci, destrc, srcrc);
+    return off.SetClipList ? DCI_OK_ : DCI_FAIL_UNSUPPORTED_;
 }
 
 static DWORD fill_single_rect_rgndata(const RECT &rc, DWORD size, void *prd)
