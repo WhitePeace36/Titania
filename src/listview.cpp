@@ -395,7 +395,9 @@ static LVITEMW_ copy_base_lvitem(const LVITEMW_ *li)
     r.pszText = li->pszText; r.cchTextMax = li->cchTextMax; r.iImage = li->iImage; r.lParam = li->lParam; r.iIndent = li->iIndent;
     return r;
 }
-struct LVCOLUMNW_ { UINT mask; int fmt, cx; void *pszText; int cchTextMax, iSubItem, iImage, iOrder; };
+struct LVCOLUMNW_ { UINT mask; int fmt, cx; void *pszText; int cchTextMax, iSubItem, iImage, iOrder, cxMin, cxDefault, cxIdeal; };
+static_assert(sizeof(LVCOLUMNW_) == (TT_64 ? 56 : 44) && offsetof(LVCOLUMNW_, cxMin) == (TT_64 ? 40 : 32) &&
+              offsetof(LVCOLUMNW_, cxDefault) == (TT_64 ? 44 : 36) && offsetof(LVCOLUMNW_, cxIdeal) == (TT_64 ? 48 : 40), "LVCOLUMN layout");
 struct LVFINDINFOW_ { UINT flags; const void *psz; LPARAM lParam; POINT pt; UINT vkDirection; };
 struct LVHITTESTINFO_ { POINT pt; UINT flags; int iItem, iSubItem; };
 struct NMLISTVIEW_ { NMHDR_ hdr; int iItem, iSubItem; UINT uNewState, uOldState, uChanged; POINT ptAction; LPARAM lParam; };
@@ -413,7 +415,8 @@ enum { LVS_TYPEMASK = 3, LVS_SINGLESEL = 4, LVS_SHOWSELALWAYS = 8, LVS_SORTASCEN
        LVS_NOSCROLL = 0x2000, LVS_NOCOLUMNHEADER = 0x4000, LVS_NOSORTHEADER = 0x8000, LVS_EDITLABELS = 0x200 };
 enum { LV_ICON = 0, LV_REPORT = 1, LV_SMALLICON = 2, LV_LIST = 3 };
 enum { LVS_EX_GRIDLINES = 1, LVS_EX_SUBITEMIMAGES = 2, LVS_EX_CHECKBOXES = 4, LVS_EX_HEADERDRAGDROP = 0x10, LVS_EX_FULLROWSELECT = 0x20 };
-enum { LVCF_FMT = 1, LVCF_WIDTH = 2, LVCF_TEXT = 4, LVCF_SUBITEM = 8, LVCF_IMAGE = 0x10, LVCF_ORDER = 0x20 };
+enum { LVCF_FMT = 1, LVCF_WIDTH = 2, LVCF_TEXT = 4, LVCF_SUBITEM = 8, LVCF_IMAGE = 0x10, LVCF_ORDER = 0x20,
+       LVCF_MINWIDTH = 0x40, LVCF_DEFAULTWIDTH = 0x80, LVCF_IDEALWIDTH = 0x100 };
 enum { LVHT_NOWHERE = 1, LVHT_ONITEMICON = 2, LVHT_ONITEMLABEL = 4, LVHT_ONITEMSTATEICON = 8, LVHT_ABOVE = 8, LVHT_BELOW = 0x10, LVHT_TORIGHT = 0x20, LVHT_TOLEFT = 0x40 };
 enum { LVN_ITEMCHANGING = -100, LVN_ITEMCHANGED = -101, LVN_INSERTITEM = -102, LVN_DELETEITEM = -103, LVN_DELETEALLITEMS = -104, LVN_COLUMNCLICK = -108,
        LVN_BEGINDRAG = -109, LVN_BEGINRDRAG = -111, LVN_ITEMACTIVATE = -114, LVN_GETDISPINFOA = -150, LVN_GETDISPINFOW = -177, LVN_KEYDOWN = -155,
@@ -444,7 +447,7 @@ struct lv_group { int id = 0; UINT state = 0, align = 0; int title_image = -1, e
 /* the group view layout in document coordinates: empty rects for items and groups not shown; for report
  * views only the rows (top, bottom) count, the columns give x. order: the shown items top to bottom. */
 struct lv_layout { std::vector<RECT> item, group; std::vector<int> order; int key[5] = {}; };
-struct lv_col { std::u16string text; int fmt = 0, cx = 0, sub = 0, image = -1; };
+struct lv_col { std::u16string text; int fmt = 0, cx = 0, sub = 0, image = -1, cx_min = 0, cx_default = 0, cx_ideal = 0; };
 struct listview : tt::ctl_base {
     HWND hwnd, header = nullptr;
     DWORD ex = 0;
@@ -1337,6 +1340,9 @@ int insert_column(listview *v, int at, const LVCOLUMNW_ *lc, bool ansi)
     if (lc->mask & LVCF_WIDTH) c.cx = lc->cx < 0 ? 0 : lc->cx;
     if (lc->mask & LVCF_TEXT) c.text = text_in(lc->pszText, ansi);
     if (lc->mask & LVCF_IMAGE) c.image = lc->iImage;
+    if (lc->mask & LVCF_MINWIDTH) c.cx_min = lc->cxMin;
+    if (lc->mask & LVCF_DEFAULTWIDTH) c.cx_default = lc->cxDefault;
+    if (lc->mask & LVCF_IDEALWIDTH) c.cx_ideal = lc->cxIdeal;
     c.sub = (lc->mask & LVCF_SUBITEM) ? lc->iSubItem : at;
     if (at == 0) c.fmt &= ~3;   /* the first column is always left-aligned */
     v->cols.insert(v->cols.begin() + at, c);
@@ -1363,6 +1369,9 @@ bool get_column(listview *v, int i, LVCOLUMNW_ *lc, bool ansi)
     if (lc->mask & LVCF_SUBITEM) lc->iSubItem = c.sub;
     if (lc->mask & LVCF_IMAGE) lc->iImage = c.image;
     if (lc->mask & LVCF_ORDER) { std::vector<int> o = col_order(v); lc->iOrder = (int)(std::find(o.begin(), o.end(), i) - o.begin()); }
+    if (lc->mask & LVCF_MINWIDTH) lc->cxMin = c.cx_min;
+    if (lc->mask & LVCF_DEFAULTWIDTH) lc->cxDefault = c.cx_default;
+    if (lc->mask & LVCF_IDEALWIDTH) lc->cxIdeal = c.cx_ideal;
     return true;
 }
 bool set_column(listview *v, int i, const LVCOLUMNW_ *lc, bool ansi)
@@ -1375,6 +1384,9 @@ bool set_column(listview *v, int i, const LVCOLUMNW_ *lc, bool ansi)
     if (lc->mask & LVCF_TEXT) { c.text = text_in(lc->pszText, ansi); hi.mask |= HDI_TEXT; hi.pszText = (void *)c.text.c_str(); }
     if (lc->mask & LVCF_SUBITEM) c.sub = lc->iSubItem;
     if (lc->mask & LVCF_IMAGE) c.image = lc->iImage;
+    if (lc->mask & LVCF_MINWIDTH) c.cx_min = lc->cxMin;
+    if (lc->mask & LVCF_DEFAULTWIDTH) c.cx_default = lc->cxDefault;
+    if (lc->mask & LVCF_IDEALWIDTH) c.cx_ideal = lc->cxIdeal;
     if (v->header && hi.mask) {
         bool prev = v->hdr_quiet;   /* LVM_SETCOLUMN from a header notification nests */
         v->hdr_quiet = true;

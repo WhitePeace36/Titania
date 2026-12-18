@@ -37,7 +37,8 @@ namespace {
 #define TVI_FIRST_ ((void *)(ULONG_PTR)-0xFFFF)
 #define TVI_LAST_ ((void *)(ULONG_PTR)-0xFFFE)
 #define TVI_SORT_ ((void *)(ULONG_PTR)-0xFFFD)
-enum { TVIF_TEXT = 1, TVIF_IMAGE = 2, TVIF_PARAM = 4, TVIF_STATE = 8, TVIF_HANDLE = 0x10, TVIF_SELECTEDIMAGE = 0x20, TVIF_CHILDREN = 0x40, TVIF_INTEGRAL = 0x80 };
+enum { TVIF_TEXT = 1, TVIF_IMAGE = 2, TVIF_PARAM = 4, TVIF_STATE = 8, TVIF_HANDLE = 0x10, TVIF_SELECTEDIMAGE = 0x20, TVIF_CHILDREN = 0x40, TVIF_INTEGRAL = 0x80,
+       TVIF_STATEEX = 0x100, TVIF_EXPANDEDIMAGE = 0x200 };
 enum { TVIS_SELECTED = 2, TVIS_CUT = 4, TVIS_DROPHILITED = 8, TVIS_BOLD = 0x10, TVIS_EXPANDED = 0x20, TVIS_EXPANDEDONCE = 0x40, TVIS_EXPANDPARTIAL = 0x80,
        TVIS_STATEIMAGEMASK = 0xF000 };
 enum { TVS_HASBUTTONS = 1, TVS_HASLINES = 2, TVS_LINESATROOT = 4, TVS_DISABLEDRAGDROP = 0x10, TVS_SHOWSELALWAYS = 0x20, TVS_NOTOOLTIPS = 0x80, TVS_CHECKBOXES = 0x100,
@@ -52,9 +53,17 @@ enum { TVN_SELCHANGING = -401, TVN_SELCHANGED = -402, TVN_GETDISPINFO = -403, TV
 enum { NM_CLICK = -2, NM_DBLCLK = -3, NM_RETURN = -4, NM_RCLICK = -5, NM_SETFOCUS = -7, NM_KILLFOCUS = -8, NM_CUSTOMDRAW = -12 };
 enum { TVC_UNKNOWN = 0, TVC_BYMOUSE = 1, TVC_BYKEYBOARD = 2 };
 
-struct TVITEMW_ { UINT mask; void *hItem; UINT state, stateMask; void *pszText; int cchTextMax, iImage, iSelectedImage, cChildren; LPARAM lParam; int iIntegral; };
-struct TVINSERTSTRUCTW_ { void *hParent, *hInsertAfter; TVITEMW_ item; };
-struct TVITEMN_ { UINT mask; void *hItem; UINT state, stateMask; void *pszText; int cchTextMax, iImage, iSelectedImage, cChildren; LPARAM lParam; };   /* TVITEM in notifications */
+struct TVITEMW_ { UINT mask; void *hItem; UINT state, stateMask; void *pszText; int cchTextMax, iImage, iSelectedImage, cChildren; LPARAM lParam; };
+struct TVITEMEXW_ {
+    UINT mask; void *hItem; UINT state, stateMask; void *pszText; int cchTextMax, iImage, iSelectedImage, cChildren; LPARAM lParam;
+    int iIntegral; UINT uStateEx; HWND hwnd; int iExpandedImage, iReserved;
+};
+struct TVINSERTSTRUCTW_ { void *hParent, *hInsertAfter; union { TVITEMEXW_ itemex; TVITEMW_ item; }; };
+static_assert(sizeof(TVITEMW_) == (TT_64 ? 56 : 40) && sizeof(TVITEMEXW_) == (TT_64 ? 80 : 60) && sizeof(TVINSERTSTRUCTW_) == (TT_64 ? 96 : 68), "TVITEM/TVINSERTSTRUCT layout");
+static_assert(offsetof(TVITEMEXW_, iIntegral) == (TT_64 ? 56 : 40) && offsetof(TVITEMEXW_, uStateEx) == (TT_64 ? 60 : 44) &&
+              offsetof(TVITEMEXW_, hwnd) == (TT_64 ? 64 : 48) && offsetof(TVITEMEXW_, iExpandedImage) == (TT_64 ? 72 : 52) &&
+              offsetof(TVINSERTSTRUCTW_, item) == (TT_64 ? 16 : 8), "TVITEMEX/TVINSERTSTRUCT offsets");
+using TVITEMN_ = TVITEMW_;   /* TVITEM in notifications */
 struct NMTREEVIEW_ { NMHDR_ hdr; UINT action; TVITEMN_ itemOld, itemNew; POINT ptDrag; };
 struct NMTVDISPINFO_ { NMHDR_ hdr; TVITEMN_ item; };
 #pragma pack(push, 1)
@@ -74,6 +83,8 @@ struct node {
     LPARAM lparam = 0;
     UINT state = 0;
     int integral = 1;
+    UINT state_ex = 0;
+    int exp_image = 0;
     int cached_w = -1;
     bool deleting = false;
 };
@@ -443,7 +454,9 @@ void apply(treeview *t, node *n, const TVITEMW_ *it, bool ansi)
     if (it->mask & TVIF_SELECTEDIMAGE) n->selimage = it->iSelectedImage;
     if (it->mask & TVIF_CHILDREN) n->children = it->cChildren == -1 /* I_CHILDRENCALLBACK */ ? -1 : it->cChildren ? 1 : 0;
     if (it->mask & TVIF_PARAM) n->lparam = it->lParam;
-    if (it->mask & TVIF_INTEGRAL) n->integral = it->iIntegral > 0 ? it->iIntegral : 1;
+    if (it->mask & TVIF_INTEGRAL) { int ig = ((const TVITEMEXW_ *)it)->iIntegral; n->integral = ig > 0 ? ig : 1; }
+    if (it->mask & TVIF_STATEEX) n->state_ex = ((const TVITEMEXW_ *)it)->uStateEx;
+    if (it->mask & TVIF_EXPANDEDIMAGE) n->exp_image = ((const TVITEMEXW_ *)it)->iExpandedImage;
     if (it->mask & TVIF_STATE) {
         UINT m = it->stateMask & ~(UINT)TVIS_SELECTED;   /* the selection goes through TVM_SELECTITEM */
         if (m & TVIS_BOLD) n->cached_w = -1;
@@ -504,7 +517,9 @@ bool get_item(treeview *t, TVITEMW_ *it, bool ansi)
     if (it->mask & TVIF_CHILDREN) it->cChildren = n->children == -2 ? (n->kids.empty() ? 0 : 1) : n->children;
     if (it->mask & TVIF_PARAM) it->lParam = n->lparam;
     if (it->mask & TVIF_STATE) it->state = n->state & it->stateMask;
-    if (it->mask & TVIF_INTEGRAL) it->iIntegral = n->integral;
+    if (it->mask & TVIF_INTEGRAL) ((TVITEMEXW_ *)it)->iIntegral = n->integral;
+    if (it->mask & TVIF_STATEEX) ((TVITEMEXW_ *)it)->uStateEx = n->state_ex;
+    if (it->mask & TVIF_EXPANDEDIMAGE) ((TVITEMEXW_ *)it)->iExpandedImage = n->exp_image;
     return true;
 }
 node *next_item(treeview *t, UINT flag, node *n)

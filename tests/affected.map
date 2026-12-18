@@ -3420,3 +3420,9 @@ src/loader.cpp            ^(wave_1050_kb_hook_trampoline|wave_1124_arc_ntcall_gu
 src/seh.cpp               ^(wave_1050_kb_hook_trampoline|wave_1124_arc_ntcall_guest_stack_iat)\b
 src/fiber.cpp             ^(fiber|wave_1124_arc_ntcall_guest_stack_iat)\b
 src/process.cpp           ^(process|threads|wave_1124_arc_ntcall_guest_stack_iat)\b
+# wave_1130: MSVC Win11 26100 struct layout parity (TVITEM/TVINSERTSTRUCT, LVCOLUMN, DEVMODE)
+tests/wave_1130_msvc_struct_layout_parity.c ^wave_1130_msvc_struct_layout_parity\b
+src/treeview.cpp          ^(comctl32|comctl32_conf_602|wave_1130_msvc_struct_layout_parity)\b
+src/listview.cpp          ^(comctl32|comctl32_conf_602|wave_1130_msvc_struct_layout_parity)\b
+src/user32_display.cpp    ^(display|dpi|wave_1130_msvc_struct_layout_parity)\b
+src/user32_shell_legacy_ext.cpp ^(user32_shell_legacy_564|wave_1130_msvc_struct_layout_parity)\b

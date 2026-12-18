@@ -89,6 +89,7 @@ struct DEVMODEW_U32_ {
     WCHAR dmFormName[32];
     WORD dmLogPixels;
     DWORD dmBitsPerPel, dmPelsWidth, dmPelsHeight, dmDisplayFlags, dmDisplayFrequency;
+    DWORD dmICMMethod, dmICMIntent, dmMediaType, dmDitherType, dmReserved1, dmReserved2, dmPanningWidth, dmPanningHeight;
 };
 struct DEVMODEA_U32_ {
     char dmDeviceName[32];
@@ -100,8 +101,10 @@ struct DEVMODEA_U32_ {
     char dmFormName[32];
     WORD dmLogPixels;
     DWORD dmBitsPerPel, dmPelsWidth, dmPelsHeight, dmDisplayFlags, dmDisplayFrequency;
+    DWORD dmICMMethod, dmICMIntent, dmMediaType, dmDitherType, dmReserved1, dmReserved2, dmPanningWidth, dmPanningHeight;
 };
-static_assert(sizeof(DEVMODEW_U32_) == 188 && sizeof(DEVMODEA_U32_) == 124, "DEVMODE display size");
+static_assert(sizeof(DEVMODEW_U32_) == 220 && sizeof(DEVMODEA_U32_) == 156 &&
+              offsetof(DEVMODEW_U32_, dmICMMethod) == 188 && offsetof(DEVMODEA_U32_, dmICMMethod) == 124, "DEVMODE layout");
 
 struct MSGBOXPARAMSW_U32_ {
     UINT cbSize;
@@ -1711,7 +1714,8 @@ static WINAPI BOOL tt_EnumDisplayDeviceModesW(LPCWSTR lpszDeviceName, DWORD iMod
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_w(lpDevMode, sizeof(DEVMODEW_U32_))) {
+    constexpr size_t disp_sz = offsetof(DEVMODEW_U32_, dmICMMethod);
+    if (!probe_w(lpDevMode, disp_sz)) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -1731,7 +1735,7 @@ static WINAPI BOOL tt_EnumDisplayDeviceModesW(LPCWSTR lpszDeviceName, DWORD iMod
     DEVMODEW_U32_ dm{};
     BOOL ok = pEds(lpszDeviceName ? (LPCWSTR)dev_copy.c_str() : nullptr, iModeNum, &dm, 0u);
     if (!ok) return FALSE;
-    memcpy(lpDevMode, &dm, sizeof(dm));
+    memcpy(lpDevMode, &dm, disp_sz);
     return TRUE;
 }
 
@@ -1741,7 +1745,8 @@ static WINAPI BOOL tt_EnumDisplayDeviceModesA(LPCSTR lpszDeviceName, DWORD iMode
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_w(lpDevMode, sizeof(DEVMODEA_U32_))) {
+    constexpr size_t disp_sz = offsetof(DEVMODEA_U32_, dmICMMethod);
+    if (!probe_w(lpDevMode, disp_sz)) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -1761,7 +1766,7 @@ static WINAPI BOOL tt_EnumDisplayDeviceModesA(LPCSTR lpszDeviceName, DWORD iMode
     DEVMODEA_U32_ dm{};
     BOOL ok = pEds(lpszDeviceName ? dev_copy.c_str() : nullptr, iModeNum, &dm, 0u);
     if (!ok) return FALSE;
-    memcpy(lpDevMode, &dm, sizeof(dm));
+    memcpy(lpDevMode, &dm, disp_sz);
     return TRUE;
 }
 

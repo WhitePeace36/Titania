@@ -113,18 +113,21 @@ static WINAPI BOOL tt_EnumDisplayMonitors(HDC dc, const RECT *clip, monenum_fn f
     return TRUE;
 }
 
-/* DEVMODEW (only the display fields we use) */
+/* DEVMODEW / DEVMODEA (full Win11 SDK layout; EnumDisplaySettings writes the display prefix up to dmICMMethod) */
 typedef struct {
     WCHAR dmDeviceName[32]; WORD dmSpecVersion, dmDriverVersion, dmSize, dmDriverExtra; DWORD dmFields;
     POINT dmPosition; DWORD dmDisplayOrientation, dmDisplayFixedOutput; short dmColor, dmDuplex, dmYResolution, dmTTOption, dmCollate;
     WCHAR dmFormName[32]; WORD dmLogPixels; DWORD dmBitsPerPel, dmPelsWidth, dmPelsHeight, dmDisplayFlags, dmDisplayFrequency;
+    DWORD dmICMMethod, dmICMIntent, dmMediaType, dmDitherType, dmReserved1, dmReserved2, dmPanningWidth, dmPanningHeight;
 } DEVMODEW;
 typedef struct {
     char dmDeviceName[32]; WORD dmSpecVersion, dmDriverVersion, dmSize, dmDriverExtra; DWORD dmFields;
     POINT dmPosition; DWORD dmDisplayOrientation, dmDisplayFixedOutput; short dmColor, dmDuplex, dmYResolution, dmTTOption, dmCollate;
     char dmFormName[32]; WORD dmLogPixels; DWORD dmBitsPerPel, dmPelsWidth, dmPelsHeight, dmDisplayFlags, dmDisplayFrequency;
+    DWORD dmICMMethod, dmICMIntent, dmMediaType, dmDitherType, dmReserved1, dmReserved2, dmPanningWidth, dmPanningHeight;
 } DEVMODEA;
-static_assert(sizeof(DEVMODEW) == 188 && sizeof(DEVMODEA) == 124, "DEVMODE up to dmICMMethod");
+static_assert(sizeof(DEVMODEW) == 220 && sizeof(DEVMODEA) == 156 &&
+              offsetof(DEVMODEW, dmICMMethod) == 188 && offsetof(DEVMODEA, dmICMMethod) == 124, "DEVMODE layout");
 #define DM_BITSPERPEL 0x40000
 #define DM_PELSWIDTH 0x80000
 #define DM_PELSHEIGHT 0x100000
@@ -161,9 +164,10 @@ static void fill_devmode(DEVMODEW *dm, int mon, int w, int h, int bpp = 32)
 {
     tt_monitor *m = tt_wl_monitor(mon);
     RECT r = monitor_rect(mon);
-    memset(dm, 0, sizeof *dm);
+    constexpr size_t disp_sz = offsetof(DEVMODEW, dmICMMethod);
+    memset(dm, 0, disp_sz);
     dm->dmSpecVersion = dm->dmDriverVersion = 0x401 /* DM_SPECVERSION */;
-    dm->dmSize = sizeof *dm;
+    dm->dmSize = (WORD)disp_sz;
     dm->dmFields = DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_POSITION | 0x00000080u /* DM_DISPLAYORIENTATION */ | 0x00200000u /* DM_DISPLAYFLAGS */;
     dm->dmBitsPerPel = (DWORD)bpp; dm->dmPelsWidth = (DWORD)w; dm->dmPelsHeight = (DWORD)h;
     dm->dmDisplayFrequency = (DWORD)((m->refresh_mhz + 500) / 1000);
@@ -193,8 +197,9 @@ static WINAPI BOOL tt_EnumDisplaySettingsA(LPCSTR dev, DWORD idx, DEVMODEA *dm)
     WCHAR *w = dev ? tt_acp2w(dev, -1) : NULL; DEVMODEW d = { 0 };
     BOOL ok = tt_EnumDisplaySettingsExW(w, idx, &d, 0); free(w);
     if (!ok) return FALSE;
-    memset(dm, 0, sizeof *dm);
-    dm->dmSpecVersion = d.dmSpecVersion; dm->dmDriverVersion = d.dmDriverVersion; dm->dmSize = sizeof *dm;
+    constexpr size_t disp_sz = offsetof(DEVMODEA, dmICMMethod);
+    memset(dm, 0, disp_sz);
+    dm->dmSpecVersion = d.dmSpecVersion; dm->dmDriverVersion = d.dmDriverVersion; dm->dmSize = (WORD)disp_sz;
     tt_utf16_to_acp(d.dmDeviceName, -1, dm->dmDeviceName, 32);
     dm->dmDisplayOrientation = d.dmDisplayOrientation;
     dm->dmFields = d.dmFields; dm->dmPosition = d.dmPosition; dm->dmBitsPerPel = d.dmBitsPerPel; dm->dmPelsWidth = d.dmPelsWidth; dm->dmPelsHeight = d.dmPelsHeight; dm->dmDisplayFrequency = d.dmDisplayFrequency;
@@ -234,7 +239,7 @@ static WINAPI LONG tt_ChangeDisplaySettingsExW(LPCWSTR dev, DEVMODEW *dm, HWND h
     int mon = device_monitor(dev);
     if (mon < 0) return -5;   /* DISP_CHANGE_BADPARAM */
     /* the display fields must be there (Wine's monitor tests): dmICMMethod - 1 is DISP_CHANGE_BADMODE */
-    if (dm && dm->dmSize < sizeof(DEVMODEW)) return -2;
+    if (dm && dm->dmSize < offsetof(DEVMODEW, dmICMMethod)) return -2;
     int w = 0, hh = 0, bpp = 0;
     if (dm && (dm->dmFields & DM_PELSWIDTH) && (dm->dmFields & DM_PELSHEIGHT)) { w = (int)dm->dmPelsWidth; hh = (int)dm->dmPelsHeight; }
     /* the colour depth (DirectDraw's 8/16-bit modes): reported to this process (GetDeviceCaps, ENUM_CURRENT_SETTINGS,
