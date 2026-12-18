@@ -1088,7 +1088,7 @@ void __attribute__((noreturn)) tt_restore_context_step(CONTEXT *ctx, const uint8
 
 static bool stack_ok(DWORD64 frame)
 {
-    if (tt_syscall_on_stack((uintptr_t)frame)) return !(frame & 7);
+    if (tt_syscall_on_stack((uintptr_t)frame) || tt_ntb_on_stack((uintptr_t)frame)) return !(frame & 7);
     uint8_t *teb = tt_teb();
     DWORD64 lo = *(DWORD64 *)(teb + TEB_DeallocationStack), hi = *(DWORD64 *)(teb + TEB_StackBase);
     if (!lo || !hi) return true;
@@ -1277,8 +1277,29 @@ static void unwind_locks_drop(uintptr_t sp)
 extern "C" void tt_unix_call_unwind(uintptr_t sp, bool (*left)(uintptr_t, uintptr_t));   /* unixlib.cpp */
 extern "C" void tt_unix_call_pause(uintptr_t slot[3], uintptr_t sp);                     /* unixlib.cpp */
 extern "C" void tt_unix_call_unpause(uintptr_t slot[3]);                                 /* unixlib.cpp */
+/* Pop tt_ntb_bridge host frames left by unwinding to sp FIRST so tt_ntb_stack_cur reflects the exact
+ * floor of still-live host frames for frame_left() in unwind_calls_left (before __finally) and tt_seh_frames_left. */
+static void tt_ntb_frames_left(uintptr_t sp)
+{
+    uintptr_t nlo = 0, nhi = 0;
+    bool has_ntb = tt_ntb_stack_bounds(&nlo, &nhi);
+    bool on_ntb_target = has_ntb && sp >= nlo && sp <= nhi;
+    while (tt_ntb_host_rec) {
+        uintptr_t gf = (uintptr_t)tt_ntb_host_rec->guest_rec;
+        uintptr_t hf = (uintptr_t)tt_ntb_host_rec;
+        bool left = on_ntb_target ? (hf >= nlo && hf <= nhi && hf < sp) : (gf ? frame_left(gf, sp) : frame_left(hf, sp));
+        if (!left) break;
+        uintptr_t prev_cur = tt_ntb_host_rec->prev_stack_cur;
+        tt_ntb_host_frame *prev_h = tt_ntb_host_rec->prev_host;
+        tt_ntb_frame = tt_ntb_host_rec->prev_ntb_frame;
+        tt_ntb_host_rec = prev_h;
+        if (!tt_ntb_fiber_parked)
+            tt_ntb_stack_cur = prev_h ? prev_cur : tt_ntb_stack_top;
+    }
+}
 static void unwind_calls_left(uintptr_t sp)
 {
+    tt_ntb_frames_left(sp);
     unwind_locks_drop(sp);
     tt_unix_call_unwind(sp, frame_left);
     tt_thread *t = tt_current();
@@ -1319,20 +1340,7 @@ void veh_call_stack::leave(uintptr_t sp, bool pushed, veh *head, veh *v, uint64_
 }
 extern "C" void tt_seh_frames_left(uintptr_t sp)
 {
-    /* tt_ntb_bridge host frames left (exception or longjmp out of a hook/export): pop FIRST so
-     * tt_ntb_stack_cur reflects the exact floor of still-live host frames for frame_left() below. */
-    uintptr_t nlo = 0, nhi = 0;
-    bool has_ntb = tt_ntb_stack_bounds(&nlo, &nhi);
-    bool on_ntb_target = has_ntb && sp >= nlo && sp <= nhi;
-    while (tt_ntb_host_rec) {
-        uintptr_t gf = (uintptr_t)tt_ntb_host_rec->guest_rec;
-        uintptr_t hf = (uintptr_t)tt_ntb_host_rec;
-        bool left = on_ntb_target ? (hf >= nlo && hf <= nhi && hf < sp) : (gf ? frame_left(gf, sp) : frame_left(hf, sp));
-        if (!left) break;
-        tt_ntb_frame = tt_ntb_host_rec->prev_ntb_frame;
-        tt_ntb_stack_cur = tt_ntb_host_rec->prev_stack_cur;
-        tt_ntb_host_rec = tt_ntb_host_rec->prev_host;
-    }
+    tt_ntb_frames_left(sp);
     unwind_locks_drop(sp);
     tt_unix_call_unwind(sp, frame_left);
     if (tt_heap_noser && frame_left(tt_heap_noser, sp)) tt_heap_noser = 0;

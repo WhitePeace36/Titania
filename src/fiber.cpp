@@ -444,6 +444,7 @@ static WINAPI void tt_SwitchToFiber(void *target)
         tt_syscall_fiber_park(1);
     }
     bool parked_ntb = tt_ntb_on_stack(cur_sp);
+    bool has_ntb_frames = parked_ntb || (from->ntb_host_rec != NULL);
     uintptr_t prev_ntb_cur = 0, lowered_ntb_cur = 0;
     if (parked_ntb) {
         prev_ntb_cur = tt_ntb_stack_cur;
@@ -453,10 +454,12 @@ static WINAPI void tt_SwitchToFiber(void *target)
         else
             lowered_ntb_cur = prev_ntb_cur;
     }
+    if (has_ntb_frames) tt_ntb_fiber_parked++;
 #endif
     tt_fiber_switch(&from->rsp, to->rsp);
 #ifdef __x86_64__
-    if (parked_ntb && tt_ntb_stack_cur == lowered_ntb_cur) tt_ntb_stack_cur = prev_ntb_cur;
+    if (has_ntb_frames && tt_ntb_fiber_parked > 0) tt_ntb_fiber_parked--;
+    if (parked_ntb && !tt_ntb_fiber_parked && tt_ntb_stack_cur == lowered_ntb_cur) tt_ntb_stack_cur = prev_ntb_cur;
     if (parked_sys) {
         tt_syscall_fiber_park(-1);
         if (tt_sys_stack_cur == lowered_sys_cur) tt_sys_stack_cur = prev_sys_cur;

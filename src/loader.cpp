@@ -1309,6 +1309,7 @@ __attribute__((visibility("hidden"))) __thread uintptr_t tt_ntb_stack_lo __attri
 __attribute__((visibility("hidden"))) __thread uintptr_t tt_ntb_stack_top __attribute__((tls_model("local-exec")));
 __attribute__((visibility("hidden"))) __thread uintptr_t tt_ntb_stack_cur __attribute__((tls_model("local-exec")));
 __attribute__((visibility("hidden"))) __thread tt_ntb_host_frame *tt_ntb_host_rec __attribute__((tls_model("local-exec")));
+__attribute__((visibility("hidden"))) __thread int tt_ntb_fiber_parked __attribute__((tls_model("local-exec")));
 extern "C" uintptr_t tt_ntb_stack_ensure(void)
 {
     if (tt_ntb_stack_cur) return tt_ntb_stack_cur;

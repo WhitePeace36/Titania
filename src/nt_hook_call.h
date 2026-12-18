@@ -27,6 +27,7 @@ extern __attribute__((visibility("hidden"))) __thread uintptr_t tt_ntb_stack_lo 
 extern __attribute__((visibility("hidden"))) __thread uintptr_t tt_ntb_stack_top __attribute__((tls_model("local-exec")));
 extern __attribute__((visibility("hidden"))) __thread uintptr_t tt_ntb_stack_cur __attribute__((tls_model("local-exec")));
 extern __attribute__((visibility("hidden"))) __thread tt_ntb_host_frame *tt_ntb_host_rec __attribute__((tls_model("local-exec")));
+extern __attribute__((visibility("hidden"))) __thread int tt_ntb_fiber_parked __attribute__((tls_model("local-exec")));
 extern "C" char tt_ntb_bridge_ret[];
 enum : unsigned {
     TT_NTB_RET = 0xe8,             /* saved Win32 caller return address in guest rec */
@@ -89,18 +90,21 @@ template <class... A> inline NTSTATUS tt_hooked_nt(void *fn, A... a)
 #ifdef __x86_64__
         void *rec = tt_ntb_frame;
         void *live = tt_ntb_live(rec);
-        uintptr_t prev_cur = tt_ntb_stack_cur;
+        uintptr_t prev_cur = tt_ntb_stack_cur, lowered = 0;
         if (rec) tt_ntb_frame = (void *)((uintptr_t)rec | 1);
         if (live) {
             uintptr_t cur_sp;
             __asm__("movq %%rsp, %0" : "=r"(cur_sp));
             if (tt_ntb_on_stack(cur_sp)) {
                 uintptr_t nxt = (cur_sp - 0x200u) & ~(uintptr_t)15u;
-                if (nxt >= tt_ntb_stack_lo && nxt < prev_cur) tt_ntb_stack_cur = nxt;
+                if (nxt >= tt_ntb_stack_lo && nxt < prev_cur) {
+                    tt_ntb_stack_cur = nxt;
+                    lowered = nxt;
+                }
             }
         }
         NTSTATUS st = (NTSTATUS)((uintptr_t (WINAPI *)(void *, const uintptr_t *, void *))t)(fn, args, live);
-        tt_ntb_stack_cur = prev_cur;
+        if (lowered && !tt_ntb_fiber_parked && tt_ntb_stack_cur == lowered) tt_ntb_stack_cur = prev_cur;
         tt_ntb_frame = rec;
         return st;
 #else

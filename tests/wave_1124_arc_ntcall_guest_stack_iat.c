@@ -44,7 +44,11 @@ static WCHAR g_path1[MAX_PATH], g_path2[MAX_PATH];
 static volatile LONG g_create_hits, g_close_hits, g_reent_hits;
 static volatile LONG g_bad;
 static char g_bad_msg[256];
-static volatile int g_mode; /* 0 = normal, 1 = re-entrant CreateFileW, 2 = raise SEH, 3 = nested SEH caught in outer hook */
+static volatile int g_mode; /* 0 = normal, 1 = re-entrant CreateFileW, 2 = raise SEH, 3 = nested SEH, 4 = interleaved fiber A/B */
+static void *g_fib_a, *g_fib_b;
+#ifdef _WIN64
+static volatile LONG g_fib_b_done, g_finally_ran;
+#endif
 static DWORD g_tls_depth = TLS_OUT_OF_INDEXES;
 static int depth_get(void) { return g_tls_depth != TLS_OUT_OF_INDEXES ? (int)(intptr_t)TlsGetValue(g_tls_depth) : 0; }
 static void depth_set(int d) { if (g_tls_depth != TLS_OUT_OF_INDEXES) TlsSetValue(g_tls_depth, (void *)(intptr_t)d); }
@@ -122,6 +126,33 @@ __asm__(
     "sg_except:\n  movl $1, %eax\n  addq $40, %rsp\n  ret\n"
     "  .seh_handler __C_specific_handler, @except, @unwind\n  .seh_handlerdata\n  .long 1\n"
     "  .rva sg_begin, sg_end, seh_filter, sg_except\n  .text\n  .seh_endproc\n");
+
+/* Termination handler (__finally) invoked during RtlUnwindEx out of hook_create:
+ * exercises unwind_calls_left -> tt_ntb_frames_left BEFORE __finally runs by issuing a CreateFileW inside __finally. */
+__attribute__((used)) void CALLBACK finally_cb(BOOLEAN abnormal, void *frame)
+{
+    (void)frame;
+    if (abnormal) {
+        int saved_mode = g_mode;
+        g_mode = 0;
+        HANDLE hf = CreateFileW(g_path1, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hf != INVALID_HANDLE_VALUE) {
+            CloseHandle(hf);
+            InterlockedIncrement(&g_finally_ran);
+        } else {
+            fail_hook("CreateFileW inside __finally failed", NULL, NULL);
+        }
+        g_mode = saved_mode;
+    }
+}
+extern void seh_finally_call(void (*fn)(void));
+__asm__(
+    "  .text\n  .globl seh_finally_call\n  .def seh_finally_call; .scl 2; .type 32; .endef\n  .seh_proc seh_finally_call\nseh_finally_call:\n"
+    "  subq $40, %rsp\n  .seh_stackalloc 40\n  .seh_endprologue\n"
+    "sf_begin:\n  call *%rcx\n  nop\nsf_end:\n  addq $40, %rsp\n  ret\n"
+    "  .seh_handler __C_specific_handler, @unwind\n  .seh_handlerdata\n  .long 1\n"
+    "  .rva sf_begin, sf_end, finally_cb\n  .long 0\n  .text\n  .seh_endproc\n");
 
 static volatile DWORD g_strict_tid;
 static volatile LONG g_strict_ok;
@@ -314,6 +345,11 @@ static NTSTATUS WINAPI hook_create(HANDLE *h, ACCESS_MASK a, OA *oa, void *io, L
     } else if (g_mode == 3 && my_depth == 2) {
         depth_set(my_depth - 1);
         RaiseException(0xE0001124u, 0, 0, NULL);
+    } else if (g_mode == 4 && g_fib_a && g_fib_b) {
+        /* Interleaved fiber switch inside hook: A switches to B; B switches back to A while B's frame is live */
+        void *cur = GetCurrentFiber();
+        if (cur == g_fib_a) SwitchToFiber(g_fib_b);
+        else if (cur == g_fib_b) SwitchToFiber(g_fib_a);
     }
     NTSTATUS st = orig_create(h, a, oa, io, al, at, sh, d, o, ea, el);
     depth_set(my_depth - 1);
@@ -420,6 +456,25 @@ static void outer_throw_call(void)
                            NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
 }
+static void outer_throw_with_finally(void)
+{
+    seh_finally_call(outer_throw_call);
+}
+static void WINAPI fiber_b_proc(void *param)
+{
+    (void)param;
+    for (;;) {
+        HANDLE hb = CreateFileW(g_path2, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hb != INVALID_HANDLE_VALUE) {
+            CloseHandle(hb);
+            InterlockedIncrement(&g_fib_b_done);
+        } else {
+            fail_hook("fiber B CreateFileW failed", NULL, NULL);
+        }
+        SwitchToFiber(g_fib_a);
+    }
+}
 #endif
 
 static DWORD WINAPI worker_thread(void *arg)
@@ -525,6 +580,43 @@ int main(void)
                     NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     CHECK(h != INVALID_HANDLE_VALUE);
     if (h != INVALID_HANDLE_VALUE) CHECK(CloseHandle(h));
+
+    /* 4b. SEH __finally termination handler running during unwind out of hook_create (unwind_calls_left) */
+    g_mode = 2;
+    g_caught_code = 0;
+    g_finally_ran = 0;
+    CHECK(seh_guard(outer_throw_with_finally) == 1);
+    CHECK(g_caught_code == 0xE0001124u);
+    CHECK(g_finally_ran == 1);
+
+    /* 4c. Interleaved Fiber A / Fiber B switches inside hooked CreateFileW (tt_ntb_fiber_parked) */
+    g_fib_a = ConvertThreadToFiber(NULL);
+    g_fib_b = g_fib_a ? CreateFiber(0, fiber_b_proc, NULL) : NULL;
+    CHECK(g_fib_a != NULL && g_fib_b != NULL);
+    if (g_fib_a && g_fib_b) {
+        g_fib_b_done = 0;
+        for (int round = 0; round < 3; round++) {
+            /* A enters CreateFileW -> hook switches to B -> B enters CreateFileW -> hook switches back to A */
+            g_mode = 4;
+            HANDLE ha = CreateFileW(g_path1, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                    NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+            CHECK(ha != INVALID_HANDLE_VALUE);
+            g_mode = 0;
+            if (ha != INVALID_HANDLE_VALUE) CHECK(CloseHandle(ha));
+            /* A runs another bridged call while B's tt_ntb_stack frame is still parked: must not clobber B */
+            HANDLE ha2 = CreateFileW(g_path1, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                     NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+            CHECK(ha2 != INVALID_HANDLE_VALUE);
+            if (ha2 != INVALID_HANDLE_VALUE) CHECK(CloseHandle(ha2));
+            /* Resume B so B finishes its parked CreateFileW and switches back to A */
+            SwitchToFiber(g_fib_b);
+        }
+        CHECK(g_fib_b_done == 3);
+        DeleteFiber(g_fib_b);
+        g_fib_b = NULL;
+        CHECK(ConvertFiberToThread());
+        g_fib_a = NULL;
+    }
 #endif
 
     /* 5. Post-SEH normal calls (verify host bridge stack watermark restored cleanly) */

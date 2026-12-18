@@ -536,12 +536,12 @@ tt_ntb_bridge:
     cmpq %r10, %rbx
     jb .Lntb_check_room
     cmpq %fs:tt_ntb_stack_top@tpoff, %rbx
-    jbe .Lntb_fallback
+    jbe .Lntb_host_fallback
 .Lntb_check_room:
     movq %fs:tt_ntb_stack_cur@tpoff, %r11
     addq $0x4000, %r10
     cmpq %r10, %r11
-    jb .Lntb_fallback
+    jb .Lntb_guest_fallback
     jmp .Lntb_use_host
 .Lntb_alloc_stack:
     /* Cold path (once per thread): lazily allocate the guard-bounded host bridge stack */
@@ -561,7 +561,7 @@ tt_ntb_bridge:
     movq 0x20(%rsp), %r9
     movq %rbx, %rsp
     testq %r11, %r11
-    jz .Lntb_fallback
+    jz .Lntb_guest_fallback
 .Lntb_use_host:
     /* Switch %rsp to host bridge stack (%r11, 16-byte aligned) and build tt_ntb_host_frame at %r12 */
     movq %r11, %rsp
@@ -588,7 +588,9 @@ tt_ntb_bridge:
     cmpq %rbx, %r13
     jb 1b
     jmp .Lntb_call
-.Lntb_fallback:
+.Lntb_host_fallback:
+    /* Already on host bridge stack: keep outer guest_rec and inherit prev_host->scratch_off so
+     * nested bridged calls never overwrite the outer call's live GuestScratch. */
     andq $-16, %rsp
     subq $0x30, %rsp
     movq %rsp, %r12
@@ -598,12 +600,37 @@ tt_ntb_bridge:
     movq %r11, 0x08(%r12)
     movq %fs:tt_ntb_host_rec@tpoff, %r11
     movq %r11, 0x10(%r12)
-    /* Keep outer guest_rec if already on host bridge stack; else record %rbx as guest_rec */
     andq $-2, %r10
     movq %r10, 0x18(%r12)
-    movq $0,   0x20(%r12)
+    xorl %r10d, %r10d
+    testq %r11, %r11
+    jz 2f
+    movl 0x20(%r11), %r10d
+2:  movq %r10, 0x20(%r12)
     movq $0,   0x28(%r12)
     movq %r12, %fs:tt_ntb_host_rec@tpoff
+    jmp .Lntb_call
+.Lntb_guest_fallback:
+    /* Running on guest stack (OOM or < 16 KiB host bridge stack left): guest_rec = NULL so
+     * tt_ntb_frames_left pops via frame_left(hf, sp), and mask tt_ntb_frame with bit 0 so
+     * tt_ntb_live() returns NULL (kb_ntcall stays on current stack instead of pivoting rsp). */
+    andq $-16, %rsp
+    subq $0x30, %rsp
+    movq %rsp, %r12
+    movq %fs:tt_ntb_frame@tpoff, %r10
+    movq %r10, 0x00(%r12)
+    movq %fs:tt_ntb_stack_cur@tpoff, %r11
+    movq %r11, 0x08(%r12)
+    movq %fs:tt_ntb_host_rec@tpoff, %r11
+    movq %r11, 0x10(%r12)
+    movq $0,   0x18(%r12)
+    movq $0,   0x20(%r12)
+    movq $0,   0x28(%r12)
+    testq %r10, %r10
+    jz 2f
+    orq $1, %r10
+    movq %r10, %fs:tt_ntb_frame@tpoff
+2:  movq %r12, %fs:tt_ntb_host_rec@tpoff
 .Lntb_call:
     subq $0x40, %rsp                   /* home, arguments 5-8 (the caller's, past its home area at +0xf0) */
     movq 0x110(%rbx), %r10
@@ -619,11 +646,15 @@ tt_ntb_bridge:
 tt_ntb_bridge_ret:
     movq 0x00(%r12), %r10
     movq %r10, %fs:tt_ntb_frame@tpoff
-    movq 0x08(%r12), %r10
-    movq %r10, %fs:tt_ntb_stack_cur@tpoff
     movq 0x10(%r12), %r10
     movq %r10, %fs:tt_ntb_host_rec@tpoff
-    movq %rbx, %rsp
+    cmpl $0, %fs:tt_ntb_fiber_parked@tpoff
+    jne 3f
+    testq %r10, %r10
+    movq 0x08(%r12), %r10
+    cmovzq %fs:tt_ntb_stack_top@tpoff, %r10
+    movq %r10, %fs:tt_ntb_stack_cur@tpoff
+3:  movq %rbx, %rsp
     .cfi_def_cfa_register %rsp
     movups 0x00(%rsp), %xmm6
     movups 0x10(%rsp), %xmm7
