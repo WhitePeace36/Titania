@@ -996,9 +996,9 @@ static void test_object_security(void)
     {
         HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
         CHECK(GetKernelObjectSecurity(ev, OWNER_SECURITY_INFORMATION, buf, sizeof buf, &need));
-        sprintf(want, "O:%s", me); CHECK(!strcmp(sd_str(buf, OWNER_SECURITY_INFORMATION), want));
+        sprintf(want, "O:%s", uac ? me : "BA"); CHECK(!strcmp(sd_str(buf, OWNER_SECURITY_INFORMATION), want));
         need = 0; SetLastError(0xdeadbeef);
-        CHECK(!GetKernelObjectSecurity(ev, OWNER_SECURITY_INFORMATION, buf, 8, &need) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && need == 20 + 28);
+        CHECK(!GetKernelObjectSecurity(ev, OWNER_SECURITY_INFORMATION, buf, 8, &need) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && need == 20 + (uac ? 28u : 16u));
         SetLastError(0xdeadbeef); CHECK(!GetKernelObjectSecurity((HANDLE)0xdead0, OWNER_SECURITY_INFORMATION, buf, sizeof buf, &need) && GetLastError() == ERROR_INVALID_HANDLE);
         CHECK(GetKernelObjectSecurity(GetCurrentProcess(), OWNER_SECURITY_INFORMATION, buf, sizeof buf, &need));
         sd = sddl_sd("D:(A;;GA;;;WD)");
@@ -1949,7 +1949,7 @@ static void test_creation_sd_r2(void)
         PSECURITY_DESCRIPTOR sd = sddl_sd("D:(A;;GA;;;WD)(A;;GR;;;BU)"); SECURITY_ATTRIBUTES sa = { sizeof sa, sd, FALSE };
         HANDLE e = CreateEventA(&sa, TRUE, FALSE, NULL); CHECK(e != NULL);
         CHECK(SDDL_IS(handle_sd_str(e, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION), "D:(A;;0x1f0003;;;WD)(A;;CCRC;;;BU)"));
-        CHECK(SDDL_IS(handle_sd_str(e, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION), ME(uac ? "O:U" : "O:U")));
+        CHECK(SDDL_IS(handle_sd_str(e, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION), uac ? ME("O:U") : "O:BA"));
         HANDLE m = CreateMutexA(&sa, FALSE, NULL); CHECK(SDDL_IS(handle_sd_str(m, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION), "D:(A;;0x1f0001;;;WD)(A;;CCRC;;;BU)"));
         HANDLE s = CreateSemaphoreA(&sa, 0, 1, NULL); CHECK(SDDL_IS(handle_sd_str(s, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION), "D:(A;;0x1f0003;;;WD)(A;;CCRC;;;BU)"));
         HANDLE fm = CreateFileMappingA(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, 4096, NULL); CHECK(SDDL_IS(handle_sd_str(fm, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION), "D:(A;;CCDCLCSWRPSDRCWDWO;;;WD)(A;;CCLCRC;;;BU)"));
@@ -1963,7 +1963,8 @@ static void test_creation_sd_r2(void)
         /* no descriptor: owner and group of the token, its default DACL with the object's rights */
         e = CreateEventA(NULL, TRUE, FALSE, NULL);
         { const char *got = handle_sd_str(e, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION);   /* + the logon SID's read/execute */
-          const char *want = ME("O:UD:(A;;0x1f0003;;;U)(A;;0x1f0003;;;SY)(A;;0x120001;;;S-1-5-5-");
+          const char *want = uac ? ME("O:UD:(A;;0x1f0003;;;U)(A;;0x1f0003;;;SY)(A;;0x120001;;;S-1-5-5-")
+                                 : "O:BAD:(A;;0x1f0003;;;BA)(A;;0x1f0003;;;SY)(A;;0x120001;;;S-1-5-5-";
           CHECK(!strncmp(got, want, strlen(want))); }
         { PSECURITY_DESCRIPTOR x = NULL; PACL d = NULL; CHECK(GetSecurityInfo(e, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &d, NULL, &x) == 0 && d && d->AceCount == 3); LocalFree(x); }
         CloseHandle(e);
@@ -2020,7 +2021,7 @@ static void test_creation_sd_r2(void)
         PSECURITY_DESCRIPTOR parent = sddl_sd("O:BAG:SYD:(A;OICI;GA;;;WD)(A;CI;GR;;;BU)"), creator = sddl_sd("D:(A;;GW;;;AU)"), out = NULL;
         HANDLE tok; CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok));
         CHECK(CreatePrivateObjectSecurity(parent, NULL, &out, FALSE, tok, &map));
-        CHECK(SDDL_IS(sd_str(out, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION), ME("O:UD:(A;ID;FA;;;WD)")));
+        CHECK(SDDL_IS(sd_str(out, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION), uac ? ME("O:UD:(A;ID;FA;;;WD)") : "O:BAD:(A;ID;FA;;;WD)"));
         CHECK(DestroyPrivateObjectSecurity(&out));
         CHECK(CreatePrivateObjectSecurity(parent, NULL, &out, TRUE, tok, &map));
         CHECK(SDDL_IS(sd_str(out, DACL_SECURITY_INFORMATION), "D:(A;ID;FA;;;WD)(A;OICIIOID;GA;;;WD)(A;ID;FR;;;BU)(A;CIIOID;GR;;;BU)"));

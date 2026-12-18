@@ -306,10 +306,12 @@ static void test_api(void)
     SetLastError(0xdeadbeef);
     CHECK(!SetScrollRange(w, SB_HORZ, 10, 5, FALSE) && GetLastError() == ERROR_INVALID_SCROLLBAR_RANGE);
     CHECK(!(GetWindowLongW(w, GWL_STYLE) & WS_HSCROLL));
-    /* bad structures and handles */
+    /* bad structures and handles (Win11 SetScrollInfo ignores cbSize, rejects unknown fMask bits) */
     SCROLLINFO bad = { 12, SIF_POS, 0, 0, 0, 3 };
-    CHECK(SetScrollInfo(w, SB_VERT, &bad, FALSE) == 0 && GetScrollPos(w, SB_VERT) == 0);
+    CHECK(SetScrollInfo(w, SB_VERT, &bad, FALSE) == 3 && GetScrollPos(w, SB_VERT) == 3);
+    CHECK(SetScrollPos(w, SB_VERT, 0, FALSE) == 3 && GetScrollPos(w, SB_VERT) == 0);
     bad.cbSize = sizeof bad; bad.fMask = 0x8000;
+    CHECK(SetScrollInfo(w, SB_VERT, &bad, FALSE) == 0 && GetScrollPos(w, SB_VERT) == 0);
     SetLastError(0xdeadbeef);
     CHECK(!GetScrollInfo(w, SB_VERT, &bad) && GetLastError() == ERROR_INVALID_PARAMETER);
     SetLastError(0xdeadbeef);
