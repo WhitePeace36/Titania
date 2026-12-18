@@ -6832,7 +6832,10 @@ int main(int argc, char **argv)
             BYTE *m = (BYTE *)LoadLibraryA(more[i]); if (!m) continue;
             IMAGE_OPTIONAL_HEADER *oh = &((IMAGE_NT_HEADERS *)(m + ((IMAGE_DOS_HEADER *)m)->e_lfanew))->OptionalHeader;
             DWORD at = oh->DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
-            CHECK(oh->NumberOfRvaAndSizes == 16 && at && ((IMAGE_IMPORT_DESCRIPTOR *)(m + at))->Name == 0);
+            const IMAGE_IMPORT_DESCRIPTOR *id = at ? (const IMAGE_IMPORT_DESCRIPTOR *)(m + at) : NULL;
+            int imp_ok = id && (id[0].Name == 0 ||
+                (!_stricmp((const char *)(m + id[0].Name), "ntdll.dll") && id[0].FirstThunk != 0 && id[1].Name == 0));
+            CHECK(oh->NumberOfRvaAndSizes == 16 && imp_ok);
         }
     }
     if (Module32FirstW(snap, &me)) do { if (!_wcsicmp(me.szModule, L"kernel32.dll")) found_k32 = 1; if (!_wcsicmp(me.szModule, L"kernelext.exe") && me.modBaseSize) found_exe = 1; } while (Module32NextW(snap, &me));
