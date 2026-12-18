@@ -96,6 +96,7 @@ NTSTATUS_ win32_to_status(DWORD e)
     case 6: return ST_INVALID_HANDLE;
     case 8: case 14: return ST_NO_MEMORY;
     case 32: return ST_SHARING_VIOLATION;
+    case 53: return (NTSTATUS_)0xC00000BE;       /* ERROR_BAD_NETPATH -> STATUS_BAD_NETWORK_PATH */
     case 80: case 183: return ST_OBJECT_NAME_COLLISION;   /* ERROR_FILE_EXISTS / ALREADY_EXISTS */
     case 87: return ST_INVALID_PARAMETER;
     case 122: return ST_BUFFER_TOO_SMALL;
@@ -175,28 +176,29 @@ NTSTATUS_ nt_to_win32_oa(const tt_oa &oa_in, std::u16string &out)
     if (oa.RootDirectory) {
         tt::Ref r;
         if (NTSTATUS_ st = tt_nt_ref(oa.RootDirectory, TT_OBJ_FILE, r)) return st;
-        /* the file system gets a relative name: one starting with '\' is invalid (NTFS; bug: "C:\\windows" opened) */
-        if (!n.empty() && n[0] == u'\\') return ST_OBJECT_NAME_INVALID;
+        /* File/dir RootDirectory with a leading '\' is STATUS_INVALID_PARAMETER on Win11 26100 (ntdll:path:704). */
+        if (!n.empty() && n[0] == u'\\') return ST_INVALID_PARAMETER;
         if (r->u.file.disk && r->u.file.disk < 0x100) {
             /* a volume handle (\\.\C:, \\?\Volume{G}): the name is relative to the volume's root, an empty one opens the
              * volume again (bug: ST_INVALID_HANDLE, a volume handle has no host path) */
             char16_t l = (char16_t)r->u.file.disk;
             if (n.empty()) { out = u"\\\\.\\"; out += l; out += u':'; return ST_SUCCESS; }
-            out = std::u16string(1, l) + u":\\" + n;
+            out = u"\\\\?\\" + std::u16string(1, l) + u":\\" + n;
             return ST_SUCCESS;
         }
         tt::Malloc<char> fp(tt_file_path_dup(r.get()));
         if (!fp) return ST_INVALID_HANDLE;
         char *w = tt_unix_to_win(fp);
         if (!w) return ST_NO_MEMORY;
-        out = wide(w); free(w);
+        out = u"\\\\?\\" + wide(w); free(w);
         if (!out.empty() && out.back() != u'\\' && !n.empty()) out += u'\\';
         out += n;
         return ST_SUCCESS;
     }
     /* NT object namespace resolution: \??\, \DosDevices\, \GLOBAL??\ (including the \GLOBAL??\GLOBALROOT -> \
-     * symlink), \SystemRoot -> C:\windows, and \Device\HarddiskVolumeN -> <drive>:\... */
+     * symlink), \SystemRoot -> C:\windows, \Device\HarddiskVolumeN -> <drive>:\..., \Device\Mup\ / \Device\LanmanRedirector\ */
     if (n.empty() || n[0] != u'\\') return (NTSTATUS_)0xC000003B /* STATUS_OBJECT_PATH_SYNTAX_BAD */;
+    if (n.size() >= 2 && n[1] == u'\\') return ST_OBJECT_NAME_INVALID;
     bool had_nt_prefix = false, resolved = false;
     for (int depth = 0; depth < 8; depth++) {
         bool stripped_dos = false;
@@ -205,16 +207,16 @@ NTSTATUS_ nt_to_win32_oa(const tt_oa &oa_in, std::u16string &out)
         else if (istarts(n, "\\GLOBAL??\\")) { n = n.substr(10); stripped_dos = true; }
         if (stripped_dos) {
             if (n.empty()) return ST_OBJECT_NAME_INVALID;
+            /* Win11 26100 (ntdll:path:646-649): one extra '\' after \??\ is valid (\??\\C:\...); two+ is INVALID. */
+            if (n[0] == u'\\') {
+                if (n.size() >= 2 && n[1] == u'\\') return ST_OBJECT_NAME_INVALID;
+                n = n.substr(1);
+                if (n.empty()) return ST_OBJECT_NAME_INVALID;
+            }
             had_nt_prefix = true;
             if (istarts(n, "GLOBALROOT\\")) {
                 n = n.substr(10);   /* keep the leading '\' so the loop resolves the NT-root target */
                 continue;
-            }
-            size_t bs = n.find(u'\\');
-            if (bs != std::u16string::npos) {
-                std::u16string comp = n.substr(0, bs);
-                bool valid_drv = comp.size() == 2 && (((comp[0] | 32) >= u'a' && (comp[0] | 32) <= u'z') && comp[1] == u':');
-                if (comp.find(u':') != std::u16string::npos && !valid_drv) return ST_OBJECT_PATH_NOT_FOUND;
             }
             resolved = true;
             break;
@@ -224,6 +226,14 @@ NTSTATUS_ nt_to_win32_oa(const tt_oa &oa_in, std::u16string &out)
             had_nt_prefix = true;
             resolved = true;
             break;
+        }
+        if (istarts(n, "\\Device\\Mup\\")) {
+            out = u"\\\\?\\UNC\\" + n.substr(12);
+            return ST_SUCCESS;
+        }
+        if (istarts(n, "\\Device\\LanmanRedirector\\")) {
+            out = u"\\\\?\\UNC\\" + n.substr(25);
+            return ST_SUCCESS;
         }
         if (istarts(n, "\\Device\\HarddiskVolume")) {
             size_t pos = 22;
@@ -267,24 +277,38 @@ NTSTATUS_ nt_to_win32_oa(const tt_oa &oa_in, std::u16string &out)
             out = u"\\\\.\\NUL";
             return ST_SUCCESS;
         }
-        if (istarts(n, "\\\\?\\")) {
-            if (n.size() == 4) return ST_OBJECT_NAME_INVALID;
-        }
         if (istarts(n, "\\Device\\")) return n.find(u'\\', 8) == std::u16string::npos ? ST_OBJECT_NAME_NOT_FOUND : ST_OBJECT_PATH_NOT_FOUND;   /* device objects (\Device\Afd ...) are not files here */
-        resolved = true;
-        break;
+        return n.find(u'\\', 1) == std::u16string::npos ? ST_OBJECT_NAME_NOT_FOUND : ST_OBJECT_PATH_NOT_FOUND;
     }
     if (!resolved) return ST_OBJECT_PATH_NOT_FOUND;
-    if (istarts(n, "UNC\\")) n = u"\\\\" + n.substr(4);
-    /* "\??\PhysicalDrive0", "\??\C:", "\??\NUL", "\??\Nsi", "\??\KsecDD": the devices themselves, as "\\.\..." */
-    else if (had_nt_prefix && (istarts(n, "PhysicalDrive") || (n.size() == 2 && n[1] == u':') ||
-                               (n.size() == 3 && (istarts(n, "NUL") || istarts(n, "Nsi"))) ||
-                               (n.size() == 6 && istarts(n, "KsecDD")))) n = u"\\\\.\\" + n;
-    /* "\??\Volume{G}" (the volume device) and "\??\Volume{G}\path" (a file on that drive), as "\\?\Volume{G}..." (diskdev.cpp,
-     * tt_win_to_unix; review 136: they opened a relative "Volume{...}") */
-    else if (had_nt_prefix && istarts(n, "Volume{")) n = u"\\\\?\\" + n;
-    /* "\??\unix" and "\??\unix\path" (Wine's NT symlink to Linux "/"), as "\\?\unix..." (tt_win_to_unix) */
-    else if (had_nt_prefix && istarts(n, "unix") && (n.size() == 4 || n[4] == u'\\' || n[4] == u'/')) n = u"\\\\?\\" + n;
+    if (istarts(n, "UNC\\")) {
+        out = u"\\\\?\\UNC\\" + n.substr(4);
+        return ST_SUCCESS;
+    }
+    if (had_nt_prefix) {
+        auto is_drv_letter = [](char16_t c) { return (c >= u'A' && c <= u'Z') || (c >= u'a' && c <= u'z'); };
+        if (n.size() >= 2 && is_drv_letter(n[0]) && n[1] == u':') {
+            if (n.size() == 2) { out = u"\\\\.\\" + n; return ST_SUCCESS; }
+            if (n[2] == u'\\') { out = u"\\\\?\\" + n; return ST_SUCCESS; }
+            return n.find(u'\\') == std::u16string::npos ? ST_OBJECT_NAME_NOT_FOUND : ST_OBJECT_PATH_NOT_FOUND;
+        }
+        if (istarts(n, "PhysicalDrive") ||
+            (n.size() == 3 && (istarts(n, "NUL") || istarts(n, "Nsi") || istarts(n, "CON") || istarts(n, "AUX") || istarts(n, "PRN"))) ||
+            (n.size() == 4 && (istarts(n, "COM") || istarts(n, "LPT")) && n[3] >= u'1' && n[3] <= u'9') ||
+            (n.size() == 6 && (istarts(n, "KsecDD") || istarts(n, "CONIN$"))) ||
+            (n.size() == 7 && istarts(n, "CONOUT$")) ||
+            ((istarts(n, "mailslot") || istarts(n, "pipe")) &&
+             (n.size() == (istarts(n, "pipe") ? 4u : 8u) || n[istarts(n, "pipe") ? 4u : 8u] == u'\\'))) {
+            out = u"\\\\.\\" + n;
+            return ST_SUCCESS;
+        }
+        if (istarts(n, "Volume{") || istarts(n, "hid#") || istarts(n, "usb#") ||
+            (istarts(n, "unix") && (n.size() == 4 || n[4] == u'\\' || n[4] == u'/'))) {
+            out = u"\\\\?\\" + n;
+            return ST_SUCCESS;
+        }
+        return n.find(u'\\') == std::u16string::npos ? ST_OBJECT_NAME_NOT_FOUND : ST_OBJECT_PATH_NOT_FOUND;
+    }
     out = n;
     return ST_SUCCESS;
 }
@@ -698,7 +722,8 @@ static bool nt_probe_sd(const void *sd, NTSTATUS *st)
 static __attribute__((noinline, cold)) NTSTATUS_ dont_reparse(const tt_oa &oac, const std::u16string &path, bool open_link)
 {
     const std::u16string &rel = oac.RootDirectory ? oac.name : path;
-    size_t i = oac.RootDirectory ? 0 : rel.size() >= 3 && rel[1] == u':' && rel[2] == u'\\' ? 3 : rel.size();   /* (UNC, devices: not ours) */
+    size_t off = (!oac.RootDirectory && istarts(rel, "\\\\?\\")) ? 4 : 0;
+    size_t i = oac.RootDirectory ? 0 : (rel.size() >= off + 3 && rel[off + 1] == u':' && rel[off + 2] == u'\\') ? off + 3 : rel.size();   /* (UNC, devices: not ours) */
     size_t k = 0;   /* the components of the parsed part, as the host path ends with them */
     while (i < rel.size()) {
         size_t e = rel.find(u'\\', i);
@@ -993,9 +1018,13 @@ static NTSTATUS_ query_attributes_by_name(OBJECT_ATTRIBUTES_ *oa, void *info, UL
     if (st) return st;
     std::string w8 = utf8(path);
     char dev[8];
-    bool is_unix_ns = istarts(path, "\\\\?\\unix") && (path.size() == 8 || path[8] == u'\\' || path[8] == u'/');
-    if ((!istarts(path, "\\\\") || is_unix_ns) && !tt_path_device(w8.c_str(), dev)) {
-        char *up = tt_win_to_unix(w8.c_str());
+    bool is_verbatim_local = istarts(path, "\\\\?\\") && !istarts(path, "\\\\?\\UNC\\") &&
+                             !(istarts(path, "\\\\?\\Volume{") && path.size() == 48);
+    if ((!istarts(path, "\\\\") || is_verbatim_local) && !tt_path_device(w8.c_str(), dev)) {
+        extern DWORD tt_ads_resolve_unix(const char *wpath, char **out_unix, char **out_base_unix, bool *is_ads);
+        char *up = nullptr;
+        if (DWORD aerr = tt_ads_resolve_unix(w8.c_str(), &up, nullptr, nullptr))
+            return win32_to_status(aerr);
         if (!up) return ST_NO_MEMORY;
         struct stat sb; struct timespec birth; DWORD rp;   /* the last component itself: a directory or dangling link is a reparse point, as GetFileAttributes */
         if (tt_stat_win(up, &sb, &rp, &birth)) {
@@ -1060,9 +1089,13 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationByName(OBJECT_ATTRIBUTES_ *oa, IOSB
     if (st) return st;
     std::string w8 = utf8(path);
     char dev[8];
-    bool is_unix_ns = istarts(path, "\\\\?\\unix") && (path.size() == 8 || path[8] == u'\\' || path[8] == u'/');
-    if ((!istarts(path, "\\\\") || is_unix_ns) && !tt_path_device(w8.c_str(), dev)) {
-        char *up = tt_win_to_unix(w8.c_str());
+    bool is_verbatim_local = istarts(path, "\\\\?\\") && !istarts(path, "\\\\?\\UNC\\") &&
+                             !(istarts(path, "\\\\?\\Volume{") && path.size() == 48);
+    if ((!istarts(path, "\\\\") || is_verbatim_local) && !tt_path_device(w8.c_str(), dev)) {
+        extern DWORD tt_ads_resolve_unix(const char *wpath, char **out_unix, char **out_base_unix, bool *is_ads);
+        char *up = nullptr;
+        if (DWORD aerr = tt_ads_resolve_unix(w8.c_str(), &up, nullptr, nullptr))
+            return win32_to_status(aerr);
         if (!up) return ST_NO_MEMORY;
         struct stat sb; struct timespec birth; DWORD rp;
         if (tt_stat_win(up, &sb, &rp, &birth)) {
@@ -1143,7 +1176,10 @@ static WINAPI NTSTATUS_ tt_NtDeleteFile(OBJECT_ATTRIBUTES_ *oa)
     char dev[8];
     if (int dk = tt_path_device(w8.c_str(), dev))
         return dk == TT_PATH_DEVICE_NODIR ? ST_OBJECT_PATH_NOT_FOUND : ST_CANNOT_DELETE;
-    char *up = tt_win_to_unix(w8.c_str());
+    extern DWORD tt_ads_resolve_unix(const char *wpath, char **out_unix, char **out_base_unix, bool *is_ads);
+    char *up = nullptr;
+    if (DWORD aerr = tt_ads_resolve_unix(w8.c_str(), &up, nullptr, nullptr))
+        return win32_to_status(aerr);
     if (!up) return ST_NO_MEMORY;
     extern bool tt_drive_root_path(const char *u);
     if (!up[0] || (up[0] == '/' && !up[1])) { free(up); return ST_CANNOT_DELETE; }
@@ -1781,7 +1817,11 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
             tt_oa oac = { sizeof(OBJECT_ATTRIBUTES_), root, 0, NULL, NULL, true, n };
             std::u16string dst; NTSTATUS_ s = nt_to_win32_oa(oac, dst);
             if (s) return io->Status = s;
-            char *u8 = tt_w2u((const WCHAR *)dst.c_str(), -1); ux = tt_win_to_unix(u8); free(u8);
+            extern DWORD tt_ads_resolve_unix(const char *wpath, char **out_unix, char **out_base_unix, bool *is_ads);
+            char *u8 = tt_w2u((const WCHAR *)dst.c_str(), -1);
+            DWORD aerr = u8 ? tt_ads_resolve_unix(u8, &ux, nullptr, nullptr) : ERROR_NOT_ENOUGH_MEMORY;
+            free(u8);
+            if (aerr) return io->Status = win32_to_status(aerr);
         }
         if (cls == 11 || cls == 72) {   /* FileLinkInformation(Ex): another name, the handle stays where it is */
             extern NTSTATUS tt_share_link(tt_object *o, const char *dst, ULONG flags);

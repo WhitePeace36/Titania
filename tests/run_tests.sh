@@ -2572,6 +2572,7 @@ run "wave_1250_kbd_klid (Wave 1250: Windows 11 26100 regional KLID/HKL parity fo
     if [ "$ok" = 1 ]; then echo "WAVE_1250_ALL OK"; else echo "o0=$o0 o1=$o1"; tail -n 60 w1250_$$.log; fi
     rm -f w1250_$$.log
 '
+run "wave_1248_path_core_win11 (Wave 1248: core Win32/NT file path parsing & resolution Win11 26100 parity — resolve_ci UTF-8 expansion & >255B, tt_name_eq symmetry, \\\\?\\ vs //?/ verbatim, \\??\\ verbatim NtOpenFile/NtQueryAttributesFile, \\\\.\\ local-device & \\\\?\\NUL, current-drive rooted \\foo, UNC ERROR_BAD_NETPATH, whitespace/pure-dot normalization, ADS/invalid-char APIs, SetCurrentDirectoryW \\\\?\\, //./pipe/*, SearchPathW >8192 PATH, 8.3 GetShortPathName/GetLongPathName)" "WAVE_1248 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1248_path_core_win11.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

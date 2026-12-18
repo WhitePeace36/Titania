@@ -10,6 +10,7 @@
 #include <sys/stat.h>
 
 DWORD tt_cwd_w(DWORD n, WCHAR *buf);   /* file_path.cpp: GetCurrentDirectoryW */
+void tt_cwd_publish_reopen(void);      /* process_env.cpp: force-reopen PEB CurrentDirectoryHandle */
 DWORD tt_rtl_full_path(const WCHAR *name, ULONG size, WCHAR *buf, WCHAR **file_part, ULONG *type_out);
 namespace {
 typedef LONG NTSTATUS_;
@@ -504,7 +505,19 @@ WINAPI NTSTATUS_ tt_RtlSetCurrentDirectory_U(const UNICODE_STRING *dir)
     DWORD a = gfa ? gfa(s) : 0xFFFFFFFF;
     if (a == 0xFFFFFFFF) st = ST_OBJECT_PATH_NOT_FOUND;
     else if (!(a & 0x10)) st = ST_NOT_A_DIRECTORY;
-    else if (!scd || !scd(s)) st = ST_OBJECT_PATH_NOT_FOUND;
+    else {
+        /* Win11 26100 (ntdll:path:789,796,803): reopen PEB CurrentDirectoryHandle after scd() succeeds
+         * whenever input did not match the prior CWD verbatim (without trailing '\' for non-root paths). */
+        bool need_reopen = false;
+        if (WCHAR *prev = cwd_dir()) {
+            size_t cl = wlen(prev);
+            if (cl > 3 && prev[cl - 1] == '\\') cl--;
+            need_reopen = (n != cl || memcmp(s, prev, cl * sizeof(WCHAR)) != 0);
+            free(prev);
+        }
+        if (!scd || !scd(s)) st = ST_OBJECT_PATH_NOT_FOUND;
+        else if (need_reopen) ::tt_cwd_publish_reopen();
+    }
     free(s);
     return st;
 }

@@ -5,6 +5,7 @@
  */
 #include "titania.h"
 #include "nls.h"
+#include "fingerprint.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -527,12 +528,30 @@ static WINAPI NTSTATUS tt_RtlNtPathNameToDosPathName(ULONG flags, RTL_UNICODE_ST
     } else if (wstr_ieq_prefix(s, n, "\\DosDevices\\")) {
         res.assign(s + 12, s + n);
         disp = (res.size() >= 2 && res[1] == ':') ? 3u : 1u;
-    } else if (wstr_ieq_prefix(s, n, "\\Device\\HarddiskVolume1\\") ||
-               (n == 23 && wstr_ieq_prefix(s, n, "\\Device\\HarddiskVolume1"))) {
-        res.push_back('C'); res.push_back(':');
-        if (n > 23) res.append(s + 23, s + n);
-        else res.push_back('\\');
-        disp = 3; /* DRIVE */
+    } else if (wstr_ieq_prefix(s, n, "\\Device\\HarddiskVolume")) {
+        size_t pos = 22, end = pos;
+        unsigned long vol = 0;
+        while (end < n && s[end] >= '0' && s[end] <= '9') {
+            if (vol > 1000000ul) { vol = 0; break; }
+            vol = vol * 10 + (unsigned long)(s[end] - '0');
+            end++;
+        }
+        char letter = 0;
+        if (end > pos && vol && (end == n || s[end] == '\\')) {
+            std::string want = "\\Device\\HarddiskVolume" + std::to_string(vol);
+            for (char l = 'A'; l <= 'Z'; l++) {
+                if (tt_fp::nt_volume(l) == want) { letter = l; break; }
+            }
+        }
+        if (letter) {
+            res.push_back((char16_t)letter); res.push_back(':');
+            if (end < n) res.append(s + end, s + n);
+            else res.push_back('\\');
+            disp = 3; /* DRIVE */
+        } else {
+            res.assign(s, s + n);
+            disp = 4; /* ALREADY_DOS */
+        }
     } else if (wstr_ieq_prefix(s, n, "\\SystemRoot\\")) {
         const WCHAR sr[] = { 'C', ':', '\\', 'W', 'i', 'n', 'd', 'o', 'w', 's', '\\' };
         res.assign(sr, sr + 11);

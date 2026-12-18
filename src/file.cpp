@@ -312,6 +312,7 @@ static NTSTATUS win32_to_file_ntstatus(DWORD err)
     case ERROR_INVALID_HANDLE: return (NTSTATUS)0xC0000008;      /* STATUS_INVALID_HANDLE */
     case 32 /* ERROR_SHARING_VIOLATION */: return (NTSTATUS)0xC0000043;   /* STATUS_SHARING_VIOLATION */
     case ERROR_LOCK_VIOLATION: return (NTSTATUS)0xC0000054;      /* STATUS_FILE_LOCK_CONFLICT */
+    case 53 /* ERROR_BAD_NETPATH */: return (NTSTATUS)0xC00000BE; /* STATUS_BAD_NETWORK_PATH */
     case ERROR_FILE_EXISTS: return (NTSTATUS)0xC0000035;         /* STATUS_OBJECT_NAME_COLLISION */
     case ERROR_INVALID_PARAMETER: return (NTSTATUS)0xC000000D;   /* STATUS_INVALID_PARAMETER */
     case 109 /* ERROR_BROKEN_PIPE */: return (NTSTATUS)0xC000014B; /* STATUS_PIPE_BROKEN */
@@ -350,6 +351,8 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
     if (wpath && sep(wpath[0]) && sep(wpath[1]) && (wpath[2] == '.' || wpath[2] == '?') && sep(wpath[3]) && memchr(wpath, '/', 4)) {
         devpath = wpath;
         for (char &c : devpath) if (c == '/') c = '\\';
+        /* Only exact "\\?\" is verbatim; "//?/" and mixed-slash variants normalize as "\\.\" (Win11 26100). */
+        devpath[2] = '.';
         wpath = devpath.c_str();
     }
     /* a DOS device name ("NUL", "C:\\dir\\nul", "CON", "COM1:", "CONIN$"; Windows 11 rules, rtl_path.cpp), the same
@@ -378,7 +381,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         else if (strncasecmp(d, "COM", 3)) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return INVALID_HANDLE_VALUE; }   /* AUX, PRN, LPTn: no such port */
         else wpath = dev;   /* "\\\\.\\COMn" (comm.cpp) */
     }
-    if (!strcasecmp(wpath, "\\\\.\\NUL")) {
+    if (!strcasecmp(wpath, "\\\\.\\NUL") || !strcasecmp(wpath, "\\\\?\\NUL")) {
         int fd = open("/dev/null", O_RDWR | O_CLOEXEC);
         if (fd < 0) { set_file_win_err(tt_errno_to_win(errno)); return INVALID_HANDLE_VALUE; }
         tt_object *o = file_obj(fd, NULL);
@@ -442,16 +445,24 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
             return console_open(0);
         }
     }
-    if (!strncmp(wpath, "\\\\.\\", 4)) {   /* devices (PhysicalDrive, ...) */
-        TT_TRACE("CreateFile on device %s not supported\n", wpath);
-        tt_set_last_error(ERROR_FILE_NOT_FOUND);
-        return INVALID_HANDLE_VALUE;
+    if (!strncmp(wpath, "\\\\.\\", 4)) {   /* devices (PhysicalDrive, ...) — let filesystem local-device paths route normally */
+        const char *dn = wpath + 4;
+        bool fs_dev = (isalpha((unsigned char)dn[0]) && dn[1] == ':' && (dn[2] == '\\' || dn[2] == '/')) ||
+                      (!strncasecmp(dn, "Volume{", 7) && strlen(dn) >= 45 && dn[43] == '}' && (dn[44] == '\\' || dn[44] == '/')) ||
+                      !strncasecmp(dn, "GLOBALROOT\\", 11) || !strncasecmp(dn, "GLOBALROOT/", 11) ||
+                      !strncasecmp(dn, "UNC\\", 4) || !strncasecmp(dn, "UNC/", 4) ||
+                      (!strncasecmp(dn, "unix", 4) && (!dn[4] || dn[4] == '\\' || dn[4] == '/'));
+        if (!fs_dev) {
+            TT_TRACE("CreateFile on device %s not supported\n", wpath);
+            tt_set_last_error(ERROR_FILE_NOT_FOUND);
+            return INVALID_HANDLE_VALUE;
+        }
     }
     if (disp < 1 || disp > 5 || (strict_trunc && disp == TRUNCATE_EXISTING && !(acc & GENERIC_WRITE))) {
         set_file_err(ERROR_INVALID_PARAMETER, (NTSTATUS)0xC000000D);
         return INVALID_HANDLE_VALUE;
     }
-    const char *dp = !strncmp(wpath, "\\\\?\\", 4) ? wpath + 4 : wpath;
+    const char *dp = (!strncmp(wpath, "\\\\?\\", 4) || !strncmp(wpath, "\\\\.\\", 4)) ? wpath + 4 : wpath;
     if (((dp[0] | 0x20) >= 'a' && (dp[0] | 0x20) <= 'z') && dp[1] == ':' && !drive_present((dp[0] | 0x20) - 'a')) {
         tt_set_last_error(ERROR_PATH_NOT_FOUND);
         return INVALID_HANDLE_VALUE;

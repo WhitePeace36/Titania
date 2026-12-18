@@ -479,21 +479,26 @@ static WINAPI DWORD tt_SearchPathW(const WCHAR *path, const WCHAR *file, const W
     K32(gsd, gsd_fn, "GetSystemDirectoryW"); K32(gwd, gsd_fn, "GetWindowsDirectoryW"); K32(gev, gev_fn, "GetEnvironmentVariableW");
     if (!file || !*file) return set_error_ret(ERROR_INVALID_PARAMETER, 0);
     size_t fl = tt_wcslen(file);
+    bool all_space = true;
+    for (size_t i = 0; i < fl; i++) if (file[i] != ' ') { all_space = false; break; }
+    if (all_space) return set_error_ret(ERROR_INVALID_PARAMETER, 0);
     bool has_ext = false;
     for (size_t i = fl; i-- > 0 && file[i] != '\\' && file[i] != '/';) if (file[i] == '.') { has_ext = true; break; }
-    WCHAR cand[2048];
+    size_t el = (!has_ext && ext) ? tt_wcslen(ext) : 0;
+    std::u16string cand;
     DWORD err = tt_get_last_error();
     auto try_one = [&](const WCHAR *dir, size_t dl) -> DWORD {
-        size_t o = 0;
-        if (dl) { if (dl > 1500) return 0; memcpy(cand, dir, dl * 2); o = dl; if (cand[o - 1] != '\\' && cand[o - 1] != '/') cand[o++] = '\\'; }
-        if (o + fl + 16 > 2048) return 0;
-        memcpy(cand + o, file, fl * 2); o += fl;
-        if (!has_ext && ext) { size_t el = tt_wcslen(ext); if (o + el < 2040) { memcpy(cand + o, ext, el * 2); o += el; } }
-        cand[o] = 0;
-        DWORD a = gfa ? gfa(cand) : (DWORD)-1;
+        cand.clear();
+        if (dl) {
+            cand.append((const char16_t *)dir, dl);
+            if (cand.back() != u'\\' && cand.back() != u'/') cand.push_back(u'\\');
+        }
+        cand.append((const char16_t *)file, fl);
+        if (el) cand.append((const char16_t *)ext, el);
+        DWORD a = gfa ? gfa((const WCHAR *)cand.c_str()) : (DWORD)-1;
         if (a == (DWORD)-1 || (a & 0x10 /* directory */)) return 0;
         tt_set_last_error(err);   /* (not that of a directory searched before) */
-        return gfpn ? gfpn(cand, len, buf, part) : 0;
+        return gfpn ? gfpn((const WCHAR *)cand.c_str(), len, buf, part) : 0;
     };
     /* Only rooted or drive-qualified names skip lpPath; relative subpaths like "drivers\etc\hosts" join with lpPath (Win11 26100). */
     bool qualified = file[0] == '\\' || file[0] == '/' || (fl >= 2 && file[1] == ':');
@@ -507,28 +512,49 @@ static WINAPI DWORD tt_SearchPathW(const WCHAR *path, const WCHAR *file, const W
         return 0;
     };
     if (path) { DWORD r = try_list(path); return r ? r : set_error_ret(ERROR_FILE_NOT_FOUND, 0); }
-    WCHAR dir[1024]; DWORD n;
-    if (gmfn && (n = gmfn(NULL, dir, 1024)) && n < 1024) { while (n && dir[n - 1] != '\\') n--; DWORD r = n ? try_one(dir, n) : 0; if (r) return r; }
+    std::vector<WCHAR> dir(1024);
+    DWORD n;
+    if (gmfn) {
+        for (;;) {
+            n = gmfn(NULL, dir.data(), (DWORD)dir.size());
+            if (!n || n < dir.size()) break;
+            if (dir.size() >= 32768) { n = 0; break; }
+            dir.resize(dir.size() * 2);
+        }
+        if (n) { while (n && dir[n - 1] != '\\') n--; DWORD r = n ? try_one(dir.data(), n) : 0; if (r) return r; }
+    }
     { WCHAR dot[] = { '.', 0 }; DWORD r = try_one(dot, 1); if (r) return r; }
-    if (gsd && (n = gsd(dir, 1024))) { DWORD r = try_one(dir, n); if (r) return r; }
-    if (gwd && (n = gwd(dir, 1024))) { DWORD r = try_one(dir, n); if (r) return r; }
-    WCHAR pathvar[8192], name[] = { 'P', 'A', 'T', 'H', 0 };
-    if (gev && gev(name, pathvar, 8192) - 1 < 8191) { DWORD r = try_list(pathvar); if (r) return r; }
+    if (gsd && (n = gsd(dir.data(), (DWORD)dir.size())) && n < dir.size()) { DWORD r = try_one(dir.data(), n); if (r) return r; }
+    if (gwd && (n = gwd(dir.data(), (DWORD)dir.size())) && n < dir.size()) { DWORD r = try_one(dir.data(), n); if (r) return r; }
+    static const WCHAR name[] = { 'P', 'A', 'T', 'H', 0 };
+    if (gev) {
+        DWORD pn = gev(name, nullptr, 0);
+        if (pn > 0) {
+            std::vector<WCHAR> pathvar(pn + 1, 0);
+            DWORD got = gev(name, pathvar.data(), pn + 1);
+            if (got > 0 && got < pathvar.size()) { DWORD r = try_list(pathvar.data()); if (r) return r; }
+        }
+    }
     return set_error_ret(ERROR_FILE_NOT_FOUND, 0);
 }
 static WINAPI DWORD tt_SearchPathA(const char *path, const char *file, const char *ext, DWORD len, char *buf, char **part)
 {
-    WCHAR *p = path ? tt_acp2w(path, -1) : NULL, *f = file ? tt_acp2w(file, -1) : NULL, *e = ext ? tt_acp2w(ext, -1) : NULL, w[2048], *wp;
-    DWORD n = tt_SearchPathW(p, f, e, 2048, w, &wp);
+    WCHAR *p = path ? tt_acp2w(path, -1) : NULL, *f = file ? tt_acp2w(file, -1) : NULL, *e = ext ? tt_acp2w(ext, -1) : NULL, *wp;
+    std::vector<WCHAR> w(2048);
+    DWORD n = tt_SearchPathW(p, f, e, (DWORD)w.size(), w.data(), &wp);
+    if (n >= w.size() && n <= 32768) {
+        w.resize(n + 1);
+        n = tt_SearchPathW(p, f, e, (DWORD)w.size(), w.data(), &wp);
+    }
     free(p); free(f); free(e);
-    if (!n || n >= 2048) return n;
-    if (!len || !buf) return (DWORD)wide_to_ansi(w, (int)n, NULL, 0);
+    if (!n || n >= w.size()) return n;
+    if (!len || !buf) return (DWORD)wide_to_ansi(w.data(), (int)n, NULL, 0);
     DWORD saved = tt_get_last_error();
-    int r = wide_to_ansi(w, (int)n, buf, (int)(len > 0x7FFFFFFFu ? 0x7FFFFFFFu : len));
+    int r = wide_to_ansi(w.data(), (int)n, buf, (int)(len > 0x7FFFFFFFu ? 0x7FFFFFFFu : len));
     if (!r) {
         if (tt_get_last_error() != ERROR_INSUFFICIENT_BUFFER) return 0;   /* out of memory: not a size */
         tt_set_last_error(saved);
-        return (DWORD)wide_to_ansi(w, (int)n, NULL, 0);
+        return (DWORD)wide_to_ansi(w.data(), (int)n, NULL, 0);
     }
     if (part) { char *s = strrchr(buf, '\\'); *part = s ? s + 1 : buf; }
     return (DWORD)r - 1;

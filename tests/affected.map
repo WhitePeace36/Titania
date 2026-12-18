@@ -4602,3 +4602,13 @@ tests/wave_1250_kbd_klid.c ^wave_1250_kbd_klid\b
 src/kbdlayout.cpp         ^wave_1250_kbd_klid\b
 src/user32_events.cpp     ^wave_1250_kbd_klid\b
 src/user32_input.cpp      ^wave_1250_kbd_klid\b
+# wave_1248_path_core_win11: core Win32/NT file path parsing & resolution Win11 26100 parity
+tests/wave_1248_path_core_win11.c ^wave_1248_path_core_win11\b
+src/file.cpp              ^wave_1248_path_core_win11\b
+src/file_path.cpp         ^wave_1248_path_core_win11\b
+src/kernel32_ext.cpp      ^wave_1248_path_core_win11\b
+src/nls.cpp               ^wave_1248_path_core_win11\b
+src/ntdll.cpp             ^wave_1248_path_core_win11\b
+src/ntdll_rtl_str_ext.cpp ^wave_1248_path_core_win11\b
+src/process_env.cpp       ^wave_1248_path_core_win11\b
+src/rtl_path.cpp          ^wave_1248_path_core_win11\b

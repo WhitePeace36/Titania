@@ -1460,8 +1460,10 @@ std::string tt_name_fold(const char *s, size_t n)
 bool tt_name_eq(const char *a, size_t na, const char *b, size_t nb)
 {
     if (na == nb && !strncasecmp(a, b, na)) return true;
-    for (size_t i = 0; i < na; i++) if ((signed char)a[i] < 0) return tt_name_fold(a, na) == tt_name_fold(b, nb);
-    return false;
+    bool non_ascii = false;
+    for (size_t i = 0; i < na; i++) if ((signed char)a[i] < 0) { non_ascii = true; break; }
+    if (!non_ascii) for (size_t i = 0; i < nb; i++) if ((signed char)b[i] < 0) { non_ascii = true; break; }
+    return non_ascii && tt_name_fold(a, na) == tt_name_fold(b, nb);
 }
 int tt_nls_case(const tt_nls_locale *l, bool upper, const WCHAR *s, int len, WCHAR *out, int outlen)
 {
