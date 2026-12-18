@@ -505,7 +505,7 @@ static void d1_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
             if (SUCCEEDED(h1)) p_RtwqUnlockPlatform();
         }
         if (p_RtwqAllocateWorkQueue && p_RtwqUnlockWorkQueue) {
-            h2 = p_RtwqAllocateWorkQueue((a & 1u) ? 4u : 0u /* STANDARD/MULTITHREADED */, (a & 2u) ? &q : NULL);
+            h2 = p_RtwqAllocateWorkQueue((a & 1u) ? 3u : 0u /* STANDARD/MULTITHREADED */, (a & 2u) ? &q : NULL);
             if (SUCCEEDED(h2) && q) {
                 if (p_RtwqLockWorkQueue) {
                     h3 = p_RtwqLockWorkQueue(q);
@@ -593,8 +593,20 @@ static void d1_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
             if (p_RtwqGetWorkQueueMMCSSPriority) h_mp = p_RtwqGetWorkQueueMMCSSPriority(D1.q_id, &prio);
             if (p_RtwqGetWorkQueueMMCSSTaskId) h_mt = p_RtwqGetWorkQueueMMCSSTaskId(D1.q_id, &tid);
             if (p_RtwqJoinWorkQueue && p_RtwqUnjoinWorkQueue) {
-                h_j = p_RtwqJoinWorkQueue(D1.q_id, NULL, &jcookie);
-                if (SUCCEEDED(h_j) && jcookie) p_RtwqUnjoinWorkQueue(D1.q_id, jcookie);
+                WCHAR jpath[MAX_PATH];
+                if (GetTempPathW(MAX_PATH - 32, jpath) > 0) {
+                    wcscat(jpath, L"sw99_rtwq_join.tmp");
+                    HANDLE jhf = CreateFileW(jpath, GENERIC_READ | GENERIC_WRITE,
+                                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                             NULL, CREATE_ALWAYS,
+                                             FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_OVERLAPPED | FILE_FLAG_DELETE_ON_CLOSE,
+                                             NULL);
+                    if (jhf != INVALID_HANDLE_VALUE) {
+                        h_j = p_RtwqJoinWorkQueue(D1.q_id, jhf, &jcookie);
+                        if (SUCCEEDED(h_j) && jcookie) p_RtwqUnjoinWorkQueue(D1.q_id, jcookie);
+                        CloseHandle(jhf);
+                    }
+                }
             }
         }
         if (p_RtwqRegisterPlatformEvents && p_RtwqUnregisterPlatformEvents) {
