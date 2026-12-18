@@ -1653,6 +1653,18 @@ static int complete_send_emsgsize(tt_object *owner, WSAOV *ov, void *cb, bool cb
     set_wsa(WSA_IO_PENDING);
     return SOCKET_ERROR;
 }
+/* Settle an in-progress non-blocking TCP connect before any stream send/recv so host sendmsg/recvmsg
+ * cannot consume sk_err (SO_ERROR) or report 0-byte success while TCP_SYN_SENT (curl multi_wait). */
+static bool stream_require_connected(tt_sock *s, int fd)
+{
+    if (s->type != SOCK_STREAM) return true;
+    int st = __atomic_load_n(&s->state, __ATOMIC_ACQUIRE);
+    if (st == ST_CONNECTING) {
+        settle_connect(s, fd);
+        st = __atomic_load_n(&s->state, __ATOMIC_ACQUIRE);
+    }
+    return st == ST_CONNECTED;
+}
 /* Fast zero-allocation overlapped send: attempts an inline non-blocking sendmsg on stack iovecs when
  * s->wq is empty and n <= 16, allocating sock_op only on EAGAIN or when s->wq is non-empty.
  * For SOCK_DGRAM with empty wq, sends outside s->m (caller's sref pins fd) so concurrent UDP
@@ -1665,6 +1677,11 @@ int tt_ws2::submit_send_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
     if (s->type == SOCK_DGRAM && !tolen && s->state != ST_CONNECTED) { set_wsa(WSAENOTCONN); return SOCKET_ERROR; }
     if (!user_writable(ov, sizeof *ov)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     if (bytes && !user_writable(bytes, sizeof *bytes)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    if (s->type == SOCK_STREAM) {
+        int sfd = __atomic_load_n(&s->o->u.file.fd, __ATOMIC_ACQUIRE);
+        if (sfd < 0) { set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
+        if (!stream_require_connected(s, sfd)) { set_wsa(WSAENOTCONN); return SOCKET_ERROR; }
+    }
     if (bcast_denied(s, (const sockaddr *)to, tolen)) { set_wsa(WSAEACCES); return SOCKET_ERROR; }
     if (n > 16) {
         sock_op *op = new_op(owner, ov, cb, cb_ex);
@@ -1786,6 +1803,11 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
     if (!bufs_ok(bufs, n, s)) return SOCKET_ERROR;
     if (!user_writable(ov, sizeof *ov)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     if (bytes && !user_writable(bytes, sizeof *bytes)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    if (s->type == SOCK_STREAM) {
+        int sfd = __atomic_load_n(&s->o->u.file.fd, __ATOMIC_ACQUIRE);
+        if (sfd < 0) { set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
+        if (!stream_require_connected(s, sfd)) { set_wsa(WSAENOTCONN); return SOCKET_ERROR; }
+    }
     if (out_flags) *out_flags = 0;   /* clear before queuing/completing so IOCP workers can free caller's context */
     if (n > 16) {
         sock_op *op = new_op(owner, ov, cb, cb_ex);
@@ -2828,6 +2850,7 @@ void tt_sock_apc_kick(tt_thread *t)
 /* blocking or non-blocking receive into an iovec list */
 ssize_t tt_ws2::do_recvmsg(sref &r, msghdr *m, int flags, bool alertable, bool force_block)
 {
+    if (!stream_require_connected(r.s, r.fd)) { errno = ENOTCONN; return -1; }
     ssize_t n;
     if (udp_icmp_recv_pending(r.s)) { int e = errno; reenable(r.s, WS_FD_READ | WS_FD_OOB); errno = e; return -1; }
     m->msg_iovlen = iov_cap(m->msg_iovlen);   /* (a stream: a short receive) */
@@ -2856,6 +2879,7 @@ ssize_t tt_ws2::do_recvmsg(sref &r, msghdr *m, int flags, bool alertable, bool f
 /* blocking stream sends return once everything is buffered */
 ssize_t tt_ws2::do_sendmsg_raw(sref &r, const iovec *iov, int niov, const sockaddr *to, socklen_t tl, int flags, const char *ctl, size_t ctl_len, bool alertable, bool force_block)
 {
+    if (!stream_require_connected(r.s, r.fd)) { errno = ENOTCONN; return -1; }
     /* Avoid Linux udp_sendmsg() silently auto-binding an unbound unconnected UDP socket before failing EDESTADDRREQ. */
     if (r.s->type == SOCK_DGRAM && !tl && r.s->state != ST_CONNECTED) { errno = ENOTCONN; return -1; }
     if (bcast_denied(r.s, to, tl)) { errno = EACCES; return -1; }

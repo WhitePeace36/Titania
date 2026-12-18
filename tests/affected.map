@@ -3460,3 +3460,8 @@ src/security.cpp          ^(security|wave_1025_audit27_28|wave_1133_sweep91_wine
 src/security_access.cpp   ^(security|wave_1133_sweep91_wineism_ole_sec)\b
 src/security_sd.cpp       ^(security|wave_1133_sweep91_wineism_ole_sec)\b
 src/advapi32_ext.cpp      ^(security|p3_sec_442|wave_1133_sweep91_wineism_ole_sec)\b
+# wave_1136: LLVM 20.1.8 SupportTests & curl 8.24.0 Win11 26100 parity
+tests/wave_1136_llvm_openssl_curl_parity.c ^wave_1136_llvm_openssl_curl_parity\b
+src/file_path.cpp         ^(files|wave_1074_audit40_runtime_oom|wave_1136_llvm_openssl_curl_parity)\b
+src/normaliz.cpp          ^(compat|kernelext|hardening_safe_cstrnlen_481|wave_1136_llvm_openssl_curl_parity)\b
+src/ws2_32.cpp            ^(sockets|sockasync|sockext|sockrobust|afd|wave_1120_cpython_reactos_pipe_async_vol|wave_1136_llvm_openssl_curl_parity)\b

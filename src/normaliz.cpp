@@ -185,7 +185,7 @@ static int idn(bool to_ascii, DWORD flags, const WCHAR *src, int srclen, WCHAR *
     }
     {
         UErrorCode e = U_ZERO_ERROR;
-        uint32_t opt = UIDNA_NONTRANSITIONAL_TO_ASCII | UIDNA_NONTRANSITIONAL_TO_UNICODE;
+        uint32_t opt = UIDNA_NONTRANSITIONAL_TO_ASCII | UIDNA_NONTRANSITIONAL_TO_UNICODE | UIDNA_CHECK_CONTEXTJ;
         if (flags & 2) opt |= UIDNA_USE_STD3_RULES;
         UIDNA *h = uidna_openUTS46(opt, &e);
         if (!h || U_FAILURE(e)) { tt_set_last_error(ERROR_NOT_SUPPORTED_); return 0; }

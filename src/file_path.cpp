@@ -62,11 +62,21 @@ DWORD tt_ads_resolve_unix(const char *wpath, char **out_unix, char **out_base_un
     }
 
     const char *last_sep = nullptr;
+    size_t seg_u16 = 0;
     for (const char *q = p; *q; q++) {
         unsigned char c = (unsigned char)*q;
         if (c < 0x20u || c == '<' || c == '>' || c == '"' || c == '|' || c == '?' || c == '*')
             return 123 /* ERROR_INVALID_NAME */;
-        if (c == '\\' || c == '/') last_sep = q;
+        if (c == '\\' || c == '/') {
+            last_sep = q;
+            seg_u16 = 0;
+        } else if (c == ':') {
+            seg_u16 = 0;   /* NTFS ADS: filename and stream name each have a 255-WCHAR limit */
+        } else if (c < 0x80u || c >= 0xC0u) {
+            seg_u16 += (c >= 0xF0u) ? 2 : 1;
+            /* Extended/NT paths bypass MAX_PATH and hit NTFS directly: component > 255 WCHARs -> STATUS_OBJECT_NAME_INVALID (ERROR_INVALID_NAME). */
+            if (ext && seg_u16 > 255) return 123 /* ERROR_INVALID_NAME */;
+        }
     }
     const char *tail = last_sep ? last_sep + 1 : p;
     for (const char *q = p; q < tail; q++) {
@@ -175,7 +185,7 @@ DWORD tt_ads_resolve_unix(const char *wpath, char **out_unix, char **out_base_un
  * the failure path: it may stat. */
 static DWORD name_error(const char *wpath, DWORD err)
 {
-    if ((err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) || !wpath) return err;
+    if ((err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND && err != 206 /* ERROR_FILENAME_EXCED_RANGE */) || !wpath) return err;
     return tt_ads_resolve_unix(wpath, nullptr, nullptr, nullptr) == 123 ? 123 /* ERROR_INVALID_NAME */ : err;
 }
 
@@ -715,7 +725,7 @@ static WINAPI BOOL u8_SetCurrentDirectory(LPCSTR p)
     full_path(p, full, sizeof full);
     char *u = tt_win_to_unix(!full[0] ? p : full);
     BOOL r = u && chdir(u) == 0;
-    if (!r) tt_set_last_error(!u ? ERROR_PATH_NOT_FOUND : errno == ENOTDIR ? 267 /* ERROR_DIRECTORY */ : errno == ENOENT ? name_error(p, tt_path_error(u, errno)) : tt_errno_to_win(errno));
+    if (!r) tt_set_last_error(!u ? ERROR_PATH_NOT_FOUND : errno == ENOTDIR ? 267 /* ERROR_DIRECTORY */ : (errno == ENOENT || errno == ENAMETOOLONG) ? name_error(p, tt_path_error(u, errno)) : tt_errno_to_win(errno));
     free(u);
     if (r && full[0] && full[1] == ':') {
         size_t l = strlen(full);
