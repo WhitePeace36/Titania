@@ -7385,7 +7385,10 @@ static WINAPI void tt_wdbg_homedir(HANDLE proc, HANDLE thread, ULONG64 pc, ULONG
     (void)thread; (void)pc; (void)cpu;
     std::string a;
     if (!wdbg_read_args(args, a)) return;
-    if (!a.empty()) tt_SymSetHomeDirectory(proc, a.c_str());
+    if (!a.empty()) {
+        tt_SymSetHomeDirectory(nullptr, a.c_str());
+        if (proc) tt_SymSetHomeDirectory(proc, a.c_str());
+    }
     char hd[1024] = {};
     tt_SymGetHomeDirectory(0, hd, sizeof(hd));
     char msg[1100];

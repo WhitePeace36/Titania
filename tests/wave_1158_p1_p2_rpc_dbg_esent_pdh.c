@@ -773,7 +773,10 @@ static void test_rpcrt4_apis(void)
     pUnmBase(&sm, (unsigned char *)&u32_out, 0x09 /* FC_ULONG */);
     CHECK(u32_out == 0x11223344u && sm.Buffer == wire + 4, "NdrUnmarshallBasetypeInline");
     unsigned char be_buf[8] = { 0x12, 0x34, 0x56, 0x78, 0, 0, 0, 0 };
-    ULONG be_flags = 0x00010000u; /* big-endian wire rep in high word */
+    ULONG le_flags = 0x00100000u; /* NDR_LITTLE_ENDIAN << 16 */
+    unsigned char *after_le = pUmConv(&le_flags, be_buf, 0x09 /* FC_ULONG */);
+    CHECK(after_le == be_buf + 4 && be_buf[0] == 0x12 && be_buf[3] == 0x78, "NdrUserMarshalSimpleTypeConvert LE no-swap");
+    ULONG be_flags = 0x00000002u; /* (NDR_BIG_ENDIAN << 16) | MSHCTX_DIFFERENTMACHINE */
     unsigned char *after = pUmConv(&be_flags, be_buf, 0x09 /* FC_ULONG */);
     CHECK(after == be_buf + 4 && be_buf[0] == 0x78 && be_buf[3] == 0x12, "NdrUserMarshalSimpleTypeConvert BE swap");
     CHECK(pMemInc(&sm, (unsigned char *)&src, fmt_simple) == (unsigned char *)&src + 8, "NdrpMemoryIncrement");
@@ -1038,7 +1041,7 @@ static void test_rpcrt4_apis(void)
     fn_LogEv pLogEv = (fn_LogEv)GPA(h, "I_RpcLogEvent");
     fn_NsSetW pNsSetW = (fn_NsSetW)GPA(h, "I_RpcNsBindingSetEntryNameW");
     fn_NsSetA pNsSetA = (fn_NsSetA)GPA(h, "I_RpcNsBindingSetEntryNameA");
-    fn_NsSetA pNsSet = (fn_NsSetA)GPA(h, "I_RpcNsBindingSetEntryName");
+    fn_NsSetW pNsSet = (fn_NsSetW)GPA(h, "I_RpcNsBindingSetEntryName");
     fn_NsInqW pNsInqW = (fn_NsInqW)GPA(h, "RpcNsBindingInqEntryNameW");
     fn_NsInqA pNsInqA = (fn_NsInqA)GPA(h, "RpcNsBindingInqEntryNameA");
     fn_NsIf pNsExp = (fn_NsIf)GPA(h, "I_RpcNsInterfaceExported");
@@ -1061,9 +1064,10 @@ static void test_rpcrt4_apis(void)
         char *ea = NULL;
         CHECK(pNsInqA(bh, 3, &ea) == RPC_S_OK && ea && strcmp(ea, "/.:/entryA") == 0, "RpcNsBindingInqEntryNameA");
         if (ea) RpcStringFreeA((RPC_CSTR *)&ea);
-        CHECK(pNsSet(bh, 3, (char *)"/.:/entryPlain") == RPC_S_OK, "I_RpcNsBindingSetEntryName");
-        CHECK(pNsInqA(bh, 3, &ea) == RPC_S_OK && ea && strcmp(ea, "/.:/entryPlain") == 0, "RpcNsBindingInqEntryNameA plain");
-        if (ea) RpcStringFreeA((RPC_CSTR *)&ea);
+        CHECK(pNsSet(bh, 3, (WCHAR *)L"/.:/entryPlain") == RPC_S_OK, "I_RpcNsBindingSetEntryName");
+        ew = NULL;
+        CHECK(pNsInqW(bh, 3, &ew) == RPC_S_OK && ew && wcscmp(ew, L"/.:/entryPlain") == 0, "RpcNsBindingInqEntryNameW plain");
+        if (ew) RpcStringFreeW((RPC_WSTR *)&ew);
         RpcBindingFree(&bh);
     }
 

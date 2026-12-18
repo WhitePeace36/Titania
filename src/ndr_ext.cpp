@@ -772,9 +772,9 @@ static WINAPI unsigned char *tt_NdrUserMarshalSimpleTypeConvert(ULONG *pFlags, u
     if (!tt_mem_writable(p, sz)) { raise_rpc(RPC_X_BAD_STUB_DATA); return p; }
     bool big_endian = false;
     if (pFlags && tt_mem_readable(pFlags, sizeof(ULONG))) {
-        /* Upper 16 bits carry NDR DataRepresentation: 0x00 = big-endian, 0x10 = little-endian */
-        ULONG rep = (*pFlags >> 16) & 0xFFu;
-        if (rep == 0x00u && (*pFlags & 0xFFFF0000u) != 0) big_endian = true;
+        /* GET_USER_DATA_REP(*pFlags) = (*pFlags >> 16); NDR_INT_REP_MASK (0x00F0): 0x00 = big-endian, 0x10 = little-endian */
+        ULONG rep = (*pFlags >> 16) & 0xFFFFu;
+        if ((rep & 0x00F0u) == 0x0000u) big_endian = true;
     }
     if (big_endian && sz > 1) {
         for (uint32_t i = 0; i < sz / 2; i++) {

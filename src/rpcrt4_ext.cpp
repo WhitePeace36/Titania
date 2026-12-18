@@ -2261,9 +2261,9 @@ static WINAPI LONG tt_I_RpcNsBindingSetEntryNameA(void *binding, ULONG syntax, c
     g_ns_entry_names[binding] = NsEntryRec{ syntax, std::string(name, nlen) };
     return RPC_S_OK_LOCAL;
 }
-static WINAPI LONG tt_I_RpcNsBindingSetEntryName(void *binding, ULONG syntax, char *name)
+static WINAPI LONG tt_I_RpcNsBindingSetEntryName(void *binding, ULONG syntax, WCHAR *name)
 {
-    return tt_I_RpcNsBindingSetEntryNameA(binding, syntax, name);
+    return tt_I_RpcNsBindingSetEntryNameW(binding, syntax, name);
 }
 static WINAPI LONG tt_I_RpcNsInterfaceExported(ULONG syntax, WCHAR *name, void *if_spec)
 {
