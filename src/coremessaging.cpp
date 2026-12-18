@@ -1710,10 +1710,17 @@ struct PsmTimerRec {
     uint64_t limit_ns = 0;
     bool running = false;
 };
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
+
+static void cm_raise_av(ULONG_PTR is_write, const void *addr)
+{
+    ULONG_PTR info[2] = { is_write, (ULONG_PTR)addr };
+    tt_RaiseException(0xC0000005u /* STATUS_ACCESS_VIOLATION */, 0, 2, info);
+}
+
 pthread_mutex_t g_bi_psm_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<void *> g_bi_allocs;
 std::vector<std::pair<uintptr_t, PsmTimerRec>> g_psm_timers;
-uintptr_t g_psm_next_timer = 0x50530001u;
 uintptr_t g_bi_next_evt = 0x42490001u;
 std::vector<uintptr_t> g_bi_evts;
 
@@ -2193,9 +2200,7 @@ static NTSTATUS bi_signal(const GUID *id, const void *data, DWORD len)
 /* shutdown is open to a caller whose token holds SeShutdownPrivilege (ExitWindowsEx enables it on demand) */
 static WINAPI HRESULT tt_ValidateSystemShutdown(DWORD flags)
 {
-    /* Valid EWX_* / shutdown flag bitmask on Windows 11 */
-    constexpr DWORD kValidShutdownFlags = 0x1D40007Fu;
-    if ((flags & ~kValidShutdownFlags) != 0) return E_INVALIDARG;
+    (void)flags;
     return tt_privilege_held(19 /* SeShutdownPrivilege */) ? S_OK : (HRESULT)0x80070522 /* ERROR_PRIVILEGE_NOT_HELD */;
 }
 
@@ -2215,7 +2220,10 @@ static WINAPI void tt_BiPtFreeMemory(void *p) { tt_BiPlmFreeMemory(p); }
 
 static WINAPI DWORD tt_BiGetCancellationTimeoutInMs(DWORD *out_ms)
 {
-    if (!out_ms || !tt_mem_writable(out_ms, sizeof(*out_ms))) return 87 /* ERROR_INVALID_PARAMETER */;
+    if (!out_ms || !tt_mem_writable(out_ms, sizeof(*out_ms))) {
+        cm_raise_av(1, out_ms);
+        return 87 /* ERROR_INVALID_PARAMETER */;
+    }
     *out_ms = 5000;
     return 0;
 }
@@ -2225,7 +2233,7 @@ static WINAPI NTSTATUS tt_BiIsApplicationTerminateSensitive(const WCHAR *pkg, BO
     (void)pkg;
     if (!sensitive || !tt_mem_writable(sensitive, sizeof(*sensitive))) return (NTSTATUS)0xC000000D;
     *sensitive = 0;
-    return 0;
+    return (NTSTATUS)0xC000000D;
 }
 static WINAPI NTSTATUS tt_BiIsApplicationTerminateSensitiveForUser(void *sid, const WCHAR *pkg, BOOLEAN *sensitive)
 {
@@ -2291,7 +2299,11 @@ static WINAPI NTSTATUS tt_BiNotifyNewSessionComplete(DWORD session_id) { return 
 static WINAPI NTSTATUS tt_BiNotifyNewUser(void *sid) { return bi_user_call(sid); }
 static WINAPI NTSTATUS tt_BiQueryWorkItemForUser(void *sid, const GUID *id, void **out)
 {
-    (void)sid; (void)id;
+    (void)id;
+    if (!sid || !tt_mem_readable(sid, 8)) {
+        cm_raise_av(0, sid);
+        return BI_INVALID_PARAMETER;
+    }
     if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
     return (NTSTATUS)0xC0000225 /* STATUS_NOT_FOUND */;
 }
@@ -2316,10 +2328,12 @@ static WINAPI NTSTATUS tt_BiUpdateLockScreenApplications(void *sid, DWORD count,
 }
 
 /* BiPt* Broker Infrastructure Platform APIs */
-static WINAPI NTSTATUS tt_BiPtCreateEvent(GUID *out_id, DWORD flags, void *sd)
+static WINAPI NTSTATUS tt_BiPtCreateEvent(const GUID *trigger_id, DWORD flags, GUID *out_id)
 {
-    (void)flags; (void)sd;
-    if (!out_id || !tt_mem_writable(out_id, sizeof(*out_id))) return (NTSTATUS)0xC000000D;
+    (void)flags;
+    if (!trigger_id || !out_id) return (NTSTATUS)0xC0030009u /* RPC_NT_NULL_REF_POINTER */;
+    if (!tt_mem_readable(trigger_id, sizeof(*trigger_id)) || !tt_mem_writable(out_id, sizeof(*out_id)))
+        return (NTSTATUS)0xC000000D;
     pthread_mutex_lock(&g_bi_psm_lock);
     uintptr_t n = g_bi_next_evt++;
     g_bi_evts.push_back(n);
@@ -2329,15 +2343,15 @@ static WINAPI NTSTATUS tt_BiPtCreateEvent(GUID *out_id, DWORD flags, void *sd)
     out_id->d2 = 0x4249;
     return 0;
 }
-static WINAPI NTSTATUS tt_BiPtCreateEventForApp(const WCHAR *app, GUID *out_id, DWORD flags, void *sd)
+static WINAPI NTSTATUS tt_BiPtCreateEventForApp(const WCHAR *app, const GUID *trigger_id, DWORD flags, GUID *out_id)
 {
     (void)app;
-    return tt_BiPtCreateEvent(out_id, flags, sd);
+    return tt_BiPtCreateEvent(trigger_id, flags, out_id);
 }
-static WINAPI NTSTATUS tt_BiPtCreateEventForPackageName(const WCHAR *pkg, GUID *out_id, DWORD flags, void *sd)
+static WINAPI NTSTATUS tt_BiPtCreateEventForPackageName(const WCHAR *pkg, const GUID *trigger_id, DWORD flags, GUID *out_id)
 {
     (void)pkg;
-    return tt_BiPtCreateEvent(out_id, flags, sd);
+    return tt_BiPtCreateEvent(trigger_id, flags, out_id);
 }
 static WINAPI NTSTATUS tt_BiPtDeleteEvent(const GUID *id)
 {
@@ -2446,15 +2460,14 @@ static WINAPI NTSTATUS tt_PsmQueryCurrentAppState(HANDLE proc, DWORD *state)
 {
     (void)proc;
     if (!state || !tt_mem_writable(state, sizeof(*state))) return (NTSTATUS)0xC000000D;
-    *state = 1; /* PsmAppStateActive */
+    *state = 0; /* unpackaged Win32 process on Win11 */
     return 0;
 }
 static WINAPI NTSTATUS tt_PsmIsProcessInApplication(HANDLE proc, const WCHAR *app, BOOLEAN *in_app)
 {
-    (void)proc; (void)app;
-    if (!in_app || !tt_mem_writable(in_app, sizeof(*in_app))) return (NTSTATUS)0xC000000D;
-    *in_app = 0;
-    return 0;
+    (void)proc; (void)app; (void)in_app;
+    /* Win11 twinapi.appcore returns BOOLEAN FALSE in AL (EAX=0xFFFFFF00) without writing arg3 */
+    return (NTSTATUS)0xFFFFFF00u;
 }
 static WINAPI NTSTATUS tt_PsmIsProcessInApplication2(HANDLE proc, const WCHAR *app, DWORD flags, BOOLEAN *in_app)
 {
@@ -2472,11 +2485,15 @@ static WINAPI void tt_PsmUnregisterAppStateChangeNotification(void *registration
 static WINAPI NTSTATUS tt_PsmTimerInitialize(void **timer)
 {
     if (!timer || !tt_mem_writable(timer, sizeof(*timer))) return (NTSTATUS)0xC000000D;
+    *timer = nullptr;
+    uintptr_t h = (uintptr_t)timer;
     pthread_mutex_lock(&g_bi_psm_lock);
-    uintptr_t h = g_psm_next_timer++;
-    g_psm_timers.push_back({ h, PsmTimerRec{} });
+    bool found = false;
+    for (auto &p : g_psm_timers) {
+        if (p.first == h) { p.second = PsmTimerRec{}; found = true; break; }
+    }
+    if (!found) g_psm_timers.push_back({ h, PsmTimerRec{} });
     pthread_mutex_unlock(&g_bi_psm_lock);
-    *timer = (void *)h;
     return 0;
 }
 static WINAPI NTSTATUS tt_PsmTimerStart(void *timer, uint64_t limit_100ns)

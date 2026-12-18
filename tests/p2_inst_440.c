@@ -722,13 +722,13 @@ static void test_sfc(void)
     CHECK(!pIsKeyProt(HKEY_LOCAL_MACHINE, L"SOFTWARE\\TitaniaUnprotected440", 0) && GetLastError() == ERROR_FILE_NOT_FOUND);
     CHECK(!pIsKeyProt(HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon", 0) && GetLastError() == ERROR_FILE_NOT_FOUND);
 
-    /* SfcGetNextProtectedFile (real enumeration since Wave 1037) */
+    /* SfcGetNextProtectedFile (Win11 26100 / Vista+ WRP: always FALSE + ERROR_NO_MORE_FILES) */
     PROTECTED_FILE_DATA pfd;
     memset(&pfd, 0, sizeof(pfd));
-    int n_prot = 0;
-    while (pNextProt(NULL, &pfd) && n_prot < 4096) n_prot++;
-    CHECK(n_prot > 0 && GetLastError() == ERROR_NO_MORE_FILES);
-    CHECK(!pNextProt(NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0);
+    CHECK(!pNextProt(NULL, &pfd) && GetLastError() == ERROR_NO_MORE_FILES && pfd.FileNumber == 0);
+    SetLastError(0);
+    CHECK(!pNextProt(NULL, NULL) && GetLastError() == ERROR_NO_MORE_FILES);
 
     /* SfcConnectToServer */
     CHECK(pConn(NULL) != NULL);

@@ -2521,27 +2521,6 @@ WINAPI BOOL tt_SfcIsFileProtected(HANDLE rpc, const WCHAR *path)
     return FALSE;
 }
 
-/* the protected files of the system folder, sorted (system files do not come and go while a program runs) */
-std::vector<ustr> wrp_file_list()
-{
-    WCHAR b[MAX_PATH_] = {};
-    UINT n = k32<UINT (WINAPI *)(WCHAR *, UINT)>("GetSystemDirectoryW")(b, MAX_PATH_);
-    std::vector<ustr> out;
-    if (!n || n >= MAX_PATH_) return out;
-    ustr dir((const char16_t *)b, n);
-    WIN32_FIND_DATAW_ fd = {};
-    HANDLE hf = k32<HANDLE (WINAPI *)(const WCHAR *, void *)>("FindFirstFileW")(wc(join_path(dir, u"*")), &fd);
-    if (hf == (HANDLE)-1) return out;
-    do {
-        if (fd.dwFileAttributes & 0x10 /* FILE_ATTRIBUTE_DIRECTORY */) continue;
-        ustr full = join_path(dir, wz(fd.cFileName));
-        if (full.size() < MAX_PATH_ && wrp_protected(full)) out.push_back(full);
-    } while (k32<BOOL (WINAPI *)(HANDLE, void *)>("FindNextFileW")(hf, &fd));
-    k32<BOOL (WINAPI *)(HANDLE)>("FindClose")(hf);
-    std::sort(out.begin(), out.end(), [](const ustr &a, const ustr &c) { return fold(a) < fold(c); });
-    return out;
-}
-
 WINAPI BOOL tt_SfcIsKeyProtected(HKEY key, const WCHAR *sub, DWORD sam)
 {
     if (!key) { tt_set_last_error(ERR_INVALID_HANDLE); return FALSE; }
@@ -2586,17 +2565,12 @@ WINAPI BOOL tt_SfcIsKeyProtected(HKEY key, const WCHAR *sub, DWORD sam)
     return FALSE;
 }
 
-/* FileNumber: 0 starts the enumeration, each call returns one file and advances it */
+/* Deprecated on Vista+/Win11 (WRP): always fails with ERROR_NO_MORE_FILES without touching data */
 WINAPI BOOL tt_SfcGetNextProtectedFile(HANDLE rpc, PROTECTED_FILE_DATA_ *data)
 {
-    (void)rpc;
-    if (!data || !tt_mem_writable(data, sizeof *data)) { tt_set_last_error(ERR_INVALID_PARAMETER); return FALSE; }
-    static const std::vector<ustr> files = wrp_file_list();
-    DWORD i = data->FileNumber;
-    if (i >= files.size()) { tt_set_last_error(ERR_NO_MORE_FILES); return FALSE; }
-    memcpy(data->FileName, files[i].c_str(), (files[i].size() + 1) * sizeof(WCHAR));   /* < MAX_PATH: wrp_file_list */
-    data->FileNumber = i + 1;
-    return TRUE;
+    (void)rpc; (void)data;
+    tt_set_last_error(ERR_NO_MORE_FILES);
+    return FALSE;
 }
 
 WINAPI HANDLE tt_SfcConnectToServer(const WCHAR *server)

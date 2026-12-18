@@ -1465,14 +1465,15 @@ static WINAPI BOOL tt_CryptUIGetViewSignaturesPagesW(const void *pInfo, void **p
 
 static WINAPI BOOL tt_CryptUIFreeViewSignaturesPagesA(void *pPages, DWORD cPages)
 {
+    if (!pPages) return TRUE;
     if (cPages == 0) {
-        if (pPages && !tt_mem_readable(pPages, 1)) {
+        if (!tt_mem_readable(pPages, 1)) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
         return TRUE;
     }
-    if (!pPages || !tt_mem_readable(pPages, sizeof(void *))) {
+    if (!tt_mem_readable(pPages, sizeof(void *))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }

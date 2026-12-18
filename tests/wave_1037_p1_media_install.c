@@ -557,21 +557,14 @@ static void test_sfc(void)
     SetLastError(0xdeadbeef);
     CHECK(!isprot(NULL, NULL) && GetLastError() == ERROR_BAD_ARGUMENTS, "NULL name");
 
+    /* Win11 26100 (Vista+ WRP): SfcGetNextProtectedFile always fails with ERROR_NO_MORE_FILES */
     SetLastError(0xdeadbeef);
-    CHECK(!next(NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER, "SfcGetNextProtectedFile NULL");
+    CHECK(!next(NULL, NULL) && GetLastError() == ERROR_NO_MORE_FILES, "SfcGetNextProtectedFile NULL");
     PROTECTED_FILE_DATA_ d;
     memset(&d, 0, sizeof d);
-    int count = 0, all_protected = 1, saw_k32 = 0;
-    while (count < 100000 && next(NULL, &d)) {
-        count++;
-        if (d.FileNumber != (DWORD)count) { all_protected = 0; break; }
-        if (!isprot(NULL, d.FileName)) all_protected = 0;
-        if (!_wcsicmp(d.FileName, k32)) saw_k32 = 1;
-    }
-    CHECK(GetLastError() == ERROR_NO_MORE_FILES, "enumeration ends with ERROR_NO_MORE_FILES");
-    CHECK(count > 0 && all_protected && saw_k32, "%d protected files, kernel32 among them", count);
-    d.FileNumber = 0;
-    CHECK(next(NULL, &d) && d.FileNumber == 1, "FileNumber 0 starts again");
+    SetLastError(0xdeadbeef);
+    CHECK(!next(NULL, &d) && GetLastError() == ERROR_NO_MORE_FILES && d.FileNumber == 0,
+          "SfcGetNextProtectedFile(0) -> ERROR_NO_MORE_FILES");
     d.FileNumber = 0xFFFFFFF0u;
     SetLastError(0xdeadbeef);
     CHECK(!next(NULL, &d) && GetLastError() == ERROR_NO_MORE_FILES, "an index past the end");

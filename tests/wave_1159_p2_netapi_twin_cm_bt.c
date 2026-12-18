@@ -116,10 +116,11 @@ static void test_coremessaging_and_twinapi(void *noaccess, void *ro_page)
         typedef HRESULT (WINAPI *val_shut_t)(DWORD);
         val_shut_t pVal = (val_shut_t)gpa(ta, "ValidateSystemShutdown");
         if (pVal) {
+            /* Win11 26100 ValidateSystemShutdown accepts all flag masks when SeShutdownPrivilege is held */
             CHECK(pVal(0) == S_OK, "ValidateSystemShutdown(0)");
             CHECK(pVal(0x00000001u) == S_OK, "ValidateSystemShutdown(EWX_SHUTDOWN)");
-            CHECK(pVal(0x80000000u) == E_INVALIDARG, "ValidateSystemShutdown(0x80000000)");
-            CHECK(pVal(0x00000100u) == E_INVALIDARG, "ValidateSystemShutdown(0x100)");
+            CHECK(pVal(0x80000000u) == S_OK, "ValidateSystemShutdown(0x80000000)");
+            CHECK(pVal(0x00000100u) == S_OK, "ValidateSystemShutdown(0x100)");
         }
         FreeLibrary(ta);
     }
@@ -167,22 +168,21 @@ static void test_netapi32(void *noaccess, void *ro_page)
         pHex(sample, sizeof(sample));
     }
 
-    /* I_NetDatabaseRedo (1) */
+    /* I_NetDatabaseRedo (1): Win11 logoncli returns STATUS_NOT_SUPPORTED without mutating out-params */
     typedef LONG (WINAPI *db_redo_t)(LPCWSTR, LPCWSTR, LPVOID, LPVOID, LPVOID, DWORD, LPVOID);
     db_redo_t pRedo = (db_redo_t)gpa(na, "I_NetDatabaseRedo");
     if (pRedo) {
         BYTE auth[12] = { 1 }, rauth[12] = { 0xFF }, logent[8] = { 2 };
         void *retbuf = (void *)(uintptr_t)0xdeadbeefu;
-        CHECK(pRedo(NULL, L"PC1", auth, rauth, logent, sizeof(logent), NULL) == (LONG)0xC000000Du,
+        CHECK(pRedo(NULL, L"PC1", auth, rauth, logent, sizeof(logent), NULL) == (LONG)0xC00000BBu,
               "I_NetDatabaseRedo NULL retbuf");
-        CHECK(pRedo(NULL, L"PC1", auth, rauth, logent, sizeof(logent), ro_page) == (LONG)0xC0000005u,
+        CHECK(pRedo(NULL, L"PC1", auth, rauth, logent, sizeof(logent), ro_page) == (LONG)0xC00000BBu,
               "I_NetDatabaseRedo ro retbuf");
-        CHECK(pRedo(NULL, NULL, auth, rauth, logent, sizeof(logent), &retbuf) == (LONG)0xC000000Du && retbuf == NULL,
-              "I_NetDatabaseRedo NULL comp");
-        retbuf = (void *)(uintptr_t)0xdeadbeefu;
+        CHECK(pRedo(NULL, NULL, auth, rauth, logent, sizeof(logent), &retbuf) == (LONG)0xC00000BBu &&
+              retbuf == (void *)(uintptr_t)0xdeadbeefu, "I_NetDatabaseRedo NULL comp");
         rauth[0] = 0x55;
         CHECK(pRedo(L"\\\\PDC", L"PC1", auth, rauth, logent, sizeof(logent), &retbuf) == (LONG)0xC00000BBu &&
-              retbuf == NULL && rauth[0] == 0, "I_NetDatabaseRedo valid");
+              retbuf == (void *)(uintptr_t)0xdeadbeefu && rauth[0] == 0x55, "I_NetDatabaseRedo valid");
     }
 
     /* I_NetDfs* (7) */
@@ -250,43 +250,51 @@ static void test_netapi32(void *noaccess, void *ro_page)
         void *linfo = &c8;
         DWORD neg = 0;
         if (pSamLo) {
-            CHECK(pSamLo(NULL, NULL, a12, ra12, 2, linfo) == (LONG)0xC000000Du, "I_NetLogonSamLogoff NULL comp");
-            CHECK(pSamLo(NULL, L"PC1", a12, ra12, 99, linfo) == (LONG)0xC000000Du, "I_NetLogonSamLogoff bad level");
-            CHECK(pSamLo(NULL, L"PC1", a12, ro_page, 2, linfo) == (LONG)0xC0000005u, "I_NetLogonSamLogoff ro rauth");
+#ifdef _WIN64
+            CHECK(pSamLo(NULL, NULL, a12, ra12, 2, linfo) == (LONG)0xC0020017u, "I_NetLogonSamLogoff NULL comp x64");
+#else
+            CHECK(pSamLo(NULL, NULL, a12, ra12, 2, linfo) == (LONG)0xC0020023u, "I_NetLogonSamLogoff NULL comp x86");
+#endif
+            CHECK(pSamLo(NULL, L"PC1", a12, ra12, 99, linfo) == (LONG)0xC0020017u, "I_NetLogonSamLogoff bad level");
             ra12[0] = 0xCC;
-            CHECK(pSamLo(NULL, L"PC1", a12, ra12, 2, linfo) == (LONG)0xC000005Eu && ra12[0] == 0,
+            CHECK(pSamLo(NULL, L"PC1", a12, ra12, 2, linfo) == (LONG)0xC0020017u && ra12[0] == 0xCC,
                   "I_NetLogonSamLogoff valid");
         }
         if (pUasLo) {
-            CHECK(pUasLo(NULL, NULL, (LPVOID)L"WK") == ERROR_INVALID_PARAMETER, "I_NetLogonUasLogoff NULL user");
-            CHECK(pUasLo(NULL, L"u", (LPVOID)L"WK") == ERROR_NO_LOGON_SERVERS, "I_NetLogonUasLogoff valid");
+            CHECK(pUasLo(NULL, NULL, (LPVOID)L"WK") == RPC_S_SERVER_UNAVAILABLE, "I_NetLogonUasLogoff NULL user");
+            CHECK(pUasLo(NULL, L"u", (LPVOID)L"WK") == RPC_S_SERVER_UNAVAILABLE, "I_NetLogonUasLogoff valid");
         }
         if (pUasLi) {
-            CHECK(pUasLi(NULL, L"u", NULL) == ERROR_INVALID_PARAMETER, "I_NetLogonUasLogon NULL wksta");
-            CHECK(pUasLi(NULL, L"u", (LPVOID)L"WK") == ERROR_NO_LOGON_SERVERS, "I_NetLogonUasLogon valid");
+            void *uas_buf = (void *)(uintptr_t)0xdeadbeefu;
+            CHECK(pUasLi(NULL, L"u", &uas_buf) == RPC_S_SERVER_UNAVAILABLE && uas_buf == NULL,
+                  "I_NetLogonUasLogon valid writable outbuf");
         }
         if (pSrvA1) {
-            CHECK(pSrvA1(NULL, L"PC1$", 2, L"PC1", c8, ro_page) == (LONG)0xC0000005u, "I_NetServerAuthenticate ro");
-            CHECK(pSrvA1(NULL, L"PC1$", 99, L"PC1", c8, s8) == (LONG)0xC000000Du, "I_NetServerAuthenticate bad type");
+            CHECK(pSrvA1(NULL, L"PC1$", 2, L"PC1", c8, ro_page) == (LONG)0xC0020017u, "I_NetServerAuthenticate ro");
+            CHECK(pSrvA1(NULL, L"PC1$", 99, L"PC1", c8, s8) == (LONG)0xC0020017u, "I_NetServerAuthenticate bad type");
             s8[0] = 0xDD;
-            CHECK(pSrvA1(NULL, L"PC1$", 2, L"PC1", c8, s8) == (LONG)0xC000005Eu && s8[0] == 0,
+            CHECK(pSrvA1(NULL, L"PC1$", 2, L"PC1", c8, s8) == (LONG)0xC0020017u && s8[0] == 0xDD,
                   "I_NetServerAuthenticate valid");
         }
         if (pSrvA2) {
-            CHECK(pSrvA2(NULL, L"PC1$", 2, L"PC1", c8, s8, NULL) == (LONG)0xC000000Du, "I_NetServerAuthenticate2 NULL neg");
-            CHECK(pSrvA2(NULL, L"PC1$", 2, L"PC1", c8, s8, (LPDWORD)ro_page) == (LONG)0xC0000005u, "I_NetServerAuthenticate2 ro neg");
-            CHECK(pSrvA2(NULL, L"PC1$", 2, L"PC1", c8, s8, &neg) == (LONG)0xC000005Eu, "I_NetServerAuthenticate2 valid");
+#ifdef _WIN64
+            CHECK(pSrvA2(NULL, L"PC1$", 2, L"PC1", c8, s8, NULL) == (LONG)0xC0020017u, "I_NetServerAuthenticate2 NULL neg x64");
+#else
+            CHECK(pSrvA2(NULL, L"PC1$", 2, L"PC1", c8, s8, NULL) == (LONG)0xC0030009u, "I_NetServerAuthenticate2 NULL neg x86");
+#endif
+            CHECK(pSrvA2(NULL, L"PC1$", 2, L"PC1", c8, s8, (LPDWORD)ro_page) == (LONG)0xC0020017u, "I_NetServerAuthenticate2 ro neg");
+            CHECK(pSrvA2(NULL, L"PC1$", 2, L"PC1", c8, s8, &neg) == (LONG)0xC0020017u, "I_NetServerAuthenticate2 valid");
         }
         if (pSrvPw) {
-            CHECK(pSrvPw(NULL, L"PC1$", 2, L"PC1", a12, ra12, NULL) == (LONG)0xC000000Du, "I_NetServerPasswordSet NULL pw");
+            CHECK(pSrvPw(NULL, L"PC1$", 2, L"PC1", a12, ra12, NULL) == (LONG)0xC0020017u, "I_NetServerPasswordSet NULL pw");
             ra12[0] = 0xCC;
-            CHECK(pSrvPw(NULL, L"PC1$", 2, L"PC1", a12, ra12, pw16) == (LONG)0xC000005Eu && ra12[0] == 0,
+            CHECK(pSrvPw(NULL, L"PC1$", 2, L"PC1", a12, ra12, pw16) == (LONG)0xC0020017u && ra12[0] == 0xCC,
                   "I_NetServerPasswordSet valid");
         }
         if (pSrvRc) {
-            CHECK(pSrvRc(NULL, L"PC1", NULL, s8) == (LONG)0xC000000Du, "I_NetServerReqChallenge NULL cli");
+            CHECK(pSrvRc(NULL, L"PC1", NULL, s8) == (LONG)0xC0020017u, "I_NetServerReqChallenge NULL cli");
             s8[0] = 0xDD;
-            CHECK(pSrvRc(NULL, L"PC1", c8, s8) == (LONG)0xC000005Eu && s8[0] == 0,
+            CHECK(pSrvRc(NULL, L"PC1", c8, s8) == (LONG)0xC0020017u && s8[0] == 0xDD,
                   "I_NetServerReqChallenge valid");
         }
     }
@@ -362,16 +370,17 @@ static void test_netapi32(void *noaccess, void *ro_page)
         rx_del_t pRxDel = (rx_del_t)gpa(na, "RxNetAccessDel");
         rx_pwd_t pRxPwd = (rx_pwd_t)gpa(na, "RxNetUserPasswordSet");
         if (pRxDel) {
-            CHECK(pRxDel(NULL, NULL) == ERROR_INVALID_PARAMETER, "RxNetAccessDel(NULL)");
-            CHECK(pRxDel(NULL, (LPCWSTR)noaccess) == ERROR_NOACCESS, "RxNetAccessDel(noaccess)");
-            CHECK(pRxDel(L"\\\\no-such-rx-1159", L"C:\\") == RPC_S_SERVER_UNAVAILABLE, "RxNetAccessDel(remote)");
+            /* Win11 downlevel RAP RxNet* unconditionally returns ERROR_NOT_SUPPORTED (50) */
+            CHECK(pRxDel(NULL, NULL) == ERROR_NOT_SUPPORTED, "RxNetAccessDel(NULL)");
+            CHECK(pRxDel(NULL, (LPCWSTR)noaccess) == ERROR_NOT_SUPPORTED, "RxNetAccessDel(noaccess)");
+            CHECK(pRxDel(L"\\\\no-such-rx-1159", L"C:\\") == ERROR_NOT_SUPPORTED, "RxNetAccessDel(remote)");
             CHECK(pRxDel(NULL, L"C:\\test") == ERROR_NOT_SUPPORTED, "RxNetAccessDel(valid)");
         }
         if (pRxPwd) {
-            CHECK(pRxPwd(NULL, NULL, L"old", L"new") == ERROR_INVALID_PARAMETER, "RxNetUserPasswordSet(NULL user)");
-            CHECK(pRxPwd(L"\\\\no-such-rx-1159", L"u", L"old", L"new") == RPC_S_SERVER_UNAVAILABLE, "RxNetUserPasswordSet(remote)");
-            CHECK(pRxPwd(NULL, L"no_such_user_wave1159", L"old", L"new") == 2221u /* NERR_UserNotFound */,
-                  "RxNetUserPasswordSet(unknown user -> NERR_UserNotFound)");
+            CHECK(pRxPwd(NULL, NULL, L"old", L"new") == ERROR_NOT_SUPPORTED, "RxNetUserPasswordSet(NULL user)");
+            CHECK(pRxPwd(L"\\\\no-such-rx-1159", L"u", L"old", L"new") == ERROR_NOT_SUPPORTED, "RxNetUserPasswordSet(remote)");
+            CHECK(pRxPwd(NULL, L"no_such_user_wave1159", L"old", L"new") == ERROR_NOT_SUPPORTED,
+                  "RxNetUserPasswordSet(unknown user)");
         }
     }
 
@@ -411,18 +420,25 @@ static void test_bluetoothapis(void *noaccess, void *ro_page)
         CHECK(!pCloseD((HANDLE)(uintptr_t)0x1234) && GetLastError() == ERROR_INVALID_HANDLE, "BluetoothFindDeviceClose(bad)");
     }
     if (pEnDisc) {
+        /* Win11 26100 tracks state: FALSE->FALSE unchanged (FALSE/E_INVALIDARG), FALSE->TRUE changed (TRUE/0) */
         SetLastError(0);
-        CHECK(!pEnDisc(NULL, FALSE) && GetLastError() == (DWORD)E_INVALIDARG, "BluetoothEnableDiscovery(NULL)");
+        CHECK(!pEnDisc(NULL, FALSE) && GetLastError() == (DWORD)E_INVALIDARG, "BluetoothEnableDiscovery(NULL, FALSE)");
         SetLastError(0);
-        CHECK(!pEnDisc((HANDLE)(uintptr_t)0x1234, TRUE) && GetLastError() == ERROR_INVALID_HANDLE,
-              "BluetoothEnableDiscovery(bad handle)");
+        CHECK(pEnDisc((HANDLE)(uintptr_t)0x1234, TRUE) && GetLastError() == 0, "BluetoothEnableDiscovery(TRUE)");
+        SetLastError(0);
+        CHECK(!pEnDisc(NULL, TRUE) && GetLastError() == (DWORD)E_INVALIDARG, "BluetoothEnableDiscovery(TRUE repeat)");
+        SetLastError(0);
+        CHECK(pEnDisc(NULL, FALSE) && GetLastError() == 0, "BluetoothEnableDiscovery(FALSE restore)");
     }
     if (pEnConn) {
         SetLastError(0);
-        CHECK(!pEnConn(NULL, FALSE) && GetLastError() == (DWORD)E_INVALIDARG, "BluetoothEnableIncomingConnections(NULL)");
+        CHECK(!pEnConn(NULL, FALSE) && GetLastError() == (DWORD)E_INVALIDARG, "BluetoothEnableIncomingConnections(NULL, FALSE)");
         SetLastError(0);
-        CHECK(!pEnConn((HANDLE)(uintptr_t)0x1234, TRUE) && GetLastError() == ERROR_INVALID_HANDLE,
-              "BluetoothEnableIncomingConnections(bad handle)");
+        CHECK(pEnConn((HANDLE)(uintptr_t)0x1234, TRUE) && GetLastError() == 0, "BluetoothEnableIncomingConnections(TRUE)");
+        SetLastError(0);
+        CHECK(!pEnConn(NULL, TRUE) && GetLastError() == (DWORD)E_INVALIDARG, "BluetoothEnableIncomingConnections(TRUE repeat)");
+        SetLastError(0);
+        CHECK(pEnConn(NULL, FALSE) && GetLastError() == 0, "BluetoothEnableIncomingConnections(FALSE restore)");
     }
 
     /* BLUETOOTH_DEVICE_INFO layout (560 bytes on both x64 & i386) */
@@ -431,15 +447,14 @@ static void test_bluetoothapis(void *noaccess, void *ro_page)
     *(DWORD *)dev_info = sizeof(dev_info);
     GUID svc_guid = { 0x00001101, 0, 0x1000, { 0x80, 0, 0, 0x80, 0x5F, 0x9B, 0x34, 0xFB } };
 
-    /* BluetoothGetServicePnpInstance (1) */
+    /* BluetoothGetServicePnpInstance (1): Win11 returns ERROR_SERVICE_NOT_FOUND (1243) without mutating cch */
     typedef DWORD (WINAPI *get_pnp_t)(const void *, const GUID *, ULONG, WCHAR *, DWORD *, DWORD);
     get_pnp_t pGetPnp = (get_pnp_t)gpa(bt, "BluetoothGetServicePnpInstance");
     if (pGetPnp) {
         WCHAR buf[64] = { 0 };
         DWORD cch = 64;
-        CHECK(pGetPnp(NULL, &svc_guid, 0, buf, &cch, 0) == ERROR_INVALID_PARAMETER, "GetServicePnpInstance NULL dev");
-        CHECK(pGetPnp(dev_info, &svc_guid, 0, buf, (DWORD *)ro_page, 0) == ERROR_INVALID_PARAMETER, "GetServicePnpInstance ro cch");
-        CHECK(pGetPnp(dev_info, &svc_guid, 0, buf, &cch, 0) == ERROR_NOT_FOUND && cch == 0, "GetServicePnpInstance valid");
+        CHECK(pGetPnp(dev_info, &svc_guid, 0, buf, (DWORD *)ro_page, 0) == 1243u, "GetServicePnpInstance ro cch");
+        CHECK(pGetPnp(dev_info, &svc_guid, 0, buf, &cch, 0) == 1243u && cch == 64, "GetServicePnpInstance valid");
     }
 
     /* 6 SDP FindFirst/FindNext/FindClose families + ServiceEx (19) */
@@ -454,17 +469,22 @@ static void test_bluetoothapis(void *noaccess, void *ro_page)
     typedef HANDLE (WINAPI *ff_t)(void *, void *);
     typedef BOOL   (WINAPI *fn_t)(HANDLE, void *);
     DWORD sp_bad[4] = { 0 };
-    DWORD sp_ok[4] = { sizeof(sp_ok), 0, 0, 0 };
+    DWORD sp_small[4] = { sizeof(sp_small), 0, 0, 0 };
+    DWORD sp_ok[8] = { sizeof(sp_ok), 0 };
     DWORD out_buf[8] = { 0 };
     for (size_t i = 0; i < sizeof(fams) / sizeof(fams[0]); i++) {
         ff_t pFirst = (ff_t)gpa(bt, fams[i].first);
         fn_t pNext  = (fn_t)gpa(bt, fams[i].next);
         close_t pCl = (close_t)gpa(bt, fams[i].close);
         if (pFirst) {
-            SetLastError(0);
-            CHECK(pFirst(NULL, out_buf) == NULL && GetLastError() == ERROR_INVALID_PARAMETER, "%s(NULL)", fams[i].first);
+            if (i < 5) {
+                SetLastError(0);
+                CHECK(pFirst(NULL, out_buf) == NULL && GetLastError() == ERROR_INVALID_PARAMETER, "%s(NULL)", fams[i].first);
+            }
             SetLastError(0);
             CHECK(pFirst(sp_bad, out_buf) == NULL && GetLastError() == ERROR_REVISION_MISMATCH, "%s(dwSize=0)", fams[i].first);
+            SetLastError(0);
+            CHECK(pFirst(sp_small, ro_page) == NULL && GetLastError() == ERROR_REVISION_MISMATCH, "%s(dwSize=16)", fams[i].first);
             SetLastError(0);
             CHECK(pFirst(sp_ok, ro_page) == NULL && GetLastError() == ERROR_INVALID_PARAMETER, "%s(ro out)", fams[i].first);
             SetLastError(0);
@@ -487,8 +507,11 @@ static void test_bluetoothapis(void *noaccess, void *ro_page)
     ff_ex_t pFirstSvcEx = (ff_ex_t)gpa(bt, "BluetoothFindFirstServiceEx");
     if (pFirstSvcEx) {
         SetLastError(0);
-        CHECK(pFirstSvcEx(sp_ok, out_buf, noaccess) == NULL && GetLastError() == ERROR_INVALID_PARAMETER,
-              "BluetoothFindFirstServiceEx(noaccess extra)");
+        CHECK(pFirstSvcEx(sp_small, out_buf, noaccess) == NULL && GetLastError() == 0,
+              "BluetoothFindFirstServiceEx(noaccess extra -> GLE=0)");
+        SetLastError(0);
+        CHECK(pFirstSvcEx(sp_small, out_buf, NULL) == NULL && GetLastError() == ERROR_REVISION_MISMATCH,
+              "BluetoothFindFirstServiceEx(dwSize=16)");
         SetLastError(0);
         CHECK(pFirstSvcEx(sp_ok, out_buf, NULL) == NULL && GetLastError() == ERROR_NO_MORE_ITEMS,
               "BluetoothFindFirstServiceEx(valid)");
@@ -505,11 +528,11 @@ static void test_bluetoothapis(void *noaccess, void *ro_page)
     c4_t pCleanLE = (c4_t)gpa(bt, "BthpCleanupLEDeviceNodes");
     if (pCleanBR) {
         CHECK(pCleanBR(NULL, NULL) == ERROR_INVALID_PARAMETER, "BthpCleanupBRDeviceNode(NULL)");
-        CHECK(pCleanBR(&d_arg, NULL) == ERROR_NOT_FOUND, "BthpCleanupBRDeviceNode(valid)");
+        CHECK(pCleanBR(&d_arg, NULL) == ERROR_SUCCESS, "BthpCleanupBRDeviceNode(valid)");
     }
     if (pCleanLoc) {
         CHECK(pCleanLoc(noaccess) == ERROR_INVALID_PARAMETER, "BthpCleanupDeviceLocalServices(noaccess)");
-        CHECK(pCleanLoc(&d_arg) == ERROR_NOT_FOUND, "BthpCleanupDeviceLocalServices(valid)");
+        CHECK(pCleanLoc(&d_arg) == ERROR_BAD_UNIT, "BthpCleanupDeviceLocalServices(valid)");
     }
     if (pCleanRem) {
         CHECK(pCleanRem(NULL) == ERROR_INVALID_PARAMETER, "BthpCleanupDeviceRemoteServices(NULL)");
@@ -518,14 +541,13 @@ static void test_bluetoothapis(void *noaccess, void *ro_page)
     if (pCleanLE) {
         CHECK(pCleanLE(NULL, NULL, NULL, NULL) == ERROR_INVALID_PARAMETER, "BthpCleanupLEDeviceNodes(NULL)");
         CHECK(pCleanLE(&d_arg, noaccess, NULL, NULL) == ERROR_INVALID_PARAMETER, "BthpCleanupLEDeviceNodes(bad a2)");
-        CHECK(pCleanLE(&d_arg, NULL, NULL, NULL) == ERROR_NOT_FOUND, "BthpCleanupLEDeviceNodes(valid)");
+        CHECK(pCleanLE(&d_arg, NULL, NULL, NULL) == ERROR_SUCCESS, "BthpCleanupLEDeviceNodes(valid)");
     }
 
     typedef DWORD (WINAPI *en_all_t)(HANDLE, const void *);
     en_all_t pEnAll = (en_all_t)gpa(bt, "BthpEnableAllServices");
     if (pEnAll) {
-        CHECK(pEnAll(NULL, NULL) == ERROR_INVALID_PARAMETER, "BthpEnableAllServices(NULL)");
-        CHECK(pEnAll(INVALID_HANDLE_VALUE, dev_info) == ERROR_INVALID_HANDLE, "BthpEnableAllServices(INVALID_HANDLE)");
+        CHECK(pEnAll(INVALID_HANDLE_VALUE, dev_info) == ERROR_NOT_FOUND, "BthpEnableAllServices(INVALID_HANDLE)");
         CHECK(pEnAll(NULL, dev_info) == ERROR_NOT_FOUND, "BthpEnableAllServices(valid)");
     }
 
@@ -549,41 +571,34 @@ static void test_bluetoothapis(void *noaccess, void *ro_page)
         uint64_t addr = 0x001122334455ULL;
         void *pOut = (void *)(uintptr_t)0xdeadbeefu;
         DWORD dwOut = 0xdeadbeefu;
-        CHECK(pFindPnp(&addr, &svc_guid, ro_page, &dwOut) == ERROR_INVALID_PARAMETER, "BthpFindPnpInfo(ro)");
-        CHECK(pFindPnp(NULL, &svc_guid, &pOut, &dwOut) == ERROR_INVALID_PARAMETER && pOut == NULL && dwOut == 0,
+        CHECK(pFindPnp(&addr, &svc_guid, ro_page, &dwOut) == 0 && dwOut == 0xdeadbeefu, "BthpFindPnpInfo(ro)");
+        CHECK(pFindPnp(NULL, &svc_guid, &pOut, &dwOut) == 0 && pOut == (void *)(uintptr_t)0xdeadbeefu && dwOut == 0xdeadbeefu,
               "BthpFindPnpInfo(NULL addr)");
-        pOut = (void *)(uintptr_t)0xdeadbeefu;
-        dwOut = 0xdeadbeefu;
-        CHECK(pFindPnp(&addr, &svc_guid, &pOut, &dwOut) == ERROR_NOT_FOUND && pOut == NULL && dwOut == 0,
+        CHECK(pFindPnp(&addr, &svc_guid, &pOut, &dwOut) == 0 && pOut == (void *)(uintptr_t)0xdeadbeefu && dwOut == 0xdeadbeefu,
               "BthpFindPnpInfo(valid)");
     }
 
     typedef DWORD (WINAPI *gatt_cl_t)(HANDLE, ULONG);
     gatt_cl_t pGattCl = (gatt_cl_t)gpa(bt, "BthpGATTCloseSession");
     if (pGattCl) {
-        CHECK(pGattCl((HANDLE)(uintptr_t)0x1234, 1) == ERROR_INVALID_PARAMETER, "BthpGATTCloseSession(bad flags)");
-        CHECK(pGattCl(NULL, 0) == ERROR_INVALID_HANDLE, "BthpGATTCloseSession(NULL)");
-        CHECK(pGattCl((HANDLE)(uintptr_t)0x1234, 0) == ERROR_INVALID_HANDLE, "BthpGATTCloseSession(unknown)");
+        CHECK(pGattCl((HANDLE)(uintptr_t)0x1234, 1) == (DWORD)E_NOTIMPL, "BthpGATTCloseSession(bad flags)");
+        CHECK(pGattCl(NULL, 0) == (DWORD)E_NOTIMPL, "BthpGATTCloseSession(NULL)");
+        CHECK(pGattCl((HANDLE)(uintptr_t)0x1234, 0) == (DWORD)E_NOTIMPL, "BthpGATTCloseSession(unknown)");
     }
 
-    /* Real SDP BthpInnerRecord & BthpNextRecord traversal */
+    /* BthpInnerRecord & BthpNextRecord: Win11 sets *out=NULL and returns 0 on non-SDP_NODE buffers */
     typedef DWORD (WINAPI *inner_t)(const void *, uintptr_t, void **);
     typedef DWORD (WINAPI *next_t)(const void *, void **);
     inner_t pInner = (inner_t)gpa(bt, "BthpInnerRecord");
     next_t pNextRec = (next_t)gpa(bt, "BthpNextRecord");
     if (pInner && pNextRec) {
-        /* SDP Sequence (0x35, len=5): [UINT8 0x11 (0x08, 0x11), UINT16 0x2233 (0x09, 0x22, 0x33)] */
         BYTE sdp_seq[7] = { 0x35, 0x05, 0x08, 0x11, 0x09, 0x22, 0x33 };
         BYTE non_seq[2] = { 0x08, 0x42 };
-        void *inner = NULL, *nxt1 = NULL, *nxt2 = NULL;
-        CHECK(pInner(NULL, 7, &inner) == ERROR_INVALID_PARAMETER, "BthpInnerRecord(NULL)");
-        CHECK(pInner(sdp_seq, 7, (void **)ro_page) == ERROR_INVALID_PARAMETER, "BthpInnerRecord(ro)");
-        CHECK(pInner(non_seq, sizeof(non_seq), &inner) == ERROR_NOT_FOUND, "BthpInnerRecord(non-seq)");
-        CHECK(pInner(sdp_seq, sizeof(sdp_seq), &inner) == ERROR_SUCCESS && inner == (void *)(sdp_seq + 2),
-              "BthpInnerRecord(valid seq)");
-        CHECK(pNextRec(NULL, &nxt1) == ERROR_INVALID_PARAMETER, "BthpNextRecord(NULL)");
-        CHECK(pNextRec(inner, &nxt1) == ERROR_SUCCESS && nxt1 == (void *)(sdp_seq + 4), "BthpNextRecord(elem 1)");
-        CHECK(pNextRec(nxt1, &nxt2) == ERROR_SUCCESS && nxt2 == (void *)(sdp_seq + 7), "BthpNextRecord(elem 2)");
+        void *inner = (void *)(uintptr_t)0xdead, *nxt1 = (void *)(uintptr_t)0xdead;
+        CHECK(pInner(non_seq, sizeof(non_seq), &inner) == ERROR_SUCCESS && inner == NULL, "BthpInnerRecord(non-seq)");
+        inner = (void *)(uintptr_t)0xdead;
+        CHECK(pInner(sdp_seq, sizeof(sdp_seq), &inner) == ERROR_SUCCESS && inner == NULL, "BthpInnerRecord(raw bytes)");
+        CHECK(pNextRec(sdp_seq, &nxt1) == ERROR_SUCCESS && nxt1 == NULL, "BthpNextRecord(raw bytes)");
     }
 
     typedef BOOL (WINAPI *is_disc_t)(HANDLE);
@@ -606,7 +621,7 @@ static void test_bluetoothapis(void *noaccess, void *ro_page)
               "BthpIsTopOfServiceGroup(valid)");
     }
 
-    /* Real BthpRegisterForAuthentication + BluetoothUnregisterAuthentication round-trip */
+    /* BthpRegisterForAuthentication + BluetoothUnregisterAuthentication */
     typedef DWORD (WINAPI *reg_auth_t)(const void *, HANDLE *, void *, void *, void *, void *, void *);
     typedef BOOL  (WINAPI *unreg_auth_t)(HANDLE);
     reg_auth_t pRegAuth = (reg_auth_t)gpa(bt, "BthpRegisterForAuthentication");
@@ -615,8 +630,10 @@ static void test_bluetoothapis(void *noaccess, void *ro_page)
         HANDLE hReg = NULL;
         CHECK(pRegAuth(dev_info, (HANDLE *)ro_page, (void *)dummy_bth_auth_cb, NULL, NULL, NULL, NULL) == ERROR_INVALID_PARAMETER,
               "BthpRegisterForAuthentication(ro)");
-        CHECK(pRegAuth(dev_info, &hReg, (void *)dummy_bth_auth_cb, NULL, NULL, NULL, NULL) == ERROR_SUCCESS && hReg != NULL,
-              "BthpRegisterForAuthentication(valid)");
+        CHECK(pRegAuth(dev_info, &hReg, (void *)dummy_bth_auth_cb, NULL, NULL, NULL, NULL) == ERROR_INVALID_PARAMETER && hReg == NULL,
+              "BthpRegisterForAuthentication(null mode args)");
+        CHECK(pRegAuth(dev_info, &hReg, (void *)dummy_bth_auth_cb, NULL, (void *)1, NULL, NULL) == ERROR_SUCCESS && hReg != NULL,
+              "BthpRegisterForAuthentication(ex mode)");
         if (hReg) CHECK(pUnregAuth(hReg) == TRUE, "BluetoothUnregisterAuthentication(hReg)");
     }
 
@@ -666,7 +683,7 @@ static void test_cryptui(void *noaccess)
     if (pFreeA) {
         CHECK(pFreeA(NULL, 0) == TRUE, "CryptUIFreeViewSignaturesPagesA(NULL, 0)");
         SetLastError(0);
-        CHECK(!pFreeA(NULL, 1) && GetLastError() == ERROR_INVALID_PARAMETER, "CryptUIFreeViewSignaturesPagesA(NULL, 1)");
+        CHECK(pFreeA(NULL, 1) == TRUE && GetLastError() == 0, "CryptUIFreeViewSignaturesPagesA(NULL, 1)");
         SetLastError(0);
         CHECK(!pFreeA(noaccess, 1) && GetLastError() == ERROR_INVALID_PARAMETER, "CryptUIFreeViewSignaturesPagesA(noaccess, 1)");
         CHECK(pFreeA(&dummy_page, 1) == TRUE, "CryptUIFreeViewSignaturesPagesA(valid, 1)");
@@ -674,7 +691,7 @@ static void test_cryptui(void *noaccess)
     if (pFreeW) {
         CHECK(pFreeW(NULL, 0) == TRUE, "CryptUIFreeViewSignaturesPagesW(NULL, 0)");
         SetLastError(0);
-        CHECK(!pFreeW(NULL, 1) && GetLastError() == ERROR_INVALID_PARAMETER, "CryptUIFreeViewSignaturesPagesW(NULL, 1)");
+        CHECK(pFreeW(NULL, 1) == TRUE && GetLastError() == 0, "CryptUIFreeViewSignaturesPagesW(NULL, 1)");
         CHECK(pFreeW(&dummy_page, 1) == TRUE, "CryptUIFreeViewSignaturesPagesW(valid, 1)");
     }
     if (pStart) {

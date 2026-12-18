@@ -588,13 +588,15 @@ static void test_coremessaging_and_twinapi(void)
         CHECK(pValShut(0) == S_OK, "ValidateSystemShutdown failed");
         DWORD ms = 0;
         CHECK(pCancelMs(&ms) == 0 && ms > 0, "BiGetCancellationTimeoutInMs=%lu", (unsigned long)ms);
+        GUID trig = { 0x11112222, 0x3333, 0x4444, { 5, 6, 7, 8, 9, 10, 11, 12 } };
         GUID ev = {0};
-        CHECK(pBiCreateEv(&ev, 0, NULL) == 0 && ev.Data1 != 0 && pBiDelEv(&ev) == 0, "BiPtCreate/DeleteEvent failed");
-        DWORD state = 0;
-        CHECK(pPsmState(GetCurrentProcess(), &state) == 0 && state == 1, "PsmQueryCurrentAppState=%lu", (unsigned long)state);
-        void *tm = NULL;
+        CHECK(pBiCreateEv(NULL, 0, NULL) == (LONG)0xC0030009u, "BiPtCreateEvent(NULL) -> RPC_NT_NULL_REF_POINTER");
+        CHECK(pBiCreateEv(&trig, 0, &ev) == 0 && ev.Data1 != 0 && pBiDelEv(&ev) == 0, "BiPtCreate/DeleteEvent failed");
+        DWORD state = 99;
+        CHECK(pPsmState(GetCurrentProcess(), &state) == 0 && state == 0, "PsmQueryCurrentAppState=%lu", (unsigned long)state);
+        void *tm = (void *)(uintptr_t)0xdead;
         uint64_t elap = 999999;
-        CHECK(pTmInit(&tm) == 0 && tm != NULL && pTmStart(tm, 10000000ULL) == 0 && pTmElap(tm, &elap) == 0 && pTmClean(tm) == 0,
+        CHECK(pTmInit(&tm) == 0 && tm == NULL && pTmStart(&tm, 10000000ULL) == 0 && pTmElap(&tm, &elap) == 0 && pTmClean(&tm) == 0,
               "PsmTimer lifecycle failed");
 
         /* M3 regressions: PsmTimerStart saturation + PsmRegister*Notification bad out-ptr probe */
@@ -602,7 +604,7 @@ static void test_coremessaging_and_twinapi(void)
         LONG (WINAPI *pPsmReg)(void *, void *, void **) = (void *)GetProcAddress(ta, "PsmRegisterAppStateChangeNotification");
         tm = NULL;
         uint64_t rem = 0;
-        CHECK(pTmInit(&tm) == 0 && pTmStart(tm, UINT64_MAX) == 0 && pTmRem(tm, &rem) == 0 && rem > 1000000ULL && pTmClean(tm) == 0,
+        CHECK(pTmInit(&tm) == 0 && pTmStart(&tm, UINT64_MAX) == 0 && pTmRem(&tm, &rem) == 0 && rem > 1000000ULL && pTmClean(&tm) == 0,
               "M3: PsmTimerStart saturation failed (rem=%llu)", (unsigned long long)rem);
         CHECK(pPsmReg((void *)(uintptr_t)0x1000, NULL, (void **)(uintptr_t)0x1) == (LONG)0xC000000D,
               "M3: PsmRegisterAppStateChangeNotification(bad reg) failed");
@@ -638,7 +640,7 @@ static void test_coremessaging_and_twinapi(void)
         LONG (WINAPI *pSigN)(DWORD, const GUID *, void *, DWORD) = (void *)GetProcAddress(ta, "BiPtSignalMultipleEvents");
         GUID ev2[2] = { { 0 }, wi };
         DWORD payload = 7;
-        CHECK(pBiCreateEv(&ev2[0], 0, NULL) == 0, "BiPtCreateEvent");
+        CHECK(pBiCreateEv(&trig, 0, &ev2[0]) == 0, "BiPtCreateEvent");
         CHECK(pSig(&ev2[0], NULL, 0) == 0 && pSig(&ev2[0], &payload, sizeof(payload)) == 0, "BiPtSignalEvent(known)");
         CHECK(pSig(NULL, NULL, 0) == INV && pSig(&ev2[0], NULL, 4) == INV && pSig(&wi, NULL, 0) == NOTF, "BiPtSignalEvent(misuse)");
         CHECK(pSigEx(&ev2[0], &payload, sizeof(payload), 0) == 0, "BiPtSignalTriggerEventEx");

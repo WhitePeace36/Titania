@@ -3286,10 +3286,22 @@ static WINAPI void tt_NetpHexDump(LPBYTE start, DWORD length)
  *    (exact verified i386 stdcall @N and cdecl ABIs, clean probing & status returns)
  * ============================================================================ */
 
-constexpr LONG ST_INVALID_PARAM_     = (LONG)0xC000000Du; /* STATUS_INVALID_PARAMETER */
-constexpr LONG ST_ACCESS_VIOLATION_  = (LONG)0xC0000005u; /* STATUS_ACCESS_VIOLATION */
-constexpr LONG ST_NO_LOGON_SERVERS_  = (LONG)0xC000005Eu; /* STATUS_NO_LOGON_SERVERS */
-constexpr LONG ST_NOT_SUPPORTED_     = (LONG)0xC00000BBu; /* STATUS_NOT_SUPPORTED */
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
+
+static void netapi_raise_av(ULONG_PTR is_write, const void *addr)
+{
+    ULONG_PTR info[2] = { is_write, (ULONG_PTR)addr };
+    tt_RaiseException(0xC0000005u /* STATUS_ACCESS_VIOLATION */, 0, 2, info);
+}
+
+constexpr LONG ST_INVALID_PARAM_           = (LONG)0xC000000Du; /* STATUS_INVALID_PARAMETER */
+constexpr LONG ST_ACCESS_VIOLATION_        = (LONG)0xC0000005u; /* STATUS_ACCESS_VIOLATION */
+constexpr LONG ST_NO_LOGON_SERVERS_        = (LONG)0xC000005Eu; /* STATUS_NO_LOGON_SERVERS */
+constexpr LONG ST_NOT_SUPPORTED_           = (LONG)0xC00000BBu; /* STATUS_NOT_SUPPORTED */
+constexpr LONG ST_RPC_SERVER_UNAVAILABLE_  = (LONG)0xC0020017u; /* RPC_NT_SERVER_UNAVAILABLE */
+constexpr LONG ST_RPC_INVALID_BOUND_       = (LONG)0xC0020023u; /* RPC_NT_INVALID_BOUND */
+constexpr LONG ST_RPC_NULL_REF_POINTER_    = (LONG)0xC0030009u; /* RPC_NT_NULL_REF_POINTER */
+constexpr DWORD ERR_RPC_SERVER_UNAVAILABLE_ = 1722u;            /* RPC_S_SERVER_UNAVAILABLE */
 
 /* Internal I_Net* database/sync/auth/logon/DFS helpers */
 static WINAPI LONG tt_I_NetAccountDeltas(LPCWSTR p1, LPCWSTR p2, LPVOID p3, LPVOID p4, DWORD p5, DWORD p6,
@@ -3303,25 +3315,9 @@ static WINAPI LONG tt_I_NetDatabaseDeltas(LPCWSTR p1, LPCWSTR p2, LPVOID p3, LPV
 static WINAPI LONG tt_I_NetDatabaseRedo(LPCWSTR primary_name, LPCWSTR computer_name, LPVOID authenticator,
     LPVOID return_authenticator, LPVOID change_log_entry, DWORD change_log_entry_size, LPVOID return_buffer)
 {
-    if (return_buffer) {
-        if (!tt_mem_writable(return_buffer, sizeof(LPVOID))) return ST_ACCESS_VIOLATION_;
-        *(LPVOID *)return_buffer = nullptr;
-    } else {
-        return ST_INVALID_PARAM_;
-    }
-    if (return_authenticator) {
-        if (!tt_mem_writable(return_authenticator, 12)) return ST_ACCESS_VIOLATION_;
-        memset(return_authenticator, 0, 12);
-    } else {
-        return ST_INVALID_PARAM_;
-    }
-    std::u16string tmp;
-    if (primary_name && !read_guest_wstr(primary_name, tmp, 256)) return ST_ACCESS_VIOLATION_;
-    if (!computer_name) return ST_INVALID_PARAM_;
-    if (!read_guest_wstr(computer_name, tmp, 256) || tmp.empty()) return ST_INVALID_PARAM_;
-    if (!authenticator || !tt_mem_readable(authenticator, 12)) return authenticator ? ST_ACCESS_VIOLATION_ : ST_INVALID_PARAM_;
-    if (change_log_entry_size && (!change_log_entry || !tt_mem_readable(change_log_entry, change_log_entry_size)))
-        return change_log_entry ? ST_ACCESS_VIOLATION_ : ST_INVALID_PARAM_;
+    (void)primary_name; (void)computer_name; (void)authenticator;
+    (void)return_authenticator; (void)change_log_entry; (void)change_log_entry_size; (void)return_buffer;
+    /* Win11 logoncli.dll returns STATUS_NOT_SUPPORTED directly without touching out-params */
     return ST_NOT_SUPPORTED_;
 }
 static WINAPI LONG tt_I_NetDatabaseSync(LPCWSTR p1, LPCWSTR p2, LPVOID p3, LPVOID p4, DWORD p5, DWORD p6, DWORD p7, LPVOID p8)
@@ -3413,97 +3409,63 @@ static WINAPI DWORD tt_I_NetGetDCList(LPCWSTR server, LPCWSTR domain, LPDWORD dc
 static WINAPI LONG tt_I_NetLogonSamLogoff(LPCWSTR logon_server, LPCWSTR computer_name, LPVOID authenticator,
     LPVOID return_authenticator, DWORD logon_level, LPVOID logon_info)
 {
-    if (return_authenticator) {
-        if (!tt_mem_writable(return_authenticator, 12)) return ST_ACCESS_VIOLATION_;
-        memset(return_authenticator, 0, 12);
-    }
-    std::u16string tmp;
-    if (logon_server && !read_guest_wstr(logon_server, tmp, 256)) return ST_ACCESS_VIOLATION_;
-    if (!computer_name) return ST_INVALID_PARAM_;
-    if (!read_guest_wstr(computer_name, tmp, 256) || tmp.empty()) return ST_INVALID_PARAM_;
-    if (authenticator && !tt_mem_readable(authenticator, 12)) return ST_ACCESS_VIOLATION_;
-    if (logon_level != 1u && logon_level != 2u && logon_level != 3u && logon_level != 5u && logon_level != 6u)
-        return ST_INVALID_PARAM_;
-    if (!logon_info || !tt_mem_readable(logon_info, sizeof(LPVOID)))
-        return logon_info ? ST_ACCESS_VIOLATION_ : ST_INVALID_PARAM_;
-    return ST_NO_LOGON_SERVERS_;
+    (void)logon_server; (void)authenticator; (void)return_authenticator; (void)logon_level; (void)logon_info;
+#ifdef __i386__
+    if (!computer_name) return ST_RPC_INVALID_BOUND_;
+#else
+    (void)computer_name;
+#endif
+    return ST_RPC_SERVER_UNAVAILABLE_;
 }
 static WINAPI LONG tt_I_NetLogonSamLogon(LPCWSTR p1, LPCWSTR p2, LPVOID p3, LPVOID p4, DWORD p5, LPVOID p6, DWORD p7, LPVOID p8, LPVOID p9)
 { (void)p1;(void)p2;(void)p3;(void)p4;(void)p5;(void)p6;(void)p7;(void)p8;(void)p9; return ST_NO_LOGON_SERVERS_; }
 static WINAPI DWORD tt_I_NetLogonUasLogoff(LPCWSTR server_name, LPCWSTR user_name, LPVOID workstation_name)
 {
-    std::u16string tmp;
-    if (server_name && !read_guest_wstr(server_name, tmp, 256)) return ERROR_NOACCESS;
-    if (!user_name || !workstation_name) return ERROR_INVALID_PARAMETER;
-    if (!read_guest_wstr(user_name, tmp, 256) || tmp.empty()) return ERROR_INVALID_PARAMETER;
-    if (!read_guest_wstr((LPCWSTR)workstation_name, tmp, 256) || tmp.empty()) return ERROR_INVALID_PARAMETER;
-    return ERR_NO_LOGON_SERVERS_;
+    (void)server_name; (void)user_name; (void)workstation_name;
+    return ERR_RPC_SERVER_UNAVAILABLE_;
 }
-static WINAPI DWORD tt_I_NetLogonUasLogon(LPCWSTR server_name, LPCWSTR user_name, LPVOID workstation_name)
+static WINAPI DWORD tt_I_NetLogonUasLogon(LPCWSTR server_name, LPCWSTR user_name, LPVOID buffer_out)
 {
-    std::u16string tmp;
-    if (server_name && !read_guest_wstr(server_name, tmp, 256)) return ERROR_NOACCESS;
-    if (!user_name || !workstation_name) return ERROR_INVALID_PARAMETER;
-    if (!read_guest_wstr(user_name, tmp, 256) || tmp.empty()) return ERROR_INVALID_PARAMETER;
-    if (!read_guest_wstr((LPCWSTR)workstation_name, tmp, 256) || tmp.empty()) return ERROR_INVALID_PARAMETER;
-    return ERR_NO_LOGON_SERVERS_;
+    (void)server_name; (void)user_name;
+    /* Win11 logoncli!I_NetLogonUasLogon initializes *Buffer = NULL before RPC bind */
+    if (!buffer_out || !tt_mem_writable(buffer_out, sizeof(LPVOID))) {
+        netapi_raise_av(1, buffer_out);
+        return ERROR_NOACCESS;
+    }
+    *(LPVOID *)buffer_out = nullptr;
+    return ERR_RPC_SERVER_UNAVAILABLE_;
 }
 static WINAPI LONG tt_I_NetServerAuthenticate(LPCWSTR primary_name, LPCWSTR account_name, DWORD account_type,
     LPCWSTR computer_name, LPVOID client_cred, LPVOID server_cred)
 {
-    if (server_cred) {
-        if (!tt_mem_writable(server_cred, 8)) return ST_ACCESS_VIOLATION_;
-        memset(server_cred, 0, 8);
-    } else {
-        return ST_INVALID_PARAM_;
-    }
-    std::u16string tmp;
-    if (primary_name && !read_guest_wstr(primary_name, tmp, 256)) return ST_ACCESS_VIOLATION_;
-    if (!account_name || !read_guest_wstr(account_name, tmp, 256) || tmp.empty()) return ST_INVALID_PARAM_;
-    if (!computer_name || !read_guest_wstr(computer_name, tmp, 256) || tmp.empty()) return ST_INVALID_PARAM_;
-    if (account_type > 8u) return ST_INVALID_PARAM_;
-    if (!client_cred || !tt_mem_readable(client_cred, 8)) return client_cred ? ST_ACCESS_VIOLATION_ : ST_INVALID_PARAM_;
-    return ST_NO_LOGON_SERVERS_;
+    (void)primary_name; (void)account_name; (void)account_type;
+    (void)computer_name; (void)client_cred; (void)server_cred;
+    return ST_RPC_SERVER_UNAVAILABLE_;
 }
 static WINAPI LONG tt_I_NetServerAuthenticate2(LPCWSTR primary_name, LPCWSTR account_name, DWORD account_type,
     LPCWSTR computer_name, LPVOID client_cred, LPVOID server_cred, LPDWORD negotiate_flags)
 {
-    if (!negotiate_flags || !tt_mem_writable(negotiate_flags, sizeof(DWORD)))
-        return negotiate_flags ? ST_ACCESS_VIOLATION_ : ST_INVALID_PARAM_;
-    return tt_I_NetServerAuthenticate(primary_name, account_name, account_type, computer_name, client_cred, server_cred);
+    (void)primary_name; (void)account_name; (void)account_type;
+    (void)computer_name; (void)client_cred; (void)server_cred;
+#ifdef __i386__
+    if (!negotiate_flags) return ST_RPC_NULL_REF_POINTER_;
+#else
+    (void)negotiate_flags;
+#endif
+    return ST_RPC_SERVER_UNAVAILABLE_;
 }
 static WINAPI LONG tt_I_NetServerPasswordSet(LPCWSTR primary_name, LPCWSTR account_name, DWORD account_type,
     LPCWSTR computer_name, LPVOID authenticator, LPVOID return_authenticator, LPVOID uas_new_pwd)
 {
-    if (return_authenticator) {
-        if (!tt_mem_writable(return_authenticator, 12)) return ST_ACCESS_VIOLATION_;
-        memset(return_authenticator, 0, 12);
-    } else {
-        return ST_INVALID_PARAM_;
-    }
-    std::u16string tmp;
-    if (primary_name && !read_guest_wstr(primary_name, tmp, 256)) return ST_ACCESS_VIOLATION_;
-    if (!account_name || !read_guest_wstr(account_name, tmp, 256) || tmp.empty()) return ST_INVALID_PARAM_;
-    if (!computer_name || !read_guest_wstr(computer_name, tmp, 256) || tmp.empty()) return ST_INVALID_PARAM_;
-    if (account_type > 8u) return ST_INVALID_PARAM_;
-    if (!authenticator || !tt_mem_readable(authenticator, 12)) return authenticator ? ST_ACCESS_VIOLATION_ : ST_INVALID_PARAM_;
-    if (!uas_new_pwd || !tt_mem_readable(uas_new_pwd, 16)) return uas_new_pwd ? ST_ACCESS_VIOLATION_ : ST_INVALID_PARAM_;
-    return ST_NO_LOGON_SERVERS_;
+    (void)primary_name; (void)account_name; (void)account_type;
+    (void)computer_name; (void)authenticator; (void)return_authenticator; (void)uas_new_pwd;
+    return ST_RPC_SERVER_UNAVAILABLE_;
 }
 static WINAPI LONG tt_I_NetServerReqChallenge(LPCWSTR primary_name, LPCWSTR computer_name,
     LPVOID client_challenge, LPVOID server_challenge)
 {
-    if (server_challenge) {
-        if (!tt_mem_writable(server_challenge, 8)) return ST_ACCESS_VIOLATION_;
-        memset(server_challenge, 0, 8);
-    } else {
-        return ST_INVALID_PARAM_;
-    }
-    std::u16string tmp;
-    if (primary_name && !read_guest_wstr(primary_name, tmp, 256)) return ST_ACCESS_VIOLATION_;
-    if (!computer_name || !read_guest_wstr(computer_name, tmp, 256) || tmp.empty()) return ST_INVALID_PARAM_;
-    if (!client_challenge || !tt_mem_readable(client_challenge, 8)) return client_challenge ? ST_ACCESS_VIOLATION_ : ST_INVALID_PARAM_;
-    return ST_NO_LOGON_SERVERS_;
+    (void)primary_name; (void)computer_name; (void)client_challenge; (void)server_challenge;
+    return ST_RPC_SERVER_UNAVAILABLE_;
 }
 
 /* NlBinding* cache helpers */
@@ -3637,15 +3599,7 @@ static WINAPI DWORD tt_NetRplWkstaSetInfo(LPVOID h, LPCWSTR n, DWORD l, LPBYTE b
 static WINAPI DWORD tt_RxNetAccessAdd(LPCWSTR s, DWORD l, LPBYTE b, LPDWORD pe)
 { if (pe && tt_mem_writable(pe, 4)) *pe = 0; (void)s;(void)l;(void)b; return ERROR_NOT_SUPPORTED; }
 static WINAPI DWORD tt_RxNetAccessDel(LPCWSTR s, LPCWSTR r)
-{
-    DWORD err = 0;
-    if (!is_local_server(s, &err)) return err;
-    if (!r) return ERROR_INVALID_PARAMETER;
-    std::u16string res;
-    if (!read_guest_wstr(r, res, 1024)) return ERROR_NOACCESS;
-    if (res.empty()) return ERROR_INVALID_PARAMETER;
-    return ERROR_NOT_SUPPORTED;
-}
+{ (void)s; (void)r; return ERROR_NOT_SUPPORTED; }
 static WINAPI DWORD tt_RxNetAccessEnum(LPCWSTR s, LPCWSTR bp, DWORD rec, DWORD l, LPBYTE *b, DWORD pm, LPDWORD er, LPDWORD te, LPDWORD rh)
 { if (b && tt_mem_writable(b, sizeof(LPBYTE))) *b = nullptr; if (er && tt_mem_writable(er, 4)) *er = 0; if (te && tt_mem_writable(te, 4)) *te = 0; if (rh && tt_mem_writable(rh, 4)) *rh = 0; (void)s;(void)bp;(void)rec;(void)l;(void)pm; return ERROR_NOT_SUPPORTED; }
 static WINAPI DWORD tt_RxNetAccessGetInfo(LPCWSTR s, LPCWSTR r, DWORD l, LPBYTE *b)
@@ -3657,18 +3611,7 @@ static WINAPI DWORD tt_RxNetAccessSetInfo(LPCWSTR s, LPCWSTR r, DWORD l, LPBYTE 
 static WINAPI DWORD tt_RxNetServerEnum(LPCWSTR s, LPCWSTR t, DWORD l, LPBYTE *b, DWORD pm, LPDWORD er, LPDWORD te, DWORD st, LPCWSTR d, LPCWSTR fn)
 { (void)t; return server_enum_ex(s, l, b, pm, er, te, st, d, fn); }
 static WINAPI DWORD tt_RxNetUserPasswordSet(LPCWSTR s, LPCWSTR u, LPCWSTR op, LPCWSTR np)
-{
-    DWORD err = 0;
-    if (!is_local_server(s, &err)) return err;
-    std::u16string tmp;
-    if (!u || !np) return ERROR_INVALID_PARAMETER;
-    if (!read_guest_wstr(u, tmp, 256) || tmp.empty()) return ERROR_INVALID_PARAMETER;
-    if (op && !read_guest_wstr(op, tmp, 256)) return ERROR_NOACCESS;
-    if (!read_guest_wstr(np, tmp, 256)) return ERROR_NOACCESS;
-    using chg_t = DWORD (WINAPI *)(LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR);
-    auto fn = (chg_t)tt_builtin_lookup("netapi32", "NetUserChangePassword");
-    return fn ? fn(s, u, op, np) : ERROR_NOT_SUPPORTED;
-}
+{ (void)s; (void)u; (void)op; (void)np; return ERROR_NOT_SUPPORTED; }
 static CDECL DWORD tt_RxRemoteApi(DWORD api_num, LPCWSTR unc_server, LPCSTR parm_desc,
     LPCSTR data_desc16, LPCSTR data_desc32, LPCSTR data_desc_smb,
     LPCSTR aux_desc16, LPCSTR aux_desc32, LPCSTR aux_desc_smb, DWORD flags, ...)
