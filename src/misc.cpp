@@ -1772,11 +1772,17 @@ static WINAPI BOOL tt_TitaniaVblankTest(int mon, const LONGLONG *in, LONGLONG *o
         if (!saved[mon]) { saved[mon] = 1; saved_mhz[mon] = m->refresh_mhz; }
         m->refresh_mhz = in[0] == -1 ? saved_mhz[mon] : (int)in[0];
         if (op == 0x10000) tt_vblank_mode(m->output, m->refresh_mhz);
-    } else if (in) tt_vblank_feedback(m->output, in[0] - tt_suspend_bias_ns(), in[1], (uint64_t)in[2], in[3] != 0);
+    } else if (in) {
+        int64_t bias = tt_suspend_bias_ns(), ts;
+        if (__builtin_sub_overflow((int64_t)in[0], bias, &ts)) ts = bias < 0 ? INT64_MAX : INT64_MIN;
+        tt_vblank_feedback(m->output, ts, in[1], (uint64_t)in[2], in[3] != 0);
+    }
     if (out) {
         tt_vblank_info v;
         tt_vblank_query(mon, tt_vblank_now(), &v);
-        out[0] = v.period_ns; out[1] = v.last_ns + tt_suspend_bias_ns(); out[2] = (LONGLONG)v.count; out[3] = (LONGLONG)v.presents;
+        int64_t bias = tt_suspend_bias_ns(), last;
+        if (__builtin_add_overflow(v.last_ns, bias, &last)) last = bias > 0 ? INT64_MAX : INT64_MIN;
+        out[0] = v.period_ns; out[1] = last; out[2] = (LONGLONG)v.count; out[3] = (LONGLONG)v.presents;
         out[4] = v.anchored; out[5] = v.refresh_mhz;
     }
     return TRUE;

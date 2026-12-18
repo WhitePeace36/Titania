@@ -3672,3 +3672,10 @@ src/crypto_cng_asym.inc   ^(bcrypt|ncrypt|wave_1153_anticheat_tls_wintrust_etw_s
 src/etw.cpp               ^(etw|wave_1148_guardpage_faults|wave_1153_anticheat_tls_wintrust_etw_scm)\b
 src/services.cpp          ^(services|wave_1075_aion2_services_wmi|wave_1153_anticheat_tls_wintrust_etw_scm)\b
 src/wintrust_cat.cpp      ^(wintrust_cryptnet|authenticode|wave_1153_anticheat_tls_wintrust_etw_scm)\b
+# wave_1147: UBSan full-corpus bug-hunt fixes
+tests/wave_1147_ubsan_bughunt.c ^wave_1147_ubsan_bughunt\b
+src/kernel32_heap.cpp     ^(heapexec|kernelext|mfplat|wave_1147_ubsan_bughunt)\b
+src/gdi_blit.cpp          ^(gdi|setupapi|wave_1147_ubsan_bughunt)\b
+src/security_aclapi.cpp   ^(security|wave_1147_ubsan_bughunt)\b
+src/misc.cpp              ^(dwm|wave_1147_ubsan_bughunt)\b
+src/vblank.cpp            ^(dwm|wave_1147_ubsan_bughunt)\b

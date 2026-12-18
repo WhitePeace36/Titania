@@ -291,7 +291,7 @@ struct parser {
                 val = val * b + d; p++;
             }
             if (val > (sign == 2 ? (uint64_t)INT64_MAX + 1 : (uint64_t)INT64_MAX)) { fail = true; return false; }
-            int64_t sv = sign == 2 ? -(int64_t)val : (int64_t)val;
+            int64_t sv = sign == 2 ? (int64_t)(0ULL - val) : (int64_t)val;
             v.push_back(0x04); v.insert(v.end(), (BYTE *)&sv, (BYTE *)&sv + 8); v.push_back(sign); v.push_back(base);
             return true;
         }

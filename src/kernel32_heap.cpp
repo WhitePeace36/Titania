@@ -1448,7 +1448,7 @@ __attribute__((noinline)) static heap_kind glibc_chunk(const void *p, size_t w)
 {
     const size_t SZ = sizeof(size_t);
     size_t sz = w & ~(size_t)7, v;
-    if ((uintptr_t)p & 15) return HEAP_BAD;
+    if (((uintptr_t)p & 15) || (uintptr_t)p <= 2 * SZ) return HEAP_BAD;
     /* Never misclassify an interior or freed pointer inside an LFH slab as a host glibc malloc chunk. */
     if (lfh_slab *s = lfh_slab_of(p)) {
         size_t sw = 0;
@@ -1483,6 +1483,7 @@ static TT_AI bool lfh_valid_slot(const void *p, lfh_slab **out_slab)
 {
     if (((uintptr_t)p & 15) != 0) return false;
     lfh_slab *s = lfh_slab_of(p);
+    if (!s) return false;
     size_t sw = 0;
     if (!peek_inline(&s->sig, &sw) || sw != lfh_slab_sig(s)) return false;
     uintptr_t start = (uintptr_t)s + LFH_SLAB_HDR + LFH_SLOT_HDR;
@@ -1498,7 +1499,7 @@ static TT_AI bool lfh_valid_slot(const void *p, lfh_slab **out_slab)
 static inline heap_kind heap_classify(const void *p)
 {
     size_t w;
-    if (__builtin_expect(!peek_inline((const size_t *)p - 1, &w), 0)) return HEAP_NOACCESS;
+    if (__builtin_expect((uintptr_t)p < 2 * sizeof(size_t) || !peek_inline((const size_t *)p - 1, &w), 0)) return HEAP_NOACCESS;
     if (__builtin_expect(w == heap_magic(p), 1)) return lfh_valid_slot(p, NULL) ? HEAP_OURS : HEAP_BAD;
     if (w == xheap_magic(p)) return HEAP_PRIVATE;
     return glibc_chunk(p, w);
@@ -1534,7 +1535,7 @@ static TT_AI DWORD heap_free_status(void *p)
     if (!p) return 0;
     if (__builtin_expect(__atomic_load_n(&g_heap_user_info_count, __ATOMIC_RELAXED) != 0, 0)) heap_user_info_erase(p);
     size_t w;
-    if (__builtin_expect(!peek_inline((const size_t *)p - 1, &w), 0)) return heap_free_other(p, HEAP_NOACCESS);
+    if (__builtin_expect((uintptr_t)p < 2 * sizeof(size_t) || !peek_inline((const size_t *)p - 1, &w), 0)) return heap_free_other(p, HEAP_NOACCESS);
     if (__builtin_expect(w == heap_magic(p), 1)) {
         lfh_slab *s = NULL;
         if (__builtin_expect(lfh_valid_slot(p, &s), 1)) return lfh_free(p, s);
@@ -1732,7 +1733,7 @@ static WINAPI __attribute__((no_stack_protector)) SIZE_T tt_HeapSize(HANDLE h, D
     (void)h; (void)f;
     if (__builtin_expect(!p, 0)) return (SIZE_T)-1;
     size_t w;
-    if (__builtin_expect(!peek_inline((const size_t *)p - 1, &w), 0)) {
+    if (__builtin_expect((uintptr_t)p < 2 * sizeof(size_t) || !peek_inline((const size_t *)p - 1, &w), 0)) {
         tt_set_last_error(998 /* ERROR_NOACCESS */);
         return (SIZE_T)-1;
     }
@@ -1773,7 +1774,7 @@ static WINAPI BOOL tt_HeapValidate(HANDLE h, DWORD f, const void *p)
         xh_leave(x, taken);
         return ok;
     }
-    if (!tt_peek_word((const size_t *)p - 1, &w)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    if ((uintptr_t)p < 2 * sizeof(size_t) || !tt_peek_word((const size_t *)p - 1, &w)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (((uintptr_t)p & 15) != 0) return FALSE;
     if (w == heap_magic(p)) {
         lfh_slab *s = NULL;
@@ -2565,7 +2566,7 @@ static WINAPI void *tt_LocalFree(void *h)
         size_t w;
         if (mem_fixed_valid(h) && tt_heap_free_checked(h)) return NULL;
         /* a pointer to nowhere is ERROR_NOACCESS on Windows */
-        if (mem_ptr_shaped(h) && !tt_peek_word((const size_t *)h - 1, &w)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return h; }
+        if (mem_ptr_shaped(h) && ((uintptr_t)h < 2 * sizeof(size_t) || !tt_peek_word((const size_t *)h - 1, &w))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return h; }
     }
     tt_set_last_error(ERROR_INVALID_HANDLE);
     return h;
@@ -2711,7 +2712,7 @@ static WINAPI void *tt_LocalHandle(const void *p)
     if (!p) { tt_set_last_error(998 /* ERROR_NOACCESS */); return NULL; }
     if (void *h = mem_handle_lookup(p)) return h;
     size_t w;
-    tt_set_last_error((mem_ptr_shaped(p) && !tt_peek_word((const size_t *)p - 1, &w)) ? 998 /* ERROR_NOACCESS */ : ERROR_INVALID_HANDLE);
+    tt_set_last_error((mem_ptr_shaped(p) && ((uintptr_t)p < 2 * sizeof(size_t) || !tt_peek_word((const size_t *)p - 1, &w))) ? 998 /* ERROR_NOACCESS */ : ERROR_INVALID_HANDLE);
     return NULL;
 }
 static WINAPI void *tt_GlobalHandle(const void *p)

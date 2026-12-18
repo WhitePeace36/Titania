@@ -184,7 +184,7 @@ void tt_vblank_feedback(void *output, int64_t ns, int64_t refresh_ns, uint64_t m
     /* once an output sent vsync-aligned feedback, presents without the flag are tearing (async)
      * flips at arbitrary times: they count as presents but do not move the grid */
     bool anchor = vsync || !s->vsync_seen;
-    if (ns > now + max_period_ns) anchor = false;                       /* not this clock's time: no vblank of ours */
+    if (ns < 0 || ns > now + max_period_ns) anchor = false;             /* not this clock's time: no vblank of ours */
     if (anchor && old.anchored && ns < old.anchor_ns) anchor = false;   /* out of order: keep the newer anchor */
     int64_t pres = ns > now ? now : ns;
     uint64_t count = 0, new_msc = msc, seen_floor = old.floor_count; int64_t frac = 0;
