@@ -902,6 +902,7 @@ static int write_minimal_dll(const WCHAR *path)
 
 typedef struct {
     int tls_nn;
+    DWORD exc;
     uint32_t init_v;
     uint32_t wr_v;
     USHORT stf;
@@ -911,10 +912,24 @@ static DWORD WINAPI s110_skip_worker(LPVOID arg)
 {
     S110_SKIP_RES *r = (S110_SKIP_RES *)arg;
     r->tls_nn = (rdptr(get_teb(), TEB_TLS_PTR_OFF) != NULL) ? 1 : 0;
-    r->init_v = tl_s110_magic;
-    tl_s110_magic = 0x55AA1105u;
-    r->wr_v = tl_s110_magic;
     r->stf = rd16(get_teb(), TEB_SAME_FLAGS_OFF);
+#ifdef _MSC_VER
+    __try {
+        r->init_v = tl_s110_magic;
+        tl_s110_magic = 0x55AA1105u;
+        r->wr_v = tl_s110_magic;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        r->exc = GetExceptionCode();
+    }
+#else
+    if (r->tls_nn) {
+        r->init_v = tl_s110_magic;
+        tl_s110_magic = 0x55AA1105u;
+        r->wr_v = tl_s110_magic;
+    } else {
+        r->exc = EXCEPTION_ACCESS_VIOLATION;
+    }
+#endif
     return 0;
 }
 
@@ -1029,8 +1044,8 @@ static void d3_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
         LONG st = p_NtCreateThreadEx(&ht, THREAD_ALL_ACCESS, NULL, GetCurrentProcess(),
                                      (PVOID)s110_skip_worker, &res, 0x02u /* SKIP_THREAD_ATTACH */, 0, 0, 0, NULL);
         if (st == 0 && ht) { WaitForSingleObject(ht, 5000); CloseHandle(ht); }
-        snprintf(out, cap, "skip:%08lX:tls=%d:init=%d:wr=%d:main=%d:bit3=%u",
-                 H(st), res.tls_nn, res.init_v == 0x1105ABCDu, res.wr_v == 0x55AA1105u,
+        snprintf(out, cap, "skip:%08lX:tls=%d:exc=%08lX:init=%d:wr=%d:main=%d:bit3=%u",
+                 H(st), res.tls_nn, H(res.exc), res.init_v == 0x1105ABCDu, res.wr_v == 0x55AA1105u,
                  tl_s110_magic == 0x1105ABCDu, (unsigned)((res.stf >> 3) & 1u));
         return;
     }
