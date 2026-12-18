@@ -31,11 +31,14 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <winreg.h>
+#include <rpc.h>
 #include <ole2.h>
 #include <objidl.h>
 #include <fwpmu.h>
 #include <powrprof.h>
 #include <cfgmgr32.h>
+#include <wintrust.h>
 #include <imagehlp.h>
 #include <setjmp.h>
 #include <stddef.h>
@@ -390,7 +393,7 @@ static void d1_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
             if (p_FwpmEngineGetSecurityInfo0) {
                 PSECURITY_DESCRIPTOR sd = NULL;
                 r_gs = p_FwpmEngineGetSecurityInfo0(h, OWNER_SECURITY_INFORMATION, NULL, NULL, NULL, NULL, &sd);
-                if (r_gs == 0 && sd) LocalFree(sd);
+                if (sd && p_FwpmFreeMemory0) p_FwpmFreeMemory0((void **)&sd);
             }
             if (p_FwpmEngineClose0) r_cl = p_FwpmEngineClose0(h);
         }

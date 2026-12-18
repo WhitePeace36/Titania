@@ -1145,6 +1145,7 @@ static void d2_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
         void *ih = NULL;
         BYTE buf[32];
         ULONG blen = sizeof(buf), xfer = 0;
+        SetLastError(0);
         BOOL r1 = p_WinUsb_Initialize ? p_WinUsb_Initialize(INVALID_HANDLE_VALUE, (a & 1u) ? &ih : NULL) : -1;
         DWORD e1 = r1 ? 0 : GetLastError();
         BOOL r2 = p_WinUsb_Free ? p_WinUsb_Free(NULL) : -1;
@@ -2410,8 +2411,10 @@ static void d5_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
                 if (s1 && (b & 1u) && p_PvkPrivateKeyAcquireContextFromMemory) {
                     HCRYPTPROV hp3 = 0; LPWSTR tmpc = NULL; DWORD ks3 = 0;
                     ac = p_PvkPrivateKeyAcquireContextFromMemory(NULL, PROV_RSA_FULL, pvk, psz, NULL, NULL, &ks3, &hp3, &tmpc);
-                    if (ac && hp3 && p_PvkPrivateKeyReleaseContext)
+                    if (ac && hp3 && p_PvkPrivateKeyReleaseContext) {
                         rel = p_PvkPrivateKeyReleaseContext(hp3, NULL, PROV_RSA_FULL, tmpc);
+                        tmpc = NULL;
+                    }
                     if (tmpc) LocalFree(tmpc);
                 }
             } else {
@@ -2427,8 +2430,10 @@ static void d5_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
                 if (s1 && (b & 1u) && p_PvkPrivateKeyAcquireContextFromMemoryA) {
                     HCRYPTPROV hp3 = 0; LPSTR tmpc = NULL; DWORD ks3 = 0;
                     ac = p_PvkPrivateKeyAcquireContextFromMemoryA(NULL, PROV_RSA_FULL, pvk, psz, NULL, NULL, &ks3, &hp3, &tmpc);
-                    if (ac && hp3 && p_PvkPrivateKeyReleaseContextA)
+                    if (ac && hp3 && p_PvkPrivateKeyReleaseContextA) {
                         rel = p_PvkPrivateKeyReleaseContextA(hp3, NULL, PROV_RSA_FULL, tmpc);
+                        tmpc = NULL;
+                    }
                     if (tmpc) LocalFree(tmpc);
                 }
             }
@@ -2445,7 +2450,10 @@ static void d5_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
         cbt_arm();
         HRESULT h_gp = p_PvkGetCryptProv ?
             p_PvkGetCryptProv(NULL, NULL, NULL, PROV_RSA_FULL, L"C:\\nonexistent_w20.pvk", NULL, &ks, &tmpc, &hp) : E_NOTIMPL;
-        if (SUCCEEDED(h_gp) && hp && p_PvkFreeCryptProv) p_PvkFreeCryptProv(hp, NULL, PROV_RSA_FULL, tmpc);
+        if (SUCCEEDED(h_gp) && hp && p_PvkFreeCryptProv) {
+            p_PvkFreeCryptProv(hp, NULL, PROV_RSA_FULL, tmpc);
+            tmpc = NULL;
+        }
         if (tmpc) { LocalFree(tmpc); tmpc = NULL; }
         BOOL ok_gc = p_GetCryptProvFromCert ?
             p_GetCryptProvFromCert(NULL, NULL, &hp, &ks, &did, &tmpc, &pname, &ptype) : FALSE;
