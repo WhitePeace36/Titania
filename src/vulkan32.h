@@ -135,33 +135,38 @@ static void *vk32_chain_in(vk32_arena *a, const void *w, int depth = 0)
     void *head = NULL;
     void **tail = &head;
     int steps = 0;
-    for (const vk32_base *n = (const vk32_base *)w; n && steps < 1024; n = (const vk32_base *)n->pNext, steps++) {
+    NTSTATUS pst = 0;
+    for (const vk32_base *n = (const vk32_base *)w; n && steps < 1024; steps++) {
+        vk32_base hdr;
+        if (!tt_probe_read_val(n, &hdr, &pst)) { a->oom = true; return head; }
         size_t win32_sz = 0;
-        if (n->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR ||
-            n->sType == VK_STRUCTURE_TYPE_EXPORT_MEMORY_WIN32_HANDLE_INFO_KHR ||
-            n->sType == VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_WIN32_HANDLE_INFO_KHR ||
-            n->sType == VK_STRUCTURE_TYPE_EXPORT_FENCE_WIN32_HANDLE_INFO_KHR)
+        if (hdr.sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR ||
+            hdr.sType == VK_STRUCTURE_TYPE_EXPORT_MEMORY_WIN32_HANDLE_INFO_KHR ||
+            hdr.sType == VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_WIN32_HANDLE_INFO_KHR ||
+            hdr.sType == VK_STRUCTURE_TYPE_EXPORT_FENCE_WIN32_HANDLE_INFO_KHR)
             win32_sz = 20;
-        else if (n->sType == VK_STRUCTURE_TYPE_WIN32_KEYED_MUTEX_ACQUIRE_RELEASE_INFO_KHR ||
-                 n->sType == VK_STRUCTURE_TYPE_WIN32_KEYED_MUTEX_ACQUIRE_RELEASE_INFO_NV)
+        else if (hdr.sType == VK_STRUCTURE_TYPE_WIN32_KEYED_MUTEX_ACQUIRE_RELEASE_INFO_KHR ||
+                 hdr.sType == VK_STRUCTURE_TYPE_WIN32_KEYED_MUTEX_ACQUIRE_RELEASE_INFO_NV)
             win32_sz = 36;
-        else if (n->sType == VK_STRUCTURE_TYPE_D3D12_FENCE_SUBMIT_INFO_KHR)
+        else if (hdr.sType == VK_STRUCTURE_TYPE_D3D12_FENCE_SUBMIT_INFO_KHR)
             win32_sz = 24;
-        else if (n->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_NV ||
-                 n->sType == VK_STRUCTURE_TYPE_EXPORT_MEMORY_WIN32_HANDLE_INFO_NV)
+        else if (hdr.sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_NV ||
+                 hdr.sType == VK_STRUCTURE_TYPE_EXPORT_MEMORY_WIN32_HANDLE_INFO_NV)
             win32_sz = 16;
         char *h = NULL;
         if (win32_sz) {
             /* All Win32-only pNext structs above contain only 32-bit fields (sType, pointers,
              * uint32_t) with identical layout on Windows i386 and Linux i386; preserve them
              * for tt_vk_special_*. */
+            if (!tt_probe_read_range(n, win32_sz, &pst)) { a->oom = true; return head; }
             h = (char *)vk32_alloc(a, win32_sz);
             if (!h) return head;
             memcpy(h, n, win32_sz);
             *(void **)(h + 4) = NULL;
         } else {
-            int s = vk32_lookup(n->sType, a);
-            if (s < 0) continue;   /* newer than our headers: the host could not use it either */
+            int s = vk32_lookup(hdr.sType, a);
+            if (s < 0) { n = (const vk32_base *)hdr.pNext; continue; }   /* newer than our headers: the host could not use it either */
+            if (!tt_probe_read_range(n, vk32_structs[s].wsize, &pst)) { a->oom = true; return head; }
             h = (char *)vk32_alloc(a, vk32_structs[s].hsize);
             if (!h) return head;
             vk32_conv_in(a, s, (const char *)n, h, depth + 1, false);
@@ -169,6 +174,7 @@ static void *vk32_chain_in(vk32_arena *a, const void *w, int depth = 0)
         }
         *tail = h;
         tail = (void **)(h + 4);
+        n = (const vk32_base *)hdr.pNext;
     }
     return head;
 }

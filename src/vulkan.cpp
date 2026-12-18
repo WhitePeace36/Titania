@@ -3236,10 +3236,14 @@ static inline uint64_t vk_mono_ns_to_qpc(uint64_t mono_ns)
 }
 static inline uint64_t vk_qpc_to_mono_ns(uint64_t qpc)
 {
+    uint64_t boot_ns = qpc >= UINT64_MAX / 100ull ? UINT64_MAX : qpc * 100ull;
     int64_t bias = tt_suspend_bias_ns();
-    uint64_t b = bias > 0 ? (uint64_t)bias : 0;
-    uint64_t boot_ns = qpc * 100ull;
-    return boot_ns > b ? boot_ns - b : 1ull;
+    if (bias >= 0) {
+        uint64_t b = (uint64_t)bias;
+        return boot_ns > b ? boot_ns - b : 1ull;
+    }
+    uint64_t mag = (uint64_t)(-(bias + 1)) + 1ull;
+    return boot_ns > UINT64_MAX - mag ? UINT64_MAX : boot_ns + mag;
 }
 
 static struct wsi_chain { VkSwapchainKHR sc; VkDevice dev; VkSurfaceKHR surface; HWND hwnd; void *wls; bool retired; bool has_qpc_dom; bool saw_rel_target; uint64_t qpc_dom_id; } wsi_chains[64];
@@ -3608,32 +3612,52 @@ static VkResult wsi_swapchain_time_domains(VkDevice dev, VkSwapchainKHR s, VkSwa
 static VkResult local_queue_present(VkQueue q, const VkPresentInfoKHR *pi)
 {
     PFN_vkQueuePresentKHR real_fn = __atomic_load_n(&tt_real_vkQueuePresentKHR, __ATOMIC_ACQUIRE);
+    NTSTATUS pst = 0;
+    VkPresentInfoKHR pi_copy = {};
+    if (!pi || !tt_probe_read_val(pi, &pi_copy, &pst)) return VK_ERROR_OUT_OF_HOST_MEMORY;
     /* Fast check: only clone pNext when VkPresentTimingsInfoEXT carries a non-zero targetTime. */
     int pti_idx = -1, node_idx = 0;
-    const VkPresentTimingsInfoEXT *pti = NULL;
-    for (const VkBaseInStructure *x = (const VkBaseInStructure *)pi->pNext; x && node_idx < 1024; x = x->pNext, node_idx++) {
-        if (x->sType == VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT) {
-            pti = (const VkPresentTimingsInfoEXT *)x;
+    VkPresentTimingsInfoEXT pti_copy = {};
+    bool have_pti = false;
+    for (const VkBaseInStructure *x = (const VkBaseInStructure *)pi_copy.pNext; x && node_idx < 1024; node_idx++) {
+        VkBaseInStructure hdr;
+        if (!tt_probe_read_val(x, &hdr, &pst)) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        if (hdr.sType == VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT) {
+            if (!tt_probe_read_val((const VkPresentTimingsInfoEXT *)x, &pti_copy, &pst))
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
             pti_idx = node_idx;
+            have_pti = true;
             break;
         }
+        x = hdr.pNext;
     }
-    if (pti && pti->pTimingInfos && pti->swapchainCount) {
-        uint32_t n = pti->swapchainCount < pi->swapchainCount ? pti->swapchainCount : pi->swapchainCount;
+    if (have_pti && pti_copy.pTimingInfos && pti_copy.swapchainCount) {
+        if (pti_copy.swapchainCount > 64u || pi_copy.swapchainCount > 64u)
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        if (pi_copy.swapchainCount && !pi_copy.pSwapchains)
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        uint32_t n = pti_copy.swapchainCount < pi_copy.swapchainCount ? pti_copy.swapchainCount : pi_copy.swapchainCount;
+        VkSwapchainKHR scs[64];
+        VkPresentTimingInfoEXT tinfos[64];
+        if (n && !tt_probe_read_range(pi_copy.pSwapchains, (size_t)n * sizeof(VkSwapchainKHR), &pst))
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        if (!tt_probe_read_range(pti_copy.pTimingInfos, (size_t)pti_copy.swapchainCount * sizeof(VkPresentTimingInfoEXT), &pst))
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        if (n) memcpy(scs, pi_copy.pSwapchains, (size_t)n * sizeof(VkSwapchainKHR));
+        memcpy(tinfos, pti_copy.pTimingInfos, (size_t)pti_copy.swapchainCount * sizeof(VkPresentTimingInfoEXT));
         bool need_xlate = false;
-        std::vector<VkPresentTimingInfoEXT> tinfos(pti->pTimingInfos, pti->pTimingInfos + pti->swapchainCount);
         for (uint32_t i = 0; i < n; i++) {
             if (!tinfos[i].targetTime) continue;
             if (tinfos[i].flags & VK_PRESENT_TIMING_INFO_PRESENT_AT_RELATIVE_TIME_BIT_EXT) {
                 tt::ScopedLock l(wsi_lock);
-                for (auto &c : wsi_chains) if (c.sc == pi->pSwapchains[i]) { c.saw_rel_target = true; break; }
+                for (auto &c : wsi_chains) if (c.sc == scs[i]) { c.saw_rel_target = true; break; }
                 continue;
             }
             bool is_qpc_dom = false;
             {
                 tt::ScopedLock l(wsi_lock);
                 for (auto &c : wsi_chains) {
-                    if (c.sc == pi->pSwapchains[i]) {
+                    if (c.sc == scs[i]) {
                         is_qpc_dom = c.has_qpc_dom && c.qpc_dom_id == tinfos[i].timeDomainId;
                         break;
                     }
@@ -3645,16 +3669,18 @@ static VkResult local_queue_present(VkQueue q, const VkPresentInfoKHR *pi)
             }
         }
         if (need_xlate) {
-            VkPresentInfoKHR pi_copy = *pi;
+            const void *orig_next = pi_copy.pNext;
             pi_copy.pNext = NULL;
             const void **tail = &pi_copy.pNext;
             std::deque<std::vector<char>> bufs;
-            VkPresentTimingsInfoEXT pti_copy = *pti;
-            pti_copy.pNext = pti->pNext;
-            pti_copy.pTimingInfos = tinfos.data();
+            pti_copy.pTimingInfos = tinfos;
             int k = 0;
-            for (const VkBaseInStructure *x = (const VkBaseInStructure *)pi->pNext; x && k < pti_idx; x = x->pNext, k++)
-                ext_append_cloned_pnext(x, bufs, &tail);
+            for (const VkBaseInStructure *x = (const VkBaseInStructure *)orig_next; x && k < pti_idx; k++) {
+                VkBaseInStructure hdr;
+                if (!tt_probe_read_val(x, &hdr, &pst) || !ext_append_cloned_pnext(x, bufs, &tail))
+                    return VK_ERROR_OUT_OF_HOST_MEMORY;
+                x = hdr.pNext;
+            }
             *tail = &pti_copy;
             vk_nosuspend ns;
             return real_fn(q, &pi_copy);

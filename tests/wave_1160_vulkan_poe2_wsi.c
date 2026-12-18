@@ -670,7 +670,7 @@ int main(int argc, char **argv)
         PFN_vkQueuePresentKHR QueuePresent = (PFN_vkQueuePresentKHR)gdpa(dev, "vkQueuePresentKHR");
         PFN_vkAcquireNextImageKHR AcquireNextImage = (PFN_vkAcquireNextImageKHR)gdpa(dev, "vkAcquireNextImageKHR");
 
-        /* P2-1: NULL pi and huge swapchainCount rejected cleanly without crashing */
+        /* P2-1 + local_queue_present bounds/probing: NULL pi, huge swapchainCount, huge pti->swapchainCount */
         if (QueuePresent) {
             CHECK(QueuePresent(queue, NULL) == VK_ERROR_OUT_OF_HOST_MEMORY, "P2-1 NULL pi should fail cleanly");
             VkPresentInfoKHR bad_pi;
@@ -678,6 +678,26 @@ int main(int argc, char **argv)
             bad_pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
             bad_pi.swapchainCount = 0xFFFFFFFFu;
             CHECK(QueuePresent(queue, &bad_pi) == VK_ERROR_OUT_OF_HOST_MEMORY, "P2-1 huge swapchainCount should fail cleanly");
+
+            VkPresentTimingInfoEXT ti_dummy;
+            memset(&ti_dummy, 0, sizeof ti_dummy);
+            ti_dummy.sType = VK_STRUCTURE_TYPE_PRESENT_TIMING_INFO_EXT;
+            VkPresentTimingsInfoEXT bad_pti;
+            memset(&bad_pti, 0, sizeof bad_pti);
+            bad_pti.sType = VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT;
+            bad_pti.swapchainCount = 0xFFFFFFFFu;
+            bad_pti.pTimingInfos = &ti_dummy;
+            memset(&bad_pi, 0, sizeof bad_pi);
+            bad_pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+            bad_pi.pNext = &bad_pti;
+            bad_pi.swapchainCount = 0;
+            CHECK(QueuePresent(queue, &bad_pi) == VK_ERROR_OUT_OF_HOST_MEMORY, "local_queue_present huge pti->swapchainCount should fail cleanly");
+
+            /* Unmapped pNext in local_queue_present must fail cleanly instead of crashing */
+            memset(&bad_pi, 0, sizeof bad_pi);
+            bad_pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+            bad_pi.pNext = (const void *)(uintptr_t)0x1000;
+            CHECK(QueuePresent(queue, &bad_pi) == VK_ERROR_OUT_OF_HOST_MEMORY, "local_queue_present unmapped pNext should fail cleanly");
         }
 
         WNDCLASSA wc;
