@@ -868,9 +868,9 @@ static WINAPI DWORD tt_WSAWaitForMultipleEvents(DWORD n, const HANDLE *evs, BOOL
 
 int tt_ws2::fill_protocols(const int *want, WSAPROTOCOL_INFOW_ *buf, DWORD *len)
 {
-    static const int list[5][3] = { { AF_INET, SOCK_STREAM, IPPROTO_TCP }, { AF_INET, SOCK_DGRAM, IPPROTO_UDP },
-                                    { AF_INET6, SOCK_STREAM, IPPROTO_TCP }, { AF_INET6, SOCK_DGRAM, IPPROTO_UDP },
-                                    { AF_UNIX, SOCK_STREAM, 0 } };
+    static const int list[TT_WS2_PROTO_COUNT][3] = { { AF_INET, SOCK_STREAM, IPPROTO_TCP }, { AF_INET, SOCK_DGRAM, IPPROTO_UDP },
+                                                     { AF_INET6, SOCK_STREAM, IPPROTO_TCP }, { AF_INET6, SOCK_DGRAM, IPPROTO_UDP },
+                                                     { AF_UNIX, SOCK_STREAM, 0 } };
     if (!len || !user_writable(len, sizeof *len)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     std::vector<int> protos;
     if (want) {
@@ -881,7 +881,7 @@ int tt_ws2::fill_protocols(const int *want, WSAPROTOCOL_INFOW_ *buf, DWORD *len)
             protos.push_back(v);
         }
     }
-    int n = 0; WSAPROTOCOL_INFOW_ tmp[5];
+    int n = 0; WSAPROTOCOL_INFOW_ tmp[TT_WS2_PROTO_COUNT];
     for (auto &l : list) {
         bool ok = !want;
         for (int p : protos) if (p == l[2]) { ok = true; break; }

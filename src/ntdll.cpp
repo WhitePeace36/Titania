@@ -1634,8 +1634,15 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
         set(bi.Access, ts[0]); set(bi.Write, ts[1]);
         if (o->u.file.fd >= 0 && !o->u.file.pipe && !o->u.file.sock) {
             if (futimens(o->u.file.fd, ts) < 0 && errno == EBADF && (ts[0].tv_nsec != UTIME_OMIT || ts[1].tv_nsec != UTIME_OMIT)) {
-                tt::Malloc<char> fp(tt_file_path_dup(o.get()));
-                if (fp) utimensat(AT_FDCWD, fp, ts, AT_SYMLINK_NOFOLLOW);
+                extern bool tt_handle_name(tt_object *o, std::string *out);
+                extern void tt_link_mark_refresh_mtime(const char *path, const struct stat *old_ls);
+                std::string cur;
+                if (tt_handle_name(o.get(), &cur)) {
+                    struct stat old_ls;
+                    bool is_lnk = o->u.file.link == TT_FILE_LINK && !fstat(o->u.file.fd, &old_ls);
+                    if (!utimensat(AT_FDCWD, cur.c_str(), ts, o->u.file.link == TT_FILE_LINK ? AT_SYMLINK_NOFOLLOW : 0) && is_lnk)
+                        tt_link_mark_refresh_mtime(cur.c_str(), &old_ls);
+                }
             }
         } else { tt::Malloc<char> fp(tt_file_path_dup(o.get())); if (fp) utimensat(AT_FDCWD, fp, ts, 0); }
         if (bi.Attributes && o->u.file.fd >= 0 && !o->u.file.pipe && !o->u.file.sock) {

@@ -3532,7 +3532,8 @@ src/pipe.cpp              ^(pipe|wave_1077_tokio_mio_afd_pipe|wave_1143_go_stdli
 src/process.cpp           ^(process|files|wave_1143_go_stdlib_os_root)\b
 src/process_env.cpp       ^(process|files|wave_1143_go_stdlib_os_root)\b
 src/kernel32_ext.cpp      ^(kernelext|files|wave_1032_reparse_symlink_junction|wave_1143_go_stdlib_os_root)\b
-src/ws2_32_ext.cpp        ^(sockets|sockext|afd|wave_1143_go_stdlib_os_root)\b
-src/ws2_32_sock.cpp       ^(sockets|sockext|afd|wave_1143_go_stdlib_os_root)\b
+src/ws2_32_ext.cpp        ^(sockets|sockext|sockasync|sockmsg|afd|wave_1143_go_stdlib_os_root)\b
+src/ws2_32_sock.cpp       ^(sockets|sockext|sockasync|sockmsg|afd|wave_1143_go_stdlib_os_root)\b
+src/ws2_32_ws1.cpp        ^(sockets|sockext|sockasync|sockmsg|afd|wave_1143_go_stdlib_os_root)\b
 src/cmd_exe.cpp           ^(cmdexe|wave_1032_reparse_symlink_junction|wave_1143_go_stdlib_os_root)\b
 src/builtin_programs.cpp  ^(builtinprog|cmdexe|wave_1143_go_stdlib_os_root)\b

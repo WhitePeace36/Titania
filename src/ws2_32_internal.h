@@ -314,6 +314,7 @@ int fail();
 int family_from_win(int f);
 int family_to_win(int f);
 int fault();
+static constexpr int TT_WS2_PROTO_COUNT = 5;
 int fill_protocols(const int *want, WSAPROTOCOL_INFOW_ *buf, DWORD *len);
 void finish(sock_op *op, DWORD status, bool sync);
 int host_getaddrinfo(const char *node, const char *service, const addrinfo *hints, addrinfo **res);

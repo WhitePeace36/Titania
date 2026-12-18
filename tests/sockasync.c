@@ -313,9 +313,9 @@ static void misc(void)
     CloseHandle(ov.hEvent);
     /* the provider catalogue */
     DWORD len = 0;
-    CHECK(WSAEnumProtocolsW(NULL, NULL, &len) == SOCKET_ERROR && WSAGetLastError() == WSAENOBUFS && len == 4 * sizeof(WSAPROTOCOL_INFOW));
-    WSAPROTOCOL_INFOW pi[4];
-    CHECK(WSAEnumProtocolsW(NULL, pi, &len) == 4 && pi[0].iAddressFamily == AF_INET && pi[0].iSocketType == SOCK_STREAM);
+    CHECK(WSAEnumProtocolsW(NULL, NULL, &len) == SOCKET_ERROR && WSAGetLastError() == WSAENOBUFS && len == 5 * sizeof(WSAPROTOCOL_INFOW));
+    WSAPROTOCOL_INFOW pi[5];
+    CHECK(WSAEnumProtocolsW(NULL, pi, &len) == 5 && pi[0].iAddressFamily == AF_INET && pi[0].iSocketType == SOCK_STREAM);
     SOCKET t = socket(AF_INET6, SOCK_DGRAM, 0);
     WSAPROTOCOL_INFOW info; int il = sizeof info;
     CHECK(getsockopt(t, SOL_SOCKET, SO_PROTOCOL_INFOW, (char *)&info, &il) == 0 && info.iAddressFamily == AF_INET6 && info.iProtocol == IPPROTO_UDP);

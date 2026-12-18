@@ -130,7 +130,7 @@ static WINAPI int tt_WSAEnumProtocolsA(int *protos, char *buf, DWORD *len)
 {
     if (!len || !user_writable(len, sizeof *len)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     if (not_started()) return SOCKET_ERROR;
-    WSAPROTOCOL_INFOW_ w[4]; DWORD wl = sizeof w;
+    WSAPROTOCOL_INFOW_ w[TT_WS2_PROTO_COUNT]; DWORD wl = sizeof w;
     int n = fill_protocols(protos, w, &wl);
     if (n < 0) return n;
     DWORD need = (DWORD)(n * WSAPROTOCOL_INFOA_SIZE);
@@ -1565,7 +1565,7 @@ typedef struct { DWORD dwServiceFlags; INT iAddressFamily, iMaxSockAddr, iMinSoc
 static int enum_protocols(const int *protos, void *buf, DWORD *len, bool wide)
 {
     if (!len || !user_writable(len, sizeof *len)) { set_wsa(ERROR_INVALID_PARAMETER_); return SOCKET_ERROR; }
-    WSAPROTOCOL_INFOW_ w[4]; DWORD wl = sizeof w;
+    WSAPROTOCOL_INFOW_ w[TT_WS2_PROTO_COUNT]; DWORD wl = sizeof w;
     int n = fill_protocols(protos, w, &wl);
     if (n < 0) return n;
     DWORD ssize = wide ? 256 * 2 : 256;
@@ -1937,7 +1937,7 @@ int wsh_enum_protocols(const int *protos, void *key, void *buf, DWORD *len)
 {
     (void)key;
     if (!len || !user_writable(len, sizeof *len)) { set_wsa(WSAEFAULT); return -1; }
-    WSAPROTOCOL_INFOW_ all[4]; DWORD al = sizeof all;
+    WSAPROTOCOL_INFOW_ all[TT_WS2_PROTO_COUNT]; DWORD al = sizeof all;
     int n_all = fill_protocols(protos, all, &al);
     if (n_all < 0) return 0;
     int want_af = V6 ? WS_AF_INET6 : AF_INET;

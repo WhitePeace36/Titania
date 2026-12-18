@@ -445,7 +445,7 @@ static void winsock_extras(void)
     CHECK(p_EnumProtocolsA(NULL, NULL, &len) == SOCKET_ERROR && GetLastError() == ERROR_INSUFFICIENT_BUFFER && len >= 2 * sizeof(PROTOINFO));
     char *pb = malloc(len);
     int np = p_EnumProtocolsA(NULL, pb, &len);
-    CHECK(np == 4);
+    CHECK(np == 5);
     PROTOINFO *pi = (PROTOINFO *)pb;
     CHECK(np > 0 && pi[0].iSocketType == SOCK_STREAM && pi[0].iProtocol == IPPROTO_TCP && (pi[0].dwServiceFlags & XP_GUARANTEED_DELIVERY) && !strcmp(pi[0].lpProtocol, "MSAFD Tcpip [TCP/IP]"));
     CHECK(np > 1 && pi[1].iProtocol == IPPROTO_UDP && (pi[1].dwServiceFlags & XP_CONNECTIONLESS));
@@ -552,9 +552,9 @@ static void winsock_extras(void)
     CHECK(WSANtohs(t, 1, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT);
     /* WSAEnumProtocolsA, WSADuplicateSocketA */
     len = 0;
-    CHECK(WSAEnumProtocolsA(NULL, NULL, &len) == SOCKET_ERROR && WSAGetLastError() == WSAENOBUFS && len == 4 * sizeof(WSAPROTOCOL_INFOA));
-    WSAPROTOCOL_INFOA pa[4];
-    CHECK(WSAEnumProtocolsA(NULL, pa, &len) == 4 && pa[2].iAddressFamily == AF_INET6 && !strcmp(pa[0].szProtocol, "MSAFD Tcpip [TCP/IP]"));
+    CHECK(WSAEnumProtocolsA(NULL, NULL, &len) == SOCKET_ERROR && WSAGetLastError() == WSAENOBUFS && len == 5 * sizeof(WSAPROTOCOL_INFOA));
+    WSAPROTOCOL_INFOA pa[5];
+    CHECK(WSAEnumProtocolsA(NULL, pa, &len) == 5 && pa[2].iAddressFamily == AF_INET6 && !strcmp(pa[0].szProtocol, "MSAFD Tcpip [TCP/IP]"));
     WSAPROTOCOL_INFOA dup;
     CHECK(WSADuplicateSocketA(t, GetCurrentProcessId(), &dup) == 0 && dup.iSocketType == SOCK_STREAM && dup.iAddressFamily == AF_INET);
     SOCKET t2 = WSASocketA(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, &dup, 0, 0);

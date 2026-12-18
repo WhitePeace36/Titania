@@ -282,6 +282,7 @@ static NTSTATUS win32_to_file_ntstatus(DWORD err)
     case 109 /* ERROR_BROKEN_PIPE */: return (NTSTATUS)0xC000014B; /* STATUS_PIPE_BROKEN */
     case 123 /* ERROR_INVALID_NAME */: return (NTSTATUS)0xC0000033; /* STATUS_OBJECT_NAME_INVALID */
     case 232 /* ERROR_NO_DATA */: return (NTSTATUS)0xC00000B1;   /* STATUS_PIPE_CLOSING */
+    case 267 /* ERROR_DIRECTORY */: return (NTSTATUS)0xC0000103; /* STATUS_NOT_A_DIRECTORY */
     case 998 /* ERROR_NOACCESS */: return (NTSTATUS)0xC0000005;  /* STATUS_ACCESS_VIOLATION */
     case 1224 /* ERROR_USER_MAPPED_FILE */: return (NTSTATUS)0xC0000243; /* STATUS_USER_MAPPED_SECTION */
     case 1784 /* ERROR_INVALID_USER_BUFFER */: return (NTSTATUS)0xC00000E8; /* STATUS_INVALID_USER_BUFFER */
@@ -543,7 +544,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         return INVALID_HANDLE_VALUE;
     }
     bool fifo_meta = existed && ((S_ISFIFO(st.st_mode) && !rd && !wr && !truncate) || S_ISSOCK(st.st_mode));
-    int fd = open(up, fifo_meta ? (of & ~(O_ACCMODE | O_CREAT)) | O_PATH | O_NOFOLLOW : of, 0644);
+    int fd = open(up, fifo_meta ? (of & ~(O_ACCMODE | O_CREAT)) | O_PATH : of, 0644);
     if (fd < 0 && errno == EACCES && !rd && !wr && !truncate && !(of & O_CREAT)) fd = open(up, (of & ~O_ACCMODE) | O_PATH, 0644);   /* attributes-only access to an unreadable file */
     struct stat ps;   /* (O_PATH | O_NOFOLLOW opens a link swapped in as the link: refused like the ELOOP of any other open) */
     if (fd >= 0 && (of & O_NOFOLLOW) && !fstat(fd, &ps) && S_ISLNK(ps.st_mode)) { close(fd); fd = -1; errno = ELOOP; }
@@ -2297,7 +2298,23 @@ static WINAPI BOOL tt_SetFileTime(HANDLE h, const FILETIME *c, const FILETIME *a
     if (!(o->u.file.access & 0x0100u /* FILE_WRITE_ATTRIBUTES */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     struct timespec ts[2];
     bool any = ft_to_timespec(a, &ts[0]) | ft_to_timespec(w, &ts[1]);
-    if (any && futimens(o->u.file.fd, ts)) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
+    if (any && futimens(o->u.file.fd, ts)) {
+        int e = errno;
+        if (e == EBADF) {
+            std::string cur;
+            struct stat old_ls;
+            bool is_lnk = o->u.file.link == TT_FILE_LINK && !fstat(o->u.file.fd, &old_ls);
+            if (tt_handle_name(o.get(), &cur)) {
+                if (!utimensat(AT_FDCWD, cur.c_str(), ts, o->u.file.link == TT_FILE_LINK ? AT_SYMLINK_NOFOLLOW : 0)) {
+                    if (is_lnk) tt_link_mark_refresh_mtime(cur.c_str(), &old_ls);
+                    return TRUE;
+                }
+                e = errno;
+            }
+        }
+        tt_set_last_error(tt_errno_to_win(e));
+        return FALSE;
+    }
     return TRUE;
 }
 static __attribute__((noinline)) WINAPI BOOL get_finfo_ex_via_nt(void *fn, HANDLE h, int cls, void *buf, DWORD size)

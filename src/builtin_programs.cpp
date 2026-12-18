@@ -375,29 +375,35 @@ static int tt_mountvol_main(void)
             DWORD nw = 0; wf(out, s.data(), (DWORD)s.size(), &nw, nullptr);
         }
     };
-    std::vector<std::string> args;
+    std::vector<std::u16string> args;
     const WCHAR *p = gcl ? gcl() : nullptr;
     while (p && *p) {
         while (*p == ' ' || *p == '\t') p++;
         if (!*p) break;
-        std::string a;
-        if (*p == '"') { p++; while (*p && *p != '"') a.push_back((char)(*p++ & 0xFF)); if (*p == '"') p++; }
-        else { while (*p && *p != ' ' && *p != '\t') a.push_back((char)(*p++ & 0xFF)); }
+        std::u16string a;
+        if (*p == '"') { p++; while (*p && *p != '"') a.push_back((char16_t)*p++); if (*p == '"') p++; }
+        else { while (*p && *p != ' ' && *p != '\t') a.push_back((char16_t)*p++); }
         args.push_back(std::move(a));
     }
-    if (args.size() >= 3 && !strcasecmp(args[2].c_str(), "/L")) {
-        std::string mp = args[1];
-        if (!mp.empty() && mp.back() != '\\' && mp.back() != '/') mp.push_back('\\');
-        WCHAR *wm = tt_u2w(mp.c_str(), -1), vbuf[128] = {};
-        BOOL ok = gvn && wm && gvn(wm, vbuf, 128);
-        free(wm);
+    auto eq_ci = [](const std::u16string &s, const char *lit) {
+        size_t i = 0;
+        for (; lit[i]; i++) {
+            if (i >= s.size() || s[i] > 0x7Fu || tolower((unsigned char)s[i]) != tolower((unsigned char)lit[i])) return false;
+        }
+        return i == s.size();
+    };
+    if (args.size() >= 3 && eq_ci(args[2], "/L")) {
+        std::u16string mp = args[1];
+        if (!mp.empty() && mp.back() != u'\\' && mp.back() != u'/') mp.push_back(u'\\');
+        WCHAR vbuf[128] = {};
+        BOOL ok = gvn && gvn((const WCHAR *)mp.c_str(), vbuf, 128);
         if (!ok) { write_str("The system cannot find the file specified.\r\n"); return 1; }
         tt::U8 vu(vbuf);
         write_str(std::string("    ") + (vu.c_str() ? vu.c_str() : "") + "\r\n");
         return 0;
     }
     write_str("Creates, deletes, or lists a volume mount point.\r\n\r\nMOUNTVOL [drive:]path VolumeName\r\nMOUNTVOL [drive:]path /L\r\n");
-    return args.size() <= 1 || (args.size() >= 2 && !strcmp(args[1].c_str(), "/?")) ? 0 : 1;
+    return args.size() <= 1 || (args.size() >= 2 && eq_ci(args[1], "/?")) ? 0 : 1;
 }
 struct Program { const char *name; int (*entry)(void); };
 const Program programs[] = { { "msiexec", tt_msiexec_main }, { "netsh", tt_netsh_main }, { "hostopen", tt_hostopen_main }, { "OpenWith", tt_hostopen_main }, { "regsvr32", tt_regsvr32_main },

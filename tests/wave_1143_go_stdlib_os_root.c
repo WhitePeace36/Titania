@@ -436,6 +436,33 @@ static void test_trailing_slash_junction_and_symlink_attrs(const WCHAR *base)
     if (hja != INVALID_HANDLE_VALUE) CloseHandle(hja);
     CHECK(GetFileAttributesW(absent) == INVALID_FILE_ATTRIBUTES, "dangling junction created target file");
 
+    /* FileBasicInfo updating BOTH LastWriteTime and FileAttributes on a junction must preserve IO_REPARSE_TAG_MOUNT_POINT */
+    WCHAR jdir[MAX_PATH + 64];
+    swprintf(jdir, MAX_PATH + 64, L"%ls\\junc_to_dir", base);
+    CHECK(make_junction_win(jdir, dirp), "make_junction to dir failed (%lu)", GetLastError());
+    HANDLE hjd = CreateFileW(jdir, FILE_WRITE_ATTRIBUTES | FILE_READ_ATTRIBUTES, 7, NULL, OPEN_EXISTING,
+                             FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    CHECK(hjd != INVALID_HANDLE_VALUE, "open junc_to_dir failed (%lu)", GetLastError());
+    if (hjd != INVALID_HANDLE_VALUE) {
+        FILE_BASIC_INFO fbi;
+        memset(&fbi, 0, sizeof fbi);
+        fbi.LastWriteTime.QuadPart = 133000000000000000LL;
+        fbi.FileAttributes = FILE_ATTRIBUTE_READONLY;
+        CHECK(SetFileInformationByHandle(hjd, FileBasicInfo, &fbi, sizeof fbi),
+              "SetFileInformationByHandle(junc_to_dir, time+RO) failed (%lu)", GetLastError());
+        FILE_ATTRIBUTE_TAG_INFO ati;
+        memset(&ati, 0, sizeof ati);
+        CHECK(GetFileInformationByHandleEx(hjd, FileAttributeTagInfo, &ati, sizeof ati),
+              "FileAttributeTagInfo(junc_to_dir) failed (%lu)", GetLastError());
+        CHECK(ati.ReparseTag == IO_REPARSE_TAG_MOUNT_POINT && (ati.FileAttributes & FILE_ATTRIBUTE_READONLY),
+              "junc_to_dir after time+attr: tag=%#lx attrs=%#lx", ati.ReparseTag, ati.FileAttributes);
+        memset(&fbi, 0, sizeof fbi);
+        fbi.FileAttributes = FILE_ATTRIBUTE_NORMAL;
+        SetFileInformationByHandle(hjd, FileBasicInfo, &fbi, sizeof fbi);
+        CloseHandle(hjd);
+    }
+    RemoveDirectoryW(jdir);
+
     RemoveDirectoryW(jabs);
     RemoveDirectoryW(jfile);
     DeleteFileW(dang);
@@ -460,6 +487,19 @@ static void test_af_unix_reparse_and_catalog(const WCHAR *base)
     }
     free(protos);
     CHECK(has_unix, "WSAEnumProtocolsW missing AF_UNIX SOCK_STREAM (n=%d)", n);
+
+    DWORD lena = 0;
+    WSAEnumProtocolsA(NULL, NULL, &lena);
+    CHECK(lena >= sizeof(WSAPROTOCOL_INFOA), "WSAEnumProtocolsA size=%lu", lena);
+    WSAPROTOCOL_INFOA *protosa = (WSAPROTOCOL_INFOA *)malloc(lena);
+    int na = protosa ? WSAEnumProtocolsA(NULL, protosa, &lena) : -1;
+    int has_unix_a = 0;
+    for (int i = 0; i < na; i++) {
+        if (protosa[i].iAddressFamily == AF_UNIX && protosa[i].iSocketType == SOCK_STREAM && protosa[i].iProtocol == 0)
+            has_unix_a = 1;
+    }
+    free(protosa);
+    CHECK(na == n && has_unix_a, "WSAEnumProtocolsA missing AF_UNIX SOCK_STREAM (na=%d n=%d)", na, n);
 
     WCHAR spathw[MAX_PATH + 64];
     swprintf(spathw, MAX_PATH + 64, L"%ls\\test.sock", base);
@@ -493,6 +533,25 @@ static void test_af_unix_reparse_and_catalog(const WCHAR *base)
         CHECK(hd == INVALID_HANDLE_VALUE && GetLastError() == ERROR_CANT_ACCESS_FILE,
               "CreateFileW(AF_UNIX, GENERIC_READ) h=%p err=%lu (want 1920)", (void *)hd, GetLastError());
         if (hd != INVALID_HANDLE_VALUE) CloseHandle(hd);
+
+        /* Symlink pointing to AF_UNIX socket opened without FILE_FLAG_OPEN_REPARSE_POINT follows to the socket */
+        WCHAR slnk[MAX_PATH + 64];
+        swprintf(slnk, MAX_PATH + 64, L"%ls\\sock_lnk", base);
+        CHECK(CreateSymbolicLinkW(slnk, spathw, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE),
+              "CreateSymbolicLinkW(sock_lnk) failed (%lu)", GetLastError());
+        HANDLE hsl = CreateFileW(slnk, 0, 7, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+        CHECK(hsl != INVALID_HANDLE_VALUE, "CreateFileW(sock_lnk, follow) failed (%lu)", GetLastError());
+        if (hsl != INVALID_HANDLE_VALUE) {
+            FILE_ATTRIBUTE_TAG_INFO ati;
+            memset(&ati, 0, sizeof ati);
+            CHECK(GetFileInformationByHandleEx(hsl, FileAttributeTagInfo, &ati, sizeof ati),
+                  "FileAttributeTagInfo(sock_lnk, follow) failed (%lu)", GetLastError());
+            CHECK(ati.ReparseTag == IO_REPARSE_TAG_AF_UNIX,
+                  "sock_lnk follow ReparseTag=%#lx (want %#lx)", ati.ReparseTag, (unsigned long)IO_REPARSE_TAG_AF_UNIX);
+            CloseHandle(hsl);
+        }
+        DeleteFileW(slnk);
+
         closesocket(s);
         CHECK(DeleteFileW(spathw), "DeleteFileW(AF_UNIX) failed (%lu)", GetLastError());
     }
@@ -613,6 +672,38 @@ static void test_symlink_relativity_and_cwd(const WCHAR *base)
     CHECK(set_symlink_reparse(s2, L"\\foo", L"\\foo", 1, FALSE), "FSCTL_SET_REPARSE_POINT(\\foo, REL) failed (%lu)", GetLastError());
     check_symlink_rdb(s1, 1, L"\\foo");
     check_symlink_rdb(s2, 1, L"\\foo");
+
+    /* Updating LastWriteTime + FileAttributes on symlink preserves rtarget xattr */
+    HANDLE hs1 = CreateFileW(s1, FILE_WRITE_ATTRIBUTES | FILE_READ_ATTRIBUTES, 7, NULL, OPEN_EXISTING,
+                             FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    CHECK(hs1 != INVALID_HANDLE_VALUE, "open rel_root_os for time+attr failed (%lu)", GetLastError());
+    if (hs1 != INVALID_HANDLE_VALUE) {
+        FILE_BASIC_INFO fbi;
+        memset(&fbi, 0, sizeof fbi);
+        fbi.LastWriteTime.QuadPart = 133000000000000000LL;
+        fbi.FileAttributes = FILE_ATTRIBUTE_READONLY;
+        CHECK(SetFileInformationByHandle(hs1, FileBasicInfo, &fbi, sizeof fbi), "SetFileInformationByHandle(s1) failed");
+        CloseHandle(hs1);
+        check_symlink_rdb(s1, 1, L"\\foo");
+        SetFileAttributesW(s1, FILE_ATTRIBUTE_NORMAL);
+    }
+
+    /* \\?\Volume{GUID} without trailing backslash resolves target AND preserves \??\Volume{GUID} */
+    WCHAR vol[128] = { 0 };
+    if (GetVolumeNameForVolumeMountPointW(L"C:\\", vol, 128) && wcslen(vol) == 49 && vol[48] == L'\\') {
+        vol[48] = 0;   /* strip trailing '\' -> \\?\Volume{GUID} */
+        WCHAR svol[MAX_PATH + 64], want_nt[128], svol_win[MAX_PATH + 80];
+        swprintf(svol, MAX_PATH + 64, L"%ls\\linkvol_notrail", base);
+        swprintf(want_nt, 128, L"\\??\\%ls", vol + 4);
+        CHECK(CreateSymbolicLinkW(svol, vol, SYMBOLIC_LINK_FLAG_DIRECTORY | SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE),
+              "CreateSymbolicLinkW(Volume no-trail) failed (%lu)", GetLastError());
+        check_symlink_rdb(svol, 0, want_nt);
+        swprintf(svol_win, MAX_PATH + 80, L"%ls\\Windows", svol);
+        DWORD va = GetFileAttributesW(svol_win);
+        CHECK(va != INVALID_FILE_ATTRIBUTES && (va & FILE_ATTRIBUTE_DIRECTORY),
+              "follow Volume no-trail symlink to Windows attrs=%#lx", va);
+        RemoveDirectoryW(svol);
+    }
 
     CHECK(CreateSymbolicLinkW(s3, L"\\\\?\\foo", SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE), "CreateSymbolicLinkW(\\\\?\\foo) failed (%lu)", GetLastError());
     CHECK(set_symlink_reparse(s4, L"\\??\\foo", L"\\\\?\\foo", 0, FALSE), "FSCTL_SET_REPARSE_POINT(\\??\\foo) failed (%lu)", GetLastError());

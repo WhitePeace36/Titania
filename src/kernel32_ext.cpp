@@ -393,6 +393,10 @@ static WINAPI BOOLEAN tt_CreateSymbolicLinkW(const WCHAR *link, const WCHAR *tar
             if (!is_vol) {
                 t = strdup((std::string(".tt-nt-target/") + rest).c_str());
                 free(tu); tu = nullptr;
+            } else if (!rest[44]) {
+                std::string vp = std::string(tu) + "\\";
+                t = tt_win_to_unix(vp.c_str());
+                free(tu); tu = nullptr;
             }
         }
     }

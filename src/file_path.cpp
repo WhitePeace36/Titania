@@ -492,9 +492,11 @@ static WINAPI BOOL u8_SetFileAttributes(LPCSTR p, DWORD a)
     struct stat st;
     if (lstat(u, &st)) { tt_set_last_error(name_error(p, tt_path_error(u, errno))); free(u); return FALSE; }
     if (S_ISLNK(st.st_mode)) {
-        /* Windows SetFileAttributes acts on the reparse point itself (including dangling links and dir links with trailing slash). */
+        /* Windows SetFileAttributes acts on the reparse point itself (including dangling links and dir links with trailing slash),
+         * while unmarked host file symlinks (TT_LINK_FILE) stay regular files matching tt_link_reparse. */
         struct stat ts;
-        if (tt_link_kind(u, &ts, nullptr) != TT_LINK_PLAIN) {
+        int lk = tt_link_kind(u, &ts, nullptr);
+        if (lk == TT_LINK_DIR || lk == TT_LINK_DANGLING || (lk != TT_LINK_PLAIN && lk != TT_LINK_NONE && tt_link_mark_get(u, &st, nullptr))) {
             bool ok = tt_link_attrs_set(u, &st, a);
             free(u);
             if (!ok) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
@@ -1645,6 +1647,37 @@ bool tt_link_rtarget_get(const char *path, const struct stat *ls, uint32_t *flag
     if (sub) sub->assign((const char *)buf.data() + sizeof h, h.sub_len);
     if (print) print->assign((const char *)buf.data() + sizeof h + h.sub_len, h.print_len);
     return true;
+}
+/* after utimensat(..., AT_SYMLINK_NOFOLLOW) changes a link's mtime, re-key its reparse/rtarget xattrs to the new mtime */
+void tt_link_mark_refresh_mtime(const char *path, const struct stat *old_ls)
+{
+    if (!path || !old_ls || !S_ISLNK(old_ls->st_mode)) return;
+    struct stat cur_ls;
+    if (lstat(path, &cur_ls) || !S_ISLNK(cur_ls.st_mode) || cur_ls.st_ino != old_ls->st_ino) return;
+    int64_t old_ns = mtime_ns(old_ls), new_ns = mtime_ns(&cur_ls);
+    if (old_ns == new_ns) return;
+    char name[64];
+    std::string parent = mark_key(path, &cur_ls, name, sizeof name);
+    link_mark m;
+    if (getxattr(parent.c_str(), name, &m, sizeof m) == (ssize_t)sizeof m && m.mtime_ns == old_ns &&
+        (m.tag == TT_REPARSE_TAG_SYMLINK || m.tag == TAG_MOUNT_POINT)) {
+        m.mtime_ns = new_ns;
+        setxattr(parent.c_str(), name, &m, sizeof m, 0);
+    }
+    char rname[64];
+    mark_key(path, &cur_ls, rname, sizeof rname, RTARGET_PREFIX);
+    ssize_t n = getxattr(parent.c_str(), rname, nullptr, 0);
+    if (n >= (ssize_t)sizeof(rtarget_hdr) && n <= 65536) {
+        std::vector<uint8_t> buf((size_t)n);
+        if (getxattr(parent.c_str(), rname, buf.data(), buf.size()) == n) {
+            rtarget_hdr h; memcpy(&h, buf.data(), sizeof h);
+            if (h.mtime_ns == old_ns && sizeof h + h.sub_len + h.print_len == (size_t)n) {
+                h.mtime_ns = new_ns;
+                memcpy(buf.data(), &h, sizeof h);
+                setxattr(parent.c_str(), rname, buf.data(), buf.size(), 0);
+            }
+        }
+    }
 }
 /* the link at path (ls: its lstat, NULL to lstat path) goes: its mark too */
 void tt_link_mark_drop(const char *path, const struct stat *ls)
