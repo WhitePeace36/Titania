@@ -181,8 +181,8 @@ static void test_winsta(void)
         ULONG buflen = sizeof(lanbuf);
         SetLastError(0);
         BOOLEAN lr = ((pLanW)GetProcAddress(m, "WinStationGetLanAdapterNameW"))(srv, 0, sizeof(lanbuf), lanbuf, &buflen, 0);
-        CHECK(!lr && GetLastError() == ERROR_NOT_SUPPORTED && lanbuf[0] == L'A' && buflen == sizeof(lanbuf),
-              "M4 WinStationGetLanAdapterNameW 6-arg ABI & preserves args");
+        CHECK(!lr && GetLastError() == ERROR_NOT_SUPPORTED && lanbuf[0] == L'A' && buflen == 0,
+              "M4 WinStationGetLanAdapterNameW 6-arg ABI & zeros out-len without clobbering arg 4");
     }
 
     /* L2: WinStationEnumerate_IndexedW splits size check (ERROR_INSUFFICIENT_BUFFER) vs unwritable (ERROR_INVALID_PARAMETER) */
@@ -334,7 +334,8 @@ static void test_cldapi(void)
     fd.dwReserved0 = 0x9000001Au;
     CHECK(((pStateFind)GetProcAddress(m, "CfGetPlaceholderStateFromFindData"))(&fd) == 1, "CfGetPlaceholderStateFromFindData");
     CHECK(((pDisconn)GetProcAddress(m, "CfDisconnectSyncRoot"))(0) == E_INVALIDARG, "CfDisconnectSyncRoot i386 64-bit arg");
-    CHECK(((pProg)GetProcAddress(m, "CfReportProviderProgress"))(1, 2, 100, 50) == E_INVALIDARG, "CfReportProviderProgress i386 4x64-bit args");
+    CHECK(((pProg)GetProcAddress(m, "CfReportProviderProgress"))(1, 2, 100, 50) == (HRESULT)0x8007017Cu, "CfReportProviderProgress i386 4x64-bit args (unknown conn -> ERROR_CLOUD_FILE_INVALID_REQUEST)");
+    CHECK(((pProg)GetProcAddress(m, "CfReportProviderProgress"))(0, 2, 100, 50) == E_INVALIDARG, "CfReportProviderProgress i386 4x64-bit args (conn=0 -> E_INVALIDARG)");
 
     /* L1 & L7: CfGetCorrelationVector/CfSetCorrelationVector 130-byte probe & CfConnectSyncRoot unwritable conn_key */
     {
