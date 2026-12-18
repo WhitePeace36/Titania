@@ -347,7 +347,7 @@ static void d1_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
     (void)d;
     switch (op) {
     case 0: { /* ntdll RtlCheckForOrphanedCriticalSections + Rtl*MemoryStream* */
-        BYTE ms[64];
+        uint64_t ms[8];
         ULARGE_INTEGER u;
         HRESULT h1, h2, h3, h4, h5;
         uint32_t sub = a % 3u;
@@ -894,7 +894,7 @@ static void d2_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
             else if (sub == 2u) rc = p_DnsValidateServerStatus(&sa, L"example.com", NULL);
             else if (sub == 3u) rc = p_DnsValidateServerStatus(&sa, L"example.com", &st); /* 0.0.0.0 */
             else if (sub == 4u) {
-                sa.sin_addr.s_addr = 0x010000E0u; /* 224.0.0.1 network byte order */
+                sa.sin_addr.s_addr = 0xFFFFFFFFu; /* INADDR_BROADCAST (rejected without network I/O) */
                 rc = p_DnsValidateServerStatus(&sa, L"example.com", &st);
             } else {
                 sa.sin_addr.s_addr = 0x0100007Fu; /* 127.0.0.1 network byte order */
@@ -1769,6 +1769,7 @@ static void    (WINAPI *p_tree_size_ndr)(void *, PRPC_MESSAGE, char *, unsigned 
 
 static struct {
     int sym_ok;
+    DWORD pdh_vb_cnt;
     SW98_WINDBG_APIS wdbg_apis;
     WCHAR ese_dir[MAX_PATH];
     WCHAR ese_bkp[MAX_PATH];
@@ -1815,10 +1816,9 @@ static void d4_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
     case 2: { /* pdh PdhVb* */
         uint32_t m = a % 3u;
         if (m == 0u) {
-            DWORD cnt = 0, n0 = 0, n1 = 0, noob = 0;
+            DWORD cnt = D4.pdh_vb_cnt, n0 = 0, n1 = 0, noob = 0;
             char pbuf[256];
             if (!p_PdhVbCreateCounterPathList || !p_PdhVbGetCounterPathFromList) { snprintf(v, vn, "pdh_vbl:noexp"); break; }
-            cnt = p_PdhVbCreateCounterPathList(400, 0);
             n0 = p_PdhVbGetCounterPathFromList(0, pbuf, sizeof(pbuf));
             n1 = (cnt > 0) ? p_PdhVbGetCounterPathFromList(1, pbuf, sizeof(pbuf)) : 0;
             noob = p_PdhVbGetCounterPathFromList(cnt + 5, pbuf, sizeof(pbuf));
@@ -2141,6 +2141,9 @@ static void fuzz_s98_rpc_dbg_esent_pdh(void)
     LOAD(mrpc, tree_size_ndr);
 
     if (p_SymInitialize && p_SymInitialize(GetCurrentProcess(), NULL, FALSE)) D4.sym_ok = 1;
+    GUARD_TRY
+    if (p_PdhVbCreateCounterPathList) D4.pdh_vb_cnt = p_PdhVbCreateCounterPathList(100 /* PERF_DETAIL_NOVICE */, 0);
+    GUARD_END
 
     tmp_pathW(D4.ese_dir, MAX_PATH, L"sw98_ese_run");
     tmp_pathW(D4.ese_bkp, MAX_PATH, L"sw98_ese_bkp");
