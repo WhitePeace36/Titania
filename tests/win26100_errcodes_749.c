@@ -16,6 +16,21 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <setjmp.h>
+
+static volatile LONG g_749_av_armed = 0;
+static volatile DWORD g_749_av_code = 0;
+static DWORD g_749_tid = 0;
+static jmp_buf g_749_jb;
+
+static LONG CALLBACK w749_veh(EXCEPTION_POINTERS *ep)
+{
+    if (!g_749_av_armed || GetCurrentThreadId() != g_749_tid) return EXCEPTION_CONTINUE_SEARCH;
+    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
+    g_749_av_armed = 0;
+    g_749_av_code = ep->ExceptionRecord->ExceptionCode;
+    longjmp(g_749_jb, 1);
+}
 
 static void *gpa(HMODULE m, const char *s) { return (void *)GetProcAddress(m, s); }
 
@@ -650,7 +665,12 @@ static void test_group3_crypto_security(void)
                   "WintrustRemoveActionID(NULL) err=%lu", (unsigned long)GetLastError());
         }
         if (pSoft) {
-            CHECK(pSoft(NULL) == HR_INVALIDARG, "SoftpubInitialize(NULL)");
+            g_749_tid = GetCurrentThreadId();
+            PVOID veh749 = AddVectoredExceptionHandler(1, w749_veh);
+            g_749_av_code = 0;
+            if (setjmp(g_749_jb) == 0) { g_749_av_armed = 1; (void)pSoft(NULL); g_749_av_armed = 0; }
+            if (veh749) RemoveVectoredExceptionHandler(veh749);
+            CHECK(g_749_av_code == EXCEPTION_ACCESS_VIOLATION, "SoftpubInitialize(NULL) -> AV");
             PROV_DATA_749 pd;
             memset(&pd, 0, sizeof(pd));
             pd.cbStruct = sizeof(pd);

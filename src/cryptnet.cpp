@@ -7,6 +7,8 @@
  */
 #include "crypt_int.h"
 #include "http.h"
+
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 #include <cstring>
 #include <dirent.h>
 #include <errno.h>
@@ -742,21 +744,34 @@ BOOL retrieve_object_by_url_impl(const WCHAR *pszUrl, const char *pszObjectOid, 
 
 } // namespace
 
+static void raise_av(ULONG_PTR is_write, const void *addr)
+{
+    ULONG_PTR info[2] = { is_write, (ULONG_PTR)addr };
+    tt_RaiseException(0xC0000005u, 0, 2, info);
+}
+
 static WINAPI BOOL tt_CryptGetObjectUrl(const char *pszUrlOid, void *pvPara, DWORD dwFlags,
                                         CRYPT_URL_ARRAY_ *pUrlArray, DWORD *pcbUrlArray,
                                         CRYPT_URL_INFO_ *pUrlInfo, DWORD *pcbUrlInfo, void *pvReserved)
 {
     (void)pvReserved;
-    if (!pvPara || !pcbUrlArray || !tt_mem_readable(pcbUrlArray, sizeof *pcbUrlArray) ||
-        (pcbUrlInfo && !tt_mem_readable(pcbUrlInfo, sizeof *pcbUrlInfo)))
+    uintptr_t oid_id = (uintptr_t)pszUrlOid;
+    switch (oid_id) {
+    case 1: case 2: case 3: case 4: case 5: case 6: case 7: case 9: case 10: case 11: case 13:
+        break;
+    default:
+        return fail(ERROR_FILE_NOT_FOUND_);
+    }
+    if (!pvPara) {
+        raise_av(0, nullptr);
         return fail(ERROR_INVALID_PARAMETER);
+    }
     if (dwFlags && !(dwFlags & CRYPT_GET_URL_FROM_EXTENSION_)) {
         if (!(dwFlags & CRYPT_GET_URL_FROM_PROPERTY_)) return fail(E_NOT_FOUND);
         return fail(E_NOT_FOUND);
     }
 
     UrlCollection col;
-    uintptr_t oid_id = (uintptr_t)pszUrlOid;
     switch (oid_id) {
     case 1: /* URL_OID_CERTIFICATE_ISSUER */
         collect_cert_aia((const CERT_CONTEXT *)pvPara, NID_ad_ca_issuers, col);
@@ -796,6 +811,9 @@ static WINAPI BOOL tt_CryptGetObjectUrl(const char *pszUrlOid, void *pvPara, DWO
     }
 
     if (col.urls.empty()) return fail(E_NOT_FOUND);
+    if (!pcbUrlArray || !tt_mem_writable(pcbUrlArray, sizeof *pcbUrlArray) ||
+        (pcbUrlInfo && !tt_mem_writable(pcbUrlInfo, sizeof *pcbUrlInfo)))
+        return fail(ERROR_INVALID_PARAMETER);
 
     auto build_arr = [&](packer &pk) -> size_t {
         CRYPT_URL_ARRAY_ *arr = pk.alloc<CRYPT_URL_ARRAY_>();
@@ -1015,17 +1033,23 @@ static WINAPI BOOL tt_CertDllVerifyRevocation(DWORD dwEncodingType, DWORD dwRevT
                                               DWORD dwFlags, CERT_REVOCATION_PARA_ *pRevPara, CERT_REVOCATION_STATUS_ *pRevStatus)
 {
     (void)dwEncodingType;
-    if (!pRevStatus || !tt_mem_readable(pRevStatus, offsetof(CERT_REVOCATION_STATUS_, fHasFreshnessTime)) ||
-        pRevStatus->cbSize < offsetof(CERT_REVOCATION_STATUS_, fHasFreshnessTime))
+    if (!pRevStatus || !tt_mem_writable(pRevStatus, offsetof(CERT_REVOCATION_STATUS_, fHasFreshnessTime))) {
+        raise_av(0, pRevStatus);
+        return fail(ERROR_INVALID_PARAMETER);
+    }
+    if (pRevStatus->cbSize < offsetof(CERT_REVOCATION_STATUS_, fHasFreshnessTime))
         return fail(ERROR_INVALID_PARAMETER);
     pRevStatus->dwIndex = 0;
     pRevStatus->dwError = 0;
     pRevStatus->dwReason = 0;
+    if (cContext == 0) {
+        pRevStatus->dwError = E_INVALIDARG_;
+        return fail(E_INVALIDARG_);
+    }
     if (dwRevType != 1 /* CERT_CONTEXT_REVOCATION_TYPE */) {
         pRevStatus->dwError = E_NO_REVOCATION_CHECK;
         return fail(E_NO_REVOCATION_CHECK);
     }
-    if (cContext == 0) return TRUE;
     size_t ctx_bytes = 0;
     if (!rgpvContext || cContext > 65536u || !tt::checked_mul((size_t)cContext, sizeof(void *), &ctx_bytes) ||
         !tt_mem_readable(rgpvContext, ctx_bytes))
@@ -1224,10 +1248,21 @@ static WINAPI void tt_CryptnetWlxLogoffEvent(void *pInfo)
     closedir(dp);
 }
 
-static WINAPI BOOL tt_I_CryptNetEnumUrlCacheEntry(DWORD dwFlags, void *pfnEnumCallback, void *pvArg, void *pvReserved)
+static WINAPI BOOL tt_I_CryptNetEnumUrlCacheEntry(DWORD dwFlags, const WCHAR *pwszScheme,
+                                                   void *pfnEnumCallback, void *pvArg)
 {
-    (void)dwFlags; (void)pvArg; (void)pvReserved;
-    if (!pfnEnumCallback || !tt_mem_readable(pfnEnumCallback, 1)) return fail(ERROR_INVALID_PARAMETER);
+    (void)dwFlags; (void)pvArg;
+    if (pwszScheme) {
+        size_t n = 0;
+        if (!tt_safe_wcsnlen(pwszScheme, 4096, &n)) {
+            raise_av(0, pwszScheme);
+            return fail(ERROR_INVALID_PARAMETER);
+        }
+    }
+    if (!pfnEnumCallback || !tt_mem_readable(pfnEnumCallback, 1)) {
+        raise_av(0, pfnEnumCallback);
+        return fail(ERROR_INVALID_PARAMETER);
+    }
     return TRUE;
 }
 
@@ -1286,40 +1321,35 @@ static WINAPI BOOL tt_I_CryptNetIsConnected(void)
 static WINAPI LONG tt_DllRegisterServer(void) { return 0; }
 static WINAPI LONG tt_DllUnregisterServer(void) { return 0; }
 
-static WINAPI BOOL tt_I_CryptConvertIriToAsciiOrUnicode(BOOL fToAscii, const WCHAR *pwszInput, DWORD cchInput,
-                                                        WCHAR *pwszOutput, DWORD *pcchOutput)
+static WINAPI BOOL tt_I_CryptConvertIriToAsciiOrUnicodeWithFlags(DWORD dwFlags, BOOL fToUnicode,
+                                                                 const WCHAR *pwszInput, WCHAR **ppwszOutput)
 {
-    (void)fToAscii;
-    if (!pwszInput || !pcchOutput || !tt_mem_writable(pcchOutput, sizeof(DWORD)))
+    (void)dwFlags; (void)fToUnicode;
+    if (!ppwszOutput || !tt_mem_writable(ppwszOutput, sizeof *ppwszOutput)) {
+        raise_av(1, ppwszOutput);
         return fail(ERROR_INVALID_PARAMETER);
-    size_t len = cchInput;
-    if (len == 0) {
-        if (!tt_safe_wcsnlen(pwszInput, 32768, &len)) return fail(ERROR_INVALID_PARAMETER);
-    } else {
-        size_t bytes = 0;
-        if (!tt::checked_mul(len, sizeof(WCHAR), &bytes) || !tt_mem_readable(pwszInput, bytes))
-            return fail(ERROR_INVALID_PARAMETER);
     }
-    DWORD need = (DWORD)(len + 1);
-    if (!pwszOutput || *pcchOutput < need) {
-        *pcchOutput = need;
-        return fail(ERROR_MORE_DATA);
-    }
-    size_t obytes = 0;
-    if (!tt::checked_mul((size_t)need, sizeof(WCHAR), &obytes) || !tt_mem_writable(pwszOutput, obytes))
+    *ppwszOutput = nullptr;
+    if (!pwszInput) return fail(ERROR_INVALID_PARAMETER);
+    size_t len = 0;
+    if (!tt_safe_wcsnlen(pwszInput, 32768, &len)) {
+        raise_av(0, pwszInput);
         return fail(ERROR_INVALID_PARAMETER);
-    if (len) memcpy(pwszOutput, pwszInput, len * sizeof(WCHAR));
-    pwszOutput[len] = 0;
-    *pcchOutput = need;
+    }
+    typedef void *(WINAPI *lalloc_t)(UINT, SIZE_T);
+    auto lalloc = (lalloc_t)tt_builtin_lookup("kernel32", "LocalAlloc");
+    if (!lalloc) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    WCHAR *out = (WCHAR *)lalloc(0x0040u /* LPTR */, (len + 1u) * sizeof(WCHAR));
+    if (!out) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    if (len) memcpy(out, pwszInput, len * sizeof(WCHAR));
+    out[len] = 0;
+    *ppwszOutput = out;
     return TRUE;
 }
 
-static WINAPI BOOL tt_I_CryptConvertIriToAsciiOrUnicodeWithFlags(DWORD dwFlags, BOOL fToAscii,
-                                                                 const WCHAR *pwszInput, DWORD cchInput,
-                                                                 WCHAR *pwszOutput, DWORD *pcchOutput)
+static WINAPI BOOL tt_I_CryptConvertIriToAsciiOrUnicode(BOOL fToUnicode, const WCHAR *pwszInput, WCHAR **ppwszOutput)
 {
-    (void)dwFlags;
-    return tt_I_CryptConvertIriToAsciiOrUnicode(fToAscii, pwszInput, cchInput, pwszOutput, pcchOutput);
+    return tt_I_CryptConvertIriToAsciiOrUnicodeWithFlags(0, fToUnicode, pwszInput, ppwszOutput);
 }
 
 static WINAPI BOOL tt_I_CryptNetAutoFlush(void)

@@ -17,6 +17,27 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <setjmp.h>
+
+static volatile LONG g_s521_av_armed = 0;
+static volatile DWORD g_s521_av_code = 0;
+static DWORD g_s521_tid = 0;
+static jmp_buf g_s521_jb;
+
+static LONG CALLBACK s521_veh(EXCEPTION_POINTERS *ep)
+{
+    if (!g_s521_av_armed || GetCurrentThreadId() != g_s521_tid) return EXCEPTION_CONTINUE_SEARCH;
+    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
+    g_s521_av_armed = 0;
+    g_s521_av_code = ep->ExceptionRecord->ExceptionCode;
+    longjmp(g_s521_jb, 1);
+}
+
+#define EXPECT_AV_521(expr, msg) do { \
+    g_s521_av_code = 0; \
+    if (setjmp(g_s521_jb) == 0) { g_s521_av_armed = 1; (void)(expr); g_s521_av_armed = 0; } \
+    CHECK(g_s521_av_code == EXCEPTION_ACCESS_VIOLATION, msg); \
+} while (0)
 
 static int g_fail = 0;
 #define CHECK(cond, msg) do { \
@@ -115,17 +136,17 @@ static void test_mssip32(void)
         return;
     }
 
-    /* CryptSIPGetInfo & CryptSIPGetRegWorkingFlags */
+    /* CryptSIPGetInfo & CryptSIPGetRegWorkingFlags (Win11 26100 parity: NULL raises AV, valid CryptSIPGetInfo returns TRUE) */
+    g_s521_tid = GetCurrentThreadId();
+    PVOID veh = AddVectoredExceptionHandler(1, s521_veh);
     DWORD info_buf[4] = { 16, 0, 0, 0 };
-    SetLastError(0);
-    CHECK(!pInfo(NULL) && GetLastError() == ERROR_INVALID_PARAMETER, "CryptSIPGetInfo(NULL) -> ERROR_INVALID_PARAMETER");
-    SetLastError(0);
-    CHECK(!pInfo(info_buf) && GetLastError() == ERROR_NOT_SUPPORTED, "CryptSIPGetInfo(valid) -> ERROR_NOT_SUPPORTED");
+    EXPECT_AV_521(pInfo(NULL), "CryptSIPGetInfo(NULL) -> STATUS_ACCESS_VIOLATION");
+    CHECK(pInfo(info_buf) == TRUE, "CryptSIPGetInfo(valid) -> TRUE");
 
     DWORD wflags = 0xDEADBEEF;
-    SetLastError(0);
-    CHECK(!pFlags(NULL) && GetLastError() == ERROR_INVALID_PARAMETER, "CryptSIPGetRegWorkingFlags(NULL)");
+    EXPECT_AV_521(pFlags(NULL), "CryptSIPGetRegWorkingFlags(NULL) -> STATUS_ACCESS_VIOLATION");
     CHECK(pFlags(&wflags) && wflags == 0, "CryptSIPGetRegWorkingFlags(&flags) == 0");
+    if (veh) RemoveVectoredExceptionHandler(veh);
 
     /* Copy self PE to a temp file for live sign/verify/read/remove tests */
     WCHAR self_exe[MAX_PATH], tmp_dir[MAX_PATH], pe_path[MAX_PATH];

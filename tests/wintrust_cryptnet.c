@@ -28,6 +28,30 @@
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+#include <setjmp.h>
+
+static volatile LONG g_wt_av_armed = 0;
+static volatile DWORD g_wt_av_code = 0;
+static DWORD g_wt_tid = 0;
+static jmp_buf g_wt_jb;
+
+static LONG CALLBACK wt_av_veh(EXCEPTION_POINTERS *ep)
+{
+    if (!g_wt_av_armed || GetCurrentThreadId() != g_wt_tid) return EXCEPTION_CONTINUE_SEARCH;
+    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
+    g_wt_av_armed = 0;
+    g_wt_av_code = ep->ExceptionRecord->ExceptionCode;
+    longjmp(g_wt_jb, 1);
+}
+
+#define WT_EXPECT_AV(expr, label) do { \
+    g_wt_tid = GetCurrentThreadId(); \
+    PVOID veh_ = AddVectoredExceptionHandler(1, wt_av_veh); \
+    g_wt_av_code = 0; \
+    if (setjmp(g_wt_jb) == 0) { g_wt_av_armed = 1; (void)(expr); g_wt_av_armed = 0; } \
+    if (veh_) RemoveVectoredExceptionHandler(veh_); \
+    CHECK(g_wt_av_code == EXCEPTION_ACCESS_VIOLATION, label); \
+} while (0)
 #include "crypt32_fixtures.h"
 
 static int fails;
@@ -930,8 +954,10 @@ static void test_wintrust_policy_and_softpub(void)
     if (sp) {
         HRESULT (WINAPI *pInit)(CRYPT_PROVIDER_DATA *) = (void *)GetProcAddress(sp, "SoftpubInitialize");
         HRESULT (WINAPI *pClean)(CRYPT_PROVIDER_DATA *) = (void *)GetProcAddress(sp, "SoftpubCleanup");
-        CHECK(pInit(&pd) == S_FALSE && pInit(NULL) == E_INVALIDARG, "SoftpubInitialize");
-        CHECK(pClean(&pd) == S_OK && pClean(NULL) == E_INVALIDARG, "SoftpubCleanup");
+        CHECK(pInit(&pd) == S_FALSE, "SoftpubInitialize");
+        WT_EXPECT_AV(pInit(NULL), "SoftpubInitialize(NULL) -> AV");
+        CHECK(pClean(&pd) == S_OK, "SoftpubCleanup");
+        WT_EXPECT_AV(pClean(NULL), "SoftpubCleanup(NULL) -> AV");
         FreeLibrary(sp);
     }
 }
@@ -5908,7 +5934,8 @@ static void test_wintrust_428(const WCHAR *tmp_dir)
             memset(&pd, 0, sizeof pd); pd.cbStruct = sizeof pd;
             CHECK(pOffInitWT(&pd) == S_FALSE && pOffClnWT(&pd) == S_OK &&
                   pOffInitSP(&pd) == S_FALSE && pOffClnSP(&pd) == S_OK, "428: OfficeInitialize/Cleanup valid");
-            CHECK(pOffInitWT(NULL) == E_INVALIDARG && pOffClnSP(NULL) == E_INVALIDARG, "428: OfficeInitialize/Cleanup NULL");
+            WT_EXPECT_AV(pOffInitWT(NULL), "428: OfficeInitialize(NULL) -> AV");
+            WT_EXPECT_AV(pOffClnSP(NULL), "428: OfficeCleanup(NULL) -> AV");
             GUID office_g = { 0x5555c2cd, 0x17fb, 0x11d1, { 0x85, 0xc4, 0x00, 0xc0, 0x4f, 0xc2, 0x95, 0xee } };
             CRYPT_PROVIDER_FUNCTIONS pf;
             memset(&pf, 0, sizeof pf); pf.cbStruct = sizeof pf;

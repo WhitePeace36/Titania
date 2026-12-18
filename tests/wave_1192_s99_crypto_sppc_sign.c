@@ -559,9 +559,267 @@ static void test_d4(void)
 
 
 /* ===== D5: mssign32 / mssip32 / softpub / cryptnet ===== */
+#include <setjmp.h>
+
+static volatile LONG g_d5_av_armed = 0;
+static volatile DWORD g_d5_av_code = 0;
+static DWORD g_d5_tid = 0;
+static jmp_buf g_d5_jb;
+static HHOOK g_d5_cbt = NULL;
+
+static LONG CALLBACK d5_veh(EXCEPTION_POINTERS *ep)
+{
+    if (!g_d5_av_armed || GetCurrentThreadId() != g_d5_tid) return EXCEPTION_CONTINUE_SEARCH;
+    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
+    g_d5_av_armed = 0;
+    g_d5_av_code = ep->ExceptionRecord->ExceptionCode;
+    longjmp(g_d5_jb, 1);
+}
+
+#define D5_EXPECT_AV(expr, label) do { \
+    g_d5_av_code = 0; \
+    if (setjmp(g_d5_jb) == 0) { \
+        g_d5_av_armed = 1; \
+        (void)(expr); \
+        g_d5_av_armed = 0; \
+    } \
+    CHECK(g_d5_av_code == EXCEPTION_ACCESS_VIOLATION, label); \
+} while (0)
+
+static LRESULT CALLBACK d5_cbt_block(int code, WPARAM wp, LPARAM lp)
+{
+    if (code == HCBT_CREATEWND) return 1;
+    return CallNextHookEx(g_d5_cbt, code, wp, lp);
+}
+
+static BOOL WINAPI d5_enum_cache_cb(const void *pEntry, DWORD dwFlags, void *pvArg)
+{
+    (void)pEntry; (void)dwFlags; (void)pvArg;
+    return FALSE;
+}
 
 static void test_d5(void)
 {
+    g_d5_tid = GetCurrentThreadId();
+    PVOID veh = AddVectoredExceptionHandler(1, d5_veh);
+    CHECK(veh != NULL, "d5: AddVectoredExceptionHandler");
+
+    /* 1. mssign32: PvkPrivateKeySaveToMemory(A/W) CBT dialog block + GetCryptProvFromCert NULL AV */
+    {
+        HMODULE hSign = LoadLibraryA("mssign32.dll");
+        CHECK(hSign != NULL, "d5: LoadLibrary(mssign32.dll)");
+        if (hSign) {
+            typedef BOOL (WINAPI *pvk_save_w_t)(HCRYPTPROV, DWORD, HWND, LPCWSTR, DWORD, BYTE *, DWORD *);
+            typedef BOOL (WINAPI *pvk_save_a_t)(HCRYPTPROV, DWORD, HWND, LPCSTR, DWORD, BYTE *, DWORD *);
+            typedef BOOL (WINAPI *pvk_load_w_t)(HCRYPTPROV, BYTE *, DWORD, HWND, LPCWSTR, DWORD, DWORD *);
+            typedef BOOL (WINAPI *get_prov_t)(HWND, PCCERT_CONTEXT, HCRYPTPROV *, DWORD *, BOOL *, LPWSTR *, LPWSTR *, DWORD *);
+            pvk_save_w_t pSaveW = (pvk_save_w_t)(void *)GetProcAddress(hSign, "PvkPrivateKeySaveToMemory");
+            pvk_save_a_t pSaveA = (pvk_save_a_t)(void *)GetProcAddress(hSign, "PvkPrivateKeySaveToMemoryA");
+            pvk_load_w_t pLoadW = (pvk_load_w_t)(void *)GetProcAddress(hSign, "PvkPrivateKeyLoadFromMemory");
+            get_prov_t   pGetProv = (get_prov_t)(void *)GetProcAddress(hSign, "GetCryptProvFromCert");
+            CHECK(pSaveW && pSaveA && pLoadW && pGetProv, "d5: mssign32 exports");
+
+            HCRYPTPROV hp = 0;
+            HCRYPTKEY hk = 0;
+            if (pSaveW && pSaveA && pLoadW &&
+                CryptAcquireContextW(&hp, NULL, NULL, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT) &&
+                CryptGenKey(hp, AT_SIGNATURE, (1024u << 16) | CRYPT_EXPORTABLE, &hk)) {
+                BYTE pvk[2048];
+                DWORD psz = sizeof(pvk);
+
+                /* Under WH_CBT HCBT_CREATEWND block: fails with ERROR_CANCELLED and zeroes *pcbData */
+                g_d5_cbt = SetWindowsHookExW(WH_CBT, d5_cbt_block, NULL, GetCurrentThreadId());
+                CHECK(g_d5_cbt != NULL, "d5: SetWindowsHookExW(WH_CBT)");
+                SetLastError(0);
+                CHECK(!pSaveW(hp, AT_SIGNATURE, NULL, NULL, 0, pvk, &psz) && psz == 0 && GetLastError() == ERROR_CANCELLED,
+                      "d5: PvkPrivateKeySaveToMemory blocked by WH_CBT zeroes pcbData");
+                psz = sizeof(pvk);
+                SetLastError(0);
+                CHECK(!pSaveA(hp, AT_SIGNATURE, NULL, NULL, 0, pvk, &psz) && psz == 0 && GetLastError() == ERROR_CANCELLED,
+                      "d5: PvkPrivateKeySaveToMemoryA blocked by WH_CBT zeroes pcbData");
+                if (g_d5_cbt) { UnhookWindowsHookEx(g_d5_cbt); g_d5_cbt = NULL; }
+
+                /* Without CBT hook: save + load round-trip succeeds */
+                psz = sizeof(pvk);
+                CHECK(pSaveW(hp, AT_SIGNATURE, NULL, NULL, 0, pvk, &psz) && psz > 24,
+                      "d5: PvkPrivateKeySaveToMemory without CBT succeeds");
+                HCRYPTPROV hp2 = 0;
+                DWORD ks = 0;
+                if (CryptAcquireContextW(&hp2, NULL, NULL, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT)) {
+                    CHECK(pLoadW(hp2, pvk, psz, NULL, NULL, 0, &ks) && ks == AT_SIGNATURE,
+                          "d5: PvkPrivateKeyLoadFromMemory round-trip");
+                    CryptReleaseContext(hp2, 0);
+                }
+                CryptDestroyKey(hk);
+                CryptReleaseContext(hp, 0);
+            }
+
+            if (pGetProv) {
+                HCRYPTPROV hp2 = 0;
+                DWORD ks2 = 0, pt2 = 0;
+                BOOL did = FALSE;
+                LPWSTR tmpc = NULL, pname = NULL;
+                D5_EXPECT_AV(pGetProv(NULL, NULL, &hp2, &ks2, &did, &tmpc, &pname, &pt2),
+                             "d5: GetCryptProvFromCert(NULL cert) raises AV");
+            }
+            FreeLibrary(hSign);
+        }
+    }
+
+    /* 2. mssip32: CryptSIPGetRegWorkingFlags & CryptSIPGetInfo NULL AV + valid TRUE */
+    {
+        HMODULE hSip = LoadLibraryA("mssip32.dll");
+        CHECK(hSip != NULL, "d5: LoadLibrary(mssip32.dll)");
+        if (hSip) {
+            typedef BOOL (WINAPI *wf_t)(DWORD *);
+            typedef BOOL (WINAPI *info_t)(void *);
+            wf_t pWf = (wf_t)(void *)GetProcAddress(hSip, "CryptSIPGetRegWorkingFlags");
+            info_t pInfo = (info_t)(void *)GetProcAddress(hSip, "CryptSIPGetInfo");
+            CHECK(pWf && pInfo, "d5: mssip32 exports");
+            if (pWf) {
+                D5_EXPECT_AV(pWf(NULL), "d5: CryptSIPGetRegWorkingFlags(NULL) raises AV");
+                DWORD wf = 0xDEADBEEFu;
+                CHECK(pWf(&wf) && wf == 0, "d5: CryptSIPGetRegWorkingFlags(&wf) == 0");
+            }
+            if (pInfo) {
+                D5_EXPECT_AV(pInfo(NULL), "d5: CryptSIPGetInfo(NULL) raises AV");
+                DWORD bad_info[4] = { 0, 0, 0, 0 };
+                SetLastError(0);
+                CHECK(!pInfo(bad_info) && GetLastError() == ERROR_INVALID_PARAMETER,
+                      "d5: CryptSIPGetInfo(cbSize=0) fails with ERROR_INVALID_PARAMETER");
+                DWORD ok_info[64];
+                memset(ok_info, 0, sizeof(ok_info));
+                ok_info[0] = sizeof(ok_info);
+                CHECK(pInfo(ok_info) == TRUE, "d5: CryptSIPGetInfo(valid) returns TRUE");
+            }
+            FreeLibrary(hSip);
+        }
+    }
+
+    /* 3. softpub: NULL & zeroed CRYPT_PROVIDER_DATA Win11 26100 AV parity */
+    {
+        HMODULE hSpub = LoadLibraryA("softpub.dll");
+        CHECK(hSpub != NULL, "d5: LoadLibrary(softpub.dll)");
+        if (hSpub) {
+            typedef HRESULT (WINAPI *pd_fn_t)(void *);
+            typedef BOOL (WINAPI *chk_fn_t)(void *, DWORD, BOOL, DWORD);
+            pd_fn_t pInit = (pd_fn_t)(void *)GetProcAddress(hSpub, "SoftpubInitialize");
+            pd_fn_t pLoadMsg = (pd_fn_t)(void *)GetProcAddress(hSpub, "SoftpubLoadMessage");
+            pd_fn_t pLoadSig = (pd_fn_t)(void *)GetProcAddress(hSpub, "SoftpubLoadSignature");
+            chk_fn_t pChk = (chk_fn_t)(void *)GetProcAddress(hSpub, "SoftpubCheckCert");
+            pd_fn_t pAuth = (pd_fn_t)(void *)GetProcAddress(hSpub, "SoftpubAuthenticode");
+            pd_fn_t pDef = (pd_fn_t)(void *)GetProcAddress(hSpub, "SoftpubDefCertInit");
+            pd_fn_t pCln = (pd_fn_t)(void *)GetProcAddress(hSpub, "SoftpubCleanup");
+            pd_fn_t pGcCert = (pd_fn_t)(void *)GetProcAddress(hSpub, "GenericChainCertificateTrust");
+            pd_fn_t pGcFin = (pd_fn_t)(void *)GetProcAddress(hSpub, "GenericChainFinalProv");
+            pd_fn_t pHtCert = (pd_fn_t)(void *)GetProcAddress(hSpub, "HTTPSCertificateTrust");
+            pd_fn_t pHtFin = (pd_fn_t)(void *)GetProcAddress(hSpub, "HTTPSFinalProv");
+            pd_fn_t pDrvInit = (pd_fn_t)(void *)GetProcAddress(hSpub, "DriverInitializePolicy");
+            pd_fn_t pDrvFin = (pd_fn_t)(void *)GetProcAddress(hSpub, "DriverFinalPolicy");
+            pd_fn_t pDrvCln = (pd_fn_t)(void *)GetProcAddress(hSpub, "DriverCleanupPolicy");
+            pd_fn_t pOffInit = (pd_fn_t)(void *)GetProcAddress(hSpub, "OfficeInitializePolicy");
+            pd_fn_t pOffCln = (pd_fn_t)(void *)GetProcAddress(hSpub, "OfficeCleanupPolicy");
+            CHECK(pInit && pLoadMsg && pLoadSig && pChk && pAuth && pDef && pCln &&
+                  pGcCert && pGcFin && pHtCert && pHtFin &&
+                  pDrvInit && pDrvFin && pDrvCln && pOffInit && pOffCln,
+                  "d5: softpub exports");
+
+            DWORD zpd[128];
+            memset(zpd, 0, sizeof(zpd));
+            zpd[0] = 128;
+
+            if (pInit) {
+                D5_EXPECT_AV(pInit(NULL), "d5: SoftpubInitialize(NULL) raises AV");
+                CHECK(pInit(zpd) == S_FALSE, "d5: SoftpubInitialize(zeroed) == S_FALSE");
+            }
+            if (pLoadMsg) {
+                D5_EXPECT_AV(pLoadMsg(NULL), "d5: SoftpubLoadMessage(NULL) raises AV");
+                D5_EXPECT_AV(pLoadMsg(zpd), "d5: SoftpubLoadMessage(zeroed) raises AV");
+            }
+            if (pLoadSig) D5_EXPECT_AV(pLoadSig(NULL), "d5: SoftpubLoadSignature(NULL) raises AV");
+            if (pChk)     D5_EXPECT_AV(pChk(NULL, 0, FALSE, 0), "d5: SoftpubCheckCert(NULL) raises AV");
+            if (pAuth)    D5_EXPECT_AV(pAuth(NULL), "d5: SoftpubAuthenticode(NULL) raises AV");
+            if (pDef)     D5_EXPECT_AV(pDef(NULL), "d5: SoftpubDefCertInit(NULL) raises AV");
+            if (pCln)     D5_EXPECT_AV(pCln(NULL), "d5: SoftpubCleanup(NULL) raises AV");
+            if (pGcCert) {
+                D5_EXPECT_AV(pGcCert(NULL), "d5: GenericChainCertificateTrust(NULL) raises AV");
+                D5_EXPECT_AV(pGcCert(zpd), "d5: GenericChainCertificateTrust(zeroed) raises AV");
+            }
+            if (pGcFin)   D5_EXPECT_AV(pGcFin(NULL), "d5: GenericChainFinalProv(NULL) raises AV");
+            if (pHtCert) {
+                D5_EXPECT_AV(pHtCert(NULL), "d5: HTTPSCertificateTrust(NULL) raises AV");
+                D5_EXPECT_AV(pHtCert(zpd), "d5: HTTPSCertificateTrust(zeroed) raises AV");
+            }
+            if (pHtFin)   D5_EXPECT_AV(pHtFin(NULL), "d5: HTTPSFinalProv(NULL) raises AV");
+            if (pDrvInit) D5_EXPECT_AV(pDrvInit(NULL), "d5: DriverInitializePolicy(NULL) raises AV");
+            if (pDrvFin)  D5_EXPECT_AV(pDrvFin(NULL), "d5: DriverFinalPolicy(NULL) raises AV");
+            if (pDrvCln)  D5_EXPECT_AV(pDrvCln(NULL), "d5: DriverCleanupPolicy(NULL) raises AV");
+            if (pOffInit) D5_EXPECT_AV(pOffInit(NULL), "d5: OfficeInitializePolicy(NULL) raises AV");
+            if (pOffCln)  D5_EXPECT_AV(pOffCln(NULL), "d5: OfficeCleanupPolicy(NULL) raises AV");
+            FreeLibrary(hSpub);
+        }
+    }
+
+    /* 4. cryptnet: CryptGetObjectUrl, CertDllVerifyRevocation, I_CryptNetEnumUrlCacheEntry, I_CryptConvertIri* */
+    {
+        HMODULE hCnet = LoadLibraryA("cryptnet.dll");
+        CHECK(hCnet != NULL, "d5: LoadLibrary(cryptnet.dll)");
+        if (hCnet) {
+            typedef BOOL (WINAPI *get_url_t)(LPCSTR, LPVOID, DWORD, void *, DWORD *, void *, DWORD *, LPVOID);
+            typedef BOOL (WINAPI *ver_rev_t)(DWORD, DWORD, DWORD, void **, DWORD, void *, PCERT_REVOCATION_STATUS);
+            typedef BOOL (WINAPI *enum_cache_t)(DWORD, LPCWSTR, void *, void *);
+            typedef BOOL (WINAPI *iri_t)(BOOL, LPCWSTR, LPWSTR *);
+            typedef BOOL (WINAPI *iri_fl_t)(DWORD, BOOL, LPCWSTR, LPWSTR *);
+            get_url_t    pGetUrl = (get_url_t)(void *)GetProcAddress(hCnet, "CryptGetObjectUrl");
+            ver_rev_t    pVerRev = (ver_rev_t)(void *)GetProcAddress(hCnet, "CertDllVerifyRevocation");
+            enum_cache_t pEnum   = (enum_cache_t)(void *)GetProcAddress(hCnet, "I_CryptNetEnumUrlCacheEntry");
+            iri_t        pIri    = (iri_t)(void *)GetProcAddress(hCnet, "I_CryptConvertIriToAsciiOrUnicode");
+            iri_fl_t     pIriFl  = (iri_fl_t)(void *)GetProcAddress(hCnet, "I_CryptConvertIriToAsciiOrUnicodeWithFlags");
+            CHECK(pGetUrl && pVerRev && pEnum && pIri && pIriFl, "d5: cryptnet exports");
+
+            if (pGetUrl) {
+                DWORD cb = 0;
+                SetLastError(0);
+                CHECK(!pGetUrl(NULL, NULL, 0, NULL, NULL, NULL, NULL, NULL) && GetLastError() == ERROR_FILE_NOT_FOUND,
+                      "d5: CryptGetObjectUrl(NULL OID) -> ERROR_FILE_NOT_FOUND");
+                D5_EXPECT_AV(pGetUrl(URL_OID_CERTIFICATE_ISSUER, NULL, 0, NULL, &cb, NULL, NULL, NULL),
+                             "d5: CryptGetObjectUrl(valid OID, NULL pvPara) raises AV");
+            }
+            if (pVerRev) {
+                D5_EXPECT_AV(pVerRev(X509_ASN_ENCODING, CERT_CONTEXT_REVOCATION_TYPE, 0, NULL, 0, NULL, NULL),
+                             "d5: CertDllVerifyRevocation(NULL status) raises AV");
+                CERT_REVOCATION_STATUS st;
+                memset(&st, 0, sizeof(st));
+                st.cbSize = sizeof(st);
+                SetLastError(0);
+                CHECK(!pVerRev(X509_ASN_ENCODING, CERT_CONTEXT_REVOCATION_TYPE, 0, NULL, 0, NULL, &st) &&
+                      GetLastError() == (DWORD)E_INVALIDARG && st.dwError == (DWORD)E_INVALIDARG,
+                      "d5: CertDllVerifyRevocation(cContext=0) -> E_INVALIDARG");
+            }
+            if (pEnum) {
+                D5_EXPECT_AV(pEnum(0, (LPCWSTR)(void *)d5_enum_cache_cb, NULL, NULL),
+                             "d5: I_CryptNetEnumUrlCacheEntry(NULL cb) raises AV");
+                CHECK(pEnum(0, NULL, (void *)d5_enum_cache_cb, NULL) == TRUE,
+                      "d5: I_CryptNetEnumUrlCacheEntry(valid cb) == TRUE");
+            }
+            if (pIri && pIriFl) {
+                D5_EXPECT_AV(pIri(TRUE, L"http://example.com/", (LPWSTR *)(ULONG_PTR)19u),
+                             "d5: I_CryptConvertIriToAsciiOrUnicode(bad out ptr) raises AV");
+                D5_EXPECT_AV(pIriFl(0, FALSE, L"http://example.com/", NULL),
+                             "d5: I_CryptConvertIriToAsciiOrUnicodeWithFlags(NULL out ptr) raises AV");
+                LPWSTR out1 = NULL, out2 = NULL;
+                CHECK(pIri(TRUE, L"http://example.com/a", &out1) && out1 && wcscmp(out1, L"http://example.com/a") == 0,
+                      "d5: I_CryptConvertIriToAsciiOrUnicode(valid) round-trip");
+                CHECK(pIriFl(0, FALSE, L"http://example.com/b", &out2) && out2 && wcscmp(out2, L"http://example.com/b") == 0,
+                      "d5: I_CryptConvertIriToAsciiOrUnicodeWithFlags(valid) round-trip");
+                if (out1) LocalFree(out1);
+                if (out2) LocalFree(out2);
+            }
+            FreeLibrary(hCnet);
+        }
+    }
+
+    if (veh) RemoveVectoredExceptionHandler(veh);
 }
 
 /* ===== end D5 ===== */

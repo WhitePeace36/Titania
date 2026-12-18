@@ -15,6 +15,8 @@
  */
 #include "crypt_int.h"
 #include <atomic>
+
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -892,15 +894,57 @@ static WINAPI HRESULT tt_SignError(void)
     return hresult_from_err(tt_get_last_error());
 }
 
+#pragma pack(push, 2)
+struct PvkPromptDlgTpl_ {
+    DWORD style;
+    DWORD dwExtendedStyle;
+    WORD cdit;
+    short x, y, cx, cy;
+    WORD menu;
+    WORD wndClass;
+    WORD title;
+};
+#pragma pack(pop)
+
+static WINAPI INT_PTR pvk_prompt_dlgproc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp)
+{
+    (void)wp; (void)lp;
+    if (msg == 0x0110u /* WM_INITDIALOG */) {
+        typedef BOOL (WINAPI *end_t)(HWND, INT_PTR);
+        auto fn = (end_t)tt_builtin_lookup("user32", "EndDialog");
+        if (fn) fn(hDlg, 1);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static bool pvk_prompt_blocked(HWND hwndOwner)
+{
+    typedef HANDLE (WINAPI *gmh_t)(const WCHAR *);
+    auto gmh = (gmh_t)tt_builtin_lookup("kernel32", "GetModuleHandleW");
+    if (!gmh || !gmh((const WCHAR *)u"user32.dll")) return false;
+    typedef INT_PTR (WINAPI *dlg_t)(HANDLE, const void *, HWND, void *, LPARAM);
+    auto dlg = (dlg_t)tt_builtin_lookup("user32", "DialogBoxIndirectParamW");
+    if (!dlg) return false;
+    PvkPromptDlgTpl_ tpl{};
+    tpl.style = 0x80000000u; /* WS_POPUP (hidden) */
+    return dlg(nullptr, &tpl, hwndOwner, (void *)pvk_prompt_dlgproc, 0) != 1;
+}
+
 static WINAPI BOOL tt_PvkPrivateKeySaveToMemory(
     ULONG_PTR hCryptProv, DWORD dwKeySpec, HWND hwndOwner,
     const WCHAR *pwszKeyName, DWORD dwFlags, BYTE *pbData, DWORD *pcbData)
 {
-    (void)hwndOwner;
     if (!pcbData || !tt_mem_writable(pcbData, sizeof *pcbData))
         return fail(ERROR_INVALID_PARAMETER);
     if (pbData && *pcbData && !tt_mem_writable(pbData, *pcbData))
         return fail(ERROR_INVALID_PARAMETER);
+    /* Win11 26100: PvkPrivateKeySaveToMemory prompts via modal dialog; WH_CBT HCBT_CREATEWND
+     * rejection cancels the dialog, zeroes *pcbData, and fails with ERROR_CANCELLED. */
+    if (pvk_prompt_blocked(hwndOwner)) {
+        *pcbData = 0;
+        return fail(1223u /* ERROR_CANCELLED */);
+    }
 
     std::string pw;
     if (pwszKeyName) {
@@ -1247,7 +1291,11 @@ static WINAPI BOOL tt_GetCryptProvFromCert(
     BOOL *pfDidCryptAcquire, WCHAR **ppwszTmpContainer, WCHAR **ppwszProviderName, DWORD *pdwProviderType)
 {
     (void)hwnd;
-    if (!pCert || !tt_mem_readable(pCert, sizeof *pCert)) return fail(ERROR_INVALID_PARAMETER);
+    if (!pCert || !tt_mem_readable(pCert, sizeof *pCert)) {
+        ULONG_PTR info[2] = { 0u, (ULONG_PTR)pCert };
+        tt_RaiseException(0xC0000005u, 0, 2, info);
+        return fail(ERROR_INVALID_PARAMETER);
+    }
     if (!phCryptProv || !tt_mem_writable(phCryptProv, sizeof *phCryptProv)) return fail(ERROR_INVALID_PARAMETER);
     if (!pdwKeySpec || !tt_mem_writable(pdwKeySpec, sizeof *pdwKeySpec)) return fail(ERROR_INVALID_PARAMETER);
     if (!pfDidCryptAcquire || !tt_mem_writable(pfDidCryptAcquire, sizeof *pfDidCryptAcquire))

@@ -5,6 +5,8 @@
  */
 #include "crypt_int.h"
 #include <algorithm>
+
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 #include <atomic>
 #include <cstring>
 #include <dirent.h>
@@ -1190,9 +1192,15 @@ struct SIP_DISPATCH_LOCAL_ {
     void *pfGet, *pfPut, *pfCreate, *pfVerify, *pfRemove;
 };
 #pragma pack(pop)
+static void raise_av(ULONG_PTR is_write, const void *addr)
+{
+    ULONG_PTR info[2] = { is_write, (ULONG_PTR)addr };
+    tt_RaiseException(0xC0000005u, 0, 2, info);
+}
+
 static WINAPI LONG tt_SoftpubInitialize(PROV_DATA *pd)
 {
-    if (!pd || !tt_mem_readable(pd, sizeof *pd)) return (LONG)E_INVALIDARG_;
+    if (!pd || !tt_mem_readable(pd, sizeof *pd)) { raise_av(0, pd); return (LONG)E_INVALIDARG_; }
     if (!pd->padwTrustStepErrors || !tt_mem_readable(pd->padwTrustStepErrors, (TRUSTERROR_STEP_FINAL_WVTINIT_ + 1) * sizeof(DWORD)))
         return 1; /* S_FALSE */
     if (pd->padwTrustStepErrors[TRUSTERROR_STEP_FINAL_WVTINIT_] != 0) return 1; /* S_FALSE */
@@ -1200,10 +1208,13 @@ static WINAPI LONG tt_SoftpubInitialize(PROV_DATA *pd)
 }
 static WINAPI LONG tt_SoftpubLoadMessage(PROV_DATA *pd)
 {
-    if (!pd || !tt_mem_readable(pd, sizeof *pd)) return (LONG)E_INVALIDARG_;
-    if (!pd->pWintrustData || !pd->padwTrustStepErrors ||
-        !tt_mem_writable(pd->padwTrustStepErrors, (TRUSTERROR_STEP_FINAL_OBJPROV_ + 1) * sizeof(DWORD)))
+    if (!pd || !tt_mem_readable(pd, sizeof *pd)) { raise_av(0, pd); return (LONG)E_INVALIDARG_; }
+    if (!pd->pWintrustData) { raise_av(0, nullptr); return 1; }
+    if (!pd->padwTrustStepErrors ||
+        !tt_mem_writable(pd->padwTrustStepErrors, (TRUSTERROR_STEP_FINAL_OBJPROV_ + 1) * sizeof(DWORD))) {
+        raise_av(1, pd->padwTrustStepErrors);
         return 1; /* S_FALSE */
+    }
     auto set_err = [&](DWORD err) -> LONG {
         pd->padwTrustStepErrors[TRUSTERROR_STEP_FINAL_OBJPROV_] = err;
         return 1; /* S_FALSE */
@@ -1265,23 +1276,28 @@ static WINAPI LONG tt_SoftpubLoadMessage(PROV_DATA *pd)
 }
 static WINAPI LONG tt_SoftpubLoadSignature(PROV_DATA *pd)
 {
-    if (!pd) return (LONG)E_INVALIDARG_;
+    if (!pd || !tt_mem_readable(pd, sizeof *pd)) { raise_av(0, pd); return (LONG)E_INVALIDARG_; }
     return 0;
 }
 static WINAPI LONG tt_WintrustCertificateTrust(PROV_DATA *pd)
 {
-    if (!pd || !tt_mem_readable(pd, sizeof *pd)) return (LONG)E_INVALIDARG_;
+    if (!pd || !tt_mem_readable(pd, sizeof *pd)) { raise_av(0, pd); return (LONG)E_INVALIDARG_; }
     if (pd->csSigners == 0 || !pd->pasSigners) {
-        if (pd->padwTrustStepErrors && tt_mem_writable(pd->padwTrustStepErrors, (TRUSTERROR_STEP_FINAL_CERTPROV_ + 1) * sizeof(DWORD)))
-            pd->padwTrustStepErrors[TRUSTERROR_STEP_FINAL_CERTPROV_] = TRUST_E_NOSIGNATURE_;
+        if (!pd->padwTrustStepErrors || !tt_mem_writable(pd->padwTrustStepErrors, (TRUSTERROR_STEP_FINAL_CERTPROV_ + 1) * sizeof(DWORD))) {
+            raise_av(1, pd->padwTrustStepErrors);
+            return 1;
+        }
+        pd->padwTrustStepErrors[TRUSTERROR_STEP_FINAL_CERTPROV_] = TRUST_E_NOSIGNATURE_;
         return 1; /* S_FALSE */
     }
     return (LONG)pd->dwFinalError;
 }
 static WINAPI BOOL tt_SoftpubCheckCert(PROV_DATA *pd, DWORD idx, BOOL counter, DWORD cidx)
 {
-    if (!pd || !tt_mem_readable(pd, sizeof *pd))
+    if (!pd || !tt_mem_readable(pd, sizeof *pd)) {
+        raise_av(0, pd);
         return fail(ERROR_INVALID_PARAMETER);
+    }
     if (pd->cbStruct < sizeof *pd || pd->cbStruct > sizeof *pd + 256)
         return TRUE;
     if (idx >= pd->csSigners || !pd->pasSigners)
@@ -1295,13 +1311,13 @@ static WINAPI BOOL tt_SoftpubCheckCert(PROV_DATA *pd, DWORD idx, BOOL counter, D
 }
 static WINAPI LONG tt_SoftpubDefCertInit(PROV_DATA *pd)
 {
-    if (!pd || !tt_mem_readable(pd, sizeof *pd)) return (LONG)E_INVALIDARG_;
+    if (!pd || !tt_mem_readable(pd, sizeof *pd)) { raise_av(0, pd); return (LONG)E_INVALIDARG_; }
     if (pd->cbStruct < sizeof *pd || pd->cbStruct > sizeof *pd + 256) return 1; /* S_FALSE */
     return 0;
 }
 static WINAPI LONG tt_SoftpubCleanup(PROV_DATA *pd)
 {
-    if (!pd || !tt_mem_readable(pd, sizeof *pd)) return (LONG)E_INVALIDARG_;
+    if (!pd || !tt_mem_readable(pd, sizeof *pd)) { raise_av(0, pd); return (LONG)E_INVALIDARG_; }
     if (pd->cbStruct < sizeof *pd || pd->cbStruct > sizeof *pd + 256) return 1; /* S_FALSE */
     if (pd->pPDSip && pd->psPfns && tt_mem_writable(pd->pPDSip, sizeof(PROVDATA_SIP_)) &&
         tt_mem_readable(pd->psPfns, offsetof(CRYPT_PROVIDER_FUNCTIONS_, pfnFree) + sizeof(void *))) {
@@ -1316,12 +1332,12 @@ static WINAPI LONG tt_SoftpubCleanup(PROV_DATA *pd)
 }
 static WINAPI LONG tt_SoftpubAuthenticode(PROV_DATA *pd)
 {
-    if (!pd) return (LONG)E_INVALIDARG_;
+    if (!pd || !tt_mem_readable(pd, sizeof *pd)) { raise_av(0, pd); return (LONG)E_INVALIDARG_; }
     return (LONG)pd->dwFinalError;
 }
 static WINAPI LONG tt_SoftpubDumpStructure(PROV_DATA *pd)
 {
-    if (!pd) return (LONG)E_INVALIDARG_;
+    if (!pd || !tt_mem_readable(pd, sizeof *pd)) { raise_av(0, pd); return (LONG)E_INVALIDARG_; }
     return 0;
 }
 static WINAPI LONG tt_HTTPSCertificateTrust(PROV_DATA *pd) { return tt_WintrustCertificateTrust(pd); }
@@ -1331,7 +1347,7 @@ static WINAPI LONG tt_GenericChainFinalProv(PROV_DATA *pd) { return tt_SoftpubAu
 static WINAPI LONG tt_DriverInitializePolicy(PROV_DATA *pd) { return tt_SoftpubInitialize(pd); }
 static WINAPI LONG tt_DriverFinalPolicy(PROV_DATA *pd)
 {
-    if (!pd || !tt_mem_readable(pd, sizeof *pd)) return (LONG)E_INVALIDARG_;
+    if (!pd || !tt_mem_readable(pd, sizeof *pd)) { raise_av(0, pd); return (LONG)E_INVALIDARG_; }
     if (pd->cbStruct < sizeof *pd || pd->cbStruct > sizeof *pd + 256) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return ERROR_INVALID_PARAMETER;
@@ -1341,13 +1357,15 @@ static WINAPI LONG tt_DriverFinalPolicy(PROV_DATA *pd)
 static WINAPI LONG tt_DriverCleanupPolicy(PROV_DATA *pd) { return tt_SoftpubCleanup(pd); }
 static WINAPI LONG tt_OfficeInitializePolicy(PROV_DATA *pd)
 {
-    if (!pd || !tt_mem_readable(pd, sizeof(DWORD)) || pd->cbStruct < sizeof(DWORD))
+    if (!pd || !tt_mem_readable(pd, sizeof(DWORD))) { raise_av(0, pd); return (LONG)E_INVALIDARG_; }
+    if (pd->cbStruct < sizeof(DWORD))
         return (LONG)E_INVALIDARG_;
     return tt_SoftpubInitialize(pd);
 }
 static WINAPI LONG tt_OfficeCleanupPolicy(PROV_DATA *pd)
 {
-    if (!pd || !tt_mem_readable(pd, sizeof(DWORD)) || pd->cbStruct < sizeof(DWORD))
+    if (!pd || !tt_mem_readable(pd, sizeof(DWORD))) { raise_av(0, pd); return (LONG)E_INVALIDARG_; }
+    if (pd->cbStruct < sizeof(DWORD))
         return (LONG)E_INVALIDARG_;
     return tt_SoftpubCleanup(pd);
 }
