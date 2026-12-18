@@ -4392,8 +4392,27 @@ static WINAPI BOOL tt_ODBCQualifyFileDSNW(WCHAR *fname)
     return TRUE;
 }
 
-static WINAPI DWORD tt_OpenODBCPerfData(const WCHAR *dev_names) { (void)dev_names; return ERROR_SUCCESS; }
-static WINAPI DWORD tt_CloseODBCPerfData(void) { return ERROR_SUCCESS; }
+static DWORD g_odbc_perf_open_count = 0;
+static std::unordered_map<void *, std::vector<std::string>> g_odbc_comp_errors;
+
+static WINAPI DWORD tt_OpenODBCPerfData(const WCHAR *dev_names)
+{
+    if (dev_names) {
+        size_t n = 0;
+        if (!tt_safe_wcsnlen(dev_names, 32768, &n))
+            return ERROR_INVALID_PARAMETER;
+    }
+    __atomic_add_fetch(&g_odbc_perf_open_count, 1u, __ATOMIC_ACQ_REL);
+    return ERROR_SUCCESS;
+}
+
+static WINAPI DWORD tt_CloseODBCPerfData(void)
+{
+    DWORD cur = __atomic_load_n(&g_odbc_perf_open_count, __ATOMIC_ACQUIRE);
+    while (cur > 0 && !__atomic_compare_exchange_n(&g_odbc_perf_open_count, &cur, cur - 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+    return ERROR_SUCCESS;
+}
+
 static WINAPI DWORD tt_CollectODBCPerfData(const WCHAR *val_name, void **data, DWORD *total_bytes, DWORD *num_types)
 {
     (void)val_name; (void)data;
@@ -4410,16 +4429,85 @@ static WINAPI SQLRETURN tt_CursorLibTransact(SQLHENV henv, SQLHDBC hdbc, SQLUSMA
 static WINAPI BOOL tt_LockHandle(SQLSMALLINT type, SQLHANDLE h, void **out)
 { (void)type; if (out && tt_mem_writable(out, sizeof *out)) *out = h; return h != nullptr ? TRUE : FALSE; }
 static WINAPI void *tt_GetODBCSharedData(void) { return g_odbc_shared_data; }
-static WINAPI void tt_PostComponentError(void *err) { (void)err; }
-static WINAPI void tt_PostODBCComponentError(void *err) { (void)err; }
+
+static void post_component_error_common(void *err)
+{
+    if (!err) return;
+    tt::ScopedLock lk(g_odbc_mutex);
+    if (OdbcHandle *obj = find_handle_any_locked(err)) {
+        push_diag(obj, SQL_ERROR_, "HY000", 0, u"[Microsoft][ODBC Driver Manager] Component error");
+        return;
+    }
+    auto &vec = g_odbc_comp_errors[err];
+    if (vec.size() < 64) vec.push_back("HY000");
+}
+
+static WINAPI void tt_PostComponentError(void *err) { post_component_error_common(err); }
+static WINAPI void tt_PostODBCComponentError(void *err) { post_component_error_common(err); }
+
 static WINAPI void tt_PostODBCError(SQLSMALLINT type, SQLHANDLE h, const char *sqlstate, const char *msg)
-{ (void)type; (void)h; (void)sqlstate; (void)msg; }
+{
+    if (!h) return;
+    std::string st_s, msg_s;
+    if (sqlstate) read_guest_astr(sqlstate, SQL_NTS_, st_s);
+    if (msg) read_guest_astr(msg, SQL_NTS_, msg_s);
+    char state5[6] = "HY000";
+    if (st_s.size() >= 5) memcpy(state5, st_s.data(), 5);
+    std::u16string msg_u16 = a_to_u16(msg_s);
+    tt::ScopedLock lk(g_odbc_mutex);
+    OdbcHandle *obj = type ? find_handle_locked(type, h) : find_handle_any_locked(h);
+    if (obj) push_diag(obj, SQL_ERROR_, state5, 0, msg_u16.c_str());
+}
+
 static WINAPI SQLRETURN tt_SearchStatusCode(void *err, const char *sqlstate)
-{ (void)err; (void)sqlstate; return SQL_NO_DATA_; }
-static WINAPI void tt_VFreeErrors(void *err_queue) { (void)err_queue; }
+{
+    if (!err || !sqlstate) return SQL_NO_DATA_;
+    std::string st_s;
+    if (!read_guest_astr(sqlstate, SQL_NTS_, st_s) || st_s.size() < 5) return SQL_NO_DATA_;
+    tt::ScopedLock lk(g_odbc_mutex);
+    if (OdbcHandle *obj = find_handle_any_locked(err)) {
+        for (const auto &d : obj->diags) {
+            if (memcmp(d.sqlstate, st_s.data(), 5) == 0) return SQL_SUCCESS_;
+        }
+        return SQL_NO_DATA_;
+    }
+    auto it = g_odbc_comp_errors.find(err);
+    if (it != g_odbc_comp_errors.end()) {
+        for (const auto &s : it->second) {
+            if (s.size() >= 5 && memcmp(s.data(), st_s.data(), 5) == 0) return SQL_SUCCESS_;
+        }
+    }
+    return SQL_NO_DATA_;
+}
+
+static WINAPI void tt_VFreeErrors(void *err_queue)
+{
+    if (!err_queue) return;
+    tt::ScopedLock lk(g_odbc_mutex);
+    if (OdbcHandle *obj = find_handle_any_locked(err_queue))
+        clear_diags(obj);
+    g_odbc_comp_errors.erase(err_queue);
+}
+
 static WINAPI SQLRETURN tt_VRetrieveDriverErrorsRowCol(SQLSMALLINT type, SQLHANDLE h, void *a3, void *a4, void *a5, void *a6)
-{ (void)type; (void)h; (void)a3; (void)a4; (void)a5; (void)a6; return SQL_NO_DATA_; }
-static WINAPI BOOL tt_ValidateErrorQueue(void *err_queue, DWORD flags) { (void)err_queue; (void)flags; return TRUE; }
+{
+    (void)a3; (void)a4; (void)a5; (void)a6;
+    if (!h) return SQL_INVALID_HANDLE_;
+    tt::ScopedLock lk(g_odbc_mutex);
+    OdbcHandle *obj = type ? find_handle_locked(type, h) : find_handle_any_locked(h);
+    if (!obj) return SQL_INVALID_HANDLE_;
+    return obj->diags.empty() ? SQL_NO_DATA_ : SQL_SUCCESS_;
+}
+
+static WINAPI BOOL tt_ValidateErrorQueue(void *err_queue, DWORD flags)
+{
+    if (!err_queue) return FALSE;
+    bool readable = tt_mem_readable(err_queue, sizeof(void *));
+    tt::ScopedLock lk(g_odbc_mutex);
+    if (find_handle_any_locked(err_queue) != nullptr) return TRUE;
+    if (g_odbc_comp_errors.count(err_queue)) return TRUE;
+    return (flags == 0 && readable) ? TRUE : FALSE;
+}
 static WINAPI LONG tt_DllBidEntryPoint(void *a1, ULONG a2, const char *a3, ULONG a4, void *a5, void *a6, void *a7, void *a8, void *a9)
 { (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; (void)a8; (void)a9; return 0; }
 
@@ -4601,18 +4689,67 @@ static WINAPI BOOL tt_SQLCreateDataSourceExW(HWND hwnd, const WCHAR *dsn, const 
 }
 static WINAPI INT_PTR tt_SelectTransDlg(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
-    (void)hwnd; (void)msg; (void)wp; (void)lp;
+    (void)lp;
+    if (msg == 0x0110u /* WM_INITDIALOG */) return 1;
+    if (msg == 0x0111u /* WM_COMMAND */) {
+        WORD id = (WORD)(wp & 0xFFFFu);
+        if (id == 1 /* IDOK */ || id == 2 /* IDCANCEL */) {
+            auto pEndDialog = (BOOL (WINAPI *)(HWND, INT_PTR))tt_builtin_lookup("user32", "EndDialog");
+            if (pEndDialog && hwnd) pEndDialog(hwnd, (INT_PTR)id);
+            return 1;
+        }
+    }
     return 0;
 }
+
+static BOOL odbc_fill_listbox_w(HWND hDlg, int idListBox, const std::vector<std::pair<std::u16string, std::u16string>> &items)
+{
+    auto pGetDlgItem = (HWND (WINAPI *)(HWND, int))tt_builtin_lookup("user32", "GetDlgItem");
+    auto pSendMessageW = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "SendMessageW");
+    if (!pGetDlgItem || !pSendMessageW) return FALSE;
+    HWND hLb = pGetDlgItem(hDlg, idListBox);
+    if (!hLb) return FALSE;
+    pSendMessageW(hLb, 0x0184u /* LB_RESETCONTENT */, 0, 0);
+    for (const auto &it : items) {
+        size_t bytes = (it.first.size() + 1) * sizeof(WCHAR);
+        WCHAR *gstr = (WCHAR *)tt_heap_alloc(bytes, false);
+        if (!gstr) continue;
+        memcpy(gstr, it.first.c_str(), bytes);
+        pSendMessageW(hLb, 0x0180u /* LB_ADDSTRING */, 0, (LPARAM)gstr);
+        tt_heap_free(gstr);
+    }
+    return TRUE;
+}
+
 static WINAPI BOOL tt_SQLLoadDriverListBox(HWND hDlg, int idListBox)
 {
-    (void)hDlg; (void)idListBox;
-    return FALSE;
+    inst_clear_errors();
+    if (!hDlg) {
+        inst_push_error(ODBC_ERROR_INVALID_HWND_, u"Invalid window handle");
+        return FALSE;
+    }
+    std::vector<std::pair<std::u16string, std::u16string>> items;
+    collect_drivers_from_registry(items);
+    return odbc_fill_listbox_w(hDlg, idListBox, items);
 }
+
 static WINAPI BOOL tt_SQLLoadDataSourcesListBox(HWND hDlg, int idListBox, WORD fRequest)
 {
-    (void)hDlg; (void)idListBox; (void)fRequest;
-    return FALSE;
+    inst_clear_errors();
+    if (!hDlg) {
+        inst_push_error(ODBC_ERROR_INVALID_HWND_, u"Invalid window handle");
+        return FALSE;
+    }
+    SQLUSMALLINT dir = SQL_FETCH_FIRST_;
+    if (fRequest == ODBC_USER_DSN_) dir = SQL_FETCH_FIRST_USER_;
+    else if (fRequest == ODBC_SYSTEM_DSN_) dir = SQL_FETCH_FIRST_SYSTEM_;
+    else if (fRequest != 0 /* ODBC_BOTH_DSN */) {
+        inst_push_error(ODBC_ERROR_INVALID_REQUEST_TYPE_, u"Invalid request type");
+        return FALSE;
+    }
+    std::vector<std::pair<std::u16string, std::u16string>> items;
+    collect_dsns_from_registry(dir, items);
+    return odbc_fill_listbox_w(hDlg, idListBox, items);
 }
 
 TT_EXPORTS("odbccp32", odbccp32,

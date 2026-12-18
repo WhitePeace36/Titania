@@ -774,7 +774,20 @@ static WINAPI DWORD tt_BluetoothAuthenticateMultipleDevices(HANDLE hwndParent, H
 }
 
 static WINAPI DWORD tt_BluetoothAuthenticationAgent(void *a1, void *a2, void *a3, void *a4)
-{ (void)a1; (void)a2; (void)a3; (void)a4; return ERR_NOT_SUPPORTED_; }
+{
+    (void)a2; (void)a4;
+    if (a3 && !tt_mem_readable(a3, 1))
+        return ERROR_INVALID_PARAMETER;
+    bool has_auth_cb = false;
+    {
+        auto &st = bth_state();
+        tt::ScopedLock lk(st.mu);
+        has_auth_cb = !st.auth_regs.empty();
+    }
+    if (a1 && !has_auth_cb)
+        return ERR_CANCELLED_;
+    return ERR_NOT_SUPPORTED_;
+}
 
 static WINAPI DWORD tt_BluetoothSendAuthenticationResponse(HANDLE hRadio, const BLUETOOTH_DEVICE_INFO_ *pbtdi, WCHAR *pszPasskey)
 {
@@ -957,8 +970,48 @@ static WINAPI BOOL tt_BluetoothSelectDevicesFree(void *pbtsdp)
     return TRUE;
 }
 
-static WINAPI DWORD tt_BluetoothMapClassOfDeviceToImageIndex(ULONG cod) { (void)cod; return 0u; }
-static WINAPI DWORD tt_BluetoothMapClassOfDeviceToString(ULONG cod) { (void)cod; return 0u; }
+static WINAPI DWORD tt_BluetoothMapClassOfDeviceToImageIndex(ULONG cod)
+{
+    /* Bluetooth Baseband Assigned Numbers: bits 12:8 = Major Device Class, bits 7:2 = Minor */
+    ULONG major = (cod >> 8) & 0x1Fu;
+    ULONG minor = (cod >> 2) & 0x3Fu;
+    switch (major) {
+    case 0x01u: /* Computer */
+        if (minor == 0x03u) return 2u; /* Laptop */
+        if (minor == 0x04u || minor == 0x05u) return 3u; /* Handheld / Palm */
+        return 1u; /* Desktop / Server / Generic Computer */
+    case 0x02u: /* Phone */
+        if (minor == 0x03u) return 5u; /* Smartphone */
+        return 4u; /* Cellular / Cordless / Modem */
+    case 0x03u: return 6u; /* LAN / Network Access Point */
+    case 0x04u: /* Audio/Video */
+        if (minor == 0x01u || minor == 0x02u || minor == 0x06u) return 7u; /* Headset / Headphones */
+        if (minor == 0x05u || minor == 0x07u || minor == 0x0Au) return 8u; /* Loudspeaker / HiFi */
+        return 9u; /* Generic A/V */
+    case 0x05u: /* Peripheral */
+        if ((minor & 0x30u) == 0x10u) return 10u; /* Keyboard */
+        if ((minor & 0x30u) == 0x20u) return 11u; /* Pointing device / Mouse */
+        if ((minor & 0x30u) == 0x30u) return 12u; /* Combo keyboard/mouse */
+        if ((minor & 0x0Fu) == 0x01u || (minor & 0x0Fu) == 0x02u) return 13u; /* Joystick / Gamepad */
+        return 14u; /* Generic Peripheral */
+    case 0x06u: /* Imaging */
+        if (minor & 0x20u) return 15u; /* Printer */
+        if (minor & 0x10u) return 16u; /* Scanner */
+        if (minor & 0x08u) return 17u; /* Camera */
+        return 18u; /* Display / Generic Imaging */
+    case 0x07u: return 19u; /* Wearable */
+    case 0x08u: return 20u; /* Toy */
+    case 0x09u: return 21u; /* Health */
+    default:    return 0u;  /* Misc / Uncategorized */
+    }
+}
+
+static WINAPI DWORD tt_BluetoothMapClassOfDeviceToString(ULONG cod)
+{
+    /* Returns non-zero bthprops string resource ID for recognized CoD classes, 0 for uncategorized/zero */
+    DWORD idx = tt_BluetoothMapClassOfDeviceToImageIndex(cod);
+    return idx ? (1000u + idx) : 0u;
+}
 
 /* ---- 5. Bluetooth LE GATT APIs ---- */
 

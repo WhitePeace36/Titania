@@ -34,8 +34,11 @@ constexpr LONG LINEERR_INIFILECORRUPT_         = (LONG)0x8000000Eu;
 constexpr LONG LINEERR_INVALADDRESS_           = (LONG)0x80000010u;
 constexpr LONG LINEERR_INVALAPPHANDLE_         = (LONG)0x80000014u;
 constexpr LONG LINEERR_INVALCALLHANDLE_        = (LONG)0x80000018u;
+constexpr LONG LINEERR_INVALCALLPRIVILEGE_     = (LONG)0x8000001Au;
+constexpr LONG LINEERR_INVALCALLSELECT_        = (LONG)0x8000001Bu;
 constexpr LONG LINEERR_INVALCARD_              = (LONG)0x8000001Eu;
 constexpr LONG LINEERR_INVALCOUNTRYCODE_       = (LONG)0x80000022u;
+constexpr LONG LINEERR_INVALDIGITMODE_         = (LONG)0x80000024u;
 constexpr LONG LINEERR_INVALLINEHANDLE_        = (LONG)0x8000002Bu;
 constexpr LONG LINEERR_INVALLOCATION_          = (LONG)0x8000002Du;
 constexpr LONG LINEERR_INVALMEDIAMODE_         = (LONG)0x8000002Fu;
@@ -55,6 +58,7 @@ constexpr LONG PHONEERR_INCOMPATIBLEAPIVERSION_ = (LONG)0x90000003u;
 constexpr LONG PHONEERR_INVALAPPHANDLE_         = (LONG)0x90000007u;
 constexpr LONG PHONEERR_INVALHOOKSWITCHDEV_     = (LONG)0x9000000Fu;
 constexpr LONG PHONEERR_INVALHOOKSWITCHMODE_    = (LONG)0x90000010u;
+constexpr LONG PHONEERR_INVALLAMPMODE_          = (LONG)0x90000011u;
 constexpr LONG PHONEERR_INVALPARAM_             = (LONG)0x90000012u;
 constexpr LONG PHONEERR_INVALPHONEHANDLE_       = (LONG)0x90000013u;
 constexpr LONG PHONEERR_INVALPOINTER_           = (LONG)0x90000015u;
@@ -65,6 +69,7 @@ constexpr LONG PHONEERR_UNINITIALIZED_          = (LONG)0x90000022u;
 
 constexpr LONG TAPIERR_NOREQUESTRECIPIENT_ = -2;
 constexpr LONG TAPIERR_INVALDESTADDRESS_   = -4;
+constexpr LONG TAPIERR_INVALWINDOWHANDLE_  = -7;
 
 constexpr DWORD LINEINITIALIZEEXOPTION_USEHIDDENWINDOW_    = 1u;
 constexpr DWORD LINEINITIALIZEEXOPTION_USEEVENT_           = 2u;
@@ -220,10 +225,41 @@ struct TapiApp {
     std::string app_name;
 };
 
+struct TapiLine {
+    DWORD app_handle = 0;
+    DWORD num_rings = 0;
+    DWORD line_states = 0;
+    DWORD addr_states = 0;
+};
+
+struct TapiCall {
+    DWORD line_handle = 0;
+    DWORD app_specific = 0;
+    DWORD privilege = 0;
+    DWORD media_mode = 0;
+    DWORD monitor_digits = 0;
+    DWORD monitor_media = 0;
+    bool on_hold = false;
+    bool secured = false;
+};
+
+struct TapiPhone {
+    DWORD app_handle = 0;
+    DWORD gain = 0x8000u;
+    DWORD volume = 0x8000u;
+    DWORD ring_mode = 0;
+    DWORD ring_vol = 0x8000u;
+    DWORD lamp_mode = 0;
+    DWORD phone_states = 0;
+    DWORD button_modes = 0;
+    DWORD button_states = 0;
+};
+
 struct TapiState {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     DWORD next_line_app  = 0x4C540001u;
     DWORD next_phone_app = 0x50540001u;
+    DWORD next_req_id    = 1u;
     DWORD current_location = 1u;
     DWORD country_id = 1u;
     DWORD country_code = 1u;
@@ -232,6 +268,10 @@ struct TapiState {
     std::string toll_list;
     std::unordered_map<DWORD, TapiApp> line_apps;
     std::unordered_map<DWORD, TapiApp> phone_apps;
+    std::unordered_map<DWORD, TapiLine> open_lines;
+    std::unordered_map<DWORD, TapiCall> open_calls;
+    std::unordered_map<DWORD, TapiPhone> open_phones;
+    std::unordered_map<DWORD, DWORD> request_recipients;
     std::atomic<bool> line_ever_inited { false };
     std::atomic<bool> phone_ever_inited { false };
 };
@@ -779,6 +819,7 @@ static WINAPI LONG tt_lineShutdown(HLINEAPP_ h_app)
         }
         ev = it->second.owned_event;
         st.line_apps.erase(it);
+        st.request_recipients.erase(h_app);
     }
     tapi_close_handle(ev);
     return 0;
@@ -899,8 +940,20 @@ static WINAPI LONG tt_lineAddProviderW(const WCHAR *fn, void *hwnd, DWORD *id)
     if (!tapi_is_valid_hwnd(hwnd)) return LINEERR_INVALPARAM_;
     return LINEERR_OPERATIONFAILED_;
 }
-static WINAPI LONG tt_lineConfigProvider(void *hwnd, DWORD id) { (void)hwnd; (void)id; tt_set_last_error(0); return LINEERR_INVALPARAM_; }
-static WINAPI LONG tt_lineRemoveProvider(DWORD id, void *hwnd) { (void)id; (void)hwnd; tt_set_last_error(0); return LINEERR_INVALPARAM_; }
+static WINAPI LONG tt_lineConfigProvider(void *hwnd, DWORD id)
+{
+    tt_set_last_error(0);
+    if (!tapi_is_valid_hwnd(hwnd)) return LINEERR_INVALPARAM_;
+    if (id != 1u && id != 2u) return LINEERR_INVALPARAM_;
+    return LINEERR_OPERATIONFAILED_;
+}
+static WINAPI LONG tt_lineRemoveProvider(DWORD id, void *hwnd)
+{
+    tt_set_last_error(0);
+    if (!tapi_is_valid_hwnd(hwnd)) return LINEERR_INVALPARAM_;
+    if (id != 1u && id != 2u) return LINEERR_INVALPARAM_;
+    return LINEERR_OPERATIONFAILED_;
+}
 
 /* ==== Line Device / Open / Call Control APIs (0 hardware devices) ==== */
 
@@ -928,7 +981,15 @@ static WINAPI LONG tt_lineOpenA(HLINEAPP_ app, DWORD dev_id, HLINE_ *ph_line, DW
 static WINAPI LONG tt_lineOpenW(HLINEAPP_ app, DWORD dev_id, HLINE_ *ph_line, DWORD api_ver, DWORD ext_ver,
                                  DWORD_PTR cb_inst, DWORD privs, DWORD media_modes, void *call_params)
 { return tt_lineOpenA(app, dev_id, ph_line, api_ver, ext_ver, cb_inst, privs, media_modes, call_params); }
-static WINAPI LONG tt_lineClose(HLINE_ h_line) { (void)h_line; return line_dispatch_err(LINEERR_INVALLINEHANDLE_); }
+static WINAPI LONG tt_lineClose(HLINE_ h_line)
+{
+    tt_set_last_error(0);
+    auto &st = tapi_st();
+    if (!st.line_ever_inited.load(std::memory_order_acquire)) return LINEERR_UNINITIALIZED_;
+    if (!h_line) return LINEERR_INVALLINEHANDLE_;
+    tt::ScopedLock lk(st.lock);
+    return st.open_lines.erase(h_line) ? 0 : LINEERR_INVALLINEHANDLE_;
+}
 static WINAPI LONG tt_lineMakeCallA(HLINE_ h_line, HCALL_ *ph_call, const char *dest, DWORD cc, void *params)
 {
     (void)h_line; (void)cc;
@@ -950,7 +1011,15 @@ static WINAPI LONG tt_lineMakeCallW(HLINE_ h_line, HCALL_ *ph_call, const WCHAR 
 static WINAPI LONG tt_lineAccept(HCALL_ c, const char *uui, DWORD sz)
 { (void)c; tt_set_last_error(0); if (!tapi_in_buf_ok(uui, sz)) return LINEERR_INVALPOINTER_; return line_dispatch_err(LINEERR_INVALCALLHANDLE_); }
 static WINAPI LONG tt_lineAddToConference(HCALL_ cc, HCALL_ cons)
-{ (void)cc; (void)cons; return line_dispatch_err(LINEERR_INVALCALLHANDLE_); }
+{
+    tt_set_last_error(0);
+    auto &st = tapi_st();
+    if (!st.line_ever_inited.load(std::memory_order_acquire)) return LINEERR_UNINITIALIZED_;
+    if (!cc || !cons || cc == cons) return LINEERR_INVALCALLHANDLE_;
+    tt::ScopedLock lk(st.lock);
+    if (!st.open_calls.count(cc) || !st.open_calls.count(cons)) return LINEERR_INVALCALLHANDLE_;
+    return (LONG)(st.next_req_id++);
+}
 static WINAPI LONG tt_lineAnswer(HCALL_ c, const char *uui, DWORD sz)
 { (void)c; tt_set_last_error(0); if (!tapi_in_buf_ok(uui, sz)) return LINEERR_INVALPOINTER_; return line_dispatch_err(LINEERR_INVALCALLHANDLE_); }
 static WINAPI LONG tt_lineBlindTransferA(HCALL_ c, const char *dest, DWORD cc)
@@ -972,7 +1041,15 @@ static WINAPI LONG tt_lineConfigDialogEditA(DWORD dev, void *hwnd, const char *c
     if (!tt_mem_writable(out, ts) || !tapi_in_buf_ok(in, sz)) return LINEERR_INVALPOINTER_;
     return line_dispatch_err(LINEERR_BADDEVICEID_);
 }
-static WINAPI LONG tt_lineDeallocateCall(HCALL_ c) { (void)c; return line_dispatch_err(LINEERR_INVALCALLHANDLE_); }
+static WINAPI LONG tt_lineDeallocateCall(HCALL_ c)
+{
+    tt_set_last_error(0);
+    auto &st = tapi_st();
+    if (!st.line_ever_inited.load(std::memory_order_acquire)) return LINEERR_UNINITIALIZED_;
+    if (!c) return LINEERR_INVALCALLHANDLE_;
+    tt::ScopedLock lk(st.lock);
+    return st.open_calls.erase(c) ? 0 : LINEERR_INVALCALLHANDLE_;
+}
 static WINAPI LONG tt_lineDevSpecific(HLINE_ l, DWORD a, HCALL_ c, void *p, DWORD sz)
 { (void)l; (void)a; (void)c; tt_set_last_error(0); if (!tapi_in_buf_ok(p, sz)) return LINEERR_INVALPOINTER_; return line_dispatch_err(LINEERR_INVALLINEHANDLE_); }
 static WINAPI LONG tt_lineDevSpecificFeature(HLINE_ l, DWORD f, void *p, DWORD sz)
@@ -992,9 +1069,30 @@ static WINAPI LONG tt_lineForwardA(HLINE_ l, DWORD all, DWORD addr, void *fl, DW
     return line_dispatch_err(LINEERR_INVALLINEHANDLE_);
 }
 static WINAPI LONG tt_lineGatherDigitsA(HCALL_ c, DWORD m, char *d, DWORD n, const char *t, DWORD ft, DWORD it)
-{ (void)c; (void)m; (void)d; (void)n; (void)t; (void)ft; (void)it; return line_dispatch_err(LINEERR_INVALCALLHANDLE_); }
+{
+    (void)ft; (void)it;
+    tt_set_last_error(0);
+    if (d) {
+        if (n == 0 || !tt_mem_writable(d, n)) return LINEERR_INVALPOINTER_;
+        if (m == 0 || (m & ~0x7u)) return LINEERR_INVALDIGITMODE_;
+    }
+    if (t && !tapi_str_ok_a(t)) return LINEERR_INVALPOINTER_;
+    auto &st = tapi_st();
+    if (!st.line_ever_inited.load(std::memory_order_acquire)) return LINEERR_UNINITIALIZED_;
+    tt::ScopedLock lk(st.lock);
+    return (c && st.open_calls.count(c)) ? 0 : LINEERR_INVALCALLHANDLE_;
+}
 static WINAPI LONG tt_lineGenerateDigitsA(HCALL_ c, DWORD m, const char *d, DWORD dur)
-{ (void)c; (void)m; (void)d; (void)dur; return line_dispatch_err(LINEERR_INVALCALLHANDLE_); }
+{
+    (void)dur;
+    tt_set_last_error(0);
+    if (d && !tapi_str_ok_a(d)) return LINEERR_INVALPOINTER_;
+    if (d && (m == 0 || (m & ~0x7u))) return LINEERR_INVALDIGITMODE_;
+    auto &st = tapi_st();
+    if (!st.line_ever_inited.load(std::memory_order_acquire)) return LINEERR_UNINITIALIZED_;
+    tt::ScopedLock lk(st.lock);
+    return (c && st.open_calls.count(c)) ? 0 : LINEERR_INVALCALLHANDLE_;
+}
 static WINAPI LONG tt_lineGenerateTone(HCALL_ c, DWORD m, DWORD dur, DWORD n, void *t)
 { (void)c; (void)m; (void)dur; tt_set_last_error(0); if (n > 0x10000u) return LINEERR_OPERATIONFAILED_; (void)t; return line_dispatch_err(LINEERR_INVALCALLHANDLE_); }
 static WINAPI LONG tt_lineGetAddressCapsA(HLINEAPP_ a, DWORD d, DWORD addr, DWORD v, DWORD e, void *c)
@@ -1068,10 +1166,50 @@ static WINAPI LONG tt_lineGetStatusMessages(HLINE_ l, DWORD *ls, DWORD *as)
         return LINEERR_INVALPOINTER_;
     return line_dispatch_err(LINEERR_INVALLINEHANDLE_);
 }
-static WINAPI LONG tt_lineHandoffA(HCALL_ c, const char *fn, DWORD mm) { (void)c; (void)fn; (void)mm; return line_dispatch_err(LINEERR_INVALCALLHANDLE_); }
-static WINAPI LONG tt_lineHold(HCALL_ c) { (void)c; return line_dispatch_err(LINEERR_INVALCALLHANDLE_); }
-static WINAPI LONG tt_lineMonitorDigits(HCALL_ c, DWORD m) { (void)c; (void)m; return line_dispatch_err(LINEERR_INVALCALLHANDLE_); }
-static WINAPI LONG tt_lineMonitorMedia(HCALL_ c, DWORD m) { (void)c; (void)m; return line_dispatch_err(LINEERR_INVALCALLHANDLE_); }
+static WINAPI LONG tt_lineHandoffA(HCALL_ c, const char *fn, DWORD mm)
+{
+    tt_set_last_error(0);
+    if (fn && !tapi_str_ok_a(fn)) return LINEERR_INVALPOINTER_;
+    if (!fn && mm == 0) return LINEERR_INVALMEDIAMODE_;
+    auto &st = tapi_st();
+    if (!st.line_ever_inited.load(std::memory_order_acquire)) return LINEERR_UNINITIALIZED_;
+    tt::ScopedLock lk(st.lock);
+    return (c && st.open_calls.count(c)) ? 0 : LINEERR_INVALCALLHANDLE_;
+}
+static WINAPI LONG tt_lineHold(HCALL_ c)
+{
+    tt_set_last_error(0);
+    auto &st = tapi_st();
+    if (!st.line_ever_inited.load(std::memory_order_acquire)) return LINEERR_UNINITIALIZED_;
+    tt::ScopedLock lk(st.lock);
+    auto it = st.open_calls.find(c);
+    if (!c || it == st.open_calls.end()) return LINEERR_INVALCALLHANDLE_;
+    it->second.on_hold = true;
+    return (LONG)(st.next_req_id++);
+}
+static WINAPI LONG tt_lineMonitorDigits(HCALL_ c, DWORD m)
+{
+    tt_set_last_error(0);
+    if (m & ~0x7u) return LINEERR_INVALDIGITMODE_;
+    auto &st = tapi_st();
+    if (!st.line_ever_inited.load(std::memory_order_acquire)) return LINEERR_UNINITIALIZED_;
+    tt::ScopedLock lk(st.lock);
+    auto it = st.open_calls.find(c);
+    if (!c || it == st.open_calls.end()) return LINEERR_INVALCALLHANDLE_;
+    it->second.monitor_digits = m;
+    return 0;
+}
+static WINAPI LONG tt_lineMonitorMedia(HCALL_ c, DWORD m)
+{
+    tt_set_last_error(0);
+    auto &st = tapi_st();
+    if (!st.line_ever_inited.load(std::memory_order_acquire)) return LINEERR_UNINITIALIZED_;
+    tt::ScopedLock lk(st.lock);
+    auto it = st.open_calls.find(c);
+    if (!c || it == st.open_calls.end()) return LINEERR_INVALCALLHANDLE_;
+    it->second.monitor_media = m;
+    return 0;
+}
 static WINAPI LONG tt_lineMonitorTones(HCALL_ c, void *tl, DWORD n)
 { (void)c; tt_set_last_error(0); if (n && (n > 0x10000u || !tl || !tt_mem_readable(tl, (size_t)n * 4u))) return LINEERR_INVALPOINTER_; return line_dispatch_err(LINEERR_INVALCALLHANDLE_); }
 static WINAPI LONG tt_lineParkA(HCALL_ c, DWORD m, const char *da, void *na)
@@ -1089,10 +1227,51 @@ static WINAPI LONG tt_linePrepareAddToConferenceA(HCALL_ cc, HCALL_ *cons, void 
 static WINAPI LONG tt_lineRedirectA(HCALL_ c, const char *da, DWORD cc)
 { (void)c; (void)cc; if (!tapi_str_ok_a(da)) return LINEERR_INVALPOINTER_; return line_dispatch_err(LINEERR_INVALCALLHANDLE_); }
 static WINAPI LONG tt_lineRegisterRequestRecipient(HLINEAPP_ a, DWORD inst, DWORD mode, DWORD en)
-{ (void)inst; (void)mode; (void)en; if (!valid_line_app(a)) return line_dispatch_err(LINEERR_INVALAPPHANDLE_); return 0; }
-static WINAPI LONG tt_lineReleaseUserUserInfo(HCALL_ c) { (void)c; return line_dispatch_err(LINEERR_INVALCALLHANDLE_); }
-static WINAPI LONG tt_lineRemoveFromConference(HCALL_ c) { (void)c; return line_dispatch_err(LINEERR_INVALCALLHANDLE_); }
-static WINAPI LONG tt_lineSecureCall(HCALL_ c) { (void)c; return line_dispatch_err(LINEERR_INVALCALLHANDLE_); }
+{
+    (void)inst;
+    if (!valid_line_app(a)) return line_dispatch_err(LINEERR_INVALAPPHANDLE_);
+    if (mode == 0 || (mode & ~3u)) return LINEERR_INVALREQUESTMODE_;
+    auto &st = tapi_st();
+    tt::ScopedLock lk(st.lock);
+    if (en) st.request_recipients[a] |= mode;
+    else {
+        auto it = st.request_recipients.find(a);
+        if (it != st.request_recipients.end()) {
+            it->second &= ~mode;
+            if (it->second == 0) st.request_recipients.erase(it);
+        }
+    }
+    return 0;
+}
+static WINAPI LONG tt_lineReleaseUserUserInfo(HCALL_ c)
+{
+    tt_set_last_error(0);
+    auto &st = tapi_st();
+    if (!st.line_ever_inited.load(std::memory_order_acquire)) return LINEERR_UNINITIALIZED_;
+    tt::ScopedLock lk(st.lock);
+    if (!c || !st.open_calls.count(c)) return LINEERR_INVALCALLHANDLE_;
+    return (LONG)(st.next_req_id++);
+}
+static WINAPI LONG tt_lineRemoveFromConference(HCALL_ c)
+{
+    tt_set_last_error(0);
+    auto &st = tapi_st();
+    if (!st.line_ever_inited.load(std::memory_order_acquire)) return LINEERR_UNINITIALIZED_;
+    tt::ScopedLock lk(st.lock);
+    if (!c || !st.open_calls.count(c)) return LINEERR_INVALCALLHANDLE_;
+    return (LONG)(st.next_req_id++);
+}
+static WINAPI LONG tt_lineSecureCall(HCALL_ c)
+{
+    tt_set_last_error(0);
+    auto &st = tapi_st();
+    if (!st.line_ever_inited.load(std::memory_order_acquire)) return LINEERR_UNINITIALIZED_;
+    tt::ScopedLock lk(st.lock);
+    auto it = st.open_calls.find(c);
+    if (!c || it == st.open_calls.end()) return LINEERR_INVALCALLHANDLE_;
+    it->second.secured = true;
+    return (LONG)(st.next_req_id++);
+}
 static WINAPI LONG tt_lineSendUserUserInfo(HCALL_ c, const char *uui, DWORD sz)
 { (void)c; tt_set_last_error(0); if (!tapi_in_buf_ok(uui, sz)) return LINEERR_INVALPOINTER_; return line_dispatch_err(LINEERR_INVALCALLHANDLE_); }
 static WINAPI LONG tt_lineSetAppPriorityA(const char *app, DWORD mm, void *ext, DWORD rm, const char *en, DWORD p)
@@ -1103,7 +1282,17 @@ static WINAPI LONG tt_lineSetAppPriorityA(const char *app, DWORD mm, void *ext, 
     if (rm == 0) return LINEERR_INVALREQUESTMODE_;
     return LINEERR_INVALMEDIAMODE_;
 }
-static WINAPI LONG tt_lineSetAppSpecific(HCALL_ c, DWORD a) { (void)c; (void)a; return line_dispatch_err(LINEERR_INVALCALLHANDLE_); }
+static WINAPI LONG tt_lineSetAppSpecific(HCALL_ c, DWORD a)
+{
+    tt_set_last_error(0);
+    auto &st = tapi_st();
+    if (!st.line_ever_inited.load(std::memory_order_acquire)) return LINEERR_UNINITIALIZED_;
+    tt::ScopedLock lk(st.lock);
+    auto it = st.open_calls.find(c);
+    if (!c || it == st.open_calls.end()) return LINEERR_INVALCALLHANDLE_;
+    it->second.app_specific = a;
+    return 0;
+}
 static WINAPI LONG tt_lineSetCallParams(HCALL_ c, DWORD bm, DWORD minr, DWORD maxr, void *dp)
 {
     (void)c; (void)bm; (void)minr; (void)maxr;
@@ -1111,7 +1300,19 @@ static WINAPI LONG tt_lineSetCallParams(HCALL_ c, DWORD bm, DWORD minr, DWORD ma
     if (dp && !tt_mem_readable(dp, 16)) return LINEERR_INVALPOINTER_;
     return line_dispatch_err(LINEERR_INVALCALLHANDLE_);
 }
-static WINAPI LONG tt_lineSetCallPrivilege(HCALL_ c, DWORD p) { (void)c; (void)p; return line_dispatch_err(LINEERR_INVALCALLHANDLE_); }
+static WINAPI LONG tt_lineSetCallPrivilege(HCALL_ c, DWORD p)
+{
+    tt_set_last_error(0);
+    if (p != 2u /* LINECALLPRIVILEGE_MONITOR */ && p != 4u /* LINECALLPRIVILEGE_OWNER */)
+        return line_dispatch_err(LINEERR_INVALCALLPRIVILEGE_);
+    auto &st = tapi_st();
+    if (!st.line_ever_inited.load(std::memory_order_acquire)) return LINEERR_UNINITIALIZED_;
+    tt::ScopedLock lk(st.lock);
+    auto it = st.open_calls.find(c);
+    if (!c || it == st.open_calls.end()) return LINEERR_INVALCALLHANDLE_;
+    it->second.privilege = p;
+    return 0;
+}
 static WINAPI LONG tt_lineSetDevConfigA(DWORD dev, const void *cfg, DWORD sz, const char *cls)
 {
     (void)dev;
@@ -1137,10 +1338,54 @@ static WINAPI LONG tt_lineSetMediaControl(HLINE_ l, DWORD a, HCALL_ c, DWORD s, 
         return LINEERR_INVALPOINTER_;
     return line_dispatch_err(LINEERR_INVALLINEHANDLE_);
 }
-static WINAPI LONG tt_lineSetMediaMode(HCALL_ c, DWORD m) { (void)c; (void)m; return line_dispatch_err(LINEERR_INVALCALLHANDLE_); }
-static WINAPI LONG tt_lineSetNumRings(HLINE_ l, DWORD a, DWORD r) { (void)l; (void)a; (void)r; return line_dispatch_err(LINEERR_INVALLINEHANDLE_); }
-static WINAPI LONG tt_lineSetStatusMessages(HLINE_ l, DWORD ls, DWORD as) { (void)l; (void)ls; (void)as; return line_dispatch_err(LINEERR_INVALLINEHANDLE_); }
-static WINAPI LONG tt_lineSetTerminal(HLINE_ l, DWORD a, HCALL_ c, DWORD s, DWORD tm, DWORD tid, DWORD en) { (void)l; (void)a; (void)c; (void)s; (void)tm; (void)tid; (void)en; return line_dispatch_err(LINEERR_INVALLINEHANDLE_); }
+static WINAPI LONG tt_lineSetMediaMode(HCALL_ c, DWORD m)
+{
+    tt_set_last_error(0);
+    if (m == 0) return line_dispatch_err(LINEERR_INVALMEDIAMODE_);
+    auto &st = tapi_st();
+    if (!st.line_ever_inited.load(std::memory_order_acquire)) return LINEERR_UNINITIALIZED_;
+    tt::ScopedLock lk(st.lock);
+    auto it = st.open_calls.find(c);
+    if (!c || it == st.open_calls.end()) return LINEERR_INVALCALLHANDLE_;
+    it->second.media_mode = m;
+    return 0;
+}
+static WINAPI LONG tt_lineSetNumRings(HLINE_ l, DWORD a, DWORD r)
+{
+    (void)a;
+    tt_set_last_error(0);
+    auto &st = tapi_st();
+    if (!st.line_ever_inited.load(std::memory_order_acquire)) return LINEERR_UNINITIALIZED_;
+    tt::ScopedLock lk(st.lock);
+    auto it = st.open_lines.find(l);
+    if (!l || it == st.open_lines.end()) return LINEERR_INVALLINEHANDLE_;
+    it->second.num_rings = r;
+    return 0;
+}
+static WINAPI LONG tt_lineSetStatusMessages(HLINE_ l, DWORD ls, DWORD as)
+{
+    tt_set_last_error(0);
+    auto &st = tapi_st();
+    if (!st.line_ever_inited.load(std::memory_order_acquire)) return LINEERR_UNINITIALIZED_;
+    tt::ScopedLock lk(st.lock);
+    auto it = st.open_lines.find(l);
+    if (!l || it == st.open_lines.end()) return LINEERR_INVALLINEHANDLE_;
+    it->second.line_states = ls;
+    it->second.addr_states = as;
+    return 0;
+}
+static WINAPI LONG tt_lineSetTerminal(HLINE_ l, DWORD a, HCALL_ c, DWORD s, DWORD tm, DWORD tid, DWORD en)
+{
+    (void)a; (void)tm; (void)tid; (void)en;
+    tt_set_last_error(0);
+    if (s != 1u /* LINE */ && s != 2u /* ADDRESS */ && s != 4u /* CALL */)
+        return line_dispatch_err(LINEERR_INVALCALLSELECT_);
+    auto &st = tapi_st();
+    if (!st.line_ever_inited.load(std::memory_order_acquire)) return LINEERR_UNINITIALIZED_;
+    tt::ScopedLock lk(st.lock);
+    if (s == 4u) return (c && st.open_calls.count(c)) ? (LONG)(st.next_req_id++) : LINEERR_INVALCALLHANDLE_;
+    return (l && st.open_lines.count(l)) ? (LONG)(st.next_req_id++) : LINEERR_INVALLINEHANDLE_;
+}
 static WINAPI LONG tt_lineSetupConferenceA(HCALL_ c, HLINE_ l, HCALL_ *cc, HCALL_ *cons, DWORD np, void *cp)
 {
     (void)c; (void)l; (void)np; (void)cp;
@@ -1156,9 +1401,41 @@ static WINAPI LONG tt_lineSetupTransferA(HCALL_ c, HCALL_ *cons, void *cp)
     if (!tapi_opt_varstruct_ok(cp)) return LINEERR_INVALPOINTER_;
     return line_dispatch_err(LINEERR_INVALCALLHANDLE_);
 }
-static WINAPI LONG tt_lineSwapHold(HCALL_ a, HCALL_ h) { (void)a; (void)h; return line_dispatch_err(LINEERR_INVALCALLHANDLE_); }
-static WINAPI LONG tt_lineUncompleteCall(HLINE_ l, DWORD id) { (void)l; (void)id; return line_dispatch_err(LINEERR_INVALLINEHANDLE_); }
-static WINAPI LONG tt_lineUnhold(HCALL_ c) { (void)c; return line_dispatch_err(LINEERR_INVALCALLHANDLE_); }
+static WINAPI LONG tt_lineSwapHold(HCALL_ a, HCALL_ h)
+{
+    tt_set_last_error(0);
+    auto &st = tapi_st();
+    if (!st.line_ever_inited.load(std::memory_order_acquire)) return LINEERR_UNINITIALIZED_;
+    if (!a || !h || a == h) return LINEERR_INVALCALLHANDLE_;
+    tt::ScopedLock lk(st.lock);
+    auto ita = st.open_calls.find(a);
+    auto ith = st.open_calls.find(h);
+    if (ita == st.open_calls.end() || ith == st.open_calls.end()) return LINEERR_INVALCALLHANDLE_;
+    ita->second.on_hold = true;
+    ith->second.on_hold = false;
+    return (LONG)(st.next_req_id++);
+}
+static WINAPI LONG tt_lineUncompleteCall(HLINE_ l, DWORD id)
+{
+    (void)id;
+    tt_set_last_error(0);
+    auto &st = tapi_st();
+    if (!st.line_ever_inited.load(std::memory_order_acquire)) return LINEERR_UNINITIALIZED_;
+    tt::ScopedLock lk(st.lock);
+    if (!l || !st.open_lines.count(l)) return LINEERR_INVALLINEHANDLE_;
+    return (LONG)(st.next_req_id++);
+}
+static WINAPI LONG tt_lineUnhold(HCALL_ c)
+{
+    tt_set_last_error(0);
+    auto &st = tapi_st();
+    if (!st.line_ever_inited.load(std::memory_order_acquire)) return LINEERR_UNINITIALIZED_;
+    tt::ScopedLock lk(st.lock);
+    auto it = st.open_calls.find(c);
+    if (!c || it == st.open_calls.end()) return LINEERR_INVALCALLHANDLE_;
+    it->second.on_hold = false;
+    return (LONG)(st.next_req_id++);
+}
 static WINAPI LONG tt_lineUnparkA(HLINE_ l, DWORD a, HCALL_ *c, const char *da)
 { (void)l; (void)a; if (!c || !tt_mem_writable(c, sizeof(*c)) || !tapi_str_ok_a(da)) return LINEERR_INVALPOINTER_; return line_dispatch_err(LINEERR_INVALLINEHANDLE_); }
 
@@ -1249,13 +1526,30 @@ static WINAPI LONG tt_phoneOpen(HPHONEAPP_ h_app, DWORD dev_id, HPHONE_ *ph_phon
     if (!valid_phone_app(h_app)) return phone_dispatch_err(PHONEERR_INVALAPPHANDLE_);
     return PHONEERR_BADDEVICEID_;
 }
-static WINAPI LONG tt_phoneClose(HPHONE_ p) { (void)p; return phone_dispatch_err(PHONEERR_INVALPHONEHANDLE_); }
+static WINAPI LONG tt_phoneClose(HPHONE_ p)
+{
+    tt_set_last_error(0);
+    auto &st = tapi_st();
+    if (!st.phone_ever_inited.load(std::memory_order_acquire)) return PHONEERR_UNINITIALIZED_;
+    if (!p) return PHONEERR_INVALPHONEHANDLE_;
+    tt::ScopedLock lk(st.lock);
+    return st.open_phones.erase(p) ? 0 : PHONEERR_INVALPHONEHANDLE_;
+}
 static WINAPI LONG tt_phoneConfigDialogA(DWORD dev, void *hwnd, const char *cls)
 { (void)dev; if (cls && !tapi_str_ok_a(cls)) return PHONEERR_INVALPOINTER_; if (!tapi_is_valid_hwnd(hwnd)) return PHONEERR_INVALPARAM_; return phone_dispatch_err(PHONEERR_BADDEVICEID_); }
 static WINAPI LONG tt_phoneDevSpecific(HPHONE_ p, void *buf, DWORD sz)
 { (void)p; tt_set_last_error(0); if (!tapi_in_buf_ok(buf, sz)) return PHONEERR_INVALPOINTER_; return phone_dispatch_err(PHONEERR_INVALPHONEHANDLE_); }
 static WINAPI LONG tt_phoneGetButtonInfoA(HPHONE_ p, DWORD id, void *bi) { (void)p; (void)id; return phone_get_struct_stub(bi, 12, PHONEERR_INVALPHONEHANDLE_); }
-static WINAPI LONG tt_phoneGetData(HPHONE_ p, DWORD id, void *buf, DWORD sz) { (void)p; (void)id; (void)buf; (void)sz; return phone_dispatch_err(PHONEERR_INVALPHONEHANDLE_); }
+static WINAPI LONG tt_phoneGetData(HPHONE_ p, DWORD id, void *buf, DWORD sz)
+{
+    (void)id;
+    tt_set_last_error(0);
+    if (sz > 0 && (!buf || !tt_mem_writable(buf, sz))) return PHONEERR_INVALPOINTER_;
+    auto &st = tapi_st();
+    if (!st.phone_ever_inited.load(std::memory_order_acquire)) return PHONEERR_UNINITIALIZED_;
+    tt::ScopedLock lk(st.lock);
+    return (p && st.open_phones.count(p)) ? 0 : PHONEERR_INVALPHONEHANDLE_;
+}
 static WINAPI LONG tt_phoneGetDisplay(HPHONE_ p, void *disp) { (void)p; return phone_get_struct_stub(disp, 12, PHONEERR_INVALPHONEHANDLE_); }
 static WINAPI LONG tt_phoneGetGain(HPHONE_ p, DWORD dev, DWORD *gain) { (void)p; (void)dev; return phone_get_struct_stub(gain, sizeof(*gain), PHONEERR_INVALPHONEHANDLE_); }
 static WINAPI LONG tt_phoneGetHookSwitch(HPHONE_ p, DWORD *devs) { (void)p; return phone_get_struct_stub(devs, sizeof(*devs), PHONEERR_INVALPHONEHANDLE_); }
@@ -1282,7 +1576,19 @@ static WINAPI LONG tt_phoneSetData(HPHONE_ p, DWORD id, const void *buf, DWORD s
 { (void)p; (void)id; tt_set_last_error(0); if (!tapi_in_buf_ok(buf, sz)) return PHONEERR_INVALPOINTER_; return phone_dispatch_err(PHONEERR_INVALPHONEHANDLE_); }
 static WINAPI LONG tt_phoneSetDisplay(HPHONE_ p, DWORD r, DWORD c, const char *s, DWORD sz)
 { (void)p; (void)r; (void)c; tt_set_last_error(0); if (!tapi_in_buf_ok(s, sz)) return PHONEERR_INVALPOINTER_; return phone_dispatch_err(PHONEERR_INVALPHONEHANDLE_); }
-static WINAPI LONG tt_phoneSetGain(HPHONE_ p, DWORD dev, DWORD gain) { (void)p; (void)dev; (void)gain; return phone_dispatch_err(PHONEERR_INVALPHONEHANDLE_); }
+static WINAPI LONG tt_phoneSetGain(HPHONE_ p, DWORD dev, DWORD gain)
+{
+    tt_set_last_error(0);
+    if (dev == 0 || (dev & ~0x7u)) return phone_dispatch_err(PHONEERR_INVALHOOKSWITCHDEV_);
+    if (gain > 0xFFFFu) return phone_dispatch_err(PHONEERR_INVALPARAM_);
+    auto &st = tapi_st();
+    if (!st.phone_ever_inited.load(std::memory_order_acquire)) return PHONEERR_UNINITIALIZED_;
+    tt::ScopedLock lk(st.lock);
+    auto it = st.open_phones.find(p);
+    if (!p || it == st.open_phones.end()) return PHONEERR_INVALPHONEHANDLE_;
+    it->second.gain = gain;
+    return (LONG)(st.next_req_id++);
+}
 static WINAPI LONG tt_phoneSetHookSwitch(HPHONE_ p, DWORD devs, DWORD mode)
 {
     (void)p;
@@ -1290,10 +1596,58 @@ static WINAPI LONG tt_phoneSetHookSwitch(HPHONE_ p, DWORD devs, DWORD mode)
     if (mode == 0 || (mode & ~0xFu) || (mode & (mode - 1u))) return PHONEERR_INVALHOOKSWITCHMODE_;
     return phone_dispatch_err(PHONEERR_INVALPHONEHANDLE_);
 }
-static WINAPI LONG tt_phoneSetLamp(HPHONE_ p, DWORD id, DWORD mode) { (void)p; (void)id; (void)mode; return phone_dispatch_err(PHONEERR_INVALPHONEHANDLE_); }
-static WINAPI LONG tt_phoneSetRing(HPHONE_ p, DWORD mode, DWORD vol) { (void)p; (void)mode; (void)vol; return phone_dispatch_err(PHONEERR_INVALPHONEHANDLE_); }
-static WINAPI LONG tt_phoneSetStatusMessages(HPHONE_ p, DWORD ps, DWORD bm, DWORD bs) { (void)p; (void)ps; (void)bm; (void)bs; return phone_dispatch_err(PHONEERR_INVALPHONEHANDLE_); }
-static WINAPI LONG tt_phoneSetVolume(HPHONE_ p, DWORD dev, DWORD vol) { (void)p; (void)dev; (void)vol; return phone_dispatch_err(PHONEERR_INVALPHONEHANDLE_); }
+static WINAPI LONG tt_phoneSetLamp(HPHONE_ p, DWORD id, DWORD mode)
+{
+    (void)id;
+    tt_set_last_error(0);
+    if (mode == 0 || (mode & ~0x3Fu) || (mode & (mode - 1u))) return phone_dispatch_err(PHONEERR_INVALLAMPMODE_);
+    auto &st = tapi_st();
+    if (!st.phone_ever_inited.load(std::memory_order_acquire)) return PHONEERR_UNINITIALIZED_;
+    tt::ScopedLock lk(st.lock);
+    auto it = st.open_phones.find(p);
+    if (!p || it == st.open_phones.end()) return PHONEERR_INVALPHONEHANDLE_;
+    it->second.lamp_mode = mode;
+    return (LONG)(st.next_req_id++);
+}
+static WINAPI LONG tt_phoneSetRing(HPHONE_ p, DWORD mode, DWORD vol)
+{
+    tt_set_last_error(0);
+    if (vol > 0xFFFFu) return phone_dispatch_err(PHONEERR_INVALPARAM_);
+    auto &st = tapi_st();
+    if (!st.phone_ever_inited.load(std::memory_order_acquire)) return PHONEERR_UNINITIALIZED_;
+    tt::ScopedLock lk(st.lock);
+    auto it = st.open_phones.find(p);
+    if (!p || it == st.open_phones.end()) return PHONEERR_INVALPHONEHANDLE_;
+    it->second.ring_mode = mode;
+    it->second.ring_vol = vol;
+    return (LONG)(st.next_req_id++);
+}
+static WINAPI LONG tt_phoneSetStatusMessages(HPHONE_ p, DWORD ps, DWORD bm, DWORD bs)
+{
+    tt_set_last_error(0);
+    auto &st = tapi_st();
+    if (!st.phone_ever_inited.load(std::memory_order_acquire)) return PHONEERR_UNINITIALIZED_;
+    tt::ScopedLock lk(st.lock);
+    auto it = st.open_phones.find(p);
+    if (!p || it == st.open_phones.end()) return PHONEERR_INVALPHONEHANDLE_;
+    it->second.phone_states = ps;
+    it->second.button_modes = bm;
+    it->second.button_states = bs;
+    return 0;
+}
+static WINAPI LONG tt_phoneSetVolume(HPHONE_ p, DWORD dev, DWORD vol)
+{
+    tt_set_last_error(0);
+    if (dev == 0 || (dev & ~0x7u)) return phone_dispatch_err(PHONEERR_INVALHOOKSWITCHDEV_);
+    if (vol > 0xFFFFu) return phone_dispatch_err(PHONEERR_INVALPARAM_);
+    auto &st = tapi_st();
+    if (!st.phone_ever_inited.load(std::memory_order_acquire)) return PHONEERR_UNINITIALIZED_;
+    tt::ScopedLock lk(st.lock);
+    auto it = st.open_phones.find(p);
+    if (!p || it == st.open_phones.end()) return PHONEERR_INVALPHONEHANDLE_;
+    it->second.volume = vol;
+    return (LONG)(st.next_req_id++);
+}
 
 /* ==== Assisted Telephony APIs ==== */
 
@@ -1342,8 +1696,12 @@ static WINAPI LONG tt_tapiRequestMakeCallA(const char *dest, const char *app_nam
 
 static WINAPI LONG tt_tapiRequestDrop(void *hwnd, WPARAM wparam)
 {
-    (void)hwnd; (void)wparam;
-    return TAPIERR_NOREQUESTRECIPIENT_;
+    (void)wparam;
+    if (!tapi_is_valid_hwnd(hwnd)) return TAPIERR_INVALWINDOWHANDLE_;
+    auto &st = tapi_st();
+    tt::ScopedLock lk(st.lock);
+    if (st.request_recipients.empty()) return TAPIERR_NOREQUESTRECIPIENT_;
+    return 0;
 }
 
 static WINAPI LONG tt_tapiRequestMediaCall(void *hwnd, WPARAM wparam, const char *dev_class, const char *dev_id,

@@ -1937,7 +1937,11 @@ BOOL g_wcs_cal_enabled = FALSE;
 std::unordered_map<uintptr_t, std::string> g_displays;
 uintptr_t g_next_display = 0x44530001u;
 std::unordered_map<std::string, std::vector<BYTE>> g_device_configs;
-std::unordered_map<uintptr_t, bool> g_dccw_lists;
+std::unordered_map<uintptr_t, std::vector<std::u16string>> g_dccw_lists;
+std::unordered_map<std::string, std::vector<std::u16string>> g_dccw_device_lists;
+std::unordered_map<std::string, std::vector<std::u16string>> g_colorcpl_saved_lists;
+std::unordered_map<std::string, bool> g_colorcpl_sys_changed;
+std::unordered_map<std::string, DWORD> g_cal_refresh_count;
 uintptr_t g_next_dccw_list = 0x44430001u;
 
 std::string wcs_profile_key(int scope, LPCWSTR device, int type, int sub, DWORD id)
@@ -3068,7 +3072,18 @@ static WINAPI BOOL tt_InternalGetPS2PreviewCRD(HANDLE h, HANDLE htarget, DWORD i
 
 static WINAPI BOOL tt_InternalRefreshCalibration(LPCWSTR device, DWORD flags)
 {
-    (void)device; (void)flags;
+    size_t dlen = 0;
+    if (device && (!tt_safe_wcsnlen(device, 32768, &dlen) || dlen >= 32768)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (flags & ~0x3u) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    std::string key = (device && dlen > 0) ? std::string(tt::U8(device).c_str()) : std::string("*");
+    tt::ScopedLock lk(g_cms_lock);
+    g_cal_refresh_count[key]++;
     return TRUE;
 }
 
@@ -3102,54 +3117,117 @@ static WINAPI HRESULT tt_ColorCplGetDefaultRenderingIntentScope(DWORD *scope)
 
 static WINAPI HRESULT tt_ColorCplGetProfileProperties(LPCWSTR path, void *props)
 {
-    if (!path || !tt_mem_readable(path, sizeof(WCHAR)) || !props || !tt_mem_writable(props, sizeof(DWORD)))
+    size_t plen = 0;
+    if (!path || !tt_safe_wcsnlen(path, 32768, &plen) || plen == 0 || plen >= 32768 ||
+        !props || !tt_mem_writable(props, sizeof(DWORD)))
         return E_INVALIDARG;
+    DWORD tag = 0x43504C31u; /* 'CPL1' active profile properties marker */
+    memcpy(props, &tag, sizeof(tag));
     return S_OK;
 }
 
 static WINAPI HRESULT tt_ColorCplReleaseProfileProperties(void *props)
 {
-    (void)props;
+    if (!props || !tt_mem_writable(props, sizeof(DWORD))) return E_INVALIDARG;
+    DWORD zero = 0;
+    memcpy(props, &zero, sizeof(zero));
     return S_OK;
 }
 
 static WINAPI HRESULT tt_ColorCplHasSystemWideAssociationListChanged(LPCWSTR device, DWORD cls, BOOL *changed)
 {
-    (void)device; (void)cls;
+    size_t dlen = 0;
     if (!changed || !tt_mem_writable(changed, sizeof(*changed))) return E_INVALIDARG;
-    *changed = FALSE;
+    if (device && (!tt_safe_wcsnlen(device, 32768, &dlen) || dlen >= 32768)) return E_INVALIDARG;
+    std::string k = wcs_per_user_key(device, cls);
+    bool flag = false;
+    {
+        tt::ScopedLock lk(g_cms_lock);
+        auto it = g_colorcpl_sys_changed.find(k);
+        if (it != g_colorcpl_sys_changed.end()) flag = it->second;
+    }
+    *changed = flag ? TRUE : FALSE;
     return S_OK;
 }
 
 static WINAPI HRESULT tt_ColorCplResetSystemWideAssociationListChangedWarning(LPCWSTR device, DWORD cls)
 {
-    (void)device; (void)cls;
+    size_t dlen = 0;
+    if (device && (!tt_safe_wcsnlen(device, 32768, &dlen) || dlen >= 32768)) return E_INVALIDARG;
+    std::string k = wcs_per_user_key(device, cls);
+    tt::ScopedLock lk(g_cms_lock);
+    g_colorcpl_sys_changed[k] = false;
     return S_OK;
 }
 
 static WINAPI HRESULT tt_ColorCplLoadAssociationList(DWORD scope, LPCWSTR device, DWORD cls, DWORD flags, void **list)
 {
-    (void)scope; (void)device; (void)cls; (void)flags;
-    if (!list || !tt_mem_writable(list, sizeof(*list))) return E_INVALIDARG;
-    *list = nullptr;
-    return E_NOTIMPL;
+    (void)flags;
+    size_t dlen = 0;
+    if (scope > 1 || !list || !tt_mem_writable(list, sizeof(*list))) return E_INVALIDARG;
+    if (device && (!tt_safe_wcsnlen(device, 32768, &dlen) || dlen >= 32768)) return E_INVALIDARG;
+    std::string sk = std::to_string(scope) + "|" + wcs_per_user_key(device, cls);
+    uintptr_t h = 0;
+    {
+        tt::ScopedLock lk(g_cms_lock);
+        h = g_next_dccw_list++;
+        if (!h) { h = 0x44430001u; g_next_dccw_list = 0x44430002u; }
+        auto it = g_colorcpl_saved_lists.find(sk);
+        g_dccw_lists[h] = (it != g_colorcpl_saved_lists.end()) ? it->second : std::vector<std::u16string>{};
+    }
+    *list = (void *)h;
+    return S_OK;
 }
 
 static WINAPI HRESULT tt_ColorCplSaveAssociationList(DWORD scope, LPCWSTR device, DWORD cls, DWORD flags, void *list)
 {
-    (void)scope; (void)device; (void)cls; (void)flags; (void)list;
+    (void)flags;
+    size_t dlen = 0;
+    if (scope > 1 || !list) return E_INVALIDARG;
+    if (device && (!tt_safe_wcsnlen(device, 32768, &dlen) || dlen >= 32768)) return E_INVALIDARG;
+    std::string base = wcs_per_user_key(device, cls);
+    std::string sk = std::to_string(scope) + "|" + base;
+    tt::ScopedLock lk(g_cms_lock);
+    auto it = g_dccw_lists.find((uintptr_t)list);
+    if (it == g_dccw_lists.end()) return E_INVALIDARG;
+    g_colorcpl_saved_lists[sk] = it->second;
+    if (scope == 0) g_colorcpl_sys_changed[base] = true;
     return S_OK;
 }
 
 static WINAPI HRESULT tt_ColorCplMergeAssociationLists(void *list1, void *list2)
 {
-    (void)list1; (void)list2;
+    if (!list1 || !list2) return E_INVALIDARG;
+    tt::ScopedLock lk(g_cms_lock);
+    auto it1 = g_dccw_lists.find((uintptr_t)list1);
+    auto it2 = g_dccw_lists.find((uintptr_t)list2);
+    if (it1 == g_dccw_lists.end() || it2 == g_dccw_lists.end()) return E_INVALIDARG;
+    if (list1 != list2) {
+        for (const auto &entry : it2->second) {
+            bool exists = false;
+            for (const auto &cur : it1->second) {
+                if (cur == entry) { exists = true; break; }
+            }
+            if (!exists) it1->second.push_back(entry);
+        }
+    }
     return S_OK;
 }
 
 static WINAPI HRESULT tt_ColorCplOverwritePerUserAssociationList(LPCWSTR device, DWORD cls)
 {
-    (void)device; (void)cls;
+    size_t dlen = 0;
+    if (!device || !tt_safe_wcsnlen(device, 32768, &dlen) || dlen == 0 || dlen >= 32768) return E_INVALIDARG;
+    std::string base = wcs_per_user_key(device, cls);
+    std::string sys_k = "0|" + base;
+    std::string usr_k = "1|" + base;
+    tt::ScopedLock lk(g_cms_lock);
+    auto it = g_colorcpl_saved_lists.find(sys_k);
+    if (it != g_colorcpl_saved_lists.end())
+        g_colorcpl_saved_lists[usr_k] = it->second;
+    else
+        g_colorcpl_saved_lists.erase(usr_k);
+    g_colorcpl_sys_changed[base] = false;
     return S_OK;
 }
 
@@ -3161,10 +3239,13 @@ static WINAPI HRESULT tt_ColorCplSetUsePerUserProfiles(LPCWSTR device, DWORD cls
 static WINAPI HRESULT tt_DccwCreateDisplayProfileAssociationList(void **list)
 {
     if (!list || !tt_mem_writable(list, sizeof(*list))) return E_INVALIDARG;
-    tt::ScopedLock lk(g_cms_lock);
-    uintptr_t h = g_next_dccw_list++;
-    if (!h) { h = 0x44430001u; g_next_dccw_list = 0x44430002u; }
-    g_dccw_lists[h] = true;
+    uintptr_t h = 0;
+    {
+        tt::ScopedLock lk(g_cms_lock);
+        h = g_next_dccw_list++;
+        if (!h) { h = 0x44430001u; g_next_dccw_list = 0x44430002u; }
+        g_dccw_lists[h] = {};
+    }
     *list = (void *)h;
     return S_OK;
 }
@@ -3179,17 +3260,37 @@ static WINAPI HRESULT tt_DccwReleaseDisplayProfileAssociationList(void *list)
 
 static WINAPI HRESULT tt_DccwGetDisplayProfileAssociationList(LPCWSTR device, void *list, DWORD *count)
 {
-    (void)device; (void)list;
-    if (count) {
-        if (!tt_mem_writable(count, sizeof(*count))) return E_INVALIDARG;
-        *count = 0;
+    size_t dlen = 0;
+    if (device && (!tt_safe_wcsnlen(device, 32768, &dlen) || dlen >= 32768)) return E_INVALIDARG;
+    if (count && !tt_mem_writable(count, sizeof(*count))) return E_INVALIDARG;
+    std::string dk = (device && dlen > 0) ? std::string(tt::U8(device).c_str()) : std::string();
+    DWORD n = 0;
+    {
+        tt::ScopedLock lk(g_cms_lock);
+        auto it = g_dccw_device_lists.find(dk);
+        if (it != g_dccw_device_lists.end()) {
+            n = (DWORD)it->second.size();
+            if (list) {
+                auto lit = g_dccw_lists.find((uintptr_t)list);
+                if (lit != g_dccw_lists.end()) lit->second = it->second;
+            }
+        }
     }
+    if (count) *count = n;
     return S_OK;
 }
 
 static WINAPI HRESULT tt_DccwSetDisplayProfileAssociationList(LPCWSTR device, void *list, DWORD flags)
 {
-    (void)device; (void)list; (void)flags;
+    (void)flags;
+    size_t dlen = 0;
+    if (!device || !tt_safe_wcsnlen(device, 32768, &dlen) || dlen == 0 || dlen >= 32768 || !list)
+        return E_INVALIDARG;
+    std::string dk = tt::U8(device).c_str();
+    tt::ScopedLock lk(g_cms_lock);
+    auto lit = g_dccw_lists.find((uintptr_t)list);
+    if (lit == g_dccw_lists.end()) return E_INVALIDARG;
+    g_dccw_device_lists[dk] = lit->second;
     return S_OK;
 }
 

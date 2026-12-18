@@ -4083,3 +4083,10 @@ src/cryptnet.cpp          ^wave_1192_s99_crypto_sppc_sign\b
 tests/wave_1201_msgbox_caller_code.c ^wave_1201_msgbox_caller_code\b
 src/loader.cpp            ^wave_1201_msgbox_caller_code\b
 src/msgbox.cpp            ^wave_1201_msgbox_caller_code\b
+# wave_1200: P3 stub burn-down across bluetooth/bthprops/irprops, mscms, odbc32/odbccp32, tapi32, rasapi32
+tests/wave_1200_p3_stubs_rest.c ^wave_1200_p3_stubs_rest\b
+src/bluetooth_bth.cpp     ^(wave_1200_p3_stubs_rest|wave_1159_p2_netapi_twin_cm_bt|wave_1178_s97_netapi_bt_cm_twin|wine_impl_sec_bt_snmp_474)\b
+src/mscms.cpp             ^(wave_1200_p3_stubs_rest|eat_sparse_p3_470|wave_1137)\b
+src/odbc32.cpp            ^(wave_1200_p3_stubs_rest|p4_db_459|wave_1138)\b
+src/tapi32.cpp            ^(wave_1200_p3_stubs_rest|wave_862|wine_impl_cng_dbg_tapi_473)\b
+src/rasapi32.cpp          ^(wave_1200_p3_stubs_rest|rasapi32)\b

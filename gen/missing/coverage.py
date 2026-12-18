@@ -60,7 +60,22 @@ WIN_CONST = {('fusion', n) for n in ('CreateHistoryReader', 'GetHistoryFileDirec
              # Win11 26100 ntdll read-only RTL_MEMORY_STREAM IStream methods unconditionally return E_NOTIMPL
              ('ntdll', 'RtlSetMemoryStreamSize'), ('ntdll', 'RtlCommitMemoryStream'),
              ('ntdll', 'RtlRevertMemoryStream'), ('ntdll', 'RtlLockMemoryStreamRegion'),
-             ('ntdll', 'RtlUnlockMemoryStreamRegion')}
+             ('ntdll', 'RtlUnlockMemoryStreamRegion'),
+             # Win11 26100 oracle-pinned constant returns (waves 872, 1037, 1158, 1159, 1178, 1179; p2_inst_440, p4_other_460)
+             ('sfc', 'SfcGetNextProtectedFile'), ('sfc_os', 'SfcGetNextProtectedFile'),
+             ('sfc', 'SfpVerifyFile'), ('sfc_os', 'SfpVerifyFile'),
+             ('dbghelp', 'dbghelp'),
+             ('rpcrt4', 'RpcMgmtSetServerStackSize'), ('rpcrt4', 'I_RpcSystemFunction001'),
+             ('rpcrt4', 'I_RpcNsBindingSetEntryName'), ('rpcrt4', 'I_RpcNsBindingSetEntryNameA'),
+             ('rpcrt4', 'I_RpcNsBindingSetEntryNameW'),
+             ('bluetoothapis', 'BthpFindPnpInfo'), ('bthprops.cpl', 'BthpFindPnpInfo'),
+             ('bluetoothapis', 'BthpGATTCloseSession')} | {('nddeapi', n) for n in (
+             'NDdeGetErrorStringA', 'NDdeGetErrorStringW', 'NDdeShareAddA', 'NDdeShareAddW',
+             'NDdeShareDelA', 'NDdeShareDelW', 'NDdeShareEnumA', 'NDdeShareEnumW',
+             'NDdeShareGetInfoA', 'NDdeShareGetInfoW', 'NDdeShareSetInfoA', 'NDdeShareSetInfoW',
+             'NDdeGetShareSecurityA', 'NDdeGetShareSecurityW', 'NDdeSetShareSecurityA', 'NDdeSetShareSecurityW',
+             'NDdeSetTrustedShareA', 'NDdeSetTrustedShareW', 'NDdeGetTrustedShareA', 'NDdeGetTrustedShareW',
+             'NDdeTrustedShareEnumA', 'NDdeTrustedShareEnumW')}
 spec_re = re.compile(r'^\s*(?:\d+|@)\s+(stdcall|cdecl|varargs|thiscall|extern|stub|fastcall|pascal)\s+((?:-\S+\s+)*)([\w$@?.]+)')
 
 

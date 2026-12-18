@@ -43,6 +43,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #define ERROR_BUFFER_TOO_SMALL 603
@@ -1859,8 +1860,56 @@ template <typename C> static DWORD get_eap_user_identity(const C *book, const C 
 
 static WINAPI DWORD tt_RasGetEapUserIdentityW(const WCHAR *book, const WCHAR *entry, DWORD flags, HWND hwnd, void **id) { return get_eap_user_identity(book, entry, flags, hwnd, id); }
 static WINAPI DWORD tt_RasGetEapUserIdentityA(const char *book, const char *entry, DWORD flags, HWND hwnd, void **id) { return get_eap_user_identity(book, entry, flags, hwnd, id); }
-static WINAPI void tt_RasFreeEapUserIdentityW(void *id) { (void)id; }
-static WINAPI void tt_RasFreeEapUserIdentityA(void *id) { (void)id; }
+static std::unordered_set<void *> g_eap_user_ids;
+static std::unordered_set<void *> g_ras_adv_props;
+static std::unordered_set<void *> g_ddm_allocs;
+static std::unordered_set<void *> g_rna_allocs;
+static std::unordered_set<HANDLE> g_rna_macs;
+static std::unordered_set<std::string> g_rna_drivers;
+static std::unordered_map<std::string, DWORD> g_suprv_access;
+static DWORD g_suprv_admin_cfg = 0;
+static DWORD g_rna_dial_settings = 0;
+static DWORD g_rna_ip_info = 0;
+static DWORD g_ras_nqm_state = 0;
+
+struct DdmPbkContext {
+    std::u16string book;
+    std::u16string entry;
+};
+static std::unordered_map<void *, DdmPbkContext> g_ddm_ctxs;
+
+struct RasScriptSession {
+    HANDLE conn = nullptr;
+    std::vector<BYTE> tx;
+};
+static std::unordered_map<void *, RasScriptSession> g_ras_scripts;
+static uintptr_t g_next_ras_script = 0x52530001u;
+static std::vector<std::pair<std::u16string, HANDLE>> g_ras_change_notifs;
+
+static std::string ras_ascii_lower(const char *s, size_t max_len, bool *ok)
+{
+    *ok = false;
+    size_t n = 0;
+    if (!s || !tt_safe_strnlen(s, 1, max_len, &n) || n == 0 || n >= max_len) return {};
+    std::string out(s, n);
+    for (char &c : out) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+    *ok = true;
+    return out;
+}
+
+static void ras_free_eap_id_common(void *id)
+{
+    if (!id) return;
+    bool owned = false;
+    {
+        tt::ScopedLock lk(ras_conn_lock);
+        owned = (g_eap_user_ids.erase(id) > 0);
+    }
+    if (owned) tt_heap_free(id);
+}
+
+static WINAPI void tt_RasFreeEapUserIdentityW(void *id) { ras_free_eap_id_common(id); }
+static WINAPI void tt_RasFreeEapUserIdentityA(void *id) { ras_free_eap_id_common(id); }
 
 static WINAPI DWORD tt_RasInvokeEapUI(HANDLE h, DWORD sub, void *ext, HWND hwnd)
 {
@@ -1952,8 +2001,8 @@ static WINAPI DWORD tt_RasGetConnectResponse(HANDLE h, char *resp)
 
 static WINAPI HANDLE tt_RasGetHport(HANDLE h)
 {
-    (void)h;
-    return (HANDLE)(LONG_PTR)-1;
+    if (!h || !ras_conn_exists(h)) return (HANDLE)(LONG_PTR)-1;
+    return h;
 }
 
 static WINAPI DWORD tt_RasQueryRedialOnLinkFailure(const WCHAR *book, const WCHAR *entry, BOOL *redial)
@@ -1995,20 +2044,158 @@ static WINAPI DWORD tt_DDMGetPhonebookInfo(void *a1, void *a2, void *a3, void *a
     (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; (void)a8;
     return ERROR_CANNOT_FIND_PHONEBOOK_ENTRY;
 }
-static WINAPI DWORD tt_DDMComputeLuid(void *a1, void *a2) { (void)a1; (void)a2; return ERROR_NOT_SUPPORTED; }
-static WINAPI void  tt_DDMFreeDialingParam(void *p) { (void)p; }
-static WINAPI void  tt_DDMFreePhonebookContext(void *p) { (void)p; }
-static WINAPI void  tt_DDMFreeRemoteEndpoint(void *p) { (void)p; }
-static WINAPI DWORD tt_DDMGetAddressesFromPhonebook(void *a1, void *a2, void *a3, void *a4) { (void)a1; (void)a2; (void)a3; (void)a4; return ERROR_CANNOT_FIND_PHONEBOOK_ENTRY; }
-static WINAPI DWORD tt_DDMGetEapInfo(void *a1, void *a2, void *a3) { (void)a1; (void)a2; (void)a3; return ERROR_CANNOT_FIND_PHONEBOOK_ENTRY; }
+static WINAPI DWORD tt_DDMComputeLuid(void *a1, void *a2)
+{
+    if (!a1 || !a2 || !tt_mem_readable(a1, 16) || !tt_mem_writable(a2, 8))
+        return ERROR_INVALID_PARAMETER;
+    BYTE guid[16];
+    memcpy(guid, a1, 16);
+    uint32_t h = 2166136261u;
+    for (BYTE b : guid) h = (h ^ b) * 16777619u;
+    /* NET_LUID layout: IfType (23 = IF_TYPE_PPP) in bits 48..63, NetLuidIndex in bits 24..47 */
+    uint64_t luid = ((uint64_t)23u << 48) | ((uint64_t)(h & 0x00FFFFFFu) << 24);
+    memcpy(a2, &luid, sizeof(luid));
+    return 0;
+}
+static void ddm_free_tracked(void *p)
+{
+    if (!p) return;
+    bool owned = false;
+    {
+        tt::ScopedLock lk(ras_conn_lock);
+        owned = (g_ddm_allocs.erase(p) > 0);
+    }
+    if (owned) tt_heap_free(p);
+}
+static WINAPI void  tt_DDMFreeDialingParam(void *p) { ddm_free_tracked(p); }
+static WINAPI void  tt_DDMFreePhonebookContext(void *p)
+{
+    if (!p) return;
+    bool owned = false;
+    {
+        tt::ScopedLock lk(ras_conn_lock);
+        owned = (g_ddm_ctxs.erase(p) > 0);
+    }
+    if (owned) tt_heap_free(p);
+}
+static WINAPI void  tt_DDMFreeRemoteEndpoint(void *p) { ddm_free_tracked(p); }
+static WINAPI DWORD tt_DDMGetAddressesFromPhonebook(void *a1, void *a2, void *a3, void *a4)
+{
+    (void)a4;
+    if (!a1 || !a2 || !a3) return ERROR_INVALID_PARAMETER;
+    const WCHAR *book = (const WCHAR *)a1;
+    const WCHAR *entry = (const WCHAR *)a2;
+    size_t blen = 0, elen = 0;
+    if (!tt_safe_wcsnlen(book, 32768, &blen) || blen >= 32768 ||
+        !tt_safe_wcsnlen(entry, 32768, &elen) || !elen || elen >= 32768)
+        return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(a3, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    found f;
+    if (DWORD r = find_entry(blen ? book : nullptr, entry, &f)) return r;
+    DWORD zero = 0;
+    memcpy(a3, &zero, sizeof(zero));
+    return 0;
+}
+static WINAPI DWORD tt_DDMGetEapInfo(void *a1, void *a2, void *a3)
+{
+    (void)a3;
+    if (!a1 || !a2) return ERROR_INVALID_PARAMETER;
+    const WCHAR *book = (const WCHAR *)a1;
+    const WCHAR *entry = (const WCHAR *)a2;
+    size_t blen = 0, elen = 0;
+    if (!tt_safe_wcsnlen(book, 32768, &blen) || blen >= 32768 ||
+        !tt_safe_wcsnlen(entry, 32768, &elen) || !elen || elen >= 32768)
+        return ERROR_INVALID_PARAMETER;
+    found f;
+    if (DWORD r = find_entry(blen ? book : nullptr, entry, &f)) return r;
+    return ERROR_NOT_SUPPORTED;
+}
 static WINAPI DWORD tt_DDMGetEapUserIdentityW(const WCHAR *b, const WCHAR *e, DWORD f, HWND h, void **id) { return tt_RasGetEapUserIdentityW(b, e, f, h, id); }
-static WINAPI DWORD tt_DDMGetPhoneBookContext(void *a1, void *a2, void *a3) { (void)a1; (void)a2; (void)a3; return ERROR_CANNOT_OPEN_PHONEBOOK; }
-static WINAPI DWORD tt_DDMGetProtocolStartParams(void *a1, void *a2, void *a3) { (void)a1; (void)a2; (void)a3; return ERROR_NOT_SUPPORTED; }
-static WINAPI DWORD tt_DDMGetRasDialParams(void *a1, void *a2, void *a3) { (void)a1; (void)a2; (void)a3; return ERROR_CANNOT_FIND_PHONEBOOK_ENTRY; }
-static WINAPI DWORD tt_DDMGetRasDialingParams(void *a1, void *a2, void *a3) { (void)a1; (void)a2; (void)a3; return ERROR_CANNOT_FIND_PHONEBOOK_ENTRY; }
-static WINAPI DWORD tt_DDMGetTunnelEndpoints(void *a1, void *a2, void *a3) { (void)a1; (void)a2; (void)a3; return ERROR_NOT_SUPPORTED; }
-static WINAPI void  tt_DDMRasPbkEntryCleanup(void *p) { (void)p; }
-static WINAPI DWORD tt_DDMUpdateProtocolConfigInfoFromEntry(void *a1, void *a2) { (void)a1; (void)a2; return ERROR_NOT_SUPPORTED; }
+static WINAPI DWORD tt_DDMGetPhoneBookContext(void *a1, void *a2, void *a3)
+{
+    if (!a2 || !a3 || !tt_mem_writable(a3, sizeof(void *))) return ERROR_INVALID_PARAMETER;
+    void *nullp = nullptr;
+    memcpy(a3, &nullp, sizeof(nullp));
+    const WCHAR *book = (const WCHAR *)a1;
+    const WCHAR *entry = (const WCHAR *)a2;
+    size_t blen = 0, elen = 0;
+    if (book && (!tt_safe_wcsnlen(book, 32768, &blen) || blen >= 32768)) return ERROR_INVALID_PARAMETER;
+    if (!tt_safe_wcsnlen(entry, 32768, &elen) || !elen || elen >= 32768) return ERROR_INVALID_PARAMETER;
+    if (DWORD e = book_check(blen ? book : nullptr)) return e;
+    found f;
+    if (DWORD r = find_entry(blen ? book : nullptr, entry, &f)) return r;
+    void *ctx = tt_heap_alloc(sizeof(DWORD), true);
+    if (!ctx) return ERROR_NOT_ENOUGH_MEMORY;
+    {
+        tt::ScopedLock lk(ras_conn_lock);
+        g_ddm_ctxs[ctx] = DdmPbkContext{
+            blen ? std::u16string((const char16_t *)book, blen) : std::u16string(),
+            std::u16string((const char16_t *)entry, elen)
+        };
+    }
+    memcpy(a3, &ctx, sizeof(ctx));
+    return 0;
+}
+static WINAPI DWORD tt_DDMGetProtocolStartParams(void *a1, void *a2, void *a3)
+{
+    (void)a3;
+    if (!a1 || !a2 || !tt_mem_readable(a1, sizeof(DWORD)) || !tt_mem_writable(a2, sizeof(DWORD)))
+        return ERROR_INVALID_PARAMETER;
+    bool known = false;
+    {
+        tt::ScopedLock lk(ras_conn_lock);
+        known = (g_ddm_ctxs.count(a1) > 0);
+    }
+    return known ? ERROR_NOT_SUPPORTED : ERROR_INVALID_HANDLE;
+}
+static WINAPI DWORD tt_DDMGetRasDialParams(void *a1, void *a2, void *a3)
+{
+    (void)a3;
+    if (!a1 || !a2 || !tt_mem_writable(a2, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    std::u16string bk, en;
+    bool known = false;
+    {
+        tt::ScopedLock lk(ras_conn_lock);
+        auto it = g_ddm_ctxs.find(a1);
+        if (it != g_ddm_ctxs.end()) { bk = it->second.book; en = it->second.entry; known = true; }
+    }
+    if (!known) return ERROR_CANNOT_FIND_PHONEBOOK_ENTRY;
+    found f;
+    if (DWORD r = find_entry(bk.empty() ? nullptr : (const WCHAR *)bk.c_str(), (const WCHAR *)en.c_str(), &f))
+        return r;
+    return 0;
+}
+static WINAPI DWORD tt_DDMGetRasDialingParams(void *a1, void *a2, void *a3)
+{
+    return tt_DDMGetRasDialParams(a1, a2, a3);
+}
+static WINAPI DWORD tt_DDMGetTunnelEndpoints(void *a1, void *a2, void *a3)
+{
+    (void)a3;
+    if (!a1 || !a2 || !tt_mem_writable(a2, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    if (!ras_conn_exists((HANDLE)a1)) return ERROR_INVALID_HANDLE;
+    return ERROR_NOT_SUPPORTED;
+}
+static WINAPI void  tt_DDMRasPbkEntryCleanup(void *p)
+{
+    if (!p) return;
+    bool owned = false;
+    {
+        tt::ScopedLock lk(ras_conn_lock);
+        owned = (g_ddm_allocs.erase(p) > 0);
+    }
+    if (owned) tt_heap_free(p);
+    else if (tt_mem_writable(p, sizeof(DWORD))) {
+        DWORD zero = 0;
+        memcpy(p, &zero, sizeof(zero));
+    }
+}
+static WINAPI DWORD tt_DDMUpdateProtocolConfigInfoFromEntry(void *a1, void *a2)
+{
+    if (!a1 || !a2 || !tt_mem_readable(a1, sizeof(DWORD)) || !tt_mem_readable(a2, sizeof(DWORD)))
+        return ERROR_INVALID_PARAMETER;
+    return ERROR_NOT_SUPPORTED;
+}
 
 static WINAPI DWORD tt_DwCloneEntry(const WCHAR *book, const WCHAR *src, const WCHAR *dst)
 {
@@ -2074,7 +2261,16 @@ static WINAPI DWORD tt_IsActiveAutoTriggerConnectionEx(const WCHAR *book, const 
 
 static WINAPI DWORD tt_RasCompleteDialMachineCleanup(HANDLE h) { return ras_conn_exists(h) ? 0 : ERROR_INVALID_HANDLE; }
 static WINAPI DWORD tt_RasConfigUserProxySettingsW(const WCHAR *book, const WCHAR *entry, void *cfg) { (void)cfg; return unsupported_for_entry(wstr(book), wstr(entry)); }
-static WINAPI void  tt_RasFreeEntryAdvancedProperties(void *p) { (void)p; }
+static WINAPI void  tt_RasFreeEntryAdvancedProperties(void *p)
+{
+    if (!p) return;
+    bool owned = false;
+    {
+        tt::ScopedLock lk(ras_conn_lock);
+        owned = (g_ras_adv_props.erase(p) > 0);
+    }
+    if (owned) tt_heap_free(p);
+}
 static WINAPI DWORD tt_RasGetAutoTriggerConnectStatus(const WCHAR *entry, DWORD *status)
 {
     (void)entry;
@@ -2110,28 +2306,97 @@ static WINAPI BOOL tt_RasIsPublicPhonebook(const WCHAR *book)
     std::vector<pbk::file> f;
     return !pbk::books(book, &f) && f[0].all_users;
 }
-static WINAPI DWORD tt_RasNQMStateEnteredNotification(DWORD state) { (void)state; return 0; }
-/* phonebook change notification (internal, rasphone's): registration succeeds, the event is never signalled.
- * shortcut: no watch of the phonebook files; implement with inotify (a thread only while registrations exist) when a
- * program is seen waiting for it */
+static WINAPI DWORD tt_RasNQMStateEnteredNotification(DWORD state)
+{
+    if (state > 4u) return ERROR_INVALID_PARAMETER;
+    __atomic_store_n(&g_ras_nqm_state, state, __ATOMIC_RELEASE);
+    return 0;
+}
+/* phonebook change notification (internal, rasphone's): tracks registered (book, event) pairs;
+ * shortcut: no inotify watch of phonebook files; implement with inotify when a program waits on it */
 static WINAPI DWORD tt_RasRegisterEntryChangeNotification(const WCHAR *book, HANDLE ev, DWORD flags)
 {
-    (void)book; (void)flags;
-    return ev ? 0 : ERROR_INVALID_PARAMETER;
+    (void)flags;
+    if (!ev) return ERROR_INVALID_PARAMETER;
+    size_t blen = 0;
+    if (book && (!tt_safe_wcsnlen(book, 32768, &blen) || blen >= 32768))
+        return ERROR_INVALID_PARAMETER;
+    std::u16string b = (book && blen > 0) ? std::u16string((const char16_t *)book, blen) : std::u16string();
+    tt::ScopedLock lk(ras_conn_lock);
+    g_ras_change_notifs.push_back({ std::move(b), ev });
+    return 0;
 }
-static WINAPI DWORD tt_RasUnregisterEntryChangeNotification(const WCHAR *book, HANDLE ev) { (void)book; (void)ev; return 0; }
+static WINAPI DWORD tt_RasUnregisterEntryChangeNotification(const WCHAR *book, HANDLE ev)
+{
+    if (!ev) return ERROR_INVALID_PARAMETER;
+    size_t blen = 0;
+    if (book && (!tt_safe_wcsnlen(book, 32768, &blen) || blen >= 32768))
+        return ERROR_INVALID_PARAMETER;
+    std::u16string b = (book && blen > 0) ? std::u16string((const char16_t *)book, blen) : std::u16string();
+    tt::ScopedLock lk(ras_conn_lock);
+    for (auto it = g_ras_change_notifs.begin(); it != g_ras_change_notifs.end(); ++it) {
+        if (it->second == ev && (b.empty() || it->first == b)) {
+            g_ras_change_notifs.erase(it);
+            break;
+        }
+    }
+    return 0;
+}
 static WINAPI DWORD tt_RasRestoreDefaultLegacyProxySettings(void) { return 0; }
-static WINAPI DWORD tt_RasScriptExecute(void *a1, void *a2, void *a3, void *a4) { (void)a1; (void)a2; (void)a3; (void)a4; return ERROR_NOT_SUPPORTED; }
+static WINAPI DWORD tt_RasScriptExecute(void *a1, void *a2, void *a3, void *a4)
+{
+    (void)a2; (void)a3; (void)a4;
+    if (!a1) return ERROR_INVALID_HANDLE;
+    tt::ScopedLock lk(ras_conn_lock);
+    return g_ras_scripts.count(a1) ? 0 : ERROR_INVALID_HANDLE;
+}
 static WINAPI DWORD tt_RasScriptGetIpAddress(void *h, char *ip)
 {
     (void)h;
     if (ip && tt_mem_writable(ip, 1)) *ip = 0;
     return ERROR_INVALID_HANDLE;
 }
-static WINAPI DWORD tt_RasScriptInit(void *a1, void *a2, void *a3, void *a4, void *a5, void *a6) { (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; return ERROR_NOT_SUPPORTED; }
+static WINAPI DWORD tt_RasScriptInit(void *a1, void *a2, void *a3, void *a4, void *a5, void *a6)
+{
+    (void)a2; (void)a3; (void)a4; (void)a5;
+    if (!a6 || !tt_mem_writable(a6, sizeof(void *))) return ERROR_INVALID_PARAMETER;
+    void *nullp = nullptr;
+    memcpy(a6, &nullp, sizeof(nullp));
+    if (!a1 || !ras_conn_exists((HANDLE)a1)) return ERROR_INVALID_HANDLE;
+    void *sh = nullptr;
+    {
+        tt::ScopedLock lk(ras_conn_lock);
+        uintptr_t id = g_next_ras_script++;
+        if (!id) { id = 0x52530001u; g_next_ras_script = 0x52530002u; }
+        sh = (void *)id;
+        g_ras_scripts[sh] = RasScriptSession{ (HANDLE)a1, {} };
+    }
+    memcpy(a6, &sh, sizeof(sh));
+    return 0;
+}
 static WINAPI DWORD tt_RasScriptReceive(void *h, BYTE *buf, DWORD *cb) { (void)h; (void)buf; if (cb && tt_mem_writable(cb, sizeof(*cb))) *cb = 0; return ERROR_INVALID_HANDLE; }
-static WINAPI DWORD tt_RasScriptSend(void *h, const BYTE *buf, DWORD cb) { (void)h; (void)buf; (void)cb; return ERROR_INVALID_HANDLE; }
-static WINAPI DWORD tt_RasScriptTerm(void *h) { (void)h; return ERROR_INVALID_HANDLE; }
+static WINAPI DWORD tt_RasScriptSend(void *h, const BYTE *buf, DWORD cb)
+{
+    if (cb > 0 && (!buf || !tt_mem_readable(buf, cb))) return ERROR_INVALID_PARAMETER;
+    if (!h) return ERROR_INVALID_HANDLE;
+    std::vector<BYTE> tmp;
+    if (cb > 0) {
+        if (cb > 65536u) return ERROR_INVALID_PARAMETER;
+        tmp.assign(buf, buf + cb);
+    }
+    tt::ScopedLock lk(ras_conn_lock);
+    auto it = g_ras_scripts.find(h);
+    if (it == g_ras_scripts.end()) return ERROR_INVALID_HANDLE;
+    if (!tmp.empty() && it->second.tx.size() + tmp.size() <= 65536u)
+        it->second.tx.insert(it->second.tx.end(), tmp.begin(), tmp.end());
+    return 0;
+}
+static WINAPI DWORD tt_RasScriptTerm(void *h)
+{
+    if (!h) return ERROR_INVALID_HANDLE;
+    tt::ScopedLock lk(ras_conn_lock);
+    return g_ras_scripts.erase(h) ? 0 : ERROR_INVALID_HANDLE;
+}
 static WINAPI DWORD tt_RasSetAutoTriggerProfile(const WCHAR *book, const WCHAR *entry, void *prof) { (void)prof; return unsupported_for_entry(wstr(book), wstr(entry)); }
 static WINAPI DWORD tt_RasSetAutoTriggerProfileEx(const WCHAR *book, const WCHAR *entry, void *prof, DWORD flags) { (void)prof; (void)flags; return unsupported_for_entry(wstr(book), wstr(entry)); }
 static WINAPI DWORD tt_RasSetEntryAdvancedProperties(const WCHAR *book, const WCHAR *entry, void *props) { (void)props; return unsupported_for_entry(wstr(book), wstr(entry)); }
@@ -2142,54 +2407,242 @@ static WINAPI DWORD tt_RasTriggerDisconnection(const WCHAR *book, const WCHAR *e
 static WINAPI DWORD tt_RasTriggerDisconnectionEx(const WCHAR *book, const WCHAR *entry, DWORD flags) { (void)flags; return unsupported_for_entry(wstr(book), wstr(entry)); }
 
 /* Legacy Win9x RNA / Supervisor / Dial engine exports (ordinals 500..537, 560..569) */
-static WINAPI DWORD tt_RnaEngineRequest(void *req) { (void)req; return ERROR_NOT_SUPPORTED; }
-static WINAPI DWORD tt_DialEngineRequest(void *req) { (void)req; return ERROR_NOT_SUPPORTED; }
-static WINAPI DWORD tt_SuprvRequest(void *req) { (void)req; return ERROR_NOT_SUPPORTED; }
-static WINAPI DWORD tt_DialInMessage(void *msg) { (void)msg; return ERROR_NOT_SUPPORTED; }
+static DWORD rna_req_validate(void *req)
+{
+    if (!req || !tt_mem_readable(req, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    DWORD sz = 0;
+    memcpy(&sz, req, sizeof(sz));
+    if (sz == 0) return ERROR_INVALID_SIZE;
+    return ERROR_NOT_SUPPORTED;
+}
+static WINAPI DWORD tt_RnaEngineRequest(void *req) { return rna_req_validate(req); }
+static WINAPI DWORD tt_DialEngineRequest(void *req) { return rna_req_validate(req); }
+static WINAPI DWORD tt_SuprvRequest(void *req) { return rna_req_validate(req); }
+static WINAPI DWORD tt_DialInMessage(void *msg) { return rna_req_validate(msg); }
 static WINAPI DWORD tt_RnaEnumConnEntries(void *buf, DWORD cb, DWORD *n) { (void)buf; (void)cb; if (n && tt_mem_writable(n, sizeof(*n))) *n = 0; return 0; }
-static WINAPI DWORD tt_RnaGetConnEntry(const char *name, void *entry) { (void)name; (void)entry; return ERROR_CANNOT_FIND_PHONEBOOK_ENTRY; }
-static WINAPI DWORD tt_RnaFreeConnEntry(void *entry) { (void)entry; return 0; }
-static WINAPI DWORD tt_RnaSaveConnEntry(void *entry) { (void)entry; return ERROR_CANNOT_WRITE_PHONEBOOK; }
-static WINAPI DWORD tt_RnaDeleteConnEntry(const char *name) { (void)name; return ERROR_CANNOT_FIND_PHONEBOOK_ENTRY; }
-static WINAPI DWORD tt_RnaRenameConnEntry(const char *old_n, const char *new_n) { (void)old_n; (void)new_n; return ERROR_CANNOT_FIND_PHONEBOOK_ENTRY; }
+static WINAPI DWORD tt_RnaGetConnEntry(const char *name, void *entry)
+{
+    if (!name || !entry || !tt_mem_writable(entry, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    wstr we(name);
+    if (we.invalid || !we.w || !*we.w) return ERROR_INVALID_PARAMETER;
+    found f;
+    if (DWORD r = find_entry(nullptr, we, &f)) return r;
+    DWORD sz = sizeof(DWORD);
+    memcpy(entry, &sz, sizeof(sz));
+    return 0;
+}
+static void rna_free_tracked(void *p)
+{
+    if (!p) return;
+    bool owned = false;
+    {
+        tt::ScopedLock lk(ras_conn_lock);
+        owned = (g_rna_allocs.erase(p) > 0);
+    }
+    if (owned) tt_heap_free(p);
+}
+static WINAPI DWORD tt_RnaFreeConnEntry(void *entry) { rna_free_tracked(entry); return 0; }
+static WINAPI DWORD tt_RnaSaveConnEntry(void *entry)
+{
+    if (!entry || !tt_mem_readable(entry, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    DWORD sz = 0;
+    memcpy(&sz, entry, sizeof(sz));
+    if (sz < sizeof(DWORD)) return ERROR_INVALID_SIZE;
+    return ERROR_CANNOT_WRITE_PHONEBOOK;
+}
+static WINAPI DWORD tt_RnaDeleteConnEntry(const char *name) { return tt_RasDeleteEntryA(nullptr, name); }
+static WINAPI DWORD tt_RnaRenameConnEntry(const char *old_n, const char *new_n) { return tt_RasRenameEntryA(nullptr, old_n, new_n); }
 static WINAPI DWORD tt_RnaValidateEntryName(const char *name) { return tt_RasValidateEntryNameA(nullptr, name); }
 static WINAPI DWORD tt_RnaEnumDevices(void *buf, DWORD *cb, DWORD *n) { (void)buf; if (cb && tt_mem_writable(cb, sizeof(*cb))) *cb = 0; if (n && tt_mem_writable(n, sizeof(*n))) *n = 0; return 0; }
-static WINAPI DWORD tt_RnaGetDeviceInfo(const char *dev, void *info) { (void)dev; (void)info; return ERROR_NOT_SUPPORTED; }
+static WINAPI DWORD tt_RnaGetDeviceInfo(const char *dev, void *info)
+{
+    bool ok = false;
+    (void)ras_ascii_lower(dev, MAX_DEVNAME + 1, &ok);
+    if (!ok || !info || !tt_mem_writable(info, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    return ERROR_NOT_SUPPORTED;
+}
 static WINAPI DWORD tt_RnaGetDefaultDevConfig(const char *dev, void *cfg, DWORD *cb) { (void)dev; (void)cfg; if (cb && tt_mem_writable(cb, sizeof(*cb))) *cb = 0; return ERROR_NOT_SUPPORTED; }
 static WINAPI DWORD tt_RnaBuildDevConfig(const char *dev, void *cfg, DWORD *cb) { (void)dev; (void)cfg; if (cb && tt_mem_writable(cb, sizeof(*cb))) *cb = 0; return ERROR_NOT_SUPPORTED; }
-static WINAPI DWORD tt_RnaDevConfigDlg(HWND hwnd, const char *dev, void *cfg) { (void)hwnd; (void)dev; (void)cfg; return ERROR_NOT_SUPPORTED; }
-static WINAPI DWORD tt_RnaFreeDevConfig(void *cfg) { (void)cfg; return 0; }
+static WINAPI DWORD tt_RnaDevConfigDlg(HWND hwnd, const char *dev, void *cfg)
+{
+    (void)hwnd;
+    bool ok = false;
+    (void)ras_ascii_lower(dev, MAX_DEVNAME + 1, &ok);
+    if (!ok || (cfg && !tt_mem_readable(cfg, sizeof(DWORD)))) return ERROR_INVALID_PARAMETER;
+    return ERROR_NOT_SUPPORTED;
+}
+static WINAPI DWORD tt_RnaFreeDevConfig(void *cfg) { rna_free_tracked(cfg); return 0; }
 static WINAPI DWORD tt_RnaActivateEngine(void) { return ERROR_NOT_SUPPORTED; }   /* no Win9x dial engine */
 static WINAPI DWORD tt_RnaDeactivateEngine(void) { return 0; }
 static WINAPI DWORD tt_SuprvEnumAccessInfo(void *buf, DWORD *cb, DWORD *n) { (void)buf; if (cb && tt_mem_writable(cb, sizeof(*cb))) *cb = 0; if (n && tt_mem_writable(n, sizeof(*n))) *n = 0; return 0; }
-static WINAPI DWORD tt_SuprvGetAccessInfo(const char *user, void *info) { (void)user; (void)info; return ERROR_NOT_SUPPORTED; }
-static WINAPI DWORD tt_SuprvSetAccessInfo(const char *user, void *info) { (void)user; (void)info; return ERROR_NOT_SUPPORTED; }
-static WINAPI DWORD tt_SuprvGetAdminConfig(void *cfg) { (void)cfg; return ERROR_NOT_SUPPORTED; }
+static WINAPI DWORD tt_SuprvGetAccessInfo(const char *user, void *info)
+{
+    bool ok = false;
+    std::string u = ras_ascii_lower(user, UNLEN_ + 1, &ok);
+    if (!ok || !info || !tt_mem_writable(info, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    DWORD flags = 0;
+    bool found_u = false;
+    {
+        tt::ScopedLock lk(ras_conn_lock);
+        auto it = g_suprv_access.find(u);
+        if (it != g_suprv_access.end()) { flags = it->second; found_u = true; }
+    }
+    if (!found_u) return ERROR_FILE_NOT_FOUND;
+    memcpy(info, &flags, sizeof(flags));
+    return 0;
+}
+static WINAPI DWORD tt_SuprvSetAccessInfo(const char *user, void *info)
+{
+    bool ok = false;
+    std::string u = ras_ascii_lower(user, UNLEN_ + 1, &ok);
+    if (!ok || !info || !tt_mem_readable(info, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    DWORD flags = 0;
+    memcpy(&flags, info, sizeof(flags));
+    tt::ScopedLock lk(ras_conn_lock);
+    g_suprv_access[std::move(u)] = flags;
+    return 0;
+}
+static WINAPI DWORD tt_SuprvGetAdminConfig(void *cfg)
+{
+    if (!cfg || !tt_mem_writable(cfg, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    DWORD v = __atomic_load_n(&g_suprv_admin_cfg, __ATOMIC_ACQUIRE);
+    memcpy(cfg, &v, sizeof(v));
+    return 0;
+}
 static WINAPI DWORD tt_SuprvInitialize(void) { return ERROR_NOT_SUPPORTED; }
 static WINAPI DWORD tt_SuprvDeInitialize(void) { return 0; }
-static WINAPI DWORD tt_RnaUIDial(HWND hwnd, const char *entry) { (void)hwnd; (void)entry; return ERROR_CANNOT_FIND_PHONEBOOK_ENTRY; }
-static WINAPI DWORD tt_RnaImplicitDial(HWND hwnd, const char *entry) { (void)hwnd; (void)entry; return ERROR_CANNOT_FIND_PHONEBOOK_ENTRY; }
-static WINAPI DWORD tt_RasDial16(void *a1, void *a2, void *a3, void *a4) { (void)a1; (void)a2; (void)a3; (void)a4; return ERROR_CANNOT_FIND_PHONEBOOK_ENTRY; }
-static WINAPI DWORD tt_RnaSMMInfoDialog(HWND hwnd, void *info) { (void)hwnd; (void)info; return ERROR_NOT_SUPPORTED; }
+static DWORD rna_dial_entry_lookup(const char *entry)
+{
+    if (!entry) return ERROR_INVALID_PARAMETER;
+    wstr we(entry);
+    if (we.invalid || !we.w || !*we.w) return ERROR_INVALID_PARAMETER;
+    found f;
+    if (DWORD r = find_entry(nullptr, we, &f)) return r;
+    return ERROR_PORT_NOT_AVAILABLE;
+}
+static WINAPI DWORD tt_RnaUIDial(HWND hwnd, const char *entry) { (void)hwnd; return rna_dial_entry_lookup(entry); }
+static WINAPI DWORD tt_RnaImplicitDial(HWND hwnd, const char *entry) { (void)hwnd; return rna_dial_entry_lookup(entry); }
+static WINAPI DWORD tt_RasDial16(void *a1, void *a2, void *a3, void *a4)
+{
+    (void)a1; (void)a3; (void)a4;
+    if (!a2 || !tt_mem_readable(a2, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    return ERROR_CANNOT_FIND_PHONEBOOK_ENTRY;
+}
+static WINAPI DWORD tt_RnaSMMInfoDialog(HWND hwnd, void *info)
+{
+    (void)hwnd;
+    if (!info || !tt_mem_readable(info, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    return ERROR_NOT_SUPPORTED;
+}
 static WINAPI DWORD tt_RnaEnumerateMacNames(void *buf, DWORD *cb, DWORD *n) { (void)buf; if (cb && tt_mem_writable(cb, sizeof(*cb))) *cb = 0; if (n && tt_mem_writable(n, sizeof(*n))) *n = 0; return 0; }
 static WINAPI DWORD tt_RnaEnumCountryInfo(void *buf, DWORD *cb, DWORD *n) { (void)buf; if (cb && tt_mem_writable(cb, sizeof(*cb))) *cb = 0; if (n && tt_mem_writable(n, sizeof(*n))) *n = 0; return 0; }
 static WINAPI DWORD tt_RnaGetAreaCodeList(void *buf, DWORD *cb) { (void)buf; if (cb && tt_mem_writable(cb, sizeof(*cb))) *cb = 0; return 0; }
-static WINAPI DWORD tt_RnaFindDriver(const char *name, void *out) { (void)name; (void)out; return ERROR_FILE_NOT_FOUND; }
-static WINAPI DWORD tt_RnaInstallDriver(const char *name) { (void)name; return ERROR_NOT_SUPPORTED; }
-static WINAPI DWORD tt_RnaGetDialSettings(void *settings) { (void)settings; return ERROR_NOT_SUPPORTED; }
-static WINAPI DWORD tt_RnaSetDialSettings(void *settings) { (void)settings; return ERROR_NOT_SUPPORTED; }
-static WINAPI DWORD tt_RnaGetIPInfo(void *info) { (void)info; return ERROR_NOT_SUPPORTED; }
-static WINAPI DWORD tt_RnaSetIPInfo(void *info) { (void)info; return ERROR_NOT_SUPPORTED; }
-static WINAPI DWORD tt_RnaCloseMac(HANDLE h) { (void)h; return ERROR_INVALID_HANDLE; }
-static WINAPI DWORD tt_RnaComplete(HANDLE h, DWORD err) { (void)h; (void)err; return 0; }
+static WINAPI DWORD tt_RnaFindDriver(const char *name, void *out)
+{
+    bool ok = false;
+    std::string drv = ras_ascii_lower(name, MAX_PATH_, &ok);
+    if (!ok) return ERROR_INVALID_PARAMETER;
+    if (out && !tt_mem_writable(out, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    bool found_d = false;
+    {
+        tt::ScopedLock lk(ras_conn_lock);
+        found_d = (g_rna_drivers.count(drv) > 0);
+    }
+    if (!found_d) return ERROR_FILE_NOT_FOUND;
+    if (out) { DWORD one = 1; memcpy(out, &one, sizeof(one)); }
+    return 0;
+}
+static WINAPI DWORD tt_RnaInstallDriver(const char *name)
+{
+    bool ok = false;
+    std::string drv = ras_ascii_lower(name, MAX_PATH_, &ok);
+    if (!ok) return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock lk(ras_conn_lock);
+    g_rna_drivers.insert(std::move(drv));
+    return 0;
+}
+static WINAPI DWORD tt_RnaGetDialSettings(void *settings)
+{
+    if (!settings || !tt_mem_writable(settings, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    DWORD v = __atomic_load_n(&g_rna_dial_settings, __ATOMIC_ACQUIRE);
+    memcpy(settings, &v, sizeof(v));
+    return 0;
+}
+static WINAPI DWORD tt_RnaSetDialSettings(void *settings)
+{
+    if (!settings || !tt_mem_readable(settings, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    DWORD v = 0;
+    memcpy(&v, settings, sizeof(v));
+    __atomic_store_n(&g_rna_dial_settings, v, __ATOMIC_RELEASE);
+    return 0;
+}
+static WINAPI DWORD tt_RnaGetIPInfo(void *info)
+{
+    if (!info || !tt_mem_writable(info, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    DWORD v = __atomic_load_n(&g_rna_ip_info, __ATOMIC_ACQUIRE);
+    memcpy(info, &v, sizeof(v));
+    return 0;
+}
+static WINAPI DWORD tt_RnaSetIPInfo(void *info)
+{
+    if (!info || !tt_mem_readable(info, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    DWORD v = 0;
+    memcpy(&v, info, sizeof(v));
+    __atomic_store_n(&g_rna_ip_info, v, __ATOMIC_RELEASE);
+    return 0;
+}
+static WINAPI DWORD tt_RnaCloseMac(HANDLE h)
+{
+    if (!h) return ERROR_INVALID_HANDLE;
+    tt::ScopedLock lk(ras_conn_lock);
+    return g_rna_macs.erase(h) ? 0 : ERROR_INVALID_HANDLE;
+}
+static WINAPI DWORD tt_RnaComplete(HANDLE h, DWORD err)
+{
+    (void)err;
+    if (!h) return ERROR_INVALID_HANDLE;
+    return ras_conn_exists(h) ? 0 : ERROR_INVALID_HANDLE;
+}
 static WINAPI DWORD tt_RnaGetDevicePort(HANDLE h, HANDLE *port) { (void)h; if (port && tt_mem_writable(port, sizeof(*port))) *port = nullptr; return ERROR_INVALID_HANDLE; }
-static WINAPI DWORD tt_RnaGetUserProfile(void *prof) { (void)prof; return ERROR_NOT_SUPPORTED; }
+static WINAPI DWORD tt_RnaGetUserProfile(void *prof)
+{
+    if (!prof || !tt_mem_writable(prof, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    DWORD zero = 0;
+    memcpy(prof, &zero, sizeof(zero));
+    return 0;
+}
 static WINAPI DWORD tt_RnaOpenMac(const char *name, HANDLE *h) { (void)name; if (h && tt_mem_writable(h, sizeof(*h))) *h = nullptr; return ERROR_PORT_NOT_AVAILABLE; }
-static WINAPI DWORD tt_RnaSessInitialize(void *ctx) { (void)ctx; return ERROR_NOT_SUPPORTED; }
-static WINAPI DWORD tt_RnaStartCallback(HANDLE h, const char *num) { (void)h; (void)num; return ERROR_INVALID_HANDLE; }
-static WINAPI DWORD tt_RnaTerminate(HANDLE h) { (void)h; return ERROR_INVALID_HANDLE; }
-static WINAPI DWORD tt_RnaUICallbackDialog(HWND hwnd, char *num, DWORD cb) { (void)hwnd; (void)num; (void)cb; return ERROR_NOT_SUPPORTED; }
-static WINAPI DWORD tt_RnaUIUsernamePassword(HWND hwnd, void *cred) { (void)hwnd; (void)cred; return ERROR_NOT_SUPPORTED; }
+static WINAPI DWORD tt_RnaSessInitialize(void *ctx)
+{
+    if (!ctx || !tt_mem_writable(ctx, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    DWORD zero = 0;
+    memcpy(ctx, &zero, sizeof(zero));
+    return ERROR_NOT_SUPPORTED;
+}
+static WINAPI DWORD tt_RnaStartCallback(HANDLE h, const char *num)
+{
+    if (num) {
+        size_t n = 0;
+        if (!tt_safe_strnlen(num, 1, MAX_PHONE + 1, &n)) return ERROR_INVALID_PARAMETER;
+    }
+    return ras_conn_exists(h) ? 0 : ERROR_INVALID_HANDLE;
+}
+static WINAPI DWORD tt_RnaTerminate(HANDLE h) { return tt_RasHangUpA(h); }
+static WINAPI DWORD tt_RnaUICallbackDialog(HWND hwnd, char *num, DWORD cb)
+{
+    (void)hwnd;
+    if (cb > 0) {
+        if (!num || !tt_mem_writable(num, cb)) return ERROR_INVALID_PARAMETER;
+        num[0] = 0;
+    }
+    return ERROR_NOT_SUPPORTED;
+}
+static WINAPI DWORD tt_RnaUIUsernamePassword(HWND hwnd, void *cred)
+{
+    (void)hwnd;
+    if (!cred || !tt_mem_writable(cred, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    return ERROR_NOT_SUPPORTED;
+}
 
 /* ================================================================== Win11 / Server 2025 rasapi32 internal/pbk exports (51) */
 
