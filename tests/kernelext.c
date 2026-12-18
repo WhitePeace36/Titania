@@ -268,13 +268,14 @@ static void test_codepage_conv(void)
     SetLastError(0xdeadbeef);
     CHECK(MultiByteToWideChar(CP_UTF8, 0, "x", -1, wb, -1000) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
     CHECK(MultiByteToWideChar(CP_ACP, MB_PRECOMPOSED, "ok", -2002, wb, 32) == 3 && !wcscmp(wb, L"ok"));            /* any negative: NUL-terminated */
-    /* too small: what fits, never half a character */
+    /* too small: WideCharToMultiByte never writes a partial UTF-8 sequence; MultiByteToWideChar(CP_UTF8)
+     * writes the high surrogate when 1 WCHAR remains before ERROR_INSUFFICIENT_BUFFER (Win11 26100) */
     memset(ab, 'x', sizeof ab);
     SetLastError(0xdeadbeef);
     CHECK(WideCharToMultiByte(CP_UTF8, 0, L"a\x20ac", -1, ab, 3, NULL, NULL) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER && ab[0] == 'a' && ab[1] == 'x');
     memset(wb, 0x55, sizeof wb);
     SetLastError(0xdeadbeef);
-    CHECK(u8w("a\xF0\x9F\x98\x80", 5, wb, 2, 0) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER && wb[0] == 'a' && wb[1] == 0x5555);
+    CHECK(u8w("a\xF0\x9F\x98\x80", 5, wb, 2, 0) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER && wb[0] == 'a' && wb[1] == 0xd83d && wb[2] == 0x5555);
     SetLastError(0xdeadbeef);
     CHECK(MultiByteToWideChar(CP_UTF8, 0, "foobar", -1, wb, 6) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
     /* the ASCII fast paths (8 bytes / 4 WCHARs at a time): every split point of a too-small buffer gets the
@@ -304,9 +305,8 @@ static void test_codepage_conv(void)
             WCHAR o[48]; memset(o, 0x55, sizeof o);
             SetLastError(0xdeadbeef);
             int r = MultiByteToWideChar(CP_UTF8, 0, want, an, o, lim);
-            int fit = lim;
-            if (lim > 0 && w[lim - 1] == 0xd83d) fit = lim - 1;   /* never half a pair */
-            ok &= !r && GetLastError() == ERROR_INSUFFICIENT_BUFFER && !memcmp(o, w, (size_t)fit * 2) && o[fit] == 0x5555;
+            /* Win11 26100 writes the high surrogate when 1 WCHAR remains before ERROR_INSUFFICIENT_BUFFER */
+            ok &= !r && GetLastError() == ERROR_INSUFFICIENT_BUFFER && !memcmp(o, w, (size_t)lim * 2) && o[lim] == 0x5555;
         }
         if (!ok) { printf("FAIL fast path split q=%d\n", q); fails++; }
     }

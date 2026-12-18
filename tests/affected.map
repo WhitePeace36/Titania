@@ -3366,3 +3366,9 @@ tests/wave_1118_sweep90_crt_ucrt_math.c ^wave_1118_sweep90_crt_ucrt_math\b
 src/crt_c99.cpp           ^(crt|crtext|crtconf|p3_crt_456|wave_945|wave_1057_wine_conf_crt|wave_1118_sweep90_crt_ucrt_math)\b
 src/msvcrt_fenv.cpp       ^(crt|crtext|crtconf|p3_crt_456|p3_legacy_crt_461|wave_903|wave_1057_wine_conf_crt|wave_1118_sweep90_crt_ucrt_math)\b
 src/msvcrt_printf.cpp     ^(crt|crtext|crtconf|msvcrt|ucrt|wave_953|wave_977|wave_1118_sweep90_crt_ucrt_math)\b
+# wave_1126: msvcrt vs ucrtbase _wcstombs_l C-locale size query (sweep90 023/172), DirectShow AudioRenderer paused buffering, kernelext UTF-8 partial surrogate split
+tests/wave_1126_msvcrt_dshow_kernelext.c ^wave_1126_msvcrt_dshow_kernelext\b
+src/msvcrt_str.cpp        ^wave_1126_msvcrt_dshow_kernelext\b
+src/dshow_base.cpp        ^(dshow|dshow_conf_600|wave_1083_wine_conf_audio_dshow|wave_1126_msvcrt_dshow_kernelext)\b
+src/dshow_render.cpp      ^(dshow|dshow_conf_600|wave_1083_wine_conf_audio_dshow|wave_1126_msvcrt_dshow_kernelext)\b
+tests/kernelext.c         ^(kernelext|wave_1126_msvcrt_dshow_kernelext)\b

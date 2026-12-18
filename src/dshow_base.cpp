@@ -1402,6 +1402,7 @@ HRESULT Renderer::on_stop()
     pthread_cond_broadcast(&cond_);
     wait_render();
     if (th) { pthread_mutex_unlock(&lock_); thread_join(th); pthread_mutex_lock(&lock_); }
+    ready_ = false; last_end_ = 0;
     stopped();
     return S_OK;
 }
@@ -1469,11 +1470,13 @@ HRESULT Renderer::receive(InputPin *, IMediaSample_ *s)
     REFERENCE_TIME st = 0, en = 0;
     bool timed = s->GetTime(&st, &en) >= 0;
     if (!timed) st = en = last_end_;
+    bool paused_noblock = false;
     if (state_ == State_Stopped) { hr = stopped_receive_hr(); goto out; }
     if (flushing_) { hr = flushing_receive_hr(); goto out; }
     if (eos_) { hr = eos_receive_hr(); goto out; }
     prepare(s);
-    if (!ready_) {
+    paused_noblock = state_ == State_Paused && !block_in_pause();
+    if (!ready_ && !paused_noblock) {
         ready_ = true;
         if (state_ == State_Paused) {
             /* shown without the filter lock: an allocator-presenter takes its own locks (bug: a lock-order
@@ -1486,25 +1489,29 @@ HRESULT Renderer::receive(InputPin *, IMediaSample_ *s)
         }
         pthread_cond_broadcast(&cond_);
     }
-    if (state_ == State_Paused && !block_in_pause()) { hr = S_OK; goto out; }
-    for (;;) {
-        while (state_ == State_Paused && !flushing_) {
-            /* paused from running while this sample waits for its time: the held sample completes the pause
-             * (CBaseRenderer: HaveCurrentSample; bug: GetState stayed VFW_S_STATE_INTERMEDIATE until Run, and
-             * GetState(INFINITE) hung, because upstream cannot deliver another sample past this one) */
-            if (!ready_) { ready_ = true; pthread_cond_broadcast(&cond_); }
-            pthread_cond_wait(&cond_, &lock_);
+    if (!paused_noblock) {
+        for (;;) {
+            while (state_ == State_Paused && !flushing_) {
+                /* paused from running while this sample waits for its time: the held sample completes the pause
+                 * (CBaseRenderer: HaveCurrentSample; bug: GetState stayed VFW_S_STATE_INTERMEDIATE until Run, and
+                 * GetState(INFINITE) hung, because upstream cannot deliver another sample past this one) */
+                if (!ready_) { ready_ = true; pthread_cond_broadcast(&cond_); }
+                pthread_cond_wait(&cond_, &lock_);
+            }
+            if (state_ == State_Stopped || flushing_) { hr = S_OK; goto out; }
+            if (wait_until(st - lead())) break;
         }
-        if (state_ == State_Stopped || flushing_) { hr = S_OK; goto out; }
-        if (wait_until(st - lead())) break;
+        if (drop_late() && clock_ && en > st && stream_now() > en + 500000) { last_end_ = en; goto out; }   /* 50 ms past its end */
     }
-    if (drop_late() && clock_ && en > st && stream_now() > en + 500000) { last_end_ = en; goto out; }   /* 50 ms past its end */
     rendering_ = true;
     pthread_mutex_unlock(&lock_);
     render(s);
     pthread_mutex_lock(&lock_);
     rendering_ = false;
-    last_end_ = en > last_end_ ? en : last_end_;
+    if (!flushing_ && state_ != State_Stopped) {
+        if (!ready_) ready_ = true;
+        last_end_ = en > last_end_ ? en : last_end_;
+    }
     pthread_cond_broadcast(&cond_);
 out:
     pthread_mutex_unlock(&lock_);

@@ -2546,6 +2546,7 @@ public:
                 pthread_mutex_unlock(&dev_lock_);
                 pthread_mutex_lock(&lock_);
                 bool stop = gen_ != sample_gen_;
+                if (!stop && !ready_ && !flushing_ && state_ == State_Paused) { ready_ = true; pthread_cond_broadcast(&cond_); }
                 if (!stop) cond_wait_ms(&cond_, &lock_, 10);
                 stop = gen_ != sample_gen_;
                 pthread_mutex_unlock(&lock_);
@@ -2614,7 +2615,7 @@ public:
         if (audio_queued_100ns_ > 0) {
             REFERENCE_TIME now = stream_now();
             if (now < 0) now = 0;
-            audio_end_stream_ = now + audio_queued_100ns_;
+            audio_end_stream_ = (audio_end_stream_ > now ? audio_end_stream_ : now) + audio_queued_100ns_;
             audio_queued_100ns_ = 0;
         }
         tt::ScopedLock l(dev_lock_);

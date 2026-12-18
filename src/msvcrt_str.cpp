@@ -974,11 +974,13 @@ static CDECL int tt__atoi_l(const char *s, void *l) { (void)l; return ucrt_atoi(
 /* no source: the invalid-parameter handler, EINVAL, -1 (bug: it was read through) */
 /* wcstombs/mbstowcs and the rest convert with LC_CTYPE's encoding (crt_ctype_cp: a code page, UTF-8, or
  * the "C" locale's bytes; bug: always UTF-8 while argv, fopen and the A functions use the ANSI code page).
- * A character the encoding has not: EILSEQ, -1. With a destination at most n units, whole characters. */
-static size_t wcs_to_mbs(char *d, const WCHAR *s, size_t n, void *loc)
+ * A character the encoding has not: EILSEQ, -1. With a destination at most n units, whole characters.
+ * In the "C" locale with d == NULL, msvcrt.dll returns wcslen(s) without EILSEQ, whereas UCRT validates. */
+static size_t wcs_to_mbs(char *d, const WCHAR *s, size_t n, void *loc, bool ucrt)
 {
     if (!s) { tt_crt_invalid_parameter(); errno = EINVAL; return (size_t)-1; }
     unsigned cp = crt_ctype_cp(loc);
+    if (!d && !cp && !ucrt) return tt_wcslen_impl(s);
     if (cp == 65001) { int l = tt_utf16_to_utf8(s, -1, NULL, 0) - 1; if (!d) return (size_t)l; char *t = tt_w2u(s, -1); size_t c = (size_t)l < n ? (size_t)l + 1 : n; memcpy(d, t, c); free(t); return (size_t)l < n ? (size_t)l : n; }
     size_t k = 0;
     for (const WCHAR *p = s;; p++) {
@@ -1028,7 +1030,8 @@ static size_t mbs_to_wcs(WCHAR *d, const char *s, size_t n, void *loc)
         k++; p += l;
     }
 }
-CDECL size_t tt_crt::tt_wcstombs(char *d, const WCHAR *s, size_t n) { return wcs_to_mbs(d, s, n, nullptr); }
+CDECL size_t tt_crt::tt_wcstombs(char *d, const WCHAR *s, size_t n) { return wcs_to_mbs(d, s, n, nullptr, false); }
+static CDECL size_t ucrt_wcstombs(char *d, const WCHAR *s, size_t n) { return wcs_to_mbs(d, s, n, nullptr, true); }
 CDECL size_t tt_crt::tt_mbstowcs(WCHAR *d, const char *s, size_t n) { return mbs_to_wcs(d, s, n, nullptr); }
 static int utf8_mbtowc(WCHAR *d, const char *s, size_t n);
 static const cp_table *mb_table(void *loc);
@@ -1166,7 +1169,8 @@ static CDECL int tt__mbtowc_l(WCHAR *d, const char *s, size_t n, void *loc)
 }
 static CDECL int tt__mblen_l(const char *s, size_t n, void *loc) { return tt__mbtowc_l(NULL, s, n, loc); }
 static CDECL size_t tt__mbstowcs_l(WCHAR *d, const char *s, size_t n, void *loc) { return mbs_to_wcs(d, s, n, loc); }
-static CDECL size_t tt__wcstombs_l(char *d, const WCHAR *s, size_t n, void *loc) { return wcs_to_mbs(d, s, n, loc); }
+static CDECL size_t tt__wcstombs_l(char *d, const WCHAR *s, size_t n, void *loc) { return wcs_to_mbs(d, s, n, loc, false); }
+static CDECL size_t ucrt__wcstombs_l(char *d, const WCHAR *s, size_t n, void *loc) { return wcs_to_mbs(d, s, n, loc, true); }
 static CDECL int tt__wctomb_l(char *d, WCHAR c, void *loc) { return wctomb_l(d, c, loc); }
 /* mbsrtowcs/wcsrtombs (UTF-8): with a destination, as many whole characters as fit; *s then points
  * at the first one not converted, or is NULL once the terminator was stored. No source is an invalid
@@ -1212,7 +1216,7 @@ static CDECL size_t tt_wcsrtombs(char *d, const WCHAR **s, size_t n, void *st)
 {
     if (!s || !*s) { tt_crt_invalid_parameter(); errno = EINVAL; return (size_t)-1; }
     if (st) *(uint32_t *)st = 0;
-    if (!d) return tt_wcstombs(nullptr, *s, 0);
+    if (!d) return wcs_to_mbs(nullptr, *s, 0, nullptr, true);
     const WCHAR *p = *s;
     size_t k = 0;
     if (unsigned cp = crt_ctype_cp(nullptr); cp != 65001) {
@@ -1404,7 +1408,8 @@ TT_EXPORTS("msvcrt", crt_conv_more_str, TT_X(_wcstoui64), { "wcstoull", (void *)
 TT_EXPORTS("ucrtbase", ucrt_str, { "strtol", (void *)tt_strtol }, { "strerror", (void *)ucrt_strerror }, { "strerror_s", (void *)ucrt_strerror_s },
     { "_strerror", (void *)ucrt__strerror }, { "wcstok", (void *)ucrt_wcstok },
     { "mbrtowc", (void *)ucrt_mbrtowc }, { "mbrlen", (void *)ucrt_mbrlen }, { "wcrtomb", (void *)ucrt_wcrtomb },
-    { "mbsrtowcs", (void *)ucrt_mbsrtowcs }, { "mbsrtowcs_s", (void *)ucrt_mbsrtowcs_s }, { "wctob", (void *)ucrt_wctob })
+    { "mbsrtowcs", (void *)ucrt_mbsrtowcs }, { "mbsrtowcs_s", (void *)ucrt_mbsrtowcs_s }, { "wctob", (void *)ucrt_wctob },
+    { "wcstombs", (void *)ucrt_wcstombs }, { "_wcstombs_l", (void *)ucrt__wcstombs_l })
 TT_EXPORTS("ntdll", ntdll_str_conv,
     { "wcstol", (void *)ntdll_wcstol }, { "wcstoul", (void *)ntdll_wcstoul },
     { "_wcstoi64", (void *)ntdll__wcstoi64 }, { "_wcstoui64", (void *)ntdll__wcstoui64 },
