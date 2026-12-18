@@ -24,10 +24,10 @@ static int g_fail = 0;
 } while (0)
 
 #ifndef ICM_DECOMPRESS_GET_FORMAT
-#define ICM_DECOMPRESS_GET_FORMAT 0x4004
-#define ICM_DECOMPRESS_QUERY      0x400C
-#define ICM_DECOMPRESS            0x400E
-#define ICM_COMPRESS_GET_FORMAT   0x4005
+#define ICM_COMPRESS_GET_FORMAT   0x4004
+#define ICM_DECOMPRESS_GET_FORMAT 0x400A
+#define ICM_DECOMPRESS_QUERY      0x400B
+#define ICM_DECOMPRESS            0x400D
 #endif
 #ifndef ICERR_OK
 #define ICERR_OK        0
