@@ -3427,7 +3427,7 @@ src/listview.cpp          ^(comctl32|comctl32_conf_602|wave_1130_msvc_struct_lay
 src/tab.cpp               ^(comctl32|comctl32_conf_602|wave_1135_sweep92_comctl_lv_tv)\b
 src/trackbar.cpp          ^(comctl32|comctl32_conf_602|wave_1135_sweep92_comctl_lv_tv)\b
 tests/wave_1135_sweep92_comctl_lv_tv.c ^wave_1135_sweep92_comctl_lv_tv\b
-src/user32_display.cpp    ^(display|dpi|wave_1130_msvc_struct_layout_parity)\b
+src/user32_display.cpp    ^(display|dpi|wave_1130_msvc_struct_layout_parity|wave_1140_sweep91_u32_spi_polish)\b
 src/user32_shell_legacy_ext.cpp ^(user32_shell_legacy_564|wave_1130_msvc_struct_layout_parity)\b
 # wave_1131: Pass #3 libFuzzer parser expansion + ASan/UBSan bug fixes
 tests/wave_1131_fuzz_parser_fixes.c ^wave_1131_fuzz_parser_fixes\b
@@ -3440,8 +3440,8 @@ src/gdi_misc.cpp          ^(gdi|wave_1113_sweep90_gdi_job_fiber|wave_1132_sweep9
 src/gdi_region.cpp        ^(gdi|wave_1002_sweep57_58|wave_1024_sweep75_76|wave_813|wave_1132_sweep91_u32_gdi)\b
 src/gdi_dc.cpp            ^(gdi|wave_1113_sweep90_gdi_job_fiber|wave_1132_sweep91_u32_gdi)\b
 src/user32.cpp            ^(window|user32ext|nonclient|wave_1132_sweep91_u32_gdi)\b
-src/user32_window.cpp     ^(window|user32ext|wave_813|wave_832|wave_946|wave_980|wave_1132_sweep91_u32_gdi)\b
-src/user32_geom.cpp       ^(window|user32ext|nonclient|wave_813|wave_832|wave_1132_sweep91_u32_gdi)\b
+src/user32_window.cpp     ^(window|user32ext|wave_813|wave_832|wave_946|wave_980|wave_1132_sweep91_u32_gdi|wave_1140_sweep91_u32_spi_polish)\b
+src/user32_geom.cpp       ^(window|user32ext|nonclient|wave_813|wave_832|wave_1132_sweep91_u32_gdi|wave_1140_sweep91_u32_spi_polish)\b
 src/user32_events.cpp     ^(window|user32ext|wave_1132_sweep91_u32_gdi)\b
 src/user32_misc.cpp       ^(user32ext|wave_1132_sweep91_u32_gdi)\b
 # wave_1133: sweep91 win11_wineism_probes + ole_moniker_bind + nt_sec_tok_acl
@@ -3489,3 +3489,4 @@ src/shlwapi_str.cpp       ^(shlwapi|wave_1024_sweep75_76|wave_1134_sweep92_crt_a
 src/shlwapi_url.cpp       ^(shlwapi|wave_1134_sweep92_crt_actctx_crypt_sh)\b
 src/shlwapi_assoc.cpp     ^(shlwapi|wave_1030_sweep80_msxml|wave_1134_sweep92_crt_actctx_crypt_sh)\b
 src/urlmon.cpp            ^(urlmon|wave_907|wave_1040_sweep81_82|wave_1134_sweep92_crt_actctx_crypt_sh)\b
+tests/wave_1140_sweep91_u32_spi_polish.c ^wave_1140_sweep91_u32_spi_polish\b

@@ -1,5 +1,6 @@
 /* user32_window.cpp: WinEvent hooks, CreateWindow, update regions, DestroyWindow, ShowWindow, the window tree, FindWindow and EnumWindows (split from user32.cpp) */
 #include "user32_internal.h"
+#include <unordered_set>
 extern "C" void tt_clear_real_class(HWND);
 bool tt_menu_valid(HMENU h);                    /* menu.cpp */
 extern DWORD g_proc_default_layout;            /* user32_ui_ext.cpp: SetProcessDefaultLayout */
@@ -8,6 +9,7 @@ extern DWORD g_proc_default_layout;            /* user32_ui_ext.cpp: SetProcessD
 void tt_wl_sync_gl_children(struct tt_wl_window *ww);
 void tt_timers_window_destroyed(tt_thread *th, HWND h);
 extern "C" void tt_shell_window_destroyed(HWND h);
+static std::unordered_set<HWND> promoted_owners;   /* protected by win_lock */
 static struct tt_wl_window *gl_ancestor_wl(tt_window *w)
 {
     for (int d = 0; w && !w->wl && w->parent && d < 64; d++) w = tt_window_get(w->parent);
@@ -826,6 +828,7 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     pthread_mutex_lock(&win_lock);
     int i = hwnd_index(h); if (i >= 0 && windows[i] == w) windows[i] = NULL;
     win_unlink(w);
+    promoted_owners.erase(h);
     free(w->title);   /* readers on other threads hold win_lock; the struct stays, its title (up to 1 MiB) need not */
     w->title = NULL;
     pthread_mutex_unlock(&win_lock);
@@ -1424,6 +1427,37 @@ static void set_owned_topmost_flags_locked(HWND owner, bool on, int depth = 0)
         set_owned_topmost_flags_locked(c->hwnd, on, depth + 1);
     }
 }
+static void collect_owned_locked(tt_window *owner, std::vector<HWND> &out, int depth = 0)
+{
+    if (depth >= 32) return;
+    std::vector<tt_window *> owned;
+    FOR_WINDOWS(c) {
+        if (c->destroyed || c->parent || tt_is_child(c) || c->message_only || c == owner || owner_root_locked(c) != owner->hwnd) continue;
+        owned.push_back(c);
+    }
+    std::sort(owned.begin(), owned.end(), z_above);   /* top to bottom */
+    for (tt_window *c : owned) {
+        out.push_back(c->hwnd);
+        collect_owned_locked(c, out, depth + 1);
+    }
+}
+namespace tt_user32 {
+void collect_owned_windows(tt_window *owner, std::vector<HWND> &out)
+{
+    pthread_mutex_lock(&win_lock);
+    if (owner && !owner->destroyed) collect_owned_locked(owner, out);
+    pthread_mutex_unlock(&win_lock);
+}
+void promote_topmost_owner(tt_window *ow, tt_window *topmost)
+{
+    pthread_mutex_lock(&win_lock);
+    if (ow && !ow->destroyed && topmost && !topmost->destroyed && !(ow->exstyle & 0x8u)) {
+        insert_below_locked(ow, topmost);
+        promoted_owners.insert(ow->hwnd);
+    }
+    pthread_mutex_unlock(&win_lock);
+}
+}
 static void place_owned_above_locked(tt_window *owner, std::vector<HWND> *notified = nullptr, int depth = 0)
 {
     if (depth >= 32) return;
@@ -1436,9 +1470,10 @@ static void place_owned_above_locked(tt_window *owner, std::vector<HWND> *notifi
     if (notified) {
         for (tt_window *c : owned) notified->push_back(c->hwnd);
     }
-    /* Insert bottom-most owned first so relative order among owned windows is preserved above owner;
+    /* Insert top-to-bottom directly above owner so each subsequent owned window lands below
+     * previously placed higher-z siblings, preserving their relative z-order above owner;
      * do not pull a topmost owned window down into the non-topmost band. */
-    for (int i = (int)owned.size() - 1; i >= 0; i--) {
+    for (size_t i = 0; i < owned.size(); i++) {
         if (!((owned[i]->exstyle & 0x8u) && !(owner->exstyle & 0x8u) && owned[i]->zorder < owner->zorder))
             insert_above_locked(owned[i], owner);
         place_owned_above_locked(owned[i], notified, depth + 1);
@@ -1448,7 +1483,8 @@ static tt_window *lowest_topmost_locked(tt_window *skip)
 {
     tt_window *best = NULL;
     FOR_WINDOWS(c) {
-        if (c == skip || c->destroyed || c->parent || tt_is_child(c) || c->message_only || !(c->exstyle & 0x8u)) continue;
+        if (c == skip || c->destroyed || c->parent || tt_is_child(c) || c->message_only) continue;
+        if (!(c->exstyle & 0x8u) && !promoted_owners.count(c->hwnd)) continue;
         if (!best || c->zorder > best->zorder) best = c;
     }
     return best;
@@ -1461,20 +1497,29 @@ bool tt_user32::set_zorder(tt_window *w, HWND after, bool no_owner_zorder, std::
     bool prev_tm = (w->exstyle & 0x8u) != 0;
     bool toplevel = !w->parent && !tt_is_child(w) && !w->message_only;
     if (after == (HWND)(LONG_PTR)-1) {   /* HWND_TOPMOST */
-        if (toplevel) { w->exstyle |= 0x8u; set_owned_topmost_flags_locked(w->hwnd, true); }
+        if (toplevel) {
+            w->exstyle |= 0x8u;
+            promoted_owners.erase(w->hwnd);
+            if (!no_owner_zorder) set_owned_topmost_flags_locked(w->hwnd, true);
+        }
         w->zorder = --zorder_top;
         if (toplevel && !no_owner_zorder) place_owned_above_locked(w, owned_notified);
     } else if (after == (HWND)(LONG_PTR)-2) {   /* HWND_NOTOPMOST */
         if (toplevel) {
-            w->exstyle &= ~0x8u;
-            set_owned_topmost_flags_locked(w->hwnd, false);
-            if (tt_window *lt = lowest_topmost_locked(w)) insert_below_locked(w, lt);
-            else w->zorder = --zorder_top;
-            if (!no_owner_zorder) place_owned_above_locked(w, owned_notified);
+            /* HWND_NOTOPMOST is a no-op if the window is already non-topmost (Win11 26100). */
+            if (w->exstyle & 0x8u) {
+                w->exstyle &= ~0x8u;
+                promoted_owners.erase(w->hwnd);
+                if (!no_owner_zorder) set_owned_topmost_flags_locked(w->hwnd, false);
+                if (tt_window *lt = lowest_topmost_locked(w)) insert_below_locked(w, lt);
+                else w->zorder = --zorder_top;
+                if (!no_owner_zorder) place_owned_above_locked(w, owned_notified);
+            }
         } else {
             w->zorder = --zorder_top;
         }
     } else if (after == (HWND)0) {   /* HWND_TOP */
+        if (toplevel) promoted_owners.erase(w->hwnd);
         if (toplevel && !(w->exstyle & 0x8u)) {
             if (tt_window *lt = lowest_topmost_locked(w)) insert_below_locked(w, lt);
             else w->zorder = --zorder_top;
@@ -1483,7 +1528,11 @@ bool tt_user32::set_zorder(tt_window *w, HWND after, bool no_owner_zorder, std::
         }
         if (toplevel && !no_owner_zorder) place_owned_above_locked(w, owned_notified);
     } else if (after == (HWND)1) {   /* HWND_BOTTOM */
-        if (toplevel) { w->exstyle &= ~0x8u; set_owned_topmost_flags_locked(w->hwnd, false); }
+        if (toplevel) {
+            w->exstyle &= ~0x8u;
+            promoted_owners.erase(w->hwnd);
+            if (!no_owner_zorder) set_owned_topmost_flags_locked(w->hwnd, false);
+        }
         w->zorder = ++zorder_bottom;
         if (toplevel && !no_owner_zorder) place_owned_above_locked(w, owned_notified);
     } else if (tt_window *a = tt_window_get(after); a && a != w && a->parent == w->parent && (w->parent || a->message_only == w->message_only)) {
@@ -1491,7 +1540,8 @@ bool tt_user32::set_zorder(tt_window *w, HWND after, bool no_owner_zorder, std::
             bool tm = (a->exstyle & 0x8u) != 0;
             if (tm) w->exstyle |= 0x8u;
             else w->exstyle &= ~0x8u;
-            set_owned_topmost_flags_locked(w->hwnd, tm);
+            promoted_owners.erase(w->hwnd);
+            if (!no_owner_zorder) set_owned_topmost_flags_locked(w->hwnd, tm);
             insert_below_locked(w, a);
             if (!no_owner_zorder) place_owned_above_locked(w, owned_notified);
         } else {

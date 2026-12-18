@@ -4,6 +4,10 @@
 
 void tt_wl_sync_gl_children(struct tt_wl_window *ww);
 bool tt_menu_valid(HMENU h);
+namespace tt_user32 {
+void collect_owned_windows(tt_window *owner, std::vector<HWND> &out);
+void promote_topmost_owner(tt_window *ow, tt_window *topmost);
+}
 extern "C" void tt_user32_send_windowposchanged(tt_window *w, UINT flags);
 extern "C" void tt_gdi_window_resized(HWND hwnd);
 static struct tt_wl_window *gl_ancestor_wl(tt_window *w)
@@ -432,14 +436,8 @@ BOOL tt_user32::set_window_pos_internal(HWND h, HWND after, int x, int y, int cx
     const UINT orig_flags = flags;
     std::vector<HWND> owned_notified;
     bool z_changed = false;
-    WINDOWPOS wp = { h, after, x, y, cx, cy, flags };
-    if (!(flags & 0x0400 /* SWP_NOSENDCHANGING */)) call_wndproc(w, WM_WINDOWPOSCHANGING, 0, (LPARAM)&wp);
-    if (!tt_window_get(h) || w->destroyed) return TRUE;
-    x = wp.x; y = wp.y; cx = wp.cx; cy = wp.cy; flags = wp.flags;
-    if (!(flags & SWP_NOZORDER)) {
-        bool no_own = (flags & 0x0200 /* SWP_NOOWNERZORDER */) != 0;
-        z_changed = set_zorder(w, wp.hwndInsertAfter, no_own, no_own ? nullptr : &owned_notified);
-        for (HWND oh : owned_notified) {
+    auto notify_owned_changing = [&](const std::vector<HWND> &list) {
+        for (HWND oh : list) {
             if (tt_window *ow = tt_window_get(oh); ow && !ow->destroyed) {
                 WINDOWPOS owp = { oh, NULL, ow->rect.left, ow->rect.top, ow->rect.right - ow->rect.left, ow->rect.bottom - ow->rect.top,
                                   SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE };
@@ -447,7 +445,32 @@ BOOL tt_user32::set_window_pos_internal(HWND h, HWND after, int x, int y, int cx
                 else send_message(oh, WM_WINDOWPOSCHANGING, 0, (LPARAM)&owp);
             }
         }
-        if (!tt_window_get(h) || w->destroyed) return TRUE;
+    };
+    /* Owned popups receive WM_WINDOWPOSCHANGING (top-to-bottom) before their owner, even if
+     * the owner carries SWP_NOSENDCHANGING (Win11 26100). */
+    bool pre_notified_owned = false;
+    if (!(flags & SWP_NOZORDER) && !(flags & 0x0200 /* SWP_NOOWNERZORDER */) &&
+        !w->parent && !tt_is_child(w) && !w->message_only &&
+        !(after == (HWND)(LONG_PTR)-2 && !(w->exstyle & 0x8u))) {
+        collect_owned_windows(w, owned_notified);
+        if (!owned_notified.empty()) {
+            pre_notified_owned = true;
+            notify_owned_changing(owned_notified);
+            if (!tt_window_get(h) || w->destroyed) return TRUE;
+        }
+    }
+    WINDOWPOS wp = { h, after, x, y, cx, cy, flags };
+    if (!(flags & 0x0400 /* SWP_NOSENDCHANGING */)) call_wndproc(w, WM_WINDOWPOSCHANGING, 0, (LPARAM)&wp);
+    if (!tt_window_get(h) || w->destroyed) return TRUE;
+    x = wp.x; y = wp.y; cx = wp.cx; cy = wp.cy; flags = wp.flags;
+    if (!(flags & SWP_NOZORDER)) {
+        bool no_own = (flags & 0x0200 /* SWP_NOOWNERZORDER */) != 0;
+        std::vector<HWND> late_owned;
+        z_changed = set_zorder(w, wp.hwndInsertAfter, no_own, (no_own || pre_notified_owned) ? nullptr : &late_owned);
+        if (!late_owned.empty()) {
+            notify_owned_changing(late_owned);
+            if (!tt_window_get(h) || w->destroyed) return TRUE;
+        }
     }
     if (w->overlay && w->visible && (!(flags & SWP_NOMOVE) || !(flags & SWP_NOSIZE))
         && ((!(flags & SWP_NOMOVE) && (x != w->rect.left || y != w->rect.top))
@@ -498,7 +521,7 @@ BOOL tt_user32::set_window_pos_internal(HWND h, HWND after, int x, int y, int cx
             else send_message(promote_owner, WM_WINDOWPOSCHANGING, 0, (LPARAM)&owp);
             if (!tt_window_get(h) || w->destroyed) return TRUE;
             if ((ow = tt_window_get(promote_owner)) && !ow->destroyed)
-                set_zorder(ow, (HWND)0 /* HWND_TOP */, true, nullptr);
+                promote_topmost_owner(ow, w);
             else promote_owner = NULL;
         }
     }
@@ -1135,8 +1158,8 @@ LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool unicode, u
         bool old_custom = w->custom_frame;
         w->style = ss.styleNew; w->enabled = !(w->style & WS_DISABLED); w->exstyle = fix_exstyle(w->style, w->exstyle);
         /* the client area follows a change of the bits that shape the frame (Titania asks at once; Windows waits for
-         * SWP_FRAMECHANGED); a control's own style bits send no WM_NCCALCSIZE */
-        if (changed & (WS_POPUP | WS_CHILD | WS_MINIMIZE | WS_MAXIMIZE | WS_CAPTION | WS_THICKFRAME | 0x00300000u /* WS_VSCROLL | WS_HSCROLL */)) {
+         * SWP_FRAMECHANGED); scroll-bar and control style bits send no WM_NCCALCSIZE until SWP_FRAMECHANGED */
+        if (changed & (WS_POPUP | WS_CHILD | WS_MINIMIZE | WS_MAXIMIZE | WS_CAPTION | WS_THICKFRAME)) {
             WINDOWPOS ncp_wp = { h, NULL, w->rect.left, w->rect.top, w->rect.right - w->rect.left, w->rect.bottom - w->rect.top,
                                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED };
             update_client(w, true, true, &w->rect, &old_client, &ncp_wp);

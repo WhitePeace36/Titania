@@ -1183,6 +1183,7 @@ static BOOL spi_menu_drop = FALSE;                                     /* SPI_GE
 static UINT spi_dblclk_w = 4, spi_dblclk_h = 4;                        /* SPI_SETDOUBLECLKWIDTH/HEIGHT, SM_CX/CYDOUBLECLK */
 static UINT spi_icon_hspacing = 75, spi_icon_vspacing = 75;            /* SPI_ICONHORIZONTAL/VERTICALSPACING, SM_CX/CYICONSPACING */
 static UINT spi_show_sounds = FALSE;                                   /* SPI_GET/SETSHOWSOUNDS, SM_SHOWSOUNDS */
+static UINT spi_focus_border_w = 1, spi_focus_border_h = 1;            /* SPI_GET/SETFOCUSBORDERWIDTH/HEIGHT, SM_CX/CYFOCUSBORDER */
 static inline int spi_load(const UINT &v) { return (int)__atomic_load_n(&v, __ATOMIC_RELAXED); }
 WINAPI int tt_user32::tt_GetSystemMetrics(int i)
 {
@@ -1228,7 +1229,8 @@ WINAPI int tt_user32::tt_GetSystemMetrics(int i)
     case 58: return 28;
     case 63: return 3;                                 /* SM_NETWORK: present */
     case 68: case 69: return 4;                        /* SM_CXDRAG, SM_CYDRAG (bug: 0, every move was a drag) */
-    case 83: case 84: return 1;                        /* SM_CXFOCUSBORDER */
+    case 83: return spi_load(spi_focus_border_w);          /* SM_CXFOCUSBORDER */
+    case 84: return spi_load(spi_focus_border_h);          /* SM_CYFOCUSBORDER */
     case 85: return 1;                                 /* internal Win11 metric */
     case 91: return 0;                                 /* SM_MOUSEHORIZONTALWHEELPRESENT */
     case 49: case 50: return 16;                       /* SM_CXSMICON */
@@ -1638,8 +1640,27 @@ static BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
         __atomic_store_n(&spi_font_smooth_contrast, (UINT)(uintptr_t)p, __ATOMIC_RELAXED);
         maybe_broadcast();
         return TRUE;
-    case 0x200E: /* SPI_GETFONTSMOOTHINGORIENTATION */ return spi_get_u32(spi_font_smooth_orient);
-    case 0x200F: /* SPI_SETFONTSMOOTHINGORIENTATION */
+    case 0x200E: /* SPI_GETFOCUSBORDERWIDTH */
+        if (b) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        return spi_get_u32(spi_focus_border_w);
+    case 0x200F: /* SPI_SETFOCUSBORDERWIDTH */
+        if (b) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        __atomic_store_n(&spi_focus_border_w, (UINT)(uintptr_t)p, __ATOMIC_RELAXED);
+        maybe_broadcast();
+        return TRUE;
+    case 0x2010: /* SPI_GETFOCUSBORDERHEIGHT */
+        if (b) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        return spi_get_u32(spi_focus_border_h);
+    case 0x2011: /* SPI_SETFOCUSBORDERHEIGHT */
+        if (b) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        __atomic_store_n(&spi_focus_border_h, (UINT)(uintptr_t)p, __ATOMIC_RELAXED);
+        maybe_broadcast();
+        return TRUE;
+    case 0x2012: /* SPI_GETFONTSMOOTHINGORIENTATION */
+        if (b) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        return spi_get_u32(spi_font_smooth_orient);
+    case 0x2013: /* SPI_SETFONTSMOOTHINGORIENTATION */
+        if (b) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         __atomic_store_n(&spi_font_smooth_orient, (UINT)(uintptr_t)p, __ATOMIC_RELAXED);
         maybe_broadcast();
         return TRUE;
@@ -1771,13 +1792,19 @@ static WINAPI BOOL tt_SystemParametersInfoForDpi(UINT a, UINT b, void *p, UINT f
     case 0x29: {   /* SPI_GETNONCLIENTMETRICS */
         if (!p || !tt_SystemParametersInfoW(a, b, p, f)) return FALSE;
         BYTE *o = (BYTE *)p; UINT sz = *(UINT *)o;
-        for (int k = 0; k < 5; k++) sc((int *)(o + 4) + k);   /* border, scroll w/h, caption w/h */
-        sc((int *)(o + 24));                                   /* lfCaptionFont.lfHeight */
-        sc((int *)(o + 116)); sc((int *)(o + 120));            /* small caption w/h */
-        sc((int *)(o + 124));
-        sc((int *)(o + 216)); sc((int *)(o + 220));            /* menu w/h */
-        sc((int *)(o + 224)); sc((int *)(o + 316)); sc((int *)(o + 408));
-        if (sz >= 504) sc((int *)(o + 500));                   /* iPaddedBorderWidth */
+        sc((int *)(o + 4));                                    /* iBorderWidth */
+        *(int *)(o + 16) = MulDiv_(543, (int)d, 1440);         /* iCaptionWidth (543 twips: 36@96, 72@192, 377@1000) */
+        sc((int *)(o + 408));                                  /* lfMessageFont.lfHeight */
+        if (d <= 480) {   /* Win11 DpiServerInfo caps theme-cached metrics at 500% (480 DPI); higher DPIs keep 96-DPI values */
+            sc((int *)(o + 8)); sc((int *)(o + 12));           /* iScrollWidth, iScrollHeight */
+            sc((int *)(o + 20));                               /* iCaptionHeight */
+            sc((int *)(o + 24));                               /* lfCaptionFont.lfHeight */
+            sc((int *)(o + 116)); sc((int *)(o + 120));        /* small caption w/h */
+            sc((int *)(o + 124));
+            sc((int *)(o + 216)); sc((int *)(o + 220));        /* menu w/h */
+            sc((int *)(o + 224)); sc((int *)(o + 316));
+            if (sz >= 504) sc((int *)(o + 500));               /* iPaddedBorderWidth */
+        }
         return TRUE;
     }
     case 0x2D: {   /* SPI_GETICONMETRICS */
