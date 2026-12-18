@@ -999,6 +999,13 @@ static SQLRETURN push_diag(OdbcHandle *h, SQLRETURN rc, const char *state5, SQLI
     return rc;
 }
 
+static SQLRETURN push_diag_handle(SQLSMALLINT type, SQLHANDLE h, SQLRETURN rc, const char *state5, SQLINTEGER native_err, const char16_t *msg)
+{
+    tt::ScopedLock lk(g_odbc_mutex);
+    if (OdbcHandle *obj = find_handle_locked(type, h)) return push_diag(obj, rc, state5, native_err, msg);
+    return rc;
+}
+
 static OdbcHandle *alloc_handle_locked(SQLSMALLINT type, SQLHANDLE parent, SQLSMALLINT desc_alloc_type = SQL_DESC_ALLOC_USER_)
 {
     auto obj = std::make_unique<OdbcHandle>();
@@ -1152,24 +1159,29 @@ static WINAPI SQLRETURN tt_SQLFreeHandle(SQLSMALLINT HandleType, SQLHANDLE Handl
 
 static WINAPI SQLRETURN tt_SQLAllocHandle(SQLSMALLINT HandleType, SQLHANDLE InputHandle, SQLHANDLE *OutputHandlePtr)
 {
+    bool out_ok = OutputHandlePtr && probe_write(OutputHandlePtr, sizeof(SQLHANDLE));
     if (HandleType == SQL_HANDLE_STMT_) {
         std::shared_ptr<OdbcDriver> drv;
         SQLHANDLE drv_dbc = nullptr;
+        bool not_connected = false;
         {
             tt::ScopedLock lk(g_odbc_mutex);
             OdbcHandle *dbc = find_handle_locked(SQL_HANDLE_DBC_, InputHandle);
             if (!dbc) return SQL_INVALID_HANDLE_;
             clear_diags(dbc);
-            if (!OutputHandlePtr || !probe_write(OutputHandlePtr, sizeof(SQLHANDLE))) {
+            if (!out_ok) {
                 return push_diag(dbc, SQL_ERROR_, "HY009", 0, u"[Microsoft][ODBC Driver Manager] Invalid use of null pointer");
             }
-            *OutputHandlePtr = nullptr;
             if (!dbc->connected) {
-                return push_diag(dbc, SQL_ERROR_, "08003", 0, u"[Microsoft][ODBC Driver Manager] Connection not open");
+                push_diag(dbc, SQL_ERROR_, "08003", 0, u"[Microsoft][ODBC Driver Manager] Connection not open");
+                not_connected = true;
+            } else {
+                drv = dbc->drv;
+                drv_dbc = dbc->drv_handle;
             }
-            drv = dbc->drv;
-            drv_dbc = dbc->drv_handle;
         }
+        *OutputHandlePtr = nullptr;
+        if (not_connected) return SQL_ERROR_;
         SQLHANDLE drv_stmt = nullptr;
         SQLHANDLE drv_descs[4] = {};
         if (drv && drv->pSQLAllocHandle && drv_dbc) {
@@ -1225,71 +1237,83 @@ static WINAPI SQLRETURN tt_SQLAllocHandle(SQLSMALLINT HandleType, SQLHANDLE Inpu
         *OutputHandlePtr = new_stmt;
         return SQL_SUCCESS_;
     }
-    tt::ScopedLock lk(g_odbc_mutex);
-    switch (HandleType) {
-    case SQL_HANDLE_ENV_: {
-        if (InputHandle != nullptr) return SQL_INVALID_HANDLE_;
-        if (!OutputHandlePtr || !probe_write(OutputHandlePtr, sizeof(SQLHANDLE))) {
-            tt_set_last_error(0);
-            return SQL_ERROR_;
-        }
-        *OutputHandlePtr = nullptr;
-        OdbcHandle *env = alloc_handle_locked(SQL_HANDLE_ENV_, nullptr);
-        if (host_odbc()->alloc_handle) {
-            void *hh = nullptr;
-            if (host_odbc()->alloc_handle(SQL_HANDLE_ENV_, nullptr, &hh) == SQL_SUCCESS_) {
-                env->host_handle = hh;
+    SQLHANDLE out_h = nullptr;
+    SQLRETURN rc = SQL_SUCCESS_;
+    bool write_out = false;
+    {
+        tt::ScopedLock lk(g_odbc_mutex);
+        switch (HandleType) {
+        case SQL_HANDLE_ENV_: {
+            if (InputHandle != nullptr) return SQL_INVALID_HANDLE_;
+            if (!out_ok) {
+                tt_set_last_error(0);
+                return SQL_ERROR_;
             }
+            OdbcHandle *env = alloc_handle_locked(SQL_HANDLE_ENV_, nullptr);
+            if (host_odbc()->alloc_handle) {
+                void *hh = nullptr;
+                if (host_odbc()->alloc_handle(SQL_HANDLE_ENV_, nullptr, &hh) == SQL_SUCCESS_) {
+                    env->host_handle = hh;
+                }
+            }
+            out_h = env->self;
+            write_out = true;
+            break;
         }
-        *OutputHandlePtr = env->self;
-        return SQL_SUCCESS_;
+        case SQL_HANDLE_DBC_: {
+            OdbcHandle *env = find_handle_locked(SQL_HANDLE_ENV_, InputHandle);
+            if (!env) return SQL_INVALID_HANDLE_;
+            clear_diags(env);
+            if (!out_ok) {
+                return push_diag(env, SQL_ERROR_, "HY009", 0, u"[Microsoft][ODBC Driver Manager] Invalid use of null pointer");
+            }
+            write_out = true;
+            if (env->odbc_version == 0) {
+                rc = push_diag(env, SQL_ERROR_, "HY010", 0, u"[Microsoft][ODBC Driver Manager] Function sequence error");
+                break;
+            }
+            OdbcHandle *dbc = alloc_handle_locked(SQL_HANDLE_DBC_, env->self);
+            env->ever_had_dbc = true;
+            out_h = dbc->self;
+            break;
+        }
+        case SQL_HANDLE_DESC_: {
+            OdbcHandle *dbc = find_handle_locked(SQL_HANDLE_DBC_, InputHandle);
+            if (!dbc) return SQL_INVALID_HANDLE_;
+            clear_diags(dbc);
+            if (!out_ok) {
+                return push_diag(dbc, SQL_ERROR_, "HY009", 0, u"[Microsoft][ODBC Driver Manager] Invalid use of null pointer");
+            }
+            write_out = true;
+            if (!dbc->connected) {
+                rc = push_diag(dbc, SQL_ERROR_, "08003", 0, u"[Microsoft][ODBC Driver Manager] Connection not open");
+                break;
+            }
+            OdbcHandle *desc = alloc_handle_locked(SQL_HANDLE_DESC_, dbc->self, SQL_DESC_ALLOC_USER_);
+            out_h = desc->self;
+            break;
+        }
+        default:
+            if (OdbcHandle *in = find_handle_any_locked(InputHandle)) {
+                return push_diag(in, SQL_ERROR_, "HY092", 0, u"[Microsoft][ODBC Driver Manager] Invalid attribute/option identifier");
+            }
+            return SQL_INVALID_HANDLE_;
+        }
     }
-    case SQL_HANDLE_DBC_: {
-        OdbcHandle *env = find_handle_locked(SQL_HANDLE_ENV_, InputHandle);
-        if (!env) return SQL_INVALID_HANDLE_;
-        clear_diags(env);
-        if (!OutputHandlePtr || !probe_write(OutputHandlePtr, sizeof(SQLHANDLE))) {
-            return push_diag(env, SQL_ERROR_, "HY009", 0, u"[Microsoft][ODBC Driver Manager] Invalid use of null pointer");
-        }
-        *OutputHandlePtr = nullptr;
-        if (env->odbc_version == 0) {
-            return push_diag(env, SQL_ERROR_, "HY010", 0, u"[Microsoft][ODBC Driver Manager] Function sequence error");
-        }
-        OdbcHandle *dbc = alloc_handle_locked(SQL_HANDLE_DBC_, env->self);
-        env->ever_had_dbc = true;
-        *OutputHandlePtr = dbc->self;
-        return SQL_SUCCESS_;
-    }
-    case SQL_HANDLE_DESC_: {
-        OdbcHandle *dbc = find_handle_locked(SQL_HANDLE_DBC_, InputHandle);
-        if (!dbc) return SQL_INVALID_HANDLE_;
-        clear_diags(dbc);
-        if (!OutputHandlePtr || !probe_write(OutputHandlePtr, sizeof(SQLHANDLE))) {
-            return push_diag(dbc, SQL_ERROR_, "HY009", 0, u"[Microsoft][ODBC Driver Manager] Invalid use of null pointer");
-        }
-        *OutputHandlePtr = nullptr;
-        if (!dbc->connected) {
-            return push_diag(dbc, SQL_ERROR_, "08003", 0, u"[Microsoft][ODBC Driver Manager] Connection not open");
-        }
-        OdbcHandle *desc = alloc_handle_locked(SQL_HANDLE_DESC_, dbc->self, SQL_DESC_ALLOC_USER_);
-        *OutputHandlePtr = desc->self;
-        return SQL_SUCCESS_;
-    }
-    default:
-        if (OdbcHandle *in = find_handle_any_locked(InputHandle)) {
-            return push_diag(in, SQL_ERROR_, "HY092", 0, u"[Microsoft][ODBC Driver Manager] Invalid attribute/option identifier");
-        }
-        return SQL_INVALID_HANDLE_;
-    }
+    if (write_out) *OutputHandlePtr = out_h;
+    return rc;
 }
 
 static WINAPI SQLRETURN tt_SQLAllocHandleStd(SQLSMALLINT HandleType, SQLHANDLE InputHandle, SQLHANDLE *OutputHandlePtr)
 {
     SQLRETURN rc = tt_SQLAllocHandle(HandleType, InputHandle, OutputHandlePtr);
-    if (rc == SQL_SUCCESS_ && HandleType == SQL_HANDLE_ENV_ && OutputHandlePtr && *OutputHandlePtr) {
-        tt::ScopedLock lk(g_odbc_mutex);
-        if (OdbcHandle *env = find_handle_locked(SQL_HANDLE_ENV_, *OutputHandlePtr)) {
-            env->odbc_version = 3; /* SQL_OV_ODBC3 */
+    if (rc == SQL_SUCCESS_ && HandleType == SQL_HANDLE_ENV_ && OutputHandlePtr) {
+        SQLHANDLE h = *OutputHandlePtr;
+        if (h) {
+            tt::ScopedLock lk(g_odbc_mutex);
+            if (OdbcHandle *env = find_handle_locked(SQL_HANDLE_ENV_, h)) {
+                env->odbc_version = 3; /* SQL_OV_ODBC3 */
+            }
         }
     }
     return rc;
@@ -1298,10 +1322,13 @@ static WINAPI SQLRETURN tt_SQLAllocHandleStd(SQLSMALLINT HandleType, SQLHANDLE I
 static WINAPI SQLRETURN tt_SQLAllocEnv(SQLHENV *EnvironmentHandle)
 {
     SQLRETURN rc = tt_SQLAllocHandle(SQL_HANDLE_ENV_, nullptr, EnvironmentHandle);
-    if (rc == SQL_SUCCESS_ && EnvironmentHandle && *EnvironmentHandle) {
-        tt::ScopedLock lk(g_odbc_mutex);
-        if (OdbcHandle *env = find_handle_locked(SQL_HANDLE_ENV_, *EnvironmentHandle)) {
-            env->odbc_version = 2; /* SQL_OV_ODBC2 */
+    if (rc == SQL_SUCCESS_ && EnvironmentHandle) {
+        SQLHANDLE h = *EnvironmentHandle;
+        if (h) {
+            tt::ScopedLock lk(g_odbc_mutex);
+            if (OdbcHandle *env = find_handle_locked(SQL_HANDLE_ENV_, h)) {
+                env->odbc_version = 2; /* SQL_OV_ODBC2 */
+            }
         }
     }
     return rc;
@@ -1422,33 +1449,34 @@ static WINAPI SQLRETURN tt_SQLSetEnvAttr(SQLHENV EnvironmentHandle, SQLINTEGER A
 static WINAPI SQLRETURN tt_SQLGetEnvAttr(SQLHENV EnvironmentHandle, SQLINTEGER Attribute, SQLPOINTER Value, SQLINTEGER BufferLength, SQLINTEGER *StringLength)
 {
     (void)BufferLength;
-    tt::ScopedLock lk(g_odbc_mutex);
-    if (!EnvironmentHandle && Attribute == SQL_ATTR_CONNECTION_POOLING_) {
-        SQLUINTEGER out = g_odbc_conn_pooling;
-        if (Value) {
-            if (!probe_write(Value, sizeof(SQLUINTEGER))) return SQL_ERROR_;
-            memcpy(Value, &out, sizeof(out));
-        }
-        if (StringLength && probe_write(StringLength, sizeof(SQLINTEGER))) *StringLength = sizeof(SQLUINTEGER);
-        return SQL_SUCCESS_;
-    }
-    OdbcHandle *env = find_handle_locked(SQL_HANDLE_ENV_, EnvironmentHandle);
-    if (!env) return SQL_INVALID_HANDLE_;
-    clear_diags(env);
-    if (Attribute != SQL_ATTR_ODBC_VERSION_ && env->odbc_version == 0) {
-        return push_diag(env, SQL_ERROR_, "HY010", 0, u"[Microsoft][ODBC Driver Manager] Function sequence error");
-    }
     SQLUINTEGER out = 0;
-    switch (Attribute) {
-    case SQL_ATTR_ODBC_VERSION_: out = static_cast<SQLUINTEGER>(env->odbc_version); break;
-    case SQL_ATTR_CONNECTION_POOLING_: out = g_odbc_conn_pooling; break;
-    case SQL_ATTR_CP_MATCH_: out = env->cp_match; break;
-    case SQL_ATTR_OUTPUT_NTS_: out = static_cast<SQLUINTEGER>(env->output_nts); break;
-    default:
-        return push_diag(env, SQL_ERROR_, "HY092", 0, u"[Microsoft][ODBC Driver Manager] Invalid attribute/option identifier");
+    bool no_handle = false;
+    {
+        tt::ScopedLock lk(g_odbc_mutex);
+        if (!EnvironmentHandle && Attribute == SQL_ATTR_CONNECTION_POOLING_) {
+            out = g_odbc_conn_pooling;
+            no_handle = true;
+        } else {
+            OdbcHandle *env = find_handle_locked(SQL_HANDLE_ENV_, EnvironmentHandle);
+            if (!env) return SQL_INVALID_HANDLE_;
+            clear_diags(env);
+            if (Attribute != SQL_ATTR_ODBC_VERSION_ && env->odbc_version == 0) {
+                return push_diag(env, SQL_ERROR_, "HY010", 0, u"[Microsoft][ODBC Driver Manager] Function sequence error");
+            }
+            switch (Attribute) {
+            case SQL_ATTR_ODBC_VERSION_: out = static_cast<SQLUINTEGER>(env->odbc_version); break;
+            case SQL_ATTR_CONNECTION_POOLING_: out = g_odbc_conn_pooling; break;
+            case SQL_ATTR_CP_MATCH_: out = env->cp_match; break;
+            case SQL_ATTR_OUTPUT_NTS_: out = static_cast<SQLUINTEGER>(env->output_nts); break;
+            default:
+                return push_diag(env, SQL_ERROR_, "HY092", 0, u"[Microsoft][ODBC Driver Manager] Invalid attribute/option identifier");
+            }
+        }
     }
     if (Value) {
-        if (!probe_write(Value, sizeof(SQLUINTEGER))) return push_diag(env, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
+        if (!probe_write(Value, sizeof(SQLUINTEGER))) {
+            return no_handle ? SQL_ERROR_ : push_diag_handle(SQL_HANDLE_ENV_, EnvironmentHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
+        }
         memcpy(Value, &out, sizeof(out));
     }
     if (StringLength && probe_write(StringLength, sizeof(SQLINTEGER))) *StringLength = sizeof(SQLUINTEGER);
@@ -1495,6 +1523,25 @@ static SQLRETURN sql_set_connect_attr_str(SQLHDBC ConnectionHandle, SQLINTEGER A
 
 static WINAPI SQLRETURN tt_SQLSetConnectAttrW(SQLHDBC ConnectionHandle, SQLINTEGER Attribute, SQLPOINTER Value, SQLINTEGER StringLength)
 {
+    bool known = is_known_conn_attr(Attribute);
+    bool str_attr = known && is_conn_str_attr(Attribute);
+    std::u16string str_val;
+    bool str_ok = false;
+    PendingConnAttr pa{};
+    if (!known && Attribute >= 1000) {
+        pa.attr = Attribute;
+        pa.raw = reinterpret_cast<uintptr_t>(Value);
+        pa.str_len = StringLength;
+        if (Value && StringLength > 0 && StringLength <= 65536 && probe_read(Value, static_cast<size_t>(StringLength))) {
+            pa.is_buf = true;
+            pa.buf.resize(static_cast<size_t>(StringLength));
+            memcpy(pa.buf.data(), Value, static_cast<size_t>(StringLength));
+        }
+    } else if (str_attr) {
+        int chars = (StringLength == SQL_NTS_ || StringLength < 0) ? SQL_NTS_ : static_cast<int>(StringLength / sizeof(WCHAR));
+        str_ok = read_guest_wstr(static_cast<const WCHAR *>(Value), chars, str_val);
+    }
+
     std::shared_ptr<OdbcDriver> drv;
     SQLHANDLE drv_h = nullptr;
     {
@@ -1506,18 +1553,9 @@ static WINAPI SQLRETURN tt_SQLSetConnectAttrW(SQLHDBC ConnectionHandle, SQLINTEG
             drv = dbc->drv;
             drv_h = dbc->drv_handle;
         } else {
-            if (!is_known_conn_attr(Attribute)) {
+            if (!known) {
                 if (Attribute >= 1000) {
                     dbc->int_attrs[Attribute] = reinterpret_cast<uintptr_t>(Value);
-                    PendingConnAttr pa{};
-                    pa.attr = Attribute;
-                    pa.raw = reinterpret_cast<uintptr_t>(Value);
-                    pa.str_len = StringLength;
-                    if (Value && StringLength > 0 && StringLength <= 65536 && probe_read(Value, static_cast<size_t>(StringLength))) {
-                        pa.is_buf = true;
-                        pa.buf.resize(static_cast<size_t>(StringLength));
-                        memcpy(pa.buf.data(), Value, static_cast<size_t>(StringLength));
-                    }
                     if (dbc->pending_attrs.size() < 64) dbc->pending_attrs.push_back(std::move(pa));
                     return SQL_SUCCESS_;
                 }
@@ -1529,13 +1567,11 @@ static WINAPI SQLRETURN tt_SQLSetConnectAttrW(SQLHDBC ConnectionHandle, SQLINTEG
             if (Attribute == SQL_ATTR_ODBC_CURSORS_ && reinterpret_cast<uintptr_t>(Value) > 2) {
                 return push_diag(dbc, SQL_ERROR_, "HY024", 0, u"[Microsoft][ODBC Driver Manager] Invalid attribute value");
             }
-            if (is_conn_str_attr(Attribute)) {
-                std::u16string s;
-                int chars = (StringLength == SQL_NTS_ || StringLength < 0) ? SQL_NTS_ : static_cast<int>(StringLength / sizeof(WCHAR));
-                if (!read_guest_wstr(static_cast<const WCHAR *>(Value), chars, s)) {
+            if (str_attr) {
+                if (!str_ok) {
                     return push_diag(dbc, SQL_ERROR_, "HY009", 0, u"Invalid string pointer");
                 }
-                dbc->str_attrs[Attribute] = std::move(s);
+                dbc->str_attrs[Attribute] = std::move(str_val);
             } else {
                 dbc->int_attrs[Attribute] = reinterpret_cast<uintptr_t>(Value);
             }
@@ -1557,6 +1593,10 @@ static WINAPI SQLRETURN tt_SQLGetConnectAttrW(SQLHDBC ConnectionHandle, SQLINTEG
 {
     std::shared_ptr<OdbcDriver> drv;
     SQLHANDLE drv_h = nullptr;
+    bool str_attr = is_conn_str_attr(Attribute);
+    std::u16string str_val;
+    bool is_ptr_attr = (Attribute == SQL_ATTR_QUIET_MODE_ || Attribute == SQL_ATTR_ENLIST_IN_DTC_);
+    uintptr_t int_val = 0;
     {
         tt::ScopedLock lk(g_odbc_mutex);
         OdbcHandle *dbc = find_handle_locked(SQL_HANDLE_DBC_, ConnectionHandle);
@@ -1577,57 +1617,64 @@ static WINAPI SQLRETURN tt_SQLGetConnectAttrW(SQLHDBC ConnectionHandle, SQLINTEG
                                     Attribute == SQL_ATTR_CURRENT_CATALOG_)) {
                 return push_diag(dbc, SQL_ERROR_, "08003", 0, u"[Microsoft][ODBC Driver Manager] Connection not open");
             }
-            if (is_conn_str_attr(Attribute)) {
+            if (str_attr) {
                 if (BufferLength < 0) {
                     return push_diag(dbc, SQL_ERROR_, "HY090", 0, u"[Microsoft][ODBC Driver Manager] Invalid string or buffer length");
                 }
-                const std::u16string &s = dbc->str_attrs[Attribute];
-                WriteStrRes r = write_u16_bytes_i32(static_cast<SQLWCHAR *>(Value), BufferLength, s, StringLength);
-                if (r == WriteStrRes::BadPtr) return push_diag(dbc, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
-                if (r == WriteStrRes::Truncated) return push_diag(dbc, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"[Microsoft][ODBC Driver Manager] String data, right truncated");
-                return SQL_SUCCESS_;
+                str_val = dbc->str_attrs[Attribute];
+            } else {
+                int_val = dbc->int_attrs[Attribute];
+                if (Attribute == SQL_ATTR_CONNECTION_DEAD_) int_val = dbc->connected ? 0u : 1u;
             }
-            bool is_ptr_attr = (Attribute == SQL_ATTR_QUIET_MODE_ || Attribute == SQL_ATTR_ENLIST_IN_DTC_);
-            uintptr_t v = dbc->int_attrs[Attribute];
-            if (Attribute == SQL_ATTR_CONNECTION_DEAD_) v = dbc->connected ? 0u : 1u;
-            size_t sz = is_ptr_attr ? sizeof(uintptr_t) : sizeof(SQLUINTEGER);
-            if (Value) {
-                if (!probe_write(Value, sz)) return push_diag(dbc, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
-                if (is_ptr_attr) {
-                    memcpy(Value, &v, sizeof(uintptr_t));
-                } else {
-                    SQLUINTEGER u = static_cast<SQLUINTEGER>(v);
-                    memcpy(Value, &u, sizeof(u));
-                }
-            }
-            if (StringLength) {
-                if (!probe_write(StringLength, sizeof(SQLINTEGER))) return push_diag(dbc, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
-                *StringLength = static_cast<SQLINTEGER>(sz);
-            }
-            return SQL_SUCCESS_;
         }
     }
-    SQLINTEGER dummy_len = 0;
-    return odbc_call_drv(drv->pSQLGetConnectAttr, drv_h, Attribute, Value, BufferLength, StringLength ? StringLength : &dummy_len);
+    if (drv) {
+        SQLINTEGER dummy_len = 0;
+        return odbc_call_drv(drv->pSQLGetConnectAttr, drv_h, Attribute, Value, BufferLength, StringLength ? StringLength : &dummy_len);
+    }
+    if (str_attr) {
+        WriteStrRes r = write_u16_bytes_i32(static_cast<SQLWCHAR *>(Value), BufferLength, str_val, StringLength);
+        if (r == WriteStrRes::BadPtr) return push_diag_handle(SQL_HANDLE_DBC_, ConnectionHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
+        if (r == WriteStrRes::Truncated) return push_diag_handle(SQL_HANDLE_DBC_, ConnectionHandle, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"[Microsoft][ODBC Driver Manager] String data, right truncated");
+        return SQL_SUCCESS_;
+    }
+    size_t sz = is_ptr_attr ? sizeof(uintptr_t) : sizeof(SQLUINTEGER);
+    if (Value) {
+        if (!probe_write(Value, sz)) return push_diag_handle(SQL_HANDLE_DBC_, ConnectionHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
+        if (is_ptr_attr) {
+            memcpy(Value, &int_val, sizeof(uintptr_t));
+        } else {
+            SQLUINTEGER u = static_cast<SQLUINTEGER>(int_val);
+            memcpy(Value, &u, sizeof(u));
+        }
+    }
+    if (StringLength) {
+        if (!probe_write(StringLength, sizeof(SQLINTEGER))) return push_diag_handle(SQL_HANDLE_DBC_, ConnectionHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
+        *StringLength = static_cast<SQLINTEGER>(sz);
+    }
+    return SQL_SUCCESS_;
 }
 
 static WINAPI SQLRETURN tt_SQLGetConnectAttr(SQLHDBC ConnectionHandle, SQLINTEGER Attribute, SQLPOINTER Value, SQLINTEGER BufferLength, SQLINTEGER *StringLength)
 {
     if (!is_conn_str_attr(Attribute)) return tt_SQLGetConnectAttrW(ConnectionHandle, Attribute, Value, BufferLength, StringLength);
-    tt::ScopedLock lk(g_odbc_mutex);
-    OdbcHandle *dbc = find_handle_locked(SQL_HANDLE_DBC_, ConnectionHandle);
-    if (!dbc) return SQL_INVALID_HANDLE_;
-    clear_diags(dbc);
-    if (!dbc->connected && Attribute == SQL_ATTR_CURRENT_CATALOG_) {
-        return push_diag(dbc, SQL_ERROR_, "08003", 0, u"[Microsoft][ODBC Driver Manager] Connection not open");
+    std::string a;
+    {
+        tt::ScopedLock lk(g_odbc_mutex);
+        OdbcHandle *dbc = find_handle_locked(SQL_HANDLE_DBC_, ConnectionHandle);
+        if (!dbc) return SQL_INVALID_HANDLE_;
+        clear_diags(dbc);
+        if (!dbc->connected && Attribute == SQL_ATTR_CURRENT_CATALOG_) {
+            return push_diag(dbc, SQL_ERROR_, "08003", 0, u"[Microsoft][ODBC Driver Manager] Connection not open");
+        }
+        if (BufferLength < 0) {
+            return push_diag(dbc, SQL_ERROR_, "HY090", 0, u"[Microsoft][ODBC Driver Manager] Invalid string or buffer length");
+        }
+        a = u16_to_a(dbc->str_attrs[Attribute]);
     }
-    if (BufferLength < 0) {
-        return push_diag(dbc, SQL_ERROR_, "HY090", 0, u"[Microsoft][ODBC Driver Manager] Invalid string or buffer length");
-    }
-    std::string a = u16_to_a(dbc->str_attrs[Attribute]);
     WriteStrRes r = write_a_bytes_i32(static_cast<SQLCHAR *>(Value), BufferLength, a, StringLength);
-    if (r == WriteStrRes::BadPtr) return push_diag(dbc, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
-    if (r == WriteStrRes::Truncated) return push_diag(dbc, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"[Microsoft][ODBC Driver Manager] String data, right truncated");
+    if (r == WriteStrRes::BadPtr) return push_diag_handle(SQL_HANDLE_DBC_, ConnectionHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
+    if (r == WriteStrRes::Truncated) return push_diag_handle(SQL_HANDLE_DBC_, ConnectionHandle, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"[Microsoft][ODBC Driver Manager] String data, right truncated");
     return SQL_SUCCESS_;
 }
 
@@ -1727,12 +1774,18 @@ static WINAPI SQLRETURN tt_SQLSetStmtAttr(SQLHSTMT StatementHandle, SQLINTEGER A
 static WINAPI SQLRETURN tt_SQLGetStmtAttrW(SQLHSTMT StatementHandle, SQLINTEGER Attribute, SQLPOINTER Value, SQLINTEGER BufferLength, SQLINTEGER *StringLength)
 {
     (void)BufferLength;
-    tt::ScopedLock lk(g_odbc_mutex);
-    OdbcHandle *st = find_handle_locked(SQL_HANDLE_STMT_, StatementHandle);
-    if (!st) return SQL_INVALID_HANDLE_;
-    clear_diags(st);
-    if (!is_known_stmt_attr(Attribute)) {
-        return push_diag(st, SQL_ERROR_, "HY092", 0, u"[Microsoft][ODBC Driver Manager] Invalid attribute/option identifier");
+    uintptr_t v = 0;
+    bool has_drv = false;
+    {
+        tt::ScopedLock lk(g_odbc_mutex);
+        OdbcHandle *st = find_handle_locked(SQL_HANDLE_STMT_, StatementHandle);
+        if (!st) return SQL_INVALID_HANDLE_;
+        clear_diags(st);
+        if (!is_known_stmt_attr(Attribute)) {
+            return push_diag(st, SQL_ERROR_, "HY092", 0, u"[Microsoft][ODBC Driver Manager] Invalid attribute/option identifier");
+        }
+        v = st->int_attrs[Attribute];
+        has_drv = (st->drv != nullptr);
     }
     bool is_ptr_attr = (Attribute == SQL_ATTR_APP_ROW_DESC_ || Attribute == SQL_ATTR_APP_PARAM_DESC_ ||
                         Attribute == SQL_ATTR_IMP_ROW_DESC_ || Attribute == SQL_ATTR_IMP_PARAM_DESC_ ||
@@ -1747,10 +1800,9 @@ static WINAPI SQLRETURN tt_SQLGetStmtAttrW(SQLHSTMT StatementHandle, SQLINTEGER 
                         Attribute == SQL_ATTR_QUERY_TIMEOUT_ || Attribute == SQL_ATTR_CURSOR_TYPE_ ||
                         Attribute == SQL_ATTR_CONCURRENCY_ || Attribute == SQL_ATTR_ROW_BIND_TYPE_ ||
                         Attribute == SQL_ATTR_PARAM_BIND_TYPE_);
-    uintptr_t v = st->int_attrs[Attribute];
     size_t sz = is_ptr_attr ? sizeof(uintptr_t) : sizeof(SQLUINTEGER);
     if (Value) {
-        if (!probe_write(Value, sz)) return push_diag(st, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
+        if (!probe_write(Value, sz)) return push_diag_handle(SQL_HANDLE_STMT_, StatementHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
         if (is_ptr_attr) memcpy(Value, &v, sizeof(uintptr_t));
         else {
             SQLUINTEGER u = static_cast<SQLUINTEGER>(v);
@@ -1758,10 +1810,10 @@ static WINAPI SQLRETURN tt_SQLGetStmtAttrW(SQLHSTMT StatementHandle, SQLINTEGER 
         }
     }
     if (StringLength) {
-        if (!probe_write(StringLength, sizeof(SQLINTEGER))) return push_diag(st, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
+        if (!probe_write(StringLength, sizeof(SQLINTEGER))) return push_diag_handle(SQL_HANDLE_STMT_, StatementHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
         bool is_desc_attr = (Attribute == SQL_ATTR_APP_ROW_DESC_ || Attribute == SQL_ATTR_APP_PARAM_DESC_ ||
                              Attribute == SQL_ATTR_IMP_ROW_DESC_ || Attribute == SQL_ATTR_IMP_PARAM_DESC_);
-        if (!is_desc_attr || !st->drv) *StringLength = static_cast<SQLINTEGER>(sz);
+        if (!is_desc_attr || !has_drv) *StringLength = static_cast<SQLINTEGER>(sz);
     }
     return SQL_SUCCESS_;
 }
@@ -1787,13 +1839,16 @@ static WINAPI SQLRETURN tt_SQLGetDiagRecW(
     SQLWCHAR *SQLState, SQLINTEGER *NativeErrorPtr,
     SQLWCHAR *MessageText, SQLSMALLINT BufferLength, SQLSMALLINT *TextLengthPtr)
 {
-    tt::ScopedLock lk(g_odbc_mutex);
-    OdbcHandle *h = find_handle_locked(HandleType, Handle);
-    if (!h) return SQL_INVALID_HANDLE_;
-    if (RecNumber <= 0 || BufferLength < 0) return SQL_ERROR_;
-    size_t idx = static_cast<size_t>(RecNumber - 1);
-    if (idx >= h->diags.size()) return SQL_NO_DATA_;
-    const DiagRec &r = h->diags[idx];
+    DiagRec r{};
+    {
+        tt::ScopedLock lk(g_odbc_mutex);
+        OdbcHandle *h = find_handle_locked(HandleType, Handle);
+        if (!h) return SQL_INVALID_HANDLE_;
+        if (RecNumber <= 0 || BufferLength < 0) return SQL_ERROR_;
+        size_t idx = static_cast<size_t>(RecNumber - 1);
+        if (idx >= h->diags.size()) return SQL_NO_DATA_;
+        r = h->diags[idx];
+    }
 
     if (SQLState) {
         if (!probe_write(SQLState, 6 * sizeof(SQLWCHAR))) return SQL_ERROR_;
@@ -1814,13 +1869,16 @@ static WINAPI SQLRETURN tt_SQLGetDiagRec(
     SQLCHAR *SQLState, SQLINTEGER *NativeErrorPtr,
     SQLCHAR *MessageText, SQLSMALLINT BufferLength, SQLSMALLINT *TextLengthPtr)
 {
-    tt::ScopedLock lk(g_odbc_mutex);
-    OdbcHandle *h = find_handle_locked(HandleType, Handle);
-    if (!h) return SQL_INVALID_HANDLE_;
-    if (RecNumber <= 0 || BufferLength < 0) return SQL_ERROR_;
-    size_t idx = static_cast<size_t>(RecNumber - 1);
-    if (idx >= h->diags.size()) return SQL_NO_DATA_;
-    const DiagRec &r = h->diags[idx];
+    DiagRec r{};
+    {
+        tt::ScopedLock lk(g_odbc_mutex);
+        OdbcHandle *h = find_handle_locked(HandleType, Handle);
+        if (!h) return SQL_INVALID_HANDLE_;
+        if (RecNumber <= 0 || BufferLength < 0) return SQL_ERROR_;
+        size_t idx = static_cast<size_t>(RecNumber - 1);
+        if (idx >= h->diags.size()) return SQL_NO_DATA_;
+        r = h->diags[idx];
+    }
 
     if (SQLState) {
         if (!probe_write(SQLState, 6)) return SQL_ERROR_;
@@ -1848,81 +1906,91 @@ static SQLRETURN get_diag_field_impl(
     bool wide, SQLSMALLINT HandleType, SQLHANDLE Handle, SQLSMALLINT RecNumber, SQLSMALLINT DiagIdentifier,
     SQLPOINTER DiagInfoPtr, SQLSMALLINT BufferLength, SQLSMALLINT *StringLengthPtr)
 {
-    tt::ScopedLock lk(g_odbc_mutex);
-    OdbcHandle *h = find_handle_locked(HandleType, Handle);
-    if (!h) return SQL_INVALID_HANDLE_;
+    enum class DiagKind { I32, I16, Len, Str } kind = DiagKind::I32;
+    SQLINTEGER v_i32 = 0;
+    SQLSMALLINT v_i16 = 0;
+    SQLLEN v_len = 0;
+    std::u16string v_str;
+    {
+        tt::ScopedLock lk(g_odbc_mutex);
+        OdbcHandle *h = find_handle_locked(HandleType, Handle);
+        if (!h) return SQL_INVALID_HANDLE_;
 
-    auto write_i32 = [&](SQLINTEGER v) -> SQLRETURN {
+        bool handled = true;
+        switch (DiagIdentifier) {
+        case SQL_DIAG_NUMBER_: kind = DiagKind::I32; v_i32 = static_cast<SQLINTEGER>(h->diags.size()); break;
+        case SQL_DIAG_RETURNCODE_: kind = DiagKind::I16; v_i16 = static_cast<SQLSMALLINT>(h->last_rc); break;
+        case SQL_DIAG_ROW_COUNT_:
+        case SQL_DIAG_CURSOR_ROW_COUNT_: kind = DiagKind::Len; v_len = 0; break;
+        case SQL_DIAG_DYNAMIC_FUNCTION_: kind = DiagKind::Str; break;
+        case SQL_DIAG_DYNAMIC_FUNCTION_CODE_: kind = DiagKind::I32; v_i32 = 0; break;
+        default: handled = false; break;
+        }
+
+        if (!handled) {
+            if (RecNumber <= 0) return SQL_ERROR_;
+            size_t idx = static_cast<size_t>(RecNumber - 1);
+            if (idx >= h->diags.size()) return SQL_NO_DATA_;
+            const DiagRec &r = h->diags[idx];
+            switch (DiagIdentifier) {
+            case SQL_DIAG_SQLSTATE_: kind = DiagKind::Str; v_str = u8_to_u16(r.sqlstate); break;
+            case SQL_DIAG_NATIVE_: kind = DiagKind::I32; v_i32 = r.native_error; break;
+            case SQL_DIAG_MESSAGE_TEXT_: kind = DiagKind::Str; v_str = r.message; break;
+            case SQL_DIAG_CLASS_ORIGIN_:
+            case SQL_DIAG_SUBCLASS_ORIGIN_:
+                kind = DiagKind::Str;
+                v_str = strncmp(r.sqlstate, "IM", 2) == 0 ? u"ODBC 3.0" : u"ISO 9075";
+                break;
+            case SQL_DIAG_CONNECTION_NAME_: kind = DiagKind::Str; v_str = h->dsn_name; break;
+            case SQL_DIAG_SERVER_NAME_: kind = DiagKind::Str; break;
+            case SQL_DIAG_ROW_NUMBER_: kind = DiagKind::Len; v_len = -1; break;
+            case SQL_DIAG_COLUMN_NUMBER_: kind = DiagKind::I32; v_i32 = -1; break;
+            default: return SQL_ERROR_;
+            }
+        }
+    }
+
+    switch (kind) {
+    case DiagKind::I32:
         if (DiagInfoPtr) {
             if (!probe_write(DiagInfoPtr, sizeof(SQLINTEGER))) return SQL_ERROR_;
-            memcpy(DiagInfoPtr, &v, sizeof(v));
+            memcpy(DiagInfoPtr, &v_i32, sizeof(v_i32));
         }
         if (StringLengthPtr) {
             if (!probe_write(StringLengthPtr, sizeof(SQLSMALLINT))) return SQL_ERROR_;
             *StringLengthPtr = sizeof(SQLINTEGER);
         }
         return SQL_SUCCESS_;
-    };
-    auto write_len = [&](SQLLEN v) -> SQLRETURN {
-        if (DiagInfoPtr) {
-            if (!probe_write(DiagInfoPtr, sizeof(SQLLEN))) return SQL_ERROR_;
-            memcpy(DiagInfoPtr, &v, sizeof(v));
-        }
-        if (StringLengthPtr) {
-            if (!probe_write(StringLengthPtr, sizeof(SQLSMALLINT))) return SQL_ERROR_;
-            *StringLengthPtr = sizeof(SQLLEN);
-        }
-        return SQL_SUCCESS_;
-    };
-    auto write_str = [&](const std::u16string &s) -> SQLRETURN {
-        if (BufferLength < 0) return SQL_ERROR_;
-        WriteStrRes wr = wide
-            ? write_u16_bytes_s16(static_cast<SQLWCHAR *>(DiagInfoPtr), BufferLength, s, StringLengthPtr)
-            : write_a_buf_s16(static_cast<SQLCHAR *>(DiagInfoPtr), BufferLength, u16_to_a(s), StringLengthPtr);
-        if (wr == WriteStrRes::BadPtr) return SQL_ERROR_;
-        return wr == WriteStrRes::Truncated ? SQL_SUCCESS_WITH_INFO_ : SQL_SUCCESS_;
-    };
-
-    switch (DiagIdentifier) {
-    case SQL_DIAG_NUMBER_: return write_i32(static_cast<SQLINTEGER>(h->diags.size()));
-    case SQL_DIAG_RETURNCODE_: {
+    case DiagKind::I16:
         if (DiagInfoPtr) {
             if (!probe_write(DiagInfoPtr, sizeof(SQLSMALLINT))) return SQL_ERROR_;
-            SQLSMALLINT rc16 = static_cast<SQLSMALLINT>(h->last_rc);
-            memcpy(DiagInfoPtr, &rc16, sizeof(SQLSMALLINT));
+            memcpy(DiagInfoPtr, &v_i16, sizeof(v_i16));
         }
         if (StringLengthPtr) {
             if (!probe_write(StringLengthPtr, sizeof(SQLSMALLINT))) return SQL_ERROR_;
             *StringLengthPtr = sizeof(SQLSMALLINT);
         }
         return SQL_SUCCESS_;
+    case DiagKind::Len:
+        if (DiagInfoPtr) {
+            if (!probe_write(DiagInfoPtr, sizeof(SQLLEN))) return SQL_ERROR_;
+            memcpy(DiagInfoPtr, &v_len, sizeof(v_len));
+        }
+        if (StringLengthPtr) {
+            if (!probe_write(StringLengthPtr, sizeof(SQLSMALLINT))) return SQL_ERROR_;
+            *StringLengthPtr = sizeof(SQLLEN);
+        }
+        return SQL_SUCCESS_;
+    case DiagKind::Str: {
+        if (BufferLength < 0) return SQL_ERROR_;
+        WriteStrRes wr = wide
+            ? write_u16_bytes_s16(static_cast<SQLWCHAR *>(DiagInfoPtr), BufferLength, v_str, StringLengthPtr)
+            : write_a_buf_s16(static_cast<SQLCHAR *>(DiagInfoPtr), BufferLength, u16_to_a(v_str), StringLengthPtr);
+        if (wr == WriteStrRes::BadPtr) return SQL_ERROR_;
+        return wr == WriteStrRes::Truncated ? SQL_SUCCESS_WITH_INFO_ : SQL_SUCCESS_;
     }
-    case SQL_DIAG_ROW_COUNT_:
-    case SQL_DIAG_CURSOR_ROW_COUNT_:
-        return write_len(0);
-    case SQL_DIAG_DYNAMIC_FUNCTION_: return write_str(u"");
-    case SQL_DIAG_DYNAMIC_FUNCTION_CODE_: return write_i32(0);
-    default: break;
     }
-
-    if (RecNumber <= 0) return SQL_ERROR_;
-    size_t idx = static_cast<size_t>(RecNumber - 1);
-    if (idx >= h->diags.size()) return SQL_NO_DATA_;
-    const DiagRec &r = h->diags[idx];
-
-    switch (DiagIdentifier) {
-    case SQL_DIAG_SQLSTATE_: return write_str(u8_to_u16(r.sqlstate));
-    case SQL_DIAG_NATIVE_: return write_i32(r.native_error);
-    case SQL_DIAG_MESSAGE_TEXT_: return write_str(r.message);
-    case SQL_DIAG_CLASS_ORIGIN_:
-    case SQL_DIAG_SUBCLASS_ORIGIN_:
-        return write_str(strncmp(r.sqlstate, "IM", 2) == 0 ? u"ODBC 3.0" : u"ISO 9075");
-    case SQL_DIAG_CONNECTION_NAME_: return write_str(h->dsn_name);
-    case SQL_DIAG_SERVER_NAME_: return write_str(u"");
-    case SQL_DIAG_ROW_NUMBER_: return write_len(-1);
-    case SQL_DIAG_COLUMN_NUMBER_: return write_i32(-1);
-    default: return SQL_ERROR_;
-    }
+    return SQL_ERROR_;
 }
 
 static WINAPI SQLRETURN tt_SQLGetDiagFieldW(
@@ -2007,23 +2075,26 @@ static WINAPI SQLRETURN tt_SQLDataSourcesW(
     bool need_refresh = (Direction != SQL_FETCH_NEXT_);
     if (need_refresh) collect_dsns_from_registry(Direction, fresh);
 
-    tt::ScopedLock lk(g_odbc_mutex);
-    OdbcHandle *env = find_handle_locked(SQL_HANDLE_ENV_, EnvironmentHandle);
-    if (!env) return SQL_INVALID_HANDLE_;
-    clear_diags(env);
-    if (need_refresh) {
-        env->dsn_enum = std::move(fresh);
-        env->dsn_enum_idx = 0;
+    std::pair<std::u16string, std::u16string> item;
+    {
+        tt::ScopedLock lk(g_odbc_mutex);
+        OdbcHandle *env = find_handle_locked(SQL_HANDLE_ENV_, EnvironmentHandle);
+        if (!env) return SQL_INVALID_HANDLE_;
+        clear_diags(env);
+        if (need_refresh) {
+            env->dsn_enum = std::move(fresh);
+            env->dsn_enum_idx = 0;
+        }
+        if (env->dsn_enum_idx >= env->dsn_enum.size()) return SQL_NO_DATA_;
+        if (BufferLength1 < 0 || BufferLength2 < 0) {
+            return push_diag(env, SQL_ERROR_, "HY090", 0, u"[Microsoft][ODBC Driver Manager] Invalid string or buffer length");
+        }
+        item = env->dsn_enum[env->dsn_enum_idx++];
     }
-    if (env->dsn_enum_idx >= env->dsn_enum.size()) return SQL_NO_DATA_;
-    if (BufferLength1 < 0 || BufferLength2 < 0) {
-        return push_diag(env, SQL_ERROR_, "HY090", 0, u"[Microsoft][ODBC Driver Manager] Invalid string or buffer length");
-    }
-    const auto &item = env->dsn_enum[env->dsn_enum_idx++];
     WriteStrRes r1 = write_u16_buf_s16(ServerName, BufferLength1, item.first, NameLength1Ptr);
     WriteStrRes r2 = write_u16_buf_s16(Description, BufferLength2, item.second, NameLength2Ptr);
-    if (r1 == WriteStrRes::BadPtr || r2 == WriteStrRes::BadPtr) return push_diag(env, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
-    if (r1 == WriteStrRes::Truncated || r2 == WriteStrRes::Truncated) return push_diag(env, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"[Microsoft][ODBC Driver Manager] String data, right truncated");
+    if (r1 == WriteStrRes::BadPtr || r2 == WriteStrRes::BadPtr) return push_diag_handle(SQL_HANDLE_ENV_, EnvironmentHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
+    if (r1 == WriteStrRes::Truncated || r2 == WriteStrRes::Truncated) return push_diag_handle(SQL_HANDLE_ENV_, EnvironmentHandle, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"[Microsoft][ODBC Driver Manager] String data, right truncated");
     return SQL_SUCCESS_;
 }
 
@@ -2050,23 +2121,26 @@ static WINAPI SQLRETURN tt_SQLDataSources(
     bool need_refresh = (Direction != SQL_FETCH_NEXT_);
     if (need_refresh) collect_dsns_from_registry(Direction, fresh);
 
-    tt::ScopedLock lk(g_odbc_mutex);
-    OdbcHandle *env = find_handle_locked(SQL_HANDLE_ENV_, EnvironmentHandle);
-    if (!env) return SQL_INVALID_HANDLE_;
-    clear_diags(env);
-    if (need_refresh) {
-        env->dsn_enum = std::move(fresh);
-        env->dsn_enum_idx = 0;
+    std::pair<std::u16string, std::u16string> item;
+    {
+        tt::ScopedLock lk(g_odbc_mutex);
+        OdbcHandle *env = find_handle_locked(SQL_HANDLE_ENV_, EnvironmentHandle);
+        if (!env) return SQL_INVALID_HANDLE_;
+        clear_diags(env);
+        if (need_refresh) {
+            env->dsn_enum = std::move(fresh);
+            env->dsn_enum_idx = 0;
+        }
+        if (env->dsn_enum_idx >= env->dsn_enum.size()) return SQL_NO_DATA_;
+        if (BufferLength1 < 0 || BufferLength2 < 0) {
+            return push_diag(env, SQL_ERROR_, "HY090", 0, u"[Microsoft][ODBC Driver Manager] Invalid string or buffer length");
+        }
+        item = env->dsn_enum[env->dsn_enum_idx++];
     }
-    if (env->dsn_enum_idx >= env->dsn_enum.size()) return SQL_NO_DATA_;
-    if (BufferLength1 < 0 || BufferLength2 < 0) {
-        return push_diag(env, SQL_ERROR_, "HY090", 0, u"[Microsoft][ODBC Driver Manager] Invalid string or buffer length");
-    }
-    const auto &item = env->dsn_enum[env->dsn_enum_idx++];
     WriteStrRes r1 = write_a_buf_s16(ServerName, BufferLength1, u16_to_a(item.first), NameLength1Ptr);
     WriteStrRes r2 = write_a_buf_s16(Description, BufferLength2, u16_to_a(item.second), NameLength2Ptr);
-    if (r1 == WriteStrRes::BadPtr || r2 == WriteStrRes::BadPtr) return push_diag(env, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
-    if (r1 == WriteStrRes::Truncated || r2 == WriteStrRes::Truncated) return push_diag(env, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"[Microsoft][ODBC Driver Manager] String data, right truncated");
+    if (r1 == WriteStrRes::BadPtr || r2 == WriteStrRes::BadPtr) return push_diag_handle(SQL_HANDLE_ENV_, EnvironmentHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
+    if (r1 == WriteStrRes::Truncated || r2 == WriteStrRes::Truncated) return push_diag_handle(SQL_HANDLE_ENV_, EnvironmentHandle, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"[Microsoft][ODBC Driver Manager] String data, right truncated");
     return SQL_SUCCESS_;
 }
 
@@ -2101,37 +2175,40 @@ static WINAPI SQLRETURN tt_SQLDriversW(
     std::vector<std::pair<std::u16string, std::u16string>> fresh;
     if (need_refresh) collect_drivers_from_registry(fresh);
 
-    tt::ScopedLock lk(g_odbc_mutex);
-    OdbcHandle *env = find_handle_locked(SQL_HANDLE_ENV_, EnvironmentHandle);
-    if (!env) return SQL_INVALID_HANDLE_;
-    clear_diags(env);
-    if (need_refresh) {
-        env->drv_enum = std::move(fresh);
-        env->drv_enum_idx = 0;
-        env->drv_enum_active = true;
+    std::pair<std::u16string, std::u16string> item;
+    {
+        tt::ScopedLock lk(g_odbc_mutex);
+        OdbcHandle *env = find_handle_locked(SQL_HANDLE_ENV_, EnvironmentHandle);
+        if (!env) return SQL_INVALID_HANDLE_;
+        clear_diags(env);
+        if (need_refresh) {
+            env->drv_enum = std::move(fresh);
+            env->drv_enum_idx = 0;
+            env->drv_enum_active = true;
+        }
+        if (env->drv_enum_idx >= env->drv_enum.size()) {
+            env->drv_enum_active = false;
+            return SQL_NO_DATA_;
+        }
+        if (BufferLength1 < 0 || BufferLength2 < 0) {
+            return push_diag(env, SQL_ERROR_, "HY090", 0, u"[Microsoft][ODBC Driver Manager] Invalid string or buffer length");
+        }
+        item = env->drv_enum[env->drv_enum_idx++];
     }
-    if (env->drv_enum_idx >= env->drv_enum.size()) {
-        env->drv_enum_active = false;
-        return SQL_NO_DATA_;
-    }
-    if (BufferLength1 < 0 || BufferLength2 < 0) {
-        return push_diag(env, SQL_ERROR_, "HY090", 0, u"[Microsoft][ODBC Driver Manager] Invalid string or buffer length");
-    }
-    const auto &item = env->drv_enum[env->drv_enum_idx++];
     WriteStrRes r1 = write_u16_buf_s16(DriverDescription, BufferLength1, item.first, DescriptionLengthPtr);
-    if (r1 == WriteStrRes::BadPtr) return push_diag(env, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
+    if (r1 == WriteStrRes::BadPtr) return push_diag_handle(SQL_HANDLE_ENV_, EnvironmentHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
     bool t1 = (r1 == WriteStrRes::Truncated);
 
     /* Multi-sz attributes copy (includes embedded NULs + trailing NUL) */
     size_t total = item.second.size();
     if (AttributesLengthPtr) {
-        if (!probe_write(AttributesLengthPtr, sizeof(SQLSMALLINT))) return push_diag(env, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
+        if (!probe_write(AttributesLengthPtr, sizeof(SQLSMALLINT))) return push_diag_handle(SQL_HANDLE_ENV_, EnvironmentHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
         *AttributesLengthPtr = static_cast<SQLSMALLINT>(std::min<size_t>(total, 32767));
     }
     bool t2 = false;
     if (DriverAttributes && BufferLength2 > 0) {
         size_t cap = static_cast<size_t>(BufferLength2);
-        if (!probe_write(DriverAttributes, cap * sizeof(SQLWCHAR))) return push_diag(env, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
+        if (!probe_write(DriverAttributes, cap * sizeof(SQLWCHAR))) return push_diag_handle(SQL_HANDLE_ENV_, EnvironmentHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
         size_t copy = std::min<size_t>(total, cap);
         if (copy) memcpy(DriverAttributes, item.second.data(), copy * sizeof(SQLWCHAR));
         if (cap >= 2 && total > cap) { DriverAttributes[cap - 2] = 0; DriverAttributes[cap - 1] = 0; t2 = true; }
@@ -2139,7 +2216,7 @@ static WINAPI SQLRETURN tt_SQLDriversW(
     } else if (total > 0) {
         t2 = true;
     }
-    if (t1 || t2) return push_diag(env, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"[Microsoft][ODBC Driver Manager] String data, right truncated");
+    if (t1 || t2) return push_diag_handle(SQL_HANDLE_ENV_, EnvironmentHandle, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"[Microsoft][ODBC Driver Manager] String data, right truncated");
     return SQL_SUCCESS_;
 }
 
@@ -2166,25 +2243,28 @@ static WINAPI SQLRETURN tt_SQLDrivers(
     std::vector<std::pair<std::u16string, std::u16string>> fresh;
     if (need_refresh) collect_drivers_from_registry(fresh);
 
-    tt::ScopedLock lk(g_odbc_mutex);
-    OdbcHandle *env = find_handle_locked(SQL_HANDLE_ENV_, EnvironmentHandle);
-    if (!env) return SQL_INVALID_HANDLE_;
-    clear_diags(env);
-    if (need_refresh) {
-        env->drv_enum = std::move(fresh);
-        env->drv_enum_idx = 0;
-        env->drv_enum_active = true;
+    std::pair<std::u16string, std::u16string> item;
+    {
+        tt::ScopedLock lk(g_odbc_mutex);
+        OdbcHandle *env = find_handle_locked(SQL_HANDLE_ENV_, EnvironmentHandle);
+        if (!env) return SQL_INVALID_HANDLE_;
+        clear_diags(env);
+        if (need_refresh) {
+            env->drv_enum = std::move(fresh);
+            env->drv_enum_idx = 0;
+            env->drv_enum_active = true;
+        }
+        if (env->drv_enum_idx >= env->drv_enum.size()) {
+            env->drv_enum_active = false;
+            return SQL_NO_DATA_;
+        }
+        if (BufferLength1 < 0 || BufferLength2 < 0) {
+            return push_diag(env, SQL_ERROR_, "HY090", 0, u"[Microsoft][ODBC Driver Manager] Invalid string or buffer length");
+        }
+        item = env->drv_enum[env->drv_enum_idx++];
     }
-    if (env->drv_enum_idx >= env->drv_enum.size()) {
-        env->drv_enum_active = false;
-        return SQL_NO_DATA_;
-    }
-    if (BufferLength1 < 0 || BufferLength2 < 0) {
-        return push_diag(env, SQL_ERROR_, "HY090", 0, u"[Microsoft][ODBC Driver Manager] Invalid string or buffer length");
-    }
-    const auto &item = env->drv_enum[env->drv_enum_idx++];
     WriteStrRes r1 = write_a_buf_s16(DriverDescription, BufferLength1, u16_to_a(item.first), DescriptionLengthPtr);
-    if (r1 == WriteStrRes::BadPtr) return push_diag(env, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
+    if (r1 == WriteStrRes::BadPtr) return push_diag_handle(SQL_HANDLE_ENV_, EnvironmentHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
     bool t1 = (r1 == WriteStrRes::Truncated);
 
     /* Convert multi-sz attributes preserving NULs */
@@ -2202,13 +2282,13 @@ static WINAPI SQLRETURN tt_SQLDrivers(
 
     size_t total = attrs_a.size();
     if (AttributesLengthPtr) {
-        if (!probe_write(AttributesLengthPtr, sizeof(SQLSMALLINT))) return push_diag(env, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
+        if (!probe_write(AttributesLengthPtr, sizeof(SQLSMALLINT))) return push_diag_handle(SQL_HANDLE_ENV_, EnvironmentHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
         *AttributesLengthPtr = static_cast<SQLSMALLINT>(std::min<size_t>(total, 32767));
     }
     bool t2 = false;
     if (DriverAttributes && BufferLength2 > 0) {
         size_t cap = static_cast<size_t>(BufferLength2);
-        if (!probe_write(DriverAttributes, cap)) return push_diag(env, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
+        if (!probe_write(DriverAttributes, cap)) return push_diag_handle(SQL_HANDLE_ENV_, EnvironmentHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
         size_t copy = std::min<size_t>(total, cap);
         if (copy) memcpy(DriverAttributes, attrs_a.data(), copy);
         if (total > cap) {
@@ -2219,21 +2299,23 @@ static WINAPI SQLRETURN tt_SQLDrivers(
     } else if (total > 0) {
         t2 = true;
     }
-    if (t1 || t2) return push_diag(env, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"[Microsoft][ODBC Driver Manager] String data, right truncated");
+    if (t1 || t2) return push_diag_handle(SQL_HANDLE_ENV_, EnvironmentHandle, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"[Microsoft][ODBC Driver Manager] String data, right truncated");
     return SQL_SUCCESS_;
 }
 
 /* ---- SQLGetFunctions & SQLGetInfo ---- */
 static WINAPI SQLRETURN tt_SQLGetFunctions(SQLHDBC ConnectionHandle, SQLUSMALLINT FunctionId, SQLUSMALLINT *SupportedPtr)
 {
-    tt::ScopedLock lk(g_odbc_mutex);
-    OdbcHandle *dbc = find_handle_locked(SQL_HANDLE_DBC_, ConnectionHandle);
-    if (!dbc) return SQL_INVALID_HANDLE_;
-    clear_diags(dbc);
-    if (!dbc->connected) {
-        return push_diag(dbc, SQL_ERROR_, "HY010", 0, u"[Microsoft][ODBC Driver Manager] Function sequence error");
+    {
+        tt::ScopedLock lk(g_odbc_mutex);
+        OdbcHandle *dbc = find_handle_locked(SQL_HANDLE_DBC_, ConnectionHandle);
+        if (!dbc) return SQL_INVALID_HANDLE_;
+        clear_diags(dbc);
+        if (!dbc->connected) {
+            return push_diag(dbc, SQL_ERROR_, "HY010", 0, u"[Microsoft][ODBC Driver Manager] Function sequence error");
+        }
+        if (!SupportedPtr) return push_diag(dbc, SQL_ERROR_, "HY009", 0, u"[Microsoft][ODBC Driver Manager] Invalid use of null pointer");
     }
-    if (!SupportedPtr) return push_diag(dbc, SQL_ERROR_, "HY009", 0, u"[Microsoft][ODBC Driver Manager] Invalid use of null pointer");
 
     /* ODBC 3.0 core function IDs supported by Driver Manager */
     static const SQLUSMALLINT kSupported[] = {
@@ -2246,7 +2328,7 @@ static WINAPI SQLRETURN tt_SQLGetFunctions(SQLHDBC ConnectionHandle, SQLUSMALLIN
 
     if (FunctionId == SQL_API_ODBC3_ALL_FUNCTIONS_) {
         if (!probe_write(SupportedPtr, SQL_API_ODBC3_ALL_FUNCTIONS_SIZE_ * sizeof(SQLUSMALLINT))) {
-            return push_diag(dbc, SQL_ERROR_, "HY009", 0, u"Invalid output buffer");
+            return push_diag_handle(SQL_HANDLE_DBC_, ConnectionHandle, SQL_ERROR_, "HY009", 0, u"Invalid output buffer");
         }
         memset(SupportedPtr, 0, SQL_API_ODBC3_ALL_FUNCTIONS_SIZE_ * sizeof(SQLUSMALLINT));
         for (SQLUSMALLINT fid : kSupported) {
@@ -2259,7 +2341,7 @@ static WINAPI SQLRETURN tt_SQLGetFunctions(SQLHDBC ConnectionHandle, SQLUSMALLIN
     }
     if (FunctionId == SQL_API_ALL_FUNCTIONS_) {
         if (!probe_write(SupportedPtr, 100 * sizeof(SQLUSMALLINT))) {
-            return push_diag(dbc, SQL_ERROR_, "HY009", 0, u"Invalid output buffer");
+            return push_diag_handle(SQL_HANDLE_DBC_, ConnectionHandle, SQL_ERROR_, "HY009", 0, u"Invalid output buffer");
         }
         memset(SupportedPtr, 0, 100 * sizeof(SQLUSMALLINT));
         for (SQLUSMALLINT fid : kSupported) {
@@ -2268,7 +2350,7 @@ static WINAPI SQLRETURN tt_SQLGetFunctions(SQLHDBC ConnectionHandle, SQLUSMALLIN
         return SQL_SUCCESS_;
     }
     if (!probe_write(SupportedPtr, sizeof(SQLUSMALLINT))) {
-        return push_diag(dbc, SQL_ERROR_, "HY009", 0, u"Invalid output buffer");
+        return push_diag_handle(SQL_HANDLE_DBC_, ConnectionHandle, SQL_ERROR_, "HY009", 0, u"Invalid output buffer");
     }
     bool found = std::find(std::begin(kSupported), std::end(kSupported), FunctionId) != std::end(kSupported);
     *SupportedPtr = found ? 1 : 0;
@@ -2279,50 +2361,52 @@ static SQLRETURN get_info_impl(
     bool wide, SQLHDBC ConnectionHandle, SQLUSMALLINT InfoType,
     SQLPOINTER InfoValuePtr, SQLSMALLINT BufferLength, SQLSMALLINT *StringLengthPtr)
 {
-    tt::ScopedLock lk(g_odbc_mutex);
-    OdbcHandle *dbc = find_handle_locked(SQL_HANDLE_DBC_, ConnectionHandle);
-    if (!dbc) return SQL_INVALID_HANDLE_;
-    clear_diags(dbc);
+    bool is_u16_val = false;
+    SQLUSMALLINT u16_val = 0;
+    std::u16string str_val;
+    {
+        tt::ScopedLock lk(g_odbc_mutex);
+        OdbcHandle *dbc = find_handle_locked(SQL_HANDLE_DBC_, ConnectionHandle);
+        if (!dbc) return SQL_INVALID_HANDLE_;
+        clear_diags(dbc);
 
-    auto ret_str = [&](const std::u16string &s) -> SQLRETURN {
-        if (BufferLength < 0) {
+        switch (InfoType) {
+        case SQL_ODBC_VER_: str_val = u"03.80"; break;
+        case SQL_DM_VER_: str_val = u"03.80.0000.0000"; break;
+        case SQL_DRIVER_ODBC_VER_: str_val = u"03.80"; break;
+        case SQL_DRIVER_NAME_: str_val = u"odbc32.dll"; break;
+        case SQL_DRIVER_VER_: str_val = u"03.80.0000"; break;
+        case SQL_DATA_SOURCE_NAME_: str_val = dbc->dsn_name; break;
+        case SQL_MAX_CONCURRENT_ACTIVITIES_: is_u16_val = true; u16_val = 0; break;
+        default:
+            if (!dbc->connected) {
+                return push_diag(dbc, SQL_ERROR_, "08003", 0, u"[Microsoft][ODBC Driver Manager] Connection not open");
+            }
+            if (InfoType == SQL_DBMS_NAME_) { str_val = u"Microsoft ODBC"; break; }
+            if (InfoType == SQL_DBMS_VER_) { str_val = u"03.80.0000"; break; }
+            return push_diag(dbc, SQL_ERROR_, "HY096", 0, u"[Microsoft][ODBC Driver Manager] Information type out of range");
+        }
+        if (!is_u16_val && BufferLength < 0) {
             return push_diag(dbc, SQL_ERROR_, "HY090", 0, u"[Microsoft][ODBC Driver Manager] Invalid string or buffer length");
         }
-        WriteStrRes wr = wide
-            ? write_u16_bytes_s16(static_cast<SQLWCHAR *>(InfoValuePtr), BufferLength, s, StringLengthPtr)
-            : write_a_buf_s16(static_cast<SQLCHAR *>(InfoValuePtr), BufferLength, u16_to_a(s), StringLengthPtr);
-        if (wr == WriteStrRes::BadPtr) return push_diag(dbc, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
-        if (wr == WriteStrRes::Truncated) return push_diag(dbc, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"[Microsoft][ODBC Driver Manager] String data, right truncated");
-        return SQL_SUCCESS_;
-    };
-
-    switch (InfoType) {
-    case SQL_ODBC_VER_: return ret_str(u"03.80");
-    case SQL_DM_VER_: return ret_str(u"03.80.0000.0000");
-    case SQL_DRIVER_ODBC_VER_: return ret_str(u"03.80");
-    case SQL_DRIVER_NAME_: return ret_str(u"odbc32.dll");
-    case SQL_DRIVER_VER_: return ret_str(u"03.80.0000");
-    case SQL_DATA_SOURCE_NAME_: return ret_str(dbc->dsn_name);
-    case SQL_MAX_CONCURRENT_ACTIVITIES_: {
-        SQLUSMALLINT v = 0;
+    }
+    if (is_u16_val) {
         if (InfoValuePtr) {
-            if (!probe_write(InfoValuePtr, sizeof(v))) return push_diag(dbc, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
-            memcpy(InfoValuePtr, &v, sizeof(v));
+            if (!probe_write(InfoValuePtr, sizeof(u16_val))) return push_diag_handle(SQL_HANDLE_DBC_, ConnectionHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
+            memcpy(InfoValuePtr, &u16_val, sizeof(u16_val));
         }
         if (StringLengthPtr) {
-            if (!probe_write(StringLengthPtr, sizeof(SQLSMALLINT))) return push_diag(dbc, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
-            *StringLengthPtr = sizeof(v);
+            if (!probe_write(StringLengthPtr, sizeof(SQLSMALLINT))) return push_diag_handle(SQL_HANDLE_DBC_, ConnectionHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
+            *StringLengthPtr = sizeof(u16_val);
         }
         return SQL_SUCCESS_;
     }
-    default:
-        if (!dbc->connected) {
-            return push_diag(dbc, SQL_ERROR_, "08003", 0, u"[Microsoft][ODBC Driver Manager] Connection not open");
-        }
-        if (InfoType == SQL_DBMS_NAME_) return ret_str(u"Microsoft ODBC");
-        if (InfoType == SQL_DBMS_VER_) return ret_str(u"03.80.0000");
-        return push_diag(dbc, SQL_ERROR_, "HY096", 0, u"[Microsoft][ODBC Driver Manager] Information type out of range");
-    }
+    WriteStrRes wr = wide
+        ? write_u16_bytes_s16(static_cast<SQLWCHAR *>(InfoValuePtr), BufferLength, str_val, StringLengthPtr)
+        : write_a_buf_s16(static_cast<SQLCHAR *>(InfoValuePtr), BufferLength, u16_to_a(str_val), StringLengthPtr);
+    if (wr == WriteStrRes::BadPtr) return push_diag_handle(SQL_HANDLE_DBC_, ConnectionHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
+    if (wr == WriteStrRes::Truncated) return push_diag_handle(SQL_HANDLE_DBC_, ConnectionHandle, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"[Microsoft][ODBC Driver Manager] String data, right truncated");
+    return SQL_SUCCESS_;
 }
 
 static WINAPI SQLRETURN tt_SQLGetInfoW(
@@ -2694,15 +2778,17 @@ static WINAPI SQLRETURN tt_SQLNativeSqlW(
 {
     std::u16string in_s;
     if (!read_guest_wstr(szSqlStrIn, static_cast<int>(cbSqlStrIn), in_s)) return SQL_ERROR_;
-    tt::ScopedLock lk(g_odbc_mutex);
-    OdbcHandle *dbc = find_handle_locked(SQL_HANDLE_DBC_, hdbc);
-    if (!dbc) return SQL_INVALID_HANDLE_;
-    clear_diags(dbc);
-    if (!dbc->connected) return push_diag(dbc, SQL_ERROR_, "08003", 0, u"[Microsoft][ODBC Driver Manager] Connection not open");
-    if (cbSqlStrMax < 0) return push_diag(dbc, SQL_ERROR_, "HY090", 0, u"[Microsoft][ODBC Driver Manager] Invalid string or buffer length");
+    {
+        tt::ScopedLock lk(g_odbc_mutex);
+        OdbcHandle *dbc = find_handle_locked(SQL_HANDLE_DBC_, hdbc);
+        if (!dbc) return SQL_INVALID_HANDLE_;
+        clear_diags(dbc);
+        if (!dbc->connected) return push_diag(dbc, SQL_ERROR_, "08003", 0, u"[Microsoft][ODBC Driver Manager] Connection not open");
+        if (cbSqlStrMax < 0) return push_diag(dbc, SQL_ERROR_, "HY090", 0, u"[Microsoft][ODBC Driver Manager] Invalid string or buffer length");
+    }
     WriteStrRes wr = write_u16_chars_i32(szSqlStr, cbSqlStrMax, in_s, pcbSqlStr);
-    if (wr == WriteStrRes::BadPtr) return push_diag(dbc, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
-    if (wr == WriteStrRes::Truncated) return push_diag(dbc, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"[Microsoft][ODBC Driver Manager] String data, right truncated");
+    if (wr == WriteStrRes::BadPtr) return push_diag_handle(SQL_HANDLE_DBC_, hdbc, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
+    if (wr == WriteStrRes::Truncated) return push_diag_handle(SQL_HANDLE_DBC_, hdbc, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"[Microsoft][ODBC Driver Manager] String data, right truncated");
     return SQL_SUCCESS_;
 }
 
@@ -2712,15 +2798,17 @@ static WINAPI SQLRETURN tt_SQLNativeSql(
 {
     std::string in_s;
     if (!read_guest_astr(reinterpret_cast<const char *>(szSqlStrIn), static_cast<int>(cbSqlStrIn), in_s)) return SQL_ERROR_;
-    tt::ScopedLock lk(g_odbc_mutex);
-    OdbcHandle *dbc = find_handle_locked(SQL_HANDLE_DBC_, hdbc);
-    if (!dbc) return SQL_INVALID_HANDLE_;
-    clear_diags(dbc);
-    if (!dbc->connected) return push_diag(dbc, SQL_ERROR_, "08003", 0, u"[Microsoft][ODBC Driver Manager] Connection not open");
-    if (cbSqlStrMax < 0) return push_diag(dbc, SQL_ERROR_, "HY090", 0, u"[Microsoft][ODBC Driver Manager] Invalid string or buffer length");
+    {
+        tt::ScopedLock lk(g_odbc_mutex);
+        OdbcHandle *dbc = find_handle_locked(SQL_HANDLE_DBC_, hdbc);
+        if (!dbc) return SQL_INVALID_HANDLE_;
+        clear_diags(dbc);
+        if (!dbc->connected) return push_diag(dbc, SQL_ERROR_, "08003", 0, u"[Microsoft][ODBC Driver Manager] Connection not open");
+        if (cbSqlStrMax < 0) return push_diag(dbc, SQL_ERROR_, "HY090", 0, u"[Microsoft][ODBC Driver Manager] Invalid string or buffer length");
+    }
     WriteStrRes wr = write_a_bytes_i32(szSqlStr, cbSqlStrMax, in_s, pcbSqlStr);
-    if (wr == WriteStrRes::BadPtr) return push_diag(dbc, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
-    if (wr == WriteStrRes::Truncated) return push_diag(dbc, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"[Microsoft][ODBC Driver Manager] String data, right truncated");
+    if (wr == WriteStrRes::BadPtr) return push_diag_handle(SQL_HANDLE_DBC_, hdbc, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
+    if (wr == WriteStrRes::Truncated) return push_diag_handle(SQL_HANDLE_DBC_, hdbc, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"[Microsoft][ODBC Driver Manager] String data, right truncated");
     return SQL_SUCCESS_;
 }
 
@@ -2756,6 +2844,12 @@ static WINAPI SQLRETURN tt_SQLSetDescFieldW(SQLHDESC DescriptorHandle, SQLSMALLI
         }
     }
     if (drv) return odbc_call_drv(drv->pSQLSetDescField, drv_h, RecNumber, FieldIdentifier, Value, BufferLength);
+    std::u16string name_val;
+    bool name_ok = false;
+    if (FieldIdentifier == SQL_DESC_NAME_) {
+        int chars = (BufferLength == SQL_NTS_ || BufferLength < 0) ? SQL_NTS_ : static_cast<int>(BufferLength / sizeof(WCHAR));
+        name_ok = read_guest_wstr(static_cast<const WCHAR *>(Value), chars, name_val);
+    }
     tt::ScopedLock lk(g_odbc_mutex);
     OdbcHandle *d = find_handle_locked(SQL_HANDLE_DESC_, DescriptorHandle);
     if (!d) return SQL_INVALID_HANDLE_;
@@ -2791,10 +2885,8 @@ static WINAPI SQLRETURN tt_SQLSetDescFieldW(SQLHDESC DescriptorHandle, SQLSMALLI
     case SQL_DESC_INDICATOR_PTR_: rec.indicator_ptr = static_cast<SQLLEN *>(Value); return SQL_SUCCESS_;
     case SQL_DESC_OCTET_LENGTH_PTR_: rec.octet_length_ptr = static_cast<SQLLEN *>(Value); return SQL_SUCCESS_;
     case SQL_DESC_NAME_: {
-        int chars = (BufferLength == SQL_NTS_ || BufferLength < 0) ? SQL_NTS_ : static_cast<int>(BufferLength / sizeof(WCHAR));
-        std::u16string s;
-        if (!read_guest_wstr(static_cast<const WCHAR *>(Value), chars, s)) return push_diag(d, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
-        rec.name = std::move(s);
+        if (!name_ok) return push_diag(d, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
+        rec.name = std::move(name_val);
         rec.unnamed = rec.name.empty() ? 1 : 0;
         return SQL_SUCCESS_;
     }
@@ -2823,61 +2915,77 @@ static WINAPI SQLRETURN tt_SQLGetDescFieldW(
     SQLHDESC DescriptorHandle, SQLSMALLINT RecNumber, SQLSMALLINT FieldIdentifier,
     SQLPOINTER Value, SQLINTEGER BufferLength, SQLINTEGER *StringLength)
 {
-    tt::ScopedLock lk(g_odbc_mutex);
-    OdbcHandle *d = find_handle_locked(SQL_HANDLE_DESC_, DescriptorHandle);
-    if (!d) return SQL_INVALID_HANDLE_;
-    clear_diags(d);
-
-    auto write_val = [&](const void *src, size_t sz) -> SQLRETURN {
-        if (Value) {
-            if (!probe_write(Value, sz)) return push_diag(d, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
-            memcpy(Value, src, sz);
-        }
-        if (StringLength) {
-            if (!probe_write(StringLength, sizeof(SQLINTEGER))) return push_diag(d, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
-            *StringLength = static_cast<SQLINTEGER>(sz);
-        }
-        return SQL_SUCCESS_;
+    bool is_name = false;
+    std::u16string name_val;
+    uint8_t raw[sizeof(void *)] = {};
+    size_t raw_sz = 0;
+    auto capture = [&](const void *src, size_t sz) {
+        memcpy(raw, src, sz);
+        raw_sz = sz;
     };
+    {
+        tt::ScopedLock lk(g_odbc_mutex);
+        OdbcHandle *d = find_handle_locked(SQL_HANDLE_DESC_, DescriptorHandle);
+        if (!d) return SQL_INVALID_HANDLE_;
+        clear_diags(d);
 
-    switch (FieldIdentifier) {
-    case SQL_DESC_ALLOC_TYPE_: return write_val(&d->desc_alloc_type, sizeof(SQLSMALLINT));
-    case SQL_DESC_ARRAY_SIZE_: return write_val(&d->desc_array_size, sizeof(SQLULEN));
-    case SQL_DESC_ARRAY_STATUS_PTR_: return write_val(&d->desc_array_status_ptr, sizeof(void *));
-    case SQL_DESC_BIND_OFFSET_PTR_: return write_val(&d->desc_bind_offset_ptr, sizeof(void *));
-    case SQL_DESC_BIND_TYPE_: return write_val(&d->desc_bind_type, sizeof(SQLINTEGER));
-    case SQL_DESC_ROWS_PROCESSED_PTR_: return write_val(&d->desc_rows_processed_ptr, sizeof(void *));
-    case SQL_DESC_COUNT_: {
-        SQLSMALLINT cnt = d->desc_recs.empty() ? 0 : d->desc_recs.rbegin()->first;
-        return write_val(&cnt, sizeof(SQLSMALLINT));
-    }
-    default: break;
+        bool handled = true;
+        switch (FieldIdentifier) {
+        case SQL_DESC_ALLOC_TYPE_: capture(&d->desc_alloc_type, sizeof(SQLSMALLINT)); break;
+        case SQL_DESC_ARRAY_SIZE_: capture(&d->desc_array_size, sizeof(SQLULEN)); break;
+        case SQL_DESC_ARRAY_STATUS_PTR_: capture(&d->desc_array_status_ptr, sizeof(void *)); break;
+        case SQL_DESC_BIND_OFFSET_PTR_: capture(&d->desc_bind_offset_ptr, sizeof(void *)); break;
+        case SQL_DESC_BIND_TYPE_: capture(&d->desc_bind_type, sizeof(SQLINTEGER)); break;
+        case SQL_DESC_ROWS_PROCESSED_PTR_: capture(&d->desc_rows_processed_ptr, sizeof(void *)); break;
+        case SQL_DESC_COUNT_: {
+            SQLSMALLINT cnt = d->desc_recs.empty() ? 0 : d->desc_recs.rbegin()->first;
+            capture(&cnt, sizeof(SQLSMALLINT));
+            break;
+        }
+        default: handled = false; break;
+        }
+
+        if (!handled) {
+            auto it = d->desc_recs.find(RecNumber);
+            if (it == d->desc_recs.end()) return SQL_NO_DATA_;
+            const DescRecData &rec = it->second;
+            switch (FieldIdentifier) {
+            case SQL_DESC_TYPE_: capture(&rec.type, sizeof(SQLSMALLINT)); break;
+            case SQL_DESC_CONCISE_TYPE_: capture(&rec.concise_type, sizeof(SQLSMALLINT)); break;
+            case SQL_DESC_LENGTH_: capture(&rec.length, sizeof(SQLULEN)); break;
+            case SQL_DESC_PRECISION_: capture(&rec.precision, sizeof(SQLSMALLINT)); break;
+            case SQL_DESC_SCALE_: capture(&rec.scale, sizeof(SQLSMALLINT)); break;
+            case SQL_DESC_NULLABLE_: capture(&rec.nullable, sizeof(SQLSMALLINT)); break;
+            case SQL_DESC_UNNAMED_: capture(&rec.unnamed, sizeof(SQLSMALLINT)); break;
+            case SQL_DESC_OCTET_LENGTH_: capture(&rec.octet_length, sizeof(SQLLEN)); break;
+            case SQL_DESC_DATA_PTR_: capture(&rec.data_ptr, sizeof(void *)); break;
+            case SQL_DESC_INDICATOR_PTR_: capture(&rec.indicator_ptr, sizeof(void *)); break;
+            case SQL_DESC_OCTET_LENGTH_PTR_: capture(&rec.octet_length_ptr, sizeof(void *)); break;
+            case SQL_DESC_NAME_:
+                if (BufferLength < 0) return push_diag(d, SQL_ERROR_, "HY090", 0, u"[Microsoft][ODBC Driver Manager] Invalid string or buffer length");
+                is_name = true;
+                name_val = rec.name;
+                break;
+            default:
+                return push_diag(d, SQL_ERROR_, "HY091", 0, u"[Microsoft][ODBC Driver Manager] Invalid descriptor field identifier");
+            }
+        }
     }
 
-    auto it = d->desc_recs.find(RecNumber);
-    if (it == d->desc_recs.end()) return SQL_NO_DATA_;
-    const DescRecData &rec = it->second;
-    switch (FieldIdentifier) {
-    case SQL_DESC_TYPE_: return write_val(&rec.type, sizeof(SQLSMALLINT));
-    case SQL_DESC_CONCISE_TYPE_: return write_val(&rec.concise_type, sizeof(SQLSMALLINT));
-    case SQL_DESC_LENGTH_: return write_val(&rec.length, sizeof(SQLULEN));
-    case SQL_DESC_PRECISION_: return write_val(&rec.precision, sizeof(SQLSMALLINT));
-    case SQL_DESC_SCALE_: return write_val(&rec.scale, sizeof(SQLSMALLINT));
-    case SQL_DESC_NULLABLE_: return write_val(&rec.nullable, sizeof(SQLSMALLINT));
-    case SQL_DESC_UNNAMED_: return write_val(&rec.unnamed, sizeof(SQLSMALLINT));
-    case SQL_DESC_OCTET_LENGTH_: return write_val(&rec.octet_length, sizeof(SQLLEN));
-    case SQL_DESC_DATA_PTR_: return write_val(&rec.data_ptr, sizeof(void *));
-    case SQL_DESC_INDICATOR_PTR_: return write_val(&rec.indicator_ptr, sizeof(void *));
-    case SQL_DESC_OCTET_LENGTH_PTR_: return write_val(&rec.octet_length_ptr, sizeof(void *));
-    case SQL_DESC_NAME_: {
-        if (BufferLength < 0) return push_diag(d, SQL_ERROR_, "HY090", 0, u"[Microsoft][ODBC Driver Manager] Invalid string or buffer length");
-        WriteStrRes wr = write_u16_bytes_i32(static_cast<SQLWCHAR *>(Value), BufferLength, rec.name, StringLength);
-        if (wr == WriteStrRes::BadPtr) return push_diag(d, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
-        return wr == WriteStrRes::Truncated ? push_diag(d, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"Truncated") : SQL_SUCCESS_;
+    if (is_name) {
+        WriteStrRes wr = write_u16_bytes_i32(static_cast<SQLWCHAR *>(Value), BufferLength, name_val, StringLength);
+        if (wr == WriteStrRes::BadPtr) return push_diag_handle(SQL_HANDLE_DESC_, DescriptorHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
+        return wr == WriteStrRes::Truncated ? push_diag_handle(SQL_HANDLE_DESC_, DescriptorHandle, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"Truncated") : SQL_SUCCESS_;
     }
-    default:
-        return push_diag(d, SQL_ERROR_, "HY091", 0, u"[Microsoft][ODBC Driver Manager] Invalid descriptor field identifier");
+    if (Value) {
+        if (!probe_write(Value, raw_sz)) return push_diag_handle(SQL_HANDLE_DESC_, DescriptorHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
+        memcpy(Value, raw, raw_sz);
     }
+    if (StringLength) {
+        if (!probe_write(StringLength, sizeof(SQLINTEGER))) return push_diag_handle(SQL_HANDLE_DESC_, DescriptorHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
+        *StringLength = static_cast<SQLINTEGER>(raw_sz);
+    }
+    return SQL_SUCCESS_;
 }
 
 static WINAPI SQLRETURN tt_SQLGetDescField(
@@ -2885,16 +2993,20 @@ static WINAPI SQLRETURN tt_SQLGetDescField(
     SQLPOINTER Value, SQLINTEGER BufferLength, SQLINTEGER *StringLength)
 {
     if (FieldIdentifier != SQL_DESC_NAME_) return tt_SQLGetDescFieldW(DescriptorHandle, RecNumber, FieldIdentifier, Value, BufferLength, StringLength);
-    tt::ScopedLock lk(g_odbc_mutex);
-    OdbcHandle *d = find_handle_locked(SQL_HANDLE_DESC_, DescriptorHandle);
-    if (!d) return SQL_INVALID_HANDLE_;
-    clear_diags(d);
-    if (BufferLength < 0) return push_diag(d, SQL_ERROR_, "HY090", 0, u"[Microsoft][ODBC Driver Manager] Invalid string or buffer length");
-    auto it = d->desc_recs.find(RecNumber);
-    if (it == d->desc_recs.end()) return SQL_NO_DATA_;
-    WriteStrRes wr = write_a_bytes_i32(static_cast<SQLCHAR *>(Value), BufferLength, u16_to_a(it->second.name), StringLength);
-    if (wr == WriteStrRes::BadPtr) return push_diag(d, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
-    return wr == WriteStrRes::Truncated ? push_diag(d, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"Truncated") : SQL_SUCCESS_;
+    std::string name_a;
+    {
+        tt::ScopedLock lk(g_odbc_mutex);
+        OdbcHandle *d = find_handle_locked(SQL_HANDLE_DESC_, DescriptorHandle);
+        if (!d) return SQL_INVALID_HANDLE_;
+        clear_diags(d);
+        if (BufferLength < 0) return push_diag(d, SQL_ERROR_, "HY090", 0, u"[Microsoft][ODBC Driver Manager] Invalid string or buffer length");
+        auto it = d->desc_recs.find(RecNumber);
+        if (it == d->desc_recs.end()) return SQL_NO_DATA_;
+        name_a = u16_to_a(it->second.name);
+    }
+    WriteStrRes wr = write_a_bytes_i32(static_cast<SQLCHAR *>(Value), BufferLength, name_a, StringLength);
+    if (wr == WriteStrRes::BadPtr) return push_diag_handle(SQL_HANDLE_DESC_, DescriptorHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
+    return wr == WriteStrRes::Truncated ? push_diag_handle(SQL_HANDLE_DESC_, DescriptorHandle, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"Truncated") : SQL_SUCCESS_;
 }
 
 static WINAPI SQLRETURN tt_SQLSetDescRec(
@@ -2925,23 +3037,26 @@ static WINAPI SQLRETURN tt_SQLGetDescRecW(
     SQLSMALLINT *StringLengthPtr, SQLSMALLINT *TypePtr, SQLSMALLINT *SubTypePtr,
     SQLLEN *LengthPtr, SQLSMALLINT *PrecisionPtr, SQLSMALLINT *ScalePtr, SQLSMALLINT *NullablePtr)
 {
-    tt::ScopedLock lk(g_odbc_mutex);
-    OdbcHandle *d = find_handle_locked(SQL_HANDLE_DESC_, DescriptorHandle);
-    if (!d) return SQL_INVALID_HANDLE_;
-    clear_diags(d);
-    if (BufferLength < 0) return push_diag(d, SQL_ERROR_, "HY090", 0, u"[Microsoft][ODBC Driver Manager] Invalid string or buffer length");
-    auto it = d->desc_recs.find(RecNumber);
-    if (it == d->desc_recs.end()) return SQL_NO_DATA_;
-    const DescRecData &r = it->second;
+    DescRecData r{};
+    {
+        tt::ScopedLock lk(g_odbc_mutex);
+        OdbcHandle *d = find_handle_locked(SQL_HANDLE_DESC_, DescriptorHandle);
+        if (!d) return SQL_INVALID_HANDLE_;
+        clear_diags(d);
+        if (BufferLength < 0) return push_diag(d, SQL_ERROR_, "HY090", 0, u"[Microsoft][ODBC Driver Manager] Invalid string or buffer length");
+        auto it = d->desc_recs.find(RecNumber);
+        if (it == d->desc_recs.end()) return SQL_NO_DATA_;
+        r = it->second;
+    }
     WriteStrRes wr = write_u16_buf_s16(Name, BufferLength, r.name, StringLengthPtr);
-    if (wr == WriteStrRes::BadPtr) return push_diag(d, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
+    if (wr == WriteStrRes::BadPtr) return push_diag_handle(SQL_HANDLE_DESC_, DescriptorHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
     if (TypePtr && probe_write(TypePtr, sizeof(SQLSMALLINT))) *TypePtr = r.type;
     if (SubTypePtr && probe_write(SubTypePtr, sizeof(SQLSMALLINT))) *SubTypePtr = 0;
     if (LengthPtr && probe_write(LengthPtr, sizeof(SQLLEN))) *LengthPtr = r.octet_length;
     if (PrecisionPtr && probe_write(PrecisionPtr, sizeof(SQLSMALLINT))) *PrecisionPtr = r.precision;
     if (ScalePtr && probe_write(ScalePtr, sizeof(SQLSMALLINT))) *ScalePtr = r.scale;
     if (NullablePtr && probe_write(NullablePtr, sizeof(SQLSMALLINT))) *NullablePtr = r.nullable;
-    return wr == WriteStrRes::Truncated ? push_diag(d, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"Truncated") : SQL_SUCCESS_;
+    return wr == WriteStrRes::Truncated ? push_diag_handle(SQL_HANDLE_DESC_, DescriptorHandle, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"Truncated") : SQL_SUCCESS_;
 }
 
 static WINAPI SQLRETURN tt_SQLGetDescRec(
@@ -2949,23 +3064,26 @@ static WINAPI SQLRETURN tt_SQLGetDescRec(
     SQLSMALLINT *StringLengthPtr, SQLSMALLINT *TypePtr, SQLSMALLINT *SubTypePtr,
     SQLLEN *LengthPtr, SQLSMALLINT *PrecisionPtr, SQLSMALLINT *ScalePtr, SQLSMALLINT *NullablePtr)
 {
-    tt::ScopedLock lk(g_odbc_mutex);
-    OdbcHandle *d = find_handle_locked(SQL_HANDLE_DESC_, DescriptorHandle);
-    if (!d) return SQL_INVALID_HANDLE_;
-    clear_diags(d);
-    if (BufferLength < 0) return push_diag(d, SQL_ERROR_, "HY090", 0, u"[Microsoft][ODBC Driver Manager] Invalid string or buffer length");
-    auto it = d->desc_recs.find(RecNumber);
-    if (it == d->desc_recs.end()) return SQL_NO_DATA_;
-    const DescRecData &r = it->second;
+    DescRecData r{};
+    {
+        tt::ScopedLock lk(g_odbc_mutex);
+        OdbcHandle *d = find_handle_locked(SQL_HANDLE_DESC_, DescriptorHandle);
+        if (!d) return SQL_INVALID_HANDLE_;
+        clear_diags(d);
+        if (BufferLength < 0) return push_diag(d, SQL_ERROR_, "HY090", 0, u"[Microsoft][ODBC Driver Manager] Invalid string or buffer length");
+        auto it = d->desc_recs.find(RecNumber);
+        if (it == d->desc_recs.end()) return SQL_NO_DATA_;
+        r = it->second;
+    }
     WriteStrRes wr = write_a_buf_s16(Name, BufferLength, u16_to_a(r.name), StringLengthPtr);
-    if (wr == WriteStrRes::BadPtr) return push_diag(d, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
+    if (wr == WriteStrRes::BadPtr) return push_diag_handle(SQL_HANDLE_DESC_, DescriptorHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
     if (TypePtr && probe_write(TypePtr, sizeof(SQLSMALLINT))) *TypePtr = r.type;
     if (SubTypePtr && probe_write(SubTypePtr, sizeof(SQLSMALLINT))) *SubTypePtr = 0;
     if (LengthPtr && probe_write(LengthPtr, sizeof(SQLLEN))) *LengthPtr = r.octet_length;
     if (PrecisionPtr && probe_write(PrecisionPtr, sizeof(SQLSMALLINT))) *PrecisionPtr = r.precision;
     if (ScalePtr && probe_write(ScalePtr, sizeof(SQLSMALLINT))) *ScalePtr = r.scale;
     if (NullablePtr && probe_write(NullablePtr, sizeof(SQLSMALLINT))) *NullablePtr = r.nullable;
-    return wr == WriteStrRes::Truncated ? push_diag(d, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"Truncated") : SQL_SUCCESS_;
+    return wr == WriteStrRes::Truncated ? push_diag_handle(SQL_HANDLE_DESC_, DescriptorHandle, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"Truncated") : SQL_SUCCESS_;
 }
 
 /* ---- Statement Cursor / Binding / Execution Operations ---- */
@@ -2996,27 +3114,35 @@ static WINAPI SQLRETURN tt_SQLSetCursorName(SQLHSTMT StatementHandle, SQLCHAR *C
 
 static WINAPI SQLRETURN tt_SQLGetCursorNameW(SQLHSTMT StatementHandle, SQLWCHAR *CursorName, SQLSMALLINT BufferLength, SQLSMALLINT *NameLengthPtr)
 {
-    tt::ScopedLock lk(g_odbc_mutex);
-    OdbcHandle *st = find_handle_locked(SQL_HANDLE_STMT_, StatementHandle);
-    if (!st) return SQL_INVALID_HANDLE_;
-    clear_diags(st);
-    if (BufferLength < 0) return push_diag(st, SQL_ERROR_, "HY090", 0, u"[Microsoft][ODBC Driver Manager] Invalid string or buffer length");
-    WriteStrRes wr = write_u16_buf_s16(CursorName, BufferLength, st->cursor_name, NameLengthPtr);
-    if (wr == WriteStrRes::BadPtr) return push_diag(st, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
-    if (wr == WriteStrRes::Truncated) return push_diag(st, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"[Microsoft][ODBC Driver Manager] String data, right truncated");
+    std::u16string cname;
+    {
+        tt::ScopedLock lk(g_odbc_mutex);
+        OdbcHandle *st = find_handle_locked(SQL_HANDLE_STMT_, StatementHandle);
+        if (!st) return SQL_INVALID_HANDLE_;
+        clear_diags(st);
+        if (BufferLength < 0) return push_diag(st, SQL_ERROR_, "HY090", 0, u"[Microsoft][ODBC Driver Manager] Invalid string or buffer length");
+        cname = st->cursor_name;
+    }
+    WriteStrRes wr = write_u16_buf_s16(CursorName, BufferLength, cname, NameLengthPtr);
+    if (wr == WriteStrRes::BadPtr) return push_diag_handle(SQL_HANDLE_STMT_, StatementHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
+    if (wr == WriteStrRes::Truncated) return push_diag_handle(SQL_HANDLE_STMT_, StatementHandle, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"[Microsoft][ODBC Driver Manager] String data, right truncated");
     return SQL_SUCCESS_;
 }
 
 static WINAPI SQLRETURN tt_SQLGetCursorName(SQLHSTMT StatementHandle, SQLCHAR *CursorName, SQLSMALLINT BufferLength, SQLSMALLINT *NameLengthPtr)
 {
-    tt::ScopedLock lk(g_odbc_mutex);
-    OdbcHandle *st = find_handle_locked(SQL_HANDLE_STMT_, StatementHandle);
-    if (!st) return SQL_INVALID_HANDLE_;
-    clear_diags(st);
-    if (BufferLength < 0) return push_diag(st, SQL_ERROR_, "HY090", 0, u"[Microsoft][ODBC Driver Manager] Invalid string or buffer length");
-    WriteStrRes wr = write_a_buf_s16(CursorName, BufferLength, u16_to_a(st->cursor_name), NameLengthPtr);
-    if (wr == WriteStrRes::BadPtr) return push_diag(st, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
-    if (wr == WriteStrRes::Truncated) return push_diag(st, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"[Microsoft][ODBC Driver Manager] String data, right truncated");
+    std::string cname_a;
+    {
+        tt::ScopedLock lk(g_odbc_mutex);
+        OdbcHandle *st = find_handle_locked(SQL_HANDLE_STMT_, StatementHandle);
+        if (!st) return SQL_INVALID_HANDLE_;
+        clear_diags(st);
+        if (BufferLength < 0) return push_diag(st, SQL_ERROR_, "HY090", 0, u"[Microsoft][ODBC Driver Manager] Invalid string or buffer length");
+        cname_a = u16_to_a(st->cursor_name);
+    }
+    WriteStrRes wr = write_a_buf_s16(CursorName, BufferLength, cname_a, NameLengthPtr);
+    if (wr == WriteStrRes::BadPtr) return push_diag_handle(SQL_HANDLE_STMT_, StatementHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
+    if (wr == WriteStrRes::Truncated) return push_diag_handle(SQL_HANDLE_STMT_, StatementHandle, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"[Microsoft][ODBC Driver Manager] String data, right truncated");
     return SQL_SUCCESS_;
 }
 
@@ -4515,6 +4641,7 @@ static WINAPI BOOL tt_SQLConfigDataSourceW(HWND hwndParent, WORD fRequest, LPCWS
             BOOL res = FALSE;
             auto pW = reinterpret_cast<BOOL (WINAPI *)(HWND, WORD, LPCWSTR, LPCWSTR)>(tt_get_proc_address(mod, "ConfigDSNW", 0));
             if (pW) {
+                tt::AppCall app;
                 res = pW(hwndParent, mapped, lpszDriver, lpszAttributes);
             } else {
                 auto pA = reinterpret_cast<BOOL (WINAPI *)(HWND, WORD, LPCSTR, LPCSTR)>(tt_get_proc_address(mod, "ConfigDSN", 0));
@@ -4523,6 +4650,7 @@ static WINAPI BOOL tt_SQLConfigDataSourceW(HWND hwndParent, WORD fRequest, LPCWS
                     std::string attr_a;
                     for (const auto &a : attrs) { attr_a += u16_to_a(a); attr_a.push_back('\0'); }
                     attr_a.push_back('\0');
+                    tt::AppCall app;
                     res = pA(hwndParent, mapped, drv_a.c_str(), attr_a.c_str());
                 }
             }

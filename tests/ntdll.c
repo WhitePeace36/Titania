@@ -585,14 +585,15 @@ static void test_sections(void)
         if (fv) UnmapViewOfFile(fv);
         if (fs2 && fs2 != (HANDLE)0xdead) CloseHandle(fs2);
         CloseHandle(fs);
+        /* Win11 26100: NtOpenSection probes *out for write but leaves *out untouched on failure */
         foa.Attributes = 0; fs2 = (HANDLE)0xdead;
-        CHECK(pNtOpenSection(&fs2, SECTION_MAP_READ, &foa) == ST_NAME_NOT_FOUND && fs2 == NULL);   /* gone with its last handle */
+        CHECK(pNtOpenSection(&fs2, SECTION_MAP_READ, &foa) == ST_NAME_NOT_FOUND && fs2 == (HANDLE)0xdead);   /* gone with its last handle */
         /* another type's name: STATUS_OBJECT_TYPE_MISMATCH (review 244 L3: STATUS_INVALID_HANDLE) */
         HANDLE ev = CreateEventW(NULL, TRUE, FALSE, L"tt_nt_section_event");
         CHECK(ev != NULL);
         us(&fn, L"\\Sessions\\1\\BaseNamedObjects\\tt_nt_section_event");
         fs2 = (HANDLE)0xdead;
-        CHECK(pNtOpenSection(&fs2, SECTION_MAP_READ, &foa) == ST_TYPE_MISMATCH && fs2 == NULL);
+        CHECK(pNtOpenSection(&fs2, SECTION_MAP_READ, &foa) == ST_TYPE_MISMATCH && fs2 == (HANDLE)0xdead);
         fs2 = (HANDLE)0xdead;
         CHECK(pNtCreateSection(&fs2, SECTION_ALL_ACCESS, &foa, NULL, PAGE_READONLY, SEC_COMMIT, f) == ST_TYPE_MISMATCH && fs2 == (HANDLE)0xdead);
         fs2 = (HANDLE)0xdead;
@@ -4691,10 +4692,10 @@ static void test_known_dlls(void)
             if (base) pNtUnmapViewOfSection(GetCurrentProcess(), base);
             CloseHandle(sec);
         }
-        /* Failure cases relative to dir */
+        /* Failure cases relative to dir (Win11 26100: NtOpenSection leaves *out untouched on failure) */
         us(&u, L"nope.dll");
         HANDLE bad = (HANDLE)(ULONG_PTR)0xdead;
-        CHECK(pNtOpenSection(&bad, SECTION_MAP_READ, &oa) == (NTSTATUS)0xC0000034 && bad == NULL);
+        CHECK(pNtOpenSection(&bad, SECTION_MAP_READ, &oa) == (NTSTATUS)0xC0000034 && bad == (HANDLE)(ULONG_PTR)0xdead);
     }
 
     /* 6. Failure, case-sensitivity (M1), bad-pointer (H3), and access-denied (M2) cases */

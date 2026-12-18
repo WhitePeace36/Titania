@@ -5520,10 +5520,7 @@ static WINAPI NTSTATUS_ tt_NtQueryObject(HANDLE h, int cls, void *buf, ULONG len
 static WINAPI NTSTATUS_ tt_NtDuplicateObject(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst, DWORD access, ULONG attrs, ULONG opts)
 {
     NTSTATUS pst = 0;
-    if (dst) {
-        HANDLE zero = NULL;
-        if (!tt_probe_write_val(dst, zero, &pst)) return (NTSTATUS_)pst;
-    }
+    if (dst && !tt_probe_write_range(dst, sizeof(HANDLE), &pst)) return (NTSTATUS_)pst;
     {
         tt::Ref sp_ref;
         if (NTSTATUS_ st = tt_nt_ref(sp, TT_OBJ_PROCESS, sp_ref)) return st;
@@ -6825,7 +6822,6 @@ static WINAPI NTSTATUS_ tt_NtLoadKeyEx(OBJECT_ATTRIBUTES_ *key, OBJECT_ATTRIBUTE
         tt::Ref ev_ref;
         if (NTSTATUS_ st = tt_nt_ref(event, TT_OBJ_EVENT, ev_ref)) return st;
     }
-    if (out) { HANDLE null_h = NULL; memcpy(out, &null_h, sizeof null_h); }
     if (out && !(flags & 0x10u /* REG_APP_HIVE */)) return (NTSTATUS_)0xC00000F5u; /* STATUS_INVALID_PARAMETER_7 */
     if (flags & 0x10u /* REG_APP_HIVE */) {
         std::u16string path;

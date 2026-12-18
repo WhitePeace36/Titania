@@ -885,9 +885,13 @@ static WINAPI BOOLEAN tt_EnumPwrSchemes(PWRSCHEMESENUMPROC_ lpfn, LPARAM lParam)
         std::vector<WCHAR> name(s.name.begin(), s.name.end()); name.push_back(0);
         std::vector<WCHAR> desc(s.desc.begin(), s.desc.end()); desc.push_back(0);
         POWER_POLICY_ pol = s.policy;
-        if (!lpfn(s.id, (DWORD)(name.size() * sizeof(WCHAR)), name.data(),
-                  (DWORD)(desc.size() * sizeof(WCHAR)), desc.data(), &pol, lParam))
-            break;
+        BOOLEAN cont;
+        {
+            tt::AppCall app;
+            cont = lpfn(s.id, (DWORD)(name.size() * sizeof(WCHAR)), name.data(),
+                        (DWORD)(desc.size() * sizeof(WCHAR)), desc.data(), &pol, lParam);
+        }
+        if (!cont) break;
     }
     return TRUE;
 }
@@ -1129,8 +1133,10 @@ static WINAPI HRESULT tt_PowerRegisterForEffectivePowerModeNotifications(ULONG v
     static void *vq_slot_;
     auto vq = (vq_t)tt_cached_builtin(&vq_slot_, "kernel32", "VirtualQuery");
     MBI_ mbi = {};
-    if (vq && vq((const void *)cb, &mbi, sizeof mbi) && mbi.State == 0x1000 && (mbi.Prot & 0xF0u) && !(mbi.Prot & 0x100u))
+    if (vq && vq((const void *)cb, &mbi, sizeof mbi) && mbi.State == 0x1000 && (mbi.Prot & 0xF0u) && !(mbi.Prot & 0x100u)) {
+        tt::AppCall app;
         cb(mode, ctx);
+    }
     return S_OK;
 }
 

@@ -2050,14 +2050,18 @@ static WINAPI BOOL tt_WcsGetUsePerUserProfiles(LPCWSTR device, DWORD cls, BOOL *
         return FALSE;
     }
     std::string k = wcs_per_user_key(device, cls);
-    tt::ScopedLock lk(g_cms_lock);
-    auto it = g_wcs_per_user.find(k);
-    if (it != g_wcs_per_user.end()) {
-        *use = it->second;
-    } else {
-        *use = FALSE;
-        tt_set_last_error(ERROR_FILE_NOT_FOUND);
+    BOOL val = FALSE;
+    bool found = false;
+    {
+        tt::ScopedLock lk(g_cms_lock);
+        auto it = g_wcs_per_user.find(k);
+        if (it != g_wcs_per_user.end()) {
+            val = it->second;
+            found = true;
+        }
     }
+    *use = val;
+    if (!found) tt_set_last_error(ERROR_FILE_NOT_FOUND);
     return TRUE;
 }
 
@@ -2080,13 +2084,19 @@ static WINAPI BOOL tt_WcsGetDefaultColorProfileSize(int scope, LPCWSTR device, i
         return FALSE;
     }
     std::string k = wcs_profile_key(scope, device, type, sub, id);
+    bool found = false;
+    DWORD found_sz = 0;
     {
         tt::ScopedLock lk(g_cms_lock);
         auto it = g_wcs_default_profiles.find(k);
         if (it != g_wcs_default_profiles.end()) {
-            *size = (DWORD)((it->second.size() + 1) * sizeof(WCHAR));
-            return TRUE;
+            found_sz = (DWORD)((it->second.size() + 1) * sizeof(WCHAR));
+            found = true;
         }
+    }
+    if (found) {
+        *size = found_sz;
+        return TRUE;
     }
     if (scope < 0 || scope > 1 || (device && dlen > 0)) {
         tt_set_last_error(ERROR_FILE_NOT_FOUND);
@@ -2188,8 +2198,12 @@ static WINAPI BOOL tt_WcsGetDefaultRenderingIntent(DWORD scope, DWORD *intent)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    tt::ScopedLock lk(g_cms_lock);
-    *intent = g_wcs_default_intent[scope];
+    DWORD val;
+    {
+        tt::ScopedLock lk(g_cms_lock);
+        val = g_wcs_default_intent[scope];
+    }
+    *intent = val;
     return TRUE;
 }
 
@@ -2210,8 +2224,12 @@ static WINAPI BOOL tt_WcsGetCalibrationManagementState(BOOL *enabled)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    tt::ScopedLock lk(g_cms_lock);
-    *enabled = g_wcs_cal_enabled;
+    BOOL val;
+    {
+        tt::ScopedLock lk(g_cms_lock);
+        val = g_wcs_cal_enabled;
+    }
+    *enabled = val;
     tt_set_last_error(0);
     return TRUE;
 }
@@ -2568,7 +2586,11 @@ static WINAPI BOOL tt_TranslateBitmapBits(HANDLE h, void *src_bits, DWORD in_fmt
     const BYTE *sp = (const BYTE *)src_bits;
     BYTE *dp = (BYTE *)dst_bits;
     for (DWORD y = 0; y < height; y++) {
-        if (cb && !cb(height, y, cb_data)) return FALSE;
+        if (cb) {
+            BOOL cont;
+            { tt::AppCall app; cont = cb(height, y, cb_data); }
+            if (!cont) return FALSE;
+        }
         const BYTE *srow = sp + (size_t)y * (size_t)istr64;
         BYTE *drow = dp + (size_t)y * (size_t)ostr64;
         for (DWORD x = 0; x < width; x++) {
@@ -2628,7 +2650,11 @@ static WINAPI BOOL tt_CheckBitmapBits(HANDLE h, void *src_bits, DWORD in_fmt, DW
     }
     const BYTE *sp = (const BYTE *)src_bits;
     for (DWORD y = 0; y < height; y++) {
-        if (cb && !cb(height, y, cb_data)) return FALSE;
+        if (cb) {
+            BOOL cont;
+            { tt::AppCall app; cont = cb(height, y, cb_data); }
+            if (!cont) return FALSE;
+        }
         const BYTE *srow = sp + (size_t)y * (size_t)istr64;
         for (DWORD x = 0; x < width; x++) {
             double xyz[3], rgb[3];

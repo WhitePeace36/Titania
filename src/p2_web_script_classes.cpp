@@ -22689,13 +22689,15 @@ public:
                     cur++;
                 ts->iCur = cur;
                 if (cur > start) {
-                    HRESULT hr = ws->PutWord(cur - start, ts->awcBuffer + start, cur - start, start);
+                    HRESULT hr;
+                    { tt::AppCall app; hr = ws->PutWord(cur - start, ts->awcBuffer + start, cur - start, start); }
                     if (hr < 0) return hr;
                 }
             }
             if (!ts->pfnFillTextBuffer || !tt_mem_readable(reinterpret_cast<const void *>(ts->pfnFillTextBuffer), 1))
                 break;
-            HRESULT fhr = ts->pfnFillTextBuffer(ts);
+            HRESULT fhr;
+            { tt::AppCall app; fhr = ts->pfnFillTextBuffer(ts); }
             if (fhr != S_OK || ts->iCur >= ts->iEnd) break;
         }
         return S_OK;

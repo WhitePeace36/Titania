@@ -615,8 +615,10 @@ static WINAPI BOOL tt_CryptSIPGetSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo, D
         if (!guard.ok) return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
         SIP_DISPATCH_INFO_ d{}; d.cbSize = sizeof d;
         if (tt_CryptSIPLoad(pSubjectInfo->pgSubjectType, 0, &d) && d.pfGet &&
-            tt_builtin_thunk_target((const void *)d.pfGet) != (const void *)tt_CryptSIPGetSignedDataMsg)
+            tt_builtin_thunk_target((const void *)d.pfGet) != (const void *)tt_CryptSIPGetSignedDataMsg) {
+            tt::AppCall app;
             return d.pfGet(pSubjectInfo, pdwEncodingType, dwIndex, pcbSignedDataMsg, pbSignedDataMsg);
+        }
         return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
     }
 
@@ -690,8 +692,10 @@ static WINAPI BOOL tt_CryptSIPPutSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo, D
         if (!guard.ok) return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
         SIP_DISPATCH_INFO_ d{}; d.cbSize = sizeof d;
         if (tt_CryptSIPLoad(pSubjectInfo->pgSubjectType, 0, &d) && d.pfPut &&
-            tt_builtin_thunk_target((const void *)d.pfPut) != (const void *)tt_CryptSIPPutSignedDataMsg)
+            tt_builtin_thunk_target((const void *)d.pfPut) != (const void *)tt_CryptSIPPutSignedDataMsg) {
+            tt::AppCall app;
             return d.pfPut(pSubjectInfo, dwEncodingType, pdwIndex, cbSignedDataMsg, pbSignedDataMsg);
+        }
         return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
     }
 
@@ -790,8 +794,10 @@ static WINAPI BOOL tt_CryptSIPRemoveSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo
         if (!guard.ok) return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
         SIP_DISPATCH_INFO_ d{}; d.cbSize = sizeof d;
         if (tt_CryptSIPLoad(pSubjectInfo->pgSubjectType, 0, &d) && d.pfRemove &&
-            tt_builtin_thunk_target((const void *)d.pfRemove) != (const void *)tt_CryptSIPRemoveSignedDataMsg)
+            tt_builtin_thunk_target((const void *)d.pfRemove) != (const void *)tt_CryptSIPRemoveSignedDataMsg) {
+            tt::AppCall app;
             return d.pfRemove(pSubjectInfo, dwIndex);
+        }
         return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
     }
 
@@ -847,8 +853,10 @@ static WINAPI BOOL tt_CryptSIPCreateIndirectData(SIP_SUBJECTINFO_ *pSubjectInfo,
         if (!guard.ok) return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
         SIP_DISPATCH_INFO_ d{}; d.cbSize = sizeof d;
         if (tt_CryptSIPLoad(pSubjectInfo->pgSubjectType, 0, &d) && d.pfCreate &&
-            tt_builtin_thunk_target((const void *)d.pfCreate) != (const void *)tt_CryptSIPCreateIndirectData)
+            tt_builtin_thunk_target((const void *)d.pfCreate) != (const void *)tt_CryptSIPCreateIndirectData) {
+            tt::AppCall app;
             return d.pfCreate(pSubjectInfo, pcbIndirectData, pIndirectData);
+        }
         return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
     }
 
@@ -924,8 +932,10 @@ static WINAPI BOOL tt_CryptSIPVerifyIndirectData(SIP_SUBJECTINFO_ *pSubjectInfo,
         if (!guard.ok) return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
         SIP_DISPATCH_INFO_ d{}; d.cbSize = sizeof d;
         if (tt_CryptSIPLoad(pSubjectInfo->pgSubjectType, 0, &d) && d.pfVerify &&
-            tt_builtin_thunk_target((const void *)d.pfVerify) != (const void *)tt_CryptSIPVerifyIndirectData)
+            tt_builtin_thunk_target((const void *)d.pfVerify) != (const void *)tt_CryptSIPVerifyIndirectData) {
+            tt::AppCall app;
             return d.pfVerify(pSubjectInfo, pIndirectData);
+        }
         return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
     }
 
@@ -980,6 +990,7 @@ static WINAPI BOOL tt_CryptSIPGetCaps(SIP_SUBJECTINFO_ *pSubjInfo, SIP_CAP_SET_V
         if (custom_caps && tt_builtin_thunk_target((const void *)custom_caps) != (const void *)tt_CryptSIPGetCaps) {
             SipDepthGuard guard;
             if (!guard.ok) return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
+            tt::AppCall app;
             return custom_caps(pSubjInfo, pCaps);
         }
     }

@@ -1959,9 +1959,12 @@ static WINAPI LONG tt_MMCInitialize(const WCHAR *server, DWORD *hmmc, void *cb, 
 {
     (void)server; (void)cb; (void)param;
     if (!hmmc || !tt_mem_writable(hmmc, sizeof *hmmc)) return LINEERR_INVALPOINTER_;
-    tt::ScopedLock lk(g_mmc_mu);
-    DWORD h = g_mmc_next++;
-    g_mmc_apps[h] = true;
+    DWORD h;
+    {
+        tt::ScopedLock lk(g_mmc_mu);
+        h = g_mmc_next++;
+        g_mmc_apps[h] = true;
+    }
     *hmmc = h;
     return 0;
 }

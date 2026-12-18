@@ -882,6 +882,8 @@ static SCODE prop_copy_more_impl(SPropValue *lpDest, const SPropValue *lpSrc, PF
     USHORT pt = PROP_TYPE(lpSrc->ulPropTag);
     if (!is_valid_prop_type(pt)) return MAPI_E_INVALID_PARAMETER;
     auto alloc = [&](ULONG cb, LPVOID *out) -> SCODE {
+        if (lpAllocMore == mapi_alloc_more_cb) return lpAllocMore(cb, lpObject, out);
+        tt::AppCall app;
         return lpAllocMore(cb, lpObject, out);
     };
     switch (pt) {
@@ -1169,6 +1171,9 @@ struct IPropDataImpl final : IPropData_ {
         pthread_mutex_destroy(&mu_);
     }
 
+    SCODE call_alloc_(ULONG cb, LPVOID *out) const { tt::AppCall app; return alloc_(cb, out); }
+    ULONG call_free_(LPVOID p) const { tt::AppCall app; return free_(p); }
+
     static bool read_tag_array(SPropTagArray *lpTags, std::vector<ULONG> &out) {
         if (!lpTags) return true;
         if (!tt_mem_readable(lpTags, sizeof(ULONG))) return false;
@@ -1206,7 +1211,7 @@ struct IPropDataImpl final : IPropData_ {
         if (SUCCEEDED(hResult) || last_err_.load(std::memory_order_acquire) != hResult) return S_OK;
         struct MapiError_ { ULONG ulVersion; char *lpszError; char *lpszComponent; ULONG ulLowLevelError; ULONG ulContext; };
         LPVOID mem = nullptr;
-        SCODE sc = alloc_((ULONG)sizeof(MapiError_), &mem);
+        SCODE sc = call_alloc_((ULONG)sizeof(MapiError_), &mem);
         if (sc != S_OK || !mem) return MAPI_E_NOT_ENOUGH_MEMORY;
         memset(mem, 0, sizeof(MapiError_));
         ((MapiError_ *)mem)->ulLowLevelError = (ULONG)hResult;
@@ -1260,7 +1265,7 @@ struct IPropDataImpl final : IPropData_ {
             return MAPI_E_NOT_ENOUGH_MEMORY;
         }
         LPVOID buf = nullptr;
-        SCODE sc = alloc_((ULONG)alloc_bytes, &buf);
+        SCODE sc = call_alloc_((ULONG)alloc_bytes, &buf);
         if (sc != S_OK || !buf) {
             for (SPropValue *p : snap) if (p) mapi_free_buffer(p);
             return sc != S_OK ? sc : MAPI_E_NOT_ENOUGH_MEMORY;
@@ -1272,7 +1277,7 @@ struct IPropDataImpl final : IPropData_ {
                 sc = prop_copy_more_impl(&out[i], snap[i], alloc_more_, out);
                 if (sc != S_OK) {
                     for (SPropValue *p : snap) if (p) mapi_free_buffer(p);
-                    free_(out);
+                    call_free_(out);
                     return sc;
                 }
             } else {
@@ -1301,7 +1306,7 @@ struct IPropDataImpl final : IPropData_ {
             __builtin_add_overflow(sizeof(ULONG), arr_bytes, &total) || total > UINT32_MAX)
             return MAPI_E_NOT_ENOUGH_MEMORY;
         LPVOID mem = nullptr;
-        SCODE sc = alloc_((ULONG)total, &mem);
+        SCODE sc = call_alloc_((ULONG)total, &mem);
         if (sc != S_OK || !mem) return sc != S_OK ? sc : MAPI_E_NOT_ENOUGH_MEMORY;
         SPropTagArray *arr = (SPropTagArray *)mem;
         arr->cValues = (ULONG)tags.size();
@@ -1382,7 +1387,7 @@ struct IPropDataImpl final : IPropData_ {
             if (checked_mul_sz(probs.size(), sizeof(SPropProblem), &pb) &&
                 !__builtin_add_overflow(sizeof(ULONG), pb, &tot) && tot <= UINT32_MAX) {
                 LPVOID mem = nullptr;
-                if (alloc_((ULONG)tot, &mem) == S_OK && mem) {
+                if (call_alloc_((ULONG)tot, &mem) == S_OK && mem) {
                     SPropProblemArray *pa = (SPropProblemArray *)mem;
                     pa->cProblem = (ULONG)probs.size();
                     memcpy(pa->aProblem, probs.data(), pb);
@@ -1428,7 +1433,7 @@ struct IPropDataImpl final : IPropData_ {
             if (checked_mul_sz(probs.size(), sizeof(SPropProblem), &pb) &&
                 !__builtin_add_overflow(sizeof(ULONG), pb, &tot) && tot <= UINT32_MAX) {
                 LPVOID mem = nullptr;
-                if (alloc_((ULONG)tot, &mem) == S_OK && mem) {
+                if (call_alloc_((ULONG)tot, &mem) == S_OK && mem) {
                     SPropProblemArray *pa = (SPropProblemArray *)mem;
                     pa->cProblem = (ULONG)probs.size();
                     memcpy(pa->aProblem, probs.data(), pb);
@@ -1445,7 +1450,7 @@ struct IPropDataImpl final : IPropData_ {
         ULONG c = 0;
         SPropValue *vals = nullptr;
         HRESULT hr = GetProps(nullptr, 0, &c, &vals);
-        if (FAILED(hr) || !c) { if (vals) free_(vals); return hr; }
+        if (FAILED(hr) || !c) { if (vals) call_free_(vals); return hr; }
         std::vector<SPropValue> filtered;
         for (ULONG i = 0; i < c; i++) {
             bool excl = false;
@@ -1455,8 +1460,9 @@ struct IPropDataImpl final : IPropData_ {
             }
             if (!excl) filtered.push_back(vals[i]);
         }
-        hr = filtered.empty() ? S_OK : dest->SetProps((ULONG)filtered.size(), filtered.data(), lppProblems);
-        free_(vals);
+        if (filtered.empty()) hr = S_OK;
+        else { tt::AppCall app; hr = dest->SetProps((ULONG)filtered.size(), filtered.data(), lppProblems); }
+        call_free_(vals);
         return hr;
     }
 
@@ -1466,12 +1472,13 @@ struct IPropDataImpl final : IPropData_ {
         ULONG c = 0;
         SPropValue *vals = nullptr;
         HRESULT hr = GetProps(lpInclude, 0, &c, &vals);
-        if (FAILED(hr) || !c) { if (vals) free_(vals); return hr; }
+        if (FAILED(hr) || !c) { if (vals) call_free_(vals); return hr; }
         std::vector<SPropValue> okv;
         for (ULONG i = 0; i < c; i++)
             if (PROP_TYPE(vals[i].ulPropTag) != PT_ERROR) okv.push_back(vals[i]);
-        hr = okv.empty() ? S_OK : dest->SetProps((ULONG)okv.size(), okv.data(), lppProblems);
-        free_(vals);
+        if (okv.empty()) hr = S_OK;
+        else { tt::AppCall app; hr = dest->SetProps((ULONG)okv.size(), okv.data(), lppProblems); }
+        call_free_(vals);
         return hr;
     }
 
@@ -1531,10 +1538,10 @@ struct IPropDataImpl final : IPropData_ {
         if (!checked_mul_sz(c, sizeof(ULONG), &arr_b) || __builtin_add_overflow(sizeof(ULONG), arr_b, &ttot) || ttot > UINT32_MAX)
             return MAPI_E_NOT_ENOUGH_MEMORY;
         LPVOID tmem = nullptr, amem = nullptr;
-        SCODE sc = alloc_((ULONG)ttot, &tmem);
+        SCODE sc = call_alloc_((ULONG)ttot, &tmem);
         if (sc != S_OK || !tmem) return sc != S_OK ? sc : MAPI_E_NOT_ENOUGH_MEMORY;
-        sc = alloc_(c ? (ULONG)arr_b : (ULONG)sizeof(ULONG), &amem);
-        if (sc != S_OK || !amem) { free_(tmem); return sc != S_OK ? sc : MAPI_E_NOT_ENOUGH_MEMORY; }
+        sc = call_alloc_(c ? (ULONG)arr_b : (ULONG)sizeof(ULONG), &amem);
+        if (sc != S_OK || !amem) { call_free_(tmem); return sc != S_OK ? sc : MAPI_E_NOT_ENOUGH_MEMORY; }
         SPropTagArray *ta = (SPropTagArray *)tmem;
         ULONG *aa = (ULONG *)amem;
         ta->cValues = c;
@@ -2638,7 +2645,7 @@ static WINAPI SCODE tt_ScDupPropset(INT cValues, SPropValue *lpProps, PFN_ALLOCA
     SCODE sc = count_props_impl(cValues, lpProps, &cb);
     if (sc != S_OK) return sc;
     LPVOID dst = nullptr;
-    sc = lpAlloc(cb ? cb : 8, &dst);
+    { tt::AppCall app; sc = lpAlloc(cb ? cb : 8, &dst); }
     if (sc != S_OK) return sc;
     sc = copy_props_impl(cValues, lpProps, dst, &cb);
     if (sc != S_OK) return sc;

@@ -221,7 +221,7 @@ void notify(whandle *h, DWORD status, void *info, DWORD len)
     DWORD mask = h->mask;
     DWORD_PTR ctx = h->ctx;
     pthread_mutex_unlock(&h->mu);
-    if (cb && (mask & status)) cb(h->self, ctx, status, info, len);
+    if (cb && (mask & status)) { tt::AppCall app; cb(h->self, ctx, status, info, len); }
 }
 void created(whandle *h) { void *self = h->self; notify(h, 0x400 /* HANDLE_CREATED */, &self, sizeof self); }
 DWORD map_err(tt_http_err e)
@@ -662,8 +662,10 @@ DWORD start_proxy_resolve(void *resolver, const WCHAR *url, AUTOPROXY_OPTIONS *o
             cb = raw->cb;
             mask = raw->mask;
             pthread_mutex_unlock(&raw->mu);
-            if (cb && (mask & 0x01000000u /* WINHTTP_CALLBACK_STATUS_GETPROXYFORURL_COMPLETE */))
+            if (cb && (mask & 0x01000000u /* WINHTTP_CALLBACK_STATUS_GETPROXYFORURL_COMPLETE */)) {
+                tt::AppCall app;
                 cb(self, ctx, 0x01000000u, nullptr, 0);
+            }
         }
         unref(raw);
     });
@@ -3309,7 +3311,7 @@ void notify_proxy_change(uint64_t flags)
     pthread_mutex_lock(&g_wh_ext_mu);
     if (g_proxy_change_regs) snap = *g_proxy_change_regs;
     pthread_mutex_unlock(&g_wh_ext_mu);
-    for (const auto &r : snap) if (r.cb) r.cb(flags, r.ctx);
+    for (const auto &r : snap) if (r.cb) { tt::AppCall app; r.cb(flags, r.ctx); }
 }
 } // namespace
 

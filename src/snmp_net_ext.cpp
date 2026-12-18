@@ -439,13 +439,17 @@ public:
     HRESULT WINAPI Serialize(WCHAR *buf, DWORD cch, BOOL fSafe) override {
         (void)fSafe;
         if (!buf) return HR_E_POINTER_;
-        tt::ScopedLock lk(mu_);
-        size_t need = addr_.size() + 1;
+        std::u16string copy;
+        {
+            tt::ScopedLock lk(mu_);
+            copy = addr_;
+        }
+        size_t need = copy.size() + 1;
         if (cch < need) return (HRESULT)0x8007007Au; /* HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) */
         size_t bytes = 0;
         if (!tt::checked_mul(need, sizeof(WCHAR), &bytes) || !tt_mem_writable(buf, bytes)) return HR_E_INVALIDARG_;
-        if (!addr_.empty()) memcpy(buf, addr_.data(), addr_.size() * sizeof(WCHAR));
-        buf[addr_.size()] = 0;
+        if (!copy.empty()) memcpy(buf, copy.data(), copy.size() * sizeof(WCHAR));
+        buf[copy.size()] = 0;
         return HR_OK_;
     }
     HRESULT WINAPI Deserialize(const WCHAR *buf) override {
@@ -457,8 +461,12 @@ public:
     }
     HRESULT WINAPI GetPort(WORD *pwPort) override {
         if (!pwPort || !tt_mem_writable(pwPort, sizeof(*pwPort))) return HR_E_POINTER_;
-        tt::ScopedLock lk(mu_);
-        *pwPort = port_;
+        WORD p;
+        {
+            tt::ScopedLock lk(mu_);
+            p = port_;
+        }
+        *pwPort = p;
         return HR_OK_;
     }
     HRESULT WINAPI SetPort(WORD wPort) override {
@@ -472,8 +480,12 @@ public:
     HRESULT WINAPI GetTransportAddressEx(BOOL fSafe, const WCHAR **ppszAddr) override {
         (void)fSafe;
         if (!ppszAddr || !tt_mem_writable(ppszAddr, sizeof(*ppszAddr))) return HR_E_POINTER_;
-        tt::ScopedLock lk(mu_);
-        *ppszAddr = addr_.empty() ? nullptr : (const WCHAR *)addr_.c_str();
+        const WCHAR *ptr;
+        {
+            tt::ScopedLock lk(mu_);
+            ptr = addr_.empty() ? nullptr : (const WCHAR *)addr_.c_str();
+        }
+        *ppszAddr = ptr;
         return HR_OK_;
     }
     HRESULT WINAPI SetTransportAddress(const WCHAR *pszAddr) override {
@@ -8266,26 +8278,32 @@ static WINAPI LONG tt_ComDBGetCurrentPortUsage(HANDLE hComDB, BYTE *Buffer, DWOR
     if (MaxPortsReported && !tt_mem_writable(MaxPortsReported, sizeof(*MaxPortsReported)))
         return (LONG)ERROR_INVALID_PARAMETER;
     auto &st = comdb_state();
-    tt::ScopedLock lk(st.mu);
-    if (!st.handles.count(hComDB)) return (LONG)ERROR_INVALID_HANDLE;
+    DWORD db_size = 0;
+    std::vector<uint8_t> bits;
+    {
+        tt::ScopedLock lk(st.mu);
+        if (!st.handles.count(hComDB)) return (LONG)ERROR_INVALID_HANDLE;
+        db_size = st.db_size;
+        if (Buffer) bits = st.bits;
+    }
 
     if (!Buffer) {
-        if (MaxPortsReported) *MaxPortsReported = st.db_size;
+        if (MaxPortsReported) *MaxPortsReported = db_size;
         return ERROR_SUCCESS;
     }
     if (ReportType != CDB_REPORT_BITS_ && ReportType != CDB_REPORT_BYTES_) return (LONG)ERROR_INVALID_PARAMETER;
     if (BufferSize == 0 || !tt_mem_writable(Buffer, BufferSize)) return (LONG)ERROR_INVALID_PARAMETER;
 
     if (ReportType == CDB_REPORT_BITS_) {
-        DWORD max_bytes = st.db_size / 8u;
+        DWORD max_bytes = db_size / 8u;
         DWORD copy_bytes = std::min(BufferSize, max_bytes);
-        memcpy(Buffer, st.bits.data(), copy_bytes);
+        memcpy(Buffer, bits.data(), copy_bytes);
         if (BufferSize > copy_bytes) memset(Buffer + copy_bytes, 0, BufferSize - copy_bytes);
         if (MaxPortsReported) *MaxPortsReported = copy_bytes * 8u;
     } else {
-        DWORD copy_ports = std::min(BufferSize, st.db_size);
+        DWORD copy_ports = std::min(BufferSize, db_size);
         for (DWORD i = 0; i < copy_ports; i++)
-            Buffer[i] = (st.bits[i / 8u] & (1u << (i % 8u))) ? 1u : 0u;
+            Buffer[i] = (bits[i / 8u] & (1u << (i % 8u))) ? 1u : 0u;
         if (BufferSize > copy_ports) memset(Buffer + copy_ports, 0, BufferSize - copy_ports);
         /* Per MSDN / Win11 26100, CDB_REPORT_BYTES does not set *MaxPortsReported. */
     }
@@ -8297,16 +8315,20 @@ static WINAPI LONG tt_ComDBClaimPort(HANDLE hComDB, DWORD ComNumber, BOOL ForceC
     if (Forced && !tt_mem_writable(Forced, sizeof(*Forced))) return (LONG)ERROR_INVALID_PARAMETER;
     if (Forced) *Forced = FALSE;
     auto &st = comdb_state();
-    tt::ScopedLock lk(st.mu);
-    if (!st.handles.count(hComDB)) return (LONG)ERROR_INVALID_HANDLE;
-    if (ComNumber < 1u || ComNumber > st.db_size) return (LONG)ERROR_INVALID_PARAMETER;
-    DWORD idx = ComNumber - 1u;
-    uint8_t mask = (uint8_t)(1u << (idx % 8u));
-    if (st.bits[idx / 8u] & mask) {
-        if (!ForceClaim) return (LONG)ERR_SHARING_VIOLATION_;
-        if (Forced) *Forced = TRUE;
+    bool was_forced = false;
+    {
+        tt::ScopedLock lk(st.mu);
+        if (!st.handles.count(hComDB)) return (LONG)ERROR_INVALID_HANDLE;
+        if (ComNumber < 1u || ComNumber > st.db_size) return (LONG)ERROR_INVALID_PARAMETER;
+        DWORD idx = ComNumber - 1u;
+        uint8_t mask = (uint8_t)(1u << (idx % 8u));
+        if (st.bits[idx / 8u] & mask) {
+            if (!ForceClaim) return (LONG)ERR_SHARING_VIOLATION_;
+            was_forced = true;
+        }
+        st.bits[idx / 8u] |= mask;
     }
-    st.bits[idx / 8u] |= mask;
+    if (Forced && was_forced) *Forced = TRUE;
     return ERROR_SUCCESS;
 }
 
@@ -8326,17 +8348,22 @@ static WINAPI LONG tt_ComDBClaimNextFreePort(HANDLE hComDB, DWORD *ComNumber)
     if (!ComNumber || !tt_mem_writable(ComNumber, sizeof(*ComNumber))) return (LONG)ERROR_INVALID_PARAMETER;
     *ComNumber = 0;
     auto &st = comdb_state();
-    tt::ScopedLock lk(st.mu);
-    if (!st.handles.count(hComDB)) return (LONG)ERROR_INVALID_HANDLE;
-    for (DWORD idx = 0; idx < st.db_size; idx++) {
-        uint8_t mask = (uint8_t)(1u << (idx % 8u));
-        if (!(st.bits[idx / 8u] & mask)) {
-            st.bits[idx / 8u] |= mask;
-            *ComNumber = idx + 1u;
-            return ERROR_SUCCESS;
+    DWORD claimed = 0;
+    {
+        tt::ScopedLock lk(st.mu);
+        if (!st.handles.count(hComDB)) return (LONG)ERROR_INVALID_HANDLE;
+        for (DWORD idx = 0; idx < st.db_size; idx++) {
+            uint8_t mask = (uint8_t)(1u << (idx % 8u));
+            if (!(st.bits[idx / 8u] & mask)) {
+                st.bits[idx / 8u] |= mask;
+                claimed = idx + 1u;
+                break;
+            }
         }
     }
-    return (LONG)ERR_NO_MORE_ITEMS_;
+    if (!claimed) return (LONG)ERR_NO_MORE_ITEMS_;
+    *ComNumber = claimed;
+    return ERROR_SUCCESS;
 }
 
 static WINAPI LONG tt_ComDBResizeDatabase(HANDLE hComDB, DWORD NewSize)

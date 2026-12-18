@@ -384,7 +384,7 @@ void notify(inet *h, DWORD status, void *info, DWORD len)
     status_cb cb = h->cb;
     DWORD_PTR ctx = h->ctx;
     pthread_mutex_unlock(&h->mu);
-    if (cb && ctx) cb(h->self, ctx, status, info, len);
+    if (cb && ctx) { tt::AppCall app; cb(h->self, ctx, status, info, len); }
 }
 void complete(inet *h, DWORD_PTR result, DWORD error)
 {

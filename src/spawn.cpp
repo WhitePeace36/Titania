@@ -3761,8 +3761,6 @@ static NTSTATUS create_job_nt(HANDLE *out, DWORD access, const JOA *oa)
 {
     NTSTATUS pst = J_ACCESS_VIOLATION;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
-    HANDLE zero = NULL;
-    memcpy(out, &zero, sizeof zero);
     probed_job_oa poa;
     if (NTSTATUS st = probe_job_oa(oa, &poa, true)) return st;
     std::u16string n;

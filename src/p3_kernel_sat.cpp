@@ -2755,10 +2755,10 @@ static WINAPI DWORD tt_SetVirtualDiskMetadata(HANDLE h, const GUID *item, ULONG 
         return ERROR_INVALID_PARAMETER;
     GUID g = {};
     memcpy(&g, item, sizeof(GUID));
+    std::vector<uint8_t> data(meta_size);
+    if (meta_size) memcpy(data.data(), meta_data, meta_size);
     tt::ScopedLock lk(g_vd_lock);
-    auto &vec = obj->metadata[g];
-    vec.resize(meta_size);
-    if (meta_size) memcpy(vec.data(), meta_data, meta_size);
+    obj->metadata[g] = std::move(data);
     return ERROR_SUCCESS;
 }
 
@@ -2772,16 +2772,22 @@ static WINAPI DWORD tt_GetVirtualDiskMetadata(HANDLE h, const GUID *item, ULONG 
         return ERROR_INVALID_PARAMETER;
     GUID g = {};
     memcpy(&g, item, sizeof(GUID));
-    tt::ScopedLock lk(g_vd_lock);
-    auto it = obj->metadata.find(g);
-    if (it == obj->metadata.end()) return ERROR_FILE_NOT_FOUND;
-    ULONG need = (ULONG)it->second.size();
-    if (!meta_data || *meta_size < need) {
+    ULONG cap = *meta_size;
+    ULONG need = 0;
+    std::vector<uint8_t> data;
+    {
+        tt::ScopedLock lk(g_vd_lock);
+        auto it = obj->metadata.find(g);
+        if (it == obj->metadata.end()) return ERROR_FILE_NOT_FOUND;
+        need = (ULONG)it->second.size();
+        if (meta_data && cap >= need && need > 0) data = it->second;
+    }
+    if (!meta_data || cap < need) {
         *meta_size = need;
         return ERROR_INSUFFICIENT_BUFFER;
     }
     if (need > 0 && !tt_mem_writable(meta_data, need)) return ERROR_INVALID_PARAMETER;
-    if (need > 0) memcpy(meta_data, it->second.data(), need);
+    if (need > 0) memcpy(meta_data, data.data(), need);
     *meta_size = need;
     return ERROR_SUCCESS;
 }
@@ -2806,9 +2812,18 @@ static WINAPI DWORD tt_EnumerateVirtualDiskMetadata(HANDLE h, ULONG *num_items, 
     VirtDiskObj *obj = virtdisk_get(h, ref);
     if (!obj) return ERROR_INVALID_HANDLE;
     if (!num_items || !tt_mem_writable(num_items, sizeof(ULONG))) return ERROR_INVALID_PARAMETER;
-    tt::ScopedLock lk(g_vd_lock);
-    ULONG count = (ULONG)obj->metadata.size();
-    if (!items || *num_items < count) {
+    ULONG cap = *num_items;
+    ULONG count = 0;
+    std::vector<GUID> keys;
+    {
+        tt::ScopedLock lk(g_vd_lock);
+        count = (ULONG)obj->metadata.size();
+        if (items && cap >= count && count > 0) {
+            keys.reserve(count);
+            for (const auto &kv : obj->metadata) keys.push_back(kv.first);
+        }
+    }
+    if (!items || cap < count) {
         *num_items = count;
         return count ? ERROR_MORE_DATA : ERROR_SUCCESS;
     }
@@ -2816,8 +2831,7 @@ static WINAPI DWORD tt_EnumerateVirtualDiskMetadata(HANDLE h, ULONG *num_items, 
         size_t bytes = 0;
         if (__builtin_mul_overflow((size_t)count, sizeof(GUID), &bytes) || !tt_mem_writable(items, bytes))
             return ERROR_INVALID_PARAMETER;
-        ULONG idx = 0;
-        for (const auto &kv : obj->metadata) items[idx++] = kv.first;
+        memcpy(items, keys.data(), bytes);
     }
     *num_items = count;
     return ERROR_SUCCESS;

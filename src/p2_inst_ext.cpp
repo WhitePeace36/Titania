@@ -3734,9 +3734,13 @@ struct Pa19Lzxd {
             } else {
                 return false;
             }
-            if (cb && !cb(cb_ctx, (ULONG)out_pos, (ULONG)dst_len)) {
-                cancelled = true;
-                return false;
+            if (cb) {
+                BOOL cont;
+                { tt::AppCall app; cont = cb(cb_ctx, (ULONG)out_pos, (ULONG)dst_len); }
+                if (!cont) {
+                    cancelled = true;
+                    return false;
+                }
             }
         }
         return true;

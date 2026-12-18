@@ -821,8 +821,10 @@ void dispatch_outputs(INTERACTION_CONTEXT_OUTPUT_CALLBACK_ cb, void *client_data
                       const std::vector<INTERACTION_CONTEXT_OUTPUT_> &outputs)
 {
     if (!cb) return;
-    for (const auto &ev : outputs)
+    for (const auto &ev : outputs) {
+        tt::AppCall app;
         cb(client_data, &ev);
+    }
 }
 
 } // namespace

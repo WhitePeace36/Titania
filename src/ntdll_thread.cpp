@@ -356,8 +356,6 @@ static NTSTATUS nt_open_thread_impl(HANDLE *out, DWORD access, const OA *oa, con
     } else if (!out) {
         return ST_ACCESS_VIOLATION;
     }
-    HANDLE null_h = nullptr;
-    memcpy(out, &null_h, sizeof null_h);
     CLIENT_ID_ c = {};
     if (cid) {
         if (probe_in) {
@@ -491,8 +489,6 @@ static WINAPI NTSTATUS tt_NtGetNextThread(HANDLE process, HANDLE thread, DWORD a
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
-    HANDLE zero_h = NULL;
-    memcpy(out, &zero_h, sizeof zero_h);
     if (flags || (attrs & ~0x7F2u)) return ST_INVALID_PARAMETER;
     tt::Ref pr; bool self = false;
     if (NTSTATUS st = process_ref(process, pr, &self)) return st;
@@ -568,8 +564,6 @@ static WINAPI NTSTATUS tt_NtGetNextProcess(HANDLE process, DWORD access, ULONG a
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
-    HANDLE zero_h = NULL;
-    memcpy(out, &zero_h, sizeof zero_h);
     if ((flags & ~1u) || (attrs & ~0x7F2u)) return ST_INVALID_PARAMETER;
     const bool rev = (flags & 1u) != 0;
     bool have_prev = false;

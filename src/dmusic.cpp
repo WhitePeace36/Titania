@@ -1826,7 +1826,7 @@ public:
             }
         }
         if (!found) return E_FAIL;
-        if (lpFreeHandle) (void)lpFreeHandle(hDownload, hUserData);
+        if (lpFreeHandle) { tt::AppCall app; (void)lpFreeHandle(hDownload, hUserData); }
         return S_OK;
     }
 

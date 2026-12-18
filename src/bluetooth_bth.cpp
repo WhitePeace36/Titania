@@ -478,7 +478,9 @@ static WINAPI BOOL tt_BluetoothSdpEnumAttributes(const BYTE *pSDPStream, ULONG c
             tt_set_last_error(ERROR_INVALID_DATA);
             return FALSE;
         }
-        if (!pfnCallback(id_el.data.uint16, (BYTE *)cur, c2, pvParam)) break;
+        BOOL cont;
+        { tt::AppCall app; cont = pfnCallback(id_el.data.uint16, (BYTE *)cur, c2, pvParam); }
+        if (!cont) break;
         cur += c2; rem -= c2;
     }
     return TRUE;

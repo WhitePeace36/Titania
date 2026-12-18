@@ -927,7 +927,7 @@ static WINAPI DWORD tt_RmShutdown(DWORD dwSessionHandle, ULONG lActionFlags, RM_
         snap.stopped_procs = sess->stopped_procs;
     }
 
-    if (fnStatus) fnStatus(0);
+    if (fnStatus) { tt::AppCall app; fnStatus(0); }
     if (sess->cancelled.load(std::memory_order_acquire)) return RM_ERR_CANCELLED;
 
     std::vector<DiscoveredApp> apps;
@@ -961,6 +961,7 @@ static WINAPI DWORD tt_RmShutdown(DWORD dwSessionHandle, ULONG lActionFlags, RM_
         }
         if (fnStatus && total > 0) {
             UINT pct = (UINT)(((i + 1) * 90) / total);
+            tt::AppCall app;
             fnStatus(pct);
         }
     }
@@ -968,7 +969,7 @@ static WINAPI DWORD tt_RmShutdown(DWORD dwSessionHandle, ULONG lActionFlags, RM_
     commit_stopped();
 
     if (sess->cancelled.load(std::memory_order_acquire)) return RM_ERR_CANCELLED;
-    if (fnStatus) fnStatus(100);
+    if (fnStatus) { tt::AppCall app; fnStatus(100); }
     return RM_ERR_SUCCESS;
 }
 
@@ -984,9 +985,9 @@ static WINAPI DWORD tt_RmRestart(DWORD dwSessionHandle, DWORD dwRestartFlags, RM
         sess->cancelled.store(false, std::memory_order_release);
     }
 
-    if (fnStatus) fnStatus(0);
+    if (fnStatus) { tt::AppCall app; fnStatus(0); }
     if (sess->cancelled.load(std::memory_order_acquire)) return RM_ERR_CANCELLED;
-    if (fnStatus) fnStatus(100);
+    if (fnStatus) { tt::AppCall app; fnStatus(100); }
     return RM_ERR_SUCCESS;
 }
 

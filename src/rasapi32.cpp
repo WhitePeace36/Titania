@@ -1974,13 +1974,16 @@ static WINAPI DWORD tt_RasGetEntryHrasconnW(const WCHAR *book, const WCHAR *entr
     if (e) return e;
     size_t elen = 0;
     if (!entry || !tt_safe_wcsnlen(entry, 32768, &elen) || !elen) return ERROR_INVALID_PARAMETER;
+    std::u16string target((const char16_t *)entry, elen);
+    HANDLE found = nullptr;
     pthread_mutex_lock(&ras_conn_lock);
     for (const auto &c : ras_conns) {
         size_t i = 0;
-        while (c.entry_name[i] && entry[i] && c.entry_name[i] == entry[i]) i++;
-        if (!c.entry_name[i] && !entry[i]) { *h = c.handle; break; }
+        while (c.entry_name[i] && i < target.size() && c.entry_name[i] == target[i]) i++;
+        if (!c.entry_name[i] && i == target.size()) { found = c.handle; break; }
     }
     pthread_mutex_unlock(&ras_conn_lock);
+    *h = found;
     return 0;
 }
 

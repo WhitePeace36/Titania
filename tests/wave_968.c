@@ -248,8 +248,9 @@ static void test_keyed_initonce_ntquery(void)
 
     HANDLE h = (HANDLE)(uintptr_t)0x1234u;
     if (pCKE) {
-        CHECK(pCKE(&h, 0x001F0003u, NULL, 1u) == (NTSTATUS_)0xC00000F2 && h == NULL, "NtCreateKeyedEvent badflag 1");
-        CHECK(pCKE(&h, 0x001F0003u, NULL, 0xFFFFFFFFu) == (NTSTATUS_)0xC00000F2 && h == NULL, "NtCreateKeyedEvent badflag all");
+        /* Win11 26100: NtCreateKeyedEvent probes *out for write but leaves *out untouched on failure */
+        CHECK(pCKE(&h, 0x001F0003u, NULL, 1u) == (NTSTATUS_)0xC00000F2 && h == (HANDLE)(uintptr_t)0x1234u, "NtCreateKeyedEvent badflag 1");
+        CHECK(pCKE(&h, 0x001F0003u, NULL, 0xFFFFFFFFu) == (NTSTATUS_)0xC00000F2 && h == (HANDLE)(uintptr_t)0x1234u, "NtCreateKeyedEvent badflag all");
     }
     if (pOKE) CHECK(pOKE(&h, 0x001F0003u, NULL) == (NTSTATUS_)0xC000000D, "NtOpenKeyedEvent NULL oa");
     if (pOEv) CHECK(pOEv(&h, EVENT_ALL_ACCESS, NULL) == (NTSTATUS_)0xC000000D, "NtOpenEvent NULL oa");

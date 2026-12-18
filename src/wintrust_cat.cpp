@@ -344,6 +344,7 @@ void invoke_cdf_error(PFN_CDF_PARSE_ERROR_CALLBACK_ cb, DWORD area, DWORD code, 
 {
     if (!cb || !tt_mem_readable((const void *)cb, 1)) return;
     std::vector<WCHAR> w = u2w(line);
+    tt::AppCall app;
     cb(area, code, w.data());
 }
 
@@ -1633,7 +1634,8 @@ static WINAPI BOOL tt_WintrustGetDefaultForUsage(DWORD dwAction, const char *psz
                 return fail(ERROR_PROC_NOT_FOUND);
             }
             /* Invoke guest callback unlocked */
-            BOOL ok = cb(oid_str.c_str(), psUsage);
+            BOOL ok;
+            { tt::AppCall app; ok = cb(oid_str.c_str(), psUsage); }
             DWORD saved = tt_get_last_error();
             if (fn_free) fn_free(mod);
             if (!ok) tt_set_last_error(saved);

@@ -498,7 +498,8 @@ LONG common_propsheet_ui_impl(HWND hwnd, void *cb_ptr, LPARAM lparam, DWORD *pRe
     pfn_propsheetui_t cb = (pfn_propsheetui_t)cb_ptr;
 
     info.Reason = PROPSHEETUI_REASON_INIT_;
-    LONG r = cb(&info, lparam);
+    LONG r;
+    { tt::AppCall app; r = cb(&info, lparam); }
     if (r <= 0) {
         if (pResult) *pResult = (DWORD)CPSUI_CANCEL_;
         return r < 0 ? r : CPSUI_CANCEL_;
@@ -508,17 +509,17 @@ LONG common_propsheet_ui_impl(HWND hwnd, void *cb_ptr, LPARAM lparam, DWORD *pRe
     hdr.cbSize = sizeof(hdr);
     hdr.hWndParent = hwnd;
     info.Reason = PROPSHEETUI_REASON_GET_INFO_HEADER_;
-    cb(&info, (LPARAM)&hdr);
+    { tt::AppCall app; cb(&info, (LPARAM)&hdr); }
 
     SETRESULT_INFO_ sri = {};
     sri.cbSize = sizeof(sri);
     sri.hSetResult = (HANDLE)&ctx;
     sri.Result = ctx.result_set ? ctx.result : CPSUI_OK_;
     info.Reason = PROPSHEETUI_REASON_SET_RESULT_;
-    cb(&info, (LPARAM)&sri);
+    { tt::AppCall app; cb(&info, (LPARAM)&sri); }
 
     info.Reason = PROPSHEETUI_REASON_DESTROY_;
-    cb(&info, TRUE);
+    { tt::AppCall app; cb(&info, TRUE); }
 
     DWORD final_res = ctx.result_set ? ctx.result : (info.Result ? (DWORD)info.Result : (DWORD)CPSUI_OK_);
     if (pResult) *pResult = final_res;

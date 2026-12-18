@@ -1434,13 +1434,13 @@ LONG do_ocx_reg(HANDLE hmod, bool do_reg, const ustr &flags, const ustr &param)
     if (call_reg) {
         reg_fn_t fn = (reg_fn_t)get_proc(hmod, do_reg ? "DllRegisterServer" : "DllUnregisterServer");
         if (!fn) return HR_E_FAIL;
-        hr = fn();
+        { tt::AppCall app; hr = fn(); }
         if (hr < 0) return hr;
     }
     if (call_inst) {
         inst_fn_t fn = (inst_fn_t)get_proc(hmod, "DllInstall");
         if (!fn) return HR_E_FAIL;
-        hr = fn(do_reg ? TRUE : FALSE, param.empty() ? nullptr : wc(param));
+        { tt::AppCall app; hr = fn(do_reg ? TRUE : FALSE, param.empty() ? nullptr : wc(param)); }
     }
     return hr;
 }

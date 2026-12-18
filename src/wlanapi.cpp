@@ -1228,7 +1228,7 @@ void dispatch_wlan_event(DWORD src, DWORD code, const GUID &guid, const void *da
             }
         }
         if (!cb) continue;
-        cb(&nd, ctx);
+        { tt::AppCall app; cb(&nd, ctx); }
         tt::ScopedLock l(st.lock);
         if (t.idx < st.handles.size() && st.handles[t.idx].gen == t.gen) {
             auto &v = st.handles[t.idx].active_cbs;

@@ -4441,7 +4441,7 @@ public:
             fire = true;
         }
         pthread_mutex_unlock(&mu_);
-        if (fire && cb) cb(static_cast<IImgCtx_m *>(this), priv);
+        if (fire && cb) { tt::AppCall app; cb(static_cast<IImgCtx_m *>(this), priv); }
         return S_OK;
     }
     HRESULT WINAPI SelectChanges(ULONG ulChgOn, ULONG ulChgOff, BOOL fSignal) override
@@ -4457,7 +4457,7 @@ public:
             fire = true;
         }
         pthread_mutex_unlock(&mu_);
-        if (fire && cb) cb(static_cast<IImgCtx_m *>(this), priv);
+        if (fire && cb) { tt::AppCall app; cb(static_cast<IImgCtx_m *>(this), priv); }
         return S_OK;
     }
     HRESULT WINAPI SetCallback(PFNIMGCTXCALLBACK_m pfn, void *pvPrivateData) override
