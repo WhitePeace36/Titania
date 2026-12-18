@@ -1157,6 +1157,16 @@ bool tt_pipe_get_attr(tt_object *o, DWORD attr_type, const std::string &name,
 
 /* ================================================================== server */
 
+static unsigned pipe_dbg_trace_n;
+static inline bool pipe_dbg_budget(void)
+{
+    if (!__builtin_expect(tt_debug >= 2, 0)) return false;
+    extern bool tt_trace_budget(unsigned *n, const char *what);
+    int se = errno;
+    bool ok = tt_trace_budget(&pipe_dbg_trace_n, "named pipe");
+    errno = se;
+    return ok;
+}
 static WINAPI HANDLE tt_CreateNamedPipeW(const WCHAR *wname, DWORD open_mode, DWORD pipe_mode, DWORD max_inst, DWORD out_size, DWORD in_size, DWORD timeout, void *sa)
 {
     DWORD access = open_mode & 3;
@@ -1164,11 +1174,11 @@ static WINAPI HANDLE tt_CreateNamedPipeW(const WCHAR *wname, DWORD open_mode, DW
         tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE;
     }
     if (!wname || !*wname) {
-        if (__builtin_expect(tt_debug >= 2, 0)) { int se = errno; TT_TRACE("CreateNamedPipeW(empty/NULL) -> err=%u\n", (unsigned)ERROR_PATH_NOT_FOUND); errno = se; }
+        if (pipe_dbg_budget()) { int se = errno; TT_TRACE("CreateNamedPipeW(empty/NULL) -> err=%u\n", (unsigned)ERROR_PATH_NOT_FOUND); errno = se; }
         tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE;
     }
     if (DWORD e = tt_sa_check(sa)) {
-        if (__builtin_expect(tt_debug >= 2, 0)) { int se = errno; TT_TRACE("CreateNamedPipeW bad sa -> err=%u\n", (unsigned)e); errno = se; }
+        if (pipe_dbg_budget()) { int se = errno; TT_TRACE("CreateNamedPipeW bad sa -> err=%u\n", (unsigned)e); errno = se; }
         tt_set_last_error(e); return INVALID_HANDLE_VALUE;
     }
     tt::U8 u(wname);
@@ -1176,12 +1186,12 @@ static WINAPI HANDLE tt_CreateNamedPipeW(const WCHAR *wname, DWORD open_mode, DW
     if (!name || !*name) {
         DWORD ne = (!name && u.c_str() && dev_prefix(u) && u.c_str()[4])
                  ? ERROR_FILE_NOT_FOUND : ERROR_INVALID_NAME_;
-        if (__builtin_expect(tt_debug >= 2, 0)) { int se = errno; TT_TRACE("CreateNamedPipeW('%s') bad name -> err=%u\n", u.c_str() ? u.c_str() : "", (unsigned)ne); errno = se; }
+        if (pipe_dbg_budget()) { int se = errno; TT_TRACE("CreateNamedPipeW('%s') bad name -> err=%u\n", u.c_str() ? u.c_str() : "", (unsigned)ne); errno = se; }
         tt_set_last_error(ne); return INVALID_HANDLE_VALUE;
     }
     ns *n = ns_open_guarded(pipe_base(name), true);
     if (!n) {
-        if (__builtin_expect(tt_debug >= 2, 0))
+        if (pipe_dbg_budget())
             TT_TRACE("CreateNamedPipeW('%s') ns_open failed errno=%d -> err=1450\n", name, errno);
         tt_set_last_error(1450 /* ERROR_NO_SYSTEM_RESOURCES */);
         return INVALID_HANDLE_VALUE;
@@ -1223,7 +1233,7 @@ static WINAPI HANDLE tt_CreateNamedPipeW(const WCHAR *wname, DWORD open_mode, DW
         }
     }
     if (err) {
-        if (__builtin_expect(tt_debug >= 2, 0))
+        if (pipe_dbg_budget())
             TT_TRACE("CreateNamedPipeW('%s') failed err=%u errno=%d inst=%d ls=%d live=%d slot=%d\n",
                      name, (unsigned)err, saved_errno, inst, ls, live, slot);
         if (inst >= 0) close(inst);
@@ -1267,7 +1277,7 @@ static WINAPI HANDLE tt_CreateNamedPipeW(const WCHAR *wname, DWORD open_mode, DW
         return INVALID_HANDLE_VALUE;
     }
     if (sa && tt_sa_inherit(sa)) tt_handle_set_flags(h, 1, 1);
-    if (__builtin_expect(tt_debug >= 2, 0)) {
+    if (pipe_dbg_budget()) {
         int se = errno;
         TT_TRACE("CreateNamedPipeW('%s' om=%#x pm=%#x max=%u) -> %p (slot=%d)\n", name, (unsigned)open_mode, (unsigned)pipe_mode, (unsigned)max_inst, h, slot);
         errno = se;
@@ -1324,10 +1334,12 @@ static WINAPI BOOL tt_ConnectNamedPipe(HANDLE h, void *ov)
         if (__builtin_expect(tt_debug >= 2, 0)) {
             DWORD se_err = tt_get_last_error();
             int se = errno;
-            if (!r && se_err != ERROR_IO_PENDING)
-                TT_TRACE("ConnectNamedPipe(%p '%s' ov=%p) -> FALSE err=%u\n", h, p ? p->name.c_str() : "?", ov, (unsigned)se_err);
-            else if (r)
-                TT_TRACE("ConnectNamedPipe(%p '%s' ov=%p) -> TRUE\n", h, p ? p->name.c_str() : "?", ov);
+            if ((!r && se_err != ERROR_IO_PENDING) || r) {
+                if (pipe_dbg_budget()) {
+                    if (!r) TT_TRACE("ConnectNamedPipe(%p '%s' ov=%p) -> FALSE err=%u\n", h, p ? p->name.c_str() : "?", ov, (unsigned)se_err);
+                    else TT_TRACE("ConnectNamedPipe(%p '%s' ov=%p) -> TRUE\n", h, p ? p->name.c_str() : "?", ov);
+                }
+            }
             errno = se;
             tt_set_last_error(se_err);
         }
@@ -1488,7 +1500,7 @@ HANDLE tt_pipe_open_client(const char *name, DWORD access, DWORD flags)
     for (int attempt = 0; attempt < 50; attempt++) {
         n = ns_open_guarded(base, false);
         if (!n) {
-            if (__builtin_expect(tt_debug >= 2, 0)) { int se = errno; TT_TRACE("pipe_open_client('%s' acc=%#x) ns_open missing -> err=%u\n", name, (unsigned)access, (unsigned)ERROR_FILE_NOT_FOUND); errno = se; }
+            if (pipe_dbg_budget()) { int se = errno; TT_TRACE("pipe_open_client('%s' acc=%#x) ns_open missing -> err=%u\n", name, (unsigned)access, (unsigned)ERROR_FILE_NOT_FOUND); errno = se; }
             err = ERROR_FILE_NOT_FOUND;
             break;
         }
@@ -1551,7 +1563,7 @@ HANDLE tt_pipe_open_client(const char *name, DWORD access, DWORD flags)
     }
     if (err || !n) {
         if (!err) err = ERROR_PIPE_BUSY_;
-        if (__builtin_expect(tt_debug >= 2, 0)) { int se = errno; TT_TRACE("pipe_open_client('%s' acc=%#x) failed err=%u live=%d slot=%d\n", name, (unsigned)access, (unsigned)err, live, slot); errno = se; }
+        if (pipe_dbg_budget()) { int se = errno; TT_TRACE("pipe_open_client('%s' acc=%#x) failed err=%u live=%d slot=%d\n", name, (unsigned)access, (unsigned)err, live, slot); errno = se; }
         tt_object_release(o); if (n) ns_release(n); tt_set_last_error(err); return INVALID_HANDLE_VALUE;
     }
     int fl = fcntl(s, F_GETFL);
@@ -1570,7 +1582,7 @@ HANDLE tt_pipe_open_client(const char *name, DWORD access, DWORD flags)
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return INVALID_HANDLE_VALUE;
     }
-    if (__builtin_expect(tt_debug >= 2, 0)) { int se = errno; TT_TRACE("pipe_open_client('%s' acc=%#x flags=%#x) -> %p (slot=%d)\n", name, (unsigned)access, (unsigned)flags, h, slot); errno = se; }
+    if (pipe_dbg_budget()) { int se = errno; TT_TRACE("pipe_open_client('%s' acc=%#x flags=%#x) -> %p (slot=%d)\n", name, (unsigned)access, (unsigned)flags, h, slot); errno = se; }
     tt_set_last_error(0);
     return h;
 }
@@ -1582,12 +1594,12 @@ static WINAPI BOOL tt_WaitNamedPipeW(const WCHAR *wname, DWORD timeout)
     tt::U8 u(wname);
     const char *name = u.c_str() ? strip_prefix(u) : NULL;
     if (!name) {
-        if (__builtin_expect(tt_debug >= 2, 0)) { int se = errno; TT_TRACE("WaitNamedPipeW('%s' to=%u) bad name -> err=161\n", u.c_str() ? u.c_str() : "", (unsigned)timeout); errno = se; }
+        if (pipe_dbg_budget()) { int se = errno; TT_TRACE("WaitNamedPipeW('%s' to=%u) bad name -> err=161\n", u.c_str() ? u.c_str() : "", (unsigned)timeout); errno = se; }
         tt_set_last_error(161 /* ERROR_BAD_PATHNAME */); return FALSE;
     }
     ns *n = ns_open_guarded(pipe_base(name), false);
     if (!n) {
-        if (__builtin_expect(tt_debug >= 2, 0)) { int se = errno; TT_TRACE("WaitNamedPipeW('%s' to=%u) missing -> err=%u\n", name, (unsigned)timeout, (unsigned)ERROR_FILE_NOT_FOUND); errno = se; }
+        if (pipe_dbg_budget()) { int se = errno; TT_TRACE("WaitNamedPipeW('%s' to=%u) missing -> err=%u\n", name, (unsigned)timeout, (unsigned)ERROR_FILE_NOT_FOUND); errno = se; }
         tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE;
     }
     uint64_t start = tt_monotonic_100ns();
@@ -1609,7 +1621,7 @@ static WINAPI BOOL tt_WaitNamedPipeW(const WCHAR *wname, DWORD timeout)
         syscall(SYS_futex, &n->pg->seq, FUTEX_WAIT, seq, &ts, NULL, 0);
     }
     ns_release(n);
-    if (__builtin_expect(tt_debug >= 2, 0)) {
+    if (pipe_dbg_budget()) {
         DWORD se_err = tt_get_last_error();
         int se = errno;
         if (ok) TT_TRACE("WaitNamedPipeW('%s' to=%u) -> TRUE\n", name, (unsigned)timeout);
@@ -1639,7 +1651,7 @@ BOOL tt_pipe_io(HANDLE h, tt_object *o, void *buf, DWORD n, DWORD *done, void *o
         if (__builtin_expect(tt_debug >= 2, 0)) {
             DWORD se_err = tt_get_last_error();
             int se = errno;
-            if (se_err != ERROR_IO_PENDING && se_err != ERROR_MORE_DATA)
+            if (se_err != ERROR_IO_PENDING && se_err != ERROR_MORE_DATA && pipe_dbg_budget())
                 TT_TRACE("pipe_io(%p '%s' %s n=%u ov=%p) failed err=%u\n", h, p ? p->name.c_str() : "?", write ? "W" : "R", (unsigned)n, ovp, (unsigned)se_err);
             errno = se;
             tt_set_last_error(se_err);
@@ -2051,7 +2063,7 @@ static WINAPI BOOL tt_TransactNamedPipe(HANDLE h, void *in, DWORD in_len, void *
         if (__builtin_expect(tt_debug >= 2, 0)) {
             DWORD se_err = tt_get_last_error();
             int se = errno;
-            if (se_err != ERROR_IO_PENDING && se_err != ERROR_MORE_DATA)
+            if (se_err != ERROR_IO_PENDING && se_err != ERROR_MORE_DATA && pipe_dbg_budget())
                 TT_TRACE("TransactNamedPipe(%p '%s' in=%u out=%u ov=%p) failed err=%u\n", h, p ? p->name.c_str() : "?", (unsigned)in_len, (unsigned)out_len, ov, (unsigned)se_err);
             errno = se;
             tt_set_last_error(se_err);

@@ -8,6 +8,7 @@
 #include <vector>
 #include <new>
 extern "C" void tt_com_safe_release(void *);
+bool tt_trace_budget(unsigned *n, const char *what);   /* process.cpp */
 
 namespace {
 tt_winrt_class *classes;
@@ -113,8 +114,10 @@ static HRESULT ro_get_activation_factory(HSTRING cls, const GUID *iid, void **ou
         tt_winrt_class *c = find_class(cls);
         if (!c) {
             if (tt_debug) {
+                static unsigned winrt_unreg_n;
                 tt::U8 n(tt_hstring_buffer(cls, nullptr));
-                tt_log("RoGetActivationFactory(%s): not a builtin runtime class\n", n.c_str());
+                if (tt_trace_budget(&winrt_unreg_n, "RoGetActivationFactory"))
+                    tt_log("RoGetActivationFactory(%s): not a builtin runtime class\n", n.c_str());
                 tt_diag_note_fail_slow("winrt", n.c_str(), (uint32_t)REGDB_E_CLASSNOTREG_, caller);
             }
             return REGDB_E_CLASSNOTREG_;
@@ -323,7 +326,13 @@ BOOL originate(HRESULT hr, const WCHAR *msg, uint32_t len, tt::IUnknown *languag
     else e->restricted = e->desc;
     if (language) { language->AddRef(); e->language = language; }
     /* logged before the reference is dropped (bug: it read the object after its Release) */
-    if (tt_debug) { tt::U8 m((const WCHAR *)e->restricted.c_str()); tt_log("RoOriginateError(%#x): %s\n", (unsigned)hr, m.c_str()); }
+    if (tt_debug) {
+        static unsigned winrt_orig_n;
+        if (tt_trace_budget(&winrt_orig_n, "RoOriginateError")) {
+            tt::U8 m((const WCHAR *)e->restricted.c_str());
+            tt_log("RoOriginateError(%#x): %s\n", (unsigned)hr, m.c_str());
+        }
+    }
     set_error_slot(static_cast<IErrorInfo_ *>(e));
     e->Release();
     return TRUE;

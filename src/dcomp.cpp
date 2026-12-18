@@ -452,15 +452,10 @@ bool dcomp_copy_in(void *dst, const void *src, size_t n)
 {
     if (!n) return true;
     if (!src) return false;
-    struct iovec l = { dst, n }, r = { (void *)src, n };
-    ssize_t got = process_vm_readv(getpid(), &l, 1, &r, 1, 0);
-    if (got == (ssize_t)n) return true;
-    if (got < 0 && (errno == ENOSYS || errno == EPERM)) {
-        if (!tt_mem_readable(src, n)) return false;
-        memcpy(dst, src, n);
-        return true;
-    }
-    return false;
+    NTSTATUS pst = 0;
+    if (!tt_probe_read_range(src, n, &pst)) return false;
+    memcpy(dst, src, n);
+    return true;
 }
 template <class T> inline bool dcomp_read(const T *p, T *out) { return dcomp_copy_in(out, p, sizeof(T)); }
 template <class T> inline bool dcomp_read_ref(const T &r, T *out) { return dcomp_read(dcomp_ref_ptr(r), out); }
@@ -1174,10 +1169,12 @@ struct DeviceV1 final : IDCompDevice1 {
 HRESULT core_qi(Core *c, const GUID &iid, void **out)
 {
     if (!out) return E_POINTER;
+    GUID gid;
+    if (!dcomp_read_ref(iid, &gid)) { *out = NULL; return E_POINTER; }
     void *r = NULL;
-    if (iid == IID_IUnknown || iid == IID_IDCompositionDesktopDevice || iid == IID_IDCompositionDevice2) r = c->desktop;
-    else if (iid == IID_IDCompositionDevice3) r = c->v3;
-    else if (iid == IID_IDCompositionDevice) r = c->v1;
+    if (gid == IID_IUnknown || gid == IID_IDCompositionDesktopDevice || gid == IID_IDCompositionDevice2) r = c->desktop;
+    else if (gid == IID_IDCompositionDevice3) r = c->v3;
+    else if (gid == IID_IDCompositionDevice) r = c->v1;
     if (!r) { *out = NULL; return E_NOINTERFACE; }   /* IDCompositionDevice4 and later: not offered */
     __atomic_add_fetch(&c->refs, 1, __ATOMIC_ACQ_REL);
     *out = r;

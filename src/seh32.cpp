@@ -577,11 +577,8 @@ static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *
             tt_log("  regs: eax=%#x ecx=%#x edx=%#x ebx=%#x esp=%#x ebp=%#x esi=%#x edi=%#x\n",
                    (unsigned)ctx->Eax, (unsigned)ctx->Ecx, (unsigned)ctx->Edx, (unsigned)ctx->Ebx,
                    (unsigned)ctx->Esp, (unsigned)ctx->Ebp, (unsigned)ctx->Esi, (unsigned)ctx->Edi);
-            size_t spw[8] = {}; int nsp = 0;
-            for (int i = 0; i < 8; i++) {
-                uintptr_t a = (uintptr_t)ctx->Esp + (uintptr_t)i * 4;
-                if (a >= (uintptr_t)ctx->Esp && tt_seh_safe_read(a, &spw[i], sizeof spw[i])) nsp = i + 1; else break;
-            }
+            size_t spw[8] = {};
+            int nsp = (int)(tt_seh_safe_read_partial((uintptr_t)ctx->Esp, spw, sizeof spw) / sizeof spw[0]);
             if (nsp > 0) {
                 char sl[512]; int slen = snprintf(sl, sizeof sl, "  [esp]:");
                 for (int i = 0; i < nsp && slen < (int)sizeof sl - 64; i++) {
@@ -591,13 +588,8 @@ static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *
                 }
                 tt_log("%s\n", sl);
                 uintptr_t code_at = (uintptr_t)rec->ExceptionAddress ? (uintptr_t)rec->ExceptionAddress : (spw[0] >= 16 ? spw[0] - 16 : 0);
-                size_t cw[4] = {};
-                if (code_at && tt_seh_safe_read(code_at, &cw[0], sizeof cw[0])) {
-                    for (int i = 1; i < 4; i++) {
-                        uintptr_t ca = code_at + (uintptr_t)i * 4;
-                        if (ca >= code_at) tt_seh_safe_read(ca, &cw[i], sizeof cw[i]);
-                    }
-                    uint8_t cb[16]; memcpy(cb, cw, sizeof cb);
+                uint8_t cb[16] = {};
+                if (code_at && tt_seh_safe_read_partial(code_at, cb, sizeof cb) >= 4) {
                     tt_log("  code@%#lx: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
                            (unsigned long)code_at, cb[0], cb[1], cb[2], cb[3], cb[4], cb[5], cb[6], cb[7],
                            cb[8], cb[9], cb[10], cb[11], cb[12], cb[13], cb[14], cb[15]);
@@ -1277,8 +1269,7 @@ static void log_host_fault32(int sig, const siginfo_t *si, uintptr_t pc, const c
 static bool de_is_overflow32(const CONTEXT *c)
 {
     uint8_t b[15] = {};
-    size_t n = 0;
-    while (n < sizeof b && tt_seh_safe_read((uintptr_t)c->Eip + n, &b[n], 1)) n++;
+    size_t n = tt_seh_safe_read_partial((uintptr_t)c->Eip, b, sizeof b);
     size_t i = 0;
     bool op16 = false, addr16 = false, seg_fsgs = false;
     while (i < n) {
@@ -1637,8 +1628,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         crash32_write_log(buf, p);
         /* the code and the stack may be unreadable (an execute fault, a broken esp): fault-safe reads, 0 for what is not */
         size_t c[2] = {}, w[16] = {};
-        tt_seh_safe_read((uintptr_t)pc, &c[0], sizeof c[0]);
-        if ((uintptr_t)pc + 4 > (uintptr_t)pc) tt_seh_safe_read((uintptr_t)pc + 4, &c[1], sizeof c[1]);
+        tt_seh_safe_read_partial((uintptr_t)pc, c, sizeof c);
         const uint8_t *code = (const uint8_t *)c;
         p = crash32_prefix(buf, sizeof buf);
         p = crash32_str(buf, sizeof buf, p, "  eax "); p = crash32_hex8(buf, sizeof buf, p, (uint32_t)g[REG_EAX]);
@@ -1652,10 +1642,10 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         for (int i = 0; i < 8; i++) { p = crash32_str(buf, sizeof buf, p, " "); p = crash32_hex2(buf, sizeof buf, p, code[i]); }
         p = crash32_str(buf, sizeof buf, p, "\n");
         crash32_write_log(buf, p);
-        for (int k = 0; k < 64; k++) {   /* host (Titania) code addresses on the stack, lock-free via _dl_find_object */
-            uintptr_t sa = esp + (uintptr_t)k * 4;
-            size_t v;
-            if (sa < esp || !tt_seh_safe_read(sa, &v, sizeof v)) break;
+        size_t stk[64];
+        size_t nstk = tt_seh_safe_read_partial(esp, stk, sizeof stk) / sizeof stk[0];
+        for (size_t k = 0; k < nstk; k++) {   /* host (Titania) code addresses on the stack, lock-free via _dl_find_object */
+            size_t v = stk[k];
             if (k < 16) w[k] = v;
             struct dl_find_object o;
             if (v >= 0x10000 && _dl_find_object((void *)v, &o) == 0 && o.dlfo_link_map &&

@@ -812,7 +812,12 @@ static void dispatch_presents(const std::vector<pending_present> &jobs)
             tt_xembed_present(j.hwnd, j.px, j.w, j.h, j.pitch, dmg);
             continue;
         }
-        if (tt_debug > 1 && dmg) TT_TRACE("present %p %dx%d dirty %ld,%ld-%ld,%ld\n", j.hwnd, j.w, j.h, (long)dmg->left, (long)dmg->top, (long)dmg->right, (long)dmg->bottom);
+        if (tt_debug > 1 && dmg) {
+            extern bool tt_trace_budget(unsigned *n, const char *what);
+            static unsigned present_n;
+            if (tt_trace_budget(&present_n, "GDI present"))
+                TT_TRACE("present %p %dx%d dirty %ld,%ld-%ld,%ld\n", j.hwnd, j.w, j.h, (long)dmg->left, (long)dmg->top, (long)dmg->right, (long)dmg->bottom);
+        }
         tt_wl_present_surface(j.wl, j.px, j.w, j.h, j.pitch, dmg, j.seq);
     }
 }

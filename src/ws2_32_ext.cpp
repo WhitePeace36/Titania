@@ -797,7 +797,11 @@ static WINAPI int tt_WSAAsyncSelect(SOCKET h, HWND hwnd, UINT msg, LONG mask)
     __atomic_store_n(&s->mask, mask, __ATOMIC_RELAXED); __atomic_store_n(&s->enabled, (LONG)WS_FD_ALL_EVENTS, __ATOMIC_RELAXED);
     __atomic_store_n(&s->recorded, (LONG)0, __ATOMIC_RELAXED); __atomic_store_n(&s->quiet, false, __ATOMIC_RELAXED);
     s->nonblock = true;
-    if (tt_debug > 1) TT_TRACE("WSAAsyncSelect(%p fd %d, hwnd %p, msg %#x, mask %#x) state %d\n", (void *)h, r.fd, (void *)hwnd, msg, (unsigned)mask, s->state);
+    if (tt_debug > 1) {
+        static unsigned async_sel_n;
+        if (tt_trace_budget(&async_sel_n, "WSAAsyncSelect"))
+            TT_TRACE("WSAAsyncSelect(%p fd %d, hwnd %p, msg %#x, mask %#x) state %d\n", (void *)h, r.fd, (void *)hwnd, msg, (unsigned)mask, s->state);
+    }
     if (s->hwnd && s->type == SOCK_STREAM && s->state == ST_CONNECTED && (s->rd_eof || s->dead)) {
         /* the connection ended before: FD_CLOSE again (after FD_READ for data still unread); epoll
          * no longer reports the hang-up */
@@ -824,7 +828,11 @@ static WINAPI int tt_WSAEnumNetworkEvents(SOCKET h, HANDLE ev, WSANETWORKEVENTS_
     pthread_mutex_lock(&r.s->m);
     if (r.s->deferred_reenable) flush_deferred_locked(r.s);
     LONG got = r.s->ev ? r.s->recorded & r.s->mask : 0;   /* recorded events outside the mask stay for a later selection */
-    if (tt_debug > 1 && got) TT_TRACE("WSAEnumNetworkEvents(%p) -> %#x\n", (void *)h, (unsigned)got);
+    if (tt_debug > 1 && got) {
+        static unsigned enum_ne_n;
+        if (tt_trace_budget(&enum_ne_n, "WSAEnumNetworkEvents"))
+            TT_TRACE("WSAEnumNetworkEvents(%p) -> %#x\n", (void *)h, (unsigned)got);
+    }
     for (int i = 0; i < 10; i++) if ((got >> i) & 1) errs[i] = r.s->errs[i];
     __atomic_store_n(&r.s->recorded, r.s->recorded & ~got, __ATOMIC_RELAXED);
     if (ev && reset_ev) reset_ev(ev);   /* under the lock: a new event cannot slip between */

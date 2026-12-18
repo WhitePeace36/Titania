@@ -175,12 +175,14 @@ static EXCEPTION_DISPOSITION seh_handler(EXCEPTION_RECORD *rec, seh_frame *f, CO
 #if __GNUC__ >= 12
 #pragma GCC diagnostic pop
 #endif
-    if (tt_debug > 1) TT_TRACE("except_handler3: code %#x frame %p trylevel %d\n", rec->ExceptionCode, (void *)f, f->trylevel);
+    extern bool tt_trace_budget(unsigned *n, const char *what);
+    static unsigned eh3_trace_n;
+    if (tt_debug > 1 && tt_trace_budget(&eh3_trace_n, "except_handler3")) TT_TRACE("except_handler3: code %#x frame %p trylevel %d\n", rec->ExceptionCode, (void *)f, f->trylevel);
     for (int level = f->trylevel; level != top; level = table[level].prev) {
         const scope_entry *e = &table[level];
         if (!e->filter) continue;   /* a __finally */
         LONG r = (LONG)call_ebp_func(e->filter, frame_ebp(f));
-        if (tt_debug > 1) TT_TRACE("except_handler3: level %d filter %p -> %d\n", level, e->filter, (int)r);
+        if (tt_debug > 1 && tt_trace_budget(&eh3_trace_n, "except_handler3")) TT_TRACE("except_handler3: level %d filter %p -> %d\n", level, e->filter, (int)r);
         if (r < 0) return ExceptionContinueExecution;   /* EXCEPTION_CONTINUE_EXECUTION */
         if (r > 0) {                                    /* EXCEPTION_EXECUTE_HANDLER */
             if (eh4) tt_cxx_destroy_thrown(rec);

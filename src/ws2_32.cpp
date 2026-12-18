@@ -15,6 +15,7 @@
 #include "ws2_32_internal.h"
 #include "nt_io.h"
 #include <unordered_map>
+bool tt_trace_budget(unsigned *n, const char *what);   /* process.cpp */
 __thread int tt_ws2::wsa_error;
 int tt_ws2::wsa_started;
 
@@ -22,8 +23,11 @@ void tt_ws2::set_wsa(int e)
 {
     wsa_error = e; tt_set_last_error((DWORD)e);
     /* TITANIA_DEBUG=2: the errors a program sees (3: also "would block", "pending", and "already", the normal non-blocking answers) */
-    if (__builtin_expect(tt_debug >= 2, 0) && e && (tt_debug >= 3 || (e != WSAEWOULDBLOCK && e != WSA_IO_PENDING && e != WSAEALREADY)))
-        tt_log("winsock: WSAGetLastError = %d\n", e);
+    if (__builtin_expect(tt_debug >= 2, 0) && e && (tt_debug >= 3 || (e != WSAEWOULDBLOCK && e != WSA_IO_PENDING && e != WSAEALREADY))) {
+        static unsigned wsa_err_n;
+        if (tt_trace_budget(&wsa_err_n, "winsock WSAGetLastError"))
+            tt_log("winsock: WSAGetLastError = %d\n", e);
+    }
 }
 
 int tt_ws2::errno_to_wsa(int e)
@@ -1532,7 +1536,11 @@ static void process(tt_sock *s, uint32_t e, std::vector<done_op> &out, std::vect
     if (fire & WS_FD_WRITE) s->errs[1] = 0;
     if (fire & WS_FD_READ) s->errs[0] = 0;
     if (selected(s)) {
-        if (tt_debug > 1) TT_TRACE("socket fd %d: epoll %#x fire %#x mask %#x enabled %#x\n", fd, e, (unsigned)fire, (unsigned)s->mask, (unsigned)s->enabled);
+        if (tt_debug > 1) {
+            static unsigned epoll_n;
+            if (tt_trace_budget(&epoll_n, "winsock epoll"))
+                TT_TRACE("socket fd %d: epoll %#x fire %#x mask %#x enabled %#x\n", fd, e, (unsigned)fire, (unsigned)s->mask, (unsigned)s->enabled);
+        }
         if (!post_events(s, fire) && !was_connecting && !s->dead && s->o->u.file.fd == fd) {   /* readiness the app has not consumed yet (unread data, a hangup): stop listening until it acts */
             uint32_t sel_want = selected_want_locked(s);
             uint32_t qe = (s->eof_empty || peek_eagain) ? e & ~(uint32_t)(EPOLLIN | EPOLLRDHUP) : e;   /* (an EOF read to the end or drained peek is no longer watched) */
@@ -1609,8 +1617,11 @@ void tt_ws2::finish(sock_op *op, DWORD status, bool sync)
     /* Clear accept_pending / accept_listener before waking caller so immediate reuse cannot race. */
     release_op_acc(op);
     DWORD bytes = (DWORD)op->done;
-    if (__builtin_expect(tt_debug >= 2, 0) && op->kind == OP_RECV)
-        tt_log("WSARecv(fd %d, ov %p) completed: status %#x, %u bytes\n", op->owner ? op->owner->u.file.fd : -1, (void *)op->ov, (unsigned)status, (unsigned)bytes);
+    if (__builtin_expect(tt_debug >= 2, 0) && op->kind == OP_RECV) {
+        static unsigned recv_done_n;
+        if (tt_trace_budget(&recv_done_n, "WSARecv completion"))
+            tt_log("WSARecv(fd %d, ov %p) completed: status %#x, %u bytes\n", op->owner ? op->owner->u.file.fd : -1, (void *)op->ov, (unsigned)status, (unsigned)bytes);
+    }
     if (op->cb && op->thread) {
         tt_ov_store(op->ov, status, bytes);
         tt_ov_wake_if_needed(op->ov);
@@ -1645,8 +1656,11 @@ void tt_ws2::set_bufs(sock_op *op, const WSABUF *b, DWORD n)
 }
 static void finish_inline(tt_object *owner, WSAOV *ov, ws_cb cb, DWORD status, DWORD bytes, bool cb_ex = false)
 {
-    if (__builtin_expect(tt_debug >= 2, 0))   /* (a WSASend or WSARecv that did not have to wait) */
-        tt_log("winsock: overlapped I/O (ov %p) completed at once: status %#x, %u bytes\n", (void *)ov, (unsigned)status, (unsigned)bytes);
+    if (__builtin_expect(tt_debug >= 2, 0)) {   /* (a WSASend or WSARecv that did not have to wait) */
+        static unsigned inline_io_n;
+        if (tt_trace_budget(&inline_io_n, "winsock inline I/O"))
+            tt_log("winsock: overlapped I/O (ov %p) completed at once: status %#x, %u bytes\n", (void *)ov, (unsigned)status, (unsigned)bytes);
+    }
     if (cb) {
         tt_object *th = tt_current()->handle_obj;
         if (th) {

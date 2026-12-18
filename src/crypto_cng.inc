@@ -527,8 +527,13 @@ static NTSTATUS_ open_alg(void **out, const WCHAR *id, const WCHAR *impl, ULONG 
 static WINAPI NTSTATUS_ tt_BCryptOpenAlgorithmProvider(void **out, const WCHAR *id, const WCHAR *impl, ULONG flags)
 {
     NTSTATUS_ st = open_alg(out, id, impl, flags);
-    if (tt_debug) TT_TRACE("BCryptOpenAlgorithmProvider(%s, flags %#x) -> %#x\n",
-                           (id && tt_safe_cwcsnlen(id, 256, nullptr)) ? wstr8(id).c_str() : "<bad>", flags, (unsigned)st);
+    if (tt_debug) {
+        extern bool tt_trace_budget(unsigned *n, const char *what);
+        static unsigned bc_open_n;
+        if (tt_trace_budget(&bc_open_n, "BCryptOpenAlgorithmProvider"))
+            TT_TRACE("BCryptOpenAlgorithmProvider(%s, flags %#x) -> %#x\n",
+                     (id && tt_safe_cwcsnlen(id, 256, nullptr)) ? wstr8(id).c_str() : "<bad>", flags, (unsigned)st);
+    }
     return st;
 }
 /* closing drops the handle's reference: keys made from the provider keep it alive */

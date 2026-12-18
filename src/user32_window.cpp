@@ -3,6 +3,7 @@
 #include <unordered_set>
 extern "C" void tt_clear_real_class(HWND);
 bool tt_menu_valid(HMENU h);                    /* menu.cpp */
+bool tt_trace_budget(unsigned *n, const char *what); /* process.cpp */
 extern DWORD g_proc_default_layout;            /* user32_ui_ext.cpp: SetProcessDefaultLayout */
 #include "nls.h"
 
@@ -430,7 +431,14 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
         if (pid_t pp = tt_xwin_owner(parent, NULL)) xwatch_parent(pp);   /* its process may end without destroying it */
         embed_sync(w);
     }
-    TT_TRACE("CreateWindow %p class=%s style=%#x %dx%d\n", w->hwnd, tt_w2u(cls->name, -1), style, cx, cy);
+    if (tt_debug) {
+        static unsigned cw_traces;
+        if (tt_trace_budget(&cw_traces, "CreateWindow")) {
+            char *cn = tt_w2u(cls->name, -1);
+            TT_TRACE("CreateWindow %p class=%s style=%#x %dx%d\n", w->hwnd, cn ? cn : "", style, cx, cy);
+            free(cn);
+        }
+    }
     if (style & WS_VISIBLE) { w->style &= ~WS_VISIBLE; tt_ShowWindow(w->hwnd, w->minimized ? SW_SHOWMINIMIZED : (style & WS_MAXIMIZE) ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL); }
     else if (w->wl && w->visible && !w->wl_parked) {
         /* Shown during WM_CREATE before w->wl existed: sync fullscreen/maximized state and map once. */
@@ -878,7 +886,11 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
         if (pp && (__atomic_fetch_and(&pp->WindowFlags, ~1u, __ATOMIC_ACQ_REL) & 1u /* STARTF_USESHOWWINDOW */))
             cmd = (int)__atomic_load_n(&pp->ShowWindowFlags, __ATOMIC_ACQUIRE);
     }
-    if (tt_debug > 1) TT_TRACE("ShowWindow(%p, %d) style %#x ex %#x %ldx%ld\n", h, cmd, w->style, w->exstyle, (long)(w->rect.right - w->rect.left), (long)(w->rect.bottom - w->rect.top));
+    if (tt_debug > 1) {
+        static unsigned sw_traces;
+        if (tt_trace_budget(&sw_traces, "ShowWindow"))
+            TT_TRACE("ShowWindow(%p, %d) style %#x ex %#x %ldx%ld\n", h, cmd, w->style, w->exstyle, (long)(w->rect.right - w->rect.left), (long)(w->rect.bottom - w->rect.top));
+    }
     if (hooked(WH_CBT_) && (cmd == SW_SHOWMINIMIZED || cmd == SW_SHOWMAXIMIZED || cmd == SW_MINIMIZE || cmd == 7 /* SW_SHOWMINNOACTIVE */ || cmd == 11 /* SW_FORCEMINIMIZE */
         || ((w->minimized || w->maximized) && (cmd == SW_RESTORE || cmd == SW_SHOWNORMAL || cmd == 10 /* SW_SHOWDEFAULT */ || cmd == 4 /* SW_SHOWNOACTIVATE */)))
         && (call_hooks(WH_CBT_, HCBT_MINMAX_, (WPARAM)h, cmd) || w->destroyed)) return w->visible ? 0x18 : FALSE;

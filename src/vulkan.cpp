@@ -4455,7 +4455,12 @@ static VkResult remote_acquire(rswap *r, VkDevice dev, uint64_t timeout, VkSemap
                 VkImportSemaphoreFdInfoKHR si = { VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR, NULL, sem, VK_SEMAPHORE_IMPORT_TEMPORARY_BIT, VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT, -1 };
                 VkResult ir = VK_ERROR_DEVICE_LOST;
                 if (r->d->import_semaphore_fd) { vk_nosuspend ns; ir = r->d->import_semaphore_fd(dev, &si); }
-                if (ir || tt_debug > 1) TT_TRACE("remote swapchain: acquire %u, semaphore import %d\n", i, ir);
+                if (ir || tt_debug > 1) {
+                    extern bool tt_trace_budget(unsigned *n, const char *what);
+                    static unsigned acq_sem_n;
+                    if (ir || tt_trace_budget(&acq_sem_n, "remote swapchain acquire"))
+                        TT_TRACE("remote swapchain: acquire %u, semaphore import %d\n", i, ir);
+                }
                 if (ir != VK_SUCCESS) {
                     tt::ScopedLock l(r->mu);
                     r->images[i].free_ = true;
@@ -4467,7 +4472,12 @@ static VkResult remote_acquire(rswap *r, VkDevice dev, uint64_t timeout, VkSemap
                 VkImportFenceFdInfoKHR fi = { VK_STRUCTURE_TYPE_IMPORT_FENCE_FD_INFO_KHR, NULL, fence, VK_FENCE_IMPORT_TEMPORARY_BIT, VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT, -1 };
                 VkResult ir = VK_ERROR_DEVICE_LOST;
                 if (r->d->import_fence_fd) { vk_nosuspend ns; ir = r->d->import_fence_fd(dev, &fi); }
-                if (ir || tt_debug > 1) TT_TRACE("remote swapchain: acquire %u, fence import %d\n", i, ir);
+                if (ir || tt_debug > 1) {
+                    extern bool tt_trace_budget(unsigned *n, const char *what);
+                    static unsigned acq_fence_n;
+                    if (ir || tt_trace_budget(&acq_fence_n, "remote swapchain acquire fence"))
+                        TT_TRACE("remote swapchain: acquire %u, fence import %d\n", i, ir);
+                }
                 if (ir != VK_SUCCESS) {
                     tt::ScopedLock l(r->mu);
                     r->images[i].free_ = true;
@@ -4497,7 +4507,12 @@ static VkResult remote_acquire(rswap *r, VkDevice dev, uint64_t timeout, VkSemap
             }
             asked = spent;
         }
-        if (tt_debug > 1) TT_TRACE("remote swapchain: acquire waits for a released image (%zu images)\n", r->images.size());
+        if (tt_debug > 1) {
+            extern bool tt_trace_budget(unsigned *n, const char *what);
+            static unsigned acq_wait_n;
+            if (tt_trace_budget(&acq_wait_n, "remote swapchain acquire wait"))
+                TT_TRACE("remote swapchain: acquire waits for a released image (%zu images)\n", r->images.size());
+        }
         if (!(r->sync ? sync_wait(r, ms) : drain(r, ms, true))) return VK_ERROR_SURFACE_LOST_KHR;
         if (r->hwnd && !tt_window_get(r->hwnd) && !tt_xwin_owner(r->hwnd, NULL)) {
             tt::ScopedLock l(r->mu);
@@ -4709,7 +4724,12 @@ static __attribute__((noinline, cold)) VkResult remote_queue_present(VkQueue q, 
                     if (m.id < r->images.size()) r->images[m.id].point = m.point;
                 }
             }
-            if (tt_debug > 1) TT_TRACE("remote swapchain: present image %u, point %llu\n", m.id, (unsigned long long)m.point);
+            if (tt_debug > 1) {
+                extern bool tt_trace_budget(unsigned *n, const char *what);
+                static unsigned pres_n;
+                if (tt_trace_budget(&pres_n, "remote swapchain present"))
+                    TT_TRACE("remote swapchain: present image %u, point %llu\n", m.id, (unsigned long long)m.point);
+            }
             if (was_lost || !tt_xp_send(r->sock, &m, sizeof m, -1)) {
                 tt::ScopedLock l(r->mu);
                 r->lost = true; pthread_cond_broadcast(&r->cv);

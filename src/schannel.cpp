@@ -2728,11 +2728,15 @@ static SECURITY_STATUS traced_initialize(SecHandle *cred, SecHandle *ctx, const 
     ULONG outcap = tout ? tout->cbBuffer : 0;
     SECURITY_STATUS st = initialize(cred, ctx, target, req, in, nctx, out, attr, expiry);
     if (tt_debug > 1) {
-        SecBuffer *ex = find(in, SECBUFFER_EXTRA);
-        ULONG extra = ex ? ex->cbBuffer : 0;
-        TT_TRACE("Schannel: ISC(%s) req %#x in %u (bufs %u) out %u/%u (%u bufs) -> %#x extra %u\n", target.c_str(), req, inlen,
-                 (in && tt_mem_readable(in, sizeof *in)) ? in->cBuffers : 0,
-                 tout ? tout->cbBuffer : 0, outcap, (out && tt_mem_readable(out, sizeof *out)) ? out->cBuffers : 0, (unsigned)st, extra);
+        extern bool tt_trace_budget(unsigned *n, const char *what);
+        static unsigned isc_n;
+        if (tt_trace_budget(&isc_n, "Schannel ISC")) {
+            SecBuffer *ex = find(in, SECBUFFER_EXTRA);
+            ULONG extra = ex ? ex->cbBuffer : 0;
+            TT_TRACE("Schannel: ISC(%s) req %#x in %u (bufs %u) out %u/%u (%u bufs) -> %#x extra %u\n", target.c_str(), req, inlen,
+                     (in && tt_mem_readable(in, sizeof *in)) ? in->cBuffers : 0,
+                     tout ? tout->cbBuffer : 0, outcap, (out && tt_mem_readable(out, sizeof *out)) ? out->cBuffers : 0, (unsigned)st, extra);
+        }
     }
     return st;
 }
@@ -2791,7 +2795,17 @@ static WINAPI SECURITY_STATUS tt_ApplyControlToken(SecHandle *h, SecBufferDesc *
              (unsigned)tok, (unsigned)t->cbBuffer);
     return SEC_E_UNSUPPORTED_FUNCTION;
 }
-static WINAPI SECURITY_STATUS tt_QueryContextAttributesW(SecHandle *h, ULONG attr, void *buf) { SECURITY_STATUS st = query_attr(h, attr, buf, true); if (tt_debug > 1) TT_TRACE("Schannel: QueryContextAttributes(%#x) -> %#x\n", attr, (unsigned)st); return st; }
+static WINAPI SECURITY_STATUS tt_QueryContextAttributesW(SecHandle *h, ULONG attr, void *buf)
+{
+    SECURITY_STATUS st = query_attr(h, attr, buf, true);
+    if (tt_debug > 1) {
+        extern bool tt_trace_budget(unsigned *n, const char *what);
+        static unsigned qca_n;
+        if (tt_trace_budget(&qca_n, "Schannel QueryContextAttributes"))
+            TT_TRACE("Schannel: QueryContextAttributes(%#x) -> %#x\n", attr, (unsigned)st);
+    }
+    return st;
+}
 static WINAPI SECURITY_STATUS tt_QueryContextAttributesA(SecHandle *h, ULONG attr, void *buf) { return query_attr(h, attr, buf, false); }
 static WINAPI SECURITY_STATUS tt_SetContextAttributesW(SecHandle *h, ULONG attr, void *buf, ULONG n)
 {
@@ -2806,7 +2820,9 @@ static WINAPI SECURITY_STATUS tt_SetContextAttributesA(SecHandle *h, ULONG attr,
 }
 static void trace_bufs(const char *what, SecBufferDesc *d, SECURITY_STATUS st)
 {
-    if (tt_debug < 2 || !d || !d->pBuffers) return;
+    extern bool tt_trace_budget(unsigned *n, const char *what);
+    static unsigned msg_n;
+    if (tt_debug < 2 || !d || !d->pBuffers || !tt_trace_budget(&msg_n, "Schannel Encrypt/DecryptMessage")) return;
     char b[256]; int o = 0; b[0] = '\0';
     for (ULONG i = 0; i < d->cBuffers && o < 200; i++) o += snprintf(b + o, sizeof b - o, " [%u:%u]", btype(d->pBuffers[i]), d->pBuffers[i].cbBuffer);
     TT_TRACE("Schannel: %s ->%#x%s\n", what, (unsigned)st, b);

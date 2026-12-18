@@ -212,4 +212,47 @@ bool tt_host_call_caller(CONTEXT *out)
     _Unwind_Backtrace(frame, &w);
     return w.found && !w.bad;
 }
+/* Lazy host unwind starting from a previously captured live host CONTEXT (used by APC dispatch so
+ * normal APCs pay zero _Unwind_Backtrace/sigsetjmp overhead unless an exception leaves the APC). */
+static_assert(offsetof(CONTEXT, Rbx) == 0x90 && offsetof(CONTEXT, Rsp) == 0x98 &&
+              offsetof(CONTEXT, Rbp) == 0xa0 && offsetof(CONTEXT, Rsi) == 0xa8 &&
+              offsetof(CONTEXT, Rdi) == 0xb0 && offsetof(CONTEXT, R12) == 0xd8 &&
+              offsetof(CONTEXT, R13) == 0xe0 && offsetof(CONTEXT, R14) == 0xe8 &&
+              offsetof(CONTEXT, R15) == 0xf0 && offsetof(CONTEXT, Rip) == 0xf8,
+              "tt_host_ctx_unwind_call CONTEXT offsets");
+extern "C" bool tt_host_ctx_unwind_call(const CONTEXT *captured, CONTEXT *out, bool (*fn)(CONTEXT *));
+static bool host_ctx_walk(CONTEXT *out)
+{
+    walk w = { out, 0, 0, 0, false, false, false, false, 0 };
+    _Unwind_Backtrace(frame, &w);
+    return w.found && !w.bad;
+}
+__asm__(".pushsection .text\n"
+        ".globl tt_host_ctx_unwind_call\n.hidden tt_host_ctx_unwind_call\n.type tt_host_ctx_unwind_call,@function\n"
+        "tt_host_ctx_unwind_call:\n"
+        "    .cfi_startproc\n"
+        "    .cfi_signal_frame\n"
+        "    pushq %rbx\n"
+        "    movq %rdi, %rbx\n"
+        "    .cfi_escape 0x0f,0x04,0x73,0x98,0x01,0x06\n"   /* CFA: [rbx + 0x98] (Rsp) */
+        "    .cfi_escape 0x10,0x10,0x03,0x73,0xf8,0x01\n"   /* rip */
+        "    .cfi_escape 0x10,0x03,0x03,0x73,0x90,0x01\n"   /* rbx */
+        "    .cfi_escape 0x10,0x06,0x03,0x73,0xa0,0x01\n"   /* rbp */
+        "    .cfi_escape 0x10,0x04,0x03,0x73,0xa8,0x01\n"   /* rsi */
+        "    .cfi_escape 0x10,0x05,0x03,0x73,0xb0,0x01\n"   /* rdi */
+        "    .cfi_escape 0x10,0x0c,0x03,0x73,0xd8,0x01\n"   /* r12 */
+        "    .cfi_escape 0x10,0x0d,0x03,0x73,0xe0,0x01\n"   /* r13 */
+        "    .cfi_escape 0x10,0x0e,0x03,0x73,0xe8,0x01\n"   /* r14 */
+        "    .cfi_escape 0x10,0x0f,0x03,0x73,0xf0,0x01\n"   /* r15 */
+        "    movq %rsi, %rdi\n"
+        "    call *%rdx\n"
+        "    popq %rbx\n"
+        "    ret\n"
+        "    .cfi_endproc\n"
+        ".size tt_host_ctx_unwind_call, .-tt_host_ctx_unwind_call\n"
+        ".popsection\n");
+bool tt_host_ctx_caller(const CONTEXT *captured, CONTEXT *out)
+{
+    return tt_host_ctx_unwind_call(captured, out, host_ctx_walk);
+}
 #endif

@@ -889,7 +889,9 @@ static bool unwind_step(DWORD type, CONTEXT *ctx, CONTEXT *out, DISPATCHER_CONTE
  *   tag 2: dispatch_frame * pushed by Phase-1 dispatch_exception; matches Windows x64 NestedFrame semantics:
  *          normal nested Phase-1 resumes at raise_ctx with EXCEPTION_NESTED_CALL up through nested_frame
  *          (preserving _set_se_translator & same-function nested __try), and if a LanguageHandler entered
- *          with EXCEPTION_NESTED_CALL already set faults again, jumps to p1_caller to stop infinite recursion. */
+ *          with EXCEPTION_NESTED_CALL already set faults again, jumps to p1_caller to stop infinite recursion.
+ *   tag 3: lazy APC host CONTEXT * captured in tt_instr_apc; unwound to the enclosing guest frame via
+ *          tt_host_ctx_caller only if an exception actually walks out of the APC. */
 #define MAX_NEST 64
 static __thread CONTEXT *dstack[MAX_NEST];
 struct unwind_frame { CONTEXT ctx; DISPATCHER_CONTEXT *dc; };
@@ -900,11 +902,17 @@ static inline DISPATCHER_CONTEXT *dstack_dc(int i)
 {
     return ((uintptr_t)dstack[i] & 3) == 1 ? ((unwind_frame *)dstack_ctx(i))->dc : NULL;
 }
+static __attribute__((noinline, cold)) bool dstack_resolve_lazy(int i, CONTEXT *out);
 /* Pop dstack[i] during Phase-1 dispatch. Returns true when runaway nested recursion skipped past a
  * faulting LanguageHandler to p1_caller (caller must prune lower nested dstack entries below ctx.Rsp). */
 static inline bool dstack_p1_step(int i, CONTEXT *out_ctx, DISPATCHER_CONTEXT **out_collided, DWORD *out_flags, DWORD64 *nested_limit)
 {
     uintptr_t raw = (uintptr_t)dstack[i];
+    if ((raw & 3) == 3) {
+        *out_collided = NULL;
+        dstack_resolve_lazy(i, out_ctx);
+        return false;
+    }
     if ((raw & 3) == 2) {
         dispatch_frame *df = (dispatch_frame *)(raw & ~(uintptr_t)3);
         *out_collided = NULL;
@@ -1712,11 +1720,8 @@ static void unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx, int region, int block
                    (unsigned long long)ctx->Rax, (unsigned long long)ctx->Rcx, (unsigned long long)ctx->Rdx, (unsigned long long)ctx->Rbx,
                    (unsigned long long)ctx->Rsp, (unsigned long long)ctx->Rbp, (unsigned long long)ctx->Rsi, (unsigned long long)ctx->Rdi,
                    (unsigned long long)ctx->R8, (unsigned long long)ctx->R9, (unsigned long long)ctx->R10, (unsigned long long)ctx->R11);
-            size_t spw[8] = {}; int nsp = 0;
-            for (int i = 0; i < 8; i++) {
-                uintptr_t a = (uintptr_t)ctx->Rsp + (uintptr_t)i * 8;
-                if (a >= (uintptr_t)ctx->Rsp && tt_seh_safe_read(a, &spw[i], sizeof spw[i])) nsp = i + 1; else break;
-            }
+            size_t spw[8] = {};
+            int nsp = (int)(tt_seh_safe_read_partial((uintptr_t)ctx->Rsp, spw, sizeof spw) / sizeof spw[0]);
             if (nsp > 0) {
                 char sl[512]; int slen = snprintf(sl, sizeof sl, "  [rsp]:");
                 for (int i = 0; i < nsp && slen < (int)sizeof sl - 64; i++) {
@@ -1745,10 +1750,8 @@ static void unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx, int region, int block
                     tt_log("%s\n", pl);
                 }
             }
-            size_t cw0 = 0, cw1 = 0;
-            if (code_at && tt_seh_safe_read(code_at, &cw0, sizeof cw0)) {
-                if (code_at + 8 > code_at) tt_seh_safe_read(code_at + 8, &cw1, sizeof cw1);
-                uint8_t cb[16]; memcpy(cb, &cw0, 8); memcpy(cb + 8, &cw1, 8);
+            uint8_t cb[16] = {};
+            if (code_at && tt_seh_safe_read_partial(code_at, cb, sizeof cb) >= 8) {
                 tt_log("  code@%#lx: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
                        (unsigned long)code_at, cb[0], cb[1], cb[2], cb[3], cb[4], cb[5], cb[6], cb[7],
                        cb[8], cb[9], cb[10], cb[11], cb[12], cb[13], cb[14], cb[15]);
@@ -1834,7 +1837,7 @@ static void __attribute__((noreturn)) guard_catch(seh_guard *g, EXCEPTION_RECORD
         DISPATCHER_CONTEXT dc = { 0 };
         CONTEXT next;
         if (!unwind_step(UNW_FLAG_UHANDLER, &ctx, &next, &dc)) {
-            if (level > g->ddepth) { --level; ctx = *dstack_ctx(level); continue; }   /* entries may carry the unwind tag (bit 0) */
+            if (level > g->ddepth) { --level; if (((uintptr_t)dstack[level] & 3) == 3) dstack_resolve_lazy(level, &ctx); else ctx = *dstack_ctx(level); continue; }
             break;
         }
         if (!stack_ok(dc.EstablisherFrame)) break;
@@ -1850,7 +1853,7 @@ static void __attribute__((noreturn)) guard_catch(seh_guard *g, EXCEPTION_RECORD
             rec->ExceptionFlags &= ~(EXCEPTION_TARGET_UNWIND | EXCEPTION_COLLIDED_UNWIND);
         }
         if (!next.Rip) {
-            if (level > g->ddepth) { --level; ctx = *dstack_ctx(level); continue; }
+            if (level > g->ddepth) { --level; if (((uintptr_t)dstack[level] & 3) == 3) dstack_resolve_lazy(level, &ctx); else ctx = *dstack_ctx(level); continue; }
             break;
         }
         ctx = next;
@@ -2048,14 +2051,13 @@ static __attribute__((noinline, cold)) void log_dispatch(EXCEPTION_RECORD *rec, 
         if (rec->ExceptionCode != 0x406d1388u && (deliberate || getenv("TITANIA_RELAY")) && __atomic_fetch_add(&dumps, 1, __ATOMIC_RELAXED) < 4) tt_relay_dump(200);
     }
     if (rec->ExceptionCode == 0xC0000005) {   /* likely callers: module addresses on the stack (PAGE_GUARD-safe) */
+        size_t stk[96];
+        size_t nw = tt_seh_safe_read_partial((uintptr_t)orig->Rsp, stk, sizeof stk) / sizeof stk[0];
         char line[512]; int len = 0, found = 0;
-        for (int i = 0; i < 96 && found < 8; i++) {
-            uintptr_t addr = (uintptr_t)orig->Rsp + (uintptr_t)i * 8;
-            size_t w = 0;
-            if (addr < (uintptr_t)orig->Rsp || !tt_seh_safe_read(addr, &w, sizeof w)) break;
-            tt::module_loc cm = tt::locate_module_by_addr((void *)w);
+        for (size_t i = 0; i < nw && found < 8; i++) {
+            tt::module_loc cm = tt::locate_module_by_addr((void *)stk[i]);
             if (!cm.found || cm.builtin) continue;
-            len += snprintf(line + len, sizeof line - len, " %s+%#llx", cm.name, (unsigned long long)(w - (DWORD64)cm.base));
+            len += snprintf(line + len, sizeof line - len, " %s+%#llx", cm.name, (unsigned long long)(stk[i] - (DWORD64)cm.base));
             found++;
             if (len > 440) break;
         }
@@ -2246,6 +2248,7 @@ static void capture_debug_context(CONTEXT *ctx)
  * as for a fault there (tt_host_fault_fatal). Not for the debug output codes: Windows raises those under a handler
  * of its own, only vectored handlers see them. */
 bool tt_host_call_caller(CONTEXT *out);   /* seh_host_unwind.cpp */
+bool tt_host_ctx_caller(const CONTEXT *captured, CONTEXT *out);   /* seh_host_unwind.cpp */
 static __attribute__((noinline, cold)) bool host_raise_caller(DWORD code, const CONTEXT *ctx, CONTEXT *out)
 {
     extern __thread sigjmp_buf *tt_unwind_guard;
@@ -2253,12 +2256,35 @@ static __attribute__((noinline, cold)) bool host_raise_caller(DWORD code, const 
     sigjmp_buf jb, *outer = tt_unwind_guard;
     volatile bool found = false;
     *out = *ctx;
-    if (sigsetjmp(jb, 1) == 0) {   /* a wrong unwind table costs the walk, not the process */
+    if (sigsetjmp(jb, 0) == 0) {   /* fault_handler uses SA_NODEFER: no signal mask save/restore needed */
         tt_unwind_guard = &jb;
         found = tt_host_call_caller(out);
     }
     tt_unwind_guard = outer;
     return found;
+}
+static __attribute__((noinline, cold)) bool dstack_resolve_lazy(int i, CONTEXT *out)
+{
+    extern __thread sigjmp_buf *tt_unwind_guard;
+    CONTEXT *slot = dstack_ctx(i);
+    alignas(16) CONTEXT resolved = *slot;
+    sigjmp_buf jb, *outer = tt_unwind_guard;
+    volatile bool found = false;
+    if (sigsetjmp(jb, 0) == 0) {
+        tt_unwind_guard = &jb;
+        found = tt_host_ctx_caller(slot, &resolved);
+    }
+    tt_unwind_guard = outer;
+    if (found) {
+        *slot = resolved;
+        dstack[i] = slot;
+        *out = resolved;
+        return true;
+    }
+    slot->Rip = 0;
+    dstack[i] = slot;
+    *out = *slot;
+    return false;
 }
 /* TT_SEH_PASS_API's stubs (seh_asm.S SEH_PASS): the program's context at its call of the export goes on the dispatcher
  * stack while the export runs, so a walk that meets the export's host frames goes on in the program's frame that called
@@ -2272,7 +2298,7 @@ extern "C" WINAPI int tt_seh_host_call_enter(CONTEXT *caller)
 }
 extern "C" WINAPI void tt_seh_host_call_leave(int depth) { ddepth = depth; }
 struct tt_apc_dstack_guard { int prev_ddepth; CONTEXT *prev_continue_ctx; CONTEXT caller; };
-extern "C" __attribute__((visibility("hidden"))) void tt_seh_apc_enter(tt_apc_dstack_guard *g)
+extern "C" __attribute__((visibility("hidden"))) bool tt_seh_apc_enter(tt_apc_dstack_guard *g)
 {
     g->prev_ddepth = ddepth;
     g->prev_continue_ctx = nt_continue_apc_ctx;
@@ -2281,13 +2307,13 @@ extern "C" __attribute__((visibility("hidden"))) void tt_seh_apc_enter(tt_apc_ds
         g->caller = *g->prev_continue_ctx;
         g->caller.ContextFlags &= ~0x40u;
         if (ddepth < MAX_NEST) dstack[ddepth++] = &g->caller;
-    } else {
-        alignas(16) CONTEXT cur;
-        tt_RtlCaptureContext(&cur);
-        cur.ContextFlags &= ~0x40u;
-        if (host_raise_caller(0, &cur, &g->caller) && ddepth < MAX_NEST)
-            dstack[ddepth++] = &g->caller;
+        return true;
     }
+    return tt_nosuspend != 0;   /* false -> caller captures live host CONTEXT for lazy tag-3 unwind */
+}
+extern "C" __attribute__((visibility("hidden"))) void tt_seh_apc_push_lazy(tt_apc_dstack_guard *g)
+{
+    if (ddepth < MAX_NEST) dstack[ddepth++] = (CONTEXT *)((uintptr_t)&g->caller | 3);
 }
 extern "C" __attribute__((visibility("hidden"))) void tt_seh_apc_leave(tt_apc_dstack_guard *g)
 {
@@ -2367,9 +2393,14 @@ extern "C" WINAPI void tt_rtl_unwind_impl(void *end_frame, void *target_ip, EXCE
      * unwound twice, running its __finally blocks and destructors again. */
     auto pop = [&] {
         --level;
-        *context = *dstack_ctx(level);
-        collided = dstack_dc(level);
-        if (!((uintptr_t)dstack[level] & 3))
+        if (((uintptr_t)dstack[level] & 3) == 3) {
+            dstack_resolve_lazy(level, context);
+            collided = NULL;
+        } else {
+            *context = *dstack_ctx(level);
+            collided = dstack_dc(level);
+        }
+        if (!((uintptr_t)dstack[level] & 3) && context->Rip)
             while (level > 0 && on_this_stack((uintptr_t)dstack_ctx(level - 1)) && (uintptr_t)dstack_ctx(level - 1) < context->Rsp) level--;
     };
     for (size_t steps = walk_limit(); steps; steps--) {
@@ -3306,8 +3337,7 @@ static __thread bool ac_reported;   /* this thread had its one #AC exception */
 static bool de_is_overflow(const CONTEXT *c)
 {
     uint8_t b[15] = {};
-    size_t n = 0;
-    while (n < sizeof b && tt_seh_safe_read((uintptr_t)c->Rip + n, &b[n], 1)) n++;
+    size_t n = tt_seh_safe_read_partial((uintptr_t)c->Rip, b, sizeof b);
     size_t i = 0;
     bool op16 = false, addr32 = false, seg_fsgs = false;
     while (i < n) {
@@ -4255,13 +4285,14 @@ static WINAPI void tt_RaiseFailFastException(EXCEPTION_RECORD *r, CONTEXT *c, DW
     if (tt_debug) {   /* likely callers: native module addresses on the stack */
         const uintptr_t *sp = (const uintptr_t *)__builtin_frame_address(0);
         uintptr_t top = *(uintptr_t *)(tt_teb() + TEB_StackBase);   /* never past the thread's stack */
+        size_t max_w = (uintptr_t)sp < top ? std::min<size_t>(256, (top - (uintptr_t)sp) / sizeof(size_t)) : 0;
+        size_t stk[256];
+        size_t nw = max_w ? tt_seh_safe_read_partial((uintptr_t)sp, stk, max_w * sizeof(size_t)) / sizeof(size_t) : 0;
         char line[512]; int len = 0, found = 0;
-        for (int i = 0; i < 256 && found < 12 && len < 440 && (uintptr_t)(sp + i + 1) <= top; i++) {
-            size_t w = 0;
-            if (!tt_seh_safe_read((uintptr_t)(sp + i), &w, sizeof w)) break;
-            tt::module_loc cm = tt::locate_module_by_addr((void *)w);
+        for (size_t i = 0; i < nw && found < 12 && len < 440; i++) {
+            tt::module_loc cm = tt::locate_module_by_addr((void *)stk[i]);
             if (!cm.found || cm.builtin) continue;
-            len += snprintf(line + len, sizeof line - len, " %s+%#llx", cm.name, (unsigned long long)(w - (uintptr_t)cm.base));
+            len += snprintf(line + len, sizeof line - len, " %s+%#llx", cm.name, (unsigned long long)(stk[i] - (uintptr_t)cm.base));
             found++;
         }
         if (found) tt_log("  stack:%s\n", line);

@@ -32,6 +32,7 @@
 #include <vector>
 
 long tt_com_apartment(void);                                                       /* misc.cpp */
+bool tt_trace_budget(unsigned *n, const char *what);                               /* process.cpp */
 HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
 
 #define CO_E_NOTINITIALIZED       ((HRESULT)0x800401F0)
@@ -431,8 +432,12 @@ HRESULT inproc_from_registry(const GUID &clsid, DWORD ctx, const GUID &iid, void
             HRESULT hr = orpc::local_class_object(clsid, iid, out);
             if (hr != REGDB_E_CLASSNOTREG) return hr;
         }
-        TT_TRACE("COM: {%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x} is not registered (context %#x)\n", clsid.d1, clsid.d2, clsid.d3,
-                 clsid.d4[0], clsid.d4[1], clsid.d4[2], clsid.d4[3], clsid.d4[4], clsid.d4[5], clsid.d4[6], clsid.d4[7], (unsigned)ctx);
+        if (tt_debug) {
+            static unsigned com_unreg_n;
+            if (tt_trace_budget(&com_unreg_n, "COM unregistered class"))
+                TT_TRACE("COM: {%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x} is not registered (context %#x)\n", clsid.d1, clsid.d2, clsid.d3,
+                         clsid.d4[0], clsid.d4[1], clsid.d4[2], clsid.d4[3], clsid.d4[4], clsid.d4[5], clsid.d4[6], clsid.d4[7], (unsigned)ctx);
+        }
         return REGDB_E_CLASSNOTREG;
     }
     HRESULT hr = server_class_object(path, clsid, iid, out);
@@ -528,7 +533,14 @@ HRESULT tt_co_get_class_object(const GUID &clsid_in, DWORD ctx, const GUID &iid,
                 *out = nullptr;
             }
             /* its registered server did not load: that error, as Windows (review 120 R2: on to the generic path) */
-            if (hr != REGDB_E_CLASSNOTREG) { TT_TRACE("COM: the registered server of %s did not load (%#x)\n", lname, (unsigned)hr); return hr; }
+            if (hr != REGDB_E_CLASSNOTREG) {
+                if (tt_debug) {
+                    static unsigned com_load_n;
+                    if (tt_trace_budget(&com_load_n, "COM server load failure"))
+                        TT_TRACE("COM: the registered server of %s did not load (%#x)\n", lname, (unsigned)hr);
+                }
+                return hr;
+            }
         } else {   /* every other class: Titania's builtin first */
             HRESULT hr = tt_com_builtin_class_object(clsid_in, iid, out);
             if (hr != REGDB_E_CLASSNOTREG) return hr;

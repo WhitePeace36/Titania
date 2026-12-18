@@ -1313,11 +1313,84 @@ static void register_flags_locked(void *base, size_t size, DWORD prot, DWORD typ
         region_ensure_slack_locked();
     }
 }
+/* Active file-backed view tracking for tt_vm_file_is_mapped (O(1) fast path, zero /proc/self/maps scan
+ * when no unresolved file-backed views exist; strict lock order: mem_lock -> mapped_files_lock). */
+struct vm_mapped_view { uint8_t *base; size_t size; dev_t dev; ino_t ino; bool resolved; bool approx_dev; };
+struct vm_mapped_file_ref { dev_t dev; ino_t ino; uint32_t refs; bool approx_dev; };
+static pthread_mutex_t mapped_files_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::vector<vm_mapped_view> vm_mapped_views;
+static std::vector<vm_mapped_file_ref> vm_mapped_refs;
+static size_t vm_mapped_unresolved;
+
+static void vm_mapped_ref_inc_locked(dev_t dev, ino_t ino, bool approx_dev = false)
+{
+    if (!ino) return;
+    for (auto &r : vm_mapped_refs) {
+        if (r.dev == dev && r.ino == ino && r.approx_dev == approx_dev) { r.refs++; return; }
+    }
+    vm_mapped_refs.push_back({ dev, ino, 1, approx_dev });
+}
+static void vm_mapped_ref_dec_locked(dev_t dev, ino_t ino, bool approx_dev = false)
+{
+    if (!ino) return;
+    for (size_t i = 0; i < vm_mapped_refs.size(); i++) {
+        if (vm_mapped_refs[i].dev == dev && vm_mapped_refs[i].ino == ino && vm_mapped_refs[i].approx_dev == approx_dev) {
+            if (--vm_mapped_refs[i].refs == 0) {
+                vm_mapped_refs[i] = vm_mapped_refs.back();
+                vm_mapped_refs.pop_back();
+            }
+            return;
+        }
+    }
+}
+static void vm_mapped_view_add_resolved(void *alloc_base, size_t size, dev_t dev, ino_t ino)
+{
+    if (!alloc_base || !ino) return;
+    tt::ScopedLock l(mapped_files_lock);
+    for (auto &v : vm_mapped_views) {
+        if (v.base == (uint8_t *)alloc_base) {
+            if (size > v.size) v.size = size;
+            return;
+        }
+    }
+    vm_mapped_views.push_back({ (uint8_t *)alloc_base, size, dev, ino, true, false });
+    vm_mapped_ref_inc_locked(dev, ino, false);
+}
+static void vm_mapped_view_add_lazy(void *alloc_base, size_t size)
+{
+    if (!alloc_base || !size) return;
+    tt::ScopedLock l(mapped_files_lock);
+    for (auto &v : vm_mapped_views) {
+        if (v.base == (uint8_t *)alloc_base) {
+            if (size > v.size) v.size = size;
+            return;
+        }
+    }
+    vm_mapped_views.push_back({ (uint8_t *)alloc_base, size, 0, 0, false, false });
+    vm_mapped_unresolved++;
+}
+static void vm_mapped_view_remove(void *alloc_base)
+{
+    if (!alloc_base) return;
+    tt::ScopedLock l(mapped_files_lock);
+    for (size_t i = 0; i < vm_mapped_views.size(); i++) {
+        if (vm_mapped_views[i].base == (uint8_t *)alloc_base) {
+            if (vm_mapped_views[i].resolved) vm_mapped_ref_dec_locked(vm_mapped_views[i].dev, vm_mapped_views[i].ino, vm_mapped_views[i].approx_dev);
+            else if (vm_mapped_unresolved) vm_mapped_unresolved--;
+            vm_mapped_views[i] = vm_mapped_views.back();
+            vm_mapped_views.pop_back();
+            return;
+        }
+    }
+}
+
 void tt_memory_register_flags(void *base, size_t size, DWORD prot, DWORD type, void *alloc_base, uint8_t flags)
 {
     vm_change changed_;   /* (when it returns) */
     mem_lock_enter();
     register_flags_locked(base, size, prot, type, alloc_base, flags);
+    if ((type == 0x40000 /* MEM_MAPPED */ && (flags & 32)) || (type == MEM_IMAGE && !(flags & (4 | 8))))
+        vm_mapped_view_add_lazy(alloc_base, size);
     mem_lock_leave();
 }
 void tt_memory_register(void *base, size_t size, DWORD prot, DWORD type, void *alloc_base)
@@ -1574,8 +1647,11 @@ static void register_reserved_locked(void *base, size_t size, DWORD prot, void *
 void tt_memory_register_reserved(void *base, size_t size, DWORD prot, void *sec, uint64_t off)
 {
     vm_change changed_;   /* (when it returns) */
+    struct stat st;
+    bool have_file = sec && ((rsec *)sec)->fd >= 0 && !fstat(((rsec *)sec)->fd, &st) && S_ISREG(st.st_mode);
     mem_lock_enter();
     register_reserved_locked(base, size, prot, sec, off, 0);
+    if (have_file) vm_mapped_view_add_resolved(base, size, st.st_dev, st.st_ino);
     mem_lock_leave();
 }
 /* a SEC_RESERVE section handed to another process (spawn.cpp): all of it committed from now on */
@@ -1622,6 +1698,7 @@ void tt_memory_unregister(void *base)
     vm_change changed_;   /* (when it returns) */
     mem_lock_enter();
     uint8_t *ab = ((uint8_t*)base);
+    vm_mapped_view_remove(ab);
     rsec *dead = rviews_drop_locked(ab);
     for (region_node *n = region_lower_bound(ab); n && n->r.alloc_base == ab; ) {
         region_node *nxt = region_next(n);
@@ -2021,6 +2098,7 @@ void tt_memory_unregister_unmap(void *base, size_t size)
     vm_change changed_;   /* (when it returns) */
     mem_lock_enter();
     uint8_t *ab = (uint8_t *)base;
+    vm_mapped_view_remove(ab);
     rsec *dead = rviews_drop_locked(ab);
     for (region_node *n = region_lower_bound(ab); n && n->r.alloc_base == ab; ) {
         region_node *nxt = region_next(n);
@@ -2067,6 +2145,7 @@ bool tt_memory_claim_view(const void *p, bool exact_base, void **base_out, size_
         mem_lock_leave();
         return false;
     }
+    vm_mapped_view_remove(ab);
     rsec *dead = rviews_drop_locked(ab);
     for (region_node *n = region_lower_bound(ab); n && n->r.alloc_base == ab; ) {
         region_node *nxt = region_next(n);
@@ -2095,6 +2174,8 @@ NTSTATUS tt_vm_map_placeholder_view(void *base, size_t size, int fd, uint64_t of
     vm_change changed_;   /* (when it returns) */
     uint8_t *a = (uint8_t *)base;
     size = (size + 0xFFF) & ~(size_t)0xFFF;
+    struct stat st;
+    bool have_file = file_backed && fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode);
     mem_lock_enter();
     region_node *n = region_find(a);
     if (!n || n->r.type != MEM_PRIVATE || !(n->r.flags & 4) || n->r.base != a || n->r.size != size) {
@@ -2112,6 +2193,7 @@ NTSTATUS tt_vm_map_placeholder_view(void *base, size_t size, int fd, uint64_t of
     region_erase(n);
     if (rsec) register_reserved_locked(a, size, wp, rsec, off, 128);
     else register_flags_locked(a, size, wp, 0x40000 /* MEM_MAPPED */, a, (uint8_t)((file_backed ? 32 : 0) | 128));
+    if (have_file) vm_mapped_view_add_resolved(a, size, st.st_dev, st.st_ino);
     mem_lock_leave();
     return 0;
 }
@@ -2133,6 +2215,7 @@ NTSTATUS tt_vm_unmap_view_preserve(const void *p)
         mem_lock_leave();
         return (NTSTATUS)0xC0000017;   /* STATUS_NO_MEMORY: the view stays */
     }
+    vm_mapped_view_remove(ab);
     rsec *dead = rviews_drop_locked(ab);
     for (region_node *n = region_lower_bound(ab); n && n->r.alloc_base == ab; ) { region_node *nxt = region_next(n); region_erase(n); n = nxt; }
     region_insert((region){ ab, ab, total, 0, MEM_PRIVATE, 1, MEM_RESERVE, 4 });
@@ -2249,28 +2332,64 @@ static bool mapped_prot_exceeds(DWORD alloc_prot, DWORD new_prot)
 /* Whether a regular file (dev, ino) currently has an open section handle or mapped view (ERROR_USER_MAPPED_FILE). */
 bool tt_vm_file_is_mapped(dev_t dev, ino_t ino)
 {
-    HANDLE hs[4096];
-    int nh = tt_handle_enum(hs, (int)(sizeof hs / sizeof hs[0]), false);
-    for (int i = 0; i < nh; i++) {
-        tt::Ref o = tt::handle(hs[i], TT_OBJ_MAPPING);
-        if (!o || o->u.mapping.fd < 0) continue;
-        struct stat st;
-        if (!fstat(o->u.mapping.fd, &st) && st.st_dev == dev && st.st_ino == ino) return true;
-    }
-    FILE *f = fopen("/proc/self/maps", "re");
-    if (!f) return false;
-    char line[512];
-    bool found = false;
-    while (fgets(line, sizeof line, f)) {
-        unsigned long long s, e, off, mino;
-        unsigned maj, min;
-        char perms[8];
-        if (sscanf(line, "%llx-%llx %7s %llx %x:%x %llu", &s, &e, perms, &off, &maj, &min, &mino) == 7 && mino) {
-            if (makedev(maj, min) == dev && (ino_t)mino == ino) { found = true; break; }
+    extern bool tt_file_map_has_section(dev_t dev, ino_t ino);
+    extern DWORD tt_file_map_check_open(dev_t dev, ino_t ino, DWORD rights, DWORD share, DWORD disp, DWORD flags);
+    if (tt_file_map_has_section(dev, ino) || tt_file_map_check_open(dev, ino, 2u /* FILE_WRITE_DATA */, 2u /* FILE_SHARE_WRITE */, 0, 0) != 0)
+        return true;
+    tt::ScopedLock l(mapped_files_lock);
+    if (vm_mapped_views.empty()) return false;
+    if (vm_mapped_unresolved > 0) {
+        if (FILE *f = fopen("/proc/self/maps", "re")) {
+            char line[512];
+            while (vm_mapped_unresolved > 0 && fgets(line, sizeof line, f)) {
+                unsigned long long s, e, off, mino;
+                unsigned maj, min;
+                char perms[8];
+                int npos = 0;
+                if (sscanf(line, "%llx-%llx %7s %llx %x:%x %llu%n", &s, &e, perms, &off, &maj, &min, &mino, &npos) == 7 && mino) {
+                    bool stat_done = false;
+                    dev_t mdev = makedev(maj, min);
+                    bool approx = (maj == 0);   /* btrfs/overlayfs /proc/self/maps reports superblock s_dev instead of subvol st_dev */
+                    for (auto &v : vm_mapped_views) {
+                        if (v.resolved) continue;
+                        uintptr_t lo = (uintptr_t)v.base, hi = lo + v.size;
+                        if ((uintptr_t)s < hi && (uintptr_t)e > lo) {
+                            if (!stat_done) {
+                                stat_done = true;
+                                const char *p = line + npos;
+                                while (*p == ' ' || *p == '\t') p++;
+                                size_t plen = strlen(p);
+                                while (plen && (p[plen - 1] == '\n' || p[plen - 1] == '\r')) plen--;
+                                if (plen > 0 && p[0] == '/' && plen < 512) {
+                                    char pbuf[512];
+                                    memcpy(pbuf, p, plen); pbuf[plen] = '\0';
+                                    struct stat pst;
+                                    if (!stat(pbuf, &pst) && pst.st_ino == (ino_t)mino) {
+                                        mdev = pst.st_dev;
+                                        approx = false;
+                                    }
+                                }
+                            }
+                            v.dev = mdev;
+                            v.ino = (ino_t)mino;
+                            v.resolved = true;
+                            v.approx_dev = approx;
+                            vm_mapped_ref_inc_locked(v.dev, v.ino, approx);
+                            if (vm_mapped_unresolved) vm_mapped_unresolved--;
+                        }
+                    }
+                }
+            }
+            fclose(f);
+            /* Mark any remaining non-file-backed entries resolved so we never re-scan /proc/self/maps for them. */
+            for (auto &v : vm_mapped_views) v.resolved = true;
+            vm_mapped_unresolved = 0;
         }
     }
-    fclose(f);
-    return found;
+    for (const auto &r : vm_mapped_refs) {
+        if (r.refs > 0 && r.ino == ino && (r.dev == dev || (r.approx_dev && major(dev) == 0))) return true;
+    }
+    return false;
 }
 /* MEM_RESET / MEM_RESET_UNDO (under mem_lock) on the committed private writable pages of [a, a + size): only those can
  * be dropped and kept again; views, images and other pages keep their data (MEM_RESET is a hint). */
@@ -3066,6 +3185,8 @@ void tt_protect_put_out(void *dst, const void *src, size_t n, const void *a, siz
 }
 static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz, DWORD old_prot, DWORD prot, const void *ra, bool is_private)
 {
+    static unsigned vp_exec_n;
+    if (!tt_trace_budget(&vp_exec_n, "VirtualProtect(exec)")) return;
     void tt_code_name(const void *pc, char *out, size_t n);
     const void *caller = tt_sud_unwrap_caller(ra);
     char c[96];
@@ -3262,7 +3383,11 @@ static NTSTATUS tt_virtual_protect_nt_impl(void *addr, SIZE_T size, DWORD prot, 
             trace_vp_exec(addr, size, cur, np, caller, true);
         if (probe_user) tt_protect_put_out(old, &cur, sizeof cur, a, len, guard ? (np | 0x100u) : np);   /* probed up front; never on a fresh guard */
         else *old = cur;
-        TT_TRACE("VirtualProtect(%p, %#zx) on host memory: %#x -> %#x%s\n", addr, size, cur, np, guard ? " guard" : "");
+        if (tt_debug) {
+            static unsigned vp_host_n;
+            if (tt_trace_budget(&vp_host_n, "VirtualProtect(host)"))
+                TT_TRACE("VirtualProtect(%p, %#zx) on host memory: %#x -> %#x%s\n", addr, size, cur, np, guard ? " guard" : "");
+        }
         return 0;
     }
     n = rview_sync_at(a, n);   /* pages another view of a SEC_RESERVE section committed are committed here (bug: ERROR_INVALID_ADDRESS) */
@@ -3292,8 +3417,11 @@ static NTSTATUS tt_virtual_protect_nt_impl(void *addr, SIZE_T size, DWORD prot, 
         return (NTSTATUS)0xC000004E;   /* STATUS_SECTION_PROTECTION: exceeds view's maximum protection */
     }
     DWORD old_prot = n->r.prot, rtype = n->r.type;   /* (written to the caller's pointer once mem_lock is dropped) */
-    if (tt_debug && n->r.prot != 0x04 && n->r.prot != 0x08)
-        TT_TRACE("VirtualProtect(%p, %#zx, %#x): old %#x from region %p+%#zx state %#x type %#x\n", addr, size, prot, n->r.prot, n->r.base, n->r.size, n->r.state, n->r.type);
+    if (tt_debug && n->r.prot != 0x04 && n->r.prot != 0x08) {
+        static unsigned vp_reg_n;
+        if (tt_trace_budget(&vp_reg_n, "VirtualProtect"))
+            TT_TRACE("VirtualProtect(%p, %#zx, %#x): old %#x from region %p+%#zx state %#x type %#x\n", addr, size, prot, n->r.prot, n->r.base, n->r.size, n->r.state, n->r.type);
+    }
     /* under the lock: apply per sub-region so spanning COW-dirty + clean pages uses each slice's own flags */
     auto slice_prot = [&](region_node *rn, bool *cow_ro_out) -> DWORD {
         bool dirty = (rn->r.flags & 64) != 0;
@@ -4057,6 +4185,8 @@ void tt_trace_vm_builtin_probe(const char *api, const void *addr, const void *ca
     /* Direct titania ELF / TITANIA_RELAY trampoline probes (outside every module image). */
     tt_trace_builtin_probe(api, addr, caller);
     /* In-image builtin PE .text thunks (universal compact builtin EATs, e.g. gdi32.dll+0x...). */
+    static int thunk_n;
+    if (__atomic_load_n(&thunk_n, __ATOMIC_RELAXED) >= 50) return;
     uintptr_t mod_base = 0;
     size_t mod_size = 0;
     bool in_builtin = tt::with_module_by_addr(addr, [&](tt_module *m) {
@@ -4066,7 +4196,6 @@ void tt_trace_vm_builtin_probe(const char *api, const void *addr, const void *ca
         return true;
     });
     if (in_builtin && is_builtin_pe_thunk_safe(addr, mod_base, mod_size)) {
-        static int thunk_n;
         if (__atomic_fetch_add(&thunk_n, 1, __ATOMIC_RELAXED) < 50) {
             char c[96], a[96];
             tt_code_name(caller, c, sizeof c);

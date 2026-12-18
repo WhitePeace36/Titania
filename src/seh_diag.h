@@ -89,6 +89,16 @@ static inline bool tt_seh_safe_read(uintptr_t addr, void *dst, size_t n)
     return process_vm_readv(getpid(), &l, 1, &r, 1, 0) == (ssize_t)n;
 }
 
+/* Single-call (at most 2-call across a page boundary) fault-safe read into a stack buffer. */
+static inline size_t tt_seh_safe_read_partial(uintptr_t addr, void *dst, size_t cap)
+{
+    if (!addr || !cap) return 0;
+    if (addr + cap > addr && tt_seh_safe_read(addr, dst, cap)) return cap;
+    size_t rem = 4096u - (size_t)(addr & 4095u);
+    if (rem < cap && addr + rem > addr && tt_seh_safe_read(addr, dst, rem)) return rem;
+    return 0;
+}
+
 /* Fault-safe, page-bounded NUL-terminated ASCII string read into a stack buffer.
  * Stops at page boundaries before crossing into an unmapped page if NUL was already seen;
  * sanitizes control/non-ASCII bytes so corrupt memory cannot inject raw bytes into logs. */

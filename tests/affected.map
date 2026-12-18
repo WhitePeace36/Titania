@@ -4404,3 +4404,23 @@ src/file.cpp              ^wave_1231_ldr_mem_pe_diag\b
 src/file_path.cpp         ^wave_1231_ldr_mem_pe_diag\b
 src/msgbox.cpp            ^wave_1231_ldr_mem_pe_diag\b
 src/ntdll_vm.cpp          ^wave_1231_ldr_mem_pe_diag\b
+# wave_1233: hot-path syscalls, CreateWindow tt_w2u leak, and TITANIA_DEBUG log budget caps
+tests/wave_1233_hotpath_perf_debug.c ^wave_1233_hotpath_perf_debug\b
+src/seh.cpp               ^wave_1233_hotpath_perf_debug\b
+src/seh32.cpp             ^wave_1233_hotpath_perf_debug\b
+src/seh_diag.h            ^wave_1233_hotpath_perf_debug\b
+src/seh_host_unwind.cpp   ^wave_1233_hotpath_perf_debug\b
+src/instrcb.cpp           ^wave_1233_hotpath_perf_debug\b
+src/kernel32_vm.cpp       ^(wave_1233_hotpath_perf_debug|files|vm|wave_906)\b
+src/dcomp.cpp             ^(wave_1233_hotpath_perf_debug|dcomp)\b
+src/user32_window.cpp     ^(wave_1233_hotpath_perf_debug|window|user32ext)\b
+src/crypto_cng*           ^(wave_1233_hotpath_perf_debug|bcrypt)\b
+src/crypto_ncrypt.inc     ^(wave_1233_hotpath_perf_debug|ncrypt)\b
+src/com_runtime.cpp       ^(wave_1233_hotpath_perf_debug|comrt)\b
+src/winrt.cpp             ^(wave_1233_hotpath_perf_debug|winrt_classes_closure_488)\b
+src/ws2_32*               ^(wave_1233_hotpath_perf_debug|sockets|sockasync)\b
+src/schannel.cpp          ^(wave_1233_hotpath_perf_debug|schannel)\b
+src/pipe.cpp              ^(wave_1233_hotpath_perf_debug|pipe)\b
+src/gdi_region.cpp        ^(wave_1233_hotpath_perf_debug|gdi)\b
+src/vulkan.cpp            ^(wave_1233_hotpath_perf_debug|vkinfo)\b
+src/msvcrt_eh32.cpp       ^(wave_1233_hotpath_perf_debug|seh32)\b

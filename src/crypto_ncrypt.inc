@@ -748,7 +748,12 @@ static WINAPI LONG tt_NCryptGetProperty(ULONG_PTR h, const WCHAR *prop, BYTE *ou
     }
     if (flags & NC_SECURITY_INFO) return NTE_BAD_FLAGS__;
     LONG r = p ? provider_property(pname, out, cb, res) : key_property(k.get(), pname, out, cb, res);
-    if (tt_debug) TT_TRACE("NCryptGetProperty(%s, %s) -> %#x\n", p ? "provider" : k->alg.c_str(), wstr8(pname).c_str(), (unsigned)r);
+    if (tt_debug) {
+        extern bool tt_trace_budget(unsigned *n, const char *what);
+        static unsigned nc_getp_n;
+        if (tt_trace_budget(&nc_getp_n, "NCryptGetProperty"))
+            TT_TRACE("NCryptGetProperty(%s, %s) -> %#x\n", p ? "provider" : k->alg.c_str(), wstr8(pname).c_str(), (unsigned)r);
+    }
     return r;
 }
 static WINAPI LONG tt_NCryptSetProperty(ULONG_PTR h, const WCHAR *prop, BYTE *in, DWORD cb, DWORD flags)

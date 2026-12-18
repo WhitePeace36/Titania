@@ -701,7 +701,12 @@ static NTSTATUS_ generate_sym(cng_alg *a, void **out, BYTE *obj, ULONG cbobj, BY
     cng_key *k = sym_key_new(a, secret, cbsecret);
     publish(k, MAGIC_KEY);
     *out = k;
-    if (tt_debug) TT_TRACE("BCryptGenerateSymmetricKey(%s %s, %u-bit)\n", a->d->name, mode_name(k->mode), cbsecret * 8);
+    if (tt_debug) {
+        extern bool tt_trace_budget(unsigned *n, const char *what);
+        static unsigned bc_sym_n;
+        if (tt_trace_budget(&bc_sym_n, "BCryptGenerateSymmetricKey"))
+            TT_TRACE("BCryptGenerateSymmetricKey(%s %s, %u-bit)\n", a->d->name, mode_name(k->mode), cbsecret * 8);
+    }
     return ST_OK;
 }
 static WINAPI NTSTATUS_ tt_BCryptGenerateSymmetricKey(void *alg, void **out, BYTE *obj, ULONG cbobj, BYTE *secret, ULONG cbsecret, ULONG flags)

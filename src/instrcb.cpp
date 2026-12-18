@@ -426,8 +426,10 @@ LONG tt_instr_set(void *cb)
  * below tt_instr_kiuser_call's CONTEXT + frame so a guest APC that pivots RSP off SYSSTACK or
  * switches fibers cannot clobber the live outer syscall frame (H-1). */
 struct tt_apc_dstack_guard { int prev_ddepth; CONTEXT *prev_continue_ctx; CONTEXT caller; };
-extern "C" __attribute__((visibility("hidden"))) void tt_seh_apc_enter(tt_apc_dstack_guard *g);
+extern "C" __attribute__((visibility("hidden"))) bool tt_seh_apc_enter(tt_apc_dstack_guard *g);
+extern "C" __attribute__((visibility("hidden"))) void tt_seh_apc_push_lazy(tt_apc_dstack_guard *g);
 extern "C" __attribute__((visibility("hidden"))) void tt_seh_apc_leave(tt_apc_dstack_guard *g);
+extern "C" WINAPI void tt_RtlCaptureContext(CONTEXT *ctx);
 void tt_instr_apc(void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg)
 {
     uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
@@ -441,7 +443,11 @@ void tt_instr_apc(void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg)
         if (nxt >= tt_sys_stack_lo && nxt < prev_cur) tt_sys_stack_cur = nxt;
     }
     alignas(16) tt_apc_dstack_guard apc_guard;
-    tt_seh_apc_enter(&apc_guard);
+    if (!tt_seh_apc_enter(&apc_guard)) {
+        tt_RtlCaptureContext(&apc_guard.caller);
+        apc_guard.caller.ContextFlags &= ~0x40u;
+        tt_seh_apc_push_lazy(&apc_guard);
+    }
     tt_instr_kiuser_call(__atomic_load_n(&tt_instr_kuad, __ATOMIC_ACQUIRE), (void *)fn, arg, 0, 0, NULL);
     tt_seh_apc_leave(&apc_guard);
     if (on_sys) {

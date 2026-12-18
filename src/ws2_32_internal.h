@@ -2,6 +2,7 @@
 #pragma once
 
 #include "titania.h"
+bool tt_trace_budget(unsigned *n, const char *what);   /* process.cpp */
 #include "nt_io.h"
 #include "fingerprint.h"
 #include <sys/socket.h>
