@@ -329,7 +329,7 @@ static DWORD WINAPI class_b_worker_thread(void *arg)
             if (SUCCEEDED(CoCreateInstance(&kCLSID_FilterMapper, NULL, CLSCTX_INPROC_SERVER, &kIID_IFilterMapper, &fm)) && fm) {
                 typedef HRESULT (WINAPI *enum_t)(void *, void **, DWORD, BOOL, GUID, GUID, BOOL, BOOL, GUID, GUID);
                 void *er = NULL;
-                if (SUCCEEDED(((enum_t)(*(void ***)fm)[4])(fm, &er, 0, FALSE, kGUID_NULL, kGUID_NULL, FALSE, FALSE, kGUID_NULL, kGUID_NULL)) && er) {
+                if (SUCCEEDED(((enum_t)(*(void ***)fm)[10])(fm, &er, 0, FALSE, kGUID_NULL, kGUID_NULL, FALSE, FALSE, kGUID_NULL, kGUID_NULL)) && er) {
                     typedef HRESULT (WINAPI *next_t)(void *, ULONG, void **, ULONG *);
                     void *rf[2] = { NULL, NULL };
                     ULONG got = 0;
