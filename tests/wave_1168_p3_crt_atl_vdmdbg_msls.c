@@ -465,13 +465,23 @@ static void test_msls31(void)
         if (i == 0) {
             typedef LSERR (WINAPI *pCreateIls)(void *, void *, const void *, DWORD, void **);
             typedef LSERR (WINAPI *pDestroyIls)(void *);
+            typedef LSERR (WINAPI *pSetDocIls)(void *, const void *);
             typedef LSERR (WINAPI *pCreateLn)(void *, void **);
             typedef LSERR (WINAPI *pDestroyLn)(void *);
             void *ils = NULL, *ln = NULL;
+            struct { uint32_t magic; DWORD id; } fake_ils = { 0x494C534Fu, 1 };
+            struct { uint32_t magic; void *ils; } fake_ln = { 0x4C4E4F42u, NULL };
+            CHECK(((pDestroyIls)tbl[1])(&fake_ils) == -1 && fake_ils.magic == 0x494C534Fu, "Hih DestroyILSObj rejects forged guest ptr");
+            CHECK(((pSetDocIls)tbl[2])(&fake_ils, NULL) == -1, "Hih SetDoc rejects forged guest ptr");
+            CHECK(((pCreateLn)tbl[3])(&fake_ils, &ln) == -1 && ln == NULL, "Hih CreateLNObj rejects forged guest ptr");
+            CHECK(((pDestroyLn)tbl[4])(&fake_ln) == -1 && fake_ln.magic == 0x4C4E4F42u, "Hih DestroyLNObj rejects forged guest ptr");
             CHECK(((pCreateIls)tbl[0])(NULL, NULL, NULL, 1, &ils) == 0 && ils != NULL, "Hih CreateILSObj");
+            CHECK(((pSetDocIls)tbl[2])(ils, NULL) == 0, "Hih SetDoc valid");
             CHECK(((pCreateLn)tbl[3])(ils, &ln) == 0 && ln != NULL, "Hih CreateLNObj");
             CHECK(((pDestroyLn)tbl[4])(ln) == 0, "Hih DestroyLNObj");
+            CHECK(((pDestroyLn)tbl[4])(ln) == -1, "Hih DestroyLNObj double-free rejected");
             CHECK(((pDestroyIls)tbl[1])(ils) == 0, "Hih DestroyILSObj");
+            CHECK(((pDestroyIls)tbl[1])(ils) == -1, "Hih DestroyILSObj double-free rejected");
         }
     }
 
@@ -581,6 +591,8 @@ static void test_msls31(void)
     CHECK(fSubDisp(sub, &b) == 0 && !b, "LssbFDoneDisplay before DisplaySubline");
     CHECK(fDispSub(sub, &org, 0, NULL) == 0, "LsDisplaySubline");
     CHECK(fSubDisp(sub, &b) == 0 && b, "LssbFDoneDisplay after DisplaySubline");
+    /* Context cannot be destroyed while finished subline is still alive */
+    CHECK(fDestroyCtx(ctx) == -10, "LsDestroyContext while finished subline active -> -10");
     CHECK(fDestroySub(sub) == 0, "LsDestroySubline");
     CHECK(fDestroySub(sub) == -41, "LsDestroySubline double-free -> -41");
 

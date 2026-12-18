@@ -231,14 +231,20 @@ struct LsContext {
     bool       tab_pending = false;
     LSTABINFO_ cur_tab = {};
     size_t     active_lines = 0;
+    size_t     active_sublines = 0;
     std::vector<LsSubline *> subline_stack;
 };
 
+struct BuiltinIlsObj { uint32_t magic; DWORD id; };
+struct BuiltinLnObj  { uint32_t magic; BuiltinIlsObj *ils; };
+
 static pthread_mutex_t g_msls_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::unordered_set<LsContext *> g_contexts;
-static std::unordered_set<LsLine *>    g_lines;
-static std::unordered_set<LsSubline *> g_sublines;
-static std::unordered_set<LsDnode *>   g_dnodes;
+static std::unordered_set<LsContext *>     g_contexts;
+static std::unordered_set<LsLine *>        g_lines;
+static std::unordered_set<LsSubline *>     g_sublines;
+static std::unordered_set<LsDnode *>       g_dnodes;
+static std::unordered_set<BuiltinIlsObj *> g_ils_objs;
+static std::unordered_set<BuiltinLnObj *>  g_ln_objs;
 
 static LsContext *valid_ctx_locked(void *p)
 {
@@ -267,6 +273,10 @@ static LsDnode *valid_dnode_locked(void *p)
 static void destroy_subline_locked(LsSubline *s)
 {
     if (!s || !g_sublines.erase(s)) return;
+    if (!s->is_line_main) {
+        LsContext *ctx = valid_ctx_locked(s->ctx);
+        if (ctx && ctx->active_sublines > 0) ctx->active_sublines--;
+    }
     for (LsDnode *d : s->dnodes) {
         if (g_dnodes.erase(d)) {
             d->magic = 0;
@@ -303,23 +313,27 @@ static void recalc_subline_locked(LsSubline *s)
 
 /* ================================================================== Built-in installed object callbacks */
 
-struct BuiltinIlsObj { uint32_t magic; DWORD id; };
-struct BuiltinLnObj  { uint32_t magic; BuiltinIlsObj *ils; };
-
 static WINAPI LSERR msls_obj_create_ils(void *pols, void *plsc, const void *plscbk, DWORD idObj, void **ppilsobj)
 {
     (void)pols; (void)plsc; (void)plscbk;
     if (!ppilsobj || !tt_mem_writable(ppilsobj, sizeof(*ppilsobj))) return lserrNullOutputParameter;
     auto *o = new (std::nothrow) BuiltinIlsObj{ 0x494C534Fu, idObj };
     if (!o) return lserrOutOfMemory;
+    {
+        tt::ScopedLock lk(g_msls_lock);
+        g_ils_objs.insert(o);
+    }
     *ppilsobj = o;
     return lserrNone;
 }
 static WINAPI LSERR msls_obj_destroy_ils(void *pilsobj)
 {
     auto *o = (BuiltinIlsObj *)pilsobj;
-    if (!o || !tt_mem_readable(o, sizeof(*o)) || o->magic != 0x494C534Fu) return lserrInvalidParameter;
-    o->magic = 0;
+    {
+        tt::ScopedLock lk(g_msls_lock);
+        if (!o || !g_ils_objs.erase(o)) return lserrInvalidParameter;
+        o->magic = 0;
+    }
     delete o;
     return lserrNone;
 }
@@ -327,23 +341,34 @@ static WINAPI LSERR msls_obj_set_doc(void *pilsobj, const void *plsdn)
 {
     (void)plsdn;
     auto *o = (BuiltinIlsObj *)pilsobj;
-    return (o && tt_mem_readable(o, sizeof(*o)) && o->magic == 0x494C534Fu) ? lserrNone : lserrInvalidParameter;
+    tt::ScopedLock lk(g_msls_lock);
+    return (o && g_ils_objs.count(o) && o->magic == 0x494C534Fu) ? lserrNone : lserrInvalidParameter;
 }
 static WINAPI LSERR msls_obj_create_ln(void *pilsobj, void **pplnobj)
 {
     auto *o = (BuiltinIlsObj *)pilsobj;
-    if (!o || !tt_mem_readable(o, sizeof(*o)) || o->magic != 0x494C534Fu) return lserrInvalidParameter;
     if (!pplnobj || !tt_mem_writable(pplnobj, sizeof(*pplnobj))) return lserrNullOutputParameter;
     auto *ln = new (std::nothrow) BuiltinLnObj{ 0x4C4E4F42u, o };
     if (!ln) return lserrOutOfMemory;
+    {
+        tt::ScopedLock lk(g_msls_lock);
+        if (!o || !g_ils_objs.count(o) || o->magic != 0x494C534Fu) {
+            delete ln;
+            return lserrInvalidParameter;
+        }
+        g_ln_objs.insert(ln);
+    }
     *pplnobj = ln;
     return lserrNone;
 }
 static WINAPI LSERR msls_obj_destroy_ln(void *plnobj)
 {
     auto *ln = (BuiltinLnObj *)plnobj;
-    if (!ln || !tt_mem_readable(ln, sizeof(*ln)) || ln->magic != 0x4C4E4F42u) return lserrInvalidParameter;
-    ln->magic = 0;
+    {
+        tt::ScopedLock lk(g_msls_lock);
+        if (!ln || !g_ln_objs.erase(ln)) return lserrInvalidParameter;
+        ln->magic = 0;
+    }
     delete ln;
     return lserrNone;
 }
@@ -566,7 +591,7 @@ static WINAPI LSERR tt_LsDestroyContext(void *plsc)
         tt::ScopedLock lk(g_msls_lock);
         LsContext *ctx = valid_ctx_locked(plsc);
         if (!ctx) return lserrInvalidContext;
-        if (ctx->active_lines > 0 || !ctx->subline_stack.empty()) return lserrContextInUse;
+        if (ctx->active_lines > 0 || ctx->active_sublines > 0 || !ctx->subline_stack.empty()) return lserrContextInUse;
         g_contexts.erase(ctx);
         ctx->magic = 0;
         to_del = ctx;
@@ -1009,6 +1034,7 @@ static WINAPI LSERR tt_LsCreateSubline(void *plsc, LSCP cpFirst, LONG urColumnMa
     sub->ur_col_max = urColumnMax;
     sub->lstflow = lstflow;
     g_sublines.insert(sub);
+    ctx->active_sublines++;
     ctx->subline_stack.push_back(sub);
     return lserrNone;
 }
@@ -1038,7 +1064,7 @@ static WINAPI LSERR tt_LsDestroySubline(void *plssubl)
     LsSubline *sub = valid_subline_locked(plssubl);
     if (!sub) return lserrInvalidSubline;
     if (sub->is_line_main) return lserrWrongSublineState;
-    if (sub->ctx) {
+    if (valid_ctx_locked(sub->ctx)) {
         auto &st = sub->ctx->subline_stack;
         st.erase(std::remove(st.begin(), st.end(), sub), st.end());
     }
