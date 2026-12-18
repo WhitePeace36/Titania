@@ -1338,11 +1338,12 @@ static HANDLE xheap_create(DWORD flags, SIZE_T initial, SIZE_T maximum)
 {
     return (HANDLE)xheap_create_internal(flags, initial, maximum, false);
 }
-static void __attribute__((noinline, cold)) heap_meta_purge_heap(HANDLE h);
+static void __attribute__((noinline, cold)) heap_meta_purge_heap(HANDLE h, std::vector<void *> *to_free);
 /* (under heaps_lock all the way: lookup + unlink + unmap are atomic so concurrent HeapDestroy cannot double-free) */
 static bool xheap_destroy(HANDLE hh)
 {
     if (!hh || ((uintptr_t)hh & 0xFFFF)) return false;
+    std::vector<void *> tag_ptrs_to_free;
     pthread_mutex_lock(&heaps_lock);
     xheap *h = NULL;
     for (xheap *x = heaps_first; x; x = x->next_heap) {
@@ -1362,9 +1363,10 @@ static bool xheap_destroy(HANDLE hh)
         munmap(h->lfh, (sizeof(lfh_state) + 4095u) & ~(size_t)4095u);
     }
     pthread_mutex_destroy(&h->lock); pthread_mutex_destroy(&h->inner);
-    heap_meta_purge_heap(hh);
+    heap_meta_purge_heap(hh, &tag_ptrs_to_free);
     tt_virtual_free(h, 0, MEM_RELEASE);   /* the heap itself */
     pthread_mutex_unlock(&heaps_lock);
+    for (void *p : tag_ptrs_to_free) tt_heap_free(p);
     if (xh_tcache *t = xtc_p; t && t->h == h) { memset(t->bin, 0, sizeof t->bin); memset(t->n, 0, sizeof t->n); t->total = 0; t->h = NULL; }
     return true;
 }
@@ -2197,7 +2199,7 @@ static WINAPI void __attribute__((noinline, cold)) heap_user_info_move(const voi
     pthread_mutex_unlock(&g_heap_meta_lock);
 }
 
-static void __attribute__((noinline, cold)) heap_meta_purge_heap(HANDLE h)
+static void __attribute__((noinline, cold)) heap_meta_purge_heap(HANDLE h, std::vector<void *> *to_free)
 {
     pthread_mutex_lock(&g_heap_meta_lock);
     g_heap_compat.erase(h);
@@ -2209,8 +2211,8 @@ static void __attribute__((noinline, cold)) heap_meta_purge_heap(HANDLE h)
         __atomic_store_n(&g_heap_user_info_count, (uint32_t)g_heap_user_info.size(), __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&g_heap_meta_lock);
-    extern void tt_ntdll_heap_destroy_hook(HANDLE h);
-    tt_ntdll_heap_destroy_hook(h);
+    extern void tt_ntdll_heap_destroy_hook(HANDLE h, std::vector<void *> *to_free);
+    tt_ntdll_heap_destroy_hook(h, to_free);
 }
 
 static void __attribute__((noinline, cold)) heap_compat_set(HANDLE h, ULONG val)
@@ -2422,7 +2424,7 @@ static WINAPI BOOLEAN tt_RtlSetUserFlagsHeap(HANDLE h, ULONG f, void *ptr, ULONG
 #define GMEM_INVALID_HANDLE_ 0x8000
 #define ERROR_NOT_LOCKED_ 158
 #define ERROR_DISCARDED_ 157
-enum { MEM_USED = 1, MEM_MOVEABLE = 2, MEM_DISCARDABLE = 4, MEM_DISCARDED = 8, MEM_DDESHARE = 0x8000 };
+enum { MEM_USED = 1, MEM_MOVEABLE = 2, MEM_DISCARDABLE = 4, MEM_DISCARDED = 8, MEM_BUSY = 0x10, MEM_DDESHARE = 0x8000 };
 struct mem_entry {
     union { struct { uint16_t flags; uint8_t lock; }; mem_entry *next_free; };   /* a free entry's link is aligned: MEM_USED clear */
     void *ptr;
@@ -2558,12 +2560,16 @@ static WINAPI void *tt_LocalFree(void *h)
 {
     if (!h) return NULL;
     if (mem_handle_shaped(h)) {
-        mem_handles_enter();
-        mem_entry *m = mem_from_handle(h);
-        void *p = m ? m->ptr : NULL;
-        if (m) mem_entry_release(m);
-        mem_handles_leave();
-        if (m) { if (p) tt_heap_free(p); return NULL; }
+        for (;;) {
+            mem_handles_enter();
+            mem_entry *m = mem_from_handle(h);
+            if (m && (m->flags & MEM_BUSY)) { mem_handles_leave(); sched_yield(); continue; }
+            void *p = m ? m->ptr : NULL;
+            if (m) mem_entry_release(m);
+            mem_handles_leave();
+            if (m) { if (p) tt_heap_free(p); return NULL; }
+            break;
+        }
     } else {
         size_t w;
         if (mem_fixed_valid(h) && tt_heap_free_checked(h)) return NULL;
@@ -2646,6 +2652,7 @@ static WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
             bool need_alloc = false, need_inplace_priv = false;
             mem_handles_enter();
             mem_entry *m = mem_from_handle(h);
+            if (m && (m->flags & MEM_BUSY)) { mem_handles_leave(); sched_yield(); continue; }
             if (!m) err = ERROR_INVALID_HANDLE;
             else if (f & LMEM_MODIFY_) { if (f & LMEM_DISCARDABLE_) m->flags |= MEM_DISCARDABLE; ret = h; }
             else if (f & LMEM_DISCARDABLE_) err = ERROR_INVALID_PARAMETER;
@@ -2660,6 +2667,7 @@ static WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
                         if (!p) err = ERROR_NOT_ENOUGH_MEMORY;
                         else { m->flags &= ~MEM_DISCARDED; ret = h; }
                     } else {
+                        m->flags |= MEM_BUSY;
                         need_inplace_priv = true;
                     }
                 } else if (heap_classify(old) == HEAP_OURS) {
@@ -2685,8 +2693,16 @@ static WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
             if (free_after) { tt_heap_free(free_after); break; }
             if (need_inplace_priv) {
                 void *p = mem_block_realloc(old, n, zero, true);
-                if (!p) err = ERROR_NOT_ENOUGH_MEMORY;
-                else ret = h;
+                mem_handles_enter();
+                m = mem_from_handle(h);
+                if (m) {
+                    m->flags &= ~MEM_BUSY;
+                    if (p) { m->flags &= ~MEM_DISCARDED; ret = h; }
+                    else err = ERROR_NOT_ENOUGH_MEMORY;
+                } else {
+                    err = ERROR_INVALID_HANDLE;
+                }
+                mem_handles_leave();
                 break;
             }
             if (!need_alloc) break;
@@ -2699,7 +2715,7 @@ static WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
             if (!m) {
                 err = ERROR_INVALID_HANDLE;
                 free_after = np;
-            } else if (m->ptr != old || (old && m->lock && !(f & LMEM_MOVEABLE_))) {
+            } else if ((m->flags & MEM_BUSY) || m->ptr != old || (old && m->lock && !(f & LMEM_MOVEABLE_))) {
                 free_after = np;
                 retry = true;
             } else {
@@ -2718,7 +2734,8 @@ static WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
             mem_handles_leave();
             if (moved_from) heap_user_info_moved(moved_from, moved_to);
             if (free_after) tt_heap_free(free_after);
-            if (!retry) break;
+            if (retry) { sched_yield(); continue; }
+            break;
         }
     } else if (!mem_fixed_valid(h)) err = ERROR_INVALID_HANDLE;
     else if (f & LMEM_MODIFY_) ret = h;

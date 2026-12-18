@@ -633,8 +633,8 @@ static WINAPI WCHAR *tt_RtlQueryTagHeap(HANDLE heap, ULONG flags, USHORT tag_ind
     return name;
 }
 
-extern void tt_k32_heap_destroy_hook(HANDLE h);
-void tt_ntdll_heap_destroy_hook(HANDLE h)
+extern void tt_k32_heap_destroy_hook(HANDLE h, std::vector<void *> *to_free);
+void tt_ntdll_heap_destroy_hook(HANDLE h, std::vector<void *> *to_free)
 {
     if (!h) return;
     {
@@ -642,7 +642,7 @@ void tt_ntdll_heap_destroy_hook(HANDLE h)
         g_heap_tags.erase(h);
         g_heap_protected.erase(h);
     }
-    tt_k32_heap_destroy_hook(h);
+    tt_k32_heap_destroy_hook(h, to_free);
 }
 
 /* ================================================================== Locks & Critical Sections */

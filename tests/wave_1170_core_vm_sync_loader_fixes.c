@@ -54,6 +54,7 @@ static volatile LONG g_abba_stop = 0;
 
 typedef HRESULT (WINAPI *SetThreadDescription_t)(HANDLE, PCWSTR);
 typedef HRESULT (WINAPI *GetThreadDescription_t)(HANDLE, PWSTR *);
+typedef DWORD (WINAPI *HeapCreateTagsW_t)(HANDLE, DWORD, PCWSTR, PCWSTR);
 
 static DWORD WINAPI heap_locker_thread(void *arg)
 {
@@ -64,6 +65,8 @@ static DWORD WINAPI heap_locker_thread(void *arg)
             void *p = LocalLock(hMov);
             if (p) LocalUnlock(hMov);
             LocalFlags(hMov);
+            HANDLE tmp[4];
+            GetProcessHeaps(4, tmp);
             SwitchToThread();
             HeapUnlock(hHeap);
         }
@@ -76,6 +79,7 @@ static void test_heaplock_abba(void)
     HMODULE k32 = GetModuleHandleA("kernel32.dll");
     SetThreadDescription_t pSetDesc = (SetThreadDescription_t)(void *)GetProcAddress(k32, "SetThreadDescription");
     GetThreadDescription_t pGetDesc = (GetThreadDescription_t)(void *)GetProcAddress(k32, "GetThreadDescription");
+    HeapCreateTagsW_t pHeapCreateTagsW = (HeapCreateTagsW_t)(void *)GetProcAddress(k32, "HeapCreateTagsW");
 
     HGLOBAL hMov = LocalAlloc(LMEM_MOVEABLE | LMEM_ZEROINIT, 64);
     HGLOBAL hWork = LocalAlloc(LMEM_MOVEABLE | LMEM_ZEROINIT, 64);
@@ -91,6 +95,30 @@ static void test_heaplock_abba(void)
         SIZE_T sz = (i % 4 == 0) ? 0 : ((i % 3 == 0) ? 4096 : (SIZE_T)(64 + (i % 17) * 128));
         HGLOBAL nr = LocalReAlloc(hWork, sz, LMEM_MOVEABLE | LMEM_ZEROINIT);
         CHECK(nr == hWork, "LocalReAlloc(%zu) failed err=%lu", (size_t)sz, (unsigned long)GetLastError());
+
+        /* Locked >16 KiB moveable in-place shrink/grow (exercises MEM_BUSY path) */
+        if (i % 16 == 0) {
+            HGLOBAL hBig = LocalAlloc(LMEM_MOVEABLE | LMEM_ZEROINIT, 32768);
+            CHECK(hBig != NULL, "LocalAlloc 32K failed");
+            if (hBig) {
+                void *bp = LocalLock(hBig);
+                CHECK(bp != NULL, "LocalLock 32K failed");
+                HGLOBAL b2 = LocalReAlloc(hBig, 24576, 0);
+                CHECK(b2 == hBig, "locked 32K in-place LocalReAlloc shrink failed err=%lu", (unsigned long)GetLastError());
+                if (bp) LocalUnlock(hBig);
+                LocalFree(hBig);
+            }
+        }
+
+        /* HeapDestroy on a HeapCreateTagsW-tagged private heap while HeapLock holds process heap */
+        if (pHeapCreateTagsW && (i % 16 == 0)) {
+            HANDLE ph = HeapCreate(0, 0, 0);
+            if (ph) {
+                static const WCHAR ktags[] = L"T1\0T2\0";
+                pHeapCreateTagsW(ph, 0, L"K_", ktags);
+                CHECK(HeapDestroy(ph), "HeapDestroy tagged private heap failed");
+            }
+        }
 
         if (pSetDesc && pGetDesc) {
             WCHAR name[32];

@@ -6638,6 +6638,7 @@ void tt_loader_unlock_for_thread_exit(void)
     pid_t me = (pid_t)syscall(SYS_gettid);
     bool owns_lock = ((pid_t)__atomic_load_n(&tt_loader_lock.__data.__owner, __ATOMIC_ACQUIRE) == me);
     if (!owns_lock && !tl_attaching_top && !tl_snap_top) return;
+    if (!owns_lock) pthread_mutex_lock(&tt_loader_lock);
     while (tls_attaching_frame *af = tl_attaching_top) {
         tl_attaching_top = af->prev;
         if (af->m) af->m->attaching = false;
@@ -6650,7 +6651,10 @@ void tt_loader_unlock_for_thread_exit(void)
             release_snapshot(tmp, sf->rel0);
         }
     }
-    if (!owns_lock) return;
+    if (!owns_lock) {
+        pthread_mutex_unlock(&tt_loader_lock);
+        return;
+    }
     loader_lock_mirror.RecursionCount = 0;
     loader_lock_mirror.OwningThread = NULL;
     loader_lock_mirror.LockCount = -1;

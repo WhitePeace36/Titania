@@ -2432,22 +2432,18 @@ static WINAPI DWORD tt_HeapCreateTagsW(HANDLE hHeap, DWORD dwFlags, const WCHAR 
     return first_index << 18u; /* HEAP_TAG_SHIFT = 18 */
 }
 
-void tt_k32_heap_destroy_hook(HANDLE h)
+void tt_k32_heap_destroy_hook(HANDLE h, std::vector<void *> *to_free)
 {
     if (!h) return;
-    std::vector<WCHAR *> to_free;
-    {
-        tt::ScopedLock l(g_heap_k2_lock);
-        auto it = g_heap_tags_k2.find(h);
-        if (it != g_heap_tags_k2.end()) {
-            to_free.reserve(it->second.tags.size());
-            for (auto &e : it->second.tags)
-                if (e.guest_name) to_free.push_back(e.guest_name);
-            g_heap_tags_k2.erase(it);
-        }
-        g_heap_flags_k2.erase(h);
+    tt::ScopedLock l(g_heap_k2_lock);
+    auto it = g_heap_tags_k2.find(h);
+    if (it != g_heap_tags_k2.end()) {
+        if (to_free) to_free->reserve(to_free->size() + it->second.tags.size());
+        for (auto &e : it->second.tags)
+            if (e.guest_name && to_free) to_free->push_back(e.guest_name);
+        g_heap_tags_k2.erase(it);
     }
-    for (WCHAR *p : to_free) tt_heap_free(p);
+    g_heap_flags_k2.erase(h);
 }
 
 static WINAPI WCHAR *tt_HeapQueryTagW(HANDLE hHeap, DWORD dwFlags, WORD wTagIndex,
