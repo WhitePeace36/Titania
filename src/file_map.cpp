@@ -17,32 +17,53 @@ void tt_vm_unmap(void *addr, size_t size);
 uintptr_t tt_vm_find(size_t size, uintptr_t lo, uintptr_t hi, size_t align, bool top_down);   /* kernel32_vm.cpp */
 int tt_builtin_image_view_fill(uint8_t *base, size_t size);   /* loader.cpp */
 void tt_memory_register_flags(void *base, size_t size, DWORD prot, DWORD type, void *alloc_base, uint8_t flags);   /* kernel32_vm.cpp */
+#ifndef MFD_NOEXEC_SEAL
+#define MFD_NOEXEC_SEAL 0x0008U
+#endif
+#ifndef MFD_EXEC
+#define MFD_EXEC 0x0010U
+#endif
 namespace {
+int64_t pread_all(int fd, void *buf, size_t len, uint64_t off)
+{
+    uint8_t *p = (uint8_t *)buf;
+    size_t got = 0;
+    while (got < len) {
+        if (off > (uint64_t)INT64_MAX - got) { errno = EOVERFLOW; return -1; }
+        ssize_t r = pread(fd, p + got, len - got, (off_t)(off + got));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (r == 0) break;
+        got += (size_t)r;
+    }
+    return (int64_t)got;
+}
 struct pe_layout { uint32_t image_size, headers, align; uint64_t image_base; bool pe64; };
 /* a valid PE image of either architecture (Windows maps any machine with SEC_IMAGE) */
 bool pe_layout_of(int fd, pe_layout *l, std::vector<uint8_t> &hdr)
 {
     hdr.assign(4096, 0);
-    ssize_t n;
-    do { n = pread(fd, hdr.data(), hdr.size(), 0); } while (n < 0 && errno == EINTR);
+    int64_t n = pread_all(fd, hdr.data(), hdr.size(), 0);
     if (n < 0x40 || hdr[0] != 'M' || hdr[1] != 'Z') return false;
     uint32_t pe; memcpy(&pe, &hdr[0x3C], 4);
     /* the signature, the file header and the smallest optional header must lie in what was read (review 75 F2:
      * n - 0x78 underflowed for files of 64-119 bytes, and any e_lfanew passed) */
-    if ((size_t)n < 0x78 || pe > (size_t)n - 0x78 || memcmp(&hdr[pe], "PE\0\0", 4)) return false;
+    if ((uint64_t)n < 0x78 || pe > (uint64_t)n - 0x78 || memcmp(&hdr[pe], "PE\0\0", 4)) return false;
     uint16_t nsec, ohsize, magic;
     memcpy(&nsec, &hdr[pe + 6], 2); memcpy(&ohsize, &hdr[pe + 20], 2); memcpy(&magic, &hdr[pe + 24], 2);
     if (magic != 0x10B && magic != 0x20B) return false;
     l->pe64 = magic == 0x20B;
     /* a section table that ends beyond the first 4 KiB (review 75 F4): the headers are read up to its end */
     size_t need = (size_t)pe + 24 + ohsize + (size_t)nsec * 40;
-    if (need > hdr.size() && n == (ssize_t)hdr.size()) {
+    if (need > hdr.size() && (uint64_t)n == hdr.size()) {
         hdr.assign(need, 0);
-        n = pread(fd, hdr.data(), need, 0);
+        n = pread_all(fd, hdr.data(), need, 0);
         if (n < 0x78) return false;
     }
     const uint8_t *oh = &hdr[pe + 24];
-    if (need > (size_t)n || ohsize < (l->pe64 ? 112 : 96)) return false;
+    if (need > (uint64_t)n || ohsize < (l->pe64 ? 112 : 96)) return false;
     memcpy(&l->align, oh + 32, 4); memcpy(&l->image_size, oh + 56, 4); memcpy(&l->headers, oh + 60, 4);
     if (l->pe64) memcpy(&l->image_base, oh + 24, 8); else { uint32_t b; memcpy(&b, oh + 28, 4); l->image_base = b; }
     if (!l->image_size || l->image_size > (1u << 30) || l->headers > l->image_size || !l->align) return false;
@@ -103,9 +124,7 @@ void *map_image_view(int fd, void *want, uint64_t off, SIZE_T req_len, uintptr_t
     uint16_t nsec, ohsize; memcpy(&nsec, &hdr[pe + 6], 2); memcpy(&ohsize, &hdr[pe + 20], 2);
     auto fill_image = [&](uint8_t *dst) -> bool {
         size_t hbytes = std::min<size_t>(std::max<size_t>(l.headers, (size_t)pe + 24 + ohsize + (size_t)nsec * 40), img_size);
-        ssize_t r;
-        do { r = pread(fd, dst, hbytes, 0); } while (r < 0 && errno == EINTR);
-        if (r < 0) { *err = 30 /* ERROR_READ_FAULT */; return false; }
+        if (pread_all(fd, dst, hbytes, 0) < 0) { *err = 30 /* ERROR_READ_FAULT */; return false; }
         const uint8_t *sh = hdr.data() + pe + 24 + ohsize;
         for (uint16_t i = 0; i < nsec; i++, sh += 40) {
             uint32_t vsize, va, rsize, rptr;
@@ -113,8 +132,7 @@ void *map_image_view(int fd, void *want, uint64_t off, SIZE_T req_len, uintptr_t
             uint32_t n = vsize ? std::min(vsize, rsize) : rsize;
             if (!rptr || !n || va >= img_size) continue;
             if (n > img_size - va) n = (uint32_t)(img_size - va);
-            do { r = pread(fd, dst + va, n, rptr); } while (r < 0 && errno == EINTR);
-            if (r < 0) { *err = 30 /* ERROR_READ_FAULT */; return false; }
+            if (pread_all(fd, dst + va, n, rptr) < 0) { *err = 30 /* ERROR_READ_FAULT */; return false; }
         }
         /* Windows/Wine contract: NtMapViewOfSection(SEC_IMAGE) maps the image at the alternate base
          * WITHOUT pre-relocating PE .reloc entries and returns STATUS_IMAGE_NOT_AT_BASE (0x40000003). */
@@ -363,7 +381,9 @@ static HANDLE create_file_mapping_u8(HANDLE file, void *sa, DWORD prot, DWORD hi
     if (file == INVALID_HANDLE_VALUE && nm) return named_section(nm, pn, -1, size, prot, sa, access, from_cfm);   /* shared with other processes */
     if (file == INVALID_HANDLE_VALUE) {
         if (!size) { tt_set_last_error(ERROR_INVALID_PARAMETER); free(pn); return NULL; }
-        fd = memfd_create("titania-mapping", MFD_CLOEXEC);
+        unsigned mfd_flags = MFD_CLOEXEC | ((prot & 0xFFu) >= 0x20u ? MFD_EXEC : MFD_NOEXEC_SEAL);
+        fd = memfd_create("titania-mapping", mfd_flags);
+        if (fd < 0 && errno == EINVAL) fd = memfd_create("titania-mapping", MFD_CLOEXEC);
         /* Eagerly pre-allocate only small committed sections (<= 4 MiB); larger or SEC_RESERVE
          * sections use sparse ftruncate so they demand-zero like Windows and >= 4 GiB works on i386. */
         constexpr uint64_t SMALL_FILL_MAX = 4u << 20;

@@ -225,6 +225,23 @@ bool accepts(RollForward rf, const Ver &req, const Ver &have)
 
 /* ------------------------------------------------------------------ files */
 
+int64_t pread_all(int fd, void *buf, size_t len, int64_t off)
+{
+    uint8_t *p = (uint8_t *)buf;
+    size_t got = 0;
+    while (got < len) {
+        if (off < 0 || (uint64_t)off > (uint64_t)INT64_MAX - got) { errno = EOVERFLOW; return -1; }
+        ssize_t r = pread(fd, p + got, len - got, (off_t)(off + (int64_t)got));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (r == 0) break;
+        got += (size_t)r;
+    }
+    return (int64_t)got;
+}
+
 bool read_small(const std::string &path, std::string &out, size_t max = 1 << 20)
 {
     int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
@@ -320,9 +337,9 @@ int apphost_kind(const uint8_t *base, const std::string &path, std::string &rc)
     /* the bundle header (src/native/corehost/bundle/header.cpp): major, minor, file count, the bundle id (a 7-bit-encoded
      * length and UTF-8), then from version 2 the deps.json and runtimeconfig.json locations (offset, size) and flags */
     unsigned char h[12 + 5 + 255 + 40];
-    ssize_t got = -1;
+    int64_t got = -1;
     if (!fstat(fd, &st) && S_ISREG(st.st_mode) && off < st.st_size) {
-        do { got = pread(fd, h, sizeof h, off); } while (got < 0 && errno == EINTR);
+        got = pread_all(fd, h, sizeof h, off);
     }
     if (got >= 17) {   /* bug (review 135 F4): a header near the end of the file was read past what pread returned */
         uint32_t major;
@@ -337,7 +354,7 @@ int apphost_kind(const uint8_t *base, const std::string &path, std::string &rc)
             /* rc_off + rc_size could overflow (review 135 F4) */
             if (rc_off > 0 && rc_size > 0 && rc_size <= (1 << 20) && rc_off <= st.st_size - rc_size) {
                 rc.resize((size_t)rc_size);
-                if (pread(fd, rc.data(), rc.size(), rc_off) == (ssize_t)rc.size()) kind = 2;
+                if (pread_all(fd, rc.data(), rc.size(), rc_off) == (int64_t)rc.size()) kind = 2;
                 else rc.clear();
             }
         }

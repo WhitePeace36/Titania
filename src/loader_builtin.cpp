@@ -1260,8 +1260,8 @@ static uint16_t stub_arg_bytes(const char *dll, const char *func)
  * cannot be flipped RW and back; and no writable alias of live code stays around, review 141 L4). Without memfd (a
  * seccomp filter, an old kernel) each stub gets a page of its own, written and then made read-execute. NULL when no
  * memory is left (the import then fails, review 141 L5). */
-#ifndef MFD_NOEXEC_SEAL
-#define MFD_NOEXEC_SEAL 0x0008U
+#ifndef MFD_EXEC
+#define MFD_EXEC 0x0010U
 #endif
 /* a stub of dll!func that calls target(stub_info *): tt_unimplemented, or the delay-load failure function */
 static void *stub_build(const char *dll, const char *func, void *target)
@@ -1276,9 +1276,8 @@ static void *stub_build(const char *dll, const char *func, void *target)
     size_t page = (size_t)sysconf(_SC_PAGESIZE);
     if (!no_memfd && (!pool || used + 32 > cap)) {
         size_t n = 1 << 16;
-        /* MFD_NOEXEC_SEAL (no execve of it; mapping it executable still works): needed under vm.memfd_noexec=2;
-         * kernels before 6.3 refuse the flag */
-        int fd = memfd_create("titania-stubs", MFD_CLOEXEC | MFD_NOEXEC_SEAL);
+        /* MFD_EXEC keeps the memfd executable under vm.memfd_noexec=1; kernels before 6.3 reject it with EINVAL */
+        int fd = memfd_create("titania-stubs", MFD_CLOEXEC | MFD_EXEC);
         if (fd < 0 && errno == EINVAL) fd = memfd_create("titania-stubs", MFD_CLOEXEC);
         void *x = MAP_FAILED;
         if (fd >= 0 && tt_fd_fill(fd, n)) x = tt_vm_mmap_user(n, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);

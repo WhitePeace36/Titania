@@ -1140,9 +1140,18 @@ static USHORT section_image_machine(HANDLE sec)
     tt::Ref o = tt::handle(sec, TT_OBJ_MAPPING);
     if (!o || !(o->u.mapping.prot & SEC_IMAGE) || o->u.mapping.fd < 0) return 0;
     auto rd = [&](void *p, size_t n, off_t at) {
-        ssize_t r;
-        do r = pread(o->u.mapping.fd, p, n, at); while (r < 0 && errno == EINTR);
-        return r == (ssize_t)n;
+        uint8_t *dst = (uint8_t *)p;
+        size_t got = 0;
+        while (got < n) {
+            ssize_t r = pread(o->u.mapping.fd, dst + got, n - got, at + (off_t)got);
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            if (r == 0) break;
+            got += (size_t)r;
+        }
+        return got == n;
     };
     uint32_t pe = 0;
     USHORT m = 0;

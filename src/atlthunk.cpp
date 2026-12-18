@@ -30,9 +30,15 @@ struct ThunkSlab {
 pthread_mutex_t g_thunk_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<ThunkSlab> g_slabs;
 
+#ifndef MFD_EXEC
+#define MFD_EXEC 0x0010U
+#endif
+
 bool alloc_slab(ThunkSlab &slab)
 {
-    int fd = memfd_create("titania_atlthunk", MFD_CLOEXEC);
+    /* MFD_EXEC keeps the memfd executable under vm.memfd_noexec=1; Linux < 6.3 rejects it with EINVAL. */
+    int fd = memfd_create("titania_atlthunk", MFD_CLOEXEC | MFD_EXEC);
+    if (fd < 0 && errno == EINVAL) fd = memfd_create("titania_atlthunk", MFD_CLOEXEC);
     if (fd >= 0) {
         if (tt_fd_fill(fd, THUNK_PAGE_SIZE)) {
             void *rw = tt_vm_mmap_user(THUNK_PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);

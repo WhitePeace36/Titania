@@ -1670,10 +1670,30 @@ struct MapiMemoryStream final : IStream_ {
         ULONG got = 0;
         HRESULT hr = S_OK;
         if (fd_ >= 0) {
-            ssize_t r;
-            do { r = pread(fd_, pv, cb, (off_t)pos_); } while (r < 0 && errno == EINTR);
-            if (r < 0) hr = (HRESULT)0x8003001E; /* STG_E_READFAULT */
-            else if (r > 0) { got = (ULONG)r; pos_ += (size_t)r; }
+            uint8_t *dst = (uint8_t *)pv;
+            while (got < cb) {
+#if TT_64
+                if ((uint64_t)pos_ > (uint64_t)INT64_MAX) {
+                    hr = (HRESULT)0x8003001E; /* STG_E_READFAULT */
+                    break;
+                }
+#endif
+                ssize_t r = pread(fd_, dst + got, (size_t)(cb - got), (off_t)pos_);
+                if (r < 0) {
+                    if (errno == EINTR) continue;
+                    hr = (HRESULT)0x8003001E; /* STG_E_READFAULT */
+                    break;
+                }
+                if (r == 0) break;
+                got += (ULONG)r;
+                size_t next_pos = 0;
+                if (__builtin_add_overflow(pos_, (size_t)r, &next_pos)) {
+                    pos_ = SIZE_MAX;
+                    hr = (HRESULT)0x8003001E; /* STG_E_READFAULT */
+                    break;
+                }
+                pos_ = next_pos;
+            }
         } else {
             size_t avail = pos_ < data_.size() ? data_.size() - pos_ : 0;
             size_t n = std::min<size_t>(cb, avail);
@@ -1693,10 +1713,35 @@ struct MapiMemoryStream final : IStream_ {
         ULONG put = 0;
         HRESULT hr = S_OK;
         if (fd_ >= 0) {
-            ssize_t w;
-            do { w = pwrite(fd_, pv, cb, (off_t)pos_); } while (w < 0 && errno == EINTR);
-            if (w < 0) hr = (HRESULT)0x8003001D; /* STG_E_WRITEFAULT */
-            else if (w > 0) { put = (ULONG)w; pos_ += (size_t)w; }
+            const uint8_t *src = (const uint8_t *)pv;
+            while (put < cb) {
+#if TT_64
+                if ((uint64_t)pos_ > (uint64_t)INT64_MAX) {
+                    hr = (HRESULT)0x80030070; /* STG_E_MEDIUMFULL */
+                    break;
+                }
+#endif
+                ssize_t w = pwrite(fd_, src + put, (size_t)(cb - put), (off_t)pos_);
+                if (w < 0) {
+                    if (errno == EINTR) continue;
+                    hr = (errno == ENOSPC || errno == EDQUOT || errno == EFBIG)
+                             ? (HRESULT)0x80030070 /* STG_E_MEDIUMFULL */
+                             : (HRESULT)0x8003001D; /* STG_E_WRITEFAULT */
+                    break;
+                }
+                if (w == 0) {
+                    hr = (HRESULT)0x80030070; /* STG_E_MEDIUMFULL */
+                    break;
+                }
+                put += (ULONG)w;
+                size_t next_pos = 0;
+                if (__builtin_add_overflow(pos_, (size_t)w, &next_pos)) {
+                    pos_ = SIZE_MAX;
+                    hr = (HRESULT)0x80030070; /* STG_E_MEDIUMFULL */
+                    break;
+                }
+                pos_ = next_pos;
+            }
         } else {
             size_t end = 0;
             if (__builtin_add_overflow(pos_, (size_t)cb, &end) || end > MAX_MAPI_STREAM_BYTES) {

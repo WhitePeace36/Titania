@@ -3379,3 +3379,14 @@ src/services.cpp          ^(services|wave_1075_aion2_services_wmi|wave_1125_bo4_
 src/shlwapi_path.cpp      ^(shlwapi|wave_947|wave_1125_bo4_uring_shlwapi_parity)\b
 src/mscms.cpp             ^wave_1125_bo4_uring_shlwapi_parity\b
 src/process_env.cpp       ^wave_1125_bo4_uring_shlwapi_parity\b
+# wave_1127: executable memfd MFD_EXEC siblings & PE-image/file pread/pwrite full-transfer loops
+tests/wave_1127_memfd_exec_shortread_siblings.c ^wave_1127_memfd_exec_shortread_siblings\b
+src/loader_builtin.cpp    ^wave_1127_memfd_exec_shortread_siblings\b
+src/atlthunk.cpp          ^wave_1127_memfd_exec_shortread_siblings\b
+src/file_map.cpp          ^wave_1127_memfd_exec_shortread_siblings\b
+src/ntdll_vm.cpp          ^wave_1127_memfd_exec_shortread_siblings\b
+src/loader_image.cpp      ^wave_1127_memfd_exec_shortread_siblings\b
+src/kernel32_vm.cpp       ^wave_1127_memfd_exec_shortread_siblings\b
+src/kernel32_p3_ext.cpp   ^wave_1127_memfd_exec_shortread_siblings\b
+src/mapi32.cpp            ^wave_1127_memfd_exec_shortread_siblings\b
+src/redist_dotnet.cpp     ^wave_1127_memfd_exec_shortread_siblings\b

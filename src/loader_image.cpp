@@ -344,8 +344,16 @@ static bool image_cache_map(const char *path, const struct stat *st, const uint8
 static off_t pe_mapped_length(int fd, off_t size)
 {
     uint8_t h[4096];
-    ssize_t n;
-    do { n = pread(fd, h, sizeof h, 0); } while (n < 0 && errno == EINTR);
+    size_t n = 0;
+    while (n < sizeof h) {
+        ssize_t r = pread(fd, h + n, sizeof h - n, (off_t)n);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return size;
+        }
+        if (r == 0) break;
+        n += (size_t)r;
+    }
     if (n < 0x40 || h[0] != 'M' || h[1] != 'Z') return size;
     uint32_t pe; memcpy(&pe, h + 0x3c, 4);
     if ((uint64_t)pe + 24 > (uint64_t)n || memcmp(h + pe, "PE\0\0", 4)) return size;

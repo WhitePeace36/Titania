@@ -4165,6 +4165,22 @@ static WINAPI SIZE_T tt_GetLargePageMinimum(void) { return 2u << 20; }
  * file views, and what host libraries (Vulkan drivers: mapped buffers the program sees) map. What ld.so loaded
  * before stays where it is. Large-address-aware programs keep all 4 GiB. */
 bool tt_kuser_reserved;   /* 0x7FFE0000 is ours to map over (kuser.cpp) */
+static int64_t pread_full(int fd, void *buf, size_t n, off_t off)
+{
+    uint8_t *p = (uint8_t *)buf;
+    size_t got = 0;
+    while (got < n) {
+        if (off < 0 || (uint64_t)off > (uint64_t)INT64_MAX - got) { errno = EOVERFLOW; return -1; }
+        ssize_t r = pread(fd, p + got, n - got, (off_t)((uint64_t)off + got));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (r == 0) break;
+        got += (size_t)r;
+    }
+    return (int64_t)got;
+}
 #ifdef __x86_64__
 uintptr_t tt_max_app_address(void) { return (uintptr_t)0x7FFFFFFEFFFFull; }
 void tt_vm_seal_above_user_limit(void) {}
@@ -4339,8 +4355,8 @@ void tt_address_space_init(const char *exe, char **argv)
     fd = open(exe, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return;
     uint8_t h[0x40]; uint32_t pe = 0; uint8_t nt[24 + 72];
-    if (pread(fd, h, sizeof h, 0) == (ssize_t)sizeof h && h[0] == 'M' && h[1] == 'Z' && (pe = *(uint32_t *)(h + 0x3C), true) &&
-        pread(fd, nt, sizeof nt, pe) == (ssize_t)sizeof nt && !memcmp(nt, "PE\0\0", 4) && *(uint16_t *)(nt + 24) == 0x20B &&
+    if (pread_full(fd, h, sizeof h, 0) == (int64_t)sizeof h && h[0] == 'M' && h[1] == 'Z' && (pe = *(uint32_t *)(h + 0x3C), true) &&
+        pread_full(fd, nt, sizeof nt, (off_t)pe) == (int64_t)sizeof nt && !memcmp(nt, "PE\0\0", 4) && *(uint16_t *)(nt + 24) == 0x20B &&
         (*(uint16_t *)(nt + 24 + 70) & 0x20)) {
         uint32_t rnd = 0;
         if (getrandom(&rnd, sizeof rnd, 0) != (ssize_t)sizeof rnd) rnd = (uint32_t)getpid() * 2654435761u;
@@ -4400,25 +4416,19 @@ static void preload_host_libraries(void)
     typedef int (*enum_t)(const char *, uint32_t *, void *);
     if (enum_t e = (enum_t)dlsym(vk, "vkEnumerateInstanceExtensionProperties")) { uint32_t n = 0; e(NULL, &n, NULL); }   /* loads the drivers */
 }
-static ssize_t pread_eintr(int fd, void *buf, size_t n, off_t off)
-{
-    ssize_t r;
-    do { r = pread(fd, buf, n, off); } while (r < 0 && errno == EINTR);
-    return r;
-}
 /* the program's import table names a graphics DLL (read from the file: nothing is mapped yet) */
 static bool imports_graphics(int fd)
 {
     uint8_t h[0x40]; uint8_t nt[24 + 240]; 
-    if (pread_eintr(fd, h, sizeof h, 0) != (ssize_t)sizeof h) return false;
+    if (pread_full(fd, h, sizeof h, 0) != (int64_t)sizeof h) return false;
     uint32_t pe = *(uint32_t *)(h + 0x3C);
-    if (pread_eintr(fd, nt, sizeof nt, pe) < 24 + 0x70) return false;
+    if (pread_full(fd, nt, sizeof nt, (off_t)pe) < 24 + 0x70) return false;
     unsigned nsec = *(uint16_t *)(nt + 6), ohsz = *(uint16_t *)(nt + 20);
     bool plus = *(uint16_t *)(nt + 24) == 0x20B;
     uint32_t imp_rva = *(uint32_t *)(nt + 24 + (plus ? 112 : 96) + 8), imp_size = *(uint32_t *)(nt + 24 + (plus ? 112 : 96) + 12);
     if (!imp_rva || nsec > 96 || *(uint32_t *)(nt + 24 + (plus ? 108 : 92)) < 2) return false;   /* NumberOfRvaAndSizes */
     uint8_t sec[96 * 40];
-    if (pread_eintr(fd, sec, nsec * 40, pe + 24 + ohsz) != (ssize_t)(nsec * 40)) return false;
+    if (pread_full(fd, sec, nsec * 40, (off_t)pe + 24 + ohsz) != (int64_t)(nsec * 40)) return false;
     auto off = [&](uint32_t rva) -> off_t {
         for (unsigned i = 0; i < nsec; i++) {
             uint32_t va = *(uint32_t *)(sec + i * 40 + 12), raw = *(uint32_t *)(sec + i * 40 + 16), ptr = *(uint32_t *)(sec + i * 40 + 20);
@@ -4430,9 +4440,9 @@ static bool imports_graphics(int fd)
     for (uint32_t i = 0; i < 512 && (i + 1) * 20 <= (imp_size ? imp_size : 512 * 20); i++) {
         uint8_t d[20]; char name[32] = "";
         off_t o = off(imp_rva + i * 20);
-        if (o < 0 || pread_eintr(fd, d, 20, o) != 20 || !*(uint32_t *)(d + 12)) break;
+        if (o < 0 || pread_full(fd, d, 20, o) != 20 || !*(uint32_t *)(d + 12)) break;
         off_t no = off(*(uint32_t *)(d + 12));
-        if (no < 0 || pread_eintr(fd, name, sizeof name - 1, no) <= 0) continue;
+        if (no < 0 || pread_full(fd, name, sizeof name - 1, no) <= 0) continue;
         for (const char *g : gfx) if (!strncasecmp(name, g, strlen(g))) return true;
     }
     return false;
@@ -4445,11 +4455,11 @@ void tt_address_space_init(const char *exe, char **argv)
     int fd = open(exe, O_RDONLY | O_CLOEXEC);
     if (fd >= 0) {
         uint8_t h[0x40]; uint32_t pe = 0; uint8_t fh[24];
-        if (pread_eintr(fd, h, sizeof h, 0) == (ssize_t)sizeof h && h[0] == 'M' && h[1] == 'Z' && (pe = *(uint32_t *)(h + 0x3C), true) &&
-            pread_eintr(fd, fh, sizeof fh, pe) == (ssize_t)sizeof fh && !memcmp(fh, "PE\0\0", 4)) {
+        if (pread_full(fd, h, sizeof h, 0) == (int64_t)sizeof h && h[0] == 'M' && h[1] == 'Z' && (pe = *(uint32_t *)(h + 0x3C), true) &&
+            pread_full(fd, fh, sizeof fh, (off_t)pe) == (int64_t)sizeof fh && !memcmp(fh, "PE\0\0", 4)) {
             laa = laa || (*(uint16_t *)(fh + 4 + 18) & 0x20);   /* IMAGE_FILE_LARGE_ADDRESS_AWARE */
             uint32_t base = 0, size = 0;   /* ImageBase, SizeOfImage (PE32 optional header +28, +56) */
-            if (pread_eintr(fd, &base, 4, (off_t)pe + 24 + 28) == 4 && pread_eintr(fd, &size, 4, (off_t)pe + 24 + 56) == 4 &&
+            if (pread_full(fd, &base, 4, (off_t)pe + 24 + 28) == 4 && pread_full(fd, &size, 4, (off_t)pe + 24 + 56) == 4 &&
                 base >= 0x10000u && size && size <= 0x80000000u - base) {
                 vm_exe_lo = base; vm_exe_hi = up64k((uintptr_t)base + size);
             }
@@ -4457,7 +4467,7 @@ void tt_address_space_init(const char *exe, char **argv)
         /* a GUI program: most engines load their renderer through a DLL of their own or by name, which the
          * program's import table does not show */
         uint16_t subsystem = 0;
-        bool gui = pe && pread_eintr(fd, &subsystem, 2, (off_t)pe + 24 + 68) == 2 && subsystem == 2;   /* IMAGE_SUBSYSTEM_WINDOWS_GUI */
+        bool gui = pe && pread_full(fd, &subsystem, 2, (off_t)pe + 24 + 68) == 2 && subsystem == 2;   /* IMAGE_SUBSYSTEM_WINDOWS_GUI */
         const char *pre = getenv("TITANIA_PRELOAD_GPU");
         if (!laa && (pre ? !strcmp(pre, "1") : gui || imports_graphics(fd))) {
             extern void tt_set_driver_exe_name_path(const char *path);   /* opengl.cpp */

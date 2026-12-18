@@ -1568,25 +1568,28 @@ static WINAPI BOOL tt_BackupRead(HANDLE hfile, BYTE *buf, DWORD to_read, DWORD *
             }
             if (ctx->header_pos >= 20u && ctx->data_pos < ctx->total_file_size && done < to_read) {
                 uint64_t rem = ctx->total_file_size - ctx->data_pos;
-                size_t take = (size_t)std::min<uint64_t>(rem, to_read - done);
-                ssize_t r;
-                do {
-                    r = pread(fo->u.file.fd, buf + done, take, (off_t)ctx->data_pos);
-                } while (r < 0 && errno == EINTR);
-                if (r < 0) {
-                    *bytes_read = done;
-                    tt_set_last_error(ERROR_READ_FAULT);
-                    ok = FALSE;
-                } else if (r > 0) {
+                size_t take = (size_t)std::min<uint64_t>(rem, (uint64_t)(to_read - done));
+                size_t got = 0;
+                while (got < take) {
+                    if (ctx->data_pos > (uint64_t)INT64_MAX) {
+                        tt_set_last_error(ERROR_READ_FAULT);
+                        ok = FALSE;
+                        break;
+                    }
+                    ssize_t r = pread(fo->u.file.fd, buf + done, take - got, (off_t)ctx->data_pos);
+                    if (r < 0) {
+                        if (errno == EINTR) continue;
+                        tt_set_last_error(ERROR_READ_FAULT);
+                        ok = FALSE;
+                        break;
+                    }
+                    if (r == 0) break;
                     ctx->data_pos += (uint64_t)r;
                     done += (DWORD)r;
-                    *bytes_read = done;
-                } else {
-                    *bytes_read = done;
+                    got += (size_t)r;
                 }
-            } else {
-                *bytes_read = done;
             }
+            *bytes_read = done;
         }
     }
     backup_ctx_release(ctx);
