@@ -393,6 +393,7 @@ HRESULT FileSource::GetCurFile(WCHAR **file, AM_MEDIA_TYPE *mt)
     std::u16string path_copy;
     bool has_path = false;
     AM_MEDIA_TYPE type_snap{};
+    tt::IUnknown *unk = nullptr;
     std::vector<BYTE> fmt_bytes;
     {
         tt::ScopedLock l(f_->lock_);
@@ -401,6 +402,7 @@ HRESULT FileSource::GetCurFile(WCHAR **file, AM_MEDIA_TYPE *mt)
             path_copy = (const char16_t *)f_->path_;
             if (mt) {
                 type_snap = f_->type_;
+                unk = f_->type_.pUnk;
                 type_snap.pUnk = nullptr;
                 type_snap.pbFormat = nullptr;
                 if (f_->type_.cbFormat && f_->type_.pbFormat)
@@ -419,6 +421,7 @@ HRESULT FileSource::GetCurFile(WCHAR **file, AM_MEDIA_TYPE *mt)
             if (!type_snap.pbFormat) { tt_heap_free(dup); *file = nullptr; return E_OUTOFMEMORY; }
             memcpy(type_snap.pbFormat, fmt_bytes.data(), fmt_bytes.size());
         }
+        if (unk) { unk->AddRef(); type_snap.pUnk = unk; }
         *mt = type_snap;
     }
     *file = dup;

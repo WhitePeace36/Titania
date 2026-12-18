@@ -3360,36 +3360,19 @@ struct CtlTypeDesc {
     }
 };
 
+struct CtlOwnedVar {
+    VARIANT v = {};
+    CtlOwnedVar() { tt_VariantInit(&v); }
+    ~CtlOwnedVar() { tt_VariantClear(&v); }
+    CtlOwnedVar(const CtlOwnedVar &) = delete;
+    CtlOwnedVar &operator=(const CtlOwnedVar &) = delete;
+};
 struct CtlParam {
     CtlTypeDesc td;
     USHORT flags = 0;
     std::basic_string<WCHAR> name;
     bool has_default = false;
-    VARIANT defval = {};
-    CtlParam() { tt_VariantInit(&defval); }
-    ~CtlParam() { tt_VariantClear(&defval); }
-    CtlParam(const CtlParam &) = delete;
-    CtlParam &operator=(const CtlParam &) = delete;
-    CtlParam(CtlParam &&o) noexcept
-        : td(std::move(o.td)), flags(o.flags), name(std::move(o.name)), has_default(o.has_default), defval(o.defval)
-    {
-        tt_VariantInit(&o.defval);
-        o.has_default = false;
-    }
-    CtlParam &operator=(CtlParam &&o) noexcept
-    {
-        if (this != &o) {
-            tt_VariantClear(&defval);
-            td = std::move(o.td);
-            flags = o.flags;
-            name = std::move(o.name);
-            has_default = o.has_default;
-            defval = o.defval;
-            tt_VariantInit(&o.defval);
-            o.has_default = false;
-        }
-        return *this;
-    }
+    std::shared_ptr<CtlOwnedVar> defval;
 };
 struct CtlFunc {
     MEMBERID memid = 0;
@@ -3462,7 +3445,7 @@ struct CtlVar {
     CtlTypeDesc td;
     WORD flags = 0;
     ULONG oInst = 0;
-    VARIANT value = {};
+    std::shared_ptr<CtlOwnedVar> value;
     std::basic_string<WCHAR> name, doc;
     DWORD helpctx = 0, helpstrctx = 0;
 };
@@ -3650,7 +3633,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
 
     ~CreateTypeInfo2Impl()
     {
-        for (auto &v : vars) tt_VariantClear(&v.value);
+        vars.clear();
         for (auto &cd : custdata) tt_VariantClear(&cd.second);
         pthread_mutex_destroy(&lock);
     }
@@ -3735,20 +3718,25 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
             p.td = CtlTypeDesc::from_td(&fd->lprgelemdescParam[i].tdesc);
             p.flags = fd->lprgelemdescParam[i].paramdesc.wParamFlags;
             if ((p.flags & 0x20 /* PARAMFLAG_FHASDEFAULT */) && fd->lprgelemdescParam[i].paramdesc.pparamdescex) {
-                HRESULT hr = tt_VariantCopy(&p.defval, &fd->lprgelemdescParam[i].paramdesc.pparamdescex->varDefaultValue);
+                auto ov = std::shared_ptr<CtlOwnedVar>(new (std::nothrow) CtlOwnedVar());
+                if (!ov) return E_OUTOFMEMORY;
+                HRESULT hr = tt_VariantCopy(&ov->v, &fd->lprgelemdescParam[i].paramdesc.pparamdescex->varDefaultValue);
                 if (hr < 0) return hr;
-                if (p.td.vt == VT_INT && p.defval.vt == VT_INT) p.defval.vt = VT_I4;
-                else if (p.td.vt == VT_UINT && p.defval.vt == VT_UINT) p.defval.vt = VT_UI4;
+                if (p.td.vt == VT_INT && ov->v.vt == VT_INT) ov->v.vt = VT_I4;
+                else if (p.td.vt == VT_UINT && ov->v.vt == VT_UINT) ov->v.vt = VT_UI4;
+                p.defval = std::move(ov);
                 p.has_default = true;
             }
             f.params.push_back(std::move(p));
         }
-        tt::ScopedLock l(lock);
-        if (index > funcs.size()) return (HRESULT)0x8002802B; /* TYPE_E_ELEMENTNOTFOUND */
-        if (funcs.size() >= 0xFFFFu) return E_OUTOFMEMORY;
-        if (index == funcs.size()) funcs.push_back(std::move(f));
-        else funcs.insert(funcs.begin() + index, std::move(f));
-        layout_dirty = true;
+        {
+            tt::ScopedLock l(lock);
+            if (index > funcs.size()) return (HRESULT)0x8002802B; /* TYPE_E_ELEMENTNOTFOUND */
+            if (funcs.size() >= 0xFFFFu) return E_OUTOFMEMORY;
+            if (index == funcs.size()) funcs.push_back(std::move(f));
+            else funcs.insert(funcs.begin() + index, std::move(f));
+            layout_dirty = true;
+        }
         return S_OK;
     }
     HRESULT WINAPI AddImplType(UINT index, HREFTYPE href) override
@@ -3818,30 +3806,23 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
         v.varkind = vd->varkind;
         v.td = CtlTypeDesc::from_td(&vd->elemdescVar.tdesc);
         v.flags = vd->wVarFlags;
-        tt_VariantInit(&v.value);
-        if (vd->varkind == 2 /* VAR_CONST */ && vd->lpvarValue) {
-            HRESULT hr = tt_VariantCopy(&v.value, vd->lpvarValue);
-            if (hr < 0) {
-                tt_VariantClear(&v.value);
-                return hr;
+        if (vd->varkind == 2 /* VAR_CONST */) {
+            auto ov = std::shared_ptr<CtlOwnedVar>(new (std::nothrow) CtlOwnedVar());
+            if (!ov) return E_OUTOFMEMORY;
+            if (vd->lpvarValue) {
+                HRESULT hr = tt_VariantCopy(&ov->v, vd->lpvarValue);
+                if (hr < 0) return hr;
             }
+            v.value = std::move(ov);
         } else {
             v.oInst = vd->oInst;
         }
-        bool full = false;
         {
             tt::ScopedLock l(lock);
-            if (vars.size() >= 0xFFFFu) {
-                full = true;
-            } else {
-                if (v.memid == -1) v.memid = 0x40000000 + next_auto_var_memid++;
-                if (index >= vars.size()) vars.push_back(std::move(v));
-                else vars.insert(vars.begin() + index, std::move(v));
-            }
-        }
-        if (full) {
-            tt_VariantClear(&v.value);
-            return E_OUTOFMEMORY;
+            if (vars.size() >= 0xFFFFu) return E_OUTOFMEMORY;
+            if (v.memid == -1) v.memid = 0x40000000 + next_auto_var_memid++;
+            if (index >= vars.size()) vars.push_back(std::move(v));
+            else vars.insert(vars.begin() + index, std::move(v));
         }
         return S_OK;
     }
@@ -3981,36 +3962,31 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
     }
     HRESULT WINAPI DeleteVarDesc(UINT index) override
     {
-        VARIANT to_clear;
-        tt_VariantInit(&to_clear);
+        std::shared_ptr<CtlOwnedVar> to_clear;
         {
             tt::ScopedLock l(lock);
             if (index >= vars.size()) return (HRESULT)0x8002802B;
-            to_clear = vars[index].value;
+            to_clear = std::move(vars[index].value);
             vars.erase(vars.begin() + index);
         }
-        tt_VariantClear(&to_clear);
         return S_OK;
     }
     HRESULT WINAPI DeleteVarDescByMemId(MEMBERID memid) override
     {
-        VARIANT to_clear;
-        tt_VariantInit(&to_clear);
+        std::shared_ptr<CtlOwnedVar> to_clear;
         bool found = false;
         {
             tt::ScopedLock l(lock);
             for (auto it = vars.begin(); it != vars.end(); ++it) {
                 if (it->memid == memid) {
-                    to_clear = it->value;
+                    to_clear = std::move(it->value);
                     vars.erase(it);
                     found = true;
                     break;
                 }
             }
         }
-        if (!found) return (HRESULT)0x8002802B;
-        tt_VariantClear(&to_clear);
-        return S_OK;
+        return found ? S_OK : (HRESULT)0x8002802B;
     }
     HRESULT WINAPI DeleteImplType(UINT index) override
     {
@@ -4188,84 +4164,12 @@ HRESULT WINAPI CreateTypeInfoView::GetTypeAttr(TYPEATTR **out)
     *out = ta;
     return S_OK;
 }
-struct CtlSnapVar {
-    VARIANT raw = {};
-    bool is_bstr = false, has_bstr = false;
-    std::vector<WCHAR> bstr;
-    static CtlSnapVar capture_locked(const VARIANT &src)
-    {
-        CtlSnapVar s;
-        tt_VariantInit(&s.raw);
-        if (src.vt == VT_BSTR) {
-            s.is_bstr = true;
-            if (src.bstrVal) {
-                s.has_bstr = true;
-                UINT n = tt_SysStringLen(src.bstrVal);
-                s.bstr.assign(src.bstrVal, src.bstrVal + n);
-            }
-        } else {
-            s.raw = src;
-            if ((src.vt == VT_UNKNOWN || src.vt == VT_DISPATCH) && src.punkVal)
-                ((tt::IUnknown *)src.punkVal)->AddRef();
-        }
-        return s;
-    }
-    HRESULT materialize(VARIANT *dst)
-    {
-        tt_VariantInit(dst);
-        if (is_bstr) {
-            dst->vt = VT_BSTR;
-            if (has_bstr) {
-                dst->bstrVal = tt_SysAllocStringLen(bstr.empty() ? (const WCHAR *)u"" : bstr.data(), (UINT)bstr.size());
-                if (!dst->bstrVal) { dst->vt = VT_EMPTY; return E_OUTOFMEMORY; }
-            } else {
-                dst->bstrVal = nullptr;
-            }
-            return S_OK;
-        }
-        if (raw.vt == VT_UNKNOWN || raw.vt == VT_DISPATCH) {
-            *dst = raw;
-            raw.vt = VT_EMPTY;
-            raw.punkVal = nullptr;
-            return S_OK;
-        }
-        return tt_VariantCopy(dst, &raw);
-    }
-    ~CtlSnapVar()
-    {
-        if ((raw.vt == VT_UNKNOWN || raw.vt == VT_DISPATCH) && raw.punkVal)
-            ((tt::IUnknown *)raw.punkVal)->Release();
-    }
-    CtlSnapVar() = default;
-    CtlSnapVar(const CtlSnapVar &) = delete;
-    CtlSnapVar &operator=(const CtlSnapVar &) = delete;
-    CtlSnapVar(CtlSnapVar &&o) noexcept
-        : raw(o.raw), is_bstr(o.is_bstr), has_bstr(o.has_bstr), bstr(std::move(o.bstr))
-    {
-        tt_VariantInit(&o.raw);
-        o.is_bstr = o.has_bstr = false;
-    }
-    CtlSnapVar &operator=(CtlSnapVar &&o) noexcept
-    {
-        if (this != &o) {
-            if ((raw.vt == VT_UNKNOWN || raw.vt == VT_DISPATCH) && raw.punkVal)
-                ((tt::IUnknown *)raw.punkVal)->Release();
-            raw = o.raw;
-            is_bstr = o.is_bstr;
-            has_bstr = o.has_bstr;
-            bstr = std::move(o.bstr);
-            tt_VariantInit(&o.raw);
-            o.is_bstr = o.has_bstr = false;
-        }
-        return *this;
-    }
-};
 HRESULT WINAPI CreateTypeInfoView::GetFuncDesc(UINT index, FUNCDESC **out)
 {
     if (!out) return E_INVALIDARG;
     *out = nullptr;
     parent->ensure_layout();
-    struct SnapParam { CtlTypeDesc td; USHORT flags; bool has_default; CtlSnapVar defval; };
+    struct SnapParam { CtlTypeDesc td; USHORT flags; bool has_default; std::shared_ptr<CtlOwnedVar> defval; };
     MEMBERID memid = 0;
     int funckind = 0, invkind = 0, callconv = 0;
     SHORT cParamsOpt = 0, oVft = 0;
@@ -4286,12 +4190,7 @@ HRESULT WINAPI CreateTypeInfoView::GetFuncDesc(UINT index, FUNCDESC **out)
         ret_td = f.ret_td;
         params.reserve(f.params.size());
         for (const CtlParam &p : f.params) {
-            SnapParam sp;
-            sp.td = p.td;
-            sp.flags = p.flags;
-            sp.has_default = p.has_default;
-            if (p.has_default) sp.defval = CtlSnapVar::capture_locked(p.defval);
-            params.push_back(std::move(sp));
+            params.push_back(SnapParam{ p.td, p.flags, p.has_default, p.defval });
         }
     }
     FUNCDESC *fd = (FUNCDESC *)tt_heap_alloc(sizeof(FUNCDESC), true);
@@ -4309,15 +4208,18 @@ HRESULT WINAPI CreateTypeInfoView::GetFuncDesc(UINT index, FUNCDESC **out)
         fd->lprgelemdescParam = (ELEMDESC *)tt_heap_alloc(params.size() * sizeof(ELEMDESC), true);
         if (!fd->lprgelemdescParam) { ReleaseFuncDesc(fd); return E_OUTOFMEMORY; }
         for (size_t i = 0; i < params.size(); i++) {
-            auto &p = params[i];
+            const auto &p = params[i];
             if (!ctl_build_td(p.td, &fd->lprgelemdescParam[i].tdesc)) { ReleaseFuncDesc(fd); return E_OUTOFMEMORY; }
             fd->lprgelemdescParam[i].paramdesc.wParamFlags = p.flags;
             if (p.has_default) {
                 PARAMDESCEX *pex = (PARAMDESCEX *)tt_heap_alloc(sizeof(PARAMDESCEX), true);
                 if (!pex) { ReleaseFuncDesc(fd); return E_OUTOFMEMORY; }
                 pex->cBytes = sizeof(PARAMDESCEX);
-                HRESULT hr = p.defval.materialize(&pex->varDefaultValue);
-                if (hr < 0) { tt_heap_free(pex); ReleaseFuncDesc(fd); return hr; }
+                tt_VariantInit(&pex->varDefaultValue);
+                if (p.defval) {
+                    HRESULT hr = tt_VariantCopy(&pex->varDefaultValue, &p.defval->v);
+                    if (hr < 0) { tt_heap_free(pex); ReleaseFuncDesc(fd); return hr; }
+                }
                 fd->lprgelemdescParam[i].paramdesc.pparamdescex = pex;
             }
         }
@@ -4368,7 +4270,7 @@ HRESULT WINAPI CreateTypeInfoView::GetVarDesc(UINT index, VARDESC **out)
     WORD flags = 0;
     ULONG oInst = 0;
     CtlTypeDesc td;
-    CtlSnapVar val;
+    std::shared_ptr<CtlOwnedVar> val;
     {
         tt::ScopedLock l(parent->lock);
         if (index >= parent->vars.size()) return (HRESULT)0x8002802B;
@@ -4378,7 +4280,7 @@ HRESULT WINAPI CreateTypeInfoView::GetVarDesc(UINT index, VARDESC **out)
         flags = v.flags;
         oInst = v.oInst;
         td = v.td;
-        if (v.varkind == 2 /* VAR_CONST */) val = CtlSnapVar::capture_locked(v.value);
+        if (v.varkind == 2 /* VAR_CONST */) val = v.value;
     }
     VARDESC *vd = (VARDESC *)tt_heap_alloc(sizeof(VARDESC), true);
     if (!vd) return E_OUTOFMEMORY;
@@ -4389,8 +4291,11 @@ HRESULT WINAPI CreateTypeInfoView::GetVarDesc(UINT index, VARDESC **out)
     if (varkind == 2 /* VAR_CONST */) {
         VARIANT *pv = (VARIANT *)tt_heap_alloc(sizeof(VARIANT), true);
         if (!pv) { ReleaseVarDesc(vd); return E_OUTOFMEMORY; }
-        HRESULT hr = val.materialize(pv);
-        if (hr < 0) { tt_heap_free(pv); ReleaseVarDesc(vd); return hr; }
+        tt_VariantInit(pv);
+        if (val) {
+            HRESULT hr = tt_VariantCopy(pv, &val->v);
+            if (hr < 0) { tt_heap_free(pv); ReleaseVarDesc(vd); return hr; }
+        }
         vd->lpvarValue = pv;
     } else {
         vd->oInst = oInst;
@@ -4872,8 +4777,10 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
                 if (nopt_dw >= 5) ctl_put32(recs, -1);
                 if (nopt_dw >= 6) ctl_put32(recs, (int32_t)f.helpstrctx);
                 if (has_defs) {
+                    VARIANT empty_v = {};
+                    tt_VariantInit(&empty_v);
                     for (uint16_t pi = 0; pi < nargs; pi++) {
-                        ctl_put32(recs, f.params[pi].has_default ? encode_const(f.params[pi].defval) : -1);
+                        ctl_put32(recs, f.params[pi].has_default ? encode_const(f.params[pi].defval ? f.params[pi].defval->v : empty_v) : -1);
                     }
                 }
                 for (uint16_t pi = 0; pi < nargs; pi++) {
@@ -4897,7 +4804,9 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
                 ctl_put32(recs, (int32_t)v.flags);
                 ctl_put16(recs, (uint16_t)v.varkind);
                 ctl_put16(recs, 0);
-                ctl_put32(recs, v.varkind == 2 /* VAR_CONST */ ? encode_const(v.value) : (int32_t)v.oInst);
+                VARIANT empty_v = {};
+                tt_VariantInit(&empty_v);
+                ctl_put32(recs, v.varkind == 2 /* VAR_CONST */ ? encode_const(v.value ? v.value->v : empty_v) : (int32_t)v.oInst);
                 if (nopt_dw >= 1) ctl_put32(recs, (int32_t)v.helpctx);
                 if (nopt_dw >= 2) ctl_put32(recs, add_str(v.doc));
                 if (nopt_dw >= 3) ctl_put32(recs, -1);

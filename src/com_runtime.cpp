@@ -1227,22 +1227,27 @@ public:
     }
     HRESULT WINAPI NoteChangeTime(DWORD cookie, FILETIME *t) override
     {
-        if (!t) return E_INVALIDARG;
+        if (!t || !tt_mem_readable(t, sizeof(FILETIME))) return E_INVALIDARG;
+        FILETIME ft;
+        memcpy(&ft, t, sizeof(ft));
         pthread_mutex_lock(&rot_lock);
-        for (rot_entry &e : rot) if (e.cookie == cookie && !e.revoked) { e.changed = *t; pthread_mutex_unlock(&rot_lock); return S_OK; }
+        for (rot_entry &e : rot) if (e.cookie == cookie && !e.revoked) { e.changed = ft; pthread_mutex_unlock(&rot_lock); return S_OK; }
         pthread_mutex_unlock(&rot_lock);
         return E_INVALIDARG;
     }
     HRESULT WINAPI GetTimeOfLastChange(IMoniker *name, FILETIME *t) override
     {
-        if (!name || !t) return E_INVALIDARG;
+        if (!name || !t || !tt_mem_writable(t, sizeof(FILETIME))) return E_INVALIDARG;
         DWORD ck = rot_find_cookie(name, nullptr);
         if (!ck) return MK_E_UNAVAILABLE;
         bool ok = false;
+        FILETIME ft = {};
         pthread_mutex_lock(&rot_lock);
-        for (rot_entry &e : rot) if (e.cookie == ck && !e.revoked) { *t = e.changed; ok = true; break; }
+        for (rot_entry &e : rot) if (e.cookie == ck && !e.revoked) { ft = e.changed; ok = true; break; }
         pthread_mutex_unlock(&rot_lock);
-        return ok ? S_OK : MK_E_UNAVAILABLE;
+        if (!ok) return MK_E_UNAVAILABLE;
+        memcpy(t, &ft, sizeof(ft));
+        return S_OK;
     }
     HRESULT WINAPI EnumRunning(IEnumMoniker **out) override
     {
@@ -1409,11 +1414,15 @@ public:
     HRESULT WINAPI RegisterObjectParam(WCHAR *key, tt::IUnknown *obj) override
     {
         if (!key || !obj) return E_INVALIDARG;
-        WCHAR *dup = tt_co_wcsdup(key);
+        size_t klen = 0;
+        if (!tt_safe_wcsnlen(key, 65536, &klen) || klen >= 65536) return E_INVALIDARG;
+        WCHAR *dup = (WCHAR *)tt_heap_alloc((klen + 1) * sizeof(WCHAR), false);
         if (!dup) return E_OUTOFMEMORY;
+        if (klen) memcpy(dup, key, klen * sizeof(WCHAR));
+        dup[klen] = 0;
         obj->AddRef();
         pthread_mutex_lock(&lock_);
-        long i = find_param(key);
+        long i = find_param(dup);
         tt::IUnknown *old = nullptr;
         if (i >= 0) {
             if (params_[(size_t)i].in_use == 0) {
@@ -1435,11 +1444,14 @@ public:
     }
     HRESULT WINAPI GetObjectParam(WCHAR *key, tt::IUnknown **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         if (!key) return E_INVALIDARG;
+        size_t klen = 0;
+        if (!tt_safe_wcsnlen(key, 65536, &klen) || klen >= 65536) return E_INVALIDARG;
+        std::basic_string<WCHAR> kcopy(key, klen);
         pthread_mutex_lock(&lock_);
-        long i = find_param(key);
+        long i = find_param(kcopy.c_str());
         if (i < 0) { pthread_mutex_unlock(&lock_); return E_FAIL; }
         tt::IUnknown *obj = params_[(size_t)i].obj;
         uint64_t id = params_[(size_t)i].id;
@@ -1473,8 +1485,11 @@ public:
     HRESULT WINAPI RevokeObjectParam(WCHAR *key) override
     {
         if (!key) return E_INVALIDARG;
+        size_t klen = 0;
+        if (!tt_safe_wcsnlen(key, 65536, &klen) || klen >= 65536) return E_INVALIDARG;
+        std::basic_string<WCHAR> kcopy(key, klen);
         pthread_mutex_lock(&lock_);
-        long i = find_param(key);
+        long i = find_param(kcopy.c_str());
         if (i < 0) { pthread_mutex_unlock(&lock_); return E_FAIL; }
         WCHAR *drop_key = nullptr;
         tt::IUnknown *drop_obj = nullptr;
