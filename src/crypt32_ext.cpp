@@ -238,7 +238,10 @@ static void lru_destroy_entry(lru_entry *e)
     void *ctx = e->removal_ctx;
     e->magic = 0;
     delete e;
-    if (cb) cb(data, ctx);
+    if (cb && tt_mem_readable((const void *)cb, 1)) {
+        tt::AppCall app;
+        cb(data, ctx);
+    }
 }
 
 static bool lru_extract_key(const BLOB *id, std::vector<BYTE> &key)
@@ -439,6 +442,7 @@ typedef BOOL (WINAPI *enum_phys_cb)(const void *pvSys, DWORD dwFlags, const WCHA
 static WINAPI BOOL tt_CertEnumPhysicalStore(const void *sys_store, DWORD flags, void *arg, enum_phys_cb cb)
 {
     if (!cb) return fail(ERROR_FILE_NOT_FOUND);
+    if (!tt_mem_readable((const void *)cb, 1)) return fail(ERROR_INVALID_PARAMETER);
     HANDLE root = nullptr;
     std::string sub;
     if (!extract_sys_store(sys_store, flags, root, sub)) return fail(ERROR_FILE_NOT_FOUND);
@@ -527,7 +531,9 @@ static WINAPI BOOL tt_CertEnumPhysicalStore(const void *sys_store, DWORD flags, 
             r.info.OpenParameters.cbData = (DWORD)r.open_params.size();
             r.info.OpenParameters.pbData = r.open_params.data();
         }
-        if (!cb(sys_store, flags, r.name.data(), &r.info, nullptr, arg)) return FALSE;
+        BOOL cont;
+        { tt::AppCall app; cont = cb(sys_store, flags, r.name.data(), &r.info, nullptr, arg); }
+        if (!cont) return FALSE;
     }
     return TRUE;
 }
@@ -982,6 +988,8 @@ static WINAPI BOOL tt_I_CryptCreateLruCache(void *config, void **out)
     if (!config || !tt_mem_readable(config, sizeof(LRU_CONFIG_))) return fail(E_INVALIDARG_);
     LRU_CONFIG_ cfg{};
     memcpy(&cfg, config, sizeof cfg);
+    if (cfg.pfnOnRemoval && !tt_mem_readable((const void *)cfg.pfnOnRemoval, 1))
+        return fail(ERROR_INVALID_PARAMETER);
     auto *c = new (std::nothrow) lru_cache();
     if (!c) return fail(ERROR_NOT_ENOUGH_MEMORY);
     c->max_entries = cfg.cMaxEntries; /* 0 = unlimited */
@@ -1586,8 +1594,9 @@ static WINAPI BOOL tt_CryptCloseAsyncHandle(void *hAsync)
         items.swap(h->params);
     }
     for (auto &it : items) {
-        if (it.pfn_free) {
+        if (it.pfn_free && tt_mem_readable((const void *)it.pfn_free, 1)) {
             const char *oid_ptr = it.is_int_oid ? (const char *)it.int_oid : it.str_oid.c_str();
+            tt::AppCall app;
             it.pfn_free(oid_ptr, it.pv);
         }
     }
@@ -1599,6 +1608,7 @@ static WINAPI BOOL tt_CryptSetAsyncParam(void *hAsync, const char *pszParamOid, 
 {
     bool is_int = false; ULONG_PTR iv = 0; std::string sv;
     if (!hAsync || !async_oid_parse(pszParamOid, is_int, iv, sv)) return fail(E_INVALIDARG_);
+    if (pfnFree && !tt_mem_readable(pfnFree, 1)) return fail(ERROR_INVALID_PARAMETER);
     async_param_item old_item{};
     bool had_old = false;
     {
@@ -1625,8 +1635,10 @@ static WINAPI BOOL tt_CryptSetAsyncParam(void *hAsync, const char *pszParamOid, 
             h->params.push_back(std::move(ni));
         }
     }
-    if (had_old && old_item.pfn_free && old_item.pv != pvParam) {
+    if (had_old && old_item.pfn_free && old_item.pv != pvParam &&
+        tt_mem_readable((const void *)old_item.pfn_free, 1)) {
         const char *oid_ptr = old_item.is_int_oid ? (const char *)old_item.int_oid : old_item.str_oid.c_str();
+        tt::AppCall app;
         old_item.pfn_free(oid_ptr, old_item.pv);
     }
     return TRUE;
@@ -2211,7 +2223,7 @@ static WINAPI BOOL tt_CryptEnumKeyIdentifierProperties(const BLOB *key_id, DWORD
                                                        BOOL (WINAPI *cb)(const BLOB *, DWORD, void *, void *, DWORD, DWORD *, void **, DWORD *))
 {
     (void)reserved; (void)computer;
-    if (!cb) return fail(ERROR_INVALID_PARAMETER);
+    if (!cb || !tt_mem_readable((const void *)cb, 1)) return fail(ERROR_INVALID_PARAMETER);
     keyid_name one{ flags & 0x00FF0000u, std::string() };
     if (key_id) {
         if (!tt_mem_readable(key_id, sizeof *key_id)) return fail(ERROR_INVALID_PARAMETER);
@@ -2265,7 +2277,9 @@ static WINAPI BOOL tt_CryptEnumKeyIdentifierProperties(const BLOB *key_id, DWORD
         }
         if (ids.empty() && !e.second.empty()) continue;   /* only an unreadable prop 2 was selected */
         /* PFN_CRYPT_ENUM_KEYID_PROP: (id, flags, pvReserved, pvArg, ...) (bug: arg went in pvReserved, the computer name in pvArg) */
-        if (!cb(&kb, flags, nullptr, arg, (DWORD)ids.size(), ids.data(), datas.data(), lens.data())) break;
+        BOOL cont;
+        { tt::AppCall app; cont = cb(&kb, flags, nullptr, arg, (DWORD)ids.size(), ids.data(), datas.data(), lens.data()); }
+        if (!cont) break;
     }
     return TRUE;
 }
@@ -2287,7 +2301,7 @@ static WINAPI BOOL tt_CryptCreateKeyIdentifierFromCSP(DWORD enc, const char *typ
 static WINAPI BOOL tt_CertEnumSystemStoreLocation(DWORD flags, void *arg,
                                                    BOOL (WINAPI *cb)(const WCHAR *, DWORD, void *, void *))
 {
-    if (!cb) return fail(ERROR_INVALID_PARAMETER);
+    if (!cb || !tt_mem_readable((const void *)cb, 1)) return fail(ERROR_INVALID_PARAMETER);
     static const struct { const char16_t *name; DWORD loc; } locs[] = {
         { u"CurrentUser", CERT_SYS_STORE_CURRENT_USER_ },
         { u"LocalMachine", CERT_SYS_STORE_LOCAL_MACHINE_ },
@@ -2299,7 +2313,9 @@ static WINAPI BOOL tt_CertEnumSystemStoreLocation(DWORD flags, void *arg,
         { u"LocalMachineEnterprise", CERT_SYS_STORE_LM_ENT_ },
     };
     for (const auto &l : locs) {
-        if (!cb((const WCHAR *)l.name, flags | l.loc, nullptr, arg)) break;
+        BOOL cont;
+        { tt::AppCall app; cont = cb((const WCHAR *)l.name, flags | l.loc, nullptr, arg); }
+        if (!cont) break;
     }
     return TRUE;
 }
@@ -2544,7 +2560,7 @@ static WINAPI void tt_I_CryptEnableLruOfEntries(void *cache, void *unused)
 }
 static WINAPI void tt_I_CryptWalkAllLruCacheEntries(void *cache, BOOL (WINAPI *cb)(void *, void *), void *arg)
 {
-    if (!cb) return;
+    if (!cb || !tt_mem_readable((const void *)cb, 1)) return;
     std::vector<lru_entry *> snap;
     pthread_mutex_lock(&lru_table_lock);
     auto *c = (lru_cache *)cache;
@@ -2555,7 +2571,10 @@ static WINAPI void tt_I_CryptWalkAllLruCacheEntries(void *cache, BOOL (WINAPI *c
     pthread_mutex_unlock(&lru_table_lock);
     bool cont = true;
     for (lru_entry *e : snap) {
-        if (cont && !cb(e->data, arg)) cont = false;
+        if (cont) {
+            tt::AppCall app;
+            if (!cb(e->data, arg)) cont = false;
+        }
         tt_I_CryptReleaseLruEntry(e);
     }
 }

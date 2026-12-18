@@ -2205,10 +2205,13 @@ static void test_mfplay(void)
     CHECK(pCreate != NULL && eat_fn != NULL && eat_fn == (void *)pCreate);
     if (!pCreate) { FreeLibrary(hmfp); return; }
 
-    /* Create 0.6s and 0.12s test WAV files via MFCreateWAVEMediaSink */
-    WCHAR wav_long[MAX_PATH], wav_short[MAX_PATH];
-    GetFullPathNameW(L"mfplay_long.wav", MAX_PATH, wav_long, NULL);
-    GetFullPathNameW(L"mfplay_short.wav", MAX_PATH, wav_short, NULL);
+    /* Create 0.6s and 0.12s test WAV files via MFCreateWAVEMediaSink (PID-qualified for parallel runs) */
+    WCHAR wav_long[MAX_PATH], wav_short[MAX_PATH], rel_long[64], rel_short[64];
+    DWORD pid = GetCurrentProcessId();
+    wsprintfW(rel_long, L"mfplay_long_%lu.wav", (unsigned long)pid);
+    wsprintfW(rel_short, L"mfplay_short_%lu.wav", (unsigned long)pid);
+    GetFullPathNameW(rel_long, MAX_PATH, wav_long, NULL);
+    GetFullPathNameW(rel_short, MAX_PATH, wav_short, NULL);
     CHECK(write_test_wav_file(wav_long, 28800));   /* 0.60 s at 48 kHz */
     CHECK(write_test_wav_file(wav_short, 5760));   /* 0.12 s at 48 kHz */
 

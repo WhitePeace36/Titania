@@ -323,7 +323,15 @@ static WINAPI HRESULT tt_OleCreateLinkToFileEx(const WCHAR *file, const GUID *ii
 constexpr DWORD TYMED_HGLOBAL_ = 1, TYMED_ISTREAM_ = 4, TYMED_NULL_ = 0;
 constexpr DWORD PRES_MAX = 64u << 20;   /* the cap the base conversion puts on a native-data block */
 
-static bool os_get(OLESTREAM_ *os, void *p, DWORD n) { return os->lpstbl->Get(os, p, n) == n; }
+static bool os_get(OLESTREAM_ *os, void *p, DWORD n)
+{
+    if (!os || !tt_mem_readable(os, sizeof *os) || !os->lpstbl ||
+        !tt_mem_readable(os->lpstbl, sizeof *os->lpstbl) || !os->lpstbl->Get ||
+        !tt_mem_readable((const void *)os->lpstbl->Get, 1))
+        return false;
+    tt::AppCall app;
+    return os->lpstbl->Get(os, p, n) == n;
+}
 static bool os_u32(OLESTREAM_ *os, DWORD *v) { return os_get(os, v, 4); }
 /* a LengthPrefixedAnsiString (the length counts the NUL); always NUL-terminated in buf */
 static bool os_str(OLESTREAM_ *os, char *buf, DWORD cap)
@@ -374,7 +382,9 @@ static WINAPI HRESULT tt_OleConvertOLESTREAMToIStorageEx(OLESTREAM_ *os, IStorag
                                                          DWORD *size, STGMEDIUM_ *med)
 {
     if (!os || !stg || !cf || !width || !height || !size || !med) return E_INVALIDARG;
-    if (!os->lpstbl || !os->lpstbl->Get) return E_INVALIDARG;
+    if (!tt_mem_readable(os, sizeof *os) || !os->lpstbl ||
+        !tt_mem_readable(os->lpstbl, sizeof *os->lpstbl) || !os->lpstbl->Get ||
+        !tt_mem_readable((const void *)os->lpstbl->Get, 1)) return E_INVALIDARG;
     if (med->tymed != TYMED_NULL_ && med->tymed != TYMED_ISTREAM_) return DV_E_TYMED_;
     if (med->tymed == TYMED_ISTREAM_ && !med->u.pstm) return DV_E_STGMEDIUM_;
     *cf = 0; *width = *height = 0; *size = 0;

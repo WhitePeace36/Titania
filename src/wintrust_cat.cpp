@@ -915,8 +915,8 @@ void invalidate_action_cache(const GUID_ &g)
 }
 
 /* Helper callbacks returned inside CRYPT_PROVIDER_FUNCTIONS */
-static WINAPI void *wt_alloc(DWORD cb) { return calloc(1, cb ? cb : 1); }
-static WINAPI void wt_free(void *p) { free(p); }
+static WINAPI void *wt_alloc(DWORD cb) { return tt_heap_alloc(cb ? cb : 1, true); }
+static WINAPI void wt_free(void *p) { if (p) tt_heap_free(p); }
 static WINAPI BOOL wt_add_store(PROV_DATA *pd, void *store)
 {
     if (!pd || !tt_mem_readable(pd, sizeof *pd) || !safe_store_is(store)) return fail(ERROR_INVALID_PARAMETER);
@@ -1240,14 +1240,18 @@ static WINAPI LONG tt_SoftpubLoadMessage(PROV_DATA *pd)
         tt_mem_readable(pd->psPfns, offsetof(CRYPT_PROVIDER_FUNCTIONS_, pfnFree))) {
         PROVDATA_SIP_ *sip = (PROVDATA_SIP_ *)pd->pPDSip;
         const CRYPT_PROVIDER_FUNCTIONS_ *pf = (const CRYPT_PROVIDER_FUNCTIONS_ *)pd->psPfns;
-        if (pf->pfnAlloc) {
+        if (pf->pfnAlloc && tt_mem_readable((const void *)pf->pfnAlloc, 1)) {
             if (!sip->pSip) {
-                sip->pSip = pf->pfnAlloc(sizeof(disp));
-                if (sip->pSip) memcpy(sip->pSip, &disp, sizeof(disp));
+                void *p;
+                { tt::AppCall app; p = pf->pfnAlloc(sizeof(disp)); }
+                sip->pSip = p;
+                if (sip->pSip && tt_mem_writable(sip->pSip, sizeof(disp))) memcpy(sip->pSip, &disp, sizeof(disp));
             }
             if (!sip->psSipSubjectInfo) {
-                sip->psSipSubjectInfo = pf->pfnAlloc(128);
-                if (sip->psSipSubjectInfo) memset(sip->psSipSubjectInfo, 0, 128);
+                void *p;
+                { tt::AppCall app; p = pf->pfnAlloc(128); }
+                sip->psSipSubjectInfo = p;
+                if (sip->psSipSubjectInfo && tt_mem_writable(sip->psSipSubjectInfo, 128)) memset(sip->psSipSubjectInfo, 0, 128);
             }
         }
     }
@@ -1303,9 +1307,9 @@ static WINAPI LONG tt_SoftpubCleanup(PROV_DATA *pd)
         tt_mem_readable(pd->psPfns, offsetof(CRYPT_PROVIDER_FUNCTIONS_, pfnFree) + sizeof(void *))) {
         PROVDATA_SIP_ *sip = (PROVDATA_SIP_ *)pd->pPDSip;
         const CRYPT_PROVIDER_FUNCTIONS_ *pf = (const CRYPT_PROVIDER_FUNCTIONS_ *)pd->psPfns;
-        if (pf->pfnFree) {
-            if (sip->pSip) { pf->pfnFree(sip->pSip); sip->pSip = nullptr; }
-            if (sip->psSipSubjectInfo) { pf->pfnFree(sip->psSipSubjectInfo); sip->psSipSubjectInfo = nullptr; }
+        if (pf->pfnFree && tt_mem_readable((const void *)pf->pfnFree, 1)) {
+            if (sip->pSip) { void *p = sip->pSip; sip->pSip = nullptr; tt::AppCall app; pf->pfnFree(p); }
+            if (sip->psSipSubjectInfo) { void *p = sip->psSipSubjectInfo; sip->psSipSubjectInfo = nullptr; tt::AppCall app; pf->pfnFree(p); }
         }
     }
     return 0;
@@ -5783,7 +5787,9 @@ static WINAPI void tt_TrustFreeDecode(void *pfnFree, void *pvStructInfo)
 {
     if (!pvStructInfo) return;
     if (pfnFree) {
+        if (!tt_mem_readable(pfnFree, 1)) return;
         typedef void (WINAPI *free_fn_t)(void *);
+        tt::AppCall app;
         ((free_fn_t)pfnFree)(pvStructInfo);
     } else {
         typedef void *(WINAPI *lfree_t)(void *);

@@ -3916,3 +3916,10 @@ src/shobj.cpp             ^(shared|wave_1175_host_free_validation_1)\b
 src/hid.cpp               ^(hid|wave_1175_host_free_validation_1)\b
 src/kernel32_more.cpp     ^(files|wave_1175_host_free_validation_1)\b
 src/p3_com_sat.cpp        ^(p3_com_450|wave_1175_host_free_validation_1)\b
+# wave_1177: Pass 2 Class 1A/2 callback probe + AppCall + wt_free safety + mfengine PID temp wav
+tests/wave_1177_callback_probe_free_2.c ^wave_1177_callback_probe_free_2\b
+src/crypt32.cpp           ^(crypt32|security|wave_1177_callback_probe_free_2)\b
+src/crypt32_ext.cpp       ^(crypt32|p3_sec_442|mssip32_lru_521|eat_sparse_p4_471|wave_1177_callback_probe_free_2)\b
+src/ole32_ole1.cpp        ^(ole_wave1_573|wave_1177_callback_probe_free_2)\b
+src/wintrust_cat.cpp      ^(wintrust_cryptnet|authenticode|wave_1177_callback_probe_free_2)\b
+tests/mfengine.c          ^mfengine\b

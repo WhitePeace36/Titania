@@ -2213,6 +2213,7 @@ static WINAPI BOOL tt_CertEnumSystemStore(DWORD flags, void *para, void *arg, en
     (void)para;
     DWORD loc = (flags >> 16) & 0xFF;
     if (!cb) return fail(ERROR_FILE_NOT_FOUND);
+    if (!tt_mem_readable((const void *)cb, 1)) return fail(ERROR_INVALID_PARAMETER);
     if (!loc || loc > LOC_LM_ENT) return fail(flags ? (DWORD)ERROR_FILE_NOT_FOUND : (DWORD)E_INVALIDARG_);
     std::vector<std::string> names = { "MY", "Root", "Trust", "CA", "TrustedPublisher", "Disallowed", "AuthRoot", "TrustedPeople" };
     HANDLE k = nullptr;
@@ -2229,7 +2230,9 @@ static WINAPI BOOL tt_CertEnumSystemStore(DWORD flags, void *para, void *arg, en
     struct { DWORD cbSize; const WCHAR *pwszLocalizedName; } info = { sizeof info, nullptr };
     for (auto &n : names) {
         std::vector<WCHAR> w = u2w(n);
-        if (!cb(w.data(), flags & 0x00FF0000, &info, nullptr, arg)) return FALSE;
+        BOOL cont;
+        { tt::AppCall app; cont = cb(w.data(), flags & 0x00FF0000, &info, nullptr, arg); }
+        if (!cont) return FALSE;
     }
     return TRUE;
 }
