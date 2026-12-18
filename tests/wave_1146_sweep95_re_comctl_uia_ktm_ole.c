@@ -534,6 +534,8 @@ static void test_ole(void)
         IEnumGUID *eg = NULL;
         CHECK(ICatInformation_IsClassOfCategories(ci, &kDummyClsid, 0, NULL, 1, &cat) == E_INVALIDARG,
               "IsClassOfCategories(cImplemented=0) -> E_INVALIDARG");
+        CHECK(ICatInformation_IsClassOfCategories(ci, &kDummyClsid, 1, NULL, 0, NULL) == E_POINTER,
+              "IsClassOfCategories(1, NULL) -> E_POINTER");
         CHECK(ICatInformation_EnumImplCategoriesOfClass(ci, &kDummyClsid, &eg) == REGDB_E_CLASSNOTREG && !eg,
               "EnumImplCategoriesOfClass unregistered -> REGDB_E_CLASSNOTREG");
         CHECK(ICatInformation_EnumReqCategoriesOfClass(ci, &kDummyClsid, &eg) == REGDB_E_CLASSNOTREG && !eg,

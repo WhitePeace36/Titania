@@ -355,12 +355,12 @@ static void test_riched20(void)
     CHECK(mod != NULL, "LoadLibrary(riched20.dll) failed");
     if (!mod) return;
 
-    /* 3a) EM_REPLACESEL: un-normalized return length & RTF parsing */
+    /* 3a) EM_REPLACESEL: Win11 26100 post-normalization return length & RTF parsing */
     HWND hw = CreateWindowExA(0, "RichEdit20A", "", WS_POPUP | ES_MULTILINE, 0, 0, 200, 200, NULL, NULL, NULL, NULL);
     CHECK(hw != NULL, "CreateWindow(RichEdit20A) failed");
     if (hw) {
         LRESULT r = SendMessageA(hw, EM_REPLACESEL, 0, (LPARAM)"RichEdit1\r\n");
-        CHECK(r == 11, "EM_REPLACESEL CRLF returned %ld, expected 11", (long)r);
+        CHECK(r == 10, "EM_REPLACESEL CRLF returned %ld, expected 10", (long)r);
 
         SendMessageA(hw, WM_SETTEXT, 0, (LPARAM)"");
         r = SendMessageA(hw, EM_REPLACESEL, 0, (LPARAM)"{\\rtf1 TestSomeText}");

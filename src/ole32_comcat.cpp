@@ -228,7 +228,8 @@ public:
     }
     HRESULT WINAPI IsClassOfCategories(const GUID &clsid, ULONG nimpl, const GUID *impl, ULONG nreq, const GUID *req) override
     {
-        if (!nimpl || (nimpl != (ULONG)-1 && !impl) || (nreq && nreq != (ULONG)-1 && !req)) return E_INVALIDARG;
+        if (!nimpl) return E_INVALIDARG;
+        if ((nimpl != (ULONG)-1 && !impl) || (nreq && nreq != (ULONG)-1 && !req)) return E_POINTER;
         return class_matches(clsid, nimpl, impl, nreq, req) ? S_OK : S_FALSE;
     }
     HRESULT WINAPI EnumImplCategoriesOfClass(const GUID &clsid, tt::IUnknown **out) override { return enum_class(clsid, IMPLEMENTED, out); }
