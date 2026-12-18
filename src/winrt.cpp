@@ -177,13 +177,12 @@ BSTR_ bstr(const std::u16string &s)
 {
     return api<BSTR_ (WINAPI *)(const WCHAR *, UINT)>("oleaut32", "SysAllocStringLen")((const WCHAR *)s.c_str(), (UINT)s.size());
 }
-/* the system text for an HRESULT (FormatMessage), as Windows puts in the description */
+/* the system text for an HRESULT (FormatMessage), as Windows puts in the description (keeps trailing CRLF) */
 std::u16string system_text(HRESULT hr)
 {
     WCHAR buf[512];
     DWORD n = api<DWORD (WINAPI *)(DWORD, const void *, DWORD, DWORD, WCHAR *, DWORD, void *)>("kernel32", "FormatMessageW")(
         0x1000 | 0x200 /* FROM_SYSTEM | IGNORE_INSERTS */, nullptr, (DWORD)hr, 0, buf, 512, nullptr);
-    while (n && (buf[n - 1] == '\r' || buf[n - 1] == '\n')) n--;
     return std::u16string((const char16_t *)buf, n);
 }
 TT_GUID(IID_IErrorInfo_, 0x1CF2B120, 0x547D, 0x101B, 0x8E, 0x65, 0x08, 0x00, 0x2B, 0x2B, 0xD1, 0x19);
@@ -265,10 +264,15 @@ void set_error_slot(tt::IUnknown *u) { api<HRESULT (WINAPI *)(ULONG, tt::IUnknow
 BOOL originate(HRESULT hr, const WCHAR *msg, uint32_t len, tt::IUnknown *language = nullptr)
 {
     if (SUCCEEDED_(hr)) return FALSE;
+    uint32_t flags = 0x4u; /* RO_ERROR_REPORTING_USESETERRORINFO */
+    if (auto get_flags = api<HRESULT (WINAPI *)(uint32_t *)>("combase", "RoGetErrorReportingFlags"))
+        get_flags(&flags);
+    if ((flags & 0x8u /* SUPPRESSSETERRORINFO */) || !(flags & 0x4u /* USESETERRORINFO */))
+        return FALSE;
     RestrictedError *e = new RestrictedError();
     e->hr = hr;
     e->desc = system_text(hr);
-    if (msg) e->restricted.assign((const char16_t *)msg, len > 512 ? 512 : len);
+    if (msg && len) e->restricted.assign((const char16_t *)msg, len > 512 ? 512 : len);
     else e->restricted = e->desc;
     if (language) { language->AddRef(); e->language = language; }
     /* logged before the reference is dropped (bug: it read the object after its Release) */

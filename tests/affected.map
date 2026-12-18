@@ -3490,3 +3490,11 @@ src/shlwapi_url.cpp       ^(shlwapi|wave_1134_sweep92_crt_actctx_crypt_sh)\b
 src/shlwapi_assoc.cpp     ^(shlwapi|wave_1030_sweep80_msxml|wave_1134_sweep92_crt_actctx_crypt_sh)\b
 src/urlmon.cpp            ^(urlmon|wave_907|wave_1040_sweep81_82|wave_1134_sweep92_crt_actctx_crypt_sh)\b
 tests/wave_1140_sweep91_u32_spi_polish.c ^wave_1140_sweep91_u32_spi_polish\b
+# wave_1137: Blueprint #23 windows-rs COM/WinRT/ABI + Wave #17 sweep93 winrt_hstring_ro Win11 26100 parity
+tests/wave_1137_winrs_winrt_hstring.c ^wave_1137_winrs_winrt_hstring\b
+src/formatmsg.cpp         ^(formatmsg|wave_1137_winrs_winrt_hstring)\b
+src/messages.inc          ^(formatmsg|comrt|wave_1137_winrs_winrt_hstring)\b
+src/winrt.cpp             ^(comrt|winrt_classes_closure_488|wave_1137_winrs_winrt_hstring)\b
+src/mfplat.cpp            ^(mfplat|propsys|wave_1137_winrs_winrt_hstring)\b
+src/xmllite.cpp           ^(p2_web_436|msxml|wave_1137_winrs_winrt_hstring)\b
+src/winrt_classes_ext.cpp ^(winrt_classes_closure_488|comrt|wave_1137_winrs_winrt_hstring)\b

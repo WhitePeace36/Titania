@@ -43,6 +43,7 @@ const char *system_message(DWORD id)
 {
     const char *s = table_find(system_messages, sizeof system_messages / sizeof *system_messages, id);
     if (!s && (id & 0xFFFF0000) == 0x80070000) s = table_find(system_messages, sizeof system_messages / sizeof *system_messages, id & 0xFFFF);
+    if (!s && (id & 0x10000000)) s = table_find(ntdll_messages, sizeof ntdll_messages / sizeof *ntdll_messages, id & ~0x10000000u);
     return s;
 }
 /* the system tables exist in English only; mask to 16-bit LANGID and accept any English sublanguage
@@ -135,8 +136,9 @@ DWORD module_message(HMODULE h, DWORD id, DWORD lang, std::u16string *out, bool 
 {
     *ascii = nullptr;
     HMODULE res_mod = h;
-    if (((uintptr_t)h & 3) == 0) {
-        tt::module_loc loc = h ? tt::locate_module_by_addr(h) : tt::locate_module_locked(tt_main_module);
+    HMODULE h_clean = (HMODULE)((uintptr_t)h & ~(uintptr_t)3);
+    if (!h || h_clean) {
+        tt::module_loc loc = h_clean ? tt::locate_module_by_addr(h_clean) : tt::locate_module_locked(tt_main_module);
         if (!loc.found) {
             if (!h) return E_RES_TYPE;
             /* Non-NULL unregistered handle may be a manually-mapped PE: let FindResourceExW probe it. */
@@ -147,7 +149,7 @@ DWORD module_message(HMODULE h, DWORD id, DWORD lang, std::u16string *out, bool 
             *ascii = nt ? table_find(ntdll_messages, sizeof ntdll_messages / sizeof *ntdll_messages, id) : system_message(id);
             *ascii_table = true;
             return *ascii ? 0 : E_MR_MID_NOT_FOUND;
-        } else {
+        } else if (((uintptr_t)h & 3) == 0) {
             res_mod = (HMODULE)loc.base;
         }
     }
@@ -592,8 +594,9 @@ static WINAPI NTSTATUS tt_RtlFindMessage(HMODULE hmod, ULONG type, ULONG lang, U
      * cannot be integer IDs and must never be passed as string pointers into LdrFindResource_U. */
     if (type > 0xFFFF) return ST_RES_TYPE;
 
-    if (((uintptr_t)hmod & 3) == 0) {
-        tt::module_loc loc = tt::locate_module_by_addr(hmod);
+    HMODULE hmod_clean = (HMODULE)((uintptr_t)hmod & ~(uintptr_t)3);
+    if (hmod_clean) {
+        tt::module_loc loc = tt::locate_module_by_addr(hmod_clean);
         if (loc.found && loc.builtin) {
             if (type != 11 /* RT_MESSAGETABLE */) return ST_RES_TYPE;
             bool nt = !strcmp(loc.name, "ntdll.dll");

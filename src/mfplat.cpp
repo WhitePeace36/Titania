@@ -1527,7 +1527,8 @@ static HRESULT pv_to_i64(const PROPVARIANT *p, LONGLONG *out, bool *unsigned_big
         *out = (LONGLONG)llround(d);
         return S_OK;
     }
-    case VT_LPWSTR: {
+    case VT_LPWSTR:
+    case VT_BSTR: {
         if (!p->pwszVal) return (HRESULT)0x80028ca0;   /* TYPE_E_TYPEMISMATCH */
         char *s = tt_w2u(p->pwszVal, -1), *end = nullptr;
         long long v = strtoll(s, &end, 10);
@@ -1538,7 +1539,7 @@ static HRESULT pv_to_i64(const PROPVARIANT *p, LONGLONG *out, bool *unsigned_big
         return S_OK;
     }
     }
-    return (HRESULT)0x80020005;
+    return (HRESULT)0x80028ca0; /* TYPE_E_TYPEMISMATCH */
 }
 static WINAPI HRESULT tt_PropVariantToInt64(const PROPVARIANT *p, LONGLONG *out)
 {
@@ -1592,6 +1593,16 @@ static WINAPI HRESULT tt_PropVariantToDouble(const PROPVARIANT *p, double *out)
     if (p->vt == VT_R8) { *out = p->dblVal; return S_OK; }
     if (p->vt == VT_R4) { *out = p->fltVal; return S_OK; }
     if (p->vt == VT_UI8) { *out = (double)p->uhVal; return S_OK; }
+    if (p->vt == VT_LPWSTR || p->vt == VT_BSTR) {
+        if (!p->pwszVal) return (HRESULT)0x80028ca0;
+        char *s = tt_w2u(p->pwszVal, -1), *end = nullptr;
+        double d = strtod(s, &end);
+        bool ok = end && end != s && !*end;
+        free(s);
+        if (!ok) return (HRESULT)0x80028ca0;
+        *out = d;
+        return S_OK;
+    }
     bool big; LONGLONG v;
     HRESULT hr = pv_to_i64(p, &v, &big);
     if (hr < 0) return hr;
@@ -1600,17 +1611,17 @@ static WINAPI HRESULT tt_PropVariantToDouble(const PROPVARIANT *p, double *out)
 }
 static HRESULT parse_bool_ascii(const char *s, BOOL *out)
 {
-    if (!s || !*s) return (HRESULT)0x80020005; /* DISP_E_TYPEMISMATCH */
+    if (!s || !*s) return (HRESULT)0x80028ca0; /* TYPE_E_TYPEMISMATCH */
     if (!strcmp(s, "#TRUE#")) { *out = TRUE; return S_OK; }
     if (!strcmp(s, "#FALSE#")) { *out = FALSE; return S_OK; }
     if (!strcasecmp(s, "true")) { *out = TRUE; return S_OK; }
     if (!strcasecmp(s, "false")) { *out = FALSE; return S_OK; }
     const char *p = s;
     if (*p == '+' || *p == '-') p++;
-    if (*p < '0' || *p > '9') return (HRESULT)0x80020005;
+    if (*p < '0' || *p > '9') return (HRESULT)0x80028ca0;
     bool nz = false;
     while (*p >= '0' && *p <= '9') { if (*p != '0') nz = true; p++; }
-    if (*p != 0) return (HRESULT)0x80020005;
+    if (*p != 0) return (HRESULT)0x80028ca0;
     *out = nz ? TRUE : FALSE;
     return S_OK;
 }
@@ -1622,8 +1633,8 @@ static WINAPI HRESULT tt_PropVariantToBoolean(const PROPVARIANT *p, BOOL *out)
         *out = (p->boolVal == (SHORT)-1) ? TRUE : FALSE;
         return S_OK;
     }
-    if (p->vt == VT_LPWSTR) {
-        if (!p->pwszVal) return (HRESULT)0x80020005;
+    if (p->vt == VT_LPWSTR || p->vt == VT_BSTR) {
+        if (!p->pwszVal) return (HRESULT)0x80028ca0;
         char *s = tt_w2u(p->pwszVal, -1);
         HRESULT hr = parse_bool_ascii(s, out);
         free(s);
@@ -1631,7 +1642,7 @@ static WINAPI HRESULT tt_PropVariantToBoolean(const PROPVARIANT *p, BOOL *out)
     }
     if (p->vt == VT_LPSTR) {
         const char *psz = (const char *)p->punkVal;
-        if (!psz) return (HRESULT)0x80020005;
+        if (!psz) return (HRESULT)0x80028ca0;
         return parse_bool_ascii(psz, out);
     }
     bool big; LONGLONG v;

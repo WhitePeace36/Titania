@@ -17,6 +17,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <locale.h>
+#include <map>
 #include <new>
 #include <openssl/rand.h>
 #include <pthread.h>
@@ -44,6 +45,8 @@ static constexpr HRESULT E_UNEXPECTED_                   = (HRESULT)0x8000FFFF;
 static constexpr HRESULT E_ACCESSDENIED_                 = (HRESULT)0x80070005;
 static constexpr HRESULT E_ILLEGAL_METHOD_CALL_          = (HRESULT)0x8000000E;
 static constexpr HRESULT E_ILLEGAL_DELEGATE_ASSIGNMENT_  = (HRESULT)0x80000018;
+static constexpr HRESULT E_CHANGED_STATE_                = (HRESULT)0x8000000C;
+static constexpr HRESULT DISP_E_OVERFLOW_                = (HRESULT)0x8002000A;
 static constexpr size_t  kMaxWinRtBytes                  = 64u * 1024u * 1024u;
 static constexpr size_t  kMaxJsonParseBytes              = 16u * 1024u * 1024u;
 static constexpr size_t  kMaxCollectionItems             = 65536u;
@@ -1926,7 +1929,7 @@ class DataWriterImpl final : public IDataWriter_ {
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<uint8_t> buf_;
     int32_t unicode_encoding_ = 0; /* Utf8=0, Utf16LE=1, Utf16BE=2 */
-    int32_t byte_order_ = 0;       /* LittleEndian=0, BigEndian=1 */
+    int32_t byte_order_ = 1;       /* LittleEndian=0, BigEndian=1 (WinRT default is BigEndian) */
     AgileComPtr<tt::IInspectable> stream_;
     bool closed_ = false;
     struct ClosableTearOff final : IClosable_ {
@@ -2037,7 +2040,6 @@ public:
     }
     HRESULT WINAPI put_UnicodeEncoding(int32_t value) override
     {
-        if (value < 0 || value > 2) return E_INVALIDARG;
         tt::ScopedLock l(mu_);
         if (closed_) return RO_E_CLOSED_;
         unicode_encoding_ = value;
@@ -2053,7 +2055,6 @@ public:
     }
     HRESULT WINAPI put_ByteOrder(int32_t value) override
     {
-        if (value < 0 || value > 1) return E_INVALIDARG;
         tt::ScopedLock l(mu_);
         if (closed_) return RO_E_CLOSED_;
         byte_order_ = value;
@@ -2160,7 +2161,7 @@ public:
                 buf_.push_back((uint8_t)(ch >> 8));
             }
             *codeUnitCount = (uint32_t)u.size();
-        } else {
+        } else if (unicode_encoding_ == 2) {
             size_t nb = 0;
             if (!tt::checked_mul(u.size(), (size_t)2, &nb) || !can_append_locked(nb)) return E_OUTOFMEMORY;
             for (char16_t ch : u) {
@@ -2168,6 +2169,11 @@ public:
                 buf_.push_back((uint8_t)(ch & 0xFF));
             }
             *codeUnitCount = (uint32_t)u.size();
+        } else {
+            std::string utf8 = u16_to_utf8(u);
+            if (!can_append_locked(utf8.size())) return E_OUTOFMEMORY;
+            buf_.insert(buf_.end(), (const uint8_t *)utf8.data(), (const uint8_t *)utf8.data() + utf8.size());
+            *codeUnitCount = (uint32_t)utf8.size();
         }
         return S_OK;
     }
@@ -2178,10 +2184,10 @@ public:
         if (!read_hstring_u16(value, u)) return E_INVALIDARG;
         tt::ScopedLock l(mu_);
         if (closed_) return RO_E_CLOSED_;
-        if (unicode_encoding_ == 0) {
-            *codeUnitCount = (uint32_t)u16_to_utf8(u).size();
-        } else {
+        if (unicode_encoding_ == 1 || unicode_encoding_ == 2) {
             *codeUnitCount = (uint32_t)u.size();
+        } else {
+            *codeUnitCount = (uint32_t)u16_to_utf8(u).size();
         }
         return S_OK;
     }
@@ -2674,7 +2680,96 @@ public:
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IPropertyValue_ }); }
-    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Foundation.PropertyValue", n); }
+    static const char16_t *runtime_class_name_for_type(int32_t t)
+    {
+        switch (t) {
+        case PT_UInt8:            return u"Windows.Foundation.IReference`1<UInt8>";
+        case PT_Int16:            return u"Windows.Foundation.IReference`1<Int16>";
+        case PT_UInt16:           return u"Windows.Foundation.IReference`1<UInt16>";
+        case PT_Int32:            return u"Windows.Foundation.IReference`1<Int32>";
+        case PT_UInt32:           return u"Windows.Foundation.IReference`1<UInt32>";
+        case PT_Int64:            return u"Windows.Foundation.IReference`1<Int64>";
+        case PT_UInt64:           return u"Windows.Foundation.IReference`1<UInt64>";
+        case PT_Single:           return u"Windows.Foundation.IReference`1<Single>";
+        case PT_Double:           return u"Windows.Foundation.IReference`1<Double>";
+        case PT_Char16:           return u"Windows.Foundation.IReference`1<Char16>";
+        case PT_Boolean:          return u"Windows.Foundation.IReference`1<Boolean>";
+        case PT_String:           return u"Windows.Foundation.IReference`1<String>";
+        case PT_Guid:             return u"Windows.Foundation.IReference`1<Guid>";
+        case PT_DateTime:         return u"Windows.Foundation.IReference`1<Windows.Foundation.DateTime>";
+        case PT_TimeSpan:         return u"Windows.Foundation.IReference`1<Windows.Foundation.TimeSpan>";
+        case PT_Point:            return u"Windows.Foundation.IReference`1<Windows.Foundation.Point>";
+        case PT_Size:             return u"Windows.Foundation.IReference`1<Windows.Foundation.Size>";
+        case PT_Rect:             return u"Windows.Foundation.IReference`1<Windows.Foundation.Rect>";
+        case PT_UInt8Array:       return u"Windows.Foundation.IReferenceArray`1<UInt8>";
+        case PT_Int16Array:       return u"Windows.Foundation.IReferenceArray`1<Int16>";
+        case PT_UInt16Array:      return u"Windows.Foundation.IReferenceArray`1<UInt16>";
+        case PT_Int32Array:       return u"Windows.Foundation.IReferenceArray`1<Int32>";
+        case PT_UInt32Array:      return u"Windows.Foundation.IReferenceArray`1<UInt32>";
+        case PT_Int64Array:       return u"Windows.Foundation.IReferenceArray`1<Int64>";
+        case PT_UInt64Array:      return u"Windows.Foundation.IReferenceArray`1<UInt64>";
+        case PT_SingleArray:      return u"Windows.Foundation.IReferenceArray`1<Single>";
+        case PT_DoubleArray:      return u"Windows.Foundation.IReferenceArray`1<Double>";
+        case PT_Char16Array:      return u"Windows.Foundation.IReferenceArray`1<Char16>";
+        case PT_BooleanArray:     return u"Windows.Foundation.IReferenceArray`1<Boolean>";
+        case PT_StringArray:      return u"Windows.Foundation.IReferenceArray`1<String>";
+        case PT_InspectableArray: return u"Windows.Foundation.IReferenceArray`1<Object>";
+        case PT_GuidArray:        return u"Windows.Foundation.IReferenceArray`1<Guid>";
+        case PT_DateTimeArray:    return u"Windows.Foundation.IReferenceArray`1<Windows.Foundation.DateTime>";
+        case PT_TimeSpanArray:    return u"Windows.Foundation.IReferenceArray`1<Windows.Foundation.TimeSpan>";
+        case PT_PointArray:       return u"Windows.Foundation.IReferenceArray`1<Windows.Foundation.Point>";
+        case PT_SizeArray:        return u"Windows.Foundation.IReferenceArray`1<Windows.Foundation.Size>";
+        case PT_RectArray:        return u"Windows.Foundation.IReferenceArray`1<Windows.Foundation.Rect>";
+        default:                  return u"Windows.Foundation.PropertyValue";
+        }
+    }
+
+    bool read_numeric_as_double(double *out) const
+    {
+        switch (type_) {
+        case PT_UInt8:  *out = (double)scalar_.u8;  return true;
+        case PT_Int16:  *out = (double)scalar_.i16; return true;
+        case PT_UInt16: *out = (double)scalar_.u16; return true;
+        case PT_Int32:  *out = (double)scalar_.i32; return true;
+        case PT_UInt32: *out = (double)scalar_.u32; return true;
+        case PT_Int64:  *out = (double)scalar_.i64; return true;
+        case PT_UInt64: *out = (double)scalar_.u64; return true;
+        case PT_Single: *out = (double)scalar_.f32; return true;
+        case PT_Double: *out = scalar_.f64;         return true;
+        default:        return false;
+        }
+    }
+
+    template <class IntT>
+    HRESULT convert_numeric_int(IntT *v, int64_t lo, uint64_t hi, bool is_signed) const
+    {
+        *v = 0;
+        if (type_ == PT_Int64) {
+            if (!is_signed && scalar_.i64 < 0) return TYPE_E_TYPEMISMATCH_;
+            if (is_signed && (scalar_.i64 < lo || (scalar_.i64 > 0 && (uint64_t)scalar_.i64 > hi))) return TYPE_E_TYPEMISMATCH_;
+            if (!is_signed && (uint64_t)scalar_.i64 > hi) return TYPE_E_TYPEMISMATCH_;
+            *v = (IntT)scalar_.i64;
+            return S_OK;
+        }
+        if (type_ == PT_UInt64) {
+            if (scalar_.u64 > hi) return TYPE_E_TYPEMISMATCH_;
+            *v = (IntT)scalar_.u64;
+            return S_OK;
+        }
+        double d = 0.0;
+        if (!read_numeric_as_double(&d)) return TYPE_E_TYPEMISMATCH_;
+        if (std::isnan(d) || std::isinf(d) || d != std::trunc(d)) return TYPE_E_TYPEMISMATCH_;
+        if (is_signed) {
+            if (d < (double)lo || d > (double)hi) return TYPE_E_TYPEMISMATCH_;
+            *v = (IntT)(int64_t)d;
+        } else {
+            if (d < 0.0 || d > (double)hi) return TYPE_E_TYPEMISMATCH_;
+            *v = (IntT)(uint64_t)d;
+        }
+        return S_OK;
+    }
+
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(runtime_class_name_for_type(type_), n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
 
     HRESULT WINAPI get_Type(int32_t *v) override { if (!probe_out_val(v)) return E_POINTER; *v = type_; return S_OK; }
@@ -2684,24 +2779,24 @@ public:
         *v = 0; /* Windows IPropertyValue::get_IsNumericScalar returns FALSE for all built-in types */
         return S_OK;
     }
-    HRESULT WINAPI GetUInt8(uint8_t *v) override { if (!probe_out_val(v)) return E_POINTER; if (type_ != PT_UInt8) return TYPE_E_TYPEMISMATCH_; *v = scalar_.u8; return S_OK; }
-    HRESULT WINAPI GetInt16(int16_t *v) override { if (!probe_out_val(v)) return E_POINTER; if (type_ != PT_Int16) return TYPE_E_TYPEMISMATCH_; *v = scalar_.i16; return S_OK; }
-    HRESULT WINAPI GetUInt16(uint16_t *v) override { if (!probe_out_val(v)) return E_POINTER; if (type_ != PT_UInt16) return TYPE_E_TYPEMISMATCH_; *v = scalar_.u16; return S_OK; }
-    HRESULT WINAPI GetInt32(int32_t *v) override { if (!probe_out_val(v)) return E_POINTER; if (type_ != PT_Int32) return TYPE_E_TYPEMISMATCH_; *v = scalar_.i32; return S_OK; }
-    HRESULT WINAPI GetUInt32(uint32_t *v) override { if (!probe_out_val(v)) return E_POINTER; if (type_ != PT_UInt32) return TYPE_E_TYPEMISMATCH_; *v = scalar_.u32; return S_OK; }
-    HRESULT WINAPI GetInt64(int64_t *v) override { if (!probe_out_val(v)) return E_POINTER; if (type_ != PT_Int64) return TYPE_E_TYPEMISMATCH_; *v = scalar_.i64; return S_OK; }
-    HRESULT WINAPI GetUInt64(uint64_t *v) override { if (!probe_out_val(v)) return E_POINTER; if (type_ != PT_UInt64) return TYPE_E_TYPEMISMATCH_; *v = scalar_.u64; return S_OK; }
-    HRESULT WINAPI GetSingle(float *v) override { if (!probe_out_val(v)) return E_POINTER; if (type_ != PT_Single) return TYPE_E_TYPEMISMATCH_; *v = scalar_.f32; return S_OK; }
-    HRESULT WINAPI GetDouble(double *v) override { if (!probe_out_val(v)) return E_POINTER; if (type_ != PT_Double) return TYPE_E_TYPEMISMATCH_; *v = scalar_.f64; return S_OK; }
-    HRESULT WINAPI GetChar16(WCHAR *v) override { if (!probe_out_val(v)) return E_POINTER; if (type_ != PT_Char16) return TYPE_E_TYPEMISMATCH_; *v = scalar_.ch16; return S_OK; }
-    HRESULT WINAPI GetBoolean(uint8_t *v) override { if (!probe_out_val(v)) return E_POINTER; if (type_ != PT_Boolean) return TYPE_E_TYPEMISMATCH_; *v = scalar_.b; return S_OK; }
+    HRESULT WINAPI GetUInt8(uint8_t *v) override { if (!probe_out_val(v)) return E_POINTER; if (type_ == PT_UInt8) { *v = scalar_.u8; return S_OK; } return convert_numeric_int(v, 0, 255u, false); }
+    HRESULT WINAPI GetInt16(int16_t *v) override { if (!probe_out_val(v)) return E_POINTER; if (type_ == PT_Int16) { *v = scalar_.i16; return S_OK; } return convert_numeric_int(v, -32768, 32767u, true); }
+    HRESULT WINAPI GetUInt16(uint16_t *v) override { if (!probe_out_val(v)) return E_POINTER; if (type_ == PT_UInt16) { *v = scalar_.u16; return S_OK; } return convert_numeric_int(v, 0, 65535u, false); }
+    HRESULT WINAPI GetInt32(int32_t *v) override { if (!probe_out_val(v)) return E_POINTER; if (type_ == PT_Int32) { *v = scalar_.i32; return S_OK; } return convert_numeric_int(v, -2147483648LL, 2147483647u, true); }
+    HRESULT WINAPI GetUInt32(uint32_t *v) override { if (!probe_out_val(v)) return E_POINTER; if (type_ == PT_UInt32) { *v = scalar_.u32; return S_OK; } return convert_numeric_int(v, 0, 0xFFFFFFFFu, false); }
+    HRESULT WINAPI GetInt64(int64_t *v) override { if (!probe_out_val(v)) return E_POINTER; if (type_ == PT_Int64) { *v = scalar_.i64; return S_OK; } return convert_numeric_int(v, INT64_MIN, (uint64_t)INT64_MAX, true); }
+    HRESULT WINAPI GetUInt64(uint64_t *v) override { if (!probe_out_val(v)) return E_POINTER; if (type_ == PT_UInt64) { *v = scalar_.u64; return S_OK; } return convert_numeric_int(v, 0, UINT64_MAX, false); }
+    HRESULT WINAPI GetSingle(float *v) override { if (!probe_out_val(v)) return E_POINTER; *v = 0.0f; if (type_ == PT_Single) { *v = scalar_.f32; return S_OK; } double d = 0.0; if (!read_numeric_as_double(&d)) return TYPE_E_TYPEMISMATCH_; *v = (float)d; return S_OK; }
+    HRESULT WINAPI GetDouble(double *v) override { if (!probe_out_val(v)) return E_POINTER; *v = 0.0; if (type_ == PT_Double) { *v = scalar_.f64; return S_OK; } double d = 0.0; if (!read_numeric_as_double(&d)) return TYPE_E_TYPEMISMATCH_; *v = d; return S_OK; }
+    HRESULT WINAPI GetChar16(WCHAR *v) override { if (!probe_out_val(v)) return E_POINTER; *v = 0; if (type_ != PT_Char16) return TYPE_E_TYPEMISMATCH_; *v = scalar_.ch16; return S_OK; }
+    HRESULT WINAPI GetBoolean(uint8_t *v) override { if (!probe_out_val(v)) return E_POINTER; *v = 0; if (type_ != PT_Boolean) return TYPE_E_TYPEMISMATCH_; *v = scalar_.b; return S_OK; }
     HRESULT WINAPI GetString(HSTRING *v) override { if (!probe_out_val(v)) return E_POINTER; *v = nullptr; if (type_ != PT_String) return TYPE_E_TYPEMISMATCH_; return dup_hstring_out(hstr_, v); }
-    HRESULT WINAPI GetGuid(GUID *v) override { if (!probe_out_val(v)) return E_POINTER; if (type_ != PT_Guid) return TYPE_E_TYPEMISMATCH_; *v = scalar_.guid; return S_OK; }
-    HRESULT WINAPI GetDateTime(WinRtDateTime *v) override { if (!probe_out_val(v)) return E_POINTER; if (type_ != PT_DateTime) return TYPE_E_TYPEMISMATCH_; *v = scalar_.dt; return S_OK; }
-    HRESULT WINAPI GetTimeSpan(WinRtTimeSpan *v) override { if (!probe_out_val(v)) return E_POINTER; if (type_ != PT_TimeSpan) return TYPE_E_TYPEMISMATCH_; *v = scalar_.ts; return S_OK; }
-    HRESULT WINAPI GetPoint(WinRtPoint *v) override { if (!probe_out_val(v)) return E_POINTER; if (type_ != PT_Point) return TYPE_E_TYPEMISMATCH_; *v = scalar_.pt; return S_OK; }
-    HRESULT WINAPI GetSize(WinRtSize *v) override { if (!probe_out_val(v)) return E_POINTER; if (type_ != PT_Size) return TYPE_E_TYPEMISMATCH_; *v = scalar_.sz; return S_OK; }
-    HRESULT WINAPI GetRect(WinRtRect *v) override { if (!probe_out_val(v)) return E_POINTER; if (type_ != PT_Rect) return TYPE_E_TYPEMISMATCH_; *v = scalar_.rc; return S_OK; }
+    HRESULT WINAPI GetGuid(GUID *v) override { if (!probe_out_val(v)) return E_POINTER; memset(v, 0, sizeof(*v)); if (type_ != PT_Guid) return TYPE_E_TYPEMISMATCH_; *v = scalar_.guid; return S_OK; }
+    HRESULT WINAPI GetDateTime(WinRtDateTime *v) override { if (!probe_out_val(v)) return E_POINTER; memset(v, 0, sizeof(*v)); if (type_ != PT_DateTime) return TYPE_E_TYPEMISMATCH_; *v = scalar_.dt; return S_OK; }
+    HRESULT WINAPI GetTimeSpan(WinRtTimeSpan *v) override { if (!probe_out_val(v)) return E_POINTER; memset(v, 0, sizeof(*v)); if (type_ != PT_TimeSpan) return TYPE_E_TYPEMISMATCH_; *v = scalar_.ts; return S_OK; }
+    HRESULT WINAPI GetPoint(WinRtPoint *v) override { if (!probe_out_val(v)) return E_POINTER; memset(v, 0, sizeof(*v)); if (type_ != PT_Point) return TYPE_E_TYPEMISMATCH_; *v = scalar_.pt; return S_OK; }
+    HRESULT WINAPI GetSize(WinRtSize *v) override { if (!probe_out_val(v)) return E_POINTER; memset(v, 0, sizeof(*v)); if (type_ != PT_Size) return TYPE_E_TYPEMISMATCH_; *v = scalar_.sz; return S_OK; }
+    HRESULT WINAPI GetRect(WinRtRect *v) override { if (!probe_out_val(v)) return E_POINTER; memset(v, 0, sizeof(*v)); if (type_ != PT_Rect) return TYPE_E_TYPEMISMATCH_; *v = scalar_.rc; return S_OK; }
 
     HRESULT WINAPI GetUInt8Array(uint32_t *sz, uint8_t **v) override { return copy_pod_array(PT_UInt8Array, sz, v); }
     HRESULT WINAPI GetInt16Array(uint32_t *sz, int16_t **v) override { return copy_pod_array(PT_Int16Array, sz, v); }
@@ -10492,6 +10587,380 @@ static HRESULT dll_get_class_object_none(const GUID *rclsid, const GUID *riid, v
 using namespace tt_winrt_ext;
 
 /* ============================================================================
+ * 20a. Weak Reference Support (IWeakReferenceSource / IWeakReference)
+ *      & Windows.Foundation.WwwFormUrlDecoder
+ * ============================================================================ */
+
+struct WeakControl {
+    LONG strong = 1;
+    LONG weak = 1;
+    tt::IInspectable *obj = nullptr;
+    explicit WeakControl(tt::IInspectable *o) : obj(o) {}
+    ULONG add_strong() { return (ULONG)__atomic_add_fetch(&strong, 1, __ATOMIC_ACQ_REL); }
+    LONG release_strong() { return __atomic_sub_fetch(&strong, 1, __ATOMIC_ACQ_REL); }
+    void add_weak() { __atomic_add_fetch(&weak, 1, __ATOMIC_ACQ_REL); }
+    void release_weak()
+    {
+        if (__atomic_sub_fetch(&weak, 1, __ATOMIC_ACQ_REL) == 0) delete this;
+    }
+    bool try_lock_strong()
+    {
+        LONG cur = __atomic_load_n(&strong, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&strong, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
+};
+
+class WeakRefImpl final : public IWeakReference_ {
+    LONG refs_ = 1;
+    WeakControl *ctrl_;
+    ~WeakRefImpl() { if (ctrl_) ctrl_->release_weak(); }
+public:
+    explicit WeakRefImpl(WeakControl *c) : ctrl_(c) { if (ctrl_) ctrl_->add_weak(); }
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!probe_out_ptr(ppv)) return E_POINTER;
+        GUID id;
+        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IAgileObject || id == IID_IWeakReference_) {
+            AddRef(); *ppv = static_cast<IWeakReference_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI Resolve(const GUID &riid, tt::IInspectable **out) override
+    {
+        if (!probe_out_ptr((void **)out)) return E_POINTER;
+        GUID id;
+        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!ctrl_ || !ctrl_->try_lock_strong()) return S_OK;
+        tt::IInspectable *o = ctrl_->obj;
+        HRESULT hr = o ? o->QueryInterface(id, (void **)out) : S_OK;
+        if (o) o->Release();
+        return hr;
+    }
+};
+
+TT_GUID(IID_IWwwFormUrlDecoderEntry_,        0x125e7431, 0xf678, 0x4e8e, 0xb6,0x70, 0x20,0xa9,0xb0,0x6c,0x51,0x2d);
+TT_GUID(IID_IWwwFormUrlDecoderRuntimeClass_, 0xd45a0451, 0xf225, 0x4542, 0x92,0x96, 0x0e,0x1d,0xf5,0xd2,0x54,0xdf);
+TT_GUID(IID_IWwwFormUrlDecoderFactory_,      0x5b8c6b3d, 0x24ae, 0x41b5, 0xa1,0xbf, 0xf0,0xc3,0xd5,0x44,0x84,0x5b);
+TT_GUID(IID_IVectorView_WwwEntry_,           0xb1f00d3b, 0x1f06, 0x5117, 0x93,0xea, 0x2a,0x0d,0x79,0x11,0x67,0x01);
+TT_GUID(IID_IIterable_WwwEntry_,             0x876be83b, 0x7218, 0x5bfb, 0xa1,0x69, 0x83,0x15,0x2e,0xf7,0xe1,0x46);
+TT_GUID(IID_IIterator_WwwEntry_,             0x32e54295, 0x373c, 0x50cb, 0x80,0xa1, 0x46,0x8a,0x99,0x0c,0xa7,0x80);
+
+struct IWwwFormUrlDecoderEntry_ : tt::IInspectable {
+    virtual HRESULT WINAPI get_Name(HSTRING *v) = 0;
+    virtual HRESULT WINAPI get_Value(HSTRING *v) = 0;
+};
+struct IIterator_WwwEntry_ : tt::IInspectable {
+    virtual HRESULT WINAPI get_Current(IWwwFormUrlDecoderEntry_ **v) = 0;
+    virtual HRESULT WINAPI get_HasCurrent(uint8_t *v) = 0;
+    virtual HRESULT WINAPI MoveNext(uint8_t *v) = 0;
+    virtual HRESULT WINAPI GetMany(uint32_t cap, IWwwFormUrlDecoderEntry_ **items, uint32_t *actual) = 0;
+};
+struct IIterable_WwwEntry_ : tt::IInspectable {
+    virtual HRESULT WINAPI First(IIterator_WwwEntry_ **first) = 0;
+};
+struct IVectorView_WwwEntry_ : tt::IInspectable {
+    virtual HRESULT WINAPI GetAt(uint32_t index, IWwwFormUrlDecoderEntry_ **item) = 0;
+    virtual HRESULT WINAPI get_Size(uint32_t *size) = 0;
+    virtual HRESULT WINAPI IndexOf(IWwwFormUrlDecoderEntry_ *value, uint32_t *index, uint8_t *found) = 0;
+    virtual HRESULT WINAPI GetMany(uint32_t startIndex, uint32_t cap, IWwwFormUrlDecoderEntry_ **items, uint32_t *actual) = 0;
+};
+struct IWwwFormUrlDecoderRuntimeClass_ : tt::IInspectable {
+    virtual HRESULT WINAPI GetFirstValueByName(HSTRING name, HSTRING *value) = 0;
+};
+struct IWwwFormUrlDecoderFactory_ : tt::IInspectable {
+    virtual HRESULT WINAPI CreateWwwFormUrlDecoder(HSTRING query, IWwwFormUrlDecoderRuntimeClass_ **out) = 0;
+};
+
+class WwwFormUrlDecoderEntryImpl final : public IWwwFormUrlDecoderEntry_ {
+    LONG refs_ = 1;
+    std::u16string name_, value_;
+    ~WwwFormUrlDecoderEntryImpl() = default;
+public:
+    WwwFormUrlDecoderEntryImpl(std::u16string n, std::u16string v) : name_(std::move(n)), value_(std::move(v)) {}
+    const std::u16string &name() const { return name_; }
+    const std::u16string &value() const { return value_; }
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!probe_out_ptr(ppv)) return E_POINTER;
+        GUID id;
+        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IWwwFormUrlDecoderEntry_) {
+            AddRef(); *ppv = static_cast<IWwwFormUrlDecoderEntry_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IWwwFormUrlDecoderEntry_ }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Foundation.WwwFormUrlDecoderEntry", n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI get_Name(HSTRING *v) override { return make_hstring_u16_out(name_, v); }
+    HRESULT WINAPI get_Value(HSTRING *v) override { return make_hstring_u16_out(value_, v); }
+};
+
+class WwwEntryIteratorImpl final : public IIterator_WwwEntry_ {
+    LONG refs_ = 1;
+    std::vector<WwwFormUrlDecoderEntryImpl *> items_;
+    size_t idx_ = 0;
+    ~WwwEntryIteratorImpl() { for (auto *e : items_) e->Release(); }
+public:
+    explicit WwwEntryIteratorImpl(const std::vector<WwwFormUrlDecoderEntryImpl *> &src) : items_(src)
+    {
+        for (auto *e : items_) e->AddRef();
+    }
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!probe_out_ptr(ppv)) return E_POINTER;
+        GUID id;
+        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IIterator_WwwEntry_) {
+            AddRef(); *ppv = static_cast<IIterator_WwwEntry_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IIterator_WwwEntry_ }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Foundation.Collections.IIterator`1<Windows.Foundation.IWwwFormUrlDecoderEntry>", n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI get_Current(IWwwFormUrlDecoderEntry_ **v) override
+    {
+        if (!probe_out_ptr((void **)v)) return E_POINTER;
+        if (idx_ >= items_.size()) return E_BOUNDS;
+        items_[idx_]->AddRef();
+        *v = items_[idx_];
+        return S_OK;
+    }
+    HRESULT WINAPI get_HasCurrent(uint8_t *v) override
+    {
+        if (!probe_out_val(v)) return E_POINTER;
+        *v = idx_ < items_.size() ? 1 : 0;
+        return S_OK;
+    }
+    HRESULT WINAPI MoveNext(uint8_t *v) override
+    {
+        if (!probe_out_val(v)) return E_POINTER;
+        if (idx_ < items_.size()) idx_++;
+        *v = idx_ < items_.size() ? 1 : 0;
+        return S_OK;
+    }
+    HRESULT WINAPI GetMany(uint32_t cap, IWwwFormUrlDecoderEntry_ **items, uint32_t *actual) override
+    {
+        if (!probe_out_val(actual)) return E_POINTER;
+        *actual = 0;
+        if (cap > 0 && (!items || !tt_mem_writable(items, (size_t)cap * sizeof(void *)))) return E_POINTER;
+        uint32_t n = 0;
+        while (n < cap && idx_ < items_.size()) {
+            items_[idx_]->AddRef();
+            items[n++] = items_[idx_++];
+        }
+        *actual = n;
+        return S_OK;
+    }
+};
+
+class WwwFormUrlDecoderImpl final : public IWwwFormUrlDecoderRuntimeClass_ {
+    LONG refs_ = 1;
+    std::vector<WwwFormUrlDecoderEntryImpl *> entries_;
+    struct VectorViewTearOff final : IVectorView_WwwEntry_ {
+        WwwFormUrlDecoderImpl *outer = nullptr;
+        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        ULONG WINAPI AddRef() override { return outer->AddRef(); }
+        ULONG WINAPI Release() override { return outer->Release(); }
+        HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
+        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return outer->GetRuntimeClassName(n); }
+        HRESULT WINAPI GetTrustLevel(int *l) override { return outer->GetTrustLevel(l); }
+        HRESULT WINAPI GetAt(uint32_t index, IWwwFormUrlDecoderEntry_ **item) override
+        {
+            if (!probe_out_ptr((void **)item)) return E_POINTER;
+            if (index >= outer->entries_.size()) return E_BOUNDS;
+            outer->entries_[index]->AddRef();
+            *item = outer->entries_[index];
+            return S_OK;
+        }
+        HRESULT WINAPI get_Size(uint32_t *size) override
+        {
+            if (!probe_out_val(size)) return E_POINTER;
+            *size = (uint32_t)outer->entries_.size();
+            return S_OK;
+        }
+        HRESULT WINAPI IndexOf(IWwwFormUrlDecoderEntry_ *value, uint32_t *index, uint8_t *found) override
+        {
+            if (!probe_out_val(index) || !probe_out_val(found)) return E_POINTER;
+            *index = 0; *found = 0;
+            for (size_t i = 0; i < outer->entries_.size(); i++) {
+                if (static_cast<IWwwFormUrlDecoderEntry_ *>(outer->entries_[i]) == value) {
+                    *index = (uint32_t)i; *found = 1; return S_OK;
+                }
+            }
+            return S_OK;
+        }
+        HRESULT WINAPI GetMany(uint32_t startIndex, uint32_t cap, IWwwFormUrlDecoderEntry_ **items, uint32_t *actual) override
+        {
+            if (!probe_out_val(actual)) return E_POINTER;
+            *actual = 0;
+            if (cap > 0 && (!items || !tt_mem_writable(items, (size_t)cap * sizeof(void *)))) return E_POINTER;
+            if (startIndex >= outer->entries_.size()) return S_OK;
+            uint32_t n = 0;
+            for (size_t i = startIndex; i < outer->entries_.size() && n < cap; i++) {
+                outer->entries_[i]->AddRef();
+                items[n++] = outer->entries_[i];
+            }
+            *actual = n;
+            return S_OK;
+        }
+    } vv_;
+    struct IterableTearOff final : IIterable_WwwEntry_ {
+        WwwFormUrlDecoderImpl *outer = nullptr;
+        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        ULONG WINAPI AddRef() override { return outer->AddRef(); }
+        ULONG WINAPI Release() override { return outer->Release(); }
+        HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
+        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return outer->GetRuntimeClassName(n); }
+        HRESULT WINAPI GetTrustLevel(int *l) override { return outer->GetTrustLevel(l); }
+        HRESULT WINAPI First(IIterator_WwwEntry_ **first) override
+        {
+            if (!probe_out_ptr((void **)first)) return E_POINTER;
+            auto *it = new (std::nothrow) WwwEntryIteratorImpl(outer->entries_);
+            if (!it) return E_OUTOFMEMORY;
+            *first = it;
+            return S_OK;
+        }
+    } it_;
+    static int hex_val(char16_t c)
+    {
+        if (c >= u'0' && c <= u'9') return c - u'0';
+        if (c >= u'a' && c <= u'f') return 10 + (c - u'a');
+        if (c >= u'A' && c <= u'F') return 10 + (c - u'A');
+        return -1;
+    }
+    static std::u16string form_decode(const std::u16string &s)
+    {
+        std::string utf8;
+        utf8.reserve(s.size());
+        for (size_t i = 0; i < s.size(); i++) {
+            char16_t c = s[i];
+            if (c == u'+') {
+                utf8.push_back(' ');
+            } else if (c == u'%' && i + 2 < s.size()) {
+                int h1 = hex_val(s[i + 1]), h2 = hex_val(s[i + 2]);
+                if (h1 >= 0 && h2 >= 0) {
+                    utf8.push_back((char)((h1 << 4) | h2));
+                    i += 2;
+                    continue;
+                }
+                utf8.push_back('%');
+            } else if (c < 0x80) {
+                utf8.push_back((char)c);
+            } else {
+                std::u16string one(1, c);
+                utf8 += u16_to_utf8(one);
+            }
+        }
+        return utf8_to_u16((const uint8_t *)utf8.data(), utf8.size());
+    }
+    ~WwwFormUrlDecoderImpl() { for (auto *e : entries_) e->Release(); }
+public:
+    explicit WwwFormUrlDecoderImpl(const std::u16string &query)
+    {
+        vv_.outer = this;
+        it_.outer = this;
+        size_t pos = (!query.empty() && query[0] == u'?') ? 1 : 0;
+        while (pos < query.size()) {
+            size_t amp = query.find(u'&', pos);
+            size_t end = (amp == std::u16string::npos) ? query.size() : amp;
+            std::u16string part = query.substr(pos, end - pos);
+            if (!part.empty()) {
+                size_t eq = part.find(u'=');
+                std::u16string k = (eq == std::u16string::npos) ? form_decode(part) : form_decode(part.substr(0, eq));
+                std::u16string v = (eq == std::u16string::npos) ? std::u16string() : form_decode(part.substr(eq + 1));
+                auto *e = new (std::nothrow) WwwFormUrlDecoderEntryImpl(std::move(k), std::move(v));
+                if (e) entries_.push_back(e);
+            }
+            if (amp == std::u16string::npos) break;
+            pos = amp + 1;
+        }
+    }
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!probe_out_ptr(ppv)) return E_POINTER;
+        GUID id;
+        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IWwwFormUrlDecoderRuntimeClass_) {
+            AddRef(); *ppv = static_cast<IWwwFormUrlDecoderRuntimeClass_ *>(this); return S_OK;
+        }
+        if (id == IID_IVectorView_WwwEntry_) { AddRef(); *ppv = static_cast<IVectorView_WwwEntry_ *>(&vv_); return S_OK; }
+        if (id == IID_IIterable_WwwEntry_) { AddRef(); *ppv = static_cast<IIterable_WwwEntry_ *>(&it_); return S_OK; }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IWwwFormUrlDecoderRuntimeClass_, &IID_IVectorView_WwwEntry_, &IID_IIterable_WwwEntry_ }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Foundation.WwwFormUrlDecoder", n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI GetFirstValueByName(HSTRING name, HSTRING *value) override
+    {
+        if (!probe_out_ptr((void **)value)) return E_POINTER;
+        std::u16string nm;
+        if (name && !read_hstring_u16(name, nm)) return E_INVALIDARG;
+        for (auto *e : entries_) {
+            if (e->name() == nm) return make_hstring_u16_out(e->value(), value);
+        }
+        return E_INVALIDARG;
+    }
+};
+
+class WwwFormUrlDecoderFactoryImpl final : public tt::IActivationFactory {
+    LONG refs_ = 1;
+    struct FactoryTearOff final : IWwwFormUrlDecoderFactory_ {
+        WwwFormUrlDecoderFactoryImpl *outer = nullptr;
+        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        ULONG WINAPI AddRef() override { return outer->AddRef(); }
+        ULONG WINAPI Release() override { return outer->Release(); }
+        HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
+        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return outer->GetRuntimeClassName(n); }
+        HRESULT WINAPI GetTrustLevel(int *l) override { return outer->GetTrustLevel(l); }
+        HRESULT WINAPI CreateWwwFormUrlDecoder(HSTRING query, IWwwFormUrlDecoderRuntimeClass_ **out) override
+        {
+            if (!probe_out_ptr((void **)out)) return E_POINTER;
+            std::u16string q;
+            if (query && !read_hstring_u16(query, q)) return E_INVALIDARG;
+            auto *d = new (std::nothrow) WwwFormUrlDecoderImpl(q);
+            if (!d) return E_OUTOFMEMORY;
+            *out = d;
+            return S_OK;
+        }
+    } factory_;
+    ~WwwFormUrlDecoderFactoryImpl() = default;
+public:
+    WwwFormUrlDecoderFactoryImpl() { factory_.outer = this; }
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!probe_out_ptr(ppv)) return E_POINTER;
+        GUID id;
+        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IActivationFactory) {
+            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+        }
+        if (id == IID_IWwwFormUrlDecoderFactory_) { AddRef(); *ppv = static_cast<IWwwFormUrlDecoderFactory_ *>(&factory_); return S_OK; }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IActivationFactory, &IID_IWwwFormUrlDecoderFactory_ }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Foundation.WwwFormUrlDecoder", n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI ActivateInstance(tt::IInspectable **o) override { if (probe_out_ptr((void **)o)) *o = nullptr; return E_NOTIMPL; }
+};
+
+/* ============================================================================
  * 20b. Windows.Foundation.Uri
  * ============================================================================ */
 
@@ -10535,10 +11004,29 @@ struct IStringable_uri_ : tt::IInspectable {
 };
 
 class UriRuntimeClassImpl final : public IUriRuntimeClass_ {
-    LONG refs_ = 1;
+    WeakControl *weak_ctrl_ = nullptr;
     std::u16string raw_, abs_, disp_, scheme_, user_, pass_, host_, domain_, path_, ext_, query_, frag_;
     int32_t port_ = -1;
+    int32_t def_port_val_ = -1;
     bool is_ipv6_ = false;
+    bool has_auth_ = false;
+    bool has_user_colon_ = false;
+    bool has_explicit_port_ = false;
+
+    struct WeakSrcTearOff final : IWeakReferenceSource_ {
+        UriRuntimeClassImpl *outer = nullptr;
+        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        ULONG WINAPI AddRef() override { return outer->AddRef(); }
+        ULONG WINAPI Release() override { return outer->Release(); }
+        HRESULT WINAPI GetWeakReference(IWeakReference_ **wr) override
+        {
+            if (!probe_out_ptr((void **)wr)) return E_POINTER;
+            auto *w = new (std::nothrow) WeakRefImpl(outer->weak_ctrl_);
+            if (!w) return E_OUTOFMEMORY;
+            *wr = w;
+            return S_OK;
+        }
+    } weak_src_;
 
     struct CanonTearOff final : IUriRuntimeClassWithAbsoluteCanonical_ {
         UriRuntimeClassImpl *outer = nullptr;
@@ -10567,6 +11055,35 @@ class UriRuntimeClassImpl final : public IUriRuntimeClass_ {
     static bool is_digit(char16_t c) { return c >= u'0' && c <= u'9'; }
     static bool is_hex(char16_t c) { return is_digit(c) || (c >= u'a' && c <= u'f') || (c >= u'A' && c <= u'F'); }
     static char16_t to_lower(char16_t c) { return (c >= u'A' && c <= u'Z') ? (char16_t)(c + 32) : c; }
+
+    static std::u16string remove_dot_segments(const std::u16string &p)
+    {
+        if (p.empty() || p[0] != u'/') return p;
+        std::vector<std::u16string> segs;
+        bool trailing_slash = (p.size() > 1 && p.back() == u'/');
+        size_t i = 1;
+        while (i <= p.size()) {
+            size_t sl = p.find(u'/', i);
+            std::u16string seg = (sl == std::u16string::npos) ? p.substr(i) : p.substr(i, sl - i);
+            if (seg == u".") {
+                if (sl == std::u16string::npos) trailing_slash = true;
+            } else if (seg == u"..") {
+                if (!segs.empty()) segs.pop_back();
+                if (sl == std::u16string::npos) trailing_slash = true;
+            } else if (!seg.empty() || sl != std::u16string::npos) {
+                segs.push_back(std::move(seg));
+            }
+            if (sl == std::u16string::npos) break;
+            i = sl + 1;
+        }
+        std::u16string out = u"/";
+        for (size_t k = 0; k < segs.size(); k++) {
+            if (k) out.push_back(u'/');
+            out += segs[k];
+        }
+        if (trailing_slash && out.size() > 1 && out.back() != u'/') out.push_back(u'/');
+        return out;
+    }
 
     bool parse(const std::u16string &raw_in)
     {
@@ -10707,11 +11224,16 @@ class UriRuntimeClassImpl final : public IUriRuntimeClass_ {
             }
             for (auto &c : host_) c = to_lower(c);
             path_ = (auth_end < end_path) ? in.substr(auth_end, end_path - auth_end) : std::u16string(u"/");
+            path_ = remove_dot_segments(path_);
         } else {
             path_ = in.substr(p, end_path - p);
         }
         int32_t def_port_val = (scheme_ == u"http") ? 80 : (scheme_ == u"https") ? 443 : (scheme_ == u"ftp") ? 21 : (scheme_ == u"telnet") ? 23 : -1;
         if (!has_explicit_port) port_ = def_port_val;
+        has_auth_ = has_auth;
+        has_user_colon_ = has_user_colon;
+        has_explicit_port_ = has_explicit_port;
+        def_port_val_ = def_port_val;
         domain_ = (!is_ipv6_ && host_.find(u'.') != std::u16string::npos && host_.find(u':') == std::u16string::npos) ? host_ : std::u16string();
         size_t last_slash = path_.rfind(u'/');
         size_t dot = path_.rfind(u'.');
@@ -10752,15 +11274,34 @@ class UriRuntimeClassImpl final : public IUriRuntimeClass_ {
         return true;
     }
 
-    ~UriRuntimeClassImpl() = default;
+    ~UriRuntimeClassImpl()
+    {
+        if (weak_ctrl_) {
+            weak_ctrl_->obj = nullptr;
+            weak_ctrl_->release_weak();
+        }
+    }
 public:
-    UriRuntimeClassImpl() { canon_.outer = this; str_.outer = this; }
+    UriRuntimeClassImpl()
+    {
+        weak_ctrl_ = new (std::nothrow) WeakControl(this);
+        weak_src_.outer = this;
+        canon_.outer = this;
+        str_.outer = this;
+    }
     static HRESULT create(const std::u16string &s, IUriRuntimeClass_ **out)
     {
         *out = nullptr;
         UriRuntimeClassImpl *u = new (std::nothrow) UriRuntimeClassImpl();
-        if (!u) return E_OUTOFMEMORY;
-        if (!u->parse(s)) { u->Release(); return E_INVALIDARG; }
+        if (!u || !u->weak_ctrl_) { delete u; return E_OUTOFMEMORY; }
+        if (!u->parse(s)) {
+            u->Release();
+            if (auto orig = lookup_api<BOOL (WINAPI *)(HRESULT, uint32_t, const WCHAR *)>("combase", "RoOriginateErrorW")) {
+                std::u16string msg = s + u" is not a valid absolute URI.";
+                orig(E_INVALIDARG, (uint32_t)msg.size(), (const WCHAR *)msg.c_str());
+            }
+            return E_INVALIDARG;
+        }
         *out = u;
         return S_OK;
     }
@@ -10778,10 +11319,13 @@ public:
         if (id == IID_IStringable_uri_) {
             AddRef(); *ppv = static_cast<IStringable_uri_ *>(&str_); return S_OK;
         }
+        if (id == IID_IWeakReferenceSource_) {
+            AddRef(); *ppv = static_cast<IWeakReferenceSource_ *>(&weak_src_); return S_OK;
+        }
         return E_NOINTERFACE;
     }
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI AddRef() override { return weak_ctrl_->add_strong(); }
+    ULONG WINAPI Release() override { LONG r = weak_ctrl_->release_strong(); if (!r) delete this; return (ULONG)r; }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IUriRuntimeClass_, &IID_IUriRuntimeClassWithAbsoluteCanonical_, &IID_IStringable_uri_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Foundation.Uri", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
@@ -10794,7 +11338,14 @@ public:
     HRESULT WINAPI get_Password(HSTRING *v) override { return make_hstring_u16_out(pass_, v); }
     HRESULT WINAPI get_Path(HSTRING *v) override { return make_hstring_u16_out(path_, v); }
     HRESULT WINAPI get_Query(HSTRING *v) override { return make_hstring_u16_out(query_, v); }
-    HRESULT WINAPI get_QueryParsed(tt::IInspectable **decoder) override { if (!probe_out_ptr((void **)decoder)) return E_POINTER; return E_NOTIMPL; }
+    HRESULT WINAPI get_QueryParsed(tt::IInspectable **decoder) override
+    {
+        if (!probe_out_ptr((void **)decoder)) return E_POINTER;
+        auto *d = new (std::nothrow) WwwFormUrlDecoderImpl(query_);
+        if (!d) return E_OUTOFMEMORY;
+        *decoder = d;
+        return S_OK;
+    }
     HRESULT WINAPI get_RawUri(HSTRING *v) override { return make_hstring_u16_out(raw_, v); }
     HRESULT WINAPI get_SchemeName(HSTRING *v) override { return make_hstring_u16_out(scheme_, v); }
     HRESULT WINAPI get_UserName(HSTRING *v) override { return make_hstring_u16_out(user_, v); }
@@ -10818,10 +11369,32 @@ public:
     {
         if (!probe_out_ptr((void **)out)) return E_POINTER;
         std::u16string r;
-        if (rel) read_hstring_u16(rel, r);
+        if (rel && !read_hstring_u16(rel, r)) return E_INVALIDARG;
         if (r.find(u"://") != std::u16string::npos) return create(r, out);
-        std::u16string base = scheme_ + u"://" + (is_ipv6_ ? (u"[" + host_ + u"]") : host_);
-        if (!r.empty() && r[0] == u'/') return create(base + r, out);
+        std::u16string base = scheme_ + u":";
+        if (has_auth_) {
+            base += u"//";
+            if (!user_.empty() || !pass_.empty()) {
+                base += user_;
+                if (has_user_colon_) { base += u":"; base += pass_; }
+                base += u"@";
+            }
+            base += is_ipv6_ ? (u"[" + host_ + u"]") : host_;
+            bool omit_port = !has_explicit_port_ || (def_port_val_ >= 0 && port_ == def_port_val_);
+            if (!omit_port && port_ >= 0) {
+                char pbuf[16]; snprintf(pbuf, sizeof(pbuf), ":%d", port_);
+                for (const char *q = pbuf; *q; q++) base.push_back((char16_t)*q);
+            }
+        }
+        if (r.empty()) return create(base + path_ + query_, out);
+        if (r[0] == u'#') return create(base + path_ + query_ + r, out);
+        if (r[0] == u'?') return create(base + path_ + r, out);
+        if (r.size() >= 2 && r[0] == u'/' && r[1] == u'/') return create(scheme_ + u":" + r, out);
+        if (r[0] == u'/') {
+            if (scheme_ == u"file" && path_.size() >= 3 && path_[0] == u'/' && is_alpha(path_[1]) && path_[2] == u':')
+                return create(base + path_.substr(0, 3) + r, out);
+            return create(base + r, out);
+        }
         size_t ls = path_.rfind(u'/');
         std::u16string dir = (ls == std::u16string::npos) ? u"/" : path_.substr(0, ls + 1);
         return create(base + dir + r, out);
@@ -10883,6 +11456,2092 @@ public:
 };
 
 /* ============================================================================
+ * 20c. Windows.Foundation.MemoryBuffer
+ * ============================================================================ */
+
+TT_GUID(IID_IMemoryBuffer_,           0xfbc4dd2a, 0x245b, 0x11e4, 0xaf,0x98, 0x68,0x94,0x23,0x26,0x0c,0xf8);
+TT_GUID(IID_IMemoryBufferFactory_,    0xfbc4dd2b, 0x245b, 0x11e4, 0xaf,0x98, 0x68,0x94,0x23,0x26,0x0c,0xf8);
+TT_GUID(IID_IMemoryBufferReference_,  0xfbc4dd29, 0x245b, 0x11e4, 0xaf,0x98, 0x68,0x94,0x23,0x26,0x0c,0xf8);
+TT_GUID(IID_IMemoryBufferByteAccess_, 0x5b0d3235, 0x4dba, 0x4d44, 0x86,0x5e, 0x8f,0x1d,0x0e,0x4f,0xd0,0x4d);
+
+struct IMemoryBufferByteAccess_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetBuffer(uint8_t **value, uint32_t *capacity) = 0;
+};
+struct IMemoryBufferReference_ : tt::IInspectable {
+    virtual HRESULT WINAPI get_Capacity(uint32_t *value) = 0;
+    virtual HRESULT WINAPI add_Closed(tt::IUnknown *handler, EventRegistrationToken *cookie) = 0;
+    virtual HRESULT WINAPI remove_Closed(EventRegistrationToken cookie) = 0;
+};
+struct IMemoryBuffer_ : tt::IInspectable {
+    virtual HRESULT WINAPI CreateReference(IMemoryBufferReference_ **reference) = 0;
+};
+struct IMemoryBufferFactory_ : tt::IInspectable {
+    virtual HRESULT WINAPI Create(uint32_t capacity, IMemoryBuffer_ **value) = 0;
+};
+struct ITypedEventHandler_MemRef_ : tt::IUnknown {
+    virtual HRESULT WINAPI Invoke(IMemoryBufferReference_ *sender, tt::IInspectable *args) = 0;
+};
+
+struct MemoryBufferShared {
+    LONG refs = 1;
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<uint8_t> data;
+    bool closed = false;
+    explicit MemoryBufferShared(uint32_t cap) : data(cap, 0) {}
+    ~MemoryBufferShared() { pthread_mutex_destroy(&mu); }
+    void add_ref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    void release() { if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) delete this; }
+};
+
+class MemoryBufferReferenceImpl final : public IMemoryBufferReference_ {
+    LONG refs_ = 1;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    MemoryBufferShared *shared_ = nullptr;
+    bool closed_ = false;
+    int64_t next_tok_ = 1;
+    std::vector<std::pair<int64_t, tt::IUnknown *>> handlers_;
+    struct ByteAccessTearOff final : IMemoryBufferByteAccess_ {
+        MemoryBufferReferenceImpl *outer = nullptr;
+        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        ULONG WINAPI AddRef() override { return outer->AddRef(); }
+        ULONG WINAPI Release() override { return outer->Release(); }
+        HRESULT WINAPI GetBuffer(uint8_t **value, uint32_t *capacity) override
+        {
+            if (!probe_out_ptr((void **)value) || !probe_out_val(capacity)) return E_POINTER;
+            *capacity = 0;
+            tt::ScopedLock l(outer->mu_);
+            if (outer->closed_ || !outer->shared_) return S_OK;
+            tt::ScopedLock sl(outer->shared_->mu);
+            if (outer->shared_->closed || outer->shared_->data.empty()) return S_OK;
+            *value = outer->shared_->data.data();
+            *capacity = (uint32_t)outer->shared_->data.size();
+            return S_OK;
+        }
+    } ba_;
+    struct ClosableTearOff final : IClosable_ {
+        MemoryBufferReferenceImpl *outer = nullptr;
+        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        ULONG WINAPI AddRef() override { return outer->AddRef(); }
+        ULONG WINAPI Release() override { return outer->Release(); }
+        HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
+        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return outer->GetRuntimeClassName(n); }
+        HRESULT WINAPI GetTrustLevel(int *l) override { return outer->GetTrustLevel(l); }
+        HRESULT WINAPI Close() override
+        {
+            std::vector<std::pair<int64_t, tt::IUnknown *>> fire;
+            MemoryBufferShared *drop = nullptr;
+            {
+                tt::ScopedLock l(outer->mu_);
+                if (!outer->closed_) {
+                    outer->closed_ = true;
+                    drop = outer->shared_;
+                    outer->shared_ = nullptr;
+                    fire.swap(outer->handlers_);
+                }
+            }
+            if (drop) drop->release();
+            for (auto &kv : fire) {
+                if (kv.second) {
+                    reinterpret_cast<ITypedEventHandler_MemRef_ *>(kv.second)->Invoke(outer, nullptr);
+                    kv.second->Release();
+                }
+            }
+            return S_OK;
+        }
+    } closable_;
+    ~MemoryBufferReferenceImpl()
+    {
+        for (auto &kv : handlers_) if (kv.second) kv.second->Release();
+        if (shared_) shared_->release();
+        pthread_mutex_destroy(&mu_);
+    }
+public:
+    explicit MemoryBufferReferenceImpl(MemoryBufferShared *s, bool start_closed = false)
+        : shared_(start_closed ? nullptr : s), closed_(start_closed)
+    {
+        if (shared_) shared_->add_ref();
+        ba_.outer = this;
+        closable_.outer = this;
+    }
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!probe_out_ptr(ppv)) return E_POINTER;
+        GUID id;
+        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IMemoryBufferReference_) {
+            AddRef(); *ppv = static_cast<IMemoryBufferReference_ *>(this); return S_OK;
+        }
+        if (id == IID_IMemoryBufferByteAccess_) { AddRef(); *ppv = static_cast<IMemoryBufferByteAccess_ *>(&ba_); return S_OK; }
+        if (id == IID_IClosable_) { AddRef(); *ppv = static_cast<IClosable_ *>(&closable_); return S_OK; }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IMemoryBufferReference_, &IID_IClosable_ }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Foundation.MemoryBufferReference", n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI get_Capacity(uint32_t *value) override
+    {
+        if (!probe_out_val(value)) return E_POINTER;
+        *value = 0;
+        tt::ScopedLock l(mu_);
+        if (closed_ || !shared_) return S_OK;
+        tt::ScopedLock sl(shared_->mu);
+        *value = shared_->closed ? 0u : (uint32_t)shared_->data.size();
+        return S_OK;
+    }
+    HRESULT WINAPI add_Closed(tt::IUnknown *handler, EventRegistrationToken *cookie) override
+    {
+        if (!probe_out_val(cookie)) return E_POINTER;
+        cookie->value = 0;
+        if (!handler || !probe_com_iface(handler, 4)) return E_INVALIDARG;
+        handler->AddRef();
+        bool already_closed = false;
+        {
+            tt::ScopedLock l(mu_);
+            if (closed_) {
+                already_closed = true;
+            } else {
+                int64_t tok = next_tok_++;
+                handlers_.push_back({ tok, handler });
+                cookie->value = tok;
+            }
+        }
+        if (already_closed) {
+            handler->Release();
+            return S_OK;
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI remove_Closed(EventRegistrationToken cookie) override
+    {
+        tt::IUnknown *drop = nullptr;
+        {
+            tt::ScopedLock l(mu_);
+            for (auto it = handlers_.begin(); it != handlers_.end(); ++it) {
+                if (it->first == cookie.value) { drop = it->second; handlers_.erase(it); break; }
+            }
+        }
+        if (drop) drop->Release();
+        return S_OK;
+    }
+};
+
+class MemoryBufferImpl final : public IMemoryBuffer_ {
+    LONG refs_ = 1;
+    MemoryBufferShared *shared_ = nullptr;
+    struct ClosableTearOff final : IClosable_ {
+        MemoryBufferImpl *outer = nullptr;
+        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        ULONG WINAPI AddRef() override { return outer->AddRef(); }
+        ULONG WINAPI Release() override { return outer->Release(); }
+        HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
+        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return outer->GetRuntimeClassName(n); }
+        HRESULT WINAPI GetTrustLevel(int *l) override { return outer->GetTrustLevel(l); }
+        HRESULT WINAPI Close() override
+        {
+            if (outer->shared_) {
+                tt::ScopedLock l(outer->shared_->mu);
+                outer->shared_->closed = true;
+            }
+            return S_OK;
+        }
+    } closable_;
+    ~MemoryBufferImpl() { if (shared_) shared_->release(); }
+public:
+    explicit MemoryBufferImpl(MemoryBufferShared *s) : shared_(s) { closable_.outer = this; }
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!probe_out_ptr(ppv)) return E_POINTER;
+        GUID id;
+        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IMemoryBuffer_) {
+            AddRef(); *ppv = static_cast<IMemoryBuffer_ *>(this); return S_OK;
+        }
+        if (id == IID_IClosable_) { AddRef(); *ppv = static_cast<IClosable_ *>(&closable_); return S_OK; }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IMemoryBuffer_, &IID_IClosable_ }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Foundation.MemoryBuffer", n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI CreateReference(IMemoryBufferReference_ **reference) override
+    {
+        if (!probe_out_ptr((void **)reference)) return E_POINTER;
+        bool closed = false;
+        if (shared_) {
+            tt::ScopedLock l(shared_->mu);
+            closed = shared_->closed;
+        }
+        auto *r = new (std::nothrow) MemoryBufferReferenceImpl(shared_, closed);
+        if (!r) return E_OUTOFMEMORY;
+        *reference = r;
+        return S_OK;
+    }
+};
+
+class MemoryBufferFactoryImpl final : public tt::IActivationFactory {
+    LONG refs_ = 1;
+    struct FactoryTearOff final : IMemoryBufferFactory_ {
+        MemoryBufferFactoryImpl *outer = nullptr;
+        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        ULONG WINAPI AddRef() override { return outer->AddRef(); }
+        ULONG WINAPI Release() override { return outer->Release(); }
+        HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
+        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return outer->GetRuntimeClassName(n); }
+        HRESULT WINAPI GetTrustLevel(int *l) override { return outer->GetTrustLevel(l); }
+        HRESULT WINAPI Create(uint32_t capacity, IMemoryBuffer_ **value) override
+        {
+            if (!probe_out_ptr((void **)value)) return E_POINTER;
+            if (capacity > 0x7FFFFFFFu) return E_INVALIDARG;
+            if (capacity > kMaxWinRtBytes) return E_OUTOFMEMORY;
+            auto *sh = new (std::nothrow) MemoryBufferShared(capacity);
+            if (!sh) return E_OUTOFMEMORY;
+            auto *mb = new (std::nothrow) MemoryBufferImpl(sh);
+            if (!mb) { sh->release(); return E_OUTOFMEMORY; }
+            *value = mb;
+            return S_OK;
+        }
+    } factory_;
+    ~MemoryBufferFactoryImpl() = default;
+public:
+    MemoryBufferFactoryImpl() { factory_.outer = this; }
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!probe_out_ptr(ppv)) return E_POINTER;
+        GUID id;
+        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IActivationFactory) {
+            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+        }
+        if (id == IID_IMemoryBufferFactory_) { AddRef(); *ppv = static_cast<IMemoryBufferFactory_ *>(&factory_); return S_OK; }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IActivationFactory, &IID_IMemoryBufferFactory_ }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Foundation.MemoryBuffer", n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI ActivateInstance(tt::IInspectable **o) override { if (probe_out_ptr((void **)o)) *o = nullptr; return E_NOTIMPL; }
+};
+
+/* ============================================================================
+ * 20d. Windows.Foundation.Collections.PropertySet & StringMap
+ * ============================================================================ */
+
+TT_GUID(IID_IPropertySet_,                        0x8a43ed9f, 0xf4e6, 0x4421, 0xac,0xf9, 0x1d,0xab,0x29,0x86,0x82,0x0c);
+TT_GUID(IID_IMapChangedEventArgs_HSTRING_,        0x60141efb, 0xf2f9, 0x5377, 0x96,0xfd, 0xf8,0xc6,0x0d,0x95,0x58,0xb5);
+TT_GUID(IID_IMap_HSTRING_IInspectable_,           0x1b0d3570, 0x0877, 0x5ec2, 0x8a,0x2c, 0x3b,0x95,0x39,0x50,0x6a,0xca);
+TT_GUID(IID_IMapView_HSTRING_IInspectable_,       0xbb78502a, 0xf79d, 0x54fa, 0x92,0xc9, 0x90,0xc5,0x03,0x9f,0xdf,0x7e);
+TT_GUID(IID_IObservableMap_HSTRING_IInspectable_, 0x236aac9d, 0xfb12, 0x5c4d, 0xa4,0x1c, 0x9e,0x44,0x5f,0xb4,0xd7,0xec);
+TT_GUID(IID_IIterable_KVP_HSTRING_IInspectable_,  0xfe2f3d47, 0x5d47, 0x5499, 0x83,0x74, 0x43,0x0c,0x7c,0xda,0x02,0x04);
+TT_GUID(IID_IIterator_KVP_HSTRING_IInspectable_,  0x5db5fa32, 0x707c, 0x5849, 0xa0,0x6b, 0x91,0xc8,0xeb,0x9d,0x10,0xe8);
+TT_GUID(IID_IKVP_HSTRING_IInspectable_,           0x09335560, 0x6c6b, 0x5a26, 0x93,0x48, 0x97,0xb7,0x81,0x13,0x2b,0x20);
+TT_GUID(IID_IMap_HSTRING_HSTRING_,                0xf6d1f700, 0x49c2, 0x52ae, 0x81,0x54, 0x82,0x6f,0x99,0x08,0x77,0x3c);
+TT_GUID(IID_IMapView_HSTRING_HSTRING_,            0xac7f26f2, 0xfeb7, 0x5b2a, 0x8a,0xc4, 0x34,0x5b,0xc6,0x2c,0xae,0xde);
+TT_GUID(IID_IObservableMap_HSTRING_HSTRING_,      0x1e036276, 0x2f60, 0x55f6, 0xb7,0xf3, 0xf8,0x60,0x79,0xe6,0x90,0x0b);
+TT_GUID(IID_IIterable_KVP_HSTRING_HSTRING_,       0xe9bdaaf0, 0xcbf6, 0x5c72, 0xbe,0x90, 0x29,0xcb,0xf3,0xa1,0x31,0x9b);
+TT_GUID(IID_IIterator_KVP_HSTRING_HSTRING_,       0x05eb86f1, 0x7140, 0x5517, 0xb8,0x8d, 0xcb,0xae,0xbe,0x57,0xe6,0xb1);
+TT_GUID(IID_IKVP_HSTRING_HSTRING_,                0x60310303, 0x49c5, 0x52e6, 0xab,0xc6, 0xa9,0xb3,0x6e,0xcc,0xc7,0x16);
+
+struct IPropertySet_ : tt::IInspectable {};
+
+struct IMapChangedEventArgs_HSTRING_ : tt::IInspectable {
+    virtual HRESULT WINAPI get_CollectionChange(int32_t *value) = 0;
+    virtual HRESULT WINAPI get_Key(HSTRING *value) = 0;
+};
+struct IMapChangedEventHandler_Raw_ : tt::IUnknown {
+    virtual HRESULT WINAPI Invoke(tt::IInspectable *sender, IMapChangedEventArgs_HSTRING_ *args) = 0;
+};
+template <class V>
+struct IKeyValuePair_S_ : tt::IInspectable {
+    virtual HRESULT WINAPI get_Key(HSTRING *key) = 0;
+    virtual HRESULT WINAPI get_Value(V *value) = 0;
+};
+template <class V>
+struct IIterator_KVP_S_ : tt::IInspectable {
+    virtual HRESULT WINAPI get_Current(IKeyValuePair_S_<V> **current) = 0;
+    virtual HRESULT WINAPI get_HasCurrent(uint8_t *hasCurrent) = 0;
+    virtual HRESULT WINAPI MoveNext(uint8_t *hasCurrent) = 0;
+    virtual HRESULT WINAPI GetMany(uint32_t cap, IKeyValuePair_S_<V> **items, uint32_t *actual) = 0;
+};
+template <class V>
+struct IIterable_KVP_S_ : tt::IInspectable {
+    virtual HRESULT WINAPI First(IIterator_KVP_S_<V> **first) = 0;
+};
+template <class V>
+struct IMapView_S_ : tt::IInspectable {
+    virtual HRESULT WINAPI Lookup(HSTRING key, V *value) = 0;
+    virtual HRESULT WINAPI get_Size(uint32_t *size) = 0;
+    virtual HRESULT WINAPI HasKey(HSTRING key, uint8_t *found) = 0;
+    virtual HRESULT WINAPI Split(IMapView_S_<V> **first, IMapView_S_<V> **second) = 0;
+};
+template <class V>
+struct IMap_S_ : tt::IInspectable {
+    virtual HRESULT WINAPI Lookup(HSTRING key, V *value) = 0;
+    virtual HRESULT WINAPI get_Size(uint32_t *size) = 0;
+    virtual HRESULT WINAPI HasKey(HSTRING key, uint8_t *found) = 0;
+    virtual HRESULT WINAPI GetView(IMapView_S_<V> **view) = 0;
+    virtual HRESULT WINAPI Insert(HSTRING key, V value, uint8_t *replaced) = 0;
+    virtual HRESULT WINAPI Remove(HSTRING key) = 0;
+    virtual HRESULT WINAPI Clear() = 0;
+};
+template <class V>
+struct IObservableMap_S_ : tt::IInspectable {
+    virtual HRESULT WINAPI add_MapChanged(IMapChangedEventHandler_Raw_ *handler, EventRegistrationToken *token) = 0;
+    virtual HRESULT WINAPI remove_MapChanged(EventRegistrationToken token) = 0;
+};
+
+class MapChangedEventArgsImpl final : public IMapChangedEventArgs_HSTRING_ {
+    LONG refs_ = 1;
+    int32_t change_;
+    std::u16string key_;
+    ~MapChangedEventArgsImpl() = default;
+public:
+    MapChangedEventArgsImpl(int32_t c, std::u16string k) : change_(c), key_(std::move(k)) {}
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!probe_out_ptr(ppv)) return E_POINTER;
+        GUID id;
+        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IMapChangedEventArgs_HSTRING_) {
+            AddRef(); *ppv = static_cast<IMapChangedEventArgs_HSTRING_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IMapChangedEventArgs_HSTRING_ }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Foundation.Collections.IMapChangedEventArgs`1<String>", n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI get_CollectionChange(int32_t *v) override { if (!probe_out_val(v)) return E_POINTER; *v = change_; return S_OK; }
+    HRESULT WINAPI get_Key(HSTRING *v) override { return make_hstring_u16_out(key_, v); }
+};
+
+template <class T>
+struct ComRefBox {
+    LONG refs = 1;
+    T *ptr = nullptr;
+    explicit ComRefBox(T *p) : ptr(p) {}
+    void retain() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    void drop()
+    {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            if (ptr) ptr->Release();
+            delete this;
+        }
+    }
+};
+
+struct PropertySetTraits {
+    using Val = tt::IInspectable *;
+    using Stored = ComRefBox<tt::IInspectable> *;
+    static constexpr bool is_property_set = true;
+    static const GUID &iid_map() { return IID_IMap_HSTRING_IInspectable_; }
+    static const GUID &iid_view() { return IID_IMapView_HSTRING_IInspectable_; }
+    static const GUID &iid_obs() { return IID_IObservableMap_HSTRING_IInspectable_; }
+    static const GUID &iid_iter_able() { return IID_IIterable_KVP_HSTRING_IInspectable_; }
+    static const GUID &iid_iter() { return IID_IIterator_KVP_HSTRING_IInspectable_; }
+    static const GUID &iid_kvp() { return IID_IKVP_HSTRING_IInspectable_; }
+    static const char16_t *class_name() { return u"Windows.Foundation.Collections.PropertySet"; }
+    static bool store_from_in(Val v, Stored &out)
+    {
+        out = nullptr;
+        if (!v) return true;
+        if (!probe_com_iface(v, 3)) return false;
+        auto *box = new (std::nothrow) ComRefBox<tt::IInspectable>(v);
+        if (!box) return false;
+        v->AddRef();
+        out = box;
+        return true;
+    }
+    static void drop_stored(Stored &s) { if (s) { s->drop(); s = nullptr; } }
+    static Stored clone_stored(const Stored &s) { if (s) s->retain(); return s; }
+    static HRESULT copy_to_out(const Stored &s, Val *out)
+    {
+        Val p = s ? s->ptr : nullptr;
+        if (p) p->AddRef();
+        *out = p;
+        return S_OK;
+    }
+};
+
+struct StringMapTraits {
+    using Val = HSTRING;
+    using Stored = std::u16string;
+    static constexpr bool is_property_set = false;
+    static const GUID &iid_map() { return IID_IMap_HSTRING_HSTRING_; }
+    static const GUID &iid_view() { return IID_IMapView_HSTRING_HSTRING_; }
+    static const GUID &iid_obs() { return IID_IObservableMap_HSTRING_HSTRING_; }
+    static const GUID &iid_iter_able() { return IID_IIterable_KVP_HSTRING_HSTRING_; }
+    static const GUID &iid_iter() { return IID_IIterator_KVP_HSTRING_HSTRING_; }
+    static const GUID &iid_kvp() { return IID_IKVP_HSTRING_HSTRING_; }
+    static const char16_t *class_name() { return u"Windows.Foundation.Collections.StringMap"; }
+    static bool store_from_in(Val v, Stored &out) { return read_hstring_u16(v, out); }
+    static void drop_stored(Stored &s) { s.clear(); }
+    static Stored clone_stored(const Stored &s) { return s; }
+    static HRESULT copy_to_out(const Stored &s, Val *out) { return make_hstring_u16_out(s, out); }
+};
+
+template <class Traits>
+class KeyValuePairSImpl final : public IKeyValuePair_S_<typename Traits::Val> {
+    using Val = typename Traits::Val;
+    using Stored = typename Traits::Stored;
+    LONG refs_ = 1;
+    std::u16string key_;
+    Stored val_;
+    ~KeyValuePairSImpl() { Traits::drop_stored(val_); }
+public:
+    KeyValuePairSImpl(std::u16string k, Stored v) : key_(std::move(k)), val_(std::move(v)) {}
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!probe_out_ptr(ppv)) return E_POINTER;
+        GUID id;
+        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == Traits::iid_kvp()) {
+            AddRef(); *ppv = static_cast<IKeyValuePair_S_<Val> *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &Traits::iid_kvp() }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Foundation.Collections.IKeyValuePair", n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI get_Key(HSTRING *k) override { return make_hstring_u16_out(key_, k); }
+    HRESULT WINAPI get_Value(Val *v) override { if (!probe_out_ptr((void **)v)) return E_POINTER; return Traits::copy_to_out(val_, v); }
+};
+
+template <class Traits>
+class ObservableStringMapImpl final : public IMap_S_<typename Traits::Val> {
+    using Val = typename Traits::Val;
+    using Stored = typename Traits::Stored;
+    LONG refs_ = 1;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    std::map<std::u16string, Stored> items_;
+    uint64_t version_ = 0;
+    int64_t next_tok_ = 1;
+    std::vector<std::pair<int64_t, ComRefBox<IMapChangedEventHandler_Raw_> *>> handlers_;
+
+    class MapIterator final : public IIterator_KVP_S_<Val> {
+        LONG refs_ = 1;
+        ObservableStringMapImpl *parent_;
+        uint64_t snap_ver_;
+        std::vector<std::pair<std::u16string, Stored>> snap_;
+        size_t idx_ = 0;
+        ~MapIterator()
+        {
+            for (auto &kv : snap_) Traits::drop_stored(kv.second);
+            parent_->Release();
+        }
+        bool changed() const { return __atomic_load_n(&parent_->version_, __ATOMIC_ACQUIRE) != snap_ver_; }
+    public:
+        MapIterator(ObservableStringMapImpl *p, uint64_t ver, std::vector<std::pair<std::u16string, Stored>> &&s)
+            : parent_(p), snap_ver_(ver), snap_(std::move(s)) { parent_->AddRef(); }
+        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+        {
+            if (!probe_out_ptr(ppv)) return E_POINTER;
+            GUID id;
+            if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+            if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == Traits::iid_iter()) {
+                AddRef(); *ppv = static_cast<IIterator_KVP_S_<Val> *>(this); return S_OK;
+            }
+            return E_NOINTERFACE;
+        }
+        ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+        ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+        HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &Traits::iid_iter() }); }
+        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Foundation.Collections.IIterator", n); }
+        HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+        HRESULT WINAPI get_Current(IKeyValuePair_S_<Val> **cur) override
+        {
+            if (!probe_out_ptr((void **)cur)) return E_POINTER;
+            if (changed()) return E_CHANGED_STATE_;
+            if (idx_ >= snap_.size()) return E_BOUNDS;
+            auto *kv = new (std::nothrow) KeyValuePairSImpl<Traits>(snap_[idx_].first, Traits::clone_stored(snap_[idx_].second));
+            if (!kv) return E_OUTOFMEMORY;
+            *cur = kv;
+            return S_OK;
+        }
+        HRESULT WINAPI get_HasCurrent(uint8_t *has) override
+        {
+            if (!probe_out_val(has)) return E_POINTER;
+            *has = idx_ < snap_.size() ? 1 : 0;
+            return S_OK;
+        }
+        HRESULT WINAPI MoveNext(uint8_t *has) override
+        {
+            if (!probe_out_val(has)) return E_POINTER;
+            *has = 0;
+            if (changed()) return E_CHANGED_STATE_;
+            if (idx_ < snap_.size()) idx_++;
+            *has = idx_ < snap_.size() ? 1 : 0;
+            return S_OK;
+        }
+        HRESULT WINAPI GetMany(uint32_t cap, IKeyValuePair_S_<Val> **items, uint32_t *actual) override
+        {
+            if (!probe_out_val(actual)) return E_POINTER;
+            *actual = 0;
+            if (cap > 0) {
+                if (!items || !tt_mem_writable(items, (size_t)cap * sizeof(void *))) return E_POINTER;
+                memset(items, 0, (size_t)cap * sizeof(void *));
+            }
+            if (changed()) return E_CHANGED_STATE_;
+            uint32_t n = 0;
+            while (n < cap && idx_ < snap_.size()) {
+                auto *kv = new (std::nothrow) KeyValuePairSImpl<Traits>(snap_[idx_].first, Traits::clone_stored(snap_[idx_].second));
+                if (!kv) {
+                    for (uint32_t j = 0; j < n; j++) { items[j]->Release(); items[j] = nullptr; }
+                    return E_OUTOFMEMORY;
+                }
+                items[n++] = kv;
+                idx_++;
+            }
+            *actual = n;
+            return S_OK;
+        }
+    };
+
+    class MapView final : public IMapView_S_<Val> {
+        LONG refs_ = 1;
+        ObservableStringMapImpl *parent_;
+        uint64_t snap_ver_;
+        struct IterableTearOff final : IIterable_KVP_S_<Val> {
+            MapView *outer = nullptr;
+            HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+            ULONG WINAPI AddRef() override { return outer->AddRef(); }
+            ULONG WINAPI Release() override { return outer->Release(); }
+            HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
+            HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return outer->GetRuntimeClassName(n); }
+            HRESULT WINAPI GetTrustLevel(int *l) override { return outer->GetTrustLevel(l); }
+            HRESULT WINAPI First(IIterator_KVP_S_<Val> **first) override
+            {
+                if (!probe_out_ptr((void **)first)) return E_POINTER;
+                if (outer->changed()) return E_CHANGED_STATE_;
+                return outer->parent_->make_iterator(first);
+            }
+        } iter_;
+        ~MapView() { parent_->Release(); }
+        bool changed() const { return __atomic_load_n(&parent_->version_, __ATOMIC_ACQUIRE) != snap_ver_; }
+    public:
+        MapView(ObservableStringMapImpl *p, uint64_t ver) : parent_(p), snap_ver_(ver) { parent_->AddRef(); iter_.outer = this; }
+        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+        {
+            if (!probe_out_ptr(ppv)) return E_POINTER;
+            GUID id;
+            if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+            if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == Traits::iid_view()) {
+                AddRef(); *ppv = static_cast<IMapView_S_<Val> *>(this); return S_OK;
+            }
+            if (id == Traits::iid_iter_able()) { AddRef(); *ppv = static_cast<IIterable_KVP_S_<Val> *>(&iter_); return S_OK; }
+            return E_NOINTERFACE;
+        }
+        ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+        ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+        HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &Traits::iid_view(), &Traits::iid_iter_able() }); }
+        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Foundation.Collections.IMapView", n); }
+        HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+        HRESULT WINAPI Lookup(HSTRING key, Val *v) override
+        {
+            if (!probe_out_ptr((void **)v)) return E_POINTER;
+            if (changed()) return E_CHANGED_STATE_;
+            return parent_->Lookup(key, v);
+        }
+        HRESULT WINAPI get_Size(uint32_t *sz) override
+        {
+            if (!probe_out_val(sz)) return E_POINTER;
+            if (changed()) return E_CHANGED_STATE_;
+            return parent_->get_Size(sz);
+        }
+        HRESULT WINAPI HasKey(HSTRING key, uint8_t *found) override
+        {
+            if (!probe_out_val(found)) return E_POINTER;
+            if (changed()) return E_CHANGED_STATE_;
+            return parent_->HasKey(key, found);
+        }
+        HRESULT WINAPI Split(IMapView_S_<Val> **first, IMapView_S_<Val> **second) override
+        {
+            if (!probe_out_ptr((void **)first) || !probe_out_ptr((void **)second)) return E_POINTER;
+            if (changed()) return E_CHANGED_STATE_;
+            return S_OK;
+        }
+    };
+
+    struct PropSetTearOff final : IPropertySet_ {
+        ObservableStringMapImpl *outer = nullptr;
+        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        ULONG WINAPI AddRef() override { return outer->AddRef(); }
+        ULONG WINAPI Release() override { return outer->Release(); }
+        HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
+        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return outer->GetRuntimeClassName(n); }
+        HRESULT WINAPI GetTrustLevel(int *l) override { return outer->GetTrustLevel(l); }
+    } ps_;
+
+    struct ObsTearOff final : IObservableMap_S_<Val> {
+        ObservableStringMapImpl *outer = nullptr;
+        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        ULONG WINAPI AddRef() override { return outer->AddRef(); }
+        ULONG WINAPI Release() override { return outer->Release(); }
+        HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
+        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return outer->GetRuntimeClassName(n); }
+        HRESULT WINAPI GetTrustLevel(int *l) override { return outer->GetTrustLevel(l); }
+        HRESULT WINAPI add_MapChanged(IMapChangedEventHandler_Raw_ *handler, EventRegistrationToken *token) override
+        {
+            if (!probe_out_val(token)) return E_POINTER;
+            token->value = 0;
+            if (!handler || !probe_com_iface(handler, 4)) return E_INVALIDARG;
+            auto *box = new (std::nothrow) ComRefBox<IMapChangedEventHandler_Raw_>(handler);
+            if (!box) return E_OUTOFMEMORY;
+            handler->AddRef();
+            {
+                tt::ScopedLock l(outer->mu_);
+                int64_t tok = outer->next_tok_++;
+                outer->handlers_.push_back({ tok, box });
+                token->value = tok;
+            }
+            return S_OK;
+        }
+        HRESULT WINAPI remove_MapChanged(EventRegistrationToken token) override
+        {
+            ComRefBox<IMapChangedEventHandler_Raw_> *drop = nullptr;
+            {
+                tt::ScopedLock l(outer->mu_);
+                for (auto it = outer->handlers_.begin(); it != outer->handlers_.end(); ++it) {
+                    if (it->first == token.value) { drop = it->second; outer->handlers_.erase(it); break; }
+                }
+            }
+            if (drop) drop->drop();
+            return S_OK;
+        }
+    } obs_;
+
+    struct IterableTearOff final : IIterable_KVP_S_<Val> {
+        ObservableStringMapImpl *outer = nullptr;
+        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        ULONG WINAPI AddRef() override { return outer->AddRef(); }
+        ULONG WINAPI Release() override { return outer->Release(); }
+        HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
+        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return outer->GetRuntimeClassName(n); }
+        HRESULT WINAPI GetTrustLevel(int *l) override { return outer->GetTrustLevel(l); }
+        HRESULT WINAPI First(IIterator_KVP_S_<Val> **first) override { return outer->make_iterator(first); }
+    } iter_;
+
+    void fire_changed(int32_t change, const std::u16string &key)
+    {
+        std::vector<ComRefBox<IMapChangedEventHandler_Raw_> *> snap;
+        {
+            tt::ScopedLock l(mu_);
+            if (handlers_.empty()) return;
+            snap.reserve(handlers_.size());
+            for (auto &kv : handlers_) {
+                if (kv.second) { kv.second->retain(); snap.push_back(kv.second); }
+            }
+        }
+        auto *args = new (std::nothrow) MapChangedEventArgsImpl(change, key);
+        if (args) {
+            for (auto *b : snap) {
+                if (b->ptr) b->ptr->Invoke(static_cast<IObservableMap_S_<Val> *>(&obs_), args);
+            }
+            args->Release();
+        }
+        for (auto *b : snap) b->drop();
+    }
+
+    HRESULT make_iterator(IIterator_KVP_S_<Val> **first)
+    {
+        if (!probe_out_ptr((void **)first)) return E_POINTER;
+        std::vector<std::pair<std::u16string, Stored>> snap;
+        uint64_t ver = 0;
+        {
+            tt::ScopedLock l(mu_);
+            ver = __atomic_load_n(&version_, __ATOMIC_ACQUIRE);
+            snap.reserve(items_.size());
+            for (const auto &kv : items_) snap.push_back({ kv.first, Traits::clone_stored(kv.second) });
+        }
+        auto *it = new (std::nothrow) MapIterator(this, ver, std::move(snap));
+        if (!it) {
+            for (auto &kv : snap) Traits::drop_stored(kv.second);
+            return E_OUTOFMEMORY;
+        }
+        *first = it;
+        return S_OK;
+    }
+
+    ~ObservableStringMapImpl()
+    {
+        for (auto &kv : items_) Traits::drop_stored(kv.second);
+        for (auto &kv : handlers_) if (kv.second) kv.second->drop();
+        pthread_mutex_destroy(&mu_);
+    }
+public:
+    ObservableStringMapImpl() { ps_.outer = this; obs_.outer = this; iter_.outer = this; }
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!probe_out_ptr(ppv)) return E_POINTER;
+        GUID id;
+        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == Traits::iid_map()) {
+            AddRef(); *ppv = static_cast<IMap_S_<Val> *>(this); return S_OK;
+        }
+        if (Traits::is_property_set && id == IID_IPropertySet_) {
+            AddRef(); *ppv = static_cast<IPropertySet_ *>(&ps_); return S_OK;
+        }
+        if (id == Traits::iid_obs()) { AddRef(); *ppv = static_cast<IObservableMap_S_<Val> *>(&obs_); return S_OK; }
+        if (id == Traits::iid_iter_able()) { AddRef(); *ppv = static_cast<IIterable_KVP_S_<Val> *>(&iter_); return S_OK; }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override
+    {
+        if (Traits::is_property_set)
+            return winrt_iids_out(c, g, { &IID_IPropertySet_, &Traits::iid_obs(), &Traits::iid_map(), &Traits::iid_iter_able() });
+        return winrt_iids_out(c, g, { &Traits::iid_map(), &Traits::iid_iter_able(), &Traits::iid_obs() });
+    }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(Traits::class_name(), n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+
+    HRESULT WINAPI Lookup(HSTRING key, Val *value) override
+    {
+        if (!probe_out_ptr((void **)value)) return E_POINTER;
+        std::u16string k;
+        if (!read_hstring_u16(key, k)) return E_INVALIDARG;
+        Stored found{};
+        bool hit = false;
+        {
+            tt::ScopedLock l(mu_);
+            auto it = items_.find(k);
+            if (it != items_.end()) {
+                found = Traits::clone_stored(it->second);
+                hit = true;
+            }
+        }
+        if (!hit) return E_BOUNDS;
+        HRESULT hr = Traits::copy_to_out(found, value);
+        Traits::drop_stored(found);
+        return hr;
+    }
+    HRESULT WINAPI get_Size(uint32_t *size) override
+    {
+        if (!probe_out_val(size)) return E_POINTER;
+        tt::ScopedLock l(mu_);
+        *size = (uint32_t)items_.size();
+        return S_OK;
+    }
+    HRESULT WINAPI HasKey(HSTRING key, uint8_t *found) override
+    {
+        if (!probe_out_val(found)) return E_POINTER;
+        *found = 0;
+        std::u16string k;
+        if (!read_hstring_u16(key, k)) return E_INVALIDARG;
+        tt::ScopedLock l(mu_);
+        *found = items_.find(k) != items_.end() ? 1 : 0;
+        return S_OK;
+    }
+    HRESULT WINAPI GetView(IMapView_S_<Val> **view) override
+    {
+        if (!probe_out_ptr((void **)view)) return E_POINTER;
+        uint64_t ver = 0;
+        {
+            tt::ScopedLock l(mu_);
+            ver = __atomic_load_n(&version_, __ATOMIC_ACQUIRE);
+        }
+        auto *v = new (std::nothrow) MapView(this, ver);
+        if (!v) return E_OUTOFMEMORY;
+        *view = v;
+        return S_OK;
+    }
+    HRESULT WINAPI Insert(HSTRING key, Val value, uint8_t *replaced) override
+    {
+        if (!probe_out_val(replaced)) return E_POINTER;
+        *replaced = 0;
+        std::u16string k;
+        if (!read_hstring_u16(key, k)) return E_INVALIDARG;
+        Stored st{};
+        if (!Traits::store_from_in(value, st)) return E_INVALIDARG;
+        bool was_rep = false;
+        bool oom = false;
+        Stored old{};
+        bool had_old = false;
+        {
+            tt::ScopedLock l(mu_);
+            auto it = items_.find(k);
+            if (it != items_.end()) {
+                was_rep = true;
+                old = std::move(it->second);
+                had_old = true;
+                it->second = std::move(st);
+            } else if (items_.size() >= kMaxCollectionItems) {
+                oom = true;
+            } else {
+                items_.emplace(k, std::move(st));
+            }
+            if (!oom) __atomic_add_fetch(&version_, 1, __ATOMIC_ACQ_REL);
+        }
+        if (oom) {
+            Traits::drop_stored(st);
+            return E_OUTOFMEMORY;
+        }
+        if (had_old) Traits::drop_stored(old);
+        *replaced = was_rep ? 1 : 0;
+        fire_changed(was_rep ? 3 /* ItemChanged */ : 1 /* ItemInserted */, k);
+        return S_OK;
+    }
+    HRESULT WINAPI Remove(HSTRING key) override
+    {
+        std::u16string k;
+        if (!read_hstring_u16(key, k)) return E_INVALIDARG;
+        Stored old{};
+        {
+            tt::ScopedLock l(mu_);
+            auto it = items_.find(k);
+            if (it == items_.end()) return E_BOUNDS;
+            old = std::move(it->second);
+            items_.erase(it);
+            __atomic_add_fetch(&version_, 1, __ATOMIC_ACQ_REL);
+        }
+        Traits::drop_stored(old);
+        fire_changed(2 /* ItemRemoved */, k);
+        return S_OK;
+    }
+    HRESULT WINAPI Clear() override
+    {
+        std::vector<Stored> drops;
+        {
+            tt::ScopedLock l(mu_);
+            if (items_.empty()) return S_OK;
+            drops.reserve(items_.size());
+            for (auto &kv : items_) drops.push_back(std::move(kv.second));
+            items_.clear();
+            __atomic_add_fetch(&version_, 1, __ATOMIC_ACQ_REL);
+        }
+        for (auto &d : drops) Traits::drop_stored(d);
+        fire_changed(0 /* Reset */, std::u16string());
+        return S_OK;
+    }
+};
+
+template <class Traits>
+class ObservableStringMapFactory final : public tt::IActivationFactory {
+    LONG refs_ = 1;
+    ~ObservableStringMapFactory() = default;
+public:
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!probe_out_ptr(ppv)) return E_POINTER;
+        GUID id;
+        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IActivationFactory) {
+            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IActivationFactory }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(Traits::class_name(), n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override
+    {
+        if (!probe_out_ptr((void **)out)) return E_POINTER;
+        auto *m = new (std::nothrow) ObservableStringMapImpl<Traits>();
+        if (!m) return E_OUTOFMEMORY;
+        *out = m;
+        return S_OK;
+    }
+};
+
+using PropertySetFactoryImpl = ObservableStringMapFactory<PropertySetTraits>;
+using StringMapFactoryImpl   = ObservableStringMapFactory<StringMapTraits>;
+
+/* ============================================================================
+ * 20e. Windows.Storage.Streams.DataReader
+ * ============================================================================ */
+
+TT_GUID(IID_IInputStream_mem_,             0x905a0fe2, 0xbc53, 0x11df, 0x8c,0x49, 0x00,0x1e,0x4f,0xc6,0x86,0xda);
+TT_GUID(IID_IDataReader_,                  0xe2b50029, 0xb4c1, 0x4314, 0xa4,0xb8, 0xfb,0x81,0x3a,0x2f,0x27,0x5e);
+TT_GUID(IID_IDataReaderFactory_,           0xd7527847, 0x57da, 0x4e15, 0x91,0x4c, 0x06,0x80,0x66,0x99,0xa0,0x98);
+TT_GUID(IID_IDataReaderStatics_,           0x11fcbfc8, 0xf93a, 0x471b, 0xb1,0x21, 0xf3,0x79,0xe3,0x49,0x31,0x3c);
+
+template <class T, class P>
+struct IAsyncOpWithProgCompletedHandler_ : tt::IUnknown {
+    virtual HRESULT WINAPI Invoke(tt::IInspectable *op, int32_t status) = 0;
+};
+
+template <class T, class P>
+struct IAsyncOperationWithProgress_ : tt::IInspectable {
+    virtual HRESULT WINAPI put_Progress(tt::IUnknown *handler) = 0;
+    virtual HRESULT WINAPI get_Progress(tt::IUnknown **handler) = 0;
+    virtual HRESULT WINAPI put_Completed(IAsyncOpWithProgCompletedHandler_<T, P> *handler) = 0;
+    virtual HRESULT WINAPI get_Completed(IAsyncOpWithProgCompletedHandler_<T, P> **handler) = 0;
+    virtual HRESULT WINAPI GetResults(T *results) = 0;
+};
+
+struct IInputStream_mem_ : tt::IInspectable {
+    virtual HRESULT WINAPI ReadAsync(IBuffer_ *buffer, uint32_t count, int32_t options,
+                                     IAsyncOperationWithProgress_<IBuffer_ *, uint32_t> **operation) = 0;
+};
+
+struct IDataReader_ : tt::IInspectable {
+    virtual HRESULT WINAPI get_UnconsumedBufferLength(uint32_t *value) = 0;
+    virtual HRESULT WINAPI get_UnicodeEncoding(int32_t *value) = 0;
+    virtual HRESULT WINAPI put_UnicodeEncoding(int32_t value) = 0;
+    virtual HRESULT WINAPI get_ByteOrder(int32_t *value) = 0;
+    virtual HRESULT WINAPI put_ByteOrder(int32_t value) = 0;
+    virtual HRESULT WINAPI get_InputStreamOptions(int32_t *value) = 0;
+    virtual HRESULT WINAPI put_InputStreamOptions(int32_t value) = 0;
+    virtual HRESULT WINAPI ReadByte(uint8_t *value) = 0;
+    virtual HRESULT WINAPI ReadBytes(uint32_t valueSize, uint8_t *value) = 0;
+    virtual HRESULT WINAPI ReadBuffer(uint32_t length, IBuffer_ **buffer) = 0;
+    virtual HRESULT WINAPI ReadBoolean(uint8_t *value) = 0;
+    virtual HRESULT WINAPI ReadGuid(GUID *value) = 0;
+    virtual HRESULT WINAPI ReadInt16(int16_t *value) = 0;
+    virtual HRESULT WINAPI ReadInt32(int32_t *value) = 0;
+    virtual HRESULT WINAPI ReadInt64(int64_t *value) = 0;
+    virtual HRESULT WINAPI ReadUInt16(uint16_t *value) = 0;
+    virtual HRESULT WINAPI ReadUInt32(uint32_t *value) = 0;
+    virtual HRESULT WINAPI ReadUInt64(uint64_t *value) = 0;
+    virtual HRESULT WINAPI ReadSingle(float *value) = 0;
+    virtual HRESULT WINAPI ReadDouble(double *value) = 0;
+    virtual HRESULT WINAPI ReadString(uint32_t codeUnitCount, HSTRING *value) = 0;
+    virtual HRESULT WINAPI ReadDateTime(WinRtDateTime *value) = 0;
+    virtual HRESULT WINAPI ReadTimeSpan(WinRtTimeSpan *value) = 0;
+    virtual HRESULT WINAPI LoadAsync(uint32_t count, IAsyncOperation_<uint32_t> **operation) = 0;
+    virtual HRESULT WINAPI DetachBuffer(IBuffer_ **buffer) = 0;
+    virtual HRESULT WINAPI DetachStream(tt::IInspectable **inputStream) = 0;
+};
+struct IDataReaderFactory_ : tt::IInspectable {
+    virtual HRESULT WINAPI CreateDataReader(tt::IInspectable *inputStream, IDataReader_ **dataReader) = 0;
+};
+struct IDataReaderStatics_ : tt::IInspectable {
+    virtual HRESULT WINAPI FromBuffer(IBuffer_ *buffer, IDataReader_ **dataReader) = 0;
+};
+
+class DataReaderImpl final : public IDataReader_ {
+    LONG refs_ = 1;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<uint8_t> buf_;
+    size_t pos_ = 0;
+    int32_t unicode_encoding_ = 0;
+    int32_t byte_order_ = 1; /* BigEndian default */
+    int32_t input_options_ = 0;
+    AgileComPtr<tt::IInspectable> stream_;
+    bool closed_ = false;
+    struct ClosableTearOff final : IClosable_ {
+        DataReaderImpl *outer = nullptr;
+        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        ULONG WINAPI AddRef() override { return outer->AddRef(); }
+        ULONG WINAPI Release() override { return outer->Release(); }
+        HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
+        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return outer->GetRuntimeClassName(n); }
+        HRESULT WINAPI GetTrustLevel(int *l) override { return outer->GetTrustLevel(l); }
+        HRESULT WINAPI Close() override
+        {
+            {
+                tt::ScopedLock l(outer->mu_);
+                outer->closed_ = true;
+                outer->buf_.clear();
+                outer->pos_ = 0;
+            }
+            close_and_release_stream(outer->stream_.detach());
+            return S_OK;
+        }
+    } closable_;
+    bool take_bytes_locked(size_t n, uint8_t *out)
+    {
+        if (buf_.size() - pos_ < n) return false;
+        if (n > 0) memcpy(out, buf_.data() + pos_, n);
+        pos_ += n;
+        if (pos_ == buf_.size()) { buf_.clear(); pos_ = 0; }
+        return true;
+    }
+    uint16_t decode_u16_locked(const uint8_t *b) const
+    {
+        return byte_order_ == 1 ? (uint16_t)(((uint16_t)b[0] << 8) | b[1]) : (uint16_t)(((uint16_t)b[1] << 8) | b[0]);
+    }
+    uint32_t decode_u32_locked(const uint8_t *b) const
+    {
+        return byte_order_ == 1
+            ? (((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) | ((uint32_t)b[2] << 8) | b[3])
+            : (((uint32_t)b[3] << 24) | ((uint32_t)b[2] << 16) | ((uint32_t)b[1] << 8) | b[0]);
+    }
+    uint64_t decode_u64_locked(const uint8_t *b) const
+    {
+        uint64_t v = 0;
+        if (byte_order_ == 1) { for (int i = 0; i < 8; i++) v = (v << 8) | b[i]; }
+        else { for (int i = 7; i >= 0; i--) v = (v << 8) | b[i]; }
+        return v;
+    }
+    ~DataReaderImpl()
+    {
+        close_and_release_stream(stream_.detach());
+        pthread_mutex_destroy(&mu_);
+    }
+public:
+    explicit DataReaderImpl(tt::IInspectable *stream = nullptr)
+    {
+        if (stream) stream_.set(stream);
+        closable_.outer = this;
+    }
+    explicit DataReaderImpl(std::vector<uint8_t> init_bytes) : buf_(std::move(init_bytes)) { closable_.outer = this; }
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!probe_out_ptr(ppv)) return E_POINTER;
+        GUID id;
+        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IDataReader_) {
+            AddRef(); *ppv = static_cast<IDataReader_ *>(this); return S_OK;
+        }
+        if (id == IID_IClosable_) { AddRef(); *ppv = static_cast<IClosable_ *>(&closable_); return S_OK; }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IDataReader_, &IID_IClosable_ }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Storage.Streams.DataReader", n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+
+    HRESULT WINAPI get_UnconsumedBufferLength(uint32_t *v) override { if (!probe_out_val(v)) return E_POINTER; tt::ScopedLock l(mu_); if (closed_) return RO_E_CLOSED_; *v = (uint32_t)(buf_.size() - pos_); return S_OK; }
+    HRESULT WINAPI get_UnicodeEncoding(int32_t *v) override { if (!probe_out_val(v)) return E_POINTER; tt::ScopedLock l(mu_); if (closed_) return RO_E_CLOSED_; *v = unicode_encoding_; return S_OK; }
+    HRESULT WINAPI put_UnicodeEncoding(int32_t v) override { tt::ScopedLock l(mu_); if (closed_) return RO_E_CLOSED_; unicode_encoding_ = v; return S_OK; }
+    HRESULT WINAPI get_ByteOrder(int32_t *v) override { if (!probe_out_val(v)) return E_POINTER; tt::ScopedLock l(mu_); if (closed_) return RO_E_CLOSED_; *v = byte_order_; return S_OK; }
+    HRESULT WINAPI put_ByteOrder(int32_t v) override { tt::ScopedLock l(mu_); if (closed_) return RO_E_CLOSED_; byte_order_ = v; return S_OK; }
+    HRESULT WINAPI get_InputStreamOptions(int32_t *v) override { if (!probe_out_val(v)) return E_POINTER; tt::ScopedLock l(mu_); if (closed_) return RO_E_CLOSED_; *v = input_options_; return S_OK; }
+    HRESULT WINAPI put_InputStreamOptions(int32_t v) override { tt::ScopedLock l(mu_); if (closed_) return RO_E_CLOSED_; input_options_ = v; return S_OK; }
+
+    HRESULT WINAPI ReadByte(uint8_t *v) override
+    {
+        if (!probe_out_val(v)) return E_POINTER;
+        tt::ScopedLock l(mu_);
+        if (closed_) return RO_E_CLOSED_;
+        return take_bytes_locked(1, v) ? S_OK : E_BOUNDS;
+    }
+    HRESULT WINAPI ReadBytes(uint32_t sz, uint8_t *v) override
+    {
+        if (sz > 0 && (!v || !tt_mem_writable(v, sz))) return E_POINTER;
+        tt::ScopedLock l(mu_);
+        if (closed_) return RO_E_CLOSED_;
+        return take_bytes_locked(sz, v) ? S_OK : E_BOUNDS;
+    }
+    HRESULT WINAPI ReadBuffer(uint32_t len, IBuffer_ **buffer) override
+    {
+        if (!probe_out_ptr((void **)buffer)) return E_POINTER;
+        std::vector<uint8_t> tmp(len);
+        {
+            tt::ScopedLock l(mu_);
+            if (closed_) return RO_E_CLOSED_;
+            if (!take_bytes_locked(len, tmp.data())) return E_BOUNDS;
+        }
+        auto *b = BufferImpl::make(tmp);
+        if (!b) return E_OUTOFMEMORY;
+        *buffer = b;
+        return S_OK;
+    }
+    HRESULT WINAPI ReadBoolean(uint8_t *v) override
+    {
+        if (!probe_out_val(v)) return E_POINTER;
+        uint8_t b = 0;
+        tt::ScopedLock l(mu_);
+        if (closed_) return RO_E_CLOSED_;
+        if (!take_bytes_locked(1, &b)) return E_BOUNDS;
+        *v = b ? 1 : 0;
+        return S_OK;
+    }
+    HRESULT WINAPI ReadGuid(GUID *v) override
+    {
+        if (!probe_out_val(v)) return E_POINTER;
+        uint8_t b[16];
+        tt::ScopedLock l(mu_);
+        if (closed_) return RO_E_CLOSED_;
+        if (!take_bytes_locked(16, b)) return E_BOUNDS;
+        v->d1 = decode_u32_locked(b);
+        v->d2 = decode_u16_locked(b + 4);
+        v->d3 = decode_u16_locked(b + 6);
+        memcpy(v->d4, b + 8, 8);
+        return S_OK;
+    }
+    HRESULT WINAPI ReadInt16(int16_t *v) override { if (!probe_out_val(v)) return E_POINTER; uint8_t b[2]; tt::ScopedLock l(mu_); if (closed_) return RO_E_CLOSED_; if (!take_bytes_locked(2, b)) return E_BOUNDS; *v = (int16_t)decode_u16_locked(b); return S_OK; }
+    HRESULT WINAPI ReadInt32(int32_t *v) override { if (!probe_out_val(v)) return E_POINTER; uint8_t b[4]; tt::ScopedLock l(mu_); if (closed_) return RO_E_CLOSED_; if (!take_bytes_locked(4, b)) return E_BOUNDS; *v = (int32_t)decode_u32_locked(b); return S_OK; }
+    HRESULT WINAPI ReadInt64(int64_t *v) override { if (!probe_out_val(v)) return E_POINTER; uint8_t b[8]; tt::ScopedLock l(mu_); if (closed_) return RO_E_CLOSED_; if (!take_bytes_locked(8, b)) return E_BOUNDS; *v = (int64_t)decode_u64_locked(b); return S_OK; }
+    HRESULT WINAPI ReadUInt16(uint16_t *v) override { if (!probe_out_val(v)) return E_POINTER; uint8_t b[2]; tt::ScopedLock l(mu_); if (closed_) return RO_E_CLOSED_; if (!take_bytes_locked(2, b)) return E_BOUNDS; *v = decode_u16_locked(b); return S_OK; }
+    HRESULT WINAPI ReadUInt32(uint32_t *v) override { if (!probe_out_val(v)) return E_POINTER; uint8_t b[4]; tt::ScopedLock l(mu_); if (closed_) return RO_E_CLOSED_; if (!take_bytes_locked(4, b)) return E_BOUNDS; *v = decode_u32_locked(b); return S_OK; }
+    HRESULT WINAPI ReadUInt64(uint64_t *v) override { if (!probe_out_val(v)) return E_POINTER; uint8_t b[8]; tt::ScopedLock l(mu_); if (closed_) return RO_E_CLOSED_; if (!take_bytes_locked(8, b)) return E_BOUNDS; *v = decode_u64_locked(b); return S_OK; }
+    HRESULT WINAPI ReadSingle(float *v) override
+    {
+        if (!probe_out_val(v)) return E_POINTER;
+        uint32_t bits = 0;
+        HRESULT hr = ReadUInt32(&bits);
+        if (hr < 0) return hr;
+        memcpy(v, &bits, sizeof(bits));
+        return S_OK;
+    }
+    HRESULT WINAPI ReadDouble(double *v) override
+    {
+        if (!probe_out_val(v)) return E_POINTER;
+        uint64_t bits = 0;
+        HRESULT hr = ReadUInt64(&bits);
+        if (hr < 0) return hr;
+        memcpy(v, &bits, sizeof(bits));
+        return S_OK;
+    }
+    HRESULT WINAPI ReadString(uint32_t cu, HSTRING *v) override
+    {
+        if (!probe_out_ptr((void **)v)) return E_POINTER;
+        std::u16string out;
+        {
+            tt::ScopedLock l(mu_);
+            if (closed_) return RO_E_CLOSED_;
+            if (unicode_encoding_ == 1 || unicode_encoding_ == 2) {
+                size_t nb = 0;
+                if (!tt::checked_mul((size_t)cu, (size_t)2, &nb) || buf_.size() - pos_ < nb) return E_BOUNDS;
+                out.reserve(cu);
+                for (uint32_t i = 0; i < cu; i++) {
+                    uint8_t b0 = buf_[pos_ + i * 2], b1 = buf_[pos_ + i * 2 + 1];
+                    out.push_back(unicode_encoding_ == 2 ? (char16_t)(((uint16_t)b0 << 8) | b1)
+                                                         : (char16_t)(((uint16_t)b1 << 8) | b0));
+                }
+                pos_ += nb;
+            } else {
+                if (buf_.size() - pos_ < cu) return E_BOUNDS;
+                std::string s((const char *)buf_.data() + pos_, cu);
+                pos_ += cu;
+                out = utf8_to_u16((const uint8_t *)s.data(), s.size());
+            }
+            if (pos_ == buf_.size()) { buf_.clear(); pos_ = 0; }
+        }
+        return make_hstring_u16_out(out, v);
+    }
+    HRESULT WINAPI ReadDateTime(WinRtDateTime *v) override { if (!probe_out_val(v)) return E_POINTER; return ReadInt64(&v->UniversalTime); }
+    HRESULT WINAPI ReadTimeSpan(WinRtTimeSpan *v) override { if (!probe_out_val(v)) return E_POINTER; return ReadInt64(&v->Duration); }
+    HRESULT WINAPI LoadAsync(uint32_t count, IAsyncOperation_<uint32_t> **operation) override
+    {
+        if (!probe_out_ptr((void **)operation)) return E_POINTER;
+        tt::IInspectable *stm = stream_.get();
+        if (!stm) {
+            tt::ScopedLock l(mu_);
+            return closed_ ? RO_E_CLOSED_ : (HRESULT)0x800710DD;
+        }
+        int32_t opts = 0;
+        bool is_closed = false;
+        {
+            tt::ScopedLock l(mu_);
+            is_closed = closed_;
+            opts = input_options_;
+        }
+        if (is_closed) { stm->Release(); return RO_E_CLOSED_; }
+        IInputStream_mem_ *is = nullptr;
+        HRESULT hr = stm->QueryInterface(IID_IInputStream_mem_, (void **)&is);
+        stm->Release();
+        if (hr < 0 || !is) return hr < 0 ? hr : E_NOINTERFACE;
+        auto *tmp_buf = BufferImpl::make(count, nullptr, 0);
+        if (!tmp_buf) { is->Release(); return E_OUTOFMEMORY; }
+        IAsyncOperationWithProgress_<IBuffer_ *, uint32_t> *rop = nullptr;
+        hr = is->ReadAsync(tmp_buf, count, opts, &rop);
+        is->Release();
+        uint32_t nread = 0;
+        if (hr >= 0 && rop) {
+            IBuffer_ *res_buf = nullptr;
+            HRESULT ghr = rop->GetResults(&res_buf);
+            rop->Release();
+            if (ghr < 0) { hr = ghr; }
+            else if (res_buf) {
+                std::vector<uint8_t> got;
+                if (read_ibuffer_bytes(res_buf, got) >= 0) {
+                    nread = (uint32_t)got.size();
+                    tt::ScopedLock l(mu_);
+                    if (closed_) hr = RO_E_CLOSED_;
+                    else if (!got.empty()) buf_.insert(buf_.end(), got.begin(), got.end());
+                }
+                res_buf->Release();
+            }
+        }
+        tmp_buf->Release();
+        auto *op = new (std::nothrow) CompletedAsyncOp<uint32_t>(IID_IAsyncOp_UINT32, hr >= 0 ? nread : 0u, hr);
+        if (!op) return E_OUTOFMEMORY;
+        *operation = op;
+        return S_OK;
+    }
+    HRESULT WINAPI DetachBuffer(IBuffer_ **buffer) override
+    {
+        if (!probe_out_ptr((void **)buffer)) return E_POINTER;
+        std::vector<uint8_t> rem;
+        {
+            tt::ScopedLock l(mu_);
+            if (closed_) return RO_E_CLOSED_;
+            if (pos_ < buf_.size()) rem.assign(buf_.begin() + pos_, buf_.end());
+            buf_.clear();
+            pos_ = 0;
+        }
+        auto *b = BufferImpl::make(rem);
+        if (!b) return E_OUTOFMEMORY;
+        *buffer = b;
+        return S_OK;
+    }
+    HRESULT WINAPI DetachStream(tt::IInspectable **inputStream) override
+    {
+        if (!probe_out_ptr((void **)inputStream)) return E_POINTER;
+        {
+            tt::ScopedLock l(mu_);
+            if (closed_) return RO_E_CLOSED_;
+        }
+        *inputStream = stream_.detach();
+        return S_OK;
+    }
+};
+
+class DataReaderFactoryImpl final : public tt::IActivationFactory {
+    LONG refs_ = 1;
+    struct FactoryTearOff final : IDataReaderFactory_ {
+        DataReaderFactoryImpl *outer = nullptr;
+        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        ULONG WINAPI AddRef() override { return outer->AddRef(); }
+        ULONG WINAPI Release() override { return outer->Release(); }
+        HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
+        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return outer->GetRuntimeClassName(n); }
+        HRESULT WINAPI GetTrustLevel(int *l) override { return outer->GetTrustLevel(l); }
+        HRESULT WINAPI CreateDataReader(tt::IInspectable *stream, IDataReader_ **out) override
+        {
+            if (!probe_out_ptr((void **)out)) return E_POINTER;
+            if (!stream || !probe_com_iface(stream, 3)) return E_INVALIDARG;
+            auto *r = new (std::nothrow) DataReaderImpl(stream);
+            if (!r) return E_OUTOFMEMORY;
+            *out = r;
+            return S_OK;
+        }
+    } factory_;
+    struct StaticsTearOff final : IDataReaderStatics_ {
+        DataReaderFactoryImpl *outer = nullptr;
+        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        ULONG WINAPI AddRef() override { return outer->AddRef(); }
+        ULONG WINAPI Release() override { return outer->Release(); }
+        HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
+        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return outer->GetRuntimeClassName(n); }
+        HRESULT WINAPI GetTrustLevel(int *l) override { return outer->GetTrustLevel(l); }
+        HRESULT WINAPI FromBuffer(IBuffer_ *buffer, IDataReader_ **out) override
+        {
+            if (!probe_out_ptr((void **)out)) return E_POINTER;
+            std::vector<uint8_t> tmp;
+            HRESULT hr = read_ibuffer_bytes(buffer, tmp);
+            if (hr < 0) return hr;
+            auto *r = new (std::nothrow) DataReaderImpl(std::move(tmp));
+            if (!r) return E_OUTOFMEMORY;
+            *out = r;
+            return S_OK;
+        }
+    } statics_;
+public:
+    DataReaderFactoryImpl() { factory_.outer = this; statics_.outer = this; }
+    ~DataReaderFactoryImpl() = default;
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!probe_out_ptr(ppv)) return E_POINTER;
+        GUID id;
+        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
+            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+        }
+        if (id == IID_IDataReaderFactory_) { AddRef(); *ppv = static_cast<IDataReaderFactory_ *>(&factory_); return S_OK; }
+        if (id == IID_IDataReaderStatics_) { AddRef(); *ppv = static_cast<IDataReaderStatics_ *>(&statics_); return S_OK; }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { return singleton_release(&refs_); }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IActivationFactory, &IID_IDataReaderFactory_, &IID_IDataReaderStatics_ }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Storage.Streams.DataReader", n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI ActivateInstance(tt::IInspectable **o) override { if (probe_out_ptr((void **)o)) *o = nullptr; return E_NOTIMPL; }
+};
+
+/* ============================================================================
+ * 20f. Windows.Globalization.Calendar, CalendarIdentifiers & ClockIdentifiers
+ * ============================================================================ */
+
+TT_GUID(IID_ICalendar_,                  0xca30221d, 0x86d9, 0x40fb, 0xa2,0x6b, 0xd4,0x4e,0xb7,0xcf,0x08,0xea);
+TT_GUID(IID_ICalendarFactory_,           0x83f58412, 0xe56b, 0x4c75, 0xa6,0x6e, 0x0f,0x63,0xd5,0x77,0x58,0xa6);
+TT_GUID(IID_ICalendarIdentifiersStatics_,0x80653f68, 0x2cb2, 0x4c1f, 0xb5,0x90, 0xf0,0xf5,0x2b,0xf4,0xfd,0x1a);
+TT_GUID(IID_IClockIdentifiersStatics_,   0x523805bb, 0x12ec, 0x4f83, 0xbc,0x31, 0xb1,0xb4,0x37,0x6b,0x08,0x08);
+
+struct ICalendarIdentifiersStatics_ : tt::IInspectable {
+    virtual HRESULT WINAPI get_Gregorian(HSTRING *v) = 0;
+    virtual HRESULT WINAPI get_Hebrew(HSTRING *v) = 0;
+    virtual HRESULT WINAPI get_Hijri(HSTRING *v) = 0;
+    virtual HRESULT WINAPI get_Japanese(HSTRING *v) = 0;
+    virtual HRESULT WINAPI get_Julian(HSTRING *v) = 0;
+    virtual HRESULT WINAPI get_Korean(HSTRING *v) = 0;
+    virtual HRESULT WINAPI get_Taiwan(HSTRING *v) = 0;
+    virtual HRESULT WINAPI get_Thai(HSTRING *v) = 0;
+    virtual HRESULT WINAPI get_UmAlQura(HSTRING *v) = 0;
+};
+struct IClockIdentifiersStatics_ : tt::IInspectable {
+    virtual HRESULT WINAPI get_TwelveHour(HSTRING *v) = 0;
+    virtual HRESULT WINAPI get_TwentyFourHour(HSTRING *v) = 0;
+};
+
+struct ICalendar_ : tt::IInspectable {
+    virtual HRESULT WINAPI Clone(ICalendar_ **value) = 0;
+    virtual HRESULT WINAPI SetToMin() = 0;
+    virtual HRESULT WINAPI SetToMax() = 0;
+    virtual HRESULT WINAPI get_Languages(IVectorView_<HSTRING> **value) = 0;
+    virtual HRESULT WINAPI get_NumeralSystem(HSTRING *value) = 0;
+    virtual HRESULT WINAPI put_NumeralSystem(HSTRING value) = 0;
+    virtual HRESULT WINAPI GetCalendarSystem(HSTRING *value) = 0;
+    virtual HRESULT WINAPI ChangeCalendarSystem(HSTRING value) = 0;
+    virtual HRESULT WINAPI GetClock(HSTRING *value) = 0;
+    virtual HRESULT WINAPI ChangeClock(HSTRING value) = 0;
+    virtual HRESULT WINAPI GetDateTime(WinRtDateTime *result) = 0;
+    virtual HRESULT WINAPI SetDateTime(WinRtDateTime value) = 0;
+    virtual HRESULT WINAPI SetToNow() = 0;
+};
+
+struct ICalendarFactory_ : tt::IInspectable {
+    virtual HRESULT WINAPI CreateCalendarDefaultCalendarAndClock(IIterable_<HSTRING> *languages, ICalendar_ **result) = 0;
+    virtual HRESULT WINAPI CreateCalendar(IIterable_<HSTRING> *languages, HSTRING calendar, HSTRING clock, ICalendar_ **result) = 0;
+};
+
+class CalendarImpl final : public ICalendar_ {
+    LONG refs_ = 1;
+    std::vector<std::u16string> langs_;
+    std::u16string cal_sys_, clock_, numeral_ = u"Latn";
+    WinRtDateTime dt_ = { 0 };
+    ~CalendarImpl() = default;
+public:
+    CalendarImpl(std::vector<std::u16string> langs, std::u16string cal, std::u16string clk)
+        : langs_(std::move(langs)), cal_sys_(std::move(cal)), clock_(std::move(clk))
+    {
+        if (langs_.empty()) langs_.push_back(u"en-US");
+        if (cal_sys_.empty()) cal_sys_ = u"GregorianCalendar";
+        if (clock_.empty()) clock_ = u"12HourClock";
+    }
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!probe_out_ptr(ppv)) return E_POINTER;
+        GUID id;
+        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_ICalendar_) {
+            AddRef(); *ppv = static_cast<ICalendar_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_ICalendar_ }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Globalization.Calendar", n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI Clone(ICalendar_ **value) override
+    {
+        if (!probe_out_ptr((void **)value)) return E_POINTER;
+        auto *c = new (std::nothrow) CalendarImpl(langs_, cal_sys_, clock_);
+        if (!c) return E_OUTOFMEMORY;
+        c->numeral_ = numeral_;
+        c->dt_ = dt_;
+        *value = c;
+        return S_OK;
+    }
+    HRESULT WINAPI SetToMin() override { dt_.UniversalTime = 0; return S_OK; }
+    HRESULT WINAPI SetToMax() override { dt_.UniversalTime = INT64_MAX; return S_OK; }
+    HRESULT WINAPI get_Languages(IVectorView_<HSTRING> **value) override
+    {
+        if (!probe_out_ptr((void **)value)) return E_POINTER;
+        auto *v = new (std::nothrow) StringVectorView(langs_);
+        if (!v) return E_OUTOFMEMORY;
+        *value = v;
+        return S_OK;
+    }
+    HRESULT WINAPI get_NumeralSystem(HSTRING *v) override { return make_hstring_u16_out(numeral_, v); }
+    HRESULT WINAPI put_NumeralSystem(HSTRING v) override
+    {
+        std::u16string s;
+        if (!read_hstring_u16(v, s)) return E_INVALIDARG;
+        numeral_ = std::move(s);
+        return S_OK;
+    }
+    HRESULT WINAPI GetCalendarSystem(HSTRING *v) override { return make_hstring_u16_out(cal_sys_, v); }
+    HRESULT WINAPI ChangeCalendarSystem(HSTRING v) override
+    {
+        std::u16string s;
+        if (!read_hstring_u16(v, s)) return E_INVALIDARG;
+        cal_sys_ = std::move(s);
+        return S_OK;
+    }
+    HRESULT WINAPI GetClock(HSTRING *v) override { return make_hstring_u16_out(clock_, v); }
+    HRESULT WINAPI ChangeClock(HSTRING v) override
+    {
+        std::u16string s;
+        if (!read_hstring_u16(v, s)) return E_INVALIDARG;
+        clock_ = std::move(s);
+        return S_OK;
+    }
+    HRESULT WINAPI GetDateTime(WinRtDateTime *r) override { if (!probe_out_val(r)) return E_POINTER; *r = dt_; return S_OK; }
+    HRESULT WINAPI SetDateTime(WinRtDateTime v) override { dt_ = v; return S_OK; }
+    HRESULT WINAPI SetToNow() override { return S_OK; }
+};
+
+class CalendarFactoryImpl final : public tt::IActivationFactory {
+    LONG refs_ = 1;
+    static HRESULT collect_langs(IIterable_<HSTRING> *languages, std::vector<std::u16string> &out)
+    {
+        if (!languages) return E_INVALIDARG;
+        if (!probe_com_iface(languages, 7)) return E_INVALIDARG;
+        IIterator_<HSTRING> *it = nullptr;
+        HRESULT hr = languages->First(&it);
+        if (hr < 0 || !it) return hr < 0 ? hr : E_INVALIDARG;
+        uint8_t has = 0;
+        hr = it->get_HasCurrent(&has);
+        while (hr >= 0 && has && out.size() < 64) {
+            HSTRING cur = nullptr;
+            hr = it->get_Current(&cur);
+            if (hr < 0) break;
+            std::u16string s;
+            if (cur) { read_hstring_u16(cur, s); tt_hstring_delete(cur); }
+            if (!s.empty()) out.push_back(std::move(s));
+            has = 0;
+            hr = it->MoveNext(&has);
+        }
+        it->Release();
+        return hr < 0 ? hr : S_OK;
+    }
+    struct FactoryTearOff final : ICalendarFactory_ {
+        CalendarFactoryImpl *outer = nullptr;
+        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        ULONG WINAPI AddRef() override { return outer->AddRef(); }
+        ULONG WINAPI Release() override { return outer->Release(); }
+        HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
+        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return outer->GetRuntimeClassName(n); }
+        HRESULT WINAPI GetTrustLevel(int *l) override { return outer->GetTrustLevel(l); }
+        HRESULT WINAPI CreateCalendarDefaultCalendarAndClock(IIterable_<HSTRING> *languages, ICalendar_ **result) override
+        {
+            if (!probe_out_ptr((void **)result)) return E_POINTER;
+            std::vector<std::u16string> langs;
+            HRESULT hr = collect_langs(languages, langs);
+            if (hr < 0) return hr;
+            auto *c = new (std::nothrow) CalendarImpl(std::move(langs), u"GregorianCalendar", u"12HourClock");
+            if (!c) return E_OUTOFMEMORY;
+            *result = c;
+            return S_OK;
+        }
+        HRESULT WINAPI CreateCalendar(IIterable_<HSTRING> *languages, HSTRING calendar, HSTRING clock, ICalendar_ **result) override
+        {
+            if (!probe_out_ptr((void **)result)) return E_POINTER;
+            std::vector<std::u16string> langs;
+            HRESULT hr = collect_langs(languages, langs);
+            if (hr < 0) return hr;
+            std::u16string cal, clk;
+            if (!read_hstring_u16(calendar, cal) || !read_hstring_u16(clock, clk)) return E_INVALIDARG;
+            auto *c = new (std::nothrow) CalendarImpl(std::move(langs), std::move(cal), std::move(clk));
+            if (!c) return E_OUTOFMEMORY;
+            *result = c;
+            return S_OK;
+        }
+    } factory_;
+public:
+    CalendarFactoryImpl() { factory_.outer = this; }
+    ~CalendarFactoryImpl() = default;
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!probe_out_ptr(ppv)) return E_POINTER;
+        GUID id;
+        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
+            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+        }
+        if (id == IID_ICalendarFactory_) { AddRef(); *ppv = static_cast<ICalendarFactory_ *>(&factory_); return S_OK; }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { return singleton_release(&refs_); }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IActivationFactory, &IID_ICalendarFactory_ }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Globalization.Calendar", n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override
+    {
+        if (!probe_out_ptr((void **)out)) return E_POINTER;
+        auto *c = new (std::nothrow) CalendarImpl({ u"en-US" }, u"GregorianCalendar", u"12HourClock");
+        if (!c) return E_OUTOFMEMORY;
+        *out = c;
+        return S_OK;
+    }
+};
+
+class CalendarIdentifiersFactoryImpl final : public tt::IActivationFactory {
+    LONG refs_ = 1;
+    struct StaticsTearOff final : ICalendarIdentifiersStatics_ {
+        CalendarIdentifiersFactoryImpl *outer = nullptr;
+        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        ULONG WINAPI AddRef() override { return outer->AddRef(); }
+        ULONG WINAPI Release() override { return outer->Release(); }
+        HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
+        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return outer->GetRuntimeClassName(n); }
+        HRESULT WINAPI GetTrustLevel(int *l) override { return outer->GetTrustLevel(l); }
+        HRESULT WINAPI get_Gregorian(HSTRING *v) override { return make_hstring_out(u"GregorianCalendar", v); }
+        HRESULT WINAPI get_Hebrew(HSTRING *v) override { return make_hstring_out(u"HebrewCalendar", v); }
+        HRESULT WINAPI get_Hijri(HSTRING *v) override { return make_hstring_out(u"HijriCalendar", v); }
+        HRESULT WINAPI get_Japanese(HSTRING *v) override { return make_hstring_out(u"JapaneseCalendar", v); }
+        HRESULT WINAPI get_Julian(HSTRING *v) override { return make_hstring_out(u"JulianCalendar", v); }
+        HRESULT WINAPI get_Korean(HSTRING *v) override { return make_hstring_out(u"KoreanCalendar", v); }
+        HRESULT WINAPI get_Taiwan(HSTRING *v) override { return make_hstring_out(u"TaiwanCalendar", v); }
+        HRESULT WINAPI get_Thai(HSTRING *v) override { return make_hstring_out(u"ThaiCalendar", v); }
+        HRESULT WINAPI get_UmAlQura(HSTRING *v) override { return make_hstring_out(u"UmAlQuraCalendar", v); }
+    } statics_;
+public:
+    CalendarIdentifiersFactoryImpl() { statics_.outer = this; }
+    ~CalendarIdentifiersFactoryImpl() = default;
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!probe_out_ptr(ppv)) return E_POINTER;
+        GUID id;
+        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
+            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+        }
+        if (id == IID_ICalendarIdentifiersStatics_) { AddRef(); *ppv = static_cast<ICalendarIdentifiersStatics_ *>(&statics_); return S_OK; }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { return singleton_release(&refs_); }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IActivationFactory, &IID_ICalendarIdentifiersStatics_ }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Globalization.CalendarIdentifiers", n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI ActivateInstance(tt::IInspectable **o) override { if (probe_out_ptr((void **)o)) *o = nullptr; return E_NOTIMPL; }
+};
+
+class ClockIdentifiersFactoryImpl final : public tt::IActivationFactory {
+    LONG refs_ = 1;
+    struct StaticsTearOff final : IClockIdentifiersStatics_ {
+        ClockIdentifiersFactoryImpl *outer = nullptr;
+        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        ULONG WINAPI AddRef() override { return outer->AddRef(); }
+        ULONG WINAPI Release() override { return outer->Release(); }
+        HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
+        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return outer->GetRuntimeClassName(n); }
+        HRESULT WINAPI GetTrustLevel(int *l) override { return outer->GetTrustLevel(l); }
+        HRESULT WINAPI get_TwelveHour(HSTRING *v) override { return make_hstring_out(u"12HourClock", v); }
+        HRESULT WINAPI get_TwentyFourHour(HSTRING *v) override { return make_hstring_out(u"24HourClock", v); }
+    } statics_;
+public:
+    ClockIdentifiersFactoryImpl() { statics_.outer = this; }
+    ~ClockIdentifiersFactoryImpl() = default;
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!probe_out_ptr(ppv)) return E_POINTER;
+        GUID id;
+        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
+            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+        }
+        if (id == IID_IClockIdentifiersStatics_) { AddRef(); *ppv = static_cast<IClockIdentifiersStatics_ *>(&statics_); return S_OK; }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { return singleton_release(&refs_); }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IActivationFactory, &IID_IClockIdentifiersStatics_ }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Globalization.ClockIdentifiers", n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI ActivateInstance(tt::IInspectable **o) override { if (probe_out_ptr((void **)o)) *o = nullptr; return E_NOTIMPL; }
+};
+
+/* ============================================================================
+ * 20g. Windows.Data.Xml.Dom.XmlDocument
+ * ============================================================================ */
+
+TT_GUID(IID_IXmlDocument_dom_,       0xf7f3a506, 0x1e87, 0x42d6, 0xbc,0xfb, 0xb8,0xc8,0x09,0xfa,0x54,0x94);
+TT_GUID(IID_IXmlDocumentIO_dom_,     0x6cd0e74e, 0xee65, 0x4489, 0x9e,0xbf, 0xca,0x43,0xe8,0x7b,0xa6,0x37);
+TT_GUID(IID_IXmlNode_dom_,           0x1c741d59, 0x2122, 0x47d5, 0xa8,0x56, 0x83,0xf3,0xd4,0x21,0x48,0x75);
+TT_GUID(IID_IXmlNodeSerializer_dom_, 0x5cc5b382, 0xe6dd, 0x4991, 0xab,0xef, 0x06,0xd8,0xd2,0xe7,0xbd,0x0c);
+TT_GUID(IID_IXmlElement_dom_,        0x2dfb8a1f, 0x6b10, 0x4ef8, 0x9f,0x83, 0xef,0xcc,0xe8,0xfa,0xec,0x37);
+
+struct IXmlNodeSerializer_dom_ : tt::IInspectable {
+    virtual HRESULT WINAPI GetXml(HSTRING *outer_xml) = 0;
+    virtual HRESULT WINAPI get_InnerText(HSTRING *value) = 0;
+    virtual HRESULT WINAPI put_InnerText(HSTRING value) = 0;
+};
+struct IXmlNode_dom_ : tt::IInspectable {
+    virtual HRESULT WINAPI get_NodeValue(tt::IInspectable **value) = 0;
+    virtual HRESULT WINAPI put_NodeValue(tt::IInspectable *value) = 0;
+    virtual HRESULT WINAPI get_NodeType(int32_t *value) = 0;
+    virtual HRESULT WINAPI get_NodeName(HSTRING *value) = 0;
+    virtual HRESULT WINAPI get_ParentNode(IXmlNode_dom_ **value) = 0;
+    virtual HRESULT WINAPI get_ChildNodes(tt::IInspectable **value) = 0;
+    virtual HRESULT WINAPI get_FirstChild(IXmlNode_dom_ **value) = 0;
+    virtual HRESULT WINAPI get_LastChild(IXmlNode_dom_ **value) = 0;
+    virtual HRESULT WINAPI get_PreviousSibling(IXmlNode_dom_ **value) = 0;
+    virtual HRESULT WINAPI get_NextSibling(IXmlNode_dom_ **value) = 0;
+    virtual HRESULT WINAPI get_Attributes(tt::IInspectable **value) = 0;
+    virtual HRESULT WINAPI HasChildNodes(uint8_t *value) = 0;
+    virtual HRESULT WINAPI get_OwnerDocument(tt::IInspectable **value) = 0;
+    virtual HRESULT WINAPI InsertBefore(IXmlNode_dom_ *n, IXmlNode_dom_ *ref, IXmlNode_dom_ **out) = 0;
+    virtual HRESULT WINAPI ReplaceChild(IXmlNode_dom_ *n, IXmlNode_dom_ *old, IXmlNode_dom_ **out) = 0;
+    virtual HRESULT WINAPI RemoveChild(IXmlNode_dom_ *c, IXmlNode_dom_ **out) = 0;
+    virtual HRESULT WINAPI AppendChild(IXmlNode_dom_ *n, IXmlNode_dom_ **out) = 0;
+    virtual HRESULT WINAPI CloneNode(uint8_t deep, IXmlNode_dom_ **out) = 0;
+    virtual HRESULT WINAPI get_NamespaceUri(tt::IInspectable **value) = 0;
+    virtual HRESULT WINAPI get_LocalName(tt::IInspectable **value) = 0;
+    virtual HRESULT WINAPI get_Prefix(tt::IInspectable **value) = 0;
+    virtual HRESULT WINAPI Normalize() = 0;
+    virtual HRESULT WINAPI put_Prefix(tt::IInspectable *value) = 0;
+};
+struct IXmlElement_dom_ : tt::IInspectable {
+    virtual HRESULT WINAPI get_TagName(HSTRING *value) = 0;
+    virtual HRESULT WINAPI GetAttribute(HSTRING name, HSTRING *value) = 0;
+    virtual HRESULT WINAPI SetAttribute(HSTRING name, HSTRING value) = 0;
+    virtual HRESULT WINAPI RemoveAttribute(HSTRING name) = 0;
+    virtual HRESULT WINAPI GetAttributeNode(HSTRING name, tt::IInspectable **node) = 0;
+    virtual HRESULT WINAPI SetAttributeNode(tt::IInspectable *node, tt::IInspectable **prev) = 0;
+    virtual HRESULT WINAPI RemoveAttributeNode(tt::IInspectable *node, tt::IInspectable **prev) = 0;
+    virtual HRESULT WINAPI GetElementsByTagName(HSTRING tag, tt::IInspectable **list) = 0;
+    virtual HRESULT WINAPI SetAttributeNS(tt::IInspectable *ns, HSTRING qname, HSTRING val) = 0;
+    virtual HRESULT WINAPI GetAttributeNS(tt::IInspectable *ns, HSTRING loc, HSTRING *val) = 0;
+    virtual HRESULT WINAPI RemoveAttributeNS(tt::IInspectable *ns, HSTRING loc) = 0;
+    virtual HRESULT WINAPI SetAttributeNodeNS(tt::IInspectable *node, tt::IInspectable **prev) = 0;
+    virtual HRESULT WINAPI GetAttributeNodeNS(tt::IInspectable *ns, HSTRING loc, tt::IInspectable **node) = 0;
+};
+struct IXmlDocumentIO_dom_ : tt::IInspectable {
+    virtual HRESULT WINAPI LoadXml(HSTRING xml) = 0;
+    virtual HRESULT WINAPI LoadXmlWithSettings(HSTRING xml, tt::IInspectable *settings) = 0;
+    virtual HRESULT WINAPI SaveToFileAsync(tt::IInspectable *file, tt::IInspectable **action) = 0;
+};
+struct IXmlDocument_dom_ : tt::IInspectable {
+    virtual HRESULT WINAPI get_Doctype(tt::IInspectable **v) = 0;
+    virtual HRESULT WINAPI get_Implementation(tt::IInspectable **v) = 0;
+    virtual HRESULT WINAPI get_DocumentElement(IXmlElement_dom_ **v) = 0;
+    virtual HRESULT WINAPI CreateElement(HSTRING tag, IXmlElement_dom_ **v) = 0;
+    virtual HRESULT WINAPI CreateDocumentFragment(tt::IInspectable **v) = 0;
+    virtual HRESULT WINAPI CreateTextNode(HSTRING data, IXmlNode_dom_ **v) = 0;
+    virtual HRESULT WINAPI CreateComment(HSTRING data, IXmlNode_dom_ **v) = 0;
+    virtual HRESULT WINAPI CreateProcessingInstruction(HSTRING target, HSTRING data, IXmlNode_dom_ **v) = 0;
+    virtual HRESULT WINAPI CreateAttribute(HSTRING name, tt::IInspectable **v) = 0;
+    virtual HRESULT WINAPI CreateEntityReference(HSTRING name, tt::IInspectable **v) = 0;
+    virtual HRESULT WINAPI GetElementsByTagName(HSTRING tag, tt::IInspectable **v) = 0;
+    virtual HRESULT WINAPI CreateCDataSection(HSTRING data, IXmlNode_dom_ **v) = 0;
+    virtual HRESULT WINAPI get_DocumentUri(HSTRING *v) = 0;
+    virtual HRESULT WINAPI CreateAttributeNS(tt::IInspectable *ns, HSTRING qn, tt::IInspectable **v) = 0;
+    virtual HRESULT WINAPI CreateElementNS(tt::IInspectable *ns, HSTRING qn, IXmlElement_dom_ **v) = 0;
+    virtual HRESULT WINAPI GetElementById(HSTRING id, IXmlElement_dom_ **v) = 0;
+    virtual HRESULT WINAPI ImportNode(IXmlNode_dom_ *n, uint8_t deep, IXmlNode_dom_ **v) = 0;
+};
+
+class XmlDomElementImpl final : public IXmlElement_dom_ {
+    LONG refs_ = 1;
+    std::u16string tag_;
+    std::u16string inner_text_;
+    std::u16string raw_xml_;
+    std::map<std::u16string, std::u16string> attrs_;
+    std::vector<XmlDomElementImpl *> children_;
+    XmlDomElementImpl *parent_ = nullptr;
+    struct NodeTearOff final : IXmlNode_dom_ {
+        XmlDomElementImpl *outer = nullptr;
+        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        ULONG WINAPI AddRef() override { return outer->AddRef(); }
+        ULONG WINAPI Release() override { return outer->Release(); }
+        HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
+        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return outer->GetRuntimeClassName(n); }
+        HRESULT WINAPI GetTrustLevel(int *l) override { return outer->GetTrustLevel(l); }
+        HRESULT WINAPI get_NodeValue(tt::IInspectable **v) override { if (!probe_out_ptr((void **)v)) return E_POINTER; return S_OK; }
+        HRESULT WINAPI put_NodeValue(tt::IInspectable *) override { return E_FAIL; }
+        HRESULT WINAPI get_NodeType(int32_t *v) override { if (!probe_out_val(v)) return E_POINTER; *v = 1 /* ElementNode */; return S_OK; }
+        HRESULT WINAPI get_NodeName(HSTRING *v) override { return make_hstring_u16_out(outer->tag_, v); }
+        HRESULT WINAPI get_ParentNode(IXmlNode_dom_ **v) override
+        {
+            if (!probe_out_ptr((void **)v)) return E_POINTER;
+            if (outer->parent_) { outer->parent_->AddRef(); *v = static_cast<IXmlNode_dom_ *>(&outer->parent_->node_); }
+            return S_OK;
+        }
+        HRESULT WINAPI get_ChildNodes(tt::IInspectable **v) override { if (!probe_out_ptr((void **)v)) return E_POINTER; return E_NOTIMPL; }
+        HRESULT WINAPI get_FirstChild(IXmlNode_dom_ **v) override
+        {
+            if (!probe_out_ptr((void **)v)) return E_POINTER;
+            if (!outer->children_.empty()) { outer->children_.front()->AddRef(); *v = &outer->children_.front()->node_; }
+            return S_OK;
+        }
+        HRESULT WINAPI get_LastChild(IXmlNode_dom_ **v) override
+        {
+            if (!probe_out_ptr((void **)v)) return E_POINTER;
+            if (!outer->children_.empty()) { outer->children_.back()->AddRef(); *v = &outer->children_.back()->node_; }
+            return S_OK;
+        }
+        HRESULT WINAPI get_PreviousSibling(IXmlNode_dom_ **v) override { if (!probe_out_ptr((void **)v)) return E_POINTER; return S_OK; }
+        HRESULT WINAPI get_NextSibling(IXmlNode_dom_ **v) override { if (!probe_out_ptr((void **)v)) return E_POINTER; return S_OK; }
+        HRESULT WINAPI get_Attributes(tt::IInspectable **v) override { if (!probe_out_ptr((void **)v)) return E_POINTER; return E_NOTIMPL; }
+        HRESULT WINAPI HasChildNodes(uint8_t *v) override
+        {
+            if (!probe_out_val(v)) return E_POINTER;
+            *v = (!outer->children_.empty() || !outer->inner_text_.empty()) ? 1 : 0;
+            return S_OK;
+        }
+        HRESULT WINAPI get_OwnerDocument(tt::IInspectable **v) override { if (!probe_out_ptr((void **)v)) return E_POINTER; return S_OK; }
+        HRESULT WINAPI InsertBefore(IXmlNode_dom_ *, IXmlNode_dom_ *, IXmlNode_dom_ **o) override { if (probe_out_ptr((void **)o)) return E_NOTIMPL; return E_POINTER; }
+        HRESULT WINAPI ReplaceChild(IXmlNode_dom_ *, IXmlNode_dom_ *, IXmlNode_dom_ **o) override { if (probe_out_ptr((void **)o)) return E_NOTIMPL; return E_POINTER; }
+        HRESULT WINAPI RemoveChild(IXmlNode_dom_ *, IXmlNode_dom_ **o) override { if (probe_out_ptr((void **)o)) return E_NOTIMPL; return E_POINTER; }
+        HRESULT WINAPI AppendChild(IXmlNode_dom_ *, IXmlNode_dom_ **o) override { if (probe_out_ptr((void **)o)) return E_NOTIMPL; return E_POINTER; }
+        HRESULT WINAPI CloneNode(uint8_t, IXmlNode_dom_ **o) override { if (probe_out_ptr((void **)o)) return E_NOTIMPL; return E_POINTER; }
+        HRESULT WINAPI get_NamespaceUri(tt::IInspectable **v) override { if (!probe_out_ptr((void **)v)) return E_POINTER; return S_OK; }
+        HRESULT WINAPI get_LocalName(tt::IInspectable **v) override
+        {
+            if (!probe_out_ptr((void **)v)) return E_POINTER;
+            auto *pv = new (std::nothrow) PropertyValueImpl(PT_String);
+            if (!pv) return E_OUTOFMEMORY;
+            HSTRING h = nullptr;
+            if (make_hstring_u16_out(outer->tag_, &h) < 0) { pv->Release(); return E_OUTOFMEMORY; }
+            pv->set_hstr(h);
+            tt_hstring_delete(h);
+            *v = pv;
+            return S_OK;
+        }
+        HRESULT WINAPI get_Prefix(tt::IInspectable **v) override { if (!probe_out_ptr((void **)v)) return E_POINTER; return S_OK; }
+        HRESULT WINAPI Normalize() override { return S_OK; }
+        HRESULT WINAPI put_Prefix(tt::IInspectable *) override { return E_NOTIMPL; }
+    } node_;
+    struct SerTearOff final : IXmlNodeSerializer_dom_ {
+        XmlDomElementImpl *outer = nullptr;
+        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        ULONG WINAPI AddRef() override { return outer->AddRef(); }
+        ULONG WINAPI Release() override { return outer->Release(); }
+        HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
+        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return outer->GetRuntimeClassName(n); }
+        HRESULT WINAPI GetTrustLevel(int *l) override { return outer->GetTrustLevel(l); }
+        HRESULT WINAPI GetXml(HSTRING *outer_xml) override { return make_hstring_u16_out(outer->serialize_xml(), outer_xml); }
+        HRESULT WINAPI get_InnerText(HSTRING *value) override { return make_hstring_u16_out(outer->collect_inner_text(), value); }
+        HRESULT WINAPI put_InnerText(HSTRING value) override
+        {
+            std::u16string s;
+            if (!read_hstring_u16(value, s)) return E_INVALIDARG;
+            for (auto *c : outer->children_) { c->parent_ = nullptr; c->Release(); }
+            outer->children_.clear();
+            outer->inner_text_ = std::move(s);
+            return S_OK;
+        }
+    } ser_;
+    ~XmlDomElementImpl()
+    {
+        for (auto *c : children_) { c->parent_ = nullptr; c->Release(); }
+    }
+public:
+    explicit XmlDomElementImpl(std::u16string tag) : tag_(std::move(tag)) { node_.outer = this; ser_.outer = this; }
+    void retain() { __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    void append_text(const std::u16string &t) { inner_text_ += t; }
+    void set_attr(std::u16string k, std::u16string v) { attrs_[std::move(k)] = std::move(v); }
+    void add_child(XmlDomElementImpl *c) { c->parent_ = this; children_.push_back(c); }
+    std::u16string collect_inner_text() const
+    {
+        if (children_.empty()) return inner_text_;
+        std::u16string r = inner_text_;
+        for (auto *c : children_) r += c->collect_inner_text();
+        return r;
+    }
+    std::u16string serialize_xml() const
+    {
+        std::u16string s = u"<" + tag_;
+        for (const auto &kv : attrs_) s += u" " + kv.first + u"=\"" + kv.second + u"\"";
+        if (children_.empty() && inner_text_.empty()) { s += u" />"; return s; }
+        s += u">";
+        s += inner_text_;
+        for (auto *c : children_) s += c->serialize_xml();
+        s += u"</" + tag_ + u">";
+        return s;
+    }
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!probe_out_ptr(ppv)) return E_POINTER;
+        GUID id;
+        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IXmlElement_dom_) {
+            AddRef(); *ppv = static_cast<IXmlElement_dom_ *>(this); return S_OK;
+        }
+        if (id == IID_IXmlNode_dom_) { AddRef(); *ppv = static_cast<IXmlNode_dom_ *>(&node_); return S_OK; }
+        if (id == IID_IXmlNodeSerializer_dom_) { AddRef(); *ppv = static_cast<IXmlNodeSerializer_dom_ *>(&ser_); return S_OK; }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IXmlElement_dom_, &IID_IXmlNode_dom_, &IID_IXmlNodeSerializer_dom_ }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Data.Xml.Dom.XmlElement", n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI get_TagName(HSTRING *v) override { return make_hstring_u16_out(tag_, v); }
+    HRESULT WINAPI GetAttribute(HSTRING name, HSTRING *v) override
+    {
+        if (!probe_out_ptr((void **)v)) return E_POINTER;
+        std::u16string k;
+        if (!read_hstring_u16(name, k)) return E_INVALIDARG;
+        auto it = attrs_.find(k);
+        return make_hstring_u16_out(it != attrs_.end() ? it->second : std::u16string(), v);
+    }
+    HRESULT WINAPI SetAttribute(HSTRING name, HSTRING val) override
+    {
+        std::u16string k, v;
+        if (!read_hstring_u16(name, k) || !read_hstring_u16(val, v)) return E_INVALIDARG;
+        attrs_[std::move(k)] = std::move(v);
+        return S_OK;
+    }
+    HRESULT WINAPI RemoveAttribute(HSTRING name) override
+    {
+        std::u16string k;
+        if (!read_hstring_u16(name, k)) return E_INVALIDARG;
+        attrs_.erase(k);
+        return S_OK;
+    }
+    HRESULT WINAPI GetAttributeNode(HSTRING, tt::IInspectable **o) override { if (probe_out_ptr((void **)o)) return E_NOTIMPL; return E_POINTER; }
+    HRESULT WINAPI SetAttributeNode(tt::IInspectable *, tt::IInspectable **o) override { if (probe_out_ptr((void **)o)) return E_NOTIMPL; return E_POINTER; }
+    HRESULT WINAPI RemoveAttributeNode(tt::IInspectable *, tt::IInspectable **o) override { if (probe_out_ptr((void **)o)) return E_NOTIMPL; return E_POINTER; }
+    HRESULT WINAPI GetElementsByTagName(HSTRING, tt::IInspectable **o) override { if (probe_out_ptr((void **)o)) return E_NOTIMPL; return E_POINTER; }
+    HRESULT WINAPI SetAttributeNS(tt::IInspectable *, HSTRING, HSTRING) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetAttributeNS(tt::IInspectable *, HSTRING, HSTRING *o) override { if (probe_out_ptr((void **)o)) return E_NOTIMPL; return E_POINTER; }
+    HRESULT WINAPI RemoveAttributeNS(tt::IInspectable *, HSTRING) override { return E_NOTIMPL; }
+    HRESULT WINAPI SetAttributeNodeNS(tt::IInspectable *, tt::IInspectable **o) override { if (probe_out_ptr((void **)o)) return E_NOTIMPL; return E_POINTER; }
+    HRESULT WINAPI GetAttributeNodeNS(tt::IInspectable *, HSTRING, tt::IInspectable **o) override { if (probe_out_ptr((void **)o)) return E_NOTIMPL; return E_POINTER; }
+};
+
+class XmlDocumentImpl final : public IXmlDocument_dom_ {
+    LONG refs_ = 1;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    XmlDomElementImpl *root_ = nullptr;
+
+    static std::u16string unescape_xml(const std::u16string &s)
+    {
+        std::u16string out;
+        out.reserve(s.size());
+        for (size_t i = 0; i < s.size(); i++) {
+            if (s[i] == u'&') {
+                size_t semi = s.find(u';', i + 1);
+                if (semi != std::u16string::npos && semi - i <= 10) {
+                    std::u16string ent = s.substr(i + 1, semi - i - 1);
+                    if (ent == u"amp") { out.push_back(u'&'); i = semi; continue; }
+                    if (ent == u"lt") { out.push_back(u'<'); i = semi; continue; }
+                    if (ent == u"gt") { out.push_back(u'>'); i = semi; continue; }
+                    if (ent == u"quot") { out.push_back(u'"'); i = semi; continue; }
+                    if (ent == u"apos") { out.push_back(u'\''); i = semi; continue; }
+                }
+            }
+            out.push_back(s[i]);
+        }
+        return out;
+    }
+    static bool is_ws(char16_t c) { return c == u' ' || c == u'\t' || c == u'\r' || c == u'\n'; }
+    static void skip_ws(const std::u16string &s, size_t &p) { while (p < s.size() && is_ws(s[p])) p++; }
+    static XmlDomElementImpl *parse_element(const std::u16string &s, size_t &p, int depth)
+    {
+        if (depth > kMaxJsonDepth || p >= s.size() || s[p] != u'<') return nullptr;
+        p++;
+        size_t ns = p;
+        while (p < s.size() && !is_ws(s[p]) && s[p] != u'>' && s[p] != u'/') p++;
+        if (p == ns) return nullptr;
+        std::u16string tag = s.substr(ns, p - ns);
+        auto *el = new (std::nothrow) XmlDomElementImpl(tag);
+        if (!el) return nullptr;
+        for (;;) {
+            skip_ws(s, p);
+            if (p >= s.size()) { el->Release(); return nullptr; }
+            if (s[p] == u'/' && p + 1 < s.size() && s[p + 1] == u'>') { p += 2; return el; }
+            if (s[p] == u'>') { p++; break; }
+            size_t an = p;
+            while (p < s.size() && !is_ws(s[p]) && s[p] != u'=' && s[p] != u'>' && s[p] != u'/') p++;
+            if (p == an) { el->Release(); return nullptr; }
+            std::u16string ak = s.substr(an, p - an);
+            skip_ws(s, p);
+            if (p >= s.size() || s[p] != u'=') { el->Release(); return nullptr; }
+            p++;
+            skip_ws(s, p);
+            if (p >= s.size() || (s[p] != u'"' && s[p] != u'\'')) { el->Release(); return nullptr; }
+            char16_t q = s[p++];
+            size_t vs = p;
+            while (p < s.size() && s[p] != q) p++;
+            if (p >= s.size()) { el->Release(); return nullptr; }
+            el->set_attr(std::move(ak), unescape_xml(s.substr(vs, p - vs)));
+            p++;
+        }
+        while (p < s.size()) {
+            if (s[p] == u'<') {
+                if (p + 1 < s.size() && s[p + 1] == u'/') {
+                    p += 2;
+                    size_t cs = p;
+                    while (p < s.size() && !is_ws(s[p]) && s[p] != u'>') p++;
+                    std::u16string close_tag = s.substr(cs, p - cs);
+                    skip_ws(s, p);
+                    if (p >= s.size() || s[p] != u'>' || close_tag != tag) { el->Release(); return nullptr; }
+                    p++;
+                    return el;
+                }
+                if (p + 3 < s.size() && s[p + 1] == u'!' && s[p + 2] == u'-' && s[p + 3] == u'-') {
+                    size_t ce = s.find(u"-->", p + 4);
+                    if (ce == std::u16string::npos) { el->Release(); return nullptr; }
+                    p = ce + 3;
+                    continue;
+                }
+                XmlDomElementImpl *ch = parse_element(s, p, depth + 1);
+                if (!ch) { el->Release(); return nullptr; }
+                el->add_child(ch);
+            } else {
+                size_t ts = p;
+                while (p < s.size() && s[p] != u'<') p++;
+                el->append_text(unescape_xml(s.substr(ts, p - ts)));
+            }
+        }
+        el->Release();
+        return nullptr;
+    }
+
+    struct IoTearOff final : IXmlDocumentIO_dom_ {
+        XmlDocumentImpl *outer = nullptr;
+        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        ULONG WINAPI AddRef() override { return outer->AddRef(); }
+        ULONG WINAPI Release() override { return outer->Release(); }
+        HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
+        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return outer->GetRuntimeClassName(n); }
+        HRESULT WINAPI GetTrustLevel(int *l) override { return outer->GetTrustLevel(l); }
+        HRESULT WINAPI LoadXml(HSTRING xml) override
+        {
+            std::u16string s;
+            if (!xml || !read_hstring_u16(xml, s) || s.empty()) return E_INVALIDARG;
+            size_t p = 0;
+            for (;;) {
+                skip_ws(s, p);
+                if (p + 1 < s.size() && s[p] == u'<' && s[p + 1] == u'?') {
+                    size_t pe = s.find(u"?>", p + 2);
+                    if (pe == std::u16string::npos) return E_FAIL;
+                    p = pe + 2;
+                    continue;
+                }
+                if (p + 3 < s.size() && s[p] == u'<' && s[p + 1] == u'!' && s[p + 2] == u'-' && s[p + 3] == u'-') {
+                    size_t ce = s.find(u"-->", p + 4);
+                    if (ce == std::u16string::npos) return E_FAIL;
+                    p = ce + 3;
+                    continue;
+                }
+                break;
+            }
+            XmlDomElementImpl *root = parse_element(s, p, 0);
+            if (!root) return E_FAIL;
+            XmlDomElementImpl *old = nullptr;
+            {
+                tt::ScopedLock l(outer->mu_);
+                old = outer->root_;
+                outer->root_ = root;
+            }
+            if (old) old->Release();
+            return S_OK;
+        }
+        HRESULT WINAPI LoadXmlWithSettings(HSTRING xml, tt::IInspectable *) override { return LoadXml(xml); }
+        HRESULT WINAPI SaveToFileAsync(tt::IInspectable *, tt::IInspectable **o) override { if (probe_out_ptr((void **)o)) return E_NOTIMPL; return E_POINTER; }
+    } io_;
+    struct SerTearOff final : IXmlNodeSerializer_dom_ {
+        XmlDocumentImpl *outer = nullptr;
+        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        ULONG WINAPI AddRef() override { return outer->AddRef(); }
+        ULONG WINAPI Release() override { return outer->Release(); }
+        HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
+        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return outer->GetRuntimeClassName(n); }
+        HRESULT WINAPI GetTrustLevel(int *l) override { return outer->GetTrustLevel(l); }
+        HRESULT WINAPI GetXml(HSTRING *outer_xml) override
+        {
+            std::u16string xml;
+            {
+                tt::ScopedLock l(outer->mu_);
+                if (outer->root_) xml = outer->root_->serialize_xml();
+            }
+            return make_hstring_u16_out(xml, outer_xml);
+        }
+        HRESULT WINAPI get_InnerText(HSTRING *v) override
+        {
+            std::u16string txt;
+            {
+                tt::ScopedLock l(outer->mu_);
+                if (outer->root_) txt = outer->root_->collect_inner_text();
+            }
+            return make_hstring_u16_out(txt, v);
+        }
+        HRESULT WINAPI put_InnerText(HSTRING) override { return E_FAIL; }
+    } ser_;
+    ~XmlDocumentImpl()
+    {
+        if (root_) root_->Release();
+        pthread_mutex_destroy(&mu_);
+    }
+public:
+    XmlDocumentImpl() { io_.outer = this; ser_.outer = this; }
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!probe_out_ptr(ppv)) return E_POINTER;
+        GUID id;
+        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IXmlDocument_dom_) {
+            AddRef(); *ppv = static_cast<IXmlDocument_dom_ *>(this); return S_OK;
+        }
+        if (id == IID_IXmlDocumentIO_dom_) { AddRef(); *ppv = static_cast<IXmlDocumentIO_dom_ *>(&io_); return S_OK; }
+        if (id == IID_IXmlNodeSerializer_dom_) { AddRef(); *ppv = static_cast<IXmlNodeSerializer_dom_ *>(&ser_); return S_OK; }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IXmlDocument_dom_, &IID_IXmlDocumentIO_dom_, &IID_IXmlNodeSerializer_dom_ }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Data.Xml.Dom.XmlDocument", n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI get_Doctype(tt::IInspectable **v) override { if (!probe_out_ptr((void **)v)) return E_POINTER; return S_OK; }
+    HRESULT WINAPI get_Implementation(tt::IInspectable **v) override { if (!probe_out_ptr((void **)v)) return E_POINTER; return E_NOTIMPL; }
+    HRESULT WINAPI get_DocumentElement(IXmlElement_dom_ **v) override
+    {
+        if (!probe_out_ptr((void **)v)) return E_POINTER;
+        XmlDomElementImpl *el = nullptr;
+        {
+            tt::ScopedLock l(mu_);
+            if (root_) { root_->retain(); el = root_; }
+        }
+        *v = el;
+        return S_OK;
+    }
+    HRESULT WINAPI CreateElement(HSTRING tag, IXmlElement_dom_ **v) override
+    {
+        if (!probe_out_ptr((void **)v)) return E_POINTER;
+        std::u16string s;
+        if (!tag || !read_hstring_u16(tag, s) || s.empty()) return E_INVALIDARG;
+        auto *el = new (std::nothrow) XmlDomElementImpl(std::move(s));
+        if (!el) return E_OUTOFMEMORY;
+        *v = el;
+        return S_OK;
+    }
+    HRESULT WINAPI CreateDocumentFragment(tt::IInspectable **v) override { if (probe_out_ptr((void **)v)) return E_NOTIMPL; return E_POINTER; }
+    HRESULT WINAPI CreateTextNode(HSTRING, IXmlNode_dom_ **v) override { if (probe_out_ptr((void **)v)) return E_NOTIMPL; return E_POINTER; }
+    HRESULT WINAPI CreateComment(HSTRING, IXmlNode_dom_ **v) override { if (probe_out_ptr((void **)v)) return E_NOTIMPL; return E_POINTER; }
+    HRESULT WINAPI CreateProcessingInstruction(HSTRING, HSTRING, IXmlNode_dom_ **v) override { if (probe_out_ptr((void **)v)) return E_NOTIMPL; return E_POINTER; }
+    HRESULT WINAPI CreateAttribute(HSTRING, tt::IInspectable **v) override { if (probe_out_ptr((void **)v)) return E_NOTIMPL; return E_POINTER; }
+    HRESULT WINAPI CreateEntityReference(HSTRING, tt::IInspectable **v) override { if (probe_out_ptr((void **)v)) return E_NOTIMPL; return E_POINTER; }
+    HRESULT WINAPI GetElementsByTagName(HSTRING, tt::IInspectable **v) override { if (probe_out_ptr((void **)v)) return E_NOTIMPL; return E_POINTER; }
+    HRESULT WINAPI CreateCDataSection(HSTRING, IXmlNode_dom_ **v) override { if (probe_out_ptr((void **)v)) return E_NOTIMPL; return E_POINTER; }
+    HRESULT WINAPI get_DocumentUri(HSTRING *v) override { return make_hstring_out(u"", v); }
+    HRESULT WINAPI CreateAttributeNS(tt::IInspectable *, HSTRING, tt::IInspectable **v) override { if (probe_out_ptr((void **)v)) return E_NOTIMPL; return E_POINTER; }
+    HRESULT WINAPI CreateElementNS(tt::IInspectable *, HSTRING qn, IXmlElement_dom_ **v) override { return CreateElement(qn, v); }
+    HRESULT WINAPI GetElementById(HSTRING, IXmlElement_dom_ **v) override { if (!probe_out_ptr((void **)v)) return E_POINTER; return S_OK; }
+    HRESULT WINAPI ImportNode(IXmlNode_dom_ *, uint8_t, IXmlNode_dom_ **v) override { if (probe_out_ptr((void **)v)) return E_NOTIMPL; return E_POINTER; }
+};
+
+class XmlDocumentFactoryImpl final : public tt::IActivationFactory {
+    LONG refs_ = 1;
+public:
+    ~XmlDocumentFactoryImpl() = default;
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!probe_out_ptr(ppv)) return E_POINTER;
+        GUID id;
+        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
+            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { return singleton_release(&refs_); }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IActivationFactory }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Data.Xml.Dom.XmlDocument", n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override
+    {
+        if (!probe_out_ptr((void **)out)) return E_POINTER;
+        auto *doc = new (std::nothrow) XmlDocumentImpl();
+        if (!doc) return E_OUTOFMEMORY;
+        *out = doc;
+        return S_OK;
+    }
+};
+
+/* ============================================================================
  * 21. All 58 WinRT Runtime Class Registrations (TT_WINRT_CLASS)
  * ============================================================================ */
 
@@ -10890,8 +13549,17 @@ public:
 TT_WINRT_CLASS(ApiInformation,                  u"Windows.Foundation.Metadata.ApiInformation",                                       create_obj<ApiInformationFactory>)
 TT_WINRT_CLASS(Buffer,                          u"Windows.Storage.Streams.Buffer",                                                   create_obj<BufferFactory>)
 TT_WINRT_CLASS(DataWriter,                      u"Windows.Storage.Streams.DataWriter",                                               get_singleton_obj<DataWriterFactory>)
+TT_WINRT_CLASS(DataReader,                      u"Windows.Storage.Streams.DataReader",                                               get_singleton_obj<DataReaderFactoryImpl>)
 TT_WINRT_CLASS(PropertyValue,                   u"Windows.Foundation.PropertyValue",                                                 create_obj<PropertyValueFactory>)
 TT_WINRT_CLASS(FoundationUri,                   u"Windows.Foundation.Uri",                                                           create_obj<UriFactoryImpl>)
+TT_WINRT_CLASS(WwwFormUrlDecoder,               u"Windows.Foundation.WwwFormUrlDecoder",                                             create_obj<WwwFormUrlDecoderFactoryImpl>)
+TT_WINRT_CLASS(MemoryBuffer,                    u"Windows.Foundation.MemoryBuffer",                                                  create_obj<MemoryBufferFactoryImpl>)
+TT_WINRT_CLASS(PropertySet,                     u"Windows.Foundation.Collections.PropertySet",                                       create_obj<PropertySetFactoryImpl>)
+TT_WINRT_CLASS(StringMap,                       u"Windows.Foundation.Collections.StringMap",                                         create_obj<StringMapFactoryImpl>)
+TT_WINRT_CLASS(GlobalizationCalendar,           u"Windows.Globalization.Calendar",                                                   get_singleton_obj<CalendarFactoryImpl>)
+TT_WINRT_CLASS(GlobalizationCalendarIds,        u"Windows.Globalization.CalendarIdentifiers",                                        get_singleton_obj<CalendarIdentifiersFactoryImpl>)
+TT_WINRT_CLASS(GlobalizationClockIds,           u"Windows.Globalization.ClockIdentifiers",                                           get_singleton_obj<ClockIdentifiersFactoryImpl>)
+TT_WINRT_CLASS(XmlDocument,                     u"Windows.Data.Xml.Dom.XmlDocument",                                                 get_singleton_obj<XmlDocumentFactoryImpl>)
 
 /* p4-other.md: wpnapps (2), dataexchange (1), hvsimanagementapi (1) */
 TT_WINRT_CLASS(ToastNotification,               u"Windows.UI.Notifications.ToastNotification",                                       create_obj<ToastNotificationFactory>)
@@ -10979,8 +13647,13 @@ DEFINE_WINRT_DLL_AF(wintypes,
     { u"Windows.Foundation.Metadata.ApiInformation", create_obj<ApiInformationFactory> },
     { u"Windows.Storage.Streams.Buffer", create_obj<BufferFactory> },
     { u"Windows.Storage.Streams.DataWriter", get_singleton_obj<DataWriterFactory> },
+    { u"Windows.Storage.Streams.DataReader", get_singleton_obj<DataReaderFactoryImpl> },
     { u"Windows.Foundation.PropertyValue", create_obj<PropertyValueFactory> },
-    { u"Windows.Foundation.Uri", create_obj<UriFactoryImpl> })
+    { u"Windows.Foundation.Uri", create_obj<UriFactoryImpl> },
+    { u"Windows.Foundation.WwwFormUrlDecoder", create_obj<WwwFormUrlDecoderFactoryImpl> },
+    { u"Windows.Foundation.MemoryBuffer", create_obj<MemoryBufferFactoryImpl> },
+    { u"Windows.Foundation.Collections.PropertySet", create_obj<PropertySetFactoryImpl> },
+    { u"Windows.Foundation.Collections.StringMap", create_obj<StringMapFactoryImpl> })
 
 DEFINE_WINRT_DLL_AF(wpnapps,
     { u"Windows.UI.Notifications.ToastNotification", create_obj<ToastNotificationFactory> },
@@ -11033,6 +13706,9 @@ DEFINE_WINRT_DLL_AF(win_dev_usb,
 
 DEFINE_WINRT_DLL_AF(win_glob,
     { u"Windows.Globalization.ApplicationLanguages", get_singleton_obj<ApplicationLanguagesFactory> },
+    { u"Windows.Globalization.Calendar", get_singleton_obj<CalendarFactoryImpl> },
+    { u"Windows.Globalization.CalendarIdentifiers", get_singleton_obj<CalendarIdentifiersFactoryImpl> },
+    { u"Windows.Globalization.ClockIdentifiers", get_singleton_obj<ClockIdentifiersFactoryImpl> },
     { u"Windows.Globalization.GeographicRegion", get_singleton_obj<GeographicRegionFactory> },
     { u"Windows.System.UserProfile.GlobalizationPreferences", get_singleton_obj<GlobalizationPreferencesFactory> },
     { u"Windows.Globalization.Language", get_singleton_obj<LanguageFactory> })

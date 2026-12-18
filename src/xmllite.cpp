@@ -110,6 +110,40 @@ struct IXmlWriter_ : tt::IUnknown {
     virtual HRESULT WINAPI Flush() = 0;
 };
 
+struct IXmlWriterLite_ : tt::IUnknown {
+    virtual HRESULT WINAPI SetOutput(tt::IUnknown *pOutput) = 0;
+    virtual HRESULT WINAPI GetProperty(UINT nProperty, LONG_PTR *ppValue) = 0;
+    virtual HRESULT WINAPI SetProperty(UINT nProperty, LONG_PTR pValue) = 0;
+    virtual HRESULT WINAPI WriteAttributes(IXmlReader_ *pReader, BOOL fWriteDefaultAttributes) = 0;
+    virtual HRESULT WINAPI WriteAttributeString(const WCHAR *pwszQName, UINT cwszQName,
+                                                const WCHAR *pwszValue, UINT cwszValue) = 0;
+    virtual HRESULT WINAPI WriteCData(const WCHAR *pwszText) = 0;
+    virtual HRESULT WINAPI WriteCharEntity(WCHAR wch) = 0;
+    virtual HRESULT WINAPI WriteChars(const WCHAR *pwch, UINT cwch) = 0;
+    virtual HRESULT WINAPI WriteComment(const WCHAR *pwszComment) = 0;
+    virtual HRESULT WINAPI WriteDocType(const WCHAR *pwszName, const WCHAR *pwszPublicId,
+                                        const WCHAR *pwszSystemId, const WCHAR *pwszSubset) = 0;
+    virtual HRESULT WINAPI WriteElementString(const WCHAR *pwszQName, UINT cwszQName,
+                                              const WCHAR *pwszValue) = 0;
+    virtual HRESULT WINAPI WriteEndDocument() = 0;
+    virtual HRESULT WINAPI WriteEndElement(const WCHAR *pwszQName, UINT cwszQName) = 0;
+    virtual HRESULT WINAPI WriteEntityRef(const WCHAR *pwszName) = 0;
+    virtual HRESULT WINAPI WriteFullEndElement(const WCHAR *pwszQName, UINT cwszQName) = 0;
+    virtual HRESULT WINAPI WriteName(const WCHAR *pwszName) = 0;
+    virtual HRESULT WINAPI WriteNmToken(const WCHAR *pwszNmToken) = 0;
+    virtual HRESULT WINAPI WriteNode(IXmlReader_ *pReader, BOOL fWriteDefaultAttributes) = 0;
+    virtual HRESULT WINAPI WriteNodeShallow(IXmlReader_ *pReader, BOOL fWriteDefaultAttributes) = 0;
+    virtual HRESULT WINAPI WriteProcessingInstruction(const WCHAR *pwszName, const WCHAR *pwszText) = 0;
+    virtual HRESULT WINAPI WriteRaw(const WCHAR *pwszData) = 0;
+    virtual HRESULT WINAPI WriteRawChars(const WCHAR *pwch, UINT cwch) = 0;
+    virtual HRESULT WINAPI WriteStartDocument(UINT standalone) = 0;
+    virtual HRESULT WINAPI WriteStartElement(const WCHAR *pwszQName, UINT cwszQName) = 0;
+    virtual HRESULT WINAPI WriteString(const WCHAR *pwszText) = 0;
+    virtual HRESULT WINAPI WriteSurrogateCharEntity(WCHAR wchLow, WCHAR wchHigh) = 0;
+    virtual HRESULT WINAPI WriteWhitespace(const WCHAR *pwszWhitespace) = 0;
+    virtual HRESULT WINAPI Flush() = 0;
+};
+
 namespace {
 
 /* ================================================================== GUIDs & Constants */
@@ -119,6 +153,7 @@ TT_GUID(IID_IStream_xl,           0x0000000C, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 
 TT_GUID(IID_IXmlReader_,          0x7279FC81, 0x709D, 0x4095, 0xB6, 0x3D, 0x69, 0xFE, 0x4B, 0x0D, 0x90, 0x30);
 TT_GUID(IID_IXmlResolver_,        0x7279FC82, 0x709D, 0x4095, 0xB6, 0x3D, 0x69, 0xFE, 0x4B, 0x0D, 0x90, 0x30);
 TT_GUID(IID_IXmlWriter_,          0x7279FC88, 0x709D, 0x4095, 0xB6, 0x3D, 0x69, 0xFE, 0x4B, 0x0D, 0x90, 0x30);
+TT_GUID(IID_IXmlWriterLite_,      0x862494C6, 0x1310, 0x4AAD, 0xB3, 0xCD, 0x2D, 0xBE, 0xEB, 0xF6, 0x70, 0xD3);
 TT_GUID(IID_IXmlReaderInput_,     0x0B3CCC9B, 0x9214, 0x428B, 0xA2, 0xAE, 0xEF, 0x3A, 0xA8, 0x71, 0xAF, 0xDA);
 TT_GUID(IID_IXmlWriterOutput_,    0xC1131708, 0x0F59, 0x477F, 0x93, 0x59, 0x7D, 0x33, 0x24, 0x51, 0xBC, 0x1A);
 /* Private internal IIDs answered only by Titania's own XmlReaderInputObj / XmlWriterOutputObj */
@@ -2082,6 +2117,7 @@ class XmlWriterObj final : public tt::Com<XmlWriterObj, IXmlWriter_> {
 public:
     explicit XmlWriterObj(IMalloc_xl *m) : malloc_(m)
     {
+        lite_.outer = this;
         if (malloc_) malloc_->AddRef();
     }
     ~XmlWriterObj()
@@ -2097,8 +2133,174 @@ public:
         if (malloc_) malloc_->Release();
     }
 
+    struct LiteTearOff final : IXmlWriterLite_ {
+        XmlWriterObj *outer = nullptr;
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return outer->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return outer->AddRef(); }
+        ULONG WINAPI Release() override { return outer->Release(); }
+        HRESULT WINAPI SetOutput(tt::IUnknown *pOutput) override { return outer->SetOutput(pOutput); }
+        HRESULT WINAPI GetProperty(UINT nProperty, LONG_PTR *ppValue) override { return outer->GetProperty(nProperty, ppValue); }
+        HRESULT WINAPI SetProperty(UINT nProperty, LONG_PTR pValue) override { return outer->SetProperty(nProperty, pValue); }
+        HRESULT WINAPI WriteAttributes(IXmlReader_ *pReader, BOOL fWriteDefaultAttributes) override { return outer->WriteAttributes(pReader, fWriteDefaultAttributes); }
+        HRESULT WINAPI WriteAttributeString(const WCHAR *pwszQName, UINT cwszQName, const WCHAR *pwszValue, UINT cwszValue) override
+        {
+            return outer->write_lite_attr(pwszQName, cwszQName, pwszValue, cwszValue);
+        }
+        HRESULT WINAPI WriteCData(const WCHAR *pwszText) override { return outer->WriteCData(pwszText); }
+        HRESULT WINAPI WriteCharEntity(WCHAR wch) override { return outer->WriteCharEntity(wch); }
+        HRESULT WINAPI WriteChars(const WCHAR *pwch, UINT cwch) override { return outer->WriteChars(pwch, cwch); }
+        HRESULT WINAPI WriteComment(const WCHAR *pwszComment) override { return outer->WriteComment(pwszComment); }
+        HRESULT WINAPI WriteDocType(const WCHAR *pwszName, const WCHAR *pwszPublicId, const WCHAR *pwszSystemId, const WCHAR *pwszSubset) override
+        {
+            return outer->WriteDocType(pwszName, pwszPublicId, pwszSystemId, pwszSubset);
+        }
+        HRESULT WINAPI WriteElementString(const WCHAR *pwszQName, UINT cwszQName, const WCHAR *pwszValue) override
+        {
+            HRESULT hr = outer->write_lite_start_elem(pwszQName, cwszQName);
+            if (FAILED(hr)) return hr;
+            if (pwszValue) {
+                hr = outer->WriteString(pwszValue);
+                if (FAILED(hr)) return hr;
+                return outer->write_lite_full_end_elem(pwszQName, cwszQName);
+            }
+            return outer->write_lite_end_elem(pwszQName, cwszQName);
+        }
+        HRESULT WINAPI WriteEndDocument() override { return outer->WriteEndDocument(); }
+        HRESULT WINAPI WriteEndElement(const WCHAR *pwszQName, UINT cwszQName) override { return outer->write_lite_end_elem(pwszQName, cwszQName); }
+        HRESULT WINAPI WriteEntityRef(const WCHAR *pwszName) override { return outer->WriteEntityRef(pwszName); }
+        HRESULT WINAPI WriteFullEndElement(const WCHAR *pwszQName, UINT cwszQName) override { return outer->write_lite_full_end_elem(pwszQName, cwszQName); }
+        HRESULT WINAPI WriteName(const WCHAR *pwszName) override { return outer->WriteName(pwszName); }
+        HRESULT WINAPI WriteNmToken(const WCHAR *pwszNmToken) override { return outer->WriteNmToken(pwszNmToken); }
+        HRESULT WINAPI WriteNode(IXmlReader_ *pReader, BOOL fWriteDefaultAttributes) override { return outer->WriteNode(pReader, fWriteDefaultAttributes); }
+        HRESULT WINAPI WriteNodeShallow(IXmlReader_ *pReader, BOOL fWriteDefaultAttributes) override { return outer->WriteNodeShallow(pReader, fWriteDefaultAttributes); }
+        HRESULT WINAPI WriteProcessingInstruction(const WCHAR *pwszName, const WCHAR *pwszText) override { return outer->WriteProcessingInstruction(pwszName, pwszText); }
+        HRESULT WINAPI WriteRaw(const WCHAR *pwszData) override { return outer->WriteRaw(pwszData); }
+        HRESULT WINAPI WriteRawChars(const WCHAR *pwch, UINT cwch) override { return outer->WriteRawChars(pwch, cwch); }
+        HRESULT WINAPI WriteStartDocument(UINT standalone) override { return outer->WriteStartDocument(standalone); }
+        HRESULT WINAPI WriteStartElement(const WCHAR *pwszQName, UINT cwszQName) override { return outer->write_lite_start_elem(pwszQName, cwszQName); }
+        HRESULT WINAPI WriteString(const WCHAR *pwszText) override { return outer->WriteString(pwszText); }
+        HRESULT WINAPI WriteSurrogateCharEntity(WCHAR wchLow, WCHAR wchHigh) override { return outer->WriteSurrogateCharEntity(wchLow, wchHigh); }
+        HRESULT WINAPI WriteWhitespace(const WCHAR *pwszWhitespace) override { return outer->WriteWhitespace(pwszWhitespace); }
+        HRESULT WINAPI Flush() override { return outer->Flush(); }
+    } lite_;
+
+    static bool read_counted_wstr(const WCHAR *p, UINT n, std::u16string &out)
+    {
+        out.clear();
+        if (n == 0) return true;
+        size_t bytes = 0;
+        if (!p || !tt::checked_mul((size_t)n, sizeof(WCHAR), &bytes) || !tt_mem_readable(p, bytes))
+            return false;
+        out.assign((const char16_t *)p, n);
+        return true;
+    }
+
+    HRESULT write_lite_start_elem(const WCHAR *pwszQName, UINT cwszQName)
+    {
+        if (HRESULT hr_out = check_output(); FAILED(hr_out)) return hr_out;
+        if (!pwszQName || !cwszQName) return E_INVALIDARG_;
+        std::u16string qname;
+        if (!read_counted_wstr(pwszQName, cwszQName, qname)) return E_INVALIDARG_;
+        if (HRESULT hr_out = check_writable(); FAILED(hr_out)) return hr_out;
+        if (!stack_.empty()) {
+            close_start_tag_if_open();
+            stack_.back().has_children = true;
+            if (!stack_.back().has_text) write_indent(stack_.size());
+        } else {
+            if (!top_text_) write_indent(0);
+            root_written_ = true;
+        }
+        out_buf_.push_back('<');
+        out_buf_.append(qname);
+        start_tag_open_ = true;
+        cur_attr_names_.clear();
+        pending_ns_.clear();
+        stack_.push_back({ std::move(qname), false, mixed(), ns_stack_.size() });
+        return S_OK;
+    }
+
+    HRESULT write_lite_attr(const WCHAR *pwszQName, UINT cwszQName, const WCHAR *pwszValue, UINT cwszValue)
+    {
+        if (HRESULT hr_out = check_output(); FAILED(hr_out)) return hr_out;
+        if (!pwszQName || !cwszQName) return E_INVALIDARG_;
+        std::u16string qname, val;
+        if (!read_counted_wstr(pwszQName, cwszQName, qname)) return E_INVALIDARG_;
+        if (cwszValue && !read_counted_wstr(pwszValue, cwszValue, val)) return E_INVALIDARG_;
+        if (HRESULT hr_out = check_writable(); FAILED(hr_out)) return hr_out;
+        if (!start_tag_open_) return fail_action();
+        out_buf_.push_back(' ');
+        out_buf_.append(qname);
+        out_buf_.append(u"=\"");
+        append_escaped_text(val.data(), val.size(), true);
+        out_buf_.push_back('"');
+        return S_OK;
+    }
+
+    HRESULT write_lite_end_elem(const WCHAR *pwszQName, UINT cwszQName)
+    {
+        if (HRESULT hr_out = check_output(); FAILED(hr_out)) return hr_out;
+        if (!pwszQName || !cwszQName) return E_INVALIDARG_;
+        std::u16string qname;
+        if (!read_counted_wstr(pwszQName, cwszQName, qname)) return E_INVALIDARG_;
+        if (HRESULT hr_out = check_writable(); FAILED(hr_out)) return hr_out;
+        if (!stack_.empty()) {
+            Elem e = std::move(stack_.back());
+            stack_.pop_back();
+            ns_stack_.resize(e.ns_base);
+            if (start_tag_open_) {
+                out_buf_.append(u" />");
+                start_tag_open_ = false;
+                cur_attr_names_.clear();
+            } else {
+                if (e.has_children && !e.has_text) write_indent(stack_.size());
+                out_buf_.append(u"</");
+                out_buf_.append(qname);
+                out_buf_.push_back('>');
+            }
+            return S_OK;
+        }
+        if (start_tag_open_) {
+            out_buf_.append(u" />");
+            start_tag_open_ = false;
+            return S_OK;
+        }
+        out_buf_.append(u"</");
+        out_buf_.append(qname);
+        out_buf_.push_back('>');
+        return S_OK;
+    }
+
+    HRESULT write_lite_full_end_elem(const WCHAR *pwszQName, UINT cwszQName)
+    {
+        if (HRESULT hr_out = check_output(); FAILED(hr_out)) return hr_out;
+        if (!pwszQName || !cwszQName) return E_INVALIDARG_;
+        std::u16string qname;
+        if (!read_counted_wstr(pwszQName, cwszQName, qname)) return E_INVALIDARG_;
+        if (HRESULT hr_out = check_writable(); FAILED(hr_out)) return hr_out;
+        close_start_tag_if_open();
+        if (!stack_.empty()) {
+            Elem e = std::move(stack_.back());
+            stack_.pop_back();
+            ns_stack_.resize(e.ns_base);
+            if (e.has_children && !e.has_text) write_indent(stack_.size());
+        }
+        out_buf_.append(u"</");
+        out_buf_.append(qname);
+        out_buf_.push_back('>');
+        return S_OK;
+    }
+
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) return E_POINTER;
+        if (guid_eq_xl(*piid, IID_IXmlWriterLite_)) {
+            AddRef();
+            *out = static_cast<IXmlWriterLite_ *>(&lite_);
+            return S_OK;
+        }
         return qi(iid, out, { &IID_IXmlWriter_ });
     }
 
@@ -2913,7 +3115,7 @@ static WINAPI HRESULT tt_CreateXmlWriter(const GUID *riid, void **ppvObject, IMa
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG_;
     GUID iid;
     memcpy(&iid, riid, sizeof iid);
-    if (!guid_eq_xl(iid, IID_IXmlWriter_) && !guid_eq_xl(iid, IID_IUnknown_xl))
+    if (!guid_eq_xl(iid, IID_IXmlWriter_) && !guid_eq_xl(iid, IID_IXmlWriterLite_) && !guid_eq_xl(iid, IID_IUnknown_xl))
         return E_NOINTERFACE;
     XmlWriterObj *w = new (std::nothrow) XmlWriterObj(pMalloc);
     if (!w) return E_OUTOFMEMORY_;
