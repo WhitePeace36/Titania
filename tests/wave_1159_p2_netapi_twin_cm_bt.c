@@ -202,7 +202,7 @@ static void test_netapi32(void *noaccess, void *ro_page)
     if (pDfsCE) {
         CHECK(pDfsCE(NULL, &uid, NULL, 1, 32, short_pfx) == ERROR_INVALID_PARAMETER, "I_NetDfsCreateExitPoint NULL pfx");
         CHECK(pDfsCE(NULL, &uid, L"\\pfx", 1, 32, ro_page) == ERROR_NOACCESS, "I_NetDfsCreateExitPoint ro out");
-        CHECK(pDfsCE(L"\\\\no-such-dfs-1159", &uid, L"\\pfx", 1, 32, short_pfx) == ERROR_BAD_NETPATH, "I_NetDfsCreateExitPoint remote");
+        CHECK(pDfsCE(L"\\\\no-such-dfs-1159", &uid, L"\\pfx", 1, 32, short_pfx) == RPC_S_SERVER_UNAVAILABLE, "I_NetDfsCreateExitPoint remote");
         CHECK(pDfsCE(NULL, &uid, L"\\pfx", 1, 32, short_pfx) == ERROR_NOT_SUPPORTED, "I_NetDfsCreateExitPoint local");
     }
     if (pDfsCP) {
@@ -364,12 +364,12 @@ static void test_netapi32(void *noaccess, void *ro_page)
         if (pRxDel) {
             CHECK(pRxDel(NULL, NULL) == ERROR_INVALID_PARAMETER, "RxNetAccessDel(NULL)");
             CHECK(pRxDel(NULL, (LPCWSTR)noaccess) == ERROR_NOACCESS, "RxNetAccessDel(noaccess)");
-            CHECK(pRxDel(L"\\\\no-such-rx-1159", L"C:\\") == ERROR_BAD_NETPATH, "RxNetAccessDel(remote)");
+            CHECK(pRxDel(L"\\\\no-such-rx-1159", L"C:\\") == RPC_S_SERVER_UNAVAILABLE, "RxNetAccessDel(remote)");
             CHECK(pRxDel(NULL, L"C:\\test") == ERROR_NOT_SUPPORTED, "RxNetAccessDel(valid)");
         }
         if (pRxPwd) {
             CHECK(pRxPwd(NULL, NULL, L"old", L"new") == ERROR_INVALID_PARAMETER, "RxNetUserPasswordSet(NULL user)");
-            CHECK(pRxPwd(L"\\\\no-such-rx-1159", L"u", L"old", L"new") == ERROR_BAD_NETPATH, "RxNetUserPasswordSet(remote)");
+            CHECK(pRxPwd(L"\\\\no-such-rx-1159", L"u", L"old", L"new") == RPC_S_SERVER_UNAVAILABLE, "RxNetUserPasswordSet(remote)");
             CHECK(pRxPwd(NULL, L"no_such_user_wave1159", L"old", L"new") == 2221u /* NERR_UserNotFound */,
                   "RxNetUserPasswordSet(unknown user -> NERR_UserNotFound)");
         }
