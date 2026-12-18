@@ -775,9 +775,13 @@ static void test_properties(void)
     CHECKERR(CertSetCertificateContextProperty(c, CERT_KEY_CONTEXT_PROP_ID, 0, &kc), E_INVALIDARG);
     CHECK(CertSetCertificateContextProperty(c, CERT_KEY_CONTEXT_PROP_ID, 0, NULL));
     n = sizeof hp; CHECKERR(CertGetCertificateContextProperty(c, CERT_KEY_PROV_HANDLE_PROP_ID, &hp, &n), CRYPT_E_NOT_FOUND);
-    /* enumeration lists the stored ids in order; deleting removes them */
-    DWORD id = 0, count = 0, last = 0;
-    while ((id = CertEnumCertificateContextProperties(c, id))) { CHECK(id > last); last = id; count++; }
+    /* enumeration lists the stored ids (LIFO on Windows, no duplicates); deleting removes them */
+    DWORD id = 0, count = 0, seen[32] = { 0 };
+    while ((id = CertEnumCertificateContextProperties(c, id))) {
+        for (DWORD j = 0; j < count && j < 32; j++) CHECK(seen[j] != id);
+        if (count < 32) seen[count] = id;
+        count++;
+    }
     CHECK(count >= 5);
     CHECK(CertSetCertificateContextProperty(c, CERT_KEY_PROV_INFO_PROP_ID, 0, NULL));
     n = sizeof kb; CHECKERR(CertGetCertificateContextProperty(c, CERT_KEY_PROV_INFO_PROP_ID, kb, &n), CRYPT_E_NOT_FOUND);

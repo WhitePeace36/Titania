@@ -320,7 +320,7 @@ bool parse_element(const BYTE *d, size_t n, size_t *used, ctype *t, cdata **data
     while (n - o >= sizeof(ser_hdr)) {
         ser_hdr h; memcpy(&h, d + o, sizeof h);
         if (!h.id) break;   /* end of a serialized store */
-        if (h.cb > n - o - sizeof h) { *err = ERROR_INVALID_DATA; return false; }
+        if (h.cb > n - o - sizeof h) { *err = 1100 /* ERROR_END_OF_MEDIA */; return false; }
         const BYTE *v = d + o + sizeof h;
         o += sizeof h + h.cb;
         if (h.id == PROP_CERT || h.id == PROP_CRL || h.id == PROP_CTL) {
@@ -339,21 +339,22 @@ bool parse_element(const BYTE *d, size_t n, size_t *used, ctype *t, cdata **data
 
 /* ================================================================== store contents */
 void set_prop_raw(cprops *p, DWORD id, const BYTE *d, size_t n);
-/* the SHA-1 property; Windows caches it on every context it compares (so CertSaveStore writes it) */
-bool ctx_hash_20(const context *c, BYTE out[20])
+/* the SHA-1 property; Windows caches it on stored contexts it compares (so CertSaveStore writes it),
+ * without mutating a detached source context passed to CertAddCertificateContextToStore */
+bool ctx_hash_20(const context *c, BYTE out[20], bool cache = true)
 {
     if (c->p) {
         tt::ScopedLock l(c->p->lock);
         for (auto &x : c->p->list) if (x.id == 3 && x.v.size() == 20) { memcpy(out, x.v.data(), 20); return true; }
     }
     memcpy(out, data_sha1(c->d), 20);
-    if (c->p) set_prop_raw(c->p, 3, out, 20);
+    if (cache && c->p) set_prop_raw(c->p, 3, out, 20);
     return true;
 }
 bool matches_for_add(context *a, context *b)
 {
     if (a->d->type != b->d->type) return false;
-    if (a->d->type == CT_CERT) { BYTE ha[20], hb[20]; ctx_hash_20(a, ha); ctx_hash_20(b, hb); return !memcmp(ha, hb, 20); }
+    if (a->d->type == CT_CERT) { BYTE ha[20], hb[20]; ctx_hash_20(a, ha, true); ctx_hash_20(b, hb, false); return !memcmp(ha, hb, 20); }
     if (a->d->type == CT_CRL) {   /* the same issuer's CRL, both base or both delta */
         const CRL_INFO *x = (CRL_INFO *)a->d->info, *y = (CRL_INFO *)b->d->info;
         if (x->Issuer.cbData != y->Issuer.cbData || memcmp(x->Issuer.pbData, y->Issuer.pbData, x->Issuer.cbData)) return false;
@@ -510,12 +511,21 @@ BOOL store_add(store *s0, cdata *d, cprops *src_props, context *link_to, DWORD d
     memset(&c->pub, 0, sizeof c->pub);
     fill_pub(c);
     c->ext = 0;
+    std::vector<context *> removed;
     {
         tt::ScopedLock l(s->lock);
-        if (existing && existing->in_store && disp != ADD_ALWAYS) {
-            auto it = std::lower_bound(s->items.begin(), s->items.end(), existing->seq,
-                                       [](const context *x, uint64_t v) { return x->seq < v; });
-            if (it != s->items.end() && *it == existing) s->items.erase(it);
+        if (existing && disp != ADD_ALWAYS) {
+            bool replace_all = (disp == ADD_REPLACE || disp == ADD_REPLACE_INHERIT);
+            for (auto it = s->items.begin(); it != s->items.end(); ) {
+                context *x = *it;
+                if (x == existing || (replace_all && matches_for_add(x, &probe))) {
+                    x->in_store = false;
+                    if (x != existing) { ctx_addref(x); removed.push_back(x); }
+                    it = s->items.erase(it);
+                } else {
+                    ++it;
+                }
+            }
             existing->in_store = false;
         }
         c->in_store = true; c->seq = s->next_seq++;
@@ -523,6 +533,10 @@ BOOL store_add(store *s0, cdata *d, cprops *src_props, context *link_to, DWORD d
         ctx_addref(c);   /* pin before unlocking so concurrent delete/RESYNC cannot free c during persist_change */
     }
     if (!loading && existing && disp != ADD_ALWAYS) persist_change(s, existing, true);
+    for (context *x : removed) {
+        if (!loading) persist_change(s, x, true);
+        ctx_release(x);
+    }
     if (existing) ctx_release(existing);
     if (!loading) persist_change(s, c, false);
     if (out) *out = c; else ctx_release(c);
@@ -555,7 +569,13 @@ BOOL store_remove(context *c)
 
 /* ---- enumeration ---- */
 /* the next context of type t after prev (a context of s, or nullptr); referenced */
-context *enum_next(store *s, ctype t, context *prev);
+context *enum_next(store *s, ctype t, context *prev, bool include_archived = false);
+bool has_prop(cprops *p, DWORD id)
+{
+    tt::ScopedLock l(p->lock);
+    for (auto &x : p->list) if (x.id == id) return true;
+    return false;
+}
 context *coll_wrap(store *coll, context *child)
 {
     context *c = new context();
@@ -568,8 +588,9 @@ context *coll_wrap(store *coll, context *child)
     store_addref(coll);
     return c;
 }
-context *enum_next(store *s, ctype t, context *prev)
+context *enum_next(store *s, ctype t, context *prev, bool include_archived)
 {
+    bool show_archived = include_archived || (s->flags & 0x200 /* CERT_STORE_ENUM_ARCHIVED_FLAG */) != 0;
     if (s->kind != SK_COLLECTION) {
         tt::ScopedLock l(s->lock);
         /* Windows inserts new contexts at the head (LIFO enumeration): scan s->items from highest seq down */
@@ -581,7 +602,8 @@ context *enum_next(store *s, ctype t, context *prev)
         }
         while (pos > 0) {
             context *c = s->items[--pos];
-            if (c->d->type == t) return ctx_addref(c);
+            if (c->d->type == t && (show_archived || !has_prop(c->p, 19 /* CERT_ARCHIVED_PROP_ID */)))
+                return ctx_addref(c);
         }
         return nullptr;
     }
@@ -595,7 +617,7 @@ context *enum_next(store *s, ctype t, context *prev)
     }
     context *found = nullptr;
     for (; i < sibs.size() && !found; i++) {
-        found = enum_next(sibs[i].s, t, child_prev);
+        found = enum_next(sibs[i].s, t, child_prev, show_archived);
         child_prev = nullptr;
     }
     for (auto &x : sibs) store_release(x.s);
@@ -1911,7 +1933,7 @@ BOOL get_prop(context *c0, DWORD id, void *out, DWORD *len)
     if (!find_prop(p, id, v)) {
         DWORD cerr = E_NOT_FOUND;
         if (!computed_prop(c, id, v, &cerr)) return fail_prop(cerr);
-        if (id != 20) set_prop_raw(p, id, v.data(), v.size());   /* cached like Windows */
+        set_prop_raw(p, id, v.data(), v.size());   /* cached like Windows */
     }
     return put_bytes(v.data(), v.size(), out, len);
 }
@@ -1999,12 +2021,20 @@ DWORD enum_props(context *c, DWORD prev)
     std::vector<DWORD> ids;
     {
         tt::ScopedLock l(p->lock);
-        for (auto &x : p->list) ids.push_back(x.id);
-        if (p->has_key_ctx) { ids.push_back(5); ids.push_back(p->key_ncrypt ? 78 : 1); }
+        /* Windows keeps properties in LIFO (newest-first) order */
+        for (auto it = p->list.rbegin(); it != p->list.rend(); ++it) ids.push_back(it->id);
+        if (p->has_key_ctx) {
+            auto add_unique = [&](DWORD id) {
+                for (DWORD x : ids) if (x == id) return;
+                ids.push_back(id);
+            };
+            add_unique(5);
+            add_unique(p->key_ncrypt ? 78 : 1);
+        }
     }
-    std::sort(ids.begin(), ids.end());
-    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
-    for (DWORD id : ids) if (id > prev) return id;
+    if (!prev) return ids.empty() ? 0 : ids[0];
+    for (size_t i = 0; i + 1 < ids.size(); i++)
+        if (ids[i] == prev) return ids[i + 1];
     return 0;
 }
 }

@@ -420,6 +420,27 @@ extern "C" int tt_crt_wsopen(const WCHAR *path, int oflags, int shflags, int pmo
     }
     HANDLE h = KCALL(CreateFileW, path, access, sharing, &sa, creation, attrib, (HANDLE)nullptr);
     if (h == INVALID_H) { set_errno_last(); return errno; }
+    wx |= type_flags(h);
+    /* Text-mode O_RDWR disk files: Windows UCRT strips trailing Ctrl-Z (0x1A); seeking -1 from EOF on an
+     * empty file hits ERROR_NEGATIVE_SEEK -> EINVAL (22), which UCRT ignores without restoring errno.
+     * Runs before BOM write so w+,ccs=UTF-8 on a fresh empty file leaves EINVAL too (Win11 26100). */
+    if ((wx & WX_TEXT) && !(wx & (WX_TTY | WX_PIPE)) && (oflags & 3) == O_RDWR_ && !(oflags & (O_U16TEXT_ | O_WTEXT_))) {
+        int64_t pos = 0;
+        if (!KCALL(SetFilePointerEx, h, (int64_t)-1, &pos, (DWORD)2 /* FILE_END */)) {
+            if (GetLastError_p()() == 131 /* ERROR_NEGATIVE_SEEK */) set_errno_dos(131);
+        } else {
+            if (!unicode) {
+                char ch = 0;
+                DWORD nr = 0;
+                if (KCALL(ReadFile, h, &ch, 1, &nr, nullptr) && nr == 1 && ch == 0x1A) {
+                    int64_t p2 = 0;
+                    if (KCALL(SetFilePointerEx, h, pos, &p2, (DWORD)0 /* FILE_BEGIN */)) KCALL(SetEndOfFile, h);
+                }
+            }
+            int64_t p0 = 0;
+            KCALL(SetFilePointerEx, h, (int64_t)0, &p0, (DWORD)0 /* FILE_BEGIN */);
+        }
+    }
     if (unicode) {
         int64_t size = 0;
         if ((access & 0x40000000) && (creation == 3 || creation == 4)) KCALL(GetFileSizeEx, h, &size);
@@ -434,24 +455,6 @@ extern "C" int tt_crt_wsopen(const WCHAR *path, int oflags, int shflags, int pmo
             }
             if (!u8) oflags |= O_U16TEXT_;
         } else if (access & 0x80000000) oflags = check_bom(h, oflags, true);
-    }
-    wx |= type_flags(h);
-    /* Text-mode O_RDWR disk files: Windows UCRT strips trailing Ctrl-Z (0x1A); seeking -1 from EOF on an
-     * empty file hits ERROR_NEGATIVE_SEEK -> EINVAL (22), which UCRT ignores without restoring errno. */
-    if ((wx & WX_TEXT) && !(wx & (WX_TTY | WX_PIPE)) && (oflags & 3) == O_RDWR_ && !unicode) {
-        int64_t pos = 0;
-        if (!KCALL(SetFilePointerEx, h, (int64_t)-1, &pos, (DWORD)2 /* FILE_END */)) {
-            if (GetLastError_p()() == 131 /* ERROR_NEGATIVE_SEEK */) set_errno_dos(131);
-        } else {
-            char ch = 0;
-            DWORD nr = 0;
-            if (KCALL(ReadFile, h, &ch, 1, &nr, nullptr) && nr == 1 && ch == 0x1A) {
-                int64_t p2 = 0;
-                if (KCALL(SetFilePointerEx, h, pos, &p2, (DWORD)0 /* FILE_BEGIN */)) KCALL(SetEndOfFile, h);
-            }
-            int64_t p0 = 0;
-            KCALL(SetFilePointerEx, h, (int64_t)0, &p0, (DWORD)0 /* FILE_BEGIN */);
-        }
     }
     *fd = alloc_fd(h, wx);
     if (*fd == -1) { int e = errno; KCALL(CloseHandle, h); errno = e; return e; }
@@ -1418,7 +1421,8 @@ static CDECL int tt__filbuf(void *fp)
         if (r != 1) { f.flag() |= r == 0 ? f.fl_eof() : f.fl_err(); return EOF_; }
         return c;
     }
-    f.cnt() = tt__read(f.file(), f.base(), (unsigned)f.bufsiz());
+    unsigned rsz = (f.flag() & f.fl_nbf()) && get_textmode(fdinfo(f)) == TM_ANSI ? 1u : (unsigned)f.bufsiz();
+    f.cnt() = tt__read(f.file(), f.base(), rsz);
     if (f.cnt() <= 0) { f.flag() |= f.cnt() == 0 ? f.fl_eof() : f.fl_err(); f.cnt() = 0; return EOF_; }
     f.cnt()--;
     f.ptr() = f.base() + 1;
@@ -1553,7 +1557,7 @@ static CDECL int tt__ungetc_nolock(int c, void *fp)
 {
     if (!fp) return fail_pmt(EINVAL_);
     FView f(fp);
-    if (c == EOF_ || !((f.flag() & f.fl_read()) || ((f.flag() & f.fl_rw()) && !(f.flag() & f.fl_wrt())))) return EOF_;
+    if (c == EOF_ || !((f.flag() & f.fl_read()) || (!f.u && (f.flag() & f.fl_rw()) && !(f.flag() & f.fl_wrt())))) return EOF_;
     if ((!buffered(f) && alloc_buffer(f)) || (!f.cnt() && f.ptr() == f.base())) f.ptr()++;
     if (f.ptr() > f.base()) {
         f.ptr()--;
@@ -1910,7 +1914,10 @@ static CDECL int64_t tt__ftelli64_nolock(void *fp)
     FView f(fp);
     int64_t pos = tt__telli64(f.file());
     if (pos == -1) return -1;
-    if (!(f.flag() & (f.fl_mybuf() | f.fl_userbuf()))) return pos;
+    if (!(f.flag() & (f.fl_mybuf() | f.fl_userbuf()))) {
+        if ((f.flag() & f.fl_read()) && f.cnt() > 0) pos -= f.cnt();
+        return pos;
+    }
     ioinfo *fi = fdinfo(f);
     bool text = fi->wxflag & WX_TEXT;
     textmode tm = text ? get_textmode(fi) : TM_ANSI;
@@ -1924,14 +1931,17 @@ static CDECL int64_t tt__ftelli64_nolock(void *fp)
     } else if (!f.cnt()) {
     } else if (tm == TM_UTF8) {
         return utf8_read_pos(f, pos);
-    } else if (tt__lseeki64(f.file(), 0, 2) == pos) {
+    } else if (!text) {
         pos -= f.cnt();
-        if (text) for (int k = 0; k + step <= f.cnt(); k += step) if (is_nl(f.ptr() + k)) pos -= step;
     } else {
-        if (tt__lseeki64(f.file(), pos, 0) != pos) return -1;
-        pos -= f.bufsiz();
-        pos += f.ptr() - f.base();
-        if (text) {
+        int64_t end = tt__lseeki64(f.file(), 0, 2);
+        if (end != pos && tt__lseeki64(f.file(), pos, 0) != pos) return -1;
+        if (end <= pos) {
+            pos -= f.cnt();
+            for (int k = 0; k + step <= f.cnt(); k += step) if (is_nl(f.ptr() + k)) pos -= step;
+        } else {
+            pos -= f.bufsiz();
+            pos += f.ptr() - f.base();
             if (fdinfo(f)->wxflag & WX_READNL) pos -= step;
             for (char *p = f.base(); p + step <= f.ptr(); p += step) if (is_nl(p)) pos += step;
         }
@@ -2005,6 +2015,7 @@ static CDECL int tt_setvbuf(void *fp, char *buf, int mode, size_t size)
     FView f(fp);
     FLock l(fp);
     flush_buffer(f);
+    if (f.flag() & f.fl_rw()) f.flag() &= ~(f.fl_read() | f.fl_wrt());
     if (f.flag() & f.fl_mybuf()) free(f.base());
     f.flag() &= ~(f.fl_nbf() | f.fl_mybuf() | f.fl_userbuf());
     f.cnt() = 0;

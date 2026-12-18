@@ -408,8 +408,8 @@ struct QueryAssociations final : tt::Com<QueryAssociations, IQueryAssociations_>
         case STR_INFOTIP: if (!find_str("InfoTip", r)) hr = E_NO_ASSOC; break;
         case STR_QUICKTIP: if (!find_str("QuickTip", r)) hr = E_NO_ASSOC; break;
         case STR_TILEINFO: if (!find_str("TileInfo", r)) hr = E_NO_ASSOC; break;
-        /* a registered type without the value: ERROR_FILE_NOT_FOUND (Win11 26100: txtfile) */
-        case STR_CONTENTTYPE: if (!str_value(source, "Content Type", r)) hr = named ? E_NOT_FOUND_FILE : E_NO_ASSOC; break;
+        /* a registered ProgID without the value: ERROR_FILE_NOT_FOUND (Win11 26100: txtfile); an extension (e.g. .bat): E_NO_ASSOC */
+        case STR_CONTENTTYPE: if (!str_value(source, "Content Type", r)) hr = (named && ext.empty()) ? E_NOT_FOUND_FILE : E_NO_ASSOC; break;
         case STR_DEFAULTICON:
             if (!str_value_at(progid, "DefaultIcon", nullptr, r) && !(source != progid && str_value_at(source, "DefaultIcon", nullptr, r))) hr = E_NO_ASSOC;
             break;

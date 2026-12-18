@@ -2829,30 +2829,15 @@ class UriBuilderObj final : public tt::Com<UriBuilderObj, IUriBuilder_> {
                     uri->GetScheme(&sid);
                     bool explicit_p = true;
                     if (default_port_for_scheme(sid, &def_p) && p == def_p) {
-                        std::u16string raw;
+                        std::u16string auth;
                         explicit_p = false;
-                        if (iuri_get_str(uri, Uri_PROPERTY_RAW_URI_, raw)) {
-                            size_t a0 = 0;
-                            size_t colon = raw.find(':');
-                            if (colon != std::u16string::npos) {
-                                if (colon + 2 < raw.size() &&
-                                    (raw[colon + 1] == '/' || raw[colon + 1] == '\\') &&
-                                    (raw[colon + 2] == '/' || raw[colon + 2] == '\\')) {
-                                    a0 = colon + 3;
-                                } else {
-                                    a0 = std::u16string::npos;
-                                }
-                            }
-                            if (a0 != std::u16string::npos) {
-                                size_t a1 = raw.find_first_of(u"/?#\\", a0);
-                                std::u16string auth = raw.substr(a0, a1 == std::u16string::npos ? std::u16string::npos : a1 - a0);
-                                size_t at = auth.rfind('@');
-                                std::u16string hp = (at != std::u16string::npos) ? auth.substr(at + 1) : auth;
-                                size_t rb = hp.rfind(']');
-                                size_t col = hp.rfind(':');
-                                if (col != std::u16string::npos && (rb == std::u16string::npos || col > rb))
-                                    explicit_p = true;
-                            }
+                        if (iuri_get_str(uri, Uri_PROPERTY_AUTHORITY_, auth)) {
+                            size_t at = auth.rfind('@');
+                            std::u16string hp = (at != std::u16string::npos) ? auth.substr(at + 1) : auth;
+                            size_t rb = hp.rfind(']');
+                            size_t col = hp.rfind(':');
+                            if (col != std::u16string::npos && (rb == std::u16string::npos || col > rb))
+                                explicit_p = true;
                         }
                     }
                     f.port = p;
@@ -3209,9 +3194,8 @@ public:
 
     HRESULT WINAPI RemoveProperties(DWORD dwPropertyMask) override
     {
-        if (dwPropertyMask & ~0x000177FAu) return E_INVALIDARG_;
+        if (dwPropertyMask & ~0x000167E0u) return E_INVALIDARG_;
         pthread_mutex_lock(&lock_);
-        if (dwPropertyMask & (1u << Uri_PROPERTY_SCHEME_NAME_)) { has_scheme_ = false; scheme_.clear(); modified_ = true; }
         if (dwPropertyMask & (1u << Uri_PROPERTY_HOST_)) { has_host_ = false; host_.clear(); modified_ = true; }
         if (dwPropertyMask & (1u << Uri_PROPERTY_PORT_)) { has_port_ = false; has_port_val_ = FALSE; port_ = 0; modified_ = true; }
         if (dwPropertyMask & ((1u << Uri_PROPERTY_USER_NAME_) | (1u << Uri_PROPERTY_USER_INFO_))) { has_user_ = false; user_.clear(); modified_ = true; }
@@ -6695,6 +6679,12 @@ static WINAPI HRESULT parse_iuri(IUri_ *pIUri, DWORD ParseAction, DWORD dwFlags,
     switch (ParseAction) {
     case 1: /* PARSE_CANONICALIZE */
         if (!iuri_get_str(pIUri, Uri_PROPERTY_ABSOLUTE_URI_, out)) iuri_get_str(pIUri, Uri_PROPERTY_DISPLAY_URI_, out);
+        if (!(dwFlags & URL_DONT_SIMPLIFY_) && !out.empty()) {
+            ParsedUri pu;
+            if (parse_uri(out, Uri_CREATE_CANONICALIZE_, pu) == S_OK &&
+                pu.has(Uri_PROPERTY_ABSOLUTE_URI_) && !pu.str[Uri_PROPERTY_ABSOLUTE_URI_].empty())
+                out = std::move(pu.str[Uri_PROPERTY_ABSOLUTE_URI_]);
+        }
         if (dwFlags & URL_UNESCAPE_) out = percent_decode_str(out, !(dwFlags & URL_DONT_ESCAPE_EXTRA_INFO_));
         if (dwFlags & URL_ESCAPE_UNSAFE_) out = percent_encode_str(out, false, !(dwFlags & URL_DONT_ESCAPE_EXTRA_INFO_));
         else if (dwFlags & URL_ESCAPE_SPACES_ONLY_) out = percent_encode_str(out, true, !(dwFlags & URL_DONT_ESCAPE_EXTRA_INFO_));
@@ -6722,18 +6712,15 @@ static WINAPI HRESULT parse_iuri(IUri_ *pIUri, DWORD ParseAction, DWORD dwFlags,
         if ((sid != URL_SCHEME_HTTP_ && sid != URL_SCHEME_HTTPS_ && sid != URL_SCHEME_FTP_ && sid != URL_SCHEME_GOPHER_) ||
             !iuri_get_str(pIUri, Uri_PROPERTY_SCHEME_NAME_, scheme) || !iuri_get_str(pIUri, Uri_PROPERTY_AUTHORITY_, auth))
             return E_FAIL_;
-        out = scheme + u"://" + auth;
+        out = scheme + u"://" + auth + u"/";
         break;
     }
     case 5: /* PARSE_DOCUMENT */ {
-        BSTR b = nullptr;
-        if (pIUri->GetPropertyBSTR(Uri_PROPERTY_DISPLAY_URI_, &b, Uri_DISPLAY_NO_FRAGMENT_) == S_OK && b) {
-            out.assign((const char16_t *)b, tt_SysStringLen(b));
-            tt_SysFreeString(b);
-        } else {
-            if (b) tt_SysFreeString(b);
+        if (!iuri_get_str(pIUri, Uri_PROPERTY_ABSOLUTE_URI_, out) &&
+            !iuri_get_str(pIUri, Uri_PROPERTY_DISPLAY_URI_, out))
             return E_FAIL_;
-        }
+        size_t hash = out.find('#');
+        if (hash != std::u16string::npos) out.resize(hash);
         break;
     }
     case 6:  /* PARSE_ANCHOR */

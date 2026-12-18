@@ -344,7 +344,7 @@ template <class C> void fmt_float(out_buf<C> &o, const spec &sp, double v, uint6
         int bexp = (int)((bits >> 52) & 0x7ff);
         uint64_t mant = bits & 0xFFFFFFFFFFFFFull;
         int lead = bexp ? 1 : 0, e2 = bexp ? bexp - 1023 : (mant ? -1022 : 0);
-        int prec = s.prec >= 0 ? s.prec : 13;
+        int prec = s.prec >= 0 ? s.prec : (opt & O_MSVCRT_DLL) ? 6 : 13;
         if (prec < 13) {   /* round the 52-bit fraction to prec hex digits */
             int drop = (13 - prec) * 4;
             uint64_t rem = mant & ((1ull << drop) - 1), half = 1ull << (drop - 1);
@@ -688,7 +688,7 @@ template <class C> bool format(out_buf<C> &o, const C *fmt, const uint8_t *ap, u
             break;
         }
         case 'n': {
-            if (!(opt & O_MSVCRT_DLL) && !__atomic_load_n(&count_output, __ATOMIC_RELAXED)) return false;
+            if (!__atomic_load_n(&count_output, __ATOMIC_RELAXED)) return false;
             void *ptr = (void *)(uintptr_t)s.val.u;
             int64_t cnt = (int64_t)o.s.size();
             if (!ptr) return false;
@@ -866,13 +866,14 @@ template <class C> static int m_unbounded(C *buf, const C *fmt, void *loc, void 
     memcpy(buf, s.data(), s.size() * sizeof(C)); buf[s.size()] = 0;
     return (int)s.size();
 }
-/* _snwprintf: output with no room for its terminator (cut, or just fitting) sets ERANGE (Win11 26100) */
+/* _snprintf/_snwprintf: output with no room for its terminator sets ERANGE (Win11 26100);
+ * format failure (e.g. disabled %n) empties the buffer */
 template <class C> static int m_counted(C *buf, size_t n, const C *fmt, void *loc, void *args, uint64_t mode)
 {
     std::basic_string<C> s;
-    if (!run(s, fmt, args, M(), loc)) return -1;
+    if (!run(s, fmt, args, M(), loc)) { if (buf && n) buf[0] = 0; return -1; }
     int r = bounded(buf, n, s, mode);
-    if (sizeof(C) == 2 && (mode & O_LEGACY_VSPRINTF_NULL) && buf && s.size() >= n) set_errno(ERANGE_);
+    if ((mode & O_LEGACY_VSPRINTF_NULL) && buf && (sizeof(C) == 2 ? s.size() >= n : s.size() > n)) set_errno(ERANGE_);
     return r;
 }
 template <class C> static int m_secure(C *buf, size_t n, const C *fmt, void *loc, void *args, uint64_t extra)

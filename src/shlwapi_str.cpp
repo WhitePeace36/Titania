@@ -199,7 +199,6 @@ template <class C> BOOL to_int64_ex(const C *s, DWORD flags, LONGLONG *out)
 {
     if (!s) return FALSE;   /* Win11 26100: a NULL string leaves the output alone (StrToIntEx still zeroes it) */
     if (out) *out = 0;      /* ...but a parse failure zeroes it */
-    if (!out) return FALSE;
     while (*s == ' ' || *s == '\t' || *s == '\n') s++;
     bool neg = false;
     if (*s == '-' || *s == '+') { neg = *s == '-'; s++; }
@@ -208,13 +207,13 @@ template <class C> BOOL to_int64_ex(const C *s, DWORD flags, LONGLONG *out)
         if (hex(s[2]) < 0) return FALSE;   /* "0x" without a hex digit (not "0" and a stray 'x') */
         ULONGLONG v = 0;
         for (s += 2; hex(*s) >= 0; s++) v = v << 4 | (ULONGLONG)hex(*s);
-        *out = (LONGLONG)v;
+        if (out) *out = (LONGLONG)v;
         return TRUE;
     }
     if (*s < '0' || *s > '9') return FALSE;
     ULONGLONG v = 0;
     for (; *s >= '0' && *s <= '9'; s++) v = v * 10 + (ULONGLONG)(*s - '0');
-    *out = neg ? -(LONGLONG)v : (LONGLONG)v;
+    if (out) *out = neg ? -(LONGLONG)v : (LONGLONG)v;
     return TRUE;
 }
 template <class C> BOOL to_int_ex(const C *s, DWORD flags, int *out)

@@ -247,6 +247,7 @@ void *tt_loader::module_base_by_name(const char *name, bool *redirected)
         if (strncmp(m->name, want, wl)) continue;
         if (m->name[wl] && (!wl || strcmp(m->name + wl, ".dll"))) continue;
         if (tt_module_ldr_flags(m) & LDRP_REDIRECTED) { *redirected = true; continue; }   /* as find_live_module_by_name_locked */
+        if (m->builtin && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0) continue;
         if (!module_dying(m)) return m->base;
         if (!dying) dying = m->base;
     }

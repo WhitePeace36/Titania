@@ -91,8 +91,8 @@ int scan(Src &in, const C *fmt, args_cursor &ap, bool wide_fn, uint64_t opt)
 {
     int assigned = 0, conversions = 0;
     bool secure = opt & SCANF_SECURECRT, legacy = !wide_fn || (opt & SCANF_LEGACY_WIDE);
-    /* msvcrt.dll's swscanf: input that held only whitespace is 0, not WEOF */
-    auto at_eof_failure = [&]() { return conversions == 0 && assigned == 0 ? ((opt & SCANF_MSVCRT) && wide_fn && in.pos > 1 ? 0 : EOF_) : assigned; };
+    /* msvcrt.dll's swscanf: empty or whitespace-only input is 0, not WEOF (Win11 26100) */
+    auto at_eof_failure = [&]() { return conversions == 0 && assigned == 0 ? ((opt & SCANF_MSVCRT) && wide_fn ? 0 : EOF_) : assigned; };
     auto uch = [](C ch) { return (int)(unsigned)(typename std::make_unsigned<C>::type)ch; };   /* bug: format bytes >= 0x80 were negative */
     for (const C *f = fmt; *f; f++) {
         if (is_space(*f)) {                                  /* whitespace matches any amount */

@@ -3473,3 +3473,19 @@ src/wldap32.cpp           ^(wldap32|p2_sec_439|wave_1138_sweep94_ws_odbc_ldap_av
 src/wic_codecs.cpp        ^(wic|wic_conf_603|wave_1138_sweep94_ws_odbc_ldap_avi_wic)\b
 src/wic_meta.cpp          ^(wic|wic_conf_603|wave_1138_sweep94_ws_odbc_ldap_avi_wic)\b
 src/avifil32.cpp          ^(mfwriter|wave_855|wave_865|wave_1138_sweep94_ws_odbc_ldap_avi_wic)\b
+# wave_1134: Wave #16 sweep92 Win11 26100 parity (crt_stdio_fmt, k32_actctx_ldr, crypt_cert_store, sh_assoc_uri)
+tests/wave_1134_sweep92_crt_actctx_crypt_sh.c ^wave_1134_sweep92_crt_actctx_crypt_sh\b
+src/msvcrt_printf.cpp     ^(crt|crtconf|crtext|wave_1134_sweep92_crt_actctx_crypt_sh)\b
+src/msvcrt_scanf.cpp      ^(crt|crtconf|crtext|wave_1134_sweep92_crt_actctx_crypt_sh)\b
+src/msvcrt_io.cpp         ^(crt|crtconf|crtext|wave_1134_sweep92_crt_actctx_crypt_sh)\b
+src/actctx.cpp            ^(sxs|k32conf_584|followups_589|compat|wave_906|wave_1134_sweep92_crt_actctx_crypt_sh)\b
+src/loader.cpp            ^(unload|loader_reentrant|dllpath|wave_1134_sweep92_crt_actctx_crypt_sh)\b
+src/loader_api.cpp        ^(unload|loader_reentrant|dllpath|wave_1134_sweep92_crt_actctx_crypt_sh)\b
+src/kernel32_ext.cpp      ^(kernelext|dllpath|wave_1134_sweep92_crt_actctx_crypt_sh)\b
+src/crypt32.cpp           ^(crypt32|wave_1134_sweep92_crt_actctx_crypt_sh)\b
+src/crypt_msg.cpp         ^(crypt32|authenticode|wave_1134_sweep92_crt_actctx_crypt_sh)\b
+src/crypt_asn1.cpp        ^(crypt32|msasn1|wave_1134_sweep92_crt_actctx_crypt_sh)\b
+src/shlwapi_str.cpp       ^(shlwapi|wave_1024_sweep75_76|wave_1134_sweep92_crt_actctx_crypt_sh)\b
+src/shlwapi_url.cpp       ^(shlwapi|wave_1134_sweep92_crt_actctx_crypt_sh)\b
+src/shlwapi_assoc.cpp     ^(shlwapi|wave_1030_sweep80_msxml|wave_1134_sweep92_crt_actctx_crypt_sh)\b
+src/urlmon.cpp            ^(urlmon|wave_907|wave_1040_sweep81_82|wave_1134_sweep92_crt_actctx_crypt_sh)\b

@@ -74,7 +74,7 @@ static HMODULE load_datafile(LPCSTR name, DWORD flags)
     if (bare) {
         tt::ScopedLock l(tt_loader_lock);   /* refcount changes are made under the loader lock */
         tt_module *loaded = find_live_module_by_name_locked(name);
-        if (loaded && (!loaded->builtin || nt_headers(loaded->base)->OptionalHeader.DataDirectory[2].Size /* a builtin without resources: the file's */)) { loaded->refcount++; tt_module_sync_loadcount(loaded); return loaded->base; }   /* already mapped as an image */
+        if (loaded && loaded->refcount > 0 && (!loaded->builtin || nt_headers(loaded->base)->OptionalHeader.DataDirectory[2].Size /* a builtin without resources: the file's */)) { loaded->refcount++; tt_module_sync_loadcount(loaded); return loaded->base; }   /* already mapped as an image */
     }
     char *path = tt_win_to_unix(name);
     if (bare && (!path || access(path, R_OK) != 0)) {
@@ -94,9 +94,17 @@ static HMODULE load_datafile(LPCSTR name, DWORD flags)
         if (ok) { free(path); path = strdup(found); }
     }
     if (!path) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return NULL; }
-    if (char *rp = realpath(path, NULL)) {
+    {
+        bool sys = in_system_dir(path);
+        char *rp = realpath(path, NULL);
         tt::ScopedLock l(tt_loader_lock);
-        tt_module *loaded = module_by_file(rp);
+        tt_module *loaded = rp ? module_by_file(rp) : NULL;
+        if (!loaded && sys && (!rp || tt_builtin_stub_file(rp))) {
+            char bn[128];
+            base_name_lower(name, bn, sizeof bn, false);
+            tt_module *b = find_live_module_by_name_locked(bn);
+            if (b && b->builtin && b->refcount > 0 && nt_headers(b->base)->OptionalHeader.DataDirectory[2].Size) loaded = b;
+        }
         free(rp);
         if (loaded) { loaded->refcount++; tt_module_sync_loadcount(loaded); free(path); return loaded->base; }   /* this file, mapped as an image */
     }
@@ -510,7 +518,7 @@ BOOL tt_free_library(HMODULE h)
 {
     pthread_mutex_lock(&tt_loader_lock);
     tt_module *m = tt::find_module_by_addr_locked(h);
-    if (!m || m->base != (uint8_t *)h) { pthread_mutex_unlock(&tt_loader_lock); tt_set_last_error(ERROR_MOD_NOT_FOUND); return FALSE; }
+    if (!m || m->base != (uint8_t *)h || (m->builtin && m->refcount <= 0)) { pthread_mutex_unlock(&tt_loader_lock); tt_set_last_error(ERROR_MOD_NOT_FOUND); return FALSE; }
     release_and_collect(m);
     pthread_mutex_unlock(&tt_loader_lock);
     return TRUE;
@@ -541,6 +549,19 @@ static void *module_base_by_path(const char *name)
     if (!up) return NULL;
     bool sys = in_system_dir(up);
     char *rp = realpath(up, NULL);
+    /* Relative subpath like "System32\kernel32.dll": Windows LdrGetDllHandle searches WindowsDir too (Win11 26100). */
+    if (!sys && !rp && name[0] != '\\' && name[0] != '/' && !strchr(name, ':')) {
+        char win_cand[512];
+        if (snprintf(win_cand, sizeof win_cand, "C:\\windows\\%s", name) < (int)sizeof win_cand) {
+            char *wp = dll_unix_path(win_cand);
+            if (wp) {
+                bool wsys = in_system_dir(wp);
+                char *wrp = realpath(wp, NULL);
+                if (wsys || wrp) { free(up); up = wp; sys = wsys; rp = wrp; }
+                else free(wp);
+            }
+        }
+    }
     free(up);
     if (rp && sys && tt_builtin_stub_file(rp)) { free(rp); rp = NULL; }
     char bn[128], lname[64];
@@ -566,7 +587,7 @@ static void *module_base_by_path(const char *name)
         }
         if (!b && sys) {
             TT_FOR_EACH_MODULE(m) {
-                if (!m->builtin) continue;
+                if (!m->builtin || __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0) continue;
                 base_name_lower(m->name, have, sizeof have, true);
                 if (!strcmp(have, lname)) { b = m->base; break; }
             }
@@ -694,11 +715,11 @@ static BOOL module_handle_ex(DWORD flags, const void *name, bool wide, HMODULE *
     if (h && (flags & 3) == 2 /* UNCHANGED_REFCOUNT */) {
         tt::ModListRead rd;
         tt_module *m = tt::find_module_by_addr_locked(h);
-        if (!m || m->base != (uint8_t *)h) h = NULL;
+        if (!m || m->base != (uint8_t *)h || (m->builtin && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0)) h = NULL;
     } else if (h) {
         tt::ScopedLock l(tt_loader_lock);
         tt_module *m = tt::find_module_by_addr_locked(h);
-        if (m && m->base == (uint8_t *)h && !module_dying(m)) {
+        if (m && m->base == (uint8_t *)h && !module_dying(m) && !(m->builtin && m->refcount <= 0)) {
             if (flags & 1 /* PIN */) m->pinned = true;
             else m->refcount++;
             tt_module_sync_loadcount(m);
@@ -1372,11 +1393,13 @@ static WINAPI void *tt_ResolveDelayLoadedAPI(void *base, const delay_desc *d, de
 
 static WINAPI DWORD tt_GetModuleFileNameW(HMODULE h, LPWSTR buf, DWORD size)
 {
+    /* Win11 26100: zero buffer length fails with ERROR_INSUFFICIENT_BUFFER before validating hModule */
+    if (!size) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
     /* the path is copied inside a module list read section (FreeLibrary on another thread frees it),
      * the caller's buffer is written outside it (a fault there raises an exception) */
     WCHAR *path = NULL;
     auto copy_win_path = [&](tt_module *m) {
-        if (m && m->win_path) {
+        if (m && m->win_path && !(m->builtin && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0)) {
             size_t l = (tt_wcslen(m->win_path) + 1) * sizeof(WCHAR);
             if ((path = (WCHAR *)malloc(l))) memcpy(path, m->win_path, l);
         }
@@ -1386,8 +1409,7 @@ static WINAPI DWORD tt_GetModuleFileNameW(HMODULE h, LPWSTR buf, DWORD size)
     if (!path) { tt_set_last_error(ERROR_MOD_NOT_FOUND); return 0; }
     size_t n = tt_wcslen(path);
     DWORD r = (DWORD)n;
-    if (!size) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); r = 0; }
-    else if (!buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); r = 0; }
+    if (!buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); r = 0; }
     else if (n >= size) { memcpy(buf, path, (size - 1) * 2); buf[size - 1] = 0; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); r = size; }
     else { memcpy(buf, path, (n + 1) * 2); tt_set_last_error(0); }
     free(path);

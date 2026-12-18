@@ -102,9 +102,9 @@ BOOL encode_string(const BYTE *d, DWORD n, DWORD flags, std::string &o)
 {
     DWORD type = flags & 0xffff;
     bool nocrlf = (flags & 0x40000000) != 0, nocr = (flags & 0x80000000) != 0;
-    const char *eol = nocr ? "\n" : (nocrlf ? "" : "\r\n");
+    const char *eol = nocrlf ? "" : (nocr ? "\n" : "\r\n");
     bool wrap = !nocrlf;
-    bool eol_end = nocr || !nocrlf;
+    bool eol_end = !nocrlf;
     switch (type) {
     case 0: o = std::string("-----BEGIN CERTIFICATE-----") + eol + to_base64(d, n, wrap, !nocr, eol_end) + "-----END CERTIFICATE-----" + eol; break;
     case 1: o = to_base64(d, n, wrap, !nocr, eol_end); break;
@@ -127,14 +127,13 @@ BOOL encode_string(const BYTE *d, DWORD n, DWORD flags, std::string &o)
                 else o += " ";
             }
         }
-        if (nocr) o += '\n';
-        else if (!nocrlf) o += "\r\n";
+        if (!nocrlf) o += eol;
         break;
     }
     case 5: case 0xa: case 0xb: {
         bool has_addr = (type == 0xa || type == 0xb);
         bool has_ascii = (type == 5 || type == 0xb);
-        const char *leol = nocr ? "\n" : (nocrlf ? "" : "\r\n");
+        const char *leol = eol;
         char b[16];
         for (size_t row = 0; row < n; row += 16) {
             DWORD cnt = (DWORD)std::min<size_t>(16u, (size_t)n - row);
@@ -392,6 +391,12 @@ static BOOL string_to_binary(const std::string &s, bool wide, DWORD flags, BYTE 
     if (!ok) { if (!out) *cb = 0; tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }   /* size query zeroes *pcb (Win11 26100) */
     if (!out) {
         *cb = (DWORD)v.size();
+        if (skip) *skip = skip_pos;
+        if (used) *used = resolved;
+        return TRUE;
+    }
+    if (type == 2 && *cb < v.size()) {
+        if (*cb) memcpy(out, v.data(), *cb);
         if (skip) *skip = skip_pos;
         if (used) *used = resolved;
         return TRUE;
@@ -1592,11 +1597,11 @@ static WINAPI BOOL tt_CryptQueryObject(DWORD t, const void *o, DWORD ect, DWORD 
     else if (t == 2 /* CERT_QUERY_OBJECT_BLOB */ && o) {
         if (!tt_mem_readable(o, sizeof(BLOB_))) { tt_set_last_error(E_INVALIDARG_); return FALSE; }
         const BLOB_ *b = (const BLOB_ *)o;
-        if (b->cbData && (!b->pbData || !tt_mem_readable(b->pbData, b->cbData))) {
+        if (!b->cbData || !b->pbData || !tt_mem_readable(b->pbData, b->cbData)) {
             tt_set_last_error(E_INVALIDARG_);
             return FALSE;
         }
-        if (b->cbData) data.borrow(Bytes(b->pbData, b->cbData));
+        data.borrow(Bytes(b->pbData, b->cbData));
     }
     else {
         if (tt_debug) TT_TRACE("CryptQueryObject: invalid args type=%u obj=%p\n", (unsigned)t, o);

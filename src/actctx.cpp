@@ -1711,7 +1711,22 @@ static HANDLE create(const WCHAR *source, bool from_module, HMODULE mod, LPCWSTR
     }
     if (c->manifest) {   /* malformed: no context */
         xmlDocPtr d = parse_manifest(c->manifest, &c->manifest_len);
-        if (!d) {
+        bool bad_ws = false;
+        if (d) {
+            /* Windows SxS rejects multiple <windowsSettings> elements inside a single <application> element (Win11 26100). */
+            xmlNode *root = xmlDocGetRootElement(d);
+            for (xmlNode *app = root ? root->children : nullptr; app && !bad_ws; app = app->next) {
+                if (app->type != XML_ELEMENT_NODE || strcmp((const char *)app->name, "application") || !asm_ns(app)) continue;
+                int ws_cnt = 0;
+                for (xmlNode *ws = app->children; ws; ws = ws->next) {
+                    if (ws->type == XML_ELEMENT_NODE && !strcmp((const char *)ws->name, "windowsSettings") && asm_ns(ws)) {
+                        if (++ws_cnt > 1) { bad_ws = true; break; }
+                    }
+                }
+            }
+        }
+        if (!d || bad_ws) {
+            if (d) xmlFreeDoc(d);
             free(c->manifest); free(c->source); free(c);
             tt_set_last_error(14001 /* ERROR_SXS_CANT_GEN_ACTCTX */);
             return INVALID_HANDLE_VALUE;
@@ -1728,14 +1743,26 @@ static HANDLE create(const WCHAR *source, bool from_module, HMODULE mod, LPCWSTR
     tt_set_last_error(0);
     return (HANDLE)c;
 }
+template <class T> static size_t actctx_min_size(DWORD flags)
+{
+    size_t req = offsetof(T, lpSource) + sizeof(((T *)nullptr)->lpSource);
+    auto need = [&](size_t v) { if (v > req) req = v; };
+    if (flags & 0x01 /* PROCESSOR_ARCHITECTURE_VALID */) need(offsetof(T, wProcessorArchitecture) + sizeof(USHORT));
+    if (flags & 0x02 /* LANGID_VALID */)                 need(offsetof(T, wLangId) + sizeof(WORD));
+    if (flags & 0x04 /* ASSEMBLY_DIRECTORY_VALID */)     need(offsetof(T, lpAssemblyDirectory) + sizeof(void *));
+    if (flags & 0x08 /* RESOURCE_NAME_VALID */)          need(offsetof(T, lpResourceName) + sizeof(void *));
+    if (flags & 0x20 /* APPLICATION_NAME_VALID */)       need(offsetof(T, lpApplicationName) + sizeof(void *));
+    if (flags & 0x80 /* HMODULE_VALID */)                need(sizeof(T));
+    return req;
+}
 static WINAPI HANDLE tt_CreateActCtxW(const ACTCTXW_ *a)
 {
     if (!a) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     if (!tt_mem_readable(a, sizeof(ULONG))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
-    if (a->cbSize < offsetof(ACTCTXW_, lpAssemblyDirectory)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+    if (a->cbSize < offsetof(ACTCTXW_, lpSource) + sizeof(a->lpSource)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     size_t probe_sz = a->cbSize < sizeof(ACTCTXW_) ? a->cbSize : sizeof(ACTCTXW_);
     if (!tt_mem_readable(a, probe_sz)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
-    if (a->dwFlags & ~0xFFu /* ACTCTX_FLAGS_ALL */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+    if ((a->dwFlags & ~0xFFu /* ACTCTX_FLAGS_ALL */) || a->cbSize < actctx_min_size<ACTCTXW_>(a->dwFlags)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     bool mod = a->cbSize >= sizeof(ACTCTXW_) && (a->dwFlags & ACTCTX_FLAG_HMODULE_VALID);
     if (!a->lpSource && !mod) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     if (a->lpSource && !tt_safe_cwcsnlen(a->lpSource, 4096, nullptr)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
@@ -1747,10 +1774,10 @@ static WINAPI HANDLE tt_CreateActCtxA(const ACTCTXA_ *a)
 {
     if (!a) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     if (!tt_mem_readable(a, sizeof(ULONG))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
-    if (a->cbSize < offsetof(ACTCTXA_, lpAssemblyDirectory)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+    if (a->cbSize < offsetof(ACTCTXA_, lpSource) + sizeof(a->lpSource)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     size_t probe_sz = a->cbSize < sizeof(ACTCTXA_) ? a->cbSize : sizeof(ACTCTXA_);
     if (!tt_mem_readable(a, probe_sz)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
-    if (a->dwFlags & ~0xFFu /* ACTCTX_FLAGS_ALL */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+    if ((a->dwFlags & ~0xFFu /* ACTCTX_FLAGS_ALL */) || a->cbSize < actctx_min_size<ACTCTXA_>(a->dwFlags)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     bool mod = a->cbSize >= sizeof(ACTCTXA_) && (a->dwFlags & ACTCTX_FLAG_HMODULE_VALID);
     if (!a->lpSource && !mod) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     if (a->lpSource && !tt_safe_cstrnlen(a->lpSource, 4096, nullptr)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
@@ -1792,10 +1819,13 @@ static WINAPI BOOL tt_DeactivateActCtx(DWORD flags, ULONG_PTR cookie)
     if (!cookie) return TRUE;
     int i = act_depth - 1;
     while (i >= 0 && act_stack[i].cookie != cookie) i--;
-    /* Windows raises (RtlRaiseStatus, non-continuable) for a cookie not on the stack, and for one below the top
-     * unless the caller forces the early deactivation */
+    /* Win11 26100 raises STATUS_SXS_INVALID_DEACTIVATION for unknown cookies and STATUS_SXS_EARLY_DEACTIVATION
+     * for cookies below the top even with FORCE_EARLY_DEACTIVATION (continuable when forced, non-continuable else). */
     if (i < 0) { tt_RaiseException(0xC0150010 /* STATUS_SXS_INVALID_DEACTIVATION */, EXCEPTION_NONCONTINUABLE, 0, nullptr); return FALSE; }
-    if (i != act_depth - 1 && !(flags & 1)) { tt_RaiseException(0xC015000F /* STATUS_SXS_EARLY_DEACTIVATION */, EXCEPTION_NONCONTINUABLE, 0, nullptr); return FALSE; }
+    if (i != act_depth - 1) {
+        tt_RaiseException(0xC015000F /* STATUS_SXS_EARLY_DEACTIVATION */, (flags & 1) ? 0 : EXCEPTION_NONCONTINUABLE, 0, nullptr);
+        if (!(flags & 1)) return FALSE;
+    }
     while (act_depth > i) { act_depth--; ctx_release(act_stack[act_depth].ctx); }
     act_publish();
     return TRUE;
@@ -1946,7 +1976,7 @@ static WINAPI BOOL tt_QueryActCtxW(DWORD flags, HANDLE h, void *sub, ULONG cls, 
                       (is_hmod    ? QUERY_ACTCTX_FLAG_ACTCTX_IS_HMODULE : 0u) |
                       is_addr;
     if ((src_flags & (src_flags - 1)) != 0 || (use_active && h) || cls == 0 || cls > 6 || ((cls == 3 || cls == 4) && !sub) ||
-        (is_hmod && !h)) {
+        (is_hmod && !h) || ((flags & QUERY_ACTCTX_FLAG_NO_ADDREF) && (cls == 2 || cls == 3 || cls == 4))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -2186,6 +2216,10 @@ static WINAPI BOOL tt_QueryActCtxSettingsW(DWORD flags, HANDLE h, LPCWSTR ns, LP
         "http://schemas.microsoft.com/SMI/2005/WindowsSettings", "http://schemas.microsoft.com/SMI/2011/WindowsSettings",
         "http://schemas.microsoft.com/SMI/2016/WindowsSettings", "http://schemas.microsoft.com/SMI/2017/WindowsSettings",
         "http://schemas.microsoft.com/SMI/2019/WindowsSettings", "http://schemas.microsoft.com/SMI/2020/WindowsSettings" };
+    if (written) {
+        if (!tt_mem_writable(written, sizeof(*written))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+        *written = 0;
+    }
     if (flags || !name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     size_t slen = 0;
     if (ns && (!tt_safe_wcsnlen(ns, 32768, &slen) || slen >= 32768)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }

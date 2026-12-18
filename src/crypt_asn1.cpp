@@ -185,7 +185,8 @@ void d_int_le(dctx &c, const tlv &t, BLOB *out, bool unsign)
 }
 bool d_i32_value(dctx &c, const tlv &t, int32_t *out)
 {
-    if (!t.len || t.len > 4) return c.fail(E_ASN1_LARGE);
+    if (!t.len) return c.fail(E_ASN1_CORRUPT);
+    if (t.len > 4) return c.fail(E_ASN1_LARGE);
     uint32_t v = (t.v[0] & 0x80) ? ~0u : 0u;
     for (size_t i = 0; i < t.len; i++) v = (v << 8) | t.v[i];
     *out = (int32_t)v;
@@ -193,7 +194,8 @@ bool d_i32_value(dctx &c, const tlv &t, int32_t *out)
 }
 bool d_u32_value(dctx &c, const tlv &t, DWORD *out)
 {
-    if (!t.len || (t.v[0] & 0x80) || t.len > 5 || (t.len == 5 && t.v[0] != 0))
+    if (!t.len) return c.fail(E_ASN1_CORRUPT);
+    if ((t.v[0] & 0x80) || t.len > 5 || (t.len == 5 && t.v[0] != 0))
         return c.fail(E_ASN1_LARGE);
     uint32_t v = 0;
     for (size_t i = 0; i < t.len; i++) v = (v << 8) | t.v[i];
@@ -217,15 +219,28 @@ bool d_algid(dctx &c, const tlv &t, ALGID *a)
     if (!r.err && r.more()) { tlv junk; r.next(junk); }   /* whatever follows must at least be well-formed */
     return !r.err || c.fail(r.err);
 }
-void d_raw(dctx &c, const tlv &t, BLOB *b) { c.pk.blob(b, t.start, t.total); }
-void d_octets(dctx &c, const tlv &t, BLOB *b) { c.pk.blob(b, t.v, t.len); }
+void d_raw(dctx &c, const tlv &t, BLOB *b)
+{
+    if (c.flags & 1 /* CRYPT_DECODE_NOCOPY_FLAG */) { if (b) { b->cbData = (DWORD)t.total; b->pbData = t.total ? (BYTE *)t.start : nullptr; } return; }
+    c.pk.blob(b, t.start, t.total);
+}
+void d_octets(dctx &c, const tlv &t, BLOB *b)
+{
+    if (c.flags & 1 /* CRYPT_DECODE_NOCOPY_FLAG */) { if (b) { b->cbData = (DWORD)t.len; b->pbData = t.len ? (BYTE *)t.v : nullptr; } return; }
+    c.pk.blob(b, t.v, t.len);
+}
 bool d_bits(dctx &c, const tlv &t, BITBLOB *b)
 {
     if (!t.len) return c.fail(E_ASN1_CORRUPT);
     BYTE unused = t.v[0];
     if (unused > 7) return c.fail(E_ASN1_CORRUPT);
-    BYTE *p = c.pk.bytes(t.v + 1, t.len - 1);
-    if (p && t.len > 1 && unused) p[t.len - 2] &= (BYTE)(0xFF << unused);
+    BYTE *p;
+    if ((c.flags & 1 /* CRYPT_DECODE_NOCOPY_FLAG */) && (t.len <= 1 || !unused))
+        p = t.len > 1 ? (BYTE *)(t.v + 1) : nullptr;
+    else {
+        p = c.pk.bytes(t.v + 1, t.len - 1);
+        if (p && t.len > 1 && unused) p[t.len - 2] &= (BYTE)(0xFF << unused);
+    }
     if (b) { b->cbData = (DWORD)(t.len - 1); b->pbData = p; b->cUnusedBits = unused; }
     return true;
 }

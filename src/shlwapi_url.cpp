@@ -156,6 +156,7 @@ HRESULT apply_scheme(const WCHAR *url, wstr &res, DWORD flags)
 {
     wstr u = url;
     if (scheme_len(url) && !(flags & APPLY_FORCEAPPLY)) return S_FALSE;
+    if (!(flags & (APPLY_DEFAULT | APPLY_GUESSSCHEME | APPLY_GUESSFILE))) flags |= APPLY_DEFAULT;
     if (flags & APPLY_GUESSFILE && !scheme_len(url)) {
         if (u.size() >= 2 && ((u[0] >= 'a' && u[0] <= 'z') || (u[0] >= 'A' && u[0] <= 'Z')) && u[1] == ':') {
             res = L<WCHAR>("file:///");
@@ -293,7 +294,7 @@ bool needs_escape(WCHAR c, DWORD flags, int how)
 }
 void escape_into(const WCHAR *url, DWORD flags, wstr &out)
 {
-    if (flags & F_ESCAPE_SPACES_ONLY) flags &= ~(F_DONT_ESCAPE_EXTRA_INFO | F_ESCAPE_PERCENT | F_ESCAPE_SEGMENT_ONLY);
+    if (flags & F_ESCAPE_SPACES_ONLY) flags &= ~(F_ESCAPE_PERCENT | F_ESCAPE_SEGMENT_ONLY);
     else flags |= F_DONT_ESCAPE_EXTRA_INFO;
     int how = 0;
     size_t proto = 0;
@@ -738,6 +739,9 @@ void combine(const WCHAR *base_in, const WCHAR *rel, DWORD flags, wstr &pre)
             const WCHAR *h = schr(suffix + dirlen, '#');
             if (!h) h = suffix + slen(suffix);
             pre.assign(bproto, h);
+            how = C_APPEND;
+        } else if (opaque(bs)) {
+            pre = base;
             how = C_APPEND;
         } else how = (*suffix == '/' || bs == S_MK) ? C_DIR : C_SCHEME;
     } else {

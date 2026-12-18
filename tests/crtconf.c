@@ -310,7 +310,11 @@ static void test_printf(void)
     ms(b, "%*1d|%0*0d", 1, 3, 1, 2); CHECK(!strcmp(b, "          3|0000000002"));
     errno = 0;
     CHECK(ms(b, "%wZ", &(UNICODE_STRING){ 5, 8, (wchar_t *)L"wide" }) == -1 && errno == EINVAL);
+    errno = 0;
+    CHECK(ms(b, "asdf%n", &x) == -1 && errno == EINVAL && x == 0);
+    _set_printf_count_output(1);
     CHECK(ms(b, "asdf%n", &x) == 4 && x == 4);
+    _set_printf_count_output(0);
     /* the UCRT */
     CHECK(ucrt_vs(0, b, sizeof b, "%E|%.0f|%.0f", 1.23, 0.5, 2.5) && !strcmp(b, "1.230000E+00|1|3"));
     CHECK(ucrt_vs(0x20, b, sizeof b, "%.0f|%.0f", 0.5, 2.5) && !strcmp(b, "0|2"));                 /* STANDARD_ROUNDING */

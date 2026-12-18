@@ -251,8 +251,10 @@ static void actctx_frames(void)
     CHECK(rtl_off != NULL);
     if (rtl_off && !(code2 = setjmp(cs_jmp))) rtl_off(0, c1);
     CHECK((DWORD)code2 == 0xC015000F && teb_act_stack()->active == f2);
+    if (!(code2 = setjmp(cs_jmp))) DeactivateActCtx(DEACTIVATE_ACTCTX_FLAG_FORCE_EARLY_DEACTIVATION, c1);
+    CHECK((DWORD)code2 == 0xC015000F && !(cs_flags & EXCEPTION_NONCONTINUABLE) && teb_act_stack()->active == f2);
     RemoveVectoredExceptionHandler(veh);
-    CHECK(DeactivateActCtx(DEACTIVATE_ACTCTX_FLAG_FORCE_EARLY_DEACTIVATION, c1) && !teb_act_stack()->active);
+    CHECK(DeactivateActCtx(0, c2) && DeactivateActCtx(0, c1) && !teb_act_stack()->active);
     CHECK(ActivateActCtx(h, &c1) && DeactivateActCtx(DEACTIVATE_ACTCTX_FLAG_FORCE_EARLY_DEACTIVATION, c1) && !teb_act_stack()->active);
     CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(th, &code) && code == 1);
     CloseHandle(th);

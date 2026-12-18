@@ -413,8 +413,8 @@ static WINAPI DWORD tt_SearchPathW(const WCHAR *path, const WCHAR *file, const W
         tt_set_last_error(err);   /* (not that of a directory searched before) */
         return gfpn ? gfpn(cand, len, buf, part) : 0;
     };
-    bool qualified = false;
-    for (size_t i = 0; i < fl; i++) if (file[i] == '\\' || file[i] == '/' || file[i] == ':') qualified = true;
+    /* Only rooted or drive-qualified names skip lpPath; relative subpaths like "drivers\etc\hosts" join with lpPath (Win11 26100). */
+    bool qualified = file[0] == '\\' || file[0] == '/' || (fl >= 2 && file[1] == ':');
     if (qualified) { DWORD r = try_one(NULL, 0); return r ? r : set_error_ret(ERROR_FILE_NOT_FOUND, 0); }
     auto try_list = [&](const WCHAR *list) -> DWORD {
         for (const WCHAR *p = list; p && *p;) {
