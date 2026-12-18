@@ -38,6 +38,7 @@ constexpr DWORD ND_ERR_INVALID_FLAGS = 1004;
 constexpr DWORD ND_ERR_INVALID_USER_BUFFER = 1784;
 constexpr DWORD ND_ERR_WRONG_INF_STYLE = 0xE0000100u;
 constexpr DWORD ND_ERR_NO_SUCH_DEVINST = 0xE000020Bu;
+constexpr DWORD ND_ERR_IN_WOW64 = 0xE0000235u;
 
 constexpr DWORD ND_INSTALLFLAG_BITS = 0x00000007u;   /* FORCE | READONLY | NONINTERACTIVE */
 constexpr DWORD ND_DIIRFLAG_VALID = 0x0000003Fu;     /* INF_ALREADY_COPIED | FORCE_INF | HW_USING_THE_INF | HOTPATCH | NOBACKUP | PRE_INSTALL */
@@ -278,6 +279,11 @@ WINAPI BOOL tt_UpdateDriverForPlugAndPlayDevicesW(HWND parent, const WCHAR *hard
                                                    const WCHAR *inf_path, DWORD flags, BOOL *reboot)
 {
     (void)parent;
+#if !defined(__x86_64__)
+    (void)hardware_id; (void)inf_path; (void)flags; (void)reboot;
+    tt_set_last_error(ND_ERR_IN_WOW64);
+    return FALSE;
+#endif
     if (!validate_reboot_bool(reboot)) return FALSE;
     ustr hwid, inf;
     if (!probe_wstr(hardware_id, hwid) || hwid.empty() ||
@@ -301,6 +307,11 @@ WINAPI BOOL tt_UpdateDriverForPlugAndPlayDevicesW(HWND parent, const WCHAR *hard
 WINAPI BOOL tt_UpdateDriverForPlugAndPlayDevicesA(HWND parent, const char *hardware_id,
                                                    const char *inf_path, DWORD flags, BOOL *reboot)
 {
+#if !defined(__x86_64__)
+    (void)parent; (void)hardware_id; (void)inf_path; (void)flags; (void)reboot;
+    tt_set_last_error(ND_ERR_IN_WOW64);
+    return FALSE;
+#endif
     if (!validate_reboot_bool(reboot)) return FALSE;
     std::string ha, ia;
     if (!probe_astr(hardware_id, ha) || ha.empty() ||

@@ -869,7 +869,8 @@ static void test_dnsapi(void)
         CHECK(fnQCfg(DnsConfigHostName_A, 0, NULL, NULL, hosta, &l1) == NO_ERROR && hosta[0] != 0);
         CHECK(fnQCfg(DnsConfigHostName_UTF8, 0, NULL, NULL, hostu, &l2) == NO_ERROR && strcmp(hosta, hostu) == 0);
         CHECK(fnQCfg(DnsConfigFullHostName_A, 0, NULL, NULL, fulla, &l3) == NO_ERROR && strncmp(fulla, hosta, strlen(hosta)) == 0);
-        CHECK(fnQCfg(DnsConfigPrimaryDomainName_A, 0, NULL, NULL, doma, &l4) == NO_ERROR);
+        /* Win11 26100 (sweep104 fuzz.s104_p3_net_sec.009): workgroup with empty primary DNS suffix returns ERROR_OUTOFMEMORY (14) + len 0 */
+        CHECK(fnQCfg(DnsConfigPrimaryDomainName_A, 0, NULL, NULL, doma, &l4) == ERROR_OUTOFMEMORY && l4 == 0);
 
         DWORD dsz = 0;
         CHECK(fnQCfg(DnsConfigDnsServerList, 0, NULL, NULL, NULL, &dsz) == NO_ERROR && dsz >= sizeof(DWORD));

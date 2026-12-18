@@ -812,23 +812,27 @@ static WINAPI DWORD tt_CommDlgExtendedError(void) { return dlg_error; }
 static wstr file_title_name(const wstr &file)
 {
     if (file.empty()) return wstr();
-    size_t sep = file.find_last_of((const WCHAR *)u"\\/");
-    size_t col = file.rfind(u':');
-    wstr query = (col != wstr::npos && (sep == wstr::npos || col > sep) && col + 1 < file.size())
-                 ? file.substr(col + 1) : file;
+    wstr trimmed = file;
+    while (trimmed.size() > 1 && (trimmed.back() == u'\\' || trimmed.back() == u'/') &&
+           !(trimmed.size() == 3 && trimmed[1] == u':'))
+        trimmed.pop_back();
+    size_t sep = trimmed.find_last_of((const WCHAR *)u"\\/");
+    size_t col = trimmed.rfind(u':');
+    wstr query = (col != wstr::npos && (sep == wstr::npos || col > sep) && col + 1 < trimmed.size())
+                 ? trimmed.substr(col + 1) : trimmed;
     struct SHFILEINFOW_gft { HANDLE hIcon; int iIcon; DWORD dwAttributes; WCHAR szDisplayName[260]; WCHAR szTypeName[80]; };
     auto shgfi = (DWORD_PTR (WINAPI *)(const WCHAR *, DWORD, SHFILEINFOW_gft *, UINT, UINT))tt_builtin_lookup("shell32", "SHGetFileInfoW");
     SHFILEINFOW_gft sfi = {};
     if (shgfi && shgfi(query.c_str(), 0x80 /* FILE_ATTRIBUTE_NORMAL */, &sfi, sizeof sfi,
                        0x200 /* SHGFI_DISPLAYNAME */ | 0x10 /* SHGFI_USEFILEATTRIBUTES */))
         return wstr(sfi.szDisplayName);
-    size_t i = file.find_last_of((const WCHAR *)u"\\/:");
-    return i == wstr::npos ? file : file.substr(i + 1);
+    size_t i = trimmed.find_last_of((const WCHAR *)u"\\/:");
+    return i == wstr::npos ? trimmed : trimmed.substr(i + 1);
 }
 static WINAPI short tt_GetFileTitleW(const WCHAR *file, WCHAR *buf, WORD n)
 {
     size_t len = 0;
-    if (!file || !tt_safe_wcsnlen(file, 32768, &len)) return -10;
+    if (!file || !tt_safe_wcsnlen(file, 32768, &len) || len == 0) return -10;
     wstr name = file_title_name(wstr(file, len));
     size_t need = name.size() + 1;
     if (need > 32767) return -1;
@@ -840,7 +844,7 @@ static WINAPI short tt_GetFileTitleW(const WCHAR *file, WCHAR *buf, WORD n)
 static WINAPI short tt_GetFileTitleA(const char *file, char *buf, WORD n)
 {
     size_t len = 0;
-    if (!file || !tt_safe_cstrnlen(file, 32768, &len)) return -10;
+    if (!file || !tt_safe_cstrnlen(file, 32768, &len) || len == 0) return -10;
     wstr wf = to_wa(file);
     wstr name = file_title_name(wf);
     std::string a = to_a(name.c_str());
@@ -851,7 +855,7 @@ static WINAPI short tt_GetFileTitleA(const char *file, char *buf, WORD n)
         return 0;
     }
     size_t i = wf.find_last_of((const WCHAR *)u"\\/:");
-    wstr raw = i == wstr::npos ? wf : wf.substr(i + 1);
+    wstr raw = (i == wstr::npos || i + 1 == wf.size()) ? wf : wf.substr(i + 1);
     size_t raw_need = to_a(raw.c_str()).size() + 1;
     size_t ret = raw_need > need ? raw_need : need;
     if (ret > 32767) return -1;

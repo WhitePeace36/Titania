@@ -761,29 +761,42 @@ static WINAPI DWORD tt_NetValidateName(LPCWSTR server, LPCWSTR name, LPCWSTR acc
         !read_guest_wstr(password, pw, 256))
         return ERROR_NOACCESS;
     if (!pw.empty()) explicit_bzero(&pw[0], pw.size() * sizeof(char16_t));
-    if (nm.empty()) return ERROR_INVALID_NAME;
+
+    auto dns_validate = [&](int fmt) -> DWORD {
+        if (nm.empty()) return ERROR_INVALID_NAME;
+        typedef LONG (WINAPI *dns_val_t)(const WCHAR *, int);
+        static dns_val_t fn = (dns_val_t)tt_builtin_lookup("dnsapi", "DnsValidateName_W");
+        if (fn) return (DWORD)fn((const WCHAR *)nm.c_str(), fmt);
+        return valid_dns_hostname(nm) ? (DWORD)NERR_Success_ : (DWORD)ERROR_INVALID_NAME;
+    };
 
     switch (name_type) {
     case 1: /* NetSetupMachine */
-        if (name_validate_impl(name, 4, INNL_NO_WILDCARDS_) != NERR_Success_)
-            return ERROR_INVALID_NAME;
+        if (nm.empty() || name_validate_impl((LPCWSTR)nm.c_str(), 4, INNL_NO_WILDCARDS_) != NERR_Success_)
+            return 2351u /* NERR_InvalidComputer */;
         if (ieq_u16(nm, get_primary_computer_name())) return ERR_DUP_NAME_;
         return NERR_Success_;
     case 2: /* NetSetupWorkgroup */
-        if (name_validate_impl(name, 13, INNL_NO_WILDCARDS_) != NERR_Success_)
-            return 2695 /* NERR_InvalidWorkgroupName */;
+        if (nm.empty() || name_validate_impl((LPCWSTR)nm.c_str(), 13, INNL_NO_WILDCARDS_) != NERR_Success_)
+            return 2695u /* NERR_InvalidWorkgroupName */;
         return NERR_Success_;
-    case 3: /* NetSetupDomain */
-        if (name_validate_impl(name, 6, INNL_NO_WILDCARDS_) != NERR_Success_ && !valid_dns_hostname(nm))
-            return ERROR_INVALID_NAME;
+    case 3: /* NetSetupDomain */ {
+        DWORD drc = dns_validate(0 /* DnsNameDomain */);
+        if (drc != NERR_Success_ && drc != 9556u /* DNS_ERROR_NON_RFC_NAME */)
+            return drc;
         return ERR_NO_SUCH_DOMAIN_;
-    case 4: /* NetSetupNonExistentDomain */
-        if (name_validate_impl(name, 6, INNL_NO_WILDCARDS_) != NERR_Success_ && !valid_dns_hostname(nm))
-            return ERROR_INVALID_NAME;
+    }
+    case 4: /* NetSetupNonExistentDomain */ {
+        DWORD drc = dns_validate(0 /* DnsNameDomain */);
+        if (drc != NERR_Success_ && drc != 9556u /* DNS_ERROR_NON_RFC_NAME */)
+            return drc;
         return NERR_Success_;
-    case 5: /* NetSetupDnsMachine */
-        if (!valid_dns_hostname(nm)) return ERROR_INVALID_NAME;
+    }
+    case 5: /* NetSetupDnsMachine */ {
+        DWORD drc = dns_validate(2 /* DnsNameHostnameFull */);
+        if (drc != NERR_Success_) return drc;
         return NERR_Success_;
+    }
     default:
         return ERROR_INVALID_PARAMETER;
     }

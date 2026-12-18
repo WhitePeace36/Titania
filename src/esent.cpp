@@ -976,7 +976,7 @@ static WINAPI LONG tt_JetGetSystemParameterW(ULONG_PTR instance, ULONG_PTR sesid
         if (plParam) {
             if (!pl_ok) return JET_errInvalidParameter;
             auto it = nm->find(paramid);
-            num_val = (it != nm->end()) ? it->second : 0;
+            num_val = (it != nm->end()) ? it->second : (paramid == 12u /* JET_paramMaxSessions */ ? 126u : 0u);
         }
         if (want_sz) {
             if (!sz_ok) return JET_errInvalidParameter;

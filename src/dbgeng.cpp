@@ -1388,9 +1388,15 @@ static DebugClientObj *new_debug_client()
 
 using namespace dbgeng_com;
 
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
+
 static WINAPI HRESULT tt_DebugCreate(const IID_ *riid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof *out)) {
+        ULONG_PTR info[2] = { 1 /* write */, (ULONG_PTR)out };
+        tt_RaiseException(0xC0000005u /* STATUS_ACCESS_VIOLATION */, 0, 2, info);
+        return E_POINTER;
+    }
     *out = nullptr;
     if (!riid || !tt_mem_readable(riid, sizeof *riid)) return E_INVALIDARG;
     DebugClientObj *o = new_debug_client();
@@ -1402,7 +1408,11 @@ static WINAPI HRESULT tt_DebugCreate(const IID_ *riid, void **out)
 
 static WINAPI HRESULT tt_DebugCreateEx(const IID_ *riid, DWORD flags, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof *out)) {
+        ULONG_PTR info[2] = { 1 /* write */, (ULONG_PTR)out };
+        tt_RaiseException(0xC0000005u /* STATUS_ACCESS_VIOLATION */, 0, 2, info);
+        return E_POINTER;
+    }
     *out = nullptr;
     if (!riid || !tt_mem_readable(riid, sizeof *riid)) return E_INVALIDARG;
     DebugClientObj *o = new_debug_client();

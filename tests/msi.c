@@ -4828,10 +4828,19 @@ static void test_newdev(void)
     CHECK(!pDiUninstA(NULL, inf_p, 0, &reboot));
     CHECKR(GetLastError(), 0xE000020Bu);
 
+    /* Win11 26100 (sweep104 fuzz.s104_p3_shell_msi.000 x86): WOW64 fails immediately with ERROR_IN_WOW64 (0xE0000235) */
     CHECK(!pUpdPnpA(NULL, "PCI\\VEN_1234&DEV_5678", inf_p, 0x04 /* INSTALLFLAG_NONINTERACTIVE */, &reboot));
+#ifdef _WIN64
     CHECKR(GetLastError(), 0xE000020Bu);
+#else
+    CHECKR(GetLastError(), 0xE0000235u);
+#endif
     CHECK(!pUpdPnpW(NULL, NULL, inf_w, 0, &reboot));
+#ifdef _WIN64
     CHECKR(GetLastError(), ERROR_INVALID_PARAMETER);
+#else
+    CHECKR(GetLastError(), 0xE0000235u);
+#endif
 
     /* SP_DEVINFO_DATA (32 bytes on x64, 28 bytes on i386) */
     struct { DWORD cbSize; GUID ClassGuid; DWORD DevInst; ULONG_PTR Reserved; } devinfo;

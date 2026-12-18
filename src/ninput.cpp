@@ -247,7 +247,7 @@ struct InteractionContext {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 
     /* Properties */
-    UINT32 measurement_units = 0; /* 0 = HIMETRIC, 1 = SCREEN */
+    UINT32 measurement_units = 1; /* Win11 default = 1 (0 = HIMETRIC, 1 = SCREEN) */
     UINT32 ui_feedback = 1;       /* TRUE */
     UINT32 filter_pointers = 1;   /* TRUE */
 
@@ -376,7 +376,7 @@ void reset_active_state_locked(InteractionContext *ctx)
 void reset_defaults_locked(InteractionContext *ctx)
 {
     reset_active_state_locked(ctx);
-    ctx->measurement_units = 0;
+    ctx->measurement_units = 1;
     ctx->ui_feedback = 1;
     ctx->filter_pointers = 1;
     memset(ctx->config_flags, 0, sizeof ctx->config_flags);

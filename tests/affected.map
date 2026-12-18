@@ -4185,3 +4185,15 @@ src/msvcrt_eh32.cpp       ^(cxx|seh|wave_1209_host_vma_hide)\b
 src/writewatch.cpp        ^(vm|wave_1209_host_vma_hide)\b
 src/loader.cpp            ^(vm|wave_1209_host_vma_hide)\b
 src/ntdll.cpp             ^(wave_1205_game_diag_dumps|wave_1209_host_vma_hide)\b
+
+# wave_1213: Wave #22 sweep104 P3 Win11 26100 parity (netapi32, dnsapi, websocket, newdev, tdh, comdlg32, ninput, dbgeng, esent)
+tests/wave_1213_w22_s104_p3.c ^wave_1213_w22_s104_p3\b
+src/netapi32_ext.cpp      ^(wave_1213_w22_s104_p3|netapi32|wave_857)\b
+src/dnsapi.cpp            ^(wave_1213_w22_s104_p3|nsi_dns|iphlpapi|win26100_errcodes_786)\b
+src/websocket.cpp         ^(wave_1213_w22_s104_p3|winhttp)\b
+src/newdev.cpp            ^(wave_1213_w22_s104_p3|msi)\b
+src/tdh.cpp               ^(wave_1213_w22_s104_p3|etw|wave_1038_crt_winrt_diag)\b
+src/comdlg.cpp            ^(wave_1213_w22_s104_p3|filedlg|wave_856|wave_983)\b
+src/ninput.cpp            ^(wave_1213_w22_s104_p3|propsys|wave_876)\b
+src/dbgeng.cpp            ^(wave_1213_w22_s104_p3|win26100_errcodes_767)\b
+src/esent.cpp             ^(wave_1213_w22_s104_p3|eat_sparse_p3_470|wave_855|wave_881|wave_1179_s98_rpc_dbg_esent_pdh)\b

@@ -923,10 +923,16 @@ static WINAPI HRESULT tt_WebSocketGetGlobalProperty(WEB_SOCKET_PROPERTY_TYPE eTy
     return WS_S_OK;
 }
 
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
+
 static HRESULT create_handle(bool is_client, const WEB_SOCKET_PROPERTY *pProperties,
                              ULONG ulPropertyCount, WEB_SOCKET_HANDLE *phWebSocket)
 {
-    if (!phWebSocket) return WS_E_INVALIDARG;
+    if (!phWebSocket || !tt_mem_writable(phWebSocket, sizeof *phWebSocket)) {
+        ULONG_PTR info[2] = { 1 /* write */, (ULONG_PTR)phWebSocket };
+        tt_RaiseException(0xC0000005u /* STATUS_ACCESS_VIOLATION */, 0, 2, info);
+        return WS_E_INVALIDARG;
+    }
     *phWebSocket = nullptr;
     WsHandle *h = new WsHandle;
     h->is_client = is_client;

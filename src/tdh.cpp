@@ -4,6 +4,7 @@
 #include "titania.h"
 #include "com.h"
 #include "etw_int.h"
+#include <errno.h>
 #include <inttypes.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -17,6 +18,12 @@
 
 #ifndef ERROR_FILE_NOT_FOUND
 #define ERROR_FILE_NOT_FOUND 2
+#endif
+#ifndef ERROR_PATH_NOT_FOUND
+#define ERROR_PATH_NOT_FOUND 3
+#endif
+#ifndef ERROR_ACCESS_DENIED
+#define ERROR_ACCESS_DENIED 5
 #endif
 #ifndef ERROR_INVALID_DATA
 #define ERROR_INVALID_DATA 13
@@ -857,18 +864,26 @@ static WINAPI ULONG tt_TdhFormatProperty(const tdh_trace_event_info *ev_info, co
     return r;
 }
 
+extern DWORD tt_path_error(const char *unix_path, int e);   /* file.cpp */
+
 static WINAPI ULONG tt_TdhLoadManifest(WCHAR *manifest)
 {
-    if (!manifest || !*manifest) return ERROR_INVALID_PARAMETER;
-    char *w8 = tt_w2u(manifest, -1);
+    size_t mlen = 0;
+    if (!manifest || !tt_safe_wcsnlen(manifest, 32768, &mlen) || !mlen) return ERROR_INVALID_PARAMETER;
+    char *w8 = tt_w2u(manifest, (int)mlen);
     if (!w8) return ERROR_INVALID_PARAMETER;
     char *up = tt_win_to_unix(w8);
     std::string key(w8);
     free(w8);
+    if (!up) return ERROR_PATH_NOT_FOUND;
     struct stat st;
-    bool ok = up && !stat(up, &st) && S_ISREG(st.st_mode);
+    if (stat(up, &st) != 0) {
+        ULONG err = tt_path_error(up, errno);
+        free(up);
+        return err;
+    }
     free(up);
-    if (!ok) return ERROR_FILE_NOT_FOUND;
+    if (!S_ISREG(st.st_mode)) return ERROR_ACCESS_DENIED;
     tt::ScopedLock lock(tdh_lock);
     for (const std::string &existing : loaded_manifests) {
         if (!strcasecmp(existing.c_str(), key.c_str())) return ERROR_SUCCESS;

@@ -18,6 +18,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <oleauto.h>
+#include <setjmp.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -709,6 +710,19 @@ static void test_group4_oledb_crypt_pipe_stg_dirwatch(void)
  * Group 5: dbgeng, spoolss, oledlg, services, wmiutils, pdh, nsi,
  *          taskschd, activeds, sxs, wtsapi32, userenv, propsys
  * ========================================================================= */
+static jmp_buf g_av_jb;
+static volatile DWORD g_av_code;
+static volatile int g_av_armed;
+static LONG CALLBACK w767_av_veh(EXCEPTION_POINTERS *ep)
+{
+    if (g_av_armed && ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
+        g_av_armed = 0;
+        g_av_code = ep->ExceptionRecord->ExceptionCode;
+        longjmp(g_av_jb, 1);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 static void test_group5_system_services_api(void)
 {
     /* dbgeng.dll */
@@ -721,7 +735,16 @@ static void test_group5_system_services_api(void)
         if (pDC) {
             static const GUID kBogus = { 0x11111111, 0x2222, 0x3333, { 4, 5, 6, 7, 8, 9, 10, 11 } };
             void *p = (void *)(uintptr_t)0xdead;
-            CHECK(FAILED(pDC(&kBogus, NULL)), "DebugCreate(NULL out)");
+            /* Win11 26100 (sweep104 fuzz.s104_p3_crt_icu_core.034/132): DebugCreate(..., NULL) raises STATUS_ACCESS_VIOLATION */
+            PVOID vh = AddVectoredExceptionHandler(1, w767_av_veh);
+            g_av_code = 0;
+            if (setjmp(g_av_jb) == 0) {
+                g_av_armed = 1;
+                (void)pDC(&kBogus, NULL);
+                g_av_armed = 0;
+            }
+            if (vh) RemoveVectoredExceptionHandler(vh);
+            CHECK(g_av_code == EXCEPTION_ACCESS_VIOLATION, "DebugCreate(NULL out) AV code=0x%08lx", (unsigned long)g_av_code);
             CHECK(pDC(&kBogus, &p) == HR_NOINTERFACE && p == NULL, "DebugCreate(bogus IID)");
         }
         FreeLibrary(dbg);

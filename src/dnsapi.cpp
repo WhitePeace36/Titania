@@ -1337,13 +1337,20 @@ static WINAPI LONG tt_DnsQueryConfig(DWORD config, DWORD flag, const WCHAR *adap
     switch (config) {
     case 0: /* DnsConfigPrimaryDomainName_W */
     case 3: /* DnsConfigAdapterDomainName_W */
-        return config_deliver_str(flag, buf, buflen, tt_fp::dns_domain(), CS_UNICODE);
     case 1: /* DnsConfigPrimaryDomainName_A */
     case 4: /* DnsConfigAdapterDomainName_A */
-        return config_deliver_str(flag, buf, buflen, tt_fp::dns_domain(), CS_ANSI);
     case 2: /* DnsConfigPrimaryDomainName_UTF8 */
-    case 5: /* DnsConfigAdapterDomainName_UTF8 */
-        return config_deliver_str(flag, buf, buflen, tt_fp::dns_domain(), CS_UTF8);
+    case 5: /* DnsConfigAdapterDomainName_UTF8 */ {
+        std::string dom = tt_fp::dns_domain();
+        if (dom.empty()) {
+            if ((flag & DNS_CONFIG_FLAG_ALLOC_) && !buf) return ERROR_INVALID_PARAMETER;
+            *buflen = 0;
+            return 14 /* ERROR_OUTOFMEMORY: Win11 workgroup with no primary DNS suffix */;
+        }
+        int cs = (config == 0 || config == 3) ? CS_UNICODE :
+                 (config == 1 || config == 4) ? CS_ANSI : CS_UTF8;
+        return config_deliver_str(flag, buf, buflen, dom, cs);
+    }
     case 12: /* DnsConfigHostName_W */
         return config_deliver_str(flag, buf, buflen, tt_fp::dns_host_name(), CS_UNICODE);
     case 13: /* DnsConfigHostName_A */
