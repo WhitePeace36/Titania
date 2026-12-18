@@ -1286,6 +1286,11 @@ def run_selftest(root: str, jobs: int) -> int:
         wf_txt = open(wf_path, encoding="utf-8").read()
         assert 'call "$vc"' in wf_txt and "Set-Content -Path build.cmd" in wf_txt, "workflow must run MSVC via build.cmd"
         assert 'cmd /c "`"$vc`"' not in wf_txt, "cmd /c quote-stripping hazard on vcvars path with spaces"
+    msvc_src = os.path.join(root, "tools", "win_probe", "struct_layout_msvc.c")
+    if os.path.isfile(msvc_src):
+        ms_txt = open(msvc_src, encoding="utf-8").read()
+        assert 'FN("ExitStatus", Reserved1)' in ms_txt and 'FN("Cr0NpxState", Spare0)' in ms_txt
+        assert "F(SpareWORD)" not in ms_txt
 
     print("[selftest] 3/3: live Titania extraction on BOTH x64 and x86...")
     for arch in ("x64", "x86"):

@@ -186,7 +186,12 @@ static void probe_nt_and_kernel(void) {
         F(ProcessEnvironmentBlock); F(TlsSlots); F(ReservedForOle); F(TlsExpansionSlots);
     S_END();
     S_BEGIN(PROCESS_BASIC_INFORMATION)
+#ifdef _MSC_VER
+        FN("ExitStatus", Reserved1); F(PebBaseAddress); FN("AffinityMask", Reserved2[0]);
+        FN("BasePriority", Reserved2[1]); F(UniqueProcessId); FN("InheritedFromUniqueProcessId", Reserved3);
+#else
         F(ExitStatus); F(PebBaseAddress); F(AffinityMask); F(BasePriority); F(UniqueProcessId); F(InheritedFromUniqueProcessId);
+#endif
     S_END();
     S_BEGIN(SYSTEM_BASIC_INFORMATION)
         F(Reserved1); F(NumberOfProcessors);
@@ -253,7 +258,12 @@ static void probe_nt_and_kernel(void) {
 #else
     S_BEGIN(FLOATING_SAVE_AREA)
         F(ControlWord); F(StatusWord); F(TagWord); F(ErrorOffset); F(ErrorSelector);
-        F(DataOffset); F(DataSelector); F(RegisterArea); F(Cr0NpxState);
+        F(DataOffset); F(DataSelector); F(RegisterArea);
+#ifdef _MSC_VER
+        FN("Cr0NpxState", Spare0);
+#else
+        F(Cr0NpxState);
+#endif
     S_END();
 #endif
     S_BEGIN(MEMORY_BASIC_INFORMATION)
@@ -274,7 +284,7 @@ static void probe_nt_and_kernel(void) {
     S_END();
     S_BEGIN(RTL_CRITICAL_SECTION_DEBUG)
         F(Type); F(CreatorBackTraceIndex); F(CriticalSection); F(ProcessLocksList);
-        F(EntryCount); F(ContentionCount); F(Flags); F(SpareWORD);
+        F(EntryCount); F(ContentionCount); F(Flags);
     S_END();
     S_BEGIN(IMAGE_DOS_HEADER)
         F(e_magic); F(e_cblp); F(e_lfarlc); F(e_lfanew);
