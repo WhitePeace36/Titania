@@ -101,19 +101,50 @@ static pthread_mutex_t driver_name_lock = PTHREAD_MUTEX_INITIALIZER;
 static int driver_name_done;
 void tt_set_driver_exe_name_path(const char *path)
 {
-    /* Mesa (OpenGL + Vulkan RADV/ANV/NVK) matches drirc <application executable="...">
-     * against program_invocation_name / program_invocation_short_name (Wine sets the same). */
+    /* Mesa (OpenGL + Vulkan RADV/ANV/NVK) latches process name once under call_once, checking
+     * MESA_PROCESS_NAME before program_invocation_name. Track Titania-injected values so child
+     * processes update them to their own exe name while preserving any user-supplied override. */
     if (!path || !*path || __atomic_load_n(&driver_name_done, __ATOMIC_ACQUIRE)) return;
     pthread_mutex_lock(&driver_name_lock);
     if (!driver_name_done) {
         const char *e = getenv("TITANIA_GL_EXE_NAME");
+        const char *cur_mesa = getenv("MESA_PROCESS_NAME");
+        const char *auto_mesa = getenv("TITANIA_AUTO_MESA_NAME");
+        bool own_mesa = !cur_mesa || (auto_mesa && !strcmp(cur_mesa, auto_mesa));
+        const char *cur_zv = getenv("vk_zero_vram");
+        const char *auto_zv = getenv("TITANIA_AUTO_ZERO_VRAM");
+        bool own_zv = !cur_zv || (auto_zv && !strcmp(auto_zv, "1") && !strcmp(cur_zv, "true"));
         if (!e || strcmp(e, "0")) {
             char *p = strdup(path);
             if (p) {
                 program_invocation_name = p;
                 const char *sl = strrchr(p, '/');
-                program_invocation_short_name = (char *)(sl ? sl + 1 : p);
+                const char *bs = strrchr(p, '\\');
+                const char *sep = (sl && bs) ? (sl > bs ? sl : bs) : (sl ? sl : bs);
+                char *short_name = (char *)(sep ? sep + 1 : p);
+                program_invocation_short_name = short_name;
+                if (own_mesa) {
+                    setenv("MESA_PROCESS_NAME", short_name, 1);
+                    setenv("TITANIA_AUTO_MESA_NAME", short_name, 1);
+                }
+                /* Standalone PathOfExile*.exe / PathOfExile2*.exe miss Mesa's 00-mesa-defaults.conf
+                 * rule (which only lists PathOfExileSteam.exe / PathOfExile_x64Steam.exe). */
+                size_t len = strlen(short_name);
+                bool is_poe = !strncasecmp(short_name, "PathOfExile", 11) &&
+                              len >= 4 && !strcasecmp(short_name + len - 4, ".exe");
+                if (is_poe) {
+                    if (own_zv) {
+                        setenv("vk_zero_vram", "true", 1);
+                        setenv("TITANIA_AUTO_ZERO_VRAM", "1", 1);
+                    }
+                } else if (cur_zv && own_zv) {
+                    unsetenv("vk_zero_vram");
+                    unsetenv("TITANIA_AUTO_ZERO_VRAM");
+                }
             }
+        } else {
+            if (cur_mesa && own_mesa) { unsetenv("MESA_PROCESS_NAME"); unsetenv("TITANIA_AUTO_MESA_NAME"); }
+            if (cur_zv && own_zv) { unsetenv("vk_zero_vram"); unsetenv("TITANIA_AUTO_ZERO_VRAM"); }
         }
         __atomic_store_n(&driver_name_done, 1, __ATOMIC_RELEASE);
     }

@@ -127,6 +127,17 @@ TAGGED_UNIONS = {
 }
 GLOBAL = {"vkCreateInstance", "vkEnumerateInstanceExtensionProperties",
           "vkEnumerateInstanceLayerProperties", "vkEnumerateInstanceVersion", "vkGetInstanceProcAddr"}
+BLOCKING = {
+    "vkQueueWaitIdle", "vkDeviceWaitIdle",
+    "vkWaitForFences", "vkWaitSemaphores", "vkWaitSemaphoresKHR",
+    "vkAcquireNextImageKHR", "vkAcquireNextImage2KHR",
+    "vkWaitForPresentKHR", "vkWaitForPresent2KHR",
+    "vkAcquireProfilingLockKHR",
+}
+SPECIAL_SELF_NS = {
+    "vkQueueSubmit", "vkQueueSubmit2", "vkQueueSubmit2KHR",
+    "vkQueuePresentKHR", "vkCreateSwapchainKHR", "vkDestroySwapchainKHR",
+}
 
 BASE = {   # name: (size, win align, host align)
     "char": (1, 1, 1), "uint8_t": (1, 1, 1), "int8_t": (1, 1, 1),
@@ -430,11 +441,14 @@ def main():
     o.append(f"#define VK32_NSTRUCTS {len(conv)}")
     for n in conv: o.append(f"#define VK32_S_{n} {ok[n].sidx}")
 
-    # commands
+    # commands (filter out non-command callback typedefs that lack a VKAPI_CALL prototype)
     pat = re.compile(r'typedef\s+([\w\s\*]+?)\s*\(VKAPI_PTR \*PFN_(vk\w+)\)\((.*?)\);', re.S)
     cmds = []
     core_src = strip_comments(open(core).read())
+    protos = set(re.findall(r'VKAPI_CALL\s+(vk\w+)\s*\(', core_src))
     for ret, name, params in pat.findall(core_src):
+        if name not in protos:
+            continue
         params = " ".join(params.split())
         plist = [] if params in ("", "void") else [p.strip() for p in params.split(",")]
         args = []
@@ -481,12 +495,19 @@ def main():
                     post.append(f"    vk32_out({ok[t].sidx}, {an}, h{i}, {cnt});")
             else:
                 call.append(an)
+        guard = name not in BLOCKING and name not in SPECIAL_SELF_NS
         if not pre and name not in SPECIAL:
             rv = "" if ret == "void" else "return "
             # forget before the host destroy: once it returns the handle value may be reused by another thread
             hook = (" vk32_gpl_forget(pipeline);" if name == "vkDestroyPipeline" else
                     " vk32_deferred_forget(device, operation);" if name == "vkDestroyDeferredOperationKHR" else "")
-            o.append(f"static VKT_WINAPI {ret} tt_vk_{name}({decl}) {{{hook} {rv}{target}({', '.join(call)}); }}")
+            if guard:
+                if ret == "void":
+                    o.append(f"static VKT_WINAPI void tt_vk_{name}({decl}) {{{hook} tt_nosuspend_enter(); {target}({', '.join(call)}); tt_nosuspend_leave(); }}")
+                else:
+                    o.append(f"static VKT_WINAPI {ret} tt_vk_{name}({decl}) {{{hook} tt_nosuspend_enter(); {ret} _r = {target}({', '.join(call)}); tt_nosuspend_leave(); return _r; }}")
+            else:
+                o.append(f"static VKT_WINAPI {ret} tt_vk_{name}({decl}) {{{hook} {rv}{target}({', '.join(call)}); }}")
             continue
         nconv += 1
         o.append(f"static VKT_WINAPI {ret} tt_vk_{name}({decl})")
@@ -509,8 +530,10 @@ def main():
         if pre:   # a conversion out of memory: fail like the host would rather than pass it a NULL
             fail = "VK_ERROR_OUT_OF_HOST_MEMORY" if ret == "VkResult" else "" if ret == "void" else f"({ret})0"
             o.append(f"    if (ar->oom) {{ {free_ar.format(r='VK_ERROR_OUT_OF_HOST_MEMORY')} return{' ' + fail if fail else ''}; }}")
+        if guard: o.append("    tt_nosuspend_enter();")
         if ret == "void": o.append(f"    {target}({', '.join(call)});")
         else: o.append(f"    {ret} r = {target}({', '.join(call)});")
+        if guard: o.append("    tt_nosuspend_leave();")
         if name == "vkCreateGraphicsPipelines":
             o.append("    if ((r == VK_SUCCESS || r == VK_PIPELINE_COMPILE_REQUIRED) && pPipelines) vk32_gpl_record((const char *)pCreateInfos, createInfoCount, pPipelines);")
         if post:

@@ -23,7 +23,7 @@ extern "C" void tt_ucontext_force_cs64(void *ucv);
  *    munmap, mremap, brk, madvise, mprotect): there it is busy.
  * (The string and memory functions cannot be stop points: realloc copies under its arena's lock.) */
 struct pc_range { uintptr_t lo, hi; };
-static pc_range nostop[24], memcalls[16], libc_text[4], ldso_text[4];
+static pc_range nostop[48], memcalls[16], libc_text[4], ldso_text[4];
 static int nlibc_text, nldso_text;
 static uintptr_t vdso_lo, vdso_hi;
 #ifndef __x86_64__
@@ -34,7 +34,10 @@ static int nostop_collect(struct dl_phdr_info *info, size_t, void *)
 {
     const char *n = info->dlpi_name ? info->dlpi_name : "";
     const char *b = strrchr(n, '/'); b = b ? b + 1 : n;
-    static const char *const libs[] = { "libc.so", "ld-linux", "libstdc++.so", "libgcc_s.so", "libpthread.so" };
+    static const char *const libs[] = {
+        "libc.so", "ld-linux", "libstdc++.so", "libgcc_s.so", "libpthread.so",
+        "libwayland-client.so", "libvulkan.so", "libdrm.so", "libdrm_amdgpu.so", "libEGL.so"
+    };
     bool take = false;
     for (const char *l : libs) if (!strncmp(b, l, strlen(l))) take = true;
     if (!take) return 0;

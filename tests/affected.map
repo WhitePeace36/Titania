@@ -3722,3 +3722,12 @@ src/iocp.cpp              ^(iocp|pipe|wave_1161_netio_pipe_iocp_uring)\b
 src/uring.cpp             ^(iocp|pipe|files|wave_1161_netio_pipe_iocp_uring)\b
 src/ntdll_sysinfo.cpp     ^(ntdll|procscope_581|wave_1161_netio_pipe_iocp_uring)\b
 tests/wave_1161_netio_pipe_iocp_uring.c ^wave_1161_netio_pipe_iocp_uring\b
+# wave_1160: PoE2/Vulkan GPU-reset audit fixes
+tests/wave_1160_vulkan_poe2_wsi.c ^wave_1160_vulkan_poe2_wsi\b
+src/vulkan.cpp            ^(vkinfo|vkclear|vkwsi|vk_rswap_timing_504|vk_external_win32_502|vk32_tagged_unions_505|vk_keyed_mutex_xproc_503|gfx_vk_621|wave_1160_vulkan_poe2_wsi)\b
+src/vulkan32.h            ^(vkinfo|vkclear|vkwsi|vk32_tagged_unions_505|wave_1160_vulkan_poe2_wsi)\b
+gen/gen_vulkan.py         ^(vkinfo|vkclear|vkwsi|wave_1160_vulkan_poe2_wsi)\b
+gen/gen_vulkan32.py       ^(vkinfo|vkclear|vkwsi|vk32_tagged_unions_505|wave_1160_vulkan_poe2_wsi)\b
+src/opengl.cpp            ^(opengl|glu|wave_1160_vulkan_poe2_wsi)\b
+src/process_suspend.cpp   ^(process|threads|wave_1160_vulkan_poe2_wsi)\b
+src/process.cpp           ^(process|threads|wave_1160_vulkan_poe2_wsi)\b
