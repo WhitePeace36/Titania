@@ -4300,8 +4300,9 @@ void tt_address_space_init(const char *exe, char **argv)
         for (auto &pt : part) {
             uintptr_t lo = a > pt.lo ? a : pt.lo, hi = e < pt.hi ? e : pt.hi;
             if (lo >= hi) continue;
-            bool ok = reserve(lo, hi, pt.kind == 1);
-            if (pt.kind == 2 && ok && lo == kuser && hi == kuser + 0x10000) tt_kuser_reserved = true;
+            bool full_kuser = pt.kind == 2 && lo == kuser && hi == kuser + 0x10000;
+            bool ok = reserve(lo, hi, pt.kind == 1 || (pt.kind == 2 && !full_kuser));
+            if (full_kuser && ok) tt_kuser_reserved = true;
         }
     };
     uintptr_t cur = 0;

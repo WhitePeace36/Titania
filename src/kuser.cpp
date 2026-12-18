@@ -423,10 +423,11 @@ void tt_kuser_init(void)
         char *end; errno = 0; unsigned long long v = strtoull(e, &end, 10);
         if (*e >= '0' && *e <= '9' && !*end && !errno && v <= UINT64_MAX / 10000 / 2) tt_tick_offset_100ns = v * 10000 - tt_boottime_100ns();
     }
-    int fd = memfd_create("titania-kuser", MFD_CLOEXEC);
-    if (fd < 0 || !tt_fd_fill(fd, 4096)) { if (fd >= 0) close(fd); return; }
     extern bool tt_kuser_reserved;   /* kernel32.cpp: tt_address_space_init keeps the address free for us */
     const bool reserved = tt_kuser_reserved;
+    if (reserved) tt_vm_hide_range((void *)(KUSER + 4096), 0xF000);   /* hide the 60 KiB PROT_NONE tail [0x7FFE1000, 0x7FFF0000) */
+    int fd = memfd_create("titania-kuser", MFD_CLOEXEC);
+    if (fd < 0 || !tt_fd_fill(fd, 4096)) { if (fd >= 0) close(fd); if (reserved) tt_vm_hide_range((void *)KUSER, 4096); return; }
     void *ro = mmap((void *)KUSER, 4096, PROT_READ, MAP_SHARED | (reserved ? MAP_FIXED : MAP_FIXED_NOREPLACE), fd, 0);
     rw = (uint8_t *)mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     close(fd);
@@ -434,6 +435,7 @@ void tt_kuser_init(void)
         TT_TRACE("KUSER_SHARED_DATA: 0x7FFE0000 not available\n");
         if (ro != MAP_FAILED) munmap(ro, 4096);
         if (rw != MAP_FAILED) munmap(rw, 4096);
+        if (reserved) tt_vm_hide_range((void *)KUSER, 4096);
         rw = nullptr;
         return;
     }

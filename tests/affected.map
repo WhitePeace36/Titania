@@ -4064,3 +4064,8 @@ src/seh_asm.S             ^(wave_1050_kb_hook_trampoline|wave_1124_arc_ntcall_gu
 src/nt_hook_call.h        ^(wave_1050_kb_hook_trampoline|wave_1124_arc_ntcall_guest_stack_iat|wave_1196_kb_ntcall_regs_file_opts)\b
 src/file.cpp              ^(files|wave_1196_kb_ntcall_regs_file_opts)\b
 src/seh.cpp               ^(wave_1050_kb_hook_trampoline|wave_1124_arc_ntcall_guest_stack_iat|wave_1196_kb_ntcall_regs_file_opts)\b
+# wave_1197: BO4 KUSER_SHARED_DATA 0x7FFE1000..0x7FFF0000 PROT_NONE tail hide
+tests/wave_1197_kuser_vm_tail_hide.c ^wave_1197_kuser_vm_tail_hide\b
+src/kuser.cpp             ^(kernelext|ntdll|vm|wave_1197_kuser_vm_tail_hide)\b
+src/syscall.cpp           ^(syscall|vm|wave_1197_kuser_vm_tail_hide)\b
+src/kernel32_vm.cpp       ^(vm|addrspace|wave_1197_kuser_vm_tail_hide)\b

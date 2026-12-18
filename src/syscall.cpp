@@ -516,7 +516,6 @@ static void stubs_init(void)
     if (!tt_kuser_page()) return;
     const char *nat = getenv("TITANIA_NATIVE_STUBS");
     if (sud_on && nat && !strcmp(nat, "1")) {
-        if (tt_kuser_reserved) tt_vm_hide_range((void *)TABLE_PAGE, 0xF000);
         tt_kuser_put32(0x308, 0);   /* SystemCall = 0 (Windows 10/11): stubs execute syscall -> SUD */
         unnamed_register();
         stubs_native = true;
@@ -534,7 +533,7 @@ static void stubs_init(void)
     for (unsigned i = 0; i < NSYS; i++)
         t[i] = tt_nt_syscall_fn[i] ? tt_relay_wrap_export(tt_nt_syscall_fn[i], "ntdll.dll", sc_list[i].name) : (void *)tt_syscall_unimpl_stub;
     mprotect(p, TABLE_SPAN, PROT_READ);
-    tt_vm_hide_range(p, TABLE_SPAN);
+    if (!tt_kuser_reserved) tt_vm_hide_range(p, TABLE_SPAN);   /* when tt_kuser_reserved, tt_kuser_init() already hid [0x7FFE1000, 0x7FFF0000) */
     tt_kuser_put32(0x308, 1);   /* SystemCall: the stubs take the jne */
     unnamed_register();
     stubs_on = true;
