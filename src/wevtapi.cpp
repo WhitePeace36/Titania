@@ -809,13 +809,96 @@ bool xpath_query_ok(const std::u16string &t)
     return !quote && !depth;
 }
 
-bool validate_bookmark_xml(const std::u16string &xml)
+static bool extract_tag_attr(const std::u16string &tag, const char16_t *name, std::u16string &out)
+{
+    size_t nlen = 0;
+    while (name[nlen]) nlen++;
+    size_t i = 0;
+    while (i < tag.size() && tag[i] != u' ' && tag[i] != u'\t' && tag[i] != u'\r' && tag[i] != u'\n') i++;
+    while (i < tag.size()) {
+        while (i < tag.size() && (tag[i] == u' ' || tag[i] == u'\t' || tag[i] == u'\r' || tag[i] == u'\n')) i++;
+        if (i >= tag.size() || tag[i] == u'/' || tag[i] == u'>') break;
+        size_t ks = i;
+        while (i < tag.size() && tag[i] != u'=' && tag[i] != u' ' && tag[i] != u'\t' && tag[i] != u'>' && tag[i] != u'/') i++;
+        size_t ke = i;
+        while (i < tag.size() && (tag[i] == u' ' || tag[i] == u'\t')) i++;
+        if (i >= tag.size() || tag[i] != u'=') return false;
+        i++;
+        while (i < tag.size() && (tag[i] == u' ' || tag[i] == u'\t')) i++;
+        if (i >= tag.size() || (tag[i] != u'\'' && tag[i] != u'"')) return false;
+        char16_t q = tag[i++];
+        size_t vs = i;
+        while (i < tag.size() && tag[i] != q) i++;
+        if (i >= tag.size()) return false;
+        size_t ve = i++;
+        if (ke - ks == nlen && eq_ci(tag.substr(ks, ke - ks), name)) {
+            out = tag.substr(vs, ve - vs);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool canonicalize_bookmark_xml(const std::u16string &xml, std::u16string &out)
 {
     std::u16string t = trim_u16(xml);
-    if (t.empty()) return false;
-    if (t.find(u"<BookmarkList") != 0) return false;
-    if (t.find(u"</BookmarkList>") == std::u16string::npos &&
-        t.find(u"/>") == std::u16string::npos) return false;
+    if (t.size() < 14 || t.compare(0, 13, u"<BookmarkList") != 0) return false;
+    char16_t after_root = t[13];
+    if (after_root != u'>' && after_root != u'/' && after_root != u' ' &&
+        after_root != u'\t' && after_root != u'\r' && after_root != u'\n') return false;
+    size_t open_end = std::u16string::npos;
+    char16_t q = 0;
+    for (size_t i = 13; i < t.size(); i++) {
+        if (q) { if (t[i] == q) q = 0; continue; }
+        if (t[i] == u'\'' || t[i] == u'"') q = t[i];
+        else if (t[i] == u'>') { open_end = i; break; }
+    }
+    if (open_end == std::u16string::npos) return false;
+    if (open_end > 13 && t[open_end - 1] == u'/') {
+        if (open_end + 1 != t.size()) return false;
+        out = u"<BookmarkList>\r\n</BookmarkList>";
+        return true;
+    }
+    static const char16_t kCloseRoot[] = u"</BookmarkList>";
+    constexpr size_t kCloseRootLen = 15;
+    if (t.size() < open_end + 1 + kCloseRootLen ||
+        t.compare(t.size() - kCloseRootLen, kCloseRootLen, kCloseRoot) != 0) return false;
+    std::u16string inner = t.substr(open_end + 1, t.size() - (open_end + 1) - kCloseRootLen);
+    std::u16string body;
+    size_t pos = 0;
+    while (pos < inner.size()) {
+        while (pos < inner.size() && (inner[pos] == u' ' || inner[pos] == u'\t' || inner[pos] == u'\r' || inner[pos] == u'\n')) pos++;
+        if (pos >= inner.size()) break;
+        if (inner.compare(pos, 9, u"<Bookmark") != 0) return false;
+        if (pos + 9 >= inner.size()) return false;
+        char16_t ac = inner[pos + 9];
+        if (ac != u' ' && ac != u'\t' && ac != u'\r' && ac != u'\n' && ac != u'/' && ac != u'>') return false;
+        size_t end = std::u16string::npos;
+        q = 0;
+        for (size_t i = pos + 9; i < inner.size(); i++) {
+            if (q) { if (inner[i] == q) q = 0; continue; }
+            if (inner[i] == u'\'' || inner[i] == u'"') q = inner[i];
+            else if (inner[i] == u'>') { end = i; break; }
+        }
+        if (end == std::u16string::npos) return false;
+        bool self_close = (inner[end - 1] == u'/');
+        std::u16string tag = inner.substr(pos, end - pos + 1);
+        pos = end + 1;
+        if (!self_close) {
+            while (pos < inner.size() && (inner[pos] == u' ' || inner[pos] == u'\t' || inner[pos] == u'\r' || inner[pos] == u'\n')) pos++;
+            if (inner.compare(pos, 11, u"</Bookmark>") != 0) return false;
+            pos += 11;
+        }
+        std::u16string ch, rec, cur;
+        if (!extract_tag_attr(tag, u"Channel", ch) || !extract_tag_attr(tag, u"RecordId", rec) || rec.empty())
+            return false;
+        for (char16_t d : rec) { if (d < u'0' || d > u'9') return false; }
+        bool is_cur = extract_tag_attr(tag, u"IsCurrent", cur) && eq_ci(cur, u"true");
+        body += u"  <Bookmark Channel='" + ch + u"' RecordId='" + rec + u"'";
+        if (is_cur) body += u" IsCurrent='true'";
+        body += u"/>\r\n";
+    }
+    out = u"<BookmarkList>\r\n" + body + u"</BookmarkList>";
     return true;
 }
 
@@ -1797,7 +1880,7 @@ struct EvtObj {
     std::vector<std::u16string> rc_paths;
 
     /* Bookmark */
-    std::u16string bookmark_xml = u"<BookmarkList></BookmarkList>";
+    std::u16string bookmark_xml = u"<BookmarkList>\r\n</BookmarkList>";
 
     /* PublisherMetadata */
     PublisherInfo pub_info;
@@ -3183,14 +3266,15 @@ static WINAPI HANDLE tt_EvtCreateBookmark(const WCHAR *bookmark_xml)
             tt_set_last_error(err);
             return nullptr;
         }
-        if (!validate_bookmark_xml(xml)) {
+        std::u16string canonical;
+        if (!canonicalize_bookmark_xml(xml, canonical)) {
             set_extended_status(u"Malformed bookmark XML");
-            tt_set_last_error(ERROR_EVT_MALFORMED_XML_TEXT_);
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
             return nullptr;
         }
-        obj->bookmark_xml = trim_u16(xml);
+        obj->bookmark_xml = std::move(canonical);
     } else {
-        obj->bookmark_xml = u"<BookmarkList></BookmarkList>";
+        obj->bookmark_xml = u"<BookmarkList>\r\n</BookmarkList>";
     }
     HANDLE h = alloc_handle(std::move(obj));
     if (!h) tt_set_last_error(ERROR_OUTOFMEMORY);
@@ -3220,7 +3304,7 @@ static WINAPI BOOL tt_EvtUpdateBookmark(HANDLE bookmark, HANDLE event)
     std::u16string rec_u16;
     for (const char *p = num; *p; p++) rec_u16.push_back((char16_t)(unsigned char)*p);
 
-    std::u16string xml = u"<BookmarkList><Bookmark Channel='" + xml_escape_u16(ch) + u"' RecordId='" + rec_u16 + u"' IsCurrent='true'/></BookmarkList>";
+    std::u16string xml = u"<BookmarkList>\r\n  <Bookmark Channel='" + xml_escape_u16(ch) + u"' RecordId='" + rec_u16 + u"' IsCurrent='true'/>\r\n</BookmarkList>";
     pthread_mutex_lock(&bm->lock);
     bm->bookmark_xml = std::move(xml);
     pthread_mutex_unlock(&bm->lock);
@@ -3477,10 +3561,6 @@ static WINAPI HANDLE tt_EvtOpenPublisherMetadata(HANDLE session, const WCHAR *pu
         tt_set_last_error(err);
         return nullptr;
     }
-    if (pid.empty()) {
-        tt_set_last_error(ERROR_EVT_INVALID_PUBLISHER_NAME_);
-        return nullptr;
-    }
     if (log_file_path) {
         std::u16string lp;
         if (!read_guest_wstr(log_file_path, 32768, lp, &err)) {
@@ -3489,15 +3569,15 @@ static WINAPI HANDLE tt_EvtOpenPublisherMetadata(HANDLE session, const WCHAR *pu
         }
     }
     PublisherInfo info;
-    if (!lookup_publisher(pid, info)) {
-        tt_set_last_error(ERROR_EVT_PUBLISHER_METADATA_NOT_FOUND_);
+    if (!pid.empty() && !lookup_publisher(pid, info)) {
+        tt_set_last_error(ERROR_FILE_NOT_FOUND);
         return nullptr;
     }
     auto obj = std::make_shared<EvtObj>(EvtKind::PublisherMetadata);
     obj->pub_info = std::move(info);
     obj->locale = locale;
     HANDLE h = alloc_handle(std::move(obj));
-    if (!h) tt_set_last_error(ERROR_OUTOFMEMORY);
+    tt_set_last_error(h ? ERROR_SUCCESS : ERROR_OUTOFMEMORY);
     return h;
 }
 

@@ -636,7 +636,7 @@ static void test_tdh(void)
     UINT32 hx = 0xdeadbeef;
     osz = sizeof out; used = 0;
     CHECK(pFmt(NULL, NULL, sizeof(void *), 20 /* HEXINT32 */, 0, 4, sizeof hx, (PBYTE)&hx, &osz, out, &used) == ERROR_SUCCESS);
-    CHECK(!wcscmp(out, L"0xdeadbeef") && used == 4);
+    CHECK(!wcscmp(out, L"0xDEADBEEF") && used == 4);
 
     UINT32 bval = 1;
     osz = sizeof out; used = 0;
@@ -1116,7 +1116,7 @@ static void test_review_regressions(void)
             CHECK(out[0] == 0 && used == 0);
             const WCHAR tiny_w[] = L"hi";
             osz = sizeof out;
-            CHECK(pFmt(NULL, NULL, sizeof(void *), 1, 0, 20, sizeof tiny_w, (PBYTE)tiny_w, &osz, out, &used) == 15005 /* ERROR_EVT_INVALID_EVENT_DATA */);
+            CHECK(pFmt(NULL, NULL, sizeof(void *), 1, 0, 20, sizeof tiny_w, (PBYTE)tiny_w, &osz, out, &used) == ERROR_BUFFER_OVERFLOW);
 
             /* M2: ptr_size validation */
             ULONGLONG pv = 0x1234;

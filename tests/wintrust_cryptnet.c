@@ -374,10 +374,11 @@ static void test_catalogs(const WCHAR *tmp_dir, const WCHAR *self_exe)
     CHECK(CryptCATEnumerateCatAttr(hre, eca) == NULL, "EnumerateCatAttr end");
     CHECK(CryptCATClose(hre), "close reopened cat1");
 
-    /* CryptCATOpen(CRYPTCAT_OPEN_EXISTING) on a non-catalog file succeeds non-fatally on Windows */
+    /* CryptCATOpen(CRYPTCAT_OPEN_EXISTING) on a non-catalog file fails with ERROR_INVALID_DATA (13) on Win11 26100 */
     SetLastError(0);
     HANDLE bad_plain_cat = CryptCATOpen(plain, CRYPTCAT_OPEN_EXISTING, 0, 0, 0);
-    CHECK(bad_plain_cat != INVALID_HANDLE_VALUE, "open non-catalog plain.txt succeeds");
+    CHECK(bad_plain_cat == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_DATA,
+          "open non-catalog plain.txt fails with ERROR_INVALID_DATA (gle=%lu)", (unsigned long)GetLastError());
     if (bad_plain_cat != INVALID_HANDLE_VALUE) CryptCATClose(bad_plain_cat);
 
     /* Path traversal & dotfile rejection in Add/Remove/Resolve (N4) */

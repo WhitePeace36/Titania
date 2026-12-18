@@ -70,7 +70,7 @@ using namespace d3d10_ifaces;
 typedef HRESULT (WINAPI *core_create_t)(IDXGIFactory *, IDXGIObject *, UINT, UINT, tt::IUnknown **);
 typedef HRESULT (WINAPI *create_factory_t)(const GUID &, void **);
 static const HRESULT DXGI_ERROR_UNSUPPORTED = (HRESULT)0x887A0004;
-enum { D3D10_DRIVER_TYPE_HARDWARE = 0, D3D10_DRIVER_TYPE_WARP = 5 };
+enum { D3D10_DRIVER_TYPE_HARDWARE = 0, D3D10_DRIVER_TYPE_NULL = 2, D3D10_DRIVER_TYPE_WARP = 5 };
 
 static void *native(const char *dll, const char *fn)
 {
@@ -95,7 +95,8 @@ static HRESULT create(IDXGIObject *adapter, UINT type, UINT flags, UINT level, U
     if (sdk != (v1 ? 0x20u /* D3D10_1_SDK_VERSION */ : 29u /* D3D10_SDK_VERSION */)) return E_INVALIDARG;
     if (v1 && !out) return E_INVALIDARG;
     if (type > 5u) return E_INVALIDARG;
-    if (type != D3D10_DRIVER_TYPE_HARDWARE && type != D3D10_DRIVER_TYPE_WARP) return DXGI_ERROR_UNSUPPORTED;   /* reference, null, software rasterizers */
+    if (type != D3D10_DRIVER_TYPE_HARDWARE && type != D3D10_DRIVER_TYPE_NULL && type != D3D10_DRIVER_TYPE_WARP)
+        return DXGI_ERROR_UNSUPPORTED;   /* reference, software rasterizers */
     auto core = (core_create_t)native("d3d10core.dll", "D3D10CoreCreateDevice");
     if (!core) return E_FAIL;
     IDXGIFactory *factory = nullptr;
@@ -111,7 +112,9 @@ static HRESULT create(IDXGIObject *adapter, UINT type, UINT flags, UINT level, U
     }
     if (FAILED(hr)) { if (factory) factory->Release(); return hr; }
     tt::IUnknown *dev = nullptr;
-    hr = core(factory, adapter, flags, level, &dev);
+    /* D3D10_DRIVER_TYPE_NULL accepts unknown high-word creation flags on Win11 26100 (e.g. 0xFFFF0000). */
+    UINT core_flags = (type == D3D10_DRIVER_TYPE_NULL) ? (flags & 0xFFFFu) : flags;
+    hr = core(factory, adapter, core_flags, level, &dev);
     if (SUCCEEDED(hr) && v1) {
         tt::IUnknown *d1 = nullptr;
         hr = dev->QueryInterface(IID_ID3D10Device1_, (void **)&d1);

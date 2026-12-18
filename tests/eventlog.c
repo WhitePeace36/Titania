@@ -959,10 +959,10 @@ static void test_wevtapi(void)
         SetLastError(0);
         CHECK(!pRender(NULL, bm, EvtRenderBookmark, 0, NULL, &used, &prop_cnt) &&
               GetLastError() == ERROR_INSUFFICIENT_BUFFER && prop_cnt == 0 &&
-              used == (wcslen(L"<BookmarkList></BookmarkList>") + 1) * sizeof(WCHAR));
+              used == (wcslen(L"<BookmarkList>\r\n</BookmarkList>") + 1) * sizeof(WCHAR));
         prop_cnt = 99;
         CHECK(pRender(NULL, bm, EvtRenderBookmark, sizeof bbuf, bbuf, &used, &prop_cnt) &&
-              prop_cnt == 0 && !wcscmp(bbuf, L"<BookmarkList></BookmarkList>"));
+              prop_cnt == 0 && !wcscmp(bbuf, L"<BookmarkList>\r\n</BookmarkList>"));
         CHECK(pUpdateBM(bm, ev_arr[0]));
         prop_cnt = 99;
         CHECK(pRender(NULL, bm, EvtRenderBookmark, sizeof bbuf, bbuf, &used, &prop_cnt) &&
@@ -973,16 +973,17 @@ static void test_wevtapi(void)
     }
     CHECK(pClose(q_tt));
 
-    /* Bookmark from XML + malformed XML extended status */
+    /* Bookmark from XML + malformed XML extended status (Win11 26100 canonical format & ERROR_INVALID_PARAMETER) */
     const WCHAR *bm_xml = L"<BookmarkList><Bookmark Channel='Application' RecordId='42' IsCurrent='true'/></BookmarkList>";
+    const WCHAR *bm_canon = L"<BookmarkList>\r\n  <Bookmark Channel='Application' RecordId='42' IsCurrent='true'/>\r\n</BookmarkList>";
     EVT_HANDLE bm2 = pCreateBM(bm_xml);
     CHECK(bm2 != NULL);
     WCHAR bm_out[512];
     DWORD bm_used = 0, bm_pc = 99;
-    CHECK(pRender(NULL, bm2, EvtRenderBookmark, sizeof bm_out, bm_out, &bm_used, &bm_pc) && bm_pc == 0 && !wcscmp(bm_out, bm_xml));
+    CHECK(pRender(NULL, bm2, EvtRenderBookmark, sizeof bm_out, bm_out, &bm_used, &bm_pc) && bm_pc == 0 && !wcscmp(bm_out, bm_canon));
     CHECK(pClose(bm2));
     SetLastError(0);
-    CHECK(!pCreateBM(L"not valid bookmark xml") && GetLastError() == 15008 /* ERROR_EVT_MALFORMED_XML_TEXT */);
+    CHECK(!pCreateBM(L"not valid bookmark xml") && GetLastError() == ERROR_INVALID_PARAMETER);
     WCHAR esbuf[256];
     DWORD esused = 0;
     CHECK(pExtStatus(0, NULL, &esused) == ERROR_INSUFFICIENT_BUFFER && esused > 1);
@@ -1005,7 +1006,7 @@ static void test_wevtapi(void)
     CHECK(pClose(penum));
 
     SetLastError(0);
-    CHECK(!pOpenPubMeta(NULL, L"NoSuchPublisher409", NULL, 0, 0) && GetLastError() == 15002);
+    CHECK(!pOpenPubMeta(NULL, L"NoSuchPublisher409", NULL, 0, 0) && GetLastError() == ERROR_FILE_NOT_FOUND);
     EVT_HANDLE pmeta = pOpenPubMeta(NULL, L"Microsoft-Windows-Eventlog", NULL, 0, 0);
     CHECK(pmeta != NULL);
     CHECK(pGetPubMeta(pmeta, EvtPublisherMetadataPublisherGuid, 0, sizeof vbuf, pv, &used) &&

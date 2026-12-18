@@ -5,6 +5,7 @@
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <setjmp.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -232,6 +233,19 @@ static void test_cmsg_param(void)
     pClose(hmsg);
 }
 
+static jmp_buf g_wvt_jb;
+static volatile LONG g_wvt_armed;
+static volatile DWORD g_wvt_exc;
+static LONG CALLBACK wvt_veh(EXCEPTION_POINTERS *ep)
+{
+    if (g_wvt_armed && ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
+        g_wvt_armed = 0;
+        g_wvt_exc = ep->ExceptionRecord->ExceptionCode;
+        longjmp(g_wvt_jb, 1);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 static void test_wintrust(void)
 {
     typedef LONG (WINAPI *fn_wvt)(HWND, GUID *, LPVOID);
@@ -279,8 +293,17 @@ static void test_wintrust(void)
     st = pWVT((HWND)(uintptr_t)-1, &act_bad, &wd);
     CHECK((DWORD)st == 0x800B0001u, "WinVerifyTrust bad_guid got 0x%08lx", (unsigned long)(DWORD)st);
 
-    st = pWVT((HWND)(uintptr_t)-1, &act_v2, NULL);
-    CHECK((DWORD)st == 0x80070057u, "WinVerifyTrust null_data got 0x%08lx", (unsigned long)(DWORD)st);
+    {
+        PVOID veh = AddVectoredExceptionHandler(1, wvt_veh);
+        g_wvt_exc = 0;
+        if (setjmp(g_wvt_jb) == 0) {
+            g_wvt_armed = 1;
+            st = pWVT((HWND)(uintptr_t)-1, &act_v2, NULL);
+            g_wvt_armed = 0;
+        }
+        RemoveVectoredExceptionHandler(veh);
+        CHECK(g_wvt_exc == EXCEPTION_ACCESS_VIOLATION, "WinVerifyTrust null_data exc=0x%08lx want C0000005", (unsigned long)g_wvt_exc);
+    }
 }
 
 static void test_firmware_table(void)

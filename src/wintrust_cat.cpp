@@ -25,6 +25,7 @@ constexpr DWORD MAX_PATH_ = 260;
 constexpr DWORD ERROR_INSUFFICIENT_BUFFER_ = 122;
 constexpr DWORD ERROR_NOT_FOUND_ = 1168;
 constexpr DWORD ERROR_FILE_NOT_FOUND_ = 2;
+constexpr DWORD ERROR_INVALID_DATA_ = 13;
 constexpr DWORD ERROR_WRITE_FAULT_ = 29;
 constexpr DWORD ERROR_FILENAME_EXCED_RANGE_ = 206;
 constexpr DWORD ERROR_CANCELLED_ = 1223;
@@ -2750,8 +2751,13 @@ static WINAPI HANDLE tt_CryptCATOpen(WCHAR *pwszFileName, DWORD fdwOpenFlags, UL
     }
     s->version = dwPublicVersion ? dwPublicVersion : 0x100;
     s->encoding = dwEncodingType ? dwEncodingType : 0x10001;
-    if (!(mode & 1 /* CRYPTCAT_OPEN_CREATENEW */) && !existing.empty())
-        load_catalog_into_store(s, existing);
+    if (!(mode & 1 /* CRYPTCAT_OPEN_CREATENEW */) && !existing.empty()) {
+        if (!load_catalog_into_store(s, existing)) {
+            delete s;
+            tt_set_last_error(ERROR_INVALID_DATA_);
+            return (HANDLE)(intptr_t)-1;
+        }
+    }
     s->bind();
 
     {

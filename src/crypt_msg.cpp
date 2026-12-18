@@ -2007,10 +2007,14 @@ static WINAPI LONG tt_WinVerifyTrust(HWND h, const GUID *action, void *data)
     }
     return r;
 }
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
+
 static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
 {
     WINTRUST_DATA_ *d = (WINTRUST_DATA_ *)data;
     if (!d || !tt_mem_readable(d, offsetof(WINTRUST_DATA_, dwProvFlags) + sizeof(DWORD))) {
+        ULONG_PTR info[2] = { 0, (ULONG_PTR)d };
+        tt_RaiseException(0xC0000005u /* STATUS_ACCESS_VIOLATION */, 0, 2, info);
         tt_set_last_error(0x80070057u);
         return (LONG)0x80070057;
     }

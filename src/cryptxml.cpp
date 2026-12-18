@@ -1964,16 +1964,16 @@ static const CRYPT_XML_ALGORITHM_INFO_ kAlgorithmInfoTable[] = {
     { sizeof(CRYPT_XML_ALGORITHM_INFO_), (const WCHAR *)u"http://www.w3.org/2001/04/xmlenc#sha256",         (const WCHAR *)u"SHA256",       CRYPT_XML_GROUP_ID_HASH_, (const WCHAR *)u"SHA256", nullptr, 0, 0, nullptr, nullptr },
     { sizeof(CRYPT_XML_ALGORITHM_INFO_), (const WCHAR *)u"http://www.w3.org/2001/04/xmldsig-more#sha384",   (const WCHAR *)u"SHA384",       CRYPT_XML_GROUP_ID_HASH_, (const WCHAR *)u"SHA384", nullptr, 0, 0, nullptr, nullptr },
     { sizeof(CRYPT_XML_ALGORITHM_INFO_), (const WCHAR *)u"http://www.w3.org/2001/04/xmlenc#sha512",         (const WCHAR *)u"SHA512",       CRYPT_XML_GROUP_ID_HASH_, (const WCHAR *)u"SHA512", nullptr, 0, 0, nullptr, nullptr },
-    { sizeof(CRYPT_XML_ALGORITHM_INFO_), (const WCHAR *)u"http://www.w3.org/2000/09/xmldsig#rsa-sha1",      (const WCHAR *)u"RSA-SHA1",     CRYPT_XML_GROUP_ID_SIGN_, (const WCHAR *)u"RSA",    (const WCHAR *)u"SHA1",   2 /* BCRYPT_PAD_PKCS1 */, 2, nullptr, nullptr },
-    { sizeof(CRYPT_XML_ALGORITHM_INFO_), (const WCHAR *)u"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256",(const WCHAR *)u"RSA-SHA256",  CRYPT_XML_GROUP_ID_SIGN_, (const WCHAR *)u"RSA",    (const WCHAR *)u"SHA256", 2, 2, nullptr, nullptr },
-    { sizeof(CRYPT_XML_ALGORITHM_INFO_), (const WCHAR *)u"http://www.w3.org/2001/04/xmldsig-more#rsa-sha384",(const WCHAR *)u"RSA-SHA384",  CRYPT_XML_GROUP_ID_SIGN_, (const WCHAR *)u"RSA",    (const WCHAR *)u"SHA384", 2, 2, nullptr, nullptr },
-    { sizeof(CRYPT_XML_ALGORITHM_INFO_), (const WCHAR *)u"http://www.w3.org/2001/04/xmldsig-more#rsa-sha512",(const WCHAR *)u"RSA-SHA512",  CRYPT_XML_GROUP_ID_SIGN_, (const WCHAR *)u"RSA",    (const WCHAR *)u"SHA512", 2, 2, nullptr, nullptr },
-    { sizeof(CRYPT_XML_ALGORITHM_INFO_), (const WCHAR *)u"http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha1",(const WCHAR *)u"ECDSA-SHA1",  CRYPT_XML_GROUP_ID_SIGN_, (const WCHAR *)u"ECDSA_P256", (const WCHAR *)u"SHA1",   0, 0, nullptr, nullptr },
-    { sizeof(CRYPT_XML_ALGORITHM_INFO_), (const WCHAR *)u"http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256",(const WCHAR *)u"ECDSA-SHA256",CRYPT_XML_GROUP_ID_SIGN_, (const WCHAR *)u"ECDSA_P256", (const WCHAR *)u"SHA256", 0, 0, nullptr, nullptr },
-    { sizeof(CRYPT_XML_ALGORITHM_INFO_), (const WCHAR *)u"http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha384",(const WCHAR *)u"ECDSA-SHA384",CRYPT_XML_GROUP_ID_SIGN_, (const WCHAR *)u"ECDSA_P384", (const WCHAR *)u"SHA384", 0, 0, nullptr, nullptr },
-    { sizeof(CRYPT_XML_ALGORITHM_INFO_), (const WCHAR *)u"http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha512",(const WCHAR *)u"ECDSA-SHA512",CRYPT_XML_GROUP_ID_SIGN_, (const WCHAR *)u"ECDSA_P521", (const WCHAR *)u"SHA512", 0, 0, nullptr, nullptr },
-    { sizeof(CRYPT_XML_ALGORITHM_INFO_), (const WCHAR *)u"http://www.w3.org/2000/09/xmldsig#dsa-sha1",      (const WCHAR *)u"DSA-SHA1",     CRYPT_XML_GROUP_ID_SIGN_, (const WCHAR *)u"DSA",    (const WCHAR *)u"SHA1",   0, 0, nullptr, nullptr },
-    { sizeof(CRYPT_XML_ALGORITHM_INFO_), (const WCHAR *)u"http://www.w3.org/2009/xmldsig11#dsa-sha256",     (const WCHAR *)u"DSA-SHA256",   CRYPT_XML_GROUP_ID_SIGN_, (const WCHAR *)u"DSA",    (const WCHAR *)u"SHA256", 0, 0, nullptr, nullptr },
+    { sizeof(CRYPT_XML_ALGORITHM_INFO_), (const WCHAR *)u"http://www.w3.org/2000/09/xmldsig#rsa-sha1",      (const WCHAR *)u"RSA-SHA1",     CRYPT_XML_GROUP_ID_SIGN_, (const WCHAR *)u"SHA1",   (const WCHAR *)u"RSA",        2 /* BCRYPT_PAD_PKCS1 */, 2, nullptr, nullptr },
+    { sizeof(CRYPT_XML_ALGORITHM_INFO_), (const WCHAR *)u"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256",(const WCHAR *)u"RSA-SHA256",  CRYPT_XML_GROUP_ID_SIGN_, (const WCHAR *)u"SHA256", (const WCHAR *)u"RSA",        2, 2, nullptr, nullptr },
+    { sizeof(CRYPT_XML_ALGORITHM_INFO_), (const WCHAR *)u"http://www.w3.org/2001/04/xmldsig-more#rsa-sha384",(const WCHAR *)u"RSA-SHA384",  CRYPT_XML_GROUP_ID_SIGN_, (const WCHAR *)u"SHA384", (const WCHAR *)u"RSA",        2, 2, nullptr, nullptr },
+    { sizeof(CRYPT_XML_ALGORITHM_INFO_), (const WCHAR *)u"http://www.w3.org/2001/04/xmldsig-more#rsa-sha512",(const WCHAR *)u"RSA-SHA512",  CRYPT_XML_GROUP_ID_SIGN_, (const WCHAR *)u"SHA512", (const WCHAR *)u"RSA",        2, 2, nullptr, nullptr },
+    { sizeof(CRYPT_XML_ALGORITHM_INFO_), (const WCHAR *)u"http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha1",(const WCHAR *)u"ECDSA-SHA1",  CRYPT_XML_GROUP_ID_SIGN_, (const WCHAR *)u"SHA1",   (const WCHAR *)u"ECDSA_P256", 0, 0, nullptr, nullptr },
+    { sizeof(CRYPT_XML_ALGORITHM_INFO_), (const WCHAR *)u"http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256",(const WCHAR *)u"ECDSA-SHA256",CRYPT_XML_GROUP_ID_SIGN_, (const WCHAR *)u"SHA256", (const WCHAR *)u"ECDSA_P256", 0, 0, nullptr, nullptr },
+    { sizeof(CRYPT_XML_ALGORITHM_INFO_), (const WCHAR *)u"http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha384",(const WCHAR *)u"ECDSA-SHA384",CRYPT_XML_GROUP_ID_SIGN_, (const WCHAR *)u"SHA384", (const WCHAR *)u"ECDSA_P384", 0, 0, nullptr, nullptr },
+    { sizeof(CRYPT_XML_ALGORITHM_INFO_), (const WCHAR *)u"http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha512",(const WCHAR *)u"ECDSA-SHA512",CRYPT_XML_GROUP_ID_SIGN_, (const WCHAR *)u"SHA512", (const WCHAR *)u"ECDSA_P521", 0, 0, nullptr, nullptr },
+    { sizeof(CRYPT_XML_ALGORITHM_INFO_), (const WCHAR *)u"http://www.w3.org/2000/09/xmldsig#dsa-sha1",      (const WCHAR *)u"DSA-SHA1",     CRYPT_XML_GROUP_ID_SIGN_, (const WCHAR *)u"SHA1",   (const WCHAR *)u"DSA",        0, 0, nullptr, nullptr },
+    { sizeof(CRYPT_XML_ALGORITHM_INFO_), (const WCHAR *)u"http://www.w3.org/2009/xmldsig11#dsa-sha256",     (const WCHAR *)u"DSA-SHA256",   CRYPT_XML_GROUP_ID_SIGN_, (const WCHAR *)u"SHA256", (const WCHAR *)u"DSA",        0, 0, nullptr, nullptr },
     { sizeof(CRYPT_XML_ALGORITHM_INFO_), (const WCHAR *)u"http://www.w3.org/2000/09/xmldsig#hmac-sha1",     (const WCHAR *)u"HMAC-SHA1",    CRYPT_XML_GROUP_ID_SIGN_, (const WCHAR *)u"SHA1",   nullptr, 0, 0, nullptr, nullptr },
     { sizeof(CRYPT_XML_ALGORITHM_INFO_), (const WCHAR *)u"http://www.w3.org/2001/04/xmldsig-more#hmac-sha256",(const WCHAR *)u"HMAC-SHA256",CRYPT_XML_GROUP_ID_SIGN_, (const WCHAR *)u"SHA256", nullptr, 0, 0, nullptr, nullptr },
     { sizeof(CRYPT_XML_ALGORITHM_INFO_), (const WCHAR *)u"http://www.w3.org/2001/04/xmldsig-more#hmac-sha384",(const WCHAR *)u"HMAC-SHA384",CRYPT_XML_GROUP_ID_SIGN_, (const WCHAR *)u"SHA384", nullptr, 0, 0, nullptr, nullptr },
@@ -3082,9 +3082,50 @@ static WINAPI HRESULT tt_CryptXmlSign(HCRYPTXML_ hSignature, ULONG_PTR hKey, DWO
     tt::ScopedLock dlk(e.doc->mtx);
     SigState &ss = *e.doc->sigs[e.sig_idx];
 
-    /* Build temporary XML with <Object> elements so internal #id references can be digested if needed */
+    /* Build temporary XML with <Object> elements so internal #id references can be digested if needed;
+     * also strip redundant default xmlns="http://www.w3.org/2000/09/xmldsig#" on <Object> children
+     * since <Signature> already declares it (matching Windows cryptxml.dll output). */
     std::string obj_concat;
     for (const auto &ox : ss.obj_xml_utf8) obj_concat += ox;
+    std::string obj_embed = obj_concat;
+    if (!obj_concat.empty()) {
+        std::string tmp_xml = "<Signature xmlns=\"" + std::string(NS_XMLDSIG) + "\">" + obj_concat + "</Signature>";
+        xmlDocPtr edoc = xmlReadMemory(tmp_xml.data(), (int)tmp_xml.size(), nullptr, "UTF-8",
+                                       XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING);
+        if (edoc) {
+            xmlNodePtr eroot = xmlDocGetRootElement(edoc);
+            if (eroot && eroot->ns) {
+                std::string stripped;
+                auto retarget_ns = [](auto &&self, xmlNodePtr node, xmlNsPtr old_ns, xmlNsPtr new_ns) -> void {
+                    if (node->ns == old_ns) node->ns = new_ns;
+                    for (xmlNodePtr ch = node->children; ch; ch = ch->next) self(self, ch, old_ns, new_ns);
+                };
+                for (xmlNodePtr obj = eroot->children; obj; obj = obj->next) {
+                    if (obj->type == XML_ELEMENT_NODE) {
+                        for (xmlNsPtr *pns = &obj->nsDef; *pns; ) {
+                            xmlNsPtr ns = *pns;
+                            if (!ns->prefix && ns->href && strcmp((const char *)ns->href, NS_XMLDSIG) == 0) {
+                                *pns = ns->next;
+                                ns->next = nullptr;
+                                retarget_ns(retarget_ns, obj, ns, eroot->ns);
+                                xmlFreeNs(ns);
+                            } else {
+                                pns = &ns->next;
+                            }
+                        }
+                    }
+                    xmlBufferPtr xbuf = xmlBufferCreate();
+                    if (xbuf) {
+                        if (xmlNodeDump(xbuf, edoc, obj, 0, 0) > 0)
+                            stripped.append((const char *)xmlBufferContent(xbuf), (size_t)xmlBufferLength(xbuf));
+                        xmlBufferFree(xbuf);
+                    }
+                }
+                if (!stripped.empty()) obj_embed = std::move(stripped);
+            }
+            xmlFreeDoc(edoc);
+        }
+    }
 
     for (auto &rp : ss.refs) {
         if (rp->digest_value.empty() && rp->has_uri && !rp->uri.empty() && rp->uri[0] == '#' && !obj_concat.empty()) {
@@ -3184,7 +3225,7 @@ static WINAPI HRESULT tt_CryptXmlSign(HCRYPTXML_ hSignature, ULONG_PTR hKey, DWO
 
     std::string full_xml = sig_open + si_xml + "<SignatureValue>" +
                            encode_base64(sig_bytes.data(), sig_bytes.size()) + "</SignatureValue>" +
-                           keyinfo_xml + obj_concat + "</Signature>";
+                           keyinfo_xml + obj_embed + "</Signature>";
 
     ss.c14n_uri = c14n_uri;
     ss.sig_alg_uri = sig_uri;

@@ -30,6 +30,9 @@
 #ifndef ERROR_NOT_FOUND
 #define ERROR_NOT_FOUND 1168
 #endif
+#ifndef ERROR_BUFFER_OVERFLOW
+#define ERROR_BUFFER_OVERFLOW 111
+#endif
 #ifndef ERROR_EVT_INVALID_EVENT_DATA
 #define ERROR_EVT_INVALID_EVENT_DATA 15005
 #endif
@@ -588,25 +591,33 @@ static WINAPI ULONG tt_TdhFormatProperty(const tdh_trace_event_info *ev_info, co
 
     switch (in_type) {
     case TDH_INTYPE_UNICODESTRING: {
-        if (prop_len > user_data_len) return ERROR_EVT_INVALID_EVENT_DATA;
-        size_t max_bytes = prop_len ? prop_len : user_data_len;
-        if (max_bytes == 0) {
-            used = 0;
-            break;
+        if (prop_len) {
+            size_t req_bytes = (size_t)prop_len * 2u;
+            if (req_bytes > user_data_len) { *consumed = 0; return ERROR_BUFFER_OVERFLOW; }
+            size_t len = 0;
+            while (len < prop_len) {
+                char16_t ch = 0;
+                memcpy(&ch, user_data + len * 2, 2);
+                if (!ch) break;
+                result.push_back(ch);
+                len++;
+            }
+            used = (USHORT)req_bytes;
+        } else if (user_data_len > 0) {
+            size_t max_w = user_data_len / 2, len = 0;
+            while (len < max_w) {
+                char16_t ch = 0;
+                memcpy(&ch, user_data + len * 2, 2);
+                if (!ch) break;
+                result.push_back(ch);
+                len++;
+            }
+            used = (USHORT)((len < max_w ? len + 1 : len) * 2);
         }
-        size_t max_w = max_bytes / 2, len = 0;
-        while (len < max_w) {
-            char16_t ch = 0;
-            memcpy(&ch, user_data + len * 2, 2);
-            if (!ch) break;
-            result.push_back(ch);
-            len++;
-        }
-        used = (USHORT)((len < max_w ? len + 1 : len) * 2);
         break;
     }
     case TDH_INTYPE_ANSISTRING: {
-        if (prop_len > user_data_len) return ERROR_EVT_INVALID_EVENT_DATA;
+        if (prop_len > user_data_len) { *consumed = 0; return ERROR_BUFFER_OVERFLOW; }
         size_t max_bytes = prop_len ? prop_len : user_data_len;
         if (max_bytes == 0) {
             used = 0;
@@ -615,7 +626,7 @@ static WINAPI ULONG tt_TdhFormatProperty(const tdh_trace_event_info *ev_info, co
         size_t len = 0;
         while (len < max_bytes && user_data[len]) len++;
         result = acp_to_u16((const char *)user_data, len);
-        used = (USHORT)(len < max_bytes ? len + 1 : len);
+        used = (USHORT)(prop_len ? prop_len : (len < max_bytes ? len + 1 : len));
         break;
     }
     case TDH_INTYPE_MANIFEST_COUNTEDSTRING:
@@ -643,7 +654,7 @@ static WINAPI ULONG tt_TdhFormatProperty(const tdh_trace_event_info *ev_info, co
     case TDH_INTYPE_INT8: {
         if (user_data_len < 1) return ERROR_EVT_INVALID_EVENT_DATA;
         int8_t v = (int8_t)user_data[0];
-        if (out_type == TDH_OUTTYPE_HEXINT8) snprintf(tmp, sizeof tmp, "0x%x", (unsigned)(uint8_t)v);
+        if (out_type == TDH_OUTTYPE_HEXINT8) snprintf(tmp, sizeof tmp, "0x%X", (unsigned)(uint8_t)v);
         else snprintf(tmp, sizeof tmp, "%d", (int)v);
         result = utf8_to_u16(tmp);
         used = 1;
@@ -652,7 +663,7 @@ static WINAPI ULONG tt_TdhFormatProperty(const tdh_trace_event_info *ev_info, co
     case TDH_INTYPE_UINT8: {
         if (user_data_len < 1) return ERROR_EVT_INVALID_EVENT_DATA;
         uint8_t v = user_data[0];
-        if (out_type == TDH_OUTTYPE_HEXINT8) snprintf(tmp, sizeof tmp, "0x%x", (unsigned)v);
+        if (out_type == TDH_OUTTYPE_HEXINT8) snprintf(tmp, sizeof tmp, "0x%X", (unsigned)v);
         else snprintf(tmp, sizeof tmp, "%u", (unsigned)v);
         result = utf8_to_u16(tmp);
         used = 1;
@@ -661,7 +672,7 @@ static WINAPI ULONG tt_TdhFormatProperty(const tdh_trace_event_info *ev_info, co
     case TDH_INTYPE_INT16: {
         if (user_data_len < 2) return ERROR_EVT_INVALID_EVENT_DATA;
         int16_t v; memcpy(&v, user_data, 2);
-        if (out_type == TDH_OUTTYPE_HEXINT16) snprintf(tmp, sizeof tmp, "0x%x", (unsigned)(uint16_t)v);
+        if (out_type == TDH_OUTTYPE_HEXINT16) snprintf(tmp, sizeof tmp, "0x%X", (unsigned)(uint16_t)v);
         else snprintf(tmp, sizeof tmp, "%d", (int)v);
         result = utf8_to_u16(tmp);
         used = 2;
@@ -671,7 +682,7 @@ static WINAPI ULONG tt_TdhFormatProperty(const tdh_trace_event_info *ev_info, co
         if (user_data_len < 2) return ERROR_EVT_INVALID_EVENT_DATA;
         uint16_t v; memcpy(&v, user_data, 2);
         if (out_type == TDH_OUTTYPE_PORT) v = (uint16_t)((v >> 8) | (v << 8));
-        if (out_type == TDH_OUTTYPE_HEXINT16) snprintf(tmp, sizeof tmp, "0x%x", (unsigned)v);
+        if (out_type == TDH_OUTTYPE_HEXINT16) snprintf(tmp, sizeof tmp, "0x%X", (unsigned)v);
         else snprintf(tmp, sizeof tmp, "%u", (unsigned)v);
         result = utf8_to_u16(tmp);
         used = 2;
@@ -681,7 +692,7 @@ static WINAPI ULONG tt_TdhFormatProperty(const tdh_trace_event_info *ev_info, co
         if (user_data_len < 4) return ERROR_EVT_INVALID_EVENT_DATA;
         int32_t v; memcpy(&v, user_data, 4);
         if (out_type == TDH_OUTTYPE_HEXINT32 || out_type == TDH_OUTTYPE_HRESULT || out_type == TDH_OUTTYPE_NTSTATUS)
-            snprintf(tmp, sizeof tmp, "0x%x", (unsigned)(uint32_t)v);
+            snprintf(tmp, sizeof tmp, "0x%X", (unsigned)(uint32_t)v);
         else
             snprintf(tmp, sizeof tmp, "%" PRId32, v);
         result = utf8_to_u16(tmp);
@@ -696,7 +707,7 @@ static WINAPI ULONG tt_TdhFormatProperty(const tdh_trace_event_info *ev_info, co
             snprintf(tmp, sizeof tmp, "%u.%u.%u.%u", v & 0xFFu, (v >> 8) & 0xFFu, (v >> 16) & 0xFFu, (v >> 24) & 0xFFu);
         } else if (in_type == TDH_INTYPE_HEXINT32 || out_type == TDH_OUTTYPE_HEXINT32 ||
                    out_type == TDH_OUTTYPE_WIN32ERROR || out_type == TDH_OUTTYPE_NTSTATUS || out_type == TDH_OUTTYPE_HRESULT) {
-            snprintf(tmp, sizeof tmp, "0x%" PRIx32, v);
+            snprintf(tmp, sizeof tmp, "0x%" PRIX32, v);
         } else {
             snprintf(tmp, sizeof tmp, "%" PRIu32, v);
         }
@@ -707,7 +718,7 @@ static WINAPI ULONG tt_TdhFormatProperty(const tdh_trace_event_info *ev_info, co
     case TDH_INTYPE_INT64: {
         if (user_data_len < 8) return ERROR_EVT_INVALID_EVENT_DATA;
         int64_t v; memcpy(&v, user_data, 8);
-        if (out_type == TDH_OUTTYPE_HEXINT64) snprintf(tmp, sizeof tmp, "0x%" PRIx64, (uint64_t)v);
+        if (out_type == TDH_OUTTYPE_HEXINT64) snprintf(tmp, sizeof tmp, "0x%" PRIX64, (uint64_t)v);
         else snprintf(tmp, sizeof tmp, "%" PRId64, v);
         result = utf8_to_u16(tmp);
         used = 8;
@@ -718,7 +729,7 @@ static WINAPI ULONG tt_TdhFormatProperty(const tdh_trace_event_info *ev_info, co
         if (user_data_len < 8) return ERROR_EVT_INVALID_EVENT_DATA;
         uint64_t v; memcpy(&v, user_data, 8);
         if (in_type == TDH_INTYPE_HEXINT64 || out_type == TDH_OUTTYPE_HEXINT64)
-            snprintf(tmp, sizeof tmp, "0x%" PRIx64, v);
+            snprintf(tmp, sizeof tmp, "0x%" PRIX64, v);
         else
             snprintf(tmp, sizeof tmp, "%" PRIu64, v);
         result = utf8_to_u16(tmp);

@@ -1908,8 +1908,8 @@ static WINAPI int tt_ASN1BEREncExplicitTag(ASN1encoding_t enc, ASN1uint32_t tag,
     if (!encode_tag_raw(enc, tag, true)) return 0;
     if (!enc_ensure(enc, 1)) return 0;
     *pLengthOffset = (ASN1uint32_t)(enc->pos - enc->buf);
-    uint8_t placeholder = (enc->eRule == ASN1_BER_RULE_CER_) ? 0x80u : 0x00u;
-    return enc_put_byte(enc, placeholder) ? 1 : 0;
+    /* Windows msasn1.dll ASN1BEREncExplicitTag always writes definite length (even under CER). */
+    return enc_put_byte(enc, 0x00u) ? 1 : 0;
 }
 
 static WINAPI int tt_ASN1BEREncEndOfContents(ASN1encoding_t enc, ASN1uint32_t LengthOffset)

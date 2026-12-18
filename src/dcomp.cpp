@@ -2575,7 +2575,7 @@ HRESULT core_surface_from_handle(Core *c, HANDLE h, tt::IUnknown **out)
 }
 
 /* the rendering device: an IDXGIDevice (DCompositionCreateDevice) or any IUnknown that is one (2/3); NULL: none */
-HRESULT create(tt::IUnknown *dev, const GUID *iid, void **out, bool is_v2 = false)
+HRESULT create(tt::IUnknown *dev, const GUID *iid, void **out, bool is_v2_or_3 = false)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = NULL;
@@ -2587,7 +2587,7 @@ HRESULT create(tt::IUnknown *dev, const GUID *iid, void **out, bool is_v2 = fals
     if (!(req == IID_IUnknown || req == IID_IDCompositionDesktopDevice || req == IID_IDCompositionDevice2 ||
           req == IID_IDCompositionDevice3 || req == IID_IDCompositionDevice))
         return E_NOINTERFACE;
-    if (is_v2 && !dev && req == IID_IDCompositionDevice2) return E_NOINTERFACE;
+    if (is_v2_or_3 && !dev && (req == IID_IDCompositionDevice2 || req == IID_IDCompositionDevice3)) return E_NOINTERFACE;
     pthread_once(&hook_once, install_factory_hook);   /* composition swapchains (made before the program needs one) */
     void *d3d = NULL;
     if (dev) {
@@ -2634,12 +2634,14 @@ static WINAPI int64_t tt_TitaniaDcompTest(int what)
 
 static WINAPI HRESULT tt_DCompositionCreateDevice(tt::IUnknown *dxgi_device, const GUID *iid, void **out) { return create(dxgi_device, iid, out); }
 static WINAPI HRESULT tt_DCompositionCreateDevice2(tt::IUnknown *rendering, const GUID *iid, void **out) { return create(rendering, iid, out, true); }
-static WINAPI HRESULT tt_DCompositionCreateDevice3(tt::IUnknown *rendering, const GUID *iid, void **out) { return create(rendering, iid, out); }
+static WINAPI HRESULT tt_DCompositionCreateDevice3(tt::IUnknown *rendering, const GUID *iid, void **out) { return create(rendering, iid, out, true); }
 struct DcompSecAttr { DWORD nLength; void *lpSecurityDescriptor; BOOL bInheritHandle; };
 static WINAPI HRESULT tt_DCompositionCreateSurfaceHandle(DWORD desiredAccess, void *securityAttributes, HANDLE *surfaceHandle)
 {
     if (!surfaceHandle || !tt_mem_writable(surfaceHandle, sizeof(HANDLE))) return E_INVALIDARG;
     *surfaceHandle = NULL;
+    /* ACCESS_SYSTEM_SECURITY (0x01000000) requires SeSecurityPrivilege -> HRESULT_FROM_NT(STATUS_PRIVILEGE_NOT_HELD). */
+    if (desiredAccess & 0x01000000u) return (HRESULT)0xD0000061u;
     if (!desiredAccess || (desiredAccess & ~COMPOSITIONOBJECT_ALL_ACCESS_) != 0) return E_INVALIDARG;
     if (securityAttributes) {
         if (!tt_mem_readable(securityAttributes, sizeof(DcompSecAttr))) return E_INVALIDARG;

@@ -3511,3 +3511,13 @@ src/webservices_xml.cpp   ^(webservices|wave_1139_sweep93_esent_mscms_tlb_ws)\b
 tests/wave_1141_fuzz_parsers_2.c ^wave_1141_fuzz_parsers_2\b
 src/vfw_codecs.cpp        ^(wave_1141_fuzz_parsers_2)\b
 src/msvfw32.cpp           ^(wave_1141_fuzz_parsers_2)\b
+# wave_1144: Wave #18 sweep96 Win11 26100 parity (msasn1_wintrust, wevtapi_etw, dcomp_d3d10_dxgi)
+tests/wave_1144_sweep96_asn1_etw_dcomp.c ^wave_1144_sweep96_asn1_etw_dcomp\b
+src/msasn1.cpp            ^(msasn1|wave_1144_sweep96_asn1_etw_dcomp)\b
+src/cryptxml.cpp          ^(wintrust_cryptnet|wave_1144_sweep96_asn1_etw_dcomp)\b
+src/wintrust_cat.cpp      ^(wintrust_cryptnet|wave_868|wave_889|wave_998|wave_1144_sweep96_asn1_etw_dcomp)\b
+src/crypt_msg.cpp         ^(crypt32|authenticode|wintrust_cryptnet|wave_936|wave_1144_sweep96_asn1_etw_dcomp)\b
+src/wevtapi.cpp           ^(eventlog|wave_1144_sweep96_asn1_etw_dcomp)\b
+src/tdh.cpp               ^(etw|wave_1144_sweep96_asn1_etw_dcomp)\b
+src/dcomp.cpp             ^(dcomp|p2_ui_435|wave_856|wave_928|wave_999|wave_1144_sweep96_asn1_etw_dcomp)\b
+src/d3d10.cpp             ^(d3d10|wave_855|wave_1144_sweep96_asn1_etw_dcomp)\b
