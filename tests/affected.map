@@ -4161,3 +4161,11 @@ src/richedit.cpp          ^(wave_1206_conf_regressions|richedit|wave_1089_wine_c
 src/p2_inst_ext.cpp       ^(wave_1206_conf_regressions|p2_diag_441|wave_874)\b
 src/process.cpp           ^(wave_1206_conf_regressions|process|ntdll)\b
 src/xaudio2_voice.cpp     ^(wave_1206_conf_regressions|xaudio2|wave_861)\b
+# wave_1208: Wine/Win11 P0 timeout/crash fixes (d2d1 Grayscale, oleaut32 CTL FindName/GetTypeInfoOfGuid, amstream WaitUntil/send_complete, wininet REQUEST_FLAGS/ReadFileEx)
+tests/wave_1208_conf_p0_timeouts.c ^wave_1208_conf_p0_timeouts\b
+src/d2d1_effect.h         ^wave_1208_conf_p0_timeouts\b
+src/d2d1_effect.cpp       ^wave_1208_conf_p0_timeouts\b
+src/d2d1_effect_render.cpp ^wave_1208_conf_p0_timeouts\b
+src/oleaut32_ext.cpp      ^wave_1208_conf_p0_timeouts\b
+src/dshow_classes.cpp     ^wave_1208_conf_p0_timeouts\b
+src/wininet.cpp           ^wave_1208_conf_p0_timeouts\b

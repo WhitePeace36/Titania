@@ -3652,6 +3652,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
         *out = nullptr;
         return E_NOINTERFACE;
     }
+    ULONG pin_ref_locked();
     void pin_ref() { AddRef(); }
     void disown()
     {
@@ -4996,9 +4997,8 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
     }
 };
 
-ULONG WINAPI CreateTypeInfo2Impl::AddRef()
+ULONG CreateTypeInfo2Impl::pin_ref_locked()
 {
-    tt::ScopedLock l(lock);
     uint32_t ext = (state & TI_REF_MASK) + 1u;
     state = (state & TI_OWNED_BIT) | ext;
     if (ext == 1u && owner && !holds_owner) {
@@ -5006,6 +5006,12 @@ ULONG WINAPI CreateTypeInfo2Impl::AddRef()
         owner->pin_ref();
     }
     return ext;
+}
+
+ULONG WINAPI CreateTypeInfo2Impl::AddRef()
+{
+    tt::ScopedLock l(lock);
+    return pin_ref_locked();
 }
 
 ULONG WINAPI CreateTypeInfo2Impl::Release()
@@ -5376,7 +5382,7 @@ HRESULT WINAPI CreateTypeLibView::GetTypeInfoOfGuid(const GUID &g, ITypeInfo **o
         tt::ScopedLock l(parent->lock);
         for (auto *x : parent->types) {
             tt::ScopedLock tl(x->lock);
-            if (x->guid == *pg) { x->pin_ref(); t = x; break; }
+            if (x->guid == *pg) { x->pin_ref_locked(); t = x; break; }
         }
     }
     if (!t) return (HRESULT)0x8002802B;
@@ -5474,12 +5480,12 @@ HRESULT WINAPI CreateTypeLibView::FindName(WCHAR *szNameBuf, ULONG, ITypeInfo **
             tt::ScopedLock tl(t->lock);
             bool added = false;
             if (ctl_ieq_wstr(t->name, szNameBuf)) {
-                t->pin_ref(); hits.push_back({ t, (MEMBERID)-1 }); added = true;
+                t->pin_ref_locked(); hits.push_back({ t, (MEMBERID)-1 }); added = true;
             }
             if (!added) {
                 for (const auto &f : t->funcs) {
                     if (ctl_ieq_wstr(f.name, szNameBuf)) {
-                        t->pin_ref(); hits.push_back({ t, f.memid }); added = true;
+                        t->pin_ref_locked(); hits.push_back({ t, f.memid }); added = true;
                         break;
                     }
                 }
@@ -5487,7 +5493,7 @@ HRESULT WINAPI CreateTypeLibView::FindName(WCHAR *szNameBuf, ULONG, ITypeInfo **
             if (!added) {
                 for (const auto &v : t->vars) {
                     if (ctl_ieq_wstr(v.name, szNameBuf)) {
-                        t->pin_ref(); hits.push_back({ t, v.memid }); added = true;
+                        t->pin_ref_locked(); hits.push_back({ t, v.memid }); added = true;
                         break;
                     }
                 }

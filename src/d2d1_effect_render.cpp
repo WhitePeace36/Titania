@@ -707,6 +707,11 @@ struct Renderer {
             row(1, 0.715 - c * 0.715 - s * 0.715, 0.715 + c * 0.285 + s * 0.140, 0.715 - c * 0.715 + s * 0.715, 0);
             row(2, 0.072 - c * 0.072 + s * 0.928, 0.072 - c * 0.072 - s * 0.283, 0.072 + c * 0.928 + s * 0.072, 0);
             row(3, 0, 0, 0, 1);
+        } else if (e.desc.kind == FX_GRAYSCALE) {
+            row(0, 0.299, 0.299, 0.299, 0);
+            row(1, 0.587, 0.587, 0.587, 0);
+            row(2, 0.114, 0.114, 0.114, 0);
+            row(3, 0, 0, 0, 1);
         } else {   /* the luminance becomes the alpha, the colour black */
             row(0, 0, 0, 0, 0.2125);
             row(1, 0, 0, 0, 0.7154);
@@ -782,7 +787,7 @@ struct Renderer {
             clamp_if(2);
             simple(o, fx, OP_MATRIX, a);
             return;
-        case FX_SATURATION: case FX_HUE: case FX_LUMINANCE:
+        case FX_SATURATION: case FX_HUE: case FX_LUMINANCE: case FX_GRAYSCALE:
             color_rows(e, fx);
             if (!h.linear) fx.flags |= F_CLAMP;   /* like the 8 bits per channel Windows uses there */
             simple(o, fx, OP_MATRIX, a);

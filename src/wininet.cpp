@@ -1458,7 +1458,7 @@ static BOOL read_ex(void *r, inet_buffers<char> *b, DWORD flags)
 {
     href h = get(r);
     if (!h) return FALSE;
-    if (!b || !tt_mem_writable(b, sizeof *b)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!b || !tt_mem_writable(b, sizeof *b) || b->dwStructSize != sizeof *b) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     DWORD n = b->dwBufferLength;
     void *buf = b->lpvBuffer;
     if (n && (!buf || !tt_mem_writable(buf, n))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -2142,7 +2142,7 @@ template <class C> static BOOL query_option(void *hh, DWORD opt, void *buf, DWOR
         return fail0(ERROR_INTERNET_INVALID_OPTION);
     case IQ_REQ_4:
         if (h->kind != K_REQUEST) { *len = 4; tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE); return FALSE; }
-        return dword(0);
+        return dword((!h->req || !tt_http_raw_size(h->req)) ? 8u /* INTERNET_REQFLAG_NO_HEADERS */ : 0u);
     case IQ_REQ_PTR:
         *len = (DWORD)sizeof(void *);
         tt_set_last_error(h->kind != K_REQUEST ? ERROR_INTERNET_INCORRECT_HANDLE_TYPE : ERROR_INTERNET_INVALID_OPTION);

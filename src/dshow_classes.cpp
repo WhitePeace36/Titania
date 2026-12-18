@@ -8129,23 +8129,24 @@ HRESULT AMStreamPin::receive_audio(IMediaSample_ *ms)
 HRESULT AMStreamPin::receive_video(IMediaSample_ *ms)
 {
     REFERENCE_TIME st = 0, en = 0;
-    ms->GetTime(&st, &en);
+    HRESULT thr = ms->GetTime(&st, &en);
     BYTE *p = nullptr;
     if (ms->GetPointer(&p) < 0 || !p) return E_POINTER;
     LONG avail = ms->GetActualDataLength();
     LONG size = ms->GetSize();
     if (avail > size) avail = size;
+    pthread_mutex_lock(lock_);
+    bool stopped = state_ == State_Stopped;
+    bool flushing = flushing_;
+    pthread_mutex_unlock(lock_);
+    if (stopped) return VFW_E_WRONG_STATE;
+    if (flushing) return S_FALSE;
     IMediaStreamFilter_ *f = filter();
     /* presented at its time on the filter's clock, as a renderer: outside lock_, the filter locks itself */
-    for (;;) {
+    if (f && thr >= 0) {
         REFERENCE_TIME now = 0;
-        if (!f || f->GetCurrentStreamTime(&now) != S_OK || now + 10000 >= st) break;
-        pthread_mutex_lock(lock_);
-        bool wait = state_ == State_Running && !flushing_;
-        REFERENCE_TIME left = (st - now) / 10000 + 1;
-        if (wait) ds::cond_wait_ms(&cv_, lock_, (DWORD)(left > 10 ? 10 : left));
-        pthread_mutex_unlock(lock_);
-        if (!wait) break;
+        if (f->GetCurrentStreamTime(&now) == S_OK && st - now >= 10000)
+            f->WaitUntil(st);
     }
     if (f) f->Release();
     HRESULT hr = S_OK;
@@ -9108,21 +9109,51 @@ public:
 class MediaStreamFilterImpl final : public tt::AggCom<MediaStreamFilterImpl, IMediaStreamFilter_> {
 public:
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_t sink_lock_ = PTHREAD_MUTEX_INITIALIZER;
     FILTER_STATE state_ = State_Stopped;
     std::shared_ptr<IReferenceClock_> clock_;
     IFilterGraph_ *graph_ = nullptr;
+    IMediaEventSink_ *sink_ = nullptr;   /* weak, like graph_ (same pattern as ds::BaseFilter) */
     REFERENCE_TIME start_ = 0;
     size_t eos_count_ = 0;   /* streams at their end */
     WCHAR name_[128] = {};
     std::vector<std::shared_ptr<IAMMediaStream_>> streams_;
+    struct Waiter {
+        HANDLE ev = nullptr;
+        std::shared_ptr<IReferenceClock_> clock;
+        DWORD_PTR cookie = 0;
+        bool cancelled = false;
+        ~Waiter() { if (ev && ds::w32.CloseHandle) ds::w32.CloseHandle(ev); }
+    };
+    std::vector<std::shared_ptr<Waiter>> waiters_;
+    uint64_t cancel_gen_ = 0;
     FilterMiscFlagsTearOff misc_{ this, 1 /* AM_FILTER_MISC_FLAGS_IS_RENDERER */ };
     MediaStreamFilterSeeking seeking_{ this };
 
+    std::vector<std::shared_ptr<Waiter>> take_waiters_locked()
+    {
+        ++cancel_gen_;
+        std::vector<std::shared_ptr<Waiter>> snap;
+        snap.swap(waiters_);
+        for (auto &w : snap) w->cancelled = true;
+        return snap;
+    }
+    static void cancel_waiters_unlocked(const std::vector<std::shared_ptr<Waiter>> &snap)
+    {
+        for (const auto &w : snap) {
+            if (w->clock && w->cookie) { tt::AppCall ac; w->clock->Unadvise(w->cookie); }
+            if (w->ev && ds::w32.SetEvent) ds::w32.SetEvent(w->ev);
+        }
+    }
+
     ~MediaStreamFilterImpl()
     {
+        cancel_waiters_unlocked(waiters_);
+        waiters_.clear();
         for (auto &s : streams_) if (s) s->JoinFilter(nullptr);
         streams_.clear();
         clock_.reset();
+        pthread_mutex_destroy(&sink_lock_);
         pthread_mutex_destroy(&lock_);
     }
 
@@ -9184,20 +9215,18 @@ public:
     /* EC_COMPLETE once every stream has ended (the graph's end-of-stream event for IMultiMediaStream) */
     void send_complete()
     {
-        IMediaEventSink_ *sink = nullptr;
-        pthread_mutex_lock(&lock_);
-        IFilterGraph_ *g = graph_;   /* not referenced: the graph holds this filter */
-        pthread_mutex_unlock(&lock_);
-        if (g && g->QueryInterface(IID_IMediaEventSink, (void **)&sink) >= 0 && sink) {
-            sink->Notify(EC_COMPLETE, S_OK, (LONG_PTR)static_cast<IBaseFilter_ *>(this));
-            sink->Release();
-        }
+        pthread_mutex_lock(&sink_lock_);
+        if (sink_) sink_->Notify(EC_COMPLETE, S_OK, (LONG_PTR)static_cast<IBaseFilter_ *>(this));
+        pthread_mutex_unlock(&sink_lock_);
     }
     HRESULT WINAPI Stop() override
     {
+        std::vector<std::shared_ptr<Waiter>> snap;
         pthread_mutex_lock(&lock_);
         set_state_locked(State_Stopped);
+        snap = take_waiters_locked();
         pthread_mutex_unlock(&lock_);
+        cancel_waiters_unlocked(snap);
         return S_OK;
     }
     HRESULT WINAPI Pause() override
@@ -9344,11 +9373,17 @@ public:
     {
         std::u16string s;
         if (n && !safe_read_wstr(n, 128, &s)) return E_POINTER;
+        IMediaEventSink_ *sink = nullptr;
+        if (g && g->QueryInterface(IID_IMediaEventSink, (void **)&sink) < 0) sink = nullptr;
         pthread_mutex_lock(&lock_);
         graph_ = g;
+        pthread_mutex_lock(&sink_lock_);
+        sink_ = sink;
+        pthread_mutex_unlock(&sink_lock_);
         name_[0] = 0;
         if (n) ds::wcopy(name_, 128, (const WCHAR *)s.c_str());
         pthread_mutex_unlock(&lock_);
+        if (sink) sink->Release();   /* weak, like graph_ */
         return S_OK;
     }
     HRESULT WINAPI QueryVendorInfo(WCHAR **info) override
@@ -9425,16 +9460,56 @@ public:
         pthread_mutex_unlock(&lock_);
         if (!c || !running) { *pCurrentStreamTime = 0; return S_FALSE; }
         REFERENCE_TIME now = 0;
-        HRESULT hr = c->GetTime(&now);
-        *pCurrentStreamTime = (hr >= 0 && now > st) ? (now - st) : 0;
+        HRESULT hr;
+        { tt::AppCall ac; hr = c->GetTime(&now); }
+        *pCurrentStreamTime = hr >= 0 ? (now - st) : 0;
         return S_OK;
     }
-    HRESULT WINAPI WaitUntil(REFERENCE_TIME) override { return S_OK; }
+    HRESULT WINAPI WaitUntil(REFERENCE_TIME wait_time) override
+    {
+        std::shared_ptr<IReferenceClock_> c;
+        REFERENCE_TIME offset = 0;
+        uint64_t gen = 0;
+        pthread_mutex_lock(&lock_);
+        c = clock_;
+        offset = start_;
+        gen = cancel_gen_;
+        pthread_mutex_unlock(&lock_);
+        if (!c || !ds::w32.CreateEventW || !ds::w32.WaitForSingleObject) return E_FAIL;
+        HANDLE ev = ds::w32.CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!ev) return E_OUTOFMEMORY;
+        auto w = std::make_shared<Waiter>();
+        w->ev = ev;
+        w->clock = c;
+        DWORD_PTR cookie = 0;
+        HRESULT hr;
+        { tt::AppCall ac; hr = c->AdviseTime(wait_time, offset, ev, &cookie); }
+        if (hr < 0) return hr;
+        w->cookie = cookie;
+        bool raced = false;
+        pthread_mutex_lock(&lock_);
+        if (cancel_gen_ != gen) raced = true;
+        else waiters_.push_back(w);
+        pthread_mutex_unlock(&lock_);
+        if (raced) {
+            { tt::AppCall ac; c->Unadvise(cookie); }
+            return S_FALSE;
+        }
+        ds::w32.WaitForSingleObject(ev, 0xFFFFFFFFu);
+        pthread_mutex_lock(&lock_);
+        waiters_.erase(std::remove(waiters_.begin(), waiters_.end(), w), waiters_.end());
+        bool cancelled = w->cancelled;
+        pthread_mutex_unlock(&lock_);
+        return cancelled ? S_FALSE : S_OK;
+    }
     HRESULT WINAPI Flush(BOOL cancel_eos) override
     {
+        std::vector<std::shared_ptr<Waiter>> snap;
         pthread_mutex_lock(&lock_);
         if (cancel_eos && eos_count_) --eos_count_;
+        snap = take_waiters_locked();
         pthread_mutex_unlock(&lock_);
+        cancel_waiters_unlocked(snap);
         return S_OK;
     }
     HRESULT WINAPI EndOfStream() override
