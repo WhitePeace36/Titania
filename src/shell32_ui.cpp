@@ -3185,19 +3185,178 @@ static WINAPI void tt_Options_RunDLL(HWND, HINSTANCE, const char *, int) {}
 static WINAPI void tt_Options_RunDLLA(HWND, HINSTANCE, const char *, int) {}
 static WINAPI void tt_Options_RunDLLW(HWND, HINSTANCE, const WCHAR *, int) {}
 static WINAPI void tt_PrepareDiscForBurnRunDllW(HWND, HINSTANCE, const WCHAR *, int) {}
-static WINAPI void tt_PrintersGetCommand_RunDLL(HWND, HINSTANCE, const char *, int) {}
-static WINAPI void tt_PrintersGetCommand_RunDLLA(HWND, HINSTANCE, const char *, int) {}
-static WINAPI void tt_PrintersGetCommand_RunDLLW(HWND, HINSTANCE, const WCHAR *, int) {}
+/* Parse "<action>,<printer>[,<arg2>]" and dispatch to SHInvokePrinterCommandW. */
+static WINAPI void tt_PrintersGetCommand_RunDLLW(HWND hwnd, HINSTANCE hinst, const WCHAR *cmd, int show)
+{
+    (void)hinst; (void)show;
+    wstr s;
+    if (!safe_read_w(cmd, s, 4096) || s.empty()) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return;
+    }
+    size_t i = 0;
+    while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) i++;
+    if (i >= s.size() || s[i] < '0' || s[i] > '9') {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return;
+    }
+    UINT action = 0;
+    while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
+        if (action > 100u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return; }
+        action = action * 10u + (UINT)(s[i] - '0');
+        i++;
+    }
+    while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) i++;
+    if (i >= s.size() || s[i] != ',') {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return;
+    }
+    i++;
+    auto read_tok = [&](wstr &out, bool &more) {
+        while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) i++;
+        bool quoted = (i < s.size() && s[i] == '"');
+        if (quoted) i++;
+        size_t start = i;
+        while (i < s.size()) {
+            if (quoted) { if (s[i] == '"') break; }
+            else if (s[i] == ',') break;
+            i++;
+        }
+        size_t end = i;
+        if (quoted && i < s.size() && s[i] == '"') i++;
+        while (!quoted && end > start && (s[end - 1] == ' ' || s[end - 1] == '\t')) end--;
+        out.assign(s.data() + start, end - start);
+        while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) i++;
+        more = (i < s.size() && s[i] == ',');
+        if (more) i++;
+    };
+    wstr buf1, buf2;
+    bool has2 = false, dummy = false;
+    read_tok(buf1, has2);
+    if (has2) read_tok(buf2, dummy);
+    tt_SHInvokePrinterCommandW(hwnd, action, buf1.empty() ? nullptr : buf1.c_str(),
+        has2 ? buf2.c_str() : nullptr, TRUE);
+}
+static WINAPI void tt_PrintersGetCommand_RunDLLA(HWND hwnd, HINSTANCE hinst, const char *cmd, int show)
+{
+    std::string a;
+    if (!safe_read_a(cmd, a, 4096) || a.empty()) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return;
+    }
+    wstr w = acp_to_w(a.c_str());
+    tt_PrintersGetCommand_RunDLLW(hwnd, hinst, w.c_str(), show);
+}
+static WINAPI void tt_PrintersGetCommand_RunDLL(HWND hwnd, HINSTANCE hinst, const char *cmd, int show)
+{
+    tt_PrintersGetCommand_RunDLLA(hwnd, hinst, cmd, show);
+}
 static WINAPI void tt_RunAsNewUser_RunDLLW(HWND, HINSTANCE, const WCHAR *, int) {}
 static WINAPI void tt_SHCreateLocalServerRunDll(HWND, HINSTANCE, const WCHAR *, int) {}
 
 /* ---- IconCache / IconTable / Overlay / Thumbnail / DPI helpers (22) ---- */
-static WINAPI HRESULT tt_SHELL32_IconCacheCreate(void) { return S_OK; }
-static WINAPI void tt_SHELL32_IconCacheDestroy(void) {}
-static WINAPI void tt_SHELL32_IconCacheHandleAssociationChanged(void) {}
-static WINAPI BOOL tt_SHELL32_IconCacheRestore(BOOL) { return TRUE; }
-static WINAPI void tt_SHELL32_IconCache_AboutToExtractIcons(void) {}
-static WINAPI void tt_SHELL32_IconCache_DoneExtractingIcons(void) {}
+namespace {
+struct IconTableEntry_u32 {
+    wstr path_lc;
+    int icon_id;
+    UINT flags;
+    int sys_idx;
+};
+pthread_mutex_t g_icon_cache_lock = PTHREAD_MUTEX_INITIALIZER;
+bool g_icon_cache_ready = false;
+uint32_t g_icon_cache_gen = 0;
+LONG g_icon_extract_depth = 0;
+std::vector<IconTableEntry_u32> g_back_icon_table;
+std::vector<IconTableEntry_u32> g_front_icon_table;
+
+bool ic_norm_path(const WCHAR *path, wstr &out)
+{
+    if (!safe_read_w(path, out, 4096) || out.empty()) return false;
+    for (WCHAR &c : out) {
+        if (c >= 'A' && c <= 'Z') c = (WCHAR)(c - 'A' + 'a');
+    }
+    return true;
+}
+int ic_table_add(std::vector<IconTableEntry_u32> &tbl, const WCHAR *path, int icon_id, UINT flags, int idx)
+{
+    wstr key;
+    if (!ic_norm_path(path, key)) return -1;
+    tt::ScopedLock l(g_icon_cache_lock);
+    for (auto &e : tbl) {
+        if (e.icon_id == icon_id && e.flags == flags && e.path_lc == key) {
+            e.sys_idx = idx;
+            return idx;
+        }
+    }
+    if (tbl.size() >= 1024u) tbl.erase(tbl.begin());
+    tbl.push_back({ std::move(key), icon_id, flags, idx });
+    return idx;
+}
+int ic_table_lookup(const std::vector<IconTableEntry_u32> &tbl, const WCHAR *path, int icon_id, UINT flags)
+{
+    wstr key;
+    if (!ic_norm_path(path, key)) return -1;
+    tt::ScopedLock l(g_icon_cache_lock);
+    for (const auto &e : tbl) {
+        if (e.icon_id == icon_id && e.flags == flags && e.path_lc == key)
+            return e.sys_idx;
+    }
+    return -1;
+}
+void ic_table_purge(std::vector<IconTableEntry_u32> &tbl, int idx)
+{
+    for (size_t i = 0; i < tbl.size();) {
+        if (tbl[i].sys_idx == idx) tbl.erase(tbl.begin() + (ptrdiff_t)i);
+        else i++;
+    }
+}
+} // namespace
+
+static WINAPI HRESULT tt_SHELL32_IconCacheCreate(void)
+{
+    tt_FileIconInit(TRUE);
+    tt::ScopedLock l(g_icon_cache_lock);
+    g_icon_cache_ready = true;
+    g_icon_cache_gen++;
+    return S_OK;
+}
+static WINAPI void tt_SHELL32_IconCacheDestroy(void)
+{
+    tt::ScopedLock l(g_icon_cache_lock);
+    g_back_icon_table.clear();
+    g_front_icon_table.clear();
+    g_icon_cache_ready = false;
+    g_icon_cache_gen++;
+}
+static WINAPI void tt_SHELL32_IconCacheHandleAssociationChanged(void)
+{
+    tt::ScopedLock l(g_icon_cache_lock);
+    g_back_icon_table.clear();
+    g_front_icon_table.clear();
+    g_icon_cache_gen++;
+}
+static WINAPI BOOL tt_SHELL32_IconCacheRestore(BOOL fRestore)
+{
+    if (fRestore) tt_FileIconInit(TRUE);
+    tt::ScopedLock l(g_icon_cache_lock);
+    if (fRestore) {
+        g_back_icon_table.clear();
+        g_front_icon_table.clear();
+    }
+    g_icon_cache_ready = true;
+    g_icon_cache_gen++;
+    return TRUE;
+}
+static WINAPI void tt_SHELL32_IconCache_AboutToExtractIcons(void)
+{
+    __atomic_add_fetch(&g_icon_extract_depth, 1, __ATOMIC_ACQ_REL);
+}
+static WINAPI void tt_SHELL32_IconCache_DoneExtractingIcons(void)
+{
+    LONG cur = __atomic_load_n(&g_icon_extract_depth, __ATOMIC_ACQUIRE);
+    while (cur > 0 && !__atomic_compare_exchange_n(&g_icon_extract_depth, &cur, cur - 1, false,
+                                                   __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+}
 static WINAPI DWORD tt_SHELL32_IconCache_ExpandEnvAndSearchPath(const WCHAR *in, WCHAR *out, DWORD cch)
 {
     size_t bytes = 0;
@@ -3205,26 +3364,73 @@ static WINAPI DWORD tt_SHELL32_IconCache_ExpandEnvAndSearchPath(const WCHAR *in,
     auto exp = TT_BUILTIN_FN("kernel32", ExpandEnvironmentStringsW, DWORD, const WCHAR *, WCHAR *, DWORD);
     return exp ? exp(in, out, cch) : 0;
 }
-static WINAPI void tt_SHELL32_IconCache_RememberRecentlyExtractedIconsW(const WCHAR *, int, HICON *, UINT) {}
-static WINAPI int tt_SHELL32_AddToBackIconTable(const WCHAR *, int, UINT, int idx) { return idx; }
-static WINAPI int tt_SHELL32_AddToFrontIconTable(const WCHAR *, int, UINT, int idx) { return idx; }
-static WINAPI int tt_SHELL32_LookupBackIconIndex(const WCHAR *, int, UINT) { return -1; }
-static WINAPI int tt_SHELL32_LookupFrontIconIndex(const WCHAR *, int, UINT) { return -1; }
-static WINAPI void tt_SHELL32_PurgeSystemIcon(int) {}
-static WINAPI int tt_SHELL32_SHAddSparseIcon(const WCHAR *, int, UINT) { return -1; }
-static WINAPI HRESULT tt_SHELL32_StampIconForFile(const WCHAR *, HICON, HICON *phiconOut)
+static WINAPI void tt_SHELL32_IconCache_RememberRecentlyExtractedIconsW(const WCHAR *path, int icon_id, HICON *phicons, UINT count)
 {
-    if (phiconOut && tt_mem_writable(phiconOut, sizeof(*phiconOut))) *phiconOut = nullptr;
-    return E_NOTIMPL;
+    if (!path || !count || (phicons && !tt_mem_readable(phicons, sizeof(HICON)))) return;
+    wstr raw;
+    if (!safe_read_w(path, raw, 4096) || raw.empty()) return;
+    int idx = tt_shfileinfo_cached_index(raw.c_str(), icon_id);
+    if (idx >= 0) ic_table_add(g_back_icon_table, raw.c_str(), icon_id, 0, idx);
 }
-static WINAPI void tt_SHELL32_RefreshOverlayImages(void) {}
+static WINAPI int tt_SHELL32_AddToBackIconTable(const WCHAR *path, int icon_id, UINT flags, int idx)
+{
+    return ic_table_add(g_back_icon_table, path, icon_id, flags, idx);
+}
+static WINAPI int tt_SHELL32_AddToFrontIconTable(const WCHAR *path, int icon_id, UINT flags, int idx)
+{
+    return ic_table_add(g_front_icon_table, path, icon_id, flags, idx);
+}
+static WINAPI int tt_SHELL32_LookupBackIconIndex(const WCHAR *path, int icon_id, UINT flags)
+{
+    return ic_table_lookup(g_back_icon_table, path, icon_id, flags);
+}
+static WINAPI int tt_SHELL32_LookupFrontIconIndex(const WCHAR *path, int icon_id, UINT flags)
+{
+    return ic_table_lookup(g_front_icon_table, path, icon_id, flags);
+}
+static WINAPI void tt_SHELL32_PurgeSystemIcon(int idx)
+{
+    tt::ScopedLock l(g_icon_cache_lock);
+    ic_table_purge(g_back_icon_table, idx);
+    ic_table_purge(g_front_icon_table, idx);
+}
+static WINAPI int tt_SHELL32_SHAddSparseIcon(const WCHAR *path, int icon_id, UINT flags)
+{
+    int existing = ic_table_lookup(g_back_icon_table, path, icon_id, flags);
+    if (existing >= 0) return existing;
+    wstr raw;
+    if (!safe_read_w(path, raw, 4096) || raw.empty()) return -1;
+    int idx = tt_shfileinfo_cached_index(raw.c_str(), icon_id);
+    if (idx < 0) return -1;
+    return ic_table_add(g_back_icon_table, raw.c_str(), icon_id, flags, idx);
+}
+static WINAPI HRESULT tt_SHELL32_StampIconForFile(const WCHAR *path, HICON hicon, HICON *phiconOut)
+{
+    if (!phiconOut || !tt_mem_writable(phiconOut, sizeof(*phiconOut))) return E_POINTER;
+    *phiconOut = nullptr;
+    wstr raw;
+    if (!hicon || !safe_read_w(path, raw, 4096) || raw.empty()) return E_INVALIDARG;
+    HICON dup = tt_DuplicateIcon(nullptr, hicon);
+    if (!dup) return E_FAIL;
+    *phiconOut = dup;
+    return S_OK;
+}
+static WINAPI void tt_SHELL32_RefreshOverlayImages(void)
+{
+    tt::ScopedLock l(g_icon_cache_lock);
+    g_icon_cache_gen++;
+}
 static WINAPI HRESULT tt_SHELL32_GetIconOverlayManager(void **ppv)
 {
     if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
     *ppv = nullptr;
     return E_NOINTERFACE;
 }
-static WINAPI HRESULT tt_SHELL32_IconOverlayManagerInit(void) { return S_OK; }
+static WINAPI HRESULT tt_SHELL32_IconOverlayManagerInit(void)
+{
+    tt_FileIconInit(TRUE);
+    return S_OK;
+}
 static WINAPI HRESULT tt_SHELL32_GetThumbnailAdornerFromFactory(void *, DWORD, void **ppv)
 {
     if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
@@ -3235,11 +3441,30 @@ static WINAPI HRESULT tt_SHELL32_GetThumbnailAdornerFromFactory2(void *, DWORD, 
 {
     return tt_SHELL32_GetThumbnailAdornerFromFactory(nullptr, 0, ppv);
 }
-static WINAPI HRESULT tt_SHELL32_ShowHideIconOnlyOnDesktop(const GUID *) { return S_OK; }
-static WINAPI HRESULT tt_SHELL32_GetDPIAdjustedLogicalSize(HWND, int logical, int *pOut)
+static WINAPI HRESULT tt_SHELL32_ShowHideIconOnlyOnDesktop(const GUID *pclsid)
+{
+    if (!pclsid || !tt_mem_readable(pclsid, sizeof(GUID))) return E_INVALIDARG;
+    return S_OK;
+}
+static WINAPI HRESULT tt_SHELL32_GetDPIAdjustedLogicalSize(HWND hwnd, int logical, int *pOut)
 {
     if (!pOut || !tt_mem_writable(pOut, sizeof(*pOut))) return E_INVALIDARG;
-    *pOut = logical;
+    UINT dpi = 96u;
+    if (hwnd) {
+        auto gdw = TT_BUILTIN_FN("user32", GetDpiForWindow, UINT, HWND);
+        if (gdw) {
+            UINT d = gdw(hwnd);
+            if (d) dpi = d;
+        }
+    } else {
+        auto gds = TT_BUILTIN_FN("user32", GetDpiForSystem, UINT);
+        if (gds) {
+            UINT d = gds();
+            if (d) dpi = d;
+        }
+    }
+    int64_t num = (int64_t)logical * (int64_t)dpi;
+    *pOut = (int)(num >= 0 ? (num + 48) / 96 : (num - 48) / 96);
     return S_OK;
 }
 

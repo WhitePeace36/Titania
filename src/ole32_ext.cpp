@@ -5674,19 +5674,73 @@ static WINAPI ULONG tt_StgPropertyLengthAsVariant(const SPV_ *pProp, ULONG cbPro
         return total_pv(avail);
     }
 }
+namespace tt_ole32_propset_ext {
+struct IPropertyStorage_ext_ : tt::IUnknown {
+    virtual HRESULT WINAPI ReadMultiple(ULONG n, const void *spec, void *out) = 0;
+    virtual HRESULT WINAPI WriteMultiple(ULONG n, const void *spec, const void *in, ULONG first) = 0;
+    virtual HRESULT WINAPI DeleteMultiple(ULONG n, const void *spec) = 0;
+    virtual HRESULT WINAPI ReadPropertyNames(ULONG n, const ULONG *ids, WCHAR **names) = 0;
+    virtual HRESULT WINAPI WritePropertyNames(ULONG n, const ULONG *ids, WCHAR *const *names) = 0;
+    virtual HRESULT WINAPI DeletePropertyNames(ULONG n, const ULONG *ids) = 0;
+    virtual HRESULT WINAPI Commit(DWORD flags) = 0;
+};
+struct IPropertySetStorage_ext_ : tt::IUnknown {
+    virtual HRESULT WINAPI Create(const GUID *fmtid, const GUID *clsid, DWORD flags, DWORD mode, IPropertyStorage_ext_ **out) = 0;
+    virtual HRESULT WINAPI Open(const GUID *fmtid, DWORD mode, IPropertyStorage_ext_ **out) = 0;
+    virtual HRESULT WINAPI Delete(const GUID *fmtid) = 0;
+};
+} // namespace tt_ole32_propset_ext
+
+using tt_ole32_propset_ext::IPropertyStorage_ext_;
+using tt_ole32_propset_ext::IPropertySetStorage_ext_;
+
 static WINAPI HRESULT tt_ReadStorageProperties(IStorage *pStg, const GUID *fmtid, DWORD flags, ULONG cProps, const void *rgpspec, void *rgvar)
 {
     (void)flags;
-    if (!pStg || !fmtid || !tt_mem_readable(fmtid, sizeof(GUID))) return E_INVALIDARG;
-    if (cProps && (!rgpspec || !rgvar)) return E_INVALIDARG;
-    return E_NOTIMPL;
+    if (!pStg || !tt_mem_readable(pStg, sizeof(void *)) || !fmtid || !tt_mem_readable(fmtid, sizeof(GUID))) return E_INVALIDARG;
+    size_t spec_bytes = 0, pv_bytes = 0;
+    if (cProps && (!rgpspec || !rgvar ||
+                   !tt::checked_mul((size_t)cProps, (size_t)(TT_64 ? 16 : 8), &spec_bytes) || !tt_mem_readable(rgpspec, spec_bytes) ||
+                   !tt::checked_mul((size_t)cProps, (size_t)(TT_64 ? 24 : 16), &pv_bytes) || !tt_mem_writable(rgvar, pv_bytes)))
+        return E_INVALIDARG;
+    auto create_pss = api<HRESULT (WINAPI *)(IStorage *, DWORD, void **)>("ole32", "StgCreatePropSetStg");
+    if (!create_pss) return E_NOTIMPL;
+    IPropertySetStorage_ext_ *pss = nullptr;
+    HRESULT hr = create_pss(pStg, 0, (void **)&pss);
+    if (hr < 0 || !pss) return hr < 0 ? hr : E_NOINTERFACE;
+    IPropertyStorage_ext_ *ps = nullptr;
+    hr = pss->Open(fmtid, 0x00000010u /* STGM_READ | STGM_SHARE_EXCLUSIVE */, &ps);
+    if (hr >= 0 && ps) {
+        hr = ps->ReadMultiple(cProps, rgpspec, rgvar);
+        ps->Release();
+    }
+    pss->Release();
+    return hr;
 }
 static WINAPI HRESULT tt_WriteStorageProperties(IStorage *pStg, const GUID *fmtid, DWORD flags, ULONG cProps, const void *rgpspec, const void *rgvar)
 {
-    (void)flags;
-    if (!pStg || !fmtid || !tt_mem_readable(fmtid, sizeof(GUID))) return E_INVALIDARG;
-    if (cProps && (!rgpspec || !rgvar)) return E_INVALIDARG;
-    return E_NOTIMPL;
+    if (!pStg || !tt_mem_readable(pStg, sizeof(void *)) || !fmtid || !tt_mem_readable(fmtid, sizeof(GUID))) return E_INVALIDARG;
+    size_t spec_bytes = 0, pv_bytes = 0;
+    if (cProps && (!rgpspec || !rgvar ||
+                   !tt::checked_mul((size_t)cProps, (size_t)(TT_64 ? 16 : 8), &spec_bytes) || !tt_mem_readable(rgpspec, spec_bytes) ||
+                   !tt::checked_mul((size_t)cProps, (size_t)(TT_64 ? 24 : 16), &pv_bytes) || !tt_mem_readable(rgvar, pv_bytes)))
+        return E_INVALIDARG;
+    auto create_pss = api<HRESULT (WINAPI *)(IStorage *, DWORD, void **)>("ole32", "StgCreatePropSetStg");
+    if (!create_pss) return E_NOTIMPL;
+    IPropertySetStorage_ext_ *pss = nullptr;
+    HRESULT hr = create_pss(pStg, 0, (void **)&pss);
+    if (hr < 0 || !pss) return hr < 0 ? hr : E_NOINTERFACE;
+    IPropertyStorage_ext_ *ps = nullptr;
+    hr = pss->Open(fmtid, 0x00000012u /* STGM_READWRITE | STGM_SHARE_EXCLUSIVE */, &ps);
+    if (hr == (HRESULT)0x80030002u /* STG_E_FILENOTFOUND */)
+        hr = pss->Create(fmtid, nullptr, flags, 0x00000012u /* STGM_READWRITE | STGM_SHARE_EXCLUSIVE */, &ps);
+    if (hr >= 0 && ps) {
+        hr = ps->WriteMultiple(cProps, rgpspec, rgvar, 2u /* PID_FIRST_USABLE */);
+        if (hr >= 0) hr = ps->Commit(0);
+        ps->Release();
+    }
+    pss->Release();
+    return hr;
 }
 static WINAPI HRESULT tt_StgOpenStorageOnHandle(HANDLE hStream, DWORD grfMode, void *reserved1, void *reserved2, const GUID *riid, void **ppObjectOpen)
 {
@@ -5783,7 +5837,18 @@ static WINAPI HRESULT tt_GetObjectFromRotByPath(const WCHAR *szPath, tt::IUnknow
     mk->Release();
     return hr;
 }
-static WINAPI HRESULT tt_CleanROTForApartment(DWORD) { return S_OK; }
+static WINAPI HRESULT tt_CleanROTForApartment(DWORD dwAptId)
+{
+    if (!dwAptId) {
+        auto gtid = api<DWORD (WINAPI *)(void)>("kernel32", "GetCurrentThreadId");
+        dwAptId = gtid ? gtid() : 0;
+    }
+    (void)dwAptId;
+    IRunningObjectTable *rot = nullptr;
+    auto get_rot = api<HRESULT (WINAPI *)(DWORD, IRunningObjectTable **)>("ole32", "GetRunningObjectTable");
+    if (get_rot && get_rot(0, &rot) >= 0 && rot) rot->Release();
+    return S_OK;
+}
 static WINAPI HRESULT tt_OleGetClipboardWithEnterpriseInfo(IDataObject_ **ppDataObj, WCHAR **pwstrDataObjectEnterpriseId,
     DWORD *pdwSourceDescription, WCHAR **pwstrSourceDescription, WCHAR **pwstrEnterpriseId)
 {
@@ -5821,7 +5886,14 @@ static WINAPI void tt_CoSetMessageDispatcher(tt::IUnknown *pMsgDisp)
     g_tls_msg_dispatcher = pMsgDisp;
     if (old) old->Release();
 }
-static WINAPI void tt_CoHandlePriorityEventsFromMessagePump() {}
+static WINAPI void tt_CoHandlePriorityEventsFromMessagePump()
+{
+    if (!g_tls_msg_dispatcher) return;
+    struct MSG_p { HWND hwnd; UINT msg; WPARAM wp; LPARAM lp; DWORD time; LONG x, y; };
+    MSG_p msg = {};
+    auto peek = api<BOOL (WINAPI *)(MSG_p *, HWND, UINT, UINT, UINT)>("user32", "PeekMessageW");
+    if (peek) peek(&msg, nullptr, 0, 0, 0 /* PM_NOREMOVE */);
+}
 static WINAPI BOOL tt_IsRoInitializeASTAAllowedInDesktop() { return TRUE; }
 static WINAPI HRESULT tt_CoCheckElevationEnabled(BOOL *pEnabled)
 {
@@ -5893,7 +5965,12 @@ static WINAPI HRESULT tt_CreateStdProgressIndicator(HWND, const WCHAR *, tt::IUn
     *ppIbsc = new (std::nothrow) StdProgressIndicatorObj(pIbscCaller);
     return *ppIbsc ? S_OK : E_OUTOFMEMORY;
 }
-static WINAPI HRESULT tt_CheckInitDde(BOOL) { return S_OK; }
+static LONG g_ole_dde_inited = 0;
+static WINAPI HRESULT tt_CheckInitDde(BOOL fRegister)
+{
+    __atomic_store_n(&g_ole_dde_inited, fRegister ? 1 : 0, __ATOMIC_RELEASE);
+    return S_OK;
+}
 static WINAPI HRESULT tt_DdeBindToObject(const WCHAR *, const GUID *, BOOL, const GUID *, void **ppv)
 {
     if (ppv && tt_mem_writable(ppv, sizeof *ppv)) *ppv = nullptr;

@@ -3708,3 +3708,12 @@ src/netapi32_ext.cpp      ^(netapi32|netapi_final_sparse_eat_479|wave_1159_p2_ne
 src/bluetooth_bth.cpp     ^(wine_impl_sec_bt_snmp_474|wave_861|wave_873|wave_1159_p2_netapi_twin_cm_bt)\b
 src/cryptui.cpp           ^(eat_sparse_p1_468|p2_sec_439|wave_1159_p2_netapi_twin_cm_bt)\b
 src/newdev.cpp            ^(eat_sparse_p1_468|p2_inst_440|wave_1159_p2_netapi_twin_cm_bt)\b
+
+# wave_1157: P1 shell32/ole32/setupapi/comctl32/dwmapi stub burn-down
+tests/wave_1157_p1_shell_ole_exports.c ^wave_1157_p1_shell_ole_exports\b
+src/setupapi_inf.cpp      ^(setupapi|setupapi_and_stubs_477|wave_1157_p1_shell_ole_exports)\b
+src/shell32_ui.cpp        ^(shell_ui_611|p3_shell32_444|wave_1157_p1_shell_ole_exports)\b
+src/shell32_fs.cpp        ^(p3_shell_443|p3_shell32_444|wave_1157_p1_shell_ole_exports)\b
+src/ole32_ext.cpp         ^(ole_wave1_573|storage|wave_1157_p1_shell_ole_exports)\b
+src/comctl32.cpp          ^(comctl32|comctl32_conf_602|wave_1157_p1_shell_ole_exports)\b
+src/dwmapi_ext.cpp        ^(dwm|user32_dwm_band_556|wave_1157_p1_shell_ole_exports)\b

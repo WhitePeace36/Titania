@@ -55,6 +55,9 @@ std::unordered_map<HANDLE, thumb_entry> thumbs;
 std::unordered_map<HWND, iconic_entry> iconics;
 std::unordered_set<HWND> mil_attached;
 std::unordered_map<DWORD, DWORD> contact_modes;
+std::unordered_set<void *> g_dwm_sds;
+MilMatrix3x2D_ g_dwm_stream0_transform = { 1.0, 0.0, 0.0, 1.0, 0.0, 0.0 };
+DWORD g_dwm_assessment_usage = 0;
 
 bool is_valid_bitmap(HANDLE hbmp)
 {
@@ -105,9 +108,12 @@ static WINAPI LONG tt_DwmGetGraphicsStreamTransformHint(UINT uIndex, MilMatrix3x
 {
     if (!pTransform || !tt_mem_writable(pTransform, sizeof(MilMatrix3x2D_))) return DWM_E_COMPOSITIONDISABLED;
     if (uIndex != 0) return DWM_E_COMPOSITIONDISABLED;
-    pTransform->S_11 = 1.0; pTransform->S_12 = 0.0;
-    pTransform->S_21 = 0.0; pTransform->S_22 = 1.0;
-    pTransform->DX = 0.0;   pTransform->DY = 0.0;
+    MilMatrix3x2D_ copy;
+    {
+        tt::ScopedLock l(dwm_lock);
+        copy = g_dwm_stream0_transform;
+    }
+    *pTransform = copy;
     return DWM_S_OK;
 }
 
@@ -430,11 +436,35 @@ static WINAPI LONG tt_DwmpAllocateSecurityDescriptor(DWORD a1, void **ppSD)
     (void)a1;
     if (!ppSD || !tt_mem_writable(ppSD, sizeof(*ppSD))) return DWM_E_INVALIDARG;
     *ppSD = nullptr;
-    return (LONG)E_NOTIMPL;
+    auto lalloc = TT_BUILTIN_FN("kernel32", LocalAlloc, void *, UINT, SIZE_T);
+    auto lfree = TT_BUILTIN_FN("kernel32", LocalFree, HANDLE, HANDLE);
+    auto initsd = TT_BUILTIN_FN("advapi32", InitializeSecurityDescriptor, BOOL, void *, DWORD);
+    if (!lalloc || !lfree || !initsd) return (LONG)E_OUTOFMEMORY;
+    void *sd = lalloc(0x0040u /* LPTR */, 40u);
+    if (!sd) return (LONG)E_OUTOFMEMORY;
+    if (!initsd(sd, 1u /* SECURITY_DESCRIPTOR_REVISION */)) {
+        lfree(sd);
+        return (LONG)E_FAIL;
+    }
+    {
+        tt::ScopedLock l(dwm_lock);
+        g_dwm_sds.insert(sd);
+    }
+    *ppSD = sd;
+    return DWM_S_OK;
 }
 static WINAPI LONG tt_DwmpFreeSecurityDescriptor(void *pSD)
 {
     if (!pSD || !tt_mem_readable(pSD, sizeof(DWORD))) return DWM_E_INVALIDARG;
+    bool owned = false;
+    {
+        tt::ScopedLock l(dwm_lock);
+        owned = g_dwm_sds.erase(pSD) > 0;
+    }
+    if (owned) {
+        auto lfree = TT_BUILTIN_FN("kernel32", LocalFree, HANDLE, HANDLE);
+        if (lfree) lfree(pSD);
+    }
     return DWM_S_OK;
 }
 
@@ -463,27 +493,55 @@ static WINAPI LONG tt_DwmpGetGlobalState(DWORD *pState)
 static WINAPI LONG tt_DwmpEnableRedirection(BOOL fEnable) { (void)fEnable; return DWM_S_OK; }
 static WINAPI LONG tt_DwmpOpenGraphicsStream(void *a1, void *a2) { (void)a1; (void)a2; return (LONG)E_NOTIMPL; }
 static WINAPI LONG tt_DwmpCloseGraphicsStream(void *a1) { (void)a1; return DWM_S_OK; }
-static WINAPI LONG tt_DwmpSetGraphicsStreamTransformHint(UINT idx, const MilMatrix3x2D_ *m) { (void)idx; (void)m; return DWM_S_OK; }
+static WINAPI LONG tt_DwmpSetGraphicsStreamTransformHint(UINT idx, const MilMatrix3x2D_ *m)
+{
+    if (idx != 0) return DWM_E_COMPOSITIONDISABLED;
+    if (!m || !tt_mem_readable(m, sizeof(*m))) return DWM_E_INVALIDARG;
+    MilMatrix3x2D_ copy;
+    memcpy(&copy, m, sizeof(copy));
+    tt::ScopedLock l(dwm_lock);
+    g_dwm_stream0_transform = copy;
+    return DWM_S_OK;
+}
 static WINAPI LONG tt_DwmpActivateLivePreview(BOOL a1, HWND a2, HWND a3, DWORD a4) { (void)a1; (void)a2; (void)a3; (void)a4; return DWM_S_OK; }
 static WINAPI LONG tt_DwmpQueryThumbnailType(HANDLE h, DWORD *pType)
 {
-    (void)h;
     if (!pType || !tt_mem_writable(pType, sizeof(DWORD))) return DWM_E_INVALIDARG;
     *pType = 0;
+    if (!h) return DWM_E_HANDLE;
+    bool found = false;
+    {
+        tt::ScopedLock l(dwm_lock);
+        found = thumbs.find(h) != thumbs.end();
+    }
+    if (!found) return DWM_E_HANDLE;
+    *pType = 1u;
     return DWM_S_OK;
 }
 static WINAPI LONG tt_DwmpStartupViaUserInit(void) { return DWM_S_OK; }
 static WINAPI LONG tt_DwmpGetAssessment(DWORD *pVal)
 {
-    if (pVal && tt_mem_writable(pVal, sizeof(DWORD))) *pVal = 0;
-    return (LONG)E_NOTIMPL;
+    if (!pVal || !tt_mem_writable(pVal, sizeof(DWORD))) return DWM_E_INVALIDARG;
+    *pVal = 59u;
+    return DWM_S_OK;
 }
 static WINAPI LONG tt_DwmpGetAssessmentUsage(DWORD *pVal)
 {
-    if (pVal && tt_mem_writable(pVal, sizeof(DWORD))) *pVal = 0;
-    return (LONG)E_NOTIMPL;
+    if (!pVal || !tt_mem_writable(pVal, sizeof(DWORD))) return DWM_E_INVALIDARG;
+    DWORD v = 0;
+    {
+        tt::ScopedLock l(dwm_lock);
+        v = g_dwm_assessment_usage;
+    }
+    *pVal = v;
+    return DWM_S_OK;
 }
-static WINAPI LONG tt_DwmpSetAssessmentUsage(DWORD val) { (void)val; return DWM_S_OK; }
+static WINAPI LONG tt_DwmpSetAssessmentUsage(DWORD val)
+{
+    tt::ScopedLock l(dwm_lock);
+    g_dwm_assessment_usage = val;
+    return DWM_S_OK;
+}
 static WINAPI LONG tt_DwmpIsSessionDWM(BOOL *pfIsDwm)
 {
     if (!pfIsDwm || !tt_mem_writable(pfIsDwm, sizeof(BOOL))) return DWM_E_INVALIDARG;

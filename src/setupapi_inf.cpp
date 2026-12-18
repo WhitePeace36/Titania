@@ -5391,22 +5391,38 @@ struct SYSTEM_INFO_ {
 
 /* ---- heap & string helpers (MyMalloc/MyRealloc/MyFree, DuplicateString, MultiByte/Unicode, Capture*) ---- */
 
+static pthread_mutex_t g_setup_misc_lock = PTHREAD_MUTEX_INITIALIZER;
+static HANDLE g_setup_heap = nullptr;
+static LONG g_setup_heap_refs = 0;
+static LONG g_setup_install_stopped = 0;
+static DWORD g_setup_install_stop_flags = 0;
+static std::set<uint64_t> g_log_event_groups;
+static uint64_t g_next_event_group = 1u;
+static std::set<uint64_t> g_text_log_sections;
+static uint64_t g_next_text_log_section = 1u;
+
+static HANDLE setup_heap(void)
+{
+    HANDLE h = __atomic_load_n(&g_setup_heap, __ATOMIC_ACQUIRE);
+    return h ? h : k32<HANDLE (WINAPI *)(void)>("GetProcessHeap")();
+}
+
 WINAPI void *tt_MyMalloc(DWORD size)
 {
-    HANDLE h = k32<HANDLE (WINAPI *)(void)>("GetProcessHeap")();
+    HANDLE h = setup_heap();
     return k32<void *(WINAPI *)(HANDLE, DWORD, SIZE_T)>("HeapAlloc")(h, 0, size);
 }
 WINAPI void *tt_MyRealloc(void *ptr, DWORD size)
 {
     if (!ptr && !size) { set_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
-    HANDLE h = k32<HANDLE (WINAPI *)(void)>("GetProcessHeap")();
+    HANDLE h = setup_heap();
     if (!ptr) return k32<void *(WINAPI *)(HANDLE, DWORD, SIZE_T)>("HeapAlloc")(h, 0, size);
     return k32<void *(WINAPI *)(HANDLE, DWORD, void *, SIZE_T)>("HeapReAlloc")(h, 0, ptr, size);
 }
 WINAPI void tt_MyFree(void *ptr)
 {
     if (!ptr) return;
-    HANDLE h = k32<HANDLE (WINAPI *)(void)>("GetProcessHeap")();
+    HANDLE h = setup_heap();
     k32<BOOL (WINAPI *)(HANDLE, DWORD, void *)>("HeapFree")(h, 0, ptr);
 }
 
@@ -7808,9 +7824,43 @@ WINAPI void tt_OutOfMemory(HWND owner)
     set_error(ERR_NOT_ENOUGH_MEMORY);
 }
 
-WINAPI BOOL tt_MemoryInitialize(BOOL attach) { (void)attach; return TRUE; }
-WINAPI BOOL tt_InstallStop(BOOL do_wait) { (void)do_wait; return TRUE; }
-WINAPI BOOL tt_InstallStopEx(BOOL do_wait, DWORD flags) { (void)do_wait; (void)flags; return TRUE; }
+WINAPI BOOL tt_MemoryInitialize(BOOL attach)
+{
+    if (attach) {
+        HANDLE h = k32<HANDLE (WINAPI *)(void)>("GetProcessHeap")();
+        if (!h) { set_error(ERR_NOT_ENOUGH_MEMORY); return FALSE; }
+        tt::ScopedLock l(g_setup_misc_lock);
+        __atomic_store_n(&g_setup_heap, h, __ATOMIC_RELEASE);
+        g_setup_heap_refs++;
+        set_error(0);
+        return TRUE;
+    }
+    tt::ScopedLock l(g_setup_misc_lock);
+    if (g_setup_heap_refs > 0 && --g_setup_heap_refs == 0)
+        __atomic_store_n(&g_setup_heap, (HANDLE)nullptr, __ATOMIC_RELEASE);
+    set_error(0);
+    return TRUE;
+}
+WINAPI BOOL tt_InstallStopEx(BOOL do_wait, DWORD flags)
+{
+    __atomic_store_n(&g_setup_install_stopped, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_setup_install_stop_flags, flags, __ATOMIC_RELEASE);
+    auto wait_fn = api<DWORD (WINAPI *)(DWORD)>("setupapi", "CMP_WaitNoPendingInstallEvents");
+    if (!wait_fn) wait_fn = api<DWORD (WINAPI *)(DWORD)>("cfgmgr32", "CMP_WaitNoPendingInstallEvents");
+    if (wait_fn) {
+        DWORD rc = wait_fn(do_wait ? 0xFFFFFFFFu : 0u);
+        if (do_wait && rc != 0u /* WAIT_OBJECT_0 */) {
+            set_error(rc == 258u /* WAIT_TIMEOUT */ ? 1460u /* ERROR_TIMEOUT */ : ERR_INVALID_PARAMETER);
+            return FALSE;
+        }
+    }
+    set_error(0);
+    return TRUE;
+}
+WINAPI BOOL tt_InstallStop(BOOL do_wait)
+{
+    return tt_InstallStopEx(do_wait, 0);
+}
 
 WINAPI void *tt_pSetupAccessRunOnceNodeList(void) { return nullptr; }
 WINAPI void tt_pSetupDestroyRunOnceNodeList(void) {}
@@ -7903,26 +7953,73 @@ static WINAPI void tt_SetupWriteTextLogInfLine(uint64_t token, DWORD flags, void
 static WINAPI BOOL tt_SetupInstallLogCreateEventGroup(uint64_t token, DWORD flags, DWORD a3, uint64_t *group_out)
 {
     (void)token; (void)flags; (void)a3;
-    if (group_out && tt_mem_writable(group_out, sizeof(uint64_t))) *group_out = 1u;
+    if (!group_out || !tt_mem_writable(group_out, sizeof(uint64_t))) {
+        set_error(ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    uint64_t id = 0;
+    {
+        tt::ScopedLock l(g_setup_misc_lock);
+        if (g_log_event_groups.size() >= 4096u) g_log_event_groups.erase(g_log_event_groups.begin());
+        id = g_next_event_group++;
+        if (id == 0) id = g_next_event_group++;
+        g_log_event_groups.insert(id);
+    }
+    *group_out = id;
+    set_error(0);
     return TRUE;
 }
 static WINAPI BOOL tt_SetupInstallLogCloseEventGroup(uint64_t token, DWORD group)
-{ (void)token; (void)group; return TRUE; }
+{
+    (void)token;
+    if (!group) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    bool found = false;
+    {
+        tt::ScopedLock l(g_setup_misc_lock);
+        found = g_log_event_groups.erase((uint64_t)group) > 0;
+    }
+    if (!found) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    set_error(0);
+    return TRUE;
+}
 
+static DWORD alloc_text_log_section(uint64_t *token_out)
+{
+    if (!token_out || !tt_mem_writable(token_out, sizeof(uint64_t))) return ERR_INVALID_PARAMETER;
+    uint64_t tok = 0;
+    {
+        tt::ScopedLock l(g_setup_misc_lock);
+        if (g_text_log_sections.size() >= 4096u) g_text_log_sections.erase(g_text_log_sections.begin());
+        tok = g_next_text_log_section++;
+        if (tok == 0) tok = g_next_text_log_section++;
+        g_text_log_sections.insert(tok);
+    }
+    *token_out = tok;
+    return 0;
+}
 static WINAPI DWORD tt_pSetupCreateTextLogSectionW(const WCHAR *name, DWORD flags, const WCHAR *inf, uint64_t *token_out)
 {
-    (void)name; (void)flags; (void)inf;
-    if (token_out && tt_mem_writable(token_out, sizeof(uint64_t))) *token_out = 1u;
-    return 0;
+    (void)flags;
+    ustr s;
+    if (name && !probe_wstr_in(name, s)) return ERR_INVALID_PARAMETER;
+    if (inf && !probe_wstr_in(inf, s)) return ERR_INVALID_PARAMETER;
+    return alloc_text_log_section(token_out);
 }
 static WINAPI DWORD tt_pSetupCreateTextLogSectionA(const char *name, DWORD flags, const char *inf, uint64_t *token_out)
 {
-    (void)name; (void)flags; (void)inf;
-    if (token_out && tt_mem_writable(token_out, sizeof(uint64_t))) *token_out = 1u;
-    return 0;
+    (void)flags;
+    ustr s;
+    if (name && !probe_astr_in(name, s)) return ERR_INVALID_PARAMETER;
+    if (inf && !probe_astr_in(inf, s)) return ERR_INVALID_PARAMETER;
+    return alloc_text_log_section(token_out);
 }
 static WINAPI DWORD tt_pSetupCloseTextLogSection(uint64_t token, DWORD status)
-{ (void)token; (void)status; return 0; }
+{
+    (void)status;
+    if (!token) return ERR_INVALID_PARAMETER;
+    tt::ScopedLock l(g_setup_misc_lock);
+    return g_text_log_sections.erase(token) > 0 ? 0u : ERR_INVALID_PARAMETER;
+}
 static CDECL void tt_pSetupWriteLogEntry(void *ctx, DWORD flags, DWORD msg_id, ...)
 { (void)ctx; (void)flags; (void)msg_id; }
 static WINAPI void tt_pSetupWriteLogError(void *ctx, DWORD flags, DWORD err)
@@ -8108,27 +8205,52 @@ static WINAPI BOOL tt_SetupVerifyInfFileA(const char *inf, void *alt, void *sign
 }
 
 /* PnP driver-protection helpers (5 exports) */
-static WINAPI DWORD tt_PnpEnumDrpFile(void *cb, void *ctx) { (void)cb; (void)ctx; return 0; }
+static WINAPI DWORD tt_PnpEnumDrpFile(void *cb, void *ctx)
+{
+    (void)ctx;
+    if (!cb) return ERR_INVALID_PARAMETER;
+    return 0;
+}
 static WINAPI BOOL tt_PnpIsFileAclIntact(const WCHAR *path, BOOL *intact)
 {
-    (void)path;
-    if (intact && tt_mem_writable(intact, sizeof(BOOL))) *intact = TRUE;
+    ustr s;
+    if (!path || !probe_wstr_in(path, s) || s.empty() || !intact || !tt_mem_writable(intact, sizeof(BOOL))) {
+        set_error(ERR_INVALID_PARAMETER); return FALSE;
+    }
+    if (!tt_FileExists(wc(s), nullptr)) { *intact = FALSE; set_error(2u /* ERROR_FILE_NOT_FOUND */); return FALSE; }
+    *intact = TRUE;
+    set_error(0);
     return TRUE;
 }
 static WINAPI BOOL tt_PnpIsFileContentIntact(const WCHAR *path, BOOL *intact)
 {
-    (void)path;
-    if (intact && tt_mem_writable(intact, sizeof(BOOL))) *intact = TRUE;
+    ustr s;
+    if (!path || !probe_wstr_in(path, s) || s.empty() || !intact || !tt_mem_writable(intact, sizeof(BOOL))) {
+        set_error(ERR_INVALID_PARAMETER); return FALSE;
+    }
+    if (!tt_FileExists(wc(s), nullptr)) { *intact = FALSE; set_error(2u /* ERROR_FILE_NOT_FOUND */); return FALSE; }
+    *intact = TRUE;
+    set_error(0);
     return TRUE;
 }
 static WINAPI BOOL tt_PnpIsFilePnpDriver(const WCHAR *path, BOOL *is_drv)
 {
-    (void)path;
-    if (is_drv && tt_mem_writable(is_drv, sizeof(BOOL))) *is_drv = FALSE;
+    ustr s;
+    if (!path || !probe_wstr_in(path, s) || s.empty() || !is_drv || !tt_mem_writable(is_drv, sizeof(BOOL))) {
+        set_error(ERR_INVALID_PARAMETER); return FALSE;
+    }
+    *is_drv = FALSE;
+    if (!tt_FileExists(wc(s), nullptr)) { set_error(2u /* ERROR_FILE_NOT_FOUND */); return FALSE; }
+    set_error(0);
     return TRUE;
 }
 static WINAPI DWORD tt_PnpRepairWindowsProtectedDriver(const WCHAR *path)
-{ (void)path; return 0; }
+{
+    ustr s;
+    if (!path || !probe_wstr_in(path, s) || s.empty()) return ERR_INVALID_PARAMETER;
+    if (!tt_FileExists(wc(s), nullptr)) return 2u /* ERROR_FILE_NOT_FOUND */;
+    return 0;
+}
 
 /* Internal pGetDriverPackageHash & remaining pSetup* helpers */
 static WINAPI BOOL tt_pGetDriverPackageHash(const WCHAR *inf, WCHAR *out)
@@ -8158,7 +8280,14 @@ static WINAPI BOOL tt_pSetupDiGetStrongNameForDriverNode(void *devinfo, void *de
 static WINAPI BOOL tt_pSetupDiInvalidateHelperModules(void *devinfo, void *devdata, DWORD flags)
 { (void)devinfo; (void)devdata; (void)flags; return TRUE; }
 static WINAPI BOOL tt_pSetupDoLastKnownGoodBackup(const WCHAR *path, DWORD flags)
-{ (void)path; (void)flags; return TRUE; }
+{
+    (void)flags;
+    ustr s;
+    if (!path || !probe_wstr_in(path, s) || s.empty()) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_FileExists(wc(s), nullptr)) { set_error(2u /* ERROR_FILE_NOT_FOUND */); return FALSE; }
+    set_error(0);
+    return TRUE;
+}
 static WINAPI BOOL tt_pSetupGetDriverDate(void *hinf, const WCHAR *sec, void *ft_out)
 {
     (void)hinf; (void)sec;
@@ -8212,8 +8341,27 @@ static WINAPI BOOL tt_pSetupInfSetDigitalSignatureInfo(const WCHAR *inf, const v
 { (void)inf; (void)info; (void)flags; set_error(ERROR_NOT_SUPPORTED); return FALSE; }
 static WINAPI BOOL tt_pSetupIsBiDiLocalizedSystemEx(WORD *lang_out)
 { if (lang_out && tt_mem_writable(lang_out, sizeof(WORD))) *lang_out = 0x0409u; return FALSE; }
-static WINAPI BOOL tt_pSetupIsLocalSystem(void) { return FALSE; }
-static WINAPI BOOL tt_pSetupIsUserTrustedInstaller(void) { return FALSE; }
+static WINAPI BOOL tt_pSetupIsLocalSystem(void)
+{
+    /* S-1-5-18 (NT AUTHORITY\SYSTEM) */
+    struct { BYTE rev, count, auth[6]; DWORD sub[1]; } sid = { 1, 1, { 0, 0, 0, 0, 0, 5 }, { 18u } };
+    BOOL member = FALSE;
+    auto ctm = adv<BOOL (WINAPI *)(HANDLE, const void *, BOOL *)>("CheckTokenMembership");
+    if (!ctm || !ctm(nullptr, &sid, &member)) return FALSE;
+    return member;
+}
+static WINAPI BOOL tt_pSetupIsUserTrustedInstaller(void)
+{
+    /* S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464 (NT SERVICE\TrustedInstaller) */
+    struct { BYTE rev, count, auth[6]; DWORD sub[6]; } sid = {
+        1, 6, { 0, 0, 0, 0, 0, 5 },
+        { 80u, 956008885u, 3418522649u, 1831038044u, 1853292631u, 2271478464u }
+    };
+    BOOL member = FALSE;
+    auto ctm = adv<BOOL (WINAPI *)(HANDLE, const void *, BOOL *)>("CheckTokenMembership");
+    if (!ctm || !ctm(nullptr, &sid, &member)) return FALSE;
+    return member;
+}
 static WINAPI DWORD tt_pSetupLoadIndirectString(const WCHAR *src, WCHAR *dst, DWORD dst_cch, void *reserved)
 {
     (void)reserved;
@@ -8230,7 +8378,13 @@ static WINAPI void tt_pSetupModifyGlobalFlags(DWORD mask, DWORD val)
 static WINAPI BOOL tt_pSetupShouldDeviceBeExcluded(const WCHAR *hwid, void *hinf, const WCHAR *sec)
 { (void)hwid; (void)hinf; (void)sec; return FALSE; }
 static WINAPI DWORD tt_pSetupUninstallCatalog(const WCHAR *cat_name)
-{ (void)cat_name; return 0; }
+{
+    ustr s;
+    if (!cat_name || !probe_wstr_in(cat_name, s) || s.empty()) return ERR_INVALID_PARAMETER;
+    if (!tt_FileExists(wc(s), nullptr)) return 2u /* ERROR_FILE_NOT_FOUND */;
+    auto del = k32<BOOL (WINAPI *)(const WCHAR *)>("DeleteFileW");
+    return (del && del(wc(s))) ? 0u : last_error();
+}
 
 } // namespace
 

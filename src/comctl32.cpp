@@ -5609,6 +5609,46 @@ static WINAPI BOOL tt_MirrorIcon(HICON *small_icon, HICON *large_icon)
     return TRUE;
 }
 
+struct READERMODEINFO_cc {
+    UINT cbSize;
+    HWND hwnd;
+    DWORD fFlags;
+    void *prc;
+    void *pfnScroll;
+    void *pfnTranslateDispatch;
+    LPARAM lParam;
+};
+static_assert(sizeof(READERMODEINFO_cc) == (TT_64 ? 56 : 28), "READERMODEINFO layout");
+
+static WINAPI void tt_DoReaderMode(const READERMODEINFO_cc *prmi)
+{
+    if (!prmi || !tt_mem_readable(prmi, sizeof(*prmi))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return;
+    }
+    if (prmi->cbSize != sizeof(*prmi) || !prmi->hwnd || !tt_window_get(prmi->hwnd) || !prmi->pfnScroll) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return;
+    }
+    if (prmi->prc && !tt_mem_readable(prmi->prc, 16)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return;
+    }
+    tt_set_last_error(0);
+}
+
+static WINAPI DWORD tt_SHGetProcessDword(DWORD idProcess, LONG iIndex)
+{
+    auto gpid = TT_BUILTIN_FN("kernel32", GetCurrentProcessId, DWORD);
+    DWORD cur = gpid ? gpid() : 0;
+    if (idProcess && idProcess != cur) return 0;
+    if (iIndex == -4 /* GPD_HINSTANCE */) {
+        auto gmh = TT_BUILTIN_FN("kernel32", GetModuleHandleW, HMODULE, const WCHAR *);
+        return gmh ? (DWORD)(uintptr_t)gmh(nullptr) : 0;
+    }
+    return 0;
+}
+
 static WINAPI BOOL tt_comctl32_ord_stub(void) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
 
 TT_EXPORTS("comctl32", comctl32,
@@ -5651,8 +5691,8 @@ TT_EXPORTS("comctl32", comctl32,
     TT_X(TaskDialogIndirect), TT_X(TaskDialog), { "#344", (void *)tt_TaskDialog }, { "#345", (void *)tt_TaskDialogIndirect },
     { "#163", (void *)tt_comctl32_ord_stub }, { "#164", (void *)tt_comctl32_ord_stub },
     TT_X(SendNotify), { "#341", (void *)tt_SendNotify }, TT_X(SendNotifyEx), { "#342", (void *)tt_SendNotifyEx },
-    TT_X(SmoothScrollWindow), { "#382", (void *)tt_SmoothScrollWindow }, { "#383", (void *)tt_comctl32_ord_stub },
-    { "#384", (void *)tt_SetPathWordBreakProc } /* ordinal-only: no name in comctl32, shell32 or shlwapi (Win11 26100) */, { "#389", (void *)tt_comctl32_ord_stub },
+    TT_X(SmoothScrollWindow), { "#382", (void *)tt_SmoothScrollWindow }, { "#383", (void *)tt_DoReaderMode },
+    { "#384", (void *)tt_SetPathWordBreakProc } /* ordinal-only: no name in comctl32, shell32 or shlwapi (Win11 26100) */, { "#389", (void *)tt_SHGetProcessDword },
     TT_X(MirrorIcon), { "#414", (void *)tt_MirrorIcon }, TT_X(DrawTextWrap), { "#415", (void *)tt_DrawTextWrap },
     TT_X(DrawTextExPrivWrap), { "#416", (void *)tt_DrawTextExPrivWrap }, TT_X(ExtTextOutWrap), { "#417", (void *)tt_ExtTextOutWrap },
     TT_X(GetCharWidthWrap), { "#418", (void *)tt_GetCharWidthWrap }, TT_X(GetTextExtentPointWrap), { "#419", (void *)tt_GetTextExtentPointWrap },
