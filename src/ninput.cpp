@@ -33,11 +33,13 @@
 
 namespace {
 
-constexpr HRESULT S_OK_            = (HRESULT)0x00000000;
-constexpr HRESULT E_POINTER_       = (HRESULT)0x80004003;
-constexpr HRESULT E_HANDLE_        = (HRESULT)0x80070006;
-constexpr HRESULT E_OUTOFMEMORY_   = (HRESULT)0x8007000E;
-constexpr HRESULT E_INVALIDARG_    = (HRESULT)0x80070057;
+constexpr HRESULT S_OK_                  = (HRESULT)0x00000000;
+constexpr HRESULT E_ILLEGAL_METHOD_CALL_ = (HRESULT)0x8000000E;
+constexpr HRESULT E_POINTER_             = (HRESULT)0x80004003;
+constexpr HRESULT E_HANDLE_              = (HRESULT)0x80070006;
+constexpr HRESULT E_OUTOFMEMORY_         = (HRESULT)0x8007000E;
+constexpr HRESULT E_INVALIDARG_          = (HRESULT)0x80070057;
+constexpr HRESULT INPUT_E_PACKET_        = (HRESULT)0x80400003;
 
 /* ---- Interaction Context constants (interactioncontext.h) ---- */
 
@@ -878,6 +880,10 @@ static WINAPI HRESULT tt_RegisterOutputCallbackInteractionContext(
 {
     InteractionContext *ctx = acquire_ctx(interactionContext);
     if (!ctx) return E_HANDLE_;
+    if (!outputCallback) {
+        ctx->release();
+        return E_POINTER_;
+    }
 
     pthread_mutex_lock(&ctx->lock);
     ctx->callback = outputCallback;
@@ -1066,9 +1072,24 @@ static WINAPI HRESULT tt_GetInertiaParameterInteractionContext(
         return E_INVALIDARG_;
     }
 
+    UINT32 need_flag = 0;
+    if (inertiaParameter == INERTIA_PARAM_TRANS_DECEL_ || inertiaParameter == INERTIA_PARAM_TRANS_DISP_)
+        need_flag = CFG_MANIPULATION_TRANS_INERTIA_;
+    else if (inertiaParameter == INERTIA_PARAM_ROT_DECEL_ || inertiaParameter == INERTIA_PARAM_ROT_ANGLE_)
+        need_flag = CFG_MANIPULATION_ROT_INERTIA_;
+    else
+        need_flag = CFG_MANIPULATION_SCALE_INERTIA_;
+
     pthread_mutex_lock(&ctx->lock);
+    UINT32 mcfg = ctx->config_flags[INTERACTION_ID_MANIPULATION_ - 1];
+    bool enabled = ((mcfg & CFG_MANIPULATION_) != 0) && ((mcfg & need_flag) != 0);
     float out = ctx->inertia_params[inertiaParameter - 1];
     pthread_mutex_unlock(&ctx->lock);
+
+    if (!enabled) {
+        ctx->release();
+        return E_ILLEGAL_METHOD_CALL_;
+    }
 
     memcpy(value, &out, sizeof out);
     ctx->release();
@@ -1135,8 +1156,14 @@ static WINAPI HRESULT tt_GetCrossSlideParameterInteractionContext(
     if (threshold >= CROSS_SLIDE_THRESHOLD_COUNT_) { ctx->release(); return E_INVALIDARG_; }
 
     pthread_mutex_lock(&ctx->lock);
+    bool enabled = (ctx->config_flags[INTERACTION_ID_CROSS_SLIDE_ - 1] & CFG_CROSS_SLIDE_) != 0;
     float out = ctx->cross_slide_dist[threshold];
     pthread_mutex_unlock(&ctx->lock);
+
+    if (!enabled) {
+        ctx->release();
+        return E_ILLEGAL_METHOD_CALL_;
+    }
 
     memcpy(distance, &out, sizeof out);
     ctx->release();
@@ -1153,6 +1180,7 @@ static WINAPI HRESULT tt_SetMouseWheelParameterInteractionContext(
         return E_INVALIDARG_;
     }
     if (!isfinite(value)) { ctx->release(); return E_INVALIDARG_; }
+    if (parameter == WHEEL_PARAM_SCALE_ && (value <= 0.0f || value == 1.0f)) { ctx->release(); return E_INVALIDARG_; }
     if (parameter != WHEEL_PARAM_ROT_ && value < 0.0f) { ctx->release(); return E_INVALIDARG_; }
 
     pthread_mutex_lock(&ctx->lock);
@@ -1320,6 +1348,13 @@ static WINAPI HRESULT tt_ProcessBufferedPacketsInteractionContext(HANDLE interac
     pthread_mutex_lock(&ctx->lock);
     std::vector<POINTER_INFO_> batch;
     batch.swap(ctx->buffered);
+    for (const auto &pkt : batch) {
+        if (!pkt.sourceDevice || pkt.pointerId == 0 || pkt.pointerType == 0 || pkt.pointerType > 5u) {
+            pthread_mutex_unlock(&ctx->lock);
+            ctx->release();
+            return INPUT_E_PACKET_;
+        }
+    }
     for (const auto &pkt : batch)
         process_single_packet_locked(ctx, pkt, outputs);
     cb = ctx->callback;
@@ -1353,6 +1388,12 @@ static WINAPI HRESULT tt_ProcessPointerFramesInteractionContext(
 
     std::vector<POINTER_INFO_> copy(total);
     memcpy(copy.data(), pointerInfo, bytes);
+    for (size_t i = 0; i < total; ++i) {
+        if (!copy[i].sourceDevice || copy[i].pointerId == 0 || copy[i].pointerType == 0 || copy[i].pointerType > 5u) {
+            ctx->release();
+            return INPUT_E_PACKET_;
+        }
+    }
 
     std::vector<INTERACTION_CONTEXT_OUTPUT_> outputs;
     INTERACTION_CONTEXT_OUTPUT_CALLBACK_ cb = nullptr;

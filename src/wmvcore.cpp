@@ -430,6 +430,38 @@ struct IWMWriterPreprocess_ : tt::IUnknown {
     virtual HRESULT WINAPI PreprocessSample(DWORD input, QWORD sample_time, DWORD flags, INSSBuffer_ *sample) = 0;
     virtual HRESULT WINAPI EndPreprocessingPass(DWORD input, DWORD flags) = 0;
 };
+struct IWMIndexer_ : tt::IUnknown {
+    virtual HRESULT WINAPI StartIndexing(const WCHAR *url, tt::IUnknown *cb, void *ctx) = 0;
+    virtual HRESULT WINAPI Cancel() = 0;
+};
+struct IWMIndexer2_ : IWMIndexer_ {
+    virtual HRESULT WINAPI Configure(WORD stream, int index_type, void *interval, void *type) = 0;
+};
+struct IWMWriterSink_ : tt::IUnknown {
+    virtual HRESULT WINAPI OnHeader(INSSBuffer_ *header) = 0;
+    virtual HRESULT WINAPI IsRealTime(BOOL *real_time) = 0;
+    virtual HRESULT WINAPI AllocateDataUnit(DWORD size, INSSBuffer_ **unit) = 0;
+    virtual HRESULT WINAPI OnDataUnit(INSSBuffer_ *unit) = 0;
+    virtual HRESULT WINAPI OnEndWriting() = 0;
+};
+struct IWMWriterFileSink_ : IWMWriterSink_ {
+    virtual HRESULT WINAPI Open(const WCHAR *filename) = 0;
+};
+struct IWMWriterNetworkSink_ : IWMWriterSink_ {
+    virtual HRESULT WINAPI SetMaximumClients(DWORD max_clients) = 0;
+    virtual HRESULT WINAPI GetMaximumClients(DWORD *max_clients) = 0;
+    virtual HRESULT WINAPI SetNetworkProtocol(int proto) = 0;
+    virtual HRESULT WINAPI GetNetworkProtocol(int *proto) = 0;
+    virtual HRESULT WINAPI GetHostURL(WCHAR *url, DWORD *len) = 0;
+    virtual HRESULT WINAPI Open(DWORD *port) = 0;
+    virtual HRESULT WINAPI Disconnect() = 0;
+    virtual HRESULT WINAPI Close() = 0;
+};
+struct IWMWriterPushSink_ : IWMWriterSink_ {
+    virtual HRESULT WINAPI Connect(const WCHAR *url, const WCHAR *tmpl, BOOL auto_destroy) = 0;
+    virtual HRESULT WINAPI Disconnect() = 0;
+    virtual HRESULT WINAPI EndSession() = 0;
+};
 
 #define WM_IID(name, a) TT_GUID(name, a, 0x2b2b, 0x11d3, 0xb3, 0x6b, 0x00, 0xc0, 0x4f, 0x61, 0x08, 0xff)
 WM_IID(IID_IWMReaderCallback, 0x96406bd8); WM_IID(IID_IWMReaderCallbackAdvanced, 0x96406beb);
@@ -437,6 +469,10 @@ WM_IID(IID_IWMStreamConfig, 0x96406bdc); WM_IID(IID_IWMProfile, 0x96406bdb); WM_
 WM_IID(IID_IWMOutputMediaProps, 0x96406bd7); WM_IID(IID_IWMMetadataEditor, 0x96406bd9); WM_IID(IID_IWMReader, 0x96406bd6);
 WM_IID(IID_IWMReaderAdvanced, 0x96406bea); WM_IID(IID_IWMHeaderInfo, 0x96406bda);
 WM_IID(IID_IWMWriter, 0x96406bd4); WM_IID(IID_IWMWriterAdvanced, 0x96406be3);
+WM_IID(IID_IWMWriterSink, 0x96406be4); WM_IID(IID_IWMWriterFileSink, 0x96406be5); WM_IID(IID_IWMWriterNetworkSink, 0x96406be7);
+TT_GUID(IID_IWMIndexer, 0x6d7cdc71, 0x9888, 0x11d3, 0x8e, 0xdc, 0x00, 0xc0, 0x4f, 0x61, 0x09, 0xcf);
+TT_GUID(IID_IWMIndexer2, 0xb70f1e42, 0x6255, 0x4df0, 0xa6, 0xb9, 0x02, 0xb2, 0x12, 0xd9, 0xe2, 0xbb);
+TT_GUID(IID_IWMWriterPushSink, 0xdc10e6a5, 0x072c, 0x467d, 0xbf, 0x57, 0x63, 0x30, 0xa9, 0xdd, 0xe1, 0x2a);
 TT_GUID(IID_IWMWriterAdvanced2, 0x962dc1ec, 0xc046, 0x4db8, 0x9c, 0xc7, 0x26, 0xce, 0xae, 0x50, 0x08, 0x17);
 TT_GUID(IID_IWMWriterAdvanced3, 0x2cd6492d, 0x7c37, 0x4e76, 0x9d, 0x3b, 0x59, 0x26, 0x11, 0x83, 0xa2, 0x2e);
 TT_GUID(IID_IWMWriterPreprocess, 0xfc54a285, 0x38c4, 0x45b5, 0xaa, 0x23, 0x85, 0xb9, 0xf7, 0xcb, 0x42, 0x4b);
@@ -2874,13 +2910,96 @@ public:
     HRESULT WINAPI Flush() override { return S_OK; }
 };
 
+class Indexer final : public tt::Com<Indexer, IWMIndexer2_> {
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IWMIndexer, &IID_IWMIndexer2 }); }
+    HRESULT WINAPI StartIndexing(const WCHAR *url, tt::IUnknown *cb, void *) override { return (url && cb) ? E_NOTIMPL : E_INVALIDARG; }
+    HRESULT WINAPI Cancel() override { return S_OK; }
+    HRESULT WINAPI Configure(WORD, int, void *, void *) override { return S_OK; }
+};
+
+class WriterFileSink final : public tt::Com<WriterFileSink, IWMWriterFileSink_> {
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IWMWriterSink, &IID_IWMWriterFileSink }); }
+    HRESULT WINAPI OnHeader(INSSBuffer_ *) override { return S_OK; }
+    HRESULT WINAPI IsRealTime(BOOL *rt) override { if (!rt || !tt_mem_writable(rt, sizeof(*rt))) return E_POINTER; *rt = FALSE; return S_OK; }
+    HRESULT WINAPI AllocateDataUnit(DWORD sz, INSSBuffer_ **u) override
+    {
+        if (!u || !tt_mem_writable(u, sizeof(*u))) return E_POINTER;
+        *u = nullptr;
+        auto *b = new (std::nothrow) Buffer(sz);
+        if (!b || !b->ok()) { if (b) b->Release(); return E_OUTOFMEMORY; }
+        *u = b;
+        return S_OK;
+    }
+    HRESULT WINAPI OnDataUnit(INSSBuffer_ *u) override { return u ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI OnEndWriting() override { return S_OK; }
+    HRESULT WINAPI Open(const WCHAR *fn) override { return fn ? S_OK : E_INVALIDARG; }
+};
+
+class WriterNetworkSink final : public tt::Com<WriterNetworkSink, IWMWriterNetworkSink_> {
+    DWORD max_clients_ = 5;
+    int proto_ = 0;
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IWMWriterSink, &IID_IWMWriterNetworkSink }); }
+    HRESULT WINAPI OnHeader(INSSBuffer_ *) override { return S_OK; }
+    HRESULT WINAPI IsRealTime(BOOL *rt) override { if (!rt || !tt_mem_writable(rt, sizeof(*rt))) return E_POINTER; *rt = TRUE; return S_OK; }
+    HRESULT WINAPI AllocateDataUnit(DWORD sz, INSSBuffer_ **u) override
+    {
+        if (!u || !tt_mem_writable(u, sizeof(*u))) return E_POINTER;
+        *u = nullptr;
+        auto *b = new (std::nothrow) Buffer(sz);
+        if (!b || !b->ok()) { if (b) b->Release(); return E_OUTOFMEMORY; }
+        *u = b;
+        return S_OK;
+    }
+    HRESULT WINAPI OnDataUnit(INSSBuffer_ *u) override { return u ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI OnEndWriting() override { return S_OK; }
+    HRESULT WINAPI SetMaximumClients(DWORD m) override { max_clients_ = m; return S_OK; }
+    HRESULT WINAPI GetMaximumClients(DWORD *m) override { if (!m || !tt_mem_writable(m, sizeof(*m))) return E_POINTER; *m = max_clients_; return S_OK; }
+    HRESULT WINAPI SetNetworkProtocol(int p) override { proto_ = p; return S_OK; }
+    HRESULT WINAPI GetNetworkProtocol(int *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = proto_; return S_OK; }
+    HRESULT WINAPI GetHostURL(WCHAR *url, DWORD *len) override { return copy_wstr("http://localhost/", url, len); }
+    HRESULT WINAPI Open(DWORD *port) override { if (!port || !tt_mem_writable(port, sizeof(*port))) return E_POINTER; return E_NOTIMPL; }
+    HRESULT WINAPI Disconnect() override { return S_OK; }
+    HRESULT WINAPI Close() override { return S_OK; }
+};
+
+class WriterPushSink final : public tt::Com<WriterPushSink, IWMWriterPushSink_> {
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IWMWriterSink, &IID_IWMWriterPushSink }); }
+    HRESULT WINAPI OnHeader(INSSBuffer_ *) override { return S_OK; }
+    HRESULT WINAPI IsRealTime(BOOL *rt) override { if (!rt || !tt_mem_writable(rt, sizeof(*rt))) return E_POINTER; *rt = TRUE; return S_OK; }
+    HRESULT WINAPI AllocateDataUnit(DWORD sz, INSSBuffer_ **u) override
+    {
+        if (!u || !tt_mem_writable(u, sizeof(*u))) return E_POINTER;
+        *u = nullptr;
+        auto *b = new (std::nothrow) Buffer(sz);
+        if (!b || !b->ok()) { if (b) b->Release(); return E_OUTOFMEMORY; }
+        *u = b;
+        return S_OK;
+    }
+    HRESULT WINAPI OnDataUnit(INSSBuffer_ *u) override { return u ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI OnEndWriting() override { return S_OK; }
+    HRESULT WINAPI Connect(const WCHAR *url, const WCHAR *, BOOL) override { return url ? E_NOTIMPL : E_INVALIDARG; }
+    HRESULT WINAPI Disconnect() override { return S_OK; }
+    HRESULT WINAPI EndSession() override { return S_OK; }
+};
+
 }   /* namespace */
 
 /* ================================================================== exports */
 
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
+static void wmv_raise_av(ULONG_PTR write, ULONG_PTR addr)
+{
+    ULONG_PTR info[2] = { write, addr };
+    tt_RaiseException(0xC0000005u /* STATUS_ACCESS_VIOLATION */, 0, 2, info);
+}
+
 static WINAPI HRESULT tt_WMCreateSyncReader(tt::IUnknown *, DWORD, IWMSyncReader_ **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) { wmv_raise_av(1, (ULONG_PTR)out); return E_POINTER; }
     *out = new (std::nothrow) SyncReader;
     if (!*out) return E_OUTOFMEMORY;
     tt_set_last_error(ERROR_SUCCESS);
@@ -2910,17 +3029,37 @@ static WINAPI HRESULT tt_WMCreateEditor(IWMMetadataEditor_ **out)
 }
 static WINAPI HRESULT tt_WMCreateWriter(tt::IUnknown *, IWMWriter_ **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) { wmv_raise_av(1, (ULONG_PTR)out); return E_POINTER; }
     *out = new (std::nothrow) Writer;
     if (!*out) return E_OUTOFMEMORY;
     tt_set_last_error(ERROR_SUCCESS);
     return S_OK;
 }
 static WINAPI HRESULT tt_WMCreateWriterPriv(IWMWriter_ **out) { return tt_WMCreateWriter(nullptr, out); }
-static WINAPI HRESULT tt_WMCreateIndexer(void **out) { if (!out) return E_INVALIDARG; *out = nullptr; return E_NOTIMPL; }
-static WINAPI HRESULT tt_WMCreateWriterFileSink(void **out) { if (!out) return E_INVALIDARG; *out = nullptr; return E_NOTIMPL; }
-static WINAPI HRESULT tt_WMCreateWriterNetworkSink(void **out) { if (!out) return E_INVALIDARG; *out = nullptr; return E_NOTIMPL; }
-static WINAPI HRESULT tt_WMCreateWriterPushSink(void **out) { if (!out) return E_INVALIDARG; *out = nullptr; return E_NOTIMPL; }
+static WINAPI HRESULT tt_WMCreateIndexer(IWMIndexer_ **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
+    *out = new (std::nothrow) Indexer;
+    return *out ? S_OK : E_OUTOFMEMORY;
+}
+static WINAPI HRESULT tt_WMCreateWriterFileSink(IWMWriterFileSink_ **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return (HRESULT)0x8000FFFFu; /* E_UNEXPECTED (Win11 26100) */
+    *out = new (std::nothrow) WriterFileSink;
+    return *out ? S_OK : E_OUTOFMEMORY;
+}
+static WINAPI HRESULT tt_WMCreateWriterNetworkSink(IWMWriterNetworkSink_ **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = new (std::nothrow) WriterNetworkSink;
+    return *out ? S_OK : E_OUTOFMEMORY;
+}
+static WINAPI HRESULT tt_WMCreateWriterPushSink(IWMWriterPushSink_ **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = new (std::nothrow) WriterPushSink;
+    return *out ? S_OK : E_OUTOFMEMORY;
+}
 static WINAPI HRESULT tt_WMCreateBackupRestorer(tt::IUnknown *, void **)
 {
     return (HRESULT)0xC00D271Du; /* NS_E_DRM_INVALID_APPLICATION (Win10/11) */
@@ -2929,11 +3068,11 @@ static WINAPI HRESULT tt_WMCreateBackupRestorerPrivate(tt::IUnknown *cb, void **
 {
     return tt_WMCreateBackupRestorer(cb, out);
 }
-/* no DRM: nothing is protected, but empty/missing-path checks match Win11 26100 */
+/* no DRM: fail-closed *prot = TRUE before opening, Win32 file/path errors match Win11 26100 */
 static WINAPI HRESULT tt_WMIsContentProtected(const WCHAR *path, BOOL *prot)
 {
     if (!path || !prot || !tt_mem_writable(prot, sizeof(*prot))) return E_INVALIDARG;
-    *prot = 0;
+    *prot = TRUE;
     size_t plen = 0;
     if (!tt_safe_cwcsnlen(path, 32768, &plen)) return E_INVALIDARG;
     if (plen == 0) {
@@ -2945,19 +3084,17 @@ static WINAPI HRESULT tt_WMIsContentProtected(const WCHAR *path, BOOL *prot)
         if (path[i] == '\\' || path[i] == '/' || path[i] == ':') { has_dir = true; break; }
     }
     if (has_dir) {
-        std::string u8 = tt::U8(path).c_str();
-        char *ux = tt_win_to_unix(u8.c_str());
-        bool exists = false;
-        if (ux) {
-            struct stat st;
-            exists = (stat(ux, &st) == 0);
-            free(ux);
-        }
-        if (!exists) {
-            tt_set_last_error(ERROR_PATH_NOT_FOUND);
-            return (HRESULT)0x80070003u;
+        typedef DWORD (WINAPI *gfa_t)(const WCHAR *);
+        static void *s_gfa = nullptr;
+        auto gfa = (gfa_t)tt_cached_builtin(&s_gfa, "kernel32", "GetFileAttributesW");
+        if (gfa && gfa(path) == 0xFFFFFFFFu) {
+            DWORD e = tt_get_last_error();
+            if (!e) e = ERROR_FILE_NOT_FOUND;
+            tt_set_last_error(e);
+            return (HRESULT)(0x80070000u | (e & 0xFFFFu));
         }
     }
+    *prot = FALSE;
     return S_FALSE;
 }
 /* S_OK when the URL has no extension or names a supported media extension (Win11 26100) */
@@ -3001,7 +3138,7 @@ static WINAPI HRESULT tt_WMValidateData(BYTE *pbData, DWORD *pdwDataSize)
         0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11,
         0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62, 0xCE, 0x6C
     };
-    constexpr DWORD MIN_VALIDATE_BYTES = 104;
+    constexpr DWORD MIN_VALIDATE_BYTES = 512;
     if (!pbData) {
         *pdwDataSize = MIN_VALIDATE_BYTES;
         return S_OK;

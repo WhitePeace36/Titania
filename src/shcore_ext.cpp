@@ -1618,7 +1618,7 @@ static WINAPI DWORD sh_thread_with_handle_entry(void *param)
 /* ================================================================== DPI / scale exports */
 static WINAPI int tt_GetScaleFactorForDevice(int deviceType)
 {
-    if (deviceType != 0 /* DEVICE_PRIMARY */ && deviceType != 1 /* DEVICE_IMMERSIVE */)
+    if (deviceType < 0 || deviceType > 2)
         return 0 /* DEVICE_SCALE_FACTOR_INVALID */;
     struct POINT_ { LONG x, y; } pt = { 0, 0 };
     HANDLE mon = U32(MonitorFromPoint, HANDLE, POINT_, DWORD)(pt, 1 /* MONITOR_DEFAULTTOPRIMARY */);
@@ -1860,17 +1860,17 @@ static WINAPI void tt_RecordFeatureError(uint32_t feature_id, const void *error_
 
 static WINAPI HRESULT tt_IsProcessInIsolatedContainer(BOOL *pfIsolated)
 {
-    if (!pfIsolated || !tt_mem_writable(pfIsolated, sizeof(BOOL))) return E_POINTER;
+    if (!pfIsolated || !tt_mem_writable(pfIsolated, sizeof(BOOL))) return (HRESULT)ERROR_INVALID_PARAMETER;
     *pfIsolated = FALSE;
-    return S_OK;
+    return E_NOTIMPL; /* Win11 26100 (24H2): returns E_NOTIMPL on non-WDAG host */
 }
 
 static WINAPI HRESULT tt_IsProcessInWDAGContainer(void *reserved, BOOL *pfWDAG)
 {
     (void)reserved;
-    if (!pfWDAG || !tt_mem_writable(pfWDAG, sizeof(BOOL))) return E_POINTER;
+    if (!pfWDAG || !tt_mem_writable(pfWDAG, sizeof(BOOL))) return (HRESULT)ERROR_INVALID_PARAMETER;
     *pfWDAG = FALSE;
-    return S_OK;
+    return E_NOTIMPL; /* Win11 26100 (24H2): WDAG removed */
 }
 
 /* Declared at non-anonymous namespace scope so GCC IPA cannot devirtualize calls on guest COM objects. */
@@ -1931,6 +1931,8 @@ static WINAPI uint32_t tt_SHTaskPoolGetUniqueContext(void)
     uint32_t v = g_tp_unique_ctx.fetch_add(1u, std::memory_order_relaxed);
     return v ? v : g_tp_unique_ctx.fetch_add(1u, std::memory_order_relaxed);
 }
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
+
 static WINAPI HRESULT tt_SHTaskPoolQueueTask(DWORD priority, DWORD options, DWORD thread_id, DWORD delay_ms,
                                              IComPoolTask_ *pTask, void **ppCancel)
 {
@@ -1939,7 +1941,11 @@ static WINAPI HRESULT tt_SHTaskPoolQueueTask(DWORD priority, DWORD options, DWOR
         if (!tt_mem_writable(ppCancel, sizeof(void *))) return E_POINTER;
         *ppCancel = nullptr;
     }
-    if (!pTask || !tt_mem_readable(pTask, sizeof(void *))) return E_INVALIDARG;
+    if (!pTask || !tt_mem_readable(pTask, sizeof(void *))) {
+        ULONG_PTR info[2] = { 0, (ULONG_PTR)pTask };
+        tt_RaiseException(0xC0000005u /* STATUS_ACCESS_VIOLATION */, 0, 2, info);
+        return E_INVALIDARG;
+    }
     void *vtbl = nullptr;
     memcpy(&vtbl, pTask, sizeof vtbl);
     if (!vtbl || !tt_mem_readable(vtbl, 4u * sizeof(void *))) return E_INVALIDARG;
@@ -1998,7 +2004,10 @@ static WINAPI HRESULT tt_IStream_Copy(IStream_ *from, IStream_ *to, DWORD cb)
     if (!tt_mem_readable(from, sizeof(void *)) || !tt_mem_readable(to, sizeof(void *))) return E_INVALIDARG;
     uint64_t rd = 0, wr = 0;
     HRESULT hr = from->CopyTo(to, (uint64_t)cb, &rd, &wr);
-    if (hr != E_NOTIMPL) return hr < 0 ? hr : S_OK;
+    if (hr != E_NOTIMPL) {
+        if (hr < 0) return hr;
+        return (rd == (uint64_t)cb && wr == (uint64_t)cb) ? S_OK : E_FAIL;
+    }
     /* Fallback chunked Read/Write loop for IStream implementations where CopyTo returns E_NOTIMPL */
     BYTE buf[16384];
     DWORD remaining = cb;
@@ -2014,7 +2023,7 @@ static WINAPI HRESULT tt_IStream_Copy(IStream_ *from, IStream_ *to, DWORD cb)
         remaining -= got;
         if (got < want) break;
     }
-    return S_OK;
+    return remaining == 0 ? S_OK : E_FAIL;
 }
 
 static WINAPI HRESULT tt_IStream_WriteStr(IStream_ *stm, const WCHAR *psz)

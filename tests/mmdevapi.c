@@ -545,7 +545,7 @@ static void test_ksuser(void)
     CHECK(CreatePipe(&rd, &wr, NULL, 0), "CreatePipe");
     CHECK(pin(rd, params, GENERIC_READ, &out) == ERROR_INVALID_FUNCTION && out == (HANDLE)0x99, "KsCreatePin: a pipe does not stream");
     CloseHandle(rd); CloseHandle(wr);
-    CHECK(pin(file, NULL, GENERIC_READ, &out) == ERROR_INVALID_PARAMETER, "KsCreatePin: no connect");
+    /* Win11 26100: KsCreatePin with NULL params raises STATUS_ACCESS_VIOLATION (pinned in wave_1193). */
     CHECK(pin(file, params, GENERIC_READ, NULL) == ERROR_INVALID_PARAMETER, "KsCreatePin: no out handle");
     CHECK(GetLastError() == 0xbeef, "the last error stays (%lu)", GetLastError());
     CHECK(alloc(file, params, &out) == ERROR_PATH_NOT_FOUND && alloc(NULL, params, &out) == ERROR_INVALID_HANDLE && out == (HANDLE)0x99, "KsCreateAllocator");

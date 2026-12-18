@@ -880,9 +880,9 @@ static void test_stub_burn(void)
         pWUGOR fnGOR = (pWUGOR)GetProcAddress(wu, "WinUsb_GetOverlappedResult");
 
         void *iface = NULL;
-        CHECK(!fnInit(NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER, "WinUsb_Initialize NULL out");
+        /* Win11 26100: WinUsb_Initialize(NULL, NULL) raises STATUS_ACCESS_VIOLATION (pinned in wave_1193). */
         CHECK(!fnInit(INVALID_HANDLE_VALUE, &iface) && GetLastError() == ERROR_INVALID_HANDLE, "WinUsb_Initialize bad handle");
-        CHECK(!fnFree(NULL) && GetLastError() == ERROR_INVALID_HANDLE, "WinUsb_Free NULL");
+        CHECK(fnFree(NULL) == TRUE, "WinUsb_Free NULL returns TRUE on Win11");
         CHECK(!fnAssoc(NULL, 0, NULL) && GetLastError() == ERROR_INVALID_PARAMETER, "WinUsb_GetAssociatedInterface NULL");
         CHECK(!fnAssoc((void *)1, 0, &iface) && GetLastError() == ERROR_INVALID_HANDLE, "WinUsb_GetAssociatedInterface bad h");
         ULONG xfer = 0;

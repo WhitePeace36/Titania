@@ -4469,17 +4469,12 @@ TT_EXPORTS("dpwsockx", dpwsockx_eat472,
  * 17. quartz.dll (+1 -> 5/5)
  * ================================================================== */
 
-namespace {
-static const void *g_quartz_proxy_list[] = { nullptr };
-static const sat_guid g_quartz_clsid_null = {};
-}
-
 static WINAPI void tt_quartz_GetProxyDllInfo(const void ***pp_proxy_info, const sat_guid **pp_clsid)
 {
     if (pp_proxy_info && tt_mem_writable(pp_proxy_info, sizeof(*pp_proxy_info)))
-        *pp_proxy_info = g_quartz_proxy_list;
+        *pp_proxy_info = nullptr;
     if (pp_clsid && tt_mem_writable(pp_clsid, sizeof(*pp_clsid)))
-        *pp_clsid = &g_quartz_clsid_null;
+        *pp_clsid = nullptr;
 }
 
 TT_EXPORTS("quartz", quartz_eat472,

@@ -933,9 +933,9 @@ static void test_small_isolated(void)
     {
         HMODULE h = LoadLibraryA("quartz.dll");
         void (WINAPI *pPdi)(const void ***, const GUID **) = (void *)GetProcAddress(h, "GetProxyDllInfo");
-        const void **plist = NULL; const GUID *pclsid = NULL;
+        const void **plist = (const void **)1; const GUID *pclsid = (const GUID *)1;
         pPdi(&plist, &pclsid);
-        CHECK(plist != NULL && pclsid != NULL);
+        CHECK(plist == NULL && pclsid == NULL);
         FreeLibrary(h);
     }
 }

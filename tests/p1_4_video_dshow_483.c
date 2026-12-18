@@ -909,10 +909,10 @@ static void test_exports(void)
         p_pdi pdi = (p_pdi)GetProcAddress(qtz, "GetProxyDllInfo");
         CHECK(pdi != NULL);
         if (pdi) {
-            const void **pinfo = NULL;
-            const CLSID *pclsid = NULL;
+            const void **pinfo = (const void **)1;
+            const CLSID *pclsid = (const CLSID *)1;
             pdi(&pinfo, &pclsid);
-            CHECK(pinfo != NULL && pclsid != NULL);
+            CHECK(pinfo == NULL && pclsid == NULL);
         }
     }
 

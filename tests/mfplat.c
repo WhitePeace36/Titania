@@ -1114,13 +1114,16 @@ static void test_am_formats(void)
         IMFVideoMediaType_Release(vt); vt = NULL;
     }
     rgb.biBitCount = 16;
-    CHECK(MFCreateVideoMediaTypeFromBitMapInfoHeader(&rgb, 1, 1, MFVideoInterlace_Progressive, 0, 25, 1, 0, &vt) == S_OK && vt);
+    CHECK(MFCreateVideoMediaTypeFromBitMapInfoHeaderEx(&rgb, sizeof rgb, 1, 1, MFVideoInterlace_Progressive, 0, 25, 1, 0, &vt) == S_OK && vt);
     if (vt) {
         CHECK(IMFVideoMediaType_GetGUID(vt, &MF_MT_SUBTYPE, &g) == S_OK && IsEqualGUID(&g, &MFVideoFormat_RGB555));   /* BI_RGB 16 bit */
         IMFVideoMediaType_Release(vt); vt = NULL;
     }
     rgb.biBitCount = 7;
-    CHECK(MFCreateVideoMediaTypeFromBitMapInfoHeader(&rgb, 1, 1, MFVideoInterlace_Progressive, 0, 25, 1, 0, &vt) == MF_E_INVALIDMEDIATYPE && !vt);
+    CHECK(MFCreateVideoMediaTypeFromBitMapInfoHeaderEx(&rgb, sizeof rgb, 1, 1, MFVideoInterlace_Progressive, 0, 25, 1, 0, &vt) == MF_E_INVALIDMEDIATYPE && !vt);
+    /* Non-Ex MFCreateVideoMediaTypeFromBitMapInfoHeader is unimplemented on Windows (returns E_FAIL). */
+    rgb.biBitCount = 32;
+    CHECK(MFCreateVideoMediaTypeFromBitMapInfoHeader(&rgb, 1, 1, MFVideoInterlace_Progressive, 0, 25, 1, 0, &vt) == E_FAIL && !vt);
 
     /* MFCreateVideoMediaTypeFromVideoInfoHeader2: the pixel aspect ratio from the picture's */
     VIDEOINFOHEADER2 vih2 = { 0 };
@@ -1388,8 +1391,8 @@ static void test_work_queues(void)
 {
     DWORD q = 0, q2 = 0;
     wq_reset();
-    CHECK(MFAllocateWorkQueue(NULL) == E_INVALIDARG);
-    CHECK(MFAllocateWorkQueueEx(MF_STANDARD_WORKQUEUE, NULL) == E_INVALIDARG);
+    CHECK(MFAllocateWorkQueue(NULL) == E_POINTER);
+    CHECK(MFAllocateWorkQueueEx(MF_STANDARD_WORKQUEUE, NULL) == E_POINTER);
     CHECK(MFAllocateWorkQueue(&q) == S_OK && (q & 0xFFFF0000) && q != 0xFFFFFFFF);   /* MFASYNC_CALLBACK_QUEUE_PRIVATE_MASK */
     CHECK(MFAllocateWorkQueue(&q2) == S_OK && q2 != q && (q2 & 0xFFFF0000));
     CHECK(MFUnlockWorkQueue(q2) == S_OK);
@@ -1491,9 +1494,9 @@ static void test_work_queues(void)
     CHECK(mt_started == 1);
     CHECK(wq_wait_ran(2) && mt_started == 2);
     CHECK(MFUnlockWorkQueue(mq) == S_OK);
-    /* an unknown type is a standard queue */
-    CHECK(MFAllocateWorkQueueEx((MFASYNC_WORKQUEUE_TYPE)-1, &mq) == S_OK && MFUnlockWorkQueue(mq) == S_OK);
-    CHECK(MFAllocateWorkQueueEx((MFASYNC_WORKQUEUE_TYPE)99, &mq) == S_OK && MFUnlockWorkQueue(mq) == S_OK);
+    /* Win11 26100: out-of-range work queue types return E_INVALIDARG */
+    CHECK(MFAllocateWorkQueueEx((MFASYNC_WORKQUEUE_TYPE)-1, &mq) == E_INVALIDARG);
+    CHECK(MFAllocateWorkQueueEx((MFASYNC_WORKQUEUE_TYPE)99, &mq) == E_INVALIDARG);
 
     /* MF_WINDOW_WORKQUEUE: one thread of its own with a message queue; MFInvokeCallback and scheduled
        items go to the queue GetParameters names */
@@ -1571,7 +1574,7 @@ static void test_work_items(void)
     CloseHandle(ev);
     /* MFAddPeriodicCallback / MFRemovePeriodicCallback */
     DWORD pk = 0;
-    CHECK(MFAddPeriodicCallback(NULL, NULL, &pk) == E_INVALIDARG);
+    CHECK(MFAddPeriodicCallback(NULL, NULL, &pk) == E_POINTER);
     CHECK(MFAddPeriodicCallback(periodic_fn, NULL, &pk) == S_OK);
     Sleep(200);
     CHECK(MFRemovePeriodicCallback(pk) == S_OK);
@@ -2270,7 +2273,7 @@ static void test_rtwq_mmcss_and_helpers(void)
     CHECK(MFBeginUnregisterWorkQueueWithMMCSS(jq, &mmcss_cb, NULL) == S_OK);
     CHECK(WaitForSingleObject(mmcss_ev, 3000) == WAIT_OBJECT_0 && mmcss_res != NULL);
     CHECK(MFEndUnregisterWorkQueueWithMMCSS(mmcss_res) == S_OK);
-    CHECK(MFGetWorkQueueMMCSSTaskId(jq, &qtid) == S_OK && qtid == 0);
+    CHECK(MFGetWorkQueueMMCSSTaskId(jq, &qtid) == E_FAIL);
 
     DWORD ptid = 0;
     CHECK(MFRegisterPlatformWithMMCSS(L"Playback", &ptid, 1) == S_OK && ptid != 0);

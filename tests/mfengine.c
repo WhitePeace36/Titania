@@ -1765,7 +1765,7 @@ static void test_evr_and_video_format(void)
 
     /* MFCreateVideoSampleFromSurface */
     IMFSample *samp = (IMFSample *)1;
-    CHECKHR(pSampleSurf(NULL, NULL), E_POINTER);
+    CHECKHR(pSampleSurf(NULL, NULL), E_INVALIDARG);
     CHECKHR(pSampleSurf(NULL, &samp), S_OK);
     CHECK(samp != NULL);
     if (samp) {

@@ -16,13 +16,21 @@
 #include "titania.h"
 #include "com.h"
 
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
+
 namespace {
 
 constexpr DWORD ERR_INVALID_FUNCTION = 1, ERR_PATH_NOT_FOUND = 3, FT_DISK = 1;
 
 DWORD ks_create(HANDLE parent, const void *params, HANDLE *out)
 {
-    if (!params || !out) return ERROR_INVALID_PARAMETER;
+    /* Windows KsiCreateObjectType reads create parameters directly without a NULL check -> AV */
+    if (!params || !tt_mem_readable(params, 1)) {
+        ULONG_PTR info[2] = { 0, (ULONG_PTR)params };
+        tt_RaiseException(0xC0000005u /* STATUS_ACCESS_VIOLATION */, 0, 2, info);
+        return ERROR_INVALID_PARAMETER;
+    }
+    if (!out) return ERROR_INVALID_PARAMETER;
     auto get_type = (DWORD (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "GetFileType");
     if (!parent || parent == INVALID_HANDLE_VALUE) return ERROR_INVALID_HANDLE;
     DWORD saved = tt_get_last_error();

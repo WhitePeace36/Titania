@@ -1066,7 +1066,7 @@ static void test_winusb(void)
     ih = (WINUSB_INTERFACE_HANDLE)0x1234;
     UCHAR buf[64]; ULONG got = 0xdead;
     SetLastError(0xdeadbeef);
-    CHECK(!pWinUsb_Free(NULL) && GetLastError() == ERROR_INVALID_HANDLE);
+    CHECK(pWinUsb_Free(NULL) == TRUE); /* Win11 26100: WinUsb_Free(NULL) returns TRUE */
     SetLastError(0xdeadbeef);
     CHECK(!pWinUsb_ReadPipe(ih, 0x81, buf, sizeof buf, &got, NULL) && GetLastError() == ERROR_INVALID_HANDLE && got == 0);
     got = 0xdead;

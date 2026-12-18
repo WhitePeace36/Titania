@@ -4022,3 +4022,14 @@ src/dwrite_tables.cpp     ^(dwrite|dwrite2|dwrite3|wave_1186_dwrite_modern_100)\
 src/dwrite_fontset.cpp    ^(dwrite|dwrite2|dwrite3|wave_1186_dwrite_modern_100)\b
 src/dwrite_fallback.cpp   ^(dwrite|dwrite2|wave_1186_dwrite_modern_100)\b
 src/dwrite_layout.cpp     ^(dwrite|dwrite2|dwrite3|wave_1033_dwrite_textlayout123|wave_1186_dwrite_modern_100)\b
+# wave_1193: Sweep99 D1+D2 Win11 26100 parity (rtworkq, evr, quartz, wmvcore, ksuser, winusb, ninput, shcore)
+tests/wave_1193_s99_media_usb_shcore.c ^wave_1193_s99_media_usb_shcore\b
+src/rtworkq.cpp           ^(rtworkq|mfplat|mfengine|wave_1193_s99_media_usb_shcore)\b
+src/mfformat.cpp          ^(mfplat|mfengine|wave_1193_s99_media_usb_shcore)\b
+src/quartz.cpp            ^(dshow|wave_1193_s99_media_usb_shcore)\b
+src/eat_grouped_sat.cpp   ^(eat_sparse_grouped_472|p1_4_video_dshow_483|wave_1193_s99_media_usb_shcore)\b
+src/wmvcore.cpp           ^(wmvcore|p1_4_video_mf_482|wave_876|wave_1193_s99_media_usb_shcore)\b
+src/ksuser.cpp            ^(mmdevapi|wave_1193_s99_media_usb_shcore)\b
+src/winusb.cpp            ^(hid|wine_impl_storage_icu_wsock_475|wave_1193_s99_media_usb_shcore)\b
+src/ninput.cpp            ^(propsys|wave_1193_s99_media_usb_shcore)\b
+src/shcore_ext.cpp        ^(p3_shell_443|wave_1193_s99_media_usb_shcore)\b

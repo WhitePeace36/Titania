@@ -1840,13 +1840,18 @@ static void test_ninput(void)
     /* Restore deceleration for inertia test */
     CHECK(pSetInert(ctx, INERTIA_PARAMETER_TRANSLATION_DECELERATION, 0.05f) == S_OK);
 
-    /* Cross-slide parameters */
+    /* Cross-slide parameters: Win11 requires CROSS_SLIDE configured for GetCrossSlideParameter */
+    CHECK(pGetCS(ctx, CROSS_SLIDE_THRESHOLD_SELECT_START, &fv) == (HRESULT)0x8000000Eu);
+    INTERACTION_CONTEXT_CONFIGURATION cs_cfg = { INTERACTION_ID_CROSS_SLIDE, INTERACTION_CONFIGURATION_FLAG_CROSS_SLIDE };
+    CHECK(pSetCfg(ctx, 1, &cs_cfg) == S_OK);
     CROSS_SLIDE_PARAMETER cs_ok[2] = {
         { CROSS_SLIDE_THRESHOLD_SELECT_START, 100.0f },
         { CROSS_SLIDE_THRESHOLD_SPEED_BUMP_START, 300.0f }
     };
     CHECK(pSetCS(ctx, 2, cs_ok) == S_OK);
     CHECK(pGetCS(ctx, CROSS_SLIDE_THRESHOLD_SELECT_START, &fv) == S_OK && fv > 99.5f && fv < 100.5f);
+    cs_cfg.enable = INTERACTION_CONFIGURATION_FLAG_NONE;
+    CHECK(pSetCfg(ctx, 1, &cs_cfg) == S_OK);
     CROSS_SLIDE_PARAMETER cs_bad[2] = {
         { CROSS_SLIDE_THRESHOLD_SELECT_START, 600.0f },
         { CROSS_SLIDE_THRESHOLD_SPEED_BUMP_START, 300.0f }
@@ -1874,8 +1879,10 @@ static void test_ninput(void)
     memset(tap1, 0, sizeof tap1);
     /* Frames are newest-first: [0]=UP, [1]=DOWN */
     tap1[1].pointerType = PT_TOUCH; tap1[1].pointerId = 1; tap1[1].pointerFlags = POINTER_FLAG_DOWN;
+    tap1[1].sourceDevice = (HANDLE)(ULONG_PTR)1;
     tap1[1].ptPixelLocation.x = 100; tap1[1].ptPixelLocation.y = 100; tap1[1].dwTime = 1000;
     tap1[0].pointerType = PT_TOUCH; tap1[0].pointerId = 1; tap1[0].pointerFlags = POINTER_FLAG_UP;
+    tap1[0].sourceDevice = (HANDLE)(ULONG_PTR)1;
     tap1[0].ptPixelLocation.x = 101; tap1[0].ptPixelLocation.y = 100; tap1[0].dwTime = 1050;
     CHECK(pProcFrm(ctx, 2, 1, tap1) == S_OK);
     CHECK(st.tap_events == 1 && st.last_tap_count == 1 && st.reentrant_ok >= 1);
@@ -1894,10 +1901,13 @@ static void test_ninput(void)
     memset(pan, 0, sizeof pan);
     /* BufferPointerPackets takes newest-first: [2]=DOWN, [1]=UPDATE, [0]=UP */
     pan[2].pointerType = PT_TOUCH; pan[2].pointerId = 7; pan[2].pointerFlags = POINTER_FLAG_DOWN;
+    pan[2].sourceDevice = (HANDLE)(ULONG_PTR)1;
     pan[2].ptPixelLocation.x = 10; pan[2].ptPixelLocation.y = 20; pan[2].dwTime = 2000;
     pan[1].pointerType = PT_TOUCH; pan[1].pointerId = 7; pan[1].pointerFlags = POINTER_FLAG_UPDATE;
+    pan[1].sourceDevice = (HANDLE)(ULONG_PTR)1;
     pan[1].ptPixelLocation.x = 60; pan[1].ptPixelLocation.y = 20; pan[1].dwTime = 2020;
     pan[0].pointerType = PT_TOUCH; pan[0].pointerId = 7; pan[0].pointerFlags = POINTER_FLAG_UP;
+    pan[0].sourceDevice = (HANDLE)(ULONG_PTR)1;
     pan[0].ptPixelLocation.x = 60; pan[0].ptPixelLocation.y = 20; pan[0].dwTime = 2030;
     CHECK(pBufPkt(ctx, 3, pan) == S_OK);
     CHECK(pProcBuf(ctx) == S_OK);
@@ -1916,13 +1926,17 @@ static void test_ninput(void)
     memset(pinch, 0, sizeof pinch);
     /* Frame 1 (oldest, indices 2,3): fingers at (100,100) and (200,100) -> span 100 */
     pinch[2].pointerType = PT_TOUCH; pinch[2].pointerId = 10; pinch[2].pointerFlags = POINTER_FLAG_DOWN;
+    pinch[2].sourceDevice = (HANDLE)(ULONG_PTR)1;
     pinch[2].ptPixelLocation.x = 100; pinch[2].ptPixelLocation.y = 100; pinch[2].dwTime = 3000;
     pinch[3].pointerType = PT_TOUCH; pinch[3].pointerId = 11; pinch[3].pointerFlags = POINTER_FLAG_DOWN;
+    pinch[3].sourceDevice = (HANDLE)(ULONG_PTR)1;
     pinch[3].ptPixelLocation.x = 200; pinch[3].ptPixelLocation.y = 100; pinch[3].dwTime = 3000;
     /* Frame 0 (newest, indices 0,1): fingers at (50,100) and (250,100) -> span 200 (scale 2.0) */
     pinch[0].pointerType = PT_TOUCH; pinch[0].pointerId = 10; pinch[0].pointerFlags = POINTER_FLAG_UPDATE;
+    pinch[0].sourceDevice = (HANDLE)(ULONG_PTR)1;
     pinch[0].ptPixelLocation.x = 50; pinch[0].ptPixelLocation.y = 100; pinch[0].dwTime = 3020;
     pinch[1].pointerType = PT_TOUCH; pinch[1].pointerId = 11; pinch[1].pointerFlags = POINTER_FLAG_UPDATE;
+    pinch[1].sourceDevice = (HANDLE)(ULONG_PTR)1;
     pinch[1].ptPixelLocation.x = 250; pinch[1].ptPixelLocation.y = 100; pinch[1].dwTime = 3020;
     CHECK(pProcFrm(ctx, 2, 2, pinch) == S_OK);
     CHECK(st.last_scale > 1.9f && st.last_expansion > 90.0f);
@@ -1952,8 +1966,8 @@ static void test_ninput(void)
     CHECK(pGetProp(ctx, INTERACTION_CONTEXT_PROPERTY_MEASUREMENT_UNITS, &pv) == S_OK && pv == 0);
     CHECK(pGetProp(ctx, INTERACTION_CONTEXT_PROPERTY_FILTER_POINTERS, &pv) == S_OK && pv == 1);
     fv = 99.0f;
-    CHECK(pGetInert(ctx, INERTIA_PARAMETER_TRANSLATION_DECELERATION, &fv) == S_OK && fv > 0.0009f && fv < 0.0011f);
-    CHECK(pGetCS(ctx, CROSS_SLIDE_THRESHOLD_SELECT_START, &fv) == S_OK && fv > 199.5f && fv < 200.5f);
+    CHECK(pGetInert(ctx, INERTIA_PARAMETER_TRANSLATION_DECELERATION, &fv) == (HRESULT)0x8000000Eu);
+    CHECK(pGetCS(ctx, CROSS_SLIDE_THRESHOLD_SELECT_START, &fv) == (HRESULT)0x8000000Eu);
     CHECK(pGetWheel(ctx, MOUSE_WHEEL_PARAMETER_CHAR_TRANSLATION_Y, &fv) == S_OK && fv > 0.99f && fv < 1.01f);
 
     CHECK(pDestroy(ctx) == S_OK);

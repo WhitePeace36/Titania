@@ -333,7 +333,7 @@ static void test_platform_and_events(void)
 
     /* Platform events */
     PlatEv pev = { { &pev_vtbl }, 1, 0, 0, 0 };
-    CHECK(pRtwqRegisterPlatformEvents(NULL) == E_INVALIDARG);
+    CHECK(pRtwqRegisterPlatformEvents(NULL) == E_POINTER);
     CHECK(pRtwqUnregisterPlatformEvents(NULL) == E_INVALIDARG);
     CHECK(pRtwqRegisterPlatformEvents(&pev.iface) == S_OK && pev.ref == 2);
     CHECK(pRtwqStartup() == S_OK);
@@ -365,7 +365,11 @@ static void test_platform_and_events(void)
                    CreateEventW(NULL, TRUE, FALSE, NULL),
                    CreateEventW(NULL, TRUE, FALSE, NULL),
                    FALSE, E_FAIL };
+    CHECK(pRtwqRegisterPlatformEvents(&rev.iface) == E_UNEXPECTED); /* Win11: rejected while platform active */
+    CHECK(pRtwqShutdown() == S_OK);
     CHECK(pRtwqRegisterPlatformEvents(&rev.iface) == S_OK);
+    CHECK(pRtwqStartup() == S_OK);
+    rev.init_seq = 0; /* reset before the concurrent shutdown/startup race */
     HANDLE tshut = CreateThread(NULL, 0, race_shutdown_thread, NULL, 0, NULL);
     CHECK(WaitForSingleObject(rev.ev_in_shutdown, 5000) == WAIT_OBJECT_0);
     RaceStartupCtx rctx = { rar, 0, E_FAIL, E_FAIL, E_FAIL };
@@ -580,7 +584,7 @@ static void test_waiting_scheduled_periodic(void)
     Token ctx = { { &tok_vtbl }, 1, 77 };
     DWORD pk = 0;
     rtwq_periodic_calls = rtwq_periodic_ctx_seen = 0;
-    CHECK(pRtwqAddPeriodicCallback(NULL, NULL, &pk) == E_INVALIDARG);
+    CHECK(pRtwqAddPeriodicCallback(NULL, NULL, &pk) == E_POINTER);
     CHECK(pRtwqAddPeriodicCallback(rtwq_periodic_fn, &ctx.iface, &pk) == S_OK && pk != 0);
     CHECK(ctx.ref >= 2);
     CHECK(wait_long(&rtwq_periodic_calls, 5));
@@ -653,15 +657,11 @@ static void test_mmcss_join_deadline(void)
     CHECK(pRtwqEndUnregisterWorkQueueWithMMCSS(cb.last_res) == S_OK);
     flen = 16;
     CHECK(pRtwqGetWorkQueueMMCSSClass(q, full_buf, &flen) == S_OK && flen == 1 && full_buf[0] == 0);
-    CHECK(pRtwqGetWorkQueueMMCSSTaskId(q, &qtid) == S_OK && qtid == 0);
+    CHECK(pRtwqGetWorkQueueMMCSSTaskId(q, &qtid) == E_FAIL);
 
-    /* L2: empty MMCSS class with non-zero taskid clears task_id to 0 */
-    ResetEvent(cb.ev);
-    CHECK(pRtwqBeginRegisterWorkQueueWithMMCSS(q, L"", 77, 2, &cb.iface, NULL) == S_OK);
-    CHECK(WaitForSingleObject(cb.ev, 3000) == WAIT_OBJECT_0 && cb.last_res != NULL);
-    tid = 99;
-    CHECK(pRtwqEndRegisterWorkQueueWithMMCSS(cb.last_res, &tid) == S_OK && tid == 0);
-    CHECK(pRtwqGetWorkQueueMMCSSTaskId(q, &qtid) == S_OK && qtid == 0);
+    /* Win11 26100: empty MMCSS class fails with HRESULT_FROM_WIN32(ERROR_INVALID_TASK_NAME) */
+    CHECK(pRtwqBeginRegisterWorkQueueWithMMCSS(q, L"", 77, 2, &cb.iface, NULL) == (HRESULT)0x8007060Eu);
+    CHECK(pRtwqGetWorkQueueMMCSSTaskId(q, &qtid) == E_FAIL);
 
     /* Platform MMCSS */
     DWORD ptid = 0;
@@ -674,9 +674,9 @@ static void test_mmcss_join_deadline(void)
     /* L2: empty platform MMCSS class clears task_id */
     ptid = 88;
     CHECK(pRtwqRegisterPlatformWithMMCSS(L"", &ptid, 2) == S_OK && ptid == 0);
-    CHECK(pRtwqGetWorkQueueMMCSSTaskId(WQ_CB_STANDARD, &qtid) == S_OK && qtid == 0);
+    CHECK(pRtwqGetWorkQueueMMCSSTaskId(WQ_CB_STANDARD, &qtid) == E_FAIL);
     CHECK(pRtwqUnregisterPlatformFromMMCSS() == S_OK);
-    CHECK(pRtwqGetWorkQueueMMCSSTaskId(WQ_CB_STANDARD, &qtid) == S_OK && qtid == 0);
+    CHECK(pRtwqGetWorkQueueMMCSSTaskId(WQ_CB_STANDARD, &qtid) == E_FAIL);
 
     /* JoinWorkQueue / UnjoinWorkQueue */
     HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
@@ -695,7 +695,10 @@ static void test_mmcss_join_deadline(void)
     HANDLE dl1 = NULL, dl2 = NULL;
     CHECK(pRtwqSetDeadline(q, 100000, NULL) == E_POINTER);
     CHECK(pRtwqSetDeadline(q, -1, &dl1) == E_INVALIDARG);
-    CHECK(pRtwqSetDeadline(0x9999, 100000, &dl1) == RTWQ_E_INVALID_WORKQUEUE);
+    CHECK(pRtwqSetDeadline(0x99999, 100000, &dl1) == RTWQ_E_INVALID_WORKQUEUE);
+    CHECK(pRtwqSetDeadline(0x9999, 100000, &dl1) == S_OK && dl1 != NULL);
+    CHECK(pRtwqCancelDeadline(dl1) == S_OK);
+    dl1 = NULL;
     CHECK(pRtwqSetDeadline(q, 100000, &dl1) == S_OK && dl1 != NULL);
     CHECK(pRtwqSetDeadline2(q, 200000, 50000, &dl2) == S_OK && dl2 != NULL && dl2 != dl1);
     CHECK(pRtwqCancelDeadline(NULL) == E_INVALIDARG);

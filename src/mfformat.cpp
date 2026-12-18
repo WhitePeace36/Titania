@@ -271,7 +271,7 @@ static WINAPI HRESULT tt_MFGetStrideForBitmapInfoHeader(DWORD code, DWORD width,
 {
     if (!stride) return E_POINTER;
     const VideoFormat *f = find_code(code);
-    if (!f) { *stride = 0; return MF_E_INVALIDMEDIATYPE; }
+    if (!f || !width) { *stride = 0; return MF_E_INVALIDMEDIATYPE; }
     UINT s = stride_for(f, width);
     *stride = f->bottom_up ? (LONG)(0u - s) : (LONG)s;
     return S_OK;
@@ -725,7 +725,16 @@ static WINAPI HRESULT tt_MFCreateVideoMediaTypeFromSubtype(const GUID *sub, IMFM
 static WINAPI HRESULT tt_MFCreateVideoMediaType(const MFVIDEOFORMAT_ *f, IMFMediaType_ **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
-    if (!f || !tt_mem_readable(f, sizeof(DWORD))) return E_INVALIDARG;
+    *out = nullptr;
+    if (!f) {
+        IMFMediaType_ *t = nullptr;
+        HRESULT hr = tt_mf_create_media_type(&t);
+        if (hr < 0) return hr;
+        t->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+        *out = t;
+        return S_OK;
+    }
+    if (!tt_mem_readable(f, sizeof(DWORD))) return E_INVALIDARG;
     if (f->size < sizeof(DWORD) || f->size > (16u << 20) || !tt_mem_readable(f, f->size)) return E_INVALIDARG;
     IMFMediaType_ *t = nullptr;
     HRESULT hr = tt_mf_create_media_type(&t);
@@ -972,13 +981,13 @@ static WINAPI HRESULT tt_MFCreateVideoMediaTypeFromBitMapInfoHeaderEx(const BITM
     *out = t;
     return S_OK;
 }
-static WINAPI HRESULT tt_MFCreateVideoMediaTypeFromBitMapInfoHeader(const BITMAPINFOHEADER_ *b, DWORD par_x, DWORD par_y, DWORD interlace,
-                                                                     ULONGLONG flags, ULONGLONG fps_num, ULONGLONG fps_den, DWORD max_bitrate,
+static WINAPI HRESULT tt_MFCreateVideoMediaTypeFromBitMapInfoHeader(const BITMAPINFOHEADER_ *, DWORD, DWORD, DWORD,
+                                                                     ULONGLONG, ULONGLONG, ULONGLONG, DWORD,
                                                                      IMFMediaType_ **out)
 {
-    while (fps_num > 0xFFFFFFFFu || fps_den > 0xFFFFFFFFu) { fps_num >>= 1; fps_den >>= 1; }   /* the 32-bit ratio closest to it */
-    return tt_MFCreateVideoMediaTypeFromBitMapInfoHeaderEx(b, b ? (UINT)sizeof *b : 0, par_x, par_y, interlace, flags, (DWORD)fps_num,
-                                                           (DWORD)fps_den, max_bitrate, out);
+    /* Unimplemented on Windows (Vista..Win11 26100): returns E_FAIL; callers use *Ex. */
+    if (out && tt_mem_writable(out, sizeof *out)) *out = nullptr;
+    return E_FAIL;
 }
 
 /* the size of a DIB's image; *known: whether its format is an uncompressed one Media Foundation knows */
@@ -3279,8 +3288,8 @@ HRESULT WINAPI PresenterMemConfig::SetSurfaceType(DWORD type)
 
 static WINAPI HRESULT tt_MFCreateVideoSampleFromSurface(tt::IUnknown *surface, IMFSample_ **out)
 {
-    if (out) *out = nullptr;
-    if (!out) return E_POINTER;
+    if (!out) return E_INVALIDARG;
+    *out = nullptr;
     IMFSample_ *sample = nullptr;
     HRESULT hr = tt_mf_create_video_sample(&sample);
     if (hr < 0) return hr;

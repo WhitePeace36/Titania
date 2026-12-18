@@ -280,7 +280,7 @@ struct UserQueue {
     bool dead = false;
     bool closing = false;     /* unlocked: drain remaining items, then exit */
     HANDLE wake = nullptr;    /* WQ_WINDOW: auto-reset event */
-    bool long_running = false;
+    int long_running_refs = 0; /* Win11: RtwqSetLongRunning is reference-counted */
     /* shared work queue identity & MMCSS metadata (protected by queues_lock) */
     bool is_shared = false;
     std::vector<WCHAR> shared_class;
@@ -296,7 +296,7 @@ MmcssInfo sys_mmcss[8];       /* MMCSS metadata for system queues 0..7 (under qu
 int sys_mmcss_active[8];      /* atomic mirror of sys_mmcss[i].registered */
 MmcssInfo platform_mmcss;     /* platform-level MMCSS (under queues_lock) */
 LONG platform_mmcss_refs = 0; /* nested RegisterPlatformWithMMCSS count (under queues_lock) */
-bool sys_long_running[8];
+int sys_long_running_refs[8];
 
 /* Priority-ordered insertion: higher priority runs first; equal priority preserves FIFO order. */
 void insert_work_locked(UserQueue *q, IMFAsyncResult_ *r, LONG priority)
@@ -1008,7 +1008,7 @@ HRESULT tt_rtwq_shutdown(void)
             for (int i = 0; i < 8; i++) {
                 sys_mmcss[i] = {};
                 __atomic_store_n(&sys_mmcss_active[i], 0, __ATOMIC_RELEASE);
-                sys_long_running[i] = false;
+                sys_long_running_refs[i] = 0;
             }
         }
         for (UserQueue *q : remaining) destroy_queue(q);
@@ -1114,8 +1114,8 @@ HRESULT tt_rtwq_put_work_item_cb(DWORD queue, LONG priority, IMFAsyncCallback_ *
 HRESULT tt_rtwq_allocate_work_queue(int type, DWORD *queue)
 {
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
-    if (!queue) return E_INVALIDARG;
-    if (type != WQ_WINDOW && type != WQ_MULTITHREADED) type = WQ_STANDARD;
+    if (!queue) return E_POINTER;
+    if (type < WQ_STANDARD || type > WQ_MULTITHREADED) return E_INVALIDARG;
     UserQueue *q = new UserQueue;
     q->type = type;
     if (type == WQ_WINDOW) {
@@ -1284,7 +1284,7 @@ HRESULT tt_rtwq_cancel_work_item(ULONGLONG key)
 
 HRESULT tt_rtwq_add_periodic_callback(RTWQPERIODICCALLBACK_ cb, tt::IUnknown *ctx, DWORD *key)
 {
-    if (!cb) return key ? E_INVALIDARG : E_POINTER;
+    if (!cb) return E_POINTER;
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
     DWORD seq = alloc_timed_seq();
     TimedItem *it = new TimedItem{ KEY_PERIODIC | seq, nullptr, nullptr, (void *)cb, ctx, 1, 0 };
@@ -1396,6 +1396,7 @@ HRESULT tt_rtwq_get_work_queue_mmcss_task_id(DWORD queue, DWORD *taskid)
     tt::ScopedLock l(queues_lock);
     MmcssInfo *info = queue_mmcss_locked(queue, true);
     if (!info) return RTWQ_E_INVALID_WORKQUEUE;
+    if (!info->registered || !info->task_id) return E_FAIL;
     *taskid = info->task_id;
     return S_OK;
 }
@@ -1404,7 +1405,9 @@ HRESULT tt_rtwq_begin_register_work_queue_with_mmcss(DWORD queue, const WCHAR *m
                                                      IMFAsyncCallback_ *cb, tt::IUnknown *state)
 {
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
-    if (!mmcss_class || !cb) return E_INVALIDARG;
+    if (!mmcss_class) return E_INVALIDARG;
+    if (!*mmcss_class) return (HRESULT)0x8007060Eu; /* HRESULT_FROM_WIN32(ERROR_INVALID_TASK_NAME) */
+    if (!cb) return E_INVALIDARG;
     DWORD tid = *mmcss_class ? taskid : 0;
     {
         tt::ScopedLock l(queues_lock);
@@ -1445,11 +1448,11 @@ HRESULT tt_rtwq_end_register_work_queue_with_mmcss(IMFAsyncResult_ *result, DWOR
 HRESULT tt_rtwq_begin_unregister_work_queue_with_mmcss(DWORD queue, IMFAsyncCallback_ *cb, tt::IUnknown *state)
 {
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
-    if (!cb) return E_INVALIDARG;
     {
         tt::ScopedLock l(queues_lock);
         MmcssInfo *info = queue_mmcss_locked(queue, false);
-        if (!info) return RTWQ_E_INVALID_WORKQUEUE;
+        if (!info || !info->registered) return (HRESULT)0xC00D36B6u; /* MF_E_NOT_INITIALIZED */
+        if (!cb) return E_INVALIDARG;
         *info = {};
         if (queue <= 7) __atomic_store_n(&sys_mmcss_active[queue], 0, __ATOMIC_RELEASE);
         else if (UserQueue *uq = find_queue_locked(queue)) __atomic_store_n(&uq->mmcss_active, 0, __ATOMIC_RELEASE);
@@ -1520,7 +1523,7 @@ HRESULT tt_rtwq_set_deadline(DWORD queue_id, LONGLONG deadline, LONGLONG predead
     if (!request) return E_POINTER;
     if (deadline < 0 || predeadline < 0) return E_INVALIDARG;
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
-    if (!valid_queue_id(queue_id)) return RTWQ_E_INVALID_WORKQUEUE;
+    if (queue_id >= 0x10000u && !valid_queue_id(queue_id)) return RTWQ_E_INVALID_WORKQUEUE;
     HANDLE h = nullptr;
     {
         tt::ScopedLock l(aux_lock);
@@ -1551,16 +1554,23 @@ HRESULT tt_rtwq_set_long_running(DWORD queue_id, BOOL enable)
 {
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
     tt::ScopedLock l(queues_lock);
-    if (queue_id <= 7) { sys_long_running[queue_id] = enable != 0; return S_OK; }
-    UserQueue *q = find_queue_locked(queue_id);
-    if (!q) return RTWQ_E_INVALID_WORKQUEUE;
-    q->long_running = enable != 0;
+    int *refs = nullptr;
+    if (queue_id <= 7) refs = &sys_long_running_refs[queue_id];
+    else if (UserQueue *q = find_queue_locked(queue_id)) refs = &q->long_running_refs;
+    else return RTWQ_E_INVALID_WORKQUEUE;
+    if (enable) { (*refs)++; return S_OK; }
+    if (*refs <= 0) return E_INVALIDARG;
+    (*refs)--;
     return S_OK;
 }
 
 HRESULT tt_rtwq_register_platform_events(IRtwqPlatformEvents_ *events)
 {
-    if (!events) return E_INVALIDARG;
+    if (!events) return E_POINTER;
+    {
+        tt::ScopedLock l(platform_lock_m);
+        if (startup_count > 0) return (HRESULT)0x8000FFFFu; /* E_UNEXPECTED: platform already started */
+    }
     PlatformEvBox *box = new (std::nothrow) PlatformEvBox(events);
     if (!box) return E_OUTOFMEMORY;
     events->AddRef();

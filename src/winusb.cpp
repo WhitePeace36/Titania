@@ -88,9 +88,17 @@ USB_COMMON_DESCRIPTOR *parse(void *buf, ULONG total, void *start, LONG type)
 
 }   /* namespace */
 
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
+static void winusb_raise_av(ULONG_PTR write, ULONG_PTR addr)
+{
+    ULONG_PTR info[2] = { write, addr };
+    tt_RaiseException(0xC0000005u /* STATUS_ACCESS_VIOLATION */, 0, 2, info);
+}
+
 static WINAPI BOOL tt_WinUsb_Initialize(HANDLE dev, void **iface)
 {
     if (!iface || !tt_mem_writable(iface, sizeof(*iface))) {
+        winusb_raise_av(1, (ULONG_PTR)iface);
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -107,10 +115,7 @@ static WINAPI BOOL tt_WinUsb_Initialize(HANDLE dev, void **iface)
 
 static WINAPI BOOL tt_WinUsb_Free(void *iface)
 {
-    if (!iface) {
-        tt_set_last_error(ERROR_INVALID_HANDLE);
-        return FALSE;
-    }
+    if (!iface) return TRUE; /* Win11 26100: WinUsb_Free(NULL) is a no-op returning TRUE */
     tt::ScopedLock lk(g_winusb_lock);
     auto it = g_winusb_ifaces.find(iface);
     if (it == g_winusb_ifaces.end()) {
@@ -460,6 +465,11 @@ static WINAPI BOOL tt_WinUsb_GetPowerPolicy(void *iface, ULONG policy_type, ULON
 
 static WINAPI BOOL tt_WinUsb_GetOverlappedResult(void *iface, void *ov, DWORD *transferred, BOOL wait)
 {
+    if (!iface) {
+        winusb_raise_av(0, 0);
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
     if (!ov || !tt_mem_readable(ov, sizeof(WINUSB_OVERLAPPED)) || !transferred || !tt_mem_writable(transferred, sizeof(*transferred))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;

@@ -2469,6 +2469,8 @@ static const struct { HRESULT hr; const char *text; } error_texts[] = {
     { (HRESULT)0x00040257, "Some of the streams in this movie are in an unsupported format." },
     { (HRESULT)0x00040258, "Some of the streams in this movie are in an unsupported format." },
     { (HRESULT)0x00040242, "Some of the streams in this movie are in an unsupported format." },
+    { (HRESULT)0x00000000, "The operation completed successfully." },
+    { (HRESULT)0x00000001, "Incorrect function." },
     { (HRESULT)0x80070002, "The system cannot find the file specified." },
     { (HRESULT)0x80004005, "Unspecified error." },
     { (HRESULT)0x80070057, "The parameter is incorrect." },
@@ -2498,19 +2500,35 @@ static WINAPI DWORD tt_AMGetErrorTextW(HRESULT hr, WCHAR *buf, DWORD max)
     for (DWORD i = 0; i <= n; i++) buf[i] = (WCHAR)(unsigned char)t[i];
     return n;
 }
-/* the gain of an amplitude factor (0..65536) in 1/100 dB and back (quartz's volume helpers) */
+/* Quartz's 0.1 dB (10 centibel) volume conversion matching Windows quartz.dll:
+ * DBToAmpFactor rounds db to tenths of a dB (0 -> 65535, <=-10000 -> 0);
+ * AmpFactorToDB treats its argument as unsigned (0 -> -10000, >=65535 -> 0) and
+ * returns the exact 10-centibel inverse of the table. */
+static DWORD quartz_db_idx_to_amp(int idx)
+{
+    if (idx <= 0) return 65535u;
+    if (idx >= 1000) return 0u;
+    return (DWORD)(65536.0 * pow(10.0, -(double)idx / 200.0));
+}
 static WINAPI LONG tt_AmpFactorToDB(LONG amp)
 {
-    if (amp <= 0) return -10000;
-    if (amp >= 65536) return 0;
-    double db = 2000.0 * log10((double)amp / 65536.0);
-    return db < -10000 ? -10000 : (LONG)db;
+    DWORD u = (DWORD)amp;
+    if (u == 0) return -10000;
+    if (u >= 65535u) return 0;
+    int lo = 0, hi = 1000;
+    while (lo < hi) {
+        int mid = (lo + hi + 1) / 2;
+        if (quartz_db_idx_to_amp(mid) >= u) lo = mid;
+        else hi = mid - 1;
+    }
+    return -10 * lo;
 }
 static WINAPI LONG tt_DBToAmpFactor(LONG db)
 {
-    if (db >= 0) return 65536;
+    if (db >= 0) return 65535;
     if (db <= -10000) return 0;
-    return (LONG)(65536.0 * pow(10.0, db / 2000.0));
+    int idx = (int)((-db + 5) / 10);
+    return (LONG)quartz_db_idx_to_amp(idx);
 }
 static WINAPI HRESULT tt_quartz_DllCanUnloadNow(void) { return S_FALSE; }
 static WINAPI HRESULT tt_quartz_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)

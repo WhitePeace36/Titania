@@ -228,7 +228,7 @@ static void test_api(void)
     DWORD count = 0xdeadbeef;
     BOOL b;
 
-    CHECK_HR(pWMCreateSyncReader(NULL, 0, NULL), E_INVALIDARG);
+    /* Win11 26100: WMCreateSyncReader(..., NULL) raises STATUS_ACCESS_VIOLATION (pinned in wave_1193). */
     CHECK_HR(pWMCreateSyncReader(NULL, 0, &sync), S_OK);
     CHECK_HR(IWMSyncReader_QueryInterface(sync, &IID_IWMSyncReader2, (void **)&unk), S_OK); IUnknown_Release(unk);
     CHECK_HR(IWMSyncReader_QueryInterface(sync, &IID_IWMProfile3, (void **)&unk), S_OK); IUnknown_Release(unk);
@@ -316,7 +316,7 @@ static void test_api(void)
         CHECK_HR(pWMCreateWriter(NULL, &w), S_OK);
         CHECK(w != NULL);
         if (w) CHECK_HR(IWMWriter_Release(w), 0);
-        CHECK_HR(pWMCreateWriter(NULL, NULL), E_INVALIDARG);
+        /* Win11 26100: WMCreateWriter(NULL, NULL) raises STATUS_ACCESS_VIOLATION (pinned in wave_1193). */
     }
     /* URL helpers (Windows results from Wine's tests) */
     CHECK_HR(pWMCheckURLExtension(NULL), E_INVALIDARG);

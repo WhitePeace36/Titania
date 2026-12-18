@@ -653,11 +653,15 @@ static void test_shcore(void)
             CHECK(fnWrStr(s1, L"ShellStream443") == S_OK, "IStream_WriteStr");
             LARGE_INTEGER z = {{0, 0}};
             IStream_Seek(s1, z, STREAM_SEEK_SET, NULL);
-            CHECK(fnCopy(s1, s2, 64) == S_OK, "IStream_Copy");
+            CHECK(fnCopy(s1, s2, 64) == E_FAIL, "IStream_Copy short copy -> E_FAIL (Win11)");
             IStream_Seek(s2, z, STREAM_SEEK_SET, NULL);
             LPWSTR out = NULL;
             CHECK(fnRdStr(s2, &out) == S_OK && out && wcscmp(out, L"ShellStream443") == 0, "IStream_ReadStr");
             if (out) CoTaskMemFree(out);
+            /* Exact byte count (2 + 14*2 = 30) succeeds with S_OK */
+            IStream_Seek(s1, z, STREAM_SEEK_SET, NULL);
+            IStream_Seek(s2, z, STREAM_SEEK_SET, NULL);
+            CHECK(fnCopy(s1, s2, 30) == S_OK, "IStream_Copy exact count -> S_OK");
             IStream_Release(s1);
             IStream_Release(s2);
         }
@@ -1245,7 +1249,9 @@ static void test_review_regressions(void)
         NoCopyToStream src = { { &g_nct_vtbl }, 1, "FallbackCopy", 12, 0 };
         IStream *dst = SHCreateMemStream(NULL, 0);
         if (dst) {
-            CHECK(fnCopy(&src.iface, dst, 64) == S_OK, "M6 IStream_Copy fallback on E_NOTIMPL");
+            CHECK(fnCopy(&src.iface, dst, 12) == S_OK, "M6 IStream_Copy exact fallback on E_NOTIMPL");
+            src.pos = 0;
+            CHECK(fnCopy(&src.iface, dst, 64) == E_FAIL, "M6 IStream_Copy short fallback -> E_FAIL");
             LARGE_INTEGER z = {{0, 0}};
             IStream_Seek(dst, z, STREAM_SEEK_SET, NULL);
             char buf[16] = {0};
