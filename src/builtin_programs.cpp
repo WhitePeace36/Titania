@@ -232,6 +232,8 @@ const char *const image_dlls[] = {
     "windows.ui.core.textinput", "windows.ui.xaml", "windows.web",
     "wpnapps", "dataexchange", "hvsimanagementapi",
     "msdrm", "rasdlg", "msctfmonitor",
+    "slbcsp", "sccbase", "gpkcsp", "netcfgx", "pwrshplugin", "wuaueng",
+    "dxtrans", "wlanui", "dsquery", "sas", "wpc",
 };
 /* WMI COM DLLs installed under system32\wbem\ and SysWOW64\wbem\ on Windows 10 */
 const char *const wbem_image_dlls[] = { "wbemprox", "wbemsvc", "fastprox", "wbemdisp", "wmiutils" };

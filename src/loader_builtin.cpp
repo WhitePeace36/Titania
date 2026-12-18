@@ -216,6 +216,11 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "wpnapps", "wpnapps" }, { "dataexchange", "dataexchange" }, { "hvsimanagementapi", "hvsimanagementapi" },
     /* Topic 493: P4 doc+Wine isolated satellites */
     { "msdrm", "msdrm" }, { "rasdlg", "rasdlg" }, { "msctfmonitor", "msctfmonitor" },
+    /* Wave 1216: P3 no-builtin Batch 2 (11 isolated DLLs) */
+    { "slbcsp", "slbcsp" }, { "sccbase", "sccbase" }, { "gpkcsp", "gpkcsp" },
+    { "netcfgx", "netcfgx" }, { "pwrshplugin", "pwrshplugin" }, { "wuaueng", "wuaueng" },
+    { "dxtrans", "dxtrans" }, { "wlanui", "wlanui" }, { "dsquery", "dsquery" },
+    { "sas", "sas" }, { "wpc", "wpc" },
 };
 
 /* listed DLLs never load from disk; ucrtbase/msvcr* and API sets are served by builtin_group() */
