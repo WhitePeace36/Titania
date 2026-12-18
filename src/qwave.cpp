@@ -93,14 +93,15 @@ static WINAPI BOOL tt_QOSCloseHandle(HANDLE h)
 static WINAPI BOOL tt_QOSAddSocketToFlow(HANDLE h, SOCKET s, void *dest, int type, DWORD flags, DWORD *flow_id)
 {
     (void)dest;   /* the destination selects the flow's path for bandwidth estimation, which is not done */
-    if (!flow_id || type < 0 || type >= TYPES || (flags & ~(DWORD)NON_ADAPTIVE)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!tt_mem_writable(flow_id, sizeof *flow_id)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    DWORD in_id = *flow_id;
+    bool flow_ok = flow_id && tt_mem_writable(flow_id, sizeof *flow_id);
+    DWORD in_id = flow_ok ? *flow_id : 0;
     DWORD out_id = 0;
     {
         tt::ScopedLock g(lock);
         qos *q = find(h);
         if (!q) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        if (!flow_id || type < 0 || type >= TYPES || (flags & ~(DWORD)NON_ADAPTIVE)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (!flow_ok) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
         flow *f = nullptr;
         if (in_id) {
             f = find_flow(q, in_id);
@@ -156,12 +157,8 @@ enum { SET_TRAFFIC_TYPE = 0, SET_OUTGOING_RATE = 1, SET_OUTGOING_DSCP = 2 };
 static WINAPI BOOL tt_QOSSetFlow(HANDLE h, DWORD flow_id, int op, ULONG size, void *buf, DWORD flags, void *ov)
 {
     (void)ov;
-    DWORD v = 0;
-    bool have_val = !flags && buf && (op == SET_TRAFFIC_TYPE || op == SET_OUTGOING_DSCP) && size == sizeof(DWORD);
-    if (have_val) {
-        if (!tt_mem_readable(buf, sizeof(DWORD))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-        v = *(const DWORD *)buf;
-    }
+    bool buf_ok = buf && tt_mem_readable(buf, sizeof(DWORD));
+    DWORD v = buf_ok ? *(const DWORD *)buf : 0;
     tt::ScopedLock g(lock);
     qos *q = find(h);
     if (!q) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
@@ -170,6 +167,7 @@ static WINAPI BOOL tt_QOSSetFlow(HANDLE h, DWORD flow_id, int op, ULONG size, vo
     if (flags || !buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (op == SET_OUTGOING_RATE) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
     if ((op != SET_TRAFFIC_TYPE && op != SET_OUTGOING_DSCP) || size != sizeof(DWORD)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!buf_ok) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (op == SET_TRAFFIC_TYPE) {
         if (v >= TYPES) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         f->type = (int)v; mark(*f, dscp_of[v]);
@@ -182,14 +180,15 @@ static WINAPI BOOL tt_QOSSetFlow(HANDLE h, DWORD flow_id, int op, ULONG size, vo
 /* the handle's flow ids (QOS_FLOWID each); *size: the bytes needed */
 static WINAPI BOOL tt_QOSEnumerateFlows(HANDLE h, ULONG *size, void *buf)
 {
-    if (!size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!tt_mem_writable(size, sizeof *size)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    ULONG cap = *size;
+    bool sz_ok = size && tt_mem_writable(size, sizeof *size);
+    ULONG cap = sz_ok ? *size : 0;
     std::vector<DWORD> ids;
     {
         tt::ScopedLock g(lock);
         qos *q = find(h);
         if (!q) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        if (!size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (!sz_ok) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
         ids.reserve(q->flows.size());
         for (const flow &fl : q->flows) ids.push_back(fl.id);
     }

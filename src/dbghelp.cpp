@@ -2456,6 +2456,10 @@ static WINAPI BOOL tt_SymGetTypeFromName(HANDLE process, ULONG64 base, const cha
 
 static WINAPI BOOL tt_SymGetTypeInfo(HANDLE process, DWORD64 mod_base, ULONG type_id, DWORD get_type, void *info)
 {
+    {
+        tt::ScopedLock l(sym_lock);
+        if (!find_proc(process)) return FALSE;
+    }
     if (!info) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     ULONG fc_count = 0, fc_start = 0;
     if (get_type == 7 /* TI_FINDCHILDREN */) {
@@ -2463,7 +2467,9 @@ static WINAPI BOOL tt_SymGetTypeInfo(HANDLE process, DWORD64 mod_base, ULONG typ
         const TI_FINDCHILDREN_PARAMS_ *fp = (const TI_FINDCHILDREN_PARAMS_ *)info;
         fc_count = fp->Count;
         fc_start = fp->Start;
-        if (fc_count > 0 && !tt_mem_writable((BYTE *)info + 8, (size_t)fc_count * sizeof(ULONG))) {
+        size_t fc_bytes = 0;
+        if (!tt::checked_mul((size_t)fc_count, sizeof(ULONG), &fc_bytes) ||
+            (fc_bytes > 0 && !tt_mem_writable((BYTE *)info + 8, fc_bytes))) {
             tt_set_last_error(ERROR_INVALID_PARAMETER_);
             return FALSE;
         }
@@ -2546,13 +2552,14 @@ static WINAPI BOOL tt_SymGetTypeInfo(HANDLE process, DWORD64 mod_base, ULONG typ
         case 6: /* TI_GET_ARRAYINDEXTYPEID */
             if (!eff->has_array_idx) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
             out_dw = eff->array_idx_type; out_kind = 1; break;
-        case 7: /* TI_FINDCHILDREN */
-            out_children.resize(fc_count, 0);
-            for (ULONG i = 0; i < fc_count; i++) {
-                if (fc_start < eff->children.size() && i < eff->children.size() - fc_start)
-                    out_children[i] = eff->children[fc_start + i];
-            }
+        case 7: /* TI_FINDCHILDREN */ {
+            size_t avail = fc_start < eff->children.size()
+                ? std::min((size_t)fc_count, eff->children.size() - fc_start) : 0;
+            if (avail > 0)
+                out_children.assign(eff->children.begin() + (ptrdiff_t)fc_start,
+                                    eff->children.begin() + (ptrdiff_t)(fc_start + avail));
             out_kind = 4; break;
+        }
         case 8: /* TI_GET_DATAKIND */
             if (!tp->has_data_kind) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
             out_dw = tp->data_kind; out_kind = 1; break;
@@ -2595,7 +2602,13 @@ static WINAPI BOOL tt_SymGetTypeInfo(HANDLE process, DWORD64 mod_base, ULONG typ
     case 2: *(WCHAR **)info = out_w; break;
     case 3: *(DWORD64 *)info = out_u64; break;
     case 4:
-        if (fc_count > 0) memcpy(((TI_FINDCHILDREN_PARAMS_ *)info)->ChildId, out_children.data(), (size_t)fc_count * sizeof(ULONG));
+        if (fc_count > 0) {
+            ULONG *dst = ((TI_FINDCHILDREN_PARAMS_ *)info)->ChildId;
+            if (!out_children.empty())
+                memcpy(dst, out_children.data(), out_children.size() * sizeof(ULONG));
+            if (out_children.size() < fc_count)
+                memset(dst + out_children.size(), 0, ((size_t)fc_count - out_children.size()) * sizeof(ULONG));
+        }
         break;
     case 5:
         memset(info, 0, TT_64 ? 24 : 16); /* full VARIANT size: 24 B on x64, 16 B on i386 */

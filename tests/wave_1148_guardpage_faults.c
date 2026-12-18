@@ -56,7 +56,12 @@ static LONG CALLBACK gp_veh(EXCEPTION_POINTERS *ep)
 static char *g_rw_base, *g_rw_end;
 static char *g_ro_base, *g_ro_end;
 static char *g_na;
-static void *g_bad[8];
+/* g_wbad: strictly < 2 writable bytes (fails even for 2-byte WORD / 4-byte DWORD / 4-or-8-byte HANDLE) */
+static void *g_wbad[6];
+/* g_rbad: strictly < 2 readable bytes (fails for any >= 2-byte read) */
+static void *g_rbad[5];
+/* g_rbad_big: strictly < 8 readable bytes (fails for 8-byte 4*WCHAR and 16-byte GUID reads) */
+static void *g_rbad_big[7];
 
 static void init_fixtures(void)
 {
@@ -77,14 +82,26 @@ static void init_fixtures(void)
     g_na = (char *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
     CHECK(g_na != NULL, "VirtualAlloc na");
 
-    g_bad[0] = (void *)(uintptr_t)0x1000;
-    g_bad[1] = (void *)(uintptr_t)-1;
-    g_bad[2] = g_na;
-    g_bad[3] = g_ro_base;
-    g_bad[4] = g_ro_end - 1;
-    g_bad[5] = g_ro_end - 16;
-    g_bad[6] = g_rw_end - 1;
-    g_bad[7] = g_rw_end - 4;
+    g_wbad[0] = (void *)(uintptr_t)0x1000;
+    g_wbad[1] = (void *)(uintptr_t)-1;
+    g_wbad[2] = g_na;
+    g_wbad[3] = g_ro_base;
+    g_wbad[4] = g_ro_end - 1;
+    g_wbad[5] = g_rw_end - 1;
+
+    g_rbad[0] = (void *)(uintptr_t)0x1000;
+    g_rbad[1] = (void *)(uintptr_t)-1;
+    g_rbad[2] = g_na;
+    g_rbad[3] = g_ro_end - 1;
+    g_rbad[4] = g_rw_end - 1;
+
+    g_rbad_big[0] = (void *)(uintptr_t)0x1000;
+    g_rbad_big[1] = (void *)(uintptr_t)-1;
+    g_rbad_big[2] = g_na;
+    g_rbad_big[3] = g_ro_end - 1;
+    g_rbad_big[4] = g_ro_end - 4;
+    g_rbad_big[5] = g_rw_end - 1;
+    g_rbad_big[6] = g_rw_end - 4;
 }
 
 static void *sym(const char *dll, const char *fn)
@@ -115,33 +132,35 @@ static void test_kernel32_tz_and_perf(void)
     fn_geff pGeff = (fn_geff)sym("kernel32", "GetDynamicTimeZoneInformationEffectiveYears");
     fn_perf pPerf = (fn_perf)sym("kernel32", "K32GetPerformanceInfo");
 
-    for (int i = 0; i < 8; i++) {
-        void *p = g_bad[i];
+    for (int i = 0; i < 6; i++) {
+        void *p = g_wbad[i];
         if (pGtz) {
             SetLastError(0);
             DWORD tr = pGtz(p);
             CHECK(tr == TIME_ZONE_ID_INVALID && GetLastError() == ERROR_NOACCESS,
-                  "GetTimeZoneInformation(bad[%d])=%lu", i, (unsigned long)tr);
+                  "GetTimeZoneInformation(wbad[%d])=%lu", i, (unsigned long)tr);
         }
         if (pGdtz) {
             SetLastError(0);
             DWORD tr = pGdtz(p);
             CHECK(tr == TIME_ZONE_ID_INVALID && GetLastError() == ERROR_NOACCESS,
-                  "GetDynamicTimeZoneInformation(bad[%d])=%lu", i, (unsigned long)tr);
+                  "GetDynamicTimeZoneInformation(wbad[%d])=%lu", i, (unsigned long)tr);
         }
         if (pGtzy) {
             SetLastError(0);
             BOOL ok = pGtzy(2026, NULL, p);
-            CHECK(!ok && GetLastError() == ERROR_NOACCESS, "GetTimeZoneInformationForYear(out bad[%d])", i);
-        }
-        if (pGeff) {
-            DWORD f = 0, l = 0;
-            DWORD er = pGeff(p, &f, &l);
-            CHECK(er == ERROR_NOACCESS || er == ERROR_FILE_NOT_FOUND || er == ERROR_INVALID_PARAMETER,
-                  "GetDynamicTimeZoneInformationEffectiveYears(bad[%d])=%lu", i, (unsigned long)er);
+            CHECK(!ok && GetLastError() == ERROR_NOACCESS, "GetTimeZoneInformationForYear(out wbad[%d])", i);
         }
         if (pPerf) {
             VEH_CALL(pPerf(p, 128));
+        }
+    }
+    for (int i = 0; i < 7; i++) {
+        if (pGeff) {
+            DWORD f = 0, l = 0;
+            DWORD er = pGeff(g_rbad_big[i], &f, &l);
+            CHECK(er == ERROR_NOACCESS || er == ERROR_FILE_NOT_FOUND || er == ERROR_INVALID_PARAMETER,
+                  "GetDynamicTimeZoneInformationEffectiveYears(rbad[%d])=%lu", i, (unsigned long)er);
         }
     }
     /* Verify cache/locks still healthy */
@@ -165,12 +184,12 @@ static void test_atom_table(void)
     CHECK(pCr(37, &tbl) == 0 && tbl != NULL, "RtlCreateAtomTable");
     if (!tbl) return;
 
-    for (int i = 0; i < 8; i++) {
-        void *p = g_bad[i];
+    for (int i = 0; i < 6; i++) {
+        void *p = g_wbad[i];
         LONG st1 = pAdd(tbl, L"Wave1148Atom", (WORD *)p);
-        CHECK((DWORD)st1 == 0xC0000005u, "RtlAddAtom(out bad[%d])=%#lx", i, (unsigned long)st1);
+        CHECK((DWORD)st1 == 0xC0000005u, "RtlAddAtom(out wbad[%d])=%#lx", i, (unsigned long)st1);
         LONG st2 = pLkp(tbl, L"Wave1148Atom", (WORD *)p);
-        CHECK((DWORD)st2 == 0xC0000005u, "RtlLookupAtom(out bad[%d])=%#lx", i, (unsigned long)st2);
+        CHECK((DWORD)st2 == 0xC0000005u, "RtlLookupAtom(out wbad[%d])=%#lx", i, (unsigned long)st2);
     }
     /* Unterminated wide string running into PAGE_NOACCESS */
     WORD a = 0;
@@ -204,32 +223,30 @@ static void test_etw_and_tdh(void)
     BYTE sid_world[12] = { 1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0 };
     if (pCtl) CHECK(pCtl(&g1, 0, sid_world, 1, TRUE) == ERROR_SUCCESS, "EventAccessControl seed");
 
-    for (int i = 0; i < 8; i++) {
-        void *p = g_bad[i];
-        if (pRem) {
-            ULONG er = pRem(p);
-            if (i != 3) CHECK(er == ERROR_NOACCESS, "EventAccessRemove(bad[%d])=%lu", i, (unsigned long)er);
-        }
+    for (int i = 0; i < 7; i++) {
+        void *p = g_rbad_big[i];
+        if (pRem) CHECK(pRem(p) == ERROR_NOACCESS, "EventAccessRemove(rbad[%d])", i);
         if (pQry) {
             ULONG sz = 64; BYTE b[64];
-            ULONG er1 = pQry(p, b, &sz);
-            if (i != 3) CHECK(er1 == ERROR_NOACCESS, "EventAccessQuery(guid bad[%d])=%lu", i, (unsigned long)er1);
-            ULONG er2 = pQry(&g1, b, (ULONG *)p);
-            CHECK(er2 == ERROR_NOACCESS, "EventAccessQuery(sz bad[%d])=%lu", i, (unsigned long)er2);
+            CHECK(pQry(p, b, &sz) == ERROR_NOACCESS, "EventAccessQuery(guid rbad[%d])", i);
         }
-        if (pCtl) {
-            ULONG er = pCtl(p, 0, sid_world, 1, TRUE);
-            if (i != 3) CHECK(er == ERROR_NOACCESS, "EventAccessControl(guid bad[%d])=%lu", i, (unsigned long)er);
+        if (pCtl) CHECK(pCtl(p, 0, sid_world, 1, TRUE) == ERROR_NOACCESS, "EventAccessControl(guid rbad[%d])", i);
+    }
+    for (int i = 0; i < 6; i++) {
+        void *p = g_wbad[i];
+        if (pQry) {
+            BYTE b[64];
+            CHECK(pQry(&g1, b, (ULONG *)p) == ERROR_NOACCESS, "EventAccessQuery(sz wbad[%d])", i);
         }
         if (pStart) {
             BYTE props[256]; memset(props, 0, sizeof props);
             *(ULONG *)props = sizeof(props);
             ULONG er = pStart((ULONG64 *)p, L"Wave1148Trace", props);
-            CHECK(er == ERROR_NOACCESS || er == ERROR_INVALID_PARAMETER, "StartTraceW(h bad[%d])=%lu", i, (unsigned long)er);
+            CHECK(er == ERROR_NOACCESS || er == ERROR_INVALID_PARAMETER, "StartTraceW(h wbad[%d])=%lu", i, (unsigned long)er);
         }
         if (pTset) {
             ULONG er = pTset(1, 4, p, 4);
-            CHECK(er == ERROR_NOACCESS || er == ERROR_INVALID_HANDLE, "TraceSetInformation(bad[%d])=%lu", i, (unsigned long)er);
+            CHECK(er == ERROR_NOACCESS || er == ERROR_INVALID_HANDLE, "TraceSetInformation(wbad[%d])=%lu", i, (unsigned long)er);
         }
     }
     if (pRem) CHECK(pRem(&g1) == ERROR_SUCCESS, "post-fault EventAccessRemove");
@@ -238,10 +255,10 @@ static void test_etw_and_tdh(void)
     typedef ULONG (WINAPI *fn_tdh_agg)(ULONG, void **, BOOLEAN *, void *);
     fn_tdh_del pTdhDel = (fn_tdh_del)sym("tdh", "TdhDeletePayloadFilter");
     fn_tdh_agg pTdhAgg = (fn_tdh_agg)sym("tdh", "TdhAggregatePayloadFilters");
-    for (int i = 0; i < 8; i++) {
-        void *p = g_bad[i];
-        if (pTdhDel) CHECK(pTdhDel((void **)p) == ERROR_INVALID_PARAMETER, "TdhDeletePayloadFilter(bad[%d])", i);
-        if (pTdhAgg) CHECK(pTdhAgg(1, (void **)p, NULL, g_ro_base) == ERROR_INVALID_PARAMETER, "TdhAggregate(bad[%d])", i);
+    for (int i = 0; i < 6; i++) {
+        void *p = g_wbad[i];
+        if (pTdhDel) CHECK(pTdhDel((void **)p) == ERROR_INVALID_PARAMETER, "TdhDeletePayloadFilter(wbad[%d])", i);
+        if (pTdhAgg) CHECK(pTdhAgg(1, (void **)p, NULL, g_ro_base) == ERROR_INVALID_PARAMETER, "TdhAggregate(wbad[%d])", i);
     }
 }
 
@@ -257,9 +274,9 @@ static void test_hglobal_stream(void)
     void *st = NULL;
     CHECK(pCr(NULL, TRUE, &st) == S_OK && st != NULL, "CreateStreamOnHGlobal");
     if (!st) return;
-    for (int i = 0; i < 8; i++) {
-        HRESULT hr = pGet(st, (HGLOBAL *)g_bad[i]);
-        CHECK(hr == E_POINTER, "GetHGlobalFromStream(bad[%d])=%#lx", i, (unsigned long)hr);
+    for (int i = 0; i < 6; i++) {
+        HRESULT hr = pGet(st, (HGLOBAL *)g_wbad[i]);
+        CHECK(hr == E_POINTER, "GetHGlobalFromStream(wbad[%d])=%#lx", i, (unsigned long)hr);
     }
     HGLOBAL hg = NULL;
     CHECK(pGet(st, &hg) == S_OK && hg != NULL, "post-fault GetHGlobalFromStream");
@@ -275,18 +292,29 @@ static void test_misc_fatal_locks(void)
     /* QWave */
     typedef BOOL (WINAPI *fn_qcr)(void *, HANDLE *);
     typedef BOOL (WINAPI *fn_qen)(HANDLE, ULONG *, void *);
+    typedef BOOL (WINAPI *fn_qadd)(HANDLE, UINT_PTR, void *, int, DWORD, DWORD *);
     typedef BOOL (WINAPI *fn_qcl)(HANDLE);
     fn_qcr pQCr = (fn_qcr)sym("qwave", "QOSCreateHandle");
     fn_qen pQEn = (fn_qen)sym("qwave", "QOSEnumerateFlows");
+    fn_qadd pQAdd = (fn_qadd)sym("qwave", "QOSAddSocketToFlow");
     fn_qcl pQCl = (fn_qcl)sym("qwave", "QOSCloseHandle");
     if (pQCr && pQEn && pQCl) {
+        /* Handle-first precedence pinned by tests/qwave.c:1652 */
+        SetLastError(0);
+        CHECK(!pQEn((HANDLE)(uintptr_t)0x1234, NULL, NULL) && GetLastError() == ERROR_INVALID_HANDLE,
+              "QOSEnumerateFlows handle-first");
+        if (pQAdd) {
+            SetLastError(0);
+            CHECK(!pQAdd((HANDLE)(uintptr_t)0x1234, 0, NULL, 0, 0, NULL) && GetLastError() == ERROR_INVALID_HANDLE,
+                  "QOSAddSocketToFlow handle-first");
+        }
         struct { USHORT maj, min; } ver = { 1, 0 };
         HANDLE qh = NULL;
         if (pQCr(&ver, &qh) && qh) {
-            for (int i = 0; i < 8; i++) {
+            for (int i = 0; i < 6; i++) {
                 SetLastError(0);
-                CHECK(!pQEn(qh, (ULONG *)g_bad[i], NULL) && GetLastError() == ERROR_NOACCESS,
-                      "QOSEnumerateFlows(bad[%d])", i);
+                CHECK(!pQEn(qh, (ULONG *)g_wbad[i], NULL) && GetLastError() == ERROR_NOACCESS,
+                      "QOSEnumerateFlows(wbad[%d])", i);
             }
             pQCl(qh);
         }
@@ -303,14 +331,14 @@ static void test_misc_fatal_locks(void)
     fn_pstop pPStop = (fn_pstop)sym("advapi32", "PerfStopProvider");
     GUID pg = { 0x11480002, 2, 3, { 4, 5, 6, 7, 8, 9, 10, 11 } };
     if (pPStart && pPOpen) {
-        for (int i = 0; i < 8; i++) {
-            CHECK(pPStart(&pg, NULL, (HANDLE *)g_bad[i]) == ERROR_NOACCESS, "PerfStartProvider(bad[%d])", i);
-            CHECK(pPOpen(NULL, (HANDLE *)g_bad[i]) == ERROR_NOACCESS, "PerfOpenQueryHandle(bad[%d])", i);
+        for (int i = 0; i < 6; i++) {
+            CHECK(pPStart(&pg, NULL, (HANDLE *)g_wbad[i]) == ERROR_NOACCESS, "PerfStartProvider(wbad[%d])", i);
+            CHECK(pPOpen(NULL, (HANDLE *)g_wbad[i]) == ERROR_NOACCESS, "PerfOpenQueryHandle(wbad[%d])", i);
         }
         HANDLE ph = NULL;
         if (pPStart(&pg, NULL, &ph) == ERROR_SUCCESS && ph) {
             if (pPCr) {
-                CHECK(pPCr(ph, (const GUID *)g_bad[0], L"inst", 1) == NULL && GetLastError() == ERROR_NOACCESS,
+                CHECK(pPCr(ph, (const GUID *)g_rbad_big[0], L"inst", 1) == NULL && GetLastError() == ERROR_NOACCESS,
                       "PerfCreateInstance(bad set)");
                 CHECK(pPCr(ph, &pg, (const WCHAR *)(g_rw_end - 4), 1) == NULL && GetLastError() == ERROR_NOACCESS,
                       "PerfCreateInstance(unterm name)");
@@ -325,14 +353,14 @@ static void test_misc_fatal_locks(void)
     fn_rpcobj pRpcObj = (fn_rpcobj)sym("rpcrt4", "RpcObjectSetType");
     fn_rpcinq pRpcInq = (fn_rpcinq)sym("rpcrt4", "RpcServerInqBindings");
     if (pRpcObj) {
-        for (int i = 0; i < 8; i++) {
-            if (i != 3) CHECK(pRpcObj(&pg, (const GUID *)g_bad[i]) != 0, "RpcObjectSetType(type bad[%d])", i);
+        for (int i = 0; i < 7; i++) {
+            CHECK(pRpcObj(&pg, (const GUID *)g_rbad_big[i]) != 0, "RpcObjectSetType(type rbad[%d])", i);
         }
         CHECK(pRpcObj(&pg, NULL) == 0, "post-fault RpcObjectSetType");
     }
     if (pRpcInq) {
-        for (int i = 0; i < 8; i++) {
-            CHECK(pRpcInq((void **)g_bad[i]) != 0, "RpcServerInqBindings(bad[%d])", i);
+        for (int i = 0; i < 6; i++) {
+            CHECK(pRpcInq((void **)g_wbad[i]) != 0, "RpcServerInqBindings(wbad[%d])", i);
         }
     }
 
@@ -343,13 +371,13 @@ static void test_misc_fatal_locks(void)
     fn_avjn pAvJn = (fn_avjn)sym("avrt", "AvRtJoinThreadOrderingGroup");
     if (pAvCr && pAvJn) {
         int64_t per = 100000;
-        for (int i = 0; i < 8; i++) {
+        for (int i = 0; i < 6; i++) {
             SetLastError(0);
-            CHECK(!pAvCr((HANDLE *)g_bad[i], &per, &pg, NULL) && GetLastError() == ERROR_NOACCESS,
-                  "AvRtCreateThreadOrderingGroup(ctx bad[%d])", i);
+            CHECK(!pAvCr((HANDLE *)g_wbad[i], &per, &pg, NULL) && GetLastError() == ERROR_NOACCESS,
+                  "AvRtCreateThreadOrderingGroup(ctx wbad[%d])", i);
             SetLastError(0);
-            CHECK(!pAvJn((HANDLE *)g_bad[i], &pg, FALSE) && GetLastError() == ERROR_NOACCESS,
-                  "AvRtJoinThreadOrderingGroup(ctx bad[%d])", i);
+            CHECK(!pAvJn((HANDLE *)g_wbad[i], &pg, FALSE) && GetLastError() == ERROR_NOACCESS,
+                  "AvRtJoinThreadOrderingGroup(ctx wbad[%d])", i);
         }
     }
 
@@ -358,9 +386,9 @@ static void test_misc_fatal_locks(void)
     fn_wlan pWlan = (fn_wlan)sym("wlanapi", "WlanOpenHandle");
     if (pWlan) {
         DWORD neg = 0; HANDLE wh = NULL;
-        for (int i = 0; i < 8; i++) {
-            CHECK(pWlan(2, NULL, (DWORD *)g_bad[i], &wh) == ERROR_NOACCESS, "WlanOpenHandle(neg bad[%d])", i);
-            CHECK(pWlan(2, NULL, &neg, (HANDLE *)g_bad[i]) == ERROR_NOACCESS, "WlanOpenHandle(h bad[%d])", i);
+        for (int i = 0; i < 6; i++) {
+            CHECK(pWlan(2, NULL, (DWORD *)g_wbad[i], &wh) == ERROR_NOACCESS, "WlanOpenHandle(neg wbad[%d])", i);
+            CHECK(pWlan(2, NULL, &neg, (HANDLE *)g_wbad[i]) == ERROR_NOACCESS, "WlanOpenHandle(h wbad[%d])", i);
         }
     }
 
@@ -374,11 +402,13 @@ static void test_misc_fatal_locks(void)
         void *sc = NULL;
         WORD out[8] = { 0 };
         pCMap(hdc, &sc, L"A", 1, 0, out);
-        for (int i = 0; i < 8; i++) {
-            if (i != 3) CHECK(pCMap(hdc, &sc, (const WCHAR *)g_bad[i], 4, 0, out) == E_INVALIDARG,
-                              "ScriptGetCMap(in bad[%d])", i);
-            CHECK(pCMap(hdc, &sc, L"ABCD", 4, 0, (WORD *)g_bad[i]) == E_INVALIDARG,
-                  "ScriptGetCMap(out bad[%d])", i);
+        for (int i = 0; i < 7; i++) {
+            CHECK(pCMap(hdc, &sc, (const WCHAR *)g_rbad_big[i], 4, 0, out) == E_INVALIDARG,
+                  "ScriptGetCMap(in rbad[%d])", i);
+        }
+        for (int i = 0; i < 6; i++) {
+            CHECK(pCMap(hdc, &sc, L"ABCD", 4, 0, (WORD *)g_wbad[i]) == E_INVALIDARG,
+                  "ScriptGetCMap(out wbad[%d])", i);
         }
         if (pFC && sc) pFC(&sc);
         DeleteDC(hdc);
@@ -392,13 +422,13 @@ static void test_misc_fatal_locks(void)
     fn_mvol pWVol = (fn_mvol)sym("winmm", "waveOutGetVolume");
     fn_jthr pJThr = (fn_jthr)sym("winmm", "joyGetThreshold");
     fn_mciy pMciY = (fn_mciy)sym("winmm", "mciGetYieldProc");
-    for (int i = 0; i < 8; i++) {
-        if (pMVol) CHECK(pMVol((HANDLE)(uintptr_t)(UINT)-1, (DWORD *)g_bad[i]) == 11 /* MMSYSERR_INVALPARAM */,
-                         "midiOutGetVolume(bad[%d])", i);
-        if (pWVol) CHECK(pWVol((HANDLE)(uintptr_t)(UINT)-1, (DWORD *)g_bad[i]) == 11,
-                         "waveOutGetVolume(bad[%d])", i);
-        if (pJThr) CHECK(pJThr(0, (UINT *)g_bad[i]) == 11, "joyGetThreshold(bad[%d])", i);
-        if (pMciY) CHECK(pMciY(1, (DWORD *)g_bad[i]) == NULL, "mciGetYieldProc(bad[%d])", i);
+    for (int i = 0; i < 6; i++) {
+        if (pMVol) CHECK(pMVol((HANDLE)(uintptr_t)(UINT)-1, (DWORD *)g_wbad[i]) == 11 /* MMSYSERR_INVALPARAM */,
+                         "midiOutGetVolume(wbad[%d])", i);
+        if (pWVol) CHECK(pWVol((HANDLE)(uintptr_t)(UINT)-1, (DWORD *)g_wbad[i]) == 11,
+                         "waveOutGetVolume(wbad[%d])", i);
+        if (pJThr) CHECK(pJThr(0, (UINT *)g_wbad[i]) == 11, "joyGetThreshold(wbad[%d])", i);
+        if (pMciY) CHECK(pMciY(1, (DWORD *)g_wbad[i]) == NULL, "mciGetYieldProc(wbad[%d])", i);
     }
 
     /* DXVA2 */
@@ -406,10 +436,10 @@ static void test_misc_fatal_locks(void)
     fn_dxva pDxva = (fn_dxva)sym("dxva2", "GetPhysicalMonitorsFromHMONITOR");
     if (pDxva) {
         HMONITOR hm = MonitorFromPoint((POINT){ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
-        for (int i = 0; i < 8; i++) {
+        for (int i = 0; i < 6; i++) {
             SetLastError(0);
-            CHECK(!pDxva(hm, 1, g_bad[i]) && GetLastError() == ERROR_NOACCESS,
-                  "GetPhysicalMonitorsFromHMONITOR(bad[%d])", i);
+            CHECK(!pDxva(hm, 1, g_wbad[i]) && GetLastError() == ERROR_NOACCESS,
+                  "GetPhysicalMonitorsFromHMONITOR(wbad[%d])", i);
         }
     }
 
@@ -417,7 +447,7 @@ static void test_misc_fatal_locks(void)
     typedef LONG (WINAPI *fn_rul)(HKEY, const WCHAR *);
     fn_rul pRul = (fn_rul)sym("advapi32", "RegUnLoadKeyW");
     if (pRul) {
-        CHECK(pRul(HKEY_CURRENT_USER, (const WCHAR *)g_bad[0]) == ERROR_NOACCESS, "RegUnLoadKeyW(0x1000)");
+        CHECK(pRul(HKEY_CURRENT_USER, (const WCHAR *)g_rbad[0]) == ERROR_NOACCESS, "RegUnLoadKeyW(0x1000)");
         CHECK(pRul(HKEY_CURRENT_USER, (const WCHAR *)(g_rw_end - 4)) == ERROR_NOACCESS, "RegUnLoadKeyW(unterm)");
     }
 }
@@ -475,7 +505,7 @@ static void test_recursive_lock_deadlocks(void)
     fn_scln pSCln = (fn_scln)sym("dbghelp", "SymCleanup");
     if (pSInit && pSGet && pSSet && pSCln && pSInit(GetCurrentProcess(), NULL, FALSE)) {
         VEH_CALL(pSGet(GetCurrentProcess(), (WCHAR *)g_ro_base, 64));
-        CHECK(!pSSet(GetCurrentProcess(), (const WCHAR *)g_bad[0]), "SymSetSearchPathW(0x1000)");
+        CHECK(!pSSet(GetCurrentProcess(), (const WCHAR *)g_rbad[0]), "SymSetSearchPathW(0x1000)");
         CHECK(!pSSet(GetCurrentProcess(), (const WCHAR *)(g_rw_end - 4)), "SymSetSearchPathW(unterm)");
 
         HANDLE th = CreateThread(NULL, 0, sym_worker, NULL, 0, NULL);
@@ -510,8 +540,8 @@ static void test_broad_veh_sweep(void)
     fn_xform pXform = (fn_xform)sym("gdi32", "GetWorldTransform");
     fn_ip pIp = (fn_ip)sym("iphlpapi", "GetIpAddrTable");
 
-    for (int i = 0; i < 8; i++) {
-        void *p = g_bad[i];
+    for (int i = 0; i < 6; i++) {
+        void *p = g_wbad[i];
         PostThreadMessageW(GetCurrentThreadId(), WM_USER + 1, 0, 0);
         if (pPeek)  VEH_CALL(pPeek(p, NULL, 0, 0, PM_REMOVE));
         if (pWRect && hw) VEH_CALL(pWRect(hw, p));

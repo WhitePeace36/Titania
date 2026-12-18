@@ -587,7 +587,7 @@ static WINAPI NTST tt_RtlAddAtomToAtomTable(local_table *t, const WCHAR *name, A
 }
 static WINAPI NTST tt_RtlLookupAtomInAtomTable(local_table *t, const WCHAR *name, ATOM_ *atom)
 {
-    if (!atom) return ST_INVALID_PARAMETER;
+    if (!valid_table(t) || !atom) return ST_INVALID_PARAMETER;
     if (!tt_mem_writable(atom, sizeof *atom)) return (NTST)STATUS_ACCESS_VIOLATION;
     if ((uintptr_t)name >= MAXINTATOM_ && (uintptr_t)name < 0x10000) {
         if (!tt_mem_readable(name, sizeof(WCHAR))) return (NTST)STATUS_ACCESS_VIOLATION;
