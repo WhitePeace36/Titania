@@ -434,7 +434,7 @@ static void test_hidd(void)
     CHECK(HidD_GetManufacturerString(h, s, sizeof s) && !wcscmp(s, L"Titania Test"));
     CHECK(HidD_GetSerialNumberString(h, s, sizeof s) && !wcscmp(s, L"TT0001"));
     memset(s, 0xff, sizeof s);
-    CHECK(HidD_GetProductString(h, s, 8) && !wcsncmp(s, L"Test", 4) && s[4] == 0xffff);   /* truncated to the buffer */
+    CHECK(HidD_GetProductString(h, s, 8) && !wcscmp(s, L"Tes") && s[4] == 0xffff);   /* truncated & NUL-terminated to the buffer */
     SetLastError(0xdeadbeef);
     CHECK(!HidD_GetProductString(file, s, sizeof s) && GetLastError() == ERROR_INVALID_PARAMETER);
     SetLastError(0xdeadbeef);

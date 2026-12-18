@@ -167,14 +167,20 @@ void tt_user32::rawinput_window_destroyed(HWND h)
     if (!h) return;
     pthread_mutex_lock(&raw_lock);
     bool erased = false;
+    for (size_t i = 0; i < raw_regs.size(); ) {
+        if (raw_regs[i].hwndTarget == h) { raw_regs.erase(raw_regs.begin() + (ptrdiff_t)i); erased = true; }
+        else i++;
+    }
     for (size_t i = 0; i < app_raw_regs.size(); ) {
         if (app_raw_regs[i].hwndTarget == h) { app_raw_regs.erase(app_raw_regs.begin() + (ptrdiff_t)i); erased = true; }
         else i++;
     }
     if (erased) {
-        raw_route mouse = raw_effective_route(2), kbd = raw_effective_route(6);
+        raw_route mouse = raw_effective_route(2), kbd = raw_effective_route(6), joy = raw_route_of(raw_regs, 4), pad = raw_route_of(raw_regs, 5);
         __atomic_store_n(&raw_mouse_rt, raw_route_word(mouse), __ATOMIC_RELEASE);
         __atomic_store_n(&raw_kbd_rt, raw_route_word(kbd), __ATOMIC_RELEASE);
+        __atomic_store_n(&raw_joy_rt[0], raw_route_word(joy), __ATOMIC_RELEASE);
+        __atomic_store_n(&raw_joy_rt[1], raw_route_word(pad), __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&raw_lock);
 }
@@ -881,7 +887,7 @@ static void inject_mouse(const MOUSEINPUT_ &m)
         }
         tt_dinput_mouse_move(ddx, ddy);
         if (raw_on(raw_mouse_rt) && (ddx || ddy)) {
-            RAWINPUT ri = { 0, sizeof(RAWINPUT), (HANDLE)1, 0, { 0 } };
+            RAWINPUT ri = { 0, sizeof(RAWINPUT), NULL, 0, { 0 } };
             ri.d.mouse.usFlags = (f & 0x8000) ? 1 /* MOUSE_MOVE_ABSOLUTE */ : 0;
             ri.d.mouse.lLastX = (f & 0x8000) ? m.dx : ddx; ri.d.mouse.lLastY = (f & 0x8000) ? m.dy : ddy;
             post_raw(&ri);

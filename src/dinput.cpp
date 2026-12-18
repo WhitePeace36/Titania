@@ -1393,6 +1393,8 @@ public:
                 memcpy(tmp, dv->snap_data, sz);
                 __atomic_thread_fence(__ATOMIC_ACQUIRE);
                 if (__atomic_load_n(&dv->snap_seq, __ATOMIC_RELAXED) == s0) {
+                    NTSTATUS pst = 0;
+                    if (!tt_probe_write_range(data, sz, &pst)) return E_POINTER_;
                     memcpy(data, tmp, sz);
                     return DI_OK;
                 }

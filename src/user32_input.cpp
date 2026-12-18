@@ -225,6 +225,13 @@ static WINAPI BOOL tt_GetKeyboardState(BYTE *s)
         for (int i = 0; i < 256; i++) s[i] = __atomic_load_n(&key_state[i], __ATOMIC_RELAXED) & 1;
         return TRUE;
     }
+    for (int i = 0; i < 256; i++) {
+        uint64_t aseq = __atomic_load_n(&key_async_seq[i], __ATOMIC_ACQUIRE);
+        if (__builtin_expect(__atomic_load_n(&q->sync_key_seq[i], __ATOMIC_ACQUIRE) != aseq, 0)) {
+            q->sync_keys[i] = __atomic_load_n(&key_state[i], __ATOMIC_RELAXED);
+            __atomic_store_n(&q->sync_key_seq[i], aseq, __ATOMIC_RELEASE);
+        }
+    }
     memcpy(s, q->sync_keys, 256);
     return TRUE;
 }

@@ -812,7 +812,7 @@ static void collect(const std::string &cls, std::vector<object> &out)
         add_u64(o, "TotalVisibleMemorySize", total / 1024);
         add_u64(o, "FreePhysicalMemory", free_ / 1024);
         add_u64(o, "TotalVirtualMemorySize", limit_kb);
-        add_u64(o, "FreeVirtualMemory", limit_kb - charge_kb);
+        add_u64(o, "FreeVirtualMemory", limit_kb > charge_kb ? limit_kb - charge_kb : 0);
         add_b(o, "Primary", true);
         add_s(o, "Status", "OK");
         out.push_back(o);
@@ -1051,7 +1051,7 @@ static void collect(const std::string &cls, std::vector<object> &out)
             add_i(o, "CurrentBitsPerPixel", 32);
             add_u64(o, "CurrentNumberOfColors", 4294967296ULL);
             add_i(o, "VideoArchitecture", 5, CIM_UINT16);
-            add_i(o, "AdapterDACType", 0, CIM_UINT16);
+            add_s(o, "AdapterDACType", "Internal DAC(400MHz)");
             add_s(o, "VideoModeDescription", std::to_string(m ? m->logical_w : 1920) + " x " + std::to_string(m ? m->logical_h : 1080) + " x 4294967296 colors");
             add_s(o, "Status", "OK");
             add_i(o, "Availability", 3, CIM_UINT16);
@@ -1547,6 +1547,8 @@ static bool collect_wmi_ns(const std::string &cls, std::vector<object> &out)
 {
     if (ieq(cls, "MSSmBios_RawSMBiosTables")) {
         std::vector<unsigned char> tbl = smbios_table();
+        std::vector<unsigned char> raw;
+        if (tbl.size() > 8) raw.assign(tbl.begin() + 8, tbl.end());   /* strip 8-byte RawSMBIOSData header */
         object o; o.cls = "MSSmBios_RawSMBiosTables";
         add_s(o, "InstanceName", "SMBiosData");
         add_b(o, "Active", true);
@@ -1554,8 +1556,8 @@ static bool collect_wmi_ns(const std::string &cls, std::vector<object> &out)
         add_i(o, "SmbiosMajorVersion", 3, CIM_UINT8);
         add_i(o, "SmbiosMinorVersion", 0, CIM_UINT8);
         add_i(o, "DmiRevision", 0, CIM_UINT8);
-        add_i(o, "Size", (long long)tbl.size());
-        add_u8_arr(o, "SMBiosData", std::move(tbl));
+        add_i(o, "Size", (long long)raw.size());
+        add_u8_arr(o, "SMBiosData", std::move(raw));
         out.push_back(std::move(o));
         return true;
     }
@@ -3602,10 +3604,12 @@ class Enumerator final : public tt::Com<Enumerator, IEnumWbemClassObject> {
     std::vector<object> objs_;
     size_t pos_ = 0;
     HRESULT err_ = S_OK;   /* non-S_OK for deferred semi-sync errors */
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     ClientSecurity sec_{ static_cast<IEnumWbemClassObject *>(this) };
 public:
     explicit Enumerator(std::vector<object> o) : objs_(std::move(o)) {}
     explicit Enumerator(HRESULT err) : err_(err) {}
+    ~Enumerator() { pthread_mutex_destroy(&lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
@@ -3615,23 +3619,36 @@ public:
         if (*piid == IID_IClientSecurity) { *out = static_cast<IClientSecurity *>(&sec_); AddRef(); return S_OK; }
         return qi(*piid, out, { &IID_IEnumWbemClassObject });
     }
-    HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
+    HRESULT WINAPI Reset() override
+    {
+        pthread_mutex_lock(&lock_);
+        pos_ = 0;
+        pthread_mutex_unlock(&lock_);
+        return S_OK;
+    }
     HRESULT WINAPI Next(LONG timeout, ULONG count, IWbemClassObject **objs, ULONG *returned) override
     {
         (void)timeout;
         if (!objs || !returned) return WBEM_E_INVALID_PARAMETER;
         if (err_ != S_OK) { *returned = 0; return err_; }
+        pthread_mutex_lock(&lock_);
+        size_t start = pos_;
+        size_t left = objs_.size() - pos_;
+        size_t take = count < left ? (size_t)count : left;
+        pos_ += take;
+        pthread_mutex_unlock(&lock_);
         ULONG n = 0;
-        while (n < count && pos_ < objs_.size()) {
-            auto *co = new (std::nothrow) ClassObject(objs_[pos_]);
+        for (size_t i = 0; i < take; i++) {
+            auto *co = new (std::nothrow) ClassObject(objs_[start + i]);
             if (!co) {
                 for (ULONG j = 0; j < n; j++) { objs[j]->Release(); objs[j] = nullptr; }
-                pos_ -= n;
+                pthread_mutex_lock(&lock_);
+                if (pos_ == start + take) pos_ = start;
+                pthread_mutex_unlock(&lock_);
                 *returned = 0;
                 return WBEM_E_OUT_OF_MEMORY;
             }
             objs[n++] = co;
-            pos_++;
         }
         *returned = n;
         return n == count ? S_OK : WBEM_S_FALSE;
@@ -3646,20 +3663,30 @@ public:
             sink->Release();
             return S_OK;
         }
+        size_t start = 0, take = 0;
+        if (count > 0) {
+            pthread_mutex_lock(&lock_);
+            start = pos_;
+            size_t left = objs_.size() - pos_;
+            take = count < left ? (size_t)count : left;
+            pos_ += take;
+            pthread_mutex_unlock(&lock_);
+        }
         ULONG n = 0;
-        if (count > 0 && pos_ < objs_.size()) {
+        if (take > 0) {
             std::vector<IWbemClassObject *> batch;
-            batch.reserve(count < objs_.size() - pos_ ? count : objs_.size() - pos_);
-            while (n < count && pos_ < objs_.size()) {
-                auto *co = new (std::nothrow) ClassObject(objs_[pos_]);
+            batch.reserve(take);
+            for (size_t i = 0; i < take; i++) {
+                auto *co = new (std::nothrow) ClassObject(objs_[start + i]);
                 if (!co) {
                     for (auto *p : batch) p->Release();
-                    pos_ -= n;
+                    pthread_mutex_lock(&lock_);
+                    if (pos_ == start + take) pos_ = start;
+                    pthread_mutex_unlock(&lock_);
                     sink->Release();
                     return WBEM_E_OUT_OF_MEMORY;
                 }
                 batch.push_back(co);
-                pos_++;
                 n++;
             }
             if (!batch.empty()) {
@@ -3678,15 +3705,19 @@ public:
         *e = nullptr;
         Enumerator *c = err_ != S_OK ? new (std::nothrow) Enumerator(err_) : new (std::nothrow) Enumerator(objs_);
         if (!c) return WBEM_E_OUT_OF_MEMORY;
+        pthread_mutex_lock(&lock_);
         c->pos_ = pos_;
+        pthread_mutex_unlock(&lock_);
         *e = c;
         return S_OK;
     }
     HRESULT WINAPI Skip(LONG, ULONG count) override
     {
         if (err_ != S_OK) return err_;
+        pthread_mutex_lock(&lock_);
         size_t left = objs_.size() - pos_;
         pos_ += count < left ? count : left;
+        pthread_mutex_unlock(&lock_);
         return count <= left ? S_OK : WBEM_S_FALSE;
     }
 };
@@ -5640,8 +5671,12 @@ static WINAPI UINT tt_EnumSystemFirmwareTables(DWORD provider, void *buf, DWORD 
     if (provider == FW_ACPI) ids = acpi_ids();
     else if (provider != FW_RSMB) { tt_set_last_error(1); return 0; }
     UINT need = (UINT)(ids.size() * 4);
-    if (buf && size >= need) { if (need) memcpy(buf, ids.data(), need); }
-    else tt_set_last_error(122);
+    if (buf && size >= need) {
+        if (need) {
+            if (!tt_mem_writable(buf, need)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return 0; }
+            memcpy(buf, ids.data(), need);
+        }
+    } else tt_set_last_error(122);
     return need;
 }
 TT_EXPORTS("kernel32", smbios, TT_X(GetSystemFirmwareTable), TT_X(EnumSystemFirmwareTables))

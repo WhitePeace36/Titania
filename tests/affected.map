@@ -3638,3 +3638,16 @@ src/oleaut32_ext.cpp      ^(oleaut32|typelib|wave_1149_tsan_gp_followups)\b
 tests/wave_1151_fuzz_parsers_3.c ^wave_1151_fuzz_parsers_3\b
 src/pdh.cpp               ^(perflib|wave_1151_fuzz_parsers_3)\b
 src/taskschd_model.cpp    ^(tasksched|com_task_wmi_619|wave_1151_fuzz_parsers_3)\b
+# wave_1152: Anti-Cheat Bug-Hunt Audit 2 (WMI/SMBIOS, DNS cache, IPv6 UDP, HID, RawInput, Input, DInput8, Disk, Sysinfo)
+tests/wave_1152_anticheat_wmi_net_input.c ^wave_1152_anticheat_wmi_net_input\b
+src/wmi.cpp               ^(wmi|compat|wave_1152_anticheat_wmi_net_input)\b
+src/dnsapi.cpp            ^(iphlpapi|nsi_dns|wave_1152_anticheat_wmi_net_input)\b
+src/iphlpapi.cpp          ^(iphlpapi|wave_1152_anticheat_wmi_net_input)\b
+src/hid.cpp               ^(hid|wave_1029_audit32_33|wave_1152_anticheat_wmi_net_input)\b
+src/user32_rawinput.cpp   ^(rawinput|keyboard|wave_1152_anticheat_wmi_net_input)\b
+src/user32_events.cpp     ^(rawinput|keyboard|wave_1052_bdo_focus_input|wave_1152_anticheat_wmi_net_input)\b
+src/user32_input.cpp      ^(keyboard|wave_1052_bdo_focus_input|wave_1152_anticheat_wmi_net_input)\b
+src/misc.cpp              ^(files|hid|compat|wave_1152_anticheat_wmi_net_input)\b
+src/diskdev.cpp           ^(compat|fingerprint|wave_1152_anticheat_wmi_net_input)\b
+src/dinput.cpp            ^(dinput|keyboard|wave_1152_anticheat_wmi_net_input)\b
+src/ntdll_sysinfo.cpp     ^(ntdll|compat|wave_1152_anticheat_wmi_net_input)\b

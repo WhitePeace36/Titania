@@ -1585,7 +1585,8 @@ void tcp4_row(const conn &c, BYTE *p) { tcp4_basic(c, p); put32(p, 20, c.pid); }
 void tcp6_row(const conn &c, BYTE *p) { memcpy(p, c.laddr, 16); put32(p, 20, c.lport); memcpy(p + 24, c.raddr, 16); put32(p, 44, c.rport); put32(p, 48, c.state); put32(p, 52, c.pid); }
 void udp4_basic(const conn &c, BYTE *p) { memcpy(p, c.laddr, 4); put32(p, 4, c.lport); }
 void udp4_row(const conn &c, BYTE *p) { udp4_basic(c, p); put32(p, 8, c.pid); }
-void udp6_row(const conn &c, BYTE *p) { memcpy(p, c.laddr, 16); put32(p, 20, c.lport); put32(p, 24, c.pid); }
+void udp6_basic(const conn &c, BYTE *p) { memcpy(p, c.laddr, 16); put32(p, 16, c.scope); put32(p, 20, c.lport); }
+void udp6_row(const conn &c, BYTE *p) { udp6_basic(c, p); put32(p, 24, c.pid); }
 } // namespace
 
 static WINAPI DWORD tt_GetExtendedTcpTable(void *buf, DWORD *size, BOOL order, ULONG af, int cls, ULONG reserved)
@@ -1611,7 +1612,7 @@ static WINAPI DWORD tt_GetExtendedUdpTable(void *buf, DWORD *size, BOOL order, U
     if (order) std::sort(rows.begin(), rows.end(), by_local);
     bool module = cls == 2;
     if (!v6) return put_table(buf, size, rows, cls == 0 ? 8 : module ? 160 : 12, module ? 8 : 4, cls == 0 ? udp4_basic : udp4_row);
-    return put_table(buf, size, rows, module ? 176 : 28, module ? 8 : 4, udp6_row);
+    return put_table(buf, size, rows, cls == 0 ? 24 : module ? 176 : 28, module ? 8 : 4, cls == 0 ? udp6_basic : udp6_row);
 }
 static WINAPI DWORD tt_GetTcpTable(void *buf, DWORD *size, BOOL order) { return tt_GetExtendedTcpTable(buf, size, order, AF_INET, 2 /* TCP_TABLE_BASIC_ALL */, 0); }
 static WINAPI DWORD tt_GetUdpTable(void *buf, DWORD *size, BOOL order) { return tt_GetExtendedUdpTable(buf, size, order, AF_INET, 0, 0); }
@@ -2226,7 +2227,6 @@ static WINAPI DWORD tt_GetIcmpStatisticsEx(ICMPSTATS_EX_ *st, ULONG family)   /*
 static void tcp6_basic(const conn &c, BYTE *p) { put32(p, 0, c.state); memcpy(p + 4, c.laddr, 16); put32(p, 20, c.scope); put32(p, 24, c.lport); memcpy(p + 28, c.raddr, 16); put32(p, 44, 0); put32(p, 48, c.rport); }
 static void tcp6_row2(const conn &c, BYTE *p) { memcpy(p, c.laddr, 16); put32(p, 16, c.scope); put32(p, 20, c.lport); memcpy(p + 24, c.raddr, 16); put32(p, 40, 0); put32(p, 44, c.rport); put32(p, 48, c.state); put32(p, 52, c.pid); put32(p, 56, 0 /* TcpConnectionOffloadStateInHost */); }
 static void tcp4_row2(const conn &c, BYTE *p) { tcp4_row(c, p); put32(p, 24, 0); }
-static void udp6_basic(const conn &c, BYTE *p) { memcpy(p, c.laddr, 16); put32(p, 16, c.scope); put32(p, 20, c.lport); }
 static WINAPI DWORD tt_GetTcp6Table(void *buf, DWORD *size, BOOL order)
 {
     std::vector<conn> rows = connections(true, true, false);

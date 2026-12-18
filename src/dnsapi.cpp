@@ -61,6 +61,8 @@ struct DNS_RECORD_ {
     } Data;
 };
 static_assert(offsetof(decltype(DNS_RECORD_::Data.KEY), Key) == 8, "DNS_KEY_DATA layout");
+struct DNS_CACHE_ENTRY_ { DNS_CACHE_ENTRY_ *pNext; WCHAR *pszName; WORD wType, wDataLength; ULONG dwFlags; };
+static_assert(offsetof(DNS_CACHE_ENTRY_, pNext) == offsetof(DNS_RECORD_, pNext), "DNS_CACHE_ENTRY pNext offset");
 
 /* one allocation per record: the record, then its strings */
 struct builder {
@@ -88,7 +90,9 @@ struct dns_net_info_owned {
     std::vector<void *> adapters;
 };
 pthread_mutex_t dns_alloc_lock = PTHREAD_MUTEX_INITIALIZER;
-std::unordered_set<void *> dns_list_nodes;   /* tracked DNS_RECORD_ / DNS_CACHE_ENTRY_ list nodes */
+std::unordered_set<void *> dns_list_nodes;   /* tracked DNS_RECORD_ list nodes */
+std::unordered_set<void *> dns_cache_nodes;  /* tracked DNS_CACHE_ENTRY_ nodes (separate from pszName) */
+std::unordered_set<void *> dns_cache_names;  /* tracked DNS_CACHE_ENTRY_::pszName blocks */
 std::unordered_set<void *> dns_ctx_handles;  /* tracked live DnsAcquireContextHandle handles */
 std::unordered_map<void *, std::vector<void *>> dns_search_infos;  /* tracked DNS_SEARCH_INFORMATION_ + owned child strings */
 std::unordered_map<void *, std::vector<void *>> dns_adapter_infos; /* tracked DNS_ADAPTER_INFORMATION_ + owned child buffers */
@@ -199,6 +203,31 @@ void fill(DNS_RECORD_ *r, int cs, const std::vector<std::string> &strs, std::vec
 
 void free_list(DNS_RECORD_ *r)
 {
+    if (!r) return;
+    bool is_cache = false;
+    { tt::ScopedLock l(dns_alloc_lock); is_cache = dns_cache_nodes.count(r) != 0; }
+    if (is_cache) {
+        DNS_CACHE_ENTRY_ *c = (DNS_CACHE_ENTRY_ *)r;
+        while (c) {
+            bool tracked = false, free_name = false;
+            WCHAR *name = nullptr;
+            DNS_CACHE_ENTRY_ *n = nullptr;
+            {
+                tt::ScopedLock l(dns_alloc_lock);
+                tracked = dns_cache_nodes.erase(c) != 0;
+                if (tracked) {
+                    name = c->pszName;
+                    n = c->pNext;
+                    if (name) free_name = dns_cache_names.erase(name) != 0;
+                }
+            }
+            if (!tracked) break;
+            if (free_name) dns_heap_free(name);
+            dns_heap_free(c);
+            c = n;
+        }
+        return;
+    }
     while (r) {
         bool tracked = false;
         { tt::ScopedLock l(dns_alloc_lock); tracked = dns_list_nodes.erase(r) != 0; }
@@ -609,6 +638,7 @@ static WINAPI void tt_DnsFree(void *p, int type)
             else if (dns_net_infos.count(p)) kind = 2;
             else if (dns_search_infos.count(p)) kind = 3;
             else if (dns_adapter_infos.count(p)) kind = 4;
+            else { dns_cache_nodes.erase(p); dns_cache_names.erase(p); }
         }
         if (kind == 1) free_list((DNS_RECORD_ *)p);
         else if (kind == 2) tt_DnsFreeNetworkInformation((DNS_NETWORK_INFORMATION_ *)p);
@@ -854,9 +884,8 @@ static WINAPI BOOL tt_DnsFlushResolverCacheEntry_W(const WCHAR *name)
     return TRUE;
 }
 /* the cache table: Windows' cache always holds the hosts file's names; here they are all it holds
- * (A/AAAA per name, as /etc/hosts lists them). Freed with DnsFree(..., DnsFreeFlat) or entry by entry. */
-struct DNS_CACHE_ENTRY_ { DNS_CACHE_ENTRY_ *pNext; WCHAR *pszName; WORD wType, wDataLength; ULONG dwFlags; };
-static_assert(offsetof(DNS_CACHE_ENTRY_, pNext) == offsetof(DNS_RECORD_, pNext), "DNS_CACHE_ENTRY pNext offset");
+ * (A/AAAA per name, as /etc/hosts lists them). Each entry and its pszName are separate dns_heap_alloc
+ * blocks so both per-node DnsFree(pszName/entry, DnsFreeFlat) and DnsFree(head, DnsFreeRecordList) are safe. */
 static WINAPI BOOL tt_DnsGetCacheDataTable(DNS_CACHE_ENTRY_ **out)
 {
     if (!out) return FALSE;
@@ -883,12 +912,14 @@ static WINAPI BOOL tt_DnsGetCacheDataTable(DNS_CACHE_ENTRY_ **out)
     for (auto &e : names) {
         WCHAR *w = tt_u2w(e.first.c_str(), -1);
         size_t wl = w ? (tt_wcslen(w) + 1) * 2 : 2;
-        DNS_CACHE_ENTRY_ *c = (DNS_CACHE_ENTRY_ *)dns_list_alloc(sizeof *c + wl);
-        if (!c) { free(w); break; }
-        c->pszName = (WCHAR *)(c + 1);
-        if (w) memcpy(c->pszName, w, wl);
+        DNS_CACHE_ENTRY_ *c = (DNS_CACHE_ENTRY_ *)dns_heap_alloc(sizeof *c);
+        WCHAR *name = c ? (WCHAR *)dns_heap_alloc(wl) : nullptr;
+        if (!c || !name) { dns_heap_free(name); dns_heap_free(c); free(w); break; }
+        if (w) memcpy(name, w, wl);
         free(w);
+        c->pszName = name;
         c->wType = e.second; c->wDataLength = e.second == T_A_ ? 4 : 16;
+        { tt::ScopedLock l(dns_alloc_lock); dns_cache_nodes.insert(c); dns_cache_names.insert(name); }
         *tail = c; tail = &c->pNext;
     }
     *out = head;
@@ -4564,6 +4595,8 @@ static WINAPI void *tt_DnsApiRealloc(void *pMem, DWORD size)
             dns_custom_allocs[np] = blk;
         }
         if (dns_list_nodes.erase(pMem)) dns_list_nodes.insert(np);
+        if (dns_cache_nodes.erase(pMem)) dns_cache_nodes.insert(np);
+        if (dns_cache_names.erase(pMem)) dns_cache_names.insert(np);
     }
     return np;
 }
@@ -4577,6 +4610,7 @@ static WINAPI void tt_DnsApiFree(void *pData)
         else if (dns_search_infos.count(pData)) kind = 3;
         else if (dns_adapter_infos.count(pData)) kind = 4;
         else if (dns_list_nodes.erase(pData)) kind = 1;
+        else { dns_cache_nodes.erase(pData); dns_cache_names.erase(pData); }
     }
     if (kind == 2) tt_DnsFreeNetworkInformation((DNS_NETWORK_INFORMATION_ *)pData);
     else if (kind == 3) tt_DnsFreeSearchInformation((DNS_SEARCH_INFORMATION_ *)pData);

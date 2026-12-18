@@ -994,7 +994,11 @@ void tt_user32::post_raw(RAWINPUT *ri)
     if (!t) t = tt_window_get(__atomic_load_n(&wl_focus_hwnd, __ATOMIC_RELAXED));   /* the focus event waits for a low-level hook */
     if (!t) return;
     ri->wParam = fg ? 0 /* RIM_INPUT */ : 1 /* RIM_INPUTSINK */;
-    if (in_send_input) { if (ri->dwType == 0) ri->d.mouse.ulExtraInformation = (ULONG)injected_extra; else ri->d.kb.ExtraInformation = (ULONG)injected_extra; }
+    if (in_send_input) {
+        ri->hDevice = NULL;   /* Windows: SendInput/mouse_event/keybd_event raw input carries NULL hDevice */
+        if (ri->dwType == 0) ri->d.mouse.ulExtraInformation = (ULONG)injected_extra;
+        else ri->d.kb.ExtraInformation = (ULONG)injected_extra;
+    }
     queue_raw(t->thread, t->hwnd, ri);
 }
 /* RIDEV_NOLEGACY: the device makes no window messages (WM_KEY*, WM_CHAR; WM_MOUSEMOVE, buttons, wheel,

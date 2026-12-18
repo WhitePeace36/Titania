@@ -18,6 +18,7 @@
  */
 #include "titania.h"
 #include "fingerprint.h"
+#include "nt_io.h"
 #include <string.h>
 #include <strings.h>
 #include <stdlib.h>
@@ -191,9 +192,12 @@ HANDLE tt_disk_open(const char *path, DWORD access)
 /* DeviceIoControl on a disk or volume handle; false with the Win32 error set */
 BOOL tt_disk_ioctl(tt_object *o, DWORD code, const void *in, DWORD inl, void *out, DWORD outl, DWORD *ret, void *ov)
 {
+    struct OVL_ { ULONG_PTR ih[2]; DWORD off[2]; HANDLE ev; };
     NTSTATUS pst = 0;   /* the I/O manager probes the buffers before the driver sees them (bug: DeviceIoControl faulted in here) */
-    if ((in && inl && !tt_probe_read_range(in, inl, &pst)) || (out && outl && !tt_probe_write_range(out, outl, &pst))) {
-        if (ret) *ret = 0;
+    if ((ret && !tt_probe_write_range(ret, sizeof *ret, &pst)) ||
+        (ov && !tt_is_nt_req(ov) && !tt_probe_write_range(ov, sizeof(OVL_), &pst)) ||
+        (in && inl && !tt_probe_read_range(in, inl, &pst)) ||
+        (out && outl && !tt_probe_write_range(out, outl, &pst))) {
         tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE;
     }
     DWORD n = 0, err = 0;
@@ -209,7 +213,7 @@ BOOL tt_disk_ioctl(tt_object *o, DWORD code, const void *in, DWORD inl, void *ou
     } else {
         for (auto &dk : disks) if (dk.arrival == (unsigned)(which - 0x100)) d = &dk;
         /* the disk was removed: classpnp fails every request with STATUS_DEVICE_DOES_NOT_EXIST */
-        if (!d) { if (ret) *ret = 0; tt_set_last_error(E_DEV_NOT_EXIST); return FALSE; }
+        if (!d) { tt_set_last_error(E_DEV_NOT_EXIST); return FALSE; }
         dn = d->number;
     }
     uint8_t *ob = (uint8_t *)out;
@@ -260,8 +264,8 @@ BOOL tt_disk_ioctl(tt_object *o, DWORD code, const void *in, DWORD inl, void *ou
         else if (!out || outl < 32) err = E_INSUFFICIENT_BUFFER;   /* sizeof(VOLUME_DISK_EXTENTS) */
         else { memset(ob, 0, 32); put32(ob, 0, 1); put32(ob, 8, (uint32_t)dn); put64(ob, 16, vstart); put64(ob, 24, vlen); n = 32; }
     } else err = E_INVALID_FUNCTION;
-    if (ret) *ret = n;
     if (err) { tt_set_last_error(err); return FALSE; }
+    if (ret) *ret = n;
     if (ov) tt_overlapped_complete(o, ov, 0, n, true);
     tt_set_last_error(0);
     return TRUE;

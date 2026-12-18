@@ -1785,14 +1785,17 @@ struct HID_DRIVER_CONFIG { ULONG Size, RingBufferSize; };
 static BOOL put_string(const char *s, void *out, DWORD out_len, DWORD *ret)
 {
     if (!s || !*s) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!out || !out_len) { tt_set_last_error(1784 /* ERROR_INVALID_USER_BUFFER */); return FALSE; }
+    if (!out || out_len < 2) { tt_set_last_error(1784 /* ERROR_INVALID_USER_BUFFER */); return FALSE; }
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(out, out_len, &pst)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     WCHAR w[256];
     int n = tt_utf8_to_utf16(s, -1, w, 255);   /* includes the NUL */
     if (n <= 0) n = 1;
     w[n - 1] = 0;
     DWORD bytes = std::min<DWORD>(out_len & ~1u, (DWORD)n * 2);
     memcpy(out, w, bytes);
-    *ret = bytes;
+    ((WCHAR *)out)[bytes / 2 - 1] = 0;
+    if (ret) *ret = bytes;
     return TRUE;
 }
 
@@ -1906,9 +1909,12 @@ BOOL tt_hid_ioctl(tt_object *o, DWORD code, void *in, DWORD in_len, void *out, D
 {
     DWORD n = 0;
     NTSTATUS pst = 0;
-    if (ov && !tt_is_nt_req(ov) && !tt_probe_write_range(ov, sizeof(OVL), &pst)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    if ((ret && !tt_probe_write_range(ret, sizeof *ret, &pst)) ||
+        (ov && !tt_is_nt_req(ov) && !tt_probe_write_range(ov, sizeof(OVL), &pst))) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE;
+    }
     BOOL ok = hid_ioctl(o->u.file.hid, code, in, in_len, out, out_len, &n);
-    if (ret) *ret = n;
+    if ((ok || tt_get_last_error() == 234 /* ERROR_MORE_DATA */) && ret) *ret = n;
     if (ok && ov) tt_overlapped_complete(o, ov, 0, n, true);
     return ok;
 }

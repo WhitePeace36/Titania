@@ -401,7 +401,14 @@ NTSTATUS firmware_table(void *buf, ULONG len, ULONG *ret)
     if (action == 0) { API(enumt, "kernel32", EnumSystemFirmwareTables, UINT (WINAPI *EnumSystemFirmwareTables_t)(DWORD, void *, DWORD)); tt_set_last_error(0); n = enumt(provider, h + 4, room); }
     else if (action == 1) { API(gett, "kernel32", GetSystemFirmwareTable, UINT (WINAPI *GetSystemFirmwareTable_t)(DWORD, DWORD, void *, DWORD)); tt_set_last_error(0); n = gett(provider, id, h + 4, room); }
     else return ST_INVALID_PARAMETER;
-    if (!n) return ST_NOT_IMPLEMENTED;   /* an unknown provider */
+    if (!n) {
+        DWORD err = tt_get_last_error();
+        if (!err) { h[3] = 0; if (ret) *ret = 16; return ST_SUCCESS; }
+        if (ret) *ret = 0;
+        if (err == 1168 /* ERROR_NOT_FOUND */) return (NTSTATUS)0xC0000225; /* STATUS_NOT_FOUND */
+        if (err == 5 /* ERROR_ACCESS_DENIED */) return (NTSTATUS)0xC0000022; /* STATUS_ACCESS_DENIED */
+        return ST_NOT_IMPLEMENTED;
+    }
     h[3] = n;
     if (ret) *ret = 16 + n;
     return n > room ? ST_BUFFER_TOO_SMALL : ST_SUCCESS;
@@ -456,7 +463,7 @@ std::vector<cpu_rec> cpu_records(void)
             if (type != 1 /* not an instruction cache */ && level >= best_level && m) {
                 if (level > best_level) { best_level = level; for (int i = 0; i < n; i++) r[i].llc = (BYTE)i; }
                 BYTE low = (BYTE)__builtin_ctzll(m);
-                for (int i = 0; i < n; i++) if (m >> i & 1) r[i].llc = low;
+                for (int i = 0; i < n && i < 64; i++) if (m >> i & 1) r[i].llc = low;
             }
         }
         o += size;

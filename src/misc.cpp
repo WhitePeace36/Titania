@@ -2034,11 +2034,11 @@ static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void
     }
     tt::Ref f = tt::handle(h, 0);
     if (!f) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (r && !tt_mem_writable(r, sizeof(DWORD))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (f->type == TT_OBJ_FILE && f->u.file.hid) return tt_hid_ioctl(f.get(), c, i, in, o, on, r, ov);
     if (f->type == TT_OBJ_FILE && f->u.file.disk) return tt_disk_ioctl(f.get(), c, i, in, o, on, r, ov);
     if (f->type == TT_OBJ_FILE && f->u.file.nsi) {
         extern void tt_nsi_ioctl(ULONG code, DWORD access, void *in, ULONG inl, void *out, ULONG outl, NTSTATUS *st_out, DWORD *win_err_out, ULONG *info_out);
-        if (r && !tt_mem_writable(r, sizeof(DWORD))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         NTSTATUS st = 0; DWORD werr = 0; ULONG info = 0;
         tt_nsi_ioctl(c, f->u.file.access, i, in, o, on, &st, &werr, &info);
         if (!werr) {
@@ -2054,14 +2054,12 @@ static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void
         return FALSE;
     }
     if (f->type == TT_OBJ_FILE && f->u.file.ksecdd) {
-        if (r && !tt_mem_writable(r, sizeof(DWORD))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         DWORD ctl_acc = (c >> 14) & 3u, acc = f->u.file.access;
         tt_set_last_error((((ctl_acc & 1u) && !(acc & 0x0001u)) || ((ctl_acc & 2u) && !(acc & 0x0002u)))
                               ? ERROR_ACCESS_DENIED : ERROR_INVALID_FUNCTION);
         return FALSE;
     }
     if (f->type == TT_OBJ_FILE && f->u.file.xusb) return tt_xusb_ioctl(f.get(), c, i, in, o, on, r, ov);
-    if (r && !tt_mem_writable(r, sizeof(DWORD))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     /* (bug: the OVERLAPPED of a request that succeeded was left as it was, its event not set) */
     auto done = [&](DWORD n) -> BOOL { if (r) *r = n; if (ov) tt_overlapped_complete(f.get(), ov, 0, n, true); return TRUE; };
     {
