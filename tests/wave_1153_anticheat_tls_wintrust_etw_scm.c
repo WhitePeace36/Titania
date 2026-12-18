@@ -594,12 +594,15 @@ static void test_winhttp_fixes(void)
         WinHttpCloseHandle(req);
     }
 
-    /* 2D. WINHTTP_OPTION_SECURE_PROTOCOLS set/query */
+    /* 2D. WINHTTP_OPTION_SECURE_PROTOCOLS is write-only on Win11 26100 (tests/winhttp.c:1722) */
     {
         DWORD sp = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
         CHECK(WinHttpSetOption(ses, WINHTTP_OPTION_SECURE_PROTOCOLS, &sp, sizeof sp), "2D set secure_protocols");
         DWORD q = 0, qlen = sizeof q;
-        CHECK(WinHttpQueryOption(ses, WINHTTP_OPTION_SECURE_PROTOCOLS, &q, &qlen) && q == sp, "2D query secure_protocols=%#lx", q);
+        SetLastError(0);
+        CHECK(!WinHttpQueryOption(ses, WINHTTP_OPTION_SECURE_PROTOCOLS, &q, &qlen) &&
+              GetLastError() == ERROR_INVALID_PARAMETER,
+              "2D query secure_protocols write-only (gle=%lu)", GetLastError());
     }
 
     WinHttpCloseHandle(con);
@@ -986,8 +989,8 @@ static void test_wintrust_cryptmsg_fixes(void)
             wd.pCert = &wci;
             wd.dwStateAction = WTD_STATEACTION_VERIFY;
             LONG r1 = WinVerifyTrust(NULL, &act, &wd);
-            /* Root is not trusted -> CERT_E_UNTRUSTEDROOT (0x800B0109), NOT TRUST_E_NOSIGNATURE (0x800B0100)! */
-            CHECK(r1 == (LONG)0x800B0109, "5A WTD_CHOICE_CERT untrusted expected 0x800B0109, got %#lx", r1);
+            /* Only inter is in extra (root missing) -> CERT_E_CHAINING (0x800B010A), NOT TRUST_E_NOSIGNATURE! */
+            CHECK(r1 == (LONG)0x800B010A, "5A WTD_CHOICE_CERT partial chain expected 0x800B010A, got %#lx", r1);
             CHECK(wd.hWVTStateData != NULL, "5A hWVTStateData populated");
             if (wd.hWVTStateData) {
                 CRYPT_PROVIDER_DATA *pd = WTHelperProvDataFromStateData(wd.hWVTStateData);
@@ -998,6 +1001,14 @@ static void test_wintrust_cryptmsg_fixes(void)
             }
             wd.dwStateAction = WTD_STATEACTION_CLOSE;
             CHECK(WinVerifyTrust(NULL, &act, &wd) == 0, "5A WTD_STATEACTION_CLOSE");
+
+            /* Add fx_root_der to extra (untrusted root present) -> CERT_E_UNTRUSTEDROOT (0x800B0109)! */
+            CHECK(CertAddEncodedCertificateToStore(extra, X509_ASN_ENCODING, fx_root_der, sizeof(fx_root_der),
+                                                   CERT_STORE_ADD_ALWAYS, NULL), "5A add untrusted root to extra");
+            wd.dwStateAction = WTD_STATEACTION_IGNORE;
+            wd.hWVTStateData = NULL;
+            LONG r1b = WinVerifyTrust(NULL, &act, &wd);
+            CHECK(r1b == (LONG)0x800B0109, "5A WTD_CHOICE_CERT untrusted root expected 0x800B0109, got %#lx", r1b);
 
             /* Temporarily trust fx_root_der in HKCU Root -> WTD_CHOICE_CERT must return 0! */
             HCERTSTORE hRoot = CertOpenSystemStoreW(0, L"Root");

@@ -796,12 +796,14 @@ bool pe_image_hash_any(Bytes f, const EVP_MD *md, std::vector<unsigned char> &ou
                         sec_off <= tail_end && (size_t)nsecs * 40u <= tail_end - sec_off;
     if (use_sections) {
         secs.reserve(nsecs);
+        size_t total_sec = hdr_sz;
         for (uint16_t i = 0; i < nsecs; i++) {
             size_t e = sec_off + (size_t)i * 40u;
             size_t rsz = (size_t)rd32(f, e + 16);
             size_t rptr = (size_t)rd32(f, e + 20);
             if (!rsz) continue;
-            if (rptr > tail_end || rsz > tail_end - rptr) { use_sections = false; break; }
+            if (rptr > tail_end || rsz > tail_end - rptr || rsz > tail_end - total_sec) { use_sections = false; break; }
+            total_sec += rsz;
             secs.push_back({ rptr, rsz });
         }
     }

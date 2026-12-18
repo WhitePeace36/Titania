@@ -760,8 +760,9 @@ static ULONG WINAPI h6_buf_cb(PEVENT_TRACE_LOGFILEW lf)
     h6_buf_calls++;
     h6_last_bufs_read = lf->BuffersRead;
     if (lf->LoggerName && !wcscmp(lf->LoggerName, L"TitaniaH6Owned")) h6_str_ok = 1;
+    int cancel = h6_buf_cancel;
     if (h6_buf_ev) SetEvent(h6_buf_ev);
-    return h6_buf_cancel ? FALSE : TRUE;
+    return cancel ? FALSE : TRUE;
 }
 typedef struct {
     REGHANDLE rh;
