@@ -261,7 +261,7 @@ struct Item { IMFSample_ *sample; PROPVARIANT context; };
 
 class Sink final : public tt::Com<Sink, IMFMediaSink_> {
 public:
-    pthread_mutex_t lock_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cond_ = PTHREAD_COND_INITIALIZER;
     Renderer *r_;
     StreamSink stream_{ this };
@@ -1834,18 +1834,34 @@ public:
         DWORD img_size = 0;
         LONGLONG ft = -1;
         BYTE *buf = nullptr;
-        {
-            tt::ScopedLock l(r->lock_);
-            if (!VideoRenderer::valid_size(r->w_, r->h_) || r->frame_.size() < (size_t)r->w_ * r->h_ * 4)
+        for (;;) {
+            DWORD need = 0;
+            bool no_sample = false, copied = false;
+            {
+                tt::ScopedLock l(r->lock_);
+                if (!VideoRenderer::valid_size(r->w_, r->h_) || r->frame_.size() < (size_t)r->w_ * r->h_ * 4) {
+                    no_sample = true;
+                } else {
+                    need = r->w_ * r->h_ * 4;
+                    if (buf && img_size == need) {
+                        w = r->w_;
+                        h = r->h_;
+                        ft = r->frame_time_;
+                        for (UINT y = 0; y < h; y++)   /* a bottom-up DIB */
+                            memcpy(buf + (size_t)(h - 1 - y) * w * 4, r->frame_.data() + (size_t)y * w * 4, (size_t)w * 4);
+                        copied = true;
+                    }
+                }
+            }
+            if (no_sample) {
+                if (buf) tt_heap_free(buf);
                 return MF_E_NO_VIDEO_SAMPLE_AVAILABLE;
-            w = r->w_;
-            h = r->h_;
-            img_size = w * h * 4;
-            ft = r->frame_time_;
-            buf = (BYTE *)tt_heap_alloc(img_size, false);
+            }
+            if (copied) break;
+            if (buf) { tt_heap_free(buf); buf = nullptr; }
+            buf = (BYTE *)tt_heap_alloc(need, false);
             if (!buf) return E_OUTOFMEMORY;
-            for (UINT y = 0; y < h; y++)   /* a bottom-up DIB */
-                memcpy(buf + (size_t)(h - 1 - y) * w * 4, r->frame_.data() + (size_t)y * w * 4, (size_t)w * 4);
+            img_size = need;
         }
         memset(bih, 0, sizeof *bih);
         bih->biSize = sizeof *bih; bih->biWidth = (LONG)w; bih->biHeight = (LONG)h; bih->biPlanes = 1; bih->biBitCount = 32;
