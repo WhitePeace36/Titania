@@ -805,6 +805,7 @@ def cmd_selftest(_):
         with open(wf, encoding='utf-8') as f:
             y = f.read()
         for s in ('replay_llvm.py selftest', 'replay_llvm.py windows', "'win-probe/llvm-support'",
+                  '-DLLVM_INCLUDE_TOOLS=ON', '-DLLVM_BUILD_TOOLS=OFF',
                   'ninja -C build SupportTests', '--force-with-lease', 'for attempt in 1 2 3 4 5', 'SHA256SUMS'):
             assert s in y, (wf, s)
         try:

@@ -1,7 +1,7 @@
 # Upstream LLVM SupportTests on real Windows 11 (windows-latest, 10.0.26100), x64 and x86 (Blueprint #22).
 # Builds ONLY LLVMSupport + SupportTests (1,500+ GoogleTest cases) with CMake + Ninja + MSVC /MT static CRT
-# (CMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded, zero targets/tools/examples/benchmarks, no zlib/zstd/libxml2),
-# producing a single self-contained SupportTests.exe importing Windows system DLLs only. Exercises NTFS atomic
+# (CMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded, zero targets/examples/benchmarks, LLVM_BUILD_TOOLS=OFF, no
+# zlib/zstd/libxml2), producing a single self-contained SupportTests.exe importing Windows system DLLs only. Exercises NTFS atomic
 # POSIX rename (ReplaceFileTest), \\?\ long/UNC paths & reparse points (Path/FileSystemTest), mmap
 # (MemoryBufferTest), JIT VirtualAlloc/FlushInstructionCache (MemoryTest), DbgHelp SEH/VEH stack unwind
 # (CrashRecoveryTest, SignalsTest), Job objects/pipes/CreateProcessW (ProgramTest, ProcessTest), and
@@ -89,7 +89,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release ^
             -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded ^
             -DLLVM_TARGETS_TO_BUILD="" ^
-            -DLLVM_INCLUDE_TOOLS=OFF ^
+            -DLLVM_INCLUDE_TOOLS=ON ^
             -DLLVM_BUILD_TOOLS=OFF ^
             -DLLVM_INCLUDE_EXAMPLES=OFF ^
             -DLLVM_INCLUDE_BENCHMARKS=OFF ^
