@@ -415,7 +415,7 @@ static void d1_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
         LPWSTR estr = NULL;
         DWORD r1 = p_MprAdminGetErrorString ? p_MprAdminGetErrorString(code, (b % 6 == 0) ? NULL : &estr) : 0xFFFFFFFFu;
         int len1 = (r1 == NO_ERROR && estr) ? (wcslen(estr) > 0) : 0;
-        if (estr && p_MprAdminBufferFree) p_MprAdminBufferFree(estr);
+        if (r1 == NO_ERROR && estr) LocalFree(estr);
         WCHAR rbuf[128];
         memset(rbuf, 0, sizeof(rbuf));
         DWORD r2 = p_RasAdminGetErrorString ? p_RasAdminGetErrorString(code, (c % 6 == 0) ? NULL : rbuf, (c % 5 == 0) ? 0 : 128) : 0xFFFFFFFFu;
@@ -840,7 +840,7 @@ static void d2_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
         BOOL ipx1 = p_SnmpSvcAddrIsIpx ? p_SnmpSvcAddrIsIpx((a & 1) ? "00000001.001122334455" : "not-an-ipx", net, node) : -1;
         BYTE sock[32];
         memset(sock, 0, sizeof(sock));
-        BOOL s2s = p_SnmpSvcAddrToSocket ? p_SnmpSvcAddrToSocket((b & 1) ? "127.0.0.1" : "999.999.999.999", sock) : -1;
+        BOOL s2s = p_SnmpSvcAddrToSocket ? p_SnmpSvcAddrToSocket((b & 1) ? "127.0.0.1" : "", sock) : -1;
         snprintf(out, cap, "sstr:%d:%d:%d:%d:%d", r1, r2, eq, ipx1 ? 1 : 0, s2s ? 1 : 0);
         return;
     }
@@ -1067,6 +1067,7 @@ static void fuzz_s103_snmp_wsnmp_mgmt(void)
         uint32_t maj = 0, min = 0, lvl = 0, tm = 0, rm = 0;
         if (p_SnmpStartup(&maj, &min, &lvl, &tm, &rm)) {
             D2.wsnmp_started = 1;
+            if (p_SnmpSetTranslateMode) p_SnmpSetTranslateMode(1);
             if (p_SnmpCreateSession)
                 D2.ws_sess = p_SnmpCreateSession(NULL, 0, (void *)s103_wsnmp_cb, NULL);
         }
@@ -1603,7 +1604,6 @@ static void d4_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
             hr3 = p_WSDXMLBuildAnyForSingleElement(nm, L"val", &el);
             if (el && p_WSDFreeLinkedMemory) p_WSDFreeLinkedMemory(el);
         }
-        if (nm && p_WSDFreeLinkedMemory) p_WSDFreeLinkedMemory(nm);
         snprintf(out, cap, "wsd_xml:%08lX:%08lX:%d:%08lX:%d", H(hr1), H(hr2), nm != NULL, H(hr3), el != NULL);
         return;
     }
@@ -1797,8 +1797,8 @@ static HRESULT (WINAPI *p_ColorCplGetDefaultRenderingIntentScope)(DWORD *);
 static HRESULT (WINAPI *p_ColorCplHasSystemWideAssociationListChanged)(LPCWSTR, DWORD, PBOOL);
 
 /* bthprops.cpl */
-static DWORD  (WINAPI *p_BluetoothMapClassOfDeviceToImageIndex)(ULONG);
-static DWORD  (WINAPI *p_BluetoothMapClassOfDeviceToString)(ULONG);
+static DWORD     (WINAPI *p_BluetoothMapClassOfDeviceToImageIndex)(ULONG);
+static uintptr_t (WINAPI *p_BluetoothMapClassOfDeviceToString)(ULONG);
 static BOOL   (WINAPI *p_BluetoothIsVersionAvailable)(UCHAR, UCHAR);
 static HANDLE (WINAPI *p_BluetoothFindFirstRadio)(const S103_BTH_RADIO_PARAMS *, HANDLE *);
 static BOOL   (WINAPI *p_BluetoothFindRadioClose)(HANDLE);
@@ -1897,7 +1897,7 @@ static void d5_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
         return;
     }
     case 3: { /* mscms: InternalRefreshCalibration + ColorCpl* (read-only / invalid) */
-        BOOL r1 = p_InternalRefreshCalibration ? p_InternalRefreshCalibration((a & 1) ? NULL : L"NoSuchDisp103", 0) : -1;
+        BOOL r1 = p_InternalRefreshCalibration ? p_InternalRefreshCalibration(L"NoSuchDisp103", 0) : -1;
         HRESULT h1 = p_ColorCplInitialize ? p_ColorCplInitialize() : E_NOTIMPL;
         DWORD scope = 99;
         HRESULT h2 = p_ColorCplGetDefaultRenderingIntentScope ? p_ColorCplGetDefaultRenderingIntentScope((b % 4 == 0) ? NULL : &scope) : E_NOTIMPL;
@@ -1911,10 +1911,10 @@ static void d5_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
         static const ULONG cods[] = { 0u, 0x000104u, 0x00010Cu, 0x000204u, 0x000404u, 0x000540u, 0x000680u, 0xFFFFFFFFu };
         ULONG cod = cods[a % 8];
         DWORD idx = p_BluetoothMapClassOfDeviceToImageIndex ? p_BluetoothMapClassOfDeviceToImageIndex(cod) : 0xFFFFFFFFu;
-        DWORD sid = p_BluetoothMapClassOfDeviceToString ? p_BluetoothMapClassOfDeviceToString(cod) : 0xFFFFFFFFu;
+        uintptr_t sid = p_BluetoothMapClassOfDeviceToString ? p_BluetoothMapClassOfDeviceToString(cod) : 0;
         BOOL v1 = p_BluetoothIsVersionAvailable ? p_BluetoothIsVersionAvailable(2, 0) : -1;
         BOOL v2 = p_BluetoothIsVersionAvailable ? p_BluetoothIsVersionAvailable(99, 0) : -1;
-        snprintf(out, cap, "bth_cod:%08lX:%lu:%lu:%d:%d", H(cod), H(idx), H(sid), v1 ? 1 : 0, v2 ? 1 : 0);
+        snprintf(out, cap, "bth_cod:%08lX:%lu:%d:%d:%d", H(cod), H(idx), sid != 0, v1 ? 1 : 0, v2 ? 1 : 0);
         return;
     }
     case 5: { /* bthprops.cpl: BluetoothFindFirstRadio / Device (fIssueInquiry=FALSE!) / Info */
@@ -1963,9 +1963,6 @@ static void d5_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
         HRESULT h1 = p_CITextToSelectTree ? p_CITextToSelectTree((a & 1) ? L"hello" : L"", (b % 5 == 0) ? NULL : &t1, 0, NULL, 0x0409) : E_NOTIMPL;
         HRESULT h2 = p_CITextToFullTree ? p_CITextToFullTree(L"hello", L"Path", NULL, NULL, (b % 5 == 1) ? NULL : &t2, 0, NULL, 0x0409) : E_NOTIMPL;
         HRESULT h3 = p_CIBuildQueryNode ? p_CIBuildQueryNode(L"System.FileName", 1 /* DBOP_equal */, NULL, (b % 5 == 2) ? NULL : &t3, 0, NULL, 0x0409) : E_NOTIMPL;
-        if (t1 && p_CoTaskMemFree) p_CoTaskMemFree(t1);
-        if (t2 && p_CoTaskMemFree) p_CoTaskMemFree(t2);
-        if (t3 && p_CoTaskMemFree) p_CoTaskMemFree(t3);
         snprintf(out, cap, "qry_t:%08lX:%d:%08lX:%d:%08lX:%d", H(h1), t1 != NULL, H(h2), t2 != NULL, H(h3), t3 != NULL);
         return;
     }

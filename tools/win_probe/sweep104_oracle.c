@@ -407,7 +407,11 @@ static void d6_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
         DWORD r3 = (p && p_NetApiBufferReallocate) ? p_NetApiBufferReallocate(p, 256, &p2) : 999;
         if (p2) p_NetApiBufferFree(p2); else if (p) p_NetApiBufferFree(p);
         static const WCHAR *nms[] = { L"WORKSTATION1", L"", L"bad/name", L"host.example.com" };
-        DWORD r4 = p_NetValidateName ? p_NetValidateName(NULL, nms[b % 4], NULL, NULL, 1 + (c % 5)) : 999;
+        static const DWORD valid_tys[] = { 5u /* NetSetupDnsMachine */, 0u, 99u };
+        DWORD nidx = b % 4;
+        /* Only pass syntax-only (5) or invalid types for valid names; never trigger live NetBIOS/DC queries (1..4). */
+        DWORD nty = (nidx == 1 || nidx == 2) ? (1u + (c % 5u)) : valid_tys[c % 3u];
+        DWORD r4 = p_NetValidateName ? p_NetValidateName(NULL, nms[nidx], NULL, NULL, nty) : 999;
         LPBYTE wi = NULL;
         DWORD r5 = p_NetWkstaGetInfo ? p_NetWkstaGetInfo(NULL, (a & 1) ? 100 : 999, &wi) : 999;
         if (wi) p_NetApiBufferFree(wi);
