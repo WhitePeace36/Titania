@@ -1027,13 +1027,19 @@ static const char *identify_sasl_token(void *p_input)
         if (!tt_mem_readable(b.pvBuffer, check)) return nullptr;
         const uint8_t *p = (const uint8_t *)b.pvBuffer;
         if (check >= 8 && memcmp(p, "NTLMSSP\0", 8) == 0) return "NTLM";
-        /* GSS-API InitialContextToken: 0x60 len 0x06 oidlen oid; Kerberos v5 or SPNEGO only */
+        /* GSS-API InitialContextToken: 0x60 der-len 0x06 oidlen oid; Kerberos v5 or SPNEGO only */
         static const uint8_t krb5[] = { 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x12, 0x01, 0x02, 0x02 };
         static const uint8_t spnego[] = { 0x2B, 0x06, 0x01, 0x05, 0x05, 0x02 };
-        if (p[0] == 0x60 && check >= 4 && p[1] < 0x80 && p[2] == 0x06 && 4u + p[3] <= check &&
-            ((p[3] == sizeof krb5 && !memcmp(p + 4, krb5, sizeof krb5)) ||
-             (p[3] == sizeof spnego && !memcmp(p + 4, spnego, sizeof spnego))))
-            return "Negotiate";
+        if (p[0] == 0x60 && check >= 6) {
+            size_t off = (p[1] < 0x80) ? 2u : (p[1] > 0x80 && p[1] <= 0x84) ? 2u + (size_t)(p[1] & 0x7Fu) : 0u;
+            if (off && off + 2u <= check && p[off] == 0x06) {
+                size_t olen = p[off + 1];
+                if (off + 2u + olen <= check &&
+                    ((olen == sizeof krb5 && !memcmp(p + off + 2u, krb5, sizeof krb5)) ||
+                     (olen == sizeof spnego && !memcmp(p + off + 2u, spnego, sizeof spnego))))
+                    return "Negotiate";
+            }
+        }
     }
     return nullptr;
 }
@@ -1569,10 +1575,9 @@ static WINAPI NTSTATUS tt_SeciAllocateAndSetCallFlags(void *h_mem, ULONG flags)
 
 static WINAPI NTSTATUS tt_SeciAllocateAndSetIPAddress(BYTE *ip, ULONG cb_ip, BOOLEAN *pf_free)
 {
-    if (!ip) return SEC_INVALID_PARAM_;   /* Win11 26100 */
-    if (cb_ip > 0 && (!ip || !tt_mem_readable(ip, cb_ip))) return ST_INVALID_PARAM_;
+    if (!ip || (cb_ip > 0 && !tt_mem_readable(ip, cb_ip))) return SEC_INVALID_PARAM_;
     if (pf_free) {
-        if (!tt_mem_writable(pf_free, sizeof(*pf_free))) return ST_INVALID_PARAM_;
+        if (!tt_mem_writable(pf_free, sizeof(*pf_free))) return SEC_INVALID_PARAM_;
         *pf_free = FALSE;
     }
     return ST_OK_;

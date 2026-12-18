@@ -2684,7 +2684,7 @@ static WINAPI HRESULT tt_WldpIsAppApprovedByPolicy(const WCHAR *packageFamilyNam
 
 static WINAPI HRESULT tt_WldpIsProductionConfiguration(BOOL *isProduction)
 {
-    if (!isProduction) { wldp_raise_av(1, nullptr); return E_POINTER; }
+    if (!isProduction) return E_INVALIDARG;
     if (!tt_mem_writable(isProduction, sizeof(BOOL))) return E_POINTER;
     pthread_mutex_lock(&wldp_lock);
     BOOL v = g_wldp_prod_config;
@@ -2695,7 +2695,7 @@ static WINAPI HRESULT tt_WldpIsProductionConfiguration(BOOL *isProduction)
 
 static WINAPI HRESULT tt_WldpIsWcosProductionConfiguration(BOOL *isProduction)
 {
-    if (!isProduction) { wldp_raise_av(1, nullptr); return E_POINTER; }
+    if (!isProduction) return E_INVALIDARG;
     if (!tt_mem_writable(isProduction, sizeof(BOOL))) return E_POINTER;
     pthread_mutex_lock(&wldp_lock);
     BOOL v = g_wldp_wcos_prod;

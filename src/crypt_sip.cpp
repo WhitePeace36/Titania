@@ -992,7 +992,7 @@ static WINAPI BOOL tt_CryptSIPGetCaps(SIP_SUBJECTINFO_ *pSubjInfo, SIP_CAP_SET_V
 
 static WINAPI BOOL tt_CryptSIPGetInfo(void *pInfo)
 {
-    if (!pInfo || !tt_mem_writable(pInfo, sizeof(DWORD))) {
+    if (!pInfo || !tt_mem_readable(pInfo, sizeof(DWORD))) {
         ULONG_PTR info[2] = { 0u, (ULONG_PTR)pInfo };
         tt_RaiseException(0xC0000005u, 0, 2, info);
         return fail(ERROR_INVALID_PARAMETER);

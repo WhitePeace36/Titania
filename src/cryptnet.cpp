@@ -210,8 +210,14 @@ void collect_crl_ext(const CRL_CONTEXT *crl, int ext_nid, bool is_aia, UrlCollec
 
 void collect_ctl_urls(const CTL_CONTEXT *ctl, bool next_update, UrlCollection &out)
 {
-    if (!ctl || !ctl->pCtlInfo) return;
+    if (!ctl || !tt_mem_readable(ctl, sizeof *ctl) || !ctl->pCtlInfo ||
+        !tt_mem_readable(ctl->pCtlInfo, sizeof *ctl->pCtlInfo)) return;
     const char *want_oid = next_update ? "1.3.6.1.4.1.311.10.2" : "1.3.6.1.5.5.7.1.1";
+    size_t ext_bytes = 0;
+    if (ctl->pCtlInfo->cExtension && (!ctl->pCtlInfo->rgExtension ||
+        !tt::checked_mul((size_t)ctl->pCtlInfo->cExtension, sizeof(EXT), &ext_bytes) ||
+        !tt_mem_readable(ctl->pCtlInfo->rgExtension, ext_bytes)))
+        return;
     for (DWORD i = 0; i < ctl->pCtlInfo->cExtension; i++) {
         const EXT &ex = ctl->pCtlInfo->rgExtension[i];
         if (!ex.pszObjId || strcmp(ex.pszObjId, want_oid) != 0) continue;
@@ -762,8 +768,12 @@ static WINAPI BOOL tt_CryptGetObjectUrl(const char *pszUrlOid, void *pvPara, DWO
     default:
         return fail(ERROR_FILE_NOT_FOUND_);
     }
-    if (!pvPara) {
-        raise_av(0, nullptr);
+    if (!pvPara || !tt_mem_readable(pvPara, sizeof(void *))) {
+        raise_av(0, pvPara);
+        return fail(ERROR_INVALID_PARAMETER);
+    }
+    if ((oid_id == 3 || oid_id == 4) && !tt_mem_readable(pvPara, sizeof(CTL_CONTEXT))) {
+        raise_av(0, pvPara);
         return fail(ERROR_INVALID_PARAMETER);
     }
     if (dwFlags && !(dwFlags & CRYPT_GET_URL_FROM_EXTENSION_)) {
@@ -806,8 +816,6 @@ static WINAPI BOOL tt_CryptGetObjectUrl(const char *pszUrlOid, void *pvPara, DWO
         collect_cert_cdp((const CERT_CONTEXT *)pvPara, NID_crl_distribution_points, col);
         collect_cert_aia((const CERT_CONTEXT *)pvPara, NID_ad_OCSP, col);
         break;
-    default:
-        return fail(ERROR_FILE_NOT_FOUND_);
     }
 
     if (col.urls.empty()) return fail(E_NOT_FOUND);

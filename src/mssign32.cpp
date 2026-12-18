@@ -926,14 +926,23 @@ static bool pvk_prompt_blocked(HWND hwndOwner)
     typedef INT_PTR (WINAPI *dlg_t)(HANDLE, const void *, HWND, void *, LPARAM);
     auto dlg = (dlg_t)tt_builtin_lookup("user32", "DialogBoxIndirectParamW");
     if (!dlg) return false;
+    HWND valid_owner = nullptr;
+    if (hwndOwner) {
+        typedef BOOL (WINAPI *iswin_t)(HWND);
+        auto iswin = (iswin_t)tt_builtin_lookup("user32", "IsWindow");
+        if (iswin && iswin(hwndOwner)) valid_owner = hwndOwner;
+    }
+    DWORD saved_le = tt_get_last_error();
     PvkPromptDlgTpl_ tpl{};
     tpl.style = 0x80000000u; /* WS_POPUP (hidden) */
-    return dlg(nullptr, &tpl, hwndOwner, (void *)pvk_prompt_dlgproc, 0) != 1;
+    bool blocked = dlg(nullptr, &tpl, valid_owner, (void *)pvk_prompt_dlgproc, 0) != 1;
+    if (!blocked) tt_set_last_error(saved_le);
+    return blocked;
 }
 
-static WINAPI BOOL tt_PvkPrivateKeySaveToMemory(
+static BOOL pvk_save_to_memory_impl(
     ULONG_PTR hCryptProv, DWORD dwKeySpec, HWND hwndOwner,
-    const WCHAR *pwszKeyName, DWORD dwFlags, BYTE *pbData, DWORD *pcbData)
+    const WCHAR *pwszKeyName, DWORD dwFlags, BYTE *pbData, DWORD *pcbData, bool check_prompt)
 {
     if (!pcbData || !tt_mem_writable(pcbData, sizeof *pcbData))
         return fail(ERROR_INVALID_PARAMETER);
@@ -941,7 +950,7 @@ static WINAPI BOOL tt_PvkPrivateKeySaveToMemory(
         return fail(ERROR_INVALID_PARAMETER);
     /* Win11 26100: PvkPrivateKeySaveToMemory prompts via modal dialog; WH_CBT HCBT_CREATEWND
      * rejection cancels the dialog, zeroes *pcbData, and fails with ERROR_CANCELLED. */
-    if (pvk_prompt_blocked(hwndOwner)) {
+    if (check_prompt && pvk_prompt_blocked(hwndOwner)) {
         *pcbData = 0;
         return fail(1223u /* ERROR_CANCELLED */);
     }
@@ -976,6 +985,13 @@ static WINAPI BOOL tt_PvkPrivateKeySaveToMemory(
     return TRUE;
 }
 
+static WINAPI BOOL tt_PvkPrivateKeySaveToMemory(
+    ULONG_PTR hCryptProv, DWORD dwKeySpec, HWND hwndOwner,
+    const WCHAR *pwszKeyName, DWORD dwFlags, BYTE *pbData, DWORD *pcbData)
+{
+    return pvk_save_to_memory_impl(hCryptProv, dwKeySpec, hwndOwner, pwszKeyName, dwFlags, pbData, pcbData, true);
+}
+
 static WINAPI BOOL tt_PvkPrivateKeySaveToMemoryA(
     ULONG_PTR hCryptProv, DWORD dwKeySpec, HWND hwndOwner,
     const char *pszKeyName, DWORD dwFlags, BYTE *pbData, DWORD *pcbData)
@@ -995,13 +1011,12 @@ static WINAPI BOOL tt_PvkPrivateKeySave(
     ULONG_PTR hCryptProv, HANDLE hFile, DWORD dwKeySpec, HWND hwndOwner,
     const WCHAR *pwszKeyName, DWORD dwFlags)
 {
-    (void)hwndOwner;
     if (!hFile || hFile == (HANDLE)(intptr_t)-1) return fail(ERROR_INVALID_HANDLE);
     DWORD need = 0;
-    if (!tt_PvkPrivateKeySaveToMemory(hCryptProv, dwKeySpec, hwndOwner, pwszKeyName, dwFlags, nullptr, &need))
+    if (!pvk_save_to_memory_impl(hCryptProv, dwKeySpec, hwndOwner, pwszKeyName, dwFlags, nullptr, &need, true))
         return FALSE;
     std::vector<uint8_t> buf(need);
-    if (!tt_PvkPrivateKeySaveToMemory(hCryptProv, dwKeySpec, hwndOwner, pwszKeyName, dwFlags, buf.data(), &need)) {
+    if (!pvk_save_to_memory_impl(hCryptProv, dwKeySpec, hwndOwner, pwszKeyName, dwFlags, buf.data(), &need, false)) {
         explicit_bzero(buf.data(), buf.size());
         return FALSE;
     }

@@ -97,11 +97,35 @@ static void test_d3_bcp(void)
     /* an algorithm of another class is STATUS_NOT_SUPPORTED, before the out pointer is touched */
     d3_getif_fn pSig = (d3_getif_fn)(void *)GetProcAddress(m, "GetSignatureInterface");
     d3_getif_fn pHash = (d3_getif_fn)(void *)GetProcAddress(m, "GetHashInterface");
+    d3_getif_fn pAgree = (d3_getif_fn)(void *)GetProcAddress(m, "GetSecretAgreementInterface");
     t = NULL;
     CHECK(pSig(prov, L"RSA", &t, 0) == (LONG)0xC00000BB && t == NULL, "GetSignatureInterface(RSA) not supported");
     CHECK(pSig(prov, L"RSA", NULL, 0) == (LONG)0xC00000BB, "GetSignatureInterface(RSA, NULL) not supported");
     CHECK(pHash(prov, L"AES", &t, 0) == (LONG)0xC00000BB && t == NULL, "GetHashInterface(AES) not supported");
     CHECK(pHash(prov, L"NoSuchAlg", &t, 0) == (LONG)0xC00000BB, "GetHashInterface(unknown) not supported");
+
+    /* BCRYPT_SIGNATURE_FUNCTION_TABLE & BCRYPT_SECRET_AGREEMENT_FUNCTION_TABLE layout checks */
+    d3_table *st = NULL, *at = NULL;
+    CHECK(pSig(prov, L"RSA_SIGN", (void **)&st, 0) == 0 && st, "GetSignatureInterface(RSA_SIGN)");
+    if (st) {
+        /* indices 4..10: GenerateKeyPair, FinalizeKeyPair, SignHash, VerifySignature, ImportKeyPair, ExportKey, DestroyKey */
+        for (int i = 0; i < 11; i++) CHECK(st->fn[i] != NULL, "signature table slot non-NULL");
+        /* invoke GenerateKeyPair + FinalizeKeyPair + DestroyKey through the table */
+        typedef LONG (WINAPI *gen_t)(void *, void **, ULONG, ULONG);
+        typedef LONG (WINAPI *fin_t)(void *, ULONG);
+        typedef LONG (WINAPI *dest_t)(void *);
+        void *alg = NULL, *key = NULL;
+        CHECK(((d3_open_fn)st->fn[0])(&alg, L"RSA_SIGN", 0) == 0 && alg, "sig table Open");
+        CHECK(alg && ((gen_t)st->fn[4])(alg, &key, 1024, 0) == 0 && key, "sig table GenerateKeyPair");
+        CHECK(key && ((fin_t)st->fn[5])(key, 0) == 0, "sig table FinalizeKeyPair");
+        if (key) CHECK(((dest_t)st->fn[10])(key) == 0, "sig table DestroyKey");
+        if (alg) ((d3_close_fn)st->fn[3])(alg, 0);
+    }
+    CHECK(pAgree && pAgree(prov, L"ECDH_P256", (void **)&at, 0) == 0 && at, "GetSecretAgreementInterface(ECDH_P256)");
+    if (at) {
+        /* indices 0..11: Open,GetProp,SetProp,Close, SecretAgreement,DeriveKey,DestroySecret, GenKP,FinKP,ImpKP,ExpKey,DestKey */
+        for (int i = 0; i < 12; i++) CHECK(at->fn[i] != NULL, "secret agreement table slot non-NULL");
+    }
 
     /* the hash table works: SHA256("abc") through OpenAlgorithmProvider/CreateHash/HashData/FinishHash */
     d3_table *ht = NULL;
@@ -269,6 +293,20 @@ static void test_d3_sspi(void)
     SecBuffer sb2 = { sizeof spnego, SECBUFFER_TOKEN, spnego };
     SecBufferDesc sbd2 = { SECBUFFER_VERSION, 1, &sb2 };
     CHECK(pIdA(&sbd2, &pk) == 0 && pk, "SaslIdentifyPackageA(SPNEGO OID)");
+    if (pk) pFree(pk);
+    /* Long-form DER length (>= 128 bytes) Kerberos v5 / SPNEGO token */
+    BYTE krb_long[160];
+    memset(krb_long, 0, sizeof krb_long);
+    krb_long[0] = 0x60; krb_long[1] = 0x81; krb_long[2] = 0x9D;
+    krb_long[3] = 0x06; krb_long[4] = 0x09;
+    { static const BYTE oid[9] = { 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x12, 0x01, 0x02, 0x02 }; memcpy(krb_long + 5, oid, 9); }
+    SecBuffer sb3 = { sizeof krb_long, SECBUFFER_TOKEN, krb_long };
+    SecBufferDesc sbd3 = { SECBUFFER_VERSION, 1, &sb3 };
+    pk = NULL;
+    CHECK(pIdA(&sbd3, &pk) == 0 && pk, "SaslIdentifyPackageA(long-form DER Kerberos OID)");
+    if (pk) pFree(pk);
+    pk = NULL;
+    CHECK(pIdW(&sbd3, &pk) == 0 && pk, "SaslIdentifyPackageW(long-form DER Kerberos OID)");
     if (pk) pFree(pk);
 }
 
@@ -486,8 +524,8 @@ static void test_d4(void)
     D4_EXPECT_AV(pIsClass(&kDummy, &hi, NULL, 0), "WldpIsClassInApprovedList(NULL isApproved) raises AV");
     D4_EXPECT_AV(pIsDyn(NULL), "WldpIsDynamicCodePolicyEnabled(NULL) raises AV");
     D4_EXPECT_AV(pQMode(NULL), "WldpQueryWindowsLockdownMode(NULL) raises AV");
-    D4_EXPECT_AV(pIsProd(NULL), "WldpIsProductionConfiguration(NULL) raises AV");
-    D4_EXPECT_AV(pIsProdIn(NULL), "WldpIsProductionConfigurationInProc(NULL) raises AV");
+    CHECK(pIsProd(NULL) == E_INVALIDARG, "WldpIsProductionConfiguration(NULL) == E_INVALIDARG");
+    CHECK(pIsProdIn(NULL) == E_INVALIDARG, "WldpIsProductionConfigurationInProc(NULL) == E_INVALIDARG");
 
     /* WldpQueryPolicySettingEnabled: 1000 -> S_OK/FALSE, others -> 0xD000000D */
     BOOL en = TRUE;
@@ -639,10 +677,12 @@ static void test_d5(void)
                       "d5: PvkPrivateKeySaveToMemoryA blocked by WH_CBT zeroes pcbData");
                 if (g_d5_cbt) { UnhookWindowsHookEx(g_d5_cbt); g_d5_cbt = NULL; }
 
-                /* Without CBT hook: save + load round-trip succeeds */
+                /* Without CBT hook: save + load round-trip succeeds, even with stale/invalid hwndOwner */
                 psz = sizeof(pvk);
-                CHECK(pSaveW(hp, AT_SIGNATURE, NULL, NULL, 0, pvk, &psz) && psz > 24,
-                      "d5: PvkPrivateKeySaveToMemory without CBT succeeds");
+                SetLastError(0x12345u);
+                CHECK(pSaveW(hp, AT_SIGNATURE, (HWND)(uintptr_t)0xdeadbeef, NULL, 0, pvk, &psz) && psz > 24,
+                      "d5: PvkPrivateKeySaveToMemory with invalid hwndOwner succeeds without CBT");
+                CHECK(GetLastError() == 0x12345u, "d5: PvkPrivateKeySaveToMemory preserves LastError");
                 HCRYPTPROV hp2 = 0;
                 DWORD ks = 0;
                 if (CryptAcquireContextW(&hp2, NULL, NULL, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT)) {
@@ -687,6 +727,15 @@ static void test_d5(void)
                 SetLastError(0);
                 CHECK(!pInfo(bad_info) && GetLastError() == ERROR_INVALID_PARAMETER,
                       "d5: CryptSIPGetInfo(cbSize=0) fails with ERROR_INVALID_PARAMETER");
+                /* Read-only PAGE_READONLY input buffer succeeds without spurious write-AV */
+                DWORD *ro_info = (DWORD *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+                if (ro_info) {
+                    DWORD oldp = 0;
+                    ro_info[0] = sizeof(DWORD);
+                    VirtualProtect(ro_info, 4096, PAGE_READONLY, &oldp);
+                    CHECK(pInfo(ro_info), "d5: CryptSIPGetInfo(PAGE_READONLY) succeeds");
+                    VirtualFree(ro_info, 0, MEM_RELEASE);
+                }
                 DWORD ok_info[64];
                 memset(ok_info, 0, sizeof(ok_info));
                 ok_info[0] = sizeof(ok_info);
@@ -784,6 +833,8 @@ static void test_d5(void)
                       "d5: CryptGetObjectUrl(NULL OID) -> ERROR_FILE_NOT_FOUND");
                 D5_EXPECT_AV(pGetUrl(URL_OID_CERTIFICATE_ISSUER, NULL, 0, NULL, &cb, NULL, NULL, NULL),
                              "d5: CryptGetObjectUrl(valid OID, NULL pvPara) raises AV");
+                D5_EXPECT_AV(pGetUrl(URL_OID_CTL_ISSUER, (LPVOID)(uintptr_t)0x1234, 0, NULL, &cb, NULL, NULL, NULL),
+                             "d5: CryptGetObjectUrl(CTL OID, invalid non-NULL pvPara) raises AV");
             }
             if (pVerRev) {
                 D5_EXPECT_AV(pVerRev(X509_ASN_ENCODING, CERT_CONTEXT_REVOCATION_TYPE, 0, NULL, 0, NULL, NULL),

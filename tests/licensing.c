@@ -878,8 +878,10 @@ static void test_wldp(void *bad)
         if (pIsProd && pQueryRestr && pSetRestr && pQueryDevSec && pQuerySecPol && pCanExecBuf && pAppBool && pAppList) {
             BOOL b = FALSE;
             CHECK(pIsProd(&b) == S_OK && b == TRUE);
+            CHECK(pIsProd(NULL) == E_INVALIDARG);
             CHECK(pIsProd((BOOL *)bad) == E_POINTER);
             b = FALSE; CHECK(pIsWcosProd(&b) == S_OK && b == TRUE);
+            CHECK(pIsWcosProd(NULL) == E_INVALIDARG);
             b = FALSE; CHECK(pIsProdInProc(&b) == S_OK && b == TRUE);
             CHECK(pResetProd() == S_OK && pResetWcos() == S_OK && pResetHvci() == S_OK && pTrace() == S_OK);
             CHECK(pEnDev() == S_OK && pDisDev() == S_OK);
