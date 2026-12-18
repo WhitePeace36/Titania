@@ -57,6 +57,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <winsvc.h>
 #include <ole2.h>
 #include <objidl.h>
 #include <wincrypt.h>
@@ -881,10 +882,11 @@ static void d2_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
         }
         sz = p_CLIPFORMAT_UserSize(&flags, start, &cf);
         if (sz >= start && sz <= 512u) {
-            unsigned char buf[520];
+            union { uint64_t a; unsigned char b[520]; } ubuf;
+            unsigned char *buf = ubuf.b;
             unsigned char *end, *uend;
             CLIPFORMAT cf2 = 0;
-            memset(buf, 0xCC, sizeof(buf));
+            memset(buf, 0xCC, sizeof(ubuf.b));
             end = p_CLIPFORMAT_UserMarshal(&flags, buf + start, &cf);
             wdelta = (ULONG)(end - buf);
             for (ULONG i = wdelta; i < sz; i++) {
@@ -924,10 +926,11 @@ static void d2_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
         }
         sz = p_HGLOBAL_UserSize(&flags, 0, &hg);
         if (sz <= 512u) {
-            unsigned char wire[528];
+            union { uint64_t a; unsigned char b[528]; } uwire;
+            unsigned char *wire = uwire.b;
             unsigned char *end, *uend;
-            HGLOBAL hg2 = (HGLOBAL)(uintptr_t)1;
-            memset(wire, 0xCC, sizeof(wire));
+            HGLOBAL hg2 = NULL;
+            memset(wire, 0xCC, sizeof(uwire.b));
             end = p_HGLOBAL_UserMarshal(&flags, wire, &hg);
             wdelta = (ULONG)(end - wire);
             uend = p_HGLOBAL_UserUnmarshal(&flags, wire, &hg2);
@@ -2380,7 +2383,7 @@ static void d5_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
             if (rc2 == NO_ERROR) {
                 DWORD n = 0;
                 memcpy(&n, exact, 4);
-                exact_ok = (n >= 1u && sz2 == 4u + n * 24u) ? 1 : 0;
+                exact_ok = (n >= 1u && 4u + n * 24u <= sz2) ? 1 : 0;
                 for (DWORD i = 0; i < n; i++) {
                     DWORD port = 0;
                     memcpy(&port, exact + 4u + i * 24u + 20u, 4);
