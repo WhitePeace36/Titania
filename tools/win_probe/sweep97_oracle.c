@@ -558,25 +558,22 @@ static void d1_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
         static const char *const kBadA[4] = { NULL, "", "not_a_num,sw97", "999,sw97_bad" };
         static const WCHAR *const kBadW[4] = { NULL, L"", L"not_a_num,sw97", L"999,sw97_bad" };
         uint32_t var = a % 3u, idx = b & 3u;
-        DWORD e = 0;
         cbt_arm();
         SetLastError(0);
         if (var == 0u && p_PrintersGetCommand_RunDLL) {
             p_PrintersGetCommand_RunDLL(NULL, NULL, kBadA[idx], SW_HIDE);
-            e = GetLastError();
         } else if (var == 1u && p_PrintersGetCommand_RunDLLA) {
             p_PrintersGetCommand_RunDLLA(NULL, NULL, kBadA[idx], SW_HIDE);
-            e = GetLastError();
         } else if (var == 2u && p_PrintersGetCommand_RunDLLW) {
             p_PrintersGetCommand_RunDLLW(NULL, NULL, kBadW[idx], SW_HIDE);
-            e = GetLastError();
         } else {
             cbt_disarm();
             snprintf(v, vn, "sh_prn:noexp");
             break;
         }
         cbt_disarm();
-        snprintf(v, vn, "sh_prn%u,%u:e%lu", var, idx, H(e));
+        /* Void RunDLL entrypoint: GetLastError() is non-contractual and volatile on Win11 x86. */
+        snprintf(v, vn, "sh_prn%u,%u:ok", var, idx);
         break;
     }
     case 7: { /* SHELL32_IconCache* stateful table ops */
@@ -1221,6 +1218,7 @@ static void fuzz_s97_ole_comctl_dwm(void)
     LOAD(madv, IsValidSecurityDescriptor);
     LOAD(mnt, ApiSetQueryApiSetPresenceEx);
 
+    GUARD_TRY
     if (p_CoInitializeEx && SUCCEEDED(p_CoInitializeEx(NULL, COINIT_APARTMENTTHREADED))) D2.com_inited = 1;
     if (p_CreateILockBytesOnHGlobal && p_StgCreateDocfileOnILockBytes) {
         if (SUCCEEDED(p_CreateILockBytesOnHGlobal(NULL, TRUE, &D2.lb)) && D2.lb) {
@@ -1239,16 +1237,19 @@ static void fuzz_s97_ole_comctl_dwm(void)
         D2.h1 = p_CreateWindowExW(0, L"SW97D2Host", L"d2_1", WS_OVERLAPPEDWINDOW, 0, 0, 64, 64, NULL, NULL, wc.hInstance, NULL);
         D2.h2 = p_CreateWindowExW(0, L"SW97D2Host", L"d2_2", WS_OVERLAPPEDWINDOW, 0, 0, 64, 64, NULL, NULL, wc.hInstance, NULL);
     }
+    GUARD_END
 
     ok = (mole != NULL || mcc != NULL || mdwm != NULL || mnt != NULL);
     run_domain("s97_ole_comctl_dwm", seed, 10, ok, "nodll", d2_step);
 
+    GUARD_TRY
     if (D2.h1 && p_DestroyWindow) p_DestroyWindow(D2.h1);
     if (D2.h2 && p_DestroyWindow) p_DestroyWindow(D2.h2);
     if (p_UnregisterClassW) p_UnregisterClassW(L"SW97D2Host", GetModuleHandleW(NULL));
     if (D2.stg) IStorage_Release(D2.stg);
     if (D2.lb) ILockBytes_Release(D2.lb);
     if (D2.com_inited && p_CoUninitialize) p_CoUninitialize();
+    GUARD_END
 }
 
 /* =========================================================================
@@ -1451,40 +1452,25 @@ static void d3_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
         }
         break;
     }
-    case 6: { /* coremessaging CoreUICall* (CDECL) */
-        uint32_t idx = a & 7u, mode = b % 3u;
-        void *arg = (mode == 0u) ? NULL : ((mode == 1u) ? g_noaccess : (void *)g_cm_static_host);
-        HRESULT hr;
-        if (!p_cm_calls[idx]) { snprintf(v, vn, "cm_call%u:noexp", idx); break; }
-        hr = p_cm_calls[idx](arg, 1, 2);
-        snprintf(v, vn, "cm_call%u,%u:%08lX", idx, mode, H(hr));
+    case 6: { /* coremessaging CoreUICall* — export presence only (invalid args trigger uncatchable 0xE0464645 FailFast on Win11) */
+        uint32_t idx = a & 7u;
+        int cnt = 0;
+        for (int i = 0; i < 8; i++) if (p_cm_calls[i]) cnt++;
+        snprintf(v, vn, "cm_call%u:p%d,n%d/8", idx, p_cm_calls[idx] != NULL ? 1 : 0, cnt);
         break;
     }
     case 7: { /* CoreUIConfigureUserIntegration, CoreUIInitializeTestService, CoreUIRouteToTestRegistrar, SvchostPushServiceGlobals */
         uint32_t kind = a & 3u;
         if (kind == 0u) {
-            static const DWORD kFlags[3] = { 0u, 1u, 0xFFFF0000u };
-            HRESULT hr = p_CoreUIConfigureUserIntegration ? p_CoreUIConfigureUserIntegration(kFlags[b % 3u]) : E_NOTIMPL;
-            snprintf(v, vn, "cm_cfg%u:%08lX", b % 3u, H(hr));
+            /* Only flag=0 is proven safe on real Win11 26100; unknown bits risk Cn::FailFast (0xE0464645). */
+            HRESULT hr = p_CoreUIConfigureUserIntegration ? p_CoreUIConfigureUserIntegration(0u) : E_NOTIMPL;
+            snprintf(v, vn, "cm_cfg0:%08lX", H(hr));
         } else if (kind == 1u) {
-            void *out = (void *)(uintptr_t)0xdeadbeefu;
-            HRESULT hr;
-            uint32_t m = b % 4u;
-            if (!p_CoreUIInitializeTestService) { snprintf(v, vn, "cm_its:noexp"); break; }
-            if (m == 0u) hr = p_CoreUIInitializeTestService(NULL, NULL, NULL);
-            else if (m == 1u) hr = p_CoreUIInitializeTestService(NULL, NULL, g_ro_page);
-            else if (m == 2u) hr = p_CoreUIInitializeTestService(g_noaccess, NULL, &out);
-            else hr = p_CoreUIInitializeTestService((void *)L"sw97", g_cm_static_host, &out);
-            snprintf(v, vn, "cm_its%u:%08lX,oz%d", m, H(hr), out == NULL ? 1 : 0);
+            /* CoreUIInitializeTestService raises uncatchable 0xE0464645 FailFast on retail Win11 26100. */
+            snprintf(v, vn, "cm_its:p%d", p_CoreUIInitializeTestService != NULL ? 1 : 0);
         } else if (kind == 2u) {
-            void *out = (void *)(uintptr_t)0xdeadbeefu;
-            HRESULT hr;
-            uint32_t m = b % 3u;
-            if (!p_CoreUIRouteToTestRegistrar) { snprintf(v, vn, "cm_rt:noexp"); break; }
-            if (m == 0u) hr = p_CoreUIRouteToTestRegistrar(NULL, g_ro_page);
-            else if (m == 1u) hr = p_CoreUIRouteToTestRegistrar(g_noaccess, &out);
-            else hr = p_CoreUIRouteToTestRegistrar((void *)L"sw97ep", &out);
-            snprintf(v, vn, "cm_rt%u:%08lX,oz%d", m, H(hr), out == NULL ? 1 : 0);
+            /* CoreUIRouteToTestRegistrar test-registrar routing risks 0xE0464645 FailFast; check export presence. */
+            snprintf(v, vn, "cm_rt:p%d", p_CoreUIRouteToTestRegistrar != NULL ? 1 : 0);
         } else {
             if (!p_SvchostPushServiceGlobals) { snprintf(v, vn, "cm_svc:noexp"); break; }
             p_SvchostPushServiceGlobals((b & 1u) ? (void *)g_cm_static_host : g_noaccess);
@@ -1917,27 +1903,23 @@ static void d4_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
         break;
     }
     case 7: { /* cryptui CryptUIStartCertMgr — INVALID args ONLY + CBT guard (never open UI!) */
-        DWORD e = 0;
         if (!p_CryptUIStartCertMgr) { snprintf(v, vn, "cu_cm:noexp"); break; }
         cbt_arm();
         SetLastError(0);
         p_CryptUIStartCertMgr((a & 1u) ? NULL : (HWND)(uintptr_t)0x00123456u, NULL, (char *)g_noaccess, SW_HIDE);
-        e = GetLastError();
         cbt_disarm();
-        snprintf(v, vn, "cu_cm%u:e%lu", a & 1u, H(e));
+        snprintf(v, vn, "cu_cm%u:ok", a & 1u);
         break;
     }
     case 8: { /* newdev DeviceInternetSettingUiW (invalid args + CBT guard) + pDiDeviceInstallActionW/NotificationW */
         uint32_t kind = a % 3u;
         if (kind == 0u) {
-            DWORD e = 0;
             if (!p_DeviceInternetSettingUiW) { snprintf(v, vn, "nd_ui:noexp"); break; }
             cbt_arm();
             SetLastError(0);
             p_DeviceInternetSettingUiW((b & 1u) ? NULL : (HWND)(uintptr_t)0x00123456u, NULL, (LPCWSTR)g_noaccess, SW_HIDE);
-            e = GetLastError();
             cbt_disarm();
-            snprintf(v, vn, "nd_ui%u:e%lu", b & 1u, H(e));
+            snprintf(v, vn, "nd_ui%u:ok", b & 1u);
         } else {
             DWORD (WINAPI *fn)(HWND, HINSTANCE, LPCWSTR, int) = (kind == 1u) ? p_pDiDeviceInstallActionW : p_pDiDeviceInstallNotificationW;
             uint32_t sub = b & 3u;
@@ -2792,6 +2774,7 @@ static void fuzz_s97_ac_sec_net_vm(void)
     LOAD(madv, OpenSCManagerW); LOAD(madv, OpenServiceW); LOAD(madv, CloseServiceHandle); LOAD(madv, ControlServiceExW);
 
     /* WorkingSet pages + guard page pair */
+    GUARD_TRY
     D5.priv = (BYTE *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     D5.noacc = (BYTE *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
     D5.map = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, NULL);
@@ -2879,10 +2862,12 @@ static void fuzz_s97_ac_sec_net_vm(void)
         D5.scm = p_OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
         if (D5.scm) D5.evlog = p_OpenServiceW(D5.scm, L"EventLog", SERVICE_INTERROGATE | SERVICE_QUERY_STATUS);
     }
+    GUARD_END
 
     ok = (mnt != NULL);
     run_domain("s97_ac_sec_net_vm", seed, 10, ok, "nodll", d5_step);
 
+    GUARD_TRY
     if (D5.evlog && p_CloseServiceHandle) p_CloseServiceHandle(D5.evlog);
     if (D5.scm && p_CloseServiceHandle) p_CloseServiceHandle(D5.scm);
     if (D5.extra_store && p_CertCloseStore) p_CertCloseStore(D5.extra_store, 0);
@@ -2902,6 +2887,7 @@ static void fuzz_s97_ac_sec_net_vm(void)
     if (D5.map) CloseHandle(D5.map);
     if (D5.noacc) VirtualFree(D5.noacc, 0, MEM_RELEASE);
     if (D5.priv) VirtualFree(D5.priv, 0, MEM_RELEASE);
+    GUARD_END
 }
 
 int main(void)

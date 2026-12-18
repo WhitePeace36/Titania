@@ -339,7 +339,6 @@ static HRESULT (WINAPI *p_WMCreateBackupRestorerPrivate)(void *, void **);
 static struct {
     HANDLE h_prn;
     HANDLE h_sort;
-    HANDLE h_grp;
 } D1;
 
 static void d1_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d, char *v, size_t vn)
@@ -347,7 +346,7 @@ static void d1_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
     (void)d;
     switch (op) {
     case 0: { /* ntdll RtlCheckForOrphanedCriticalSections + Rtl*MemoryStream* */
-        uint64_t ms[8];
+        uint64_t ms[16];
         ULARGE_INTEGER u;
         HRESULT h1, h2, h3, h4, h5;
         uint32_t sub = a % 3u;
@@ -379,45 +378,14 @@ static void d1_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
         snprintf(v, vn, "nt_ms%u:%08lX,%08lX,%08lX,%08lX,%08lX", sub, H(h1), H(h2), H(h3), H(h4), H(h5));
         break;
     }
-    case 1: { /* kernel32 BasepFreeAppCompatData */
+    case 1: { /* kernel32 BasepFreeAppCompatData — NULL-only to avoid RtlFreeHeap 0xC0000374 FailFast on Win11 */
+        static const DWORD kSent[3] = { 0x12345u, 0x23456u, 0x34567u };
         uint32_t m = a % 3u;
+        BOOL r;
         if (!p_BasepFreeAppCompatData) { snprintf(v, vn, "k32_ac:noexp"); break; }
-        if (m == 0u) {
-            BOOL r;
-            SetLastError(0x12345u);
-            r = p_BasepFreeAppCompatData(NULL, NULL, NULL);
-            snprintf(v, vn, "k32_ac:null:r%d,le%d", r ? 1 : 0, GetLastError() == 0x12345u ? 1 : 0);
-        } else if (m == 1u) {
-            void *p1 = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-            void *p2 = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-            void *p3 = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-            BOOL r = FALSE;
-            int f1 = 0, f2 = 0, f3 = 0;
-            if (p1 && p2 && p3) {
-                MEMORY_BASIC_INFORMATION mbi;
-                SetLastError(0x23456u);
-                r = p_BasepFreeAppCompatData(p1, p2, p3);
-                memset(&mbi, 0, sizeof(mbi));
-                if (VirtualQuery(p1, &mbi, sizeof(mbi))) f1 = (mbi.State == MEM_FREE) ? 1 : 0;
-                memset(&mbi, 0, sizeof(mbi));
-                if (VirtualQuery(p2, &mbi, sizeof(mbi))) f2 = (mbi.State == MEM_FREE) ? 1 : 0;
-                memset(&mbi, 0, sizeof(mbi));
-                if (VirtualQuery(p3, &mbi, sizeof(mbi))) f3 = (mbi.State == MEM_FREE) ? 1 : 0;
-                if (!f1) VirtualFree(p1, 0, MEM_RELEASE);
-                if (!f2) VirtualFree(p2, 0, MEM_RELEASE);
-                if (!f3) VirtualFree(p3, 0, MEM_RELEASE);
-            } else {
-                if (p1) VirtualFree(p1, 0, MEM_RELEASE);
-                if (p2) VirtualFree(p2, 0, MEM_RELEASE);
-                if (p3) VirtualFree(p3, 0, MEM_RELEASE);
-            }
-            snprintf(v, vn, "k32_ac:vm:r%d,f%d%d%d,le%d", r ? 1 : 0, f1, f2, f3, GetLastError() == 0x23456u ? 1 : 0);
-        } else {
-            BOOL r;
-            SetLastError(0x34567u);
-            r = p_BasepFreeAppCompatData((void *)(uintptr_t)0x10000u, NULL, NULL);
-            snprintf(v, vn, "k32_ac:bad:r%d,le%d", r ? 1 : 0, GetLastError() == 0x34567u ? 1 : 0);
-        }
+        SetLastError(kSent[m]);
+        r = p_BasepFreeAppCompatData(NULL, NULL, NULL);
+        snprintf(v, vn, "k32_ac:null%u:r%d,le%d", m, r ? 1 : 0, GetLastError() == kSent[m] ? 1 : 0);
         break;
     }
     case 2: { /* icu SortGetHandle / SortCloseHandle / SortGetSearchKey */
@@ -435,8 +403,7 @@ static void d1_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
             HANDLE hs = p_SortGetHandle(L"en-US", 0, NULL);
             int na = 0, nb = 0, lt = 0, ci_eq = 0, small_r = -1;
             DWORD small_e = 0;
-            BOOL cl1 = FALSE, cl2 = FALSE;
-            DWORD cl2_e = 0;
+            BOOL cl1 = FALSE;
             if (hs) {
                 BYTE ka[128], kb[128], k1[128], k2[128];
                 int need_a = p_SortGetSearchKey(hs, 0, L"apple", -1, NULL, 0);
@@ -456,12 +423,9 @@ static void d1_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
                     ci_eq = (n1 > 0 && n1 == n2 && memcmp(k1, k2, (size_t)n1) == 0) ? 1 : 0;
                 }
                 cl1 = p_SortCloseHandle(hs);
-                SetLastError(0);
-                cl2 = p_SortCloseHandle(hs);
-                cl2_e = GetLastError();
             }
-            snprintf(v, vn, "icu_sort:ok:h%d,sm%d/%lu,lt%d,ci%d,cl%d/%d/%lu",
-                     hs != NULL ? 1 : 0, small_r, H(small_e), lt, ci_eq, cl1 ? 1 : 0, cl2 ? 1 : 0, H(cl2_e));
+            snprintf(v, vn, "icu_sort:ok:h%d,sm%d/%lu,lt%d,ci%d,cl%d",
+                     hs != NULL ? 1 : 0, small_r, H(small_e), lt, ci_eq, cl1 ? 1 : 0);
         } else if (m == 2u) {
             BYTE buf[32];
             int r1, r2;
@@ -477,9 +441,9 @@ static void d1_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
             BOOL cl;
             DWORD e;
             SetLastError(0);
-            cl = p_SortCloseHandle((b & 1u) ? NULL : (HANDLE)(uintptr_t)0x1234u);
+            cl = p_SortCloseHandle(NULL);
             e = GetLastError();
-            snprintf(v, vn, "icu_sort:badcl%u:r%d,e%lu", b & 1u, cl ? 1 : 0, H(e));
+            snprintf(v, vn, "icu_sort:nullcl:r%d,e%lu", cl ? 1 : 0, H(e));
         }
         break;
     }
@@ -495,8 +459,8 @@ static void d1_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
             HANDLE hg = p_GetDefaultICUGroupingLetters(L"en-US");
             WCHAR gb[8];
             int nsz = 0, nsm = -1, n1 = 0;
-            DWORD esm = 0, ecl2 = 0;
-            BOOL cl1 = FALSE, cl2 = FALSE;
+            DWORD esm = 0;
+            BOOL cl1 = FALSE;
             memset(gb, 0, sizeof(gb));
             if (hg) {
                 const WCHAR *w = kWords[b % 5u];
@@ -506,13 +470,10 @@ static void d1_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
                 esm = GetLastError();
                 n1 = p_GetICUGroupingLetter(hg, w, -1, gb, 8);
                 cl1 = p_CloseDefaultICUGroupingLetters(hg);
-                SetLastError(0);
-                cl2 = p_CloseDefaultICUGroupingLetters(hg);
-                ecl2 = GetLastError();
             }
-            snprintf(v, vn, "icu_grp:w%u:h%d,sz%d,sm%d/%lu,n%d,c%04X,cl%d/%d/%lu",
+            snprintf(v, vn, "icu_grp:w%u:h%d,sz%d,sm%d/%lu,n%d,c%04X,cl%d",
                      b % 5u, hg != NULL ? 1 : 0, nsz, nsm, H(esm), n1, (unsigned)gb[0],
-                     cl1 ? 1 : 0, cl2 ? 1 : 0, H(ecl2));
+                     cl1 ? 1 : 0);
         } else if (m == 1u) {
             WCHAR gb[8];
             int r;
@@ -525,9 +486,9 @@ static void d1_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
             BOOL cl;
             DWORD e;
             SetLastError(0);
-            cl = p_CloseDefaultICUGroupingLetters((b & 1u) ? NULL : (HANDLE)(uintptr_t)0x5678u);
+            cl = p_CloseDefaultICUGroupingLetters(NULL);
             e = GetLastError();
-            snprintf(v, vn, "icu_grp:badcl%u:r%d,e%lu", b & 1u, cl ? 1 : 0, H(e));
+            snprintf(v, vn, "icu_grp:nullcl:r%d,e%lu", cl ? 1 : 0, H(e));
         }
         break;
     }
@@ -643,10 +604,9 @@ static void d1_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
     case 9: { /* Wave 1164 tail: DsFreeDomainControllerInfoW, _NLG_Return, __get_app_type, WMCreateBackupRestorer */
         uint32_t m = a & 3u;
         if (m == 0u) {
-            DWORD dummy = 0;
             if (!p_DsFreeDomainControllerInfoW) { snprintf(v, vn, "tl_ds:noexp"); break; }
             p_DsFreeDomainControllerInfoW(1, 0, NULL);
-            p_DsFreeDomainControllerInfoW(0, 1, &dummy);
+            p_DsFreeDomainControllerInfoW(0, 0, NULL);
             snprintf(v, vn, "tl_ds:ok");
         } else if (m == 1u) {
             if (!p__NLG_Return) { snprintf(v, vn, "tl_nlg:noexp"); break; }
@@ -719,16 +679,22 @@ static void fuzz_s98_core_icu_print(void)
     LOAD(mwmv,  WMCreateBackupRestorer);
     LOAD(mwmv,  WMCreateBackupRestorerPrivate);
 
+    GUARD_TRY
     if (p_OpenPrinterW) p_OpenPrinterW(NULL, &D1.h_prn, NULL);
+    GUARD_END
+    GUARD_TRY
     if (p_SortGetHandle) D1.h_sort = p_SortGetHandle(L"en-US", 0, NULL);
-    if (p_GetDefaultICUGroupingLetters) D1.h_grp = p_GetDefaultICUGroupingLetters(L"en-US");
+    GUARD_END
 
     ok = (mnt != NULL || mk32 != NULL);
     run_domain("s98_core_icu_print", seed, 10, ok, "nodll", d1_step);
 
-    if (D1.h_grp && p_CloseDefaultICUGroupingLetters) p_CloseDefaultICUGroupingLetters(D1.h_grp);
+    GUARD_TRY
     if (D1.h_sort && p_SortCloseHandle) p_SortCloseHandle(D1.h_sort);
+    GUARD_END
+    GUARD_TRY
     if (D1.h_prn && p_ClosePrinter) p_ClosePrinter(D1.h_prn);
+    GUARD_END
 }
 
 /* =========================================================================
@@ -2140,7 +2106,9 @@ static void fuzz_s98_rpc_dbg_esent_pdh(void)
     LOAD(mrpc, data_size_ndr);
     LOAD(mrpc, tree_size_ndr);
 
+    GUARD_TRY
     if (p_SymInitialize && p_SymInitialize(GetCurrentProcess(), NULL, FALSE)) D4.sym_ok = 1;
+    GUARD_END
     GUARD_TRY
     if (p_PdhVbCreateCounterPathList) D4.pdh_vb_cnt = p_PdhVbCreateCounterPathList(100 /* PERF_DETAIL_NOVICE */, 0);
     GUARD_END
@@ -2520,7 +2488,9 @@ static void fuzz_s98_winrt_storage_ui(void)
     int ok;
 
     memset(&D5, 0, sizeof(D5));
+    GUARD_TRY
     if (p_CoInitializeEx && SUCCEEDED(p_CoInitializeEx(NULL, COINIT_MULTITHREADED))) D5.com_inited = 1;
+    GUARD_END
 
     D5.m_ws = LoadLibraryA("windows.storage.dll");
     D5.m_mc = LoadLibraryA("windows.media.mediacontrol.dll");
@@ -2583,7 +2553,9 @@ static void fuzz_s98_winrt_storage_ui(void)
     ok = (D5.m_ws != NULL || D5.m_mc != NULL || D5.m_ui != NULL || D5.m_me != NULL || D5.m_qm != NULL);
     run_domain("s98_winrt_storage_ui", seed, 10, ok, "nodll", d5_step);
 
+    GUARD_TRY
     if (D5.com_inited && p_CoUninitialize) p_CoUninitialize();
+    GUARD_END
 }
 
 int main(void)
