@@ -278,9 +278,10 @@ static void test_schannel_conformance(void)
           "Schannel inbound NULL auth -> NO_CREDENTIALS");
 
     memset(&sc, 0, sizeof(sc));
+    /* Win11 26100 (windows-26100-x86_64.tsv secur32:schannel:468,473): SCH_CRED_V3 -> SEC_E_UNKNOWN_CREDENTIALS */
     sc.dwVersion = SCH_CRED_V3;
-    CHECK(AcquireCredentialsHandleA(NULL, (SEC_CHAR *)UNISP_NAME_A, SECPKG_CRED_OUTBOUND, NULL, &sc, NULL, NULL, &cred, NULL) == SEC_E_INSUFFICIENT_MEMORY,
-          "Schannel V3 -> INSUFFICIENT_MEMORY");
+    CHECK(AcquireCredentialsHandleA(NULL, (SEC_CHAR *)UNISP_NAME_A, SECPKG_CRED_OUTBOUND, NULL, &sc, NULL, NULL, &cred, NULL) == SEC_E_UNKNOWN_CREDENTIALS,
+          "Schannel V3 -> UNKNOWN_CREDENTIALS");
     sc.dwVersion = 1;
     CHECK(AcquireCredentialsHandleA(NULL, (SEC_CHAR *)UNISP_NAME_A, SECPKG_CRED_OUTBOUND, NULL, &sc, NULL, NULL, &cred, NULL) == SEC_E_UNKNOWN_CREDENTIALS,
           "Schannel V1 -> UNKNOWN_CREDENTIALS");
@@ -296,15 +297,20 @@ static void test_schannel_conformance(void)
     CHECK(AcquireCredentialsHandleA(NULL, (SEC_CHAR *)UNISP_NAME_A, SECPKG_CRED_OUTBOUND, NULL, &sc, NULL, NULL, &cred, NULL) == SEC_E_ALGORITHM_MISMATCH,
           "Schannel DTLS+TLS mix -> ALGORITHM_MISMATCH");
 
-    /* Explicit TLS 1.0 client + QueryCredentialsAttributes + ApplyControlToken(SHUTDOWN/ALERT) */
+    /* Win11 24H2 (26100, secur32:schannel:257,640,700,1660,1928): TLS 1.0/1.1 disabled by default */
     sc.grbitEnabledProtocols = SP_PROT_TLS1_CLIENT;
     sc.dwFlags = SCH_CRED_NO_DEFAULT_CREDS | SCH_CRED_MANUAL_CRED_VALIDATION;
+    CHECK(AcquireCredentialsHandleA(NULL, (SEC_CHAR *)UNISP_NAME_A, SECPKG_CRED_OUTBOUND, NULL, &sc, NULL, NULL, &cred, NULL) == SEC_E_ALGORITHM_MISMATCH,
+          "Schannel TLS 1.0 client cred disabled by default -> ALGORITHM_MISMATCH");
+
+    /* Explicit TLS 1.2 client + QueryCredentialsAttributes + ApplyControlToken(SHUTDOWN/ALERT) */
+    sc.grbitEnabledProtocols = SP_PROT_TLS1_2_CLIENT;
     CHECK(AcquireCredentialsHandleA(NULL, (SEC_CHAR *)UNISP_NAME_A, SECPKG_CRED_OUTBOUND, NULL, &sc, NULL, NULL, &cred, NULL) == SEC_E_OK,
-          "Schannel TLS 1.0 client cred");
+          "Schannel TLS 1.2 client cred");
 
     SecPkgCred_SupportedProtocols sp = {0};
     CHECK(QueryCredentialsAttributesA(&cred, SECPKG_ATTR_SUPPORTED_PROTOCOLS, &sp) == SEC_E_OK &&
-          sp.grbitProtocol == SP_PROT_TLS1_CLIENT, "Schannel SUPPORTED_PROTOCOLS=0x%lx", sp.grbitProtocol);
+          sp.grbitProtocol == SP_PROT_TLS1_2_CLIENT, "Schannel SUPPORTED_PROTOCOLS=0x%lx", sp.grbitProtocol);
     CHECK(QueryCredentialsAttributesA(&cred, SECPKG_ATTR_SUPPORTED_PROTOCOLS, NULL) == SEC_E_INTERNAL_ERROR,
           "Schannel SUPPORTED_PROTOCOLS NULL -> INTERNAL_ERROR");
 

@@ -201,9 +201,10 @@ static void test_fonts_display(BOOL tty)
     CHECK(GetCurrentConsoleFont(out, TRUE, &fm) && fm.dwFontSize.X == fi.dwFontSize.X && fm.dwFontSize.Y == fi.dwFontSize.Y);
     COORD c = GetConsoleFontSize(out, 0);
     CHECK(c.X == fi.dwFontSize.X && c.Y == fi.dwFontSize.Y);
-    SetLastError(0);
+    /* Win10 1809+ / Win11 26100 (windows-26100-x86_64.tsv kernel32:console:4129): ignores font index, leaves LastError untouched */
+    SetLastError(0xdeadbeef);
     c = GetConsoleFontSize(out, 7);
-    CHECK(c.X == 0 && c.Y == 0 && GetLastError() == ERROR_INVALID_PARAMETER);   /* no such font */
+    CHECK(c.X == fi.dwFontSize.X && c.Y == fi.dwFontSize.Y && GetLastError() == 0xdeadbeef);
     memset(&fx, 0, sizeof fx); fx.cbSize = sizeof fx;
     CHECK(GetCurrentConsoleFontEx(out, FALSE, &fx) && fx.nFont == 0 && fx.dwFontSize.Y == fi.dwFontSize.Y && fx.FontWeight == 400 && !wcscmp(fx.FaceName, L"Consolas"));
     fx.cbSize = sizeof fx - 2;

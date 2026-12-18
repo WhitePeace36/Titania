@@ -1252,6 +1252,7 @@ static WINAPI HANDLE tt_CreateNamedPipeW(const WCHAR *wname, DWORD open_mode, DW
     unguard(n);
     o->u.file.fd = -1;
     o->u.file.overlapped = (open_mode & 0x40000000) != 0;
+    if (o->u.file.overlapped) p->transfer_busy = 1u;   /* Win11 26100 (ntdll:pipe:1117,1754; kernel32:pipe:3206): overlapped server pipe starts non-signaled */
     p->n = n; p->slot = slot; p->inst_fd = inst; p->listen_fd = ls; p->sock_id = (uint32_t)getpid(); p->server = true; p->message = message;
     p->nowait = pipe_mode & 1; p->read_mode = message ? (pipe_mode & 2) : 0; p->name = name;
     o->u.file.pipe = p;
@@ -1402,6 +1403,7 @@ static WINAPI BOOL tt_ConnectNamedPipe(HANDLE h, void *ov)
         if (errno != EAGAIN && errno != EINTR && errno != ECONNABORTED) { tt_set_last_error(ERROR_BROKEN_PIPE_); return trace_ret(FALSE); }
     }
     if (ov) tt_overlapped_complete(ref.get(), ov, 0, 0, true);
+    else tt_pipe_transfer_done(ref.get());
     return trace_ret(TRUE);
 }
 /* DisconnectNamedPipe: the client (connected or still queued) is dropped with what it had not read,
@@ -1670,7 +1672,8 @@ static BOOL pipe_io_on(HANDLE h, tt_object *o, int fd, void *buf, DWORD n, DWORD
     st = write ? pipe_send(p, fd, buf, n, !p->nowait, &got, sio, o) : pipe_recv(p, fd, buf, n, !p->nowait, &got, sio, o);
     if (st == ST_PENDING) st = write ? 0 : ST_PIPE_EMPTY;   /* PIPE_NOWAIT: nothing to read is ERROR_NO_DATA */
     if (st && st != ST_BUFFER_OVERFLOW) { tt_pipe_peer_sync_end(psync, false); tt_set_last_error(write && st == ST_PIPE_CLOSING ? ERROR_NO_DATA_ : status_error(st)); return FALSE; }
-    if (ov) { tt_overlapped_complete(o, ov, (DWORD)st, got, !st); tt_pipe_transfer_done(o); }
+    if (ov) tt_overlapped_complete(o, ov, (DWORD)st, got, !st);
+    tt_pipe_transfer_done(o);
     if (write) tt_pipe_peer_sync_end(psync, !st && got > 0);
     if (done) *done = ov && st ? 0 : got;
     /* as iocp.cpp's tt_async_io: a partial message on an overlapped handle bound to a port is ERROR_IO_PENDING */
@@ -2371,8 +2374,18 @@ NTSTATUS tt_pipe_nt_create(HANDLE *out, DWORD access, ULONG share, const char *n
     }
     tt::Ref ref;
     if (pipe_of(h, ref)) {
-        ref->u.file.access = tt_file_access(access) | 0x100080;   /* the server end's own rights (never 0, which is "unchecked") */
+        DWORD eff = tt_file_access(access);
+        ref->u.file.access = eff | 0x100080;   /* the server end's own rights (never 0, which is "unchecked") */
         ref->u.file.pipe->alertable = (opts & 0x10 /* FILE_SYNCHRONOUS_IO_ALERT */) != 0;
+        if (!(eff & 3u /* FILE_READ_DATA | FILE_WRITE_DATA */) && ref->u.file.pipe->n) {
+            /* Win10/11 (ntdll:pipe:403,877,954): server handle without data access is not auto-listening until FSCTL_PIPE_LISTEN */
+            guard(ref->u.file.pipe->n);
+            if (!__atomic_load_n(&ref->u.file.pipe->released, __ATOMIC_ACQUIRE)) {
+                ns_slot *sl = slot_of(ref->u.file.pipe);
+                if (sl->state == S_LISTENING) __atomic_store_n(&sl->state, (uint32_t)S_DISCONNECTED, __ATOMIC_RELEASE);
+            }
+            unguard(ref->u.file.pipe->n);
+        }
     }
     *out = h;
     return 0;

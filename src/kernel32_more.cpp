@@ -1118,12 +1118,12 @@ static WINAPI BOOL tt_GetCurrentConsoleFontEx(HANDLE h, BOOL max, CONSOLE_FONT_I
     for (size_t i = 0; i < sizeof face - 1; i++) info->FaceName[i] = (WCHAR)face[i];
     return TRUE;
 }
-/* COORD in EAX (x64: in the low 32 bits of RAX); an unknown font index is {0, 0} */
+/* COORD in EAX (x64: in the low 32 bits of RAX); Win10 1809+ / Win11 26100 (kernel32:console:4129): ignores font index */
 static WINAPI DWORD tt_GetConsoleFontSize(HANDLE h, DWORD index)
 {
+    (void)index;
     COORD_ c;
     if (!console_cell(h, &c)) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
-    if (index != 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     return (DWORD)(USHORT)c.X | (DWORD)(USHORT)c.Y << 16;
 }
 /* GetConsoleDisplayMode: a terminal is a window (0, never CONSOLE_FULLSCREEN); without a console

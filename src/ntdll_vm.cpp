@@ -832,7 +832,6 @@ static NTSTATUS create_section(HANDLE *out, DWORD access, const OA *oa, const LA
 {
     NTSTATUS pst = ST_ACCESS_VIOLATION;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
-    HANDLE zero_h = nullptr; memcpy(out, &zero_h, sizeof zero_h);
     int64_t max_val = 0;
     if (max && !tt_probe_read_i64(&max->QuadPart, &max_val, &pst)) return pst;
     probed_oa poa;
@@ -1396,7 +1395,9 @@ static NTSTATUS nt_allocate_virtual_memory_impl(HANDLE process, void **base, ULO
     ADDR_REQ req = {};
     if (limit && !local_base) {   /* with an address the caller chose, zero_bits places nothing */
         uintptr_t max = tt_max_app_address();
-        if (limit < 0x10000 + page_up(local_size) - 1) return ST_NO_MEMORY;   /* no room below it (21 zero bits never succeed) */
+        /* Win10 1809+ / Win11 26100 (ntdll:virtual:169): MEM_TOP_DOWN with limit < size (e.g. zb=20, 0xFFF < 0x1000) -> STATUS_CONFLICTING_ADDRESSES */
+        if (limit < 0x10000 + page_up(local_size) - 1)
+            return ((type & 0x100000) && limit < page_up(local_size)) ? ST_CONFLICTING_ADDRESSES : ST_NO_MEMORY;
         req.HighestEndingAddress = (void *)(limit < max ? limit : max);
     }
     NTSTATUS st = pid ? alloc_remote(pid, &local_base, &local_size, type, prot, (uintptr_t)req.HighestEndingAddress)

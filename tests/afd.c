@@ -397,7 +397,12 @@ static void test_arguments(void)
     LARGE_INTEGER to = { .QuadPart = -10000 * 50 };
     nt_name(&u, &oa, NULL, L"\\??\\PIPE\\tt_afd_dir_pipe");
     CHECK(mkpipe(&p, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &oa, &io, 0, 2, 0, 0, 0, 0, 1, 512, 512, &to) == BADPARAM);
+    /* Win10/11 (windows-26100-x86_64.tsv ntdll:pipe:403,877,954): metadata-only server handle is not auto-listening -> ERROR_PIPE_BUSY */
     CHECK(!mkpipe(&p, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &oa, &io, FILE_SHARE_READ | FILE_SHARE_WRITE, 2, 0, 0, 0, 0, 1, 512, 512, &to));
+    c = CreateFileW(L"\\\\.\\pipe\\tt_afd_dir_pipe", GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(c == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PIPE_BUSY);
+    CloseHandle(p);
+    CHECK(!mkpipe(&p, GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE, &oa, &io, FILE_SHARE_READ | FILE_SHARE_WRITE, 2, 0, 0, 0, 0, 1, 512, 512, &to));
     c = CreateFileW(L"\\\\.\\pipe\\tt_afd_dir_pipe", GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
     CHECK(c != INVALID_HANDLE_VALUE);
     CloseHandle(c); CloseHandle(p);

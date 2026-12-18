@@ -643,8 +643,6 @@ static NTSTATUS nt_open_process_impl(HANDLE *out, DWORD access, const OBJECT_ATT
     } else {
         memcpy(&cid_copy, cid, sizeof cid_copy);
     }
-    HANDLE null_h = nullptr;
-    memcpy(out, &null_h, sizeof null_h);
     /* with a thread id too, both have to name the same thread; an id that does not fit 32 bits names nobody */
     ULONG_PTR pid_in = (ULONG_PTR)cid_copy.UniqueProcess, tid = (ULONG_PTR)cid_copy.UniqueThread;
     DWORD pid = (DWORD)pid_in;

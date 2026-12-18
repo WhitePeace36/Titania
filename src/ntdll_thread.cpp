@@ -875,8 +875,7 @@ static WINAPI NTSTATUS tt_NtFlushWriteBuffer(void) { __sync_synchronize(); retur
 static WINAPI NTSTATUS tt_NtOpenProcessTokenEx(HANDLE process, DWORD access, ULONG attrs, HANDLE *token)
 {
     NTSTATUS pst = 0;
-    HANDLE zero = NULL;
-    if (!tt_probe_write_val(token, zero, &pst)) return pst;
+    if (!tt_probe_write_range(token, sizeof *token, &pst)) return pst;
     if (attrs & ~0x7F2u) return ST_INVALID_PARAMETER;
     if (process != (HANDLE)(LONG_PTR)-1) {
         LONG_PTR v = (LONG_PTR)process;
@@ -897,8 +896,7 @@ static WINAPI NTSTATUS tt_NtOpenProcessToken(HANDLE process, DWORD access, HANDL
 static WINAPI NTSTATUS tt_NtOpenThreadTokenEx(HANDLE thread, DWORD access, BOOLEAN as_self, ULONG attrs, HANDLE *token)
 {
     NTSTATUS pst = 0;
-    HANDLE zero = NULL;
-    if (!tt_probe_write_val(token, zero, &pst)) return pst;
+    if (!tt_probe_write_range(token, sizeof *token, &pst)) return pst;
     if (attrs & ~0x7F2u) return ST_INVALID_PARAMETER;
     if (thread != (HANDLE)(LONG_PTR)-2) {
         LONG_PTR v = (LONG_PTR)thread;

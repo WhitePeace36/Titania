@@ -574,9 +574,10 @@ static void test_sections(void)
         USTR fn; OA foa = { sizeof foa, NULL, &fn, 0 }; HANDLE fs = NULL, fs2 = (HANDLE)0xdead; LARGE_INTEGER one = { .QuadPart = 0x1000 };
         us(&fn, L"\\Sessions\\1\\BaseNamedObjects\\tt_nt_file_section");
         CHECK(pNtCreateSection(&fs, SECTION_ALL_ACCESS, &foa, NULL, PAGE_READONLY, SEC_COMMIT, f) == 0 && fs);
-        CHECK(pNtCreateSection(&fs2, SECTION_ALL_ACCESS, &foa, NULL, PAGE_READONLY, SEC_COMMIT, f) == ST_NAME_COLLISION && fs2 == NULL);
+        /* Win11 26100 (windows-26100-x86_64.tsv ntdll:om:597,607): NtCreateSection leaves *out untouched on failure */
+        CHECK(pNtCreateSection(&fs2, SECTION_ALL_ACCESS, &foa, NULL, PAGE_READONLY, SEC_COMMIT, f) == ST_NAME_COLLISION && fs2 == (HANDLE)0xdead);
         fs2 = (HANDLE)0xdead;
-        CHECK(pNtCreateSection(&fs2, SECTION_ALL_ACCESS, &foa, &one, PAGE_READWRITE, SEC_COMMIT, NULL) == ST_NAME_COLLISION && fs2 == NULL);
+        CHECK(pNtCreateSection(&fs2, SECTION_ALL_ACCESS, &foa, &one, PAGE_READWRITE, SEC_COMMIT, NULL) == ST_NAME_COLLISION && fs2 == (HANDLE)0xdead);
         foa.Attributes = 0x80;   /* OBJ_OPENIF */
         CHECK(pNtCreateSection(&fs2, SECTION_ALL_ACCESS, &foa, &one, PAGE_READWRITE, SEC_COMMIT, NULL) == ST_OBJECT_NAME_EXISTS && fs2 && fs2 != (HANDLE)0xdead && fs2 != fs);
         const char *fv = fs2 && fs2 != (HANDLE)0xdead ? (const char *)MapViewOfFile(fs2, FILE_MAP_READ, 0, 0, 0) : NULL;
@@ -593,12 +594,12 @@ static void test_sections(void)
         fs2 = (HANDLE)0xdead;
         CHECK(pNtOpenSection(&fs2, SECTION_MAP_READ, &foa) == ST_TYPE_MISMATCH && fs2 == NULL);
         fs2 = (HANDLE)0xdead;
-        CHECK(pNtCreateSection(&fs2, SECTION_ALL_ACCESS, &foa, NULL, PAGE_READONLY, SEC_COMMIT, f) == ST_TYPE_MISMATCH && fs2 == NULL);
+        CHECK(pNtCreateSection(&fs2, SECTION_ALL_ACCESS, &foa, NULL, PAGE_READONLY, SEC_COMMIT, f) == ST_TYPE_MISMATCH && fs2 == (HANDLE)0xdead);
         fs2 = (HANDLE)0xdead;
-        CHECK(pNtCreateSection(&fs2, SECTION_ALL_ACCESS, &foa, &one, PAGE_READWRITE, SEC_COMMIT, NULL) == ST_TYPE_MISMATCH && fs2 == NULL);
+        CHECK(pNtCreateSection(&fs2, SECTION_ALL_ACCESS, &foa, &one, PAGE_READWRITE, SEC_COMMIT, NULL) == ST_TYPE_MISMATCH && fs2 == (HANDLE)0xdead);
         foa.Attributes = 0x80;   /* OBJ_OPENIF does not open another type */
         fs2 = (HANDLE)0xdead;
-        CHECK(pNtCreateSection(&fs2, SECTION_ALL_ACCESS, &foa, &one, PAGE_READWRITE, SEC_COMMIT, NULL) == ST_TYPE_MISMATCH && fs2 == NULL);
+        CHECK(pNtCreateSection(&fs2, SECTION_ALL_ACCESS, &foa, &one, PAGE_READWRITE, SEC_COMMIT, NULL) == ST_TYPE_MISMATCH && fs2 == (HANDLE)0xdead);
         CloseHandle(ev);
         /* and a section's name for an event: the event side already maps it (ntdll_obj.cpp) */
         us(&fn, L"\\Sessions\\1\\BaseNamedObjects\\tt_nt_file_section");
@@ -6854,7 +6855,8 @@ int main(int argc, char **argv)
         for (ULONG_PTR zb = 1; zb <= 20; zb++) {   /* n leading zero bits below bit 32 */
             a2 = NULL; sz = 0x1000;
             st = NtAllocateVirtualMemory(self, &a2, zb, &sz, MEM_RESERVE | MEM_COMMIT | MEM_TOP_DOWN, PAGE_READWRITE);
-            CHECK(st == 0 || (zb > 12 && st == (NTSTATUS)0xC0000017));                                 /* the low megabytes may be taken */
+            /* Win10 1809+ / Win11 26100 (windows-26100-x86_64.tsv ntdll:virtual:169): zb=20 MEM_TOP_DOWN -> STATUS_CONFLICTING_ADDRESSES */
+            CHECK(st == 0 || (zb > 12 && st == (NTSTATUS)0xC0000017) || (zb == 20 && st == (NTSTATUS)0xC0000018));
             if (st == 0) {
                 CHECK(a2 && ((ULONG_PTR)a2 >> (32 - zb)) == 0 && (((ULONG_PTR)a2 + sz - 1) >> (32 - zb)) == 0 && !((ULONG_PTR)a2 & 0xFFFF));
                 *(char *)a2 = 1;

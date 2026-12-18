@@ -1419,8 +1419,7 @@ struct obj_attrs_ { ULONG Length; void *root, *name; ULONG attrs; void *sd, *qos
 static WINAPI NTSTATUS_S tt_NtDuplicateToken(HANDLE src, DWORD access, obj_attrs_ *oa, BOOLEAN effective, int type, HANDLE *out)
 {
     NTSTATUS pst = 0;
-    HANDLE zero = NULL;
-    if (!tt_probe_write_val(out, zero, &pst)) return (NTSTATUS_S)pst;
+    if (!tt_probe_write_range(out, sizeof *out, &pst)) return (NTSTATUS_S)pst;
     obj_attrs_ local_oa = {};
     bool has_oa = false;
     int level = 0;

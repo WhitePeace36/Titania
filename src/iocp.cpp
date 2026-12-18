@@ -861,8 +861,10 @@ inline void transfer_done(tt_object *o) { if (o->type == TT_OBJ_FILE && o->u.fil
 void uring_done(void *ctx)
 {
     pending *p = (pending *)ctx;
-    if (p->listen_fd >= 0) tt_pipe_accept_done(p->o, p->accepted);   /* the reaper completed the ConnectNamedPipe */
-    else {
+    if (p->listen_fd >= 0) {
+        if (!p->ov || !p->ov->hEvent) transfer_done(p->o);
+        tt_pipe_accept_done(p->o, p->accepted);   /* the reaper completed the ConnectNamedPipe */
+    } else {
         transfer_done(p->o);
         if (p->pipe_rd_pend) tt_pipe_read_pend_end(p->o);
     }
@@ -893,8 +895,10 @@ void *worker(void *arg)
         if ((cancelled = p->cancelled)) tt_cancel_finishing(true);
     }
     complete_pending(p, status, bytes);
-    if (p->listen_fd >= 0) tt_pipe_accept_done(p->o, p->accepted);
-    else {
+    if (p->listen_fd >= 0) {
+        if (!p->ov || !p->ov->hEvent) transfer_done(p->o);
+        tt_pipe_accept_done(p->o, p->accepted);
+    } else {
         transfer_done(p->o);
         if (p->pipe_rd_pend) tt_pipe_read_pend_end(p->o);
     }
@@ -1712,7 +1716,6 @@ static WINAPI LONG tt_NtCreateIoCompletion(HANDLE *out, DWORD access, void *oa, 
     (void)threads;
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof *out, &pst)) return (LONG)pst;
-    HANDLE zero_h = nullptr; memcpy(out, &zero_h, sizeof zero_h);
     IOCP_OA_ oa_copy = {};
     std::u16string name_u16;
     bool has_name = false;
@@ -1781,7 +1784,6 @@ static WINAPI LONG tt_NtOpenIoCompletion(HANDLE *out, DWORD access, const void *
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof *out, &pst)) return (LONG)pst;
-    HANDLE zero_h = nullptr; memcpy(out, &zero_h, sizeof zero_h);
     if (!oa || !iocp_probe_read_range(oa, sizeof(IOCP_OA_), &pst)) return oa ? (LONG)pst : (LONG)0xC000000D;
     IOCP_OA_ oa_copy = {};
     memcpy(&oa_copy, oa, sizeof oa_copy);

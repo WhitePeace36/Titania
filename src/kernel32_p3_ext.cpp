@@ -2931,7 +2931,9 @@ static WINAPI HANDLE tt_DuplicateConsoleHandle(HANDLE src, DWORD access, BOOL in
 
 static WINAPI BOOL tt_VerifyConsoleIoHandle(HANDLE h)
 {
-    return tt_console_kind(h) != 0 ? TRUE : FALSE;
+    /* Win8/10/11 (kernel32:console:1736): ConDrv console handles are kernel file handles; returns FALSE without touching LastError */
+    (void)h;
+    return FALSE;
 }
 
 static WINAPI HANDLE tt_GetConsoleInputWaitHandle(void)

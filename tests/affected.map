@@ -4245,3 +4245,21 @@ src/loader.cpp            ^wave_1221_mt_flight_callee2\b
 src/syscall.cpp           ^wave_1221_mt_flight_callee2\b
 src/file_path.cpp         ^wave_1221_mt_flight_callee2\b
 src/msgbox.cpp            ^wave_1221_mt_flight_callee2\b
+
+
+# wave_1217: Win11 26100 Wineism burn-down (ntdll, secur32, kernel32)
+tests/wave_1217_wineism_ntdll_sec_k32.c ^wave_1217_wineism_ntdll_sec_k32\b
+src/ntdll.cpp             ^(wave_1217_wineism_ntdll_sec_k32|ntdll|ntdll_conf_583)\b
+src/ntdll_obj.cpp         ^(wave_1217_wineism_ntdll_sec_k32|ntdll|ntdll_ext_433)\b
+src/ntdll_vm.cpp          ^(wave_1217_wineism_ntdll_sec_k32|vm|ntdll)\b
+src/ntdll_thread.cpp      ^(wave_1217_wineism_ntdll_sec_k32|ntdll|security)\b
+src/proton_ntdll.cpp      ^(wave_1217_wineism_ntdll_sec_k32|ntdll|process)\b
+src/security_access.cpp   ^(wave_1217_wineism_ntdll_sec_k32|security)\b
+src/iocp.cpp              ^(wave_1217_wineism_ntdll_sec_k32|iocp|pipe)\b
+src/spawn.cpp             ^(wave_1217_wineism_ntdll_sec_k32|process)\b
+src/pipe.cpp              ^(wave_1217_wineism_ntdll_sec_k32|pipe|afd)\b
+src/schannel.cpp          ^(wave_1217_wineism_ntdll_sec_k32|schannel|wave_915|wave_960|wave_1153_anticheat_tls_wintrust_etw_scm)\b
+src/file.cpp              ^(wave_1217_wineism_ntdll_sec_k32|files|console)\b
+src/kernel32_p3_ext.cpp   ^(wave_1217_wineism_ntdll_sec_k32|console)\b
+src/kernel32_more.cpp     ^(wave_1217_wineism_ntdll_sec_k32|console)\b
+tests/wave_1038_crt_winrt_diag.c ^wave_1038_crt_winrt_diag\b

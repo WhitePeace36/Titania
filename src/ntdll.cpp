@@ -590,8 +590,7 @@ static WINAPI NTSTATUS_ tt_NtCreateNamedPipeFile(HANDLE *out, ULONG access, OBJE
     if (!tt_probe_oa(oa, oac, &pst)) return (NTSTATUS_)pst;
     int64_t tval = 0;
     if (timeout && !tt_probe_read_i64(timeout, &tval, &pst)) return (NTSTATUS_)pst;
-    HANDLE null_h = NULL;
-    memcpy(out, &null_h, sizeof null_h);
+    /* Win11 26100 (ntdll:om:172,181): probe *out above but leave it untouched on failure */
     if (NTSTATUS_ dst = expand_dir_root(oac)) return io->Status = dst;
     std::string name; bool dir;
     if (!nt_pipe_name_oa(oac, &name, &dir)) return io->Status = ST_OBJECT_NAME_INVALID;
@@ -716,8 +715,7 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
     int64_t aval = 0;
     if (alloc && !tt_probe_read_i64(alloc, &aval, &pst)) return (NTSTATUS_)pst;
     if (ealen && !tt_probe_read_range(ea, ealen, &pst)) return (NTSTATUS_)pst;
-    HANDLE null_h = NULL;
-    memcpy(out, &null_h, sizeof null_h);
+    /* Win11 26100 (ntdll:om:197,206): leave *out untouched on failure */
     if (disp > 5) return io->Status = ST_INVALID_PARAMETER;
     if (share & ~7u) return io->Status = ST_INVALID_PARAMETER;
     if (opts & ~0x00FFFFFFu) return io->Status = ST_INVALID_PARAMETER;
@@ -1972,7 +1970,7 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
                 cp->names.push_back(lit);
             } else {
                 DIR *d = opendir(dirp);
-                if (!d && errno == ENOTDIR) { res_st = ST_INVALID_PARAMETER; write_iosb = false; return; }   /* a file: the IOSB stays (Windows) */
+                if (!d && errno == ENOTDIR) { res_st = ST_INVALID_PARAMETER; return; }   /* Win11 26100 (ntdll:directory:867): updates IOSB */
                 if (!d) { res_st = ST_NOT_A_DIRECTORY; return; }
                 extern bool tt_dir_case_alias(const char *dir, const struct dirent *e);   /* file_path.cpp: windows/syswow64 */
                 for (struct dirent *e; (e = readdir(d));) {
@@ -7208,11 +7206,12 @@ static WINAPI NTSTATUS_ tt_NtQuerySection(HANDLE h, int cls, void *buf, SIZE_T l
             return (NTSTATUS_)0xC000007B;
         memcpy(&magic, opt, 2);
         if ((magic != 0x10Bu && magic != 0x20Bu) || ohsz < (magic == 0x20Bu ? 112 : 96)) return (NTSTATUS_)0xC000007B;
-        uint32_t size_of_code = 0, entry_rva = 0, checksum = 0, loader_flags = 0;
+        uint32_t size_of_code = 0, entry_rva = 0, sec_align = 0, checksum = 0, loader_flags = 0;
         uint16_t os_maj = 0, os_min = 0, sub_maj = 0, sub_min = 0, subsys = 0, dll_chars = 0;
         uint64_t image_base = 0, stk_res = 0, stk_com = 0;
         memcpy(&size_of_code, opt + 4, 4);
         memcpy(&entry_rva, opt + 16, 4);
+        memcpy(&sec_align, opt + 32, 4);
         memcpy(&os_maj, opt + 40, 2); memcpy(&os_min, opt + 42, 2);
         memcpy(&sub_maj, opt + 48, 2); memcpy(&sub_min, opt + 50, 2);
         memcpy(&checksum, opt + 64, 4);
@@ -7241,7 +7240,10 @@ static WINAPI NTSTATUS_ tt_NtQuerySection(HANDLE h, int cls, void *buf, SIZE_T l
         sii.MajorOperatingSystemVersion = os_maj; sii.MinorOperatingSystemVersion = os_min;
         sii.ImageCharacteristics = chars; sii.DllCharacteristics = dll_chars; sii.Machine = machine;
         sii.ImageContainsCode = (size_of_code || entry_rva) ? 1 : 0;
-        sii.ImageFlags = image_base < 0x100000000ull ? 0x10u : 0;
+        bool flat = sec_align && (sec_align % 4096u) != 0;
+        sii.ImageFlags = (image_base < 0x100000000ull ? 0x10u : 0u) |
+                         (flat ? 0x08u : 0u) |
+                         ((!flat && (dll_chars & 0x0040u /* IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE */)) ? 0x04u : 0u);
         sii.LoaderFlags = loader_flags;
         struct stat st;
         if (!fstat(o->u.mapping.fd, &st))

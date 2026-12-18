@@ -14,6 +14,7 @@
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
 #include <werapi.h>
+#include <setjmp.h>
 #include <stdio.h>
 #include <string.h>
 #include "abi32.h"
@@ -278,11 +279,36 @@ typedef HRESULT (WINAPI *create1_t)(int, IAudioStateMonitor **);
 typedef HRESULT (WINAPI *create_role_t)(int, int, IAudioStateMonitor **);
 typedef HRESULT (WINAPI *create_id_t)(int, const WCHAR *, IAudioStateMonitor **);
 
+static volatile LONG asm_veh_armed;
+static volatile DWORD asm_veh_code;
+static jmp_buf asm_veh_jb;
+
+static LONG CALLBACK asm_veh(EXCEPTION_POINTERS *ep)
+{
+    if (!asm_veh_armed) return EXCEPTION_CONTINUE_SEARCH;
+    asm_veh_armed = 0;
+    asm_veh_code = ep->ExceptionRecord->ExceptionCode;
+    longjmp(asm_veh_jb, 1);
+}
+
+#define CHECK_AV(stmt) do { \
+    asm_veh_code = 0; \
+    if (setjmp(asm_veh_jb) == 0) { \
+        asm_veh_armed = 1; \
+        (void)(stmt); \
+        asm_veh_armed = 0; \
+        CHECK(0); \
+    } else { \
+        CHECK(asm_veh_code == EXCEPTION_ACCESS_VIOLATION); \
+    } \
+} while (0)
+
 static void test_audio_state_monitor(void)
 {
     HMODULE mc = LoadLibraryA("windows.media.mediacontrol.dll");
     CHECK(mc != NULL);
     if (!mc) return;
+    PVOID veh = AddVectoredExceptionHandler(1, asm_veh);
     static const char *const kind[2] = { "Render", "Capture" };
     for (int k = 0; k < 2; k++) {
         char name[96];
@@ -297,22 +323,28 @@ static void test_audio_state_monitor(void)
         CHECK(c0 && c1 && cr && ci);
         if (!(c0 && c1 && cr && ci)) continue;
         IAudioStateMonitor *m = NULL;
-        CHECK(c0(NULL) == E_POINTER);
+        /* Win11 26100 (35f4c9fac): NULL out raises AV; any category/role and NULL device_id succeed; L"" -> E_OUTOFMEMORY. */
+        CHECK_AV(c0(NULL));
         CHECK(c0(&m) == S_OK); check_monitor(m);
         m = NULL;
         CHECK(c1(6 /* AudioCategory_GameEffects */, &m) == S_OK); check_monitor(m);
-        m = (IAudioStateMonitor *)1;
-        CHECK(c1(15, &m) == E_INVALIDARG && m == NULL);
-        CHECK(c1(-1, &m) == E_INVALIDARG && c1(0, NULL) == E_POINTER);
+        m = NULL;
+        CHECK(c1(15, &m) == S_OK); check_monitor(m);
+        m = NULL;
+        CHECK(c1(-1, &m) == S_OK); check_monitor(m);
+        CHECK_AV(c1(0, NULL));
         m = NULL;
         CHECK(cr(7 /* GameMedia */, 2 /* eCommunications */, &m) == S_OK); check_monitor(m);
-        m = (IAudioStateMonitor *)1;
-        CHECK(cr(7, 3, &m) == E_INVALIDARG && m == NULL);
+        m = NULL;
+        CHECK(cr(7, 3, &m) == S_OK); check_monitor(m);
         m = NULL;
         CHECK(ci(0, L"{0.0.0.00000000}.{1038}", &m) == S_OK); check_monitor(m);
+        m = NULL;
+        CHECK(ci(0, NULL, &m) == S_OK); check_monitor(m);
         m = (IAudioStateMonitor *)1;
-        CHECK(ci(0, NULL, &m) == E_POINTER && m == NULL);
-        CHECK(ci(0, L"", &m) == E_INVALIDARG && ci(99, L"x", &m) == E_INVALIDARG);
+        CHECK(ci(0, L"", &m) == E_OUTOFMEMORY && m == NULL);
+        m = NULL;
+        CHECK(ci(99, L"x", &m) == S_OK); check_monitor(m);
 #ifdef __i386__
         unsigned eax = 0, a[3] = { 7, 1, (unsigned)(uintptr_t)&m };
         CHECK(drift((const void *)cr, a, 3, 0, &eax) == 0 && eax == S_OK);
@@ -322,6 +354,7 @@ static void test_audio_state_monitor(void)
         if (eax == S_OK && m) m->lpVtbl->Release(m);
 #endif
     }
+    if (veh) RemoveVectoredExceptionHandler(veh);
 }
 
 /* ------------------------------------------------------------------ 3. CRT port I/O, __get_app_type */

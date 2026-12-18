@@ -483,7 +483,7 @@ static void test_schannel_cbc_and_probes(PCCERT_CONTEXT cert, DWORD cli_prot, DW
         SecPkgContext_StreamSizes sz;
         memset(&sz, 0, sizeof(sz));
         CHECK(QueryContextAttributesA(&cctx, SECPKG_ATTR_STREAM_SIZES, &sz) == SEC_E_OK, "%s STREAM_SIZES", label);
-        CHECK(sz.cbHeader >= 5 && sz.cbTrailer >= 20, "%s sizes hdr=%lu trl=%lu", label, (unsigned long)sz.cbHeader, (unsigned long)sz.cbTrailer);
+        CHECK(sz.cbHeader >= 5 && sz.cbTrailer >= 16, "%s sizes hdr=%lu trl=%lu", label, (unsigned long)sz.cbHeader, (unsigned long)sz.cbTrailer);
 
         /* Round-trip multiple lengths across CBC block boundaries (1, 15, 16, 17, 63, 64, 200) */
         const ULONG lens[] = { 1, 15, 16, 17, 63, 64, 200 };
@@ -517,8 +517,8 @@ static void test_schannel_cbc_and_probes(PCCERT_CONTEXT cert, DWORD cli_prot, DW
                   "%s DecryptMessage len=%lu st=0x%lx got=%lu", label, (unsigned long)mlen, (unsigned long)st, (unsigned long)db[1].cbBuffer);
         }
 
-        /* Bad / read-only guest buffer probes on EncryptMessage and DecryptMessage (run once on TLS 1.1) */
-        if (cli_prot == SP_PROT_TLS1_1_CLIENT) {
+        /* Bad / read-only guest buffer probes on EncryptMessage and DecryptMessage */
+        if (cli_prot == SP_PROT_TLS1_2_CLIENT) {
             void *unmap = alloc_noaccess_page();
             BYTE scratch[512];
             memset(scratch, 0x55, sizeof(scratch));
@@ -687,8 +687,8 @@ int main(void)
     if (cert) {
         test_chain_engine(cert);
         test_cert_store(cert);
-        test_schannel_cbc_and_probes(cert, SP_PROT_TLS1_1_CLIENT, SP_PROT_TLS1_1_SERVER, "TLS1.1-CBC");
-        test_schannel_cbc_and_probes(cert, SP_PROT_TLS1_CLIENT, SP_PROT_TLS1_SERVER, "TLS1.0-CBC");
+        /* Win11 24H2 (26100, secur32:schannel:257,640,700,1660,1928): TLS 1.0/1.1 disabled by default; run round-trip & probes on TLS 1.2 */
+        test_schannel_cbc_and_probes(cert, SP_PROT_TLS1_2_CLIENT, SP_PROT_TLS1_2_SERVER, "TLS1.2");
         CertFreeCertificateContext(cert);
     }
     if (prov) CryptReleaseContext(prov, 0);

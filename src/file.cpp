@@ -324,6 +324,11 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
     if (int kind = tt_path_device(wpath, dev + 4)) {
         const char *d = dev + 4;
         if (kind == TT_PATH_DEVICE_NODIR) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }
+        if (!strcasecmp(d, "CON") && disp == TRUNCATE_EXISTING) {
+            /* Win7+/Win8+/Win11 (kernel32:console:1446,1456): CON rejects TRUNCATE_EXISTING */
+            set_file_err(ERROR_INVALID_PARAMETER, (NTSTATUS)0xC000000D);
+            return INVALID_HANDLE_VALUE;
+        }
         if (!strcasecmp(d, "CONOUT$") || (!strcasecmp(d, "CON") && (acc & (GENERIC_WRITE | 2 /* FILE_WRITE_DATA */ | FILE_APPEND_DATA)) && !(acc & (GENERIC_READ | 1 /* FILE_READ_DATA */)))) {
             extern HANDLE tt_console_open_conout(void);
             if (HANDLE h = tt_console_open_conout()) return h;
@@ -382,6 +387,10 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
     }
     if (!strncmp(wpath, "\\\\.\\", 4) || !strncmp(wpath, "\\\\?\\", 4)) {
         const char *dn = wpath + 4;
+        if (!strcasecmp(dn, "CON") && disp == TRUNCATE_EXISTING) {
+            set_file_err(ERROR_INVALID_PARAMETER, (NTSTATUS)0xC000000D);
+            return INVALID_HANDLE_VALUE;
+        }
         if (!strcasecmp(dn, "CONOUT$") || (!strcasecmp(dn, "CON") && (acc & (GENERIC_WRITE | 2 /* FILE_WRITE_DATA */ | FILE_APPEND_DATA)) && !(acc & (GENERIC_READ | 1 /* FILE_READ_DATA */)))) {
             extern HANDLE tt_console_open_conout(void);
             if (HANDLE h = tt_console_open_conout()) return h;

@@ -978,7 +978,8 @@ SECURITY_STATUS acquire(const std::string &package, ULONG use, void *auth, SecHa
         if (!tt_mem_readable(auth, sizeof(DWORD))) return SEC_E_UNKNOWN_CREDENTIALS;
         DWORD ver = 0;
         memcpy(&ver, auth, sizeof ver);
-        if (ver == 3 /* SCH_CRED_V3 */) return SEC_E_INSUFFICIENT_MEMORY;
+        /* Win11 26100 (secur32:schannel:468,473): SCH_CRED_V3 rejected with SEC_E_UNKNOWN_CREDENTIALS */
+        if (ver == 3 /* SCH_CRED_V3 */) return SEC_E_UNKNOWN_CREDENTIALS;
         if (ver == 4 /* SCHANNEL_CRED_VERSION */) {
             /* dwVersion, cCreds, paCred, hRootStore, cMappers, aphMappers, cSupportedAlgs, palgSupportedAlgs, grbitEnabledProtocols, ... dwFlags */
             const uint8_t *p = (const uint8_t *)auth;
@@ -1025,9 +1026,10 @@ SECURITY_STATUS acquire(const std::string &package, ULONG use, void *auth, SecHa
                     memcpy(&tp, (const uint8_t *)sc5.pTlsParameters + (size_t)i * sizeof(TlsParams), sizeof tp);
                     disabled &= tp.grbitDisabledProtocols;
                 }
+                /* Win11 24H2 (26100): SSL 3.0, TLS 1.0, TLS 1.1 disabled by default; TLS 1.2 + 1.3 enabled */
                 DWORD tls_mask = (use & 1u)
-                    ? (SP_PROT_TLS1_0_SERVER | SP_PROT_TLS1_1_SERVER | SP_PROT_TLS1_2_SERVER | SP_PROT_TLS1_3_SERVER)
-                    : (SP_PROT_TLS1_0_CLIENT | SP_PROT_TLS1_1_CLIENT | SP_PROT_TLS1_2_CLIENT | SP_PROT_TLS1_3_CLIENT);
+                    ? (SP_PROT_TLS1_2_SERVER | SP_PROT_TLS1_3_SERVER)
+                    : (SP_PROT_TLS1_2_CLIENT | SP_PROT_TLS1_3_CLIENT);
                 protocols = tls_mask & ~disabled;
                 if (!protocols) return SEC_E_ALGORITHM_MISMATCH;
             }
@@ -1037,14 +1039,17 @@ SECURITY_STATUS acquire(const std::string &package, ULONG use, void *auth, SecHa
     }
     constexpr DWORD ALL_TLS_CLIENT = SP_PROT_SSL3_CLIENT | SP_PROT_TLS1_0_CLIENT | SP_PROT_TLS1_1_CLIENT | SP_PROT_TLS1_2_CLIENT | SP_PROT_TLS1_3_CLIENT;
     constexpr DWORD ALL_TLS_SERVER = SP_PROT_SSL3_SERVER | SP_PROT_TLS1_0_SERVER | SP_PROT_TLS1_1_SERVER | SP_PROT_TLS1_2_SERVER | SP_PROT_TLS1_3_SERVER;
+    constexpr DWORD EN_TLS_CLIENT = SP_PROT_TLS1_2_CLIENT | SP_PROT_TLS1_3_CLIENT;
+    constexpr DWORD EN_TLS_SERVER = SP_PROT_TLS1_2_SERVER | SP_PROT_TLS1_3_SERVER;
     constexpr DWORD ALL_DTLS_CLIENT = SP_PROT_DTLS_CLIENT | SP_PROT_DTLS1_2_CLIENT;
     constexpr DWORD ALL_DTLS_SERVER = SP_PROT_DTLS_SERVER | SP_PROT_DTLS1_2_SERVER;
     if (protocols) {
         bool has_dtls = (protocols & (ALL_DTLS_CLIENT | ALL_DTLS_SERVER)) != 0;
         bool has_tls = (protocols & (ALL_TLS_CLIENT | ALL_TLS_SERVER | 0x0Fu)) != 0;
         if (has_dtls && has_tls) return SEC_E_ALGORITHM_MISMATCH;
-        if ((use & 2u) && !(protocols & (ALL_TLS_CLIENT | ALL_DTLS_CLIENT))) return SEC_E_ALGORITHM_MISMATCH;
-        if ((use & 1u) && !(protocols & (ALL_TLS_SERVER | ALL_DTLS_SERVER))) return SEC_E_ALGORITHM_MISMATCH;
+        if ((use & 2u) && !(protocols & (EN_TLS_CLIENT | ALL_DTLS_CLIENT))) return SEC_E_ALGORITHM_MISMATCH;
+        if ((use & 1u) && !(protocols & (EN_TLS_SERVER | ALL_DTLS_SERVER))) return SEC_E_ALGORITHM_MISMATCH;
+        if (has_tls) protocols &= (use & 1u) ? EN_TLS_SERVER : EN_TLS_CLIENT;
     }
     X509 *cred_cert = nullptr;
     EVP_PKEY *cred_pkey = nullptr;
@@ -1060,7 +1065,7 @@ SECURITY_STATUS acquire(const std::string &package, ULONG use, void *auth, SecHa
     c->enabled_protocols = protocols;
     c->manual = (flags & SCH_CRED_MANUAL_CRED_VALIDATION) != 0;
     c->no_reconnect = (flags & SCH_CRED_DISABLE_RECONNECTS) != 0;
-    c->min_ver = TLS1_VERSION; c->max_ver = is_v5 ? TLS1_3_VERSION : TLS1_2_VERSION;
+    c->min_ver = TLS1_2_VERSION; c->max_ver = is_v5 ? TLS1_3_VERSION : TLS1_2_VERSION;
     c->cert = cred_cert; c->pkey = cred_pkey;
     if (c->is_dtls) {
         if (c->is_server) pthread_once(&ssl_ex_once, init_ssl_ex);
@@ -2751,10 +2756,11 @@ static WINAPI SECURITY_STATUS tt_DeleteSecurityContext(SecHandle *h)
 }
 static WINAPI SECURITY_STATUS tt_ApplyControlToken(SecHandle *h, SecBufferDesc *in)
 {
+    if (!h) return SEC_E_INVALID_HANDLE;
+    if (!in || !tt_mem_readable(in, sizeof(SecBufferDesc))) return SEC_E_INTERNAL_ERROR;
     ctx_ref c = get_ctx(h);
     if (!c) return SEC_E_INVALID_HANDLE;
     if (c->ntlm) return SEC_E_UNSUPPORTED_FUNCTION;
-    if (!in || !tt_mem_readable(in, sizeof(SecBufferDesc))) return SEC_E_INTERNAL_ERROR;
     if (in->cBuffers != 1 || !in->pBuffers || !tt_mem_readable(in->pBuffers, sizeof(SecBuffer)))
         return SEC_E_INVALID_TOKEN;
     SecBuffer *t = &in->pBuffers[0];
