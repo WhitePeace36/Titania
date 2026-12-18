@@ -831,7 +831,7 @@ std::string read_from(int fd, off_t off)
 void prune_volatile(Key *k)
 {
     for (auto it = k->children.begin(); it != k->children.end();) {
-        if (it->second->vol) { destroy_children(it->second); delete it->second; it = k->children.erase(it); }
+        if (it->second->vol) { Key *c = it->second; it = k->children.erase(it); destroy_children(c); delete c; }
         else { prune_volatile(it->second); ++it; }
     }
 }
@@ -2753,7 +2753,7 @@ void drop_closed(Key *tree)
     if (test_hooks()) return;
     for (const char *n : { "security", "sam" }) {
         auto it = tree->children.find(u16(n, n + strlen(n)));
-        if (it != tree->children.end()) { destroy(it->second); tree->children.erase(it); }
+        if (it != tree->children.end()) { Key *c = it->second; tree->children.erase(it); destroy(c); }
     }
 }
 /* ---- access checks ---------------------------------------------------------------------------

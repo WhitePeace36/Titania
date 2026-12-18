@@ -3549,3 +3549,10 @@ src/shell_ext.cpp         ^(shfileop|p3_shell32_444|wave_1146_sweep95_re_comctl_
 src/ole32_comcat.cpp      ^(com_conformance_586|ole_wave1_573|p3_com_450|wave_1146_sweep95_re_comctl_uia_ktm_ole)\b
 src/ole32_ext.cpp         ^(p3_com_450|ole_wave1_573|wave_1146_sweep95_re_comctl_uia_ktm_ole)\b
 src/oleaut32.cpp          ^(oleaut32|p3_com_oleaut_451|wave_1058_audit35_com_oleaut|wave_1146_sweep95_re_comctl_uia_ktm_ole)\b
+# wave_1142: Live ASan bug-hunt fixes (wldap32, registry, kernel32 lstr_scan, SEH unwind)
+tests/wave_1142_asan_bughunt.c ^wave_1142_asan_bughunt\b
+src/wldap32.cpp           ^(wldap32|wave_1142_asan_bughunt)\b
+src/registry.cpp          ^(registry|wave_1142_asan_bughunt)\b
+src/kernel32.cpp          ^(kernelext|wave_1142_asan_bughunt)\b
+src/seh.cpp               ^(seh|hostfault|wave_1142_asan_bughunt)\b
+src/seh_host_unwind.cpp   ^(hostfault|seh|wave_1142_asan_bughunt)\b

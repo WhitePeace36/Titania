@@ -4006,9 +4006,9 @@ static CDECL ULONG tt_ldap_result(LDAP_ *ld, ULONG msgid, ULONG all, LDAP_TIMEVA
 
 static CDECL ULONG tt_ldap_msgfree(LDAPMessage_ *res)
 {
-    if (!res) return LDAP_SUCCESS;
+    if (!res || !track_take(g_allocs.msgs, res)) return LDAP_SUCCESS;
     ULONG t = probe_read(res, sizeof(*res)) ? res->lm_msgtype : LDAP_SUCCESS;
-    if (!free_ldap_msg_chain_tracked(res)) return LDAP_SUCCESS;
+    free_ldap_msg_chain_untracked(res);
     return t;
 }
 

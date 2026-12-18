@@ -790,10 +790,12 @@ static inline bool lstr_peek(const char *p, char *c) { return tt_peek_u8(p, (uin
 static inline bool lstr_peek(const WCHAR *p, WCHAR *c) { return tt_peek_u16(p, (uint16_t *)c); }
 /* libc's strnlen behind an ms_abi call: it is a SysV function, and a WINAPI function that calls one directly saves
  * xmm6-15 on every call, also for the short strings that never get there */
+#if defined(__SSE2__) && !defined(__SANITIZE_ADDRESS__)
 #ifdef __x86_64__
 static __attribute__((ms_abi, noinline)) size_t lstr_strnlen(const char *p, size_t n) { return strnlen(p, n); }
 #else
 static __attribute__((noinline)) size_t lstr_strnlen(const char *p, size_t n) { return strnlen(p, n); }
+#endif
 #endif
 /* the characters before a NUL in p[0..room), all in one readable page: two vectors inline (short strings, most of
  * them), then libc's scan for bytes and, as it has none for 16-bit units, four vectors a step for those.
@@ -801,7 +803,7 @@ static __attribute__((noinline)) size_t lstr_strnlen(const char *p, size_t n) { 
 template <typename C> static inline __attribute__((always_inline)) size_t lstr_scan(const C *p, size_t room)
 {
     size_t n = 0;
-#ifdef __SSE2__
+#if defined(__SSE2__) && !defined(__SANITIZE_ADDRESS__)
     enum : size_t { V = 16 / sizeof(C) };   /* characters in a vector */
     const __m128i z = _mm_setzero_si128();
     auto nul = [&](size_t i) {

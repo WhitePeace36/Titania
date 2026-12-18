@@ -1338,8 +1338,43 @@ void veh_call_stack::leave(uintptr_t sp, bool pushed, veh *head, veh *v, uint64_
     }
     veh_drop_ref(head, v, id);
 }
+extern "C" __attribute__((weak)) void __asan_unpoison_memory_region(const volatile void *addr, size_t size);
+static void asan_unpoison_left_stack(uintptr_t sp)
+{
+    if (!__asan_unpoison_memory_region) return;
+    uint8_t *teb = tt_teb();
+    uintptr_t slo = 0, shi = 0, nlo = 0, nhi = 0;
+    bool has_sys = tt_syscall_stack_bounds(&slo, &shi);
+    bool has_ntb = tt_ntb_stack_bounds(&nlo, &nhi);
+    if (has_sys && sp >= slo && sp <= shi) {
+        if (sp > slo) __asan_unpoison_memory_region((const void *)slo, sp - slo);
+        return;
+    }
+    if (has_ntb && sp >= nlo && sp <= nhi) {
+        if (sp > nlo) __asan_unpoison_memory_region((const void *)nlo, sp - nlo);
+        return;
+    }
+    stack_t ss = {};
+    uintptr_t alo = 0, ahi = 0;
+    if (sigaltstack(NULL, &ss) == 0 && ss.ss_sp && ss.ss_size) {
+        alo = (uintptr_t)ss.ss_sp; ahi = alo + ss.ss_size;
+        if (sp >= alo && sp <= ahi) {
+            if (sp > alo) __asan_unpoison_memory_region((const void *)alo, sp - alo);
+            return;
+        }
+    }
+    if (teb) {
+        uintptr_t lo = *(uintptr_t *)(teb + TEB_StackLimit), hi = *(uintptr_t *)(teb + TEB_StackBase);
+        if (lo && hi && sp > lo && sp <= hi)
+            __asan_unpoison_memory_region((const void *)lo, sp - lo);
+    }
+    if (has_sys && shi > slo) __asan_unpoison_memory_region((const void *)slo, shi - slo);
+    if (has_ntb && nhi > nlo) __asan_unpoison_memory_region((const void *)nlo, nhi - nlo);
+    if (ahi > alo) __asan_unpoison_memory_region((const void *)alo, ahi - alo);
+}
 extern "C" void tt_seh_frames_left(uintptr_t sp)
 {
+    asan_unpoison_left_stack(sp);
     tt_ntb_frames_left(sp);
     unwind_locks_drop(sp);
     tt_unix_call_unwind(sp, frame_left);

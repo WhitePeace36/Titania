@@ -101,6 +101,16 @@ bool run_cfa(reader r, uint64_t loc, uint64_t target, uint64_t code_align, int64
 
 /* where the frame running at pc (rsp, rbp its registers there, cfa its canonical frame address) keeps the caller's
  * xmm6-xmm15: read into c. false: tables this reader cannot follow. No FDE: nothing saved that is known. */
+#if defined(__SANITIZE_ADDRESS__)
+/* DWARF unwind reads spilled XMM slots directly from caller stack frames (may overlap ASan stack redzones). */
+static __attribute__((noinline, no_sanitize_address)) void unwind_copy_raw(void *d, const void *s, size_t n)
+{
+    uint8_t *dp = (uint8_t *)d;
+    const volatile uint8_t *sp = (const volatile uint8_t *)s;
+    for (size_t i = 0; i < n; i++) dp[i] = sp[i];
+}
+#endif
+
 bool restore_xmm(uint64_t pc, uint64_t rsp, uint64_t rbp, uint64_t cfa, CONTEXT *c)
 {
     dwarf_eh_bases bases = {};
@@ -144,7 +154,11 @@ bool restore_xmm(uint64_t pc, uint64_t rsp, uint64_t rbp, uint64_t cfa, CONTEXT 
         const xmm_rule &x = cur.r[i];
         if (x.at == AT_NONE) continue;
         uint64_t base = x.at == AT_RSP ? rsp : x.at == AT_RBP ? rbp : cfa;
+#if defined(__SANITIZE_ADDRESS__)
+        unwind_copy_raw(&c->FltSave.XmmRegisters[6 + i], (const void *)(base + (uint64_t)x.off), sizeof(M128A));
+#else
         memcpy(&c->FltSave.XmmRegisters[6 + i], (const void *)(base + (uint64_t)x.off), sizeof(M128A));
+#endif
     }
     return true;
 }
