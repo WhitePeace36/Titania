@@ -32,7 +32,7 @@ struct trackbar {
     LONG lo = 0, hi = 100, pos = 0, line = 1, page = 20, sel_lo = 0, sel_hi = 0;
     UINT freq = 1, thumb_len = 0;
     std::vector<DWORD> tics;
-    bool user_page = false, dragging = false, focused = false, unicode = true;
+    bool user_page = false, dragging = false, focused = false, unicode = true, sel_valid = false;
     int paging = 0;   /* -1/1 while a click pages towards the pointer */
     int tip_side = 0;
     RECT channel = {}, thumb = {};
@@ -101,6 +101,8 @@ void init_thumb(trackbar *t)
 void redraw(trackbar *t) { update_thumb(t); invalidate(t->hwnd); }
 /* max first, then min: with an inverted range (lo > hi) Windows leaves the thumb at lo */
 void clamp(trackbar *t) { if (t->pos > t->hi) t->pos = t->hi; if (t->pos < t->lo) t->pos = t->lo; }
+void clamp_sel_lo(trackbar *t) { if (t->sel_valid && (tb_style(t) & TBS_ENABLESELRANGE) && t->sel_lo < t->lo) t->sel_lo = t->lo; }
+void clamp_sel_hi(trackbar *t) { if (t->sel_valid && (tb_style(t) & TBS_ENABLESELRANGE) && t->sel_hi > t->hi) t->sel_hi = t->hi; }
 
 LONG place_to_pos(trackbar *t, int place)
 {
@@ -320,14 +322,14 @@ LRESULT WINAPI trackbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0400 + 6: {   /* TBM_SETRANGE: signed 16-bit limits */
         LONG lo = (short)UI_LOWORD(lp), hi = (short)UI_HIWORD(lp);
         bool ch = lo != t->lo || hi != t->hi;
-        t->lo = lo; t->hi = hi; clamp(t); update_page(t);
+        t->lo = lo; t->hi = hi; clamp(t); clamp_sel_lo(t); clamp_sel_hi(t); update_page(t);
         if (ch && (tb_style(t) & TBS_AUTOTICKS)) recalc_tics(t);
         if (wp) { update_thumb(t); invalidate(h); }
         return 0;
     }
     case 0x0400 + 7: {   /* TBM_SETRANGEMIN */
         bool ch = t->lo != (LONG)lp;
-        t->lo = (LONG)lp; clamp(t);   /* above the max too: 165 in 103..50 rests at 103 (Win11 26100) */
+        t->lo = (LONG)lp; clamp(t); clamp_sel_lo(t);   /* above the max too: 165 in 103..50 rests at 103 (Win11 26100) */
         update_page(t);
         if (ch && (tb_style(t) & TBS_AUTOTICKS)) recalc_tics(t);
         if (wp) { update_thumb(t); invalidate(h); }
@@ -337,6 +339,7 @@ LRESULT WINAPI trackbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         bool ch = t->hi != (LONG)lp;
         LONG right = std::max((LONG)lp, t->lo);
         t->hi = (LONG)lp; if (t->pos > right) t->pos = right;
+        clamp_sel_hi(t);
         update_page(t);
         if (ch && (tb_style(t) & TBS_AUTOTICKS)) recalc_tics(t);
         if (wp) { update_thumb(t); invalidate(h); }
@@ -344,17 +347,18 @@ LRESULT WINAPI trackbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x0400 + 9: t->tics.clear(); if (wp) invalidate(h); return 0;   /* TBM_CLEARTICS */
     case 0x0400 + 10:   /* TBM_SETSEL */
-        if (!(tb_style(t) & TBS_ENABLESELRANGE)) { t->sel_lo = t->sel_hi = 0; return 0; }
+        if (!(tb_style(t) & TBS_ENABLESELRANGE)) { t->sel_lo = t->sel_hi = 0; t->sel_valid = false; return 0; }
         t->sel_lo = std::max((LONG)(short)UI_LOWORD(lp), t->lo); t->sel_hi = std::min((LONG)(short)UI_HIWORD(lp), t->hi);
+        t->sel_valid = true;
         if (wp) invalidate(h);
         return 0;
     case 0x0400 + 11:   /* TBM_SETSELSTART */
         if (!(tb_style(t) & TBS_ENABLESELRANGE)) { t->sel_lo = 0; return 0; }
-        t->sel_lo = std::max((LONG)lp, t->lo); if (wp) invalidate(h);
+        t->sel_lo = std::max((LONG)lp, t->lo); t->sel_valid = true; if (wp) invalidate(h);
         return 0;
     case 0x0400 + 12:   /* TBM_SETSELEND */
         if (!(tb_style(t) & TBS_ENABLESELRANGE)) { t->sel_hi = 0; return 0; }
-        t->sel_hi = std::min((LONG)lp, t->hi); if (wp) invalidate(h);
+        t->sel_hi = std::min((LONG)lp, t->hi); t->sel_valid = true; if (wp) invalidate(h);
         return 0;
     case 0x0400 + 14: return t->tics.empty() ? 0 : (LRESULT)t->tics.data();   /* TBM_GETPTICS */
     case 0x0400 + 15: {   /* TBM_GETTICPOS: client coordinate of a tic */
@@ -365,7 +369,7 @@ LRESULT WINAPI trackbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0400 + 16: return (tb_style(t) & TBS_NOTICKS) ? 0 : (LRESULT)t->tics.size() + 2;   /* TBM_GETNUMTICS: with both ends */
     case 0x0400 + 17: return t->sel_lo;   /* TBM_GETSELSTART */
     case 0x0400 + 18: return t->sel_hi;   /* TBM_GETSELEND */
-    case 0x0400 + 19: t->sel_lo = t->sel_hi = 0; if (wp) invalidate(h); return 0;   /* TBM_CLEARSEL */
+    case 0x0400 + 19: t->sel_lo = t->sel_hi = 0; t->sel_valid = false; if (wp) invalidate(h); return 0;   /* TBM_CLEARSEL */
     case 0x0400 + 20:   /* TBM_SETTICFREQ */
         if (tb_style(t) & TBS_AUTOTICKS) { t->freq = (WORD)wp; recalc_tics(t); }
         redraw(t);

@@ -66,6 +66,27 @@ struct tabctl {
 };
 
 DWORD tc_style(tabctl *t) { return style_of(t->hwnd); }
+HANDLE tab_font(tabctl *t)
+{
+    if (t->font) return t->font;
+    UI("gdi32", GetStockObject, HANDLE (WINAPI *)(int));
+    return GetStockObject_(13 /* SYSTEM_FONT */);
+}
+int default_tab_h(tabctl *t)
+{
+    DWORD st = tc_style(t);
+    window_dc d(t->hwnd, false);
+    gdi g(d.dc);
+    HANDLE of = d.dc ? g.select(tab_font(t)) : nullptr;
+    UI("gdi32", GetTextMetricsW, BOOL (WINAPI *)(HDC, TEXTMETRICW_ *));
+    TEXTMETRICW_ tm = {};
+    if (d.dc) GetTextMetricsW_(d.dc, &tm);
+    if (d.dc) g.select(of);
+    if (tm.tmHeight <= 0) tm.tmHeight = 16;
+    SIZE icon = il_size(t->il);
+    int ih = tm.tmHeight > icon.cy ? tm.tmHeight + 2 : icon.cy;
+    return ih + ((st & TCS_BUTTONS) ? 2 : 1) * t->vpad;
+}
 LRESULT tc_notify(tabctl *t, int code) { NMHDR_ nm = {}; return notify(t->hwnd, &nm, (UINT)code); }
 void redraw(tabctl *t) { if (t->redraw) invalidate(t->hwnd); }
 
@@ -87,9 +108,10 @@ RECT item_rect(tabctl *t, int i)
     DWORD st = tc_style(t);
     RECT r = t->items[(size_t)i].rect;
     int row = r.top;
+    int yoff = (st & TCS_BUTTONS) ? 0 : SELECTED_TAB_OFFSET;
     int step = t->tab_h - ((st & TCS_BUTTONS) ? 0 : 2) + ((st & TCS_BUTTONS) ? BUTTON_SPACINGY : 0);
-    if (st & TCS_BOTTOM) { r.bottom = c.bottom - row * step; r.top = r.bottom - t->tab_h; }
-    else { r.top = c.top + row * step; r.bottom = r.top + t->tab_h; }
+    if (st & TCS_BOTTOM) { r.bottom = c.bottom - yoff - row * step; r.top = r.bottom - t->tab_h; }
+    else { r.top = c.top + yoff + row * step; r.bottom = r.top + t->tab_h; }
     int shift = (!t->items.empty() && t->leftmost < (int)t->items.size()) ? t->items[(size_t)t->leftmost].rect.left : 0;
     r.left -= shift; r.right -= shift;
     r.left += SELECTED_TAB_OFFSET; r.right += SELECTED_TAB_OFFSET;
@@ -101,7 +123,7 @@ void set_bounds(tabctl *t)
     RECT c; client_rect(t->hwnd, &c);
     window_dc d(t->hwnd, false);
     gdi g(d.dc);
-    HANDLE of = d.dc ? g.select(t->font ? t->font : default_font()) : nullptr;
+    HANDLE of = d.dc ? g.select(tab_font(t)) : nullptr;
     UI("gdi32", GetTextMetricsW, BOOL (WINAPI *)(HDC, TEXTMETRICW_ *));
     UI("gdi32", GetDeviceCaps, int (WINAPI *)(HDC, int));
     TEXTMETRICW_ tm = {};
@@ -112,7 +134,7 @@ void set_bounds(tabctl *t)
     if (!t->width_set) t->tab_w = dpi;
     int min_default = tm.tmAveCharWidth * MIN_CHAR_LENGTH + DEFAULT_PADDING_X * 2;
     SIZE icon = il_size(t->il);
-    if (!t->height_set) {
+    if (!t->height_set && !t->items.empty()) {
         int ih = tm.tmHeight > icon.cy ? tm.tmHeight + 2 : icon.cy;
         t->tab_h = ih + ((st & TCS_BUTTONS) ? 2 : 1) * t->vpad;
     }
@@ -294,7 +316,7 @@ void paint_tab(tabctl *t, HDC dc, int i)
         c.left += s.cx + ((st & TCS_FIXEDWIDTH) ? 4 : t->hpad);
     }
     if (it.has_text) {
-        HANDLE of = g.select(t->font ? t->font : default_font());
+        HANDLE of = g.select(tab_font(t));
         g.mode(1);
         g.fg(syscolor((it.state & TCIS_HIGHLIGHTED) ? COLOR_HIGHLIGHT : enabled(t->hwnd) ? COLOR_BTNTEXT : COLOR_GRAYTEXT));
         UINT f = 0x20 | 0x4 | ((st & TCS_FIXEDWIDTH) && !(st & TCS_FORCELABELLEFT) ? 1 : (st & TCS_FIXEDWIDTH) ? 0 : 1);   /* DT_SINGLELINE | DT_VCENTER, centred */
@@ -504,7 +526,12 @@ LRESULT WINAPI tab_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x1309: t->items.clear(); t->sel = t->focus = -1; t->leftmost = 0; set_bounds(t); tip_sync(t); redraw(t); return TRUE;   /* TCM_DELETEALLITEMS */
     case 0x130A: {   /* TCM_GETITEMRECT */
         int i = (int)wp;
-        if (i < 0 || i >= (int)t->items.size() || !lp) return FALSE;
+        if (!lp || !tt_mem_writable((void *)lp, sizeof(RECT))) return FALSE;
+        if (i < 0 || i >= (int)t->items.size()) {
+            int h_eff = t->tab_h > 0 ? t->tab_h : default_tab_h(t);
+            *(RECT *)lp = { 0, 0, 0, h_eff };
+            return FALSE;
+        }
         *(RECT *)lp = item_rect(t, i);
         return TRUE;
     }
@@ -584,7 +611,7 @@ LRESULT WINAPI tab_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x1330: set_cur_focus(t, (int)wp); return 0;   /* TCM_SETCURFOCUS */
     case 0x1331: {   /* TCM_SETMINTABWIDTH: the old width */
         int o = t->min_w;
-        if (o < 0) { window_dc d(h, false); gdi g(d.dc); HANDLE of = g.select(t->font ? t->font : default_font());
+        if (o < 0) { window_dc d(h, false); gdi g(d.dc); HANDLE of = g.select(tab_font(t));
                      UI("gdi32", GetTextMetricsW, BOOL (WINAPI *)(HDC, TEXTMETRICW_ *)); TEXTMETRICW_ tm = {}; GetTextMetricsW_(d.dc, &tm); g.select(of);
                      o = tm.tmAveCharWidth * MIN_CHAR_LENGTH + t->hpad * 2; }
         t->min_w = (int)lp;

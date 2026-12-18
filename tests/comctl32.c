@@ -2006,7 +2006,7 @@ static void test_tab(void)
     /* item rectangles: left to right, from the selected-tab offset, sized by the text */
     RECT r0, r1, r2;
     CHECK(SendMessageW(tab, TCM_GETITEMRECT, 0, (LPARAM)&r0) && SendMessageW(tab, TCM_GETITEMRECT, 1, (LPARAM)&r1) && SendMessageW(tab, TCM_GETITEMRECT, 2, (LPARAM)&r2));
-    CHECK(r0.left == 2 && r1.left == r0.right && r2.left == r1.right && r2.right - r2.left > r0.right - r0.left && r0.top == 0 && r0.bottom > 10);
+    CHECK(r0.left == 2 && r1.left == r0.right && r2.left == r1.right && r2.right - r2.left > r0.right - r0.left && r0.top == 2 && r0.bottom > 10);
     CHECK(!SendMessageW(tab, TCM_GETITEMRECT, 3, (LPARAM)&r0));
     CHECK(SendMessageW(tab, TCM_GETROWCOUNT, 0, 0) == 1);
     /* hit-testing */

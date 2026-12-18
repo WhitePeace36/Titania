@@ -1077,7 +1077,12 @@ LRESULT WINAPI treeview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x1105: return (LRESULT)t->live.size();                                                     /* TVM_GETCOUNT */
     case 0x1106: return t->indent;                                                                   /* TVM_GETINDENT */
-    case 0x1107: t->indent = (int)wp < 3 ? 3 : (int)wp; changed(t); return 0;                        /* TVM_SETINDENT */
+    case 0x1107: {                                                                                    /* TVM_SETINDENT */
+        int min_ind = std::max<int>((int)il_size(t->il[0]).cx, 17);
+        t->indent = (int)wp < min_ind ? min_ind : (int)wp;
+        changed(t);
+        return 0;
+    }
     case 0x1108: return wp <= 2 ? (LRESULT)t->il[wp] : 0;                                            /* TVM_GETIMAGELIST */
     case 0x1109: { if (wp > 2) return 0; HANDLE o = t->il[wp]; t->il[wp] = (HANDLE)lp; changed(t); return (LRESULT)o; }   /* TVM_SETIMAGELIST */
     case 0x110A: {                                                                                    /* TVM_GETNEXTITEM */
@@ -1125,7 +1130,7 @@ LRESULT WINAPI treeview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x1112: return 0;                                                                           /* TVM_CREATEDRAGIMAGE */
     case 0x1113: {                                                                                    /* TVM_SORTCHILDREN */
         node *p = !lp || (void *)lp == TVI_ROOT_ ? &t->root : item_of(t, (void *)lp);
-        if (!p) return FALSE;
+        if (!p || p->kids.empty()) return FALSE;
         sort_kids(t, p, nullptr, 0, wp != 0);
         if (!t->dead) changed(t);
         return TRUE;
@@ -1135,7 +1140,7 @@ LRESULT WINAPI treeview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         const TVSORTCB_ *s = (const TVSORTCB_ *)lp;
         if (!s || !s->lpfnCompare) return FALSE;
         node *p = !s->hParent || s->hParent == TVI_ROOT_ ? &t->root : item_of(t, s->hParent);
-        if (!p) return FALSE;
+        if (!p || p->kids.empty()) return FALSE;
         sort_kids(t, p, s->lpfnCompare, s->lParam, wp != 0);
         if (!t->dead) changed(t);
         return TRUE;

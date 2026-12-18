@@ -3422,8 +3422,11 @@ src/fiber.cpp             ^(fiber|wave_1124_arc_ntcall_guest_stack_iat)\b
 src/process.cpp           ^(process|threads|wave_1124_arc_ntcall_guest_stack_iat)\b
 # wave_1130: MSVC Win11 26100 struct layout parity (TVITEM/TVINSERTSTRUCT, LVCOLUMN, DEVMODE)
 tests/wave_1130_msvc_struct_layout_parity.c ^wave_1130_msvc_struct_layout_parity\b
-src/treeview.cpp          ^(comctl32|comctl32_conf_602|wave_1130_msvc_struct_layout_parity)\b
-src/listview.cpp          ^(comctl32|comctl32_conf_602|wave_1130_msvc_struct_layout_parity)\b
+src/treeview.cpp          ^(comctl32|comctl32_conf_602|wave_1130_msvc_struct_layout_parity|wave_1135_sweep92_comctl_lv_tv)\b
+src/listview.cpp          ^(comctl32|comctl32_conf_602|wave_1130_msvc_struct_layout_parity|wave_1135_sweep92_comctl_lv_tv)\b
+src/tab.cpp               ^(comctl32|comctl32_conf_602|wave_1135_sweep92_comctl_lv_tv)\b
+src/trackbar.cpp          ^(comctl32|comctl32_conf_602|wave_1135_sweep92_comctl_lv_tv)\b
+tests/wave_1135_sweep92_comctl_lv_tv.c ^wave_1135_sweep92_comctl_lv_tv\b
 src/user32_display.cpp    ^(display|dpi|wave_1130_msvc_struct_layout_parity)\b
 src/user32_shell_legacy_ext.cpp ^(user32_shell_legacy_564|wave_1130_msvc_struct_layout_parity)\b
 # wave_1131: Pass #3 libFuzzer parser expansion + ASan/UBSan bug fixes
