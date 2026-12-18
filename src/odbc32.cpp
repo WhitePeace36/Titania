@@ -668,6 +668,13 @@ struct DescRecData {
     std::u16string name;
 };
 
+template <class Fn, class... Args>
+static auto odbc_call_drv(Fn fn, Args... args) -> decltype(fn(args...))
+{
+    tt::AppCall ac;
+    return fn(args...);
+}
+
 struct OdbcDriver {
     HMODULE mod = nullptr;
     SQLHANDLE drv_env = nullptr;
@@ -698,6 +705,17 @@ struct OdbcDriver {
     SQLRETURN (WINAPI *pSQLSetDescField)(SQLHDESC, SQLSMALLINT, SQLSMALLINT, SQLPOINTER, SQLINTEGER) = nullptr;
     SQLRETURN (WINAPI *pSQLFreeStmt)(SQLHSTMT, SQLUSMALLINT) = nullptr;
     SQLRETURN (WINAPI *pSQLDescribeCol)(SQLHSTMT, SQLUSMALLINT, SQLCHAR *, SQLSMALLINT, SQLSMALLINT *, SQLSMALLINT *, SQLULEN *, SQLSMALLINT *, SQLSMALLINT *) = nullptr;
+
+    ~OdbcDriver()
+    {
+        if (drv_dbc && pSQLFreeHandle) { odbc_call_drv(pSQLFreeHandle, SQL_HANDLE_DBC_, drv_dbc); drv_dbc = nullptr; }
+        if (drv_env && pSQLFreeHandle) { odbc_call_drv(pSQLFreeHandle, SQL_HANDLE_ENV_, drv_env); drv_env = nullptr; }
+        if (mod) {
+            auto pFree = reinterpret_cast<BOOL (WINAPI *)(HMODULE)>(tt_builtin_lookup("kernel32", "FreeLibrary"));
+            if (pFree) pFree(mod);
+            mod = nullptr;
+        }
+    }
 };
 
 struct PendingConnAttr {
@@ -707,19 +725,6 @@ struct PendingConnAttr {
     SQLINTEGER str_len = 0;
     bool is_buf = false;
 };
-
-static void odbc_driver_release(std::shared_ptr<OdbcDriver> &drv)
-{
-    if (!drv) return;
-    auto d = std::move(drv);
-    if (d->drv_dbc && d->pSQLFreeHandle) { d->pSQLFreeHandle(SQL_HANDLE_DBC_, d->drv_dbc); d->drv_dbc = nullptr; }
-    if (d->drv_env && d->pSQLFreeHandle) { d->pSQLFreeHandle(SQL_HANDLE_ENV_, d->drv_env); d->drv_env = nullptr; }
-    if (d->mod) {
-        auto pFree = reinterpret_cast<BOOL (WINAPI *)(HMODULE)>(tt_builtin_lookup("kernel32", "FreeLibrary"));
-        if (pFree) pFree(d->mod);
-        d->mod = nullptr;
-    }
-}
 
 static std::u16string resolve_driver_dll_path(const std::u16string &dsn, const std::u16string &drv_name_in)
 {
@@ -759,7 +764,6 @@ static std::shared_ptr<OdbcDriver> load_odbc_driver(const std::u16string &dll_pa
     if (dll_path.empty()) return nullptr;
     auto pLoad = reinterpret_cast<HMODULE (WINAPI *)(LPCWSTR)>(tt_builtin_lookup("kernel32", "LoadLibraryW"));
     auto pGpa = reinterpret_cast<void *(WINAPI *)(HMODULE, const char *)>(tt_builtin_lookup("kernel32", "GetProcAddress"));
-    auto pFree = reinterpret_cast<BOOL (WINAPI *)(HMODULE)>(tt_builtin_lookup("kernel32", "FreeLibrary"));
     if (!pLoad || !pGpa) return nullptr;
     HMODULE mod = pLoad(reinterpret_cast<LPCWSTR>(dll_path.c_str()));
     if (!mod) return nullptr;
@@ -795,25 +799,21 @@ static std::shared_ptr<OdbcDriver> load_odbc_driver(const std::u16string &dll_pa
     load_sym(drv->pSQLFreeStmt, "SQLFreeStmt");
     load_sym(drv->pSQLDescribeCol, "SQLDescribeCol");
     if (!drv->pSQLAllocHandle || !drv->pSQLFreeHandle) {
-        if (pFree) pFree(mod);
-        drv->mod = nullptr;
         return nullptr;
     }
-    if (drv->pSQLAllocHandle(SQL_HANDLE_ENV_, nullptr, &drv->drv_env) != SQL_SUCCESS_ || !drv->drv_env) {
-        odbc_driver_release(drv);
+    if (odbc_call_drv(drv->pSQLAllocHandle, SQL_HANDLE_ENV_, static_cast<SQLHANDLE>(nullptr), &drv->drv_env) != SQL_SUCCESS_ || !drv->drv_env) {
         return nullptr;
     }
     if (drv->pSQLSetEnvAttr) {
-        drv->pSQLSetEnvAttr(drv->drv_env, SQL_ATTR_ODBC_VERSION_, reinterpret_cast<SQLPOINTER>(static_cast<uintptr_t>(odbc_ver ? odbc_ver : 3)), 0);
+        odbc_call_drv(drv->pSQLSetEnvAttr, drv->drv_env, SQL_ATTR_ODBC_VERSION_, reinterpret_cast<SQLPOINTER>(static_cast<uintptr_t>(odbc_ver ? odbc_ver : 3)), static_cast<SQLINTEGER>(0));
     }
-    if (drv->pSQLAllocHandle(SQL_HANDLE_DBC_, drv->drv_env, &drv->drv_dbc) != SQL_SUCCESS_ || !drv->drv_dbc) {
-        odbc_driver_release(drv);
+    if (odbc_call_drv(drv->pSQLAllocHandle, SQL_HANDLE_DBC_, drv->drv_env, &drv->drv_dbc) != SQL_SUCCESS_ || !drv->drv_dbc) {
         return nullptr;
     }
     if (drv->pSQLGetInfo) {
         char ver[12] = {};
         SQLSMALLINT vlen = 0;
-        drv->pSQLGetInfo(drv->drv_dbc, 77 /* SQL_DRIVER_ODBC_VER */, ver, 12, &vlen);
+        odbc_call_drv(drv->pSQLGetInfo, drv->drv_dbc, static_cast<SQLUSMALLINT>(77 /* SQL_DRIVER_ODBC_VER */), static_cast<SQLPOINTER>(ver), static_cast<SQLSMALLINT>(12), &vlen);
     }
     return drv;
 }
@@ -1035,7 +1035,7 @@ static OdbcHandle *alloc_handle_locked(SQLSMALLINT type, SQLHANDLE parent, SQLSM
     return raw;
 }
 
-static void destroy_handle_locked(SQLHANDLE id)
+static void destroy_handle_locked(SQLHANDLE id, std::vector<std::shared_ptr<OdbcDriver>> *drop_drvs = nullptr)
 {
     auto it = g_odbc_handles.find(id);
     if (it == g_odbc_handles.end()) return;
@@ -1044,7 +1044,7 @@ static void destroy_handle_locked(SQLHANDLE id)
         /* Only destroy the 4 implicitly allocated descriptors; never free user-allocated explicit descriptors. */
         SQLHANDLE imps[4] = { h->imp_ard, h->imp_apd, h->ird, h->ipd };
         for (SQLHANDLE d : imps) {
-            if (d) destroy_handle_locked(d);
+            if (d) destroy_handle_locked(d, drop_drvs);
         }
     } else if (h->type == SQL_HANDLE_DESC_ && h->desc_alloc_type == SQL_DESC_ALLOC_USER_) {
         /* Detach explicit descriptor from any statements currently referencing it, reverting to implicit descriptors. */
@@ -1070,6 +1070,7 @@ static void destroy_handle_locked(SQLHANDLE id)
     if (h->host_handle && host_odbc()->free_handle) {
         host_odbc()->free_handle(h->type, h->host_handle);
     }
+    if (drop_drvs && h->drv) drop_drvs->push_back(std::move(h->drv));
     g_odbc_handles.erase(it);
 }
 
@@ -1137,6 +1138,8 @@ static void collect_drivers_from_registry(std::vector<std::pair<std::u16string, 
  * PART 1: odbc32.dll (118 REAL-Wine exports)
  * ========================================================================== */
 
+static WINAPI SQLRETURN tt_SQLFreeHandle(SQLSMALLINT HandleType, SQLHANDLE Handle);
+
 static WINAPI SQLRETURN tt_SQLAllocHandle(SQLSMALLINT HandleType, SQLHANDLE InputHandle, SQLHANDLE *OutputHandlePtr)
 {
     if (HandleType == SQL_HANDLE_STMT_) {
@@ -1160,7 +1163,7 @@ static WINAPI SQLRETURN tt_SQLAllocHandle(SQLSMALLINT HandleType, SQLHANDLE Inpu
         SQLHANDLE drv_stmt = nullptr;
         SQLHANDLE drv_descs[4] = {};
         if (drv && drv->pSQLAllocHandle && drv_dbc) {
-            SQLRETURN drc = drv->pSQLAllocHandle(SQL_HANDLE_STMT_, drv_dbc, &drv_stmt);
+            SQLRETURN drc = odbc_call_drv(drv->pSQLAllocHandle, SQL_HANDLE_STMT_, drv_dbc, &drv_stmt);
             if (drc != SQL_SUCCESS_ && drc != SQL_SUCCESS_WITH_INFO_) return drc;
             if (drv->pSQLGetStmtAttr) {
                 static const SQLINTEGER d_attrs[4] = {
@@ -1168,11 +1171,11 @@ static WINAPI SQLRETURN tt_SQLAllocHandle(SQLSMALLINT HandleType, SQLHANDLE Inpu
                 };
                 for (int i = 0; i < 4; i++) {
                     SQLINTEGER dl = 0;
-                    drv->pSQLGetStmtAttr(drv_stmt, d_attrs[i], &drv_descs[i], sizeof(drv_descs[i]), &dl);
+                    odbc_call_drv(drv->pSQLGetStmtAttr, drv_stmt, d_attrs[i], static_cast<SQLPOINTER>(&drv_descs[i]), static_cast<SQLINTEGER>(sizeof(drv_descs[i])), &dl);
                 }
             }
         }
-        bool still_ok = false;
+        SQLHANDLE new_stmt = nullptr;
         {
             tt::ScopedLock lk(g_odbc_mutex);
             OdbcHandle *dbc = find_handle_locked(SQL_HANDLE_DBC_, InputHandle);
@@ -1198,14 +1201,18 @@ static WINAPI SQLRETURN tt_SQLAllocHandle(SQLSMALLINT HandleType, SQLHANDLE Inpu
                 stmt->int_attrs[SQL_ATTR_APP_PARAM_DESC_] = reinterpret_cast<uintptr_t>(stmt->apd);
                 stmt->int_attrs[SQL_ATTR_IMP_ROW_DESC_] = reinterpret_cast<uintptr_t>(stmt->ird);
                 stmt->int_attrs[SQL_ATTR_IMP_PARAM_DESC_] = reinterpret_cast<uintptr_t>(stmt->ipd);
-                *OutputHandlePtr = stmt->self;
-                still_ok = true;
+                new_stmt = stmt->self;
             }
         }
-        if (!still_ok) {
-            if (drv && drv->pSQLFreeHandle && drv_stmt) drv->pSQLFreeHandle(SQL_HANDLE_STMT_, drv_stmt);
+        if (!new_stmt) {
+            if (drv && drv->pSQLFreeHandle && drv_stmt) odbc_call_drv(drv->pSQLFreeHandle, SQL_HANDLE_STMT_, drv_stmt);
             return SQL_INVALID_HANDLE_;
         }
+        if (!probe_write(OutputHandlePtr, sizeof(SQLHANDLE))) {
+            tt_SQLFreeHandle(SQL_HANDLE_STMT_, new_stmt);
+            return SQL_ERROR_;
+        }
+        *OutputHandlePtr = new_stmt;
         return SQL_SUCCESS_;
     }
     tt::ScopedLock lk(g_odbc_mutex);
@@ -1302,7 +1309,8 @@ static WINAPI SQLRETURN tt_SQLAllocStmt(SQLHDBC ConnectionHandle, SQLHSTMT *Stat
 
 static WINAPI SQLRETURN tt_SQLFreeHandle(SQLSMALLINT HandleType, SQLHANDLE Handle)
 {
-    std::shared_ptr<OdbcDriver> drv;
+    std::vector<std::shared_ptr<OdbcDriver>> drop_drvs;
+    std::shared_ptr<OdbcDriver> stmt_drv;
     SQLHANDLE drv_h = nullptr;
     {
         tt::ScopedLock lk(g_odbc_mutex);
@@ -1318,16 +1326,14 @@ static WINAPI SQLRETURN tt_SQLFreeHandle(SQLSMALLINT HandleType, SQLHANDLE Handl
         if (HandleType == SQL_HANDLE_DESC_ && h->desc_alloc_type == SQL_DESC_ALLOC_AUTO_) {
             return push_diag(h, SQL_ERROR_, "HY017", 0, u"[Microsoft][ODBC Driver Manager] Invalid use of an automatically allocated descriptor handle");
         }
-        drv = std::move(h->drv);
-        drv_h = h->drv_handle;
-        destroy_handle_locked(Handle);
-    }
-    if (drv) {
-        if (HandleType == SQL_HANDLE_DBC_) {
-            odbc_driver_release(drv);
-        } else if (HandleType == SQL_HANDLE_STMT_ && drv_h && drv->pSQLFreeHandle) {
-            return drv->pSQLFreeHandle(SQL_HANDLE_STMT_, drv_h);
+        if (HandleType == SQL_HANDLE_STMT_) {
+            stmt_drv = h->drv;
+            drv_h = h->drv_handle;
         }
+        destroy_handle_locked(Handle, &drop_drvs);
+    }
+    if (HandleType == SQL_HANDLE_STMT_ && stmt_drv && drv_h && stmt_drv->pSQLFreeHandle) {
+        return odbc_call_drv(stmt_drv->pSQLFreeHandle, SQL_HANDLE_STMT_, drv_h);
     }
     return SQL_SUCCESS_;
 }
@@ -1354,7 +1360,7 @@ static WINAPI SQLRETURN tt_SQLFreeStmt(SQLHSTMT StatementHandle, SQLUSMALLINT Op
         drv = st->drv;
         drv_h = st->drv_handle;
     }
-    if (drv && drv_h && drv->pSQLFreeStmt) return drv->pSQLFreeStmt(drv_h, Option);
+    if (drv && drv_h && drv->pSQLFreeStmt) return odbc_call_drv(drv->pSQLFreeStmt, drv_h, Option);
     return SQL_SUCCESS_;
 }
 
@@ -1526,7 +1532,7 @@ static WINAPI SQLRETURN tt_SQLSetConnectAttrW(SQLHDBC ConnectionHandle, SQLINTEG
             return SQL_SUCCESS_;
         }
     }
-    return drv->pSQLSetConnectAttr(drv_h, Attribute, Value, StringLength);
+    return odbc_call_drv(drv->pSQLSetConnectAttr, drv_h, Attribute, Value, StringLength);
 }
 
 static WINAPI SQLRETURN tt_SQLSetConnectAttr(SQLHDBC ConnectionHandle, SQLINTEGER Attribute, SQLPOINTER Value, SQLINTEGER StringLength)
@@ -1592,7 +1598,7 @@ static WINAPI SQLRETURN tt_SQLGetConnectAttrW(SQLHDBC ConnectionHandle, SQLINTEG
         }
     }
     SQLINTEGER dummy_len = 0;
-    return drv->pSQLGetConnectAttr(drv_h, Attribute, Value, BufferLength, StringLength ? StringLength : &dummy_len);
+    return odbc_call_drv(drv->pSQLGetConnectAttr, drv_h, Attribute, Value, BufferLength, StringLength ? StringLength : &dummy_len);
 }
 
 static WINAPI SQLRETURN tt_SQLGetConnectAttr(SQLHDBC ConnectionHandle, SQLINTEGER Attribute, SQLPOINTER Value, SQLINTEGER BufferLength, SQLINTEGER *StringLength)
@@ -1699,7 +1705,7 @@ static WINAPI SQLRETURN tt_SQLSetStmtAttrW(SQLHSTMT StatementHandle, SQLINTEGER 
         drv = st->drv;
         drv_h = st->drv_handle;
     }
-    if (drv && drv_h && drv->pSQLSetStmtAttr) return drv->pSQLSetStmtAttr(drv_h, Attribute, Value, StringLength);
+    if (drv && drv_h && drv->pSQLSetStmtAttr) return odbc_call_drv(drv->pSQLSetStmtAttr, drv_h, Attribute, Value, StringLength);
     return SQL_SUCCESS_;
 }
 
@@ -2349,7 +2355,7 @@ static bool ensure_dbc_driver(SQLHDBC hdbc, const std::u16string &dsn, const std
             }
         }
     }
-    if (!attached && loaded && loaded != out_drv) odbc_driver_release(loaded);
+    if (!attached && loaded && loaded != out_drv) loaded.reset();
     return out_drv != nullptr;
 }
 
@@ -2368,14 +2374,14 @@ static void finalize_dbc_connected(SQLHDBC hdbc, const std::shared_ptr<OdbcDrive
         if (drv->pSQLSetConnectAttr) {
             for (auto &pa : pending) {
                 SQLPOINTER val = pa.is_buf ? static_cast<SQLPOINTER>(pa.buf.data()) : reinterpret_cast<SQLPOINTER>(pa.raw);
-                drv->pSQLSetConnectAttr(drv->drv_dbc, pa.attr, val, pa.str_len);
+                odbc_call_drv(drv->pSQLSetConnectAttr, drv->drv_dbc, pa.attr, val, pa.str_len);
             }
         }
         if (drv->pSQLGetInfo) {
             SQLUSMALLINT info16 = 0;
             SQLSMALLINT ilen = 0;
-            drv->pSQLGetInfo(drv->drv_dbc, 23 /* SQL_CURSOR_COMMIT_BEHAVIOR */, &info16, sizeof(info16), &ilen);
-            drv->pSQLGetInfo(drv->drv_dbc, 24 /* SQL_CURSOR_ROLLBACK_BEHAVIOR */, &info16, sizeof(info16), &ilen);
+            odbc_call_drv(drv->pSQLGetInfo, drv->drv_dbc, static_cast<SQLUSMALLINT>(23 /* SQL_CURSOR_COMMIT_BEHAVIOR */), static_cast<SQLPOINTER>(&info16), static_cast<SQLSMALLINT>(sizeof(info16)), &ilen);
+            odbc_call_drv(drv->pSQLGetInfo, drv->drv_dbc, static_cast<SQLUSMALLINT>(24 /* SQL_CURSOR_ROLLBACK_BEHAVIOR */), static_cast<SQLPOINTER>(&info16), static_cast<SQLSMALLINT>(sizeof(info16)), &ilen);
         }
     }
 }
@@ -2394,11 +2400,14 @@ static SQLRETURN sql_connect_impl(SQLHDBC ConnectionHandle, const std::string &d
     }
     std::shared_ptr<OdbcDriver> drv;
     if (ensure_dbc_driver(ConnectionHandle, a_to_u16(dsn_a), u"", drv) && drv->pSQLConnect) {
-        SQLRETURN rc = drv->pSQLConnect(
+        SQLSMALLINT eff_dsn = static_cast<SQLSMALLINT>(std::min<size_t>(dsn_a.size(), 32767));
+        SQLSMALLINT eff_user = (user_len == SQL_NTS_) ? SQL_NTS_ : static_cast<SQLSMALLINT>(std::min<size_t>(user_a.size(), 32767));
+        SQLSMALLINT eff_auth = (auth_len == SQL_NTS_) ? SQL_NTS_ : static_cast<SQLSMALLINT>(std::min<size_t>(auth_a.size(), 32767));
+        SQLRETURN rc = odbc_call_drv(drv->pSQLConnect,
             drv->drv_dbc,
-            reinterpret_cast<SQLCHAR *>(const_cast<char *>(dsn_a.c_str())), static_cast<SQLSMALLINT>(dsn_a.size()),
-            reinterpret_cast<SQLCHAR *>(const_cast<char *>(user_a.c_str())), user_len,
-            reinterpret_cast<SQLCHAR *>(const_cast<char *>(auth_a.c_str())), auth_len);
+            reinterpret_cast<SQLCHAR *>(const_cast<char *>(dsn_a.c_str())), eff_dsn,
+            reinterpret_cast<SQLCHAR *>(const_cast<char *>(user_a.c_str())), eff_user,
+            reinterpret_cast<SQLCHAR *>(const_cast<char *>(auth_a.c_str())), eff_auth);
         if (rc == SQL_SUCCESS_ || rc == SQL_SUCCESS_WITH_INFO_) finalize_dbc_connected(ConnectionHandle, drv);
         return rc;
     }
@@ -2418,7 +2427,10 @@ static WINAPI SQLRETURN tt_SQLConnectW(
         !read_guest_wstr(Authentication, NameLength3, auth)) {
         return SQL_ERROR_;
     }
-    return sql_connect_impl(ConnectionHandle, u16_to_a(dsn), u16_to_a(user), NameLength2, u16_to_a(auth), NameLength3);
+    std::string dsn_a = u16_to_a(dsn), user_a = u16_to_a(user), auth_a = u16_to_a(auth);
+    SQLSMALLINT ulen = (NameLength2 == SQL_NTS_) ? SQL_NTS_ : static_cast<SQLSMALLINT>(std::min<size_t>(user_a.size(), 32767));
+    SQLSMALLINT alen = (NameLength3 == SQL_NTS_) ? SQL_NTS_ : static_cast<SQLSMALLINT>(std::min<size_t>(auth_a.size(), 32767));
+    return sql_connect_impl(ConnectionHandle, dsn_a, user_a, ulen, auth_a, alen);
 }
 
 static WINAPI SQLRETURN tt_SQLConnect(
@@ -2476,7 +2488,7 @@ static SQLRETURN sql_driver_connect_impl(
         SQLCHAR *dst = out_a ? out_a : reinterpret_cast<SQLCHAR *>(local_out);
         SQLSMALLINT dst_max = out_a ? out_max : static_cast<SQLSMALLINT>(sizeof(local_out));
         SQLSMALLINT *dst_len = out_len ? out_len : &local_len;
-        SQLRETURN rc = drv->pSQLDriverConnect(
+        SQLRETURN rc = odbc_call_drv(drv->pSQLDriverConnect,
             drv->drv_dbc, hwnd,
             reinterpret_cast<SQLCHAR *>(const_cast<char *>(norm_a.c_str())), in_len,
             dst, dst_max, dst_len, completion);
@@ -2496,16 +2508,26 @@ static WINAPI SQLRETURN tt_SQLDriverConnectW(
     std::u16string in_str;
     if (!read_guest_wstr(szConnStrIn, cbConnStrIn, in_str)) return SQL_ERROR_;
     std::string in_a = u16_to_a(in_str);
-    std::vector<char> out_buf(cbConnStrOutMax > 0 ? static_cast<size_t>(cbConnStrOutMax) + 1 : 256, 0);
+    size_t ocap = (szConnStrOut && cbConnStrOutMax > 0) ? std::min<size_t>(static_cast<size_t>(cbConnStrOutMax), 32767) : 0;
+    std::vector<char> out_buf(ocap, 0);
     SQLSMALLINT out_a_len = 0;
     SQLRETURN rc = sql_driver_connect_impl(
         hdbc, hwnd, in_a, SQL_NTS_,
-        szConnStrOut ? reinterpret_cast<SQLCHAR *>(out_buf.data()) : nullptr,
-        szConnStrOut ? static_cast<SQLSMALLINT>(out_buf.size()) : 0,
+        ocap ? reinterpret_cast<SQLCHAR *>(out_buf.data()) : nullptr,
+        static_cast<SQLSMALLINT>(ocap),
         &out_a_len, fDriverCompletion);
-    if ((rc == SQL_SUCCESS_ || rc == SQL_SUCCESS_WITH_INFO_) && (szConnStrOut || pcbConnStrOut)) {
-        std::u16string out_w = a_to_u16(std::string(out_buf.data(), out_a_len > 0 ? static_cast<size_t>(out_a_len) : 0));
-        write_u16_buf_s16(szConnStrOut, cbConnStrOutMax, out_w, pcbConnStrOut);
+    if (rc == SQL_SUCCESS_ || rc == SQL_SUCCESS_WITH_INFO_) {
+        if (szConnStrOut && ocap > 0) {
+            size_t bound = (out_a_len > 0) ? std::min<size_t>(static_cast<size_t>(out_a_len), ocap) : 0;
+            size_t n = strnlen(out_buf.data(), bound);
+            std::u16string out_w = a_to_u16(std::string(out_buf.data(), n));
+            write_u16_buf_s16(szConnStrOut, cbConnStrOutMax, out_w, pcbConnStrOut);
+            if (out_a_len > static_cast<SQLSMALLINT>(ocap) && pcbConnStrOut && probe_write(pcbConnStrOut, sizeof(SQLSMALLINT))) {
+                *pcbConnStrOut = out_a_len;
+            }
+        } else if (pcbConnStrOut && probe_write(pcbConnStrOut, sizeof(SQLSMALLINT))) {
+            *pcbConnStrOut = out_a_len;
+        }
     }
     return rc;
 }
@@ -2547,8 +2569,8 @@ static SQLRETURN sql_browse_connect_impl(
         SQLCHAR *dst = out_a ? out_a : reinterpret_cast<SQLCHAR *>(local_out);
         SQLSMALLINT dst_max = out_a ? out_max : static_cast<SQLSMALLINT>(sizeof(local_out));
         SQLSMALLINT *dst_len = out_len ? out_len : &local_len;
-        SQLSMALLINT eff_len = static_cast<SQLSMALLINT>(norm_a.size());
-        SQLRETURN rc = drv->pSQLBrowseConnect(
+        SQLSMALLINT eff_len = static_cast<SQLSMALLINT>(std::min<size_t>(norm_a.size(), 32767));
+        SQLRETURN rc = odbc_call_drv(drv->pSQLBrowseConnect,
             drv->drv_dbc, reinterpret_cast<SQLCHAR *>(const_cast<char *>(norm_a.c_str())), eff_len,
             dst, dst_max, dst_len);
         if (rc == SQL_SUCCESS_ || rc == SQL_SUCCESS_WITH_INFO_) finalize_dbc_connected(hdbc, drv);
@@ -2567,16 +2589,26 @@ static WINAPI SQLRETURN tt_SQLBrowseConnectW(
     std::u16string in_str;
     if (!read_guest_wstr(szConnStrIn, cbConnStrIn, in_str)) return SQL_ERROR_;
     std::string in_a = u16_to_a(in_str);
-    std::vector<char> out_buf(cbConnStrOutMax > 0 ? static_cast<size_t>(cbConnStrOutMax) + 1 : 256, 0);
+    size_t ocap = (szConnStrOut && cbConnStrOutMax > 0) ? std::min<size_t>(static_cast<size_t>(cbConnStrOutMax), 32767) : 0;
+    std::vector<char> out_buf(ocap, 0);
     SQLSMALLINT out_a_len = 0;
     SQLRETURN rc = sql_browse_connect_impl(
-        hdbc, in_a, static_cast<SQLSMALLINT>(in_a.size()),
-        szConnStrOut ? reinterpret_cast<SQLCHAR *>(out_buf.data()) : nullptr,
-        szConnStrOut ? static_cast<SQLSMALLINT>(out_buf.size()) : 0,
+        hdbc, in_a, static_cast<SQLSMALLINT>(std::min<size_t>(in_a.size(), 32767)),
+        ocap ? reinterpret_cast<SQLCHAR *>(out_buf.data()) : nullptr,
+        static_cast<SQLSMALLINT>(ocap),
         &out_a_len);
-    if ((rc == SQL_SUCCESS_ || rc == SQL_SUCCESS_WITH_INFO_) && (szConnStrOut || pcbConnStrOut)) {
-        std::u16string out_w = a_to_u16(std::string(out_buf.data(), out_a_len > 0 ? static_cast<size_t>(out_a_len) : 0));
-        write_u16_buf_s16(szConnStrOut, cbConnStrOutMax, out_w, pcbConnStrOut);
+    if (rc == SQL_SUCCESS_ || rc == SQL_SUCCESS_WITH_INFO_ || rc == 99 /* SQL_NEED_DATA */) {
+        if (szConnStrOut && ocap > 0) {
+            size_t bound = (out_a_len > 0) ? std::min<size_t>(static_cast<size_t>(out_a_len), ocap) : 0;
+            size_t n = strnlen(out_buf.data(), bound);
+            std::u16string out_w = a_to_u16(std::string(out_buf.data(), n));
+            write_u16_buf_s16(szConnStrOut, cbConnStrOutMax, out_w, pcbConnStrOut);
+            if (out_a_len > static_cast<SQLSMALLINT>(ocap) && pcbConnStrOut && probe_write(pcbConnStrOut, sizeof(SQLSMALLINT))) {
+                *pcbConnStrOut = out_a_len;
+            }
+        } else if (pcbConnStrOut && probe_write(pcbConnStrOut, sizeof(SQLSMALLINT))) {
+            *pcbConnStrOut = out_a_len;
+        }
     }
     return rc;
 }
@@ -2607,7 +2639,7 @@ static WINAPI SQLRETURN tt_SQLDisconnect(SQLHDBC ConnectionHandle)
         dbc->connected = false;
         dbc->int_attrs[SQL_ATTR_CONNECTION_DEAD_] = 1;
     }
-    if (drv && drv_h && drv->pSQLDisconnect) return drv->pSQLDisconnect(drv_h);
+    if (drv && drv_h && drv->pSQLDisconnect) return odbc_call_drv(drv->pSQLDisconnect, drv_h);
     return SQL_SUCCESS_;
 }
 
@@ -2703,7 +2735,7 @@ static WINAPI SQLRETURN tt_SQLSetDescFieldW(SQLHDESC DescriptorHandle, SQLSMALLI
             drv_h = d->drv_handle;
         }
     }
-    if (drv) return drv->pSQLSetDescField(drv_h, RecNumber, FieldIdentifier, Value, BufferLength);
+    if (drv) return odbc_call_drv(drv->pSQLSetDescField, drv_h, RecNumber, FieldIdentifier, Value, BufferLength);
     tt::ScopedLock lk(g_odbc_mutex);
     OdbcHandle *d = find_handle_locked(SQL_HANDLE_DESC_, DescriptorHandle);
     if (!d) return SQL_INVALID_HANDLE_;
@@ -2996,7 +3028,7 @@ static WINAPI SQLRETURN tt_SQLBindCol(
         drv_h = st->drv_handle;
     }
     if (drv && drv_h && drv->pSQLBindCol) {
-        return drv->pSQLBindCol(drv_h, ColumnNumber, TargetType, TargetValue, BufferLength, StrLen_or_Ind);
+        return odbc_call_drv(drv->pSQLBindCol, drv_h, ColumnNumber, TargetType, TargetValue, BufferLength, StrLen_or_Ind);
     }
     return SQL_SUCCESS_;
 }
@@ -3029,7 +3061,7 @@ static WINAPI SQLRETURN tt_SQLBindParameter(
         drv_h = st->drv_handle;
     }
     if (drv && drv_h && drv->pSQLBindParameter) {
-        return drv->pSQLBindParameter(drv_h, ipar, fParamType, fCType, fSqlType, cbColDef, ibScale, rgbValue, cbValueMax, pcbValue);
+        return odbc_call_drv(drv->pSQLBindParameter, drv_h, ipar, fParamType, fCType, fSqlType, cbColDef, ibScale, rgbValue, cbValueMax, pcbValue);
     }
     return SQL_SUCCESS_;
 }
@@ -3102,7 +3134,7 @@ static WINAPI SQLRETURN tt_SQLPrepareW(SQLHSTMT hstmt, SQLWCHAR *szSqlStr, SQLIN
     std::shared_ptr<OdbcDriver> drv; SQLHANDLE drv_h = nullptr;
     if (stmt_get_driver(hstmt, drv, drv_h) && drv->pSQLPrepare) {
         std::string a = u16_to_a(sql);
-        return drv->pSQLPrepare(drv_h, reinterpret_cast<SQLCHAR *>(const_cast<char *>(a.c_str())), static_cast<SQLINTEGER>(a.size()));
+        return odbc_call_drv(drv->pSQLPrepare, drv_h, reinterpret_cast<SQLCHAR *>(const_cast<char *>(a.c_str())), static_cast<SQLINTEGER>(a.size()));
     }
     return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
@@ -3112,7 +3144,7 @@ static WINAPI SQLRETURN tt_SQLPrepare(SQLHSTMT hstmt, SQLCHAR *szSqlStr, SQLINTE
     if (!read_guest_astr(reinterpret_cast<const char *>(szSqlStr), static_cast<int>(cbSqlStr), sql)) return SQL_ERROR_;
     std::shared_ptr<OdbcDriver> drv; SQLHANDLE drv_h = nullptr;
     if (stmt_get_driver(hstmt, drv, drv_h) && drv->pSQLPrepare) {
-        return drv->pSQLPrepare(drv_h, reinterpret_cast<SQLCHAR *>(const_cast<char *>(sql.c_str())), static_cast<SQLINTEGER>(sql.size()));
+        return odbc_call_drv(drv->pSQLPrepare, drv_h, reinterpret_cast<SQLCHAR *>(const_cast<char *>(sql.c_str())), static_cast<SQLINTEGER>(sql.size()));
     }
     return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
@@ -3123,7 +3155,7 @@ static WINAPI SQLRETURN tt_SQLExecDirectW(SQLHSTMT hstmt, SQLWCHAR *szSqlStr, SQ
     std::shared_ptr<OdbcDriver> drv; SQLHANDLE drv_h = nullptr;
     if (stmt_get_driver(hstmt, drv, drv_h) && drv->pSQLExecDirect) {
         std::string a = u16_to_a(sql);
-        return drv->pSQLExecDirect(drv_h, reinterpret_cast<SQLCHAR *>(const_cast<char *>(a.c_str())), static_cast<SQLINTEGER>(a.size()));
+        return odbc_call_drv(drv->pSQLExecDirect, drv_h, reinterpret_cast<SQLCHAR *>(const_cast<char *>(a.c_str())), static_cast<SQLINTEGER>(a.size()));
     }
     return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
@@ -3133,20 +3165,20 @@ static WINAPI SQLRETURN tt_SQLExecDirect(SQLHSTMT hstmt, SQLCHAR *szSqlStr, SQLI
     if (!read_guest_astr(reinterpret_cast<const char *>(szSqlStr), static_cast<int>(cbSqlStr), sql)) return SQL_ERROR_;
     std::shared_ptr<OdbcDriver> drv; SQLHANDLE drv_h = nullptr;
     if (stmt_get_driver(hstmt, drv, drv_h) && drv->pSQLExecDirect) {
-        return drv->pSQLExecDirect(drv_h, reinterpret_cast<SQLCHAR *>(const_cast<char *>(sql.c_str())), static_cast<SQLINTEGER>(sql.size()));
+        return odbc_call_drv(drv->pSQLExecDirect, drv_h, reinterpret_cast<SQLCHAR *>(const_cast<char *>(sql.c_str())), static_cast<SQLINTEGER>(sql.size()));
     }
     return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
 static WINAPI SQLRETURN tt_SQLExecute(SQLHSTMT hstmt)
 {
     std::shared_ptr<OdbcDriver> drv; SQLHANDLE drv_h = nullptr;
-    if (stmt_get_driver(hstmt, drv, drv_h) && drv->pSQLExecute) return drv->pSQLExecute(drv_h);
+    if (stmt_get_driver(hstmt, drv, drv_h) && drv->pSQLExecute) return odbc_call_drv(drv->pSQLExecute, drv_h);
     return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
 static WINAPI SQLRETURN tt_SQLFetch(SQLHSTMT hstmt)
 {
     std::shared_ptr<OdbcDriver> drv; SQLHANDLE drv_h = nullptr;
-    if (stmt_get_driver(hstmt, drv, drv_h) && drv->pSQLFetch) return drv->pSQLFetch(drv_h);
+    if (stmt_get_driver(hstmt, drv, drv_h) && drv->pSQLFetch) return odbc_call_drv(drv->pSQLFetch, drv_h);
     return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
 static WINAPI SQLRETURN tt_SQLFetchScroll(SQLHSTMT hstmt, SQLSMALLINT FetchOrientation, SQLLEN FetchOffset)
@@ -3163,7 +3195,7 @@ static WINAPI SQLRETURN tt_SQLGetData(SQLHSTMT hstmt, SQLUSMALLINT icol, SQLSMAL
 {
     std::shared_ptr<OdbcDriver> drv; SQLHANDLE drv_h = nullptr;
     if (stmt_get_driver(hstmt, drv, drv_h) && drv->pSQLGetData) {
-        return drv->pSQLGetData(drv_h, icol, fCType, rgbValue, cbValueMax, pcbValue);
+        return odbc_call_drv(drv->pSQLGetData, drv_h, icol, fCType, rgbValue, cbValueMax, pcbValue);
     }
     return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
@@ -3175,7 +3207,7 @@ static WINAPI SQLRETURN tt_SQLNumResultCols(SQLHSTMT hstmt, SQLSMALLINT *pccol)
 static WINAPI SQLRETURN tt_SQLRowCount(SQLHSTMT hstmt, SQLLEN *pcrow)
 {
     std::shared_ptr<OdbcDriver> drv; SQLHANDLE drv_h = nullptr;
-    if (stmt_get_driver(hstmt, drv, drv_h) && drv->pSQLRowCount) return drv->pSQLRowCount(drv_h, pcrow);
+    if (stmt_get_driver(hstmt, drv, drv_h) && drv->pSQLRowCount) return odbc_call_drv(drv->pSQLRowCount, drv_h, pcrow);
     if (pcrow && probe_write(pcrow, sizeof(SQLLEN))) *pcrow = 0;
     return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
@@ -3200,7 +3232,7 @@ static bool stmt_is_odbc2(SQLHSTMT hstmt)
 
 static void map_odbc2_sql_type(SQLHSTMT hstmt, SQLSMALLINT *pfSqlType)
 {
-    if (!pfSqlType || !stmt_is_odbc2(hstmt)) return;
+    if (!pfSqlType || !probe_write(pfSqlType, sizeof(SQLSMALLINT)) || !stmt_is_odbc2(hstmt)) return;
     if (*pfSqlType == 91 /* SQL_TYPE_DATE */) *pfSqlType = 9 /* SQL_DATE */;
     else if (*pfSqlType == 92 /* SQL_TYPE_TIME */) *pfSqlType = 10 /* SQL_TIME */;
     else if (*pfSqlType == 93 /* SQL_TYPE_TIMESTAMP */) *pfSqlType = 11 /* SQL_TIMESTAMP */;
@@ -3210,16 +3242,26 @@ static WINAPI SQLRETURN tt_SQLDescribeColW(SQLHSTMT hstmt, SQLUSMALLINT icol, SQ
 {
     std::shared_ptr<OdbcDriver> drv; SQLHANDLE drv_h = nullptr;
     if (stmt_get_driver(hstmt, drv, drv_h) && drv->pSQLDescribeCol) {
-        std::vector<char> abuf(szColName && cbColNameMax > 0 ? static_cast<size_t>(cbColNameMax) : 0, 0);
+        size_t acap = (szColName && cbColNameMax > 0) ? std::min<size_t>(static_cast<size_t>(cbColNameMax), 32767) : 0;
+        std::vector<char> abuf(acap, 0);
         SQLSMALLINT alen = 0;
-        SQLRETURN rc = drv->pSQLDescribeCol(drv_h, icol,
-            (szColName && cbColNameMax > 0) ? reinterpret_cast<SQLCHAR *>(abuf.data()) : nullptr,
-            (szColName && cbColNameMax > 0) ? cbColNameMax : 0,
+        SQLRETURN rc = odbc_call_drv(drv->pSQLDescribeCol, drv_h, icol,
+            acap ? reinterpret_cast<SQLCHAR *>(abuf.data()) : nullptr,
+            static_cast<SQLSMALLINT>(acap),
             &alen, pfSqlType, pcbColDef, pibScale, pfNullable);
         if (rc == SQL_SUCCESS_ || rc == SQL_SUCCESS_WITH_INFO_) {
             map_odbc2_sql_type(hstmt, pfSqlType);
-            std::u16string w = a_to_u16(std::string(abuf.data(), alen > 0 ? static_cast<size_t>(alen) : 0));
-            write_u16_buf_s16(szColName, cbColNameMax, w, pcbColName);
+            if (szColName && acap > 0) {
+                size_t bound = (alen > 0) ? std::min<size_t>(static_cast<size_t>(alen), acap) : 0;
+                size_t n = strnlen(abuf.data(), bound);
+                std::u16string w = a_to_u16(std::string(abuf.data(), n));
+                write_u16_buf_s16(szColName, cbColNameMax, w, pcbColName);
+                if (alen > static_cast<SQLSMALLINT>(acap) && pcbColName && probe_write(pcbColName, sizeof(SQLSMALLINT))) {
+                    *pcbColName = alen;
+                }
+            } else if (pcbColName && probe_write(pcbColName, sizeof(SQLSMALLINT))) {
+                *pcbColName = alen;
+            }
         }
         return rc;
     }
@@ -3230,7 +3272,7 @@ static WINAPI SQLRETURN tt_SQLDescribeCol(SQLHSTMT hstmt, SQLUSMALLINT icol, SQL
     std::shared_ptr<OdbcDriver> drv; SQLHANDLE drv_h = nullptr;
     if (stmt_get_driver(hstmt, drv, drv_h) && drv->pSQLDescribeCol) {
         SQLSMALLINT local_len = 0;
-        SQLRETURN rc = drv->pSQLDescribeCol(drv_h, icol, szColName, cbColNameMax,
+        SQLRETURN rc = odbc_call_drv(drv->pSQLDescribeCol, drv_h, icol, szColName, cbColNameMax,
             pcbColName ? pcbColName : &local_len, pfSqlType, pcbColDef, pibScale, pfNullable);
         if (rc == SQL_SUCCESS_ || rc == SQL_SUCCESS_WITH_INFO_) map_odbc2_sql_type(hstmt, pfSqlType);
         return rc;
