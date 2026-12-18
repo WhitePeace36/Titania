@@ -718,7 +718,11 @@ int main(void)
     IDWriteFactory *f0 = NULL; IDWriteFactory2 *f2 = NULL; IUnknown *f4 = BAD;
     CHECK(IDWriteFactory3_QueryInterface(f, &IID_IDWriteFactory, (void **)&f0) == S_OK && (void *)f0 == (void *)f);
     CHECK(IDWriteFactory3_QueryInterface(f, &IID_IDWriteFactory2, (void **)&f2) == S_OK && (void *)f2 == (void *)f);
-    CHECK(IDWriteFactory3_QueryInterface(f, &IID_IDWriteFactory4, (void **)&f4) == E_NOINTERFACE && !f4);
+    CHECK(IDWriteFactory3_QueryInterface(f, &IID_IDWriteFactory4, (void **)&f4) == S_OK && (void *)f4 == (void *)f);
+    if (f4) IUnknown_Release(f4);
+    f4 = BAD;
+    static const GUID bogus_iid = { 0xdeadbeef, 0, 0, { 0 } };
+    CHECK(IDWriteFactory3_QueryInterface(f, &bogus_iid, (void **)&f4) == E_NOINTERFACE && !f4);
     IDWriteFactory_Release(f0);
     IDWriteFactory2_Release(f2);
 

@@ -1361,7 +1361,10 @@ int main(void)
     CHECK(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, &IID_IDWriteFactory_, (IUnknown **)&f) == S_OK && f);
     if (!f) { printf("DWRITE FAIL\n"); return 1; }
     IUnknown *f2 = NULL;
-    CHECK(IDWriteFactory_QueryInterface(f, &IID_IDWriteFactory4_, (void **)&f2) == E_NOINTERFACE && !f2);   /* newer than what there is: tests/dwrite2.c and dwrite3.c have 1, 2 and 3 */
+    CHECK(IDWriteFactory_QueryInterface(f, &IID_IDWriteFactory4_, (void **)&f2) == S_OK && f2);
+    if (f2) IUnknown_Release(f2);
+    static const GUID bogus_iid = { 0xdeadbeef, 0, 0, { 0 } };
+    CHECK(IDWriteFactory_QueryInterface(f, &bogus_iid, (void **)&f2) == E_NOINTERFACE && !f2);
 
     /* the system collection */
     IDWriteFontCollection *coll = NULL;

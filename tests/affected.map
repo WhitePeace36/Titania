@@ -4013,3 +4013,12 @@ src/devenum.cpp           ^(setupapi|setupapi_and_stubs_477|xusb|wave_938|wave_1
 src/imagehlp.cpp          ^(dbghelp|wave_1191_s100_adv_pwr_misc)\b
 src/p2_inst_ext.cpp       ^(p2_diag_441|eat_sparse_p1_468|wave_1191_s100_adv_pwr_misc)\b
 src/glu.cpp               ^(glu|wave_1191_s100_adv_pwr_misc)\b
+
+# Wave 1186: DirectWrite 100% modern COM interfaces (32 interfaces)
+tests/wave_1186_dwrite_modern_100.c ^wave_1186_dwrite_modern_100\b
+src/dwrite.h              ^(dwrite|dwrite2|dwrite3|wave_1033_dwrite_textlayout123|wave_1186_dwrite_modern_100)\b
+src/dwrite.cpp            ^(dwrite|dwrite2|dwrite3|wave_1186_dwrite_modern_100)\b
+src/dwrite_tables.cpp     ^(dwrite|dwrite2|dwrite3|wave_1186_dwrite_modern_100)\b
+src/dwrite_fontset.cpp    ^(dwrite|dwrite2|dwrite3|wave_1186_dwrite_modern_100)\b
+src/dwrite_fallback.cpp   ^(dwrite|dwrite2|wave_1186_dwrite_modern_100)\b
+src/dwrite_layout.cpp     ^(dwrite|dwrite2|dwrite3|wave_1033_dwrite_textlayout123|wave_1186_dwrite_modern_100)\b

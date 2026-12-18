@@ -38,7 +38,7 @@ TT_GUID(IID_IDWriteTextFormat, 0x9c906818, 0x31d7, 0x4fd3, 0xa1, 0x51, 0x7c, 0x5
 TT_GUID(IID_IDWriteTextLayout, 0x53737037, 0x6d14, 0x410b, 0x9b, 0xfe, 0x0b, 0x18, 0x2b, 0xb7, 0x09, 0x61);
 TT_GUID(IID_IDWriteInlineObject, 0x8339fde3, 0x106f, 0x47ab, 0x83, 0x73, 0x1c, 0x62, 0x95, 0xeb, 0x10, 0xb3);
 
-namespace {
+namespace tt_dwrite_layout {
 
 typedef std::u16string ws;
 ws W(const WCHAR *s) { return s ? ws((const char16_t *)s) : ws(); }
@@ -76,6 +76,9 @@ struct FormatData {
     /* IDWriteTextFormat1 */
     int vorient = 0, optical = 0; BOOL last_wrap = TRUE;
     tt::ComPtr<IDWriteFontFallback> fallback;   /* null: the system's */
+    /* IDWriteTextFormat3 */
+    std::vector<DWRITE_FONT_AXIS_VALUE_> axes;
+    DWRITE_AUTOMATIC_FONT_AXES_ auto_axes = DWRITE_AUTOMATIC_FONT_AXES_NONE_;
 };
 
 /* a format's or layout's lock (review 139 L5): recursive, since the analysis calls the program (inline
@@ -207,10 +210,37 @@ template <class I> struct FormatImpl : I {
         if (*f) (*f)->AddRef();
         return S_OK;
     }
+    /* IDWriteTextFormat3 */
+    HRESULT WINAPI SetFontAxisValues(const DWRITE_FONT_AXIS_VALUE_ *values, UINT32 count) override
+    { LockGuard g(mu);
+        if (count && !values) return E_INVALIDARG;
+        fd.axes.assign(values, values + count);
+        if (count) dwrite_axes_to_wss(values, count, &fd.weight, &fd.stretch, &fd.style);
+        dirty = true;
+        return S_OK;
+    }
+    UINT32 WINAPI GetFontAxisValueCount() override { LockGuard g(mu); return (UINT32)fd.axes.size(); }
+    HRESULT WINAPI GetFontAxisValues(DWRITE_FONT_AXIS_VALUE_ *values, UINT32 count) override
+    { LockGuard g(mu);
+        if ((count && !values) || count < fd.axes.size()) return E_INVALIDARG;
+        if (!fd.axes.empty()) memcpy(values, fd.axes.data(), fd.axes.size() * sizeof(DWRITE_FONT_AXIS_VALUE_));
+        return S_OK;
+    }
+    DWRITE_AUTOMATIC_FONT_AXES_ WINAPI GetAutomaticFontAxes() override { LockGuard g(mu); return fd.auto_axes; }
+    HRESULT WINAPI SetAutomaticFontAxes(DWRITE_AUTOMATIC_FONT_AXES_ axes) override
+    { LockGuard g(mu);
+        if (axes != DWRITE_AUTOMATIC_FONT_AXES_NONE_ && axes != DWRITE_AUTOMATIC_FONT_AXES_OPTICAL_SIZE_) return E_INVALIDARG;
+        fd.auto_axes = axes;
+        dirty = true;
+        return S_OK;
+    }
 };
 
-struct TextFormat final : tt::Com<TextFormat, FormatImpl<IDWriteTextFormat2>> {
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWriteTextFormat, &IID_IDWriteTextFormat1, &IID_IDWriteTextFormat2 }); }
+struct TextFormat final : tt::Com<TextFormat, FormatImpl<IDWriteTextFormat3>> {
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return qi(iid, out, { &IID_IDWriteTextFormat, &IID_IDWriteTextFormat1, &IID_IDWriteTextFormat2, &IID_IDWriteTextFormat3 });
+    }
 };
 
 /* the format of any IDWriteTextFormat (ours, or a layout used as a format) */
@@ -244,6 +274,16 @@ bool read_format(IDWriteTextFormat *f, FormatData &d)
         tt::ComPtr<IDWriteTextFormat2> f2(static_cast<IDWriteTextFormat2 *>(p));
         DWRITE_LINE_SPACING_ ls;
         if (f2->GetLineSpacing(&ls) == S_OK) { d.leading_before = ls.leadingBefore; d.gap_usage = ls.fontLineGapUsage; }
+    }
+    p = NULL;
+    if (f->QueryInterface(IID_IDWriteTextFormat3, &p) == S_OK && p) {
+        tt::ComPtr<IDWriteTextFormat3> f3(static_cast<IDWriteTextFormat3 *>(p));
+        UINT32 na = f3->GetFontAxisValueCount();
+        if (na && na <= 4096) {
+            d.axes.resize(na);
+            if (FAILED(f3->GetFontAxisValues(d.axes.data(), na))) d.axes.clear();
+        }
+        d.auto_axes = f3->GetAutomaticFontAxes();
     }
     return true;
 }
@@ -319,11 +359,17 @@ struct Props {
     tt::ComPtr<IDWriteTypography> typo;
     BOOL kern = FALSE;                         /* IDWriteTextLayout1 */
     FLOAT lead = 0, trail = 0, min_adv = 0;
+    std::vector<DWRITE_FONT_AXIS_VALUE_> axes; /* IDWriteTextLayout4 */
     bool same_font(const Props &o) const
     {
-        return coll.get() == o.coll.get() && family == o.family && locale == o.locale && weight == o.weight && style == o.style &&
-               stretch == o.stretch && size == o.size && underline == o.underline && strike == o.strike && effect.get() == o.effect.get() &&
-               inl.get() == o.inl.get() && typo.get() == o.typo.get() && kern == o.kern && lead == o.lead && trail == o.trail && min_adv == o.min_adv;
+        if (!(coll.get() == o.coll.get() && family == o.family && locale == o.locale && weight == o.weight && style == o.style &&
+              stretch == o.stretch && size == o.size && underline == o.underline && strike == o.strike && effect.get() == o.effect.get() &&
+              inl.get() == o.inl.get() && typo.get() == o.typo.get() && kern == o.kern && lead == o.lead && trail == o.trail && min_adv == o.min_adv &&
+              axes.size() == o.axes.size()))
+            return false;
+        for (size_t i = 0; i < axes.size(); i++)
+            if (axes[i].axisTag != o.axes[i].axisTag || axes[i].value != o.axes[i].value) return false;
+        return true;
     }
 };
 struct Span { UINT32 start; Props p; };   /* formatting from start to the next span */
@@ -460,8 +506,8 @@ public:
     bool shared() const { return p_->refs.load(std::memory_order_acquire) > 1; }
 };
 
-/* a layout is also an IDWriteTextFormat2 (a second vtable: FormatImpl's methods implement both) */
-struct LayoutIfaces : IDWriteTextLayout3, IDWriteTextFormat2 {};
+/* a layout is also an IDWriteTextFormat3 (a second vtable: FormatImpl's methods implement both) */
+struct LayoutIfaces : IDWriteTextLayout4, IDWriteTextFormat3 {};
 struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     ws text;                           /* never changes */
     FLOAT maxw = 0, maxh = 0;
@@ -473,8 +519,11 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         const GUID *piid = tt_refiid_ptr(iid);
-        if (out && piid && (*piid == IID_IDWriteTextFormat1 || *piid == IID_IDWriteTextFormat2)) { AddRef(); *out = static_cast<IDWriteTextFormat2 *>(this); return S_OK; }
-        return qi(iid, out, { &IID_IDWriteTextFormat, &IID_IDWriteTextLayout, &IID_IDWriteTextLayout1, &IID_IDWriteTextLayout2, &IID_IDWriteTextLayout3 });
+        if (out && piid && (*piid == IID_IDWriteTextFormat1 || *piid == IID_IDWriteTextFormat2 || *piid == IID_IDWriteTextFormat3)) {
+            AddRef(); *out = static_cast<IDWriteTextFormat3 *>(this); return S_OK;
+        }
+        return qi(iid, out, { &IID_IDWriteTextFormat, &IID_IDWriteTextLayout, &IID_IDWriteTextLayout1,
+            &IID_IDWriteTextLayout2, &IID_IDWriteTextLayout3, &IID_IDWriteTextLayout4 });
     }
 
     /* ---------------- ranges */
@@ -1417,6 +1466,26 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         return S_OK;
     }
     HRESULT WINAPI InvalidateLayout() override { LockGuard g(mu); dirty = true; return S_OK; }
+    /* ---- IDWriteTextLayout4 */
+    HRESULT WINAPI SetFontAxisValues(const DWRITE_FONT_AXIS_VALUE_ *values, UINT32 count, DWRITE_TEXT_RANGE_ r) override
+    {
+        if (count && !values) return E_INVALIDARG;
+        return set_range(r, [&](Props &p) {
+            p.axes.assign(values, values + count);
+            if (count) dwrite_axes_to_wss(values, count, &p.weight, &p.stretch, &p.style);
+        });
+    }
+    UINT32 WINAPI GetFontAxisValueCount(UINT32 pos) override
+    { LockGuard g(mu);
+        return (UINT32)spans[span_at(pos)].p.axes.size();
+    }
+    HRESULT WINAPI GetFontAxisValues(UINT32 pos, DWRITE_FONT_AXIS_VALUE_ *values, UINT32 count, DWRITE_TEXT_RANGE_ *r) override
+    { LockGuard g(mu);
+        const Props &p = get_range(pos, r);
+        if ((count && !values) || count < p.axes.size()) return E_INVALIDARG;
+        if (!p.axes.empty()) memcpy(values, p.axes.data(), p.axes.size() * sizeof(DWRITE_FONT_AXIS_VALUE_));
+        return S_OK;
+    }
     HRESULT WINAPI GetLineMetrics(DWRITE_LINE_METRICS1_ *m, UINT32 max, UINT32 *count) override
     { LockGuard g(mu);
         if (!count) return E_INVALIDARG;
@@ -1621,26 +1690,48 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     }
 };
 
-} // namespace
+} // namespace tt_dwrite_layout
 
 HRESULT dwrite_create_text_format(const WCHAR *family, IDWriteFontCollection *c, int weight, int style, int stretch, FLOAT size, const WCHAR *locale, void **out)
 {
+    using namespace tt_dwrite_layout;
     if (!out) return E_INVALIDARG;
     *out = NULL;
     if (!family || !locale || !(size > 0) || !valid_weight(weight) || !valid_style(style) || !valid_stretch(stretch)) return E_INVALIDARG;
-    auto *f = new TextFormat();
+    auto *f = new (std::nothrow) TextFormat();
+    if (!f) return E_OUTOFMEMORY;
     f->fd.coll = ref(c); f->fd.family = W(family); f->fd.locale = lower_locale(locale);
     f->fd.weight = weight; f->fd.style = style; f->fd.stretch = stretch; f->fd.size = size; f->fd.tab = size * 4;
     *out = static_cast<IDWriteTextFormat *>(f);
     return S_OK;
 }
 
+HRESULT dwrite_create_text_format3(const WCHAR *family, IDWriteFontCollection *c, const DWRITE_FONT_AXIS_VALUE_ *axis_values, UINT32 num_axis,
+    FLOAT size, const WCHAR *locale, IDWriteTextFormat3 **out)
+{
+    using namespace tt_dwrite_layout;
+    if (!out) return E_INVALIDARG;
+    *out = NULL;
+    if (!family || !locale || !(size > 0) || (num_axis && !axis_values)) return E_INVALIDARG;
+    int weight = 400, stretch = 5, style = 0;
+    dwrite_axes_to_wss(axis_values, num_axis, &weight, &stretch, &style);
+    auto *f = new (std::nothrow) TextFormat();
+    if (!f) return E_OUTOFMEMORY;
+    f->fd.coll = ref(c); f->fd.family = W(family); f->fd.locale = lower_locale(locale);
+    f->fd.weight = weight; f->fd.style = style; f->fd.stretch = stretch; f->fd.size = size; f->fd.tab = size * 4;
+    if (num_axis) f->fd.axes.assign(axis_values, axis_values + num_axis);
+    *out = static_cast<IDWriteTextFormat3 *>(f);
+    return S_OK;
+}
+
 HRESULT dwrite_create_text_layout(const WCHAR *s, UINT32 len, void *format, FLOAT w, FLOAT h, int mode, FLOAT ppd, const DWRITE_MATRIX_ *t, void **out)
 {
+    using namespace tt_dwrite_layout;
     if (!out) return E_INVALIDARG;
     *out = NULL;
     if (!format || !s || !(w >= 0) || !(h >= 0)) return E_INVALIDARG;
-    auto *l = new TextLayout();
+    auto *l = new (std::nothrow) TextLayout();
+    if (!l) return E_OUTOFMEMORY;
     if (!read_format((IDWriteTextFormat *)format, l->fd)) { l->Release(); return E_INVALIDARG; }
     if (len && !dwrite_copy_text(l->text, s, len)) { l->Release(); return E_OUTOFMEMORY; }
     l->maxw = w; l->maxh = h; l->mode = mode; l->ppd = ppd > 0 ? ppd : 1;
@@ -1648,6 +1739,7 @@ HRESULT dwrite_create_text_layout(const WCHAR *s, UINT32 len, void *format, FLOA
     Props p;
     p.coll = l->fd.coll; p.family = l->fd.family; p.locale = l->fd.locale;
     p.weight = l->fd.weight; p.style = l->fd.style; p.stretch = l->fd.stretch; p.size = l->fd.size;
+    p.axes = l->fd.axes;
     l->spans.push_back({ 0, p });
     *out = static_cast<IDWriteTextLayout *>(l);
     return S_OK;
@@ -1655,6 +1747,7 @@ HRESULT dwrite_create_text_layout(const WCHAR *s, UINT32 len, void *format, FLOA
 
 HRESULT dwrite_create_ellipsis_sign(void *format, void **out)
 {
+    using namespace tt_dwrite_layout;
     if (!out) return E_INVALIDARG;
     *out = NULL;
     if (!format) return E_INVALIDARG;

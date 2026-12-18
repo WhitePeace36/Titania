@@ -19,7 +19,7 @@
 #include <unicode/utf16.h>
 #include <new>
 
-namespace {
+namespace tt_dwrite_fallback {
 typedef std::u16string ws;
 ws W(const WCHAR *s) { return s ? ws((const char16_t *)s) : ws(); }
 bool ieq(const char16_t *a, const char16_t *b, size_t n)
@@ -107,12 +107,17 @@ struct Choice {
 /* private: answers with the FontFallback itself, so AddMappings tells ours from the program's */
 TT_GUID(IID_TitaniaFontFallback, 0x7469746e, 0x6662, 0x6163, 0x6b, 0x00, 0x64, 0x77, 0x72, 0x69, 0x74, 0x65);
 std::atomic<const void *> fallback_vtable{ nullptr };
-struct FontFallback final : tt::Com<FontFallback, IDWriteFontFallback> {
+struct FontFallback final : tt::Com<FontFallback, IDWriteFontFallback1> {
     const Mappings maps;   /* never changes: no lock */
     explicit FontFallback(Mappings m) : maps(std::move(m)) { fallback_vtable.store(*(void *const *)static_cast<IDWriteFontFallback *>(this), std::memory_order_relaxed); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWriteFontFallback, &IID_TitaniaFontFallback }); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return qi(iid, out, { &IID_IDWriteFontFallback, &IID_IDWriteFontFallback1, &IID_TitaniaFontFallback });
+    }
     HRESULT WINAPI MapCharacters(IDWriteTextAnalysisSource *src, UINT32 pos, UINT32 len, IDWriteFontCollection *base_coll, const WCHAR *base_family,
         int weight, int style, int stretch, UINT32 *mapped_len, IDWriteFont **mapped_font, FLOAT *scale) override;
+    HRESULT WINAPI MapCharacters(IDWriteTextAnalysisSource *src, UINT32 pos, UINT32 len, IDWriteFontCollection *base_coll, const WCHAR *family_name,
+        const DWRITE_FONT_AXIS_VALUE_ *axis_values, UINT32 num_values, UINT32 *mapped_len, FLOAT *scale, IDWriteFontFace5 **fontface) override;
 };
 
 /* one MapCharacters call: its arguments and the fonts it opened */
@@ -218,6 +223,30 @@ HRESULT WINAPI FontFallback::MapCharacters(IDWriteTextAnalysisSource *src, UINT3
     return S_OK;
 }
 
+HRESULT WINAPI FontFallback::MapCharacters(IDWriteTextAnalysisSource *src, UINT32 pos, UINT32 len, IDWriteFontCollection *base_coll, const WCHAR *family_name,
+    const DWRITE_FONT_AXIS_VALUE_ *axis_values, UINT32 num_values, UINT32 *mapped_len, FLOAT *scale, IDWriteFontFace5 **fontface)
+{
+    if (mapped_len) *mapped_len = 0;
+    if (scale) *scale = 1.0f;
+    if (fontface) *fontface = nullptr;
+    if (!src || !mapped_len || !scale || !fontface || (num_values && !axis_values)) return E_INVALIDARG;
+    int weight = 400, stretch = 5, style = 0;
+    dwrite_axes_to_wss(axis_values, num_values, &weight, &stretch, &style);
+    IDWriteFont *font = nullptr;
+    HRESULT hr = MapCharacters(src, pos, len, base_coll, family_name, weight, style, stretch, mapped_len, &font, scale);
+    if (FAILED(hr) || !font) return hr;
+    IDWriteFontFace *face = nullptr;
+    hr = font->CreateFontFace(&face);
+    font->Release();
+    if (FAILED(hr) || !face) return hr ? hr : E_FAIL;
+    void *p = nullptr;
+    hr = face->QueryInterface(IID_IDWriteFontFace5, &p);
+    face->Release();
+    if (FAILED(hr)) return hr;
+    *fontface = static_cast<IDWriteFontFace5 *>(p);
+    return S_OK;
+}
+
 struct FallbackBuilder final : tt::Com<FallbackBuilder, IDWriteFontFallbackBuilder> {
     Mappings maps;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -260,12 +289,12 @@ struct FallbackBuilder final : tt::Com<FallbackBuilder, IDWriteFontFallbackBuild
     }
     ~FallbackBuilder() { pthread_mutex_destroy(&lock); }
 };
-} // namespace
+} // namespace tt_dwrite_fallback
 
 HRESULT dwrite_system_fallback(IDWriteFontFallback **out)
 {
     if (!out) return E_INVALIDARG;
-    static FontFallback *system = [] { auto m = std::make_shared<Mapping>(); m->system = true; return new FontFallback({ m }); }();
+    static tt_dwrite_fallback::FontFallback *system = [] { auto m = std::make_shared<tt_dwrite_fallback::Mapping>(); m->system = true; return new tt_dwrite_fallback::FontFallback({ m }); }();
     system->AddRef();
     *out = system;
     return S_OK;
@@ -273,6 +302,6 @@ HRESULT dwrite_system_fallback(IDWriteFontFallback **out)
 HRESULT dwrite_create_fallback_builder(IDWriteFontFallbackBuilder **out)
 {
     if (!out) return E_INVALIDARG;
-    *out = new FallbackBuilder();
-    return S_OK;
+    *out = new (std::nothrow) tt_dwrite_fallback::FallbackBuilder();
+    return *out ? S_OK : E_OUTOFMEMORY;
 }

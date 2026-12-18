@@ -32,8 +32,13 @@ typedef struct { DWORD dwLowDateTime, dwHighDateTime; } FILETIME;
 #define DWRITE_E_NOFONT ((HRESULT)0x88985002)
 #define DWRITE_E_FILENOTFOUND ((HRESULT)0x88985003)
 #define DWRITE_E_ALREADYREGISTERED ((HRESULT)0x88985006)
+#define DWRITE_E_UNSUPPORTEDOPERATION ((HRESULT)0x88985009)
 #define DWRITE_E_NOCOLOR ((HRESULT)0x8898500C)
 #define DWRITE_E_FLOWDIRECTIONCONFLICTS ((HRESULT)0x8898500B)   /* reading and flow directions not perpendicular */
+#define DWRITE_E_REMOTEFONT ((HRESULT)0x8898500D)
+#define DWRITE_E_DOWNLOADCANCELLED ((HRESULT)0x8898500E)
+#define DWRITE_E_DOWNLOADFAILED ((HRESULT)0x8898500F)
+#define DWRITE_E_TOOMANYDOWNLOADS ((HRESULT)0x88985010)
 #define E_NOT_SUFFICIENT_BUFFER_ ((HRESULT)0x8007007A)
 #define E_NOT_VALID_STATE_ ((HRESULT)0x8007139F)   /* HRESULT_FROM_WIN32(ERROR_INVALID_STATE) */
 
@@ -78,6 +83,39 @@ TT_GUID(IID_IDWriteFontFace3, 0xd37d7598, 0x09be, 0x4222, 0xa2, 0x36, 0x20, 0x81
 TT_GUID(IID_IDWriteFontSetBuilder, 0x2f642afe, 0x9c68, 0x4f40, 0xb8, 0xbe, 0x45, 0x74, 0x01, 0xaf, 0xcb, 0x3d);
 TT_GUID(IID_IDWriteFactory3, 0x9a1b41c3, 0xd3bb, 0x466a, 0x87, 0xfc, 0xfe, 0x67, 0x55, 0x6a, 0x3b, 0x65);
 TT_GUID(IID_IDWriteGdiInterop1, 0x4556be70, 0x3abd, 0x4f70, 0x90, 0xbe, 0x42, 0x17, 0x80, 0xa6, 0xf5, 0x15);
+/* DirectWrite 3 modern (Win10 RS2+ / Win11, dwrite_3.h) */
+TT_GUID(IID_IDWriteFactory4, 0x4b0b5bd3, 0x0797, 0x4549, 0x8a, 0xc5, 0xfe, 0x91, 0x5c, 0xc5, 0x38, 0x56);
+TT_GUID(IID_IDWriteFactory5, 0x958db99a, 0xbe2a, 0x4f09, 0xaf, 0x7d, 0x65, 0x18, 0x98, 0x03, 0xd1, 0xd3);
+TT_GUID(IID_IDWriteFactory6, 0xf3744d80, 0x21f7, 0x42eb, 0xb3, 0x5d, 0x99, 0x5b, 0xc7, 0x2f, 0xc2, 0x23);
+TT_GUID(IID_IDWriteFactory7, 0x35d0e0b3, 0x9076, 0x4d2e, 0xa0, 0x16, 0xa9, 0x1b, 0x56, 0x8a, 0x06, 0xb4);
+TT_GUID(IID_IDWriteFactory8, 0xee0a7fb5, 0xdef4, 0x4c23, 0xa4, 0x54, 0xc9, 0xc7, 0xdc, 0x87, 0x83, 0x98);
+TT_GUID(IID_IDWriteFontFace4, 0x27f2a904, 0x4eb8, 0x441d, 0x96, 0x78, 0x05, 0x63, 0xf5, 0x3e, 0x3e, 0x2f);
+TT_GUID(IID_IDWriteFontFace5, 0x98eff3a5, 0xb667, 0x479a, 0xb1, 0x45, 0xe2, 0xfa, 0x5b, 0x9f, 0xdc, 0x29);
+TT_GUID(IID_IDWriteFontFace6, 0xc4b1fe1b, 0x6e84, 0x47d5, 0xb5, 0x4c, 0xa5, 0x97, 0x98, 0x1b, 0x06, 0xad);
+TT_GUID(IID_IDWriteFontFace7, 0x3945b85b, 0xbc95, 0x40f7, 0xb7, 0x2c, 0x8b, 0x73, 0xbf, 0xc7, 0xe1, 0x3b);
+TT_GUID(IID_IDWritePaintReader, 0x8128e912, 0x3b97, 0x42a5, 0xab, 0x6c, 0x24, 0xaa, 0xd3, 0xa8, 0x6e, 0x54);
+TT_GUID(IID_IDWriteColorGlyphRunEnumerator1, 0x7c5f86da, 0xc7a1, 0x4f05, 0xb8, 0xe1, 0x55, 0xa1, 0x79, 0xfe, 0x5a, 0x35);
+TT_GUID(IID_IDWriteBitmapRenderTarget2, 0xc553a742, 0xfc01, 0x44da, 0xa6, 0x6e, 0xb8, 0xb9, 0xed, 0x6c, 0x39, 0x95);
+TT_GUID(IID_IDWriteBitmapRenderTarget3, 0xaeec37db, 0xc337, 0x40f1, 0x8e, 0x2a, 0x9a, 0x41, 0xb1, 0x67, 0xb2, 0x38);
+TT_GUID(IID_IDWriteFontCollection2, 0x514039c6, 0x4617, 0x4064, 0xbf, 0x8b, 0x92, 0xea, 0x83, 0xe5, 0x06, 0xe0);
+TT_GUID(IID_IDWriteFontCollection3, 0xa4d055a6, 0xf9e3, 0x4e25, 0x93, 0xb7, 0x9e, 0x30, 0x9f, 0x3a, 0xf8, 0xe9);
+TT_GUID(IID_IDWriteFontFamily2, 0x3ed49e77, 0xa398, 0x4261, 0xb9, 0xcf, 0xc1, 0x26, 0xc2, 0x13, 0x1e, 0xf3);
+TT_GUID(IID_IDWriteFontList2, 0xc0763a34, 0x77af, 0x445a, 0xb7, 0x35, 0x08, 0xc3, 0x7b, 0x0a, 0x5b, 0xf5);
+TT_GUID(IID_IDWriteFontSet1, 0x7e9fda85, 0x6c92, 0x4053, 0xbc, 0x47, 0x7a, 0xe3, 0x53, 0x0d, 0xb4, 0xd3);
+TT_GUID(IID_IDWriteFontSet2, 0xdc7ead19, 0xe54c, 0x43af, 0xb2, 0xda, 0x4e, 0x2b, 0x79, 0xba, 0x3f, 0x7f);
+TT_GUID(IID_IDWriteFontSet3, 0x7c073ef2, 0xa7f4, 0x4045, 0x8c, 0x32, 0x8a, 0xb8, 0xae, 0x64, 0x0f, 0x90);
+TT_GUID(IID_IDWriteFontSet4, 0xeec175fc, 0xbea9, 0x4c86, 0x8b, 0x53, 0xcc, 0xbd, 0xd7, 0xdf, 0x0c, 0x82);
+TT_GUID(IID_IDWriteFontSetBuilder1, 0x3ff7715f, 0x3cdc, 0x4dc6, 0x9b, 0x72, 0xec, 0x56, 0x21, 0xdc, 0xca, 0xfd);
+TT_GUID(IID_IDWriteFontSetBuilder2, 0xee5ba612, 0xb131, 0x463c, 0x8f, 0x4f, 0x31, 0x89, 0xb9, 0x40, 0x1e, 0x45);
+TT_GUID(IID_IDWriteFontResource, 0x1f803a76, 0x6871, 0x48e8, 0x98, 0x7f, 0xb9, 0x75, 0x55, 0x1c, 0x50, 0xf2);
+TT_GUID(IID_IDWriteFontFaceReference1, 0xc081fe77, 0x2fd1, 0x41ac, 0xa5, 0xa3, 0x34, 0x98, 0x3c, 0x4b, 0xa6, 0x1a);
+TT_GUID(IID_IDWriteInMemoryFontFileLoader, 0xdc102f47, 0xa12d, 0x4b1c, 0x82, 0x2d, 0x9e, 0x11, 0x7e, 0x33, 0x04, 0x3f);
+TT_GUID(IID_IDWriteRemoteFontFileLoader, 0x68648c83, 0x6ede, 0x46c0, 0xab, 0x46, 0x20, 0x08, 0x3a, 0x88, 0x7f, 0xde);
+TT_GUID(IID_IDWriteRemoteFontFileStream, 0x4db3757a, 0x2c72, 0x4ed9, 0xb2, 0xb6, 0x1a, 0xba, 0xbe, 0x1a, 0xff, 0x9c);
+TT_GUID(IID_IDWriteAsyncResult, 0xce25f8fd, 0x863b, 0x4d13, 0x96, 0x51, 0xc1, 0xf8, 0x8d, 0xc7, 0x3f, 0xe2);
+TT_GUID(IID_IDWriteFontFallback1, 0x2397599d, 0xdd0d, 0x4681, 0xbd, 0x6a, 0xf4, 0xf3, 0x1e, 0xaa, 0xde, 0x77);
+TT_GUID(IID_IDWriteTextFormat3, 0x6d3b5641, 0xe550, 0x430d, 0xa8, 0x5b, 0xb7, 0xbf, 0x48, 0xa9, 0x34, 0x27);
+TT_GUID(IID_IDWriteTextLayout4, 0x05a9bf42, 0x223f, 0x4441, 0xb5, 0xfb, 0x82, 0x63, 0x68, 0x5f, 0x55, 0xe9);
 
 /* ================================================================== interfaces (SDK vtable order) */
 
@@ -88,6 +126,16 @@ struct IDWriteFontCollectionLoader; struct IDWriteFontFileEnumerator; struct IDW
 struct IDWriteFontFaceReference; struct IDWriteFontFace3; struct IDWriteFontSet;
 struct IDWriteFontDownloadQueue; struct IDWriteStringList; struct IDWriteRenderingParams3;
 struct IDWriteFontCollection1; struct IDWriteFontFamily1; struct IDWriteFontSetBuilder;
+struct IDWriteFontFace4; struct IDWriteFontFace5; struct IDWriteFontFace6; struct IDWriteFontFace7;
+struct IDWritePaintReader; struct IDWriteColorGlyphRunEnumerator1;
+struct IDWriteBitmapRenderTarget2; struct IDWriteBitmapRenderTarget3;
+struct IDWriteFontCollection2; struct IDWriteFontCollection3; struct IDWriteFontFamily2; struct IDWriteFontList2;
+struct IDWriteFontSet1; struct IDWriteFontSet2; struct IDWriteFontSet3; struct IDWriteFontSet4;
+struct IDWriteFontSetBuilder1; struct IDWriteFontSetBuilder2;
+struct IDWriteFontResource; struct IDWriteFontFaceReference1;
+struct IDWriteInMemoryFontFileLoader; struct IDWriteRemoteFontFileLoader; struct IDWriteRemoteFontFileStream;
+struct IDWriteAsyncResult; struct IDWriteFontFallback1;
+struct IDWriteTextFormat3; struct IDWriteTextLayout4;
 
 struct DWRITE_FONT_METRICS_ { UINT16 designUnitsPerEm, ascent, descent; INT16 lineGap; UINT16 capHeight, xHeight; INT16 underlinePosition; UINT16 underlineThickness; INT16 strikethroughPosition; UINT16 strikethroughThickness; };
 struct DWRITE_GLYPH_METRICS_ { INT32 leftSideBearing; UINT32 advanceWidth; INT32 rightSideBearing, topSideBearing; UINT32 advanceHeight; INT32 bottomSideBearing, verticalOriginY; };
@@ -169,6 +217,145 @@ static_assert(sizeof(DWRITE_FONT_PROPERTY_) == (sizeof(void *) == 8 ? 24 : 12) &
               offsetof(DWRITE_FONT_PROPERTY_, propertyValue) == (sizeof(void *) == 8 ? 8 : 4) &&
               offsetof(DWRITE_FONT_PROPERTY_, localeName) == (sizeof(void *) == 8 ? 16 : 8) &&
               sizeof(FONTSIGNATURE_) == 24 && sizeof(FILETIME) == 8, "DirectWrite 3 layouts");
+
+/* Modern DirectWrite 3 (Win10 RS2+ / Win11) enums and structs */
+enum DWRITE_GLYPH_IMAGE_FORMATS_ : int {
+    DWRITE_GLYPH_IMAGE_FORMATS_NONE_ = 0,
+    DWRITE_GLYPH_IMAGE_FORMATS_TRUETYPE_ = 1 << 0,
+    DWRITE_GLYPH_IMAGE_FORMATS_CFF_ = 1 << 1,
+    DWRITE_GLYPH_IMAGE_FORMATS_COLR_ = 1 << 2,
+    DWRITE_GLYPH_IMAGE_FORMATS_SVG_ = 1 << 3,
+    DWRITE_GLYPH_IMAGE_FORMATS_PNG_ = 1 << 4,
+    DWRITE_GLYPH_IMAGE_FORMATS_JPEG_ = 1 << 5,
+    DWRITE_GLYPH_IMAGE_FORMATS_TIFF_ = 1 << 6,
+    DWRITE_GLYPH_IMAGE_FORMATS_PREMULTIPLIED_B8G8R8A8_ = 1 << 7,
+    DWRITE_GLYPH_IMAGE_FORMATS_COLR_PAINT_TREE_ = 1 << 8,
+};
+enum DWRITE_CONTAINER_TYPE_ : int {
+    DWRITE_CONTAINER_TYPE_UNKNOWN_ = 0,
+    DWRITE_CONTAINER_TYPE_WOFF_ = 1,
+    DWRITE_CONTAINER_TYPE_WOFF2_ = 2,
+};
+enum DWRITE_FONT_FAMILY_MODEL_ : int {
+    DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC_ = 0,
+    DWRITE_FONT_FAMILY_MODEL_WEIGHT_STRETCH_STYLE_ = 1,
+};
+enum DWRITE_FONT_AXIS_TAG_ : UINT32 {
+    DWRITE_FONT_AXIS_TAG_WEIGHT_ = 0x74686777u,       /* 'wght' */
+    DWRITE_FONT_AXIS_TAG_WIDTH_ = 0x68746477u,        /* 'wdth' */
+    DWRITE_FONT_AXIS_TAG_SLANT_ = 0x746e6c73u,        /* 'slnt' */
+    DWRITE_FONT_AXIS_TAG_OPTICAL_SIZE_ = 0x7a73706fu, /* 'opsz' */
+    DWRITE_FONT_AXIS_TAG_ITALIC_ = 0x6c617469u,       /* 'ital' */
+};
+struct DWRITE_FONT_AXIS_VALUE_ {
+    UINT32 axisTag;
+    FLOAT value;
+};
+struct DWRITE_FONT_AXIS_RANGE_ {
+    UINT32 axisTag;
+    FLOAT minValue;
+    FLOAT maxValue;
+};
+enum DWRITE_FONT_AXIS_ATTRIBUTES_ : int {
+    DWRITE_FONT_AXIS_ATTRIBUTES_NONE_ = 0,
+    DWRITE_FONT_AXIS_ATTRIBUTES_VARIABLE_ = 1,
+    DWRITE_FONT_AXIS_ATTRIBUTES_HIDDEN_ = 2,
+};
+enum DWRITE_AUTOMATIC_FONT_AXES_ : int {
+    DWRITE_AUTOMATIC_FONT_AXES_NONE_ = 0,
+    DWRITE_AUTOMATIC_FONT_AXES_OPTICAL_SIZE_ = 1,
+};
+enum DWRITE_FONT_SOURCE_TYPE_ : int {
+    DWRITE_FONT_SOURCE_TYPE_UNKNOWN_ = 0,
+    DWRITE_FONT_SOURCE_TYPE_PER_MACHINE_ = 1,
+    DWRITE_FONT_SOURCE_TYPE_PER_USER_ = 2,
+    DWRITE_FONT_SOURCE_TYPE_APPX_PACKAGE_ = 3,
+    DWRITE_FONT_SOURCE_TYPE_REMOTE_FONT_PROVIDER_ = 4,
+};
+struct DWRITE_SIZE_U_ { UINT32 width, height; };
+struct DWRITE_POINT_2L_ { INT32 x, y; };
+struct DWRITE_RECT_F_ { FLOAT left, top, right, bottom; };
+struct DWRITE_GLYPH_IMAGE_DATA_ {
+    const void *imageData;
+    UINT32 imageDataSize;
+    UINT32 uniqueDataId;
+    UINT32 pixelsPerEm;
+    DWRITE_SIZE_U_ pixelSize;
+    DWRITE_POINT_2L_ horizontalLeftOrigin;
+    DWRITE_POINT_2L_ horizontalRightOrigin;
+    DWRITE_POINT_2L_ verticalTopOrigin;
+    DWRITE_POINT_2L_ verticalBottomOrigin;
+};
+struct DWRITE_COLOR_GLYPH_RUN1_ {
+    DWRITE_COLOR_GLYPH_RUN_ base;
+    DWRITE_GLYPH_IMAGE_FORMATS_ glyphImageFormat;
+    int measuringMode;
+};
+struct DWRITE_FILE_FRAGMENT_ {
+    UINT64 fileOffset;
+    UINT64 fragmentSize;
+};
+struct DWRITE_BITMAP_DATA_BGRA32_ {
+    UINT32 width;
+    UINT32 height;
+    UINT32 *pixels;
+};
+enum DWRITE_PAINT_FEATURE_LEVEL_ : int {
+    DWRITE_PAINT_FEATURE_LEVEL_NONE_ = 0,
+    DWRITE_PAINT_FEATURE_LEVEL_COLR_V0_ = 1,
+    DWRITE_PAINT_FEATURE_LEVEL_COLR_V1_ = 2,
+};
+enum DWRITE_PAINT_TYPE_ : int {
+    DWRITE_PAINT_TYPE_NONE_ = 0,
+    DWRITE_PAINT_TYPE_LAYERS_ = 1,
+    DWRITE_PAINT_TYPE_SOLID_GLYPH_ = 2,
+    DWRITE_PAINT_TYPE_SOLID_ = 3,
+    DWRITE_PAINT_TYPE_LINEAR_GRADIENT_ = 4,
+    DWRITE_PAINT_TYPE_RADIAL_GRADIENT_ = 5,
+    DWRITE_PAINT_TYPE_SWEEP_GRADIENT_ = 6,
+    DWRITE_PAINT_TYPE_GLYPH_ = 7,
+    DWRITE_PAINT_TYPE_COLOR_GLYPH_ = 8,
+    DWRITE_PAINT_TYPE_TRANSFORM_ = 9,
+    DWRITE_PAINT_TYPE_COMPOSITE_ = 10,
+};
+enum DWRITE_PAINT_ATTRIBUTES_ : int {
+    DWRITE_PAINT_ATTRIBUTES_NONE_ = 0,
+    DWRITE_PAINT_ATTRIBUTES_USES_PALETTE_ = 1,
+    DWRITE_PAINT_ATTRIBUTES_USES_TEXT_COLOR_ = 2,
+};
+struct DWRITE_PAINT_COLOR_ {
+    DWRITE_COLOR_F_ value;
+    UINT16 paletteEntryIndex;
+    FLOAT alphaMultiplier;
+    DWRITE_PAINT_ATTRIBUTES_ colorAttributes;
+};
+struct DWRITE_GRADIENT_STOP_ {
+    FLOAT position;
+    DWRITE_COLOR_F_ color;
+};
+struct DWRITE_PAINT_ELEMENT_ {
+    DWRITE_PAINT_TYPE_ paintType;
+    union {
+        struct { UINT32 childCount; } layers;
+        struct { UINT32 glyphIndex; DWRITE_PAINT_COLOR_ color; } solidGlyph;
+        DWRITE_PAINT_COLOR_ solid;
+        struct { UINT32 extendMode, gradientStopCount; FLOAT x0, y0, x1, y1, x2, y2; } linearGradient;
+        struct { UINT32 extendMode, gradientStopCount; FLOAT x0, y0, radius0, x1, y1, radius1; } radialGradient;
+        struct { UINT32 extendMode, gradientStopCount; FLOAT centerX, centerY, startAngle, endAngle; } sweepGradient;
+        struct { UINT32 glyphIndex; } glyph;
+        struct { UINT32 glyphIndex; DWRITE_RECT_F_ clipBox; } colorGlyph;
+        DWRITE_MATRIX_ transform;
+        struct { int mode; } composite;
+    } paint;
+};
+static_assert(sizeof(DWRITE_FONT_AXIS_VALUE_) == 8 && sizeof(DWRITE_FONT_AXIS_RANGE_) == 12 &&
+              sizeof(DWRITE_GLYPH_IMAGE_DATA_) == (sizeof(void *) == 8 ? 64 : 56) &&
+              sizeof(DWRITE_COLOR_GLYPH_RUN1_) == (sizeof(void *) == 8 ? 96 : 72) &&
+              offsetof(DWRITE_COLOR_GLYPH_RUN1_, glyphImageFormat) == (sizeof(void *) == 8 ? 88 : 64) &&
+              sizeof(DWRITE_FILE_FRAGMENT_) == 16 &&
+              sizeof(DWRITE_BITMAP_DATA_BGRA32_) == (sizeof(void *) == 8 ? 16 : 12) &&
+              sizeof(DWRITE_PAINT_COLOR_) == 28 && sizeof(DWRITE_PAINT_ELEMENT_) == 36 &&
+              sizeof(DWRITE_GRADIENT_STOP_) == 20, "DirectWrite 3 modern layouts");
 
 struct IDWriteGeometrySink : tt::IUnknown {   /* ID2D1SimplifiedGeometrySink, implemented by the caller */
     virtual void WINAPI SetFillMode(int mode) = 0;
@@ -285,6 +472,16 @@ struct IDWriteBitmapRenderTarget1 : IDWriteBitmapRenderTarget {
     virtual int WINAPI GetTextAntialiasMode() = 0;
     virtual HRESULT WINAPI SetTextAntialiasMode(int mode) = 0;
 };
+struct IDWriteBitmapRenderTarget2 : IDWriteBitmapRenderTarget1 {
+    virtual HRESULT WINAPI GetBitmapData(DWRITE_BITMAP_DATA_BGRA32_ *bitmap_data) = 0;
+};
+struct IDWriteBitmapRenderTarget3 : IDWriteBitmapRenderTarget2 {
+    virtual DWRITE_PAINT_FEATURE_LEVEL_ WINAPI GetPaintFeatureLevel() = 0;
+    virtual HRESULT WINAPI DrawPaintGlyphRun(FLOAT origin_x, FLOAT origin_y, int measuring_mode, const DWRITE_GLYPH_RUN_ *run,
+        DWRITE_GLYPH_IMAGE_FORMATS_ image_format, DWORD text_color, UINT32 palette_index, RECT_ *black_box) = 0;
+    virtual HRESULT WINAPI DrawGlyphRunWithColorSupport(FLOAT origin_x, FLOAT origin_y, int measuring_mode, const DWRITE_GLYPH_RUN_ *run,
+        IDWriteRenderingParams *params, DWORD text_color, UINT32 palette_index, RECT_ *black_box) = 0;
+};
 struct IDWriteGdiInterop : tt::IUnknown {
     virtual HRESULT WINAPI CreateFontFromLOGFONT(const LOGFONTW_ *lf, IDWriteFont **font) = 0;
     virtual HRESULT WINAPI ConvertFontToLOGFONT(IDWriteFont *font, LOGFONTW_ *lf, BOOL *system) = 0;
@@ -367,9 +564,18 @@ struct IDWriteColorGlyphRunEnumerator : tt::IUnknown {
     virtual HRESULT WINAPI MoveNext(BOOL *has_run) = 0;
     virtual HRESULT WINAPI GetCurrentRun(const DWRITE_COLOR_GLYPH_RUN_ **run) = 0;
 };
+struct IDWriteColorGlyphRunEnumerator1 : IDWriteColorGlyphRunEnumerator {
+    virtual HRESULT WINAPI GetCurrentRun(const DWRITE_COLOR_GLYPH_RUN1_ **run) = 0;
+    using IDWriteColorGlyphRunEnumerator::GetCurrentRun;
+};
 struct IDWriteFontFallback : tt::IUnknown {
     virtual HRESULT WINAPI MapCharacters(IDWriteTextAnalysisSource *src, UINT32 pos, UINT32 len, IDWriteFontCollection *base_coll, const WCHAR *base_family,
         int weight, int style, int stretch, UINT32 *mapped_len, IDWriteFont **mapped_font, FLOAT *scale) = 0;
+};
+struct IDWriteFontFallback1 : IDWriteFontFallback {
+    virtual HRESULT WINAPI MapCharacters(IDWriteTextAnalysisSource *src, UINT32 pos, UINT32 len, IDWriteFontCollection *base_coll, const WCHAR *family_name,
+        const DWRITE_FONT_AXIS_VALUE_ *axis_values, UINT32 num_values, UINT32 *mapped_len, FLOAT *scale, IDWriteFontFace5 **fontface) = 0;
+    using IDWriteFontFallback::MapCharacters;
 };
 struct IDWriteFontFallbackBuilder : tt::IUnknown {
     virtual HRESULT WINAPI AddMapping(const DWRITE_UNICODE_RANGE_ *ranges, UINT32 range_count, const WCHAR **families, UINT32 family_count,
@@ -497,6 +703,185 @@ struct IDWriteGdiInterop1 : IDWriteGdiInterop {
     virtual HRESULT WINAPI GetFontSignature(IDWriteFontFace *face, FONTSIGNATURE_ *sig) = 0;
     virtual HRESULT WINAPI GetFontSignature(IDWriteFont *font, FONTSIGNATURE_ *sig) = 0;
     virtual HRESULT WINAPI GetMatchingFontsByLOGFONT(const LOGFONTW_ *lf, IDWriteFontSet *fontset, IDWriteFontSet **subset) = 0;
+};
+
+/* ---- Modern DirectWrite 3 interfaces (Win10 RS2+ / Win11, exact MSVC/MinGW C Vtbl slot order) */
+struct IDWriteAsyncResult : tt::IUnknown {
+    virtual HANDLE WINAPI GetWaitHandle() = 0;
+    virtual HRESULT WINAPI GetResult() = 0;
+};
+struct IDWriteRemoteFontFileStream : IDWriteFontFileStream {
+    virtual HRESULT WINAPI GetLocalFileSize(UINT64 *size) = 0;
+    virtual HRESULT WINAPI GetFileFragmentLocality(UINT64 offset, UINT64 size, BOOL *is_local, UINT64 *partial_size) = 0;
+    virtual int WINAPI GetLocality() = 0;
+    virtual HRESULT WINAPI BeginDownload(const GUID *operation_id, const DWRITE_FILE_FRAGMENT_ *fragments, UINT32 fragment_count, IDWriteAsyncResult **async_result) = 0;
+};
+struct IDWriteRemoteFontFileLoader : IDWriteFontFileLoader {
+    virtual HRESULT WINAPI CreateRemoteStreamFromKey(const void *key, UINT32 key_size, IDWriteRemoteFontFileStream **stream) = 0;
+    virtual HRESULT WINAPI GetLocalityFromKey(const void *key, UINT32 key_size, int *locality) = 0;
+    virtual HRESULT WINAPI CreateFontFileReferenceFromUrl(IDWriteFactory_ *factory, const WCHAR *base_url, const WCHAR *file_url, IDWriteFontFile **fontfile) = 0;
+};
+struct IDWriteInMemoryFontFileLoader : IDWriteFontFileLoader {
+    virtual HRESULT WINAPI CreateInMemoryFontFileReference(IDWriteFactory_ *factory, const void *data, UINT32 data_size, tt::IUnknown *owner, IDWriteFontFile **fontfile) = 0;
+    virtual UINT32 WINAPI GetFileCount() = 0;
+};
+struct IDWritePaintReader : tt::IUnknown {
+    virtual HRESULT WINAPI SetCurrentGlyph(UINT32 glyph_index, DWRITE_PAINT_ELEMENT_ *paint_element, UINT32 struct_size, DWRITE_RECT_F_ *clip_box, DWRITE_PAINT_ATTRIBUTES_ *glyph_attributes) = 0;
+    virtual HRESULT WINAPI SetTextColor(const DWRITE_COLOR_F_ *text_color) = 0;
+    virtual HRESULT WINAPI SetColorPaletteIndex(UINT32 color_palette_index) = 0;
+    virtual HRESULT WINAPI SetCustomColorPalette(const DWRITE_COLOR_F_ *palette_entries, UINT32 palette_entry_count) = 0;
+    virtual HRESULT WINAPI MoveToFirstChild(DWRITE_PAINT_ELEMENT_ *paint_element, UINT32 struct_size) = 0;
+    virtual HRESULT WINAPI MoveToNextSibling(DWRITE_PAINT_ELEMENT_ *paint_element, UINT32 struct_size) = 0;
+    virtual HRESULT WINAPI MoveToParent() = 0;
+    virtual HRESULT WINAPI GetGradientStops(UINT32 first_gradient_stop_index, UINT32 gradient_stop_count, DWRITE_GRADIENT_STOP_ *gradient_stops) = 0;
+    virtual HRESULT WINAPI GetGradientStopColors(UINT32 first_gradient_stop_index, UINT32 gradient_stop_count, DWRITE_PAINT_COLOR_ *gradient_stop_colors) = 0;
+};
+struct IDWriteFontFaceReference1 : IDWriteFontFaceReference {
+    virtual HRESULT WINAPI CreateFontFace(IDWriteFontFace5 **fontface) = 0;
+    virtual UINT32 WINAPI GetFontAxisValueCount() = 0;
+    virtual HRESULT WINAPI GetFontAxisValues(DWRITE_FONT_AXIS_VALUE_ *values, UINT32 num_values) = 0;
+    using IDWriteFontFaceReference::CreateFontFace;
+};
+struct IDWriteFontResource : tt::IUnknown {
+    virtual HRESULT WINAPI GetFontFile(IDWriteFontFile **fontfile) = 0;
+    virtual UINT32 WINAPI GetFontFaceIndex() = 0;
+    virtual UINT32 WINAPI GetFontAxisCount() = 0;
+    virtual HRESULT WINAPI GetDefaultFontAxisValues(DWRITE_FONT_AXIS_VALUE_ *values, UINT32 num_values) = 0;
+    virtual HRESULT WINAPI GetFontAxisRanges(DWRITE_FONT_AXIS_RANGE_ *ranges, UINT32 num_ranges) = 0;
+    virtual DWRITE_FONT_AXIS_ATTRIBUTES_ WINAPI GetFontAxisAttributes(UINT32 axis) = 0;
+    virtual HRESULT WINAPI GetAxisNames(UINT32 axis, IDWriteLocalizedStrings **names) = 0;
+    virtual UINT32 WINAPI GetAxisValueNameCount(UINT32 axis) = 0;
+    virtual HRESULT WINAPI GetAxisValueNames(UINT32 axis, UINT32 axis_value, DWRITE_FONT_AXIS_RANGE_ *axis_range, IDWriteLocalizedStrings **names) = 0;
+    virtual BOOL WINAPI HasVariations() = 0;
+    virtual HRESULT WINAPI CreateFontFace(int simulations, const DWRITE_FONT_AXIS_VALUE_ *axis_values, UINT32 num_values, IDWriteFontFace5 **fontface) = 0;
+    virtual HRESULT WINAPI CreateFontFaceReference(int simulations, const DWRITE_FONT_AXIS_VALUE_ *axis_values, UINT32 num_values, IDWriteFontFaceReference1 **reference) = 0;
+};
+struct IDWriteFontFace4 : IDWriteFontFace3 {
+    virtual HRESULT WINAPI GetGlyphImageFormats(UINT16 glyph, UINT32 ppem_first, UINT32 ppem_last, DWRITE_GLYPH_IMAGE_FORMATS_ *formats) = 0;
+    virtual DWRITE_GLYPH_IMAGE_FORMATS_ WINAPI GetGlyphImageFormats() = 0;
+    virtual HRESULT WINAPI GetGlyphImageData(UINT16 glyph, UINT32 ppem, DWRITE_GLYPH_IMAGE_FORMATS_ format, DWRITE_GLYPH_IMAGE_DATA_ *data, void **context) = 0;
+    virtual void WINAPI ReleaseGlyphImageData(void *context) = 0;
+};
+struct IDWriteFontFace5 : IDWriteFontFace4 {
+    virtual UINT32 WINAPI GetFontAxisValueCount() = 0;
+    virtual HRESULT WINAPI GetFontAxisValues(DWRITE_FONT_AXIS_VALUE_ *values, UINT32 value_count) = 0;
+    virtual BOOL WINAPI HasVariations() = 0;
+    virtual HRESULT WINAPI GetFontResource(IDWriteFontResource **resource) = 0;
+    virtual BOOL WINAPI Equals(IDWriteFontFace *fontface) = 0;
+};
+struct IDWriteFontFace6 : IDWriteFontFace5 {
+    virtual HRESULT WINAPI GetFamilyNames(DWRITE_FONT_FAMILY_MODEL_ font_family_model, IDWriteLocalizedStrings **names) = 0;
+    virtual HRESULT WINAPI GetFaceNames(DWRITE_FONT_FAMILY_MODEL_ font_family_model, IDWriteLocalizedStrings **names) = 0;
+    using IDWriteFontFace3::GetFamilyNames;
+    using IDWriteFontFace3::GetFaceNames;
+};
+struct IDWriteFontFace7 : IDWriteFontFace6 {
+    virtual DWRITE_PAINT_FEATURE_LEVEL_ WINAPI GetPaintFeatureLevel(DWRITE_GLYPH_IMAGE_FORMATS_ glyph_image_format) = 0;
+    virtual HRESULT WINAPI CreatePaintReader(DWRITE_GLYPH_IMAGE_FORMATS_ glyph_image_format, DWRITE_PAINT_FEATURE_LEVEL_ paint_feature_level, IDWritePaintReader **paint_reader) = 0;
+};
+struct IDWriteFontList2 : IDWriteFontList1 {
+    virtual HRESULT WINAPI GetFontSet(IDWriteFontSet1 **fontset) = 0;
+};
+struct IDWriteFontFamily2 : IDWriteFontFamily1 {
+    virtual HRESULT WINAPI GetMatchingFonts(const DWRITE_FONT_AXIS_VALUE_ *axis_values, UINT32 num_values, IDWriteFontList2 **fontlist) = 0;
+    virtual HRESULT WINAPI GetFontSet(IDWriteFontSet1 **fontset) = 0;
+    using IDWriteFontFamily::GetMatchingFonts;
+};
+struct IDWriteFontCollection2 : IDWriteFontCollection1 {
+    virtual HRESULT WINAPI GetFontFamily(UINT32 index, IDWriteFontFamily2 **family) = 0;
+    virtual HRESULT WINAPI GetMatchingFonts(const WCHAR *family_name, const DWRITE_FONT_AXIS_VALUE_ *axis_values, UINT32 num_values, IDWriteFontList2 **fontlist) = 0;
+    virtual DWRITE_FONT_FAMILY_MODEL_ WINAPI GetFontFamilyModel() = 0;
+    virtual HRESULT WINAPI GetFontSet(IDWriteFontSet1 **fontset) = 0;
+    using IDWriteFontCollection1::GetFontFamily;
+    using IDWriteFontCollection1::GetFontSet;
+};
+struct IDWriteFontCollection3 : IDWriteFontCollection2 {
+    virtual HANDLE WINAPI GetExpirationEvent() = 0;
+};
+struct IDWriteFontSet1 : IDWriteFontSet {
+    virtual HRESULT WINAPI GetMatchingFonts(const DWRITE_FONT_PROPERTY_ *property, const DWRITE_FONT_AXIS_VALUE_ *axis_values, UINT32 num_values, IDWriteFontSet1 **fontset) = 0;
+    virtual HRESULT WINAPI GetFirstFontResources(IDWriteFontSet1 **fontset) = 0;
+    virtual HRESULT WINAPI GetFilteredFonts(const UINT32 *indices, UINT32 num_indices, IDWriteFontSet1 **fontset) = 0;
+    virtual HRESULT WINAPI GetFilteredFonts(const DWRITE_FONT_AXIS_RANGE_ *axis_ranges, UINT32 num_ranges, BOOL select_any_range, IDWriteFontSet1 **fontset) = 0;
+    virtual HRESULT WINAPI GetFilteredFonts(const DWRITE_FONT_PROPERTY_ *props, UINT32 num_properties, BOOL select_any_property, IDWriteFontSet1 **fontset) = 0;
+    virtual HRESULT WINAPI GetFilteredFontIndices(const DWRITE_FONT_AXIS_RANGE_ *ranges, UINT32 num_ranges, BOOL select_any_range, UINT32 *indices, UINT32 num_indices, UINT32 *actual_num_indices) = 0;
+    virtual HRESULT WINAPI GetFilteredFontIndices(const DWRITE_FONT_PROPERTY_ *props, UINT32 num_properties, BOOL select_any_property, UINT32 *indices, UINT32 num_indices, UINT32 *actual_num_indices) = 0;
+    virtual HRESULT WINAPI GetFontAxisRanges(UINT32 font_index, DWRITE_FONT_AXIS_RANGE_ *axis_ranges, UINT32 num_ranges, UINT32 *actual_num_ranges) = 0;
+    virtual HRESULT WINAPI GetFontAxisRanges(DWRITE_FONT_AXIS_RANGE_ *axis_ranges, UINT32 num_ranges, UINT32 *actual_num_ranges) = 0;
+    virtual HRESULT WINAPI GetFontFaceReference(UINT32 index, IDWriteFontFaceReference1 **reference) = 0;
+    virtual HRESULT WINAPI CreateFontResource(UINT32 index, IDWriteFontResource **resource) = 0;
+    virtual HRESULT WINAPI CreateFontFace(UINT32 index, IDWriteFontFace5 **fontface) = 0;
+    virtual int WINAPI GetFontLocality(UINT32 index) = 0;
+    using IDWriteFontSet::GetMatchingFonts;
+    using IDWriteFontSet::GetFontFaceReference;
+};
+struct IDWriteFontSet2 : IDWriteFontSet1 {
+    virtual HANDLE WINAPI GetExpirationEvent() = 0;
+};
+struct IDWriteFontSet3 : IDWriteFontSet2 {
+    virtual DWRITE_FONT_SOURCE_TYPE_ WINAPI GetFontSourceType(UINT32 index) = 0;
+    virtual UINT32 WINAPI GetFontSourceNameLength(UINT32 index) = 0;
+    virtual HRESULT WINAPI GetFontSourceName(UINT32 index, WCHAR *buffer, UINT32 buffer_size) = 0;
+};
+struct IDWriteFontSet4 : IDWriteFontSet3 {
+    virtual UINT32 WINAPI ConvertWeightStretchStyleToFontAxisValues(const DWRITE_FONT_AXIS_VALUE_ *input_axis_values, UINT32 input_axis_count,
+        int weight, int stretch, int style, FLOAT size, DWRITE_FONT_AXIS_VALUE_ *output_axis_values) = 0;
+    virtual HRESULT WINAPI GetMatchingFonts(const WCHAR *family_name, const DWRITE_FONT_AXIS_VALUE_ *axis_values, UINT32 axis_value_count,
+        int allowed_simulations, IDWriteFontSet4 **fonts) = 0;
+    using IDWriteFontSet1::GetMatchingFonts;
+};
+struct IDWriteFontSetBuilder1 : IDWriteFontSetBuilder {
+    virtual HRESULT WINAPI AddFontFile(IDWriteFontFile *file) = 0;
+};
+struct IDWriteFontSetBuilder2 : IDWriteFontSetBuilder1 {
+    virtual HRESULT WINAPI AddFont(IDWriteFontFile *fontfile, UINT32 face_index, int simulations, const DWRITE_FONT_AXIS_VALUE_ *axis_values, UINT32 num_values,
+        const DWRITE_FONT_AXIS_RANGE_ *axis_ranges, UINT32 num_ranges, const DWRITE_FONT_PROPERTY_ *props, UINT32 num_properties) = 0;
+    virtual HRESULT WINAPI AddFontFile(const WCHAR *filepath) = 0;
+    using IDWriteFontSetBuilder1::AddFontFile;
+};
+struct IDWriteFactory4 : IDWriteFactory3 {
+    virtual HRESULT WINAPI TranslateColorGlyphRun(POINT2F baseline_origin, const DWRITE_GLYPH_RUN_ *run, const DWRITE_GLYPH_RUN_DESCRIPTION_ *run_desc,
+        DWRITE_GLYPH_IMAGE_FORMATS_ desired_formats, int measuring_mode, const DWRITE_MATRIX_ *transform, UINT32 palette, IDWriteColorGlyphRunEnumerator1 **layers) = 0;
+    virtual HRESULT WINAPI ComputeGlyphOrigins(const DWRITE_GLYPH_RUN_ *run, POINT2F baseline_origin, POINT2F *origins) = 0;
+    virtual HRESULT WINAPI ComputeGlyphOrigins(const DWRITE_GLYPH_RUN_ *run, int measuring_mode, POINT2F baseline_origin, const DWRITE_MATRIX_ *transform, POINT2F *origins) = 0;
+    using IDWriteFactory2::TranslateColorGlyphRun;
+};
+struct IDWriteFactory5 : IDWriteFactory4 {
+    virtual HRESULT WINAPI CreateFontSetBuilder(IDWriteFontSetBuilder1 **fontset_builder) = 0;
+    virtual HRESULT WINAPI CreateInMemoryFontFileLoader(IDWriteInMemoryFontFileLoader **loader) = 0;
+    virtual HRESULT WINAPI CreateHttpFontFileLoader(const WCHAR *referrer_url, const WCHAR *extra_headers, IDWriteRemoteFontFileLoader **loader) = 0;
+    virtual DWRITE_CONTAINER_TYPE_ WINAPI AnalyzeContainerType(const void *data, UINT32 data_size) = 0;
+    virtual HRESULT WINAPI UnpackFontFile(DWRITE_CONTAINER_TYPE_ container_type, const void *data, UINT32 data_size, IDWriteFontFileStream **stream) = 0;
+    using IDWriteFactory3::CreateFontSetBuilder;
+};
+struct IDWriteFactory6 : IDWriteFactory5 {
+    virtual HRESULT WINAPI CreateFontFaceReference(IDWriteFontFile *file, UINT32 face_index, int simulations,
+        const DWRITE_FONT_AXIS_VALUE_ *axis_values, UINT32 num_axis, IDWriteFontFaceReference1 **face_ref) = 0;
+    virtual HRESULT WINAPI CreateFontResource(IDWriteFontFile *file, UINT32 face_index, IDWriteFontResource **resource) = 0;
+    virtual HRESULT WINAPI GetSystemFontSet(BOOL include_downloadable, IDWriteFontSet1 **fontset) = 0;
+    virtual HRESULT WINAPI GetSystemFontCollection(BOOL include_downloadable, DWRITE_FONT_FAMILY_MODEL_ family_model, IDWriteFontCollection2 **collection) = 0;
+    virtual HRESULT WINAPI CreateFontCollectionFromFontSet(IDWriteFontSet *fontset, DWRITE_FONT_FAMILY_MODEL_ family_model, IDWriteFontCollection2 **collection) = 0;
+    virtual HRESULT WINAPI CreateFontSetBuilder(IDWriteFontSetBuilder2 **builder) = 0;
+    virtual HRESULT WINAPI CreateTextFormat(const WCHAR *family_name, IDWriteFontCollection *collection, const DWRITE_FONT_AXIS_VALUE_ *axis_values, UINT32 num_axis,
+        FLOAT font_size, const WCHAR *locale_name, IDWriteTextFormat3 **format) = 0;
+    using IDWriteFactory3::CreateFontFaceReference;
+    using IDWriteFactory3::GetSystemFontSet;
+    using IDWriteFactory3::GetSystemFontCollection;
+    using IDWriteFactory3::CreateFontCollectionFromFontSet;
+    using IDWriteFactory5::CreateFontSetBuilder;
+    using IDWriteFactory_::CreateTextFormat;
+};
+struct IDWriteFactory7 : IDWriteFactory6 {
+    virtual HRESULT WINAPI GetSystemFontSet(BOOL include_downloadable, IDWriteFontSet2 **fontset) = 0;
+    virtual HRESULT WINAPI GetSystemFontCollection(BOOL include_downloadable, DWRITE_FONT_FAMILY_MODEL_ family_model, IDWriteFontCollection3 **collection) = 0;
+    using IDWriteFactory6::GetSystemFontSet;
+    using IDWriteFactory6::GetSystemFontCollection;
+};
+struct IDWriteFactory8 : IDWriteFactory7 {
+    virtual HRESULT WINAPI TranslateColorGlyphRun(POINT2F origin, const DWRITE_GLYPH_RUN_ *glyph_run, const DWRITE_GLYPH_RUN_DESCRIPTION_ *glyph_run_desc,
+        DWRITE_GLYPH_IMAGE_FORMATS_ image_formats, DWRITE_PAINT_FEATURE_LEVEL_ feature_level, int measuring_mode,
+        const DWRITE_MATRIX_ *world_and_dpi_transform, UINT32 palette_index, IDWriteColorGlyphRunEnumerator1 **enumerator) = 0;
+    using IDWriteFactory4::TranslateColorGlyphRun;
 };
 
 /* an opened face: a file (mapped) or memory, with its own lock (FT_Face is not thread-safe) */
@@ -640,12 +1025,32 @@ constexpr UINT32 DWRITE_MAX_GLYPHS = 1u << 24;   /* in one run; more is E_OUTOFM
 /* the font's advances for a run that has none, in the measuring mode */
 HRESULT dwrite_run_advances(const DWRITE_GLYPH_RUN_ *run, int measuring, FLOAT ppd, const DWRITE_MATRIX_ *t, std::vector<FLOAT> &adv);
 HRESULT dwrite_translate_color_run(FLOAT x, FLOAT y, const DWRITE_GLYPH_RUN_ *run, int measuring, const DWRITE_MATRIX_ *t, UINT32 palette, IDWriteColorGlyphRunEnumerator **out);
+HRESULT dwrite_translate_color_run1(FLOAT x, FLOAT y, const DWRITE_GLYPH_RUN_ *run, DWRITE_GLYPH_IMAGE_FORMATS_ desired_formats, DWRITE_PAINT_FEATURE_LEVEL_ feature_level,
+    int measuring, const DWRITE_MATRIX_ *t, UINT32 palette, IDWriteColorGlyphRunEnumerator1 **out);
+DWRITE_GLYPH_IMAGE_FORMATS_ dwrite_face_image_formats(FaceData *d);
+DWRITE_GLYPH_IMAGE_FORMATS_ dwrite_glyph_image_formats(FaceData *d, UINT16 glyph);
+DWRITE_PAINT_FEATURE_LEVEL_ dwrite_face_paint_feature_level(FaceData *d);
+HRESULT dwrite_create_paint_reader(std::shared_ptr<FaceData> d, DWRITE_PAINT_FEATURE_LEVEL_ level, IDWritePaintReader **out);
 /* DirectWrite 3 face table readers (src/dwrite_tables.cpp) */
 void dwrite_face_style_props(FaceData *d, int *weight, int *stretch, int *style);
 void dwrite_face_font_signature(FaceData *d, FONTSIGNATURE_ *sig);
 std::vector<std::pair<std::u16string, std::u16string>> dwrite_face_info_strings(FaceData *d, int info_id);
 std::vector<std::pair<std::u16string, std::u16string>> dwrite_face_family_names(FaceData *d);
 std::vector<std::pair<std::u16string, std::u16string>> dwrite_face_face_names(FaceData *d);
+std::vector<std::pair<std::u16string, std::u16string>> dwrite_face_family_names_model(FaceData *d, DWRITE_FONT_FAMILY_MODEL_ model);
+std::vector<std::pair<std::u16string, std::u16string>> dwrite_face_face_names_model(FaceData *d, DWRITE_FONT_FAMILY_MODEL_ model);
+struct DWriteAxisInfo {
+    UINT32 tag = 0;
+    FLOAT min_val = 0, def_val = 0, max_val = 0;
+    DWRITE_FONT_AXIS_ATTRIBUTES_ attrs = DWRITE_FONT_AXIS_ATTRIBUTES_NONE_;
+    UINT16 name_id = 0;
+};
+void dwrite_face_axes(FaceData *d, std::vector<DWriteAxisInfo> &axes, bool *has_variations);
+void dwrite_axes_to_wss(const DWRITE_FONT_AXIS_VALUE_ *vals, UINT32 n, int *weight, int *stretch, int *style);
+FLOAT dwrite_stretch_to_width(int stretch);
+int dwrite_width_to_stretch(FLOAT width);
+UINT32 dwrite_wss_to_axes(const DWRITE_FONT_AXIS_VALUE_ *in_vals, UINT32 in_count, int weight, int stretch, int style, FLOAT size, DWRITE_FONT_AXIS_VALUE_ *out_vals);
+std::vector<std::pair<std::u16string, std::u16string>> dwrite_sfnt_name_by_id(FaceData *d, UINT16 name_id);
 
 /* DirectWrite 3 shared helpers between src/dwrite.cpp and src/dwrite_fontset.cpp */
 struct DWriteFontDesc {
@@ -655,22 +1060,40 @@ struct DWriteFontDesc {
     int sims = 0;
     int weight = 400, stretch = 5, style = 0;
     std::u16string family, face_name, full_name, postscript;
+    std::vector<DWRITE_FONT_AXIS_VALUE_> axis_values;
 };
 IDWriteLocalizedStrings *dwrite_make_localized_strings(std::vector<std::pair<std::u16string, std::u16string>> items);
 HRESULT dwrite_create_face_from_file(IDWriteFontFile *file, const std::string &unix_path, UINT32 index, int sims, IDWriteFontFace3 **out, std::shared_ptr<FaceData> d = nullptr);
+HRESULT dwrite_create_face_from_file_axes(IDWriteFontFile *file, const std::string &unix_path, UINT32 index, int sims,
+    const DWRITE_FONT_AXIS_VALUE_ *axes, UINT32 num_axes, IDWriteFontFace5 **out, std::shared_ptr<FaceData> d = nullptr);
 IDWriteFontFile *dwrite_local_file(const std::string &unix_path);
 std::string dwrite_font_file_unix_path(IDWriteFontFile *file);
 bool dwrite_font_files_equal(IDWriteFontFile *a, IDWriteFontFile *b);
 bool dwrite_face_identity(IDWriteFontFace *face, std::string *unix_path, tt::ComPtr<IDWriteFontFile> *file, UINT32 *index, int *sims);
 std::vector<DWriteFontDesc> dwrite_system_font_descs(void);
-HRESULT dwrite_create_collection_from_descs(std::vector<DWriteFontDesc> descs, IDWriteFontSet *source_set, IDWriteFontCollection1 **out);
+HRESULT dwrite_create_collection_from_descs(std::vector<DWriteFontDesc> descs, IDWriteFontSet *source_set, IDWriteFontCollection1 **out,
+    DWRITE_FONT_FAMILY_MODEL_ model = DWRITE_FONT_FAMILY_MODEL_WEIGHT_STRETCH_STYLE_);
+HRESULT dwrite_create_font_resource(IDWriteFontFile *file, const std::string &unix_path, UINT32 index, IDWriteFontResource **out);
+HRESULT dwrite_create_in_memory_loader(IDWriteInMemoryFontFileLoader **out);
+HRESULT dwrite_create_http_loader(const WCHAR *referrer_url, const WCHAR *extra_headers, IDWriteRemoteFontFileLoader **out);
+HRESULT dwrite_unpack_font_file(DWRITE_CONTAINER_TYPE_ container_type, const void *data, UINT32 data_size, IDWriteFontFileStream **out);
+HANDLE dwrite_create_event(BOOL manual_reset, BOOL initial_state);
+void dwrite_close_event(HANDLE h);
 
 /* src/dwrite_fontset.cpp */
 HRESULT dwrite_create_font_face_ref(IDWriteFontFile *file, const std::string &unix_path, UINT32 index, int sims, IDWriteFontFaceReference **out);
+HRESULT dwrite_create_font_face_ref1(IDWriteFontFile *file, const std::string &unix_path, UINT32 index, int sims,
+    const DWRITE_FONT_AXIS_VALUE_ *axes, UINT32 num_axes, IDWriteFontFaceReference1 **out);
 HRESULT dwrite_create_font_set_from_descs(const std::vector<DWriteFontDesc> &descs, IDWriteFontSet **out);
+HRESULT dwrite_create_font_set1_from_descs(const std::vector<DWriteFontDesc> &descs, IDWriteFontSet1 **out);
 HRESULT dwrite_get_system_font_set(IDWriteFontSet **out);
+HRESULT dwrite_get_system_font_set1(IDWriteFontSet1 **out);
+HRESULT dwrite_get_system_font_set2(IDWriteFontSet2 **out);
 HRESULT dwrite_create_font_set_builder(IDWriteFontSetBuilder **out);
-HRESULT dwrite_create_collection_from_font_set(IDWriteFontSet *fontset, IDWriteFontCollection1 **out);
+HRESULT dwrite_create_font_set_builder1(IDWriteFontSetBuilder1 **out);
+HRESULT dwrite_create_font_set_builder2(IDWriteFontSetBuilder2 **out);
+HRESULT dwrite_create_collection_from_font_set(IDWriteFontSet *fontset, IDWriteFontCollection1 **out,
+    DWRITE_FONT_FAMILY_MODEL_ model = DWRITE_FONT_FAMILY_MODEL_WEIGHT_STRETCH_STYLE_);
 HRESULT dwrite_create_download_queue(IDWriteFontDownloadQueue **out);
 
 /* src/dwrite_fallback.cpp */
@@ -833,6 +1256,13 @@ struct IDWriteTextFormat2 : IDWriteTextFormat1 {
     virtual HRESULT WINAPI SetLineSpacing(const DWRITE_LINE_SPACING_ *s) = 0;
     virtual HRESULT WINAPI GetLineSpacing(DWRITE_LINE_SPACING_ *s) = 0;
 };
+struct IDWriteTextFormat3 : IDWriteTextFormat2 {
+    virtual HRESULT WINAPI SetFontAxisValues(const DWRITE_FONT_AXIS_VALUE_ *axis_values, UINT32 num_values) = 0;
+    virtual UINT32 WINAPI GetFontAxisValueCount() = 0;
+    virtual HRESULT WINAPI GetFontAxisValues(DWRITE_FONT_AXIS_VALUE_ *axis_values, UINT32 num_values) = 0;
+    virtual DWRITE_AUTOMATIC_FONT_AXES_ WINAPI GetAutomaticFontAxes() = 0;
+    virtual HRESULT WINAPI SetAutomaticFontAxes(DWRITE_AUTOMATIC_FONT_AXES_ axes) = 0;
+};
 struct IDWriteTextLayout1 : IDWriteTextLayout {
     virtual HRESULT WINAPI SetPairKerning(BOOL enable, DWRITE_TEXT_RANGE_ r) = 0;
     virtual HRESULT WINAPI GetPairKerning(UINT32 pos, BOOL *enable, DWRITE_TEXT_RANGE_ *r) = 0;
@@ -857,6 +1287,13 @@ struct IDWriteTextLayout3 : IDWriteTextLayout2 {
     virtual HRESULT WINAPI GetLineSpacing(DWRITE_LINE_SPACING_ *s) = 0;
     virtual HRESULT WINAPI GetLineMetrics(DWRITE_LINE_METRICS1_ *m, UINT32 max, UINT32 *count) = 0;
 };
+struct IDWriteTextLayout4 : IDWriteTextLayout3 {
+    virtual HRESULT WINAPI SetFontAxisValues(const DWRITE_FONT_AXIS_VALUE_ *axis_values, UINT32 num_values, DWRITE_TEXT_RANGE_ range) = 0;
+    virtual UINT32 WINAPI GetFontAxisValueCount(UINT32 pos) = 0;
+    virtual HRESULT WINAPI GetFontAxisValues(UINT32 pos, DWRITE_FONT_AXIS_VALUE_ *values, UINT32 num_values, DWRITE_TEXT_RANGE_ *range) = 0;
+    virtual DWRITE_AUTOMATIC_FONT_AXES_ WINAPI GetAutomaticFontAxes() = 0;
+    virtual HRESULT WINAPI SetAutomaticFontAxes(DWRITE_AUTOMATIC_FONT_AXES_ axes) = 0;
+};
 
 /* the system font (index for dwrite_system_font, -1: none) for a character the family does not show */
 int dwrite_fallback_index(const WCHAR *family, const WCHAR *locale, UINT32 cp, int weight, int style);
@@ -867,6 +1304,7 @@ IDWriteFontCollection *dwrite_system_collection(void);
 struct UBreakIterator;
 UBreakIterator *dwrite_char_breaks(const WCHAR *s, UINT32 n);
 HRESULT dwrite_create_text_format(const WCHAR *family, IDWriteFontCollection *c, int weight, int style, int stretch, FLOAT size, const WCHAR *locale, void **out);
+HRESULT dwrite_create_text_format3(const WCHAR *family, IDWriteFontCollection *c, const DWRITE_FONT_AXIS_VALUE_ *axis_values, UINT32 num_axis, FLOAT size, const WCHAR *locale, IDWriteTextFormat3 **out);
 /* measuring mode: 0 NATURAL, 1 GDI_CLASSIC, 2 GDI_NATURAL (with ppd and transform) */
 HRESULT dwrite_create_text_layout(const WCHAR *s, UINT32 len, void *format, FLOAT w, FLOAT h, int mode, FLOAT ppd, const DWRITE_MATRIX_ *t, void **out);
 HRESULT dwrite_create_ellipsis_sign(void *format, void **out);

@@ -15,8 +15,11 @@
 #include FT_SFNT_NAMES_H
 #include FT_GASP_H
 #include FT_COLOR_H
+#include FT_FONT_FORMATS_H
+#include FT_MULTIPLE_MASTERS_H
 #include <math.h>
 #include <algorithm>
+#include <new>
 
 bool dwrite_select_charmap(FT_Face f)
 {
@@ -393,12 +396,12 @@ HRESULT dwrite_run_advances(const DWRITE_GLYPH_RUN_ *run, int measuring, FLOAT p
     return S_OK;
 }
 
-namespace {
+namespace tt_dwrite_tables {
 struct Layer { UINT16 glyph, color; };   /* color: palette entry, 0xFFFF the text color */
 
 /* The runs go layer by layer, bottom up; each is a stretch of neighbouring glyphs with one color, so it keeps the
  * original advances and offsets whatever the direction. A glyph without layers is its own one layer in the text color. */
-struct ColorRuns final : tt::Com<ColorRuns, IDWriteColorGlyphRunEnumerator> {
+struct ColorRuns final : tt::Com<ColorRuns, IDWriteColorGlyphRunEnumerator1> {
     tt::ComPtr<IDWriteFontFace> face;
     std::vector<UINT16> glyphs;
     std::vector<FLOAT> adv, pen;              /* pen: each glyph's origin relative to the run's */
@@ -409,10 +412,15 @@ struct ColorRuns final : tt::Com<ColorRuns, IDWriteColorGlyphRunEnumerator> {
     size_t depth = 0, layer = 0; UINT32 next = 0;
     bool valid = false;
     FLOAT x = 0, y = 0;
+    DWRITE_GLYPH_IMAGE_FORMATS_ image_format = DWRITE_GLYPH_IMAGE_FORMATS_COLR_;
+    int measuring_mode = 0;
     std::vector<UINT16> cur_glyphs;
-    DWRITE_COLOR_GLYPH_RUN_ cur = {};
+    DWRITE_COLOR_GLYPH_RUN1_ cur = {};
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWriteColorGlyphRunEnumerator }); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return qi(iid, out, { &IID_IDWriteColorGlyphRunEnumerator, &IID_IDWriteColorGlyphRunEnumerator1 });
+    }
     HRESULT WINAPI MoveNext(BOOL *has_run) override
     {
         if (!has_run) return E_INVALIDARG;
@@ -425,13 +433,15 @@ struct ColorRuns final : tt::Com<ColorRuns, IDWriteColorGlyphRunEnumerator> {
             UINT16 color = (*of[first])[layer].color;
             cur_glyphs.clear();
             for (; next < n && of[next]->size() > layer && (*of[next])[layer].color == color; next++) cur_glyphs.push_back((*of[next])[layer].glyph);
-            cur.glyphRun.glyphCount = next - first;
-            cur.glyphRun.glyphIndices = cur_glyphs.data();
-            cur.glyphRun.glyphAdvances = adv.data() + first;
-            cur.glyphRun.glyphOffsets = off.empty() ? nullptr : off.data() + first;
-            cur.baselineOriginX = x + pen[first]; cur.baselineOriginY = y;
-            cur.paletteIndex = color;
-            cur.runColor = color < palette.size() ? palette[color] : DWRITE_COLOR_F_{ 0, 0, 0, 0 };
+            cur.base.glyphRun.glyphCount = next - first;
+            cur.base.glyphRun.glyphIndices = cur_glyphs.data();
+            cur.base.glyphRun.glyphAdvances = adv.data() + first;
+            cur.base.glyphRun.glyphOffsets = off.empty() ? nullptr : off.data() + first;
+            cur.base.baselineOriginX = x + pen[first]; cur.base.baselineOriginY = y;
+            cur.base.paletteIndex = color;
+            cur.base.runColor = color < palette.size() ? palette[color] : DWRITE_COLOR_F_{ 0, 0, 0, 0 };
+            cur.glyphImageFormat = image_format;
+            cur.measuringMode = measuring_mode;
             *has_run = TRUE; valid = true;
             return S_OK;
         }
@@ -440,34 +450,190 @@ struct ColorRuns final : tt::Com<ColorRuns, IDWriteColorGlyphRunEnumerator> {
     HRESULT WINAPI GetCurrentRun(const DWRITE_COLOR_GLYPH_RUN_ **run) override
     {
         if (!run) return E_INVALIDARG;
+        *run = valid ? &cur.base : nullptr;
+        return valid ? S_OK : E_NOT_VALID_STATE_;
+    }
+    HRESULT WINAPI GetCurrentRun(const DWRITE_COLOR_GLYPH_RUN1_ **run) override
+    {
+        if (!run) return E_INVALIDARG;
         *run = valid ? &cur : nullptr;
         return valid ? S_OK : E_NOT_VALID_STATE_;
     }
 };
-} // namespace
 
-HRESULT dwrite_translate_color_run(FLOAT x, FLOAT y, const DWRITE_GLYPH_RUN_ *run, int measuring, const DWRITE_MATRIX_ *t, UINT32 palette, IDWriteColorGlyphRunEnumerator **out)
+/* Paint tree reader for COLR v0 (and v1 root fallback via v0 layers when present). */
+struct PaintReader final : tt::Com<PaintReader, IDWritePaintReader> {
+    std::shared_ptr<FaceData> data;
+    DWRITE_PAINT_FEATURE_LEVEL_ level = DWRITE_PAINT_FEATURE_LEVEL_COLR_V0_;
+    DWRITE_COLOR_F_ text_color = { 0, 0, 0, 1 };
+    UINT32 palette_index = 0;
+    std::vector<DWRITE_COLOR_F_> palette;
+    bool custom_palette = false;
+    std::vector<Layer> cur_layers;
+    bool has_glyph = false;
+    int depth = 0;       /* 0 = at root LAYERS, 1 = at child SOLID_GLYPH */
+    size_t child_idx = 0;
+
+    void load_palette()
+    {
+        if (custom_palette) return;
+        UINT32 np = 0, ne = 0;
+        dwrite_palette_size(data.get(), &np, &ne);
+        palette.clear();
+        if (np && ne && palette_index < np) {
+            palette.resize(ne);
+            if (FAILED(dwrite_palette_entries(data.get(), palette_index, 0, ne, palette.data())))
+                palette.clear();
+        }
+    }
+    void fill_child(size_t idx, DWRITE_PAINT_ELEMENT_ *el)
+    {
+        memset(el, 0, sizeof *el);
+        el->paintType = DWRITE_PAINT_TYPE_SOLID_GLYPH_;
+        const Layer &ly = cur_layers[idx];
+        el->paint.solidGlyph.glyphIndex = ly.glyph;
+        el->paint.solidGlyph.color.paletteEntryIndex = ly.color;
+        el->paint.solidGlyph.color.alphaMultiplier = 1.0f;
+        if (ly.color == 0xFFFF) {
+            el->paint.solidGlyph.color.value = text_color;
+            el->paint.solidGlyph.color.colorAttributes = DWRITE_PAINT_ATTRIBUTES_USES_TEXT_COLOR_;
+        } else {
+            el->paint.solidGlyph.color.value = ly.color < palette.size() ? palette[ly.color] : DWRITE_COLOR_F_{ 0, 0, 0, 1 };
+            el->paint.solidGlyph.color.colorAttributes = DWRITE_PAINT_ATTRIBUTES_USES_PALETTE_;
+        }
+    }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWritePaintReader }); }
+    HRESULT WINAPI SetCurrentGlyph(UINT32 glyph_index, DWRITE_PAINT_ELEMENT_ *paint_element, UINT32 struct_size,
+        DWRITE_RECT_F_ *clip_box, DWRITE_PAINT_ATTRIBUTES_ *glyph_attributes) override
+    {
+        if (clip_box) *clip_box = { 0, 0, 0, 0 };
+        if (glyph_attributes) *glyph_attributes = DWRITE_PAINT_ATTRIBUTES_NONE_;
+        if (!paint_element || struct_size < sizeof(DWRITE_PAINT_ELEMENT_)) return E_INVALIDARG;
+        memset(paint_element, 0, sizeof *paint_element);
+        cur_layers.clear();
+        has_glyph = false;
+        depth = 0;
+        child_idx = 0;
+        UINT32 nglyphs = 0;
+        {
+            tt::ScopedLock l(data->lock);
+            nglyphs = (UINT32)data->face->num_glyphs;
+            if (glyph_index >= nglyphs) return E_INVALIDARG;
+            FT_LayerIterator it = {};
+            FT_UInt lg = 0, ci = 0;
+            while (FT_Get_Color_Glyph_Layer(data->face, glyph_index, &lg, &ci, &it)) {
+                cur_layers.push_back({ (UINT16)lg, (UINT16)ci });
+                if (cur_layers.size() > 65536) break;
+            }
+        }
+        if (cur_layers.empty()) {
+            paint_element->paintType = DWRITE_PAINT_TYPE_NONE_;
+            return S_OK;
+        }
+        load_palette();
+        has_glyph = true;
+        paint_element->paintType = DWRITE_PAINT_TYPE_LAYERS_;
+        paint_element->paint.layers.childCount = (UINT32)cur_layers.size();
+        if (glyph_attributes) {
+            int attrs = DWRITE_PAINT_ATTRIBUTES_NONE_;
+            for (const Layer &ly : cur_layers)
+                attrs |= (ly.color == 0xFFFF) ? (int)DWRITE_PAINT_ATTRIBUTES_USES_TEXT_COLOR_ : (int)DWRITE_PAINT_ATTRIBUTES_USES_PALETTE_;
+            *glyph_attributes = (DWRITE_PAINT_ATTRIBUTES_)attrs;
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI SetTextColor(const DWRITE_COLOR_F_ *tc) override
+    {
+        if (!tc) return E_INVALIDARG;
+        text_color = *tc;
+        return S_OK;
+    }
+    HRESULT WINAPI SetColorPaletteIndex(UINT32 idx) override
+    {
+        palette_index = idx;
+        custom_palette = false;
+        load_palette();
+        return S_OK;
+    }
+    HRESULT WINAPI SetCustomColorPalette(const DWRITE_COLOR_F_ *entries, UINT32 count) override
+    {
+        if (count && !entries) return E_INVALIDARG;
+        if (count > 65536) return E_OUTOFMEMORY;
+        custom_palette = true;
+        palette.assign(entries, entries + count);
+        return S_OK;
+    }
+    HRESULT WINAPI MoveToFirstChild(DWRITE_PAINT_ELEMENT_ *el, UINT32 struct_size) override
+    {
+        if (!el || struct_size < sizeof(DWRITE_PAINT_ELEMENT_)) return E_INVALIDARG;
+        memset(el, 0, sizeof *el);
+        if (!has_glyph || depth != 0 || cur_layers.empty()) return DWRITE_E_NOFONT;
+        depth = 1;
+        child_idx = 0;
+        fill_child(0, el);
+        return S_OK;
+    }
+    HRESULT WINAPI MoveToNextSibling(DWRITE_PAINT_ELEMENT_ *el, UINT32 struct_size) override
+    {
+        if (!el || struct_size < sizeof(DWRITE_PAINT_ELEMENT_)) return E_INVALIDARG;
+        memset(el, 0, sizeof *el);
+        if (!has_glyph || depth != 1 || child_idx + 1 >= cur_layers.size()) return DWRITE_E_NOFONT;
+        child_idx++;
+        fill_child(child_idx, el);
+        return S_OK;
+    }
+    HRESULT WINAPI MoveToParent() override
+    {
+        if (!has_glyph || depth == 0) return S_OK;
+        depth--;
+        return S_OK;
+    }
+    HRESULT WINAPI GetGradientStops(UINT32 first, UINT32 count, DWRITE_GRADIENT_STOP_ *stops) override
+    {
+        (void)first;
+        if (count && !stops) return E_INVALIDARG;
+        return count ? E_INVALIDARG : S_OK;
+    }
+    HRESULT WINAPI GetGradientStopColors(UINT32 first, UINT32 count, DWRITE_PAINT_COLOR_ *colors) override
+    {
+        (void)first;
+        if (count && !colors) return E_INVALIDARG;
+        return count ? E_INVALIDARG : S_OK;
+    }
+};
+} // namespace tt_dwrite_tables
+
+HRESULT dwrite_translate_color_run1(FLOAT x, FLOAT y, const DWRITE_GLYPH_RUN_ *run, DWRITE_GLYPH_IMAGE_FORMATS_ desired_formats,
+    DWRITE_PAINT_FEATURE_LEVEL_ feature_level, int measuring, const DWRITE_MATRIX_ *t, UINT32 palette, IDWriteColorGlyphRunEnumerator1 **out)
 {
     if (!out) return E_INVALIDARG;
     *out = nullptr;
     if (!run || !run->fontFace || (run->glyphCount && !run->glyphIndices) || measuring < 0 || measuring > 2) return E_INVALIDARG;
     if (run->glyphCount > DWRITE_MAX_GLYPHS) return E_OUTOFMEMORY;
+    if (!(desired_formats & (DWRITE_GLYPH_IMAGE_FORMATS_COLR_ | DWRITE_GLYPH_IMAGE_FORMATS_COLR_PAINT_TREE_)))
+        return DWRITE_E_NOCOLOR;
     std::shared_ptr<FaceData> d = dwrite_face_data(run->fontFace, nullptr);
     if (!d) return E_INVALIDARG;
     UINT32 palettes, entries;
     dwrite_palette_size(d.get(), &palettes, &entries);
     if (palette >= palettes || !dwrite_is_color_font(d.get())) return DWRITE_E_NOCOLOR;
 
-    tt::ComPtr<ColorRuns> r(new ColorRuns());
-    r->cur.glyphRun = *run;
+    auto *raw = new (std::nothrow) tt_dwrite_tables::ColorRuns();
+    if (!raw) return E_OUTOFMEMORY;
+    tt::ComPtr<tt_dwrite_tables::ColorRuns> r(raw);
+    r->cur.base.glyphRun = *run;
     r->glyphs.assign(run->glyphIndices, run->glyphIndices + run->glyphCount);
+    r->measuring_mode = measuring;
+    r->image_format = (desired_formats & DWRITE_GLYPH_IMAGE_FORMATS_COLR_PAINT_TREE_) && feature_level != DWRITE_PAINT_FEATURE_LEVEL_NONE_
+        ? DWRITE_GLYPH_IMAGE_FORMATS_COLR_PAINT_TREE_ : DWRITE_GLYPH_IMAGE_FORMATS_COLR_;
     bool color = false;
     size_t total = 0;
     {
         tt::ScopedLock l(d->lock);
         for (UINT16 g : r->glyphs) {
             auto ins = r->layers.try_emplace(g);
-            std::vector<Layer> &v = ins.first->second;
+            std::vector<tt_dwrite_tables::Layer> &v = ins.first->second;
             if (ins.second) {
                 FT_LayerIterator it = {};
                 FT_UInt lg = 0, ci = 0;
@@ -494,6 +660,77 @@ HRESULT dwrite_translate_color_run(FLOAT x, FLOAT y, const DWRITE_GLYPH_RUN_ *ru
     r->x = x; r->y = y;
     run->fontFace->AddRef(); r->face = tt::ComPtr<IDWriteFontFace>(run->fontFace);
     r->AddRef(); *out = r.get();
+    return S_OK;
+}
+
+HRESULT dwrite_translate_color_run(FLOAT x, FLOAT y, const DWRITE_GLYPH_RUN_ *run, int measuring, const DWRITE_MATRIX_ *t, UINT32 palette, IDWriteColorGlyphRunEnumerator **out)
+{
+    if (!out) return E_INVALIDARG;
+    *out = nullptr;
+    IDWriteColorGlyphRunEnumerator1 *e1 = nullptr;
+    HRESULT hr = dwrite_translate_color_run1(x, y, run, DWRITE_GLYPH_IMAGE_FORMATS_COLR_, DWRITE_PAINT_FEATURE_LEVEL_NONE_, measuring, t, palette, &e1);
+    *out = e1;
+    return hr;
+}
+
+DWRITE_GLYPH_IMAGE_FORMATS_ dwrite_face_image_formats(FaceData *d)
+{
+    int fmt = DWRITE_GLYPH_IMAGE_FORMATS_NONE_;
+    tt::ScopedLock l(d->lock);
+    const char *ff = FT_Get_Font_Format(d->face);
+    if (ff && !strcmp(ff, "CFF")) fmt |= DWRITE_GLYPH_IMAGE_FORMATS_CFF_;
+    else fmt |= DWRITE_GLYPH_IMAGE_FORMATS_TRUETYPE_;
+    FT_ULong len = 0;
+    if (palettes_locked(d).num_palettes && !FT_Load_Sfnt_Table(d->face, 0x434F4C52 /* COLR */, 0, nullptr, &len) && len)
+        fmt |= DWRITE_GLYPH_IMAGE_FORMATS_COLR_ | DWRITE_GLYPH_IMAGE_FORMATS_COLR_PAINT_TREE_;
+    if (!FT_Load_Sfnt_Table(d->face, 0x53564720 /* 'SVG ' */, 0, nullptr, &len) && len)
+        fmt |= DWRITE_GLYPH_IMAGE_FORMATS_SVG_;
+    if ((!FT_Load_Sfnt_Table(d->face, 0x43424454 /* 'CBDT' */, 0, nullptr, &len) && len) ||
+        (!FT_Load_Sfnt_Table(d->face, 0x73626978 /* 'sbix' */, 0, nullptr, &len) && len))
+        fmt |= DWRITE_GLYPH_IMAGE_FORMATS_PNG_;
+    return (DWRITE_GLYPH_IMAGE_FORMATS_)fmt;
+}
+
+DWRITE_GLYPH_IMAGE_FORMATS_ dwrite_glyph_image_formats(FaceData *d, UINT16 glyph)
+{
+    int fmt = DWRITE_GLYPH_IMAGE_FORMATS_NONE_;
+    tt::ScopedLock l(d->lock);
+    if (glyph >= (UINT32)d->face->num_glyphs) return DWRITE_GLYPH_IMAGE_FORMATS_NONE_;
+    const char *ff = FT_Get_Font_Format(d->face);
+    if (ff && !strcmp(ff, "CFF")) fmt |= DWRITE_GLYPH_IMAGE_FORMATS_CFF_;
+    else fmt |= DWRITE_GLYPH_IMAGE_FORMATS_TRUETYPE_;
+    if (palettes_locked(d).num_palettes) {
+        FT_LayerIterator it = {};
+        FT_UInt lg = 0, ci = 0;
+        if (FT_Get_Color_Glyph_Layer(d->face, glyph, &lg, &ci, &it))
+            fmt |= DWRITE_GLYPH_IMAGE_FORMATS_COLR_ | DWRITE_GLYPH_IMAGE_FORMATS_COLR_PAINT_TREE_;
+    }
+    return (DWRITE_GLYPH_IMAGE_FORMATS_)fmt;
+}
+
+DWRITE_PAINT_FEATURE_LEVEL_ dwrite_face_paint_feature_level(FaceData *d)
+{
+    tt::ScopedLock l(d->lock);
+    if (!palettes_locked(d).num_palettes) return DWRITE_PAINT_FEATURE_LEVEL_NONE_;
+    FT_ULong len = 0;
+    if (FT_Load_Sfnt_Table(d->face, 0x434F4C52 /* COLR */, 0, nullptr, &len) || len < 2) return DWRITE_PAINT_FEATURE_LEVEL_NONE_;
+    uint8_t ver[2] = {};
+    FT_ULong n = 2;
+    if (FT_Load_Sfnt_Table(d->face, 0x434F4C52, 0, ver, &n)) return DWRITE_PAINT_FEATURE_LEVEL_NONE_;
+    uint16_t v = (uint16_t)((ver[0] << 8) | ver[1]);
+    return v >= 1 ? DWRITE_PAINT_FEATURE_LEVEL_COLR_V1_ : DWRITE_PAINT_FEATURE_LEVEL_COLR_V0_;
+}
+
+HRESULT dwrite_create_paint_reader(std::shared_ptr<FaceData> d, DWRITE_PAINT_FEATURE_LEVEL_ level, IDWritePaintReader **out)
+{
+    if (!out) return E_INVALIDARG;
+    *out = nullptr;
+    if (!d) return E_INVALIDARG;
+    auto *r = new (std::nothrow) tt_dwrite_tables::PaintReader();
+    if (!r) return E_OUTOFMEMORY;
+    r->data = std::move(d);
+    r->level = level;
+    *out = r;
     return S_OK;
 }
 
@@ -692,4 +929,152 @@ std::vector<std::pair<std::u16string, std::u16string>> dwrite_face_face_names(Fa
     std::u16string fb = utf8_to_u16(d->face->style_name);
     if (fb.empty()) fb = u"Regular";
     return { { u"en-us", std::move(fb) } };
+}
+
+std::vector<std::pair<std::u16string, std::u16string>> dwrite_face_family_names_model(FaceData *d, DWRITE_FONT_FAMILY_MODEL_ model)
+{
+    if (model == DWRITE_FONT_FAMILY_MODEL_WEIGHT_STRETCH_STYLE_) return dwrite_face_family_names(d);
+    tt::ScopedLock l(d->lock);
+    for (UINT16 id : { (UINT16)TT_NAME_ID_TYPOGRAPHIC_FAMILY, (UINT16)TT_NAME_ID_FONT_FAMILY }) {
+        auto r = sfnt_names_locked(d->face, id);
+        if (!r.empty()) return r;
+    }
+    std::u16string fb = utf8_to_u16(d->face->family_name);
+    if (fb.empty()) fb = u"Unknown";
+    return { { u"en-us", std::move(fb) } };
+}
+
+std::vector<std::pair<std::u16string, std::u16string>> dwrite_face_face_names_model(FaceData *d, DWRITE_FONT_FAMILY_MODEL_ model)
+{
+    if (model == DWRITE_FONT_FAMILY_MODEL_WEIGHT_STRETCH_STYLE_) return dwrite_face_face_names(d);
+    tt::ScopedLock l(d->lock);
+    for (UINT16 id : { (UINT16)TT_NAME_ID_TYPOGRAPHIC_SUBFAMILY, (UINT16)TT_NAME_ID_FONT_SUBFAMILY }) {
+        auto r = sfnt_names_locked(d->face, id);
+        if (!r.empty()) return r;
+    }
+    std::u16string fb = utf8_to_u16(d->face->style_name);
+    if (fb.empty()) fb = u"Regular";
+    return { { u"en-us", std::move(fb) } };
+}
+
+std::vector<std::pair<std::u16string, std::u16string>> dwrite_sfnt_name_by_id(FaceData *d, UINT16 name_id)
+{
+    tt::ScopedLock l(d->lock);
+    return sfnt_names_locked(d->face, name_id);
+}
+
+FLOAT dwrite_stretch_to_width(int stretch)
+{
+    static const FLOAT tbl[9] = { 50.0f, 62.5f, 75.0f, 87.5f, 100.0f, 112.5f, 125.0f, 150.0f, 200.0f };
+    if (stretch < 1) stretch = 1;
+    if (stretch > 9) stretch = 9;
+    return tbl[stretch - 1];
+}
+
+int dwrite_width_to_stretch(FLOAT width)
+{
+    static const FLOAT tbl[9] = { 50.0f, 62.5f, 75.0f, 87.5f, 100.0f, 112.5f, 125.0f, 150.0f, 200.0f };
+    int best = 5;
+    FLOAT best_d = 1e9f;
+    for (int i = 0; i < 9; i++) {
+        FLOAT diff = fabsf(width - tbl[i]);
+        if (diff < best_d) { best_d = diff; best = i + 1; }
+    }
+    return best;
+}
+
+void dwrite_axes_to_wss(const DWRITE_FONT_AXIS_VALUE_ *vals, UINT32 n, int *weight, int *stretch, int *style)
+{
+    int w = 400, st = 5, sl = 0;
+    for (UINT32 i = 0; vals && i < n; i++) {
+        switch (vals[i].axisTag) {
+        case DWRITE_FONT_AXIS_TAG_WEIGHT_:
+            w = (int)std::clamp<FLOAT>(roundf(vals[i].value), 1.0f, 999.0f);
+            break;
+        case DWRITE_FONT_AXIS_TAG_WIDTH_:
+            st = dwrite_width_to_stretch(vals[i].value);
+            break;
+        case DWRITE_FONT_AXIS_TAG_ITALIC_:
+            if (vals[i].value >= 0.5f) sl = 2;
+            break;
+        case DWRITE_FONT_AXIS_TAG_SLANT_:
+            if (fabsf(vals[i].value) >= 1.0f && sl == 0) sl = 1;
+            break;
+        default: break;
+        }
+    }
+    if (weight) *weight = w;
+    if (stretch) *stretch = st;
+    if (style) *style = sl;
+}
+
+UINT32 dwrite_wss_to_axes(const DWRITE_FONT_AXIS_VALUE_ *in_vals, UINT32 in_count, int weight, int stretch, int style, FLOAT size, DWRITE_FONT_AXIS_VALUE_ *out_vals)
+{
+    auto has_tag = [&](UINT32 tag) {
+        for (UINT32 i = 0; in_vals && i < in_count; i++) if (in_vals[i].axisTag == tag) return true;
+        return false;
+    };
+    DWRITE_FONT_AXIS_VALUE_ buf[5];
+    UINT32 n = 0;
+    if (!has_tag(DWRITE_FONT_AXIS_TAG_WEIGHT_) && weight > 0)
+        buf[n++] = { DWRITE_FONT_AXIS_TAG_WEIGHT_, (FLOAT)weight };
+    if (!has_tag(DWRITE_FONT_AXIS_TAG_WIDTH_) && stretch >= 1 && stretch <= 9)
+        buf[n++] = { DWRITE_FONT_AXIS_TAG_WIDTH_, dwrite_stretch_to_width(stretch) };
+    if (!has_tag(DWRITE_FONT_AXIS_TAG_SLANT_) && !has_tag(DWRITE_FONT_AXIS_TAG_ITALIC_)) {
+        if (style == 2 /* ITALIC */) {
+            buf[n++] = { DWRITE_FONT_AXIS_TAG_ITALIC_, 1.0f };
+        } else if (style == 1 /* OBLIQUE */) {
+            buf[n++] = { DWRITE_FONT_AXIS_TAG_SLANT_, -20.0f };
+        } else {
+            buf[n++] = { DWRITE_FONT_AXIS_TAG_ITALIC_, 0.0f };
+            buf[n++] = { DWRITE_FONT_AXIS_TAG_SLANT_, 0.0f };
+        }
+    }
+    if (size > 0.0f && !has_tag(DWRITE_FONT_AXIS_TAG_OPTICAL_SIZE_))
+        buf[n++] = { DWRITE_FONT_AXIS_TAG_OPTICAL_SIZE_, size };
+    if (out_vals && n) memcpy(out_vals, buf, (size_t)n * sizeof(DWRITE_FONT_AXIS_VALUE_));
+    return n;
+}
+
+void dwrite_face_axes(FaceData *d, std::vector<DWriteAxisInfo> &axes, bool *has_variations)
+{
+    axes.clear();
+    bool var = false;
+    int w = 400, st = 5, sl = 0;
+    dwrite_face_style_props(d, &w, &st, &sl);
+    auto swap_tag = [](FT_ULong t) -> UINT32 {
+        return (UINT32)(((t & 0xFFu) << 24) | ((t & 0xFF00u) << 8) | ((t >> 8) & 0xFF00u) | ((t >> 24) & 0xFFu));
+    };
+    {
+        tt::ScopedLock l(d->lock);
+        FT_MM_Var *mm = nullptr;
+        if (FT_HAS_MULTIPLE_MASTERS(d->face) && !FT_Get_MM_Var(d->face, &mm) && mm) {
+            var = mm->num_axis > 0;
+            for (FT_UInt i = 0; i < mm->num_axis; i++) {
+                const FT_Var_Axis &a = mm->axis[i];
+                FT_UInt flags = 0;
+                FT_Get_Var_Axis_Flags(mm, i, &flags);
+                DWriteAxisInfo info;
+                info.tag = swap_tag(a.tag);
+                info.min_val = (FLOAT)(a.minimum / 65536.0);
+                info.def_val = (FLOAT)(a.def / 65536.0);
+                info.max_val = (FLOAT)(a.maximum / 65536.0);
+                int at = DWRITE_FONT_AXIS_ATTRIBUTES_VARIABLE_;
+                if (flags & FT_VAR_AXIS_FLAG_HIDDEN) at |= DWRITE_FONT_AXIS_ATTRIBUTES_HIDDEN_;
+                info.attrs = (DWRITE_FONT_AXIS_ATTRIBUTES_)at;
+                info.name_id = (UINT16)a.strid;
+                axes.push_back(info);
+            }
+            FT_Done_MM_Var(d->lib, mm);
+        }
+    }
+    auto ensure_axis = [&](UINT32 tag, FLOAT val) {
+        for (const auto &a : axes) if (a.tag == tag) return;
+        axes.push_back({ tag, val, val, val, DWRITE_FONT_AXIS_ATTRIBUTES_NONE_, 0 });
+    };
+    ensure_axis(DWRITE_FONT_AXIS_TAG_WEIGHT_, (FLOAT)w);
+    ensure_axis(DWRITE_FONT_AXIS_TAG_WIDTH_, dwrite_stretch_to_width(st));
+    ensure_axis(DWRITE_FONT_AXIS_TAG_SLANT_, sl == 1 ? -20.0f : 0.0f);
+    ensure_axis(DWRITE_FONT_AXIS_TAG_ITALIC_, sl == 2 ? 1.0f : 0.0f);
+    if (has_variations) *has_variations = var;
 }
