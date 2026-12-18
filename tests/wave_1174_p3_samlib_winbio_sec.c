@@ -11,6 +11,7 @@
 #include <ole2.h>
 #include <oleauto.h>
 #include <sddl.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -349,16 +350,35 @@ typedef struct {
     HRESULT ApiStatus;
     ULONG UnitId;
     void *UserData;
-    BYTE Raw[128];
+    union {
+        struct {
+            SIZE_T BspCount;
+            void  *BspSchemaArray;
+        } EnumServiceProviders;
+        ULONGLONG Align8;
+        BYTE Raw[128];
+    } Parameters;
 } WB_ASYNC_RES_T;
 
+_Static_assert(offsetof(WB_ASYNC_RES_T, UserData) == 32, "WB_ASYNC_RES_T UserData offset");
+_Static_assert(offsetof(WB_ASYNC_RES_T, Parameters) == 40, "WB_ASYNC_RES_T Parameters offset");
+
 static volatile LONG g_wb_cb_hits = 0;
+static volatile LONG g_wb_bsp_cb_ok = 0;
+static void *const kWbUserDataSentinel = (void *)(uintptr_t)0x1174ABCDu;
 static HRESULT (WINAPI *g_pWinBioFree)(void *) = NULL;
 
 static void WINAPI test_wb_async_cb(WB_ASYNC_RES_T *res)
 {
-    if (res && res->ApiStatus == S_OK) {
+    if (res && res->ApiStatus == S_OK && res->UserData == kWbUserDataSentinel) {
         InterlockedIncrement(&g_wb_cb_hits);
+        if (res->Operation == 20 /* EnumServiceProviders */ &&
+            res->Parameters.EnumServiceProviders.BspCount == 1 &&
+            res->Parameters.EnumServiceProviders.BspSchemaArray != NULL) {
+            if (g_pWinBioFree && g_pWinBioFree(res->Parameters.EnumServiceProviders.BspSchemaArray) == S_OK) {
+                InterlockedIncrement(&g_wb_bsp_cb_ok);
+            }
+        }
     }
     if (res && g_pWinBioFree) {
         g_pWinBioFree(res);
@@ -444,6 +464,7 @@ static void test_winbio(void)
     pWinBioEnum fnEnumUnits = GET_FN(h, "WinBioEnumBiometricUnits", pWinBioEnum);
     pWinBioAsyncOpenFw fnOpenFw = GET_FN(h, "WinBioAsyncOpenFramework", pWinBioAsyncOpenFw);
     pWinBioCloseH fnCloseFw = GET_FN(h, "WinBioCloseFramework", pWinBioCloseH);
+    pWinBioAsyncEnum fnAsyncEnumBsp = GET_FN(h, "WinBioAsyncEnumServiceProviders", pWinBioAsyncEnum);
     pWinBioAsyncEnum fnAsyncEnumUnits = GET_FN(h, "WinBioAsyncEnumBiometricUnits", pWinBioAsyncEnum);
     pWinBioOpenSess fnOpenSess = GET_FN(h, "WinBioOpenSession", pWinBioOpenSess);
     pWinBioCloseH fnCloseSess = GET_FN(h, "WinBioCloseSession", pWinBioCloseH);
@@ -477,12 +498,14 @@ static void test_winbio(void)
     CHECK(g_pWinBioFree(arr) == S_OK, "WinBioFree(bsp)");
     CHECK(fnEnumUnits(0x8, &arr, &cnt) == S_OK && cnt == 0 && arr == NULL, "WinBioEnumBiometricUnits");
 
-    /* Async framework callback */
+    /* Async framework callback (verifies UserData offset 32 & Parameters offset 40 on x64+i386) */
     ULONG fw = 0;
     g_wb_cb_hits = 0;
-    CHECK(fnOpenFw(1, NULL, 0, (void *)test_wb_async_cb, NULL, TRUE, &fw) == S_OK && fw != 0, "WinBioAsyncOpenFramework");
+    g_wb_bsp_cb_ok = 0;
+    CHECK(fnOpenFw(1, NULL, 0, (void *)test_wb_async_cb, kWbUserDataSentinel, TRUE, &fw) == S_OK && fw != 0, "WinBioAsyncOpenFramework");
+    CHECK(fnAsyncEnumBsp(fw, 0x8) == S_OK, "WinBioAsyncEnumServiceProviders");
     CHECK(fnAsyncEnumUnits(fw, 0x8) == S_OK, "WinBioAsyncEnumBiometricUnits");
-    CHECK(g_wb_cb_hits == 2, "WinBio async callbacks delivered");
+    CHECK(g_wb_cb_hits == 3 && g_wb_bsp_cb_ok == 1, "WinBio async callbacks + UserData + BspSchemaArray delivered");
     CHECK(fnCloseFw(fw) == S_OK, "WinBioCloseFramework");
     CHECK(fnCloseFw(fw) == (HRESULT)0x80070006, "WinBioCloseFramework double-close -> E_HANDLE");
 
@@ -522,6 +545,7 @@ static void test_winbio(void)
 
     void *mon = NULL;
     CHECK(fnRegSvc((void *)test_wb_dummy_cb, NULL, &mon) == S_OK && mon != NULL, "WinBioRegisterServiceMonitor");
+    CHECK(g_pWinBioFree(mon) == E_INVALIDARG, "WinBioFree(monitorToken) -> E_INVALIDARG");
     CHECK(fnUnregSvc(mon) == S_OK, "WinBioUnregisterServiceMonitor");
     CHECK(fnUnregSvc(mon) == E_INVALIDARG, "WinBioUnregisterServiceMonitor dup -> E_INVALIDARG");
 

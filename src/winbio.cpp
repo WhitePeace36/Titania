@@ -147,9 +147,8 @@ struct WB_ASYNC_RESULT_ {
     int64_t  TimeStamp;
     HRESULT  ApiStatus;
     ULONG    UnitId;
-    TT_PAD64(pad_)
     void    *UserData;
-    union {
+    alignas(8) union {
         struct {
             SIZE_T BspCount;
             WB_BSP_SCHEMA_ *BspSchemaArray;
@@ -165,6 +164,8 @@ struct WB_ASYNC_RESULT_ {
         BYTE raw[128];
     } Parameters;
 };
+static_assert(offsetof(WB_ASYNC_RESULT_, UserData) == 32, "WINBIO_ASYNC_RESULT UserData offset");
+static_assert(offsetof(WB_ASYNC_RESULT_, Parameters) == 40, "WINBIO_ASYNC_RESULT Parameters offset");
 
 typedef void (WINAPI *PFN_WB_ASYNC_COMPLETION)(WB_ASYNC_RESULT_ *AsyncResult);
 typedef void (WINAPI *PFN_WB_EVENT_CALLBACK)(void *EventCallbackContext, HRESULT OperationStatus, void *Event);
@@ -214,10 +215,11 @@ struct WbState {
     std::unordered_set<uintptr_t> ngc_sessions;
     std::unordered_set<void *> allocs;
     std::map<WbCredKey, std::vector<BYTE>> creds;
-    std::unordered_set<void *> service_monitors;
+    std::unordered_set<uintptr_t> service_monitors;
     ULONG next_session = 0x1001u;
     ULONG next_framework = 0x2001u;
     uintptr_t next_ngc = 0x5B100000u;
+    uintptr_t next_monitor = 0x5B200000u;
     ULONG focus_count = 0;
 };
 
@@ -486,6 +488,10 @@ static WINAPI HRESULT tt_WinBioAsyncEnumServiceProviders(ULONG FrameworkHandle, 
         if (!res) return E_OUTOFMEMORY;
         SIZE_T cnt = 0;
         WB_BSP_SCHEMA_ *arr = alloc_default_bsp(Factor, &cnt);
+        if ((Factor & WB_TYPE_FINGERPRINT) && !arr) {
+            wb_free(res);
+            return E_OUTOFMEMORY;
+        }
         res->SessionHandle = FrameworkHandle;
         res->Operation = WB_OP_ENUM_SERVICE_PROVIDERS;
         res->SequenceNumber = seq;
@@ -1088,8 +1094,10 @@ static WINAPI HRESULT tt_WinBioRemoveCredential(WB_IDENTITY_ Identity, ULONG Typ
             !tt_sec::sid_valid(Identity.Value.AccountSid.Data))
             return E_INVALIDARG;
         sid.assign(Identity.Value.AccountSid.Data, Identity.Value.AccountSid.Data + Identity.Value.AccountSid.Size);
-    } else {
+    } else if (Identity.Type == WB_ID_TYPE_WILDCARD || Identity.Type == WB_ID_TYPE_NULL) {
         sid = current_user_sid_bytes();
+    } else {
+        return E_INVALIDARG;
     }
     auto &st = wb_state();
     tt::ScopedLock lk(st.mu);
@@ -1302,6 +1310,11 @@ static WINAPI HRESULT tt_WinBioProtectDataWithPolicy(WB_IDENTITY_ *Identity, voi
                                                      BYTE *Plaintext, SIZE_T PlaintextSize,
                                                      BYTE **ProtectedData, SIZE_T *ProtectedDataSize)
 {
+    if (!ProtectedData || !tt_mem_writable(ProtectedData, sizeof(*ProtectedData)) ||
+        !ProtectedDataSize || !tt_mem_writable(ProtectedDataSize, sizeof(*ProtectedDataSize)))
+        return E_POINTER;
+    *ProtectedData = nullptr;
+    *ProtectedDataSize = 0;
     if (PolicySize && (!Policy || !tt_mem_readable(Policy, PolicySize))) return E_INVALIDARG;
     return tt_WinBioProtectData(Identity, Plaintext, PlaintextSize, ProtectedData, ProtectedDataSize);
 }
@@ -1322,32 +1335,27 @@ static WINAPI HRESULT tt_WinBioUnprotectData(BYTE *ProtectedData, SIZE_T Protect
 static WINAPI HRESULT tt_WinBioRegisterServiceMonitor(void *Callback, void *Context, void **MonitorHandle)
 {
     (void)Context;
-    if (!Callback || !tt_mem_readable(Callback, 1)) return E_INVALIDARG;
     if (!MonitorHandle || !tt_mem_writable(MonitorHandle, sizeof(*MonitorHandle))) return E_POINTER;
     *MonitorHandle = nullptr;
-    void *tok = wb_alloc(sizeof(ULONG));
-    if (!tok) return E_OUTOFMEMORY;
+    if (!Callback || !tt_mem_readable(Callback, 1)) return E_INVALIDARG;
+    uintptr_t tok = 0;
     {
         auto &st = wb_state();
         tt::ScopedLock lk(st.mu);
+        tok = st.next_monitor;
+        st.next_monitor += 4;
         st.service_monitors.insert(tok);
     }
-    *MonitorHandle = tok;
+    *MonitorHandle = (void *)tok;
     return S_OK;
 }
 
 static WINAPI HRESULT tt_WinBioUnregisterServiceMonitor(void *MonitorHandle)
 {
     if (!MonitorHandle) return E_INVALIDARG;
-    bool found = false;
-    {
-        auto &st = wb_state();
-        tt::ScopedLock lk(st.mu);
-        found = st.service_monitors.erase(MonitorHandle) > 0;
-    }
-    if (!found) return E_INVALIDARG;
-    wb_free(MonitorHandle);
-    return S_OK;
+    auto &st = wb_state();
+    tt::ScopedLock lk(st.mu);
+    return st.service_monitors.erase((uintptr_t)MonitorHandle) ? S_OK : E_INVALIDARG;
 }
 
 } /* namespace tt_winbio */
