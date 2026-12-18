@@ -3064,7 +3064,8 @@ static int test_creation_time(void)
             for (BYTE *p = (BYTE *)buf;;) {
                 ULONG next = *(ULONG *)p, len = *(ULONG *)(p + 60);
                 LONGLONG ct = *(LONGLONG *)(p + 8);
-                if ((len == 12 && !memcmp(p + 94, L"f1.bin", 12)) || (len == 8 && !memcmp(p + 94, L"flnk", 8))) { seen++; RCHECK((ULONGLONG)ct == ft64(cr[0])); }
+                if (len == 12 && !memcmp(p + 94, L"f1.bin", 12)) { seen++; RCHECK((ULONGLONG)ct == ft64(cr[0])); }
+                if (len == 8 && !memcmp(p + 94, L"flnk", 8)) { seen++; RCHECK((ULONGLONG)ct == ft64(flnk_cr)); }
                 if (len == 18 && !memcmp(p + 94, L"f2 sp.bin", 18)) { seen++; RCHECK((ULONGLONG)ct == ft64(cr[1])); }
                 if (!next) break;
                 p += next;

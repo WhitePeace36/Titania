@@ -333,9 +333,8 @@ static WINAPI BOOL u8_DeleteFile(LPCSTR p)
     if (device_refused(p, ERROR_ACCESS_DENIED)) return FALSE;
     if (has_trailing_sep(p)) {
         char *u = tt_win_to_unix(p);
-        struct stat st;
-        DWORD err = (!u || lstat(u, &st)) ? (u ? tt_path_error(u, errno) : ERROR_PATH_NOT_FOUND)
-                  : S_ISDIR(st.st_mode) ? ERROR_ACCESS_DENIED : 123 /* ERROR_INVALID_NAME */;
+        DWORD err = !u ? ERROR_PATH_NOT_FOUND : check_trailing_dir(p, u, true);
+        if (!err) err = ERROR_ACCESS_DENIED;
         free(u);
         tt_set_last_error(name_error(p, err));
         return FALSE;

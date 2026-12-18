@@ -376,6 +376,12 @@ static void test_trailing_slash_junction_and_symlink_attrs(const WCHAR *base)
     CHECK(!GetFileAttributesExW(filesl, GetFileExInfoStandard, &fad), "GetFileAttributesExW(file/) succeeded");
     CHECK(!SetFileAttributesW(filesl, FILE_ATTRIBUTE_READONLY), "SetFileAttributesW(file/) succeeded");
     CHECK(!DeleteFileW(filesl), "DeleteFileW(file/) succeeded");
+    SetLastError(0);
+    CHECK(!DeleteFileW(L"C:\\") && GetLastError() == ERROR_ACCESS_DENIED,
+          "DeleteFileW(C:\\) err=%lu (want 5)", GetLastError());
+    SetLastError(0);
+    CHECK(!DeleteFileW(dlinksl) && GetLastError() == ERROR_ACCESS_DENIED,
+          "DeleteFileW(dirlink\\) err=%lu (want 5)", GetLastError());
     CHECK(!MoveFileExW(filesl, dst, 0), "MoveFileExW(file/) succeeded");
     CHECK(!CreateHardLinkW(dst, filesl, NULL), "CreateHardLinkW(dst, file/) succeeded");
 
