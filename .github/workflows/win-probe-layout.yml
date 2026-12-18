@@ -31,13 +31,22 @@ jobs:
           $outDir = "out\layout"
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
-          $vcNames = if ($arch -eq "x64") { @("vcvars64.bat") } else { @("vcvarsamd64_x86.bat", "vcvars32.bat") }
+          $vcName = if ($arch -eq "x64") { "vcvars64.bat" } else { "vcvarsamd64_x86.bat" }
           $vc = $null
-          foreach ($name in $vcNames) {
-            $cand = "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\$name"
-            if (Test-Path $cand) { $vc = $cand; break }
-            $found = Get-ChildItem "C:\Program Files\Microsoft Visual Studio" -Recurse -Filter $name -ErrorAction SilentlyContinue | Select-Object -First 1
-            if ($found) { $vc = $found.FullName; break }
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (Test-Path $vswhere) {
+            $vs = & $vswhere -latest -products * `
+              -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+            if ($vs) {
+              $cand = Join-Path $vs "VC\Auxiliary\Build\$vcName"
+              if (Test-Path $cand) { $vc = $cand }
+            }
+          }
+          if (-not $vc) {
+            foreach ($name in @($vcName, "vcvars32.bat")) {
+              $found = Get-ChildItem "C:\Program Files\Microsoft Visual Studio" -Recurse -Filter $name -ErrorAction SilentlyContinue | Select-Object -First 1
+              if ($found) { $vc = $found.FullName; break }
+            }
           }
           if (-not $vc) { throw "vcvars batch not found for $arch" }
 
@@ -47,21 +56,20 @@ jobs:
           $t0 = Get-Date
           # /TP compiles as C++ so MSVC Windows SDK <d2d1.h> and <dwrite.h> compile cleanly;
           # standard-layout C struct sizeof/offsetof is identical between C and C++ under MSVC.
-          cmd /c "`"$vc`" && cl /nologo /O2 /TP /Fe:out\layout_$arch.exe tools\win_probe\struct_layout_msvc.c" > $log 2>&1
-          if ($LASTEXITCODE -ne 0 -or -not (Test-Path "out\layout_$arch.exe")) {
-            Get-Content $log
-            throw "MSVC main layout build failed for $arch (rc=$LASTEXITCODE)"
+          # Run via build.cmd so cmd.exe never strips quotes around "$vc" (path contains spaces).
+          $buildCmd = @"
+          @echo off
+          call "$vc" >nul || exit /b 1
+          cl /nologo /O2 /TP /Fe:out\layout_$arch.exe tools\win_probe\struct_layout_msvc.c || exit /b 1
+          .\out\layout_$arch.exe > "$tsv" || exit /b 1
+          cl /nologo /O2 /TP /DPROBE_WINHTTP_ONLY /Fe:out\layout_wh_$arch.exe tools\win_probe\struct_layout_msvc.c || exit /b 1
+          .\out\layout_wh_$arch.exe >> "$tsv" || exit /b 1
+          "@
+          Set-Content -Path build.cmd -Value $buildCmd -Encoding ascii
+          cmd /c "build.cmd 2>&1" | Tee-Object -FilePath $log
+          if ($LASTEXITCODE -ne 0) {
+            throw "MSVC struct layout build/run failed for $arch (rc=$LASTEXITCODE)"
           }
-          cmd /c ".\out\layout_$arch.exe > `"$tsv`""
-          if ($LASTEXITCODE -ne 0) { throw "layout_$arch.exe failed (rc=$LASTEXITCODE)" }
-
-          cmd /c "`"$vc`" && cl /nologo /O2 /TP /DPROBE_WINHTTP_ONLY /Fe:out\layout_wh_$arch.exe tools\win_probe\struct_layout_msvc.c" >> $log 2>&1
-          if ($LASTEXITCODE -ne 0 -or -not (Test-Path "out\layout_wh_$arch.exe")) {
-            Get-Content $log
-            throw "MSVC winhttp layout build failed for $arch (rc=$LASTEXITCODE)"
-          }
-          cmd /c ".\out\layout_wh_$arch.exe >> `"$tsv`""
-          if ($LASTEXITCODE -ne 0) { throw "layout_wh_$arch.exe failed (rc=$LASTEXITCODE)" }
 
           $rows = (Get-Content $tsv | Where-Object { $_ -and -not $_.StartsWith("#") }).Count
           $dt = [int]((Get-Date) - $t0).TotalSeconds
@@ -72,7 +80,7 @@ jobs:
         if: always()
         shell: pwsh
         run: |
-          Remove-Item -Force -ErrorAction SilentlyContinue out\*.exe, *.obj
+          Remove-Item -Force -ErrorAction SilentlyContinue build.cmd, out\*.exe, *.obj
 
       - name: Upload layout artifact
         if: always()

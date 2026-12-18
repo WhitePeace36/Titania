@@ -1271,7 +1271,7 @@ def run_selftest(root: str, jobs: int) -> int:
                 assert any("SIZEOF_MISMATCH" in m and "SynBadI386" in m for m in mm), mm
                 assert any("OFFSET_MISMATCH" in m and "SynBadI386.val" in m for m in mm), mm
 
-    print("[selftest] 2/3: TSV round-trip & duplicate-origin diff...")
+    print("[selftest] 2/3: TSV round-trip, duplicate-origin diff & workflow regression check...")
     sample = [
         LayoutRow("FOO", 16, {"a": 0, "b": 8}, "src/a.h:FOO"),
         LayoutRow("FOO", 12, {"a": 0, "b": 4}, "src/b.cpp:FOO_"),
@@ -1280,6 +1280,12 @@ def run_selftest(root: str, jobs: int) -> int:
     assert len(parsed) == 2 and parsed[1].origin == "src/b.cpp:FOO_"
     mm, st = diff_layouts([LayoutRow("FOO", 16, {"a": 0, "b": 8})], parsed)
     assert st["compared"] == 2 and st["matched"] == 1 and st["sizeof_mismatches"] == 1 and st["offset_mismatches"] == 1
+
+    wf_path = os.path.join(root, ".github", "workflows", "win-probe-layout.yml")
+    if os.path.isfile(wf_path):
+        wf_txt = open(wf_path, encoding="utf-8").read()
+        assert 'call "$vc"' in wf_txt and "Set-Content -Path build.cmd" in wf_txt, "workflow must run MSVC via build.cmd"
+        assert 'cmd /c "`"$vc`"' not in wf_txt, "cmd /c quote-stripping hazard on vcvars path with spaces"
 
     print("[selftest] 3/3: live Titania extraction on BOTH x64 and x86...")
     for arch in ("x64", "x86"):
