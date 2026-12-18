@@ -38,6 +38,7 @@ static int failures, checks;
 #define D2DERR_WRONG_STATE_          ((HRESULT)0x88990001)
 #define D2DERR_WRONG_FACTORY_        ((HRESULT)0x88990012)
 #define D2DERR_WRONG_RESOURCE_DOMAIN_ ((HRESULT)0x88990015)
+#define D2DERR_CYCLIC_GRAPH_         ((HRESULT)0x88990020)
 #define D2DERR_PRINT_JOB_CLOSED_     ((HRESULT)0x8899002B)
 #define HR_NOT_FOUND                 ((HRESULT)0x80070490)
 
@@ -175,6 +176,21 @@ static ULONG WINAPI dum_addref(DummyObj *o) { return (ULONG)InterlockedIncrement
 static ULONG WINAPI dum_release(DummyObj *o) { ULONG r = (ULONG)InterlockedDecrement(&o->refs); if (!r) free(o); return r; }
 static void *dum_vtbl[] = { dum_qi, dum_addref, dum_release };
 static IUnknown *make_dummy(void) { DummyObj *o = (DummyObj *)calloc(1, sizeof(*o)); o->lpVtbl = dum_vtbl; o->refs = 1; return (IUnknown *)o; }
+
+/* ---- Adversarial TransformNode returning huge input count (> 65536) ---- */
+typedef struct { void **lpVtbl; LONG refs; } HugeNode;
+static HRESULT WINAPI hn_qi(HugeNode *o, REFIID iid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_TransNode)) {
+        InterlockedIncrement(&o->refs); *out = o; return S_OK;
+    }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI hn_addref(HugeNode *o) { return (ULONG)InterlockedIncrement(&o->refs); }
+static ULONG WINAPI hn_release(HugeNode *o) { return (ULONG)InterlockedDecrement(&o->refs); }
+static UINT32 WINAPI hn_incnt(HugeNode *o) { (void)o; return 100000u; }
+static void *hn_vtbl[] = { hn_qi, hn_addref, hn_release, hn_incnt };
 
 /* ---- ID2D1GdiMetafileSink / Sink1 test implementations ---- */
 typedef struct {
@@ -407,6 +423,12 @@ static HRESULT WINAPI cfx_init(CustomFxObj *o, IUnknown *ectx, IUnknown *graph)
         typedef HRESULT (WINAPI *cvb_t)(void *, const VB_PROPS *, const GUID *, const void *, IUnknown **);
         ok(((cvb_t)SLOT(ectx, 17))(ectx, &vbp, &GUID_TestVB, NULL, &vb) == S_OK && vb, "CreateVertexBuffer");
         if (vb) REL(vb);
+
+        /* Verify TransformGraph rejects huge GetInputCount (> 65536) cleanly */
+        HugeNode hn = { hn_vtbl, 1 };
+        typedef HRESULT (WINAPI *add_node_t)(void *, void *);
+        ok(((add_node_t)SLOT(graph, 5))(graph, &hn) == E_INVALIDARG && hn.refs == 1,
+           "TransformGraph::AddNode rejects huge GetInputCount (refs=%ld)", (long)hn.refs);
     }
 
     typedef HRESULT (WINAPI *set_single_t)(void *, void *);
@@ -625,6 +647,10 @@ static void test_factory8_and_metafile_nogpu(void)
     void *mf = GARBAGE;
     ok(((cgm_t)SLOT(f8, F1_CREATE_GDI_METAFILE))(f8, NULL, &mf) == E_INVALIDARG && !mf, "CreateGdiMetafile(NULL stream)");
     ok(((cgm_t)SLOT(f8, F1_CREATE_GDI_METAFILE))(f8, NULL, NULL) == E_POINTER, "CreateGdiMetafile(NULL out)");
+    IUnknown *non_stream = make_dummy();
+    mf = GARBAGE;
+    ok(((cgm_t)SLOT(f8, F1_CREATE_GDI_METAFILE))(f8, non_stream, &mf) == E_INVALIDARG && !mf, "CreateGdiMetafile(non-IStream IUnknown)");
+    REL(non_stream);
     BYTE bad[16] = { 1, 2, 3 };
     IUnknown *bs = make_stream(bad, sizeof(bad));
     mf = GARBAGE;
@@ -773,6 +799,10 @@ static void test_gpu(void)
         ok(got_b == (ID2D1Brush *)br && got_w == 2.5f && got_off == 0.75f &&
            got_d[0] == 2.0f && got_d[1] == 3.0f && got_d[2] == 0.0f, "GetStroke values");
         if (got_b) REL(got_b);
+        /* Overflow guard: huge dashesCount (0x40000001 * 4 wraps on 32-bit) must not crash or clobber buffer */
+        got_d[0] = 42.0f;
+        ((gstr_t)SLOT(style, 8))(style, NULL, NULL, got_d, 0x40000001u, NULL);
+        ok(got_d[0] == 42.0f, "GetStroke overflow dashesCount safely ignored");
         ok(((sstr_t)SLOT(style, 6))(style, NULL, -1.0f, NULL, 0, 0.0f) == E_INVALIDARG, "SetStroke negative width");
         FLOAT bad_dash[1] = { -2.0f };
         ok(((sstr_t)SLOT(style, 6))(style, NULL, 1.0f, bad_dash, 1, 0.0f) == E_INVALIDARG, "SetStroke negative dash");
@@ -914,6 +944,15 @@ static void test_gpu(void)
         REL(cs2);
         ID2D1DeviceContext_SetTarget((ID2D1DeviceContext *)dc7, (ID2D1Image *)target);
         REL(cl);
+
+        /* Bad-pointer offset/dst on DrawGdiMetafile/DrawGdiMetafile1 must fail cleanly without faulting under RTL */
+        ID2D1RenderTarget_BeginDraw(AS_RT(dc7));
+        ID2D1DeviceContext_DrawGdiMetafile((ID2D1DeviceContext *)dc7, (ID2D1GdiMetafile *)mf, (const D2D1_POINT_2F *)(ULONG_PTR)1);
+        ok(ID2D1RenderTarget_EndDraw(AS_RT(dc7), NULL, NULL) == E_INVALIDARG, "DrawGdiMetafile(bad offset) -> E_INVALIDARG");
+        ID2D1RenderTarget_BeginDraw(AS_RT(dc7));
+        typedef void (WINAPI *dmf1_bad_t)(void *, void *, const D2D1_RECT_F *, const D2D1_RECT_F *);
+        ((dmf1_bad_t)SLOT(dc7, DC_BASE + DC2_DRAW_GDI_METAFILE1))(dc7, mf, (const D2D1_RECT_F *)(ULONG_PTR)1, NULL);
+        ok(ID2D1RenderTarget_EndDraw(AS_RT(dc7), NULL, NULL) == E_INVALIDARG, "DrawGdiMetafile1(bad dst) -> E_INVALIDARG");
     }
 
     /* ---- 5. Custom Effect Authoring: DrawTransform + AnalysisTransform + ComputeTransform + SourceTransform ---- */
@@ -988,6 +1027,16 @@ static void test_gpu(void)
            "ComputeTransform hits: set=%d tg=%d", g_fx_hits.comp_set_info, g_fx_hits.comp_threadgroups);
         ok(g_fx_hits.src_set_info == 1 && g_fx_hits.src_draw == 1,
            "SourceTransform hits: set=%d draw=%d", g_fx_hits.src_set_info, g_fx_hits.src_draw);
+
+        /* Cyclic custom effect graph must return D2DERR_CYCLIC_GRAPH cleanly instead of recursing forever */
+        ((fx_setin_t)SLOT(fx_draw, 14))(fx_draw, 0, out_d, FALSE);
+        ok(ID2D1DeviceContext_GetImageLocalBounds((ID2D1DeviceContext *)dc7, out_d, &lb) == D2DERR_CYCLIC_GRAPH_,
+           "Cyclic custom effect GetImageLocalBounds -> D2DERR_CYCLIC_GRAPH");
+        ID2D1RenderTarget_BeginDraw(AS_RT(dc7));
+        ID2D1DeviceContext_DrawImage((ID2D1DeviceContext *)dc7, out_d, NULL, NULL, 0, 0);
+        ok(ID2D1RenderTarget_EndDraw(AS_RT(dc7), NULL, NULL) == D2DERR_CYCLIC_GRAPH_,
+           "Cyclic custom effect DrawImage -> D2DERR_CYCLIC_GRAPH");
+        ((fx_setin_t)SLOT(fx_draw, 14))(fx_draw, 0, NULL, FALSE);
 
         REL(out_d); REL(out_c); REL(out_s);
         if (in_bmp) REL(in_bmp);

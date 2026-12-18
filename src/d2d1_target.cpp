@@ -1817,21 +1817,43 @@ template <class I> struct DCFront : RTFront<I> {
     }
     HRESULT WINAPI GetImageLocalBounds(ID2D1Image *img, D2D1_RECT_F *out) override
     {
-        RTL;
-        if (!out) return E_INVALIDARG;
-        if (CommandList *l = list_of(img)) return image_bounds(l, IDENTITY, out);
-        if (Effect *e = effect_of(img)) return effect_bounds(EffectHost(r->dev, r->dpix, r->dpiy, r->unit != 0), e, out);
-        if (is_custom_effect(img)) return custom_effect_bounds(EffectHost(r->dev, r->dpix, r->dpiy, r->unit != 0), img, out);
-        Bitmap *b = bitmap_of(img, r->factory);
-        if (!b) return not_image(img, r->factory);
-        if (r->unit == D2D1_UNIT_MODE_PIXELS) *out = { 0, 0, (float)b->w, (float)b->h };
-        else *out = { 0, 0, b->w * 96.f / b->dpix, b->h * 96.f / b->dpiy };
-        return S_OK;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
+        if (is_custom_effect(img)) {
+            float dx, dy; bool px;
+            { RTL; dx = r->dpix; dy = r->dpiy; px = r->unit != 0; }
+            D2D1_RECT_F res{};
+            HRESULT hr = custom_effect_bounds(EffectHost(r->dev, dx, dy, px), img, &res);
+            if (SUCCEEDED(hr)) *out = res;
+            return hr;
+        }
+        D2D1_RECT_F res{};
+        HRESULT hr;
+        {
+            RTL;
+            if (CommandList *l = list_of(img)) hr = image_bounds(l, IDENTITY, &res);
+            else if (Effect *e = effect_of(img)) hr = effect_bounds(EffectHost(r->dev, r->dpix, r->dpiy, r->unit != 0), e, &res);
+            else if (Bitmap *b = bitmap_of(img, r->factory)) {
+                res = r->unit == D2D1_UNIT_MODE_PIXELS ? D2D1_RECT_F{ 0, 0, (float)b->w, (float)b->h }
+                                                       : D2D1_RECT_F{ 0, 0, b->w * 96.f / b->dpix, b->h * 96.f / b->dpiy };
+                hr = S_OK;
+            } else hr = not_image(img, r->factory);
+        }
+        if (SUCCEEDED(hr)) *out = res;
+        return hr;
     }
     HRESULT WINAPI GetImageWorldBounds(ID2D1Image *img, D2D1_RECT_F *out) override
     {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
+        if (is_custom_effect(img)) {
+            D2D1_RECT_F l{};
+            HRESULT hr = GetImageLocalBounds(img, &l);
+            if (FAILED(hr)) return hr;
+            Mat xf;
+            { RTL; xf = r->xf; }
+            *out = bounds_of(xf, l);
+            return S_OK;
+        }
         RTL;
-        if (!out) return E_INVALIDARG;
         if (CommandList *cl = list_of(img)) return image_bounds(cl, r->xf, out);
         D2D1_RECT_F l;
         HRESULT hr = GetImageLocalBounds(img, &l);
@@ -1901,21 +1923,42 @@ template <class I> struct DCFront : RTFront<I> {
     { RTL; r->draw_glyphs(origin, run, desc, b, measuring); }
     void WINAPI DrawImage(ID2D1Image *img, const D2D1_POINT_2F *offset, const D2D1_RECT_F *rect, UINT32 interp, UINT32 composite) override
     {
+        D2D1_POINT_2F off_v = { 0, 0 };
+        D2D1_RECT_F rect_v = {};
+        if (offset) {
+            if (!tt_mem_readable(offset, sizeof(*offset))) { RTL; r->set_error(E_INVALIDARG); return; }
+            off_v = *offset;
+        }
+        if (rect) {
+            if (!tt_mem_readable(rect, sizeof(*rect))) { RTL; r->set_error(E_INVALIDARG); return; }
+            rect_v = *rect;
+        }
+        const D2D1_POINT_2F *poff = offset ? &off_v : nullptr;
+        const D2D1_RECT_F *prect = rect ? &rect_v : nullptr;
+        if (is_custom_effect(img)) {
+            if (interp > 5 || composite > D2D1_COMPOSITE_MODE_MASK_INVERT) { RTL; r->set_error(E_INVALIDARG); return; }
+            float dx, dy; bool px;
+            {
+                RTL;
+                RECORD(image(img, poff, prect, interp, composite));
+                if (!r->can_draw()) return;
+                dx = r->dpix; dy = r->dpiy; px = r->unit != 0;
+            }
+            HRESULT hr = custom_effect_draw(this, EffectHost(r->dev, dx, dy, px), img, off_v, prect, interp, composite);
+            if (FAILED(hr)) { RTL; r->set_error(hr); }
+            return;
+        }
         RTL;
         if (interp > 5 || composite > D2D1_COMPOSITE_MODE_MASK_INVERT) { r->set_error(E_INVALIDARG); return; }
-        RECORD(image(img, offset, rect, interp, composite));
+        RECORD(image(img, poff, prect, interp, composite));
         Bitmap *b = bitmap_of(img, r->factory);
         CommandList *l = b ? nullptr : list_of(img);
         if (!b && !l) {
-            if (Effect *e = effect_of(img)) draw_effect(e, offset ? *offset : D2D1_POINT_2F{ 0, 0 }, rect, interp, composite);
-            else if (is_custom_effect(img)) {
-                if (!r->can_draw()) return;
-                HRESULT hr = custom_effect_draw(this, ContextHost(r), img, offset ? *offset : D2D1_POINT_2F{ 0, 0 }, rect, interp, composite);
-                if (FAILED(hr)) r->set_error(hr);
-            } else r->set_error(not_image(img, r->factory));
+            if (Effect *e = effect_of(img)) draw_effect(e, off_v, prect, interp, composite);
+            else r->set_error(not_image(img, r->factory));
             return;
         }
-        D2D1_POINT_2F o = offset ? *offset : D2D1_POINT_2F{ 0, 0 };
+        D2D1_POINT_2F o = off_v;
         if (b) {
             float W = b->w * 96.f / b->dpix, H = b->h * 96.f / b->dpiy;
             D2D1_RECT_F s = rect ? *rect : D2D1_RECT_F{ 0, 0, W, H };
@@ -2074,8 +2117,13 @@ template <class I> struct DCFront : RTFront<I> {
     }
     void WINAPI DrawGdiMetafile(tt::IUnknown *mf, const D2D1_POINT_2F *offset) override
     {
+        D2D1_POINT_2F off_v = {};
+        if (offset) {
+            if (!tt_mem_readable(offset, sizeof(*offset))) { RTL; r->set_error(E_INVALIDARG); return; }
+            off_v = *offset;
+        }
         RTL;
-        RECORD(gdi_metafile(mf, offset));
+        RECORD(gdi_metafile(mf, offset ? &off_v : nullptr));
         if (!r->can_draw()) return;
         HRESULT hr = gdi_metafile_play(mf, r->factory);
         if (FAILED(hr)) r->set_error(hr);
@@ -2091,34 +2139,50 @@ template <class I> struct DCFront : RTFront<I> {
     void WINAPI PushLayer1(const D2D1_LAYER_PARAMETERS *p, ID2D1Layer *layer) override { RTL; r->push_layer(p, layer); }
     HRESULT WINAPI InvalidateEffectInputRectangle(tt::IUnknown *o, UINT32 i, const D2D1_RECT_F *rect) override
     {
+        if (!rect || !tt_mem_readable(rect, sizeof(*rect))) return E_INVALIDARG;
+        D2D1_RECT_F rv = *rect;
+        if (is_custom_effect(o)) {
+            float dx, dy; bool px;
+            { RTL; dx = r->dpix; dy = r->dpiy; px = r->unit != 0; }
+            return custom_effect_invalidate(EffectHost(r->dev, dx, dy, px), o, i, rv);
+        }
         RTL;
-        if (!rect) return E_INVALIDARG;
-        if (Effect *e = effect_of(o)) return effect_invalidate(ContextHost(r), e, i, *rect);
-        if (is_custom_effect(o)) return custom_effect_invalidate(ContextHost(r), o, i, *rect);
+        if (Effect *e = effect_of(o)) return effect_invalidate(ContextHost(r), e, i, rv);
         return E_INVALIDARG;
     }
     HRESULT WINAPI GetEffectInvalidRectangleCount(tt::IUnknown *o, UINT32 *n) override
     {
-        RTL;
-        if (n) *n = 0;
-        if (!n) return E_INVALIDARG;
+        if (!n || !tt_mem_writable(n, sizeof(*n))) return E_INVALIDARG;
+        *n = 0;
         std::vector<D2D1_RECT_F> v;
         HRESULT hr;
-        if (Effect *e = effect_of(o)) hr = effect_dirty(ContextHost(r), e, &v);
-        else if (is_custom_effect(o)) hr = custom_effect_dirty(ContextHost(r), o, &v);
-        else return E_INVALIDARG;
+        if (is_custom_effect(o)) {
+            float dx, dy; bool px;
+            { RTL; dx = r->dpix; dy = r->dpiy; px = r->unit != 0; }
+            hr = custom_effect_dirty(EffectHost(r->dev, dx, dy, px), o, &v);
+        } else {
+            RTL;
+            if (Effect *e = effect_of(o)) hr = effect_dirty(ContextHost(r), e, &v);
+            else return E_INVALIDARG;
+        }
         *n = (UINT32)v.size();
         return hr;
     }
     HRESULT WINAPI GetEffectInvalidRectangles(tt::IUnknown *o, D2D1_RECT_F *out, UINT32 n) override
     {
-        RTL;
-        if (n && !out) return E_INVALIDARG;
+        size_t obytes = 0;
+        if (n && (!out || !tt::checked_mul((size_t)n, sizeof(*out), &obytes) || !tt_mem_writable(out, obytes))) return E_INVALIDARG;
         std::vector<D2D1_RECT_F> v;
         HRESULT hr;
-        if (Effect *e = effect_of(o)) hr = effect_dirty(ContextHost(r), e, &v);
-        else if (is_custom_effect(o)) hr = custom_effect_dirty(ContextHost(r), o, &v);
-        else return E_INVALIDARG;
+        if (is_custom_effect(o)) {
+            float dx, dy; bool px;
+            { RTL; dx = r->dpix; dy = r->dpiy; px = r->unit != 0; }
+            hr = custom_effect_dirty(EffectHost(r->dev, dx, dy, px), o, &v);
+        } else {
+            RTL;
+            if (Effect *e = effect_of(o)) hr = effect_dirty(ContextHost(r), e, &v);
+            else return E_INVALIDARG;
+        }
         if (FAILED(hr)) return hr;
         if (n < v.size()) return D2DERR_INSUFFICIENT_BUFFER;
         for (UINT32 i = 0; i < n; i++) out[i] = i < v.size() ? v[i] : D2D1_RECT_F{ 0, 0, 0, 0 };
@@ -2126,11 +2190,29 @@ template <class I> struct DCFront : RTFront<I> {
     }
     HRESULT WINAPI GetEffectRequiredInputRectangles(tt::IUnknown *o, const D2D1_RECT_F *rect, const void *in, D2D1_RECT_F *out, UINT32 n) override
     {
-        RTL;
-        if (n && (!in || !out)) return E_INVALIDARG;
+        size_t ibytes = 0, obytes = 0;
+        if (n && (!in || !out || !tt::checked_mul((size_t)n, sizeof(EffectInput), &ibytes) || !tt_mem_readable(in, ibytes) ||
+                  !tt::checked_mul((size_t)n, sizeof(*out), &obytes) || !tt_mem_writable(out, obytes)))
+            return E_INVALIDARG;
         static const D2D1_RECT_F all = { -INFINITY, -INFINITY, INFINITY, INFINITY };   /* documented: NULL is the whole output */
-        if (Effect *e = effect_of(o)) return effect_required(ContextHost(r), e, rect ? *rect : all, (const EffectInput *)in, out, n);
-        if (is_custom_effect(o)) return custom_effect_required(ContextHost(r), o, rect ? *rect : all, (const EffectInput *)in, out, n);
+        D2D1_RECT_F rv = all;
+        if (rect) {
+            if (!tt_mem_readable(rect, sizeof(*rect))) return E_INVALIDARG;
+            rv = *rect;
+        }
+        if (is_custom_effect(o)) {
+            if (n > 65536u) return E_INVALIDARG;
+            std::vector<EffectInput> in_copy(n);
+            if (n) memcpy(in_copy.data(), in, ibytes);
+            std::vector<D2D1_RECT_F> out_copy(n);
+            float dx, dy; bool px;
+            { RTL; dx = r->dpix; dy = r->dpiy; px = r->unit != 0; }
+            HRESULT hr = custom_effect_required(EffectHost(r->dev, dx, dy, px), o, rv, n ? in_copy.data() : nullptr, n ? out_copy.data() : nullptr, n);
+            if (SUCCEEDED(hr) && n) memcpy(out, out_copy.data(), obytes);
+            return hr;
+        }
+        RTL;
+        if (Effect *e = effect_of(o)) return effect_required(ContextHost(r), e, rv, (const EffectInput *)in, out, n);
         return E_INVALIDARG;
     }
     void WINAPI FillOpacityMask1(ID2D1Bitmap *mask, ID2D1Brush *b, const D2D1_RECT_F *dst, const D2D1_RECT_F *src) override
@@ -2159,7 +2241,11 @@ template <class I> struct DCFront : RTFront<I> {
     HRESULT WINAPI CreateImageSourceFromDxgi(tt::IUnknown **surfaces, UINT32 n, UINT32 space, UINT32 options, tt::IUnknown **out) override
     { return image_source_from_dxgi(r->dev, surfaces, n, space, options, out); }
     HRESULT WINAPI GetGradientMeshWorldBounds(tt::IUnknown *mesh, D2D1_RECT_F *bounds) override
-    { RTL; return gradient_mesh_bounds(mesh, r->dev, r->xf, bounds); }
+    {
+        Mat xf;
+        { RTL; xf = r->xf; }
+        return gradient_mesh_bounds(mesh, r->dev, xf, bounds);
+    }
     /* the nib swept along the Beziers, filled like a geometry */
     void WINAPI DrawInk(tt::IUnknown *ink, ID2D1Brush *b, tt::IUnknown *style) override
     {
@@ -2179,7 +2265,8 @@ template <class I> struct DCFront : RTFront<I> {
         if (!r->can_draw()) return;
         const D2D1_GRADIENT_MESH_PATCH *ps = nullptr;
         UINT32 n = 0;
-        HRESULT hr = gradient_mesh_patches(mesh, r->dev, &ps, &n);
+        tt::ComPtr<tt::IUnknown> pin;
+        HRESULT hr = gradient_mesh_patches(mesh, r->dev, &ps, &n, &pin);
         if (FAILED(hr)) { r->set_error(hr); return; }
         Mat m = r->dev_xf();
         auto eval_pt = [](const D2D1_POINT_2F cp[16], float u, float v) -> Pt {
@@ -2216,8 +2303,17 @@ template <class I> struct DCFront : RTFront<I> {
     }
     void WINAPI DrawGdiMetafile1(tt::IUnknown *mf, const D2D1_RECT_F *dst, const D2D1_RECT_F *src) override
     {
+        D2D1_RECT_F dst_v = {}, src_v = {};
+        if (dst) {
+            if (!tt_mem_readable(dst, sizeof(*dst))) { RTL; r->set_error(E_INVALIDARG); return; }
+            dst_v = *dst;
+        }
+        if (src) {
+            if (!tt_mem_readable(src, sizeof(*src))) { RTL; r->set_error(E_INVALIDARG); return; }
+            src_v = *src;
+        }
         RTL;
-        RECORD(gdi_metafile1(mf, dst, src));
+        RECORD(gdi_metafile1(mf, dst ? &dst_v : nullptr, src ? &src_v : nullptr));
         if (!r->can_draw()) return;
         HRESULT hr = gdi_metafile_play(mf, r->factory);
         if (FAILED(hr)) r->set_error(hr);

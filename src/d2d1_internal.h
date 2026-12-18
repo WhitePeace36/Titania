@@ -1426,7 +1426,8 @@ HRESULT svg_draw_document(ID2D1DeviceContext *dc, Factory *f, tt::IUnknown *doc)
 HRESULT svg_glyph_style_create(Factory *f, tt::IUnknown **out);
 HRESULT svg_glyph_style_check(tt::IUnknown *style, Factory *f, ID2D1Brush **fill_out = nullptr);
 HRESULT gradient_mesh_create(Device *d, const D2D1_GRADIENT_MESH_PATCH *patches, UINT32 n, tt::IUnknown **out);
-HRESULT gradient_mesh_patches(tt::IUnknown *mesh, Device *d, const D2D1_GRADIENT_MESH_PATCH **out, UINT32 *count);
+HRESULT gradient_mesh_patches(tt::IUnknown *mesh, Device *d, const D2D1_GRADIENT_MESH_PATCH **out, UINT32 *count,
+                              tt::ComPtr<tt::IUnknown> *pin = nullptr);
 HRESULT gradient_mesh_bounds(tt::IUnknown *mesh, Device *d, const Mat &xf, D2D1_RECT_F *bounds);
 HRESULT gdi_metafile_check(tt::IUnknown *mf, Factory *f, D2D1_RECT_F *bounds = nullptr);
 HRESULT gdi_metafile_play(tt::IUnknown *mf, Factory *f);
