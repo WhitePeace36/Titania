@@ -1926,6 +1926,11 @@ static WINAPI HANDLE tt_FindFirstFileW(LPCWSTR pat, WIN32_FIND_DATAW *fd)
         tt_set_last_error(find_none_error(o.get()));
         return INVALID_HANDLE_VALUE;
     }
+    if (__builtin_expect(tt_debug >= 2, 0)) {
+        static uint32_t fff_ok;
+        if (__atomic_fetch_add(&fff_ok, 1, __ATOMIC_RELAXED) < 64)
+            tt_log("FindFirstFileW(%s) -> %s\n", u8pat.c_str(), name);
+    }
     fill_find_w(fd, name, &st);
     return find_handle(o.release());
 }

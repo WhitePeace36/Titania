@@ -1289,6 +1289,7 @@ static bool keep_env(const char *e)
                                         "TITANIA_VCREDIST=", "TITANIA_UAC=", "TITANIA_DEBUG=", "TITANIA_LOG=", "TITANIA_STRICT=",
                                         "TITANIA_USERNAME=", "TITANIA_LOCALE=", "TITANIA_UI_LANGUAGE=", "TITANIA_ACP=",
                                         "TITANIA_IMAGE_CACHE", "TITANIA_SCHED_STDERR=", "TITANIA_TEST_HOOKS=", "TITANIA_NO_AUTOSTART_SERVICES=",
+                                        "TITANIA32=", "TITANIA64=",
                                         /* the test host's identity (honoured only with TITANIA_TEST_HOOKS): every process seeds
                                          * the prefix's registry from it (HardwareConfig\LastConfig, volume keys); bug: a service
                                          * started with the real host's overwrote the fake host's (tests/fingerprint.sh, flaky) */
@@ -1314,15 +1315,44 @@ static int spawn_service_host(const char *host_cmd, const char *svc, int fd3, in
         words.emplace_back(host_cmd + i, e - i);
         if (!host_cmd[e]) break;
     }
+    /* System service hosts (services.exe, svchost.exe) are always 64-bit System32 on 64-bit Windows, even when
+     * started by a 32-bit WOW64 process (bug: Battle.net Launcher spawned SysWOW64\services.exe/svchost.exe). */
+    char runtime[PATH_MAX] = {}, self_exe[PATH_MAX] = {};
+    ssize_t sl = readlink("/proc/self/exe", self_exe, sizeof self_exe - 1);
+    if (sl <= 0) return ENOENT;
+    self_exe[sl] = 0;
+    bool use_64 = TT_64;
+    if (!TT_64) {
+        extern bool tt_other_runtime_candidates(char cand[4][PATH_MAX]);
+        char cand[4][PATH_MAX];
+        struct stat me;
+        bool have_me = !stat("/proc/self/exe", &me);
+        if (tt_other_runtime_candidates(cand)) {
+            for (const auto &c : cand) {
+                if (!c[0] || access(c, X_OK)) continue;
+                struct stat st;
+                if (have_me && !stat(c, &st) && st.st_dev == me.st_dev && st.st_ino == me.st_ino) continue;
+                snprintf(runtime, sizeof runtime, "%s", c);
+                use_64 = true;
+                break;
+            }
+        }
+    }
+    if (!runtime[0]) snprintf(runtime, sizeof runtime, "%s", self_exe);
+    struct HostRedirGuard {
+        DWORD saved;
+        explicit HostRedirGuard(bool off) : saved(tt_wow64_fsredir_off) { if (off) tt_wow64_fsredir_off = true; }
+        ~HostRedirGuard() { tt_wow64_fsredir_off = saved; }
+    } redir_(use_64);
     char *exe = tt_win_to_unix(words[0].c_str());
-    char self[PATH_MAX]; ssize_t sl = readlink("/proc/self/exe", self, sizeof self - 1);
-    if (!exe || sl <= 0 || access(exe, R_OK)) { free(exe); return ENOENT; }
-    self[sl] = 0;
+    if (!exe || access(exe, R_OK)) { free(exe); return ENOENT; }
     std::vector<std::string> av = { "titania", "--", exe };
     av.insert(av.end(), words.begin() + 1, words.end());
     extern char **environ;
     std::vector<std::string> ev;
-    for (char **e = environ; *e; e++) if (keep_env(*e)) ev.push_back(*e);
+    bool has_tt32 = false;
+    for (char **e = environ; *e; e++) if (keep_env(*e)) { if (!strncmp(*e, "TITANIA32=", 10)) has_tt32 = true; ev.push_back(*e); }
+    if (!TT_64 && use_64 && !has_tt32 && !strstr(self_exe, "-preloader")) ev.push_back(std::string("TITANIA32=") + self_exe);
     ev.push_back(std::string("TITANIA_PREFIX=") + tt_prefix);
     ev.push_back(std::string("TITANIA_SERVICE=") + svc);
     ev.push_back("TITANIA_SERVICE_LOCKFD=3");
@@ -1345,7 +1375,7 @@ static int spawn_service_host(const char *host_cmd, const char *svc, int fd3, in
     sigset_t none, all; sigemptyset(&none); sigfillset(&all);
     posix_spawnattr_setsigmask(&at, &none); posix_spawnattr_setsigdefault(&at, &all);
     posix_spawnattr_setflags(&at, POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
-    int r = posix_spawn(pid, self, &fa, &at, argv.data(), envp.data());
+    int r = posix_spawn(pid, runtime, &fa, &at, argv.data(), envp.data());
     posix_spawn_file_actions_destroy(&fa); posix_spawnattr_destroy(&at);
     if (r) free(exe);
     else *unix_exe = exe;

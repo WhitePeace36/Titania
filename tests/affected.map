@@ -3372,3 +3372,10 @@ src/msvcrt_str.cpp        ^wave_1126_msvcrt_dshow_kernelext\b
 src/dshow_base.cpp        ^(dshow|dshow_conf_600|wave_1083_wine_conf_audio_dshow|wave_1126_msvcrt_dshow_kernelext)\b
 src/dshow_render.cpp      ^(dshow|dshow_conf_600|wave_1083_wine_conf_audio_dshow|wave_1126_msvcrt_dshow_kernelext)\b
 tests/kernelext.c         ^(kernelext|wave_1126_msvcrt_dshow_kernelext)\b
+# wave_1125: BO4 async uring short-read/write parity + System32 services.exe/svchost.exe + AoE3 PathMatchSpec '?' + AION 2 sRGB ICM
+tests/wave_1125_bo4_uring_shlwapi_parity.c ^wave_1125_bo4_uring_shlwapi_parity\b
+src/uring.cpp             ^(iocp|wave_1125_bo4_uring_shlwapi_parity)\b
+src/services.cpp          ^(services|wave_1075_aion2_services_wmi|wave_1125_bo4_uring_shlwapi_parity)\b
+src/shlwapi_path.cpp      ^(shlwapi|wave_947|wave_1125_bo4_uring_shlwapi_parity)\b
+src/mscms.cpp             ^wave_1125_bo4_uring_shlwapi_parity\b
+src/process_env.cpp       ^wave_1125_bo4_uring_shlwapi_parity\b

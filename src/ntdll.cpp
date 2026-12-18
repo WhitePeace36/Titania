@@ -828,7 +828,7 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
     return ST_SUCCESS;
 }
 static __attribute__((noinline, cold)) void trace_file_open(bool is_open, OBJECT_ATTRIBUTES_ *oa,
-                                                            DWORD access, ULONG disp, NTSTATUS_ st, const void *ra)
+                                                            DWORD access, ULONG disp, ULONG opts, NTSTATUS_ st, const void *ra)
 {
     const void *caller = tt_sud_unwrap_caller(ra);
     if (tt_code_is_titania(caller)) return;
@@ -861,23 +861,23 @@ static __attribute__((noinline, cold)) void trace_file_open(bool is_open, OBJECT
     char c[96];
     tt_code_name(caller, c, sizeof c);
     if (is_open)
-        tt_log("NtOpenFile(path=%s, access=0x%x) -> 0x%x from %s\n", pstr.c_str(), (unsigned)access, (unsigned)st, c);
+        tt_log("NtOpenFile(path=%s, access=0x%x, opts=0x%x) -> 0x%x from %s\n", pstr.c_str(), (unsigned)access, (unsigned)opts, (unsigned)st, c);
     else
-        tt_log("NtCreateFile(path=%s, access=0x%x, disp=%u) -> 0x%x from %s\n", pstr.c_str(), (unsigned)access, (unsigned)disp, (unsigned)st, c);
+        tt_log("NtCreateFile(path=%s, access=0x%x, disp=%u, opts=0x%x) -> 0x%x from %s\n", pstr.c_str(), (unsigned)access, (unsigned)disp, (unsigned)opts, (unsigned)st, c);
     tt_set_last_error(saved_err);
 }
 static WINAPI NTSTATUS_ tt_NtCreateFile(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, IOSB *io, LONGLONG *alloc, ULONG attrs, ULONG share, ULONG disp, ULONG opts, void *ea, ULONG ealen)
 {
     NTSTATUS_ st = nt_create_file_impl(out, access, oa, io, alloc, attrs, share, disp, opts, ea, ealen, false);
-    if (__builtin_expect(tt_trace_syscalls, 0))
-        trace_file_open(false, oa, access, disp, st, __builtin_return_address(0));
+    if (__builtin_expect(tt_trace_syscalls || tt_debug >= 2, 0))
+        trace_file_open(false, oa, access, disp, opts, st, __builtin_return_address(0));
     return st;
 }
 static WINAPI NTSTATUS_ tt_NtOpenFile(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, IOSB *io, ULONG share, ULONG opts)
 {
     NTSTATUS_ st = nt_create_file_impl(out, access, oa, io, NULL, 0, share, 1 /* FILE_OPEN */, opts, NULL, 0, true);
-    if (__builtin_expect(tt_trace_syscalls, 0))
-        trace_file_open(true, oa, access, 1, st, __builtin_return_address(0));
+    if (__builtin_expect(tt_trace_syscalls || tt_debug >= 2, 0))
+        trace_file_open(true, oa, access, 1, opts, st, __builtin_return_address(0));
     return st;
 }
 extern NTSTATUS tt_handle_close_nt(HANDLE h);   /* sync.cpp */
@@ -1441,9 +1441,26 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
     }
     return io->Status = ST_SUCCESS;
 }
+static __attribute__((noinline, cold)) void trace_query_info_file(HANDLE h, int cls, NTSTATUS_ st, const IOSB *io, const void *ra)
+{
+    const void *caller = tt_sud_unwrap_caller(ra);
+    if (tt_code_is_titania(caller)) return;
+    static uint32_t count;
+    if (__atomic_fetch_add(&count, 1, __ATOMIC_RELAXED) >= 512) return;
+    DWORD saved_err = tt_get_last_error();
+    void tt_code_name(const void *pc, char *out, size_t n);
+    char c[96];
+    tt_code_name(caller, c, sizeof c);
+    ULONG_PTR info = (io && (st == ST_SUCCESS || st == ST_BUFFER_OVERFLOW)) ? io->Information : 0;
+    tt_log("NtQueryInformationFile(h=%p, cls=%d) -> 0x%x info=%zu from %s\n", h, cls, (unsigned)st, (size_t)info, c);
+    tt_set_last_error(saved_err);
+}
 static WINAPI NTSTATUS_ tt_NtQueryInformationFile(HANDLE h, IOSB *io, void *buf, ULONG len, int cls)
 {
-    return nt_query_info_file_impl(h, io, buf, len, cls, true);
+    NTSTATUS_ st = nt_query_info_file_impl(h, io, buf, len, cls, true);
+    if (__builtin_expect(tt_debug >= 2, 0))
+        trace_query_info_file(h, cls, st, io, __builtin_return_address(0));
+    return st;
 }
 static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULONG len, int cls, bool probe_guest)
 {

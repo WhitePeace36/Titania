@@ -1293,6 +1293,8 @@ static void prefix_init(void)
     tt_sxs_prefix_init(tt_prefix);
     extern void tt_skeleton_prefix_init(const char *prefix);   /* the rest of a fresh Windows' folders and files (src/skeleton.cpp) */
     tt_skeleton_prefix_init(tt_prefix);
+    extern void tt_mscms_ensure_srgb_profile(void);   /* C:\windows\system32\spool\drivers\color\sRGB Color Space Profile.icm (src/mscms.cpp) */
+    tt_mscms_ensure_srgb_profile();
     ssl_ca_bundle_init(tt_prefix);
     extern void tt_fonts_dir_sync(void);
     tt_fonts_dir_sync();

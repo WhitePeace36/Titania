@@ -11,6 +11,8 @@
 #include "com.h"
 #include <sys/stat.h>
 #include <dirent.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <math.h>
 #include <algorithm>
 #include <map>
@@ -483,7 +485,15 @@ char *srgb_path(void)
         std::vector<BYTE> d;
         for (int i = 0; host[i] && d.empty(); i++) read_file_raw(host[i], d);
         if (d.empty()) d = build_srgb_icc_profile();
-        if (!write_file_raw(p.c_str(), d)) return nullptr;
+        /* atomic stage so concurrent prefix starts never read a half-written profile */
+        static uint64_t seq;
+        char tmp_name[64];
+        snprintf(tmp_name, sizeof tmp_name, ".srgb-%d-%llu.tmp", (int)getpid(), (unsigned long long)__atomic_add_fetch(&seq, 1, __ATOMIC_RELAXED));
+        std::string tmp = dir + "/" + tmp_name;
+        bool ok = write_file_raw(tmp.c_str(), d);
+        if (ok && link(tmp.c_str(), p.c_str()) && errno != EEXIST) ok = !rename(tmp.c_str(), p.c_str());
+        unlink(tmp.c_str());
+        if (!ok && stat(p.c_str(), &st)) return nullptr;
     }
     return strdup(p.c_str());
 }
@@ -3188,3 +3198,7 @@ TT_EXPORTS("mscms", mscms,
     TT_X(DccwGetDisplayProfileAssociationList), TT_X(DccwSetDisplayProfileAssociationList),
     TT_X(DccwGetGamutSize),
     { "DllCanUnloadNow", (void *)tt_mscms_DllCanUnloadNow })
+
+/* prefix_init (src/process_env.cpp): ensure C:\windows\system32\spool\drivers\color\sRGB Color Space Profile.icm
+ * exists before any game opens it directly (AION 2); single stat() no-op once staged. */
+void tt_mscms_ensure_srgb_profile(void) { free(srgb_path()); }

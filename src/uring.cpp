@@ -74,6 +74,7 @@ ring R;
 int state;                 /* 0 untried, 1 ready, -1 unavailable */
 bool always;               /* TITANIA_IO_URING=always: skip the RWF_NOWAIT attempt (tests: every request pends) */
 bool short_hook;           /* TITANIA_IO_URING=short + TITANIA_TEST_HOOKS=1: 64 KiB parts, a pause for a cancel between */
+bool rshort_hook;          /* TITANIA_TEST_SHORT_READ=1 + TITANIA_TEST_HOOKS=1: first read comes back half */
 bool wfail_hook;           /* TITANIA_IO_URING=wfail + TITANIA_TEST_HOOKS=1: a write stops halfway, its rest fails with ENOSPC */
 uint64_t page_size = 4096;
 pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;   /* submissions, setup, the pending list */
@@ -98,7 +99,9 @@ int setup_locked(void)
     const char *e = getenv("TITANIA_IO_URING");
     if (e && !strcmp(e, "0")) return state;   /* TITANIA_IO_URING=0: the synchronous path */
     const char *hooks = getenv("TITANIA_TEST_HOOKS");
+    const char *rs = getenv("TITANIA_TEST_SHORT_READ");
     short_hook = e && !strcmp(e, "short") && hooks && !strcmp(hooks, "1");
+    rshort_hook = rs && !strcmp(rs, "1") && hooks && !strcmp(hooks, "1");
     wfail_hook = e && !strcmp(e, "wfail") && hooks && !strcmp(hooks, "1");
     always = e && (!strcmp(e, "always") || short_hook);
     page_size = (uint64_t)sysconf(_SC_PAGESIZE);
@@ -245,8 +248,13 @@ void finish(op *x, DWORD status, DWORD bytes)
 }
 }
 
-/* the length of the next ring request of a file transfer (the test hook splits it) */
-unsigned part(DWORD left) { return short_hook && left > (64u << 10) ? 64u << 10 : left; }
+/* the length of the next ring request of a file transfer (the test hooks split it) */
+unsigned part(DWORD left, bool first = false)
+{
+    if (short_hook && left > (64u << 10)) return 64u << 10;
+    if (rshort_hook && first && left > 1) return left / 2;
+    return left;
+}
 
 void *tt_uring_reaper(void *)
 {
@@ -271,8 +279,7 @@ void *tt_uring_reaper(void *)
                 if (it != pending.end()) {
                     x = it->second;
                     if (!x->ready) {
-                        cont = c.res > 0 && x->got + (DWORD)c.res < x->n &&
-                               (x->write || (x->off + x->got + (DWORD)c.res) % page_size == 0);
+                        cont = c.res > 0 && x->got + (DWORD)c.res < x->n;
                         if (!cont) pending.erase(it);
                     }
                 }
@@ -311,16 +318,25 @@ void *tt_uring_reaper(void *)
             /* a short transfer that is not at the end of the file goes on from where it stopped: a file read or
              * write completes whole on Windows (bug: the program got part of the bytes it asked for and used
              * the rest of its buffer as file data; Polygon's pak chunks failed their checksums). A read that
-             * stopped inside a page reached the end of the file (a short read stops at a page boundary
-             * otherwise): no extra round trip for a read that runs into the end. */
+             * stopped inside a page is usually at EOF, except under MAX_RW_COUNT at an unaligned offset, FUSE/NFS
+             * short reads, or TITANIA_TEST_SHORT_READ: check fstat outside lock to avoid an extra ring round trip
+             * on true EOF without truncating unaligned short reads. */
             DWORD stop = 0;   /* the transfer ended part way: cancelled, or the rest could not be queued */
+            if (cont && !x->write && (x->off + x->got + (DWORD)c.res) % page_size != 0) {
+                struct stat st;
+                if (!fstat(x->fd, &st) && S_ISREG(st.st_mode) && (uint64_t)st.st_size <= x->off + x->got + (DWORD)c.res) {
+                    tt::ScopedLock l(lock);
+                    erase_pending_locked(x);
+                    cont = false;
+                }
+            }
             if (cont) {
                 x->got += (DWORD)c.res;
                 c.res = 0;
                 if (short_hook) for (int i = 0; i < 5000 && !__atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE); i++) usleep(1000);
                 tt::ScopedLock l(lock);
                 submit_res sr = submit_locked(x->write ? IORING_OP_WRITE : IORING_OP_READ, x->fd, (uint64_t)(uintptr_t)(x->buf + x->got),
-                                              part(x->n - x->got), x->off + x->got, x->id, 0, x, &cqe_buf);
+                                              part(x->n - x->got, false), x->off + x->got, x->id, 0, x, &cqe_buf);
                 if (sr == SUBMIT_OK) continue;
                 erase_pending_locked(x);
                 if (sr != SUBMIT_CANCELLED && __builtin_expect(tt_debug >= 2, 0))
@@ -332,7 +348,7 @@ void *tt_uring_reaper(void *)
              * a short count). Success with fewer bytes only at the end of the file. */
             DWORD status, bytes = x->got + (DWORD)(c.res > 0 ? c.res : 0);
             if (stop) status = stop;
-            else if (c.res >= 0) status = (bytes == 0 && x->n && !x->write) ? ST_END_OF_FILE : 0;
+            else if (c.res >= 0) status = (bytes == 0 && x->n && !x->write) ? ST_END_OF_FILE : (x->write && bytes < x->n) ? 0xC000007Fu /* STATUS_DISK_FULL */ : 0;
             else if (c.res == -ECANCELED || c.res == -EINTR) status = ST_CANCELLED;
             else if (c.res == -ENOSPC) status = 0xC000007F;   /* STATUS_DISK_FULL */
             else if (c.res == -EBADF) status = 0xC0000008;    /* STATUS_INVALID_HANDLE */
@@ -362,10 +378,10 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
      * writes (bug: pwritev2's -1 wrote at the fd position; then fstat + pwrite lost concurrent records) */
     if (write && off == UINT64_MAX) return -2;
     struct iovec iov = { buf, n };
-    ssize_t r = -1;
+    int64_t r = -1;   /* 64-bit total: on i386 a LAA transfer past 2 GiB overflows ssize_t */
     errno = EAGAIN;
-    bool nowait = !always;   /* r is a RWF_NOWAIT result (it may be short anywhere on a page boundary) */
-    if (write && wfail_hook && n > 1) iov.iov_len = n / 2;
+    bool nowait = !always;   /* r is a RWF_NOWAIT result (may be short before EOF) */
+    if (((write && wfail_hook) || (!write && rshort_hook)) && n > 1) iov.iov_len = n / 2;
     if (!always) do r = write ? pwritev2(fd, &iov, 1, (off_t)off, RWF_NOWAIT) : preadv2(fd, &iov, 1, (off_t)off, RWF_NOWAIT);
     while (r < 0 && errno == EINTR);
     /* Writes stay synchronous: into the page cache they take microseconds, while a trip through
@@ -378,7 +394,7 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
     while (write && !always && r > 0 && (DWORD)r < n) {
         ssize_t k;
         if (wfail_hook) { k = -1; errno = ENOSPC; }
-        else do k = pwrite(fd, (char *)buf + r, n - (DWORD)r, (off_t)(off + (uint64_t)r)); while (k < 0 && errno == EINTR);
+        else do k = pwrite(fd, (char *)buf + (DWORD)r, n - (DWORD)r, (off_t)(off + (uint64_t)r)); while (k < 0 && errno == EINTR);
         /* failed after a part: the write fails, as on Windows (a full disk: ERROR_DISK_FULL; bug: it succeeded with a
          * short count, which a program takes for the whole write) */
         if (k <= 0) { if (k == 0 || errno == EAGAIN) errno = ENOSPC; r = -1; break; }
@@ -386,17 +402,24 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
     }
     if (r < 0 && !write && !always && errno == EOPNOTSUPP) {   /* no RWF_NOWAIT for reads on this file system */
         nowait = false;
-        if (readable_now(fd, off, n)) do r = pread(fd, buf, n, (off_t)off); while (r < 0 && errno == EINTR);
-        else errno = EAGAIN;   /* would wait for the disk (or cannot tell): async */
+        if (readable_now(fd, off, n)) {
+            do r = pread(fd, buf, iov.iov_len, (off_t)off); while (r < 0 && errno == EINTR);
+            /* loop to full n or EOF (MAX_RW_COUNT, FUSE/NFS short reads, signals, TITANIA_TEST_SHORT_READ) */
+            while (r > 0 && (DWORD)r < n) {
+                ssize_t k;
+                do k = pread(fd, (char *)buf + (DWORD)r, n - (DWORD)r, (off_t)(off + (uint64_t)r)); while (k < 0 && errno == EINTR);
+                if (k <= 0) break;   /* EOF (or error after data: keep partial read) */
+                r += k;
+            }
+        } else errno = EAGAIN;   /* would wait for the disk (or cannot tell): async */
     }
     if (r < 0 && errno == EOPNOTSUPP) errno = EAGAIN;
     DWORD got = 0;
-    /* RWF_NOWAIT read part of it: the rest from the ring, unless that was the end of the file. It stops on a page
-     * boundary before the end, so one that stopped inside a page is at the end; a blocking pread (tmpfs, FUSE) is
-     * short only at the end. fstat (a daemon round trip on FUSE) only when it cannot tell. */
-    if (r > 0 && !write && (DWORD)r < n && nowait && (off + (uint64_t)r) % page_size == 0) {
+    /* RWF_NOWAIT read part of it: the rest from the ring, unless that was the end of the file (check fstat on any
+     * short read, not only page-aligned offsets, so unaligned MAX_RW_COUNT/FUSE/hook short reads never truncate). */
+    if (r > 0 && !write && (DWORD)r < n && nowait) {
         struct stat st;
-        if (fstat(fd, &st) || (uint64_t)st.st_size > off + (uint64_t)r) { got = (DWORD)r; r = -1; errno = EAGAIN; }
+        if (fstat(fd, &st) || !S_ISREG(st.st_mode) || (uint64_t)st.st_size > off + (uint64_t)r) { got = (DWORD)r; r = -1; errno = EAGAIN; }
     }
     if (r >= 0) {
         DWORD status = (r == 0 && n && !write) ? ST_END_OF_FILE : 0;
@@ -427,7 +450,7 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
         x->id = alloc_op_id_locked();
         pending.emplace(x->id, x);
         sr = submit_locked(write ? IORING_OP_WRITE : IORING_OP_READ, fd, (uint64_t)(uintptr_t)((char *)buf + got),
-                           part(n - got), off + got, x->id, 0, x);
+                           part(n - got, got == 0), off + got, x->id, 0, x);
         if (sr != SUBMIT_OK) erase_pending_locked(x);
     }
     if (sr == SUBMIT_CANCELLED) {
