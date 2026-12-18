@@ -1735,7 +1735,6 @@ static void    (WINAPI *p_tree_size_ndr)(void *, PRPC_MESSAGE, char *, unsigned 
 
 static struct {
     int sym_ok;
-    DWORD pdh_vb_cnt;
     SW98_WINDBG_APIS wdbg_apis;
     WCHAR ese_dir[MAX_PATH];
     WCHAR ese_bkp[MAX_PATH];
@@ -1782,13 +1781,15 @@ static void d4_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
     case 2: { /* pdh PdhVb* */
         uint32_t m = a % 3u;
         if (m == 0u) {
-            DWORD cnt = D4.pdh_vb_cnt, n0 = 0, n1 = 0, noob = 0;
+            DWORD n0 = 0, n1 = 0, noob = 0;
             char pbuf[256];
             if (!p_PdhVbCreateCounterPathList || !p_PdhVbGetCounterPathFromList) { snprintf(v, vn, "pdh_vbl:noexp"); break; }
+            /* Never call PdhVbCreateCounterPathList (opens modal Browse Counters GUI dialog on Win11);
+             * verify export presence + non-blocking PdhVbGetCounterPathFromList queries on empty list. */
             n0 = p_PdhVbGetCounterPathFromList(0, pbuf, sizeof(pbuf));
-            n1 = (cnt > 0) ? p_PdhVbGetCounterPathFromList(1, pbuf, sizeof(pbuf)) : 0;
-            noob = p_PdhVbGetCounterPathFromList(cnt + 5, pbuf, sizeof(pbuf));
-            snprintf(v, vn, "pdh_vbl:gt0=%d,z%lu,n1=%d,oob%lu", cnt > 0 ? 1 : 0, H(n0), n1 > 0 ? 1 : 0, H(noob));
+            n1 = p_PdhVbGetCounterPathFromList(1, pbuf, sizeof(pbuf));
+            noob = p_PdhVbGetCounterPathFromList(999, pbuf, sizeof(pbuf));
+            snprintf(v, vn, "pdh_vbl:exp1,z%lu,n1=%lu,oob%lu", H(n0), H(n1), H(noob));
         } else if (m == 1u) {
             char ma[64], ob[64], in[64], pa[64], ct[64];
             LONG r1, r2;
@@ -1869,7 +1870,7 @@ static void d4_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
     case 5: { /* esent JetBackup / JetRestore / ExternalBackup / SurrogateBackup */
         uint32_t m = a % 3u;
         if (m == 0u) {
-            LONG r1 = p_JetBackupInstanceW ? p_JetBackupInstanceW((ULONG_PTR)0xDEADu, D4.ese_bkp, 0, NULL) : -9999;
+            LONG r1 = p_JetBackupInstanceW ? p_JetBackupInstanceW((ULONG_PTR)0, D4.ese_bkp, 0, NULL) : -9999;
             LONG r2 = p_JetRestoreW ? p_JetRestoreW(L"C:\\SW98_NoSuchBkp_9999", NULL) : -9999;
             snprintf(v, vn, "ese_br:%ld,%ld", (long)r1, (long)r2);
         } else if (m == 1u) {
@@ -2109,9 +2110,7 @@ static void fuzz_s98_rpc_dbg_esent_pdh(void)
     GUARD_TRY
     if (p_SymInitialize && p_SymInitialize(GetCurrentProcess(), NULL, FALSE)) D4.sym_ok = 1;
     GUARD_END
-    GUARD_TRY
-    if (p_PdhVbCreateCounterPathList) D4.pdh_vb_cnt = p_PdhVbCreateCounterPathList(100 /* PERF_DETAIL_NOVICE */, 0);
-    GUARD_END
+    /* Never call PdhVbCreateCounterPathList here: it opens the modal Browse Counters GUI dialog on Windows. */
 
     tmp_pathW(D4.ese_dir, MAX_PATH, L"sw98_ese_run");
     tmp_pathW(D4.ese_bkp, MAX_PATH, L"sw98_ese_bkp");
@@ -2131,6 +2130,8 @@ static void fuzz_s98_rpc_dbg_esent_pdh(void)
             p_JetSetSystemParameterW(&D4.ese_inst, 0, 1 /* TempPath */, 0, dir_slash);
             p_JetSetSystemParameterW(&D4.ese_inst, 0, 2 /* LogFilePath */, 0, dir_slash);
             p_JetSetSystemParameterW(&D4.ese_inst, 0, 17 /* CircularLog */, 1, NULL);
+            p_JetSetSystemParameterW(&D4.ese_inst, 0, 19 /* LogFileSize */, 128, NULL);
+            p_JetSetSystemParameterW(&D4.ese_inst, 0, 44 /* NoInformationEvent */, 1, NULL);
             if (p_JetInit(&D4.ese_inst) == 0 && p_JetBeginSessionW) {
                 p_JetBeginSessionW(D4.ese_inst, &D4.ese_ses, NULL, NULL);
             } else {

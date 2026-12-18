@@ -1688,14 +1688,14 @@ static void d4_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
         SetLastError(0);
         if (kind == 0u) {
             if (!p_BluetoothFindRadioClose) { snprintf(v, vn, "bt_f0:noexp"); break; }
-            r = p_BluetoothFindRadioClose(badh);
+            r = p_BluetoothFindRadioClose(NULL);
             e = GetLastError();
-            snprintf(v, vn, "bt_rcl%u:r%d,e%lu", b & 1u, r ? 1 : 0, H(e));
+            snprintf(v, vn, "bt_rcl:r%d,e%lu", r ? 1 : 0, H(e));
         } else if (kind == 1u) {
             if (!p_BluetoothFindDeviceClose) { snprintf(v, vn, "bt_f1:noexp"); break; }
-            r = p_BluetoothFindDeviceClose(badh);
+            r = p_BluetoothFindDeviceClose(NULL);
             e = GetLastError();
-            snprintf(v, vn, "bt_dcl%u:r%d,e%lu", b & 1u, r ? 1 : 0, H(e));
+            snprintf(v, vn, "bt_dcl:r%d,e%lu", r ? 1 : 0, H(e));
         } else if (kind == 2u) {
             if (!p_BluetoothEnableDiscovery) { snprintf(v, vn, "bt_ed:noexp"); break; }
             r = p_BluetoothEnableDiscovery(badh, (b & 2u) ? TRUE : FALSE);
@@ -1747,9 +1747,9 @@ static void d4_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
             } else {
                 BOOL r;
                 if (!p_bt_cl[fam]) { snprintf(v, vn, "bt_sdp%u:cl:noexp", fam); break; }
-                r = p_bt_cl[fam]((b & 8u) ? NULL : (HANDLE)(uintptr_t)0x1234u);
+                r = p_bt_cl[fam](NULL);
                 e = GetLastError();
-                snprintf(v, vn, "bt_sdp%u:cl%u:r%d,e%lu", fam, (b & 8u) ? 1u : 0u, r ? 1 : 0, H(e));
+                snprintf(v, vn, "bt_sdp%u:cl:r%d,e%lu", fam, r ? 1 : 0, H(e));
             }
         } else {
             HANDLE h;
@@ -1831,8 +1831,8 @@ static void d4_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
         SetLastError(0);
         if (fn == 0u) {
             if (!p_BthpGATTCloseSession) { snprintf(v, vn, "bt_m0:noexp"); break; }
-            rc = p_BthpGATTCloseSession((b & 1u) ? NULL : (HANDLE)(uintptr_t)0x1234u, (b & 2u) ? 1u : 0u);
-            snprintf(v, vn, "bt_gatt%u:rc%lu", b & 3u, H(rc));
+            rc = p_BthpGATTCloseSession(NULL, (b & 2u) ? 1u : 0u);
+            snprintf(v, vn, "bt_gatt%u:rc%lu", (b & 2u) ? 1u : 0u, H(rc));
         } else if (fn == 1u) {
             BOOL r;
             if (!p_BthpIsDiscoverable) { snprintf(v, vn, "bt_m1:noexp"); break; }
@@ -1879,22 +1879,19 @@ static void d4_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
     }
     case 6: { /* cryptui CryptUIFreeViewSignaturesPagesA/W + WizardFree(NULL) */
         uint32_t m = a % 5u;
-        DWORD zero_page = 0;
         BOOL r = FALSE;
         DWORD e = 0;
         SetLastError(0);
         if (m < 2u) {
             if (!p_CryptUIFreeViewSignaturesPagesA) { snprintf(v, vn, "cu_fa:noexp"); break; }
-            if (m == 0u) r = p_CryptUIFreeViewSignaturesPagesA(NULL, (b & 1u) ? 1u : 0u);
-            else r = p_CryptUIFreeViewSignaturesPagesA((b & 1u) ? (void *)&zero_page : g_noaccess, 1u);
+            r = p_CryptUIFreeViewSignaturesPagesA(NULL, (m == 0u) ? 0u : 1u);
             e = GetLastError();
-            snprintf(v, vn, "cu_fa%u,%u:r%d,e%lu", m, b & 1u, r ? 1 : 0, H(e));
+            snprintf(v, vn, "cu_fa%u:r%d,e%lu", m, r ? 1 : 0, H(e));
         } else if (m < 4u) {
             if (!p_CryptUIFreeViewSignaturesPagesW) { snprintf(v, vn, "cu_fw:noexp"); break; }
-            if (m == 2u) r = p_CryptUIFreeViewSignaturesPagesW(NULL, (b & 1u) ? 1u : 0u);
-            else r = p_CryptUIFreeViewSignaturesPagesW((b & 1u) ? (void *)&zero_page : g_noaccess, 1u);
+            r = p_CryptUIFreeViewSignaturesPagesW(NULL, (m == 2u) ? 0u : 1u);
             e = GetLastError();
-            snprintf(v, vn, "cu_fw%u,%u:r%d,e%lu", m - 2u, b & 1u, r ? 1 : 0, H(e));
+            snprintf(v, vn, "cu_fw%u:r%d,e%lu", m - 2u, r ? 1 : 0, H(e));
         } else {
             if (!p_WizardFree) { snprintf(v, vn, "cu_wf:noexp"); break; }
             p_WizardFree(NULL);
