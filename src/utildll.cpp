@@ -551,9 +551,12 @@ static WINAPI BOOL tt_InitializeAnonymousUserCompareList(void **ppList)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    tt::ScopedLock lk(g_util_lock);
-    void *tok = (void *)(g_anon_next_id++);
-    g_anon_compare_lists.insert(tok);
+    void *tok = nullptr;
+    {
+        tt::ScopedLock lk(g_util_lock);
+        tok = (void *)(g_anon_next_id++);
+        g_anon_compare_lists.insert(tok);
+    }
     *ppList = tok;
     return TRUE;
 }
@@ -666,7 +669,7 @@ static WINAPI BOOL tt_GetAssociatedPortName(const WCHAR *pDeviceName, WCHAR *pPo
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    WCHAR port[128] = {};
+    WCHAR port[257] = {};
     if (tt_ParseDecoratedAsyncDeviceName(pDeviceName, nullptr, port)) {
         size_t plen = tt_wcslen(port);
         if (plen + 1 > cchPortName) {

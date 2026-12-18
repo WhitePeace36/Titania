@@ -480,12 +480,16 @@ static void test_resutils(void)
 
     /* 5A. ClusWorker real thread lifecycle */
     typedef DWORD (WINAPI *pCWCreate)(CLUS_WORKER_T *, DWORD (WINAPI *)(CLUS_WORKER_T *, void *), void *);
+    typedef DWORD (WINAPI *pCWStart)(void *);
     typedef void  (WINAPI *pCWTerm)(CLUS_WORKER_T *);
     pCWCreate fCWCreate = (pCWCreate)must_proc(m, "resutils", "ClusWorkerCreate");
+    pCWStart fCWStart = (pCWStart)must_proc(m, "resutils", "ClusWorkerStart");
     g_cw_check = (pCWCheck)must_proc(m, "resutils", "ClusWorkerCheckTerminate");
     pCWTerm fCWTerm = (pCWTerm)must_proc(m, "resutils", "ClusWorkerTerminate");
 
     CHECK(fCWCreate(NULL, test_clus_worker_fn, NULL) == ERROR_INVALID_PARAMETER, "ClusWorkerCreate(NULL)");
+    void *fake_ctx[4] = { NULL, NULL, NULL, NULL };
+    CHECK(fCWStart(fake_ctx) == ERROR_INVALID_PARAMETER, "ClusWorkerStart rejects untracked guest pointer");
     CLUS_WORKER_T cw = { NULL, FALSE };
     g_worker_ran = 0;
     CHECK(fCWCreate(&cw, test_clus_worker_fn, (void *)&g_worker_ran) == ERROR_SUCCESS && cw.hThread != NULL, "ClusWorkerCreate");
@@ -628,6 +632,18 @@ static void test_resutils(void)
     CHECK(fResName((HANDLE)(ULONG_PTR)0x1234, rbuf, &cch) == ERROR_INVALID_HANDLE, "ResUtilGetResourceName(bad)");
     CHECK(fVerSvc(NULL) == ERROR_INVALID_HANDLE, "ResUtilVerifyService(NULL)");
 
+    /* Overflow & pre-validation regression checks on ResUtilGetBinaryProperty */
+    typedef DWORD (WINAPI *pGetBinProp)(BYTE **, DWORD *, const void *, const BYTE *, DWORD, BYTE **, DWORD *);
+    pGetBinProp fGetBinProp = (pGetBinProp)must_proc(m, "resutils", "ResUtilGetBinaryProperty");
+    DWORD badProp[4] = { 0x00010001u /* BINARY */, 0xFFFFFFFEu, 0, 0 };
+    BYTE *binOut = (BYTE *)(ULONG_PTR)0x1; DWORD binSz = 99;
+    CHECK(fGetBinProp(&binOut, &binSz, badProp, NULL, 0, NULL, NULL) == ERROR_INVALID_DATA && binOut == (BYTE *)(ULONG_PTR)0x1,
+          "ResUtilGetBinaryProperty rejects wrapping cbLength");
+    DWORD smallProp[4] = { 0x00010001u, 4, 0x11223344u, 0 };
+    BYTE *listPtr = (BYTE *)smallProp; DWORD listLeft = 4;
+    CHECK(fGetBinProp(&binOut, &binSz, smallProp, NULL, 0, &listPtr, &listLeft) == ERROR_INVALID_DATA &&
+          binOut == (BYTE *)(ULONG_PTR)0x1, "ResUtilGetBinaryProperty pre-validates listLeft without leaking");
+
     FreeLibrary(m);
 }
 
@@ -759,6 +775,13 @@ static void test_utildll(void)
     port[0] = 0;
     CHECK(fPortName(dec, port, 64) && wcscmp(port, L"COM3") == 0, "GetAssociatedPortName");
     CHECK(!fPortName(L"NoPortHere", port, 64) && GetLastError() == ERROR_FILE_NOT_FOUND, "GetAssociatedPortName(none)");
+    /* Long (>128 WCHAR) port regression test: no stack buffer overflow */
+    WCHAR longDec[240], longPort[240];
+    longDec[0] = L'D'; longDec[1] = L' '; longDec[2] = L'(';
+    for (int i = 0; i < 200; i++) longDec[3 + i] = L'P';
+    longDec[203] = L')'; longDec[204] = 0;
+    CHECK(fPortName(longDec, longPort, 240) && wcslen(longPort) == 200 && longPort[0] == L'P' && longPort[199] == L'P',
+          "GetAssociatedPortName handles 200-char port safely");
 
     void *devs = (void *)(ULONG_PTR)1; DWORD cnt = 99;
     CHECK(fEnumAsync(&devs, &cnt) == ERROR_SUCCESS && devs == NULL && cnt == 0, "AsyncDeviceEnumerate");

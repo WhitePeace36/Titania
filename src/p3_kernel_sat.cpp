@@ -1742,12 +1742,13 @@ static WINAPI int vss_writer_get_current_level(const void *self)
 static WINAPI GUID *vss_writer_get_snapshot_set_id(const void *self, GUID *sret)
 {
     if (sret && tt_mem_writable(sret, sizeof(GUID))) {
-        memset(sret, 0, sizeof(GUID));
+        GUID id = {};
         if (self) {
             tt::ScopedLock lk(g_vss_lock);
             auto it = g_vss_writers.find(const_cast<void *>(self));
-            if (it != g_vss_writers.end()) *sret = it->second.snapshot_set_id;
+            if (it != g_vss_writers.end()) id = it->second.snapshot_set_id;
         }
+        *sret = id;
     }
     return sret;
 }
@@ -1789,6 +1790,7 @@ static WINAPI bool vss_writer_is_path_affected(const void *self, const WCHAR *pa
 {
     size_t plen = 0;
     if (!self || !path || !tt_safe_wcsnlen(path, 4096, &plen) || plen == 0) return false;
+    std::u16string pcopy((const char16_t *)path, plen);
     tt::ScopedLock lk(g_vss_lock);
     auto it = g_vss_writers.find(const_cast<void *>(self));
     if (it == g_vss_writers.end()) return false;
@@ -1796,7 +1798,7 @@ static WINAPI bool vss_writer_is_path_affected(const void *self, const WCHAR *pa
         if (v.empty() || plen < v.size()) continue;
         bool match = true;
         for (size_t i = 0; i < v.size(); i++) {
-            WCHAR a = path[i], b = (WCHAR)v[i];
+            WCHAR a = (WCHAR)pcopy[i], b = (WCHAR)v[i];
             if (a < 128 && b < 128) {
                 if (tolower((int)a) != tolower((int)b)) { match = false; break; }
             } else if (a != b) { match = false; break; }
@@ -3223,10 +3225,18 @@ static WINAPI HRESULT tt_CfQuerySyncProviderStatus(LONGLONG conn_key, DWORD *pro
     if (!provider_status || !tt_mem_writable(provider_status, sizeof(DWORD))) return E_INVALIDARG;
     *provider_status = 0;
     if (conn_key == 0) return E_INVALIDARG;
-    tt::ScopedLock lk(g_cf_lock);
-    auto it = g_cf_conns.find(conn_key);
-    if (it == g_cf_conns.end()) return CF_HR_INVALID_REQUEST_;
-    *provider_status = it->second.status;
+    DWORD st = 0;
+    bool found = false;
+    {
+        tt::ScopedLock lk(g_cf_lock);
+        auto it = g_cf_conns.find(conn_key);
+        if (it != g_cf_conns.end()) {
+            st = it->second.status;
+            found = true;
+        }
+    }
+    if (!found) return CF_HR_INVALID_REQUEST_;
+    *provider_status = st;
     return S_OK;
 }
 
@@ -3548,22 +3558,24 @@ BOOL sr_set_restore_point(DWORD event_type, LONGLONG seq_in, STATEMGRSTATUS_ *st
         tt_set_last_error(ERROR_INVALID_DATA);
         return FALSE;
     }
-    tt::ScopedLock lk(g_sr_lock);
-    if (!g_sr_globally_enabled) {
+    bool enabled = false;
+    LONGLONG seq_out = seq_in;
+    {
+        tt::ScopedLock lk(g_sr_lock);
+        enabled = g_sr_globally_enabled;
+        if (enabled && (event_type == 100 /* BEGIN_SYSTEM_CHANGE */ || event_type == 102 /* BEGIN_NESTED_SYSTEM_CHANGE */)) {
+            seq_out = g_sr_next_seq++;
+            g_sr_points.insert((DWORD)seq_out);
+        }
+    }
+    if (!enabled) {
         status->nStatus = 1058u /* ERROR_SERVICE_DISABLED */;
         status->llSequenceNumber = 0;
         tt_set_last_error(1058u);
         return FALSE;
     }
-    if (event_type == 100 /* BEGIN_SYSTEM_CHANGE */ || event_type == 102 /* BEGIN_NESTED_SYSTEM_CHANGE */) {
-        LONGLONG seq = g_sr_next_seq++;
-        g_sr_points.insert((DWORD)seq);
-        status->nStatus = ERROR_SUCCESS;
-        status->llSequenceNumber = seq;
-    } else {
-        status->nStatus = ERROR_SUCCESS;
-        status->llSequenceNumber = seq_in;
-    }
+    status->nStatus = ERROR_SUCCESS;
+    status->llSequenceNumber = seq_out;
     return TRUE;
 }
 } /* anonymous namespace */
