@@ -769,9 +769,11 @@ static void lfh_slab_set_insert(lfh_state *lfh, lfh_slab *s)   /* slabs_lock hel
         uint32_t old_cap = lfh->slab_set_cap;
         uint32_t new_cap = old_cap ? old_cap * 2 : (uint32_t)(4096u / sizeof(lfh_slab *));
         if (new_cap <= old_cap || new_cap > (1u << 26)) { lfh->slab_set_incomplete = true; return; }
-        lfh_slab **nt = (lfh_slab **)mmap(NULL, (size_t)new_cap * sizeof(lfh_slab *),
+        size_t new_sz = (size_t)new_cap * sizeof(lfh_slab *);
+        lfh_slab **nt = (lfh_slab **)mmap(NULL, new_sz,
                                           PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (nt == MAP_FAILED) { lfh->slab_set_incomplete = true; return; }
+        tt_vm_hide_range(nt, new_sz);
         uint32_t nmask = new_cap - 1;
         if (lfh->slab_set) {
             for (uint32_t k = 0; k < old_cap; k++) {
@@ -781,7 +783,9 @@ static void lfh_slab_set_insert(lfh_state *lfh, lfh_slab *s)   /* slabs_lock hel
                     nt[i] = e;
                 }
             }
-            munmap(lfh->slab_set, (size_t)old_cap * sizeof(lfh_slab *));
+            size_t old_sz = (size_t)old_cap * sizeof(lfh_slab *);
+            tt_vm_unhide_range(lfh->slab_set, old_sz);
+            munmap(lfh->slab_set, old_sz);
         }
         lfh->slab_set = nt;
         lfh->slab_set_cap = new_cap;
@@ -1272,13 +1276,15 @@ static xheap *xheap_create_internal(DWORD flags, SIZE_T initial, SIZE_T maximum,
     h->keep = sz < XSEG_MIN ? XSEG_MIN : sz;   /* retain up to at least 1 MiB as the spare segment */
     h->next_grow = XSEG_MIN;
     if (is_process) {
-        lfh_state *lfh = (lfh_state *)mmap(NULL, (sizeof(lfh_state) + 4095u) & ~(size_t)4095u,
+        size_t lfh_sz = (sizeof(lfh_state) + 4095u) & ~(size_t)4095u;
+        lfh_state *lfh = (lfh_state *)mmap(NULL, lfh_sz,
                                            PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (lfh == MAP_FAILED) {
             pthread_mutex_destroy(&h->lock); pthread_mutex_destroy(&h->inner);
             tt_virtual_free(h, 0, MEM_RELEASE);
             return NULL;
         }
+        tt_vm_hide_range(lfh, lfh_sz);
         pthread_mutex_init(&lfh->slabs_lock, NULL);
         for (unsigned ci = 0; ci < LFH_NCLASSES; ci++) {
             pthread_mutex_init(&lfh->cls[ci].lock, NULL);
@@ -1359,8 +1365,14 @@ static bool xheap_destroy(HANDLE hh)
     for (xseg *s = h->seg0.next, *n; s; s = n) { n = s->next; tt_virtual_free(s, 0, MEM_RELEASE); }
     for (xseg *s = h->dead_segs, *n; s; s = n) { n = s->next; tt_virtual_free(s, 0, MEM_RELEASE); }
     if (h->lfh) {
-        if (h->lfh->slab_set) munmap(h->lfh->slab_set, (size_t)h->lfh->slab_set_cap * sizeof(lfh_slab *));
-        munmap(h->lfh, (sizeof(lfh_state) + 4095u) & ~(size_t)4095u);
+        if (h->lfh->slab_set) {
+            size_t ss_sz = (size_t)h->lfh->slab_set_cap * sizeof(lfh_slab *);
+            tt_vm_unhide_range(h->lfh->slab_set, ss_sz);
+            munmap(h->lfh->slab_set, ss_sz);
+        }
+        size_t lfh_sz = (sizeof(lfh_state) + 4095u) & ~(size_t)4095u;
+        tt_vm_unhide_range(h->lfh, lfh_sz);
+        munmap(h->lfh, lfh_sz);
     }
     pthread_mutex_destroy(&h->lock); pthread_mutex_destroy(&h->inner);
     heap_meta_purge_heap(hh, &tag_ptrs_to_free);
@@ -2514,6 +2526,7 @@ static mem_entry *mem_entry_new(void)
     if (!mem_entries) {
         void *t = tt_vm_mmap_user(MEM_HANDLES * sizeof(mem_entry), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         if (t == MAP_FAILED) return NULL;
+        tt_vm_hide_range(t, MEM_HANDLES * sizeof(mem_entry));
         mem_fresh = (mem_entry *)t;
         __atomic_store_n(&mem_entries, (mem_entry *)t, __ATOMIC_RELEASE);
     }

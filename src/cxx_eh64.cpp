@@ -126,7 +126,11 @@ __thread int cdepth;
 pthread_key_t cstack_key;
 __attribute__((constructor)) void cstack_key_init()
 {
-    pthread_key_create(&cstack_key, [](void *p) { munmap(p, MAX_CATCH * sizeof(catch_entry)); cstack = nullptr; });
+    pthread_key_create(&cstack_key, [](void *p) {
+        tt_vm_unhide_range(p, MAX_CATCH * sizeof(catch_entry));
+        munmap(p, MAX_CATCH * sizeof(catch_entry));
+        cstack = nullptr;
+    });
 }
 /* room for one more entry; false: none (the stack is full, or the block cannot be mapped) */
 bool catch_room()
@@ -135,6 +139,7 @@ bool catch_room()
     if (__builtin_expect(cstack != nullptr, 1)) return true;
     void *p = mmap(nullptr, MAX_CATCH * sizeof(catch_entry), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (p == MAP_FAILED) return false;
+    tt_vm_hide_range(p, MAX_CATCH * sizeof(catch_entry));
     cstack = (catch_entry *)p;
     pthread_setspecific(cstack_key, p);
     return true;

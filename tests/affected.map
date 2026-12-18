@@ -4174,3 +4174,14 @@ src/wininet.cpp           ^wave_1208_conf_p0_timeouts\b
 tests/wave_1210_diag_callee_global.c ^wave_1210_diag_callee_global\b
 src/loader.cpp            ^wave_1210_diag_callee_global\b
 src/seh.cpp               ^wave_1210_diag_callee_global\b
+
+# wave_1209: BO4 host-VMA & internal-mmap hide + lock-free tt_vm_unhide_range + exec trace budget
+tests/wave_1209_host_vma_hide.c ^wave_1209_host_vma_hide\b
+src/kernel32_vm.cpp       ^(vm|addrspace|wave_1197_kuser_vm_tail_hide|wave_1209_host_vma_hide)\b
+src/process.cpp           ^(process|threads|vm|wave_1209_host_vma_hide)\b
+src/kernel32_heap.cpp     ^(heapexec|vm|wave_1209_host_vma_hide)\b
+src/cxx_eh64.cpp          ^(cxx|seh|wave_1209_host_vma_hide)\b
+src/msvcrt_eh32.cpp       ^(cxx|seh|wave_1209_host_vma_hide)\b
+src/writewatch.cpp        ^(vm|wave_1209_host_vma_hide)\b
+src/loader.cpp            ^(vm|wave_1209_host_vma_hide)\b
+src/ntdll.cpp             ^(wave_1205_game_diag_dumps|wave_1209_host_vma_hide)\b

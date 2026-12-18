@@ -1770,6 +1770,7 @@ DWORD tt_protect_nt_to_win(NTSTATUS st);
 NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type, void **out_base = nullptr, SIZE_T *out_size = nullptr);
 SIZE_T tt_virtual_query(const void *addr, void *mbi, SIZE_T len, DWORD *err);
 void tt_vm_hide_range(const void *base, size_t size);
+void tt_vm_unhide_range(const void *base, size_t size);
 HANDLE tt_thread_create_internal(SIZE_T stack, DWORD (WINAPI *start)(void *), void *arg, DWORD flags, DWORD *tid, DWORD *err);
 void tt_crt_close_own(tt_thread *t);
 void tt_crt_thread_module_release(tt_thread *t);   /* misc.cpp: a _beginthread[ex] thread ends */

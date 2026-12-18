@@ -79,7 +79,12 @@ bool tt_write_watch_add(void *base, size_t size)
         size_t cap = capwatches ? capwatches * 2 : 4096 / sizeof(watch);
         void *p = mmap(nullptr, cap * sizeof(watch), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (p == MAP_FAILED) return false;
-        if (watches) { memcpy(p, watches, nwatches * sizeof(watch)); munmap(watches, capwatches * sizeof(watch)); }
+        tt_vm_hide_range(p, cap * sizeof(watch));
+        if (watches) {
+            memcpy(p, watches, nwatches * sizeof(watch));
+            tt_vm_unhide_range(watches, capwatches * sizeof(watch));
+            munmap(watches, capwatches * sizeof(watch));
+        }
         watches = (watch *)p; capwatches = cap;
     }
     if (!register_range((uintptr_t)base, size)) return false;

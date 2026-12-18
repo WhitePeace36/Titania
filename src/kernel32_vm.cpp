@@ -74,10 +74,28 @@ static int vm_gen_memfd = -1;
 static inline void vm_changed(void) { if (uint64_t *g = __atomic_load_n(&vm_gen_page, __ATOMIC_ACQUIRE)) __atomic_add_fetch(g, 1, __ATOMIC_RELEASE); }
 struct vm_change { vm_change() = default; vm_change(const vm_change &) = delete; ~vm_change() { vm_changed(); } };
 static constexpr int HIDDEN_MAX = 8192;
-static struct { uintptr_t lo, hi; } hidden_ranges[HIDDEN_MAX];
-static int hidden_count;   /* atomic: lock-free + async-signal-safe (called from region_pool_grow_locked) */
+/* per-slot monotonic generation/state word (gen & 3): 0 = FREE, 1/3 = WRITING, 2 = LIVE.
+ * Lock-free, ABA-free, async-signal-safe (safe under mem_lock and fault/signal handlers). */
+static struct { uintptr_t gen, lo, hi; } hidden_ranges[HIDDEN_MAX];
+static int hidden_hwm;   /* atomic high-water mark in [0, HIDDEN_MAX] */
 static uintptr_t hidden_min_lo = ~(uintptr_t)0;   /* atomic: <= min(lo) of all published hidden_ranges */
 static uintptr_t hidden_max_hi = 0;               /* atomic: >= max(hi) of all published hidden_ranges */
+static inline bool hidden_slot_read(int i, uintptr_t *lo_out, uintptr_t *hi_out)
+{
+    for (int tries = 0; tries < 64; tries++) {
+        uintptr_t g0 = __atomic_load_n(&hidden_ranges[i].gen, __ATOMIC_ACQUIRE);
+        if ((g0 & 3u) == 0u) return false;
+        if (g0 & 1u) { __builtin_ia32_pause(); continue; }
+        uintptr_t lo = __atomic_load_n(&hidden_ranges[i].lo, __ATOMIC_RELAXED);
+        uintptr_t hi = __atomic_load_n(&hidden_ranges[i].hi, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&hidden_ranges[i].gen, __ATOMIC_RELAXED) == g0) {
+            *lo_out = lo; *hi_out = hi;
+            return true;
+        }
+    }
+    return false;
+}
 void tt_vm_hide_range(const void *base, size_t size)
 {
     if (!base || !size) return;
@@ -88,22 +106,57 @@ void tt_vm_hide_range(const void *base, size_t size)
     while (lo < cur_lo && !__atomic_compare_exchange_n(&hidden_min_lo, &cur_lo, lo, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
     uintptr_t cur_hi = __atomic_load_n(&hidden_max_hi, __ATOMIC_ACQUIRE);
     while (hi > cur_hi && !__atomic_compare_exchange_n(&hidden_max_hi, &cur_hi, hi, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
-    int idx = __atomic_fetch_add(&hidden_count, 1, __ATOMIC_RELEASE);
-    if (idx < 0 || idx >= HIDDEN_MAX) return;
-    hidden_ranges[idx].lo = lo;
-    __atomic_store_n(&hidden_ranges[idx].hi, hi, __ATOMIC_RELEASE);
+    for (int i = 0; i < HIDDEN_MAX; i++) {
+        uintptr_t g = __atomic_load_n(&hidden_ranges[i].gen, __ATOMIC_ACQUIRE);
+        if ((g & 3u) != 0u) continue;
+        if (!__atomic_compare_exchange_n(&hidden_ranges[i].gen, &g, g + 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            continue;
+        __atomic_store_n(&hidden_ranges[i].lo, lo, __ATOMIC_RELAXED);
+        __atomic_store_n(&hidden_ranges[i].hi, hi, __ATOMIC_RELAXED);
+        __atomic_store_n(&hidden_ranges[i].gen, g + 2u, __ATOMIC_RELEASE);
+        int hwm = __atomic_load_n(&hidden_hwm, __ATOMIC_ACQUIRE);
+        while (i + 1 > hwm && !__atomic_compare_exchange_n(&hidden_hwm, &hwm, i + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+        return;
+    }
+}
+void tt_vm_unhide_range(const void *base, size_t size)
+{
+    if (!base || !size) return;
+    uintptr_t lo = (uintptr_t)base & ~(uintptr_t)0xFFF;
+    uintptr_t hi = ((uintptr_t)base + size + 0xFFF) & ~(uintptr_t)0xFFF;
+    if (hi <= lo) return;
+    int n = __atomic_load_n(&hidden_hwm, __ATOMIC_ACQUIRE);
+    if (n > HIDDEN_MAX) n = HIDDEN_MAX;
+    for (int i = 0; i < n; i++) {
+        for (int tries = 0; tries < 64; tries++) {
+            uintptr_t g = __atomic_load_n(&hidden_ranges[i].gen, __ATOMIC_ACQUIRE);
+            if ((g & 3u) == 0u) break;
+            if (g & 1u) { __builtin_ia32_pause(); continue; }
+            uintptr_t slo = __atomic_load_n(&hidden_ranges[i].lo, __ATOMIC_RELAXED);
+            uintptr_t shi = __atomic_load_n(&hidden_ranges[i].hi, __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__atomic_load_n(&hidden_ranges[i].gen, __ATOMIC_RELAXED) != g) continue;
+            if (slo != lo || shi != hi) break;
+            if (__atomic_compare_exchange_n(&hidden_ranges[i].gen, &g, g + 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                __atomic_store_n(&hidden_ranges[i].lo, 0, __ATOMIC_RELAXED);
+                __atomic_store_n(&hidden_ranges[i].hi, 0, __ATOMIC_RELAXED);
+                __atomic_store_n(&hidden_ranges[i].gen, g + 2u, __ATOMIC_RELEASE);
+                return;
+            }
+        }
+    }
 }
 static bool hidden_range_at(uintptr_t a, uintptr_t *hi_out)
 {
-    int n = __atomic_load_n(&hidden_count, __ATOMIC_ACQUIRE);
-    if (n <= 0 || a < __atomic_load_n(&hidden_min_lo, __ATOMIC_RELAXED) ||
-        a >= __atomic_load_n(&hidden_max_hi, __ATOMIC_RELAXED))
+    int n = __atomic_load_n(&hidden_hwm, __ATOMIC_ACQUIRE);
+    if (n <= 0 || a < __atomic_load_n(&hidden_min_lo, __ATOMIC_ACQUIRE) ||
+        a >= __atomic_load_n(&hidden_max_hi, __ATOMIC_ACQUIRE))
         return false;
     if (n > HIDDEN_MAX) n = HIDDEN_MAX;
     uintptr_t best = 0;
     for (int i = 0; i < n; i++) {
-        uintptr_t hi = __atomic_load_n(&hidden_ranges[i].hi, __ATOMIC_ACQUIRE);
-        if (hi && a >= hidden_ranges[i].lo && a < hi && hi > best) best = hi;
+        uintptr_t lo, hi;
+        if (hidden_slot_read(i, &lo, &hi) && a >= lo && a < hi && hi > best) best = hi;
     }
     if (!best) return false;
     *hi_out = best;
@@ -111,28 +164,27 @@ static bool hidden_range_at(uintptr_t a, uintptr_t *hi_out)
 }
 static bool hidden_range_overlaps(uintptr_t lo, uintptr_t hi)
 {
-    int n = __atomic_load_n(&hidden_count, __ATOMIC_ACQUIRE);
-    if (n <= 0 || hi <= __atomic_load_n(&hidden_min_lo, __ATOMIC_RELAXED) ||
-        lo >= __atomic_load_n(&hidden_max_hi, __ATOMIC_RELAXED))
+    int n = __atomic_load_n(&hidden_hwm, __ATOMIC_ACQUIRE);
+    if (n <= 0 || hi <= __atomic_load_n(&hidden_min_lo, __ATOMIC_ACQUIRE) ||
+        lo >= __atomic_load_n(&hidden_max_hi, __ATOMIC_ACQUIRE))
         return false;
     if (n > HIDDEN_MAX) n = HIDDEN_MAX;
     for (int i = 0; i < n; i++) {
-        uintptr_t hhi = __atomic_load_n(&hidden_ranges[i].hi, __ATOMIC_ACQUIRE);
-        if (hhi && hidden_ranges[i].lo < hi && hhi > lo) return true;
+        uintptr_t hlo, hhi;
+        if (hidden_slot_read(i, &hlo, &hhi) && hlo < hi && hhi > lo) return true;
     }
     return false;
 }
 static void hidden_clip_vma(uintptr_t page, uintptr_t *lo, uintptr_t *hi)
 {
-    int n = __atomic_load_n(&hidden_count, __ATOMIC_ACQUIRE);
-    if (n <= 0 || *hi <= __atomic_load_n(&hidden_min_lo, __ATOMIC_RELAXED) ||
-        *lo >= __atomic_load_n(&hidden_max_hi, __ATOMIC_RELAXED))
+    int n = __atomic_load_n(&hidden_hwm, __ATOMIC_ACQUIRE);
+    if (n <= 0 || *hi <= __atomic_load_n(&hidden_min_lo, __ATOMIC_ACQUIRE) ||
+        *lo >= __atomic_load_n(&hidden_max_hi, __ATOMIC_ACQUIRE))
         return;
     if (n > HIDDEN_MAX) n = HIDDEN_MAX;
     for (int i = 0; i < n; i++) {
-        uintptr_t hhi = __atomic_load_n(&hidden_ranges[i].hi, __ATOMIC_ACQUIRE);
-        if (!hhi) continue;
-        uintptr_t hlo = hidden_ranges[i].lo;
+        uintptr_t hlo, hhi;
+        if (!hidden_slot_read(i, &hlo, &hhi)) continue;
         if (hhi <= *lo || hlo >= *hi) continue;
         if (hhi <= page) {
             if (hhi > *lo) *lo = hhi;
@@ -1304,7 +1356,8 @@ static void *vm_table_grow(void *old, size_t old_n, size_t n, size_t sz)
 {
     void *p = mmap(NULL, n * sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p == MAP_FAILED) return NULL;
-    if (old) { memcpy(p, old, old_n * sz); munmap(old, old_n * sz); }
+    tt_vm_hide_range(p, n * sz);
+    if (old) { memcpy(p, old, old_n * sz); tt_vm_unhide_range(old, old_n * sz); munmap(old, old_n * sz); }
     return p;
 }
 static int rview_find(const void *a)
@@ -2915,6 +2968,12 @@ int tt_procmap_query_path(uintptr_t addr, char *out, size_t out_sz, uint64_t *in
     if (ino_out) *ino_out = q.inode;
     return 1;
 }
+static uintptr_t host_init_sp;
+__attribute__((constructor)) static void host_init_sp_capture(void)
+{
+    volatile int x = 0;
+    host_init_sp = (uintptr_t)&x;
+}
 /* the mapping that holds a, or (next) the first one above it. 1: found, 0: none, -1: the kernel cannot tell (parse
  * the file instead) */
 int tt_host_vma(uintptr_t a, bool next, tt_host_vma_info *v)
@@ -2942,17 +3001,22 @@ int tt_host_vma(uintptr_t a, bool next, tt_host_vma_info *v)
     v->file = q.inode && !v->shared && dk == 1;
     v->memfd = q.inode && dk == 2;
     v->vdso = false;
-    /* [vvar] / [vvar_vclock] / [vdso] / [heap]: Linux kernel vDSO and Titania's host brk heap do not exist in
-     * Windows user VA; hide them as MEM_FREE in query_maps while keeping tt_host_vma_range collision avoidance intact. */
+    /* [vvar] / [vvar_vclock] / [vdso] / [heap] / [stack]: Linux kernel vDSO, host brk heap, and initial Linux
+     * [stack] (Titania's Windows main thread runs on a separate pthread) do not exist in Windows user VA;
+     * hide them as MEM_FREE in query_maps while keeping tt_host_vma_range collision avoidance intact. */
     bool want_name = !v->ino && !v->dev && !v->shared &&
                      (v->prot == PROT_READ || v->prot == (PROT_READ | PROT_EXEC));
     if (!want_name && !v->ino && !v->dev && !v->shared && v->prot == (PROT_READ | PROT_WRITE)) {
-        extern char _end[];
-        void *brk_end = sbrk(0);
-        uintptr_t brk_hi = (uintptr_t)brk_end;
-        if (brk_end != (void *)-1 && v->lo < brk_hi &&
-            (brk_hi > (uintptr_t)_end ? v->hi > (uintptr_t)_end : v->hi >= brk_hi))
+        if (host_init_sp && v->lo <= host_init_sp && host_init_sp < v->hi) {
             want_name = true;
+        } else {
+            extern char _end[];
+            void *brk_end = sbrk(0);
+            uintptr_t brk_hi = (uintptr_t)brk_end;
+            if (brk_end != (void *)-1 && v->lo < brk_hi &&
+                (brk_hi > (uintptr_t)_end ? v->hi > (uintptr_t)_end : v->hi >= brk_hi))
+                want_name = true;
+        }
     }
     if (want_name) {
         char name[32];
@@ -2960,7 +3024,7 @@ int tt_host_vma(uintptr_t a, bool next, tt_host_vma_info *v)
         nq.vma_name_size = sizeof name; nq.vma_name_addr = (uint64_t)(uintptr_t)name;
         if (ioctl(fd, TT_PROCMAP_QUERY, &nq) == 0 && nq.vma_name_size >= 5) {
             name[sizeof name - 1] = 0;
-            if (!strncmp(name, "[vvar", 5) || !strcmp(name, "[vdso]") || !strcmp(name, "[heap]")) {
+            if (!strncmp(name, "[vvar", 5) || !strcmp(name, "[vdso]") || !strcmp(name, "[heap]") || !strcmp(name, "[stack]")) {
                 v->vdso = true;
                 if (!strncmp(name, "[vvar", 5)) v->prot = 0;
             }
@@ -3379,10 +3443,26 @@ static inline bool is_kuser_ro(uintptr_t lo, uintptr_t hi)
 {
     return lo == (uintptr_t)0x7FFE0000u && hi == (uintptr_t)0x7FFE1000u;
 }
+static bool overlaps_guest_stack(uintptr_t lo, uintptr_t hi)
+{
+    bool hit = false;
+    pthread_mutex_lock(&tt_threads_lock);
+    for (tt_thread *t = tt_threads; t; t = t->next) {
+        uint8_t *teb = __atomic_load_n(&t->teb, __ATOMIC_ACQUIRE);
+        void *sbase = __atomic_load_n(&t->stack_base, __ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) || !teb || !sbase) continue;
+        uintptr_t slo = *(uintptr_t *)(teb + TEB_DeallocationStack) & ~(uintptr_t)0xFFF;
+        uintptr_t raw_hi = (uintptr_t)sbase;
+        uintptr_t shi = raw_hi > ~(uintptr_t)0 - 0xFFF ? (~(uintptr_t)0 & ~(uintptr_t)0xFFF) : ((raw_hi + 0xFFF) & ~(uintptr_t)0xFFF);
+        if (slo && slo < shi && shi > lo && slo < hi) { hit = true; break; }
+    }
+    pthread_mutex_unlock(&tt_threads_lock);
+    return hit;
+}
 /* the parse of /proc/self/maps, for kernels without PROCMAP_QUERY (query_maps).
- * Non-PE host Linux ELFs (\x7fELF, not in regions[]), Linux vDSO/vvar, and Titania internal runtime
- * pools (relay_pool, region_node slabs, vm_gen_page, /memfd: runtime pools) are hidden as MEM_FREE
- * with adjacent MEM_FREE holes coalesced up to stop_at (the next regions[] entry or user-space top). */
+ * Non-PE host Linux ELFs (\x7fELF, not in regions[]), non-PE host MAP_PRIVATE files, host MAP_SHARED/special-inode
+ * VMAs (except 0x7FFE0000 RO kuser), non-stack anonymous PROT_EXEC JIT slabs, Linux vDSO/vvar/heap/stack, and
+ * Titania internal runtime pools are hidden as MEM_FREE with adjacent MEM_FREE holes coalesced up to stop_at. */
 static bool query_maps_parse(const void *a, MEMORY_BASIC_INFORMATION *mbi, uintptr_t stop_at)
 {
     elf_refresh();
@@ -3397,7 +3477,7 @@ static bool query_maps_parse(const void *a, MEMORY_BASIC_INFORMATION *mbi, uintp
     bool found = false;
     unsigned long long ser_ino = 0, ser_dev = 0;
     uintptr_t ser_lo = 0, ser_hi = 0, last_elf_hi = 0;
-    bool ser_exec = false, ser_read = false, ser_elf = false, in_series = false;
+    bool ser_exec = false, ser_read = false, ser_elf = false, ser_pe = false, in_series = false;
     auto hole = [&](uintptr_t end) {
         if (!in_space) return;
         if (end > limit) end = limit;
@@ -3418,13 +3498,18 @@ static bool query_maps_parse(const void *a, MEMORY_BASIC_INFORMATION *mbi, uintp
         if (hi_ > (unsigned long long)~(uintptr_t)0) hi = ~(uintptr_t)0xFFF;
         unsigned long long dev = ((unsigned long long)ma << 32) | mi;
         bool is_memfd = ino && path_at && !strncmp(line + path_at, "/memfd:", 7);
-        bool is_vdso = !ino && path_at && (!strncmp(line + path_at, "[vvar", 5) || !strncmp(line + path_at, "[vdso]", 6) || !strncmp(line + path_at, "[heap]", 6));
-        bool file = ino && perms[3] == 'p' && path_at && line[path_at] == '/' && !is_memfd && strncmp(line + path_at, "/dev/", 5);
+        bool is_vdso = !ino && path_at && (!strncmp(line + path_at, "[vvar", 5) || !strncmp(line + path_at, "[vdso]", 6) ||
+                                           !strncmp(line + path_at, "[heap]", 6) || !strncmp(line + path_at, "[stack]", 7));
+        bool is_shared = perms[3] == 's';
+        bool file = ino && perms[3] == 'p' && path_at && line[path_at] == '/' && !is_memfd &&
+                    strncmp(line + path_at, "/dev/", 5) && strncmp(line + path_at, "/SYSV", 5);
         if (!(file && ino == ser_ino && dev == ser_dev && lo == ser_hi)) {
             if (found) break;   /* the series of the mapping asked about has ended */
             ser_ino = file ? ino : 0; ser_dev = file ? dev : 0; ser_lo = lo; ser_exec = false;
             ser_read = file && perms[0] == 'r';
             ser_elf = ser_read && peek_elf_magic(ser_lo);
+            uint16_t mz = 0;
+            ser_pe = file && !ser_elf && ser_read && tt_peek_u16((const void *)ser_lo, &mz) && mz == 0x5A4D;
         }
         ser_hi = hi; if (file && perms[2] == 'x') ser_exec = true;
         if (file && ser_elf) last_elf_hi = hi;
@@ -3432,9 +3517,10 @@ static bool query_maps_parse(const void *a, MEMORY_BASIC_INFORMATION *mbi, uintp
         if (lo >= limit) { hole(limit); break; }
         bool is_elf_bss = !ino && perms[0] == 'r' && perms[1] == 'w' && perms[2] == '-' && perms[3] == 'p' &&
                           (!path_at || line[path_at] == '\n' || line[path_at] == '\0') && lo == last_elf_hi;
+        bool is_anon_exec = !ino && !is_shared && perms[2] == 'x' && !overlaps_guest_stack(lo, hi);
         bool whole_hidden = is_vdso ||
-                            (is_memfd && !is_kuser_ro(lo, hi)) ||
-                            (file && ser_elf) || is_elf_bss;
+                            ((is_shared || (ino && !file)) && !is_kuser_ro(lo, hi)) ||
+                            (file && !ser_pe) || is_elf_bss || is_anon_exec;
         if (whole_hidden || hi <= scan) continue;
         uintptr_t vis_lo = lo > scan ? lo : scan;
         while (vis_lo < hi && (hidden_range_at(vis_lo, &hhi) || elf_span_at(vis_lo, &hhi))) {
@@ -3503,7 +3589,9 @@ static bool query_maps(const void *a, MEMORY_BASIC_INFORMATION *mbi, uintptr_t s
             if (!r && scan == page && !in_space) return false;
             return free_range(limit);
         }
-        bool hidden = v.vdso || (v.memfd && !is_kuser_ro(v.lo, v.hi));
+        bool hidden = v.vdso ||
+                      ((v.shared || (v.ino && !v.file)) && !is_kuser_ro(v.lo, v.hi)) ||
+                      (!v.file && !v.ino && (v.prot & PROT_EXEC) && !overlaps_guest_stack(v.lo, v.hi));
         uintptr_t slo = v.lo;
         uintptr_t probe_a = v.lo > scan ? v.lo : scan;
         bool exec = (v.prot & PROT_EXEC) != 0;
@@ -3537,7 +3625,10 @@ static bool query_maps(const void *a, MEMORY_BASIC_INFORMATION *mbi, uintptr_t s
                     non_elf_remember(v.dev, v.ino);
                     uint16_t mz = 0;
                     is_pe = slo_read && tt_peek_u16((const void *)slo, &mz) && mz == 0x5A4D;
-                    if (is_pe && !exec) {
+                    if (!is_pe) {
+                        hidden = true;
+                        elf_ino = v.ino; elf_dev = v.dev;
+                    } else if (!exec) {
                         uintptr_t shi = v.hi;
                         while (!exec && tt_host_vma(shi, false, &w) > 0 && w.file && w.ino == v.ino && w.dev == v.dev && w.lo == shi) {
                             shi = w.hi; exec |= (w.prot & PROT_EXEC) != 0;
@@ -4173,7 +4264,9 @@ static pthread_mutex_t fpwb_lock = PTHREAD_MUTEX_INITIALIZER;
 static char *fpwb_page_init()   /* NULL: membarrier works; MAP_FAILED: neither works (a fence is all there is) */
 {
     if (syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0) == 0) return NULL;
-    return (char *)mmap(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    char *p = (char *)mmap(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p != MAP_FAILED) tt_vm_hide_range(p, 4096);
+    return p;
 }
 static WINAPI void tt_FlushProcessWriteBuffers(void)
 {

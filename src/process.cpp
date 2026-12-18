@@ -779,6 +779,7 @@ static uint8_t *thread_block_alloc(void)
 #ifdef __x86_64__
     mprotect(blk, SYSSTACK_GUARD, PROT_NONE);
 #endif
+    tt_vm_hide_range(blk, SYSSTACK_TOTAL + ALTSTACK_SIZE);
     return blk;
 }
 /* NULL when out of memory */
@@ -800,6 +801,7 @@ static tt_thread *thread_alloc(void)
         memset(t, 0, a); memset((uint8_t *)t + b, 0, sz - b);
     } else if ((t = (tt_thread *)aligned_alloc(64, sz))) memset(t, 0, sz);
     else {   /* (the block goes back the way thread_free_memory hands it on) */
+        tt_vm_unhide_range(blk, SYSSTACK_TOTAL + ALTSTACK_SIZE);
         syscall(SYS_munmap, blk, (size_t)THREAD_BLOCK); free(exp); return NULL;
     }
     t->serial = serial;
@@ -842,6 +844,7 @@ static void thread_free_memory(tt_thread *t)
     }
 #ifdef __x86_64__
     if (t->ntb_stack) {
+        tt_vm_unhide_range(t->ntb_stack, t->ntb_stack_size);
         syscall(SYS_munmap, t->ntb_stack, t->ntb_stack_size);
         t->ntb_stack = NULL;
         t->ntb_stack_size = 0;
@@ -850,7 +853,10 @@ static void thread_free_memory(tt_thread *t)
     dead_lock_enter();
     if (block_pool_n < (int)(sizeof block_pool / sizeof block_pool[0])) { block_pool[block_pool_n++] = blk; blk = NULL; }
     dead_lock_leave();
-    if (blk) syscall(SYS_munmap, blk, (size_t)THREAD_BLOCK);
+    if (blk) {
+        tt_vm_unhide_range(blk, SYSSTACK_TOTAL + ALTSTACK_SIZE);
+        syscall(SYS_munmap, blk, (size_t)THREAD_BLOCK);
+    }
 }
 /* An ended CreateThread thread (ended: the caller, about to return from its start routine) is listed until
  * its host thread is really gone: that still runs on the TEB's selector and may take a signal on the alt

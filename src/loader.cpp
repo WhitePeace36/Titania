@@ -1332,6 +1332,7 @@ extern "C" uintptr_t tt_ntb_stack_ensure(void)
     uint8_t *base = (uint8_t *)mmap(NULL, TOTAL, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (base == MAP_FAILED) return 0;
     mprotect(base, GUARD, PROT_NONE);
+    tt_vm_hide_range(base, TOTAL);
     t->ntb_stack = base;
     t->ntb_stack_size = TOTAL;
     tt_ntb_stack_lo = (uintptr_t)(base + GUARD);
