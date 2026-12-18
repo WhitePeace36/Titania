@@ -1580,7 +1580,7 @@ static void test_rtl_path(void)
     /* RtlGetFullPathName_UEx: a status and the size needed */
     ULONG need = 7;
     CHECK(fullex(L"c:/test/file", sizeof buf, buf, &fp, &need) == 0 && need == 24 && !wcscmp(buf, L"c:\\test\\file"));
-    CHECK(fullex(L"c:/test/file", 20, buf, &fp, &need) == (NTSTATUS)0xC0000023 && need == 26);
+    CHECK(fullex(L"c:/test/file", 20, buf, &fp, &need) == 0 && need == 26);   /* Win11 26100: STATUS_SUCCESS with required bytes */
     CHECK(fullex(L"", sizeof buf, buf, &fp, &need) == (NTSTATUS)0xC0000033 && need == 0);
     CHECK(fullex(NULL, sizeof buf, buf, &fp, NULL) == (NTSTATUS)0xC0000033);
 

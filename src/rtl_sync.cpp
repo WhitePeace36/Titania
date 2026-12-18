@@ -81,6 +81,7 @@ static WINAPI TT_NOSP NTSTATUS tt_RtlRunOnceComplete(void *once, ULONG flags, vo
 {
     KeepLastError keep;
     if (flags & ~6u) return ST_INVALID_PARAMETER;
+    if ((uintptr_t)ctx & 3) return (NTSTATUS)0xC00000F1u; /* STATUS_INVALID_PARAMETER_3 */
     if (tt_sync_init_once_complete(once, flags, ctx)) return ST_SUCCESS;
     return tt_get_last_error() == ERROR_INVALID_PARAMETER ? ST_INVALID_PARAMETER : ST_UNSUCCESSFUL;
 }

@@ -969,8 +969,7 @@ SECURITY_STATUS acquire(const std::string &package, ULONG use, void *auth, SecHa
         return SEC_E_OK;
     }
     if (!is_schannel(package)) { TT_TRACE("Schannel: AcquireCredentialsHandle(%s): unsupported package\n", package.c_str()); return SEC_E_SECPKG_NOT_FOUND; }
-    if (use == 0 || use == 3 /* SECPKG_CRED_BOTH */ || ((use & 1u) && !auth)) return SEC_E_NO_CREDENTIALS;
-    if (!(use & 3u)) return SEC_E_NO_CREDENTIALS;
+    if (!(use & 3u) || ((use & 1u) && !auth)) return SEC_E_NO_CREDENTIALS;
     DWORD flags = 0, protocols = 0, cCreds = 0;
     const void *paCred = nullptr;
     bool is_v5 = false;
@@ -1027,9 +1026,11 @@ SECURITY_STATUS acquire(const std::string &package, ULONG use, void *auth, SecHa
                     disabled &= tp.grbitDisabledProtocols;
                 }
                 /* Win11 24H2 (26100): SSL 3.0, TLS 1.0, TLS 1.1 disabled by default; TLS 1.2 + 1.3 enabled */
-                DWORD tls_mask = (use & 1u)
-                    ? (SP_PROT_TLS1_2_SERVER | SP_PROT_TLS1_3_SERVER)
-                    : (SP_PROT_TLS1_2_CLIENT | SP_PROT_TLS1_3_CLIENT);
+                DWORD tls_mask = (use == 3u)
+                    ? (SP_PROT_TLS1_2_CLIENT | SP_PROT_TLS1_3_CLIENT | SP_PROT_TLS1_2_SERVER | SP_PROT_TLS1_3_SERVER)
+                    : ((use & 1u)
+                        ? (SP_PROT_TLS1_2_SERVER | SP_PROT_TLS1_3_SERVER)
+                        : (SP_PROT_TLS1_2_CLIENT | SP_PROT_TLS1_3_CLIENT));
                 protocols = tls_mask & ~disabled;
                 if (!protocols) return SEC_E_ALGORITHM_MISMATCH;
             }
@@ -1049,7 +1050,7 @@ SECURITY_STATUS acquire(const std::string &package, ULONG use, void *auth, SecHa
         if (has_dtls && has_tls) return SEC_E_ALGORITHM_MISMATCH;
         if ((use & 2u) && !(protocols & (EN_TLS_CLIENT | ALL_DTLS_CLIENT))) return SEC_E_ALGORITHM_MISMATCH;
         if ((use & 1u) && !(protocols & (EN_TLS_SERVER | ALL_DTLS_SERVER))) return SEC_E_ALGORITHM_MISMATCH;
-        if (has_tls) protocols &= (use & 1u) ? EN_TLS_SERVER : EN_TLS_CLIENT;
+        if (has_tls) protocols &= (use == 3u) ? (EN_TLS_CLIENT | EN_TLS_SERVER) : ((use & 1u) ? EN_TLS_SERVER : EN_TLS_CLIENT);
     }
     X509 *cred_cert = nullptr;
     EVP_PKEY *cred_pkey = nullptr;
@@ -1069,7 +1070,7 @@ SECURITY_STATUS acquire(const std::string &package, ULONG use, void *auth, SecHa
     c->cert = cred_cert; c->pkey = cred_pkey;
     if (c->is_dtls) {
         if (c->is_server) pthread_once(&ssl_ex_once, init_ssl_ex);
-        c->ssl_ctx = SSL_CTX_new(c->is_server ? DTLS_server_method() : DTLS_client_method());
+        c->ssl_ctx = SSL_CTX_new(c->cred_use == 3u ? DTLS_method() : (c->is_server ? DTLS_server_method() : DTLS_client_method()));
         if (c->ssl_ctx) {
             int dmin = (protocols & (SP_PROT_DTLS_CLIENT | SP_PROT_DTLS_SERVER)) ? DTLS1_VERSION : DTLS1_2_VERSION;
             int dmax = (protocols & (SP_PROT_DTLS1_2_CLIENT | SP_PROT_DTLS1_2_SERVER)) ? DTLS1_2_VERSION : DTLS1_VERSION;
@@ -2026,7 +2027,7 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
             delete nc;
             return SEC_E_INTERNAL_ERROR;
         }
-        if (nc->is_dtls || cr->raw_gen == tt_tls_trust_generation()) {
+        if (nc->is_dtls || (!cr->is_server && cr->raw_gen == tt_tls_trust_generation())) {
             nc->trust_gen = cr->eff_gen;
             nc->ssl = SSL_new(cr->ssl_ctx);
         } else {
@@ -2706,10 +2707,11 @@ static SECURITY_STATUS query_cred(SecHandle *h, ULONG attr, void *buf, bool wide
         if (!buf || !tt_mem_writable(buf, sizeof(DWORD))) return SEC_E_INTERNAL_ERROR;
         DWORD p = c->enabled_protocols;
         if (!p) {
-            if (c->min_ver <= TLS1_VERSION) p |= c->is_server ? SP_PROT_TLS1_0_SERVER : SP_PROT_TLS1_0_CLIENT;
-            if (c->min_ver <= TLS1_1_VERSION && c->max_ver >= TLS1_1_VERSION) p |= c->is_server ? SP_PROT_TLS1_1_SERVER : SP_PROT_TLS1_1_CLIENT;
-            if (c->max_ver >= TLS1_2_VERSION) p |= c->is_server ? SP_PROT_TLS1_2_SERVER : SP_PROT_TLS1_2_CLIENT;
-            if (c->max_ver >= TLS1_3_VERSION) p |= c->is_server ? SP_PROT_TLS1_3_SERVER : SP_PROT_TLS1_3_CLIENT;
+            bool srv = (c->cred_use & 1u) != 0, cli = (c->cred_use & 2u) != 0;
+            if (c->min_ver <= TLS1_VERSION) { if (srv) p |= SP_PROT_TLS1_0_SERVER; if (cli) p |= SP_PROT_TLS1_0_CLIENT; }
+            if (c->min_ver <= TLS1_1_VERSION && c->max_ver >= TLS1_1_VERSION) { if (srv) p |= SP_PROT_TLS1_1_SERVER; if (cli) p |= SP_PROT_TLS1_1_CLIENT; }
+            if (c->max_ver >= TLS1_2_VERSION) { if (srv) p |= SP_PROT_TLS1_2_SERVER; if (cli) p |= SP_PROT_TLS1_2_CLIENT; }
+            if (c->max_ver >= TLS1_3_VERSION) { if (srv) p |= SP_PROT_TLS1_3_SERVER; if (cli) p |= SP_PROT_TLS1_3_CLIENT; }
         }
         memcpy(buf, &p, sizeof p);
         return SEC_E_OK;

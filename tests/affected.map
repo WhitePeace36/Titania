@@ -4299,3 +4299,17 @@ src/dialog.cpp            ^(wave_1223_wineism_ui_com|dialog|wave_1002_sweep57_58
 src/user32_rawinput.cpp   ^(wave_1223_wineism_ui_com|rawinput)\b
 src/menu.cpp              ^(wave_1223_wineism_ui_com|user32ext)\b
 src/user32_display.cpp    ^(wave_1223_wineism_ui_com|display|wave_1049_wine_conf_ui_gdi)\b
+
+# wave_1222: Wave #23 sweep105 core parity + sweep106 InitOnceComplete/RtlRunOnceComplete alignment
+tests/wave_1222_w23_s105_core.c ^wave_1222_w23_s105_core\b
+src/rtl_ext.cpp           ^(wave_1222_w23_s105_core|rtl|ntdll)\b
+src/rtl_path.cpp          ^(wave_1222_w23_s105_core|ntdll)\b
+src/formatmsg.cpp         ^(wave_1222_w23_s105_core|formatmsg|wave_1206_conf_regressions)\b
+src/rtl_sync.cpp          ^(wave_1222_w23_s105_core|sync)\b
+src/sync.cpp              ^(wave_1222_w23_s105_core|sync)\b
+src/schannel.cpp          ^(wave_1222_w23_s105_core|schannel|wave_1217_wineism_ntdll_sec_k32)\b
+src/session.cpp           ^(wave_1222_w23_s105_core|security|wave_915)\b
+src/dbghelp.cpp           ^(wave_1222_w23_s105_core|dbghelp|wave_868|wave_922|wave_1148_guardpage_faults)\b
+src/loader.cpp            ^(wave_1222_w23_s105_core|wndproc_image_575|manual_map_builtin_525|ac_probes_527|ac_syscalls_528|dbghelp)\b
+src/shell_fileop.cpp      ^(wave_1222_w23_s105_core|shfileop|files)\b
+src/shobj.cpp             ^(wave_1222_w23_s105_core|ac_syscalls_528|sync)\b

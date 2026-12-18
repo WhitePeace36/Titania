@@ -478,9 +478,13 @@ static WINAPI BOOL tt_SymGetSearchPathW(HANDLE process, WCHAR *out, DWORD n)
         if (!out || !n) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
         snap = p->search;
     }
-    size_t i = 0;
-    for (; i < snap.size() && i + 1 < n; i++) out[i] = snap[i];
-    out[i] = 0;
+    /* Win11 26100: if the search path does not fit in n chars (including NUL), write empty string and return TRUE */
+    if (snap.size() + 1 > n) {
+        out[0] = 0;
+        return TRUE;
+    }
+    if (!snap.empty()) memcpy(out, snap.data(), snap.size() * sizeof(WCHAR));
+    out[snap.size()] = 0;
     return TRUE;
 }
 static WINAPI BOOL tt_SymGetSearchPath(HANDLE process, char *out, DWORD n)
@@ -489,7 +493,12 @@ static WINAPI BOOL tt_SymGetSearchPath(HANDLE process, char *out, DWORD n)
     WCHAR w[1024];
     if (!tt_SymGetSearchPathW(process, w, 1024)) return FALSE;
     if (!out) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    char *u = tt_w2u(w, -1); snprintf(out, n, "%s", u ? u : ""); free(u);
+    char *u = tt_w2u(w, -1);
+    size_t ulen = u ? strlen(u) : 0;
+    if (ulen + 1 > n) out[0] = 0;
+    else if (u) memcpy(out, u, ulen + 1);
+    else out[0] = 0;
+    free(u);
     return TRUE;
 }
 static WINAPI BOOL tt_SymRefreshModuleList(HANDLE process)

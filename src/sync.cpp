@@ -4874,9 +4874,20 @@ TT_COLD_FN static uintptr_t init_once_slow(uintptr_t a, uintptr_t)   /* not done
     if (!pending) return TRUE;
     void *v = NULL;
     BOOL ok = c->fn(c->once, c->param, &v);
-    tt_InitOnceComplete(c->once, ok ? 0 : 4, ok ? v : NULL);
-    if (c->ctx) *c->ctx = v;
-    return (uintptr_t)ok;
+    if (ok) {
+        if ((uintptr_t)v & 3) {
+            /* Win11 26100: low 2 bits reserved (INIT_ONCE_CTX_RESERVED_BITS == 2); RtlRunOnceComplete
+             * returns STATUS_INVALID_PARAMETER_3 and RtlRunOnceExecuteOnce raises it via RtlRaiseStatus. */
+            tt_InitOnceComplete(c->once, 4, NULL);
+            tt_RaiseException(0xC00000F1u /* STATUS_INVALID_PARAMETER_3 */, 1 /* EXCEPTION_NONCONTINUABLE */, 0, nullptr);
+            return FALSE;
+        }
+        tt_InitOnceComplete(c->once, 0, v);
+        if (c->ctx) *c->ctx = v;
+        return TRUE;
+    }
+    tt_InitOnceComplete(c->once, 4, NULL);
+    return FALSE;
 }
 /* (no stack protector: its check would be a call; the struct is only read by the callee) */
 __attribute__((no_stack_protector)) static WINAPI BOOL tt_InitOnceExecuteOnce(INIT_ONCE *once, init_once_fn fn, void *param, void **ctx)

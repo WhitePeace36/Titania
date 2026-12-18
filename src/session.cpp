@@ -514,11 +514,11 @@ static WINAPI LONG tt_LsaLookupAuthenticationPackage(HANDLE h, void *pkg_name, U
     memcpy(&s, pkg_name, sizeof s);
     if (s.Length > s.MaximumLength) return ST_INVALID_PARAMETER_;
     if (s.Length > 127) return ST_NAME_TOO_LONG_;
-    if (s.Length == 0 || !s.Buffer) return ST_NO_SUCH_PACKAGE_;
+    if (s.Length == 0 || !s.Buffer) { *pkg_id = 0xFFFFFFFFu; return ST_NO_SUCH_PACKAGE_; }
     if (!tt_mem_readable(s.Buffer, s.Length)) return ST_ACCESS_VIOLATION_;
     std::string name(s.Buffer, s.Length);
     while (!name.empty() && name.back() == '\0') name.pop_back();
-    if (name.empty() || name.find('\0') != std::string::npos) return ST_NO_SUCH_PACKAGE_;
+    if (name.empty() || name.find('\0') != std::string::npos) { *pkg_id = 0xFFFFFFFFu; return ST_NO_SUCH_PACKAGE_; }
     ULONG id = 0;
     bool found = true;
     if (!strcasecmp(name.c_str(), "Negotiate")) id = LSA_PKG_NEGOTIATE;
@@ -528,7 +528,7 @@ static WINAPI LONG tt_LsaLookupAuthenticationPackage(HANDLE h, void *pkg_name, U
     else if (!strcasecmp(name.c_str(), "WDigest")) id = LSA_PKG_WDIGEST;
     else if (!strcasecmp(name.c_str(), "CloudAP")) id = LSA_PKG_CLOUDAP;
     else found = false;
-    if (!found) return ST_NO_SUCH_PACKAGE_;
+    if (!found) { *pkg_id = 0xFFFFFFFFu; return ST_NO_SUCH_PACKAGE_; }
     *pkg_id = id;
     return ST_SUCCESS_;
 }

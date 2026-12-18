@@ -422,7 +422,10 @@ bool format(const std::u16string &msg, DWORD flags, args_t *a, bool narrow, std:
                     const char16_t *e = p + 1;
                     while (*e && *e != u'!') e++;
                     if (!*e) { *res = em.done(); *err = ERROR_INVALID_PARAMETER; return false; }
-                    while (p <= e) em.ch(*p++);
+                    /* Win11 RtlFormatMessageEx defaults insert format to "s" before checking IgnoreInserts,
+                     * so "!s!" is omitted when re-emitting ignored inserts while other specs (e.g. "!u!") stay. */
+                    if (e == p + 2 && p[1] == u's') p = e + 1;
+                    else while (p <= e) em.ch(*p++);
                 }
             }
             continue;

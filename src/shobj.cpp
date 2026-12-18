@@ -924,10 +924,10 @@ void pns_destroy(void *d)
     close(n->fd);
     delete n;
 }
-HANDLE pns_open(void *sa, const void *bd, const WCHAR *alias, bool create, bool alias_optional = false, DWORD access = 0, bool inherit = false)
+HANDLE pns_open(void *sa, const void *bd, const WCHAR *alias, bool create, bool alias_optional = false, DWORD access = 0, bool inherit = false, bool bd_probed = false)
 {
     if (create) if (DWORD e = tt_sa_check(sa)) { tt_set_last_error(e); return NULL; }
-    if (!bd_valid(bd) || (!alias_optional && (!alias || !*alias))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    if ((!bd_probed && !bd_valid(bd)) || (!alias_optional && (!alias || !*alias))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     static const WCHAR no_alias[1] = { 0 };   /* ntdll's namespaces are reached through RootDirectory */
     tt::U8 a(alias ? alias : no_alias);
     if (strchr(a.c_str(), '\\')) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }   /* (ntdll: STATUS_OBJECT_NAME_INVALID) */
@@ -1169,7 +1169,7 @@ NTSTATUS tt_pns_open_nt(void *sa, const void *bd, const WCHAR *alias, bool creat
     if (NTSTATUS st = pns_bd_probe(bd, snap)) return st;
     if (alias) for (const WCHAR *c = alias; *c; c++) if (*c == '\\') return (NTSTATUS)0xC0000033;   /* STATUS_OBJECT_NAME_INVALID */
     DWORD saved = tt_get_last_error();
-    HANDLE h = pns_open(sa, snap.data(), alias, create, true, access, inherit);
+    HANDLE h = pns_open(sa, snap.data(), alias, create, true, access, inherit, /*bd_probed=*/true);
     DWORD e = h ? 0 : tt_get_last_error();
     tt_set_last_error(saved);
     if (!h) return pns_err_nt(e);

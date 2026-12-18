@@ -1879,17 +1879,20 @@ static bool lazy_dir_measure(const char *lname, uint32_t *dir_span, uint32_t *th
     size_t dir_bytes = sizeof(IMAGE_EXPORT_DIRECTORY) + 4u * (size_t)num_funcs + 6u * n + strings + (TT_64 ? NT_UNWIND_RESERVE : 0u);
     uint32_t ds = (uint32_t)((dir_bytes + 0xFFFu) & ~(size_t)0xFFFu);
 #ifdef __x86_64__
-    /* Reserve 1 extra 32-byte slot at thunk_end - LAZY_THUNK for the shared in-image dispatcher. */
-    size_t n_slots = n_thunks + 1u;
+    /* Reserve 2 extra 32-byte slots at thunk_end: shared in-image dispatcher (-64) and DllMain stub (-32). */
+    size_t n_slots = n_thunks + 2u;
     uint32_t ts = (uint32_t)((n_slots * LAZY_THUNK + 0xFFFu) & ~(size_t)0xFFFu);
-    uint32_t ps = (uint32_t)(((non_fwd + 1u) * sizeof(RUNTIME_FUNCTION) + 0xFFFu) & ~(size_t)0xFFFu);
+    uint32_t ps = (uint32_t)(((non_fwd + 2u) * sizeof(RUNTIME_FUNCTION) + 0xFFFu) & ~(size_t)0xFFFu);
     size_t tbl_slots = n_procs ? (ts / LAZY_THUNK) : n_thunks;
     uint32_t tbs = tbl_slots ? (uint32_t)((tbl_slots * PTR + 0xFFFu) & ~(size_t)0xFFFu) : 0x1000u;
     uint32_t rs = 0;
 #else
-    uint32_t ts = n_thunks ? (uint32_t)((n_thunks * LAZY_THUNK + 0xFFFu) & ~(size_t)0xFFFu) : 0x1000u;
+    /* Reserve 1 extra 32-byte slot at thunk_end - LAZY_THUNK for the DllMain stub. */
+    size_t n_slots = n_thunks + 1u;
+    uint32_t ts = (uint32_t)((n_slots * LAZY_THUNK + 0xFFFu) & ~(size_t)0xFFFu);
     uint32_t ps = 0;
-    uint32_t tbs = n_thunks ? (uint32_t)((n_thunks * PTR + 0xFFFu) & ~(size_t)0xFFFu) : 0x1000u;
+    size_t tbl_slots = n_procs ? (ts / LAZY_THUNK) : n_thunks;
+    uint32_t tbs = tbl_slots ? (uint32_t)((tbl_slots * PTR + 0xFFFu) & ~(size_t)0xFFFu) : 0x1000u;
     uint32_t rs = 0;
     if (non_fwd > 0) {
         uint32_t pages = ts / 0x1000u;
@@ -1916,7 +1919,7 @@ static bool thunk_needs_direct_jmp(void *fn, const char *en)
         return true;
     return false;
 }
-/* Shared 27-byte in-image thunk dispatcher at disp_rva (last 32-byte slot before thunk_end):
+/* Shared 27-byte in-image thunk dispatcher at disp_rva (thunk_end - 2 * LAZY_THUNK, ahead of the DllMain stub):
  *   00: 41 5B                   pop r11                  ; r11 = base + thunk_rva + ti*32 + 29
  *   02: 4C 8D 15 <d1>           lea r10, [rip + d1]      ; r10 = base + thunk_rva + 29
  *   09: 4D 29 D3                sub r11, r10             ; r11 = ti * 32
@@ -2017,7 +2020,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
     /* the base DLLs' full thunk span has a table slot each, so the procedure thunks in its last slots always fit */
     static_assert(LAZY_THUNK_SPAN / LAZY_THUNK * sizeof(void *) <= LAZY_TABLE);
     bool ok = num_funcs && num_funcs <= 65536u && str - at + strings <= span &&
-              (n_thunks + (TT_64 ? 1u : 0u)) * LAZY_THUNK <= L.thunk_end - L.thunk_rva && n_thunks * PTR <= L.table_span &&
+              (n_thunks + (TT_64 ? 2u : 1u)) * LAZY_THUNK <= L.thunk_end - L.thunk_rva && n_thunks * PTR <= L.table_span &&
               (!n_procs || (L.thunk_end - L.thunk_rva) / LAZY_THUNK * PTR <= L.table_span);
     if (num_funcs && !ok) {
         char buf[256];
@@ -2120,8 +2123,8 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
         }
 #endif
 #ifdef __x86_64__
-        const uint32_t disp_rva = L.thunk_end - LAZY_THUNK;
-        const size_t disp_ti = (L.thunk_end - L.thunk_rva) / LAZY_THUNK - 1u;
+        const uint32_t disp_rva = L.thunk_end - 2u * LAZY_THUNK;
+        const size_t disp_ti = (L.thunk_end - L.thunk_rva) / LAZY_THUNK - 2u;
 #endif
         auto emit_thunk = [&](size_t ti, void *fn, const char *en, WORD relay_ord, bool relayed = true) -> uint32_t {
             if (sentinel_table) {
@@ -2347,7 +2350,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
         });
         /* TT_IMAGE_PROCS: unnamed thunks right before the x64 shared dispatcher slot (ascending: .pdata/.reloc stay sorted).
          * They have no export name, so the relay has nothing to log them under: straight to the procedure. */
-        const size_t proc_ti = (L.thunk_end - L.thunk_rva) / LAZY_THUNK - (TT_64 ? 1u : 0u) - n_procs;
+        const size_t proc_ti = (L.thunk_end - L.thunk_rva) / LAZY_THUNK - (TT_64 ? 2u : 1u) - n_procs;
         image_procs_visit(lname, [&](size_t k, void *fn) { emit_thunk(proc_ti + k, fn, nullptr, 0, false); });
 #ifdef __x86_64__
         {
@@ -2360,6 +2363,26 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
             pdata_add(disp_rva, disp_rva + 27u);
         }
 #endif
+        if (!L.nt_body) {
+            /* Minimal DllMain (returns TRUE) in .text for AddressOfEntryPoint parity (ImageRvaToSection/Va). */
+            const uint32_t dm_rva = L.thunk_end - LAZY_THUNK;
+            const size_t dm_ti = (L.thunk_end - L.thunk_rva) / LAZY_THUNK - 1u;
+#ifdef __x86_64__
+            static const uint8_t dm_code[] = { 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3 };               /* mov eax, 1; ret */
+#else
+            static const uint8_t dm_code[] = { 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC2, 0x0C, 0x00 };   /* mov eax, 1; ret 12 */
+#endif
+            if (thunks || disk_sum) {
+                uint8_t dm[LAZY_THUNK];
+                memset(dm, 0xCC, sizeof dm);
+                memcpy(dm, dm_code, sizeof dm_code);
+                if (thunks) memcpy(thunks + dm_ti * LAZY_THUNK, dm, LAZY_THUNK);
+                if (disk_sum) pe_sum_at(sum, dm_rva, dm, LAZY_THUNK);
+            }
+#ifdef __x86_64__
+            pdata_add(dm_rva, dm_rva + (uint32_t)sizeof dm_code);
+#endif
+        }
         if (dir) memcpy(dir + (funcs - at), funcs_arr, 4u * num_funcs);
         if (disk_sum) pe_sum_at(sum, funcs, funcs_arr, 4u * num_funcs);
 #ifdef __x86_64__
@@ -3009,7 +3032,7 @@ extern "C" const void *tt_builtin_thunk_target(const void *p)
         if (b[NT_BODY_JMP] == 0xE8) {
             int32_t rel = 0;
             memcpy(&rel, b + NT_BODY_JMP + 1, 4);
-            if (a + NT_BODY_JMP + 5 + (intptr_t)rel != hi - LAZY_THUNK) return p;
+            if (a + NT_BODY_JMP + 5 + (intptr_t)rel != hi - 2u * LAZY_THUNK) return p;
             slot = (uintptr_t)d.table + ((a - lo) / LAZY_THUNK) * sizeof(void *);
         } else if (b[NT_BODY_JMP] == 0xFF && b[NT_BODY_JMP + 1] == 0x25) {
             int32_t disp;
@@ -3101,7 +3124,7 @@ extern "C" const void *tt_image_proc(const void *fn)
         for (int j = 0; j < nd; j++) {
             const lazy_dir &d = lazy_dirs[j];
             if (k && k <= d.layout.n_procs && !strcmp(d.lname, t->dll))
-                return d.base + d.layout.thunk_end - (TT_64 ? LAZY_THUNK : 0u) - (d.layout.n_procs - (k - 1)) * LAZY_THUNK;
+                return d.base + d.layout.thunk_end - (TT_64 ? 2u * LAZY_THUNK : LAZY_THUNK) - (d.layout.n_procs - (k - 1)) * LAZY_THUNK;
         }
         /* that DLL is not loaded: a later table may name a loaded one (the apartment window: ole32 and combase) */
     }
@@ -3113,7 +3136,7 @@ extern "C" const void *tt_image_proc_host(const void *p)
     int nd = __atomic_load_n(&lazy_dir_count, __ATOMIC_ACQUIRE);
     for (int j = 0; j < nd; j++) {
         const lazy_dir &d = lazy_dirs[j];
-        uintptr_t hi = (uintptr_t)d.base + d.layout.thunk_end - (TT_64 ? LAZY_THUNK : 0u);
+        uintptr_t hi = (uintptr_t)d.base + d.layout.thunk_end - (TT_64 ? 2u * LAZY_THUNK : LAZY_THUNK);
         if (a < hi && a >= hi - (uintptr_t)d.layout.n_procs * LAZY_THUNK) return tt_builtin_thunk_target(p);
     }
     return p;
@@ -3171,6 +3194,7 @@ static void builtin_headers(uint8_t *b, const builtin_layout &L, uint64_t image_
     uint32_t code_span = L.text_end - code_at;
     add(".text", code_at, code_span, code_span, 0x60000020 /* code, execute, read */, true);
     nt->OptionalHeader.BaseOfCode = code_at; nt->OptionalHeader.SizeOfCode = code_span;
+    if (!L.nt_body) nt->OptionalHeader.AddressOfEntryPoint = L.thunk_end - LAZY_THUNK;
     uint32_t rdata_span = L.dir_end - L.dir_rva;
     add(".rdata", L.dir_rva, rdata_span, rdata_span, 0x40000040 /* initialized data, read */, true);
     nt->OptionalHeader.SizeOfInitializedData = rdata_span + L.pdata_span + L.rsrc_span + (L.reloc_rva ? L.reloc_span : 0u);

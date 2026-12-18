@@ -212,6 +212,12 @@ static WINAPI NTSTATUS tt_RtlCharToInteger(const char *s, ULONG base, ULONG *val
 static WINAPI NTSTATUS tt_RtlUnicodeStringToInteger(const UNICODE_STRING *s, ULONG base, ULONG *value)
 {
     if (!s) return ST_ACCESS_VIOLATION;
+    if (s->Length == 0 || (s->Length & 1)) {
+        NTSTATUS pst = 0;
+        if (value && !tt_probe_write_val(value, (ULONG)0, &pst)) return pst;
+        return ST_INVALID_PARAMETER;
+    }
+    if (!s->Buffer) return ST_ACCESS_VIOLATION;
     NTSTATUS st = text_to_ulong(s->Buffer, s->Length / 2, base, value);
     if (st == ST_INVALID_PARAMETER && value) *value = 0;   /* bad base: Windows zeroes *value (RtlCharToInteger does not) */
     return st;

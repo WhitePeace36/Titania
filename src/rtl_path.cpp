@@ -408,7 +408,7 @@ WINAPI ULONG tt_RtlGetFullPathName_U(const WCHAR *name, ULONG size, WCHAR *buf, 
     if (buf && r && r + sizeof(WCHAR) < size) memset((char *)buf + r + sizeof(WCHAR), 0, size - r - sizeof(WCHAR));
     return r;
 }
-/* the newer form: a status, and the size needed (with the NUL) when the buffer is too small */
+/* the newer form: Win11 26100 returns STATUS_SUCCESS even when buffer is too small, writing required size (with NUL) */
 WINAPI NTSTATUS_ tt_RtlGetFullPathName_UEx(const WCHAR *name, ULONG size, WCHAR *buf, WCHAR **file_part, ULONG *needed)
 {
     if (needed) *needed = 0;
@@ -416,7 +416,6 @@ WINAPI NTSTATUS_ tt_RtlGetFullPathName_UEx(const WCHAR *name, ULONG size, WCHAR 
     if (!buf && size) return ST_INVALID_PARAMETER;
     DWORD r = tt_rtl_full_path(name, size, buf, file_part, NULL);
     if (!r) return ST_OBJECT_NAME_INVALID;
-    if (r > size) { if (needed) *needed = r; return ST_BUFFER_TOO_SMALL; }   /* (a success leaves room for the NUL) */
     if (needed) *needed = r;
     return ST_SUCCESS;
 }
