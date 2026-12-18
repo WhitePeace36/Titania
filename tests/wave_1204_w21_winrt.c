@@ -216,13 +216,41 @@ int main(void)
         if (we) {
             typedef HRESULT (STDMETHODCALLTYPE *PFN_GetSt)(void *, INT32, INT32 *);
             INT32 st = -1;
-            CHECK(((PFN_GetSt)VSLOT(we, 6))(we, (INT32)0x80072EE7, &st) == S_OK && st == 16, "WebError HostNameNotResolved");
-            CHECK(((PFN_GetSt)VSLOT(we, 6))(we, (INT32)0x80072EE2, &st) == S_OK && st == 22, "WebError Timeout");
+            CHECK(((PFN_GetSt)VSLOT(we, 6))(we, (INT32)0x80072EE7, &st) == S_OK && st == 15, "WebError HostNameNotResolved");
+            CHECK(((PFN_GetSt)VSLOT(we, 6))(we, (INT32)0x80072EFD, &st) == S_OK && st == 14, "WebError CannotConnect");
+            CHECK(((PFN_GetSt)VSLOT(we, 6))(we, (INT32)0x80072EFE, &st) == S_OK && st == 10, "WebError ConnectionReset");
+            CHECK(((PFN_GetSt)VSLOT(we, 6))(we, (INT32)0x80072F78, &st) == S_OK && st == 8,  "WebError ErrorHttpInvalidServerResponse");
+            CHECK(((PFN_GetSt)VSLOT(we, 6))(we, (INT32)0x80072EE2, &st) == S_OK && st == 7,  "WebError Timeout");
+            CHECK(((PFN_GetSt)VSLOT(we, 6))(we, (INT32)0x80072F0D, &st) == S_OK && st == 5,  "WebError CertificateIsInvalid");
+            CHECK(((PFN_GetSt)VSLOT(we, 6))(we, (INT32)0x80072F05, &st) == S_OK && st == 2,  "WebError CertificateExpired");
+            CHECK(((PFN_GetSt)VSLOT(we, 6))(we, (INT32)0x80072F06, &st) == S_OK && st == 1,  "WebError CertificateCommonNameIsIncorrect");
             CHECK(((PFN_GetSt)VSLOT(we, 6))(we, 0, &st) == S_OK && st == 0, "WebError Unknown");
             CHECK(((PFN_GetSt)VSLOT(we, 6))(we, 0, NULL) == E_POINTER, "WebError NULL out");
             IUnknown_Release((IUnknown *)we);
         }
         pWDelete(h);
+    }
+    /* Distinct COM singleton IUnknown identity across StaticOnlyFactory<Tag> classes. */
+    {
+        static const WCHAR *const statics_cls[6] = {
+            L"Windows.System.Launcher",
+            L"Windows.Storage.KnownFolders",
+            L"Windows.Storage.PathIO",
+            L"Windows.Web.Http.HttpStringContent",
+            L"Windows.Web.Http.Headers.HttpMediaTypeHeaderValue",
+            L"Windows.Media.MediaControl",
+        };
+        void *unks[6] = { 0 };
+        for (int i = 0; i < 6; i++) {
+            WR_HSTR hs = hnew(statics_cls[i]);
+            CHECK(pRoGetAF(hs, &IID_IUnknown, &unks[i]) == S_OK && unks[i] != NULL, "StaticOnlyFactory#%d IUnknown", i);
+            pWDelete(hs);
+        }
+        for (int i = 0; i < 6; i++)
+            for (int j = i + 1; j < 6; j++)
+                CHECK(unks[i] != unks[j], "StaticOnlyFactory#%d and #%d must have distinct IUnknown identity", i, j);
+        for (int i = 0; i < 6; i++)
+            if (unks[i]) IUnknown_Release((IUnknown *)unks[i]);
     }
     {
         WR_HSTR h = hnew(L"Windows.Web.Http.HttpClient");

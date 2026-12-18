@@ -13758,14 +13758,14 @@ class WebErrorFactory final : public tt::IActivationFactory {
         {
             if (!probe_out_val(status)) return E_POINTER;
             switch ((uint32_t)hr) {
-            case 0x80072EE7u: *status = 16; break; /* HostNameNotResolved */
-            case 0x80072EFDu: *status = 17; break; /* CannotConnect */
-            case 0x80072EFEu: *status = 19; break; /* ConnectionReset */
-            case 0x80072F78u: *status = 20; break; /* InvalidHttpServerResponse */
-            case 0x80072EE2u: *status = 22; break; /* Timeout */
+            case 0x80072EE7u: *status = 15; break; /* HostNameNotResolved */
+            case 0x80072EFDu: *status = 14; break; /* CannotConnect */
+            case 0x80072EFEu: *status = 10; break; /* ConnectionReset */
+            case 0x80072F78u: *status = 8;  break; /* ErrorHttpInvalidServerResponse */
+            case 0x80072EE2u: *status = 7;  break; /* Timeout */
             case 0x80072F05u: *status = 2;  break; /* CertificateExpired */
             case 0x80072F06u: *status = 1;  break; /* CertificateCommonNameIsIncorrect */
-            case 0x80072F0Du: *status = 4;  break; /* CertificateIsInvalid */
+            case 0x80072F0Du: *status = 5;  break; /* CertificateIsInvalid */
             default:          *status = 0;  break; /* Unknown */
             }
             return S_OK;
@@ -13954,6 +13954,7 @@ using HttpClientFactory          = SimpleClosableFactory<http_client_name>;
 using HttpRequestMessageFactory  = SimpleClosableFactory<http_req_msg_name>;
 using HttpResponseMessageFactory = SimpleClosableFactory<http_resp_msg_name>;
 
+template <int Tag>
 class StaticOnlyFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
 public:
@@ -13974,12 +13975,12 @@ public:
     HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override { if (probe_out_ptr((void **)out)) return E_NOTIMPL; return E_POINTER; }
 };
 
-using LauncherFactory                 = StaticOnlyFactory;
-using KnownFoldersFactory             = StaticOnlyFactory;
-using PathIOFactory                   = StaticOnlyFactory;
-using HttpStringContentFactory        = StaticOnlyFactory;
-using HttpMediaTypeHeaderValueFactory = StaticOnlyFactory;
-using MediaControlFactory             = StaticOnlyFactory;
+using LauncherFactory                 = StaticOnlyFactory<0>;
+using KnownFoldersFactory             = StaticOnlyFactory<1>;
+using PathIOFactory                   = StaticOnlyFactory<2>;
+using HttpStringContentFactory        = StaticOnlyFactory<3>;
+using HttpMediaTypeHeaderValueFactory = StaticOnlyFactory<4>;
+using MediaControlFactory             = StaticOnlyFactory<5>;
 
 /* Delegating factory wrapper for per-DLL DllGetActivationFactory forwarding to registered TT_WINRT_CLASS */
 template <const char16_t *(*NameFn)()>
