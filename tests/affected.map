@@ -4263,3 +4263,9 @@ src/file.cpp              ^(wave_1217_wineism_ntdll_sec_k32|files|console)\b
 src/kernel32_p3_ext.cpp   ^(wave_1217_wineism_ntdll_sec_k32|console)\b
 src/kernel32_more.cpp     ^(wave_1217_wineism_ntdll_sec_k32|console)\b
 tests/wave_1038_crt_winrt_diag.c ^wave_1038_crt_winrt_diag\b
+
+# wave_1220: P3 no-builtin DLL batch 3 (chakra, npptools)
+tests/wave_1220_p3_nobuiltin_c.c ^wave_1220_p3_nobuiltin_c\b
+src/p3_nobuiltin_c.cpp    ^(wave_1220_p3_nobuiltin_c|export_parity|builtin)\b
+src/loader_builtin.cpp    ^wave_1220_p3_nobuiltin_c\b
+src/builtin_programs.cpp  ^wave_1220_p3_nobuiltin_c\b

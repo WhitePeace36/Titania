@@ -222,6 +222,8 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "netcfgx", "netcfgx" }, { "pwrshplugin", "pwrshplugin" }, { "wuaueng", "wuaueng" },
     { "dxtrans", "dxtrans" }, { "wlanui", "wlanui" }, { "dsquery", "dsquery" },
     { "sas", "sas" }, { "wpc", "wpc" },
+    /* Wave 1220: P3 no-builtin Batch 3 (final 2 isolated DLLs) */
+    { "chakra", "chakra" }, { "npptools", "npptools" },
 };
 
 /* listed DLLs never load from disk; ucrtbase/msvcr* and API sets are served by builtin_group() */
