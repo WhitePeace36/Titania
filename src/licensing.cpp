@@ -227,7 +227,7 @@ struct SLPluginEntry {
 };
 
 pthread_mutex_t sl_lock = PTHREAD_MUTEX_INITIALIZER;
-pthread_rwlock_t sl_ev_rwlock = PTHREAD_RWLOCK_INITIALIZER;
+pthread_mutex_t sl_ev_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_set<uintptr_t> sl_handles;
 uint32_t sl_next_id = 1;
 
@@ -285,10 +285,10 @@ SLID sl_derive_guid(uint64_t domain_seed, const void *data, size_t len)
 void sl_close_handles_unlocked(const std::vector<HANDLE> &handles)
 {
     if (handles.empty()) return;
-    /* Brief wrlock/unlock barrier ensures no concurrent SLFireEvent (holding rdlock)
+    /* Brief lock/unlock barrier ensures no concurrent SLFireEvent (holding sl_ev_lock)
      * is still using any of these duplicated handles before CloseHandle. */
-    pthread_rwlock_wrlock(&sl_ev_rwlock);
-    pthread_rwlock_unlock(&sl_ev_rwlock);
+    pthread_mutex_lock(&sl_ev_lock);
+    pthread_mutex_unlock(&sl_ev_lock);
     typedef BOOL (WINAPI *CloseHandle_t)(HANDLE);
     static const CloseHandle_t close_handle = (CloseHandle_t)tt_builtin_lookup("kernel32", "CloseHandle");
     if (close_handle) {
@@ -1480,10 +1480,10 @@ static WINAPI HRESULT tt_SLFireEvent(HSLC hSLC, LPCWSTR pwszEventId, const SLID 
     std::u16string key = ascii_lower(ev_id);
     std::vector<HANDLE> to_signal;
 
-    /* Hold sl_ev_rwlock rdlock across snapshot + SetEvent so SLUnregisterEvent/SLClose
+    /* Hold sl_ev_lock across snapshot + SetEvent so SLUnregisterEvent/SLClose
      * cannot CloseHandle any dup_handle while we are signaling it. Lock order:
-     * sl_ev_rwlock -> sl_lock (never reversed). */
-    pthread_rwlock_rdlock(&sl_ev_rwlock);
+     * sl_ev_lock -> sl_lock (never reversed). */
+    pthread_mutex_lock(&sl_ev_lock);
     pthread_mutex_lock(&sl_lock);
     for (const auto &e : sl_events) {
         if (e.event_id == key && e.app_id == app_id && e.dup_handle)
@@ -1498,7 +1498,7 @@ static WINAPI HRESULT tt_SLFireEvent(HSLC hSLC, LPCWSTR pwszEventId, const SLID 
         for (HANDLE h : to_signal) set_event(h);
         tt_set_last_error(saved);
     }
-    pthread_rwlock_unlock(&sl_ev_rwlock);
+    pthread_mutex_unlock(&sl_ev_lock);
     return S_OK;
 }
 
@@ -2083,7 +2083,7 @@ static WINAPI HRESULT tt_SLpTriggerServiceWorker(DWORD dwFlags)
 {
     if (dwFlags & ~0x0000FFFFu) return E_INVALIDARG;
     std::vector<HANDLE> to_signal;
-    pthread_rwlock_rdlock(&sl_ev_rwlock);
+    pthread_mutex_lock(&sl_ev_lock);
     pthread_mutex_lock(&sl_lock);
     sl_worker_trigger_count++;
     sl_worker_last_flags = dwFlags;
@@ -2100,7 +2100,7 @@ static WINAPI HRESULT tt_SLpTriggerServiceWorker(DWORD dwFlags)
         for (HANDLE h : to_signal) set_ev(h);
         tt_set_last_error(saved);
     }
-    pthread_rwlock_unlock(&sl_ev_rwlock);
+    pthread_mutex_unlock(&sl_ev_lock);
     return S_OK;
 }
 

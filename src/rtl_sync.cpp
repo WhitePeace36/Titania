@@ -274,6 +274,7 @@ static uint32_t unaligned_barrier_lock;
 static WINAPI __attribute__((noinline, cold)) BOOL barrier_claim_locked(BARRIER *b, uint32_t total, uint32_t *mine)
 {
     uint32_t *phase = (uint32_t *)&b->state, *left = phase + 1;
+    tt_nosuspend_enter();
     while (__atomic_exchange_n(&unaligned_barrier_lock, 1u, __ATOMIC_ACQUIRE))
         while (__atomic_load_n(&unaligned_barrier_lock, __ATOMIC_RELAXED)) __builtin_ia32_pause();
     uint32_t l = __atomic_load_n(left, __ATOMIC_RELAXED), p = __atomic_load_n(phase, __ATOMIC_RELAXED);
@@ -287,6 +288,7 @@ static WINAPI __attribute__((noinline, cold)) BOOL barrier_claim_locked(BARRIER 
         *mine = p & ~PHASE_SLEEPER;
     }
     __atomic_store_n(&unaligned_barrier_lock, 0u, __ATOMIC_RELEASE);
+    tt_nosuspend_leave();
     if (last && (p & PHASE_SLEEPER)) ms_futex_wake_all(phase);
     return last;
 }

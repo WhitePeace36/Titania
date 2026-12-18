@@ -3868,3 +3868,14 @@ src/file_lock.cpp         ^(files|wave_1173_reg_file_crypto_com_fixes)\b
 src/file.cpp              ^(files|console|wave_1173_reg_file_crypto_com_fixes)\b
 src/ole32_ole1.cpp        ^(ole_wave1_573|wave_1173_reg_file_crypto_com_fixes)\b
 src/ole32_propset.cpp     ^(storage|wave_1173_reg_file_crypto_com_fixes)\b
+# wave_1170: Core OS VM/Heap/Sync/Threadpool/Loader/Handle P0/P1/P2 + Class A1 nosuspend fixes
+tests/wave_1170_core_vm_sync_loader_fixes.c ^wave_1170_core_vm_sync_loader_fixes\b
+src/threadpool.cpp        ^(threads|sync|wave_1170_core_vm_sync_loader_fixes)\b
+src/rtl_sync.cpp          ^(sync|rtl|wave_1170_core_vm_sync_loader_fixes)\b
+src/fiber.cpp             ^(fiber|wave_1170_core_vm_sync_loader_fixes)\b
+src/ntdll_proc_rtl.cpp    ^(ntdll_wave2_529|wave_1170_core_vm_sync_loader_fixes)\b
+src/kernel32_nls_cal_ext.cpp ^(kernel32_nls_cal_551|wave_1170_core_vm_sync_loader_fixes)\b
+src/d3dkmt.cpp            ^(kmt_keyed_mutex_shm_506|wave_1170_core_vm_sync_loader_fixes)\b
+src/actctx.cpp            ^(sxs|wave_1170_core_vm_sync_loader_fixes)\b
+src/user32_display.cpp    ^(display|dpi|wave_1170_core_vm_sync_loader_fixes)\b
+src/licensing.cpp         ^(licensing|wave_1170_core_vm_sync_loader_fixes)\b

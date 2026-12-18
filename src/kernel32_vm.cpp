@@ -18,7 +18,8 @@
 
 /* ------------------------------------------------------------------ virtual memory */
 
-typedef struct { uint8_t *base, *alloc_base; size_t size; DWORD prot, type, alloc_prot, state; uint8_t flags; } region;
+typedef struct { uint8_t *base, *alloc_base; size_t size; DWORD prot, type, alloc_prot, state; uint8_t flags; uint64_t awe_gen; } region;
+static uint64_t g_awe_region_gen = 1;
 /* O(log N) AVL tree of non-overlapping VM regions backed by async-signal-safe mmap slabs.
  * Nodes live at stable addresses until freed onto region_free_head, so erasing a node never
  * invalidates pointers to other live nodes (including its in-order successor during iteration). */
@@ -2114,7 +2115,8 @@ static void *alloc_new_locked(void *hint, size_t size, DWORD type, DWORD prot, u
             return NULL;
         }
         uint8_t rflags = (type & 0x400000) ? 2 : (type & 0x40000 /* MEM_RESERVE_PLACEHOLDER */) ? 4 : 0;   /* 2: AWE, 4: placeholder */
-        region_insert((region){ ((uint8_t*)res), ((uint8_t*)res), size, (type & MEM_COMMIT) ? prot : 0, MEM_PRIVATE, prot, (DWORD)((type & MEM_COMMIT) ? MEM_COMMIT : MEM_RESERVE), rflags });
+        uint64_t agen = (rflags & 2) ? g_awe_region_gen++ : 0;
+        region_insert((region){ ((uint8_t*)res), ((uint8_t*)res), size, (type & MEM_COMMIT) ? prot : 0, MEM_PRIVATE, prot, (DWORD)((type & MEM_COMMIT) ? MEM_COMMIT : MEM_RESERVE), rflags, agen });
     }
     return res;
 }
@@ -2538,6 +2540,7 @@ NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type, void **out_base, S
     if (n->r.type == 0x1000000 /* MEM_IMAGE */ || n->r.type == 0x40000 /* MEM_MAPPED */) { mem_lock_leave(); return (NTSTATUS)0xC000000D; }
     void *awe_released_base = nullptr;
     size_t awe_released_size = 0;
+    uint64_t awe_released_gen = 0;
     void *wb_base = NULL; SIZE_T wb_size = 0;
     if (type == (MEM_RELEASE | MEM_PRESERVE_PH)) {
         if ((uintptr_t)addr + size < (uintptr_t)addr || (uintptr_t)addr + size > ~(uintptr_t)0 - 0xFFFul) {
@@ -2601,7 +2604,7 @@ NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type, void **out_base, S
         for (region_node *k = first; k && k->r.alloc_base == ab; k = region_next(k)) { uint8_t *e = k->r.base + k->r.size; if ((size_t)(e - ab) > total) total = e - ab; }
         if (!size) {
             if (a_pg != ab) { mem_lock_leave(); return (NTSTATUS)0xC000009F; }             /* STATUS_FREE_VM_NOT_AT_BASE */
-            if (n->r.flags & 2) { awe_released_base = ab; awe_released_size = total; }
+            if (n->r.flags & 2) { awe_released_base = ab; awe_released_size = total; awe_released_gen = n->r.awe_gen; }
             if (tt_debug > 1 && tt_trace_budget(&vfree_traces, "VirtualFree")) TT_TRACE("VirtualFree(%p): release %p+%#zx (region %p+%#zx type %#x)\n", addr, ab, total, n->r.base, n->r.size, n->r.type);
             extern void tt_write_watch_remove(void *base);
             tt_write_watch_remove(ab);
@@ -2615,7 +2618,7 @@ NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type, void **out_base, S
             SIZE_T sz = (((uintptr_t)addr + size + 0xFFFul) & ~0xFFFul) - (uintptr_t)a_pg;
             if (!range_in_allocation(n, a_pg, sz, false)) { mem_lock_leave(); return (NTSTATUS)0xC000001A; }   /* STATUS_UNABLE_TO_FREE_VM */
             if (a_pg == ab && sz == total) {
-                if (n->r.flags & 2) { awe_released_base = ab; awe_released_size = total; }
+                if (n->r.flags & 2) { awe_released_base = ab; awe_released_size = total; awe_released_gen = n->r.awe_gen; }
                 extern void tt_write_watch_remove(void *base);
                 tt_write_watch_remove(ab);
                 for (region_node *k = first; k && k->r.alloc_base == ab; ) { region_node *nxt = region_next(k); region_erase(k); k = nxt; }
@@ -2673,8 +2676,8 @@ NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type, void **out_base, S
     }
     mem_lock_leave();
     if (awe_released_base) {
-        extern void tt_awe_on_virtual_free(void *base, size_t size);
-        tt_awe_on_virtual_free(awe_released_base, awe_released_size);
+        extern void tt_awe_on_virtual_free(void *base, size_t size, uint64_t gen);
+        tt_awe_on_virtual_free(awe_released_base, awe_released_size, awe_released_gen);
     }
     if (out_base) *out_base = wb_base;
     if (out_size) *out_size = wb_size;
@@ -2682,13 +2685,15 @@ NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type, void **out_base, S
 }
 
 /* Validate that [addr, addr + size) lies entirely within a live MEM_PHYSICAL AWE reservation. */
-static bool vm_awe_validate_range_locked(const void *addr, size_t size)
+static bool vm_awe_validate_range_locked(const void *addr, size_t size, uint64_t *gen_out = nullptr)
 {
     if (!addr || !size || ((uintptr_t)addr & 0xFFFul) || (size & 0xFFFul) || beyond_limit(addr, size))
         return false;
     region_node *n = region_find(addr);
-    return n && n->r.type == MEM_PRIVATE && (n->r.flags & 2) &&
-           range_in_allocation(n, (uint8_t *)addr, size, false);
+    bool ok = n && n->r.type == MEM_PRIVATE && (n->r.flags & 2) &&
+              range_in_allocation(n, (uint8_t *)addr, size, false);
+    if (ok && gen_out) *gen_out = n->r.awe_gen;
+    return ok;
 }
 bool tt_vm_awe_validate_range(const void *addr, size_t size)
 {
@@ -2708,20 +2713,25 @@ struct tt_awe_map_op {
 /* Validate AWE range(s) and execute MAP_FIXED mmaps atomically under mem_lock (lock order: g_awe_lock -> mem_lock).
  * Returns 0 on success, -1 if validation fails, -2 if mmap fails (with rollback applied). */
 int tt_vm_awe_remap_locked(const void *contig_base, size_t contig_size,
-                           const tt_awe_map_op *ops, size_t count, bool skip_invalid)
+                           const tt_awe_map_op *ops, size_t count, bool skip_invalid,
+                           uint64_t *gens_out)
 {
     mem_lock_enter();
     if (contig_base) {
-        if (!vm_awe_validate_range_locked(contig_base, contig_size)) {
+        uint64_t cg = 0;
+        if (!vm_awe_validate_range_locked(contig_base, contig_size, &cg)) {
             mem_lock_leave();
             return -1;
         }
+        if (gens_out) for (size_t i = 0; i < count; i++) gens_out[i] = cg;
     } else if (!skip_invalid) {
         for (size_t i = 0; i < count; i++) {
-            if (!vm_awe_validate_range_locked(ops[i].va, ops[i].size)) {
+            uint64_t g = 0;
+            if (!vm_awe_validate_range_locked(ops[i].va, ops[i].size, &g)) {
                 mem_lock_leave();
                 return -1;
             }
+            if (gens_out) gens_out[i] = g;
         }
     }
     for (size_t i = 0; i < count; i++) {

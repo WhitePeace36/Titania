@@ -444,13 +444,24 @@ static WINAPI LONG tt_GetThreadDescription(HANDLE h, WCHAR **out)
     tt::Ref o; LONG hr = 0;
     tt_thread *t = desc_thread(h, o, &hr);
     if (!t) return hr;
-    pthread_mutex_lock(&desc_lock);
-    const WCHAR *d = t->description;
-    size_t n = d ? tt_wcslen(d) : 0;
-    WCHAR *r = (WCHAR *)tt_local_alloc((n + 1) * 2, false);   /* the caller frees it with LocalFree */
-    if (r) { if (n) memcpy(r, d, n * 2); r[n] = 0; }
-    pthread_mutex_unlock(&desc_lock);
-    if (!r) return (LONG)0x8007000E;   /* E_OUTOFMEMORY */
+    WCHAR *r = NULL;
+    size_t cap = 0;
+    for (;;) {
+        pthread_mutex_lock(&desc_lock);
+        const WCHAR *d = t->description;
+        size_t n = d ? tt_wcslen(d) : 0;
+        if (r && n < cap) {
+            if (n) memcpy(r, d, n * 2);
+            r[n] = 0;
+            pthread_mutex_unlock(&desc_lock);
+            break;
+        }
+        pthread_mutex_unlock(&desc_lock);
+        if (r) tt_heap_free(r);
+        cap = n + 1;
+        r = (WCHAR *)tt_local_alloc(cap * 2, false);   /* the caller frees it with LocalFree */
+        if (!r) return (LONG)0x8007000E;   /* E_OUTOFMEMORY */
+    }
     *out = r;
     return S_OK_NT;
 }

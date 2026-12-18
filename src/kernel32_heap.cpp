@@ -2209,6 +2209,8 @@ static void __attribute__((noinline, cold)) heap_meta_purge_heap(HANDLE h)
         __atomic_store_n(&g_heap_user_info_count, (uint32_t)g_heap_user_info.size(), __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&g_heap_meta_lock);
+    extern void tt_ntdll_heap_destroy_hook(HANDLE h);
+    tt_ntdll_heap_destroy_hook(h);
 }
 
 static void __attribute__((noinline, cold)) heap_compat_set(HANDLE h, ULONG val)
@@ -2639,21 +2641,85 @@ static WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
     void *ret = NULL; DWORD err = 0;
     bool zero = f & LMEM_ZEROINIT_;
     if (mem_handle_shaped(h)) {
-        mem_handles_enter();
-        mem_entry *m = mem_from_handle(h);
-        if (!m) err = ERROR_INVALID_HANDLE;
-        else if (f & LMEM_MODIFY_) { if (f & LMEM_DISCARDABLE_) m->flags |= MEM_DISCARDABLE; ret = h; }
-        else if (f & LMEM_DISCARDABLE_) err = ERROR_INVALID_PARAMETER;
-        else if (n) {
-            void *p = m->ptr ? mem_block_realloc(m->ptr, n, zero, m->lock && !(f & LMEM_MOVEABLE_)) : heap_alloc(n, zero);
-            if (!p) err = ERROR_NOT_ENOUGH_MEMORY;
-            else { mem_set_ptr(m, p); m->flags &= ~MEM_DISCARDED; ret = h; }
-        } else if ((f & LMEM_MOVEABLE_) && !m->lock) {
-            void *old = m->ptr;
-            mem_set_ptr(m, NULL); m->flags |= MEM_DISCARDED; ret = h;
-            if (old) tt_heap_free(old);
-        } else err = ERROR_INVALID_PARAMETER;
-        mem_handles_leave();
+        for (;;) {
+            void *old = NULL, *free_after = NULL, *moved_from = NULL, *moved_to = NULL;
+            bool need_alloc = false, need_inplace_priv = false;
+            mem_handles_enter();
+            mem_entry *m = mem_from_handle(h);
+            if (!m) err = ERROR_INVALID_HANDLE;
+            else if (f & LMEM_MODIFY_) { if (f & LMEM_DISCARDABLE_) m->flags |= MEM_DISCARDABLE; ret = h; }
+            else if (f & LMEM_DISCARDABLE_) err = ERROR_INVALID_PARAMETER;
+            else if (n) {
+                bool in_place = m->lock && !(f & LMEM_MOVEABLE_);
+                old = m->ptr;
+                if (!old) {
+                    need_alloc = true;
+                } else if (in_place) {
+                    if (heap_classify(old) == HEAP_OURS) {
+                        void *p = mem_block_realloc(old, n, zero, true);
+                        if (!p) err = ERROR_NOT_ENOUGH_MEMORY;
+                        else { m->flags &= ~MEM_DISCARDED; ret = h; }
+                    } else {
+                        need_inplace_priv = true;
+                    }
+                } else if (heap_classify(old) == HEAP_OURS) {
+                    lfh_slab *s = lfh_slab_of(old);
+                    if (n <= s->cap && !(s->cap > 256 && n * 4 < s->cap)) {
+                        size_t old_sz = ((size_t *)old)[-2];
+                        ((size_t *)old)[-2] = n;
+                        if ((zero || tt_proton_heap_zero) && n > old_sz) heap_zero((uint8_t *)old + old_sz, n - old_sz);
+                        m->flags &= ~MEM_DISCARDED;
+                        ret = h;
+                    } else {
+                        need_alloc = true;
+                    }
+                } else {
+                    need_alloc = true;
+                }
+            } else if ((f & LMEM_MOVEABLE_) && !m->lock) {
+                free_after = m->ptr;
+                mem_set_ptr(m, NULL); m->flags |= MEM_DISCARDED; ret = h;
+            } else err = ERROR_INVALID_PARAMETER;
+            mem_handles_leave();
+
+            if (free_after) { tt_heap_free(free_after); break; }
+            if (need_inplace_priv) {
+                void *p = mem_block_realloc(old, n, zero, true);
+                if (!p) err = ERROR_NOT_ENOUGH_MEMORY;
+                else ret = h;
+                break;
+            }
+            if (!need_alloc) break;
+
+            void *np = heap_alloc(n, !old && zero);
+            if (!np) { err = ERROR_NOT_ENOUGH_MEMORY; break; }
+            bool retry = false;
+            mem_handles_enter();
+            m = mem_from_handle(h);
+            if (!m) {
+                err = ERROR_INVALID_HANDLE;
+                free_after = np;
+            } else if (m->ptr != old || (old && m->lock && !(f & LMEM_MOVEABLE_))) {
+                free_after = np;
+                retry = true;
+            } else {
+                if (old) {
+                    size_t old_sz = tt_heap_size(old);
+                    size_t cp = old_sz < n ? old_sz : n;
+                    if (cp) memcpy(np, old, cp);
+                    if ((zero || tt_proton_heap_zero) && n > old_sz) heap_zero((uint8_t *)np + old_sz, n - old_sz);
+                    moved_from = old; moved_to = np;
+                    free_after = old;
+                }
+                mem_set_ptr(m, np);
+                m->flags &= ~MEM_DISCARDED;
+                ret = h;
+            }
+            mem_handles_leave();
+            if (moved_from) heap_user_info_moved(moved_from, moved_to);
+            if (free_after) tt_heap_free(free_after);
+            if (!retry) break;
+        }
     } else if (!mem_fixed_valid(h)) err = ERROR_INVALID_HANDLE;
     else if (f & LMEM_MODIFY_) ret = h;
     else if (f & LMEM_DISCARDABLE_) err = ERROR_INVALID_PARAMETER;

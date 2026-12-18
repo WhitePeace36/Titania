@@ -1028,7 +1028,11 @@ static __attribute__((noinline)) void kmt_shm_lock_slow(kmt_mutex_shm *shm, uint
             v |= KMT_KM_LOCK_WAITERS;
         }
         struct timespec ts = { 0, 50000000L }; /* 50 ms */
-        if (kmt_futex_wait_rel(w, v, &ts) == 0 || errno != ETIMEDOUT) continue;
+        tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        long fr = kmt_futex_wait_rel(w, v, &ts);
+        int ferr = errno;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+        if (fr == 0 || ferr != ETIMEDOUT) continue;
         if (__atomic_load_n(w, __ATOMIC_ACQUIRE) != v) continue;
         waits = (suspect == v) ? waits + 1 : 1;
         suspect = v;
@@ -1062,6 +1066,7 @@ static __attribute__((noinline)) void kmt_shm_lock_slow(kmt_mutex_shm *shm, uint
 
 static inline void kmt_shm_lock(kmt_mutex_shm *shm)
 {
+    tt_nosuspend_enter();
     uint32_t tid = kmt_my_tid() & KMT_KM_LOCK_TIDMASK;
     uint32_t pid = kmt_my_pid();
     uint64_t start = kmt_my_start();
@@ -1080,12 +1085,15 @@ static inline void kmt_shm_unlock(kmt_mutex_shm *shm)
     __atomic_store_n(&shm->lock_pid, 0u, __ATOMIC_RELAXED);
     __atomic_store_n(&shm->lock_start, 0ull, __ATOMIC_RELAXED);
     uint32_t v = tid;
-    if (__builtin_expect(__atomic_compare_exchange_n(&shm->lock_futex, &v, 0u, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED), 1))
+    if (__builtin_expect(__atomic_compare_exchange_n(&shm->lock_futex, &v, 0u, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED), 1)) {
+        tt_nosuspend_leave();
         return;
+    }
     if ((v & KMT_KM_LOCK_TIDMASK) == tid) {
         __atomic_store_n(&shm->lock_futex, 0u, __ATOMIC_RELEASE);
         kmt_futex_wake(&shm->lock_futex, 1);
     }
+    tt_nosuspend_leave();
 }
 
 static inline void kmt_shm_bump_seq_locked(kmt_mutex_shm *shm)

@@ -2466,6 +2466,7 @@ run "wave_1169_audio_pw_mf_deadlocks (Wave 1169: Audio/PipeWire/XAudio2/DSound/W
 run "wave_1172_p3_spool_url_sec (Wave 1172: P3 printing spoolss/localspl/printui, url, and sfc_os stub burn-down)" "WAVE_1172 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_HEADLESS=1 TITANIA_STRICT=1 ../titania wave_1172_p3_spool_url_sec.exe
 run "wave_1171_sibling_heaplock_condwait (Wave 1171: Class A2 recursive mutex cond_wait + Class B HeapLock AB-BA sibling deadlock fixes across dcomp, dshow, mfengine, core runtime, LSA, RPC, NetAPI, COM, OLEAUT, MFPlat, MSDMO, ShellLink, URLMon, MSTask)" "WAVE_1171 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_HEADLESS=1 TITANIA_STRICT=1 ../titania wave_1171_sibling_heaplock_condwait.exe
 run "wave_1173_reg_file_crypto_com_fixes (Wave 1173: File/Lock/Console, BCrypt/NCrypt/CAPI, Crypt32/WinTrust, OLE1/PropSet audit fixes)" "WAVE_1173 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1173_reg_file_crypto_com_fixes.exe
+run "wave_1170_core_vm_sync_loader_fixes (Wave 1170: Core OS VM/Heap/Sync/Threadpool/Loader/Handle P0/P1/P2 + Class A1 nosuspend fixes)" "WAVE_1170 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1170_core_vm_sync_loader_fixes.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

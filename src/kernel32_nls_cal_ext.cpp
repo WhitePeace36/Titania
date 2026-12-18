@@ -2393,17 +2393,7 @@ static WINAPI DWORD tt_HeapCreateTagsW(HANDLE hHeap, DWORD dwFlags, const WCHAR 
     }
     if (names.empty()) names.push_back(prefix.empty() ? u"Tag" : prefix);
 
-    tt::ScopedLock l(g_heap_k2_lock);
-    if (g_heap_tags_k2.size() >= MAX_TAGGED_HEAPS && g_heap_tags_k2.find(hHeap) == g_heap_tags_k2.end()) {
-        tt_set_last_error(ERR_OUTOFMEMORY_K2);
-        return 0u;
-    }
-    HeapTagState &st = g_heap_tags_k2[hHeap];
-    if (st.tags.size() + names.size() > MAX_TAGS_PER_HEAP) {
-        tt_set_last_error(ERR_OUTOFMEMORY_K2);
-        return 0u;
-    }
-    DWORD first_index = (DWORD)(st.tags.size() + 1u);
+    /* Pre-allocate guest tag strings outside g_heap_k2_lock (avoids AB-BA with HeapLock(GetProcessHeap())). */
     std::vector<HeapTagEntry> added;
     added.reserve(names.size());
     for (const auto &nm : names) {
@@ -2420,8 +2410,44 @@ static WINAPI DWORD tt_HeapCreateTagsW(HANDLE hHeap, DWORD dwFlags, const WCHAR 
         e.guest_name = gstr;
         added.push_back(e);
     }
-    for (auto &e : added) st.tags.push_back(e);
+
+    DWORD first_index = 0;
+    bool ok = false;
+    {
+        tt::ScopedLock l(g_heap_k2_lock);
+        if (g_heap_tags_k2.size() < MAX_TAGGED_HEAPS || g_heap_tags_k2.find(hHeap) != g_heap_tags_k2.end()) {
+            HeapTagState &st = g_heap_tags_k2[hHeap];
+            if (st.tags.size() + added.size() <= MAX_TAGS_PER_HEAP) {
+                first_index = (DWORD)(st.tags.size() + 1u);
+                for (auto &e : added) st.tags.push_back(e);
+                ok = true;
+            }
+        }
+    }
+    if (!ok) {
+        for (auto &a : added) tt_heap_free(a.guest_name);
+        tt_set_last_error(ERR_OUTOFMEMORY_K2);
+        return 0u;
+    }
     return first_index << 18u; /* HEAP_TAG_SHIFT = 18 */
+}
+
+void tt_k32_heap_destroy_hook(HANDLE h)
+{
+    if (!h) return;
+    std::vector<WCHAR *> to_free;
+    {
+        tt::ScopedLock l(g_heap_k2_lock);
+        auto it = g_heap_tags_k2.find(h);
+        if (it != g_heap_tags_k2.end()) {
+            to_free.reserve(it->second.tags.size());
+            for (auto &e : it->second.tags)
+                if (e.guest_name) to_free.push_back(e.guest_name);
+            g_heap_tags_k2.erase(it);
+        }
+        g_heap_flags_k2.erase(h);
+    }
+    for (WCHAR *p : to_free) tt_heap_free(p);
 }
 
 static WINAPI WCHAR *tt_HeapQueryTagW(HANDLE hHeap, DWORD dwFlags, WORD wTagIndex,

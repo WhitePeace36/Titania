@@ -390,6 +390,7 @@ static const char *default_manifest(size_t *len)
 {
     int st = __atomic_load_n(&process_manifest_state, __ATOMIC_ACQUIRE);
     if (st != 2) {
+        tt_nosuspend_enter();
         int zero = 0;
         if (__atomic_compare_exchange_n(&process_manifest_state, &zero, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
             typedef HMODULE (WINAPI *gmh_t)(LPCWSTR);
@@ -399,8 +400,11 @@ static const char *default_manifest(size_t *len)
             if (m) xmlFreeDoc(parse_manifest(m, &n));   /* trims padding, as CreateActCtx does */
             process_manifest = m; process_manifest_len = n;
             __atomic_store_n(&process_manifest_state, 2, __ATOMIC_RELEASE);
-        } else
+            tt_nosuspend_leave();
+        } else {
+            tt_nosuspend_leave();
             while (__atomic_load_n(&process_manifest_state, __ATOMIC_ACQUIRE) != 2) sched_yield();
+        }
     }
     *len = process_manifest_len;
     return process_manifest;

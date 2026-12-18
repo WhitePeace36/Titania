@@ -1177,22 +1177,31 @@ static TT_AI bool obj_maybe_signaled(tt_object *o, pid_t tid)
 }
 static TT_AI bool obj_abandoned(tt_object *o) { return o->type == TT_OBJ_MUTEX && tt_mxs(o)->abandoned; }
 
-/* the thread's owned-mutex list holds a reference; it is changed by the owner thread, or by the
- * thread that satisfies its wait (under the mutex lock, while the owner is in that wait) */
+/* the thread's owned-mutex list holds a reference; guarded by t->apc_lock (pure leaf lock inside
+ * tt_nosuspend) so Special User APCs running during wait_core cannot race with signallers handing
+ * over a mutex on another thread */
+static TT_AI void apc_lock(tt_thread *t);
+static TT_AI void apc_unlock(tt_thread *t);
 static TT_AI void own_link(tt_thread *t, tt_object *o)
 {
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
+    apc_lock(t);
     o->own_prev = NULL; o->own_next = t->owned_mutexes;
     if (o->own_next) o->own_next->own_prev = o;
     t->owned_mutexes = o;
+    apc_unlock(t);
 }
 static TT_AI bool own_unlink(tt_thread *t, tt_object *o)   /* true: the caller drops the reference */
 {
-    if (!o->own_prev && t->owned_mutexes != o) return false;   /* not on the list */
-    if (o->own_prev) o->own_prev->own_next = o->own_next; else t->owned_mutexes = o->own_next;
-    if (o->own_next) o->own_next->own_prev = o->own_prev;
-    o->own_next = o->own_prev = NULL;
-    return true;
+    apc_lock(t);
+    bool was = (o->own_prev != NULL || t->owned_mutexes == o);
+    if (was) {
+        if (o->own_prev) o->own_prev->own_next = o->own_next; else t->owned_mutexes = o->own_next;
+        if (o->own_next) o->own_next->own_prev = o->own_prev;
+        o->own_next = o->own_prev = NULL;
+    }
+    apc_unlock(t);
+    return was;
 }
 
 /* consume the object for a satisfied waiter */
@@ -1477,6 +1486,7 @@ void tt_run_apcs(void)
 /* wake a thread blocked in a wait or in GetMessage (used when posting messages and APCs) */
 static __attribute__((noinline, cold)) void thread_wake_fd(tt_thread *t)
 {
+    tt_nosuspend_enter();
     __atomic_add_fetch(&t->msg_wake_busy, 1, __ATOMIC_SEQ_CST);
     int f = __atomic_load_n(&t->msg_wake_fd1, __ATOMIC_SEQ_CST);
     if (f) {
@@ -1485,6 +1495,7 @@ static __attribute__((noinline, cold)) void thread_wake_fd(tt_thread *t)
         do { w = write(f - 1, &one, sizeof one); } while (w < 0 && errno == EINTR);
     }
     __atomic_sub_fetch(&t->msg_wake_busy, 1, __ATOMIC_SEQ_CST);
+    tt_nosuspend_leave();
 }
 void tt_thread_wake(tt_thread *t)
 {
@@ -2273,7 +2284,12 @@ tt_object *tt_thread_object_new(tt_thread *t)
 /* the mutexes of an exiting thread are released and abandoned: their waiters get WAIT_ABANDONED */
 static void abandon_mutexes(tt_thread *t)
 {
-    while (tt_object *m = t->owned_mutexes) {
+    for (;;) {
+        apc_lock(t);
+        tt_object *m = t->owned_mutexes;
+        if (m) __atomic_add_fetch(&m->refs, 1, __ATOMIC_ACQ_REL);
+        apc_unlock(t);
+        if (!m) break;
         olock(m); plock(m);
         bool linked = own_unlink(t, m);
         tt_mutex_state *s = tt_mxs(m);
@@ -2283,6 +2299,7 @@ static void abandon_mutexes(tt_thread *t)
         if (mine && m->sh) tt_shobj_notify(m);
         ounlock(m);
         if (linked) tt_object_release(m);
+        tt_object_release(m);
     }
 }
 
@@ -4182,6 +4199,55 @@ static WINAPI BOOLEAN tt_TryAcquireSRWLockShared(SRWLOCK *l)
     return (!(v & (SRW_EXCL | SRW_WWAIT_MASK)) || win_shared) && (v & SRW_SHARED_MASK) != SRW_SHARED_MASK &&
            __atomic_compare_exchange_n(s, &v, v + SRW_SHARED_ONE, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
 }
+void tt_srw_convert_excl_to_shared(void *lp)
+{
+    if (!lp) return;
+    uint32_t *s = (uint32_t *)lp;
+    uint32_t v = SRW_EXCL;
+    if (__atomic_compare_exchange_n(s, &v, SRW_SHARED_ONE, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+        return;
+    for (;;) {
+        if ((v & SRW_WWAIT_MASK) && (v & SRW_SWAIT)) {
+            uint32_t nv = ((v & ~(SRW_EXCL | SRW_SWAIT)) | SRW_RTURN) + SRW_SHARED_ONE;
+            if (__atomic_compare_exchange_n(s, &v, nv, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+                if (!TT_COLD_CALL(cold_srw_wake_shared, s, 0))
+                    __atomic_and_fetch(s, ~SRW_RTURN, __ATOMIC_RELEASE);
+                return;
+            }
+        } else if (v & SRW_WWAIT_MASK) {
+            uint32_t nv = (v & ~SRW_EXCL) + SRW_SHARED_ONE;
+            if (__atomic_compare_exchange_n(s, &v, nv, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+                return;
+        } else {
+            uint32_t nv = (v & ~(SRW_EXCL | SRW_SWAIT)) + SRW_SHARED_ONE;
+            if (__atomic_compare_exchange_n(s, &v, nv, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+                if (v & SRW_SWAIT) TT_COLD_CALL(cold_srw_wake_shared, s, 0);
+                return;
+            }
+        }
+    }
+}
+BOOLEAN tt_srw_try_convert_shared_to_excl_or_release(void *lp)
+{
+    if (!lp) return FALSE;
+    uint32_t *s = (uint32_t *)lp;
+    for (;;) {
+        uint32_t v = __atomic_load_n(s, __ATOMIC_RELAXED);
+        uint32_t sh = v & SRW_SHARED_MASK;
+        if (sh == SRW_SHARED_ONE) {
+            uint32_t nv = (v & ~(SRW_SHARED_MASK | SRW_RTURN)) | SRW_EXCL;
+            if (__atomic_compare_exchange_n(s, &v, nv, true, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                return TRUE;
+            continue;
+        }
+        if (sh > SRW_SHARED_ONE) {
+            if (__atomic_compare_exchange_n(s, &v, v - SRW_SHARED_ONE, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+                return FALSE;
+            continue;
+        }
+        return FALSE;
+    }
+}
 
 /* the calling thread owns the section */
 static WINAPI BOOL tt_RtlIsCriticalSectionLockedByThread(CRITICAL_SECTION *cs)
@@ -4973,45 +5039,73 @@ static WINAPI __attribute__((noinline, cold)) void **ms_fls_chunk_new(TEB_FLS_DA
 
 static WINAPI DWORD tt_FlsAlloc(fls_cb_t cb)
 {
-    pthread_mutex_lock(&tls_lock);
-    if (!g_fls_data.fls_callback_chunks[0]) {
-        FLS_INFO_CHUNK_ *c0 = (FLS_INFO_CHUNK_ *)tt_heap_alloc(
-            sizeof(ULONG_PTR) + sizeof(FLS_CALLBACK_) * fls_chunk_size(0), true);
-        if (!c0) { pthread_mutex_unlock(&tls_lock); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0xFFFFFFFF; }
-        c0->count = 1;
-        c0->callbacks[0].callback = (void *)~(ULONG_PTR)0;
-        g_fls_data.fls_callback_chunks[0] = c0;
-    }
-    DWORD base = 0;
-    for (unsigned c = 0; c < FLS_CHUNKS; c++) {
-        unsigned sz = fls_chunk_size(c);
-        FLS_INFO_CHUNK_ *ch = g_fls_data.fls_callback_chunks[c];
-        if (!ch) {
-            ch = (FLS_INFO_CHUNK_ *)tt_heap_alloc(sizeof(ULONG_PTR) + sizeof(FLS_CALLBACK_) * sz, true);
-            if (!ch) { pthread_mutex_unlock(&tls_lock); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0xFFFFFFFF; }
-            g_fls_data.fls_callback_chunks[c] = ch;
-        }
-        if (ch->count < sz) {
-            unsigned start = (c == 0) ? 1u : 0u;
-            for (unsigned j = start; j < sz; j++) {
-                if (!ch->callbacks[j].callback) {
-                    ch->callbacks[j].unknown = NULL;
-                    ch->callbacks[j].callback = cb ? (void *)cb : (void *)~(ULONG_PTR)0;
-                    ch->count++;
-                    DWORD idx = base + j;
-                    if (idx > g_fls_data.fls_high_index)
-                        __atomic_store_n(&g_fls_data.fls_high_index, idx, __ATOMIC_RELEASE);
-                    pthread_mutex_unlock(&tls_lock);
-                    if (!fls_cur_get()) ms_fls_block_new();
-                    return idx;
-                }
+    for (;;) {
+        pthread_mutex_lock(&tls_lock);
+        if (!g_fls_data.fls_callback_chunks[0]) {
+            pthread_mutex_unlock(&tls_lock);
+            FLS_INFO_CHUNK_ *c0 = (FLS_INFO_CHUNK_ *)tt_heap_alloc(
+                sizeof(ULONG_PTR) + sizeof(FLS_CALLBACK_) * fls_chunk_size(0), true);
+            if (!c0) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0xFFFFFFFF; }
+            c0->count = 1;
+            c0->callbacks[0].callback = (void *)~(ULONG_PTR)0;
+            pthread_mutex_lock(&tls_lock);
+            if (!g_fls_data.fls_callback_chunks[0]) {
+                __atomic_store_n(&g_fls_data.fls_callback_chunks[0], c0, __ATOMIC_RELEASE);
+            } else {
+                pthread_mutex_unlock(&tls_lock);
+                tt_heap_free(c0);
+                continue;
             }
         }
-        base += sz;
+        DWORD base = 0;
+        unsigned need_chunk = FLS_CHUNKS;
+        for (unsigned c = 0; c < FLS_CHUNKS; c++) {
+            unsigned sz = fls_chunk_size(c);
+            FLS_INFO_CHUNK_ *ch = g_fls_data.fls_callback_chunks[c];
+            if (!ch) { need_chunk = c; break; }
+            if (ch->count < sz) {
+                unsigned start = (c == 0) ? 1u : 0u;
+                for (unsigned j = start; j < sz; j++) {
+                    if (!ch->callbacks[j].callback) {
+                        pthread_mutex_lock(&fls_list_lock);
+                        for (FLS_LIST_ENTRY_ *e = g_fls_data.fls_list_head.Flink; e && e != &g_fls_data.fls_list_head; e = e->Flink) {
+                            TEB_FLS_DATA_ *d = (TEB_FLS_DATA_ *)e;
+                            void **dc = __atomic_load_n(&d->fls_data_chunks[c], __ATOMIC_ACQUIRE);
+                            if (dc && dc[j + 1]) __atomic_store_n(&dc[j + 1], (void *)NULL, __ATOMIC_RELEASE);
+                        }
+                        pthread_mutex_unlock(&fls_list_lock);
+                        ch->callbacks[j].unknown = NULL;
+                        __atomic_store_n(&ch->callbacks[j].callback, cb ? (void *)cb : (void *)~(ULONG_PTR)0, __ATOMIC_RELEASE);
+                        ch->count++;
+                        DWORD idx = base + j;
+                        if (idx > g_fls_data.fls_high_index)
+                            __atomic_store_n(&g_fls_data.fls_high_index, idx, __ATOMIC_RELEASE);
+                        pthread_mutex_unlock(&tls_lock);
+                        if (!fls_cur_get()) ms_fls_block_new();
+                        return idx;
+                    }
+                }
+            }
+            base += sz;
+        }
+        pthread_mutex_unlock(&tls_lock);
+        if (need_chunk < FLS_CHUNKS) {
+            unsigned sz = fls_chunk_size(need_chunk);
+            FLS_INFO_CHUNK_ *nch = (FLS_INFO_CHUNK_ *)tt_heap_alloc(sizeof(ULONG_PTR) + sizeof(FLS_CALLBACK_) * sz, true);
+            if (!nch) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0xFFFFFFFF; }
+            pthread_mutex_lock(&tls_lock);
+            if (!g_fls_data.fls_callback_chunks[need_chunk]) {
+                __atomic_store_n(&g_fls_data.fls_callback_chunks[need_chunk], nch, __ATOMIC_RELEASE);
+                pthread_mutex_unlock(&tls_lock);
+            } else {
+                pthread_mutex_unlock(&tls_lock);
+                tt_heap_free(nch);
+            }
+            continue;
+        }
+        tt_set_last_error(ERROR_NO_MORE_ITEMS);
+        return 0xFFFFFFFF;
     }
-    pthread_mutex_unlock(&tls_lock);
-    tt_set_last_error(ERROR_NO_MORE_ITEMS);
-    return 0xFFFFFFFF;
 }
 /* the slot's callback runs (on this thread) for every non-NULL value of every thread and fiber */
 static WINAPI BOOL tt_FlsFree(DWORD i)
@@ -5024,6 +5118,9 @@ static WINAPI BOOL tt_FlsFree(DWORD i)
     if (!ch || !ch->callbacks[in_c].callback) { pthread_mutex_unlock(&tls_lock); tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     void *raw_cb = ch->callbacks[in_c].callback;
     fls_cb_t cb = (raw_cb == (void *)~(ULONG_PTR)0) ? NULL : (fls_cb_t)raw_cb;
+    __atomic_store_n(&ch->callbacks[in_c].callback, (void *)NULL, __ATOMIC_RELEASE);
+    ch->callbacks[in_c].unknown = NULL;
+    if (ch->count > 0) ch->count--;
     size_t n = 0, cap = 0;
     void **vals = NULL;
     pthread_mutex_lock(&fls_list_lock);
@@ -5031,17 +5128,13 @@ static WINAPI BOOL tt_FlsFree(DWORD i)
         TEB_FLS_DATA_ *d = (TEB_FLS_DATA_ *)e;
         void **dc = __atomic_load_n(&d->fls_data_chunks[c], __ATOMIC_ACQUIRE);
         if (!dc) continue;
-        void *v = dc[in_c + 1];
+        void *v = __atomic_exchange_n(&dc[in_c + 1], (void *)NULL, __ATOMIC_ACQ_REL);
         if (!v) continue;
-        dc[in_c + 1] = NULL;
         if (!cb) continue;
         if (n == cap) { cap = cap ? cap * 2 : 16; void **nv = (void **)realloc(vals, cap * sizeof *vals); if (!nv) break; vals = nv; }
         vals[n++] = v;
     }
     pthread_mutex_unlock(&fls_list_lock);
-    ch->callbacks[in_c].callback = NULL;
-    ch->callbacks[in_c].unknown = NULL;
-    if (ch->count > 0) ch->count--;
     pthread_mutex_unlock(&tls_lock);
     for (size_t k = 0; k < n; k++) cb(vals[k]);
     free(vals);
@@ -5076,19 +5169,24 @@ static WINAPI TT_NOSP BOOL tt_FlsSetValue(DWORD i, void *v)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    unsigned in_c = 0;
+    unsigned c = fls_chunk_of(i, &in_c);
+    FLS_INFO_CHUNK_ *ch = __atomic_load_n(&g_fls_data.fls_callback_chunks[c], __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!ch || !__atomic_load_n(&ch->callbacks[in_c].callback, __ATOMIC_ACQUIRE), 0)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     TEB_FLS_DATA_ *d = fls_cur_get();
     if (__builtin_expect(!d, 0)) {
         d = ms_fls_block_new();
         if (!d) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     }
-    unsigned in_c = 0;
-    unsigned c = fls_chunk_of(i, &in_c);
     void **dc = d->fls_data_chunks[c];
     if (__builtin_expect(!dc, 0)) {
         dc = ms_fls_chunk_new(d, c);
         if (!dc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     }
-    dc[in_c + 1] = v;
+    __atomic_store_n(&dc[in_c + 1], v, __ATOMIC_RELEASE);
     return TRUE;
 }
 static WINAPI TT_NOSP BOOL tt_FlsSetValue2(DWORD i, void *v) { return tt_FlsSetValue(i, v); }
@@ -5178,10 +5276,16 @@ void tt_fls_destroy(void **values) { tt_RtlProcessFlsData(values, 3); }
 void tt_fls_thread_exit(tt_thread *t)
 {
     (void)t;
-    TEB_FLS_DATA_ *d = fls_cur_get();
-    if (!d) return;
-    fls_cur_set(NULL);
-    tt_RtlProcessFlsData(d, 3);
+    for (int pass = 0; pass < 4; pass++) {
+        TEB_FLS_DATA_ *d = fls_cur_get();
+        if (!d) return;
+        fls_cur_set(NULL);
+        tt_RtlProcessFlsData(d, 3);
+    }
+    if (TEB_FLS_DATA_ *d = fls_cur_get()) {
+        fls_cur_set(NULL);
+        tt_RtlProcessFlsData(d, 2);
+    }
 }
 
 /* ------------------------------------------------------------------ interlocked SLIST */

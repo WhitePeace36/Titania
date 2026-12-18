@@ -633,6 +633,18 @@ static WINAPI WCHAR *tt_RtlQueryTagHeap(HANDLE heap, ULONG flags, USHORT tag_ind
     return name;
 }
 
+extern void tt_k32_heap_destroy_hook(HANDLE h);
+void tt_ntdll_heap_destroy_hook(HANDLE h)
+{
+    if (!h) return;
+    {
+        tt::ScopedLock l(g_heap_extra_lock);
+        g_heap_tags.erase(h);
+        g_heap_protected.erase(h);
+    }
+    tt_k32_heap_destroy_hook(h);
+}
+
 /* ================================================================== Locks & Critical Sections */
 
 namespace {
@@ -1064,20 +1076,17 @@ static WINAPI void tt_RtlAcquireReleaseSRWLockExclusive(void *srw)
     if (acq && rel && srw) { acq(srw); rel(srw); }
 }
 
+extern void tt_srw_convert_excl_to_shared(void *srw);
+extern BOOLEAN tt_srw_try_convert_shared_to_excl_or_release(void *srw);
+
 static WINAPI void tt_RtlConvertSRWLockExclusiveToShared(void *srw)
 {
-    PAPI(rel, "ntdll", RtlReleaseSRWLockExclusive, WINAPI void (*RtlReleaseSRWLockExclusive_t)(void *));
-    PAPI(acq, "ntdll", RtlAcquireSRWLockShared, WINAPI void (*RtlAcquireSRWLockShared_t)(void *));
-    if (rel && acq && srw) { rel(srw); acq(srw); }
+    tt_srw_convert_excl_to_shared(srw);
 }
 
 static WINAPI BOOLEAN tt_RtlTryConvertSRWLockSharedToExclusiveOrRelease(void *srw)
 {
-    PAPI(rel, "ntdll", RtlReleaseSRWLockShared, WINAPI void (*RtlReleaseSRWLockShared_t)(void *));
-    PAPI(try_ex, "ntdll", RtlTryAcquireSRWLockExclusive, WINAPI BOOLEAN (*RtlTryAcquireSRWLockExclusive_t)(void *));
-    if (!rel || !try_ex || !srw) return FALSE;
-    rel(srw);
-    return try_ex(srw);
+    return tt_srw_try_convert_shared_to_excl_or_release(srw);
 }
 
 static WINAPI void tt_RtlUpdateClonedSRWLock(void *srw, ULONG shared)

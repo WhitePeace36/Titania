@@ -487,8 +487,10 @@ static WINAPI void tt_DeleteFiber(void *fiber)
         ((exit_t)tt_builtin_lookup("kernel32", "ExitThread"))(1);
         __builtin_unreachable();
     }
-    if (f->fls) tt_fls_destroy(f->fls);   /* FLS callbacks run for the deleted fiber's values */
     tt::kill_magic(f->magic);
+    void **fls = f->fls;
+    f->fls = nullptr;
+    if (fls) tt_fls_destroy(fls);   /* FLS callbacks run for the deleted fiber's values */
     tt_pe_stack_gone(f->stack_limit, f->stack_base);   /* SetThreadContexts pending on its stack (process.cpp) */
     tt_fiber_park *park = nullptr;
     if (!f->alloc_size) {

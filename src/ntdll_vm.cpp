@@ -44,7 +44,8 @@ struct tt_awe_map_op {
 };
 extern bool tt_vm_awe_validate_range(const void *addr, size_t size);   /* kernel32_vm.cpp */
 extern int tt_vm_awe_remap_locked(const void *contig_base, size_t contig_size,
-                                  const tt_awe_map_op *ops, size_t count, bool skip_invalid);   /* kernel32_vm.cpp */
+                                  const tt_awe_map_op *ops, size_t count, bool skip_invalid,
+                                  uint64_t *gens_out = nullptr);   /* kernel32_vm.cpp */
 extern int tt_procmap_query_path(uintptr_t addr, char *out, size_t out_sz, uint64_t *ino_out);   /* kernel32_vm.cpp */
 
 extern bool tt_fd_path(int fd, std::string *out);
@@ -957,10 +958,6 @@ static WINAPI NTSTATUS tt_NtExtendSection(HANDLE sec, LARGE_INTEGER *new_size)
         tt_obj_unlock(o.get());
         return ST_NO_MEMORY;
     }
-    if (o->u.mapping.rsec && !tt_memory_section_extend(o->u.mapping.rsec, (uint64_t)req_sz)) {
-        tt_obj_unlock(o.get());
-        return ST_NO_MEMORY;
-    }
     struct stat st;
     if (fstat(o->u.mapping.fd, &st) != 0) {
         tt_obj_unlock(o.get());
@@ -972,6 +969,10 @@ static WINAPI NTSTATUS tt_NtExtendSection(HANDLE sec, LARGE_INTEGER *new_size)
             tt_obj_unlock(o.get());
             return e == ENOSPC || e == EFBIG ? (NTSTATUS)0xC000007F /* STATUS_DISK_FULL */ : e == ENOMEM ? ST_NO_MEMORY : ST_SECTION_NOT_EXTENDED;
         }
+    }
+    if (o->u.mapping.rsec && !tt_memory_section_extend(o->u.mapping.rsec, (uint64_t)req_sz)) {
+        tt_obj_unlock(o.get());
+        return ST_NO_MEMORY;
     }
     __atomic_store_n(&o->u.mapping.size, (uint64_t)req_sz, __ATOMIC_RELEASE);
     tt_obj_unlock(o.get());
@@ -1935,6 +1936,7 @@ struct mem_partition_obj {
     ULONG id = 0;
     ULONG attributes = 0;
     std::u16string name;
+    tt_object *owner = nullptr;
     ~mem_partition_obj() { pthread_mutex_destroy(&lock); }
 };
 
@@ -1952,6 +1954,26 @@ std::u16string part_norm_name(const std::u16string &s, bool ci)
     std::u16string out = s;
     for (char16_t &c : out) if (c >= u'A' && c <= u'Z') c = (char16_t)(c + 32);
     return out;
+}
+void part_last_close(void *p)
+{
+    mem_partition_obj *mp = (mem_partition_obj *)p;
+    if (!mp || !mp->owner) return;
+    tt_object *drop = nullptr;
+    {
+        tt::ScopedLock lk(g_part_lock);
+        if (__atomic_load_n(&mp->owner->handles, __ATOMIC_ACQUIRE) <= 0) {
+            auto &v = named_parts();
+            for (auto it = v.begin(); it != v.end(); ++it) {
+                if (it->obj == mp->owner) {
+                    drop = it->obj;
+                    v.erase(it);
+                    break;
+                }
+            }
+        }
+    }
+    if (drop) tt_object_release(drop);
 }
 void part_destroy(void *p)
 {
@@ -2035,9 +2057,10 @@ std::unordered_map<ULONG_PTR, uint64_t> &awe_pfn_to_slot()
     static std::unordered_map<ULONG_PTR, uint64_t> m;
     return m;
 }
-std::unordered_map<uintptr_t, ULONG_PTR> &awe_va_to_pfn()
+struct awe_va_entry { ULONG_PTR pfn; uint64_t gen; };
+std::unordered_map<uintptr_t, awe_va_entry> &awe_va_to_pfn()
 {
-    static std::unordered_map<uintptr_t, ULONG_PTR> m;
+    static std::unordered_map<uintptr_t, awe_va_entry> m;
     return m;
 }
 ULONG_PTR g_awe_next_pfn = 0x1000;
@@ -2198,7 +2221,7 @@ static WINAPI NTSTATUS tt_NtFreeUserPhysicalPages(HANDLE process, ULONG_PTR *num
         if (!bad) {
             std::vector<tt_awe_map_op> unmap_ops;
             for (auto vit = v2p.begin(); vit != v2p.end(); ) {
-                if (seen.count(vit->second)) {
+                if (seen.count(vit->second.pfn)) {
                     unmap_ops.push_back({ (void *)vit->first, 4096u, -1, 0, -1, 0 });
                     vit = v2p.erase(vit);
                 } else {
@@ -2284,20 +2307,21 @@ static WINAPI NTSTATUS tt_NtMapUserPhysicalPages(void *addr, ULONG_PTR num_pages
     }
 
     std::vector<tt_awe_map_op> ops((size_t)num_pages);
+    std::vector<uint64_t> gens((size_t)num_pages, 0);
     for (ULONG_PTR i = 0; i < num_pages; i++) {
         int prev_fd = -1;
         uint64_t prev_off = 0;
         auto pit = v2p.find((uintptr_t)(base + i * 4096u));
         if (pit != v2p.end()) {
-            auto sit = p2s.find(pit->second);
+            auto sit = p2s.find(pit->second.pfn);
             if (sit != p2s.end()) { prev_fd = g_awe_fd; prev_off = sit->second * 4096ull; }
         }
         ops[(size_t)i] = { base + i * 4096u, 4096u, g_awe_fd, slots[(size_t)i] * 4096ull, prev_fd, prev_off };
     }
-    if (tt_vm_awe_remap_locked(base, total_bytes, ops.data(), ops.size(), false) != 0)
+    if (tt_vm_awe_remap_locked(base, total_bytes, ops.data(), ops.size(), false, gens.data()) != 0)
         return ST_INVALID_ADDRESS;
     for (ULONG_PTR i = 0; i < num_pages; i++)
-        v2p[(uintptr_t)(base + i * 4096u)] = pfns[(size_t)i];
+        v2p[(uintptr_t)(base + i * 4096u)] = { pfns[(size_t)i], gens[(size_t)i] };
     return ST_SUCCESS;
 }
 
@@ -2345,7 +2369,7 @@ static WINAPI NTSTATUS tt_NtMapUserPhysicalPagesScatter(void *const *virtual_add
             uint64_t prev_off = 0;
             auto pit = v2p.find((uintptr_t)vas[(size_t)i]);
             if (pit != v2p.end()) {
-                auto sit = p2s.find(pit->second);
+                auto sit = p2s.find(pit->second.pfn);
                 if (sit != p2s.end()) { prev_fd = g_awe_fd; prev_off = sit->second * 4096ull; }
             }
             ops[(size_t)i] = { vas[(size_t)i], 4096u, -1, 0, prev_fd, prev_off };
@@ -2369,12 +2393,13 @@ static WINAPI NTSTATUS tt_NtMapUserPhysicalPagesScatter(void *const *virtual_add
     }
 
     std::vector<tt_awe_map_op> ops((size_t)num_pages);
+    std::vector<uint64_t> gens((size_t)num_pages, 0);
     for (ULONG_PTR i = 0; i < num_pages; i++) {
         int prev_fd = -1;
         uint64_t prev_off = 0;
         auto pit = v2p.find((uintptr_t)vas[(size_t)i]);
         if (pit != v2p.end()) {
-            auto sit = p2s.find(pit->second);
+            auto sit = p2s.find(pit->second.pfn);
             if (sit != p2s.end()) { prev_fd = g_awe_fd; prev_off = sit->second * 4096ull; }
         }
         ops[(size_t)i] = {
@@ -2384,10 +2409,10 @@ static WINAPI NTSTATUS tt_NtMapUserPhysicalPagesScatter(void *const *virtual_add
             prev_fd, prev_off
         };
     }
-    if (tt_vm_awe_remap_locked(nullptr, 0, ops.data(), ops.size(), false) != 0)
+    if (tt_vm_awe_remap_locked(nullptr, 0, ops.data(), ops.size(), false, gens.data()) != 0)
         return ST_INVALID_ADDRESS;
     for (ULONG_PTR i = 0; i < num_pages; i++) {
-        if (target_slots[(size_t)i].first) v2p[(uintptr_t)vas[(size_t)i]] = pfns[(size_t)i];
+        if (target_slots[(size_t)i].first) v2p[(uintptr_t)vas[(size_t)i]] = { pfns[(size_t)i], gens[(size_t)i] };
         else v2p.erase((uintptr_t)vas[(size_t)i]);
     }
     return ST_SUCCESS;
@@ -2406,7 +2431,7 @@ NTSTATUS tt_nt_awe_map(void *addr, ULONG_PTR num_pages, const ULONG_PTR *pfn_arr
 {
     return tt_NtMapUserPhysicalPages(addr, num_pages, pfn_array);
 }
-void tt_awe_on_virtual_free(void *base, size_t size)
+void tt_awe_on_virtual_free(void *base, size_t size, uint64_t gen)
 {
     if (!base || !size) return;
     uintptr_t lo = (uintptr_t)base;
@@ -2414,7 +2439,8 @@ void tt_awe_on_virtual_free(void *base, size_t size)
     tt::ScopedLock lk(g_awe_lock);
     auto &v2p = awe_va_to_pfn();
     for (auto it = v2p.begin(); it != v2p.end(); ) {
-        if (it->first >= lo && it->first < hi) it = v2p.erase(it);
+        if (it->first >= lo && it->first < hi && it->second.gen == gen)
+            it = v2p.erase(it);
         else ++it;
     }
 }
@@ -2487,9 +2513,11 @@ static WINAPI NTSTATUS tt_NtCreatePartition(HANDLE parent_h, HANDLE *out_handle,
             if (!mp) { tt_object_release(o); return ST_NO_MEMORY; }
             mp->id = g_next_part_id++;
             mp->name = obj_name;
+            mp->owner = o;
             o->u.custom.kind = PART_OBJ_KIND;
             o->u.custom.data = mp;
             o->u.custom.destroy = part_destroy;
+            o->u.custom.last_close = part_last_close;
             __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL); /* registry ref before handle publication */
             HANDLE h = tt_handle_alloc_access(o, granted);
             if (!h) { tt_object_release(o); tt_object_release(o); return ST_NO_MEMORY; }

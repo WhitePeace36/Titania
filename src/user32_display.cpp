@@ -850,13 +850,17 @@ static void dpi_init(void)
 {
     if (__builtin_expect(__atomic_load_n(&proc_dpi_manifest, __ATOMIC_ACQUIRE) == 2, 1)) return;
     if (!tt_thread_has_teb()) return;   /* the Wayland thread: reading the manifest touches the TEB (last error); a Windows thread does it */
+    tt_nosuspend_enter();
     int zero = 0;
     if (__atomic_compare_exchange_n(&proc_dpi_manifest, &zero, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         uint32_t m = manifest_dpi_ctx(), z = 0;
         if (m) __atomic_compare_exchange_n(&proc_dpi_ctx, &z, m, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
         __atomic_store_n(&proc_dpi_manifest, 2, __ATOMIC_RELEASE);
-    } else
+        tt_nosuspend_leave();
+    } else {
+        tt_nosuspend_leave();
         while (__atomic_load_n(&proc_dpi_manifest, __ATOMIC_ACQUIRE) != 2) sched_yield();
+    }
 }
 static uint32_t process_dpi_ctx(void)
 {
