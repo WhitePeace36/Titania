@@ -3731,3 +3731,16 @@ gen/gen_vulkan32.py       ^(vkinfo|vkclear|vkwsi|vk32_tagged_unions_505|wave_116
 src/opengl.cpp            ^(opengl|glu|wave_1160_vulkan_poe2_wsi)\b
 src/process_suspend.cpp   ^(process|threads|wave_1160_vulkan_poe2_wsi)\b
 src/process.cpp           ^(process|threads|wave_1160_vulkan_poe2_wsi)\b
+# wave_1163: P1/P2 core/print/icu/auth/web/msi/d3d stub burn-down & missing exports
+tests/wave_1163_p1_core_net_gfx_stubs.c ^wave_1163_p1_core_net_gfx_stubs\b
+src/ntdll_proc_rtl.cpp    ^(ntdll_wave2_529|wave_1163_p1_core_net_gfx_stubs)\b
+src/kernel32_console_vdm_ext.cpp ^(kernel32_console_vdm_552|wave_1163_p1_core_net_gfx_stubs)\b
+src/winspool_ext.cpp      ^(printing|wave_1163_p1_core_net_gfx_stubs)\b
+src/icu.cpp               ^(icu|wave_1163_p1_core_net_gfx_stubs)\b
+src/p2_security_ext.cpp   ^(wine_impl_sec_bt_snmp_474|wave_1163_p1_core_net_gfx_stubs)\b
+src/ole32_ext.cpp         ^(ole_wave1_573|stub_burn_476|wave_1163_p1_core_net_gfx_stubs)\b
+src/urlmon.cpp            ^(urlmon|stub_burn_476|wave_1163_p1_core_net_gfx_stubs)\b
+src/eat_grouped_sat.cpp   ^(eat_sparse_grouped_472|wave_1163_p1_core_net_gfx_stubs)\b
+src/msi_ext.cpp           ^(msi|wave_1163_p1_core_net_gfx_stubs)\b
+src/d3dcompiler.cpp       ^(d3dcompiler|d3dcompiler_dxbc|wave_1163_p1_core_net_gfx_stubs)\b
+src/d3d10.cpp             ^(d3d10|wave_1163_p1_core_net_gfx_stubs)\b

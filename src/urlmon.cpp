@@ -6940,8 +6940,26 @@ static WINAPI HRESULT tt_CoInternetCompareUrl(const WCHAR *pwzUrl1, const WCHAR 
 
 static WINAPI HRESULT tt_CoInternetGetProtocolFlags(const WCHAR *pwzUrl, DWORD *pdwFlags, DWORD dwReserved)
 {
-    (void)pwzUrl; (void)pdwFlags; (void)dwReserved;
-    return E_NOTIMPL;
+    if (!pwzUrl || !pdwFlags || dwReserved != 0) return E_INVALIDARG_;
+    if (!tt_mem_writable(pdwFlags, sizeof(DWORD))) return E_POINTER;
+    *pdwFlags = 0;
+    std::u16string raw;
+    if (!read_guest_wstr(pwzUrl, raw) || raw.empty()) return E_INVALIDARG_;
+
+    std::string scheme, host;
+    DWORD zone = URLZONE_INTERNET_;
+    parse_url_parts((const WCHAR *)raw.c_str(), &scheme, &host, &zone);
+    if (scheme.empty()) return INET_E_UNKNOWN_PROTOCOL_;
+
+    /* Standard built-in urlmon schemes return S_OK with their capability flags (0 for default IE pluggable protocols). */
+    if (scheme == "http" || scheme == "https" || scheme == "ftp" || scheme == "file" ||
+        scheme == "about" || scheme == "res" || scheme == "mk" || scheme == "its" ||
+        scheme == "mhtml" || scheme == "javascript" || scheme == "vbscript" ||
+        scheme == "mailto" || scheme == "data" || scheme == "blob" || scheme == "gopher") {
+        *pdwFlags = 0;
+        return S_OK;
+    }
+    return INET_E_UNKNOWN_PROTOCOL_;
 }
 
 static WINAPI HRESULT tt_CoInternetQueryInfo(const WCHAR *pwzUrl, DWORD QueryOptions, DWORD dwQueryFlags,

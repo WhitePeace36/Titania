@@ -40,7 +40,11 @@ NOT_WIN10 = {('ntdll', 'NtGetPlugPlayEvent'), ('ntdll', 'ZwGetPlugPlayEvent'),
              for op in ('Register', 'Deregister') for cs in ('A', 'UTF8', 'W')} | {('ddraw', n) for n in (
              'DDHAL32_VidMemAlloc', 'DDHAL32_VidMemFree', 'GetNextMipMap', 'HeapVidMemAllocAligned',
              'InternalLock', 'InternalUnlock', 'LateAllocateSurfaceMem', 'VidMemAlloc', 'VidMemAmountFree',
-             'VidMemFini', 'VidMemFree', 'VidMemInit', 'VidMemLargestFree')}
+             'VidMemFini', 'VidMemFree', 'VidMemInit', 'VidMemLargestFree')} | {
+             # Wine spec typos / Win9x-Vista ghosts absent from Win11 26100 (real winspool.drv exports *Devmode lowercase 'm')
+             ('winspool.drv', 'ConvertAnsiDevModeToUnicodeDevMode'),
+             ('winspool.drv', 'ConvertUnicodeDevModeToAnsiDevMode'),
+             ('d3d10', 'RevertToOldImplementation'), ('d3d10_1', 'RevertToOldImplementation')}
 # Windows 11 26100 itself returns a constant / ignores these functions' arguments (clr.dll 4.8.1, oracle matrix / pass 28 / Wave 814):
 # a body that does the same is the implementation, not a stub; the tests pin the answer.
 WIN_CONST = {('fusion', n) for n in ('CreateHistoryReader', 'GetHistoryFileDirectory', 'LookupHistoryAssembly',
@@ -48,7 +52,11 @@ WIN_CONST = {('fusion', n) for n in ('CreateHistoryReader', 'GetHistoryFileDirec
              ('gdi32', 'UpdateICMRegKeyA'), ('gdi32', 'UpdateICMRegKeyW'), ('dwmapi', 'DwmEnableComposition'),
              ('imm32', 'ImmReleaseContext'), ('combase', 'CLIPFORMAT_UserFree'), ('ole32', 'CLIPFORMAT_UserFree'),
              ('ole32', 'CoInitialize'), ('ole32', 'CoSetState'), ('wmvcore', 'WMCreateBackupRestorer'),
-             ('wmvcore', 'WMCreateBackupRestorerPrivate'), ('ddraw', 'DirectDrawEnumerateExW')}
+             ('wmvcore', 'WMCreateBackupRestorerPrivate'), ('ddraw', 'DirectDrawEnumerateExW'),
+             # Win11 26100 ntdll read-only RTL_MEMORY_STREAM IStream methods unconditionally return E_NOTIMPL
+             ('ntdll', 'RtlSetMemoryStreamSize'), ('ntdll', 'RtlCommitMemoryStream'),
+             ('ntdll', 'RtlRevertMemoryStream'), ('ntdll', 'RtlLockMemoryStreamRegion'),
+             ('ntdll', 'RtlUnlockMemoryStreamRegion')}
 spec_re = re.compile(r'^\s*(?:\d+|@)\s+(stdcall|cdecl|varargs|thiscall|extern|stub|fastcall|pascal)\s+((?:-\S+\s+)*)([\w$@?.]+)')
 
 

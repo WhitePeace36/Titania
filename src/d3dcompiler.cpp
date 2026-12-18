@@ -1804,13 +1804,40 @@ static WINAPI HRESULT tt_D3DDisassemble11Trace(const void *src, SIZE_T src_size,
     return new_blob(text.c_str(), text.size() + 1, out);
 }
 
-#define D3DC_VERSION(v) \
-    TT_EXPORTS("d3dcompiler_" #v, d3dc_##v, { "D3DCompile", (void *)tt_D3DCompile_v<v> }, { "D3DCompile2", (void *)tt_D3DCompile2_v<v> }, \
-               { "D3DPreprocess", (void *)tt_D3DPreprocess_v<v> }, { "D3DReflect", (void *)tt_D3DReflect_v<v> })
-D3DC_VERSION(46) D3DC_VERSION(47)
+static int g_d3dc_debug_mute = 0;
+
+static WINAPI BOOL tt_DebugSetMute(void)
+{
+    __atomic_store_n(&g_d3dc_debug_mute, 1, __ATOMIC_RELEASE);
+    return TRUE;
+}
+
+static WINAPI HRESULT tt_D3DReturnFailure1(HRESULT hr, DWORD line, const char *file)
+{
+    if (hr < 0 && !__atomic_load_n(&g_d3dc_debug_mute, __ATOMIC_ACQUIRE)) {
+        size_t flen = 0;
+        if (file && tt_safe_strnlen(file, 1, 256, &flen))
+            TT_TRACE("D3DReturnFailure1: hr=0x%08x at %.*s:%u\n", (unsigned)hr, (int)flen, file, (unsigned)line);
+        else
+            TT_TRACE("D3DReturnFailure1: hr=0x%08x at <d3dcompiler>:%u\n", (unsigned)hr, (unsigned)line);
+    }
+    return hr;
+}
+
+TT_EXPORTS("d3dcompiler_46", d3dc_46,
+    { "D3DCompile", (void *)tt_D3DCompile_v<46> },
+    { "D3DCompile2", (void *)tt_D3DCompile2_v<46> },
+    { "D3DPreprocess", (void *)tt_D3DPreprocess_v<46> },
+    { "D3DReflect", (void *)tt_D3DReflect_v<46> })
+TT_EXPORTS("d3dcompiler_47", d3dc_47,
+    { "D3DCompile", (void *)tt_D3DCompile_v<47> },
+    { "D3DCompile2", (void *)tt_D3DCompile2_v<47> },
+    { "D3DPreprocess", (void *)tt_D3DPreprocess_v<47> },
+    { "D3DReflect", (void *)tt_D3DReflect_v<47> })
 TT_EXPORTS("d3dcompiler", d3dc_common,
     TT_X(D3DCompileFromFile), TT_X(D3DCreateBlob), TT_X(D3DGetBlobPart), TT_X(D3DGetDebugInfo), TT_X(D3DGetInputSignatureBlob),
     TT_X(D3DGetOutputSignatureBlob), TT_X(D3DGetInputAndOutputSignatureBlob), TT_X(D3DStripShader), TT_X(D3DDisassemble), TT_X(D3DSetBlobPart),
     TT_X(D3DReadFileToBlob), TT_X(D3DWriteBlobToFile),
     TT_X(D3DCompressShaders), TT_X(D3DDecompressShaders), TT_X(D3DGetTraceInstructionOffsets),
-    TT_X(D3DDisassembleRegion), TT_X(D3DDisassemble10Effect), TT_X(D3DDisassemble11Trace))
+    TT_X(D3DDisassembleRegion), TT_X(D3DDisassemble10Effect), TT_X(D3DDisassemble11Trace),
+    TT_X(D3DReturnFailure1), TT_X(DebugSetMute))

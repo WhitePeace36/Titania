@@ -3312,8 +3312,27 @@ static WINAPI DWORD spl_WaitForPrinterChange(HANDLE h, DWORD flags)
 }
 static WINAPI DWORD spl_PrinterMessageBoxW(HANDLE h, DWORD err, HWND hwnd, LPWSTR text, LPWSTR caption, DWORD type)
 {
-    (void)h; (void)err; (void)hwnd; (void)text; (void)caption; (void)type;
-    return 1 /* IDOK */;
+    (void)err; (void)hwnd;
+    if (!tt_ws_is_valid_handle(h, nullptr, nullptr, nullptr)) return 0;
+    NTSTATUS st = 0;
+    if ((text && !tt_probe_read_range(text, sizeof(WCHAR), &st)) ||
+        (caption && !tt_probe_read_range(caption, sizeof(WCHAR), &st))) {
+        tt_set_last_error(ERR_INVALID_PARAM_);
+        return 0;
+    }
+    /* Return non-blocking default button matching MB_TYPEMASK / MB_DEFMASK so headless callers never stall. */
+    DWORD buttons = type & 0x0Fu;
+    DWORD def_idx = (type >> 8) & 0x0Fu;
+    switch (buttons) {
+    case 0: /* MB_OK */               return 1 /* IDOK */;
+    case 1: /* MB_OKCANCEL */         return def_idx == 1 ? 2 /* IDCANCEL */ : 1 /* IDOK */;
+    case 2: /* MB_ABORTRETRYIGNORE */ return def_idx == 1 ? 4 /* IDRETRY */ : (def_idx == 2 ? 5 /* IDIGNORE */ : 3 /* IDABORT */);
+    case 3: /* MB_YESNOCANCEL */      return def_idx == 1 ? 7 /* IDNO */ : (def_idx == 2 ? 2 /* IDCANCEL */ : 6 /* IDYES */);
+    case 4: /* MB_YESNO */            return def_idx == 1 ? 7 /* IDNO */ : 6 /* IDYES */;
+    case 5: /* MB_RETRYCANCEL */      return def_idx == 1 ? 2 /* IDCANCEL */ : 4 /* IDRETRY */;
+    case 6: /* MB_CANCELTRYCONTINUE */return def_idx == 1 ? 10 /* IDTRYAGAIN */ : (def_idx == 2 ? 11 /* IDCONTINUE */ : 2 /* IDCANCEL */);
+    default:                          return 1 /* IDOK */;
+    }
 }
 static WINAPI BOOL spl_AddPerMachineConnectionW(LPCWSTR server, LPCWSTR printer, LPCWSTR print_server, LPCWSTR provider)
 {
@@ -3565,9 +3584,16 @@ static WINAPI HANDLE spl_GetClientUserHandle(DWORD access)
     return key;
 }
 static WINAPI void *spl_DbgGetPointers(void) { return nullptr; }
+static DWORD g_spl_alloc_fail_count = 0;
 static WINAPI BOOL spl_SetAllocFailCount(HANDLE h, DWORD num_alloc, DWORD fail_count, DWORD flags, DWORD reserved)
 {
-    (void)h; (void)num_alloc; (void)fail_count; (void)flags; (void)reserved;
+    (void)num_alloc;
+    if (!tt_ws_is_valid_handle(h, nullptr, nullptr, nullptr)) return FALSE;
+    if (reserved != 0 || (flags & ~0x3u) != 0) {
+        tt_set_last_error(ERR_INVALID_PARAM_);
+        return FALSE;
+    }
+    __atomic_store_n(&g_spl_alloc_fail_count, fail_count, __ATOMIC_RELEASE);
     return TRUE;
 }
 #if TT_64
@@ -4560,6 +4586,7 @@ TT_EXPORTS("winspool.drv", winspool_ext,
     TT_X(RegisterForPrintAsyncNotifications), TT_X(ReportJobProcessingProgress),
     TT_X(ResetPrinterA), TT_X(ResetPrinterW),
     TT_X(SeekPrinter),
+    { "SetAllocFailCount", (void *)spl_SetAllocFailCount },
     TT_X(SetFormA), TT_X(SetFormW),
     TT_X(SetJobA), TT_X(SetJobNamedProperty), TT_X(SetJobW),
     TT_X(SetPortA), { "SetPortW", (void *)spl_SetPortW },

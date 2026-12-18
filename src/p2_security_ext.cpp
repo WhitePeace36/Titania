@@ -3677,9 +3677,15 @@ static WINAPI NTSTATUS tt_krb_SpUserModeInitialize(ULONG lsa_version, ULONG *pac
     return STATUS_SUCCESS_;
 }
 
+static std::atomic<DWORD> g_krb_last_domain_class{0};
+static std::atomic<uint32_t> g_krb_kdc_cb_count{0};
+
 static WINAPI NTSTATUS tt_KerbDomainChangeCallback(DWORD info_class)
 {
-    (void)info_class;
+    /* POLICY_NOTIFICATION_INFORMATION_CLASS: 1..12 */
+    if (info_class < 1u || info_class > 12u)
+        return STATUS_INVALID_PARAM_;
+    g_krb_last_domain_class.store(info_class, std::memory_order_release);
     return STATUS_SUCCESS_;
 }
 
@@ -3702,7 +3708,9 @@ static WINAPI BOOL tt_KerbIsInitialized(void)
 
 static WINAPI NTSTATUS tt_KerbKdcCallBack(void *ctx)
 {
-    (void)ctx;
+    if (ctx && !tt_mem_readable(ctx, sizeof(ULONG)))
+        return STATUS_INVALID_PARAM_;
+    g_krb_kdc_cb_count.fetch_add(1u, std::memory_order_acq_rel);
     return STATUS_SUCCESS_;
 }
 
@@ -3731,12 +3739,24 @@ static WINAPI NTSTATUS tt_Kerberos(void)
 static WCHAR g_ntlm_name_w[]    = { 'N','T','L','M',0 };
 static WCHAR g_ntlm_comment_w[] = { 'N','T','L','M',' ','S','e','c','u','r','i','t','y',' ','P','a','c','k','a','g','e',0 };
 
+static std::atomic<int> g_ntlm_initialized{0};
+static std::atomic<ULONG_PTR> g_ntlm_pkg_id{0};
+static std::mutex g_ntlm_session_mu;
+static std::unordered_set<uint64_t> g_ntlm_terminated_logons;
+
 static WINAPI NTSTATUS ntlm_SpInitialize(ULONG_PTR pkg_id, void *params, void *lsa_fns)
 {
-    (void)pkg_id; (void)params; (void)lsa_fns;
+    if (params && !tt_mem_readable(params, sizeof(ULONG))) return STATUS_INVALID_PARAM_;
+    if (lsa_fns && !tt_mem_readable(lsa_fns, sizeof(void *))) return STATUS_INVALID_PARAM_;
+    g_ntlm_pkg_id.store(pkg_id, std::memory_order_release);
+    g_ntlm_initialized.store(1, std::memory_order_release);
     return STATUS_SUCCESS_;
 }
-static WINAPI NTSTATUS ntlm_SpShutdown(void) { return STATUS_SUCCESS_; }
+static WINAPI NTSTATUS ntlm_SpShutdown(void)
+{
+    g_ntlm_initialized.store(0, std::memory_order_release);
+    return STATUS_SUCCESS_;
+}
 static WINAPI NTSTATUS ntlm_SpGetInfo(SECPKG_INFO_W_ *info)
 {
     if (!info || !tt_mem_writable(info, sizeof(*info))) return STATUS_INVALID_PARAM_;
@@ -3845,7 +3865,18 @@ static WINAPI NTSTATUS tt_LsaApCallPackageUntrusted(void *client_req, void *subm
     return tt_LsaApCallPackage(client_req, submit_buf, client_buf_base, submit_len, ret_buf, ret_len, proto_status);
 }
 
-static WINAPI void tt_LsaApLogonTerminated(void *logon_id) { (void)logon_id; }
+static WINAPI void tt_LsaApLogonTerminated(void *logon_id)
+{
+    if (!logon_id) return;
+    NTSTATUS pst = 0;
+    uint64_t luid = 0;
+    if (!tt_probe_read_range(logon_id, sizeof(luid), &pst)) return;
+    memcpy(&luid, logon_id, sizeof(luid));
+    std::lock_guard<std::mutex> lk(g_ntlm_session_mu);
+    if (g_ntlm_terminated_logons.size() >= 1024u)
+        g_ntlm_terminated_logons.clear();
+    g_ntlm_terminated_logons.insert(luid);
+}
 
 static WINAPI NTSTATUS tt_LsaApLogonUserEx2(void *client_req, ULONG logon_type, void *auth_info, void *client_base,
                                             ULONG auth_len, void **prof_buf, ULONG *prof_len, void *logon_id,
@@ -3878,8 +3909,27 @@ static WINAPI NTSTATUS tt_Msv1_0ExportSubAuthenticationRoutine(ULONG logon_level
 
 static WINAPI BOOL tt_Msv1_0SubAuthenticationPresent(ULONG sub_auth_pkg)
 {
-    (void)sub_auth_pkg;
-    return FALSE;
+    if (sub_auth_pkg > 255u) return FALSE;
+    typedef LONG (WINAPI *RegOpenKeyExW_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
+    typedef LONG (WINAPI *RegQueryValueExW_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
+    typedef LONG (WINAPI *RegCloseKey_t)(HANDLE);
+    static void *s_open, *s_query, *s_close;
+    auto pOpen  = (RegOpenKeyExW_t)tt_cached_builtin(&s_open, "advapi32", "RegOpenKeyExW");
+    auto pQuery = (RegQueryValueExW_t)tt_cached_builtin(&s_query, "advapi32", "RegQueryValueExW");
+    auto pClose = (RegCloseKey_t)tt_cached_builtin(&s_close, "advapi32", "RegCloseKey");
+    if (!pOpen || !pQuery || !pClose) return FALSE;
+    static const char16_t kPath[] = u"SYSTEM\\CurrentControlSet\\Control\\Lsa\\MSV1_0";
+    HANDLE hkey = nullptr;
+    if (pOpen((HANDLE)(uintptr_t)0x80000002u /* HKEY_LOCAL_MACHINE */, (const WCHAR *)kPath, 0, 0x20019u /* KEY_READ */, &hkey) != 0 || !hkey)
+        return FALSE;
+    char vname_a[16];
+    snprintf(vname_a, sizeof(vname_a), "Auth%lu", (unsigned long)sub_auth_pkg);
+    WCHAR vname_w[16] = {};
+    for (size_t i = 0; vname_a[i] && i < 15; i++) vname_w[i] = (WCHAR)(unsigned char)vname_a[i];
+    DWORD type = 0, cb = 0;
+    LONG rc = pQuery(hkey, vname_w, nullptr, &type, nullptr, &cb);
+    pClose(hkey);
+    return (rc == 0 && (type == 1u /* REG_SZ */ || type == 2u /* REG_EXPAND_SZ */) && cb > sizeof(WCHAR)) ? TRUE : FALSE;
 }
 
 static WINAPI ULONG tt_MsvGetLogonAttemptCount(void) { return 0; }
@@ -3911,7 +3961,19 @@ static WINAPI BOOL tt_MsvIsLocalhostAliases(const WCHAR *name)
 
 static WINAPI NTSTATUS tt_MsvSamLogoff(void *sam_handle, void *logon_info, void *user_sid)
 {
-    (void)sam_handle; (void)logon_info; (void)user_sid;
+    if (!sam_handle && !logon_info)
+        return STATUS_INVALID_PARAM_;
+    if (logon_info && !tt_mem_readable(logon_info, sizeof(ULONG)))
+        return STATUS_INVALID_PARAM_;
+    if (user_sid) {
+        BYTE hdr[8] = {};
+        NTSTATUS pst = 0;
+        if (!tt_probe_read_range(user_sid, sizeof(hdr), &pst))
+            return STATUS_INVALID_PARAM_;
+        memcpy(hdr, user_sid, sizeof(hdr));
+        if (hdr[0] != 1u || hdr[1] > 15u)
+            return STATUS_INVALID_PARAM_;
+    }
     return STATUS_SUCCESS_;
 }
 

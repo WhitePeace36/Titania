@@ -1678,9 +1678,13 @@ static WINAPI UINT tt_MsiProcessAdvertiseScriptA(const char *script_file, const 
     return ERROR_FILE_NOT_FOUND;
 }
 
+static ULONG64 g_msi_offline_context = 0;
+
 static WINAPI UINT tt_MsiSetOfflineContextW(ULONG64 flags)
 {
-    (void)flags;
+    /* MSI_OFFLINE_CONTEXT flags: 0 (online/clear) or valid low-word offline flags; reject undefined upper bits. */
+    if (flags & ~0x0000FFFFULL) return ERROR_INVALID_PARAMETER;
+    __atomic_store_n(&g_msi_offline_context, flags, __ATOMIC_RELEASE);
     return ERROR_SUCCESS;
 }
 

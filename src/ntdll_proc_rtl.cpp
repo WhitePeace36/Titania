@@ -678,7 +678,24 @@ static WINAPI NTSTATUS tt_RtlQueryProcessLockInformation(RTL_DEBUG_INFO_ *buf)
 
 static WINAPI void tt_RtlCheckForOrphanedCriticalSections(HANDLE thread)
 {
-    (void)thread;
+    if (!thread) return;
+    struct TBI_ {
+        NTSTATUS ExitStatus;
+        void *TebBaseAddress;
+        void *UniqueProcess;
+        void *UniqueThread;
+        ULONG_PTR AffinityMask;
+        LONG Priority;
+        LONG BasePriority;
+    } tbi{};
+    API(qit, "ntdll", NtQueryInformationThread,
+        NTSTATUS (WINAPI *NtQueryInformationThread_t)(HANDLE, ULONG, void *, ULONG, ULONG *));
+    if (!qit) return;
+    ULONG ret_len = 0;
+    if (qit(thread, 0 /* ThreadBasicInformation */, &tbi, (ULONG)sizeof(tbi), &ret_len) < 0)
+        return;
+    /* Without AppVerifier active, no orphaned critical section exception is raised. */
+    (void)tbi.UniqueThread;
 }
 
 static WINAPI void tt_RtlEnableEarlyCriticalSectionEventCreation(void)

@@ -3932,7 +3932,48 @@ static WINAPI HRESULT tt_SHAddSubscribeFavorite(HWND hwnd, const WCHAR *url, con
 
 static WINAPI BOOL tt_DllRegisterWindowClasses(const void *init)
 {
-    (void)init;
+    if (init) {
+        DWORD sz = 0;
+        NTSTATUS pst = 0;
+        if (!tt_probe_read_range(init, sizeof(sz), &pst)) {
+            tt_set_last_error(87u /* ERROR_INVALID_PARAMETER */);
+            return FALSE;
+        }
+        memcpy(&sz, init, sizeof(sz));
+        if (sz != 0 && sz < sizeof(DWORD)) {
+            tt_set_last_error(87u /* ERROR_INVALID_PARAMETER */);
+            return FALSE;
+        }
+    }
+    struct WndClassW_ {
+        UINT style;
+        void *lpfnWndProc;
+        int cbClsExtra;
+        int cbWndExtra;
+        HMODULE hInstance;
+        HANDLE hIcon;
+        HANDLE hCursor;
+        HANDLE hbrBackground;
+        const WCHAR *lpszMenuName;
+        const WCHAR *lpszClassName;
+    };
+    auto get_ci = SAT_API("user32", GetClassInfoW, BOOL, HMODULE, const WCHAR *, WndClassW_ *);
+    auto reg_cl = SAT_API("user32", RegisterClassW, WORD, const WndClassW_ *);
+    auto def_wp = SAT_API("user32", DefWindowProcW, LRESULT, HWND, UINT, WPARAM, LPARAM);
+    if (reg_cl && def_wp) {
+        static const char16_t kEmbed[] = u"Shell Embedding";
+        static const char16_t kDocObj[] = u"Shell DocObject View";
+        static const WCHAR *const kClasses[] = { (const WCHAR *)kEmbed, (const WCHAR *)kDocObj };
+        for (const WCHAR *cls : kClasses) {
+            WndClassW_ existing{};
+            if (get_ci && get_ci(nullptr, cls, &existing)) continue;
+            WndClassW_ wc{};
+            wc.style = 0x4008u /* CS_GLOBALCLASS | CS_DBLCLKS */;
+            wc.lpfnWndProc = (void *)def_wp;
+            wc.lpszClassName = cls;
+            reg_cl(&wc);
+        }
+    }
     return TRUE;
 }
 

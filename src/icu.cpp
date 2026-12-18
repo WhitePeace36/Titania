@@ -974,6 +974,336 @@ static CDECL int32_t tt_utrace_format(char *outBuf, int32_t capacity, int32_t in
     return r;
 }
 
+/* ------------------------------------------------------------------ Win11 ICU sort & grouping extensions */
+constexpr DWORD ICU_ERR_INVALID_HANDLE_     = 6u;
+constexpr DWORD ICU_ERR_OUTOFMEMORY_        = 14u;
+constexpr DWORD ICU_ERR_INVALID_PARAMETER_  = 87u;
+constexpr DWORD ICU_ERR_INSUFFICIENT_BUF_   = 122u;
+constexpr DWORD ICU_ERR_NOACCESS_           = 998u;
+constexpr uint32_t ICU_SORT_HANDLE_TAG_     = 0x53490000u; /* 'SI' */
+constexpr uint32_t ICU_GROUP_HANDLE_TAG_    = 0x47490000u; /* 'GI' */
+constexpr size_t ICU_MAX_HANDLES_           = 1024u;
+
+struct IcuSortSlot {
+    HANDLE handle = nullptr;
+    UCollator *coll = nullptr;
+    DWORD flags = 0;
+    uint16_t gen = 0;
+    bool in_use = false;
+};
+
+struct IcuGroupSlot {
+    HANDLE handle = nullptr;
+    std::string locale;
+    uint16_t gen = 0;
+    bool in_use = false;
+};
+
+pthread_mutex_t g_icu_ext_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<IcuSortSlot> g_icu_sort_slots;
+std::vector<IcuGroupSlot> g_icu_group_slots;
+
+static bool read_icu_locale_arg(const WCHAR *wloc, std::string &out_ascii, DWORD *err_out)
+{
+    out_ascii.clear();
+    if (!wloc) return true;
+    size_t n = 0;
+    if (!tt_safe_wcsnlen(wloc, 128, &n) || n >= 128) {
+        if (err_out) *err_out = ICU_ERR_NOACCESS_;
+        return false;
+    }
+    out_ascii.reserve(n);
+    for (size_t i = 0; i < n; i++) {
+        WCHAR ch = wloc[i];
+        if (ch > 0x7Fu) {
+            if (err_out) *err_out = ICU_ERR_INVALID_PARAMETER_;
+            return false;
+        }
+        char c = (char)ch;
+        if (c == '-') c = '_';
+        out_ascii.push_back(c);
+    }
+    return true;
+}
+
+static WINAPI HANDLE icu_SortGetHandle(const WCHAR *lpLocaleName, DWORD dwFlags, void *lpSortVersion)
+{
+    std::string loc;
+    DWORD err = 0;
+    if (!read_icu_locale_arg(lpLocaleName, loc, &err)) {
+        tt_set_last_error(err);
+        return nullptr;
+    }
+    if (lpSortVersion) {
+        NTSTATUS pst = 0;
+        if (!tt_probe_read_range(lpSortVersion, sizeof(DWORD), &pst)) {
+            tt_set_last_error(ICU_ERR_NOACCESS_);
+            return nullptr;
+        }
+    }
+    UErrorCode status = U_ZERO_ERROR;
+    UCollator *coll = ucol_open(loc.empty() ? "" : loc.c_str(), &status);
+    if (U_FAILURE(status) || !coll) {
+        tt_set_last_error(ICU_ERR_INVALID_PARAMETER_);
+        return nullptr;
+    }
+    if (dwFlags & 0x00000001u /* NORM_IGNORECASE */)
+        ucol_setStrength(coll, UCOL_SECONDARY);
+
+    pthread_mutex_lock(&g_icu_ext_lock);
+    size_t idx = 0;
+    while (idx < g_icu_sort_slots.size() && g_icu_sort_slots[idx].in_use) idx++;
+    if (idx >= ICU_MAX_HANDLES_) {
+        pthread_mutex_unlock(&g_icu_ext_lock);
+        ucol_close(coll);
+        tt_set_last_error(ICU_ERR_OUTOFMEMORY_);
+        return nullptr;
+    }
+    if (idx == g_icu_sort_slots.size()) g_icu_sort_slots.push_back({});
+    IcuSortSlot &s = g_icu_sort_slots[idx];
+    s.gen = (uint16_t)((s.gen + 1u) & 0x0Fu);
+    if (s.gen == 0) s.gen = 1;
+    uint32_t raw = ICU_SORT_HANDLE_TAG_ | (((uint32_t)s.gen & 0x0Fu) << 12) | (uint32_t)(idx & 0x0FFFu);
+    s.handle = (HANDLE)(uintptr_t)raw;
+    s.coll = coll;
+    s.flags = dwFlags;
+    s.in_use = true;
+    HANDLE h = s.handle;
+    pthread_mutex_unlock(&g_icu_ext_lock);
+    return h;
+}
+
+static WINAPI BOOL icu_SortCloseHandle(HANDLE hSortHandle)
+{
+    uintptr_t raw = (uintptr_t)hSortHandle;
+    if (!raw || raw > 0xFFFFFFFFu || ((uint32_t)raw & 0xFFFF0000u) != ICU_SORT_HANDLE_TAG_) {
+        tt_set_last_error(ICU_ERR_INVALID_HANDLE_);
+        return FALSE;
+    }
+    size_t idx = (size_t)((uint32_t)raw & 0x0FFFu);
+    UCollator *coll = nullptr;
+    pthread_mutex_lock(&g_icu_ext_lock);
+    if (idx >= g_icu_sort_slots.size() || !g_icu_sort_slots[idx].in_use || g_icu_sort_slots[idx].handle != hSortHandle) {
+        pthread_mutex_unlock(&g_icu_ext_lock);
+        tt_set_last_error(ICU_ERR_INVALID_HANDLE_);
+        return FALSE;
+    }
+    coll = g_icu_sort_slots[idx].coll;
+    g_icu_sort_slots[idx].in_use = false;
+    g_icu_sort_slots[idx].handle = nullptr;
+    g_icu_sort_slots[idx].coll = nullptr;
+    pthread_mutex_unlock(&g_icu_ext_lock);
+    if (coll) ucol_close(coll);
+    return TRUE;
+}
+
+static WINAPI int icu_SortGetSearchKey(HANDLE hSortHandle, DWORD dwFlags, const WCHAR *lpSrcStr, int cchSrc,
+                                       BYTE *lpDestStr, int cchDest)
+{
+    if (!lpSrcStr || cchSrc < -1 || cchDest < 0 || (cchDest > 0 && !lpDestStr)) {
+        tt_set_last_error(ICU_ERR_INVALID_PARAMETER_);
+        return 0;
+    }
+    size_t src_len = 0;
+    if (cchSrc == -1) {
+        if (!tt_safe_wcsnlen(lpSrcStr, 65536, &src_len)) {
+            tt_set_last_error(ICU_ERR_NOACCESS_);
+            return 0;
+        }
+    } else {
+        if (cchSrc > 16 * 1024 * 1024) {
+            tt_set_last_error(ICU_ERR_INVALID_PARAMETER_);
+            return 0;
+        }
+        src_len = (size_t)cchSrc;
+        size_t src_bytes = 0;
+        NTSTATUS pst = 0;
+        if (src_len > 0 && (!tt::checked_mul(src_len, sizeof(WCHAR), &src_bytes) ||
+                            !tt_probe_read_range(lpSrcStr, src_bytes, &pst))) {
+            tt_set_last_error(ICU_ERR_NOACCESS_);
+            return 0;
+        }
+    }
+    if (cchDest > 0) {
+        NTSTATUS pst = 0;
+        if (!tt_probe_write_range(lpDestStr, (size_t)cchDest, &pst)) {
+            tt_set_last_error(ICU_ERR_NOACCESS_);
+            return 0;
+        }
+    }
+
+    uintptr_t raw = (uintptr_t)hSortHandle;
+    if (!raw || raw > 0xFFFFFFFFu || ((uint32_t)raw & 0xFFFF0000u) != ICU_SORT_HANDLE_TAG_) {
+        tt_set_last_error(ICU_ERR_INVALID_HANDLE_);
+        return 0;
+    }
+    size_t idx = (size_t)((uint32_t)raw & 0x0FFFu);
+    std::vector<UChar> src_copy(src_len);
+    if (src_len > 0) memcpy(src_copy.data(), lpSrcStr, src_len * sizeof(UChar));
+
+    pthread_mutex_lock(&g_icu_ext_lock);
+    if (idx >= g_icu_sort_slots.size() || !g_icu_sort_slots[idx].in_use ||
+        g_icu_sort_slots[idx].handle != hSortHandle || !g_icu_sort_slots[idx].coll) {
+        pthread_mutex_unlock(&g_icu_ext_lock);
+        tt_set_last_error(ICU_ERR_INVALID_HANDLE_);
+        return 0;
+    }
+    UCollator *coll = g_icu_sort_slots[idx].coll;
+    UColAttributeValue prev_strength = ucol_getStrength(coll);
+    if (dwFlags & 0x00000001u /* NORM_IGNORECASE */)
+        ucol_setStrength(coll, UCOL_SECONDARY);
+    const UChar *src_ptr = src_copy.empty() ? (const UChar *)u"" : src_copy.data();
+    int32_t needed = ucol_getSortKey(coll, src_ptr, (int32_t)src_len, nullptr, 0);
+    std::vector<uint8_t> tmp;
+    if (needed > 0 && cchDest > 0 && needed <= cchDest) {
+        tmp.resize((size_t)needed);
+        needed = ucol_getSortKey(coll, src_ptr, (int32_t)src_len, tmp.data(), needed);
+    }
+    if (dwFlags & 0x00000001u)
+        ucol_setStrength(coll, prev_strength);
+    pthread_mutex_unlock(&g_icu_ext_lock);
+
+    if (needed <= 0) {
+        tt_set_last_error(ICU_ERR_INVALID_PARAMETER_);
+        return 0;
+    }
+    if (cchDest == 0) return (int)needed;
+    if (needed > cchDest) {
+        tt_set_last_error(ICU_ERR_INSUFFICIENT_BUF_);
+        return 0;
+    }
+    memcpy(lpDestStr, tmp.data(), (size_t)needed);
+    return (int)needed;
+}
+
+static WINAPI HANDLE icu_GetDefaultICUGroupingLetters(const WCHAR *lpLocaleName)
+{
+    std::string loc;
+    DWORD err = 0;
+    if (!read_icu_locale_arg(lpLocaleName, loc, &err)) {
+        tt_set_last_error(err);
+        return nullptr;
+    }
+    if (loc.empty()) loc = "en_US";
+
+    pthread_mutex_lock(&g_icu_ext_lock);
+    size_t idx = 0;
+    while (idx < g_icu_group_slots.size() && g_icu_group_slots[idx].in_use) idx++;
+    if (idx >= ICU_MAX_HANDLES_) {
+        pthread_mutex_unlock(&g_icu_ext_lock);
+        tt_set_last_error(ICU_ERR_OUTOFMEMORY_);
+        return nullptr;
+    }
+    if (idx == g_icu_group_slots.size()) g_icu_group_slots.push_back({});
+    IcuGroupSlot &s = g_icu_group_slots[idx];
+    s.gen = (uint16_t)((s.gen + 1u) & 0x0Fu);
+    if (s.gen == 0) s.gen = 1;
+    uint32_t raw = ICU_GROUP_HANDLE_TAG_ | (((uint32_t)s.gen & 0x0Fu) << 12) | (uint32_t)(idx & 0x0FFFu);
+    s.handle = (HANDLE)(uintptr_t)raw;
+    s.locale = std::move(loc);
+    s.in_use = true;
+    HANDLE h = s.handle;
+    pthread_mutex_unlock(&g_icu_ext_lock);
+    return h;
+}
+
+static WINAPI BOOL icu_CloseDefaultICUGroupingLetters(HANDLE hGrouping)
+{
+    uintptr_t raw = (uintptr_t)hGrouping;
+    if (!raw || raw > 0xFFFFFFFFu || ((uint32_t)raw & 0xFFFF0000u) != ICU_GROUP_HANDLE_TAG_) {
+        tt_set_last_error(ICU_ERR_INVALID_HANDLE_);
+        return FALSE;
+    }
+    size_t idx = (size_t)((uint32_t)raw & 0x0FFFu);
+    pthread_mutex_lock(&g_icu_ext_lock);
+    if (idx >= g_icu_group_slots.size() || !g_icu_group_slots[idx].in_use || g_icu_group_slots[idx].handle != hGrouping) {
+        pthread_mutex_unlock(&g_icu_ext_lock);
+        tt_set_last_error(ICU_ERR_INVALID_HANDLE_);
+        return FALSE;
+    }
+    g_icu_group_slots[idx].in_use = false;
+    g_icu_group_slots[idx].handle = nullptr;
+    g_icu_group_slots[idx].locale.clear();
+    pthread_mutex_unlock(&g_icu_ext_lock);
+    return TRUE;
+}
+
+static WINAPI int icu_GetICUGroupingLetter(HANDLE hGrouping, const WCHAR *lpSrcStr, int cchSrc, WCHAR *lpDestStr, int cchDest)
+{
+    if (!lpSrcStr || cchSrc < -1 || cchDest < 0 || (cchDest > 0 && !lpDestStr)) {
+        tt_set_last_error(ICU_ERR_INVALID_PARAMETER_);
+        return 0;
+    }
+    size_t src_len = 0;
+    if (cchSrc == -1) {
+        if (!tt_safe_wcsnlen(lpSrcStr, 4096, &src_len)) {
+            tt_set_last_error(ICU_ERR_NOACCESS_);
+            return 0;
+        }
+    } else {
+        src_len = (size_t)cchSrc;
+        size_t src_bytes = 0;
+        NTSTATUS pst = 0;
+        if (src_len > 0 && (!tt::checked_mul(src_len, sizeof(WCHAR), &src_bytes) ||
+                            !tt_probe_read_range(lpSrcStr, src_bytes, &pst))) {
+            tt_set_last_error(ICU_ERR_NOACCESS_);
+            return 0;
+        }
+    }
+    if (cchDest > 0) {
+        size_t cb = 0;
+        NTSTATUS pst = 0;
+        if (!tt::checked_mul((size_t)cchDest, sizeof(WCHAR), &cb) || !tt_probe_write_range(lpDestStr, cb, &pst)) {
+            tt_set_last_error(ICU_ERR_NOACCESS_);
+            return 0;
+        }
+    }
+
+    uintptr_t raw = (uintptr_t)hGrouping;
+    if (!raw || raw > 0xFFFFFFFFu || ((uint32_t)raw & 0xFFFF0000u) != ICU_GROUP_HANDLE_TAG_) {
+        tt_set_last_error(ICU_ERR_INVALID_HANDLE_);
+        return 0;
+    }
+    size_t idx = (size_t)((uint32_t)raw & 0x0FFFu);
+    pthread_mutex_lock(&g_icu_ext_lock);
+    bool valid = idx < g_icu_group_slots.size() && g_icu_group_slots[idx].in_use && g_icu_group_slots[idx].handle == hGrouping;
+    pthread_mutex_unlock(&g_icu_ext_lock);
+    if (!valid) {
+        tt_set_last_error(ICU_ERR_INVALID_HANDLE_);
+        return 0;
+    }
+
+    WCHAR bucket = (WCHAR)'#';
+    if (src_len > 0) {
+        UChar32 cp = (UChar32)lpSrcStr[0];
+        if (src_len >= 2 && (cp & 0xFC00u) == 0xD800u && (lpSrcStr[1] & 0xFC00u) == 0xDC00u)
+            cp = 0x10000 + (((cp - 0xD800) << 10) | (lpSrcStr[1] - 0xDC00));
+        UErrorCode st = U_ZERO_ERROR;
+        const UNormalizer2 *nfd = unorm2_getNFDInstance(&st);
+        if (U_SUCCESS(st) && nfd) {
+            UChar decomp[16] = {};
+            int32_t dlen = unorm2_getDecomposition(nfd, cp, decomp, 16, &st);
+            if (U_SUCCESS(st) && dlen > 0) cp = (UChar32)decomp[0];
+        }
+        if (u_isalpha(cp)) {
+            UChar32 up = u_toupper(cp);
+            bucket = (up <= 0xFFFF) ? (WCHAR)up : (WCHAR)'&';
+        } else if (u_isdigit(cp)) {
+            bucket = (WCHAR)'#';
+        } else {
+            bucket = (WCHAR)'&';
+        }
+    }
+    if (cchDest == 0) return 2; /* 1 WCHAR + NUL */
+    if (cchDest < 2) {
+        tt_set_last_error(ICU_ERR_INSUFFICIENT_BUF_);
+        return 0;
+    }
+    lpDestStr[0] = bucket;
+    lpDestStr[1] = 0;
+    return 2;
+}
+
 } /* anonymous namespace */
 
 #define ICU_FN(n) { #n, (void *)&icu_thunk<&n>::call },
@@ -998,7 +1328,13 @@ TT_EXPORTS("icu", icu_extra,
     TT_X(ubrk_safeClone), TT_X(ucnv_safeClone), TT_X(ucol_safeClone),
     TT_X(u_formatMessage), TT_X(u_formatMessageWithError),
     TT_X(u_parseMessage), TT_X(u_parseMessageWithError),
-    TT_X(umsg_format), TT_X(umsg_parse), TT_X(utrace_format))
+    TT_X(umsg_format), TT_X(umsg_parse), TT_X(utrace_format),
+    { "SortGetHandle", (void *)icu_SortGetHandle },
+    { "SortCloseHandle", (void *)icu_SortCloseHandle },
+    { "SortGetSearchKey", (void *)icu_SortGetSearchKey },
+    { "GetDefaultICUGroupingLetters", (void *)icu_GetDefaultICUGroupingLetters },
+    { "GetICUGroupingLetter", (void *)icu_GetICUGroupingLetter },
+    { "CloseDefaultICUGroupingLetters", (void *)icu_CloseDefaultICUGroupingLetters })
 
 TT_EXPORTS("icuuc", icuuc_extra,
     TT_X(UCNV_FROM_U_CALLBACK_ESCAPE), TT_X(UCNV_FROM_U_CALLBACK_SKIP),

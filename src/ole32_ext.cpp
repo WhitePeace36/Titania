@@ -5928,9 +5928,13 @@ static WINAPI HRESULT tt_CoTryGetInterceptorForAppModelVirtualization(const GUID
 {
     return tt_CoGetInterceptor(iidIntercepted, punkOuter, iid, ppv);
 }
-static WINAPI HRESULT tt_CoInstall(IBindCtx *, DWORD, void *pClassSpec, void *, WCHAR *)
+static WINAPI HRESULT tt_ole32_CoInstall(IBindCtx *pbc, DWORD dwFlags, void *pClassSpec, void *pQuery, WCHAR *pszCodeBase)
 {
-    return pClassSpec ? E_NOTIMPL : E_INVALIDARG;
+    typedef HRESULT (WINAPI *CoInstall_t)(IBindCtx *, DWORD, void *, void *, WCHAR *);
+    static void *s_coinstall;
+    auto fn = (CoInstall_t)tt_cached_builtin(&s_coinstall, "urlmon", "CoInstall");
+    if (fn) return fn(pbc, dwFlags, pClassSpec, pQuery, pszCodeBase);
+    return pClassSpec ? (HRESULT)0x80040154 /* REGDB_E_CLASSNOTREG */ : E_INVALIDARG;
 }
 class StdProgressIndicatorObj final : public tt::IUnknown {
     LONG refs_ = 1;
@@ -6072,6 +6076,6 @@ TT_EXPORTS("ole32", ole32_ext,
     TT_X(CoSetMessageDispatcher), TT_X(CoHandlePriorityEventsFromMessagePump),
     TT_X(IsRoInitializeASTAAllowedInDesktop), TT_X(CoCheckElevationEnabled), TT_X(CoAicGetTokenForCOM),
     TT_X(CoGetInterceptor), TT_X(CoGetInterceptorForOle32), TT_X(CoGetInterceptorFromTypeInfo),
-    TT_X(CoTryGetInterceptorForAppModelVirtualization), TT_X(CoInstall), TT_X(CreateStdProgressIndicator),
+    TT_X(CoTryGetInterceptorForAppModelVirtualization), { "CoInstall", (void *)tt_ole32_CoInstall }, TT_X(CreateStdProgressIndicator),
     TT_X(CheckInitDde), TT_X(DdeBindToObject), TT_X(DeletePatternAndExtensionTables),
     TT_X(DragDropSetFDT), TT_X(FindExt), TT_X(SetOleautModule), TT_X(SetWOWThunkGlobalPtr))

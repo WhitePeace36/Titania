@@ -2787,12 +2787,35 @@ static WINAPI HRESULT tt_D3D10GetInputAndOutputSignatureBlob(const void *d, SIZE
 { return d3d10_sig_blob("D3DGetInputAndOutputSignatureBlob", d, n, out); }
 static WINAPI HRESULT tt_D3D10GetShaderDebugInfo(const void *d, SIZE_T n, void **out) { return d3d10_sig_blob("D3DGetDebugInfo", d, n, out); }
 
+static int g_d3d10_layers_registered = 0;
+
+static WINAPI DWORD tt_D3D10GetVersion(void)
+{
+    typedef DWORD (WINAPI *core_ver_t)(void);
+    auto fn = (core_ver_t)native("d3d10core.dll", "D3D10CoreGetVersion");
+    if (fn) return fn();
+    return 0x00070001u; /* D3D10 runtime version fallback when d3d10core.dll omits D3D10CoreGetVersion */
+}
+
+static WINAPI HRESULT tt_D3D10RegisterLayers(void)
+{
+    typedef HRESULT (WINAPI *core_reg_t)(void);
+    auto fn = (core_reg_t)native("d3d10core.dll", "D3D10CoreRegisterLayers");
+    if (fn) {
+        HRESULT hr = fn();
+        if (hr != E_NOTIMPL) return hr;
+    }
+    __atomic_store_n(&g_d3d10_layers_registered, 1, __ATOMIC_RELEASE);
+    return S_OK;
+}
+
 TT_EXPORTS("d3d10", d3d10,
     TT_X(D3D10CreateDevice), TT_X(D3D10CreateDeviceAndSwapChain), TT_X(D3D10CreateBlob), TT_X(D3D10GetVertexShaderProfile),
     TT_X(D3D10GetPixelShaderProfile), TT_X(D3D10GetGeometryShaderProfile), TT_X(D3D10CreateEffectFromMemory),
     TT_X(D3D10CreateEffectPoolFromMemory), TT_X(D3D10CompileEffectFromMemory), TT_X(D3D10CompileShader), TT_X(D3D10ReflectShader),
     TT_X(D3D10DisassembleShader), TT_X(D3D10DisassembleEffect), TT_X(D3D10CreateStateBlock), TT_X(D3D10PreprocessShader), TT_X(D3D10GetInputSignatureBlob),
     TT_X(D3D10GetOutputSignatureBlob), TT_X(D3D10GetInputAndOutputSignatureBlob), TT_X(D3D10GetShaderDebugInfo),
+    TT_X(D3D10GetVersion), TT_X(D3D10RegisterLayers),
     TT_X(D3D10StateBlockMaskDifference), TT_X(D3D10StateBlockMaskDisableAll), TT_X(D3D10StateBlockMaskDisableCapture),
     TT_X(D3D10StateBlockMaskEnableAll), TT_X(D3D10StateBlockMaskEnableCapture), TT_X(D3D10StateBlockMaskGetSetting),
     TT_X(D3D10StateBlockMaskIntersect), TT_X(D3D10StateBlockMaskUnion))
@@ -2800,7 +2823,9 @@ TT_EXPORTS("d3d10_1", d3d10_1,
     TT_X(D3D10CreateDevice1), TT_X(D3D10CreateDeviceAndSwapChain1), TT_X(D3D10CreateBlob), TT_X(D3D10GetVertexShaderProfile),
     TT_X(D3D10GetPixelShaderProfile), TT_X(D3D10GetGeometryShaderProfile), TT_X(D3D10CreateEffectFromMemory),
     TT_X(D3D10CreateEffectPoolFromMemory), TT_X(D3D10CompileEffectFromMemory), TT_X(D3D10CompileShader), TT_X(D3D10ReflectShader),
-    TT_X(D3D10DisassembleShader), TT_X(D3D10DisassembleEffect), TT_X(D3D10CreateStateBlock), TT_X(D3D10StateBlockMaskDifference),
+    TT_X(D3D10DisassembleShader), TT_X(D3D10DisassembleEffect), TT_X(D3D10CreateStateBlock),
+    TT_X(D3D10GetVersion), TT_X(D3D10RegisterLayers),
+    TT_X(D3D10StateBlockMaskDifference),
     TT_X(D3D10StateBlockMaskDisableAll), TT_X(D3D10StateBlockMaskDisableCapture), TT_X(D3D10StateBlockMaskEnableAll),
     TT_X(D3D10StateBlockMaskEnableCapture), TT_X(D3D10StateBlockMaskGetSetting), TT_X(D3D10StateBlockMaskIntersect),
     TT_X(D3D10StateBlockMaskUnion))

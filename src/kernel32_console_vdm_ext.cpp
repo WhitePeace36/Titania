@@ -1588,10 +1588,23 @@ static WINAPI void tt_BasepFreeActivationContextActivationBlock(void *Activation
 /* 55. BasepFreeAppCompatData (i386 @12) */
 static WINAPI BOOL tt_BasepFreeAppCompatData(void *pAppCompatData, void *pSxsData, void *pContext)
 {
-    (void)pAppCompatData;
-    (void)pSxsData;
-    (void)pContext;
-    return TRUE;
+    SaveLastError save_le;
+    static void *s_nt_free_vm;
+    typedef NTSTATUS (WINAPI *NtFreeVirtualMemory_t)(HANDLE, void **, SIZE_T *, ULONG);
+    auto pFreeVm = builtin_fn<NtFreeVirtualMemory_t>(&s_nt_free_vm, "ntdll", "NtFreeVirtualMemory");
+    BOOL ok = TRUE;
+    auto free_region = [&](void *p) {
+        if (!p) return;
+        if (!pFreeVm) { ok = FALSE; return; }
+        void *base = p;
+        SIZE_T sz = 0;
+        if (pFreeVm((HANDLE)(LONG_PTR)-1, &base, &sz, 0x8000u /* MEM_RELEASE */) < 0)
+            ok = FALSE;
+    };
+    free_region(pAppCompatData);
+    free_region(pSxsData);
+    free_region(pContext);
+    return ok;
 }
 
 /* 56. BasepMapModuleHandle (i386 @8) */
