@@ -1271,8 +1271,14 @@ static WINAPI NTSTATUS tt_NtCreateDirectoryObjectEx(HANDLE *out, ACCESS_MASK acc
                                                     HANDLE shadow_dir, ULONG flags)
 {
     NTSTATUS pst = 0;
+    if (!TT_64 && out) {
+        /* Win11 26100 WoW64 writes zeroed out-handle whenever out != NULL even on flags error. */
+        if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+        HANDLE zero = NULL;
+        memcpy(out, &zero, sizeof zero);
+    }
+    if (flags & ~0x1u /* OBJECT_DIRECTORY_IS_ISOLATED */) return (NTSTATUS)0xC00000F3u; /* STATUS_INVALID_PARAMETER_5 */
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
-    if (flags & ~0x1u /* OBJECT_DIRECTORY_IS_ISOLATED */) return ST_INVALID_PARAMETER;
     if (shadow_dir) {
         tt::Ref sr;
         if (NTSTATUS hst = typed(shadow_dir, TT_OBJ_CUSTOM, sr)) return hst;
@@ -1396,6 +1402,8 @@ static WINAPI NTSTATUS tt_NtOpenDirectoryObject(HANDLE *out, ACCESS_MASK access,
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+    HANDLE zero = NULL;
+    memcpy(out, &zero, sizeof zero);   /* Win11 26100 zeroes *out on entry */
     OA oa_copy = {};
     int dir = DIR_ROOT;
     bool reopen_root = false;
@@ -1554,6 +1562,8 @@ static WINAPI NTSTATUS tt_NtOpenSymbolicLinkObject(HANDLE *out, ACCESS_MASK acce
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+    HANDLE zero = NULL;
+    memcpy(out, &zero, sizeof zero);   /* Win11 26100 zeroes *out on entry */
     OA oa_copy = {};
     std::u16string target;
     int dyn_link_id = -1;
@@ -2001,8 +2011,14 @@ static NTSTATUS nt_create_timer2_impl(HANDLE *out, void *reserved1, const OA *oa
 {
     KeepLastError keep;
     NTSTATUS pst = 0;
+    if (!TT_64 && out) {
+        /* Win11 26100 WoW64 writes zeroed out-handle whenever out != NULL even on Reserved1 error. */
+        if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+        HANDLE zero = NULL;
+        memcpy(out, &zero, sizeof zero);
+    }
+    if (reserved1 != NULL) return (NTSTATUS)0xC00000F0u; /* STATUS_INVALID_PARAMETER_2 */
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
-    if (reserved1 != NULL) return ST_INVALID_PARAMETER;
     /* Valid EX_TIMER_* attributes on Windows 10: EX_TIMER_NOTIFICATION (0x80000000: set = manual-reset,
      * clear = synchronization/auto-reset), EX_TIMER_HIGH_RESOLUTION (0x4), EX_TIMER_NO_WAKE (0x8);
      * HIGH_RESOLUTION and NO_WAKE are mutually exclusive. */
@@ -2316,6 +2332,8 @@ static WINAPI NTSTATUS tt_NtCreateKeyedEvent(HANDLE *out, ACCESS_MASK access, co
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+    HANDLE zero = NULL;
+    memcpy(out, &zero, sizeof zero);   /* Win11 26100 zeroes *out on entry */
     if (flags) return (NTSTATUS)0xC00000F2;   /* STATUS_INVALID_PARAMETER_4 */
     std::u16string n; OA oa_copy = {};
     NTSTATUS st = object_name(oa, n, false, &oa_copy);
@@ -2359,6 +2377,8 @@ static WINAPI NTSTATUS tt_NtOpenKeyedEvent(HANDLE *out, ACCESS_MASK access, cons
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+    HANDLE zero = NULL;
+    memcpy(out, &zero, sizeof zero);   /* Win11 26100 zeroes *out on entry */
     std::u16string n; OA oa_copy = {};
     NTSTATUS st = object_name(oa, n, true, &oa_copy);
     if (st) return st;
@@ -2558,6 +2578,8 @@ static WINAPI NTSTATUS tt_NtOpenSession(HANDLE *out, ACCESS_MASK access, const O
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+    HANDLE zero = NULL;
+    memcpy(out, &zero, sizeof zero);   /* Win11 26100 zeroes *out on entry */
     if (!oa) return ST_INVALID_PARAMETER;
     if (!obj_probe_read_range(oa, sizeof(OA), &pst)) return pst;
     OA oa_copy = {};

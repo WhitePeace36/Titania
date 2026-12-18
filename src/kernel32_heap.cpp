@@ -1327,55 +1327,6 @@ static bool lfh_check(xheap *h)
     return ok;
 }
 
-static HANDLE *peb_heaps_arr, *peb_heaps_dyn;
-static ULONG peb_heaps_count, peb_heaps_cap;
-static void peb_heaps_add_locked(xheap *h, void **old_dyn_out)
-{
-    if (!tt_peb || !peb_heaps_arr) return;
-    if (peb_heaps_count >= peb_heaps_cap) {
-        ULONG new_cap = peb_heaps_cap ? peb_heaps_cap * 2u : (ULONG)PEB_ProcessHeapsCap * 2u;
-        if (new_cap <= peb_heaps_cap || new_cap > (UINT32_MAX / 2u) / (ULONG)sizeof(HANDLE)) return;
-        size_t new_bytes = ((size_t)new_cap * sizeof(HANDLE) + 0xFFFu) & ~(size_t)0xFFFu;
-        DWORD err = 0;
-        HANDLE *new_arr = (HANDLE *)tt_virtual_alloc(NULL, new_bytes, MEM_RESERVE | MEM_COMMIT, 0x04 /* PAGE_READWRITE */, &err);
-        if (!new_arr) return;
-        if (peb_heaps_count) memcpy(new_arr, peb_heaps_arr, (size_t)peb_heaps_count * sizeof(HANDLE));
-        new_arr[peb_heaps_count] = (HANDLE)h;
-        if (old_dyn_out && peb_heaps_dyn) *old_dyn_out = peb_heaps_dyn;
-        peb_heaps_arr = peb_heaps_dyn = new_arr;
-        peb_heaps_cap = new_cap;
-        peb_heaps_count++;
-        __atomic_store_n((HANDLE **)(tt_peb + PEB_ProcessHeaps), new_arr, __ATOMIC_RELEASE);
-        __atomic_store_n((ULONG *)(tt_peb + PEB_MaximumNumberOfHeaps), new_cap, __ATOMIC_RELEASE);
-        __atomic_store_n((ULONG *)(tt_peb + PEB_NumberOfHeaps), peb_heaps_count, __ATOMIC_RELEASE);
-    } else {
-        peb_heaps_arr[peb_heaps_count++] = (HANDLE)h;
-        __atomic_store_n((ULONG *)(tt_peb + PEB_NumberOfHeaps), peb_heaps_count, __ATOMIC_RELEASE);
-    }
-    h->hdr.ProcessHeapsListIndex = (peb_heaps_count <= 0xFFFFu) ? (USHORT)peb_heaps_count : 0;
-}
-static void peb_heaps_remove_locked(xheap *h)
-{
-    if (!tt_peb || !peb_heaps_arr) return;
-    ULONG i = 0;
-    xheap *ph = __atomic_load_n(&g_process_heap, __ATOMIC_ACQUIRE);
-    if (ph && i < peb_heaps_cap) {
-        peb_heaps_arr[i++] = (HANDLE)ph;
-        ph->hdr.ProcessHeapsListIndex = 1;
-    }
-    for (xheap *x = heaps_first; x; x = x->next_heap) {
-        if (x == h) continue;
-        if (i < peb_heaps_cap) {
-            peb_heaps_arr[i++] = (HANDLE)x;
-            x->hdr.ProcessHeapsListIndex = (i <= 0xFFFFu) ? (USHORT)i : 0;
-        } else {
-            x->hdr.ProcessHeapsListIndex = 0;
-        }
-    }
-    for (ULONG k = i; k < peb_heaps_count && k < peb_heaps_cap; k++) peb_heaps_arr[k] = NULL;
-    peb_heaps_count = i;
-    __atomic_store_n((ULONG *)(tt_peb + PEB_NumberOfHeaps), peb_heaps_count, __ATOMIC_RELEASE);
-}
 static inline void xheap_mark_lfh(xheap *x)
 {
     __atomic_store_n(&x->lfh_on, true, __ATOMIC_RELAXED);
@@ -1383,6 +1334,13 @@ static inline void xheap_mark_lfh(xheap *x)
         __atomic_store_n(&x->hdr.FrontEndHeapType, (uint8_t)2, __ATOMIC_RELEASE);
         __atomic_store_n(&x->hdr.RequestedFrontEndHeapType, (uint8_t)2, __ATOMIC_RELEASE);
     }
+}
+static inline void xheap_request_lfh(xheap *x)
+{
+    /* Win11 26100: HeapSetInformation(LFH) records RequestedFrontEndHeapType=2 and keeps
+     * FrontEndHeapType=0 until allocations actually trigger LFH activation. */
+    if (!(__atomic_load_n(&x->hdr.ForceFlags, __ATOMIC_ACQUIRE) & HEAP_DEBUG_FLAGS_))
+        __atomic_store_n(&x->hdr.RequestedFrontEndHeapType, (uint8_t)2, __ATOMIC_RELEASE);
 }
 static void xheap_hdr_init(xheap *h, DWORD eff_flags, DWORD force_flags, bool lfh_active)
 {
@@ -1403,16 +1361,18 @@ static void xheap_hdr_init(xheap *h, DWORD eff_flags, DWORD force_flags, bool lf
     hdr.ForceFlags = force_flags;
     hdr.EncodeFlagMask = 0x00100000u;
     uintptr_t cookie = (uintptr_t)xheap_sig(h);
-    hdr.Encoding.w[0] = (cookie ^ (uintptr_t)0xA55A5AA5u) | 1u;
-    hdr.Encoding.w[1] = (cookie >> 1) | 1u;
-    hdr.VirtualMemoryThreshold = 0xFE00u;
+    /* x64 _HEAP_ENTRY starts with PreviousBlockPrivateData (0 in Encoding), key in upper 8B; x86 has no prefix. */
+    hdr.Encoding.w[0] = TT_64 ? (uintptr_t)0 : ((cookie ^ (uintptr_t)0xA55A5AA5u) | 1u);
+    hdr.Encoding.w[1] = TT_64 ? ((cookie ^ (uintptr_t)0xA55A5AA55AA5A55Aull) | 1u) : ((cookie >> 1) | 1u);
+    /* 508 KiB / HEAP_GRANULARITY: 0x7F00 (16B units on x64), 0xFE00 (8B units on x86). */
+    hdr.VirtualMemoryThreshold = TT_64 ? 0x7F00u : 0xFE00u;
     hdr.Signature = 0xEEFFEEFFu;
     hdr.SegmentReserve = 0x00100000u;
     hdr.SegmentCommit = 0x00002000u;
     hdr.DeCommitFreeBlockThreshold = 0x00001000u;
     hdr.DeCommitTotalFreeThreshold = 0x00010000u;
     hdr.MaximumAllocationSize = h->fixed ? XFIXED_MAX : (TT_64 ? (SIZE_T)0x7FFFFFFFEFF0ull : (SIZE_T)0x7FFDEFFFul);
-    hdr.ProcessHeapsListIndex = h->is_process ? 1u : 0u;
+    hdr.ProcessHeapsListIndex = 0u;   /* Win11 26100 (24H2): stays 0 on ProcessHeap and private heaps */
     hdr.UCRList.Flink = hdr.UCRList.Blink = &hdr.UCRList;
     hdr.AlignRound = TT_64 ? 0x1Fu : 0x0Fu;
     hdr.AlignMask = ~(ULONG_PTR)(TT_64 ? 0xFu : 0x7u);
@@ -1495,18 +1455,15 @@ static xheap *xheap_create_internal(DWORD flags, SIZE_T initial, SIZE_T maximum,
     }
     xheap_hdr_init(h, h->flags, dbg_flags, is_process && !dbg);
     xh_format(h, &h->seg0, XHEAP_HDR, area);
-    void *old_dyn = NULL;
     pthread_mutex_lock(&heaps_lock);
     h->gen = ++heaps_gen;
     if (!is_process) {
         h->prev_heap = heaps_last;
         if (heaps_last) heaps_last->next_heap = h; else heaps_first = h;
         heaps_last = h;
-        peb_heaps_add_locked(h, &old_dyn);
     }
     __atomic_store_n(&h->sig, xheap_sig(h), __ATOMIC_RELEASE);
     pthread_mutex_unlock(&heaps_lock);
-    if (old_dyn) tt_virtual_free(old_dyn, 0, MEM_RELEASE);
     return h;
 }
 
@@ -1530,24 +1487,13 @@ HANDLE tt_get_process_heap(void) { return (HANDLE)process_heap(); }
 extern "C" void tt_heap_peb_init(void)
 {
     xheap *ph = process_heap();
-    void *old_dyn = NULL;
-    pthread_mutex_lock(&heaps_lock);
+    /* Win11 24H2 (26100): ntdll tracks process heaps internally (GetProcessHeaps);
+     * PEB->NumberOfHeaps stays 0, MaximumNumberOfHeaps stays 16, and ProcessHeapsListIndex stays 0. */
     HANDLE *peb_heaps = (HANDLE *)(tt_peb + PEB_ProcessHeapsArray);
     peb_heaps[0] = (HANDLE)ph;
-    if (ph) ph->hdr.ProcessHeapsListIndex = 1;
-    peb_heaps_arr = peb_heaps;
-    peb_heaps_cap = PEB_ProcessHeapsCap;
-    peb_heaps_count = ph ? 1u : 0u;
-    *(HANDLE **)(tt_peb + PEB_ProcessHeaps) = peb_heaps_arr;
-    *(ULONG *)(tt_peb + PEB_MaximumNumberOfHeaps) = peb_heaps_cap;
-    *(ULONG *)(tt_peb + PEB_NumberOfHeaps) = peb_heaps_count;
-    for (xheap *x = heaps_first; x; x = x->next_heap) {
-        void *ev = NULL;
-        peb_heaps_add_locked(x, &ev);
-        if (ev) { if (old_dyn) tt_virtual_free(old_dyn, 0, MEM_RELEASE); old_dyn = ev; }
-    }
-    pthread_mutex_unlock(&heaps_lock);
-    if (old_dyn) tt_virtual_free(old_dyn, 0, MEM_RELEASE);
+    *(HANDLE **)(tt_peb + PEB_ProcessHeaps) = peb_heaps;
+    *(ULONG *)(tt_peb + PEB_MaximumNumberOfHeaps) = PEB_ProcessHeapsCap;
+    *(ULONG *)(tt_peb + PEB_NumberOfHeaps) = 0u;
 }
 extern "C" void tt_heap_apply_debug_flags(void)
 {
@@ -1598,7 +1544,6 @@ static bool xheap_destroy(HANDLE hh)
         return false;
     }
     __atomic_store_n(&h->sig, (size_t)0, __ATOMIC_RELEASE);
-    peb_heaps_remove_locked(h);
     if (h->prev_heap) h->prev_heap->next_heap = h->next_heap; else heaps_first = h->next_heap;
     if (h->next_heap) h->next_heap->prev_heap = h->prev_heap; else heaps_last = h->prev_heap;
     for (xseg *s = h->seg0.next, *n; s; s = n) { n = s->next; tt_virtual_free(s, 0, MEM_RELEASE); }
@@ -1893,7 +1838,7 @@ void *tt_heap_realloc(void *p, size_t n, bool zero_new)
 }
 
 static WINAPI HANDLE tt_GetProcessHeap(void) { return (HANDLE)process_heap(); }
-static WINAPI HANDLE tt_HeapCreate(DWORD f, SIZE_T i, SIZE_T m) { return xheap_create(f, i, m); }
+static WINAPI HANDLE tt_HeapCreate(DWORD f, SIZE_T i, SIZE_T m) { return xheap_create(f | 0x1000u /* HEAP_CLASS_1 */, i, m); }
 /* Windows (RtlDestroyHeap): the process heap cannot go; another handle that is no heap (one destroyed
  * before, too) fails with ERROR_INVALID_HANDLE. Bug: TRUE for anything */
 static void __attribute__((noinline, cold)) heap_compat_set(HANDLE h, ULONG val);
@@ -2060,7 +2005,7 @@ static WINAPI BOOL tt_HeapSetInformation(HANDLE h, int c, void *i, SIZE_T l)
         /* the value is checked first: 0/1 fail with ERROR_GEN_FAILURE on a HEAP_NO_SERIALIZE heap too (Win11 26100) */
         if (*(ULONG *)i != 2) { tt_set_last_error(31 /* ERROR_GEN_FAILURE */); return FALSE; }
         if ((x->flags & 1 /* HEAP_NO_SERIALIZE */) || x->fixed) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        xheap_mark_lfh(x);
+        xheap_request_lfh(x);
         heap_compat_set(h, 2u);
         return TRUE;
     }
@@ -2512,7 +2457,7 @@ static WINAPI HANDLE tt_RtlCreateHeap(ULONG flags, void *base, SIZE_T reserve, S
     /* HEAP_GROWABLE (or no ReserveSize): ReserveSize is only the first reservation, the heap grows past it.
      * HeapCreate(i, m) is RtlCreateHeap(m ? 0 : HEAP_GROWABLE, NULL, m, i). Bug: a growable heap with a
      * ReserveSize was made fixed, so its allocations failed once it was full (AoE3DE crashed at start). */
-    return tt_HeapCreate(flags, commit, (flags & HEAP_GROWABLE_) ? 0 : reserve);
+    return xheap_create(flags, commit, (flags & HEAP_GROWABLE_) ? 0 : reserve);
 }
 static WINAPI HANDLE tt_RtlDestroyHeap(HANDLE h)
 {
@@ -2630,7 +2575,7 @@ static WINAPI NTSTATUS tt_RtlSetHeapInformation(HANDLE h, ULONG cls, void *info,
         /* as HeapSetInformation: LFH only, not on a HEAP_NO_SERIALIZE or fixed-size heap */
         if (val != 2) return (NTSTATUS)0xC0000001; /* STATUS_UNSUCCESSFUL */
         if ((x->flags & 1) || x->fixed) return (NTSTATUS)0xC000000D; /* STATUS_INVALID_PARAMETER */
-        xheap_mark_lfh(x);
+        xheap_request_lfh(x);
         heap_compat_set(h, 2u);
         return 0;
     }

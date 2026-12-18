@@ -5542,7 +5542,11 @@ static WINAPI NTSTATUS_ tt_NtQueryObject(HANDLE h, int cls, void *buf, ULONG len
 static WINAPI NTSTATUS_ tt_NtDuplicateObject(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst, DWORD access, ULONG attrs, ULONG opts)
 {
     NTSTATUS pst = 0;
-    if (dst && !tt_probe_write_range(dst, sizeof(HANDLE), &pst)) return (NTSTATUS_)pst;
+    if (dst) {
+        if (!tt_probe_write_range(dst, sizeof(HANDLE), &pst)) return (NTSTATUS_)pst;
+        HANDLE zero = NULL;
+        memcpy(dst, &zero, sizeof zero);   /* Win11 26100 zeroes *dst on entry */
+    }
     {
         tt::Ref sp_ref;
         if (NTSTATUS_ st = tt_nt_ref(sp, TT_OBJ_PROCESS, sp_ref)) return st;
@@ -6893,6 +6897,21 @@ static WINAPI NTSTATUS_ tt_NtLoadKey(OBJECT_ATTRIBUTES_ *key, OBJECT_ATTRIBUTES_
 static WINAPI NTSTATUS_ tt_NtLoadKeyEx(OBJECT_ATTRIBUTES_ *key, OBJECT_ATTRIBUTES_ *file, ULONG flags, HANDLE trust, HANDLE event, DWORD access, HANDLE *out, IOSB *io)
 {
     NTSTATUS pst = 0;
+    if (!TT_64) {
+        /* Win11 26100 WoW64 validates TargetKey/SourceFile OBJECT_ATTRIBUTES32 before privilege or *out probes. */
+        OBJECT_ATTRIBUTES_ oa_chk;
+        if (key) {
+            if (!tt_probe_read_val(key, &oa_chk, &pst)) return (NTSTATUS_)pst;
+            if (!tt_oa_header_ok(oa_chk.Length, oa_chk.Attributes)) return ST_INVALID_PARAMETER;
+        }
+        if (file) {
+            if (!tt_probe_read_val(file, &oa_chk, &pst)) return (NTSTATUS_)pst;
+            if (!tt_oa_header_ok(oa_chk.Length, oa_chk.Attributes)) return ST_INVALID_PARAMETER;
+        }
+    }
+    extern bool tt_privilege_enabled(DWORD luid);
+    if (!(flags & 0x10u /* REG_APP_HIVE */) && !tt_privilege_enabled(18 /* SeRestorePrivilege */))
+        return (NTSTATUS_)0xC0000061u; /* STATUS_PRIVILEGE_NOT_HELD */
     if (out && !tt_probe_write_range(out, sizeof(HANDLE), &pst)) return (NTSTATUS_)pst;
     if (io && !tt_probe_write_iosb(io, &pst)) return (NTSTATUS_)pst;
     if (trust) {

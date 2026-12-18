@@ -405,6 +405,7 @@ static WINAPI BOOL tt_SetProcessAffinityMask(HANDLE h, DWORD_PTR m)
     set_affinity(m);
     return TRUE;
 }
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 static __attribute__((noinline)) BOOL get_proc_affinity_via_nt(void *fn, HANDLE h, DWORD_PTR *pm, DWORD_PTR *sm)
 {
     struct pbi_t { LONG ExitStatus; void *PebBaseAddress; ULONG_PTR AffinityMask; LONG BasePriority; ULONG_PTR UniqueProcessId, InheritedFromUniqueProcessId; };
@@ -413,7 +414,7 @@ static __attribute__((noinline)) BOOL get_proc_affinity_via_nt(void *fn, HANDLE 
     if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     NTSTATUS st = tt_hooked_nt(fn, h, 0 /* ProcessBasicInformation */, sc.get(), (ULONG)sizeof(pbi_t), (ULONG *)NULL);
     if (st < 0) { tt_set_last_nt_error(st); return FALSE; }
-    if (!pm || !sm) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!pm || !sm) { ULONG_PTR info[2] = { 1, 0 }; tt_RaiseException(0xC0000005u, 0, 2, info); return FALSE; }
     *sm = system_mask();
     *pm = (sc->AffinityMask & *sm) ? (sc->AffinityMask & *sm) : *sm;
     return TRUE;
@@ -423,14 +424,20 @@ static WINAPI BOOL tt_GetProcessAffinityMask(HANDLE h, DWORD_PTR *pm, DWORD_PTR 
     static void *s_qip;
     if (void *fn = tt_ntdll_hooked(&s_qip, "NtQueryInformationProcess")) return get_proc_affinity_via_nt(fn, h, pm, sm);
     if (!is_current_process(h) && !tt::handle(h, TT_OBJ_PROCESS)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (!pm || !sm) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    *sm = system_mask();
-    *pm = *sm;
-    if (is_current_process(h)) { *pm = process_mask(); return TRUE; }
-    if (!tt_process_access_ok(h, 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
-    uint8_t d[24] = {}; bool reached; uint64_t m64 = 0;
-    if (!tt_process_info_remote(h, false, 21, d, &reached) && reached) memcpy(&m64, d, 8);
-    if ((DWORD_PTR)m64 & *sm) *pm = (DWORD_PTR)m64 & *sm;   /* (what this runtime can name of it) */
+    DWORD_PTR sys = system_mask();
+    DWORD_PTR proc = sys;
+    if (is_current_process(h)) {
+        proc = process_mask();
+    } else {
+        if (!tt_process_access_ok(h, 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+        uint8_t d[24] = {}; bool reached; uint64_t m64 = 0;
+        if (!tt_process_info_remote(h, false, 21, d, &reached) && reached) memcpy(&m64, d, 8);
+        if ((DWORD_PTR)m64 & sys) proc = (DWORD_PTR)m64 & sys;   /* (what this runtime can name of it) */
+    }
+    /* Win11 26100 kernelbase!GetProcessAffinityMask writes *pm and *sm directly after NtQueryInformationProcess, raising AV on NULL. */
+    if (!pm || !sm) { ULONG_PTR info[2] = { 1, 0 }; tt_RaiseException(0xC0000005u, 0, 2, info); return FALSE; }
+    *sm = sys;
+    *pm = proc;
     return TRUE;
 }
 /* Windows yields only when another thread is ready to run (on this processor for SwitchToThread):
@@ -660,7 +667,6 @@ int tt_process_is_32bit(HANDLE h)
     return w == 2 ? 1 : 0;
 }
 extern DWORD tt_set_last_nt_error(NTSTATUS s);
-extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 static __attribute__((noinline)) BOOL is_wow64_proc_via_nt(void *fn, HANDLE h, BOOL *w)
 {
     tt::GuestScratch<ULONG_PTR> peb32;

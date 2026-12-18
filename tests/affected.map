@@ -4500,3 +4500,17 @@ src/seh32.cpp             ^(wave_1240_kb_rdata_diag_v2|seh)\b
 src/kernel32_vm.cpp       ^(wave_1240_kb_rdata_diag_v2|wave_1233_hotpath_perf_debug)\b
 src/ntdll_vm.cpp          ^(wave_1240_kb_rdata_diag_v2|vm|files)\b
 src/registry.cpp          ^(wave_1240_kb_rdata_diag_v2|registry)\b
+
+# wave_1241_w25_s110_core: Win11 26100 Wave #25 sweep110 parity + Winsock OF_GET_BYTE fix
+tests/wave_1241_w25_s110_core.c ^wave_1241_w25_s110_core\b
+src/kernel32_heap.cpp     ^wave_1241_w25_s110_core\b
+src/loader.cpp            ^wave_1241_w25_s110_core\b
+src/loader_api.cpp        ^wave_1241_w25_s110_core\b
+src/ntdll.cpp             ^wave_1241_w25_s110_core\b
+src/ntdll_obj.cpp         ^wave_1241_w25_s110_core\b
+src/ntdll_thread.cpp      ^wave_1241_w25_s110_core\b
+src/ntdll_vm.cpp          ^wave_1241_w25_s110_core\b
+src/process.cpp           ^wave_1241_w25_s110_core\b
+src/process_thread.cpp    ^wave_1241_w25_s110_core\b
+src/spawn.cpp             ^wave_1241_w25_s110_core\b
+src/ws2_32_sock.cpp       ^wave_1241_w25_s110_core\b

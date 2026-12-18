@@ -33,7 +33,7 @@ static void init_us(US_ *u, const WCHAR *s)
     u->Buffer = (WCHAR *)s;
 }
 
-/* ---- Part 1: All 14 Nt* syscalls preserve *out sentinel on failure AND probe unmapped *out -> STATUS_ACCESS_VIOLATION ---- */
+/* ---- Part 1: All 14 Nt* syscalls match Win11 26100 (sweep110) *out zeroing/preservation & error precedence ---- */
 static void test_nt_out_sentinel(void *noaccess)
 {
     HMODULE nt = GetModuleHandleA("ntdll.dll");
@@ -45,180 +45,205 @@ static void test_nt_out_sentinel(void *noaccess)
     const NTSTATUS_ ST_INVALID_PARAM = (NTSTATUS_)0xC000000Du;
     const NTSTATUS_ ST_INVALID_HANDLE = (NTSTATUS_)0xC0000008u;
     const NTSTATUS_ ST_NAME_NOT_FOUND = (NTSTATUS_)0xC0000034u;
-    const NTSTATUS_ ST_INVALID_PARAM_MIX = (NTSTATUS_)0xC0000030u;
+    const NTSTATUS_ ST_PRIV_NOT_HELD = (NTSTATUS_)0xC0000061u;
+    const NTSTATUS_ ST_INVALID_PARAM_2 = (NTSTATUS_)0xC00000F0u;
     const NTSTATUS_ ST_INVALID_PARAM_4 = (NTSTATUS_)0xC00000F2u;
-    const NTSTATUS_ ST_INVALID_PARAM_7 = (NTSTATUS_)0xC00000F5u;
+    const NTSTATUS_ ST_INVALID_PARAM_5 = (NTSTATUS_)0xC00000F3u;
 
     US_ missing_us;
     init_us(&missing_us, L"\\BaseNamedObjects\\tt_wave_1232_no_such_object_xyz");
     OA_ missing_oa = { sizeof(OA_), NULL, &missing_us, 0x40, NULL, NULL };
     OA_ bad_oa = { 0, NULL, NULL, 0, NULL, NULL };
 
-    /* 1. NtOpenSection */
+    /* 1. NtOpenSection: Win11 26100 x64 & x86 zero *out on failure, AV on bad out */
     {
         typedef NTSTATUS_ (WINAPI *fn_t)(HANDLE *, DWORD, const OA_ *);
         fn_t fn = (fn_t)GetProcAddress(nt, "NtOpenSection");
         CHECK(fn != NULL, "NtOpenSection resolved");
         if (fn) {
             HANDLE h = SENTINEL;
-            CHECK(fn(&h, SECTION_MAP_READ, &missing_oa) == ST_NAME_NOT_FOUND && h == SENTINEL, "NtOpenSection preserves sentinel");
+            CHECK(fn(&h, SECTION_MAP_READ, &missing_oa) == ST_NAME_NOT_FOUND && h == NULL, "NtOpenSection zeroes out");
             CHECK(fn((HANDLE *)noaccess, SECTION_MAP_READ, &missing_oa) == ST_AV, "NtOpenSection bad out -> AV");
         }
     }
 
-    /* 2. NtCreateJobObject */
+    /* 2. NtCreateJobObject: Win11 26100 x64 zeroes *out before OA check; WoW64 validates OA32 first */
     {
         typedef NTSTATUS_ (WINAPI *fn_t)(HANDLE *, DWORD, const OA_ *);
         fn_t fn = (fn_t)GetProcAddress(nt, "NtCreateJobObject");
         CHECK(fn != NULL, "NtCreateJobObject resolved");
         if (fn) {
             HANDLE h = SENTINEL;
-            CHECK(fn(&h, MAXIMUM_ALLOWED, &bad_oa) == ST_INVALID_PARAM && h == SENTINEL, "NtCreateJobObject preserves sentinel");
-            CHECK(fn((HANDLE *)noaccess, MAXIMUM_ALLOWED, &bad_oa) == ST_AV, "NtCreateJobObject bad out -> AV");
+#ifdef _WIN64
+            CHECK(fn(&h, MAXIMUM_ALLOWED, &bad_oa) == ST_INVALID_PARAM && h == NULL, "NtCreateJobObject x64 zeroes out");
+            CHECK(fn((HANDLE *)noaccess, MAXIMUM_ALLOWED, &bad_oa) == ST_AV, "NtCreateJobObject x64 bad out -> AV");
+#else
+            CHECK(fn(&h, MAXIMUM_ALLOWED, &bad_oa) == ST_INVALID_PARAM && h == SENTINEL, "NtCreateJobObject x86 preserves out on bad_oa");
+            CHECK(fn((HANDLE *)noaccess, MAXIMUM_ALLOWED, &bad_oa) == ST_INVALID_PARAM, "NtCreateJobObject x86 bad_oa before out");
+#endif
         }
     }
 
-    /* 3. NtCreateDirectoryObjectEx */
+    /* 3. NtCreateDirectoryObjectEx: Win11 26100 -> STATUS_INVALID_PARAMETER_5 (0xC00000F3); x64 preserves out, x86 zeroes non-NULL out */
     {
         typedef NTSTATUS_ (WINAPI *fn_t)(HANDLE *, DWORD, const OA_ *, HANDLE, ULONG);
         fn_t fn = (fn_t)GetProcAddress(nt, "NtCreateDirectoryObjectEx");
         CHECK(fn != NULL, "NtCreateDirectoryObjectEx resolved");
         if (fn) {
             HANDLE h = SENTINEL;
-            CHECK(fn(&h, 0xF000Fu, NULL, NULL, 0x10u) == ST_INVALID_PARAM && h == SENTINEL, "NtCreateDirectoryObjectEx preserves sentinel");
-            CHECK(fn((HANDLE *)noaccess, 0xF000Fu, NULL, NULL, 0x10u) == ST_AV, "NtCreateDirectoryObjectEx bad out -> AV");
+#ifdef _WIN64
+            CHECK(fn(&h, 0xF000Fu, NULL, NULL, 0x10u) == ST_INVALID_PARAM_5 && h == SENTINEL, "NtCreateDirectoryObjectEx x64 preserves sentinel");
+            CHECK(fn((HANDLE *)noaccess, 0xF000Fu, NULL, NULL, 0x10u) == ST_INVALID_PARAM_5, "NtCreateDirectoryObjectEx x64 flags before out");
+#else
+            CHECK(fn(&h, 0xF000Fu, NULL, NULL, 0x10u) == ST_INVALID_PARAM_5 && h == NULL, "NtCreateDirectoryObjectEx x86 zeroes out");
+            CHECK(fn((HANDLE *)noaccess, 0xF000Fu, NULL, NULL, 0x10u) == ST_AV, "NtCreateDirectoryObjectEx x86 bad out -> AV");
+#endif
         }
     }
 
-    /* 4. NtOpenDirectoryObject */
+    /* 4. NtOpenDirectoryObject: Win11 26100 zeroes *out on failure */
     {
         typedef NTSTATUS_ (WINAPI *fn_t)(HANDLE *, DWORD, const OA_ *);
         fn_t fn = (fn_t)GetProcAddress(nt, "NtOpenDirectoryObject");
         CHECK(fn != NULL, "NtOpenDirectoryObject resolved");
         if (fn) {
             HANDLE h = SENTINEL;
-            CHECK(fn(&h, 0x0001u, &missing_oa) == ST_NAME_NOT_FOUND && h == SENTINEL, "NtOpenDirectoryObject preserves sentinel");
+            CHECK(fn(&h, 0x0001u, &missing_oa) == ST_NAME_NOT_FOUND && h == NULL, "NtOpenDirectoryObject zeroes out");
             CHECK(fn((HANDLE *)noaccess, 0x0001u, &missing_oa) == ST_AV, "NtOpenDirectoryObject bad out -> AV");
         }
     }
 
-    /* 5. NtOpenSymbolicLinkObject */
+    /* 5. NtOpenSymbolicLinkObject: Win11 26100 zeroes *out on failure */
     {
         typedef NTSTATUS_ (WINAPI *fn_t)(HANDLE *, DWORD, const OA_ *);
         fn_t fn = (fn_t)GetProcAddress(nt, "NtOpenSymbolicLinkObject");
         CHECK(fn != NULL, "NtOpenSymbolicLinkObject resolved");
         if (fn) {
             HANDLE h = SENTINEL;
-            CHECK(fn(&h, 0x0001u, &missing_oa) == ST_NAME_NOT_FOUND && h == SENTINEL, "NtOpenSymbolicLinkObject preserves sentinel");
+            CHECK(fn(&h, 0x0001u, &missing_oa) == ST_NAME_NOT_FOUND && h == NULL, "NtOpenSymbolicLinkObject zeroes out");
             CHECK(fn((HANDLE *)noaccess, 0x0001u, &missing_oa) == ST_AV, "NtOpenSymbolicLinkObject bad out -> AV");
         }
     }
 
-    /* 6. NtCreateTimer2 */
+    /* 6. NtCreateTimer2: Win11 26100 -> STATUS_INVALID_PARAMETER_2 (0xC00000F0); x64 preserves out, x86 zeroes non-NULL out */
     {
         typedef NTSTATUS_ (WINAPI *fn_t)(HANDLE *, void *, const OA_ *, ULONG, DWORD);
         fn_t fn = (fn_t)GetProcAddress(nt, "NtCreateTimer2");
         CHECK(fn != NULL, "NtCreateTimer2 resolved");
         if (fn) {
             HANDLE h = SENTINEL;
-            CHECK(fn(&h, (void *)(uintptr_t)1u, NULL, 0, TIMER_ALL_ACCESS) == ST_INVALID_PARAM && h == SENTINEL, "NtCreateTimer2 preserves sentinel");
-            CHECK(fn((HANDLE *)noaccess, (void *)(uintptr_t)1u, NULL, 0, TIMER_ALL_ACCESS) == ST_AV, "NtCreateTimer2 bad out -> AV");
+#ifdef _WIN64
+            CHECK(fn(&h, (void *)(uintptr_t)1u, NULL, 0, TIMER_ALL_ACCESS) == ST_INVALID_PARAM_2 && h == SENTINEL, "NtCreateTimer2 x64 preserves sentinel");
+            CHECK(fn((HANDLE *)noaccess, (void *)(uintptr_t)1u, NULL, 0, TIMER_ALL_ACCESS) == ST_INVALID_PARAM_2, "NtCreateTimer2 x64 reserved1 before out");
+#else
+            CHECK(fn(&h, (void *)(uintptr_t)1u, NULL, 0, TIMER_ALL_ACCESS) == ST_INVALID_PARAM_2 && h == NULL, "NtCreateTimer2 x86 zeroes out");
+            CHECK(fn((HANDLE *)noaccess, (void *)(uintptr_t)1u, NULL, 0, TIMER_ALL_ACCESS) == ST_AV, "NtCreateTimer2 x86 bad out -> AV");
+#endif
         }
     }
 
-    /* 7. NtCreateKeyedEvent */
+    /* 7. NtCreateKeyedEvent: Win11 26100 zeroes *out on failure */
     {
         typedef NTSTATUS_ (WINAPI *fn_t)(HANDLE *, DWORD, const OA_ *, ULONG);
         fn_t fn = (fn_t)GetProcAddress(nt, "NtCreateKeyedEvent");
         CHECK(fn != NULL, "NtCreateKeyedEvent resolved");
         if (fn) {
             HANDLE h = SENTINEL;
-            CHECK(fn(&h, 0x001F0003u, NULL, 1u) == ST_INVALID_PARAM_4 && h == SENTINEL, "NtCreateKeyedEvent preserves sentinel");
+            CHECK(fn(&h, 0x001F0003u, NULL, 1u) == ST_INVALID_PARAM_4 && h == NULL, "NtCreateKeyedEvent zeroes out");
             CHECK(fn((HANDLE *)noaccess, 0x001F0003u, NULL, 1u) == ST_AV, "NtCreateKeyedEvent bad out -> AV");
         }
     }
 
-    /* 8. NtOpenKeyedEvent */
+    /* 8. NtOpenKeyedEvent: Win11 26100 zeroes *out on failure */
     {
         typedef NTSTATUS_ (WINAPI *fn_t)(HANDLE *, DWORD, const OA_ *);
         fn_t fn = (fn_t)GetProcAddress(nt, "NtOpenKeyedEvent");
         CHECK(fn != NULL, "NtOpenKeyedEvent resolved");
         if (fn) {
             HANDLE h = SENTINEL;
-            CHECK(fn(&h, 0x001F0003u, &missing_oa) == ST_NAME_NOT_FOUND && h == SENTINEL, "NtOpenKeyedEvent preserves sentinel");
+            CHECK(fn(&h, 0x001F0003u, &missing_oa) == ST_NAME_NOT_FOUND && h == NULL, "NtOpenKeyedEvent zeroes out");
             CHECK(fn((HANDLE *)noaccess, 0x001F0003u, &missing_oa) == ST_AV, "NtOpenKeyedEvent bad out -> AV");
         }
     }
 
-    /* 9. NtOpenSession */
+    /* 9. NtOpenSession: Win11 26100 zeroes *out on failure */
     {
         typedef NTSTATUS_ (WINAPI *fn_t)(HANDLE *, DWORD, const OA_ *);
         fn_t fn = (fn_t)GetProcAddress(nt, "NtOpenSession");
         CHECK(fn != NULL, "NtOpenSession resolved");
         if (fn) {
             HANDLE h = SENTINEL;
-            CHECK(fn(&h, 0x0001u, NULL) == ST_INVALID_PARAM && h == SENTINEL, "NtOpenSession preserves sentinel");
+            CHECK(fn(&h, 0x0001u, NULL) == ST_INVALID_PARAM && h == NULL, "NtOpenSession zeroes out");
             CHECK(fn((HANDLE *)noaccess, 0x0001u, NULL) == ST_AV, "NtOpenSession bad out -> AV");
         }
     }
 
-    /* 10. NtOpenThread */
+    /* 10. NtOpenThread(NULL, NULL): Win11 26100 -> STATUS_ACCESS_VIOLATION; x64 preserves out, x86 zeroes out */
     {
         typedef NTSTATUS_ (WINAPI *fn_t)(HANDLE *, DWORD, const OA_ *, const CID_ *);
         fn_t fn = (fn_t)GetProcAddress(nt, "NtOpenThread");
         CHECK(fn != NULL, "NtOpenThread resolved");
         if (fn) {
             HANDLE h = SENTINEL;
-            CHECK(fn(&h, THREAD_QUERY_LIMITED_INFORMATION, NULL, NULL) == ST_INVALID_PARAM_MIX && h == SENTINEL, "NtOpenThread preserves sentinel");
+#ifdef _WIN64
+            CHECK(fn(&h, THREAD_QUERY_LIMITED_INFORMATION, NULL, NULL) == ST_AV && h == SENTINEL, "NtOpenThread x64 preserves sentinel");
+#else
+            CHECK(fn(&h, THREAD_QUERY_LIMITED_INFORMATION, NULL, NULL) == ST_AV && h == NULL, "NtOpenThread x86 zeroes out");
+#endif
             CHECK(fn((HANDLE *)noaccess, THREAD_QUERY_LIMITED_INFORMATION, NULL, NULL) == ST_AV, "NtOpenThread bad out -> AV");
         }
     }
 
-    /* 11. NtGetNextThread */
+    /* 11. NtGetNextThread: Win11 26100 zeroes *out on failure */
     {
         typedef NTSTATUS_ (WINAPI *fn_t)(HANDLE, HANDLE, DWORD, ULONG, ULONG, HANDLE *);
         fn_t fn = (fn_t)GetProcAddress(nt, "NtGetNextThread");
         CHECK(fn != NULL, "NtGetNextThread resolved");
         if (fn) {
             HANDLE h = SENTINEL;
-            CHECK(fn(GetCurrentProcess(), NULL, THREAD_QUERY_LIMITED_INFORMATION, 0, 0x10u, &h) == ST_INVALID_PARAM && h == SENTINEL, "NtGetNextThread preserves sentinel");
+            CHECK(fn(GetCurrentProcess(), NULL, THREAD_QUERY_LIMITED_INFORMATION, 0, 0x10u, &h) == ST_INVALID_PARAM && h == NULL, "NtGetNextThread zeroes out");
             CHECK(fn(GetCurrentProcess(), NULL, THREAD_QUERY_LIMITED_INFORMATION, 0, 0x10u, (HANDLE *)noaccess) == ST_AV, "NtGetNextThread bad out -> AV");
         }
     }
 
-    /* 12. NtGetNextProcess */
+    /* 12. NtGetNextProcess: Win11 26100 zeroes *out on failure */
     {
         typedef NTSTATUS_ (WINAPI *fn_t)(HANDLE, DWORD, ULONG, ULONG, HANDLE *);
         fn_t fn = (fn_t)GetProcAddress(nt, "NtGetNextProcess");
         CHECK(fn != NULL, "NtGetNextProcess resolved");
         if (fn) {
             HANDLE h = SENTINEL;
-            CHECK(fn(NULL, PROCESS_QUERY_LIMITED_INFORMATION, 0, 0x10u, &h) == ST_INVALID_PARAM && h == SENTINEL, "NtGetNextProcess preserves sentinel");
+            CHECK(fn(NULL, PROCESS_QUERY_LIMITED_INFORMATION, 0, 0x10u, &h) == ST_INVALID_PARAM && h == NULL, "NtGetNextProcess zeroes out");
             CHECK(fn(NULL, PROCESS_QUERY_LIMITED_INFORMATION, 0, 0x10u, (HANDLE *)noaccess) == ST_AV, "NtGetNextProcess bad out -> AV");
         }
     }
 
-    /* 13. NtDuplicateObject */
+    /* 13. NtDuplicateObject: Win11 26100 zeroes non-NULL *dst on failure */
     {
         typedef NTSTATUS_ (WINAPI *fn_t)(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, ULONG, ULONG);
         fn_t fn = (fn_t)GetProcAddress(nt, "NtDuplicateObject");
         CHECK(fn != NULL, "NtDuplicateObject resolved");
         if (fn) {
             HANDLE h = SENTINEL;
-            CHECK(fn(GetCurrentProcess(), (HANDLE)(uintptr_t)0x77770u, GetCurrentProcess(), &h, 0, 0, 0) == ST_INVALID_HANDLE && h == SENTINEL, "NtDuplicateObject preserves sentinel");
+            CHECK(fn(GetCurrentProcess(), (HANDLE)(uintptr_t)0x77770u, GetCurrentProcess(), &h, 0, 0, 0) == ST_INVALID_HANDLE && h == NULL, "NtDuplicateObject zeroes dst");
             CHECK(fn(GetCurrentProcess(), (HANDLE)(uintptr_t)0x77770u, GetCurrentProcess(), (HANDLE *)noaccess, 0, 0, 0) == ST_AV, "NtDuplicateObject bad out -> AV");
         }
     }
 
-    /* 14. NtLoadKeyEx */
+    /* 14. NtLoadKeyEx: Win11 26100 x64 checks SeRestorePrivilege first (0xC0000061); WoW64 validates OA32 first (0xC000000D) */
     {
         typedef NTSTATUS_ (WINAPI *fn_t)(OA_ *, OA_ *, ULONG, HANDLE, HANDLE, DWORD, HANDLE *, void *);
         fn_t fn = (fn_t)GetProcAddress(nt, "NtLoadKeyEx");
         CHECK(fn != NULL, "NtLoadKeyEx resolved");
         if (fn) {
             HANDLE h = SENTINEL;
-            CHECK(fn(&bad_oa, &bad_oa, 0, NULL, NULL, 0, &h, NULL) == ST_INVALID_PARAM_7 && h == SENTINEL, "NtLoadKeyEx preserves sentinel");
-            CHECK(fn(&bad_oa, &bad_oa, 0, NULL, NULL, 0, (HANDLE *)noaccess, NULL) == ST_AV, "NtLoadKeyEx bad out -> AV");
+#ifdef _WIN64
+            CHECK(fn(&bad_oa, &bad_oa, 0, NULL, NULL, 0, &h, NULL) == ST_PRIV_NOT_HELD && h == SENTINEL, "NtLoadKeyEx x64 privilege before out");
+            CHECK(fn(&bad_oa, &bad_oa, 0, NULL, NULL, 0, (HANDLE *)noaccess, NULL) == ST_PRIV_NOT_HELD, "NtLoadKeyEx x64 bad out -> PRIV_NOT_HELD");
+#else
+            CHECK(fn(&bad_oa, &bad_oa, 0, NULL, NULL, 0, &h, NULL) == ST_INVALID_PARAM && h == SENTINEL, "NtLoadKeyEx x86 OA32 before out");
+            CHECK(fn(&bad_oa, &bad_oa, 0, NULL, NULL, 0, (HANDLE *)noaccess, NULL) == ST_INVALID_PARAM, "NtLoadKeyEx x86 bad out -> INVALID_PARAM");
+#endif
         }
     }
 }

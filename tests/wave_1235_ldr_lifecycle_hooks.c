@@ -241,10 +241,13 @@ static DWORD WINAPI skip_attach_worker(void *arg)
 #else
     void *tlsp = *(void **)(get_teb() + 0x2C);
 #endif
+    /* Win11 26100 (sweep110): SKIP_THREAD_ATTACH skips static .tls allocation (TEB->ThreadLocalStoragePointer == NULL). */
     r->tls_ptr_nonnull = (tlsp != NULL) ? 1 : 0;
-    r->initial_val = tl_magic;
-    tl_magic = 0x55AA1235u;
-    r->written_val = tl_magic;
+    if (tlsp) {
+        r->initial_val = tl_magic;
+        tl_magic = 0x55AA1235u;
+        r->written_val = tl_magic;
+    }
     return 0;
 }
 
@@ -494,9 +497,10 @@ int main(int argc, char **argv)
     CHECK(si.attach_ran == 1, "H2: static DLL attach_ran=%d", si.attach_ran);
     CHECK(si.reserved_nonnull == 1, "H2: static DLL lpvReserved was NULL");
     CHECK(si.ddag_state_in_attach == 8, "H8: static DLL DdagNode->State in DllMain=%ld (want 8)", (long)si.ddag_state_in_attach);
-    CHECK((si.flags_in_attach & (LDRP_PROCESS_ATTACH_CALLED | LDRP_ENTRY_PROCESSED | LDRP_LOAD_NOTIFICATIONS_SENT |
+    /* Win11 26100 (sweep110): LDRP_ENTRY_PROCESSED (0x4000) is clear on Win11 26100 modules. */
+    CHECK((si.flags_in_attach & (LDRP_PROCESS_ATTACH_CALLED | LDRP_LOAD_NOTIFICATIONS_SENT |
                                  LDRP_PROCESS_STATIC_IMPORT | LDRP_IN_LEGACY_LISTS | LDRP_IN_INDEXES)) ==
-          (LDRP_PROCESS_ATTACH_CALLED | LDRP_ENTRY_PROCESSED | LDRP_LOAD_NOTIFICATIONS_SENT |
+          (LDRP_PROCESS_ATTACH_CALLED | LDRP_LOAD_NOTIFICATIONS_SENT |
            LDRP_PROCESS_STATIC_IMPORT | LDRP_IN_LEGACY_LISTS | LDRP_IN_INDEXES),
           "H8: static DLL flags in DllMain=0x%08lx", (unsigned long)si.flags_in_attach);
     LDR_ENTRY_ *le_static = find_ldr(hstatic);
@@ -519,9 +523,9 @@ int main(int argc, char **argv)
               "H2: dynamic DLL attach_ran=%d reserved_nonnull=%d (want 1, 0)", di.attach_ran, di.reserved_nonnull);
         CHECK(di.ddag_state_in_attach == 8,
               "H8: dynamic DLL DdagNode->State in DllMain=%ld (want 8)", (long)di.ddag_state_in_attach);
-        CHECK((di.flags_in_attach & (LDRP_PROCESS_ATTACH_CALLED | LDRP_ENTRY_PROCESSED | LDRP_LOAD_NOTIFICATIONS_SENT |
+        CHECK((di.flags_in_attach & (LDRP_PROCESS_ATTACH_CALLED | LDRP_LOAD_NOTIFICATIONS_SENT |
                                      LDRP_IN_LEGACY_LISTS | LDRP_IN_INDEXES)) ==
-              (LDRP_PROCESS_ATTACH_CALLED | LDRP_ENTRY_PROCESSED | LDRP_LOAD_NOTIFICATIONS_SENT |
+              (LDRP_PROCESS_ATTACH_CALLED | LDRP_LOAD_NOTIFICATIONS_SENT |
                LDRP_IN_LEGACY_LISTS | LDRP_IN_INDEXES),
               "H8: dynamic DLL flags in DllMain=0x%08lx", (unsigned long)di.flags_in_attach);
         CHECK((di.flags_in_attach & LDRP_PROCESS_STATIC_IMPORT) == 0,
@@ -532,7 +536,7 @@ int main(int argc, char **argv)
           "H8: dynamic DLL State after attach=%ld (want 9)",
           (le_dyn && le_dyn->DdagNode) ? (long)le_dyn->DdagNode->State : -999L);
 
-    /* DONT_RESOLVE_DLL_REFERENCES -> LoadReason == LoadReasonAsImageLoad (5) */
+    /* Win11 26100 (sweep110): DONT_RESOLVE_DLL_REFERENCES keeps LoadReason == LoadReasonDynamicLoad (4) */
     char tmp_dir[MAX_PATH], copy_path[MAX_PATH];
     GetTempPathA(sizeof tmp_dir, tmp_dir);
     snprintf(copy_path, sizeof copy_path, "%sw1235_nores_%lu.dll", tmp_dir, (unsigned long)GetCurrentProcessId());
@@ -541,20 +545,20 @@ int main(int argc, char **argv)
     CHECK(hnores != NULL, "LoadLibraryExA(DONT_RESOLVE_DLL_REFERENCES) failed (%lu)", GetLastError());
     if (hnores) {
         LDR_ENTRY_ *le_nr = find_ldr(hnores);
-        CHECK(le_nr && le_nr->LoadReason == 5u,
-              "H8: DONT_RESOLVE_DLL_REFERENCES LoadReason=%lu (want 5)", le_nr ? (unsigned long)le_nr->LoadReason : 999UL);
+        CHECK(le_nr && le_nr->LoadReason == 4u,
+              "H8: DONT_RESOLVE_DLL_REFERENCES LoadReason=%lu (want 4 on Win11 26100)", le_nr ? (unsigned long)le_nr->LoadReason : 999UL);
         FreeLibrary(hnores);
     }
     DeleteFileA(copy_path);
 
-    /* 3. H6: NtCreateThreadEx(THREAD_CREATE_FLAGS_SKIP_THREAD_ATTACH=0x02) still allocates static .tls */
+    /* 3. H6: Win11 26100 (sweep110): NtCreateThreadEx(SKIP_THREAD_ATTACH=0x02) leaves ThreadLocalStoragePointer == NULL */
     typedef LONG (WINAPI *nt_ctex_t)(PHANDLE, ACCESS_MASK, PVOID, HANDLE, PVOID, PVOID, ULONG, SIZE_T, SIZE_T, SIZE_T, PVOID);
     nt_ctex_t pNtCreateThreadEx = (nt_ctex_t)(void *)GetProcAddress(ntdll, "NtCreateThreadEx");
     CHECK(pNtCreateThreadEx != NULL, "NtCreateThreadEx found");
     if (pNtCreateThreadEx) {
         w1235_get_info(&si);
         LONG before = si.thread_attach_count;
-        SKIP_ATTACH_RES res = { 0, 0, 0 };
+        SKIP_ATTACH_RES res = { -1, 0, 0 };
         HANDLE ht = NULL;
         LONG st = pNtCreateThreadEx(&ht, THREAD_ALL_ACCESS, NULL, GetCurrentProcess(),
                                     (PVOID)skip_attach_worker, &res, 0x02u /* SKIP_THREAD_ATTACH */, 0, 0, 0, NULL);
@@ -564,9 +568,9 @@ int main(int argc, char **argv)
             CloseHandle(ht);
         }
         w1235_get_info(&si);
-        CHECK(res.tls_ptr_nonnull == 1 && res.initial_val == 0x1235ABCDu && res.written_val == 0x55AA1235u,
-              "H6: SKIP_THREAD_ATTACH static TLS failed (ptr=%d init=0x%x wr=0x%x)",
-              res.tls_ptr_nonnull, res.initial_val, res.written_val);
+        CHECK(res.tls_ptr_nonnull == 0,
+              "H6: SKIP_THREAD_ATTACH expected ThreadLocalStoragePointer==NULL (got ptr=%d)",
+              res.tls_ptr_nonnull);
         CHECK(si.thread_attach_count == before,
               "H6: SKIP_THREAD_ATTACH still called DLL_THREAD_ATTACH (%ld -> %ld)",
               (long)before, (long)si.thread_attach_count);

@@ -417,7 +417,7 @@ static void test_timer2(void *ro_page, void *guard_page)
     const ULONG EX_TIMER_NOTIF    = 0x80000000u;
 
     HANDLE hT2 = NULL;
-    CHECKX(fnCreateTimer2(&hT2, (void *)1, NULL, 0, TIMER_ALL_ACCESS), ST_INVALID_PARAMETER);     /* Reserved1 != NULL */
+    CHECKX(fnCreateTimer2(&hT2, (void *)1, NULL, 0, TIMER_ALL_ACCESS), (NTSTATUS)0xC00000F0u); /* Win11 26100: STATUS_INVALID_PARAMETER_2 */
     CHECKX(fnCreateTimer2(&hT2, NULL, NULL, 0x1, TIMER_ALL_ACCESS), ST_INVALID_PARAMETER);       /* legacy bit 1 invalid */
     CHECKX(fnCreateTimer2(&hT2, NULL, NULL, 0x2, TIMER_ALL_ACCESS), ST_INVALID_PARAMETER);       /* unknown bit */
     CHECKX(fnCreateTimer2(&hT2, NULL, NULL, 0x10, TIMER_ALL_ACCESS), ST_INVALID_PARAMETER);      /* unknown bit */

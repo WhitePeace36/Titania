@@ -1084,6 +1084,8 @@ static NTSTATUS open_section(HANDLE *out, DWORD access, const OA *oa, const void
 {
     NTSTATUS pst = ST_ACCESS_VIOLATION;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+    HANDLE zero = NULL;
+    memcpy(out, &zero, sizeof zero);   /* Win11 26100 NtOpenSection zeroes *out on entry */
     probed_oa poa;
     if (NTSTATUS st = probe_oa_copy(oa, &poa, false)) return st;
     const OA *safe_oa = poa.present ? &poa.local_oa : NULL;

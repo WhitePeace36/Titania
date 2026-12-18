@@ -414,7 +414,8 @@ static void test_ac_peb_ldr_sysdbg_rtl(HMODULE nt)
 #endif
         MEMORY_BASIC_INFORMATION hmbi;
         memset(&hmbi, 0, sizeof hmbi);
-        CHECK(nh >= 1 && phs != NULL && phs[0] == GetProcessHeap() &&
+        /* Win11 26100 (24H2, sweep110): PEB->NumberOfHeaps stays 0 while PEB->ProcessHeaps points at valid MEM_PRIVATE memory. */
+        CHECK(nh == 0 && phs != NULL && phs[0] == GetProcessHeap() &&
               VirtualQuery(phs, &hmbi, sizeof hmbi) != 0 &&
               hmbi.State == MEM_COMMIT && hmbi.Type == MEM_PRIVATE);
     }

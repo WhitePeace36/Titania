@@ -353,7 +353,8 @@ static void test_group_a3_to_a7(HMODULE nt)
     CHECK_EQ(pRK(badh, (USTR_ *)badp), ST_ACCESS_VIOLATION);
     CHECK_EQ(pNCMK(badh, 0, NULL, NULL, NULL, NULL, (IOSB_ *)badp, 1, FALSE, NULL, 0, FALSE), ST_ACCESS_VIOLATION);
     CHECK_EQ(pQMVK(badh, okbuf, 0, okbuf, (ULONG *)badp, NULL), ST_ACCESS_VIOLATION);
-    CHECK_EQ(pLKEx(NULL, NULL, 0, badh, NULL, 0, (HANDLE *)badp, NULL), ST_ACCESS_VIOLATION);
+    /* Win11 26100 (sweep110): flags==0 checks SeRestorePrivilege before *out; REG_APP_HIVE (0x10) probes *out -> AV. */
+    CHECK_EQ(pLKEx(NULL, NULL, 0x10u, badh, NULL, 0, (HANDLE *)badp, NULL), ST_ACCESS_VIOLATION);
 
     /* A7: Security / Token */
     typedef NTSTATUS (WINAPI *NtCompareTokens_t)(HANDLE, HANDLE, BOOLEAN *);

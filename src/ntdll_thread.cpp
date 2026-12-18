@@ -356,6 +356,7 @@ static NTSTATUS nt_open_thread_impl(HANDLE *out, DWORD access, const OA *oa, con
     NTSTATUS pst = 0;
     if (probe_out) {
         if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+        if (!TT_64) { HANDLE zero = NULL; memcpy(out, &zero, sizeof zero); } /* WoW64 zeroes *out on failure */
     } else if (!out) {
         return ST_ACCESS_VIOLATION;
     }
@@ -382,10 +383,11 @@ static NTSTATUS nt_open_thread_impl(HANDLE *out, DWORD access, const OA *oa, con
             len_ok = tt_oa_header_ok(oa->Length, oa->Attributes);
         }
     }
-    /* Windows opens a thread by name or by client id, never both and never neither */
+    /* Windows opens a thread by name or by client id, never both and never neither;
+     * when both oa and cid are NULL, Win11 26100 faults reading oa -> STATUS_ACCESS_VIOLATION. */
     if (cid && named) return ST_INVALID_PARAMETER_MIX;
     if (named) return len_ok ? ST_OBJECT_NAME_NOT_FOUND : ST_INVALID_PARAMETER;   /* ObOpenObjectByName; threads have no names */
-    if (!cid) return ST_INVALID_PARAMETER_MIX;
+    if (!cid) return oa ? ST_INVALID_PARAMETER_MIX : ST_ACCESS_VIOLATION;
     if (c.UniqueProcess) {   /* both ids (as SystemProcessInformation gives them): the thread must be that process's (bug: another process's never was) */
         tt_object *own = tt_thread_object_by_id((DWORD)(ULONG_PTR)c.UniqueThread);   /* (also one of ours that has ended) */
         if (own) tt_object_release(own);
@@ -492,6 +494,8 @@ static WINAPI NTSTATUS tt_NtGetNextThread(HANDLE process, HANDLE thread, DWORD a
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+    HANDLE zero = NULL;
+    memcpy(out, &zero, sizeof zero);   /* Win11 26100 zeroes *out on entry */
     if (flags || (attrs & ~0x7F2u)) return ST_INVALID_PARAMETER;
     tt::Ref pr; bool self = false;
     if (NTSTATUS st = process_ref(process, pr, &self)) return st;
@@ -567,6 +571,8 @@ static WINAPI NTSTATUS tt_NtGetNextProcess(HANDLE process, DWORD access, ULONG a
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+    HANDLE zero = NULL;
+    memcpy(out, &zero, sizeof zero);   /* Win11 26100 zeroes *out on entry */
     if ((flags & ~1u) || (attrs & ~0x7F2u)) return ST_INVALID_PARAMETER;
     const bool rev = (flags & 1u) != 0;
     bool have_prev = false;

@@ -3764,9 +3764,19 @@ extern NTSTATUS tt_nt_object_name(const void *oa, std::u16string &out, bool need
 static NTSTATUS create_job_nt(HANDLE *out, DWORD access, const JOA *oa)
 {
     NTSTATUS pst = J_ACCESS_VIOLATION;
-    if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
     probed_job_oa poa;
-    if (NTSTATUS st = probe_job_oa(oa, &poa, true)) return st;
+    if (TT_64) {
+        if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+        HANDLE zero = NULL;
+        memcpy(out, &zero, sizeof zero);   /* Win11 26100 x64 zeroes *out before OA validation */
+        if (NTSTATUS st = probe_job_oa(oa, &poa, true)) return st;
+    } else {
+        /* Win11 26100 WoW64 translates OBJECT_ATTRIBUTES32 before probing/zeroing *out. */
+        if (NTSTATUS st = probe_job_oa(oa, &poa, true)) return st;
+        if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+        HANDLE zero = NULL;
+        memcpy(out, &zero, sizeof zero);
+    }
     std::u16string n;
     if (poa.present) {
         if (NTSTATUS st = tt_nt_object_name(&poa.local_oa, n, false)) return st;

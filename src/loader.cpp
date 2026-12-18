@@ -245,6 +245,7 @@ static void module_link(tt_module *m)
     const WCHAR *bn = m->win_path;
     for (const WCHAR *p = m->win_path; *p; p++) if (*p == '\\') bn = p + 1;
     make_ustr(&e->BaseDllName, bn);
+    bool is_ntdll = m->builtin && strcasecmp(m->name, "ntdll.dll") == 0;
     ULONG flags = LDRP_IN_LEGACY_LISTS | LDRP_IN_INDEXES;
     ULONG stamp = 0;
     if (m->base) {
@@ -253,15 +254,20 @@ static void module_link(tt_module *m)
         stamp = nt->FileHeader.TimeDateStamp;
         if (TT_64 && (m->npdata > 0 || pe_dir(m->base, DIR_EXCEPTION)->Size > 0)) flags |= LDRP_IN_EXCEPTION_TABLE;
     }
-    if (m != tt_main_module && (loading_exe_imports || (m->builtin && !__atomic_load_n(&processes_attached, __ATOMIC_ACQUIRE))))
+    /* Win11 26100 LDR_DATA_TABLE_ENTRY.Flags & 0x000840EC:
+     * ntdll=0x0000C4 (LoadReason=0), main EXE=0x0000CC (LoadReason=4), kernel32/builtins=0x0800CC (LoadReason=4). */
+    if (m == tt_main_module)
+        flags |= LDRP_IMAGE_DLL | LDRP_LOAD_NOTIFICATIONS_SENT;
+    else if (m->builtin)
+        flags |= LDRP_IMAGE_DLL | (is_ntdll ? 0u : (LDRP_LOAD_NOTIFICATIONS_SENT | LDRP_PROCESS_ATTACH_CALLED));
+    else if (loading_exe_imports)
         flags |= LDRP_PROCESS_STATIC_IMPORT;
-    if (m->builtin) flags |= LDRP_IMAGE_DLL | LDRP_ENTRY_PROCESSED | LDRP_PROCESS_ATTACH_CALLED;
     e->Flags = flags;
     e->TimeDateStamp = stamp;
     e->OriginalBase = m->original_base ? (ULONG_PTR)m->original_base : (ULONG_PTR)m->base;
     e->LoadTime = ldr_now_filetime();
     e->BaseNameHashValue = ldr_hash_base_name(e->BaseDllName);
-    e->LoadReason = (m->builtin || m == tt_main_module || loading_exe_imports)
+    e->LoadReason = (is_ntdll || (!m->builtin && m != tt_main_module && loading_exe_imports))
                     ? (ULONG)LoadReasonStaticDependency : (ULONG)LoadReasonDynamicLoad;
     LDR_DDAG_NODE *dag = (LDR_DDAG_NODE *)tt_heap_alloc(sizeof *dag, true);
     if (dag) {
@@ -5154,7 +5160,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked)
              * LDRP_PROCESS_ATTACH_CALLED (Windows; bug: it joined the list with no DllMain run) */
             if (no_resolve) m->initialized = true;
             module_link(m);
-            if (no_resolve && m->ldr) m->ldr->LoadReason = (ULONG)LoadReasonAsImageLoad;
+            /* Win11 26100 keeps LoadReason == LoadReasonDynamicLoad (4) for DONT_RESOLVE_DLL_REFERENCES. */
             if (sxs_redirect && m->ldr) __atomic_fetch_or(&m->ldr->Flags, LDRP_REDIRECTED, __ATOMIC_RELEASE);
             bool skip_imports = m->exe_as_library || steam_redirect(m, path);   /* Proton's lsteamclient bridge for the Windows Steam client */
             DWORD ierr = ERROR_MOD_NOT_FOUND, pre = 0;
@@ -7431,8 +7437,8 @@ static bool init_module_rec(tt_module *m, std::vector<tt_module *> &visiting, vo
         if (m != tt_main_module && !m->ldr->InInitializationOrderLinks.Flink)
             list_append(&ldr_data->InInitializationOrderModuleList, &m->ldr->InInitializationOrderLinks);
         if (m->ldr->DdagNode) __atomic_store_n(&m->ldr->DdagNode->State, LdrModulesInitializing, __ATOMIC_RELEASE);
-        ULONG pre_flags = LDRP_ENTRY_PROCESSED | (m != tt_main_module && !m->exe_as_library ? LDRP_PROCESS_ATTACH_CALLED : 0u);
-        __atomic_fetch_or(&m->ldr->Flags, pre_flags, __ATOMIC_RELEASE);
+        if (m != tt_main_module && !m->exe_as_library)
+            __atomic_fetch_or(&m->ldr->Flags, LDRP_PROCESS_ATTACH_CALLED, __ATOMIC_RELEASE);
     }
     call_tls_callbacks(m, DLL_PROCESS_ATTACH);
     if (m != tt_main_module && tt_module_entry(m)) {

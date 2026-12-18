@@ -241,10 +241,10 @@ static int test_priority_affinity(void)
     }
     SetLastError(0);
     PCHECK(!GetPriorityClass(bad) && GetLastError() == ERROR_INVALID_HANDLE);
-    /* affinity */
+    /* affinity (Win11 26100 sweep110: NULL out-ptr raises 0xC0000005 AV; invalid handle -> ERROR_INVALID_HANDLE) */
     DWORD_PTR pm = 0, sm = 0;
     SetLastError(0);
-    PCHECK(!GetProcessAffinityMask(GetCurrentProcess(), NULL, &sm) && GetLastError() == ERROR_INVALID_PARAMETER);
+    PCHECK(!GetProcessAffinityMask(NULL, &pm, &sm) && GetLastError() == ERROR_INVALID_HANDLE);
     PCHECK(GetProcessAffinityMask(GetCurrentProcess(), &pm, &sm) && pm && pm == sm);
     SetLastError(0);
     PCHECK(!SetThreadAffinityMask(me, 0) && GetLastError() == ERROR_INVALID_PARAMETER);

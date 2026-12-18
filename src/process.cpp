@@ -1179,10 +1179,12 @@ static void thread_attach_calls(void *p)
 {
     tt_thread *t = (tt_thread *)p;
     uint16_t sf = thread_same_teb_flags(t);
-    if (!(sf & TEB_STF_SKIP_LOADER_INIT)) {
+    /* Win11 26100: SKIP_THREAD_ATTACH skips both static .tls allocation (TEB->ThreadLocalStoragePointer stays NULL)
+     * and DLL_THREAD_ATTACH notifications. */
+    if (!(sf & (TEB_STF_SKIP_THREAD_ATTACH | TEB_STF_SKIP_LOADER_INIT)))
         tt_tls_alloc_for_thread(t);
+    if (!(sf & TEB_STF_SKIP_LOADER_INIT))
         tt_fls_thread_init(t);
-    }
     apply_pending(t);   /* priority/affinity set before it ran */
     if (tt_dbg_on) tt_dbg_thread_start(t);   /* CREATE_THREAD_DEBUG_EVENT, before DLL_THREAD_ATTACH as on Windows */
     if (!(sf & (TEB_STF_SKIP_THREAD_ATTACH | TEB_STF_SKIP_LOADER_INIT)))

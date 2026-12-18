@@ -1098,7 +1098,10 @@ static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int le
         }
     } else {
         if (dword_only && len < 4) return fault();
-        if (byte_bool) v = *(const unsigned char *)val != 0;
+        if (byte_bool) {
+            if (len >= 4) { int iv = 0; memcpy(&iv, val, 4); v = iv != 0; }
+            else v = *(const unsigned char *)val != 0;
+        }
         else if (len >= 4) memcpy(&v, val, 4);
         else if (len >= 2) { uint16_t u16 = 0; memcpy(&u16, val, 2); v = u16; }
         else v = *(const unsigned char *)val;   /* BOOL options may be 1 byte */

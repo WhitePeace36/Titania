@@ -257,7 +257,9 @@ void tt_loader::notify_dll(tt_module *m, ULONG reason)
             if (live) { tt::AppCall app; n.fn(reason, &d, n.ctx); }
         }
     }
-    if (reason == 1 && m->ldr) __atomic_fetch_or(&m->ldr->Flags, LDRP_LOAD_NOTIFICATIONS_SENT, __ATOMIC_RELEASE);
+    /* Win11 26100: ntdll.dll never has LDRP_LOAD_NOTIFICATIONS_SENT (Flags & 0x000840EC == 0x0000C4). */
+    if (reason == 1 && m->ldr && !(m->builtin && strcasecmp(m->name, "ntdll.dll") == 0))
+        __atomic_fetch_or(&m->ldr->Flags, LDRP_LOAD_NOTIFICATIONS_SENT, __ATOMIC_RELEASE);
 }
 static WINAPI NTSTATUS tt_LdrRegisterDllNotification(ULONG flags, void (WINAPI *fn)(ULONG, const void *, void *), void *ctx, void **cookie)
 {

@@ -96,8 +96,16 @@ static void check_heap_hdr_common(HANDLE h, const char *label)
     CHECK(rdptr(h, HEAP_HEAP_OFF) == h, "%s Heap != self", label);
     CHECK(rdptr(h, HEAP_BASE_OFF) == h, "%s BaseAddress != self", label);
     CHECK(rd32(h, HEAP_ENCODE_MASK_OFF) == 0x00100000u, "%s EncodeFlagMask=0x%x", label, rd32(h, HEAP_ENCODE_MASK_OFF));
+#ifdef _WIN64
+    /* Win11 26100 x64 (sweep110): _HEAP.Encoding starts with PreviousBlockPrivateData==0 at +0x80, key at +0x88;
+     * VirtualMemoryThreshold is 0x7F00 (508 KiB / 16B granularity). */
+    CHECK(rdptr(h, HEAP_ENCODING_OFF) == NULL && rdptr(h, HEAP_ENCODING_OFF + 8u) != NULL, "%s x64 Encoding mismatch", label);
+    CHECK(rd32(h, HEAP_VM_THRESH_OFF) == 0x7F00u, "%s VirtualMemoryThreshold=0x%x", label, rd32(h, HEAP_VM_THRESH_OFF));
+#else
+    /* Win11 26100 x86 (sweep110): _HEAP.Encoding key starts at +0x50; VirtualMemoryThreshold is 0xFE00 (8B units). */
     CHECK(rdptr(h, HEAP_ENCODING_OFF) != NULL, "%s Encoding is zero", label);
     CHECK(rd32(h, HEAP_VM_THRESH_OFF) == 0xFE00u, "%s VirtualMemoryThreshold=0x%x", label, rd32(h, HEAP_VM_THRESH_OFF));
+#endif
     const LIST_ENTRY *seg_list = (const LIST_ENTRY *)((const BYTE *)h + HEAP_SEG_LIST_OFF);
     const LIST_ENTRY *seg_ent = (const LIST_ENTRY *)((const BYTE *)h + HEAP_SEG_ENTRY_OFF);
     check_list_ring(seg_list, label);
@@ -203,7 +211,8 @@ int main(int argc, char **argv)
     check_heap_hdr_common(ph, "process_heap");
     CHECK(rd32(ph, HEAP_FLAGS_OFF) == HEAP_GROWABLE_BIT, "proc Flags=0x%x", rd32(ph, HEAP_FLAGS_OFF));
     CHECK(rd32(ph, HEAP_FORCEFLAGS_OFF) == 0, "proc ForceFlags=0x%x", rd32(ph, HEAP_FORCEFLAGS_OFF));
-    CHECK(rd16(ph, HEAP_LIST_IDX_OFF) == 1, "proc ProcessHeapsListIndex=%u", rd16(ph, HEAP_LIST_IDX_OFF));
+    /* Win11 26100 (24H2, sweep110): ProcessHeapsListIndex stays 0 on ProcessHeap and private heaps. */
+    CHECK(rd16(ph, HEAP_LIST_IDX_OFF) == 0, "proc ProcessHeapsListIndex=%u", rd16(ph, HEAP_LIST_IDX_OFF));
     CHECK(rd8(ph, HEAP_FE_TYPE_OFF) == 2, "proc FrontEndHeapType=%u", rd8(ph, HEAP_FE_TYPE_OFF));
 
     /* Check RtlQueryProcessHeapInformation reports HEAP_GROWABLE on process heap */
@@ -249,13 +258,15 @@ int main(int argc, char **argv)
         CHECK(hp != NULL, "HeapCreate growable failed");
         if (hp) {
             check_heap_hdr_common(hp, "priv_growable");
-            CHECK(rd32(hp, HEAP_FLAGS_OFF) == HEAP_GROWABLE_BIT, "priv Flags=0x%x", rd32(hp, HEAP_FLAGS_OFF));
+            /* Win11 26100 (sweep110): HeapCreate sets HEAP_CLASS_1 (0x1000) | HEAP_GROWABLE (0x2) = 0x1002. */
+            CHECK(rd32(hp, HEAP_FLAGS_OFF) == (0x1000u | HEAP_GROWABLE_BIT), "priv Flags=0x%x", rd32(hp, HEAP_FLAGS_OFF));
             CHECK(rd32(hp, HEAP_FORCEFLAGS_OFF) == 0, "priv ForceFlags=0x%x", rd32(hp, HEAP_FORCEFLAGS_OFF));
             CHECK(rd8(hp, HEAP_FE_TYPE_OFF) == 0, "priv initial FrontEndHeapType=%u", rd8(hp, HEAP_FE_TYPE_OFF));
 
             ULONG two = 2;
             CHECK(HeapSetInformation(hp, HeapCompatibilityInformation, &two, sizeof two), "HeapSetInformation(LFH) failed");
-            CHECK(rd8(hp, HEAP_FE_TYPE_OFF) == 2, "priv FrontEndHeapType after LFH=%u", rd8(hp, HEAP_FE_TYPE_OFF));
+            /* Win11 26100 (sweep110): HeapSetInformation(LFH) keeps FrontEndHeapType==0 until allocs activate LFH. */
+            CHECK(rd8(hp, HEAP_FE_TYPE_OFF) == 0, "priv FrontEndHeapType after LFH=%u", rd8(hp, HEAP_FE_TYPE_OFF));
 
             /* Trigger seg0 grow-commit (>8 KiB) + extra segment (>64 KiB) */
             void *blks[10];
@@ -320,11 +331,13 @@ int main(int argc, char **argv)
               "HeapWalk(process_heap) first region mismatch (lpData=%p ph=%p)", pe.lpData, ph);
     }
 
-    /* 3. PEB->NumberOfHeaps / MaximumNumberOfHeaps / ProcessHeaps sync across >16 heaps */
+    /* 3. GetProcessHeaps across >16 heaps & Win11 26100 (24H2) PEB heap list fields */
     {
         DWORD n0 = GetProcessHeaps(0, NULL);
-        CHECK(rd32(peb, PEB_NUM_HEAPS_OFF) == n0, "initial PEB NumberOfHeaps=%u api=%lu",
-              rd32(peb, PEB_NUM_HEAPS_OFF), (unsigned long)n0);
+        /* Win11 26100 (24H2, sweep110): ntdll tracks heaps internally; PEB->NumberOfHeaps==0,
+         * MaximumNumberOfHeaps==16, and _HEAP.ProcessHeapsListIndex==0. */
+        CHECK(rd32(peb, PEB_NUM_HEAPS_OFF) == 0, "initial PEB NumberOfHeaps=%u (want 0 on Win11 26100)",
+              rd32(peb, PEB_NUM_HEAPS_OFF));
         enum { NEXTRA = 24 };
         HANDLE extra[NEXTRA];
         for (int i = 0; i < NEXTRA; i++) {
@@ -334,40 +347,31 @@ int main(int argc, char **argv)
         DWORD n1 = GetProcessHeaps(0, NULL);
         uint32_t peb_n1 = rd32(peb, PEB_NUM_HEAPS_OFF);
         uint32_t peb_max1 = rd32(peb, PEB_MAX_HEAPS_OFF);
-        HANDLE *peb_arr = (HANDLE *)rdptr(peb, PEB_PROC_HEAPS_OFF);
-        CHECK(n1 == n0 + NEXTRA && peb_n1 == n1, "after create: api=%lu peb=%u", (unsigned long)n1, peb_n1);
-        CHECK(peb_max1 >= n1 && peb_max1 >= 32, "PEB MaximumNumberOfHeaps=%u did not grow", peb_max1);
+        CHECK(n1 == n0 + NEXTRA && peb_n1 == 0, "after create: api=%lu peb=%u", (unsigned long)n1, peb_n1);
+        CHECK(peb_max1 < 32, "PEB MaximumNumberOfHeaps=%u (want <32 on Win11 26100)", peb_max1);
         HANDLE api_arr[64];
         DWORD got = GetProcessHeaps(64, api_arr);
-        CHECK(got == n1 && peb_arr != NULL, "GetProcessHeaps(64) got=%lu", (unsigned long)got);
-        if (got == n1 && peb_arr) {
+        CHECK(got == n1 && api_arr[0] == ph, "GetProcessHeaps(64) got=%lu", (unsigned long)got);
+        if (got == n1) {
             for (DWORD i = 0; i < n1; i++) {
-                CHECK(peb_arr[i] == api_arr[i], "ProcessHeaps[%lu] peb=%p api=%p", (unsigned long)i, peb_arr[i], api_arr[i]);
-                CHECK(rd16(peb_arr[i], HEAP_LIST_IDX_OFF) == (uint16_t)(i + 1),
-                      "heap[%lu] ProcessHeapsListIndex=%u (expected %lu)",
-                      (unsigned long)i, rd16(peb_arr[i], HEAP_LIST_IDX_OFF), (unsigned long)(i + 1));
+                CHECK(rd16(api_arr[i], HEAP_LIST_IDX_OFF) == 0,
+                      "heap[%lu] ProcessHeapsListIndex=%u (expected 0 on Win11 26100)",
+                      (unsigned long)i, rd16(api_arr[i], HEAP_LIST_IDX_OFF));
             }
         }
-        /* Destroy scattered heaps (first, middle, last) and verify compaction + index renumbering */
+        /* Destroy scattered heaps (first, middle, last) and verify GetProcessHeaps compaction */
         int del[] = { 0, 5, 12, 23 };
         for (int k = 0; k < 4; k++) {
             CHECK(HeapDestroy(extra[del[k]]), "HeapDestroy extra[%d] failed", del[k]);
             extra[del[k]] = NULL;
         }
         DWORD n2 = GetProcessHeaps(64, api_arr);
-        uint32_t peb_n2 = rd32(peb, PEB_NUM_HEAPS_OFF);
-        peb_arr = (HANDLE *)rdptr(peb, PEB_PROC_HEAPS_OFF);
-        CHECK(n2 == n0 + NEXTRA - 4 && peb_n2 == n2, "after partial destroy: api=%lu peb=%u", (unsigned long)n2, peb_n2);
-        if (n2 == peb_n2 && peb_arr) {
-            for (DWORD i = 0; i < n2; i++) {
-                CHECK(peb_arr[i] == api_arr[i], "post-del ProcessHeaps[%lu] mismatch", (unsigned long)i);
-                CHECK(rd16(peb_arr[i], HEAP_LIST_IDX_OFF) == (uint16_t)(i + 1),
-                      "post-del heap[%lu] ProcessHeapsListIndex=%u", (unsigned long)i, rd16(peb_arr[i], HEAP_LIST_IDX_OFF));
-            }
-        }
+        CHECK(n2 == n0 + NEXTRA - 4 && rd32(peb, PEB_NUM_HEAPS_OFF) == 0,
+              "after partial destroy: api=%lu peb=%u", (unsigned long)n2, rd32(peb, PEB_NUM_HEAPS_OFF));
         for (int i = 0; i < NEXTRA; i++) if (extra[i]) CHECK(HeapDestroy(extra[i]), "cleanup HeapDestroy[%d]", i);
-        CHECK(rd32(peb, PEB_NUM_HEAPS_OFF) == n0, "final PEB NumberOfHeaps=%u expected=%lu",
-              rd32(peb, PEB_NUM_HEAPS_OFF), (unsigned long)n0);
+        CHECK(GetProcessHeaps(0, NULL) == n0 && rd32(peb, PEB_NUM_HEAPS_OFF) == 0,
+              "final GetProcessHeaps=%lu PEB NumberOfHeaps=%u",
+              (unsigned long)GetProcessHeaps(0, NULL), rd32(peb, PEB_NUM_HEAPS_OFF));
     }
 
     /* 4. Debugged child process mirrors 0x40000060 into _HEAP Flags/ForceFlags and clears FrontEndHeapType */

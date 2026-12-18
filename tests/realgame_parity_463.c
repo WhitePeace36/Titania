@@ -184,9 +184,10 @@ static void test_ldr_live_truth(void)
         if (le) {
             CHECK(le->EntryPoint == alt_ep, "ldr->EntryPoint reflects guest update");
             CHECK(le->LoadCount == 1, "M-2: dynamic DLL LoadCount == 1 (got %u)", (unsigned)le->LoadCount);
-            CHECK((le->Flags & (LDRP_IMAGE_DLL | LDRP_ENTRY_PROCESSED | LDRP_PROCESS_ATTACH_CALLED)) ==
-                  (LDRP_IMAGE_DLL | LDRP_ENTRY_PROCESSED | LDRP_PROCESS_ATTACH_CALLED),
-                  "ldr->Flags has IMAGE_DLL|ENTRY_PROCESSED|PROCESS_ATTACH_CALLED (got %#lx)",
+            /* Win11 26100 (sweep110): LDRP_ENTRY_PROCESSED (0x4000) is clear on Win11 26100 modules. */
+            CHECK((le->Flags & (LDRP_IMAGE_DLL | LDRP_PROCESS_ATTACH_CALLED)) ==
+                  (LDRP_IMAGE_DLL | LDRP_PROCESS_ATTACH_CALLED),
+                  "ldr->Flags has IMAGE_DLL|PROCESS_ATTACH_CALLED (got %#lx)",
                   (unsigned long)le->Flags);
             /* M-2: verify LoadCount increments on 2nd LoadLibraryA and decrements on FreeLibrary */
             HMODULE h_ep2 = LoadLibraryA(p_ep);
