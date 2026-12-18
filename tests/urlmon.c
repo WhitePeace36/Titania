@@ -22,12 +22,14 @@ HRESULT WINAPI BindAsyncMoniker(IMoniker *pmk, DWORD grfOpt, IBindStatusCallback
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
 
-/* the sniffed type of (data, size) with an optional URL, proposal and flags; "" on failure, hr in *phr */
-static const WCHAR *mime(const WCHAR *url, const void *data, DWORD size, const WCHAR *proposed, DWORD flags, HRESULT *phr)
+/* the sniffed type of (data, size) with an optional URL, proposal and flags; "" on failure, hr in *phr.
+ * Win11 26100 (sweep22 commit 723fd3570, sweep105 D1 case 0) faults on read-only pBuffer when size > 0;
+ * mime_raw passes data directly (for PAGE_READWRITE guard-page tests), mime copies const literals. */
+static const WCHAR *mime_raw(const WCHAR *url, void *data, DWORD size, const WCHAR *proposed, DWORD flags, HRESULT *phr)
 {
     static WCHAR last[128];
     WCHAR *out = (WCHAR *)0xdeadbeef;
-    HRESULT hr = FindMimeFromData(NULL, url, (void *)data, size, proposed, flags, &out, 0);
+    HRESULT hr = FindMimeFromData(NULL, url, data, size, proposed, flags, &out, 0);
     if (phr) *phr = hr;
     last[0] = 0;
     if (SUCCEEDED(hr)) {
@@ -38,7 +40,18 @@ static const WCHAR *mime(const WCHAR *url, const void *data, DWORD size, const W
         wcscpy(last, L"<out not cleared>");
     return last;
 }
+static const WCHAR *mime(const WCHAR *url, const void *data, DWORD size, const WCHAR *proposed, DWORD flags, HRESULT *phr)
+{
+    BYTE wbuf[1024];
+    void *p = (void *)data;
+    if (data && size > 0 && size <= sizeof wbuf) {
+        memcpy(wbuf, data, size);
+        p = wbuf;
+    }
+    return mime_raw(url, p, size, proposed, flags, phr);
+}
 #define SNIFF(data, size) mime(NULL, data, size, NULL, 0, NULL)
+#define SNIFF_RAW(data, size) mime_raw(NULL, data, size, NULL, 0, NULL)
 
 static void test_args(void)
 {
@@ -70,12 +83,13 @@ static void test_args(void)
     CHECK(!wcscmp(mime(NULL, "GIF89a", 0, L"", 0, &hr), L"") && hr == E_FAIL);
     CHECK(!wcscmp(mime(NULL, "GIF89a", 6, L"", 0, &hr), L"image/gif") && hr == S_OK);
     /* the reserved argument and unknown flags change nothing */
+    char pdf1[] = "%PDF-1.4", pdf2[] = "%PDF-";
     out = NULL;
-    CHECK(FindMimeFromData(NULL, NULL, (void *)"%PDF-1.4", 8, NULL, 0x80000000, &out, 0xffffffff) == S_OK && out && !wcscmp(out, L"application/pdf"));
+    CHECK(FindMimeFromData(NULL, NULL, pdf1, 8, NULL, 0x80000000, &out, 0xffffffff) == S_OK && out && !wcscmp(out, L"application/pdf"));
     CoTaskMemFree(out);
     /* the bind context is not used */
     out = NULL;
-    CHECK(FindMimeFromData((LPBC)0x1234, NULL, (void *)"%PDF-", 5, NULL, 0, &out, 0) == S_OK && out && !wcscmp(out, L"application/pdf"));
+    CHECK(FindMimeFromData((LPBC)0x1234, NULL, pdf2, 5, NULL, 0, &out, 0) == S_OK && out && !wcscmp(out, L"application/pdf"));
     CoTaskMemFree(out);
 }
 
@@ -155,16 +169,16 @@ static void test_end_of_buffer(void)
     };
     for (unsigned i = 0; i < sizeof t / sizeof *t; i++) {
         memcpy(end - t[i].size, t[i].data, t[i].size);
-        const WCHAR *got = SNIFF(end - t[i].size, t[i].size);
+        const WCHAR *got = SNIFF_RAW(end - t[i].size, t[i].size);
         if (wcscmp(got, t[i].mime)) { printf("FAIL end of buffer %u: %ls (expected %ls)\n", i, got, t[i].mime); fails++; }
     }
     /* a whole page of text: only 256 bytes are scanned, the last ones at the page end are never touched */
     memset(mem, 'z', si.dwPageSize);
-    CHECK(!wcscmp(SNIFF(mem, si.dwPageSize), L"text/plain"));
-    CHECK(!wcscmp(SNIFF(end - 300, 300), L"text/plain"));
-    CHECK(!wcscmp(SNIFF(end - 1, 1), L"text/plain"));
+    CHECK(!wcscmp(SNIFF_RAW(mem, si.dwPageSize), L"text/plain"));
+    CHECK(!wcscmp(SNIFF_RAW(end - 300, 300), L"text/plain"));
+    CHECK(!wcscmp(SNIFF_RAW(end - 1, 1), L"text/plain"));
     /* the maximum size with a short readable region would be a caller bug; DWORD max with a 256-byte scan reads 256 bytes */
-    CHECK(!wcscmp(SNIFF(end - 256, 0xffffffff), L"text/plain"));
+    CHECK(!wcscmp(SNIFF_RAW(end - 256, 0xffffffff), L"text/plain"));
     VirtualFree(mem, 0, MEM_RELEASE);
 }
 

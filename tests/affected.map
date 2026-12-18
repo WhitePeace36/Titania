@@ -4220,3 +4220,9 @@ src/ntdll.cpp             ^wave_1214_debug_flight_recorder\b
 src/msgbox.cpp            ^wave_1214_debug_flight_recorder\b
 src/seh.cpp               ^wave_1214_debug_flight_recorder\b
 src/seh32.cpp             ^wave_1214_debug_flight_recorder\b
+# wave_1218_w23_s105_ui_sat: Wave #23 sweep105 D1 & D5 Win11 26100 parity
+src/gdi_dc.cpp            ^wave_1218_w23_s105_ui_sat\b
+src/shell32_fs.cpp        ^wave_1218_w23_s105_ui_sat\b
+src/p4_satellites.cpp     ^wave_1218_w23_s105_ui_sat\b
+src/p4_doc_satellites.cpp ^wave_1218_w23_s105_ui_sat\b
+src/urlmon.cpp            ^wave_1218_w23_s105_ui_sat\b

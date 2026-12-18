@@ -431,10 +431,13 @@ static void test_fs_and_reg(HMODULE sh32, const WCHAR *tmpDir, const WCHAR *tmpF
     CHECK(pSheGetDirW(3, drvCwd) == 0 && (drvCwd[0] == L'C' || drvCwd[0] == L'c') && drvCwd[1] == L':', "H6 SheGetDirW(C:)");
     pSheChgDirW(origCwd);
 
-    /* PathCleanupSpec / PathIsExe / PathYetAnotherMakeUniqueName / PathResolve / SHPathPrepareForWrite */
+    /* PathCleanupSpec / PathIsExe / PathYetAnotherMakeUniqueName / PathResolve / SHPathPrepareForWrite
+     * Win11 26100 (sweep105 fuzz.s105_user32_gdi_shell steps 019/024/039/040): removes illegal chars
+     * on LFN drives and returns PCS_REMOVEDCHAR (0x2), not PCS_REPLACEDCHAR. */
     WCHAR badSpec[64] = L"bad:name*?.txt";
     int pcs = PathCleanupSpec(tmpDir, badSpec);
-    CHECK((pcs & PCS_REPLACEDCHAR) != 0 && wcscmp(badSpec, L"bad-name--.txt") == 0, "PathCleanupSpec: %ls", badSpec);
+    CHECK((pcs & PCS_REMOVEDCHAR) != 0 && !(pcs & PCS_REPLACEDCHAR) && wcscmp(badSpec, L"badname.txt") == 0,
+          "PathCleanupSpec: pcs=%d %ls", pcs, badSpec);
     CHECK(PathIsExe(L"C:\\foo\\bar.EXE"), "PathIsExe(.EXE)");
     CHECK(!PathIsExe(L"C:\\foo\\bar.txt"), "!PathIsExe(.txt)");
 

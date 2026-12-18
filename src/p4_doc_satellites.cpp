@@ -32,6 +32,15 @@ struct RASENTRYDLGW_ {
 static_assert(sizeof(RASENTRYDLGW_) == (TT_64 ? 560u : 548u), "RASENTRYDLGW layout mismatch");
 
 /* ---- msdrm.dll state ---- */
+struct DRM_CLIENT_VERSION_INFO_ {
+    UINT  uStructVersion;
+    DWORD dwVersion[4];
+    WCHAR wszHierarchy[256];
+    WCHAR wszProductId[256];
+    WCHAR wszProductDescription[256];
+};
+static_assert(sizeof(DRM_CLIENT_VERSION_INFO_) == 1556u, "DRM_CLIENT_VERSION_INFO layout mismatch");
+
 static pthread_mutex_t g_msdrm_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t g_msdrm_content_refs = 0;
 
@@ -53,6 +62,27 @@ extern "C" {
 /* ============================================================================
  * 1. msdrm.dll
  * ============================================================================ */
+
+static WINAPI HRESULT tt_DRMGetClientVersion(DRM_CLIENT_VERSION_INFO_ *pDRMClientVersion)
+{
+    if (!pDRMClientVersion || !tt_mem_writable(pDRMClientVersion, sizeof(DRM_CLIENT_VERSION_INFO_)))
+        return E_INVALIDARG;
+    UINT ver = 0;
+    memcpy(&ver, pDRMClientVersion, sizeof(ver));
+    if (ver != 1u) return E_INVALIDARG;
+    DRM_CLIENT_VERSION_INFO_ info = {};
+    info.uStructVersion = 1u;
+    info.dwVersion[0] = 10u;
+    info.dwVersion[1] = 0u;
+    info.dwVersion[2] = 26100u;
+    info.dwVersion[3] = 0u;
+    static const char16_t hier[] = u"Production";
+    static const char16_t desc[] = u"Windows Rights Management Services";
+    memcpy(info.wszHierarchy, hier, sizeof(hier));
+    memcpy(info.wszProductDescription, desc, sizeof(desc));
+    memcpy(pDRMClientVersion, &info, sizeof(info));
+    return S_OK;
+}
 
 static WINAPI HRESULT tt_DRMRegisterContent(BOOL fRegister)
 {
@@ -170,6 +200,7 @@ static WINAPI HRESULT tt_msctfmonitor_DllUnregisterServer(void)
 } // extern "C"
 
 TT_EXPORTS("msdrm", msdrm_api,
+    TT_X(DRMGetClientVersion),
     TT_X(DRMRegisterContent),
     { "DllCanUnloadNow",     (void *)tt_msdrm_DllCanUnloadNow },
     { "DllRegisterServer",   (void *)tt_msdrm_DllRegisterServer },

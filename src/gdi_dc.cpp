@@ -465,8 +465,9 @@ POINT gdi_dp_to_lp_api(const gdi_dc *dc, double x, double y)
     else {
         double ia = d / det, ib = -b / det, ic = -c / det, id = a / det;
         double tx0 = -(e * ia + f * ic), ty0 = -(e * ib + f * id);
-        double itx = (axis && a < 0) ? ceil(tx0 - 0.5) : floor(tx0 + 0.5);
-        double ity = (axis && d < 0) ? ceil(ty0 - 0.5) : floor(ty0 + 0.5);
+        /* Win32k lCvtWithRound rounds the inverse translation half away from zero (sweep105 D5 xfm). */
+        double itx = tx0 >= 0 ? floor(tx0 + 0.5) : ceil(tx0 - 0.5);
+        double ity = ty0 >= 0 ? floor(ty0 + 0.5) : ceil(ty0 - 0.5);
         ox = x * (float)ia + y * (float)ic + itx;
         oy = x * (float)ib + y * (float)id + ity;
     }

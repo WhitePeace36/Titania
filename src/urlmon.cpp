@@ -443,6 +443,8 @@ struct IMediaTypeClassBag_ : tt::IUnknown {
 };
 
 /* Forward declarations of internal exports used across sections */
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
+
 static WINAPI HRESULT tt_FindMimeFromData(void *bc, const WCHAR *url, const void *buf, DWORD size, const WCHAR *proposed, DWORD flags, WCHAR **out, DWORD reserved);
 static WINAPI HRESULT tt_CreateUri(const WCHAR *pwzURI, DWORD dwFlags, ULONG_PTR dwReserved, IUri_ **ppURI);
 static WINAPI HRESULT tt_CoInternetCombineUrlEx(IUri_ *pBaseUri, const WCHAR *pwzRelativeUrl, DWORD dwCombineFlags, IUri_ **ppCombinedUri, ULONG_PTR dwReserved);
@@ -6545,6 +6547,13 @@ static WINAPI HRESULT tt_FindMimeFromData(void *bc, const WCHAR *url, const void
     if (!size) return prop_p ? dup_co_wstr(prop_p, out) : E_FAIL_;
     DWORD scan_len = size < SCAN_MAX ? size : SCAN_MAX;
     if (!tt_mem_readable(buf, scan_len)) return E_INVALIDARG_;
+    if (!tt_mem_writable(const_cast<void *>(buf), scan_len)) {
+        /* Win11 26100 CContentAnalyzer::SampleData writes in-place to pBuffer[scan_len - 1]
+         * (sweep22 commit 723fd3570, sweep105 D1 case 0), faulting on read-only buffers. */
+        ULONG_PTR info[2] = { 1 /* write */, (ULONG_PTR)buf + (ULONG_PTR)(scan_len - 1) };
+        tt_RaiseException(0xC0000005u, 0, 2, info);
+        return E_INVALIDARG_;
+    }
     if (prop_p && weq(prop_p, TEXT_PLAIN) && (flags & FMFD_RESPECTTEXTPLAIN)) return dup_co_wstr(prop_p, out);
     if (prop_p && (weq(prop_p, TEXT_PLAIN) || weq(prop_p, OCTET))) prop_p = nullptr;
     const char16_t *t = sniff((const BYTE *)buf, scan_len, prop_p, flags);
@@ -8907,8 +8916,6 @@ static WINAPI DWORD tt_CDLGetLongPathNameA(char *lpszLongPath, const char *lpszS
     memcpy(lpszLongPath, short_s.c_str(), need);
     return (DWORD)short_s.size();
 }
-
-extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 
 static WINAPI HRESULT tt_CoInstall(ttcom::IBindCtx *pbc, DWORD dwFlags, uCLSSPEC_ *pClassSpec,
                                    void *pQuery, WCHAR *pszCodeBase)

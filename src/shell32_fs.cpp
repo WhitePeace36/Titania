@@ -778,16 +778,15 @@ static WINAPI int tt_PathCleanupSpec(const WCHAR *pszDir, WCHAR *pszSpec)
         WCHAR c = spec[i];
         bool bad = (c < 0x20 || c == u'\\' || c == u'/' || c == u':' || c == u'*' ||
                     c == u'?' || c == u'"' || c == u'<' || c == u'>' || c == u'|');
+        if (bad) {
+            rc |= 0x00000002 /* PCS_REMOVEDCHAR */;
+            continue;
+        }
         if (dir_len + out_i >= 259) {
             rc |= 0x80000000 /* PCS_FATAL */ | 0x00000008 /* PCS_PATHTOOLONG */;
             break;
         }
-        if (bad) {
-            pszSpec[out_i++] = u'-';
-            rc |= 0x00000001 /* PCS_REPLACEDCHAR */;
-        } else {
-            pszSpec[out_i++] = c;
-        }
+        pszSpec[out_i++] = c;
     }
     pszSpec[out_i] = 0;
     return rc;

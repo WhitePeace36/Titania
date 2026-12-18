@@ -4814,6 +4814,87 @@ static WINAPI DWORD tt_TraceRegisterExA(LPCSTR lpszCallerName, DWORD dwFlags)
     return tt_TraceRegisterExW((LPCWSTR)w.c_str(), dwFlags);
 }
 
+static WINAPI DWORD tt_TraceDeregisterW(DWORD dwTraceID)
+{
+    pthread_mutex_lock(&g_misc_mu);
+    size_t erased = g_trace_clients.erase(dwTraceID);
+    pthread_mutex_unlock(&g_misc_mu);
+    if (!erased) { tt_set_last_error(ERROR_INVALID_PARAMETER); return ERROR_INVALID_PARAMETER; }
+    return 0;
+}
+
+static WINAPI DWORD tt_TraceDeregisterA(DWORD dwTraceID) { return tt_TraceDeregisterW(dwTraceID); }
+
+static WINAPI DWORD tt_TraceDeregisterExW(DWORD dwTraceID, DWORD dwFlags)
+{
+    (void)dwFlags;
+    return tt_TraceDeregisterW(dwTraceID);
+}
+
+static WINAPI DWORD tt_TraceDeregisterExA(DWORD dwTraceID, DWORD dwFlags)
+{
+    (void)dwFlags;
+    return tt_TraceDeregisterW(dwTraceID);
+}
+
+static WINAPI DWORD tt_TracePutsExW(DWORD dwTraceID, DWORD dwTracingFlags, LPCWSTR lpszString)
+{
+    (void)dwTracingFlags;
+    if (lpszString && !tt_safe_cwcsnlen(lpszString, 65536, NULL)) return ERROR_INVALID_PARAMETER;
+    pthread_mutex_lock(&g_misc_mu);
+    bool ok = g_trace_clients.count(dwTraceID) != 0;
+    pthread_mutex_unlock(&g_misc_mu);
+    return ok ? 0u : ERROR_INVALID_PARAMETER;
+}
+
+static WINAPI DWORD tt_TracePutsExA(DWORD dwTraceID, DWORD dwTracingFlags, LPCSTR lpszString)
+{
+    (void)dwTracingFlags;
+    if (lpszString && !tt_safe_cstrnlen(lpszString, 65536, NULL)) return ERROR_INVALID_PARAMETER;
+    pthread_mutex_lock(&g_misc_mu);
+    bool ok = g_trace_clients.count(dwTraceID) != 0;
+    pthread_mutex_unlock(&g_misc_mu);
+    return ok ? 0u : ERROR_INVALID_PARAMETER;
+}
+
+static WINAPI DWORD tt_RouterGetErrorStringW(DWORD dwError, LPWSTR *lplpErrorString)
+{
+    if (!lplpErrorString || !tt_mem_writable(lplpErrorString, sizeof(LPWSTR))) return ERROR_INVALID_PARAMETER;
+    *lplpErrorString = NULL;
+    typedef DWORD (WINAPI *ras_err_w_t)(UINT, WCHAR *, DWORD);
+    typedef void *(WINAPI *local_alloc_t)(UINT, SIZE_T);
+    auto ras_err = sat_api<ras_err_w_t>("rasapi32", "RasGetErrorStringW");
+    auto lalloc = sat_api<local_alloc_t>("kernel32", "LocalAlloc");
+    if (!ras_err || !lalloc) return 317u /* ERROR_MR_MID_NOT_FOUND */;
+    WCHAR buf[512] = {};
+    if (ras_err(dwError, buf, 512) != 0 || !buf[0]) return 317u /* ERROR_MR_MID_NOT_FOUND */;
+    size_t len = tt_wcslen(buf);
+    WCHAR *out = (WCHAR *)lalloc(0x0040u /* LPTR */, (len + 1) * sizeof(WCHAR));
+    if (!out) return ERROR_NOT_ENOUGH_MEMORY;
+    memcpy(out, buf, (len + 1) * sizeof(WCHAR));
+    *lplpErrorString = out;
+    return 0;
+}
+
+static WINAPI DWORD tt_RouterGetErrorStringA(DWORD dwError, LPSTR *lplpErrorString)
+{
+    if (!lplpErrorString || !tt_mem_writable(lplpErrorString, sizeof(LPSTR))) return ERROR_INVALID_PARAMETER;
+    *lplpErrorString = NULL;
+    typedef DWORD (WINAPI *ras_err_a_t)(UINT, char *, DWORD);
+    typedef void *(WINAPI *local_alloc_t)(UINT, SIZE_T);
+    auto ras_err = sat_api<ras_err_a_t>("rasapi32", "RasGetErrorStringA");
+    auto lalloc = sat_api<local_alloc_t>("kernel32", "LocalAlloc");
+    if (!ras_err || !lalloc) return 317u /* ERROR_MR_MID_NOT_FOUND */;
+    char buf[512] = {};
+    if (ras_err(dwError, buf, 512) != 0 || !buf[0]) return 317u /* ERROR_MR_MID_NOT_FOUND */;
+    size_t len = strlen(buf);
+    char *out = (char *)lalloc(0x0040u /* LPTR */, len + 1);
+    if (!out) return ERROR_NOT_ENOUGH_MEMORY;
+    memcpy(out, buf, len + 1);
+    *lplpErrorString = out;
+    return 0;
+}
+
 /* ==================================================================
  * EXPORTED FUNCTIONS: 16. MSCAT32 (28 wintrust forwarders)
  * ================================================================== */
@@ -5236,7 +5317,11 @@ TT_EXPORTS("winnls32", winnls32,
     TT_X(WINNLS32EnableIME), TT_X(WINNLS32GetEnableStatus))
 
 TT_EXPORTS("rtutils", rtutils,
-    TT_X(TraceRegisterExA), TT_X(TraceRegisterExW))
+    TT_X(TraceRegisterExA), TT_X(TraceRegisterExW),
+    TT_X(TraceDeregisterA), TT_X(TraceDeregisterW),
+    TT_X(TraceDeregisterExA), TT_X(TraceDeregisterExW),
+    TT_X(TracePutsExA), TT_X(TracePutsExW),
+    TT_X(RouterGetErrorStringA), TT_X(RouterGetErrorStringW))
 
 TT_EXPORTS("mscat32", mscat32,
     { "CryptCATAdminAcquireContext", (void *)tt_mscat_CryptCATAdminAcquireContext },
