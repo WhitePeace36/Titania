@@ -631,8 +631,9 @@ void canonicalize(const WCHAR *url, DWORD flags, wstr &res)
         while (!u.empty() && u.back() > 0 && u.back() <= 0x20) u.pop_back();
         c.out.swap(u);
     }
-    /* URL_ESCAPE_SEGMENT_ONLY is ignored here */
+    /* URL_ESCAPE_SEGMENT_ONLY is ignored here; in UrlCanonicalize, URL_ESCAPE_SPACES_ONLY overrides URL_DONT_ESCAPE_EXTRA_INFO (Win11 26100) */
     DWORD esc = flags & (F_ESCAPE_UNSAFE | F_ESCAPE_SPACES_ONLY | F_ESCAPE_PERCENT | F_DONT_ESCAPE_EXTRA_INFO);
+    if (esc & F_ESCAPE_SPACES_ONLY) esc &= ~F_DONT_ESCAPE_EXTRA_INFO;
     if (esc) { escape_into(c.out.c_str(), esc & ~F_ESCAPE_UNSAFE, res); return; }
     res.swap(c.out);
 }

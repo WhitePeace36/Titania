@@ -585,7 +585,8 @@ static void test_memory_store(void)
     CertFreeCertificateContext(in2);
     CHECK(count_certs(s) == 1);
     CHECK(CertAddCertificateContextToStore(s, c, CERT_STORE_ADD_ALWAYS, NULL) && count_certs(s) == 2);
-    CHECK(CertAddCertificateContextToStore(s, c, CERT_STORE_ADD_REPLACE_EXISTING, NULL) && count_certs(s) == 2);
+    /* Win11 26100: CERT_STORE_ADD_REPLACE_EXISTING replaces all matching copies in the store */
+    CHECK(CertAddCertificateContextToStore(s, c, CERT_STORE_ADD_REPLACE_EXISTING, NULL) && count_certs(s) == 1);
     CHECKERR(CertAddCertificateContextToStore(s, c, 0, NULL), E_INVALIDARG);
     CHECKERR(CertAddCertificateContextToStore(s, c, 8, NULL), E_INVALIDARG);
     CHECKERR(CertAddCertificateContextToStore(s, NULL, CERT_STORE_ADD_ALWAYS, NULL), E_INVALIDARG);
@@ -632,11 +633,11 @@ static void test_memory_store(void)
     CHECKERR(CertAddCertificateContextToStore(NULL, (PCCERT_CONTEXT)dcrl, CERT_STORE_ADD_USE_EXISTING, &detached), E_INVALIDARG);
     CHECK(detached == NULL);
     if (dcrl) CertFreeCRLContext(dcrl);
-    CHECK(count_certs(s) == 4);
+    CHECK(count_certs(s) == 3);
     /* enumeration survives deleting the previous context (CertEnum + delete loops) */
     PCCERT_CONTEXT it = NULL; int seen = 0;
     while ((it = CertEnumCertificatesInStore(s, it))) { seen++; if (seen == 2) CertDeleteCertificateFromStore(CertDuplicateCertificateContext(it)); }
-    CHECK(seen == 4 && count_certs(s) == 3);
+    CHECK(seen == 3 && count_certs(s) == 2);
     CHECKERR(CertEnumCertificatesInStore(NULL, NULL), CRYPT_E_NOT_FOUND);
     HCERTSTORE empty = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
     CHECKERR(CertEnumCertificatesInStore(empty, NULL), CRYPT_E_NOT_FOUND);

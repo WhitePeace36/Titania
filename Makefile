@@ -450,6 +450,7 @@ $(BUILD)/tests/urlmon.exe: TEST_LIBS += -lurlmon
 $(BUILD)/tests/p2_web_436.exe: TEST_LIBS += -lurlmon
 $(BUILD)/tests/p2_2_web_mshtml_487.exe: TEST_LIBS += -lurlmon -lole32 -loleaut32 -luuid
 $(BUILD)/tests/p2_2_web_ifaces_495.exe: TEST_LIBS += -lurlmon -lole32 -loleaut32 -luuid
+$(BUILD)/tests/wave_1134_sweep92_crt_actctx_crypt_sh.exe: TEST_LIBS += -lurlmon
 $(BUILD)/tests/shellns_590.exe: TEST_LIBS += -lshell32 -lole32 -lshlwapi -luuid -lgdi32
 $(BUILD)/tests/p3_shell32_444.exe: TEST_LIBS += -lshell32 -lole32 -lshlwapi -luuid -lcomctl32
 $(BUILD)/tests/wave_888.exe: TEST_LIBS += -lshell32 -lole32 -loleaut32 -lshlwapi -luuid -lgdi32 -luser32

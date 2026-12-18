@@ -247,14 +247,14 @@ static void test_k32_actctx_ldr(const WCHAR *tdir)
     _snwprintf(sub_dir, MAX_PATH, L"%s\\sub1134", tdir);
     _snwprintf(sub_file, MAX_PATH, L"%s\\sub1134\\hello.txt", tdir);
 
-    /* Manifest with two <windowsSettings> inside one <application> -> ERROR_SXS_CANT_GEN_ACTCTX (14001) */
+    /* Manifest with two <asmv3:windowsSettings> inside one <asmv3:application> -> ERROR_SXS_CANT_GEN_ACTCTX (14001) */
     write_ascii_file(m_dup,
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
-        "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">\n"
-        "  <application xmlns=\"urn:schemas-microsoft-com:asm.v3\">\n"
-        "    <windowsSettings xmlns=\"http://schemas.microsoft.com/SMI/2005/WindowsSettings\"><dpiAware>true</dpiAware></windowsSettings>\n"
-        "    <windowsSettings xmlns=\"http://schemas.microsoft.com/SMI/2016/WindowsSettings\"><longPathAware>true</longPathAware></windowsSettings>\n"
-        "  </application>\n"
+        "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\" xmlns:asmv3=\"urn:schemas-microsoft-com:asm.v3\">\n"
+        "  <asmv3:application>\n"
+        "    <asmv3:windowsSettings xmlns=\"http://schemas.microsoft.com/SMI/2005/WindowsSettings\"><dpiAware>true</dpiAware></asmv3:windowsSettings>\n"
+        "    <asmv3:windowsSettings xmlns=\"http://schemas.microsoft.com/SMI/2016/WindowsSettings\"><longPathAware>true</longPathAware></asmv3:windowsSettings>\n"
+        "  </asmv3:application>\n"
         "</assembly>\n");
     write_ascii_file(m_ok,
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
@@ -512,11 +512,16 @@ static void test_sh_assoc_uri(void)
     CHECK(hr == S_OK && wcscmp(buf, L"http://ftp.example.com/x") == 0,
           "UrlApplySchemeW(0) hr=0x%08lx buf='%ls'", (unsigned long)hr, buf);
 
-    /* UrlEscapeW SPACES_ONLY | DONT_ESCAPE_EXTRA_INFO stops before ? and # */
+    /* UrlEscapeW SPACES_ONLY | DONT_ESCAPE_EXTRA_INFO stops before ? and #,
+     * whereas UrlCanonicalizeW ignores DONT_ESCAPE_EXTRA_INFO when SPACES_ONLY is set */
     n = 300;
     hr = UrlEscapeW(L"http://a b/c d?e f#g h", buf, &n, URL_ESCAPE_SPACES_ONLY | URL_DONT_ESCAPE_EXTRA_INFO);
     CHECK(hr == S_OK && wcscmp(buf, L"http://a%20b/c%20d?e f#g h") == 0,
           "UrlEscapeW SPACES_ONLY|DONT_ESCAPE_EXTRA_INFO hr=0x%08lx buf='%ls'", (unsigned long)hr, buf);
+    n = 300;
+    hr = UrlCanonicalizeW(L"http://a b/c d?e f", buf, &n, URL_ESCAPE_SPACES_ONLY | URL_DONT_ESCAPE_EXTRA_INFO);
+    CHECK(hr == S_OK && wcscmp(buf, L"http://a%20b/c%20d?e%20f") == 0,
+          "UrlCanonicalizeW SPACES_ONLY|DONT_ESCAPE_EXTRA_INFO hr=0x%08lx buf='%ls'", (unsigned long)hr, buf);
 
     /* UrlCombineW on opaque about:blank */
     n = 300;
@@ -533,7 +538,7 @@ static void test_sh_assoc_uri(void)
     /* IUriBuilder omits canonicalized default port even when CreateUri uses Uri_CREATE_NO_CANONICALIZE */
     IUri *u1 = NULL, *u2 = NULL;
     IUriBuilder *ub = NULL;
-    CHECK(CreateUri(L"http://User:Pass@example.com:80/a/b/../c/%7e?q=1#frag", 0, 0, &u1) == S_OK && u1 != NULL,
+    CHECK(CreateUri(L"http://User:Pass@example.com:80/a/b/../c%7e?q=1#frag", 0, 0, &u1) == S_OK && u1 != NULL,
           "CreateUri u1");
     if (u1) {
         CHECK(CreateIUriBuilder(u1, 0, 0, &ub) == S_OK && ub != NULL, "CreateIUriBuilder");

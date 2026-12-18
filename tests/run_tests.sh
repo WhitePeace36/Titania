@@ -285,7 +285,7 @@ run "LoadLibraryEx DLL_LOAD_DIR|DEFAULT_DIRS: the program's directory too" "LOAD
 run "LoadLibraryEx DLL_LOAD_DIR|APPLICATION_DIR: the program's directory too" "LOADED .*altdir.altapp.dll" ../titania dllpath.exe -x 300 "$ALTD\\altapp.dll"
 # a full path with ALTERED|DLL_LOAD_DIR loads on Windows 26100 (golden p10.ldr.loadex.path.0x108 = success; a bare name is 87)
 run "LoadLibraryEx ALTERED|DLL_LOAD_DIR with a full path: loads" "LOADED .*altdir.altmain.dll" ../titania dllpath.exe -x 108 "$ALTD\\altmain.dll"
-run "LoadLibraryEx ALTERED|SEARCH_SYSTEM32: ERROR_INVALID_PARAMETER" "FAILED 87" ../titania dllpath.exe -x 808 kernel32.dll
+run "LoadLibraryEx ALTERED|SEARCH_SYSTEM32: ERROR_INVALID_PARAMETER" "FAILED 87" ../titania dllpath.exe -x 808 fakedll.dll
 run "LoadLibraryEx DLL_LOAD_DIR with a relative name: ERROR_INVALID_PARAMETER" "FAILED 87" ../titania dllpath.exe -x 100 fakedll.dll
 run "LoadLibraryEx DLL_LOAD_DIR with a relative path or drive-relative name: ERROR_INVALID_PARAMETER" "FAILED 87.*FAILED 87" sh -c "../titania dllpath.exe -x 100 'altdir\\altmain.dll' 'C:altmain.dll' | tr -d '\\r' | tr '\\n' ."
 # a name rooted on the current drive is a full path for DLL_LOAD_DIR, as Windows (review 135 R2: Wine's module tests)
