@@ -212,18 +212,37 @@ template <class I> struct FormatImpl : I {
     }
     /* IDWriteTextFormat3 */
     HRESULT WINAPI SetFontAxisValues(const DWRITE_FONT_AXIS_VALUE_ *values, UINT32 count) override
-    { LockGuard g(mu);
-        if (count && !values) return E_INVALIDARG;
-        fd.axes.assign(values, values + count);
-        if (count) dwrite_axes_to_wss(values, count, &fd.weight, &fd.stretch, &fd.style);
+    {
+        if (count > 4096) return E_OUTOFMEMORY;
+        size_t cb = 0;
+        if (count && (!values || !tt::checked_mul((size_t)count, sizeof(DWRITE_FONT_AXIS_VALUE_), &cb) || !tt_mem_readable(values, cb)))
+            return E_INVALIDARG;
+        std::vector<DWRITE_FONT_AXIS_VALUE_> copy;
+        if (count) copy.assign(values, values + count);
+        int w = 0, st = 0, sl = 0;
+        if (count) dwrite_axes_to_wss(copy.data(), count, &w, &st, &sl);
+        LockGuard g(mu);
+        fd.axes = std::move(copy);
+        if (count) { fd.weight = w; fd.stretch = st; fd.style = sl; }
         dirty = true;
         return S_OK;
     }
     UINT32 WINAPI GetFontAxisValueCount() override { LockGuard g(mu); return (UINT32)fd.axes.size(); }
     HRESULT WINAPI GetFontAxisValues(DWRITE_FONT_AXIS_VALUE_ *values, UINT32 count) override
-    { LockGuard g(mu);
-        if ((count && !values) || count < fd.axes.size()) return E_INVALIDARG;
-        if (!fd.axes.empty()) memcpy(values, fd.axes.data(), fd.axes.size() * sizeof(DWRITE_FONT_AXIS_VALUE_));
+    {
+        if (count && !values) return E_INVALIDARG;
+        std::vector<DWRITE_FONT_AXIS_VALUE_> copy;
+        {
+            LockGuard g(mu);
+            if (count < fd.axes.size()) return E_INVALIDARG;
+            copy = fd.axes;
+        }
+        size_t cb = 0;
+        if (!copy.empty()) {
+            if (!tt::checked_mul(copy.size(), sizeof(DWRITE_FONT_AXIS_VALUE_), &cb) || !tt_mem_writable(values, cb))
+                return E_INVALIDARG;
+            memcpy(values, copy.data(), cb);
+        }
         return S_OK;
     }
     DWRITE_AUTOMATIC_FONT_AXES_ WINAPI GetAutomaticFontAxes() override { LockGuard g(mu); return fd.auto_axes; }
@@ -1469,10 +1488,17 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     /* ---- IDWriteTextLayout4 */
     HRESULT WINAPI SetFontAxisValues(const DWRITE_FONT_AXIS_VALUE_ *values, UINT32 count, DWRITE_TEXT_RANGE_ r) override
     {
-        if (count && !values) return E_INVALIDARG;
+        if (count > 4096) return E_OUTOFMEMORY;
+        size_t cb = 0;
+        if (count && (!values || !tt::checked_mul((size_t)count, sizeof(DWRITE_FONT_AXIS_VALUE_), &cb) || !tt_mem_readable(values, cb)))
+            return E_INVALIDARG;
+        std::vector<DWRITE_FONT_AXIS_VALUE_> copy;
+        if (count) copy.assign(values, values + count);
+        int w = 0, st = 0, sl = 0;
+        if (count) dwrite_axes_to_wss(copy.data(), count, &w, &st, &sl);
         return set_range(r, [&](Props &p) {
-            p.axes.assign(values, values + count);
-            if (count) dwrite_axes_to_wss(values, count, &p.weight, &p.stretch, &p.style);
+            p.axes = copy;
+            if (count) { p.weight = w; p.stretch = st; p.style = sl; }
         });
     }
     UINT32 WINAPI GetFontAxisValueCount(UINT32 pos) override
@@ -1480,10 +1506,24 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         return (UINT32)spans[span_at(pos)].p.axes.size();
     }
     HRESULT WINAPI GetFontAxisValues(UINT32 pos, DWRITE_FONT_AXIS_VALUE_ *values, UINT32 count, DWRITE_TEXT_RANGE_ *r) override
-    { LockGuard g(mu);
-        const Props &p = get_range(pos, r);
-        if ((count && !values) || count < p.axes.size()) return E_INVALIDARG;
-        if (!p.axes.empty()) memcpy(values, p.axes.data(), p.axes.size() * sizeof(DWRITE_FONT_AXIS_VALUE_));
+    {
+        if (count && !values) return E_INVALIDARG;
+        if (r && !tt_mem_writable(r, sizeof *r)) return E_INVALIDARG;
+        std::vector<DWRITE_FONT_AXIS_VALUE_> copy;
+        DWRITE_TEXT_RANGE_ out_r = {};
+        {
+            LockGuard g(mu);
+            const Props &p = get_range(pos, &out_r);
+            if (count < p.axes.size()) return E_INVALIDARG;
+            copy = p.axes;
+        }
+        size_t cb = 0;
+        if (!copy.empty()) {
+            if (!tt::checked_mul(copy.size(), sizeof(DWRITE_FONT_AXIS_VALUE_), &cb) || !tt_mem_writable(values, cb))
+                return E_INVALIDARG;
+            memcpy(values, copy.data(), cb);
+        }
+        if (r) *r = out_r;
         return S_OK;
     }
     HRESULT WINAPI GetLineMetrics(DWRITE_LINE_METRICS1_ *m, UINT32 max, UINT32 *count) override
@@ -1712,14 +1752,20 @@ HRESULT dwrite_create_text_format3(const WCHAR *family, IDWriteFontCollection *c
     using namespace tt_dwrite_layout;
     if (!out) return E_INVALIDARG;
     *out = NULL;
-    if (!family || !locale || !(size > 0) || (num_axis && !axis_values)) return E_INVALIDARG;
+    if (num_axis > 4096) return E_OUTOFMEMORY;
+    size_t cb = 0;
+    if (!family || !locale || !(size > 0) ||
+        (num_axis && (!axis_values || !tt::checked_mul((size_t)num_axis, sizeof(DWRITE_FONT_AXIS_VALUE_), &cb) || !tt_mem_readable(axis_values, cb))))
+        return E_INVALIDARG;
+    std::vector<DWRITE_FONT_AXIS_VALUE_> copy;
+    if (num_axis) copy.assign(axis_values, axis_values + num_axis);
     int weight = 400, stretch = 5, style = 0;
-    dwrite_axes_to_wss(axis_values, num_axis, &weight, &stretch, &style);
+    if (num_axis) dwrite_axes_to_wss(copy.data(), num_axis, &weight, &stretch, &style);
     auto *f = new (std::nothrow) TextFormat();
     if (!f) return E_OUTOFMEMORY;
     f->fd.coll = ref(c); f->fd.family = W(family); f->fd.locale = lower_locale(locale);
     f->fd.weight = weight; f->fd.style = style; f->fd.stretch = stretch; f->fd.size = size; f->fd.tab = size * 4;
-    if (num_axis) f->fd.axes.assign(axis_values, axis_values + num_axis);
+    f->fd.axes = std::move(copy);
     *out = static_cast<IDWriteTextFormat3 *>(f);
     return S_OK;
 }

@@ -315,7 +315,11 @@ struct FontFaceReference final : tt::Com<FontFaceReference, IDWriteFontFaceRefer
     HRESULT WINAPI GetFontAxisValues(DWRITE_FONT_AXIS_VALUE_ *values, UINT32 num_values) override
     {
         if ((num_values && !values) || num_values < axis_values.size()) return E_INVALIDARG;
-        if (!axis_values.empty()) memcpy(values, axis_values.data(), axis_values.size() * sizeof(DWRITE_FONT_AXIS_VALUE_));
+        size_t cb = 0;
+        if (!axis_values.empty()) {
+            if (!tt::checked_mul(axis_values.size(), sizeof(DWRITE_FONT_AXIS_VALUE_), &cb) || !tt_mem_writable(values, cb)) return E_INVALIDARG;
+            memcpy(values, axis_values.data(), cb);
+        }
         return S_OK;
     }
 };
@@ -837,7 +841,10 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
     {
         if (!fontset) return E_INVALIDARG;
         *fontset = NULL;
-        if (num_indices && !indices) return E_INVALIDARG;
+        if (num_indices > 65536) return E_OUTOFMEMORY;
+        size_t cb = 0;
+        if (num_indices && (!indices || !tt::checked_mul((size_t)num_indices, sizeof(UINT32), &cb) || !tt_mem_readable(indices, cb)))
+            return E_INVALIDARG;
         for (UINT32 i = 0; i < num_indices; i++) if (indices[i] >= entries.size()) return E_INVALIDARG;
         auto *fs = new (std::nothrow) FontSet();
         if (!fs) return E_OUTOFMEMORY;
@@ -1272,8 +1279,12 @@ struct FontSetBuilder final : tt::Com<FontSetBuilder, IDWriteFontSetBuilder2> {
         const DWRITE_FONT_AXIS_RANGE_ *axis_ranges, UINT32 num_ranges,
         const DWRITE_FONT_PROPERTY_ *props, UINT32 num_properties) override
     {
-        if (!fontfile || (simulations & ~3) != 0 || (num_values && !axis_values) ||
-            (num_ranges && !axis_ranges) || (num_properties && !props))
+        if (num_values > 4096 || num_ranges > 4096 || num_properties > 4096) return E_OUTOFMEMORY;
+        size_t cb = 0;
+        if (!fontfile || (simulations & ~3) != 0 ||
+            (num_values && (!axis_values || !tt::checked_mul((size_t)num_values, sizeof(DWRITE_FONT_AXIS_VALUE_), &cb) || !tt_mem_readable(axis_values, cb))) ||
+            (num_ranges && (!axis_ranges || !tt::checked_mul((size_t)num_ranges, sizeof(DWRITE_FONT_AXIS_RANGE_), &cb) || !tt_mem_readable(axis_ranges, cb))) ||
+            (num_properties && (!props || !tt::checked_mul((size_t)num_properties, sizeof(DWRITE_FONT_PROPERTY_), &cb) || !tt_mem_readable(props, cb))))
             return E_INVALIDARG;
         for (UINT32 i = 0; i < num_properties; i++)
             if (!valid_prop_id(props[i].propertyId) || !props[i].propertyValue) return E_INVALIDARG;
@@ -1346,7 +1357,11 @@ HRESULT dwrite_create_font_face_ref1(IDWriteFontFile *file, const std::string &u
 {
     if (!out) return E_INVALIDARG;
     *out = NULL;
-    if ((!file && unix_path.empty()) || (sims & ~3) != 0 || (num_axes && !axes)) return E_INVALIDARG;
+    if (num_axes > 4096) return E_OUTOFMEMORY;
+    size_t cb = 0;
+    if ((!file && unix_path.empty()) || (sims & ~3) != 0 ||
+        (num_axes && (!axes || !tt::checked_mul((size_t)num_axes, sizeof(DWRITE_FONT_AXIS_VALUE_), &cb) || !tt_mem_readable(axes, cb))))
+        return E_INVALIDARG;
     auto *r = new (std::nothrow) tt_dwrite_fontset::FontFaceReference();
     if (!r) return E_OUTOFMEMORY;
     if (file) { file->AddRef(); r->file.store(file, std::memory_order_relaxed); }

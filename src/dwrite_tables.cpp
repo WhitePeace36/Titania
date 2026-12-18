@@ -558,8 +558,10 @@ struct PaintReader final : tt::Com<PaintReader, IDWritePaintReader> {
     }
     HRESULT WINAPI SetCustomColorPalette(const DWRITE_COLOR_F_ *entries, UINT32 count) override
     {
-        if (count && !entries) return E_INVALIDARG;
         if (count > 65536) return E_OUTOFMEMORY;
+        size_t cb = 0;
+        if (count && (!entries || !tt::checked_mul((size_t)count, sizeof(DWRITE_COLOR_F_), &cb) || !tt_mem_readable(entries, cb)))
+            return E_INVALIDARG;
         custom_palette = true;
         palette.assign(entries, entries + count);
         return S_OK;

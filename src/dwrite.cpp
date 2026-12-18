@@ -843,7 +843,11 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
         HRESULT WINAPI GetFontAxisValues(DWRITE_FONT_AXIS_VALUE_ *values, UINT32 num_values) override
         {
             if ((num_values && !values) || num_values < p->axis_values.size()) return E_INVALIDARG;
-            if (!p->axis_values.empty()) memcpy(values, p->axis_values.data(), p->axis_values.size() * sizeof(DWRITE_FONT_AXIS_VALUE_));
+            size_t cb = 0;
+            if (!p->axis_values.empty()) {
+                if (!tt::checked_mul(p->axis_values.size(), sizeof(DWRITE_FONT_AXIS_VALUE_), &cb) || !tt_mem_writable(values, cb)) return E_INVALIDARG;
+                memcpy(values, p->axis_values.data(), cb);
+            }
             return S_OK;
         }
     };
@@ -1247,14 +1251,18 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
         if (!f || (f & ~IMG_MASK) || (f & (f - 1))) return E_INVALIDARG;
         return S_OK;
     }
-    void WINAPI ReleaseGlyphImageData(void *context) override { free(context); }
+    void WINAPI ReleaseGlyphImageData(void *context) override { (void)context; }
 
     /* ---- IDWriteFontFace5 */
     UINT32 WINAPI GetFontAxisValueCount() override { return (UINT32)axis_values.size(); }
     HRESULT WINAPI GetFontAxisValues(DWRITE_FONT_AXIS_VALUE_ *values, UINT32 value_count) override
     {
         if ((value_count && !values) || value_count < axis_values.size()) return E_INVALIDARG;
-        if (!axis_values.empty()) memcpy(values, axis_values.data(), axis_values.size() * sizeof(DWRITE_FONT_AXIS_VALUE_));
+        size_t cb = 0;
+        if (!axis_values.empty()) {
+            if (!tt::checked_mul(axis_values.size(), sizeof(DWRITE_FONT_AXIS_VALUE_), &cb) || !tt_mem_writable(values, cb)) return E_INVALIDARG;
+            memcpy(values, axis_values.data(), cb);
+        }
         return S_OK;
     }
     BOOL WINAPI HasVariations() override { return has_variations ? TRUE : FALSE; }
@@ -3230,7 +3238,10 @@ HRESULT dwrite_create_face_from_file_axes(IDWriteFontFile *file, const std::stri
 {
     if (!out) return E_INVALIDARG;
     *out = NULL;
-    if (num_axes && !axes) return E_INVALIDARG;
+    if (num_axes > 4096) return E_OUTOFMEMORY;
+    size_t cb = 0;
+    if (num_axes && (!axes || !tt::checked_mul((size_t)num_axes, sizeof(DWRITE_FONT_AXIS_VALUE_), &cb) || !tt_mem_readable(axes, cb)))
+        return E_INVALIDARG;
     FontFace *ff = NULL;
     HRESULT hr = make_face(file, unix_path, index, sims, &ff, std::move(d), axes, num_axes);
     *out = ff;
@@ -3680,7 +3691,7 @@ HRESULT dwrite_unpack_font_file(DWRITE_CONTAINER_TYPE_ container_type, const voi
         uint32_t woff_len = be32(b + 8);
         uint16_t num_tables = be16(b + 12);
         uint32_t total_sfnt = be32(b + 16);
-        if (!num_tables || woff_len > data_size || 44u + (uint64_t)num_tables * 20u > data_size || total_sfnt > (128u << 20))
+        if (!num_tables || num_tables >= 4096 || woff_len > data_size || 44u + (uint64_t)num_tables * 20u > data_size || total_sfnt > (128u << 20))
             return DWRITE_E_FILEFORMAT;
         uint32_t sfnt_off = 12u + (uint32_t)num_tables * 16u;
         uint64_t need = sfnt_off;

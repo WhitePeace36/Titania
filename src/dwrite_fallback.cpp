@@ -229,7 +229,11 @@ HRESULT WINAPI FontFallback::MapCharacters(IDWriteTextAnalysisSource *src, UINT3
     if (mapped_len) *mapped_len = 0;
     if (scale) *scale = 1.0f;
     if (fontface) *fontface = nullptr;
-    if (!src || !mapped_len || !scale || !fontface || (num_values && !axis_values)) return E_INVALIDARG;
+    if (num_values > 4096) return E_OUTOFMEMORY;
+    size_t cb = 0;
+    if (!src || !mapped_len || !scale || !fontface ||
+        (num_values && (!axis_values || !tt::checked_mul((size_t)num_values, sizeof(DWRITE_FONT_AXIS_VALUE_), &cb) || !tt_mem_readable(axis_values, cb))))
+        return E_INVALIDARG;
     int weight = 400, stretch = 5, style = 0;
     dwrite_axes_to_wss(axis_values, num_values, &weight, &stretch, &style);
     IDWriteFont *font = nullptr;
