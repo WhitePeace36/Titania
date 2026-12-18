@@ -837,8 +837,103 @@ static WINAPI BOOL tt_ChooseFontA(void *cf) { return choose_font_common((CHOOSEF
 
 static WINAPI HANDLE tt_LoadAlterBitmap(int id, DWORD rgbReplace, DWORD rgbInstead)
 {
-    (void)id; (void)rgbReplace; (void)rgbInstead;
-    return nullptr;
+    if (id <= 0 || id > 0xFFFF) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    UI("kernel32", GetModuleHandleW, HMODULE (WINAPI *)(const WCHAR *));
+    UI("kernel32", FindResourceW, HANDLE (WINAPI *)(HMODULE, const WCHAR *, const WCHAR *));
+    UI("kernel32", LoadResource, HANDLE (WINAPI *)(HMODULE, HANDLE));
+    UI("kernel32", LockResource, void *(WINAPI *)(HANDLE));
+    UI("kernel32", SizeofResource, DWORD (WINAPI *)(HMODULE, HANDLE));
+    UI("gdi32", CreateDIBSection, HANDLE (WINAPI *)(HDC, const void *, UINT, void **, HANDLE, DWORD));
+    if (!GetModuleHandleW_ || !FindResourceW_ || !LoadResource_ || !LockResource_ || !SizeofResource_ || !CreateDIBSection_)
+        return nullptr;
+
+    static const WCHAR kComdlg[] = { 'c','o','m','d','l','g','3','2','.','d','l','l',0 };
+    const WCHAR *res_name = (const WCHAR *)(uintptr_t)(WORD)id;
+    const WCHAR *rt_bitmap = (const WCHAR *)(uintptr_t)2;
+    HMODULE hmod = GetModuleHandleW_(kComdlg);
+    HANDLE hres = hmod ? FindResourceW_(hmod, res_name, rt_bitmap) : nullptr;
+    if (!hres) {
+        hmod = GetModuleHandleW_(nullptr);
+        hres = hmod ? FindResourceW_(hmod, res_name, rt_bitmap) : nullptr;
+    }
+    if (!hres) return nullptr;
+
+    DWORD rsize = SizeofResource_(hmod, hres);
+    HANDLE hglob = LoadResource_(hmod, hres);
+    const BYTE *src = hglob ? (const BYTE *)LockResource_(hglob) : nullptr;
+    if (!src || rsize < 40) return nullptr;
+
+    struct Bih_ {
+        DWORD biSize;
+        LONG  biWidth, biHeight;
+        WORD  biPlanes, biBitCount;
+        DWORD biCompression, biSizeImage;
+        LONG  biXPelsPerMeter, biYPelsPerMeter;
+        DWORD biClrUsed, biClrImportant;
+    };
+    Bih_ bih{};
+    memcpy(&bih, src, sizeof(bih));
+    if (bih.biSize < 40 || bih.biSize > rsize || bih.biWidth <= 0 || bih.biHeight == 0)
+        return nullptr;
+    DWORD height = (DWORD)(bih.biHeight < 0 ? -(int64_t)bih.biHeight : (int64_t)bih.biHeight);
+    if (bih.biWidth > 16384 || height > 16384) return nullptr;
+
+    DWORD ncolors = 0;
+    if (bih.biBitCount <= 8) {
+        if (bih.biBitCount != 1 && bih.biBitCount != 4 && bih.biBitCount != 8) return nullptr;
+        ncolors = bih.biClrUsed ? bih.biClrUsed : (1u << bih.biBitCount);
+        if (ncolors > 256) return nullptr;
+    } else if (bih.biBitCount != 24 && bih.biBitCount != 32) {
+        return nullptr;
+    }
+    size_t hdr_bytes = (size_t)bih.biSize + (size_t)ncolors * 4u;
+    if (hdr_bytes > rsize) return nullptr;
+
+    std::vector<BYTE> hdr(src, src + hdr_bytes);
+    BYTE rep_r = (BYTE)(rgbReplace & 0xFFu);
+    BYTE rep_g = (BYTE)((rgbReplace >> 8) & 0xFFu);
+    BYTE rep_b = (BYTE)((rgbReplace >> 16) & 0xFFu);
+    BYTE ins_r = (BYTE)(rgbInstead & 0xFFu);
+    BYTE ins_g = (BYTE)((rgbInstead >> 8) & 0xFFu);
+    BYTE ins_b = (BYTE)((rgbInstead >> 16) & 0xFFu);
+
+    if (ncolors > 0) {
+        BYTE *pal = hdr.data() + bih.biSize;
+        for (DWORD i = 0; i < ncolors; i++) {
+            BYTE *q = pal + i * 4;
+            if (q[0] == rep_b && q[1] == rep_g && q[2] == rep_r) {
+                q[0] = ins_b; q[1] = ins_g; q[2] = ins_r;
+            }
+        }
+    }
+
+    size_t row_bits = (size_t)(DWORD)bih.biWidth * (size_t)bih.biBitCount;
+    size_t stride = ((row_bits + 31u) / 32u) * 4u;
+    size_t img_bytes = stride * (size_t)height;
+    if (hdr_bytes + img_bytes > rsize) return nullptr;
+
+    void *bits = nullptr;
+    HANDLE hbmp = CreateDIBSection_(nullptr, hdr.data(), 0 /* DIB_RGB_COLORS */, &bits, nullptr, 0);
+    if (!hbmp || !bits) return nullptr;
+    memcpy(bits, src + hdr_bytes, img_bytes);
+
+    if (ncolors == 0 && bih.biCompression == 0 /* BI_RGB */) {
+        size_t bpp = bih.biBitCount / 8u;
+        BYTE *dst = (BYTE *)bits;
+        for (DWORD y = 0; y < height; y++) {
+            BYTE *row = dst + (size_t)y * stride;
+            for (LONG x = 0; x < bih.biWidth; x++) {
+                BYTE *px = row + (size_t)x * bpp;
+                if (px[0] == rep_b && px[1] == rep_g && px[2] == rep_r) {
+                    px[0] = ins_b; px[1] = ins_g; px[2] = ins_r;
+                }
+            }
+        }
+    }
+    return hbmp;
 }
 
 static WINAPI LRESULT tt_WantArrows(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)

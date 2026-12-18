@@ -1583,7 +1583,10 @@ static WINAPI LONG tt_WerpRestartApplication(HANDLE hProcess, DWORD dwFlags, con
 
 static WINAPI LONG tt_WerpShowNXNotification(void *pInfo)
 {
-    (void)pInfo;
+    std::u16string app;
+    if (!read_guest_wstr((const WCHAR *)pInfo, 32768, app, nullptr) || app.empty())
+        return WER_E_INVALIDARG;
+    TT_TRACE("wer: WerpShowNXNotification app len=%zu (headless)\n", app.size());
     return WER_S_OK;
 }
 

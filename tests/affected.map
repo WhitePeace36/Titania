@@ -3744,3 +3744,15 @@ src/eat_grouped_sat.cpp   ^(eat_sparse_grouped_472|wave_1163_p1_core_net_gfx_stu
 src/msi_ext.cpp           ^(msi|wave_1163_p1_core_net_gfx_stubs)\b
 src/d3dcompiler.cpp       ^(d3dcompiler|d3dcompiler_dxbc|wave_1163_p1_core_net_gfx_stubs)\b
 src/d3d10.cpp             ^(d3d10|wave_1163_p1_core_net_gfx_stubs)\b
+
+# wave_1164: P1+P2 final tail stub burn-down & missing exports
+tests/wave_1164_p1_p2_final_tail.c ^wave_1164_p1_p2_final_tail\b
+src/wininet.cpp           ^(wininet|wave_1164_p1_p2_final_tail)\b
+src/eat_grouped_sat.cpp   ^(eat_sparse_grouped_472|wave_1164_p1_p2_final_tail)\b
+src/dplay.cpp             ^(wave_1164_p1_p2_final_tail)\b
+src/comdlg_extra.cpp      ^(eat_sparse_p4_471|wave_1164_p1_p2_final_tail)\b
+src/wer.cpp               ^(p2_diag_441|wave_1164_p1_p2_final_tail)\b
+src/p2_security_ext.cpp   ^(base_fwd_538|p2_sec_439|wave_1164_p1_p2_final_tail)\b
+src/crt_c99.cpp           ^(crt|crtext|wave_1164_p1_p2_final_tail)\b
+src/ddraw.cpp             ^(ddraw|wave_1164_p1_p2_final_tail)\b
+src/loader_builtin.cpp    ^(wave_1164_p1_p2_final_tail)\b

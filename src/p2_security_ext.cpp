@@ -1458,6 +1458,7 @@ struct DsAllocState {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     std::unordered_set<void *> spn_allocs;
     std::unordered_set<void *> res_allocs;
+    std::unordered_set<void *> dc_info_allocs;
     std::unordered_map<void *, size_t> cred_allocs;
 };
 DsAllocState &ds_alloc_state() { static DsAllocState s; return s; }
@@ -2773,9 +2774,20 @@ static WINAPI DWORD tt_DsGetDomainControllerInfoA(HANDLE hDs, const char *dom, D
 }
 
 static WINAPI void tt_DsFreeDomainControllerInfoW(DWORD level, DWORD cInfo, void *pInfo)
-{ (void)level; (void)cInfo; (void)pInfo; }
+{
+    if (!pInfo || level < 1 || level > 3 || cInfo == 0) return;
+    bool owned = false;
+    {
+        auto &ds = ds_alloc_state();
+        tt::ScopedLock lk(ds.mu);
+        owned = ds.dc_info_allocs.erase(pInfo) > 0;
+    }
+    if (owned) free(pInfo);
+}
 static WINAPI void tt_DsFreeDomainControllerInfoA(DWORD level, DWORD cInfo, void *pInfo)
-{ (void)level; (void)cInfo; (void)pInfo; }
+{
+    tt_DsFreeDomainControllerInfoW(level, cInfo, pInfo);
+}
 
 static WINAPI DWORD tt_DsMapSchemaGuidsW(HANDLE hDs, DWORD cGuids, void *rGuids, void **ppGuidMap)
 {

@@ -36,7 +36,11 @@ NOT_WIN10 = {('ntdll', 'NtGetPlugPlayEvent'), ('ntdll', 'ZwGetPlugPlayEvent'),
              ('gdi32', 'UpdateICMRegKey'), ('kernel32', 'ConsoleSubst'), ('ole32', 'CoGetState'),
              ('kernel32', 'CreateSocketHandle'), ('kernel32', 'GetHandleContext'), ('kernel32', 'SetHandleContext'),
              ('wininet', 'InternetDebugGetLocalTime'), ('wininet', 'InternetOpenServerPushParse'),
-             ('wininet', 'InternetServerPushParse')} | {('dnsapi', 'DnsServiceNotification%s_%s' % (op, cs))
+             ('wininet', 'InternetServerPushParse'),
+             ('mscoree', 'RunDll@ShimW'),            # Wine spec typo for RunDll32ShimW (which Titania exports)
+             ('msvcrt', '__lc_collate'),             # Win9x/VC4 ghost absent on Win11 26100 (exports __lc_collate_cp)
+             ('imagehlp', 'MarkImageAsRunFromSwap')  # NT4/Win2k ghost absent on Win11 26100 (all 29 Win11 exports present)
+             } | {('dnsapi', 'DnsServiceNotification%s_%s' % (op, cs))
              for op in ('Register', 'Deregister') for cs in ('A', 'UTF8', 'W')} | {('ddraw', n) for n in (
              'DDHAL32_VidMemAlloc', 'DDHAL32_VidMemFree', 'GetNextMipMap', 'HeapVidMemAllocAligned',
              'InternalLock', 'InternalUnlock', 'LateAllocateSurfaceMem', 'VidMemAlloc', 'VidMemAmountFree',

@@ -3475,8 +3475,16 @@ static HRESULT WINAPI dpws_Send(void *)           { return DP_OK_; }
 static HRESULT WINAPI dpws_Open(void *)           { return DP_OK_; }
 static HRESULT WINAPI dpws_Close(void)            { return DP_OK_; }
 static HRESULT WINAPI dpws_CloseEx(void *)        { return DP_OK_; }
-static HRESULT WINAPI dpws_Shutdown(void)         { return DP_OK_; }
-static HRESULT WINAPI dpws_ShutdownEx(void *)     { return DP_OK_; }
+static DWORD gdwDPlaySPRefCount = 0;
+
+static void dplay_sp_ref_dec(void)
+{
+    DWORD cur = __atomic_load_n(&gdwDPlaySPRefCount, __ATOMIC_RELAXED);
+    while (cur > 0 && !__atomic_compare_exchange_n(&gdwDPlaySPRefCount, &cur, cur - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {}
+}
+
+static HRESULT WINAPI dpws_Shutdown(void)         { dplay_sp_ref_dec(); return DP_OK_; }
+static HRESULT WINAPI dpws_ShutdownEx(void *)     { dplay_sp_ref_dec(); return DP_OK_; }
 static HRESULT WINAPI dpws_CreatePlayer(void *)   { return DP_OK_; }
 static HRESULT WINAPI dpws_DeletePlayer(void *)   { return DP_OK_; }
 static HRESULT WINAPI dpws_GetCaps(void *p)
@@ -3538,6 +3546,7 @@ static HRESULT WINAPI tt_SPInit(SPINITDATA_ *lpspData)
 
     lpspData->dwSPHeaderSize = 20; /* sizeof(DPSP_MSG_HEADER) */
     lpspData->dwSPVersion    = 0x00060000u;
+    __atomic_add_fetch(&gdwDPlaySPRefCount, 1, __ATOMIC_ACQ_REL);
     return DP_OK_;
 }
 
@@ -3674,12 +3683,14 @@ TT_EXPORTS("dplayx", dplayx,
     { "DirectPlayEnumerateW",   (void *)tt_DirectPlayEnumerateW },
     { "DirectPlayLobbyCreateA", (void *)tt_DirectPlayLobbyCreateA },
     { "DirectPlayLobbyCreateW", (void *)tt_DirectPlayLobbyCreateW },
+    { "gdwDPlaySPRefCount",     (void *)&gdwDPlaySPRefCount },
     { "DirectPlayEnumerate",    (void *)tt_DirectPlayEnumerateA },
     { "#1",                     (void *)tt_DirectPlayCreate },
     { "#2",                     (void *)tt_DirectPlayEnumerateA },
     { "#3",                     (void *)tt_DirectPlayEnumerateW },
     { "#4",                     (void *)tt_DirectPlayLobbyCreateA },
     { "#5",                     (void *)tt_DirectPlayLobbyCreateW },
+    { "#6",                     (void *)&gdwDPlaySPRefCount },
     { "#9",                     (void *)tt_DirectPlayEnumerateA },
     { "DllCanUnloadNow",        (void *)tt_dp_DllCanUnloadNow },
     { "DllGetClassObject",      (void *)tt_dplayx_DllGetClassObject },

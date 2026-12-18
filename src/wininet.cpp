@@ -7389,7 +7389,18 @@ static WINAPI BOOL tt_ForceNexusLookupExW(BOOL force, WCHAR *reg_url, DWORD *reg
     if ((reg_len && !tt_mem_writable(reg_len, sizeof *reg_len)) || (realm_len && !tt_mem_writable(realm_len, sizeof *realm_len))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return legacy_unsupported("ForceNexusLookupExW");
 }
-static WINAPI BOOL tt_InternetAutodialCallback(DWORD op, const void *param) { (void)op; (void)param; return legacy_unsupported("InternetAutodialCallback"); }
+static WINAPI BOOL tt_InternetAutodialCallback(DWORD op, const void *param)
+{
+    if (param && !tt_mem_readable(param, sizeof(DWORD))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (op > 4) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    return legacy_unsupported("InternetAutodialCallback");
+}
 static WINAPI BOOL tt_InternetFortezzaCommand(DWORD cmd, HANDLE hwnd, DWORD_PTR reserved)
 {
     (void)hwnd; (void)reserved;

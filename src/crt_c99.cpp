@@ -593,7 +593,10 @@ static CDECL size_t tt_mbrtoc16(uint16_t *pc16, const char *s, size_t n, void *p
     return r;
 }
 
+static CDECL void tt__NLG_Return(void) {}
+
 TT_EXPORTS("ucrtbase", ucrt_c99_complex,
+    TT_X(_NLG_Return),
     TT_X(_Cmulcc), TT_X(_Cmulcr), TT_X(_FCmulcc), TT_X(_FCmulcr),
     { "_LCbuild", (void *)tt__Cbuild }, { "_LCmulcc", (void *)tt__Cmulcc }, { "_LCmulcr", (void *)tt__Cmulcr },
     TT_X(cabs), TT_X(cabsf), { "cabsl", (void *)tt_cabs },

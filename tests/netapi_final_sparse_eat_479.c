@@ -500,15 +500,15 @@ static void test_mscms_spooler_event(void)
     CHECK(pEvt && pAssoc, "mscms SpoolerCopyFileEvent / AssociateColorProfileWithDeviceW");
     if (!pEvt || !pAssoc) return;
 
-    /* Invalid parameter / event checks */
+    /* Invalid parameter / event checks (Win11 26100 parity: invalid event leaves GLE unchanged, NULL/empty printer sets ERROR_FILE_NOT_FOUND) */
     SetLastError(0);
-    CHECK(!pEvt(NULL, L"ICM", 1) && GetLastError() == ERROR_INVALID_PARAMETER, "SpoolerCopyFileEvent NULL printer");
+    CHECK(!pEvt(NULL, L"ICM", 1) && GetLastError() == ERROR_FILE_NOT_FOUND, "SpoolerCopyFileEvent NULL printer");
     SetLastError(0);
-    CHECK(!pEvt(L"", L"ICM", 1) && GetLastError() == ERROR_INVALID_PARAMETER, "SpoolerCopyFileEvent empty printer");
+    CHECK(!pEvt(L"", L"ICM", 1) && GetLastError() == ERROR_FILE_NOT_FOUND, "SpoolerCopyFileEvent empty printer");
     SetLastError(0);
-    CHECK(!pEvt(L"TestPrinter479", L"ICM", 0) && GetLastError() == ERROR_INVALID_PARAMETER, "SpoolerCopyFileEvent event 0");
+    CHECK(!pEvt(L"TestPrinter479", L"ICM", 0) && GetLastError() == 0, "SpoolerCopyFileEvent event 0");
     SetLastError(0);
-    CHECK(!pEvt(L"TestPrinter479", L"ICM", 99) && GetLastError() == ERROR_INVALID_PARAMETER, "SpoolerCopyFileEvent event 99");
+    CHECK(!pEvt(L"TestPrinter479", L"ICM", 99) && GetLastError() == 0, "SpoolerCopyFileEvent event 99");
 
     /* All 5 documented COPYFILE_EVENT_* values */
     CHECK(pAssoc(NULL, L"sRGB Color Space Profile.icm", L"TestPrinter479"), "AssociateColorProfileWithDeviceW");

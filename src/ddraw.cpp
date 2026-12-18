@@ -34,6 +34,8 @@
 #include <pthread.h>
 #include <time.h>
 #include <algorithm>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <string>
 
@@ -807,7 +809,7 @@ struct Surface {
 void *g_surf_vptr, *g_tex1_vptr, *g_tex2_vptr;
 Surface *to_surface(void *p)
 {
-    if (!p || !g_surf_vptr || *(void **)p != g_surf_vptr) return nullptr;
+    if (!p || !g_surf_vptr || !tt_mem_readable(p, sizeof(void *)) || *(void **)p != g_surf_vptr) return nullptr;
     return ((SurfIface *)p)->s;
 }
 void *surf_iface(Surface *s, int ver) { return static_cast<ISurf *>(&s->ifs[ver_index(ver)]); }
@@ -838,7 +840,7 @@ struct Palette final : public IPal {
     HRESULT WINAPI SetEntries(DWORD flags, DWORD base, DWORD n, PALETTEENTRY *e) override;
 };
 void *g_pal_vptr;
-Palette *to_palette(void *p) { return p && g_pal_vptr && *(void **)p == g_pal_vptr ? (Palette *)p : nullptr; }
+Palette *to_palette(void *p) { return p && g_pal_vptr && tt_mem_readable(p, sizeof(void *)) && *(void **)p == g_pal_vptr ? (Palette *)p : nullptr; }
 
 struct Clipper final : public IClip {
     LONG refs = 1;
@@ -3833,7 +3835,365 @@ void tt_ddraw_enable_dd3(void *dd)
         if (dd == dd_iface(d, 1) || dd == dd_iface(d, 2) || dd == dd_iface(d, 4) || dd == dd_iface(d, 7)) { d->ex = true; return; }
 }
 
+namespace {
+struct DSoundHelperEntry {
+    void *wndproc;
+    DWORD pid;
+};
+std::unordered_map<HWND, DSoundHelperEntry> g_dsound_helpers;
+pthread_mutex_t g_d3dim_alloc_mu = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_map<void *, size_t> g_d3dim_allocs;
+
+DirectDraw *to_ddraw_locked(void *p)
+{
+    if (!p) return nullptr;
+    for (DirectDraw *d : g_ddraws) {
+        if (p == dd_iface(d, 1) || p == dd_iface(d, 2) || p == dd_iface(d, 3) || p == dd_iface(d, 4) || p == dd_iface(d, 7))
+            return d;
+    }
+    return nullptr;
+}
+} // namespace
+
+static HRESULT WINAPI tt_DDInternalLock(void *lpSurfLcl, void **lpBits)
+{
+    if (lpBits) {
+        if (!tt_mem_writable(lpBits, sizeof(void *))) return DDERR_INVALIDPARAMS;
+        *lpBits = nullptr;
+    }
+    Guard g;
+    Surface *s = to_surface(lpSurfLcl);
+    if (!s) return DDERR_INVALIDPARAMS;
+    if (s->lost) return DDERR_SURFACELOST;
+    if (s->locked) return DDERR_SURFACEBUSY;
+    s->locked = true;
+    if (lpBits) *lpBits = s->st ? s->st->bits : nullptr;
+    return DD_OK;
+}
+
+static HRESULT WINAPI tt_DDInternalUnlock(void *lpSurfLcl)
+{
+    Guard g;
+    Surface *s = to_surface(lpSurfLcl);
+    if (!s) return DDERR_INVALIDPARAMS;
+    if (!s->locked) return DDERR_NOTLOCKED;
+    s->locked = false;
+    s->uniq++;
+    return DD_OK;
+}
+
+static HRESULT WINAPI tt_DSoundHelp(HWND hwnd, void *wndproc, DWORD pid)
+{
+    if (!hwnd) return DDERR_INVALIDPARAMS;
+    w32_load();
+    if (w32.IsWindow && !w32.IsWindow(hwnd)) return DDERR_INVALIDPARAMS;
+    if (wndproc && !dd_code_ptr_ok(wndproc)) return DDERR_INVALIDPARAMS;
+    Guard g;
+    if (wndproc) g_dsound_helpers[hwnd] = { wndproc, pid };
+    else g_dsound_helpers.erase(hwnd);
+    return DD_OK;
+}
+
+/* ---- d3dim.dll / d3dim700.dll Direct3D Immediate-Mode exports ---- */
+
+static HRESULT WINAPI tt_D3DMalloc(void **p_return, size_t size)
+{
+    if (!p_return || !tt_mem_writable(p_return, sizeof(void *))) return DDERR_INVALIDPARAMS;
+    *p_return = nullptr;
+    size_t alloc_sz = size ? size : 1;
+    void *p = calloc(1, alloc_sz);
+    if (!p) return DDERR_OUTOFMEMORY;
+    pthread_mutex_lock(&g_d3dim_alloc_mu);
+    g_d3dim_allocs[p] = alloc_sz;
+    pthread_mutex_unlock(&g_d3dim_alloc_mu);
+    *p_return = p;
+    return DD_OK;
+}
+
+static void WINAPI tt_D3DFree(void *p)
+{
+    if (!p) return;
+    bool owned = false;
+    pthread_mutex_lock(&g_d3dim_alloc_mu);
+    owned = g_d3dim_allocs.erase(p) > 0;
+    pthread_mutex_unlock(&g_d3dim_alloc_mu);
+    if (owned) free(p);
+}
+
+static HRESULT WINAPI tt_D3DRealloc(void **p_return, size_t size)
+{
+    if (!p_return || !tt_mem_writable(p_return, sizeof(void *))) return DDERR_INVALIDPARAMS;
+    void *old_p = *p_return;
+    if (!old_p) return tt_D3DMalloc(p_return, size);
+    if (size == 0) {
+        tt_D3DFree(old_p);
+        *p_return = nullptr;
+        return DD_OK;
+    }
+    pthread_mutex_lock(&g_d3dim_alloc_mu);
+    auto it = g_d3dim_allocs.find(old_p);
+    if (it == g_d3dim_allocs.end()) {
+        pthread_mutex_unlock(&g_d3dim_alloc_mu);
+        return DDERR_INVALIDPARAMS;
+    }
+    size_t old_sz = it->second;
+    void *np = realloc(old_p, size);
+    if (!np) {
+        pthread_mutex_unlock(&g_d3dim_alloc_mu);
+        return DDERR_OUTOFMEMORY;
+    }
+    if (size > old_sz) memset((BYTE *)np + old_sz, 0, size - old_sz);
+    g_d3dim_allocs.erase(it);
+    g_d3dim_allocs[np] = size;
+    pthread_mutex_unlock(&g_d3dim_alloc_mu);
+    *p_return = np;
+    return DD_OK;
+}
+
+static HRESULT WINAPI tt_d3dim_Direct3DCreate(void *lpDD, void **lplpD3D, void *pUnkOuter)
+{
+    if (pUnkOuter) return CLASS_E_NOAGGREGATION;
+    if (!lplpD3D || !tt_mem_writable(lplpD3D, sizeof(void *))) return DDERR_INVALIDPARAMS;
+    *lplpD3D = nullptr;
+    Guard g;
+    DirectDraw *d = to_ddraw_locked(lpDD);
+    if (!d) return DDERR_INVALIDPARAMS;
+    d->d3d1.AddRef();
+    *lplpD3D = static_cast<tt_ddraw_com::ID3D1 *>(&d->d3d1);
+    return DD_OK;
+}
+
+static HRESULT WINAPI tt_d3dim700_Direct3DCreate(void *lpDD, void **lplpD3D, void *pUnkOuter)
+{
+    if (pUnkOuter) return CLASS_E_NOAGGREGATION;
+    if (!lplpD3D || !tt_mem_writable(lplpD3D, sizeof(void *))) return DDERR_INVALIDPARAMS;
+    *lplpD3D = nullptr;
+    Guard g;
+    DirectDraw *d = to_ddraw_locked(lpDD);
+    if (!d) return DDERR_INVALIDPARAMS;
+    d->d3d7.AddRef();
+    *lplpD3D = static_cast<tt_ddraw_com::ID3D7 *>(&d->d3d7);
+    return DD_OK;
+}
+
+static HRESULT WINAPI tt_Direct3DCreateDevice(const GUID *rclsid, void *lpD3D, void *lpDDS, void **lplpD3DDevice, void *pUnkOuter)
+{
+    (void)lpD3D;
+    if (pUnkOuter) return CLASS_E_NOAGGREGATION;
+    if (!lplpD3DDevice || !tt_mem_writable(lplpD3DDevice, sizeof(void *))) return DDERR_INVALIDPARAMS;
+    *lplpD3DDevice = nullptr;
+    if (!rclsid || !tt_mem_readable(rclsid, sizeof(GUID))) return DDERR_INVALIDPARAMS;
+    GUID clsid{};
+    memcpy(&clsid, rclsid, sizeof(GUID));
+    if (clsid != IID_IDirect3DHALDevice && clsid != IID_IDirect3DTnLHalDevice && clsid != IID_IDirect3DRGBDevice &&
+        clsid != IID_IDirect3DRefDevice && clsid != IID_IDirect3DMMXDevice)
+        return DDERR_INVALIDPARAMS;
+    Guard g;
+    Surface *t = to_surface(lpDDS);
+    if (!t || !t->dd) return DDERR_INVALIDPARAMS;
+    if (!(t->desc.caps.dwCaps & DDSCAPS_3DDEVICE)) return DDERR_INVALIDCAPS;
+    if (t->fmt.kind != K_RGB) return DDERR_INVALIDPIXELFORMAT;
+    Device7 *dev = new (std::nothrow) Device7(t->dd, t);
+    if (!dev) return DDERR_OUTOFMEMORY;
+    *lplpD3DDevice = static_cast<tt_ddraw_com::IDev7 *>(dev);
+    return DD_OK;
+}
+
+static HRESULT WINAPI tt_Direct3DCreateTexture(void *lpD3D, void *lpDDS, void **lplpD3DTexture, void *pUnkOuter)
+{
+    (void)lpD3D;
+    if (pUnkOuter) return CLASS_E_NOAGGREGATION;
+    if (!lplpD3DTexture || !tt_mem_writable(lplpD3DTexture, sizeof(void *))) return DDERR_INVALIDPARAMS;
+    *lplpD3DTexture = nullptr;
+    Guard g;
+    Surface *s = to_surface(lpDDS);
+    if (!s) return DDERR_INVALIDPARAMS;
+    s->tex1.AddRef();
+    *lplpD3DTexture = static_cast<tt_ddraw_com::ITex1 *>(&s->tex1);
+    return DD_OK;
+}
+
+static HRESULT WINAPI tt_Direct3DGetSWRastZPixFmts(void *pDDSD, DWORD *pdwCount)
+{
+    if (!pdwCount || !tt_mem_writable(pdwCount, sizeof(DWORD))) return DDERR_INVALIDPARAMS;
+    static const tt_ddraw_com::DDPIXELFORMAT kFmts[2] = {
+        { sizeof(tt_ddraw_com::DDPIXELFORMAT), DDPF_ZBUFFER, 0, 16, 0, 0xFFFFu, 0, 0 },
+        { sizeof(tt_ddraw_com::DDPIXELFORMAT), DDPF_ZBUFFER, 0, 32, 0, 0xFFFFFFFFu, 0, 0 },
+    };
+    if (!pDDSD) {
+        *pdwCount = 2;
+        return DD_OK;
+    }
+    DWORD want = *pdwCount;
+    DWORD n = want < 2 ? want : 2;
+    size_t bytes = (size_t)n * sizeof(tt_ddraw_com::DDPIXELFORMAT);
+    if (bytes && !tt_mem_writable(pDDSD, bytes)) return DDERR_INVALIDPARAMS;
+    if (bytes) memcpy(pDDSD, kFmts, bytes);
+    *pdwCount = n;
+    return DD_OK;
+}
+
+static HRESULT WINAPI tt_Direct3D_HALCleanUp(void *pHalCallbacks, DWORD dwPid)
+{
+    (void)dwPid;
+    if (!pHalCallbacks || !tt_mem_readable(pHalCallbacks, sizeof(void *))) return DDERR_INVALIDPARAMS;
+    return DD_OK;
+}
+
+static HRESULT WINAPI tt_FlushD3DDevices(void *lpDDS)
+{
+    Guard g;
+    Surface *s = to_surface(lpDDS);
+    if (!s) return DDERR_INVALIDPARAMS;
+    s->uniq++;
+    return DD_OK;
+}
+
+static HRESULT WINAPI tt_FlushD3DDevices2(void *lpDDS)
+{
+    return tt_FlushD3DDevices(lpDDS);
+}
+
+static HRESULT WINAPI tt_PaletteAssociateNotify(void *lpPal, DWORD dwPaletteHandle, DWORD dwFlags, void *lpDDS)
+{
+    (void)dwPaletteHandle; (void)dwFlags;
+    Guard g;
+    Surface *s = to_surface(lpDDS);
+    if (!s) return DDERR_INVALIDPARAMS;
+    if (lpPal) {
+        Palette *p = to_palette(lpPal);
+        if (!p) return DDERR_INVALIDPARAMS;
+        p->version = next_pal_version();
+    }
+    s->uniq++;
+    return DD_OK;
+}
+
+static HRESULT WINAPI tt_PaletteUpdateNotify(void *lpPal, DWORD dwPaletteHandle, DWORD dwStart, DWORD dwCount, void *lpEntries)
+{
+    (void)dwPaletteHandle;
+    if (dwStart > 256 || dwCount > 256 - dwStart) return DDERR_INVALIDPARAMS;
+    if (dwCount && (!lpEntries || !tt_mem_readable(lpEntries, (size_t)dwCount * sizeof(tt_ddraw_com::PALETTEENTRY))))
+        return DDERR_INVALIDPARAMS;
+    Guard g;
+    Palette *p = to_palette(lpPal);
+    if (!p) return DDERR_INVALIDPARAMS;
+    if (dwCount) memcpy(&p->e[dwStart], lpEntries, (size_t)dwCount * sizeof(tt_ddraw_com::PALETTEENTRY));
+    p->version = next_pal_version();
+    return DD_OK;
+}
+
+static HRESULT WINAPI tt_SurfaceFlipNotify(void *lpDDS)
+{
+    Guard g;
+    Surface *s = to_surface(lpDDS);
+    if (!s) return DDERR_INVALIDPARAMS;
+    s->uniq++;
+    for (Surface *c : s->root->chain) c->uniq++;
+    return DD_OK;
+}
+
+static HRESULT WINAPI tt_d3dim700_CreateTexture(void *lpDDS)
+{
+    Guard g;
+    Surface *s = to_surface(lpDDS);
+    if (!s) return DDERR_INVALIDPARAMS;
+    s->uniq++;
+    return DD_OK;
+}
+
+static HRESULT WINAPI tt_d3dim700_DestroyTexture(void *lpDDS)
+{
+    Guard g;
+    Surface *s = to_surface(lpDDS);
+    if (!s) return DDERR_INVALIDPARAMS;
+    s->priority = 0;
+    s->lod = 0;
+    s->uniq++;
+    return DD_OK;
+}
+
+static HRESULT WINAPI tt_D3DTextureUpdate(void *lpDDS)
+{
+    Guard g;
+    Surface *s = to_surface(lpDDS);
+    if (!s) return DDERR_INVALIDPARAMS;
+    s->uniq++;
+    return DD_OK;
+}
+
+static HRESULT WINAPI tt_D3DBreakVBLock(void *lpDDS)
+{
+    Guard g;
+    Surface *s = to_surface(lpDDS);
+    if (!s) return DDERR_INVALIDPARAMS;
+    if (s->locked) {
+        s->locked = false;
+        s->uniq++;
+    }
+    return DD_OK;
+}
+
+static HRESULT WINAPI tt_d3dim700_GetLOD(void *lpDDS, DWORD *lpdwLOD)
+{
+    if (!lpdwLOD || !tt_mem_writable(lpdwLOD, sizeof(DWORD))) return DDERR_INVALIDPARAMS;
+    Guard g;
+    Surface *s = to_surface(lpDDS);
+    if (!s) return DDERR_INVALIDPARAMS;
+    *lpdwLOD = s->lod;
+    return DD_OK;
+}
+
+static HRESULT WINAPI tt_d3dim700_SetLOD(void *lpDDS, DWORD dwLOD)
+{
+    Guard g;
+    Surface *s = to_surface(lpDDS);
+    if (!s) return DDERR_INVALIDPARAMS;
+    s->lod = dwLOD;
+    s->uniq++;
+    return DD_OK;
+}
+
+static HRESULT WINAPI tt_d3dim700_GetPriority(void *lpDDS, DWORD *lpdwPriority)
+{
+    if (!lpdwPriority || !tt_mem_writable(lpdwPriority, sizeof(DWORD))) return DDERR_INVALIDPARAMS;
+    Guard g;
+    Surface *s = to_surface(lpDDS);
+    if (!s) return DDERR_INVALIDPARAMS;
+    *lpdwPriority = s->priority;
+    return DD_OK;
+}
+
+static HRESULT WINAPI tt_d3dim700_SetPriority(void *lpDDS, DWORD dwPriority)
+{
+    Guard g;
+    Surface *s = to_surface(lpDDS);
+    if (!s) return DDERR_INVALIDPARAMS;
+    s->priority = dwPriority;
+    s->uniq++;
+    return DD_OK;
+}
+
 TT_EXPORTS("ddraw", ddraw, TT_X(DirectDrawCreate), TT_X(DirectDrawCreateEx), TT_X(DirectDrawCreateClipper), TT_X(DirectDrawEnumerateA),
     TT_X(DirectDrawEnumerateW), TT_X(DirectDrawEnumerateExA), TT_X(DirectDrawEnumerateExW), TT_X(AcquireDDThreadLock), TT_X(ReleaseDDThreadLock),
-    TT_X(SetAppCompatData), { "DllGetClassObject", (void *)tt_ddraw_DllGetClassObject }, { "DllCanUnloadNow", (void *)tt_ddraw_DllCanUnloadNow },
+    TT_X(SetAppCompatData), TT_X(DDInternalLock), TT_X(DDInternalUnlock), TT_X(DSoundHelp),
+    { "DllGetClassObject", (void *)tt_ddraw_DllGetClassObject }, { "DllCanUnloadNow", (void *)tt_ddraw_DllCanUnloadNow },
     { "GetSurfaceFromDC", (void *)tt_ddraw_GetSurfaceFromDC })
+
+TT_EXPORTS("d3dim", d3dim,
+    TT_X(D3DFree), TT_X(D3DMalloc), TT_X(D3DRealloc),
+    { "Direct3DCreate", (void *)tt_d3dim_Direct3DCreate },
+    TT_X(Direct3DCreateDevice), TT_X(Direct3DCreateTexture), TT_X(Direct3DGetSWRastZPixFmts),
+    TT_X(Direct3D_HALCleanUp), TT_X(FlushD3DDevices), TT_X(FlushD3DDevices2),
+    TT_X(PaletteAssociateNotify), TT_X(PaletteUpdateNotify), TT_X(SurfaceFlipNotify))
+
+TT_EXPORTS("d3dim700", d3dim700,
+    { "CreateTexture", (void *)tt_d3dim700_CreateTexture },
+    TT_X(D3DBreakVBLock), TT_X(D3DFree), TT_X(D3DMalloc), TT_X(D3DRealloc), TT_X(D3DTextureUpdate),
+    { "DestroyTexture", (void *)tt_d3dim700_DestroyTexture },
+    { "Direct3DCreate", (void *)tt_d3dim700_Direct3DCreate },
+    TT_X(Direct3DCreateDevice), TT_X(Direct3D_HALCleanUp), TT_X(FlushD3DDevices),
+    { "GetLOD", (void *)tt_d3dim700_GetLOD }, { "GetPriority", (void *)tt_d3dim700_GetPriority },
+    TT_X(PaletteAssociateNotify), TT_X(PaletteUpdateNotify),
+    { "SetLOD", (void *)tt_d3dim700_SetLOD }, { "SetPriority", (void *)tt_d3dim700_SetPriority },
+    TT_X(SurfaceFlipNotify))
