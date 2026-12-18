@@ -53,6 +53,7 @@ ULONG tt_file_link_tag(tt_object *o);   /* file.cpp: a TT_FILE_LINK handle's tag
 DWORD tt_link_reparse(const char *path, const struct stat *ls, int kind, struct stat *st, ULONG *tag);   /* file_path.cpp */
 extern "C" DWORD tt_file_attrs_from_stat(const struct stat *st, const char *path);   /* file.cpp */
 extern "C" DWORD tt_file_get_mode_flags(tt_object *o);   /* file.cpp */
+int tt_wtf8_to_utf16(const char *s, int slen, WCHAR *out, int outlen);   /* process.cpp: round-trip unpaired UTF-16 surrogates in host filenames */
 extern "C" bool tt_lazy_export_dir(const void *addr, size_t len);   /* loader.cpp */
 extern "C" uint32_t tt_process_cookie(void);   /* kernel32.cpp */
 NTSTATUS tt_sysinfo_more(int cls, void *buf, ULONG len, ULONG *ret);   /* ntdll_sysinfo.cpp */
@@ -99,11 +100,19 @@ NTSTATUS_ win32_to_status(DWORD e)
     case 1314: return (NTSTATUS_)0xC0000061;   /* ERROR_PRIVILEGE_NOT_HELD */
     case 1336: return (NTSTATUS_)0xC0000077;   /* ERROR_INVALID_ACL */
     case 1338: return (NTSTATUS_)0xC0000079;   /* ERROR_INVALID_SECURITY_DESCR */
+    case 1920: return (NTSTATUS_)0xC0000279;   /* ERROR_CANT_ACCESS_FILE -> STATUS_IO_REPARSE_TAG_NOT_HANDLED */
     default: return ST_UNSUCCESSFUL;
     }
 }
 std::string utf8(const std::u16string &s) { char *u = tt_w2u((const WCHAR *)s.c_str(), (int)s.size()); std::string r(u); free(u); return r; }
-std::u16string wide(const std::string &s) { WCHAR *w = tt_u2w(s.c_str(), (int)s.size()); std::u16string r((const char16_t *)w); free(w); return r; }
+std::u16string wide(const std::string &s)
+{
+    int n = tt_wtf8_to_utf16(s.c_str(), (int)s.size(), nullptr, 0);
+    if (n <= 0) return {};
+    std::u16string r((size_t)n, u'\0');
+    tt_wtf8_to_utf16(s.c_str(), (int)s.size(), (WCHAR *)r.data(), n);
+    return r;
+}
 /* A directory listing in NTFS order: "." and ".." first, then ascending as RtlCompareUnicodeString(ci) compares,
  * that is by upcased UTF-16 units (bug: strcasecmp folded to lower case, so '_' and the others between 'Z' and 'a'
  * sorted before the letters, and nothing above ASCII was folded). */
@@ -1025,7 +1034,7 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationByName(OBJECT_ATTRIBUTES_ *oa, IOSB
         if (tt_share_path_delete_pending(sb.st_dev, sb.st_ino)) { free(up); return (NTSTATUS_)0xC0000056; }
         FBASIC bi; fill_basic(sb, birth, up, &bi);
         bi.Attributes |= rp;
-        ULONG tag = rp ? tt_link_tag(up) : 0;
+        ULONG tag = rp ? tt_link_tag(up) : S_ISSOCK(sb.st_mode) ? 0x80000023u : 0;
         free(up);
 
         if (cls == 4) {
@@ -1374,7 +1383,7 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
         fill_network_open(fi.st, bi, b);
         break;
     }
-    case 35: if (!need(8)) return io->Status; ((ULONG *)b)[0] = attrs_of(fi.st, fi.path) | fi.reparse; ((ULONG *)b)[1] = fi.reparse ? tt_file_link_tag(o.get()) : 0; break; /* FileAttributeTagInformation */
+    case 35: if (!need(8)) return io->Status; ((ULONG *)b)[0] = attrs_of(fi.st, fi.path) | fi.reparse; ((ULONG *)b)[1] = fi.reparse ? tt_file_link_tag(o.get()) : S_ISSOCK(fi.st.st_mode) ? 0x80000023u : 0; break; /* FileAttributeTagInformation */
     case 41: if (!need(4)) return io->Status; *(ULONG *)b = __atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE) & 3u; break; /* FileIoCompletionNotificationInformation */
     case 43: if (!need(4)) return io->Status; *(ULONG *)b = 2 /* IoPriorityNormal */; break;            /* FileIoPriorityHintInformation */
     case 46: {                                                                                          /* FileHardLinkInformation */
@@ -1430,7 +1439,7 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
         *(int64_t *)(b + 40) = (int64_t)((fi.st.st_size + 4095) & ~4095LL);
         *(int64_t *)(b + 48) = (int64_t)fi.st.st_size;
         *(ULONG *)(b + 56) = bi.Attributes | fi.reparse;
-        *(ULONG *)(b + 60) = fi.reparse ? tt_file_link_tag(o.get()) : 0;
+        *(ULONG *)(b + 60) = fi.reparse ? tt_file_link_tag(o.get()) : S_ISSOCK(fi.st.st_mode) ? 0x80000023u : 0;
         *(ULONG *)(b + 64) = fi.st.st_nlink ? nt_links(fi.st) : 1u;
         *(ULONG *)(b + 68) = handle_granted_access(h, o.get());
         break;
@@ -1623,15 +1632,27 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
             t.tv_sec = tt_time_sat(s); t.tv_nsec = ns;
         };
         set(bi.Access, ts[0]); set(bi.Write, ts[1]);
-        if (o->u.file.fd >= 0 && !o->u.file.pipe && !o->u.file.sock) futimens(o->u.file.fd, ts);
-        else { tt::Malloc<char> fp(tt_file_path_dup(o.get())); if (fp) utimensat(AT_FDCWD, fp, ts, 0); }
-        if (bi.Attributes && o->u.file.fd >= 0 && !o->u.file.pipe && !o->u.file.sock && o->u.file.link != TT_FILE_LINK) {   /* 0: unchanged; a link opened as itself has none of its own (its target's are not its) */
-            extern bool tt_fd_path(int fd, std::string *out);
-            extern BOOL tt_set_file_attrs_w(const WCHAR *p, DWORD a);
-            std::string cur;
-            if (tt_fd_path(o->u.file.fd, &cur)) {
-                std::u16string wn = win_name(cur);
-                if (!tt_set_file_attrs_w((const WCHAR *)wn.c_str(), bi.Attributes & ~0x10u)) return io->Status = win32_to_status(tt_get_last_error());
+        if (o->u.file.fd >= 0 && !o->u.file.pipe && !o->u.file.sock) {
+            if (futimens(o->u.file.fd, ts) < 0 && errno == EBADF && (ts[0].tv_nsec != UTIME_OMIT || ts[1].tv_nsec != UTIME_OMIT)) {
+                tt::Malloc<char> fp(tt_file_path_dup(o.get()));
+                if (fp) utimensat(AT_FDCWD, fp, ts, AT_SYMLINK_NOFOLLOW);
+            }
+        } else { tt::Malloc<char> fp(tt_file_path_dup(o.get())); if (fp) utimensat(AT_FDCWD, fp, ts, 0); }
+        if (bi.Attributes && o->u.file.fd >= 0 && !o->u.file.pipe && !o->u.file.sock) {
+            if (o->u.file.link == TT_FILE_LINK) {
+                extern bool tt_handle_name(tt_object *o, std::string *out);
+                extern bool tt_link_attrs_set(const char *path, const struct stat *ls, DWORD attrs);
+                std::string cur;
+                if (tt_handle_name(o.get(), &cur))
+                    tt_link_attrs_set(cur.c_str(), nullptr, bi.Attributes & ~0x10u);
+            } else {
+                extern bool tt_fd_path(int fd, std::string *out);
+                extern BOOL tt_set_file_attrs_w(const WCHAR *p, DWORD a);
+                std::string cur;
+                if (tt_fd_path(o->u.file.fd, &cur)) {
+                    std::u16string wn = win_name(cur);
+                    if (!tt_set_file_attrs_w((const WCHAR *)wn.c_str(), bi.Attributes & ~0x10u)) return io->Status = win32_to_status(tt_get_last_error());
+                }
             }
         }
         break;
@@ -1724,7 +1745,7 @@ static WINAPI NTSTATUS_ tt_NtQueryVolumeInformationFile(HANDLE h, IOSB *io, void
         else if (o->type == TT_OBJ_FILE && o->u.file.fd >= 0) {
             struct stat st;
             if (!fstat(o->u.file.fd, &st)) {
-                if (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode)) type = 0x11;   /* FILE_DEVICE_NAMED_PIPE */
+                if (S_ISFIFO(st.st_mode) || (S_ISSOCK(st.st_mode) && !o->u.file.path)) type = 0x11;   /* FILE_DEVICE_NAMED_PIPE */
                 else if (S_ISCHR(st.st_mode)) type = isatty(o->u.file.fd) ? 0x50 /* CONSOLE */ : 0x15 /* NULL */;
             }
         } else if (o->type == TT_OBJ_SOCKET) type = 0x12;   /* FILE_DEVICE_NETWORK */
@@ -1756,7 +1777,7 @@ static WINAPI NTSTATUS_ tt_NtQueryVolumeInformationFile(HANDLE h, IOSB *io, void
         return io->Status = ST_SUCCESS;
     }
     case 5: {   /* FileFsAttributeInformation: report NTFS-like semantics */
-        ((ULONG *)b)[0] = 0x0000004F | 0x00040000;   /* case-preserved/sensitive, unicode, ACLs, sparse files (src/misc.cpp's FSCTLs), named streams */
+        ((ULONG *)b)[0] = 0x014500CFu;   /* case-preserved/sensitive, unicode, ACLs, sparse, reparse, object IDs, named streams, hard links, open-by-FileId */
         ((LONG *)b)[1] = 255;
         std::u16string fsname = is_pipe ? u"NPFS" : u"NTFS";
         ULONG w; NTSTATUS_ s = put_name(fsname, b + 12, len - 12, (ULONG *)(b + 8), &w);
@@ -1971,7 +1992,8 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
         struct stat st; struct timespec birth;
         if (tt_stat_birth(AT_FDCWD, full.c_str(), AT_SYMLINK_NOFOLLOW, &st, &birth)) { memset(&st, 0, sizeof st); birth = st.st_ctim; }
         ULONG rp = 0, tag = 0;   /* a directory, dangling or Windows-made symlink: REPARSE_POINT, its tag in EaSize; other links: their target (file_path.cpp) */
-        if (S_ISLNK(st.st_mode)) { struct stat ls = st; rp = tt_link_reparse(full.c_str(), &ls, tt_link_kind(full.c_str(), &st, &birth), &st, &tag); }
+        if (S_ISLNK(st.st_mode)) { struct stat ls = st; struct timespec lbirth = birth; rp = tt_link_reparse(full.c_str(), &ls, tt_link_kind(full.c_str(), &st, &birth), &st, &tag); if (rp) birth = lbirth; }
+        else if (S_ISSOCK(st.st_mode)) { rp = 0x400u; tag = 0x80000023u /* IO_REPARSE_TAG_AF_UNIX */; }
         if (cls == 12) { *(ULONG *)(e + 4) = 0; *(ULONG *)(e + 8) = nbytes; memcpy(e + 12, wn.data(), nbytes); return; }
         FBASIC bi; fill_basic(st, birth, full, &bi);
         *(ULONG *)(e + 4) = 0;

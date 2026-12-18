@@ -1333,6 +1333,17 @@ int b_mklink(const ws &rest, const IO &io)
     char16_t kind = 0;
     for (const ws &w : words(rest)) {
         ws a = unquote(w);
+        if (a == u"/?") {
+            say(io, u"Creates a symbolic link.\n\nMKLINK [[/D] | [/H] | [/J]] Link Target\n\n"
+                    u"        /D      Creates a directory symbolic link.  Default is a file\n"
+                    u"                symbolic link.\n"
+                    u"        /H      Creates a hard link instead of a symbolic link.\n"
+                    u"        /J      Creates a Directory Junction.\n"
+                    u"        Link    Specifies the new symbolic link name.\n"
+                    u"        Target  Specifies the path (relative or absolute) that the new link\n"
+                    u"                refers to.\n");
+            return 0;
+        }
         if (a.size() == 2 && a[0] == '/') {
             char16_t k = a[1] >= 'a' && a[1] <= 'z' ? (char16_t)(a[1] - 32) : a[1];
             if ((k != 'D' && k != 'H' && k != 'J') || kind) return syntax_error(io);

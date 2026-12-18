@@ -2099,6 +2099,7 @@ bool tt_pipe_inherit_info(tt_object *o, int *fd, std::string *path, uint32_t *fl
     if (!p || p->dir) return false;
     *flags = 16 | (p->message ? 8 : 0) | (p->server ? 32 : 0);
     tt_pipe_shared(o);
+    if (p->server && o->u.file.fd < 0) server_fd(o, p);   /* accept an already-connected client before passing to child (Go TestStdinOverlappedPipe) */
     if (p->server && o->u.file.fd < 0) { *fd = p->inst_fd; *flags |= 4; }
     else *fd = o->u.file.fd;
     *path = (p->n ? p->n->base : std::string()) + "\n" + std::to_string(p->slot) + "\n" + std::to_string(p->gen) + "\n" +

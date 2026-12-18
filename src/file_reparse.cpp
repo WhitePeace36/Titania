@@ -76,15 +76,23 @@ NTSTATUS get_reparse(tt_object *o, ULONG inl, void *out, ULONG outl, ULONG *ret)
     ssize_t n = readlinkat(o->u.file.fd, "", t, sizeof t - 1);
     if (n <= 0) return n == 0 ? ST_NOT_REPARSE : errno_status(errno);
     t[n] = 0;
-    bool junction = t[0] == '/' && tt_file_link_tag(o) == TAG_MOUNT_POINT;
+    bool junction = tt_file_link_tag(o) == TAG_MOUNT_POINT;
     std::u16string print, sub;
     ULONG flags = 0;
-    if (t[0] == '/') {   /* absolute: the Windows path it names ("Z:\..." outside the drives) */
+    std::string lpath, rsub, rprint;
+    uint32_t rflags = 0;
+    struct stat ls;
+    if (tt_handle_name(o, &lpath) && !fstat(o->u.file.fd, &ls) && tt_link_rtarget_get(lpath.c_str(), &ls, &rflags, &rsub, &rprint)) {
+        sub = u16(rsub.c_str());
+        print = u16(rprint.c_str());
+        flags = rflags;
+    } else if (t[0] == '/') {   /* absolute: the Windows path it names ("Z:\..." outside the drives) */
         char *w = tt_unix_to_win(t);
         print = u16(w ? w : t);
         free(w);
         sub = u"\\??\\" + print;
     } else {
+        junction = false;
         for (char *p = t; *p; p++) if (*p == '/') *p = '\\';
         print = sub = u16(t);
         flags = 1;   /* SYMLINK_FLAG_RELATIVE */
@@ -115,8 +123,10 @@ NTSTATUS get_reparse(tt_object *o, ULONG inl, void *out, ULONG outl, ULONG *ret)
 }
 
 /* a REPARSE_DATA_BUFFER of a symlink or mount point: its substitute name as a host link target */
-NTSTATUS parse_target(const uint8_t *in, ULONG inl, ULONG tag, std::string *target)
+NTSTATUS parse_target(const uint8_t *in, ULONG inl, ULONG tag, const std::string &link_unix, std::string *target,
+                      bool *save_rt, uint32_t *rt_flags, std::string *rt_sub, std::string *rt_print)
 {
+    *save_rt = false;
     ULONG data = rd16(in + 4), fixed = tag == TAG_SYMLINK ? 12 : 8;
     if (data < fixed) return ST_DATA_INVALID;
     const uint8_t *nb = in + 8 + fixed;
@@ -127,24 +137,63 @@ NTSTATUS parse_target(const uint8_t *in, ULONG inl, ULONG tag, std::string *targ
     memcpy(&s[0], nb + so, sl);
     while (!s.empty() && !s.back()) s.pop_back();
     if (s.empty()) return ST_DATA_INVALID;
+    std::u16string ps(pl / 2, u'\0');
+    if (pl) { memcpy(&ps[0], nb + po, pl); while (!ps.empty() && !ps.back()) ps.pop_back(); }
     bool relative = tag == TAG_SYMLINK && (rd32(in + 16) & 1);
     char *u8 = tt_w2u((const WCHAR *)s.c_str(), -1);
-    std::string w = u8 ? u8 : "";
+    std::string orig_sub = u8 ? u8 : "";
     free(u8);
+    char *p8 = ps.empty() ? nullptr : tt_w2u((const WCHAR *)ps.c_str(), -1);
+    std::string orig_print = p8 ? p8 : "";
+    free(p8);
+    std::string w = orig_sub;
     if (relative) {
-        if (w[0] == '\\' || w[0] == '/' || (w.size() > 1 && w[1] == ':')) return ST_DATA_INVALID;
+        if (w.size() > 1 && w[1] == ':') return ST_DATA_INVALID;
+        if (w[0] == '\\' || w[0] == '/') {
+            /* Root-relative symlink ("\foo" / "\") with SYMLINK_FLAG_RELATIVE: resolve on the link's own drive for Linux traversal,
+             * and keep the exact Windows SubstituteName/PrintName/Flags in rtarget metadata. */
+            if (w.size() > 1 && (w[1] == '\\' || w[1] == '/')) return ST_DATA_INVALID;
+            char *lw = tt_unix_to_win(link_unix.c_str());
+            char drv = (lw && isalpha((unsigned char)lw[0]) && lw[1] == ':') ? lw[0] : 'C';
+            free(lw);
+            std::string dw = std::string(1, drv) + ":" + w;
+            char *u = tt_win_to_unix(dw.c_str());
+            if (!u) return ST_DATA_INVALID;
+            *target = u;
+            free(u);
+            *save_rt = true; *rt_flags = 1; *rt_sub = orig_sub; *rt_print = orig_print;
+            return ST_OK;
+        }
         for (char &ch : w) if (ch == '\\') ch = '/';
         *target = w;
         return ST_OK;
     }
-    if (!w.compare(0, 4, "\\??\\")) w.erase(0, 4);
+    bool had_nt = !w.compare(0, 4, "\\??\\");
+    if (had_nt) w.erase(0, 4);
     else if (tag == TAG_MOUNT_POINT) return ST_DATA_INVALID;   /* a junction names an NT path */
-    if (w.size() < 3 || w[1] != ':' || (w[2] != '\\' && w[2] != '/') || !isalpha((unsigned char)w[0])) return ST_NOT_SUPPORTED;   /* UNC, volume GUIDs */
-    char *u = tt_win_to_unix(w.c_str());
-    if (!u) return ST_DATA_INVALID;
-    *target = u;
-    free(u);
-    return ST_OK;
+    if (!strncasecmp(w.c_str(), "Volume{", 7) && w.size() >= 44 && w[43] == '}' && (w.size() == 44 || w[44] == '\\' || w[44] == '/')) {
+        std::string vp = "\\\\?\\" + w + (w.size() == 44 ? "\\" : "");
+        char *u = tt_win_to_unix(vp.c_str());
+        if (!u) return ST_DATA_INVALID;
+        *target = u;
+        free(u);
+        *save_rt = true; *rt_flags = 0; *rt_sub = orig_sub; *rt_print = orig_print;
+        return ST_OK;
+    }
+    if (w.size() >= 3 && w[1] == ':' && (w[2] == '\\' || w[2] == '/') && isalpha((unsigned char)w[0])) {
+        char *u = tt_win_to_unix(w.c_str());
+        if (!u) return ST_DATA_INVALID;
+        *target = u;
+        free(u);
+        return ST_OK;
+    }
+    if (tag == TAG_SYMLINK && had_nt && !w.empty()) {
+        /* Non-drive NT target (e.g. "\??\foo" from "\\?\foo"): keep exact Windows reparse data with a dangling host link. */
+        *target = ".tt-nt-target/" + w;
+        *save_rt = true; *rt_flags = 0; *rt_sub = orig_sub; *rt_print = orig_print;
+        return ST_OK;
+    }
+    return ST_NOT_SUPPORTED;
 }
 
 /* SET on a directory replaces it (rmdir + rename, a short window another name can take): other handles to it keep the
@@ -175,8 +224,10 @@ NTSTATUS set_reparse(tt_object *o, const void *in, ULONG inl)
         if (dir && !tt_dir_is_empty(path.c_str())) return ST_NOT_EMPTY;
         if (!dir && st.st_size) return ST_NOT_SUPPORTED;   /* a host link holds no data of its own */
     }
-    std::string target;
-    if (NTSTATUS st_parse = parse_target(b, inl, tag, &target)) return st_parse;
+    std::string target, rt_sub, rt_print;
+    bool save_rt = false;
+    uint32_t rt_flags = 0;
+    if (NTSTATUS st_parse = parse_target(b, inl, tag, path, &target, &save_rt, &rt_flags, &rt_sub, &rt_print)) return st_parse;
     std::string tmp = temp_name(path);
     if (symlink(target.c_str(), tmp.c_str())) return errno_status(errno);
     bool replace_dir = dir && !link && !plain;   /* a real directory: rename cannot put a link over it */
@@ -189,6 +240,7 @@ NTSTATUS set_reparse(tt_object *o, const void *in, ULONG inl)
     }
     if (link) tt_link_mark_drop(path.c_str(), &st);   /* the replaced link's mark (keyed by its inode) */
     tt_link_mark_set(path.c_str(), tag, dir);
+    if (save_rt) tt_link_rtarget_set(path.c_str(), rt_flags, rt_sub, rt_print);
     return rebind(o, path, open(path.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC), true, dir);
 }
 

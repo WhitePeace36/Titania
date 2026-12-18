@@ -285,6 +285,7 @@ static NTSTATUS win32_to_file_ntstatus(DWORD err)
     case 998 /* ERROR_NOACCESS */: return (NTSTATUS)0xC0000005;  /* STATUS_ACCESS_VIOLATION */
     case 1224 /* ERROR_USER_MAPPED_FILE */: return (NTSTATUS)0xC0000243; /* STATUS_USER_MAPPED_SECTION */
     case 1784 /* ERROR_INVALID_USER_BUFFER */: return (NTSTATUS)0xC00000E8; /* STATUS_INVALID_USER_BUFFER */
+    case 1920 /* ERROR_CANT_ACCESS_FILE */: return (NTSTATUS)0xC0000279; /* STATUS_IO_REPARSE_TAG_NOT_HANDLED */
     case 1921 /* ERROR_CANT_RESOLVE_FILENAME */: return (NTSTATUS)0xC0000280; /* STATUS_REPARSE_POINT_NOT_RESOLVED */
     default: return (NTSTATUS)(0xC0070000u | (err & 0xFFFFu));
     }
@@ -437,6 +438,8 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
     bool rd = acc & (GENERIC_READ | GENERIC_ALL | 1), wr = acc & (GENERIC_WRITE | GENERIC_ALL | 2 | FILE_APPEND_DATA);
     bool append = (rights & 6) == 4;   /* FILE_APPEND_DATA only: every write at the end, atomic across writers (O_APPEND) */
     of |= ((rd && wr) ? O_RDWR : wr ? O_WRONLY : O_RDONLY) | (append ? O_APPEND : 0);
+    size_t wl = strlen(wpath);
+    bool trailing = wl && (wpath[wl - 1] == '\\' || wpath[wl - 1] == '/');
     /* the last component a symlink (one lstat for anything else): FILE_FLAG_OPEN_REPARSE_POINT on a reparse point (a
      * directory, dangling or Windows-made link) opens the link itself; any other open of a link reaches its target but
      * remembers the link, which a delete or rename through the handle acts on (never the target: Z: is the host's /) */
@@ -449,11 +452,24 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         existed = link != TT_LINK_NONE && link != TT_LINK_DANGLING;
         if (link == TT_LINK_NONE) link = TT_LINK_DANGLING;   /* removed meanwhile: as dangling, the open below decides */
         bool as_dir = link == TT_LINK_DIR;
-        bool marked = (flags & FILE_FLAG_OPEN_REPARSE_POINT) && link != TT_LINK_PLAIN && tt_link_mark_get(up, &ls, &as_dir);
+        ULONG mtag = link != TT_LINK_PLAIN ? tt_link_mark_get(up, &ls, &as_dir) : 0;
+        if (trailing && (!existed || !S_ISDIR(st.st_mode))) {
+            free(up);
+            set_file_win_err(!existed ? ERROR_PATH_NOT_FOUND : 123 /* ERROR_INVALID_NAME */);
+            return INVALID_HANDLE_VALUE;
+        }
+        bool marked = (flags & FILE_FLAG_OPEN_REPARSE_POINT) && mtag != 0;
         if ((flags & FILE_FLAG_OPEN_REPARSE_POINT) && (marked || link == TT_LINK_DIR || link == TT_LINK_DANGLING || (nofollow && link == TT_LINK_FILE))) {
             HANDLE h = open_link(up, rights, granted, share, disp, flags, as_dir);
             free(up);
             return h;
+        }
+        if (mtag == 0xA0000003u /* IO_REPARSE_TAG_MOUNT_POINT */) {
+            /* Windows junctions are directory mount points: opening a junction to a file or creating through a dangling one fails. */
+            if (!existed) { free(up); set_file_win_err(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }
+            if (!S_ISDIR(st.st_mode)) { free(up); set_file_win_err(267 /* ERROR_DIRECTORY */); return INVALID_HANDLE_VALUE; }
+        } else if (mtag == TT_REPARSE_TAG_SYMLINK && as_dir && !existed && (disp == CREATE_NEW || disp == CREATE_ALWAYS || disp == OPEN_ALWAYS)) {
+            free(up); set_file_win_err(ERROR_ACCESS_DENIED); return INVALID_HANDLE_VALUE;
         }
     }
     if (nofollow && link != TT_LINK_PLAIN) {
@@ -476,8 +492,6 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
     }
     /* a trailing backslash names a directory: an existing one opens only as a directory
      * (ERROR_PATH_NOT_FOUND without FILE_FLAG_BACKUP_SEMANTICS), a file is no directory */
-    size_t wl = strlen(wpath);
-    bool trailing = wl && (wpath[wl - 1] == '\\' || wpath[wl - 1] == '/');
     if (trailing && existed && (!S_ISDIR(st.st_mode) || !(flags & FILE_FLAG_BACKUP_SEMANTICS))) {
         free(up); set_file_win_err(S_ISDIR(st.st_mode) ? ERROR_PATH_NOT_FOUND : 123 /* ERROR_INVALID_NAME */); return INVALID_HANDLE_VALUE;
     }
@@ -520,10 +534,16 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
     if (truncate && (of & O_ACCMODE) == O_RDONLY) of = (of & ~O_ACCMODE) | O_RDWR;
     /* DELETE_ON_CLOSE on a read-only file: STATUS_CANNOT_DELETE */
     if ((flags & FILE_FLAG_DELETE_ON_CLOSE) && existed && link == TT_LINK_NONE && !(st.st_mode & S_IWUSR)) { free(up); set_file_err(ERROR_ACCESS_DENIED, (NTSTATUS)0xC0000121); return INVALID_HANDLE_VALUE; }
-    /* a FIFO opened without data access (attributes, DELETE): never its open(2), which waits for a peer (bug: Go's
-       RemoveAll hung in NtOpenFile on one) */
-    bool fifo_meta = existed && S_ISFIFO(st.st_mode) && !rd && !wr && !truncate;
-    int fd = open(up, fifo_meta ? (of & ~(O_ACCMODE | O_CREAT)) | O_PATH : of, 0644);
+    /* a FIFO opened without data access (attributes, DELETE) or an AF_UNIX socket file (IO_REPARSE_TAG_AF_UNIX):
+       open via O_PATH so metadata/delete/rename/link work without blocking or ENXIO; data opens of an AF_UNIX socket
+       without FILE_FLAG_OPEN_REPARSE_POINT fail with ERROR_CANT_ACCESS_FILE / STATUS_IO_REPARSE_TAG_NOT_HANDLED (Win11) */
+    if (existed && S_ISSOCK(st.st_mode) && !(flags & FILE_FLAG_OPEN_REPARSE_POINT) && (rd || wr || truncate)) {
+        free(up);
+        set_file_err(1920 /* ERROR_CANT_ACCESS_FILE */, (NTSTATUS)0xC0000279 /* STATUS_IO_REPARSE_TAG_NOT_HANDLED */);
+        return INVALID_HANDLE_VALUE;
+    }
+    bool fifo_meta = existed && ((S_ISFIFO(st.st_mode) && !rd && !wr && !truncate) || S_ISSOCK(st.st_mode));
+    int fd = open(up, fifo_meta ? (of & ~(O_ACCMODE | O_CREAT)) | O_PATH | O_NOFOLLOW : of, 0644);
     if (fd < 0 && errno == EACCES && !rd && !wr && !truncate && !(of & O_CREAT)) fd = open(up, (of & ~O_ACCMODE) | O_PATH, 0644);   /* attributes-only access to an unreadable file */
     struct stat ps;   /* (O_PATH | O_NOFOLLOW opens a link swapped in as the link: refused like the ELOOP of any other open) */
     if (fd >= 0 && (of & O_NOFOLLOW) && !fstat(fd, &ps) && S_ISLNK(ps.st_mode)) { close(fd); fd = -1; errno = ELOOP; }
@@ -1461,7 +1481,7 @@ static WINAPI BOOL tt_GetVolumeInformationByHandleW(HANDLE h, WCHAR *name, DWORD
     if (name && nl) name[0] = 0;
     if (serial) { tt::Malloc<char> fp(tt_file_path_dup(o.get())); *serial = tt_fp::volume_serial(st.st_dev, fd, fp); }
     if (maxc) *maxc = 255;
-    if (flags) *flags = 0x43;   /* CASE_SENSITIVE_SEARCH | CASE_PRESERVED_NAMES | SUPPORTS_SPARSE_FILES, as GetVolumeInformationW */
+    if (flags) *flags = 0x014500CFu;   /* NTFS flags (as GetVolumeInformationW / FileFsAttributeInformation: object IDs + open-by-FileId for Go ReadDir) */
     if (fs && fl >= 5) { const char *n = "NTFS"; for (int i = 0; i < 5; i++) fs[i] = (WCHAR)n[i]; }
     return TRUE;
 }
@@ -2003,7 +2023,7 @@ static WINAPI DWORD tt_GetFileType(HANDLE h)
     if (fd < 0) return 0;
     struct stat st; fstat(fd, &st);
     if (S_ISCHR(st.st_mode)) return 2;   /* FILE_TYPE_CHAR */
-    if (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode)) return 3;
+    if (S_ISFIFO(st.st_mode) || (S_ISSOCK(st.st_mode) && !o->u.file.path)) return 3;
     return 1;
 }
 static __attribute__((noinline)) WINAPI BOOL flush_via_nt(void *fn, HANDLE h)
@@ -2138,10 +2158,14 @@ int tt_stat_birth(int dirfd, const char *path, int flags, struct stat *st, struc
  * "0x%x", where Wine and Samba keep them, so prefixes stay interchangeable */
 const DWORD tt_file::DOSATTRIB_STORED = 0x2 /* HIDDEN */ | 0x4 /* SYSTEM */ | 0x20 /* ARCHIVE */ | 0x100 /* TEMPORARY */ |
                                       0x1000 /* OFFLINE */ | 0x2000 /* NOT_CONTENT_INDEXED */;
-static bool read_dosattrib(const char *path, DWORD *out)
+static bool read_dosattrib(const char *path, const struct stat *st, DWORD *out)
 {
+    if (!path) return false;
+    struct stat ls;
+    if (!lstat(path, &ls) && S_ISLNK(ls.st_mode) && st && ls.st_dev == st->st_dev && ls.st_ino == st->st_ino)
+        return tt_link_attrs_get(path, &ls, out);
     char v[32];
-    ssize_t n = path ? getxattr(path, "user.DOSATTRIB", v, sizeof v - 1) : -1;
+    ssize_t n = getxattr(path, "user.DOSATTRIB", v, sizeof v - 1);
     if (n <= 0) return false;
     v[n] = 0;
     unsigned long x = strtoul(v, nullptr, 0);
@@ -2153,9 +2177,10 @@ DWORD tt_file::attrs_from_stat(const struct stat *st, const char *name, const ch
 {
     bool dir = S_ISDIR(st->st_mode);
     DWORD a = dir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_ARCHIVE, stored;
-    bool has_dos = read_dosattrib(full ? full : name, &stored);
+    bool has_dos = read_dosattrib(full ? full : name, st, &stored);
     if (has_dos) a = (dir ? FILE_ATTRIBUTE_DIRECTORY : 0) | stored;
     if (!dir && !(st->st_mode & S_IWUSR)) a |= FILE_ATTRIBUTE_READONLY;
+    if (S_ISSOCK(st->st_mode)) a |= 0x400u /* FILE_ATTRIBUTE_REPARSE_POINT */;
     if (!has_dos) {
         const char *b = name ? strrchr(name, '/') : NULL;
         b = b ? b + 1 : name;
@@ -2387,8 +2412,8 @@ static WINAPI BOOL tt_GetFileInformationByHandleEx(HANDLE h, int cls, void *buf,
             else memcpy((uint8_t *)buf + 4, w, l);
         }
         free(w); free(wp);
-    } else if (cls == 9) {                 /* FileAttributeTagInfo: the reparse tag of a link opened as itself, else 0 */
-        ((DWORD *)buf)[0] = attrs_from_stat(&st, fp) | rp; ((DWORD *)buf)[1] = rp ? tt_file_link_tag(o.get()) : 0;
+    } else if (cls == 9) {                 /* FileAttributeTagInfo: the reparse tag of a link opened as itself or AF_UNIX socket, else 0 */
+        ((DWORD *)buf)[0] = attrs_from_stat(&st, fp) | rp; ((DWORD *)buf)[1] = rp ? tt_file_link_tag(o.get()) : S_ISSOCK(st.st_mode) ? 0x80000023u : 0;
     } else if (cls == 16) {                /* FileStorageInfo */
         static const DWORD si[7] = { 512, 4096, 4096, 4096, 3 /* ALIGNED_DEVICE | PARTITION_ALIGNED_ON_DEVICE */, 0, 0 };
         memcpy(buf, si, sizeof si);

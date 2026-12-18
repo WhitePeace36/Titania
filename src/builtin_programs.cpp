@@ -151,7 +151,7 @@ const char *const driver_stubs[] = {
  * std handles (spawn.cpp is_cui), so "cmd /c ... 1>&2" with STARTF_USESTDHANDLES keeps its stderr */
 bool is_console_program(const char *file)
 {
-    for (const char *c : { "cmd.exe", "attrib.exe", "reg.exe", "netsh.exe", "schtasks.exe", "fsutil.exe" })
+    for (const char *c : { "cmd.exe", "attrib.exe", "reg.exe", "netsh.exe", "schtasks.exe", "fsutil.exe", "hostname.exe", "mountvol.exe" })
         if (!strcasecmp(file, c)) return true;
     return false;
 }
@@ -343,11 +343,68 @@ static int tt_fsutil_main(void)
     write_str("The parameter is incorrect.\r\n");
     return 1;
 }
+static int tt_hostname_main(void)
+{
+    auto gsh = (HANDLE (WINAPI *)(DWORD))tt_builtin_lookup("kernel32", "GetStdHandle");
+    auto wf  = (BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *))tt_builtin_lookup("kernel32", "WriteFile");
+    auto gcn = (BOOL (WINAPI *)(int, WCHAR *, DWORD *))tt_builtin_lookup("kernel32", "GetComputerNameExW");
+    HANDLE out = gsh ? gsh((DWORD)-11 /* STD_OUTPUT_HANDLE */) : INVALID_HANDLE_VALUE;
+    WCHAR wbuf[260] = {}; DWORD n = 259;
+    std::string host;
+    if (gcn && gcn(1 /* ComputerNameDnsHostname */, wbuf, &n) && n) {
+        tt::U8 u(wbuf);
+        if (u.c_str()) host = u.c_str();
+    }
+    if (host.empty()) {
+        char hb[256] = {};
+        if (!gethostname(hb, sizeof hb - 1)) host = hb;
+    }
+    host += "\r\n";
+    if (wf && out && out != INVALID_HANDLE_VALUE) { DWORD nw = 0; wf(out, host.data(), (DWORD)host.size(), &nw, nullptr); }
+    return 0;
+}
+static int tt_mountvol_main(void)
+{
+    auto gcl = (const WCHAR *(WINAPI *)(void))tt_builtin_lookup("kernel32", "GetCommandLineW");
+    auto gsh = (HANDLE (WINAPI *)(DWORD))tt_builtin_lookup("kernel32", "GetStdHandle");
+    auto wf  = (BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *))tt_builtin_lookup("kernel32", "WriteFile");
+    auto gvn = (BOOL (WINAPI *)(const WCHAR *, WCHAR *, DWORD))tt_builtin_lookup("kernel32", "GetVolumeNameForVolumeMountPointW");
+    HANDLE out = gsh ? gsh((DWORD)-11 /* STD_OUTPUT_HANDLE */) : INVALID_HANDLE_VALUE;
+    auto write_str = [&](const std::string &s) {
+        if (wf && out && out != INVALID_HANDLE_VALUE && !s.empty()) {
+            DWORD nw = 0; wf(out, s.data(), (DWORD)s.size(), &nw, nullptr);
+        }
+    };
+    std::vector<std::string> args;
+    const WCHAR *p = gcl ? gcl() : nullptr;
+    while (p && *p) {
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p) break;
+        std::string a;
+        if (*p == '"') { p++; while (*p && *p != '"') a.push_back((char)(*p++ & 0xFF)); if (*p == '"') p++; }
+        else { while (*p && *p != ' ' && *p != '\t') a.push_back((char)(*p++ & 0xFF)); }
+        args.push_back(std::move(a));
+    }
+    if (args.size() >= 3 && !strcasecmp(args[2].c_str(), "/L")) {
+        std::string mp = args[1];
+        if (!mp.empty() && mp.back() != '\\' && mp.back() != '/') mp.push_back('\\');
+        WCHAR *wm = tt_u2w(mp.c_str(), -1), vbuf[128] = {};
+        BOOL ok = gvn && wm && gvn(wm, vbuf, 128);
+        free(wm);
+        if (!ok) { write_str("The system cannot find the file specified.\r\n"); return 1; }
+        tt::U8 vu(vbuf);
+        write_str(std::string("    ") + (vu.c_str() ? vu.c_str() : "") + "\r\n");
+        return 0;
+    }
+    write_str("Creates, deletes, or lists a volume mount point.\r\n\r\nMOUNTVOL [drive:]path VolumeName\r\nMOUNTVOL [drive:]path /L\r\n");
+    return args.size() <= 1 || (args.size() >= 2 && !strcmp(args[1].c_str(), "/?")) ? 0 : 1;
+}
 struct Program { const char *name; int (*entry)(void); };
 const Program programs[] = { { "msiexec", tt_msiexec_main }, { "netsh", tt_netsh_main }, { "hostopen", tt_hostopen_main }, { "OpenWith", tt_hostopen_main }, { "regsvr32", tt_regsvr32_main },
                              { "belauncher", tt_belauncher_main }, { "explorer", tt_explorer_main }, { "titaniasetup", tt_redist_ui_main },
                              { "svchost", tt_svchost_main }, { "services", tt_services_main }, { "schtasks", tt_schtasks_main }, { "regedit", tt_regedit_main },
-                             { "reg", tt_reg_main }, { "cmd", tt_cmd_main }, { "attrib", tt_attrib_main }, { "winver", tt_winver_main }, { "rundll32", tt_rundll32_main }, { "notepad", tt_notepad_main }, { "msinfo32", tt_msinfo32_main }, { "fsutil", tt_fsutil_main } };
+                             { "reg", tt_reg_main }, { "cmd", tt_cmd_main }, { "attrib", tt_attrib_main }, { "winver", tt_winver_main }, { "rundll32", tt_rundll32_main }, { "notepad", tt_notepad_main }, { "msinfo32", tt_msinfo32_main }, { "fsutil", tt_fsutil_main },
+                             { "hostname", tt_hostname_main }, { "mountvol", tt_mountvol_main } };
 
 /* a resource of a stub: a named type ("TYPELIB") or an id one (16, RT_VERSION), name id, language 0x409 */
 struct Res { const char *type; uint16_t type_id; const uint8_t *data; size_t size; uint16_t id = 1; };

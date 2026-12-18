@@ -660,6 +660,16 @@ char *tt_win_to_unix(const char *win)
             free(cw);
         }
         if (!verbatim && s[0] != '/' && *s) normalize_win_path(s, false);   /* relative to the current directory */
+        if (!verbatim && s[0] == '.' && s[1] == '\0') {
+            /* Preserve symlink CWD (e.g. SetCurrentDirectoryW to a directory symlink): "." resolves through the
+             * logical Windows CWD so lstat(".") sees the symlink rather than Linux's resolved chdir target. */
+            char *cw = tt_cwd_get();
+            if (cw && isalpha((unsigned char)cw[0]) && cw[1] == ':') {
+                char *r = tt_win_to_unix(cw);
+                free(cw);
+                if (r) { free_tmp(); return r; }
+            } else free(cw);
+        }
         l = strlen(s);
         res = alloc_res(l + 1);
         if (!res) { free_tmp(); return NULL; }

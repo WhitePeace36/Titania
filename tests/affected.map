@@ -3521,3 +3521,18 @@ src/wevtapi.cpp           ^(eventlog|wave_1144_sweep96_asn1_etw_dcomp)\b
 src/tdh.cpp               ^(etw|wave_1144_sweep96_asn1_etw_dcomp)\b
 src/dcomp.cpp             ^(dcomp|p2_ui_435|wave_856|wave_928|wave_999|wave_1144_sweep96_asn1_etw_dcomp)\b
 src/d3d10.cpp             ^(d3d10|wave_855|wave_1144_sweep96_asn1_etw_dcomp)\b
+
+# wave_1143: Go 1.27.5 stdlib os/Root/filepath/net Win11 26100 parity + NtQueryDirectoryFile symlink CreationTime
+tests/wave_1143_go_stdlib_os_root.c ^wave_1143_go_stdlib_os_root\b
+src/file.cpp              ^(files|wave_1032_reparse_symlink_junction|wave_1121_cpython_os_ntpath_findfiles|wave_1143_go_stdlib_os_root)\b
+src/file_path.cpp         ^(files|wave_1074_audit40_runtime_oom|wave_1136_llvm_openssl_curl_parity|wave_1143_go_stdlib_os_root)\b
+src/file_reparse.cpp      ^(files|wave_1032_reparse_symlink_junction|wave_1143_go_stdlib_os_root)\b
+src/ntdll.cpp             ^(ntdll|files|wave_1032_reparse_symlink_junction|wave_1143_go_stdlib_os_root)\b
+src/pipe.cpp              ^(pipe|wave_1077_tokio_mio_afd_pipe|wave_1143_go_stdlib_os_root)\b
+src/process.cpp           ^(process|files|wave_1143_go_stdlib_os_root)\b
+src/process_env.cpp       ^(process|files|wave_1143_go_stdlib_os_root)\b
+src/kernel32_ext.cpp      ^(kernelext|files|wave_1032_reparse_symlink_junction|wave_1143_go_stdlib_os_root)\b
+src/ws2_32_ext.cpp        ^(sockets|sockext|afd|wave_1143_go_stdlib_os_root)\b
+src/ws2_32_sock.cpp       ^(sockets|sockext|afd|wave_1143_go_stdlib_os_root)\b
+src/cmd_exe.cpp           ^(cmdexe|wave_1032_reparse_symlink_junction|wave_1143_go_stdlib_os_root)\b
+src/builtin_programs.cpp  ^(builtinprog|cmdexe|wave_1143_go_stdlib_os_root)\b

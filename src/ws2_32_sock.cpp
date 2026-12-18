@@ -973,6 +973,22 @@ static void ip_iface(uint32_t a, ip_mreqn *m) { if (a && !(ntohl(a) >> 24)) m->i
 void tt_ws2::protocol_info(WSAPROTOCOL_INFOW_ *p, int family, int type, int proto)
 {
     memset(p, 0, sizeof *p);
+    if (family == AF_UNIX) {
+        p->dwServiceFlags1 = 0x20026;               /* XP1_GUARANTEED_DELIVERY | GUARANTEED_ORDER | GRACEFUL_CLOSE | IFS_HANDLES */
+        p->dwProviderFlags = 8;                     /* PFL_MATCHES_PROTOCOL_ZERO */
+        p->ProviderId = { 0xE70F1AA0, 0xAB8B, 0x11CF, { 0x8C, 0xA3, 0x00, 0x80, 0x5F, 0x48, 0xA1, 0x92 } };
+        p->dwCatalogEntryId = 1005;
+        p->ProtocolChain.ChainLen = 1;
+        p->iVersion = 2;
+        p->iAddressFamily = 1 /* AF_UNIX */;
+        p->iMaxSockAddr = 110;                      /* sizeof(SOCKADDR_UN) on Windows */
+        p->iMinSockAddr = 2;
+        p->iSocketType = type ? type : SOCK_STREAM;
+        p->iProtocol = 0;
+        p->dwMessageSize = 0;
+        tt_utf8_to_utf16("AF_UNIX", -1, p->szProtocol, 256);
+        return;
+    }
     bool v6 = family == AF_INET6, tcp = type == SOCK_STREAM;
     p->dwServiceFlags1 = tcp ? 0x20066 : 0x20609;   /* XP1_GUARANTEED_*|GRACEFUL_CLOSE|EXPEDITED|IFS_HANDLES ; CONNECTIONLESS|MESSAGE_ORIENTED|BROADCAST|MULTIPOINT|IFS_HANDLES */
     p->dwProviderFlags = 8;                         /* PFL_MATCHES_PROTOCOL_ZERO */

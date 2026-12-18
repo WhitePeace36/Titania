@@ -198,7 +198,7 @@ int64_t tt_suspend_bias_ns(void) { return tt_suspend_bias_ns_at(clock_ns(CLOCK_M
 
 size_t tt_wcslen(const WCHAR *w) { size_t n = 0; if (w) while (w[n]) n++; return n; }
 
-int tt_utf8_to_utf16(const char *s, int slen, WCHAR *out, int outlen)
+static int utf8_to_utf16_impl(const char *s, int slen, WCHAR *out, int outlen, bool wtf8)
 {
     const unsigned char *p = (const unsigned char *)s, *e = p + (slen < 0 ? strlen(s) + 1 : (size_t)slen);
     int n = 0;
@@ -210,7 +210,7 @@ int tt_utf8_to_utf16(const char *s, int slen, WCHAR *out, int outlen)
             int i = 0;
             for (; i < more && p + i < e && (p[i] & 0xC0) == 0x80; i++) v = (v << 6) | (p[i] & 0x3F);
             static constexpr uint32_t least[] = { 0xFFFFFFFF, 0x80, 0x800, 0x10000 };
-            if (i == more && v >= least[more] && v <= 0x10FFFF && (v < 0xD800 || v > 0xDFFF)) { c = v; p += more; }
+            if (i == more && v >= least[more] && v <= 0x10FFFF && (wtf8 || v < 0xD800 || v > 0xDFFF)) { c = v; p += more; }
             else c = 0xFFFD;
         }
         if (c >= 0x10000) {
@@ -222,6 +222,16 @@ int tt_utf8_to_utf16(const char *s, int slen, WCHAR *out, int outlen)
         }
     }
     return n;
+}
+
+int tt_utf8_to_utf16(const char *s, int slen, WCHAR *out, int outlen)
+{
+    return utf8_to_utf16_impl(s, slen, out, outlen, false);
+}
+
+int tt_wtf8_to_utf16(const char *s, int slen, WCHAR *out, int outlen)
+{
+    return utf8_to_utf16_impl(s, slen, out, outlen, true);
 }
 
 int tt_utf16_to_utf8(const WCHAR *w, int wlen, char *out, int outlen)

@@ -85,6 +85,10 @@ ULONG tt_link_mark_get(const char *path, const struct stat *ls, bool *dir);
 void tt_link_mark_set(const char *path, ULONG tag, bool dir);
 void tt_link_mark_drop(const char *path, const struct stat *ls);
 void tt_link_mark_copy(const char *from, const struct stat *ls, const char *to, bool move);
+bool tt_link_attrs_get(const char *path, const struct stat *ls, DWORD *out);
+bool tt_link_attrs_set(const char *path, const struct stat *ls, DWORD attrs);
+void tt_link_rtarget_set(const char *path, uint32_t flags, const std::string &sub, const std::string &print);
+bool tt_link_rtarget_get(const char *path, const struct stat *ls, uint32_t *flags, std::string *sub, std::string *print);
 ULONG tt_link_tag(const char *path);
 DWORD tt_link_reparse(const char *path, const struct stat *ls, int kind, struct stat *st, ULONG *tag);
 ULONG tt_file_link_tag(tt_object *o);   /* file.cpp: a TT_FILE_LINK handle's tag, by the link's name now */

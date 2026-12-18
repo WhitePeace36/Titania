@@ -310,11 +310,32 @@ static WINAPI DWORD tt_GetConsoleProcessList(DWORD *list, DWORD n)
 
 WCHAR *tt_rtl_full_alloc(const WCHAR *name, size_t *file_off, size_t *raw);   /* rtl_path.cpp */
 static char *w2unix(const WCHAR *w) { char *u = tt_w2u(w, -1); char *x = tt_win_to_unix(u); free(u); return x; }
+extern DWORD tt_ads_resolve_unix(const char *wpath, char **out_unix, char **out_base_unix, bool *is_ads);   /* file_path.cpp */
+extern ULONG tt_link_mark_get(const char *path, const struct stat *ls, bool *dir);   /* file_path.cpp */
+extern void tt_link_mark_set(const char *path, ULONG tag, bool dir);   /* file_path.cpp */
+extern void tt_link_rtarget_set(const char *path, uint32_t flags, const std::string &sub, const std::string &print);   /* file_path.cpp */
+static bool w_has_trailing_sep(const WCHAR *w) { size_t n = tt_wcslen(w); return n > 0 && (w[n - 1] == '\\' || w[n - 1] == '/'); }
 static WINAPI BOOL tt_CreateHardLinkW(const WCHAR *link, const WCHAR *target, void *sa)
 {
     (void)sa;
     if (!link || !target) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    char *l = w2unix(link), *t = w2unix(target);
+    char *lu = tt_w2u(link, -1), *tu = tt_w2u(target, -1);
+    char *l = nullptr, *t = nullptr;
+    DWORD le = lu ? tt_ads_resolve_unix(lu, &l, nullptr, nullptr) : ERROR_PATH_NOT_FOUND;
+    DWORD te = !le ? (tu ? tt_ads_resolve_unix(tu, &t, nullptr, nullptr) : ERROR_PATH_NOT_FOUND) : 0;
+    free(lu); free(tu);
+    if (le || te) { free(l); free(t); return set_error_ret(le ? le : te, FALSE); }
+    if (w_has_trailing_sep(link)) { free(l); free(t); return set_error_ret(123 /* ERROR_INVALID_NAME */, FALSE); }
+    struct stat tst;
+    if (lstat(t, &tst)) { int e = errno; free(l); free(t); return set_error_ret(tt_errno_to_win(e), FALSE); }
+    bool t_dir = S_ISDIR(tst.st_mode);
+    if (S_ISLNK(tst.st_mode)) {
+        bool dm = false;
+        if (tt_link_mark_get(t, &tst, &dm)) t_dir = dm;
+        else { struct stat tgt; if (!stat(t, &tgt) && S_ISDIR(tgt.st_mode)) t_dir = true; }
+    }
+    if (t_dir) { free(l); free(t); return set_error_ret(ERROR_ACCESS_DENIED, FALSE); }
+    if (w_has_trailing_sep(target)) { free(l); free(t); return set_error_ret(123 /* ERROR_INVALID_NAME */, FALSE); }
     int r = ::link(t, l), e = errno;
     free(l); free(t);
     if (r) return set_error_ret(e == EEXIST ? ERROR_ALREADY_EXISTS : tt_errno_to_win(e), FALSE);
@@ -324,7 +345,6 @@ static WINAPI BOOL tt_CreateHardLinkA(const char *link, const char *target, void
 {
     WCHAR *l = tt_acp2w(link, -1), *t = tt_acp2w(target, -1); BOOL r = tt_CreateHardLinkW(l, t, sa); free(l); free(t); return r;
 }
-void tt_link_mark_set(const char *path, ULONG tag, bool dir);   /* file_path.cpp */
 /* relative targets stay relative (with '/' separators); absolute ones are translated */
 static WINAPI BOOLEAN tt_CreateSymbolicLinkW(const WCHAR *link, const WCHAR *target, DWORD flags)
 {
@@ -333,11 +353,19 @@ static WINAPI BOOLEAN tt_CreateSymbolicLinkW(const WCHAR *link, const WCHAR *tar
      * privilege here. Any other bit: ERROR_INVALID_PARAMETER. */
     if (!link || !target || (flags & ~3u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* bug: a NULL target crashed */
     if (!target[0] || !link[0]) { tt_set_last_error(!link[0] ? ERROR_PATH_NOT_FOUND : ERROR_INVALID_PARAMETER); return FALSE; }
+    if (w_has_trailing_sep(link)) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return FALSE; }
+    char *lu = tt_w2u(link, -1), *tu = tt_w2u(target, -1), *l = nullptr, *t = nullptr;
+    DWORD lerr = lu ? tt_ads_resolve_unix(lu, &l, nullptr, nullptr) : ERROR_PATH_NOT_FOUND;
+    free(lu);
+    if (lerr || !l) { free(l); free(tu); tt_set_last_error(lerr ? lerr : ERROR_PATH_NOT_FOUND); return FALSE; }
+    if (!tu) { free(l); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    std::string orig_t(tu);
     bool rooted = (target[0] == '\\' || target[0] == '/') && target[1] != '\\' && target[1] != '/';
-    char *l = w2unix(link), *tu = tt_w2u(target, -1), *t;
-    if (!l) { free(tu); tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
-    if (rooted && tu) {   /* "\x": on the volume that holds the link (Windows, Go's os.Symlink), not the current drive; never the raw "\" (the host's /) */
-        /* the link's Windows path, not tt_unix_to_win(l): that only knows C: and Z: (a D: link became Z:, the host's /) */
+    bool q_prefix = !strncmp(tu, "\\\\?\\", 4) || !strncmp(tu, "\\??\\", 4);
+    bool save_rt = false;
+    uint32_t rt_flags = 0;
+    std::string rt_sub, rt_print;
+    if (rooted) {   /* "\x": on the volume that holds the link (Windows, Go's os.Symlink), not the current drive; never the raw "\" (the host's /) */
         size_t fo;
         const WCHAR *ln = link[0] == '\\' && link[1] == '?' && link[2] == '?' && link[3] == '\\' ? link + 4 : link;   /* NT "\??\D:\x" */
         WCHAR *full = tt_rtl_full_alloc(ln, &fo, nullptr), *f = full;
@@ -349,14 +377,36 @@ static WINAPI BOOLEAN tt_CreateSymbolicLinkW(const WCHAR *link, const WCHAR *tar
         if (full && !drive) { free(full); free(l); tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* UNC link: no drive for "\x" */
         free(full);
         tu = d;
+        if (!tu) { free(l); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        save_rt = true; rt_flags = 1;
+        rt_sub = orig_t;
+        for (char &ch : rt_sub) if (ch == '/') ch = '\\';
+        rt_print = rt_sub;
+    } else if (q_prefix) {
+        const char *rest = tu + 4;
+        bool is_vol = !strncasecmp(rest, "Volume{", 7) && strlen(rest) >= 44 && rest[43] == '}' && (rest[44] == '\\' || rest[44] == '/' || !rest[44]);
+        bool is_drv = isalpha((unsigned char)rest[0]) && rest[1] == ':' && (rest[2] == '\\' || rest[2] == '/');
+        if (is_vol || !is_drv) {
+            save_rt = true; rt_flags = 0;
+            rt_sub = std::string("\\??\\") + rest;
+            rt_print = (tu[1] == '\\') ? orig_t : std::string(rest);
+            if (!is_vol) {
+                t = strdup((std::string(".tt-nt-target/") + rest).c_str());
+                free(tu); tu = nullptr;
+            }
+        }
     }
-    if (!tu) { free(l); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    bool absolute = (tu[0] && tu[1] == ':') || tu[0] == '\\' || tu[0] == '/';
-    if (absolute) { t = tt_win_to_unix(tu); free(tu); }
-    else { t = tu; for (char *p = t; *p; p++) if (*p == '\\') *p = '/'; }
+    if (!t) {
+        bool absolute = (tu[0] && tu[1] == ':') || tu[0] == '\\' || tu[0] == '/';
+        if (absolute) { t = tt_win_to_unix(tu); free(tu); }
+        else { t = tu; for (char *p = t; *p; p++) if (*p == '\\') *p = '/'; }
+    }
     if (!t) { free(l); tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
     int r = symlink(t, l), e = errno;
-    if (!r) tt_link_mark_set(l, TT_REPARSE_TAG_SYMLINK, flags & 1);
+    if (!r) {
+        tt_link_mark_set(l, TT_REPARSE_TAG_SYMLINK, flags & 1);
+        if (save_rt) tt_link_rtarget_set(l, rt_flags, rt_sub, rt_print);
+    }
     free(l); free(t);
     if (r) { tt_set_last_error(e == EEXIST ? ERROR_ALREADY_EXISTS : tt_errno_to_win(e)); return FALSE; }
     return TRUE;
