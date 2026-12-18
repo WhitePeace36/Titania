@@ -488,6 +488,27 @@ static __attribute__((noinline)) HRESULT sxs_class_object(const GUID &clsid, con
     return n > 0 ? server_class_object(path, clsid, iid, out) : REGDB_E_CLASSNOTREG;
 }
 
+static bool is_urlmon_builtin_clsid(const GUID &c)
+{
+    static const GUID k[] = {
+        { 0x79eac9e2, 0xbaf9, 0x11ce, { 0x8c, 0x82, 0x00, 0xaa, 0x00, 0x4b, 0xa9, 0x0b } }, /* HttpProtocol */
+        { 0x79eac9e3, 0xbaf9, 0x11ce, { 0x8c, 0x82, 0x00, 0xaa, 0x00, 0x4b, 0xa9, 0x0b } }, /* FtpProtocol */
+        { 0x79eac9e4, 0xbaf9, 0x11ce, { 0x8c, 0x82, 0x00, 0xaa, 0x00, 0x4b, 0xa9, 0x0b } }, /* GopherProtocol */
+        { 0x79eac9e5, 0xbaf9, 0x11ce, { 0x8c, 0x82, 0x00, 0xaa, 0x00, 0x4b, 0xa9, 0x0b } }, /* HttpsProtocol */
+        { 0x79eac9e6, 0xbaf9, 0x11ce, { 0x8c, 0x82, 0x00, 0xaa, 0x00, 0x4b, 0xa9, 0x0b } }, /* MkProtocol */
+        { 0x79eac9e7, 0xbaf9, 0x11ce, { 0x8c, 0x82, 0x00, 0xaa, 0x00, 0x4b, 0xa9, 0x0b } }, /* FileProtocol */
+    };
+    for (const GUID &g : k) if (g.d1 == c.d1 && g == c) return true;
+    return false;
+}
+static HRESULT builtin_or_dll_class_object(const GUID &clsid, const GUID &iid, void **out)
+{
+    if (is_urlmon_builtin_clsid(clsid)) {
+        WCHAR dll[] = { 'u','r','l','m','o','n','.','d','l','l',0 };
+        return server_class_object(dll, clsid, iid, out);
+    }
+    return tt_com_builtin_class_object(clsid, iid, out);
+}
 HRESULT tt_co_get_class_object(const GUID &clsid_in, DWORD ctx, const GUID &iid, void **out)
 {
     *out = nullptr;
@@ -542,14 +563,14 @@ HRESULT tt_co_get_class_object(const GUID &clsid_in, DWORD ctx, const GUID &iid,
                 return hr;
             }
         } else {   /* every other class: Titania's builtin first */
-            HRESULT hr = tt_com_builtin_class_object(clsid_in, iid, out);
+            HRESULT hr = builtin_or_dll_class_object(clsid_in, iid, out);
             if (hr != REGDB_E_CLASSNOTREG) return hr;
         }
     }
     if (!(ctx & (CLSCTX_INPROC_SERVER | CLSCTX_INPROC_HANDLER | CLSCTX_LOCAL_SERVER))) return REGDB_E_CLASSNOTREG;
     GUID clsid = treat_as(clsid_in);
     if (!(clsid == clsid_in)) {                             /* the emulating class may be builtin or registered */
-        HRESULT hr = tt_com_builtin_class_object(clsid, iid, out);
+        HRESULT hr = builtin_or_dll_class_object(clsid, iid, out);
         if (hr != REGDB_E_CLASSNOTREG) return hr;
     }
     return inproc_from_registry(clsid, ctx, iid, out);
@@ -911,6 +932,7 @@ static WINAPI HRESULT tt_CoCreateInstanceEx(const GUID *clsid, tt::IUnknown *out
 static WINAPI void tt_CoFreeUnusedLibrariesEx(DWORD delay, DWORD reserved)
 {
     (void)delay; (void)reserved;
+    if (tt_com_apartment() < 0) return;   /* Windows: no-op on threads where COM is not initialized */
     typedef HRESULT (WINAPI *dcun_t)(void);
     std::vector<HMODULE> cand, ok_unload, unload;
     /* Snapshot non-probing servers and mark them probing so no concurrent call frees them while we call DllCanUnloadNow unlocked. */

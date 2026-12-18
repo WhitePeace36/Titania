@@ -268,6 +268,7 @@ struct tt_pipe {
     size_t left_size() const { return left.size() - loff; }
     uint32_t msg_rem = 0;                             /* remaining unread bytes of current multi-chunk message (rl) */
     uint32_t pend_reads = 0;                          /* atomic: pending overlapped reads on this pipe end */
+    uint64_t pend_read_bytes = 0;                     /* atomic: total byte capacity of pending overlapped reads */
     uint32_t read_seq = 0;                            /* atomic/futex: bumped when a pending read progresses or finishes */
     bool released = false;           /* server: the instance was given up (last CloseHandle) */
     uint32_t closed = 0;             /* last handle of this end closed (wakes tt_pipe_flush) */
@@ -781,10 +782,23 @@ static DWORD nowait_room(tt_pipe *p, int fd)
  * written). PIPE_NOWAIT, as on Windows (npfs NpCommonWrite): a write that does not fit in the buffer is not written
  * at all, in byte and message mode alike, and succeeds with 0 bytes (bug: a write larger than the buffer was
  * written, so a program never saw a write without progress) */
+}
+static uint64_t peer_pending_read_bytes(tt_pipe *p);
+namespace {
 NTSTATUS pipe_send(tt_pipe *p, int fd, const void *buf, DWORD n, bool block, DWORD *done, bool sio_on = false, tt_object *owner = nullptr)
 {
     if (client_dropped(p) || (owner && __atomic_load_n(&owner->u.file.fd, __ATOMIC_ACQUIRE) != fd)) return ST_PIPE_DISCONNECTED;
-    if (!block && p->nowait && *done == 0 && n > nowait_room(p, fd)) return 0;
+    if (!block && p->nowait && *done == 0) {
+        DWORD room = nowait_room(p, fd);
+        if (room != UINT32_MAX && n > room) {
+            uint64_t prd = ::peer_pending_read_bytes(p);
+            uint64_t total_room = (uint64_t)room + prd;
+            if (n > total_room) {
+                if (!p->message && prd > 0) n = (DWORD)(prd < n ? prd : n);
+                else return 0;
+            }
+        }
+    }
     /* PIPE_NOWAIT multi-chunk message write: never emit a 4-byte framing header unless all chunks
      * are guaranteed to fit in the socket send buffer without EAGAIN (otherwise a partial write
      * leaves a dangling header that desynchronizes the peer's msg_rem framing). */
@@ -996,20 +1010,22 @@ static pthread_mutex_t g_pend_rd_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<tt_object *> g_pend_rd_objs;
 static uint32_t g_pend_rd_count = 0;
 
-void tt_pipe_read_pend_begin(tt_object *o)
+void tt_pipe_read_pend_begin(tt_object *o, DWORD n)
 {
     if (!o || o->type != TT_OBJ_FILE || !o->u.file.pipe) return;
     tt_pipe *p = o->u.file.pipe;
     tt::ScopedLock lk(g_pend_rd_lock);
+    __atomic_add_fetch(&p->pend_read_bytes, (uint64_t)n, __ATOMIC_RELEASE);
     if (__atomic_add_fetch(&p->pend_reads, 1u, __ATOMIC_ACQ_REL) == 1u) g_pend_rd_objs.push_back(o);
     __atomic_add_fetch(&g_pend_rd_count, 1u, __ATOMIC_RELEASE);
 }
-void tt_pipe_read_pend_end(tt_object *o)
+void tt_pipe_read_pend_end(tt_object *o, DWORD n)
 {
     if (!o || o->type != TT_OBJ_FILE || !o->u.file.pipe) return;
     tt_pipe *p = o->u.file.pipe;
     {
         tt::ScopedLock lk(g_pend_rd_lock);
+        __atomic_sub_fetch(&p->pend_read_bytes, (uint64_t)n, __ATOMIC_RELEASE);
         if (__atomic_sub_fetch(&p->pend_reads, 1u, __ATOMIC_ACQ_REL) == 0u) {
             for (size_t i = 0; i < g_pend_rd_objs.size(); i++) {
                 if (g_pend_rd_objs[i] == o) { g_pend_rd_objs[i] = g_pend_rd_objs.back(); g_pend_rd_objs.pop_back(); break; }
@@ -1019,6 +1035,23 @@ void tt_pipe_read_pend_end(tt_object *o)
     }
     __atomic_add_fetch(&p->read_seq, 1u, __ATOMIC_RELEASE);
     tt_futex_wake(&p->read_seq, INT32_MAX);
+}
+static uint64_t peer_pending_read_bytes(tt_pipe *p)
+{
+    if (!__atomic_load_n(&g_pend_rd_count, __ATOMIC_ACQUIRE)) return 0;
+    if (!p || !p->n || p->slot < 0) return 0;
+    ns_slot *sl = slot_of(p);
+    uint64_t cur_gen = sl ? __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE) : 0;
+    tt::ScopedLock lk(g_pend_rd_lock);
+    for (tt_object *cand : g_pend_rd_objs) {
+        tt_pipe *cp = cand->u.file.pipe;
+        if (!cp || cp == p || cp->server == p->server || cp->slot != p->slot || !cp->n) continue;
+        if (cp->n->base != p->n->base) continue;
+        if (!cp->server && cp->gen != cur_gen) continue;
+        if (!p->server && p->gen != cur_gen) continue;
+        return __atomic_load_n(&cp->pend_read_bytes, __ATOMIC_ACQUIRE);
+    }
+    return 0;
 }
 struct PipePeerSync { tt_object *peer; uint32_t seq; };
 PipePeerSync tt_pipe_peer_sync_begin(tt_object *o)

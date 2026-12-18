@@ -963,6 +963,7 @@ tt_thread *tt_thread_setup(void *sb, void *sl)
     thread_bind(t);
     tt_thread_list_add(t);
     tt_tls_alloc_for_thread(t);
+    tt_fls_thread_init(t);
     return t;
 }
 
@@ -1178,7 +1179,10 @@ static void thread_attach_calls(void *p)
 {
     tt_thread *t = (tt_thread *)p;
     uint16_t sf = thread_same_teb_flags(t);
-    if (!(sf & TEB_STF_SKIP_LOADER_INIT)) tt_tls_alloc_for_thread(t);
+    if (!(sf & TEB_STF_SKIP_LOADER_INIT)) {
+        tt_tls_alloc_for_thread(t);
+        tt_fls_thread_init(t);
+    }
     apply_pending(t);   /* priority/affinity set before it ran */
     if (tt_dbg_on) tt_dbg_thread_start(t);   /* CREATE_THREAD_DEBUG_EVENT, before DLL_THREAD_ATTACH as on Windows */
     if (!(sf & (TEB_STF_SKIP_THREAD_ATTACH | TEB_STF_SKIP_LOADER_INIT)))

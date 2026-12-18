@@ -570,7 +570,7 @@ static WINAPI NTSTATUS tt_LdrGetDllHandleEx(ULONG flags, const WCHAR *path, ULON
     /* LDR_GET_DLL_HANDLE_EX_UNCHANGED_REFCOUNT (0x1) and _PIN (0x2) are mutually exclusive;
      * flags == 0 MUST atomically increment refcount (paired with LdrUnloadDll).
      * DllHandle (out) is optional on Win11 26100 (e.g. existence check / PIN without handle out). */
-    if ((flags & ~0x3u) || flags == 0x3u || !name) return ST_INVALID_PARAMETER;
+    if ((flags & ~0x7u) || (flags & 0x3u) == 0x3u || !name) return ST_INVALID_PARAMETER;
     NTSTATUS pst = 0;
     if (out && !tt_probe_write_range(out, sizeof *out, &pst)) return pst;
     std::u16string n;
@@ -587,9 +587,9 @@ static WINAPI NTSTATUS tt_LdrGetDllHandleEx(ULONG flags, const WCHAR *path, ULON
     return ok ? ST_SUCCESS : ST_DLL_NOT_FOUND;
 }
 DWORD tt_loader_init_status(void);   /* loader_api.cpp */
+const char *tt_loader_swap_explicit_path(const char *p);   /* loader.cpp */
 static WINAPI NTSTATUS tt_LdrLoadDll(const WCHAR *path, ULONG *flags, const UNICODE_STRING *name, HMODULE *out)
 {
-    (void)path;
     if (!name || !out) return ST_INVALID_PARAMETER;
     NTSTATUS pst = 0;
     ULONG fval = 0;
@@ -597,18 +597,37 @@ static WINAPI NTSTATUS tt_LdrLoadDll(const WCHAR *path, ULONG *flags, const UNIC
     if (!tt_probe_write_range(out, sizeof *out, &pst)) return pst;
     std::u16string n;
     if (!tt_probe_unicode_string(name, n, &pst)) return pst;
+    DWORD search_flags = 0;
+    char *exp_path = nullptr;
+    if (path) {
+        if ((uintptr_t)path & 1u) {
+            search_flags = (DWORD)((uintptr_t)path & ~(uintptr_t)1u);
+        } else {
+            /* Explicit semicolon-separated search path string (e.g. LdrGetDllPath result or L"."). */
+            std::u16string wp;
+            for (size_t i = 0; i < 32768; i++) {
+                WCHAR ch = 0;
+                if (!tt_probe_read_val(path + i, &ch, &pst)) return pst;
+                if (!ch) break;
+                wp.push_back((char16_t)ch);
+            }
+            exp_path = tt_w2u((const WCHAR *)wp.c_str(), (int)wp.size());
+        }
+    }
     /* *flags is IMAGE_FILE_* characteristics, not LOAD_LIBRARY_*: kernelbase passes DONT_RESOLVE_DLL_REFERENCES as
      * IMAGE_FILE_EXECUTABLE_IMAGE (0x2). Always an image module; the caller's last error stays. */
     DWORD saved = tt_get_last_error();
     NTSTATUS saved_lsv = ldr_get_lsv();
-    DWORD lflags = (fval & 0x2u) ? 0x1u /* DONT_RESOLVE_DLL_REFERENCES */ : 0;
+    DWORD lflags = ((fval & 0x2u) ? 0x1u /* DONT_RESOLVE_DLL_REFERENCES */ : 0) | search_flags;
+    const char *prev_exp = exp_path ? tt_loader_swap_explicit_path(exp_path) : nullptr;
     HMODULE m = k32<HMODULE (WINAPI *)(const WCHAR *, HANDLE, DWORD)>("LoadLibraryExW")((const WCHAR *)n.c_str(), nullptr, lflags);
+    if (exp_path) { tt_loader_swap_explicit_path(prev_exp); free(exp_path); }
     DWORD e = m ? 0 : tt_get_last_error();
     tt_set_last_error(saved);
     ldr_set_lsv(saved_lsv);
-    *out = m;
-    if (m) return ST_SUCCESS;
+    if (m) { *out = m; return ST_SUCCESS; }
     if (DWORD st = tt_loader_init_status()) return (NTSTATUS)st;   /* STATUS_DLL_INIT_FAILED: a DllMain failed or faulted */
+    if (e == ERROR_INVALID_PARAMETER) return ST_INVALID_PARAMETER;
     if (e == 1114 /* ERROR_DLL_INIT_FAILED */) return (NTSTATUS)0xC0000142;   /* STATUS_DLL_INIT_FAILED */
     if (e == 577 /* ERROR_INVALID_IMAGE_HASH */) return (NTSTATUS)0xC0000428;   /* STATUS_INVALID_IMAGE_HASH */
     return e == 193 /* ERROR_BAD_EXE_FORMAT */ ? ST_INVALID_IMAGE_FORMAT : ST_DLL_NOT_FOUND;

@@ -270,8 +270,12 @@ static WINAPI HRESULT tt_PathCchCanonicalizeEx(WCHAR *out, size_t cch, const WCH
     WStr r;
     size_t peak = 0;
     HRESULT hr = canonicalize(in, flags, r, &peak);
-    if (hr == E_RANGE && cch <= MAX_PATH_) hr = E_INSUFFICIENT;   /* a buffer this small overflows first (Win11) */
+    if (hr == E_RANGE && cch < MAX_PATH_) hr = E_INSUFFICIENT;   /* a buffer smaller than MAX_PATH overflows first (Win11) */
     if (failed(hr)) { out[0] = 0; return hr; }
+    /* Win11 26100 PathCchCanonicalize(Ex): bare "X:" gets a trailing '\' when the buffer has room (cch >= 4),
+     * unlike PathAllocCanonicalize which keeps "X:". */
+    if (r.size() == 2 && is_drive(r.data()) && !(flags & ENSURE_IS_EXTENDED_LENGTH_PATH) && cch >= 4)
+        r.push_back('\\');
     if (peak + 1 > cch) { out[0] = 0; return E_INSUFFICIENT; }
     return copy_out(r, out, cch);
 }

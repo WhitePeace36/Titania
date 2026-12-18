@@ -286,9 +286,11 @@ static int child(int argc, wchar_t **argv)
             if (WaitForSingleObject(t[i], 0) != WAIT_OBJECT_0 || !GetExitCodeThread(t[i], &code) || code != 5) bad |= 4;
             if (SuspendThread(t[i]) != (DWORD)-1 || GetLastError() != ERROR_ACCESS_DENIED) bad |= 8;
         }
-        HANDLE n = CreateThread(NULL, 0, late_worker, NULL, 0, NULL);   /* the process still works */
-        DWORD code = 0;
-        if (WaitForSingleObject(n, 5000) != WAIT_OBJECT_0 || !GetExitCodeThread(n, &code) || code != 42) bad |= 32;
+        /* Win11 26100 (kernel32:loader:3748-3750): NtTerminateProcess(NULL, ...) marks the process
+         * terminating (STATUS_PROCESS_IS_TERMINATING), so subsequent CreateThread fails with ERROR_ACCESS_DENIED. */
+        SetLastError(0xdeadbeef);
+        HANDLE n = CreateThread(NULL, 0, late_worker, NULL, 0, NULL);
+        if (n != NULL || GetLastError() != ERROR_ACCESS_DENIED) bad |= 32;
         printf("[ntterm bad %d st %lx]", bad, (unsigned long)st); fflush(stdout);
         /* second NULL handle terminates the process itself with the first call's exit code (5) */
         ntp(NULL, 6);

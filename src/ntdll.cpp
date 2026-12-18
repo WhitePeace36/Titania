@@ -8910,21 +8910,28 @@ static WINAPI void tt_LdrShutdownThread(void)
     if (!tt_thread_has_teb()) return;
     tt_thread_shutdown_detach(tt_current());
 }
+extern "C" void tt_fast_peb_lock_acquire(void);
 static WINAPI void tt_LdrShutdownProcess(void)
 {
     int prev = __atomic_exchange_n(&tt_process::shutdown_in_progress, 1, __ATOMIC_ACQ_REL);
     if (prev) return;
     extern void tt_loader_mark_shutdown(void);
     tt_loader_mark_shutdown();
-    if (tt_thread_has_teb()) {
-        if (tt_thread *t = tt_current()) {
-            extern void tt_fls_thread_exit(tt_thread *t);
-            tt_fls_thread_exit(t);
-        }
+    tt_fast_peb_lock_acquire();
+    tt_thread *self = tt_thread_has_teb() ? tt_current() : nullptr;
+    if (self) {
+        extern void tt_fls_thread_callbacks(tt_thread *t);
+        tt_fls_thread_callbacks(self);
     }
     extern void tt_loader_process_detach(void);
-    tt::ScopedLock l(tt_loader_lock);
-    tt_loader_process_detach();
+    {
+        tt::ScopedLock l(tt_loader_lock);
+        tt_loader_process_detach();
+    }
+    if (self) {
+        extern void tt_fls_thread_free(tt_thread *t);
+        tt_fls_thread_free(self);
+    }
 }
 
 /* CsrGetProcessId: synthetic Windows CSRSS system process ID (non-zero, consistent across calls). */

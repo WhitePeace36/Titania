@@ -53,7 +53,14 @@ static WINAPI HMODULE u8_LoadLibrary(LPCSTR name, char *dir = nullptr, DWORD fla
         return NULL;
     }
     /* For native DLLs, load_library_impl kept tt_loader_lock held across notify_dll(LOADED) -> DllMain so
-     * no other thread can observe or FreeLibrary m before DllMain completes. */
+     * no other thread can observe or FreeLibrary m before DllMain completes.
+     * Clear explicit_search_path during DllMain so its own LoadLibrary calls don't inherit LdrLoadDll PathToFile. */
+    extern const char *tt_loader_swap_explicit_path(const char *p);
+    struct ExplicitPathClear {
+        const char *prev;
+        ExplicitPathClear() : prev(tt_loader_swap_explicit_path(nullptr)) {}
+        ~ExplicitPathClear() { tt_loader_swap_explicit_path(prev); }
+    } exp_clear;
     if (m->builtin) {
         if (m->nfwd_deps) tt_process_attach_module(m);
         return m->base;
@@ -568,6 +575,10 @@ void tt_loader::release_module(tt_module *m)
 /* FreeLibrary / LdrUnloadDll: false for a handle that is no loaded module */
 BOOL tt_free_library(HMODULE h)
 {
+    {
+        extern bool tt_process_is_shutting_down(void);
+        if (tt_process_is_shutting_down()) return TRUE;   /* Win11 LdrUnloadDll is a no-op during LdrShutdownProcess */
+    }
     pthread_mutex_lock(&tt_loader_lock);
     tt_module *m = tt::find_module_by_addr_locked(h);
     if (!m || m->base != (uint8_t *)h || (m->builtin && m->refcount <= 0)) { pthread_mutex_unlock(&tt_loader_lock); tt_set_last_error(ERROR_MOD_NOT_FOUND); return FALSE; }

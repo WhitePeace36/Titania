@@ -9471,7 +9471,10 @@ static WINAPI HRESULT tt_CORPolicyProvider(void *prov_data)
     return S_OK;
 }
 extern HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
-static WINAPI HRESULT tt_DllCanUnloadNow(void) { return S_FALSE; }
+static LONG g_urlmon_live_objs = 0;
+void tt_urlmon_obj_addref(void) { __atomic_add_fetch(&g_urlmon_live_objs, 1, __ATOMIC_RELAXED); }
+void tt_urlmon_obj_release(void) { __atomic_sub_fetch(&g_urlmon_live_objs, 1, __ATOMIC_RELEASE); }
+static WINAPI HRESULT tt_DllCanUnloadNow(void) { return __atomic_load_n(&g_urlmon_live_objs, __ATOMIC_ACQUIRE) == 0 ? S_OK : S_FALSE; }
 static WINAPI HRESULT tt_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
 {
     if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;

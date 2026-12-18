@@ -4462,3 +4462,27 @@ src/ntdll_syscalls_ext.cpp ^(wave_1238_ntdll_internal_qip|ntdll)\b
 src/ntdll_csr.cpp         ^(wave_1238_ntdll_internal_qip|ntdll_wave6_534)\b
 src/ntdll.cpp             ^(wave_1238_ntdll_internal_qip|ntdll|process|threads)\b
 src/seh.cpp               ^(wave_1238_ntdll_internal_qip|wave_1236_kb_ntinfo_hook|seh)\b
+
+# wave_1237_conf_core_reg: 9 core conformance regressions (loader, module, heap, pipe, compobj, advpack, threadpool, pathcch, virtual)
+tests/wave_1237_conf_core_reg.c ^wave_1237_conf_core_reg\b
+src/advpack.cpp           ^wave_1237_conf_core_reg\b
+src/com_runtime.cpp       ^wave_1237_conf_core_reg\b
+src/iocp.cpp              ^wave_1237_conf_core_reg\b
+src/kernel32_heap.cpp     ^wave_1237_conf_core_reg\b
+src/loader.cpp            ^wave_1237_conf_core_reg\b
+src/loader_api.cpp        ^wave_1237_conf_core_reg\b
+src/marshal.cpp           ^wave_1237_conf_core_reg\b
+src/misc.cpp              ^wave_1237_conf_core_reg\b
+src/ntdll.cpp             ^wave_1237_conf_core_reg\b
+src/ntdll_thread.cpp      ^wave_1237_conf_core_reg\b
+src/ntdll_vm.cpp          ^wave_1237_conf_core_reg\b
+src/p2_web_mshtml_classes.cpp ^wave_1237_conf_core_reg\b
+src/pathcch.cpp           ^wave_1237_conf_core_reg\b
+src/pipe.cpp              ^wave_1237_conf_core_reg\b
+src/process.cpp           ^wave_1237_conf_core_reg\b
+src/process_internal.h    ^wave_1237_conf_core_reg\b
+src/process_thread.cpp    ^wave_1237_conf_core_reg\b
+src/rtl.cpp               ^wave_1237_conf_core_reg\b
+src/sync.cpp              ^wave_1237_conf_core_reg\b
+src/threadpool.cpp        ^wave_1237_conf_core_reg\b
+src/urlmon.cpp            ^wave_1237_conf_core_reg\b

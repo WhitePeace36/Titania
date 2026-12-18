@@ -4405,6 +4405,34 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
 
 static bool file_exists_ci(const char *dir, const char *name, char *out, size_t outsz)
 {
+    const char *sep = strpbrk(name, "\\/");
+    if (sep) {
+        std::string cur(dir);
+        const char *p = name;
+        while (*p) {
+            while (*p == '\\' || *p == '/') p++;
+            if (!*p) break;
+            const char *q = strpbrk(p, "\\/");
+            size_t len = q ? (size_t)(q - p) : strlen(p);
+            std::string seg(p, len);
+            if (seg == ".") { p += len; continue; }
+            DIR *d = opendir(cur.c_str());
+            if (!d) return false;
+            struct dirent *de; bool hit = false;
+            while ((de = readdir(d))) {
+                if (tt_name_eq(de->d_name, strlen(de->d_name), seg.c_str(), seg.size())) {
+                    cur += '/'; cur += de->d_name; hit = true; break;
+                }
+            }
+            closedir(d);
+            if (!hit) return false;
+            p += len;
+        }
+        if (cur.size() >= outsz) return false;
+        memcpy(out, cur.c_str(), cur.size() + 1);
+        struct stat st;
+        return stat(out, &st) == 0 && S_ISREG(st.st_mode) && access(out, R_OK) == 0;
+    }
     DIR *d = opendir(dir);
     if (!d) return false;
     struct dirent *de; bool found = false;
@@ -4604,14 +4632,18 @@ bool tt_anticheat_bridge(const char *lname, const char *found, char *out, size_t
  * WindowsDesktop runtime's directory) did not find D3DCompiler_47_cor3.dll beside it (review N3). */
 __thread const char *tt_loader::load_dir;
 __thread DWORD tt_loader::load_flags;
+static __thread const char *explicit_search_path;
+const char *tt_loader_swap_explicit_path(const char *p) { const char *old = explicit_search_path; explicit_search_path = p; return old; }
 /* system: a path into the system directory; only where Titania keeps what Windows has there (TITANIA_DLL_PATH,
  * its own and Proton's DXVK etc., the prefix's system directory), never load_dir or the program's directories, and
  * whatever the LoadLibraryEx flags */
 bool tt_loader::search_dll(const char *name, char *out, size_t outsz, bool system, bool skip_stub)
 {
-    char fname[128];
+    char fname[4096];
     snprintf(fname, sizeof fname, "%s", name);
-    if (!strchr(fname, '.')) strncat(fname, ".dll", sizeof fname - strlen(fname) - 1);
+    const char *base = fname;
+    for (const char *s = fname; *s; s++) if (*s == '\\' || *s == '/') base = s + 1;
+    if (!strchr(base, '.')) strncat(fname, ".dll", sizeof fname - strlen(fname) - 1);
     auto real_hit = [&](bool found) {
         if (!found || !skip_stub) return found;
         if (in_system_dir(out)) return !tt_builtin_stub_file(out);
@@ -4623,6 +4655,18 @@ bool tt_loader::search_dll(const char *name, char *out, size_t outsz, bool syste
         }
         return true;
     };
+    if (!system && explicit_search_path && *explicit_search_path) {
+        char *copy = strdup(explicit_search_path), *save = NULL;
+        for (char *d = strtok_r(copy, ";", &save); d; d = strtok_r(NULL, ";", &save)) {
+            if (!*d) continue;
+            char *u = !strcmp(d, ".") ? strdup(".") : tt_win_to_unix(d);
+            bool hit = u && real_hit(file_exists_ci(u, fname, out, outsz));
+            free(u);
+            if (hit) { free(copy); return true; }
+        }
+        free(copy);
+        return false;
+    }
     DWORD lf = load_flags & 0x1f00;
     /* no LOAD_LIBRARY_SEARCH_* flags: SetDefaultDllDirectories' choice, for all three kinds of directory (Windows) */
     if (!lf && !(load_flags & 8)) lf = tt_default_dll_dirs() & 0x1e00;
@@ -4976,7 +5020,10 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked)
     struct ScanOwner { bool on = false; ~ScanOwner() { if (on) scan_clear(); } } scan_owner;   /* this load's scan */
     if (!only_builtin) {
         bool sys_path = false;
-        if (by_path) {
+        bool rel_subpath = by_path && name[0] != '\\' && name[0] != '/' && !(isalpha((unsigned char)name[0]) && name[1] == ':');
+        bool restrict_rel = rel_subpath && ((explicit_search_path && *explicit_search_path) ||
+                            (load_flags & 0x1f00) || (!(load_flags & 8) && (tt_default_dll_dirs() & 0x1e00)));
+        if (by_path && !restrict_rel) {
             char *up = dll_unix_path(name);
             sys_path = up && in_system_dir(up);
             if (up && access(up, R_OK) == 0) { snprintf(path, sizeof path, "%s", up); have_file = true; }

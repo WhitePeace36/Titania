@@ -2096,11 +2096,11 @@ bool tt_marshal_lookup_registered_ps(const GUID &iid, GUID *clsid)
 }
 void tt_marshal_clear_registered_ps(long apt)
 {
+    (void)apt;
+    extern bool tt_com_has_any_apartment(void);
+    if (tt_com_has_any_apartment()) return;   /* CoRegisterPSClsid is process-wide until the last COM apartment exits */
     tt::ScopedLock l(ps_lock);
-    for (size_t i = 0; i < ps_registered.size();) {
-        if (ps_registered[i].apt == (int64_t)apt) ps_registered.erase(ps_registered.begin() + (long)i);
-        else i++;
-    }
+    ps_registered.clear();
 }
 namespace {
 bool parse_guid(const WCHAR *s, GUID *g)

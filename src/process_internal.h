@@ -39,6 +39,7 @@
 #include <gnu/libc-version.h>
 
 extern char *tt_dll_path;
+extern void tt_fls_thread_init(tt_thread *t);
 extern void tt_fls_thread_exit(tt_thread *t);
 /* A CreateThread thread's way to its start routine, in tt_thread.resume_futex: created suspended, released
  * to start, in its start routine, or terminated before it got there. TerminateThread ends a thread that has

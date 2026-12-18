@@ -667,7 +667,8 @@ NTSTATUS map_view(HANDLE sec, HANDLE process, void **base, uint64_t offset, SIZE
     const bool replace_ph = (alloc_type & 0x4000) != 0;
     if (replace_ph && !*base) return ST_INVALID_PARAMETER;
     if (replace_ph && (pid || (o->u.mapping.prot & SEC_IMAGE))) return ST_NOT_SUPPORTED;
-    uint64_t total = __atomic_load_n(&o->u.mapping.size, __ATOMIC_ACQUIRE), limit = (total + 0xFFF) & ~(uint64_t)0xFFF;
+    uint64_t total = __atomic_load_n(&o->u.mapping.size, __ATOMIC_ACQUIRE);
+    uint64_t limit = ((o->u.mapping.prot & (SEC_FILE | SEC_IMAGE)) == SEC_FILE) ? total : ((total + 0xFFF) & ~(uint64_t)0xFFF);
     if (offset >= total || (*size && ((offset + *size > limit && !file_rsv) || offset + *size < offset))) return ST_INVALID_VIEW_SIZE;
     DWORD access = 0x4 /* FILE_MAP_READ */;
     DWORD need = 0x4 /* SECTION_MAP_READ */;

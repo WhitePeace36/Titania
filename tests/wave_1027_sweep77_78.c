@@ -75,7 +75,9 @@ static void test_pathcch(void)
     hr = PathCchCanonicalizeEx(b, ARRAYSIZE(b), L"C:", PATHCCH_DO_NOT_NORMALIZE_SEGMENTS);
     CHECK(hr == S_OK && !wcscmp(b, L"C:\\"), "Canonicalize(\"C:\", 8): %08lx [%ls]", hr, b);
     hr = PathCchCanonicalizeEx(b, ARRAYSIZE(b), L"C:", 0);
-    CHECK(hr == S_OK && !wcscmp(b, L"C:"), "Canonicalize(\"C:\", 0): %08lx [%ls]", hr, b);
+    CHECK(hr == S_OK && !wcscmp(b, L"C:\\"), "Canonicalize(\"C:\", 0, full): %08lx [%ls]", hr, b);
+    hr = PathCchCanonicalizeEx(b, 3, L"C:", 0);
+    CHECK(hr == S_OK && !wcscmp(b, L"C:"), "Canonicalize(\"C:\", 0, cch=3): %08lx [%ls]", hr, b);
 
     PIDLIST_ABSOLUTE p = ILCreateFromPathW(L"C:\\Windows\\..\\Windows");
     CHECK(p == NULL, "ILCreateFromPathW with \"..\" gave a PIDL");

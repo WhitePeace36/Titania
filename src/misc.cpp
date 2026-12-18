@@ -562,7 +562,13 @@ static __thread int com_init;
 static __thread int com_apt = -1;
 static __thread tt::IUnknown *com_msg_filter;
 static int mta_users;           /* threads initialised into the MTA (implicit MTA for the others) */
+static int g_com_apt_count;     /* total threads with an active COM apartment (STA + MTA) */
 static bool main_sta_taken;
+bool tt_com_has_any_apartment(void)
+{
+    return __atomic_load_n(&g_com_apt_count, __ATOMIC_ACQUIRE) > 0 ||
+           __atomic_load_n(&mta_users, __ATOMIC_ACQUIRE) > 0;
+}
 /* The TEB's ReservedForOle points to ole32's per-thread SOleTlsData, made at the thread's first CoInitializeEx and
  * kept until the thread ends (freed with the TEB, src/process.cpp). Programs read its apartment flags directly:
  * Chromium's base::win::GetComApartmentTypeForThread (WebView2's EmbeddedBrowserWebView.dll fails environment creation
@@ -600,6 +606,7 @@ static LONG enter_apartment(int want, DWORD m)
         return S_FALSE;
     }
     com_init = 1;
+    __atomic_add_fetch(&g_com_apt_count, 1, __ATOMIC_ACQ_REL);
     if (want == APT_MTA) { com_apt = APT_MTA; tt_com_mta_usage(1); }
     else com_apt = __atomic_exchange_n(&main_sta_taken, true, __ATOMIC_ACQ_REL) ? APT_STA : APT_MAINSTA;
     if (OleTls *o = ole_tls(true)) {
@@ -721,6 +728,7 @@ static void leave_apartment(void)
         tt_com_safe_release(mf);
     }
     if (o) o->flags &= ~(OLETLS_APARTMENTTHREADED | OLETLS_MULTITHREADED | OLETLS_DISABLE_OLE1DDE);   /* the block stays, as on Windows */
+    __atomic_sub_fetch(&g_com_apt_count, 1, __ATOMIC_ACQ_REL);
     if (com_apt == APT_MTA) tt_com_mta_usage(-1);
     else {
         tt_com_revoke_apartment((long)syscall(SYS_gettid));
@@ -1521,14 +1529,15 @@ static WINAPI LONG tt_IIDFromString(LPCWSTR s, GUID *g)
     if (tt_wcslen(s) != 38) return E_INVALIDARG;
     return guid_from_string_inplace(s, g) ? S_OK : (LONG)0x800401F4 /* CO_E_IIDSTRING */;
 }
-static WINAPI HRESULT tt_CLSIDFromProgID(LPCWSTR progid, GUID *out);
-/* CLSIDFromString (not IIDFromString): a non-empty string that does not start with '{' is a ProgID */
+static HRESULT clsid_from_progid(LPCWSTR progid, GUID *out, bool check_sxs);
+/* CLSIDFromString (not IIDFromString): a non-empty string that does not start with '{' is a ProgID.
+ * Unlike CLSIDFromProgID, CLSIDFromString does NOT consult the activation context (Win11 26100). */
 static WINAPI HRESULT tt_CLSIDFromStringOrProgID(LPCWSTR s, GUID *g)
 {
     if (!g) return E_INVALIDARG;
     if (!s) { memset(g, 0, sizeof *g); return S_OK; }
     if (!s[0]) return (HRESULT)0x800401F3;
-    return s[0] != '{' ? tt_CLSIDFromProgID(s, g) : tt_CLSIDFromString(s, g);
+    return s[0] != '{' ? clsid_from_progid(s, g, false) : tt_CLSIDFromString(s, g);
 }
 TT_EXPORTS("ole32", ole32,
     TT_X(CoInitializeEx), TT_X(CoInitialize), TT_X(CoUninitialize), TT_X(CoRegisterInitializeSpy), TT_X(CoRevokeInitializeSpy), TT_X(OleInitialize), TT_X(OleUninitialize),
@@ -2353,12 +2362,12 @@ static bool hkcr_string(const std::u16string &key, WCHAR *out, DWORD bytes)
     auto rgv = TT_BUILTIN_FN("advapi32", RegGetValueW, LONG, void *, LPCWSTR, LPCWSTR, DWORD, DWORD *, void *, DWORD *);
     return rgv && !rgv((void *)(ULONG_PTR)0x80000000 /* HKEY_CLASSES_ROOT */, (LPCWSTR)key.c_str(), NULL, 0x2 /* RRF_RT_REG_SZ */, NULL, out, &bytes) && out[0];
 }
-static WINAPI HRESULT tt_CLSIDFromProgID(LPCWSTR progid, GUID *out)
+static HRESULT clsid_from_progid(LPCWSTR progid, GUID *out, bool check_sxs)
 {
     if (!progid || !out) return E_INVALIDARG;
     char *a = tt_w2u(progid, -1);
     if (!a) return E_OUTOFMEMORY;
-    if (tt_sxs_com_progid(a, out)) { free(a); return S_OK; }   /* an activation context's manifest */
+    if (check_sxs && tt_sxs_com_progid(a, out)) { free(a); return S_OK; }   /* an activation context's manifest */
     for (int pass = 0; pass < 2; pass++) {
         /* HKCR\<ProgID>\CLSID, or that of the ProgID its CurVer names (bounded: CurVers can form a circle) */
         std::u16string id((const char16_t *)progid, tt_wcslen(progid));
@@ -2383,6 +2392,7 @@ static WINAPI HRESULT tt_CLSIDFromProgID(LPCWSTR progid, GUID *out)
     memset(out, 0, sizeof *out);
     return (HRESULT)0x800401F3;   /* CO_E_CLASSSTRING */
 }
+static WINAPI HRESULT tt_CLSIDFromProgID(LPCWSTR progid, GUID *out) { return clsid_from_progid(progid, out, true); }
 static WINAPI HRESULT tt_CLSIDFromProgIDEx(LPCWSTR progid, GUID *out) { return tt_CLSIDFromProgID(progid, out); }
 static WINAPI HRESULT tt_ProgIDFromCLSID(const GUID *clsid, LPWSTR *out)
 {

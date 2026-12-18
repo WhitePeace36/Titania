@@ -855,6 +855,22 @@ static void reclaim_abandoned_loader_lock(void)
         tt_loader_reset_abandoned_lock();
     }
 }
+extern "C" void tt_fast_peb_lock_acquire(void);
+static volatile int process_terminating;
+static volatile int shutdown_threads_dead;
+bool tt_process_is_shutting_down(void) { return __atomic_load_n(&shutdown_in_progress, __ATOMIC_ACQUIRE) != 0; }
+bool tt_process_is_terminating(void)
+{
+    return __atomic_load_n(&shutdown_in_progress, __ATOMIC_ACQUIRE) != 0 ||
+           __atomic_load_n(&process_terminating, __ATOMIC_ACQUIRE) != 0;
+}
+bool tt_process_orphaned_cs_exit(void)
+{
+    if (!__atomic_load_n(&shutdown_threads_dead, __ATOMIC_ACQUIRE)) return false;
+    pid_t stid = __atomic_load_n(&shutdown_tid, __ATOMIC_ACQUIRE);
+    if (!stid || stid != (pid_t)syscall(SYS_gettid)) return false;
+    tt_exit_process((int)__atomic_load_n(&shutdown_code, __ATOMIC_ACQUIRE));
+}
 void __attribute__((noreturn)) tt_process_shutdown(UINT code)
 {
     pid_t me = (pid_t)syscall(SYS_gettid), prev = 0;
@@ -863,18 +879,24 @@ void __attribute__((noreturn)) tt_process_shutdown(UINT code)
         for (;;) pause();                             /* another thread is ending the process */
     }
     TT_TRACE("process shutdown, exit code %u\n", code);
+    __atomic_store_n(&shutdown_code, code, __ATOMIC_RELEASE);
     __atomic_store_n(&shutdown_in_progress, 1, __ATOMIC_RELEASE);   /* LdrShutdownProcess: DXVK skips its waits on threads then */
     { extern void tt_loader_mark_shutdown(void); tt_loader_mark_shutdown(); }
     shutdown_watchdog_arm(code, true);
     bool locked = (pthread_mutex_trylock(&tt_loader_lock) == 0);
     terminate_other_threads(code);
+    __atomic_store_n(&shutdown_threads_dead, 1, __ATOMIC_RELEASE);
+    /* Win11 26100 (kernel32:loader Phase 5): ExitProcess acquires FastPebLock directly and
+     * intentionally deadlocks (never running DLL_PROCESS_DETACH) if a terminated thread held it. */
+    tt_fast_peb_lock_acquire();
     if (!locked) {
         reclaim_abandoned_loader_lock();
         pthread_mutex_lock(&tt_loader_lock);
     }
-    tt_fls_thread_exit(tt_current());
+    { extern void tt_fls_thread_callbacks(tt_thread *t); tt_fls_thread_callbacks(tt_current()); }
     extern void tt_loader_process_detach(void);
     tt_loader_process_detach();
+    { extern void tt_fls_thread_free(tt_thread *t); tt_fls_thread_free(tt_current()); }
     tt_exit_process((int)code);
 }
 /* NtTerminateProcess(NULL, code): every thread but the caller ends with that code; the caller goes on (it is the
@@ -882,6 +904,7 @@ void __attribute__((noreturn)) tt_process_shutdown(UINT code)
  * on tt_loader_lock first: another thread may hold LdrLockLoaderLock indefinitely (Wine kernel32:loader). */
 void tt_terminate_other_threads(UINT code)
 {
+    __atomic_store_n(&process_terminating, 1, __ATOMIC_RELEASE);
     bool locked = (pthread_mutex_trylock(&tt_loader_lock) == 0);
     terminate_other_threads(code);
     if (locked) pthread_mutex_unlock(&tt_loader_lock);

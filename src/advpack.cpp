@@ -599,7 +599,7 @@ ustr get_custom_dest_dir(void *hinf, const ustr &sec_name)
     return fallback;
 }
 
-void set_ldids(void *hinf, const ustr *install_sec, const ustr *working_dir)
+void set_ldids(void *hinf, const ustr *install_sec, const ustr *working_dir, std::vector<DWORD> *out_ldids)
 {
     if (!install_sec || install_sec->empty()) return;
     ustr key_cd = u"CustomDestination";
@@ -639,15 +639,23 @@ void set_ldids(void *hinf, const ustr *install_sec, const ustr *working_dir)
         while (next_param(key_part, pos, u',', false, tok, has_tok)) {
             if (!has_tok) continue;
             int ldid = parse_int_u16(tok);
-            set_dirid(hinf, (DWORD)ldid, wc(dest));
+            if (set_dirid(hinf, (DWORD)ldid, wc(dest)) && out_ldids)
+                out_ldids->push_back((DWORD)ldid);
         }
     } while (find_next(&ctx, &ctx));
+}
+
+void clear_ldids(void *hinf, const std::vector<DWORD> &ldids)
+{
+    if (ldids.empty()) return;
+    auto set_dirid = sp<BOOL (WINAPI *)(void *, DWORD, const WCHAR *)>("SetupSetDirectoryIdW");
+    for (DWORD ldid : ldids) set_dirid(hinf, ldid, nullptr);
 }
 
 /* ------------------------------------------------------------------ OpenINFEngine / CloseINFEngine / TranslateInfString(Ex) */
 
 static pthread_mutex_t g_adv_hinf_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::set<void *> g_adv_hinf_handles;
+static std::unordered_map<void *, std::vector<DWORD>> g_adv_hinf_handles;
 
 static bool adv_hinf_valid(void *h)
 {
@@ -673,8 +681,9 @@ WINAPI LONG tt_OpenINFEngineW(const WCHAR *inf_file, const WCHAR *install_sec, D
         tt_set_last_error(e);
         return hr_from_w32(e);
     }
-    set_ldids(h, install_sec ? &sec : nullptr, nullptr);
-    { tt::ScopedLock l(g_adv_hinf_lock); g_adv_hinf_handles.insert(h); }
+    std::vector<DWORD> ldids;
+    set_ldids(h, install_sec ? &sec : nullptr, nullptr, &ldids);
+    { tt::ScopedLock l(g_adv_hinf_lock); g_adv_hinf_handles[h] = std::move(ldids); }
     *phinf = h;
     return HR_S_OK;
 }
@@ -691,10 +700,15 @@ WINAPI LONG tt_OpenINFEngineA(const char *inf_file, const char *install_sec, DWO
 WINAPI LONG tt_CloseINFEngine(void *hinf)
 {
     if (!hinf || hinf == (void *)-1) return HR_E_INVALIDARG;
+    std::vector<DWORD> ldids;
     {
         tt::ScopedLock l(g_adv_hinf_lock);
-        if (!g_adv_hinf_handles.erase(hinf)) return HR_E_INVALIDARG;
+        auto it = g_adv_hinf_handles.find(hinf);
+        if (it == g_adv_hinf_handles.end()) return HR_E_INVALIDARG;
+        ldids = std::move(it->second);
+        g_adv_hinf_handles.erase(it);
     }
+    clear_ldids(hinf, ldids);
     sp<void (WINAPI *)(void *)>("SetupCloseInfFile")(hinf);
     return HR_S_OK;
 }
@@ -1694,6 +1708,7 @@ struct AdvInstallInfo {
     ustr install_sec;
     ustr working_dir;
     DWORD flags = 0;
+    std::vector<DWORD> ldids;
 };
 
 template <class Fn>
@@ -1739,7 +1754,7 @@ LONG adv_install_init(const ustr &inf_in, const ustr *sec_in, const ustr *wdir_i
     info.hinf = sp<void *(WINAPI *)(const WCHAR *, const WCHAR *, UINT, UINT *)>("SetupOpenInfFileW")(
         wc(open_path), nullptr, INF_STYLE_WIN4 | INF_STYLE_OLDNT, nullptr);
     if (info.hinf == (void *)-1) return adv_hr(last_err());
-    set_ldids(info.hinf, &info.install_sec, &info.working_dir);
+    set_ldids(info.hinf, &info.install_sec, &info.working_dir, &info.ldids);
     info.flags = flags;
     return HR_S_OK;
 }
@@ -1747,6 +1762,8 @@ LONG adv_install_init(const ustr &inf_in, const ustr *sec_in, const ustr *wdir_i
 void adv_install_cleanup(AdvInstallInfo &info)
 {
     if (info.hinf && info.hinf != (void *)-1) {
+        clear_ldids(info.hinf, info.ldids);
+        info.ldids.clear();
         sp<void (WINAPI *)(void *)>("SetupCloseInfFile")(info.hinf);
         info.hinf = (void *)-1;
     }

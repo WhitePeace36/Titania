@@ -250,11 +250,12 @@ void owner_done(item_owner *o, int what)
  * wait. The object is freed now when nothing is outstanding, otherwise when its last queued or running
  * callback returns (also when the closer is that callback). *others: callbacks outstanding besides the
  * caller's own. Returns true when it was freed now. */
-bool close_async(item_owner *o, int *others = nullptr)
+bool close_async(item_owner *o, int *others = nullptr, bool *closed_first = nullptr)
 {
     pthread_mutex_lock(&o->lock);
     uint64_t prev = __atomic_fetch_or(&o->state, ST_CLOSED, __ATOMIC_SEQ_CST);
     bool was = (prev & ST_CLOSED) != 0;   /* closed before: owner_done reaps it (review 246 M1: a second close of an idle one freed it twice) */
+    if (closed_first) *closed_first = !was;
     /* (a registered waiter, CloseThreadpoolCleanupGroupMembers' claim included, frees it: the last one, wait_idle_keep) */
     bool idle = !was && !st_outstanding(prev) && !o->idle_waiters;
     if (others) *others = st_queued(prev) + st_running(prev) + st_started(prev) - (tp_current == o ? 1 : 0);
@@ -1293,7 +1294,7 @@ static WINAPI void tt_SetThreadpoolWait(wait_state *w, HANDLE h, const int64_t *
 {
     item_owner *o = tp_pin_owner(w, TP_KIND_WAIT);
     if (!o) return;
-    if (!timeout || tt_mem_readable(timeout, sizeof(int64_t))) wait_arm(w, h, timeout);
+    if (!h || !timeout || tt_mem_readable(timeout, sizeof(int64_t))) wait_arm(w, h, timeout);
     owner_unref(o);
 }
 static WINAPI BOOL tt_SetThreadpoolWaitEx(wait_state *w, HANDLE h, const int64_t *timeout, void *reserved)
@@ -1301,7 +1302,7 @@ static WINAPI BOOL tt_SetThreadpoolWaitEx(wait_state *w, HANDLE h, const int64_t
     (void)reserved;
     item_owner *o = tp_pin_owner(w, TP_KIND_WAIT);
     if (!o) return FALSE;
-    BOOL r = (!timeout || tt_mem_readable(timeout, sizeof(int64_t))) ? wait_arm(w, h, timeout) : FALSE;
+    BOOL r = (!h || !timeout || tt_mem_readable(timeout, sizeof(int64_t))) ? wait_arm(w, h, timeout) : FALSE;
     owner_unref(o);
     return r;
 }
@@ -1669,17 +1670,23 @@ static int group_claim(item_owner *o)
     pthread_mutex_unlock(&o->lock);
     return r;
 }
-/* waits for the callbacks and closes; the last registered waiter frees the object */
-static void close_claimed(item_owner *o, int claim)
+/* waits for the callbacks and closes; the last registered waiter frees the object.
+ * Returns true if this call closed the object (false if the callback already closed it while waiting). */
+static bool close_claimed(item_owner *o, int claim)
 {
-    if (claim != CLAIM_WAIT) { close_async(o); return; }
+    if (claim != CLAIM_WAIT) {
+        bool first = false;
+        close_async(o, nullptr, &first);
+        return first;
+    }
     pthread_mutex_lock(&o->lock);
     while (st_outstanding(__atomic_load_n(&o->state, __ATOMIC_SEQ_CST))) pthread_cond_wait(&o->idle, &o->lock);
     bool last = --o->idle_waiters == 0;
-    __atomic_fetch_or(&o->state, ST_CLOSED, __ATOMIC_SEQ_CST);
+    uint64_t prev = __atomic_fetch_or(&o->state, ST_CLOSED, __ATOMIC_SEQ_CST);
     if (last) __atomic_fetch_and(&o->state, ~ST_WAITERS, __ATOMIC_SEQ_CST);
     pthread_mutex_unlock(&o->lock);
     if (last) o->destroy(o);
+    return !(prev & ST_CLOSED);
 }
 static WINAPI cleanup_group *tt_CreateThreadpoolCleanupGroup(void)
 {
@@ -1702,17 +1709,18 @@ static WINAPI void tt_CloseThreadpoolCleanupGroupMembers(cleanup_group *g, BOOL 
         void *cancel_cb = o->cancel_cb;
         void *obj_ctx = o->ctx;
         pthread_mutex_unlock(&g->lock);
+        bool closed_by_group = false;
         switch (o->kind) {
         /* this one waits for the callbacks (bug fix kept: only the Close* functions are asynchronous) */
         /* cancel: owner_drop too (review 235 L3: a fire the waiter or the timer thread had counted but not yet queued
          * was invisible to cancel_queued and ran after the call) */
-        case 'W': if (cancel) { owner_drop(o); cancel_queued(o); } close_claimed(o, claim); break;
-        case 'T': { tp_timer *t = (tp_timer *)((uint8_t *)o - offsetof(tp_timer, owner)); timer_arm(&t->entry, 0, 0, false); timer_forget(&t->entry); if (cancel) { owner_drop(o); cancel_queued(o); } close_claimed(o, claim); break; }
-        case 'I': if (cancel) { owner_drop(o); cancel_queued(o); io_skip_started(o); } close_claimed(o, claim); break;
-        case 'A': { wait_state *w = (wait_state *)((uint8_t *)o - offsetof(wait_state, owner)); wait_shutdown(w); if (cancel) { owner_drop(o); cancel_queued(o); } close_claimed(o, claim); break; }
+        case 'W': if (cancel) { owner_drop(o); cancel_queued(o); } closed_by_group = close_claimed(o, claim); break;
+        case 'T': { tp_timer *t = (tp_timer *)((uint8_t *)o - offsetof(tp_timer, owner)); timer_arm(&t->entry, 0, 0, false); timer_forget(&t->entry); if (cancel) { owner_drop(o); cancel_queued(o); } closed_by_group = close_claimed(o, claim); break; }
+        case 'I': if (cancel) { owner_drop(o); cancel_queued(o); io_skip_started(o); } closed_by_group = close_claimed(o, claim); break;
+        case 'A': { wait_state *w = (wait_state *)((uint8_t *)o - offsetof(wait_state, owner)); wait_shutdown(w); if (cancel) { owner_drop(o); cancel_queued(o); } closed_by_group = close_claimed(o, claim); break; }
         default: break;
         }
-        if (cancel_cb) ((void (WINAPI *)(void *, void *))cancel_cb)(obj_ctx, ctx);
+        if (cancel && cancel_cb && closed_by_group) ((void (WINAPI *)(void *, void *))cancel_cb)(obj_ctx, ctx);
     }
 }
 static WINAPI void tt_CloseThreadpoolCleanupGroup(cleanup_group *g)

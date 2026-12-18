@@ -39,6 +39,8 @@
 
 extern void tt_com_register_progid(const char *progid, const GUID *clsid); /* misc.cpp */
 HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out); /* misc.cpp */
+extern void tt_urlmon_obj_addref(void);
+extern void tt_urlmon_obj_release(void);
 extern bool tt_msxml_xslt_transform(const std::string &xml_bytes, const std::string &xsl_bytes, std::string *out_utf8); /* msxml.cpp */
 
 namespace tt_p2_mshtml {
@@ -3933,11 +3935,15 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
     }
 
 public:
-    explicit ProtocolObj(ProtoKind k) : kind_(k), info_(this), prio_(this), sink_(this) {}
+    explicit ProtocolObj(ProtoKind k) : kind_(k), info_(this), prio_(this), sink_(this)
+    {
+        if (kind_ != ProtoKind::About) ::tt_urlmon_obj_addref();
+    }
     ~ProtocolObj()
     {
         filter_sink_.reset();
         pthread_mutex_destroy(&mu_);
+        if (kind_ != ProtoKind::About) ::tt_urlmon_obj_release();
     }
 
     HRESULT inner_qi(const GUID &riid, void **ppv)

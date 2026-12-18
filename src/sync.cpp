@@ -3925,6 +3925,14 @@ static WINAPI BOOL tt_TryEnterCriticalSection(CRITICAL_SECTION *cs)
  * by the program; Windows would wait on it as an event handle and raises STATUS_INVALID_HANDLE for a bad one
  * (bug: the thread slept forever on a word nobody wakes). */
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
+namespace tt_process { extern volatile int shutdown_in_progress; }
+extern bool tt_process_orphaned_cs_exit(void);
+extern "C" void *tt_fast_peb_lock_ptr(void);
+static WINAPI __attribute__((noinline, cold)) BOOL ms_cs_shutdown_orphaned(CRITICAL_SECTION *cs)
+{
+    if (cs == (CRITICAL_SECTION *)tt_fast_peb_lock_ptr()) return FALSE;
+    return tt_process_orphaned_cs_exit() ? TRUE : FALSE;
+}
 TT_COLD_FN static TT_NOSP uintptr_t cs_enter_slow(uintptr_t csp, uintptr_t)
 {
     CRITICAL_SECTION *cs = (CRITICAL_SECTION *)csp;
@@ -3933,6 +3941,9 @@ TT_COLD_FN static TT_NOSP uintptr_t cs_enter_slow(uintptr_t csp, uintptr_t)
         __atomic_sub_fetch(&cs->LockCount, 4, __ATOMIC_RELAXED);   /* Windows has counted the waiter by then: the program sees it */
         tt_RaiseException(0xC0000008 /* STATUS_INVALID_HANDLE */, 1 /* EXCEPTION_NONCONTINUABLE */, 0, nullptr);
     }
+    if (__builtin_expect(__atomic_load_n(&tt_process::shutdown_in_progress, __ATOMIC_RELAXED), 0) &&
+        ms_cs_shutdown_orphaned(cs))
+        return 0;
     /* Bounded time-calibrated spin before sleeping: respect SpinCount == 0 (zero spins),
      * and cap non-zero SpinCount (e.g. Win10 default 4000) to the calibrated wait_spin budget (~4 us)
      * instead of burning 60-160 us in raw uncalibrated pause loops on modern Skylake+/Zen4+ cores. */
@@ -5341,6 +5352,22 @@ static WINAPI void tt_RtlProcessFlsData(void *teb_fls_data, ULONG flags)
     }
 }
 void tt_fls_destroy(void **values) { tt_RtlProcessFlsData(values, 3); }
+
+void tt_fls_thread_init(tt_thread *t)
+{
+    if (!t || !t->teb) return;
+    if (*(TEB_FLS_DATA_ **)(t->teb + TEB_FlsSlots_off)) return;
+    TEB_FLS_DATA_ *d = (TEB_FLS_DATA_ *)tt_heap_alloc(sizeof *d, true);
+    if (!d) return;
+    pthread_mutex_lock(&fls_list_lock);
+    d->fls_list_entry.Flink = &g_fls_data.fls_list_head;
+    d->fls_list_entry.Blink = g_fls_data.fls_list_head.Blink;
+    g_fls_data.fls_list_head.Blink->Flink = &d->fls_list_entry;
+    g_fls_data.fls_list_head.Blink = &d->fls_list_entry;
+    pthread_mutex_unlock(&fls_list_lock);
+    *(TEB_FLS_DATA_ **)(t->teb + TEB_FlsSlots_off) = d;
+    if (tt_current() == t) fls_fallback = d;
+}
 
 void tt_fls_thread_callbacks(tt_thread *t)
 {

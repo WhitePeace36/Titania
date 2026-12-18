@@ -25,6 +25,7 @@ extern HANDLE tt_rthread_open_access(DWORD pid, DWORD tid, DWORD access);
 extern tt_object *tt_thread_object_by_id(DWORD tid);
 extern bool tt_open_process_mic(pid_t pid, DWORD *rights, bool max);
 
+extern bool tt_process_is_terminating(void);
 namespace {
 
 constexpr NTSTATUS ST_SUCCESS = 0, ST_NO_MORE_ENTRIES = (NTSTATUS)0x8000001A,
@@ -91,6 +92,7 @@ constexpr NTSTATUS ST_INVALID_PARAMETER_MIX = (NTSTATUS)0xC0000030, ST_OBJECT_NA
 } // namespace
 struct SD_;
 namespace tt_sec { bool probe_sd_read(const SD_ *sd, NTSTATUS *status); }   /* security.cpp */
+extern bool tt_process_is_terminating(void);
 namespace {
 /* OBJECT_ATTRIBUTES as Windows' object manager captures them, with the zero-syscall probes (STATUS_ACCESS_VIOLATION;
  * a consumed PAGE_GUARD: STATUS_GUARD_PAGE_VIOLATION): the structure, the name's UNICODE_STRING and its buffer, and
@@ -164,6 +166,7 @@ NTSTATUS create_thread(HANDLE *out, HANDLE process, void *start, void *arg, bool
         return ST_SUCCESS;
     }
     DWORD tid = 0, err = 0;
+    if (::tt_process_is_terminating()) return (NTSTATUS)0xC000010Au;   /* STATUS_PROCESS_IS_TERMINATING */
     uint16_t teb_bits = 0;
     if (nt_flags & 0x02u /* THREAD_CREATE_FLAGS_SKIP_THREAD_ATTACH */) teb_bits |= TEB_STF_SKIP_THREAD_ATTACH;
     if (nt_flags & 0x10u /* THREAD_CREATE_FLAGS_LOADER_WORKER */)      teb_bits |= TEB_STF_LOADER_WORKER;

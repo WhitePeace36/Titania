@@ -181,8 +181,8 @@ static_assert(offsetof(nt_heap_hdr, SegmentList) == (TT_64 ? 0x120 : 0xA4), "_HE
 static_assert(offsetof(nt_heap_hdr, FreeLists) == (TT_64 ? 0x150 : 0xC0), "_HEAP.FreeLists");
 static_assert(offsetof(nt_heap_hdr, FrontEndHeapType) == (TT_64 ? 0x1A2 : 0xEA), "_HEAP.FrontEndHeapType");
 struct xchunk { size_t size; xheap *heap; };   /* then n and magic (in use) or the next link and 0 (free); the block */
-struct xseg { xseg *next, *prev; size_t size, reserved; };   /* every extra segment starts with one; seg0 lives after hdr */
-static const size_t XNBINS = 64 + 4 * (sizeof(size_t) * 8 - 10), XMAPW = (XNBINS + 63) / 64;
+struct xseg { xseg *next, *prev; size_t size, reserved; size_t hdr_off; };   /* every extra segment starts with one; seg0 lives after hdr */
+static const size_t XNBINS = 64 + 4 * (sizeof(size_t) == 8 ? 38 : 22), XMAPW = (XNBINS + 63) / 64;
 /* (h->lock is a no-suspend region like Titania's other plain mutexes: pthread_mutex_lock is tt_mutex_lock_ns,
  * titania.h; SuspendThread never stops a thread holding it. HeapLock takes it with the plain functions:
  * the program holds it across calls) */
@@ -237,7 +237,9 @@ static inline void xh_and_size(xchunk *c, size_t m) { __atomic_store_n(&c->size,
 static inline xchunk *xh_next(xchunk *c) { return (xchunk *)((uint8_t *)c + xh_csize(c)); }
 static inline xchunk *xh_prev(xchunk *c) { return (xchunk *)((uint8_t *)c - ((size_t *)c)[-1]); }   /* when !PINUSE */
 static inline uint8_t *xh_seg_base(const xseg *s, const xheap *h) { return s == &h->seg0 ? (uint8_t *)h : (uint8_t *)s; }
-static inline xchunk *xh_first(xseg *s, xheap *h) { return (xchunk *)(xh_seg_base(s, h) + (s == &h->seg0 ? XHEAP_HDR : XSEG)); }
+static inline size_t xh_seg_hdr(const xseg *s, const xheap *h) { return s == &h->seg0 ? XHEAP_HDR : (s->hdr_off ? s->hdr_off : XSEG); }
+static inline bool xh_seg_is_vblk(const xseg *s, const xheap *h) { return s != &h->seg0 && s->hdr_off && s->hdr_off != XSEG; }
+static inline xchunk *xh_first(xseg *s, xheap *h) { return (xchunk *)(xh_seg_base(s, h) + xh_seg_hdr(s, h)); }
 static inline xchunk *xh_fence(xseg *s, const xheap *h) { return (xchunk *)(xh_seg_base(s, h) + s->size - XFENCE); }
 static xheap *g_process_heap;
 static pthread_mutex_t ph_init_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -307,7 +309,8 @@ static inline unsigned xh_bin(size_t sz)
 {
     if (sz < 1024) return (unsigned)(sz >> 4);
     unsigned lg = 63 - (unsigned)__builtin_clzll((unsigned long long)sz);
-    return 64 + (lg - 10) * 4 + (unsigned)((sz >> (lg - 2)) & 3);
+    unsigned b = 64 + (lg - 10) * 4 + (unsigned)((sz >> (lg - 2)) & 3);
+    return b < XNBINS ? b : (unsigned)(XNBINS - 1);
 }
 /* the first non-empty bin from b on, or -1 */
 static inline int xh_next_bin(const xheap *h, unsigned b)
@@ -436,9 +439,13 @@ static xchunk *xh_grow(xheap *h, size_t need)
 {
     if (need > (size_t)-1 / 2 || h->fixed) return NULL;
     static constexpr size_t XSEG_MAX_GROW = 0xFD0000;   /* Windows max subheap grow size */
-    size_t want = need + XSEG + XFENCE, min_sz = (want + 0xFFFF) & ~(size_t)0xFFFF;
+    /* Allocations above the virtual-memory threshold get a dedicated segment aligned to 8*sizeof(void*)
+     * (0x40 on x64, 0x20 on x86) with that bit set, matching Windows HEAP_VIRTUAL_ALLOC_ENTRY alignment. */
+    bool vblk = need > XFIXED_MAX;
+    size_t seg_hdr = vblk ? (TT_64 ? 0xA0u : 0x50u) : XSEG;
+    size_t want = need + seg_hdr + XFENCE, min_sz = (want + 0xFFFF) & ~(size_t)0xFFFF;
     size_t g = h->next_grow ? h->next_grow : XSEG_MIN;
-    size_t sz = min_sz < g ? g : min_sz;
+    size_t sz = (vblk || min_sz >= g) ? min_sz : g;
     DWORD err = 0;
     xseg *s = NULL;
     size_t commit_sz = sz;
@@ -465,13 +472,13 @@ static xchunk *xh_grow(xheap *h, size_t need)
         }
     }
     if (!s) return NULL;
-    if (!h->is_process && sz >= g) h->next_grow = g < XSEG_MAX_GROW / 2 ? g * 2 : XSEG_MAX_GROW;
-    s->size = commit_sz; s->reserved = sz;   /* after the first segment, which stays the list's head */
+    if (!h->is_process && !vblk && sz >= g) h->next_grow = g < XSEG_MAX_GROW / 2 ? g * 2 : XSEG_MAX_GROW;
+    s->size = commit_sz; s->reserved = sz; s->hdr_off = seg_hdr;   /* after the first segment, which stays the list's head */
     s->prev = &h->seg0; s->next = h->seg0.next;
     if (s->next) s->next->prev = s;
     h->seg0.next = s;
     h->walk_seg = NULL;
-    return xh_format(h, s, XSEG, commit_sz - XSEG - XFENCE);
+    return xh_format(h, s, seg_hdr, commit_sz - seg_hdr - XFENCE);
 }
 /* an in-use chunk keeps `need` bytes; the rest, with a free chunk after it, becomes a free chunk */
 static void xh_split(xheap *h, xchunk *c, size_t need)
@@ -578,24 +585,29 @@ __attribute__((noinline)) static xchunk *xh_take(xheap *h, size_t need, size_t n
         if (fresh_out) *fresh_out = false;
         return c;
     }
+    const bool want_vblk = (need > XFIXED_MAX && !h->fixed);
 search:
     unsigned from_bin = b;
-    if (need >= 1024) {
-        xchunk *prev = NULL;
-        for (xchunk *x = h->bins[b]; x; prev = x, x = xh_nextf(x)) {
-            if (!xh_find_seg(h, x) || xh_magic_of(x) != 0 || xh_prevf(x) != prev) {
-                xh_corrupt_log("xh_take(walk)", h, x);
-                h->bins[b] = NULL;
-                h->map[b / 64] &= ~(1ull << (b % 64));
-                break;
+    if (want_vblk) {
+        c = xh_grow(h, need); from_bin = XNBINS; fresh = (c != NULL);
+    } else {
+        if (need >= 1024) {
+            xchunk *prev = NULL;
+            for (xchunk *x = h->bins[b]; x; prev = x, x = xh_nextf(x)) {
+                if (!xh_find_seg(h, x) || xh_magic_of(x) != 0 || xh_prevf(x) != prev) {
+                    xh_corrupt_log("xh_take(walk)", h, x);
+                    h->bins[b] = NULL;
+                    h->map[b / 64] &= ~(1ull << (b % 64));
+                    break;
+                }
+                if (xh_csize(x) >= need) { c = x; break; }
             }
-            if (xh_csize(x) >= need) { c = x; break; }
-        }
-    } else c = h->bins[b];   /* one size */
-    if (!c) { int nb = xh_next_bin(h, b + 1); if (nb >= 0) { c = h->bins[nb]; from_bin = (unsigned)nb; } }   /* every chunk there is bigger */
-    if (!c && h->nfast) { xh_consolidate(h); goto search; }
-    if (!c) { c = xh_grow_commit(h, need); from_bin = XNBINS; }
-    if (!c) { c = xh_grow(h, need); from_bin = XNBINS; fresh = (c != NULL); }
+        } else c = h->bins[b];   /* one size */
+        if (!c) { int nb = xh_next_bin(h, b + 1); if (nb >= 0) { c = h->bins[nb]; from_bin = (unsigned)nb; } }   /* every chunk there is bigger */
+        if (!c && h->nfast) { xh_consolidate(h); goto search; }
+        if (!c) { c = xh_grow_commit(h, need); from_bin = XNBINS; }
+        if (!c) { c = xh_grow(h, need); from_bin = XNBINS; fresh = (c != NULL); }
+    }
     if (!c) { xh_leave(h, taken); return NULL; }
     if (!xh_unlink(h, c)) {
         if (from_bin < XNBINS) {
@@ -608,7 +620,7 @@ search:
     }
     if (h->spare && c == xh_first(h->spare, h)) h->spare = NULL;   /* the spare is in use again */
     xh_or_size(c, XH_INUSE); xh_or_size(xh_next(c), XH_PINUSE);
-    xh_split(h, c, need);
+    if (!want_vblk) xh_split(h, c, need);
     c->heap = h;
     uint8_t *p = (uint8_t *)c + XHDR;
     ((size_t *)p)[-2] = n;
@@ -691,7 +703,7 @@ static void xh_release(xheap *h, xchunk *c)
     bool empty = (c->size & XH_FIRST) && (uintptr_t)nx == hi && !xh_csize(nx);
     xseg *s = empty ? seg : NULL;
     if (s == &h->seg0) s = NULL;   /* the heap's own segment stays */
-    if (s && (h->spare || s->reserved > h->keep)) {
+    if (s && (h->spare || s->reserved > h->keep || (s->hdr_off && s->hdr_off != XSEG))) {
         h->walk_seg = NULL;
         s->prev->next = s->next;
         if (s->next) s->next->prev = s->prev;
@@ -775,7 +787,8 @@ static bool xh_resize_in_place(void *p, size_t n)
         xh_set_size(c, (xh_csize(c) + xh_csize(nx)) | (c->size & XH_FLAGS));
         xh_or_size(xh_next(c), XH_PINUSE);
     }
-    xh_split(h, c, need);
+    xseg *seg = xh_find_seg(h, c);
+    if (!seg || !xh_seg_is_vblk(seg, h)) xh_split(h, c, need);
     ((size_t *)p)[-2] = n;
     xh_leave(h, taken);
     return true;
@@ -1632,14 +1645,14 @@ static bool xh_check(xheap *h)
 /* O(1) cached xseg check and full-list fallback with 0-based region index (lock held) */
 static inline xseg *xh_seg_match_cached(xheap *h, const void *a, BYTE *idx_out)
 {
-    if (xseg *w = h->walk_seg; w && (uintptr_t)a - (uintptr_t)xh_seg_base(w, h) < w->size) { *idx_out = h->walk_seg_idx; return w; }
+    if (xseg *w = h->walk_seg; w && (uintptr_t)a - (uintptr_t)xh_seg_base(w, h) < w->reserved) { *idx_out = h->walk_seg_idx; return w; }
     return NULL;
 }
 static xseg *xh_seg_of_idx(xheap *h, const void *a, BYTE *idx_out)
 {
     BYTE idx = 0;
     for (xseg *s = &h->seg0; s; s = s->next, idx++) {
-        if ((uintptr_t)a - (uintptr_t)xh_seg_base(s, h) < s->size) {
+        if ((uintptr_t)a - (uintptr_t)xh_seg_base(s, h) < s->reserved) {
             h->walk_seg = s;
             h->walk_seg_idx = idx;
             *idx_out = idx;
@@ -1833,6 +1846,7 @@ static void *heap_realloc_status(void *p, size_t n, bool zero_new, DWORD *err)
         xheap *h = xh_chunk_heap(p);
         if (!h) { *err = ERROR_INVALID_PARAMETER; return NULL; }
         size_t old = heap_hdr(p)[0];
+        if (xh_resize_in_place(p, n)) { if (z && n > old) heap_zero((uint8_t *)p + old, n - old); return p; }
         if (h->lfh && n <= LFH_MAX_SIZE) {                          /* process-heap large block shrinking into LFH */
             void *q = lfh_alloc_raw(h, n, false);
             if (q) {
@@ -1844,7 +1858,6 @@ static void *heap_realloc_status(void *p, size_t n, bool zero_new, DWORD *err)
             }
             return q;
         }
-        if (xh_resize_in_place(p, n)) { if (z && n > old) heap_zero((uint8_t *)p + old, n - old); return p; }
         void *q = xh_alloc_raw(h, n, false);
         if (q) {
             size_t cp = old < n ? old : n;
@@ -2243,7 +2256,32 @@ struct PROCESS_HEAP_ENTRY_ {
     union { struct { HANDLE hMem; DWORD dwReserved[3]; } Block; struct { DWORD dwCommittedSize, dwUnCommittedSize; void *lpFirstBlock, *lpLastBlock; } Region; };
 };
 #define PROCESS_HEAP_REGION_ 1
+#define PROCESS_HEAP_UNCOMMITTED_RANGE_ 2
 #define PROCESS_HEAP_ENTRY_BUSY_ 4
+static void xh_walk_region(xheap *h, xseg *s, BYTE idx, PROCESS_HEAP_ENTRY_ *e);
+static void lfh_walk_region(lfh_slab *s, BYTE idx, PROCESS_HEAP_ENTRY_ *e);
+static void xh_walk_vblk(xheap *h, xseg *s, PROCESS_HEAP_ENTRY_ *e)
+{
+    xchunk *c = xh_first(s, h);
+    uint8_t *p = (uint8_t *)c + XHDR;
+    e->lpData = p; e->cbData = (DWORD)((size_t *)p)[-2]; e->cbOverhead = 0; e->iRegionIndex = 64;
+    e->wFlags = PROCESS_HEAP_ENTRY_BUSY_;
+    e->Block.hMem = NULL; e->Block.dwReserved[0] = e->Block.dwReserved[1] = e->Block.dwReserved[2] = 0;
+}
+static void xh_walk_next_seg(xheap *h, xseg *next, BYTE next_idx, PROCESS_HEAP_ENTRY_ *local, DWORD *err)
+{
+    if (next) {
+        if (xh_seg_is_vblk(next, h)) xh_walk_vblk(h, next, local);
+        else xh_walk_region(h, next, next_idx, local);
+        h->walk_seg = next;
+        h->walk_seg_idx = next_idx;
+    } else if (h->lfh) {
+        pthread_mutex_lock(&h->lfh->slabs_lock);
+        if (h->lfh->slabs_head) lfh_walk_region(h->lfh->slabs_head, next_idx, local);
+        else *err = ERROR_NO_MORE_ITEMS;
+        pthread_mutex_unlock(&h->lfh->slabs_lock);
+    } else *err = ERROR_NO_MORE_ITEMS;
+}
 static void xh_walk_region(xheap *h, xseg *s, BYTE idx, PROCESS_HEAP_ENTRY_ *e)
 {
     uint8_t *base = xh_seg_base(s, h);
@@ -2251,7 +2289,7 @@ static void xh_walk_region(xheap *h, xseg *s, BYTE idx, PROCESS_HEAP_ENTRY_ *e)
     e->lpData = base; e->cbData = (DWORD)((uint8_t *)c - base); e->cbOverhead = 0; e->iRegionIndex = idx;
     e->wFlags = PROCESS_HEAP_REGION_;
     e->Region.dwCommittedSize = (DWORD)s->size; e->Region.dwUnCommittedSize = (DWORD)(s->reserved > s->size ? s->reserved - s->size : 0);
-    e->Region.lpFirstBlock = (uint8_t *)c + XHDR; e->Region.lpLastBlock = xh_fence(s, h);
+    e->Region.lpFirstBlock = (uint8_t *)c + XHDR; e->Region.lpLastBlock = base + s->reserved;
 }
 static void xh_walk_block(xchunk *c, BYTE idx, PROCESS_HEAP_ENTRY_ *e)
 {
@@ -2351,29 +2389,36 @@ static WINAPI BOOL tt_HeapWalk(HANDLE heap, PROCESS_HEAP_ENTRY_ *e)
             }
             pthread_mutex_unlock(&h->lfh->slabs_lock);
         } else if (seg) {
-            xchunk *c = NULL;
-            if (local.wFlags & PROCESS_HEAP_REGION_) {
-                c = xh_first(seg, h);
-            } else if ((uintptr_t)local.lpData < (uintptr_t)xh_first(seg, h) + XHDR
-                       || (uintptr_t)local.lpData >= (uintptr_t)xh_fence(seg, h)
-                       || ((uintptr_t)local.lpData & 15)) {
-                err = ERROR_INVALID_PARAMETER;
+            if (xh_seg_is_vblk(seg, h)) {
+                xchunk *c = xh_first(seg, h);
+                if (local.lpData != (uint8_t *)c + XHDR) err = ERROR_INVALID_PARAMETER;
+                else xh_walk_next_seg(h, seg->next, (BYTE)(idx + 1), &local, &err);
             } else {
-                c = xh_next(xh_chunk(local.lpData));
-                if ((uint8_t *)c <= (uint8_t *)local.lpData || c > xh_fence(seg, h)) err = ERROR_INVALID_PARAMETER;
-            }
-            if (!err) {
-                if (c != xh_fence(seg, h)) xh_walk_block(c, idx, &local);
-                else if (seg->next) {
-                    xh_walk_region(h, seg->next, (BYTE)(idx + 1), &local);
-                    h->walk_seg = seg->next;
-                    h->walk_seg_idx = (BYTE)(idx + 1);
-                } else if (h->lfh) {
-                    pthread_mutex_lock(&h->lfh->slabs_lock);
-                    if (h->lfh->slabs_head) lfh_walk_region(h->lfh->slabs_head, (BYTE)(idx + 1), &local);
-                    else err = ERROR_NO_MORE_ITEMS;
-                    pthread_mutex_unlock(&h->lfh->slabs_lock);
-                } else err = ERROR_NO_MORE_ITEMS;
+                xchunk *c = NULL;
+                bool after_uncommitted = (local.wFlags & PROCESS_HEAP_UNCOMMITTED_RANGE_) != 0;
+                if (after_uncommitted) {
+                    c = xh_fence(seg, h);
+                } else if (local.wFlags & PROCESS_HEAP_REGION_) {
+                    c = xh_first(seg, h);
+                } else if ((uintptr_t)local.lpData < (uintptr_t)xh_first(seg, h) + XHDR
+                           || (uintptr_t)local.lpData >= (uintptr_t)xh_fence(seg, h)
+                           || ((uintptr_t)local.lpData & 15)) {
+                    err = ERROR_INVALID_PARAMETER;
+                } else {
+                    c = xh_next(xh_chunk(local.lpData));
+                    if ((uint8_t *)c <= (uint8_t *)local.lpData || c > xh_fence(seg, h)) err = ERROR_INVALID_PARAMETER;
+                }
+                if (!err) {
+                    if (c != xh_fence(seg, h)) xh_walk_block(c, idx, &local);
+                    else if (!after_uncommitted && seg->reserved > seg->size) {
+                        local.lpData = xh_seg_base(seg, h) + seg->size;
+                        local.cbData = (DWORD)(seg->reserved - seg->size);
+                        local.cbOverhead = 0;
+                        local.iRegionIndex = idx;
+                        local.wFlags = PROCESS_HEAP_UNCOMMITTED_RANGE_;
+                        memset(&local.Region, 0, sizeof local.Region);
+                    } else xh_walk_next_seg(h, seg->next, (BYTE)(idx + 1), &local, &err);
+                }
             }
         } else err = ERROR_INVALID_PARAMETER;
     }
@@ -2493,6 +2538,7 @@ static WINAPI NTSTATUS tt_RtlWalkHeap(HANDLE heap, void *entry_ptr)
     pe.cbOverhead = e->cbOverhead;
     pe.iRegionIndex = e->iRegionIndex;
     if (e->wFlags & 0x0002u) pe.wFlags = PROCESS_HEAP_REGION_;
+    else if (e->wFlags & 0x1000u) pe.wFlags = PROCESS_HEAP_UNCOMMITTED_RANGE_;
     else if (e->wFlags & 0x0001u) pe.wFlags = PROCESS_HEAP_ENTRY_BUSY_;
     DWORD saved = tt_get_last_error();
     BOOL ok = tt_HeapWalk(heap, &pe);
@@ -2513,6 +2559,9 @@ static WINAPI NTSTATUS tt_RtlWalkHeap(HANDLE heap, void *entry_ptr)
         e->Region.dwUnCommittedSize = pe.Region.dwUnCommittedSize;
         e->Region.lpFirstBlock = pe.Region.lpFirstBlock;
         e->Region.lpLastBlock = pe.Region.lpLastBlock;
+    } else if (pe.wFlags & PROCESS_HEAP_UNCOMMITTED_RANGE_) {
+        e->wFlags = 0x1000u; /* RTL_HEAP_ENTRY_UNCOMMITTED */
+        memset(&e->Region, 0, sizeof(e->Region));
     } else {
         e->wFlags = (pe.wFlags & PROCESS_HEAP_ENTRY_BUSY_) ? 0x0001u : 0u;
         e->Block.hMem = pe.Block.hMem;
@@ -2889,7 +2938,7 @@ static WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
     if (mem_handle_shaped(h)) {
         for (;;) {
             void *old = NULL, *free_after = NULL, *moved_from = NULL, *moved_to = NULL;
-            bool need_alloc = false, need_inplace_priv = false;
+            bool need_alloc = false, need_inplace_priv = false, allow_move_priv = false;
             mem_handles_enter();
             mem_entry *m = mem_from_handle(h);
             if (m && (m->flags & MEM_BUSY)) { mem_handles_leave(); sched_yield(); continue; }
@@ -2921,6 +2970,10 @@ static WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
                     } else {
                         need_alloc = true;
                     }
+                } else if (heap_classify(old) == HEAP_PRIVATE) {
+                    m->flags |= MEM_BUSY;
+                    need_inplace_priv = true;
+                    allow_move_priv = true;
                 } else {
                     need_alloc = true;
                 }
@@ -2938,12 +2991,13 @@ static WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
                 if (m) {
                     m->flags &= ~MEM_BUSY;
                     if (p) { m->flags &= ~MEM_DISCARDED; ret = h; }
+                    else if (allow_move_priv) need_alloc = true;
                     else err = ERROR_NOT_ENOUGH_MEMORY;
                 } else {
                     err = ERROR_INVALID_HANDLE;
                 }
                 mem_handles_leave();
-                break;
+                if (!need_alloc) break;
             }
             if (!need_alloc) break;
 

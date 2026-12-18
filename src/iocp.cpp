@@ -713,8 +713,8 @@ extern void tt_pipe_transfer_pends(tt_object *o);
 extern void tt_pipe_transfer_done(tt_object *o);
 extern int tt_pipe_fd_acquire(tt_object *o);
 extern void tt_pipe_fd_release(tt_object *o);
-extern void tt_pipe_read_pend_begin(tt_object *o);
-extern void tt_pipe_read_pend_end(tt_object *o);
+extern void tt_pipe_read_pend_begin(tt_object *o, DWORD n);
+extern void tt_pipe_read_pend_end(tt_object *o, DWORD n);
 struct PipePeerSync { tt_object *peer; uint32_t seq; };
 extern PipePeerSync tt_pipe_peer_sync_begin(tt_object *o);
 extern void tt_pipe_peer_sync_end(PipePeerSync &s, bool wrote_any);
@@ -866,7 +866,7 @@ void uring_done(void *ctx)
         tt_pipe_accept_done(p->o, p->accepted);   /* the reaper completed the ConnectNamedPipe */
     } else {
         transfer_done(p->o);
-        if (p->pipe_rd_pend) tt_pipe_read_pend_end(p->o);
+        if (p->pipe_rd_pend) tt_pipe_read_pend_end(p->o, p->n);
     }
     if (p->fd >= 0) close(p->fd);
     delete p;
@@ -900,7 +900,7 @@ void *worker(void *arg)
         tt_pipe_accept_done(p->o, p->accepted);
     } else {
         transfer_done(p->o);
-        if (p->pipe_rd_pend) tt_pipe_read_pend_end(p->o);
+        if (p->pipe_rd_pend) tt_pipe_read_pend_end(p->o, p->n);
     }
     close(p->cancel);
     if (p->fd >= 0) close(p->fd);
@@ -977,7 +977,7 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
     }
     /* not ready: poll on io_uring (no thread), else a worker thread */
     if (o->u.file.pipe) tt_pipe_transfer_pends(o);
-    if (is_pipe && !write) { tt_pipe_read_pend_begin(o); probe.pipe_rd_pend = true; }
+    if (is_pipe && !write) { tt_pipe_read_pend_begin(o, n); probe.pipe_rd_pend = true; }
     {
         pending *u = new pending(probe);
         u->fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
@@ -997,7 +997,7 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
             TT_TRACE("iocp async io: dup/eventfd failed fd=%d cancel=%d errno=%d -> STATUS_INSUFFICIENT_RESOURCES\n", p->fd, p->cancel, errno);
         if (p->cancel >= 0) close(p->cancel);
         if (p->fd >= 0) close(p->fd);
-        if (p->pipe_rd_pend) tt_pipe_read_pend_end(o);
+        if (p->pipe_rd_pend) tt_pipe_read_pend_end(o, p->n);
         delete p;
         transfer_done(o);
         __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, __ATOMIC_SEQ_CST);
@@ -1019,7 +1019,7 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
     if (closed) {
         complete_pending(p, is_pipe ? ST_PIPE_BROKEN : ST_CANCELLED, 0);
         transfer_done(o);
-        if (p->pipe_rd_pend) tt_pipe_read_pend_end(o);
+        if (p->pipe_rd_pend) tt_pipe_read_pend_end(o, p->n);
         close(p->cancel); close(p->fd);
         tt_cancel_finishing(false);
         tt_object_release(o); delete p;
@@ -1035,7 +1035,7 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
             TT_TRACE("iocp async io: pthread_create failed rc=%d -> STATUS_INSUFFICIENT_RESOURCES\n", pt_rc);
         pthread_attr_destroy(&a);
         { tt::ScopedLock l(pend_lock); for (auto it = pend.begin(); it != pend.end(); ++it) if (*it == p) { pend.erase(it); break; } }
-        close(p->cancel); close(p->fd); transfer_done(o); if (p->pipe_rd_pend) tt_pipe_read_pend_end(o); tt_object_release(o); delete p;
+        close(p->cancel); close(p->fd); transfer_done(o); if (p->pipe_rd_pend) tt_pipe_read_pend_end(o, p->n); tt_object_release(o); delete p;
         __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, __ATOMIC_SEQ_CST);
         ov_wake_if_needed(ov);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
