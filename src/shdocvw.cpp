@@ -831,7 +831,10 @@ public:
     }
     HRESULT WINAPI Translate(LPWSTR lpwszSearchURL, DWORD cchBufferSize) override
     {
-        if (!lpwszSearchURL || cchBufferSize == 0 || !tt_mem_writable(lpwszSearchURL, (size_t)cchBufferSize * sizeof(WCHAR)))
+        size_t bytes = 0;
+        if (!lpwszSearchURL || cchBufferSize == 0 ||
+            !tt::checked_mul((size_t)cchBufferSize, sizeof(WCHAR), &bytes) ||
+            !tt_mem_writable(lpwszSearchURL, bytes))
             return E_INVALIDARG;
         size_t len = 0;
         if (!tt_safe_wcsnlen(lpwszSearchURL, cchBufferSize, &len) || len == 0) return S_FALSE;
@@ -844,7 +847,10 @@ public:
     }
     HRESULT WINAPI TranslateWithSearchContext(LPWSTR lpwszSearchURL, DWORD cchBufferSize, tt_shdocvw_com::ISearchContext_sd *pSearchContext) override
     {
-        if (!lpwszSearchURL || cchBufferSize == 0 || !tt_mem_writable(lpwszSearchURL, (size_t)cchBufferSize * sizeof(WCHAR)))
+        size_t bytes = 0;
+        if (!lpwszSearchURL || cchBufferSize == 0 ||
+            !tt::checked_mul((size_t)cchBufferSize, sizeof(WCHAR), &bytes) ||
+            !tt_mem_writable(lpwszSearchURL, bytes))
             return E_INVALIDARG;
         if (pSearchContext) {
             WCHAR *bstr = nullptr;

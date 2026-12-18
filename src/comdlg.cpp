@@ -1348,18 +1348,24 @@ protected:
                     DWORD notify = (DWORD)((msg.wp >> 16) & 0xFFFFu);
                     auto cit = ctrls_.find(cid);
                     if (cid != 1 && cid != 2 && cit != ctrls_.end()) {
+                        /* Toggle once & snapshot state before re-entrant callbacks. */
+                        CtrlKind kind = cit->second.kind;
+                        if (kind == CtrlKind::CheckButton)
+                            cit->second.checked = !cit->second.checked;
+                        BOOL checked = cit->second.checked;
+                        bool has_sel = cit->second.has_sel;
+                        DWORD sel_item = cit->second.sel_item;
                         std::vector<IFileDialogControlEvents *> cs;
                         for (auto &ce : ctrl_events_) { ce.second->AddRef(); cs.push_back(ce.second); }
                         for (auto *ce : cs) {
-                            if (cit->second.kind == CtrlKind::PushButton)
+                            if (kind == CtrlKind::PushButton)
                                 ce->OnButtonClicked(static_cast<IFileDialogCustomize_ *>(this), cid);
-                            else if (cit->second.kind == CtrlKind::CheckButton) {
-                                cit->second.checked = !cit->second.checked;
-                                ce->OnCheckButtonToggled(static_cast<IFileDialogCustomize_ *>(this), cid, cit->second.checked);
-                            } else if (is_container(cit->second.kind)) {
+                            else if (kind == CtrlKind::CheckButton)
+                                ce->OnCheckButtonToggled(static_cast<IFileDialogCustomize_ *>(this), cid, checked);
+                            else if (is_container(kind)) {
                                 ce->OnControlActivating(static_cast<IFileDialogCustomize_ *>(this), cid);
-                                if (cit->second.has_sel)
-                                    ce->OnItemSelected(static_cast<IFileDialogCustomize_ *>(this), cid, cit->second.sel_item);
+                                if (has_sel)
+                                    ce->OnItemSelected(static_cast<IFileDialogCustomize_ *>(this), cid, sel_item);
                             } else if (notify == 0) {
                                 ce->OnControlActivating(static_cast<IFileDialogCustomize_ *>(this), cid);
                             }
@@ -1422,11 +1428,14 @@ protected:
                         }
                     }
                     if (!refused && item_filter_ && !full.empty()) {
+                        IShellItemFilter *flt = item_filter_;
+                        flt->AddRef();
                         IShellItem_ *fi_item = nullptr;
                         if (item_out(full, IID_IShellItem, (void **)&fi_item) == S_OK && fi_item) {
-                            if (item_filter_->IncludeItem(fi_item) == S_FALSE) refused = true;
+                            if (flt->IncludeItem(fi_item) == S_FALSE) refused = true;
                             fi_item->Release();
                         }
+                        flt->Release();
                     }
                     if (!refused) {
                         auto ok_evs = snap_events();

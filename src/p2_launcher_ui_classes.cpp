@@ -6393,8 +6393,9 @@ class SearchAssistantOCImpl final : public ISearchAssistantOC_ {
         {
             if (!probe_write(pdwSearchStyle)) return E_POINTER;
             pthread_mutex_lock(&owner_->mu_);
-            *pdwSearchStyle = (DWORD)owner_->as_setting_;
+            DWORD st = (DWORD)owner_->as_setting_;
             pthread_mutex_unlock(&owner_->mu_);
+            *pdwSearchStyle = st;
             return S_OK;
         }
     };
@@ -8448,8 +8449,9 @@ class ExplorerBrowserImpl final : public IExplorerBrowser_ {
         HRESULT WINAPI ResizeBorderDW(const RECT_ *prcBorder, tt::IUnknown *, BOOL) override
         {
             if (prcBorder && probe_read(prcBorder)) {
+                RECT_ rc = *prcBorder;
                 pthread_mutex_lock(&owner_->mu_);
-                owner_->rect_ = *prcBorder;
+                owner_->rect_ = rc;
                 pthread_mutex_unlock(&owner_->mu_);
             }
             return S_OK;
@@ -10253,22 +10255,24 @@ public:
     HRESULT WINAPI SetWindow(HWND hwnd, const RECT_ *rect) override
     {
         if (!hwnd || !rect || !probe_read(rect)) return E_INVALIDARG;
+        RECT_ rc = *rect;
         pthread_mutex_lock(&mu_);
         parent_ = hwnd;
-        rect_ = *rect;
+        rect_ = rc;
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }
     HRESULT WINAPI SetRect(const RECT_ *rect) override
     {
         if (!rect || !probe_read(rect)) return E_INVALIDARG;
+        RECT_ rc = *rect;
         pthread_mutex_lock(&mu_);
-        rect_ = *rect;
+        rect_ = rc;
         HWND hw = preview_hwnd_;
         pthread_mutex_unlock(&mu_);
         if (hw) {
             if (auto mv = lookup_api<BOOL (WINAPI *)(HWND, int, int, int, int, BOOL)>("user32", "MoveWindow"))
-                mv(hw, rect->left, rect->top, rect->right - rect->left, rect->bottom - rect->top, TRUE);
+                mv(hw, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, TRUE);
         }
         return S_OK;
     }

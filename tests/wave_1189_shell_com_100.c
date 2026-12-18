@@ -236,6 +236,45 @@ static void test_propsys_14(void)
                 CHECK(IPropertyStore_GetValue(ps2, &pk_rating, &outv) == S_OK && outv.vt == VT_UI4 && outv.ulVal == 75,
                       "round-trip rating");
                 PropVariantClear(&outv);
+
+                /* Malformed 1SPS cb_name wrap (i386 size_t wrap guard) must be rejected cleanly */
+                {
+                    BYTE bad[64];
+                    memset(bad, 0, sizeof(bad));
+                    DWORD blk_sz = 44, magic = 0x53505331u, rec_sz = 16, cb_name = 0xFFFFFFFAu;
+                    GUID fmt_named = { 0xD5CDD505, 0x2E9C, 0x101B, { 0x93, 0x97, 0x08, 0x00, 0x2B, 0x2C, 0xF9, 0xAE } };
+                    memcpy(bad + 0, &blk_sz, 4);
+                    memcpy(bad + 4, &magic, 4);
+                    memcpy(bad + 8, &fmt_named, 16);
+                    memcpy(bad + 24, &rec_sz, 4);
+                    memcpy(bad + 28, &cb_name, 4);
+                    CHECK(IPersistSerializedPropStorage2_SetPropertyStorage(ser2_b, (const SERIALIZEDPROPSTORAGE *)bad, 48) == E_INVALIDARG,
+                          "1SPS malformed cb_name wrap rejected");
+                }
+
+                /* Named property 1SPS round-trip (exercises odd-offset p + voff + 9 safe memcpy) */
+                INamedPropertyStore *nps = NULL;
+                if (IPropertyStore_QueryInterface(ps2, &IID_INamedPropertyStore, (void **)&nps) == S_OK && nps) {
+                    PROPVARIANT nv;
+                    PropVariantInit(&nv);
+                    nv.vt = VT_UI4;
+                    nv.ulVal = 42;
+                    CHECK(INamedPropertyStore_SetNamedValue(nps, L"CustomKey", &nv) == S_OK, "SetNamedValue");
+                    DWORD nsz = 0, nwr = 0;
+                    CHECK(IPersistSerializedPropStorage2_GetPropertyStorageSize(ser2_b, &nsz) == S_OK && nsz > 0, "named 1SPS size");
+                    BYTE *nbuf = (BYTE *)HeapAlloc(GetProcessHeap(), 0, nsz);
+                    if (nbuf) {
+                        CHECK(IPersistSerializedPropStorage2_GetPropertyStorageBuffer(ser2_b, (SERIALIZEDPROPSTORAGE *)nbuf, nsz, &nwr) == S_OK && nwr == nsz, "named 1SPS buf");
+                        CHECK(IPersistSerializedPropStorage2_SetPropertyStorage(ser2_b, (const SERIALIZEDPROPSTORAGE *)nbuf, nwr) == S_OK, "named 1SPS reload");
+                        PROPVARIANT nout;
+                        PropVariantInit(&nout);
+                        CHECK(INamedPropertyStore_GetNamedValue(nps, L"CustomKey", &nout) == S_OK && nout.vt == VT_UI4 && nout.ulVal == 42, "named 1SPS round-trip");
+                        PropVariantClear(&nout);
+                        HeapFree(GetProcessHeap(), 0, nbuf);
+                    }
+                    INamedPropertyStore_Release(nps);
+                }
+
                 IPersistSerializedPropStorage2_Release(ser2_b);
             }
             IPropertyStore_Release(ps2);
@@ -303,6 +342,8 @@ static void test_propsys_14(void)
             IPropertyStore_Release(fstore);
         }
         fstore = NULL;
+        CHECK(IDelayedPropertyStoreFactory_GetPropertyStoreForKeys(dpsf, &pk_title, 0x10000000u, GPS_DEFAULT, &IID_IPropertyStore, (void **)&fstore) == E_INVALIDARG && !fstore,
+              "GetPropertyStoreForKeys cKeys overflow");
         CHECK(IDelayedPropertyStoreFactory_GetPropertyStoreForKeys(dpsf, &pk_title, 1, GPS_DEFAULT, &IID_IPropertyStore, (void **)&fstore) == S_OK && fstore, "GetPropertyStoreForKeys");
         if (fstore) {
             DWORD cnt = 0;
@@ -605,8 +646,25 @@ static void test_shell_folder_ui_link(void)
         IContextMenu *cm = NULL;
         if (SHCreateDefaultContextMenu(&dcm, &IID_IContextMenu, (void **)&cm) == S_OK && cm) {
             IContextMenuCB *got_cb = NULL;
-            CHECK(IContextMenu_QueryInterface(cm, &kIID_IContextMenuCB, (void **)&got_cb) == S_OK && got_cb == &cmcb.iface, "QI IContextMenuCB");
-            if (got_cb) got_cb->lpVtbl->Release(got_cb);
+            CHECK(IContextMenu_QueryInterface(cm, &kIID_IContextMenuCB, (void **)&got_cb) == S_OK && got_cb != NULL && got_cb != &cmcb.iface,
+                  "QI IContextMenuCB returns ContextMenu tear-off");
+            if (got_cb) {
+                /* Verify COM identity: QI(IUnknown) matches ContextMenu and QI(IContextMenu) succeeds */
+                IUnknown *unk_cm = NULL, *unk_cb = NULL;
+                IContextMenu *cm_back = NULL;
+                CHECK(IContextMenu_QueryInterface(cm, &IID_IUnknown, (void **)&unk_cm) == S_OK && unk_cm, "cm QI IUnknown");
+                CHECK(got_cb->lpVtbl->QueryInterface(got_cb, &IID_IUnknown, (void **)&unk_cb) == S_OK && unk_cb == unk_cm,
+                      "IContextMenuCB tear-off preserves COM identity");
+                CHECK(got_cb->lpVtbl->QueryInterface(got_cb, &IID_IContextMenu, (void **)&cm_back) == S_OK && cm_back,
+                      "IContextMenuCB tear-off QI IContextMenu");
+                int before = g_cm_cb_calls;
+                CHECK(got_cb->lpVtbl->CallBack(got_cb, desk, NULL, NULL, 0, 0, 0) == S_FALSE && g_cm_cb_calls == before + 1,
+                      "IContextMenuCB tear-off forwards CallBack");
+                if (cm_back) IContextMenu_Release(cm_back);
+                if (unk_cb) IUnknown_Release(unk_cb);
+                if (unk_cm) IUnknown_Release(unk_cm);
+                got_cb->lpVtbl->Release(got_cb);
+            }
             HMENU hm = CreatePopupMenu();
             if (hm) {
                 IContextMenu_QueryContextMenu(cm, hm, 0, 1, 100, CMF_NORMAL);
@@ -704,6 +762,11 @@ typedef struct TestDlgEvents {
     IShellItemFilter filt;
     LONG refs;
     int qi_ctrl_seen;
+    int chk_calls;
+    BOOL last_chk;
+    int filt_inc_calls;
+    BOOL drive_headless;
+    IFileOpenDialog *owner_dlg;
 } TestDlgEvents;
 static HRESULT WINAPI dev_qi(IFileDialogEvents *s, REFIID r, void **p) {
     TestDlgEvents *t = (TestDlgEvents *)s;
@@ -717,7 +780,22 @@ static ULONG WINAPI dev_add(IFileDialogEvents *s) { return (ULONG)InterlockedInc
 static ULONG WINAPI dev_rel(IFileDialogEvents *s) { return (ULONG)InterlockedDecrement(&((TestDlgEvents *)s)->refs); }
 static HRESULT WINAPI dev_ok(IFileDialogEvents *s, IFileDialog *d) { (void)s;(void)d; return S_OK; }
 static HRESULT WINAPI dev_fchg(IFileDialogEvents *s, IFileDialog *d, IShellItem *i) { (void)s;(void)d;(void)i; return S_OK; }
-static HRESULT WINAPI dev_fc(IFileDialogEvents *s, IFileDialog *d) { (void)s;(void)d; return S_OK; }
+static HRESULT WINAPI dev_fc(IFileDialogEvents *s, IFileDialog *d) {
+    TestDlgEvents *t = (TestDlgEvents *)s;
+    if (t->drive_headless && d) {
+        t->drive_headless = FALSE;
+        IOleWindow *ow = NULL;
+        if (IFileDialog_QueryInterface(d, &IID_IOleWindow, (void **)&ow) == S_OK && ow) {
+            HWND hw = NULL;
+            if (IOleWindow_GetWindow(ow, &hw) == S_OK && hw) {
+                PostMessageW(hw, WM_COMMAND, 100, 0);
+                PostMessageW(hw, WM_COMMAND, IDOK, 0);
+            }
+            IOleWindow_Release(ow);
+        }
+    }
+    return S_OK;
+}
 static HRESULT WINAPI dev_sc(IFileDialogEvents *s, IFileDialog *d) { (void)s;(void)d; return S_OK; }
 static HRESULT WINAPI dev_sv(IFileDialogEvents *s, IFileDialog *d, IShellItem *i, FDE_SHAREVIOLATION_RESPONSE *r) { (void)s;(void)d;(void)i;*r=FDESVR_DEFAULT; return S_OK; }
 static HRESULT WINAPI dev_tc(IFileDialogEvents *s, IFileDialog *d) { (void)s;(void)d; return S_OK; }
@@ -730,7 +808,13 @@ static ULONG WINAPI cev_add(IFileDialogControlEvents *s) { return dev_add(&from_
 static ULONG WINAPI cev_rel(IFileDialogControlEvents *s) { return dev_rel(&from_cev(s)->ev); }
 static HRESULT WINAPI cev_sel(IFileDialogControlEvents *s, IFileDialogCustomize *c, DWORD a, DWORD b) { (void)s;(void)c;(void)a;(void)b; return S_OK; }
 static HRESULT WINAPI cev_btn(IFileDialogControlEvents *s, IFileDialogCustomize *c, DWORD a) { (void)s;(void)c;(void)a; return S_OK; }
-static HRESULT WINAPI cev_chk(IFileDialogControlEvents *s, IFileDialogCustomize *c, DWORD a, BOOL b) { (void)s;(void)c;(void)a;(void)b; return S_OK; }
+static HRESULT WINAPI cev_chk(IFileDialogControlEvents *s, IFileDialogCustomize *c, DWORD a, BOOL b) {
+    (void)c; (void)a;
+    TestDlgEvents *t = from_cev(s);
+    t->chk_calls++;
+    t->last_chk = b;
+    return S_OK;
+}
 static HRESULT WINAPI cev_act(IFileDialogControlEvents *s, IFileDialogCustomize *c, DWORD a) { (void)s;(void)c;(void)a; return S_OK; }
 static IFileDialogControlEventsVtbl g_cev_vtbl = { cev_qi, cev_add, cev_rel, cev_sel, cev_btn, cev_chk, cev_act };
 
@@ -738,23 +822,49 @@ static TestDlgEvents *from_flt(IShellItemFilter *f) { return (TestDlgEvents *)((
 static HRESULT WINAPI flt_qi(IShellItemFilter *s, REFIID r, void **p) { return dev_qi(&from_flt(s)->ev, r, p); }
 static ULONG WINAPI flt_add(IShellItemFilter *s) { return dev_add(&from_flt(s)->ev); }
 static ULONG WINAPI flt_rel(IShellItemFilter *s) { return dev_rel(&from_flt(s)->ev); }
-static HRESULT WINAPI flt_inc(IShellItemFilter *s, IShellItem *i) { (void)s;(void)i; return S_OK; }
+static HRESULT WINAPI flt_inc(IShellItemFilter *s, IShellItem *i) {
+    (void)i;
+    TestDlgEvents *t = from_flt(s);
+    t->filt_inc_calls++;
+    /* Re-entrantly clear filter during IncludeItem to verify pin prevents UAF */
+    if (t->owner_dlg) IFileOpenDialog_SetFilter(t->owner_dlg, NULL);
+    return S_OK;
+}
 static HRESULT WINAPI flt_flg(IShellItemFilter *s, IShellItem *i, SHCONTF *f) { (void)s;(void)i; *f = SHCONTF_FOLDERS | SHCONTF_NONFOLDERS; return S_OK; }
 static IShellItemFilterVtbl g_flt_vtbl = { flt_qi, flt_add, flt_rel, flt_inc, flt_flg };
 
 static void test_sinks_and_filters(void)
 {
-    /* FileOpenDialog: IFileDialogEvents + IFileDialogControlEvents + IShellItemFilter */
+    /* FileOpenDialog: IFileDialogEvents + multi-listener IFileDialogControlEvents + re-entrant IShellItemFilter */
     IFileOpenDialog *fod = NULL;
     if (CoCreateInstance(&kCLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER, &IID_IFileOpenDialog, (void **)&fod) == S_OK && fod) {
-        TestDlgEvents te = { { &g_dev_vtbl }, { &g_cev_vtbl }, { &g_flt_vtbl }, 1, 0 };
-        DWORD cookie = 0;
-        CHECK(IFileOpenDialog_Advise(fod, &te.ev, &cookie) == S_OK && cookie != 0, "FileDialog Advise");
-        CHECK(te.qi_ctrl_seen > 0, "FileDialog Advise QI'd IFileDialogControlEvents");
-        CHECK(IFileOpenDialog_SetFilter(fod, &te.filt) == S_OK, "FileDialog SetFilter");
+        TestDlgEvents te1 = { { &g_dev_vtbl }, { &g_cev_vtbl }, { &g_flt_vtbl }, 1, 0, 0, FALSE, 0, TRUE, fod };
+        TestDlgEvents te2 = { { &g_dev_vtbl }, { &g_cev_vtbl }, { &g_flt_vtbl }, 1, 0, 0, FALSE, 0, FALSE, NULL };
+        DWORD c1 = 0, c2 = 0;
+        CHECK(IFileOpenDialog_Advise(fod, &te1.ev, &c1) == S_OK && c1 != 0, "FileDialog Advise 1");
+        CHECK(IFileOpenDialog_Advise(fod, &te2.ev, &c2) == S_OK && c2 != 0 && c2 != c1, "FileDialog Advise 2");
+        CHECK(te1.qi_ctrl_seen > 0 && te2.qi_ctrl_seen > 0, "FileDialog Advise QI'd IFileDialogControlEvents");
+        IFileDialogCustomize *cust = NULL;
+        if (IFileOpenDialog_QueryInterface(fod, &IID_IFileDialogCustomize, (void **)&cust) == S_OK && cust) {
+            CHECK(IFileDialogCustomize_AddCheckButton(cust, 100, L"Opt", FALSE) == S_OK, "AddCheckButton");
+        }
+        CHECK(IFileOpenDialog_SetFileName(fod, L"C:\\Windows\\win.ini") == S_OK, "SetFileName");
+        CHECK(IFileOpenDialog_SetFilter(fod, &te1.filt) == S_OK, "FileDialog SetFilter");
+        CHECK(IFileOpenDialog_Show(fod, NULL) == S_OK, "FileDialog Show headless");
+        /* Checkbox must toggle ONCE (FALSE->TRUE) and deliver identical TRUE to BOTH listeners */
+        CHECK(te1.chk_calls == 1 && te1.last_chk == TRUE, "Listener 1 chk_calls=%d last_chk=%d", te1.chk_calls, te1.last_chk);
+        CHECK(te2.chk_calls == 1 && te2.last_chk == TRUE, "Listener 2 chk_calls=%d last_chk=%d", te2.chk_calls, te2.last_chk);
+        if (cust) {
+            BOOL final_chk = FALSE;
+            CHECK(IFileDialogCustomize_GetCheckButtonState(cust, 100, &final_chk) == S_OK && final_chk == TRUE,
+                  "CheckButton toggled once (final=%d)", final_chk);
+            IFileDialogCustomize_Release(cust);
+        }
+        CHECK(te1.filt_inc_calls == 1, "IncludeItem invoked with re-entrant SetFilter(NULL) (%d)", te1.filt_inc_calls);
         CHECK(IFileOpenDialog_SetFilter(fod, NULL) == S_OK, "FileDialog SetFilter(NULL)");
-        CHECK(IFileOpenDialog_Unadvise(fod, cookie) == S_OK, "FileDialog Unadvise");
-        CHECK(te.refs == 1, "FileDialog sink refs balanced (%ld)", te.refs);
+        CHECK(IFileOpenDialog_Unadvise(fod, c1) == S_OK, "FileDialog Unadvise 1");
+        CHECK(IFileOpenDialog_Unadvise(fod, c2) == S_OK, "FileDialog Unadvise 2");
+        CHECK(te1.refs == 1 && te2.refs == 1, "FileDialog sink refs balanced (%ld, %ld)", te1.refs, te2.refs);
         IFileOpenDialog_Release(fod);
     }
 
@@ -968,6 +1078,8 @@ static void test_misc_shell_com(void)
                 if (ush1) IUnknown_Release(ush1);
                 WCHAR urlbuf[256];
                 wcscpy(urlbuf, L"example.org");
+                CHECK(ush->lpVtbl->Translate(ush, urlbuf, 0x80000001u) == E_INVALIDARG, "IURLSearchHook::Translate cch overflow");
+                CHECK(ush->lpVtbl->TranslateWithSearchContext(ush, urlbuf, 0x80000001u, sc) == E_INVALIDARG, "IURLSearchHook2 cch overflow");
                 CHECK(ush->lpVtbl->Translate(ush, urlbuf, 256) == S_OK && wcscmp(urlbuf, L"http://example.org") == 0, "IURLSearchHook::Translate");
                 wcscpy(urlbuf, L"titania.test");
                 CHECK(ush->lpVtbl->TranslateWithSearchContext(ush, urlbuf, 256, sc) == S_OK && wcscmp(urlbuf, L"http://titania.test") == 0,

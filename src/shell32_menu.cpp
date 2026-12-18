@@ -147,12 +147,22 @@ class ContextMenu final : public tt::Com<ContextMenu, IContextMenu3_> {
             return o->site_ ? o->site_->QueryInterface(riid, out) : E_FAIL;
         }
     } object_site_;
+    struct CbTearOff final : IContextMenuCB_ {
+        ContextMenu *o;
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return o->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return o->AddRef(); }
+        ULONG WINAPI Release() override { return o->Release(); }
+        HRESULT WINAPI CallBack(IShellFolder_s32 *psf, HWND hwnd, IDataObject_s32 *data, UINT msg, WPARAM w, LPARAM l) override
+        {
+            return o->cb_obj_ ? o->cb_obj_->CallBack(psf, hwnd, data, msg, w, l) : E_NOTIMPL;
+        }
+    } cb_tearoff_;
 
 public:
     ContextMenu(HWND hwnd, IShellFolder_s32 *psf, Pidl folder, std::vector<Pidl> items, LPFNDFMCALLBACK_ fn, IContextMenuCB_ *cb)
         : hwnd_(hwnd), psf_(psf), folder_(std::move(folder)), items_(std::move(items)), cb_fn_(fn), cb_obj_(cb)
     {
-        ext_init_.o = object_site_.o = this;
+        ext_init_.o = object_site_.o = cb_tearoff_.o = this;
         if (!psf_ && !folder_.empty()) psf_ = tt_shell::new_folder(folder_);
         else if (psf_) psf_->AddRef();
         if (cb_obj_) cb_obj_->AddRef();
@@ -172,7 +182,7 @@ public:
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
         if (*piid == IID_IShellExtInit_) { *out = &ext_init_; AddRef(); return S_OK; }
         if (*piid == IID_IObjectWithSite_) { *out = &object_site_; AddRef(); return S_OK; }
-        if (*piid == IID_IContextMenuCB && cb_obj_) { *out = cb_obj_; cb_obj_->AddRef(); return S_OK; }
+        if (*piid == IID_IContextMenuCB && cb_obj_) { *out = &cb_tearoff_; AddRef(); return S_OK; }
         return qi(*piid, out, { &IID_IContextMenu_, &IID_IContextMenu2_, &IID_IContextMenu3_ });
     }
 

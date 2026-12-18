@@ -1345,8 +1345,9 @@ public:
                 if (is_named) {
                     DWORD cb_name = 0;
                     memcpy(&cb_name, p + voff + 4, 4);
-                    if (cb_name < 2 || (cb_name & 1u) || (size_t)cb_name + 9 > rec_sz) { ok = false; break; }
-                    std::u16string nm((const char16_t *)(p + voff + 9), cb_name / 2);
+                    if (cb_name < 2 || (cb_name & 1u) || cb_name > rec_sz - 9) { ok = false; break; }
+                    std::u16string nm(cb_name / 2, 0);
+                    memcpy(nm.data(), p + voff + 9, cb_name);
                     while (!nm.empty() && nm.back() == 0) nm.pop_back();
                     PROPVARIANT val = {};
                     if (!decode_pv(p + voff + 9 + cb_name, rec_sz - 9 - cb_name, val)) { ok = false; break; }
@@ -1444,13 +1445,14 @@ public:
     {
         size_t len = 0;
         if (!pszFilePath || !tt_safe_wcsnlen(pszFilePath, 32768, &len) || len == 0) return E_INVALIDARG_;
+        std::u16string local_path((const char16_t *)pszFilePath, len);
         pthread_mutex_lock(&lock_);
         if (initialized_) {
             pthread_mutex_unlock(&lock_);
             return (HRESULT)0x800704DF /* HRESULT_FROM_WIN32(ERROR_ALREADY_INITIALIZED) */;
         }
         initialized_ = true;
-        init_file_.assign((const char16_t *)pszFilePath, len);
+        init_file_ = std::move(local_path);
         init_mode_ = grfMode;
         if ((grfMode & 3u) == 0 /* STGM_READ */) persist_flags_ |= 1u;
         pthread_mutex_unlock(&lock_);
@@ -1480,7 +1482,14 @@ public:
         if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER_;
         *ppv = nullptr;
         if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG_;
-        if (cKeys > 0 && (!rgKeys || !tt_mem_readable(rgKeys, (size_t)cKeys * sizeof(PROPERTYKEY)))) return E_INVALIDARG_;
+        std::vector<PROPERTYKEY> keys;
+        if (cKeys > 0) {
+            size_t bytes = 0;
+            if (!rgKeys || !tt::checked_mul((size_t)cKeys, sizeof(PROPERTYKEY), &bytes) || !tt_mem_readable(rgKeys, bytes))
+                return E_INVALIDARG_;
+            keys.reserve(cKeys);
+            for (UINT i = 0; i < cKeys; i++) keys.push_back(read_pkey(&rgKeys[i]));
+        }
         if (pUnkFactory) {
             ICreateObject *co = nullptr;
             if (pUnkFactory->QueryInterface(IID_ICreateObject, (void **)&co) == S_OK && co) {
@@ -1493,23 +1502,27 @@ public:
         MemoryPropertyStore *copy = new (std::nothrow) MemoryPropertyStore();
         if (!copy) return E_OUTOFMEMORY_;
         if (!(flags & 2u /* GPS_READWRITE */)) copy->set_persist_flags(1u /* FPSPS_READONLY */);
-        std::vector<std::pair<PROPERTYKEY, PROPVARIANT>> snap;
+        /* Snapshot matching values into host memory under lock_ (never call pv_copy/guest HeapLock under lock_). */
+        std::vector<std::pair<PROPERTYKEY, std::vector<BYTE>>> encoded;
         pthread_mutex_lock(&lock_);
         for (const auto &e : items_) {
-            if (cKeys > 0) {
+            if (!keys.empty()) {
                 bool match = false;
-                for (UINT i = 0; i < cKeys; i++) {
-                    if (read_pkey(&rgKeys[i]) == e.key) { match = true; break; }
+                for (const auto &k : keys) {
+                    if (k == e.key) { match = true; break; }
                 }
                 if (!match) continue;
             }
-            PROPVARIANT tmp = {};
-            if (pv_copy(&tmp, &e.val) >= 0) snap.push_back({ e.key, tmp });
+            std::vector<BYTE> vbuf;
+            if (encode_pv(vbuf, e.val)) encoded.push_back({ e.key, std::move(vbuf) });
         }
         pthread_mutex_unlock(&lock_);
-        for (auto &kv : snap) {
-            copy->SetValue(&kv.first, &kv.second);
-            pv_clear(&kv.second);
+        for (const auto &kv : encoded) {
+            PROPVARIANT tmp = {};
+            if (decode_pv(kv.second.data(), kv.second.size(), tmp)) {
+                copy->SetValue(&kv.first, &tmp);
+                pv_clear(&tmp);
+            }
         }
         HRESULT hr = copy->QueryInterface(*riid, ppv);
         copy->Release();
@@ -4031,7 +4044,8 @@ struct PropSysStoreFactoryTearOff final : IDelayedPropertyStoreFactory {
     }
     HRESULT WINAPI GetPropertyStoreForKeys(const PROPERTYKEY *rgKeys, UINT cKeys, DWORD flags, const GUID *riid, void **ppv) override
     {
-        if (cKeys > 0 && (!rgKeys || !tt_mem_readable(rgKeys, (size_t)cKeys * sizeof(PROPERTYKEY)))) {
+        size_t bytes = 0;
+        if (cKeys > 0 && (!rgKeys || !tt::checked_mul((size_t)cKeys, sizeof(PROPERTYKEY), &bytes) || !tt_mem_readable(rgKeys, bytes))) {
             if (ppv && tt_mem_writable(ppv, sizeof(*ppv))) *ppv = nullptr;
             return E_INVALIDARG_;
         }
