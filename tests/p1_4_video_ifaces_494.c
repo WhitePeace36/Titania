@@ -31,6 +31,8 @@
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
+/* a stack callback: the work queue drops its last reference after Invoke returns, so wait before leaving scope */
+static void wait_refs1(LONG *refs) { for (int i = 0; i < 10000 && InterlockedCompareExchange(refs, 0, 0) > 1; i++) Sleep(1); }
 #define CHECKHR(expr, want) do { HRESULT _hr = (expr); if (_hr != (want)) { printf("FAIL line %d: %s = 0x%08lx (want 0x%08lx)\n", __LINE__, #expr, (unsigned long)_hr, (unsigned long)(want)); fails++; } } while (0)
 
 /* ---- Service & CLSID GUIDs ---- */
@@ -693,7 +695,7 @@ static void test_session_and_transform_ifaces(void)
         CHECKHR(wqs->lpVtbl->EndUnregisterTopologyWorkQueuesWithMMCSS(wqs, cb.res), S_OK);
 
         if (cb.res) IMFAsyncResult_Release(cb.res);
-        CloseHandle(cb.ev);
+        wait_refs1(&cb.refs); CloseHandle(cb.ev);
         wqs->lpVtbl->Release(wqs);
     }
 
@@ -1261,7 +1263,7 @@ static void test_media_engine_mse_eme_timedtext(void)
                 if (obj) IUnknown_Release(obj);
                 CHECKHR(IMFMediaEngineExtension_CancelObjectCreation(ext, cookie), S_OK);
                 if (cb.res) IMFAsyncResult_Release(cb.res);
-                CloseHandle(cb.ev);
+                wait_refs1(&cb.refs); CloseHandle(cb.ev);
                 IMFByteStream_Release(bs);
             }
             SysFreeString(m);
@@ -1538,7 +1540,7 @@ static void test_reader_source_bytestream_allocator(void)
             CHECKHR(IMFSampleOutputStream_Close(sos), S_OK);
             CHECKHR(IMFSampleOutputStream_BeginWriteSample(sos, smp, &cb.iface, NULL), MF_E_SHUTDOWN);
             if (cb.res) IMFAsyncResult_Release(cb.res);
-            CloseHandle(cb.ev);
+            wait_refs1(&cb.refs); CloseHandle(cb.ev);
             IMFSample_Release(smp);
             IMFSampleOutputStream_Release(sos);
         }

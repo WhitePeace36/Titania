@@ -1586,7 +1586,10 @@ static WINAPI const CHAIN *tt_CertFindChainInStore(void *s, DWORD enc, DWORD fla
                     }
             if (!ok && (flags & 1 /* COMPARE_KEY_FLAG */)) ok = false;
         }
-        if (ok && fbi.pfnFindCallback) ok = fbi.pfnFindCallback(c, fbi.pvFindArg) != FALSE;
+        if (ok && fbi.pfnFindCallback) {
+            if (!tt_mem_readable((const void *)fbi.pfnFindCallback, 1)) ok = false;   /* a bad callback rejects, never faults */
+            else { tt::AppCall app; ok = fbi.pfnFindCallback(c, fbi.pvFindArg) != FALSE; }
+        }
         if (ok && (flags & 0x8000 /* CERT_CHAIN_FIND_BY_ISSUER_CACHE_ONLY_FLAG (bug: was 0x2000) */) == 0 && (ch->TrustStatus.dwErrorStatus & (T_NOT_SIGNATURE_VALID))) ok = false;
         if (ok) {
             if (fbi.cbSize >= sizeof(FIND_BY_ISSUER)) {

@@ -24,6 +24,8 @@ static int fails;
 static const GUID null_guid = { 0 };
 typedef HRESULT (WINAPI *onstream_t)(IStream *, IMFByteStream **);
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
+/* a stack callback: the worker (or work queue) drops its last reference after signalling, so wait before leaving scope */
+static void wait_ref1(LONG *ref) { for (int i = 0; i < 10000 && InterlockedCompareExchange(ref, 0, 0) > 1; i++) Sleep(1); }
 #define WAS_UNLOCKED HRESULT_FROM_WIN32(ERROR_WAS_UNLOCKED)
 
 typedef HRESULT (WINAPI *create2d_t)(DWORD, DWORD, DWORD, BOOL, IMFMediaBuffer **);
@@ -735,6 +737,7 @@ static void test_writer_async(void)
     CHECK(cb.markers == 1 && cb.marker_ctx == (void *)0x1234);
     CHECK(IMFSinkWriter_Finalize(w) == MF_E_INVALIDREQUEST);
     IMFSinkWriter_Release(w);
+    wait_ref1(&cb.ref);
     CHECK(cb.ref == 1);
 
     QWORD len = 0;
@@ -907,7 +910,7 @@ static void test_writer_callback_reentry(void)
         IMFSample_Release(s);
         CHECK(WaitForSingleObject(cb.done, 10000) == WAIT_OBJECT_0);
         CHECK(cb.error == E_INVALIDARG);
-        Sleep(100);
+        wait_ref1(&cb.ref);
         CHECK(cb.ref == 1);   /* the writer is gone and released its callback */
     }
     GetFullPathNameW(L"mfwriter_err.mp4", MAX_PATH, path, NULL);
@@ -930,7 +933,7 @@ static void test_writer_callback_reentry(void)
         if (r) { CHECK(count_samples(r, MF_SOURCE_READER_FIRST_VIDEO_STREAM, NULL) == 11); IMFSourceReader_Release(r); }
         DeleteFileW(path);
     }
-    CloseHandle(cb.done); CloseHandle(cb.finalized);
+    wait_ref1(&cb.ref); CloseHandle(cb.done); CloseHandle(cb.finalized);
 }
 
 /* review 205 M2: compressed video with B-frames passes through with its decode timestamps */
@@ -1502,7 +1505,7 @@ static void test_wave_media_sink(void)
                 }
                 /* Second BeginFinalize fails */
                 CHECK(IMFFinalizableMediaSink_BeginFinalize(fin, &cb.iface, NULL) == MF_E_INVALIDREQUEST);
-                CloseHandle(cb.done);
+                wait_ref1(&cb.ref); CloseHandle(cb.done);
                 IMFFinalizableMediaSink_Release(fin);
             }
 
@@ -1598,7 +1601,7 @@ static void test_wave_media_sink(void)
             CHECK(IMFFinalizableMediaSink_BeginFinalize(fin, &cb.iface, NULL) == S_OK);
             CHECK(WaitForSingleObject(cb.done, 5000) == WAIT_OBJECT_0 && cb.res);
             if (cb.res) { CHECK(IMFFinalizableMediaSink_EndFinalize(fin, cb.res) == S_OK); IMFAsyncResult_Release(cb.res); }
-            CloseHandle(cb.done);
+            wait_ref1(&cb.ref); CloseHandle(cb.done);
             IMFPresentationClock_Stop(clk);
             IMFMediaSink_Shutdown(sink);
             IMFPresentationTimeSource_Release(ts); IMFPresentationClock_Release(clk);
@@ -1667,7 +1670,7 @@ static void test_wave_media_sink(void)
             CHECK(IMFFinalizableMediaSink_BeginFinalize(fin, &cb.iface, NULL) == S_OK);
             CHECK(WaitForSingleObject(cb.done, 5000) == WAIT_OBJECT_0 && cb.res);
             if (cb.res) { CHECK(IMFFinalizableMediaSink_EndFinalize(fin, cb.res) == S_OK); IMFAsyncResult_Release(cb.res); }
-            CloseHandle(cb.done);
+            wait_ref1(&cb.ref); CloseHandle(cb.done);
             IMFPresentationClock_Stop(clk);
             IMFMediaSink_Shutdown(sink);
             IMFPresentationTimeSource_Release(ts); IMFPresentationClock_Release(clk);
@@ -1734,7 +1737,7 @@ static void test_wave_media_sink(void)
             CHECK(IMFFinalizableMediaSink_BeginFinalize(fin, &cb.iface, NULL) == S_OK);
             CHECK(WaitForSingleObject(cb.done, 5000) == WAIT_OBJECT_0 && cb.res);
             if (cb.res) { CHECK(IMFFinalizableMediaSink_EndFinalize(fin, cb.res) == E_FAIL); IMFAsyncResult_Release(cb.res); }
-            CloseHandle(cb.done);
+            wait_ref1(&cb.ref); CloseHandle(cb.done);
             IMFPresentationClock_Stop(clk);
             IMFMediaSink_Shutdown(sink);
             IMFPresentationTimeSource_Release(ts); IMFPresentationClock_Release(clk);

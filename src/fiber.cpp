@@ -12,6 +12,7 @@
 #include "titania.h"
 #include "nt_hook_call.h"
 #include <sys/mman.h>
+#include <unordered_set>
 #include <vector>
 
 #ifdef __x86_64__
@@ -59,6 +60,16 @@ constexpr uint32_t FIBER_MAGIC = 0x52424946;   /* "FIBR" */
 static pthread_mutex_t conv_fiber_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<tt_conv_stack *> conv_stacks;
 static uint32_t conv_fiber_count = 0;
+
+/* tt_fibers we allocated: a guest buffer that merely carries FIBER_MAGIC never reaches free() */
+static pthread_mutex_t live_fibers_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_set<tt_fiber *> live_fibers;
+static void live_fiber_add(tt_fiber *f) { tt::ScopedLock l(live_fibers_lock); live_fibers.insert(f); }
+static bool live_fiber(tt_fiber *f, bool erase)
+{
+    tt::ScopedLock l(live_fibers_lock);
+    return erase ? live_fibers.erase(f) != 0 : live_fibers.count(f) != 0;
+}
 
 extern "C" void tt_fiber_park_release(tt_fiber_park *p)
 {
@@ -316,6 +327,7 @@ static WINAPI void *tt_ConvertThreadToFiberEx(void *param, DWORD flags)
         tt_actctx_fiber_demote();
         free(f); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL;
     }
+    live_fiber_add(f);
     TEB_FIELD(tt_fiber *, TEB_FiberData) = f;
     TEB_FIELD(BYTE, TEB_SameTebFlags) |= 4;
     return f;
@@ -324,7 +336,7 @@ static WINAPI void *tt_ConvertThreadToFiber(void *param) { return tt_ConvertThre
 static WINAPI BOOL tt_ConvertFiberToThread(void)
 {
     tt_fiber *f = current();
-    if (!f) { tt_set_last_error(1281 /* ERROR_ALREADY_THREAD */); return FALSE; }
+    if (!f || !live_fiber(f, false)) { tt_set_last_error(1281 /* ERROR_ALREADY_THREAD */); return FALSE; }
     TEB_FIELD(BYTE, TEB_SameTebFlags) &= (BYTE)~4;
     TEB_FIELD(void *, TEB_FiberData) = NULL;
     if (!f->alloc_size) {
@@ -350,7 +362,7 @@ static WINAPI BOOL tt_ConvertFiberToThread(void)
             }
         }
         pthread_mutex_unlock(&conv_fiber_lock);
-        free(f);   /* a fiber created by CreateFiber stays until DeleteFiber */
+        if (live_fiber(f, true)) free(f);   /* a fiber created by CreateFiber stays until DeleteFiber */
     }
     return TRUE;
 }
@@ -390,6 +402,7 @@ static WINAPI void *tt_CreateFiberEx(SIZE_T commit, SIZE_T reserve, DWORD flags,
     f->seh = (void *)(intptr_t)-1;                           /* empty SEH chain */
 #endif
     f->rsp = sp;
+    live_fiber_add(f);
     return f;
 }
 static WINAPI void *tt_CreateFiber(SIZE_T stack, void (WINAPI *proc)(void *), void *param) { return tt_CreateFiberEx(stack, 0, 0, proc, param); }
@@ -481,12 +494,13 @@ extern "C" void tt_pe_stack_gone(const void *lo, const void *hi);
 static WINAPI void tt_DeleteFiber(void *fiber)
 {
     tt_fiber *f = (tt_fiber *)fiber;
-    if (!f || f->magic != FIBER_MAGIC) return;
+    if (!f || !live_fiber(f, false)) return;
     if (f == current()) {   /* the running fiber deletes itself: its thread exits */
         typedef void (WINAPI *exit_t)(DWORD);
         ((exit_t)tt_builtin_lookup("kernel32", "ExitThread"))(1);
         __builtin_unreachable();
     }
+    if (!live_fiber(f, true)) return;   /* a concurrent DeleteFiber won */
     tt::kill_magic(f->magic);
     void **fls = f->fls;
     f->fls = nullptr;

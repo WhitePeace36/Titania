@@ -3922,6 +3922,12 @@ src/crypt32.cpp           ^(crypt32|security|wave_1177_callback_probe_free_2)\b
 src/crypt32_ext.cpp       ^(crypt32|p3_sec_442|mssip32_lru_521|eat_sparse_p4_471|wave_1177_callback_probe_free_2)\b
 src/ole32_ole1.cpp        ^(ole_wave1_573|wave_1177_callback_probe_free_2)\b
 src/wintrust_cat.cpp      ^(wintrust_cryptnet|authenticode|wave_1177_callback_probe_free_2)\b
+# wave_1183: rtworkq AsyncResult lifetime + forged fiber free + crypt_chain/dpnet callback probes
+tests/wave_1183_rtworkq_fiber_cb_final.c ^wave_1183_rtworkq_fiber_cb_final\b
+src/rtworkq.cpp           ^(rtworkq|mfplat|mfengine|wave_1183_rtworkq_fiber_cb_final)\b
+src/fiber.cpp             ^(fiber|followups_589|wave_1183_rtworkq_fiber_cb_final)\b
+src/crypt_chain.cpp       ^(crypt32|wave_1183_rtworkq_fiber_cb_final)\b
+src/p123_com_classes.cpp  ^(p123_com_classes_489|net_db_speech_615|wave_1183_rtworkq_fiber_cb_final)\b
 tests/mfengine.c          ^mfengine\b
 # wave_1179: Win11 26100 sweep98 Domain 4 parity across dbghelp, pdh, esent, rpcrt4
 tests/wave_1179_s98_rpc_dbg_esent_pdh.c ^wave_1179_s98_rpc_dbg_esent_pdh\b

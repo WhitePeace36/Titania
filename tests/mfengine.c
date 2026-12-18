@@ -2161,6 +2161,8 @@ static BOOL write_test_wav_file(const WCHAR *path, DWORD frames)
                             ok = SUCCEEDED(IMFFinalizableMediaSink_EndFinalize(fin, fcb.res));
                             IMFAsyncResult_Release(fcb.res);
                         }
+                        /* fcb is on this stack: the work queue drops its result (and so fcb) after Invoke returns */
+                        for (int spin = 0; spin < 5000 && InterlockedCompareExchange(&fcb.ref, 0, 0) > 1; spin++) Sleep(1);
                         CloseHandle(fcb.done);
                     }
                     IMFSample_Release(s);

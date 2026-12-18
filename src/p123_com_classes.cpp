@@ -2132,7 +2132,8 @@ public:
             st.default_threads = 0;
             st.proc_threads.clear();
         }
-        if (h) {
+        if (h && tt_mem_readable((const void *)h, 1)) {
+            tt::AppCall app;
             for (const auto &kv : to_destroy) {
                 for (DWORD i = 0; i < kv.second; i++) {
                     DPNMSG_DESTROY_THREAD_ msg = { sizeof(msg), kv.first, uctx };
@@ -2187,7 +2188,8 @@ public:
             uctx = st.user_ctx;
             h = st.handler;
         }
-        if (h) {
+        if (h && tt_mem_readable((const void *)h, 1)) {
+            tt::AppCall app;
             for (const auto &d : deltas) {
                 if (d.new_n > d.old_n) {
                     for (DWORD i = d.old_n; i < d.new_n; i++) {

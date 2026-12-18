@@ -21,7 +21,7 @@
 #include <deque>
 #include <vector>
 
-namespace {
+namespace tt_rtworkq {   /* named, not anonymous: no GCC IPA devirtualisation of the COM classes the guest calls */
 
 /* ================================================================== async results */
 
@@ -908,7 +908,8 @@ MmcssInfo *queue_mmcss_locked(DWORD queue, bool follow_serial)
     return &q->mmcss;
 }
 
-}   /* namespace */
+}   /* namespace tt_rtworkq */
+using namespace tt_rtworkq;
 
 /* ================================================================== internal C++ API */
 
