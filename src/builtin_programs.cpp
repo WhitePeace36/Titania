@@ -236,6 +236,8 @@ const char *const image_dlls[] = {
     "slbcsp", "sccbase", "gpkcsp", "netcfgx", "pwrshplugin", "wuaueng",
     "dxtrans", "wlanui", "dsquery", "sas", "wpc",
     "chakra", "npptools",
+    "adsldpc", "d3d8thk", "ieproxy", "inseng", "msdelta",
+    "olethk32", "qmgrprxy", "schedsvc", "svrapi", "wevtsvc",
 };
 /* WMI COM DLLs installed under system32\wbem\ and SysWOW64\wbem\ on Windows 10 */
 const char *const wbem_image_dlls[] = { "wbemprox", "wbemsvc", "fastprox", "wbemdisp", "wmiutils" };

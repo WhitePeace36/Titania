@@ -1,0 +1,4637 @@
+/*
+ * adsldpc.dll: Active Directory LDAP Provider Client (175 exports, isolated builtin).
+ *
+ * Implements the complete Win11 26100 adsldpc.dll surface:
+ *  - CLexer C++ path tokenizer (7 methods, x64 ms_abi + i386 __thiscall)
+ *  - ADs/LDAP path & OBJECTINFO parsing, building, escaping, and splitting
+ *  - ADs <-> LDAP syntax mapping and typed value conversion (DNWithBinary,
+ *    DNWithString, GeneralizedTime, UTCTime, OctetString, Integer, Boolean, etc.)
+ *  - SID/U2Trustee conversion, BER quota control encoding, OID deduplication
+ *  - Stateful in-memory directory store, LDAP session/message/search/paging layer
+ *  - Stateful AD schema cache (classes, properties, syntax, container checks)
+ *  - High-level ADSI* & ADs* object/attribute/search row/column operations
+ *  - Cross-DLL ADs memory, string, binary codec, and error helpers (delegating
+ *    to activeds.dll so allocations and last-error state interoperate)
+ */
+#include "titania.h"
+#include "security_internal.h"
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <algorithm>
+#include <atomic>
+#include <map>
+#include <memory>
+#include <new>
+#include <set>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+extern int tt_dbg_vsnprintf(char *buf, size_t size, const char *fmt, const void *args);
+
+#ifdef __x86_64__
+#define ADS_THISCALL WINAPI
+#else
+#define ADS_THISCALL __attribute__((thiscall))
+#endif
+
+namespace tt_p3_adsldpc {
+
+/* ---- HRESULT / ADSI / LDAP status constants ---- */
+static constexpr HRESULT S_OK_                     = (HRESULT)0x00000000;
+static constexpr HRESULT S_FALSE_                  = (HRESULT)0x00000001;
+static constexpr HRESULT E_POINTER_                = (HRESULT)0x80004003;
+static constexpr HRESULT E_FAIL_                   = (HRESULT)0x80004005;
+static constexpr HRESULT E_INVALIDARG_             = (HRESULT)0x80070057;
+static constexpr HRESULT E_OUTOFMEMORY_            = (HRESULT)0x8007000E;
+static constexpr HRESULT S_ADS_NOMORE_ROWS_        = (HRESULT)0x00005012;
+static constexpr HRESULT S_ADS_NOMORE_COLUMNS_     = (HRESULT)0x00005013;
+static constexpr HRESULT E_ADS_BAD_PATHNAME_       = (HRESULT)0x80005000;
+static constexpr HRESULT E_ADS_INVALID_DOMAIN_OBJ_ = (HRESULT)0x80005001;
+static constexpr HRESULT E_ADS_BAD_PARAMETER_      = (HRESULT)0x80005008;
+static constexpr HRESULT E_ADS_OBJECT_UNBOUND_     = (HRESULT)0x80005009;
+static constexpr HRESULT E_ADS_PROPERTY_NOT_FOUND_ = (HRESULT)0x8000500D;
+static constexpr HRESULT E_ADS_COLUMN_NOT_SET_     = (HRESULT)0x80005010;
+static constexpr HRESULT E_ADS_CANT_CONVERT_DATATYPE_ = (HRESULT)0x8000500C;
+static constexpr HRESULT E_ADS_OBJECT_EXISTS_      = (HRESULT)0x80071392;
+static constexpr HRESULT E_ADS_NO_SUCH_OBJECT_     = (HRESULT)0x80072030;
+static constexpr HRESULT E_ADS_SCHEMA_VIOLATION_   = (HRESULT)0x80072014;
+
+/* LDAP error codes (WinLDAP) */
+static constexpr DWORD LDAP_SUCCESS_               = 0x00;
+static constexpr DWORD LDAP_COMPARE_FALSE_         = 0x05;
+static constexpr DWORD LDAP_COMPARE_TRUE_          = 0x06;
+static constexpr DWORD LDAP_NO_SUCH_ATTRIBUTE_     = 0x10;
+static constexpr DWORD LDAP_NO_SUCH_OBJECT_        = 0x20;
+static constexpr DWORD LDAP_INVALID_DN_SYNTAX_     = 0x22;
+static constexpr DWORD LDAP_ALREADY_EXISTS_        = 0x44;
+static constexpr DWORD LDAP_PARAM_ERROR_           = 0x59;
+static constexpr DWORD LDAP_NO_MEMORY_             = 0x5A;
+static constexpr DWORD LDAP_NO_RESULTS_RETURNED_   = 0x5E;
+
+/* ADSTYPEENUM values */
+enum ADSTYPE_ {
+    ADSTYPE_INVALID_               = 0,
+    ADSTYPE_DN_STRING_             = 1,
+    ADSTYPE_CASE_EXACT_STRING_     = 2,
+    ADSTYPE_CASE_IGNORE_STRING_    = 3,
+    ADSTYPE_PRINTABLE_STRING_      = 4,
+    ADSTYPE_NUMERIC_STRING_        = 5,
+    ADSTYPE_BOOLEAN_               = 6,
+    ADSTYPE_INTEGER_               = 7,
+    ADSTYPE_OCTET_STRING_          = 8,
+    ADSTYPE_UTC_TIME_              = 9,
+    ADSTYPE_LARGE_INTEGER_         = 10,
+    ADSTYPE_PROV_SPECIFIC_         = 11,
+    ADSTYPE_OBJECT_CLASS_          = 12,
+    ADSTYPE_CASEIGNORE_LIST_       = 13,
+    ADSTYPE_OCTET_LIST_            = 14,
+    ADSTYPE_PATH_                  = 15,
+    ADSTYPE_POSTALADDRESS_         = 16,
+    ADSTYPE_TIMESTAMP_             = 17,
+    ADSTYPE_BACKLINK_              = 18,
+    ADSTYPE_TYPEDNAME_             = 19,
+    ADSTYPE_HOLD_                  = 20,
+    ADSTYPE_NETADDRESS_            = 21,
+    ADSTYPE_REPLICAPOINTER_        = 22,
+    ADSTYPE_FAXNUMBER_             = 23,
+    ADSTYPE_EMAIL_                 = 24,
+    ADSTYPE_NT_SECURITY_DESCRIPTOR_= 25,
+    ADSTYPE_UNKNOWN_               = 26,
+    ADSTYPE_DN_WITH_BINARY_        = 27,
+    ADSTYPE_DN_WITH_STRING_        = 28,
+};
+
+/* Internal LDAPTYPE IDs (matching Windows adsldpc) */
+enum LDAPTYPE_ {
+    LDAPTYPE_UNKNOWN_              = 0,
+    LDAPTYPE_DN_                   = 1,
+    LDAPTYPE_CASEEXACTSTRING_      = 2,
+    LDAPTYPE_CASEIGNORESTRING_     = 3,
+    LDAPTYPE_PRINTABLESTRING_      = 4,
+    LDAPTYPE_NUMERICSTRING_        = 5,
+    LDAPTYPE_BOOLEAN_              = 6,
+    LDAPTYPE_INTEGER_              = 7,
+    LDAPTYPE_OCTETSTRING_          = 8,
+    LDAPTYPE_UTCTIME_              = 9,
+    LDAPTYPE_INTEGER8_             = 10,
+    LDAPTYPE_GENERALIZEDTIME_      = 11,
+    LDAPTYPE_OID_                  = 12,
+    LDAPTYPE_SECURITY_DESCRIPTOR_  = 25,
+    LDAPTYPE_DNWITHBINARY_         = 27,
+    LDAPTYPE_DNWITHSTRING_         = 28,
+};
+
+/* ADSI modify operations */
+static constexpr DWORD ADS_ATTR_CLEAR_  = 1;
+static constexpr DWORD ADS_ATTR_UPDATE_ = 2;
+static constexpr DWORD ADS_ATTR_APPEND_ = 3;
+static constexpr DWORD ADS_ATTR_DELETE_ = 4;
+
+/* ---- ABI structures ---- */
+struct ADS_OCTET_STRING_ {
+    DWORD dwLength;
+    BYTE *lpValue;
+};
+struct ADS_NT_SECURITY_DESCRIPTOR_ {
+    DWORD dwLength;
+    BYTE *lpValue;
+};
+struct ADS_DN_WITH_BINARY_ {
+    DWORD dwLength;
+    BYTE *lpBinaryValue;
+    WCHAR *pszDNString;
+};
+struct ADS_DN_WITH_STRING_ {
+    WCHAR *pszStringValue;
+    WCHAR *pszDNString;
+};
+struct ADS_SYSTEMTIME_ {
+    WORD wYear, wMonth, wDayOfWeek, wDay;
+    WORD wHour, wMinute, wSecond, wMilliseconds;
+};
+struct alignas(8) ADSVALUE_ {
+    DWORD dwType;
+    union alignas(8) {
+        WCHAR *DNString;
+        WCHAR *CaseExactString;
+        WCHAR *CaseIgnoreString;
+        WCHAR *PrintableString;
+        WCHAR *NumericString;
+        DWORD Boolean;
+        LONG Integer;
+        ADS_OCTET_STRING_ OctetString;
+        ADS_SYSTEMTIME_ UTCTime;
+        alignas(8) int64_t LargeInteger;
+        WCHAR *ClassName;
+        ADS_NT_SECURITY_DESCRIPTOR_ SecurityDescriptor;
+        ADS_DN_WITH_BINARY_ *pDNWithBinary;
+        ADS_DN_WITH_STRING_ *pDNWithString;
+    };
+};
+static_assert(sizeof(ADSVALUE_) == 24, "ADSVALUE ABI size");
+static_assert(offsetof(ADSVALUE_, LargeInteger) == 8, "ADSVALUE union offset");
+struct ADS_ATTR_INFO_ {
+    WCHAR *pszAttrName;
+    DWORD dwControlCode;
+    DWORD dwADsType;
+    ADSVALUE_ *pADsValues;
+    DWORD dwNumValues;
+};
+static_assert(sizeof(ADS_ATTR_INFO_) == (TT_64 ? 32 : 20), "ADS_ATTR_INFO ABI size");
+struct ADS_SEARCH_COLUMN_ {
+    WCHAR *pszAttrName;
+    DWORD dwADsType;
+    ADSVALUE_ *pADsValues;
+    DWORD dwNumValues;
+    void *hReserved;
+};
+static_assert(sizeof(ADS_SEARCH_COLUMN_) == (TT_64 ? 40 : 20), "ADS_SEARCH_COLUMN ABI size");
+struct alignas(8) ADS_SEARCHPREF_INFO_ {
+    DWORD dwSearchPref;
+    ADSVALUE_ vValue;
+    DWORD dwStatus;
+};
+static_assert(sizeof(ADS_SEARCHPREF_INFO_) == 40, "ADS_SEARCHPREF_INFO ABI size");
+static_assert(offsetof(ADS_SEARCHPREF_INFO_, vValue) == 8, "ADS_SEARCHPREF_INFO vValue offset");
+static_assert(offsetof(ADS_SEARCHPREF_INFO_, dwStatus) == 32, "ADS_SEARCHPREF_INFO dwStatus offset");
+struct ADS_OBJECT_COMPONENT_ {
+    WCHAR *szComponent;
+    WCHAR *szValue;
+};
+struct ADS_OBJECTINFO_ {
+    WCHAR *ProviderName;
+    WCHAR *TreeName;
+    WCHAR *DisplayTreeName;
+    DWORD dwPathType;
+    DWORD NumComponents;
+    DWORD MaxComponents;
+    DWORD PortNumber;
+    ADS_OBJECT_COMPONENT_ *ComponentArray;
+    ADS_OBJECT_COMPONENT_ *DisplayComponentArray;
+    WCHAR *NamespaceName;
+};
+struct BERVAL_ {
+    ULONG bv_len;
+    char *bv_val;
+};
+struct LDAPOBJECT_ {
+    union {
+        WCHAR *strVal;
+        BERVAL_ bvVal;
+    };
+};
+struct LDAPOBJECTARRAY_ {
+    BOOL fIsString;
+    DWORD dwCount;
+    LDAPOBJECT_ *pLdapObjects;
+};
+struct LDAPMODW_ {
+    ULONG mod_op;
+    WCHAR *mod_type;
+    union {
+        WCHAR **modv_strvals;
+        BERVAL_ **modv_bvals;
+    } mod_vals;
+};
+struct LDAPCONTROLW_ {
+    WCHAR *ldctl_oid;
+    BERVAL_ ldctl_value;
+    BOOLEAN ldctl_iscritical;
+};
+struct ADS_SEARCH_PREF_STATE_ {
+    DWORD dwSearchScope;
+    DWORD dwPageSize;
+    DWORD dwSizeLimit;
+    DWORD dwTimeLimit;
+    DWORD dwChaseReferrals;
+    BOOL  fAsynchronous;
+    BOOL  fDerefAliases;
+    BOOL  fCacheResults;
+    BOOL  fTombstone;
+    BOOL  fAttrTypesOnly;
+};
+/* For ADsExecuteSearch@124 (31 DWORD slots on i386: 8 ptr/dword args + 23 DWORDs of prefs) */
+struct ADS_EXEC_SEARCH_PREFS_ {
+    DWORD raw[23];
+};
+
+/* ---- Safe string/memory helpers ---- */
+static bool read_wstr(const WCHAR *s, std::u16string &out, size_t max_chars = 4096)
+{
+    out.clear();
+    if (!s) return false;
+    size_t n = 0;
+    if (!tt_safe_cwcsnlen(s, max_chars, &n)) return false;
+    out.assign((const char16_t *)s, n);
+    return true;
+}
+
+static std::u16string u16_lower(const std::u16string &s)
+{
+    std::u16string r = s;
+    for (auto &c : r) if (c >= 'A' && c <= 'Z') c = (char16_t)(c - 'A' + 'a');
+    return r;
+}
+
+static std::u16string ascii_to_u16(const char *s)
+{
+    std::u16string r;
+    if (!s) return r;
+    while (*s) r.push_back((char16_t)(unsigned char)*s++);
+    return r;
+}
+
+static std::string u16_to_ascii(const std::u16string &s)
+{
+    std::string r;
+    r.reserve(s.size());
+    for (char16_t c : s) r.push_back(c < 0x80 ? (char)c : '?');
+    return r;
+}
+
+static bool u16_ieq(const std::u16string &a, const std::u16string &b)
+{
+    return u16_lower(a) == u16_lower(b);
+}
+
+static bool u16_istarts(const std::u16string &s, const char16_t *prefix)
+{
+    size_t i = 0;
+    while (prefix[i]) {
+        if (i >= s.size()) return false;
+        char16_t a = s[i], b = prefix[i];
+        if (a >= 'A' && a <= 'Z') a = (char16_t)(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = (char16_t)(b - 'A' + 'a');
+        if (a != b) return false;
+        i++;
+    }
+    return true;
+}
+
+/* ==================================================================
+ * 1. Cross-DLL ADs memory, string, binary codec, and error helpers (11)
+ *    Delegates to activeds.dll so callers can mix AllocADsMem/FreeADsMem
+ *    and ADsSetLastError/ADsGetLastError across both DLLs seamlessly.
+ * ================================================================== */
+
+static WINAPI void *tt_AllocADsMem(DWORD cb)
+{
+    using fn_t = void *(WINAPI *)(DWORD);
+    auto fn = (fn_t)tt_builtin_lookup("activeds", "AllocADsMem");
+    if (fn) return fn(cb);
+    return calloc(1, cb ? cb : 1);
+}
+
+static WINAPI BOOL tt_FreeADsMem(void *pMem)
+{
+    if (!pMem) return FALSE;
+    using fn_t = BOOL (WINAPI *)(void *);
+    auto fn = (fn_t)tt_builtin_lookup("activeds", "FreeADsMem");
+    if (fn) return fn(pMem);
+    free(pMem);
+    return TRUE;
+}
+
+static WINAPI void *tt_ReallocADsMem(void *pOldMem, DWORD cbOld, DWORD cbNew)
+{
+    using fn_t = void *(WINAPI *)(void *, DWORD, DWORD);
+    auto fn = (fn_t)tt_builtin_lookup("activeds", "ReallocADsMem");
+    if (fn) return fn(pOldMem, cbOld, cbNew);
+    void *n = tt_AllocADsMem(cbNew);
+    if (!n) return nullptr;
+    if (pOldMem && cbOld) memcpy(n, pOldMem, std::min(cbOld, cbNew));
+    if (pOldMem) tt_FreeADsMem(pOldMem);
+    return n;
+}
+
+static WINAPI WCHAR *tt_AllocADsStr(const WCHAR *pStr)
+{
+    using fn_t = WCHAR *(WINAPI *)(const WCHAR *);
+    auto fn = (fn_t)tt_builtin_lookup("activeds", "AllocADsStr");
+    if (fn) return fn(pStr);
+    if (!pStr) return nullptr;
+    std::u16string s;
+    if (!read_wstr(pStr, s, 65536)) return nullptr;
+    WCHAR *r = (WCHAR *)tt_AllocADsMem((DWORD)((s.size() + 1) * sizeof(WCHAR)));
+    if (r) {
+        memcpy(r, s.data(), s.size() * sizeof(WCHAR));
+        r[s.size()] = 0;
+    }
+    return r;
+}
+
+static WINAPI BOOL tt_FreeADsStr(WCHAR *pStr)
+{
+    if (!pStr) return FALSE;
+    using fn_t = BOOL (WINAPI *)(WCHAR *);
+    auto fn = (fn_t)tt_builtin_lookup("activeds", "FreeADsStr");
+    if (fn) return fn(pStr);
+    return tt_FreeADsMem(pStr);
+}
+
+static WINAPI BOOL tt_ReallocADsStr(WCHAR **ppStr, const WCHAR *pStr)
+{
+    using fn_t = BOOL (WINAPI *)(WCHAR **, const WCHAR *);
+    auto fn = (fn_t)tt_builtin_lookup("activeds", "ReallocADsStr");
+    if (fn) return fn(ppStr, pStr);
+    if (!ppStr || !tt_mem_writable(ppStr, sizeof(*ppStr))) return FALSE;
+    WCHAR *n = pStr ? tt_AllocADsStr(pStr) : nullptr;
+    if (pStr && !n) return FALSE;
+    if (*ppStr) tt_FreeADsStr(*ppStr);
+    *ppStr = n;
+    return TRUE;
+}
+
+static WCHAR *alloc_ads_u16(const std::u16string &s)
+{
+    WCHAR *r = (WCHAR *)tt_AllocADsMem((DWORD)((s.size() + 1) * sizeof(WCHAR)));
+    if (!r) return nullptr;
+    if (!s.empty()) memcpy(r, s.data(), s.size() * sizeof(WCHAR));
+    r[s.size()] = 0;
+    return r;
+}
+
+static WINAPI HRESULT tt_ADsEncodeBinaryData(const BYTE *pbSrcData, DWORD dwSrcLen, WCHAR **ppszDestData)
+{
+    using fn_t = HRESULT (WINAPI *)(const BYTE *, DWORD, WCHAR **);
+    auto fn = (fn_t)tt_builtin_lookup("activeds", "ADsEncodeBinaryData");
+    if (fn) return fn(pbSrcData, dwSrcLen, ppszDestData);
+    return E_FAIL_;
+}
+
+static WINAPI HRESULT tt_ADsDecodeBinaryData(const WCHAR *szSrcData, BYTE **ppbDestData, ULONG *pdwDestLen)
+{
+    using fn_t = HRESULT (WINAPI *)(const WCHAR *, BYTE **, ULONG *);
+    auto fn = (fn_t)tt_builtin_lookup("activeds", "ADsDecodeBinaryData");
+    if (fn) return fn(szSrcData, ppbDestData, pdwDestLen);
+    return E_FAIL_;
+}
+
+static WINAPI void tt_ADsSetLastError(DWORD dwErr, const WCHAR *pszError, const WCHAR *pszProvider)
+{
+    using fn_t = void (WINAPI *)(DWORD, const WCHAR *, const WCHAR *);
+    auto fn = (fn_t)tt_builtin_lookup("activeds", "ADsSetLastError");
+    if (fn) fn(dwErr, pszError, pszProvider);
+}
+
+static WINAPI HRESULT tt_ADsGetLastError(DWORD *lpError, WCHAR *lpErrorBuf, DWORD dwErrorBufLen,
+                                         WCHAR *lpNameBuf, DWORD dwNameBufLen)
+{
+    using fn_t = HRESULT (WINAPI *)(DWORD *, WCHAR *, DWORD, WCHAR *, DWORD);
+    auto fn = (fn_t)tt_builtin_lookup("activeds", "ADsGetLastError");
+    if (fn) return fn(lpError, lpErrorBuf, dwErrorBufLen, lpNameBuf, dwNameBufLen);
+    return E_FAIL_;
+}
+
+static void free_ads_value_contents(ADSVALUE_ &v)
+{
+    switch (v.dwType) {
+    case ADSTYPE_DN_STRING_:
+    case ADSTYPE_CASE_EXACT_STRING_:
+    case ADSTYPE_CASE_IGNORE_STRING_:
+    case ADSTYPE_PRINTABLE_STRING_:
+    case ADSTYPE_NUMERIC_STRING_:
+    case ADSTYPE_OBJECT_CLASS_:
+        if (v.DNString) { tt_FreeADsStr(v.DNString); v.DNString = nullptr; }
+        break;
+    case ADSTYPE_OCTET_STRING_:
+    case ADSTYPE_PROV_SPECIFIC_:
+    case ADSTYPE_NT_SECURITY_DESCRIPTOR_:
+        if (v.OctetString.lpValue) { tt_FreeADsMem(v.OctetString.lpValue); v.OctetString.lpValue = nullptr; }
+        v.OctetString.dwLength = 0;
+        break;
+    case ADSTYPE_DN_WITH_BINARY_:
+        if (v.pDNWithBinary) {
+            if (v.pDNWithBinary->lpBinaryValue) tt_FreeADsMem(v.pDNWithBinary->lpBinaryValue);
+            if (v.pDNWithBinary->pszDNString) tt_FreeADsStr(v.pDNWithBinary->pszDNString);
+            tt_FreeADsMem(v.pDNWithBinary);
+            v.pDNWithBinary = nullptr;
+        }
+        break;
+    case ADSTYPE_DN_WITH_STRING_:
+        if (v.pDNWithString) {
+            if (v.pDNWithString->pszStringValue) tt_FreeADsStr(v.pDNWithString->pszStringValue);
+            if (v.pDNWithString->pszDNString) tt_FreeADsStr(v.pDNWithString->pszDNString);
+            tt_FreeADsMem(v.pDNWithString);
+            v.pDNWithString = nullptr;
+        }
+        break;
+    default:
+        break;
+    }
+    v.dwType = ADSTYPE_INVALID_;
+}
+
+static WINAPI void tt_AdsTypeFreeAdsObjects(ADSVALUE_ *pAdsDestValues, DWORD dwNumValues)
+{
+    if (!pAdsDestValues || !tt_mem_writable(pAdsDestValues, sizeof(ADSVALUE_))) return;
+    for (DWORD i = 0; i < dwNumValues; i++) {
+        if (!tt_mem_writable(pAdsDestValues + i, sizeof(ADSVALUE_))) break;
+        free_ads_value_contents(pAdsDestValues[i]);
+    }
+    tt_FreeADsMem(pAdsDestValues);
+}
+
+/* ==================================================================
+ * 2. CLexer C++ class (7 mangled exports, x64 ms_abi + i386 __thiscall)
+ * ================================================================== */
+
+enum CLexerToken_ : DWORD {
+    TOKEN_END_          = 0,
+    TOKEN_IDENTIFIER_   = 1,
+    TOKEN_COMMA_        = 2,
+    TOKEN_BSLASH_       = 3,
+    TOKEN_COLON_        = 4,
+    TOKEN_SEMICOLON_    = 5,
+    TOKEN_FSLASH_       = 6,
+    TOKEN_ATSIGN_       = 7,
+    TOKEN_EXCLAMATION_  = 8,
+    TOKEN_EQUAL_        = 9,
+    TOKEN_LT_           = 10,
+    TOKEN_GT_           = 11,
+};
+
+struct CLexerObj_ {
+    WCHAR *ptr;
+    WCHAR *buf;
+    DWORD last_token;
+    DWORD last_token_len;
+    DWORD end_of_string;
+    BOOL  at_disabled;
+    BOOL  excl_disabled;
+    BOOL  fslash_disabled;
+};
+
+static pthread_mutex_t g_lexer_mu = PTHREAD_MUTEX_INITIALIZER;
+struct LexerSideState {
+    std::u16string path;
+    size_t pos = 0;
+    bool at_dis = false;
+    bool excl_dis = false;
+    bool fslash_dis = false;
+};
+static std::unordered_map<void *, LexerSideState> g_lexers;
+
+static ADS_THISCALL CLexerObj_ *tt_CLexer_ctor(CLexerObj_ *self)
+{
+    if (!self || !tt_mem_writable(self, sizeof(void *))) return self;
+    if (tt_mem_writable(self, sizeof(CLexerObj_))) memset(self, 0, sizeof(CLexerObj_));
+    pthread_mutex_lock(&g_lexer_mu);
+    g_lexers[self] = LexerSideState{};
+    pthread_mutex_unlock(&g_lexer_mu);
+    return self;
+}
+
+static ADS_THISCALL void tt_CLexer_dtor(CLexerObj_ *self)
+{
+    if (!self) return;
+    pthread_mutex_lock(&g_lexer_mu);
+    g_lexers.erase(self);
+    pthread_mutex_unlock(&g_lexer_mu);
+}
+
+static ADS_THISCALL HRESULT tt_CLexer_InitializePath(CLexerObj_ *self, WCHAR *szBuffer)
+{
+    if (!self) return E_POINTER_;
+    std::u16string path;
+    if (!szBuffer || !read_wstr(szBuffer, path, 32768)) return E_ADS_BAD_PATHNAME_;
+    pthread_mutex_lock(&g_lexer_mu);
+    auto &st = g_lexers[self];
+    st.path = std::move(path);
+    st.pos = 0;
+    pthread_mutex_unlock(&g_lexer_mu);
+    return S_OK_;
+}
+
+static ADS_THISCALL void tt_CLexer_SetAtDisabler(CLexerObj_ *self, BOOL bFlag)
+{
+    if (!self) return;
+    pthread_mutex_lock(&g_lexer_mu);
+    g_lexers[self].at_dis = (bFlag != 0);
+    pthread_mutex_unlock(&g_lexer_mu);
+}
+
+static ADS_THISCALL void tt_CLexer_SetExclaimnationDisabler(CLexerObj_ *self, BOOL bFlag)
+{
+    if (!self) return;
+    pthread_mutex_lock(&g_lexer_mu);
+    g_lexers[self].excl_dis = (bFlag != 0);
+    pthread_mutex_unlock(&g_lexer_mu);
+}
+
+static ADS_THISCALL void tt_CLexer_SetFSlashDisabler(CLexerObj_ *self, BOOL bFlag)
+{
+    if (!self) return;
+    pthread_mutex_lock(&g_lexer_mu);
+    g_lexers[self].fslash_dis = (bFlag != 0);
+    pthread_mutex_unlock(&g_lexer_mu);
+}
+
+static ADS_THISCALL HRESULT tt_CLexer_GetNextToken(CLexerObj_ *self, WCHAR *szToken, DWORD *pdwToken)
+{
+    if (!self || !szToken || !pdwToken) return E_POINTER_;
+    if (!tt_mem_writable(szToken, sizeof(WCHAR)) || !tt_mem_writable(pdwToken, sizeof(DWORD)))
+        return E_POINTER_;
+
+    pthread_mutex_lock(&g_lexer_mu);
+    auto it = g_lexers.find(self);
+    if (it == g_lexers.end()) {
+        pthread_mutex_unlock(&g_lexer_mu);
+        *pdwToken = TOKEN_END_;
+        szToken[0] = 0;
+        return E_ADS_BAD_PATHNAME_;
+    }
+    auto &st = it->second;
+    const auto &p = st.path;
+    while (st.pos < p.size() && (p[st.pos] == ' ' || p[st.pos] == '\t')) st.pos++;
+    if (st.pos >= p.size()) {
+        pthread_mutex_unlock(&g_lexer_mu);
+        *pdwToken = TOKEN_END_;
+        szToken[0] = 0;
+        return S_OK_;
+    }
+
+    auto is_delim = [&](char16_t c) -> DWORD {
+        switch (c) {
+        case ',':  return TOKEN_COMMA_;
+        case ':':  return TOKEN_COLON_;
+        case ';':  return TOKEN_SEMICOLON_;
+        case '=':  return TOKEN_EQUAL_;
+        case '<':  return TOKEN_LT_;
+        case '>':  return TOKEN_GT_;
+        case '/':  return st.fslash_dis ? 0u : (DWORD)TOKEN_FSLASH_;
+        case '@':  return st.at_dis ? 0u : (DWORD)TOKEN_ATSIGN_;
+        case '!':  return st.excl_dis ? 0u : (DWORD)TOKEN_EXCLAMATION_;
+        default:   return 0u;
+        }
+    };
+
+    DWORD d = is_delim(p[st.pos]);
+    if (d) {
+        char16_t c = p[st.pos++];
+        pthread_mutex_unlock(&g_lexer_mu);
+        if (!tt_mem_writable(szToken, 2 * sizeof(WCHAR))) return E_POINTER_;
+        szToken[0] = (WCHAR)c;
+        szToken[1] = 0;
+        *pdwToken = d;
+        return S_OK_;
+    }
+
+    std::u16string tok;
+    while (st.pos < p.size()) {
+        char16_t c = p[st.pos];
+        if (c == '\\' && st.pos + 1 < p.size()) {
+            tok.push_back(c);
+            tok.push_back(p[st.pos + 1]);
+            st.pos += 2;
+            continue;
+        }
+        if (is_delim(c)) break;
+        tok.push_back(c);
+        st.pos++;
+    }
+    pthread_mutex_unlock(&g_lexer_mu);
+
+    while (!tok.empty() && (tok.back() == ' ' || tok.back() == '\t')) tok.pop_back();
+    if (!tt_mem_writable(szToken, (tok.size() + 1) * sizeof(WCHAR))) return E_POINTER_;
+    if (!tok.empty()) memcpy(szToken, tok.data(), tok.size() * sizeof(WCHAR));
+    szToken[tok.size()] = 0;
+    *pdwToken = TOKEN_IDENTIFIER_;
+    return S_OK_;
+}
+
+/* ==================================================================
+ * 3. ADs Path & OBJECTINFO Parsing / Building (16 exports)
+ * ================================================================== */
+
+static void parse_dn_components(const std::u16string &dn,
+                                std::vector<std::pair<std::u16string, std::u16string>> &comps)
+{
+    comps.clear();
+    size_t i = 0, n = dn.size();
+    while (i < n) {
+        while (i < n && (dn[i] == ' ' || dn[i] == ',' || dn[i] == '/')) i++;
+        if (i >= n) break;
+        std::u16string part;
+        while (i < n) {
+            if (dn[i] == '\\' && i + 1 < n) {
+                part.push_back(dn[i]);
+                part.push_back(dn[i + 1]);
+                i += 2;
+                continue;
+            }
+            if (dn[i] == ',' || dn[i] == '/') { i++; break; }
+            part.push_back(dn[i++]);
+        }
+        while (!part.empty() && part.back() == ' ') part.pop_back();
+        if (part.empty()) continue;
+        size_t eq = part.find(u'=');
+        if (eq != std::u16string::npos) {
+            comps.emplace_back(part.substr(0, eq), part.substr(eq + 1));
+        } else {
+            comps.emplace_back(part, std::u16string{});
+        }
+    }
+}
+
+static bool split_ads_path(const std::u16string &path,
+                           std::u16string &provider,
+                           std::u16string &server,
+                           DWORD &port,
+                           std::u16string &dn)
+{
+    provider.clear();
+    server.clear();
+    port = 389;
+    dn.clear();
+    size_t colon = path.find(u':');
+    if (colon == std::u16string::npos || colon == 0) return false;
+    provider = path.substr(0, colon);
+    if (u16_ieq(provider, u"GC")) port = 3268;
+    size_t pos = colon + 1;
+    if (pos + 1 >= path.size() || path[pos] != '/' || path[pos + 1] != '/') {
+        if (pos == path.size()) return true; /* Namespace root like "LDAP:" */
+        return false;
+    }
+    pos += 2;
+    if (pos >= path.size()) return true;
+
+    /* Check if first segment is a server[:port] (contains no '=' and isn't a <GUID=...> / <SID=...>) */
+    size_t slash = path.find(u'/', pos);
+    std::u16string first = (slash == std::u16string::npos) ? path.substr(pos) : path.substr(pos, slash - pos);
+    bool looks_like_dn = (first.find(u'=') != std::u16string::npos) ||
+                         (!first.empty() && first[0] == '<');
+    if (!looks_like_dn && !first.empty()) {
+        size_t pcol = first.rfind(u':');
+        if (pcol != std::u16string::npos) {
+            server = first.substr(0, pcol);
+            std::string ps = u16_to_ascii(first.substr(pcol + 1));
+            unsigned long pval = strtoul(ps.c_str(), nullptr, 10);
+            if (pval > 0 && pval <= 65535) port = (DWORD)pval;
+        } else {
+            server = first;
+        }
+        if (slash != std::u16string::npos) dn = path.substr(slash + 1);
+    } else {
+        dn = path.substr(pos);
+    }
+    return true;
+}
+
+static WINAPI void tt_FreeObjectInfo(ADS_OBJECTINFO_ *pObjectInfo)
+{
+    if (!pObjectInfo || !tt_mem_writable(pObjectInfo, sizeof(ADS_OBJECTINFO_))) return;
+    if (pObjectInfo->ProviderName) tt_FreeADsStr(pObjectInfo->ProviderName);
+    if (pObjectInfo->TreeName) tt_FreeADsStr(pObjectInfo->TreeName);
+    if (pObjectInfo->DisplayTreeName) tt_FreeADsStr(pObjectInfo->DisplayTreeName);
+    if (pObjectInfo->NamespaceName) tt_FreeADsStr(pObjectInfo->NamespaceName);
+    if (pObjectInfo->ComponentArray) {
+        for (DWORD i = 0; i < pObjectInfo->NumComponents; i++) {
+            if (pObjectInfo->ComponentArray[i].szComponent)
+                tt_FreeADsStr(pObjectInfo->ComponentArray[i].szComponent);
+            if (pObjectInfo->ComponentArray[i].szValue)
+                tt_FreeADsStr(pObjectInfo->ComponentArray[i].szValue);
+        }
+        tt_FreeADsMem(pObjectInfo->ComponentArray);
+    }
+    if (pObjectInfo->DisplayComponentArray) {
+        for (DWORD i = 0; i < pObjectInfo->NumComponents; i++) {
+            if (pObjectInfo->DisplayComponentArray[i].szComponent)
+                tt_FreeADsStr(pObjectInfo->DisplayComponentArray[i].szComponent);
+            if (pObjectInfo->DisplayComponentArray[i].szValue)
+                tt_FreeADsStr(pObjectInfo->DisplayComponentArray[i].szValue);
+        }
+        tt_FreeADsMem(pObjectInfo->DisplayComponentArray);
+    }
+    memset(pObjectInfo, 0, sizeof(ADS_OBJECTINFO_));
+}
+
+static WINAPI HRESULT tt_InitObjectInfo(const WCHAR *szBuffer, ADS_OBJECTINFO_ *pObjectInfo)
+{
+    if (!pObjectInfo || !tt_mem_writable(pObjectInfo, sizeof(ADS_OBJECTINFO_))) return E_POINTER_;
+    memset(pObjectInfo, 0, sizeof(ADS_OBJECTINFO_));
+    std::u16string path;
+    if (!szBuffer || !read_wstr(szBuffer, path, 32768) || path.empty())
+        return E_ADS_BAD_PATHNAME_;
+
+    std::u16string prov, srv, dn;
+    DWORD port = 389;
+    if (!split_ads_path(path, prov, srv, port, dn)) return E_ADS_BAD_PATHNAME_;
+
+    pObjectInfo->ProviderName = alloc_ads_u16(prov);
+    pObjectInfo->NamespaceName = alloc_ads_u16(prov);
+    if (!srv.empty()) {
+        pObjectInfo->TreeName = alloc_ads_u16(srv);
+        pObjectInfo->DisplayTreeName = alloc_ads_u16(srv);
+    }
+    pObjectInfo->PortNumber = port;
+
+    std::vector<std::pair<std::u16string, std::u16string>> comps;
+    parse_dn_components(dn, comps);
+    if (!comps.empty()) {
+        pObjectInfo->ComponentArray = (ADS_OBJECT_COMPONENT_ *)tt_AllocADsMem(
+            (DWORD)(comps.size() * sizeof(ADS_OBJECT_COMPONENT_)));
+        pObjectInfo->DisplayComponentArray = (ADS_OBJECT_COMPONENT_ *)tt_AllocADsMem(
+            (DWORD)(comps.size() * sizeof(ADS_OBJECT_COMPONENT_)));
+        if (!pObjectInfo->ComponentArray || !pObjectInfo->DisplayComponentArray) {
+            tt_FreeObjectInfo(pObjectInfo);
+            return E_OUTOFMEMORY_;
+        }
+        pObjectInfo->NumComponents = (DWORD)comps.size();
+        pObjectInfo->MaxComponents = (DWORD)comps.size();
+        for (size_t i = 0; i < comps.size(); i++) {
+            pObjectInfo->ComponentArray[i].szComponent = alloc_ads_u16(comps[i].first);
+            pObjectInfo->ComponentArray[i].szValue = alloc_ads_u16(comps[i].second);
+            pObjectInfo->DisplayComponentArray[i].szComponent = alloc_ads_u16(comps[i].first);
+            pObjectInfo->DisplayComponentArray[i].szValue = alloc_ads_u16(comps[i].second);
+        }
+    }
+    pObjectInfo->dwPathType = comps.empty() ? 2u /* namespace */ : 1u /* object */;
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_ADsObject(CLexerObj_ *pLexer, ADS_OBJECTINFO_ *pObjectInfo)
+{
+    if (!pLexer || !pObjectInfo || !tt_mem_writable(pObjectInfo, sizeof(ADS_OBJECTINFO_)))
+        return E_POINTER_;
+    std::u16string path;
+    pthread_mutex_lock(&g_lexer_mu);
+    auto it = g_lexers.find(pLexer);
+    if (it != g_lexers.end()) path = it->second.path;
+    pthread_mutex_unlock(&g_lexer_mu);
+    if (path.empty()) return E_ADS_BAD_PATHNAME_;
+    std::vector<WCHAR> w(path.size() + 1, 0);
+    memcpy(w.data(), path.data(), path.size() * sizeof(WCHAR));
+    return tt_InitObjectInfo(w.data(), pObjectInfo);
+}
+
+static WINAPI HRESULT tt_Component(CLexerObj_ *pLexer, ADS_OBJECTINFO_ *pObjectInfo)
+{
+    if (!pLexer || !pObjectInfo || !tt_mem_writable(pObjectInfo, sizeof(ADS_OBJECTINFO_)))
+        return E_POINTER_;
+    WCHAR tok[512] = {};
+    DWORD ttype = 0;
+    HRESULT hr = tt_CLexer_GetNextToken(pLexer, tok, &ttype);
+    if (hr != S_OK_ || ttype != TOKEN_IDENTIFIER_) return E_ADS_BAD_PATHNAME_;
+    std::u16string key, val;
+    read_wstr(tok, key, 512);
+    hr = tt_CLexer_GetNextToken(pLexer, tok, &ttype);
+    if (hr == S_OK_ && ttype == TOKEN_EQUAL_) {
+        if (tt_CLexer_GetNextToken(pLexer, tok, &ttype) == S_OK_ && ttype == TOKEN_IDENTIFIER_)
+            read_wstr(tok, val, 512);
+    }
+    DWORD idx = pObjectInfo->NumComponents;
+    DWORD new_max = idx + 1;
+    auto *arr = (ADS_OBJECT_COMPONENT_ *)tt_ReallocADsMem(
+        pObjectInfo->ComponentArray, idx * (DWORD)sizeof(ADS_OBJECT_COMPONENT_),
+        new_max * (DWORD)sizeof(ADS_OBJECT_COMPONENT_));
+    if (!arr) return E_OUTOFMEMORY_;
+    arr[idx].szComponent = alloc_ads_u16(key);
+    arr[idx].szValue = alloc_ads_u16(val);
+    pObjectInfo->ComponentArray = arr;
+    pObjectInfo->NumComponents = new_max;
+    pObjectInfo->MaxComponents = new_max;
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_PathName(CLexerObj_ *pLexer, ADS_OBJECTINFO_ *pObjectInfo)
+{
+    return tt_ADsObject(pLexer, pObjectInfo);
+}
+
+static WINAPI HRESULT tt_BuildADsPathFromLDAPPath2(BOOL bServerPresent, const WCHAR *szLDAPServer,
+                                                   const WCHAR *szNamespace, DWORD dwPort,
+                                                   const WCHAR *szLDAPDn, WCHAR **ppszADsPath)
+{
+    if (!ppszADsPath || !tt_mem_writable(ppszADsPath, sizeof(*ppszADsPath))) return E_POINTER_;
+    *ppszADsPath = nullptr;
+    std::u16string ns = u"LDAP";
+    if (szNamespace && read_wstr(szNamespace, ns, 128) && !ns.empty()) {
+        if (ns.back() == ':') ns.pop_back();
+    } else {
+        ns = u"LDAP";
+    }
+    std::u16string out = ns + u"://";
+    std::u16string srv;
+    if (bServerPresent && szLDAPServer && read_wstr(szLDAPServer, srv, 512) && !srv.empty()) {
+        out += srv;
+        bool is_gc = u16_ieq(ns, u"GC");
+        DWORD def_port = is_gc ? 3268u : 389u;
+        if (dwPort != 0 && dwPort != (DWORD)-1 && dwPort != def_port) {
+            char pbuf[32];
+            snprintf(pbuf, sizeof(pbuf), ":%u", (unsigned)dwPort);
+            out += ascii_to_u16(pbuf);
+        }
+        std::u16string dn;
+        if (szLDAPDn && read_wstr(szLDAPDn, dn, 16384) && !dn.empty()) {
+            out.push_back('/');
+            out += dn;
+        }
+    } else {
+        std::u16string dn;
+        if (szLDAPDn && read_wstr(szLDAPDn, dn, 16384) && !dn.empty()) out += dn;
+    }
+    *ppszADsPath = alloc_ads_u16(out);
+    return *ppszADsPath ? S_OK_ : E_OUTOFMEMORY_;
+}
+
+static WINAPI HRESULT tt_BuildADsPathFromLDAPPath(const WCHAR *szLDAPServer, const WCHAR *szLDAPDn,
+                                                  WCHAR **ppszADsPath)
+{
+    BOOL has_srv = (szLDAPServer != nullptr);
+    return tt_BuildADsPathFromLDAPPath2(has_srv, szLDAPServer, (const WCHAR *)u"LDAP", 389, szLDAPDn, ppszADsPath);
+}
+
+static WINAPI HRESULT tt_BuildLDAPPathFromADsPath2(const WCHAR *szADsPathName, WCHAR **ppszLDAPServer,
+                                                   WCHAR **ppszLDAPDn, DWORD *pdwPort)
+{
+    if (ppszLDAPServer && tt_mem_writable(ppszLDAPServer, sizeof(*ppszLDAPServer))) *ppszLDAPServer = nullptr;
+    if (ppszLDAPDn && tt_mem_writable(ppszLDAPDn, sizeof(*ppszLDAPDn))) *ppszLDAPDn = nullptr;
+    if (pdwPort && tt_mem_writable(pdwPort, sizeof(*pdwPort))) *pdwPort = 389;
+    std::u16string path;
+    if (!szADsPathName || !read_wstr(szADsPathName, path, 32768) || path.empty())
+        return E_ADS_BAD_PATHNAME_;
+    std::u16string prov, srv, dn;
+    DWORD port = 389;
+    if (!split_ads_path(path, prov, srv, port, dn)) return E_ADS_BAD_PATHNAME_;
+    if (ppszLDAPServer && tt_mem_writable(ppszLDAPServer, sizeof(*ppszLDAPServer)))
+        *ppszLDAPServer = srv.empty() ? nullptr : alloc_ads_u16(srv);
+    if (ppszLDAPDn && tt_mem_writable(ppszLDAPDn, sizeof(*ppszLDAPDn)))
+        *ppszLDAPDn = alloc_ads_u16(dn);
+    if (pdwPort && tt_mem_writable(pdwPort, sizeof(*pdwPort)))
+        *pdwPort = port;
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_BuildLDAPPathFromADsPath(const WCHAR *szADsPathName, WCHAR **ppszLDAPPathName)
+{
+    if (!ppszLDAPPathName || !tt_mem_writable(ppszLDAPPathName, sizeof(*ppszLDAPPathName))) return E_POINTER_;
+    *ppszLDAPPathName = nullptr;
+    WCHAR *srv = nullptr, *dn = nullptr;
+    DWORD port = 389;
+    HRESULT hr = tt_BuildLDAPPathFromADsPath2(szADsPathName, &srv, &dn, &port);
+    if (srv) tt_FreeADsStr(srv);
+    if (hr != S_OK_) {
+        if (dn) tt_FreeADsStr(dn);
+        return hr;
+    }
+    *ppszLDAPPathName = dn;
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_BuildADsPathFromParent(const WCHAR *szParent, const WCHAR *szName, WCHAR **ppszADsPath)
+{
+    if (!ppszADsPath || !tt_mem_writable(ppszADsPath, sizeof(*ppszADsPath))) return E_POINTER_;
+    *ppszADsPath = nullptr;
+    std::u16string parent, name;
+    if (!szParent || !read_wstr(szParent, parent, 16384) ||
+        !szName || !read_wstr(szName, name, 4096) || parent.empty() || name.empty())
+        return E_ADS_BAD_PATHNAME_;
+
+    std::u16string prov, srv, dn;
+    DWORD port = 389;
+    if (!split_ads_path(parent, prov, srv, port, dn)) return E_ADS_BAD_PATHNAME_;
+    std::u16string full_dn = dn.empty() ? name : (name + u"," + dn);
+    std::vector<WCHAR> w_srv(srv.size() + 1, 0), w_prov(prov.size() + 1, 0), w_dn(full_dn.size() + 1, 0);
+    if (!srv.empty()) memcpy(w_srv.data(), srv.data(), srv.size() * sizeof(WCHAR));
+    memcpy(w_prov.data(), prov.data(), prov.size() * sizeof(WCHAR));
+    memcpy(w_dn.data(), full_dn.data(), full_dn.size() * sizeof(WCHAR));
+    return tt_BuildADsPathFromLDAPPath2(!srv.empty(), srv.empty() ? nullptr : w_srv.data(),
+                                        w_prov.data(), port, w_dn.data(), ppszADsPath);
+}
+
+static WINAPI HRESULT tt_BuildADsParentPath(const WCHAR *szBuffer, WCHAR **ppszParent, WCHAR **ppszCommonName)
+{
+    if (ppszParent && tt_mem_writable(ppszParent, sizeof(*ppszParent))) *ppszParent = nullptr;
+    if (ppszCommonName && tt_mem_writable(ppszCommonName, sizeof(*ppszCommonName))) *ppszCommonName = nullptr;
+    std::u16string path;
+    if (!szBuffer || !read_wstr(szBuffer, path, 32768) || path.empty()) return E_ADS_BAD_PATHNAME_;
+    std::u16string prov, srv, dn;
+    DWORD port = 389;
+    if (!split_ads_path(path, prov, srv, port, dn)) return E_ADS_BAD_PATHNAME_;
+
+    std::vector<std::pair<std::u16string, std::u16string>> comps;
+    parse_dn_components(dn, comps);
+    if (comps.empty()) return E_ADS_BAD_PATHNAME_;
+
+    std::u16string cn = comps[0].second.empty() ? comps[0].first : (comps[0].first + u"=" + comps[0].second);
+    std::u16string parent_dn;
+    for (size_t i = 1; i < comps.size(); i++) {
+        if (!parent_dn.empty()) parent_dn.push_back(',');
+        parent_dn += comps[i].first;
+        if (!comps[i].second.empty()) { parent_dn.push_back('='); parent_dn += comps[i].second; }
+    }
+    if (ppszCommonName && tt_mem_writable(ppszCommonName, sizeof(*ppszCommonName)))
+        *ppszCommonName = alloc_ads_u16(cn);
+    if (ppszParent && tt_mem_writable(ppszParent, sizeof(*ppszParent))) {
+        std::vector<WCHAR> w_srv(srv.size() + 1, 0), w_prov(prov.size() + 1, 0), w_dn(parent_dn.size() + 1, 0);
+        if (!srv.empty()) memcpy(w_srv.data(), srv.data(), srv.size() * sizeof(WCHAR));
+        memcpy(w_prov.data(), prov.data(), prov.size() * sizeof(WCHAR));
+        if (!parent_dn.empty()) memcpy(w_dn.data(), parent_dn.data(), parent_dn.size() * sizeof(WCHAR));
+        return tt_BuildADsPathFromLDAPPath2(!srv.empty(), srv.empty() ? nullptr : w_srv.data(),
+                                            w_prov.data(), port, w_dn.data(), ppszParent);
+    }
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_BuildADsParentPathFromObjectInfo2(ADS_OBJECTINFO_ *pObjectInfo,
+                                                           WCHAR **ppszParent,
+                                                           WCHAR **ppszCommonName)
+{
+    if (!pObjectInfo || !tt_mem_readable(pObjectInfo, sizeof(ADS_OBJECTINFO_))) return E_POINTER_;
+    if (ppszParent && tt_mem_writable(ppszParent, sizeof(*ppszParent))) *ppszParent = nullptr;
+    if (ppszCommonName && tt_mem_writable(ppszCommonName, sizeof(*ppszCommonName))) *ppszCommonName = nullptr;
+    if (pObjectInfo->NumComponents == 0 || !pObjectInfo->ComponentArray) return E_ADS_BAD_PATHNAME_;
+
+    std::u16string prov = u"LDAP", srv, cn, parent_dn;
+    if (pObjectInfo->ProviderName) read_wstr(pObjectInfo->ProviderName, prov, 128);
+    if (pObjectInfo->TreeName) read_wstr(pObjectInfo->TreeName, srv, 512);
+
+    std::u16string k0, v0;
+    if (pObjectInfo->ComponentArray[0].szComponent) read_wstr(pObjectInfo->ComponentArray[0].szComponent, k0, 512);
+    if (pObjectInfo->ComponentArray[0].szValue) read_wstr(pObjectInfo->ComponentArray[0].szValue, v0, 512);
+    cn = v0.empty() ? k0 : (k0 + u"=" + v0);
+
+    for (DWORD i = 1; i < pObjectInfo->NumComponents; i++) {
+        std::u16string ki, vi;
+        if (pObjectInfo->ComponentArray[i].szComponent) read_wstr(pObjectInfo->ComponentArray[i].szComponent, ki, 512);
+        if (pObjectInfo->ComponentArray[i].szValue) read_wstr(pObjectInfo->ComponentArray[i].szValue, vi, 512);
+        if (!parent_dn.empty()) parent_dn.push_back(',');
+        parent_dn += ki;
+        if (!vi.empty()) { parent_dn.push_back('='); parent_dn += vi; }
+    }
+    if (ppszCommonName && tt_mem_writable(ppszCommonName, sizeof(*ppszCommonName)))
+        *ppszCommonName = alloc_ads_u16(cn);
+    if (ppszParent && tt_mem_writable(ppszParent, sizeof(*ppszParent))) {
+        std::vector<WCHAR> w_srv(srv.size() + 1, 0), w_prov(prov.size() + 1, 0), w_dn(parent_dn.size() + 1, 0);
+        if (!srv.empty()) memcpy(w_srv.data(), srv.data(), srv.size() * sizeof(WCHAR));
+        memcpy(w_prov.data(), prov.data(), prov.size() * sizeof(WCHAR));
+        if (!parent_dn.empty()) memcpy(w_dn.data(), parent_dn.data(), parent_dn.size() * sizeof(WCHAR));
+        return tt_BuildADsPathFromLDAPPath2(!srv.empty(), srv.empty() ? nullptr : w_srv.data(),
+                                            w_prov.data(), pObjectInfo->PortNumber, w_dn.data(), ppszParent);
+    }
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_BuildADsParentPathFromObjectInfo(ADS_OBJECTINFO_ *pObjectInfo,
+                                                          WCHAR *szParent, DWORD dwParentLen,
+                                                          WCHAR *szCommonName, DWORD dwCommonLen)
+{
+    WCHAR *p = nullptr, *c = nullptr;
+    HRESULT hr = tt_BuildADsParentPathFromObjectInfo2(pObjectInfo, &p, &c);
+    if (hr != S_OK_) return hr;
+    if (szParent && dwParentLen && p) {
+        std::u16string ps;
+        read_wstr(p, ps, 16384);
+        size_t n = std::min<size_t>(ps.size(), dwParentLen - 1);
+        if (tt_mem_writable(szParent, (n + 1) * sizeof(WCHAR))) {
+            memcpy(szParent, ps.data(), n * sizeof(WCHAR));
+            szParent[n] = 0;
+        }
+    }
+    if (szCommonName && dwCommonLen && c) {
+        std::u16string cs;
+        read_wstr(c, cs, 4096);
+        size_t n = std::min<size_t>(cs.size(), dwCommonLen - 1);
+        if (tt_mem_writable(szCommonName, (n + 1) * sizeof(WCHAR))) {
+            memcpy(szCommonName, cs.data(), n * sizeof(WCHAR));
+            szCommonName[n] = 0;
+        }
+    }
+    if (p) tt_FreeADsStr(p);
+    if (c) tt_FreeADsStr(c);
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_ChangeSeparator(WCHAR *szDN)
+{
+    if (!szDN || !tt_mem_writable(szDN, sizeof(WCHAR))) return E_INVALIDARG_;
+    std::u16string s;
+    if (!read_wstr(szDN, s, 32768)) return E_INVALIDARG_;
+    bool in_escape = false;
+    for (size_t i = 0; i < s.size(); i++) {
+        if (in_escape) { in_escape = false; continue; }
+        if (s[i] == '\\') { in_escape = true; continue; }
+        if (s[i] == ',') s[i] = '/';
+        else if (s[i] == '/') s[i] = ',';
+    }
+    if (!tt_mem_writable(szDN, (s.size() + 1) * sizeof(WCHAR))) return E_POINTER_;
+    memcpy(szDN, s.data(), s.size() * sizeof(WCHAR));
+    szDN[s.size()] = 0;
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_GetDisplayName(const WCHAR *szName, WCHAR **ppszDisplayName)
+{
+    if (!ppszDisplayName || !tt_mem_writable(ppszDisplayName, sizeof(*ppszDisplayName))) return E_POINTER_;
+    *ppszDisplayName = nullptr;
+    std::u16string in;
+    if (!szName || !read_wstr(szName, in, 16384)) return E_INVALIDARG_;
+    std::u16string out;
+    out.reserve(in.size());
+    for (size_t i = 0; i < in.size(); i++) {
+        if (in[i] == '\\' && i + 1 < in.size()) {
+            out.push_back(in[++i]);
+        } else {
+            out.push_back(in[i]);
+        }
+    }
+    *ppszDisplayName = alloc_ads_u16(out);
+    return *ppszDisplayName ? S_OK_ : E_OUTOFMEMORY_;
+}
+
+static WINAPI HRESULT tt_GetServerAndPort(const WCHAR *szServerAndPort, WCHAR **ppszServer, DWORD *pdwPort)
+{
+    if (ppszServer && tt_mem_writable(ppszServer, sizeof(*ppszServer))) *ppszServer = nullptr;
+    if (pdwPort && tt_mem_writable(pdwPort, sizeof(*pdwPort))) *pdwPort = (DWORD)-1;
+    std::u16string s;
+    if (!szServerAndPort || !read_wstr(szServerAndPort, s, 1024) || s.empty()) return E_INVALIDARG_;
+    size_t col = s.rfind(u':');
+    std::u16string srv = s;
+    DWORD port = (DWORD)-1;
+    if (col != std::u16string::npos && s.find(u']') == std::u16string::npos) {
+        srv = s.substr(0, col);
+        std::string ps = u16_to_ascii(s.substr(col + 1));
+        if (!ps.empty()) {
+            char *endp = nullptr;
+            unsigned long v = strtoul(ps.c_str(), &endp, 10);
+            if (endp && *endp == 0 && v <= 65535) port = (DWORD)v;
+        }
+    }
+    if (ppszServer && tt_mem_writable(ppszServer, sizeof(*ppszServer)))
+        *ppszServer = alloc_ads_u16(srv);
+    if (pdwPort && tt_mem_writable(pdwPort, sizeof(*pdwPort)))
+        *pdwPort = port;
+    return S_OK_;
+}
+
+static WINAPI BOOL tt_IsGCNamespace(const WCHAR *szADsPath)
+{
+    std::u16string s;
+    if (!szADsPath || !read_wstr(szADsPath, s, 1024)) return FALSE;
+    return u16_istarts(s, u"GC:") ? TRUE : FALSE;
+}
+
+/* ==================================================================
+ * 4. ADs <-> LDAP Syntax Mapping & Type Conversion (18 exports)
+ * ================================================================== */
+
+static WINAPI DWORD tt_MapADSTypeToLDAPType(DWORD dwAdsType)
+{
+    switch (dwAdsType) {
+    case ADSTYPE_DN_STRING_:              return LDAPTYPE_DN_;
+    case ADSTYPE_CASE_EXACT_STRING_:      return LDAPTYPE_CASEEXACTSTRING_;
+    case ADSTYPE_CASE_IGNORE_STRING_:     return LDAPTYPE_CASEIGNORESTRING_;
+    case ADSTYPE_PRINTABLE_STRING_:       return LDAPTYPE_PRINTABLESTRING_;
+    case ADSTYPE_NUMERIC_STRING_:         return LDAPTYPE_NUMERICSTRING_;
+    case ADSTYPE_BOOLEAN_:                return LDAPTYPE_BOOLEAN_;
+    case ADSTYPE_INTEGER_:                return LDAPTYPE_INTEGER_;
+    case ADSTYPE_OCTET_STRING_:           return LDAPTYPE_OCTETSTRING_;
+    case ADSTYPE_UTC_TIME_:               return LDAPTYPE_UTCTIME_;
+    case ADSTYPE_LARGE_INTEGER_:          return LDAPTYPE_INTEGER8_;
+    case ADSTYPE_OBJECT_CLASS_:           return LDAPTYPE_OID_;
+    case ADSTYPE_NT_SECURITY_DESCRIPTOR_: return LDAPTYPE_SECURITY_DESCRIPTOR_;
+    case ADSTYPE_DN_WITH_BINARY_:         return LDAPTYPE_DNWITHBINARY_;
+    case ADSTYPE_DN_WITH_STRING_:         return LDAPTYPE_DNWITHSTRING_;
+    default:                              return LDAPTYPE_CASEIGNORESTRING_;
+    }
+}
+
+static WINAPI DWORD tt_MapLDAPTypeToADSType(DWORD dwLdapType)
+{
+    switch (dwLdapType) {
+    case LDAPTYPE_DN_:                  return ADSTYPE_DN_STRING_;
+    case LDAPTYPE_CASEEXACTSTRING_:     return ADSTYPE_CASE_EXACT_STRING_;
+    case LDAPTYPE_CASEIGNORESTRING_:    return ADSTYPE_CASE_IGNORE_STRING_;
+    case LDAPTYPE_PRINTABLESTRING_:     return ADSTYPE_PRINTABLE_STRING_;
+    case LDAPTYPE_NUMERICSTRING_:       return ADSTYPE_NUMERIC_STRING_;
+    case LDAPTYPE_BOOLEAN_:             return ADSTYPE_BOOLEAN_;
+    case LDAPTYPE_INTEGER_:             return ADSTYPE_INTEGER_;
+    case LDAPTYPE_OCTETSTRING_:         return ADSTYPE_OCTET_STRING_;
+    case LDAPTYPE_UTCTIME_:
+    case LDAPTYPE_GENERALIZEDTIME_:     return ADSTYPE_UTC_TIME_;
+    case LDAPTYPE_INTEGER8_:            return ADSTYPE_LARGE_INTEGER_;
+    case LDAPTYPE_OID_:                 return ADSTYPE_OBJECT_CLASS_;
+    case LDAPTYPE_SECURITY_DESCRIPTOR_: return ADSTYPE_NT_SECURITY_DESCRIPTOR_;
+    case LDAPTYPE_DNWITHBINARY_:        return ADSTYPE_DN_WITH_BINARY_;
+    case LDAPTYPE_DNWITHSTRING_:        return ADSTYPE_DN_WITH_STRING_;
+    default:                            return ADSTYPE_CASE_IGNORE_STRING_;
+    }
+}
+
+static const char16_t *ldap_type_name_u16(DWORD id)
+{
+    switch (id) {
+    case LDAPTYPE_DN_:                  return u"DN";
+    case LDAPTYPE_CASEEXACTSTRING_:     return u"CaseExactString";
+    case LDAPTYPE_CASEIGNORESTRING_:    return u"CaseIgnoreString";
+    case LDAPTYPE_PRINTABLESTRING_:     return u"PrintableString";
+    case LDAPTYPE_NUMERICSTRING_:       return u"NumericString";
+    case LDAPTYPE_BOOLEAN_:             return u"Boolean";
+    case LDAPTYPE_INTEGER_:             return u"Integer";
+    case LDAPTYPE_OCTETSTRING_:         return u"OctetString";
+    case LDAPTYPE_UTCTIME_:             return u"UTCTime";
+    case LDAPTYPE_INTEGER8_:            return u"INTEGER8";
+    case LDAPTYPE_GENERALIZEDTIME_:     return u"GeneralizedTime";
+    case LDAPTYPE_OID_:                 return u"OID";
+    case LDAPTYPE_SECURITY_DESCRIPTOR_: return u"NTSecurityDescriptor";
+    case LDAPTYPE_DNWITHBINARY_:        return u"DNWithBinary";
+    case LDAPTYPE_DNWITHSTRING_:        return u"DNWithString";
+    default:                            return u"DirectoryString";
+    }
+}
+
+static WINAPI HRESULT tt_GetLDAPTypeName(DWORD dwSyntaxId, WCHAR **ppszTypeName)
+{
+    if (!ppszTypeName || !tt_mem_writable(ppszTypeName, sizeof(*ppszTypeName))) return E_POINTER_;
+    *ppszTypeName = alloc_ads_u16(ldap_type_name_u16(dwSyntaxId));
+    return *ppszTypeName ? S_OK_ : E_OUTOFMEMORY_;
+}
+
+static DWORD syntax_for_attr_name(const std::u16string &attr)
+{
+    std::u16string lo = u16_lower(attr);
+    if (lo == u"distinguishedname" || lo == u"member" || lo == u"memberof" ||
+        lo == u"manager" || lo == u"objectcategory" || lo == u"defaultnamingcontext" ||
+        lo == u"schemanamingcontext" || lo == u"configurationnamingcontext" ||
+        lo == u"subschemasubentry")
+        return LDAPTYPE_DN_;
+    if (lo == u"objectsid" || lo == u"objectguid" || lo == u"usercertificate" ||
+        lo == u"thumbnailphoto" || lo == u"jpegphoto")
+        return LDAPTYPE_OCTETSTRING_;
+    if (lo == u"ntsecuritydescriptor") return LDAPTYPE_SECURITY_DESCRIPTOR_;
+    if (lo == u"whencreated" || lo == u"whenchanged") return LDAPTYPE_GENERALIZEDTIME_;
+    if (lo == u"useraccountcontrol" || lo == u"primarygroupid" || lo == u"grouptype" ||
+        lo == u"instancetype" || lo == u"samaccounttype" || lo == u"systemflags")
+        return LDAPTYPE_INTEGER_;
+    if (lo == u"usncreated" || lo == u"usnchanged" || lo == u"lastlogon" ||
+        lo == u"pwdlastset" || lo == u"accountexpires" || lo == u"maxpwdage")
+        return LDAPTYPE_INTEGER8_;
+    if (lo == u"isdeleted" || lo == u"issinglevalued" || lo == u"iscriticalsystemobject")
+        return LDAPTYPE_BOOLEAN_;
+    if (lo == u"objectclass" || lo == u"governsid" || lo == u"attributeid")
+        return LDAPTYPE_OID_;
+    if (lo == u"wellknownobjects") return LDAPTYPE_DNWITHBINARY_;
+    return LDAPTYPE_CASEIGNORESTRING_;
+}
+
+static WINAPI DWORD tt_LdapGetSyntaxIdOfAttribute(const WCHAR *szAttrName)
+{
+    std::u16string s;
+    if (!szAttrName || !read_wstr(szAttrName, s, 512)) return LDAPTYPE_UNKNOWN_;
+    return syntax_for_attr_name(s);
+}
+
+static WINAPI HRESULT tt_GetSyntaxOfAttribute(const WCHAR *szAttrName, DWORD *pdwSyntaxId)
+{
+    if (!pdwSyntaxId || !tt_mem_writable(pdwSyntaxId, sizeof(*pdwSyntaxId))) return E_POINTER_;
+    std::u16string s;
+    if (!szAttrName || !read_wstr(szAttrName, s, 512) || s.empty()) {
+        *pdwSyntaxId = LDAPTYPE_UNKNOWN_;
+        return E_INVALIDARG_;
+    }
+    *pdwSyntaxId = syntax_for_attr_name(s);
+    return S_OK_;
+}
+
+static int hex_val(char16_t c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static WINAPI HRESULT tt_LdapTypeBinaryToString(const BYTE *pbData, DWORD dwLen, WCHAR **ppszOut)
+{
+    if (!ppszOut || !tt_mem_writable(ppszOut, sizeof(*ppszOut))) return E_POINTER_;
+    *ppszOut = nullptr;
+    if (dwLen > 16u * 1024u * 1024u) return E_OUTOFMEMORY_;
+    if (dwLen && (!pbData || !tt_mem_readable(pbData, dwLen))) return E_INVALIDARG_;
+    static const char hex[] = "0123456789ABCDEF";
+    std::u16string out;
+    out.reserve((size_t)dwLen * 2u);
+    for (DWORD i = 0; i < dwLen; i++) {
+        out.push_back((char16_t)hex[pbData[i] >> 4]);
+        out.push_back((char16_t)hex[pbData[i] & 0xF]);
+    }
+    *ppszOut = alloc_ads_u16(out);
+    return *ppszOut ? S_OK_ : E_OUTOFMEMORY_;
+}
+
+static WINAPI HRESULT tt_AdsTypeToLdapTypeCopyTime(const ADSVALUE_ *pAdsSrc, LDAPOBJECT_ *pLdapDest, BOOL fGeneralized)
+{
+    if (!pAdsSrc || !pLdapDest ||
+        !tt_mem_readable(pAdsSrc, sizeof(ADSVALUE_)) ||
+        !tt_mem_writable(pLdapDest, sizeof(LDAPOBJECT_)))
+        return E_POINTER_;
+    const auto &st = pAdsSrc->UTCTime;
+    char buf[32];
+    if (fGeneralized) {
+        snprintf(buf, sizeof(buf), "%04u%02u%02u%02u%02u%02u.0Z",
+                 (unsigned)st.wYear, (unsigned)st.wMonth, (unsigned)st.wDay,
+                 (unsigned)st.wHour, (unsigned)st.wMinute, (unsigned)st.wSecond);
+    } else {
+        snprintf(buf, sizeof(buf), "%02u%02u%02u%02u%02u%02uZ",
+                 (unsigned)(st.wYear % 100), (unsigned)st.wMonth, (unsigned)st.wDay,
+                 (unsigned)st.wHour, (unsigned)st.wMinute, (unsigned)st.wSecond);
+    }
+    pLdapDest->strVal = alloc_ads_u16(ascii_to_u16(buf));
+    return pLdapDest->strVal ? S_OK_ : E_OUTOFMEMORY_;
+}
+
+static WINAPI HRESULT tt_AdsTypeToLdapTypeCopyGeneralizedTime(const ADSVALUE_ *pAdsSrc, LDAPOBJECT_ *pLdapDest, DWORD *pdwStatus)
+{
+    HRESULT hr = tt_AdsTypeToLdapTypeCopyTime(pAdsSrc, pLdapDest, TRUE);
+    if (pdwStatus && tt_mem_writable(pdwStatus, sizeof(DWORD))) *pdwStatus = (hr == S_OK_) ? 1u : 0u;
+    return hr;
+}
+
+static WINAPI HRESULT tt_AdsTypeToLdapTypeCopyDNWithBinary(const ADSVALUE_ *pAdsSrc, LDAPOBJECT_ *pLdapDest, DWORD *pdwStatus)
+{
+    if (!pAdsSrc || !pLdapDest ||
+        !tt_mem_readable(pAdsSrc, sizeof(ADSVALUE_)) ||
+        !tt_mem_writable(pLdapDest, sizeof(LDAPOBJECT_)))
+        return E_POINTER_;
+    const auto *dwb = pAdsSrc->pDNWithBinary;
+    if (!dwb || !tt_mem_readable(dwb, sizeof(ADS_DN_WITH_BINARY_))) return E_INVALIDARG_;
+    std::u16string dn;
+    if (dwb->pszDNString) read_wstr(dwb->pszDNString, dn, 16384);
+    WCHAR *hex_w = nullptr;
+    HRESULT hr = tt_LdapTypeBinaryToString(dwb->lpBinaryValue, dwb->dwLength, &hex_w);
+    if (hr != S_OK_) return hr;
+    std::u16string hex_u;
+    read_wstr(hex_w, hex_u, 65536);
+    tt_FreeADsStr(hex_w);
+    char hdr[32];
+    snprintf(hdr, sizeof(hdr), "B:%u:", (unsigned)(dwb->dwLength * 2));
+    std::u16string full = ascii_to_u16(hdr) + hex_u + u":" + dn;
+    pLdapDest->strVal = alloc_ads_u16(full);
+    if (pdwStatus && tt_mem_writable(pdwStatus, sizeof(DWORD))) *pdwStatus = pLdapDest->strVal ? 1u : 0u;
+    return pLdapDest->strVal ? S_OK_ : E_OUTOFMEMORY_;
+}
+
+static WINAPI HRESULT tt_AdsTypeToLdapTypeCopyDNWithString(const ADSVALUE_ *pAdsSrc, LDAPOBJECT_ *pLdapDest, DWORD *pdwStatus)
+{
+    if (!pAdsSrc || !pLdapDest ||
+        !tt_mem_readable(pAdsSrc, sizeof(ADSVALUE_)) ||
+        !tt_mem_writable(pLdapDest, sizeof(LDAPOBJECT_)))
+        return E_POINTER_;
+    const auto *dws = pAdsSrc->pDNWithString;
+    if (!dws || !tt_mem_readable(dws, sizeof(ADS_DN_WITH_STRING_))) return E_INVALIDARG_;
+    std::u16string sv, dn;
+    if (dws->pszStringValue) read_wstr(dws->pszStringValue, sv, 16384);
+    if (dws->pszDNString) read_wstr(dws->pszDNString, dn, 16384);
+    char hdr[32];
+    snprintf(hdr, sizeof(hdr), "S:%u:", (unsigned)sv.size());
+    std::u16string full = ascii_to_u16(hdr) + sv + u":" + dn;
+    pLdapDest->strVal = alloc_ads_u16(full);
+    if (pdwStatus && tt_mem_writable(pdwStatus, sizeof(DWORD))) *pdwStatus = pLdapDest->strVal ? 1u : 0u;
+    return pLdapDest->strVal ? S_OK_ : E_OUTOFMEMORY_;
+}
+
+static WINAPI void tt_LdapTypeFreeLdapObjects(LDAPOBJECTARRAY_ *pLdapObjects)
+{
+    if (!pLdapObjects || !tt_mem_writable(pLdapObjects, sizeof(LDAPOBJECTARRAY_))) return;
+    if (pLdapObjects->pLdapObjects) {
+        for (DWORD i = 0; i < pLdapObjects->dwCount; i++) {
+            if (pLdapObjects->fIsString) {
+                if (pLdapObjects->pLdapObjects[i].strVal)
+                    tt_FreeADsStr(pLdapObjects->pLdapObjects[i].strVal);
+            } else {
+                if (pLdapObjects->pLdapObjects[i].bvVal.bv_val)
+                    tt_FreeADsMem(pLdapObjects->pLdapObjects[i].bvVal.bv_val);
+            }
+        }
+        tt_FreeADsMem(pLdapObjects->pLdapObjects);
+    }
+    pLdapObjects->pLdapObjects = nullptr;
+    pLdapObjects->dwCount = 0;
+}
+
+static WINAPI void tt_LdapTypeFreeLdapModObject(LDAPMODW_ *pMod)
+{
+    if (!pMod || !tt_mem_readable(pMod, sizeof(LDAPMODW_))) return;
+    if (pMod->mod_type) tt_FreeADsStr(pMod->mod_type);
+    if (pMod->mod_op & 0x80u /* LDAP_MOD_BVALUES */) {
+        if (pMod->mod_vals.modv_bvals) {
+            for (size_t i = 0; pMod->mod_vals.modv_bvals[i]; i++) {
+                if (pMod->mod_vals.modv_bvals[i]->bv_val)
+                    tt_FreeADsMem(pMod->mod_vals.modv_bvals[i]->bv_val);
+                tt_FreeADsMem(pMod->mod_vals.modv_bvals[i]);
+            }
+            tt_FreeADsMem(pMod->mod_vals.modv_bvals);
+        }
+    } else if (pMod->mod_vals.modv_strvals) {
+        for (size_t i = 0; pMod->mod_vals.modv_strvals[i]; i++)
+            tt_FreeADsStr(pMod->mod_vals.modv_strvals[i]);
+        tt_FreeADsMem(pMod->mod_vals.modv_strvals);
+    }
+    tt_FreeADsMem(pMod);
+}
+
+static WINAPI void tt_LdapTypeFreeLdapModList(LDAPMODW_ **ppModList)
+{
+    if (!ppModList || !tt_mem_readable(ppModList, sizeof(void *))) return;
+    for (size_t i = 0; tt_mem_readable(ppModList + i, sizeof(void *)) && ppModList[i]; i++)
+        tt_LdapTypeFreeLdapModObject(ppModList[i]);
+    tt_FreeADsMem(ppModList);
+}
+
+static WINAPI HRESULT tt_AdsTypeToLdapTypeCopyConstruct(const ADSVALUE_ *pAdsSrc, DWORD dwNumObjects,
+                                                        LDAPOBJECTARRAY_ *pLdapDest, DWORD *pdwSyntaxId,
+                                                        BOOL fGenTime)
+{
+    if (!pLdapDest || !tt_mem_writable(pLdapDest, sizeof(LDAPOBJECTARRAY_))) return E_POINTER_;
+    memset(pLdapDest, 0, sizeof(LDAPOBJECTARRAY_));
+    if (!pAdsSrc || dwNumObjects == 0) return E_INVALIDARG_;
+    if (dwNumObjects > 65536u) return E_OUTOFMEMORY_;
+    size_t src_bytes = (size_t)dwNumObjects * sizeof(ADSVALUE_);
+    size_t dst_bytes = (size_t)dwNumObjects * sizeof(LDAPOBJECT_);
+    if (!tt_mem_readable(pAdsSrc, src_bytes)) return E_POINTER_;
+
+    DWORD ads_type = pAdsSrc[0].dwType;
+    DWORD syn = tt_MapADSTypeToLDAPType(ads_type);
+    if (pdwSyntaxId && tt_mem_writable(pdwSyntaxId, sizeof(DWORD))) *pdwSyntaxId = syn;
+
+    bool is_bin = (ads_type == ADSTYPE_OCTET_STRING_ || ads_type == ADSTYPE_PROV_SPECIFIC_ ||
+                   ads_type == ADSTYPE_NT_SECURITY_DESCRIPTOR_);
+    pLdapDest->fIsString = is_bin ? FALSE : TRUE;
+    pLdapDest->pLdapObjects = (LDAPOBJECT_ *)tt_AllocADsMem((DWORD)dst_bytes);
+    if (!pLdapDest->pLdapObjects) return E_OUTOFMEMORY_;
+    pLdapDest->dwCount = dwNumObjects;
+
+    for (DWORD i = 0; i < dwNumObjects; i++) {
+        const ADSVALUE_ &v = pAdsSrc[i];
+        LDAPOBJECT_ &dst = pLdapDest->pLdapObjects[i];
+        HRESULT hr = S_OK_;
+        if (is_bin) {
+            DWORD len = v.OctetString.dwLength;
+            if (len > 16u * 1024u * 1024u) { tt_LdapTypeFreeLdapObjects(pLdapDest); return E_OUTOFMEMORY_; }
+            dst.bvVal.bv_len = len;
+            dst.bvVal.bv_val = (char *)tt_AllocADsMem(len ? len : 1);
+            if (!dst.bvVal.bv_val) { tt_LdapTypeFreeLdapObjects(pLdapDest); return E_OUTOFMEMORY_; }
+            if (len && v.OctetString.lpValue && tt_mem_readable(v.OctetString.lpValue, len))
+                memcpy(dst.bvVal.bv_val, v.OctetString.lpValue, len);
+        } else {
+            switch (v.dwType) {
+            case ADSTYPE_DN_STRING_:
+            case ADSTYPE_CASE_EXACT_STRING_:
+            case ADSTYPE_CASE_IGNORE_STRING_:
+            case ADSTYPE_PRINTABLE_STRING_:
+            case ADSTYPE_NUMERIC_STRING_:
+            case ADSTYPE_OBJECT_CLASS_:
+                dst.strVal = v.DNString ? tt_AllocADsStr(v.DNString) : alloc_ads_u16(u"");
+                break;
+            case ADSTYPE_BOOLEAN_:
+                dst.strVal = alloc_ads_u16(v.Boolean ? u"TRUE" : u"FALSE");
+                break;
+            case ADSTYPE_INTEGER_: {
+                char buf[32];
+                snprintf(buf, sizeof(buf), "%ld", (long)v.Integer);
+                dst.strVal = alloc_ads_u16(ascii_to_u16(buf));
+                break;
+            }
+            case ADSTYPE_LARGE_INTEGER_: {
+                char buf[48];
+                snprintf(buf, sizeof(buf), "%lld", (long long)v.LargeInteger);
+                dst.strVal = alloc_ads_u16(ascii_to_u16(buf));
+                break;
+            }
+            case ADSTYPE_UTC_TIME_:
+                hr = tt_AdsTypeToLdapTypeCopyTime(&v, &dst, fGenTime);
+                break;
+            case ADSTYPE_DN_WITH_BINARY_:
+                hr = tt_AdsTypeToLdapTypeCopyDNWithBinary(&v, &dst, nullptr);
+                break;
+            case ADSTYPE_DN_WITH_STRING_:
+                hr = tt_AdsTypeToLdapTypeCopyDNWithString(&v, &dst, nullptr);
+                break;
+            default:
+                hr = E_ADS_CANT_CONVERT_DATATYPE_;
+                break;
+            }
+            if (hr != S_OK_ || !dst.strVal) {
+                tt_LdapTypeFreeLdapObjects(pLdapDest);
+                return hr != S_OK_ ? hr : E_OUTOFMEMORY_;
+            }
+        }
+    }
+    return S_OK_;
+}
+
+static bool parse_time_digits(const std::string &s, size_t off, size_t len, WORD &out)
+{
+    if (off + len > s.size()) return false;
+    unsigned v = 0;
+    for (size_t i = 0; i < len; i++) {
+        char c = s[off + i];
+        if (c < '0' || c > '9') return false;
+        v = v * 10u + (unsigned)(c - '0');
+    }
+    out = (WORD)v;
+    return true;
+}
+
+static WINAPI HRESULT tt_LdapTypeToAdsTypeGeneralizedTime(const LDAPOBJECT_ *pLdapSrc, ADSVALUE_ *pAdsDest)
+{
+    if (!pLdapSrc || !pAdsDest ||
+        !tt_mem_readable(pLdapSrc, sizeof(LDAPOBJECT_)) ||
+        !tt_mem_writable(pAdsDest, sizeof(ADSVALUE_)))
+        return E_POINTER_;
+    std::u16string ws;
+    if (!pLdapSrc->strVal || !read_wstr(pLdapSrc->strVal, ws, 64)) return E_ADS_CANT_CONVERT_DATATYPE_;
+    std::string s = u16_to_ascii(ws);
+    ADS_SYSTEMTIME_ st{};
+    if (!parse_time_digits(s, 0, 4, st.wYear) ||
+        !parse_time_digits(s, 4, 2, st.wMonth) ||
+        !parse_time_digits(s, 6, 2, st.wDay) ||
+        !parse_time_digits(s, 8, 2, st.wHour) ||
+        !parse_time_digits(s, 10, 2, st.wMinute))
+        return E_ADS_CANT_CONVERT_DATATYPE_;
+    if (s.size() >= 14 && s[12] >= '0' && s[12] <= '9') parse_time_digits(s, 12, 2, st.wSecond);
+    pAdsDest->dwType = ADSTYPE_UTC_TIME_;
+    pAdsDest->UTCTime = st;
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_LdapTypeToAdsTypeUTCTime(const LDAPOBJECT_ *pLdapSrc, ADSVALUE_ *pAdsDest)
+{
+    if (!pLdapSrc || !pAdsDest ||
+        !tt_mem_readable(pLdapSrc, sizeof(LDAPOBJECT_)) ||
+        !tt_mem_writable(pAdsDest, sizeof(ADSVALUE_)))
+        return E_POINTER_;
+    std::u16string ws;
+    if (!pLdapSrc->strVal || !read_wstr(pLdapSrc->strVal, ws, 64)) return E_ADS_CANT_CONVERT_DATATYPE_;
+    std::string s = u16_to_ascii(ws);
+    ADS_SYSTEMTIME_ st{};
+    WORD yy = 0;
+    if (!parse_time_digits(s, 0, 2, yy) ||
+        !parse_time_digits(s, 2, 2, st.wMonth) ||
+        !parse_time_digits(s, 4, 2, st.wDay) ||
+        !parse_time_digits(s, 6, 2, st.wHour) ||
+        !parse_time_digits(s, 8, 2, st.wMinute))
+        return E_ADS_CANT_CONVERT_DATATYPE_;
+    st.wYear = (WORD)((yy >= 50) ? (1900 + yy) : (2000 + yy));
+    if (s.size() >= 12 && s[10] >= '0' && s[10] <= '9') parse_time_digits(s, 10, 2, st.wSecond);
+    pAdsDest->dwType = ADSTYPE_UTC_TIME_;
+    pAdsDest->UTCTime = st;
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_LdapTypeToAdsTypeDNWithBinary(const LDAPOBJECT_ *pLdapSrc, ADSVALUE_ *pAdsDest)
+{
+    if (!pLdapSrc || !pAdsDest ||
+        !tt_mem_readable(pLdapSrc, sizeof(LDAPOBJECT_)) ||
+        !tt_mem_writable(pAdsDest, sizeof(ADSVALUE_)))
+        return E_POINTER_;
+    std::u16string s;
+    if (!pLdapSrc->strVal || !read_wstr(pLdapSrc->strVal, s, 65536)) return E_ADS_CANT_CONVERT_DATATYPE_;
+    if (s.size() < 5 || (s[0] != 'B' && s[0] != 'b') || s[1] != ':') return E_ADS_CANT_CONVERT_DATATYPE_;
+    size_t c2 = s.find(u':', 2);
+    if (c2 == std::u16string::npos) return E_ADS_CANT_CONVERT_DATATYPE_;
+    unsigned long hexlen = strtoul(u16_to_ascii(s.substr(2, c2 - 2)).c_str(), nullptr, 10);
+    if ((hexlen & 1u) != 0 || c2 + 1 + hexlen >= s.size() || s[c2 + 1 + hexlen] != ':')
+        return E_ADS_CANT_CONVERT_DATATYPE_;
+    DWORD blen = (DWORD)(hexlen / 2);
+    auto *dwb = (ADS_DN_WITH_BINARY_ *)tt_AllocADsMem(sizeof(ADS_DN_WITH_BINARY_));
+    if (!dwb) return E_OUTOFMEMORY_;
+    dwb->dwLength = blen;
+    dwb->lpBinaryValue = (BYTE *)tt_AllocADsMem(blen ? blen : 1);
+    if (!dwb->lpBinaryValue) { tt_FreeADsMem(dwb); return E_OUTOFMEMORY_; }
+    for (DWORD i = 0; i < blen; i++) {
+        int hi = hex_val(s[c2 + 1 + i * 2]);
+        int lo = hex_val(s[c2 + 2 + i * 2]);
+        if (hi < 0 || lo < 0) {
+            tt_FreeADsMem(dwb->lpBinaryValue);
+            tt_FreeADsMem(dwb);
+            return E_ADS_CANT_CONVERT_DATATYPE_;
+        }
+        dwb->lpBinaryValue[i] = (BYTE)((hi << 4) | lo);
+    }
+    dwb->pszDNString = alloc_ads_u16(s.substr(c2 + 2 + hexlen));
+    pAdsDest->dwType = ADSTYPE_DN_WITH_BINARY_;
+    pAdsDest->pDNWithBinary = dwb;
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_LdapTypeToAdsTypeDNWithString(const LDAPOBJECT_ *pLdapSrc, ADSVALUE_ *pAdsDest)
+{
+    if (!pLdapSrc || !pAdsDest ||
+        !tt_mem_readable(pLdapSrc, sizeof(LDAPOBJECT_)) ||
+        !tt_mem_writable(pAdsDest, sizeof(ADSVALUE_)))
+        return E_POINTER_;
+    std::u16string s;
+    if (!pLdapSrc->strVal || !read_wstr(pLdapSrc->strVal, s, 65536)) return E_ADS_CANT_CONVERT_DATATYPE_;
+    if (s.size() < 5 || (s[0] != 'S' && s[0] != 's') || s[1] != ':') return E_ADS_CANT_CONVERT_DATATYPE_;
+    size_t c2 = s.find(u':', 2);
+    if (c2 == std::u16string::npos) return E_ADS_CANT_CONVERT_DATATYPE_;
+    unsigned long slen = strtoul(u16_to_ascii(s.substr(2, c2 - 2)).c_str(), nullptr, 10);
+    if (c2 + 1 + slen >= s.size() || s[c2 + 1 + slen] != ':') return E_ADS_CANT_CONVERT_DATATYPE_;
+    auto *dws = (ADS_DN_WITH_STRING_ *)tt_AllocADsMem(sizeof(ADS_DN_WITH_STRING_));
+    if (!dws) return E_OUTOFMEMORY_;
+    dws->pszStringValue = alloc_ads_u16(s.substr(c2 + 1, slen));
+    dws->pszDNString = alloc_ads_u16(s.substr(c2 + 2 + slen));
+    pAdsDest->dwType = ADSTYPE_DN_WITH_STRING_;
+    pAdsDest->pDNWithString = dws;
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_LdapTypeCopyConstruct(const LDAPOBJECTARRAY_ *pSrc, DWORD dwSyntaxId,
+                                               LDAPOBJECTARRAY_ *pDest, DWORD *pdwStatus)
+{
+    (void)dwSyntaxId;
+    if (!pSrc || !pDest ||
+        !tt_mem_readable(pSrc, sizeof(LDAPOBJECTARRAY_)) ||
+        !tt_mem_writable(pDest, sizeof(LDAPOBJECTARRAY_)))
+        return E_POINTER_;
+    memset(pDest, 0, sizeof(LDAPOBJECTARRAY_));
+    DWORD count = pSrc->dwCount;
+    BOOL is_str = pSrc->fIsString;
+    const LDAPOBJECT_ *src_objs = pSrc->pLdapObjects;
+    pDest->fIsString = is_str;
+    if (count == 0 || !src_objs) {
+        if (pdwStatus && tt_mem_writable(pdwStatus, sizeof(DWORD))) *pdwStatus = 0;
+        return S_OK_;
+    }
+    if (count > 65536u) return E_OUTOFMEMORY_;
+    size_t arr_bytes = (size_t)count * sizeof(LDAPOBJECT_);
+    if (!tt_mem_readable(src_objs, arr_bytes)) return E_POINTER_;
+    pDest->pLdapObjects = (LDAPOBJECT_ *)tt_AllocADsMem((DWORD)arr_bytes);
+    if (!pDest->pLdapObjects) return E_OUTOFMEMORY_;
+    pDest->dwCount = count;
+    for (DWORD i = 0; i < count; i++) {
+        if (is_str) {
+            pDest->pLdapObjects[i].strVal = src_objs[i].strVal
+                ? tt_AllocADsStr(src_objs[i].strVal) : alloc_ads_u16(u"");
+            if (!pDest->pLdapObjects[i].strVal) { tt_LdapTypeFreeLdapObjects(pDest); return E_OUTOFMEMORY_; }
+        } else {
+            ULONG l = src_objs[i].bvVal.bv_len;
+            if (l > 16u * 1024u * 1024u) { tt_LdapTypeFreeLdapObjects(pDest); return E_OUTOFMEMORY_; }
+            pDest->pLdapObjects[i].bvVal.bv_len = l;
+            pDest->pLdapObjects[i].bvVal.bv_val = (char *)tt_AllocADsMem(l ? l : 1);
+            if (!pDest->pLdapObjects[i].bvVal.bv_val) { tt_LdapTypeFreeLdapObjects(pDest); return E_OUTOFMEMORY_; }
+            if (l && src_objs[i].bvVal.bv_val && tt_mem_readable(src_objs[i].bvVal.bv_val, l))
+                memcpy(pDest->pLdapObjects[i].bvVal.bv_val, src_objs[i].bvVal.bv_val, l);
+        }
+    }
+    if (pdwStatus && tt_mem_writable(pdwStatus, sizeof(DWORD))) *pdwStatus = pDest->dwCount;
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_LdapTypeToAdsTypeCopyConstruct(const LDAPOBJECTARRAY_ *pLdapSrc,
+                                                        DWORD dwSyntaxId,
+                                                        ADSVALUE_ **ppAdsDest,
+                                                        DWORD *pdwNumValues,
+                                                        DWORD *pdwAdsType,
+                                                        const WCHAR *szServer,
+                                                        DWORD dwPort)
+{
+    (void)szServer; (void)dwPort;
+    if (!pLdapSrc || !ppAdsDest || !pdwNumValues ||
+        !tt_mem_readable(pLdapSrc, sizeof(LDAPOBJECTARRAY_)) ||
+        !tt_mem_writable(ppAdsDest, sizeof(*ppAdsDest)) ||
+        !tt_mem_writable(pdwNumValues, sizeof(*pdwNumValues)))
+        return E_POINTER_;
+    *ppAdsDest = nullptr;
+    *pdwNumValues = 0;
+    DWORD ads_type = tt_MapLDAPTypeToADSType(dwSyntaxId);
+    if (pdwAdsType && tt_mem_writable(pdwAdsType, sizeof(DWORD))) *pdwAdsType = ads_type;
+    DWORD count = pLdapSrc->dwCount;
+    BOOL is_str = pLdapSrc->fIsString;
+    const LDAPOBJECT_ *src_objs = pLdapSrc->pLdapObjects;
+    if (count == 0 || !src_objs) return S_OK_;
+    if (count > 65536u) return E_OUTOFMEMORY_;
+    if (!tt_mem_readable(src_objs, (size_t)count * sizeof(LDAPOBJECT_))) return E_POINTER_;
+
+    auto *arr = (ADSVALUE_ *)tt_AllocADsMem((DWORD)((size_t)count * sizeof(ADSVALUE_)));
+    if (!arr) return E_OUTOFMEMORY_;
+    for (DWORD i = 0; i < count; i++) {
+        const LDAPOBJECT_ &src = src_objs[i];
+        ADSVALUE_ &dst = arr[i];
+        dst.dwType = ads_type;
+        if (!is_str || ads_type == ADSTYPE_OCTET_STRING_ || ads_type == ADSTYPE_NT_SECURITY_DESCRIPTOR_) {
+            DWORD len = src.bvVal.bv_len;
+            if (len > 16u * 1024u * 1024u) { tt_AdsTypeFreeAdsObjects(arr, i); return E_OUTOFMEMORY_; }
+            dst.OctetString.dwLength = len;
+            dst.OctetString.lpValue = (BYTE *)tt_AllocADsMem(len ? len : 1);
+            if (!dst.OctetString.lpValue) { tt_AdsTypeFreeAdsObjects(arr, i); return E_OUTOFMEMORY_; }
+            if (len && src.bvVal.bv_val && tt_mem_readable(src.bvVal.bv_val, len))
+                memcpy(dst.OctetString.lpValue, src.bvVal.bv_val, len);
+        } else {
+            std::u16string s;
+            if (src.strVal) read_wstr(src.strVal, s, 65536);
+            switch (dwSyntaxId) {
+            case LDAPTYPE_BOOLEAN_:
+                dst.Boolean = u16_ieq(s, u"TRUE") ? 1u : 0u;
+                break;
+            case LDAPTYPE_INTEGER_:
+                dst.Integer = (LONG)strtol(u16_to_ascii(s).c_str(), nullptr, 10);
+                break;
+            case LDAPTYPE_INTEGER8_:
+                dst.LargeInteger = strtoll(u16_to_ascii(s).c_str(), nullptr, 10);
+                break;
+            case LDAPTYPE_GENERALIZEDTIME_:
+                if (tt_LdapTypeToAdsTypeGeneralizedTime(&src, &dst) != S_OK_)
+                    tt_LdapTypeToAdsTypeUTCTime(&src, &dst);
+                break;
+            case LDAPTYPE_UTCTIME_:
+                if (tt_LdapTypeToAdsTypeUTCTime(&src, &dst) != S_OK_)
+                    tt_LdapTypeToAdsTypeGeneralizedTime(&src, &dst);
+                break;
+            case LDAPTYPE_DNWITHBINARY_:
+                tt_LdapTypeToAdsTypeDNWithBinary(&src, &dst);
+                break;
+            case LDAPTYPE_DNWITHSTRING_:
+                tt_LdapTypeToAdsTypeDNWithString(&src, &dst);
+                break;
+            default:
+                dst.CaseIgnoreString = alloc_ads_u16(s);
+                break;
+            }
+        }
+    }
+    *ppAdsDest = arr;
+    *pdwNumValues = count;
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_UnMarshallLDAPToLDAPSynID(const WCHAR *szAttrName,
+                                                   const LDAPOBJECTARRAY_ *pLdapSrc,
+                                                   DWORD dwSyntaxId,
+                                                   ADSVALUE_ **ppAdsDest,
+                                                   DWORD *pdwNumValues)
+{
+    DWORD syn = dwSyntaxId ? dwSyntaxId : tt_LdapGetSyntaxIdOfAttribute(szAttrName);
+    return tt_LdapTypeToAdsTypeCopyConstruct(pLdapSrc, syn, ppAdsDest, pdwNumValues, nullptr, nullptr, 389);
+}
+
+/* ==================================================================
+ * 5. SID, Trustee, BER Quota Control, OID, Domain & Util Helpers (11)
+ * ================================================================== */
+
+static WINAPI HRESULT tt_ConvertSidToString(const BYTE *pSid, WCHAR *szString, DWORD *pdwLen)
+{
+    if (!pSid || !tt_mem_readable(pSid, 8)) return E_INVALIDARG_;
+    char *s = tt_sec::sid_string(pSid);
+    if (!s) return E_INVALIDARG_;
+    std::u16string ws = ascii_to_u16(s);
+    free(s);
+    DWORD need = (DWORD)(ws.size() + 1);
+    if (pdwLen && tt_mem_writable(pdwLen, sizeof(DWORD))) {
+        if (!szString || *pdwLen < need) {
+            *pdwLen = need;
+            return szString ? E_ADS_BAD_PARAMETER_ : S_OK_;
+        }
+        *pdwLen = need;
+    }
+    if (!szString || !tt_mem_writable(szString, need * sizeof(WCHAR))) return E_POINTER_;
+    memcpy(szString, ws.data(), ws.size() * sizeof(WCHAR));
+    szString[ws.size()] = 0;
+    return S_OK_;
+}
+
+static bool parse_sid_string_u16(const std::u16string &s, std::vector<BYTE> &sid)
+{
+    sid.clear();
+    std::string a = u16_to_ascii(s);
+    if (a.size() < 6 || (a[0] != 'S' && a[0] != 's') || a[1] != '-') return false;
+    const char *p = a.c_str() + 2;
+    char *endp = nullptr;
+    unsigned long rev = strtoul(p, &endp, 10);
+    if (!endp || *endp != '-' || rev > 255) return false;
+    p = endp + 1;
+    unsigned long long auth = strtoull(p, &endp, 0);
+    if (!endp || auth > 0xFFFFFFFFFFFFULL) return false;
+    std::vector<uint32_t> subs;
+    while (*endp == '-') {
+        p = endp + 1;
+        unsigned long sub = strtoul(p, &endp, 10);
+        subs.push_back((uint32_t)sub);
+        if (subs.size() > 15) return false;
+    }
+    if (*endp != 0) return false;
+    sid.resize(8 + subs.size() * 4);
+    sid[0] = (BYTE)rev;
+    sid[1] = (BYTE)subs.size();
+    for (int i = 0; i < 6; i++) sid[2 + i] = (BYTE)((auth >> (40 - i * 8)) & 0xFF);
+    for (size_t i = 0; i < subs.size(); i++) memcpy(&sid[8 + i * 4], &subs[i], 4);
+    return true;
+}
+
+static WINAPI HRESULT tt_ConvertSidToU2Trustee(const WCHAR *szServer, void *pCreds,
+                                               const BYTE *pSid, WCHAR *szTrustee, DWORD *pdwLen)
+{
+    (void)szServer; (void)pCreds;
+    if (!pSid || !tt_mem_readable(pSid, 8)) return E_INVALIDARG_;
+    /* Try advapi32!LookupAccountSidW first; fall back to canonical S-1-... string */
+    using lookup_t = BOOL (WINAPI *)(const WCHAR *, const void *, WCHAR *, DWORD *, WCHAR *, DWORD *, DWORD *);
+    auto lookup = (lookup_t)tt_builtin_lookup("advapi32", "LookupAccountSidW");
+    std::u16string result;
+    if (lookup) {
+        WCHAR name[128] = {}, dom[128] = {};
+        DWORD nlen = 128, dlen = 128, use = 0;
+        if (lookup(nullptr, pSid, name, &nlen, dom, &dlen, &use)) {
+            std::u16string ns, ds;
+            read_wstr(name, ns, 128);
+            read_wstr(dom, ds, 128);
+            result = ds.empty() ? ns : (ds + u"\\" + ns);
+        }
+    }
+    if (result.empty()) {
+        char *s = tt_sec::sid_string(pSid);
+        if (!s) return E_INVALIDARG_;
+        result = ascii_to_u16(s);
+        free(s);
+    }
+    DWORD need = (DWORD)(result.size() + 1);
+    if (pdwLen && tt_mem_writable(pdwLen, sizeof(DWORD))) {
+        if (!szTrustee || *pdwLen < need) {
+            *pdwLen = need;
+            return szTrustee ? E_ADS_BAD_PARAMETER_ : S_OK_;
+        }
+        *pdwLen = need;
+    }
+    if (!szTrustee || !tt_mem_writable(szTrustee, need * sizeof(WCHAR))) return E_POINTER_;
+    memcpy(szTrustee, result.data(), result.size() * sizeof(WCHAR));
+    szTrustee[result.size()] = 0;
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_ConvertU2TrusteeToSid(const WCHAR *szServer, void *pCreds,
+                                               const WCHAR *szTrustee, BYTE **ppSid, DWORD *pdwSidLen)
+{
+    (void)szServer; (void)pCreds;
+    if (!szTrustee || !ppSid || !tt_mem_writable(ppSid, sizeof(*ppSid))) return E_POINTER_;
+    *ppSid = nullptr;
+    if (pdwSidLen && tt_mem_writable(pdwSidLen, sizeof(DWORD))) *pdwSidLen = 0;
+    std::u16string t;
+    if (!read_wstr(szTrustee, t, 512) || t.empty()) return E_INVALIDARG_;
+
+    std::vector<BYTE> sid;
+    if (!parse_sid_string_u16(t, sid)) {
+        using lookup_t = BOOL (WINAPI *)(const WCHAR *, const WCHAR *, void *, DWORD *, WCHAR *, DWORD *, DWORD *);
+        auto lookup = (lookup_t)tt_builtin_lookup("advapi32", "LookupAccountNameW");
+        if (lookup) {
+            BYTE buf[128] = {};
+            WCHAR dom[128] = {};
+            DWORD slen = sizeof(buf), dlen = 128, use = 0;
+            if (lookup(nullptr, szTrustee, buf, &slen, dom, &dlen, &use) && slen >= 8)
+                sid.assign(buf, buf + slen);
+        }
+    }
+    if (sid.empty()) return E_ADS_NO_SUCH_OBJECT_;
+    BYTE *out = (BYTE *)tt_AllocADsMem((DWORD)sid.size());
+    if (!out) return E_OUTOFMEMORY_;
+    memcpy(out, sid.data(), sid.size());
+    *ppSid = out;
+    if (pdwSidLen && tt_mem_writable(pdwSidLen, sizeof(DWORD))) *pdwSidLen = (DWORD)sid.size();
+    return S_OK_;
+}
+
+static void ber_push_len(std::vector<BYTE> &out, size_t len)
+{
+    if (len < 0x80) {
+        out.push_back((BYTE)len);
+    } else if (len < 0x100) {
+        out.push_back(0x81);
+        out.push_back((BYTE)len);
+    } else {
+        out.push_back(0x82);
+        out.push_back((BYTE)(len >> 8));
+        out.push_back((BYTE)(len & 0xFF));
+    }
+}
+
+static WINAPI HRESULT tt_BerEncodingQuotaControl(const BYTE *pSid, DWORD dwSidLen, BERVAL_ **ppBerVal)
+{
+    if (!ppBerVal || !tt_mem_writable(ppBerVal, sizeof(*ppBerVal))) return E_POINTER_;
+    *ppBerVal = nullptr;
+    if (dwSidLen && (!pSid || !tt_mem_readable(pSid, dwSidLen))) return E_INVALIDARG_;
+
+    /* ASN.1 BER SEQUENCE { OCTET STRING <sid> } */
+    std::vector<BYTE> inner;
+    inner.push_back(0x04); /* OCTET STRING */
+    ber_push_len(inner, dwSidLen);
+    if (dwSidLen) inner.insert(inner.end(), pSid, pSid + dwSidLen);
+
+    std::vector<BYTE> seq;
+    seq.push_back(0x30); /* SEQUENCE */
+    ber_push_len(seq, inner.size());
+    seq.insert(seq.end(), inner.begin(), inner.end());
+
+    auto *bv = (BERVAL_ *)tt_AllocADsMem(sizeof(BERVAL_));
+    if (!bv) return E_OUTOFMEMORY_;
+    bv->bv_len = (ULONG)seq.size();
+    bv->bv_val = (char *)tt_AllocADsMem((DWORD)seq.size());
+    if (!bv->bv_val) { tt_FreeADsMem(bv); return E_OUTOFMEMORY_; }
+    memcpy(bv->bv_val, seq.data(), seq.size());
+    *ppBerVal = bv;
+    return S_OK_;
+}
+
+static WINAPI void tt_BerBvFree(BERVAL_ *pBerVal)
+{
+    if (!pBerVal || !tt_mem_readable(pBerVal, sizeof(BERVAL_))) return;
+    if (pBerVal->bv_val) tt_FreeADsMem(pBerVal->bv_val);
+    tt_FreeADsMem(pBerVal);
+}
+
+static WINAPI HRESULT tt_SortAndRemoveDuplicateOIDs(WCHAR **ppszOids, DWORD *pdwCount)
+{
+    if (!pdwCount || !tt_mem_writable(pdwCount, sizeof(DWORD))) return E_POINTER_;
+    DWORD cnt = *pdwCount;
+    if (cnt == 0) return S_OK_;
+    if (cnt > 65536u) return E_INVALIDARG_;
+    size_t arr_bytes = (size_t)cnt * sizeof(WCHAR *);
+    if (!ppszOids || !tt_mem_readable(ppszOids, arr_bytes) || !tt_mem_writable(ppszOids, arr_bytes))
+        return E_POINTER_;
+    std::vector<std::pair<std::u16string, WCHAR *>> items;
+    items.reserve(cnt);
+    for (DWORD i = 0; i < cnt; i++) {
+        std::u16string s;
+        if (ppszOids[i] && read_wstr(ppszOids[i], s, 512))
+            items.emplace_back(s, ppszOids[i]);
+    }
+    std::sort(items.begin(), items.end(),
+              [](const auto &a, const auto &b) { return a.first < b.first; });
+    DWORD out_n = 0;
+    for (size_t i = 0; i < items.size(); i++) {
+        if (i > 0 && items[i].first == items[i - 1].first) continue;
+        ppszOids[out_n++] = items[i].second;
+    }
+    *pdwCount = out_n;
+    return S_OK_;
+}
+
+static CDECL int tt_intcmp(const void *a, const void *b)
+{
+    if (!a || !b || !tt_mem_readable(a, sizeof(int)) || !tt_mem_readable(b, sizeof(int))) return 0;
+    int va = *(const int *)a, vb = *(const int *)b;
+    return (va > vb) - (va < vb);
+}
+
+static CDECL int tt_ADSIPrint(DWORD dwLevel, DWORD dwFlags, const char *pszFormat, ...)
+{
+    (void)dwLevel; (void)dwFlags;
+    if (!pszFormat) return 0;
+    size_t flen = 0;
+    if (!tt_safe_cstrnlen(pszFormat, 2048, &flen)) return 0;
+    char buf[512];
+    tt_va_list ap;
+    tt_va_start(ap, pszFormat);
+    int n = tt_dbg_vsnprintf(buf, sizeof(buf), pszFormat, (const void *)ap);
+    tt_va_end(ap);
+    return n > 0 ? n : 0;
+}
+
+static std::u16string local_computer_dns()
+{
+    using fn_t = BOOL (WINAPI *)(DWORD, WCHAR *, DWORD *);
+    auto fn = (fn_t)tt_builtin_lookup("kernel32", "GetComputerNameExW");
+    if (fn) {
+        WCHAR buf[256] = {};
+        DWORD sz = 256;
+        if (fn(5 /* ComputerNameDnsFullyQualified */, buf, &sz) && sz > 0)
+            return std::u16string((const char16_t *)buf, sz);
+        sz = 256;
+        if (fn(0 /* ComputerNameNetBIOS */, buf, &sz) && sz > 0)
+            return std::u16string((const char16_t *)buf, sz);
+    }
+    return u"localhost";
+}
+
+static WINAPI HRESULT tt_GetDefaultServer(DWORD dwPort, DWORD dwFlags, const WCHAR *szDomain,
+                                          const WCHAR *szSite, WCHAR **ppszServer,
+                                          WCHAR **ppszDomain, DWORD *pdwFlags)
+{
+    (void)dwPort; (void)dwFlags; (void)szSite;
+    std::u16string dom;
+    if (szDomain) read_wstr(szDomain, dom, 256);
+    if (dom.empty()) dom = local_computer_dns();
+    if (ppszServer && tt_mem_writable(ppszServer, sizeof(*ppszServer)))
+        *ppszServer = alloc_ads_u16(dom);
+    if (ppszDomain && tt_mem_writable(ppszDomain, sizeof(*ppszDomain)))
+        *ppszDomain = alloc_ads_u16(dom);
+    if (pdwFlags && tt_mem_writable(pdwFlags, sizeof(DWORD)))
+        *pdwFlags = 0;
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_GetDomainDNSNameForDomain(const WCHAR *szDomain, DWORD dwFlags,
+                                                   WCHAR **ppszDnsDomain, WCHAR **ppszDcName,
+                                                   WCHAR **ppszSite, DWORD *pdwOutFlags, void *pReserved)
+{
+    (void)dwFlags; (void)pReserved;
+    std::u16string dom;
+    if (szDomain) read_wstr(szDomain, dom, 256);
+    if (dom.empty()) dom = local_computer_dns();
+    if (ppszDnsDomain && tt_mem_writable(ppszDnsDomain, sizeof(*ppszDnsDomain)))
+        *ppszDnsDomain = alloc_ads_u16(dom);
+    if (ppszDcName && tt_mem_writable(ppszDcName, sizeof(*ppszDcName)))
+        *ppszDcName = alloc_ads_u16(dom);
+    if (ppszSite && tt_mem_writable(ppszSite, sizeof(*ppszSite)))
+        *ppszSite = alloc_ads_u16(u"Default-First-Site-Name");
+    if (pdwOutFlags && tt_mem_writable(pdwOutFlags, sizeof(DWORD)))
+        *pdwOutFlags = 0;
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_LdapCrackUserDNtoNTLMUser2(const WCHAR *szUserDN, WCHAR **ppszDomain, WCHAR **ppszUser)
+{
+    if (ppszDomain && tt_mem_writable(ppszDomain, sizeof(*ppszDomain))) *ppszDomain = nullptr;
+    if (ppszUser && tt_mem_writable(ppszUser, sizeof(*ppszUser))) *ppszUser = nullptr;
+    std::u16string in;
+    if (!szUserDN || !read_wstr(szUserDN, in, 2048) || in.empty()) return E_INVALIDARG_;
+
+    std::u16string dom, usr;
+    size_t bs = in.find(u'\\');
+    size_t at = in.find(u'@');
+    if (bs != std::u16string::npos) {
+        dom = in.substr(0, bs);
+        usr = in.substr(bs + 1);
+    } else if (at != std::u16string::npos) {
+        usr = in.substr(0, at);
+        dom = in.substr(at + 1);
+        size_t dot = dom.find(u'.');
+        if (dot != std::u16string::npos) dom = dom.substr(0, dot);
+    } else {
+        std::vector<std::pair<std::u16string, std::u16string>> comps;
+        parse_dn_components(in, comps);
+        for (const auto &c : comps) {
+            std::u16string k = u16_lower(c.first);
+            if ((k == u"cn" || k == u"uid") && usr.empty()) usr = c.second;
+            else if (k == u"dc" && dom.empty()) dom = c.second;
+        }
+        if (usr.empty()) usr = in;
+    }
+    if (ppszDomain && tt_mem_writable(ppszDomain, sizeof(*ppszDomain)))
+        *ppszDomain = dom.empty() ? nullptr : alloc_ads_u16(dom);
+    if (ppszUser && tt_mem_writable(ppszUser, sizeof(*ppszUser)))
+        *ppszUser = alloc_ads_u16(usr);
+    return S_OK_;
+}
+
+/* ==================================================================
+ * 6. Stateful In-Memory Directory, LDAP Session, Search & Paging (60)
+ * ================================================================== */
+
+struct DirEntry {
+    std::u16string dn;
+    /* attr_lower -> (canonical_name, values) */
+    std::map<std::u16string, std::pair<std::u16string, std::vector<std::u16string>>> attrs;
+};
+
+struct AdsLdpSession {
+    std::atomic<LONG> ref{1};
+    bool keep_around = false;
+    std::u16string server;
+    DWORD port = 389;
+    std::u16string domain;
+    std::u16string subschema_dn = u"CN=Schema,CN=Configuration,DC=local";
+    /* dn_lower -> DirEntry */
+    std::map<std::u16string, DirEntry> entries;
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+
+    AdsLdpSession() {
+        DirEntry root;
+        root.dn = u"";
+        root.attrs[u"defaultnamingcontext"] = { u"defaultNamingContext", { u"DC=local" } };
+        root.attrs[u"schemanamingcontext"] = { u"schemaNamingContext", { u"CN=Schema,CN=Configuration,DC=local" } };
+        root.attrs[u"subschemasubentry"] = { u"subschemaSubentry", { u"CN=Aggregate,CN=Schema,CN=Configuration,DC=local" } };
+        root.attrs[u"supportedcontrol"] = { u"supportedControl", {
+            u"1.2.840.113556.1.4.319", /* paged results */
+            u"1.2.840.113556.1.4.801", /* SD flags */
+            u"1.2.840.113556.1.4.800"  /* Active Directory */
+        } };
+        root.attrs[u"supportedcapabilities"] = { u"supportedCapabilities", {
+            u"1.2.840.113556.1.4.800"  /* LDAP_CAP_ACTIVE_DIRECTORY_OID */
+        } };
+        root.attrs[u"objectclass"] = { u"objectClass", { u"top" } };
+        entries[u""] = std::move(root);
+
+        DirEntry dc;
+        dc.dn = u"DC=local";
+        dc.attrs[u"distinguishedname"] = { u"distinguishedName", { u"DC=local" } };
+        dc.attrs[u"dc"] = { u"dc", { u"local" } };
+        dc.attrs[u"objectclass"] = { u"objectClass", { u"top", u"domain", u"domainDNS" } };
+        entries[u"dc=local"] = std::move(dc);
+    }
+    ~AdsLdpSession() { pthread_mutex_destroy(&mu); }
+};
+
+struct AdsLdapMsg {
+    ULONG msg_id = 0;
+    std::vector<DirEntry> results;
+    DWORD ldap_err = LDAP_SUCCESS_;
+    std::u16string matched_dn;
+    std::u16string err_msg;
+};
+
+struct AdsLdapEntryCursor {
+    AdsLdapMsg *msg = nullptr;
+    size_t index = 0;
+};
+
+struct AdsAttrIter {
+    std::vector<std::u16string> names;
+    size_t next_idx = 0;
+};
+
+struct AdsPageSearch {
+    AdsLdpSession *ld = nullptr;
+    std::vector<DirEntry> all_results;
+    size_t offset = 0;
+    DWORD page_size = 100;
+};
+
+struct AdsSearchHandle {
+    AdsLdpSession *ld = nullptr;
+    std::vector<DirEntry> rows;
+    int64_t cur_row = -1;
+    std::vector<std::u16string> col_names;
+    size_t col_idx = 0;
+    ADS_SEARCH_PREF_STATE_ prefs{};
+};
+
+static pthread_mutex_t g_ldap_mu = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<void *, std::shared_ptr<AdsLdpSession>> g_sessions;
+static std::unordered_map<void *, std::unique_ptr<AdsLdapMsg>> g_msgs;
+static std::unordered_map<void *, std::unique_ptr<AdsLdapEntryCursor>> g_entry_cursors;
+static std::unordered_map<void *, std::unique_ptr<AdsAttrIter>> g_attr_iters;
+static std::unordered_map<void *, std::unique_ptr<AdsPageSearch>> g_pages;
+static std::unordered_map<void *, std::unique_ptr<AdsSearchHandle>> g_searches;
+static std::unordered_map<std::u16string, std::u16string> g_sticky_servers;
+
+static std::shared_ptr<AdsLdpSession> find_session(void *h)
+{
+    if (!h) return nullptr;
+    pthread_mutex_lock(&g_ldap_mu);
+    auto it = g_sessions.find(h);
+    auto sp = (it != g_sessions.end()) ? it->second : nullptr;
+    pthread_mutex_unlock(&g_ldap_mu);
+    return sp;
+}
+
+static bool entry_matches_filter(const DirEntry &e, const std::u16string &raw_filter)
+{
+    std::u16string f = raw_filter;
+    while (!f.empty() && f.front() == ' ') f.erase(f.begin());
+    while (!f.empty() && f.back() == ' ') f.pop_back();
+    if (f.empty() || f == u"*" || f == u"(objectClass=*)" || f == u"(objectclass=*)") return true;
+    while (f.size() >= 2 && f.front() == '(' && f.back() == ')') {
+        int depth = 0;
+        bool wraps = true;
+        for (size_t i = 0; i + 1 < f.size(); i++) {
+            if (f[i] == '(') depth++;
+            else if (f[i] == ')') depth--;
+            if (depth == 0) { wraps = false; break; }
+        }
+        if (!wraps) break;
+        f = f.substr(1, f.size() - 2);
+    }
+    if (f.empty()) return true;
+    if (f[0] == '&' || f[0] == '|' || f[0] == '!') {
+        char16_t op = f[0];
+        std::vector<std::u16string> subs;
+        size_t i = 1;
+        while (i < f.size()) {
+            if (f[i] == '(') {
+                int depth = 1;
+                size_t start = i++;
+                while (i < f.size() && depth > 0) {
+                    if (f[i] == '(') depth++;
+                    else if (f[i] == ')') depth--;
+                    i++;
+                }
+                subs.push_back(f.substr(start, i - start));
+            } else {
+                i++;
+            }
+        }
+        if (op == '!') return subs.empty() ? true : !entry_matches_filter(e, subs[0]);
+        if (op == '&') {
+            for (const auto &sub : subs) if (!entry_matches_filter(e, sub)) return false;
+            return true;
+        }
+        for (const auto &sub : subs) if (entry_matches_filter(e, sub)) return true;
+        return false;
+    }
+    size_t eq = f.find(u'=');
+    if (eq == std::u16string::npos) return true;
+    std::u16string attr = u16_lower(f.substr(0, eq));
+    std::u16string val = u16_lower(f.substr(eq + 1));
+    auto it = e.attrs.find(attr);
+    if (it == e.attrs.end()) return false;
+    if (val == u"*") return !it->second.second.empty();
+    for (const auto &v : it->second.second) {
+        std::u16string vl = u16_lower(v);
+        if (val.find(u'*') != std::u16string::npos) {
+            std::u16string needle = val;
+            needle.erase(std::remove(needle.begin(), needle.end(), u'*'), needle.end());
+            if (needle.empty() || vl.find(needle) != std::u16string::npos) return true;
+        } else if (vl == val) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool dn_in_scope(const std::u16string &base_lo, const std::u16string &cand_lo, ULONG scope)
+{
+    if (scope == 0 /* LDAP_SCOPE_BASE */) return cand_lo == base_lo;
+    if (base_lo.empty()) {
+        if (scope == 2 /* SUBTREE */) return true;
+        return !cand_lo.empty() && cand_lo.find(u',') == std::u16string::npos;
+    }
+    if (cand_lo == base_lo) return scope == 2;
+    if (cand_lo.size() <= base_lo.size() + 1) return false;
+    if (cand_lo.compare(cand_lo.size() - base_lo.size(), base_lo.size(), base_lo) != 0) return false;
+    if (cand_lo[cand_lo.size() - base_lo.size() - 1] != ',') return false;
+    if (scope == 2) return true;
+    /* ONELEVEL: prefix before ",<base>" has no unescaped commas */
+    std::u16string prefix = cand_lo.substr(0, cand_lo.size() - base_lo.size() - 1);
+    return prefix.find(u',') == std::u16string::npos;
+}
+
+static std::vector<DirEntry> run_session_search(AdsLdpSession &sess, const std::u16string &base,
+                                                ULONG scope, const std::u16string &filter,
+                                                WCHAR **attrs_req, ULONG attrs_only)
+{
+    std::u16string base_lo = u16_lower(base);
+    std::set<std::u16string> want_attrs;
+    if (attrs_req && tt_mem_readable(attrs_req, sizeof(WCHAR *))) {
+        for (size_t i = 0; i < 256 && tt_mem_readable(attrs_req + i, sizeof(WCHAR *)) && attrs_req[i]; i++) {
+            std::u16string a;
+            if (read_wstr(attrs_req[i], a, 256) && !a.empty() && a != u"*")
+                want_attrs.insert(u16_lower(a));
+        }
+    }
+    std::vector<DirEntry> out;
+    pthread_mutex_lock(&sess.mu);
+    for (const auto &kv : sess.entries) {
+        if (!dn_in_scope(base_lo, kv.first, scope)) continue;
+        if (!entry_matches_filter(kv.second, filter)) continue;
+        DirEntry copy;
+        copy.dn = kv.second.dn;
+        for (const auto &akv : kv.second.attrs) {
+            if (!want_attrs.empty() && want_attrs.find(akv.first) == want_attrs.end()) continue;
+            if (attrs_only)
+                copy.attrs[akv.first] = { akv.second.first, {} };
+            else
+                copy.attrs[akv.first] = akv.second;
+        }
+        out.push_back(std::move(copy));
+    }
+    pthread_mutex_unlock(&sess.mu);
+    return out;
+}
+
+static std::atomic<ULONG> g_next_msg_id{1};
+static AdsLdapMsg *store_msg(std::unique_ptr<AdsLdapMsg> m)
+{
+    m->msg_id = g_next_msg_id.fetch_add(1, std::memory_order_relaxed);
+    AdsLdapMsg *raw = m.get();
+    pthread_mutex_lock(&g_ldap_mu);
+    g_msgs[raw] = std::move(m);
+    pthread_mutex_unlock(&g_ldap_mu);
+    return raw;
+}
+
+static WINAPI HRESULT tt_LdapOpenObject2(const WCHAR *szDomainName, const WCHAR *szServerName,
+                                         const WCHAR *szDn, void **ppLdapHandle,
+                                         void *pCredentials, DWORD dwPort)
+{
+    (void)szDn; (void)pCredentials;
+    if (!ppLdapHandle || !tt_mem_writable(ppLdapHandle, sizeof(*ppLdapHandle))) return E_POINTER_;
+    *ppLdapHandle = nullptr;
+    auto sp = std::make_shared<AdsLdpSession>();
+    if (szServerName) read_wstr(szServerName, sp->server, 512);
+    if (szDomainName) read_wstr(szDomainName, sp->domain, 512);
+    if (sp->server.empty()) sp->server = sp->domain.empty() ? local_computer_dns() : sp->domain;
+    sp->port = (dwPort && dwPort != (DWORD)-1) ? dwPort : 389u;
+    void *key = sp.get();
+    pthread_mutex_lock(&g_ldap_mu);
+    g_sessions[key] = sp;
+    pthread_mutex_unlock(&g_ldap_mu);
+    *ppLdapHandle = key;
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_LdapOpenObject(const WCHAR *szDomainName, const WCHAR *szServerName,
+                                        void **ppLdapHandle, void *pCredentials, DWORD dwPort)
+{
+    return tt_LdapOpenObject2(szDomainName, szServerName, nullptr, ppLdapHandle, pCredentials, dwPort);
+}
+
+static WINAPI void tt_LdapCacheAddRef(void *hLdap)
+{
+    auto sp = find_session(hLdap);
+    if (sp) sp->ref.fetch_add(1, std::memory_order_relaxed);
+}
+
+static WINAPI void tt_LdapcKeepHandleAround(void *hLdap)
+{
+    auto sp = find_session(hLdap);
+    if (sp) sp->keep_around = true;
+}
+
+static WINAPI void tt_LdapCloseObject(void *hLdap)
+{
+    if (!hLdap) return;
+    pthread_mutex_lock(&g_ldap_mu);
+    auto it = g_sessions.find(hLdap);
+    if (it != g_sessions.end()) {
+        if (it->second->ref.fetch_sub(1, std::memory_order_acq_rel) <= 1)
+            g_sessions.erase(it);
+    }
+    pthread_mutex_unlock(&g_ldap_mu);
+}
+
+static WINAPI HRESULT tt_LdapcSetStickyServer(const WCHAR *szDomain, const WCHAR *szServer)
+{
+    std::u16string d, s;
+    if (!szDomain || !read_wstr(szDomain, d, 512) || d.empty()) return E_INVALIDARG_;
+    if (szServer) read_wstr(szServer, s, 512);
+    pthread_mutex_lock(&g_ldap_mu);
+    if (s.empty()) g_sticky_servers.erase(u16_lower(d));
+    else g_sticky_servers[u16_lower(d)] = s;
+    pthread_mutex_unlock(&g_ldap_mu);
+    return S_OK_;
+}
+
+static WINAPI void tt_LdapMemFree(void *pMem)
+{
+    if (pMem) tt_FreeADsMem(pMem);
+}
+
+static void apply_ldap_mods(DirEntry &entry, LDAPMODW_ **mods, bool is_add)
+{
+    if (!mods || !tt_mem_readable(mods, sizeof(void *))) return;
+    for (size_t i = 0; i < 256 && tt_mem_readable(mods + i, sizeof(void *)) && mods[i]; i++) {
+        const LDAPMODW_ *m = mods[i];
+        if (!tt_mem_readable(m, sizeof(LDAPMODW_)) || !m->mod_type) continue;
+        std::u16string aname;
+        if (!read_wstr(m->mod_type, aname, 256) || aname.empty()) continue;
+        std::u16string alo = u16_lower(aname);
+        ULONG op = m->mod_op & 0x7Fu;
+        bool is_bval = (m->mod_op & 0x80u) != 0;
+
+        std::vector<std::u16string> vals;
+        if (!is_bval && m->mod_vals.modv_strvals && tt_mem_readable(m->mod_vals.modv_strvals, sizeof(void *))) {
+            for (size_t j = 0; j < 256 && tt_mem_readable(m->mod_vals.modv_strvals + j, sizeof(void *)) && m->mod_vals.modv_strvals[j]; j++) {
+                std::u16string v;
+                if (read_wstr(m->mod_vals.modv_strvals[j], v, 16384)) vals.push_back(std::move(v));
+            }
+        } else if (is_bval && m->mod_vals.modv_bvals && tt_mem_readable(m->mod_vals.modv_bvals, sizeof(void *))) {
+            for (size_t j = 0; j < 256 && tt_mem_readable(m->mod_vals.modv_bvals + j, sizeof(void *)) && m->mod_vals.modv_bvals[j]; j++) {
+                const BERVAL_ *bv = m->mod_vals.modv_bvals[j];
+                if (tt_mem_readable(bv, sizeof(BERVAL_)) && bv->bv_val && bv->bv_len && tt_mem_readable(bv->bv_val, bv->bv_len)) {
+                    WCHAR *hw = nullptr;
+                    if (tt_LdapTypeBinaryToString((const BYTE *)bv->bv_val, bv->bv_len, &hw) == S_OK_ && hw) {
+                        std::u16string hs;
+                        read_wstr(hw, hs, 65536);
+                        tt_FreeADsStr(hw);
+                        vals.push_back(std::move(hs));
+                    }
+                }
+            }
+        }
+
+        if (is_add || op == 2 /* LDAP_MOD_REPLACE */) {
+            if (vals.empty()) entry.attrs.erase(alo);
+            else entry.attrs[alo] = { aname, std::move(vals) };
+        } else if (op == 0 /* LDAP_MOD_ADD */) {
+            auto &slot = entry.attrs[alo];
+            if (slot.first.empty()) slot.first = aname;
+            slot.second.insert(slot.second.end(), vals.begin(), vals.end());
+        } else if (op == 1 /* LDAP_MOD_DELETE */) {
+            if (vals.empty()) {
+                entry.attrs.erase(alo);
+            } else {
+                auto it = entry.attrs.find(alo);
+                if (it != entry.attrs.end()) {
+                    auto &vec = it->second.second;
+                    for (const auto &rm : vals)
+                        vec.erase(std::remove_if(vec.begin(), vec.end(),
+                                                 [&](const std::u16string &x) { return u16_ieq(x, rm); }),
+                                  vec.end());
+                    if (vec.empty()) entry.attrs.erase(it);
+                }
+            }
+        }
+    }
+}
+
+static WINAPI HRESULT tt_LdapAddExtS(void *hLdap, const WCHAR *dn, LDAPMODW_ **attrs,
+                                     LDAPCONTROLW_ **serverctrls, LDAPCONTROLW_ **clientctrls)
+{
+    (void)serverctrls; (void)clientctrls;
+    auto sp = find_session(hLdap);
+    if (!sp) return E_INVALIDARG_;
+    std::u16string d;
+    if (!dn || !read_wstr(dn, d, 16384) || d.empty()) return E_ADS_BAD_PATHNAME_;
+    std::u16string dlo = u16_lower(d);
+    pthread_mutex_lock(&sp->mu);
+    if (sp->entries.count(dlo)) {
+        pthread_mutex_unlock(&sp->mu);
+        return E_ADS_OBJECT_EXISTS_;
+    }
+    DirEntry e;
+    e.dn = d;
+    e.attrs[u"distinguishedname"] = { u"distinguishedName", { d } };
+    apply_ldap_mods(e, attrs, true);
+    if (!e.attrs.count(u"objectclass"))
+        e.attrs[u"objectclass"] = { u"objectClass", { u"top" } };
+    sp->entries[dlo] = std::move(e);
+    pthread_mutex_unlock(&sp->mu);
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_LdapAddS(void *hLdap, const WCHAR *dn, LDAPMODW_ **attrs)
+{
+    return tt_LdapAddExtS(hLdap, dn, attrs, nullptr, nullptr);
+}
+
+static WINAPI HRESULT tt_LdapModifyExtS(void *hLdap, const WCHAR *dn, LDAPMODW_ **mods,
+                                        LDAPCONTROLW_ **serverctrls, LDAPCONTROLW_ **clientctrls)
+{
+    (void)serverctrls; (void)clientctrls;
+    auto sp = find_session(hLdap);
+    if (!sp) return E_INVALIDARG_;
+    std::u16string d;
+    if (!dn || !read_wstr(dn, d, 16384) || d.empty()) return E_ADS_BAD_PATHNAME_;
+    std::u16string dlo = u16_lower(d);
+    pthread_mutex_lock(&sp->mu);
+    auto it = sp->entries.find(dlo);
+    if (it == sp->entries.end()) {
+        pthread_mutex_unlock(&sp->mu);
+        return E_ADS_NO_SUCH_OBJECT_;
+    }
+    apply_ldap_mods(it->second, mods, false);
+    pthread_mutex_unlock(&sp->mu);
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_LdapModifyS(void *hLdap, const WCHAR *dn, LDAPMODW_ **mods)
+{
+    return tt_LdapModifyExtS(hLdap, dn, mods, nullptr, nullptr);
+}
+
+static WINAPI HRESULT tt_LdapDeleteExtS(void *hLdap, const WCHAR *dn,
+                                        LDAPCONTROLW_ **serverctrls, LDAPCONTROLW_ **clientctrls)
+{
+    (void)serverctrls; (void)clientctrls;
+    auto sp = find_session(hLdap);
+    if (!sp) return E_INVALIDARG_;
+    std::u16string d;
+    if (!dn || !read_wstr(dn, d, 16384) || d.empty()) return E_ADS_BAD_PATHNAME_;
+    std::u16string dlo = u16_lower(d);
+    pthread_mutex_lock(&sp->mu);
+    size_t erased = sp->entries.erase(dlo);
+    pthread_mutex_unlock(&sp->mu);
+    return erased ? S_OK_ : E_ADS_NO_SUCH_OBJECT_;
+}
+
+static WINAPI HRESULT tt_LdapDeleteS(void *hLdap, const WCHAR *dn)
+{
+    return tt_LdapDeleteExtS(hLdap, dn, nullptr, nullptr);
+}
+
+static WINAPI HRESULT tt_LdapRenameExtS(void *hLdap, const WCHAR *dn, const WCHAR *new_rdn,
+                                        const WCHAR *new_parent, INT delete_old_rdn,
+                                        LDAPCONTROLW_ **serverctrls, LDAPCONTROLW_ **clientctrls)
+{
+    (void)delete_old_rdn; (void)serverctrls; (void)clientctrls;
+    auto sp = find_session(hLdap);
+    if (!sp) return E_INVALIDARG_;
+    std::u16string d, rdn, np;
+    if (!dn || !read_wstr(dn, d, 16384) || !new_rdn || !read_wstr(new_rdn, rdn, 1024))
+        return E_INVALIDARG_;
+    if (new_parent) read_wstr(new_parent, np, 16384);
+    if (np.empty()) {
+        size_t comma = d.find(u',');
+        if (comma != std::u16string::npos) np = d.substr(comma + 1);
+    }
+    std::u16string new_dn = np.empty() ? rdn : (rdn + u"," + np);
+    std::u16string old_lo = u16_lower(d), new_lo = u16_lower(new_dn);
+
+    pthread_mutex_lock(&sp->mu);
+    auto it = sp->entries.find(old_lo);
+    if (it == sp->entries.end()) {
+        pthread_mutex_unlock(&sp->mu);
+        return E_ADS_NO_SUCH_OBJECT_;
+    }
+    if (old_lo != new_lo && sp->entries.count(new_lo)) {
+        pthread_mutex_unlock(&sp->mu);
+        return E_ADS_OBJECT_EXISTS_;
+    }
+    DirEntry moved = std::move(it->second);
+    sp->entries.erase(it);
+    moved.dn = new_dn;
+    moved.attrs[u"distinguishedname"] = { u"distinguishedName", { new_dn } };
+    size_t eq = rdn.find(u'=');
+    if (eq != std::u16string::npos) {
+        std::u16string rk = rdn.substr(0, eq), rv = rdn.substr(eq + 1);
+        moved.attrs[u16_lower(rk)] = { rk, { rv } };
+    }
+    sp->entries[new_lo] = std::move(moved);
+    pthread_mutex_unlock(&sp->mu);
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_LdapModDnS(void *hLdap, const WCHAR *dn, const WCHAR *new_rdn, INT delete_old)
+{
+    return tt_LdapRenameExtS(hLdap, dn, new_rdn, nullptr, delete_old, nullptr, nullptr);
+}
+
+static WINAPI HRESULT tt_LdapCompareExt(void *hLdap, const WCHAR *dn, const WCHAR *attr,
+                                        const WCHAR *val, BERVAL_ *bval,
+                                        LDAPCONTROLW_ **serverctrls, LDAPCONTROLW_ **clientctrls)
+{
+    (void)bval; (void)serverctrls; (void)clientctrls;
+    auto sp = find_session(hLdap);
+    if (!sp) return E_INVALIDARG_;
+    std::u16string d, a, v;
+    if (!dn || !read_wstr(dn, d, 16384) || !attr || !read_wstr(attr, a, 256)) return E_INVALIDARG_;
+    if (val) read_wstr(val, v, 4096);
+    pthread_mutex_lock(&sp->mu);
+    auto it = sp->entries.find(u16_lower(d));
+    if (it == sp->entries.end()) {
+        pthread_mutex_unlock(&sp->mu);
+        return (HRESULT)(0x80072000u + LDAP_NO_SUCH_OBJECT_);
+    }
+    auto ait = it->second.attrs.find(u16_lower(a));
+    bool matched = false;
+    if (ait != it->second.attrs.end()) {
+        for (const auto &cur : ait->second.second)
+            if (u16_ieq(cur, v)) { matched = true; break; }
+    }
+    pthread_mutex_unlock(&sp->mu);
+    return matched ? (HRESULT)LDAP_COMPARE_TRUE_ : (HRESULT)LDAP_COMPARE_FALSE_;
+}
+
+static WINAPI HRESULT tt_LdapSearchExtS(void *hLdap, const WCHAR *base, ULONG scope,
+                                        const WCHAR *filter, WCHAR **attrs, ULONG attrsonly,
+                                        LDAPCONTROLW_ **sctrls, LDAPCONTROLW_ **cctrls,
+                                        void *timeout, ULONG sizelimit, void **res)
+{
+    (void)sctrls; (void)cctrls; (void)timeout;
+    if (!res || !tt_mem_writable(res, sizeof(*res))) return E_POINTER_;
+    *res = nullptr;
+    auto sp = find_session(hLdap);
+    if (!sp) return E_INVALIDARG_;
+    std::u16string b, f;
+    if (base) read_wstr(base, b, 16384);
+    if (filter) read_wstr(filter, f, 16384);
+    auto m = std::make_unique<AdsLdapMsg>();
+    m->results = run_session_search(*sp, b, scope, f, attrs, attrsonly);
+    if (sizelimit && m->results.size() > sizelimit) m->results.resize(sizelimit);
+    *res = store_msg(std::move(m));
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_LdapSearchS(void *hLdap, const WCHAR *base, ULONG scope,
+                                     const WCHAR *filter, WCHAR **attrs, ULONG attrsonly, void **res)
+{
+    return tt_LdapSearchExtS(hLdap, base, scope, filter, attrs, attrsonly, nullptr, nullptr, nullptr, 0, res);
+}
+
+static WINAPI HRESULT tt_LdapSearchST(void *hLdap, const WCHAR *base, ULONG scope,
+                                      const WCHAR *filter, WCHAR **attrs, ULONG attrsonly,
+                                      void *timeout, void **res)
+{
+    return tt_LdapSearchExtS(hLdap, base, scope, filter, attrs, attrsonly, nullptr, nullptr, timeout, 0, res);
+}
+
+static WINAPI HRESULT tt_LdapSearch(void *hLdap, const WCHAR *base, ULONG scope,
+                                    const WCHAR *filter, WCHAR **attrs, ULONG attrsonly, ULONG *msg_id)
+{
+    void *msg = nullptr;
+    HRESULT hr = tt_LdapSearchS(hLdap, base, scope, filter, attrs, attrsonly, &msg);
+    if (msg_id && tt_mem_writable(msg_id, sizeof(ULONG))) {
+        ULONG id = 0;
+        if (msg) {
+            pthread_mutex_lock(&g_ldap_mu);
+            auto it = g_msgs.find(msg);
+            if (it != g_msgs.end()) id = it->second->msg_id;
+            pthread_mutex_unlock(&g_ldap_mu);
+        }
+        *msg_id = id;
+    }
+    return hr;
+}
+
+static WINAPI HRESULT tt_LdapResult(void *hLdap, ULONG msg_id, ULONG all, void *timeout,
+                                    void **res, DWORD *pResType)
+{
+    (void)all; (void)timeout;
+    if (!find_session(hLdap)) return E_INVALIDARG_;
+    if (res && tt_mem_writable(res, sizeof(*res))) {
+        void *found = nullptr;
+        pthread_mutex_lock(&g_ldap_mu);
+        for (const auto &kv : g_msgs) {
+            if (kv.second->msg_id == msg_id || msg_id == (ULONG)-1) {
+                found = kv.first;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&g_ldap_mu);
+        *res = found;
+    }
+    if (pResType && tt_mem_writable(pResType, sizeof(DWORD))) *pResType = 0x65 /* LDAP_RES_SEARCH_RESULT */;
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_LdapParseResult(void *hLdap, void *res, DWORD *err_code,
+                                         WCHAR **matched_dn, WCHAR **err_msg,
+                                         WCHAR ***referrals, LDAPCONTROLW_ ***serverctrls,
+                                         BOOL freeit)
+{
+    (void)hLdap;
+    if (referrals && tt_mem_writable(referrals, sizeof(*referrals))) *referrals = nullptr;
+    if (serverctrls && tt_mem_writable(serverctrls, sizeof(*serverctrls))) *serverctrls = nullptr;
+    DWORD ec = LDAP_SUCCESS_;
+    std::u16string mdn, emsg;
+    pthread_mutex_lock(&g_ldap_mu);
+    auto it = g_msgs.find(res);
+    if (it != g_msgs.end()) {
+        ec = it->second->ldap_err;
+        mdn = it->second->matched_dn;
+        emsg = it->second->err_msg;
+        if (freeit) g_msgs.erase(it);
+    }
+    pthread_mutex_unlock(&g_ldap_mu);
+    if (err_code && tt_mem_writable(err_code, sizeof(DWORD))) *err_code = ec;
+    if (matched_dn && tt_mem_writable(matched_dn, sizeof(*matched_dn)))
+        *matched_dn = mdn.empty() ? nullptr : alloc_ads_u16(mdn);
+    if (err_msg && tt_mem_writable(err_msg, sizeof(*err_msg)))
+        *err_msg = emsg.empty() ? nullptr : alloc_ads_u16(emsg);
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_LdapCreatePageControl(void *hLdap, ULONG page_size, BERVAL_ *cookie,
+                                               UCHAR is_critical, LDAPCONTROLW_ **ctrl)
+{
+    (void)hLdap;
+    if (!ctrl || !tt_mem_writable(ctrl, sizeof(*ctrl))) return E_POINTER_;
+    *ctrl = nullptr;
+    auto *c = (LDAPCONTROLW_ *)tt_AllocADsMem(sizeof(LDAPCONTROLW_));
+    if (!c) return E_OUTOFMEMORY_;
+    c->ldctl_oid = alloc_ads_u16(u"1.2.840.113556.1.4.319");
+    c->ldctl_iscritical = is_critical ? 1 : 0;
+    /* Encode simple 8-byte header [page_size:4][cookie_len:4][cookie] */
+    DWORD clen = (cookie && tt_mem_readable(cookie, sizeof(BERVAL_))) ? cookie->bv_len : 0;
+    c->ldctl_value.bv_len = 8 + clen;
+    c->ldctl_value.bv_val = (char *)tt_AllocADsMem(8 + clen);
+    if (!c->ldctl_value.bv_val) { tt_FreeADsStr(c->ldctl_oid); tt_FreeADsMem(c); return E_OUTOFMEMORY_; }
+    memcpy(c->ldctl_value.bv_val, &page_size, 4);
+    memcpy(c->ldctl_value.bv_val + 4, &clen, 4);
+    if (clen && cookie->bv_val && tt_mem_readable(cookie->bv_val, clen))
+        memcpy(c->ldctl_value.bv_val + 8, cookie->bv_val, clen);
+    *ctrl = c;
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_LdapParsePageControl(void *hLdap, LDAPCONTROLW_ **ctrls,
+                                              ULONG *total_count, BERVAL_ **cookie)
+{
+    (void)hLdap;
+    if (total_count && tt_mem_writable(total_count, sizeof(ULONG))) *total_count = 0;
+    if (cookie && tt_mem_writable(cookie, sizeof(*cookie))) *cookie = nullptr;
+    if (!ctrls || !tt_mem_readable(ctrls, sizeof(void *))) return S_OK_;
+    for (size_t i = 0; i < 64 && tt_mem_readable(ctrls + i, sizeof(void *)) && ctrls[i]; i++) {
+        const LDAPCONTROLW_ *c = ctrls[i];
+        std::u16string oid;
+        if (c->ldctl_oid && read_wstr(c->ldctl_oid, oid, 128) && oid == u"1.2.840.113556.1.4.319") {
+            if (c->ldctl_value.bv_val && c->ldctl_value.bv_len >= 8) {
+                ULONG tc = 0, clen = 0;
+                memcpy(&tc, c->ldctl_value.bv_val, 4);
+                memcpy(&clen, c->ldctl_value.bv_val + 4, 4);
+                if (total_count && tt_mem_writable(total_count, sizeof(ULONG))) *total_count = tc;
+                if (cookie && tt_mem_writable(cookie, sizeof(*cookie)) && clen <= c->ldctl_value.bv_len - 8) {
+                    auto *bv = (BERVAL_ *)tt_AllocADsMem(sizeof(BERVAL_));
+                    if (bv) {
+                        bv->bv_len = clen;
+                        bv->bv_val = clen ? (char *)tt_AllocADsMem(clen) : nullptr;
+                        if (clen && bv->bv_val) memcpy(bv->bv_val, c->ldctl_value.bv_val + 8, clen);
+                        *cookie = bv;
+                    }
+                }
+            }
+            return S_OK_;
+        }
+    }
+    return S_OK_;
+}
+
+static WINAPI void tt_LdapControlFree(LDAPCONTROLW_ *ctrl)
+{
+    if (!ctrl || !tt_mem_readable(ctrl, sizeof(LDAPCONTROLW_))) return;
+    if (ctrl->ldctl_oid) tt_FreeADsStr(ctrl->ldctl_oid);
+    if (ctrl->ldctl_value.bv_val) tt_FreeADsMem(ctrl->ldctl_value.bv_val);
+    tt_FreeADsMem(ctrl);
+}
+
+static WINAPI void tt_LdapControlsFree(LDAPCONTROLW_ **ctrls)
+{
+    if (!ctrls || !tt_mem_readable(ctrls, sizeof(void *))) return;
+    for (size_t i = 0; tt_mem_readable(ctrls + i, sizeof(void *)) && ctrls[i]; i++)
+        tt_LdapControlFree(ctrls[i]);
+    tt_FreeADsMem(ctrls);
+}
+
+static WINAPI HRESULT tt_LdapSearchInitPage(void *hLdap, const WCHAR *base, ULONG scope,
+                                            const WCHAR *filter, WCHAR **attrs, ULONG attrsonly,
+                                            LDAPCONTROLW_ **sctrls, LDAPCONTROLW_ **cctrls,
+                                            ULONG timelimit, ULONG sizelimit, void *sortkeys,
+                                            void **pSearch)
+{
+    (void)sctrls; (void)cctrls; (void)timelimit; (void)sortkeys;
+    if (!pSearch || !tt_mem_writable(pSearch, sizeof(*pSearch))) return E_POINTER_;
+    *pSearch = nullptr;
+    auto sp = find_session(hLdap);
+    if (!sp) return E_INVALIDARG_;
+    std::u16string b, f;
+    if (base) read_wstr(base, b, 16384);
+    if (filter) read_wstr(filter, f, 16384);
+    auto ps = std::make_unique<AdsPageSearch>();
+    ps->ld = sp.get();
+    ps->all_results = run_session_search(*sp, b, scope, f, attrs, attrsonly);
+    if (sizelimit && ps->all_results.size() > sizelimit) ps->all_results.resize(sizelimit);
+    void *key = ps.get();
+    pthread_mutex_lock(&g_ldap_mu);
+    g_pages[key] = std::move(ps);
+    pthread_mutex_unlock(&g_ldap_mu);
+    *pSearch = key;
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_LdapGetNextPageS(void *hLdap, void *hSearch, void *timeout,
+                                          ULONG page_size, ULONG *total_count, void **res)
+{
+    (void)hLdap; (void)timeout;
+    if (!res || !tt_mem_writable(res, sizeof(*res))) return E_POINTER_;
+    *res = nullptr;
+    pthread_mutex_lock(&g_ldap_mu);
+    auto it = g_pages.find(hSearch);
+    if (it == g_pages.end()) {
+        pthread_mutex_unlock(&g_ldap_mu);
+        return E_INVALIDARG_;
+    }
+    auto &ps = *it->second;
+    if (total_count && tt_mem_writable(total_count, sizeof(ULONG)))
+        *total_count = (ULONG)ps.all_results.size();
+    if (ps.offset >= ps.all_results.size()) {
+        pthread_mutex_unlock(&g_ldap_mu);
+        return (HRESULT)(0x80072000u + LDAP_NO_RESULTS_RETURNED_);
+    }
+    size_t take = page_size ? std::min<size_t>(page_size, ps.all_results.size() - ps.offset)
+                            : (ps.all_results.size() - ps.offset);
+    auto m = std::make_unique<AdsLdapMsg>();
+    m->results.assign(ps.all_results.begin() + ps.offset, ps.all_results.begin() + ps.offset + take);
+    ps.offset += take;
+    pthread_mutex_unlock(&g_ldap_mu);
+    *res = store_msg(std::move(m));
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_LdapSearchAbandonPage(void *hLdap, void *hSearch)
+{
+    (void)hLdap;
+    pthread_mutex_lock(&g_ldap_mu);
+    size_t erased = g_pages.erase(hSearch);
+    pthread_mutex_unlock(&g_ldap_mu);
+    return erased ? S_OK_ : E_INVALIDARG_;
+}
+
+static WINAPI HRESULT tt_LdapFirstEntry(void *hLdap, void *res, void **ppEntry)
+{
+    (void)hLdap;
+    if (!ppEntry || !tt_mem_writable(ppEntry, sizeof(*ppEntry))) return E_POINTER_;
+    *ppEntry = nullptr;
+    pthread_mutex_lock(&g_ldap_mu);
+    auto it = g_msgs.find(res);
+    if (it == g_msgs.end() || it->second->results.empty()) {
+        pthread_mutex_unlock(&g_ldap_mu);
+        return S_OK_;
+    }
+    auto cur = std::make_unique<AdsLdapEntryCursor>();
+    cur->msg = it->second.get();
+    cur->index = 0;
+    void *key = cur.get();
+    g_entry_cursors[key] = std::move(cur);
+    pthread_mutex_unlock(&g_ldap_mu);
+    *ppEntry = key;
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_LdapNextEntry(void *hLdap, void *pEntry, void **ppNextEntry)
+{
+    (void)hLdap;
+    if (!ppNextEntry || !tt_mem_writable(ppNextEntry, sizeof(*ppNextEntry))) return E_POINTER_;
+    *ppNextEntry = nullptr;
+    pthread_mutex_lock(&g_ldap_mu);
+    auto it = g_entry_cursors.find(pEntry);
+    if (it == g_entry_cursors.end() || !it->second->msg ||
+        it->second->index + 1 >= it->second->msg->results.size()) {
+        pthread_mutex_unlock(&g_ldap_mu);
+        return S_OK_;
+    }
+    auto cur = std::make_unique<AdsLdapEntryCursor>();
+    cur->msg = it->second->msg;
+    cur->index = it->second->index + 1;
+    void *key = cur.get();
+    g_entry_cursors[key] = std::move(cur);
+    pthread_mutex_unlock(&g_ldap_mu);
+    *ppNextEntry = key;
+    return S_OK_;
+}
+
+static WINAPI int tt_LdapCountEntries(void *hLdap, void *res)
+{
+    (void)hLdap;
+    pthread_mutex_lock(&g_ldap_mu);
+    auto it = g_msgs.find(res);
+    int n = (it != g_msgs.end()) ? (int)it->second->results.size() : 0;
+    pthread_mutex_unlock(&g_ldap_mu);
+    return n;
+}
+
+static const DirEntry *lookup_entry_locked(void *pEntry)
+{
+    auto it = g_entry_cursors.find(pEntry);
+    if (it != g_entry_cursors.end() && it->second->msg &&
+        it->second->index < it->second->msg->results.size())
+        return &it->second->msg->results[it->second->index];
+    auto mit = g_msgs.find(pEntry);
+    if (mit != g_msgs.end() && !mit->second->results.empty())
+        return &mit->second->results[0];
+    return nullptr;
+}
+
+static WINAPI HRESULT tt_LdapGetDn(void *hLdap, void *pEntry, WCHAR **ppszDn)
+{
+    (void)hLdap;
+    if (!ppszDn || !tt_mem_writable(ppszDn, sizeof(*ppszDn))) return E_POINTER_;
+    *ppszDn = nullptr;
+    pthread_mutex_lock(&g_ldap_mu);
+    const DirEntry *e = lookup_entry_locked(pEntry);
+    std::u16string dn = e ? e->dn : std::u16string{};
+    bool ok = (e != nullptr);
+    pthread_mutex_unlock(&g_ldap_mu);
+    if (!ok) return E_INVALIDARG_;
+    *ppszDn = alloc_ads_u16(dn);
+    return *ppszDn ? S_OK_ : E_OUTOFMEMORY_;
+}
+
+static WINAPI HRESULT tt_LdapFirstAttribute(void *hLdap, void *pEntry, void **ppIter, WCHAR **ppszAttr)
+{
+    (void)hLdap;
+    if (ppIter && tt_mem_writable(ppIter, sizeof(*ppIter))) *ppIter = nullptr;
+    if (!ppszAttr || !tt_mem_writable(ppszAttr, sizeof(*ppszAttr))) return E_POINTER_;
+    *ppszAttr = nullptr;
+    pthread_mutex_lock(&g_ldap_mu);
+    const DirEntry *e = lookup_entry_locked(pEntry);
+    if (!e || e->attrs.empty()) {
+        pthread_mutex_unlock(&g_ldap_mu);
+        return S_OK_;
+    }
+    auto iter = std::make_unique<AdsAttrIter>();
+    for (const auto &akv : e->attrs) iter->names.push_back(akv.second.first);
+    std::u16string first = iter->names[0];
+    iter->next_idx = 1;
+    void *key = iter.get();
+    g_attr_iters[key] = std::move(iter);
+    pthread_mutex_unlock(&g_ldap_mu);
+    if (ppIter && tt_mem_writable(ppIter, sizeof(*ppIter))) *ppIter = key;
+    *ppszAttr = alloc_ads_u16(first);
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_LdapNextAttribute(void *hLdap, void *pEntry, void *pIter, WCHAR **ppszAttr)
+{
+    (void)hLdap; (void)pEntry;
+    if (!ppszAttr || !tt_mem_writable(ppszAttr, sizeof(*ppszAttr))) return E_POINTER_;
+    *ppszAttr = nullptr;
+    pthread_mutex_lock(&g_ldap_mu);
+    auto it = g_attr_iters.find(pIter);
+    if (it == g_attr_iters.end() || it->second->next_idx >= it->second->names.size()) {
+        pthread_mutex_unlock(&g_ldap_mu);
+        return S_OK_;
+    }
+    std::u16string next = it->second->names[it->second->next_idx++];
+    pthread_mutex_unlock(&g_ldap_mu);
+    *ppszAttr = alloc_ads_u16(next);
+    return S_OK_;
+}
+
+static WINAPI void tt_LdapAttributeFree(WCHAR *pszAttr)
+{
+    if (pszAttr) tt_FreeADsStr(pszAttr);
+}
+
+static WINAPI HRESULT tt_LdapGetValues(void *hLdap, void *pEntry, const WCHAR *pszAttr,
+                                       WCHAR ***pppszValues, int *pnCount)
+{
+    (void)hLdap;
+    if (pppszValues && tt_mem_writable(pppszValues, sizeof(*pppszValues))) *pppszValues = nullptr;
+    if (pnCount && tt_mem_writable(pnCount, sizeof(int))) *pnCount = 0;
+    std::u16string aname;
+    if (!pszAttr || !read_wstr(pszAttr, aname, 256)) return E_INVALIDARG_;
+    std::vector<std::u16string> vals;
+    pthread_mutex_lock(&g_ldap_mu);
+    const DirEntry *e = lookup_entry_locked(pEntry);
+    if (e) {
+        auto it = e->attrs.find(u16_lower(aname));
+        if (it != e->attrs.end()) vals = it->second.second;
+    }
+    pthread_mutex_unlock(&g_ldap_mu);
+    if (vals.empty()) return S_OK_;
+    auto **arr = (WCHAR **)tt_AllocADsMem((DWORD)((vals.size() + 1) * sizeof(WCHAR *)));
+    if (!arr) return E_OUTOFMEMORY_;
+    for (size_t i = 0; i < vals.size(); i++) arr[i] = alloc_ads_u16(vals[i]);
+    arr[vals.size()] = nullptr;
+    if (pppszValues && tt_mem_writable(pppszValues, sizeof(*pppszValues))) *pppszValues = arr;
+    else {
+        for (size_t i = 0; i < vals.size(); i++) tt_FreeADsStr(arr[i]);
+        tt_FreeADsMem(arr);
+    }
+    if (pnCount && tt_mem_writable(pnCount, sizeof(int))) *pnCount = (int)vals.size();
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_LdapGetValuesLen(void *hLdap, void *pEntry, const WCHAR *pszAttr,
+                                          BERVAL_ ***pppBvals, int *pnCount)
+{
+    (void)hLdap;
+    if (pppBvals && tt_mem_writable(pppBvals, sizeof(*pppBvals))) *pppBvals = nullptr;
+    if (pnCount && tt_mem_writable(pnCount, sizeof(int))) *pnCount = 0;
+    std::u16string aname;
+    if (!pszAttr || !read_wstr(pszAttr, aname, 256)) return E_INVALIDARG_;
+    std::vector<std::u16string> vals;
+    pthread_mutex_lock(&g_ldap_mu);
+    const DirEntry *e = lookup_entry_locked(pEntry);
+    if (e) {
+        auto it = e->attrs.find(u16_lower(aname));
+        if (it != e->attrs.end()) vals = it->second.second;
+    }
+    pthread_mutex_unlock(&g_ldap_mu);
+    if (vals.empty()) return S_OK_;
+    auto **arr = (BERVAL_ **)tt_AllocADsMem((DWORD)((vals.size() + 1) * sizeof(BERVAL_ *)));
+    if (!arr) return E_OUTOFMEMORY_;
+    for (size_t i = 0; i < vals.size(); i++) {
+        std::string a = u16_to_ascii(vals[i]);
+        arr[i] = (BERVAL_ *)tt_AllocADsMem(sizeof(BERVAL_));
+        if (arr[i]) {
+            arr[i]->bv_len = (ULONG)a.size();
+            arr[i]->bv_val = (char *)tt_AllocADsMem((DWORD)(a.size() + 1));
+            if (arr[i]->bv_val) memcpy(arr[i]->bv_val, a.data(), a.size() + 1);
+        }
+    }
+    arr[vals.size()] = nullptr;
+    if (pppBvals && tt_mem_writable(pppBvals, sizeof(*pppBvals))) *pppBvals = arr;
+    if (pnCount && tt_mem_writable(pnCount, sizeof(int))) *pnCount = (int)vals.size();
+    return S_OK_;
+}
+
+static WINAPI void tt_LdapValueFree(WCHAR **ppszValues)
+{
+    if (!ppszValues || !tt_mem_readable(ppszValues, sizeof(void *))) return;
+    for (size_t i = 0; tt_mem_readable(ppszValues + i, sizeof(void *)) && ppszValues[i]; i++)
+        tt_FreeADsStr(ppszValues[i]);
+    tt_FreeADsMem(ppszValues);
+}
+
+static WINAPI void tt_LdapValueFreeLen(BERVAL_ **ppBvals)
+{
+    if (!ppBvals || !tt_mem_readable(ppBvals, sizeof(void *))) return;
+    for (size_t i = 0; tt_mem_readable(ppBvals + i, sizeof(void *)) && ppBvals[i]; i++)
+        tt_BerBvFree(ppBvals[i]);
+    tt_FreeADsMem(ppBvals);
+}
+
+static WINAPI void tt_LdapMsgFree(void *res)
+{
+    if (!res) return;
+    pthread_mutex_lock(&g_ldap_mu);
+    for (auto it = g_entry_cursors.begin(); it != g_entry_cursors.end(); ) {
+        if (it->second->msg == res) it = g_entry_cursors.erase(it);
+        else ++it;
+    }
+    g_msgs.erase(res);
+    pthread_mutex_unlock(&g_ldap_mu);
+}
+
+static WINAPI HRESULT tt_LdapReadAttributeFast(void *hLdap, const WCHAR *dn, const WCHAR *attr,
+                                               WCHAR ***ppValues, int *pnCount)
+{
+    auto sp = find_session(hLdap);
+    if (!sp) return E_INVALIDARG_;
+    if (ppValues && tt_mem_writable(ppValues, sizeof(*ppValues))) *ppValues = nullptr;
+    if (pnCount && tt_mem_writable(pnCount, sizeof(int))) *pnCount = 0;
+    std::u16string d, a;
+    if (dn) read_wstr(dn, d, 16384);
+    if (!attr || !read_wstr(attr, a, 256)) return E_INVALIDARG_;
+    std::vector<std::u16string> vals;
+    pthread_mutex_lock(&sp->mu);
+    auto it = sp->entries.find(u16_lower(d));
+    if (it != sp->entries.end()) {
+        auto ait = it->second.attrs.find(u16_lower(a));
+        if (ait != it->second.attrs.end()) vals = ait->second.second;
+    }
+    pthread_mutex_unlock(&sp->mu);
+    if (vals.empty()) return E_ADS_PROPERTY_NOT_FOUND_;
+    auto **arr = (WCHAR **)tt_AllocADsMem((DWORD)((vals.size() + 1) * sizeof(WCHAR *)));
+    if (!arr) return E_OUTOFMEMORY_;
+    for (size_t i = 0; i < vals.size(); i++) arr[i] = alloc_ads_u16(vals[i]);
+    arr[vals.size()] = nullptr;
+    if (ppValues && tt_mem_writable(ppValues, sizeof(*ppValues))) *ppValues = arr;
+    if (pnCount && tt_mem_writable(pnCount, sizeof(int))) *pnCount = (int)vals.size();
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_LdapReadAttribute(const WCHAR *szServer, const WCHAR *szDn, const WCHAR *szAttr,
+                                           WCHAR ***ppValues, int *pnCount, void *pCreds, DWORD dwPort)
+{
+    void *h = nullptr;
+    HRESULT hr = tt_LdapOpenObject(nullptr, szServer, &h, pCreds, dwPort);
+    if (hr != S_OK_) return hr;
+    hr = tt_LdapReadAttributeFast(h, szDn, szAttr, ppValues, pnCount);
+    tt_LdapCloseObject(h);
+    return hr;
+}
+
+static WINAPI HRESULT tt_LdapReadAttribute2(const WCHAR *szServer, const WCHAR *szDn, const WCHAR *szAttr,
+                                            WCHAR ***ppValues, int *pnCount, void *pCreds, DWORD dwPort,
+                                            BOOL fUseGC, DWORD dwFlags)
+{
+    (void)fUseGC; (void)dwFlags;
+    return tt_LdapReadAttribute(szServer, szDn, szAttr, ppValues, pnCount, pCreds, dwPort);
+}
+
+static WINAPI HRESULT tt_LdapGetSubSchemaSubEntryPath(const WCHAR *szServer, WCHAR **ppszPath,
+                                                      void *pCreds, DWORD dwPort)
+{
+    (void)szServer; (void)pCreds; (void)dwPort;
+    if (!ppszPath || !tt_mem_writable(ppszPath, sizeof(*ppszPath))) return E_POINTER_;
+    *ppszPath = alloc_ads_u16(u"CN=Aggregate,CN=Schema,CN=Configuration,DC=local");
+    return *ppszPath ? S_OK_ : E_OUTOFMEMORY_;
+}
+
+static WINAPI void tt_LdapInitializeSearchPreferences(ADS_SEARCH_PREF_STATE_ *pPrefs, BOOL fDefault)
+{
+    if (!pPrefs || !tt_mem_writable(pPrefs, sizeof(ADS_SEARCH_PREF_STATE_))) return;
+    memset(pPrefs, 0, sizeof(ADS_SEARCH_PREF_STATE_));
+    if (fDefault) {
+        pPrefs->dwSearchScope = 2; /* SUBTREE */
+        pPrefs->dwChaseReferrals = 0x20; /* EXTERNAL */
+        pPrefs->fCacheResults = TRUE;
+    }
+}
+
+static WINAPI HRESULT tt_ReadPagingSupportedAttr(const WCHAR *szServer, BOOL *pfSupported,
+                                                 void *pCreds, DWORD dwPort)
+{
+    (void)szServer; (void)pCreds; (void)dwPort;
+    if (!pfSupported || !tt_mem_writable(pfSupported, sizeof(BOOL))) return E_POINTER_;
+    *pfSupported = TRUE;
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_ReadSecurityDescriptorControlType(const WCHAR *szServer, DWORD *pdwControlType,
+                                                           void *pCreds, DWORD dwPort)
+{
+    (void)szServer; (void)pCreds; (void)dwPort;
+    if (!pdwControlType || !tt_mem_writable(pdwControlType, sizeof(DWORD))) return E_POINTER_;
+    *pdwControlType = 1; /* NT Security Descriptor control supported */
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_ReadServerSupportsIsADControl(const WCHAR *szServer, BOOL *pfSupported,
+                                                       void *pCreds, DWORD dwPort)
+{
+    (void)szServer; (void)pCreds; (void)dwPort;
+    if (!pfSupported || !tt_mem_writable(pfSupported, sizeof(BOOL))) return E_POINTER_;
+    *pfSupported = TRUE;
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_ReadServerSupportsIsADAMControl(const WCHAR *szServer, BOOL *pfSupported,
+                                                         void *pCreds, DWORD dwPort)
+{
+    (void)szServer; (void)pCreds; (void)dwPort;
+    if (!pfSupported || !tt_mem_writable(pfSupported, sizeof(BOOL))) return E_POINTER_;
+    *pfSupported = FALSE;
+    return S_OK_;
+}
+
+/* ==================================================================
+ * 7. Stateful Schema Cache & Definitions (23 exports)
+ * ================================================================== */
+
+struct SchemaClassInfo_ {
+    WCHAR *pszName;
+    WCHAR *pszOID;
+    WCHAR *pszSuperior;
+    DWORD  dwFlags;
+    BOOL   fContainer;
+};
+
+struct SchemaPropInfo_ {
+    WCHAR *pszName;
+    WCHAR *pszOID;
+    DWORD  dwSyntaxId;
+    BOOL   fSingleValued;
+};
+
+struct SchemaCacheObj {
+    std::atomic<LONG> ref{1};
+    std::u16string server;
+    struct ClassRec { std::u16string name, oid, sup; bool container; };
+    struct PropRec  { std::u16string name, oid; DWORD syntax; bool single; };
+    std::vector<ClassRec> classes;
+    std::vector<PropRec> props;
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+
+    SchemaCacheObj() {
+        classes = {
+            { u"top",                u"2.5.6.0",                 u"",          false },
+            { u"container",          u"1.2.840.113556.1.3.23",   u"top",       true  },
+            { u"organizationalUnit", u"2.5.6.5",                 u"top",       true  },
+            { u"domainDNS",          u"1.2.840.113556.1.5.67",   u"top",       true  },
+            { u"user",               u"1.2.840.113556.1.5.9",    u"top",       false },
+            { u"group",              u"1.2.840.113556.1.5.8",    u"top",       false },
+            { u"computer",           u"1.2.840.113556.1.3.30",   u"user",      false },
+        };
+        props = {
+            { u"cn",                   u"2.5.4.3",                 LDAPTYPE_CASEIGNORESTRING_,    true  },
+            { u"ou",                   u"2.5.4.11",                LDAPTYPE_CASEIGNORESTRING_,    true  },
+            { u"dc",                   u"0.9.2342.19200300.100.1.25", LDAPTYPE_CASEIGNORESTRING_, true  },
+            { u"objectClass",          u"2.5.4.0",                 LDAPTYPE_OID_,                 false },
+            { u"distinguishedName",    u"2.5.4.49",                LDAPTYPE_DN_,                  true  },
+            { u"sAMAccountName",       u"1.2.840.113556.1.4.221",  LDAPTYPE_CASEIGNORESTRING_,    true  },
+            { u"objectSid",            u"1.2.840.113556.1.4.146",  LDAPTYPE_OCTETSTRING_,         true  },
+            { u"objectGUID",           u"1.2.840.113556.1.4.2",    LDAPTYPE_OCTETSTRING_,         true  },
+            { u"member",               u"2.5.4.31",                LDAPTYPE_DN_,                  false },
+            { u"description",          u"2.5.4.13",                LDAPTYPE_CASEIGNORESTRING_,    false },
+            { u"whenCreated",          u"1.2.840.113556.1.2.2",    LDAPTYPE_GENERALIZEDTIME_,     true  },
+            { u"userAccountControl",   u"1.2.840.113556.1.4.8",    LDAPTYPE_INTEGER_,             true  },
+            { u"nTSecurityDescriptor", u"1.2.840.113556.1.2.281",  LDAPTYPE_SECURITY_DESCRIPTOR_, true  },
+        };
+    }
+    ~SchemaCacheObj() { pthread_mutex_destroy(&mu); }
+};
+
+static pthread_mutex_t g_schema_mu = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<void *, std::shared_ptr<SchemaCacheObj>> g_schemas;
+static std::unordered_map<std::u16string, std::shared_ptr<SchemaCacheObj>> g_schemas_by_server;
+
+static std::shared_ptr<SchemaCacheObj> find_schema(void *h)
+{
+    pthread_mutex_lock(&g_schema_mu);
+    auto it = g_schemas.find(h);
+    auto sp = (it != g_schemas.end()) ? it->second : nullptr;
+    pthread_mutex_unlock(&g_schema_mu);
+    return sp;
+}
+
+static std::shared_ptr<SchemaCacheObj> get_or_create_schema(const std::u16string &srv, bool bump_handle_ref = false)
+{
+    std::u16string key = u16_lower(srv.empty() ? u"localhost" : srv);
+    pthread_mutex_lock(&g_schema_mu);
+    auto it = g_schemas_by_server.find(key);
+    if (it != g_schemas_by_server.end()) {
+        auto sp = it->second;
+        if (bump_handle_ref) sp->ref.fetch_add(1, std::memory_order_relaxed);
+        g_schemas[sp.get()] = sp;
+        pthread_mutex_unlock(&g_schema_mu);
+        return sp;
+    }
+    auto sp = std::make_shared<SchemaCacheObj>();
+    sp->server = key;
+    g_schemas_by_server[key] = sp;
+    g_schemas[sp.get()] = sp;
+    pthread_mutex_unlock(&g_schema_mu);
+    return sp;
+}
+
+static WINAPI HRESULT tt_SchemaOpen(const WCHAR *szServer, void **phSchema, void *pCreds, DWORD dwPort)
+{
+    (void)pCreds; (void)dwPort;
+    if (!phSchema || !tt_mem_writable(phSchema, sizeof(*phSchema))) return E_POINTER_;
+    std::u16string srv;
+    if (szServer) read_wstr(szServer, srv, 512);
+    auto sp = get_or_create_schema(srv, true);
+    *phSchema = sp.get();
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_SchemaAddRef(void *hSchema)
+{
+    auto sp = find_schema(hSchema);
+    if (!sp) return E_INVALIDARG_;
+    sp->ref.fetch_add(1, std::memory_order_relaxed);
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_SchemaClose(void *hSchema)
+{
+    if (!hSchema) return E_INVALIDARG_;
+    pthread_mutex_lock(&g_schema_mu);
+    auto it = g_schemas.find(hSchema);
+    if (it == g_schemas.end()) {
+        pthread_mutex_unlock(&g_schema_mu);
+        return E_INVALIDARG_;
+    }
+    if (it->second->ref.fetch_sub(1, std::memory_order_acq_rel) <= 1) {
+        g_schemas_by_server.erase(it->second->server);
+        g_schemas.erase(it);
+    }
+    pthread_mutex_unlock(&g_schema_mu);
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_SchemaGetObjectCount(void *hSchema, DWORD *pdwClasses, DWORD *pdwProps)
+{
+    auto sp = find_schema(hSchema);
+    if (!sp) return E_INVALIDARG_;
+    pthread_mutex_lock(&sp->mu);
+    DWORD nc = (DWORD)sp->classes.size();
+    DWORD np = (DWORD)sp->props.size();
+    pthread_mutex_unlock(&sp->mu);
+    if (pdwClasses && tt_mem_writable(pdwClasses, sizeof(DWORD))) *pdwClasses = nc;
+    if (pdwProps && tt_mem_writable(pdwProps, sizeof(DWORD))) *pdwProps = np;
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_SchemaGetClassInfo(void *hSchema, const WCHAR *szClassName, SchemaClassInfo_ **ppInfo)
+{
+    if (!ppInfo || !tt_mem_writable(ppInfo, sizeof(*ppInfo))) return E_POINTER_;
+    *ppInfo = nullptr;
+    auto sp = find_schema(hSchema);
+    std::u16string name;
+    if (!sp || !szClassName || !read_wstr(szClassName, name, 256)) return E_INVALIDARG_;
+    SchemaCacheObj::ClassRec rec;
+    bool found = false;
+    pthread_mutex_lock(&sp->mu);
+    for (const auto &c : sp->classes) {
+        if (u16_ieq(c.name, name)) { rec = c; found = true; break; }
+    }
+    pthread_mutex_unlock(&sp->mu);
+    if (!found) return E_ADS_NO_SUCH_OBJECT_;
+    auto *ci = (SchemaClassInfo_ *)tt_AllocADsMem(sizeof(SchemaClassInfo_));
+    if (!ci) return E_OUTOFMEMORY_;
+    ci->pszName = alloc_ads_u16(rec.name);
+    ci->pszOID = alloc_ads_u16(rec.oid);
+    ci->pszSuperior = alloc_ads_u16(rec.sup);
+    ci->fContainer = rec.container ? TRUE : FALSE;
+    *ppInfo = ci;
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_SchemaGetClassInfoByIndex(void *hSchema, DWORD dwIndex, SchemaClassInfo_ **ppInfo)
+{
+    if (!ppInfo || !tt_mem_writable(ppInfo, sizeof(*ppInfo))) return E_POINTER_;
+    *ppInfo = nullptr;
+    auto sp = find_schema(hSchema);
+    if (!sp) return E_INVALIDARG_;
+    SchemaCacheObj::ClassRec rec;
+    pthread_mutex_lock(&sp->mu);
+    if (dwIndex >= sp->classes.size()) {
+        pthread_mutex_unlock(&sp->mu);
+        return E_ADS_NO_SUCH_OBJECT_;
+    }
+    rec = sp->classes[dwIndex];
+    pthread_mutex_unlock(&sp->mu);
+    auto *ci = (SchemaClassInfo_ *)tt_AllocADsMem(sizeof(SchemaClassInfo_));
+    if (!ci) return E_OUTOFMEMORY_;
+    ci->pszName = alloc_ads_u16(rec.name);
+    ci->pszOID = alloc_ads_u16(rec.oid);
+    ci->pszSuperior = alloc_ads_u16(rec.sup);
+    ci->fContainer = rec.container ? TRUE : FALSE;
+    *ppInfo = ci;
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_SchemaGetPropertyInfo(void *hSchema, const WCHAR *szPropName, SchemaPropInfo_ **ppInfo)
+{
+    if (!ppInfo || !tt_mem_writable(ppInfo, sizeof(*ppInfo))) return E_POINTER_;
+    *ppInfo = nullptr;
+    auto sp = find_schema(hSchema);
+    std::u16string name;
+    if (!sp || !szPropName || !read_wstr(szPropName, name, 256)) return E_INVALIDARG_;
+    SchemaCacheObj::PropRec rec;
+    bool found = false;
+    pthread_mutex_lock(&sp->mu);
+    for (const auto &p : sp->props) {
+        if (u16_ieq(p.name, name)) { rec = p; found = true; break; }
+    }
+    pthread_mutex_unlock(&sp->mu);
+    if (!found) return E_ADS_NO_SUCH_OBJECT_;
+    auto *pi = (SchemaPropInfo_ *)tt_AllocADsMem(sizeof(SchemaPropInfo_));
+    if (!pi) return E_OUTOFMEMORY_;
+    pi->pszName = alloc_ads_u16(rec.name);
+    pi->pszOID = alloc_ads_u16(rec.oid);
+    pi->dwSyntaxId = rec.syntax;
+    pi->fSingleValued = rec.single ? TRUE : FALSE;
+    *ppInfo = pi;
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_SchemaGetPropertyInfoByIndex(void *hSchema, DWORD dwIndex, SchemaPropInfo_ **ppInfo)
+{
+    if (!ppInfo || !tt_mem_writable(ppInfo, sizeof(*ppInfo))) return E_POINTER_;
+    *ppInfo = nullptr;
+    auto sp = find_schema(hSchema);
+    if (!sp) return E_INVALIDARG_;
+    SchemaCacheObj::PropRec rec;
+    pthread_mutex_lock(&sp->mu);
+    if (dwIndex >= sp->props.size()) {
+        pthread_mutex_unlock(&sp->mu);
+        return E_ADS_NO_SUCH_OBJECT_;
+    }
+    rec = sp->props[dwIndex];
+    pthread_mutex_unlock(&sp->mu);
+    auto *pi = (SchemaPropInfo_ *)tt_AllocADsMem(sizeof(SchemaPropInfo_));
+    if (!pi) return E_OUTOFMEMORY_;
+    pi->pszName = alloc_ads_u16(rec.name);
+    pi->pszOID = alloc_ads_u16(rec.oid);
+    pi->dwSyntaxId = rec.syntax;
+    pi->fSingleValued = rec.single ? TRUE : FALSE;
+    *ppInfo = pi;
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_SchemaGetSyntaxOfAttribute(void *hSchema, const WCHAR *szAttr, DWORD *pdwSyntax)
+{
+    if (!pdwSyntax || !tt_mem_writable(pdwSyntax, sizeof(DWORD))) return E_POINTER_;
+    auto sp = find_schema(hSchema);
+    std::u16string name;
+    if (!sp || !szAttr || !read_wstr(szAttr, name, 256)) return E_INVALIDARG_;
+    DWORD syn = 0;
+    bool found = false;
+    pthread_mutex_lock(&sp->mu);
+    for (const auto &p : sp->props) {
+        if (u16_ieq(p.name, name)) { syn = p.syntax; found = true; break; }
+    }
+    pthread_mutex_unlock(&sp->mu);
+    *pdwSyntax = found ? syn : syntax_for_attr_name(name);
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_SchemaIsClassAContainer(void *hSchema, const WCHAR *szClass, BOOL *pfContainer)
+{
+    if (!pfContainer || !tt_mem_writable(pfContainer, sizeof(BOOL))) return E_POINTER_;
+    *pfContainer = FALSE;
+    auto sp = find_schema(hSchema);
+    std::u16string name;
+    if (!sp || !szClass || !read_wstr(szClass, name, 256)) return E_INVALIDARG_;
+    bool found = false, cont = false;
+    pthread_mutex_lock(&sp->mu);
+    for (const auto &c : sp->classes) {
+        if (u16_ieq(c.name, name)) { cont = c.container; found = true; break; }
+    }
+    pthread_mutex_unlock(&sp->mu);
+    if (!found) return E_ADS_NO_SUCH_OBJECT_;
+    *pfContainer = cont ? TRUE : FALSE;
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_SchemaGetStringsFromStringTable(void *hSchema, const DWORD *pdwIds,
+                                                         DWORD dwCount, WCHAR ***pppszStrings)
+{
+    if (!pppszStrings || !tt_mem_writable(pppszStrings, sizeof(*pppszStrings))) return E_POINTER_;
+    *pppszStrings = nullptr;
+    auto sp = find_schema(hSchema);
+    if (!sp) return E_INVALIDARG_;
+    if (dwCount == 0) return S_OK_;
+    if (dwCount > 65536u) return E_OUTOFMEMORY_;
+    if (!pdwIds || !tt_mem_readable(pdwIds, (size_t)dwCount * sizeof(DWORD))) return E_POINTER_;
+    std::vector<DWORD> ids(pdwIds, pdwIds + dwCount);
+    std::vector<std::u16string> snap;
+    snap.reserve(dwCount);
+    pthread_mutex_lock(&sp->mu);
+    for (DWORD id : ids) {
+        if (id < sp->props.size()) snap.push_back(sp->props[id].name);
+        else if (id - sp->props.size() < sp->classes.size())
+            snap.push_back(sp->classes[id - sp->props.size()].name);
+        else snap.emplace_back();
+    }
+    pthread_mutex_unlock(&sp->mu);
+    auto **arr = (WCHAR **)tt_AllocADsMem((DWORD)((size_t)(dwCount + 1) * sizeof(WCHAR *)));
+    if (!arr) return E_OUTOFMEMORY_;
+    for (DWORD i = 0; i < dwCount; i++) arr[i] = alloc_ads_u16(snap[i]);
+    arr[dwCount] = nullptr;
+    *pppszStrings = arr;
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_LdapGetSchemaObjectCount(const WCHAR *szServer, DWORD *pdwClasses,
+                                                  DWORD *pdwProps, void *pCreds, DWORD dwPort)
+{
+    void *hs = nullptr;
+    HRESULT hr = tt_SchemaOpen(szServer, &hs, pCreds, dwPort);
+    if (hr != S_OK_) return hr;
+    hr = tt_SchemaGetObjectCount(hs, pdwClasses, pdwProps);
+    tt_SchemaClose(hs);
+    return hr;
+}
+
+static WINAPI HRESULT tt_LdapGetSyntaxOfAttributeOnServer(const WCHAR *szServer, const WCHAR *szAttr,
+                                                          DWORD *pdwSyntax, void *pCreds,
+                                                          DWORD dwPort, BOOL fForce)
+{
+    (void)fForce;
+    void *hs = nullptr;
+    HRESULT hr = tt_SchemaOpen(szServer, &hs, pCreds, dwPort);
+    if (hr != S_OK_) return hr;
+    hr = tt_SchemaGetSyntaxOfAttribute(hs, szAttr, pdwSyntax);
+    tt_SchemaClose(hs);
+    return hr;
+}
+
+static WINAPI HRESULT tt_LdapIsClassNameValidOnServer(const WCHAR *szServer, const WCHAR *szClass,
+                                                      BOOL *pfValid, void *pCreds, DWORD dwPort)
+{
+    if (!pfValid || !tt_mem_writable(pfValid, sizeof(BOOL))) return E_POINTER_;
+    *pfValid = FALSE;
+    void *hs = nullptr;
+    HRESULT hr = tt_SchemaOpen(szServer, &hs, pCreds, dwPort);
+    if (hr != S_OK_) return hr;
+    SchemaClassInfo_ *ci = nullptr;
+    hr = tt_SchemaGetClassInfo(hs, szClass, &ci);
+    if (hr == S_OK_ && ci) {
+        *pfValid = TRUE;
+        if (ci->pszName) tt_FreeADsStr(ci->pszName);
+        if (ci->pszOID) tt_FreeADsStr(ci->pszOID);
+        if (ci->pszSuperior) tt_FreeADsStr(ci->pszSuperior);
+        tt_FreeADsMem(ci);
+    }
+    tt_SchemaClose(hs);
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_LdapMakeSchemaCacheObsolete(const WCHAR *szServer, void *pCreds, DWORD dwPort)
+{
+    (void)pCreds; (void)dwPort;
+    std::u16string srv;
+    if (szServer) read_wstr(szServer, srv, 512);
+    std::u16string key = u16_lower(srv.empty() ? u"localhost" : srv);
+    pthread_mutex_lock(&g_schema_mu);
+    auto it = g_schemas_by_server.find(key);
+    if (it != g_schemas_by_server.end()) {
+        g_schemas.erase(it->second.get());
+        g_schemas_by_server.erase(it);
+    }
+    pthread_mutex_unlock(&g_schema_mu);
+    return S_OK_;
+}
+
+/* Custom schema definition APIs */
+static WINAPI HRESULT tt_ADsCreateAttributeDefinition(const WCHAR *pszAttrName, const void *pAttrDef)
+{
+    std::u16string name;
+    if (!pszAttrName || !read_wstr(pszAttrName, name, 256) || name.empty() || !pAttrDef)
+        return E_INVALIDARG_;
+    auto sp = get_or_create_schema(u"localhost");
+    pthread_mutex_lock(&sp->mu);
+    for (const auto &p : sp->props) {
+        if (u16_ieq(p.name, name)) {
+            pthread_mutex_unlock(&sp->mu);
+            return E_ADS_OBJECT_EXISTS_;
+        }
+    }
+    sp->props.push_back({ name, u"1.2.840.113556.1.4.9999", LDAPTYPE_CASEIGNORESTRING_, false });
+    pthread_mutex_unlock(&sp->mu);
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_ADsWriteAttributeDefinition(const WCHAR *pszAttrName, const void *pAttrDef)
+{
+    std::u16string name;
+    if (!pszAttrName || !read_wstr(pszAttrName, name, 256) || name.empty() || !pAttrDef)
+        return E_INVALIDARG_;
+    auto sp = get_or_create_schema(u"localhost");
+    pthread_mutex_lock(&sp->mu);
+    for (auto &p : sp->props) {
+        if (u16_ieq(p.name, name)) {
+            pthread_mutex_unlock(&sp->mu);
+            return S_OK_;
+        }
+    }
+    sp->props.push_back({ name, u"1.2.840.113556.1.4.9999", LDAPTYPE_CASEIGNORESTRING_, false });
+    pthread_mutex_unlock(&sp->mu);
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_ADsDeleteAttributeDefinition(const WCHAR *pszAttrName)
+{
+    std::u16string name;
+    if (!pszAttrName || !read_wstr(pszAttrName, name, 256) || name.empty())
+        return E_INVALIDARG_;
+    auto sp = get_or_create_schema(u"localhost");
+    pthread_mutex_lock(&sp->mu);
+    auto it = std::find_if(sp->props.begin(), sp->props.end(),
+                           [&](const auto &p) { return u16_ieq(p.name, name); });
+    if (it == sp->props.end()) {
+        pthread_mutex_unlock(&sp->mu);
+        return E_ADS_NO_SUCH_OBJECT_;
+    }
+    sp->props.erase(it);
+    pthread_mutex_unlock(&sp->mu);
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_ADsCreateClassDefinition(const WCHAR *pszClassName, const void *pClassDef)
+{
+    std::u16string name;
+    if (!pszClassName || !read_wstr(pszClassName, name, 256) || name.empty() || !pClassDef)
+        return E_INVALIDARG_;
+    auto sp = get_or_create_schema(u"localhost");
+    pthread_mutex_lock(&sp->mu);
+    for (const auto &c : sp->classes) {
+        if (u16_ieq(c.name, name)) {
+            pthread_mutex_unlock(&sp->mu);
+            return E_ADS_OBJECT_EXISTS_;
+        }
+    }
+    sp->classes.push_back({ name, u"1.2.840.113556.1.5.9999", u"top", false });
+    pthread_mutex_unlock(&sp->mu);
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_ADsWriteClassDefinition(const WCHAR *pszClassName, const void *pClassDef)
+{
+    std::u16string name;
+    if (!pszClassName || !read_wstr(pszClassName, name, 256) || name.empty() || !pClassDef)
+        return E_INVALIDARG_;
+    auto sp = get_or_create_schema(u"localhost");
+    pthread_mutex_lock(&sp->mu);
+    for (auto &c : sp->classes) {
+        if (u16_ieq(c.name, name)) {
+            pthread_mutex_unlock(&sp->mu);
+            return S_OK_;
+        }
+    }
+    sp->classes.push_back({ name, u"1.2.840.113556.1.5.9999", u"top", false });
+    pthread_mutex_unlock(&sp->mu);
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_ADsDeleteClassDefinition(const WCHAR *pszClassName)
+{
+    std::u16string name;
+    if (!pszClassName || !read_wstr(pszClassName, name, 256) || name.empty())
+        return E_INVALIDARG_;
+    auto sp = get_or_create_schema(u"localhost");
+    pthread_mutex_lock(&sp->mu);
+    auto it = std::find_if(sp->classes.begin(), sp->classes.end(),
+                           [&](const auto &c) { return u16_ieq(c.name, name); });
+    if (it == sp->classes.end()) {
+        pthread_mutex_unlock(&sp->mu);
+        return E_ADS_NO_SUCH_OBJECT_;
+    }
+    sp->classes.erase(it);
+    pthread_mutex_unlock(&sp->mu);
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_ADsEnumAttributes(const WCHAR *szServer, const WCHAR *szAttr,
+                                           void *pCreds, DWORD dwPort,
+                                           WCHAR **pAttrNames, DWORD dwNumAttrs,
+                                           void **ppAttrDef, DWORD *pdwNumRet,
+                                           DWORD dwFlags, void *pReserved1, void *pReserved2)
+{
+    (void)szAttr; (void)pCreds; (void)dwPort; (void)pAttrNames; (void)dwNumAttrs;
+    (void)dwFlags; (void)pReserved1; (void)pReserved2;
+    if (!ppAttrDef || !pdwNumRet ||
+        !tt_mem_writable(ppAttrDef, sizeof(*ppAttrDef)) ||
+        !tt_mem_writable(pdwNumRet, sizeof(DWORD)))
+        return E_POINTER_;
+    std::u16string srv;
+    if (szServer) read_wstr(szServer, srv, 512);
+    auto sp = get_or_create_schema(srv);
+    std::vector<std::u16string> snap;
+    pthread_mutex_lock(&sp->mu);
+    snap.reserve(sp->props.size());
+    for (const auto &p : sp->props) snap.push_back(p.name);
+    pthread_mutex_unlock(&sp->mu);
+    DWORD cnt = (DWORD)snap.size();
+    auto **names = (WCHAR **)tt_AllocADsMem((DWORD)((size_t)(cnt + 1) * sizeof(WCHAR *)));
+    if (names) {
+        for (DWORD i = 0; i < cnt; i++) names[i] = alloc_ads_u16(snap[i]);
+        names[cnt] = nullptr;
+    }
+    *ppAttrDef = names;
+    *pdwNumRet = names ? cnt : 0;
+    return names ? S_OK_ : E_OUTOFMEMORY_;
+}
+
+static WINAPI HRESULT tt_ADsEnumClasses(WCHAR **pClassNames, DWORD dwNumClasses,
+                                        void **ppClassDef, DWORD *pdwNumRet)
+{
+    (void)pClassNames; (void)dwNumClasses;
+    if (!ppClassDef || !pdwNumRet ||
+        !tt_mem_writable(ppClassDef, sizeof(*ppClassDef)) ||
+        !tt_mem_writable(pdwNumRet, sizeof(DWORD)))
+        return E_POINTER_;
+    auto sp = get_or_create_schema(u"localhost");
+    std::vector<std::u16string> snap;
+    pthread_mutex_lock(&sp->mu);
+    snap.reserve(sp->classes.size());
+    for (const auto &c : sp->classes) snap.push_back(c.name);
+    pthread_mutex_unlock(&sp->mu);
+    DWORD cnt = (DWORD)snap.size();
+    auto **names = (WCHAR **)tt_AllocADsMem((DWORD)((size_t)(cnt + 1) * sizeof(WCHAR *)));
+    if (names) {
+        for (DWORD i = 0; i < cnt; i++) names[i] = alloc_ads_u16(snap[i]);
+        names[cnt] = nullptr;
+    }
+    *ppClassDef = names;
+    *pdwNumRet = names ? cnt : 0;
+    return names ? S_OK_ : E_OUTOFMEMORY_;
+}
+
+/* ==================================================================
+ * 8. High-Level ADSI* & ADs* Object / Attribute / Search Layer (35)
+ * ================================================================== */
+
+struct AdsiObjectHandle {
+    std::shared_ptr<AdsLdpSession> sess;
+    std::u16string ads_path;
+    std::u16string dn;
+    ADS_SEARCH_PREF_STATE_ prefs{};
+};
+
+static pthread_mutex_t g_adsi_mu = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<void *, std::unique_ptr<AdsiObjectHandle>> g_adsi_objs;
+
+static AdsiObjectHandle *find_adsi_obj_locked(void *h)
+{
+    auto it = g_adsi_objs.find(h);
+    return (it != g_adsi_objs.end()) ? it->second.get() : nullptr;
+}
+
+static std::u16string adsvalue_to_u16(const ADSVALUE_ &v)
+{
+    switch (v.dwType) {
+    case ADSTYPE_DN_STRING_:
+    case ADSTYPE_CASE_EXACT_STRING_:
+    case ADSTYPE_CASE_IGNORE_STRING_:
+    case ADSTYPE_PRINTABLE_STRING_:
+    case ADSTYPE_NUMERIC_STRING_:
+    case ADSTYPE_OBJECT_CLASS_: {
+        std::u16string s;
+        if (v.DNString) read_wstr(v.DNString, s, 16384);
+        return s;
+    }
+    case ADSTYPE_BOOLEAN_:
+        return v.Boolean ? u"TRUE" : u"FALSE";
+    case ADSTYPE_INTEGER_: {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%ld", (long)v.Integer);
+        return ascii_to_u16(buf);
+    }
+    case ADSTYPE_LARGE_INTEGER_: {
+        char buf[48];
+        snprintf(buf, sizeof(buf), "%lld", (long long)v.LargeInteger);
+        return ascii_to_u16(buf);
+    }
+    case ADSTYPE_OCTET_STRING_:
+    case ADSTYPE_NT_SECURITY_DESCRIPTOR_: {
+        WCHAR *hw = nullptr;
+        if (tt_LdapTypeBinaryToString(v.OctetString.lpValue, v.OctetString.dwLength, &hw) == S_OK_ && hw) {
+            std::u16string hs;
+            read_wstr(hw, hs, 65536);
+            tt_FreeADsStr(hw);
+            return hs;
+        }
+        return {};
+    }
+    default:
+        return {};
+    }
+}
+
+static void apply_ads_attr_info(DirEntry &e, const ADS_ATTR_INFO_ *attrs, DWORD num_attrs, DWORD *modified_out)
+{
+    DWORD mod_cnt = 0;
+    if (!attrs || !num_attrs || num_attrs > 4096u ||
+        !tt_mem_readable(attrs, (size_t)num_attrs * sizeof(ADS_ATTR_INFO_))) {
+        if (modified_out) *modified_out = 0;
+        return;
+    }
+    for (DWORD i = 0; i < num_attrs; i++) {
+        const ADS_ATTR_INFO_ &ai = attrs[i];
+        std::u16string name;
+        if (!ai.pszAttrName || !read_wstr(ai.pszAttrName, name, 256) || name.empty()) continue;
+        std::u16string lo = u16_lower(name);
+        std::vector<std::u16string> vals;
+        if (ai.pADsValues && ai.dwNumValues && ai.dwNumValues <= 65536u &&
+            tt_mem_readable(ai.pADsValues, (size_t)ai.dwNumValues * sizeof(ADSVALUE_))) {
+            for (DWORD j = 0; j < ai.dwNumValues; j++)
+                vals.push_back(adsvalue_to_u16(ai.pADsValues[j]));
+        }
+        switch (ai.dwControlCode) {
+        case ADS_ATTR_CLEAR_:
+            e.attrs.erase(lo);
+            mod_cnt++;
+            break;
+        case ADS_ATTR_APPEND_: {
+            auto &slot = e.attrs[lo];
+            if (slot.first.empty()) slot.first = name;
+            slot.second.insert(slot.second.end(), vals.begin(), vals.end());
+            mod_cnt++;
+            break;
+        }
+        case ADS_ATTR_DELETE_: {
+            auto it = e.attrs.find(lo);
+            if (it != e.attrs.end()) {
+                for (const auto &rm : vals)
+                    it->second.second.erase(
+                        std::remove_if(it->second.second.begin(), it->second.second.end(),
+                                       [&](const std::u16string &x) { return u16_ieq(x, rm); }),
+                        it->second.second.end());
+                if (it->second.second.empty()) e.attrs.erase(it);
+                mod_cnt++;
+            }
+            break;
+        }
+        case ADS_ATTR_UPDATE_:
+        default:
+            e.attrs[lo] = { name, std::move(vals) };
+            mod_cnt++;
+            break;
+        }
+    }
+    if (modified_out) *modified_out = mod_cnt;
+}
+
+static void fill_ads_values_from_strings(const std::u16string &attr_name,
+                                         const std::vector<std::u16string> &vals,
+                                         DWORD &ads_type_out,
+                                         ADSVALUE_ *&arr_out,
+                                         DWORD &cnt_out)
+{
+    DWORD syn = syntax_for_attr_name(attr_name);
+    ads_type_out = tt_MapLDAPTypeToADSType(syn);
+    cnt_out = (DWORD)vals.size();
+    if (vals.empty()) { arr_out = nullptr; return; }
+    arr_out = (ADSVALUE_ *)tt_AllocADsMem(cnt_out * (DWORD)sizeof(ADSVALUE_));
+    if (!arr_out) { cnt_out = 0; return; }
+    for (DWORD i = 0; i < cnt_out; i++) {
+        arr_out[i].dwType = ads_type_out;
+        if (ads_type_out == ADSTYPE_INTEGER_)
+            arr_out[i].Integer = (LONG)strtol(u16_to_ascii(vals[i]).c_str(), nullptr, 10);
+        else if (ads_type_out == ADSTYPE_LARGE_INTEGER_)
+            arr_out[i].LargeInteger = strtoll(u16_to_ascii(vals[i]).c_str(), nullptr, 10);
+        else if (ads_type_out == ADSTYPE_BOOLEAN_)
+            arr_out[i].Boolean = u16_ieq(vals[i], u"TRUE") ? 1u : 0u;
+        else if (ads_type_out == ADSTYPE_OCTET_STRING_ || ads_type_out == ADSTYPE_NT_SECURITY_DESCRIPTOR_) {
+            std::string a = u16_to_ascii(vals[i]);
+            arr_out[i].OctetString.dwLength = (DWORD)a.size();
+            arr_out[i].OctetString.lpValue = (BYTE *)tt_AllocADsMem((DWORD)(a.size() + 1));
+            if (arr_out[i].OctetString.lpValue) memcpy(arr_out[i].OctetString.lpValue, a.data(), a.size());
+        } else {
+            arr_out[i].CaseIgnoreString = alloc_ads_u16(vals[i]);
+        }
+    }
+}
+
+static WINAPI HRESULT tt_ADSIOpenDSObject(const WCHAR *pszDNName, const WCHAR *pszUserName,
+                                          const WCHAR *pszPassword, DWORD dwReserved, void **phDSObject)
+{
+    (void)pszUserName; (void)pszPassword; (void)dwReserved;
+    if (!phDSObject || !tt_mem_writable(phDSObject, sizeof(*phDSObject))) return E_POINTER_;
+    *phDSObject = nullptr;
+    std::u16string path;
+    if (!pszDNName || !read_wstr(pszDNName, path, 32768) || path.empty()) return E_ADS_BAD_PATHNAME_;
+
+    std::u16string prov, srv, dn;
+    DWORD port = 389;
+    if (!split_ads_path(path, prov, srv, port, dn)) {
+        /* Allow raw DN as well */
+        dn = path;
+    }
+
+    auto obj = std::make_unique<AdsiObjectHandle>();
+    obj->sess = std::make_shared<AdsLdpSession>();
+    obj->sess->server = srv.empty() ? local_computer_dns() : srv;
+    obj->sess->port = port;
+    obj->ads_path = path;
+    obj->dn = dn;
+    tt_LdapInitializeSearchPreferences(&obj->prefs, TRUE);
+
+    /* Ensure the target DN exists as a container if opened */
+    std::u16string dlo = u16_lower(dn);
+    if (!obj->sess->entries.count(dlo)) {
+        DirEntry e;
+        e.dn = dn;
+        e.attrs[u"distinguishedname"] = { u"distinguishedName", { dn } };
+        e.attrs[u"objectclass"] = { u"objectClass", { u"top", u"container" } };
+        obj->sess->entries[dlo] = std::move(e);
+    }
+
+    void *key = obj.get();
+    pthread_mutex_lock(&g_adsi_mu);
+    g_adsi_objs[key] = std::move(obj);
+    pthread_mutex_unlock(&g_adsi_mu);
+    *phDSObject = key;
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_ADSICloseDSObject(void *hDSObject)
+{
+    if (!hDSObject) return E_INVALIDARG_;
+    pthread_mutex_lock(&g_adsi_mu);
+    size_t erased = g_adsi_objs.erase(hDSObject);
+    pthread_mutex_unlock(&g_adsi_mu);
+    return erased ? S_OK_ : E_INVALIDARG_;
+}
+
+static WINAPI HRESULT tt_ADSICreateDSObject(void *hDSObject, const WCHAR *pszRDNName,
+                                            ADS_ATTR_INFO_ *pAttributeEntries, DWORD dwNumAttributes)
+{
+    std::u16string rdn;
+    if (!pszRDNName || !read_wstr(pszRDNName, rdn, 1024) || rdn.empty()) return E_INVALIDARG_;
+    pthread_mutex_lock(&g_adsi_mu);
+    auto *o = find_adsi_obj_locked(hDSObject);
+    auto sess = o ? o->sess : nullptr;
+    std::u16string base = o ? o->dn : std::u16string{};
+    pthread_mutex_unlock(&g_adsi_mu);
+    if (!sess) return E_INVALIDARG_;
+
+    std::u16string full_dn = base.empty() ? rdn : (rdn + u"," + base);
+    std::u16string lo = u16_lower(full_dn);
+    pthread_mutex_lock(&sess->mu);
+    if (sess->entries.count(lo)) {
+        pthread_mutex_unlock(&sess->mu);
+        return E_ADS_OBJECT_EXISTS_;
+    }
+    DirEntry e;
+    e.dn = full_dn;
+    e.attrs[u"distinguishedname"] = { u"distinguishedName", { full_dn } };
+    size_t eq = rdn.find(u'=');
+    if (eq != std::u16string::npos)
+        e.attrs[u16_lower(rdn.substr(0, eq))] = { rdn.substr(0, eq), { rdn.substr(eq + 1) } };
+    apply_ads_attr_info(e, pAttributeEntries, dwNumAttributes, nullptr);
+    if (!e.attrs.count(u"objectclass"))
+        e.attrs[u"objectclass"] = { u"objectClass", { u"top" } };
+    sess->entries[lo] = std::move(e);
+    pthread_mutex_unlock(&sess->mu);
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_ADSIDeleteDSObject(void *hDSObject, const WCHAR *pszRDNName)
+{
+    std::u16string rdn;
+    if (!pszRDNName || !read_wstr(pszRDNName, rdn, 1024) || rdn.empty()) return E_INVALIDARG_;
+    pthread_mutex_lock(&g_adsi_mu);
+    auto *o = find_adsi_obj_locked(hDSObject);
+    auto sess = o ? o->sess : nullptr;
+    std::u16string base = o ? o->dn : std::u16string{};
+    pthread_mutex_unlock(&g_adsi_mu);
+    if (!sess) return E_INVALIDARG_;
+    std::u16string full_dn = base.empty() ? rdn : (rdn + u"," + base);
+    pthread_mutex_lock(&sess->mu);
+    size_t erased = sess->entries.erase(u16_lower(full_dn));
+    pthread_mutex_unlock(&sess->mu);
+    return erased ? S_OK_ : E_ADS_NO_SUCH_OBJECT_;
+}
+
+static WINAPI HRESULT tt_ADSIModifyRdn(void *hDSObject, const WCHAR *pszOldRdn, const WCHAR *pszNewRdn)
+{
+    std::u16string old_r, new_r;
+    if (!pszOldRdn || !read_wstr(pszOldRdn, old_r, 1024) ||
+        !pszNewRdn || !read_wstr(pszNewRdn, new_r, 1024))
+        return E_INVALIDARG_;
+    pthread_mutex_lock(&g_adsi_mu);
+    auto *o = find_adsi_obj_locked(hDSObject);
+    auto sess = o ? o->sess : nullptr;
+    std::u16string base = o ? o->dn : std::u16string{};
+    pthread_mutex_unlock(&g_adsi_mu);
+    if (!sess) return E_INVALIDARG_;
+    std::u16string old_dn = base.empty() ? old_r : (old_r + u"," + base);
+    std::u16string new_dn = base.empty() ? new_r : (new_r + u"," + base);
+    std::u16string old_lo = u16_lower(old_dn), new_lo = u16_lower(new_dn);
+    pthread_mutex_lock(&sess->mu);
+    auto it = sess->entries.find(old_lo);
+    if (it == sess->entries.end()) {
+        pthread_mutex_unlock(&sess->mu);
+        return E_ADS_NO_SUCH_OBJECT_;
+    }
+    DirEntry moved = std::move(it->second);
+    sess->entries.erase(it);
+    moved.dn = new_dn;
+    moved.attrs[u"distinguishedname"] = { u"distinguishedName", { new_dn } };
+    sess->entries[new_lo] = std::move(moved);
+    pthread_mutex_unlock(&sess->mu);
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_ADSIGetObjectAttributes(void *hDSObject, WCHAR **pAttributeNames,
+                                                 DWORD dwNumberAttributes,
+                                                 ADS_ATTR_INFO_ **ppAttributeEntries,
+                                                 DWORD *pdwNumAttributesReturned)
+{
+    if (!ppAttributeEntries || !pdwNumAttributesReturned ||
+        !tt_mem_writable(ppAttributeEntries, sizeof(*ppAttributeEntries)) ||
+        !tt_mem_writable(pdwNumAttributesReturned, sizeof(DWORD)))
+        return E_POINTER_;
+    *ppAttributeEntries = nullptr;
+    *pdwNumAttributesReturned = 0;
+
+    pthread_mutex_lock(&g_adsi_mu);
+    auto *o = find_adsi_obj_locked(hDSObject);
+    auto sess = o ? o->sess : nullptr;
+    std::u16string dn = o ? o->dn : std::u16string{};
+    pthread_mutex_unlock(&g_adsi_mu);
+    if (!sess) return E_INVALIDARG_;
+
+    std::set<std::u16string> want;
+    if (pAttributeNames && dwNumberAttributes != (DWORD)-1) {
+        for (DWORD i = 0; i < dwNumberAttributes; i++) {
+            if (!tt_mem_readable(pAttributeNames + i, sizeof(WCHAR *))) break;
+            std::u16string a;
+            if (pAttributeNames[i] && read_wstr(pAttributeNames[i], a, 256))
+                want.insert(u16_lower(a));
+        }
+    }
+
+    std::vector<std::pair<std::u16string, std::vector<std::u16string>>> found;
+    pthread_mutex_lock(&sess->mu);
+    auto it = sess->entries.find(u16_lower(dn));
+    if (it != sess->entries.end()) {
+        for (const auto &akv : it->second.attrs) {
+            if (!want.empty() && want.find(akv.first) == want.end()) continue;
+            found.push_back(akv.second);
+        }
+    }
+    pthread_mutex_unlock(&sess->mu);
+
+    if (found.empty()) return S_OK_;
+    auto *out = (ADS_ATTR_INFO_ *)tt_AllocADsMem((DWORD)(found.size() * sizeof(ADS_ATTR_INFO_)));
+    if (!out) return E_OUTOFMEMORY_;
+    for (size_t i = 0; i < found.size(); i++) {
+        out[i].pszAttrName = alloc_ads_u16(found[i].first);
+        out[i].dwControlCode = ADS_ATTR_UPDATE_;
+        fill_ads_values_from_strings(found[i].first, found[i].second,
+                                     out[i].dwADsType, out[i].pADsValues, out[i].dwNumValues);
+    }
+    *ppAttributeEntries = out;
+    *pdwNumAttributesReturned = (DWORD)found.size();
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_ADSISetObjectAttributes(void *hDSObject, const ADS_ATTR_INFO_ *pAttributeEntries,
+                                                 DWORD dwNumAttributes, DWORD *pdwNumAttributesModified)
+{
+    if (pdwNumAttributesModified && tt_mem_writable(pdwNumAttributesModified, sizeof(DWORD)))
+        *pdwNumAttributesModified = 0;
+    pthread_mutex_lock(&g_adsi_mu);
+    auto *o = find_adsi_obj_locked(hDSObject);
+    auto sess = o ? o->sess : nullptr;
+    std::u16string dn = o ? o->dn : std::u16string{};
+    pthread_mutex_unlock(&g_adsi_mu);
+    if (!sess) return E_INVALIDARG_;
+
+    DWORD mod = 0;
+    pthread_mutex_lock(&sess->mu);
+    auto it = sess->entries.find(u16_lower(dn));
+    if (it == sess->entries.end()) {
+        pthread_mutex_unlock(&sess->mu);
+        return E_ADS_NO_SUCH_OBJECT_;
+    }
+    apply_ads_attr_info(it->second, pAttributeEntries, dwNumAttributes, &mod);
+    pthread_mutex_unlock(&sess->mu);
+    if (pdwNumAttributesModified && tt_mem_writable(pdwNumAttributesModified, sizeof(DWORD)))
+        *pdwNumAttributesModified = mod;
+    return S_OK_;
+}
+
+static void apply_search_prefs(ADS_SEARCH_PREF_STATE_ &prefs, ADS_SEARCHPREF_INFO_ *pSearchPrefs, DWORD dwNumPrefs)
+{
+    if (!pSearchPrefs || !dwNumPrefs || dwNumPrefs > 4096u) return;
+    size_t bytes = (size_t)dwNumPrefs * sizeof(ADS_SEARCHPREF_INFO_);
+    if (!tt_mem_readable(pSearchPrefs, bytes) || !tt_mem_writable(pSearchPrefs, bytes))
+        return;
+    for (DWORD i = 0; i < dwNumPrefs; i++) {
+        auto &sp = pSearchPrefs[i];
+        switch (sp.dwSearchPref) {
+        case 0 /* ASYNCHRONOUS */:    prefs.fAsynchronous = (sp.vValue.Boolean != 0); break;
+        case 1 /* DEREF_ALIASES */:   prefs.fDerefAliases = (sp.vValue.Integer != 0); break;
+        case 2 /* SIZE_LIMIT */:      prefs.dwSizeLimit = (DWORD)sp.vValue.Integer; break;
+        case 3 /* TIME_LIMIT */:      prefs.dwTimeLimit = (DWORD)sp.vValue.Integer; break;
+        case 4 /* ATTRIBTYPES_ONLY */:prefs.fAttrTypesOnly = (sp.vValue.Boolean != 0); break;
+        case 5 /* SEARCH_SCOPE */:    prefs.dwSearchScope = (DWORD)sp.vValue.Integer; break;
+        case 7 /* PAGESIZE */:        prefs.dwPageSize = (DWORD)sp.vValue.Integer; break;
+        case 9 /* CHASE_REFERRALS */: prefs.dwChaseReferrals = (DWORD)sp.vValue.Integer; break;
+        case 11 /* CACHE_RESULTS */:  prefs.fCacheResults = (sp.vValue.Boolean != 0); break;
+        case 14 /* TOMBSTONE */:      prefs.fTombstone = (sp.vValue.Boolean != 0); break;
+        default: break;
+        }
+        sp.dwStatus = 0 /* ADS_STATUS_S_OK */;
+    }
+}
+
+static WINAPI HRESULT tt_ADSISetSearchPreference(void *hDSObject, ADS_SEARCHPREF_INFO_ *pSearchPrefs, DWORD dwNumPrefs)
+{
+    pthread_mutex_lock(&g_adsi_mu);
+    auto *o = find_adsi_obj_locked(hDSObject);
+    if (!o) {
+        pthread_mutex_unlock(&g_adsi_mu);
+        return E_INVALIDARG_;
+    }
+    apply_search_prefs(o->prefs, pSearchPrefs, dwNumPrefs);
+    pthread_mutex_unlock(&g_adsi_mu);
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_ADSIExecuteSearch(void *hDSObject, const WCHAR *pszSearchFilter,
+                                           WCHAR **pAttributeNames, DWORD dwNumberAttributes,
+                                           void **phSearchResult)
+{
+    if (!phSearchResult || !tt_mem_writable(phSearchResult, sizeof(*phSearchResult))) return E_POINTER_;
+    *phSearchResult = nullptr;
+    pthread_mutex_lock(&g_adsi_mu);
+    auto *o = find_adsi_obj_locked(hDSObject);
+    auto sess = o ? o->sess : nullptr;
+    std::u16string base = o ? o->dn : std::u16string{};
+    ADS_SEARCH_PREF_STATE_ prefs = o ? o->prefs : ADS_SEARCH_PREF_STATE_{};
+    pthread_mutex_unlock(&g_adsi_mu);
+    if (!sess) return E_INVALIDARG_;
+
+    std::u16string filt;
+    if (pszSearchFilter) read_wstr(pszSearchFilter, filt, 16384);
+
+    std::vector<WCHAR *> attr_ptrs;
+    if (pAttributeNames && dwNumberAttributes != (DWORD)-1) {
+        for (DWORD i = 0; i < dwNumberAttributes; i++) {
+            if (!tt_mem_readable(pAttributeNames + i, sizeof(WCHAR *))) break;
+            if (pAttributeNames[i]) attr_ptrs.push_back(pAttributeNames[i]);
+        }
+        attr_ptrs.push_back(nullptr);
+    }
+
+    auto sh = std::make_unique<AdsSearchHandle>();
+    sh->ld = sess.get();
+    sh->prefs = prefs;
+    sh->rows = run_session_search(*sess, base, prefs.dwSearchScope, filt,
+                                  attr_ptrs.empty() ? nullptr : attr_ptrs.data(),
+                                  prefs.fAttrTypesOnly ? 1u : 0u);
+    if (prefs.dwSizeLimit && sh->rows.size() > prefs.dwSizeLimit) sh->rows.resize(prefs.dwSizeLimit);
+    void *key = sh.get();
+    pthread_mutex_lock(&g_ldap_mu);
+    g_searches[key] = std::move(sh);
+    pthread_mutex_unlock(&g_ldap_mu);
+    *phSearchResult = key;
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_ADsCloseSearchHandle(void *hSearchHandle)
+{
+    if (!hSearchHandle) return E_INVALIDARG_;
+    pthread_mutex_lock(&g_ldap_mu);
+    size_t erased = g_searches.erase(hSearchHandle);
+    pthread_mutex_unlock(&g_ldap_mu);
+    return erased ? S_OK_ : E_INVALIDARG_;
+}
+
+static WINAPI HRESULT tt_ADsAbandonSearch(void *hSearchHandle)
+{
+    if (!hSearchHandle) return E_INVALIDARG_;
+    pthread_mutex_lock(&g_ldap_mu);
+    auto it = g_searches.find(hSearchHandle);
+    if (it == g_searches.end()) {
+        pthread_mutex_unlock(&g_ldap_mu);
+        return E_INVALIDARG_;
+    }
+    it->second->rows.clear();
+    it->second->cur_row = -1;
+    pthread_mutex_unlock(&g_ldap_mu);
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_ADsGetFirstRow(void *hSearchHandle, void *pReserved)
+{
+    (void)pReserved;
+    if (!hSearchHandle) return E_INVALIDARG_;
+    pthread_mutex_lock(&g_ldap_mu);
+    auto it = g_searches.find(hSearchHandle);
+    if (it == g_searches.end()) {
+        pthread_mutex_unlock(&g_ldap_mu);
+        return E_INVALIDARG_;
+    }
+    auto &sh = *it->second;
+    if (sh.rows.empty()) {
+        sh.cur_row = -1;
+        pthread_mutex_unlock(&g_ldap_mu);
+        return S_ADS_NOMORE_ROWS_;
+    }
+    sh.cur_row = 0;
+    sh.col_names.clear();
+    for (const auto &akv : sh.rows[0].attrs) sh.col_names.push_back(akv.second.first);
+    sh.col_idx = 0;
+    pthread_mutex_unlock(&g_ldap_mu);
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_ADsGetNextRow(void *hSearchHandle, void *pReserved)
+{
+    (void)pReserved;
+    if (!hSearchHandle) return E_INVALIDARG_;
+    pthread_mutex_lock(&g_ldap_mu);
+    auto it = g_searches.find(hSearchHandle);
+    if (it == g_searches.end()) {
+        pthread_mutex_unlock(&g_ldap_mu);
+        return E_INVALIDARG_;
+    }
+    auto &sh = *it->second;
+    int64_t next = sh.cur_row + 1;
+    if (next < 0 || (size_t)next >= sh.rows.size()) {
+        pthread_mutex_unlock(&g_ldap_mu);
+        return S_ADS_NOMORE_ROWS_;
+    }
+    sh.cur_row = next;
+    sh.col_names.clear();
+    for (const auto &akv : sh.rows[(size_t)next].attrs) sh.col_names.push_back(akv.second.first);
+    sh.col_idx = 0;
+    pthread_mutex_unlock(&g_ldap_mu);
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_ADsGetPreviousRow(void *hSearchHandle, void *pReserved)
+{
+    (void)pReserved;
+    if (!hSearchHandle) return E_INVALIDARG_;
+    pthread_mutex_lock(&g_ldap_mu);
+    auto it = g_searches.find(hSearchHandle);
+    if (it == g_searches.end()) {
+        pthread_mutex_unlock(&g_ldap_mu);
+        return E_INVALIDARG_;
+    }
+    auto &sh = *it->second;
+    if (sh.cur_row <= 0 || (size_t)sh.cur_row > sh.rows.size()) {
+        pthread_mutex_unlock(&g_ldap_mu);
+        return S_ADS_NOMORE_ROWS_;
+    }
+    sh.cur_row--;
+    sh.col_names.clear();
+    for (const auto &akv : sh.rows[(size_t)sh.cur_row].attrs) sh.col_names.push_back(akv.second.first);
+    sh.col_idx = 0;
+    pthread_mutex_unlock(&g_ldap_mu);
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_ADsGetNextColumnName(void *hSearchHandle, WCHAR **ppszColumnName)
+{
+    if (!ppszColumnName || !tt_mem_writable(ppszColumnName, sizeof(*ppszColumnName))) return E_POINTER_;
+    *ppszColumnName = nullptr;
+    pthread_mutex_lock(&g_ldap_mu);
+    auto it = g_searches.find(hSearchHandle);
+    if (it == g_searches.end()) {
+        pthread_mutex_unlock(&g_ldap_mu);
+        return E_INVALIDARG_;
+    }
+    auto &sh = *it->second;
+    if (sh.cur_row < 0 || sh.col_idx >= sh.col_names.size()) {
+        pthread_mutex_unlock(&g_ldap_mu);
+        return S_ADS_NOMORE_COLUMNS_;
+    }
+    std::u16string cname = sh.col_names[sh.col_idx++];
+    pthread_mutex_unlock(&g_ldap_mu);
+    *ppszColumnName = alloc_ads_u16(cname);
+    return *ppszColumnName ? S_OK_ : E_OUTOFMEMORY_;
+}
+
+static WINAPI HRESULT tt_ADsGetColumn(void *hSearchHandle, const WCHAR *szColumnName,
+                                      void *pCreds, DWORD dwPort, ADS_SEARCH_COLUMN_ *pColumn)
+{
+    (void)pCreds; (void)dwPort;
+    if (!pColumn || !tt_mem_writable(pColumn, sizeof(ADS_SEARCH_COLUMN_))) return E_POINTER_;
+    memset(pColumn, 0, sizeof(ADS_SEARCH_COLUMN_));
+    std::u16string cname;
+    if (!szColumnName || !read_wstr(szColumnName, cname, 256)) return E_INVALIDARG_;
+
+    std::u16string canonical;
+    std::vector<std::u16string> vals;
+    bool found = false;
+    pthread_mutex_lock(&g_ldap_mu);
+    auto it = g_searches.find(hSearchHandle);
+    if (it != g_searches.end() && it->second->cur_row >= 0 &&
+        (size_t)it->second->cur_row < it->second->rows.size()) {
+        const auto &row = it->second->rows[(size_t)it->second->cur_row];
+        auto ait = row.attrs.find(u16_lower(cname));
+        if (ait != row.attrs.end()) {
+            canonical = ait->second.first;
+            vals = ait->second.second;
+            found = true;
+        }
+    }
+    pthread_mutex_unlock(&g_ldap_mu);
+    if (!found) return E_ADS_COLUMN_NOT_SET_;
+
+    pColumn->pszAttrName = alloc_ads_u16(canonical);
+    fill_ads_values_from_strings(canonical, vals, pColumn->dwADsType, pColumn->pADsValues, pColumn->dwNumValues);
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_ADsFreeColumn(ADS_SEARCH_COLUMN_ *pColumn)
+{
+    if (!pColumn || !tt_mem_writable(pColumn, sizeof(ADS_SEARCH_COLUMN_))) return E_POINTER_;
+    if (pColumn->pszAttrName) tt_FreeADsStr(pColumn->pszAttrName);
+    if (pColumn->pADsValues) tt_AdsTypeFreeAdsObjects(pColumn->pADsValues, pColumn->dwNumValues);
+    memset(pColumn, 0, sizeof(ADS_SEARCH_COLUMN_));
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_ADsHelperGetCurrentRowMessage(void *hSearchHandle, void **ppLdapHandle, void **ppMessage)
+{
+    if (ppLdapHandle && tt_mem_writable(ppLdapHandle, sizeof(*ppLdapHandle))) *ppLdapHandle = nullptr;
+    if (ppMessage && tt_mem_writable(ppMessage, sizeof(*ppMessage))) *ppMessage = nullptr;
+    pthread_mutex_lock(&g_ldap_mu);
+    auto it = g_searches.find(hSearchHandle);
+    if (it == g_searches.end() || it->second->cur_row < 0 ||
+        (size_t)it->second->cur_row >= it->second->rows.size()) {
+        pthread_mutex_unlock(&g_ldap_mu);
+        return E_INVALIDARG_;
+    }
+    auto *ld = it->second->ld;
+    auto m = std::make_unique<AdsLdapMsg>();
+    m->results.push_back(it->second->rows[(size_t)it->second->cur_row]);
+    pthread_mutex_unlock(&g_ldap_mu);
+    if (ppLdapHandle && tt_mem_writable(ppLdapHandle, sizeof(*ppLdapHandle))) *ppLdapHandle = ld;
+    if (ppMessage && tt_mem_writable(ppMessage, sizeof(*ppMessage))) *ppMessage = store_msg(std::move(m));
+    return S_OK_;
+}
+
+/* ADSI* search wrappers (exact @N counts from libadsldpc.a) */
+static WINAPI HRESULT tt_ADSIAbandonSearch(void *hDSObject, void *hSearchResult)
+{
+    (void)hDSObject;
+    return tt_ADsAbandonSearch(hSearchResult);
+}
+static WINAPI HRESULT tt_ADSICloseSearchHandle(void *hDSObject, void *hSearchResult)
+{
+    (void)hDSObject;
+    return tt_ADsCloseSearchHandle(hSearchResult);
+}
+static WINAPI HRESULT tt_ADSIGetFirstRow(void *hDSObject, void *hSearchResult)
+{
+    (void)hDSObject;
+    return tt_ADsGetFirstRow(hSearchResult, nullptr);
+}
+static WINAPI HRESULT tt_ADSIGetNextRow(void *hDSObject, void *hSearchResult)
+{
+    (void)hDSObject;
+    return tt_ADsGetNextRow(hSearchResult, nullptr);
+}
+static WINAPI HRESULT tt_ADSIGetPreviousRow(void *hDSObject, void *hSearchResult)
+{
+    (void)hDSObject;
+    return tt_ADsGetPreviousRow(hSearchResult, nullptr);
+}
+static WINAPI HRESULT tt_ADSIGetNextColumnName(void *hDSObject, void *hSearchResult, WCHAR **ppszColumnName)
+{
+    (void)hDSObject;
+    return tt_ADsGetNextColumnName(hSearchResult, ppszColumnName);
+}
+static WINAPI HRESULT tt_ADSIGetColumn(void *hDSObject, void *hSearchResult, const WCHAR *szColumnName,
+                                       ADS_SEARCH_COLUMN_ *pSearchColumn)
+{
+    (void)hDSObject;
+    return tt_ADsGetColumn(hSearchResult, szColumnName, nullptr, 389, pSearchColumn);
+}
+static WINAPI HRESULT tt_ADSIFreeColumn(void *hDSObject, ADS_SEARCH_COLUMN_ *pSearchColumn)
+{
+    (void)hDSObject;
+    return tt_ADsFreeColumn(pSearchColumn);
+}
+
+/* Low-level ADs* object/search APIs matching libadsldpc.a @N counts */
+static WINAPI HRESULT tt_ADsCreateDSObjectExt(void *hLdap, const WCHAR *szPath, const WCHAR *szServer,
+                                              const WCHAR *szDn, ADS_ATTR_INFO_ *pAttrs,
+                                              DWORD dwNumAttrs, void *pCreds)
+{
+    (void)szPath; (void)szServer; (void)pCreds;
+    auto sp = find_session(hLdap);
+    if (!sp) return E_INVALIDARG_;
+    std::u16string d;
+    if (!szDn || !read_wstr(szDn, d, 16384) || d.empty()) return E_ADS_BAD_PATHNAME_;
+    std::u16string lo = u16_lower(d);
+    pthread_mutex_lock(&sp->mu);
+    if (sp->entries.count(lo)) {
+        pthread_mutex_unlock(&sp->mu);
+        return E_ADS_OBJECT_EXISTS_;
+    }
+    DirEntry e;
+    e.dn = d;
+    e.attrs[u"distinguishedname"] = { u"distinguishedName", { d } };
+    apply_ads_attr_info(e, pAttrs, dwNumAttrs, nullptr);
+    if (!e.attrs.count(u"objectclass"))
+        e.attrs[u"objectclass"] = { u"objectClass", { u"top" } };
+    sp->entries[lo] = std::move(e);
+    pthread_mutex_unlock(&sp->mu);
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_ADsCreateDSObject(void *hLdap, const WCHAR *szDn,
+                                           ADS_ATTR_INFO_ *pAttrs, DWORD dwNumAttrs, void *pCreds)
+{
+    return tt_ADsCreateDSObjectExt(hLdap, nullptr, nullptr, szDn, pAttrs, dwNumAttrs, pCreds);
+}
+
+static WINAPI HRESULT tt_ADsDeleteDSObject(void *hLdap, const WCHAR *szDn, void *pCreds)
+{
+    (void)pCreds;
+    return tt_LdapDeleteS(hLdap, szDn);
+}
+
+static WINAPI HRESULT tt_ADsGetObjectAttributes(void *hLdap, const WCHAR *szServer, const WCHAR *szDn,
+                                                void *pCreds, DWORD dwPort,
+                                                WCHAR **pAttrNames, DWORD dwNumAttrs,
+                                                ADS_ATTR_INFO_ **ppAttrEntries, DWORD *pdwNumRet,
+                                                DWORD dwFlags, void *pRes1, void *pRes2, void *pRes3)
+{
+    (void)szServer; (void)pCreds; (void)dwPort; (void)dwFlags; (void)pRes1; (void)pRes2; (void)pRes3;
+    if (!ppAttrEntries || !pdwNumRet ||
+        !tt_mem_writable(ppAttrEntries, sizeof(*ppAttrEntries)) ||
+        !tt_mem_writable(pdwNumRet, sizeof(DWORD)))
+        return E_POINTER_;
+    *ppAttrEntries = nullptr;
+    *pdwNumRet = 0;
+    auto sp = find_session(hLdap);
+    std::u16string d;
+    if (!sp || !szDn || !read_wstr(szDn, d, 16384)) return E_INVALIDARG_;
+
+    std::set<std::u16string> want;
+    if (pAttrNames && dwNumAttrs != (DWORD)-1) {
+        for (DWORD i = 0; i < dwNumAttrs; i++) {
+            if (!tt_mem_readable(pAttrNames + i, sizeof(WCHAR *))) break;
+            std::u16string a;
+            if (pAttrNames[i] && read_wstr(pAttrNames[i], a, 256)) want.insert(u16_lower(a));
+        }
+    }
+    std::vector<std::pair<std::u16string, std::vector<std::u16string>>> found;
+    pthread_mutex_lock(&sp->mu);
+    auto it = sp->entries.find(u16_lower(d));
+    if (it != sp->entries.end()) {
+        for (const auto &akv : it->second.attrs) {
+            if (!want.empty() && want.find(akv.first) == want.end()) continue;
+            found.push_back(akv.second);
+        }
+    }
+    pthread_mutex_unlock(&sp->mu);
+    if (found.empty()) return S_OK_;
+    auto *out = (ADS_ATTR_INFO_ *)tt_AllocADsMem((DWORD)(found.size() * sizeof(ADS_ATTR_INFO_)));
+    if (!out) return E_OUTOFMEMORY_;
+    for (size_t i = 0; i < found.size(); i++) {
+        out[i].pszAttrName = alloc_ads_u16(found[i].first);
+        out[i].dwControlCode = ADS_ATTR_UPDATE_;
+        fill_ads_values_from_strings(found[i].first, found[i].second,
+                                     out[i].dwADsType, out[i].pADsValues, out[i].dwNumValues);
+    }
+    *ppAttrEntries = out;
+    *pdwNumRet = (DWORD)found.size();
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_ADsSetObjectAttributes(void *hLdap, const WCHAR *szServer, const WCHAR *szDn,
+                                                void *pCreds, DWORD dwPort,
+                                                const ADS_ATTR_INFO_ *pAttrs, DWORD dwNumAttrs,
+                                                DWORD *pdwNumMod, DWORD dwFlags,
+                                                void *pRes1, void *pRes2, void *pRes3)
+{
+    (void)szServer; (void)pCreds; (void)dwPort; (void)dwFlags; (void)pRes1; (void)pRes2; (void)pRes3;
+    auto sp = find_session(hLdap);
+    std::u16string d;
+    if (!sp || !szDn || !read_wstr(szDn, d, 16384)) return E_INVALIDARG_;
+    DWORD mod = 0;
+    pthread_mutex_lock(&sp->mu);
+    auto it = sp->entries.find(u16_lower(d));
+    if (it == sp->entries.end()) {
+        pthread_mutex_unlock(&sp->mu);
+        return E_ADS_NO_SUCH_OBJECT_;
+    }
+    apply_ads_attr_info(it->second, pAttrs, dwNumAttrs, &mod);
+    pthread_mutex_unlock(&sp->mu);
+    if (pdwNumMod && tt_mem_writable(pdwNumMod, sizeof(DWORD))) *pdwNumMod = mod;
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_ADsSetSearchPreference(ADS_SEARCHPREF_INFO_ *pSearchPrefs, DWORD dwNumPrefs,
+                                                ADS_SEARCH_PREF_STATE_ *pOutPrefs,
+                                                const WCHAR *szServer, const WCHAR *szDn,
+                                                void *pCreds, DWORD dwPort)
+{
+    (void)szServer; (void)szDn; (void)pCreds; (void)dwPort;
+    if (!pOutPrefs || !tt_mem_writable(pOutPrefs, sizeof(ADS_SEARCH_PREF_STATE_))) return E_POINTER_;
+    apply_search_prefs(*pOutPrefs, pSearchPrefs, dwNumPrefs);
+    return S_OK_;
+}
+
+static WINAPI HRESULT tt_ADsExecuteSearch(void *hLdap, const WCHAR *szPath, const WCHAR *szServer,
+                                          const WCHAR *szDn, const WCHAR *szFilter,
+                                          WCHAR **pAttrNames, DWORD dwNumAttrs,
+                                          ADS_EXEC_SEARCH_PREFS_ prefs_raw,
+                                          void **phSearchHandle)
+{
+    (void)szPath; (void)szServer; (void)prefs_raw;
+    if (!phSearchHandle || !tt_mem_writable(phSearchHandle, sizeof(*phSearchHandle))) return E_POINTER_;
+    *phSearchHandle = nullptr;
+    auto sp = find_session(hLdap);
+    if (!sp) return E_INVALIDARG_;
+    std::u16string base, filt;
+    if (szDn) read_wstr(szDn, base, 16384);
+    if (szFilter) read_wstr(szFilter, filt, 16384);
+    std::vector<WCHAR *> attr_ptrs;
+    if (pAttrNames && dwNumAttrs != (DWORD)-1) {
+        for (DWORD i = 0; i < dwNumAttrs; i++) {
+            if (!tt_mem_readable(pAttrNames + i, sizeof(WCHAR *))) break;
+            if (pAttrNames[i]) attr_ptrs.push_back(pAttrNames[i]);
+        }
+        attr_ptrs.push_back(nullptr);
+    }
+    auto sh = std::make_unique<AdsSearchHandle>();
+    sh->ld = sp.get();
+    tt_LdapInitializeSearchPreferences(&sh->prefs, TRUE);
+    sh->rows = run_session_search(*sp, base, 2 /* SUBTREE */, filt,
+                                  attr_ptrs.empty() ? nullptr : attr_ptrs.data(), 0);
+    void *key = sh.get();
+    pthread_mutex_lock(&g_ldap_mu);
+    g_searches[key] = std::move(sh);
+    pthread_mutex_unlock(&g_ldap_mu);
+    *phSearchHandle = key;
+    return S_OK_;
+}
+
+struct SearchTableEntry_ {
+    WCHAR *pszKey;
+    void  *pValue;
+};
+
+static WINAPI HRESULT tt_FindSearchTableIndex(const WCHAR *szKey, const SearchTableEntry_ *pTable, DWORD *pdwIndex)
+{
+    if (!pdwIndex || !tt_mem_writable(pdwIndex, sizeof(DWORD))) return E_POINTER_;
+    *pdwIndex = (DWORD)-1;
+    std::u16string key;
+    if (!szKey || !read_wstr(szKey, key, 1024) || !pTable) return E_INVALIDARG_;
+    for (DWORD i = 0; i < 4096; i++) {
+        if (!tt_mem_readable(pTable + i, sizeof(SearchTableEntry_))) break;
+        if (!pTable[i].pszKey) break;
+        std::u16string cur;
+        if (read_wstr(pTable[i].pszKey, cur, 1024) && u16_ieq(cur, key)) {
+            *pdwIndex = i;
+            return S_OK_;
+        }
+    }
+    return E_ADS_NO_SUCH_OBJECT_;
+}
+
+static WINAPI HRESULT tt_FindEntryInSearchTable(const WCHAR *szKey, const SearchTableEntry_ *pTable, void **ppEntry)
+{
+    if (!ppEntry || !tt_mem_writable(ppEntry, sizeof(*ppEntry))) return E_POINTER_;
+    *ppEntry = nullptr;
+    DWORD idx = (DWORD)-1;
+    HRESULT hr = tt_FindSearchTableIndex(szKey, pTable, &idx);
+    if (hr != S_OK_) return hr;
+    *ppEntry = pTable[idx].pValue;
+    return S_OK_;
+}
+
+} /* namespace tt_p3_adsldpc */
+
+using namespace tt_p3_adsldpc;
+
+TT_EXPORTS("adsldpc", adsldpc_p3,
+#ifdef __x86_64__
+    { "??0CLexer@@QEAA@XZ", (void *)tt_CLexer_ctor },
+    { "??1CLexer@@QEAA@XZ", (void *)tt_CLexer_dtor },
+    { "?GetNextToken@CLexer@@QEAAJPEAGPEAK@Z", (void *)tt_CLexer_GetNextToken },
+    { "?InitializePath@CLexer@@QEAAJPEAG@Z", (void *)tt_CLexer_InitializePath },
+    { "?SetAtDisabler@CLexer@@QEAAXH@Z", (void *)tt_CLexer_SetAtDisabler },
+    { "?SetExclaimnationDisabler@CLexer@@QEAAXH@Z", (void *)tt_CLexer_SetExclaimnationDisabler },
+    { "?SetFSlashDisabler@CLexer@@QEAAXH@Z", (void *)tt_CLexer_SetFSlashDisabler },
+#else
+    { "??0CLexer@@QAE@XZ", (void *)tt_CLexer_ctor },
+    { "??1CLexer@@QAE@XZ", (void *)tt_CLexer_dtor },
+    { "?GetNextToken@CLexer@@QAEJPAGPAK@Z", (void *)tt_CLexer_GetNextToken },
+    { "?InitializePath@CLexer@@QAEJPAG@Z", (void *)tt_CLexer_InitializePath },
+    { "?SetAtDisabler@CLexer@@QAEXH@Z", (void *)tt_CLexer_SetAtDisabler },
+    { "?SetExclaimnationDisabler@CLexer@@QAEXH@Z", (void *)tt_CLexer_SetExclaimnationDisabler },
+    { "?SetFSlashDisabler@CLexer@@QAEXH@Z", (void *)tt_CLexer_SetFSlashDisabler },
+#endif
+    TT_X(ADSIPrint),
+    TT_X(ADsAbandonSearch),
+    TT_X(ADsCloseSearchHandle),
+    TT_X(ADsCreateAttributeDefinition),
+    TT_X(ADsCreateClassDefinition),
+    TT_X(ADsCreateDSObject),
+    TT_X(ADsCreateDSObjectExt),
+    TT_X(ADsDeleteAttributeDefinition),
+    TT_X(ADsDeleteClassDefinition),
+    TT_X(ADsDeleteDSObject),
+    TT_X(ADsEnumAttributes),
+    TT_X(ADsEnumClasses),
+    TT_X(ADsExecuteSearch),
+    TT_X(ADsFreeColumn),
+    TT_X(ADsGetColumn),
+    TT_X(ADsGetFirstRow),
+    TT_X(ADsGetNextColumnName),
+    TT_X(ADsGetNextRow),
+    TT_X(ADsGetObjectAttributes),
+    TT_X(ADsGetPreviousRow),
+    TT_X(ADsHelperGetCurrentRowMessage),
+    TT_X(ADsObject),
+    TT_X(ADsSetObjectAttributes),
+    TT_X(ADsSetSearchPreference),
+    TT_X(ADsWriteAttributeDefinition),
+    TT_X(ADsWriteClassDefinition),
+    TT_X(AdsTypeToLdapTypeCopyConstruct),
+    TT_X(AdsTypeToLdapTypeCopyDNWithBinary),
+    TT_X(AdsTypeToLdapTypeCopyDNWithString),
+    TT_X(AdsTypeToLdapTypeCopyGeneralizedTime),
+    TT_X(AdsTypeToLdapTypeCopyTime),
+    TT_X(BerBvFree),
+    TT_X(BerEncodingQuotaControl),
+    TT_X(BuildADsParentPath),
+    TT_X(BuildADsParentPathFromObjectInfo2),
+    TT_X(BuildADsParentPathFromObjectInfo),
+    TT_X(BuildADsPathFromLDAPPath2),
+    TT_X(BuildADsPathFromLDAPPath),
+    TT_X(BuildADsPathFromParent),
+    TT_X(BuildLDAPPathFromADsPath2),
+    TT_X(BuildLDAPPathFromADsPath),
+    TT_X(ChangeSeparator),
+    TT_X(Component),
+    TT_X(ConvertSidToString),
+    TT_X(ConvertSidToU2Trustee),
+    TT_X(ConvertU2TrusteeToSid),
+    TT_X(FindEntryInSearchTable),
+    TT_X(FindSearchTableIndex),
+    TT_X(FreeObjectInfo),
+    TT_X(GetDefaultServer),
+    TT_X(GetDisplayName),
+    TT_X(GetDomainDNSNameForDomain),
+    TT_X(GetLDAPTypeName),
+    TT_X(GetServerAndPort),
+    TT_X(GetSyntaxOfAttribute),
+    TT_X(InitObjectInfo),
+    TT_X(IsGCNamespace),
+    TT_X(LdapAddExtS),
+    TT_X(LdapAddS),
+    TT_X(LdapAttributeFree),
+    TT_X(LdapCacheAddRef),
+    TT_X(LdapCloseObject),
+    TT_X(LdapCompareExt),
+    TT_X(LdapControlFree),
+    TT_X(LdapControlsFree),
+    TT_X(LdapCountEntries),
+    TT_X(LdapCrackUserDNtoNTLMUser2),
+    TT_X(LdapCreatePageControl),
+    TT_X(LdapDeleteExtS),
+    TT_X(LdapDeleteS),
+    TT_X(LdapFirstAttribute),
+    TT_X(LdapFirstEntry),
+    TT_X(LdapGetDn),
+    TT_X(LdapGetNextPageS),
+    TT_X(LdapGetSchemaObjectCount),
+    TT_X(LdapGetSubSchemaSubEntryPath),
+    TT_X(LdapGetSyntaxIdOfAttribute),
+    TT_X(LdapGetSyntaxOfAttributeOnServer),
+    TT_X(LdapGetValues),
+    TT_X(LdapGetValuesLen),
+    TT_X(LdapInitializeSearchPreferences),
+    TT_X(LdapIsClassNameValidOnServer),
+    TT_X(LdapMakeSchemaCacheObsolete),
+    TT_X(LdapMemFree),
+    TT_X(LdapModDnS),
+    TT_X(LdapModifyExtS),
+    TT_X(LdapModifyS),
+    TT_X(LdapMsgFree),
+    TT_X(LdapNextAttribute),
+    TT_X(LdapNextEntry),
+    TT_X(LdapOpenObject2),
+    TT_X(LdapOpenObject),
+    TT_X(LdapParsePageControl),
+    TT_X(LdapParseResult),
+    TT_X(LdapReadAttribute2),
+    TT_X(LdapReadAttribute),
+    TT_X(LdapReadAttributeFast),
+    TT_X(LdapRenameExtS),
+    TT_X(LdapResult),
+    TT_X(LdapSearch),
+    TT_X(LdapSearchAbandonPage),
+    TT_X(LdapSearchExtS),
+    TT_X(LdapSearchInitPage),
+    TT_X(LdapSearchS),
+    TT_X(LdapSearchST),
+    TT_X(LdapTypeBinaryToString),
+    TT_X(LdapTypeCopyConstruct),
+    TT_X(LdapTypeFreeLdapModList),
+    TT_X(LdapTypeFreeLdapModObject),
+    TT_X(LdapTypeFreeLdapObjects),
+    TT_X(LdapTypeToAdsTypeDNWithBinary),
+    TT_X(LdapTypeToAdsTypeDNWithString),
+    TT_X(LdapTypeToAdsTypeGeneralizedTime),
+    TT_X(LdapTypeToAdsTypeUTCTime),
+    TT_X(LdapValueFree),
+    TT_X(LdapValueFreeLen),
+    TT_X(LdapcKeepHandleAround),
+    TT_X(LdapcSetStickyServer),
+    TT_X(PathName),
+    TT_X(ReadPagingSupportedAttr),
+    TT_X(ReadSecurityDescriptorControlType),
+    TT_X(ReadServerSupportsIsADAMControl),
+    TT_X(ReadServerSupportsIsADControl),
+    TT_X(SchemaAddRef),
+    TT_X(SchemaClose),
+    TT_X(SchemaGetClassInfo),
+    TT_X(SchemaGetClassInfoByIndex),
+    TT_X(SchemaGetObjectCount),
+    TT_X(SchemaGetPropertyInfo),
+    TT_X(SchemaGetPropertyInfoByIndex),
+    TT_X(SchemaGetStringsFromStringTable),
+    TT_X(SchemaGetSyntaxOfAttribute),
+    TT_X(SchemaIsClassAContainer),
+    TT_X(SchemaOpen),
+    TT_X(SortAndRemoveDuplicateOIDs),
+    TT_X(UnMarshallLDAPToLDAPSynID),
+    TT_X(intcmp),
+    TT_X(ADSIAbandonSearch),
+    TT_X(ADSICloseDSObject),
+    TT_X(ADSICloseSearchHandle),
+    TT_X(ADSICreateDSObject),
+    TT_X(ADSIDeleteDSObject),
+    TT_X(ADSIExecuteSearch),
+    TT_X(ADSIFreeColumn),
+    TT_X(ADSIGetColumn),
+    TT_X(ADSIGetFirstRow),
+    TT_X(ADSIGetNextColumnName),
+    TT_X(ADSIGetNextRow),
+    TT_X(ADSIGetObjectAttributes),
+    TT_X(ADSIGetPreviousRow),
+    TT_X(ADSIModifyRdn),
+    TT_X(ADSIOpenDSObject),
+    TT_X(ADSISetObjectAttributes),
+    TT_X(ADSISetSearchPreference),
+    TT_X(ADsDecodeBinaryData),
+    TT_X(ADsEncodeBinaryData),
+    TT_X(ADsGetLastError),
+    TT_X(ADsSetLastError),
+    TT_X(AdsTypeFreeAdsObjects),
+    TT_X(AllocADsMem),
+    TT_X(AllocADsStr),
+    TT_X(FreeADsMem),
+    TT_X(FreeADsStr),
+    TT_X(LdapTypeToAdsTypeCopyConstruct),
+    TT_X(MapADSTypeToLDAPType),
+    TT_X(MapLDAPTypeToADSType),
+    TT_X(ReallocADsMem),
+    TT_X(ReallocADsStr))

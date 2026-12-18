@@ -224,6 +224,11 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "sas", "sas" }, { "wpc", "wpc" },
     /* Wave 1220: P3 no-builtin Batch 3 (final 2 isolated DLLs) */
     { "chakra", "chakra" }, { "npptools", "npptools" },
+    /* Wave 1224: P3 zero-empty closure (final 10 isolated DLLs) */
+    { "adsldpc", "adsldpc" }, { "d3d8thk", "d3d8thk" }, { "ieproxy", "ieproxy" },
+    { "inseng", "inseng" }, { "msdelta", "msdelta" }, { "olethk32", "olethk32" },
+    { "qmgrprxy", "qmgrprxy" }, { "schedsvc", "schedsvc" }, { "svrapi", "svrapi" },
+    { "wevtsvc", "wevtsvc" },
 };
 
 /* listed DLLs never load from disk; ucrtbase/msvcr* and API sets are served by builtin_group() */

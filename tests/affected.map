@@ -4355,3 +4355,8 @@ tests/wave_1228_aoe4_veh_flood_perf.c ^wave_1228_aoe4_veh_flood_perf\b
 src/seh_diag.h            ^(wave_1228_aoe4_veh_flood_perf|wave_1047_aoe3de_bcast_seh|seh|seh32|seh_parity_577)\b
 src/seh.cpp               ^(wave_1228_aoe4_veh_flood_perf|wave_1219_peb_crossproc_teb_flags|wave_1047_aoe3de_bcast_seh|seh_parity_577|seh_noaccess_unwind_509|wave_1006_trap_seh)\b
 src/seh32.cpp             ^(wave_1228_aoe4_veh_flood_perf|wave_1219_peb_crossproc_teb_flags|wave_1047_aoe3de_bcast_seh|seh_parity_577|seh_noaccess_unwind_509|wave_1006_trap_seh)\b
+
+# wave_1224: final 10 empty P3 builtin DLLs (adsldpc, d3d8thk, ieproxy, inseng, msdelta, olethk32, qmgrprxy, schedsvc, svrapi, wevtsvc)
+tests/wave_1224_p3_zero_empty.c ^wave_1224_p3_zero_empty\b
+src/p3_adsldpc.cpp        ^(wave_1224_p3_zero_empty|activeds|wldap32)\b
+src/p3_zero_empty.cpp     ^(wave_1224_p3_zero_empty|ddraw|netapi32|tasksched|eventlog)\b
