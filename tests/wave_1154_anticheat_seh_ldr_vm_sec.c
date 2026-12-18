@@ -150,21 +150,20 @@ static void test_chaininfo_save_base(void)
     if (!buf) return;
     memset(buf, 0, 4096);
 
-    /* Fake stack:
-     *   [rsp + 0x00 .. 0x1F]: primary local alloc (0x20 bytes)
-     *   [rsp + 0x20]:         chained frame base (save_base for chained entry #1, RSP-relative)
-     *   [rsp + 0x28]:         saved RBX = 0x1122334455667788 (offset 0x08 from chained save_base!)
-     *   [rsp + 0x30]:         saved XMM6 = { 0xAABBCCDDEEFF0011, 0x2233445566778899 } (offset 0x10 from chained save_base!)
-     *   [rsp + 0x40]:         return address = 0x0000123456789ABC
-     * Put decoy values at [rsp + 0x08] and [rsp + 0x10] so using primary frame as save_base fails immediately!
+    /* Fake stack (Win11 26100 RtlpUnwindPrologue / Wine ntdll:unwind results_7):
+     * EstablisherFrame AND UWOP_SAVE_NONVOL/UWOP_SAVE_XMM128 FrameBase remain pinned to the primary frame
+     * (initial Rsp = stk+0) across UNW_FLAG_CHAININFO:
+     *   [rsp + 0x08]: saved RBX = 0x1122334455667788 (offset 0x08 from primary frame)
+     *   [rsp + 0x10]: saved XMM6 = { 0xAABBCCDDEEFF0011, 0x2233445566778899 } (offset 0x10 from primary frame)
+     *   [rsp + 0x40]: return address = 0x0000123456789ABC (after primary 0x20 + chained 0x20 allocs)
      */
     BYTE *stk = buf + 0x800;
-    *(DWORD64 *)(stk + 0x08) = 0xDEADBEEF00000001ULL;
-    *(DWORD64 *)(stk + 0x10) = 0xDEADBEEF00000002ULL;
-    *(DWORD64 *)(stk + 0x18) = 0xDEADBEEF00000003ULL;
-    *(DWORD64 *)(stk + 0x28) = 0x1122334455667788ULL;
-    *(DWORD64 *)(stk + 0x30) = 0xAABBCCDDEEFF0011ULL;
-    *(DWORD64 *)(stk + 0x38) = 0x2233445566778899ULL;
+    *(DWORD64 *)(stk + 0x08) = 0x1122334455667788ULL;
+    *(DWORD64 *)(stk + 0x10) = 0xAABBCCDDEEFF0011ULL;
+    *(DWORD64 *)(stk + 0x18) = 0x2233445566778899ULL;
+    *(DWORD64 *)(stk + 0x28) = 0xDEADBEEF00000001ULL;
+    *(DWORD64 *)(stk + 0x30) = 0xDEADBEEF00000002ULL;
+    *(DWORD64 *)(stk + 0x38) = 0xDEADBEEF00000003ULL;
     *(DWORD64 *)(stk + 0x40) = 0x0000123456789ABCULL;
 
     /* Chained (parent) UNWIND_INFO at offset 0x200:
@@ -229,15 +228,15 @@ static void test_chaininfo_save_base(void)
           "CHAININFO Rip/Rsp wrong: rip=%#llx rsp=%#llx",
           (unsigned long long)ctx.Rip, (unsigned long long)ctx.Rsp);
 
-    /* Case 2: chained parent uses its own FrameRegister = RBP (5) with FrameOffset = 1 (RBP - 0x10). */
+    /* Case 2: chained parent uses UWOP_SET_FPREG with FrameRegister = RBP (5), FrameOffset = 1 (RBP - 0x10),
+     * while EstablisherFrame and SAVE_NONVOL stay pinned to the primary frame (stk + 0). */
     parent_uw[2] = 3;       /* CountOfCodes = 3 */
-    parent_uw[3] = (BYTE)(5 | (1 << 4)); /* FrameReg = RBP(5), FrameOff = 1 -> save_base = RBP - 0x10 */
-    pc[0].CodeOffset = 0x0C; pc[0].UnwindOp = 4; pc[0].OpInfo = 3; /* UWOP_SAVE_NONVOL RBX at save_base + 0x08 */
+    parent_uw[3] = (BYTE)(5 | (1 << 4)); /* FrameReg = RBP(5), FrameOff = 1 -> UWOP_SET_FPREG sets Rsp = RBP - 0x10 */
+    pc[0].CodeOffset = 0x0C; pc[0].UnwindOp = 4; pc[0].OpInfo = 3; /* UWOP_SAVE_NONVOL RBX at primary frame + 0x08 */
     pc[1].FrameOffset = 1;
     pc[2].CodeOffset = 0x04; pc[2].UnwindOp = 3; pc[2].OpInfo = 0; /* UWOP_SET_FPREG: Rsp = RBP - 0x10 */
-    /* Place return addr at save_base = stk + 0x60, RBX at save_base + 0x08 = stk + 0x68, so RBP = stk + 0x70 */
+    *(DWORD64 *)(stk + 0x08) = 0xFEDCBA9876543210ULL;
     *(DWORD64 *)(stk + 0x60) = 0x00005566778899AAULL;
-    *(DWORD64 *)(stk + 0x68) = 0xFEDCBA9876543210ULL;
 
     memset(&ctx, 0, sizeof ctx);
     ctx.Rsp = (DWORD64)(uintptr_t)stk;
@@ -262,7 +261,7 @@ static pRtlWalkFrameChain_t g_pWalk;
 static void *g_jit_lo, *g_jit_hi;
 static int g_jit_bt_saw_jit, g_jit_bt_saw_caller, g_jit_wf_saw_jit, g_jit_wf_saw_caller;
 
-static __attribute__((noinline)) void jit_inner_cb(void)
+static __attribute__((noinline, optimize("no-omit-frame-pointer"))) void jit_inner_cb(void)
 {
     void *bt[16], *wf[16];
     ULONG hash = 0;
@@ -289,7 +288,7 @@ static __attribute__((noinline)) void jit_inner_cb(void)
     g_jit_wf_saw_jit = seen_j;
 }
 
-static __attribute__((noinline)) void test_stack_walk_jit(void)
+static __attribute__((noinline, optimize("no-omit-frame-pointer"))) void test_stack_walk_jit(void)
 {
     g_pWalk = (pRtlWalkFrameChain_t)(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlWalkFrameChain");
     BYTE *jit = (BYTE *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
@@ -496,14 +495,25 @@ static void test_working_set(void)
     CHECK(pQvm && pQwse, "Resolve NtQueryVirtualMemory / K32QueryWorkingSetEx");
     if (!pQvm || !pQwse) return;
 
-    /* Fix #5: ReturnLength written on STATUS_INFO_LENGTH_MISMATCH */
+    /* Win11 26100 parity: MemoryWorkingSetInformation leaves ReturnLength unchanged on STATUS_INFO_LENGTH_MISMATCH
+     * (tests/vm.c:2183), and sets ReturnLength = sizeof(ULONG_PTR) * (NumberOfEntries + 1) on success. */
     ULONG_PTR small_ws[2] = { 0, 0 };
     SIZE_T ret = 0xDEADBEEFu;
     NTSTATUS st = pQvm(GetCurrentProcess(), NULL, 1 /* MemoryWorkingSetInformation */, small_ws, sizeof small_ws, &ret);
     CHECK(st == (NTSTATUS)0xC0000004u, "MemoryWorkingSetInformation small buf status=%#lx", (unsigned long)st);
-    CHECK(small_ws[0] > 1 && ret == sizeof(ULONG_PTR) * (small_ws[0] + 1),
-          "MemoryWorkingSetInformation ReturnLength=%llu expected=%llu (n=%llu)",
-          (unsigned long long)ret, (unsigned long long)(sizeof(ULONG_PTR) * (small_ws[0] + 1)), (unsigned long long)small_ws[0]);
+    CHECK(small_ws[0] > 1 && ret == (SIZE_T)0xDEADBEEFu,
+          "MemoryWorkingSetInformation ReturnLength=%llu expected unchanged 0xdeadbeef (n=%llu)",
+          (unsigned long long)ret, (unsigned long long)small_ws[0]);
+    SIZE_T big_sz = sizeof(ULONG_PTR) * (small_ws[0] + 512);
+    ULONG_PTR *big_ws = (ULONG_PTR *)malloc(big_sz);
+    if (big_ws) {
+        ret = 0;
+        st = pQvm(GetCurrentProcess(), NULL, 1, big_ws, big_sz, &ret);
+        CHECK(st == 0 && ret == sizeof(ULONG_PTR) * (big_ws[0] + 1),
+              "MemoryWorkingSetInformation full buf: st=%#lx ret=%llu n=%llu",
+              (unsigned long)st, (unsigned long long)ret, (unsigned long long)big_ws[0]);
+        free(big_ws);
+    }
 
     /* Fix #6 (local): ShareCount=0 for MEM_PRIVATE, ShareCount=1 for mapped view, LastError preserved */
     BYTE *priv = (BYTE *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);

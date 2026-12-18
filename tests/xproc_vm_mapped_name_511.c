@@ -397,13 +397,18 @@ int main(int argc, char **argv)
         CHECK(!pK32QWSE(hSync, &ws, sizeof ws) && GetLastError() == ERROR_ACCESS_DENIED,
               "K32QueryWorkingSetEx SYNCHRONIZE -> ERROR_ACCESS_DENIED (err=%lu)", (unsigned long)GetLastError());
         SetLastError(0xdeadbeef);
-        ws.VirtualAddress = c_priv;
+        ws.VirtualAddress = (BYTE *)c_priv + 0x4000;   /* committed page inside c_priv (c_priv+0 is MEM_RESERVE) */
         ws.VirtualAttributes = 0;
         CHECK(pK32QWSE(hChild, &ws, sizeof ws) && (ws.VirtualAttributes & 1) &&
               (((ws.VirtualAttributes >> 4) & 0x7FF) == PAGE_READWRITE) &&
               !((ws.VirtualAttributes >> 1) & 7) && !((ws.VirtualAttributes >> 15) & 1),
               "K32QueryWorkingSetEx remote -> valid private RW (attrs=%#llx err=%lu)",
               (unsigned long long)ws.VirtualAttributes, (unsigned long)GetLastError());
+        ws.VirtualAddress = c_priv;   /* uncommitted MEM_RESERVE page -> VirtualAttributes 0 */
+        ws.VirtualAttributes = 0x55;
+        CHECK(pK32QWSE(hChild, &ws, sizeof ws) && ws.VirtualAttributes == 0,
+              "K32QueryWorkingSetEx remote reserved -> attrs=0 (got %#llx)",
+              (unsigned long long)ws.VirtualAttributes);
 
         MEM_RANGE mr = { GetModuleHandleW(NULL), 4096 };
         SetLastError(0xdeadbeef);

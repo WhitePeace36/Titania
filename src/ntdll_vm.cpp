@@ -1797,9 +1797,9 @@ NTSTATUS tt_vm_working_set(void *buf, SIZE_T len, SIZE_T *ret)
         at = next;
     }
     memcpy(buf, &n, sizeof n);
+    if (n > cap) return LENGTH_MISMATCH;   /* Win11 26100 leaves *ReturnLength unchanged on STATUS_INFO_LENGTH_MISMATCH */
     SIZE_T need = sizeof(ULONG_PTR) * (n + 1);
     if (ret) memcpy(ret, &need, sizeof need);
-    if (n > cap) return LENGTH_MISMATCH;
     return 0;
 }
 

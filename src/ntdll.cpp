@@ -5896,10 +5896,8 @@ static NTSTATUS_ nt_query_virtual_memory(HANDLE p, const void *base, int cls, vo
         }
         case 1: {   /* MemoryWorkingSetInformation on remote process */
             ULONG_PTR cnt = 1024;
-            SIZE_T need = (cnt + 1) * sizeof(ULONG_PTR);
-            if (len < need) {
+            if (len < (cnt + 1) * sizeof(ULONG_PTR)) {
                 memcpy(buf, &cnt, sizeof cnt);
-                if (ret) memcpy(ret, &need, sizeof need);
                 return LENGTH_MISMATCH;
             }
             memset(buf, 0, sizeof(ULONG_PTR));

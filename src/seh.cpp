@@ -644,8 +644,8 @@ static PEXCEPTION_ROUTINE virtual_unwind(DWORD type, DWORD64 base, DWORD64 pc, R
     if (out_ok) *out_ok = false;
     if (out_mach_frame) *out_mach_frame = false;
     if (!ctx) { if (frame_ret) *frame_ret = 0; return NULL; }
-    DWORD64 establisher_frame = ctx->Rsp;
-    if (frame_ret) *frame_ret = establisher_frame;
+    DWORD64 frame = ctx->Rsp;
+    if (frame_ret) *frame_ret = frame;
     RUNTIME_FUNCTION cur_fe = {};
     if (!peek_rf(fe, &cur_fe)) return NULL;
     bool mach_frame = false, chained = false;
@@ -667,6 +667,12 @@ static PEXCEPTION_ROUTINE virtual_unwind(DWORD type, DWORD64 base, DWORD64 pc, R
         ncodes = (uint8_t)((hdr_raw >> 16) & 0xFFu);
         uint8_t frame_reg = (uint8_t)((hdr_raw >> 24) & 0x0Fu);
         uint8_t frame_off = (uint8_t)((hdr_raw >> 28) & 0x0Fu);
+        /* EstablisherFrame and SAVE_NONVOL/SAVE_XMM128 FrameBase stay fixed to the primary unwind info across
+         * UNW_FLAG_CHAININFO, matching Win11 26100 RtlpUnwindPrologue (Wine ntdll:unwind results_7, tests/seh.c). */
+        if (!chained) {
+            frame = ctx->Rsp;
+            if (frame_ret) *frame_ret = frame;
+        }
         DWORD64 off = chained ? ~(DWORD64)0 : pc - base - cur_fe.BeginAddress;
         if (version != 1 && version != 2) { tt_log("unwind: bad UNWIND_INFO version %d at pc %#llx\n", version, (unsigned long long)pc); return NULL; }
         UNWIND_CODE codes[256];
@@ -675,24 +681,18 @@ static PEXCEPTION_ROUTINE virtual_unwind(DWORD type, DWORD64 base, DWORD64 pc, R
             if (!tt_peek_u16(info_ptr + 4 + (size_t)i * 2, &slot)) return NULL;
             codes[i].FrameOffset = slot;
         }
-        bool frame_reg_set = false;
-        if (frame_reg) {
-            /* is the frame register already established at this pc? (otherwise the base is RSP) */
-            frame_reg_set = off >= prolog;
-            if (!frame_reg_set)
+        if (!chained && frame_reg) {
+            /* is the frame register already established at this pc? (otherwise the frame is RSP) */
+            bool set = off >= prolog;
+            if (!set)
                 for (int i = 0; i < (int)ncodes; i += opcode_slots(codes[i]))
-                    if (codes[i].UnwindOp == 3 && off >= codes[i].CodeOffset) { frame_reg_set = true; break; }
-        }
-        /* Per-entry save_base is recomputed for every chained entry; EstablisherFrame stays fixed to primary. */
-        DWORD64 save_base = (frame_reg && frame_reg_set) ? (*int_reg(ctx, frame_reg) - frame_off * 16) : ctx->Rsp;
-        if (!chained) {
-            establisher_frame = save_base;
-            if (frame_ret) *frame_ret = establisher_frame;
+                    if (codes[i].UnwindOp == 3 && off >= codes[i].CodeOffset) { set = true; break; }
+            if (set) { frame = *int_reg(ctx, frame_reg) - frame_off * 16; if (frame_ret) *frame_ret = frame; }
         }
         /* an epilog of the primary function: finish it instead of reversing the prolog;
          * Win10 1809+ skips epilog recognition when the function has no unwind codes */
         if (!chained && ncodes > 0 && off >= prolog && in_epilog((const uint8_t *)pc, base, cur_fe.BeginAddress, cur_fe.EndAddress)) {
-            DWORD64 epilog_frame = establisher_frame;
+            DWORD64 epilog_frame = frame;
             bool ok = run_epilog((const uint8_t *)pc, ctx, base, cur_fe.BeginAddress, cur_fe.EndAddress, ptrs, &epilog_frame);
             if (ok && frame_reg && frame_ret) *frame_ret = epilog_frame;
             if (out_ok) *out_ok = ok;
@@ -717,26 +717,26 @@ static PEXCEPTION_ROUTINE virtual_unwind(DWORD type, DWORD64 base, DWORD64 pc, R
                 }
                 break;
             case 2: ctx->Rsp += (c.OpInfo + 1) * 8; break;
-            case 3: ctx->Rsp = frame_reg ? (*int_reg(ctx, frame_reg) - frame_off * 16) : save_base; break;
+            case 3: ctx->Rsp = frame_reg ? (*int_reg(ctx, frame_reg) - frame_off * 16) : frame; break;
             case 4:
                 if (i + 1 >= (int)ncodes) return NULL;
-                if (!restore_int(ctx, ptrs, c.OpInfo, (DWORD64 *)(save_base + codes[i + 1].FrameOffset * 8))) return NULL;
+                if (!restore_int(ctx, ptrs, c.OpInfo, (DWORD64 *)(frame + codes[i + 1].FrameOffset * 8))) return NULL;
                 break;
             case 5: {
                 if (i + 2 >= (int)ncodes) return NULL;
                 DWORD off32 = 0; memcpy(&off32, &codes[i + 1], 4);
                 /* Win11 26100 restores the register but leaves its IntegerContext pointer unset (SAVE_XMM128_FAR sets its own) */
-                if (!restore_int(ctx, NULL, c.OpInfo, (DWORD64 *)(save_base + off32))) return NULL;
+                if (!restore_int(ctx, NULL, c.OpInfo, (DWORD64 *)(frame + off32))) return NULL;
                 break;
             }
             case 8:
                 if (i + 1 >= (int)ncodes) return NULL;
-                if (!restore_xmm(ctx, ptrs, c.OpInfo, (void *)(save_base + codes[i + 1].FrameOffset * 16))) return NULL;
+                if (!restore_xmm(ctx, ptrs, c.OpInfo, (void *)(frame + codes[i + 1].FrameOffset * 16))) return NULL;
                 break;
             case 9: {
                 if (i + 2 >= (int)ncodes) return NULL;
                 DWORD off32 = 0; memcpy(&off32, &codes[i + 1], 4);
-                if (!restore_xmm(ctx, ptrs, c.OpInfo, (void *)(save_base + off32))) return NULL;
+                if (!restore_xmm(ctx, ptrs, c.OpInfo, (void *)(frame + off32))) return NULL;
                 break;
             }
             case 10: mach_frame = true; if (c.OpInfo) ctx->Rsp += 8; break;   /* PUSH_MACHFRAME */
