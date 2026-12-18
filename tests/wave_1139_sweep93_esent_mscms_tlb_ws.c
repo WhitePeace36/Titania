@@ -553,6 +553,7 @@ static void test_webservices(void)
         CHECK(p_WsReadEndElement(reader, NULL) == (HRESULT)0x803D0001u, "faulted WsReadEndElement -> WS_E_OBJECT_FAULTED");
         CHECK(p_WsSkipNode(reader, NULL) == (HRESULT)0x803D0001u, "faulted WsSkipNode -> WS_E_OBJECT_FAULTED");
         BOOL found = FALSE;
+        CHECK(p_WsReadToStartElement(reader, NULL, NULL, &found, NULL) == (HRESULT)0x803D0001u, "faulted WsReadToStartElement -> WS_E_OBJECT_FAULTED");
         CHECK(p_WsMoveReader(reader, 0, &found, NULL) == (HRESULT)0x803D0001u, "faulted WsMoveReader -> WS_E_OBJECT_FAULTED");
 
         /* Resetting input clears faulted state */

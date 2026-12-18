@@ -2574,8 +2574,8 @@ HRESULT WINAPI WsFillReader(WS_XML_READER *reader, ULONG minSize, const WS_ASYNC
 HRESULT WINAPI WsMoveReader(WS_XML_READER *reader, WS_MOVE_TO moveTo, BOOL *found, WS_ERROR *error) {
     if (!valid_reader(reader)) return E_INVALIDARG;
     if (found && !probe_write_t(found)) return E_INVALIDARG;
-    if (!reader->inputFromBuffer) return WS_E_INVALID_OPERATION;
     if (reader->faulted) return WS_E_OBJECT_FAULTED;
+    if (!reader->inputFromBuffer) return WS_E_INVALID_OPERATION;
     if (reader->inAttribute) return WS_E_INVALID_OPERATION;
 
     XmlNode *bof = reader_bof(reader);
