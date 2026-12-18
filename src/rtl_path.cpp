@@ -87,31 +87,37 @@ size_t unc_prefix(const WCHAR *p)
     return i;
 }
 
-/* the root of a UNC name for collapse: "\\server\share\" as unc_prefix, but a server or share named "." or ".." is
- * none and goes ("\\foo\.." is "\\foo\", "//.." is "\\"); *share: a share is part of it (Win11 26100) */
+/* the root of a normalised UNC path for collapse: up to two slash-terminated components ("\\server\" or
+ * "\\server\share\"); a trailing component without a separator stays after mark so collapse handles trailing
+ * dots/spaces and bare "."/".." ("//.." -> "\\", "//server/.." -> "\\server\", "//spam//eggs. . ." -> "\\spam\eggs",
+ * "//../" -> "\\..\", "//../../" -> "\\..\..\", Win11 26100). *share: two slash-terminated components exist. */
 size_t unc_root(const WCHAR *p, bool *share)
 {
-    size_t i = 2;
+    size_t mark = 2, i = 2;
     *share = false;
     for (int part = 0; part < 2; part++) {
         size_t s = i;
-        while (p[i] && !sep(p[i])) i++;
-        if (p[s] == '.' && (i == s + 1 || (i == s + 2 && p[s + 1] == '.'))) return s;
-        *share = part == 1 && i > s;
-        while (sep(p[i])) i++;
+        while (p[i] && p[i] != '\\') i++;
+        if (!p[i]) break;
+        i++;
+        mark = i;
+        if (part == 1 && i > s + 1) *share = true;
     }
-    return i;
+    return mark;
 }
 
 /* "." and ".." components, doubled separators, the last dot of a directory name and the trailing dots and spaces
- * of the whole path, in place; nothing before mark (the root) is touched, ".." never goes above it. unc_share: a
- * final ".." that reaches "\\server\share\" takes its last separator too ("\\f\b\.." is "\\f\b", Win11 26100). */
-void collapse(WCHAR *path, size_t mark, bool unc_share = false)
+ * of the whole path, in place; nothing before mark (the root) is touched, ".." never goes above it. is_unc:
+ * collapse doubled separators right after "\\" first, then compute the UNC root and strip a trailing "\\" when a
+ * final ".." reaches "\\server\share\" ("\\f\b\.." -> "\\f\b", Win11 26100). */
+void collapse(WCHAR *path, size_t mark, bool is_unc = false)
 {
     for (WCHAR *p = path; *p; p++) if (*p == '/') *p = '\\';
-    WCHAR *w = path + (mark > 1 ? mark : 1);
+    WCHAR *w = path + (is_unc ? 2 : (mark > 1 ? mark : 1));
     for (WCHAR *p = w; *p; p++) if (*p != '\\' || w[-1] != '\\') *w++ = *p;
     *w = 0;
+    bool unc_share = false;
+    if (is_unc) mark = unc_root(path, &unc_share);
     WCHAR *root = path + mark, *p = root;
     auto cut = [](WCHAR *to, WCHAR *from) { memmove(to, from, (wlen(from) + 1) * sizeof(WCHAR)); };
     while (*p) {
@@ -169,9 +175,8 @@ WCHAR *full_name(const WCHAR *name, ULONG type, size_t *raw)
     WCHAR *cwd = NULL, *env = NULL, *out = NULL;
     const WCHAR *pre = W_EMPTY; size_t prelen = 0, skip = 0, mark = 0;
     WCHAR drive[4] = { 0 };
-    bool share = false;
     switch (type) {
-    case PT_UNC: mark = unc_root(name, &share); break;
+    case PT_UNC: mark = 2; break;
     case PT_LOCAL_DEVICE: mark = 4; break;
     case PT_DRIVE_ABS: mark = 3; break;
     case PT_ROOT_LOCAL_DEVICE: pre = W_DEV; prelen = 4; skip = 3; mark = 4; break;
@@ -213,7 +218,7 @@ WCHAR *full_name(const WCHAR *name, ULONG type, size_t *raw)
         memcpy(out + prelen, name + skip, (rest + 1) * sizeof(WCHAR));
         if (mark > prelen + rest) mark = prelen + rest;
         *raw = prelen + rest;
-        collapse(out, mark, share);
+        collapse(out, mark, type == PT_UNC);
     }
     free(cwd); free(env);
     return out;

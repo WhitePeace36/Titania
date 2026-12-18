@@ -3399,3 +3399,8 @@ tests/wave_1123_reactos_font_regclass_imm.c ^wave_1123_reactos_font_regclass_imm
 src/gdi_text.cpp          ^(gdifont|gdi|wave_1123_reactos_font_regclass_imm)\b
 src/user32.cpp            ^(window|user32_585|wave_1020_sweep73_74|wave_1123_reactos_font_regclass_imm)\b
 src/imm.cpp               ^(ime|msgqueue|wave_1123_reactos_font_regclass_imm)\b
+# wave_1128: write_at_end 64-bit loop, nt_scatter_gather/read_mem64, rtl_path UNC collapse, wave_1032:436
+tests/wave_1128_shortread_file_ntdll_rtlpath.c ^wave_1128_shortread_file_ntdll_rtlpath\b
+src/file.cpp              ^(files|iocp|wave_1128_shortread_file_ntdll_rtlpath)\b
+src/ntdll_syscalls_ext.cpp ^(ntdll|wave_1119_win11_wineisms_wave3|wave_1128_shortread_file_ntdll_rtlpath)\b
+src/rtl_path.cpp          ^(files|ntdll|rtl|wave_1095_reactos_nt_k32_ws2|wave_1128_shortread_file_ntdll_rtlpath)\b

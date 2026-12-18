@@ -87,6 +87,7 @@ constexpr NTSTATUS ST_OBJECT_NAME_COLLISION    = (NTSTATUS)0xC0000035;
 constexpr NTSTATUS ST_EA_LIST_INCONSISTENT     = (NTSTATUS)0x80000014;
 constexpr NTSTATUS ST_NO_EAS_ON_FILE           = (NTSTATUS)0xC0000052;
 constexpr NTSTATUS ST_PRIVILEGE_NOT_HELD       = (NTSTATUS)0xC0000061;
+constexpr NTSTATUS ST_DISK_FULL                = (NTSTATUS)0xC000007F;
 constexpr NTSTATUS ST_NOT_SUPPORTED            = (NTSTATUS)0xC00000BB;
 constexpr NTSTATUS ST_VARIABLE_NOT_FOUND       = (NTSTATUS)0xC0000100;
 constexpr NTSTATUS ST_INVALID_LDT_DESCRIPTOR   = (NTSTATUS)0xC000011A;
@@ -1698,6 +1699,7 @@ NTSTATUS nt_scatter_gather(HANDLE file_h, HANDLE event, void *apc, void *apc_ctx
 
     size_t done_iov = 0, skip = 0;
     int64_t total = 0;   /* len reaches 4 GiB - 1: a 32-bit ssize_t (i386) would go negative past 2 GiB */
+    int last_err = 0;
     while (done_iov < pages) {
         struct iovec part[64];
         int c = 0;
@@ -1715,13 +1717,19 @@ NTSTATUS nt_scatter_gather(HANDLE file_h, HANDLE event, void *apc, void *apc_ctx
             if ((at = lseek(fd, 0, SEEK_END)) < 0) return ST_INVALID_PARAMETER;
             continue;
         }
-        if (k < 0) { if (total) break; return ST_UNSUCCESSFUL; }
+        if (k < 0) {
+            last_err = errno;
+            if (total) break;
+            return errno == ENOSPC ? ST_DISK_FULL : ST_UNSUCCESSFUL;
+        }
         if (k == 0) break;
         total += k;
         size_t left = (size_t)k + skip;
         while (done_iov < pages && left >= iov[done_iov].iov_len) { left -= iov[done_iov].iov_len; done_iov++; }
         skip = left;
     }
+    if (is_write && total < (int64_t)len)
+        return (!last_err || last_err == ENOSPC || last_err == EAGAIN) ? ST_DISK_FULL : ST_UNSUCCESSFUL;
 
     NTSTATUS done_st = (!is_write && total == 0 && len > 0) ? ST_END_OF_FILE : ST_OK;
     IOSB_ io = { { done_st }, (ULONG_PTR)total };
@@ -2841,10 +2849,17 @@ static NTSTATUS read_mem64(HANDLE h, ULONG64 addr, void *buf, ULONG64 n, ULONG64
     snprintf(path, sizeof path, "/proc/%d/mem", (int)pid);
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return errno == ENOENT || errno == ESRCH ? (NTSTATUS)0xC000010Au /* STATUS_PROCESS_IS_TERMINATING */ : ST_ACCESS_DENIED;
-    ssize_t r = pread64(fd, buf, (size_t)n, (off64_t)addr);
+    ULONG64 total = 0;
+    while (total < n) {
+        ssize_t r;
+        do r = pread64(fd, (char *)buf + (size_t)total, (size_t)(n - total), (off64_t)(addr + total));
+        while (r < 0 && errno == EINTR);
+        if (r <= 0) break;
+        total += (ULONG64)r;
+    }
     close(fd);
-    *got = r > 0 ? (ULONG64)r : 0;
-    return (r > 0 && (ULONG64)r == n) ? ST_OK : (NTSTATUS)0x8000000D;   /* STATUS_PARTIAL_COPY */
+    *got = total;
+    return total == n ? ST_OK : (NTSTATUS)0x8000000D;   /* STATUS_PARTIAL_COPY */
 }
 static WINAPI NTSTATUS tt_NtWow64ReadVirtualMemory64(HANDLE h, ULONG64 addr, void *buf, ULONG64 n, ULONG64 *done)
 {

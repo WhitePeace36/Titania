@@ -1165,18 +1165,42 @@ static int64_t write_rest(int fd, const void *buf, DWORD n, int64_t r, off_t at)
 /* FILE_WRITE_TO_END_OF_FILE: the kernel takes the end under the inode lock, so concurrent appenders (threads, handles,
  * processes) never overwrite each other, as Windows writes under the file lock (bug: lseek/fstat + write lost records).
  * move_pos: the fd position ends after the data (a synchronous handle's file pointer); else it is left alone.
- * Kernels before 4.16 (no RWF_APPEND): the end from fstat, not atomic. */
-static ssize_t write_at_end(int fd, const void *buf, size_t n, bool move_pos)
+ * Kernels before 4.16 (no RWF_APPEND): the end from fstat, not atomic. Loops on short writes / >2 GiB (i386). */
+static int64_t write_at_end(int fd, const void *buf, size_t n, bool move_pos)
 {
-    struct iovec iov = { (void *)buf, n };
-    ssize_t r;
-    do r = pwritev2(fd, &iov, 1, move_pos ? -1 : 0, RWF_APPEND); while (r < 0 && errno == EINTR);
-    if (r >= 0 || (errno != EOPNOTSUPP && errno != EINVAL && errno != ENOSYS)) return r;
-    struct stat st;
-    if (fstat(fd, &st)) return -1;
-    do r = pwrite(fd, buf, n, st.st_size); while (r < 0 && errno == EINTR);
-    if (r >= 0 && move_pos) lseek(fd, st.st_size + r, SEEK_SET);
-    return r;
+    bool wfail = n > 1 && fd > 2 && sync_wfail_hook() && regular_fd(fd);
+    bool use_pwrite = false;
+    off_t at = 0;
+    int64_t total = 0;
+    for (;;) {
+        if (total && wfail) { errno = ENOSPC; return -1; }
+        size_t left = n - (size_t)total;
+        size_t want = (!total && wfail) ? n / 2 : left;
+        ssize_t k;
+        if (!use_pwrite) {
+            struct iovec iov = { (char *)buf + total, want };
+            do k = pwritev2(fd, &iov, 1, move_pos ? -1 : 0, RWF_APPEND); while (k < 0 && errno == EINTR);
+            if (k < 0 && !total && (errno == EOPNOTSUPP || errno == EINVAL || errno == ENOSYS)) {
+                struct stat st;
+                if (fstat(fd, &st)) return -1;
+                at = st.st_size;
+                use_pwrite = true;
+                continue;
+            }
+        } else {
+            do k = pwrite(fd, (const char *)buf + total, want, at + total); while (k < 0 && errno == EINTR);
+        }
+        if (k < 0) { if (total && errno == EAGAIN) errno = ENOSPC; return -1; }
+        if (k == 0) {
+            if (!left) break;
+            errno = ENOSPC;
+            return -1;
+        }
+        total += k;
+        if ((uint64_t)total >= n) break;
+    }
+    if (use_pwrite && move_pos) lseek(fd, at + total, SEEK_SET);
+    return total;
 }
 static BOOL file_write(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERLAPPED *ov, ULONG key)
 {
@@ -1223,9 +1247,9 @@ static BOOL file_write(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERL
     }
     else if (!ov && console_conv(fd, true)) r = console_write(fd, buf, n);
     else if (!o->u.file.append && fd > 2 && sync_waits(o.get(), fd)) { tt_sio_on on(o.get()); tt::SyncIo sio; r = sio.write(fd, buf, n, &o->u.file.waits); }   /* (never a regular file: first == n) */
+    else if (to_end) r = write_at_end(fd, buf, n, true);   /* (FILE_APPEND_DATA-only handles: the fd is O_APPEND) */
     else {
-        if (to_end) r = write_at_end(fd, buf, first, true);   /* (FILE_APPEND_DATA-only handles: the fd is O_APPEND) */
-        else do r = write(fd, buf, first); while (r < 0 && errno == EINTR);
+        do r = write(fd, buf, first); while (r < 0 && errno == EINTR);
         r = write_rest(fd, buf, n, r, -1);
     }
     if (r < 0) {
