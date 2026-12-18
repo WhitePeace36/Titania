@@ -74,7 +74,7 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "kernel32", "kernel32" }, { "kernelbase", "kernel32" }, { "kernel.appcore", "kernel32" }, { "ntdll", "kernel32" }, { "advapi32", "kernel32" }, { "sechost", "kernel32" },
     { "synchronization", "kernel32" }, { "powrprof", "powrprof" }, { "version", "version" }, { "psapi", "psapi" },
     { "userenv", "userenv" }, { "profapi", "profapi" }, { "pdh", "pdh" }, { "loadperf", "loadperf" }, { "wmi", "wmi" }, { "tdh", "tdh" }, { "fltlib", "fltlib" }, { "cfgmgr32", "cfgmgr32" }, { "netapi32", "netapi32" },
-    { "winsta", "winsta" }, { "vssapi", "vssapi" }, { "tbs", "tbs" }, { "virtdisk", "virtdisk" }, { "cldapi", "cldapi" }, { "vdmdbg", "vdmdbg" }, { "srclient", "srclient" }, { "wofutil", "wofutil" },
+    { "winsta", "winsta" }, { "vssapi", "vssapi" }, { "tbs", "tbs" }, { "virtdisk", "virtdisk" }, { "cldapi", "cldapi" }, { "vdmdbg", "vdmdbg" }, { "srclient", "srclient" }, { "wofutil", "wofutil" }, { "resutils", "resutils" }, { "utildll", "utildll" },
     { "atl", "atl" }, { "atlthunk", "atlthunk" },
     { "dsrole", "kernel32" }, { "netutils", "netutils" }, { "wkscli", "wkscli" }, { "srvcli", "srvcli" }, { "logoncli", "logoncli" }, { "samcli", "samcli" },
     { "mpr", "mpr" }, { "dnsapi", "dnsapi" }, { "wldap32", "wldap32" }, { "wtsapi32", "kernel32" }, { "ntmarta", "ntmarta" },

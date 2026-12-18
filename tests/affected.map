@@ -3756,3 +3756,9 @@ src/p2_security_ext.cpp   ^(base_fwd_538|p2_sec_439|wave_1164_p1_p2_final_tail)\
 src/crt_c99.cpp           ^(crt|crtext|wave_1164_p1_p2_final_tail)\b
 src/ddraw.cpp             ^(ddraw|wave_1164_p1_p2_final_tail)\b
 src/loader_builtin.cpp    ^(wave_1164_p1_p2_final_tail)\b
+
+# wave_1165: P3 system DLL stub burndown & new builtins (winsta, vssapi, cldapi, srclient, resutils, utildll)
+tests/wave_1165_p3_winsta_cld_vss.c ^wave_1165_p3_winsta_cld_vss\b
+src/p3_kernel_sat.cpp     ^(eat_sparse_p2_469|p3_kernel_sat_445|wtsapi|export_parity|builtin|wave_1165_p3_winsta_cld_vss)\b
+src/resutils.cpp          ^(wave_1165_p3_winsta_cld_vss|export_parity|builtin)\b
+src/utildll.cpp           ^(wave_1165_p3_winsta_cld_vss|export_parity|builtin)\b
