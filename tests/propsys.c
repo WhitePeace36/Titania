@@ -1433,6 +1433,7 @@ static void test_coremessaging_and_twinapi(void)
                     CHECK(dq->lpVtbl->TryEnqueue(dq, (__x_ABI_CWindows_CSystem_CIDispatcherQueueHandler *)&h1, &enq) == S_OK && enq == 1);
                     CHECK(WaitForSingleObject(ev, 5000) == WAIT_OBJECT_0);
                     CHECK(h1.ran_count == 1 && h1.ran_tid != 0 && h1.ran_tid != GetCurrentThreadId() && h1.had_access == 1);
+                    for (int _w = 0; _w < 5000 && InterlockedCompareExchange(&h1.refs, 0, 0) != 1; _w++) Sleep(1);
                     DWORD worker_tid = h1.ran_tid;
                     CloseHandle(ev);
 
@@ -1451,6 +1452,8 @@ static void test_coremessaging_and_twinapi(void)
                         CHECK(WaitForSingleObject(tev, 5000) == WAIT_OBJECT_0);
                         CHECK(th.ticks == 1 && th.tick_tid == worker_tid);
                         CHECK(timer->lpVtbl->remove_Tick(timer, tok) == S_OK);
+                        /* worker thread drops its transient Invoke ref after SetEvent(tev) */
+                        for (int _w = 0; _w < 5000 && InterlockedCompareExchange(&th.refs, 0, 0) != 1; _w++) Sleep(1);
                         CHECK(th.refs == 1);
                         CloseHandle(tev);
                         timer->lpVtbl->Release(timer);
@@ -1475,6 +1478,8 @@ static void test_coremessaging_and_twinapi(void)
                         CHECK(act->lpVtbl->GetResults(act) == S_OK);
                         CloseHandle(sev);
                         act->lpVtbl->Release(act);
+                        /* worker thread drops its transient Invoke ref after SetEvent(sev) */
+                        for (int _w = 0; _w < 5000 && InterlockedCompareExchange(&sh.refs, 0, 0) != 1; _w++) Sleep(1);
                         CHECK(sh.refs == 1);
                     }
 
