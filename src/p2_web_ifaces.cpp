@@ -5736,3 +5736,195 @@ HRESULT tt_p2_web_create_dso_control_for_doc(tt::IUnknown *doc_owner, const GUID
     dso->Release();
     return hr;
 }
+
+namespace tt_p2_web_ifaces {
+
+static bool fu_is_alpha(char16_t c) { return (c >= u'A' && c <= u'Z') || (c >= u'a' && c <= u'z'); }
+static bool fu_ieq_ascii(const std::u16string &s, size_t off, size_t len, const char *lit)
+{
+    if (s.size() < off + len || strlen(lit) != len) return false;
+    for (size_t i = 0; i < len; i++) {
+        char16_t c = s[off + i];
+        if (c >= u'A' && c <= u'Z') c = (char16_t)(c + 32);
+        if (c != (char16_t)(unsigned char)lit[i]) return false;
+    }
+    return true;
+}
+static bool fu_has_scheme(const std::u16string &s, size_t *colon_pos)
+{
+    if (s.size() < 3 || !fu_is_alpha(s[0])) return false;
+    size_t i = 1;
+    while (i < s.size()) {
+        char16_t c = s[i];
+        if (fu_is_alpha(c) || (c >= u'0' && c <= u'9') || c == u'+' || c == u'-' || c == u'.') i++;
+        else break;
+    }
+    if (i >= 2 && i < s.size() && s[i] == u':') { *colon_pos = i; return true; }
+    return false;
+}
+static bool fu_drive_at(const std::u16string &s, size_t off)
+{
+    return s.size() >= off + 2 && fu_is_alpha(s[off]) && (s[off + 1] == u':' || s[off + 1] == u'|');
+}
+static int fu_hex(char16_t c)
+{
+    if (c >= u'0' && c <= u'9') return (int)(c - u'0');
+    if (c >= u'a' && c <= u'f') return (int)(c - u'a' + 10);
+    if (c >= u'A' && c <= u'F') return (int)(c - u'A' + 10);
+    return -1;
+}
+static std::u16string fu_percent_decode(const std::u16string &s)
+{
+    std::u16string out;
+    out.reserve(s.size());
+    std::string bytes;
+    auto flush = [&]() {
+        if (!bytes.empty()) {
+            out += utf8_to_u16(bytes.data(), (int)bytes.size());
+            bytes.clear();
+        }
+    };
+    for (size_t i = 0; i < s.size(); ) {
+        if (s[i] == u'%' && i + 2 < s.size()) {
+            int hi = fu_hex(s[i + 1]), lo = fu_hex(s[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                unsigned char b = (unsigned char)((hi << 4) | lo);
+                if (b != 0) { bytes.push_back((char)b); i += 3; continue; }
+            }
+        }
+        flush();
+        out.push_back(s[i++]);
+    }
+    flush();
+    return out;
+}
+
+} /* namespace tt_p2_web_ifaces */
+
+bool tt_file_url_to_win_path(const std::u16string &url, std::u16string *decoded_out,
+                             std::u16string *raw_out, bool *is_file_url_out)
+{
+    using namespace tt_p2_web_ifaces;
+    if (decoded_out) decoded_out->clear();
+    if (raw_out) raw_out->clear();
+    if (is_file_url_out) *is_file_url_out = false;
+    if (url.empty()) return false;
+
+    size_t colon = 0;
+    bool is_file = false;
+    if (fu_has_scheme(url, &colon)) {
+        if (colon == 4 && fu_ieq_ascii(url, 0, 4, "file")) is_file = true;
+        else return false;
+    }
+    if (is_file_url_out) *is_file_url_out = is_file;
+
+    std::u16string raw;
+    if (!is_file) {
+        raw = url;
+        for (char16_t &c : raw) if (c == u'/') c = u'\\';
+    } else {
+        std::u16string r = url.substr(5);
+        size_t qf = r.find_first_of(u"#?");
+        if (qf != std::u16string::npos) r.resize(qf);
+
+        size_t n = 0;
+        while (n < r.size() && (r[n] == u'/' || r[n] == u'\\')) n++;
+        std::u16string prefix, body;
+        bool fix_pipe = false;
+        if (n == 0) {
+            body = r;
+            fix_pipe = fu_drive_at(body, 0);
+        } else if (n == 1) {
+            body = r.substr(1);
+            if (fu_drive_at(body, 0)) fix_pipe = true;
+            else prefix = u"\\";
+        } else if (n == 2) {
+            if (fu_drive_at(r, n)) {
+                body = r.substr(n);
+                fix_pipe = true;
+            } else {
+                size_t e = n;
+                while (e < r.size() && r[e] != u'/' && r[e] != u'\\') e++;
+                if (fu_ieq_ascii(r, n, e - n, "localhost")) {
+                    if (e < r.size()) e++;
+                    body = r.substr(e);
+                    if (fu_drive_at(body, 0)) fix_pipe = true;
+                    else prefix = u"\\";
+                } else {
+                    prefix = u"\\\\";
+                    body = r.substr(n);
+                }
+            }
+        } else if (n == 3) {
+            body = r.substr(n);
+            if (fu_drive_at(body, 0)) fix_pipe = true;
+            else prefix = u"\\";
+        } else {
+            body = r.substr(n);
+            if (fu_drive_at(body, 0)) fix_pipe = true;
+            else prefix = u"\\\\";
+        }
+        if (fix_pipe && body.size() >= 2 && body[1] == u'|') body[1] = u':';
+        raw = prefix + body;
+        for (char16_t &c : raw) if (c == u'/') c = u'\\';
+    }
+
+    std::u16string dec = (raw.find(u'%') != std::u16string::npos) ? fu_percent_decode(raw) : raw;
+    if (is_file) {
+        for (char16_t &c : dec) if (c == u'/') c = u'\\';
+        if (dec.size() >= 2 && fu_is_alpha(dec[0]) && dec[1] == u'|') dec[1] = u':';
+    }
+    if (raw_out) *raw_out = std::move(raw);
+    if (decoded_out) *decoded_out = std::move(dec);
+    return true;
+}
+
+bool tt_file_url_to_win_path_u8(const std::string &url, std::string *decoded_out,
+                                std::string *raw_out, bool *is_file_url_out)
+{
+    std::u16string w = tt_p2_web_ifaces::utf8_to_u16(url.data(), (int)url.size());
+    std::u16string wdec, wraw;
+    if (!tt_file_url_to_win_path(w, &wdec, &wraw, is_file_url_out)) {
+        if (decoded_out) decoded_out->clear();
+        if (raw_out) raw_out->clear();
+        return false;
+    }
+    if (decoded_out) *decoded_out = tt_p2_web_ifaces::u16_to_utf8(wdec);
+    if (raw_out) *raw_out = tt_p2_web_ifaces::u16_to_utf8(wraw);
+    return true;
+}
+
+HANDLE tt_open_local_url_file(const std::u16string &url, bool require_file_scheme,
+                              std::u16string *opened_path)
+{
+    if (opened_path) opened_path->clear();
+    std::u16string dec, raw;
+    bool is_file = false;
+    if (!tt_file_url_to_win_path(url, &dec, &raw, &is_file)) return (HANDLE)(LONG_PTR)-1;
+    if (require_file_scheme && !is_file) return (HANDLE)(LONG_PTR)-1;
+    auto cf = reinterpret_cast<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>(
+        tt_builtin_lookup("kernel32", "CreateFileW"));
+    if (!cf) return (HANDLE)(LONG_PTR)-1;
+    const std::u16string &first = is_file ? dec : raw;
+    const std::u16string &second = is_file ? raw : dec;
+    HANDLE h = (HANDLE)(LONG_PTR)-1;
+    if (!first.empty()) {
+        h = cf(reinterpret_cast<const WCHAR *>(first.c_str()),
+               0x80000000u /* GENERIC_READ */, 3u /* FILE_SHARE_READ | FILE_SHARE_WRITE */,
+               nullptr, 3u /* OPEN_EXISTING */, 0x80u /* FILE_ATTRIBUTE_NORMAL */, nullptr);
+        if (h && h != (HANDLE)(LONG_PTR)-1) {
+            if (opened_path) *opened_path = first;
+            return h;
+        }
+    }
+    if (!second.empty() && second != first) {
+        h = cf(reinterpret_cast<const WCHAR *>(second.c_str()),
+               0x80000000u /* GENERIC_READ */, 3u /* FILE_SHARE_READ | FILE_SHARE_WRITE */,
+               nullptr, 3u /* OPEN_EXISTING */, 0x80u /* FILE_ATTRIBUTE_NORMAL */, nullptr);
+        if (h && h != (HANDLE)(LONG_PTR)-1) {
+            if (opened_path) *opened_path = second;
+            return h;
+        }
+    }
+    return (HANDLE)(LONG_PTR)-1;
+}

@@ -510,21 +510,9 @@ void link_after(xmlNodePtr ref, xmlNodePtr child)
     else link_before(ref->parent, child, NULL);
 }
 
-/* the Windows path a file: URL names (file://C:\\x, file:///C:/x, file:/C:/x, file://server/share), or u itself */
-static std::string file_url_path(std::string u)
-{
-    if (strncasecmp(u.c_str(), "file:", 5)) return u;
-    u = u.substr(5);
-    size_t k = 0;
-    while (k < u.size() && (u[k] == '/' || u[k] == '\\')) k++;
-    /* file:///C:/x and file:/C:/x name a drive; file://server/share a UNC path */
-    if (u.size() > k + 1 && u[k + 1] == ':') return u.substr(k);
-    if (k >= 2) return "\\\\" + u.substr(k);
-    return u;
-}
-/* a local file named by a Windows path or a file: URL, opened for reading. MSXML treats the name as a
- * URL: %XX escapes are decoded when the literal name does not exist. Only regular files: a FIFO or a
- * device behind a mapped drive would block or never end. */
+/* a local file named by a Windows path or a file: URL, opened for reading. MSXML treats file: URLs
+ * as percent-escaped (with raw fallback) and plain paths as literal (with %XX fallback). Only regular
+ * files: a FIFO or a device behind a mapped drive would block or never end. */
 static FILE *open_regular(const char *path)
 {
     FILE *f = path ? fopen(path, "rbe") : NULL;
@@ -534,15 +522,19 @@ static FILE *open_regular(const char *path)
 }
 FILE *open_url(std::string u)
 {
-    if (strncasecmp(u.c_str(), "file:", 5) && u.find("://") != std::string::npos) return NULL;   /* no network loads */
-    u = file_url_path(u);
-    char *path = tt_win_to_unix(u.c_str());
-    FILE *f = open_regular(path);
-    free(path);
-    if (!f && u.find('%') != std::string::npos) {
-        char *raw = xmlURIUnescapeString(u.c_str(), 0, NULL);
-        path = raw ? tt_win_to_unix(raw) : NULL;
-        xmlFree(raw);
+    std::string dec, raw;
+    bool is_file = false;
+    if (!tt_file_url_to_win_path_u8(u, &dec, &raw, &is_file)) return NULL;   /* no network/non-file loads */
+    const std::string &first = is_file ? dec : raw;
+    const std::string &second = is_file ? raw : dec;
+    FILE *f = NULL;
+    if (!first.empty()) {
+        char *path = tt_win_to_unix(first.c_str());
+        f = open_regular(path);
+        free(path);
+    }
+    if (!f && !second.empty() && second != first) {
+        char *path = tt_win_to_unix(second.c_str());
         f = open_regular(path);
         free(path);
     }
@@ -563,8 +555,10 @@ static std::string read_all(FILE *f)
 std::string base_url(const std::string &p)
 {
     if (p.empty()) return p;
-    if (strncasecmp(p.c_str(), "file:", 5) && p.find("://") != std::string::npos) return p;
-    std::string w = file_url_path(p);
+    std::string dec, raw;
+    bool is_file = false;
+    if (!tt_file_url_to_win_path_u8(p, &dec, &raw, &is_file)) return p;
+    std::string w = is_file ? dec : raw;
     for (char &c : w) if (c == '\\') c = '/';
     xmlChar *e = xmlURIEscapeStr((const xmlChar *)w.c_str(), (const xmlChar *)"/:");
     std::string esc = e ? (const char *)e : w;
@@ -5236,7 +5230,7 @@ HRESULT WINAPI Document::load(VARIANT src, VARIANT_BOOL *ok)
     if (s.vt == VT_BSTR) {
         std::string p = utf8(s.bstrVal);
         tt_VariantClear(&s);
-        if (!p.compare(0, 7, "http://") || !p.compare(0, 8, "https://")) {
+        if (!strncasecmp(p.c_str(), "http://", 7) || !strncasecmp(p.c_str(), "https://", 8)) {
             set_url = true; new_url = p;
             load_err = (LONG)0x800C0005; load_reason = "Network loads are not supported.";
         } else {

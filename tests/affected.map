@@ -4536,3 +4536,11 @@ src/nsi.cpp               ^wave_1244_conf_comctl_mid\b
 src/treeview.cpp          ^wave_1244_conf_comctl_mid\b
 src/wic_formats.cpp       ^wave_1244_conf_comctl_mid\b
 src/wldap32.cpp           ^wave_1244_conf_comctl_mid\b
+# wave_1245_sax_file_url: AoE3:DE ISAXXMLReader::parseURL file: URL normalization + siblings
+tests/wave_1245_sax_file_url.c ^wave_1245_sax_file_url\b
+src/p2_web_ifaces.h       ^wave_1245_sax_file_url\b
+src/p2_web_ifaces.cpp     ^wave_1245_sax_file_url\b
+src/p2_web_script_classes.cpp ^wave_1245_sax_file_url\b
+src/msxml.cpp             ^wave_1245_sax_file_url\b
+src/p123_com_classes.cpp  ^wave_1245_sax_file_url\b
+src/p2_web_mshtml_classes.cpp ^wave_1245_sax_file_url\b

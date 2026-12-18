@@ -20702,6 +20702,25 @@ public:
     {
         *has_ver = *has_enc = *has_st = false;
         ver->clear(); enc->clear(); st->clear();
+        if (!enc_attr_start && !enc_attr_end && bytes.size() >= 12) {
+            unsigned char b0 = (unsigned char)bytes[0], b1 = (unsigned char)bytes[1];
+            bool u16le = (b0 == 0xFF && b1 == 0xFE) || (b0 == '<' && b1 == 0);
+            bool u16be = (b0 == 0xFE && b1 == 0xFF) || (b0 == 0 && b1 == '<');
+            if (u16le || u16be) {
+                size_t off = (b0 == 0xFF || b0 == 0xFE) ? 2 : 0;
+                size_t limit = bytes.size() < off + 512 ? bytes.size() : off + 512;
+                std::string ascii;
+                ascii.reserve((limit - off) / 2);
+                for (size_t i = off; i + 1 < limit; i += 2) {
+                    uint16_t ch = u16le
+                        ? (uint16_t)((unsigned char)bytes[i] | ((unsigned char)bytes[i + 1] << 8))
+                        : (uint16_t)(((unsigned char)bytes[i] << 8) | (unsigned char)bytes[i + 1]);
+                    ascii.push_back((ch >= 1 && ch < 0x80) ? (char)ch : '?');
+                }
+                extract_xmldecl(ascii, ver, has_ver, enc, has_enc, st, has_st);
+                return;
+            }
+        }
         size_t s = 0;
         if (bytes.size() >= 3 && (unsigned char)bytes[0] == 0xEF && (unsigned char)bytes[1] == 0xBB && (unsigned char)bytes[2] == 0xBF)
             s = 3;
@@ -20782,11 +20801,10 @@ public:
     {
         std::u16string u;
         if (!safe_read_wstr(url, &u, false) || u.empty()) return E_INVALIDARG;
-        auto cf = lookup_fn<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
         auto rf = lookup_fn<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *)>("kernel32", "ReadFile");
         auto ch = lookup_fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
-        if (!cf || !rf || !ch) return E_FAIL;
-        HANDLE h = cf(reinterpret_cast<const WCHAR *>(u.c_str()), 0x80000000u, 1, nullptr, 3, 0x80, nullptr);
+        if (!rf || !ch) return E_FAIL;
+        HANDLE h = tt_open_local_url_file(u, false);
         if (h == (HANDLE)(LONG_PTR)-1 || !h) return E_FAIL;
         std::string bytes;
         char buf[4096];
@@ -20796,6 +20814,14 @@ public:
             bytes.append(buf, got);
         }
         ch(h);
+        std::u16string dv, de, ds;
+        bool hv = false, he = false, hs = false;
+        extract_xmldecl(bytes, &dv, &hv, &de, &he, &ds, &hs);
+        pthread_mutex_lock(&mu_);
+        xmldecl_ver_ = std::move(dv); has_xmldecl_ver_ = hv;
+        xmldecl_enc_ = std::move(de); has_xmldecl_enc_ = he;
+        xmldecl_standalone_ = std::move(ds); has_xmldecl_standalone_ = hs;
+        pthread_mutex_unlock(&mu_);
         return parse_bytes(bytes);
     }
 };
@@ -22117,53 +22143,13 @@ static int wsc_hex_val(char16_t c)
     return -1;
 }
 
-static std::u16string wsc_percent_decode(const std::u16string &s)
-{
-    std::u16string out;
-    out.reserve(s.size());
-    std::string bytes;
-    auto flush_bytes = [&]() {
-        if (!bytes.empty()) {
-            out += utf8_to_u16(bytes);
-            bytes.clear();
-        }
-    };
-    for (size_t i = 0; i < s.size(); ) {
-        if (s[i] == u'%' && i + 2 < s.size()) {
-            int hi = wsc_hex_val(s[i + 1]), lo = wsc_hex_val(s[i + 2]);
-            if (hi >= 0 && lo >= 0) {
-                bytes.push_back((char)((hi << 4) | lo));
-                i += 3;
-                continue;
-            }
-        }
-        flush_bytes();
-        out.push_back(s[i++]);
-    }
-    flush_bytes();
-    return out;
-}
-
 static bool wsc_read_file(const std::u16string &url, std::string *out)
 {
     out->clear();
-    std::u16string path = url;
-    bool is_file_url = false;
-    if (path.size() >= 8 && ascii_ieq(path.substr(0, 8), u"file:///")) {
-        path = path.substr(8);
-        is_file_url = true;
-    } else if (path.size() >= 7 && ascii_ieq(path.substr(0, 7), u"file://")) {
-        path = path.substr(7);
-        is_file_url = true;
-    }
-    if (is_file_url) path = wsc_percent_decode(path);
-    for (char16_t &c : path) if (c == u'/') c = u'\\';
-    auto create_f = lookup_fn<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
     auto read_f = lookup_fn<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *)>("kernel32", "ReadFile");
     auto close_h = lookup_fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
-    if (!create_f || !read_f || !close_h) return false;
-    HANDLE hf = create_f(reinterpret_cast<const WCHAR *>(path.c_str()), 0x80000000u /* GENERIC_READ */,
-                         1u /* FILE_SHARE_READ */, nullptr, 3u /* OPEN_EXISTING */, 0x80u, nullptr);
+    if (!read_f || !close_h) return false;
+    HANDLE hf = tt_open_local_url_file(url, false);
     if (!hf || hf == (HANDLE)(intptr_t)-1) return false;
     char buf[4096];
     constexpr size_t kMaxWsc = 4u << 20;

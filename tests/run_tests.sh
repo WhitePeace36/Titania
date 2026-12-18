@@ -2548,6 +2548,7 @@ run "wave_1240_kb_rdata_diag_v2 (Wave 1240: kernelbase.dll DIR_IAT + non-IAT .rd
 run "wave_1241_w25_s110_core (Wave 1241: Win11 26100 Wave #25 sweep110 parity — heap/PEB, LDR Flags/LoadReason, SKIP_THREAD_ATTACH TLS, 14 Nt* out-ptr syscalls, GetProcessAffinityMask AV, Winsock OF_GET_BYTE)" "WAVE_1241 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1241_w25_s110_core.exe
 run "wave_1246_ntqobj_file_overflow (Wave 1246: NtQueryObject ObjectNameInformation FILE_OBJECT STATUS_BUFFER_OVERFLOW on x64+i386)" "WAVE_1246 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1246_ntqobj_file_overflow.exe
 run "wave_1244_conf_comctl_mid (Wave 1244: Win11 26100 conformance burn-down — gdi32, mpr, msi, nsi, wic dds, dssenh, msacm32, dmloader, wldap32, comctl32 treeview/combobox/listview)" "WAVE_1244 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1244_conf_comctl_mid.exe
+run "wave_1245_sax_file_url (Wave 1245, AoE3:DE: ISAXXMLReader/IVBSAXXMLReader::parseURL file: URL normalization, xmldecl/encoding, FILE_SHARE_WRITE, and IXMLDOMDocument/IXMLDocument/FileProtocol siblings)" "WAVE_1245 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1245_sax_file_url.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

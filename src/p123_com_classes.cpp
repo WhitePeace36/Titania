@@ -22,6 +22,7 @@
 #include "com_server.h"
 #include "oleauto.h"
 #include "oaidl.h"
+#include "p2_web_ifaces.h"
 #include <libxml/parser.h>
 #include <libxml/tree.h>
 #include <libxml/encoding.h>
@@ -3749,30 +3750,11 @@ public:
             reset_doc();
             return S_OK;
         }
-        std::u16string fpath = s;
-        auto starts_ci = [](const std::u16string &a, const char16_t *pref, size_t n) {
-            if (a.size() < n) return false;
-            for (size_t i = 0; i < n; i++) {
-                char16_t c = a[i];
-                if (c >= u'A' && c <= u'Z') c = (char16_t)(c + 32);
-                if (c != pref[i]) return false;
-            }
-            return true;
-        };
-        if (starts_ci(fpath, u"file:///", 8)) {
-            fpath = fpath.substr(8);
-            for (char16_t &c : fpath) if (c == u'/') c = u'\\';
-        } else if (starts_ci(fpath, u"file://", 7)) {
-            fpath = fpath.substr(7);
-            for (char16_t &c : fpath) if (c == u'/') c = u'\\';
-        }
-        auto create_f = api_fn<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
         auto gfs = api_fn<DWORD (WINAPI *)(HANDLE, DWORD *)>("kernel32", "GetFileSize");
         auto read_f = api_fn<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *)>("kernel32", "ReadFile");
         auto close_h = api_fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
-        if (!create_f || !gfs || !read_f || !close_h) return E_FAIL;
-        HANDLE hf = create_f(reinterpret_cast<const WCHAR *>(fpath.c_str()), 0x80000000u /* GENERIC_READ */,
-                             1u /* FILE_SHARE_READ */, nullptr, 3u /* OPEN_EXISTING */, 0x80u /* FILE_ATTRIBUTE_NORMAL */, nullptr);
+        if (!gfs || !read_f || !close_h) return E_FAIL;
+        HANDLE hf = tt_open_local_url_file(s, false);
         if (hf == (HANDLE)(LONG_PTR)-1) return (HRESULT)0x800C0005 /* INET_E_RESOURCE_NOT_FOUND */;
         DWORD hi = 0;
         DWORD lo = gfs(hf, &hi);

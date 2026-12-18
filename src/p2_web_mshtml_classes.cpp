@@ -4020,41 +4020,11 @@ public:
                 static const WCHAR kEmpty[] = { 0 };
                 pOIProtSink->ReportProgress(11 /* BINDSTATUS_SENDINGREQUEST */, kEmpty);
             }
-            std::u16string p = url.substr(5);
-            size_t hash = p.find(u'#');
-            if (hash != std::u16string::npos) p.resize(hash);
-            std::u16string dec;
-            dec.reserve(p.size());
-            auto hx = [](char16_t c) -> int {
-                if (c >= u'0' && c <= u'9') return c - u'0';
-                if (c >= u'a' && c <= u'f') return c - u'a' + 10;
-                if (c >= u'A' && c <= u'F') return c - u'A' + 10;
-                return -1;
-            };
-            for (size_t i = 0; i < p.size(); i++) {
-                if (p[i] == u'%' && i + 2 < p.size()) {
-                    int hi = hx(p[i + 1]), lo = hx(p[i + 2]);
-                    if (hi >= 0 && lo >= 0) { dec.push_back((char16_t)((hi << 4) | lo)); i += 2; continue; }
-                }
-                dec.push_back(p[i]);
-            }
-            p = std::move(dec);
-            auto is_sep = [](char16_t c) { return c == u'/' || c == u'\\'; };
-            auto is_alpha = [](char16_t c) { return (c >= u'A' && c <= u'Z') || (c >= u'a' && c <= u'z'); };
-            if (p.size() >= 3 && is_sep(p[0]) && is_sep(p[1]) && is_sep(p[2])) {
-                p.erase(0, 3);
-            } else if (p.size() >= 2 && is_sep(p[0]) && is_sep(p[1])) {
-                if (p.size() >= 4 && is_alpha(p[2]) && (p[3] == u':' || p[3] == u'|')) p.erase(0, 2);
-            }
-            for (char16_t &c : p) if (c == u'/') c = u'\\';
-            if (p.size() >= 2 && is_alpha(p[0]) && p[1] == u'|') p[1] = u':';
-            auto cf_w = lookup_api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
             auto rf = lookup_api<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *)>("kernel32", "ReadFile");
             auto ch = lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
             auto gle = lookup_api<DWORD (WINAPI *)(void)>("kernel32", "GetLastError");
-            HANDLE hf = (cf_w && !p.empty())
-                ? cf_w((const WCHAR *)p.c_str(), 0x80000000u /* GENERIC_READ */, 3u /* FILE_SHARE_READ|WRITE */, nullptr, 3u /* OPEN_EXISTING */, 0x80u /* FILE_ATTRIBUTE_NORMAL */, nullptr)
-                : INVALID_HANDLE_VALUE;
+            std::u16string p;
+            HANDLE hf = tt_open_local_url_file(url, true, &p);
             if (hf == INVALID_HANDLE_VALUE || !rf || !ch) {
                 DWORD err = gle ? gle() : ERROR_FILE_NOT_FOUND;
                 if (!err) err = ERROR_FILE_NOT_FOUND;
