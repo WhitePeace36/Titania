@@ -4424,3 +4424,7 @@ src/pipe.cpp              ^(wave_1233_hotpath_perf_debug|pipe)\b
 src/gdi_region.cpp        ^(wave_1233_hotpath_perf_debug|gdi)\b
 src/vulkan.cpp            ^(wave_1233_hotpath_perf_debug|vkinfo)\b
 src/msvcrt_eh32.cpp       ^(wave_1233_hotpath_perf_debug|seh32)\b
+
+# wave_1234_vk_resize_suboptimal: local Vulkan swapchain VK_SUBOPTIMAL_KHR on HWND resize
+tests/wave_1234_vk_resize_suboptimal.c ^wave_1234_vk_resize_suboptimal\b
+src/vulkan.cpp            ^(vkinfo|vkclear|vkwsi|wave_1234_vk_resize_suboptimal)\b

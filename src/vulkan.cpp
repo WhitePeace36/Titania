@@ -538,17 +538,17 @@ typedef struct { VkStructureType sType; const void *pNext; VkFlags flags; void *
 #define VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR_ ((VkStructureType)1000009000)
 
 /* wls: the wl_surface of a Wayland surface (the window's content subsurface or a sibling of it) */
-static struct { VkSurfaceKHR surface; HWND hwnd; bool wayland, remote; void *wls; struct tt_wl_window *ww; } surfaces[256];
+static struct { VkSurfaceKHR surface; HWND hwnd; bool wayland, remote; void *wls; struct tt_wl_window *ww; uint32_t min_w, min_h, max_w, max_h; } surfaces[256];
 /* false: the table is full (the caller destroys the surface: untracked, its Wayland surface would leak for good) */
-static bool surface_map(VkSurfaceKHR s, HWND h, void *wls, struct tt_wl_window *ww = NULL, bool remote = false) { bool ok = false; pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (!surfaces[i].surface) { surfaces[i].surface = s; surfaces[i].hwnd = h; surfaces[i].wayland = wls != NULL; surfaces[i].remote = remote; surfaces[i].wls = wls; surfaces[i].ww = ww; ok = true; break; } pthread_mutex_unlock(&vk_lock); return ok; }
-static void *surface_wls(VkSurfaceKHR s) { void *r = NULL; pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) { r = surfaces[i].wls; break; } pthread_mutex_unlock(&vk_lock); return r; }
+static bool surface_map(VkSurfaceKHR s, HWND h, void *wls, struct tt_wl_window *ww = NULL, bool remote = false) { bool ok = false; pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (!surfaces[i].surface) { surfaces[i] = { s, h, wls != NULL, remote, wls, ww, 0, 0, 0, 0 }; ok = true; break; } pthread_mutex_unlock(&vk_lock); return ok; }
+static void surface_get_info(VkSurfaceKHR s, void **wls, HWND *hwnd, uint32_t *min_w, uint32_t *min_h, uint32_t *max_w, uint32_t *max_h) { pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) { *wls = surfaces[i].wls; *hwnd = surfaces[i].hwnd; *min_w = surfaces[i].min_w; *min_h = surfaces[i].min_h; *max_w = surfaces[i].max_w; *max_h = surfaces[i].max_h; break; } pthread_mutex_unlock(&vk_lock); }
 /* a surface on another process's window (xwindow.cpp): presented through Titania's own swapchains */
 static bool surface_is_remote(VkSurfaceKHR s) { bool r = false; pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) { r = surfaces[i].remote; break; } pthread_mutex_unlock(&vk_lock); return r; }
 static bool surface_is_wayland(VkSurfaceKHR s) { bool r = false; pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) { r = surfaces[i].wayland; break; } pthread_mutex_unlock(&vk_lock); return r; }
 /* user32 (a window that loses its own Wayland surface, review 107 M4): a Vulkan surface on it uses that surface */
 bool tt_vk_window_has_wayland_surface(HWND h) { bool r = false; pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface && surfaces[i].hwnd == h && surfaces[i].wayland) { r = true; break; } pthread_mutex_unlock(&vk_lock); return r; }
 static HWND surface_hwnd(VkSurfaceKHR s) { HWND h = NULL; pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) { h = surfaces[i].hwnd; break; } pthread_mutex_unlock(&vk_lock); return h; }
-static void surface_unmap(VkSurfaceKHR s, void **wls_out = NULL, struct tt_wl_window **ww_out = NULL) { pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) { if (wls_out) *wls_out = surfaces[i].wls; if (ww_out) *ww_out = surfaces[i].ww; surfaces[i].surface = 0; surfaces[i].wls = NULL; surfaces[i].ww = NULL; break; } pthread_mutex_unlock(&vk_lock); }
+static void surface_unmap(VkSurfaceKHR s, void **wls_out = NULL, struct tt_wl_window **ww_out = NULL) { pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) { if (wls_out) *wls_out = surfaces[i].wls; if (ww_out) *ww_out = surfaces[i].ww; surfaces[i] = {}; break; } pthread_mutex_unlock(&vk_lock); }
 /* a headless surface of this process whose HWND is not (or no longer) a window: Windows drivers create one
  * for a NULL or dead HWND, then report it lost to the capability queries and refuse swapchains on it */
 static bool surface_is_windowless(VkSurfaceKHR s)
@@ -690,7 +690,17 @@ static void fix_extent(VkSurfaceKHR s, VkSurfaceCapabilitiesKHR *c)
      * comparing against maxImageCount without a > 0 guard fail every frame and recreate (Wine win32u) */
     if (!c->maxImageCount) c->maxImageCount = c->minImageCount > 16 ? c->minImageCount : 16;
     if (c->currentExtent.width != 0xFFFFFFFFu) return;
-    HWND hwnd = surface_hwnd(s);
+    HWND hwnd = NULL;
+    pthread_mutex_lock(&vk_lock);
+    for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) {
+        hwnd = surfaces[i].hwnd;
+        if (c->minImageExtent.width && c->minImageExtent.width != 0xFFFFFFFFu) surfaces[i].min_w = c->minImageExtent.width;
+        if (c->minImageExtent.height && c->minImageExtent.height != 0xFFFFFFFFu) surfaces[i].min_h = c->minImageExtent.height;
+        if (c->maxImageExtent.width && c->maxImageExtent.width != 0xFFFFFFFFu) surfaces[i].max_w = c->maxImageExtent.width;
+        if (c->maxImageExtent.height && c->maxImageExtent.height != 0xFFFFFFFFu) surfaces[i].max_h = c->maxImageExtent.height;
+        break;
+    }
+    pthread_mutex_unlock(&vk_lock);
     tt_window *w = tt_window_get(hwnd);
     uint32_t cw = 1, ch = 1;
     tt_xwin_info xi;
@@ -3246,7 +3256,8 @@ static inline uint64_t vk_qpc_to_mono_ns(uint64_t qpc)
     return boot_ns > UINT64_MAX - mag ? UINT64_MAX : boot_ns + mag;
 }
 
-static struct wsi_chain { VkSwapchainKHR sc; VkDevice dev; VkSurfaceKHR surface; HWND hwnd; void *wls; bool retired; bool has_qpc_dom; bool saw_rel_target; uint64_t qpc_dom_id; } wsi_chains[64];
+static struct wsi_chain { VkSwapchainKHR sc; VkDevice dev; VkSurfaceKHR surface; HWND hwnd; void *wls; uint32_t w, h, min_w, min_h, max_w, max_h; bool retired; bool has_qpc_dom; bool saw_rel_target; uint64_t qpc_dom_id; } wsi_chains[64];
+static unsigned wsi_chains_gen;
 /* short holds only, never across the driver's create or destroy (a Mesa roundtrip a present of another
  * swapchain would wait for): a create reserves its slot as WSI_PENDING first, a destroy frees its slot
  * before the driver may hand the handle out again */
@@ -3293,13 +3304,16 @@ static __attribute__((noinline)) void wsi_log_recreate(const VkSwapchainCreateIn
 static VkResult wsi_create_swapchain(VkDevice dev, const VkSwapchainCreateInfoKHR *ci, VkSwapchainKHR *out, const void *caller)
 {
     PFN_vkCreateSwapchainKHR real_cs = __atomic_load_n(&tt_real_vkCreateSwapchainKHR, __ATOMIC_ACQUIRE);
-    void *wls = surface_wls(ci->surface);
+    void *wls = NULL; HWND hwnd = NULL;
+    uint32_t min_w = 0, min_h = 0, max_w = 0, max_h = 0;
+    surface_get_info(ci->surface, &wls, &hwnd, &min_w, &min_h, &max_w, &max_h);
     if (!wls) {
         if (surface_is_windowless(ci->surface)) return VK_ERROR_INITIALIZATION_FAILED;
-        vk_nosuspend ns;
-        return real_cs(dev, ci, NULL, out);
+        if (!hwnd) {
+            vk_nosuspend ns;
+            return real_cs(dev, ci, NULL, out);
+        }
     }
-    HWND hwnd = surface_hwnd(ci->surface);
     wsi_chain *slot = NULL;
     {
         tt::ScopedLock l(wsi_lock);
@@ -3316,14 +3330,18 @@ static VkResult wsi_create_swapchain(VkDevice dev, const VkSwapchainCreateInfoKH
         for (auto &c : wsi_chains) if (!c.sc) { slot = &c; break; }
         if (!slot)
             for (auto &c : wsi_chains)
-                if (c.sc != WSI_PENDING && !tt_window_get(c.hwnd) && !tt_wl_vulkan_surface_dead(c.wls)) { slot = &c; break; }
-        if (slot) *slot = { WSI_PENDING, dev, ci->surface, hwnd, wls, false, false, false, 0 };
+                if (c.sc != WSI_PENDING && !tt_window_get(c.hwnd) && !(c.wls && tt_wl_vulkan_surface_dead(c.wls))) { slot = &c; break; }
+        if (slot) *slot = { WSI_PENDING, dev, ci->surface, hwnd, wls, ci->imageExtent.width, ci->imageExtent.height, min_w, min_h, max_w, max_h, false, false, false, 0 };
         else tt_log("vulkan: more than %zu Wayland swapchains: not tracked (no stacking on present)\n", sizeof wsi_chains / sizeof wsi_chains[0]);
     }
     VkResult r;
     { vk_nosuspend ns; r = real_cs(dev, ci, NULL, out); }
-    if (slot) { tt::ScopedLock l(wsi_lock); slot->sc = r == VK_SUCCESS ? *out : VK_NULL_HANDLE; }
-    if (r == VK_SUCCESS) {
+    if (slot) {
+        tt::ScopedLock l(wsi_lock);
+        slot->sc = r == VK_SUCCESS ? *out : VK_NULL_HANDLE;
+        __atomic_add_fetch(&wsi_chains_gen, 1, __ATOMIC_RELEASE);
+    }
+    if (r == VK_SUCCESS && wls) {
         tt_window *w = tt_window_get(hwnd);
         if (w && w->wl) tt_wl_vulkan_set_opaque(w->wl, wls, ci->compositeAlpha == VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR);
     }
@@ -3345,10 +3363,52 @@ static void wsi_destroy_swapchain(VkDevice dev, VkSwapchainKHR s)
         tt::ScopedLock l(wsi_lock);
         for (auto &c : wsi_chains) if (c.sc == s && c.dev == dev) c = {};
         __atomic_store_n(&wsi_top_sc, (VkSwapchainKHR)0, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&wsi_chains_gen, 1, __ATOMIC_RELEASE);
         __atomic_add_fetch(&tt_wl_wsi_dead_gen, 1, __ATOMIC_RELEASE);   /* (a reused handle is no longer "found alive") */
     }
     vk_nosuspend ns;
     __atomic_load_n(&tt_real_vkDestroySwapchainKHR, __ATOMIC_ACQUIRE)(dev, s, NULL);
+}
+/* Wayland wl_surface / headless surfaces carry no intrinsic size, so Mesa WSI keeps returning
+ * VK_SUCCESS after SetWindowPos / ChangeDisplaySettings resizes the HWND. Compare the swapchain's
+ * imageExtent against the HWND's live client size on a zero-lock TLS hot path. */
+static __thread struct { VkSwapchainKHR sc; HWND hwnd; uint32_t w, h, min_w, min_h, max_w, max_h; unsigned gen; } wsi_ext_cache;
+static __attribute__((noinline, cold)) void wsi_extent_cache_fill(VkSwapchainKHR sc)
+{
+    HWND hwnd = NULL;
+    uint32_t w = 0, h = 0, min_w = 0, min_h = 0, max_w = 0, max_h = 0;
+    unsigned gen;
+    {
+        tt::ScopedLock l(wsi_lock);
+        gen = __atomic_load_n(&wsi_chains_gen, __ATOMIC_RELAXED);
+        for (const auto &c : wsi_chains) {
+            if (c.sc == sc) {
+                hwnd = c.hwnd; w = c.w; h = c.h;
+                min_w = c.min_w; min_h = c.min_h; max_w = c.max_w; max_h = c.max_h;
+                break;
+            }
+        }
+    }
+    wsi_ext_cache = { sc, hwnd, w, h, min_w, min_h, max_w, max_h, gen };
+}
+static inline bool wsi_extent_suboptimal(VkSwapchainKHR sc)
+{
+    if (!sc) return false;
+    unsigned gen = __atomic_load_n(&wsi_chains_gen, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(wsi_ext_cache.sc != sc || wsi_ext_cache.gen != gen, 0))
+        wsi_extent_cache_fill(sc);
+    if (!wsi_ext_cache.hwnd) return false;
+    tt_window *win = tt_window_get(wsi_ext_cache.hwnd);
+    if (!win || __atomic_load_n(&win->minimized, __ATOMIC_RELAXED)) return false;
+    LONG rw = __atomic_load_n(&win->client.right, __ATOMIC_RELAXED) - __atomic_load_n(&win->client.left, __ATOMIC_RELAXED);
+    LONG rh = __atomic_load_n(&win->client.bottom, __ATOMIC_RELAXED) - __atomic_load_n(&win->client.top, __ATOMIC_RELAXED);
+    if (rw <= 0 || rh <= 0) return false;
+    uint32_t cw = (uint32_t)rw, ch = (uint32_t)rh;
+    if (wsi_ext_cache.min_w && cw < wsi_ext_cache.min_w) cw = wsi_ext_cache.min_w;
+    if (wsi_ext_cache.min_h && ch < wsi_ext_cache.min_h) ch = wsi_ext_cache.min_h;
+    if (wsi_ext_cache.max_w && cw > wsi_ext_cache.max_w) cw = wsi_ext_cache.max_w;
+    if (wsi_ext_cache.max_h && ch > wsi_ext_cache.max_h) ch = wsi_ext_cache.max_h;
+    return cw != wsi_ext_cache.w || ch != wsi_ext_cache.h;
 }
 /* vkQueuePresentKHR while some window has more than one Vulkan surface: each presenting swapchain's
  * wl_surface goes on top of its window's content surfaces (a no-op when it is there already) */
@@ -3631,6 +3691,8 @@ static VkResult local_queue_present(VkQueue q, const VkPresentInfoKHR *pi)
         }
         x = hdr.pNext;
     }
+    VkResult res = VK_SUCCESS;
+    bool called = false;
     if (have_pti && pti_copy.pTimingInfos && pti_copy.swapchainCount) {
         if (pti_copy.swapchainCount > 64u || pi_copy.swapchainCount > 64u)
             return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -3682,12 +3744,23 @@ static VkResult local_queue_present(VkQueue q, const VkPresentInfoKHR *pi)
                 x = hdr.pNext;
             }
             *tail = &pti_copy;
-            vk_nosuspend ns;
-            return real_fn(q, &pi_copy);
+            { vk_nosuspend ns; res = real_fn(q, &pi_copy); }
+            called = true;
         }
     }
-    vk_nosuspend ns;
-    return real_fn(q, pi);
+    if (!called) { vk_nosuspend ns; res = real_fn(q, pi); }
+    if ((res == VK_SUCCESS || (pi_copy.pResults && (res == VK_SUBOPTIMAL_KHR || res == VK_ERROR_OUT_OF_DATE_KHR || res == VK_ERROR_SURFACE_LOST_KHR))) &&
+        pi_copy.swapchainCount && pi_copy.pSwapchains) {
+        uint32_t cnt = pi_copy.swapchainCount <= 64u ? pi_copy.swapchainCount : 64u;
+        for (uint32_t i = 0; i < cnt; i++) {
+            if (pi_copy.pResults && pi_copy.pResults[i] != VK_SUCCESS) continue;
+            if (wsi_extent_suboptimal(pi_copy.pSwapchains[i])) {
+                if (pi_copy.pResults) pi_copy.pResults[i] = VK_SUBOPTIMAL_KHR;
+                if (res == VK_SUCCESS) res = VK_SUBOPTIMAL_KHR;
+            }
+        }
+    }
+    return res;
 }
 
 /*
@@ -4525,14 +4598,22 @@ static VKT_WINAPI VkResult tt_vk_special_vkAcquireNextImageKHR(VkDevice dev, VkS
 {
     if (__builtin_expect(tt_wl_vulkan_any_dead(), 0) && wsi_window_gone(&s, 1)) return VK_ERROR_SURFACE_LOST_KHR;
     rswap_ref r = rswap_of(s);
-    if (!r) return wsi_acquire_result("vkAcquireNextImageKHR", __atomic_load_n(&tt_real_vkAcquireNextImageKHR, __ATOMIC_ACQUIRE)(dev, s, timeout, sem, fence, idx));
+    if (!r) {
+        VkResult res = __atomic_load_n(&tt_real_vkAcquireNextImageKHR, __ATOMIC_ACQUIRE)(dev, s, timeout, sem, fence, idx);
+        if (res == VK_SUCCESS && wsi_extent_suboptimal(s)) res = VK_SUBOPTIMAL_KHR;
+        return wsi_acquire_result("vkAcquireNextImageKHR", res);
+    }
     return remote_acquire(r.get(), dev, timeout, sem, fence, idx);
 }
 static VKT_WINAPI VkResult tt_vk_special_vkAcquireNextImage2KHR(VkDevice dev, const VkAcquireNextImageInfoKHR *ai, uint32_t *idx)
 {
     if (__builtin_expect(tt_wl_vulkan_any_dead(), 0) && wsi_window_gone(&ai->swapchain, 1)) return VK_ERROR_SURFACE_LOST_KHR;
     rswap_ref r = rswap_of(ai->swapchain);
-    if (!r) return wsi_acquire_result("vkAcquireNextImage2KHR", __atomic_load_n(&tt_real_vkAcquireNextImage2KHR, __ATOMIC_ACQUIRE)(dev, ai, idx));
+    if (!r) {
+        VkResult res = __atomic_load_n(&tt_real_vkAcquireNextImage2KHR, __ATOMIC_ACQUIRE)(dev, ai, idx);
+        if (res == VK_SUCCESS && wsi_extent_suboptimal(ai->swapchain)) res = VK_SUBOPTIMAL_KHR;
+        return wsi_acquire_result("vkAcquireNextImage2KHR", res);
+    }
     return remote_acquire(r.get(), dev, ai->timeout, ai->semaphore, ai->fence, idx);
 }
 /* The pNext chain of a vkQueuePresentKHR for some of its swapchains (`pos`: their indices in the
@@ -4926,7 +5007,11 @@ static VKT_WINAPI VkResult tt_vk_special_vkWaitForPresent2KHR(VkDevice dev, VkSw
 static VKT_WINAPI VkResult tt_vk_special_vkGetSwapchainStatusKHR(VkDevice dev, VkSwapchainKHR s)
 {
     rswap_ref r = rswap_of(s);
-    if (!r) return wsi_result("vkGetSwapchainStatusKHR", __atomic_load_n(&tt_real_vkGetSwapchainStatusKHR, __ATOMIC_ACQUIRE)(dev, s));
+    if (!r) {
+        VkResult res = __atomic_load_n(&tt_real_vkGetSwapchainStatusKHR, __ATOMIC_ACQUIRE)(dev, s);
+        if (res == VK_SUCCESS && wsi_extent_suboptimal(s)) res = VK_SUBOPTIMAL_KHR;
+        return wsi_result("vkGetSwapchainStatusKHR", res);
+    }
     if (r->d && r->d->destroyed.load(std::memory_order_acquire)) return VK_ERROR_DEVICE_LOST;
     if (!drain_nonblock(r.get())) return VK_ERROR_SURFACE_LOST_KHR;
     tt::ScopedLock l(r->mu);
