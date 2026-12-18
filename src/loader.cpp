@@ -5670,6 +5670,17 @@ static void stack_callers(const void *const *w, size_t nw, exec_ranges &x, std::
         found++;
     }
 }
+static void dump_code_hex(uintptr_t base, const uint8_t *p, size_t got)
+{
+    static const char hex[] = "0123456789abcdef";
+    for (size_t off = 0; off < got; off += 32) {
+        size_t n = got - off < 32 ? got - off : 32;
+        char row[65];
+        for (size_t i = 0; i < n; i++) { row[i * 2] = hex[p[off + i] >> 4]; row[i * 2 + 1] = hex[p[off + i] & 0xF]; }
+        row[n * 2] = '\0';
+        tt_log("    0x%lx: %s\n", (unsigned long)(base + off), row);
+    }
+}
 /* Fault-safe hex dump of live bytes around a caller PC (reveals code decrypted in RAM by Arxan etc. without
  * faulting or consuming PAGE_GUARD: each 4 KiB page chunk is read via process_vm_readv).
  * When addr is preceded by 0xCC (INT3 function padding), treat it as a spilled function entry and dump forward. */
@@ -5698,14 +5709,52 @@ static void dump_caller_code(const void *addr)
     char name[96];
     tt_code_name(addr, name, sizeof name);
     tt_log("  caller code %s [@0x%lx %s]:\n", name, (unsigned long)a, fwd ? "+0..+0x600" : "-0x180..+0x20");
-    static const char hex[] = "0123456789abcdef";
-    for (size_t off = 0; off < got; off += 32) {
-        size_t n = got - off < 32 ? got - off : 32;
-        char row[65];
-        for (size_t i = 0; i < n; i++) { row[i * 2] = hex[p[off + i] >> 4]; row[i * 2 + 1] = hex[p[off + i] & 0xF]; }
-        row[n * 2] = '\0';
-        tt_log("    0x%lx: %s\n", (unsigned long)(base + off), row);
+    dump_code_hex(base, p, got);
+#ifdef __x86_64__
+    /* In a forward 0xCC-preceded function dump, also dump up to 4 unique boolean-init callees
+     * (`E8 rel32; test al, al; je/jne`) whose target lies in readable executable memory. */
+    if (!fwd) return;
+    uintptr_t callees[4];
+    size_t n_callees = 0;
+    exec_ranges x{};
+    for (size_t i = 0; i + 8 <= got && n_callees < 4; i++) {
+        if (p[i] != 0xE8 || p[i + 5] != 0x84 || p[i + 6] != 0xC0) continue;
+        bool jcc = (p[i + 7] == 0x74 || p[i + 7] == 0x75) ||
+                   (i + 9 <= got && p[i + 7] == 0x0F && (p[i + 8] == 0x84 || p[i + 8] == 0x85));
+        if (!jcc) continue;
+        int32_t rel = 0;
+        memcpy(&rel, p + i + 1, 4);
+        uintptr_t target = (base + i + 5) + (uintptr_t)(intptr_t)rel;
+        if (target < 0x10000 || target == a || tt_code_is_titania((const void *)target)) continue;
+        bool dup = false;
+        for (size_t j = 0; j < n_callees; j++) if (callees[j] == target) { dup = true; break; }
+        if (dup) { i += 7; continue; }
+        bool builtin = false;
+        bool pe = tt::with_module_by_addr((const void *)target, [&](tt_module *m) {
+            if (!m) return false;
+            builtin = m->builtin;
+            return !builtin && in_exec_section(m, (const void *)target, x);
+        });
+        if (builtin || (!pe && !is_exec_page((const void *)target))) continue;
+        uint8_t probe = 0;
+        if (!self_read((const void *)target, &probe, 1)) continue;
+        callees[n_callees++] = target;
+        i += 7;
     }
+    for (size_t ci = 0; ci < n_callees; ci++) {
+        uintptr_t t = callees[ci];
+        size_t cwant = UINTPTR_MAX - t >= sizeof buf ? sizeof buf : (size_t)(UINTPTR_MAX - t);
+        size_t cfirst = 0x1000 - (size_t)(t & 0xFFF);
+        if (cfirst > cwant) cfirst = cwant;
+        size_t csecond = cwant - cfirst;
+        bool cok0 = cfirst && self_read((const void *)t, buf, cfirst);
+        if (!cok0) continue;
+        bool cok1 = csecond && self_read((const void *)(t + cfirst), buf + cfirst, csecond);
+        tt_code_name((const void *)t, name, sizeof name);
+        tt_log("  caller bool-callee %s [@0x%lx +0..+0x600]:\n", name, (unsigned long)t);
+        dump_code_hex(t, buf, cfirst + (cok1 ? csecond : 0));
+    }
+#endif
 }
 /* TITANIA_DEBUG (msgbox.cpp): this thread's caller chain from a scan of its TEB stack above this frame, as
  * tt_trace_exit's: complete where the .pdata walk of SIG_STACKDUMP ends early (AoE3:DE's "Initialization Failed") */

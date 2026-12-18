@@ -2865,7 +2865,8 @@ static size_t append_code_addr(char *buf, size_t n, size_t p, uintptr_t a)   /* 
     return crash_append_str(buf, n, p, ")");
 }
 /* Scan [fn_entry .. rip) page-by-page (process_vm_readv: never faults or trips PAGE_GUARD) for x86-64 relative
- * branches targeting the cold fail-fast block [rip - 0x20 .. rip), dumping up to 4 deduplicated sites. */
+ * branches targeting the cold fail-fast block [rip - 0x20 .. rip), dumping up to 4 deduplicated sites,
+ * plus live values and in-module executable-section writers for up to 4 RIP-relative globals checked there. */
 static void log_icb_cold_branches(uintptr_t rip)
 {
     DWORD64 mod_base = 0; bool known = false;
@@ -2876,12 +2877,86 @@ static void log_icb_cold_branches(uintptr_t rip)
     uintptr_t fn_entry = (uintptr_t)mod_base + begin_rva;
     if (fn_entry < (uintptr_t)mod_base || rip <= fn_entry || rip - fn_entry > 0x8000) return;
 
+    tt::module_loc mloc = tt::locate_module_by_addr_signal((const void *)(uintptr_t)mod_base);
+    size_t mod_size = (mloc.found && (uintptr_t)mloc.base == (uintptr_t)mod_base) ? mloc.size : 0;
+    struct exec_sec { uintptr_t lo, hi; };
+    exec_sec exec_secs[32];
+    unsigned n_exec = 0;
+    {
+        uint16_t mz = 0;
+        uint32_t lfanew = 0;
+        uint8_t fh[24];
+        if (tt_seh_safe_read((uintptr_t)mod_base, &mz, 2) && mz == 0x5A4D &&
+            tt_seh_safe_read((uintptr_t)mod_base + 0x3C, &lfanew, 4) &&
+            lfanew >= 0x40 && lfanew <= 0x10000 &&
+            tt_seh_safe_read((uintptr_t)mod_base + lfanew, fh, sizeof fh) &&
+            memcmp(fh, "PE\0\0", 4) == 0) {
+            uint16_t nsec = 0, opt_sz = 0;
+            memcpy(&nsec, fh + 6, 2);
+            memcpy(&opt_sz, fh + 20, 2);
+            if (!mod_size && opt_sz >= 60) {
+                uint32_t soi = 0;
+                if (tt_seh_safe_read((uintptr_t)mod_base + lfanew + 24 + 56, &soi, 4) && soi >= 0x1000)
+                    mod_size = soi;
+            }
+            if (mod_size && (uintptr_t)mod_base > UINTPTR_MAX - mod_size)
+                mod_size = UINTPTR_MAX - (uintptr_t)mod_base;
+            if (nsec > 96) nsec = 96;
+            uintptr_t sec_at = (uintptr_t)mod_base + lfanew + 24 + opt_sz;
+            for (unsigned s = 0; s < nsec && n_exec < 32; s++) {
+                uint8_t sh[40];
+                if (!tt_seh_safe_read(sec_at + (uintptr_t)s * 40, sh, sizeof sh)) break;
+                uint32_t vsz = 0, va = 0, rsz = 0, ch = 0;
+                memcpy(&vsz, sh + 8, 4);
+                memcpy(&va, sh + 12, 4);
+                memcpy(&rsz, sh + 16, 4);
+                memcpy(&ch, sh + 36, 4);
+                if (!(ch & 0x20000000u /* IMAGE_SCN_MEM_EXECUTE */)) continue;
+                uint32_t sz = vsz ? vsz : rsz;
+                if (!sz || (mod_size && va >= mod_size)) continue;
+                if (mod_size && sz > mod_size - va) sz = (uint32_t)(mod_size - va);
+                if ((uintptr_t)mod_base > UINTPTR_MAX - va || (uintptr_t)mod_base + va > UINTPTR_MAX - sz) continue;
+                exec_secs[n_exec++] = { (uintptr_t)mod_base + va, (uintptr_t)mod_base + va + sz };
+            }
+        }
+    }
+    if (mod_size && (uintptr_t)mod_base > UINTPTR_MAX - mod_size)
+        mod_size = UINTPTR_MAX - (uintptr_t)mod_base;
+    if (!n_exec && mod_size) {
+        size_t cap = mod_size < 0x1000000 ? mod_size : 0x1000000;
+        exec_secs[n_exec++] = { (uintptr_t)mod_base, (uintptr_t)mod_base + cap };
+    }
+
     uintptr_t cold_lo = rip > 0x20 ? rip - 0x20 : 0;
-    uint8_t page[4096 + 8];
+    uint8_t page[4096 + 16];
     size_t carry = 0;
     uintptr_t prev_site = 0;
     int hits = 0;
     char buf[512];
+    auto icb_hex_dump = [&](uintptr_t dlo, uintptr_t dhi) {
+        for (uintptr_t a = dlo; a < dhi; ) {
+            size_t n = dhi - a < 32 ? (size_t)(dhi - a) : 32;
+            size_t p = crash_append_str(buf, sizeof buf, 0, "    0x");
+            p = crash_append_hex(buf, sizeof buf, p, a);
+            p = crash_append_str(buf, sizeof buf, p, ":");
+            for (size_t k = 0; k < n; ) {
+                size_t pr = 0x1000 - (size_t)((a + k) & 0xFFF);
+                size_t m = n - k < pr ? n - k : pr;
+                uint8_t row[32];
+                bool ok = tt_seh_safe_read(a + k, row, m);
+                for (size_t j = 0; j < m; j++) {
+                    if (ok) { p = crash_append_str(buf, sizeof buf, p, " "); p = crash_append_hex2(buf, sizeof buf, p, row[j]); }
+                    else p = crash_append_str(buf, sizeof buf, p, " ??");
+                }
+                k += m;
+            }
+            crash_write_line(tt_process::tt_log_fd_cached(), buf, p);
+            a += n;
+        }
+    };
+    struct icb_global { uintptr_t va; uint8_t size; uint8_t n_writers; };
+    icb_global globals[4] = {};
+    int n_globals = 0;
     for (uintptr_t cur = fn_entry; cur < rip && hits < 4; ) {
         size_t chunk = 0x1000 - (size_t)(cur & 0xFFF);
         if (chunk > rip - cur) chunk = (size_t)(rip - cur);
@@ -2913,7 +2988,7 @@ static void log_icb_cold_branches(uintptr_t rip)
                 match = true;
             }
             if (!match || target < cold_lo || target >= rip) continue;
-            if (hits && site - prev_site < 0x40) continue;
+            if (hits && site - prev_site < 0x6) continue;
             prev_site = site;
             hits++;
             size_t p = crash_append_str(buf, sizeof buf, 0, "  icb cold-branch site");
@@ -2924,26 +2999,49 @@ static void log_icb_cold_branches(uintptr_t rip)
             crash_write_line(tt_process::tt_log_fd_cached(), buf, p);
             uintptr_t dlo = site > 0x70 ? site - 0x70 : 0;
             if (dlo < fn_entry) dlo = fn_entry;
-            uintptr_t dhi = UINTPTR_MAX - site >= 0x10 ? site + 0x10 : UINTPTR_MAX;
+            uintptr_t dhi = UINTPTR_MAX - site >= 0x20 ? site + 0x20 : UINTPTR_MAX;
             if (dhi > rip) dhi = rip;
-            for (uintptr_t a = dlo; a < dhi; ) {
-                size_t n = dhi - a < 32 ? (size_t)(dhi - a) : 32;
-                p = crash_append_str(buf, sizeof buf, 0, "    0x");
-                p = crash_append_hex(buf, sizeof buf, p, a);
-                p = crash_append_str(buf, sizeof buf, p, ":");
-                for (size_t k = 0; k < n; ) {
-                    size_t pr = 0x1000 - (size_t)((a + k) & 0xFFF);
-                    size_t m = n - k < pr ? n - k : pr;
-                    uint8_t row[32];
-                    bool ok = tt_seh_safe_read(a + k, row, m);
-                    for (size_t j = 0; j < m; j++) {
-                        if (ok) { p = crash_append_str(buf, sizeof buf, p, " "); p = crash_append_hex2(buf, sizeof buf, p, row[j]); }
-                        else p = crash_append_str(buf, sizeof buf, p, " ??");
-                    }
-                    k += m;
+            icb_hex_dump(dlo, dhi);
+            if (!mod_size || n_globals >= 4) continue;
+            uintptr_t glo = site > 0x20 ? site - 0x20 : 0;
+            if (glo < fn_entry) glo = fn_entry;
+            uintptr_t ghi = dhi;
+            size_t gwant = (size_t)(ghi - glo);
+            if (gwant > 64) gwant = 64;
+            uint8_t gwin[64];
+            size_t gfirst = 0x1000 - (size_t)(glo & 0xFFF);
+            if (gfirst > gwant) gfirst = gwant;
+            size_t gsec = gwant - gfirst;
+            bool gok0 = gfirst && tt_seh_safe_read(glo, gwin, gfirst);
+            bool gok1 = gsec && tt_seh_safe_read(glo + gfirst, gwin + gfirst, gsec);
+            uintptr_t gbase = gok0 ? glo : glo + gfirst;
+            const uint8_t *gp = gok0 ? gwin : gwin + gfirst;
+            size_t ggot = gok0 ? (gfirst + (gok1 ? gsec : 0)) : (gok1 ? gsec : 0);
+            for (size_t gi = 0; gi < ggot && n_globals < 4; gi++) {
+                uint8_t gb0 = gp[gi];
+                uintptr_t gva = 0;
+                uint8_t gsz = 0;
+                size_t ilen = 0;
+                if (gb0 == 0x80 && gi + 7 <= ggot && gp[gi + 1] == 0x3D) {
+                    int32_t d; memcpy(&d, gp + gi + 2, 4);
+                    gva = (gbase + gi + 7) + (uintptr_t)(int64_t)d;
+                    gsz = 1; ilen = 7;
+                } else if ((gb0 == 0x48 || gb0 == 0x4C) && gi + 7 <= ggot && gp[gi + 1] == 0x8B && (gp[gi + 2] & 0xC7) == 0x05) {
+                    int32_t d; memcpy(&d, gp + gi + 3, 4);
+                    gva = (gbase + gi + 7) + (uintptr_t)(int64_t)d;
+                    gsz = 8; ilen = 7;
+                } else if ((gb0 == 0x38 || gb0 == 0x8A) && gi + 6 <= ggot && (gp[gi + 1] & 0xC7) == 0x05) {
+                    int32_t d; memcpy(&d, gp + gi + 2, 4);
+                    gva = (gbase + gi + 6) + (uintptr_t)(int64_t)d;
+                    gsz = 1; ilen = 6;
                 }
-                crash_write_line(tt_process::tt_log_fd_cached(), buf, p);
-                a += n;
+                if (!gsz || gva < (uintptr_t)mod_base || gva - (uintptr_t)mod_base > mod_size - gsz) continue;
+                uint8_t probe = 0;
+                if (!tt_seh_safe_read(gva, &probe, 1)) continue;
+                bool dup = false;
+                for (int k = 0; k < n_globals; k++) if (globals[k].va == gva) { dup = true; break; }
+                if (!dup) globals[n_globals++] = { gva, gsz, 0 };
+                gi += ilen - 1;
             }
         }
         if (cur + chunk < rip) {
@@ -2951,6 +3049,107 @@ static void log_icb_cold_branches(uintptr_t rip)
             memmove(page, page + len - carry, carry);
         }
         cur += chunk;
+    }
+    if (!n_globals) return;
+    for (int g = 0; g < n_globals; g++) {
+        size_t p = crash_append_str(buf, sizeof buf, 0, "  icb global");
+        p = append_code_addr(buf, sizeof buf, p, globals[g].va);
+        p = crash_append_str(buf, sizeof buf, p, " = ");
+        if (globals[g].size == 1) {
+            uint8_t v = 0;
+            if (tt_seh_safe_read(globals[g].va, &v, 1)) {
+                p = crash_append_str(buf, sizeof buf, p, "0x");
+                p = crash_append_hex2(buf, sizeof buf, p, v);
+            } else p = crash_append_str(buf, sizeof buf, p, "??");
+        } else {
+            uint64_t v = 0;
+            if (tt_seh_safe_read(globals[g].va, &v, 8)) {
+                p = crash_append_str(buf, sizeof buf, p, "0x");
+                p = crash_append_hex(buf, sizeof buf, p, v);
+            } else p = crash_append_str(buf, sizeof buf, p, "??");
+        }
+        crash_write_line(tt_process::tt_log_fd_cached(), buf, p);
+    }
+    size_t budget = 0x1000000;   /* <= 16 MiB executable scan clamp */
+    for (unsigned s = 0; s < n_exec && budget > 0; s++) {
+        bool need = false;
+        for (int g = 0; g < n_globals; g++) if (globals[g].n_writers < 4) need = true;
+        if (!need) break;
+        uintptr_t r_lo = exec_secs[s].lo, r_hi = exec_secs[s].hi;
+        if (r_hi <= r_lo) continue;
+        if (r_hi - r_lo > budget) {
+            if (rip >= r_lo && rip < r_hi) {
+                uintptr_t half = budget / 2;
+                uintptr_t wlo = (rip - r_lo > half) ? ((rip - half) & ~(uintptr_t)0xFFF) : r_lo;
+                if (wlo < r_lo) wlo = r_lo;
+                uintptr_t whi = (r_hi - wlo > budget) ? wlo + budget : r_hi;
+                r_lo = wlo; r_hi = whi;
+            } else {
+                r_hi = r_lo + budget;
+            }
+        }
+        budget -= (size_t)(r_hi - r_lo);
+        carry = 0;
+        for (uintptr_t cur = r_lo; cur < r_hi; ) {
+            need = false;
+            for (int g = 0; g < n_globals; g++) if (globals[g].n_writers < 4) need = true;
+            if (!need) break;
+            size_t chunk = 0x1000 - (size_t)(cur & 0xFFF);
+            if (chunk > r_hi - cur) chunk = (size_t)(r_hi - cur);
+            if (!tt_seh_safe_read(cur, page + carry, chunk)) {
+                carry = 0;
+                cur += chunk;
+                continue;
+            }
+            uintptr_t buf_va = cur - carry;
+            size_t len = carry + chunk;
+            size_t scan_end = (cur + chunk < r_hi) ? (len > 10 ? len - 10 : 0) : len;
+            for (size_t i = 0; i < scan_end; i++) {
+                uint8_t b0 = page[i];
+                if (b0 != 0xC6 && b0 != 0x88 && b0 != 0x48 && b0 != 0x4C) continue;
+                uintptr_t wtarget = 0;
+                bool wmatch = false;
+                if (b0 == 0xC6 && i + 7 <= len && page[i + 1] == 0x05) {
+                    int32_t d; memcpy(&d, page + i + 2, 4);
+                    wtarget = (buf_va + i + 7) + (uintptr_t)(int64_t)d;
+                    wmatch = true;
+                } else if (b0 == 0x88 && i + 6 <= len && (page[i + 1] & 0xC7) == 0x05) {
+                    int32_t d; memcpy(&d, page + i + 2, 4);
+                    wtarget = (buf_va + i + 6) + (uintptr_t)(int64_t)d;
+                    wmatch = true;
+                } else if ((b0 == 0x48 || b0 == 0x4C) && i + 7 <= len && page[i + 1] == 0x89 && (page[i + 2] & 0xC7) == 0x05) {
+                    int32_t d; memcpy(&d, page + i + 3, 4);
+                    wtarget = (buf_va + i + 7) + (uintptr_t)(int64_t)d;
+                    wmatch = true;
+                } else if (b0 == 0x48 && i + 11 <= len && page[i + 1] == 0xC7 && page[i + 2] == 0x05) {
+                    int32_t d; memcpy(&d, page + i + 3, 4);
+                    wtarget = (buf_va + i + 11) + (uintptr_t)(int64_t)d;
+                    wmatch = true;
+                }
+                if (!wmatch) continue;
+                for (int g = 0; g < n_globals; g++) {
+                    if (globals[g].va != wtarget || globals[g].n_writers >= 4) continue;
+                    globals[g].n_writers++;
+                    uintptr_t writer = buf_va + i;
+                    size_t p = crash_append_str(buf, sizeof buf, 0, "  icb global-writer");
+                    p = append_code_addr(buf, sizeof buf, p, writer);
+                    p = crash_append_str(buf, sizeof buf, p, " ->");
+                    p = append_code_addr(buf, sizeof buf, p, wtarget);
+                    p = crash_append_str(buf, sizeof buf, p, ":");
+                    crash_write_line(tt_process::tt_log_fd_cached(), buf, p);
+                    uintptr_t wlo = writer > 0x30 ? writer - 0x30 : 0;
+                    if (wlo < r_lo) wlo = r_lo;
+                    uintptr_t whi = UINTPTR_MAX - writer >= 0x10 ? writer + 0x10 : UINTPTR_MAX;
+                    if (whi > r_hi) whi = r_hi;
+                    icb_hex_dump(wlo, whi);
+                }
+            }
+            if (cur + chunk < r_hi) {
+                carry = len > 10 ? 10 : len;
+                memmove(page, page + len - carry, carry);
+            }
+            cur += chunk;
+        }
     }
 }
 static void log_icb_fault(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, const void *cb)

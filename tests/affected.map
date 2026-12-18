@@ -4169,3 +4169,8 @@ src/d2d1_effect_render.cpp ^wave_1208_conf_p0_timeouts\b
 src/oleaut32_ext.cpp      ^wave_1208_conf_p0_timeouts\b
 src/dshow_classes.cpp     ^wave_1208_conf_p0_timeouts\b
 src/wininet.cpp           ^wave_1208_conf_p0_timeouts\b
+
+# wave_1210: AoE3:DE bool-callee dump & ARC Raiders ICB RIP-global value + writer scan
+tests/wave_1210_diag_callee_global.c ^wave_1210_diag_callee_global\b
+src/loader.cpp            ^wave_1210_diag_callee_global\b
+src/seh.cpp               ^wave_1210_diag_callee_global\b
