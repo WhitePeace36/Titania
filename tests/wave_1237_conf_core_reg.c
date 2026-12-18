@@ -22,14 +22,14 @@ static volatile LONG *g_fls_cb_ran = NULL;
 static volatile LONG g_mode = 0; /* 1 = shutdown checks, 2 = orphaned CS enter */
 static HMODULE g_self = NULL;
 
-__declspec(dllexport) void WINAPI w1237_set_shutdown_mode(DWORD fls_idx, volatile LONG *fls_cb_ran)
+__declspec(dllexport) void w1237_set_shutdown_mode(DWORD fls_idx, volatile LONG *fls_cb_ran)
 {
     g_fls_idx = fls_idx;
     g_fls_cb_ran = fls_cb_ran;
     g_mode = 1;
 }
 
-__declspec(dllexport) void WINAPI w1237_set_orphan_cs(CRITICAL_SECTION *cs)
+__declspec(dllexport) void w1237_set_orphan_cs(CRITICAL_SECTION *cs)
 {
     g_orphan_cs = cs;
     g_mode = 2;
@@ -256,7 +256,7 @@ static int run_child_mode(const char *mode)
     } else if (strcmp(mode, "--loader-shutdown") == 0) {
         HMODULE h = LoadLibraryA("wave_1237_helper.dll");
         if (!h) { fprintf(stderr, "child: LoadLibrary failed %lu\n", (unsigned long)GetLastError()); return 81; }
-        typedef void (WINAPI *pSetMode)(DWORD, volatile LONG *);
+        typedef void (*pSetMode)(DWORD, volatile LONG *);
         pSetMode fn = (pSetMode)GetProcAddress(h, "w1237_set_shutdown_mode");
         if (!fn) return 82;
         DWORD idx = FlsAlloc(fls_cb);
@@ -273,7 +273,7 @@ static int run_child_mode(const char *mode)
         if (!th || WaitForSingleObject(ev, 5000) != WAIT_OBJECT_0) return 84;
         HMODULE h = LoadLibraryA("wave_1237_helper.dll");
         if (!h) return 85;
-        typedef void (WINAPI *pSetCs)(CRITICAL_SECTION *);
+        typedef void (*pSetCs)(CRITICAL_SECTION *);
         pSetCs fn = (pSetCs)GetProcAddress(h, "w1237_set_orphan_cs");
         if (!fn) return 86;
         fn(&cs);
