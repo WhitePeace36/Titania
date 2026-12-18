@@ -3792,3 +3792,7 @@ src/gdi_misc.cpp          ^(gdi|printing|user_gdi_610|wave_1167_wayland_u32_gdi_
 src/gdi_region.cpp        ^(gdi|user_gdi_610|wave_1167_wayland_u32_gdi_clip_repeat)\b
 src/gdi_draw.cpp          ^(gdi|user_gdi_610|wave_1167_wayland_u32_gdi_clip_repeat)\b
 src/gdi_text.cpp          ^(gdi|gdifont|user_gdi_610|wave_1167_wayland_u32_gdi_clip_repeat)\b
+src/windows_storage.cpp   ^(wine_impl_storage_icu_wsock_475|wave_1162_p2_winrt_storage_msftedit_qmgr)\b
+src/winrt_classes_ext.cpp ^(winrt_classes_closure_488|wave_1162_p2_winrt_storage_msftedit_qmgr)\b
+src/richedit.cpp          ^(richedit|wave_1162_p2_winrt_storage_msftedit_qmgr)\b
+src/qmgr.cpp              ^(export_parity|wave_1162_p2_winrt_storage_msftedit_qmgr)\b

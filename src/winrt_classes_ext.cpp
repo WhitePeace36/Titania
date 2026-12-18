@@ -4229,6 +4229,150 @@ public:
     HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override { if (probe_out_ptr((void **)out)) return E_NOTIMPL; return E_POINTER; }
 };
 
+/* Windows.UI.Core.CoreComponentInputSource (CreateControlInput / CreateControlInputEx) */
+TT_GUID(IID_ICoreInputSourceBase_, 0x9f488807, 0x4580, 0x4be8, 0xbe,0x68, 0x92,0xa9,0x31,0x17,0x13,0xbb);
+TT_GUID(IID_ICoreInputInterop_,    0x40bfe3e3, 0xb75a, 0x4479, 0xac,0x96, 0x47,0x53,0x65,0x74,0x9b,0xb8);
+
+struct ICoreInputSourceBase_ : tt::IInspectable {
+    virtual HRESULT WINAPI get_Dispatcher(void **value) = 0;
+    virtual HRESULT WINAPI get_IsInputEnabled(uint8_t *value) = 0;
+    virtual HRESULT WINAPI put_IsInputEnabled(uint8_t value) = 0;
+    virtual HRESULT WINAPI add_InputEnabled(tt::IUnknown *handler, EventRegistrationToken *cookie) = 0;
+    virtual HRESULT WINAPI remove_InputEnabled(EventRegistrationToken cookie) = 0;
+};
+
+struct ICoreInputInterop_ : tt::IUnknown {
+    virtual HRESULT WINAPI SetInputSource(tt::IUnknown *value) = 0;
+    virtual HRESULT WINAPI put_MessageHandled(uint8_t value) = 0;
+};
+
+class CoreComponentInputSourceImpl final : public ICoreInputSourceBase_ {
+    LONG refs_ = 1;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    bool input_enabled_ = true;
+    bool msg_handled_ = false;
+    tt::IUnknown *core_window_ = nullptr;
+    tt::IUnknown *input_source_ = nullptr;
+    std::vector<std::pair<int64_t, tt::IUnknown *>> handlers_;
+    struct InteropTearOff final : ICoreInputInterop_ {
+        CoreComponentInputSourceImpl *outer = nullptr;
+        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        ULONG WINAPI AddRef() override { return outer->AddRef(); }
+        ULONG WINAPI Release() override { return outer->Release(); }
+        HRESULT WINAPI SetInputSource(tt::IUnknown *value) override
+        {
+            if (value && !tt_mem_readable(value, sizeof(void *))) return E_INVALIDARG;
+            if (value) value->AddRef();
+            tt::IUnknown *old = nullptr;
+            {
+                tt::ScopedLock lk(outer->mu_);
+                old = outer->input_source_;
+                outer->input_source_ = value;
+            }
+            if (old) old->Release();
+            return S_OK;
+        }
+        HRESULT WINAPI put_MessageHandled(uint8_t value) override
+        {
+            tt::ScopedLock lk(outer->mu_);
+            outer->msg_handled_ = (value != 0);
+            return S_OK;
+        }
+    };
+    InteropTearOff interop_;
+public:
+    explicit CoreComponentInputSourceImpl(tt::IUnknown *cw) : core_window_(cw)
+    {
+        interop_.outer = this;
+        if (core_window_) core_window_->AddRef();
+    }
+    ~CoreComponentInputSourceImpl()
+    {
+        std::vector<std::pair<int64_t, tt::IUnknown *>> old_h;
+        tt::IUnknown *old_src = nullptr, *old_cw = nullptr;
+        {
+            tt::ScopedLock lk(mu_);
+            old_h.swap(handlers_);
+            old_src = input_source_; input_source_ = nullptr;
+            old_cw = core_window_; core_window_ = nullptr;
+        }
+        for (auto &kv : old_h) if (kv.second) kv.second->Release();
+        if (old_src) old_src->Release();
+        if (old_cw) old_cw->Release();
+        pthread_mutex_destroy(&mu_);
+    }
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!probe_out_ptr(ppv)) return E_POINTER;
+        GUID id;
+        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_ICoreInputSourceBase_) {
+            AddRef(); *ppv = static_cast<ICoreInputSourceBase_ *>(this); return S_OK;
+        }
+        if (id == IID_ICoreInputInterop_) {
+            AddRef(); *ppv = static_cast<ICoreInputInterop_ *>(&interop_); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        ULONG r = (ULONG)__atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete this;
+        return r;
+    }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_ICoreInputSourceBase_ }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.UI.Core.CoreComponentInputSource", n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI get_Dispatcher(void **value) override
+    {
+        if (!probe_out_ptr(value)) return E_POINTER;
+        return S_OK;
+    }
+    HRESULT WINAPI get_IsInputEnabled(uint8_t *value) override
+    {
+        if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
+        tt::ScopedLock lk(mu_);
+        *value = input_enabled_ ? 1 : 0;
+        return S_OK;
+    }
+    HRESULT WINAPI put_IsInputEnabled(uint8_t value) override
+    {
+        tt::ScopedLock lk(mu_);
+        input_enabled_ = (value != 0);
+        return S_OK;
+    }
+    HRESULT WINAPI add_InputEnabled(tt::IUnknown *handler, EventRegistrationToken *cookie) override
+    {
+        if (!probe_out_val(cookie)) return E_POINTER;
+        if (!handler || !tt_mem_readable(handler, sizeof(void *))) return E_INVALIDARG;
+        int64_t tok = next_event_token();
+        handler->AddRef();
+        {
+            tt::ScopedLock lk(mu_);
+            handlers_.push_back({ tok, handler });
+        }
+        cookie->value = tok;
+        return S_OK;
+    }
+    HRESULT WINAPI remove_InputEnabled(EventRegistrationToken cookie) override
+    {
+        tt::IUnknown *drop = nullptr;
+        {
+            tt::ScopedLock lk(mu_);
+            for (size_t i = 0; i < handlers_.size(); i++) {
+                if (handlers_[i].first == cookie.value) {
+                    drop = handlers_[i].second;
+                    handlers_.erase(handlers_.begin() + (ptrdiff_t)i);
+                    break;
+                }
+            }
+        }
+        if (drop) drop->Release();
+        return S_OK;
+    }
+};
+
 /* ============================================================================
  * 5. windows.applicationmodel.dll WinRT classes (2):
  *    - Windows.ApplicationModel.DesignMode
@@ -13955,7 +14099,32 @@ TT_EXPORTS("windows.system.profile.systemmanufacturers", windows_system_profile_
     { "DllGetActivationFactory", (void *)tt_win_sysmfg_DllGetActivationFactory },
     { "DllGetClassObject",       (void *)tt_winrt_ext_DllGetClassObject })
 
+static WINAPI HRESULT tt_CreateControlInput(const GUID *riid, void **ppv)
+{
+    if (!tt_winrt_ext::probe_out_ptr(ppv)) return E_POINTER;
+    if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
+    auto *obj = new (std::nothrow) tt_winrt_ext::CoreComponentInputSourceImpl(nullptr);
+    if (!obj) return E_OUTOFMEMORY;
+    HRESULT hr = obj->QueryInterface(*riid, ppv);
+    obj->Release();
+    return hr;
+}
+
+static WINAPI HRESULT tt_CreateControlInputEx(tt::IUnknown *pCoreWindow, const GUID *riid, void **ppv)
+{
+    if (!tt_winrt_ext::probe_out_ptr(ppv)) return E_POINTER;
+    if (!pCoreWindow || !tt_mem_readable(pCoreWindow, sizeof(void *))) return E_INVALIDARG;
+    if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
+    auto *obj = new (std::nothrow) tt_winrt_ext::CoreComponentInputSourceImpl(pCoreWindow);
+    if (!obj) return E_OUTOFMEMORY;
+    HRESULT hr = obj->QueryInterface(*riid, ppv);
+    obj->Release();
+    return hr;
+}
+
 TT_EXPORTS("windows.ui", windows_ui,
+    { "CreateControlInput",      (void *)tt_CreateControlInput },
+    { "CreateControlInputEx",    (void *)tt_CreateControlInputEx },
     { "DllCanUnloadNow",         (void *)tt_winrt_ext_DllCanUnloadNow },
     { "DllGetActivationFactory", (void *)tt_win_ui_DllGetActivationFactory },
     { "DllGetClassObject",       (void *)tt_winrt_ext_DllGetClassObject },

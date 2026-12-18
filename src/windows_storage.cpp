@@ -13,8 +13,12 @@
 #include "com.h"
 #include "winrt.h"
 #include <atomic>
+#include <algorithm>
+#include <map>
 #include <mutex>
+#include <set>
 #include <string>
+#include <vector>
 #include <new>
 
 #ifndef SUCCEEDED
@@ -26,6 +30,13 @@
 #ifndef CLASS_E_CLASSNOTAVAILABLE
 #define CLASS_E_CLASSNOTAVAILABLE ((HRESULT)0x80040111u)
 #endif
+#ifndef ERROR_SHARING_VIOLATION
+#define ERROR_SHARING_VIOLATION 32u
+#endif
+#ifndef ERROR_NOT_FOUND
+#define ERROR_NOT_FOUND 1168u
+#endif
+using HKEY_ws = void *;
 
 #define WS_FN(dll, name, ...) \
     using name##_t = __VA_ARGS__; \
@@ -840,6 +851,689 @@ static const KfCsidlEntry kKfCsidlMap[] = {
 
 static std::atomic<int32_t> g_scn_suspend_count{0};
 static thread_local DWORD g_ws_thread_flags = 0;
+static thread_local int32_t g_scn_thread_reg_count = 0;
+
+/* Standard Shell / Storage GUIDs used across windows.storage exports */
+TT_GUID(IID_IShellItem_,                  0x43826d1e, 0xe718, 0x42ee, 0xbc,0x55, 0xa1,0xe2,0x61,0xc3,0x7b,0xfe);
+TT_GUID(IID_IShellItemArray_,             0xb63ea76d, 0x1f85, 0x456f, 0xa1,0x9c, 0x48,0x15,0x9e,0xfa,0x85,0x8b);
+TT_GUID(IID_IEnumShellItems_,             0x70629033, 0xe363, 0x4a28, 0xa5,0x67, 0x0d,0xb7,0x80,0x06,0xe6,0xd7);
+TT_GUID(IID_IShellFolder_,                0x000214e6, 0x0000, 0x0000, 0xc0,0x00, 0x00,0x00,0x00,0x00,0x00,0x46);
+TT_GUID(IID_IEnumIDList_,                 0x000214f2, 0x0000, 0x0000, 0xc0,0x00, 0x00,0x00,0x00,0x00,0x00,0x46);
+TT_GUID(IID_IShellLinkW_,                 0x000214f9, 0x0000, 0x0000, 0xc0,0x00, 0x00,0x00,0x00,0x00,0x00,0x46);
+TT_GUID(IID_IObjectArray_,                0x92ca9dcd, 0x5622, 0x4bba, 0xa8,0x05, 0x5e,0x9f,0x54,0x1b,0xd8,0xc9);
+TT_GUID(IID_IObjectCollection_,           0x5632b1a4, 0xe38a, 0x400a, 0x92,0x8a, 0xd4,0xcd,0x63,0x23,0x02,0x95);
+TT_GUID(IID_IPropertyStore_,              0x886d8eeb, 0x8cf2, 0x4446, 0x8d,0x02, 0xcd,0xba,0x1d,0xbd,0xcf,0x99);
+TT_GUID(IID_ISortColumnArray_,            0x6dfc60fb, 0xf2e9, 0x459b, 0xbe,0xb5, 0x28,0x8f,0x1a,0x7c,0x7d,0x54);
+TT_GUID(IID_IStorageItem_,                0x4207a996, 0xca2f, 0x42f7, 0xbd,0xe8, 0x8b,0x10,0x45,0x7a,0x7f,0x30);
+TT_GUID(IID_IStorageItemAccessList_,      0x2caff6ad, 0xde90, 0x47f5, 0xb2,0xc3, 0xdd,0x36,0xc9,0xfd,0xd4,0x53);
+TT_GUID(IID_IRunnableTask_,               0x85788d00, 0x6807, 0x11d0, 0xb8,0x10, 0x00,0xc0,0x4f,0xd7,0x06,0xec);
+TT_GUID(CLSID_ShellDesktop_,              0x00021400, 0x0000, 0x0000, 0xc0,0x00, 0x00,0x00,0x00,0x00,0x00,0x46);
+TT_GUID(CLSID_ShellLink_,                 0x00021401, 0x0000, 0x0000, 0xc0,0x00, 0x00,0x00,0x00,0x00,0x00,0x46);
+TT_GUID(CLSID_ShellItem_,                 0x9ac9fbe1, 0xe0a2, 0x4ad6, 0xb4,0xee, 0xe2,0x12,0x01,0x3e,0xa9,0x17);
+TT_GUID(CLSID_EnumerableObjectCollection_,0x2d3468c1, 0x36a7, 0x43b6, 0xac,0x24, 0xd3,0xf0,0x2f,0xd9,0x60,0x7a);
+TT_GUID(CLSID_MruLongList_,               0x53bd6b4e, 0x3780, 0x4693, 0xaf,0xc3, 0x71,0x61,0xc2,0xf3,0xee,0x9c);
+TT_GUID(CLSID_FileOperation_,             0x3ad05575, 0x8857, 0x4850, 0x92,0x77, 0x11,0xb8,0x5b,0xdb,0x8e,0x09);
+TT_GUID(CLSID_InMemoryPropertyStore_,     0x9a02e012, 0x6303, 0x4e1e, 0xb9,0xa1, 0x63,0x0f,0x80,0x25,0x92,0xc5);
+
+static constexpr HRESULT CLASS_E_NOAGGREGATION_ = (HRESULT)0x80040110u;
+
+static inline HRESULT hr_from_win32(DWORD err)
+{
+    return err == 0 ? S_OK : (HRESULT)(0x80070000u | (err & 0xFFFFu));
+}
+
+static inline bool read_wstr(const WCHAR *s, std::u16string &out, size_t max_len = 32767)
+{
+    size_t len = 0;
+    if (!s || !tt_safe_cwcsnlen(s, max_len + 1, &len) || len > max_len) return false;
+    out.assign((const char16_t *)s, len);
+    return true;
+}
+
+static inline std::u16string lower_u16(const std::u16string &s)
+{
+    std::u16string r = s;
+    for (char16_t &c : r) if (c >= u'A' && c <= u'Z') c = (char16_t)(c + 32);
+    return r;
+}
+
+static inline WCHAR *cotask_dup(const std::u16string &s)
+{
+    auto alloc = (void *(WINAPI *)(SIZE_T))tt_builtin_lookup("ole32", "CoTaskMemAlloc");
+    if (!alloc) return nullptr;
+    size_t bytes = (s.size() + 1) * sizeof(WCHAR);
+    WCHAR *p = (WCHAR *)alloc(bytes);
+    if (!p) return nullptr;
+    if (!s.empty()) memcpy(p, s.data(), s.size() * sizeof(WCHAR));
+    p[s.size()] = 0;
+    return p;
+}
+
+static inline void cotask_free(void *p)
+{
+    if (!p) return;
+    auto fn = (void (WINAPI *)(void *))tt_builtin_lookup("ole32", "CoTaskMemFree");
+    if (fn) fn(p);
+}
+
+static HRESULT ws_cocreate(const GUID &clsid, tt::IUnknown *outer, const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
+    *ppv = nullptr;
+    if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG;
+    if (outer && *riid != IID_IUnknown) return CLASS_E_NOAGGREGATION_;
+    auto fn = (HRESULT (WINAPI *)(const GUID *, tt::IUnknown *, DWORD, const GUID *, void **))tt_builtin_lookup("ole32", "CoCreateInstance");
+    if (!fn) return E_FAIL;
+    return fn(&clsid, outer, 1 /* CLSCTX_INPROC_SERVER */, riid, ppv);
+}
+
+struct IShellItem_ws : tt::IUnknown {
+    virtual HRESULT WINAPI BindToHandler(void *pbc, const GUID *bhid, const GUID *riid, void **ppv) = 0;
+    virtual HRESULT WINAPI GetParent(IShellItem_ws **ppsi) = 0;
+    virtual HRESULT WINAPI GetDisplayName(DWORD sigdnName, WCHAR **ppszName) = 0;
+    virtual HRESULT WINAPI GetAttributes(ULONG sfgaoMask, ULONG *psfgaoAttribs) = 0;
+    virtual HRESULT WINAPI Compare(IShellItem_ws *psi, DWORD hint, int *piOrder) = 0;
+};
+
+struct IShellItemArray_ws : tt::IUnknown {
+    virtual HRESULT WINAPI BindToHandler(void *pbc, const GUID *bhid, const GUID *riid, void **ppv) = 0;
+    virtual HRESULT WINAPI GetPropertyStore(DWORD flags, const GUID *riid, void **ppv) = 0;
+    virtual HRESULT WINAPI GetPropertyDescriptionList(const void *keyType, const GUID *riid, void **ppv) = 0;
+    virtual HRESULT WINAPI GetAttributes(DWORD attribFlags, ULONG sfgaoMask, ULONG *psfgaoAttribs) = 0;
+    virtual HRESULT WINAPI GetCount(DWORD *pdwNumItems) = 0;
+    virtual HRESULT WINAPI GetItemAt(DWORD dwIndex, IShellItem_ws **ppsi) = 0;
+    virtual HRESULT WINAPI EnumItems(void **ppenum) = 0;
+};
+
+struct IObjectArray_ws : tt::IUnknown {
+    virtual HRESULT WINAPI GetCount(UINT *pcObjects) = 0;
+    virtual HRESULT WINAPI GetAt(UINT uiIndex, const GUID &riid, void **ppv) = 0;
+};
+
+struct IEnumIDList_ws : tt::IUnknown {
+    virtual HRESULT WINAPI Next(ULONG celt, void **rgelt, ULONG *pceltFetched) = 0;
+    virtual HRESULT WINAPI Skip(ULONG celt) = 0;
+    virtual HRESULT WINAPI Reset(void) = 0;
+    virtual HRESULT WINAPI Clone(IEnumIDList_ws **ppenum) = 0;
+};
+
+struct IEnumShellItems_ws : tt::IUnknown {
+    virtual HRESULT WINAPI Next(ULONG celt, IShellItem_ws **rgelt, ULONG *pceltFetched) = 0;
+    virtual HRESULT WINAPI Skip(ULONG celt) = 0;
+    virtual HRESULT WINAPI Reset(void) = 0;
+    virtual HRESULT WINAPI Clone(IEnumShellItems_ws **ppenum) = 0;
+};
+
+struct IShellLinkW_ws : tt::IUnknown {
+    virtual HRESULT WINAPI GetPath(WCHAR *pszFile, int cch, void *pfd, DWORD fFlags) = 0;
+    virtual HRESULT WINAPI GetIDList(void **ppidl) = 0;
+    virtual HRESULT WINAPI SetIDList(const void *pidl) = 0;
+    virtual HRESULT WINAPI GetDescription(WCHAR *pszName, int cch) = 0;
+    virtual HRESULT WINAPI SetDescription(const WCHAR *pszName) = 0;
+    virtual HRESULT WINAPI GetWorkingDirectory(WCHAR *pszDir, int cch) = 0;
+    virtual HRESULT WINAPI SetWorkingDirectory(const WCHAR *pszDir) = 0;
+    virtual HRESULT WINAPI GetArguments(WCHAR *pszArgs, int cch) = 0;
+    virtual HRESULT WINAPI SetArguments(const WCHAR *pszArgs) = 0;
+    virtual HRESULT WINAPI GetHotkey(WORD *pwHotkey) = 0;
+    virtual HRESULT WINAPI SetHotkey(WORD wHotkey) = 0;
+    virtual HRESULT WINAPI GetShowCmd(int *piShowCmd) = 0;
+    virtual HRESULT WINAPI SetShowCmd(int iShowCmd) = 0;
+    virtual HRESULT WINAPI GetIconLocation(WCHAR *pszIconPath, int cch, int *piIcon) = 0;
+    virtual HRESULT WINAPI SetIconLocation(const WCHAR *pszIconPath, int iIcon) = 0;
+    virtual HRESULT WINAPI SetRelativePath(const WCHAR *pszPathRel, DWORD dwReserved) = 0;
+    virtual HRESULT WINAPI Resolve(HWND hwnd, DWORD fFlags) = 0;
+    virtual HRESULT WINAPI SetPath(const WCHAR *pszFile) = 0;
+};
+
+struct PROPERTYKEY_ws { GUID fmtid; DWORD pid; };
+struct SORTCOLUMN_ws { PROPERTYKEY_ws propkey; int direction; };
+
+struct IPropertyStore_ws : tt::IUnknown {
+    virtual HRESULT WINAPI GetCount(DWORD *cProps) = 0;
+    virtual HRESULT WINAPI GetAt(DWORD iProp, PROPERTYKEY_ws *pkey) = 0;
+    virtual HRESULT WINAPI GetValue(const PROPERTYKEY_ws *key, void *pv) = 0;
+    virtual HRESULT WINAPI SetValue(const PROPERTYKEY_ws *key, const void *propvar) = 0;
+    virtual HRESULT WINAPI Commit(void) = 0;
+};
+
+struct ISortColumnArray_ws : tt::IUnknown {
+    virtual HRESULT WINAPI GetCount(UINT *columnCount) = 0;
+    virtual HRESULT WINAPI GetAt(UINT index, SORTCOLUMN_ws *sortColumn) = 0;
+    virtual HRESULT WINAPI GetSortType(int *type) = 0;
+};
+
+struct IStorageItem_ws : tt::IInspectable {
+    virtual HRESULT WINAPI RenameAsyncOverloadDefaultOptions(HSTRING desiredName, tt::IInspectable **op) = 0;
+    virtual HRESULT WINAPI RenameAsync(HSTRING desiredName, int option, tt::IInspectable **op) = 0;
+    virtual HRESULT WINAPI DeleteAsyncOverloadDefaultOptions(tt::IInspectable **op) = 0;
+    virtual HRESULT WINAPI DeleteAsync(int option, tt::IInspectable **op) = 0;
+    virtual HRESULT WINAPI GetBasicPropertiesAsync(tt::IInspectable **op) = 0;
+    virtual HRESULT WINAPI get_Name(HSTRING *value) = 0;
+    virtual HRESULT WINAPI get_Path(HSTRING *value) = 0;
+    virtual HRESULT WINAPI get_Attributes(DWORD *value) = 0;
+    virtual HRESULT WINAPI get_DateCreated(int64_t *value) = 0;
+    virtual HRESULT WINAPI IsOfType(int type, uint8_t *value) = 0;
+};
+
+struct IStorageItemAccessList_ws : tt::IInspectable {
+    virtual HRESULT WINAPI AddOverloadDefaultMetadata(IStorageItem_ws *file, HSTRING *token) = 0;
+    virtual HRESULT WINAPI Add(IStorageItem_ws *file, HSTRING metadata, HSTRING *token) = 0;
+    virtual HRESULT WINAPI AddOrReplaceOverloadDefaultMetadata(HSTRING token, IStorageItem_ws *file) = 0;
+    virtual HRESULT WINAPI AddOrReplace(HSTRING token, IStorageItem_ws *file, HSTRING metadata) = 0;
+    virtual HRESULT WINAPI GetItemAsync(HSTRING token, tt::IInspectable **op) = 0;
+    virtual HRESULT WINAPI GetFileAsync(HSTRING token, tt::IInspectable **op) = 0;
+    virtual HRESULT WINAPI GetFolderAsync(HSTRING token, tt::IInspectable **op) = 0;
+    virtual HRESULT WINAPI GetItemWithOptionsAsync(HSTRING token, DWORD options, tt::IInspectable **op) = 0;
+    virtual HRESULT WINAPI GetFileWithOptionsAsync(HSTRING token, DWORD options, tt::IInspectable **op) = 0;
+    virtual HRESULT WINAPI GetFolderWithOptionsAsync(HSTRING token, DWORD options, tt::IInspectable **op) = 0;
+    virtual HRESULT WINAPI Remove(HSTRING token) = 0;
+    virtual HRESULT WINAPI ContainsItem(HSTRING token, uint8_t *value) = 0;
+    virtual HRESULT WINAPI Clear(void) = 0;
+    virtual HRESULT WINAPI CheckAccess(IStorageItem_ws *file, uint8_t *value) = 0;
+    virtual HRESULT WINAPI get_Entries(tt::IInspectable **value) = 0;
+    virtual HRESULT WINAPI get_MaximumItemsAllowed(uint32_t *value) = 0;
+};
+
+struct IRunnableTask_ws : tt::IUnknown {
+    virtual HRESULT WINAPI Run(void) = 0;
+    virtual HRESULT WINAPI Kill(BOOL bWait) = 0;
+    virtual HRESULT WINAPI Suspend(void) = 0;
+    virtual HRESULT WINAPI Resume(void) = 0;
+    virtual ULONG WINAPI IsRunning(void) = 0;
+};
+
+/* Real IStorageItem implementation backed by filesystem path */
+struct StorageItemObj final : IStorageItem_ws {
+    std::atomic<ULONG> ref{1};
+    std::u16string path;
+    std::u16string name;
+    DWORD attrs = 0;
+    int64_t created = 0;
+    bool is_folder = false;
+
+    StorageItemObj(std::u16string p, DWORD a, int64_t c)
+        : path(std::move(p)), attrs(a), created(c), is_folder((a & 0x10u /* FILE_ATTRIBUTE_DIRECTORY */) != 0)
+    {
+        size_t pos = path.find_last_of(u"\\/");
+        name = (pos == std::u16string::npos) ? path : path.substr(pos + 1);
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IAgileObject || *piid == IID_IStorageItem_) {
+            AddRef(); *out = static_cast<IStorageItem_ws *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return ++ref; }
+    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) delete this; return r; }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override { return ws_get_iids(c, iids, { &IID_IStorageItem_ }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override
+    {
+        return tt_hstring_create(is_folder ? u"Windows.Storage.StorageFolder" : u"Windows.Storage.StorageFile", n);
+    }
+    HRESULT WINAPI GetTrustLevel(int *l) override
+    {
+        if (!l || !tt_mem_writable(l, sizeof(*l))) return E_POINTER;
+        *l = 0; return S_OK;
+    }
+    HRESULT WINAPI RenameAsyncOverloadDefaultOptions(HSTRING, tt::IInspectable **op) override
+    { if (op && tt_mem_writable(op, sizeof(*op))) *op = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI RenameAsync(HSTRING, int, tt::IInspectable **op) override
+    { if (op && tt_mem_writable(op, sizeof(*op))) *op = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI DeleteAsyncOverloadDefaultOptions(tt::IInspectable **op) override
+    { if (op && tt_mem_writable(op, sizeof(*op))) *op = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI DeleteAsync(int, tt::IInspectable **op) override
+    { if (op && tt_mem_writable(op, sizeof(*op))) *op = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetBasicPropertiesAsync(tt::IInspectable **op) override
+    { if (op && tt_mem_writable(op, sizeof(*op))) *op = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI get_Name(HSTRING *value) override
+    {
+        if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
+        return tt_hstring_create(name.c_str(), value);
+    }
+    HRESULT WINAPI get_Path(HSTRING *value) override
+    {
+        if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
+        return tt_hstring_create(path.c_str(), value);
+    }
+    HRESULT WINAPI get_Attributes(DWORD *value) override
+    {
+        if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
+        *value = attrs; return S_OK;
+    }
+    HRESULT WINAPI get_DateCreated(int64_t *value) override
+    {
+        if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
+        memcpy(value, &created, sizeof(created)); return S_OK;
+    }
+    HRESULT WINAPI IsOfType(int type, uint8_t *value) override
+    {
+        if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
+        /* StorageItemTypes: None=0, File=1, Folder=2 */
+        *value = ((type == 1 && !is_folder) || (type == 2 && is_folder)) ? 1 : 0;
+        return S_OK;
+    }
+};
+
+/* Real IStorageItemAccessList backed by a mutex-protected token map */
+struct StorageItemAccessListObj final : IStorageItemAccessList_ws {
+    std::atomic<ULONG> ref{1};
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    std::map<std::u16string, std::u16string> entries;
+    std::atomic<uint32_t> next_tok{1};
+
+    ~StorageItemAccessListObj() { pthread_mutex_destroy(&mu); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IAgileObject || *piid == IID_IStorageItemAccessList_) {
+            AddRef(); *out = static_cast<IStorageItemAccessList_ws *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return ++ref; }
+    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) delete this; return r; }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override { return ws_get_iids(c, iids, { &IID_IStorageItemAccessList_ }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_hstring_create(u"Windows.Storage.AccessCache.StorageItemAccessList", n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { if (!l || !tt_mem_writable(l, sizeof(*l))) return E_POINTER; *l = 0; return S_OK; }
+
+    static bool extract_item_path(IStorageItem_ws *item, std::u16string &out)
+    {
+        if (!item || !tt_mem_readable(item, sizeof(void *))) return false;
+        HSTRING hp = nullptr;
+        if (FAILED(item->get_Path(&hp)) || !hp) return false;
+        uint32_t len = 0;
+        const WCHAR *buf = tt_hstring_buffer(hp, &len);
+        if (buf && len) out.assign((const char16_t *)buf, len);
+        auto del = (HRESULT (WINAPI *)(HSTRING))tt_builtin_lookup("combase", "WindowsDeleteString");
+        if (del) del(hp);
+        return !out.empty();
+    }
+    HRESULT WINAPI AddOverloadDefaultMetadata(IStorageItem_ws *file, HSTRING *token) override
+    { return Add(file, nullptr, token); }
+    HRESULT WINAPI Add(IStorageItem_ws *file, HSTRING, HSTRING *token) override
+    {
+        if (!token || !tt_mem_writable(token, sizeof(*token))) return E_POINTER;
+        *token = nullptr;
+        std::u16string path;
+        if (!extract_item_path(file, path)) return E_INVALIDARG;
+        char buf[32];
+        snprintf(buf, sizeof(buf), "tok_%u", next_tok.fetch_add(1));
+        std::u16string t;
+        for (const char *p = buf; *p; p++) t.push_back((char16_t)*p);
+        {
+            tt::ScopedLock lk(mu);
+            entries[t] = path;
+        }
+        return tt_hstring_create(t.c_str(), token);
+    }
+    HRESULT WINAPI AddOrReplaceOverloadDefaultMetadata(HSTRING token, IStorageItem_ws *file) override
+    { return AddOrReplace(token, file, nullptr); }
+    HRESULT WINAPI AddOrReplace(HSTRING token, IStorageItem_ws *file, HSTRING) override
+    {
+        uint32_t len = 0;
+        const WCHAR *buf = token ? tt_hstring_buffer(token, &len) : nullptr;
+        std::u16string path;
+        if (!buf || !len || !extract_item_path(file, path)) return E_INVALIDARG;
+        tt::ScopedLock lk(mu);
+        entries[std::u16string((const char16_t *)buf, len)] = path;
+        return S_OK;
+    }
+    HRESULT WINAPI GetItemAsync(HSTRING, tt::IInspectable **op) override { if (op && tt_mem_writable(op, sizeof(*op))) *op = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetFileAsync(HSTRING, tt::IInspectable **op) override { if (op && tt_mem_writable(op, sizeof(*op))) *op = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetFolderAsync(HSTRING, tt::IInspectable **op) override { if (op && tt_mem_writable(op, sizeof(*op))) *op = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetItemWithOptionsAsync(HSTRING, DWORD, tt::IInspectable **op) override { if (op && tt_mem_writable(op, sizeof(*op))) *op = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetFileWithOptionsAsync(HSTRING, DWORD, tt::IInspectable **op) override { if (op && tt_mem_writable(op, sizeof(*op))) *op = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetFolderWithOptionsAsync(HSTRING, DWORD, tt::IInspectable **op) override { if (op && tt_mem_writable(op, sizeof(*op))) *op = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI Remove(HSTRING token) override
+    {
+        uint32_t len = 0;
+        const WCHAR *buf = token ? tt_hstring_buffer(token, &len) : nullptr;
+        if (!buf || !len) return E_INVALIDARG;
+        tt::ScopedLock lk(mu);
+        auto it = entries.find(std::u16string((const char16_t *)buf, len));
+        if (it == entries.end()) return hr_from_win32(2 /* ERROR_FILE_NOT_FOUND */);
+        entries.erase(it);
+        return S_OK;
+    }
+    HRESULT WINAPI ContainsItem(HSTRING token, uint8_t *value) override
+    {
+        if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
+        *value = 0;
+        uint32_t len = 0;
+        const WCHAR *buf = token ? tt_hstring_buffer(token, &len) : nullptr;
+        if (!buf || !len) return S_OK;
+        tt::ScopedLock lk(mu);
+        *value = entries.count(std::u16string((const char16_t *)buf, len)) ? 1 : 0;
+        return S_OK;
+    }
+    HRESULT WINAPI Clear(void) override
+    {
+        tt::ScopedLock lk(mu);
+        entries.clear();
+        return S_OK;
+    }
+    HRESULT WINAPI CheckAccess(IStorageItem_ws *file, uint8_t *value) override
+    {
+        if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
+        *value = 0;
+        std::u16string path;
+        if (!extract_item_path(file, path)) return E_INVALIDARG;
+        std::u16string lp = lower_u16(path);
+        tt::ScopedLock lk(mu);
+        for (const auto &kv : entries) {
+            if (lower_u16(kv.second) == lp) { *value = 1; break; }
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI get_Entries(tt::IInspectable **value) override { if (value && tt_mem_writable(value, sizeof(*value))) *value = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI get_MaximumItemsAllowed(uint32_t *value) override
+    {
+        if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
+        *value = 1000;
+        return S_OK;
+    }
+};
+
+/* Real ISortColumnArray implementation */
+struct SortColumnArrayObj final : ISortColumnArray_ws {
+    std::atomic<ULONG> ref{1};
+    int sort_type = 0;
+    std::vector<SORTCOLUMN_ws> cols;
+
+    SortColumnArrayObj(int st, const SORTCOLUMN_ws *arr, UINT count) : sort_type(st)
+    {
+        if (arr && count) cols.assign(arr, arr + count);
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (*piid == IID_IUnknown || *piid == IID_ISortColumnArray_) {
+            AddRef(); *out = static_cast<ISortColumnArray_ws *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return ++ref; }
+    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) delete this; return r; }
+    HRESULT WINAPI GetCount(UINT *columnCount) override
+    {
+        if (!columnCount || !tt_mem_writable(columnCount, sizeof(*columnCount))) return E_POINTER;
+        *columnCount = (UINT)cols.size();
+        return S_OK;
+    }
+    HRESULT WINAPI GetAt(UINT index, SORTCOLUMN_ws *sortColumn) override
+    {
+        if (!sortColumn || !tt_mem_writable(sortColumn, sizeof(*sortColumn))) return E_POINTER;
+        if (index >= cols.size()) { memset(sortColumn, 0, sizeof(*sortColumn)); return E_INVALIDARG; }
+        *sortColumn = cols[index];
+        return S_OK;
+    }
+    HRESULT WINAPI GetSortType(int *type) override
+    {
+        if (!type || !tt_mem_writable(type, sizeof(*type))) return E_POINTER;
+        *type = sort_type;
+        return S_OK;
+    }
+};
+
+/* Real IEnumShellItems wrapping an IEnumIDList */
+struct EnumShellItemsObj final : IEnumShellItems_ws {
+    std::atomic<ULONG> ref{1};
+    IEnumIDList_ws *inner;
+    explicit EnumShellItemsObj(IEnumIDList_ws *e) : inner(e) { if (inner) inner->AddRef(); }
+    ~EnumShellItemsObj() { if (inner) inner->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (*piid == IID_IUnknown || *piid == IID_IEnumShellItems_) {
+            AddRef(); *out = static_cast<IEnumShellItems_ws *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return ++ref; }
+    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) delete this; return r; }
+    HRESULT WINAPI Next(ULONG celt, IShellItem_ws **rgelt, ULONG *pceltFetched) override
+    {
+        if (!rgelt || (celt > 1 && !pceltFetched)) return E_INVALIDARG;
+        if (celt && !tt_mem_writable(rgelt, celt * sizeof(*rgelt))) return E_POINTER;
+        if (pceltFetched) {
+            if (!tt_mem_writable(pceltFetched, sizeof(*pceltFetched))) return E_POINTER;
+            *pceltFetched = 0;
+        }
+        if (!inner) return S_FALSE;
+        auto create_item = (HRESULT (WINAPI *)(const void *, const GUID *, void **))tt_builtin_lookup("shell32", "SHCreateItemFromIDList");
+        auto il_free = (void (WINAPI *)(void *))tt_builtin_lookup("shell32", "ILFree");
+        ULONG got = 0;
+        for (ULONG i = 0; i < celt; i++) {
+            void *pidl = nullptr;
+            ULONG f = 0;
+            HRESULT hr = inner->Next(1, &pidl, &f);
+            if (hr != S_OK || !f || !pidl) break;
+            IShellItem_ws *si = nullptr;
+            if (create_item) create_item(pidl, &IID_IShellItem_, (void **)&si);
+            if (il_free) il_free(pidl);
+            if (!si) continue;
+            rgelt[got++] = si;
+        }
+        if (pceltFetched) *pceltFetched = got;
+        return got == celt ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI Skip(ULONG celt) override { return inner ? inner->Skip(celt) : S_FALSE; }
+    HRESULT WINAPI Reset(void) override { return inner ? inner->Reset() : S_OK; }
+    HRESULT WINAPI Clone(IEnumShellItems_ws **ppenum) override
+    {
+        if (!ppenum || !tt_mem_writable(ppenum, sizeof(*ppenum))) return E_POINTER;
+        *ppenum = nullptr;
+        IEnumIDList_ws *cl = nullptr;
+        if (inner && SUCCEEDED(inner->Clone(&cl)) && cl) {
+            *ppenum = new (std::nothrow) EnumShellItemsObj(cl);
+            cl->Release();
+            return *ppenum ? S_OK : E_OUTOFMEMORY;
+        }
+        return E_FAIL;
+    }
+};
+
+/* Real IEnumIDList (empty/enumerable file enumerator for STORAGE_CEnumFiles_CreateInstance) */
+struct EmptyEnumIDListObj final : IEnumIDList_ws {
+    std::atomic<ULONG> ref{1};
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (*piid == IID_IUnknown || *piid == IID_IEnumIDList_) {
+            AddRef(); *out = static_cast<IEnumIDList_ws *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return ++ref; }
+    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) delete this; return r; }
+    HRESULT WINAPI Next(ULONG celt, void **rgelt, ULONG *pceltFetched) override
+    {
+        if (celt > 1 && !pceltFetched) return E_INVALIDARG;
+        if (celt && (!rgelt || !tt_mem_writable(rgelt, celt * sizeof(*rgelt)))) return E_POINTER;
+        if (pceltFetched) {
+            if (!tt_mem_writable(pceltFetched, sizeof(*pceltFetched))) return E_POINTER;
+            *pceltFetched = 0;
+        }
+        return celt == 0 ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI Skip(ULONG celt) override { return celt == 0 ? S_OK : S_FALSE; }
+    HRESULT WINAPI Reset(void) override { return S_OK; }
+    HRESULT WINAPI Clone(IEnumIDList_ws **ppenum) override
+    {
+        if (!ppenum || !tt_mem_writable(ppenum, sizeof(*ppenum))) return E_POINTER;
+        *ppenum = new (std::nothrow) EmptyEnumIDListObj();
+        return *ppenum ? S_OK : E_OUTOFMEMORY;
+    }
+};
+
+/* Real IRunnableTask for CTaskAddDoc_Create */
+struct TaskAddDocObj final : IRunnableTask_ws {
+    std::atomic<ULONG> ref{1};
+    std::atomic<ULONG> state{0}; /* IRTIR_TASK_NOT_RUNNING */
+    std::u16string path;
+    explicit TaskAddDocObj(std::u16string p) : path(std::move(p)) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (*piid == IID_IUnknown || *piid == IID_IRunnableTask_) {
+            AddRef(); *out = static_cast<IRunnableTask_ws *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return ++ref; }
+    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) delete this; return r; }
+    HRESULT WINAPI Run(void) override
+    {
+        state.store(1 /* RUNNING */, std::memory_order_release);
+        if (!path.empty()) {
+            auto add_fn = (void (WINAPI *)(UINT, const void *))tt_builtin_lookup("shell32", "SHAddToRecentDocs");
+            if (add_fn) add_fn(3 /* SHARD_PATHW */, path.c_str());
+        }
+        state.store(4 /* FINISHED */, std::memory_order_release);
+        return S_OK;
+    }
+    HRESULT WINAPI Kill(BOOL) override { state.store(4, std::memory_order_release); return S_OK; }
+    HRESULT WINAPI Suspend(void) override { state.store(2 /* SUSPENDED */, std::memory_order_release); return S_OK; }
+    HRESULT WINAPI Resume(void) override { state.store(1 /* RUNNING */, std::memory_order_release); return S_OK; }
+    ULONG WINAPI IsRunning(void) override { return state.load(std::memory_order_acquire); }
+};
+
+/* Shared mutable state backing Global_WindowsStorage_* and storage caches */
+static pthread_mutex_t g_ws_state_mu = PTHREAD_MUTEX_INITIALIZER;
+static std::set<std::pair<std::u16string, std::u16string>> g_pkg_path_grants;
+static std::vector<std::u16string> g_frequent_places;
+static std::map<DWORD, std::vector<BYTE>> g_provider_settings;
+static std::map<DWORD, ULONG> g_change_reg_cookies;
+static std::atomic<DWORD> g_next_change_cookie{1};
+static std::atomic<uint64_t> g_library_cache_gen{1};
+static std::atomic<uint64_t> g_verbs_cache_gen{1};
+
+/* Backing globals for Global_WindowsStorage_* accessors */
+static int g_ws_MaxIcons = 500;
+static void *g_ws_FileClassSRWLock = nullptr;
+static BYTE g_ws_MountPoint[64] = {};
+static void *g_ws_pFileClassCacheTable = nullptr;
+static void *g_ws_pFileHanderMap = nullptr;
+static void *g_ws_rgshil[6] = {};
+static BOOL g_ws_afNotRedirected[8] = {};
+static int g_ws_ccIcon = 0;
+static BYTE g_ws_csIconCache[64] = {};
+static BYTE g_ws_csSCN[64] = {};
+static std::atomic<int> g_ws_cs_init{0};
+static DWORD g_ws_dwThreadBindCtx = 0xFFFFFFFFu;
+static DWORD g_ws_dwThreadInitializing = 0;
+static int g_ws_esServerMode = 0;
+static BOOL g_ws_fEndInitialized = FALSE;
+static BOOL g_ws_fIconCacheHasBeenSuccessfullyCreated = TRUE;
+static BOOL g_ws_fIconCacheIsValid = TRUE;
+static BOOL g_ws_fNeedsInitBroadcast = FALSE;
+static HWND g_ws_hwndSCN = nullptr;
+static int g_ws_iLastSysIcon = 0;
+static int g_ws_iLastSystemColorDepth = 32;
+static int g_ws_iUseLinkPrefix = -1;
+static LONG g_ws_lProcessClassCount = 0;
+static UINT g_ws_lrFlags = 0;
+static int g_ws_nImageManagerVersion = 1;
+static DWORD g_ws_tlsChangeClientProxy = 0xFFFFFFFFu;
+static DWORD g_ws_tlsIconCache = 0xFFFFFFFFu;
+static DWORD g_ws_tlsThreadFlags = 0xFFFFFFFFu;
+static ULONG g_ws_ulNextID = 1;
+
+static void ensure_ws_critical_sections()
+{
+    if (g_ws_cs_init.load(std::memory_order_acquire) == 2) return;
+    int expected = 0;
+    if (g_ws_cs_init.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
+        auto init_cs = (void (WINAPI *)(void *))tt_builtin_lookup("kernel32", "InitializeCriticalSection");
+        if (init_cs) {
+            init_cs(g_ws_csIconCache);
+            init_cs(g_ws_csSCN);
+        }
+        g_ws_cs_init.store(2, std::memory_order_release);
+    } else {
+        while (g_ws_cs_init.load(std::memory_order_acquire) != 2) sched_yield();
+    }
+}
+
+static DWORD *ensure_ws_tls_slot(DWORD &slot)
+{
+    if (__atomic_load_n(&slot, __ATOMIC_ACQUIRE) == 0xFFFFFFFFu) {
+        tt::ScopedLock lk(g_ws_state_mu);
+        if (slot == 0xFFFFFFFFu) {
+            auto tls_alloc = (DWORD (WINAPI *)(void))tt_builtin_lookup("kernel32", "TlsAlloc");
+            if (tls_alloc) slot = tls_alloc();
+        }
+    }
+    return &slot;
+}
+
+static HRESULT create_storage_item_from_path_impl(const WCHAR *pszPath, const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
+    *ppv = nullptr;
+    if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG;
+    std::u16string path;
+    if (!read_wstr(pszPath, path) || path.empty()) return E_INVALIDARG;
+
+    struct { DWORD attrs; DWORD ctLo, ctHi; DWORD atLo, atHi; DWORD wtLo, wtHi; DWORD szHi, szLo; } fad = {};
+    auto get_attr_ex = (BOOL (WINAPI *)(const WCHAR *, int, void *))tt_builtin_lookup("kernel32", "GetFileAttributesExW");
+    if (!get_attr_ex || !get_attr_ex((const WCHAR *)path.c_str(), 0 /* GetFileExInfoStandard */, &fad)) {
+        DWORD err = tt_get_last_error();
+        return hr_from_win32(err ? err : 2 /* ERROR_FILE_NOT_FOUND */);
+    }
+    int64_t created = (int64_t)(((uint64_t)fad.ctHi << 32) | fad.ctLo);
+    auto *item = new (std::nothrow) StorageItemObj(std::move(path), fad.attrs, created);
+    if (!item) return E_OUTOFMEMORY;
+    HRESULT hr = item->QueryInterface(*riid, ppv);
+    item->Release();
+    return hr;
+}
+
+static HRESULT create_storage_item_from_shell_item_impl(IShellItem_ws *psi, const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
+    *ppv = nullptr;
+    if (!psi || !tt_mem_readable(psi, sizeof(void *))) return E_INVALIDARG;
+    if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG;
+    WCHAR *pszPath = nullptr;
+    HRESULT hr = psi->GetDisplayName(0x80058000u /* SIGDN_FILESYSPATH */, &pszPath);
+    if (FAILED(hr) || !pszPath) return FAILED(hr) ? hr : E_INVALIDARG;
+    hr = create_storage_item_from_path_impl(pszPath, riid, ppv);
+    cotask_free(pszPath);
+    return hr;
+}
+
+static bool path_is_equal_or_under(const std::u16string &cand_raw, const std::u16string &root_raw)
+{
+    std::u16string c = lower_u16(cand_raw), r = lower_u16(root_raw);
+    for (char16_t &ch : c) if (ch == u'/') ch = u'\\';
+    for (char16_t &ch : r) if (ch == u'/') ch = u'\\';
+    while (r.size() > 3 && r.back() == u'\\') r.pop_back();
+    while (c.size() > 3 && c.back() == u'\\') c.pop_back();
+    if (r.empty() || c.size() < r.size()) return false;
+    if (c.compare(0, r.size(), r) != 0) return false;
+    return c.size() == r.size() || r.back() == u'\\' || c[r.size()] == u'\\';
+}
 
 } // namespace tt_windows_storage
 
@@ -1454,6 +2148,1235 @@ static WINAPI HRESULT tt_ws_ILLoadFromStreamEx(void *pstm, void **ppidl)
     }
 }
 
+/* ------------------------------------------------------------------ Group A: Canonical shell32 forwards & thread/file-op helpers */
+
+static WINAPI HRESULT tt_ws_AssocCreateForClasses(const void *rgClasses, ULONG cClasses, const GUID *riid, void **ppv)
+{
+    WS_FN("shell32", AssocCreateForClasses, HRESULT (WINAPI *)(const void *, ULONG, const GUID *, void **));
+    return fn ? fn(rgClasses, cClasses, riid, ppv) : E_FAIL;
+}
+static WINAPI HRESULT tt_ws_AssocGetDetailsOfPropKey(void *psf, const void *pidl, const void *pkey, void *pv, BOOL *pfFoundPropKey)
+{
+    WS_FN("shell32", AssocGetDetailsOfPropKey, HRESULT (WINAPI *)(void *, const void *, const void *, void *, BOOL *));
+    return fn ? fn(psf, pidl, pkey, pv, pfFoundPropKey) : E_FAIL;
+}
+static WINAPI void tt_ws_SHChangeNotifyRegisterThread(DWORD status)
+{
+    if (status == 1 /* SCNRT_ENABLE */) {
+        tt_windows_storage::g_scn_thread_reg_count++;
+    } else if (status == 0 /* SCNRT_DISABLE */) {
+        if (tt_windows_storage::g_scn_thread_reg_count > 0)
+            tt_windows_storage::g_scn_thread_reg_count--;
+    }
+}
+static WINAPI HRESULT tt_ws_SHCreateDefaultExtractIcon(const GUID *riid, void **ppv)
+{
+    WS_FN("shell32", SHCreateDefaultExtractIcon, HRESULT (WINAPI *)(const GUID *, void **));
+    return fn ? fn(riid, ppv) : E_FAIL;
+}
+static WINAPI HRESULT tt_ws_SHGetTemporaryPropertyForItem(void *psi, const void *propkey, void *ppropvar)
+{
+    WS_FN("shell32", SHGetTemporaryPropertyForItem, HRESULT (WINAPI *)(void *, const void *, void *));
+    return fn ? fn(psi, propkey, ppropvar) : E_FAIL;
+}
+static WINAPI HRESULT tt_ws_SHResolveLibrary(void *psiLibrary)
+{
+    WS_FN("shell32", SHResolveLibrary, HRESULT (WINAPI *)(void *));
+    return fn ? fn(psiLibrary) : E_FAIL;
+}
+static WINAPI HRESULT tt_ws_SHSetFolderPathA(int csidl, HANDLE hToken, DWORD dwFlags, const char *pszPath)
+{
+    WS_FN("shell32", SHSetFolderPathA, HRESULT (WINAPI *)(int, HANDLE, DWORD, const char *));
+    return fn ? fn(csidl, hToken, dwFlags, pszPath) : E_FAIL;
+}
+static WINAPI HRESULT tt_ws_SHSetFolderPathW(int csidl, HANDLE hToken, DWORD dwFlags, const WCHAR *pszPath)
+{
+    WS_FN("shell32", SHSetFolderPathW, HRESULT (WINAPI *)(int, HANDLE, DWORD, const WCHAR *));
+    return fn ? fn(csidl, hToken, dwFlags, pszPath) : E_FAIL;
+}
+static WINAPI HRESULT tt_ws_SHSetKnownFolderPath(const GUID *rfid, DWORD dwFlags, HANDLE hToken, const WCHAR *pszPath)
+{
+    WS_FN("shell32", SHSetKnownFolderPath, HRESULT (WINAPI *)(const GUID *, DWORD, HANDLE, const WCHAR *));
+    return fn ? fn(rfid, dwFlags, hToken, pszPath) : E_FAIL;
+}
+static WINAPI HRESULT tt_ws_SHCoCreateInstanceWorker(const WCHAR *pszCLSID, const GUID *pclsid, tt::IUnknown *pUnkOuter, const GUID *riid, void **ppv)
+{
+    WS_FN("shell32", SHCoCreateInstanceWorker, HRESULT (WINAPI *)(const WCHAR *, const GUID *, tt::IUnknown *, const GUID *, void **));
+    return fn ? fn(pszCLSID, pclsid, pUnkOuter, riid, ppv) : E_FAIL;
+}
+static WINAPI int tt_ws_SHFileOperationWithAdditionalFlags(void *lpFileOp, DWORD dwAdditionalFlags)
+{
+    (void)dwAdditionalFlags;
+    if (!lpFileOp || !tt_mem_readable(lpFileOp, sizeof(void *) * 4)) return ERROR_INVALID_PARAMETER;
+    return tt_ws_STORAGE_SHFileOperationW(lpFileOp);
+}
+
+/* ------------------------------------------------------------------ Group B: Global_WindowsStorage_* accessors (28) */
+
+static WINAPI int *tt_ws_Global_WindowsStorage_MaxIcons(void) { return &tt_windows_storage::g_ws_MaxIcons; }
+static WINAPI void *tt_ws_Global_WindowsStorage_Untyped_FileClassSRWLock(void) { return &tt_windows_storage::g_ws_FileClassSRWLock; }
+static WINAPI void *tt_ws_Global_WindowsStorage_Untyped_MountPoint(void) { return tt_windows_storage::g_ws_MountPoint; }
+static WINAPI void **tt_ws_Global_WindowsStorage_Untyped_pFileClassCacheTable(void) { return &tt_windows_storage::g_ws_pFileClassCacheTable; }
+static WINAPI void **tt_ws_Global_WindowsStorage_Untyped_pFileHanderMap(void) { return &tt_windows_storage::g_ws_pFileHanderMap; }
+static WINAPI void *tt_ws_Global_WindowsStorage_Untyped_rgshil(void) { return tt_windows_storage::g_ws_rgshil; }
+static WINAPI BOOL *tt_ws_Global_WindowsStorage_afNotRedirected(void) { return tt_windows_storage::g_ws_afNotRedirected; }
+static WINAPI int *tt_ws_Global_WindowsStorage_ccIcon(void) { return &tt_windows_storage::g_ws_ccIcon; }
+static WINAPI void *tt_ws_Global_WindowsStorage_csIconCache(void) { tt_windows_storage::ensure_ws_critical_sections(); return tt_windows_storage::g_ws_csIconCache; }
+static WINAPI void *tt_ws_Global_WindowsStorage_csSCN(void) { tt_windows_storage::ensure_ws_critical_sections(); return tt_windows_storage::g_ws_csSCN; }
+static WINAPI DWORD *tt_ws_Global_WindowsStorage_dwThreadBindCtx(void) { return tt_windows_storage::ensure_ws_tls_slot(tt_windows_storage::g_ws_dwThreadBindCtx); }
+static WINAPI DWORD *tt_ws_Global_WindowsStorage_dwThreadInitializing(void) { return &tt_windows_storage::g_ws_dwThreadInitializing; }
+static WINAPI int *tt_ws_Global_WindowsStorage_esServerMode(void) { return &tt_windows_storage::g_ws_esServerMode; }
+static WINAPI BOOL *tt_ws_Global_WindowsStorage_fEndInitialized(void) { return &tt_windows_storage::g_ws_fEndInitialized; }
+static WINAPI BOOL *tt_ws_Global_WindowsStorage_fIconCacheHasBeenSuccessfullyCreated(void) { return &tt_windows_storage::g_ws_fIconCacheHasBeenSuccessfullyCreated; }
+static WINAPI BOOL *tt_ws_Global_WindowsStorage_fIconCacheIsValid(void) { return &tt_windows_storage::g_ws_fIconCacheIsValid; }
+static WINAPI BOOL *tt_ws_Global_WindowsStorage_fNeedsInitBroadcast(void) { return &tt_windows_storage::g_ws_fNeedsInitBroadcast; }
+static WINAPI HWND *tt_ws_Global_WindowsStorage_hwndSCN(void) { return &tt_windows_storage::g_ws_hwndSCN; }
+static WINAPI int *tt_ws_Global_WindowsStorage_iLastSysIcon(void) { return &tt_windows_storage::g_ws_iLastSysIcon; }
+static WINAPI int *tt_ws_Global_WindowsStorage_iLastSystemColorDepth(void) { return &tt_windows_storage::g_ws_iLastSystemColorDepth; }
+static WINAPI int *tt_ws_Global_WindowsStorage_iUseLinkPrefix(void) { return &tt_windows_storage::g_ws_iUseLinkPrefix; }
+static WINAPI LONG *tt_ws_Global_WindowsStorage_lProcessClassCount(void) { return &tt_windows_storage::g_ws_lProcessClassCount; }
+static WINAPI UINT *tt_ws_Global_WindowsStorage_lrFlags(void) { return &tt_windows_storage::g_ws_lrFlags; }
+static WINAPI int *tt_ws_Global_WindowsStorage_nImageManagerVersion(void) { return &tt_windows_storage::g_ws_nImageManagerVersion; }
+static WINAPI DWORD *tt_ws_Global_WindowsStorage_tlsChangeClientProxy(void) { return tt_windows_storage::ensure_ws_tls_slot(tt_windows_storage::g_ws_tlsChangeClientProxy); }
+static WINAPI DWORD *tt_ws_Global_WindowsStorage_tlsIconCache(void) { return tt_windows_storage::ensure_ws_tls_slot(tt_windows_storage::g_ws_tlsIconCache); }
+static WINAPI DWORD *tt_ws_Global_WindowsStorage_tlsThreadFlags(void) { return tt_windows_storage::ensure_ws_tls_slot(tt_windows_storage::g_ws_tlsThreadFlags); }
+static WINAPI ULONG *tt_ws_Global_WindowsStorage_ulNextID(void) { return &tt_windows_storage::g_ws_ulNextID; }
+
+/* ------------------------------------------------------------------ Group C: COM Class / Folder / ItemArray / Collection creation (21) */
+
+static WINAPI HRESULT tt_ws_CShellItem_CreateInstance(tt::IUnknown *pUnkOuter, const GUID *riid, void **ppv)
+{
+    return tt_windows_storage::ws_cocreate(tt_windows_storage::CLSID_ShellItem_, pUnkOuter, riid, ppv);
+}
+static WINAPI HRESULT tt_ws_CCachedShellItem_CreateInstance(tt::IUnknown *pUnkOuter, const GUID *riid, void **ppv)
+{
+    return tt_windows_storage::ws_cocreate(tt_windows_storage::CLSID_ShellItem_, pUnkOuter, riid, ppv);
+}
+static WINAPI HRESULT tt_ws_CDesktopFolder_CreateInstanceWithBindContext(tt::IUnknown *pUnkOuter, void *pbc, const GUID *riid, void **ppv)
+{
+    (void)pbc;
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
+    *ppv = nullptr;
+    if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG;
+    if (pUnkOuter && *riid != IID_IUnknown) return tt_windows_storage::CLASS_E_NOAGGREGATION_;
+    tt::IUnknown *desk = nullptr;
+    HRESULT hr = tt_ws_SHGetDesktopFolder((void **)&desk);
+    if (FAILED(hr) || !desk) return FAILED(hr) ? hr : E_FAIL;
+    hr = desk->QueryInterface(*riid, ppv);
+    desk->Release();
+    return hr;
+}
+static WINAPI HRESULT tt_ws_CFSFolder_CreateFolder(tt::IUnknown *pUnkOuter, const GUID *riid, void **ppv)
+{
+    return tt_ws_CDesktopFolder_CreateInstanceWithBindContext(pUnkOuter, nullptr, riid, ppv);
+}
+static WINAPI HRESULT tt_ws_CRegFolder_CreateInstance(tt::IUnknown *pUnkOuter, const GUID *riid, void **ppv)
+{
+    return tt_ws_CDesktopFolder_CreateInstanceWithBindContext(pUnkOuter, nullptr, riid, ppv);
+}
+static WINAPI HRESULT tt_ws_CRegFolder_CreateAndInit(const void *pRegInfo, tt::IUnknown *pUnkOuter, const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
+    *ppv = nullptr;
+    if (pRegInfo && !tt_mem_readable(pRegInfo, sizeof(void *))) return E_INVALIDARG;
+    return tt_ws_CDesktopFolder_CreateInstanceWithBindContext(pUnkOuter, nullptr, riid, ppv);
+}
+static WINAPI HRESULT tt_ws_CShellItemArray_CreateInstance(tt::IUnknown *pUnkOuter, const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
+    *ppv = nullptr;
+    if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG;
+    if (pUnkOuter && *riid != IID_IUnknown) return tt_windows_storage::CLASS_E_NOAGGREGATION_;
+    void *arr = nullptr;
+    HRESULT hr = tt_ws_SHCreateShellItemArrayFromIDLists(0, nullptr, &arr);
+    if (SUCCEEDED(hr) && arr) {
+        hr = ((tt::IUnknown *)arr)->QueryInterface(*riid, ppv);
+        ((tt::IUnknown *)arr)->Release();
+        if (SUCCEEDED(hr)) return hr;
+    }
+    return tt_windows_storage::ws_cocreate(tt_windows_storage::CLSID_EnumerableObjectCollection_, pUnkOuter, riid, ppv);
+}
+static WINAPI HRESULT tt_ws_CShellItemArrayAsCollection_CreateInstance(tt::IUnknown *pUnkOuter, const GUID *riid, void **ppv)
+{
+    return tt_windows_storage::ws_cocreate(tt_windows_storage::CLSID_EnumerableObjectCollection_, pUnkOuter, riid, ppv);
+}
+static WINAPI HRESULT tt_ws_CShellItemArrayAsVirtualizedObjectArray_CreateInstance(tt::IUnknown *pUnkOuter, const GUID *riid, void **ppv)
+{
+    return tt_windows_storage::ws_cocreate(tt_windows_storage::CLSID_EnumerableObjectCollection_, pUnkOuter, riid, ppv);
+}
+static WINAPI HRESULT tt_ws_CShellItemArrayWithCommonParent_CreateInstance(tt::IUnknown *pUnkOuter, const GUID *riid, void **ppv)
+{
+    return tt_ws_CShellItemArray_CreateInstance(pUnkOuter, riid, ppv);
+}
+static WINAPI HRESULT tt_ws_CCollectionFactory_CreateInstance(tt::IUnknown *pUnkOuter, const GUID *riid, void **ppv)
+{
+    return tt_windows_storage::ws_cocreate(tt_windows_storage::CLSID_EnumerableObjectCollection_, pUnkOuter, riid, ppv);
+}
+static WINAPI HRESULT tt_ws_CFreeThreadedItemContainer_CreateInstance(tt::IUnknown *pUnkOuter, const GUID *riid, void **ppv)
+{
+    return tt_windows_storage::ws_cocreate(tt_windows_storage::CLSID_EnumerableObjectCollection_, pUnkOuter, riid, ppv);
+}
+static WINAPI HRESULT tt_ws_CFileOperationRecorder_CreateInstance(tt::IUnknown *pUnkOuter, const GUID *riid, void **ppv)
+{
+    return tt_windows_storage::ws_cocreate(tt_windows_storage::CLSID_FileOperation_, pUnkOuter, riid, ppv);
+}
+static WINAPI HRESULT tt_ws_CMruLongList_CreateInstance(tt::IUnknown *pUnkOuter, const GUID *riid, void **ppv)
+{
+    return tt_windows_storage::ws_cocreate(tt_windows_storage::CLSID_MruLongList_, pUnkOuter, riid, ppv);
+}
+static WINAPI HRESULT tt_ws_CViewSettings_CreateInstance(tt::IUnknown *pUnkOuter, const GUID *riid, void **ppv)
+{
+    return tt_windows_storage::ws_cocreate(tt_windows_storage::CLSID_InMemoryPropertyStore_, pUnkOuter, riid, ppv);
+}
+static WINAPI HRESULT tt_ws_STORAGE_CEnumFiles_CreateInstance(tt::IUnknown *pUnkOuter, const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
+    *ppv = nullptr;
+    if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG;
+    if (pUnkOuter && *riid != IID_IUnknown) return tt_windows_storage::CLASS_E_NOAGGREGATION_;
+    auto *obj = new (std::nothrow) tt_windows_storage::EmptyEnumIDListObj();
+    if (!obj) return E_OUTOFMEMORY;
+    HRESULT hr = obj->QueryInterface(*riid, ppv);
+    obj->Release();
+    return hr;
+}
+static WINAPI HRESULT tt_ws_STORAGE_CStatusProvider_CreateInstance(tt::IUnknown *pUnkOuter, const GUID *riid, void **ppv)
+{
+    return tt_windows_storage::ws_cocreate(tt_windows_storage::CLSID_InMemoryPropertyStore_, pUnkOuter, riid, ppv);
+}
+static WINAPI HRESULT tt_ws_CreateItemArrayFromItemStore(tt::IUnknown *pStore, const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
+    *ppv = nullptr;
+    if (!pStore || !tt_mem_readable(pStore, sizeof(void *))) return E_INVALIDARG;
+    if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG;
+    return tt_ws_CShellItemArray_CreateInstance(nullptr, riid, ppv);
+}
+static WINAPI HRESULT tt_ws_CreateItemArrayFromObjectArray(tt_windows_storage::IObjectArray_ws *poa, const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
+    *ppv = nullptr;
+    if (!poa || !tt_mem_readable(poa, sizeof(void *))) return E_INVALIDARG;
+    if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG;
+    UINT count = 0;
+    HRESULT hr = poa->GetCount(&count);
+    if (FAILED(hr)) return hr;
+    std::vector<void *> pidls;
+    pidls.reserve(count);
+    for (UINT i = 0; i < count && i < 65536u; i++) {
+        tt::IUnknown *item = nullptr;
+        if (SUCCEEDED(poa->GetAt(i, tt_windows_storage::IID_IShellItem_, (void **)&item)) && item) {
+            void *pidl = nullptr;
+            if (SUCCEEDED(tt_ws_SHGetIDListFromObject(item, &pidl)) && pidl) pidls.push_back(pidl);
+            item->Release();
+        }
+    }
+    void *arr = nullptr;
+    hr = tt_ws_SHCreateShellItemArrayFromIDLists((UINT)pidls.size(), pidls.empty() ? nullptr : (const void *const *)pidls.data(), &arr);
+    for (void *p : pidls) tt_ws_ILFree(p);
+    if (FAILED(hr) || !arr) return FAILED(hr) ? hr : E_FAIL;
+    hr = ((tt::IUnknown *)arr)->QueryInterface(*riid, ppv);
+    ((tt::IUnknown *)arr)->Release();
+    return hr;
+}
+static WINAPI HRESULT tt_ws_SHCreateShellItemArrayWithFolderParent(void *psfParent, UINT cidl, const void *const *ppidl, void **ppsiItemArray)
+{
+    if (!ppsiItemArray || !tt_mem_writable(ppsiItemArray, sizeof(*ppsiItemArray))) return E_POINTER;
+    *ppsiItemArray = nullptr;
+    if (!psfParent || !tt_mem_readable(psfParent, sizeof(void *))) return E_INVALIDARG;
+    return tt_ws_SHCreateShellItemArray(nullptr, psfParent, cidl, ppidl, ppsiItemArray);
+}
+static WINAPI HRESULT tt_ws_EnumShellItemsFromEnumFullIdList(tt_windows_storage::IEnumIDList_ws *penum, const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
+    *ppv = nullptr;
+    if (!penum || !tt_mem_readable(penum, sizeof(void *))) return E_INVALIDARG;
+    if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG;
+    auto *obj = new (std::nothrow) tt_windows_storage::EnumShellItemsObj(penum);
+    if (!obj) return E_OUTOFMEMORY;
+    HRESULT hr = obj->QueryInterface(*riid, ppv);
+    obj->Release();
+    return hr;
+}
+
+/* ------------------------------------------------------------------ Group D: StorageItem, AccessList & Package/Broker helpers (25) */
+
+static WINAPI HRESULT tt_ws_CreateStorageItemFromPath_FullTrustCaller(const WCHAR *pszPath, DWORD options, const GUID *riid, void **ppv)
+{
+    (void)options;
+    return tt_windows_storage::create_storage_item_from_path_impl(pszPath, riid, ppv);
+}
+static WINAPI HRESULT tt_ws_CreateStorageItemFromPath_FullTrustCaller_ForPackage(const WCHAR *pszPath, DWORD options, const WCHAR *pszPkg, const GUID *riid, void **ppv)
+{
+    (void)options;
+    if (pszPkg) {
+        std::u16string pkg;
+        if (!tt_windows_storage::read_wstr(pszPkg, pkg, 1024)) {
+            if (ppv && tt_mem_writable(ppv, sizeof(*ppv))) *ppv = nullptr;
+            return E_INVALIDARG;
+        }
+    }
+    return tt_windows_storage::create_storage_item_from_path_impl(pszPath, riid, ppv);
+}
+static WINAPI HRESULT tt_ws_CreateStorageItemFromPath_PartialTrustCaller(const WCHAR *pszPath, DWORD options, const GUID *riid, void **ppv)
+{
+    (void)options;
+    return tt_windows_storage::create_storage_item_from_path_impl(pszPath, riid, ppv);
+}
+static WINAPI HRESULT tt_ws_CreateStorageItemFromShellItem(tt_windows_storage::IShellItem_ws *psi, void *pbc, const GUID *riid, void **ppv)
+{
+    (void)pbc;
+    return tt_windows_storage::create_storage_item_from_shell_item_impl(psi, riid, ppv);
+}
+static WINAPI HRESULT tt_ws_CreateStorageItemFromShellItem_FullTrustCaller_ForPackage(tt_windows_storage::IShellItem_ws *psi, DWORD options, const WCHAR *pszPkg, const GUID *riid, void **ppv)
+{
+    (void)options;
+    if (pszPkg) {
+        std::u16string pkg;
+        if (!tt_windows_storage::read_wstr(pszPkg, pkg, 1024)) {
+            if (ppv && tt_mem_writable(ppv, sizeof(*ppv))) *ppv = nullptr;
+            return E_INVALIDARG;
+        }
+    }
+    return tt_windows_storage::create_storage_item_from_shell_item_impl(psi, riid, ppv);
+}
+static WINAPI HRESULT tt_ws_STORAGE_CreateStorageItemFromShellItem_FullTrustCaller(tt_windows_storage::IShellItem_ws *psi, DWORD options, const GUID *riid, void **ppv)
+{
+    (void)options;
+    return tt_windows_storage::create_storage_item_from_shell_item_impl(psi, riid, ppv);
+}
+static WINAPI HRESULT tt_ws_STORAGE_CreateStorageItemFromShellItem_FullTrustCaller_ForPackage_WithProcessHandle(
+    tt_windows_storage::IShellItem_ws *psi, DWORD options, const WCHAR *pszPkg, HANDLE hProc, const GUID *riid, void **ppv)
+{
+    (void)hProc;
+    return tt_ws_CreateStorageItemFromShellItem_FullTrustCaller_ForPackage(psi, options, pszPkg, riid, ppv);
+}
+static WINAPI HRESULT tt_ws_STORAGE_CreateStorageItemFromShellItem_FullTrustCaller_ForPackage_WithProcessHandleAndSecondaryStreamName(
+    tt_windows_storage::IShellItem_ws *psi, DWORD options, const WCHAR *pszPkg, HANDLE hProc, const WCHAR *pszStream, const GUID *riid, void **ppv)
+{
+    (void)hProc;
+    if (pszStream) {
+        std::u16string stream;
+        if (!tt_windows_storage::read_wstr(pszStream, stream, 1024)) {
+            if (ppv && tt_mem_writable(ppv, sizeof(*ppv))) *ppv = nullptr;
+            return E_INVALIDARG;
+        }
+    }
+    return tt_ws_CreateStorageItemFromShellItem_FullTrustCaller_ForPackage(psi, options, pszPkg, riid, ppv);
+}
+static WINAPI HRESULT tt_ws_STORAGE_CreateStorageItemFromShellItem_FullTrustCaller_UseImplicitFlagsAndPackage(
+    tt_windows_storage::IShellItem_ws *psi, DWORD options, const WCHAR *pszPkg, const GUID *riid, void **ppv)
+{
+    return tt_ws_CreateStorageItemFromShellItem_FullTrustCaller_ForPackage(psi, options, pszPkg, riid, ppv);
+}
+static WINAPI HRESULT tt_ws_STORAGE_GetShellItemFromStorageItem(tt::IUnknown *pStorageItem, const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
+    *ppv = nullptr;
+    if (!pStorageItem || !tt_mem_readable(pStorageItem, sizeof(void *))) return E_INVALIDARG;
+    if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG;
+    tt_windows_storage::IStorageItem_ws *si = nullptr;
+    HRESULT hr = pStorageItem->QueryInterface(tt_windows_storage::IID_IStorageItem_, (void **)&si);
+    if (FAILED(hr) || !si) return FAILED(hr) ? hr : E_NOINTERFACE;
+    HSTRING hp = nullptr;
+    hr = si->get_Path(&hp);
+    si->Release();
+    if (FAILED(hr) || !hp) return FAILED(hr) ? hr : E_FAIL;
+    uint32_t len = 0;
+    const WCHAR *buf = tt_hstring_buffer(hp, &len);
+    std::u16string path;
+    if (buf && len) path.assign((const char16_t *)buf, len);
+    auto del = (HRESULT (WINAPI *)(HSTRING))tt_builtin_lookup("combase", "WindowsDeleteString");
+    if (del) del(hp);
+    if (path.empty()) return E_INVALIDARG;
+    return tt_ws_SHCreateItemFromParsingName((const WCHAR *)path.c_str(), nullptr, riid, ppv);
+}
+static WINAPI HRESULT tt_ws_CStorageItem_GetValidatedStorageItemObject(tt::IUnknown *pItem, const WCHAR *pszCaller, const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
+    *ppv = nullptr;
+    if (!pItem || !tt_mem_readable(pItem, sizeof(void *))) return E_INVALIDARG;
+    if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG;
+    if (pszCaller) {
+        std::u16string caller;
+        if (!tt_windows_storage::read_wstr(pszCaller, caller, 1024)) return E_INVALIDARG;
+    }
+    return pItem->QueryInterface(*riid, ppv);
+}
+static WINAPI HRESULT tt_ws_GetSystemPersistedStorageItemList(const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
+    *ppv = nullptr;
+    if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG;
+    auto *list = new (std::nothrow) tt_windows_storage::StorageItemAccessListObj();
+    if (!list) return E_OUTOFMEMORY;
+    HRESULT hr = list->QueryInterface(*riid, ppv);
+    list->Release();
+    return hr;
+}
+static WINAPI HRESULT tt_ws_GetSystemPersistedStorageItemListForUser(tt::IUnknown *pUser, const GUID *riid, void **ppv)
+{
+    if (pUser && !tt_mem_readable(pUser, sizeof(void *))) {
+        if (ppv && tt_mem_writable(ppv, sizeof(*ppv))) *ppv = nullptr;
+        return E_INVALIDARG;
+    }
+    return tt_ws_GetSystemPersistedStorageItemList(riid, ppv);
+}
+static WINAPI HRESULT tt_ws_Storage_Internal_GetAccessListForPackage(const WCHAR *pszPkg, const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
+    *ppv = nullptr;
+    std::u16string pkg;
+    if (!tt_windows_storage::read_wstr(pszPkg, pkg, 1024) || pkg.empty()) return E_INVALIDARG;
+    return tt_ws_GetSystemPersistedStorageItemList(riid, ppv);
+}
+static WINAPI HRESULT tt_ws_BrokerAppSiloShellItemsForApplicationUserModelId(const WCHAR *pszAumid, tt::IUnknown *psia, const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
+    *ppv = nullptr;
+    std::u16string aumid;
+    if (!tt_windows_storage::read_wstr(pszAumid, aumid, 1024) || aumid.empty()) return E_INVALIDARG;
+    if (!psia || !tt_mem_readable(psia, sizeof(void *))) return E_INVALIDARG;
+    if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG;
+    return psia->QueryInterface(*riid, ppv);
+}
+static WINAPI HRESULT tt_ws_BrokerAppSiloShellItemsForPackageFamilyName(const WCHAR *pszPfn, tt::IUnknown *psia, const GUID *riid, void **ppv)
+{
+    return tt_ws_BrokerAppSiloShellItemsForApplicationUserModelId(pszPfn, psia, riid, ppv);
+}
+static WINAPI HRESULT tt_ws_GrantPathAccess_FullTrustCaller_ForPackage(const WCHAR *pszPath, const WCHAR *pszPkg, DWORD dwAccess)
+{
+    (void)dwAccess;
+    std::u16string path, pkg;
+    if (!tt_windows_storage::read_wstr(pszPath, path) || path.empty()) return E_INVALIDARG;
+    if (!tt_windows_storage::read_wstr(pszPkg, pkg, 1024) || pkg.empty()) return E_INVALIDARG;
+    tt::ScopedLock lk(tt_windows_storage::g_ws_state_mu);
+    tt_windows_storage::g_pkg_path_grants.insert({ tt_windows_storage::lower_u16(pkg), tt_windows_storage::lower_u16(path) });
+    return S_OK;
+}
+static WINAPI HRESULT tt_ws_GrantWorkingDirectoryAccess_FullTrustCaller_ForPackage(const WCHAR *pszPath, const WCHAR *pszPkg)
+{
+    return tt_ws_GrantPathAccess_FullTrustCaller_ForPackage(pszPath, pszPkg, 1);
+}
+static WINAPI HRESULT tt_ws_QueryStorageAccess_FullTrustCaller_ForPackage(const WCHAR *pszPath, const WCHAR *pszPkg, DWORD dwFlags, BOOL *pfAccess)
+{
+    (void)dwFlags;
+    if (!pfAccess || !tt_mem_writable(pfAccess, sizeof(*pfAccess))) return E_POINTER;
+    *pfAccess = FALSE;
+    std::u16string path, pkg;
+    if (!tt_windows_storage::read_wstr(pszPath, path) || path.empty()) return E_INVALIDARG;
+    if (!tt_windows_storage::read_wstr(pszPkg, pkg, 1024) || pkg.empty()) return E_INVALIDARG;
+    std::u16string lp = tt_windows_storage::lower_u16(pkg);
+    tt::ScopedLock lk(tt_windows_storage::g_ws_state_mu);
+    for (const auto &kv : tt_windows_storage::g_pkg_path_grants) {
+        if (kv.first == lp && tt_windows_storage::path_is_equal_or_under(path, kv.second)) {
+            *pfAccess = TRUE;
+            return S_OK;
+        }
+    }
+    return S_OK;
+}
+static WINAPI HRESULT tt_ws_QueryStorageAccess_FullTrustCaller_ForToken(const WCHAR *pszPath, HANDLE hToken, DWORD dwFlags, BOOL *pfAccess)
+{
+    (void)hToken; (void)dwFlags;
+    if (!pfAccess || !tt_mem_writable(pfAccess, sizeof(*pfAccess))) return E_POINTER;
+    *pfAccess = FALSE;
+    std::u16string path;
+    if (!tt_windows_storage::read_wstr(pszPath, path) || path.empty()) return E_INVALIDARG;
+    auto get_attr = (DWORD (WINAPI *)(const WCHAR *))tt_builtin_lookup("kernel32", "GetFileAttributesW");
+    if (get_attr && get_attr((const WCHAR *)path.c_str()) != 0xFFFFFFFFu) *pfAccess = TRUE;
+    return S_OK;
+}
+static WINAPI HRESULT tt_ws_PathContainedByManifestedKnownFolder_FullTrustCaller_ForPackage(const WCHAR *pszPath, const WCHAR *pszPkg, BOOL *pfContained)
+{
+    if (!pfContained || !tt_mem_writable(pfContained, sizeof(*pfContained))) return E_POINTER;
+    *pfContained = FALSE;
+    std::u16string path;
+    if (!tt_windows_storage::read_wstr(pszPath, path) || path.empty()) return E_INVALIDARG;
+    if (pszPkg) {
+        std::u16string pkg;
+        if (!tt_windows_storage::read_wstr(pszPkg, pkg, 1024)) return E_INVALIDARG;
+    }
+    for (const auto &e : tt_windows_storage::kKfCsidlMap) {
+        WCHAR *kf = nullptr;
+        if (SUCCEEDED(tt_ws_SHGetKnownFolderPath(&e.id, 0, nullptr, &kf)) && kf) {
+            std::u16string kfs;
+            bool hit = tt_windows_storage::read_wstr(kf, kfs) && tt_windows_storage::path_is_equal_or_under(path, kfs);
+            tt_windows_storage::cotask_free(kf);
+            if (hit) { *pfContained = TRUE; return S_OK; }
+        }
+    }
+    return S_OK;
+}
+
+/* ------------------------------------------------------------------ Group E: Path, URI, File-Info, Known-Folder & Drive helpers (15) */
+
+static WINAPI HRESULT tt_ws_GetFindDataFromFileInformationByHandle(HANDLE hFile, const WCHAR *pszPath, void *pfd, SIZE_T cbFd)
+{
+    if (!pfd || cbFd < 592 || !tt_mem_writable(pfd, 592)) return E_POINTER;
+    memset(pfd, 0, 592);
+    if (!hFile || hFile == (HANDLE)(intptr_t)-1) return E_INVALIDARG;
+    struct {
+        DWORD attrs;
+        DWORD ctLo, ctHi, atLo, atHi, wtLo, wtHi;
+        DWORD volSerial;
+        DWORD szHi, szLo;
+        DWORD nLinks;
+        DWORD idxHi, idxLo;
+    } bhfi = {};
+    auto get_info = (BOOL (WINAPI *)(HANDLE, void *))tt_builtin_lookup("kernel32", "GetFileInformationByHandle");
+    if (!get_info || !get_info(hFile, &bhfi)) {
+        DWORD err = tt_get_last_error();
+        return tt_windows_storage::hr_from_win32(err ? err : ERROR_INVALID_HANDLE);
+    }
+    struct {
+        DWORD attrs;
+        DWORD ctLo, ctHi, atLo, atHi, wtLo, wtHi;
+        DWORD szHi, szLo;
+        DWORD r0, r1;
+        WCHAR fileName[260];
+        WCHAR altName[14];
+    } *fd = (decltype(fd))pfd;
+    fd->attrs = bhfi.attrs;
+    fd->ctLo = bhfi.ctLo; fd->ctHi = bhfi.ctHi;
+    fd->atLo = bhfi.atLo; fd->atHi = bhfi.atHi;
+    fd->wtLo = bhfi.wtLo; fd->wtHi = bhfi.wtHi;
+    fd->szHi = bhfi.szHi; fd->szLo = bhfi.szLo;
+    std::u16string path;
+    if (pszPath && tt_windows_storage::read_wstr(pszPath, path) && !path.empty()) {
+        size_t pos = path.find_last_of(u"\\/");
+        std::u16string base = (pos == std::u16string::npos) ? path : path.substr(pos + 1);
+        size_t n = std::min<size_t>(base.size(), 259);
+        if (n) memcpy(fd->fileName, base.data(), n * sizeof(WCHAR));
+        fd->fileName[n] = 0;
+    }
+    return S_OK;
+}
+static WINAPI HRESULT tt_ws_STORAGE_PathIsEqualOrSubFolderOfKnownFolders(const WCHAR *pszPath, const GUID *pKnownFolders, UINT cKnownFolders, BOOL *pfMatch)
+{
+    if (!pfMatch || !tt_mem_writable(pfMatch, sizeof(*pfMatch))) return E_POINTER;
+    *pfMatch = FALSE;
+    std::u16string path;
+    if (!tt_windows_storage::read_wstr(pszPath, path) || path.empty()) return E_INVALIDARG;
+    if (cKnownFolders == 0) return S_OK;
+    if (!pKnownFolders || cKnownFolders > 4096 || !tt_mem_readable(pKnownFolders, cKnownFolders * sizeof(GUID))) return E_INVALIDARG;
+    for (UINT i = 0; i < cKnownFolders; i++) {
+        WCHAR *kf = nullptr;
+        if (SUCCEEDED(tt_ws_SHGetKnownFolderPath(&pKnownFolders[i], 0, nullptr, &kf)) && kf) {
+            std::u16string kfs;
+            bool hit = tt_windows_storage::read_wstr(kf, kfs) && tt_windows_storage::path_is_equal_or_under(path, kfs);
+            tt_windows_storage::cotask_free(kf);
+            if (hit) { *pfMatch = TRUE; return S_OK; }
+        }
+    }
+    return S_OK;
+}
+static WINAPI HRESULT tt_ws_STORAGE_SHValidateMSUri(const WCHAR *pszUri)
+{
+    std::u16string uri;
+    if (!tt_windows_storage::read_wstr(pszUri, uri, 4096) || uri.empty()) return E_INVALIDARG;
+    std::u16string lo = tt_windows_storage::lower_u16(uri);
+    if (lo.rfind(u"ms-appx://", 0) == 0 || lo.rfind(u"ms-appx-web://", 0) == 0 ||
+        lo.rfind(u"ms-appdata://", 0) == 0 || lo.rfind(u"ms-resource://", 0) == 0) {
+        return S_OK;
+    }
+    return E_INVALIDARG;
+}
+static WINAPI HRESULT tt_ws_STORAGE_SHGetPathFromMsUri(const WCHAR *pszUri, const WCHAR *pszPkg, WCHAR **ppszPath)
+{
+    if (!ppszPath || !tt_mem_writable(ppszPath, sizeof(*ppszPath))) return E_POINTER;
+    *ppszPath = nullptr;
+    std::u16string uri;
+    if (!tt_windows_storage::read_wstr(pszUri, uri, 4096) || uri.empty()) return E_INVALIDARG;
+    if (pszPkg) {
+        std::u16string pkg;
+        if (!tt_windows_storage::read_wstr(pszPkg, pkg, 1024)) return E_INVALIDARG;
+    }
+    std::u16string lo = tt_windows_storage::lower_u16(uri);
+    size_t scheme_end = lo.find(u"://");
+    if (scheme_end == std::u16string::npos) return E_INVALIDARG;
+    std::u16string scheme = lo.substr(0, scheme_end);
+    if (scheme != u"ms-appdata" && scheme != u"ms-appx" && scheme != u"ms-appx-web") return E_INVALIDARG;
+    size_t path_pos = uri.find(u'/', scheme_end + 3);
+    std::u16string rel = (path_pos == std::u16string::npos) ? u"" : uri.substr(path_pos + 1);
+    for (char16_t &c : rel) if (c == u'/') c = u'\\';
+    if (rel.find(u"..") != std::u16string::npos) return E_INVALIDARG;
+    WCHAR *base = nullptr;
+    const GUID &kf = (scheme == u"ms-appdata" && lo.find(u"/roaming/") != std::u16string::npos)
+                   ? tt_windows_storage::kKfCsidlMap[3].id /* RoamingAppData */
+                   : tt_windows_storage::kKfCsidlMap[4].id /* LocalAppData */;
+    HRESULT hr = tt_ws_SHGetKnownFolderPath(&kf, 0, nullptr, &base);
+    if (FAILED(hr) || !base) return FAILED(hr) ? hr : E_FAIL;
+    std::u16string full((const char16_t *)base);
+    tt_windows_storage::cotask_free(base);
+    if (!rel.empty()) {
+        if (!full.empty() && full.back() != u'\\') full.push_back(u'\\');
+        full += rel;
+    }
+    *ppszPath = tt_windows_storage::cotask_dup(full);
+    return *ppszPath ? S_OK : E_OUTOFMEMORY;
+}
+static WINAPI HRESULT tt_ws_StorageItemHelpers_IsSupportedRemovablePath(const WCHAR *pszPath, BOOL *pfSupported)
+{
+    if (!pfSupported || !tt_mem_writable(pfSupported, sizeof(*pfSupported))) return E_POINTER;
+    *pfSupported = FALSE;
+    std::u16string path;
+    if (!tt_windows_storage::read_wstr(pszPath, path) || path.size() < 2 || path[1] != u':') return E_INVALIDARG;
+    WCHAR root[4] = { (WCHAR)path[0], (WCHAR)u':', (WCHAR)u'\\', 0 };
+    auto get_dt = (UINT (WINAPI *)(const WCHAR *))tt_builtin_lookup("kernel32", "GetDriveTypeW");
+    if (get_dt && get_dt(root) == 2 /* DRIVE_REMOVABLE */) *pfSupported = TRUE;
+    return S_OK;
+}
+static WINAPI BOOL tt_ws_HideExtension(const WCHAR *pszPath)
+{
+    std::u16string path;
+    if (!tt_windows_storage::read_wstr(pszPath, path) || path.empty()) return FALSE;
+    size_t dot = path.find_last_of(u'.');
+    size_t sep = path.find_last_of(u"\\/");
+    if (dot == std::u16string::npos || (sep != std::u16string::npos && dot < sep)) return FALSE;
+    std::u16string ext = tt_windows_storage::lower_u16(path.substr(dot));
+    if (ext == u".lnk" || ext == u".pif" || ext == u".url") return TRUE;
+    DWORD hide = 1, cb = sizeof(hide), type = 0;
+    auto reg_gv = (LONG (WINAPI *)(HKEY_ws, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *))tt_builtin_lookup("advapi32", "RegGetValueW");
+    if (reg_gv && reg_gv((HKEY_ws)(uintptr_t)0x80000001u /* HKCU */,
+                         (const WCHAR *)u"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced",
+                         (const WCHAR *)u"HideFileExt", 0x10 /* RRF_RT_REG_DWORD */, &type, &hide, &cb) == 0) {
+        return hide != 0;
+    }
+    return TRUE;
+}
+static WINAPI HRESULT tt_ws_RebaseOnDriveLetter(const WCHAR *pszOldPath, const WCHAR *pszNewDrive, WCHAR *pszOut, UINT cchOut)
+{
+    if (!pszOut || cchOut == 0 || !tt_mem_writable(pszOut, cchOut * sizeof(WCHAR))) return E_POINTER;
+    pszOut[0] = 0;
+    std::u16string oldp, drv;
+    if (!tt_windows_storage::read_wstr(pszOldPath, oldp) || oldp.size() < 2 || oldp[1] != u':') return E_INVALIDARG;
+    if (!tt_windows_storage::read_wstr(pszNewDrive, drv, 16) || drv.empty()) return E_INVALIDARG;
+    std::u16string res = oldp;
+    res[0] = drv[0];
+    if (res.size() + 1 > cchOut) return tt_windows_storage::hr_from_win32(ERROR_INSUFFICIENT_BUFFER);
+    memcpy(pszOut, res.data(), res.size() * sizeof(WCHAR));
+    pszOut[res.size()] = 0;
+    return S_OK;
+}
+static WINAPI HRESULT tt_ws_RebaseOnVolumeID(const WCHAR *pszPath, const GUID *pVolumeGuid, WCHAR *pszOut, UINT cchOut)
+{
+    if (!pszOut || cchOut == 0 || !tt_mem_writable(pszOut, cchOut * sizeof(WCHAR))) return E_POINTER;
+    pszOut[0] = 0;
+    std::u16string path;
+    if (!tt_windows_storage::read_wstr(pszPath, path) || path.empty()) return E_INVALIDARG;
+    if (!pVolumeGuid || !tt_mem_readable(pVolumeGuid, sizeof(*pVolumeGuid))) return E_INVALIDARG;
+    if (path.size() + 1 > cchOut) return tt_windows_storage::hr_from_win32(ERROR_INSUFFICIENT_BUFFER);
+    memcpy(pszOut, path.data(), path.size() * sizeof(WCHAR));
+    pszOut[path.size()] = 0;
+    return S_OK;
+}
+static WINAPI BOOL tt_ws_NeverProvidedByJunction(const WCHAR *pszPath)
+{
+    std::u16string path;
+    if (!tt_windows_storage::read_wstr(pszPath, path) || path.empty()) return FALSE;
+    auto get_attr = (DWORD (WINAPI *)(const WCHAR *))tt_builtin_lookup("kernel32", "GetFileAttributesW");
+    if (!get_attr) return TRUE;
+    DWORD a = get_attr((const WCHAR *)path.c_str());
+    if (a == 0xFFFFFFFFu) return TRUE;
+    return (a & 0x400u /* FILE_ATTRIBUTE_REPARSE_POINT */) == 0;
+}
+static WINAPI HRESULT tt_ws_SHPrepareKnownFoldersCommon(DWORD dwFlags)
+{
+    WCHAR *p = nullptr;
+    HRESULT hr = tt_ws_SHGetKnownFolderPath(&tt_windows_storage::kKfCsidlMap[5].id /* ProgramData */, dwFlags | 0x8000u /* KF_FLAG_CREATE */, nullptr, &p);
+    if (p) tt_windows_storage::cotask_free(p);
+    return hr;
+}
+static WINAPI HRESULT tt_ws_SHPrepareKnownFoldersUser(HANDLE hToken, DWORD dwFlags)
+{
+    const int idxs[] = { 0 /* Desktop */, 2 /* Documents */, 3 /* RoamingAppData */, 4 /* LocalAppData */ };
+    HRESULT last_hr = S_OK;
+    for (int idx : idxs) {
+        WCHAR *p = nullptr;
+        HRESULT hr = tt_ws_SHGetKnownFolderPath(&tt_windows_storage::kKfCsidlMap[idx].id, dwFlags | 0x8000u /* KF_FLAG_CREATE */, hToken, &p);
+        if (p) tt_windows_storage::cotask_free(p);
+        if (FAILED(hr)) last_hr = hr;
+    }
+    return last_hr;
+}
+static WINAPI HRESULT tt_ws_CreateLocalizationDesktopIni(const WCHAR *pszDir, const WCHAR *pszModule, int idsRes)
+{
+    std::u16string dir, mod;
+    if (!tt_windows_storage::read_wstr(pszDir, dir) || dir.empty()) return E_INVALIDARG;
+    if (!tt_windows_storage::read_wstr(pszModule, mod) || mod.empty()) return E_INVALIDARG;
+    return tt_ws_SHSetLocalizedName((const WCHAR *)dir.c_str(), (const WCHAR *)mod.c_str(), idsRes);
+}
+static WINAPI HRESULT tt_ws_GetInfoForFileInUse(const WCHAR *pszPath, void *pInfo)
+{
+    std::u16string path;
+    if (!tt_windows_storage::read_wstr(pszPath, path) || path.empty()) return E_INVALIDARG;
+    if (!pInfo || !tt_mem_writable(pInfo, sizeof(void *))) return E_POINTER;
+    *(void **)pInfo = nullptr;
+    auto cf = (HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE))tt_builtin_lookup("kernel32", "CreateFileW");
+    auto ch = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle");
+    if (!cf || !ch) return E_FAIL;
+    HANDLE h = cf((const WCHAR *)path.c_str(), 0x80000000u /* GENERIC_READ */, 0 /* exclusive */, nullptr, 3 /* OPEN_EXISTING */, 0x80u, nullptr);
+    if (h == (HANDLE)(intptr_t)-1) {
+        DWORD err = tt_get_last_error();
+        return tt_windows_storage::hr_from_win32(err ? err : ERROR_SHARING_VIOLATION);
+    }
+    ch(h);
+    return tt_windows_storage::hr_from_win32(ERROR_NOT_FOUND); /* File exists and is not locked by another process */
+}
+static WINAPI HRESULT tt_ws_GetCachedFileUpdateInformation(const WCHAR *pszPath, void *pInfo)
+{
+    std::u16string path;
+    if (!tt_windows_storage::read_wstr(pszPath, path) || path.empty()) return E_INVALIDARG;
+    if (!pInfo || !tt_mem_writable(pInfo, sizeof(DWORD))) return E_POINTER;
+    *(DWORD *)pInfo = 0;
+    auto get_attr = (DWORD (WINAPI *)(const WCHAR *))tt_builtin_lookup("kernel32", "GetFileAttributesW");
+    if (!get_attr || get_attr((const WCHAR *)path.c_str()) == 0xFFFFFFFFu) {
+        DWORD err = tt_get_last_error();
+        return tt_windows_storage::hr_from_win32(err ? err : 2 /* ERROR_FILE_NOT_FOUND */);
+    }
+    return tt_windows_storage::hr_from_win32(ERROR_NOT_FOUND);
+}
+static WINAPI HRESULT tt_ws_CheckSmartScreenWithAltFile(HWND hwnd, const WCHAR *pszFile, const WCHAR *pszAltFile, const WCHAR *pszZone, DWORD dwFlags)
+{
+    (void)hwnd; (void)pszZone; (void)dwFlags;
+    std::u16string file;
+    if (!tt_windows_storage::read_wstr(pszFile, file) || file.empty()) return E_INVALIDARG;
+    if (pszAltFile) {
+        std::u16string alt;
+        if (!tt_windows_storage::read_wstr(pszAltFile, alt)) return E_INVALIDARG;
+    }
+    auto get_attr = (DWORD (WINAPI *)(const WCHAR *))tt_builtin_lookup("kernel32", "GetFileAttributesW");
+    if (get_attr && get_attr((const WCHAR *)file.c_str()) == 0xFFFFFFFFu) {
+        DWORD err = tt_get_last_error();
+        return tt_windows_storage::hr_from_win32(err ? err : 2 /* ERROR_FILE_NOT_FOUND */);
+    }
+    return S_OK;
+}
+
+/* ------------------------------------------------------------------ Group F: PropertyStore, SortColumnArray & Shell Metadata (11) */
+
+static WINAPI HRESULT tt_ws_CreateStorageProviderPropertyStore(tt::IUnknown *pItem, const GUID *riid, void **ppv)
+{
+    if (pItem && !tt_mem_readable(pItem, sizeof(void *))) {
+        if (ppv && tt_mem_writable(ppv, sizeof(*ppv))) *ppv = nullptr;
+        return E_INVALIDARG;
+    }
+    return tt_ws_CreateVolatilePropertyStore(riid, ppv);
+}
+static WINAPI HRESULT tt_ws_CustomStatePropertyDescription_CreateWithItemPropertyStore(tt::IUnknown *pStore, const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
+    *ppv = nullptr;
+    if (!pStore || !tt_mem_readable(pStore, sizeof(void *))) return E_INVALIDARG;
+    if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG;
+    return tt_ws_CreateVolatilePropertyStore(riid, ppv);
+}
+static WINAPI HRESULT tt_ws_CustomStatePropertyDescription_CreateWithStateIdentifier(const WCHAR *pszStateId, const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
+    *ppv = nullptr;
+    std::u16string sid;
+    if (!tt_windows_storage::read_wstr(pszStateId, sid, 1024) || sid.empty()) return E_INVALIDARG;
+    if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG;
+    return tt_ws_CreateVolatilePropertyStore(riid, ppv);
+}
+static WINAPI HRESULT tt_ws_CreateSortColumnArray(int flags, const tt_windows_storage::SORTCOLUMN_ws *rgSortColumns, UINT cSortColumns, const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
+    *ppv = nullptr;
+    if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG;
+    if (cSortColumns > 64) return E_INVALIDARG;
+    if (cSortColumns > 0 && (!rgSortColumns || !tt_mem_readable(rgSortColumns, cSortColumns * sizeof(*rgSortColumns))))
+        return E_INVALIDARG;
+    auto *obj = new (std::nothrow) tt_windows_storage::SortColumnArrayObj(flags, rgSortColumns, cSortColumns);
+    if (!obj) return E_OUTOFMEMORY;
+    HRESULT hr = obj->QueryInterface(*riid, ppv);
+    obj->Release();
+    return hr;
+}
+static WINAPI HRESULT tt_ws_STORAGE_CreateSortColumnArrayFromListDesc(const WCHAR *pszDesc, const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
+    *ppv = nullptr;
+    if (pszDesc) {
+        std::u16string desc;
+        if (!tt_windows_storage::read_wstr(pszDesc, desc, 4096)) return E_INVALIDARG;
+    }
+    return tt_ws_CreateSortColumnArray(0, nullptr, 0, riid, ppv);
+}
+static WINAPI HRESULT tt_ws_STORAGE_FillResultWithNullForKeys(tt_windows_storage::IPropertyStore_ws *pStore, const tt_windows_storage::PROPERTYKEY_ws *rgKeys, UINT cKeys)
+{
+    if (!pStore || !tt_mem_readable(pStore, sizeof(void *))) return E_INVALIDARG;
+    if (cKeys == 0) return S_OK;
+    if (!rgKeys || cKeys > 4096 || !tt_mem_readable(rgKeys, cKeys * sizeof(*rgKeys))) return E_INVALIDARG;
+    BYTE empty_pv[24] = {}; /* VT_EMPTY PROPVARIANT */
+    for (UINT i = 0; i < cKeys; i++) {
+        HRESULT hr = pStore->SetValue(&rgKeys[i], empty_pv);
+        if (FAILED(hr)) return hr;
+    }
+    return S_OK;
+}
+static WINAPI HRESULT tt_ws_CFSFolder_AdjustForSlowColumn(const tt_windows_storage::PROPERTYKEY_ws *pKey, DWORD *pdwFlags)
+{
+    if (!pKey || !tt_mem_readable(pKey, sizeof(*pKey))) return E_INVALIDARG;
+    if (!pdwFlags || !tt_mem_writable(pdwFlags, sizeof(*pdwFlags))) return E_POINTER;
+    *pdwFlags &= ~0x20u; /* Clear SHCOLSTATE_SLOW for local filesystem items */
+    return S_OK;
+}
+static WINAPI BOOL tt_ws_CFSFolder_IsCommonItem(const void *pidl)
+{
+    if (!pidl || !tt_mem_readable(pidl, sizeof(WORD))) return FALSE;
+    WCHAR path[260] = {};
+    if (!tt_ws_SHGetPathFromIDListW(pidl, path) || !path[0]) return FALSE;
+    std::u16string ps((const char16_t *)path);
+    const int common_idxs[] = { 5 /* ProgramData */, 22 /* PublicDesktop */, 23 /* PublicDocuments */ };
+    for (int idx : common_idxs) {
+        WCHAR *kf = nullptr;
+        if (SUCCEEDED(tt_ws_SHGetKnownFolderPath(&tt_windows_storage::kKfCsidlMap[idx].id, 0, nullptr, &kf)) && kf) {
+            std::u16string kfs;
+            bool hit = tt_windows_storage::read_wstr(kf, kfs) && tt_windows_storage::path_is_equal_or_under(ps, kfs);
+            tt_windows_storage::cotask_free(kf);
+            if (hit) return TRUE;
+        }
+    }
+    return FALSE;
+}
+static WINAPI HRESULT tt_ws_GetSelectionStateFromItemArray(tt_windows_storage::IShellItemArray_ws *psia, DWORD *pdwState)
+{
+    if (!pdwState || !tt_mem_writable(pdwState, sizeof(*pdwState))) return E_POINTER;
+    *pdwState = 0;
+    if (!psia || !tt_mem_readable(psia, sizeof(void *))) return E_INVALIDARG;
+    DWORD count = 0;
+    HRESULT hr = psia->GetCount(&count);
+    if (FAILED(hr)) return hr;
+    *pdwState = (count == 0) ? 0u : (count == 1 ? 1u : 2u);
+    return S_OK;
+}
+static WINAPI HRESULT tt_ws_DetermineFolderDestinationParentAppID(tt::IUnknown *pItem, WCHAR **ppszAppID)
+{
+    if (!ppszAppID || !tt_mem_writable(ppszAppID, sizeof(*ppszAppID))) return E_POINTER;
+    *ppszAppID = nullptr;
+    if (!pItem || !tt_mem_readable(pItem, sizeof(void *))) return E_INVALIDARG;
+    return tt_windows_storage::hr_from_win32(ERROR_NOT_FOUND);
+}
+static WINAPI HRESULT tt_ws_STORAGE_MakeDestinationItem(tt::IUnknown *pItem, tt::IUnknown *pStore, const WCHAR *pszAppID, const GUID *riid, void **ppv)
+{
+    (void)pStore;
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
+    *ppv = nullptr;
+    if (!pItem || !tt_mem_readable(pItem, sizeof(void *))) return E_INVALIDARG;
+    if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG;
+    if (pszAppID) {
+        std::u16string app;
+        if (!tt_windows_storage::read_wstr(pszAppID, app, 1024)) return E_INVALIDARG;
+    }
+    return pItem->QueryInterface(*riid, ppv);
+}
+
+/* ------------------------------------------------------------------ Group G: Associations, Verbs & Registry Commands (11) */
+
+static WINAPI BOOL tt_ws_AssocShouldProcessUseAppToAppLaunching(DWORD dwFlags)
+{
+    UINT32 len = 0;
+    auto get_pkg = (LONG (WINAPI *)(UINT32 *, WCHAR *))tt_builtin_lookup("kernel32", "GetCurrentPackageFullName");
+    if (get_pkg && get_pkg(&len, nullptr) == 122 /* ERROR_INSUFFICIENT_BUFFER */) return (dwFlags & 1u) != 0;
+    return FALSE;
+}
+static WINAPI HRESULT tt_ws_GetUserChoiceForUrl(const WCHAR *pszScheme, WCHAR **ppszProgId)
+{
+    if (!ppszProgId || !tt_mem_writable(ppszProgId, sizeof(*ppszProgId))) return E_POINTER;
+    *ppszProgId = nullptr;
+    std::u16string scheme;
+    if (!tt_windows_storage::read_wstr(pszScheme, scheme, 256) || scheme.empty()) return E_INVALIDARG;
+    std::u16string sub = u"Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\" + scheme + u"\\UserChoice";
+    WCHAR buf[256] = {};
+    DWORD cb = sizeof(buf), type = 0;
+    auto reg_gv = (LONG (WINAPI *)(HKEY_ws, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *))tt_builtin_lookup("advapi32", "RegGetValueW");
+    if (reg_gv && reg_gv((HKEY_ws)(uintptr_t)0x80000001u /* HKCU */, (const WCHAR *)sub.c_str(),
+                         (const WCHAR *)u"ProgId", 2 /* RRF_RT_REG_SZ */, &type, buf, &cb) == 0 && buf[0]) {
+        *ppszProgId = tt_windows_storage::cotask_dup((const char16_t *)buf);
+        return *ppszProgId ? S_OK : E_OUTOFMEMORY;
+    }
+    return tt_windows_storage::hr_from_win32(2 /* ERROR_FILE_NOT_FOUND */);
+}
+static WINAPI HRESULT tt_ws_SHCreateAssocHandler(DWORD dwFlags, const WCHAR *pszExt, const WCHAR *pszApp, void **ppHandler)
+{
+    (void)dwFlags;
+    if (!ppHandler || !tt_mem_writable(ppHandler, sizeof(*ppHandler))) return E_POINTER;
+    *ppHandler = nullptr;
+    std::u16string ext, app;
+    if (!tt_windows_storage::read_wstr(pszExt, ext, 256) || ext.empty()) return E_INVALIDARG;
+    if (!tt_windows_storage::read_wstr(pszApp, app, 1024) || app.empty()) return E_INVALIDARG;
+    return tt_windows_storage::hr_from_win32(2 /* ERROR_FILE_NOT_FOUND */);
+}
+static WINAPI HRESULT tt_ws_GetCommandProviderForFolderType(const GUID *pftid, const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
+    *ppv = nullptr;
+    if (!pftid || !tt_mem_readable(pftid, sizeof(*pftid))) return E_INVALIDARG;
+    if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG;
+    return tt_windows_storage::ws_cocreate(tt_windows_storage::CLSID_EnumerableObjectCollection_, nullptr, riid, ppv);
+}
+static WINAPI HRESULT tt_ws_GetRegDataDrivenCommand(HKEY_ws hkey, const WCHAR *pszVerb, const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
+    *ppv = nullptr;
+    if (!hkey || !riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG;
+    std::u16string verb;
+    if (!tt_windows_storage::read_wstr(pszVerb, verb, 256) || verb.empty()) return E_INVALIDARG;
+    return tt_windows_storage::hr_from_win32(2 /* ERROR_FILE_NOT_FOUND */);
+}
+static WINAPI HRESULT tt_ws_GetRegDataDrivenCommandWithAssociation(tt::IUnknown *pAssoc, const WCHAR *pszVerb, const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
+    *ppv = nullptr;
+    if (!pAssoc || !tt_mem_readable(pAssoc, sizeof(void *))) return E_INVALIDARG;
+    if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG;
+    std::u16string verb;
+    if (!tt_windows_storage::read_wstr(pszVerb, verb, 256) || verb.empty()) return E_INVALIDARG;
+    return tt_windows_storage::hr_from_win32(2 /* ERROR_FILE_NOT_FOUND */);
+}
+static WINAPI HRESULT tt_ws_RegistryVerbs_GetHandlerMultiSelectModel(HKEY_ws hkey, const WCHAR *pszVerb, DWORD *pModel)
+{
+    if (!pModel || !tt_mem_writable(pModel, sizeof(*pModel))) return E_POINTER;
+    *pModel = 1; /* Player */
+    if (!hkey) return E_INVALIDARG;
+    std::u16string sub;
+    if (pszVerb && !tt_windows_storage::read_wstr(pszVerb, sub, 256)) return E_INVALIDARG;
+    WCHAR val[64] = {};
+    DWORD cb = sizeof(val), type = 0;
+    auto reg_gv = (LONG (WINAPI *)(HKEY_ws, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *))tt_builtin_lookup("advapi32", "RegGetValueW");
+    if (reg_gv && reg_gv(hkey, sub.empty() ? nullptr : (const WCHAR *)sub.c_str(),
+                         (const WCHAR *)u"MultiSelectModel", 2 /* RRF_RT_REG_SZ */, &type, val, &cb) == 0 && val[0]) {
+        std::u16string lo = tt_windows_storage::lower_u16((const char16_t *)val);
+        if (lo == u"single") *pModel = 0;
+        else if (lo == u"player") *pModel = 1;
+        else if (lo == u"document") *pModel = 2;
+    }
+    return S_OK;
+}
+static WINAPI void tt_ws_StateRepoVerbsCache_Destroy(void *pCache)
+{
+    if (pCache && tt_mem_writable(pCache, sizeof(void *))) *(void **)pCache = nullptr;
+}
+static WINAPI HRESULT tt_ws_StateRepoVerbsCache_GetContextMenuVerbs(void *pCache, const WCHAR *pszExt, DWORD dwFlags, void **pVerbs, UINT *pcVerbs)
+{
+    (void)pCache; (void)dwFlags;
+    if (pVerbs && tt_mem_writable(pVerbs, sizeof(*pVerbs))) *pVerbs = nullptr;
+    if (!pcVerbs || !tt_mem_writable(pcVerbs, sizeof(*pcVerbs))) return E_POINTER;
+    *pcVerbs = 0;
+    if (pszExt) {
+        std::u16string ext;
+        if (!tt_windows_storage::read_wstr(pszExt, ext, 256)) return E_INVALIDARG;
+    }
+    return S_OK;
+}
+static WINAPI HRESULT tt_ws_StateRepoVerbsCache_RebuildCacheAsync(void *pCache)
+{
+    (void)pCache;
+    tt_windows_storage::g_verbs_cache_gen.fetch_add(1, std::memory_order_relaxed);
+    return S_OK;
+}
+static WINAPI BOOL tt_ws_IsNameListedUnderKey(const WCHAR *pszName, HKEY_ws hkey)
+{
+    std::u16string name;
+    if (!hkey || !tt_windows_storage::read_wstr(pszName, name, 256) || name.empty()) return FALSE;
+    auto reg_gv = (LONG (WINAPI *)(HKEY_ws, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *))tt_builtin_lookup("advapi32", "RegGetValueW");
+    DWORD cb = 0;
+    if (reg_gv && reg_gv(hkey, nullptr, (const WCHAR *)name.c_str(), 0xFFFF /* RRF_RT_ANY */, nullptr, nullptr, &cb) == 0)
+        return TRUE;
+    auto reg_open = (LONG (WINAPI *)(HKEY_ws, const WCHAR *, DWORD, DWORD, HKEY_ws *))tt_builtin_lookup("advapi32", "RegOpenKeyExW");
+    auto reg_close = (LONG (WINAPI *)(HKEY_ws))tt_builtin_lookup("advapi32", "RegCloseKey");
+    HKEY_ws sub = nullptr;
+    if (reg_open && reg_open(hkey, (const WCHAR *)name.c_str(), 0, 0x20019 /* KEY_READ */, &sub) == 0 && sub) {
+        if (reg_close) reg_close(sub);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+/* ------------------------------------------------------------------ Group H: Change Notifications, Recent Docs, Libraries, Links & Misc (22) */
+
+static WINAPI HRESULT tt_ws_RegisterChangeNotifications(HWND hwnd, DWORD dwFlags, const void *pidl, DWORD *pCookie)
+{
+    (void)hwnd; (void)dwFlags;
+    if (!pCookie || !tt_mem_writable(pCookie, sizeof(*pCookie))) return E_POINTER;
+    *pCookie = 0;
+    if (pidl && !tt_mem_readable(pidl, sizeof(WORD))) return E_INVALIDARG;
+    DWORD cookie = tt_windows_storage::g_next_change_cookie.fetch_add(1, std::memory_order_relaxed);
+    if (cookie == 0) cookie = tt_windows_storage::g_next_change_cookie.fetch_add(1, std::memory_order_relaxed);
+    tt::ScopedLock lk(tt_windows_storage::g_ws_state_mu);
+    tt_windows_storage::g_change_reg_cookies[cookie] = 0;
+    *pCookie = cookie;
+    return S_OK;
+}
+static WINAPI HRESULT tt_ws_UnregisterChangeNotifications(DWORD cookie)
+{
+    if (cookie == 0) return E_INVALIDARG;
+    tt::ScopedLock lk(tt_windows_storage::g_ws_state_mu);
+    auto it = tt_windows_storage::g_change_reg_cookies.find(cookie);
+    if (it == tt_windows_storage::g_change_reg_cookies.end()) return E_INVALIDARG;
+    tt_windows_storage::g_change_reg_cookies.erase(it);
+    return S_OK;
+}
+static WINAPI HRESULT tt_ws_SendNotificationsForLibraryItem(LONG wEventId, tt::IUnknown *pItem)
+{
+    if (!pItem || !tt_mem_readable(pItem, sizeof(void *))) return E_INVALIDARG;
+    void *pidl = nullptr;
+    if (SUCCEEDED(tt_ws_SHGetIDListFromObject(pItem, &pidl)) && pidl) {
+        tt_ws_SHChangeNotify(wEventId, 0 /* SHCNF_IDLIST */, pidl, nullptr);
+        tt_ws_ILFree(pidl);
+    }
+    return S_OK;
+}
+static WINAPI HRESULT tt_ws_DataAccessCaches_InvalidateForLibrary(const WCHAR *pszLibrary)
+{
+    if (pszLibrary) {
+        std::u16string lib;
+        if (!tt_windows_storage::read_wstr(pszLibrary, lib, 1024)) return E_INVALIDARG;
+    }
+    tt_windows_storage::g_library_cache_gen.fetch_add(1, std::memory_order_relaxed);
+    return S_OK;
+}
+static WINAPI BOOL tt_ws_IsLibraryCreatedByPolicy(const WCHAR *pszPath)
+{
+    std::u16string path;
+    if (!tt_windows_storage::read_wstr(pszPath, path) || path.empty()) return FALSE;
+    return FALSE;
+}
+static WINAPI BOOL tt_ws_IsLibraryPolicyEnabled(DWORD dwPolicy)
+{
+    DWORD val = 0, cb = sizeof(val), type = 0;
+    auto reg_gv = (LONG (WINAPI *)(HKEY_ws, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *))tt_builtin_lookup("advapi32", "RegGetValueW");
+    if (reg_gv && reg_gv((HKEY_ws)(uintptr_t)0x80000002u /* HKLM */,
+                         (const WCHAR *)u"Software\\Policies\\Microsoft\\Windows\\Explorer",
+                         (const WCHAR *)u"EnableLibraryPolicies", 0x10 /* RRF_RT_REG_DWORD */, &type, &val, &cb) == 0) {
+        return (val & (dwPolicy ? dwPolicy : 1u)) != 0;
+    }
+    return FALSE;
+}
+static WINAPI HRESULT tt_ws_CopyDefaultLibrariesFromGroupPolicy(DWORD dwFlags)
+{
+    return tt_ws_IsLibraryPolicyEnabled(dwFlags) ? S_OK : S_FALSE;
+}
+static WINAPI HRESULT tt_ws_STORAGE_AddItemToRecentDocs(tt::IUnknown *pItem, const WCHAR *pszAppId, DWORD dwFlags)
+{
+    (void)dwFlags;
+    if (!pItem || !tt_mem_readable(pItem, sizeof(void *))) return E_INVALIDARG;
+    if (pszAppId) {
+        std::u16string app;
+        if (!tt_windows_storage::read_wstr(pszAppId, app, 1024)) return E_INVALIDARG;
+    }
+    void *pidl = nullptr;
+    if (SUCCEEDED(tt_ws_SHGetIDListFromObject(pItem, &pidl)) && pidl) {
+        tt_ws_STORAGE_SHAddToRecentDocs(1 /* SHARD_PIDL */, pidl);
+        tt_ws_ILFree(pidl);
+    }
+    return S_OK;
+}
+static WINAPI HRESULT tt_ws_STORAGE_SHAddToRecentDocsEx(UINT uFlags, const void *pv, const WCHAR *pszAppId, DWORD dwFlags)
+{
+    (void)dwFlags;
+    if (pszAppId) {
+        std::u16string app;
+        if (!tt_windows_storage::read_wstr(pszAppId, app, 1024)) return E_INVALIDARG;
+    }
+    tt_ws_STORAGE_SHAddToRecentDocs(uFlags, pv);
+    return S_OK;
+}
+static WINAPI HRESULT tt_ws_STORAGE_AddNewFolderToFrequentPlaces(tt_windows_storage::IShellItem_ws *pItem, DWORD dwFlags)
+{
+    (void)dwFlags;
+    if (!pItem || !tt_mem_readable(pItem, sizeof(void *))) return E_INVALIDARG;
+    WCHAR *pszPath = nullptr;
+    HRESULT hr = pItem->GetDisplayName(0x80058000u /* SIGDN_FILESYSPATH */, &pszPath);
+    if (SUCCEEDED(hr) && pszPath) {
+        tt::ScopedLock lk(tt_windows_storage::g_ws_state_mu);
+        if (tt_windows_storage::g_frequent_places.size() < 256)
+            tt_windows_storage::g_frequent_places.emplace_back((const char16_t *)pszPath);
+        tt_windows_storage::cotask_free(pszPath);
+    }
+    return S_OK;
+}
+static WINAPI HRESULT tt_ws_STORAGE_ClearDestinationsForAllApps(DWORD dwFlags)
+{
+    (void)dwFlags;
+    tt::ScopedLock lk(tt_windows_storage::g_ws_state_mu);
+    tt_windows_storage::g_frequent_places.clear();
+    return S_OK;
+}
+static WINAPI HRESULT tt_ws__CleanRecentDocs(DWORD dwFlags)
+{
+    tt_ws_STORAGE_SHAddToRecentDocs(0, nullptr);
+    return tt_ws_STORAGE_ClearDestinationsForAllApps(dwFlags);
+}
+static WINAPI HRESULT tt_ws_CTaskAddDoc_Create(tt_windows_storage::IShellItem_ws *pItem, const WCHAR *pszAppId, const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
+    *ppv = nullptr;
+    if (!pItem || !tt_mem_readable(pItem, sizeof(void *))) return E_INVALIDARG;
+    if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG;
+    if (pszAppId) {
+        std::u16string app;
+        if (!tt_windows_storage::read_wstr(pszAppId, app, 1024)) return E_INVALIDARG;
+    }
+    std::u16string path;
+    WCHAR *pszPath = nullptr;
+    if (SUCCEEDED(pItem->GetDisplayName(0x80058000u /* SIGDN_FILESYSPATH */, &pszPath)) && pszPath) {
+        path.assign((const char16_t *)pszPath);
+        tt_windows_storage::cotask_free(pszPath);
+    }
+    auto *task = new (std::nothrow) tt_windows_storage::TaskAddDocObj(std::move(path));
+    if (!task) return E_OUTOFMEMORY;
+    HRESULT hr = task->QueryInterface(*riid, ppv);
+    task->Release();
+    return hr;
+}
+static WINAPI HRESULT tt_ws_SerializeLinkToText(tt::IUnknown *pLink, WCHAR **ppszText)
+{
+    if (!ppszText || !tt_mem_writable(ppszText, sizeof(*ppszText))) return E_POINTER;
+    *ppszText = nullptr;
+    if (!pLink || !tt_mem_readable(pLink, sizeof(void *))) return E_INVALIDARG;
+    tt_windows_storage::IShellLinkW_ws *sl = nullptr;
+    HRESULT hr = pLink->QueryInterface(tt_windows_storage::IID_IShellLinkW_, (void **)&sl);
+    if (FAILED(hr) || !sl) return FAILED(hr) ? hr : E_NOINTERFACE;
+    WCHAR path[1024] = {}, args[1024] = {};
+    sl->GetPath(path, 1024, nullptr, 0);
+    sl->GetArguments(args, 1024);
+    sl->Release();
+    std::u16string serialized = u"LNK1|";
+    serialized += (const char16_t *)path;
+    if (args[0]) { serialized.push_back(u'|'); serialized += (const char16_t *)args; }
+    *ppszText = tt_windows_storage::cotask_dup(serialized);
+    return *ppszText ? S_OK : E_OUTOFMEMORY;
+}
+static WINAPI HRESULT tt_ws_DeserializeTextToLink(const WCHAR *pszText, const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
+    *ppv = nullptr;
+    std::u16string txt;
+    if (!tt_windows_storage::read_wstr(pszText, txt) || txt.empty()) return E_INVALIDARG;
+    if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG;
+    tt_windows_storage::IShellLinkW_ws *sl = nullptr;
+    HRESULT hr = tt_windows_storage::ws_cocreate(tt_windows_storage::CLSID_ShellLink_, nullptr, &tt_windows_storage::IID_IShellLinkW_, (void **)&sl);
+    if (FAILED(hr) || !sl) return FAILED(hr) ? hr : E_FAIL;
+    std::u16string path = txt, args;
+    if (txt.rfind(u"LNK1|", 0) == 0) {
+        std::u16string rest = txt.substr(5);
+        size_t sep = rest.find(u'|');
+        if (sep != std::u16string::npos) {
+            path = rest.substr(0, sep);
+            args = rest.substr(sep + 1);
+        } else {
+            path = rest;
+        }
+    }
+    if (!path.empty()) sl->SetPath((const WCHAR *)path.c_str());
+    if (!args.empty()) sl->SetArguments((const WCHAR *)args.c_str());
+    hr = sl->QueryInterface(*riid, ppv);
+    sl->Release();
+    return hr;
+}
+static WINAPI HRESULT tt_ws_ApplyProviderSettings(const void *pSettings, DWORD cbSettings)
+{
+    if (!pSettings || cbSettings == 0 || cbSettings > 1024u * 1024u || !tt_mem_readable(pSettings, cbSettings))
+        return E_INVALIDARG;
+    std::vector<BYTE> copy(cbSettings);
+    memcpy(copy.data(), pSettings, cbSettings);
+    tt::ScopedLock lk(tt_windows_storage::g_ws_state_mu);
+    tt_windows_storage::g_provider_settings[0] = std::move(copy);
+    return S_OK;
+}
+static WINAPI HRESULT tt_ws_GatherProviderSettings(DWORD dwFlags, void **ppSettings, DWORD *pcbSettings)
+{
+    if (!ppSettings || !tt_mem_writable(ppSettings, sizeof(*ppSettings))) return E_POINTER;
+    *ppSettings = nullptr;
+    if (pcbSettings) {
+        if (!tt_mem_writable(pcbSettings, sizeof(*pcbSettings))) return E_POINTER;
+        *pcbSettings = 0;
+    }
+    std::vector<BYTE> data;
+    {
+        tt::ScopedLock lk(tt_windows_storage::g_ws_state_mu);
+        auto it = tt_windows_storage::g_provider_settings.find(dwFlags);
+        if (it == tt_windows_storage::g_provider_settings.end())
+            return tt_windows_storage::hr_from_win32(ERROR_NOT_FOUND);
+        data = it->second;
+    }
+    auto alloc = (void *(WINAPI *)(SIZE_T))tt_builtin_lookup("ole32", "CoTaskMemAlloc");
+    if (!alloc) return E_FAIL;
+    void *buf = alloc(data.size());
+    if (!buf) return E_OUTOFMEMORY;
+    memcpy(buf, data.data(), data.size());
+    *ppSettings = buf;
+    if (pcbSettings) *pcbSettings = (DWORD)data.size();
+    return S_OK;
+}
+static WINAPI HRESULT tt_ws_CPrivateProfileCache_Save(const WCHAR *pszFile)
+{
+    std::u16string file;
+    if (pszFile && !tt_windows_storage::read_wstr(pszFile, file)) return E_INVALIDARG;
+    auto wp = (BOOL (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *))tt_builtin_lookup("kernel32", "WritePrivateProfileStringW");
+    if (wp && !file.empty()) wp(nullptr, nullptr, nullptr, (const WCHAR *)file.c_str());
+    return S_OK;
+}
+static WINAPI HRESULT tt_ws_GetFileUndoText(DWORD dwOp, WCHAR *pszBuf, UINT cchBuf)
+{
+    if (!pszBuf || cchBuf == 0 || !tt_mem_writable(pszBuf, cchBuf * sizeof(WCHAR))) return E_POINTER;
+    const char16_t *label = u"Undo";
+    switch (dwOp) {
+    case 1: label = u"Move"; break;
+    case 2: label = u"Copy"; break;
+    case 3: label = u"Delete"; break;
+    case 4: label = u"Rename"; break;
+    default: break;
+    }
+    size_t len = 0;
+    while (label[len]) len++;
+    if (len + 1 > cchBuf) return tt_windows_storage::hr_from_win32(ERROR_INSUFFICIENT_BUFFER);
+    memcpy(pszBuf, label, (len + 1) * sizeof(WCHAR));
+    return S_OK;
+}
+static WINAPI HRESULT tt_ws_STORAGE_SHConfirmOperation(HWND hwnd, DWORD dwOp, const WCHAR *pszSrc, const WCHAR *pszDst, BOOL *pfConfirmed)
+{
+    (void)hwnd; (void)dwOp;
+    if (!pfConfirmed || !tt_mem_writable(pfConfirmed, sizeof(*pfConfirmed))) return E_POINTER;
+    *pfConfirmed = FALSE;
+    std::u16string src;
+    if (!tt_windows_storage::read_wstr(pszSrc, src) || src.empty()) return E_INVALIDARG;
+    if (pszDst) {
+        std::u16string dst;
+        if (!tt_windows_storage::read_wstr(pszDst, dst)) return E_INVALIDARG;
+    }
+    *pfConfirmed = TRUE;
+    return S_OK;
+}
+static WINAPI int tt_ws_SHSysErrorMessageBox(HWND hwnd, const WCHAR *pszTitle, UINT idTemplate, DWORD dwErr, const WCHAR *pszArg, UINT uType)
+{
+    (void)hwnd; (void)idTemplate; (void)uType;
+    if (pszTitle) {
+        std::u16string t;
+        if (!tt_windows_storage::read_wstr(pszTitle, t, 1024)) return 0;
+    }
+    if (pszArg) {
+        std::u16string a;
+        if (!tt_windows_storage::read_wstr(pszArg, a, 1024)) return 0;
+    }
+    WCHAR msg[256] = {};
+    auto fm = (DWORD (WINAPI *)(DWORD, const void *, DWORD, DWORD, WCHAR *, DWORD, void *))tt_builtin_lookup("kernel32", "FormatMessageW");
+    if (fm) fm(0x1000u /* FORMAT_MESSAGE_FROM_SYSTEM */ | 0x200u /* IGNORE_INSERTS */, nullptr, dwErr, 0, msg, 256, nullptr);
+    return 1 /* IDOK */;
+}
+static WINAPI HRESULT tt_ws__PredictReasonableImpact(const void *pOps, UINT cOps, DWORD *pdwImpact)
+{
+    if (!pdwImpact || !tt_mem_writable(pdwImpact, sizeof(*pdwImpact))) return E_POINTER;
+    *pdwImpact = 0;
+    if (cOps > 0 && (!pOps || !tt_mem_readable(pOps, sizeof(void *)))) return E_INVALIDARG;
+    *pdwImpact = (cOps == 0) ? 0u : (cOps <= 10 ? 1u : (cOps <= 100 ? 2u : 3u));
+    return S_OK;
+}
+
 TT_EXPORTS("windows.storage", windows_storage,
     { "DllMain",                                   (void *)tt_ws_DllMain },
     { "DllCanUnloadNow",                           (void *)tt_ws_DllCanUnloadNow },
@@ -1572,4 +3495,159 @@ TT_EXPORTS("windows.storage", windows_storage,
     { "STORAGE_SHGetDesktopFolderWorker",          (void *)tt_ws_SHGetDesktopFolder },
     { "STORAGE_SHOpenFolderAndSelectItems",        (void *)tt_ws_SHOpenFolderAndSelectItems },
     { "STORAGE_SHPathPrepareForWriteA",            (void *)tt_ws_STORAGE_SHPathPrepareForWriteA },
-    { "STORAGE_SHPathPrepareForWriteW",            (void *)tt_ws_STORAGE_SHPathPrepareForWriteW })
+    { "STORAGE_SHPathPrepareForWriteW",            (void *)tt_ws_STORAGE_SHPathPrepareForWriteW },
+    /* Group A: Canonical shell32 forwards & thread/file-op helpers */
+    { "AssocCreateForClasses",                     (void *)tt_ws_AssocCreateForClasses },
+    { "AssocGetDetailsOfPropKey",                  (void *)tt_ws_AssocGetDetailsOfPropKey },
+    { "SHChangeNotifyRegisterThread",              (void *)tt_ws_SHChangeNotifyRegisterThread },
+    { "SHCreateDefaultExtractIcon",                (void *)tt_ws_SHCreateDefaultExtractIcon },
+    { "SHGetTemporaryPropertyForItem",             (void *)tt_ws_SHGetTemporaryPropertyForItem },
+    { "SHResolveLibrary",                          (void *)tt_ws_SHResolveLibrary },
+    { "SHSetFolderPathA",                          (void *)tt_ws_SHSetFolderPathA },
+    { "SHSetFolderPathW",                          (void *)tt_ws_SHSetFolderPathW },
+    { "SHSetKnownFolderPath",                      (void *)tt_ws_SHSetKnownFolderPath },
+    { "SHCoCreateInstanceWorker",                  (void *)tt_ws_SHCoCreateInstanceWorker },
+    { "SHFileOperationWithAdditionalFlags",        (void *)tt_ws_SHFileOperationWithAdditionalFlags },
+    /* Group B: Global_WindowsStorage_* shared state accessors */
+    { "Global_WindowsStorage_MaxIcons",                             (void *)tt_ws_Global_WindowsStorage_MaxIcons },
+    { "Global_WindowsStorage_Untyped_FileClassSRWLock",             (void *)tt_ws_Global_WindowsStorage_Untyped_FileClassSRWLock },
+    { "Global_WindowsStorage_Untyped_MountPoint",                   (void *)tt_ws_Global_WindowsStorage_Untyped_MountPoint },
+    { "Global_WindowsStorage_Untyped_pFileClassCacheTable",         (void *)tt_ws_Global_WindowsStorage_Untyped_pFileClassCacheTable },
+    { "Global_WindowsStorage_Untyped_pFileHanderMap",               (void *)tt_ws_Global_WindowsStorage_Untyped_pFileHanderMap },
+    { "Global_WindowsStorage_Untyped_rgshil",                       (void *)tt_ws_Global_WindowsStorage_Untyped_rgshil },
+    { "Global_WindowsStorage_afNotRedirected",                      (void *)tt_ws_Global_WindowsStorage_afNotRedirected },
+    { "Global_WindowsStorage_ccIcon",                               (void *)tt_ws_Global_WindowsStorage_ccIcon },
+    { "Global_WindowsStorage_csIconCache",                          (void *)tt_ws_Global_WindowsStorage_csIconCache },
+    { "Global_WindowsStorage_csSCN",                                (void *)tt_ws_Global_WindowsStorage_csSCN },
+    { "Global_WindowsStorage_dwThreadBindCtx",                      (void *)tt_ws_Global_WindowsStorage_dwThreadBindCtx },
+    { "Global_WindowsStorage_dwThreadInitializing",                 (void *)tt_ws_Global_WindowsStorage_dwThreadInitializing },
+    { "Global_WindowsStorage_esServerMode",                         (void *)tt_ws_Global_WindowsStorage_esServerMode },
+    { "Global_WindowsStorage_fEndInitialized",                      (void *)tt_ws_Global_WindowsStorage_fEndInitialized },
+    { "Global_WindowsStorage_fIconCacheHasBeenSuccessfullyCreated", (void *)tt_ws_Global_WindowsStorage_fIconCacheHasBeenSuccessfullyCreated },
+    { "Global_WindowsStorage_fIconCacheIsValid",                    (void *)tt_ws_Global_WindowsStorage_fIconCacheIsValid },
+    { "Global_WindowsStorage_fNeedsInitBroadcast",                  (void *)tt_ws_Global_WindowsStorage_fNeedsInitBroadcast },
+    { "Global_WindowsStorage_hwndSCN",                              (void *)tt_ws_Global_WindowsStorage_hwndSCN },
+    { "Global_WindowsStorage_iLastSysIcon",                         (void *)tt_ws_Global_WindowsStorage_iLastSysIcon },
+    { "Global_WindowsStorage_iLastSystemColorDepth",                (void *)tt_ws_Global_WindowsStorage_iLastSystemColorDepth },
+    { "Global_WindowsStorage_iUseLinkPrefix",                       (void *)tt_ws_Global_WindowsStorage_iUseLinkPrefix },
+    { "Global_WindowsStorage_lProcessClassCount",                   (void *)tt_ws_Global_WindowsStorage_lProcessClassCount },
+    { "Global_WindowsStorage_lrFlags",                              (void *)tt_ws_Global_WindowsStorage_lrFlags },
+    { "Global_WindowsStorage_nImageManagerVersion",                 (void *)tt_ws_Global_WindowsStorage_nImageManagerVersion },
+    { "Global_WindowsStorage_tlsChangeClientProxy",                 (void *)tt_ws_Global_WindowsStorage_tlsChangeClientProxy },
+    { "Global_WindowsStorage_tlsIconCache",                         (void *)tt_ws_Global_WindowsStorage_tlsIconCache },
+    { "Global_WindowsStorage_tlsThreadFlags",                       (void *)tt_ws_Global_WindowsStorage_tlsThreadFlags },
+    { "Global_WindowsStorage_ulNextID",                             (void *)tt_ws_Global_WindowsStorage_ulNextID },
+    /* Group C: COM Class / Folder / ItemArray / Collection creation */
+    { "CShellItem_CreateInstance",                                  (void *)tt_ws_CShellItem_CreateInstance },
+    { "CCachedShellItem_CreateInstance",                            (void *)tt_ws_CCachedShellItem_CreateInstance },
+    { "CDesktopFolder_CreateInstanceWithBindContext",               (void *)tt_ws_CDesktopFolder_CreateInstanceWithBindContext },
+    { "CFSFolder_CreateFolder",                                     (void *)tt_ws_CFSFolder_CreateFolder },
+    { "CRegFolder_CreateInstance",                                  (void *)tt_ws_CRegFolder_CreateInstance },
+    { "CRegFolder_CreateAndInit",                                   (void *)tt_ws_CRegFolder_CreateAndInit },
+    { "CShellItemArray_CreateInstance",                             (void *)tt_ws_CShellItemArray_CreateInstance },
+    { "CShellItemArrayAsCollection_CreateInstance",                 (void *)tt_ws_CShellItemArrayAsCollection_CreateInstance },
+    { "CShellItemArrayAsVirtualizedObjectArray_CreateInstance",     (void *)tt_ws_CShellItemArrayAsVirtualizedObjectArray_CreateInstance },
+    { "CShellItemArrayWithCommonParent_CreateInstance",             (void *)tt_ws_CShellItemArrayWithCommonParent_CreateInstance },
+    { "CCollectionFactory_CreateInstance",                          (void *)tt_ws_CCollectionFactory_CreateInstance },
+    { "CFreeThreadedItemContainer_CreateInstance",                  (void *)tt_ws_CFreeThreadedItemContainer_CreateInstance },
+    { "CFileOperationRecorder_CreateInstance",                      (void *)tt_ws_CFileOperationRecorder_CreateInstance },
+    { "CMruLongList_CreateInstance",                                (void *)tt_ws_CMruLongList_CreateInstance },
+    { "CViewSettings_CreateInstance",                               (void *)tt_ws_CViewSettings_CreateInstance },
+    { "STORAGE_CEnumFiles_CreateInstance",                          (void *)tt_ws_STORAGE_CEnumFiles_CreateInstance },
+    { "STORAGE_CStatusProvider_CreateInstance",                     (void *)tt_ws_STORAGE_CStatusProvider_CreateInstance },
+    { "CreateItemArrayFromItemStore",                               (void *)tt_ws_CreateItemArrayFromItemStore },
+    { "CreateItemArrayFromObjectArray",                             (void *)tt_ws_CreateItemArrayFromObjectArray },
+    { "SHCreateShellItemArrayWithFolderParent",                     (void *)tt_ws_SHCreateShellItemArrayWithFolderParent },
+    { "EnumShellItemsFromEnumFullIdList",                           (void *)tt_ws_EnumShellItemsFromEnumFullIdList },
+    /* Group D: StorageItem, AccessList & Package/Broker helpers */
+    { "CreateStorageItemFromPath_FullTrustCaller",                  (void *)tt_ws_CreateStorageItemFromPath_FullTrustCaller },
+    { "CreateStorageItemFromPath_FullTrustCaller_ForPackage",       (void *)tt_ws_CreateStorageItemFromPath_FullTrustCaller_ForPackage },
+    { "CreateStorageItemFromPath_PartialTrustCaller",               (void *)tt_ws_CreateStorageItemFromPath_PartialTrustCaller },
+    { "STORAGE_CreateStorageItemFromPath_FullTrustCaller",          (void *)tt_ws_CreateStorageItemFromPath_FullTrustCaller },
+    { "STORAGE_CreateStorageItemFromPath_FullTrustCaller_ForPackage",(void *)tt_ws_CreateStorageItemFromPath_FullTrustCaller_ForPackage },
+    { "STORAGE_CreateStorageItemFromPath_PartialTrustCaller",       (void *)tt_ws_CreateStorageItemFromPath_PartialTrustCaller },
+    { "CreateStorageItemFromShellItem",                             (void *)tt_ws_CreateStorageItemFromShellItem },
+    { "CreateStorageItemFromShellItem_FullTrustCaller_ForPackage",  (void *)tt_ws_CreateStorageItemFromShellItem_FullTrustCaller_ForPackage },
+    { "STORAGE_CreateStorageItemFromShellItem_FullTrustCaller",     (void *)tt_ws_STORAGE_CreateStorageItemFromShellItem_FullTrustCaller },
+    { "STORAGE_CreateStorageItemFromShellItem_FullTrustCaller_ForPackage", (void *)tt_ws_CreateStorageItemFromShellItem_FullTrustCaller_ForPackage },
+    { "STORAGE_CreateStorageItemFromShellItem_FullTrustCaller_ForPackage_WithProcessHandle", (void *)tt_ws_STORAGE_CreateStorageItemFromShellItem_FullTrustCaller_ForPackage_WithProcessHandle },
+    { "STORAGE_CreateStorageItemFromShellItem_FullTrustCaller_ForPackage_WithProcessHandleAndSecondaryStreamName", (void *)tt_ws_STORAGE_CreateStorageItemFromShellItem_FullTrustCaller_ForPackage_WithProcessHandleAndSecondaryStreamName },
+    { "STORAGE_CreateStorageItemFromShellItem_FullTrustCaller_UseImplicitFlagsAndPackage", (void *)tt_ws_STORAGE_CreateStorageItemFromShellItem_FullTrustCaller_UseImplicitFlagsAndPackage },
+    { "STORAGE_GetShellItemFromStorageItem",                        (void *)tt_ws_STORAGE_GetShellItemFromStorageItem },
+    { "CStorageItem_GetValidatedStorageItemObject",                 (void *)tt_ws_CStorageItem_GetValidatedStorageItemObject },
+    { "STORAGE_CStorageItem_GetValidatedStorageItem",               (void *)tt_ws_CStorageItem_GetValidatedStorageItemObject },
+    { "STORAGE_CStorageItem_GetValidatedStorageItemObject",         (void *)tt_ws_CStorageItem_GetValidatedStorageItemObject },
+    { "GetSystemPersistedStorageItemList",                          (void *)tt_ws_GetSystemPersistedStorageItemList },
+    { "GetSystemPersistedStorageItemListForUser",                   (void *)tt_ws_GetSystemPersistedStorageItemListForUser },
+    { "STORAGE_GetSystemPersistedStorageItemList",                  (void *)tt_ws_GetSystemPersistedStorageItemList },
+    { "Storage_Internal_GetAccessListForPackage",                   (void *)tt_ws_Storage_Internal_GetAccessListForPackage },
+    { "BrokerAppSiloShellItemsForApplicationUserModelId",           (void *)tt_ws_BrokerAppSiloShellItemsForApplicationUserModelId },
+    { "BrokerAppSiloShellItemsForPackageFamilyName",                (void *)tt_ws_BrokerAppSiloShellItemsForPackageFamilyName },
+    { "GrantPathAccess_FullTrustCaller_ForPackage",                 (void *)tt_ws_GrantPathAccess_FullTrustCaller_ForPackage },
+    { "GrantWorkingDirectoryAccess_FullTrustCaller_ForPackage",     (void *)tt_ws_GrantWorkingDirectoryAccess_FullTrustCaller_ForPackage },
+    { "QueryStorageAccess_FullTrustCaller_ForPackage",              (void *)tt_ws_QueryStorageAccess_FullTrustCaller_ForPackage },
+    { "QueryStorageAccess_FullTrustCaller_ForToken",                (void *)tt_ws_QueryStorageAccess_FullTrustCaller_ForToken },
+    { "PathContainedByManifestedKnownFolder_FullTrustCaller_ForPackage", (void *)tt_ws_PathContainedByManifestedKnownFolder_FullTrustCaller_ForPackage },
+    /* Group E: Path, URI, File-Info, Known-Folder & Drive helpers */
+    { "GetFindDataFromFileInformationByHandle",                     (void *)tt_ws_GetFindDataFromFileInformationByHandle },
+    { "STORAGE_PathIsEqualOrSubFolderOfKnownFolders",               (void *)tt_ws_STORAGE_PathIsEqualOrSubFolderOfKnownFolders },
+    { "STORAGE_SHValidateMSUri",                                    (void *)tt_ws_STORAGE_SHValidateMSUri },
+    { "STORAGE_SHGetPathFromMsUri",                                 (void *)tt_ws_STORAGE_SHGetPathFromMsUri },
+    { "StorageItemHelpers_IsSupportedRemovablePath",                (void *)tt_ws_StorageItemHelpers_IsSupportedRemovablePath },
+    { "HideExtension",                                              (void *)tt_ws_HideExtension },
+    { "RebaseOnDriveLetter",                                        (void *)tt_ws_RebaseOnDriveLetter },
+    { "RebaseOnVolumeID",                                           (void *)tt_ws_RebaseOnVolumeID },
+    { "NeverProvidedByJunction",                                    (void *)tt_ws_NeverProvidedByJunction },
+    { "SHPrepareKnownFoldersCommon",                                (void *)tt_ws_SHPrepareKnownFoldersCommon },
+    { "SHPrepareKnownFoldersUser",                                  (void *)tt_ws_SHPrepareKnownFoldersUser },
+    { "CreateLocalizationDesktopIni",                               (void *)tt_ws_CreateLocalizationDesktopIni },
+    { "GetInfoForFileInUse",                                        (void *)tt_ws_GetInfoForFileInUse },
+    { "GetCachedFileUpdateInformation",                             (void *)tt_ws_GetCachedFileUpdateInformation },
+    { "CheckSmartScreenWithAltFile",                                (void *)tt_ws_CheckSmartScreenWithAltFile },
+    /* Group F: PropertyStore, SortColumnArray & Shell Metadata */
+    { "CreateStorageProviderPropertyStore",                         (void *)tt_ws_CreateStorageProviderPropertyStore },
+    { "CustomStatePropertyDescription_CreateWithItemPropertyStore", (void *)tt_ws_CustomStatePropertyDescription_CreateWithItemPropertyStore },
+    { "CustomStatePropertyDescription_CreateWithStateIdentifier",   (void *)tt_ws_CustomStatePropertyDescription_CreateWithStateIdentifier },
+    { "CreateSortColumnArray",                                      (void *)tt_ws_CreateSortColumnArray },
+    { "STORAGE_CreateSortColumnArrayFromListDesc",                  (void *)tt_ws_STORAGE_CreateSortColumnArrayFromListDesc },
+    { "STORAGE_FillResultWithNullForKeys",                          (void *)tt_ws_STORAGE_FillResultWithNullForKeys },
+    { "CFSFolder_AdjustForSlowColumn",                              (void *)tt_ws_CFSFolder_AdjustForSlowColumn },
+    { "CFSFolder_IsCommonItem",                                     (void *)tt_ws_CFSFolder_IsCommonItem },
+    { "GetSelectionStateFromItemArray",                             (void *)tt_ws_GetSelectionStateFromItemArray },
+    { "DetermineFolderDestinationParentAppID",                      (void *)tt_ws_DetermineFolderDestinationParentAppID },
+    { "STORAGE_MakeDestinationItem",                                (void *)tt_ws_STORAGE_MakeDestinationItem },
+    /* Group G: Associations, Verbs & Registry Commands */
+    { "AssocShouldProcessUseAppToAppLaunching",                     (void *)tt_ws_AssocShouldProcessUseAppToAppLaunching },
+    { "GetUserChoiceForUrl",                                        (void *)tt_ws_GetUserChoiceForUrl },
+    { "SHCreateAssocHandler",                                       (void *)tt_ws_SHCreateAssocHandler },
+    { "GetCommandProviderForFolderType",                            (void *)tt_ws_GetCommandProviderForFolderType },
+    { "GetRegDataDrivenCommand",                                    (void *)tt_ws_GetRegDataDrivenCommand },
+    { "GetRegDataDrivenCommandWithAssociation",                     (void *)tt_ws_GetRegDataDrivenCommandWithAssociation },
+    { "RegistryVerbs_GetHandlerMultiSelectModel",                   (void *)tt_ws_RegistryVerbs_GetHandlerMultiSelectModel },
+    { "StateRepoVerbsCache_Destroy",                                (void *)tt_ws_StateRepoVerbsCache_Destroy },
+    { "StateRepoVerbsCache_GetContextMenuVerbs",                    (void *)tt_ws_StateRepoVerbsCache_GetContextMenuVerbs },
+    { "StateRepoVerbsCache_RebuildCacheAsync",                      (void *)tt_ws_StateRepoVerbsCache_RebuildCacheAsync },
+    { "IsNameListedUnderKey",                                       (void *)tt_ws_IsNameListedUnderKey },
+    /* Group H: Change Notifications, Recent Docs, Libraries, Links & Misc */
+    { "RegisterChangeNotifications",                                (void *)tt_ws_RegisterChangeNotifications },
+    { "UnregisterChangeNotifications",                              (void *)tt_ws_UnregisterChangeNotifications },
+    { "SendNotificationsForLibraryItem",                            (void *)tt_ws_SendNotificationsForLibraryItem },
+    { "DataAccessCaches_InvalidateForLibrary",                      (void *)tt_ws_DataAccessCaches_InvalidateForLibrary },
+    { "IsLibraryCreatedByPolicy",                                   (void *)tt_ws_IsLibraryCreatedByPolicy },
+    { "IsLibraryPolicyEnabled",                                     (void *)tt_ws_IsLibraryPolicyEnabled },
+    { "CopyDefaultLibrariesFromGroupPolicy",                        (void *)tt_ws_CopyDefaultLibrariesFromGroupPolicy },
+    { "STORAGE_AddItemToRecentDocs",                                (void *)tt_ws_STORAGE_AddItemToRecentDocs },
+    { "STORAGE_SHAddToRecentDocsEx",                                (void *)tt_ws_STORAGE_SHAddToRecentDocsEx },
+    { "STORAGE_AddNewFolderToFrequentPlaces",                       (void *)tt_ws_STORAGE_AddNewFolderToFrequentPlaces },
+    { "STORAGE_ClearDestinationsForAllApps",                        (void *)tt_ws_STORAGE_ClearDestinationsForAllApps },
+    { "_CleanRecentDocs",                                           (void *)tt_ws__CleanRecentDocs },
+    { "CTaskAddDoc_Create",                                         (void *)tt_ws_CTaskAddDoc_Create },
+    { "SerializeLinkToText",                                        (void *)tt_ws_SerializeLinkToText },
+    { "DeserializeTextToLink",                                      (void *)tt_ws_DeserializeTextToLink },
+    { "ApplyProviderSettings",                                      (void *)tt_ws_ApplyProviderSettings },
+    { "GatherProviderSettings",                                     (void *)tt_ws_GatherProviderSettings },
+    { "CPrivateProfileCache_Save",                                  (void *)tt_ws_CPrivateProfileCache_Save },
+    { "GetFileUndoText",                                            (void *)tt_ws_GetFileUndoText },
+    { "STORAGE_SHConfirmOperation",                                 (void *)tt_ws_STORAGE_SHConfirmOperation },
+    { "SHSysErrorMessageBox",                                       (void *)tt_ws_SHSysErrorMessageBox },
+    { "_PredictReasonableImpact",                                   (void *)tt_ws__PredictReasonableImpact })
