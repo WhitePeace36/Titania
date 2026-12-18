@@ -3987,3 +3987,7 @@ src/crypto.cpp            ^(wave_1181_s97_setup_shell_ole_ac|bcrypt|wave_1153_an
 src/crypto_cng_sym.inc    ^(wave_1181_s97_setup_shell_ole_ac|bcrypt|wave_1153_anticheat_tls_wintrust_etw_scm)\b
 src/crypto_cng_asym.inc   ^(wave_1181_s97_setup_shell_ole_ac|bcrypt|wave_1153_anticheat_tls_wintrust_etw_scm)\b
 src/crypt_msg.cpp         ^wave_1181_s97_setup_shell_ole_ac\b
+# wave_1184: Win11 26100 sweep98 D5 msftedit (no RichListBox/ComboBoxWndProc, no REListBox20W) + windows.storage ordinals
+tests/wave_1184_s98_msftedit_win11.c ^wave_1184_s98_msftedit_win11\b
+src/richedit.cpp          ^(richedit|wave_1162_p2_winrt_storage_msftedit_qmgr|wave_1184_s98_msftedit_win11)\b
+src/ordinals.inc          ^(wave_861|export_parity|eat_sparse_p3_470|wave_1162_p2_winrt_storage_msftedit_qmgr|wave_1184_s98_msftedit_win11)\b

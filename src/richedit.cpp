@@ -47,8 +47,6 @@
 using namespace tt_ui;
 using namespace tt_re;
 
-extern WNDPROC tt_system_class_proc(const WCHAR *, int *, UINT *, int *);
-
 namespace {
 
 enum : UINT {
@@ -2724,35 +2722,8 @@ LRESULT WINAPI re50_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) { return re_proc_
 LRESULT WINAPI re10_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) { return re_proc_impl(h, m, wp, lp, 1); }
 
 /* each RichEdit class procedure in the image of the DLL that registers it */
-static LRESULT WINAPI re_listbox_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
-{
-    static WNDPROC lb = nullptr;
-    WNDPROC p = __atomic_load_n(&lb, __ATOMIC_ACQUIRE);
-    if (!p) {
-        int ex = 0, kind = 0; UINT st = 0;
-        p = ::tt_system_class_proc((const WCHAR *)u"ListBox", &ex, &st, &kind);
-        if (p) __atomic_store_n(&lb, p, __ATOMIC_RELEASE);
-    }
-    if (p) return p(h, m, wp, lp);
-    UI("user32", DefWindowProcW, LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM));
-    return DefWindowProcW_ ? DefWindowProcW_(h, m, wp, lp) : 0;
-}
-static LRESULT WINAPI re_combobox_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
-{
-    static WNDPROC cb = nullptr;
-    WNDPROC p = __atomic_load_n(&cb, __ATOMIC_ACQUIRE);
-    if (!p) {
-        int ex = 0, kind = 0; UINT st = 0;
-        p = ::tt_system_class_proc((const WCHAR *)u"ComboBox", &ex, &st, &kind);
-        if (p) __atomic_store_n(&cb, p, __ATOMIC_RELEASE);
-    }
-    if (p) return p(h, m, wp, lp);
-    UI("user32", DefWindowProcW, LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM));
-    return DefWindowProcW_ ? DefWindowProcW_(h, m, wp, lp) : 0;
-}
-
 TT_IMAGE_PROCS("riched20", wndproc_re20, (void *)re20_proc)
-TT_IMAGE_PROCS("msftedit", wndproc_re50, (void *)re50_proc, (void *)re_listbox_proc, (void *)re_combobox_proc)
+TT_IMAGE_PROCS("msftedit", wndproc_re50, (void *)re50_proc)
 TT_IMAGE_PROCS("riched32", wndproc_re10, (void *)re10_proc)
 void register_one(const char *name, wndproc_t proc, bool unicode)
 {
@@ -2787,8 +2758,6 @@ void tt_richedit_attach(const char *lname)
         register_one("RichEdit20A", re20_proc, false);
     } else if (!strcmp(lname, "msftedit") && !__atomic_exchange_n(&done_50, 1, __ATOMIC_ACQ_REL)) {
         register_one("RICHEDIT50W", re50_proc, true);
-        register_one("REListBox20W", re_listbox_proc, true);
-        register_one("REComboBox20W", re_combobox_proc, true);
     } else if (!strcmp(lname, "riched32") && !__atomic_exchange_n(&done_32, 1, __ATOMIC_ACQ_REL)) {
         register_one("RichEdit", re10_proc, false);
     }
@@ -2804,8 +2773,6 @@ WNDPROC tt_richedit_class_proc(const WCHAR *name, int *wnd_extra, UINT *style)
     };
     WNDPROC p = is("RichEdit20W") || is("RichEdit20A") ? (WNDPROC)re20_proc
               : is("RICHEDIT50W") ? (WNDPROC)re50_proc
-              : is("REListBox20W") ? (WNDPROC)re_listbox_proc
-              : is("REComboBox20W") ? (WNDPROC)re_combobox_proc
               : is("RichEdit") ? (WNDPROC)re10_proc : nullptr;
     if (p) { *wnd_extra = (int)sizeof(void *); *style = 0x8 | 0x3; }   /* only for its own classes: another lookup goes on with them */
     return p;
@@ -5443,8 +5410,6 @@ static WINAPI BOOL tt_REExtendedRegisterClass(void) { tt_richedit_attach("riched
 static WINAPI LRESULT tt_RichEditANSIWndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) { return re20_proc(h, m, wp, lp); }
 static WINAPI LRESULT tt_RichEdit10ANSIWndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) { return re10_proc(h, m, wp, lp); }
 static WINAPI LRESULT tt_RichEditWndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) { return re50_proc(h, m, wp, lp); }
-static WINAPI LRESULT tt_RichListBoxWndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) { return re_listbox_proc(h, m, wp, lp); }
-static WINAPI LRESULT tt_RichComboBoxWndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) { return re_combobox_proc(h, m, wp, lp); }
 static WINAPI LONG tt_DllGetVersion(DWORD *info)
 {
     if (!info || !tt_mem_writable(info, 20) || info[0] < 20) return (LONG)0x80070057;
@@ -5536,7 +5501,6 @@ TT_EXPORTS("riched20", riched20,
     { "IID_ITextHost2", (void *)&exp_IID_ITextHost2 })
 TT_EXPORTS("msftedit", msftedit,
     TT_X(CreateTextServices), TT_X(REExtendedRegisterClass), TT_X(RichEditANSIWndProc), TT_X(RichEditWndProc),
-    TT_X(RichListBoxWndProc), TT_X(RichComboBoxWndProc),
     TT_X(RichEdit10ANSIWndProc), TT_X(DllGetVersion),
     { "DllGetActivationFactory", (void *)tt_msftedit_DllGetActivationFactory },
     TT_X(ShutdownTextServices), TT_X(DisableOleinitCheck),

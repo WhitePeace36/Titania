@@ -344,7 +344,10 @@ static void test_allocator(void)
     CHECK(IMFVideoSampleAllocatorEx_AllocateSample(a, &s3) == S_OK && s3 == s1);
     IMFSample_Release(s3);
     WaitForSingleObject(nt.ev, 5000);
-    CHECK(IMFVideoSampleAllocatorCallback_SetCallback(cb, NULL) == S_OK && nt.ref == 1);
+    CHECK(IMFVideoSampleAllocatorCallback_SetCallback(cb, NULL) == S_OK);
+    /* the notifier thread drops its transient reference after Notify signals the event */
+    for (int i = 0; i < 5000 && InterlockedCompareExchange(&nt.ref, 0, 0) != 1; i++) Sleep(1);
+    CHECK(nt.ref == 1);
     IMFSample_Release(s2);
     Sleep(50);
     CHECK(nt.calls == 2);   /* no callback once it was removed */

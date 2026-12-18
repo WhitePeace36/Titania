@@ -2,9 +2,9 @@
  * Wave 1162: P2 WinRT / Storage / MsftEdit / QMGR export closure regression test (x64 & i386):
  *  1. windows.media.mediacontrol.dll (8 Create{Render,Capture}AudioStateMonitor* exports)
  *  2. windows.ui.dll (CreateControlInput, CreateControlInputEx + ICoreInputSourceBase / ICoreInputInterop)
- *  3. msftedit.dll (RichListBoxWndProc #14, RichComboBoxWndProc #15 + REListBox20W / REComboBox20W)
+ *  3. msftedit.dll (Win11 26100: no RichListBoxWndProc / RichComboBoxWndProc)
  *  4. qmgr.dll (ServiceMain, DllRegisterServer, DllUnregisterServer, DllCanUnloadNow, DllGetClassObject)
- *  5. windows.storage.dll (all 147 newly closed exports + 12 new ordinals + real runtime behavior & edge cases)
+ *  5. windows.storage.dll (all 147 newly closed exports + 6 ordinals + real runtime behavior & edge cases)
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -193,32 +193,9 @@ static void test_msftedit(void)
     CHECK(h != NULL, "LoadLibraryW(msftedit.dll) failed: %lu", GetLastError());
     if (!h) return;
 
-    WNDPROC pLB = (WNDPROC)(void *)GetProcAddress(h, "RichListBoxWndProc");
-    WNDPROC pCB = (WNDPROC)(void *)GetProcAddress(h, "RichComboBoxWndProc");
-    WNDPROC pLB_ord = (WNDPROC)(void *)GetProcAddress(h, MAKEINTRESOURCEA(14));
-    WNDPROC pCB_ord = (WNDPROC)(void *)GetProcAddress(h, MAKEINTRESOURCEA(15));
-    CHECK(pLB != NULL && pLB == pLB_ord, "RichListBoxWndProc missing or ordinal 14 mismatch");
-    CHECK(pCB != NULL && pCB == pCB_ord, "RichComboBoxWndProc missing or ordinal 15 mismatch");
-    if (pLB) CHECK(pLB(NULL, WM_NULL, 0, 0) == 0, "RichListBoxWndProc(NULL, WM_NULL) != 0");
-    if (pCB) CHECK(pCB(NULL, WM_NULL, 0, 0) == 0, "RichComboBoxWndProc(NULL, WM_NULL) != 0");
-
-    HWND hLB = CreateWindowExW(0, L"REListBox20W", L"", WS_POPUP, 0, 0, 120, 80, NULL, NULL, NULL, NULL);
-    CHECK(hLB != NULL, "CreateWindowExW(REListBox20W) failed: %lu", GetLastError());
-    if (hLB) {
-        LRESULT idx = SendMessageW(hLB, LB_ADDSTRING, 0, (LPARAM)L"ItemA");
-        LRESULT cnt = SendMessageW(hLB, LB_GETCOUNT, 0, 0);
-        CHECK(idx == 0 && cnt == 1, "REListBox20W LB_ADDSTRING/GETCOUNT failed: idx=%ld cnt=%ld", (long)idx, (long)cnt);
-        DestroyWindow(hLB);
-    }
-
-    HWND hCB = CreateWindowExW(0, L"REComboBox20W", L"", WS_POPUP | CBS_DROPDOWNLIST, 0, 0, 120, 80, NULL, NULL, NULL, NULL);
-    CHECK(hCB != NULL, "CreateWindowExW(REComboBox20W) failed: %lu", GetLastError());
-    if (hCB) {
-        LRESULT idx = SendMessageW(hCB, CB_ADDSTRING, 0, (LPARAM)L"Choice1");
-        LRESULT cnt = SendMessageW(hCB, CB_GETCOUNT, 0, 0);
-        CHECK(idx == 0 && cnt == 1, "REComboBox20W CB_ADDSTRING/GETCOUNT failed: idx=%ld cnt=%ld", (long)idx, (long)cnt);
-        DestroyWindow(hCB);
-    }
+    /* Win11 26100: no RichListBoxWndProc / RichComboBoxWndProc names, no REListBox20W class (wave_1184) */
+    CHECK(GetProcAddress(h, "RichListBoxWndProc") == NULL && GetProcAddress(h, "RichComboBoxWndProc") == NULL,
+          "msftedit exports RichListBoxWndProc / RichComboBoxWndProc");
     FreeLibrary(h);
 }
 
@@ -245,7 +222,7 @@ static void test_qmgr(void)
     FreeLibrary(h);
 }
 
-/* ---- 5. windows.storage (all 147 new exports + 12 ordinals + behavior) ---- */
+/* ---- 5. windows.storage (all 147 new exports + 6 ordinals + behavior) ---- */
 static const GUID IID_IStorageItem_t           = { 0x4207a996, 0xca2f, 0x42f7, { 0xbd,0xe8, 0x8b,0x10,0x45,0x7a,0x7f,0x30 } };
 static const GUID IID_IStorageItemAccessList_t = { 0x2caff6ad, 0xde90, 0x47f5, { 0xb2,0xc3, 0xdd,0x36,0xc9,0xfd,0xd4,0x53 } };
 static const GUID IID_ISortColumnArray_t       = { 0x6dfc60fb, 0xf2e9, 0x459b, { 0xbe,0xb5, 0x28,0x8f,0x1a,0x7c,0x7d,0x54 } };
@@ -352,15 +329,9 @@ static void test_windows_storage(void)
     for (int i = 0; i < n_all; i++)
         CHECK(GetProcAddress(h, all_147[i]) != NULL, "missing windows.storage export %s", all_147[i]);
 
-    /* 2. Verify all 12 newly added ordinal mappings match their named exports */
+    /* 2. ordinal mappings that match their named exports (Win11 26100: #5-8/#10/#11 do not, wave_1184) */
     static const struct { WORD ord; const char *name; } ords[] = {
-        { 5, "CreateStorageItemFromPath_FullTrustCaller" },
-        { 6, "CreateStorageItemFromPath_FullTrustCaller_ForPackage" },
-        { 7, "GatherProviderSettings" },
-        { 8, "GetUserChoiceForUrl" },
         { 9, "PathContainedByManifestedKnownFolder_FullTrustCaller_ForPackage" },
-        { 10, "RegisterChangeNotifications" },
-        { 11, "UnregisterChangeNotifications" },
         { 925, "CreateStorageItemFromShellItem_FullTrustCaller_ForPackage" },
         { 938, "GetCachedFileUpdateInformation" },
         { 942, "CreateStorageItemFromShellItem" },
