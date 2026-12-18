@@ -3970,3 +3970,20 @@ src/coremessaging.cpp     ^(eat_sparse_p3_470|wave_1159_p2_netapi_twin_cm_bt|wav
 src/bluetooth_bth.cpp     ^(wave_873|wave_1159_p2_netapi_twin_cm_bt|wave_1178_s97_netapi_bt_cm_twin)\b
 src/cryptui.cpp           ^(eat_sparse_p1_468|wave_1159_p2_netapi_twin_cm_bt|wave_1178_s97_netapi_bt_cm_twin)\b
 src/advpack.cpp           ^(p2_inst_440|wave_876|wave_1037_p1_media_install|wave_1178_s97_netapi_bt_cm_twin)\b
+# wave_1181: Win11 26100 sweep97 D1/D2/D5 parity (setupapi/shell32/ole32/usrmarshal/comctl32/dwmapi/apiset/ntdll/security/bcrypt/wintrust)
+tests/wave_1181_s97_setup_shell_ole_ac.c ^wave_1181_s97_setup_shell_ole_ac\b
+src/setupapi_inf.cpp      ^(wave_1181_s97_setup_shell_ole_ac|wave_1157_p1_shell_ole_exports)\b
+src/shell32_ui.cpp        ^(wave_1181_s97_setup_shell_ole_ac|wave_1157_p1_shell_ole_exports)\b
+src/shell32_fs.cpp        ^(wave_1181_s97_setup_shell_ole_ac|wave_1157_p1_shell_ole_exports)\b
+src/ole32_ext.cpp         ^(wave_1181_s97_setup_shell_ole_ac|wave_1157_p1_shell_ole_exports)\b
+src/usrmarshal.cpp        ^(wave_1181_s97_setup_shell_ole_ac|wave_1155_wineism_tier1_final|marshal)\b
+src/comctl32.cpp          ^(wave_1181_s97_setup_shell_ole_ac|wave_1157_p1_shell_ole_exports)\b
+src/dwmapi_ext.cpp        ^(wave_1181_s97_setup_shell_ole_ac|wave_1157_p1_shell_ole_exports|p3_ui_core_446)\b
+src/loader_builtin.cpp    ^(wave_1181_s97_setup_shell_ole_ac|wave_1155_wineism_tier1_final)\b
+src/ntdll_sysinfo.cpp     ^(wave_1181_s97_setup_shell_ole_ac|ntdll)\b
+src/ntdll.cpp             ^(wave_1181_s97_setup_shell_ole_ac|wave_1154_anticheat_seh_ldr_vm_sec)\b
+src/security.cpp          ^(wave_1181_s97_setup_shell_ole_ac|wave_1154_anticheat_seh_ldr_vm_sec)\b
+src/crypto.cpp            ^(wave_1181_s97_setup_shell_ole_ac|bcrypt|wave_1153_anticheat_tls_wintrust_etw_scm)\b
+src/crypto_cng_sym.inc    ^(wave_1181_s97_setup_shell_ole_ac|bcrypt|wave_1153_anticheat_tls_wintrust_etw_scm)\b
+src/crypto_cng_asym.inc   ^(wave_1181_s97_setup_shell_ole_ac|bcrypt|wave_1153_anticheat_tls_wintrust_etw_scm)\b
+src/crypt_msg.cpp         ^wave_1181_s97_setup_shell_ole_ac\b

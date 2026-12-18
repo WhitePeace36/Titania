@@ -33,6 +33,7 @@ extern "C" void tt_com_safe_disconnect(void *);
 
 extern "C" DWORD tt_moniker_anti_count(void *m);
 extern "C" HRESULT tt_moniker_anti_create(DWORD n, void **out);
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 #include <unistd.h>
 
 long tt_com_apartment(void); /* misc.cpp */
@@ -5743,7 +5744,12 @@ using tt_ole32_propset_ext::IPropertySetStorage_ext_;
 static WINAPI HRESULT tt_ReadStorageProperties(IStorage *pStg, const GUID *fmtid, DWORD flags, ULONG cProps, const void *rgpspec, void *rgvar)
 {
     (void)flags;
-    if (!pStg || !tt_mem_readable(pStg, sizeof(void *)) || !fmtid || !tt_mem_readable(fmtid, sizeof(GUID))) return E_INVALIDARG;
+    if (!pStg || !tt_mem_readable(pStg, sizeof(void *))) {
+        ULONG_PTR info[2] = { 0u, (ULONG_PTR)pStg };
+        tt_RaiseException(0xC0000005u, 0, 2, info);
+        return E_INVALIDARG;
+    }
+    if (!fmtid || !tt_mem_readable(fmtid, sizeof(GUID))) return E_INVALIDARG;
     size_t spec_bytes = 0, pv_bytes = 0;
     if (cProps && (!rgpspec || !rgvar ||
                    !tt::checked_mul((size_t)cProps, (size_t)(TT_64 ? 16 : 8), &spec_bytes) || !tt_mem_readable(rgpspec, spec_bytes) ||
@@ -5765,7 +5771,12 @@ static WINAPI HRESULT tt_ReadStorageProperties(IStorage *pStg, const GUID *fmtid
 }
 static WINAPI HRESULT tt_WriteStorageProperties(IStorage *pStg, const GUID *fmtid, DWORD flags, ULONG cProps, const void *rgpspec, const void *rgvar)
 {
-    if (!pStg || !tt_mem_readable(pStg, sizeof(void *)) || !fmtid || !tt_mem_readable(fmtid, sizeof(GUID))) return E_INVALIDARG;
+    if (!pStg || !tt_mem_readable(pStg, sizeof(void *))) {
+        ULONG_PTR info[2] = { 0u, (ULONG_PTR)pStg };
+        tt_RaiseException(0xC0000005u, 0, 2, info);
+        return E_INVALIDARG;
+    }
+    if (!fmtid || !tt_mem_readable(fmtid, sizeof(GUID))) return E_INVALIDARG;
     size_t spec_bytes = 0, pv_bytes = 0;
     if (cProps && (!rgpspec || !rgvar ||
                    !tt::checked_mul((size_t)cProps, (size_t)(TT_64 ? 16 : 8), &spec_bytes) || !tt_mem_readable(rgpspec, spec_bytes) ||

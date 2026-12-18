@@ -1121,8 +1121,10 @@ static void test_bcrypt_aead_and_pss(void)
         CHECK(BCryptEncrypt(key, pt, 32, &ai, NULL, 0, ref_ct, 32, &n, 0) == 0 && n == 32, "6 ref encrypt mode %d", mode);
 
         /* Chained encrypt: AAD chunk 1 (10B) -> AAD chunk 2 (14B) -> PT chunk 1 (16B) -> PT chunk 2 (16B) */
+        BYTE iv[16];
         memset(mac, 0, sizeof(mac));
         memset(ch_tag, 0, sizeof(ch_tag));
+        memset(iv, 0, sizeof(iv));
         BCRYPT_INIT_AUTH_MODE_INFO(ai);
         ai.pbNonce = nonce; ai.cbNonce = 12;
         ai.pbTag = ch_tag; ai.cbTag = 16;
@@ -1130,22 +1132,22 @@ static void test_bcrypt_aead_and_pss(void)
         ai.dwFlags = BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG;
 
         ai.pbAuthData = aad; ai.cbAuthData = 10;
-        CHECK(BCryptEncrypt(key, NULL, 0, &ai, NULL, 0, NULL, 0, &n, 0) == 0 &&
+        CHECK(BCryptEncrypt(key, NULL, 0, &ai, iv, sizeof(iv), NULL, 0, &n, 0) == 0 &&
               ai.cbAAD == 10 && ai.cbData == 0 && (ai.dwFlags & BCRYPT_AUTH_MODE_IN_PROGRESS_FLAG),
               "6 mode %d AAD chunk 1 cbAAD=%lu", mode, ai.cbAAD);
 
         ai.pbAuthData = aad + 10; ai.cbAuthData = 14;
-        CHECK(BCryptEncrypt(key, NULL, 0, &ai, NULL, 0, NULL, 0, &n, 0) == 0 &&
+        CHECK(BCryptEncrypt(key, NULL, 0, &ai, iv, sizeof(iv), NULL, 0, &n, 0) == 0 &&
               ai.cbAAD == 24 && ai.cbData == 0,
               "6 mode %d AAD chunk 2 cbAAD=%lu", mode, ai.cbAAD);
 
         ai.pbAuthData = NULL; ai.cbAuthData = 0;
-        CHECK(BCryptEncrypt(key, pt, 16, &ai, NULL, 0, ch_ct, 16, &n, 0) == 0 && n == 16 &&
+        CHECK(BCryptEncrypt(key, pt, 16, &ai, iv, sizeof(iv), ch_ct, 16, &n, 0) == 0 && n == 16 &&
               ai.cbAAD == 24 && ai.cbData == 16,
               "6 mode %d PT chunk 1 cbAAD=%lu cbData=%llu", mode, ai.cbAAD, (unsigned long long)ai.cbData);
 
         ai.dwFlags &= ~BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG;
-        CHECK(BCryptEncrypt(key, pt + 16, 16, &ai, NULL, 0, ch_ct + 16, 16, &n, 0) == 0 && n == 16,
+        CHECK(BCryptEncrypt(key, pt + 16, 16, &ai, iv, sizeof(iv), ch_ct + 16, 16, &n, 0) == 0 && n == 16,
               "6 mode %d PT chunk 2 final", mode);
         CHECK(memcmp(ch_ct, ref_ct, 32) == 0 && memcmp(ch_tag, ref_tag, 16) == 0,
               "6 mode %d chained AAD+PT matches one-shot", mode);
@@ -1153,19 +1155,20 @@ static void test_bcrypt_aead_and_pss(void)
         /* Chained decrypt with split AAD */
         memset(mac, 0, sizeof(mac));
         memset(dec, 0, sizeof(dec));
+        memset(iv, 0, sizeof(iv));
         BCRYPT_INIT_AUTH_MODE_INFO(ai);
         ai.pbNonce = nonce; ai.cbNonce = 12;
         ai.pbTag = ch_tag; ai.cbTag = 16;
         ai.pbMacContext = mac; ai.cbMacContext = sizeof(mac);
         ai.dwFlags = BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG;
         ai.pbAuthData = aad; ai.cbAuthData = 10;
-        CHECK(BCryptDecrypt(key, NULL, 0, &ai, NULL, 0, NULL, 0, &n, 0) == 0 && ai.cbAAD == 10, "6 mode %d dec AAD1", mode);
+        CHECK(BCryptDecrypt(key, NULL, 0, &ai, iv, sizeof(iv), NULL, 0, &n, 0) == 0 && ai.cbAAD == 10, "6 mode %d dec AAD1", mode);
         ai.pbAuthData = aad + 10; ai.cbAuthData = 14;
-        CHECK(BCryptDecrypt(key, NULL, 0, &ai, NULL, 0, NULL, 0, &n, 0) == 0 && ai.cbAAD == 24, "6 mode %d dec AAD2", mode);
+        CHECK(BCryptDecrypt(key, NULL, 0, &ai, iv, sizeof(iv), NULL, 0, &n, 0) == 0 && ai.cbAAD == 24, "6 mode %d dec AAD2", mode);
         ai.pbAuthData = NULL; ai.cbAuthData = 0;
-        CHECK(BCryptDecrypt(key, ch_ct, 16, &ai, NULL, 0, dec, 16, &n, 0) == 0 && n == 16, "6 mode %d dec CT1", mode);
+        CHECK(BCryptDecrypt(key, ch_ct, 16, &ai, iv, sizeof(iv), dec, 16, &n, 0) == 0 && n == 16, "6 mode %d dec CT1", mode);
         ai.dwFlags &= ~BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG;
-        CHECK(BCryptDecrypt(key, ch_ct + 16, 16, &ai, NULL, 0, dec + 16, 16, &n, 0) == 0 && n == 16 &&
+        CHECK(BCryptDecrypt(key, ch_ct + 16, 16, &ai, iv, sizeof(iv), dec + 16, 16, &n, 0) == 0 && n == 16 &&
               memcmp(dec, pt, 32) == 0, "6 mode %d dec final matches plaintext", mode);
 
         BCryptDestroyKey(key);
@@ -1195,11 +1198,8 @@ static void test_bcrypt_aead_and_pss(void)
                   "9 VerifySignature bad salt %#lx rejected", bad_salts[i]);
         }
 
-        CHECK(BCryptDuplicateKey(key, &dup, NULL, 0, 0) == 0 && dup != NULL, "9 BCryptDuplicateKey asym");
-        if (dup) {
-            CHECK(BCryptVerifySignature(dup, &ok_pi, h, 32, sig, sn, BCRYPT_PAD_PSS) == 0, "9 dup key verifies");
-            BCryptDestroyKey(dup);
-        }
+        /* Win11 26100 BCryptDuplicateKey rejects asymmetric keys with STATUS_NOT_SUPPORTED (0xC00000BB) */
+        CHECK(BCryptDuplicateKey(key, &dup, NULL, 0, 0) == (NTSTATUS)0xC00000BBu && dup == NULL, "9 BCryptDuplicateKey asym -> NOT_SUPPORTED");
         BCryptDestroyKey(key);
         BCryptCloseAlgorithmProvider(alg, 0);
     }

@@ -372,13 +372,14 @@ static void test_aead(void)
     CHECK(BCryptEncrypt(key, pt, cp, &ai, NULL, 0, ct, sizeof ct, &n, 0) == STATUS_INVALID_PARAMETER);
     auth_init(&ai, nonce, 6, aad, ca, tag, 8);    /* nonces: 7..13 bytes */
     CHECK(BCryptEncrypt(key, pt, cp, &ai, NULL, 0, ct, sizeof ct, &n, 0) == STATUS_INVALID_PARAMETER);
-    /* CCM split over chained calls gives the one-call result */
+    /* CCM split over chained calls gives the one-call result (Win11 26100 requires a 16-byte pbIV working buffer) */
+    BYTE aead_iv[16] = { 0 };
     auth_init(&ai, nonce, cn, aad, ca, tag, 8);
     ai.pbMacContext = mac; ai.cbMacContext = sizeof mac; ai.dwFlags = BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG;
     memset(tag, 0, 16);
-    CHECK(!BCryptEncrypt(key, pt, 16, &ai, NULL, 0, ct, 16, &n, 0) && (ai.dwFlags & AUTH_IN_PROGRESS));
+    CHECK(!BCryptEncrypt(key, pt, 16, &ai, aead_iv, sizeof aead_iv, ct, 16, &n, 0) && (ai.dwFlags & AUTH_IN_PROGRESS));
     ai.dwFlags &= ~BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG;
-    CHECK(!BCryptEncrypt(key, pt + 16, cp - 16, &ai, NULL, 0, ct + 16, cp - 16, &n, 0) && !(ai.dwFlags & AUTH_IN_PROGRESS));
+    CHECK(!BCryptEncrypt(key, pt + 16, cp - 16, &ai, aead_iv, sizeof aead_iv, ct + 16, cp - 16, &n, 0) && !(ai.dwFlags & AUTH_IN_PROGRESS));
     CHECK(hexeq(ct, cp, "588c979a61c663d2f066d0c2c0f989806d5f6b61dac384") && hexeq(tag, 8, "17e8d12cfdf926e0"));
     BCryptDestroyKey(key);
     /* GCM: tag lengths 12..16, chained calls, the IN_PROGRESS flag (bug: BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG
@@ -390,17 +391,19 @@ static void test_aead(void)
     CHECK(!BCryptEncrypt(key, pt, 40, &ai, NULL, 0, one, sizeof one, &n, 0) && n == 40);
     auth_init(&ai, nonce, 12, aad, 12, tag, 16);
     ai.pbMacContext = mac; ai.cbMacContext = sizeof mac; ai.dwFlags = BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG;
-    CHECK(!BCryptEncrypt(key, pt, 16, &ai, NULL, 0, ct, 16, &n, 0) && (ai.dwFlags & AUTH_IN_PROGRESS));
-    CHECK(!BCryptEncrypt(key, pt + 16, 16, &ai, NULL, 0, ct + 16, 16, &n, 0) && (ai.dwFlags & AUTH_IN_PROGRESS));
+    memset(aead_iv, 0, sizeof aead_iv);
+    CHECK(!BCryptEncrypt(key, pt, 16, &ai, aead_iv, sizeof aead_iv, ct, 16, &n, 0) && (ai.dwFlags & AUTH_IN_PROGRESS));
+    CHECK(!BCryptEncrypt(key, pt + 16, 16, &ai, aead_iv, sizeof aead_iv, ct + 16, 16, &n, 0) && (ai.dwFlags & AUTH_IN_PROGRESS));
     ai.dwFlags &= ~BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG;
-    CHECK(!BCryptEncrypt(key, pt + 32, 8, &ai, NULL, 0, ct + 32, 8, &n, 0) && !(ai.dwFlags & AUTH_IN_PROGRESS));
+    CHECK(!BCryptEncrypt(key, pt + 32, 8, &ai, aead_iv, sizeof aead_iv, ct + 32, 8, &n, 0) && !(ai.dwFlags & AUTH_IN_PROGRESS));
     CHECK(!memcmp(ct, one, 40) && !memcmp(tag, onetag, 16));
     /* chained decryption verifies at the last call */
     auth_init(&ai, nonce, 12, aad, 12, onetag, 16);
     ai.pbMacContext = mac; ai.cbMacContext = sizeof mac; ai.dwFlags = BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG;
-    CHECK(!BCryptDecrypt(key, one, 32, &ai, NULL, 0, out, 32, &n, 0));
+    memset(aead_iv, 0, sizeof aead_iv);
+    CHECK(!BCryptDecrypt(key, one, 32, &ai, aead_iv, sizeof aead_iv, out, 32, &n, 0));
     ai.dwFlags &= ~BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG;
-    CHECK(!BCryptDecrypt(key, one + 32, 8, &ai, NULL, 0, out + 32, 8, &n, 0) && !memcmp(out, pt, 40));
+    CHECK(!BCryptDecrypt(key, one + 32, 8, &ai, aead_iv, sizeof aead_iv, out + 32, 8, &n, 0) && !memcmp(out, pt, 40));
     /* chaining needs a MAC context buffer; continuing without a chain fails */
     auth_init(&ai, nonce, 12, aad, 12, tag, 16);
     ai.dwFlags = BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG;
@@ -1120,28 +1123,29 @@ static void test_review_aead(void)
     memset(pt, 0x55, 32);
     auth_init(&r, n1, 12, NULL, 0, rt1, 16); CHECK(!BCryptEncrypt(key, pt, 32, &r, NULL, 0, ref1, 32, &n, 0));
     auth_init(&r, n2, 12, NULL, 0, rt2, 16); CHECK(!BCryptEncrypt(key, pt, 32, &r, NULL, 0, ref2, 32, &n, 0));
+    BYTE civ[16] = { 0 };
     auth_init(&a1, n1, 12, NULL, 0, t1, 16); a1.pbMacContext = m1; a1.cbMacContext = 16; a1.dwFlags = BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG;
     auth_init(&a2, n2, 12, NULL, 0, t2, 16); a2.pbMacContext = m2; a2.cbMacContext = 16; a2.dwFlags = BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG;
-    CHECK(!BCryptEncrypt(key, pt, 16, &a1, NULL, 0, c1, 16, &n, 0));
-    CHECK(!BCryptEncrypt(key, pt, 16, &a2, NULL, 0, c2, 16, &n, 0));
+    CHECK(!BCryptEncrypt(key, pt, 16, &a1, civ, 16, c1, 16, &n, 0));
+    CHECK(!BCryptEncrypt(key, pt, 16, &a2, civ, 16, c2, 16, &n, 0));
     auth_init(&x, n2, 12, NULL, 0, xt, 16); CHECK(!BCryptEncrypt(key, pt, 32, &x, NULL, 0, xc, 32, &n, 0) && !memcmp(xc, ref2, 32));
     a1.dwFlags &= ~BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG;
-    CHECK(!BCryptEncrypt(key, pt + 16, 16, &a1, NULL, 0, c1 + 16, 16, &n, 0) && !memcmp(c1, ref1, 32) && !memcmp(t1, rt1, 16));
+    CHECK(!BCryptEncrypt(key, pt + 16, 16, &a1, civ, 16, c1 + 16, 16, &n, 0) && !memcmp(c1, ref1, 32) && !memcmp(t1, rt1, 16));
     /* a duplicate key continues the messages in progress */
     CHECK(!BCryptDuplicateKey(key, &dup, NULL, 0, 0) && dup);
     a2.dwFlags &= ~BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG;
-    CHECK(!BCryptEncrypt(dup, pt + 16, 16, &a2, NULL, 0, c2 + 16, 16, &n, 0) && !memcmp(c2, ref2, 32) && !memcmp(t2, rt2, 16));
+    CHECK(!BCryptEncrypt(dup, pt + 16, 16, &a2, civ, 16, c2 + 16, 16, &n, 0) && !memcmp(c2, ref2, 32) && !memcmp(t2, rt2, 16));
     /* the original's copy of message 2 is still there and finishes the same way */
     memset(t2, 0, 16); a2.dwFlags |= AUTH_IN_PROGRESS;
-    CHECK(!BCryptEncrypt(key, pt + 16, 16, &a2, NULL, 0, c2 + 16, 16, &n, 0) && !memcmp(t2, rt2, 16));
+    CHECK(!BCryptEncrypt(key, pt + 16, 16, &a2, civ, 16, c2 + 16, 16, &n, 0) && !memcmp(t2, rt2, 16));
     /* a finished message cannot be continued; an unknown MAC context and the wrong direction fail */
     a1.dwFlags |= AUTH_IN_PROGRESS;
-    CHECK(BCryptEncrypt(key, pt, 16, &a1, NULL, 0, c1, 16, &n, 0) == STATUS_INVALID_PARAMETER);
+    CHECK(BCryptEncrypt(key, pt, 16, &a1, civ, 16, c1, 16, &n, 0) == STATUS_INVALID_PARAMETER);
     auth_init(&a1, n1, 12, NULL, 0, t1, 16); a1.pbMacContext = m1; a1.cbMacContext = 16; a1.dwFlags = BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG;
-    CHECK(!BCryptEncrypt(key, pt, 16, &a1, NULL, 0, c1, 16, &n, 0) && (a1.dwFlags & AUTH_IN_PROGRESS));
-    CHECK(BCryptDecrypt(key, c1, 16, &a1, NULL, 0, xc, 16, &n, 0) == STATUS_INVALID_PARAMETER);
+    CHECK(!BCryptEncrypt(key, pt, 16, &a1, civ, 16, c1, 16, &n, 0) && (a1.dwFlags & AUTH_IN_PROGRESS));
+    CHECK(BCryptDecrypt(key, c1, 16, &a1, civ, 16, xc, 16, &n, 0) == STATUS_INVALID_PARAMETER);
     BYTE junk[16]; memset(junk, 0x5a, 16); a1.pbMacContext = junk;
-    CHECK(BCryptEncrypt(key, pt, 16, &a1, NULL, 0, c1, 16, &n, 0) == STATUS_INVALID_PARAMETER);
+    CHECK(BCryptEncrypt(key, pt, 16, &a1, civ, 16, c1, 16, &n, 0) == STATUS_INVALID_PARAMETER);
     BCryptDestroyKey(dup);
     /* at most 64 abandoned chains per key, the least recently used goes first: a long-running message
      * that keeps being continued survives 64 abandoned ones */
@@ -1150,21 +1154,21 @@ static void test_review_aead(void)
         BYTE lc[32], lt[16]; BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO la;
         BYTE lm[16] = { 0 };
         auth_init(&la, n1, 12, NULL, 0, lt, 16); la.pbMacContext = lm; la.cbMacContext = 16; la.dwFlags = BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG;
-        CHECK(!BCryptEncrypt(key, pt, 8, &la, NULL, 0, lc, 8, &n, 0));
+        CHECK(!BCryptEncrypt(key, pt, 8, &la, civ, 16, lc, 8, &n, 0));
         for (int i = 0; i < 65; i++) {
             memset(ctxs[i], 0, 16);
             auth_init(&ab[i], n2, 12, NULL, 0, tb[i], 16); ab[i].pbMacContext = ctxs[i]; ab[i].cbMacContext = 16; ab[i].dwFlags = BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG;
-            CHECK(!BCryptEncrypt(key, pt, 16, &ab[i], NULL, 0, cb, 16, &n, 0));
-            if (i == 31) CHECK(!BCryptEncrypt(key, pt + 8, 8, &la, NULL, 0, lc + 8, 8, &n, 0));   /* the long message goes on */
+            CHECK(!BCryptEncrypt(key, pt, 16, &ab[i], civ, 16, cb, 16, &n, 0));
+            if (i == 31) CHECK(!BCryptEncrypt(key, pt + 8, 8, &la, civ, 16, lc + 8, 8, &n, 0));   /* the long message goes on */
         }
         /* 66 chains were started: the two least recently used abandoned ones (0 and 1) are gone */
         ab[0].dwFlags &= ~BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG;
-        CHECK(BCryptEncrypt(key, pt, 16, &ab[0], NULL, 0, cb, 16, &n, 0) == STATUS_INVALID_PARAMETER);
+        CHECK(BCryptEncrypt(key, pt, 16, &ab[0], civ, 16, cb, 16, &n, 0) == STATUS_INVALID_PARAMETER);
         ab[2].dwFlags &= ~BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG;
-        CHECK(!BCryptEncrypt(key, pt + 16, 16, &ab[2], NULL, 0, cb, 16, &n, 0) && !memcmp(cb, ref2 + 16, 16) && !memcmp(tb[2], rt2, 16));
+        CHECK(!BCryptEncrypt(key, pt + 16, 16, &ab[2], civ, 16, cb, 16, &n, 0) && !memcmp(cb, ref2 + 16, 16) && !memcmp(tb[2], rt2, 16));
         /* bug: eviction went by creation order and dropped the long-running message */
         la.dwFlags &= ~BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG;
-        CHECK(!BCryptEncrypt(key, pt + 16, 16, &la, NULL, 0, lc + 16, 16, &n, 0) && !memcmp(lc, ref1, 32) && !memcmp(lt, rt1, 16));
+        CHECK(!BCryptEncrypt(key, pt + 16, 16, &la, civ, 16, lc + 16, 16, &n, 0) && !memcmp(lc, ref1, 32) && !memcmp(lt, rt1, 16));
     }
     /* the cached GCM context: another nonce length and a failed decryption do not leak into the next call */
     auth_init(&r, n1, 12, NULL, 0, rt1, 16); memcpy(rt1, t1, 16); rt1[0] ^= 1;
@@ -1183,10 +1187,10 @@ static void test_review_aead(void)
     cn = unhex("00000003020100a0a1a2a3a4a5", nonce); ca = unhex("0001020304050607", aad);
     cp = unhex("08090a0b0c0d0e0f101112131415161718191a1b1c1d1e", cpt);
     auth_init(&r, nonce, cn, aad, ca, tag, 8); r.pbMacContext = mac; r.cbMacContext = 16; r.dwFlags = BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG;
-    CHECK(!BCryptEncrypt(key, cpt, 5, &r, NULL, 0, ct, 5, &n, 0));
-    CHECK(!BCryptEncrypt(key, cpt + 5, 13, &r, NULL, 0, ct + 5, 13, &n, 0));
+    CHECK(!BCryptEncrypt(key, cpt, 5, &r, civ, 16, ct, 5, &n, 0));
+    CHECK(!BCryptEncrypt(key, cpt + 5, 13, &r, civ, 16, ct + 5, 13, &n, 0));
     r.dwFlags &= ~BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG;
-    CHECK(!BCryptEncrypt(key, cpt + 18, cp - 18, &r, NULL, 0, ct + 18, cp - 18, &n, 0));
+    CHECK(!BCryptEncrypt(key, cpt + 18, cp - 18, &r, civ, 16, ct + 18, cp - 18, &n, 0));
     CHECK(hexeq(ct, cp, "588c979a61c663d2f066d0c2c0f989806d5f6b61dac384") && hexeq(tag, 8, "17e8d12cfdf926e0"));
     /* the length field of a 13-byte nonce holds 65535 bytes at most (bug: longer messages wrapped) */
     BYTE *big = calloc(1, 65536), *bigo = malloc(65536);
@@ -1196,8 +1200,8 @@ static void test_review_aead(void)
     auth_init(&r, nonce, 12, NULL, 0, tag, 8);   /* 3 bytes of length: fine */
     CHECK(!BCryptEncrypt(key, big, 65536, &r, NULL, 0, bigo, 65536, &n, 0));
     auth_init(&r, nonce, 13, NULL, 0, tag, 8); r.pbMacContext = mac; r.cbMacContext = 16; r.dwFlags = BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG;
-    CHECK(!BCryptEncrypt(key, big, 65520, &r, NULL, 0, bigo, 65520, &n, 0));
-    CHECK(BCryptEncrypt(key, big, 32, &r, NULL, 0, bigo, 32, &n, 0) == STATUS_INVALID_PARAMETER && !(r.dwFlags & AUTH_IN_PROGRESS));
+    CHECK(!BCryptEncrypt(key, big, 65520, &r, civ, 16, bigo, 65520, &n, 0));
+    CHECK(BCryptEncrypt(key, big, 32, &r, civ, 16, bigo, 32, &n, 0) == STATUS_INVALID_PARAMETER && !(r.dwFlags & AUTH_IN_PROGRESS));
     free(big); free(bigo);
     BCryptDestroyKey(key);
 }

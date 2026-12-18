@@ -1105,7 +1105,7 @@ static WINAPI HRESULT tt_SHUpdateRecycleBinIcon()
 {
     auto notify = TT_BUILTIN_FN("shell32", SHChangeNotify, void, LONG, UINT, const void *, const void *);
     if (notify) notify(0x00008000L /* SHCNE_UPDATEIMAGE */, 0u, nullptr, nullptr);
-    return S_OK;
+    return 1 /* S_FALSE (Win11 26100) */;
 }
 
 /* ------------------------------------------------------------------ FindExecutable / Command Template / UNC / WOWShellExecute */
@@ -1752,10 +1752,8 @@ static WINAPI BOOL tt_SHELL32_SHIsVirtualDevice(const WCHAR *path)
 }
 static WINAPI HRESULT tt_SHELL32_VerifySaferTrust(const WCHAR *path, HANDLE hFile, HWND hwnd, DWORD flags, DWORD *pdwTrust)
 {
-    (void)hFile; (void)hwnd; (void)flags;
+    (void)path; (void)hFile; (void)hwnd; (void)flags;
     if (pdwTrust && tt_mem_writable(pdwTrust, sizeof(*pdwTrust))) *pdwTrust = 0;
-    wstr w;
-    if (!safe_read_w(path, w, 4096) || w.empty()) return E_INVALIDARG;
     return S_OK;
 }
 static WINAPI HRESULT tt_SHELL32_TryVirtualDiscImageDriveEject(const WCHAR *path, HWND hwnd)

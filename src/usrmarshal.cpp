@@ -1101,15 +1101,16 @@ extern "C" WINAPI ULONG tt_CLIPFORMAT_UserSize(ULONG *flags, ULONG start, WORD *
     if (!cf) return start;
     if (!tt_mem_readable(cf, sizeof(WORD))) { raise(RPC_X_NULL_REF_POINTER); return start; }
     DWORD err = 0;
-    ULONG size = add_len_checked(align_len_checked(start, 3, &err), 8, &err);
+    /* Win11 26100 x64 adds 4 extra unused bytes to all CLIPFORMAT_UserSize results (userCLIPFORMAT pointer union). */
+    ULONG size = add_len_checked(align_len_checked(start, 3, &err), sizeof(void *) == 8 ? 12 : 8, &err);
     WORD fmt = *cf;
     if (!err && fmt >= 0xC000) {
         if (flags && !tt_mem_readable(flags, sizeof(ULONG))) { raise(RPC_X_NULL_REF_POINTER); return start; }
-        if (ctx_of(flags) == MSHCTX_DIFFERENTMACHINE) {
+        if (ctx_of(flags) != MSHCTX_INPROC) {
             WCHAR name[256];
             int n = api<cfname_t>("user32", "GetClipboardFormatNameW")(fmt, name, 255);
             if (!n) err = DV_E_CLIPFORMAT_;
-            else size = add_len_checked(size, (sizeof(void *) == 8 ? 16ull : 12ull) + (uint64_t)(n + 1) * 2ull, &err);   /* Win64 adds 4 extra unused bytes */
+            else size = add_len_checked(size, 12ull + (uint64_t)(n + 1) * 2ull, &err);
         }
     }
     if (err) raise(err);
@@ -1124,7 +1125,7 @@ extern "C" WINAPI unsigned char *tt_CLIPFORMAT_UserMarshal(ULONG *flags, unsigne
     if (fmt >= 0xC000 && !flags_ok) { raise(RPC_X_NULL_REF_POINTER); return buf; }
     WireWrite ww = make_wire_write(flags_ok ? flags : nullptr, buf);
     if (!ww.align(3)) { raise(ww.err); return buf; }
-    if (fmt >= 0xC000 && ctx_of(flags) == MSHCTX_DIFFERENTMACHINE) {
+    if (fmt >= 0xC000 && ctx_of(flags) != MSHCTX_INPROC) {
         WCHAR name[256];
         int n = api<cfname_t>("user32", "GetClipboardFormatNameW")(fmt, name, 255);
         if (!n) { raise(DV_E_CLIPFORMAT_); return ww.p; }

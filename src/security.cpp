@@ -14,6 +14,8 @@
 #include <time.h>
 #include <new>
 
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
+
 DWORD tt_sec::map_generic(DWORD m, const GENERIC_MAPPING_ *g)
 {
     if (m & 0x80000000) m |= g->GenericRead;
@@ -1120,7 +1122,12 @@ static WINAPI BOOL tt_SetTokenInformation(HANDLE t, int cls, void *info, DWORD l
 static WINAPI BOOL tt_CheckTokenMembership(HANDLE t, const void *sid, BOOL *is)
 {
     if (is) {
-        if (!tt_mem_writable(is, sizeof *is)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+        if (!tt_mem_writable(is, sizeof *is)) {
+            ULONG_PTR info[2] = { 1u, (ULONG_PTR)is };
+            tt_RaiseException(0xC0000005u, 0, 2, info);
+            tt_set_last_error(998 /* ERROR_NOACCESS */);
+            return FALSE;
+        }
         *is = FALSE;   /* cleared on failure too */
     }
     token *k;
@@ -1159,7 +1166,12 @@ static WINAPI BOOL tt_CheckTokenMembershipEx(HANDLE t, const void *sid, DWORD fl
 {
     if (flags & ~3u) {
         if (is) {
-            if (!tt_mem_writable(is, sizeof *is)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+            if (!tt_mem_writable(is, sizeof *is)) {
+                ULONG_PTR info[2] = { 1u, (ULONG_PTR)is };
+                tt_RaiseException(0xC0000005u, 0, 2, info);
+                tt_set_last_error(998 /* ERROR_NOACCESS */);
+                return FALSE;
+            }
             *is = FALSE;
         }
         tt_set_last_error(ERROR_INVALID_PARAMETER);

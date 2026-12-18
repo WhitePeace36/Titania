@@ -316,7 +316,7 @@ static void test_msimg32_usp10_dwmapi(HWND hwnd1, HWND hwnd2)
         CHECK(pGta && pGta(&rem, &conn, &gen) == S_OK && !rem && conn && gen >= 1, "DwmGetTransportAttributes");
         GUID cid = {0}; double mat[6] = {0};
         CHECK(pGsc && pGsc(0, &cid) == S_OK && cid.Data1 != 0, "DwmGetGraphicsStreamClient");
-        CHECK(pGsth && pGsth(0, mat) == S_OK && mat[0] == 1.0 && mat[3] == 1.0, "DwmGetGraphicsStreamTransformHint");
+        CHECK(pGsth && pGsth(0, mat) == (HRESULT)0x80263001, "DwmGetGraphicsStreamTransformHint");
         HANDLE ht = NULL;
         CHECK(pRt && pRt(hwnd1, hwnd2, &ht) == S_OK && ht != NULL, "DwmRegisterThumbnail");
         BYTE props[45]; memset(props, 0, sizeof props); props[0] = 0x0C;

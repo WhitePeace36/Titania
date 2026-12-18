@@ -290,7 +290,7 @@ static void test_sysinfo(void)
 #ifdef _WIN64
     CHECK(pNtQuerySystemInformation(88, &pid_info, 4, &ret) == ST_INFO_LENGTH_MISMATCH);
 #else
-    CHECK(pNtQuerySystemInformation(88, &pid_info, 4, &ret) == (NTSTATUS)0xC000000D);
+    CHECK(pNtQuerySystemInformation(88, &pid_info, 4, &ret) == (NTSTATUS)0xC000000B);
 #endif
     /* SystemBootEnvironmentInformation */
     struct { GUID id; ULONG fw; ULONGLONG flags; } be; memset(&be, 0, sizeof be);

@@ -28,6 +28,8 @@
 #include <openssl/param_build.h>
 #include <openssl/provider.h>
 #include <openssl/err.h>
+
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 #include <wctype.h>
 #include <errno.h>
 #include <fcntl.h>

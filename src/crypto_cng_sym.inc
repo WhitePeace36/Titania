@@ -312,7 +312,7 @@ bool ccm_mac(cng_key *k, const unsigned char *nonce, ULONG nl, const unsigned ch
 }
 
 /* ---- authenticated modes: GCM, CCM, ChaCha20-Poly1305 */
-NTSTATUS_ check_auth_info(const cng_key *k, const auth_info *ai, bool enc, ULONG flags)
+NTSTATUS_ check_auth_info(const cng_key *k, const auth_info *ai, bool enc, ULONG flags, const BYTE *iv, ULONG cbiv, bool *raise_iv_av)
 {
     (void)flags;
     if (!ai || !tt_mem_readable(ai, sizeof(auth_info))) return ST_INVALID_PARAMETER;
@@ -329,6 +329,16 @@ NTSTATUS_ check_auth_info(const cng_key *k, const auth_info *ai, bool enc, ULONG
     if (ai->cbAuthData && !tt_mem_readable(ai->pbAuthData, ai->cbAuthData)) return ST_INVALID_PARAMETER;
     if ((ai->dwFlags & AUTH_CHAIN_CALLS) && (!tt_mem_writable((void *)ai, sizeof(auth_info)) || !tt_mem_writable(ai->pbMacContext, 8))) return ST_INVALID_PARAMETER;
     if ((ai->dwFlags & AUTH_IN_PROGRESS) && (!ai->pbMacContext || ai->cbMacContext < 8 || !tt_mem_readable(ai->pbMacContext, 8) || !tt_mem_writable((void *)ai, sizeof(auth_info)))) return ST_INVALID_PARAMETER;
+    /* Win11 26100 CNG: chained GCM/CCM calls require a 16-byte pbIV working buffer (GCM faults with 0xC0000005 on NULL pbIV;
+     * CCM returns STATUS_INVALID_PARAMETER on missing/short pbIV and rejects pbMacContext on non-chained calls). */
+    bool chain_active = (ai->dwFlags & (AUTH_CHAIN_CALLS | AUTH_IN_PROGRESS)) != 0;
+    if (ccm) {
+        if (chain_active && (!iv || cbiv != 16)) return ST_INVALID_PARAMETER;
+        if (!chain_active && (ai->pbMacContext || ai->cbMacContext)) return ST_INVALID_PARAMETER;
+    } else if (!cha && chain_active) {
+        if (!iv) { *raise_iv_av = true; return ST_INVALID_PARAMETER; }
+        if (cbiv != 16) return ST_INVALID_PARAMETER;
+    }
     return ST_OK;
 }
 /* GCM / ChaCha20-Poly1305 through OpenSSL: feed AAD chunk(s) and initialize nonce */
@@ -577,6 +587,8 @@ NTSTATUS_ sym_crypt(cng_key *k, bool enc, BYTE *in, ULONG cbin, void *pad, BYTE 
     if (!res || !tt_mem_writable(res, sizeof *res)) return ST_INVALID_PARAMETER;
     if (flags & ~PAD_BLOCK) return ST_INVALID_PARAMETER;
     if (cbin && (!in || !tt_mem_readable(in, cbin))) return ST_INVALID_PARAMETER;
+    bool raise_iv_av = false;
+    NTSTATUS_ st_out = [&]() -> NTSTATUS_ {
     key_lock l(k);   /* the mode and message block length change under it */
     ULONG bl = k->block(), unit = unit_of(k), need = cbin;
     *res = cbin;
@@ -587,7 +599,7 @@ NTSTATUS_ sym_crypt(cng_key *k, bool enc, BYTE *in, ULONG cbin, void *pad, BYTE 
         if (enc && out && (!padded_size(cbin, bl, &need) || cbout < need)) return ST_BUFFER_TOO_SMALL;
         return ST_INVALID_PARAMETER;
     }
-    if (auth) { if (NTSTATUS_ st = check_auth_info(k, (auth_info *)pad, enc, flags)) return st; }
+    if (auth) { if (NTSTATUS_ st = check_auth_info(k, (auth_info *)pad, enc, flags, iv, cbiv, &raise_iv_av)) return st; }
     /* Win11 26100 checks the IV and the input only when it works on data: a size query (no output) passes,
      * and the size is set first */
     auto bad_args = [&]() -> NTSTATUS_ {
@@ -641,6 +653,12 @@ NTSTATUS_ sym_crypt(cng_key *k, bool enc, BYTE *in, ULONG cbin, void *pad, BYTE 
     } else if (!chain(k, false, in, out, cbin)) st = ST_INTERNAL_ERROR;
     if (iv) memcpy(iv, k->vec, bl);
     return st;
+    }();
+    if (raise_iv_av) {
+        ULONG_PTR info[2] = { 1u, 0u };
+        tt_RaiseException(0xC0000005u, 0, 2, info);
+    }
+    return st_out;
 }
 
 /* key sizes Windows takes; AES longer than 256 bits is cut to 256 bits */

@@ -16,6 +16,24 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <setjmp.h>
+
+static volatile LONG g_w1155_armed;
+static volatile DWORD g_w1155_exc;
+static jmp_buf g_w1155_jb;
+static LONG CALLBACK w1155_veh(EXCEPTION_POINTERS *ep)
+{
+    if (!g_w1155_armed || ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION)
+        return EXCEPTION_CONTINUE_SEARCH;
+    g_w1155_armed = 0;
+    g_w1155_exc = ep->ExceptionRecord->ExceptionCode;
+    longjmp(g_w1155_jb, 1);
+}
+#define EXPECT_AV_1155(expr, msg) do { \
+    g_w1155_exc = 0; \
+    if (setjmp(g_w1155_jb) == 0) { g_w1155_armed = 1; (void)(expr); g_w1155_armed = 0; } \
+    CHECK(g_w1155_exc == EXCEPTION_ACCESS_VIOLATION, msg " (exc=0x%lx)", (unsigned long)g_w1155_exc); \
+} while (0)
 
 static int g_fail;
 #define CHECK(cond, fmt, ...) do { \
@@ -50,7 +68,6 @@ static void test_apiset_presence_ex(void)
 
     const LONG ST_SUCCESS = 0;
     const LONG ST_INVALID_PARAM = (LONG)0xC000000D;
-    const LONG ST_ACCESS_VIOL = (LONG)0xC0000005;
 
     static const WCHAR *const bad_names[] = { L"kernel32", L"foo", L"foo.dll", L"" };
     for (size_t i = 0; i < sizeof(bad_names) / sizeof(bad_names[0]); i++) {
@@ -62,7 +79,8 @@ static void test_apiset_presence_ex(void)
               "bad[%u]: st=0x%lx in=%u pres=%u", (unsigned)i, (unsigned long)st, (unsigned)in_schema, (unsigned)present);
     }
 
-    /* Odd length and NULL UNICODE_STRING must also zero outputs before STATUS_INVALID_PARAMETER */
+    PVOID vh = AddVectoredExceptionHandler(1, w1155_veh);
+    /* Odd length zeroes outputs before STATUS_INVALID_PARAMETER; NULL ns raises 0xC0000005 on Win11 26100 */
     {
         WCHAR w[] = L"api-ms-win-core-console-l1-1-0";
         W1155_USTR uodd = { 3, 4, w };
@@ -71,8 +89,7 @@ static void test_apiset_presence_ex(void)
               "odd length: in=%u pres=%u", (unsigned)in_schema, (unsigned)present);
 
         in_schema = 0xFF; present = 0xFF;
-        CHECK(pQEx(NULL, &in_schema, &present) == ST_INVALID_PARAM && in_schema == FALSE && present == FALSE,
-              "NULL ns: in=%u pres=%u", (unsigned)in_schema, (unsigned)present);
+        EXPECT_AV_1155(pQEx(NULL, &in_schema, &present), "NULL ns raises AV");
     }
 
     /* Valid contracts still report exact schema/presence */
@@ -89,16 +106,16 @@ static void test_apiset_presence_ex(void)
               "unknown contract: in=%u pres=%u", (unsigned)in_schema, (unsigned)present);
     }
 
-    /* Write-probe safety on NULL, bogus, and PAGE_READONLY output pointers */
+    /* User-mode ntdll!ApiSetQueryApiSetPresenceEx raises 0xC0000005 on NULL/bogus/RO pointers (Win11 26100) */
     {
         W1155_USTR u;
         init_ustr(&u, L"foo");
         BOOLEAN ok_b = 0xFF;
-        CHECK(pQEx(&u, NULL, &ok_b) == ST_INVALID_PARAM && ok_b == 0xFF, "NULL in_schema");
-        CHECK(pQEx(&u, &ok_b, NULL) == ST_INVALID_PARAM && ok_b == 0xFF, "NULL present");
-        CHECK(pQEx(&u, (BOOLEAN *)(uintptr_t)0x100, &ok_b) == ST_ACCESS_VIOL && ok_b == 0xFF, "bad in_schema");
-        CHECK(pQEx(&u, &ok_b, (BOOLEAN *)(uintptr_t)0x100) == ST_ACCESS_VIOL && ok_b == 0xFF, "bad present");
-        CHECK(pQEx((const W1155_USTR *)(uintptr_t)0x100, &ok_b, &ok_b) == ST_ACCESS_VIOL, "bad ns");
+        EXPECT_AV_1155(pQEx(&u, NULL, &ok_b), "NULL in_schema");
+        EXPECT_AV_1155(pQEx(&u, &ok_b, NULL), "NULL present");
+        EXPECT_AV_1155(pQEx(&u, (BOOLEAN *)(uintptr_t)0x100, &ok_b), "bad in_schema");
+        EXPECT_AV_1155(pQEx(&u, &ok_b, (BOOLEAN *)(uintptr_t)0x100), "bad present");
+        EXPECT_AV_1155(pQEx((const W1155_USTR *)(uintptr_t)0x100, &ok_b, &ok_b), "bad ns");
 
         BYTE *ro = (BYTE *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         CHECK(ro != NULL, "VirtualAlloc ro");
@@ -107,13 +124,14 @@ static void test_apiset_presence_ex(void)
             DWORD oldp = 0;
             CHECK(VirtualProtect(ro, 4096, PAGE_READONLY, &oldp), "VirtualProtect PAGE_READONLY");
             ok_b = 0xFF;
-            CHECK(pQEx(&u, (BOOLEAN *)ro, &ok_b) == ST_ACCESS_VIOL && ok_b == 0xFF && ro[0] == 0xAA,
-                  "PAGE_READONLY in_schema");
-            CHECK(pQEx(&u, &ok_b, (BOOLEAN *)ro) == ST_ACCESS_VIOL && ok_b == 0xFF && ro[0] == 0xAA,
-                  "PAGE_READONLY present");
+            EXPECT_AV_1155(pQEx(&u, (BOOLEAN *)ro, &ok_b), "PAGE_READONLY in_schema");
+            CHECK(ro[0] == 0xAA, "PAGE_READONLY in_schema untouched");
+            EXPECT_AV_1155(pQEx(&u, &ok_b, (BOOLEAN *)ro), "PAGE_READONLY present");
+            CHECK(ro[0] == 0xAA, "PAGE_READONLY present untouched");
             VirtualFree(ro, 0, MEM_RELEASE);
         }
     }
+    if (vh) RemoveVectoredExceptionHandler(vh);
 }
 
 /* 2. usrmarshal: CLIPFORMAT_UserSize, HGLOBAL_UserSize, VARIANT_UserUnmarshal(VT_DECIMAL|VT_BYREF) */
@@ -149,9 +167,9 @@ static void test_usrmarshal(void)
             free(buf);
         }
 
-        /* Predefined local format remains 8 bytes from offset 0 */
+        /* Predefined local format: 12 bytes on Win64 (+4 unused), 8 bytes on x86 (Win11 26100) */
         CLIPFORMAT std_cf = CF_TEXT;
-        CHECK(CLIPFORMAT_UserSize(&flags_local, 0, &std_cf) == 8, "CLIPFORMAT_UserSize local CF_TEXT");
+        CHECK(CLIPFORMAT_UserSize(&flags_local, 0, &std_cf) == (sizeof(void *) == 8 ? 12u : 8u), "CLIPFORMAT_UserSize local CF_TEXT");
     }
 
     /* HGLOBAL: Win11 reserves +4 (x86) / +8 (x64) extra bytes for non-inproc */

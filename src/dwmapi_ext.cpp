@@ -10,6 +10,8 @@
 #include <unordered_map>
 #include <unordered_set>
 
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
+
 namespace {
 
 constexpr LONG DWM_S_OK = 0;
@@ -56,7 +58,6 @@ std::unordered_map<HWND, iconic_entry> iconics;
 std::unordered_set<HWND> mil_attached;
 std::unordered_map<DWORD, DWORD> contact_modes;
 std::unordered_set<void *> g_dwm_sds;
-MilMatrix3x2D_ g_dwm_stream0_transform = { 1.0, 0.0, 0.0, 1.0, 0.0, 0.0 };
 DWORD g_dwm_assessment_usage = 0;
 
 bool is_valid_bitmap(HANDLE hbmp)
@@ -106,15 +107,8 @@ static WINAPI LONG tt_DwmGetGraphicsStreamClient(UINT uIndex, GUID *pClientUuid)
 
 static WINAPI LONG tt_DwmGetGraphicsStreamTransformHint(UINT uIndex, MilMatrix3x2D_ *pTransform)
 {
-    if (!pTransform || !tt_mem_writable(pTransform, sizeof(MilMatrix3x2D_))) return DWM_E_COMPOSITIONDISABLED;
-    if (uIndex != 0) return DWM_E_COMPOSITIONDISABLED;
-    MilMatrix3x2D_ copy;
-    {
-        tt::ScopedLock l(dwm_lock);
-        copy = g_dwm_stream0_transform;
-    }
-    *pTransform = copy;
-    return DWM_S_OK;
+    (void)uIndex; (void)pTransform;
+    return DWM_E_COMPOSITIONDISABLED;
 }
 
 static WINAPI LONG tt_DwmGetTransportAttributes(BOOL *pfIsRemoting, BOOL *pfIsConnected, DWORD *pDwGeneration)
@@ -434,7 +428,11 @@ static WINAPI LONG tt_DwmpRenderFlick(DWORD dwFlickAction, DWORD dwFlags, DWORD 
 static WINAPI LONG tt_DwmpAllocateSecurityDescriptor(DWORD a1, void **ppSD)
 {
     (void)a1;
-    if (!ppSD || !tt_mem_writable(ppSD, sizeof(*ppSD))) return DWM_E_INVALIDARG;
+    if (!ppSD || !tt_mem_writable(ppSD, sizeof(*ppSD))) {
+        ULONG_PTR info[2] = { 1u, (ULONG_PTR)ppSD };
+        tt_RaiseException(0xC0000005u, 0, 2, info);
+        return DWM_E_INVALIDARG;
+    }
     *ppSD = nullptr;
     auto lalloc = TT_BUILTIN_FN("kernel32", LocalAlloc, void *, UINT, SIZE_T);
     auto lfree = TT_BUILTIN_FN("kernel32", LocalFree, HANDLE, HANDLE);
@@ -495,46 +493,33 @@ static WINAPI LONG tt_DwmpOpenGraphicsStream(void *a1, void *a2) { (void)a1; (vo
 static WINAPI LONG tt_DwmpCloseGraphicsStream(void *a1) { (void)a1; return DWM_S_OK; }
 static WINAPI LONG tt_DwmpSetGraphicsStreamTransformHint(UINT idx, const MilMatrix3x2D_ *m)
 {
-    if (idx != 0) return DWM_E_COMPOSITIONDISABLED;
-    if (!m || !tt_mem_readable(m, sizeof(*m))) return DWM_E_INVALIDARG;
-    MilMatrix3x2D_ copy;
-    memcpy(&copy, m, sizeof(copy));
-    tt::ScopedLock l(dwm_lock);
-    g_dwm_stream0_transform = copy;
-    return DWM_S_OK;
+    (void)idx; (void)m;
+    return DWM_E_COMPOSITIONDISABLED;
 }
 static WINAPI LONG tt_DwmpActivateLivePreview(BOOL a1, HWND a2, HWND a3, DWORD a4) { (void)a1; (void)a2; (void)a3; (void)a4; return DWM_S_OK; }
 static WINAPI LONG tt_DwmpQueryThumbnailType(HANDLE h, DWORD *pType)
 {
     if (!pType || !tt_mem_writable(pType, sizeof(DWORD))) return DWM_E_INVALIDARG;
-    *pType = 0;
-    if (!h) return DWM_E_HANDLE;
+    if (!h) return DWM_E_INVALIDARG;
     bool found = false;
     {
         tt::ScopedLock l(dwm_lock);
         found = thumbs.find(h) != thumbs.end();
     }
-    if (!found) return DWM_E_HANDLE;
-    *pType = 1u;
+    if (!found) return DWM_E_INVALIDARG;
+    *pType = 2u;
     return DWM_S_OK;
 }
 static WINAPI LONG tt_DwmpStartupViaUserInit(void) { return DWM_S_OK; }
 static WINAPI LONG tt_DwmpGetAssessment(DWORD *pVal)
 {
-    if (!pVal || !tt_mem_writable(pVal, sizeof(DWORD))) return DWM_E_INVALIDARG;
-    *pVal = 59u;
-    return DWM_S_OK;
+    (void)pVal;
+    return DWM_E_COMPOSITIONDISABLED;
 }
 static WINAPI LONG tt_DwmpGetAssessmentUsage(DWORD *pVal)
 {
-    if (!pVal || !tt_mem_writable(pVal, sizeof(DWORD))) return DWM_E_INVALIDARG;
-    DWORD v = 0;
-    {
-        tt::ScopedLock l(dwm_lock);
-        v = g_dwm_assessment_usage;
-    }
-    *pVal = v;
-    return DWM_S_OK;
+    (void)pVal;
+    return DWM_E_INVALIDARG;
 }
 static WINAPI LONG tt_DwmpSetAssessmentUsage(DWORD val)
 {

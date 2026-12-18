@@ -7008,8 +7008,8 @@ static WINAPI NTSTATUS_ tt_RtlUnicodeStringToAnsiString(ANSI_STRING_ *dst, const
         return ST_SUCCESS;
     }
     /* A buffer that is too small gets what fits, terminated: Length is MaximumLength - 1 and the status
-     * STATUS_BUFFER_OVERFLOW. When MaximumLength == 0, Win11 26100 sets Length = 0 before returning overflow. */
-    if (!d.MaximumLength) { dst->Length = 0; return ST_BUFFER_OVERFLOW; }
+     * STATUS_BUFFER_OVERFLOW. When MaximumLength == 0, Win11 26100 leaves dst->Length unchanged. */
+    if (!d.MaximumLength) return ST_BUFFER_OVERFLOW;
     ULONG fit = need < d.MaximumLength ? need : d.MaximumLength - 1u;
     if (!d.Buffer || !tt_probe_write_range(d.Buffer, fit + 1u, &pst))
         return pst ? (NTSTATUS_)pst : ST_ACCESS_VIOLATION;

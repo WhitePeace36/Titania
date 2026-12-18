@@ -1,6 +1,7 @@
 /* loader_builtin.cpp: the builtin registry (export tables, DLL groups, API sets), unimplemented-import stubs (split from loader.cpp) */
 #include "loader_internal.h"
 #include "nls.h"
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 
 /* ------------------------------------------------------------------ builtin registry */
 
@@ -953,11 +954,29 @@ static WINAPI NTSTATUS tt_ApiSetQueryApiSetPresence(const UNICODE_STRING *ns, BO
 static WINAPI NTSTATUS tt_ApiSetQueryApiSetPresenceEx(const UNICODE_STRING *ns, BOOLEAN *in_schema, BOOLEAN *present)
 {
     char name[128], lname[128];
-    if (!in_schema || !present) return ST_INVALID_PARAMETER;
-    if (!tt_mem_writable(in_schema, sizeof *in_schema) || !tt_mem_writable(present, sizeof *present))
+    if (!in_schema || !tt_mem_writable(in_schema, sizeof *in_schema)) {
+        ULONG_PTR info[2] = { 1u, (ULONG_PTR)in_schema };
+        tt_RaiseException(0xC0000005u, 0, 2, info);
         return ST_ACCESS_VIOLATION;
+    }
+    if (!present || !tt_mem_writable(present, sizeof *present)) {
+        ULONG_PTR info[2] = { 1u, (ULONG_PTR)present };
+        tt_RaiseException(0xC0000005u, 0, 2, info);
+        return ST_ACCESS_VIOLATION;
+    }
+    if (!ns || !tt_mem_readable(ns, sizeof *ns)) {
+        *in_schema = FALSE; *present = FALSE;
+        ULONG_PTR info[2] = { 0u, (ULONG_PTR)ns };
+        tt_RaiseException(0xC0000005u, 0, 2, info);
+        return ST_ACCESS_VIOLATION;
+    }
     int rc = apiset_name(ns, name, sizeof name);
-    if (rc == -2) return ST_ACCESS_VIOLATION;
+    if (rc == -2) {
+        *in_schema = FALSE; *present = FALSE;
+        ULONG_PTR info[2] = { 0u, (ULONG_PTR)ns->Buffer };
+        tt_RaiseException(0xC0000005u, 0, 2, info);
+        return ST_ACCESS_VIOLATION;
+    }
     BOOLEAN ins = FALSE, pres = FALSE;
     NTSTATUS pst = STATUS_SUCCESS;
     if (rc != 0) {

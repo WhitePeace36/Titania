@@ -25,6 +25,7 @@
 typedef DWORD COLORREF;
 typedef LRESULT (WINAPI *WNDPROC_)(HWND, UINT, WPARAM, LPARAM);
 typedef LRESULT (WINAPI *SUBCLASSPROC_)(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 
 namespace {
 template <class F> F u32(const char *name) { return (F)tt_builtin_lookup("user32", name); }
@@ -5623,15 +5624,23 @@ static_assert(sizeof(READERMODEINFO_cc) == (TT_64 ? 56 : 28), "READERMODEINFO la
 static WINAPI void tt_DoReaderMode(const READERMODEINFO_cc *prmi)
 {
     if (!prmi || !tt_mem_readable(prmi, sizeof(*prmi))) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        ULONG_PTR info[2] = { 0u, (ULONG_PTR)prmi };
+        tt_RaiseException(0xC0000005u, 0, 2, info);
         return;
     }
-    if (prmi->cbSize != sizeof(*prmi) || !prmi->hwnd || !tt_window_get(prmi->hwnd) || !prmi->pfnScroll) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+    if (prmi->cbSize != sizeof(*prmi) || !prmi->hwnd) return;
+    if (!tt_window_get(prmi->hwnd)) {
+        tt_set_last_error(1400u /* ERROR_INVALID_WINDOW_HANDLE */);
+        return;
+    }
+    if (!prmi->pfnScroll || !tt_mem_readable(prmi->pfnScroll, 1)) {
+        ULONG_PTR info[2] = { 0u, (ULONG_PTR)prmi->pfnScroll };
+        tt_RaiseException(0xC0000005u, 0, 2, info);
         return;
     }
     if (prmi->prc && !tt_mem_readable(prmi->prc, 16)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        ULONG_PTR info[2] = { 0u, (ULONG_PTR)prmi->prc };
+        tt_RaiseException(0xC0000005u, 0, 2, info);
         return;
     }
     tt_set_last_error(0);
@@ -5639,14 +5648,8 @@ static WINAPI void tt_DoReaderMode(const READERMODEINFO_cc *prmi)
 
 static WINAPI DWORD tt_SHGetProcessDword(DWORD idProcess, LONG iIndex)
 {
-    auto gpid = TT_BUILTIN_FN("kernel32", GetCurrentProcessId, DWORD);
-    DWORD cur = gpid ? gpid() : 0;
-    if (idProcess && idProcess != cur) return 0;
-    if (iIndex == -4 /* GPD_HINSTANCE */) {
-        auto gmh = TT_BUILTIN_FN("kernel32", GetModuleHandleW, HMODULE, const WCHAR *);
-        return gmh ? (DWORD)(uintptr_t)gmh(nullptr) : 0;
-    }
-    return 0;
+    (void)idProcess; (void)iIndex;
+    return 0;   /* Win11 26100 comctl32 #389 always returns 0 */
 }
 
 static WINAPI BOOL tt_comctl32_ord_stub(void) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }

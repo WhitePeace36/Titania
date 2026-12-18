@@ -2476,6 +2476,7 @@ run "wave_1180_s98_winrt_storage_d3d (Wave 1180: Sweep98 D3+D5 Win11 26100 parit
 run "wave_1183_rtworkq_fiber_cb_final (Wave 1183: rtworkq AsyncResult callback lifetime stress + forged-fiber DeleteFiber + CertFindChainInStore/DP8ThreadPool callback probe)" "WAVE_1183 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1183_rtworkq_fiber_cb_final.exe
 run "wave_1178_s97_netapi_bt_cm_twin (Wave 1178: Sweep97 Domains 3 & 4 Win11 26100 parity across netapi32, twinapi.appcore, bluetoothapis, cryptui, sfc)" "WAVE_1178 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1178_s97_netapi_bt_cm_twin.exe
 run "wave_1182_s98_core_icu_net_sec (Wave 1182: Sweep98 D1+D2 Win11 26100 parity across ntdll, comdlg32, winspool, icu, wininet, dnsapi, kerberos, msv1_0, urlmon, shdocvw, msi)" "WAVE_1182 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_HEADLESS=1 TITANIA_STRICT=1 ../titania wave_1182_s98_core_icu_net_sec.exe
+run "wave_1181_s97_setup_shell_ole_ac (Wave 1181: Win11 26100 sweep97 D1/D2/D5 parity — setupapi/shell32/ole32/usrmarshal/comctl32/dwmapi/apiset/ntdll/security/bcrypt/wintrust)" "WAVE_1181 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_HEADLESS=1 TITANIA_STRICT=1 ../titania wave_1181_s97_setup_shell_ole_ac.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

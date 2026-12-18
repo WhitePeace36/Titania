@@ -1098,17 +1098,7 @@ static WINAPI NTSTATUS_ tt_BCryptDuplicateKey(void *key, void **out, BYTE *obj, 
     }
     ref<cng_akey> a(akey_get(key));
     if (!a) return ST_INVALID_HANDLE;
-    if (!out || !tt_mem_writable(out, sizeof *out)) return ST_INVALID_PARAMETER;
-    tt::ScopedLock l(a->lock);
-    cng_akey *n = new cng_akey();
-    if (a->prov) obj_ref(a->prov);
-    n->prov = a->prov; n->alg = a->alg; n->kind = a->kind; n->bits = a->bits; n->curve = a->curve; n->generic = a->generic;
-    n->finalized = a->finalized; n->priv = a->priv;
-    if (a->pk) { EVP_PKEY_up_ref(a->pk); n->pk = a->pk; }
-    if (a->params) { EVP_PKEY_up_ref(a->params); n->params = a->params; }
-    publish(n, MAGIC_AKEY);
-    *out = n;
-    return ST_OK;
+    return ST_NOT_SUPPORTED;   /* Win11 26100 BCryptDuplicateKey supports symmetric keys only */
 }
 /* BCryptDestroyKey: drops the handle; calls running on the key finish first */
 static WINAPI NTSTATUS_ tt_BCryptDestroyKey(void *k)

@@ -2365,16 +2365,16 @@ static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
         }
         return finish(r, cat, true, &verified_signer_der);
     }
-    if (d->dwUnionChoice == 5 /* WTD_CHOICE_CERT */ && d->pChoice) {
+    if (d->dwUnionChoice == 5 /* WTD_CHOICE_CERT */) {
         WINTRUST_CERT_INFO_ *ci = (WINTRUST_CERT_INFO_ *)d->pChoice;
         constexpr size_t MIN_CERT_INFO = offsetof(WINTRUST_CERT_INFO_, psCertContext) + sizeof(const CERT_CONTEXT *);
-        if (!tt_mem_readable(ci, sizeof(DWORD)) || ci->cbStruct < MIN_CERT_INFO ||
+        if (!ci || !tt_mem_readable(ci, sizeof(DWORD)) || ci->cbStruct < MIN_CERT_INFO ||
             !tt_mem_readable(ci, std::min<size_t>(ci->cbStruct, sizeof *ci)))
-            return finish((LONG)0x80070057, kEmptyBytes, false, nullptr);
+            return finish(ERROR_INVALID_PARAMETER, kEmptyBytes, false, nullptr);
         if (!ci->psCertContext || !tt_mem_readable(ci->psCertContext, sizeof(CERT_CONTEXT)) ||
             !ci->psCertContext->pbCertEncoded || !ci->psCertContext->cbCertEncoded ||
             !tt_mem_readable(ci->psCertContext->pbCertEncoded, ci->psCertContext->cbCertEncoded))
-            return finish((LONG)0x80070057, kEmptyBytes, false, nullptr);
+            return finish(ERROR_INVALID_PARAMETER, kEmptyBytes, false, nullptr);
         void *extra_store = store_new_memory();
         if (extra_store && ci->psCertContext->hCertStore)
             copy_store_into(extra_store, ci->psCertContext->hCertStore);

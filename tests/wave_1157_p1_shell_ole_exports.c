@@ -24,7 +24,25 @@
 #include <stdio.h>
 #include <string.h>
 #include <wchar.h>
+#include <setjmp.h>
 #include "abi32.h"
+
+static volatile LONG g_av_armed;
+static volatile DWORD g_av_code;
+static jmp_buf g_av_jb;
+static LONG CALLBACK w1157_veh(EXCEPTION_POINTERS *ep)
+{
+    if (!g_av_armed || ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION)
+        return EXCEPTION_CONTINUE_SEARCH;
+    g_av_armed = 0;
+    g_av_code = ep->ExceptionRecord->ExceptionCode;
+    longjmp(g_av_jb, 1);
+}
+#define CHECK_AV(expr) do { \
+    g_av_code = 0; \
+    if (setjmp(g_av_jb) == 0) { g_av_armed = 1; (void)(expr); g_av_armed = 0; } \
+    CHECK(g_av_code == EXCEPTION_ACCESS_VIOLATION); \
+} while (0)
 
 static int fails;
 #define CHECK(c) do { \
@@ -105,31 +123,32 @@ static void test_setupapi(void)
     if (pCreateGrp && pCloseGrp) {
         uint64_t g1 = 0, g2 = 0;
         SetLastError(0);
-        CHECK(!pCreateGrp(0, 0, 0, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+        CHECK(!pCreateGrp(0, 0, 0, NULL) && GetLastError() == ERROR_INVALID_DATA);
         CHECK(pCreateGrp(0, 0, 0, &g1) && g1 != 0);
         CHECK(pCreateGrp(0, 0, 0, &g2) && g2 != 0 && g2 != g1);
-        CHECK(pCloseGrp(0, (DWORD)g1));
+        CHECK(pCloseGrp(g1, 0));
         SetLastError(0);
-        CHECK(!pCloseGrp(0, (DWORD)g1) && GetLastError() == ERROR_INVALID_PARAMETER); /* double close */
+        CHECK(!pCloseGrp(g1, 0) && GetLastError() == ERROR_INVALID_PARAMETER); /* double close */
         SetLastError(0);
         CHECK(!pCloseGrp(0, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
-        CHECK(pCloseGrp(0, (DWORD)g2));
+        CHECK(pCloseGrp(g2, 0));
     }
 
     if (pCreateSecW && pCreateSecA && pCloseSec) {
         uint64_t t1 = 0, t2 = 0;
-        CHECK(pCreateSecW(L"sec1", 0, NULL, NULL) == ERROR_INVALID_PARAMETER);
-        CHECK(pCreateSecW((const WCHAR *)(uintptr_t)0x10, 0, NULL, &t1) == ERROR_INVALID_PARAMETER);
-        CHECK(pCreateSecW(L"sec1", 0, L"test.inf", &t1) == 0 && t1 != 0);
-        CHECK(pCreateSecA("sec2", 0, "test.inf", &t2) == 0 && t2 != 0 && t2 != t1);
-        CHECK(pCloseSec(t1, 0) == 0);
-        CHECK(pCloseSec(t1, 0) == ERROR_INVALID_PARAMETER); /* double close */
-        CHECK(pCloseSec(0, 0) == ERROR_INVALID_PARAMETER);
-        CHECK(pCloseSec(t2, 0) == 0);
+        CHECK(pCreateSecW(L"sec1", 0, NULL, NULL) == FALSE);
+        CHECK_AV(pCreateSecW((const WCHAR *)(uintptr_t)0x10, 0, NULL, &t1));
+        CHECK(pCreateSecW(L"sec1", 0, L"test.inf", &t1) == FALSE && t1 == 0);
+        CHECK(pCreateSecW(L"sec1", 1, L"test.inf", &t1) == TRUE && t1 != 0);
+        CHECK(pCreateSecA("sec2", 1, "test.inf", &t2) == TRUE && t2 != 0 && t2 != t1);
+        CHECK(pCloseSec(t1, 0) == TRUE);
+        CHECK(pCloseSec(t1, 0) == FALSE); /* double close */
+        CHECK(pCloseSec(0, 0) == FALSE);
+        CHECK(pCloseSec(t2, 0) == TRUE);
     }
 
     if (pEnumDrp) {
-        CHECK(pEnumDrp(NULL, NULL) == ERROR_INVALID_PARAMETER);
+        CHECK_AV(pEnumDrp(NULL, NULL));
         CHECK(pEnumDrp((void *)dummy_scroll, NULL) == 0);
     }
 
@@ -138,35 +157,41 @@ static void test_setupapi(void)
     CHECK(n > 0 && n < MAX_PATH);
     if (n > 0 && GetTempFileNameW(tmp_dir, L"w11", 0, tmp_file)) {
         const WCHAR *missing = L"C:\\no_such_file_wave_1157_99999.dat";
-        BOOL flag = FALSE;
+        BOOL flag = TRUE;
         if (pAclIntact && pContentIntact && pIsPnp && pRepair && pLkg && pUninstCat) {
             SetLastError(0);
-            CHECK(!pAclIntact(NULL, &flag) && GetLastError() == ERROR_INVALID_PARAMETER);
-            CHECK(!pAclIntact(tmp_file, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
-            CHECK(!pAclIntact(missing, &flag) && GetLastError() == ERROR_FILE_NOT_FOUND && !flag);
-            CHECK(pAclIntact(tmp_file, &flag) && flag);
-
-            flag = FALSE;
-            CHECK(!pContentIntact(missing, &flag) && GetLastError() == ERROR_FILE_NOT_FOUND);
-            CHECK(pContentIntact(tmp_file, &flag) && flag);
+            CHECK(pAclIntact(NULL, &flag) && flag == TRUE && GetLastError() == 0);
+            CHECK(pAclIntact(tmp_file, NULL) && GetLastError() == 0);
+            CHECK(pAclIntact(missing, &flag) && !flag && GetLastError() == 0);
+            flag = TRUE;
+            CHECK(pAclIntact(tmp_file, &flag) && !flag && GetLastError() == 0);
 
             flag = TRUE;
-            CHECK(!pIsPnp(missing, &flag) && GetLastError() == ERROR_FILE_NOT_FOUND);
-            CHECK(pIsPnp(tmp_file, &flag) && !flag);
+            CHECK(pContentIntact(missing, &flag) && !flag && GetLastError() == 0);
+            flag = TRUE;
+            CHECK(pContentIntact(tmp_file, &flag) && !flag && GetLastError() == 0);
 
-            CHECK(pRepair(NULL) == ERROR_INVALID_PARAMETER);
+            flag = TRUE;
+            CHECK(pIsPnp(missing, &flag) && !flag && GetLastError() == 0);
+            flag = TRUE;
+            CHECK(pIsPnp(tmp_file, &flag) && !flag && GetLastError() == 0);
+
+            CHECK(pRepair(NULL) == ERROR_BAD_ARGUMENTS);
             CHECK(pRepair(missing) == ERROR_FILE_NOT_FOUND);
-            CHECK(pRepair(tmp_file) == 0);
+            CHECK(pRepair(tmp_file) == ERROR_FILE_NOT_FOUND);
 
             SetLastError(0);
-            CHECK(!pLkg(NULL, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
-            CHECK(!pLkg(missing, 0) && GetLastError() == ERROR_FILE_NOT_FOUND);
-            CHECK(pLkg(tmp_file, 0));
+            CHECK(!pLkg(NULL, 0) && GetLastError() == ERROR_INVALID_NAME);
+            SetLastError(0);
+            CHECK(!pLkg(missing, 0) && GetLastError() == ERROR_OLD_WIN_VERSION);
+            SetLastError(0);
+            CHECK(!pLkg(tmp_file, 0) && GetLastError() == 0);
 
-            CHECK(pUninstCat(NULL) == ERROR_INVALID_PARAMETER);
-            CHECK(pUninstCat(missing) == ERROR_FILE_NOT_FOUND);
+            CHECK_AV(pUninstCat(NULL));
+            CHECK(pUninstCat(missing) == 0);
             CHECK(pUninstCat(tmp_file) == 0);
-            CHECK(GetFileAttributesW(tmp_file) == INVALID_FILE_ATTRIBUTES);
+            CHECK(GetFileAttributesW(tmp_file) != INVALID_FILE_ATTRIBUTES);
+            DeleteFileW(tmp_file);
         } else {
             DeleteFileW(tmp_file);
         }
@@ -210,7 +235,7 @@ static void test_shell32(void)
     void (WINAPI *pPurge)(int) = (void *)GetProcAddress(m, "SHELL32_PurgeSystemIcon");
     int (WINAPI *pAddSparse)(const WCHAR *, int, UINT) = (void *)GetProcAddress(m, "SHELL32_SHAddSparseIcon");
     HRESULT (WINAPI *pStamp)(const WCHAR *, HICON, HICON *) = (void *)GetProcAddress(m, "SHELL32_StampIconForFile");
-    HRESULT (WINAPI *pDpiSize)(HWND, int, int *) = (void *)GetProcAddress(m, "SHELL32_GetDPIAdjustedLogicalSize");
+    int (WINAPI *pDpiSize)(HWND, int, int) = (void *)GetProcAddress(m, "SHELL32_GetDPIAdjustedLogicalSize");
     HRESULT (WINAPI *pShowDesk)(const GUID *) = (void *)GetProcAddress(m, "SHELL32_ShowHideIconOnlyOnDesktop");
     HRESULT (WINAPI *pVerifyTrust)(const WCHAR *, HANDLE, HWND, DWORD, DWORD *) = (void *)GetProcAddress(m, "SHELL32_VerifySaferTrust");
     BOOL (WINAPI *pIsVirt)(const WCHAR *) = (void *)GetProcAddress(m, "SHELL32_SHIsVirtualDevice");
@@ -227,11 +252,13 @@ static void test_shell32(void)
         CHECK(GetLastError() == ERROR_INVALID_PARAMETER);
 
         SetLastError(0);
-        pPrnRunW(NULL, NULL, L"not_a_number,MyPrinter", SW_SHOWNORMAL);
+        WCHAR cmd_bad[] = L"not_a_number,MyPrinter";
+        pPrnRunW(NULL, NULL, cmd_bad, SW_SHOWNORMAL);
         CHECK(GetLastError() == ERROR_INVALID_PARAMETER);
 
         SetLastError(0);
-        pPrnRunW(NULL, NULL, L"7,ignored", SW_SHOWNORMAL);
+        WCHAR cmd_unsup[] = L"7,ignored";
+        pPrnRunW(NULL, NULL, cmd_unsup, SW_SHOWNORMAL);
         CHECK(GetLastError() == ERROR_NOT_SUPPORTED);
 
         SetLastError(0);
@@ -279,7 +306,7 @@ static void test_shell32(void)
 
     if (pStamp) {
         HICON out = (HICON)(uintptr_t)0xdead;
-        CHECK(pStamp(L"C:\\a.txt", NULL, NULL) == E_POINTER);
+        CHECK_AV(pStamp(L"C:\\a.txt", NULL, NULL));
         CHECK(pStamp(NULL, NULL, &out) == E_INVALIDARG && out == NULL);
         HICON src = LoadIconW(NULL, (LPCWSTR)IDI_APPLICATION);
         CHECK(src != NULL);
@@ -290,26 +317,25 @@ static void test_shell32(void)
     }
 
     if (pDpiSize) {
-        int scaled = -1;
-        CHECK(pDpiSize(NULL, 96, NULL) == E_INVALIDARG);
-        CHECK(pDpiSize(NULL, 96, &scaled) == S_OK && scaled >= 96);
+        CHECK(pDpiSize(NULL, 96, 0) >= 96);
+        CHECK(pDpiSize(NULL, 24, 0) >= 24);
     }
 
     if (pShowDesk) {
         GUID g = { 0x11223344, 0x5566, 0x7788, {1,2,3,4,5,6,7,8} };
-        CHECK(pShowDesk(NULL) == E_INVALIDARG);
+        CHECK_AV(pShowDesk(NULL));
         CHECK(pShowDesk(&g) == S_OK);
     }
 
     if (pVerifyTrust && pIsVirt && pUpdRb) {
         DWORD trust = 99;
-        CHECK(pVerifyTrust(NULL, NULL, NULL, 0, &trust) == E_INVALIDARG && trust == 0);
-        CHECK(pVerifyTrust((const WCHAR *)(uintptr_t)0x10, NULL, NULL, 0, &trust) == E_INVALIDARG);
+        CHECK(pVerifyTrust(NULL, NULL, NULL, 0, &trust) == S_OK && trust == 0);
+        CHECK(pVerifyTrust((const WCHAR *)(uintptr_t)0x10, NULL, NULL, 0, &trust) == S_OK);
         CHECK(pVerifyTrust(L"C:\\Windows\\System32\\kernel32.dll", NULL, NULL, 0, &trust) == S_OK);
         CHECK(pIsVirt(NULL) == FALSE);
         CHECK(pIsVirt((const WCHAR *)(uintptr_t)0x10) == FALSE);
         CHECK(pIsVirt(L"C:\\Windows") == FALSE);
-        CHECK(pUpdRb() == S_OK);
+        CHECK(pUpdRb() == S_FALSE);
     }
 
 #ifdef __i386__
@@ -344,8 +370,8 @@ static void test_ole32(void)
     static const GUID kMissingFmt = { 0xDEADBEEF, 0x0000, 0x0000, { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 } };
 
     if (pReadProps && pWriteProps) {
-        CHECK(pWriteProps(NULL, &kFmtId, 0, 0, NULL, NULL) == E_INVALIDARG);
-        CHECK(pReadProps(NULL, &kFmtId, 0, 0, NULL, NULL) == E_INVALIDARG);
+        CHECK_AV(pWriteProps(NULL, &kFmtId, 0, 0, NULL, NULL));
+        CHECK_AV(pReadProps(NULL, &kFmtId, 0, 0, NULL, NULL));
 
         ILockBytes *lb = NULL;
         IStorage *stg = NULL;
@@ -412,15 +438,13 @@ static void test_comctl32(void)
     CHECK(pDoReaderMode && pGetProcDword);
 
     if (pDoReaderMode) {
-        SetLastError(0);
-        pDoReaderMode(NULL);
-        CHECK(GetLastError() == ERROR_INVALID_PARAMETER);
+        CHECK_AV(pDoReaderMode(NULL));
 
         READERMODEINFO_T bad = { 0 };
         bad.cbSize = 4;
         SetLastError(0);
         pDoReaderMode(&bad);
-        CHECK(GetLastError() == ERROR_INVALID_PARAMETER);
+        CHECK(GetLastError() == 0);
 
         HWND hw = CreateWindowA("STATIC", "w1157_rm", WS_OVERLAPPEDWINDOW, 0, 0, 64, 64, NULL, NULL, NULL, NULL);
         CHECK(hw != NULL);
@@ -436,24 +460,22 @@ static void test_comctl32(void)
             CHECK(GetLastError() == 0);
 
             good.pfnScroll = NULL;
-            SetLastError(0);
-            pDoReaderMode(&good);
-            CHECK(GetLastError() == ERROR_INVALID_PARAMETER);
+            CHECK_AV(pDoReaderMode(&good));
             DestroyWindow(hw);
         }
     }
 
     if (pGetProcDword) {
-        DWORD hinst = pGetProcDword(0, -4 /* GPD_HINSTANCE */);
-        CHECK(hinst == (DWORD)(uintptr_t)GetModuleHandleW(NULL));
-        CHECK(pGetProcDword(GetCurrentProcessId(), -4) == hinst);
+        CHECK(pGetProcDword(0, -4 /* GPD_HINSTANCE */) == 0);
+        CHECK(pGetProcDword(GetCurrentProcessId(), -4) == 0);
         CHECK(pGetProcDword(0, 999) == 0);
         CHECK(pGetProcDword(0x7FFFFFFEu, -4) == 0);
     }
 
 #ifdef __i386__
     if (pDoReaderMode && pGetProcDword) {
-        unsigned a1[1] = { 0 }, a2[2] = { 0, 0 };
+        READERMODEINFO_T bad_abi = { 0 };
+        unsigned a1[1] = { (unsigned)(uintptr_t)&bad_abi }, a2[2] = { 0, 0 };
         CHECK(abi32_esp_drift((const void *)pDoReaderMode, a1, 1, 0, NULL) == 0);
         CHECK(abi32_esp_drift((const void *)pGetProcDword, a2, 2, 0, NULL) == 0);
     }
@@ -483,7 +505,7 @@ static void test_dwmapi(void)
 
     if (pAllocSD && pFreeSD) {
         void *sd = NULL;
-        CHECK(pAllocSD(0, NULL) == E_INVALIDARG);
+        CHECK_AV(pAllocSD(0, NULL));
         CHECK(pAllocSD(0, &sd) == S_OK && sd != NULL);
         if (sd) {
             CHECK(IsValidSecurityDescriptor(sd));
@@ -495,29 +517,27 @@ static void test_dwmapi(void)
     if (pSetXform && pGetXform) {
         MIL_MATRIX_3X2D m_in = { 2.0, 0.5, -0.5, 2.0, 10.0, 20.0 };
         MIL_MATRIX_3X2D m_out = { 0 };
-        MIL_MATRIX_3X2D ident = { 1.0, 0.0, 0.0, 1.0, 0.0, 0.0 };
         CHECK(pSetXform(1, &m_in) == (HRESULT)0x80263001);
-        CHECK(pSetXform(0, NULL) == E_INVALIDARG);
-        CHECK(pSetXform(0, &m_in) == S_OK);
-        CHECK(pGetXform(0, &m_out) == S_OK);
-        CHECK(m_out.S_11 == 2.0 && m_out.S_12 == 0.5 && m_out.DX == 10.0 && m_out.DY == 20.0);
-        CHECK(pSetXform(0, &ident) == S_OK);
+        CHECK(pSetXform(0, NULL) == (HRESULT)0x80263001);
+        CHECK(pSetXform(0, &m_in) == (HRESULT)0x80263001);
+        CHECK(pGetXform(0, &m_out) == (HRESULT)0x80263001);
     }
 
     if (pRegThumb && pUnregThumb && pQueryThumbType) {
         DWORD ttype = 99;
         CHECK(pQueryThumbType(NULL, NULL) == E_INVALIDARG);
-        CHECK(pQueryThumbType(NULL, &ttype) == E_HANDLE && ttype == 0);
-        CHECK(pQueryThumbType((HANDLE)(uintptr_t)0xdeadbeef, &ttype) == E_HANDLE);
+        CHECK(pQueryThumbType(NULL, &ttype) == E_INVALIDARG && ttype == 99);
+        CHECK(pQueryThumbType((HANDLE)(uintptr_t)0xdeadbeef, &ttype) == E_INVALIDARG && ttype == 99);
 
         HWND h1 = CreateWindowA("STATIC", "dwm_dst", WS_OVERLAPPEDWINDOW, 0, 0, 64, 64, NULL, NULL, NULL, NULL);
         HWND h2 = CreateWindowA("STATIC", "dwm_src", WS_OVERLAPPEDWINDOW, 0, 0, 64, 64, NULL, NULL, NULL, NULL);
         if (h1 && h2) {
             HANDLE th = NULL;
             if (SUCCEEDED(pRegThumb(h1, h2, &th)) && th) {
-                CHECK(pQueryThumbType(th, &ttype) == S_OK && ttype == 1);
+                CHECK(pQueryThumbType(th, &ttype) == S_OK && ttype == 2);
                 CHECK(pUnregThumb(th) == S_OK);
-                CHECK(pQueryThumbType(th, &ttype) == E_HANDLE);
+                ttype = 99;
+                CHECK(pQueryThumbType(th, &ttype) == E_INVALIDARG && ttype == 99);
             }
         }
         if (h1) DestroyWindow(h1);
@@ -526,11 +546,11 @@ static void test_dwmapi(void)
 
     if (pGetAssess && pGetAssessUse && pSetAssessUse) {
         DWORD v = 0;
-        CHECK(pGetAssess(NULL) == E_INVALIDARG);
-        CHECK(pGetAssess(&v) == S_OK && v > 0);
+        CHECK(pGetAssess(NULL) == (HRESULT)0x80263001);
+        CHECK(pGetAssess(&v) == (HRESULT)0x80263001 && v == 0);
         CHECK(pGetAssessUse(NULL) == E_INVALIDARG);
         CHECK(pSetAssessUse(42) == S_OK);
-        CHECK(pGetAssessUse(&v) == S_OK && v == 42);
+        CHECK(pGetAssessUse(&v) == E_INVALIDARG && v == 0);
         CHECK(pSetAssessUse(0) == S_OK);
     }
 
@@ -539,6 +559,7 @@ static void test_dwmapi(void)
 
 int main(void)
 {
+    PVOID vh = AddVectoredExceptionHandler(1, w1157_veh);
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     test_setupapi();
     test_shell32();
@@ -546,6 +567,7 @@ int main(void)
     test_comctl32();
     test_dwmapi();
     CoUninitialize();
+    if (vh) RemoveVectoredExceptionHandler(vh);
     if (fails) {
         printf("WAVE_1157 FAILED (%d)\n", fails);
         return 1;

@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <setjmp.h>
 
 static int failures = 0;
 #define CHECK(cond, fmt, ...) do { \
@@ -586,7 +587,7 @@ static void test_working_set(void)
     }
 }
 
-/* ---- 7. RtlUnicodeStringToAnsiString(alloc=FALSE) MaximumLength==0 -> Length=0 ---- */
+    /* ---- 7. RtlUnicodeStringToAnsiString(alloc=FALSE) MaximumLength==0 preserves Length (Win11 26100) ---- */
 typedef NTSTATUS (WINAPI *pRtlU2A_t)(ANSI_STRING *, const UNICODE_STRING *, BOOLEAN);
 static void test_rtl_u2a_zero_maxlen(void)
 {
@@ -598,12 +599,23 @@ static void test_rtl_u2a_zero_maxlen(void)
     char buf[8] = "ZZZZZZZ";
     ANSI_STRING dst = { 99, 0, buf };
     NTSTATUS st = pU2A(&dst, &src, FALSE);
-    CHECK(st == (NTSTATUS)0x80000005u && dst.Length == 0 && buf[0] == 'Z',
+    CHECK(st == (NTSTATUS)0x80000005u && dst.Length == 99 && buf[0] == 'Z',
           "RtlUnicodeStringToAnsiString(MaxLen=0): st=%#lx len=%u buf0=%c",
           (unsigned long)st, (unsigned)dst.Length, buf[0]);
 }
 
 /* ---- 8. CheckTokenMembership pointer probes & restricted-SID enforcement ---- */
+static volatile LONG g_ctm_armed;
+static volatile DWORD g_ctm_exc;
+static jmp_buf g_ctm_jb;
+static LONG CALLBACK ctm_veh(EXCEPTION_POINTERS *ep)
+{
+    if (!g_ctm_armed || ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION)
+        return EXCEPTION_CONTINUE_SEARCH;
+    g_ctm_armed = 0;
+    g_ctm_exc = ep->ExceptionRecord->ExceptionCode;
+    longjmp(g_ctm_jb, 1);
+}
 static void test_check_token_membership(void)
 {
     BYTE sid_world[SECURITY_MAX_SID_SIZE], sid_users[SECURITY_MAX_SID_SIZE];
@@ -616,19 +628,31 @@ static void test_check_token_membership(void)
     CHECK(ro && na, "VirtualAlloc ro/na");
     if (ro && na) {
         BOOL member = TRUE;
-        SetLastError(0);
-        CHECK(!CheckTokenMembership(NULL, sid_world, (BOOL *)ro) && GetLastError() == ERROR_NOACCESS,
-              "CheckTokenMembership RO out -> ERROR_NOACCESS (err=%lu)", GetLastError());
+        PVOID vh = AddVectoredExceptionHandler(1, ctm_veh);
+        g_ctm_exc = 0;
+        if (setjmp(g_ctm_jb) == 0) {
+            g_ctm_armed = 1;
+            CheckTokenMembership(NULL, sid_world, (BOOL *)ro);
+            g_ctm_armed = 0;
+        }
+        CHECK(g_ctm_exc == EXCEPTION_ACCESS_VIOLATION,
+              "CheckTokenMembership RO out -> AV (exc=%#lx)", (unsigned long)g_ctm_exc);
         SetLastError(0);
         CHECK(!CheckTokenMembership(NULL, na, &member) && GetLastError() == ERROR_NOACCESS,
               "CheckTokenMembership NA sid -> ERROR_NOACCESS (err=%lu)", GetLastError());
         typedef BOOL (WINAPI *pCtme_t)(HANDLE, PSID, DWORD, BOOL *);
         pCtme_t pCtme = (pCtme_t)(void *)GetProcAddress(GetModuleHandleA("kernelbase.dll"), "CheckTokenMembershipEx");
         if (pCtme) {
-            SetLastError(0);
-            CHECK(!pCtme(NULL, sid_world, 0xFF, (BOOL *)ro) && GetLastError() == ERROR_NOACCESS,
-                  "CheckTokenMembershipEx bad flags + RO out -> ERROR_NOACCESS (err=%lu)", GetLastError());
+            g_ctm_exc = 0;
+            if (setjmp(g_ctm_jb) == 0) {
+                g_ctm_armed = 1;
+                pCtme(NULL, sid_world, 0xFF, (BOOL *)ro);
+                g_ctm_armed = 0;
+            }
+            CHECK(g_ctm_exc == EXCEPTION_ACCESS_VIOLATION,
+                  "CheckTokenMembershipEx bad flags + RO out -> AV (exc=%#lx)", (unsigned long)g_ctm_exc);
         }
+        if (vh) RemoveVectoredExceptionHandler(vh);
         VirtualFree(ro, 0, MEM_RELEASE);
         VirtualFree(na, 0, MEM_RELEASE);
     }

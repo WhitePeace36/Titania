@@ -299,18 +299,11 @@ NTSTATUS process_id_info(void *buf, ULONG len, ULONG *ret)
     struct PII { HANDLE ProcessId; UNICODE_STRING ImageName; };
     ULONG sz = sizeof(PII);
 #if !TT_64
-    /* WoW64 whNtQuerySystemInformation(88) reads the structure before it checks the length: no buffer is an access
-     * violation, the Idle process (0) STATUS_INVALID_CID (Win11 26100 state oracle: lengths 1, 4, 65536), any other
-     * length STATUS_INVALID_PARAMETER */
+    /* WoW64 whNtQuerySystemInformation(88) ignores SystemInformationLength and always thunks a 12-byte
+     * 32-bit SYSTEM_PROCESS_ID_INFORMATION to 64-bit before calling the kernel (Win11 26100). */
     if (!buf) return (NTSTATUS)0xC0000005u;
-    if (len != sizeof(PII)) {
-        NTSTATUS pst = 0;
-        HANDLE pid0 = nullptr;
-        if (!tt_probe_read_range(buf, sizeof pid0, &pst)) return pst;
-        memcpy(&pid0, buf, sizeof pid0);
-        if (ret) memcpy(ret, &sz, sizeof sz);
-        return pid0 ? ST_INVALID_PARAMETER : ST_INVALID_CID;
-    }
+    NTSTATUS pst0 = 0;
+    if (!tt_probe_read_range(buf, sizeof(PII), &pst0)) return pst0;
 #else
     if (len != sizeof(PII) || !buf) {
         if (ret) memcpy(ret, &sz, sizeof sz);

@@ -27,6 +27,7 @@ typedef void *HKEY;
 #define W(s) ((const WCHAR *)(s))
 
 /* Internal hooks from shfileinfo.cpp */
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 extern void tt_shfileinfo_get_image_lists(void **large_out, void **small_out);
 extern int tt_shfileinfo_cached_index(const WCHAR *path, int index);
 extern HANDLE tt_shfileinfo_load_icon(const WCHAR *path, int index, int size);
@@ -3186,12 +3187,23 @@ static WINAPI void tt_Options_RunDLLA(HWND, HINSTANCE, const char *, int) {}
 static WINAPI void tt_Options_RunDLLW(HWND, HINSTANCE, const WCHAR *, int) {}
 static WINAPI void tt_PrepareDiscForBurnRunDllW(HWND, HINSTANCE, const WCHAR *, int) {}
 /* Parse "<action>,<printer>[,<arg2>]" and dispatch to SHInvokePrinterCommandW. */
+static void raise_av_sh(bool write, const void *addr)
+{
+    ULONG_PTR info[2] = { write ? 1u : 0u, (ULONG_PTR)addr };
+    tt_RaiseException(0xC0000005u, 0, 2, info);
+}
 static WINAPI void tt_PrintersGetCommand_RunDLLW(HWND hwnd, HINSTANCE hinst, const WCHAR *cmd, int show)
 {
     (void)hinst; (void)show;
     wstr s;
     if (!safe_read_w(cmd, s, 4096) || s.empty()) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return;
+    }
+    /* Win11 shell32 tokenizes lpCmdLine in-place at ','; read-only literal with ',' faults with 0xC0000005. */
+    size_t comma = s.find((WCHAR)',');
+    if (comma != wstr::npos && !tt_mem_writable((void *)(cmd + comma), sizeof(WCHAR))) {
+        raise_av_sh(true, cmd + comma);
         return;
     }
     size_t i = 0;
@@ -3406,7 +3418,10 @@ static WINAPI int tt_SHELL32_SHAddSparseIcon(const WCHAR *path, int icon_id, UIN
 }
 static WINAPI HRESULT tt_SHELL32_StampIconForFile(const WCHAR *path, HICON hicon, HICON *phiconOut)
 {
-    if (!phiconOut || !tt_mem_writable(phiconOut, sizeof(*phiconOut))) return E_POINTER;
+    if (!phiconOut || !tt_mem_writable(phiconOut, sizeof(*phiconOut))) {
+        raise_av_sh(true, phiconOut);
+        return E_POINTER;
+    }
     *phiconOut = nullptr;
     wstr raw;
     if (!hicon || !safe_read_w(path, raw, 4096) || raw.empty()) return E_INVALIDARG;
@@ -3443,12 +3458,16 @@ static WINAPI HRESULT tt_SHELL32_GetThumbnailAdornerFromFactory2(void *, DWORD, 
 }
 static WINAPI HRESULT tt_SHELL32_ShowHideIconOnlyOnDesktop(const GUID *pclsid)
 {
-    if (!pclsid || !tt_mem_readable(pclsid, sizeof(GUID))) return E_INVALIDARG;
+    if (!pclsid || !tt_mem_readable(pclsid, sizeof(GUID))) {
+        raise_av_sh(false, pclsid);
+        return E_INVALIDARG;
+    }
     return S_OK;
 }
-static WINAPI HRESULT tt_SHELL32_GetDPIAdjustedLogicalSize(HWND hwnd, int logical, int *pOut)
+/* Win11 26100 returns the DPI-adjusted logical size directly as int (not HRESULT + out ptr). */
+static WINAPI int tt_SHELL32_GetDPIAdjustedLogicalSize(HWND hwnd, int logical, int reserved)
 {
-    if (!pOut || !tt_mem_writable(pOut, sizeof(*pOut))) return E_INVALIDARG;
+    (void)reserved;
     UINT dpi = 96u;
     if (hwnd) {
         auto gdw = TT_BUILTIN_FN("user32", GetDpiForWindow, UINT, HWND);
@@ -3464,8 +3483,7 @@ static WINAPI HRESULT tt_SHELL32_GetDPIAdjustedLogicalSize(HWND hwnd, int logica
         }
     }
     int64_t num = (int64_t)logical * (int64_t)dpi;
-    *pOut = (int)(num >= 0 ? (num + 48) / 96 : (num - 48) / 96);
-    return S_OK;
+    return (int)(num >= 0 ? (num + 48) / 96 : (num - 48) / 96);
 }
 
 TT_EXPORTS("shell32", shell32_ui,

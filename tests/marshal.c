@@ -447,9 +447,9 @@ static void test_handles(void)
     HDC_UserMarshal(&flags_local, wire, &dc);
     CHECK(HDC_UserUnmarshal(&flags_local, wire, &dcb) == wire + 8 && dcb == dc);
 
-    /* CLIPFORMAT: predefined in-process, registered formats by name to other machines */
+    /* CLIPFORMAT: Win11 26100 x64 adds +4 unused bytes to all CLIPFORMAT_UserSize results */
     CLIPFORMAT cf = CF_TEXT, cfb = 0;
-    CHECK(CLIPFORMAT_UserSize(&flags_local, 0, &cf) == 8);
+    CHECK(CLIPFORMAT_UserSize(&flags_local, 0, &cf) == (sizeof(void *) == 8 ? 12u : 8u));
     end = CLIPFORMAT_UserMarshal(&flags_local, wire, &cf);
     CHECK(end == wire + 8 && w[0] == WDT_INPROC_CALL && w[1] == CF_TEXT);
     CHECK(CLIPFORMAT_UserUnmarshal(&flags_local, wire, &cfb) == end && cfb == CF_TEXT);

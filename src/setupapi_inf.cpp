@@ -43,8 +43,15 @@ using msi::wc;
 using msi::u8;
 
 typedef HANDLE HKEY;
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 
 namespace {
+
+static void raise_av(bool write, const void *addr)
+{
+    ULONG_PTR info[2] = { write ? 1u : 0u, (ULONG_PTR)addr };
+    tt_RaiseException(0xC0000005u, 0, 2, info);
+}
 
 /* ------------------------------------------------------------------ constants */
 
@@ -7983,7 +7990,7 @@ static WINAPI BOOL tt_SetupInstallLogCreateEventGroup(uint64_t token, DWORD flag
 {
     (void)token; (void)flags; (void)a3;
     if (!group_out || !tt_mem_writable(group_out, sizeof(uint64_t))) {
-        set_error(ERR_INVALID_PARAMETER);
+        set_error(ERR_INVALID_DATA);
         return FALSE;
     }
     uint64_t id = 0;
@@ -7998,23 +8005,24 @@ static WINAPI BOOL tt_SetupInstallLogCreateEventGroup(uint64_t token, DWORD flag
     set_error(0);
     return TRUE;
 }
-static WINAPI BOOL tt_SetupInstallLogCloseEventGroup(uint64_t token, DWORD group)
+static WINAPI BOOL tt_SetupInstallLogCloseEventGroup(uint64_t token, DWORD status)
 {
-    (void)token;
-    if (!group) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    (void)status;
+    if (!token) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     bool found = false;
     {
         tt::ScopedLock l(g_setup_misc_lock);
-        found = g_log_event_groups.erase((uint64_t)group) > 0;
+        found = g_log_event_groups.erase(token) > 0;
     }
     if (!found) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     set_error(0);
     return TRUE;
 }
 
-static DWORD alloc_text_log_section(uint64_t *token_out)
+static DWORD alloc_text_log_section(DWORD flags, uint64_t *token_out)
 {
-    if (!token_out || !tt_mem_writable(token_out, sizeof(uint64_t))) return ERR_INVALID_PARAMETER;
+    if (!token_out || !tt_mem_writable(token_out, sizeof(uint64_t))) return FALSE;
+    if (!flags) { *token_out = 0; return FALSE; }
     uint64_t tok = 0;
     {
         tt::ScopedLock l(g_setup_misc_lock);
@@ -8024,30 +8032,28 @@ static DWORD alloc_text_log_section(uint64_t *token_out)
         g_text_log_sections.insert(tok);
     }
     *token_out = tok;
-    return 0;
+    return TRUE;
 }
 static WINAPI DWORD tt_pSetupCreateTextLogSectionW(const WCHAR *name, DWORD flags, const WCHAR *inf, uint64_t *token_out)
 {
-    (void)flags;
     ustr s;
-    if (name && !probe_wstr_in(name, s)) return ERR_INVALID_PARAMETER;
-    if (inf && !probe_wstr_in(inf, s)) return ERR_INVALID_PARAMETER;
-    return alloc_text_log_section(token_out);
+    if (name && !probe_wstr_in(name, s)) { raise_av(false, name); return FALSE; }
+    if (inf && !probe_wstr_in(inf, s)) { raise_av(false, inf); return FALSE; }
+    return alloc_text_log_section(flags, token_out);
 }
 static WINAPI DWORD tt_pSetupCreateTextLogSectionA(const char *name, DWORD flags, const char *inf, uint64_t *token_out)
 {
-    (void)flags;
     ustr s;
-    if (name && !probe_astr_in(name, s)) return ERR_INVALID_PARAMETER;
-    if (inf && !probe_astr_in(inf, s)) return ERR_INVALID_PARAMETER;
-    return alloc_text_log_section(token_out);
+    if (name && !probe_astr_in(name, s)) { raise_av(false, name); return FALSE; }
+    if (inf && !probe_astr_in(inf, s)) { raise_av(false, inf); return FALSE; }
+    return alloc_text_log_section(flags, token_out);
 }
 static WINAPI DWORD tt_pSetupCloseTextLogSection(uint64_t token, DWORD status)
 {
     (void)status;
-    if (!token) return ERR_INVALID_PARAMETER;
+    if (!token) return FALSE;
     tt::ScopedLock l(g_setup_misc_lock);
-    return g_text_log_sections.erase(token) > 0 ? 0u : ERR_INVALID_PARAMETER;
+    return g_text_log_sections.erase(token) > 0 ? TRUE : FALSE;
 }
 static CDECL void tt_pSetupWriteLogEntry(void *ctx, DWORD flags, DWORD msg_id, ...)
 { (void)ctx; (void)flags; (void)msg_id; }
@@ -8233,52 +8239,42 @@ static WINAPI BOOL tt_SetupVerifyInfFileA(const char *inf, void *alt, void *sign
     return TRUE;
 }
 
-/* PnP driver-protection helpers (5 exports) */
+/* PnP driver-protection helpers (5 exports; Win11 26100 DRP semantics) */
 static WINAPI DWORD tt_PnpEnumDrpFile(void *cb, void *ctx)
 {
     (void)ctx;
-    if (!cb) return ERR_INVALID_PARAMETER;
+    if (!cb || !tt_mem_readable(cb, 1)) { raise_av(false, cb); return ERR_INVALID_PARAMETER; }
     return 0;
+}
+static BOOL pnp_drp_query_false(const WCHAR *path, BOOL *out)
+{
+    if (!path) { set_error(0); return TRUE; }
+    ustr s;
+    if (!probe_wstr_in(path, s)) { raise_av(false, path); return FALSE; }
+    if (out) {
+        if (!tt_mem_writable(out, sizeof(BOOL))) { raise_av(true, out); return FALSE; }
+        *out = FALSE;
+    }
+    set_error(0);
+    return TRUE;
 }
 static WINAPI BOOL tt_PnpIsFileAclIntact(const WCHAR *path, BOOL *intact)
 {
-    ustr s;
-    if (!path || !probe_wstr_in(path, s) || s.empty() || !intact || !tt_mem_writable(intact, sizeof(BOOL))) {
-        set_error(ERR_INVALID_PARAMETER); return FALSE;
-    }
-    if (!tt_FileExists(wc(s), nullptr)) { *intact = FALSE; set_error(2u /* ERROR_FILE_NOT_FOUND */); return FALSE; }
-    *intact = TRUE;
-    set_error(0);
-    return TRUE;
+    return pnp_drp_query_false(path, intact);
 }
 static WINAPI BOOL tt_PnpIsFileContentIntact(const WCHAR *path, BOOL *intact)
 {
-    ustr s;
-    if (!path || !probe_wstr_in(path, s) || s.empty() || !intact || !tt_mem_writable(intact, sizeof(BOOL))) {
-        set_error(ERR_INVALID_PARAMETER); return FALSE;
-    }
-    if (!tt_FileExists(wc(s), nullptr)) { *intact = FALSE; set_error(2u /* ERROR_FILE_NOT_FOUND */); return FALSE; }
-    *intact = TRUE;
-    set_error(0);
-    return TRUE;
+    return pnp_drp_query_false(path, intact);
 }
 static WINAPI BOOL tt_PnpIsFilePnpDriver(const WCHAR *path, BOOL *is_drv)
 {
-    ustr s;
-    if (!path || !probe_wstr_in(path, s) || s.empty() || !is_drv || !tt_mem_writable(is_drv, sizeof(BOOL))) {
-        set_error(ERR_INVALID_PARAMETER); return FALSE;
-    }
-    *is_drv = FALSE;
-    if (!tt_FileExists(wc(s), nullptr)) { set_error(2u /* ERROR_FILE_NOT_FOUND */); return FALSE; }
-    set_error(0);
-    return TRUE;
+    return pnp_drp_query_false(path, is_drv);
 }
 static WINAPI DWORD tt_PnpRepairWindowsProtectedDriver(const WCHAR *path)
 {
     ustr s;
-    if (!path || !probe_wstr_in(path, s) || s.empty()) return ERR_INVALID_PARAMETER;
-    if (!tt_FileExists(wc(s), nullptr)) return 2u /* ERROR_FILE_NOT_FOUND */;
-    return 0;
+    if (!path || !probe_wstr_in(path, s) || s.empty()) return 160u /* ERROR_BAD_ARGUMENTS */;
+    return ERR_FILE_NOT_FOUND;
 }
 
 /* Internal pGetDriverPackageHash & remaining pSetup* helpers */
@@ -8312,10 +8308,11 @@ static WINAPI BOOL tt_pSetupDoLastKnownGoodBackup(const WCHAR *path, DWORD flags
 {
     (void)flags;
     ustr s;
-    if (!path || !probe_wstr_in(path, s) || s.empty()) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    if (!tt_FileExists(wc(s), nullptr)) { set_error(2u /* ERROR_FILE_NOT_FOUND */); return FALSE; }
-    set_error(0);
-    return TRUE;
+    if (!path || !probe_wstr_in(path, s) || s.empty()) { set_error(123u /* ERROR_INVALID_NAME */); return FALSE; }
+    /* Win11 26100 retired LKG backup: first non-NULL check reports ERROR_OLD_WIN_VERSION, subsequent calls preserve LastError. */
+    static std::atomic<bool> s_lkg_checked{ false };
+    if (!s_lkg_checked.exchange(true, std::memory_order_acq_rel)) set_error(1150u /* ERROR_OLD_WIN_VERSION */);
+    return FALSE;
 }
 static WINAPI BOOL tt_pSetupGetDriverDate(void *hinf, const WCHAR *sec, void *ft_out)
 {
@@ -8409,10 +8406,8 @@ static WINAPI BOOL tt_pSetupShouldDeviceBeExcluded(const WCHAR *hwid, void *hinf
 static WINAPI DWORD tt_pSetupUninstallCatalog(const WCHAR *cat_name)
 {
     ustr s;
-    if (!cat_name || !probe_wstr_in(cat_name, s) || s.empty()) return ERR_INVALID_PARAMETER;
-    if (!tt_FileExists(wc(s), nullptr)) return 2u /* ERROR_FILE_NOT_FOUND */;
-    auto del = k32<BOOL (WINAPI *)(const WCHAR *)>("DeleteFileW");
-    return (del && del(wc(s))) ? 0u : last_error();
+    if (!cat_name || !probe_wstr_in(cat_name, s)) { raise_av(false, cat_name); return ERR_INVALID_PARAMETER; }
+    return 0u;
 }
 
 } // namespace
