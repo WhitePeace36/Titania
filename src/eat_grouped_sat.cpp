@@ -42,6 +42,8 @@
 #include <unistd.h>
 #include <vector>
 
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
+
 /* Cross-TU tracked allocators & shared security tables */
 extern void *tt_schannel_ctx_buf_alloc(size_t n);
 extern void *tt_lsa_ret_alloc(size_t n);
@@ -375,6 +377,7 @@ constexpr ULONG SSPI_VER_1_     = 0x200;
 constexpr ULONG SSPI_VER_2_     = 0x201;
 constexpr ULONG SSPI_FL_ANSI_   = 0x1;
 constexpr ULONG SSPI_FL_UNI_    = 0x2;
+constexpr ULONG SSPI_FL_MARSH_  = 0x4;
 constexpr ULONG SSPI_FL_ENC_    = 0x10;
 
 struct sspi_auth_id_ex1 {
@@ -880,12 +883,12 @@ static WINAPI LONG tt_SaslEnumerateProfilesA(char **profile_list, ULONG *profile
         return SEC_INVALID_PARAM_;
     *profile_list = nullptr;
     *profile_count = 0;
-    static const char kProfs[] = "GSSAPI\0NTLM\0";
+    static const char kProfs[] = "GSSAPI\0";   /* Win11 26100: the one SASL profile */
     char *buf = (char *)tt_schannel_ctx_buf_alloc(sizeof(kProfs));
     if (!buf) return SEC_INSUFFICIENT_MEM_;
     memcpy(buf, kProfs, sizeof(kProfs));
     *profile_list = buf;
-    *profile_count = 2;
+    *profile_count = 1;
     return SEC_OK_;
 }
 
@@ -897,12 +900,12 @@ static WINAPI LONG tt_SaslEnumerateProfilesW(WCHAR **profile_list, ULONG *profil
         return SEC_INVALID_PARAM_;
     *profile_list = nullptr;
     *profile_count = 0;
-    static const char16_t kProfs[] = u"GSSAPI\0NTLM\0";
+    static const char16_t kProfs[] = u"GSSAPI\0";
     WCHAR *buf = (WCHAR *)tt_schannel_ctx_buf_alloc(sizeof(kProfs));
     if (!buf) return SEC_INSUFFICIENT_MEM_;
     memcpy(buf, kProfs, sizeof(kProfs));
     *profile_list = buf;
-    *profile_count = 2;
+    *profile_count = 1;
     return SEC_OK_;
 }
 
@@ -1006,7 +1009,11 @@ static WINAPI LONG tt_SaslGetProfilePackageW(WCHAR *profile_name, void **pkg_inf
 
 static const char *identify_sasl_token(void *p_input)
 {
-    if (!p_input || !tt_mem_readable(p_input, sizeof(sat_sec_buffer_desc))) return nullptr;
+    if (!p_input || !tt_mem_readable(p_input, sizeof(sat_sec_buffer_desc))) {   /* Win11 26100 reads it blindly */
+        ULONG_PTR info[2] = { 0, (ULONG_PTR)p_input };
+        tt_RaiseException(0xC0000005u /* STATUS_ACCESS_VIOLATION */, 0, 2, info);
+        return nullptr;
+    }
     sat_sec_buffer_desc desc = {};
     memcpy(&desc, p_input, sizeof(desc));
     if (desc.cBuffers == 0 || desc.cBuffers > 32 || !desc.pBuffers ||
@@ -1020,7 +1027,13 @@ static const char *identify_sasl_token(void *p_input)
         if (!tt_mem_readable(b.pvBuffer, check)) return nullptr;
         const uint8_t *p = (const uint8_t *)b.pvBuffer;
         if (check >= 8 && memcmp(p, "NTLMSSP\0", 8) == 0) return "NTLM";
-        if (p[0] == 0x60) return "Negotiate";
+        /* GSS-API InitialContextToken: 0x60 len 0x06 oidlen oid; Kerberos v5 or SPNEGO only */
+        static const uint8_t krb5[] = { 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x12, 0x01, 0x02, 0x02 };
+        static const uint8_t spnego[] = { 0x2B, 0x06, 0x01, 0x05, 0x05, 0x02 };
+        if (p[0] == 0x60 && check >= 4 && p[1] < 0x80 && p[2] == 0x06 && 4u + p[3] <= check &&
+            ((p[3] == sizeof krb5 && !memcmp(p + 4, krb5, sizeof krb5)) ||
+             (p[3] == sizeof spnego && !memcmp(p + 4, spnego, sizeof spnego))))
+            return "Negotiate";
     }
     return nullptr;
 }
@@ -1375,8 +1388,12 @@ static WINAPI LONG tt_ChangeAccountPasswordW(WCHAR *pkg, WCHAR *dom, WCHAR *acct
 
 static WINAPI NTSTATUS tt_CredMarshalTargetInfo(void *in_info, USHORT **buf_out, ULONG *buf_size_out)
 {
-    if (!in_info || !buf_out || !buf_size_out ||
-        !tt_mem_readable(in_info, sizeof(cred_target_info_w)) ||
+    if (!in_info || !tt_mem_readable(in_info, sizeof(cred_target_info_w))) {   /* Win11 26100 reads it blindly */
+        ULONG_PTR info[2] = { 0, (ULONG_PTR)in_info };
+        tt_RaiseException(0xC0000005u /* STATUS_ACCESS_VIOLATION */, 0, 2, info);
+        return ST_INVALID_PARAM_;
+    }
+    if (!buf_out || !buf_size_out ||
         !tt_mem_writable(buf_out, sizeof(*buf_out)) ||
         !tt_mem_writable(buf_size_out, sizeof(*buf_size_out)))
         return ST_INVALID_PARAM_;
@@ -1552,6 +1569,7 @@ static WINAPI NTSTATUS tt_SeciAllocateAndSetCallFlags(void *h_mem, ULONG flags)
 
 static WINAPI NTSTATUS tt_SeciAllocateAndSetIPAddress(BYTE *ip, ULONG cb_ip, BOOLEAN *pf_free)
 {
+    if (!ip) return SEC_INVALID_PARAM_;   /* Win11 26100 */
     if (cb_ip > 0 && (!ip || !tt_mem_readable(ip, cb_ip))) return ST_INVALID_PARAM_;
     if (pf_free) {
         if (!tt_mem_writable(pf_free, sizeof(*pf_free))) return ST_INVALID_PARAM_;
@@ -1731,7 +1749,8 @@ static LONG sspi_crypt_auth_identity(ULONG options, void *auth_data, bool encryp
     if (validate_ex2_header(auth_data, h)) {
         if (!tt_mem_writable(auth_data, h.cbStructureLength)) return SEC_INVALID_PARAM_;
         bool is_enc = (h.Flags & SSPI_FL_ENC_) != 0;
-        if (encrypt == is_enc) return SEC_OK_;
+        if (encrypt == is_enc) return encrypt ? SEC_OK_ : SEC_INVALID_TOKEN_;
+        if (encrypt && (h.Flags & SSPI_FL_MARSH_)) return SEC_INVALID_TOKEN_;
         if (h.PackedCredentialsOffset != 0) {
             size_t end = 0;
             if (h.PackedCredentialsOffset < h.cbHeaderLength ||
@@ -1752,7 +1771,10 @@ static LONG sspi_crypt_auth_identity(ULONG options, void *auth_data, bool encryp
     if (validate_ex1_header(auth_data, h1)) {
         if (!tt_mem_writable(auth_data, sizeof(sspi_auth_id_ex1))) return SEC_INVALID_PARAM_;
         bool is_enc = (h1.Flags & SSPI_FL_ENC_) != 0;
-        if (encrypt == is_enc) return SEC_OK_;
+        /* Win11 26100: decrypting a plaintext identity, or encrypting a marshalled one (what
+         * SspiEncodeStringsAsAuthIdentity / SspiUnmarshalAuthIdentity return), is SEC_E_INVALID_TOKEN */
+        if (encrypt == is_enc) return encrypt ? SEC_OK_ : SEC_INVALID_TOKEN_;
+        if (encrypt && (h1.Flags & SSPI_FL_MARSH_)) return SEC_INVALID_TOKEN_;
         if (h1.PasswordLength > 0) {
             size_t csz = (h1.Flags & SSPI_FL_UNI_) ? sizeof(WCHAR) : 1u;
             size_t pbytes = 0;
@@ -1806,8 +1828,8 @@ static WINAPI LONG tt_SspiGetTargetHostName(const WCHAR *target_name, WCHAR **ho
 {
     if (!host_out || !tt_mem_writable(host_out, sizeof(*host_out))) return SEC_INVALID_PARAM_;
     *host_out = nullptr;
-    std::u16string tgt;
-    if (!read_wstr(target_name, 4096, tgt) || tgt.empty()) return SEC_INVALID_PARAM_;
+    std::u16string tgt;   /* Win11 26100: a NULL target yields an empty host name */
+    if (target_name && (!read_wstr(target_name, 4096, tgt) || tgt.empty())) return SEC_INVALID_PARAM_;
     std::u16string host = extract_spn_host(tgt);
     WCHAR *p = local_dup_wstr(host);
     if (!p) return SEC_INSUFFICIENT_MEM_;
@@ -1815,9 +1837,12 @@ static WINAPI LONG tt_SspiGetTargetHostName(const WCHAR *target_name, WCHAR **ho
     return SEC_OK_;
 }
 
-static WINAPI LONG tt_SspiGetComputerNameForSPN(const WCHAR *spn, WCHAR **comp_out)
+/* Win11 26100 returns a BOOLEAN FALSE and no name for any SPN outside a domain: no SPN maps to a computer
+ * account here (no Active Directory) */
+static WINAPI BOOLEAN tt_SspiGetComputerNameForSPN(const WCHAR *spn, WCHAR **comp_out)
 {
-    return tt_SspiGetTargetHostName(spn, comp_out);
+    (void)spn; (void)comp_out;
+    return FALSE;
 }
 
 static WINAPI LONG tt_SspiPrepareForCredRead(void *auth_id, const WCHAR *target_name,
@@ -1833,7 +1858,8 @@ static WINAPI LONG tt_SspiPrepareForCredRead(void *auth_id, const WCHAR *target_
     if (target_name) {
         if (!read_wstr(target_name, 4096, tgt)) return SEC_INVALID_PARAM_;
     }
-    if (auth_id && tt_SspiValidateAuthIdentity(auth_id) != SEC_OK_) return SEC_INVALID_PARAM_;
+    if (!auth_id) return SEC_INVALID_TOKEN_;   /* Win11 26100: an identity is required */
+    if (tt_SspiValidateAuthIdentity(auth_id) != SEC_OK_) return SEC_INVALID_PARAM_;
     if (tgt.empty()) tgt = u"*";
     WCHAR *dup = local_dup_wstr(tgt);
     if (!dup) return SEC_INSUFFICIENT_MEM_;
@@ -3968,8 +3994,6 @@ static WINAPI HRESULT tt_SHAddSubscribeFavorite(HWND hwnd, const WCHAR *url, con
     if (name && !read_wstr(name, 1024, n)) return E_INVALIDARG;
     return S_OK;
 }
-
-extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 
 static WINAPI BOOL tt_DllRegisterWindowClasses(const void *init)
 {

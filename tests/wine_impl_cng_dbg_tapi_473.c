@@ -195,8 +195,8 @@ static void test_bcrypt(void)
     CHECK(pDeleteCtx(1, L"TestCtx473") == (LONG)0xC0000225u);
     CHECK(pUnregNotify(hEv) == 0);
 
-    void *tbl = (void *)0xdead;
-    CHECK(pGetRngIf(L"Microsoft Primitive Provider", &tbl, 0) == (LONG)0xC00000BBu && tbl == NULL);
+    void *tbl = (void *)0xdead;   /* Win11 26100: the primitive provider's RNG function table */
+    CHECK(pGetRngIf(L"Microsoft Primitive Provider", &tbl, 0) == 0 && tbl != NULL && tbl != (void *)0xdead);
 }
 
 /* ---- 2. ncrypt.dll (DPAPI-NG + KeyProtector + Ssl*) tests ---- */

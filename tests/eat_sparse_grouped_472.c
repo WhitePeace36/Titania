@@ -411,11 +411,11 @@ static void test_sspicli_secur32(void)
     LONG (WINAPI *pGetUserInfo)(const void *, ULONG, void **) = (void *)GetProcAddress(h32, "GetSecurityUserInfo");
 
     char *profsA = NULL; ULONG cntA = 0;
-    CHECK(pSaslEnumA(&profsA, &cntA) == 0 && profsA != NULL && cntA == 2 && strcmp(profsA, "GSSAPI") == 0);
+    CHECK(pSaslEnumA(&profsA, &cntA) == 0 && profsA != NULL && cntA == 1 && strcmp(profsA, "GSSAPI") == 0);
     CHECK(pFreeCtx(profsA) == 0);
 
     WCHAR *profsW = NULL; ULONG cntW = 0;
-    CHECK(pSaslEnumW(&profsW, &cntW) == 0 && profsW != NULL && cntW == 2 && wcscmp(profsW, L"GSSAPI") == 0);
+    CHECK(pSaslEnumW(&profsW, &cntW) == 0 && profsW != NULL && cntW == 1 && wcscmp(profsW, L"GSSAPI") == 0);
     CHECK(pFreeCtx(profsW) == 0);
 
     void *pkgInfo = NULL;
@@ -460,6 +460,15 @@ static void test_sspicli_secur32(void)
     BOOLEAN su = FALSE, si = FALSE;
     CHECK(pCmpId(id1, id2, &su, &si) == 0 && su == TRUE && si == TRUE);
     CHECK(pIsEnc(id1) == FALSE);
+    /* Win11 26100: an encoded (marshalled) identity cannot be encrypted, a plaintext one not decrypted */
+    CHECK(pEncryptEx(1, id1) == (LONG)0x80090308 && pIsEnc(id1) == FALSE);
+    CHECK(pDecryptEx(1, id1) == (LONG)0x80090308);
+    {   /* SEC_WINNT_AUTH_IDENTITY_EXW: drop SEC_WINNT_AUTH_IDENTITY_MARSHALLED, as an app-built identity */
+        struct { ULONG Version, Length; void *User; ULONG UserLength; void *Domain; ULONG DomainLength;
+                 void *Password; ULONG PasswordLength; ULONG Flags; } *ex = id1;
+        CHECK(ex->Version == 0x200);
+        ex->Flags &= ~0x4u;
+    }
     CHECK(pEncryptEx(1, id1) == 0 && pIsEnc(id1) == TRUE);
     /* H5: SspiCopyAuthIdentity preserves SSPI_FL_ENC_ and SspiCompareAuthIdentities compares encrypted vs plaintext */
     void *id_enc_copy = NULL;

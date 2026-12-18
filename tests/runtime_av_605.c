@@ -289,6 +289,9 @@ static void test_secur32_marshal(void)
                     void *plain_copy = NULL, *enc_copy = NULL;
                     CHECK(pCopy(opaque, &plain_copy) == 0 && plain_copy != NULL, "SspiCopyAuthIdentity EX1");
                     CHECK(!pIsEnc(opaque), "EX1 initially unencrypted");
+                    /* Win11 26100: a marshalled identity is SEC_E_INVALID_TOKEN; an app-built one encrypts */
+                    CHECK(pEncryptEx(1, opaque) == (LONG)0x80090308 && !pIsEnc(opaque), "SspiEncryptAuthIdentityEx marshalled EX1");
+                    ex->Flags &= ~0x4u /* SEC_WINNT_AUTH_IDENTITY_MARSHALLED */;
                     CHECK(pEncryptEx(1, opaque) == 0 && pIsEnc(opaque), "SspiEncryptAuthIdentityEx EX1");
                     CHECK(pCopy(opaque, &enc_copy) == 0 && enc_copy && pIsEnc(enc_copy), "SspiCopyAuthIdentity encrypted EX1");
                     BOOLEAN su = FALSE, si = FALSE;

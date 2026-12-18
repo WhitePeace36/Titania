@@ -2422,36 +2422,14 @@ static WINAPI NTSTATUS_ tt_BCryptSetAuditingInterface(void *auditing_iface)
     return ST_NOT_SUPPORTED;
 }
 
-/* CNG primitive provider interface getters (bcrypt.dll) */
-static NTSTATUS_ cng_get_prim_iface(const WCHAR *prov, const WCHAR *alg, void **out_tbl, ULONG flags, bool need_alg)
-{
-    (void)flags;
-    if (!out_tbl || !tt_mem_writable(out_tbl, sizeof(*out_tbl))) return ST_INVALID_PARAMETER;
-    *out_tbl = nullptr;
-    if (prov) {
-        std::string ps;
-        if (!cng_read_wstr(prov, ps)) return ST_INVALID_PARAMETER;
-        if (cng_upper(ps) != "MICROSOFT PRIMITIVE PROVIDER") return ST_NOT_FOUND;
-    }
-    if (need_alg) {
-        std::string as;
-        if (!cng_read_wstr(alg, as)) return ST_INVALID_PARAMETER;
-        if (!alg_find(as) && !alg_find(cng_upper(as))) return ST_NOT_FOUND;
-    }
-    return ST_NOT_SUPPORTED;
-}
-static WINAPI NTSTATUS_ tt_GetAsymmetricEncryptionInterface(const WCHAR *prov, const WCHAR *alg, void **tbl, ULONG flags)
-{ return cng_get_prim_iface(prov, alg, tbl, flags, true); }
-static WINAPI NTSTATUS_ tt_GetCipherInterface(const WCHAR *prov, const WCHAR *alg, void **tbl, ULONG flags)
-{ return cng_get_prim_iface(prov, alg, tbl, flags, true); }
-static WINAPI NTSTATUS_ tt_GetHashInterface(const WCHAR *prov, const WCHAR *alg, void **tbl, ULONG flags)
-{ return cng_get_prim_iface(prov, alg, tbl, flags, true); }
-static WINAPI NTSTATUS_ tt_GetRngInterface(const WCHAR *prov, void **tbl, ULONG flags)
-{ return cng_get_prim_iface(prov, nullptr, tbl, flags, false); }
-static WINAPI NTSTATUS_ tt_GetSecretAgreementInterface(const WCHAR *prov, const WCHAR *alg, void **tbl, ULONG flags)
-{ return cng_get_prim_iface(prov, alg, tbl, flags, true); }
-static WINAPI NTSTATUS_ tt_GetSignatureInterface(const WCHAR *prov, const WCHAR *alg, void **tbl, ULONG flags)
-{ return cng_get_prim_iface(prov, alg, tbl, flags, true); }
+/* bcrypt.dll's primitive provider interface getters: the bcryptprimitives tables (crypto.cpp) */
+extern "C" NTSTATUS tt_bcp_get_interface(int kind, const WCHAR *alg, void **out);
+static WINAPI NTSTATUS_ tt_GetCipherInterface(const WCHAR *, const WCHAR *alg, void **tbl, ULONG) { return tt_bcp_get_interface(1, alg, tbl); }
+static WINAPI NTSTATUS_ tt_GetHashInterface(const WCHAR *, const WCHAR *alg, void **tbl, ULONG) { return tt_bcp_get_interface(2, alg, tbl); }
+static WINAPI NTSTATUS_ tt_GetAsymmetricEncryptionInterface(const WCHAR *, const WCHAR *alg, void **tbl, ULONG) { return tt_bcp_get_interface(3, alg, tbl); }
+static WINAPI NTSTATUS_ tt_GetSecretAgreementInterface(const WCHAR *, const WCHAR *alg, void **tbl, ULONG) { return tt_bcp_get_interface(4, alg, tbl); }
+static WINAPI NTSTATUS_ tt_GetSignatureInterface(const WCHAR *, const WCHAR *alg, void **tbl, ULONG) { return tt_bcp_get_interface(5, alg, tbl); }
+static WINAPI NTSTATUS_ tt_GetRngInterface(const WCHAR *, void **tbl, ULONG) { return tt_bcp_get_interface(6, nullptr, tbl); }
 
 /* ---- NCrypt Provider Interface Getters & Auditing ---- */
 static LONG nc_get_iface(const WCHAR *prov, void **tbl, ULONG flags)

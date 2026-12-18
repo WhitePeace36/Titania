@@ -1887,6 +1887,14 @@ BOOL cp_acquire_impl(ULONG_PTR *phProv, const C *pszContainer, DWORD dwFlags, co
                 prov_type = vt.dwProvType;
                 vtable_set_type = true;
             }
+            /* Win11 26100 rsaenh needs the v3 provider name: CPAcquireContext reads the ANSI one blindly,
+             * CPAcquireContextW fails (error code unobserved) */
+            if (!is_base && !vt.pszProvName) {
+                if constexpr (std::is_same_v<C, WCHAR>) return fail(0x80090013 /* NTE_BAD_PROVIDER */);
+                ULONG_PTR info[2] = { 0, 0 };
+                tt_RaiseException(0xC0000005u /* STATUS_ACCESS_VIOLATION */, 0, 2, info);
+                return fail(ERROR_INVALID_PARAMETER);
+            }
             if (vt.pszProvName) {
                 size_t plen = 0;
                 std::string raw_name;
@@ -3406,6 +3414,55 @@ static WINAPI LONG tt_SslUnprotectSessionTicket(ULONG_PTR hProv, ULONG_PTR hKey,
     if (!ok) return NTE_BAD_DATA___;
     *pcbResult = (DWORD)(out1 + out2);
     return 0;
+}
+
+/* ---- bcryptprimitives!Get*Interface: the primitive provider's dispatch tables (bcrypt_provider.h
+ * BCRYPT_*_FUNCTION_TABLE: an interface version, then function pointers), routed to the BCrypt* entry
+ * points above. shortcut: the KDF and KEM table layouts follow the other tables' pattern, unverified. */
+static WINAPI NTSTATUS_ bcp_open(void **out, const WCHAR *id, ULONG flags) { return tt_BCryptOpenAlgorithmProvider(out, id, nullptr, flags); }
+namespace {
+struct bcp_table { USHORT major, minor; void *fn[14]; };
+#define BCP_PROV (void *)bcp_open, (void *)tt_BCryptGetProperty, (void *)tt_BCryptSetProperty, (void *)tt_BCryptCloseAlgorithmProvider
+const bcp_table bcp_tables[] = {   /* indexed by kind - 1: the CLS_* order, then 8 = key encapsulation */
+    { 1, 0, { BCP_PROV, (void *)tt_BCryptGenerateSymmetricKey, (void *)tt_BCryptEncrypt, (void *)tt_BCryptDecrypt,
+              (void *)tt_BCryptImportKey, (void *)tt_BCryptExportKey, (void *)tt_BCryptDuplicateKey, (void *)tt_BCryptDestroyKey } },
+    { 1, 0, { BCP_PROV, (void *)tt_BCryptCreateHash, (void *)tt_BCryptHashData, (void *)tt_BCryptFinishHash,
+              (void *)tt_BCryptDuplicateHash, (void *)tt_BCryptDestroyHash_wrap } },
+    { 1, 0, { BCP_PROV, (void *)tt_BCryptGenerateKeyPair, (void *)tt_BCryptFinalizeKeyPair, (void *)tt_BCryptEncrypt,
+              (void *)tt_BCryptDecrypt, (void *)tt_BCryptImportKeyPair, (void *)tt_BCryptExportKey, (void *)tt_BCryptDestroyKey,
+              (void *)tt_BCryptSignHash, (void *)tt_BCryptVerifySignature } },
+    { 1, 0, { BCP_PROV, (void *)tt_BCryptSecretAgreement, (void *)tt_BCryptDeriveKey, (void *)tt_BCryptDestroySecret } },
+    { 1, 0, { BCP_PROV, (void *)tt_BCryptGenerateKeyPair, (void *)tt_BCryptFinalizeKeyPair, (void *)tt_BCryptImportKeyPair,
+              (void *)tt_BCryptExportKey, (void *)tt_BCryptDestroyKey, (void *)tt_BCryptSignHash, (void *)tt_BCryptVerifySignature } },
+    { 1, 0, { BCP_PROV, (void *)tt_BCryptGenRandom } },
+    { 1, 0, { BCP_PROV, (void *)tt_BCryptGenerateSymmetricKey, (void *)tt_BCryptKeyDerivation, (void *)tt_BCryptImportKey,
+              (void *)tt_BCryptDestroyKey } },
+    { 1, 0, { BCP_PROV, (void *)tt_BCryptGenerateKeyPair, (void *)tt_BCryptFinalizeKeyPair, (void *)tt_BCryptImportKeyPair,
+              (void *)tt_BCryptExportKey, (void *)tt_BCryptDestroyKey, (void *)tt_BCryptEncapsulate, (void *)tt_BCryptDecapsulate } },
+};
+#undef BCP_PROV
+} // namespace
+/* kind: 1 cipher, 2 hash, 3 asymmetric encryption, 4 secret agreement, 5 signature, 6 RNG (alg ignored),
+ * 7 key derivation, 8 key encapsulation. Win11 26100: an algorithm of another class (RSA for signatures)
+ * is STATUS_NOT_SUPPORTED with *out untouched; a bad out pointer for a supported one faults. */
+extern "C" NTSTATUS tt_bcp_get_interface(int kind, const WCHAR *alg, void **out)
+{
+    if (kind < 1 || kind > 8) return ST_NOT_SUPPORTED;
+    if (kind != 6) {
+        if (!alg || !tt_safe_cwcsnlen(alg, 256, nullptr)) return ST_NOT_SUPPORTED;
+        std::string n = wstr8(alg);
+        for (auto &c : n) c = (char)toupper((unsigned char)c);
+        const alg_desc *d = kind == 8 ? nullptr : alg_find(n);
+        if (kind == 8 ? n != "ML-KEM" : (!d || d->cls != kind)) return ST_NOT_SUPPORTED;
+    }
+    if (!out || !tt_mem_writable(out, sizeof *out)) {
+        ULONG_PTR info[2] = { 1, (ULONG_PTR)out };
+        tt_RaiseException(0xC0000005u /* STATUS_ACCESS_VIOLATION */, 0, 2, info);
+        return ST_INVALID_PARAMETER;
+    }
+    const void *t = &bcp_tables[kind - 1];
+    memcpy(out, &t, sizeof t);
+    return ST_OK;
 }
 
 TT_EXPORTS("bcrypt", bcrypt_cng,
