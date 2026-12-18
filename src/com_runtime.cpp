@@ -543,6 +543,15 @@ HRESULT tt_co_get_class_object(const GUID &clsid_in, DWORD ctx, const GUID &iid,
     return inproc_from_registry(clsid, ctx, iid, out);
 }
 
+static WINAPI __attribute__((noinline, cold)) void note_com_fail(const char *kind, const GUID &clsid, HRESULT hr, const void *caller)
+{
+    char g[40];
+    snprintf(g, sizeof g, "{%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}",
+             clsid.d1, clsid.d2, clsid.d3, clsid.d4[0], clsid.d4[1], clsid.d4[2],
+             clsid.d4[3], clsid.d4[4], clsid.d4[5], clsid.d4[6], clsid.d4[7]);
+    tt_diag_note_fail_slow(kind, g, (uint32_t)hr, caller);
+}
+
 static WINAPI HRESULT tt_CoGetClassObject(const GUID *clsid, DWORD ctx, void *server, const GUID *iid, void **out)
 {
     (void)server;
@@ -551,7 +560,10 @@ static WINAPI HRESULT tt_CoGetClassObject(const GUID *clsid, DWORD ctx, void *se
     if (!clsid || !iid) return E_INVALIDARG;
     if (ctx & 0x400000u /* CLSCTX_APPCONTAINER */) return E_INVALIDARG;
     if (tt_com_apartment() < 0) return CO_E_NOTINITIALIZED;
-    return tt_co_get_class_object(*clsid, ctx, *iid, out);
+    HRESULT hr = tt_co_get_class_object(*clsid, ctx, *iid, out);
+    if (__builtin_expect(tt_debug && hr < 0, 0))
+        note_com_fail("com", *clsid, hr, __builtin_return_address(0));
+    return hr;
 }
 namespace tt_co {
 struct IGlobalOptions : tt::IUnknown {
@@ -594,6 +606,8 @@ HRESULT tt_dll_get_class_object(const GUID *clsid, const GUID *iid, void **out)
     HRESULT hr = tt_co_get_class_object(*clsid, CLSCTX_INPROC_SERVER, *iid, out);
     if (hr == (HRESULT)0x80040154 /* REGDB_E_CLASSNOTREG */)
         hr = (HRESULT)0x80040111 /* CLASS_E_CLASSNOTAVAILABLE */;
+    if (__builtin_expect(tt_debug && hr < 0, 0))
+        note_com_fail("dgco", *clsid, hr, __builtin_return_address(0));
     return hr;
 }
 static bool wcs_ieq_ascii(const WCHAR *w, const char *a)
@@ -798,12 +812,21 @@ static WINAPI HRESULT tt_CoCreateInstance(const GUID *clsid, tt::IUnknown *outer
         is_sta_proxy_iid(local_iid) && !is_registered_in_mta(local_clsid, ctx) && is_sta_only_class(local_clsid)) {
         tt::IUnknown *raw = nullptr;
         HRESULT hr = create_instance(local_clsid, nullptr, ctx, IID_IUnknown, (void **)&raw);
-        if (hr < 0 || !raw) return hr;
+        if (hr < 0 || !raw) {
+            if (__builtin_expect(tt_debug && hr < 0, 0))
+                note_com_fail("com", local_clsid, hr, __builtin_return_address(0));
+            return hr;
+        }
         hr = tt_marshal_wrap_sta_proxy(raw, local_iid, out);
         raw->Release();
+        if (__builtin_expect(tt_debug && hr < 0, 0))
+            note_com_fail("com", local_clsid, hr, __builtin_return_address(0));
         return hr;
     }
-    return create_instance(local_clsid, outer, ctx, local_iid, out);
+    HRESULT hr = create_instance(local_clsid, outer, ctx, local_iid, out);
+    if (__builtin_expect(tt_debug && hr < 0, 0))
+        note_com_fail("com", local_clsid, hr, __builtin_return_address(0));
+    return hr;
 }
 /* the runtime's own in-process objects (MFT activation), also on a thread without an apartment */
 HRESULT tt_co_create_inproc(const GUID &clsid, const GUID &iid, void **out)
@@ -831,7 +854,12 @@ static WINAPI HRESULT tt_CoCreateInstanceEx(const GUID *clsid, tt::IUnknown *out
         memcpy(&req_iid, r[0].iid, sizeof(GUID));
         tt::IUnknown *obj = nullptr;
         HRESULT hr = create_instance(local_clsid, nullptr, ctx, req_iid, (void **)&obj);
-        if (hr) { r[0].hr = hr; return hr; }
+        if (hr) {
+            if (__builtin_expect(tt_debug && hr < 0, 0))
+                note_com_fail("com", local_clsid, hr, __builtin_return_address(0));
+            r[0].hr = hr;
+            return hr;
+        }
         if (apt == 0 && (ctx & (CLSCTX_INPROC_SERVER | CLSCTX_INPROC_HANDLER)) &&
             is_sta_proxy_iid(req_iid) && !is_registered_in_mta(local_clsid, ctx) && is_sta_only_class(local_clsid)) {
             tt::IUnknown *wrapped = nullptr;
@@ -846,7 +874,12 @@ static WINAPI HRESULT tt_CoCreateInstanceEx(const GUID *clsid, tt::IUnknown *out
     }
     tt::IUnknown *obj = nullptr;
     HRESULT hr = create_instance(local_clsid, outer, ctx, IID_IUnknown, (void **)&obj);
-    if (hr) { for (DWORD i = 0; i < n; i++) r[i].hr = hr; return hr; }
+    if (hr) {
+        if (__builtin_expect(tt_debug && hr < 0, 0))
+            note_com_fail("com", local_clsid, hr, __builtin_return_address(0));
+        for (DWORD i = 0; i < n; i++) r[i].hr = hr;
+        return hr;
+    }
     if (apt == 0 && !outer && (ctx & (CLSCTX_INPROC_SERVER | CLSCTX_INPROC_HANDLER)) &&
         !is_registered_in_mta(local_clsid, ctx) && is_sta_only_class(local_clsid)) {
         tt::IUnknown *wrapped = nullptr;

@@ -4206,3 +4206,16 @@ src/odbc32.cpp            ^(wave_1212_w22_s103_ras_tapi|wave_1206_conf_regressio
 src/mscms.cpp             ^(wave_1212_w22_s103_ras_tapi|wave_1200_p3_stubs_rest|wave_856|wave_867|wave_1139_sweep93_esent_mscms_tlb_ws)\b
 src/bluetooth_bth.cpp     ^(wave_1212_w22_s103_ras_tapi|wave_1200_p3_stubs_rest|wave_1178_s97_netapi_bt_cm_twin|wine_impl_sec_bt_snmp_474)\b
 src/p4_satellites.cpp     ^(wave_1212_w22_s103_ras_tapi|wave_872|p4_other_460)\b
+
+# wave_1214: TITANIA_DEBUG=1 flight-recorder syscall & failure ring buffers + fatal triggers
+tests/wave_1214_debug_flight_recorder.c ^wave_1214_debug_flight_recorder\b
+include/titania.h         ^wave_1214_debug_flight_recorder\b
+src/loader.cpp            ^wave_1214_debug_flight_recorder\b
+src/loader_api.cpp        ^wave_1214_debug_flight_recorder\b
+src/syscall.cpp           ^wave_1214_debug_flight_recorder\b
+src/com_runtime.cpp       ^wave_1214_debug_flight_recorder\b
+src/winrt.cpp             ^wave_1214_debug_flight_recorder\b
+src/ntdll.cpp             ^wave_1214_debug_flight_recorder\b
+src/msgbox.cpp            ^wave_1214_debug_flight_recorder\b
+src/seh.cpp               ^wave_1214_debug_flight_recorder\b
+src/seh32.cpp             ^wave_1214_debug_flight_recorder\b

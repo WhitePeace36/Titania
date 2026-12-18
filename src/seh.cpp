@@ -1728,6 +1728,7 @@ static void unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx, int region, int block
                loc.found ? (unsigned long)((uint8_t *)rec->ExceptionAddress - loc.base) : 0ul, by);
     }
     tt_seh_log_details(rec);
+    if (tt_debug) tt_diag_dump_flight_recorder("unhandled_exception");
     if (getenv("TITANIA_RELAY")) { extern void tt_relay_dump(int n); tt_relay_dump(120); }
     tt_exit_process((int)rec->ExceptionCode);
 }
@@ -3188,7 +3189,7 @@ static void log_icb_fault(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, const
     p = crash_append_str(buf, sizeof buf, p, ": to the instrumentation callback 0x");
     p = crash_append_hex(buf, sizeof buf, p, (uint64_t)(uintptr_t)cb);
     crash_write_line(tt_process::tt_log_fd_cached(), buf, p);
-    if (!exec_ret) return;
+    if (exec_ret) {
     /* an execute fault (not a reserved page): the call that jumped there and the branch before it, i.e. the 64 bytes
      * before [rsp], the stack it left (return address, home area) and its operands */
     auto bytes_before = [&](const char *what, uintptr_t at, size_t nbytes) {
@@ -3260,6 +3261,8 @@ static void log_icb_fault(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, const
             break;
         }
     }
+    }
+    tt_diag_dump_flight_recorder("icb_fault");
 }
 static __thread bool ac_reported;   /* this thread had its one #AC exception */
 /* Linux reports both #DE divide-by-zero and #DE quotient overflow (e.g. INT_MIN / -1) as FPE_INTDIV:

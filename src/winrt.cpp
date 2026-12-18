@@ -89,7 +89,7 @@ static std::u16string hstring_u16(HSTRING h)
 long tt_com_apartment(void);   /* src/misc.cpp: STA thread id, 0 for the MTA, -1 outside COM */
 extern "C" bool tt_com_ro_ensure_mta(void);
 
-static WINAPI HRESULT tt_RoGetActivationFactory(HSTRING cls, const GUID *iid, void **out)
+static HRESULT ro_get_activation_factory(HSTRING cls, const GUID *iid, void **out, const void *caller)
 {
     if (!out) return E_POINTER;
     *out = nullptr;
@@ -101,32 +101,52 @@ static WINAPI HRESULT tt_RoGetActivationFactory(HSTRING cls, const GUID *iid, vo
         tt::ScopedLock l(reg_lock);
         if (registered) for (auto &r : *registered) if (r.name == n) { own = r.get; break; }
     }
+    HRESULT hr = S_OK;
     if (own) {
         tt::IActivationFactory *f = nullptr;
-        HRESULT hr = own(cls, &f);
-        if (FAILED_(hr)) return hr;
-        if (!f) return E_NOINTERFACE;
-        hr = f->QueryInterface(*iid, out);
-        f->Release();
-        return hr;
+        hr = own(cls, &f);
+        if (!FAILED_(hr)) {
+            if (!f) hr = E_NOINTERFACE;
+            else { hr = f->QueryInterface(*iid, out); f->Release(); }
+        }
+    } else {
+        tt_winrt_class *c = find_class(cls);
+        if (!c) {
+            if (tt_debug) {
+                tt::U8 n(tt_hstring_buffer(cls, nullptr));
+                tt_log("RoGetActivationFactory(%s): not a builtin runtime class\n", n.c_str());
+                tt_diag_note_fail_slow("winrt", n.c_str(), (uint32_t)REGDB_E_CLASSNOTREG_, caller);
+            }
+            return REGDB_E_CLASSNOTREG_;
+        }
+        hr = c->get(*iid, out);
     }
-    tt_winrt_class *c = find_class(cls);
-    if (!c) {
-        if (tt_debug) { tt::U8 n(tt_hstring_buffer(cls, nullptr)); tt_log("RoGetActivationFactory(%s): not a builtin runtime class\n", n.c_str()); }
-        return REGDB_E_CLASSNOTREG_;
+    if (__builtin_expect(tt_debug && FAILED_(hr), 0)) {
+        tt::U8 n(tt_hstring_buffer(cls, nullptr));
+        tt_diag_note_fail_slow("winrt", n.c_str(), (uint32_t)hr, caller);
     }
-    return c->get(*iid, out);
+    return hr;
+}
+
+static WINAPI HRESULT tt_RoGetActivationFactory(HSTRING cls, const GUID *iid, void **out)
+{
+    return ro_get_activation_factory(cls, iid, out, __builtin_return_address(0));
 }
 
 static WINAPI HRESULT tt_RoActivateInstance(HSTRING cls, tt::IInspectable **out)
 {
     if (!out) return E_POINTER;
     *out = nullptr;
+    const void *caller = __builtin_return_address(0);
     tt::IActivationFactory *f = nullptr;
-    HRESULT hr = tt_RoGetActivationFactory(cls, &IID_IActivationFactory, (void **)&f);
+    HRESULT hr = ro_get_activation_factory(cls, &IID_IActivationFactory, (void **)&f, caller);
     if (hr != S_OK) return hr;
     hr = f->ActivateInstance(out);
     f->Release();
+    if (__builtin_expect(tt_debug && FAILED_(hr), 0)) {
+        tt::U8 n(tt_hstring_buffer(cls, nullptr));
+        tt_diag_note_fail_slow("winrt", n.c_str(), (uint32_t)hr, caller);
+    }
     return hr;
 }
 

@@ -130,6 +130,7 @@ __attribute__((visibility("hidden"))) uint8_t tt_nt_syscall_nargs[NSYS];
 __attribute__((visibility("hidden"))) extern const uint32_t tt_nt_syscall_count;
 const uint32_t tt_nt_syscall_count = NSYS;
 __attribute__((visibility("hidden"))) uint8_t tt_trace_syscalls;
+__attribute__((visibility("hidden"))) uint8_t tt_syscall_record;   /* tt_trace_syscalls || tt_debug */
 }
 /* the same for win32u's numbers (index = number - W32_BASE; the SUD entry indexes from W32_BASE, so its count is the end) */
 extern "C" {
@@ -144,9 +145,36 @@ static const char *syscall_name_by_num(uint32_t num)
     if (num >= W32_BASE && num - W32_BASE < NW32) return w32_list[num - W32_BASE].name;
     return "unknown";
 }
+const char *tt_syscall_name_by_num(uint32_t num) { return syscall_name_by_num(num); }
+struct sc_ring_state {
+    volatile sig_atomic_t writing;
+    uint32_t seq;
+    tt_diag_sc_rec ent[64];
+};
+static __thread sc_ring_state sc_ring;
+const tt_diag_sc_rec *tt_diag_syscall_ring_peek(uint32_t *start, uint32_t *count)
+{
+    uint32_t total = sc_ring.seq;
+    uint32_t n = total < 64u ? total : 64u;
+    if (sc_ring.writing && n == 64u) n = 63u;
+    *start = total - n;
+    *count = n;
+    return sc_ring.ent;
+}
 static void syscall_trace_emit(uint32_t num, unsigned long a0, unsigned long a1, unsigned long a2, unsigned long a3,
                                unsigned ret, const void *caller)
 {
+    if (__builtin_expect(tt_debug, 0)) {
+        uint32_t seq = sc_ring.seq;
+        sc_ring.writing = 1;
+        __atomic_signal_fence(__ATOMIC_ACQ_REL);
+        sc_ring.ent[seq & 63u] = { seq, num, (uintptr_t)a0, (uintptr_t)a1, (uintptr_t)a2, (uintptr_t)ret, (uintptr_t)caller };
+        __atomic_signal_fence(__ATOMIC_RELEASE);
+        sc_ring.seq = seq + 1;
+        __atomic_signal_fence(__ATOMIC_RELEASE);
+        sc_ring.writing = 0;
+    }
+    if (!tt_trace_syscalls) return;
     thread_local uint32_t count;
     constexpr uint32_t TRACE_LIMIT = 15000;
     uint32_t n = count++;
@@ -725,7 +753,7 @@ __asm__(".pushsection .text\n"
         "    jne 15f\n"
         "    xorl %r11d, %r11d\n"
         "15: movq %r11, -0x40(%rbp)\n"           /* snapshot pre-syscall cb: NULL->non-NULL install does not invoke cb */
-        "    cmpb $0, tt_trace_syscalls(%rip)\n"
+        "    cmpb $0, tt_syscall_record(%rip)\n"
         "    jz 11f\n"
         "    movq %r10, -0x38(%rbp)\n"           /* sud_trace_rec.num */
         "    movq %rcx, -0x30(%rbp)\n"           /* sud_trace_rec.a0 */
@@ -770,7 +798,7 @@ __asm__(".pushsection .text\n"
         "    subq $0x20, %rsp\n"
         "    andq $-16, %rsp\n"
         "    call tt_syscall_unimplemented\n"
-        "6:  cmpb $0, tt_trace_syscalls(%rip)\n"
+        "6:  cmpb $0, tt_syscall_record(%rip)\n"
         "    jz 12f\n"
         "    movq %rax, -0x10(%rbp)\n"           /* sud_trace_rec.ret */
         "    leaq -0x38(%rbp), %rcx\n"
@@ -1477,7 +1505,7 @@ void tt_self_context_leave(tt_self_context *self, uint64_t rax)
     c->Rdx = c->R8 = c->R9 = c->R10 = 0;
     if (self->raw_frame) {   /* as tt_sud_nt_entry's exit: its trace record, the caller before this call */
         uintptr_t *f = (uintptr_t *)self->raw_frame;
-        if (tt_trace_syscalls) { f[-2] = (uintptr_t)rax; tt_syscall_trace_log((const sud_trace_rec *)&f[-7], (const void *)f[2]); }
+        if (tt_syscall_record) { f[-2] = (uintptr_t)rax; tt_syscall_trace_log((const sud_trace_rec *)&f[-7], (const void *)f[2]); }
         tt_sud_last_caller = f[4];
         tt_sud_last_guest_rsp = f[8];
     }
@@ -1782,7 +1810,7 @@ __asm__(".pushsection .text\n"
         "    subl $12, %esp\n"
         "    pushl %eax\n"
         "    call tt_syscall_unimplemented\n"
-        "7:  cmpb $0, tt_trace_syscalls@GOTOFF(%ebx)\n"
+        "7:  cmpb $0, tt_syscall_record@GOTOFF(%ebx)\n"
         "    jz 12f\n"
         "    movl %eax, -12(%ebp)\n"
         "    leal -12(%ebp), %esp\n"
@@ -1855,6 +1883,7 @@ void tt_syscall_init(const char *exe)
 {
     const char *tr = getenv("TITANIA_TRACE_SYSCALLS");
     tt_trace_syscalls = (tr && tr[0] && strcmp(tr, "0") != 0) ? 1 : 0;
+    tt_syscall_record = (tt_trace_syscalls || tt_debug) ? 1 : 0;
     table_init();
 #ifdef __x86_64__
     sud_init(exe);

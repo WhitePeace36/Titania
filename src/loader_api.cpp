@@ -34,7 +34,7 @@ static void ldr_set_last_err(DWORD err)
     if (st) tt_set_last_nt_error(st);
     else tt_set_last_error(err);
 }
-static WINAPI HMODULE u8_LoadLibrary(LPCSTR name, char *dir = nullptr, DWORD flags = 0)
+static WINAPI HMODULE u8_LoadLibrary(LPCSTR name, char *dir = nullptr, DWORD flags = 0, const void *caller = nullptr)
 {
     if (!name || !*name) { free(dir); tt_set_last_nt_error((NTSTATUS)0xC000000D); return NULL; }
     DWORD err = 0;
@@ -45,7 +45,12 @@ static WINAPI HMODULE u8_LoadLibrary(LPCSTR name, char *dir = nullptr, DWORD fla
     tt_module *m = tt_load_library(name, &err);
     load_dir = prev_dir; load_flags = prev_flags;
     free(dir);
-    if (!m) { TT_TRACE("LoadLibrary(%s) failed: %u\n", name ? name : "(null)", err); ldr_set_last_err(err); return NULL; }
+    if (!m) {
+        TT_TRACE("LoadLibrary(%s) failed: %u\n", name ? name : "(null)", err);
+        tt_diag_note_fail("dll", name, err, caller ? caller : __builtin_return_address(0));
+        ldr_set_last_err(err);
+        return NULL;
+    }
     pthread_mutex_lock(&tt_loader_lock);   /* recursive: m stays while its result is checked */
     tt_process_attach_module(m);
     if (m->init_failed) {   /* DllMain returned FALSE or ended with an exception: unloaded again */
@@ -54,13 +59,14 @@ static WINAPI HMODULE u8_LoadLibrary(LPCSTR name, char *dir = nullptr, DWORD fla
         tt_free_library((HMODULE)m->base);
         pthread_mutex_unlock(&tt_loader_lock);
         load_init_status = 0xC0000142 /* STATUS_DLL_INIT_FAILED */;
+        tt_diag_note_fail("dll", name, 0xC0000142u, caller ? caller : __builtin_return_address(0));
         tt_set_last_nt_error((NTSTATUS)0xC0000142);
         return NULL;
     }
     pthread_mutex_unlock(&tt_loader_lock);
     return m->base;
 }
-static WINAPI HMODULE tt_LoadLibraryW(LPCWSTR name) { char *s = tt_w2u(name, -1); HMODULE h = u8_LoadLibrary(s); free(s); return h; }
+static WINAPI HMODULE tt_LoadLibraryW(LPCWSTR name) { char *s = tt_w2u(name, -1); HMODULE h = u8_LoadLibrary(s, nullptr, 0, __builtin_return_address(0)); free(s); return h; }
 /* LOAD_LIBRARY_AS_DATAFILE(_EXCLUSIVE) / AS_IMAGE_RESOURCE: the image layout (headers and sections at
  * their RVAs) for resource access only: no relocations, imports, TLS or entry point. The handle is the
  * base with bit 0 (datafile) or bit 1 (image resource) set, as on Windows. */
@@ -185,13 +191,18 @@ static bool free_datafile(HMODULE h)
     pthread_mutex_unlock(&datafile_lock);
     return found;
 }
-static WINAPI HMODULE u8_LoadLibraryEx(LPCSTR name, HANDLE f, DWORD flags) {
+static WINAPI HMODULE u8_LoadLibraryEx(LPCSTR name, HANDLE f, DWORD flags, const void *caller = nullptr) {
     TT_TRACE("LoadLibraryEx(%s, %#x)\n", name ? name : "(null)", flags);
     /* Windows 26100 (oracle p10.ldr.loadex.*): no name, a file handle (reserved), a flag above 0x8000, or AS_DATAFILE
      * with AS_DATAFILE_EXCLUSIVE are ERROR_INVALID_PARAMETER; LOAD_PACKAGED_LIBRARY needs a package identity */
     if (!name || !*name || f || (flags & 0xFFFF0000u) || (flags & 0x42) == 0x42) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     if (flags & 4) { tt_set_last_error(15700 /* APPMODEL_ERROR_NO_PACKAGE */); return NULL; }
-    if (flags & 0x62 /* AS_DATAFILE(_EXCLUSIVE), AS_IMAGE_RESOURCE */) return load_datafile(name, flags);
+    if (flags & 0x62 /* AS_DATAFILE(_EXCLUSIVE), AS_IMAGE_RESOURCE */) {
+        HMODULE h = load_datafile(name, flags);
+        if (!h && __builtin_expect(tt_debug, 0))
+            tt_diag_note_fail("dll", name, tt_get_last_error(), caller ? caller : __builtin_return_address(0));
+        return h;
+    }
     /* the search (see load_flags). As Windows (Wine's kernel32 module tests, which pass there): ALTERED with a
      * LOAD_LIBRARY_SEARCH_* flag, and DLL_LOAD_DIR with a relative name ("x.dll", "foo\x.dll", "C:x.dll"), are
      * ERROR_INVALID_PARAMETER; a name rooted on the current drive ("\dir\x.dll") is a full path for it, as are
@@ -211,9 +222,9 @@ static WINAPI HMODULE u8_LoadLibraryEx(LPCSTR name, HANDLE f, DWORD flags) {
         else { free(dir); dir = nullptr; }
     }
     /* (with DONT_RESOLVE_DLL_REFERENCES and REQUIRE_SIGNED_TARGET: tt_load_library) */
-    return u8_LoadLibrary(name, dir, flags & (dir ? 0x1f89 : 0x1f81));
+    return u8_LoadLibrary(name, dir, flags & (dir ? 0x1f89 : 0x1f81), caller ? caller : __builtin_return_address(0));
 }
-static WINAPI HMODULE tt_LoadLibraryExW(LPCWSTR name, HANDLE f, DWORD flags) { char *s = tt_w2u(name, -1); HMODULE h = u8_LoadLibraryEx(s, f, flags); free(s); return h; }
+static WINAPI HMODULE tt_LoadLibraryExW(LPCWSTR name, HANDLE f, DWORD flags) { char *s = tt_w2u(name, -1); HMODULE h = u8_LoadLibraryEx(s, f, flags, __builtin_return_address(0)); free(s); return h; }
 /* LdrRegisterDllNotification: callbacks for DLLs loaded (after mapping and imports, before
  * DllMain) and unloaded (after DLL_PROCESS_DETACH, before the unmap), called with the loader lock
  * held as on Windows. LDR_DLL_NOTIFICATION_DATA: { Flags, FullDllName, BaseDllName, DllBase, SizeOfImage }. */
@@ -748,8 +759,8 @@ static WINAPI BOOL tt_GetModuleHandleExA(DWORD flags, LPCSTR name, HMODULE *out)
     return module_handle_ex(flags, name, false, out, __builtin_return_address(0));
 }
 /* the A functions: names in the ANSI code page */
-static WINAPI HMODULE tt_LoadLibraryA(LPCSTR name) { return u8_LoadLibrary(tt::AU(name)); }
-static WINAPI HMODULE tt_LoadLibraryExA(LPCSTR name, HANDLE f, DWORD flags) { return u8_LoadLibraryEx(tt::AU(name), f, flags); }
+static WINAPI HMODULE tt_LoadLibraryA(LPCSTR name) { return u8_LoadLibrary(tt::AU(name), nullptr, 0, __builtin_return_address(0)); }
+static WINAPI HMODULE tt_LoadLibraryExA(LPCSTR name, HANDLE f, DWORD flags) { return u8_LoadLibraryEx(tt::AU(name), f, flags, __builtin_return_address(0)); }
 static WINAPI HMODULE tt_GetModuleHandleA(LPCSTR name) { return u8_GetModuleHandle(tt::AU(name), __builtin_return_address(0), "GetModuleHandleA"); }
 
 /* GetProcAddress on a builtin module: per-module export arrays, filled on first use. Ordinals are
@@ -1188,12 +1199,12 @@ static FARPROC gpa_wine(HMODULE h, LPCSTR name, const void *caller, void *ctx)
     if (tt_safe_cstrnlen(name, 32768, nullptr) && wine_name(name) && wine_name_denied(h, caller, ctx)) {
         TT_TRACE("GetProcAddress(%p, %s) from %p -> NULL (a Wine name)\n", (void *)h, name, caller);
         tt_set_last_nt_error((NTSTATUS)0xC0000139);
-        if (__builtin_expect(tt_trace_syscalls, 0))
+        if (__builtin_expect(tt_trace_syscalls || tt_debug, 0))
             trace_gpa_guest(h, name, NULL, caller);
         return NULL;
     }
     FARPROC r = gpa_slow(h, name);
-    if (__builtin_expect(tt_trace_syscalls, 0))
+    if (__builtin_expect(tt_trace_syscalls || (!r && tt_debug), 0))
         trace_gpa_guest(h, name, r, caller);
     return r;
 }
@@ -1235,9 +1246,11 @@ static WINAPI __attribute__((noinline, cold)) void trace_gpa_guest(HMODULE h, LP
         });
         if (!found) snprintf(mod_name, sizeof mod_name, "%p", (void *)h);
     }
-    void tt_code_name(const void *pc, char *out, size_t n);
-    char c[96];
-    tt_code_name(caller, c, sizeof c);
+    char c[96] = "";
+    if (tt_trace_syscalls) {
+        void tt_code_name(const void *pc, char *out, size_t n);
+        tt_code_name(caller, c, sizeof c);
+    }
     if ((uintptr_t)name >> 16) {
         char pname[128];
         size_t i = 0;
@@ -1251,9 +1264,21 @@ static WINAPI __attribute__((noinline, cold)) void trace_gpa_guest(HMODULE h, LP
         pname[i] = '\0';
         if (!ok && i == 0) snprintf(pname, sizeof pname, "<unreadable:%p>", (const void *)name);
         else if (!ok && i + 4 <= sizeof pname) memcpy(pname + i, "...", 4);
-        tt_log("GetProcAddress(%s, %s) -> %p from %s\n", mod_name, pname, (void *)ret, c);
+        if (!ret && tt_debug) {
+            char detail[96];
+            snprintf(detail, sizeof detail, "%s!%s", mod_name, pname);
+            tt_diag_note_fail_slow("sym", detail, tt_get_last_error(), caller);
+        }
+        if (tt_trace_syscalls)
+            tt_log("GetProcAddress(%s, %s) -> %p from %s\n", mod_name, pname, (void *)ret, c);
     } else {
-        tt_log("GetProcAddress(%s, #%u) -> %p from %s\n", mod_name, (unsigned)(uintptr_t)name, (void *)ret, c);
+        if (!ret && tt_debug) {
+            char detail[96];
+            snprintf(detail, sizeof detail, "%s!#%u", mod_name, (unsigned)(uintptr_t)name);
+            tt_diag_note_fail_slow("sym", detail, tt_get_last_error(), caller);
+        }
+        if (tt_trace_syscalls)
+            tt_log("GetProcAddress(%s, #%u) -> %p from %s\n", mod_name, (unsigned)(uintptr_t)name, (void *)ret, c);
     }
 }
 extern "C" WINAPI FARPROC tt_GetProcAddress(HMODULE h, LPCSTR name)
@@ -1284,7 +1309,7 @@ extern "C" WINAPI FARPROC tt_GetProcAddress(HMODULE h, LPCSTR name)
             }
             if (!faulted && p == GPA_NOTFOUND) {
                 gpa_set_not_found(name);
-                if (__builtin_expect(tt_trace_syscalls, 0))
+                if (__builtin_expect(tt_trace_syscalls || tt_debug, 0))
                     trace_gpa_guest(h, name, NULL, __builtin_return_address(0));
                 return NULL;
             }
@@ -1296,7 +1321,7 @@ extern "C" WINAPI FARPROC tt_GetProcAddress(HMODULE h, LPCSTR name)
         }
     }
     FARPROC r = gpa_slow(h, name);
-    if (__builtin_expect(tt_trace_syscalls, 0))
+    if (__builtin_expect(tt_trace_syscalls || (!r && tt_debug), 0))
         trace_gpa_guest(h, name, r, __builtin_return_address(0));
     return r;
 }

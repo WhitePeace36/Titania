@@ -841,13 +841,7 @@ static __attribute__((noinline, cold)) void trace_file_open(bool is_open, OBJECT
 {
     const void *caller = tt_sud_unwrap_caller(ra);
     if (tt_code_is_titania(caller)) return;
-    thread_local uint32_t count;
-    constexpr uint32_t LIMIT = 2000;
-    uint32_t n = count++;
-    if (n >= LIMIT) {
-        if (n == LIMIT) tt_log("NtCreateFile/NtOpenFile: trace limit (%u) reached on this thread, suppressing further lines\n", LIMIT);
-        return;
-    }
+    bool live = tt_trace_syscalls || tt_debug >= 2;
     DWORD saved_err = tt_get_last_error();
     std::string pstr = "(null)";
     if (oa) {
@@ -866,6 +860,17 @@ static __attribute__((noinline, cold)) void trace_file_open(bool is_open, OBJECT
             if (pstr.size() > 260) { pstr.resize(257); pstr += "..."; }
         }
     }
+    if (st < 0 && tt_debug)
+        tt_diag_note_fail_slow(is_open ? "open" : "file", pstr.c_str(), (uint32_t)st, caller);
+    if (!live) { tt_set_last_error(saved_err); return; }
+    thread_local uint32_t count;
+    constexpr uint32_t LIMIT = 2000;
+    uint32_t n = count++;
+    if (n >= LIMIT) {
+        if (n == LIMIT) tt_log("NtCreateFile/NtOpenFile: trace limit (%u) reached on this thread, suppressing further lines\n", LIMIT);
+        tt_set_last_error(saved_err);
+        return;
+    }
     void tt_code_name(const void *pc, char *out, size_t n);
     char c[96];
     tt_code_name(caller, c, sizeof c);
@@ -878,14 +883,14 @@ static __attribute__((noinline, cold)) void trace_file_open(bool is_open, OBJECT
 static WINAPI NTSTATUS_ tt_NtCreateFile(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, IOSB *io, LONGLONG *alloc, ULONG attrs, ULONG share, ULONG disp, ULONG opts, void *ea, ULONG ealen)
 {
     NTSTATUS_ st = nt_create_file_impl(out, access, oa, io, alloc, attrs, share, disp, opts, ea, ealen, false);
-    if (__builtin_expect(tt_trace_syscalls || tt_debug >= 2, 0))
+    if (__builtin_expect(tt_trace_syscalls || tt_debug >= 2 || (tt_debug && st < 0), 0))
         trace_file_open(false, oa, access, disp, opts, st, __builtin_return_address(0));
     return st;
 }
 static WINAPI NTSTATUS_ tt_NtOpenFile(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, IOSB *io, ULONG share, ULONG opts)
 {
     NTSTATUS_ st = nt_create_file_impl(out, access, oa, io, NULL, 0, share, 1 /* FILE_OPEN */, opts, NULL, 0, true);
-    if (__builtin_expect(tt_trace_syscalls || tt_debug >= 2, 0))
+    if (__builtin_expect(tt_trace_syscalls || tt_debug >= 2 || (tt_debug && st < 0), 0))
         trace_file_open(true, oa, access, 1, opts, st, __builtin_return_address(0));
     return st;
 }
@@ -2905,6 +2910,11 @@ static __attribute__((noinline, cold)) void trace_query_sysinfo(int cls, const v
     if (tt_code_is_titania(caller)) return;
     bool log_ok_detail = tt_debug >= 2 && st == 0 && buf && (cls == 5 || cls == 11 || cls == 35 || cls == 103);
     bool log_fail = st < 0 && !(st == ST_INFO_LENGTH_MISMATCH && ret);
+    if (log_fail) {
+        char d[32];
+        snprintf(d, sizeof d, "cls=%d len=%u", cls, (unsigned)len);
+        tt_diag_note_fail_slow("sysinfo", d, (uint32_t)st, caller);
+    }
     bool log_first = false;
     if (cls >= 0 && cls < 256) {
         static uint64_t seen[4];
@@ -3954,6 +3964,11 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
 static __attribute__((noinline, cold)) void trace_query_info_process(HANDLE h, int cls, const void *buf, ULONG len, NTSTATUS_ st, const void *ra)
 {
     const void *caller = tt_sud_unwrap_caller(ra);
+    if (st < 0 && !tt_code_is_titania(caller) && !(st == ST_INFO_LENGTH_MISMATCH && len == 0)) {
+        char d[32];
+        snprintf(d, sizeof d, "cls=%d len=%u", cls, (unsigned)len);
+        tt_diag_note_fail_slow("procinfo", d, (uint32_t)st, caller);
+    }
     if (st == 0) {
         if (tt_code_is_titania(caller)) return;
         static int ok_n;
@@ -4656,6 +4671,11 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
 static __attribute__((noinline, cold)) void trace_query_info_thread(HANDLE h, int cls, const void *buf, ULONG len, NTSTATUS_ st, const void *ra)
 {
     const void *caller = tt_sud_unwrap_caller(ra);
+    if (st < 0 && !tt_code_is_titania(caller) && !(st == ST_INFO_LENGTH_MISMATCH && len == 0)) {
+        char d[32];
+        snprintf(d, sizeof d, "cls=%d len=%u", cls, (unsigned)len);
+        tt_diag_note_fail_slow("thdinfo", d, (uint32_t)st, caller);
+    }
     if (st == 0 && tt_code_is_titania(caller)) return;
     void tt_code_name(const void *pc, char *out, size_t n);
     char c[96]; tt_code_name(caller, c, sizeof c);

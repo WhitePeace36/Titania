@@ -1280,6 +1280,18 @@ extern "C" BOOLEAN tt_fast_peb_lock_try(void);
 void tt_nls_codepage_sync(void);
 extern int tt_debug;
 extern "C" __attribute__((visibility("hidden"))) uint8_t tt_trace_syscalls;   /* TITANIA_TRACE_SYSCALLS=1 */
+/* TITANIA_DEBUG=1 per-thread flight recorder (src/loader.cpp + src/syscall.cpp):
+ * zero overhead when !tt_debug; lock-free async-signal-safe ring buffers dumped on fatal events. */
+struct tt_diag_sc_rec { uint32_t seq, num; uintptr_t a0, a1, a2, ret, caller; };
+const tt_diag_sc_rec *tt_diag_syscall_ring_peek(uint32_t *start, uint32_t *count);
+const char *tt_syscall_name_by_num(uint32_t num);
+WINAPI void tt_diag_note_fail_slow(const char *kind, const char *detail, uint32_t status, const void *caller) __attribute__((cold));
+static inline void tt_diag_note_fail(const char *kind, const char *detail, uint32_t status, const void *caller)
+{
+    if (__builtin_expect(!tt_debug, 1)) return;
+    tt_diag_note_fail_slow(kind, detail, status, caller);
+}
+void tt_diag_dump_flight_recorder(const char *reason);
 /* src/redist.cpp: COM classes of Microsoft redistributables (MSXML 4.0, XAudio2 2.0-2.7), see tt_redist_class there */
 enum { REDIST_CLASS_QUERY = 0, REDIST_CLASS_MISSING = 1 };
 int tt_redist_class(const char *lname, int op);

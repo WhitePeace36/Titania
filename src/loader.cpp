@@ -5757,6 +5757,165 @@ static void dump_caller_code(const void *addr)
     }
 #endif
 }
+/* TITANIA_DEBUG=1 per-thread flight recorder: 32 recent high-signal failures + 64 recent direct syscalls.
+ * Zero heap allocation, zero locks, async-signal-safe dump via relay_write_line + locate_module_by_addr_signal. */
+struct diag_fail_rec {
+    uint32_t seq;
+    uint32_t status;
+    uintptr_t caller;
+    char msg[96];
+};
+struct diag_fail_ring {
+    volatile sig_atomic_t writing;
+    uint32_t seq;
+    diag_fail_rec ent[32];
+};
+static __thread diag_fail_ring diag_fails;
+
+WINAPI __attribute__((noinline, cold))
+void tt_diag_note_fail_slow(const char *kind, const char *detail, uint32_t status, const void *caller)
+{
+    if (__builtin_expect(!tt_debug, 1)) return;
+    uint32_t seq = diag_fails.seq;
+    diag_fail_rec &e = diag_fails.ent[seq & 31u];
+    diag_fails.writing = 1;
+    __atomic_signal_fence(__ATOMIC_ACQ_REL);
+    e.seq = seq;
+    e.status = status;
+    e.caller = (uintptr_t)caller;
+    size_t p = 0;
+    if (kind && *kind) {
+        p = relay_append_str(e.msg, sizeof e.msg, p, kind);
+        p = relay_append_str(e.msg, sizeof e.msg, p, ":");
+    }
+    if (detail && *detail) {
+        for (const char *s = detail; *s && p + 1 < sizeof e.msg; s++) {
+            unsigned char ch = (unsigned char)*s;
+            e.msg[p++] = (ch >= 0x20 && ch != 0x7f) ? (char)ch : ' ';
+        }
+    }
+    e.msg[p] = '\0';
+    __atomic_signal_fence(__ATOMIC_RELEASE);
+    diag_fails.seq = seq + 1;
+    __atomic_signal_fence(__ATOMIC_RELEASE);
+    diag_fails.writing = 0;
+}
+static size_t diag_append_hex(char *buf, size_t cap, size_t pos, uint64_t v)
+{
+    static const char hx[] = "0123456789abcdef";
+    char d[16];
+    int k = 0;
+    do { d[k++] = hx[v & 0xFu]; v >>= 4; } while (v);
+    while (k > 0 && pos + 1 < cap) buf[pos++] = d[--k];
+    return pos;
+}
+static size_t diag_append_code_name(char *buf, size_t cap, size_t pos, const void *pc)
+{
+    if (!pc) return relay_append_str(buf, cap, pos, "0x0");
+    if (tt_code_is_titania(pc)) {
+        pos = relay_append_str(buf, cap, pos, "titania+0x");
+        return diag_append_hex(buf, cap, pos, (uint64_t)((const char *)pc - __executable_start));
+    }
+    uintptr_t off;
+    if (in_relay_pool(pc, &off)) {
+        pos = relay_append_str(buf, cap, pos, "relay+0x");
+        return diag_append_hex(buf, cap, pos, (uint64_t)off);
+    }
+    tt::module_loc loc = tt::locate_module_by_addr_signal(pc);
+    if (loc.found) {
+        pos = relay_append_str(buf, cap, pos, loc.name);
+        pos = relay_append_str(buf, cap, pos, "+0x");
+        return diag_append_hex(buf, cap, pos, (uint64_t)((const uint8_t *)pc - loc.base));
+    }
+    pos = relay_append_str(buf, cap, pos, "0x");
+    return diag_append_hex(buf, cap, pos, (uint64_t)(uintptr_t)pc);
+}
+static const char *diag_status_name(uint32_t st)
+{
+    switch (st) {
+    case 0x80040154u: return "REGDB_E_CLASSNOTREG";
+    case 0x80040111u: return "CLASS_E_CLASSNOTAVAILABLE";
+    case 0x80004002u: return "E_NOINTERFACE";
+    case 0x80004001u: return "E_NOTIMPL";
+    case 0xC0000002u: return "STATUS_NOT_IMPLEMENTED";
+    case 0xC0000003u: return "STATUS_INVALID_INFO_CLASS";
+    case 0xC000000Du: return "STATUS_INVALID_PARAMETER";
+    case 0xC0000022u: return "STATUS_ACCESS_DENIED";
+    case 0xC0000034u: return "STATUS_OBJECT_NAME_NOT_FOUND";
+    case 0xC000003Au: return "STATUS_OBJECT_PATH_NOT_FOUND";
+    case 0xC0000135u: return "STATUS_DLL_NOT_FOUND";
+    case 0xC0000139u: return "STATUS_ENTRYPOINT_NOT_FOUND";
+    case 0xC0000142u: return "STATUS_DLL_INIT_FAILED";
+    default: return nullptr;
+    }
+}
+void tt_diag_dump_flight_recorder(const char *reason)
+{
+    if (__builtin_expect(!tt_debug, 1)) return;
+    uint32_t f_total = diag_fails.seq;
+    uint32_t f_n = f_total < 32u ? f_total : 32u;
+    if (diag_fails.writing && f_n == 32u) f_n = 31u;
+    uint32_t f_start = f_total - f_n;
+
+    uint32_t s_start = 0, s_n = 0;
+    const tt_diag_sc_rec *s_ent = tt_diag_syscall_ring_peek(&s_start, &s_n);
+    if (!f_n && !s_n) return;
+
+    int fd = tt_process::tt_log_fd_cached();
+    if (fd < 0) fd = 2;
+    uint32_t tid = (uint32_t)syscall(SYS_gettid);
+    char line[512];
+    size_t p = relay_append_str(line, sizeof line, 0, "flight-recorder (");
+    p = relay_append_str(line, sizeof line, p, reason ? reason : "?");
+    p = relay_append_str(line, sizeof line, p, ", tid=");
+    p = relay_append_u64(line, sizeof line, p, tid);
+    p = relay_append_str(line, sizeof line, p, ", fails=");
+    p = relay_append_u64(line, sizeof line, p, f_n);
+    p = relay_append_str(line, sizeof line, p, ", syscalls=");
+    p = relay_append_u64(line, sizeof line, p, s_n);
+    p = relay_append_str(line, sizeof line, p, "):");
+    relay_write_line(fd, tid, line, p);
+
+    for (uint32_t i = 0; i < f_n; i++) {
+        const diag_fail_rec &e = diag_fails.ent[(f_start + i) & 31u];
+        p = relay_append_str(line, sizeof line, 0, "  fr-fail #");
+        p = relay_append_u64(line, sizeof line, p, e.seq);
+        p = relay_append_str(line, sizeof line, p, ": ");
+        p = relay_append_str(line, sizeof line, p, e.msg);
+        p = relay_append_str(line, sizeof line, p, " -> 0x");
+        p = diag_append_hex(line, sizeof line, p, e.status);
+        if (const char *sn = diag_status_name(e.status)) {
+            p = relay_append_str(line, sizeof line, p, " (");
+            p = relay_append_str(line, sizeof line, p, sn);
+            p = relay_append_str(line, sizeof line, p, ")");
+        }
+        p = relay_append_str(line, sizeof line, p, " from ");
+        p = diag_append_code_name(line, sizeof line, p, (const void *)e.caller);
+        relay_write_line(fd, tid, line, p);
+    }
+
+    for (uint32_t i = 0; i < s_n; i++) {
+        const tt_diag_sc_rec &e = s_ent[(s_start + i) & 63u];
+        p = relay_append_str(line, sizeof line, 0, "  fr-sys #");
+        p = relay_append_u64(line, sizeof line, p, e.seq);
+        p = relay_append_str(line, sizeof line, p, ": 0x");
+        p = diag_append_hex(line, sizeof line, p, e.num);
+        p = relay_append_str(line, sizeof line, p, " (");
+        p = relay_append_str(line, sizeof line, p, tt_syscall_name_by_num(e.num));
+        p = relay_append_str(line, sizeof line, p, ") args=(0x");
+        p = diag_append_hex(line, sizeof line, p, (uint64_t)e.a0);
+        p = relay_append_str(line, sizeof line, p, ",0x");
+        p = diag_append_hex(line, sizeof line, p, (uint64_t)e.a1);
+        p = relay_append_str(line, sizeof line, p, ",0x");
+        p = diag_append_hex(line, sizeof line, p, (uint64_t)e.a2);
+        p = relay_append_str(line, sizeof line, p, ") -> 0x");
+        p = diag_append_hex(line, sizeof line, p, (uint64_t)e.ret);
+        p = relay_append_str(line, sizeof line, p, " from ");
+        p = diag_append_code_name(line, sizeof line, p, (const void *)e.caller);
+        relay_write_line(fd, tid, line, p);
+    }
+}
+
 /* TITANIA_DEBUG (msgbox.cpp): this thread's caller chain from a scan of its TEB stack above this frame, as
  * tt_trace_exit's: complete where the .pdata walk of SIG_STACKDUMP ends early (AoE3:DE's "Initialization Failed") */
 void tt_log_stack_callers(const char *what)
@@ -5816,10 +5975,12 @@ void tt_trace_exit(const char *what, const void *caller, const void *h, unsigned
         if (got > 0) { w = off_teb; nw = (size_t)got / sizeof(void *); }
     }
     tt_log("  stack scanned: %s, sp %p, %zu words\n", !nw ? "none (no program stack)" : w == trace_exit_off_teb ? "a copy from sp off the TEB's stack" : "the TEB's stack", (void *)sp, nw);
+    const void *top_addrs[2];
+    size_t n_top = 0;
     if (nw) {
         std::string line = "  stack (return addresses into program modules, innermost first):";   /* (and executable heap memory: [region]) */
         static exec_ranges x;   /* once per process (done): not on the stack being scanned, no 800 bytes more of it */
-        stack_callers(w, nw, x, line);
+        stack_callers(w, nw, x, line, code ? top_addrs : nullptr, code ? 2 : 0, code ? &n_top : nullptr);
         tt_log("%s\n", line.c_str());
         if (w == trace_exit_off_teb) {
             /* Also scan up to 128 KiB of the thread's real TEB stack (preferring a saved RSP in [lo, hi), else top 128 KiB) */
@@ -5891,7 +6052,15 @@ void tt_trace_exit(const char *what, const void *caller, const void *h, unsigned
                    tfound, tfound ? teb_line.c_str() : " (none)");
         }
     }
+    if (code) {
+        if (n_top == 0 && caller && !tt_code_is_titania(caller)) {
+            bool builtin = tt::with_module_by_addr(caller, [](tt_module *m) { return m && m->builtin; });
+            if (!builtin) top_addrs[n_top++] = caller;
+        }
+        for (size_t i = 0; i < n_top; i++) dump_caller_code(top_addrs[i]);
+    }
     if (relay) { tt_relay_dump(80); tt_relay_dump_all(40); }
+    tt_diag_dump_flight_recorder(what);
 }
 
 /* Proton's Steam integration: a Windows steamclient(64).dll or gameoverlayrenderer(64).dll gets a jump

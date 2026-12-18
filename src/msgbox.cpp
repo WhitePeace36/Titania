@@ -337,6 +337,7 @@ int show_box(const MSGBOXPARAMSW_ *p, DWORD timeout)
 #endif
             /* and from a scan of the stack: that walk stops at the first frame it cannot unwind (AoE3:DE's) */
             tt_log_stack_callers("MessageBox caller stack (return addresses into program modules, innermost first):");
+            tt_diag_dump_flight_recorder("MessageBox");
         }
         if (getenv("TITANIA_RELAY")) tt_relay_dump(300);   /* the calls that led to the message */
     }
