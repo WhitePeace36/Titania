@@ -5671,14 +5671,18 @@ static void stack_callers(const void *const *w, size_t nw, exec_ranges &x, std::
     }
 }
 /* Fault-safe hex dump of live bytes around a caller PC (reveals code decrypted in RAM by Arxan etc. without
- * faulting or consuming PAGE_GUARD: each 4 KiB page chunk is read via process_vm_readv). */
+ * faulting or consuming PAGE_GUARD: each 4 KiB page chunk is read via process_vm_readv).
+ * When addr is preceded by 0xCC (INT3 function padding), treat it as a spilled function entry and dump forward. */
 static void dump_caller_code(const void *addr)
 {
     uintptr_t a = (uintptr_t)addr;
-    uintptr_t start = a > 0x180 ? a - 0x180 : 0;
-    uintptr_t end = UINTPTR_MAX - a >= 0x20 ? a + 0x20 : UINTPTR_MAX;
+    uint8_t prev = 0;
+    bool fwd = a >= 1 && self_read((const void *)(a - 1), &prev, 1) && prev == 0xCC;
+    uintptr_t start = fwd ? a : (a > 0x180 ? a - 0x180 : 0);
+    uintptr_t span_hi = fwd ? 0x600 : 0x20;
+    uintptr_t end = UINTPTR_MAX - a >= span_hi ? a + span_hi : UINTPTR_MAX;
     size_t want = (size_t)(end - start);
-    uint8_t buf[0x1a0];
+    uint8_t buf[0x600];
     if (want > sizeof buf) want = sizeof buf;
     size_t first = 0x1000 - (size_t)(start & 0xFFF);
     if (first > want) first = want;
@@ -5693,7 +5697,7 @@ static void dump_caller_code(const void *addr)
     else return;
     char name[96];
     tt_code_name(addr, name, sizeof name);
-    tt_log("  caller code %s [@0x%lx -0x180..+0x20]:\n", name, (unsigned long)a);
+    tt_log("  caller code %s [@0x%lx %s]:\n", name, (unsigned long)a, fwd ? "+0..+0x600" : "-0x180..+0x20");
     static const char hex[] = "0123456789abcdef";
     for (size_t off = 0; off < got; off += 32) {
         size_t n = got - off < 32 ? got - off : 32;

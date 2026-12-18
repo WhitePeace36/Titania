@@ -2864,6 +2864,95 @@ static size_t append_code_addr(char *buf, size_t n, size_t p, uintptr_t a)   /* 
     p = crash_append_hex(buf, n, p, (uint64_t)(a - (uintptr_t)loc.base));
     return crash_append_str(buf, n, p, ")");
 }
+/* Scan [fn_entry .. rip) page-by-page (process_vm_readv: never faults or trips PAGE_GUARD) for x86-64 relative
+ * branches targeting the cold fail-fast block [rip - 0x20 .. rip), dumping up to 4 deduplicated sites. */
+static void log_icb_cold_branches(uintptr_t rip)
+{
+    DWORD64 mod_base = 0; bool known = false;
+    RUNTIME_FUNCTION *fe = lookup_entry(rip, &mod_base, &known, false);
+    if (!fe && rip) fe = lookup_entry(rip - 1, &mod_base, &known, false);
+    uint32_t begin_rva = 0;
+    if (!fe || !mod_base || !tt_peek_u32(&fe->BeginAddress, &begin_rva)) return;
+    uintptr_t fn_entry = (uintptr_t)mod_base + begin_rva;
+    if (fn_entry < (uintptr_t)mod_base || rip <= fn_entry || rip - fn_entry > 0x8000) return;
+
+    uintptr_t cold_lo = rip > 0x20 ? rip - 0x20 : 0;
+    uint8_t page[4096 + 8];
+    size_t carry = 0;
+    uintptr_t prev_site = 0;
+    int hits = 0;
+    char buf[512];
+    for (uintptr_t cur = fn_entry; cur < rip && hits < 4; ) {
+        size_t chunk = 0x1000 - (size_t)(cur & 0xFFF);
+        if (chunk > rip - cur) chunk = (size_t)(rip - cur);
+        if (!tt_seh_safe_read(cur, page + carry, chunk)) {
+            carry = 0;
+            cur += chunk;
+            continue;
+        }
+        uintptr_t buf_va = cur - carry;
+        size_t len = carry + chunk;
+        size_t scan_end = (cur + chunk < rip) ? (len > 5 ? len - 5 : 0) : len;
+        for (size_t i = 0; i < scan_end && hits < 4; i++) {
+            uintptr_t site = buf_va + i;
+            if (site >= cold_lo) break;
+            uint8_t b0 = page[i];
+            uintptr_t target = 0;
+            bool match = false;
+            if (b0 == 0xE9 && i + 5 <= len) {
+                int32_t d; memcpy(&d, page + i + 1, 4);
+                target = (site + 5) + (uintptr_t)(int64_t)d;
+                match = true;
+            } else if (b0 == 0x0F && i + 6 <= len && (page[i + 1] & 0xF0) == 0x80) {
+                int32_t d; memcpy(&d, page + i + 2, 4);
+                target = (site + 6) + (uintptr_t)(int64_t)d;
+                match = true;
+            } else if ((b0 == 0xEB || (b0 & 0xF0) == 0x70) && i + 2 <= len) {
+                int8_t d = (int8_t)page[i + 1];
+                target = (site + 2) + (uintptr_t)(int64_t)d;
+                match = true;
+            }
+            if (!match || target < cold_lo || target >= rip) continue;
+            if (hits && site - prev_site < 0x40) continue;
+            prev_site = site;
+            hits++;
+            size_t p = crash_append_str(buf, sizeof buf, 0, "  icb cold-branch site");
+            p = append_code_addr(buf, sizeof buf, p, site);
+            p = crash_append_str(buf, sizeof buf, p, " ->");
+            p = append_code_addr(buf, sizeof buf, p, target);
+            p = crash_append_str(buf, sizeof buf, p, ":");
+            crash_write_line(tt_process::tt_log_fd_cached(), buf, p);
+            uintptr_t dlo = site > 0x70 ? site - 0x70 : 0;
+            if (dlo < fn_entry) dlo = fn_entry;
+            uintptr_t dhi = UINTPTR_MAX - site >= 0x10 ? site + 0x10 : UINTPTR_MAX;
+            if (dhi > rip) dhi = rip;
+            for (uintptr_t a = dlo; a < dhi; ) {
+                size_t n = dhi - a < 32 ? (size_t)(dhi - a) : 32;
+                p = crash_append_str(buf, sizeof buf, 0, "    0x");
+                p = crash_append_hex(buf, sizeof buf, p, a);
+                p = crash_append_str(buf, sizeof buf, p, ":");
+                for (size_t k = 0; k < n; ) {
+                    size_t pr = 0x1000 - (size_t)((a + k) & 0xFFF);
+                    size_t m = n - k < pr ? n - k : pr;
+                    uint8_t row[32];
+                    bool ok = tt_seh_safe_read(a + k, row, m);
+                    for (size_t j = 0; j < m; j++) {
+                        if (ok) { p = crash_append_str(buf, sizeof buf, p, " "); p = crash_append_hex2(buf, sizeof buf, p, row[j]); }
+                        else p = crash_append_str(buf, sizeof buf, p, " ??");
+                    }
+                    k += m;
+                }
+                crash_write_line(tt_process::tt_log_fd_cached(), buf, p);
+                a += n;
+            }
+        }
+        if (cur + chunk < rip) {
+            carry = len > 5 ? 5 : len;
+            memmove(page, page + len - carry, carry);
+        }
+        cur += chunk;
+    }
+}
 static void log_icb_fault(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, const void *cb)
 {
     uintptr_t rsp = (uintptr_t)ctx->Rsp;
@@ -2954,6 +3043,7 @@ static void log_icb_fault(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, const
             p = crash_append_str(buf, sizeof buf, p, ", rsp 0x");
             crash_write_line(tt_process::tt_log_fd_cached(), buf, crash_append_hex(buf, sizeof buf, p, c.Rsp));
             bytes_before("  256 bytes before the caller's return address:", c.Rip, 256);
+            log_icb_cold_branches(c.Rip);
         }
         if (kb && c.Rip > kb && (c.Rip ^ kb) < 0x1000) {   /* kernelbase's raise page past kb_ntcall's entry is all kb_ntcall */
             p = crash_append_str(buf, sizeof buf, 0, "  kb_ntcall frame: rsp 0x");
@@ -2961,7 +3051,13 @@ static void log_icb_fault(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, const
             p = crash_append_str(buf, sizeof buf, p, ", rbp 0x");
             p = crash_append_hex(buf, sizeof buf, p, c.Rbp);
             p = crash_append_str(buf, sizeof buf, p, ", tt_ntb_frame 0x");
-            crash_write_line(tt_process::tt_log_fd_cached(), buf, crash_append_hex(buf, sizeof buf, p, (uintptr_t)tt_ntb_frame));
+            p = crash_append_hex(buf, sizeof buf, p, (uintptr_t)tt_ntb_frame);
+            size_t kb_caller = 0;
+            if (c.Rbp && tt_seh_safe_read((uintptr_t)c.Rbp + TT_NTB_RET, &kb_caller, sizeof kb_caller) && kb_caller) {
+                p = crash_append_str(buf, sizeof buf, p, ", caller");
+                p = append_code_addr(buf, sizeof buf, p, kb_caller);
+            }
+            crash_write_line(tt_process::tt_log_fd_cached(), buf, p);
             break;
         }
     }

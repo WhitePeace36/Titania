@@ -6144,13 +6144,25 @@ __attribute__((noinline, cold)) void tt_trace_query_vm_ok(const char *api, HANDL
         bool in_main = tt_main_module && (const uint8_t *)caller >= tt_main_module->base &&
                        (const uint8_t *)caller < tt_main_module->base + tt_main_module->size;
         bool is_free = mbi.state == 0x10000u;
-        /* per API: a VirtualQuery walk must not use up the budget of the VirtualQueryEx that follows it */
-        static thread_local int n_main_used[3], n_main_free[3], n_other_used[3], n_other_free[3];
+        /* per API: a VirtualQuery walk must not use up the budget of the VirtualQueryEx that follows it;
+         * keep a separate budget for high-VA (>= 0x7ff00000000) or executable non-MEM_IMAGE regions so
+         * low-VA heap entries cannot starve them (Black Ops 4 [6 TB, 8 TB) VM walk). */
+        static thread_local int n_main_used[3], n_main_free[3], n_other_used[3], n_other_free[3], n_hi_used[3];
         int k = !strcmp(api, "VirtualQuery") ? 1 : !strcmp(api, "VirtualQueryEx") ? 2 : 0;
         int *ctr = in_main ? (is_free ? &n_main_free[k] : &n_main_used[k]) : (is_free ? &n_other_free[k] : &n_other_used[k]);
         int cap = is_free ? 40 : 200;
-        if (*ctr >= cap) return;
-        (*ctr)++;
+        bool hi_va = false;
+#ifdef __x86_64__
+        hi_va = (uintptr_t)base >= 0x7ff00000000ULL;
+#endif
+        bool hi_exec = !is_free && mbi.type != 0x1000000u /* MEM_IMAGE */ &&
+                       (hi_va || ((mbi.prot | mbi.ap) & 0xF0u /* PAGE_EXECUTE* */));
+        if (*ctr >= cap) {
+            if (!hi_exec || n_hi_used[k] >= 64) return;
+            n_hi_used[k]++;
+        } else {
+            (*ctr)++;
+        }
         tt_code_name(caller, c, sizeof c);
         TT_TRACE("%s(p=%p, base=%p, cls=0) -> 0 region=%p alloc=%p aprot=%#x size=%#zx state=%#x prot=%#x type=%#x from %s\n",
                  api, p, base, mbi.b, mbi.ab, (unsigned)mbi.ap, (size_t)mbi.sz, (unsigned)mbi.state, (unsigned)mbi.prot, (unsigned)mbi.type, c);

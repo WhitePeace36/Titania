@@ -4134,3 +4134,9 @@ src/p4_com_classes.cpp    ^wave_1203_w21_ui_com_tail\b
 src/xinput.cpp            ^wave_1203_w21_ui_com_tail\b
 src/loader_builtin.cpp    ^wave_1203_w21_ui_com_tail\b
 src/builtin_programs.cpp  ^wave_1203_w21_ui_com_tail\b
+
+# wave_1205: AoE3:DE 0xCC entry forward dump, ARC Raiders ICB cold-branch scanner, BO4 VirtualQuery high-VA/exec budget
+tests/wave_1205_game_diag_dumps.c ^wave_1205_game_diag_dumps\b
+src/loader.cpp            ^(wave_1205_game_diag_dumps|wave_1201_msgbox_caller_code)\b
+src/seh.cpp               ^(wave_1205_game_diag_dumps|wave_1100_arc_aoe3_callsite_diag)\b
+src/ntdll.cpp             ^wave_1205_game_diag_dumps\b
