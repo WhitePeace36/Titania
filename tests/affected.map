@@ -4238,3 +4238,10 @@ tests/wave_1215_p3_nobuiltin_a.c ^wave_1215_p3_nobuiltin_a\b
 src/p3_nobuiltin_a.cpp    ^(wave_1215_p3_nobuiltin_a|export_parity|builtin)\b
 src/loader_builtin.cpp    ^wave_1215_p3_nobuiltin_a\b
 src/builtin_programs.cpp  ^wave_1215_p3_nobuiltin_a\b
+
+# wave_1221: BO4 + AoE3:DE multi-thread flight recorder, x64 bool-callee2 +0x800 recursion, FindFirstFileW caller
+tests/wave_1221_mt_flight_callee2.c ^wave_1221_mt_flight_callee2\b
+src/loader.cpp            ^wave_1221_mt_flight_callee2\b
+src/syscall.cpp           ^wave_1221_mt_flight_callee2\b
+src/file_path.cpp         ^wave_1221_mt_flight_callee2\b
+src/msgbox.cpp            ^wave_1221_mt_flight_callee2\b

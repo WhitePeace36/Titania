@@ -146,33 +146,84 @@ static const char *syscall_name_by_num(uint32_t num)
     return "unknown";
 }
 const char *tt_syscall_name_by_num(uint32_t num) { return syscall_name_by_num(num); }
+static constexpr uint32_t DIAG_SC_SLOT_MAX = 64;
 struct sc_ring_state {
+    uint32_t tid;
     volatile sig_atomic_t writing;
     uint32_t seq;
     tt_diag_sc_rec ent[64];
 };
-static __thread sc_ring_state sc_ring;
+static sc_ring_state sc_ring_slots[DIAG_SC_SLOT_MAX];
+static uint32_t sc_ring_next;
+static __thread int sc_ring_slot = -1;
+static __thread sc_ring_state sc_ring_overflow;
+static sc_ring_state *sc_ring_cur()
+{
+    if (sc_ring_slot >= 0) return &sc_ring_slots[sc_ring_slot];
+    if (sc_ring_slot == -2) return &sc_ring_overflow;
+    return nullptr;
+}
+static sc_ring_state *sc_ring_claim()
+{
+    if (__builtin_expect(sc_ring_slot >= 0, 1)) return &sc_ring_slots[sc_ring_slot];
+    if (sc_ring_slot == -2) return &sc_ring_overflow;
+    uint32_t idx = __atomic_load_n(&sc_ring_next, __ATOMIC_RELAXED);
+    if (idx < DIAG_SC_SLOT_MAX) idx = __atomic_fetch_add(&sc_ring_next, 1u, __ATOMIC_RELAXED);
+    if (idx < DIAG_SC_SLOT_MAX) {
+        sc_ring_state *r = &sc_ring_slots[idx];
+        __atomic_store_n(&r->tid, (uint32_t)syscall(SYS_gettid), __ATOMIC_RELEASE);
+        sc_ring_slot = (int)idx;
+        return r;
+    }
+    sc_ring_slot = -2;
+    return &sc_ring_overflow;
+}
 const tt_diag_sc_rec *tt_diag_syscall_ring_peek(uint32_t *start, uint32_t *count)
 {
-    uint32_t total = sc_ring.seq;
+    const sc_ring_state *r = sc_ring_cur();
+    if (!r) { *start = 0; *count = 0; return nullptr; }
+    uint32_t total = r->seq;
     uint32_t n = total < 64u ? total : 64u;
-    if (sc_ring.writing && n == 64u) n = 63u;
+    if (r->writing && n == 64u) n = 63u;
     *start = total - n;
     *count = n;
-    return sc_ring.ent;
+    return r->ent;
+}
+uint32_t tt_diag_syscall_slot_count(void)
+{
+    uint32_t n = __atomic_load_n(&sc_ring_next, __ATOMIC_ACQUIRE);
+    return n < DIAG_SC_SLOT_MAX ? n : DIAG_SC_SLOT_MAX;
+}
+const tt_diag_sc_rec *tt_diag_syscall_slot_peek(uint32_t idx, uint32_t *tid_out,
+    uint32_t *start, uint32_t *count, uint32_t *snap_total,
+    const volatile sig_atomic_t **writing_ptr, const uint32_t **seq_ptr)
+{
+    if (idx >= DIAG_SC_SLOT_MAX) return nullptr;
+    const sc_ring_state *r = &sc_ring_slots[idx];
+    uint32_t tid = __atomic_load_n(&r->tid, __ATOMIC_ACQUIRE);
+    if (!tid || __atomic_load_n(&r->writing, __ATOMIC_ACQUIRE)) return nullptr;
+    uint32_t total = __atomic_load_n(&r->seq, __ATOMIC_ACQUIRE);
+    if (!total) return nullptr;
+    uint32_t n = total < 64u ? total : 64u;
+    *tid_out = tid;
+    *start = total - n;
+    *count = n;
+    *snap_total = total;
+    *writing_ptr = &r->writing;
+    *seq_ptr = &r->seq;
+    return r->ent;
 }
 static void syscall_trace_emit(uint32_t num, unsigned long a0, unsigned long a1, unsigned long a2, unsigned long a3,
                                unsigned ret, const void *caller)
 {
     if (__builtin_expect(tt_debug, 0)) {
-        uint32_t seq = sc_ring.seq;
-        sc_ring.writing = 1;
-        __atomic_signal_fence(__ATOMIC_ACQ_REL);
-        sc_ring.ent[seq & 63u] = { seq, num, (uintptr_t)a0, (uintptr_t)a1, (uintptr_t)a2, (uintptr_t)ret, (uintptr_t)caller };
-        __atomic_signal_fence(__ATOMIC_RELEASE);
-        sc_ring.seq = seq + 1;
-        __atomic_signal_fence(__ATOMIC_RELEASE);
-        sc_ring.writing = 0;
+        sc_ring_state *r = sc_ring_claim();
+        uint32_t seq = r->seq;
+        __atomic_store_n(&r->writing, 1, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        r->ent[seq & 63u] = { seq, num, (uintptr_t)a0, (uintptr_t)a1, (uintptr_t)a2, (uintptr_t)ret, (uintptr_t)caller };
+        __atomic_store_n(&r->seq, seq + 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&r->writing, 0, __ATOMIC_RELEASE);
     }
     if (!tt_trace_syscalls) return;
     thread_local uint32_t count;

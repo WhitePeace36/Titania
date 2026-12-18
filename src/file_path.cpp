@@ -2129,7 +2129,8 @@ static WINAPI HANDLE tt_FindFirstFileA(LPCSTR pat, WIN32_FIND_DATAA *fd)
     fill_find_a(fd, name, &st);
     return find_handle(o.release());
 }
-static WINAPI HANDLE tt_FindFirstFileW(LPCWSTR pat, WIN32_FIND_DATAW *fd)
+extern void tt_code_name(const void *pc, char *out, size_t n);
+static HANDLE find_first_file_w(LPCWSTR pat, WIN32_FIND_DATAW *fd, const void *caller)
 {
     if (!pat || !*pat) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }
     if (!fd) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
@@ -2144,26 +2145,36 @@ static WINAPI HANDLE tt_FindFirstFileW(LPCWSTR pat, WIN32_FIND_DATAW *fd)
     if (!find_next(o.get(), name, sizeof name, &st)) {
         if (__builtin_expect(tt_debug >= 2 || tt_trace_syscalls, 0)) {
             static uint32_t fff_e;
-            if (__atomic_fetch_add(&fff_e, 1, __ATOMIC_RELAXED) < 2000)
-                tt_log("FindFirstFileW(%s) no match (dir=%s pat=%s)\n", u8pat.c_str(), o->u.find.dirpath ? o->u.find.dirpath : "(null)", o->u.find.pattern ? o->u.find.pattern : "(null)");
+            if (__atomic_fetch_add(&fff_e, 1, __ATOMIC_RELAXED) < 2000) {
+                char c[96];
+                tt_code_name(caller, c, sizeof c);
+                tt_log("FindFirstFileW(%s) no match (dir=%s pat=%s) from %s\n", u8pat.c_str(), o->u.find.dirpath ? o->u.find.dirpath : "(null)", o->u.find.pattern ? o->u.find.pattern : "(null)", c);
+            }
         }
         tt_set_last_error(find_none_error(o.get()));
         return INVALID_HANDLE_VALUE;
     }
     if (__builtin_expect(tt_debug >= 2, 0)) {
         static uint32_t fff_ok;
-        if (__atomic_fetch_add(&fff_ok, 1, __ATOMIC_RELAXED) < 64)
-            tt_log("FindFirstFileW(%s) -> %s\n", u8pat.c_str(), name);
+        if (__atomic_fetch_add(&fff_ok, 1, __ATOMIC_RELAXED) < 64) {
+            char c[96];
+            tt_code_name(caller, c, sizeof c);
+            tt_log("FindFirstFileW(%s) -> %s from %s\n", u8pat.c_str(), name, c);
+        }
     }
     fill_find_w(fd, name, &st);
     return find_handle(o.release());
+}
+static WINAPI HANDLE tt_FindFirstFileW(LPCWSTR pat, WIN32_FIND_DATAW *fd)
+{
+    return find_first_file_w(pat, fd, __builtin_return_address(0));
 }
 static WINAPI HANDLE tt_FindFirstFileExW(LPCWSTR pat, int lvl, WIN32_FIND_DATAW *fd, int op, void *f, DWORD flags)
 {
     (void)f;
     if (lvl < 0 || lvl > 1 || op < 0 || op > 2 || (flags & ~7u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     if (op == 2 /* FindExSearchLimitToDevices */) { tt_set_last_error(ERROR_NOT_SUPPORTED); return INVALID_HANDLE_VALUE; }
-    return tt_FindFirstFileW(pat, fd);
+    return find_first_file_w(pat, fd, __builtin_return_address(0));
 }
 static WINAPI HANDLE tt_FindFirstFileExA(LPCSTR pat, int lvl, WIN32_FIND_DATAA *fd, int op, void *f, DWORD flags)
 {

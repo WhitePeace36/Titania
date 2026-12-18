@@ -5682,6 +5682,50 @@ static void dump_code_hex(uintptr_t base, const uint8_t *p, size_t got)
         tt_log("    0x%lx: %s\n", (unsigned long)(base + off), row);
     }
 }
+#ifdef __x86_64__
+static size_t read_fwd_code(uintptr_t t, uint8_t *buf, size_t cap)
+{
+    size_t want = UINTPTR_MAX - t >= cap ? cap : (size_t)(UINTPTR_MAX - t);
+    size_t first = 0x1000 - (size_t)(t & 0xFFF);
+    if (first > want) first = want;
+    size_t second = want - first;
+    if (!first || !self_read((const void *)t, buf, first)) return 0;
+    bool ok1 = second && self_read((const void *)(t + first), buf + first, second);
+    return first + (ok1 ? second : 0);
+}
+static size_t scan_bool_callees(uintptr_t base, const uint8_t *p, size_t got, exec_ranges &x,
+                                uintptr_t *seen, size_t &n_seen, size_t seen_cap,
+                                uintptr_t *out, size_t max_out)
+{
+    size_t n_out = 0;
+    for (size_t i = 0; i + 8 <= got && n_out < max_out; i++) {
+        if (p[i] != 0xE8 || p[i + 5] != 0x84 || p[i + 6] != 0xC0) continue;
+        bool jcc = (p[i + 7] == 0x74 || p[i + 7] == 0x75) ||
+                   (i + 9 <= got && p[i + 7] == 0x0F && (p[i + 8] == 0x84 || p[i + 8] == 0x85));
+        if (!jcc) continue;
+        int32_t rel = 0;
+        memcpy(&rel, p + i + 1, 4);
+        uintptr_t target = (base + i + 5) + (uintptr_t)(intptr_t)rel;
+        if (target < 0x10000 || tt_code_is_titania((const void *)target)) continue;
+        bool dup = false;
+        for (size_t j = 0; j < n_seen; j++) if (seen[j] == target) { dup = true; break; }
+        if (dup) { i += 7; continue; }
+        bool builtin = false;
+        bool pe = tt::with_module_by_addr((const void *)target, [&](tt_module *m) {
+            if (!m) return false;
+            builtin = m->builtin;
+            return !builtin && in_exec_section(m, (const void *)target, x);
+        });
+        if (builtin || (!pe && !is_exec_page((const void *)target))) continue;
+        uint8_t probe = 0;
+        if (!self_read((const void *)target, &probe, 1)) continue;
+        out[n_out++] = target;
+        if (n_seen < seen_cap) seen[n_seen++] = target;
+        i += 7;
+    }
+    return n_out;
+}
+#endif
 /* Fault-safe hex dump of live bytes around a caller PC (reveals code decrypted in RAM by Arxan etc. without
  * faulting or consuming PAGE_GUARD: each 4 KiB page chunk is read via process_vm_readv).
  * When addr is preceded by 0xCC (INT3 function padding), treat it as a spilled function entry and dump forward. */
@@ -5694,8 +5738,8 @@ static void dump_caller_code(const void *addr)
     uintptr_t span_hi = fwd ? 0x600 : 0x20;
     uintptr_t end = UINTPTR_MAX - a >= span_hi ? a + span_hi : UINTPTR_MAX;
     size_t want = (size_t)(end - start);
-    uint8_t buf[0x600];
-    if (want > sizeof buf) want = sizeof buf;
+    uint8_t buf[0x800];
+    if (want > 0x600) want = 0x600;
     size_t first = 0x1000 - (size_t)(start & 0xFFF);
     if (first > want) first = want;
     size_t second = want - first;
@@ -5712,53 +5756,41 @@ static void dump_caller_code(const void *addr)
     tt_log("  caller code %s [@0x%lx %s]:\n", name, (unsigned long)a, fwd ? "+0..+0x600" : "-0x180..+0x20");
     dump_code_hex(base, p, got);
 #ifdef __x86_64__
-    /* In a forward 0xCC-preceded function dump, also dump up to 4 unique boolean-init callees
-     * (`E8 rel32; test al, al; je/jne`) whose target lies in readable executable memory. */
+    /* In a forward 0xCC-preceded function dump, dump up to 4 unique boolean-init callees (+0x800) and recurse 1 level. */
     if (!fwd) return;
-    uintptr_t callees[4];
-    size_t n_callees = 0;
+    uintptr_t seen[24];
+    size_t n_seen = 0;
+    seen[n_seen++] = a;
+    uintptr_t callees1[4];
     exec_ranges x{};
-    for (size_t i = 0; i + 8 <= got && n_callees < 4; i++) {
-        if (p[i] != 0xE8 || p[i + 5] != 0x84 || p[i + 6] != 0xC0) continue;
-        bool jcc = (p[i + 7] == 0x74 || p[i + 7] == 0x75) ||
-                   (i + 9 <= got && p[i + 7] == 0x0F && (p[i + 8] == 0x84 || p[i + 8] == 0x85));
-        if (!jcc) continue;
-        int32_t rel = 0;
-        memcpy(&rel, p + i + 1, 4);
-        uintptr_t target = (base + i + 5) + (uintptr_t)(intptr_t)rel;
-        if (target < 0x10000 || target == a || tt_code_is_titania((const void *)target)) continue;
-        bool dup = false;
-        for (size_t j = 0; j < n_callees; j++) if (callees[j] == target) { dup = true; break; }
-        if (dup) { i += 7; continue; }
-        bool builtin = false;
-        bool pe = tt::with_module_by_addr((const void *)target, [&](tt_module *m) {
-            if (!m) return false;
-            builtin = m->builtin;
-            return !builtin && in_exec_section(m, (const void *)target, x);
-        });
-        if (builtin || (!pe && !is_exec_page((const void *)target))) continue;
-        uint8_t probe = 0;
-        if (!self_read((const void *)target, &probe, 1)) continue;
-        callees[n_callees++] = target;
-        i += 7;
-    }
-    for (size_t ci = 0; ci < n_callees; ci++) {
-        uintptr_t t = callees[ci];
-        size_t cwant = UINTPTR_MAX - t >= sizeof buf ? sizeof buf : (size_t)(UINTPTR_MAX - t);
-        size_t cfirst = 0x1000 - (size_t)(t & 0xFFF);
-        if (cfirst > cwant) cfirst = cwant;
-        size_t csecond = cwant - cfirst;
-        bool cok0 = cfirst && self_read((const void *)t, buf, cfirst);
-        if (!cok0) continue;
-        bool cok1 = csecond && self_read((const void *)(t + cfirst), buf + cfirst, csecond);
+    size_t n1 = scan_bool_callees(base, p, got, x, seen, n_seen, 24, callees1, 4);
+    for (size_t ci = 0; ci < n1; ci++) {
+        uintptr_t t = callees1[ci];
+        size_t cgot = read_fwd_code(t, buf, 0x800);
+        if (!cgot) continue;
         tt_code_name((const void *)t, name, sizeof name);
-        tt_log("  caller bool-callee %s [@0x%lx +0..+0x600]:\n", name, (unsigned long)t);
-        dump_code_hex(t, buf, cfirst + (cok1 ? csecond : 0));
+        tt_log("  caller bool-callee %s [@0x%lx +0..+0x800]:\n", name, (unsigned long)t);
+        dump_code_hex(t, buf, cgot);
+        uintptr_t callees2[4];
+        size_t n2 = scan_bool_callees(t, buf, cgot, x, seen, n_seen, 24, callees2, 4);
+        for (size_t cj = 0; cj < n2; cj++) {
+            uintptr_t t2 = callees2[cj];
+            size_t cgot2 = read_fwd_code(t2, buf, 0x800);
+            if (!cgot2) continue;
+            tt_code_name((const void *)t2, name, sizeof name);
+            tt_log("  caller bool-callee2 %s [@0x%lx +0..+0x800]:\n", name, (unsigned long)t2);
+            dump_code_hex(t2, buf, cgot2);
+        }
     }
 #endif
 }
-/* TITANIA_DEBUG=1 per-thread flight recorder: 32 recent high-signal failures + 64 recent direct syscalls.
- * Zero heap allocation, zero locks, async-signal-safe dump via relay_write_line + locate_module_by_addr_signal. */
+/* TITANIA_DEBUG=1 multi-thread flight recorder: 32 recent high-signal failures + 64 recent direct syscalls per thread.
+ * Static lock-free slot table (64 slots + per-thread overflow), zero heap allocation, async-signal-safe & tear-free dump. */
+extern uint32_t tt_diag_syscall_slot_count(void);
+extern const tt_diag_sc_rec *tt_diag_syscall_slot_peek(uint32_t idx, uint32_t *tid_out,
+    uint32_t *start, uint32_t *count, uint32_t *snap_total,
+    const volatile sig_atomic_t **writing_ptr, const uint32_t **seq_ptr);
+static constexpr uint32_t DIAG_SLOT_MAX = 64;
 struct diag_fail_rec {
     uint32_t seq;
     uint32_t status;
@@ -5766,20 +5798,46 @@ struct diag_fail_rec {
     char msg[96];
 };
 struct diag_fail_ring {
+    uint32_t tid;
     volatile sig_atomic_t writing;
     uint32_t seq;
     diag_fail_rec ent[32];
 };
-static __thread diag_fail_ring diag_fails;
+static diag_fail_ring diag_fail_slots[DIAG_SLOT_MAX];
+static uint32_t diag_fail_next;
+static __thread int diag_fail_slot = -1;
+static __thread diag_fail_ring diag_fail_overflow;
+static diag_fail_ring *diag_fail_cur()
+{
+    if (diag_fail_slot >= 0) return &diag_fail_slots[diag_fail_slot];
+    if (diag_fail_slot == -2) return &diag_fail_overflow;
+    return nullptr;
+}
+static diag_fail_ring *diag_fail_claim()
+{
+    if (__builtin_expect(diag_fail_slot >= 0, 1)) return &diag_fail_slots[diag_fail_slot];
+    if (diag_fail_slot == -2) return &diag_fail_overflow;
+    uint32_t idx = __atomic_load_n(&diag_fail_next, __ATOMIC_RELAXED);
+    if (idx < DIAG_SLOT_MAX) idx = __atomic_fetch_add(&diag_fail_next, 1u, __ATOMIC_RELAXED);
+    if (idx < DIAG_SLOT_MAX) {
+        diag_fail_ring *r = &diag_fail_slots[idx];
+        __atomic_store_n(&r->tid, (uint32_t)syscall(SYS_gettid), __ATOMIC_RELEASE);
+        diag_fail_slot = (int)idx;
+        return r;
+    }
+    diag_fail_slot = -2;
+    return &diag_fail_overflow;
+}
 
 WINAPI __attribute__((noinline, cold))
 void tt_diag_note_fail_slow(const char *kind, const char *detail, uint32_t status, const void *caller)
 {
     if (__builtin_expect(!tt_debug, 1)) return;
-    uint32_t seq = diag_fails.seq;
-    diag_fail_rec &e = diag_fails.ent[seq & 31u];
-    diag_fails.writing = 1;
-    __atomic_signal_fence(__ATOMIC_ACQ_REL);
+    diag_fail_ring *r = diag_fail_claim();
+    uint32_t seq = r->seq;
+    diag_fail_rec &e = r->ent[seq & 31u];
+    __atomic_store_n(&r->writing, 1, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
     e.seq = seq;
     e.status = status;
     e.caller = (uintptr_t)caller;
@@ -5795,10 +5853,8 @@ void tt_diag_note_fail_slow(const char *kind, const char *detail, uint32_t statu
         }
     }
     e.msg[p] = '\0';
-    __atomic_signal_fence(__ATOMIC_RELEASE);
-    diag_fails.seq = seq + 1;
-    __atomic_signal_fence(__ATOMIC_RELEASE);
-    diag_fails.writing = 0;
+    __atomic_store_n(&r->seq, seq + 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&r->writing, 0, __ATOMIC_RELEASE);
 }
 static size_t diag_append_hex(char *buf, size_t cap, size_t pos, uint64_t v)
 {
@@ -5849,21 +5905,104 @@ static const char *diag_status_name(uint32_t st)
     default: return nullptr;
     }
 }
+static void diag_write_fail_rec(int fd, uint32_t log_tid, char *line, size_t cap, const char *pfx, const diag_fail_rec &e)
+{
+    size_t p = relay_append_str(line, cap, 0, pfx);
+    p = relay_append_u64(line, cap, p, e.seq);
+    p = relay_append_str(line, cap, p, ": ");
+    p = relay_append_str(line, cap, p, e.msg);
+    p = relay_append_str(line, cap, p, " -> 0x");
+    p = diag_append_hex(line, cap, p, e.status);
+    if (const char *sn = diag_status_name(e.status)) {
+        p = relay_append_str(line, cap, p, " (");
+        p = relay_append_str(line, cap, p, sn);
+        p = relay_append_str(line, cap, p, ")");
+    }
+    p = relay_append_str(line, cap, p, " from ");
+    p = diag_append_code_name(line, cap, p, (const void *)e.caller);
+    relay_write_line(fd, log_tid, line, p);
+}
+static void diag_write_sc_rec(int fd, uint32_t log_tid, char *line, size_t cap, const char *pfx, const tt_diag_sc_rec &e)
+{
+    size_t p = relay_append_str(line, cap, 0, pfx);
+    p = relay_append_u64(line, cap, p, e.seq);
+    p = relay_append_str(line, cap, p, ": 0x");
+    p = diag_append_hex(line, cap, p, e.num);
+    p = relay_append_str(line, cap, p, " (");
+    p = relay_append_str(line, cap, p, tt_syscall_name_by_num(e.num));
+    p = relay_append_str(line, cap, p, ") args=(0x");
+    p = diag_append_hex(line, cap, p, (uint64_t)e.a0);
+    p = relay_append_str(line, cap, p, ",0x");
+    p = diag_append_hex(line, cap, p, (uint64_t)e.a1);
+    p = relay_append_str(line, cap, p, ",0x");
+    p = diag_append_hex(line, cap, p, (uint64_t)e.a2);
+    p = relay_append_str(line, cap, p, ") -> 0x");
+    p = diag_append_hex(line, cap, p, (uint64_t)e.ret);
+    p = relay_append_str(line, cap, p, " from ");
+    p = diag_append_code_name(line, cap, p, (const void *)e.caller);
+    relay_write_line(fd, log_tid, line, p);
+}
 void tt_diag_dump_flight_recorder(const char *reason)
 {
     if (__builtin_expect(!tt_debug, 1)) return;
-    uint32_t f_total = diag_fails.seq;
+    const diag_fail_ring *cur_f = diag_fail_cur();
+    uint32_t f_total = cur_f ? cur_f->seq : 0;
     uint32_t f_n = f_total < 32u ? f_total : 32u;
-    if (diag_fails.writing && f_n == 32u) f_n = 31u;
+    if (cur_f && cur_f->writing && f_n == 32u) f_n = 31u;
     uint32_t f_start = f_total - f_n;
 
     uint32_t s_start = 0, s_n = 0;
     const tt_diag_sc_rec *s_ent = tt_diag_syscall_ring_peek(&s_start, &s_n);
-    if (!f_n && !s_n) return;
+
+    uint32_t tid = (uint32_t)syscall(SYS_gettid);
+    struct other_slot {
+        uint32_t tid;
+        const diag_fail_ring *fr;
+        uint32_t f_start, f_n, f_total;
+        const tt_diag_sc_rec *sc;
+        uint32_t s_start, s_n, s_total;
+        const volatile sig_atomic_t *s_writing;
+        const uint32_t *s_seq;
+    };
+    other_slot others[16];
+    uint32_t n_other = 0;
+    auto find_or_add = [&](uint32_t otid) -> other_slot * {
+        for (uint32_t j = 0; j < n_other; j++) if (others[j].tid == otid) return &others[j];
+        if (n_other >= 16u) return nullptr;
+        other_slot *o = &others[n_other++];
+        memset(o, 0, sizeof *o);
+        o->tid = otid;
+        return o;
+    };
+    uint32_t nf_slots = __atomic_load_n(&diag_fail_next, __ATOMIC_ACQUIRE);
+    if (nf_slots > DIAG_SLOT_MAX) nf_slots = DIAG_SLOT_MAX;
+    for (uint32_t i = 0; i < nf_slots; i++) {
+        if ((int)i == diag_fail_slot) continue;
+        const diag_fail_ring *r = &diag_fail_slots[i];
+        uint32_t otid = __atomic_load_n(&r->tid, __ATOMIC_ACQUIRE);
+        if (!otid || otid == tid || __atomic_load_n(&r->writing, __ATOMIC_ACQUIRE)) continue;
+        uint32_t total = __atomic_load_n(&r->seq, __ATOMIC_ACQUIRE);
+        if (!total) continue;
+        other_slot *o = find_or_add(otid);
+        if (!o) continue;
+        uint32_t n = total < 32u ? total : 32u;
+        o->fr = r; o->f_total = total; o->f_n = n; o->f_start = total - n;
+    }
+    uint32_t ns_slots = tt_diag_syscall_slot_count();
+    for (uint32_t i = 0; i < ns_slots; i++) {
+        uint32_t otid = 0, os_start = 0, os_n = 0, os_total = 0;
+        const volatile sig_atomic_t *sw = nullptr;
+        const uint32_t *sq = nullptr;
+        const tt_diag_sc_rec *sc = tt_diag_syscall_slot_peek(i, &otid, &os_start, &os_n, &os_total, &sw, &sq);
+        if (!sc || otid == tid) continue;
+        other_slot *o = find_or_add(otid);
+        if (!o) continue;
+        o->sc = sc; o->s_start = os_start; o->s_n = os_n; o->s_total = os_total; o->s_writing = sw; o->s_seq = sq;
+    }
+    if (!f_n && !s_n && !n_other) return;
 
     int fd = tt_process::tt_log_fd_cached();
     if (fd < 0) fd = 2;
-    uint32_t tid = (uint32_t)syscall(SYS_gettid);
     char line[512];
     size_t p = relay_append_str(line, sizeof line, 0, "flight-recorder (");
     p = relay_append_str(line, sizeof line, p, reason ? reason : "?");
@@ -5876,43 +6015,40 @@ void tt_diag_dump_flight_recorder(const char *reason)
     p = relay_append_str(line, sizeof line, p, "):");
     relay_write_line(fd, tid, line, p);
 
-    for (uint32_t i = 0; i < f_n; i++) {
-        const diag_fail_rec &e = diag_fails.ent[(f_start + i) & 31u];
-        p = relay_append_str(line, sizeof line, 0, "  fr-fail #");
-        p = relay_append_u64(line, sizeof line, p, e.seq);
-        p = relay_append_str(line, sizeof line, p, ": ");
-        p = relay_append_str(line, sizeof line, p, e.msg);
-        p = relay_append_str(line, sizeof line, p, " -> 0x");
-        p = diag_append_hex(line, sizeof line, p, e.status);
-        if (const char *sn = diag_status_name(e.status)) {
-            p = relay_append_str(line, sizeof line, p, " (");
-            p = relay_append_str(line, sizeof line, p, sn);
-            p = relay_append_str(line, sizeof line, p, ")");
-        }
-        p = relay_append_str(line, sizeof line, p, " from ");
-        p = diag_append_code_name(line, sizeof line, p, (const void *)e.caller);
-        relay_write_line(fd, tid, line, p);
-    }
+    for (uint32_t i = 0; i < f_n; i++)
+        diag_write_fail_rec(fd, tid, line, sizeof line, "  fr-fail #", cur_f->ent[(f_start + i) & 31u]);
+    for (uint32_t i = 0; i < s_n; i++)
+        diag_write_sc_rec(fd, tid, line, sizeof line, "  fr-sys #", s_ent[(s_start + i) & 63u]);
 
-    for (uint32_t i = 0; i < s_n; i++) {
-        const tt_diag_sc_rec &e = s_ent[(s_start + i) & 63u];
-        p = relay_append_str(line, sizeof line, 0, "  fr-sys #");
-        p = relay_append_u64(line, sizeof line, p, e.seq);
-        p = relay_append_str(line, sizeof line, p, ": 0x");
-        p = diag_append_hex(line, sizeof line, p, e.num);
-        p = relay_append_str(line, sizeof line, p, " (");
-        p = relay_append_str(line, sizeof line, p, tt_syscall_name_by_num(e.num));
-        p = relay_append_str(line, sizeof line, p, ") args=(0x");
-        p = diag_append_hex(line, sizeof line, p, (uint64_t)e.a0);
-        p = relay_append_str(line, sizeof line, p, ",0x");
-        p = diag_append_hex(line, sizeof line, p, (uint64_t)e.a1);
-        p = relay_append_str(line, sizeof line, p, ",0x");
-        p = diag_append_hex(line, sizeof line, p, (uint64_t)e.a2);
-        p = relay_append_str(line, sizeof line, p, ") -> 0x");
-        p = diag_append_hex(line, sizeof line, p, (uint64_t)e.ret);
-        p = relay_append_str(line, sizeof line, p, " from ");
-        p = diag_append_code_name(line, sizeof line, p, (const void *)e.caller);
+    for (uint32_t k = 0; k < n_other; k++) {
+        const other_slot &o = others[k];
+        p = relay_append_str(line, sizeof line, 0, "  flight-recorder (other tid=");
+        p = relay_append_u64(line, sizeof line, p, o.tid);
+        p = relay_append_str(line, sizeof line, p, ", fails=");
+        p = relay_append_u64(line, sizeof line, p, o.f_n);
+        p = relay_append_str(line, sizeof line, p, ", syscalls=");
+        p = relay_append_u64(line, sizeof line, p, o.s_n);
+        p = relay_append_str(line, sizeof line, p, "):");
         relay_write_line(fd, tid, line, p);
+        for (uint32_t i = 0; i < o.f_n; i++) {
+            diag_fail_rec copy;
+            memcpy(&copy, &o.fr->ent[(o.f_start + i) & 31u], sizeof copy);
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&o.fr->writing, __ATOMIC_ACQUIRE) ||
+                __atomic_load_n(&o.fr->seq, __ATOMIC_ACQUIRE) != o.f_total)
+                break;
+            copy.msg[sizeof(copy.msg) - 1] = '\0';
+            diag_write_fail_rec(fd, tid, line, sizeof line, "    fr-fail #", copy);
+        }
+        for (uint32_t i = 0; i < o.s_n; i++) {
+            tt_diag_sc_rec copy;
+            memcpy(&copy, &o.sc[(o.s_start + i) & 63u], sizeof copy);
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            if (__atomic_load_n(o.s_writing, __ATOMIC_ACQUIRE) ||
+                __atomic_load_n(o.s_seq, __ATOMIC_ACQUIRE) != o.s_total)
+                break;
+            diag_write_sc_rec(fd, tid, line, sizeof line, "    fr-sys #", copy);
+        }
     }
 }
 
