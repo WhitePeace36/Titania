@@ -176,7 +176,11 @@ static WINAPI int tt_DCIBeginAccess(void *pdci, int x, int y, int dx, int dy)
     if (__builtin_add_overflow(x, dx, &rx) || __builtin_add_overflow(y, dy, &ry))
         return DCI_ERR_INVALIDRECT_;
     RECT rc = { x, y, rx, ry };
-    if (info.BeginAccess) return info.BeginAccess(pdci, &rc);
+    if (info.BeginAccess) {
+        if (!tt_mem_readable((const void *)info.BeginAccess, 1)) return DCI_FAIL_INVALIDSURFACE_;
+        tt::AppCall app;
+        return info.BeginAccess(pdci, &rc);
+    }
     return DCI_FAIL_UNSUPPORTED_;
 }
 
@@ -184,14 +188,20 @@ static WINAPI void tt_DCIEndAccess(void *pdci)
 {
     DCISURFACEINFO_ info = {};
     if (!read_dci_surface(pdci, info)) return;
-    if (info.EndAccess) info.EndAccess(pdci);
+    if (info.EndAccess && tt_mem_readable((const void *)info.EndAccess, 1)) {
+        tt::AppCall app;
+        info.EndAccess(pdci);
+    }
 }
 
 static WINAPI void tt_DCIDestroy(void *pdci)
 {
     DCISURFACEINFO_ info = {};
     if (!read_dci_surface(pdci, info)) return;
-    if (info.DestroySurface) info.DestroySurface(pdci);
+    if (info.DestroySurface && tt_mem_readable((const void *)info.DestroySurface, 1)) {
+        tt::AppCall app;
+        info.DestroySurface(pdci);
+    }
 }
 
 static WINAPI int tt_DCIDraw(void *pdci)
@@ -199,7 +209,11 @@ static WINAPI int tt_DCIDraw(void *pdci)
     if (!pdci) return DCI_FAIL_GENERIC_;
     DCIOFFSCREEN_ off = {};
     if (!read_dci_offscreen(pdci, off)) return DCI_FAIL_INVALIDSURFACE_;
-    if (off.Draw) return off.Draw(pdci);
+    if (off.Draw) {
+        if (!tt_mem_readable((const void *)off.Draw, 1)) return DCI_FAIL_INVALIDSURFACE_;
+        tt::AppCall app;
+        return off.Draw(pdci);
+    }
     return DCI_FAIL_UNSUPPORTED_;
 }
 
@@ -214,7 +228,11 @@ static WINAPI int tt_DCISetClipList(void *pdci, void *prd)
     if (!pdci) return DCI_FAIL_GENERIC_;
     DCIOFFSCREEN_ off = {};
     if (!read_dci_offscreen(pdci, off)) return DCI_FAIL_INVALIDSURFACE_;
-    if (off.SetClipList) return off.SetClipList(pdci, prd);
+    if (off.SetClipList) {
+        if (!tt_mem_readable((const void *)off.SetClipList, 1)) return DCI_FAIL_INVALIDSURFACE_;
+        tt::AppCall app;
+        return off.SetClipList(pdci, prd);
+    }
     return DCI_FAIL_UNSUPPORTED_;
 }
 
@@ -223,7 +241,11 @@ static WINAPI int tt_DCISetDestination(void *pdci, RECT *dst, RECT *src)
     if (!pdci) return DCI_FAIL_GENERIC_;
     DCIOFFSCREEN_ off = {};
     if (!read_dci_offscreen(pdci, off)) return DCI_FAIL_INVALIDSURFACE_;
-    if (off.SetDestination) return off.SetDestination(pdci, dst, src);
+    if (off.SetDestination) {
+        if (!tt_mem_readable((const void *)off.SetDestination, 1)) return DCI_FAIL_INVALIDSURFACE_;
+        tt::AppCall app;
+        return off.SetDestination(pdci, dst, src);
+    }
     return DCI_FAIL_UNSUPPORTED_;
 }
 
@@ -233,10 +255,19 @@ static WINAPI int tt_DCISetSrcDestClip(void *pdci, RECT *srcrc, RECT *destrc, vo
     DCIOFFSCREEN_ off = {};
     if (!read_dci_offscreen(pdci, off)) return DCI_FAIL_INVALIDSURFACE_;
     if (off.SetClipList) {
-        int r = off.SetClipList(pdci, prd);
+        if (!tt_mem_readable((const void *)off.SetClipList, 1)) return DCI_FAIL_INVALIDSURFACE_;
+        int r;
+        {
+            tt::AppCall app;
+            r = off.SetClipList(pdci, prd);
+        }
         if (r < 0) return r;
     }
-    if (off.SetDestination) return off.SetDestination(pdci, destrc, srcrc);
+    if (off.SetDestination) {
+        if (!tt_mem_readable((const void *)off.SetDestination, 1)) return DCI_FAIL_INVALIDSURFACE_;
+        tt::AppCall app;
+        return off.SetDestination(pdci, destrc, srcrc);
+    }
     return off.SetClipList ? DCI_OK_ : DCI_FAIL_UNSUPPORTED_;
 }
 

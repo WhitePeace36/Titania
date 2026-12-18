@@ -125,6 +125,24 @@ static void test_dciman32(void *noaccess)
     CHECK(fSDC(&off, &r1, &r1, NULL) == DCI_OK && g_dci_clip_calls == 2 && g_dci_dest_calls == 2, "DCISetSrcDestClip");
     fDestroy(&off.dciInfo);
     CHECK(g_dci_destroy_calls == 1, "DCIDestroy callback invoked");
+
+    /* Unmapped guest callback pointers must fail safely without SIGSEGV */
+    DCIOFFSCREEN bad_cb;
+    memset(&bad_cb, 0, sizeof(bad_cb));
+    bad_cb.dciInfo.dwSize = sizeof(bad_cb);
+    bad_cb.dciInfo.BeginAccess = (DCIRVAL (CALLBACK *)(LPVOID, LPRECT))noaccess;
+    bad_cb.dciInfo.EndAccess = (void (CALLBACK *)(LPVOID))noaccess;
+    bad_cb.dciInfo.DestroySurface = (void (CALLBACK *)(LPVOID))noaccess;
+    bad_cb.Draw = (DCIRVAL (CALLBACK *)(LPVOID))noaccess;
+    bad_cb.SetClipList = (DCIRVAL (CALLBACK *)(LPVOID, LPRGNDATA))noaccess;
+    bad_cb.SetDestination = (DCIRVAL (CALLBACK *)(LPVOID, LPRECT, LPRECT))noaccess;
+    CHECK(fBegin(&bad_cb.dciInfo, 0, 0, 10, 10) == DCI_FAIL_INVALIDSURFACE, "DCIBeginAccess(bad cb)");
+    fEnd(&bad_cb.dciInfo);
+    fDestroy(&bad_cb.dciInfo);
+    CHECK(fDraw(&bad_cb) == DCI_FAIL_INVALIDSURFACE, "DCIDraw(bad cb)");
+    CHECK(fClip(&bad_cb, NULL) == DCI_FAIL_INVALIDSURFACE, "DCISetClipList(bad cb)");
+    CHECK(fDest(&bad_cb, &r1, &r1) == DCI_FAIL_INVALIDSURFACE, "DCISetDestination(bad cb)");
+    CHECK(fSDC(&bad_cb, &r1, &r1, NULL) == DCI_FAIL_INVALIDSURFACE, "DCISetSrcDestClip(bad cb)");
 }
 
 /* ================================================================ 2. comsvcs.dll */
@@ -265,7 +283,13 @@ static HRESULT WINAPI svccall_qi(IServiceCall_t *self, REFIID riid, void **out)
     return E_NOINTERFACE;
 }
 static ULONG WINAPI svccall_addref(IServiceCall_t *self) { return (ULONG)InterlockedIncrement(&((TestServiceCall *)self)->refs); }
-static ULONG WINAPI svccall_release(IServiceCall_t *self) { return (ULONG)InterlockedDecrement(&((TestServiceCall *)self)->refs); }
+static ULONG WINAPI svccall_release(IServiceCall_t *self)
+{
+    TestServiceCall *c = (TestServiceCall *)self;
+    LONG r = InterlockedDecrement(&c->refs);
+    if (r == 1 && c->ev) SetEvent(c->ev);
+    return (ULONG)r;
+}
 static HRESULT WINAPI svccall_oncall(IServiceCall_t *self)
 {
     TestServiceCall *c = (TestServiceCall *)self;
@@ -277,7 +301,6 @@ static HRESULT WINAPI svccall_oncall(IServiceCall_t *self)
             ctx->lpVtbl->Release(ctx);
         }
     }
-    if (c->ev) SetEvent(c->ev);
     return c->ret_hr;
 }
 static const IServiceCall_vtbl kServiceCallVtbl = { svccall_qi, svccall_addref, svccall_release, svccall_oncall };
@@ -320,7 +343,9 @@ static void test_comsvcs(void *noaccess, void *ro_page)
     pGetMTAMetrics        fMtaMet    = (pGetMTAMetrics)gpa(m, "GetMTAThreadPoolMetrics");
     pGetTrkSvr            fTrkSvr    = (pGetTrkSvr)gpa(m, "GetTrkSvrObject");
     pMiniDumpW            fMiniDump  = (pMiniDumpW)gpa(m, "MiniDumpW");
+    void                 *fCosOrd5   = (void *)GetProcAddress(m, MAKEINTRESOURCEA(5));
     void                 *fMiniOrd24 = (void *)GetProcAddress(m, MAKEINTRESOURCEA(24));
+    CHECK(fCosOrd5 != NULL, "comsvcs ordinal #5 (CosGetCallContext)");
     CHECK(fMiniOrd24 != NULL, "comsvcs ordinal #24 (MiniDumpW)");
     g_fn_GetObjectContext = fGetObjCtx;
     if (!fCreateAct || !fEnterDom || !fLeaveDom || !fManaged || !fGetObjCtx || !fMtsAct ||

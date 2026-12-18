@@ -258,8 +258,12 @@ struct XpsPrintJobObj final : tt::Com<XpsPrintJobObj, IXpsPrintJob_> {
     HRESULT WINAPI GetJobStatus(XPS_JOB_STATUS_ *jobStatus) override
     {
         if (!jobStatus || !tt_mem_writable(jobStatus, sizeof(*jobStatus))) return E_POINTER;
-        tt::ScopedLock g(st_->mu);
-        *jobStatus = st_->status;
+        XPS_JOB_STATUS_ snap = {};
+        {
+            tt::ScopedLock g(st_->mu);
+            snap = st_->status;
+        }
+        *jobStatus = snap;
         return S_OK;
     }
 };
@@ -303,38 +307,60 @@ struct XpsPrintJobStreamObj final : tt::Com<XpsPrintJobStreamObj, IXpsPrintJobSt
         if (cb > 0 && (!pv || !tt_mem_readable(pv, cb))) return STG_E_INVALIDPOINTER_;
 
         HANDLE ep = nullptr;
-        DWORD written = 0;
-        {
-            tt::ScopedLock g(st_->mu);
-            if (st_->status.completion == XPS_JOB_CANCELLED_) return HR_CANCELLED_;
-            if (is_ticket_ ? st_->ticket_closed : (st_->doc_closed || st_->status.completion != XPS_JOB_IN_PROGRESS_))
-                return HR_INVALID_HANDLE_;
-
-            if (is_ticket_) {
-                if (st_->ticket_buf.size() + cb > 16u * 1024u * 1024u) return E_OUTOFMEMORY;
-                if (cb > 0) {
-                    const BYTE *b = (const BYTE *)pv;
-                    st_->ticket_buf.insert(st_->ticket_buf.end(), b, b + cb);
-                }
-                written = cb;
-            } else if (st_->h_file) {
-                auto wf = XPS_API("kernel32", WriteFile, BOOL, HANDLE, const void *, DWORD, DWORD *, void *);
-                if (!wf) return E_FAIL;
-                if (cb > 0 && !wf(st_->h_file, pv, cb, &written, nullptr))
-                    return hr_from_win32(tt_get_last_error());
-                if (st_->status.currentDocument == 0 && written > 0) st_->status.currentDocument = 1;
-            } else if (st_->h_printer) {
-                auto wp = XPS_API("winspool.drv", WritePrinter, BOOL, HANDLE, void *, DWORD, DWORD *);
-                if (!wp) return E_FAIL;
-                if (cb > 0 && !wp(st_->h_printer, const_cast<void *>(pv), cb, &written))
-                    return hr_from_win32(tt_get_last_error());
-                if (st_->status.currentDocument == 0 && written > 0) st_->status.currentDocument = 1;
-            } else {
-                return HR_INVALID_HANDLE_;
+        DWORD total_written = 0;
+        if (is_ticket_) {
+            constexpr ULONG kMaxTicket = 16u * 1024u * 1024u;
+            if (cb > kMaxTicket) return E_OUTOFMEMORY;
+            std::vector<BYTE> host_buf;
+            if (cb > 0) {
+                const BYTE *b = (const BYTE *)pv;
+                host_buf.assign(b, b + cb);
             }
-            ep = st_->ev_progress;
+            {
+                tt::ScopedLock g(st_->mu);
+                if (st_->status.completion == XPS_JOB_CANCELLED_) return HR_CANCELLED_;
+                if (st_->ticket_closed) return HR_INVALID_HANDLE_;
+                if (st_->ticket_buf.size() > (size_t)(kMaxTicket - cb)) return E_OUTOFMEMORY;
+                if (!host_buf.empty())
+                    st_->ticket_buf.insert(st_->ticket_buf.end(), host_buf.begin(), host_buf.end());
+                ep = st_->ev_progress;
+            }
+            total_written = cb;
+        } else {
+            auto wf = XPS_API("kernel32", WriteFile, BOOL, HANDLE, const void *, DWORD, DWORD *, void *);
+            auto wp = XPS_API("winspool.drv", WritePrinter, BOOL, HANDLE, void *, DWORD, DWORD *);
+            BYTE chunk[65536];
+            ULONG off = 0;
+            do {
+                ULONG n = std::min<ULONG>(cb - off, (ULONG)sizeof(chunk));
+                if (n > 0) memcpy(chunk, (const BYTE *)pv + off, n);
+                DWORD w = 0;
+                {
+                    tt::ScopedLock g(st_->mu);
+                    if (st_->status.completion == XPS_JOB_CANCELLED_) return HR_CANCELLED_;
+                    if (st_->doc_closed || st_->status.completion != XPS_JOB_IN_PROGRESS_)
+                        return HR_INVALID_HANDLE_;
+                    if (st_->h_file) {
+                        if (!wf) return E_FAIL;
+                        if (n > 0 && !wf(st_->h_file, chunk, n, &w, nullptr))
+                            return hr_from_win32(tt_get_last_error());
+                        if (st_->status.currentDocument == 0 && w > 0) st_->status.currentDocument = 1;
+                    } else if (st_->h_printer) {
+                        if (!wp) return E_FAIL;
+                        if (n > 0 && !wp(st_->h_printer, chunk, n, &w))
+                            return hr_from_win32(tt_get_last_error());
+                        if (st_->status.currentDocument == 0 && w > 0) st_->status.currentDocument = 1;
+                    } else {
+                        return HR_INVALID_HANDLE_;
+                    }
+                    ep = st_->ev_progress;
+                }
+                total_written += w;
+                off += n;
+                if (w < n) break;
+            } while (off < cb);
         }
-        if (pcbWritten) *pcbWritten = written;
+        if (pcbWritten) *pcbWritten = total_written;
         signal_handle(ep);
         return S_OK;
     }
@@ -437,8 +463,12 @@ struct XpsOMPackageWriterObj final : tt::Com<XpsOMPackageWriterObj, IXpsOMPackag
     HRESULT WINAPI IsClosed(BOOL *isClosed) override
     {
         if (!isClosed || !tt_mem_writable(isClosed, sizeof(*isClosed))) return E_POINTER;
-        tt::ScopedLock g(st_->mu);
-        *isClosed = closed_ ? TRUE : FALSE;
+        bool closed = false;
+        {
+            tt::ScopedLock g(st_->mu);
+            closed = closed_;
+        }
+        *isClosed = closed ? TRUE : FALSE;
         return S_OK;
     }
 };
@@ -509,15 +539,19 @@ struct SeekableBufferStream final : tt::Com<SeekableBufferStream, IStream_> {
             *pcbRead = 0;
         }
         if (cb > 0 && (!pv || !tt_mem_writable(pv, cb))) return STG_E_INVALIDPOINTER_;
-        tt::ScopedLock g(mu_);
-        ULONGLONG avail = pos_ < data_.size() ? (data_.size() - pos_) : 0;
-        ULONG n = (ULONG)std::min<ULONGLONG>(cb, avail);
-        if (n > 0) {
-            memcpy(pv, data_.data() + pos_, n);
-            pos_ += n;
+        std::vector<BYTE> tmp;
+        {
+            tt::ScopedLock g(mu_);
+            ULONGLONG avail = pos_ < data_.size() ? (data_.size() - pos_) : 0;
+            ULONG n = (ULONG)std::min<ULONGLONG>(cb, avail);
+            if (n > 0) {
+                tmp.assign(data_.begin() + (size_t)pos_, data_.begin() + (size_t)pos_ + n);
+                pos_ += n;
+            }
         }
-        if (pcbRead) *pcbRead = n;
-        return n == cb ? S_OK : S_FALSE;
+        if (!tmp.empty()) memcpy(pv, tmp.data(), tmp.size());
+        if (pcbRead) *pcbRead = (ULONG)tmp.size();
+        return tmp.size() == cb ? S_OK : S_FALSE;
     }
 
     HRESULT WINAPI Write(const void *pv, ULONG cb, ULONG *pcbWritten) override
@@ -527,13 +561,21 @@ struct SeekableBufferStream final : tt::Com<SeekableBufferStream, IStream_> {
             *pcbWritten = 0;
         }
         if (cb > 0 && (!pv || !tt_mem_readable(pv, cb))) return STG_E_INVALIDPOINTER_;
-        tt::ScopedLock g(mu_);
-        if (pos_ > 256ull * 1024ull * 1024ull || cb > 256ull * 1024ull * 1024ull - pos_)
-            return E_OUTOFMEMORY;
-        ULONGLONG end = pos_ + cb;
-        if (end > data_.size()) data_.resize((size_t)end, 0);
-        if (cb > 0) memcpy(data_.data() + pos_, pv, cb);
-        pos_ = end;
+        constexpr ULONGLONG kMaxBuf = 256ull * 1024ull * 1024ull;
+        if (cb > kMaxBuf) return E_OUTOFMEMORY;
+        std::vector<BYTE> tmp;
+        if (cb > 0) {
+            const BYTE *b = (const BYTE *)pv;
+            tmp.assign(b, b + cb);
+        }
+        {
+            tt::ScopedLock g(mu_);
+            if (pos_ > kMaxBuf || cb > kMaxBuf - pos_) return E_OUTOFMEMORY;
+            ULONGLONG end = pos_ + cb;
+            if (end > data_.size()) data_.resize((size_t)end, 0);
+            if (!tmp.empty()) memcpy(data_.data() + pos_, tmp.data(), tmp.size());
+            pos_ = end;
+        }
         if (pcbWritten) *pcbWritten = cb;
         return S_OK;
     }
@@ -542,16 +584,20 @@ struct SeekableBufferStream final : tt::Com<SeekableBufferStream, IStream_> {
     {
         if (plibNewPosition && !tt_mem_writable(plibNewPosition, sizeof(*plibNewPosition)))
             return STG_E_INVALIDPOINTER_;
-        tt::ScopedLock g(mu_);
-        LONGLONG base = 0;
-        if (dwOrigin == 0 /* STREAM_SEEK_SET */) base = 0;
-        else if (dwOrigin == 1 /* STREAM_SEEK_CUR */) base = (LONGLONG)pos_;
-        else if (dwOrigin == 2 /* STREAM_SEEK_END */) base = (LONGLONG)data_.size();
-        else return STG_E_INVALIDFUNCTION_;
-        LONGLONG next = 0;
-        if (__builtin_add_overflow(base, dlibMove, &next) || next < 0) return STG_E_SEEKERROR_;
-        pos_ = (ULONGLONG)next;
-        if (plibNewPosition) *plibNewPosition = pos_;
+        ULONGLONG new_pos = 0;
+        {
+            tt::ScopedLock g(mu_);
+            LONGLONG base = 0;
+            if (dwOrigin == 0 /* STREAM_SEEK_SET */) base = 0;
+            else if (dwOrigin == 1 /* STREAM_SEEK_CUR */) base = (LONGLONG)pos_;
+            else if (dwOrigin == 2 /* STREAM_SEEK_END */) base = (LONGLONG)data_.size();
+            else return STG_E_INVALIDFUNCTION_;
+            LONGLONG next = 0;
+            if (__builtin_add_overflow(base, dlibMove, &next) || next < 0) return STG_E_SEEKERROR_;
+            pos_ = (ULONGLONG)next;
+            new_pos = pos_;
+        }
+        if (plibNewPosition) *plibNewPosition = new_pos;
         return S_OK;
     }
 
@@ -598,10 +644,15 @@ struct SeekableBufferStream final : tt::Com<SeekableBufferStream, IStream_> {
     {
         (void)grfStatFlag;
         if (!pstatstg || !tt_mem_writable(pstatstg, sizeof(*pstatstg))) return STG_E_INVALIDPOINTER_;
-        memset(pstatstg, 0, sizeof(*pstatstg));
-        tt::ScopedLock g(mu_);
-        pstatstg->type = 2 /* STGTY_STREAM */;
-        pstatstg->cbSize = data_.size();
+        ULONGLONG sz = 0;
+        {
+            tt::ScopedLock g(mu_);
+            sz = data_.size();
+        }
+        STATSTG_xps_ st = {};
+        st.type = 2 /* STGTY_STREAM */;
+        st.cbSize = sz;
+        *pstatstg = st;
         return S_OK;
     }
 
