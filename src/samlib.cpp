@@ -394,8 +394,20 @@ static std::vector<BYTE> make_default_sam_sd()
     tt_sec::sid_buf everyone = tt_sec::make_sid(1, { 0 });
     std::vector<BYTE> aces;
     WORD n = 0;
-    tt_sec::ace_put(aces, n, nullptr, 0, 0x000F07FFu, admin.b);
-    tt_sec::ace_put(aces, n, nullptr, 0, 0x00020015u, everyone.b);
+    auto push_allow_ace = [&](DWORD mask, const BYTE *sid) {
+        DWORD slen = tt_sec::sid_len(sid);
+        WORD sz = (WORD)((8u + slen + 3u) & ~3u);
+        size_t o = aces.size();
+        aces.resize(o + sz, 0);
+        aces[o] = 0; /* ACCESS_ALLOWED_ACE_TYPE */
+        aces[o + 1] = 0;
+        memcpy(&aces[o + 2], &sz, sizeof(sz));
+        memcpy(&aces[o + 4], &mask, sizeof(mask));
+        memcpy(&aces[o + 8], sid, slen);
+        n++;
+    };
+    push_allow_ace(0x000F07FFu, admin.b);
+    push_allow_ace(0x00020015u, everyone.b);
     std::vector<BYTE> dacl = tt_sec::make_acl(aces, n);
     sd_view v{};
     v.part[0] = admin.b;
