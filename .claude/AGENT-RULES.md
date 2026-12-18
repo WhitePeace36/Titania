@@ -18,9 +18,14 @@ Workflow
 - Tests: only the affected ones (`make check-affected QUIET=1` or `make check QUIET=1 TITANIA_TEST_ONLY='<regex>'`),
   sandboxed in `bwrap` for any potentially destructive tests (and any Titania run). Edge cases: exact end of
   buffers/streams, struct sizes/ABI, NULL/invalid args, extreme values, i386.
-- Landing: small clean commits, never bare `git stash`, no `reset --soft` squash. Push directly to `main` and `master`
-  (same hash, ff-only via `titania-push`) as soon as ready — no mandatory batch verify before landing. Delete `build32`
-  when finished; remove finished worktrees/branches after landing.
+  **Regression tests for every bug fixed (MANDATORY):** Whenever ANY bug is found and fixed (live games, conformance,
+  oracles, code reviews, sibling scans, or audits — not only hidden bugs), ALWAYS write and wire a focused regression
+  test (`Makefile` single-line `TESTS :=`, `tests/run_tests.sh`, `tests/affected.map`) pinning the exact root cause and
+  edge cases so it can never regress.
+- Landing: small clean commits, linear history via rebase/cherry-pick (no merge commits on `main`/`master`), never bare
+  `git stash`, no `reset --soft` squash. Push directly to `main` and `master` (same hash, ff-only via `titania-push`) as
+  soon as ready — no mandatory batch verify before landing. Delete `build32` when finished; remove finished
+  worktrees/branches after landing.
 
 Tokens
 - Find code with `python3 -I ~/Projects/titania-patches/tools/sym.py NAME` (`--toc FILE`, `--callers NAME`); read only that range.
