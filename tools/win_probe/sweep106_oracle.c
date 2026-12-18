@@ -233,7 +233,7 @@ static BOOL CALLBACK s106_initonce_cb(PINIT_ONCE io, PVOID param, PVOID *ctx)
     (void)io;
     uintptr_t v = (uintptr_t)param;
     if (v == 0) return FALSE;
-    if (ctx) *ctx = (PVOID)(uintptr_t)0x1061u;
+    if (ctx) *ctx = (PVOID)(uintptr_t)0x1060u;
     return TRUE;
 }
 
@@ -400,7 +400,7 @@ static void d1_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
         InitOnceInitialize(&io2);
         BOOL p2 = FALSE, r3 = FALSE, r4 = FALSE;
         r3 = InitOnceBeginInitialize(&io2, 0, &p2, NULL);
-        if (r3 && p2) r4 = InitOnceComplete(&io2, 0, (PVOID)(uintptr_t)0x1062u);
+        if (r3 && p2) r4 = InitOnceComplete(&io2, 0, (PVOID)(uintptr_t)0x1064u);
         PVOID ctx3 = NULL; BOOL p3 = FALSE;
         BOOL r5 = InitOnceBeginInitialize(&io2, INIT_ONCE_CHECK_ONLY, &p3, &ctx3);
         snprintf(out, cap, "io:%d:%d:%d:%lX:%d:%d:%d:%d:%lX",
