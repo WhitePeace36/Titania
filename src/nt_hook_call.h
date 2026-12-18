@@ -4,7 +4,16 @@
 #pragma once
 #include "titania.h"
 
-extern void *tt_kb_nt_call_pc;   /* src/loader.cpp: kernelbase's mapped kb_ntcall_code, once placed */
+extern void *tt_kb_nt_call_pc;    /* src/loader.cpp: kernelbase's mapped kb_ntcall_code, once placed */
+extern void *tt_ntdll_call5_pc;   /* src/loader.cpp: ntdll's mapped NT_BODY_CALL5_OFF trampoline, once placed */
+/* Invoke a 5-arg ntdll export from inside ntdll.dll's .text (LdrFindEntryForAddress(ra) -> ntdll.dll). */
+NTSTATUS tt_ntdll_call5(void *fn, uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4);
+bool tt_ntdll_hooked_qip_slow(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret, NTSTATUS *out_st);
+static inline bool tt_ntdll_hooked_qip(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret, NTSTATUS *out_st)
+{
+    if (__builtin_expect(!__atomic_load_n(&tt_ntdll_patched, __ATOMIC_RELAXED), 1)) return false;
+    return tt_ntdll_hooked_qip_slow(h, cls, buf, len, ret, out_st);
+}
 
 #ifdef __x86_64__
 /* Host-side record pushed on the per-thread host bridge stack by seh_asm.S's tt_ntb_bridge so the guest

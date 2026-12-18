@@ -3005,7 +3005,7 @@ static NTSTATUS_ process_of(HANDLE h, DWORD *pid, DWORD *ppid, DWORD *status)
     int r = tt_spawn_query(h, pid, ppid, status);
     return r == 0 ? ST_SUCCESS : r == 2 ? (NTSTATUS_)0xC0000024 /* STATUS_OBJECT_TYPE_MISMATCH */ : ST_INVALID_HANDLE;
 }
-static ULONG proc_break_on_term, proc_page_priority = 5, proc_leap_flags;   /* (atomics: another process sets them, below) */
+static ULONG proc_break_on_term, proc_page_priority = 5, proc_leap_flags, proc_ws_watch_enabled;   /* (atomics: another process sets them, below) */
 static ULONG proc_throttle[2];                                     /* PROCESS_POWER_THROTTLING_STATE ControlMask, StateMask */
 static pthread_mutex_t proc_throttle_lock = PTHREAD_MUTEX_INITIALIZER;   /* (the two together) */
 static bool self_process(HANDLE h);
@@ -3276,7 +3276,10 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         case 5: if (NTSTATUS_ s = probe_out(4)) return s; memset(buf, 0, 4); set_rl(4u); return ST_SUCCESS;
         case 6: if (NTSTATUS_ s = probe_out(4)) return s; memset(buf, 0, 4); return ST_SUCCESS;
         case 8: return ST_NOT_IMPLEMENTED;
-        case 9: case 18: return ST_UNSUCCESSFUL;
+        case 9: case 18:
+            if (cls == 42 && self_process(h) && __atomic_load_n(&proc_ws_watch_enabled, __ATOMIC_ACQUIRE))
+                return ST_NO_MORE_ENTRIES;
+            return ST_UNSUCCESSFUL;
         case 10: return ST_OBJECT_TYPE_MISMATCH;
         case 12: return ST_ACCESS_DENIED;
         case 13: if (NTSTATUS_ s = probe_out(len)) return s; memset(buf, 0, 4); return ST_SUCCESS;
@@ -3976,6 +3979,10 @@ static __attribute__((noinline, cold)) void trace_query_info_process(HANDLE h, i
         if (tt_code_is_titania(caller)) return;
         static int ok_n;
         if (__atomic_load_n(&ok_n, __ATOMIC_RELAXED) >= 500 || __atomic_fetch_add(&ok_n, 1, __ATOMIC_RELAXED) >= 500) return;
+    } else {
+        extern bool tt_trace_budget(unsigned *n, const char *what);
+        static unsigned fail_n;
+        if (!tt_trace_budget(&fail_n, "NtQueryInformationProcess")) return;
     }
     void tt_code_name(const void *pc, char *out, size_t n);
     char c[96];
@@ -4069,7 +4076,11 @@ static NTSTATUS_ nt_set_info_process(HANDLE h, int cls, void *buf, ULONG len, bo
         case 13: if (len != 0 && len != 4u) return ST_INFO_LENGTH_MISMATCH; if (NTSTATUS_ s = check_h()) return s; return ST_SUCCESS;
         case 14: if (NTSTATUS_ s = check_h()) return s; return ST_SUCCESS;
         case 15: if (NTSTATUS_ s = check_h()) return s; return (NTSTATUS_)0xC0000048;
-        case 16: if (NTSTATUS_ s = check_h()) return s; return len ? (NTSTATUS_)0xC0000048 : ST_SUCCESS;
+        case 16:
+            if (NTSTATUS_ s = check_h()) return s;
+            if (len) return (NTSTATUS_)0xC0000048;
+            if (self_process(h)) __atomic_store_n(&proc_ws_watch_enabled, 1u, __ATOMIC_RELEASE);
+            return ST_SUCCESS;
         case 17: return len ? ST_INFO_LENGTH_MISMATCH : ST_ACCESS_DENIED;
         case 18: return ST_SUCCESS;
         case 19:

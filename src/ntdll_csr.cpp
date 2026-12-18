@@ -13,6 +13,7 @@
  */
 #include "titania.h"
 #include "nt_internal.h"
+#include "nt_hook_call.h"
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -556,7 +557,9 @@ static WINAPI NTSTATUS tt_CsrSetPriorityClass(HANDLE Process, ULONG *PriorityCla
 
     PROCESS_PRIORITY_CLASS_ ppc = {};
     if (req == 0) {
-        NTSTATUS st = tt_nt_query_info_process_internal(Process, 18 /* ProcessPriorityClass */, &ppc, sizeof(ppc), nullptr);
+        NTSTATUS st = 0;
+        if (!::tt_ntdll_hooked_qip(Process, 18 /* ProcessPriorityClass */, &ppc, sizeof(ppc), nullptr, &st))
+            st = tt_nt_query_info_process_internal(Process, 18 /* ProcessPriorityClass */, &ppc, sizeof(ppc), nullptr);
         if (st < 0) return st;
         ULONG cur = ppc.PriorityClass;
         memcpy(PriorityClass, &cur, sizeof(cur));
@@ -564,7 +567,9 @@ static WINAPI NTSTATUS tt_CsrSetPriorityClass(HANDLE Process, ULONG *PriorityCla
     }
 
     if (req > 0xFFu) return ST_INVALID_PARAMETER;
-    NTSTATUS qst = tt_nt_query_info_process_internal(Process, 18 /* ProcessPriorityClass */, &ppc, sizeof(ppc), nullptr);
+    NTSTATUS qst = 0;
+    if (!::tt_ntdll_hooked_qip(Process, 18 /* ProcessPriorityClass */, &ppc, sizeof(ppc), nullptr, &qst))
+        qst = tt_nt_query_info_process_internal(Process, 18 /* ProcessPriorityClass */, &ppc, sizeof(ppc), nullptr);
     if (qst < 0) {
         /* A handle granted only PROCESS_SET_INFORMATION fails query with STATUS_ACCESS_DENIED;
          * default Foreground = 0 and still apply the requested priority class. */

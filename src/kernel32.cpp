@@ -1180,12 +1180,30 @@ extern "C" void *tt_decode_pointer_with(void *p, uint32_t c)
 }
 extern "C" void *tt_encode_pointer(void *p) { return tt_encode_pointer_with(p, tt_process_cookie()); }
 extern "C" void *tt_decode_pointer(void *p) { return tt_decode_pointer_with(p, tt_process_cookie()); }
-static WINAPI void *tt_EncodePointer(void *p) { return tt_encode_pointer(p); }
-static WINAPI void *tt_DecodePointer(void *p) { return tt_decode_pointer(p); }
+static void maybe_query_hooked_cookie(void)
+{
+    static int queried;
+    if (__builtin_expect(!__atomic_load_n(&tt_ntdll_patched, __ATOMIC_RELAXED), 1)) return;
+    static void *s_qip;
+    if (!tt_ntdll_hooked(&s_qip, "NtQueryInformationProcess")) {
+        if (__atomic_load_n(&queried, __ATOMIC_RELAXED))
+            __atomic_store_n(&queried, 0, __ATOMIC_RELEASE);
+        return;
+    }
+    if (!__atomic_load_n(&queried, __ATOMIC_ACQUIRE) &&
+        __atomic_exchange_n(&queried, 1, __ATOMIC_ACQ_REL) == 0) {
+        ULONG cookie = 0;
+        NTSTATUS st = 0;
+        if (!tt_ntdll_hooked_qip_slow((HANDLE)(LONG_PTR)-1, 36 /* ProcessCookie */, &cookie, sizeof cookie, nullptr, &st))
+            __atomic_store_n(&queried, 0, __ATOMIC_RELEASE);
+    }
+}
+static WINAPI void *tt_EncodePointer(void *p) { maybe_query_hooked_cookie(); return tt_encode_pointer(p); }
+static WINAPI void *tt_DecodePointer(void *p) { maybe_query_hooked_cookie(); return tt_decode_pointer(p); }
 static WINAPI void *tt_EncodeSystemPointer(void *p) { return tt_encode_pointer_with(p, tt_system_cookie()); }
 static WINAPI void *tt_DecodeSystemPointer(void *p) { return tt_decode_pointer_with(p, tt_system_cookie()); }
-static WINAPI void *tt_RtlEncodePointer(void *p) { return tt_encode_pointer(p); }
-static WINAPI void *tt_RtlDecodePointer(void *p) { return tt_decode_pointer(p); }
+static WINAPI void *tt_RtlEncodePointer(void *p) { maybe_query_hooked_cookie(); return tt_encode_pointer(p); }
+static WINAPI void *tt_RtlDecodePointer(void *p) { maybe_query_hooked_cookie(); return tt_decode_pointer(p); }
 __thread tt_exc_bt_stack tt_exc_bt = {};
 
 /* RtlCaptureStackBackTrace: seh_asm.S captures the caller's registers and calls this. x86-64 unwinds

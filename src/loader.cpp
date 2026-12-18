@@ -1215,10 +1215,11 @@ enum : uint32_t {
     NT_BODY_TLS_OFF     = 0x1C0,  /* x64 in-image TLS callback trampoline with .pdata/.xdata (44 bytes) */
     NT_BODY_SVC_OFF     = 0x200,  /* in-image Win32StartAddress placeholder for Titania host-ELF service threads */
     NT_BODY_VEH_OFF     = 0x220,  /* x64 in-image VEH call trampoline with .pdata/.xdata (27 bytes) */
+    NT_BODY_CALL5_OFF   = 0x240,  /* in-image 5-arg call trampoline into ntdll exports (x64: .pdata/.xdata; i386: stdcall) */
     K32_BODY_BTIT_OFF   = 0x40,   /* x64 in-image kernel32!BaseThreadInitThunk frame trampoline with .pdata/.xdata (33 bytes) */
     K32_BODY_DISP_OFF   = 0x80,   /* x64 in-image kernel32!GetProcAddress shared dispatch stub (12 bytes) */
     KB_RAISE_NTCALL_OFF = 0x40,   /* kernelbase raise page: call trampoline to program-hooked ntdll exports (x64: .pdata/.xdata) */
-    NT_UNWIND_RESERVE   = 168u,   /* x64 .rdata tail reserved for synthetic UNWIND_INFO records (168 bytes used) */
+    NT_UNWIND_RESERVE   = 176u,   /* x64 .rdata tail reserved for synthetic UNWIND_INFO records (176 bytes used) */
     EMPTY_IMP_RESERVE   = 32u,    /* .rdata tail reserved for 20-byte zero IMAGE_IMPORT_DESCRIPTOR (non-ntdll, non-x64-kernelbase) */
     NT_KUED_CALL_OFF    = 0x29,   /* x64 KiUserExceptionDispatcher E8 rel32 call offset */
     NT_KUED_LEN         = 0x30,   /* x64 KiUserExceptionDispatcher total bytes (fits in 0x40 slot) */
@@ -1411,6 +1412,29 @@ static const uint8_t kb_ntcall_code[] = {
 constexpr uint32_t KB_NTCALL_LEN = sizeof kb_ntcall_code;
 #endif
 void *tt_kb_nt_call_pc = nullptr;   /* src/nt_hook_call.h: kernelbase's mapped kb_ntcall_code, once placed */
+void *tt_ntdll_call5_pc = nullptr;  /* src/nt_hook_call.h: ntdll's mapped NT_BODY_CALL5_OFF trampoline, once placed */
+static __thread int tl_in_ntdll_qip;
+NTSTATUS tt_ntdll_call5(void *fn, uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4)
+{
+    const uintptr_t args[5] = { a0, a1, a2, a3, a4 };
+    if (void *t = __atomic_load_n(&tt_ntdll_call5_pc, __ATOMIC_ACQUIRE))
+        return (NTSTATUS)((uintptr_t (WINAPI *)(void *, const uintptr_t *))t)(fn, args);
+    return ((NTSTATUS (WINAPI *)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t))fn)(a0, a1, a2, a3, a4);
+}
+bool tt_ntdll_hooked_qip_slow(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret, NTSTATUS *out_st)
+{
+    static void *s_qip;
+    void *fn = tt_ntdll_hooked(&s_qip, "NtQueryInformationProcess");
+    if (!fn || tl_in_ntdll_qip || !__atomic_load_n(&tt_ntdll_call5_pc, __ATOMIC_ACQUIRE)) return false;
+#ifdef __x86_64__
+    if (tt_ntb_on_stack((uintptr_t)__builtin_frame_address(0))) return false;
+#endif
+    tl_in_ntdll_qip++;
+    NTSTATUS st = tt_ntdll_call5(fn, (uintptr_t)h, (uintptr_t)(ULONG)cls, (uintptr_t)buf, (uintptr_t)len, (uintptr_t)ret);
+    tl_in_ntdll_qip--;
+    if (out_st) *out_st = st;
+    return true;
+}
 #ifdef __x86_64__
 __attribute__((visibility("hidden"))) __thread void *tt_ntb_frame __attribute__((tls_model("local-exec")));
 __attribute__((visibility("hidden"))) __thread uintptr_t tt_ntb_stack_lo __attribute__((tls_model("local-exec")));
@@ -2497,7 +2521,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
         if (dir) memcpy(dir + (funcs - at), funcs_arr, 4u * num_funcs);
         if (disk_sum) pe_sum_at(sum, funcs, funcs_arr, 4u * num_funcs);
 #ifdef __x86_64__
-        /* Synthetic x64 UNWIND_INFO records at L.unwind_rva (168 bytes <= NT_UNWIND_RESERVE):
+        /* Synthetic x64 UNWIND_INFO records at L.unwind_rva (176 bytes <= NT_UNWIND_RESERVE):
          *  +0  (4B): leaf (no stack alloc)
          *  +4  (8B): NT_BODY_TLS_OFF (PrologSize=19: UWOP_ALLOC_SMALL 0x20 @19, UWOP_PUSH_NONVOL RBX @1)
          *  +12 (8B): NT_BODY_ENTRY_OFF / RtlUserThreadStart / KiRaiseUserExceptionDispatcher (PrologSize=4: UWOP_ALLOC_SMALL 0x48 @4)
@@ -2510,8 +2534,9 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
          *  +60 (40B): NT_BODY_VEH_OFF (PrologSize=12: FrameRegister=RBP, UWOP_SET_FPREG + 8x UWOP_SAVE_NONVOL
          *             restoring RBX/RSI/RDI/R12-R15/RBP from fault_frame.ctx at frame + 8)
          *  +100 (68B): KB_RAISE_NTCALL_OFF (PrologSize=0x5c, FrameRegister=RBP: UWOP_SET_FPREG, 10x UWOP_SAVE_XMM128,
-         *             UWOP_ALLOC_LARGE 0xa8, 8x UWOP_PUSH_NONVOL: kb_ntcall_code's prolog, MSVC's shape) */
-        static const uint8_t unwind_tbl[168] = {
+         *             UWOP_ALLOC_LARGE 0xa8, 8x UWOP_PUSH_NONVOL: kb_ntcall_code's prolog, MSVC's shape)
+         *  +168 (8B): NT_BODY_CALL5_OFF (PrologSize=19: UWOP_ALLOC_SMALL 0x30 @19, UWOP_PUSH_NONVOL RBX @1) */
+        static const uint8_t unwind_tbl[176] = {
             0x01, 0x00, 0x00, 0x00,
             0x01, 0x13, 0x02, 0x00, 0x13, 0x32, 0x01, 0x30,
             0x01, 0x04, 0x01, 0x00, 0x04, 0x82, 0x00, 0x00,
@@ -2538,6 +2563,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
             0x0C, 0xF0, 0x0A, 0xE0, 0x08, 0xD0, 0x06, 0xC0,   /* PUSH_NONVOL r15, r14, r13, r12 */
             0x04, 0x70, 0x03, 0x60, 0x02, 0x30, 0x01, 0x50,   /* PUSH_NONVOL rdi, rsi, rbx, rbp */
             0x00, 0x00,
+            0x01, 0x13, 0x02, 0x00, 0x13, 0x52, 0x01, 0x30,
         };
         static_assert(sizeof unwind_tbl <= NT_UNWIND_RESERVE, "unwind_tbl fits NT_UNWIND_RESERVE");
         if (L.unwind_rva) {
@@ -2572,6 +2598,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
             pdata_add(L.nt_body_rva + NT_BODY_TLS_OFF,     L.nt_body_rva + NT_BODY_TLS_OFF + 44u,   L.unwind_rva + 4u);
             pdata_add(L.nt_body_rva + NT_BODY_SVC_OFF,     L.nt_body_rva + NT_BODY_SVC_OFF + 1u);
             pdata_add(L.nt_body_rva + NT_BODY_VEH_OFF,     L.nt_body_rva + NT_BODY_VEH_OFF + 27u,   L.unwind_rva + 60u);
+            pdata_add(L.nt_body_rva + NT_BODY_CALL5_OFF,   L.nt_body_rva + NT_BODY_CALL5_OFF + 59u, L.unwind_rva + 168u);
         }
         if (L.u32_data) pdata_add(L.u32_kcb_rva, L.u32_kcb_rva + 6u);
         if (L.body) {
@@ -3110,13 +3137,33 @@ static void nt_body_code(uint8_t *at, uint32_t code_rva, uint32_t ptr_rva)
         0x5D,                               /* 25: pop rbp */
         0xC3,                               /* 26: ret */
     };
+    static const uint8_t call5_wrap[59] = {
+        0x53,                                               /*  0: push rbx */
+        0x48, 0x8B, 0x5C, 0x24, 0x08,                       /*  1: mov rbx, [rsp+8] */
+        0x48, 0xC7, 0x44, 0x24, 0x08, 0x00, 0x00, 0x00, 0x00,/* 6: mov qword [rsp+8], 0 */
+        0x48, 0x83, 0xEC, 0x30,                             /* 15: sub rsp, 0x30 */
+        0x48, 0x89, 0xC8,                                   /* 19: mov rax, rcx (fn) */
+        0x4C, 0x8B, 0x52, 0x20,                             /* 22: mov r10, [rdx+0x20] (args[4]) */
+        0x4C, 0x89, 0x54, 0x24, 0x20,                       /* 26: mov [rsp+0x20], r10 */
+        0x48, 0x8B, 0x0A,                                   /* 31: mov rcx, [rdx+0x00] (args[0]) */
+        0x4C, 0x8B, 0x42, 0x10,                             /* 34: mov r8,  [rdx+0x10] (args[2]) */
+        0x4C, 0x8B, 0x4A, 0x18,                             /* 38: mov r9,  [rdx+0x18] (args[3]) */
+        0x48, 0x8B, 0x52, 0x08,                             /* 42: mov rdx, [rdx+0x08] (args[1]) */
+        0xFF, 0xD0,                                         /* 46: call rax */
+        0x48, 0x83, 0xC4, 0x30,                             /* 48: add rsp, 0x30 */
+        0x48, 0x89, 0x5C, 0x24, 0x08,                       /* 52: mov [rsp+8], rbx */
+        0x5B,                                               /* 57: pop rbx */
+        0xC3,                                               /* 58: ret */
+    };
     static_assert(NT_BODY_ENTRY_OFF + sizeof entry_wrap <= NT_BODY_TLS_OFF, "entry_wrap fits slot");
     static_assert(NT_BODY_TLS_OFF + sizeof tls_wrap <= NT_BODY_SVC_OFF, "tls_wrap fits slot");
-    static_assert(NT_BODY_VEH_OFF + sizeof veh_wrap <= 0x1000, "veh_wrap fits page");
+    static_assert(NT_BODY_VEH_OFF + sizeof veh_wrap <= NT_BODY_CALL5_OFF, "veh_wrap fits slot");
+    static_assert(NT_BODY_CALL5_OFF + sizeof call5_wrap <= 0x1000, "call5_wrap fits page");
     memcpy(at + NT_BODY_ENTRY_OFF, entry_wrap, sizeof entry_wrap);
     memcpy(at + NT_BODY_TLS_OFF, tls_wrap, sizeof tls_wrap);
     at[NT_BODY_SVC_OFF] = 0xC3;   /* ret: in-image Win32StartAddress for internal service threads */
     memcpy(at + NT_BODY_VEH_OFF, veh_wrap, sizeof veh_wrap);
+    memcpy(at + NT_BODY_CALL5_OFF, call5_wrap, sizeof call5_wrap);
 }
 #else
 static_assert(NT_BODY_JMP + 6 <= NT_BODY_TPW_OFF - NT_BODY_UTS_OFF, "nt_body thunk fits its slot");
@@ -3139,6 +3186,21 @@ static void nt_body_code32(uint8_t *at, uint32_t image_base, uint32_t ptr_rva)
     at[NT_BODY_DBGBP_OFF]  = 0xCC; at[NT_BODY_DBGBP_OFF + 1]  = 0xC3;   /* int3; ret */
     at[NT_BODY_KFSCRET_OFF] = 0xC3;                                      /* KiFastSystemCallRet: ret */
     at[NT_BODY_SVC_OFF] = 0xC2; at[NT_BODY_SVC_OFF + 1] = 0x04; at[NT_BODY_SVC_OFF + 2] = 0x00; /* ret 4 */
+    static const uint8_t call5_wrap32[] = {
+        0x55,                               /* push ebp */
+        0x89, 0xE5,                         /* mov ebp, esp */
+        0x8B, 0x55, 0x0C,                   /* mov edx, [ebp+12] (args) */
+        0xFF, 0x72, 0x10,                   /* push dword [edx+16] (args[4]) */
+        0xFF, 0x72, 0x0C,                   /* push dword [edx+12] (args[3]) */
+        0xFF, 0x72, 0x08,                   /* push dword [edx+8]  (args[2]) */
+        0xFF, 0x72, 0x04,                   /* push dword [edx+4]  (args[1]) */
+        0xFF, 0x32,                         /* push dword [edx]    (args[0]) */
+        0xFF, 0x55, 0x08,                   /* call [ebp+8] (fn) */
+        0xC9,                               /* leave */
+        0xC2, 0x08, 0x00,                   /* ret 8 */
+    };
+    static_assert(NT_BODY_CALL5_OFF + sizeof call5_wrap32 <= 0x1000, "call5_wrap32 fits page");
+    memcpy(at + NT_BODY_CALL5_OFF, call5_wrap32, sizeof call5_wrap32);
 }
 #endif
 /* Lock-free (when relay is off) unwrap of any in-image builtin .text thunk (both x64 and i386:
@@ -4208,6 +4270,7 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
                 relocate_ldr_globals_to_ntdll((ldr_global_mem *)(data_pg + NT_DATA_LDR_OFF));
                 tt_fast_peb_lock_relocate(data_pg + NT_DATA_PEBLOCK_OFF);
             }
+            __atomic_store_n(&tt_ntdll_call5_pc, (void *)(at + NT_BODY_CALL5_OFF), __ATOMIC_RELEASE);
             __atomic_store_n(&nt_body_ptrs, ptrs, __ATOMIC_RELAXED);
             __atomic_store_n(&nt_body, at, __ATOMIC_RELEASE);
             __atomic_store_n(&nt_body_base, m->base, __ATOMIC_RELEASE);
@@ -7369,6 +7432,19 @@ static void post_process_init_run(void *fn)
 #endif
 }
 
+static void process_attach_hooked_qip_run(void *)
+{
+    /* Real Windows LdrpInitializeProcess queries NtQueryInformationProcess from inside ntdll.dll. */
+    const HANDLE self = (HANDLE)(LONG_PTR)-1;
+    ULONG cookie = 0;
+    ULONG_PTR dbg_port = 0;
+    uint8_t pbi[TT_64 ? 48 : 24] = {};
+    NTSTATUS st = 0;
+    (void)tt_ntdll_hooked_qip(self, 36 /* ProcessCookie */, &cookie, sizeof cookie, nullptr, &st);
+    (void)tt_ntdll_hooked_qip(self, 7 /* ProcessDebugPort */, &dbg_port, sizeof dbg_port, nullptr, &st);
+    (void)tt_ntdll_hooked_qip(self, 0 /* ProcessBasicInformation */, pbi, sizeof pbi, nullptr, &st);
+}
+
 void tt_process_attach_all(void)
 {
     if (tt_thread *cur = tt_current(); cur && cur->teb)
@@ -7412,8 +7488,21 @@ void tt_process_attach_all(void)
             if (!tt_seh_guard(post_process_init_run, post_init, nullptr, nullptr, &code))
                 tt_log("PostProcessInitRoutine %p raised exception %08x\n", post_init, (unsigned)code);
         }
-        __atomic_fetch_and((uint32_t *)(tt_peb + PEB_CrossProcessFlags), ~PEB_CPF_INITIALIZING, __ATOMIC_ACQ_REL);
     }
+    if (__builtin_expect(__atomic_load_n(&tt_ntdll_patched, __ATOMIC_RELAXED), 0)) {
+        static void *s_qip;
+        if (tt_ntdll_hooked(&s_qip, "NtQueryInformationProcess")) {
+            tt::AppCall app;
+            int prev_in = tl_in_ntdll_qip;
+            DWORD code = 0;
+            if (!tt_seh_guard(process_attach_hooked_qip_run, nullptr, nullptr, nullptr, &code)) {
+                tl_in_ntdll_qip = prev_in;
+                tt_log("process attach hooked NtQueryInformationProcess raised exception %08x\n", (unsigned)code);
+            }
+        }
+    }
+    if (tt_peb)
+        __atomic_fetch_and((uint32_t *)(tt_peb + PEB_CrossProcessFlags), ~PEB_CPF_INITIALIZING, __ATOMIC_ACQ_REL);
 }
 
 void tt_thread_attach_all(tt_thread *t, DWORD reason)

@@ -14,6 +14,7 @@
  */
 #include "titania.h"
 #include "nt_internal.h"
+#include "nt_hook_call.h"
 #include <algorithm>
 #include <deque>
 #include <memory>
@@ -160,7 +161,10 @@ static WINAPI NTSTATUS tt_RtlSetProcessIsCritical(BOOLEAN new_val, BOOLEAN *old_
     }
     if (old_val) {
         ULONG cur = 0;
-        if (tt_nt_query_info_process_internal((HANDLE)(LONG_PTR)-1, 29 /* ProcessBreakOnTermination */, &cur, sizeof(cur), nullptr) == ST_SUCCESS)
+        NTSTATUS qst = 0;
+        if (!::tt_ntdll_hooked_qip((HANDLE)(LONG_PTR)-1, 29 /* ProcessBreakOnTermination */, &cur, sizeof(cur), nullptr, &qst))
+            qst = tt_nt_query_info_process_internal((HANDLE)(LONG_PTR)-1, 29 /* ProcessBreakOnTermination */, &cur, sizeof(cur), nullptr);
+        if (qst == ST_SUCCESS)
             *old_val = cur ? TRUE : FALSE;
         else
             *old_val = FALSE;
@@ -1747,8 +1751,10 @@ static WINAPI NTSTATUS tt_RtlEncodeRemotePointer(HANDLE proc, void *ptr, void **
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(encoded, sizeof *encoded, &pst)) return pst;
     ULONG cookie = 0;
-    if (NTSTATUS st = ::tt_nt_query_info_process_internal(proc, 36 /* ProcessCookie */, &cookie, sizeof cookie, nullptr))
-        return st;
+    NTSTATUS st = 0;
+    if (!::tt_ntdll_hooked_qip(proc, 36 /* ProcessCookie */, &cookie, sizeof cookie, nullptr, &st))
+        st = ::tt_nt_query_info_process_internal(proc, 36 /* ProcessCookie */, &cookie, sizeof cookie, nullptr);
+    if (st) return st;
     *encoded = ::tt_encode_pointer_with(ptr, cookie);
     return ST_SUCCESS;
 }
@@ -1758,8 +1764,10 @@ static WINAPI NTSTATUS tt_RtlDecodeRemotePointer(HANDLE proc, void *ptr, void **
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(decoded, sizeof *decoded, &pst)) return pst;
     ULONG cookie = 0;
-    if (NTSTATUS st = ::tt_nt_query_info_process_internal(proc, 36 /* ProcessCookie */, &cookie, sizeof cookie, nullptr))
-        return st;
+    NTSTATUS st = 0;
+    if (!::tt_ntdll_hooked_qip(proc, 36 /* ProcessCookie */, &cookie, sizeof cookie, nullptr, &st))
+        st = ::tt_nt_query_info_process_internal(proc, 36 /* ProcessCookie */, &cookie, sizeof cookie, nullptr);
+    if (st) return st;
     *decoded = ::tt_decode_pointer_with(ptr, cookie);
     return ST_SUCCESS;
 }

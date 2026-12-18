@@ -3208,7 +3208,7 @@ static void log_icb_cold_branches(uintptr_t rip)
                     p = append_code_addr(buf, sizeof buf, p, wtarget);
                     p = crash_append_str(buf, sizeof buf, p, ":");
                     crash_write_line(tt_process::tt_log_fd_cached(), buf, p);
-                    uintptr_t wlo = writer > 0x30 ? writer - 0x30 : 0;
+                    uintptr_t wlo = writer > 0xC0 ? writer - 0xC0 : 0;
                     if (wlo < r_lo) wlo = r_lo;
                     uintptr_t whi = UINTPTR_MAX - writer >= 0x10 ? writer + 0x10 : UINTPTR_MAX;
                     if (whi > r_hi) whi = r_hi;
@@ -3285,7 +3285,7 @@ static void log_icb_cold_branches(uintptr_t rip)
                                 for (size_t k = plen; k >= 4; k--) {
                                     size_t idx = k - 4;
                                     uint8_t prev = idx > 0 ? pb[idx - 1] : 0xCC;
-                                    if (prev != 0xCC && prev != 0x90 && prev != 0xC3) continue;
+                                    if (prev != 0xCC && prev != 0x90 && prev != 0xC3 && prev != 0x00) continue;
                                     if ((pb[idx] == 0x48 && pb[idx + 1] == 0x89 && pb[idx + 2] == 0x5C && pb[idx + 3] == 0x24) ||
                                         (pb[idx] == 0x48 && (pb[idx + 1] == 0x83 || pb[idx + 1] == 0x81) && pb[idx + 2] == 0xEC) ||
                                         (pb[idx] == 0x40 && (pb[idx + 1] >= 0x53 && pb[idx + 1] <= 0x57)) ||

@@ -4451,3 +4451,13 @@ src/process_thread.cpp    ^(wave_1236_kb_ntinfo_hook|process|threads)\b
 src/ntdll.cpp             ^(wave_1236_kb_ntinfo_hook|ntdll|process|threads)\b
 src/ntdll_sysinfo.cpp     ^(wave_1236_kb_ntinfo_hook|ntdll)\b
 src/seh.cpp               ^(wave_1236_kb_ntinfo_hook|wave_1210_diag_callee_global|seh)\b
+# wave_1238: ARC Raiders in-ntdll tt_ntdll_call5 NtQueryInformationProcess routing + AoE IV WorkingSetWatchEx parity
+tests/wave_1238_ntdll_internal_qip.c ^wave_1238_ntdll_internal_qip\b
+src/nt_hook_call.h        ^(wave_1238_ntdll_internal_qip|wave_1236_kb_ntinfo_hook)\b
+src/loader.cpp            ^(wave_1238_ntdll_internal_qip|wave_1235_ldr_lifecycle_hooks|wave_1231_ldr_mem_pe_diag|wave_1229_peb_post_process_init|manual_map_builtin_525|wndproc_image_575)\b
+src/kernel32.cpp          ^wave_1238_ntdll_internal_qip\b
+src/ntdll_proc_rtl.cpp    ^(wave_1238_ntdll_internal_qip|ntdll_wave2_529)\b
+src/ntdll_syscalls_ext.cpp ^(wave_1238_ntdll_internal_qip|ntdll)\b
+src/ntdll_csr.cpp         ^(wave_1238_ntdll_internal_qip|ntdll_wave6_534)\b
+src/ntdll.cpp             ^(wave_1238_ntdll_internal_qip|ntdll|process|threads)\b
+src/seh.cpp               ^(wave_1238_ntdll_internal_qip|wave_1236_kb_ntinfo_hook|seh)\b

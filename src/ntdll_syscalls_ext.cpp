@@ -28,6 +28,7 @@
  */
 #include "titania.h"
 #include "nt_internal.h"
+#include "nt_hook_call.h"
 #include "ntdll_alpc_internal.h"
 #include "ktm_internal.h"
 #include <algorithm>
@@ -2729,7 +2730,9 @@ static WINAPI NTSTATUS tt_RtlWow64GetSharedInfoProcess(HANDLE process, BOOLEAN *
     if (!is_wow64 || !probe_wr(is_wow64, sizeof *is_wow64, &st)) return is_wow64 ? st : ST_ACCESS_VIOLATION;
     if (info && !probe_wr(info, sizeof *info, &st)) return st;
     ULONG_PTR peb32 = 0;
-    NTSTATUS r = tt_nt_query_info_process_internal(process, 26 /* ProcessWow64Information */, &peb32, sizeof peb32, nullptr);
+    NTSTATUS r = 0;
+    if (!::tt_ntdll_hooked_qip(process, 26 /* ProcessWow64Information */, &peb32, sizeof peb32, nullptr, &r))
+        r = tt_nt_query_info_process_internal(process, 26 /* ProcessWow64Information */, &peb32, sizeof peb32, nullptr);
     if (r) return r;
     *is_wow64 = peb32 ? 1 : 0;
     if (peb32 && info) {
@@ -2813,7 +2816,10 @@ static WINAPI NTSTATUS tt_NtWow64QueryInformationProcess64(HANDLE h, ULONG cls, 
     if (!probe_wr(buf, len, &st)) return st;
     struct { LONG ExitStatus; ULONG Peb, Affinity; LONG BasePriority; ULONG Pid, PPid; } b32;
     static_assert(sizeof b32 == 24, "PROCESS_BASIC_INFORMATION");
-    if (NTSTATUS e = tt_nt_query_info_process_internal(h, 0, &b32, sizeof b32, nullptr)) return e;
+    NTSTATUS e = 0;
+    if (!::tt_ntdll_hooked_qip(h, 0, &b32, sizeof b32, nullptr, &e))
+        e = tt_nt_query_info_process_internal(h, 0, &b32, sizeof b32, nullptr);
+    if (e) return e;
     PBI64_ o = {};
     o.ExitStatus = b32.ExitStatus; o.AffinityMask = b32.Affinity; o.BasePriority = b32.BasePriority;
     o.UniqueProcessId = b32.Pid; o.InheritedFromUniqueProcessId = b32.PPid;
