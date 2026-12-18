@@ -1071,8 +1071,8 @@ static ULONG WINAPI s108_rtl_ro_cb(void *ro, PVOID param, PVOID *ctx)
     if (mode == 0) return 0; /* fail */
     if (ctx) {
         if (mode == 1) *ctx = (PVOID)(uintptr_t)0x1060u;
-        else if (mode == 2) *ctx = (PVOID)(uintptr_t)0x1061u;
-        else if (mode == 3) *ctx = (PVOID)(uintptr_t)0x1062u;
+        else if (mode == 2) *ctx = (PVOID)(uintptr_t)0x1064u;
+        else if (mode == 3) *ctx = (PVOID)(uintptr_t)0x1068u;
         else *ctx = NULL;
     }
     return 1;
@@ -1085,8 +1085,8 @@ static BOOL CALLBACK s108_io_cb(PINIT_ONCE io, PVOID param, PVOID *ctx)
     if (mode == 0) return FALSE;
     if (ctx) {
         if (mode == 1) *ctx = (PVOID)(uintptr_t)0x1060u;
-        else if (mode == 2) *ctx = (PVOID)(uintptr_t)0x1061u;
-        else if (mode == 3) *ctx = (PVOID)(uintptr_t)0x1062u;
+        else if (mode == 2) *ctx = (PVOID)(uintptr_t)0x1064u;
+        else if (mode == 3) *ctx = (PVOID)(uintptr_t)0x1068u;
         else *ctx = NULL;
     }
     return TRUE;
