@@ -132,6 +132,18 @@ static void test_snmpapi_inetmib1_mgmtapi(void)
     pFree(ber);
     BYTE junk[4] = { 0xFF, 0x01, 0x02, 0x03 };
     CHECK(pDec(&auth_out, &msg_out, junk, 4, TRUE) != 0, "SnmpSvcDecodeMessage rejects bad BER");
+    /* Review #2: 4-byte BER length 0xFFFFFFFF must not wrap 32-bit size_t */
+    BYTE wrap_ber[8] = { 0x30, 0x84, 0xFF, 0xFF, 0xFF, 0xFF, 0x02, 0x01 };
+    CHECK(pDec(&auth_out, &msg_out, wrap_ber, sizeof(wrap_ber), TRUE) != 0, "SnmpSvcDecodeMessage rejects 0xFFFFFFFF BER length");
+    /* Review #3: SnmpSvcEncodeMessage rejects unreadable octet string stream */
+    T_SnmpVb bad_vb; memset(&bad_vb, 0, sizeof(bad_vb));
+    bad_vb.value.asnType = 0x04;
+    bad_vb.value.asnValue.string.length = 16;
+    bad_vb.value.asnValue.string.stream = (BYTE *)(uintptr_t)0x1;
+    T_SnmpMgmtCom bad_msg = msg_in;
+    bad_msg.vbl.list = &bad_vb; bad_msg.vbl.len = 1;
+    BYTE *bad_ber = NULL; UINT bad_blen = 0;
+    CHECK(pEnc(1, &bad_msg, &bad_ber, &bad_blen) != 0 && bad_ber == NULL, "SnmpSvcEncodeMessage rejects bad octet stream");
 
     /* Print / DbgPrint / ReportEvent */
     UINT oid_ids[] = { 1, 3, 6, 1 };
@@ -370,6 +382,11 @@ static void test_wsdapi_ndf_msports(void)
         CHECK(((pfn_Copy)GetProcAddress(hW, "WSDCopyEndpoint"))(&ep1, &ep_copy) == S_OK &&
               ((pfn_CmpEp)GetProcAddress(hW, "WSDCompareEndpoints"))(&ep1, ep_copy) == S_OK, "WSDCopyEndpoint");
         ((pfn_Free)GetProcAddress(hW, "WSDFreeLinkedMemory"))(ep_copy);
+        /* Review #5: WSDCopyEndpoint rejects bad PortType pointer */
+        struct { LPCWSTR addr; void *p1, *p2, *p3, *p4, *p5; } ep_bad = { L"urn:uuid:1234", 0, 0, (void *)(uintptr_t)0x1, 0, 0 };
+        ep_copy = (void *)0x1;
+        CHECK(((pfn_Copy)GetProcAddress(hW, "WSDCopyEndpoint"))(&ep_bad, &ep_copy) == E_INVALIDARG && ep_copy == NULL,
+              "WSDCopyEndpoint bad PortType");
 
         LPWSTR enc = NULL, dec = NULL; DWORD elen = 0, dlen = 0;
         CHECK(((pfn_Uri)GetProcAddress(hW, "WSDUriEncode"))(L"http://a/b c", 0, &enc, &elen) == S_OK &&
@@ -534,12 +551,32 @@ static void test_traffic(void)
 
     HANDLE eh = NULL; ULONG fcnt = 0, ebsz = 0;
     CHECK(((pfn_EnumFl)GetProcAddress(hT, "TcEnumerateFlows"))(hIfc, &eh, &fcnt, &ebsz, NULL) == ERROR_INSUFFICIENT_BUFFER && fcnt == 1 && ebsz > 0, "TcEnumerateFlows size query");
+    /* Review #4: invalid buf fails without advancing/erasing cursor */
+    CHECK(((pfn_EnumFl)GetProcAddress(hT, "TcEnumerateFlows"))(hIfc, &eh, &fcnt, &ebsz, (void *)(uintptr_t)0x1) == ERROR_INVALID_PARAMETER, "TcEnumerateFlows bad buf");
     BYTE *ebuf = (BYTE *)calloc(1, ebsz);
-    CHECK(((pfn_EnumFl)GetProcAddress(hT, "TcEnumerateFlows"))(hIfc, &eh, &fcnt, &ebsz, ebuf) == ERROR_SUCCESS && fcnt == 1 && eh == NULL, "TcEnumerateFlows read");
+    CHECK(((pfn_EnumFl)GetProcAddress(hT, "TcEnumerateFlows"))(hIfc, &eh, &fcnt, &ebsz, ebuf) == ERROR_SUCCESS && fcnt == 1 && eh == NULL, "TcEnumerateFlows read after bad buf");
     free(ebuf);
 
     CHECK(((pfn_Close)GetProcAddress(hT, "TcDeleteFilter"))(hFlt) == ERROR_SUCCESS, "TcDeleteFilter");
     CHECK(((pfn_Close)GetProcAddress(hT, "TcDeleteFlow"))(hFlow) == ERROR_SUCCESS, "TcDeleteFlow");
+    /* Review #4: empty interface with buf==NULL clears *pEnum cleanly */
+    eh = NULL; fcnt = 0; ebsz = 0;
+    CHECK(((pfn_EnumFl)GetProcAddress(hT, "TcEnumerateFlows"))(hIfc, &eh, &fcnt, &ebsz, NULL) == ERROR_SUCCESS &&
+          eh == NULL && fcnt == 0 && ebsz == 0, "TcEnumerateFlows empty no leak");
+    /* Review #4: mid-enumeration deleted flow advances cursor past deleted slot */
+    HANDLE hF1 = NULL, hF2 = NULL;
+    CHECK(((pfn_AddFlow)GetProcAddress(hT, "TcAddFlow"))(hIfc, NULL, 0, flow_spec, &hF1) == ERROR_SUCCESS &&
+          ((pfn_AddFlow)GetProcAddress(hT, "TcAddFlow"))(hIfc, NULL, 0, flow_spec, &hF2) == ERROR_SUCCESS, "TcAddFlow x2");
+    eh = NULL; fcnt = 0; ebsz = 0;
+    CHECK(((pfn_EnumFl)GetProcAddress(hT, "TcEnumerateFlows"))(hIfc, &eh, &fcnt, &ebsz, NULL) == ERROR_INSUFFICIENT_BUFFER &&
+          fcnt == 2 && eh != NULL, "TcEnumerateFlows snapshot 2");
+    CHECK(((pfn_Close)GetProcAddress(hT, "TcDeleteFlow"))(hF1) == ERROR_SUCCESS, "TcDeleteFlow mid-enum");
+    ebuf = (BYTE *)calloc(1, ebsz);
+    fcnt = 2;
+    CHECK(((pfn_EnumFl)GetProcAddress(hT, "TcEnumerateFlows"))(hIfc, &eh, &fcnt, &ebsz, ebuf) == ERROR_SUCCESS &&
+          fcnt == 1 && eh == NULL, "TcEnumerateFlows finishes cleanly after mid-enum delete");
+    free(ebuf);
+    CHECK(((pfn_Close)GetProcAddress(hT, "TcDeleteFlow"))(hF2) == ERROR_SUCCESS, "TcDeleteFlow #2");
     CHECK(((pfn_Close)GetProcAddress(hT, "TcCloseInterface"))(hIfc) == ERROR_SUCCESS &&
           ((pfn_Close)GetProcAddress(hT, "TcCloseInterface"))(hIfc) == ERROR_INVALID_HANDLE, "TcCloseInterface");
     CHECK(((pfn_Dereg)GetProcAddress(hT, "TcDeregisterClient"))(hCli) == ERROR_SUCCESS, "TcDeregisterClient");
@@ -589,8 +626,17 @@ static void test_mprapi(void)
           *(DWORD *)idat == 0x87654321u, "MprInfoBlockSet updated");
     CHECK(((pfn_InfoRem)GetProcAddress(hM, "MprInfoBlockRemove"))(h2, 10, &h3) == ERROR_SUCCESS &&
           ((pfn_InfoFind)GetProcAddress(hM, "MprInfoBlockFind"))(h3, 10, &isz, &icnt, &idat) == ERROR_NOT_FOUND, "MprInfoBlockRemove");
+    /* Review #1 & #2: malformed TocEntriesCount OOB guard + InfoType 0xFFFFFFFFu preservation */
+    DWORD bad_hdr[7] = { 1, 28, 1024, 0, 0, 0, 0 };
+    CHECK(((pfn_InfoFind)GetProcAddress(hM, "MprInfoBlockFind"))(bad_hdr, 10, &isz, &icnt, &idat) == ERROR_INVALID_PARAMETER,
+          "MprInfoBlockFind rejects OOB TocEntriesCount");
+    void *h_ff1 = NULL, *h_ff2 = NULL;
+    CHECK(((pfn_InfoAdd)GetProcAddress(hM, "MprInfoBlockAdd"))(h0, 0xFFFFFFFFu, 4, 1, (BYTE *)&payload1, &h_ff1) == ERROR_SUCCESS &&
+          ((pfn_InfoAdd)GetProcAddress(hM, "MprInfoBlockAdd"))(h_ff1, 20, 4, 1, (BYTE *)&payload2, &h_ff2) == ERROR_SUCCESS &&
+          ((pfn_InfoFind)GetProcAddress(hM, "MprInfoBlockFind"))(h_ff2, 0xFFFFFFFFu, &isz, &icnt, &idat) == ERROR_SUCCESS &&
+          *(DWORD *)idat == 0x12345678u, "MprInfoBlockAdd preserves InfoType 0xFFFFFFFF");
     pfn_InfoDel pDel = (pfn_InfoDel)GetProcAddress(hM, "MprInfoDelete");
-    pDel(h0); pDel(h1); pDel(h2); pDel(h3);
+    pDel(h0); pDel(h1); pDel(h2); pDel(h3); pDel(h_ff1); pDel(h_ff2);
 
     /* MprConfig* server + transport + interface CRUD */
     HANDLE hCfg = NULL, hTr = NULL, hTr2 = NULL, hIf = NULL;

@@ -1787,8 +1787,19 @@ static void ber_push_len(std::vector<BYTE> &out, size_t len)
     } else if (len <= 0xFF) {
         out.push_back(0x81);
         out.push_back((BYTE)len);
-    } else {
+    } else if (len <= 0xFFFF) {
         out.push_back(0x82);
+        out.push_back((BYTE)((len >> 8) & 0xFF));
+        out.push_back((BYTE)(len & 0xFF));
+    } else if (len <= 0xFFFFFF) {
+        out.push_back(0x83);
+        out.push_back((BYTE)((len >> 16) & 0xFF));
+        out.push_back((BYTE)((len >> 8) & 0xFF));
+        out.push_back((BYTE)(len & 0xFF));
+    } else {
+        out.push_back(0x84);
+        out.push_back((BYTE)((len >> 24) & 0xFF));
+        out.push_back((BYTE)((len >> 16) & 0xFF));
         out.push_back((BYTE)((len >> 8) & 0xFF));
         out.push_back((BYTE)(len & 0xFF));
     }
@@ -1796,18 +1807,18 @@ static void ber_push_len(std::vector<BYTE> &out, size_t len)
 
 static bool ber_read_tlv(const BYTE *buf, size_t len, size_t &pos, BYTE &tag, const BYTE *&val, size_t &vlen)
 {
-    if (pos + 2 > len) return false;
+    if (pos > len || len - pos < 2) return false;
     tag = buf[pos++];
     BYTE l0 = buf[pos++];
     if (l0 < 0x80) {
         vlen = l0;
     } else {
         size_t nbytes = l0 & 0x7Fu;
-        if (nbytes == 0 || nbytes > 4 || pos + nbytes > len) return false;
+        if (nbytes == 0 || nbytes > 4 || len - pos < nbytes) return false;
         vlen = 0;
         for (size_t i = 0; i < nbytes; i++) vlen = (vlen << 8) | buf[pos++];
     }
-    if (pos + vlen > len) return false;
+    if (vlen > len - pos) return false;
     val = buf + pos;
     pos += vlen;
     return true;
@@ -1917,17 +1928,19 @@ static WINAPI DWORD tt_SnmpSvcEncodeMessage(DWORD snmpAuthType, void *pMgmtPdu, 
     if (snmpAuthType > 2u) return 30u /* SNMP_AUTHAPI_INVALID_VERSION */;
     const auto *msg = (const SnmpMgmtCom_ *)pMgmtPdu;
     std::vector<BYTE> vbl_body;
-    if (msg->vbl.len > 0 && msg->vbl.list) {
+    if (msg->vbl.len > 0) {
         size_t vb_bytes = 0;
-        if (!tt::checked_mul((size_t)msg->vbl.len, sizeof(SnmpVarBind_), &vb_bytes) ||
+        if (msg->vbl.len > 1024u || !msg->vbl.list ||
+            !tt::checked_mul((size_t)msg->vbl.len, sizeof(SnmpVarBind_), &vb_bytes) ||
             !tt_mem_readable(msg->vbl.list, vb_bytes))
             return 10u;
         for (UINT i = 0; i < msg->vbl.len; i++) {
             std::vector<BYTE> vb;
             const SnmpVarBind_ &e = msg->vbl.list[i];
-            if (e.name.idLength > 0 && e.name.ids) {
+            if (e.name.idLength > 0) {
                 size_t nb = 0;
-                if (!tt::checked_mul((size_t)e.name.idLength, sizeof(UINT), &nb) || !tt_mem_readable(e.name.ids, nb))
+                if (e.name.idLength > 128u || !e.name.ids ||
+                    !tt::checked_mul((size_t)e.name.idLength, sizeof(UINT), &nb) || !tt_mem_readable(e.name.ids, nb))
                     return 14u;
                 ber_push_oid(vb, e.name.ids, e.name.idLength);
             } else {
@@ -1948,9 +1961,12 @@ static WINAPI DWORD tt_SnmpSvcEncodeMessage(DWORD snmpAuthType, void *pMgmtPdu, 
             case ASN_IPADDRESS_:
             case ASN_OPAQUE_: {
                 UINT sl = e.value.asnValue.string.length;
+                if (sl > (1u << 16)) return 10u;
+                if (sl > 0 && (!e.value.asnValue.string.stream || !tt_mem_readable(e.value.asnValue.string.stream, sl)))
+                    return 10u;
                 vb.push_back(e.value.asnType);
                 ber_push_len(vb, sl);
-                if (sl > 0 && e.value.asnValue.string.stream && tt_mem_readable(e.value.asnValue.string.stream, sl))
+                if (sl > 0)
                     vb.insert(vb.end(), e.value.asnValue.string.stream, e.value.asnValue.string.stream + sl);
                 break;
             }
@@ -4080,8 +4096,14 @@ static WINAPI HRESULT tt_WSDCopyEndpoint(const WSD_ENDPOINT_REF_ *src, WSD_ENDPO
         memcpy(ac, addr.data(), addr.size() * sizeof(WCHAR)); ac[addr.size()] = 0;
         out->Address = ac;
     }
-    if (src->PortType) out->PortType = wsd_clone_name(out, src->PortType);
-    if (src->ServiceName) out->ServiceName = wsd_clone_name(out, src->ServiceName);
+    if (src->PortType) {
+        out->PortType = wsd_clone_name(out, src->PortType);
+        if (!out->PortType) { tt_WSDFreeLinkedMemory(out); return HR_E_INVALIDARG_; }
+    }
+    if (src->ServiceName) {
+        out->ServiceName = wsd_clone_name(out, src->ServiceName);
+        if (!out->ServiceName) { tt_WSDFreeLinkedMemory(out); return HR_E_INVALIDARG_; }
+    }
     *dst = out;
     return 0;
 }
@@ -4506,18 +4528,20 @@ static WINAPI DWORD tt_RestoreClusterDatabase(const WCHAR *path, BOOL force, con
 
 static WINAPI DWORD tt_SetClusterNetworkPriorityOrder(HANDLE h, DWORD count, const HANDLE *nets)
 {
+    std::vector<HANDLE> net_list;
     if (count > 0) {
         size_t b = 0;
         if (!nets || count > 1024u || !tt::checked_mul((size_t)count, sizeof(HANDLE), &b) || !tt_mem_readable(nets, b))
             return ERROR_INVALID_PARAMETER;
+        net_list.assign(nets, nets + count);
     }
     auto &st = clus_state(); tt::ScopedLock lk(st.mu);
     auto cit = st.clusters.find(h);
     if (cit == st.clusters.end()) return ERROR_INVALID_HANDLE;
-    for (DWORD i = 0; i < count; i++) {
-        if (!st.networks.count(nets[i])) return ERROR_INVALID_HANDLE;
+    for (HANDLE nh : net_list) {
+        if (!st.networks.count(nh)) return ERROR_INVALID_HANDLE;
     }
-    cit->second.networks.assign(nets, nets + count);
+    cit->second.networks = std::move(net_list);
     return ERROR_SUCCESS;
 }
 
@@ -4819,16 +4843,18 @@ static WINAPI DWORD tt_SetClusterGroupName(HANDLE h, const WCHAR *name)
 }
 static WINAPI DWORD tt_SetClusterGroupNodeList(HANDLE h, DWORD count, const HANDLE *nodes)
 {
+    std::vector<HANDLE> node_list;
     if (count > 0) {
         size_t b = 0;
         if (!nodes || count > 1024u || !tt::checked_mul((size_t)count, sizeof(HANDLE), &b) || !tt_mem_readable(nodes, b))
             return ERROR_INVALID_PARAMETER;
+        node_list.assign(nodes, nodes + count);
     }
     auto &st = clus_state(); tt::ScopedLock lk(st.mu);
     auto it = st.groups.find(h);
     if (it == st.groups.end()) return ERROR_INVALID_HANDLE;
-    for (DWORD i = 0; i < count; i++) if (!st.nodes.count(nodes[i])) return ERROR_INVALID_HANDLE;
-    it->second.pref_nodes.assign(nodes, nodes + count);
+    for (HANDLE nh : node_list) if (!st.nodes.count(nh)) return ERROR_INVALID_HANDLE;
+    it->second.pref_nodes = std::move(node_list);
     return ERROR_SUCCESS;
 }
 static WINAPI DWORD tt_OnlineClusterGroup(HANDLE h, HANDLE hNode)
@@ -6440,13 +6466,17 @@ static WINAPI DWORD tt_CompressPhoneNumber(const WCHAR *uncompressed, WCHAR *com
 static WINAPI DWORD tt_MprAdminBufferFree(void *p)
 {
     if (!p) return ERROR_SUCCESS;
-    auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
-    if (st.bufs.erase(p)) free(p);
+    bool owned = false;
+    {
+        auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+        owned = st.bufs.erase(p) > 0;
+    }
+    if (owned) free(p);
     return ERROR_SUCCESS;
 }
 
 /* ---- MprInfo* real RTR_INFO_BLOCK_HEADER builder/mutator ---- */
-static DWORD mpr_info_rebuild(const RTR_INFO_BLOCK_HEADER_ *src, DWORD skip_type, bool add_entry,
+static DWORD mpr_info_rebuild(const RTR_INFO_BLOCK_HEADER_ *src, bool has_skip, DWORD skip_type, bool add_entry,
                               DWORD add_type, DWORD add_item_sz, DWORD add_count, const BYTE *add_data,
                               void **ppNew)
 {
@@ -6462,13 +6492,12 @@ static DWORD mpr_info_rebuild(const RTR_INFO_BLOCK_HEADER_ *src, DWORD skip_type
 
     struct Block { DWORD type, item_sz, count; std::vector<BYTE> payload; };
     std::vector<Block> blocks;
-    bool found_skip = false;
     for (DWORD i = 0; i < src_cnt; i++) {
         const RTR_TOC_ENTRY_ &e = src->TocEntry[i];
-        if (e.InfoType == skip_type) { found_skip = true; continue; }
-        size_t pbytes = 0;
+        if (has_skip && e.InfoType == skip_type) continue;
+        size_t pbytes = 0, end_off = 0;
         if (!tt::checked_mul((size_t)e.InfoSize, (size_t)e.Count, &pbytes) ||
-            (pbytes > 0 && ((size_t)e.Offset + pbytes > src_sz || e.Offset < min_hdr)))
+            (pbytes > 0 && (!tt::checked_add((size_t)e.Offset, pbytes, &end_off) || end_off > src_sz || e.Offset < min_hdr)))
             return ERROR_INVALID_PARAMETER;
         Block b{ e.InfoType, e.InfoSize, e.Count, {} };
         if (pbytes > 0) b.payload.assign((const BYTE *)src + e.Offset, (const BYTE *)src + e.Offset + pbytes);
@@ -6483,7 +6512,6 @@ static DWORD mpr_info_rebuild(const RTR_INFO_BLOCK_HEADER_ *src, DWORD skip_type
         if (abytes > 0) nb.payload.assign(add_data, add_data + abytes);
         blocks.push_back(std::move(nb));
     }
-    (void)found_skip;
 
     size_t toc_slots = blocks.empty() ? 1u : blocks.size();
     size_t hdr_bytes = offsetof(RTR_INFO_BLOCK_HEADER_, TocEntry) + toc_slots * sizeof(RTR_TOC_ENTRY_);
@@ -6569,6 +6597,8 @@ static WINAPI DWORD tt_MprInfoBlockFind(void *pHeader, DWORD dwInfoType, DWORD *
     if (h->Size < sizeof(RTR_INFO_BLOCK_HEADER_) || h->Size > (1u << 20) || h->TocEntriesCount > 1024u ||
         !tt_mem_readable(h, h->Size))
         return ERROR_INVALID_PARAMETER;
+    size_t min_hdr = offsetof(RTR_INFO_BLOCK_HEADER_, TocEntry) + (size_t)h->TocEntriesCount * sizeof(RTR_TOC_ENTRY_);
+    if (h->TocEntriesCount > 0 && min_hdr > h->Size) return ERROR_INVALID_PARAMETER;
     for (DWORD i = 0; i < h->TocEntriesCount; i++) {
         const RTR_TOC_ENTRY_ &e = h->TocEntry[i];
         if (e.InfoType == dwInfoType) {
@@ -6585,27 +6615,28 @@ static WINAPI DWORD tt_MprInfoBlockAdd(void *pHeader, DWORD dwInfoType, DWORD dw
                                        DWORD dwItemCount, BYTE *lpItemData, void **ppNewHeader)
 {
     if (!pHeader || !tt_mem_readable(pHeader, sizeof(RTR_INFO_BLOCK_HEADER_))) return ERROR_INVALID_PARAMETER;
-    if (tt_MprInfoBlockFind(pHeader, dwInfoType, nullptr, nullptr, nullptr) == ERROR_SUCCESS)
-        return ERR_ALREADY_EXISTS_;
-    return mpr_info_rebuild((const RTR_INFO_BLOCK_HEADER_ *)pHeader, 0xFFFFFFFFu, true,
+    DWORD f = tt_MprInfoBlockFind(pHeader, dwInfoType, nullptr, nullptr, nullptr);
+    if (f == ERROR_INVALID_PARAMETER) return ERROR_INVALID_PARAMETER;
+    if (f == ERROR_SUCCESS) return ERR_ALREADY_EXISTS_;
+    return mpr_info_rebuild((const RTR_INFO_BLOCK_HEADER_ *)pHeader, false, 0, true,
                             dwInfoType, dwItemSize, dwItemCount, lpItemData, ppNewHeader);
 }
 
 static WINAPI DWORD tt_MprInfoBlockRemove(void *pHeader, DWORD dwInfoType, void **ppNewHeader)
 {
     if (!pHeader || !tt_mem_readable(pHeader, sizeof(RTR_INFO_BLOCK_HEADER_))) return ERROR_INVALID_PARAMETER;
-    if (tt_MprInfoBlockFind(pHeader, dwInfoType, nullptr, nullptr, nullptr) != ERROR_SUCCESS)
-        return ERR_NOT_FOUND_;
-    return mpr_info_rebuild((const RTR_INFO_BLOCK_HEADER_ *)pHeader, dwInfoType, false, 0, 0, 0, nullptr, ppNewHeader);
+    DWORD f = tt_MprInfoBlockFind(pHeader, dwInfoType, nullptr, nullptr, nullptr);
+    if (f != ERROR_SUCCESS) return f;
+    return mpr_info_rebuild((const RTR_INFO_BLOCK_HEADER_ *)pHeader, true, dwInfoType, false, 0, 0, 0, nullptr, ppNewHeader);
 }
 
 static WINAPI DWORD tt_MprInfoBlockSet(void *pHeader, DWORD dwInfoType, DWORD dwItemSize,
                                        DWORD dwItemCount, BYTE *lpItemData, void **ppNewHeader)
 {
     if (!pHeader || !tt_mem_readable(pHeader, sizeof(RTR_INFO_BLOCK_HEADER_))) return ERROR_INVALID_PARAMETER;
-    if (tt_MprInfoBlockFind(pHeader, dwInfoType, nullptr, nullptr, nullptr) != ERROR_SUCCESS)
-        return ERR_NOT_FOUND_;
-    return mpr_info_rebuild((const RTR_INFO_BLOCK_HEADER_ *)pHeader, dwInfoType, true,
+    DWORD f = tt_MprInfoBlockFind(pHeader, dwInfoType, nullptr, nullptr, nullptr);
+    if (f != ERROR_SUCCESS) return f;
+    return mpr_info_rebuild((const RTR_INFO_BLOCK_HEADER_ *)pHeader, true, dwInfoType, true,
                             dwInfoType, dwItemSize, dwItemCount, lpItemData, ppNewHeader);
 }
 
@@ -6788,13 +6819,18 @@ static WINAPI DWORD tt_MprConfigTransportGetHandle(HANDLE hSrv, DWORD tid, HANDL
 {
     if (!phTrans || !tt_mem_writable(phTrans, sizeof(*phTrans))) return ERROR_INVALID_PARAMETER;
     *phTrans = nullptr;
-    auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
-    auto sit = st.servers.find(hSrv);
-    if (sit == st.servers.end()) return ERROR_INVALID_HANDLE;
-    for (const auto &kv : sit->second.transports) {
-        if (kv.second.transport_id == tid) { *phTrans = kv.first; return ERROR_SUCCESS; }
+    HANDLE found = nullptr;
+    {
+        auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+        auto sit = st.servers.find(hSrv);
+        if (sit == st.servers.end()) return ERROR_INVALID_HANDLE;
+        for (const auto &kv : sit->second.transports) {
+            if (kv.second.transport_id == tid) { found = kv.first; break; }
+        }
     }
-    return ERR_NOT_FOUND_;
+    if (!found) return ERR_NOT_FOUND_;
+    *phTrans = found;
+    return ERROR_SUCCESS;
 }
 static WINAPI DWORD tt_MprConfigTransportSetInfo(HANDLE hSrv, HANDLE hTrans, const BYTE *gInfo, DWORD gSz,
                                                  const BYTE *cInfo, DWORD cSz, const WCHAR *dllPath)
@@ -6804,13 +6840,16 @@ static WINAPI DWORD tt_MprConfigTransportSetInfo(HANDLE hSrv, HANDLE hTrans, con
         return ERROR_INVALID_PARAMETER;
     if ((gSz > 0 && (!gInfo || !tt_mem_readable(gInfo, gSz))) || (cSz > 0 && (!cInfo || !tt_mem_readable(cInfo, cSz))))
         return ERROR_INVALID_PARAMETER;
+    std::vector<BYTE> gcopy, ccopy;
+    if (gInfo && gSz > 0) gcopy.assign(gInfo, gInfo + gSz);
+    if (cInfo && cSz > 0) ccopy.assign(cInfo, cInfo + cSz);
     auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
     auto sit = st.servers.find(hSrv);
     if (sit == st.servers.end()) return ERROR_INVALID_HANDLE;
     auto tit = sit->second.transports.find(hTrans);
     if (tit == sit->second.transports.end()) return ERROR_INVALID_HANDLE;
-    if (gInfo) tit->second.global_info.assign(gInfo, gInfo + gSz);
-    if (cInfo) tit->second.client_if_info.assign(cInfo, cInfo + cSz);
+    if (gInfo) tit->second.global_info = std::move(gcopy);
+    if (cInfo) tit->second.client_if_info = std::move(ccopy);
     if (dllPath) tit->second.dll_path = std::move(dl);
     return ERROR_SUCCESS;
 }
@@ -6918,6 +6957,9 @@ static WINAPI DWORD tt_MprConfigInterfaceCreate(HANDLE hSrv, DWORD dwLevel, BYTE
     const auto *in = (const MPR_INTERFACE_0_ *)pBuf;
     std::u16string nm;
     if (!read_wstr_u16(in->wszInterfaceName, nm, 257) || nm.empty()) return ERROR_INVALID_PARAMETER;
+    BOOL en = in->fEnabled;
+    DWORD if_ty = in->dwIfType;
+    DWORD cstate = in->dwConnectionState;
     HANDLE ih = nullptr;
     {
         auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
@@ -6927,9 +6969,9 @@ static WINAPI DWORD tt_MprConfigInterfaceCreate(HANDLE hSrv, DWORD dwLevel, BYTE
         ih = (HANDLE)(st.next_h++);
         MprInterfaceRec rec;
         rec.name = std::move(nm);
-        rec.enabled = in->fEnabled;
-        rec.if_type = in->dwIfType;
-        rec.conn_state = in->dwConnectionState;
+        rec.enabled = en;
+        rec.if_type = if_ty;
+        rec.conn_state = cstate;
         sit->second.interfaces[ih] = std::move(rec);
     }
     *phIf = ih;
@@ -6954,13 +6996,18 @@ static WINAPI DWORD tt_MprConfigInterfaceGetHandle(HANDLE hSrv, const WCHAR *ifN
     *phIf = nullptr;
     std::u16string nm;
     if (!ifName || !read_wstr_u16(ifName, nm, 257) || nm.empty()) return ERROR_INVALID_PARAMETER;
-    auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
-    auto sit = st.servers.find(hSrv);
-    if (sit == st.servers.end()) return ERROR_INVALID_HANDLE;
-    for (const auto &kv : sit->second.interfaces) {
-        if (kv.second.name == nm) { *phIf = kv.first; return ERROR_SUCCESS; }
+    HANDLE found = nullptr;
+    {
+        auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+        auto sit = st.servers.find(hSrv);
+        if (sit == st.servers.end()) return ERROR_INVALID_HANDLE;
+        for (const auto &kv : sit->second.interfaces) {
+            if (kv.second.name == nm) { found = kv.first; break; }
+        }
     }
-    return ERR_NOT_FOUND_;
+    if (!found) return ERR_NOT_FOUND_;
+    *phIf = found;
+    return ERROR_SUCCESS;
 }
 static WINAPI DWORD tt_MprAdminInterfaceGetHandle(HANDLE hSrv, const WCHAR *ifName, HANDLE *phIf, BOOL fClient)
 { (void)fClient; return tt_MprConfigInterfaceGetHandle(hSrv, ifName, phIf); }
@@ -6999,13 +7046,15 @@ static WINAPI DWORD tt_MprConfigInterfaceSetInfo(HANDLE hSrv, HANDLE hIf, DWORD 
     if (dwLevel > 3u) return ERROR_INVALID_LEVEL;
     if (!pBuf || !tt_mem_readable(pBuf, sizeof(MPR_INTERFACE_0_))) return ERROR_INVALID_PARAMETER;
     const auto *in = (const MPR_INTERFACE_0_ *)pBuf;
+    BOOL en = in->fEnabled;
+    DWORD if_ty = in->dwIfType;
     auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
     auto sit = st.servers.find(hSrv);
     if (sit == st.servers.end()) return ERROR_INVALID_HANDLE;
     auto iit = sit->second.interfaces.find(hIf);
     if (iit == sit->second.interfaces.end()) return ERROR_INVALID_HANDLE;
-    iit->second.enabled = in->fEnabled;
-    iit->second.if_type = in->dwIfType;
+    iit->second.enabled = en;
+    iit->second.if_type = if_ty;
     return ERROR_SUCCESS;
 }
 static WINAPI DWORD tt_MprAdminInterfaceSetInfo(HANDLE hSrv, HANDLE hIf, DWORD dwLevel, BYTE *pBuf)
@@ -7107,15 +7156,20 @@ static WINAPI DWORD tt_MprConfigInterfaceTransportGetHandle(HANDLE hSrv, HANDLE 
 {
     if (!phIfTrans || !tt_mem_writable(phIfTrans, sizeof(*phIfTrans))) return ERROR_INVALID_PARAMETER;
     *phIfTrans = nullptr;
-    auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
-    auto sit = st.servers.find(hSrv);
-    if (sit == st.servers.end()) return ERROR_INVALID_HANDLE;
-    auto iit = sit->second.interfaces.find(hIf);
-    if (iit == sit->second.interfaces.end()) return ERROR_INVALID_HANDLE;
-    for (const auto &kv : iit->second.transports) {
-        if (kv.second.transport_id == tid) { *phIfTrans = kv.first; return ERROR_SUCCESS; }
+    HANDLE found = nullptr;
+    {
+        auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+        auto sit = st.servers.find(hSrv);
+        if (sit == st.servers.end()) return ERROR_INVALID_HANDLE;
+        auto iit = sit->second.interfaces.find(hIf);
+        if (iit == sit->second.interfaces.end()) return ERROR_INVALID_HANDLE;
+        for (const auto &kv : iit->second.transports) {
+            if (kv.second.transport_id == tid) { found = kv.first; break; }
+        }
     }
-    return ERR_NOT_FOUND_;
+    if (!found) return ERR_NOT_FOUND_;
+    *phIfTrans = found;
+    return ERROR_SUCCESS;
 }
 static WINAPI DWORD tt_MprConfigInterfaceTransportGetInfo(HANDLE hSrv, HANDLE hIf, HANDLE hIfTrans, BYTE **ppInfo, DWORD *pSz)
 {
@@ -8410,6 +8464,7 @@ static WINAPI ULONG tt_TcEnumerateFlows(HANDLE ifc, HANDLE *pEnum, ULONG *pCnt, 
     bool finished = false;
     bool short_buf = false;
     size_t need = 0;
+    size_t next_idx = 0;
     {
         auto &st = tc_state();
         tt::ScopedLock lk(st.mu);
@@ -8422,30 +8477,27 @@ static WINAPI ULONG tt_TcEnumerateFlows(HANDLE ifc, HANDLE *pEnum, ULONG *pCnt, 
         auto eit = st.enums.find(eh);
         if (eit == st.enums.end() || eit->second.ifc != ifc) return ERROR_INVALID_HANDLE;
         ULONG limit = req_cnt ? req_cnt : (ULONG)eit->second.snapshot.size();
-        for (size_t i = eit->second.cursor; i < eit->second.snapshot.size() && batch.size() < limit; i++) {
-            auto fit = st.flows.find(eit->second.snapshot[i]);
+        next_idx = eit->second.cursor;
+        for (; next_idx < eit->second.snapshot.size() && batch.size() < limit; next_idx++) {
+            auto fit = st.flows.find(eit->second.snapshot[next_idx]);
             if (fit != st.flows.end()) batch.push_back(FlowSnap{ fit->second.name, (ULONG)fit->second.filters.size() });
         }
         if (!tt::checked_mul(batch.size(), sizeof(TcEnumBufHdr_), &need)) return ERROR_INVALID_PARAMETER;
-        if (!buf || avail_sz < need) {
+        if (need > 0 && (!buf || avail_sz < need)) {
             short_buf = true;
-        } else {
-            eit->second.cursor += batch.size();
-            if (eit->second.cursor >= eit->second.snapshot.size()) {
-                st.enums.erase(eit);
-                finished = true;
-            }
+        } else if (need == 0) {
+            st.enums.erase(eit);
+            finished = true;
         }
     }
     if (short_buf) {
         *pEnum = eh;
         *pCnt = (ULONG)batch.size();
         *pBufSz = (ULONG)need;
-        return need ? ERR_INSUFFICIENT_BUFFER_ : ERROR_SUCCESS;
+        return ERR_INSUFFICIENT_BUFFER_;
     }
-    size_t total = batch.size() * sizeof(TcEnumBufHdr_);
-    if (total > 0) {
-        if (!tt_mem_writable(buf, total)) return ERROR_INVALID_PARAMETER;
+    if (need > 0) {
+        if (!tt_mem_writable(buf, need)) return ERROR_INVALID_PARAMETER;
         auto *out = (TcEnumBufHdr_ *)buf;
         for (size_t i = 0; i < batch.size(); i++) {
             memset(&out[i], 0, sizeof(TcEnumBufHdr_));
@@ -8456,10 +8508,22 @@ static WINAPI ULONG tt_TcEnumerateFlows(HANDLE ifc, HANDLE *pEnum, ULONG *pCnt, 
             if (n) memcpy(out[i].FlowName, batch[i].name.data(), n * sizeof(WCHAR));
             out[i].NumberOfFilters = batch[i].nfilters;
         }
+        auto &st = tc_state();
+        tt::ScopedLock lk(st.mu);
+        auto eit = st.enums.find(eh);
+        if (eit != st.enums.end()) {
+            eit->second.cursor = next_idx;
+            if (eit->second.cursor >= eit->second.snapshot.size()) {
+                st.enums.erase(eit);
+                finished = true;
+            }
+        } else {
+            finished = true;
+        }
     }
     *pEnum = finished ? nullptr : eh;
     *pCnt = (ULONG)batch.size();
-    *pBufSz = (ULONG)total;
+    *pBufSz = (ULONG)need;
     return ERROR_SUCCESS;
 }
 
