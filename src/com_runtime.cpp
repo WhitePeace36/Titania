@@ -1409,6 +1409,8 @@ public:
     HRESULT WINAPI RegisterObjectParam(WCHAR *key, tt::IUnknown *obj) override
     {
         if (!key || !obj) return E_INVALIDARG;
+        WCHAR *dup = tt_co_wcsdup(key);
+        if (!dup) return E_OUTOFMEMORY;
         obj->AddRef();
         pthread_mutex_lock(&lock_);
         long i = find_param(key);
@@ -1419,12 +1421,15 @@ public:
                 params_[(size_t)i].obj = obj;
             } else {
                 params_[(size_t)i].revoked = true;
-                params_.push_back({ tt_co_wcsdup(key), obj, next_param_id_++, 0, false });
+                params_.push_back({ dup, obj, next_param_id_++, 0, false });
+                dup = nullptr;
             }
         } else {
-            params_.push_back({ tt_co_wcsdup(key), obj, next_param_id_++, 0, false });
+            params_.push_back({ dup, obj, next_param_id_++, 0, false });
+            dup = nullptr;
         }
         pthread_mutex_unlock(&lock_);
+        if (dup) tt_heap_free(dup);
         if (old) old->Release();
         return S_OK;
     }

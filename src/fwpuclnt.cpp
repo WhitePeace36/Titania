@@ -5892,24 +5892,39 @@ static WINAPI DWORD tt_FwpsLayerCreateInProcReplica0(UINT16 layerId, void **repl
     if (DWORD e = probe_write_out(replica)) return e;
     *replica = nullptr;
     FwpEngine &eng = engine();
-    tt::ScopedLock g(eng.lock);
-    bool found = false;
-    GUID layer_key = {};
-    for (const auto &l : eng.layers) {
-        if (l.layer_id == layerId) { found = true; layer_key = l.key; break; }
+    {
+        tt::ScopedLock g(eng.lock);
+        bool found = false;
+        for (const auto &l : eng.layers) {
+            if (l.layer_id == layerId) { found = true; break; }
+        }
+        if (!found) return FWP_E_LAYER_NOT_FOUND_;
     }
-    if (!found) return FWP_E_LAYER_NOT_FOUND_;
     auto *obj = (FwpLayerReplicaObj *)tt_heap_alloc(sizeof(FwpLayerReplicaObj), true);
     if (!obj) return 14u /* ERROR_OUTOFMEMORY */;
-    obj->magic = FWP_REPLICA_MAGIC_;
-    obj->layer_id = layerId;
-    obj->flags = 0;
-    UINT32 cnt = 0;
-    for (const auto &f : eng.db.filters) {
-        if (memcmp(&f.layer_key, &layer_key, sizeof(GUID)) == 0) cnt++;
+    bool ok = false;
+    {
+        tt::ScopedLock g(eng.lock);
+        GUID layer_key = {};
+        for (const auto &l : eng.layers) {
+            if (l.layer_id == layerId) { ok = true; layer_key = l.key; break; }
+        }
+        if (ok) {
+            obj->magic = FWP_REPLICA_MAGIC_;
+            obj->layer_id = layerId;
+            obj->flags = 0;
+            UINT32 cnt = 0;
+            for (const auto &f : eng.db.filters) {
+                if (memcmp(&f.layer_key, &layer_key, sizeof(GUID)) == 0) cnt++;
+            }
+            obj->filter_count = cnt;
+            g_layer_replicas[obj] = layerId;
+        }
     }
-    obj->filter_count = cnt;
-    g_layer_replicas[obj] = layerId;
+    if (!ok) {
+        tt_heap_free(obj);
+        return FWP_E_LAYER_NOT_FOUND_;
+    }
     *replica = obj;
     return 0;
 }
@@ -5918,10 +5933,12 @@ static WINAPI DWORD tt_FwpsLayerReleaseInProcReplica0(UINT16 layerId, void *repl
 {
     if (!replica) return FWP_E_NULL_POINTER_;
     FwpEngine &eng = engine();
-    tt::ScopedLock g(eng.lock);
-    auto it = g_layer_replicas.find(replica);
-    if (it == g_layer_replicas.end() || it->second != layerId) return FWP_E_INVALID_PARAMETER_;
-    g_layer_replicas.erase(it);
+    {
+        tt::ScopedLock g(eng.lock);
+        auto it = g_layer_replicas.find(replica);
+        if (it == g_layer_replicas.end() || it->second != layerId) return FWP_E_INVALID_PARAMETER_;
+        g_layer_replicas.erase(it);
+    }
     tt_heap_free(replica);
     return 0;
 }
@@ -6061,12 +6078,16 @@ static WINAPI void tt_WfpFilterListDestroy(void *list)
 {
     if (!list) return;
     FwpEngine &eng = engine();
-    tt::ScopedLock g(eng.lock);
-    auto it = g_wfp_filter_lists.find(list);
-    if (it != g_wfp_filter_lists.end()) {
-        g_wfp_filter_lists.erase(it);
-        tt_heap_free(list);
+    bool owned = false;
+    {
+        tt::ScopedLock g(eng.lock);
+        auto it = g_wfp_filter_lists.find(list);
+        if (it != g_wfp_filter_lists.end()) {
+            g_wfp_filter_lists.erase(it);
+            owned = true;
+        }
     }
+    if (owned) tt_heap_free(list);
 }
 
 static DWORD wfp_filter_list_create_impl(UINT32 family, void *a1, void *a2, void *a3, void *a4)

@@ -1233,25 +1233,27 @@ static WINAPI LONG tt_RpcServerInqBindings(BindingVector **out)
 {
     if (!out || !tt_mem_writable(out, sizeof *out)) return RPC_S_INVALID_ARG;
     *out = nullptr;
-    BindingVector *v = nullptr;
+    std::vector<std::pair<std::string, std::string>> eps;
     {
         tt::ScopedLock l(srv_lock);
         if (!endpoints || endpoints->empty()) return RPC_S_NO_BINDINGS;
-        size_t n = endpoints->size();
-        v = (BindingVector *)tt_heap_alloc(sizeof(BindingVector) + n * sizeof(void *), true);
-        if (!v) return RPC_S_OUT_OF_MEMORY;
-        v->Count = (ULONG)n;
-        for (size_t i = 0; i < n; i++) {
-            Binding *b = new (std::nothrow) Binding;
-            if (!b) {
-                for (size_t j = 0; j < i; j++) binding_release((Binding *)v->BindingH[j]);
-                tt_heap_free(v);
-                return RPC_S_OUT_OF_MEMORY;
-            }
-            b->protseq = (*endpoints)[i].protseq;
-            b->endpoint = (*endpoints)[i].name;
-            v->BindingH[i] = binding_publish(b);
+        eps.reserve(endpoints->size());
+        for (const auto &ep : *endpoints) eps.emplace_back(ep.protseq, ep.name);
+    }
+    size_t n = eps.size();
+    BindingVector *v = (BindingVector *)tt_heap_alloc(sizeof(BindingVector) + n * sizeof(void *), true);
+    if (!v) return RPC_S_OUT_OF_MEMORY;
+    v->Count = (ULONG)n;
+    for (size_t i = 0; i < n; i++) {
+        Binding *b = new (std::nothrow) Binding;
+        if (!b) {
+            for (size_t j = 0; j < i; j++) binding_release((Binding *)v->BindingH[j]);
+            tt_heap_free(v);
+            return RPC_S_OUT_OF_MEMORY;
         }
+        b->protseq = std::move(eps[i].first);
+        b->endpoint = std::move(eps[i].second);
+        v->BindingH[i] = binding_publish(b);
     }
     *out = v;
     return 0;
@@ -1672,12 +1674,22 @@ LONG tt_rpc_server_inq_if_ids(void **vec_out)
 {
     if (!vec_out) return RPC_S_INVALID_ARG;
     *vec_out = nullptr;
-    tt::ScopedLock l(srv_lock);
-    size_t n = itfs ? itfs->size() : 0;
     struct RPC_IF_ID_ { GUID Uuid; USHORT VersMajor, VersMinor; };
     struct RPC_IF_ID_VECTOR_ { ULONG Count; RPC_IF_ID_ *IfId[1]; };
+    std::vector<RPC_IF_ID_> snap;
+    {
+        tt::ScopedLock l(srv_lock);
+        size_t n = itfs ? itfs->size() : 0;
+        if (n > (1u << 20)) return RPC_S_OUT_OF_MEMORY;
+        snap.reserve(n);
+        for (size_t i = 0; i < n; i++) {
+            snap.push_back({ (*itfs)[i].spec->InterfaceId.guid,
+                             (*itfs)[i].spec->InterfaceId.ver.major,
+                             (*itfs)[i].spec->InterfaceId.ver.minor });
+        }
+    }
+    size_t n = snap.size();
     size_t ptr_slots = n ? n : 1;
-    if (ptr_slots > (1u << 20)) return RPC_S_OUT_OF_MEMORY;
     size_t hdr = offsetof(RPC_IF_ID_VECTOR_, IfId) + ptr_slots * sizeof(RPC_IF_ID_ *);
     hdr = (hdr + alignof(RPC_IF_ID_) - 1) & ~(alignof(RPC_IF_ID_) - 1);
     size_t total = hdr + n * sizeof(RPC_IF_ID_);
@@ -1686,9 +1698,7 @@ LONG tt_rpc_server_inq_if_ids(void **vec_out)
     v->Count = (ULONG)n;
     RPC_IF_ID_ *ids = (RPC_IF_ID_ *)((char *)v + hdr);
     for (size_t i = 0; i < n; i++) {
-        ids[i].Uuid = (*itfs)[i].spec->InterfaceId.guid;
-        ids[i].VersMajor = (*itfs)[i].spec->InterfaceId.ver.major;
-        ids[i].VersMinor = (*itfs)[i].spec->InterfaceId.ver.minor;
+        ids[i] = snap[i];
         v->IfId[i] = &ids[i];
     }
     *vec_out = v;

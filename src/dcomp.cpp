@@ -383,12 +383,10 @@ enum { DEV_CreateTexture2D = 5, DEV_CreateRenderTargetView = 9, DEV_GetImmediate
        SC2_SetMaximumFrameLatency = 31, SC2_GetFrameLatencyWaitableObject = 33 };
 enum { DXGI_FORMAT_B8G8R8A8_UNORM = 87 };
 
-/* ------------------------------------------------------------------ state: one lock for all of it (recursive:
- * a compose may release the last reference to an object, whose destructor takes it again) */
-pthread_mutex_t lock;
-pthread_once_t lock_once = PTHREAD_ONCE_INIT;
-void lock_init(void) { pthread_mutexattr_t a; pthread_mutexattr_init(&a); pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE); pthread_mutex_init(&lock, &a); }
-struct Lock { Lock() { pthread_once(&lock_once, lock_init); pthread_mutex_lock(&lock); } ~Lock() { pthread_mutex_unlock(&lock); } };
+/* ------------------------------------------------------------------ state: one non-recursive lock for all of it
+ * (COM releases of dcomp objects stay outside the lock so destructors can take it cleanly and idle_cv waits never hold depth > 1) */
+pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+struct Lock { Lock() { pthread_mutex_lock(&lock); } ~Lock() { pthread_mutex_unlock(&lock); } };
 pthread_cond_t idle_cv = PTHREAD_COND_INITIALIZER;   /* a target's present is over (Target::presenting) */
 struct timespec in_ms(int ms) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); t.tv_nsec += ms * 1000000L; t.tv_sec += t.tv_nsec / 1000000000; t.tv_nsec %= 1000000000; return t; }
 
@@ -1456,7 +1454,7 @@ struct Target final : Obj<IDCompTarget> {
      * hold frees the memory. */
     int holds = 0; bool dead = false;
     using Obj::Obj;
-    void drop() { if (!--holds && dead) { close(); delete this; } }   /* under the lock */
+    Target *drop(Scene *old_scene) { if (!--holds && dead) { close(old_scene); return this; } return NULL; }   /* under the lock; caller deletes result outside lock */
     /* the swapchain and what goes with it (not presenting, under the lock) */
     void drop_chain()
     {
@@ -1464,27 +1462,36 @@ struct Target final : Obj<IDCompTarget> {
         if (latency) k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(latency);
         latency = NULL; waitable = false; debt = 0;
     }
-    void close()
+    void close(Scene *old_scene)
     {
         rel(adev); adev = NULL;
         drop_chain();
         pipe_free(pipe); pipe = NULL;
+        if (old_scene && !scene.nodes.empty()) *old_scene = std::move(scene);
         scene = Scene();
     }
     void destroy() override
     {
-        Lock l;
-        dead = true;
-        targets.erase(std::remove(targets.begin(), targets.end(), this), targets.end());
-        if (root) { root->target = NULL; root->Release(); }
-        wake_animator();   /* (nothing left to do for it, maybe) */
-        /* the window's next target makes its own swapchain there: this one goes first. (A hold of its own: the wait lets
-         * go of the lock, and so the last other hold could free it meanwhile.) */
-        holds++;
-        struct timespec until = presenting ? in_ms(500) : timespec{};
-        while (presenting && !pthread_cond_clockwait(&idle_cv, &lock, CLOCK_MONOTONIC, &until)) {}
-        if (!presenting) close();
-        drop();
+        Visual *old_root = NULL;
+        Scene old_scene;
+        Target *del = NULL;
+        {
+            Lock l;
+            dead = true;
+            targets.erase(std::remove(targets.begin(), targets.end(), this), targets.end());
+            old_root = root; root = NULL;
+            if (old_root) old_root->target = NULL;
+            wake_animator();   /* (nothing left to do for it, maybe) */
+            /* the window's next target makes its own swapchain there: this one goes first. (A hold of its own: the wait lets
+             * go of the lock, and so the last other hold could free it meanwhile.) */
+            holds++;
+            struct timespec until = presenting ? in_ms(500) : timespec{};
+            while (presenting && !pthread_cond_clockwait(&idle_cv, &lock, CLOCK_MONOTONIC, &until)) {}
+            if (!presenting) close(&old_scene);
+            del = drop(&old_scene);
+        }
+        if (old_root) old_root->Release();
+        delete del;
     }
     /* the D3D11 device of what it shows, referenced; NULL: nothing yet. (The first content's; compose finds out if another's
      * is the first one visible.) */
@@ -2308,8 +2315,10 @@ template <class P> void show_targets(P pick, Ask a)
     { Lock l; for (Target *t : targets) if (pick(t)) { t->holds++; v.push_back(t); } }
     for (Target *t : v) {
         if (show(t, pick, a)) a.sync = 0;
-        Lock l;
-        t->drop();
+        Scene old_scene;
+        Target *del = NULL;
+        { Lock l; del = t->drop(&old_scene); }
+        delete del;
     }
     if (__atomic_load_n(&animator_wanted, __ATOMIC_RELAXED)) start_animator();
 }

@@ -1212,16 +1212,22 @@ static void *get_or_alloc_guest_slot(void **slot_ptr, size_t bytes, bool init_hk
 {
     void *p = __atomic_load_n(slot_ptr, __ATOMIC_ACQUIRE);
     if (p) return p;
-    tt::ScopedLock lk(g_regkrn_slots_mu);
-    p = *slot_ptr;
-    if (p) return p;
-    p = tt_heap_alloc(bytes, true);
-    if (!p) return nullptr;
+    void *nb = tt_heap_alloc(bytes, true);
+    if (!nb) return nullptr;
     if (init_hkcr) {
         HKEY hkcr = (HKEY)(LONG_PTR)(int32_t)0x80000000; /* HKEY_CLASSES_ROOT (sign-extended on x64) */
-        memcpy(p, &hkcr, sizeof(hkcr));
+        memcpy(nb, &hkcr, sizeof(hkcr));
     }
-    __atomic_store_n(slot_ptr, p, __ATOMIC_RELEASE);
+    {
+        tt::ScopedLock lk(g_regkrn_slots_mu);
+        p = *slot_ptr;
+        if (!p) {
+            __atomic_store_n(slot_ptr, nb, __ATOMIC_RELEASE);
+            p = nb;
+            nb = nullptr;
+        }
+    }
+    if (nb) tt_heap_free(nb);
     return p;
 }
 
@@ -1716,14 +1722,16 @@ static WINAPI ULONG_PTR tt_BaseDllMapResourceIdW(LPCWSTR lp_id)
     }
     if (!up.empty()) memcpy(buf, up.data(), up.size() * sizeof(WCHAR));
     buf[up.size()] = 0;
+    bool full = false;
     {
         tt::ScopedLock lk(g_res_path_mu);
-        if (g_res_id_allocs.size() >= MAX_TRACKED_ALLOCS_) {
-            tt_heap_free(buf);
-            tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_);
-            return (ULONG_PTR)-1;
-        }
-        g_res_id_allocs.insert(buf);
+        if (g_res_id_allocs.size() >= MAX_TRACKED_ALLOCS_) full = true;
+        else g_res_id_allocs.insert(buf);
+    }
+    if (full) {
+        tt_heap_free(buf);
+        tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_);
+        return (ULONG_PTR)-1;
     }
     return (ULONG_PTR)buf;
 }
@@ -1757,14 +1765,16 @@ static WCHAR *alloc_tracked_guest_wstr(const std::u16string &s)
     }
     if (!s.empty()) memcpy(buf, s.data(), s.size() * sizeof(WCHAR));
     buf[s.size()] = 0;
+    bool full = false;
     {
         tt::ScopedLock lk(g_res_path_mu);
-        if (g_path_allocs.size() >= MAX_TRACKED_ALLOCS_) {
-            tt_heap_free(buf);
-            tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_);
-            return nullptr;
-        }
-        g_path_allocs.insert(buf);
+        if (g_path_allocs.size() >= MAX_TRACKED_ALLOCS_) full = true;
+        else g_path_allocs.insert(buf);
+    }
+    if (full) {
+        tt_heap_free(buf);
+        tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_);
+        return nullptr;
     }
     return buf;
 }

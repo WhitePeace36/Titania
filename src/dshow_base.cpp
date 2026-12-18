@@ -1102,7 +1102,7 @@ HRESULT BaseFilter::Stop()
     }
     HRESULT hr = on_stop();
     state_ = State_Stopped;
-    pthread_cond_broadcast(&cond_);
+    cond_broadcast();
     return hr;
 }
 HRESULT BaseFilter::Pause()
@@ -1123,7 +1123,7 @@ HRESULT BaseFilter::Pause()
         return hr;
     }
     state_ = State_Paused;
-    pthread_cond_broadcast(&cond_);
+    cond_broadcast();
     return hr;
 }
 HRESULT BaseFilter::Run(REFERENCE_TIME start)
@@ -1136,7 +1136,7 @@ HRESULT BaseFilter::Run(REFERENCE_TIME start)
     hr = on_run();
     if (hr < 0) return hr;
     state_ = State_Running;
-    pthread_cond_broadcast(&cond_);
+    cond_broadcast();
     return hr;
 }
 HRESULT BaseFilter::GetState(DWORD ms, FILTER_STATE *state)
@@ -1148,7 +1148,7 @@ HRESULT BaseFilter::GetState(DWORD ms, FILTER_STATE *state)
     while ((hr = intermediate()) == VFW_S_STATE_INTERMEDIATE && state_ != State_Stopped) {
         REFERENCE_TIME n = now_100ns();
         if (ms != 0xFFFFFFFF && n >= deadline) break;
-        cond_wait_ms(&cond_, &lock_, ms == 0xFFFFFFFF ? 50 : (DWORD)((deadline - n) / 10000 + 1));
+        cond_wait_ms(ms == 0xFFFFFFFF ? 50 : (DWORD)((deadline - n) / 10000 + 1));
     }
     *state = state_;
     pthread_mutex_unlock(&lock_);
@@ -1167,7 +1167,7 @@ HRESULT BaseFilter::SetSyncSource(IReferenceClock_ *clock)
         tt::ScopedLock l(lock_);
         clock_ = clock;
         old = slot_swap(&clock_, std::move(cbox));
-        pthread_cond_broadcast(&cond_);
+        cond_broadcast();
     }
     old.reset();
     return S_OK;
@@ -1346,7 +1346,7 @@ void Renderer::stop_eos_thread()
     {
         tt::ScopedLock l(lock_);
         eos_gen_++;
-        pthread_cond_broadcast(&cond_);
+        cond_broadcast();
         th = eos_thread_;
         eos_thread_ = nullptr;
     }
@@ -1367,7 +1367,7 @@ void Renderer::eos_thread_proc(void *arg)
         REFERENCE_TIME now = r->stream_now();
         if (now >= target) { send = true; break; }
         REFERENCE_TIME ms = (target - now) / 10000 + 1;
-        cond_wait_ms(&r->cond_, &r->lock_, (DWORD)(ms > 15 ? 15 : ms));
+        r->cond_wait_ms((DWORD)(ms > 15 ? 15 : ms));
     }
     if (send && r->eos_gen_ == gen && r->state_ == State_Running && r->eos_ && !r->flushing_ && !r->complete_sent_)
         r->complete_sent_ = true;
@@ -1390,8 +1390,8 @@ HRESULT Renderer::query_extra(const GUID &iid, void **out)
 void Renderer::wait_render()
 {
     abort_render();
-    pthread_cond_broadcast(&cond_);
-    while (rendering_) pthread_cond_wait(&cond_, &lock_);
+    cond_broadcast();
+    while (rendering_) cond_wait();
 }
 HRESULT Renderer::on_stop()
 {
@@ -1399,7 +1399,7 @@ HRESULT Renderer::on_stop()
     ready_ = false; eos_ = false; complete_sent_ = false;
     eos_gen_++;
     HANDLE th = eos_thread_; eos_thread_ = nullptr;
-    pthread_cond_broadcast(&cond_);
+    cond_broadcast();
     wait_render();
     if (th) { pthread_mutex_unlock(&lock_); thread_join(th); pthread_mutex_lock(&lock_); }
     ready_ = false; last_end_ = 0;
@@ -1416,13 +1416,13 @@ HRESULT Renderer::on_pause()
         if (!in_->connected()) complete_sent_ = false;
         paused();
     }
-    pthread_cond_broadcast(&cond_);
+    cond_broadcast();
     return ready_ || eos_ ? S_OK : S_FALSE;
 }
 HRESULT Renderer::on_run()
 {
     started();
-    pthread_cond_broadcast(&cond_);
+    cond_broadcast();
     return S_OK;
 }
 HRESULT WINAPI Renderer::Run(REFERENCE_TIME start)
@@ -1460,7 +1460,7 @@ bool Renderer::wait_until(REFERENCE_TIME t)
         REFERENCE_TIME now = stream_now();
         if (now >= t) return true;
         REFERENCE_TIME ms = (t - now) / 10000 + 1;
-        cond_wait_ms(&cond_, &lock_, (DWORD)(ms > 10 ? 10 : ms));
+        cond_wait_ms((DWORD)(ms > 10 ? 10 : ms));
     }
 }
 HRESULT Renderer::receive(InputPin *, IMediaSample_ *s)
@@ -1487,7 +1487,7 @@ HRESULT Renderer::receive(InputPin *, IMediaSample_ *s)
             pthread_mutex_lock(&lock_);
             rendering_ = false;
         }
-        pthread_cond_broadcast(&cond_);
+        cond_broadcast();
     }
     if (!paused_noblock) {
         for (;;) {
@@ -1495,8 +1495,8 @@ HRESULT Renderer::receive(InputPin *, IMediaSample_ *s)
                 /* paused from running while this sample waits for its time: the held sample completes the pause
                  * (CBaseRenderer: HaveCurrentSample; bug: GetState stayed VFW_S_STATE_INTERMEDIATE until Run, and
                  * GetState(INFINITE) hung, because upstream cannot deliver another sample past this one) */
-                if (!ready_) { ready_ = true; pthread_cond_broadcast(&cond_); }
-                pthread_cond_wait(&cond_, &lock_);
+                if (!ready_) { ready_ = true; cond_broadcast(); }
+                cond_wait();
             }
             if (state_ == State_Stopped || flushing_) { hr = S_OK; goto out; }
             if (wait_until(st - lead())) break;
@@ -1512,7 +1512,7 @@ HRESULT Renderer::receive(InputPin *, IMediaSample_ *s)
         if (!ready_) ready_ = true;
         last_end_ = en > last_end_ ? en : last_end_;
     }
-    pthread_cond_broadcast(&cond_);
+    cond_broadcast();
 out:
     pthread_mutex_unlock(&lock_);
     return hr;
@@ -1524,7 +1524,7 @@ HRESULT Renderer::end_of_stream(InputPin *)
     if (state_ == State_Stopped || eos_) { pthread_mutex_unlock(&lock_); return S_OK; }
     eos_ = true;
     ready_ = true;
-    pthread_cond_broadcast(&cond_);
+    cond_broadcast();
     deliver_eos();   /* paused: Run delivers it */
     return S_OK;
 }
@@ -1567,7 +1567,7 @@ HRESULT Renderer::begin_flush(InputPin *)
         complete_sent_ = false;
         eos_gen_++;
         th = eos_thread_; eos_thread_ = nullptr;
-        pthread_cond_broadcast(&cond_);
+        cond_broadcast();
         wait_render();
         flushed();
     }
@@ -1579,7 +1579,7 @@ HRESULT Renderer::end_flush(InputPin *)
     tt::ScopedLock l(lock_);
     flushing_ = false;
     last_end_ = 0;
-    pthread_cond_broadcast(&cond_);
+    cond_broadcast();
     return S_OK;
 }
 HRESULT Renderer::new_segment(InputPin *, REFERENCE_TIME, REFERENCE_TIME, double) { return S_OK; }

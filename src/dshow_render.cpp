@@ -2546,8 +2546,8 @@ public:
                 pthread_mutex_unlock(&dev_lock_);
                 pthread_mutex_lock(&lock_);
                 bool stop = gen_ != sample_gen_;
-                if (!stop && !ready_ && !flushing_ && state_ == State_Paused) { ready_ = true; pthread_cond_broadcast(&cond_); }
-                if (!stop) cond_wait_ms(&cond_, &lock_, 10);
+                if (!stop && !ready_ && !flushing_ && state_ == State_Paused) { ready_ = true; cond_broadcast(); }
+                if (!stop) cond_wait_ms(10);
                 stop = gen_ != sample_gen_;
                 pthread_mutex_unlock(&lock_);
                 pthread_mutex_lock(&dev_lock_);

@@ -2913,11 +2913,23 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
     HRESULT WINAPI SetComment(const WCHAR *s) override
     { u16str w; if (s && !probe_wstr(s, w)) return E_INVALIDARG; tt::ScopedLock l(mstask_lock); rec_->comment = w; rec_->dirty = true; return S_OK; }
     HRESULT WINAPI GetComment(WCHAR **pp) override
-    { if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER; tt::ScopedLock l(mstask_lock); *pp = co_dup_u16(rec_->comment); return *pp ? S_OK : E_OUTOFMEMORY; }
+    {
+        if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
+        u16str s;
+        { tt::ScopedLock l(mstask_lock); s = rec_->comment; }
+        *pp = co_dup_u16(s);
+        return *pp ? S_OK : E_OUTOFMEMORY;
+    }
     HRESULT WINAPI SetCreator(const WCHAR *s) override
     { u16str w; if (s && !probe_wstr(s, w)) return E_INVALIDARG; tt::ScopedLock l(mstask_lock); rec_->creator = w; rec_->dirty = true; return S_OK; }
     HRESULT WINAPI GetCreator(WCHAR **pp) override
-    { if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER; tt::ScopedLock l(mstask_lock); *pp = co_dup_u16(rec_->creator); return *pp ? S_OK : E_OUTOFMEMORY; }
+    {
+        if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
+        u16str s;
+        { tt::ScopedLock l(mstask_lock); s = rec_->creator; }
+        *pp = co_dup_u16(s);
+        return *pp ? S_OK : E_OUTOFMEMORY;
+    }
     HRESULT WINAPI SetWorkItemData(WORD cb, const BYTE *data) override
     {
         if (cb == 0 && data != nullptr) return E_INVALIDARG;
@@ -2931,12 +2943,16 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
     HRESULT WINAPI GetWorkItemData(WORD *pcb, BYTE **pp) override
     {
         if (!pcb || !pp || !tt_mem_writable(pcb, sizeof(WORD)) || !tt_mem_writable(pp, sizeof(void *))) return E_INVALIDARG;
-        tt::ScopedLock l(mstask_lock);
-        *pcb = (WORD)rec_->work_item_data.size();
-        if (rec_->work_item_data.empty()) { *pp = nullptr; return S_OK; }
-        BYTE *b = (BYTE *)tt_heap_alloc(rec_->work_item_data.size(), false);
+        std::vector<BYTE> data;
+        {
+            tt::ScopedLock l(mstask_lock);
+            data = rec_->work_item_data;
+        }
+        *pcb = (WORD)data.size();
+        if (data.empty()) { *pp = nullptr; return S_OK; }
+        BYTE *b = (BYTE *)tt_heap_alloc(data.size(), false);
         if (!b) return E_OUTOFMEMORY;
-        memcpy(b, rec_->work_item_data.data(), rec_->work_item_data.size());
+        memcpy(b, data.data(), data.size());
         *pp = b;
         return S_OK;
     }
@@ -2952,9 +2968,13 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
     {
         if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
         *pp = nullptr;
-        tt::ScopedLock l(mstask_lock);
-        if (!rec_->has_account) return (HRESULT)0x80070002u /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */;
-        *pp = co_dup_u16(rec_->account);
+        u16str acct;
+        {
+            tt::ScopedLock l(mstask_lock);
+            if (!rec_->has_account) return (HRESULT)0x80070002u /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */;
+            acct = rec_->account;
+        }
+        *pp = co_dup_u16(acct);
         return *pp ? S_OK : E_OUTOFMEMORY;
     }
 
@@ -2976,15 +2996,33 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
         return S_OK;
     }
     HRESULT WINAPI GetApplicationName(WCHAR **pp) override
-    { if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER; tt::ScopedLock l(mstask_lock); *pp = co_dup_u16(rec_->app_name); return *pp ? S_OK : E_OUTOFMEMORY; }
+    {
+        if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
+        u16str s;
+        { tt::ScopedLock l(mstask_lock); s = rec_->app_name; }
+        *pp = co_dup_u16(s);
+        return *pp ? S_OK : E_OUTOFMEMORY;
+    }
     HRESULT WINAPI SetParameters(const WCHAR *s) override
     { u16str w; if (s && !probe_wstr(s, w)) return E_INVALIDARG; tt::ScopedLock l(mstask_lock); rec_->params = w; rec_->dirty = true; return S_OK; }
     HRESULT WINAPI GetParameters(WCHAR **pp) override
-    { if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER; tt::ScopedLock l(mstask_lock); *pp = co_dup_u16(rec_->params); return *pp ? S_OK : E_OUTOFMEMORY; }
+    {
+        if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
+        u16str s;
+        { tt::ScopedLock l(mstask_lock); s = rec_->params; }
+        *pp = co_dup_u16(s);
+        return *pp ? S_OK : E_OUTOFMEMORY;
+    }
     HRESULT WINAPI SetWorkingDirectory(const WCHAR *s) override
     { u16str w; if (s && !probe_wstr(s, w)) return E_INVALIDARG; tt::ScopedLock l(mstask_lock); rec_->work_dir = w; rec_->dirty = true; return S_OK; }
     HRESULT WINAPI GetWorkingDirectory(WCHAR **pp) override
-    { if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER; tt::ScopedLock l(mstask_lock); *pp = co_dup_u16(rec_->work_dir); return *pp ? S_OK : E_OUTOFMEMORY; }
+    {
+        if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
+        u16str s;
+        { tt::ScopedLock l(mstask_lock); s = rec_->work_dir; }
+        *pp = co_dup_u16(s);
+        return *pp ? S_OK : E_OUTOFMEMORY;
+    }
     HRESULT WINAPI SetPriority(DWORD p) override { tt::ScopedLock l(mstask_lock); rec_->priority = p; rec_->dirty = true; return S_OK; }
     HRESULT WINAPI GetPriority(DWORD *p) override { if (!p || !tt_mem_writable(p, sizeof(DWORD))) return E_INVALIDARG; tt::ScopedLock l(mstask_lock); *p = rec_->priority; return S_OK; }
     HRESULT WINAPI SetTaskFlags(DWORD f) override { tt::ScopedLock l(mstask_lock); rec_->task_flags = f; rec_->dirty = true; return S_OK; }

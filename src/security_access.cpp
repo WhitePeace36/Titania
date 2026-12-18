@@ -1350,10 +1350,12 @@ static WINAPI LONG tt_LsaEnumerateAccountRights(HANDLE pol, void *sid, void **ri
     st = lsa_validate_sid_subkey(sid, subkey);
     if (st) return st;
 
-    tt::ScopedLock lk(lsa_rights_lock);
     std::vector<std::u16string> cur;
-    if (!lsa_reg_read_rights(subkey, cur) || cur.empty())
-        return ST_LSA_OBJECT_NAME_NOT_FOUND_;
+    {
+        tt::ScopedLock lk(lsa_rights_lock);
+        if (!lsa_reg_read_rights(subkey, cur) || cur.empty())
+            return ST_LSA_OBJECT_NAME_NOT_FOUND_;
+    }
 
     size_t arr_bytes = cur.size() * sizeof(LSA_UNICODE_STRING_);
     size_t str_bytes = 0;

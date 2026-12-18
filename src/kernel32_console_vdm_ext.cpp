@@ -1064,10 +1064,12 @@ static WINAPI void *tt_AllocLSCallback(void *target, void *tmpl)
         tt_set_last_error(ERR_INVALID_PARAM_K32);
         return nullptr;
     }
-    tt::ScopedLock lk(g_ls_cb_lock);
-    if (g_ls_callbacks.size() >= kMaxLsCallbacks) {
-        tt_set_last_error(ERR_NOT_ENOUGH_MEM_K32);
-        return nullptr;
+    {
+        tt::ScopedLock lk(g_ls_cb_lock);
+        if (g_ls_callbacks.size() >= kMaxLsCallbacks) {
+            tt_set_last_error(ERR_NOT_ENOUGH_MEM_K32);
+            return nullptr;
+        }
     }
     LsCallbackDesc *desc = (LsCallbackDesc *)tt_heap_alloc(sizeof(LsCallbackDesc), true);
     if (!desc) {
@@ -1078,7 +1080,19 @@ static WINAPI void *tt_AllocLSCallback(void *target, void *tmpl)
     desc->flags  = 0;
     desc->target = target;
     desc->tmpl   = tmpl;
-    g_ls_callbacks[desc] = { target, tmpl };
+    bool ok = false;
+    {
+        tt::ScopedLock lk(g_ls_cb_lock);
+        if (g_ls_callbacks.size() < kMaxLsCallbacks) {
+            g_ls_callbacks[desc] = { target, tmpl };
+            ok = true;
+        }
+    }
+    if (!ok) {
+        tt_heap_free(desc);
+        tt_set_last_error(ERR_NOT_ENOUGH_MEM_K32);
+        return nullptr;
+    }
     return desc;
 }
 

@@ -512,20 +512,30 @@ static WINAPI NTSTATUS tt_RtlGetLocaleFileMappingAddress(void **ptr, DWORD *lcid
     static DWORD cached_lcid = 0;
     static pthread_mutex_t map_lock = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_lock(&map_lock);
-    if (!cached_map) {
-        cached_map = tt_heap_alloc(4096, true);
-        cached_lcid = tt_nls_lcid(tt_nls_user());
-        if (cached_map) {
-            DWORD *hdr = (DWORD *)cached_map;
-            hdr[0] = 0x00010000u; /* FormatVersion */
-            hdr[1] = 0x00000040u; /* HeaderSize */
-            hdr[2] = 0x00000001u; /* LocaleCount */
-            hdr[3] = cached_lcid; /* DefaultLcid */
-        }
-    }
     void *m = cached_map;
     DWORD lc = cached_lcid;
     pthread_mutex_unlock(&map_lock);
+    if (!m) {
+        void *nb = tt_heap_alloc(4096, true);
+        DWORD nlc = tt_nls_lcid(tt_nls_user());
+        if (nb) {
+            DWORD *hdr = (DWORD *)nb;
+            hdr[0] = 0x00010000u; /* FormatVersion */
+            hdr[1] = 0x00000040u; /* HeaderSize */
+            hdr[2] = 0x00000001u; /* LocaleCount */
+            hdr[3] = nlc;         /* DefaultLcid */
+        }
+        pthread_mutex_lock(&map_lock);
+        if (!cached_map && nb) {
+            cached_map = nb;
+            cached_lcid = nlc;
+            nb = nullptr;
+        }
+        m = cached_map;
+        lc = cached_lcid;
+        pthread_mutex_unlock(&map_lock);
+        if (nb) tt_heap_free(nb);
+    }
     if (!m) return ST_NO_MEMORY;
     if (!tt_probe_write_val(ptr, m, &st)) return st;
     if (!tt_probe_write_val(lcid, lc, &st)) return st;

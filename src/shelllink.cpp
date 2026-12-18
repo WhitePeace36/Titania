@@ -674,9 +674,13 @@ HRESULT WINAPI PersistFile::Save(const WCHAR *name, BOOL remember)
 HRESULT WINAPI PersistFile::GetCurFile(WCHAR **name)
 {
     if (!name) return E_POINTER;
-    tt::ScopedLock g(o->lock);
-    if (o->cur_file.empty()) { *name = nullptr; return S_FALSE; }
-    *name = tt_co_wcsdup(o->cur_file.c_str());
+    std::basic_string<WCHAR> cur;
+    {
+        tt::ScopedLock g(o->lock);
+        cur = o->cur_file;
+    }
+    if (cur.empty()) { *name = nullptr; return S_FALSE; }
+    *name = tt_co_wcsdup(cur.c_str());
     return S_OK;
 }
 

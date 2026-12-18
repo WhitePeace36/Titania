@@ -401,17 +401,26 @@ static bool is_supported_cp(UINT cp)
 
 static WCHAR *intern_guest_wstr(const std::u16string &s)
 {
-    tt::ScopedLock lk(g_nodes_lock);
-    auto it = g_cal_strings.find(s);
-    if (it != g_cal_strings.end()) return it->second;
-    if (g_cal_strings.size() >= MAX_CAL_STRS) return nullptr;
+    {
+        tt::ScopedLock lk(g_nodes_lock);
+        auto it = g_cal_strings.find(s);
+        if (it != g_cal_strings.end()) return it->second;
+        if (g_cal_strings.size() >= MAX_CAL_STRS) return nullptr;
+    }
     size_t bytes = (s.size() + 1) * sizeof(WCHAR);
     WCHAR *g = (WCHAR *)tt_heap_alloc(bytes, true);
     if (!g) return nullptr;
     if (!s.empty()) memcpy(g, s.c_str(), s.size() * sizeof(WCHAR));
     g[s.size()] = 0;
-    g_cal_strings.emplace(s, g);
-    return g;
+    WCHAR *res = nullptr;
+    {
+        tt::ScopedLock lk(g_nodes_lock);
+        auto it = g_cal_strings.find(s);
+        if (it != g_cal_strings.end()) res = it->second;
+        else if (g_cal_strings.size() < MAX_CAL_STRS) { g_cal_strings.emplace(s, g); res = g; g = nullptr; }
+    }
+    if (g) tt_heap_free(g);
+    return res;
 }
 
 static const tt_nls_locale *locale_from_hash_node(void *node, bool *valid_out = nullptr)
@@ -1726,12 +1735,14 @@ static WINAPI void *tt_GetCPHashNode(UINT CodePage)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
-    tt::ScopedLock lk(g_nodes_lock);
-    auto it = g_cp_nodes.find(cp);
-    if (it != g_cp_nodes.end()) return it->second;
-    if (g_cp_nodes.size() >= MAX_CP_NODES) {
-        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-        return nullptr;
+    {
+        tt::ScopedLock lk(g_nodes_lock);
+        auto it = g_cp_nodes.find(cp);
+        if (it != g_cp_nodes.end()) return it->second;
+        if (g_cp_nodes.size() >= MAX_CP_NODES) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return nullptr;
+        }
     }
     CP_HASH_NODE_KB4 *node = (CP_HASH_NODE_KB4 *)tt_heap_alloc(sizeof(CP_HASH_NODE_KB4), true);
     if (!node) {
@@ -1744,8 +1755,16 @@ static WINAPI void *tt_GetCPHashNode(UINT CodePage)
     node->MaxCharSize = (cp == 65001) ? 4u : (tbl ? (DWORD)tbl->maxchar : 2u);
     node->DefaultChar = tbl ? tbl->defmb : '?';
     node->UnicodeDefaultChar = tbl ? tbl->defwc : (WORD)'?';
-    g_cp_nodes.emplace(cp, node);
-    return node;
+    CP_HASH_NODE_KB4 *res = nullptr;
+    {
+        tt::ScopedLock lk(g_nodes_lock);
+        auto it = g_cp_nodes.find(cp);
+        if (it != g_cp_nodes.end()) res = it->second;
+        else if (g_cp_nodes.size() < MAX_CP_NODES) { g_cp_nodes.emplace(cp, node); res = node; node = nullptr; }
+    }
+    if (node) tt_heap_free(node);
+    if (!res) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+    return res;
 }
 
 static WINAPI int tt_SpecialMBToWC(void *pHashNode, DWORD dwFlags,
@@ -1856,12 +1875,14 @@ static WINAPI void *tt_GetNamedLocaleHashNode(const WCHAR *lpLocaleName, DWORD d
     const WCHAR *canon = tt_nls_name(loc);
     std::u16string key = canon ? to_lower_ascii(std::u16string(reinterpret_cast<const char16_t *>(canon))) : u"";
 
-    tt::ScopedLock lk(g_nodes_lock);
-    auto it = g_loc_nodes.find(key);
-    if (it != g_loc_nodes.end()) return it->second;
-    if (g_loc_nodes.size() >= MAX_LOC_NODES) {
-        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-        return nullptr;
+    {
+        tt::ScopedLock lk(g_nodes_lock);
+        auto it = g_loc_nodes.find(key);
+        if (it != g_loc_nodes.end()) return it->second;
+        if (g_loc_nodes.size() >= MAX_LOC_NODES) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return nullptr;
+        }
     }
     LOC_HASH_NODE_KB4 *node = (LOC_HASH_NODE_KB4 *)tt_heap_alloc(sizeof(LOC_HASH_NODE_KB4), true);
     if (!node) {
@@ -1876,8 +1897,16 @@ static WINAPI void *tt_GetNamedLocaleHashNode(const WCHAR *lpLocaleName, DWORD d
         memcpy(node->Name, canon, len * sizeof(WCHAR));
         node->Name[len] = 0;
     }
-    g_loc_nodes.emplace(std::move(key), node);
-    return node;
+    LOC_HASH_NODE_KB4 *res = nullptr;
+    {
+        tt::ScopedLock lk(g_nodes_lock);
+        auto it = g_loc_nodes.find(key);
+        if (it != g_loc_nodes.end()) res = it->second;
+        else if (g_loc_nodes.size() < MAX_LOC_NODES) { g_loc_nodes.emplace(std::move(key), node); res = node; node = nullptr; }
+    }
+    if (node) tt_heap_free(node);
+    if (!res) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+    return res;
 }
 
 static int query_locale_info_checked(const tt_nls_locale *loc, DWORD LCType, WCHAR *lpLCData, int cchData)
@@ -1980,12 +2009,14 @@ static WINAPI void *tt_GetCalendar(void *pLocaleHashNode, DWORD CalId)
     DWORD lcid = tt_nls_lcid(loc);
     uint64_t key = ((uint64_t)lcid << 32) | (uint64_t)CalId;
 
-    tt::ScopedLock lk(g_nodes_lock);
-    auto it = g_cal_nodes.find(key);
-    if (it != g_cal_nodes.end()) return it->second;
-    if (g_cal_nodes.size() >= MAX_CAL_NODES) {
-        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-        return nullptr;
+    {
+        tt::ScopedLock lk(g_nodes_lock);
+        auto it = g_cal_nodes.find(key);
+        if (it != g_cal_nodes.end()) return it->second;
+        if (g_cal_nodes.size() >= MAX_CAL_NODES) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return nullptr;
+        }
     }
     CAL_NODE_KB4 *node = (CAL_NODE_KB4 *)tt_heap_alloc(sizeof(CAL_NODE_KB4), true);
     if (!node) {
@@ -1995,8 +2026,16 @@ static WINAPI void *tt_GetCalendar(void *pLocaleHashNode, DWORD CalId)
     node->Magic = CAL_NODE_MAGIC_KB4;
     node->CalId = CalId;
     node->Lcid  = lcid;
-    g_cal_nodes.emplace(key, node);
-    return node;
+    CAL_NODE_KB4 *res = nullptr;
+    {
+        tt::ScopedLock lk(g_nodes_lock);
+        auto it = g_cal_nodes.find(key);
+        if (it != g_cal_nodes.end()) res = it->second;
+        else if (g_cal_nodes.size() < MAX_CAL_NODES) { g_cal_nodes.emplace(key, node); res = node; node = nullptr; }
+    }
+    if (node) tt_heap_free(node);
+    if (!res) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+    return res;
 }
 
 static WINAPI const WCHAR *tt_GetPtrCalData(void *pLocaleHashNode, DWORD CalId, DWORD CalDataOffset)

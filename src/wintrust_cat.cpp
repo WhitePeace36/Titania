@@ -1969,12 +1969,16 @@ static WINAPI BOOL tt_WTHelperGetKnownUsages(DWORD action, const void ***usages)
         if (!arr) return fail(14 /* ERROR_OUTOFMEMORY */);
         for (size_t i = 0; i < list.size(); i++) arr[i] = list[i];
         arr[list.size()] = nullptr;
+        bool ok = false;
         {
             tt::ScopedLock l(known_usages_lock);
             if (!g_known_usage_allocs) g_known_usage_allocs = new (std::nothrow) std::vector<void *>();
-            if (!g_known_usage_allocs) { tt_heap_free(arr); return fail(14 /* ERROR_OUTOFMEMORY */); }
-            g_known_usage_allocs->push_back((void *)arr);
+            if (g_known_usage_allocs) {
+                g_known_usage_allocs->push_back((void *)arr);
+                ok = true;
+            }
         }
+        if (!ok) { tt_heap_free(arr); return fail(14 /* ERROR_OUTOFMEMORY */); }
         *usages = arr;
         return TRUE;
     }

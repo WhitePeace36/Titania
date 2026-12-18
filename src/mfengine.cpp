@@ -295,7 +295,7 @@ struct SwsSlot { void *ctx = nullptr; int sw = 0, sh = 0, sf = -1, dw = 0, dh = 
 class Engine final : public IMFMediaEngineEx_ {
 public:
     LONG app_refs_ = 1, refs_ = 1;   /* the application's COM references; internal references (+1 while app_refs_) */
-    pthread_mutex_t lock_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cond_ = PTHREAD_COND_INITIALIZER;
     /* configuration */
     Mode mode_ = MODE_AUDIO;
@@ -1127,9 +1127,13 @@ public:
     {
         if (!url) return E_POINTER;
         *url = nullptr;
-        tt::ScopedLock l(lock_);
-        if (shutdown_) return MF_E_SHUTDOWN;
-        if (have_url_ && !url_.empty()) *url = bstr_dup((const WCHAR *)url_.c_str());
+        std::u16string u;
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_) return MF_E_SHUTDOWN;
+            if (have_url_ && !url_.empty()) u = url_;
+        }
+        if (!u.empty()) *url = bstr_dup((const WCHAR *)u.c_str());
         return S_OK;
     }
     USHORT WINAPI GetNetworkState() override { tt::ScopedLock l(lock_); return shutdown_ ? (USHORT)NET_EMPTY : net_; }

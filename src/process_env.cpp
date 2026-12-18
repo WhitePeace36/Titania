@@ -465,41 +465,57 @@ void tt_cwd_publish(void)
     RTL_USER_PROCESS_PARAMETERS *pp = tt_peb ? *(RTL_USER_PROCESS_PARAMETERS **)(tt_peb + PEB_ProcessParameters) : NULL;
     if (!pp) return;
     HANDLE stale = NULL;
-    pthread_mutex_lock(&cwd_publish_lock);
-    char *cur = tt_cwd_get();
-    WCHAR *w = cur ? tt_u2w(cur, -1) : NULL;
-    free(cur);
-    size_t n = w ? tt_wcslen(w) : 0;
-    bool slash = n && w[n - 1] != '\\';
-    if (n + slash >= cwd_peb_chars && n + slash < 32767) {
-        size_t chars = cwd_peb_chars ? cwd_peb_chars : 260;
-        while (n + slash >= chars) chars *= 2;
-        if (WCHAR *b = (WCHAR *)tt_heap_alloc(chars * sizeof(WCHAR), true)) { cwd_peb_buf = b; cwd_peb_chars = chars; }
+    WCHAR *w = NULL;
+    for (int tries = 0; tries < 8; tries++) {
+        pthread_mutex_lock(&cwd_publish_lock);
+        char *cur = tt_cwd_get();
+        free(w);
+        w = cur ? tt_u2w(cur, -1) : NULL;
+        free(cur);
+        size_t n = w ? tt_wcslen(w) : 0;
+        bool slash = n && w[n - 1] != '\\';
+        if (n + slash >= cwd_peb_chars && n + slash < 32767) {
+            size_t chars = cwd_peb_chars ? cwd_peb_chars : 260;
+            while (n + slash >= chars) chars *= 2;
+            pthread_mutex_unlock(&cwd_publish_lock);
+            WCHAR *b = (WCHAR *)tt_heap_alloc(chars * sizeof(WCHAR), true);
+            if (b) {
+                WCHAR *drop = NULL;
+                pthread_mutex_lock(&cwd_publish_lock);
+                if (chars > cwd_peb_chars) { cwd_peb_buf = b; cwd_peb_chars = chars; }
+                else drop = b;
+                pthread_mutex_unlock(&cwd_publish_lock);
+                if (drop) tt_heap_free(drop);
+                continue;
+            }
+            pthread_mutex_lock(&cwd_publish_lock);
+        }
+        WCHAR *buf = cwd_peb_buf;
+        if (!w || !buf) {}
+        else if (n + slash >= cwd_peb_chars)   /* no memory for it: the PEB keeps naming the previous directory */
+            TT_TRACE("current directory of %zu characters: no PEB buffer for it\n", n);
+        else if (pp->CurrentDirectoryPath.Buffer != buf || pp->CurrentDirectoryPath.Length != (n + slash) * sizeof(WCHAR) ||
+                 memcmp(buf, w, n * sizeof(WCHAR))) {
+            typedef WINAPI HANDLE (*create_fn)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
+            create_fn create = (create_fn)tt_builtin_lookup("kernel32", "CreateFileW");
+            DWORD keep = tt_get_last_error();
+            /* FILE_TRAVERSE | SYNCHRONIZE, shared for reading and writing but not for deletion, as Windows holds it */
+            HANDLE h = create ? create(w, 0x00100020, 3, NULL, 3 /* OPEN_EXISTING */, 0x02000000 /* FILE_FLAG_BACKUP_SEMANTICS */, NULL) : NULL;
+            tt_set_last_error(keep);
+            if (h == (HANDLE)(LONG_PTR)-1) h = NULL;
+            if (h) tt_handle_set_access(h, 0x00100020u | 0x00800000u /* TT_ACCESS_TRACKED */);
+            memcpy(buf, w, n * sizeof(WCHAR));
+            if (slash) buf[n++] = '\\';
+            buf[n] = 0;
+            pp->CurrentDirectoryPath.Buffer = buf;
+            pp->CurrentDirectoryPath.MaximumLength = (USHORT)(cwd_peb_chars * sizeof(WCHAR) > 0xFFFE ? 0xFFFE : cwd_peb_chars * sizeof(WCHAR));
+            pp->CurrentDirectoryPath.Length = (USHORT)(n * sizeof(WCHAR));
+            stale = pp->CurrentDirectoryHandle;
+            pp->CurrentDirectoryHandle = h;
+        }
+        pthread_mutex_unlock(&cwd_publish_lock);
+        break;
     }
-    WCHAR *buf = cwd_peb_buf;
-    if (!w || !buf) {}
-    else if (n + slash >= cwd_peb_chars)   /* no memory for it: the PEB keeps naming the previous directory */
-        TT_TRACE("current directory of %zu characters: no PEB buffer for it\n", n);
-    else if (pp->CurrentDirectoryPath.Buffer != buf || pp->CurrentDirectoryPath.Length != (n + slash) * sizeof(WCHAR) ||
-             memcmp(buf, w, n * sizeof(WCHAR))) {
-        typedef WINAPI HANDLE (*create_fn)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
-        create_fn create = (create_fn)tt_builtin_lookup("kernel32", "CreateFileW");
-        DWORD keep = tt_get_last_error();
-        /* FILE_TRAVERSE | SYNCHRONIZE, shared for reading and writing but not for deletion, as Windows holds it */
-        HANDLE h = create ? create(w, 0x00100020, 3, NULL, 3 /* OPEN_EXISTING */, 0x02000000 /* FILE_FLAG_BACKUP_SEMANTICS */, NULL) : NULL;
-        tt_set_last_error(keep);
-        if (h == (HANDLE)(LONG_PTR)-1) h = NULL;
-        if (h) tt_handle_set_access(h, 0x00100020u | 0x00800000u /* TT_ACCESS_TRACKED */);
-        memcpy(buf, w, n * sizeof(WCHAR));
-        if (slash) buf[n++] = '\\';
-        buf[n] = 0;
-        pp->CurrentDirectoryPath.Buffer = buf;
-        pp->CurrentDirectoryPath.MaximumLength = (USHORT)(cwd_peb_chars * sizeof(WCHAR) > 0xFFFE ? 0xFFFE : cwd_peb_chars * sizeof(WCHAR));
-        pp->CurrentDirectoryPath.Length = (USHORT)(n * sizeof(WCHAR));
-        stale = pp->CurrentDirectoryHandle;
-        pp->CurrentDirectoryHandle = h;
-    }
-    pthread_mutex_unlock(&cwd_publish_lock);
     if (stale) tt_handle_close(stale);
     free(w);
 }

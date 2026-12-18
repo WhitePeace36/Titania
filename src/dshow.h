@@ -721,10 +721,44 @@ class BaseFilter : public IBaseFilter_ {
     LONG refs_ = 1;
     tt::IUnknown *outer_ = nullptr;
     InnerUnk inner_{ this };
+    pthread_mutex_t cond_mu_ = PTHREAD_MUTEX_INITIALIZER; /* non-recursive leaf lock paired with cond_cv_ */
+    pthread_cond_t cond_cv_ = PTHREAD_COND_INITIALIZER;
+    uint64_t cond_gen_ = 0;
 public:
     pthread_mutex_t lock_;                 /* recursive: state, pins */
     pthread_mutex_t stream_lock_;          /* streaming calls (Receive/EndOfStream) vs. flushes */
-    pthread_cond_t cond_ = PTHREAD_COND_INITIALIZER;   /* with lock_ */
+    void cond_broadcast()
+    {
+        pthread_mutex_lock(&cond_mu_);
+        cond_gen_++;
+        pthread_cond_broadcast(&cond_cv_);
+        pthread_mutex_unlock(&cond_mu_);
+    }
+    /* lock_ held (any recursion depth >= 1): unwinds lock_ completely while waiting on non-recursive cond_mu_ */
+    void cond_wait_until(const struct timespec *until)
+    {
+        pthread_mutex_lock(&cond_mu_);
+        uint64_t gen = cond_gen_;
+        unsigned depth = 0;
+        while (pthread_mutex_unlock(&lock_) == 0) depth++;
+        while (cond_gen_ == gen) {
+            int r = until ? pthread_cond_clockwait(&cond_cv_, &cond_mu_, CLOCK_MONOTONIC, until)
+                          : pthread_cond_wait(&cond_cv_, &cond_mu_);
+            if (r) break;
+        }
+        pthread_mutex_unlock(&cond_mu_);
+        for (unsigned i = 0; i < depth; i++) pthread_mutex_lock(&lock_);
+    }
+    void cond_wait() { cond_wait_until(nullptr); }
+    void cond_wait_ms(DWORD ms)
+    {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        ts.tv_sec += ms / 1000;
+        ts.tv_nsec += (long)(ms % 1000) * 1000000L;
+        if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+        cond_wait_until(&ts);
+    }
     GUID clsid_;
     FILTER_STATE state_ = State_Stopped;
     IReferenceClock_ *clock_ = nullptr;

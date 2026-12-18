@@ -3078,33 +3078,53 @@ static WINAPI DWORD tt_NetUserModalsGet(LPCWSTR servername, DWORD level, LPBYTE 
     if (!is_local_server(servername, &err)) return err;
 
     auto &st = net_state();
-    tt::ScopedLock lk(st.mu);
-    st.ensure_init_locked();
     if (level == 0) {
+        DWORD min_len, max_age, min_age, force_logoff, hist_len;
+        {
+            tt::ScopedLock lk(st.mu);
+            st.ensure_init_locked();
+            min_len      = st.modal_min_passwd_len;
+            max_age      = st.modal_max_passwd_age;
+            min_age      = st.modal_min_passwd_age;
+            force_logoff = st.modal_force_logoff;
+            hist_len     = st.modal_password_hist_len;
+        }
         auto *m = (USER_MODALS_INFO_0_ *)tt_heap_alloc(sizeof(USER_MODALS_INFO_0_), true);
         if (!m) return ERROR_NOT_ENOUGH_MEMORY;
-        m->usrmod0_min_passwd_len    = st.modal_min_passwd_len;
-        m->usrmod0_max_passwd_age    = st.modal_max_passwd_age;
-        m->usrmod0_min_passwd_age    = st.modal_min_passwd_age;
-        m->usrmod0_force_logoff      = st.modal_force_logoff;
-        m->usrmod0_password_hist_len = st.modal_password_hist_len;
+        m->usrmod0_min_passwd_len    = min_len;
+        m->usrmod0_max_passwd_age    = max_age;
+        m->usrmod0_min_passwd_age    = min_age;
+        m->usrmod0_force_logoff      = force_logoff;
+        m->usrmod0_password_hist_len = hist_len;
         *bufptr = (BYTE *)m;
         return NERR_Success_;
     }
     if (level == 1) {
-        std::u16string primary = st.modal_primary;
+        DWORD role;
+        std::u16string primary;
+        {
+            tt::ScopedLock lk(st.mu);
+            st.ensure_init_locked();
+            role    = st.modal_role;
+            primary = st.modal_primary;
+        }
         FlatBuf fb;
         fb.reserve_bytes(sizeof(USER_MODALS_INFO_1_), 8);
         fb.reserve_str(primary);
         if (!fb.alloc()) return ERROR_NOT_ENOUGH_MEMORY;
         auto *m = (USER_MODALS_INFO_1_ *)fb.take_bytes(sizeof(USER_MODALS_INFO_1_), 8);
-        m->usrmod1_role    = st.modal_role;
+        m->usrmod1_role    = role;
         m->usrmod1_primary = fb.put_str(primary);
         *bufptr = fb.base;
         return NERR_Success_;
     }
     if (level == 2) {
-        std::u16string comp = st.primary_computer_name.empty() ? local_computer_u16() : st.primary_computer_name;
+        std::u16string comp;
+        {
+            tt::ScopedLock lk(st.mu);
+            st.ensure_init_locked();
+            comp = st.primary_computer_name.empty() ? local_computer_u16() : st.primary_computer_name;
+        }
         tt_sec::sid_buf dsid = tt_sec::account_domain_sid();
         DWORD slen = tt_sec::sid_len(dsid.b);
         FlatBuf fb;
@@ -3119,11 +3139,19 @@ static WINAPI DWORD tt_NetUserModalsGet(LPCWSTR servername, DWORD level, LPBYTE 
         return NERR_Success_;
     }
     if (level == 3) {
+        DWORD dur, obs, thresh;
+        {
+            tt::ScopedLock lk(st.mu);
+            st.ensure_init_locked();
+            dur    = st.modal_lockout_duration;
+            obs    = st.modal_lockout_observation_window;
+            thresh = st.modal_lockout_threshold;
+        }
         auto *m = (USER_MODALS_INFO_3_ *)tt_heap_alloc(sizeof(USER_MODALS_INFO_3_), true);
         if (!m) return ERROR_NOT_ENOUGH_MEMORY;
-        m->usrmod3_lockout_duration           = st.modal_lockout_duration;
-        m->usrmod3_lockout_observation_window = st.modal_lockout_observation_window;
-        m->usrmod3_lockout_threshold          = st.modal_lockout_threshold;
+        m->usrmod3_lockout_duration           = dur;
+        m->usrmod3_lockout_observation_window = obs;
+        m->usrmod3_lockout_threshold          = thresh;
         *bufptr = (BYTE *)m;
         return NERR_Success_;
     }

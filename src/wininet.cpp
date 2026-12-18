@@ -7571,19 +7571,22 @@ DWORD uc2_build_entry_info(const CacheEntry &e, UrlCacheEntryInfo_ *out)
             out->hdr_size = (DWORD)cb;
         }
     }
+    std::vector<BYTE> extra;
     pthread_mutex_lock(&g_uc2_mu);
     if (g_uc2_blobs) {
         auto bit = g_uc2_blobs->find(e.url);
-        if (bit != g_uc2_blobs->end() && !bit->second.empty()) {
-            BYTE *p = (BYTE *)tt_local_alloc(bit->second.size(), false);
-            if (p) {
-                memcpy(p, bit->second.data(), bit->second.size());
-                out->extra_data = p;
-                out->extra_size = (DWORD)bit->second.size();
-            }
-        }
+        if (bit != g_uc2_blobs->end() && !bit->second.empty())
+            extra = bit->second;
     }
     pthread_mutex_unlock(&g_uc2_mu);
+    if (!extra.empty()) {
+        BYTE *p = (BYTE *)tt_local_alloc(extra.size(), false);
+        if (p) {
+            memcpy(p, extra.data(), extra.size());
+            out->extra_data = p;
+            out->extra_size = (DWORD)extra.size();
+        }
+    }
     return 0;
 }
 void uc2_local_free(void *p)

@@ -6046,7 +6046,7 @@ public:
     }
     HRESULT on_stop() override
     {
-        while (stopping_) pthread_cond_wait(&cond_, &lock_);   /* a concurrent Stop() owns the join */
+        while (stopping_) cond_wait();   /* a concurrent Stop() owns the join */
         if (state_ == State_Stopped) return S_OK;
         for (auto *op : outs_) if (op->alloc_) op->alloc_->Decommit();   /* a Pause() may have recommitted while we waited */
         stopping_ = true;
@@ -6587,24 +6587,26 @@ public:
             if (!apRegFilter || !tt::checked_mul((size_t)cFilters, sizeof(REGFILTER_ *), &bytes) || !tt_mem_writable(apRegFilter, bytes))
                 return E_POINTER;
         }
-        pthread_mutex_lock(&lock_);
-        size_t start_pos = pos_;
+        size_t start_pos = 0, want = 0;
+        {
+            tt::ScopedLock l(lock_);
+            start_pos = pos_;
+            size_t avail = pos_ < items_.size() ? items_.size() - pos_ : 0;
+            want = (size_t)cFilters < avail ? (size_t)cFilters : avail;
+            pos_ += want;
+        }
         ULONG got = 0;
-        while (got < cFilters && pos_ < items_.size()) {
-            const FilterRegEntry &e = items_[pos_++];
+        for (size_t idx = 0; idx < want; ++idx) {
+            const FilterRegEntry &e = items_[start_pos + idx];
             size_t name_bytes = 0, total = 0;
-            if (!tt::checked_mul(e.name.size() + 1, sizeof(WCHAR), &name_bytes) ||
-                !tt::checked_add(sizeof(REGFILTER_), name_bytes, &total)) {
-                for (ULONG k = 0; k < got; ++k) { tt_heap_free(apRegFilter[k]); apRegFilter[k] = nullptr; }
-                pos_ = start_pos;
-                pthread_mutex_unlock(&lock_);
-                return E_OUTOFMEMORY;
-            }
-            BYTE *buf = (BYTE *)tt_heap_alloc(total, true);
+            BYTE *buf = nullptr;
+            if (tt::checked_mul(e.name.size() + 1, sizeof(WCHAR), &name_bytes) &&
+                tt::checked_add(sizeof(REGFILTER_), name_bytes, &total))
+                buf = (BYTE *)tt_heap_alloc(total, true);
             if (!buf) {
                 for (ULONG k = 0; k < got; ++k) { tt_heap_free(apRegFilter[k]); apRegFilter[k] = nullptr; }
-                pos_ = start_pos;
-                pthread_mutex_unlock(&lock_);
+                tt::ScopedLock l(lock_);
+                if (pos_ == start_pos + want) pos_ = start_pos;
                 return E_OUTOFMEMORY;
             }
             REGFILTER_ *rf = (REGFILTER_ *)buf;
@@ -6614,7 +6616,6 @@ public:
             rf->Name[e.name.size()] = 0;
             apRegFilter[got++] = rf;
         }
-        pthread_mutex_unlock(&lock_);
         if (pcFetched) *pcFetched = got;
         return got == cFilters ? S_OK : S_FALSE;
     }
@@ -11443,7 +11444,7 @@ public:
         }
         {
             tt::ScopedLock l(lock_);
-            if (--snap_inflight_ == 0) pthread_cond_broadcast(&cond_);
+            if (--snap_inflight_ == 0) cond_broadcast();
         }
         if (out_count) *out_count = nout;
         return res;
@@ -11467,7 +11468,7 @@ public:
             if (state_ == State_Paused) return S_OK;
             if (state_ != State_Stopped) {
                 state_ = State_Paused;
-                pthread_cond_broadcast(&cond_);
+                cond_broadcast();
                 return S_OK;
             }
         }
@@ -11497,7 +11498,7 @@ public:
             stopping_ = false;
             flushing_ = false;
             eos_ = false;
-            pthread_cond_broadcast(&cond_);
+            cond_broadcast();
         }
         release_snaps(outs);
         return S_OK;
@@ -11535,7 +11536,7 @@ public:
             tt::ScopedLock l(lock_);
             state_ = State_Stopped;
             stopping_ = false;
-            pthread_cond_broadcast(&cond_);
+            cond_broadcast();
         }
         return S_OK;
     }
@@ -11562,7 +11563,7 @@ public:
             tt::ScopedLock l(lock_);
             start_ = start;
             state_ = State_Running;
-            pthread_cond_broadcast(&cond_);
+            cond_broadcast();
         }
         return S_OK;
     }
@@ -12001,7 +12002,7 @@ public:
         /* Wait for any snap_outputs() that observed the old pointers to finish AddRef()
          * before ds::OutputPin::Disconnect() releases them outside lock_. */
         while (wrapper_->snap_inflight_ > 0)
-            pthread_cond_wait(&wrapper_->cond_, &wrapper_->lock_);
+            wrapper_->cond_wait();
     }
     HRESULT WINAPI Disconnect() override
     {

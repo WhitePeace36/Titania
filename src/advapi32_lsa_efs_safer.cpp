@@ -1198,17 +1198,21 @@ static WINAPI LONG tt_LsaQueryDomainInformationPolicy(HANDLE pol, int info_class
     LONG st = lsa_check_policy_ext(pol, LSA_POL_VIEW_LOCAL_INFO_);
     if (st) return st;
 
-    tt::ScopedLock lk(g_lsa3_lock);
     if (info_class == 2 /* PolicyDomainEfsInformation */) {
-        if (!g_domain_policy.has_efs) return ST_OBJECT_NAME_NOT_FOUND_;
-        size_t total = align8(sizeof(POLICY_DOMAIN_EFS_INFO_)) + g_domain_policy.efs_blob.size();
+        std::vector<BYTE> efs_blob;
+        {
+            tt::ScopedLock lk(g_lsa3_lock);
+            if (!g_domain_policy.has_efs) return ST_OBJECT_NAME_NOT_FOUND_;
+            efs_blob = g_domain_policy.efs_blob;
+        }
+        size_t total = align8(sizeof(POLICY_DOMAIN_EFS_INFO_)) + efs_blob.size();
         BYTE *blk = (BYTE *)tt_heap_alloc(total, true);
         if (!blk) return ST_NO_MEMORY_;
         auto *info = (POLICY_DOMAIN_EFS_INFO_ *)blk;
-        info->InfoLength = (ULONG)g_domain_policy.efs_blob.size();
+        info->InfoLength = (ULONG)efs_blob.size();
         if (info->InfoLength > 0) {
             BYTE *dst = blk + align8(sizeof(POLICY_DOMAIN_EFS_INFO_));
-            memcpy(dst, g_domain_policy.efs_blob.data(), info->InfoLength);
+            memcpy(dst, efs_blob.data(), info->InfoLength);
             info->EfsBlob = dst;
         } else {
             info->EfsBlob = nullptr;
@@ -1217,9 +1221,14 @@ static WINAPI LONG tt_LsaQueryDomainInformationPolicy(HANDLE pol, int info_class
         return ST_SUCCESS_;
     }
     if (info_class == 3 /* PolicyDomainKerberosTicketInformation */) {
+        POLICY_DOMAIN_KERB_INFO_ kerb{};
+        {
+            tt::ScopedLock lk(g_lsa3_lock);
+            kerb = g_domain_policy.kerb;
+        }
         auto *k = (POLICY_DOMAIN_KERB_INFO_ *)tt_heap_alloc(sizeof(POLICY_DOMAIN_KERB_INFO_), true);
         if (!k) return ST_NO_MEMORY_;
-        *k = g_domain_policy.kerb;
+        *k = kerb;
         *buf_out = k;
         return ST_SUCCESS_;
     }
@@ -1469,24 +1478,28 @@ static WINAPI LONG tt_LsaGetAppliedCAPIDs(LSA_US_ *system, void ***cap_ids_out, 
         if (!read_lsa_us(system, sys, true, &st)) return st;
     }
 
-    tt::ScopedLock lk(g_lsa3_lock);
-    if (g_applied_caps.empty()) return ST_SUCCESS_;
+    std::vector<cap_entry> snap;
+    {
+        tt::ScopedLock lk(g_lsa3_lock);
+        if (g_applied_caps.empty()) return ST_SUCCESS_;
+        snap = g_applied_caps;
+    }
 
-    size_t arr_sz = align8(g_applied_caps.size() * sizeof(void *));
+    size_t arr_sz = align8(snap.size() * sizeof(void *));
     size_t sid_sz = 0;
-    for (const auto &c : g_applied_caps) sid_sz += align8(c.cap_id_len);
+    for (const auto &c : snap) sid_sz += align8(c.cap_id_len);
     BYTE *blk = (BYTE *)tt_heap_alloc(arr_sz + sid_sz, true);
     if (!blk) return ST_NO_MEMORY_;
 
     void **arr = (void **)blk;
     BYTE *sp = blk + arr_sz;
-    for (size_t i = 0; i < g_applied_caps.size(); i++) {
-        memcpy(sp, g_applied_caps[i].cap_id.b, g_applied_caps[i].cap_id_len);
+    for (size_t i = 0; i < snap.size(); i++) {
+        memcpy(sp, snap[i].cap_id.b, snap[i].cap_id_len);
         arr[i] = sp;
-        sp += align8(g_applied_caps[i].cap_id_len);
+        sp += align8(snap[i].cap_id_len);
     }
     *cap_ids_out = arr;
-    *count_out = (ULONG)g_applied_caps.size();
+    *count_out = (ULONG)snap.size();
     return ST_SUCCESS_;
 }
 

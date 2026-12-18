@@ -3246,21 +3246,23 @@ public:
         size_t start_pos = pos_;
         size_t rem = items_.size() - pos_;
         size_t take = (size_t)celt < rem ? (size_t)celt : rem;
+        pos_ += take;
+        pthread_mutex_unlock(&lock_);
+
         std::vector<WCHAR *> tmp;
         tmp.reserve(take);
         for (size_t i = 0; i < take; i++) {
-            const auto &s = items_[pos_ + i];
+            const auto &s = items_[start_pos + i];
             WCHAR *p = tt_co_wcsdup((const WCHAR *)s.c_str());
             if (!p) {
-                pos_ = start_pos;
-                pthread_mutex_unlock(&lock_);
                 for (WCHAR *q : tmp) tt_heap_free(q);
+                pthread_mutex_lock(&lock_);
+                if (pos_ == start_pos + take) pos_ = start_pos;
+                pthread_mutex_unlock(&lock_);
                 return E_OUTOFMEMORY_;
             }
             tmp.push_back(p);
         }
-        pos_ += take;
-        pthread_mutex_unlock(&lock_);
 
         if (!tmp.empty()) memcpy(rgelt, tmp.data(), tmp.size() * sizeof(WCHAR *));
         ULONG n = (ULONG)tmp.size();

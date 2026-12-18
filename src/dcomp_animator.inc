@@ -192,8 +192,10 @@ WINAPI DWORD animator_main(void *)
         for (Due &d : due) {
             animator_show(d.t, d.dev, st.next, period);
             rel(d.dev);
-            Lock l;
-            d.t->drop();
+            Scene old_scene;
+            Target *del = NULL;
+            { Lock l; del = d.t->drop(&old_scene); }
+            delete del;
         }
         due.clear();
         int mon = clock_monitor();

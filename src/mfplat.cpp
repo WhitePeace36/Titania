@@ -1010,7 +1010,6 @@ static WINAPI HRESULT tt_MFCreateWaveFormatExFromMFMediaType(IMFMediaType_ *type
 
 const void *WINAPI MediaType::GetFormat()
 {
-    tt::ScopedLock l(lock_);
     GUID major;
     void *f = nullptr;
     UINT size = 0;
@@ -1018,12 +1017,19 @@ const void *WINAPI MediaType::GetFormat()
     if (major == MFMediaType_Video) tt_mf_video_format(this, &f, &size);
     else if (major == MFMediaType_Audio) tt_MFCreateWaveFormatExFromMFMediaType(this, (WAVEFORMATEX_ **)&f, &size, 0);
     if (!f) return nullptr;
-    if (!formats_.empty() && formats_.back().second == size && !memcmp(formats_.back().first, f, size)) {
-        tt_heap_free(f);
-        return formats_.back().first;
+    const void *res = f;
+    void *drop = nullptr;
+    {
+        tt::ScopedLock l(lock_);
+        if (!formats_.empty() && formats_.back().second == size && !memcmp(formats_.back().first, f, size)) {
+            res = formats_.back().first;
+            drop = f;
+        } else {
+            formats_.emplace_back(f, size);
+        }
     }
-    formats_.emplace_back(f, size);
-    return f;
+    if (drop) tt_heap_free(drop);
+    return res;
 }
 
 /* ================================================================== MFT registration */

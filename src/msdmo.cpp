@@ -350,12 +350,18 @@ public:
         if (pcItemsFetched) *pcItemsFetched = 0;
         if (cItemsToFetch == 0) return S_OK;
 
-        tt::ScopedLock lock(mu_);
-        size_t avail = pos_ < items_.size() ? (items_.size() - pos_) : 0;
-        DWORD to_copy = (DWORD)std::min<size_t>(avail, (size_t)cItemsToFetch);
+        size_t start_pos = 0;
+        DWORD to_copy = 0;
+        {
+            tt::ScopedLock lock(mu_);
+            start_pos = pos_;
+            size_t avail = pos_ < items_.size() ? (items_.size() - pos_) : 0;
+            to_copy = (DWORD)std::min<size_t>(avail, (size_t)cItemsToFetch);
+            pos_ += to_copy;
+        }
 
         for (DWORD i = 0; i < to_copy; i++) {
-            const DmoEntry &e = items_[pos_ + i];
+            const DmoEntry &e = items_[start_pos + i];
             pCLSID[i] = e.clsid;
             if (Names) {
                 if (e.has_name) {
@@ -367,6 +373,8 @@ public:
                                 Names[j] = nullptr;
                             }
                         }
+                        tt::ScopedLock lock(mu_);
+                        if (pos_ == start_pos + to_copy) pos_ = start_pos;
                         return E_OUTOFMEMORY;
                     }
                     Names[i] = copy;
@@ -376,7 +384,6 @@ public:
             }
         }
 
-        pos_ += to_copy;
         if (pcItemsFetched) *pcItemsFetched = to_copy;
         return to_copy == cItemsToFetch ? S_OK : S_FALSE;
     }
