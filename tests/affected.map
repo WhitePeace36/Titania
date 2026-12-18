@@ -4231,3 +4231,10 @@ src/urlmon.cpp            ^wave_1218_w23_s105_ui_sat\b
 # wave_1216: P3 no-builtin Batch 2 (slbcsp, sccbase, gpkcsp, netcfgx, pwrshplugin, wuaueng, dxtrans, wlanui, dsquery, sas, wpc)
 tests/wave_1216_p3_nobuiltin_b.c ^wave_1216_p3_nobuiltin_b\b
 src/p3_nobuiltin_b.cpp    ^(wave_1216_p3_nobuiltin_b|export_parity)\b
+
+
+# wave_1215: P3 no-builtin DLL batch 1 (wdscore, regapi, feclient, drmclien, odbcbcp)
+tests/wave_1215_p3_nobuiltin_a.c ^wave_1215_p3_nobuiltin_a\b
+src/p3_nobuiltin_a.cpp    ^(wave_1215_p3_nobuiltin_a|export_parity|builtin)\b
+src/loader_builtin.cpp    ^wave_1215_p3_nobuiltin_a\b
+src/builtin_programs.cpp  ^wave_1215_p3_nobuiltin_a\b

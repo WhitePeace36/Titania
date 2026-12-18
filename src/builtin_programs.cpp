@@ -169,6 +169,7 @@ bool is_kernel_stub_file(const char *file)
 const char *const image_dlls[] = {
     "ntdll", "kernel32", "kernelbase", "advapi32", "sechost", "powrprof", "version", "psapi", "devobj", "userenv", "profapi", "pdh", "loadperf", "cfgmgr32", "netapi32", "dsrole", "netutils", "wkscli", "srvcli", "logoncli", "samcli",
     "winsta", "vssapi", "tbs", "virtdisk", "cldapi", "vdmdbg", "srclient", "wofutil", "resutils", "utildll", "atl", "atlthunk",
+    "wdscore", "regapi", "feclient", "drmclien", "odbcbcp",
     "mpr", "dnsapi", "wldap32", "wtsapi32", "ntmarta", "bcrypt", "bcryptprimitives", "ncrypt", "crypt32", "cryptsp", "cryptbase", "secur32", "credui", "cryptui", "cryptnet", "softpub", "cryptdlg", "cryptxml", "msasn1", "mssign32", "mssip32",
     "dhcpcsvc", "dhcpcsvc6", "dxva2", "esent", "wevtapi", "wmi", "tdh", "fltlib", "sspicli", "security", "schannel", "ktmw32", "mscms", "wintrust", "winscard",
     "authz", "ntdsapi", "davclnt", "scardsvr", "scarddlg", "dhcpsapi", "kerberos", "msv1_0", "samlib", "winbio",

@@ -76,6 +76,7 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "powrprof", "powrprof" }, { "version", "version" }, { "psapi", "psapi" }, { "devobj", "devobj" },
     { "userenv", "userenv" }, { "profapi", "profapi" }, { "pdh", "pdh" }, { "loadperf", "loadperf" }, { "wmi", "wmi" }, { "tdh", "tdh" }, { "fltlib", "fltlib" }, { "cfgmgr32", "cfgmgr32" }, { "netapi32", "netapi32" },
     { "winsta", "winsta" }, { "vssapi", "vssapi" }, { "tbs", "tbs" }, { "virtdisk", "virtdisk" }, { "cldapi", "cldapi" }, { "vdmdbg", "vdmdbg" }, { "srclient", "srclient" }, { "wofutil", "wofutil" }, { "resutils", "resutils" }, { "utildll", "utildll" },
+    { "wdscore", "wdscore" }, { "regapi", "regapi" }, { "feclient", "feclient" }, { "drmclien", "drmclien" }, { "odbcbcp", "odbcbcp" },
     { "atl", "atl" }, { "atlthunk", "atlthunk" },
     { "dsrole", "kernel32" }, { "netutils", "netutils" }, { "wkscli", "wkscli" }, { "srvcli", "srvcli" }, { "logoncli", "logoncli" }, { "samcli", "samcli" },
     { "mpr", "mpr" }, { "dnsapi", "dnsapi" }, { "wldap32", "wldap32" }, { "wtsapi32", "kernel32" }, { "ntmarta", "ntmarta" },
