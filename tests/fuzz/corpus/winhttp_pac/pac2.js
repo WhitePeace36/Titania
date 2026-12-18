@@ -1,0 +1,1 @@
+function FindProxyForURL(u, h) { var p = "PROXY "; if (dnsDomainIs(h, ".com") && !isPlainHostName(h)) return p + "[::1]:3128"; return "SOCKS5 10.0.0.1:1080"; }

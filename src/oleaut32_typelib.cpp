@@ -912,7 +912,7 @@ void TypeInfoImpl::build_disp()
         chain.push_back(o);
         HREFTYPE h;
         ITypeInfo *b = nullptr;
-        if (!o->t->impls.empty() && o->GetRefTypeOfImplType(0, &h) >= 0 && o->GetRefTypeInfo(h, &b) >= 0) cur = b;
+        if (!o->t->impls.empty() && o->GetRefTypeOfImplType(0, &h) >= 0 && o->lib->ref_info(h, &b, 0) >= 0) cur = b;
     }
     if (cur) cur->Release();
     {

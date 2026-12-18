@@ -1,0 +1,1 @@
+(&(objectClass=*)(|(cn=a*b)(!(uid>=100))(mail:=\61)))

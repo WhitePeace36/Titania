@@ -1,0 +1,14 @@
+MIME-Version: 1.0
+Content-Type: multipart/related; boundary="b1"; start="<root>"; type="application/xop+xml"
+
+--b1
+Content-ID: <root>
+Content-Type: application/xop+xml
+
+<r><xop:Include xmlns:xop="http://www.w3.org/2004/08/xop/include" href="cid:bin1"/></r>
+--b1
+Content-ID: <bin1>
+Content-Transfer-Encoding: binary
+
+HELLO_BIN
+--b1--

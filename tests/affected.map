@@ -3426,3 +3426,8 @@ src/treeview.cpp          ^(comctl32|comctl32_conf_602|wave_1130_msvc_struct_lay
 src/listview.cpp          ^(comctl32|comctl32_conf_602|wave_1130_msvc_struct_layout_parity)\b
 src/user32_display.cpp    ^(display|dpi|wave_1130_msvc_struct_layout_parity)\b
 src/user32_shell_legacy_ext.cpp ^(user32_shell_legacy_564|wave_1130_msvc_struct_layout_parity)\b
+# wave_1131: Pass #3 libFuzzer parser expansion + ASan/UBSan bug fixes
+tests/wave_1131_fuzz_parser_fixes.c ^wave_1131_fuzz_parser_fixes\b
+src/oleaut32_typelib.cpp  ^(typelib|oleaut32|wave_1131_fuzz_parser_fixes)\b
+src/mfplat.cpp            ^(mfplat|mfsession|wave_1131_fuzz_parser_fixes)\b
+src/mfformat.cpp          ^(mfplat|mfsession|wave_1131_fuzz_parser_fixes)\b

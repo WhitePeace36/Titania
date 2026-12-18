@@ -272,8 +272,8 @@ static WINAPI HRESULT tt_MFGetStrideForBitmapInfoHeader(DWORD code, DWORD width,
     if (!stride) return E_POINTER;
     const VideoFormat *f = find_code(code);
     if (!f) { *stride = 0; return MF_E_INVALIDMEDIATYPE; }
-    *stride = (LONG)stride_for(f, width);
-    if (f->bottom_up) *stride = -*stride;
+    UINT s = stride_for(f, width);
+    *stride = f->bottom_up ? (LONG)(0u - s) : (LONG)s;
     return S_OK;
 }
 
@@ -804,7 +804,7 @@ static HRESULT init_from_vih2(IMFMediaType_ *t, const VIDEOINFOHEADER2_ *v, cons
     if (v->bmi.biWidth || height) s.u64(MF_MT_FRAME_SIZE, (DWORD)v->bmi.biWidth, height);
     LONG stride = 0;
     if (tt_MFGetStrideForBitmapInfoHeader(sub->d1, (DWORD)v->bmi.biWidth, &stride) >= 0) {
-        if (v->bmi.biHeight < 0) stride = -stride;   /* top-down DIB */
+        if (v->bmi.biHeight < 0) stride = (LONG)(0u - (DWORD)stride);   /* top-down DIB */
         if (stride) {
             s.u32(MF_MT_DEFAULT_STRIDE, (UINT)stride);
             uint64_t sample = (uint64_t)(stride < 0 ? 0u - (DWORD)stride : (DWORD)stride) * height;
@@ -817,7 +817,8 @@ static HRESULT init_from_vih2(IMFMediaType_ *t, const VIDEOINFOHEADER2_ *v, cons
     if (v->src.left || v->src.top || v->src.right || v->src.bottom) {
         MFVideoArea_ a = {};
         a.x = (SHORT)v->src.left; a.y = (SHORT)v->src.top;
-        a.cx = v->src.right - v->src.left; a.cy = v->src.bottom - v->src.top;
+        a.cx = (LONG)((DWORD)v->src.right - (DWORD)v->src.left);
+        a.cy = (LONG)((DWORD)v->src.bottom - (DWORD)v->src.top);
         s.u32(MF_MT_PAN_SCAN_ENABLED, 1);
         s.blob(MF_MT_PAN_SCAN_APERTURE, &a, sizeof a);
         s.blob(MF_MT_MINIMUM_DISPLAY_APERTURE, &a, sizeof a);

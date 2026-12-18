@@ -66,6 +66,7 @@ WEAK char *tt_prefix = (char *)"/nonexistent-fuzz-prefix";
 WEAK void *tt_heap_alloc(size_t n, bool zero) { return zero ? calloc(1, n ? n : 1) : malloc(n ? n : 1); }
 WEAK void *tt_heap_realloc(void *p, size_t n, bool) { return realloc(p, n ? n : 1); }
 WEAK void tt_heap_free(void *p) { free(p); }
+WEAK size_t tt_heap_size(const void *) { return 0; }
 WEAK void *tt_local_alloc(size_t n, bool zero) { return tt_heap_alloc(n, zero); }
 WEAK bool tt_mem_readable(const void *p, size_t) { return p != nullptr; }
 WEAK bool tt_mem_writable(void *p, size_t) { return p != nullptr; }

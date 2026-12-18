@@ -995,7 +995,7 @@ static WINAPI HRESULT tt_MFCreateWaveFormatExFromMFMediaType(IMFMediaType_ *type
         WAVEFORMATEXTENSIBLE_ *x = (WAVEFORMATEXTENSIBLE_ *)w;
         w->wFormatTag = 0xFFFE; w->cbSize = sizeof(WAVEFORMATEXTENSIBLE_) - sizeof(WAVEFORMATEX_);
         x->wValidBitsPerSample = (WORD)(has_valid ? valid : bits);
-        if (!mask) mask = ch == 1 ? 0x4 : ch == 2 ? 0x3 : ch == 6 ? 0x3F : ch == 8 ? 0x63F : (1u << ch) - 1;
+        if (!mask) mask = ch == 1 ? 0x4 : ch == 2 ? 0x3 : ch == 6 ? 0x3F : ch == 8 ? 0x63F : (ch >= 32 ? 0xFFFFFFFFu : (1u << ch) - 1);
         x->dwChannelMask = mask;
         memcpy((BYTE *)w + offsetof(WAVEFORMATEXTENSIBLE_, SubFormat), &sub, sizeof sub);
     } else {

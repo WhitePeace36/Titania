@@ -4,7 +4,7 @@
 #   tests/fuzz/run_fuzz.sh [SECONDS] [NAME...]   fuzzes (nice, CPUs 0-3) with the committed seeds
 FUZZ_BUILD := build-fuzz
 FUZZ_CXX   ?= clang++
-FUZZERS    := cab lzx msi_db msi_sql inf rtf lnk asn1 cmsg authenticode wic metafile registry pe zip dotnet usrmarshal security_sd dnsapi cursoricon version
+FUZZERS    := cab lzx msi_db msi_sql inf rtf lnk asn1 cmsg authenticode wic metafile registry pe zip dotnet usrmarshal security_sd dnsapi cursoricon version xml ws_xml http_url winhttp_pac wldap_ber cfb_esent typelib mscms_icc avi_mf asf
 FUZZ_PKGS  := libcrypto libpng zlib freetype2 fontconfig pixman-1 icu-uc libxml-2.0 wayland-client xkbcommon
 # -fno-sanitize=alignment: x86 loads need no alignment and the parsers read packed structures in place;
 # nonnull-attribute: memcpy(dst, NULL, 0) and the like (an empty vector's data()) are harmless (defined in C2y)
@@ -33,6 +33,16 @@ FUZZ_OBJS_security_sd  := security security_sd security_aclapi security_access
 FUZZ_OBJS_dnsapi       :=
 FUZZ_OBJS_cursoricon   :=
 FUZZ_OBJS_version      :=
+FUZZ_OBJS_xml          :=
+FUZZ_OBJS_ws_xml       := webservices
+FUZZ_OBJS_http_url     := http
+FUZZ_OBJS_winhttp_pac  := http wininet
+FUZZ_OBJS_wldap_ber    :=
+FUZZ_OBJS_cfb_esent    := cfb
+FUZZ_OBJS_typelib      := oleaut32 oleaut32_hash
+FUZZ_OBJS_mscms_icc    :=
+FUZZ_OBJS_avi_mf       :=
+FUZZ_OBJS_asf          := mfplat mfformat
 # the loader references most of the runtime from code the harness never reaches (process start, Proton,
 # anti-cheat, redistributables): left unresolved, a call there would jump to 0 and show as a crash
 FUZZ_LDFLAGS_pe          := -Wl,--unresolved-symbols=ignore-all
@@ -43,6 +53,16 @@ FUZZ_LDFLAGS_security_sd := -Wl,--unresolved-symbols=ignore-all
 FUZZ_LDFLAGS_dnsapi      :=
 FUZZ_LDFLAGS_cursoricon  :=
 FUZZ_LDFLAGS_version     := -Wl,--unresolved-symbols=ignore-all
+FUZZ_LDFLAGS_xml         := -Wl,--unresolved-symbols=ignore-all
+FUZZ_LDFLAGS_ws_xml      := -Wl,--unresolved-symbols=ignore-all
+FUZZ_LDFLAGS_http_url    := -Wl,--unresolved-symbols=ignore-all
+FUZZ_LDFLAGS_winhttp_pac := -Wl,--unresolved-symbols=ignore-all
+FUZZ_LDFLAGS_wldap_ber   := -Wl,--unresolved-symbols=ignore-all
+FUZZ_LDFLAGS_cfb_esent   := -Wl,--unresolved-symbols=ignore-all
+FUZZ_LDFLAGS_typelib     := -Wl,--unresolved-symbols=ignore-all
+FUZZ_LDFLAGS_mscms_icc   := -Wl,--unresolved-symbols=ignore-all
+FUZZ_LDFLAGS_avi_mf      := -Wl,--unresolved-symbols=ignore-all
+FUZZ_LDFLAGS_asf         := -Wl,--unresolved-symbols=ignore-all
 # safe_util: tt_safe_strnlen and the other helpers of include/titania.h's inlines, in every harness
 fuzz_objs = $(patsubst %,$(FUZZ_BUILD)/obj/%.o,$(FUZZ_OBJS_$(1)) safe_util)
 
