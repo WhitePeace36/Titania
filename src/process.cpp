@@ -882,11 +882,13 @@ static void thread_bind(tt_thread *t)
         void *lo; size_t sz;
         pthread_attr_getstack(&a, &lo, &sz);
         pthread_attr_destroy(&a);
-        t->stack_limit = (uint8_t *)lo + 0x10000;   /* stay above the guard area */
-        t->stack_base = (uint8_t *)lo + sz;
-        *(void **)(t->teb + TEB_StackBase) = t->stack_base;
-        *(void **)(t->teb + TEB_StackLimit) = t->stack_limit;
+        void *sl = (uint8_t *)lo + 0x10000;   /* stay above the guard area */
+        void *sb = (uint8_t *)lo + sz;
+        *(void **)(t->teb + TEB_StackBase) = sb;
+        *(void **)(t->teb + TEB_StackLimit) = sl;
         *(void **)(t->teb + TEB_DeallocationStack) = lo;
+        __atomic_store_n(&t->stack_limit, sl, __ATOMIC_RELEASE);
+        __atomic_store_n(&t->stack_base, sb, __ATOMIC_RELEASE);
         { extern void tt_stack_guard_arm(tt_thread *t, void *lo, size_t size); tt_stack_guard_arm(t, lo, sz); }   /* STATUS_STACK_OVERFLOW at the end */
     }
 }
@@ -1398,7 +1400,10 @@ static void *thread_trampoline(void *p)
              * fiber; cleanup already ran on the scratch stack and DeleteFiber/borrower exit has released S1. */
             free(ef.off_stack_buf);
             ef.off_stack_buf = nullptr;
-            if (orig_stack_base) { t->stack_base = orig_stack_base; t->stack_limit = orig_stack_limit; }
+            if (orig_stack_base) {
+                __atomic_store_n(&t->stack_limit, orig_stack_limit, __ATOMIC_RELEASE);
+                __atomic_store_n(&t->stack_base, orig_stack_base, __ATOMIC_RELEASE);
+            }
             tt_stack_guard_disarm(t);
             reap_threads(t);
             return NULL;
@@ -1431,7 +1436,10 @@ static void *thread_trampoline(void *p)
         thread_list_remove(t);
         sigset_t m; sigemptyset(&m); sigaddset(&m, SIG_SUSPEND);
         pthread_sigmask(SIG_BLOCK, &m, NULL);
-        if (orig_stack_base) { t->stack_base = orig_stack_base; t->stack_limit = orig_stack_limit; }
+        if (orig_stack_base) {
+            __atomic_store_n(&t->stack_limit, orig_stack_limit, __ATOMIC_RELEASE);
+            __atomic_store_n(&t->stack_base, orig_stack_base, __ATOMIC_RELEASE);
+        }
         tt_stack_guard_disarm(t);
         tt_thread_finished(t);
         reap_threads(t);
@@ -1459,7 +1467,10 @@ static void *thread_trampoline(void *p)
      * the list removal: ExitProcess suspends the listed threads while it holds the list lock.) */
     sigset_t m; sigemptyset(&m); sigaddset(&m, SIG_SUSPEND);
     pthread_sigmask(SIG_BLOCK, &m, NULL);
-    if (orig_stack_base) { t->stack_base = orig_stack_base; t->stack_limit = orig_stack_limit; }
+    if (orig_stack_base) {
+        __atomic_store_n(&t->stack_limit, orig_stack_limit, __ATOMIC_RELEASE);
+        __atomic_store_n(&t->stack_base, orig_stack_base, __ATOMIC_RELEASE);
+    }
     tt_stack_guard_disarm(t);   /* glibc gives this stack to the next thread: without the zone at its end (kernel32.cpp) */
     tt_loader_unlock_for_thread_exit();
     tt_thread_finished(t);
@@ -1614,6 +1625,7 @@ HANDLE tt_thread_create_internal(SIZE_T stack, DWORD (WINAPI *start)(void *), vo
     size_t want = (flags & 0x10000 /* STACK_SIZE_PARAM_IS_A_RESERVATION */) ? stack : (stack > image ? stack : image);
     size_t ss = want > floor ? want : floor;
     int fail_ms = __builtin_expect(create_fail_ms, 0) ? __atomic_exchange_n(&create_fail_ms, 0, __ATOMIC_ACQ_REL) : 0;
+    pthread_t cth;
     int r = 0;
 #ifndef __x86_64__
     if (tt_max_app_address() < 0xFFFEFFFFu) {
@@ -1633,14 +1645,14 @@ HANDLE tt_thread_create_internal(SIZE_T stack, DWORD (WINAPI *start)(void *), vo
                 t->owned_stack = stk;
                 t->owned_stack_size = total;
                 r = pthread_attr_setstack(&a, (uint8_t *)stk + 0x1000u, ss);
-                if (!r) r = fail_ms ? EAGAIN : pthread_create(&t->pthread, &a, thread_trampoline, t);
+                if (!r) r = fail_ms ? EAGAIN : pthread_create(&cth, &a, thread_trampoline, t);
             }
         }
     } else
 #endif
     {
         pthread_attr_setstacksize(&a, ss);
-        r = fail_ms ? EAGAIN : pthread_create(&t->pthread, &a, thread_trampoline, t);   /* joinable: reap_threads */
+        r = fail_ms ? EAGAIN : pthread_create(&cth, &a, thread_trampoline, t);   /* joinable: reap_threads (thread_bind sets t->pthread) */
     }
     pthread_attr_destroy(&a);
     if (r) {   /* no memory for the stack, or the system's thread limit. Bug: the TEB and the thread object leaked here */
@@ -2482,6 +2494,16 @@ int main(int argc, char **argv)
     prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
     tt_suspend_init();
     peb_init();
+    /* Finalize tt_prefix before tt_spawn_child_init/tt_hbroker_start so shobj ns_dir() never races or sees NULL */
+    {
+        char pbuf[PATH_MAX];
+        const char *p = prefix_path(pbuf, sizeof pbuf);
+        mkdirs(p);
+        char *old = tt_prefix;
+        char *rp = realpath(p, NULL);
+        tt_prefix = rp ? rp : strdup(p);
+        free(old);
+    }
     tt_spawn_child_init();
     { extern void tt_hbroker_start(void); tt_hbroker_start(); }   /* after the inherited handles took their values */
     if (steam_launcher) {
@@ -2565,8 +2587,9 @@ extern "C" int munmap(void *addr, size_t len)
     if (tt_debug) {
         uint8_t *a = (uint8_t *)addr, *e = a + len;
         pthread_mutex_lock(&tt_threads_lock);
-        for (tt_thread *t = tt_threads; t; t = t->next)
-            if (!t->finished && t->teb && t->teb < e && t->teb + TEB_SIZE > a) {
+        for (tt_thread *t = tt_threads; t; t = t->next) {
+            uint8_t *teb = __atomic_load_n(&t->teb, __ATOMIC_ACQUIRE);
+            if (!__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) && teb && teb < e && teb + TEB_SIZE > a) {
                 pthread_mutex_unlock(&tt_threads_lock);
                 void *c0 = __builtin_return_address(0);
                 Dl_info di = {};
@@ -2576,6 +2599,7 @@ extern "C" int munmap(void *addr, size_t len)
                 errno = EINVAL;
                 return -1;
             }
+        }
         pthread_mutex_unlock(&tt_threads_lock);
     }
     return (int)syscall(SYS_munmap, addr, len);

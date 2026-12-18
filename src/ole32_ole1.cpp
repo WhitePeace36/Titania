@@ -568,10 +568,12 @@ struct FileLockBytes final : tt::Com<FileLockBytes, ILockBytes> {
     {
         if (got) *got = 0;
         if (!buf) return STG_E_INVALIDPOINTER_;
-        tt::ScopedLock l(lock);
         DWORD r = 0;
-        if (!seek(off) || !api<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *)>("kernel32", "ReadFile")(file, buf, n, &r, nullptr))
-            return last_error();
+        {
+            tt::ScopedLock l(lock);
+            if (!seek(off) || !api<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *)>("kernel32", "ReadFile")(file, buf, n, &r, nullptr))
+                return last_error();
+        }
         if (got) *got = r;
         return S_OK;
     }
@@ -580,10 +582,12 @@ struct FileLockBytes final : tt::Com<FileLockBytes, ILockBytes> {
         if (put) *put = 0;
         if (!buf) return STG_E_INVALIDPOINTER_;
         if (!n) return S_OK;
-        tt::ScopedLock l(lock);
         DWORD w = 0;
-        if (!seek(off) || !api<BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *)>("kernel32", "WriteFile")(file, buf, n, &w, nullptr))
-            return last_error();
+        {
+            tt::ScopedLock l(lock);
+            if (!seek(off) || !api<BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *)>("kernel32", "WriteFile")(file, buf, n, &w, nullptr))
+                return last_error();
+        }
         if (put) *put = w;
         return S_OK;
     }
@@ -648,21 +652,23 @@ struct FillLockBytes final : IFillLockBytes_, ILockBytes {
     {
         if (written) *written = 0;
         if (!pv && cb) return STG_E_INVALIDPOINTER_;
-        tt::ScopedLock serial(append_lock);
-        uint64_t off, end;
-        {
-            tt::ScopedLock l(lock);
-            if (state != FILLING) return STG_E_TERMINATED_;
-            off = high;
-        }
-        if (__builtin_add_overflow(off, (uint64_t)cb, &end)) return STG_E_MEDIUMFULL_;
         ULONG put = 0;
-        HRESULT hr = cb ? lb->WriteAt(off, pv, cb, &put) : S_OK;
-        if (hr < 0) return hr;
-        if (put > cb) put = cb;   /* a foreign array's count is not trusted */
         {
-            tt::ScopedLock l(lock);
-            high = off + put;
+            tt::ScopedLock serial(append_lock);
+            uint64_t off, end;
+            {
+                tt::ScopedLock l(lock);
+                if (state != FILLING) return STG_E_TERMINATED_;
+                off = high;
+            }
+            if (__builtin_add_overflow(off, (uint64_t)cb, &end)) return STG_E_MEDIUMFULL_;
+            HRESULT hr = cb ? lb->WriteAt(off, pv, cb, &put) : S_OK;
+            if (hr < 0) return hr;
+            if (put > cb) put = cb;   /* a foreign array's count is not trusted */
+            {
+                tt::ScopedLock l(lock);
+                high = off + put;
+            }
         }
         if (written) *written = put;
         return S_OK;

@@ -272,52 +272,61 @@ static WINAPI NTSTATUS tt_NtQueryInformationWorkerFactory(HANDLE h, ULONG info_c
     if (ret_len) memcpy(ret_len, &need, sizeof need);
     if (info_class == 6 && len == 1) {
         /* Windows accepts either BOOLEAN (1) or ULONG (4) for WorkerFactoryPaused */
-        tt::ScopedLock lk(wf->lock);
-        BOOLEAN v = wf->paused ? TRUE : FALSE;
+        BOOLEAN v = FALSE;
+        {
+            tt::ScopedLock lk(wf->lock);
+            v = wf->paused ? TRUE : FALSE;
+        }
         memcpy(buf, &v, 1);
         if (ret_len) { ULONG one = 1; memcpy(ret_len, &one, sizeof one); }
         return ST_OK;
     }
     if (len != need) return ST_INFO_LENGTH_MISMATCH;
 
-    tt::ScopedLock lk(wf->lock);
-    switch (info_class) {
-    case 0: memcpy(buf, &wf->timeout, sizeof wf->timeout); break;
-    case 1: memcpy(buf, &wf->retry_timeout, sizeof wf->retry_timeout); break;
-    case 2: memcpy(buf, &wf->idle_timeout, sizeof wf->idle_timeout); break;
-    case 3: memcpy(buf, &wf->binding_count, sizeof wf->binding_count); break;
-    case 4: memcpy(buf, &wf->thread_min, sizeof wf->thread_min); break;
-    case 5: memcpy(buf, &wf->thread_max, sizeof wf->thread_max); break;
-    case 6: { ULONG v = wf->paused ? 1u : 0u; memcpy(buf, &v, sizeof v); break; }
-    case 7: {
-        WORKER_FACTORY_BASIC_INFORMATION_ bi = {};
-        bi.Timeout = wf->timeout;
-        bi.RetryTimeout = wf->retry_timeout;
-        bi.IdleTimeout = wf->idle_timeout;
-        bi.Paused = wf->paused ? TRUE : FALSE;
-        bi.MayCreate = (!wf->paused && !wf->shutdown) ? TRUE : FALSE;
-        bi.Shutdown = wf->shutdown ? TRUE : FALSE;
-        bi.BindingCount = wf->binding_count;
-        bi.ThreadMinimum = wf->thread_min;
-        bi.ThreadMaximum = wf->thread_max;
-        bi.PendingWorkerCount = wf->pending_workers;
-        bi.WaitingWorkerCount = wf->waiting_workers;
-        bi.TotalWorkerCount = wf->total_workers;
-        bi.ReleaseCount = wf->release_count;
-        bi.InfiniteWaitGoal = wf->infinite_wait_goal;
-        bi.StartRoutine = wf->start_routine;
-        bi.StartParameter = wf->start_parameter;
-        bi.ProcessId = (HANDLE)(uintptr_t)wf->process_id;
-        bi.StackReserve = wf->stack_reserve;
-        bi.StackCommit = wf->stack_commit;
-        bi.LastThreadCreationStatus = wf->last_thread_creation_status;
-        memcpy(buf, &bi, sizeof bi);
-        break;
+    union {
+        int64_t i64;
+        ULONG u32;
+        LONG i32;
+        WORKER_FACTORY_BASIC_INFORMATION_ bi;
+    } out = {};
+    {
+        tt::ScopedLock lk(wf->lock);
+        switch (info_class) {
+        case 0: out.i64 = wf->timeout; break;
+        case 1: out.i64 = wf->retry_timeout; break;
+        case 2: out.i64 = wf->idle_timeout; break;
+        case 3: out.u32 = wf->binding_count; break;
+        case 4: out.u32 = wf->thread_min; break;
+        case 5: out.u32 = wf->thread_max; break;
+        case 6: out.u32 = wf->paused ? 1u : 0u; break;
+        case 7:
+            out.bi.Timeout = wf->timeout;
+            out.bi.RetryTimeout = wf->retry_timeout;
+            out.bi.IdleTimeout = wf->idle_timeout;
+            out.bi.Paused = wf->paused ? TRUE : FALSE;
+            out.bi.MayCreate = (!wf->paused && !wf->shutdown) ? TRUE : FALSE;
+            out.bi.Shutdown = wf->shutdown ? TRUE : FALSE;
+            out.bi.BindingCount = wf->binding_count;
+            out.bi.ThreadMinimum = wf->thread_min;
+            out.bi.ThreadMaximum = wf->thread_max;
+            out.bi.PendingWorkerCount = wf->pending_workers;
+            out.bi.WaitingWorkerCount = wf->waiting_workers;
+            out.bi.TotalWorkerCount = wf->total_workers;
+            out.bi.ReleaseCount = wf->release_count;
+            out.bi.InfiniteWaitGoal = wf->infinite_wait_goal;
+            out.bi.StartRoutine = wf->start_routine;
+            out.bi.StartParameter = wf->start_parameter;
+            out.bi.ProcessId = (HANDLE)(uintptr_t)wf->process_id;
+            out.bi.StackReserve = wf->stack_reserve;
+            out.bi.StackCommit = wf->stack_commit;
+            out.bi.LastThreadCreationStatus = wf->last_thread_creation_status;
+            break;
+        case 11: out.i32 = wf->thread_base_priority; break;
+        case 13: out.u32 = wf->flags; break;
+        case 14: out.u32 = wf->thread_soft_max; break;
+        }
     }
-    case 11: memcpy(buf, &wf->thread_base_priority, sizeof wf->thread_base_priority); break;
-    case 13: memcpy(buf, &wf->flags, sizeof wf->flags); break;
-    case 14: memcpy(buf, &wf->thread_soft_max, sizeof wf->thread_soft_max); break;
-    }
+    memcpy(buf, &out, need);
     return ST_OK;
 }
 
@@ -450,16 +459,21 @@ static WINAPI NTSTATUS tt_NtWaitForWorkViaWorkerFactory(HANDLE h, void *mini_pac
     if (NTSTATUS err = wf_ref(h, WF_WAIT, ref, &wf)) return err;
 
     DWORD wait_ms = INFINITE;
+    bool is_shutdown = false;
     {
         tt::ScopedLock lk(wf->lock);
         if (wf->shutdown) {
-            ULONG z = 0;
-            memcpy(packets_returned, &z, sizeof z);
-            return ST_TIMEOUT;
+            is_shutdown = true;
+        } else {
+            if (wf->has_timeout)
+                wait_ms = tt_nt_timeout_val_ms(wf->timeout);
+            wf->waiting_workers++;
         }
-        if (wf->has_timeout)
-            wait_ms = tt_nt_timeout_val_ms(wf->timeout);
-        wf->waiting_workers++;
+    }
+    if (is_shutdown) {
+        ULONG z = 0;
+        memcpy(packets_returned, &z, sizeof z);
+        return ST_TIMEOUT;
     }
 
     size_t got = 0;

@@ -2179,51 +2179,59 @@ static WINAPI NTSTATUS tt_NtFreeUserPhysicalPages(HANDLE process, ULONG_PTR *num
     std::vector<ULONG_PTR> pfns((size_t)count);
     memcpy(pfns.data(), pfn_array, (size_t)count * sizeof(ULONG_PTR));
 
-    tt::ScopedLock lk(g_awe_lock);
-    auto &p2s = awe_pfn_to_slot();
-    auto &v2p = awe_va_to_pfn();
-    auto &slots = awe_free_slots();
-
-    std::unordered_set<ULONG_PTR> seen;
-    seen.reserve((size_t)count);
-    for (ULONG_PTR pfn : pfns) {
-        if (!p2s.count(pfn) || !seen.insert(pfn).second) {
-            ULONG_PTR z = 0;
-            memcpy(num_pages, &z, sizeof z);
-            return ST_INVALID_PARAMETER;
-        }
-    }
-
-    std::vector<tt_awe_map_op> unmap_ops;
-    for (auto vit = v2p.begin(); vit != v2p.end(); ) {
-        if (seen.count(vit->second)) {
-            unmap_ops.push_back({ (void *)vit->first, 4096u, -1, 0, -1, 0 });
-            vit = v2p.erase(vit);
-        } else {
-            ++vit;
-        }
-    }
-    if (!unmap_ops.empty())
-        (void)tt_vm_awe_remap_locked(nullptr, 0, unmap_ops.data(), unmap_ops.size(), true);
-
     ULONG_PTR freed = 0;
-    static const uint8_t zeros[4096] = {};
-    for (ULONG_PTR pfn : pfns) {
-        auto it = p2s.find(pfn);
-        if (it == p2s.end()) continue;
-        uint64_t slot = it->second;
-        p2s.erase(it);
-        if (g_awe_fd >= 0) {
-            size_t zoff = 0;
-            while (zoff < sizeof(zeros)) {
-                ssize_t w = pwrite(g_awe_fd, zeros + zoff, sizeof(zeros) - zoff, (off_t)(slot * 4096ull + zoff));
-                if (w < 0 && errno == EINTR) continue;
-                if (w <= 0) break;
-                zoff += (size_t)w;
+    bool bad = false;
+    {
+        tt::ScopedLock lk(g_awe_lock);
+        auto &p2s = awe_pfn_to_slot();
+        auto &v2p = awe_va_to_pfn();
+        auto &slots = awe_free_slots();
+
+        std::unordered_set<ULONG_PTR> seen;
+        seen.reserve((size_t)count);
+        for (ULONG_PTR pfn : pfns) {
+            if (!p2s.count(pfn) || !seen.insert(pfn).second) {
+                bad = true;
+                break;
             }
         }
-        slots.push_back(slot);
-        freed++;
+        if (!bad) {
+            std::vector<tt_awe_map_op> unmap_ops;
+            for (auto vit = v2p.begin(); vit != v2p.end(); ) {
+                if (seen.count(vit->second)) {
+                    unmap_ops.push_back({ (void *)vit->first, 4096u, -1, 0, -1, 0 });
+                    vit = v2p.erase(vit);
+                } else {
+                    ++vit;
+                }
+            }
+            if (!unmap_ops.empty())
+                (void)tt_vm_awe_remap_locked(nullptr, 0, unmap_ops.data(), unmap_ops.size(), true);
+
+            static const uint8_t zeros[4096] = {};
+            for (ULONG_PTR pfn : pfns) {
+                auto it = p2s.find(pfn);
+                if (it == p2s.end()) continue;
+                uint64_t slot = it->second;
+                p2s.erase(it);
+                if (g_awe_fd >= 0) {
+                    size_t zoff = 0;
+                    while (zoff < sizeof(zeros)) {
+                        ssize_t w = pwrite(g_awe_fd, zeros + zoff, sizeof(zeros) - zoff, (off_t)(slot * 4096ull + zoff));
+                        if (w < 0 && errno == EINTR) continue;
+                        if (w <= 0) break;
+                        zoff += (size_t)w;
+                    }
+                }
+                slots.push_back(slot);
+                freed++;
+            }
+        }
+    }
+    if (bad) {
+        ULONG_PTR z = 0;
+        memcpy(num_pages, &z, sizeof z);
+        return ST_INVALID_PARAMETER;
     }
     memcpy(num_pages, &freed, sizeof freed);
     return ST_SUCCESS;
@@ -2449,6 +2457,9 @@ static WINAPI NTSTATUS tt_NtCreatePartition(HANDLE parent_h, HANDLE *out_handle,
     if (has_name) {
         bool ci = (poa.oa.Attributes & 0x40u /* OBJ_CASE_INSENSITIVE */) != 0;
         std::u16string key = part_norm_name(obj_name, ci);
+        HANDLE out_h = nullptr;
+        NTSTATUS out_st = ST_SUCCESS;
+        {
         tt::ScopedLock lk(g_part_lock);
         auto &v = named_parts();
         for (auto it = v.begin(); it != v.end(); ) {
@@ -2463,27 +2474,32 @@ static WINAPI NTSTATUS tt_NtCreatePartition(HANDLE parent_h, HANDLE *out_handle,
                 HANDLE h = tt_handle_alloc_access(it->obj, granted);
                 if (!h) { tt_object_release(it->obj); return ST_NO_MEMORY; }
                 if (poa.oa.Attributes & OBJ_INHERIT) tt_handle_set_flags(h, 1, 1);
-                memcpy(out_handle, &h, sizeof h);
-                return ST_OBJECT_NAME_EXISTS;
+                out_h = h;
+                out_st = ST_OBJECT_NAME_EXISTS;
+                break;
             }
             ++it;
         }
-        tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
-        if (!o) return ST_NO_MEMORY;
-        mem_partition_obj *mp = new (std::nothrow) mem_partition_obj();
-        if (!mp) { tt_object_release(o); return ST_NO_MEMORY; }
-        mp->id = g_next_part_id++;
-        mp->name = obj_name;
-        o->u.custom.kind = PART_OBJ_KIND;
-        o->u.custom.data = mp;
-        o->u.custom.destroy = part_destroy;
-        __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL); /* registry ref before handle publication */
-        HANDLE h = tt_handle_alloc_access(o, granted);
-        if (!h) { tt_object_release(o); tt_object_release(o); return ST_NO_MEMORY; }
-        v.push_back({ std::move(obj_name), o });
-        if (poa.oa.Attributes & OBJ_INHERIT) tt_handle_set_flags(h, 1, 1);
-        memcpy(out_handle, &h, sizeof h);
-        return ST_SUCCESS;
+        if (out_st == ST_SUCCESS) {
+            tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+            if (!o) return ST_NO_MEMORY;
+            mem_partition_obj *mp = new (std::nothrow) mem_partition_obj();
+            if (!mp) { tt_object_release(o); return ST_NO_MEMORY; }
+            mp->id = g_next_part_id++;
+            mp->name = obj_name;
+            o->u.custom.kind = PART_OBJ_KIND;
+            o->u.custom.data = mp;
+            o->u.custom.destroy = part_destroy;
+            __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL); /* registry ref before handle publication */
+            HANDLE h = tt_handle_alloc_access(o, granted);
+            if (!h) { tt_object_release(o); tt_object_release(o); return ST_NO_MEMORY; }
+            v.push_back({ std::move(obj_name), o });
+            if (poa.oa.Attributes & OBJ_INHERIT) tt_handle_set_flags(h, 1, 1);
+            out_h = h;
+        }
+        }
+        memcpy(out_handle, &out_h, sizeof out_h);
+        return out_st;
     }
 
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
@@ -2541,25 +2557,32 @@ static WINAPI NTSTATUS tt_NtOpenPartition(HANDLE *out_handle, DWORD desired_acce
     }
 
     std::u16string key = part_norm_name(name, ci);
-    tt::ScopedLock lk(g_part_lock);
-    auto &v = named_parts();
-    for (auto it = v.begin(); it != v.end(); ) {
-        if (__atomic_load_n(&it->obj->handles, __ATOMIC_ACQUIRE) <= 0) {
-            tt_object_release(it->obj);
-            it = v.erase(it);
-            continue;
+    HANDLE out_h = nullptr;
+    bool found = false;
+    {
+        tt::ScopedLock lk(g_part_lock);
+        auto &v = named_parts();
+        for (auto it = v.begin(); it != v.end(); ) {
+            if (__atomic_load_n(&it->obj->handles, __ATOMIC_ACQUIRE) <= 0) {
+                tt_object_release(it->obj);
+                it = v.erase(it);
+                continue;
+            }
+            if (part_norm_name(it->name, ci) == key) {
+                __atomic_add_fetch(&it->obj->refs, 1, __ATOMIC_ACQ_REL);
+                HANDLE h = tt_handle_alloc_access(it->obj, granted);
+                if (!h) { tt_object_release(it->obj); return ST_NO_MEMORY; }
+                if (poa.oa.Attributes & OBJ_INHERIT) tt_handle_set_flags(h, 1, 1);
+                out_h = h;
+                found = true;
+                break;
+            }
+            ++it;
         }
-        if (part_norm_name(it->name, ci) == key) {
-            __atomic_add_fetch(&it->obj->refs, 1, __ATOMIC_ACQ_REL);
-            HANDLE h = tt_handle_alloc_access(it->obj, granted);
-            if (!h) { tt_object_release(it->obj); return ST_NO_MEMORY; }
-            if (poa.oa.Attributes & OBJ_INHERIT) tt_handle_set_flags(h, 1, 1);
-            memcpy(out_handle, &h, sizeof h);
-            return ST_SUCCESS;
-        }
-        ++it;
     }
-    return ST_OBJECT_NAME_NOT_FOUND;
+    if (!found) return ST_OBJECT_NAME_NOT_FOUND;
+    memcpy(out_handle, &out_h, sizeof out_h);
+    return ST_SUCCESS;
 }
 
 static WINAPI NTSTATUS tt_NtManagePartition(HANDLE target_h, HANDLE source_h, ULONG info_class,

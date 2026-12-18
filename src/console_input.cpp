@@ -21,6 +21,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <deque>
+#include <vector>
 #include <mutex>
 #include <string>
 
@@ -378,23 +379,36 @@ void to_ansi(INPUT_RECORD_ *r)
 }
 BOOL read_events(HANDLE h, INPUT_RECORD_ *buf, DWORD n, DWORD *got, bool remove, bool ansi)
 {
-    if (got) *got = 0;
+    if (got) {
+        if (!tt_mem_writable(got, sizeof *got)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        *got = 0;
+    }
     if (!input_handle(h, remove)) return FALSE;
     if (!buf || !got) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!n) return TRUE;
-    tt::ScopedLock l(qlock);
-    if (remove) {   /* ReadConsoleInput waits for an event */
-        bool skip_fd0 = false;
-        while (queue.empty()) {
-            if (headless() && get_wake_fd() < 0) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-            if (!pump_locked(-1, &skip_fd0)) { tt_set_last_error(995 /* ERROR_OPERATION_ABORTED */); return FALSE; }
-        }
-    } else pump_locked(0);
-    DWORD k = 0;
-    for (; k < n && k < queue.size(); k++) { buf[k] = queue[k]; if (ansi) to_ansi(&buf[k]); }
-    if (remove) queue.erase(queue.begin(), queue.begin() + k);
-    publish_locked();
-    *got = k;
+    if ((size_t)n > SIZE_MAX / sizeof *buf || !tt_mem_writable(buf, (size_t)n * sizeof *buf)) {
+        tt_set_last_error(ERROR_NOACCESS); return FALSE;
+    }
+    std::vector<INPUT_RECORD_> out;
+    {
+        tt::ScopedLock l(qlock);
+        if (remove) {   /* ReadConsoleInput waits for an event */
+            bool skip_fd0 = false;
+            while (queue.empty()) {
+                if (headless() && get_wake_fd() < 0) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+                if (!pump_locked(-1, &skip_fd0)) { tt_set_last_error(995 /* ERROR_OPERATION_ABORTED */); return FALSE; }
+            }
+        } else pump_locked(0);
+        DWORD k = (DWORD)(n < queue.size() ? n : queue.size());
+        out.assign(queue.begin(), queue.begin() + k);
+        if (remove) queue.erase(queue.begin(), queue.begin() + k);
+        publish_locked();
+    }
+    for (DWORD k = 0; k < (DWORD)out.size(); k++) {
+        buf[k] = out[k];
+        if (ansi) to_ansi(&buf[k]);
+    }
+    *got = (DWORD)out.size();
     return TRUE;
 }
 
@@ -408,10 +422,15 @@ static WINAPI BOOL tt_GetNumberOfConsoleInputEvents(HANDLE h, DWORD *n)
 {
     if (!input_handle(h)) return FALSE;
     if (!n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    tt::ScopedLock l(qlock);
-    pump_locked(0);
-    publish_locked();
-    *n = (DWORD)queue.size();
+    if (!tt_mem_writable(n, sizeof *n)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    DWORD cnt = 0;
+    {
+        tt::ScopedLock l(qlock);
+        pump_locked(0);
+        publish_locked();
+        cnt = (DWORD)queue.size();
+    }
+    *n = cnt;
     return TRUE;
 }
 static WINAPI BOOL tt_FlushConsoleInputBuffer(HANDLE h)
@@ -463,19 +482,26 @@ static void push_vt_key(const KEY_EVENT_RECORD_ &k)
 }
 static BOOL write_events(HANDLE h, const INPUT_RECORD_ *b, DWORD n, DWORD *done, bool ansi)
 {
-    if (done) *done = 0;
+    if (done) {
+        if (!tt_mem_writable(done, sizeof *done)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        *done = 0;
+    }
     if (!input_handle(h)) return FALSE;
     if ((!b && n) || !done) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (n && ((size_t)n > SIZE_MAX / sizeof *b || !tt_mem_readable(b, (size_t)n * sizeof *b))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    std::vector<INPUT_RECORD_> in;
+    if (n) in.assign(b, b + n);
     bool vt = tt_console_input_mode() & 0x200 /* ENABLE_VIRTUAL_TERMINAL_INPUT */;
-    tt::ScopedLock l(qlock);
-    for (DWORD i = 0; i < n; i++) {
-        INPUT_RECORD_ r = b[i];
-        if (ansi && r.EventType == KEY_EVENT) { char c = r.Event.Key.uChar.AsciiChar; WCHAR w = (unsigned char)c; if ((unsigned char)c >= 0x80) tt_mb_to_utf16(tt_console_cp(false), &c, 1, &w, 1); r.Event.Key.uChar.UnicodeChar = w; }
-        if (vt && r.EventType == KEY_EVENT) push_vt_key(r.Event.Key);
-        else queue.push_back(r);
+    {
+        tt::ScopedLock l(qlock);
+        for (DWORD i = 0; i < n; i++) {
+            INPUT_RECORD_ r = in[i];
+            if (ansi && r.EventType == KEY_EVENT) { char c = r.Event.Key.uChar.AsciiChar; WCHAR w = (unsigned char)c; if ((unsigned char)c >= 0x80) tt_mb_to_utf16(tt_console_cp(false), &c, 1, &w, 1); r.Event.Key.uChar.UnicodeChar = w; }
+            if (vt && r.EventType == KEY_EVENT) push_vt_key(r.Event.Key);
+            else queue.push_back(r);
+        }
+        if (n) { publish_locked(); signal_wake(); }
     }
-    if (n) { publish_locked(); signal_wake(); }
     *done = n;
     return TRUE;
 }
@@ -500,25 +526,29 @@ namespace {
  * shortcut: no echo or line editing of cooked input; add them when a headless program needs them. */
 bool read_queue(WCHAR *buf, DWORD n, bool line, DWORD *got)
 {
-    tt::ScopedLock l(qlock);
-    DWORD o = 0;
-    bool done = false, skip_fd0 = true;
-    for (;;) {
-        while (!done && !queue.empty() && o < n) {
-            INPUT_RECORD_ r = queue.front();
-            queue.pop_front();
-            if (r.EventType != KEY_EVENT || !r.Event.Key.bKeyDown || !r.Event.Key.uChar.UnicodeChar) continue;
-            WCHAR c = r.Event.Key.uChar.UnicodeChar;
-            buf[o++] = c;
-            if (line && c == '\r' && o < n) buf[o++] = '\n';
-            done = !line || c == '\r' || c == '\n';
+    std::vector<WCHAR> out;
+    bool ok = true;
+    {
+        tt::ScopedLock l(qlock);
+        bool done = false, skip_fd0 = true;
+        for (;;) {
+            while (!done && !queue.empty() && out.size() < n) {
+                INPUT_RECORD_ r = queue.front();
+                queue.pop_front();
+                if (r.EventType != KEY_EVENT || !r.Event.Key.bKeyDown || !r.Event.Key.uChar.UnicodeChar) continue;
+                WCHAR c = r.Event.Key.uChar.UnicodeChar;
+                out.push_back(c);
+                if (line && c == '\r' && out.size() < n) out.push_back('\n');
+                done = !line || c == '\r' || c == '\n';
+            }
+            publish_locked();
+            if (!headless() || done || out.size() == n || get_wake_fd() < 0) break;   /* no eventfd: nothing could wake the wait */
+            if (!pump_locked(-1, &skip_fd0)) { ok = false; break; }
         }
-        publish_locked();
-        if (!headless() || done || o == n || get_wake_fd() < 0) break;   /* no eventfd: nothing could wake the wait */
-        if (!pump_locked(-1, &skip_fd0)) { *got = o; return false; }
     }
-    *got = o;
-    return true;
+    if (!out.empty()) memcpy(buf, out.data(), out.size() * sizeof(WCHAR));
+    *got = (DWORD)out.size();
+    return ok;
 }
 }   /* namespace */
 

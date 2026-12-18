@@ -1589,16 +1589,21 @@ struct OleFontImpl final : IFont_ {
     HRESULT WINAPI get_Name(BSTR *pname) override
     {
         if (!pname) return E_POINTER;
-        tt::ScopedLock l(lock);
-        *pname = tt_SysAllocStringLen(name.c_str(), (UINT)name.size());
+        std::basic_string<WCHAR> nm;
+        {
+            tt::ScopedLock l(lock);
+            nm = name;
+        }
+        *pname = tt_SysAllocStringLen(nm.c_str(), (UINT)nm.size());
         return *pname ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI put_Name(BSTR nm) override
     {
         if (!nm) return (HRESULT)0x800A017C;   /* CTL_E_INVALIDPROPERTYVALUE */
+        std::basic_string<WCHAR> s(nm, tt_SysStringLen(nm));
         {
             tt::ScopedLock l(lock);
-            name.assign(nm, tt_SysStringLen(nm));
+            name = std::move(s);
             if (wci_eq(name.c_str(), "Marlett") || wci_eq(name.c_str(), "Symbol") ||
                 wci_eq(name.c_str(), "Wingdings") || wci_eq(name.c_str(), "Webdings"))
                 charset = 2;   /* SYMBOL_CHARSET: Windows updates charset when switching to a symbol-only face */
@@ -1607,26 +1612,30 @@ struct OleFontImpl final : IFont_ {
         changed(0);
         return S_OK;
     }
-    HRESULT WINAPI get_Size(CY_ *psize) override { if (!psize) return E_POINTER; tt::ScopedLock l(lock); *psize = size; return S_OK; }
+    HRESULT WINAPI get_Size(CY_ *psize) override { if (!psize) return E_POINTER; CY_ v; { tt::ScopedLock l(lock); v = size; } *psize = v; return S_OK; }
     HRESULT WINAPI put_Size(CY_ sz) override { { tt::ScopedLock l(lock); size = sz; invalidate_hfont_locked(); } changed(2); return S_OK; }
-    HRESULT WINAPI get_Bold(BOOL *p) override { if (!p) return E_POINTER; tt::ScopedLock l(lock); *p = (weight > 550) ? TRUE : FALSE; return S_OK; }
+    HRESULT WINAPI get_Bold(BOOL *p) override { if (!p) return E_POINTER; BOOL v; { tt::ScopedLock l(lock); v = (weight > 550) ? TRUE : FALSE; } *p = v; return S_OK; }
     HRESULT WINAPI put_Bold(BOOL b) override { { tt::ScopedLock l(lock); weight = b ? 700 : 400; invalidate_hfont_locked(); } changed(3); return S_OK; }
-    HRESULT WINAPI get_Italic(BOOL *p) override { if (!p) return E_POINTER; tt::ScopedLock l(lock); *p = italic; return S_OK; }
+    HRESULT WINAPI get_Italic(BOOL *p) override { if (!p) return E_POINTER; BOOL v; { tt::ScopedLock l(lock); v = italic; } *p = v; return S_OK; }
     HRESULT WINAPI put_Italic(BOOL b) override { { tt::ScopedLock l(lock); italic = b ? TRUE : FALSE; invalidate_hfont_locked(); } changed(4); return S_OK; }
-    HRESULT WINAPI get_Underline(BOOL *p) override { if (!p) return E_POINTER; tt::ScopedLock l(lock); *p = underline; return S_OK; }
+    HRESULT WINAPI get_Underline(BOOL *p) override { if (!p) return E_POINTER; BOOL v; { tt::ScopedLock l(lock); v = underline; } *p = v; return S_OK; }
     HRESULT WINAPI put_Underline(BOOL b) override { { tt::ScopedLock l(lock); underline = b ? TRUE : FALSE; invalidate_hfont_locked(); } changed(5); return S_OK; }
-    HRESULT WINAPI get_Strikethrough(BOOL *p) override { if (!p) return E_POINTER; tt::ScopedLock l(lock); *p = strikethrough; return S_OK; }
+    HRESULT WINAPI get_Strikethrough(BOOL *p) override { if (!p) return E_POINTER; BOOL v; { tt::ScopedLock l(lock); v = strikethrough; } *p = v; return S_OK; }
     HRESULT WINAPI put_Strikethrough(BOOL b) override { { tt::ScopedLock l(lock); strikethrough = b ? TRUE : FALSE; invalidate_hfont_locked(); } changed(6); return S_OK; }
-    HRESULT WINAPI get_Weight(SHORT *p) override { if (!p) return E_POINTER; tt::ScopedLock l(lock); *p = weight; return S_OK; }
+    HRESULT WINAPI get_Weight(SHORT *p) override { if (!p) return E_POINTER; SHORT v; { tt::ScopedLock l(lock); v = weight; } *p = v; return S_OK; }
     HRESULT WINAPI put_Weight(SHORT w) override { { tt::ScopedLock l(lock); weight = w; invalidate_hfont_locked(); } changed(7); return S_OK; }
-    HRESULT WINAPI get_Charset(SHORT *p) override { if (!p) return E_POINTER; tt::ScopedLock l(lock); *p = charset; return S_OK; }
+    HRESULT WINAPI get_Charset(SHORT *p) override { if (!p) return E_POINTER; SHORT v; { tt::ScopedLock l(lock); v = charset; } *p = v; return S_OK; }
     HRESULT WINAPI put_Charset(SHORT c) override { { tt::ScopedLock l(lock); charset = c; invalidate_hfont_locked(); } changed(8); return S_OK; }
     HRESULT WINAPI get_hFont(HANDLE *phfont) override
     {
         if (!phfont) return E_POINTER;
-        tt::ScopedLock l(lock);
-        *phfont = ensure_hfont_locked();
-        return *phfont ? S_OK : E_FAIL;
+        HANDLE hf = nullptr;
+        {
+            tt::ScopedLock l(lock);
+            hf = ensure_hfont_locked();
+        }
+        *phfont = hf;
+        return hf ? S_OK : E_FAIL;
     }
     HRESULT WINAPI Clone(IFont_ **ppfont) override
     {
@@ -2262,33 +2271,45 @@ struct OlePictureImpl final : IPicture_ {
     HRESULT WINAPI get_Handle(UINT *pHandle) override
     {
         if (!pHandle) return E_POINTER;
-        tt::ScopedLock l(lock);
-        switch (desc.picType) {
-        case PICTYPE_BITMAP:      *pHandle = (UINT)(uintptr_t)desc.bmp.hbitmap; break;
-        case PICTYPE_METAFILE:    *pHandle = (UINT)(uintptr_t)desc.wmf.hmeta; break;
-        case PICTYPE_ICON:        *pHandle = (UINT)(uintptr_t)desc.icon.hicon; break;
-        case PICTYPE_ENHMETAFILE: *pHandle = (UINT)(uintptr_t)desc.emf.hemf; break;
-        default:                  *pHandle = 0; break;
+        UINT v = 0;
+        {
+            tt::ScopedLock l(lock);
+            switch (desc.picType) {
+            case PICTYPE_BITMAP:      v = (UINT)(uintptr_t)desc.bmp.hbitmap; break;
+            case PICTYPE_METAFILE:    v = (UINT)(uintptr_t)desc.wmf.hmeta; break;
+            case PICTYPE_ICON:        v = (UINT)(uintptr_t)desc.icon.hicon; break;
+            case PICTYPE_ENHMETAFILE: v = (UINT)(uintptr_t)desc.emf.hemf; break;
+            default:                  v = 0; break;
+            }
         }
+        *pHandle = v;
         return S_OK;
     }
     HRESULT WINAPI get_hPal(UINT *phPal) override
     {
         if (!phPal) return E_POINTER;
-        tt::ScopedLock l(lock);
-        if (desc.picType != PICTYPE_BITMAP) return E_FAIL;   /* only bitmaps have a palette */
-        *phPal = (UINT)(uintptr_t)desc.bmp.hpal;
+        UINT v = 0;
+        {
+            tt::ScopedLock l(lock);
+            if (desc.picType != PICTYPE_BITMAP) return E_FAIL;   /* only bitmaps have a palette */
+            v = (UINT)(uintptr_t)desc.bmp.hpal;
+        }
+        *phPal = v;
         return S_OK;
     }
     HRESULT WINAPI get_Type(SHORT *pType) override
     {
         if (!pType) return E_POINTER;
-        tt::ScopedLock l(lock);
-        *pType = (SHORT)desc.picType;
+        SHORT v = 0;
+        {
+            tt::ScopedLock l(lock);
+            v = (SHORT)desc.picType;
+        }
+        *pType = v;
         return S_OK;
     }
-    HRESULT WINAPI get_Width(LONG *pWidth) override { if (!pWidth) return E_POINTER; tt::ScopedLock l(lock); *pWidth = himetric_w; return S_OK; }
-    HRESULT WINAPI get_Height(LONG *pHeight) override { if (!pHeight) return E_POINTER; tt::ScopedLock l(lock); *pHeight = himetric_h; return S_OK; }
+    HRESULT WINAPI get_Width(LONG *pWidth) override { if (!pWidth) return E_POINTER; LONG v; { tt::ScopedLock l(lock); v = himetric_w; } *pWidth = v; return S_OK; }
+    HRESULT WINAPI get_Height(LONG *pHeight) override { if (!pHeight) return E_POINTER; LONG v; { tt::ScopedLock l(lock); v = himetric_h; } *pHeight = v; return S_OK; }
     HRESULT WINAPI Render(HANDLE hDC, LONG x, LONG y, LONG cx, LONG cy, LONG xSrc, LONG ySrc, LONG cxSrc, LONG cySrc, const void *) override
     {
         if (!hDC || !cx || !cy || !cxSrc || !cySrc) return (HRESULT)0x800A017C; /* CTL_E_INVALIDPROPERTYVALUE */
@@ -2327,20 +2348,26 @@ struct OlePictureImpl final : IPicture_ {
         desc.bmp.hpal = (HANDLE)(uintptr_t)hPal;
         return S_OK;
     }
-    HRESULT WINAPI get_CurDC(HANDLE *phDC) override { if (!phDC) return E_POINTER; tt::ScopedLock l(lock); *phDC = cur_dc; return S_OK; }
+    HRESULT WINAPI get_CurDC(HANDLE *phDC) override { if (!phDC) return E_POINTER; HANDLE v; { tt::ScopedLock l(lock); v = cur_dc; } *phDC = v; return S_OK; }
     HRESULT WINAPI SelectPicture(HANDLE hDCIn, HANDLE *phDCOut, UINT *phBmpOut) override
     {
-        tt::ScopedLock l(lock);
-        if (phDCOut) *phDCOut = cur_dc;
-        if (phBmpOut) *phBmpOut = (UINT)(uintptr_t)desc.bmp.hbitmap;
-        cur_dc = hDCIn;
-        if (hDCIn && desc.picType == PICTYPE_BITMAP && desc.bmp.hbitmap) {
-            auto sel = ext_api<HANDLE (WINAPI *)(HANDLE, HANDLE)>("gdi32", "SelectObject");
-            if (sel) sel(hDCIn, desc.bmp.hbitmap);
+        HANDLE prev_dc = nullptr;
+        UINT bmp = 0;
+        {
+            tt::ScopedLock l(lock);
+            prev_dc = cur_dc;
+            bmp = (UINT)(uintptr_t)desc.bmp.hbitmap;
+            cur_dc = hDCIn;
+            if (hDCIn && desc.picType == PICTYPE_BITMAP && desc.bmp.hbitmap) {
+                auto sel = ext_api<HANDLE (WINAPI *)(HANDLE, HANDLE)>("gdi32", "SelectObject");
+                if (sel) sel(hDCIn, desc.bmp.hbitmap);
+            }
         }
+        if (phDCOut) *phDCOut = prev_dc;
+        if (phBmpOut) *phBmpOut = bmp;
         return S_OK;
     }
-    HRESULT WINAPI get_KeepOriginalFormat(BOOL *pKeep) override { if (!pKeep) return E_POINTER; tt::ScopedLock l(lock); *pKeep = keep_orig; return S_OK; }
+    HRESULT WINAPI get_KeepOriginalFormat(BOOL *pKeep) override { if (!pKeep) return E_POINTER; BOOL v; { tt::ScopedLock l(lock); v = keep_orig; } *pKeep = v; return S_OK; }
     HRESULT WINAPI put_KeepOriginalFormat(BOOL keep) override { tt::ScopedLock l(lock); keep_orig = keep ? TRUE : FALSE; return S_OK; }
     HRESULT WINAPI PictureChanged() override { return S_OK; }
     HRESULT WINAPI SaveAsFile(IStream_ *pStream, BOOL fSaveMemCopy, LONG *pCbSize) override
@@ -2613,10 +2640,12 @@ HRESULT WINAPI OlePicPersistTearOff::Save(IStream_ *pStm, BOOL)
 HRESULT WINAPI OlePicPersistTearOff::GetSizeMax(uint64_t *pcbSize)
 {
     if (!pcbSize) return E_INVALIDARG;
+    size_t raw_sz = 0;
     {
         tt::ScopedLock l(o->lock);
-        if (!o->raw_data.empty()) { *pcbSize = 8 + o->raw_data.size(); return S_OK; }
+        raw_sz = o->raw_data.size();
     }
+    if (raw_sz) { *pcbSize = 8 + raw_sz; return S_OK; }
     /* no file data: the size of what Save would write */
     auto csohg = ext_api<HRESULT (WINAPI *)(HANDLE, BOOL, IStream_ **)>("ole32", "CreateStreamOnHGlobal");
     IStream_ *mem = nullptr;
@@ -3663,7 +3692,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
         flags = (WORD)f;
         return S_OK;
     }
-    HRESULT WINAPI SetDocString(WCHAR *s) override { tt::ScopedLock l(lock); doc = s ? s : std::basic_string<WCHAR>(); return S_OK; }
+    HRESULT WINAPI SetDocString(WCHAR *s) override { std::basic_string<WCHAR> v = s ? s : std::basic_string<WCHAR>(); tt::ScopedLock l(lock); doc = std::move(v); return S_OK; }
     HRESULT WINAPI SetHelpContext(DWORD h) override { tt::ScopedLock l(lock); helpctx = h; return S_OK; }
     HRESULT WINAPI SetVersion(WORD maj, WORD min) override { tt::ScopedLock l(lock); major = maj; minor = min; return S_OK; }
     HRESULT WINAPI AddRefTypeInfo(ITypeInfo *pTInfo, HREFTYPE *phRefType) override;
@@ -3678,12 +3707,13 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
         if ((inv == 4 /* INVOKE_PROPERTYPUT */ || inv == 8 /* INVOKE_PROPERTYPUTREF */) &&
             (fd->cParams == 0 || (fd->elemdescFunc.tdesc.vt != VT_VOID && fd->elemdescFunc.tdesc.vt != VT_HRESULT)))
             return (HRESULT)0x80029C83; /* TYPE_E_INCONSISTENTPROPFUNCS */
+        int fk = fd->funckind;
         {
             tt::ScopedLock l(lock);
             bool kind_ok = false;
-            if (tkind == 2 /* TKIND_MODULE */) kind_ok = (fd->funckind == 3 /* FUNC_STATIC */);
-            else if (tkind == 3 /* TKIND_INTERFACE */) kind_ok = (fd->funckind == 0 || fd->funckind == 1);
-            else if (tkind == 4 /* TKIND_DISPATCH */) kind_ok = (fd->funckind == 4 /* FUNC_DISPATCH */);
+            if (tkind == 2 /* TKIND_MODULE */) kind_ok = (fk == 3 /* FUNC_STATIC */);
+            else if (tkind == 3 /* TKIND_INTERFACE */) kind_ok = (fk == 0 || fk == 1);
+            else if (tkind == 4 /* TKIND_DISPATCH */) kind_ok = (fk == 4 /* FUNC_DISPATCH */);
             if (!kind_ok) return (HRESULT)0x800288BD; /* TYPE_E_BADMODULEKIND */
         }
         int sk = ctl_lib_syskind(this);
@@ -3773,13 +3803,14 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
     HRESULT WINAPI AddVarDesc(UINT index, VARDESC *vd) override
     {
         if (!vd || vd->varkind < 0 || vd->varkind > 3) return E_INVALIDARG;
+        int vk = vd->varkind;
         {
             tt::ScopedLock l(lock);
             bool ok = false;
-            if (tkind == 0 /* TKIND_ENUM */) ok = (vd->varkind == 2 /* VAR_CONST */);
-            else if (tkind == 1 /* TKIND_RECORD */ || tkind == 7 /* TKIND_UNION */) ok = (vd->varkind == 0 /* VAR_PERINSTANCE */);
-            else if (tkind == 2 /* TKIND_MODULE */) ok = (vd->varkind == 1 || vd->varkind == 2);
-            else if (tkind == 4 /* TKIND_DISPATCH */) ok = (vd->varkind == 3 /* VAR_DISPATCH */);
+            if (tkind == 0 /* TKIND_ENUM */) ok = (vk == 2 /* VAR_CONST */);
+            else if (tkind == 1 /* TKIND_RECORD */ || tkind == 7 /* TKIND_UNION */) ok = (vk == 0 /* VAR_PERINSTANCE */);
+            else if (tkind == 2 /* TKIND_MODULE */) ok = (vk == 1 || vk == 2);
+            else if (tkind == 4 /* TKIND_DISPATCH */) ok = (vk == 3 /* VAR_DISPATCH */);
             if (!ok) return (HRESULT)0x800288BD; /* TYPE_E_BADMODULEKIND */
         }
         CtlVar v = {};
@@ -3810,34 +3841,41 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
     HRESULT WINAPI SetFuncAndParamNames(UINT index, WCHAR **rgszNames, UINT cNames) override
     {
         if (!rgszNames) return E_INVALIDARG;
-        if (!cNames) return (HRESULT)0x8002802B;
+        if (!cNames || cNames > 1025u) return (HRESULT)0x8002802B;
+        std::vector<std::pair<bool, std::basic_string<WCHAR>>> names_in;
+        names_in.reserve(cNames);
+        for (UINT i = 0; i < cNames; i++) {
+            if (rgszNames[i]) names_in.push_back({ true, rgszNames[i] });
+            else names_in.push_back({ false, {} });
+        }
         tt::ScopedLock l(lock);
         if (index >= funcs.size()) return (HRESULT)0x8002802B;
         size_t max_names = 1 + funcs[index].params.size();
         if ((funcs[index].invkind == 4 || funcs[index].invkind == 8) && max_names > 1) max_names--;
         if (cNames > max_names) return (HRESULT)0x8002802B;
-        if (rgszNames[0]) {
+        if (names_in[0].first) {
             int my_inv = funcs[index].invkind;
             for (size_t j = 0; j < funcs.size(); ++j) {
                 if (j == index || funcs[j].name.empty()) continue;
-                if (ctl_ieq_wstr(funcs[j].name, rgszNames[0])) {
+                if (ctl_ieq_wstr(funcs[j].name, names_in[0].second.c_str())) {
                     if (funcs[j].invkind == my_inv || funcs[j].invkind == 1 || my_inv == 1)
                         return (HRESULT)0x8002802C /* TYPE_E_AMBIGUOUSNAME */;
                 }
             }
-            funcs[index].name = rgszNames[0];
+            funcs[index].name = std::move(names_in[0].second);
         }
         for (UINT i = 1; i < cNames && (i - 1) < funcs[index].params.size(); i++) {
-            if (rgszNames[i]) funcs[index].params[i - 1].name = rgszNames[i];
+            if (names_in[i].first) funcs[index].params[i - 1].name = std::move(names_in[i].second);
         }
         return S_OK;
     }
     HRESULT WINAPI SetVarName(UINT index, WCHAR *szName) override
     {
         if (!szName) return E_INVALIDARG;
+        std::basic_string<WCHAR> nm(szName);
         tt::ScopedLock l(lock);
         if (index >= vars.size()) return (HRESULT)0x8002802B; /* TYPE_E_ELEMENTNOTFOUND */
-        vars[index].name = szName;
+        vars[index].name = std::move(nm);
         return S_OK;
     }
     HRESULT WINAPI SetTypeDescAlias(TYPEDESC *p) override
@@ -4189,37 +4227,46 @@ void WINAPI CreateTypeInfoView::ReleaseFuncDesc(FUNCDESC *p)
 HRESULT WINAPI CreateTypeInfoView::GetRefTypeOfImplType(UINT index, HREFTYPE *out)
 {
     if (!out) return E_INVALIDARG;
-    tt::ScopedLock l(parent->lock);
-    if (index == (UINT)-1) {
-        if (parent->flags & 0x40 /* TYPEFLAG_FDUAL */) { *out = (HREFTYPE)-2; return S_OK; }
-        return (HRESULT)0x8002802B;
+    HREFTYPE res = 0;
+    {
+        tt::ScopedLock l(parent->lock);
+        if (index == (UINT)-1) {
+            if (parent->flags & 0x40 /* TYPEFLAG_FDUAL */) res = (HREFTYPE)-2;
+            else return (HRESULT)0x8002802B;
+        } else if (index >= parent->impls.size()) {
+            return (HRESULT)0x8002802B;
+        } else {
+            res = parent->impls[index].first;
+        }
     }
-    if (index >= parent->impls.size()) return (HRESULT)0x8002802B;
-    *out = parent->impls[index].first;
+    *out = res;
     return S_OK;
 }
 HRESULT WINAPI CreateTypeInfoView::GetVarDesc(UINT index, VARDESC **out)
 {
     if (!out) return E_INVALIDARG;
     *out = nullptr;
-    tt::ScopedLock l(parent->lock);
-    if (index >= parent->vars.size()) return (HRESULT)0x8002802B;
-    const CtlVar &v = parent->vars[index];
-    VARDESC *vd = (VARDESC *)tt_heap_alloc(sizeof(VARDESC), true);
-    if (!vd) return E_OUTOFMEMORY;
-    vd->memid = v.memid;
-    vd->varkind = v.varkind;
-    vd->wVarFlags = v.flags;
-    if (!ctl_build_td(v.td, &vd->elemdescVar.tdesc)) { ReleaseVarDesc(vd); return E_OUTOFMEMORY; }
-    if (v.varkind == 2 /* VAR_CONST */) {
-        VARIANT *pv = (VARIANT *)tt_heap_alloc(sizeof(VARIANT), true);
-        if (!pv) { ReleaseVarDesc(vd); return E_OUTOFMEMORY; }
-        tt_VariantInit(pv);
-        HRESULT hr = tt_VariantCopy(pv, &v.value);
-        if (hr < 0) { tt_heap_free(pv); ReleaseVarDesc(vd); return hr; }
-        vd->lpvarValue = pv;
-    } else {
-        vd->oInst = v.oInst;
+    VARDESC *vd = nullptr;
+    {
+        tt::ScopedLock l(parent->lock);
+        if (index >= parent->vars.size()) return (HRESULT)0x8002802B;
+        const CtlVar &v = parent->vars[index];
+        vd = (VARDESC *)tt_heap_alloc(sizeof(VARDESC), true);
+        if (!vd) return E_OUTOFMEMORY;
+        vd->memid = v.memid;
+        vd->varkind = v.varkind;
+        vd->wVarFlags = v.flags;
+        if (!ctl_build_td(v.td, &vd->elemdescVar.tdesc)) { ReleaseVarDesc(vd); return E_OUTOFMEMORY; }
+        if (v.varkind == 2 /* VAR_CONST */) {
+            VARIANT *pv = (VARIANT *)tt_heap_alloc(sizeof(VARIANT), true);
+            if (!pv) { ReleaseVarDesc(vd); return E_OUTOFMEMORY; }
+            tt_VariantInit(pv);
+            HRESULT hr = tt_VariantCopy(pv, &v.value);
+            if (hr < 0) { tt_heap_free(pv); ReleaseVarDesc(vd); return hr; }
+            vd->lpvarValue = pv;
+        } else {
+            vd->oInst = v.oInst;
+        }
     }
     *out = vd;
     return S_OK;
@@ -4236,43 +4283,60 @@ void WINAPI CreateTypeInfoView::ReleaseVarDesc(VARDESC *p)
 }
 HRESULT WINAPI CreateTypeInfoView::GetIDsOfNames(WCHAR **rgszNames, UINT cNames, MEMBERID *pMemId)
 {
-    if (!rgszNames || !pMemId || !cNames) return E_INVALIDARG;
+    if (!rgszNames || !pMemId || !cNames || cNames > 65536u) return E_INVALIDARG;
     for (UINT i = 0; i < cNames; i++) pMemId[i] = -1;
     if (!rgszNames[0]) return E_INVALIDARG;
-    tt::ScopedLock l(parent->lock);
-    for (const auto &f : parent->funcs) {
-        if (!f.name.empty() && ctl_ieq_wstr(f.name, rgszNames[0])) {
-            pMemId[0] = f.memid;
-            HRESULT hr = S_OK;
-            for (UINT i = 1; i < cNames; i++) {
-                if (rgszNames[i]) {
-                    for (size_t k = 0; k < f.params.size(); k++) {
-                        if (!f.params[k].name.empty() && ctl_ieq_wstr(f.params[k].name, rgszNames[i])) {
-                            pMemId[i] = (MEMBERID)k;
-                            break;
+    std::vector<std::pair<bool, std::basic_string<WCHAR>>> names_in;
+    names_in.reserve(cNames);
+    for (UINT i = 0; i < cNames; i++) {
+        if (rgszNames[i]) names_in.push_back({ true, rgszNames[i] });
+        else names_in.push_back({ false, {} });
+    }
+    std::vector<MEMBERID> ids(cNames, -1);
+    HRESULT hr = DISP_E_UNKNOWNNAME;
+    {
+        tt::ScopedLock l(parent->lock);
+        for (const auto &f : parent->funcs) {
+            if (!f.name.empty() && ctl_ieq_wstr(f.name, names_in[0].second.c_str())) {
+                ids[0] = f.memid;
+                hr = S_OK;
+                for (UINT i = 1; i < cNames; i++) {
+                    if (names_in[i].first) {
+                        for (size_t k = 0; k < f.params.size(); k++) {
+                            if (!f.params[k].name.empty() && ctl_ieq_wstr(f.params[k].name, names_in[i].second.c_str())) {
+                                ids[i] = (MEMBERID)k;
+                                break;
+                            }
                         }
                     }
+                    if (ids[i] == -1) hr = DISP_E_UNKNOWNNAME;
                 }
-                if (pMemId[i] == -1) hr = DISP_E_UNKNOWNNAME;
+                goto copy_ids;
             }
-            return hr;
+        }
+        for (const auto &v : parent->vars) {
+            if (!v.name.empty() && ctl_ieq_wstr(v.name, names_in[0].second.c_str())) {
+                ids[0] = v.memid;
+                hr = S_OK;
+                goto copy_ids;
+            }
         }
     }
-    for (const auto &v : parent->vars) {
-        if (!v.name.empty() && ctl_ieq_wstr(v.name, rgszNames[0])) {
-            pMemId[0] = v.memid;
-            return S_OK;
-        }
-    }
-    return DISP_E_UNKNOWNNAME;
+copy_ids:
+    for (UINT i = 0; i < cNames; i++) pMemId[i] = ids[i];
+    return hr;
 }
 HRESULT WINAPI CreateTypeInfoView::GetImplTypeFlags(UINT index, INT *out)
 {
     if (!out) return E_INVALIDARG;
     *out = 0;
-    tt::ScopedLock l(parent->lock);
-    if (index >= parent->impls.size()) return (HRESULT)0x8002802B;
-    *out = parent->impls[index].second;
+    INT fl = 0;
+    {
+        tt::ScopedLock l(parent->lock);
+        if (index >= parent->impls.size()) return (HRESULT)0x8002802B;
+        fl = parent->impls[index].second;
+    }
+    *out = fl;
     return S_OK;
 }
 HRESULT WINAPI CreateTypeInfoView::GetTypeKind(int *out)
@@ -4429,17 +4493,18 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
         *ppCTInfo = ti;
         return S_OK;
     }
-    HRESULT WINAPI SetName(WCHAR *s) override { if (!s) return E_INVALIDARG; tt::ScopedLock l(lock); name = s; return S_OK; }
+    HRESULT WINAPI SetName(WCHAR *s) override { if (!s) return E_INVALIDARG; std::basic_string<WCHAR> v(s); tt::ScopedLock l(lock); name = std::move(v); return S_OK; }
     HRESULT WINAPI SetVersion(WORD maj, WORD min) override { tt::ScopedLock l(lock); major = maj; minor = min; return S_OK; }
-    HRESULT WINAPI SetGuid(const GUID &g) override { tt::ScopedLock l(lock); guid = g; has_guid = true; return S_OK; }
-    HRESULT WINAPI SetDocString(WCHAR *s) override { tt::ScopedLock l(lock); doc = s ? s : std::basic_string<WCHAR>(); return S_OK; }
-    HRESULT WINAPI SetHelpFileName(WCHAR *s) override { tt::ScopedLock l(lock); helpfile = s ? s : std::basic_string<WCHAR>(); return S_OK; }
+    HRESULT WINAPI SetGuid(const GUID &g) override { GUID v = g; tt::ScopedLock l(lock); guid = v; has_guid = true; return S_OK; }
+    HRESULT WINAPI SetDocString(WCHAR *s) override { std::basic_string<WCHAR> v = s ? s : std::basic_string<WCHAR>(); tt::ScopedLock l(lock); doc = std::move(v); return S_OK; }
+    HRESULT WINAPI SetHelpFileName(WCHAR *s) override { std::basic_string<WCHAR> v = s ? s : std::basic_string<WCHAR>(); tt::ScopedLock l(lock); helpfile = std::move(v); return S_OK; }
     HRESULT WINAPI SetHelpContext(DWORD h) override { tt::ScopedLock l(lock); helpctx = h; return S_OK; }
     HRESULT WINAPI SetLcid(LCID l) override { tt::ScopedLock lk(lock); lcid = l; return S_OK; }
     HRESULT WINAPI SetLibFlags(UINT f) override { tt::ScopedLock l(lock); libflags = (WORD)f; return S_OK; }
     HRESULT WINAPI DeleteTypeInfo(WCHAR *szName) override
     {
         if (!szName) return E_INVALIDARG;
+        std::basic_string<WCHAR> target(szName);
         CreateTypeInfo2Impl *victim = nullptr;
         bool had_owner_ref = false;
         {
@@ -4448,7 +4513,7 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
                 bool match = false;
                 {
                     tt::ScopedLock tl((*it)->lock);
-                    match = wci_eq_w((*it)->name.c_str(), szName);
+                    match = wci_eq_w((*it)->name.c_str(), target.c_str());
                     if (match) {
                         (*it)->owner = nullptr;
                         had_owner_ref = (*it)->holds_owner;
@@ -4471,6 +4536,7 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
     {
         const GUID *pg = tt_refiid_ptr(g);
         if (!pg || !v) return E_INVALIDARG;
+        GUID key = *pg;
         if (v->vt == VT_EMPTY) return (HRESULT)0x80020008;
         VARIANT copy;
         tt_VariantInit(&copy);
@@ -4482,15 +4548,15 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
             tt::ScopedLock l(lock);
             bool found = false;
             for (auto &cd : custdata) {
-                if (cd.first == *pg) { old = cd.second; cd.second = copy; found = true; break; }
+                if (cd.first == key) { old = cd.second; cd.second = copy; found = true; break; }
             }
-            if (!found) custdata.push_back({ *pg, copy });
+            if (!found) custdata.push_back({ key, copy });
         }
         tt_VariantClear(&old);
         return S_OK;
     }
     HRESULT WINAPI SetHelpStringContext(ULONG h) override { tt::ScopedLock l(lock); helpstrctx = h; return S_OK; }
-    HRESULT WINAPI SetHelpStringDll(WCHAR *s) override { tt::ScopedLock l(lock); helpdll = s ? s : std::basic_string<WCHAR>(); return S_OK; }
+    HRESULT WINAPI SetHelpStringDll(WCHAR *s) override { std::basic_string<WCHAR> v = s ? s : std::basic_string<WCHAR>(); tt::ScopedLock l(lock); helpdll = std::move(v); return S_OK; }
 
     /* Write a complete valid MSFT .tlb file matching oleaut32_typelib.cpp's Reader::parse() */
     HRESULT WINAPI SaveAllChanges() override
@@ -5218,10 +5284,14 @@ HRESULT WINAPI CreateTypeInfoView::GetContainingTypeLib(ITypeLib **out, UINT *id
     }
     if (!lib) return (HRESULT)0x8002802B;
     if (idx) {
-        tt::ScopedLock ll(lib->lock);
-        for (size_t i = 0; i < lib->types.size(); i++) {
-            if (lib->types[i] == parent) { *idx = (UINT)i; break; }
+        UINT found_idx = 0;
+        {
+            tt::ScopedLock ll(lib->lock);
+            for (size_t i = 0; i < lib->types.size(); i++) {
+                if (lib->types[i] == parent) { found_idx = (UINT)i; break; }
+            }
         }
+        *idx = found_idx;
     }
     HRESULT hr = out ? lib->QueryInterface(IID_ITypeLib_ext, (void **)out) : S_OK;
     lib->Release();

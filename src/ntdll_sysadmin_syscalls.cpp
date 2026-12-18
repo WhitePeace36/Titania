@@ -1507,14 +1507,14 @@ static WINAPI NTSTATUS tt_NtQueryInformationCpuPartition(HANDLE h, ULONG cls, vo
     if (ret_len) put_ulong(ret_len, need);
     if (!buf || len < need) return ST_BUFFER_TOO_SMALL;
 
+    ULONG64 aff = 0;
+    ULONG pair[2] = {};
     pthread_mutex_lock(&cp->mu);
-    if (cls == 0) {
-        memcpy(buf, &cp->affinity, sizeof(ULONG64));
-    } else {
-        ULONG pair[2] = { cp->id, cp->flags };
-        memcpy(buf, pair, sizeof pair);
-    }
+    if (cls == 0) aff = cp->affinity;
+    else { pair[0] = cp->id; pair[1] = cp->flags; }
     pthread_mutex_unlock(&cp->mu);
+    if (cls == 0) memcpy(buf, &aff, sizeof(ULONG64));
+    else memcpy(buf, pair, sizeof pair);
     return ST_OK;
 }
 
@@ -1530,9 +1530,15 @@ static WINAPI NTSTATUS tt_NtSetInformationCpuPartition(HANDLE h, ULONG cls, void
         return ST_OBJECT_TYPE_MISMATCH;
     if (cls > 4u) return ST_INVALID_INFO_CLASS;
     auto cp = *(std::shared_ptr<CpuPartitionObj> *)r->u.custom.data;
+    ULONG64 aff = 0;
+    ULONG fl = 0;
+    bool set_aff = (cls == 0 && buf && len >= sizeof(ULONG64));
+    bool set_fl = (!set_aff && buf && len >= sizeof(ULONG));
+    if (set_aff) memcpy(&aff, buf, sizeof(ULONG64));
+    else if (set_fl) memcpy(&fl, buf, sizeof(ULONG));
     pthread_mutex_lock(&cp->mu);
-    if (cls == 0 && buf && len >= sizeof(ULONG64)) memcpy(&cp->affinity, buf, sizeof(ULONG64));
-    else if (buf && len >= sizeof(ULONG)) memcpy(&cp->flags, buf, sizeof(ULONG));
+    if (set_aff) cp->affinity = aff;
+    else if (set_fl) cp->flags = fl;
     pthread_mutex_unlock(&cp->mu);
     return ST_OK;
 }
@@ -1588,10 +1594,17 @@ static WINAPI NTSTATUS tt_NtSetInformationIoRing(HANDLE h, ULONG cls, ULONG len,
         return ST_OBJECT_TYPE_MISMATCH;
     if (cls == 0 || cls > 3u) return ST_INVALID_INFO_CLASS;
     auto *io = (IoRingObj *)r->u.custom.data;
+    ULONG uval = 0;
+    HANDLE hval = nullptr;
+    bool set_bufs = (cls == 1 && info && len >= sizeof(ULONG));
+    bool set_files = (cls == 2 && info && len >= sizeof(ULONG));
+    bool set_ev = (cls == 3 && info && len >= sizeof(HANDLE));
+    if (set_bufs || set_files) memcpy(&uval, info, sizeof(ULONG));
+    else if (set_ev) memcpy(&hval, info, sizeof(HANDLE));
     pthread_mutex_lock(&io->mu);
-    if (cls == 1 && info && len >= sizeof(ULONG)) memcpy(&io->reg_buffers, info, sizeof(ULONG));
-    else if (cls == 2 && info && len >= sizeof(ULONG)) memcpy(&io->reg_files, info, sizeof(ULONG));
-    else if (cls == 3 && info && len >= sizeof(HANDLE)) memcpy(&io->user_event, info, sizeof(HANDLE));
+    if (set_bufs) io->reg_buffers = uval;
+    else if (set_files) io->reg_files = uval;
+    else if (set_ev) io->user_event = hval;
     pthread_mutex_unlock(&io->mu);
     return ST_OK;
 }

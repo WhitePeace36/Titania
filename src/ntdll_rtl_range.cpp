@@ -1587,11 +1587,13 @@ static WINAPI NTSTATUS tt_RtlQueryPointerMapping(void *key, void **val)
     if (!val) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(val, sizeof *val, &pst)) return pst;
     *val = nullptr;
+    void *out = nullptr;
     pthread_mutex_lock(&g_pmap_mu);
     auto it = g_pmap.find((uintptr_t)key);
     bool found = (it != g_pmap.end());
-    if (found) *val = it->second;
+    if (found) out = it->second;
     pthread_mutex_unlock(&g_pmap_mu);
+    if (found) *val = out;
     return found ? ST_SUCCESS : ST_NOT_FOUND_R;
 }
 
@@ -1600,14 +1602,16 @@ static WINAPI NTSTATUS tt_RtlRemovePointerMapping(void *key, void **val)
     NTSTATUS pst = 0;
     if (val && !tt_probe_write_range(val, sizeof *val, &pst)) return pst;
     if (val) *val = nullptr;
+    void *out = nullptr;
     pthread_mutex_lock(&g_pmap_mu);
     auto it = g_pmap.find((uintptr_t)key);
     bool found = (it != g_pmap.end());
     if (found) {
-        if (val) *val = it->second;
+        out = it->second;
         g_pmap.erase(it);
     }
     pthread_mutex_unlock(&g_pmap_mu);
+    if (found && val) *val = out;
     return found ? ST_SUCCESS : ST_NOT_FOUND_R;
 }
 
@@ -1638,11 +1642,13 @@ static WINAPI NTSTATUS tt_RtlQueryPropertyStore(const ULONG *key, void **val)
     if (!tt_probe_read_val(key, &k, &pst)) return pst;
     if (!tt_probe_write_range(val, sizeof *val, &pst)) return pst;
     *val = nullptr;
+    void *out = nullptr;
     pthread_mutex_lock(&g_pstore_mu);
     auto it = g_pstore.find(k);
     bool found = (it != g_pstore.end());
-    if (found) *val = it->second;
+    if (found) out = it->second;
     pthread_mutex_unlock(&g_pstore_mu);
+    if (found) *val = out;
     return found ? ST_SUCCESS : ST_NOT_FOUND_R;
 }
 
@@ -1654,14 +1660,16 @@ static WINAPI NTSTATUS tt_RtlRemovePropertyStore(const ULONG *key, void **val)
     if (!tt_probe_read_val(key, &k, &pst)) return pst;
     if (val && !tt_probe_write_range(val, sizeof *val, &pst)) return pst;
     if (val) *val = nullptr;
+    void *out = nullptr;
     pthread_mutex_lock(&g_pstore_mu);
     auto it = g_pstore.find(k);
     bool found = (it != g_pstore.end());
     if (found) {
-        if (val) *val = it->second;
+        out = it->second;
         g_pstore.erase(it);
     }
     pthread_mutex_unlock(&g_pstore_mu);
+    if (found && val) *val = out;
     return found ? ST_SUCCESS : ST_NOT_FOUND_R;
 }
 

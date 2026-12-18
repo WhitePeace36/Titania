@@ -344,7 +344,7 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     w->normal_rect = w->rect;
     w->has_normal_rect = true;
     update_client(w);
-    windows[idx] = w;
+    __atomic_store_n(&windows[idx], w, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&win_lock);
 
     if (!tt_is_child_style(style) && menu) tt_menu_window_attach(w->hwnd, menu);
@@ -359,15 +359,15 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
         struct { CREATESTRUCTW *lpcs; HWND insert_after; } cbt = { &cs, NULL };
         if (hooked(WH_CBT_) && call_hooks(WH_CBT_, HCBT_CREATEWND_, (WPARAM)w->hwnd, (LPARAM)&cbt, unicode)) {
             TT_TRACE("CreateWindow cancelled by a CBT hook\n");
-            w->destroyed = true;
+            __atomic_store_n(&w->destroyed, true, __ATOMIC_RELEASE);
             { extern void tt_scroll_forget(HWND); tt_scroll_forget(w->hwnd); }   /* tt_scroll_created ran above */
             tt_menu_window_destroyed(w->hwnd, class_menu);
-            pthread_mutex_lock(&win_lock); windows[idx] = NULL; win_unlink(w); pthread_mutex_unlock(&win_lock);
+            pthread_mutex_lock(&win_lock); __atomic_store_n(&windows[idx], (tt_window *)NULL, __ATOMIC_RELEASE); win_unlink(w); pthread_mutex_unlock(&win_lock);
             tt_xwin_free(w->hwnd);
             return NULL;
         }
         pthread_mutex_lock(&win_lock);
-        bool dead = w->destroyed;
+        bool dead = __atomic_load_n(&w->destroyed, __ATOMIC_ACQUIRE);
         if (!dead) win_link(w);
         pthread_mutex_unlock(&win_lock);
         if (dead) return NULL;
@@ -738,7 +738,7 @@ void tt_user32::windows_thread_exit(tt_thread *t)
     if (!t->msgq || t->msgq == &dead_queue) return;   /* never made a window */
     for (bool again = true; again; ) {   /* (a walk ends at a window that was unlinked behind its back) */
         again = false;
-        FOR_WINDOWS(c) if (c->thread == t && !c->destroyed) { destroy_window(c, DESTROY_THREAD_END); again = true; }
+        FOR_WINDOWS(c) if (c->thread == t && !__atomic_load_n(&c->destroyed, __ATOMIC_ACQUIRE)) { destroy_window(c, DESTROY_THREAD_END); again = true; }
     }
 }
 BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
@@ -755,7 +755,7 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     }
     bool top_owner = !w->parent && !tt_is_child(w);
     if (messages) { if (top_owner) destroy_children(h, true, true); }   /* owned windows of top-level first */
-    else FOR_WINDOWS(c) if (!c->destroyed && c->thread != w->thread && (c->parent == h || (top_owner && c->owner == h))) destroy_on_thread(c->thread, c->hwnd);
+    else FOR_WINDOWS(c) if (!__atomic_load_n(&c->destroyed, __ATOMIC_ACQUIRE) && c->thread != w->thread && (c->parent == h || (top_owner && c->owner == h))) destroy_on_thread(c->thread, c->hwnd);
     w->in_create = false;
     if (how == DESTROY_CALL) {   /* (a creation that failed was never announced) */
         if (w->visible) window_event(EVENT_OBJECT_HIDE_, w);
@@ -826,7 +826,7 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     if (tt_xembed_host(h)) tt_xembed_update(h, NULL, RECT{}, false);   /* its subsurface there goes */
     /* the slot is reused later; keep the struct for in-flight backend events */
     pthread_mutex_lock(&win_lock);
-    int i = hwnd_index(h); if (i >= 0 && windows[i] == w) windows[i] = NULL;
+    int i = hwnd_index(h); if (i >= 0 && windows[i] == w) __atomic_store_n(&windows[i], (tt_window *)NULL, __ATOMIC_RELEASE);
     win_unlink(w);
     promoted_owners.erase(h);
     free(w->title);   /* readers on other threads hold win_lock; the struct stays, its title (up to 1 MiB) need not */
@@ -840,7 +840,7 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
 bool tt_thread_has_window(HWND except)
 {
     tt_thread *t = tt_ensure_thread();
-    FOR_WINDOWS(c) if (c->thread == t && !c->destroyed && !c->message_only && c->hwnd != except) return true;
+    FOR_WINDOWS(c) if (c->thread == t && !__atomic_load_n(&c->destroyed, __ATOMIC_ACQUIRE) && !c->message_only && c->hwnd != except) return true;
     return false;
 }
 WINAPI BOOL tt_user32::tt_DestroyWindow(HWND h)

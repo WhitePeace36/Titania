@@ -55,15 +55,16 @@ public:
         if (hr < 0) return hr;
         hr = ole32<marshal_t>("CoMarshalInterface")(s, IID_IUnknown, unk, MSHCTX_INPROC, nullptr, MSHLFLAGS_TABLESTRONG);
         if (hr < 0) { s->Release(); return hr; }
+        DWORD c = 0;
         {
             tt::ScopedLock l(lock);
             if (!entries) entries = new (std::nothrow) std::map<DWORD, IStream_ *>;
             if (entries) {
-                *cookie = next_cookie++;
-                (*entries)[*cookie] = s;
-                return S_OK;
+                c = next_cookie++;
+                (*entries)[c] = s;
             }
         }
+        if (c) { *cookie = c; return S_OK; }
         s->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
         ole32<release_data_t>("CoReleaseMarshalData")(s);
         s->Release();

@@ -941,7 +941,9 @@ static void wait_accepted(ns *n, int slot, uint64_t gen, uint32_t pending)
     uint64_t start = tt_monotonic_100ns();
     for (;;) {
         uint32_t seq = __atomic_load_n(&n->pg->seq, __ATOMIC_ACQUIRE);
-        if (__atomic_load_n(&s->accepting, __ATOMIC_ACQUIRE) < pending || s->gen != gen || s->state != S_CONNECTED) return;
+        if (__atomic_load_n(&s->accepting, __ATOMIC_ACQUIRE) < pending ||
+            __atomic_load_n(&s->gen, __ATOMIC_ACQUIRE) != gen ||
+            __atomic_load_n(&s->state, __ATOMIC_ACQUIRE) != S_CONNECTED) return;
         if (tt_monotonic_100ns() - start > 20000000) {   /* 2 s */
             TT_TRACE("pipe %s: the server's ConnectNamedPipe did not complete within 2 s of the client's open (accepting %u, pending %u)\n",
                      n->base.c_str(), __atomic_load_n(&s->accepting, __ATOMIC_ACQUIRE), pending);
@@ -1061,7 +1063,7 @@ static void release_instance(tt_pipe *p)
     if (p->listen_fd >= 0 && p->slot >= 0) unlink(sock_path(p->n, p->slot, p->sock_id).c_str());
     if (p->slot >= 0 && !slot_alive(p->n, p->slot)) {   /* (an inheriting process may hold it too) */
         ns_slot *s = &p->n->pg->slots[p->slot];
-        s->state = S_FREE;   /* disc_gen stays: a client DisconnectNamedPipe dropped is still told so (connection numbers are not reused) */
+        __atomic_store_n(&s->state, (uint32_t)S_FREE, __ATOMIC_RELEASE);   /* disc_gen stays: a client DisconnectNamedPipe dropped is still told so (connection numbers are not reused) */
         if (!live_count(p->n)) unlink((p->n->base + ".ns").c_str());
         bump(p->n);
     }
@@ -1217,7 +1219,9 @@ static WINAPI HANDLE tt_CreateNamedPipeW(const WCHAR *wname, DWORD open_mode, DW
     message = pg->pipe_mode & 4;
     ns_slot *s = &pg->slots[slot];
     if ((uint32_t)slot >= pg->nslots) pg->nslots = (uint32_t)slot + 1;
-    s->state = S_LISTENING; s->server_pid = (uint32_t)getpid(); s->client_pid = 0; s->open_mode = access;
+    __atomic_store_n(&s->server_pid, (uint32_t)getpid(), __ATOMIC_RELEASE);
+    __atomic_store_n(&s->client_pid, (uint32_t)0, __ATOMIC_RELEASE);
+    s->open_mode = access;
     s->listen_seq = __atomic_add_fetch(&pg->seq, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&s->gen, (uint64_t)0, __ATOMIC_RELEASE);
     s->out_size = out_size; s->in_size = in_size; s->sock_id = (uint32_t)getpid(); s->accepting = 0;
@@ -1225,6 +1229,7 @@ static WINAPI HANDLE tt_CreateNamedPipeW(const WCHAR *wname, DWORD open_mode, DW
     __atomic_store_n(&s->c_rd, (uint64_t)0, __ATOMIC_RELEASE);
     __atomic_store_n(&s->c_wr, (uint64_t)0, __ATOMIC_RELEASE);
     __atomic_store_n(&s->s_rd, (uint64_t)0, __ATOMIC_RELEASE);
+    __atomic_store_n(&s->state, (uint32_t)S_LISTENING, __ATOMIC_RELEASE);
     bump(n);
     unguard(n);
     o->u.file.fd = -1;
@@ -1314,8 +1319,8 @@ static WINAPI BOOL tt_ConnectNamedPipe(HANDLE h, void *ov)
     guard(p->n);
     ns_slot *s = slot_of(p);
     if (s->state == S_DISCONNECTED) {   /* takes a client again, after the instances listening already */
-        s->state = S_LISTENING;
         s->listen_seq = __atomic_add_fetch(&p->n->pg->seq, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&s->state, (uint32_t)S_LISTENING, __ATOMIC_RELEASE);
         bump(p->n);
     }
     uint32_t st = s->state;
@@ -1407,7 +1412,8 @@ static WINAPI BOOL tt_DisconnectNamedPipe(HANDLE h)
     /* the client is marked dropped before its connection closes: a read it has waiting wakes to
      * ERROR_PIPE_NOT_CONNECTED, as on Windows (bug: it could see the closed socket first, ERROR_BROKEN_PIPE) */
     __atomic_store_n(&s->disc_gen, s->gen, __ATOMIC_RELEASE);
-    s->state = S_DISCONNECTED; s->client_pid = 0;
+    __atomic_store_n(&s->state, (uint32_t)S_DISCONNECTED, __ATOMIC_RELEASE);
+    __atomic_store_n(&s->client_pid, (uint32_t)0, __ATOMIC_RELEASE);
     bump(p->n);
     unguard(p->n);
     if (fd >= 0) pipe_retire_fd(p, fd);
@@ -1481,13 +1487,13 @@ HANDLE tt_pipe_open_client(const char *name, DWORD access, DWORD flags)
         gen = ++pg->next_gen;
         /* CreateFile's SECURITY_SQOS_PRESENT flags; without them SecurityImpersonation, dynamic tracking */
         sl->c_sqos = flags & 0x00100000u ? (flags >> 16 & 3) | (flags & 0x00040000u /* SECURITY_CONTEXT_TRACKING */ ? 0 : SQOS_STATIC) : 2;
-        sl->state = S_CONNECTED;
+        __atomic_store_n(&sl->client_pid, (uint32_t)getpid(), __ATOMIC_RELEASE);
         __atomic_store_n(&sl->gen, gen, __ATOMIC_RELEASE);
-        sl->client_pid = (uint32_t)getpid();
         __atomic_store_n(&sl->s_wr, (uint64_t)0, __ATOMIC_RELEASE);
         __atomic_store_n(&sl->c_rd, (uint64_t)0, __ATOMIC_RELEASE);
         __atomic_store_n(&sl->c_wr, (uint64_t)0, __ATOMIC_RELEASE);
         __atomic_store_n(&sl->s_rd, (uint64_t)0, __ATOMIC_RELEASE);
+        __atomic_store_n(&sl->state, (uint32_t)S_CONNECTED, __ATOMIC_RELEASE);
         bump(n);
     }
     bool message = pg->pipe_mode & 4;
@@ -1805,14 +1811,14 @@ static BOOL pipe_pid(HANDLE h, ULONG *pid, bool want_client)
     if (!p || !pid) { tt_set_last_error(!p ? not_pipe_error(ref) : ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     ns_slot *s = slot_of(p);
     if (p->server) {
-        if (!want_client) { *pid = s ? s->server_pid : (ULONG)getpid(); return TRUE; }
-        if (!s || s->state != S_CONNECTED) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
-        *pid = s->client_pid;
+        if (!want_client) { *pid = s ? __atomic_load_n(&s->server_pid, __ATOMIC_ACQUIRE) : (ULONG)getpid(); return TRUE; }
+        if (!s || __atomic_load_n(&s->state, __ATOMIC_ACQUIRE) != S_CONNECTED) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+        *pid = __atomic_load_n(&s->client_pid, __ATOMIC_ACQUIRE);
         return TRUE;
     }
     if (client_dropped(p) || ref->u.file.fd < 0) { tt_set_last_error(ERROR_PIPE_NOT_CONNECTED_); return FALSE; }
     if (want_client) { *pid = (ULONG)getpid(); return TRUE; }
-    *pid = s ? s->server_pid : 0;
+    *pid = s ? __atomic_load_n(&s->server_pid, __ATOMIC_ACQUIRE) : 0;
     if (!*pid) {   /* an inherited end without the namespace: the peer of the socket */
         struct ucred cr = {}; socklen_t l = sizeof cr;
         if (!getsockopt(ref->u.file.fd, SOL_SOCKET, SO_PEERCRED, &cr, &l)) *pid = (ULONG)cr.pid;
@@ -2133,7 +2139,8 @@ tt_object *tt_pipe_inherited(int fd, const char *packed, uint32_t flags, bool ov
             sockaddr_un a;
             if (ls >= 0 && fill_addr(a, sp) && !bind(ls, (sockaddr *)&a, sizeof a) && !listen(ls, 4)) {
                 p->listen_fd = ls; p->sock_id = id;
-                p->n->pg->slots[p->slot].sock_id = id; p->n->pg->slots[p->slot].server_pid = id;
+                p->n->pg->slots[p->slot].sock_id = id;
+                __atomic_store_n(&p->n->pg->slots[p->slot].server_pid, id, __ATOMIC_RELEASE);
                 bump(p->n);
             } else if (ls >= 0) close(ls);
             unguard(p->n);
@@ -2403,7 +2410,9 @@ NTSTATUS tt_pipe_query_info(tt_object *o, int cls, void *buf, ULONG len, ULONG_P
         b[0] = p->message ? 1 : 0;                                   /* NamedPipeType */
         b[1] = s ? (s->open_mode == 3 ? 2 : s->open_mode == 1 ? 0 : 1) : 2;   /* NamedPipeConfiguration: inbound 0, outbound 1, full duplex 2 */
         b[2] = p->n ? p->n->pg->max_inst : 1;                         /* MaximumInstances */
-        if (p->n) { guard(p->n); b[3] = (ULONG)live_count(p->n); unguard(p->n); } else b[3] = 1;   /* CurrentInstances */
+        ULONG cur_inst = 1;
+        if (p->n) { guard(p->n); cur_inst = (ULONG)live_count(p->n); unguard(p->n); }
+        b[3] = cur_inst;                                              /* CurrentInstances */
         b[4] = s ? s->in_size : 4096;                                 /* InboundQuota */
         int q = 0, oq = 0;
         size_t lft = 0;

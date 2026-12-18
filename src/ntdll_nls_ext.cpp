@@ -493,10 +493,13 @@ static WINAPI void tt_RtlResetRtlTranslations(const NLSTABLEINFO_ *info)
 {
     NTSTATUS st = ST_SUCCESS;
     if (!info || !tt_probe_read_range(info, sizeof(NLSTABLEINFO_), &st)) return;
+    USHORT cp = info->AnsiTableInfo.CodePage;
+    BOOLEAN mb_ansi = (BOOLEAN)(info->AnsiTableInfo.DBCSCodePage != 0);
+    BOOLEAN mb_oem = (BOOLEAN)(info->OemTableInfo.DBCSCodePage != 0);
     pthread_mutex_lock(&g_nls_lock);
-    g_NlsAnsiCodePage     = info->AnsiTableInfo.CodePage;
-    g_NlsMbCodePageTag    = (BOOLEAN)(info->AnsiTableInfo.DBCSCodePage != 0);
-    g_NlsMbOemCodePageTag = (BOOLEAN)(info->OemTableInfo.DBCSCodePage != 0);
+    g_NlsAnsiCodePage     = cp;
+    g_NlsMbCodePageTag    = mb_ansi;
+    g_NlsMbOemCodePageTag = mb_oem;
     pthread_mutex_unlock(&g_nls_lock);
 }
 

@@ -1651,15 +1651,21 @@ static WINAPI BOOL tt_SetWindowSubclass(HWND h, SUBCLASSPROC_ proc, UINT_PTR id,
 static WINAPI BOOL tt_GetWindowSubclass(HWND h, SUBCLASSPROC_ proc, UINT_PTR id, DWORD_PTR *ref)
 {
     if (ref) *ref = 0;
-    tt::ScopedLock lk(sub_lock);
-    if (!chains) return FALSE;
-    for (;;) {
-        auto it = chains->find(h);
-        if (it == chains->end()) return FALSE;
-        if (it->second->state != CHAIN_INSTALLED) { pthread_cond_wait(&sub_cond, &sub_lock); continue; }
-        for (subclass &s : it->second->procs) if (!s.removed && s.proc == proc && s.id == id) { if (ref) *ref = s.ref; return TRUE; }
-        return FALSE;
+    DWORD_PTR out_ref = 0;
+    bool found = false;
+    {
+        tt::ScopedLock lk(sub_lock);
+        if (!chains) return FALSE;
+        for (;;) {
+            auto it = chains->find(h);
+            if (it == chains->end()) return FALSE;
+            if (it->second->state != CHAIN_INSTALLED) { pthread_cond_wait(&sub_cond, &sub_lock); continue; }
+            for (subclass &s : it->second->procs) if (!s.removed && s.proc == proc && s.id == id) { out_ref = s.ref; found = true; break; }
+            break;
+        }
     }
+    if (found && ref) *ref = out_ref;
+    return found ? TRUE : FALSE;
 }
 static WINAPI BOOL tt_RemoveWindowSubclass(HWND h, SUBCLASSPROC_ proc, UINT_PTR id)
 {
@@ -2389,11 +2395,17 @@ static WINAPI void *tt_ImageList_GetDragImage(POINT *pt, POINT *hotspot)
 {
     if (pt && !tt_mem_writable(pt, sizeof(POINT))) return NULL;
     if (hotspot && !tt_mem_writable(hotspot, sizeof(POINT))) return NULL;
-    tt::ScopedLock l(drag_lock);
-    if (!drag.active || !drag.himl) return NULL;
-    if (pt) { pt->x = drag.x; pt->y = drag.y; }
-    if (hotspot) { hotspot->x = drag.dx_hot; hotspot->y = drag.dy_hot; }
-    return drag.himl;
+    void *himl = NULL;
+    int x = 0, y = 0, dx_hot = 0, dy_hot = 0;
+    {
+        tt::ScopedLock l(drag_lock);
+        if (!drag.active || !drag.himl) return NULL;
+        himl = drag.himl;
+        x = drag.x; y = drag.y; dx_hot = drag.dx_hot; dy_hot = drag.dy_hot;
+    }
+    if (pt) { pt->x = x; pt->y = y; }
+    if (hotspot) { hotspot->x = dx_hot; hotspot->y = dy_hot; }
+    return himl;
 }
 
 /* ================================================================== misc */
@@ -3722,12 +3734,20 @@ HRESULT WINAPI iml_GetDragImage(com_IImageList *, POINT *pt, POINT *hot, const G
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
     if (pt && !tt_mem_writable(pt, sizeof(POINT))) return E_POINTER;
     if (hot && !tt_mem_writable(hot, sizeof(POINT))) return E_POINTER;
-    tt::ScopedLock l(drag_lock);
-    if (!drag.active || !drag.himl) return E_FAIL;
-    HRESULT hr = iml_QI(drag.himl, riid, ppv);
+    GUID iid = *riid;
+    void *out_iface = nullptr;
+    int x = 0, y = 0, dx_hot = 0, dy_hot = 0;
+    HRESULT hr = E_FAIL;
+    {
+        tt::ScopedLock l(drag_lock);
+        if (!drag.active || !drag.himl) return E_FAIL;
+        hr = iml_QI(drag.himl, &iid, &out_iface);
+        x = drag.x; y = drag.y; dx_hot = drag.dx_hot; dy_hot = drag.dy_hot;
+    }
     if (hr >= 0) {
-        if (pt) { pt->x = drag.x; pt->y = drag.y; }
-        if (hot) { hot->x = drag.dx_hot; hot->y = drag.dy_hot; }
+        *ppv = out_iface;
+        if (pt) { pt->x = x; pt->y = y; }
+        if (hot) { hot->x = dx_hot; hot->y = dy_hot; }
     }
     return hr;
 }

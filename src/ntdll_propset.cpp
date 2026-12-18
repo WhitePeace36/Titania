@@ -886,18 +886,19 @@ static WINAPI NTSTATUS tt_RtlQueryPropertySet(void *np, STATPROPSETSTG_ *pstatps
     if (!pstatpsstg) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(pstatpsstg, sizeof(*pstatpsstg), &pst)) return pst;
 
-    tt::ScopedLock l(g_propset_lock);
-    NtPropSetObj *obj = lookup_propset_locked(np);
-    if (!obj) return ST_INVALID_HANDLE;
-
     STATPROPSETSTG_ st = {};
-    st.fmtid = obj->fmtid;
-    st.clsid = obj->clsid;
-    st.grfFlags = obj->flags;
-    st.ctime = obj->ctime;
-    st.mtime = obj->mtime;
-    st.atime = obj->atime;
-    st.dwOSVersion = 0x0002000Au; /* Win32 NT */
+    {
+        tt::ScopedLock l(g_propset_lock);
+        NtPropSetObj *obj = lookup_propset_locked(np);
+        if (!obj) return ST_INVALID_HANDLE;
+        st.fmtid = obj->fmtid;
+        st.clsid = obj->clsid;
+        st.grfFlags = obj->flags;
+        st.ctime = obj->ctime;
+        st.mtime = obj->mtime;
+        st.atime = obj->atime;
+        st.dwOSVersion = 0x0002000Au; /* Win32 NT */
+    }
     memcpy(pstatpsstg, &st, sizeof(st));
     return ST_SUCCESS;
 }
@@ -1439,22 +1440,27 @@ static WINAPI NTSTATUS tt_RtlInitializeRXact(HANDLE RootDirectory, BOOLEAN Commi
 
 static WINAPI NTSTATUS tt_RtlStartRXact(RTL_RXACT_CONTEXT_ *Context)
 {
+    NTSTATUS pst = 0;
     if (!Context) return ST_INVALID_PARAMETER;
-    tt::ScopedLock l(g_rxact_lock);
-    auto it = g_rxacts.find(Context);
-    if (it == g_rxacts.end()) return ST_INVALID_PARAMETER;
-    if (it->second.in_tx) return ST_RXACT_INVALID_STATE;
+    if (!tt_probe_write_range(Context, sizeof(*Context), &pst)) return pst;
+    RTL_RXACT_LOG_ *log = nullptr;
+    {
+        tt::ScopedLock l(g_rxact_lock);
+        auto it = g_rxacts.find(Context);
+        if (it == g_rxacts.end()) return ST_INVALID_PARAMETER;
+        if (it->second.in_tx) return ST_RXACT_INVALID_STATE;
 
-    auto *log = static_cast<RTL_RXACT_LOG_ *>(tt_heap_alloc(sizeof(RTL_RXACT_LOG_), true));
-    if (!log) return ST_NO_MEMORY;
-    log->OperationCount = 0;
-    log->LogSize = sizeof(RTL_RXACT_LOG_);
-    log->LogSizeInUse = sizeof(RTL_RXACT_LOG_);
+        log = static_cast<RTL_RXACT_LOG_ *>(tt_heap_alloc(sizeof(RTL_RXACT_LOG_), true));
+        if (!log) return ST_NO_MEMORY;
+        log->OperationCount = 0;
+        log->LogSize = sizeof(RTL_RXACT_LOG_);
+        log->LogSizeInUse = sizeof(RTL_RXACT_LOG_);
 
-    it->second.owned_log = log;
+        it->second.owned_log = log;
+        it->second.in_tx = true;
+        it->second.actions.clear();
+    }
     Context->RXactLog = log;
-    it->second.in_tx = true;
-    it->second.actions.clear();
     return ST_SUCCESS;
 }
 
@@ -1538,24 +1544,25 @@ static WINAPI NTSTATUS tt_RtlAddAttributeActionToRXact(RTL_RXACT_CONTEXT_ *Conte
 
 static NTSTATUS rxact_apply_impl(RTL_RXACT_CONTEXT_ *Context, bool flush)
 {
+    NTSTATUS pst = 0;
     if (!Context) return ST_INVALID_PARAMETER;
+    if (!tt_probe_write_range(Context, sizeof(*Context), &pst)) return pst;
 
-    HANDLE root_key = nullptr;
+    HANDLE root_key = Context->RootRegistryKey;
     std::vector<RxactAction> ops;
     {
         tt::ScopedLock l(g_rxact_lock);
         auto it = g_rxacts.find(Context);
         if (it == g_rxacts.end()) return ST_INVALID_PARAMETER;
         if (!it->second.in_tx) return ST_RXACT_INVALID_STATE;
-        root_key = Context->RootRegistryKey;
         ops.swap(it->second.actions);
         it->second.in_tx = false;
         if (it->second.owned_log) {
             tt_heap_free(it->second.owned_log);
             it->second.owned_log = nullptr;
         }
-        Context->RXactLog = nullptr;
     }
+    Context->RXactLog = nullptr;
 
     API(nt_del_key, "ntdll", NtDeleteKey,
         NTSTATUS (WINAPI *NtDeleteKey_t)(HANDLE));
@@ -1639,16 +1646,20 @@ static WINAPI NTSTATUS tt_RtlApplyRXactNoFlush(RTL_RXACT_CONTEXT_ *Context)
 
 static WINAPI NTSTATUS tt_RtlAbortRXact(RTL_RXACT_CONTEXT_ *Context)
 {
+    NTSTATUS pst = 0;
     if (!Context) return ST_INVALID_PARAMETER;
-    tt::ScopedLock l(g_rxact_lock);
-    auto it = g_rxacts.find(Context);
-    if (it == g_rxacts.end()) return ST_INVALID_PARAMETER;
-    if (!it->second.in_tx) return ST_RXACT_INVALID_STATE;
-    it->second.actions.clear();
-    it->second.in_tx = false;
-    if (it->second.owned_log) {
-        tt_heap_free(it->second.owned_log);
-        it->second.owned_log = nullptr;
+    if (!tt_probe_write_range(Context, sizeof(*Context), &pst)) return pst;
+    {
+        tt::ScopedLock l(g_rxact_lock);
+        auto it = g_rxacts.find(Context);
+        if (it == g_rxacts.end()) return ST_INVALID_PARAMETER;
+        if (!it->second.in_tx) return ST_RXACT_INVALID_STATE;
+        it->second.actions.clear();
+        it->second.in_tx = false;
+        if (it->second.owned_log) {
+            tt_heap_free(it->second.owned_log);
+            it->second.owned_log = nullptr;
+        }
     }
     Context->RXactLog = nullptr;
     return ST_SUCCESS;

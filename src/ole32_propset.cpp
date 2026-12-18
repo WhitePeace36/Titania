@@ -949,29 +949,43 @@ public:
     {
         if (!n) return S_FALSE;
         if (!ids || !out) return E_INVALIDARG;
-        tt::ScopedLock l(lock);
-        if (reverted()) return cfb::STG_E_REVERTED;
+        if (n > 0x100000u) return E_OUTOFMEMORY;
+        std::vector<ULONG> klist(ids, ids + n);
+        std::vector<WCHAR *> res(n, nullptr);
         bool any = false;
-        for (ULONG i = 0; i < n; i++) {
-            auto it = names.find(ids[i]);
-            out[i] = it == names.end() ? nullptr : co_wstr(it->second);
-            any = any || out[i];
+        {
+            tt::ScopedLock l(lock);
+            if (reverted()) return cfb::STG_E_REVERTED;
+            for (ULONG i = 0; i < n; i++) {
+                auto it = names.find(klist[i]);
+                res[i] = it == names.end() ? nullptr : co_wstr(it->second);
+                any = any || res[i];
+            }
         }
+        for (ULONG i = 0; i < n; i++) out[i] = res[i];
         return any ? S_OK : S_FALSE;
     }
     HRESULT WINAPI WritePropertyNames(ULONG n, const ULONG *ids, WCHAR *const *nm) override
     {
         if (!n) return S_OK;
         if (!ids || !nm) return E_INVALIDARG;
+        if (n > 0x100000u) return E_OUTOFMEMORY;
+        std::vector<ULONG> klist(ids, ids + n);
+        std::vector<cfb::ustr> nlist(n);
+        std::vector<bool> has_nm(n, false);
+        for (ULONG i = 0; i < n; i++) {
+            if (klist[i] == PID_DICTIONARY) continue;
+            if (nm[i]) { has_nm[i] = true; nlist[i] = wz(nm[i]); }
+        }
         tt::ScopedLock l(lock);
         if (reverted()) return cfb::STG_E_REVERTED;
         if (!writable()) return cfb::STG_E_ACCESSDENIED;
         for (ULONG i = 0; i < n; i++) {
-            if (ids[i] == PID_DICTIONARY) continue;   /* skipped, S_OK (Win11 26100) */
-            if (ids[i] == PID_CODEPAGE || ids[i] >= PID_LOCALE || !nm[i]) return cfb::STG_E_INVALIDPARAMETER;
+            if (klist[i] == PID_DICTIONARY) continue;   /* skipped, S_OK (Win11 26100) */
+            if (klist[i] == PID_CODEPAGE || klist[i] >= PID_LOCALE || !has_nm[i]) return cfb::STG_E_INVALIDPARAMETER;
             ULONG other;
-            if (find_name(nm[i], &other) && other != ids[i]) return cfb::STG_E_INVALIDPARAMETER;
-            names[ids[i]] = wz(nm[i]);
+            if (find_name((const WCHAR *)nlist[i].c_str(), &other) && other != klist[i]) return cfb::STG_E_INVALIDPARAMETER;
+            names[klist[i]] = nlist[i];
         }
         return changed();
     }
@@ -979,10 +993,12 @@ public:
     {
         if (!n) return S_OK;
         if (!ids) return E_INVALIDARG;
+        if (n > 0x100000u) return E_OUTOFMEMORY;
+        std::vector<ULONG> klist(ids, ids + n);
         tt::ScopedLock l(lock);
         if (reverted()) return cfb::STG_E_REVERTED;
         if (!writable()) return cfb::STG_E_ACCESSDENIED;
-        for (ULONG i = 0; i < n; i++) names.erase(ids[i]);
+        for (ULONG i = 0; i < n; i++) names.erase(klist[i]);
         return changed();
     }
     HRESULT WINAPI Commit(DWORD f) override
@@ -1031,12 +1047,15 @@ public:
     HRESULT WINAPI Stat(STATPROPSETSTG_ *st) override
     {
         if (!st) return E_INVALIDARG;
-        tt::ScopedLock l(lock);
-        if (reverted()) return cfb::STG_E_REVERTED;
-        memset(st, 0, sizeof *st);
-        st->fmtid = fmtid; st->clsid = clsid;
-        st->grfFlags = (cp == CP_UNICODE ? 0u : (DWORD)PROPSETFLAG_ANSI) | (flags & (PROPSETFLAG_NONSIMPLE | PROPSETFLAG_CASE_SENSITIVE));
-        st->dwOSVersion = osver;
+        STATPROPSETSTG_ local = {};
+        {
+            tt::ScopedLock l(lock);
+            if (reverted()) return cfb::STG_E_REVERTED;
+            local.fmtid = fmtid; local.clsid = clsid;
+            local.grfFlags = (cp == CP_UNICODE ? 0u : (DWORD)PROPSETFLAG_ANSI) | (flags & (PROPSETFLAG_NONSIMPLE | PROPSETFLAG_CASE_SENSITIVE));
+            local.dwOSVersion = osver;
+        }
+        *st = local;
         return S_OK;
     }
 };

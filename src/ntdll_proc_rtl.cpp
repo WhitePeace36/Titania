@@ -607,22 +607,30 @@ static WINAPI WCHAR *tt_RtlQueryTagHeap(HANDLE heap, ULONG flags, USHORT tag_ind
     if (tag_info && !tt_probe_write_range(tag_info, sizeof(*tag_info), &pst)) return nullptr;
     if (tag_index == 0) return nullptr;
 
-    tt::ScopedLock l(g_heap_extra_lock);
-    auto it = g_heap_tags.find(heap);
-    if (it == g_heap_tags.end()) return nullptr;
-    if (tag_index > it->second.tags.size()) return nullptr;
-    HeapTagRecord &rec = it->second.tags[tag_index - 1];
+    RTL_HEAP_TAG_INFO_ out_info = {};
+    WCHAR *name = nullptr;
+    {
+        tt::ScopedLock l(g_heap_extra_lock);
+        auto it = g_heap_tags.find(heap);
+        if (it == g_heap_tags.end()) return nullptr;
+        if (tag_index > it->second.tags.size()) return nullptr;
+        HeapTagRecord &rec = it->second.tags[tag_index - 1];
+        out_info.NumberOfAllocations = rec.allocs;
+        out_info.NumberOfFrees = rec.frees;
+        out_info.BytesAllocated = rec.bytes;
+        if (reset_counters) {
+            rec.allocs = 0;
+            rec.frees = 0;
+            rec.bytes = 0;
+        }
+        name = rec.name;
+    }
     if (tag_info) {
-        tag_info->NumberOfAllocations = rec.allocs;
-        tag_info->NumberOfFrees = rec.frees;
-        tag_info->BytesAllocated = rec.bytes;
+        tag_info->NumberOfAllocations = out_info.NumberOfAllocations;
+        tag_info->NumberOfFrees = out_info.NumberOfFrees;
+        tag_info->BytesAllocated = out_info.BytesAllocated;
     }
-    if (reset_counters) {
-        rec.allocs = 0;
-        rec.frees = 0;
-        rec.bytes = 0;
-    }
-    return rec.name;
+    return name;
 }
 
 /* ================================================================== Locks & Critical Sections */
@@ -1195,9 +1203,13 @@ static WINAPI NTSTATUS tt_RtlQueryWnfStateDataWithExplicitScope(ULONG *stamp_out
     (void)cb; (void)ctx; (void)type_id; (void)scope;
     NTSTATUS pst = 0;
     if (stamp_out && !tt_probe_write_range(stamp_out, sizeof *stamp_out, &pst)) return pst;
-    tt::ScopedLock l(g_wnf_mu);
-    auto it = g_wnf_store.find(state_name);
-    if (stamp_out) *stamp_out = (it != g_wnf_store.end()) ? it->second.change_stamp : 0u;
+    ULONG st_val = 0;
+    {
+        tt::ScopedLock l(g_wnf_mu);
+        auto it = g_wnf_store.find(state_name);
+        st_val = (it != g_wnf_store.end()) ? it->second.change_stamp : 0u;
+    }
+    if (stamp_out) *stamp_out = st_val;
     return ST_SUCCESS;
 }
 
@@ -1233,14 +1245,23 @@ static WINAPI NTSTATUS tt_RtlQueryFeatureConfiguration(ULONG feat_id, ULONG cfg_
     NTSTATUS pst = 0;
     if (stamp && !tt_probe_write_range(stamp, sizeof *stamp, &pst)) return pst;
     if (cfg && !tt_probe_write_range(cfg, 12, &pst)) return pst;
-    tt::ScopedLock l(g_feat_mu);
-    if (stamp) *stamp = g_feat_stamp;
-    auto it = g_feat_store.find(feat_id);
-    if (it == g_feat_store.end()) return ST_NOT_FOUND_P;
-    if (cfg) {
-        ULONG out[3] = { it->second.feature_id, (it->second.priority & 0xFu) | ((it->second.enabled_state & 3u) << 4) | ((it->second.variant & 0x3Fu) << 8), it->second.variant_payload };
-        memcpy(cfg, out, sizeof out);
+    ULONG64 st_val = 0;
+    bool found = false;
+    ULONG out[3] = {};
+    {
+        tt::ScopedLock l(g_feat_mu);
+        st_val = g_feat_stamp;
+        auto it = g_feat_store.find(feat_id);
+        if (it != g_feat_store.end()) {
+            found = true;
+            out[0] = it->second.feature_id;
+            out[1] = (it->second.priority & 0xFu) | ((it->second.enabled_state & 3u) << 4) | ((it->second.variant & 0x3Fu) << 8);
+            out[2] = it->second.variant_payload;
+        }
     }
+    if (stamp) *stamp = st_val;
+    if (!found) return ST_NOT_FOUND_P;
+    if (cfg) memcpy(cfg, out, sizeof out);
     return ST_SUCCESS;
 }
 
@@ -1250,8 +1271,12 @@ static WINAPI NTSTATUS tt_RtlQueryAllFeatureConfigurations(ULONG cfg_type, ULONG
     NTSTATUS pst = 0;
     if (stamp && !tt_probe_write_range(stamp, sizeof *stamp, &pst)) return pst;
     if (count && !tt_probe_write_range(count, sizeof *count, &pst)) return pst;
-    tt::ScopedLock l(g_feat_mu);
-    if (stamp) *stamp = g_feat_stamp;
+    ULONG64 st_val = 0;
+    {
+        tt::ScopedLock l(g_feat_mu);
+        st_val = g_feat_stamp;
+    }
+    if (stamp) *stamp = st_val;
     if (count) *count = 0;
     return ST_SUCCESS;
 }
@@ -1330,9 +1355,12 @@ static WINAPI NTSTATUS tt_RtlCreateUmsCompletionList(void **out)
     auto o = std::make_shared<UmsListObj>();
     PAPI(ce, "kernel32", CreateEventW, WINAPI HANDLE (*CreateEventW_t)(void *, BOOL, BOOL, const WCHAR *));
     if (ce) o->ev = ce(nullptr, TRUE, FALSE, nullptr);
-    tt::ScopedLock l(g_ums_mu);
-    uintptr_t id = (g_ums_next += 4u) | 2u;
-    g_ums_lists[id] = std::move(o);
+    uintptr_t id = 0;
+    {
+        tt::ScopedLock l(g_ums_mu);
+        id = (g_ums_next += 4u) | 2u;
+        g_ums_lists[id] = std::move(o);
+    }
     *out = (void *)id;
     return ST_SUCCESS;
 }
@@ -1367,10 +1395,14 @@ static WINAPI NTSTATUS tt_RtlGetUmsCompletionListEvent(void *list, HANDLE *ev_ou
     if (!ev_out) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(ev_out, sizeof *ev_out, &pst)) return pst;
     *ev_out = nullptr;
-    tt::ScopedLock l(g_ums_mu);
-    auto it = g_ums_lists.find((uintptr_t)list);
-    if (it == g_ums_lists.end()) return ST_INVALID_PARAMETER;
-    *ev_out = it->second->ev;
+    HANDLE ev = nullptr;
+    {
+        tt::ScopedLock l(g_ums_mu);
+        auto it = g_ums_lists.find((uintptr_t)list);
+        if (it == g_ums_lists.end()) return ST_INVALID_PARAMETER;
+        ev = it->second->ev;
+    }
+    *ev_out = ev;
     return ST_SUCCESS;
 }
 
@@ -1380,9 +1412,12 @@ static WINAPI NTSTATUS tt_RtlCreateUmsThreadContext(void **out)
     if (!out) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(out, sizeof *out, &pst)) return pst;
     auto o = std::make_shared<UmsCtxObj>();
-    tt::ScopedLock l(g_ums_mu);
-    uintptr_t id = (g_ums_next += 4u) | 2u;
-    g_ums_ctxs[id] = std::move(o);
+    uintptr_t id = 0;
+    {
+        tt::ScopedLock l(g_ums_mu);
+        id = (g_ums_next += 4u) | 2u;
+        g_ums_ctxs[id] = std::move(o);
+    }
     *out = (void *)id;
     return ST_SUCCESS;
 }
@@ -1422,9 +1457,15 @@ static WINAPI NTSTATUS tt_RtlRestoreBootStatusDefaults(HANDLE h) { (void)h; retu
 static WINAPI NTSTATUS tt_RtlRestoreSystemBootStatusDefaults(void) { return ST_SUCCESS; }
 static WINAPI NTSTATUS tt_RtlCheckPortableOperatingSystem(BOOLEAN *is_portable)
 {
+    NTSTATUS pst = 0;
     if (!is_portable) return ST_INVALID_PARAMETER;
-    tt::ScopedLock l(g_proc_rtl_ext_mu);
-    *is_portable = g_portable_os;
+    if (!tt_probe_write_range(is_portable, sizeof *is_portable, &pst)) return pst;
+    BOOLEAN val = FALSE;
+    {
+        tt::ScopedLock l(g_proc_rtl_ext_mu);
+        val = g_portable_os;
+    }
+    *is_portable = val;
     return ST_SUCCESS;
 }
 static WINAPI NTSTATUS tt_RtlSetPortableOperatingSystem(BOOLEAN is_portable)

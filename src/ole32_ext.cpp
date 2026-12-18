@@ -1657,26 +1657,34 @@ public:
                     return DV_E_FORMATETC_;
                 }
             }
+            bool same = false;
+            DWORD same_conn = 0;
             for (auto &s : slots_) {
                 bool cf_match = (s.fmt.cfFormat == reg_fmt.cfFormat) ||
                                 (is_dib_or_bm(s.fmt.cfFormat) && is_dib_or_bm(reg_fmt.cfFormat)) ||
                                 (reg_fmt.cfFormat == 0 && is_pres_fmt(s.fmt.cfFormat)) ||
                                 (s.fmt.cfFormat == 0 && is_pres_fmt(reg_fmt.cfFormat));
                 if (cf_match && s.fmt.dwAspect == reg_fmt.dwAspect && s.fmt.lindex == reg_fmt.lindex) {
-                    if (conn) *conn = s.conn;
-                    return CACHE_S_SAMECACHE_;
+                    same = true;
+                    same_conn = s.conn;
+                    break;
                 }
             }
-            new_conn = next_conn_++;
-            CacheSlot cs{};
-            cs.conn = new_conn;
-            cs.fmt = reg_fmt;
-            cs.advf = advf;
-            slots_.push_back(cs);
-            dirty_ = true;
-            if (running_data_ && !(advf & 0x08 /* ADVFCACHE_NOHANDLER */)) {
-                run_box = running_data_;
-                run_box->add_ref();
+            if (same) {
+                new_conn = same_conn;
+                vhr = CACHE_S_SAMECACHE_;
+            } else {
+                new_conn = next_conn_++;
+                CacheSlot cs{};
+                cs.conn = new_conn;
+                cs.fmt = reg_fmt;
+                cs.advf = advf;
+                slots_.push_back(cs);
+                dirty_ = true;
+                if (running_data_ && !(advf & 0x08 /* ADVFCACHE_NOHANDLER */)) {
+                    run_box = running_data_;
+                    run_box->add_ref();
+                }
             }
         }
         if (run_box) {
@@ -1731,20 +1739,22 @@ public:
     HRESULT WINAPI EnumCache(IEnumSTATDATA_ **out) override
     {
         if (!out) return E_POINTER;
-        tt::ScopedLock l(lock_);
         std::vector<STATDATA_> v;
-        for (const auto &s : slots_) {
-            STATDATA_ sd{};
-            sd.formatetc = s.fmt;
-            sd.advf = s.advf;
-            sd.dwConnection = s.conn;
-            v.push_back(sd);
-            if (s.fmt.cfFormat == 8 /* CF_DIB */) {
-                STATDATA_ bm{};
-                bm.formatetc = { 2 /* CF_BITMAP */, nullptr, s.fmt.dwAspect, s.fmt.lindex, 16 /* TYMED_GDI */ };
-                bm.advf = s.advf;
-                bm.dwConnection = s.conn;
-                v.push_back(bm);
+        {
+            tt::ScopedLock l(lock_);
+            for (const auto &s : slots_) {
+                STATDATA_ sd{};
+                sd.formatetc = s.fmt;
+                sd.advf = s.advf;
+                sd.dwConnection = s.conn;
+                v.push_back(sd);
+                if (s.fmt.cfFormat == 8 /* CF_DIB */) {
+                    STATDATA_ bm{};
+                    bm.formatetc = { 2 /* CF_BITMAP */, nullptr, s.fmt.dwAspect, s.fmt.lindex, 16 /* TYMED_GDI */ };
+                    bm.advf = s.advf;
+                    bm.dwConnection = s.conn;
+                    v.push_back(bm);
+                }
             }
         }
         *out = new (std::nothrow) EnumStatData(std::move(v));
@@ -1754,22 +1764,23 @@ public:
     HRESULT WINAPI SetData(FORMATETC_ *fmt, STGMEDIUM_ *med, BOOL release) override
     {
         if (!fmt || !med) return E_INVALIDARG;
+        FORMATETC_ flocal = *fmt;
         MedBox *drop = nullptr;
         bool matched = false;
         SIZE_ ext = extent_of_med(*med);
         {
             tt::ScopedLock l(lock_);
             for (auto &s : slots_) {
-                bool cf_match = (s.fmt.cfFormat == fmt->cfFormat) ||
-                                (is_dib_or_bm(s.fmt.cfFormat) && is_dib_or_bm(fmt->cfFormat)) ||
-                                (s.fmt.cfFormat == 0 && is_pres_fmt(fmt->cfFormat));
-                if (cf_match && s.fmt.dwAspect == fmt->dwAspect) { matched = true; break; }
+                bool cf_match = (s.fmt.cfFormat == flocal.cfFormat) ||
+                                (is_dib_or_bm(s.fmt.cfFormat) && is_dib_or_bm(flocal.cfFormat)) ||
+                                (s.fmt.cfFormat == 0 && is_pres_fmt(flocal.cfFormat));
+                if (cf_match && s.fmt.dwAspect == flocal.dwAspect) { matched = true; break; }
             }
         }
         if (!matched) return OLE_E_BLANK_;
         STGMEDIUM_ stored{};
         bool converted_dib = false;
-        if (fmt->cfFormat == 2 /* CF_BITMAP */ && med->tymed == 16 /* TYMED_GDI */ && med->u.hBitmap) {
+        if (flocal.cfFormat == 2 /* CF_BITMAP */ && med->tymed == 16 /* TYMED_GDI */ && med->u.hBitmap) {
             HANDLE dib = dib_from_bitmap(med->u.hBitmap);
             if (dib) {
                 stored.tymed = 1 /* TYMED_HGLOBAL */;
@@ -1793,13 +1804,13 @@ public:
         {
             tt::ScopedLock l(lock_);
             for (auto &s : slots_) {
-                bool cf_match = (s.fmt.cfFormat == fmt->cfFormat) ||
-                                (is_dib_or_bm(s.fmt.cfFormat) && is_dib_or_bm(fmt->cfFormat)) ||
-                                (s.fmt.cfFormat == 0 && is_pres_fmt(fmt->cfFormat));
-                if (cf_match && s.fmt.dwAspect == fmt->dwAspect) {
-                    if (s.fmt.cfFormat == 0 && fmt->cfFormat) {
-                        s.fmt.cfFormat = (fmt->cfFormat == 2) ? 8 : fmt->cfFormat;
-                        s.fmt.tymed = (fmt->cfFormat == 2) ? 1 : fmt->tymed;
+                bool cf_match = (s.fmt.cfFormat == flocal.cfFormat) ||
+                                (is_dib_or_bm(s.fmt.cfFormat) && is_dib_or_bm(flocal.cfFormat)) ||
+                                (s.fmt.cfFormat == 0 && is_pres_fmt(flocal.cfFormat));
+                if (cf_match && s.fmt.dwAspect == flocal.dwAspect) {
+                    if (s.fmt.cfFormat == 0 && flocal.cfFormat) {
+                        s.fmt.cfFormat = (flocal.cfFormat == 2) ? 8 : flocal.cfFormat;
+                        s.fmt.tymed = (flocal.cfFormat == 2) ? 1 : flocal.tymed;
                     }
                     drop = s.box;
                     s.box = nb;
@@ -1955,11 +1966,12 @@ public:
     HRESULT WINAPI QueryGetData(FORMATETC_ *fmt) override
     {
         if (!fmt) return E_INVALIDARG;
+        FORMATETC_ flocal = *fmt;
         tt::ScopedLock l(lock_);
         for (const auto &s : slots_)
             if ((s.box || (stg_ && !s.stream_name.empty())) &&
-                (s.fmt.cfFormat == fmt->cfFormat || (is_dib_or_bm(s.fmt.cfFormat) && is_dib_or_bm(fmt->cfFormat))) &&
-                (s.fmt.dwAspect & fmt->dwAspect))
+                (s.fmt.cfFormat == flocal.cfFormat || (is_dib_or_bm(s.fmt.cfFormat) && is_dib_or_bm(flocal.cfFormat))) &&
+                (s.fmt.dwAspect & flocal.dwAspect))
                 return S_OK;
         return DV_E_FORMATETC_;
     }
@@ -1974,9 +1986,11 @@ public:
     {
         if (!out) return E_POINTER;
         if (dir != 1 /* DATADIR_GET */) { *out = nullptr; return E_NOTIMPL; }
-        tt::ScopedLock l(lock_);
         std::vector<FORMATETC_> v;
-        for (const auto &s : slots_) v.push_back(s.fmt);
+        {
+            tt::ScopedLock l(lock_);
+            for (const auto &s : slots_) v.push_back(s.fmt);
+        }
         *out = new (std::nothrow) FormatEtcEnum(std::move(v));
         return *out ? S_OK : E_OUTOFMEMORY;
     }
@@ -2028,12 +2042,15 @@ public:
     HRESULT WINAPI GetAdvise(DWORD *aspects, DWORD *advf, tt::IUnknown **sink) override
     {
         UnkBox *b = nullptr;
+        DWORD a = 0, f = 0;
         {
             tt::ScopedLock l(lock_);
-            if (aspects) *aspects = view_aspects_;
-            if (advf) *advf = view_advf_;
+            a = view_aspects_;
+            f = view_advf_;
             if (sink && view_sink_) { b = view_sink_; b->add_ref(); }
         }
+        if (aspects) *aspects = a;
+        if (advf) *advf = f;
         if (sink) {
             if (b) { b->ptr->AddRef(); *sink = b->ptr; b->release(); }
             else *sink = nullptr;
@@ -2656,8 +2673,9 @@ public:
     {
         if (!sz) return E_INVALIDARG;
         if (!IsRunning()) return OLE_E_NOTRUNNING_;
+        SIZE_ s = *sz;
         tt::ScopedLock l(lock_);
-        extent_ = *sz;
+        extent_ = s;
         return S_OK;
     }
     HRESULT WINAPI GetExtent(DWORD aspect, SIZE_ *sz) override
@@ -2665,8 +2683,12 @@ public:
         if (!sz) return E_POINTER;
         if (cache_->GetExtent(aspect, -1, nullptr, sz) == S_OK) return S_OK;
         if (!IsRunning()) { sz->cx = 0; sz->cy = 0; return OLE_E_BLANK_; }
-        tt::ScopedLock l(lock_);
-        *sz = extent_;
+        SIZE_ s = {};
+        {
+            tt::ScopedLock l(lock_);
+            s = extent_;
+        }
+        *sz = s;
         return S_OK;
     }
     HRESULT WINAPI Advise(tt::IUnknown *sink, DWORD *conn) override
@@ -3263,13 +3285,14 @@ static WINAPI HRESULT tt_CoRegisterActivationFilter(tt::IUnknown *filter)
 static WINAPI HRESULT tt_CoRegisterChannelHook(const GUID *ext_uuid, tt::IUnknown *hook)
 {
     if (!ext_uuid || !hook) return E_INVALIDARG;
+    GUID id = *ext_uuid;
     hook->AddRef();
     tt::IUnknown *old = nullptr;
     {
         tt::ScopedLock l(g_com_ext_lock);
-        auto it = g_channel_hooks.find(*ext_uuid);
+        auto it = g_channel_hooks.find(id);
         if (it != g_channel_hooks.end()) old = it->second;
-        g_channel_hooks[*ext_uuid] = hook;
+        g_channel_hooks[id] = hook;
     }
     if (old) old->Release();
     return S_OK;

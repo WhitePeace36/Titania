@@ -310,10 +310,11 @@ static WINAPI BOOL tt_SetThreadGroupAffinity(HANDLE h, const GROUP_AFFINITY_ *ga
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    DWORD_PTR mask = ga->Mask;
     if (prev) { memset(prev, 0, sizeof *prev); prev->Mask = tt_thread_get_affinity(t); }
     pthread_mutex_lock(&tt_threads_lock);
-    if (ga->Mask & ~process_mask()) proc_affinity = 0;   /* every CPU of the group */
-    t->affinity = ga->Mask ? ga->Mask : process_mask();
+    if (mask & ~process_mask()) proc_affinity = 0;   /* every CPU of the group */
+    t->affinity = mask ? mask : process_mask();
     apply_thread(t);
     pthread_mutex_unlock(&tt_threads_lock);
     return TRUE;
@@ -419,8 +420,8 @@ static WINAPI LONG tt_SetThreadDescription(HANDLE h, LPCWSTR d)
             if (t == tt_current()) {
                 prctl(PR_SET_NAME, s, 0, 0, 0);
             } else {
-                pid_t tid = __atomic_load_n(&t->tid, __ATOMIC_ACQUIRE);
-                if (tid > 0) {
+                pid_t tid = (pid_t)tt_thread_id(t);
+                if (tid > 0 && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
                     char path[64];
                     snprintf(path, sizeof path, "/proc/self/task/%d/comm", (int)tid);
                     int fd = open(path, O_WRONLY | O_CLOEXEC);
@@ -456,12 +457,22 @@ static WINAPI LONG tt_GetThreadDescription(HANDLE h, WCHAR **out)
 size_t tt_thread_copy_description(tt_thread *t, WCHAR *out, size_t cap)
 {
     if (!t) return 0;
-    pthread_mutex_lock(&desc_lock);
-    const WCHAR *d = t->description;
-    size_t n = d ? tt_wcslen(d) : 0;
-    if (n > 0x7FFFu) n = 0x7FFFu;
-    if (out && n <= cap && n > 0) memcpy(out, d, n * sizeof(WCHAR));
-    pthread_mutex_unlock(&desc_lock);
+    WCHAR stack_buf[256];
+    std::vector<WCHAR> heap_buf;
+    const WCHAR *src = nullptr;
+    size_t n = 0;
+    {
+        pthread_mutex_lock(&desc_lock);
+        const WCHAR *d = t->description;
+        n = d ? tt_wcslen(d) : 0;
+        if (n > 0x7FFFu) n = 0x7FFFu;
+        if (out && n <= cap && n > 0) {
+            if (n <= 256) { memcpy(stack_buf, d, n * sizeof(WCHAR)); src = stack_buf; }
+            else { heap_buf.assign(d, d + n); src = heap_buf.data(); }
+        }
+        pthread_mutex_unlock(&desc_lock);
+    }
+    if (src) memcpy(out, src, n * sizeof(WCHAR));
     return n;
 }
 /* WOW64: a process is 32-bit when it runs in the 32-bit runtime (ELF class of /proc/<pid>/exe);

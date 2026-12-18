@@ -1457,8 +1457,9 @@ ULONG WINAPI CreateErrorInfoTearOff::Release() { return outer->Release(); }
 HRESULT WINAPI CreateErrorInfoTearOff::SetGUID(const GUID *rguid)
 {
     if (!rguid) return E_INVALIDARG;
+    GUID g = *rguid;
     tt::ScopedLock l(outer->lock);
-    outer->guid = *rguid;
+    outer->guid = g;
     return S_OK;
 }
 HRESULT WINAPI CreateErrorInfoTearOff::SetSource(const WCHAR *s) { return outer->set_bstr(&outer->source, s); }

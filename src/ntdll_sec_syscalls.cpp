@@ -1283,11 +1283,13 @@ static WINAPI NTSTATUS_S tt_RtlQueryProtectedPolicy(const GUID *guid, ULONG_PTR 
     if (!tt_probe_read_range(guid, 16, &pst)) return (NTSTATUS_S)pst;
     memcpy(&k.lo, guid, 8);
     memcpy(&k.hi, (const BYTE *)guid + 8, 8);
+    ULONG_PTR out = 0;
     pthread_mutex_lock(&g_ppol_mu);
     auto it = g_ppol_map.find(k);
     bool found = (it != g_ppol_map.end());
-    if (found) *val = it->second;
+    if (found) out = it->second;
     pthread_mutex_unlock(&g_ppol_mu);
+    if (found) *val = out;
     return found ? ST_OK : ST_NOT_FOUND_S;
 }
 

@@ -651,8 +651,9 @@ extern "C" uintptr_t tt_stack_overflow_magic(void);
 static bool so_show_return(tt_thread *t, void *uc)
 {
     uintptr_t magic = tt_stack_overflow_magic();
-    if (!magic || !t->so_slot || UC_PC(uc) != magic) return false;
-    CTX_PC(t->susp_ctx) = (uintptr_t)t->so_ret;
+    CONTEXT *sctx = __atomic_load_n(&t->susp_ctx, __ATOMIC_ACQUIRE);
+    if (!magic || !t->so_slot || !sctx || UC_PC(uc) != magic) return false;
+    CTX_PC(sctx) = (uintptr_t)t->so_ret;
     return true;
 }
 /* susp_ctx and susp_shown are written by the stopping thread's handler and by context calls on other threads: each
@@ -1257,13 +1258,15 @@ static bool pe_changed(const CONTEXT *set, const CONTEXT *shown)
 static void pe_arm(tt_thread *t, void *uc)
 {
     pe_rec *tab = __atomic_load_n(&pe_recs, __ATOMIC_ACQUIRE);
-    if (!tab || (!pe_changed(t->susp_ctx, t->susp_shown) && !(t->susp_ymm & 2))) return;   /* a round trip: nothing to do */
+    CONTEXT *sctx = __atomic_load_n(&t->susp_ctx, __ATOMIC_ACQUIRE);
+    CONTEXT *sshown = __atomic_load_n(&t->susp_shown, __ATOMIC_ACQUIRE);
+    if (!tab || !sctx || !sshown || (!pe_changed(sctx, sshown) && !(t->susp_ymm & 2))) return;   /* a round trip: nothing to do */
     uintptr_t *slot = t->susp_pe_slot;
     if (t->susp_pe_pend) {   /* still pending there: the context set is replaced (it applies against the first view) */
         pe_rec *r = &tab[t->susp_pe_rec];
         uint32_t v = __atomic_load_n(&r->state, __ATOMIC_ACQUIRE);
         if ((v & 3) == 2 && r->slot == slot && pe_rec_take(r, v, 1)) {
-            memcpy(&r->set.c, t->susp_ctx, sizeof r->set.c);
+            memcpy(&r->set.c, sctx, sizeof r->set.c);
             if (t->susp_ymm & 2) { memcpy(r->ymmh, t->susp_ymmh, 256); r->ymm = 1; }
             __atomic_store_n(&r->state, (v & ~3u) | 2, __ATOMIC_RELEASE);
         }
@@ -1275,8 +1278,8 @@ static void pe_arm(tt_thread *t, void *uc)
     else r = pe_rec_claim(t, slot, UC_SP(uc), &gen);
     if (!r) { tt_log("SetThreadContext: more than %d pending at returns to the program, this one is dropped\n", (int)PE_RECS); return; }
     r->slot = slot; r->ra = t->susp_pe_ra;
-    memcpy(&r->shown.c, t->susp_shown, sizeof r->shown.c);
-    memcpy(&r->set.c, t->susp_ctx, sizeof r->set.c);
+    memcpy(&r->shown.c, sshown, sizeof r->shown.c);
+    memcpy(&r->set.c, sctx, sizeof r->set.c);
     r->ymm = t->susp_ymm & 2 ? 1 : 0;
     if (r->ymm) memcpy(r->ymmh, t->susp_ymmh, 256);
     *slot = (uintptr_t)tt_pe_ret_tramp;
@@ -1357,6 +1360,7 @@ static void susp_ymm_take(tt_thread *t, void *ucv)
 }
 static void suspend_handler(int sig, siginfo_t *si, void *ucv)
 {
+    struct ErrnoGuard { int e; ~ErrnoGuard() { errno = e; } } eg{errno};
     if (si && tt_signal_foreign(sig, si, ucv)) return;
     if (!tt_thread_has_teb()) return;   /* not a Titania thread */
     tt_thread *t = tt_current();
@@ -1368,16 +1372,18 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
         if (!(tt_ns_blocked && tt_nosuspend == 1 && in_waiting_syscall(ucv))) {
             tt_suspend_pending = 1;
             pe_walk pw;   /* (not walked when the view is kept anyway; a racy read, rechecked below) */
-            bool pe = !t->susp_dirty && !t->susp_seen && pe_find(t, ucv, &pw);
+            bool pe = !__atomic_load_n(&t->susp_dirty, __ATOMIC_RELAXED) && !__atomic_load_n(&t->susp_seen, __ATOMIC_RELAXED) && pe_find(t, ucv, &pw);
             susp_ctx_lock(t);
-            if (!t->susp_dirty && !t->susp_seen) {   /* what GetThreadContext shows if it never gets out */
-                tt_ucontext_to_context(ucv, t->susp_ctx);
+            CONTEXT *sctx = __atomic_load_n(&t->susp_ctx, __ATOMIC_ACQUIRE);
+            CONTEXT *sshown = __atomic_load_n(&t->susp_shown, __ATOMIC_ACQUIRE);
+            if (sctx && !t->susp_dirty && !t->susp_seen) {   /* what GetThreadContext shows if it never gets out */
+                tt_ucontext_to_context(ucv, sctx);
                 susp_ymm_take(t, ucv);
                 bool at_so = so_show_return(t, ucv);
                 t->susp_pe = false;
-                if (pe && t->susp_shown) pe_show(t, &pw, t->susp_ctx);
-                else if (!at_so && t->susp_shown) mask_host_context(t, ucv, t->susp_ctx);
-                if (t->susp_shown) { memcpy(t->susp_shown, t->susp_ctx, sizeof *t->susp_shown); t->susp_rgn = true; }
+                if (pe && sshown) pe_show(t, &pw, sctx);
+                else if (!at_so && sshown) mask_host_context(t, ucv, sctx);
+                if (sshown) { memcpy(sshown, sctx, sizeof *sshown); t->susp_rgn = true; }
             }
             susp_ctx_unlock(t);
             __atomic_store_n(&t->susp_in, tt_ns_blocked ? 4 : 2, __ATOMIC_RELEASE);
@@ -1387,19 +1393,16 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
             return;
         }
     } else if (!force && (pc_no_stop(ucv) || ldso_lock_held(t->tid))) {
-        int saved_errno = errno;
         /* (holding a dynamic-linker lock, the return from a libc call is no place to stop: the constructor that made
          * the call goes on under the lock. The return from the dlopen is.) */
         bool dl = nldso_locks && ldso_lock_held(t->tid);
         suspend_at_return(ucv, dl);
-        errno = saved_errno;
         __atomic_store_n(&t->susp_dl, dl, __ATOMIC_RELAXED);
         __atomic_add_fetch(&susp_busy_answers, 1, __ATOMIC_RELAXED);
         __atomic_store_n(&t->susp_in, 3, __ATOMIC_RELEASE);
         futex_op(&t->susp_ack, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL);
         return;
     }
-    int saved_errno = errno;
     pe_walk pw;
     bool pe = pe_find(t, ucv, &pw);
     susp_ctx_lock(t);
@@ -1407,12 +1410,14 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
      * inside the region; it stays what the program sees, and a SetThreadContext is merged against it. Bug: the real
      * stop replaced it but kept the merge, so two GetThreadContext calls returned different contexts and a register
      * set to a value equal to the stale one (often 0) was dropped.) */
-    bool fresh = !t->susp_dirty && !t->susp_seen;
-    if (fresh) { tt_ucontext_to_context(ucv, t->susp_ctx); susp_ymm_take(t, ucv); t->susp_rgn = t->susp_pe = false; }
+    CONTEXT *sctx = __atomic_load_n(&t->susp_ctx, __ATOMIC_ACQUIRE);
+    CONTEXT *sshown = __atomic_load_n(&t->susp_shown, __ATOMIC_ACQUIRE);
+    bool fresh = sctx && !t->susp_dirty && !t->susp_seen;
+    if (fresh) { tt_ucontext_to_context(ucv, sctx); susp_ymm_take(t, ucv); t->susp_rgn = t->susp_pe = false; }
     bool at_overflow_return = fresh && so_show_return(t, ucv);
-    if (fresh && pe && t->susp_shown) { pe_show(t, &pw, t->susp_ctx); memcpy(t->susp_shown, t->susp_ctx, sizeof *t->susp_shown); }
-    else if (fresh && !at_overflow_return && t->susp_shown && mask_host_context(t, ucv, t->susp_ctx)) {
-        memcpy(t->susp_shown, t->susp_ctx, sizeof *t->susp_shown);
+    if (fresh && pe && sshown) { pe_show(t, &pw, sctx); memcpy(sshown, sctx, sizeof *sshown); }
+    else if (fresh && !at_overflow_return && sshown && mask_host_context(t, ucv, sctx)) {
+        memcpy(sshown, sctx, sizeof *sshown);
         t->susp_rgn = true;
     }
     susp_ctx_unlock(t);
@@ -1455,18 +1460,22 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
     }
     uintptr_t old_pc = UC_PC(ucv);
     susp_ctx_lock(t);
+    sctx = __atomic_load_n(&t->susp_ctx, __ATOMIC_ACQUIRE);
+    sshown = __atomic_load_n(&t->susp_shown, __ATOMIC_ACQUIRE);
     bool dirty = t->susp_dirty, at_pe = dirty && t->susp_pe;
     if (at_pe) pe_arm(t, ucv);   /* shown the program's last frame: applies on the return to it */
-    else if (dirty && t->susp_rgn) {   /* set while it was inside a region: the changes, onto where it stopped */
+    else if (dirty && t->susp_rgn && sctx && sshown) {   /* set while it was inside a region: the changes, onto where it stopped */
         CONTEXT now;
         tt_ucontext_to_context(ucv, &now);
-        context_merge(&now, t->susp_ctx, t->susp_shown);
+        context_merge(&now, sctx, sshown);
         tt_context_to_ucontext(&now, ucv);
-    } else if (dirty) tt_context_to_ucontext(t->susp_ctx, ucv);
+    } else if (dirty && sctx) tt_context_to_ucontext(sctx, ucv);
     if (dirty && !at_pe && (t->susp_ymm & 2))   /* a Set's YMM upper halves: the frame it goes on with */
         if (uint8_t *y = tt_uc_ymmh(ucv, true)) memcpy(y, t->susp_ymmh, 256);
     pe_unreserve(t);   /* not armed (a round trip) */
-    t->susp_dirty = t->susp_rgn = t->susp_seen = t->susp_pe = false;
+    __atomic_store_n(&t->susp_dirty, false, __ATOMIC_RELAXED);
+    __atomic_store_n(&t->susp_seen, false, __ATOMIC_RELAXED);
+    t->susp_rgn = t->susp_pe = false;
     t->susp_ymm = 0;
     susp_ctx_unlock(t);
     if (dirty && !at_pe) {
@@ -1476,7 +1485,6 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
         if (at_overflow_return && t->so_slot && UC_PC(ucv) == (uintptr_t)t->so_ret) UC_PC_LV(ucv) = (greg_t)tt_stack_overflow_magic();
     }
     __atomic_store_n(&t->susp_in, 0, __ATOMIC_RELEASE);
-    errno = saved_errno;
 }
 __thread int tt_nosuspend, tt_suspend_pending, tt_ns_blocked;
 void tt_nosuspend_leave_slow(void)
@@ -1640,10 +1648,18 @@ static WINAPI DWORD tt_SuspendThread(HANDLE h)
 bool tt_process::suspend_begin(tt_thread *t, uint32_t *gen)
 {
     if (__atomic_fetch_add(&t->susp_count, 1, __ATOMIC_ACQ_REL) != 0 || t->suspended) return false;
-    if (!t->susp_ctx && (t->susp_ctx = (CONTEXT *)aligned_alloc(16, (sizeof(CONTEXT) + 15) & ~(size_t)15)))
-        memset(t->susp_ctx, 0, sizeof(CONTEXT));
-    if (!t->susp_shown && (t->susp_shown = (CONTEXT *)aligned_alloc(16, (sizeof(CONTEXT) + 15) & ~(size_t)15)))
-        memset(t->susp_shown, 0, sizeof(CONTEXT));
+    if (!__atomic_load_n(&t->susp_ctx, __ATOMIC_ACQUIRE)) {
+        if (CONTEXT *c = (CONTEXT *)aligned_alloc(16, (sizeof(CONTEXT) + 15) & ~(size_t)15)) {
+            memset(c, 0, sizeof(CONTEXT));
+            __atomic_store_n(&t->susp_ctx, c, __ATOMIC_RELEASE);
+        }
+    }
+    if (!__atomic_load_n(&t->susp_shown, __ATOMIC_ACQUIRE)) {
+        if (CONTEXT *c = (CONTEXT *)aligned_alloc(16, (sizeof(CONTEXT) + 15) & ~(size_t)15)) {
+            memset(c, 0, sizeof(CONTEXT));
+            __atomic_store_n(&t->susp_shown, c, __ATOMIC_RELEASE);
+        }
+    }
     if (!__atomic_load_n(&pe_recs, __ATOMIC_ACQUIRE)) {
         pe_rec *n = (pe_rec *)aligned_alloc(alignof(pe_rec), PE_RECS * sizeof(pe_rec)), *none = NULL;
         if (n) memset(n, 0, PE_RECS * sizeof(pe_rec));
@@ -1901,7 +1917,7 @@ static WINAPI LONGLONG tt_TitaniaRegionTest(int op, DWORD arg)
     }
     if (op == 2) return (LONG)__atomic_load_n(&susp_ret_stops, __ATOMIC_RELAXED);
     if (op == 3) return (LONG)__atomic_load_n(&susp_busy_answers, __ATOMIC_RELAXED);
-    if (op == 10) return tt_current()->susp_ctx ? (LONG)tt_susp_ret_probe() : -2;   /* (a stop needs the thread's context buffer) */
+    if (op == 10) return __atomic_load_n(&tt_current()->susp_ctx, __ATOMIC_ACQUIRE) ? (LONG)tt_susp_ret_probe() : -2;   /* (a stop needs the thread's context buffer) */
     if (op >= 11 && op <= 14) return susp_test_spin(op, arg);
     if (op == 15) return nret_adm;
     if (op == 16) { extern void tt_exit_stall_for_test(void); tt_exit_stall_for_test(); return 0; }
@@ -2109,7 +2125,7 @@ static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm
     }
     /* Created suspended and not started yet: it has no registers of its own so far. (Bug: with a SuspendThread
      * on top of CREATE_SUSPENDED the call waited 250 ms and then read a context that was never allocated.) */
-    if (t->suspended || !t->susp_ctx) return ERROR_NOT_SUPPORTED;
+    if (t->suspended || !__atomic_load_n(&t->susp_ctx, __ATOMIC_ACQUIRE)) return ERROR_NOT_SUPPORTED;
     /* A suspended thread that has not stopped yet (it saw the request inside a no-suspend region, susp_in 2 or
      * 4): wait for the stop, as Windows' GetThreadContext waits for the thread to leave the kernel. If it stays
      * in there (250 ms), Get returns what it was doing when the request arrived and Set is applied when it
@@ -2127,19 +2143,21 @@ static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm
     DWORD err = 0;
     pthread_mutex_lock(&suspend_lock);
     susp_ctx_lock(t);
+    CONTEXT *sctx = __atomic_load_n(&t->susp_ctx, __ATOMIC_ACQUIRE);
+    CONTEXT *sshown = __atomic_load_n(&t->susp_shown, __ATOMIC_ACQUIRE);
     if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
         err = ERROR_ACCESS_DENIED;
-    } else if (__atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) <= 0 || t->suspended || !t->susp_ctx) {
+    } else if (__atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) <= 0 || t->suspended || !sctx) {
         err = ERROR_NOT_SUPPORTED;
     } else if (!set) {
-        mine = *t->susp_ctx;
+        mine = *sctx;
         ymm_xfer(t, ymm, false);
-        if (t->susp_rgn) t->susp_seen = true;
+        if (t->susp_rgn) __atomic_store_n(&t->susp_seen, true, __ATOMIC_RELAXED);
     } else {
-        CONTEXT *s = t->susp_ctx;
+        CONTEXT *s = sctx;
         extern void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags);
         DWORD had = t->susp_dirty ? s->ContextFlags : 0;
-        bool resv = t->susp_pe && !t->susp_pe_pend && !t->susp_pe_resv && t->susp_shown;
+        bool resv = t->susp_pe && !t->susp_pe_pend && !t->susp_pe_resv && sshown;
         CONTEXT keep;
         if (resv) memcpy(&keep, s, sizeof keep);
         if ((f & CONTEXT_ARCH) != CONTEXT_ARCH) f = 0;   /* as for the unstarted thread above: nothing applied, no bad flags kept */
@@ -2149,8 +2167,8 @@ static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm
         s->ContextFlags = had | sf;
         bool ymm_set = f && ymm && ymm->state;
         /* applies on the return to the program: a record for it now, or the Set fails (more than PE_RECS pending) */
-        if (resv && (pe_changed(s, t->susp_shown) || ymm_set) && !pe_reserve(t)) { memcpy(s, &keep, sizeof keep); err = ERROR_NO_SYSTEM_RESOURCES; }
-        else { t->susp_dirty = true; if (ymm_set) ymm_xfer(t, ymm, true); }
+        if (resv && (pe_changed(s, sshown) || ymm_set) && !pe_reserve(t)) { memcpy(s, &keep, sizeof keep); err = ERROR_NO_SYSTEM_RESOURCES; }
+        else { __atomic_store_n(&t->susp_dirty, true, __ATOMIC_RELAXED); if (ymm_set) ymm_xfer(t, ymm, true); }
     }
     susp_ctx_unlock(t);
     pthread_mutex_unlock(&suspend_lock);

@@ -1392,11 +1392,21 @@ static WINAPI NTSTATUS tt_LdrLoadAlternateResourceModuleEx(HMODULE h, USHORT lan
 
     /* Check cache first */
     {
-        tt::ScopedLock l(g_alt_res_lock);
-        auto it = g_alt_res_map.find(h);
-        if (it != g_alt_res_map.end() && (lang_id == 0 || it->second.lang_id == lang_id)) {
-            *out_base = (void *)it->second.alt_mod;
-            if (out_size) *out_size = it->second.size;
+        void *hit_base = nullptr;
+        SIZE_T hit_size = 0;
+        bool hit = false;
+        {
+            tt::ScopedLock l(g_alt_res_lock);
+            auto it = g_alt_res_map.find(h);
+            if (it != g_alt_res_map.end() && (lang_id == 0 || it->second.lang_id == lang_id)) {
+                hit_base = (void *)it->second.alt_mod;
+                hit_size = it->second.size;
+                hit = true;
+            }
+        }
+        if (hit) {
+            *out_base = hit_base;
+            if (out_size) *out_size = hit_size;
             return ST_SUCCESS;
         }
     }
@@ -1431,19 +1441,23 @@ static WINAPI NTSTATUS tt_LdrLoadAlternateResourceModuleEx(HMODULE h, USHORT lan
             size_t sz = 0;
             resolve_module_image(alt, &b, &sz);
             HMODULE duplicate_to_free = nullptr;
+            void *res_base = nullptr;
+            SIZE_T res_size = 0;
             {
                 tt::ScopedLock l(g_alt_res_lock);
                 auto it = g_alt_res_map.find(h);
                 if (it != g_alt_res_map.end()) {
                     duplicate_to_free = alt;
-                    *out_base = (void *)it->second.alt_mod;
-                    if (out_size) *out_size = it->second.size;
+                    res_base = (void *)it->second.alt_mod;
+                    res_size = it->second.size;
                 } else {
                     g_alt_res_map[h] = { alt, sz, lang_id, flags };
-                    *out_base = (void *)alt;
-                    if (out_size) *out_size = sz;
+                    res_base = (void *)alt;
+                    res_size = sz;
                 }
             }
+            *out_base = res_base;
+            if (out_size) *out_size = res_size;
             if (duplicate_to_free) free_alt_mod(duplicate_to_free);
             return ST_SUCCESS;
         }
@@ -1845,18 +1859,24 @@ static WINAPI NTSTATUS tt_LdrRemoveLoadAsDataTable(void *init_module, void **bas
     if (base_module && !tt_probe_write_range(base_module, sizeof *base_module, &pst)) return pst;
     if (size && !tt_probe_write_range(size, sizeof *size, &pst)) return pst;
     if (!init_module) return ST_INVALID_PARAMETER;
+    void *bm = nullptr;
+    SIZE_T sz = 0;
+    bool found = false;
     pthread_mutex_lock(&g_ladt_mu);
     for (auto it = g_ladt.begin(); it != g_ladt.end(); ++it) {
         if (it->module == init_module) {
-            if (base_module) *base_module = it->module;
-            if (size) *size = it->size;
+            bm = it->module;
+            sz = it->size;
             g_ladt.erase(it);
-            pthread_mutex_unlock(&g_ladt_mu);
-            return ST_SUCCESS;
+            found = true;
+            break;
         }
     }
     pthread_mutex_unlock(&g_ladt_mu);
-    return ST_DLL_NOT_FOUND;
+    if (!found) return ST_DLL_NOT_FOUND;
+    if (base_module) *base_module = bm;
+    if (size) *size = sz;
+    return ST_SUCCESS;
 }
 
 static WINAPI NTSTATUS tt_LdrGetFileNameFromLoadAsDataTable(void *module, WCHAR **file_name)
@@ -2236,9 +2256,10 @@ static WINAPI NTSTATUS tt_LdrSetImplicitPathOptions(ULONG options, ULONG *prev_o
     NTSTATUS pst = 0;
     if (prev_options && !tt_probe_write_range(prev_options, sizeof *prev_options, &pst)) return pst;
     pthread_mutex_lock(&g_ldr_opt_mu);
-    if (prev_options) *prev_options = g_implicit_path_options;
+    ULONG prev = g_implicit_path_options;
     g_implicit_path_options = options;
     pthread_mutex_unlock(&g_ldr_opt_mu);
+    if (prev_options) *prev_options = prev;
     return ST_SUCCESS;
 }
 

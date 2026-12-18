@@ -1244,11 +1244,12 @@ static void ssl_ca_bundle_init(const char *prefix)
 static void prefix_init(void)
 {
     char buf[PATH_MAX];
-    const char *p = prefix_path(buf, sizeof buf);
-    mkdirs(p);
-    char *old = tt_prefix;   /* set early by a DOS program path (wine_cli_dos_program) */
-    tt_prefix = realpath(p, NULL);
-    free(old);
+    if (!tt_prefix) {   /* normally finalized in main() before tt_hbroker_start() */
+        const char *p = prefix_path(buf, sizeof buf);
+        mkdirs(p);
+        char *rp = realpath(p, NULL);
+        tt_prefix = rp ? rp : strdup(p);
+    }
     bool fresh = true;   /* a new prefix: no registry and no VC++ runtime state yet (src/redist.cpp) */
     for (const char *f : { "system.reg", "user.reg", "registry.gen", "vcredist.state" }) {
         snprintf(buf, sizeof buf, "%s/%s", tt_prefix, f);

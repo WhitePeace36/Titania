@@ -544,8 +544,8 @@ static WINAPI BOOLEAN tt_RtlTraceDatabaseAdd(RTL_TRACE_DATABASE_ *db, ULONG coun
     for (RTL_TRACE_BLOCK_ *b = db->Buckets[bidx]; b; b = b->Next) {
         if (b->Size == count && memcmp(b->Trace, local_trace.data(), trace_bytes) == 0) {
             b->Count++;
-            if (out_block) *out_block = b;
             pthread_mutex_unlock(&db->Lock);
+            if (out_block) *out_block = b;
             return TRUE;
         }
     }
@@ -574,8 +574,8 @@ static WINAPI BOOLEAN tt_RtlTraceDatabaseAdd(RTL_TRACE_DATABASE_ *db, ULONG coun
     db->Buckets[bidx] = blk;
     db->NoOfTraces++;
     db->CurrentSize += alloc_sz;
-    if (out_block) *out_block = blk;
     pthread_mutex_unlock(&db->Lock);
+    if (out_block) *out_block = blk;
     return TRUE;
 }
 
@@ -599,16 +599,16 @@ static WINAPI BOOLEAN tt_RtlTraceDatabaseFind(RTL_TRACE_DATABASE_ *db, ULONG cou
         return FALSE;
     }
     ULONG bidx = h % db->NoOfBuckets;
+    RTL_TRACE_BLOCK_ *found = nullptr;
     for (RTL_TRACE_BLOCK_ *b = db->Buckets[bidx]; b; b = b->Next) {
         if (b->Size == count && memcmp(b->Trace, local_trace.data(), trace_bytes) == 0) {
-            if (out_block) *out_block = b;
-            pthread_mutex_unlock(&db->Lock);
-            return TRUE;
+            found = b;
+            break;
         }
     }
-    if (out_block) *out_block = nullptr;
     pthread_mutex_unlock(&db->Lock);
-    return FALSE;
+    if (out_block) *out_block = found;
+    return found != nullptr ? TRUE : FALSE;
 }
 
 static WINAPI BOOLEAN tt_RtlTraceDatabaseEnumerate(RTL_TRACE_DATABASE_ *db, RTL_TRACE_ENUMERATE_ *enumerator, RTL_TRACE_BLOCK_ **out_block)
@@ -618,37 +618,39 @@ static WINAPI BOOLEAN tt_RtlTraceDatabaseEnumerate(RTL_TRACE_DATABASE_ *db, RTL_
     if (!enumerator || !tt_probe_write_range(enumerator, sizeof(*enumerator), &pst)) return FALSE;
     if (!out_block || !tt_probe_write_range(out_block, sizeof(*out_block), &pst)) return FALSE;
 
+    RTL_TRACE_ENUMERATE_ en = *enumerator;
     pthread_mutex_lock(&db->Lock);
     if (__atomic_load_n(&db->Magic, __ATOMIC_ACQUIRE) != kTraceDbMagic) {
         pthread_mutex_unlock(&db->Lock);
         return FALSE;
     }
 
-    if (enumerator->Database == nullptr) {
-        enumerator->Database = db;
-        enumerator->Index = 0;
-        enumerator->Block = nullptr;
-    } else if (enumerator->Database != db) {
+    if (en.Database == nullptr) {
+        en.Database = db;
+        en.Index = 0;
+        en.Block = nullptr;
+    } else if (en.Database != db) {
         pthread_mutex_unlock(&db->Lock);
         return FALSE;
     }
 
-    RTL_TRACE_BLOCK_ *cur = enumerator->Block;
+    RTL_TRACE_BLOCK_ *cur = en.Block;
     if (cur) {
         if (!tt_probe_read_range(cur, sizeof(*cur), &pst) || cur->Magic != kTraceBlockMagic) {
             pthread_mutex_unlock(&db->Lock);
             return FALSE;
         }
         cur = cur->Next;
-        if (!cur) enumerator->Index++;
+        if (!cur) en.Index++;
     }
-    while (!cur && enumerator->Index < db->NoOfBuckets) {
-        cur = db->Buckets[enumerator->Index];
-        if (!cur) enumerator->Index++;
+    while (!cur && en.Index < db->NoOfBuckets) {
+        cur = db->Buckets[en.Index];
+        if (!cur) en.Index++;
     }
-    enumerator->Block = cur;
-    *out_block = cur;
+    en.Block = cur;
     pthread_mutex_unlock(&db->Lock);
+    *enumerator = en;
+    *out_block = cur;
     return cur != nullptr ? TRUE : FALSE;
 }
 
@@ -1083,9 +1085,11 @@ static WINAPI BOOLEAN tt_AlpcGetCompletionListLastMessageInformation(void *cl_bu
     pthread_mutex_unlock(&g_alpc_cl_mu);
     if (!cl) return FALSE;
     pthread_mutex_lock(&cl->mu);
-    if (last_msg) *last_msg = cl->last_msg_id;
-    if (last_cb) *last_cb = cl->last_cb_id;
+    ULONG lm = cl->last_msg_id;
+    ULONG lc = cl->last_cb_id;
     pthread_mutex_unlock(&cl->mu);
+    if (last_msg) *last_msg = lm;
+    if (last_cb) *last_cb = lc;
     return TRUE;
 }
 

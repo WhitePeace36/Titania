@@ -1907,154 +1907,172 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
     tt::Malloc<char> dirp(is_pipe_dir ? nullptr : tt_file_path_dup(o.get()));
     if (!is_pipe_dir && !dirp) return io->Status = ST_INVALID_HANDLE;
     io->Information = 0;
-    tt::ScopedLock l(dir_lock);
-    if (!dirs) {
-        dirs = new (std::nothrow) std::unordered_map<tt_object *, dir_cursor>();
-        if (!dirs) return io->Status = ST_NO_MEMORY;
-    }
-    auto ins = dirs->emplace(o.get(), dir_cursor{});
-    if (ins.second) __atomic_add_fetch(&dir_cursor_count, 1, __ATOMIC_RELEASE);
-    dir_cursor *cp = &ins.first->second;
-    bool first = !cp->started;
-    if (!cp->started || restart) {
-        std::u16string prev_mask = cp->mask;
-        *cp = dir_cursor(); cp->started = true;
-        cp->mask = (has_mask && !mask_str.empty()) ? mask_str : std::move(prev_mask);
-        if (is_pipe_dir) {
-            std::u16string snap_mask = cp->mask;
-            pthread_mutex_unlock(&dir_lock);
-            struct pe { std::string name; uint32_t cur, max; };
-            struct pctx { const std::u16string *mask; std::vector<pe> *out; };
-            std::vector<pe> entries;
-            pctx pc = { &snap_mask, &entries };
-            tt_pipe_enum([](const char *nm, uint32_t cur, uint32_t mx, void *v) {
-                pctx *p = (pctx *)v;
-                if (wild_match(*p->mask, nm)) p->out->push_back({ nm, cur, mx });
-            }, &pc);
-            std::sort(entries.begin(), entries.end(), [](const pe &a, const pe &b) {
-                return strcasecmp(a.name.c_str(), b.name.c_str()) < 0;
-            });
-            pthread_mutex_lock(&dir_lock);
-            cp = &(*dirs)[o.get()];
-            cp->names.clear();
-            cp->pipe_inst.clear();
-            cp->pos = 0;
-            cp->started = true;
-            cp->mask = std::move(snap_mask);
-            for (pe &e : entries) {
-                cp->names.push_back(std::move(e.name));
-                cp->pipe_inst.push_back({ e.cur, e.max });
-            }
-        } else if (o->u.file.link == TT_FILE_LINK) {   /* a directory link opened as itself: an empty directory, never the target's entries */
-            if (!(tt_file_link_stat(o.get(), nullptr) & 0x10)) return io->Status = ST_NOT_A_DIRECTORY;
-            for (const char *n : { ".", ".." }) if (wild_match(cp->mask, n)) cp->names.push_back(n);
-        } else if (std::string lit; !cp->mask.empty() && cp->mask.find_first_of(u"*?<>\"~\\/") == std::u16string::npos &&
-                   cp->mask != u"." && cp->mask != u".." && !(lit = utf8(cp->mask)).empty() &&
-                   [&] {
-                       extern bool tt_dir_case_exact(int dfd);   /* file_path.cpp: not a case-folding directory */
-                       int dfd = open(dirp, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NONBLOCK);
-                       bool exact = tt_dir_case_exact(dfd);
-                       if (dfd >= 0) close(dfd);
-                       struct stat ls;
-                       return exact && !lstat((std::string(dirp.get()) + "/" + lit).c_str(), &ls) && !S_ISLNK(ls.st_mode); }()) {
-            /* a literal name that exists in this case (not a link: a case alias is left out of listings): the entry
-             * itself, one stat instead of reading the whole directory; any other case takes the scan */
-            cp->names.push_back(lit);
-        } else {
-            DIR *d = opendir(dirp);
-            if (!d && errno == ENOTDIR) return ST_INVALID_PARAMETER;   /* a file: the IOSB stays (Windows) */
-            if (!d) return io->Status = ST_NOT_A_DIRECTORY;
-            extern bool tt_dir_case_alias(const char *dir, const struct dirent *e);   /* file_path.cpp: windows/syswow64 */
-            for (struct dirent *e; (e = readdir(d));) {
-                if (strchr(e->d_name, '\\') || tt_dir_case_alias(dirp, e)) continue;
-                bool matched = wild_match(cp->mask, e->d_name);
-                if (!matched && !cp->mask.empty()) {
-                    std::string sn = make_short_name(e->d_name);
-                    if (!sn.empty()) matched = wild_match(cp->mask, sn);
+    std::vector<uint8_t> out_buf;
+    NTSTATUS_ res_st = ST_SUCCESS;
+    ULONG res_info = 0;
+    bool write_iosb = true, signal_ev = false;
+    [&]() {
+        tt::ScopedLock l(dir_lock);
+        if (!dirs) {
+            dirs = new (std::nothrow) std::unordered_map<tt_object *, dir_cursor>();
+            if (!dirs) { res_st = ST_NO_MEMORY; return; }
+        }
+        auto ins = dirs->emplace(o.get(), dir_cursor{});
+        if (ins.second) __atomic_add_fetch(&dir_cursor_count, 1, __ATOMIC_RELEASE);
+        dir_cursor *cp = &ins.first->second;
+        bool first = !cp->started;
+        if (!cp->started || restart) {
+            std::u16string prev_mask = cp->mask;
+            *cp = dir_cursor(); cp->started = true;
+            cp->mask = (has_mask && !mask_str.empty()) ? mask_str : std::move(prev_mask);
+            if (is_pipe_dir) {
+                std::u16string snap_mask = cp->mask;
+                pthread_mutex_unlock(&dir_lock);
+                struct pe { std::string name; uint32_t cur, max; };
+                struct pctx { const std::u16string *mask; std::vector<pe> *out; };
+                std::vector<pe> entries;
+                pctx pc = { &snap_mask, &entries };
+                tt_pipe_enum([](const char *nm, uint32_t cur, uint32_t mx, void *v) {
+                    pctx *p = (pctx *)v;
+                    if (wild_match(*p->mask, nm)) p->out->push_back({ nm, cur, mx });
+                }, &pc);
+                std::sort(entries.begin(), entries.end(), [](const pe &a, const pe &b) {
+                    return strcasecmp(a.name.c_str(), b.name.c_str()) < 0;
+                });
+                pthread_mutex_lock(&dir_lock);
+                cp = &(*dirs)[o.get()];
+                cp->names.clear();
+                cp->pipe_inst.clear();
+                cp->pos = 0;
+                cp->started = true;
+                cp->mask = std::move(snap_mask);
+                for (pe &e : entries) {
+                    cp->names.push_back(std::move(e.name));
+                    cp->pipe_inst.push_back({ e.cur, e.max });
                 }
-                if (matched) cp->names.push_back(e->d_name);
+            } else if (o->u.file.link == TT_FILE_LINK) {   /* a directory link opened as itself: an empty directory, never the target's entries */
+                if (!(tt_file_link_stat(o.get(), nullptr) & 0x10)) { res_st = ST_NOT_A_DIRECTORY; return; }
+                for (const char *n : { ".", ".." }) if (wild_match(cp->mask, n)) cp->names.push_back(n);
+            } else if (std::string lit; !cp->mask.empty() && cp->mask.find_first_of(u"*?<>\"~\\/") == std::u16string::npos &&
+                       cp->mask != u"." && cp->mask != u".." && !(lit = utf8(cp->mask)).empty() &&
+                       [&] {
+                           extern bool tt_dir_case_exact(int dfd);   /* file_path.cpp: not a case-folding directory */
+                           int dfd = open(dirp, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NONBLOCK);
+                           bool exact = tt_dir_case_exact(dfd);
+                           if (dfd >= 0) close(dfd);
+                           struct stat ls;
+                           return exact && !lstat((std::string(dirp.get()) + "/" + lit).c_str(), &ls) && !S_ISLNK(ls.st_mode); }()) {
+                /* a literal name that exists in this case (not a link: a case alias is left out of listings): the entry
+                 * itself, one stat instead of reading the whole directory; any other case takes the scan */
+                cp->names.push_back(lit);
+            } else {
+                DIR *d = opendir(dirp);
+                if (!d && errno == ENOTDIR) { res_st = ST_INVALID_PARAMETER; write_iosb = false; return; }   /* a file: the IOSB stays (Windows) */
+                if (!d) { res_st = ST_NOT_A_DIRECTORY; return; }
+                extern bool tt_dir_case_alias(const char *dir, const struct dirent *e);   /* file_path.cpp: windows/syswow64 */
+                for (struct dirent *e; (e = readdir(d));) {
+                    if (strchr(e->d_name, '\\') || tt_dir_case_alias(dirp, e)) continue;
+                    bool matched = wild_match(cp->mask, e->d_name);
+                    if (!matched && !cp->mask.empty()) {
+                        std::string sn = make_short_name(e->d_name);
+                        if (!sn.empty()) matched = wild_match(cp->mask, sn);
+                    }
+                    if (matched) cp->names.push_back(e->d_name);
+                }
+                closedir(d);
             }
-            closedir(d);
+            if (!is_pipe_dir) dir_sort(cp->names);
         }
-        if (!is_pipe_dir) dir_sort(cp->names);
-    }
-    dir_cursor &c = *cp;
-    if (c.pos >= c.names.size()) {
-        if (first && c.names.empty()) return ST_NO_SUCH_FILE;
-        return io->Status = ST_NO_MORE_FILES;
-    }
-    uint8_t *p = (uint8_t *)buf; ULONG used = 0, last_end = 0, prev = (ULONG)-1;
-    auto fill_dir_entry = [&](uint8_t *e, size_t idx, const std::string &name, const std::u16string &wn, ULONG nbytes) {
-        if (is_pipe_dir) {
-            if (cls == 12) { *(ULONG *)(e + 4) = 0; *(ULONG *)(e + 8) = nbytes; memcpy(e + 12, wn.data(), nbytes); return; }
-            auto inst = idx < c.pipe_inst.size() ? c.pipe_inst[idx] : std::pair<uint32_t, uint32_t>{ 1, 1 };
-            *(int64_t *)(e + 40) = (int64_t)inst.first;     /* EndOfFile: current instances */
-            *(int64_t *)(e + 48) = (int64_t)inst.second;    /* AllocationSize: maximum instances */
-            *(ULONG *)(e + 56) = 0x80u;                     /* FILE_ATTRIBUTE_NORMAL */
-            *(ULONG *)(e + 60) = nbytes;
-            memcpy(e + fixed, wn.data(), nbytes);
-            return;
-        }
-        std::string full = std::string(dirp.get()) + "/" + name;
-        struct stat st; struct timespec birth;
-        if (tt_stat_birth(AT_FDCWD, full.c_str(), AT_SYMLINK_NOFOLLOW, &st, &birth)) { memset(&st, 0, sizeof st); birth = st.st_ctim; }
-        ULONG rp = 0, tag = 0;   /* a directory, dangling or Windows-made symlink: REPARSE_POINT, its tag in EaSize; other links: their target (file_path.cpp) */
-        if (S_ISLNK(st.st_mode)) { struct stat ls = st; struct timespec lbirth = birth; rp = tt_link_reparse(full.c_str(), &ls, tt_link_kind(full.c_str(), &st, &birth), &st, &tag); if (rp) birth = lbirth; }
-        else if (S_ISSOCK(st.st_mode)) { rp = 0x400u; tag = 0x80000023u /* IO_REPARSE_TAG_AF_UNIX */; }
-        if (cls == 12) { *(ULONG *)(e + 4) = 0; *(ULONG *)(e + 8) = nbytes; memcpy(e + 12, wn.data(), nbytes); return; }
-        FBASIC bi; fill_basic(st, birth, full, &bi);
-        *(ULONG *)(e + 4) = 0;
-        memcpy(e + 8, &bi, 32);
-        *(int64_t *)(e + 40) = S_ISDIR(st.st_mode) ? 0 : st.st_size;
-        *(int64_t *)(e + 48) = (int64_t)st.st_blocks * 512;
-        *(ULONG *)(e + 56) = bi.Attributes | rp;
-        *(ULONG *)(e + 60) = nbytes;
-        if (rp && cls != 1) *(ULONG *)(e + (cls == 60 ? 68 : 64)) = tag;   /* EaSize (60: ReparsePointTag): the reparse tag */
-        if (cls == 3 || cls == 37) {
-            std::string sn = make_short_name(name);
-            if (!sn.empty() && sn.size() <= 12) {
-                e[68] = (uint8_t)(sn.size() * 2);
-                WCHAR *sw = (WCHAR *)(e + 70);
-                for (size_t k = 0; k < sn.size(); k++) sw[k] = (WCHAR)(unsigned char)sn[k];
+        {
+            dir_cursor &c = *cp;
+            if (c.pos >= c.names.size()) {
+                if (first && c.names.empty()) { res_st = ST_NO_SUCH_FILE; write_iosb = false; return; }
+                res_st = ST_NO_MORE_FILES;
+                return;
             }
-        }
-        if (cls == 37) *(int64_t *)(e + 96) = (int64_t)st.st_ino;    /* FileId after ShortName[12] */
-        if (cls == 38 || cls == 60) *(int64_t *)(e + 72) = (int64_t)st.st_ino;
-        memcpy(e + fixed, wn.data(), nbytes);
-    };
-    while (c.pos < c.names.size()) {
-        const std::string &name = c.names[c.pos];
-        std::u16string wn = wide(name);
-        ULONG nbytes = (ULONG)wn.size() * 2, size = fixed + nbytes, aligned = (size + 7) & ~7u;
-        if (size > len - used) {
-            if (!used) {
-                /* First entry does not fit: write as much as fits with NextEntryOffset=0 and return STATUS_BUFFER_OVERFLOW */
-                uint8_t stack_buf[640];
-                uint8_t *tmp = size <= sizeof stack_buf ? stack_buf : (uint8_t *)calloc(1, size);
-                if (!tmp) return io->Status = ST_NO_MEMORY;
-                if (tmp == stack_buf) memset(tmp, 0, size);
-                fill_dir_entry(tmp, c.pos, name, wn, nbytes);
-                memcpy(p, tmp, len);
-                if (tmp != stack_buf) free(tmp);
-                io->Information = len;
-                if (ev_ref) tt_event_set(ev_ref.get());
-                return io->Status = ST_BUFFER_OVERFLOW;
+            ULONG used = 0, last_end = 0, prev = (ULONG)-1;
+            auto fill_dir_entry = [&](uint8_t *e, size_t idx, const std::string &name, const std::u16string &wn, ULONG nbytes) {
+                if (is_pipe_dir) {
+                    if (cls == 12) { *(ULONG *)(e + 4) = 0; *(ULONG *)(e + 8) = nbytes; memcpy(e + 12, wn.data(), nbytes); return; }
+                    auto inst = idx < c.pipe_inst.size() ? c.pipe_inst[idx] : std::pair<uint32_t, uint32_t>{ 1, 1 };
+                    *(int64_t *)(e + 40) = (int64_t)inst.first;     /* EndOfFile: current instances */
+                    *(int64_t *)(e + 48) = (int64_t)inst.second;    /* AllocationSize: maximum instances */
+                    *(ULONG *)(e + 56) = 0x80u;                     /* FILE_ATTRIBUTE_NORMAL */
+                    *(ULONG *)(e + 60) = nbytes;
+                    memcpy(e + fixed, wn.data(), nbytes);
+                    return;
+                }
+                std::string full = std::string(dirp.get()) + "/" + name;
+                struct stat st; struct timespec birth;
+                if (tt_stat_birth(AT_FDCWD, full.c_str(), AT_SYMLINK_NOFOLLOW, &st, &birth)) { memset(&st, 0, sizeof st); birth = st.st_ctim; }
+                ULONG rp = 0, tag = 0;   /* a directory, dangling or Windows-made symlink: REPARSE_POINT, its tag in EaSize; other links: their target (file_path.cpp) */
+                if (S_ISLNK(st.st_mode)) { struct stat ls = st; struct timespec lbirth = birth; rp = tt_link_reparse(full.c_str(), &ls, tt_link_kind(full.c_str(), &st, &birth), &st, &tag); if (rp) birth = lbirth; }
+                else if (S_ISSOCK(st.st_mode)) { rp = 0x400u; tag = 0x80000023u /* IO_REPARSE_TAG_AF_UNIX */; }
+                if (cls == 12) { *(ULONG *)(e + 4) = 0; *(ULONG *)(e + 8) = nbytes; memcpy(e + 12, wn.data(), nbytes); return; }
+                FBASIC bi; fill_basic(st, birth, full, &bi);
+                *(ULONG *)(e + 4) = 0;
+                memcpy(e + 8, &bi, 32);
+                *(int64_t *)(e + 40) = S_ISDIR(st.st_mode) ? 0 : st.st_size;
+                *(int64_t *)(e + 48) = (int64_t)st.st_blocks * 512;
+                *(ULONG *)(e + 56) = bi.Attributes | rp;
+                *(ULONG *)(e + 60) = nbytes;
+                if (rp && cls != 1) *(ULONG *)(e + (cls == 60 ? 68 : 64)) = tag;   /* EaSize (60: ReparsePointTag): the reparse tag */
+                if (cls == 3 || cls == 37) {
+                    std::string sn = make_short_name(name);
+                    if (!sn.empty() && sn.size() <= 12) {
+                        e[68] = (uint8_t)(sn.size() * 2);
+                        WCHAR *sw = (WCHAR *)(e + 70);
+                        for (size_t k = 0; k < sn.size(); k++) sw[k] = (WCHAR)(unsigned char)sn[k];
+                    }
+                }
+                if (cls == 37) *(int64_t *)(e + 96) = (int64_t)st.st_ino;    /* FileId after ShortName[12] */
+                if (cls == 38 || cls == 60) *(int64_t *)(e + 72) = (int64_t)st.st_ino;
+                memcpy(e + fixed, wn.data(), nbytes);
+            };
+            out_buf.reserve(len < 65536u ? len : 65536u);
+            while (c.pos < c.names.size()) {
+                const std::string &name = c.names[c.pos];
+                std::u16string wn = wide(name);
+                ULONG nbytes = (ULONG)wn.size() * 2, size = fixed + nbytes, aligned = (size + 7) & ~7u;
+                if (size > len - used) {
+                    if (!used) {
+                        /* First entry does not fit: write as much as fits with NextEntryOffset=0 and return STATUS_BUFFER_OVERFLOW */
+                        uint8_t stack_buf[640];
+                        uint8_t *tmp = size <= sizeof stack_buf ? stack_buf : (uint8_t *)calloc(1, size);
+                        if (!tmp) { res_st = ST_NO_MEMORY; return; }
+                        if (tmp == stack_buf) memset(tmp, 0, size);
+                        fill_dir_entry(tmp, c.pos, name, wn, nbytes);
+                        out_buf.assign(tmp, tmp + len);
+                        if (tmp != stack_buf) free(tmp);
+                        res_info = len;
+                        res_st = ST_BUFFER_OVERFLOW;
+                        signal_ev = true;
+                        return;
+                    }
+                    break;
+                }
+                out_buf.resize(used + size, 0);
+                uint8_t *e = out_buf.data() + used;
+                fill_dir_entry(e, c.pos, name, wn, nbytes);
+                if (prev != (ULONG)-1) *(ULONG *)(out_buf.data() + prev) = used - prev;
+                prev = used;
+                last_end = used + size;
+                used += aligned > len - used ? size : aligned;
+                c.pos++;
+                if (single) break;
             }
-            break;
+            res_info = last_end;
+            res_st = ST_SUCCESS;
+            signal_ev = true;
         }
-        uint8_t *e = p + used;
-        memset(e, 0, size);
-        fill_dir_entry(e, c.pos, name, wn, nbytes);
-        if (prev != (ULONG)-1) *(ULONG *)(p + prev) = used - prev;
-        prev = used;
-        last_end = used + size;
-        used += aligned > len - used ? size : aligned;
-        c.pos++;
-        if (single) break;
+    }();
+    if (!out_buf.empty()) memcpy(buf, out_buf.data(), out_buf.size());
+    if (write_iosb) {
+        if (res_info) io->Information = res_info;
+        if (signal_ev && ev_ref) tt_event_set(ev_ref.get());
+        return io->Status = res_st;
     }
-    io->Information = last_end;
-    if (ev_ref) tt_event_set(ev_ref.get());
-    return io->Status = ST_SUCCESS;
+    return res_st;
 }
 static WINAPI NTSTATUS_ tt_NtQueryDirectoryFileEx(HANDLE h, HANDLE ev, void *apc, void *ctx, IOSB *io,
                                                   void *buf, ULONG len, int cls, ULONG flags, UNICODE_STRING *mask)
