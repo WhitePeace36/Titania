@@ -1,0 +1,120 @@
+-- CMAKE_MODULE_PATH:        D:/a/Titania/Titania/le/cmake/
+-- CMAKE_COMMAND:            C:/Program Files/CMake/bin/cmake.exe
+-- CMAKE_ROOT:               C:/Program Files/CMake/share/cmake-4.5
+-- CMAKE_SYSTEM:             Windows-10.0.26100
+-- CMAKE_SYSTEM_NAME:        Windows
+-- CMAKE_SYSTEM_VERSION:     10.0.26100
+-- CMAKE_SYSTEM_PROCESSOR:   AMD64
+-- CMAKE_SKIP_RPATH:         NO
+-- CMAKE_VERBOSE_MAKEFILE:   FALSE
+-- CMAKE_C_FLAGS:            /DWIN32 /D_WINDOWS /W3
+-- CMAKE_BUILD_TYPE:         Release
+-- CMAKE_C_COMPILER:         C:/Program Files/Microsoft Visual Studio/18/Enterprise/VC/Tools/MSVC/14.52.37025/bin/Hostx64/x64/cl.exe (id MSVC, clang 0, GNUC 0)
+-- CMAKE_AR:                 C:/Program Files/Microsoft Visual Studio/18/Enterprise/VC/Tools/MSVC/14.52.37025/bin/Hostx64/x64/lib.exe
+-- CMAKE_RANLIB:             :
+-- 
+-- Configuring done (123.7s)
+-- Generating done (0.1s)
+-- Build files have been written to: D:/a/Titania/Titania/leb
+MSBuild version 18.13.1-1.26561.2+ed0dd0e9b for .NET Framework
+
+  1>Checking Build System
+  Building Custom Rule D:/a/Titania/Titania/le/CMakeLists.txt
+  buffer.c
+  bufferevent.c
+D:\a\Titania\Titania\le\buffer.c(3120,40): warning C4244: 'function': conversion from 'int64_t' to 'unsigned int', possible loss of data [D:\a\Titania\Titania\leb\event_core_static.vcxproj]
+  bufferevent_filter.c
+  bufferevent_pair.c
+  bufferevent_ratelim.c
+  bufferevent_sock.c
+  event.c
+  evmap.c
+  evthread.c
+  evutil.c
+  evutil_rand.c
+  evutil_time.c
+D:\a\Titania\Titania\le\evutil_time.c(582,47): warning C4244: '=': conversion from 'time_t' to 'long', possible loss of data [D:\a\Titania\Titania\leb\event_core_static.vcxproj]
+D:\a\Titania\Titania\le\evutil_time.c(587,32): warning C4244: '=': conversion from 'time_t' to 'long', possible loss of data [D:\a\Titania\Titania\leb\event_core_static.vcxproj]
+  listener.c
+  log.c
+  signal.c
+  strlcpy.c
+  evthread_win32.c
+  buffer_iocp.c
+  bufferevent_async.c
+  event_iocp.c
+  Generating Code...
+  Compiling...
+  win32select.c
+  Generating Code...
+  event_core_static.vcxproj -> D:\a\Titania\Titania\leb\lib\Release\event_core.lib
+  Building Custom Rule D:/a/Titania/Titania/le/CMakeLists.txt
+  event_tagging.c
+  http.c
+  evdns.c
+  evrpc.c
+D:\a\Titania\Titania\le\evdns.c(3884,12): warning C4996: 'GetVersion': was declared deprecated [D:\a\Titania\Titania\leb\event_extra_static.vcxproj]
+  Generating Code...
+  event_extra_static.vcxproj -> D:\a\Titania\Titania\leb\lib\Release\event_extra.lib
+  Generating D:/a/Titania/Titania/le/test/regress.gen.c, D:/a/Titania/Titania/le/test/regress.gen.h
+  Building Custom Rule D:/a/Titania/Titania/le/CMakeLists.txt
+  regress.c
+D:\a\Titania\Titania\le\test\regress.c(2936,2): warning C4013: 'close' undefined; assuming extern returning int [D:\a\Titania\Titania\leb\regress.vcxproj]
+  regress.gen.c
+  regress_buffer.c
+D:\a\Titania\Titania\le\test\regress_buffer.c(444,2): warning C4311: 'type cast': pointer truncation from 'unsigned char *' to 'long' [D:\a\Titania\Titania\leb\regress.vcxproj]
+D:\a\Titania\Titania\le\test\regress_buffer.c(444,2): warning C4311: 'type cast': pointer truncation from 'void *' to 'long' [D:\a\Titania\Titania\leb\regress.vcxproj]
+D:\a\Titania\Titania\le\test\regress_buffer.c(963,8): warning C4267: '=': conversion from 'size_t' to 'int', possible loss of data [D:\a\Titania\Titania\leb\regress.vcxproj]
+D:\a\Titania\Titania\le\test\regress_buffer.c(979,2): warning C4312: 'type cast': conversion from 'unsigned int' to 'void *' of greater size [D:\a\Titania\Titania\leb\regress.vcxproj]
+D:\a\Titania\Titania\le\test\regress_buffer.c(994,2): warning C4312: 'type cast': conversion from 'unsigned int' to 'void *' of greater size [D:\a\Titania\Titania\leb\regress.vcxproj]
+D:\a\Titania\Titania\le\test\regress_buffer.c(1048,8): warning C4267: '=': conversion from 'size_t' to 'int', possible loss of data [D:\a\Titania\Titania\leb\regress.vcxproj]
+  regress_bufferevent.c
+D:\a\Titania\Titania\le\test\regress_bufferevent.c(817,38): warning C4311: 'type cast': pointer truncation from 'void *' to 'long' [D:\a\Titania\Titania\leb\regress.vcxproj]
+  regress_dns.c
+D:\a\Titania\Titania\le\test\regress_dns.c(134,4): warning C4996: 'inet_ntoa': Use inet_ntop() or InetNtop() instead or define _WINSOCK_DEPRECATED_NO_WARNINGS to disable deprecated API warnings [D:\a\Titania\Titania\leb\regress.vcxproj]
+D:\a\Titania\Titania\le\test\regress_dns.c(324,6): warning C4996: 'inet_ntoa': Use inet_ntop() or InetNtop() instead or define _WINSOCK_DEPRECATED_NO_WARNINGS to disable deprecated API warnings [D:\a\Titania\Titania\leb\regress.vcxproj]
+  regress_et.c
+D:\a\Titania\Titania\le\test\regress_et.c(246,2): warning C4013: 'close' undefined; assuming extern returning int [D:\a\Titania\Titania\leb\regress.vcxproj]
+  regress_finalize.c
+  regress_http.c
+D:\a\Titania\Titania\le\test\regress_http.c(205,22): warning C4267: 'function': conversion from 'size_t' to 'int', possible loss of data [D:\a\Titania\Titania\leb\regress.vcxproj]
+D:\a\Titania\Titania\le\test\regress_http.c(877,55): warning C4312: 'type cast': conversion from 'unsigned int' to 'void *' of greater size [D:\a\Titania\Titania\leb\regress.vcxproj]
+  regress_listener.c
+  regress_main.c
+D:\a\Titania\Titania\le\test\regress_main.c(245,15): warning C4022: 'thread_setup': pointer mismatch for actual parameter 1 [D:\a\Titania\Titania\leb\regress.vcxproj]
+  regress_minheap.c
+  regress_rpc.c
+  regress_testutils.c
+D:\a\Titania\Titania\le\test\regress_testutils.c(113,28): warning C4996: 'inet_addr': Use inet_pton() or InetPton() instead or define _WINSOCK_DEPRECATED_NO_WARNINGS to disable deprecated API warnings [D:\a\Titania\Titania\leb\regress.vcxproj]
+  regress_util.c
+  tinytest.c
+  regress_iocp.c
+  regress_thread.c
+  Generating Code...
+LINK : warning LNK4217: symbol 'event_debug_logging_mask_' defined in 'event_core.lib(log.obj)' is imported by 'regress_util.obj' in function 'test_evutil_log' [D:\a\Titania\Titania\leb\regress.vcxproj]
+  regress.vcxproj -> D:\a\Titania\Titania\leb\bin\Release\regress.exe
+
+=== dumpbin ===
+
+Dump of file out\bin\libevent\x64\libevent_regress.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    WS2_32.dll
+    IPHLPAPI.DLL
+    KERNEL32.dll
+    SHELL32.dll
+    ADVAPI32.dll
+
+  Summary
+
+       16000 .data
+        1000 .fptable
+        9000 .pdata
+       2D000 .rdata
+        2000 .reloc
+        1000 .rsrc
+       B0000 .text
+

@@ -1,0 +1,120 @@
+Dump of file D:\a\Titania\Titania\out\tokio\bin\x64\tokio_tcp_echo.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    ntdll.dll
+    kernel32.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    ws2_32.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+        B000 .pdata
+       50000 .rdata
+        2000 .reloc
+       C1000 .text
+=== tokio_tcp_shutdown
+
+Dump of file D:\a\Titania\Titania\out\tokio\bin\x64\tokio_tcp_shutdown.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    ntdll.dll
+    kernel32.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    ws2_32.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+        C000 .pdata
+       54000 .rdata
+        2000 .reloc
+       C7000 .text
+=== tokio_tcp_split
+
+Dump of file D:\a\Titania\Titania\out\tokio\bin\x64\tokio_tcp_split.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    ntdll.dll
+    kernel32.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    ws2_32.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+        B000 .pdata
+       4C000 .rdata
+        2000 .reloc
+       BB000 .text
+=== tokio_tcp_stream
+
+Dump of file D:\a\Titania\Titania\out\tokio\bin\x64\tokio_tcp_stream.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    ntdll.dll
+    kernel32.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    ws2_32.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+        C000 .pdata
+       55000 .rdata
+        2000 .reloc
+       C8000 .text
+=== tokio_udp
+
+Dump of file D:\a\Titania\Titania\out\tokio\bin\x64\tokio_udp.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    ntdll.dll
+    kernel32.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    ws2_32.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+        F000 .pdata
+       63000 .rdata
+        2000 .reloc
+       EC000 .text
+
+bin/x64: 31.4 MB

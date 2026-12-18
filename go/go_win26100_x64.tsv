@@ -1,0 +1,1178 @@
+# Go stdlib x64 on Windows 10.0.26100
+go_filepath::ExampleExt	PASS	0	
+go_filepath::TestAbs	PASS	0	
+go_filepath::TestAbsEmptyString	PASS	0	
+go_filepath::TestAbsWindows	PASS	0	
+go_filepath::TestBase	PASS	0	
+go_filepath::TestBug3486	SKIP	0	path_test.go:1662: failed to locate GOROOT/src in any parent directory
+go_filepath::TestCVE202230632	PASS	0	
+go_filepath::TestClean	SKIP	0	path_test.go:149: skipping malloc count in short mode
+go_filepath::TestDir	PASS	0	
+go_filepath::TestDriveLetterInEvalSymlinks	PASS	0	
+go_filepath::TestEscaping	PASS	0	
+go_filepath::TestEvalSymlinks	PASS	0	
+go_filepath::TestEvalSymlinksAboveRoot	PASS	0	
+go_filepath::TestEvalSymlinksAboveRootChdir	PASS	0	
+go_filepath::TestEvalSymlinksCanonicalNames	PASS	0	
+go_filepath::TestEvalSymlinksCanonicalNamesWith8dot3Disabled	SKIP	0	path_windows_test.go:272: skipping test that modifies file system setting; enable with -run_fs_modify_tests
+go_filepath::TestEvalSymlinksIsNotExist	PASS	0	
+go_filepath::TestEvalSymlinksJunctionToVolumeID	PASS	0	
+go_filepath::TestEvalSymlinksMountPointRecursion	PASS	0	
+go_filepath::TestEvalSymlinksTooManyLinks	PASS	0	
+go_filepath::TestExt	PASS	0	
+go_filepath::TestFromAndToSlash	PASS	0	
+go_filepath::TestGlob	PASS	0	
+go_filepath::TestGlobError	PASS	0	
+go_filepath::TestGlobSymlink	PASS	0	
+go_filepath::TestGlobUNC	PASS	0	
+go_filepath::TestIsAbs	PASS	0	
+go_filepath::TestIsLocal	PASS	0	
+go_filepath::TestIssue13582	PASS	0	
+go_filepath::TestIssue29372	PASS	0	
+go_filepath::TestIssue51617	PASS	0	
+go_filepath::TestIssue52476	PASS	0	
+go_filepath::TestJoin	PASS	0	
+go_filepath::TestLocalize	PASS	0	
+go_filepath::TestMatch	PASS	0	
+go_filepath::TestNTNamespaceSymlink	PASS	0	
+go_filepath::TestNonWindowsGlobEscape	SKIP	0	match_test.go:365: skipping non-windows specific test
+go_filepath::TestRel	PASS	0	
+go_filepath::TestRelativeSymlinkToAbsolute	PASS	0	
+go_filepath::TestSplit	PASS	0	
+go_filepath::TestSplitList	PASS	0	
+go_filepath::TestToNorm	PASS	0	
+go_filepath::TestUNC	PASS	0	
+go_filepath::TestVolumeName	PASS	0	
+go_filepath::TestWalk	PASS	0	
+go_filepath::TestWalkDir	PASS	0	
+go_filepath::TestWalkDirectoryJunction	PASS	0	
+go_filepath::TestWalkDirectorySymlink	PASS	0	
+go_filepath::TestWalkFileError	PASS	0	
+go_filepath::TestWalkSkipAllOnFile	PASS	0	
+go_filepath::TestWalkSkipDirOnFile	PASS	0	
+go_filepath::TestWalkSymlink	PASS	0	
+go_filepath::TestWalkSymlinkRoot	PASS	0	
+go_filepath::TestWinSplitListTestsAreValid	PASS	0	
+go_filepath::TestWindowsEvalSymlinks	PASS	0	
+go_filepath::TestWindowsGlob	PASS	0	
+go_io::ExampleCopy	PASS	0	
+go_io::ExampleCopyBuffer	PASS	0	
+go_io::ExampleCopyN	PASS	0	
+go_io::ExampleLimitReader	PASS	0	
+go_io::ExampleMultiReader	PASS	0	
+go_io::ExampleMultiWriter	PASS	0	
+go_io::ExamplePipe	PASS	0	
+go_io::ExampleReadAll	PASS	0	
+go_io::ExampleReadAtLeast	PASS	0	
+go_io::ExampleReadFull	PASS	0	
+go_io::ExampleSectionReader	PASS	0	
+go_io::ExampleSectionReader_Read	PASS	0	
+go_io::ExampleSectionReader_ReadAt	PASS	0	
+go_io::ExampleSectionReader_Seek	PASS	0	
+go_io::ExampleSectionReader_Size	PASS	0	
+go_io::ExampleSeeker_Seek	PASS	0	
+go_io::ExampleTeeReader	PASS	0	
+go_io::ExampleWriteString	PASS	0	
+go_io::TestCopy	PASS	0	
+go_io::TestCopyBuffer	PASS	0	
+go_io::TestCopyBufferNil	PASS	0	
+go_io::TestCopyLargeWriter	PASS	0	
+go_io::TestCopyN	PASS	0	
+go_io::TestCopyNEOF	PASS	0	
+go_io::TestCopyNReadFrom	PASS	0	
+go_io::TestCopyNWriteTo	PASS	0	
+go_io::TestCopyNegative	PASS	0	
+go_io::TestCopyPriority	PASS	0	
+go_io::TestCopyReadErrWriteErr	PASS	0	
+go_io::TestCopyReadFrom	PASS	0	
+go_io::TestCopyWriteTo	PASS	0	
+go_io::TestInterleavedMultiReader	PASS	0	
+go_io::TestMultiReader	PASS	0	
+go_io::TestMultiReaderAsWriterTo	PASS	0	
+go_io::TestMultiReaderCopy	PASS	0	
+go_io::TestMultiReaderFinalEOF	PASS	0	
+go_io::TestMultiReaderFlatten	PASS	0	
+go_io::TestMultiReaderFreesExhaustedReaders	PASS	0	
+go_io::TestMultiReaderSingleByteWithEOF	PASS	0	
+go_io::TestMultiWriter	PASS	0	
+go_io::TestMultiWriterCopy	PASS	0	
+go_io::TestMultiWriterError	PASS	0	
+go_io::TestMultiWriterSingleChainFlatten	PASS	0	
+go_io::TestMultiWriter_String	PASS	0	
+go_io::TestMultiWriter_StringCheckCall	PASS	0	
+go_io::TestMultiWriter_WriteStringSingleAlloc	PASS	0	
+go_io::TestNopCloserWriterToForwarding	PASS	0	
+go_io::TestOffsetWriter_Seek	PASS	0	
+go_io::TestOffsetWriter_Write	PASS	0	
+go_io::TestOffsetWriter_WriteAt	PASS	0	
+go_io::TestPipe1	PASS	0	
+go_io::TestPipe2	PASS	0	
+go_io::TestPipe3	PASS	0	
+go_io::TestPipeAllocations	PASS	0	
+go_io::TestPipeCloseError	PASS	0	
+go_io::TestPipeConcurrent	PASS	0	
+go_io::TestPipeReadClose	PASS	0	
+go_io::TestPipeReadClose2	PASS	0	
+go_io::TestPipeWriteClose	PASS	0	
+go_io::TestPipeWriteClose2	PASS	0	
+go_io::TestReadAtLeast	PASS	0	
+go_io::TestReadAtLeastWithDataAndEOF	PASS	0	
+go_io::TestReadAtLeastWithDataAndError	PASS	0	
+go_io::TestSectionReader_Max	PASS	0	
+go_io::TestSectionReader_ReadAt	PASS	0	
+go_io::TestSectionReader_Seek	PASS	0	
+go_io::TestSectionReader_Size	PASS	0	
+go_io::TestTeeReader	PASS	0	
+go_io::TestWriteAfterWriterClose	PASS	0	
+go_io::TestWriteAt_PositionPriorToBase	PASS	0	
+go_io::TestWriteEmpty	PASS	0	
+go_io::TestWriteNil	PASS	0	
+go_io_fs::ExampleGlob	PASS	0	
+go_io_fs::ExampleReadFile	PASS	0	
+go_io_fs::ExampleValidPath	PASS	0	
+go_io_fs::TestCVE202230630	PASS	0	
+go_io_fs::TestFileInfoToDirEntry	PASS	0	
+go_io_fs::TestFormatDirEntry	PASS	0	
+go_io_fs::TestFormatFileInfo	PASS	0	
+go_io_fs::TestGlob	PASS	0	
+go_io_fs::TestGlobError	PASS	0	
+go_io_fs::TestGlobMethod	PASS	0	
+go_io_fs::TestIssue51617	PASS	0	
+go_io_fs::TestLstat	PASS	0	
+go_io_fs::TestReadDir	PASS	0	
+go_io_fs::TestReadDirPath	PASS	0	
+go_io_fs::TestReadFile	PASS	0	
+go_io_fs::TestReadFilePath	PASS	0	
+go_io_fs::TestReadLink	PASS	0	
+go_io_fs::TestStat	PASS	0	
+go_io_fs::TestSub	PASS	0	
+go_io_fs::TestValidPath	PASS	0	
+go_io_fs::TestWalkDir	PASS	0	
+go_io_fs::TestWalkDirSymlink	PASS	0	
+go_net::ExampleCIDRMask	PASS	0	
+go_net::ExampleIP_DefaultMask	PASS	0	
+go_net::ExampleIP_Equal	PASS	0	
+go_net::ExampleIP_IsGlobalUnicast	PASS	0	
+go_net::ExampleIP_IsInterfaceLocalMulticast	PASS	0	
+go_net::ExampleIP_IsLinkLocalMulticast	PASS	0	
+go_net::ExampleIP_IsLinkLocalUnicast	PASS	0	
+go_net::ExampleIP_IsLoopback	PASS	0	
+go_net::ExampleIP_IsMulticast	PASS	0	
+go_net::ExampleIP_IsPrivate	PASS	0	
+go_net::ExampleIP_IsUnspecified	PASS	0	
+go_net::ExampleIP_Mask	PASS	0	
+go_net::ExampleIP_String	PASS	0	
+go_net::ExampleIP_To16	PASS	0	
+go_net::ExampleIP_To4	PASS	0	
+go_net::ExampleIPv4	PASS	0	
+go_net::ExampleIPv4Mask	PASS	0	
+go_net::ExampleParseCIDR	PASS	0	
+go_net::ExampleParseIP	PASS	0	
+go_net::TestAcceptError	PASS	0	
+go_net::TestAcceptIgnoreAbortedConnRequest	PASS	0	
+go_net::TestAcceptIgnoreSomeErrors	PASS	0	
+go_net::TestAcceptTimeout	PASS	0	
+go_net::TestAcceptTimeoutMustNotReturn	PASS	0	
+go_net::TestAcceptTimeoutMustReturn	PASS	0	
+go_net::TestAddrList	PASS	0	
+go_net::TestAddrListPartition	PASS	0	
+go_net::TestAllocs	PASS	0	
+go_net::TestBuffers_WriteTo	PASS	0	
+go_net::TestBuffers_consume	PASS	0	
+go_net::TestBuffers_read	PASS	0	
+go_net::TestCIDRMask	PASS	0	
+go_net::TestCancelAfterDial	SKIP	0	dial_test.go:815: avoiding time.Sleep
+go_net::TestCloseError	PASS	0	
+go_net::TestCloseRead	PASS	0	
+go_net::TestCloseUnblocksRead	PASS	0	
+go_net::TestCloseUnblocksReadUDP	PASS	0	
+go_net::TestCloseWrite	PASS	0	
+go_net::TestClosingListener	PASS	0	
+go_net::TestConcurrentPreferGoResolversDial	SKIP	0	lookup_test.go:1067: skipping test: no external network in -short mode
+go_net::TestConcurrentSetDeadline	PASS	0	
+go_net::TestConnAndListener	PASS	0	
+go_net::TestConnAndPacketConn	PASS	0	
+go_net::TestConnClose	PASS	0	
+go_net::TestContextError	PASS	0	
+go_net::TestCopyPipeIntoTCP	PASS	0	
+go_net::TestDNSErrorUnwrap	PASS	0	
+go_net::TestDNSFlood	SKIP	0	lookup_test.go:541: test disabled; use -dnsflood to enable
+go_net::TestDNSName	PASS	0	
+go_net::TestDNSSRVUniformity	PASS	0	
+go_net::TestDNSTimeout	PASS	0	
+go_net::TestDialAddrError	PASS	0	
+go_net::TestDialCancel	SKIP	0	dial_test.go:743: skipping test: no external network in -short mode
+go_net::TestDialClosedPortFailFast	PASS	0	
+go_net::TestDialContext	PASS	0	
+go_net::TestDialError	PASS	0	
+go_net::TestDialGoogle	SKIP	0	external_test.go:63: skipping test: no external network in -short mode
+go_net::TestDialListenIPArgs	PASS	0	
+go_net::TestDialListenerAddr	PASS	0	
+go_net::TestDialLocal	PASS	0	
+go_net::TestDialNetipInvalidRaddr	PASS	0	
+go_net::TestDialParallel	PASS	0	
+go_net::TestDialParallelSpuriousConnection	PASS	0	
+go_net::TestDialTCPDefaultKeepAlive	PASS	0	
+go_net::TestDialTimeout	PASS	0	
+go_net::TestDialTimeoutMaxDuration	PASS	0	
+go_net::TestDialWithNonZeroDeadline	PASS	0	
+go_net::TestDialerControl	PASS	0	
+go_net::TestDialerControlContext	PASS	0	
+go_net::TestDialerDualStack	SKIP	0	dial_test.go:642: skipping known flaky test without the -flaky flag; see golang.org/issue/13324
+go_net::TestDialerDualStackFDLeak	SKIP	0	dial_test.go:82: not implemented a way to cancel dial racers in TCP SYN-SENT state on windows
+go_net::TestDialerFallbackDelay	SKIP	0	dial_test.go:318: skipping test: no external network in -short mode
+go_net::TestDialerKeepAlive	PASS	0	
+go_net::TestDialerLocalAddr	PASS	0	
+go_net::TestDialerPartialDeadline	PASS	0	
+go_net::TestDtoi	PASS	0	
+go_net::TestDualStackTCPListener	PASS	0	
+go_net::TestDualStackUDPListener	PASS	0	
+go_net::TestErrors	PASS	0	
+go_net::TestFileCloseRace	PASS	0	
+go_net::TestFileConn	PASS	0	
+go_net::TestFileError	PASS	0	
+go_net::TestFileListener	PASS	0	
+go_net::TestFilePacketConn	PASS	0	
+go_net::TestForceCgoDNS	PASS	0	
+go_net::TestForceGoDNS	PASS	0	
+go_net::TestHostCacheModification	PASS	0	
+go_net::TestIPAddrFamily	PASS	0	
+go_net::TestIPAddrScope	PASS	0	
+go_net::TestIPAppendTextNoAllocs	PASS	0	
+go_net::TestIPConnLocalName	PASS	0	
+go_net::TestIPConnRemoteName	SKIP	0	iprawsock_test.go:113: skipping ip:tcp test
+go_net::TestIPConnSpecificMethods	SKIP	0	protoconn_test.go:164: skipping: ip4 not supported
+go_net::TestIPMask	PASS	0	
+go_net::TestIPMaskString	PASS	0	
+go_net::TestIPNetContains	PASS	0	
+go_net::TestIPNetString	PASS	0	
+go_net::TestIPString	PASS	0	
+go_net::TestIPVersion	PASS	0	
+go_net::TestIPv4MulticastListener	SKIP	0	listen_test.go:531: skipping test: no external network in -short mode
+go_net::TestIPv4WriteMsgUDPAddrPortTargetAddrIPVersion	PASS	0	
+go_net::TestIPv6LinkLocalUnicastTCP	SKIP	0	tcpsock_test.go:376: skipping test: no external network in -short mode
+go_net::TestIPv6LinkLocalUnicastUDP	SKIP	0	udpsock_test.go:311: skipping test: no external network in -short mode
+go_net::TestIPv6MulticastListener	SKIP	0	listen_test.go:604: skipping test: no external network in -short mode
+go_net::TestIPv6WriteMsgUDPAddrPortTargetAddrIPVersion	PASS	0	
+go_net::TestInterfaceAddrs	PASS	0	
+go_net::TestInterfaceAddrsWithNetsh	PASS	0	
+go_net::TestInterfaceHardwareAddrWithGetmac	PASS	0	
+go_net::TestInterfaceMulticastAddrs	PASS	0	
+go_net::TestInterfaceUnicastAddrs	PASS	0	
+go_net::TestInterfaces	PASS	0	
+go_net::TestInterfacesWithNetsh	PASS	0	
+go_net::TestJoinHostPort	PASS	0	
+go_net::TestListenConfigControl	PASS	0	
+go_net::TestListenError	PASS	0	
+go_net::TestListenIPv6WildcardAddr	PASS	0	
+go_net::TestListenPacketError	PASS	0	
+go_net::TestListenerClose	PASS	0	
+go_net::TestLookupCNAME	SKIP	0	lookup_test.go:384: skipping test: no external network in -short mode
+go_net::TestLookupContextCancel	SKIP	0	lookup_test.go:916: skipping test: no external network in -short mode
+go_net::TestLookupDotsWithLocalSource	SKIP	0	lookup_test.go:623: skipping test: no external network in -short mode
+go_net::TestLookupDotsWithRemoteSource	SKIP	0	lookup_test.go:667: skipping test: no external network in -short mode
+go_net::TestLookupGmailMX	SKIP	0	lookup_test.go:125: skipping test: no external network in -short mode
+go_net::TestLookupGmailNS	SKIP	0	lookup_test.go:171: skipping test: no external network in -short mode
+go_net::TestLookupGmailTXT	SKIP	0	lookup_test.go:220: skipping test: no external network in -short mode
+go_net::TestLookupGoogleHost	SKIP	0	lookup_test.go:423: skipping test: no external network in -short mode
+go_net::TestLookupGoogleIP	SKIP	0	lookup_test.go:476: skipping test: no external network in -short mode
+go_net::TestLookupGooglePublicDNSAddr	SKIP	0	lookup_test.go:266: skipping test: no external network in -short mode
+go_net::TestLookupGoogleSRV	SKIP	0	lookup_test.go:76: skipping test: no external network in -short mode
+go_net::TestLookupHostCancel	SKIP	0	lookup_test.go:1002: skipping test: no external network in -short mode
+go_net::TestLookupIPAddrConcurrentCallsForNetworks	PASS	0	
+go_net::TestLookupIPAddrPreservesContextValues	PASS	0	
+go_net::TestLookupIPv6LinkLocalAddr	SKIP	0	lookup_test.go:292: IPv6 is required
+go_net::TestLookupIPv6LinkLocalAddrWithZone	SKIP	0	lookup_test.go:311: IPv6 is required
+go_net::TestLookupLocalPTR	SKIP	0	lookup_windows_test.go:152: skipping test: no external network in -short mode
+go_net::TestLookupLongTXT	SKIP	0	lookup_test.go:449: skipping known flaky test without the -flaky flag; see golang.org/issue/22857
+go_net::TestLookupNetIPPreservesZone	PASS	0	
+go_net::TestLookupNoData	SKIP	0	lookup_test.go:1436: skipping test: no external network in -short mode
+go_net::TestLookupNoSuchHost	SKIP	0	lookup_test.go:1541: skipping test: no external network in -short mode
+go_net::TestLookupNonLDH	PASS	0	
+go_net::TestLookupNullByte	SKIP	0	lookup_test.go:1280: skipping test: no external network in -short mode
+go_net::TestLookupPTR	SKIP	0	lookup_windows_test.go:177: skipping test: no external network in -short mode
+go_net::TestLookupPort	PASS	0	
+go_net::TestLookupPortDifferentNetwork	PASS	0	
+go_net::TestLookupPortEmptyNetworkString	PASS	0	
+go_net::TestLookupPortIPNetworkString	PASS	0	
+go_net::TestLookupPortNotFound	PASS	0	
+go_net::TestLookupPort_Minimal	PASS	0	
+go_net::TestLookupProtocol_Minimal	PASS	0	
+go_net::TestLookupStaticAddr	PASS	0	
+go_net::TestLookupStaticHost	PASS	0	
+go_net::TestLookupStaticHostAliases	PASS	0	
+go_net::TestLookupWithIP	PASS	0	
+go_net::TestMarshalEmptyIP	PASS	0	
+go_net::TestModeSocket	PASS	0	
+go_net::TestNSLookupCNAME	SKIP	0	lookup_windows_test.go:82: skipping test: no external network in -short mode
+go_net::TestNSLookupMX	SKIP	0	lookup_windows_test.go:53: skipping test: no external network in -short mode
+go_net::TestNSLookupNS	SKIP	0	lookup_windows_test.go:103: skipping test: no external network in -short mode
+go_net::TestNSLookupTXT	SKIP	0	lookup_windows_test.go:129: skipping test: no external network in -short mode
+go_net::TestNetworkNumberAndMask	PASS	0	
+go_net::TestNilResolverLookup	SKIP	0	lookup_test.go:982: skipping test: no external network in -short mode
+go_net::TestNotTemporaryRead	PASS	0	
+go_net::TestPacketConn	PASS	0	
+go_net::TestPacketConnClose	PASS	0	
+go_net::TestParseCIDR	PASS	0	
+go_net::TestParseIP	PASS	0	
+go_net::TestParseMAC	PASS	0	
+go_net::TestParsePort	PASS	0	
+go_net::TestPipe	PASS	0	
+go_net::TestPipeCloseError	PASS	0	
+go_net::TestProhibitionaryDialArg	SKIP	0	dial_test.go:33: skipping test: no external network in -short mode
+go_net::TestProtocolDialError	PASS	0	
+go_net::TestProtocolListenError	PASS	0	
+go_net::TestRawConnControl	PASS	0	
+go_net::TestRawConnReadWrite	PASS	0	
+go_net::TestReadFromTimeout	PASS	0	
+go_net::TestReadFromTimeoutFluctuation	PASS	0	
+go_net::TestReadLine	SKIP	0	parse_test.go:19: not supported on windows
+go_net::TestReadTimeout	PASS	0	
+go_net::TestReadTimeoutFluctuation	PASS	0	
+go_net::TestReadTimeoutMustNotReturn	PASS	0	
+go_net::TestReadTimeoutUnblocksRead	PASS	0	
+go_net::TestReadUnixgramWithUnnamedSocket	SKIP	0	unixsock_test.go:24: unixgram test
+go_net::TestReadWriteDeadlineRace	PASS	0	
+go_net::TestReadWriteMsgUDPAddrPortEmptyCmsg	PASS	0	
+go_net::TestReadWriteProlongedTimeout	PASS	0	
+go_net::TestResolveGoogle	SKIP	0	external_test.go:16: skipping test: no external network in -short mode
+go_net::TestResolveIPAddr	PASS	0	
+go_net::TestResolveTCPAddr	PASS	0	
+go_net::TestResolveUDPAddr	PASS	0	
+go_net::TestResolverDialFunc	PASS	0	
+go_net::TestResolverLookupIP	SKIP	0	lookup_test.go:1286: skipping test: no external network in -short mode
+go_net::TestResolverLookupIPWithEmptyHost	PASS	0	
+go_net::TestReverseAddress	PASS	0	
+go_net::TestSendfile	PASS	0	
+go_net::TestSendfileOnWriteTimeoutExceeded	PASS	0	
+go_net::TestSendfileParts	PASS	0	
+go_net::TestSendfilePipe	SKIP	0	sendfile_test.go:311: skipping on windows
+go_net::TestSendfileSeeked	PASS	0	
+go_net::TestSendfileWithExactLimit	PASS	0	
+go_net::TestSendfileWithLargeFile	SKIP	0	sendfile_test.go:102: Skip it during short testing
+go_net::TestSendfileWithLimitLargerThanFile	PASS	0	
+go_net::TestSplitHostPort	PASS	0	
+go_net::TestSpuriousENOTAVAIL	PASS	0	
+go_net::TestTCPBig	SKIP	0	tcpsock_test.go:627: test disabled; use -tcpbig to enable
+go_net::TestTCPConcurrentAccept	PASS	0	
+go_net::TestTCPConnKeepAliveConfig	PASS	0	
+go_net::TestTCPConnKeepAliveConfigDialer	PASS	0	
+go_net::TestTCPConnKeepAliveConfigListener	PASS	0	
+go_net::TestTCPConnSpecificMethods	PASS	0	
+go_net::TestTCPListenAfterClose	PASS	0	
+go_net::TestTCPListener	PASS	0	
+go_net::TestTCPListenerName	SKIP	0	tcpsock_test.go:360: skipping test: no external network in -short mode
+go_net::TestTCPListenerSpecificMethods	PASS	0	
+go_net::TestTCPReadWriteAllocs	PASS	0	
+go_net::TestTCPServer	PASS	0	
+go_net::TestTCPStress	PASS	0	
+go_net::TestUDPConnLocalAndRemoteNames	PASS	0	
+go_net::TestUDPConnLocalName	SKIP	0	udpsock_test.go:247: skipping test: no external network in -short mode
+go_net::TestUDPConnSpecificMethods	PASS	0	
+go_net::TestUDPIPVersionReadMsg	PASS	0	
+go_net::TestUDPListener	PASS	0	
+go_net::TestUDPReadSizeError	PASS	0	
+go_net::TestUDPReadTimeout	PASS	0	
+go_net::TestUDPServer	PASS	0	
+go_net::TestUDPZeroByteBuffer	PASS	0	
+go_net::TestUDPZeroBytePayload	PASS	0	
+go_net::TestUnixAbstractLongNameNulStart	PASS	0	
+go_net::TestUnixAndUnixpacketServer	PASS	0	
+go_net::TestUnixConnLocalAndRemoteNames	PASS	0	
+go_net::TestUnixConnLocalWindows	PASS	0	
+go_net::TestUnixConnReadEOF	SKIP	0	unixsock_test.go:486: unix sockets not reliable on windows
+go_net::TestUnixConnSpecificMethods	SKIP	0	protoconn_test.go:248: unixgram test
+go_net::TestUnixListenerSpecificMethods	PASS	0	
+go_net::TestUnixUnlink	PASS	0	
+go_net::TestUnixgramConnLocalAndRemoteNames	SKIP	0	unixsock_test.go:306: unixgram test
+go_net::TestUnixgramServer	PASS	0	
+go_net::TestUnixgramWrite	SKIP	0	unixsock_test.go:174: unixgram test
+go_net::TestUnixgramZeroByteBuffer	SKIP	0	unixsock_test.go:127: unixgram test
+go_net::TestUnixgramZeroBytePayload	SKIP	0	unixsock_test.go:82: unixgram test
+go_net::TestVariousDeadlines	PASS	0	
+go_net::TestVariousDeadlines1Proc	SKIP	0	timeout_test.go:939: skipping in short mode
+go_net::TestVariousDeadlines4Proc	SKIP	0	timeout_test.go:949: skipping in short mode
+go_net::TestWeighting	PASS	0	
+go_net::TestWildWildcardListener	SKIP	0	listen_test.go:488: skipping test: no external network in -short mode
+go_net::TestWithUnexpiredValuesPreserved	PASS	0	
+go_net::TestWriteTimeout	PASS	0	
+go_net::TestWriteTimeoutFluctuation	PASS	0	
+go_net::TestWriteTimeoutMustNotReturn	PASS	0	
+go_net::TestWriteToTimeout	PASS	0	
+go_net::TestWriteToUDP	PASS	0	
+go_net::TestWritevError	SKIP	0	writev_test.go:184: skipping the test: windows does not have problem sending large chunks of data
+go_net::TestZeroByteRead	PASS	0	
+go_os::ExampleErrNotExist	PASS	0	
+go_os::ExampleExpand	PASS	0	
+go_os::ExampleExpandEnv	PASS	0	
+go_os::ExampleGetenv	PASS	0	
+go_os::ExampleLookupEnv	PASS	0	
+go_os::ExampleReadFile	PASS	0	
+go_os::ExampleReadlink	PASS	0	
+go_os::ExampleUserCacheDir	PASS	0	
+go_os::ExampleUserConfigDir	PASS	0	
+go_os::TestAddExtendedPrefix	PASS	0	
+go_os::TestAppExecLinkStat	PASS	0	
+go_os::TestAppend	PASS	0	
+go_os::TestAppendDoesntOverwrite	PASS	0	
+go_os::TestBadNetPathError	PASS	0	
+go_os::TestChdirAndGetwd	PASS	0	
+go_os::TestChmod	PASS	0	
+go_os::TestChtimes	PASS	0	
+go_os::TestChtimesDir	PASS	0	
+go_os::TestChtimesOmit	PASS	0	
+go_os::TestChtimesToUnixZero	PASS	0	
+go_os::TestClearenv	PASS	0	
+go_os::TestCloseWithBlockingReadByFd	PASS	0	
+go_os::TestCloseWithBlockingReadByNewFile	PASS	0	
+go_os::TestClosedPipeRaceRead	PASS	0	
+go_os::TestClosedPipeRaceWrite	PASS	0	
+go_os::TestClosedStat	SKIP	0	stat_test.go:346: skipping on windows
+go_os::TestCmdArgs	SKIP	0	os_windows_test.go:822: in short mode; skipping test that builds a binary
+go_os::TestConsistentEnviron	PASS	0	
+go_os::TestCopyFS	PASS	0	
+go_os::TestCopyFSWithSymlinks	PASS	0	
+go_os::TestCopyFileToFile	PASS	0	
+go_os::TestCreateTemp	PASS	0	
+go_os::TestCreateTempBadPattern	PASS	0	
+go_os::TestCreateTempPattern	PASS	0	
+go_os::TestDeleteReadOnly	PASS	0	
+go_os::TestDevNullFile	PASS	0	
+go_os::TestDirAndSymlinkStats	PASS	0	
+go_os::TestDirFS	PASS	0	
+go_os::TestDirFSEmptyDir	PASS	0	
+go_os::TestDirFSLstat	PASS	0	
+go_os::TestDirFSPathsValid	SKIP	0	os_test.go:3435: skipping on Windows
+go_os::TestDirFSReadFileProc	SKIP	0	os_test.go:3488:
+go_os::TestDirFSReadLink	PASS	0	
+go_os::TestDirFSRootDir	PASS	0	
+go_os::TestDirFSWalkDir	PASS	0	
+go_os::TestDirSeek	PASS	0	
+go_os::TestDirectoryJunction	PASS	0	
+go_os::TestDirectorySymbolicLink	PASS	0	
+go_os::TestDoubleCloseError	PASS	0	
+go_os::TestEPIPE	PASS	0	
+go_os::TestEnvironConsistency	PASS	0	
+go_os::TestErrIsExist	PASS	0	
+go_os::TestErrIsNotExist	PASS	0	
+go_os::TestErrPathNUL	PASS	0	
+go_os::TestErrorIsMethods	PASS	0	
+go_os::TestExecutable	PASS	0	
+go_os::TestExecutableDeleted	SKIP	0	executable_test.go:85: skipping test: 'go build' unavailable: exec: "go": executable file not found in %PATH%
+go_os::TestExpand	PASS	0	
+go_os::TestFTruncate	PASS	0	
+go_os::TestFdRace	PASS	0	
+go_os::TestFdReadRace	PASS	0	
+go_os::TestFile	PASS	0	
+go_os::TestFileAndSymlinkStats	PASS	0	
+go_os::TestFileAssociatedWithExternalIOCP	PASS	0	
+go_os::TestFileChdir	PASS	0	
+go_os::TestFileChdirTestlog	PASS	0	
+go_os::TestFileFdWithConcurrentIO	PASS	0	
+go_os::TestFileIOCloseRace	PASS	0	
+go_os::TestFileKeepsCompletionNotificationModes	PASS	0	
+go_os::TestFileOverlappedReadAtSeekVolume	PASS	0	
+go_os::TestFileOverlappedSeek	PASS	0	
+go_os::TestFilePermissions	PASS	0	
+go_os::TestFileRDWRFlags	PASS	0	
+go_os::TestFileReadDir	PASS	0	
+go_os::TestFileReaddir	PASS	0	
+go_os::TestFileReaddirnames	PASS	0	
+go_os::TestFileStatNUL	PASS	0	
+go_os::TestFileWriteFdRace	PASS	0	
+go_os::TestFstat	PASS	0	
+go_os::TestGetppid	PASS	0	
+go_os::TestHardLink	PASS	0	
+go_os::TestHostname	PASS	0	
+go_os::TestIllformedUTF16FileName	PASS	0	
+go_os::TestIsExist	PASS	0	
+go_os::TestIsPermission	PASS	0	
+go_os::TestKillFindProcess	PASS	0	
+go_os::TestKillStartProcess	PASS	0	
+go_os::TestLargeCopyViaNetwork	PASS	0	
+go_os::TestLargeWriteToConsole	SKIP	0	os_test.go:2552: skipping console-flooding test; enable with -large_write
+go_os::TestLongPath	PASS	0	
+go_os::TestLongPathAbs	PASS	0	
+go_os::TestLongPathRel	PASS	0	
+go_os::TestLongSymlink	PASS	0	
+go_os::TestLookupEnv	PASS	0	
+go_os::TestLstat	PASS	0	
+go_os::TestMkdirAll	PASS	0	
+go_os::TestMkdirAllAbsPath	PASS	0	
+go_os::TestMkdirAllAtSlash	SKIP	0	path_test.go:124: skipping on windows
+go_os::TestMkdirAllExtendedLength	PASS	0	
+go_os::TestMkdirAllExtendedLengthAtRoot	SKIP	0	path_windows_test.go:193: skipping non-hermetic test outside of Go builders
+go_os::TestMkdirAllLongPath	PASS	0	
+go_os::TestMkdirAllVolumeNameAtRoot	SKIP	0	path_windows_test.go:206: skipping non-hermetic test outside of Go builders
+go_os::TestMkdirAllWithSymlink	PASS	0	
+go_os::TestMkdirTemp	PASS	0	
+go_os::TestMkdirTempBadDir	PASS	0	
+go_os::TestMkdirTempBadPattern	PASS	0	
+go_os::TestNamedPipe	PASS	0	
+go_os::TestNetworkSymbolicLink	PASS	0	
+go_os::TestNewFileInvalid	PASS	0	
+go_os::TestNewFileStdinBlocked	PASS	0	
+go_os::TestNilFileMethods	PASS	0	
+go_os::TestNilProcessStateString	PASS	0	
+go_os::TestNonpollableDeadline	PASS	0	
+go_os::TestOneDrive	SKIP	0	os_windows_test.go:955: Skipping, because we did not find OneDrive directory: OpenKey("SOFTWARE\\Microsoft\\OneDrive") failed: The system cannot find the file specified.
+go_os::TestOpenDirTOCTOU	PASS	0	
+go_os::TestOpenError	PASS	0	
+go_os::TestOpenFileCreateExclDanglingSymlink	PASS	0	
+go_os::TestOpenFileDeleteOnClose	PASS	0	
+go_os::TestOpenFileDevNull	PASS	0	
+go_os::TestOpenFileFlagInvalid	PASS	0	
+go_os::TestOpenFileFlags	PASS	0	
+go_os::TestOpenFileKeepsPermissions	PASS	0	
+go_os::TestOpenFileTruncateNamedPipe	PASS	0	
+go_os::TestOpenInRoot	PASS	0	
+go_os::TestOpenNoName	PASS	0	
+go_os::TestOpenRootSlash	PASS	0	
+go_os::TestOpenVolumeName	PASS	0	
+go_os::TestPathErrorUnwrap	PASS	0	
+go_os::TestPipe	PASS	0	
+go_os::TestPipeCanceled	PASS	0	
+go_os::TestPipeCloseRace	PASS	0	
+go_os::TestPipeClosedEOF	PASS	0	
+go_os::TestPipeEOF	PASS	0	
+go_os::TestPipeIOCloseRace	PASS	0	
+go_os::TestPipeMessageReadEOF	PASS	0	
+go_os::TestPipeReadTimeout	PASS	0	
+go_os::TestPipeThreads	SKIP	0	os_test.go:2953: skipping on Windows; issue 19098
+go_os::TestProcessLiteral	SKIP	0	exec_test.go:19: Process literals do not work on Windows. FindProcess/etc must initialize the process handle
+go_os::TestProcessReleaseTwice	SKIP	0	exec_test.go:44: skipping test: 'go build' unavailable: exec: "go": executable file not found in %PATH%
+go_os::TestProcessWithHandleWindows	PASS	0	
+go_os::TestProgWideChdir	PASS	0	
+go_os::TestRacyRead	PASS	0	
+go_os::TestRacyWrite	PASS	0	
+go_os::TestRandomLen	PASS	0	
+go_os::TestRawConnReadWrite	PASS	0	
+go_os::TestRead0	PASS	0	
+go_os::TestReadAt	PASS	0	
+go_os::TestReadAtEOF	PASS	0	
+go_os::TestReadAtNegativeOffset	PASS	0	
+go_os::TestReadAtOffset	PASS	0	
+go_os::TestReadClosed	PASS	0	
+go_os::TestReadDir	PASS	0	
+go_os::TestReadDirFD	SKIP	0	read_test.go:152: skipping on windows: GetFileAttributesEx /dev/fd: The system cannot find the path specified.
+go_os::TestReadDirNoFileID	PASS	0	
+go_os::TestReadDirPipe	PASS	0	
+go_os::TestReadFile	PASS	0	
+go_os::TestReadFileContents	PASS	0	
+go_os::TestReadFileProc	SKIP	0	os_test.go:3471: GetFileAttributesEx /proc/sys/fs/pipe-max-size: The system cannot find the path specified.
+go_os::TestReadNonblockingFd	SKIP	0	pipe_test.go:242: Windows doesn't support SetNonblock
+go_os::TestReadOnlyWriteFile	PASS	0	
+go_os::TestReadStdin	PASS	0	
+go_os::TestReadTimeout	PASS	0	
+go_os::TestReadTimeoutFluctuation	PASS	0	
+go_os::TestReadTimeoutMustNotReturn	PASS	0	
+go_os::TestReadWriteDeadlineRace	PASS	0	
+go_os::TestReadWriteFileOverlapped	PASS	0	
+go_os::TestReaddirNValues	SKIP	0	os_test.go:669: test.short; skipping
+go_os::TestReaddirOfFile	PASS	0	
+go_os::TestReaddirSmallSeek	PASS	0	
+go_os::TestReaddirStatFailures	SKIP	0	os_test.go:766: skipping test on windows
+go_os::TestReaddirnamesOneAtATime	PASS	0	
+go_os::TestReadlink	PASS	0	
+go_os::TestRemoveAll	PASS	0	
+go_os::TestRemoveAllButReadOnlyAndPathError	SKIP	0	removeall_test.go:242: skipping test: windows does not support chmod
+go_os::TestRemoveAllDot	PASS	0	
+go_os::TestRemoveAllDotDot	PASS	0	
+go_os::TestRemoveAllFallback	PASS	0	
+go_os::TestRemoveAllLarge	SKIP	0	removeall_test.go:128: skipping in short mode
+go_os::TestRemoveAllLongPath	SKIP	0	removeall_test.go:160: skipping for not implemented platforms
+go_os::TestRemoveAllLongPathRelative	PASS	0	
+go_os::TestRemoveAllNoFcntl	SKIP	0	removeall_test.go:409: skipping in short mode
+go_os::TestRemoveAllRace	SKIP	0	os_test.go:2918: skipping on windows
+go_os::TestRemoveAllSymlinkRemovalFailure	SKIP	0	removeall_test.go:490: skipping test: windows does not support chmod
+go_os::TestRemoveAllTrailingSlash	PASS	0	
+go_os::TestRemoveAllWithExecutedProcess	SKIP	0	exec_windows_test.go:23: slow test; skipping
+go_os::TestRemoveAllWithMoreErrorThanReqSize	SKIP	0	removeall_test.go:348: skipping in short mode
+go_os::TestRemoveReadOnlyDir	PASS	0	
+go_os::TestRemoveReadOnlyFile	PASS	0	
+go_os::TestRemoveUnreadableDir	PASS	0	
+go_os::TestRename	PASS	0	
+go_os::TestRenameCaseDifference	PASS	0	
+go_os::TestRenameFailed	PASS	0	
+go_os::TestRenameNotExisting	PASS	0	
+go_os::TestRenameOverwriteDest	PASS	0	
+go_os::TestRenameToDirFailed	PASS	0	
+go_os::TestRootChmod	PASS	0	
+go_os::TestRootChtimes	PASS	0	
+go_os::TestRootConcurrentClose	PASS	0	
+go_os::TestRootConsistencyChmod	PASS	0	
+go_os::TestRootConsistencyCreate	PASS	0	
+go_os::TestRootConsistencyLink	PASS	0	
+go_os::TestRootConsistencyLstat	PASS	0	
+go_os::TestRootConsistencyMkdir	PASS	0	
+go_os::TestRootConsistencyMkdirAll	PASS	0	
+go_os::TestRootConsistencyOpen	PASS	0	
+go_os::TestRootConsistencyReadlink	PASS	0	
+go_os::TestRootConsistencyRemove	PASS	0	
+go_os::TestRootConsistencyRemoveAll	PASS	0	
+go_os::TestRootConsistencyRename	PASS	0	
+go_os::TestRootConsistencyStat	PASS	0	
+go_os::TestRootConsistencySymlink	PASS	0	
+go_os::TestRootCreate	PASS	0	
+go_os::TestRootDirAsTemp	PASS	0	
+go_os::TestRootDirFS	PASS	0	
+go_os::TestRootLinkFrom	PASS	0	
+go_os::TestRootLinkTo	PASS	0	
+go_os::TestRootLstat	PASS	0	
+go_os::TestRootMkdir	PASS	0	
+go_os::TestRootMkdirAll	PASS	0	
+go_os::TestRootMultiChmod	PASS	0	
+go_os::TestRootMultiChtimes	PASS	0	
+go_os::TestRootMultiCreate	PASS	0	
+go_os::TestRootMultiLink	PASS	0	
+go_os::TestRootMultiLstat	PASS	0	
+go_os::TestRootMultiMkdir	PASS	0	
+go_os::TestRootMultiMkdirAllDeep	PASS	0	
+go_os::TestRootMultiMkdirAllShallow	PASS	0	
+go_os::TestRootMultiOpen	PASS	0	
+go_os::TestRootMultiOpenFile	PASS	0	
+go_os::TestRootMultiReadFile	PASS	0	
+go_os::TestRootMultiReadlink	PASS	0	
+go_os::TestRootMultiRemove	PASS	0	
+go_os::TestRootMultiRemoveAll	PASS	0	
+go_os::TestRootMultiRename	PASS	0	
+go_os::TestRootMultiStat	PASS	0	
+go_os::TestRootMultiWriteFile	PASS	0	
+go_os::TestRootName	PASS	0	
+go_os::TestRootNoLstat	PASS	0	
+go_os::TestRootNonPermissionMode	PASS	0	
+go_os::TestRootOpenFileAsRoot	PASS	0	
+go_os::TestRootOpenFileDeleteOnClose	PASS	0	
+go_os::TestRootOpenFileFlagInvalid	PASS	0	
+go_os::TestRootOpenFileFlags	PASS	0	
+go_os::TestRootOpenFileTruncateNamedPipe	PASS	0	
+go_os::TestRootOpenRoot	PASS	0	
+go_os::TestRootOpen_Directory	PASS	0	
+go_os::TestRootOpen_File	PASS	0	
+go_os::TestRootOpenatFallback	PASS	0	
+go_os::TestRootRaceRenameDir	PASS	0	
+go_os::TestRootReadlink	PASS	0	
+go_os::TestRootRelativeDirSymlink	PASS	0	
+go_os::TestRootRemoveAll	PASS	0	
+go_os::TestRootRemoveDirectory	PASS	0	
+go_os::TestRootRemoveDot	PASS	0	
+go_os::TestRootRemoveFile	PASS	0	
+go_os::TestRootRenameAfterOpen	SKIP	0	root_test.go:1659: renaming open files not supported on windows
+go_os::TestRootRenameFrom	PASS	0	
+go_os::TestRootRenameTo	PASS	0	
+go_os::TestRootStat	PASS	0	
+go_os::TestRootSymlink	PASS	0	
+go_os::TestRootSymlinkNormalization	PASS	0	
+go_os::TestRootSymlinkRelativity	PASS	0	
+go_os::TestRootSymlinkToDirectory	PASS	0	
+go_os::TestRootSymlinkToRoot	PASS	0	
+go_os::TestRootUseAfterClose	PASS	0	
+go_os::TestRootWindowsCaseInsensitivity	PASS	0	
+go_os::TestRootWindowsDeviceNames	PASS	0	
+go_os::TestRootWriteReadFile	PASS	0	
+go_os::TestSameFile	PASS	0	
+go_os::TestSameWindowsFile	PASS	0	
+go_os::TestSeek	PASS	0	
+go_os::TestSeekError	PASS	0	
+go_os::TestShareNotExistError	SKIP	0	os_windows_test.go:592: slow test that uses network; skipping
+go_os::TestSplitPath	PASS	0	
+go_os::TestStartProcess	PASS	0	
+go_os::TestStartProcessAttr	PASS	0	
+go_os::TestStat	PASS	0	
+go_os::TestStatConsole	PASS	0	
+go_os::TestStatDir	PASS	0	
+go_os::TestStatDirModeExec	PASS	0	
+go_os::TestStatDirWithTrailingSlash	PASS	0	
+go_os::TestStatError	PASS	0	
+go_os::TestStatLxSymLink	SKIP	0	os_windows_test.go:554: skipping: WSL is not correctly installed: exit status 0xffffffff
+go_os::TestStatNUL	PASS	0	
+go_os::TestStatNotExist	PASS	0	
+go_os::TestStatOfInvalidName	PASS	0	
+go_os::TestStatPagefile	SKIP	0	os_windows_test.go:783: skipping because c:\pagefile.sys is not found
+go_os::TestStatRelativeSymlink	PASS	0	
+go_os::TestStatStdin	PASS	0	
+go_os::TestStatSymlinkLoop	PASS	0	
+go_os::TestStdPipe	SKIP	0	pipe_test.go:75: Windows doesn't support SIGPIPE
+go_os::TestStdinOverlappedPipe	PASS	0	
+go_os::TestSymlink	PASS	0	
+go_os::TestSymlinkCreation	PASS	0	
+go_os::TestSymlinkWithTrailingSlash	PASS	0	
+go_os::TestTruncate	PASS	0	
+go_os::TestTruncateNonexistentFile	PASS	0	
+go_os::TestUTF16Alloc	PASS	0	
+go_os::TestUnsetenv	PASS	0	
+go_os::TestUserCacheDir	PASS	0	
+go_os::TestUserCacheDirXDGConfigDirEnvVar	SKIP	0	os_test.go:3071: $XDG_CACHE_HOME is effective only on Unix systems
+go_os::TestUserConfigDir	PASS	0	
+go_os::TestUserConfigDirXDGConfigDirEnvVar	SKIP	0	os_test.go:3122: $XDG_CONFIG_HOME is effective only on Unix systems
+go_os::TestUserHomeDir	PASS	0	
+go_os::TestVariousDeadlines	PASS	0	
+go_os::TestVariousDeadlines1Proc	SKIP	0	timeout_test.go:447: skipping in short mode
+go_os::TestVariousDeadlines4Proc	SKIP	0	timeout_test.go:462: skipping in short mode
+go_os::TestWindowsDevNullFile	PASS	0	
+go_os::TestWorkingDirectoryRelativeSymlink	PASS	0	
+go_os::TestWriteAt	PASS	0	
+go_os::TestWriteAtConcurrent	PASS	0	
+go_os::TestWriteAtInAppendMode	PASS	0	
+go_os::TestWriteAtNegativeOffset	PASS	0	
+go_os::TestWriteFile	PASS	0	
+go_os::TestWriteStringAlloc	PASS	0	
+go_os::TestWriteTimeout	PASS	0	
+go_os::TestWriteTimeoutFluctuation	PASS	0	
+go_os::TestWriteTimeoutMustNotReturn	PASS	0	
+go_os_exec::TestAbsCommandWithDoubledExtension	PASS	0	
+go_os_exec::TestAbsPathExec	SKIP	0	exec_test.go:1796: skipping test: 'go build' unavailable: exec: "go": executable file not found in %PATH%
+go_os_exec::TestCancelErrors	PASS	0	
+go_os_exec::TestCatGoodAndBadFile	PASS	0	
+go_os_exec::TestCatStdin	PASS	0	
+go_os_exec::TestChildCriticalEnv	PASS	0	
+go_os_exec::TestClosePipeOnCopyError	PASS	0	
+go_os_exec::TestCommand	PASS	0	
+go_os_exec::TestCommandRelativeName	PASS	0	
+go_os_exec::TestConcurrentExec	PASS	0	
+go_os_exec::TestContext	PASS	0	
+go_os_exec::TestContextCancel	PASS	0	
+go_os_exec::TestDedupEnv	PASS	0	
+go_os_exec::TestDedupEnvEcho	PASS	0	
+go_os_exec::TestDoubleStartLeavesPipesOpen	PASS	0	
+go_os_exec::TestEcho	PASS	0	
+go_os_exec::TestEchoFileRace	PASS	0	
+go_os_exec::TestEnvNULCharacter	PASS	0	
+go_os_exec::TestExitCode	PASS	0	
+go_os_exec::TestExitStatus	PASS	0	
+go_os_exec::TestExtraFiles	SKIP	0	exec_test.go:661: skipping test in short mode that would build a helper binary
+go_os_exec::TestExtraFilesRace	SKIP	0	exec_test.go:797: no operating system support; skipping
+go_os_exec::TestIgnorePipeErrorOnSuccess	PASS	0	
+go_os_exec::TestLookPath	PASS	0	
+go_os_exec::TestLookPathNotFound	PASS	0	
+go_os_exec::TestLookPathWindows	PASS	0	
+go_os_exec::TestNoExistExecutable	PASS	0	
+go_os_exec::TestNoInheritHandles	PASS	0	
+go_os_exec::TestNoPath	PASS	0	
+go_os_exec::TestNoStringPanic	PASS	0	
+go_os_exec::TestOutputStderrCapture	PASS	0	
+go_os_exec::TestPathRace	PASS	0	
+go_os_exec::TestPipeLookPathLeak	SKIP	0	exec_test.go:618: we don't currently suppore counting open handles on windows
+go_os_exec::TestPipePassing	PASS	0	
+go_os_exec::TestPipes	PASS	0	
+go_os_exec::TestPrefixSuffixSaver	PASS	0	
+go_os_exec::TestStart_twice	PASS	0	
+go_os_exec::TestStdinClose	PASS	0	
+go_os_exec::TestStdinCloseRace	PASS	0	
+go_os_exec::TestString	PASS	0	
+go_os_exec::TestStringPathNotResolved	PASS	0	
+go_os_exec::TestWaitInterrupt	PASS	0	
+go_poll::TestConsume	PASS	0	
+go_poll::TestEOFError	PASS	0	
+go_poll::TestFileSkipsCompletionPortOnSuccess	PASS	0	
+go_poll::TestMutexClose	PASS	0	
+go_poll::TestMutexCloseUnblock	PASS	0	
+go_poll::TestMutexLock	PASS	0	
+go_poll::TestMutexOverflowPanic	PASS	0	
+go_poll::TestMutexPanic	PASS	0	
+go_poll::TestMutexStress	PASS	0	
+go_poll::TestRead	PASS	0	
+go_poll::TestReadError	PASS	0	
+go_poll::TestSocketSkipsCompletionPortOnSuccess	PASS	0	
+go_poll::TestWSASocketConflict	PASS	0	
+go_sync::ExampleOnce	PASS	0	
+go_sync::ExampleOnceValue	PASS	0	
+go_sync::ExampleOnceValues	PASS	0	
+go_sync::ExamplePool	PASS	0	
+go_sync::TestCompareAndSwap_NonExistingKey	PASS	0	
+go_sync::TestConcurrentClear	PASS	0	
+go_sync::TestConcurrentRange	PASS	0	
+go_sync::TestCondBroadcast	PASS	0	
+go_sync::TestCondCopy	PASS	0	
+go_sync::TestCondSignal	PASS	0	
+go_sync::TestCondSignalGenerations	PASS	0	
+go_sync::TestCondSignalStealing	PASS	0	
+go_sync::TestIssue40999	PASS	0	
+go_sync::TestIssue76126	PASS	0	
+go_sync::TestMapClearOneAllocation	PASS	0	
+go_sync::TestMapMatchesDeepCopy	PASS	0	
+go_sync::TestMapMatchesHashTrieMap	PASS	0	
+go_sync::TestMapMatchesRWMutex	PASS	0	
+go_sync::TestMapRangeNestedCall	PASS	0	
+go_sync::TestMapRangeNoAllocations	PASS	0	
+go_sync::TestMutex	PASS	0	
+go_sync::TestMutexFairness	PASS	0	
+go_sync::TestMutexMisuse	PASS	0	
+go_sync::TestNilPool	PASS	0	
+go_sync::TestOnce	PASS	0	
+go_sync::TestOnceFunc	PASS	0	
+go_sync::TestOnceFuncGoexit	PASS	0	
+go_sync::TestOnceFuncPanic	PASS	0	
+go_sync::TestOnceFuncPanicNil	PASS	0	
+go_sync::TestOnceFuncPanicTraceback	PASS	0	
+go_sync::TestOncePanic	PASS	0	
+go_sync::TestOnceValue	PASS	0	
+go_sync::TestOnceValuePanic	PASS	0	
+go_sync::TestOnceValues	PASS	0	
+go_sync::TestOnceValuesPanic	PASS	0	
+go_sync::TestOnceXGC	PASS	0	
+go_sync::TestParallelReaders	PASS	0	
+go_sync::TestPool	PASS	0	
+go_sync::TestPoolChain	PASS	0	
+go_sync::TestPoolDequeue	PASS	0	
+go_sync::TestPoolGC	PASS	0	
+go_sync::TestPoolNew	PASS	0	
+go_sync::TestPoolRelease	PASS	0	
+go_sync::TestPoolStress	PASS	0	
+go_sync::TestRLocker	PASS	0	
+go_sync::TestRWMutex	PASS	0	
+go_sync::TestRace	PASS	0	
+go_sync::TestSemaphore	PASS	0	
+go_sync::TestWaitGroup	PASS	0	
+go_sync::TestWaitGroupAlign	PASS	0	
+go_sync::TestWaitGroupGo	PASS	0	
+go_sync::TestWaitGroupMisuse	PASS	0	
+go_sync::TestWaitGroupRace	PASS	0	
+go_syscall::FuzzDecodeWTF16	PASS	0	
+go_syscall::FuzzEncodeWTF16	PASS	0	
+go_syscall::FuzzUTF16FromString	PASS	0	
+go_syscall::TestChangingProcessParent	PASS	0	
+go_syscall::TestComputerName	PASS	0	
+go_syscall::TestEnv	PASS	0	
+go_syscall::TestEnvBlockSorted	PASS	0	
+go_syscall::TestEscapeArg	PASS	0	
+go_syscall::TestExecErrPermutedFds	PASS	0	
+go_syscall::TestGetStartupInfo	PASS	0	
+go_syscall::TestGettimeofday	PASS	0	
+go_syscall::TestGetwd_DoesNotPanicWhenPathIsLong	PASS	0	
+go_syscall::TestOpen	PASS	0	
+go_syscall::TestStdioAreInheritable	SKIP	0	syscall_windows_test.go:128: skipping test: 'go build' unavailable: exec: "go": executable file not found in %PATH%
+go_syscall::TestSyscallAllocations	PASS	0	
+go_syscall::TestTOKEN_ALL_ACCESS	PASS	0	
+go_syscall::TestWTF16Golden	PASS	0	
+go_syscall::TestWTF16Rountrip	PASS	0	
+go_syscall::TestWin32finddata	PASS	0	
+go_time::ExampleDate	PASS	0	
+go_time::ExampleDuration_Abs	PASS	0	
+go_time::ExampleDuration_Hours	PASS	0	
+go_time::ExampleDuration_Microseconds	PASS	0	
+go_time::ExampleDuration_Milliseconds	PASS	0	
+go_time::ExampleDuration_Minutes	PASS	0	
+go_time::ExampleDuration_Nanoseconds	PASS	0	
+go_time::ExampleDuration_Round	PASS	0	
+go_time::ExampleDuration_Seconds	PASS	0	
+go_time::ExampleDuration_String	PASS	0	
+go_time::ExampleDuration_Truncate	PASS	0	
+go_time::ExampleFixedZone	PASS	0	
+go_time::ExampleLoadLocation	PASS	0	
+go_time::ExampleLocation	PASS	0	
+go_time::ExampleParse	PASS	0	
+go_time::ExampleParseDuration	PASS	0	
+go_time::ExampleParseInLocation	PASS	0	
+go_time::ExampleTime_Add	PASS	0	
+go_time::ExampleTime_AddDate	PASS	0	
+go_time::ExampleTime_After	PASS	0	
+go_time::ExampleTime_AppendBinary	PASS	0	
+go_time::ExampleTime_AppendFormat	PASS	0	
+go_time::ExampleTime_AppendText	PASS	0	
+go_time::ExampleTime_Before	PASS	0	
+go_time::ExampleTime_Date	PASS	0	
+go_time::ExampleTime_Day	PASS	0	
+go_time::ExampleTime_Equal	PASS	0	
+go_time::ExampleTime_Format	PASS	0	
+go_time::ExampleTime_Format_pad	PASS	0	
+go_time::ExampleTime_GoString	PASS	0	
+go_time::ExampleTime_Round	PASS	0	
+go_time::ExampleTime_String	PASS	0	
+go_time::ExampleTime_Sub	PASS	0	
+go_time::ExampleTime_Truncate	PASS	0	
+go_time::ExampleTime_Unix	PASS	0	
+go_time::ExampleUnix	PASS	0	
+go_time::ExampleUnixMicro	PASS	0	
+go_time::ExampleUnixMilli	PASS	0	
+go_time::ExampleUntil	PASS	0	
+go_time::FuzzFormatRFC3339	PASS	0	
+go_time::FuzzParseRFC3339	PASS	0	
+go_time::Test12AMIsMidnight	PASS	0	
+go_time::Test12PMIsNoon	PASS	0	
+go_time::TestAddDate	PASS	0	
+go_time::TestAddToExactSecond	PASS	0	
+go_time::TestAdjustTimers	PASS	0	
+go_time::TestAfter	PASS	0	
+go_time::TestAfterFunc	PASS	0	
+go_time::TestAfterFuncStarvation	PASS	0	
+go_time::TestAfterQueuing	PASS	0	
+go_time::TestAfterStop	PASS	0	
+go_time::TestAfterTick	PASS	0	
+go_time::TestAfterTimes	PASS	0	
+go_time::TestAppendInt	PASS	0	
+go_time::TestAusZoneAbbr	PASS	0	
+go_time::TestBadLocationErrMsg	PASS	0	
+go_time::TestChan	PASS	0	
+go_time::TestConcurrentTimerReset	PASS	0	
+go_time::TestConcurrentTimerResetStop	PASS	0	
+go_time::TestCountMallocs	SKIP	0	time_test.go:1116: skipping malloc count in short mode
+go_time::TestDate	PASS	0	
+go_time::TestDaysIn	PASS	0	
+go_time::TestDefaultLoc	PASS	0	
+go_time::TestDurationAbs	PASS	0	
+go_time::TestDurationHours	PASS	0	
+go_time::TestDurationMicroseconds	PASS	0	
+go_time::TestDurationMilliseconds	PASS	0	
+go_time::TestDurationMinutes	PASS	0	
+go_time::TestDurationNanoseconds	PASS	0	
+go_time::TestDurationRound	PASS	0	
+go_time::TestDurationSeconds	PASS	0	
+go_time::TestDurationString	PASS	0	
+go_time::TestDurationTruncate	PASS	0	
+go_time::TestEarlyLocation	PASS	0	
+go_time::TestEmbeddedTZData	PASS	0	
+go_time::TestEnvVarUsage	PASS	0	
+go_time::TestFirstZone	PASS	0	
+go_time::TestFormat	PASS	0	
+go_time::TestFormatAndParse	PASS	0	
+go_time::TestFormatFractionalSecondSeparators	PASS	0	
+go_time::TestFormatSecondsInTimeZone	PASS	0	
+go_time::TestFormatShortYear	PASS	0	
+go_time::TestFormatSingleDigits	PASS	0	
+go_time::TestGoString	PASS	0	
+go_time::TestHasMonotonicClock	PASS	0	
+go_time::TestISOWeek	PASS	0	
+go_time::TestInternal	PASS	0	
+go_time::TestInvalidTimeGob	PASS	0	
+go_time::TestIssue5745	PASS	0	
+go_time::TestLinkname	PASS	0	
+go_time::TestLoadFixed	PASS	0	
+go_time::TestLoadLocationFromTZData	SKIP	0	zoneinfo_test.go:141: failed to locate GOROOT/src in any parent directory
+go_time::TestLoadLocationFromTZDataSlim	PASS	0	
+go_time::TestLoadLocationValidatesNames	PASS	0	
+go_time::TestLoadLocationZipFile	PASS	0	
+go_time::TestLocationNames	PASS	0	
+go_time::TestLocationRace	PASS	0	
+go_time::TestLongAdjustTimers	PASS	0	
+go_time::TestMalformedTZData	PASS	0	
+go_time::TestManualTicker	PASS	0	
+go_time::TestMarshalBinaryVersion2	PASS	0	
+go_time::TestMarshalBinaryVersion2Bugfix	PASS	0	
+go_time::TestMarshalBinaryZeroTime	PASS	0	
+go_time::TestMarshalInvalidTimes	PASS	0	
+go_time::TestMidnightIs12AM	PASS	0	
+go_time::TestMinutesInTimeZone	PASS	0	
+go_time::TestMissingZone	PASS	0	
+go_time::TestMonotonicAdd	PASS	0	
+go_time::TestMonotonicOverflow	PASS	0	
+go_time::TestMonotonicString	PASS	0	
+go_time::TestMonotonicSub	PASS	0	
+go_time::TestMultiWakeupTicker	SKIP	0	sleep_test.go:844: -short
+go_time::TestMultiWakeupTimer	SKIP	0	sleep_test.go:869: -short
+go_time::TestNewTickerLtZeroDuration	PASS	0	
+go_time::TestNextStdChunk	PASS	0	
+go_time::TestNoonIs12PM	PASS	0	
+go_time::TestNotGobEncodableTime	PASS	0	
+go_time::TestOverflowPeriodRuntimeTimer	PASS	0	
+go_time::TestOverflowSleep	PASS	0	
+go_time::TestParse	PASS	0	
+go_time::TestParseDayOutOfRange	PASS	0	
+go_time::TestParseDuration	PASS	0	
+go_time::TestParseDurationErrors	PASS	0	
+go_time::TestParseDurationRoundTrip	PASS	0	
+go_time::TestParseErrors	PASS	0	
+go_time::TestParseFractionalSecondsLongerThanNineDigits	PASS	0	
+go_time::TestParseInLocation	PASS	0	
+go_time::TestParseMonthOutOfRange	PASS	0	
+go_time::TestParseSecondsInTimeZone	PASS	0	
+go_time::TestParseTimeZone	PASS	0	
+go_time::TestParseYday	PASS	0	
+go_time::TestQuote	PASS	0	
+go_time::TestRFC3339Conversion	PASS	0	
+go_time::TestReadFileLimit	SKIP	0	time_test.go:1808: skipping test without a /dev/zero
+go_time::TestReset	PASS	0	
+go_time::TestResetResult	PASS	0	
+go_time::TestRubyParse	PASS	0	
+go_time::TestSleep	PASS	0	
+go_time::TestSleepZeroDeadlock	PASS	0	
+go_time::TestStd0xParseError	PASS	0	
+go_time::TestStopResult	PASS	0	
+go_time::TestSub	PASS	0	
+go_time::TestTeardown	PASS	0	
+go_time::TestTick	PASS	0	
+go_time::TestTickTimes	PASS	0	
+go_time::TestTicker	PASS	0	
+go_time::TestTickerConcurrentStress	PASS	0	
+go_time::TestTickerResetLtZeroDuration	PASS	0	
+go_time::TestTickerStopWithDirectInitialization	PASS	0	
+go_time::TestTickerStress	PASS	0	
+go_time::TestTimeAddSecOverflow	PASS	0	
+go_time::TestTimeGob	PASS	0	
+go_time::TestTimeIsDST	PASS	0	
+go_time::TestTimeJSON	PASS	0	
+go_time::TestTimeWithZoneTransition	PASS	0	
+go_time::TestTimerGC	PASS	0	
+go_time::TestTimerModifiedEarlier	PASS	0	
+go_time::TestTimerStopStress	PASS	0	
+go_time::TestToEnglishName	PASS	0	
+go_time::TestTruncateRound	PASS	0	
+go_time::TestTzset	PASS	0	
+go_time::TestTzsetName	PASS	0	
+go_time::TestTzsetOffset	PASS	0	
+go_time::TestTzsetRule	PASS	0	
+go_time::TestUSPacificZoneAbbr	PASS	0	
+go_time::TestUnderscoreTwoThousand	PASS	0	
+go_time::TestUnix	PASS	0	
+go_time::TestUnixMicro	PASS	0	
+go_time::TestUnixMilli	PASS	0	
+go_time::TestUnixNano	PASS	0	
+go_time::TestUnixNanoUTC	PASS	0	
+go_time::TestUnixNanoUTCAndBack	PASS	0	
+go_time::TestUnixUTC	PASS	0	
+go_time::TestUnixUTCAndBack	PASS	0	
+go_time::TestUnmarshalInvalidTimes	PASS	0	
+go_time::TestUnmarshalTextAllocations	PASS	0	
+go_time::TestVersion3	PASS	0	
+go_time::TestWeekdayString	PASS	0	
+go_time::TestYearDay	PASS	0	
+go_time::TestZeroMonthString	PASS	0	
+go_time::TestZeroTime	PASS	0	
+go_time::TestZeroTimer	PASS	0	
+go_time::TestZeroTimerResetPanics	PASS	0	
+go_time::TestZeroTimerStopPanics	PASS	0	
+go_time::TestZoneBounds	PASS	0	
+go_time::TestZoneData	PASS	0	
+go_x509::FuzzDomainNameValid	PASS	0	
+go_x509::TestASN1BitLength	PASS	0	
+go_x509::TestAdditionFieldsInGeneralSubtree	PASS	0	
+go_x509::TestAuthKeyIdOptional	PASS	0	
+go_x509::TestBadIPMask	PASS	0	
+go_x509::TestBadNamesInConstraints	PASS	0	
+go_x509::TestBadNamesInSANs	PASS	0	
+go_x509::TestCRLCreation	PASS	0	
+go_x509::TestCRLWithoutExpiry	PASS	0	
+go_x509::TestCertPoolEqual	PASS	0	
+go_x509::TestCertificateChainSignedByECDSA	PASS	0	
+go_x509::TestCertificateEqualOnNil	PASS	0	
+go_x509::TestCertificateOIDPoliciesGODEBUG	PASS	0	
+go_x509::TestCertificateParse	PASS	0	
+go_x509::TestCertificatePolicies	PASS	0	
+go_x509::TestCertificateRequestOverrides	PASS	0	
+go_x509::TestCertificateRequestRoundtripFields	PASS	0	
+go_x509::TestConstraintCases	PASS	0	
+go_x509::TestCreateCertificateBrokenSigner	PASS	0	
+go_x509::TestCreateCertificateLegacy	PASS	0	
+go_x509::TestCreateCertificateNegativeMaxPathLength	PASS	0	
+go_x509::TestCreateCertificateRequest	PASS	0	
+go_x509::TestCreateNegativeSerial	PASS	0	
+go_x509::TestCreateRevocationList	PASS	0	
+go_x509::TestCreateSelfSignedCertificate	PASS	0	
+go_x509::TestCriticalFlagInCSRRequestedExtensions	PASS	0	
+go_x509::TestCriticalNameConstraintWithUnknownType	PASS	0	
+go_x509::TestDecrypt	PASS	0	
+go_x509::TestDisableSHA1ForCertOnly	PASS	0	
+go_x509::TestDomainNameValid	PASS	0	
+go_x509::TestDuplicateAttributesCSR	PASS	0	
+go_x509::TestDuplicateExtensionsCSR	PASS	0	
+go_x509::TestDuplicateExtensionsCert	PASS	0	
+go_x509::TestECDSA	PASS	0	
+go_x509::TestECMismatchKeyFormat	PASS	0	
+go_x509::TestEKUEnforcement	PASS	0	
+go_x509::TestEKUOIDS	PASS	0	
+go_x509::TestEd25519SelfSigned	PASS	0	
+go_x509::TestEmptyNameConstraints	PASS	0	
+go_x509::TestEmptySerialNumber	PASS	0	
+go_x509::TestEmptySubject	PASS	0	
+go_x509::TestEncrypt	PASS	0	
+go_x509::TestEnvVars	PASS	0	
+go_x509::TestFallback	PASS	0	
+go_x509::TestFallbackPanic	PASS	0	
+go_x509::TestGoVerify	PASS	0	
+go_x509::TestGob	PASS	0	
+go_x509::TestHybridPool	SKIP	0	hybrid_pool_test.go:27:
+go_x509::TestIA5SANEnforcement	PASS	0	
+go_x509::TestIPv4MappedIPsConstraintCreate	PASS	0	
+go_x509::TestIPv4MappedIPsParse	PASS	0	
+go_x509::TestIPv4MappedIPsSANCreate	PASS	0	
+go_x509::TestISOOIDInCertificate	PASS	0	
+go_x509::TestImports	SKIP	0	x509_test.go:1473: skipping in -short mode
+go_x509::TestIncompleteBlock	PASS	0	
+go_x509::TestInsecureAlgorithmErrorString	PASS	0	
+go_x509::TestInvalidOID	PASS	0	
+go_x509::TestInvalidPolicyWithAnyKeyUsage	PASS	0	
+go_x509::TestIssue51759	SKIP	0	verify_test.go:1704: only affects darwin
+go_x509::TestLargeOID	PASS	0	
+go_x509::TestLoadSystemCertsLoadColonSeparatedDirs	PASS	0	
+go_x509::TestMD5	PASS	0	
+go_x509::TestMLDSA	PASS	0	
+go_x509::TestMarshalInvalidPublicKey	PASS	0	
+go_x509::TestMarshalRSAPrivateKey	PASS	0	
+go_x509::TestMarshalRSAPrivateKeyInvalid	PASS	0	
+go_x509::TestMarshalRSAPublicKey	PASS	0	
+go_x509::TestMatchHostnames	PASS	0	
+go_x509::TestMatchIP	PASS	0	
+go_x509::TestMaxPathLen	PASS	0	
+go_x509::TestMaxPathLenNotCA	PASS	0	
+go_x509::TestMessageSigner	PASS	0	
+go_x509::TestMismatchedSignatureAlgorithm	PASS	0	
+go_x509::TestMismatchedTemplateSignatureAlgorithm	PASS	0	
+go_x509::TestMultipleRDN	PASS	0	
+go_x509::TestMultipleURLsInCRLDP	PASS	0	
+go_x509::TestNISTPKITSPolicy	PASS	0	
+go_x509::TestNameConstraintIPNonZeroHostBits	PASS	0	
+go_x509::TestNoAuthorityKeyIdInSelfSignedCert	PASS	0	
+go_x509::TestNoSubjectKeyIdInCert	PASS	0	
+go_x509::TestOID	PASS	0	
+go_x509::TestOIDEqual	PASS	0	
+go_x509::TestOIDEqualASN1OID	PASS	0	
+go_x509::TestOIDFromASN1OID	PASS	0	
+go_x509::TestOIDMarshal	PASS	0	
+go_x509::TestOIDUnmarshalBinary	PASS	0	
+go_x509::TestOmitEmptyExtensions	PASS	0	
+go_x509::TestPKCS1MismatchKeyFormat	PASS	0	
+go_x509::TestPKCS1MismatchPublicKeyFormat	PASS	0	
+go_x509::TestPKCS8	PASS	0	
+go_x509::TestPKCS8MismatchKeyFormat	PASS	0	
+go_x509::TestPKIXMismatchPublicKeyFormat	PASS	0	
+go_x509::TestPKIXNameString	PASS	0	
+go_x509::TestParseASN1String	PASS	0	
+go_x509::TestParseCertificateNegativeMaxPathLength	PASS	0	
+go_x509::TestParseCertificateRawEquals	PASS	0	
+go_x509::TestParseCertificateRequest	PASS	0	
+go_x509::TestParseCertificateWithDSASignatureAlgorithm	PASS	0	
+go_x509::TestParseCertificateWithDsaPublicKey	PASS	0	
+go_x509::TestParseDERCRL	PASS	0	
+go_x509::TestParseECPrivateKey	PASS	0	
+go_x509::TestParseNameTypes	PASS	0	
+go_x509::TestParseNegativeSerial	PASS	0	
+go_x509::TestParsePEMCRL	PASS	0	
+go_x509::TestParsePKCS1PrivateKey	PASS	0	
+go_x509::TestParsePKIXPublicKey	PASS	0	
+go_x509::TestParsePolicies	PASS	0	
+go_x509::TestParseRevocationList	PASS	0	
+go_x509::TestParseUniqueID	PASS	0	
+go_x509::TestPathBuilding	PASS	0	
+go_x509::TestPathologicalChains	SKIP	0	verify_test.go:1575: skipping generation of a long chains of certificates in short mode
+go_x509::TestPlatformVerifier	SKIP	0	platform_test.go:64: test root is not in trust store, skipping (err: "x509: certificate signed by unknown authority")
+go_x509::TestPoliciesValid	PASS	0	
+go_x509::TestPolicyParse	PASS	0	
+go_x509::TestRDNSequenceString	PASS	0	
+go_x509::TestRFC2821Parsing	PASS	0	
+go_x509::TestRSAMissingNULLParameters	PASS	0	
+go_x509::TestRSAPSAParameters	PASS	0	
+go_x509::TestRSAPSSSelfSigned	PASS	0	
+go_x509::TestRawSignatureAlgorithm	PASS	0	
+go_x509::TestReadUniqueDirectoryEntries	PASS	0	
+go_x509::TestRejectCriticalAIA	PASS	0	
+go_x509::TestRejectCriticalAKI	PASS	0	
+go_x509::TestRejectCriticalSKI	PASS	0	
+go_x509::TestRevocationListCheckSignatureFrom	PASS	0	
+go_x509::TestRoundtripWeirdSANs	PASS	0	
+go_x509::TestSHA1	PASS	0	
+go_x509::TestSSLCertEnvOverride	PASS	0	
+go_x509::TestSigAlgMismatch	PASS	0	
+go_x509::TestSystemCertPool	SKIP	0	x509_test.go:2106: not implemented on Windows (Issue 16736, 18609) or darwin (Issue 46287)
+go_x509::TestSystemRootsError	SKIP	0	verify_test.go:1648: Windows and darwin do not use (or support) systemRoots
+go_x509::TestSystemRootsErrorUnwrap	PASS	0	
+go_x509::TestSystemVerify	PASS	0	
+go_x509::TestUnknownAuthorityError	PASS	0	
+go_x509::TestUnknownExtKey	PASS	0	
+go_x509::TestValidHostname	PASS	0	
+go_x509::TestVerifyBareWildcard	PASS	0	
+go_x509::TestVerifyCertificateWithDSASignature	PASS	0	
+go_x509::TestVerifyEKURootAsLeaf	PASS	0	
+go_x509::TestVerifyEmptyCertificate	PASS	0	
+go_x509::TestVerifyHostnameIPAddresses	PASS	0	
+go_x509::TestVerifyNilPubKey	PASS	0	
+go_x509::TestX509Limbo	SKIP	0	fetchmodule.go:20: skipping test: no external network in -short mode

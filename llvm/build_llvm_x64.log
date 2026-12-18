@@ -1,0 +1,120 @@
+[263/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\CSKYAttributeParserTest.cpp.obj
+[264/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\DebugCounterTest.cpp.obj
+[265/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\DebugTest.cpp.obj
+[266/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\DataExtractorTest.cpp.obj
+[267/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\DivisionByConstantTest.cpp.obj
+[268/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\DJBTest.cpp.obj
+[269/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\EndianStreamTest.cpp.obj
+[270/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\CommandLineTest.cpp.obj
+[271/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\ErrnoTest.cpp.obj
+[272/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\ELFAttributeParserTest.cpp.obj
+[273/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\EndianTest.cpp.obj
+[274/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\ErrorOrTest.cpp.obj
+[275/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\ConvertUTFTest.cpp.obj
+[276/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\ExponentialBackoffTest.cpp.obj
+[277/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\ExtensibleRTTITest.cpp.obj
+[278/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\FileCollectorTest.cpp.obj
+[279/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\FileOutputBufferTest.cpp.obj
+[280/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\FSUniqueIDTest.cpp.obj
+[281/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\GenericDomTreeTest.cpp.obj
+[282/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\IndexedAccessorTest.cpp.obj
+[283/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\GlobPatternTest.cpp.obj
+[284/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\ErrorTest.cpp.obj
+[285/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\InstructionCostTest.cpp.obj
+[286/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\FormatVariadicTest.cpp.obj
+[287/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\HashBuilderTest.cpp.obj
+[288/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\LineIteratorTest.cpp.obj
+[289/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\KnownBitsTest.cpp.obj
+[290/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\LockFileManagerTest.cpp.obj
+[291/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\LEB128Test.cpp.obj
+[292/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\ManagedStatic.cpp.obj
+[293/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\MD5Test.cpp.obj
+[294/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\MatchersTest.cpp.obj
+[295/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\JSONTest.cpp.obj
+[296/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\MemoryBufferRefTest.cpp.obj
+[297/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\ModRefTest.cpp.obj
+[298/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\NativeFormatTests.cpp.obj
+[299/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\MemoryTest.cpp.obj
+[300/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\MemoryBufferTest.cpp.obj
+[301/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\OptimizedStructLayoutTest.cpp.obj
+[302/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\MathExtrasTest.cpp.obj
+[303/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\ParallelTest.cpp.obj
+[304/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\PerThreadBumpPtrAllocatorTest.cpp.obj
+[305/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\ProcessTest.cpp.obj
+[306/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\RecyclerTest.cpp.obj
+[307/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\ProgramTest.cpp.obj
+[308/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\ReverseIterationTest.cpp.obj
+[309/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\RegexTest.cpp.obj
+[310/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\RISCVAttributeParserTest.cpp.obj
+[311/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\ReplaceFileTest.cpp.obj
+[312/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\SignalsTest.cpp.obj
+[313/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\SHA256.cpp.obj
+[314/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\SipHashTest.cpp.obj
+[315/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\ScaledNumberTest.cpp.obj
+[316/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\ScopedPrinterTest.cpp.obj
+[317/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\Path.cpp.obj
+[318/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\SourceMgrTest.cpp.obj
+[319/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\SuffixTreeTest.cpp.obj
+[320/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\SpecialCaseListTest.cpp.obj
+[321/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\SwapByteOrderTest.cpp.obj
+[322/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\TarWriterTest.cpp.obj
+[323/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\Threading.cpp.obj
+[324/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\ThreadSafeAllocatorTest.cpp.obj
+[325/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\TimerTest.cpp.obj
+[326/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\TimeProfilerTest.cpp.obj
+[327/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\ToolOutputFileTest.cpp.obj
+[328/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\ThreadPool.cpp.obj
+[329/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\TypeNameTest.cpp.obj
+[330/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\TypeSizeTest.cpp.obj
+[331/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\TypeTraitsTest.cpp.obj
+[332/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\TrailingObjectsTest.cpp.obj
+[333/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\UTCTimeTest.cpp.obj
+[334/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\VersionTupleTest.cpp.obj
+[335/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\WithColorTest.cpp.obj
+[336/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\buffer_ostream_test.cpp.obj
+[337/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\UnicodeTest.cpp.obj
+[338/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\formatted_raw_ostream_test.cpp.obj
+[339/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\YAMLParserTest.cpp.obj
+[340/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\raw_fd_stream_test.cpp.obj
+[341/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\raw_pwrite_stream_test.cpp.obj
+[342/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\raw_sha1_ostream_test.cpp.obj
+[343/349] Building RC object unittests\Support\CMakeFiles\SupportTests.dir\__\__\resources\windows_version_resource.rc.res
+[344/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\raw_ostream_test.cpp.obj
+[345/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\xxhashTest.cpp.obj
+[346/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\VirtualFileSystemTest.cpp.obj
+[347/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\raw_socket_stream_test.cpp.obj
+[348/349] Building CXX object unittests\Support\CMakeFiles\SupportTests.dir\YAMLIOTest.cpp.obj
+[349/349] Linking CXX executable unittests\Support\SupportTests.exe
+
+=== dumpbin ===
+
+            8664 machine (x64)
+
+
+Dump of file out\llvm\bin\x64\SupportTests.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    ADVAPI32.dll
+    WS2_32.dll
+    ntdll.dll
+    KERNEL32.dll
+
+  Image has the following delay load dependencies:
+
+    SHELL32.dll
+    ole32.dll
+
+  Summary
+
+      449000 .data
+        1000 .fptable
+       27000 .pdata
+       C8000 .rdata
+        8000 .reloc
+        1000 .rsrc
+      5E7000 .text
+
+bin/x64: 7.1 MB

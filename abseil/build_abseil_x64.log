@@ -1,0 +1,120 @@
+Dump of file out\abseil\bin\x64\absl_random_internal_seed_material_test.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    KERNEL32.dll
+    bcrypt.dll
+
+  Summary
+
+        6000 .data
+        1000 .fptable
+        8000 .pdata
+       28000 .rdata
+        2000 .reloc
+        1000 .rsrc
+       B6000 .text
+=== absl_random_seed_sequences_test
+
+Dump of file out\abseil\bin\x64\absl_random_seed_sequences_test.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    KERNEL32.dll
+    bcrypt.dll
+
+  Summary
+
+        5000 .data
+        1000 .fptable
+        7000 .pdata
+       28000 .rdata
+        2000 .reloc
+        1000 .rsrc
+       A5000 .text
+=== absl_random_internal_entropy_pool_test
+
+Dump of file out\abseil\bin\x64\absl_random_internal_entropy_pool_test.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    KERNEL32.dll
+    bcrypt.dll
+
+  Summary
+
+        7000 .data
+        1000 .fptable
+        7000 .pdata
+       29000 .rdata
+        2000 .reloc
+        1000 .rsrc
+       AA000 .text
+=== absl_log_basic_test
+
+Dump of file out\abseil\bin\x64\absl_log_basic_test.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    KERNEL32.dll
+    dbghelp.dll
+
+  Summary
+
+        C000 .data
+        1000 .fptable
+        A000 .pdata
+       3E000 .rdata
+        2000 .reloc
+        1000 .rsrc
+       F6000 .text
+=== absl_check_test
+
+Dump of file out\abseil\bin\x64\absl_check_test.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    KERNEL32.dll
+    dbghelp.dll
+
+  Summary
+
+        B000 .data
+        1000 .fptable
+        A000 .pdata
+       41000 .rdata
+        2000 .reloc
+        1000 .rsrc
+       D5000 .text
+=== absl_log_internal_stderr_log_sink_test
+
+Dump of file out\abseil\bin\x64\absl_log_internal_stderr_log_sink_test.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    KERNEL32.dll
+    dbghelp.dll
+
+  Summary
+
+        8000 .data
+        1000 .fptable
+        8000 .pdata
+       2F000 .rdata
+        2000 .reloc
+        1000 .rsrc
+       BB000 .text
+
+bin/x64: 49.4 MB

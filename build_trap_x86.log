@@ -1,0 +1,7 @@
+**********************************************************************
+** Visual Studio 2026 Developer Command Prompt v18.13.0
+** Copyright (c) 2026 Microsoft Corporation
+**********************************************************************
+[vcvarsall.bat] Environment initialized for: 'x86'
+ Assembling: D:\a\Titania\Titania\tools\win_probe\trap\trap_x86.asm
+trap_oracle.c

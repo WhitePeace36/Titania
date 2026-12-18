@@ -1,0 +1,20 @@
+ninja v1.12.1 (2daa09ba270b0a43e1929d29b073348aa985dfaa), googletest 1.10.0, CMake Release, MSVC /MT, -A x64
+
+Dump of file out\bin\ninja\x64\ninja_test.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    KERNEL32.dll
+
+  Summary
+
+        3000 .data
+        1000 .fptable
+        B000 .pdata
+       66000 .rdata
+        3000 .reloc
+        1000 .rsrc
+      23A000 .text
+

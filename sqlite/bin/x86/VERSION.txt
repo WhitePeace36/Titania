@@ -1,0 +1,18 @@
+SQLite 3.55.0 amalgamation (https://sqlite.org/2026/sqlite-amalgamation-3550000.zip, SHA256 c3408626159420e3096ff78825648787eb92e3e1250ecbae1ea096cfeb1fd782), MSVC 14.52.37025 /O2 /MT x64_x86, /DSQLITE_ENABLE_FTS5 /DSQLITE_ENABLE_RTREE /DSQLITE_ENABLE_JSON1 /DSQLITE_THREADSAFE=1 /DSQLITE_MAX_MMAP_SIZE=268435456, 113 tests
+
+Dump of file out\sqlite\bin\x86\sqlite_vfs_test.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    KERNEL32.dll
+
+  Summary
+
+       14000 .data
+        1000 .fptable
+       20000 .rdata
+        B000 .reloc
+      11F000 .text
+

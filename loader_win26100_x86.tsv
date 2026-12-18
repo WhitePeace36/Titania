@@ -1,0 +1,123 @@
+#oracle v2 suite=loader arch=x86 flavor=mt os=10.0.26100 product=3 wow64=1 seed=0
+ldr.start.ldr	OK	-	-	L=|M=|I=
+ldr.diamond.load	OK	1	-	dia_d.dm1@main dia_b.dm1@main dia_c.dm1@main dia_a.dm1@main
+ldr.diamond.load.ldr	OK	-	-	L=dia_a,dia_c,dia_b,dia_d|M=dia_a,dia_c,dia_b,dia_d|I=dia_d,dia_b,dia_c,dia_a
+ldr.diamond.call	OK	9	-	-
+ldr.diamond.free	OK	1	-	dia_a.dm0@main dia_b.dm0@main dia_c.dm0@main dia_d.dm0@main
+ldr.diamond.free.ldr	OK	-	-	L=|M=|I=
+ldr.diamond.cleanup	OK	-	-	-
+ldr.cycle.load	OK	1	-	cyc_b.dm1@main cyc_a.dm1@main
+ldr.cycle.load.ldr	OK	-	-	L=cyc_a,cyc_b|M=cyc_a,cyc_b|I=cyc_b,cyc_a
+ldr.cycle.call	OK	11	-	-
+ldr.cycle.free	OK	1	-	cyc_a.dm0@main cyc_b.dm0@main
+ldr.cycle.free.ldr	OK	-	-	L=|M=|I=
+ldr.cycle.cleanup	OK	-	-	-
+ldr.fail.direct	OK	0	1114	fail_init.dm1@main fail_init.dm0@main
+ldr.fail.direct.ldr	OK	-	-	L=|M=|I=
+ldr.fail.parent	OK	0	1114	fail_dep.dm1@main fail_init.dm1@main fail_dep.dm0@main fail_init.dm0@main
+ldr.fail.parent.ldr	OK	-	-	L=|M=|I=
+ldr.fail.missing	OK	0	126	-
+ldr.fail.cleanup	OK	-	-	-
+ldr.fwd.load	OK	1	-	fwd_src.dm1@main
+ldr.fwd.gpa.f_name	OK	101	-	fwd_dst.dm1@main ; owner=fwd_dst.dll
+ldr.fwd.gpa.f_ord	OK	102	-	- ; owner=fwd_dst.dll
+ldr.fwd.gpa.f_chain	OK	103	-	fwd_mid.dm1@main ; owner=fwd_dst.dll
+ldr.fwd.gpa.f_sleep	OK	1	-	- ; owner=kernelbase.dll
+ldr.fwd.gpa.missing	OK	0	127	-
+ldr.fwd.gpa.ordinal2	OK	102	-	-
+ldr.fwd.gpa.ordinal99	OK	0	182	-
+ldr.fwd.gpa.ldr	OK	-	-	L=fwd_src,fwd_dst,fwd_mid|M=fwd_src,fwd_dst,fwd_mid|I=fwd_src,fwd_dst,fwd_mid
+ldr.fwd.static.load	OK	1	-	fwd_use.dm1@main
+ldr.fwd.static.sum	OK	102103101	-	-
+ldr.fwd.static.sleep_same	OK	1	-	-
+ldr.fwd.static.free	OK	1	-	fwd_use.dm0@main
+ldr.fwd.free	OK	1	-	fwd_src.dm0@main fwd_dst.dm0@main fwd_mid.dm0@main
+ldr.fwd.free.ldr	OK	-	-	L=|M=|I=
+ldr.fwd.cleanup	OK	-	-	-
+ldr.tls.load	OK	1	-	tls_mod.cb1@main tls_mod.dm1@main
+ldr.tls.main	OK	4660	-	-
+ldr.tls.worker	OK	0x1234	-	tls_mod.cb2@worker tls_mod.dm2@worker tls_mod.cb3@worker tls_mod.dm3@worker
+ldr.tls.main2	OK	4661	-	-
+ldr.tls.free	OK	1	-	tls_mod.cb0@main tls_mod.dm0@main
+ldr.tls.cleanup	OK	-	-	-
+ldr.thread.dis_load	OK	1	-	thr_dis.dm1@main thr_dis.dtlc1@main
+ldr.thread.mk_load	OK	1	-	thr_mk.dm1@main thr_mk.wait258@main thr_mk.dm2@worker thr_mk.run0@worker thr_mk.dm3@worker
+ldr.thread.mk_join	OK	0x0	-	-
+ldr.thread.worker	OK	0x7	-	thr_mk.dm2@worker thr_mk.dm3@worker
+ldr.thread.mk_free	OK	1	-	thr_mk.dm0@main
+ldr.thread.dis_free	OK	1	-	thr_dis.dm0@main
+ldr.thread.cleanup	OK	-	-	-
+ldr.rc.load1	OK	1	-	rc.dm1@main
+ldr.rc.load2	OK	1	-	- ; same=1
+ldr.rc.free2	OK	1	-	-
+ldr.rc.gmhex_ref	OK	1	-	- ; same=1 null=0
+ldr.rc.free_ref	OK	1	-	-
+ldr.rc.gmhex_unch	OK	1	-	- ; same=1 null=0
+ldr.rc.gmhex_addr	OK	1	-	- ; same=1 null=0
+ldr.rc.gmhex_addr_stack	OK	0	126	- ; same=0 null=1
+ldr.rc.gmhex_pin_unch	OK	0	87	- ; same=0 null=1
+ldr.rc.gmhex_badflag	OK	0	87	- ; same=0 null=1
+ldr.rc.gmhex_nullout	OK	0	87	- ; same=0 null=0
+ldr.rc.gmhex_missing	OK	0	126	- ; same=0 null=1
+ldr.rc.free_last	OK	1	-	rc.dm0@main
+ldr.rc.gmh_after	OK	0	126	-
+ldr.rc.free_stale	OK	0	126	-
+ldr.rc.cleanup	OK	-	-	-
+ldr.loadex.datafile	OK	1	-	- ; low=1 gmh=0 gpa=0/126
+ldr.loadex.datafile.ldr	OK	-	-	L=|M=|I=
+ldr.loadex.datafile.free	OK	1	-	-
+ldr.loadex.datafile_excl	OK	1	-	- ; low=1 gmh=0 gpa=0/126
+ldr.loadex.datafile_excl.ldr	OK	-	-	L=|M=|I=
+ldr.loadex.datafile_excl.free	OK	1	-	-
+ldr.loadex.image_resource	OK	1	-	- ; low=2 gmh=0 gpa=0/126
+ldr.loadex.image_resource.ldr	OK	-	-	L=|M=|I=
+ldr.loadex.image_resource.free	OK	1	-	-
+ldr.loadex.image_resource_datafile	OK	1	-	- ; low=2 gmh=0 gpa=0/126
+ldr.loadex.image_resource_datafile.ldr	OK	-	-	L=|M=|I=
+ldr.loadex.image_resource_datafile.free	OK	1	-	-
+ldr.loadex.dont_resolve	OK	1	-	- ; low=0 gmh=1 gpa=1/-
+ldr.loadex.dont_resolve.ldr	OK	-	-	L=dx|M=dx|I=
+ldr.loadex.after_dont_resolve	OK	1	-	- ; same=1
+ldr.loadex.after_dont_resolve.ldr	OK	-	-	L=dx|M=dx|I=
+ldr.loadex.after_dont_resolve.free	OK	1	-	-
+ldr.loadex.dont_resolve.free	OK	1	-	-
+ldr.loadex.hfile	OK	0	87	-
+ldr.loadex.cleanup	OK	-	-	-
+ldr.search.default	OK	0	126	-
+ldr.search.dll_load_dir	OK	1	-	sub_x.dm1@main sub_y.dm1@main ; sub_x=sub\sub_x.dll
+ldr.search.dll_load_dir.ldr	OK	-	-	L=sub_y,sub_x|M=sub_y,sub_x|I=sub_x,sub_y
+ldr.search.dll_load_dir.free	OK	1	-	sub_y.dm0@main sub_x.dm0@main
+ldr.search.dll_load_dir_relative	OK	0	87	-
+ldr.search.add_relative	OK	0	87	-
+ldr.search.add	OK	1	-	-
+ldr.search.user_dirs	OK	1	-	sub_x.dm1@main ; path=sub\sub_x.dll
+ldr.search.user_dirs.free	OK	1	-	sub_x.dm0@main
+ldr.search.remove	OK	1	-	-
+ldr.search.user_dirs_removed	OK	0	126	-
+ldr.search.cleanup	OK	-	-	-
+ldr.notify.register	OK	0x00000000	-	-
+ldr.notify.load	OK	1	-	dia_d.ntf1@main dia_b.ntf1@main dia_c.ntf1@main dia_a.ntf1@main dia_d.dm1@main dia_b.dm1@main dia_c.dm1@main dia_a.dm1@main
+ldr.notify.free	OK	1	-	dia_a.dm0@main dia_a.ntf2@main dia_b.dm0@main dia_b.ntf2@main dia_c.dm0@main dia_c.ntf2@main dia_d.dm0@main dia_d.ntf2@main
+ldr.notify.unregister	OK	0x00000000	-	-
+ldr.notify.unregister_again	OK	0xC0000135	-	-
+ldr.notify.register_badflags	OK	0xC000000D	-	-
+ldr.notify.cleanup	OK	-	-	-
+ldr.delay.load	OK	1	-	dl_user.dm1@main ; tgt=0
+ldr.delay.call	OK	21	-	dl_tgt.dm1@main ; tgt=1
+ldr.delay.free	OK	1	-	dl_user.dm0@main ; tgt=1
+ldr.delay.cleanup	OK	-	-	dl_tgt.dm0@main ; freed=dl_tgt
+ldr.sxs.plain	OK	0	126	-
+ldr.sxs.create	OK	1	-	-
+ldr.sxs.activate	OK	1	-	-
+ldr.sxs.load	OK	1	-	sxs_dll.dm1@main ; path=lt.sxsasm\sxs_dll.dll
+ldr.sxs.deactivate	OK	1	-	-
+ldr.sxs.load_outside	OK	0	126	- ; same=0
+ldr.sxs.free	OK	1	-	sxs_dll.dm0@main
+ldr.sxs.cleanup	OK	-	-	-
+ldr.pin.load	OK	1	-	pin.dm1@main
+ldr.pin.gmhex_pin	OK	1	-	- ; same=1
+ldr.pin.free1	OK	1	-	-
+ldr.pin.free2	OK	1	-	-
+ldr.pin.free3	OK	1	-	-
+ldr.pin.gmh_after	OK	1	-	-
+ldr.pin.ldr	OK	-	-	L=pin|M=pin|I=pin

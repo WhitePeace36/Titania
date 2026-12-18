@@ -1,0 +1,120 @@
+       1B000 .rdata
+        8000 .reloc
+        1000 .rsrc
+       8F000 .text
+=== absl_random_internal_seed_material_test
+
+Dump of file out\abseil\bin\x86\absl_random_internal_seed_material_test.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    KERNEL32.dll
+    bcrypt.dll
+
+  Summary
+
+        5000 .data
+        1000 .fptable
+       1C000 .rdata
+        8000 .reloc
+        1000 .rsrc
+       9F000 .text
+=== absl_random_seed_sequences_test
+
+Dump of file out\abseil\bin\x86\absl_random_seed_sequences_test.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    KERNEL32.dll
+    bcrypt.dll
+
+  Summary
+
+        4000 .data
+        1000 .fptable
+       1C000 .rdata
+        7000 .reloc
+        1000 .rsrc
+       91000 .text
+=== absl_random_internal_entropy_pool_test
+
+Dump of file out\abseil\bin\x86\absl_random_internal_entropy_pool_test.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    KERNEL32.dll
+    bcrypt.dll
+
+  Summary
+
+        5000 .data
+        1000 .fptable
+       1D000 .rdata
+        7000 .reloc
+        1000 .rsrc
+       96000 .text
+=== absl_log_basic_test
+
+Dump of file out\abseil\bin\x86\absl_log_basic_test.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    KERNEL32.dll
+    dbghelp.dll
+
+  Summary
+
+        9000 .data
+        1000 .fptable
+       2D000 .rdata
+        B000 .reloc
+        1000 .rsrc
+       DD000 .text
+=== absl_check_test
+
+Dump of file out\abseil\bin\x86\absl_check_test.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    KERNEL32.dll
+    dbghelp.dll
+
+  Summary
+
+        8000 .data
+        1000 .fptable
+       33000 .rdata
+        A000 .reloc
+        1000 .rsrc
+       C4000 .text
+=== absl_log_internal_stderr_log_sink_test
+
+Dump of file out\abseil\bin\x86\absl_log_internal_stderr_log_sink_test.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    KERNEL32.dll
+    dbghelp.dll
+
+  Summary
+
+        6000 .data
+        1000 .fptable
+       22000 .rdata
+        8000 .reloc
+        1000 .rsrc
+       A8000 .text
+
+bin/x86: 46.0 MB

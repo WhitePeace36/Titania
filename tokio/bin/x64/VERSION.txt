@@ -1,0 +1,695 @@
+mio v1.2.5 (101e5b7c92b1b5f8abc0ba3eb81b264943e13e37) + tokio tokio-1.54.2 (6eb667dfcfb290b906e40949bb2eccf27a6212fc), x86_64-pc-windows-msvc, RUSTFLAGS=-C target-feature=+crt-static CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_LTO=thin CARGO_PROFILE_DEV_OPT_LEVEL=s CARGO_PROFILE_DEV_STRIP=symbols, cargo test --no-run (test profile)
+rustc 1.99.1 (58cf8f9c3 2026-10-13)
+binary: rustc
+commit-hash: 58cf8f9c35b355199727627d07ae34a4e2846d67
+commit-date: 2026-10-13
+host: x86_64-pc-windows-msvc
+release: 1.99.1
+LLVM version: 23.1.1
+
+=== mio_close_on_drop
+
+Dump of file D:\a\Titania\Titania\out\tokio\bin\x64\mio_close_on_drop.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    ws2_32.dll
+    kernel32.dll
+    ntdll.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+        8000 .pdata
+       3A000 .rdata
+        2000 .reloc
+       9E000 .text
+=== mio_events
+
+Dump of file D:\a\Titania\Titania\out\tokio\bin\x64\mio_events.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    kernel32.dll
+    ntdll.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+        7000 .pdata
+       37000 .rdata
+        2000 .reloc
+       98000 .text
+=== mio_poll
+
+Dump of file D:\a\Titania\Titania\out\tokio\bin\x64\mio_poll.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    kernel32.dll
+    ws2_32.dll
+    ntdll.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+        9000 .pdata
+       42000 .rdata
+        2000 .reloc
+       AD000 .text
+=== mio_registering
+
+Dump of file D:\a\Titania\Titania\out\tokio\bin\x64\mio_registering.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    kernel32.dll
+    ws2_32.dll
+    ntdll.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+        8000 .pdata
+       3C000 .rdata
+        2000 .reloc
+       A1000 .text
+=== mio_regressions
+
+Dump of file D:\a\Titania\Titania\out\tokio\bin\x64\mio_regressions.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    kernel32.dll
+    ws2_32.dll
+    ntdll.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+        8000 .pdata
+       3B000 .rdata
+        2000 .reloc
+       A0000 .text
+=== mio_tcp_listener
+
+Dump of file D:\a\Titania\Titania\out\tokio\bin\x64\mio_tcp_listener.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    kernel32.dll
+    ws2_32.dll
+    ntdll.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+        8000 .pdata
+       3D000 .rdata
+        2000 .reloc
+       A5000 .text
+=== mio_tcp_stream
+
+Dump of file D:\a\Titania\Titania\out\tokio\bin\x64\mio_tcp_stream.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    kernel32.dll
+    ws2_32.dll
+    ntdll.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+        A000 .pdata
+       45000 .rdata
+        2000 .reloc
+       B5000 .text
+=== mio_tcp
+
+Dump of file D:\a\Titania\Titania\out\tokio\bin\x64\mio_tcp.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    kernel32.dll
+    ws2_32.dll
+    ntdll.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+        A000 .pdata
+       46000 .rdata
+        2000 .reloc
+       B6000 .text
+=== mio_udp_socket
+
+Dump of file D:\a\Titania\Titania\out\tokio\bin\x64\mio_udp_socket.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    kernel32.dll
+    ws2_32.dll
+    ntdll.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+        9000 .pdata
+       44000 .rdata
+        2000 .reloc
+       B1000 .text
+=== mio_waker
+
+Dump of file D:\a\Titania\Titania\out\tokio\bin\x64\mio_waker.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    kernel32.dll
+    ntdll.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+        8000 .pdata
+       39000 .rdata
+        2000 .reloc
+       9D000 .text
+=== mio_win_named_pipe
+
+Dump of file D:\a\Titania\Titania\out\tokio\bin\x64\mio_win_named_pipe.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    bcryptprimitives.dll
+    kernel32.dll
+    ntdll.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+        A000 .pdata
+       4A000 .rdata
+        2000 .reloc
+       BC000 .text
+=== tokio_fs_dir
+
+Dump of file D:\a\Titania\Titania\out\tokio\bin\x64\tokio_fs_dir.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    bcryptprimitives.dll
+    kernel32.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    ntdll.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+        C000 .pdata
+       55000 .rdata
+        2000 .reloc
+       C9000 .text
+=== tokio_fs_file
+
+Dump of file D:\a\Titania\Titania\out\tokio\bin\x64\tokio_fs_file.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    kernel32.dll
+    bcryptprimitives.dll
+    ntdll.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+        D000 .pdata
+       5A000 .rdata
+        2000 .reloc
+       CF000 .text
+=== tokio_fs_link
+
+Dump of file D:\a\Titania\Titania\out\tokio\bin\x64\tokio_fs_link.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    bcryptprimitives.dll
+    kernel32.dll
+    ntdll.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+        B000 .pdata
+       4F000 .rdata
+        2000 .reloc
+       BE000 .text
+=== tokio_fs_open_options_windows
+
+Dump of file D:\a\Titania\Titania\out\tokio\bin\x64\tokio_fs_open_options_windows.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    ntdll.dll
+    kernel32.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+        A000 .pdata
+       48000 .rdata
+        2000 .reloc
+       B3000 .text
+=== tokio_fs_symlink_file_windows
+
+Dump of file D:\a\Titania\Titania\out\tokio\bin\x64\tokio_fs_symlink_file_windows.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    kernel32.dll
+    bcryptprimitives.dll
+    ntdll.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+        B000 .pdata
+       4D000 .rdata
+        2000 .reloc
+       BC000 .text
+=== tokio_io_driver_drop
+
+Dump of file D:\a\Titania\Titania\out\tokio\bin\x64\tokio_io_driver_drop.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    ws2_32.dll
+    ntdll.dll
+    kernel32.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+        A000 .pdata
+       4A000 .rdata
+        2000 .reloc
+       B8000 .text
+=== tokio_net_lookup_host
+
+Dump of file D:\a\Titania\Titania\out\tokio\bin\x64\tokio_net_lookup_host.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    ntdll.dll
+    kernel32.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    ws2_32.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+        A000 .pdata
+       4A000 .rdata
+        2000 .reloc
+       B8000 .text
+=== tokio_net_named_pipe
+
+Dump of file D:\a\Titania\Titania\out\tokio\bin\x64\tokio_net_named_pipe.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    kernel32.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    ntdll.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+        E000 .pdata
+       5E000 .rdata
+        2000 .reloc
+       D7000 .text
+=== tokio_process_raw_handle
+
+Dump of file D:\a\Titania\Titania\out\tokio\bin\x64\tokio_process_raw_handle.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    ntdll.dll
+    kernel32.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+        A000 .pdata
+       4A000 .rdata
+        2000 .reloc
+       B7000 .text
+=== tokio_process_smoke
+
+Dump of file D:\a\Titania\Titania\out\tokio\bin\x64\tokio_process_smoke.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    ntdll.dll
+    kernel32.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+        A000 .pdata
+       48000 .rdata
+        2000 .reloc
+       B4000 .text
+=== tokio_rt_threaded
+
+Dump of file D:\a\Titania\Titania\out\tokio\bin\x64\tokio_rt_threaded.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    ntdll.dll
+    kernel32.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    ws2_32.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+       15000 .pdata
+       81000 .rdata
+        3000 .reloc
+      117000 .text
+=== tokio_tcp_accept
+
+Dump of file D:\a\Titania\Titania\out\tokio\bin\x64\tokio_tcp_accept.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    ntdll.dll
+    kernel32.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    ws2_32.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+        D000 .pdata
+       58000 .rdata
+        2000 .reloc
+       D3000 .text
+=== tokio_tcp_connect
+
+Dump of file D:\a\Titania\Titania\out\tokio\bin\x64\tokio_tcp_connect.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    ntdll.dll
+    kernel32.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    ws2_32.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+        C000 .pdata
+       55000 .rdata
+        2000 .reloc
+       CC000 .text
+=== tokio_tcp_echo
+
+Dump of file D:\a\Titania\Titania\out\tokio\bin\x64\tokio_tcp_echo.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    ntdll.dll
+    kernel32.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    ws2_32.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+        B000 .pdata
+       50000 .rdata
+        2000 .reloc
+       C1000 .text
+=== tokio_tcp_shutdown
+
+Dump of file D:\a\Titania\Titania\out\tokio\bin\x64\tokio_tcp_shutdown.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    ntdll.dll
+    kernel32.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    ws2_32.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+        C000 .pdata
+       54000 .rdata
+        2000 .reloc
+       C7000 .text
+=== tokio_tcp_split
+
+Dump of file D:\a\Titania\Titania\out\tokio\bin\x64\tokio_tcp_split.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    ntdll.dll
+    kernel32.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    ws2_32.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+        B000 .pdata
+       4C000 .rdata
+        2000 .reloc
+       BB000 .text
+=== tokio_tcp_stream
+
+Dump of file D:\a\Titania\Titania\out\tokio\bin\x64\tokio_tcp_stream.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    ntdll.dll
+    kernel32.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    ws2_32.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+        C000 .pdata
+       55000 .rdata
+        2000 .reloc
+       C8000 .text
+=== tokio_udp
+
+Dump of file D:\a\Titania\Titania\out\tokio\bin\x64\tokio_udp.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    ntdll.dll
+    kernel32.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    ws2_32.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    USERENV.dll
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+        F000 .pdata
+       63000 .rdata
+        2000 .reloc
+       EC000 .text
+
