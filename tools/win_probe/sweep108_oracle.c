@@ -671,13 +671,13 @@ static void d3_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
         snprintf(out, cap, "wl0:%02lX:%08lX:%d:%08lX", mask, H(h1), cf == NULL, H(h2));
         return;
     }
-    case 1: { /* wlanui: WlanUIEditProfile invalid-arg ONLY (zero UI!) */
+    case 1: { /* wlanui: WlanUIEditProfile invalid-arg ONLY (NULL name/guid -> never pops UI!) */
         if (!g_wlanui) { snprintf(out, cap, "wlan:MISSING_DLL"); return; }
         DWORD rsn = 0;
-        DWORD r1 = p_WlanUIEditProfile ? p_WlanUIEditProfile(0, L"Prof", &G_BOGUS, NULL, 0, NULL, &rsn) : 0xFFFFu;
+        DWORD r1 = p_WlanUIEditProfile ? p_WlanUIEditProfile(0, NULL, NULL, NULL, 0, NULL, &rsn) : 0xFFFFu;
         DWORD r2 = p_WlanUIEditProfile ? p_WlanUIEditProfile(1, NULL, &G_BOGUS, NULL, 0, NULL, &rsn) : 0xFFFFu;
         DWORD r3 = p_WlanUIEditProfile ? p_WlanUIEditProfile(1, L"Prof", NULL, NULL, 0, NULL, &rsn) : 0xFFFFu;
-        DWORD r4 = p_WlanUIEditProfile ? p_WlanUIEditProfile(1, L"Prof", &G_BOGUS, NULL, 0, (void *)(uintptr_t)1, &rsn) : 0xFFFFu;
+        DWORD r4 = p_WlanUIEditProfile ? p_WlanUIEditProfile(0, NULL, &G_BOGUS, NULL, 0, NULL, NULL) : 0xFFFFu;
         snprintf(out, cap, "wl1:%lu:%lu:%lu:%lu", H(r1), H(r2), H(r3), H(r4));
         return;
     }
