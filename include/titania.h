@@ -2702,7 +2702,6 @@ inline FnPtr builtin_fn(void *&cache, const char *dll, const char *sym) noexcept
 #ifdef __x86_64__
 extern "C" void *tt_ntb_guest_scratch(size_t sz, size_t align);   /* loader.cpp: guest-stack scratch inside tt_ntb_bridge */
 extern "C" bool tt_ntb_on_stack_fn(uintptr_t sp);                 /* loader.cpp: sp is on host bridge stack */
-extern bool tt_syscall_on_stack(uintptr_t sp);                    /* syscall.cpp: sp is on host syscall stack */
 #endif
 
 /* Guest-addressable scratch (< tt_probe_user_max()): uses tt_ntb_bridge's guest-stack scratch when
@@ -2723,7 +2722,7 @@ struct GuestScratch {
         uintptr_t p = (uintptr_t)ptr;
         bool on_host = false;
 #ifdef __x86_64__
-        on_host = tt_ntb_on_stack_fn(p) || tt_syscall_on_stack(p);
+        on_host = tt_ntb_on_stack_fn(p) || ::tt_syscall_on_stack(p);
 #endif
         if (on_host || p > umax || umax - p < sizeof(T) - 1u) {
             ptr = (T *)tt_heap_alloc(sizeof(T), true);
