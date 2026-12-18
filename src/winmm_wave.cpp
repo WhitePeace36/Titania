@@ -331,7 +331,7 @@ void pump(wave_out *w, std::vector<WAVEHDR_ *> &done)
             if (w->loop_start != (size_t)-1 && w->loop_start > idx) w->loop_start--;
             break;
         }
-        h->dwFlags = (h->dwFlags & ~WHDR_INQUEUE) | WHDR_DONE;
+        __atomic_store_n(&h->dwFlags, (h->dwFlags & ~WHDR_INQUEUE) | WHDR_DONE, __ATOMIC_RELEASE);
         done.push_back(h);
     }
     if (w->paused) return;
@@ -703,7 +703,7 @@ static WINAPI MMRESULT tt_waveOutReset(HANDLE h)
         tt::ScopedLock l(w->lock);
         w->client->Stop();
         w->client->Reset();
-        for (auto *hd : w->queue) { hd->dwFlags = (hd->dwFlags & ~WHDR_INQUEUE) | WHDR_DONE; done.push_back(hd); }
+        for (auto *hd : w->queue) { __atomic_store_n(&hd->dwFlags, (hd->dwFlags & ~WHDR_INQUEUE) | WHDR_DONE, __ATOMIC_RELEASE); done.push_back(hd); }
         w->queue.clear(); w->pending.clear();
         w->cur = 0; w->cur_off = 0; w->copied_bytes = 0; w->loop_start = (size_t)-1; w->break_loop = false;
         w->dec_pos = w->dec_frames = 0;
@@ -890,7 +890,7 @@ void in_callback(wave_in *w, UINT msg, DWORD_PTR p1)
 }
 void in_complete(WAVEHDR_ *h, std::vector<WAVEHDR_ *> &done)
 {
-    h->dwFlags = (h->dwFlags & ~WHDR_INQUEUE) | WHDR_DONE;
+    __atomic_store_n(&h->dwFlags, (h->dwFlags & ~WHDR_INQUEUE) | WHDR_DONE, __ATOMIC_RELEASE);
     done.push_back(h);
 }
 /* moves recorded packets into the queued headers (lock held); data without a header is lost, like
@@ -1326,7 +1326,7 @@ static WINAPI MMRESULT tt_midiInReset(HANDLE h)
     }
     for (MIDIIN_HDR_ *hdr : drained) {
         if (hdr && tt_mem_writable(hdr, MIDIIN_HDR_MIN)) {
-            hdr->dwFlags = (hdr->dwFlags & ~MIDIIN_MHDR_INQUEUE) | MIDIIN_MHDR_DONE;
+            __atomic_store_n(&hdr->dwFlags, (hdr->dwFlags & ~MIDIIN_MHDR_INQUEUE) | MIDIIN_MHDR_DONE, __ATOMIC_RELEASE);
         }
     }
     return MMSYSERR_NOERROR;
@@ -1707,7 +1707,7 @@ BOOL play(player *p)
         tt_waveOutPrepareHeader(wo, &h, sizeof h);
         tt_waveOutWrite(wo, &h, sizeof h);
         HANDLE hs[2] = { done, p->stop };
-        while (!(h.dwFlags & WHDR_DONE))
+        while (!(__atomic_load_n(&h.dwFlags, __ATOMIC_ACQUIRE) & WHDR_DONE))
             if (wait_multi(2, hs, FALSE, 0xFFFFFFFF) == 1) { tt_waveOutReset(wo); break; }
         tt_waveOutUnprepareHeader(wo, &h, sizeof h);
         tt_waveOutClose(wo);

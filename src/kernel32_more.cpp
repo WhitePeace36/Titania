@@ -62,8 +62,8 @@ bool copy_w(const std::string &s, WCHAR *out, DWORD n)
 }
 struct vol_iter { DWORD magic; int next; };
 /* a closed iterator fails with ERROR_INVALID_HANDLE as on Windows: its magic is read after the delete on purpose
- * (no_sanitize_address: make asan) */
-__attribute__((no_sanitize_address)) vol_iter *as_vol(HANDLE h)
+ * (no_sanitize_address/thread: make asan/tsan) */
+__attribute__((no_sanitize_address, no_sanitize_thread)) vol_iter *as_vol(HANDLE h)
 {
     vol_iter *it = (vol_iter *)h;
     return it && h != INVALID_HANDLE_VALUE && it->magic == 0x564F4C49 ? it : nullptr;

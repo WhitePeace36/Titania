@@ -13,7 +13,7 @@ static void broadcast_local_targets(std::vector<HWND> &list)
     pthread_mutex_lock(&win_lock);
     sorted_children(NULL, list);
     FOR_WINDOWS(c) {
-        if (!c->destroyed && !c->message_only && c->parent && (c->style & WS_POPUP))
+        if (!__atomic_load_n(&c->destroyed, __ATOMIC_ACQUIRE) && !c->message_only && c->parent && (c->style & WS_POPUP))
             list.push_back(c->hwnd);
     }
     pthread_mutex_unlock(&win_lock);
@@ -514,7 +514,7 @@ paint:
         __atomic_load_n(&q->paint_hint, __ATOMIC_ACQUIRE) && __atomic_exchange_n(&q->paint_hint, 0, __ATOMIC_ACQ_REL)) {
         bool hit = false;
         FOR_WINDOWS(w) {
-            if (!w->destroyed && w->needs_paint && w->visible && w->thread == q->owner && shown_on_screen(w)) {
+            if (!__atomic_load_n(&w->destroyed, __ATOMIC_ACQUIRE) && w->needs_paint && w->visible && w->thread == q->owner && shown_on_screen(w)) {
                 hit = true;   /* the hint stays set while any window still needs painting */
                 if (!hwnd_matches(filter, w->hwnd)) continue;
                 for (tt_window *p = w; (tt_is_child(p)) && (p = tt_window_get(p->parent)) && p->thread == q->owner; )
@@ -550,7 +550,7 @@ static __thread bool paint_batch;
 static bool paint_pending(struct tt_msgq *q)
 {
     if (!__atomic_load_n(&q->paint_hint, __ATOMIC_ACQUIRE)) return false;
-    FOR_WINDOWS(w) if (!w->destroyed && w->needs_paint && w->visible && w->thread == q->owner && shown_on_screen(w)) return true;
+    FOR_WINDOWS(w) if (!__atomic_load_n(&w->destroyed, __ATOMIC_ACQUIRE) && w->needs_paint && w->visible && w->thread == q->owner && shown_on_screen(w)) return true;
     return false;
 }
 static bool peek(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove, bool *hw = nullptr, uint32_t qsmask = 0, LPARAM *extra = nullptr, uint16_t *in_src = nullptr)

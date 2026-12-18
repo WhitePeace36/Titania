@@ -311,7 +311,9 @@ bool tt_user32::queue_sent(tt_thread *t, tt_sent *s)
             tt_sent **p = &q->sent;
             while (*p && (*p)->kind != SENT_WINEVENT) p = &(*p)->next;
             if (*p) {
-                drop = *p; *p = drop->next;
+                drop = *p;
+                if (p == &q->sent) __atomic_store_n(&q->sent, drop->next, __ATOMIC_RELEASE);
+                else *p = drop->next;
                 if (q->sent_tail == drop) { q->sent_tail = NULL; for (tt_sent *x = q->sent; x; x = x->next) q->sent_tail = x; }
                 if (q->wev_loc == drop) q->wev_loc = NULL;
                 q->wev_n--;
@@ -320,7 +322,7 @@ bool tt_user32::queue_sent(tt_thread *t, tt_sent *s)
         q->wev_n++;
         q->wev_loc = s->msg == 0x800B ? s : NULL;
     } else q->wev_loc = NULL;
-    if (q->sent_tail) q->sent_tail->next = s; else q->sent = s;
+    if (q->sent_tail) q->sent_tail->next = s; else __atomic_store_n(&q->sent, s, __ATOMIC_RELEASE);
     q->sent_tail = s;
     pthread_mutex_unlock(&q->lock);
     if (drop) sent_free_unwaited(drop);
@@ -440,8 +442,8 @@ bool tt_user32::send_message_ex(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t fr
          * a message not started yet is given up with its window (M5: the result was lost) */
         if (late) {   /* the receiver ended inside the handler (ExitThread, TerminateThread): hand s to it as abandoned */
             int z = 5;
-            if (w->thread->finished && __atomic_compare_exchange_n(&s->done, &z, 2, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { gave_up = late; break; }
-        } else if ((w->destroyed && !__atomic_load_n(&s->started, __ATOMIC_ACQUIRE)) || w->thread->finished) {
+            if (__atomic_load_n(&w->thread->finished, __ATOMIC_ACQUIRE) && __atomic_compare_exchange_n(&s->done, &z, 2, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { gave_up = late; break; }
+        } else if ((__atomic_load_n(&w->destroyed, __ATOMIC_ACQUIRE) && !__atomic_load_n(&s->started, __ATOMIC_ACQUIRE)) || __atomic_load_n(&w->thread->finished, __ATOMIC_ACQUIRE)) {
             give_up(2);
             if (gave_up) break;
         }
@@ -548,8 +550,8 @@ void tt_user32::process_sent(struct tt_msgq *q)
         pthread_mutex_lock(&q->lock);
         tt_sent *s = q->sent;
         if (s) {
-            q->sent = s->next;
-            if (!q->sent) q->sent_tail = NULL;
+            __atomic_store_n(&q->sent, s->next, __ATOMIC_RELEASE);
+            if (!s->next) q->sent_tail = NULL;
             if (q->wev_loc == s) q->wev_loc = NULL;
             if (s->kind == SENT_WINEVENT) q->wev_n--;
         }

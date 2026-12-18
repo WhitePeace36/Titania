@@ -5,6 +5,7 @@ build32/
 build-fuzz/
 build-ubsan/
 build-asan/
+build-tsan/
 build32-ubsan/
 build32-asan/
 deps/

@@ -4904,7 +4904,7 @@ static WINAPI BOOL tt_Beep(DWORD freq, DWORD duration)
     struct timespec ts = { (time_t)(duration / 1000), (long)(duration % 1000) * 1000000 };
     while (nanosleep(&ts, &ts) && errno == EINTR) {}
     if (wo) {
-        if (playing) { for (int i = 0; i < 50 && !(hdr.dwFlags & 1 /* WHDR_DONE */); i++) { struct timespec s = { 0, 2000000 }; nanosleep(&s, nullptr); } }
+        if (playing) { for (int i = 0; i < 50 && !(__atomic_load_n(&hdr.dwFlags, __ATOMIC_ACQUIRE) & 1 /* WHDR_DONE */); i++) { struct timespec s = { 0, 2000000 }; nanosleep(&s, nullptr); } }
         reset(wo);
         if (playing) unprep(wo, &hdr, sizeof hdr);
         wclose(wo);

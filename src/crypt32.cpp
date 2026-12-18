@@ -153,8 +153,8 @@ store_ref as_store(const void *h)
     if (!s->permanent) __atomic_add_fetch(&s->refs, 1, __ATOMIC_ACQ_REL);
     return store_ref(s);
 }
-/* a freed context fails the check (its magic is cleared): read after the free on purpose (no_sanitize_address: make asan) */
-__attribute__((no_sanitize_address)) context *as_ctx(const void *p) { if (!p || !tt_mem_readable(p, sizeof(context))) return nullptr; context *c = (context *)p; return c->magic == CTX_MAGIC ? c : nullptr; }
+/* a freed context fails the check (its magic is cleared): read after the free on purpose (no_sanitize_address/thread: make asan/tsan) */
+__attribute__((no_sanitize_address, no_sanitize_thread)) context *as_ctx(const void *p) { if (!p || !tt_mem_readable(p, sizeof(context))) return nullptr; context *c = (context *)p; return c->magic == CTX_MAGIC ? c : nullptr; }
 
 void data_release(cdata *d)
 {

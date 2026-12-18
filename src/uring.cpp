@@ -94,10 +94,11 @@ void drain_cqes(std::deque<io_uring_cqe> &out)
 
 int setup_locked(void)
 {
-    if (state) return state;
-    state = -1;
+    int cur = __atomic_load_n(&state, __ATOMIC_RELAXED);
+    if (cur) return cur;
+    auto fail = []() { __atomic_store_n(&state, -1, __ATOMIC_RELEASE); return -1; };
     const char *e = getenv("TITANIA_IO_URING");
-    if (e && !strcmp(e, "0")) return state;   /* TITANIA_IO_URING=0: the synchronous path */
+    if (e && !strcmp(e, "0")) return fail();   /* TITANIA_IO_URING=0: the synchronous path */
     const char *hooks = getenv("TITANIA_TEST_HOOKS");
     const char *rs = getenv("TITANIA_TEST_SHORT_READ");
     short_hook = e && !strcmp(e, "short") && hooks && !strcmp(hooks, "1");
@@ -107,7 +108,7 @@ int setup_locked(void)
     page_size = (uint64_t)sysconf(_SC_PAGESIZE);
     io_uring_params p = {};
     int fd = (int)syscall(SYS_io_uring_setup, 256, &p);
-    if (fd < 0) { TT_TRACE("io_uring unavailable (%s): synchronous file I/O\n", strerror(errno)); return state; }
+    if (fd < 0) { TT_TRACE("io_uring unavailable (%s): synchronous file I/O\n", strerror(errno)); return fail(); }
     size_t sq_sz = p.sq_off.array + p.sq_entries * sizeof(unsigned), cq_sz = p.cq_off.cqes + p.cq_entries * sizeof(io_uring_cqe);
     bool single = p.features & IORING_FEAT_SINGLE_MMAP;
     if (single && cq_sz > sq_sz) sq_sz = cq_sz;
@@ -120,7 +121,7 @@ int setup_locked(void)
         if (!single && cq != MAP_FAILED) munmap(cq, cq_sz);
         if (sq != MAP_FAILED) munmap(sq, sq_sz);
     };
-    if (sq == MAP_FAILED || cq == MAP_FAILED || sqes == MAP_FAILED || !(p.features & IORING_FEAT_NODROP)) { unmap_ring(); close(fd); return state; }
+    if (sq == MAP_FAILED || cq == MAP_FAILED || sqes == MAP_FAILED || !(p.features & IORING_FEAT_NODROP)) { unmap_ring(); close(fd); return fail(); }
     R.fd = fd;
     R.sq_head = (unsigned *)(sq + p.sq_off.head); R.sq_tail = (unsigned *)(sq + p.sq_off.tail);
     R.sq_mask = *(unsigned *)(sq + p.sq_off.ring_mask); R.sq_entries = p.sq_entries; R.sq_array = (unsigned *)(sq + p.sq_off.array);
@@ -129,10 +130,10 @@ int setup_locked(void)
     R.cq_mask = *(unsigned *)(cq + p.cq_off.ring_mask); R.cqes = (io_uring_cqe *)(cq + p.cq_off.cqes);
     pthread_t th; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
     pthread_attr_setstacksize(&a, 128 << 10);
-    if (pthread_create(&th, &a, tt_uring_reaper, NULL)) { pthread_attr_destroy(&a); unmap_ring(); close(fd); R.fd = -1; return state; }
+    if (pthread_create(&th, &a, tt_uring_reaper, NULL)) { pthread_attr_destroy(&a); unmap_ring(); close(fd); R.fd = -1; return fail(); }
     pthread_attr_destroy(&a);
-    state = 1;
-    return state;
+    __atomic_store_n(&state, 1, __ATOMIC_RELEASE);
+    return 1;
 }
 
 #ifndef __NR_cachestat
@@ -368,7 +369,9 @@ void *tt_uring_reaper(void *)
 int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool write, DWORD *done, completion_t apc)
 {
     OVERLAPPED_ *ov = (OVERLAPPED_ *)ovp;
-    if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) <= 0) {
+    int st = __atomic_load_n(&state, __ATOMIC_ACQUIRE);
+    if (st < 0) return -2;
+    if (st == 0) {
         tt::ScopedLock l(lock);
         if (setup_locked() < 0) return -2;
     }
@@ -442,7 +445,7 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
     op *x = new op{ o, ov, h, n, write, apc, tt_current() };
     x->fd = fd; x->buf = (char *)buf; x->off = off; x->got = got;
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
-    ov->InternalHigh = 0;
+    __atomic_store_n(&ov->InternalHigh, (ULONG_PTR)0, __ATOMIC_RELAXED);
     __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
     submit_res sr;
     {
@@ -477,7 +480,9 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
 bool tt_uring_poll(HANDLE h, tt_object *o, void *ovp, int fd, short events, completion_t apc,
                    bool (*ready)(void *, int, DWORD *, DWORD *), void (*done)(void *), void *ctx)
 {
-    if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) <= 0) {
+    int st = __atomic_load_n(&state, __ATOMIC_ACQUIRE);
+    if (st < 0) return false;
+    if (st == 0) {
         tt::ScopedLock l(lock);
         if (setup_locked() < 0) return false;
     }
@@ -485,7 +490,7 @@ bool tt_uring_poll(HANDLE h, tt_object *o, void *ovp, int fd, short events, comp
     op *x = new op{ o, ov, h, 0, false, apc, tt_current_or_null() };
     x->fd = fd; x->events = events; x->ready = ready; x->done = done; x->ctx = ctx;
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
-    ov->InternalHigh = 0;
+    __atomic_store_n(&ov->InternalHigh, (ULONG_PTR)0, __ATOMIC_RELAXED);
     __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
     submit_res sr;
     {

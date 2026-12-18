@@ -520,8 +520,8 @@ static unsigned utf8_decode(unsigned char ch, const unsigned char **str, const u
 /* ASCII runs go 8 characters at a time with SSE2 (the common case; the conversions run on every A-API call
  * of a program and must not be slower than the old lenient ones). Locals instead of *invalid: stores
  * through the char/WCHAR output may alias it and would force reloads. */
-/* no_sanitize_address: len_a/len_w read whole aligned words past the terminator on purpose (make asan) */
-__attribute__((no_sanitize_address)) static inline uint64_t load8(const void *p) { uint64_t v; memcpy(&v, p, 8); return v; }
+/* no_sanitize_address/thread: len_a/len_w read whole aligned words past the terminator on purpose (make asan/tsan) */
+__attribute__((no_sanitize_address, no_sanitize_thread)) static inline uint64_t load8(const void *p) { uint64_t v; memcpy(&v, p, 8); return v; }
 /* strlen / wcslen for srclen -1 without a call into SysV libc (which would make the ms_abi exports
  * spill xmm6-15 on every call): aligned 8-byte words never cross into an unmapped page */
 static inline int len_a(const char *s)
@@ -800,13 +800,17 @@ static __attribute__((noinline)) size_t lstr_strnlen(const char *p, size_t n) { 
 /* the characters before a NUL in p[0..room), all in one readable page: two vectors inline (short strings, most of
  * them), then libc's scan for bytes and, as it has none for 16-bit units, four vectors a step for those.
  * Bug: a byte loop, where strlen took 32-64 bytes a step. Measured: docs/BENCHMARKS.md. */
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+template <typename C> static __attribute__((noinline, no_sanitize_address, no_sanitize_thread)) size_t lstr_scan(const C *p, size_t room)
+#else
 template <typename C> static inline __attribute__((always_inline)) size_t lstr_scan(const C *p, size_t room)
+#endif
 {
     size_t n = 0;
 #if defined(__SSE2__) && !defined(__SANITIZE_ADDRESS__)
     enum : size_t { V = 16 / sizeof(C) };   /* characters in a vector */
     const __m128i z = _mm_setzero_si128();
-    auto nul = [&](size_t i) {
+    auto nul = [&](size_t i) __attribute__((no_sanitize_address, no_sanitize_thread)) {
         __m128i v = _mm_loadu_si128((const __m128i *)(const void *)(p + i));
         return sizeof(C) == 1 ? _mm_cmpeq_epi8(v, z) : _mm_cmpeq_epi16(v, z);
     };

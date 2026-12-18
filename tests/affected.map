@@ -3556,3 +3556,17 @@ src/registry.cpp          ^(registry|wave_1142_asan_bughunt)\b
 src/kernel32.cpp          ^(kernelext|wave_1142_asan_bughunt)\b
 src/seh.cpp               ^(seh|hostfault|wave_1142_asan_bughunt)\b
 src/seh_host_unwind.cpp   ^(hostfault|seh|wave_1142_asan_bughunt)\b
+# wave_1145: Bug-Hunting Pass #2 SAN=tsan multi-threaded race fixes
+tests/wave_1145_tsan_races.c ^wave_1145_tsan_races\b
+src/sync.cpp              ^(sync|threads|wave_1145_tsan_races)\b
+src/kernel32_vm.cpp       ^(vm|heapexec|wave_1145_tsan_races)\b
+src/kernel32_heap.cpp     ^(heapexec|kernelext|wave_1145_tsan_races)\b
+src/loader.cpp            ^(unload|loader_reentrant|dllpath|wave_1145_tsan_races)\b
+src/spawn.cpp             ^(process|wave_1145_tsan_races)\b
+src/uring.cpp             ^(files|iocp|pipe|wave_1145_tsan_races)\b
+src/iocp.cpp              ^(iocp|pipe|files|wave_1145_tsan_races)\b
+src/user32_xlate.cpp      ^(window|msgqueue|wave_1145_tsan_races)\b
+src/user32_msg.cpp        ^(window|msgqueue|wave_1145_tsan_races)\b
+src/user32_internal.h     ^(window|msgqueue|wave_1145_tsan_races)\b
+src/winmm_wave.cpp        ^(winmm|audio|wave_1145_tsan_races)\b
+src/kernel32_ext.cpp      ^(kernelext|wave_1145_tsan_races)\b

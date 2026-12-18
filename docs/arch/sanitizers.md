@@ -19,10 +19,13 @@ truncated buffers).
 - Not sanitized as bugs: `alignment` (x86, packed structures read in place), `nonnull-attribute`
   (`memcpy(d, NULL, 0)`), `function`/`vptr` (no RTTI).
 
-## The runtime under UBSan / ASan (`make ubsan`, `make asan`, `tests/san/run_san.sh`)
-`SAN=ubsan|asan` builds the runtime with GCC's sanitizer into `build-ubsan`/`build-asan` (test programs
-too). `tests/san/run_san.sh ubsan|asan [OUTDIR]` runs the headless tests in bwrap (as `make check`, no
+## The runtime under UBSan / ASan / TSan (`make ubsan`, `make asan`, `make tsan`, `tests/san/run_san.sh`)
+`SAN=ubsan|asan|tsan` builds the runtime with GCC's sanitizer into `build-ubsan`/`build-asan`/`build-tsan` (`tsan` is
+x86_64-only; test programs too). `tests/san/run_san.sh ubsan|asan|tsan [OUTDIR]` runs the headless tests in bwrap (as `make check`, no
 compositor) and sums the reports up by source line. What the runs need, and why:
+- `TSan`: `halt_on_error=0:second_deadlock_stack=1` plus the same signal/SUD flags below; shadow memory also forces
+  the legacy address-space layout, and uninstrumented guest PE atomics (Go, Tokio, Abseil) can trigger false-positive
+  reports on guest-owned buffers while races inside Titania's own C++ state are genuine.
 - `TITANIA_SYSCALL_DISPATCH=0`: the sanitizer runtimes make raw system calls outside libc, which Syscall
   User Dispatch would treat as Windows calls. The `syscall` test fails by design.
 - `handle_segv=0` & co., `allow_user_segv_handler=1`, `use_sigaltstack=0`: Titania's own handlers deliver

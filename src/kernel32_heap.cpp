@@ -55,7 +55,10 @@ static inline __attribute__((always_inline)) bool peek_inline(const size_t *a, s
     size_t v;
     __asm__ goto("1: mov (%1), %0\n"
                  ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long %l[fault] - .\n.popsection\n"
-                 : "=r"(v) : "r"(a) : : fault);
+                 : "=r"(v) : "r"(a) : "memory" : fault);
+#ifdef __SANITIZE_THREAD__
+    v = __atomic_load_n(a, __ATOMIC_ACQUIRE);
+#endif
     *out = v;
     return true;
 fault:
@@ -145,7 +148,10 @@ static inline size_t &xh_word(xchunk *c, size_t i) { return ((size_t *)c)[i]; }
 static inline size_t &xh_magic_of(xchunk *c) { return xh_word(c, 3); }
 static inline xchunk *&xh_nextf(xchunk *c) { return ((xchunk **)c)[2]; }   /* free: the next chunk of its list */
 static inline xchunk *&xh_prevf(xchunk *c) { return ((xchunk **)c)[4]; }   /* free, in a bin: the one before */
-static inline size_t xh_csize(const xchunk *c) { return c->size & ~XH_FLAGS; }
+static inline size_t xh_csize(const xchunk *c) { return __atomic_load_n(&c->size, __ATOMIC_RELAXED) & ~XH_FLAGS; }
+static inline void xh_set_size(xchunk *c, size_t v) { __atomic_store_n(&c->size, v, __ATOMIC_RELAXED); }
+static inline void xh_or_size(xchunk *c, size_t f) { __atomic_store_n(&c->size, c->size | f, __ATOMIC_RELAXED); }
+static inline void xh_and_size(xchunk *c, size_t m) { __atomic_store_n(&c->size, c->size & m, __ATOMIC_RELAXED); }
 static inline xchunk *xh_next(xchunk *c) { return (xchunk *)((uint8_t *)c + xh_csize(c)); }
 static inline xchunk *xh_prev(xchunk *c) { return (xchunk *)((uint8_t *)c - ((size_t *)c)[-1]); }   /* when !PINUSE */
 static inline xchunk *xh_first(xseg *s, xheap *h) { return (xchunk *)((uint8_t *)s + (s == &h->seg0 ? XHEAP_HDR : XSEG)); }
@@ -292,9 +298,9 @@ static xchunk *xh_format(xheap *h, xseg *s, size_t hdr, size_t area)
 {
     xchunk *c = (xchunk *)((uint8_t *)s + hdr);
     ((size_t *)c)[-1] = hdr;
-    c->size = area | XH_PINUSE | XH_FIRST;   /* nothing before it to merge with */
+    xh_set_size(c, area | XH_PINUSE | XH_FIRST);   /* nothing before it to merge with */
     xchunk *fence = xh_next(c);
-    fence->size = XH_INUSE;   /* size 0, in use: nothing after it to merge with */
+    xh_set_size(fence, XH_INUSE);   /* size 0, in use: nothing after it to merge with */
     xh_link(h, c);
     return c;
 }
@@ -329,12 +335,12 @@ static xchunk *xh_grow_commit(xheap *h, size_t need)
         xchunk *c;
         if (merged) {
             c = tail;
-            c->size = (tail_sz + delta) | (c->size & (XH_PINUSE | XH_FIRST));
+            xh_set_size(c, (tail_sz + delta) | (c->size & (XH_PINUSE | XH_FIRST)));
         } else {
             c = old_fence;
-            c->size = delta | XH_PINUSE;
+            xh_set_size(c, delta | XH_PINUSE);
         }
-        xh_fence(s)->size = XH_INUSE;
+        xh_set_size(xh_fence(s), XH_INUSE);
         xh_link(h, c);
         return c;
     }
@@ -390,9 +396,9 @@ static void xh_split(xheap *h, xchunk *c, size_t need)
     xchunk *nx = xh_next(c), *r = (xchunk *)((uint8_t *)c + need);
     size_t rsz = csz - need;
     if (!(nx->size & XH_INUSE) && xh_unlink(h, nx)) rsz += xh_csize(nx);
-    c->size = need | (c->size & XH_FLAGS);
-    r->size = rsz | XH_PINUSE;
-    xh_next(r)->size &= ~XH_PINUSE;
+    xh_set_size(c, need | (c->size & XH_FLAGS));
+    xh_set_size(r, rsz | XH_PINUSE);
+    xh_and_size(xh_next(r), ~XH_PINUSE);
     xh_link(h, r);
 }
 static inline size_t xh_need(size_t n) { size_t need = (n + XHDR + 15) & ~(size_t)15; return need < XMIN ? XMIN : need; }
@@ -464,7 +470,7 @@ __attribute__((noinline)) static void xh_take_given(xheap *h)
         n = xh_nextf(c);
         size_t sz = xh_csize(c);
         if (sz < 1024) { xh_nextf(c) = h->fast[sz >> 4]; h->fast[sz >> 4] = c; h->nfast++; }
-        else { c->size &= ~XH_INUSE; xh_release(h, c); }
+        else { xh_and_size(c, ~XH_INUSE); xh_release(h, c); }
     }
 }
 static void xh_consolidate(xheap *h);
@@ -516,7 +522,7 @@ search:
         if (!c || !xh_unlink(h, c)) { xh_leave(h, taken); return NULL; }
     }
     if (h->spare && c == xh_first(h->spare, h)) h->spare = NULL;   /* the spare is in use again */
-    c->size |= XH_INUSE; xh_next(c)->size |= XH_PINUSE;
+    xh_or_size(c, XH_INUSE); xh_or_size(xh_next(c), XH_PINUSE);
     xh_split(h, c, need);
     c->heap = h;
     uint8_t *p = (uint8_t *)c + XHDR;
@@ -580,11 +586,11 @@ static void xh_release(xheap *h, xchunk *c)
                 sz += psz;
                 c = pv;
             } else {
-                c->size |= XH_PINUSE;
+                xh_or_size(c, XH_PINUSE);
             }
         } else {
             xh_corrupt_log("xh_release(prev)", h, c);
-            c->size |= XH_PINUSE;
+            xh_or_size(c, XH_PINUSE);
         }
     }
     if ((uintptr_t)nx < hi) {
@@ -594,9 +600,9 @@ static void xh_release(xheap *h, xchunk *c)
                 sz += nsz;
         }
     }
-    c->size = sz | (c->size & (XH_PINUSE | XH_FIRST));
+    xh_set_size(c, sz | (c->size & (XH_PINUSE | XH_FIRST)));
     nx = xh_next(c);
-    if ((uintptr_t)nx <= hi) nx->size &= ~XH_PINUSE;
+    if ((uintptr_t)nx <= hi) xh_and_size(nx, ~XH_PINUSE);
     bool empty = (c->size & XH_FIRST) && (uintptr_t)nx == hi && !xh_csize(nx);
     xseg *s = empty ? seg : NULL;
     if (s == &h->seg0) s = NULL;   /* the heap's own segment stays */
@@ -619,7 +625,7 @@ static void xh_consolidate(xheap *h)
     for (int i = 0; i < 64 && h->nfast; i++)
         for (xchunk *c = h->fast[i], *n; c; c = n) {
             if (!xh_find_seg(h, c) || !(c->size & XH_INUSE) || !h->nfast) { xh_corrupt_log("xh_consolidate", h, c); break; }
-            n = xh_nextf(c); h->nfast--; c->size &= ~XH_INUSE; xh_release(h, c);
+            n = xh_nextf(c); h->nfast--; xh_and_size(c, ~XH_INUSE); xh_release(h, c);
         }
     memset(h->fast, 0, sizeof h->fast);
     h->nfast = 0;
@@ -676,13 +682,13 @@ static bool xh_resize_in_place(void *p, size_t n)
             size_t k = xh_csize(nx) >> 4;
             if (xh_tcache *t = xtc_for(h); t && k < XTC_CLASSES)
                 for (xchunk **pp = &t->bin[k]; *pp; pp = &xh_nextf(*pp))
-                    if (*pp == nx) { *pp = xh_nextf(nx); t->n[k]--; t->total--; nx->size &= ~XH_INUSE; xh_release(h, nx); break; }
+                    if (*pp == nx) { *pp = xh_nextf(nx); t->n[k]--; t->total--; xh_and_size(nx, ~XH_INUSE); xh_release(h, nx); break; }
             if (nx == xh_next(c) && (nx->size & XH_INUSE) && (h->nfast || __atomic_load_n(&h->given, __ATOMIC_RELAXED))) xh_consolidate(h);
             nx = xh_next(c);
         }
         if ((nx->size & XH_INUSE) || xh_csize(c) + xh_csize(nx) < need || !xh_unlink(h, nx)) { xh_leave(h, taken); return false; }
-        c->size = (xh_csize(c) + xh_csize(nx)) | (c->size & XH_FLAGS);
-        xh_next(c)->size |= XH_PINUSE;
+        xh_set_size(c, (xh_csize(c) + xh_csize(nx)) | (c->size & XH_FLAGS));
+        xh_or_size(xh_next(c), XH_PINUSE);
     }
     xh_split(h, c, need);
     ((size_t *)p)[-2] = n;
@@ -951,7 +957,9 @@ static __attribute__((noinline, cold)) void lfh_free_unlinked_slabs(lfh_slab *de
             if (madvise(rest, LFH_SLAB_SIZE - 4096, MADV_FREE)) madvise(rest, LFH_SLAB_SIZE - 4096, MADV_DONTNEED);
             pthread_mutex_lock(&lfh->slabs_lock);
             if ((pooled = lfh->npool < LFH_POOL_MAX)) {
-                dead->next_avail = lfh->pool; lfh->pool = dead; lfh->npool++;
+                dead->next_avail = lfh->pool;
+                __atomic_store_n(&lfh->pool, dead, __ATOMIC_RELAXED);
+                __atomic_store_n(&lfh->npool, lfh->npool + 1, __ATOMIC_RELAXED);
                 __atomic_store_n(&dead->sig, ~lfh_slab_sig(dead), __ATOMIC_RELEASE);   /* no block of its: a stale pointer is bad, never a glibc chunk */
             }
             pthread_mutex_unlock(&lfh->slabs_lock);
@@ -1061,7 +1069,10 @@ retry:
     lfh_slab *ns = NULL;
     if (__atomic_load_n(&lfh->pool, __ATOMIC_RELAXED)) {
         pthread_mutex_lock(&lfh->slabs_lock);
-        if ((ns = lfh->pool)) { lfh->pool = ns->next_avail; lfh->npool--; }
+        if ((ns = lfh->pool)) {
+            __atomic_store_n(&lfh->pool, ns->next_avail, __ATOMIC_RELAXED);
+            __atomic_store_n(&lfh->npool, lfh->npool - 1, __ATOMIC_RELAXED);
+        }
         pthread_mutex_unlock(&lfh->slabs_lock);
     }
     bool dirty = ns != NULL;
@@ -1083,7 +1094,7 @@ retry:
     ns->dirty = dirty;
     void *p = lfh_slot_user(ns, 0);   /* brand-new slot; populate header before publishing slab */
     ((size_t *)p)[-2] = n;
-    ((size_t *)p)[-1] = heap_magic(p);
+    __atomic_store_n(&((size_t *)p)[-1], heap_magic(p), __ATOMIC_RELEASE);
     if (zero && dirty) heap_zero(p, (n + sizeof(void *) - 1) & ~(sizeof(void *) - 1));
     __atomic_store_n(&ns->sig, lfh_slab_sig(ns), __ATOMIC_RELEASE);
 

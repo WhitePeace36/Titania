@@ -157,8 +157,8 @@ static HANDLE handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD acces
     if (!i && handle_free_head != handle_free_tail)
         i = (int)handle_free_ring[handle_free_head++ & (MAX_HANDLES - 1)];
     if (i) {
-        handle_flags[i] = flags;
-        handle_access[i] = grant(o, access);
+        __atomic_store_n(&handle_flags[i], flags, __ATOMIC_RELAXED);
+        __atomic_store_n(&handle_access[i], grant(o, access), __ATOMIC_RELAXED);
         count_handle(1);
         if (!reserved) __atomic_add_fetch(&o->handles, 1, __ATOMIC_ACQ_REL);
         __atomic_store_n(&handles[i], o, __ATOMIC_RELEASE);
@@ -246,7 +246,7 @@ void tt_handle_set_flags(HANDLE h, uint8_t mask, uint8_t value)
     uintptr_t v = (uintptr_t)h;
     if (v / 4 >= MAX_HANDLES || v < 4) return;
     pthread_mutex_lock(&handle_lock);
-    if (handles[v / 4]) handle_flags[v / 4] = (uint8_t)((handle_flags[v / 4] & ~mask) | (value & mask));
+    if (handles[v / 4]) __atomic_store_n(&handle_flags[v / 4], (uint8_t)((handle_flags[v / 4] & ~mask) | (value & mask)), __ATOMIC_RELAXED);
     pthread_mutex_unlock(&handle_lock);
 }
 uint8_t tt_handle_flags(HANDLE h)
@@ -290,7 +290,7 @@ bool tt_handle_install(HANDLE h, tt_object *o, uint8_t flags)
                 }
             }
         }
-        handle_flags[idx] = flags; handle_access[idx] = grant(o, 0); count_handle(1);
+        __atomic_store_n(&handle_flags[idx], flags, __ATOMIC_RELAXED); __atomic_store_n(&handle_access[idx], grant(o, 0), __ATOMIC_RELAXED); count_handle(1);
         __atomic_add_fetch(&o->handles, 1, __ATOMIC_ACQ_REL);
         __atomic_store_n(&handles[idx], o, __ATOMIC_RELEASE);
     }
@@ -305,7 +305,7 @@ static bool handle_replace(HANDLE h, tt_object *expect, tt_object *o, uint8_t fl
     if (v / 4 >= MAX_HANDLES || v < 4) return false;
     pthread_mutex_lock(&handle_lock);
     bool ok = handles[v / 4] == expect && !(handle_flags[v / 4] & 2);
-    if (ok) { handle_flags[v / 4] = flags; handle_access[v / 4] = grant(o, access); __atomic_add_fetch(&o->handles, 1, __ATOMIC_ACQ_REL); __atomic_store_n(&handles[v / 4], o, __ATOMIC_RELEASE); }
+    if (ok) { __atomic_store_n(&handle_flags[v / 4], flags, __ATOMIC_RELAXED); __atomic_store_n(&handle_access[v / 4], grant(o, access), __ATOMIC_RELAXED); __atomic_add_fetch(&o->handles, 1, __ATOMIC_ACQ_REL); __atomic_store_n(&handles[v / 4], o, __ATOMIC_RELEASE); }
     pthread_mutex_unlock(&handle_lock);
     if (ok) { handle_count_drop(expect); tt_object_release(expect); }
     return ok;
@@ -366,7 +366,7 @@ void tt_handle_set_access(HANDLE h, DWORD access)
     uintptr_t v = (uintptr_t)h;
     if (v / 4 >= MAX_HANDLES) return;
     pthread_mutex_lock(&handle_lock);
-    if (handles[v / 4]) handle_access[v / 4] = grant(handles[v / 4], access);
+    if (handles[v / 4]) __atomic_store_n(&handle_access[v / 4], grant(handles[v / 4], access), __ATOMIC_RELAXED);
     pthread_mutex_unlock(&handle_lock);
 }
 DWORD tt_handle_access(HANDLE h)
@@ -1079,12 +1079,12 @@ static TT_AI void entry_link(tt_object *o, tt_wait_entry *e)
 {
     e->linked = true;
     e->next = NULL; e->prev = o->wait_tail;
-    if (o->wait_tail) o->wait_tail->next = e; else o->wait_head = e;
+    if (o->wait_tail) o->wait_tail->next = e; else __atomic_store_n(&o->wait_head, e, __ATOMIC_RELEASE);
     o->wait_tail = e;
 }
 static TT_AI void entry_unlink(tt_object *o, tt_wait_entry *e)
 {
-    if (e->prev) e->prev->next = e->next; else o->wait_head = e->next;
+    if (e->prev) e->prev->next = e->next; else __atomic_store_n(&o->wait_head, e->next, __ATOMIC_RELEASE);
     if (e->next) e->next->prev = e->prev; else o->wait_tail = e->prev;
     e->linked = false;
 }
@@ -1111,7 +1111,7 @@ static bool owner_gone(pid_t tid)
 }
 static WINAPI __attribute__((noinline)) void ms_check_owner(tt_mutex_state *m)
 {
-    if (owner_gone(m->owner)) { m->owner = 0; m->recursion = 0; m->abandoned = true; }
+    if (owner_gone(m->owner)) { __atomic_store_n(&m->owner, (pid_t)0, __ATOMIC_RELAXED); m->recursion = 0; m->abandoned = true; }
 }
 static WINAPI __attribute__((noinline, cold)) bool ms_rthread_ended(tt_object *o)
 {
@@ -1199,16 +1199,16 @@ static TT_AI bool own_unlink(tt_thread *t, tt_object *o)   /* true: the caller d
 static TT_AI void satisfy(tt_object *o, pid_t tid, tt_thread *t)
 {
     switch (o->type) {
-    case TT_OBJ_EVENT: if (!tt_evs(o)->manual) { tt_evs(o)->signaled = false; overlay_sync(o, false); } break;
-    case TT_OBJ_TIMER: if (!tt_tms(o)->manual) tt_tms(o)->signaled = false; break;   /* synchronization timer */
+    case TT_OBJ_EVENT: if (!tt_evs(o)->manual) { __atomic_store_n(&tt_evs(o)->signaled, false, __ATOMIC_RELAXED); overlay_sync(o, false); } break;
+    case TT_OBJ_TIMER: if (!tt_tms(o)->manual) __atomic_store_n(&tt_tms(o)->signaled, false, __ATOMIC_RELAXED); break;   /* synchronization timer */
     case TT_OBJ_MUTEX: {
         tt_mutex_state *m = tt_mxs(o);
         m->abandoned = false;
-        if (m->owner != tid) { m->owner = tid; m->recursion = 0; }
+        if (m->owner != tid) { __atomic_store_n(&m->owner, tid, __ATOMIC_RELAXED); m->recursion = 0; }
         if (m->recursion++ == 0) own_link(t, o);
         break;
     }
-    case TT_OBJ_SEMAPHORE: tt_sms(o)->count--; break;
+    case TT_OBJ_SEMAPHORE: __atomic_store_n(&tt_sms(o)->count, tt_sms(o)->count - 1, __ATOMIC_RELAXED); break;
     default: break;
     }
 }
@@ -1329,16 +1329,16 @@ WINAPI TT_NOSP tt_object *tt_handle_get_ms(HANDLE h, int type, DWORD *access_out
 static TT_AI void event_set_local(tt_object *o)
 {
     olock(o);
-    o->u.event.signaled = true;
+    __atomic_store_n(&o->u.event.signaled, true, __ATOMIC_RELAXED);
     if (o->wait_head) wake_locked(o);
     ounlock(o);
 }
 static WINAPI __attribute__((noinline)) void event_op_shared(tt_object *o, int op)
 {
     olock(o); plock(o);
-    tt_evs(o)->signaled = op != 1;
+    __atomic_store_n(&tt_evs(o)->signaled, op != 1, __ATOMIC_RELAXED);
     if (op != 1 && o->wait_head) wake_locked(o);
-    if (op == 2) tt_evs(o)->signaled = false;
+    if (op == 2) __atomic_store_n(&tt_evs(o)->signaled, false, __ATOMIC_RELAXED);
     overlay_sync(o, tt_evs(o)->signaled);
     punlock(o);
     if (op != 1) ms_page_notify(o);
@@ -1348,7 +1348,7 @@ void tt_event_set(tt_object *o) { if (o->sh) event_op_shared(o, 0); else event_s
 void tt_event_reset(tt_object *o)
 {
     if (o->sh) { event_op_shared(o, 1); return; }
-    olock(o); o->u.event.signaled = false; ounlock(o);
+    olock(o); __atomic_store_n(&o->u.event.signaled, false, __ATOMIC_RELAXED); ounlock(o);
 }
 
 /* SignalObjectAndWait's signal on a locked object (and page); false + *err when it fails.
@@ -1356,17 +1356,17 @@ void tt_event_reset(tt_object *o)
 static WINAPI bool signal_apply_locked(tt_object *o, tt_thread *me, DWORD *err, bool *freed)
 {
     switch (o->type) {
-    case TT_OBJ_EVENT: tt_evs(o)->signaled = true; overlay_sync(o, true); return true;
+    case TT_OBJ_EVENT: __atomic_store_n(&tt_evs(o)->signaled, true, __ATOMIC_RELAXED); overlay_sync(o, true); return true;
     case TT_OBJ_SEMAPHORE: {
         tt_sem_state *s = tt_sms(o);
         if (s->count >= s->max) { *err = ERROR_TOO_MANY_POSTS; return false; }
-        s->count++;
+        __atomic_store_n(&s->count, s->count + 1, __ATOMIC_RELAXED);
         return true;
     }
     case TT_OBJ_MUTEX: {
         tt_mutex_state *m = tt_mxs(o);
         if (m->owner != me->tid) { *err = ERROR_NOT_OWNER; return false; }
-        if (--m->recursion == 0) { m->owner = 0; *freed = own_unlink(me, o); }
+        if (--m->recursion == 0) { __atomic_store_n(&m->owner, (pid_t)0, __ATOMIC_RELAXED); *freed = own_unlink(me, o); }
         return true;
     }
     default: *err = ERROR_INVALID_HANDLE; return false;
@@ -1675,7 +1675,7 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
                     entry_link(w, &ents[0]);
                     q.nlinked = 1;
                     if (sig->wait_head) wake_locked(sig);   /* may satisfy this very wait when sig == w */
-                    if (q.signaled == Q_PENDING && obj_signaled(w, q.tid) && q_claim(&q, obj_abandoned(w) ? Q_ABANDONED : 0)) {
+                    if (__atomic_load_n(&q.signaled, __ATOMIC_ACQUIRE) == Q_PENDING && obj_signaled(w, q.tid) && q_claim(&q, obj_abandoned(w) ? Q_ABANDONED : 0)) {
                         satisfy(w, q.tid, me);
                         q_unlink_held(&q, w, 0);
                     }
@@ -1702,7 +1702,7 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
                 olock(o); plock(o);
                 entry_link(o, &ents[i]);
                 q.nlinked = i + 1;
-                if (!all && q.signaled == Q_PENDING && obj_signaled(o, q.tid) && q_claim(&q, (int)i | (obj_abandoned(o) ? Q_ABANDONED : 0))) {
+                if (!all && __atomic_load_n(&q.signaled, __ATOMIC_ACQUIRE) == Q_PENDING && obj_signaled(o, q.tid) && q_claim(&q, (int)i | (obj_abandoned(o) ? Q_ABANDONED : 0))) {
                     satisfy(o, q.tid, me);
                     entry_unlink(o, &ents[i]);
                 }
@@ -1726,7 +1726,7 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
             if (__atomic_load_n(&q.signaled, __ATOMIC_ACQUIRE) != Q_PENDING) break;
             if (all && count) {
                 all_lock(&al); all_try_locked(&q); all_unlock(&al);
-                if (q.signaled != Q_PENDING) break;
+                if (__atomic_load_n(&q.signaled, __ATOMIC_ACQUIRE) != Q_PENDING) break;
             }
             if (__builtin_expect(special_apc_pending(me), 0)) { run_special_apcs(me); continue; }
             if (alertable) {
@@ -1782,7 +1782,7 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
                 r = pabs ? ms_futex_wait_abs(&me->wake_seq, seq, pabs) : ms_futex_wait(&me->wake_seq, seq, NULL);
             __atomic_store_n(&me->wake_sleeping, 0, __ATOMIC_RELAXED);
             if (has_timeout && !slice && r != 0 && ms_errno() == ETIMEDOUT) timed_out = true;
-            if (slice && !all) for (DWORD i = 0; i < count && q.signaled == Q_PENDING; i++) any_try(&q, i);
+            if (slice && !all) for (DWORD i = 0; i < count && __atomic_load_n(&q.signaled, __ATOMIC_ACQUIRE) == Q_PENDING; i++) any_try(&q, i);
         }
         /* a signaller that claimed us is still publishing: a few instructions */
         while (__atomic_load_n(&q.signaled, __ATOMIC_ACQUIRE) == Q_CLAIMING) __builtin_ia32_pause();
@@ -1798,7 +1798,7 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
     }
 done:
     if (__builtin_expect(special_apc_pending(me), 0)) run_special_apcs(me);
-    int s = q.signaled;
+    int s = __atomic_load_n(&q.signaled, __ATOMIC_ACQUIRE);
     if (s == Q_TIMEOUT) return WAIT_TIMEOUT;
     if (s == Q_USER_ALERTED) return 0x101 /* STATUS_ALERTED */;
     if (s == Q_ALERTED) { run_apcs(me); return WAIT_IO_COMPLETION; }
@@ -2199,7 +2199,7 @@ static WINAPI DWORD tt_QueueUserAPC(void (WINAPI *fn)(ULONG_PTR), HANDLE th, ULO
         if (DWORD e = tt_spawn_queue_start_apc(o.get(), (void *)fn, arg, 0, 0, true)) { tt_set_last_error(e); return 0; }
         return 1;
     }
-    if (o->u.thread.t->finished) { tt_set_last_error(31 /* ERROR_GEN_FAILURE */); return 0; }   /* STATUS_UNSUCCESSFUL */
+    if (__atomic_load_n(&o->u.thread.t->finished, __ATOMIC_ACQUIRE)) { tt_set_last_error(31 /* ERROR_GEN_FAILURE */); return 0; }   /* STATUS_UNSUCCESSFUL */
     if (!tt_queue_apc(o->u.thread.t, fn, arg)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     return 1;
 }
@@ -2278,7 +2278,7 @@ static void abandon_mutexes(tt_thread *t)
         bool linked = own_unlink(t, m);
         tt_mutex_state *s = tt_mxs(m);
         bool mine = s->owner == t->tid;
-        if (mine) { s->owner = 0; s->recursion = 0; s->abandoned = true; if (m->wait_head) wake_locked(m); }
+        if (mine) { __atomic_store_n(&s->owner, (pid_t)0, __ATOMIC_RELAXED); s->recursion = 0; s->abandoned = true; if (m->wait_head) wake_locked(m); }
         punlock(m);
         if (mine && m->sh) tt_shobj_notify(m);
         ounlock(m);
@@ -2419,7 +2419,7 @@ bool tt_thread_terminated_at_exit(tt_thread *t, DWORD code)
     extern void tt_afd_thread_exit(uint64_t issuer_serial);   /* ws2_32_afd.cpp */
     tt_afd_thread_exit(t->serial);
     tt_object *o = t->handle_obj;
-    if (!o) { t->exit_code = code; t->finished = 1; return own; }
+    if (!o) { t->exit_code = code; __atomic_store_n(&t->finished, 1, __ATOMIC_RELEASE); return own; }
     olock(o);
     t->exit_code = code;
     __atomic_store_n(&t->finished, 1, __ATOMIC_RELEASE);
@@ -2661,9 +2661,9 @@ static TT_AI BOOL event_op(HANDLE h, int op)
     if (o->sh) event_op_shared(o, op);
     else {
         olock(o);
-        o->u.event.signaled = op != 1;
+        __atomic_store_n(&o->u.event.signaled, op != 1, __ATOMIC_RELAXED);
         if (op != 1 && o->wait_head) wake_locked(o);
-        if (op == 2) o->u.event.signaled = false;
+        if (op == 2) __atomic_store_n(&o->u.event.signaled, false, __ATOMIC_RELAXED);
         ounlock(o);
     }
     oref_drop(o);
@@ -2720,7 +2720,7 @@ static WINAPI BOOL tt_ReleaseMutex(HANDLE h)
     tt_mutex_state *m = tt_mxs(o);
     if (m->owner != me->tid) ok = false;
     else if (--m->recursion == 0) {
-        m->owner = 0;
+        __atomic_store_n(&m->owner, (pid_t)0, __ATOMIC_RELAXED);
         freed = own_unlink(me, o);
         if (o->wait_head) wake_locked(o);
         if (o->sh) ms_page_notify(o);
@@ -2743,7 +2743,7 @@ void tt_mutex_give_back(tt_object *o, bool abandoned)
     olock(o); plock(o);
     tt_mutex_state *m = tt_mxs(o);
     if (m->owner == me->tid && --m->recursion == 0) {
-        m->owner = 0;
+        __atomic_store_n(&m->owner, (pid_t)0, __ATOMIC_RELAXED);
         m->abandoned = abandoned;
         freed = own_unlink(me, o);
         if (o->wait_head) wake_locked(o);
@@ -2812,7 +2812,7 @@ static WINAPI BOOL tt_ReleaseSemaphore(HANDLE h, LONG n, LONG *prev)
     old = s->count;
     if ((LONGLONG)s->count + n > s->max) ok = false;
     else {
-        s->count += n;
+        __atomic_store_n(&s->count, s->count + n, __ATOMIC_RELAXED);
         if (o->wait_head) wake_locked(o);
     }
     punlock(o);
@@ -2836,9 +2836,9 @@ static WINAPI __attribute__((noinline, cold)) bool ms_event_op_shared_prev(tt_ob
 {
     olock(o); plock(o);
     bool prev = tt_evs(o)->signaled;
-    tt_evs(o)->signaled = op != 1;
+    __atomic_store_n(&tt_evs(o)->signaled, op != 1, __ATOMIC_RELAXED);
     if (op != 1 && o->wait_head) wake_locked(o);
-    if (op == 2) tt_evs(o)->signaled = false;
+    if (op == 2) __atomic_store_n(&tt_evs(o)->signaled, false, __ATOMIC_RELAXED);
     overlay_sync(o, tt_evs(o)->signaled);
     punlock(o);
     if (op != 1) ms_page_notify(o);
@@ -2859,9 +2859,9 @@ WINAPI TT_NOSP NTSTATUS tt_nt_event_op(HANDLE h, int op, LONG *prev)
     } else {
         olock(o);
         was = o->u.event.signaled;
-        o->u.event.signaled = op != 1;
+        __atomic_store_n(&o->u.event.signaled, op != 1, __ATOMIC_RELAXED);
         if (op != 1 && o->wait_head) wake_locked(o);
-        if (op == 2) o->u.event.signaled = false;
+        if (op == 2) __atomic_store_n(&o->u.event.signaled, false, __ATOMIC_RELAXED);
         overlay_sync(o, o->u.event.signaled);
         ounlock(o);
     }
@@ -2886,7 +2886,7 @@ WINAPI TT_NOSP NTSTATUS tt_nt_release_mutant(HANDLE h, LONG *prev)
     } else {
         prev_count = 1 - (LONG)m->recursion;
         if (--m->recursion == 0) {
-            m->owner = 0;
+            __atomic_store_n(&m->owner, (pid_t)0, __ATOMIC_RELAXED);
             freed = own_unlink(me, o);
             if (o->wait_head) wake_locked(o);
             if (o->sh) ms_page_notify(o);
@@ -2916,7 +2916,7 @@ WINAPI TT_NOSP NTSTATUS tt_nt_release_semaphore(HANDLE h, LONG n, LONG *prev)
     old = s->count;
     if (__builtin_expect((LONGLONG)s->count + n > s->max, 0)) ok = false;
     else {
-        s->count += n;
+        __atomic_store_n(&s->count, s->count + n, __ATOMIC_RELAXED);
         if (o->wait_head) wake_locked(o);
     }
     punlock(o);
@@ -3093,7 +3093,7 @@ static timer_apc *timer_apc_take_locked(tt_object *o, tt_thread **th)
     tt_timer_state *s = tt_tms(o);
     if (!o->u.timer.apc || s->gen != o->u.timer.apc_gen || s->fires == o->u.timer.fires_seen) return NULL;
     o->u.timer.fires_seen = s->fires;
-    if (!o->u.timer.apc_thread || o->u.timer.apc_thread->finished) return NULL;
+    if (!o->u.timer.apc_thread || __atomic_load_n(&o->u.timer.apc_thread->finished, __ATOMIC_ACQUIRE)) return NULL;
     timer_apc *apc = (timer_apc *)malloc(sizeof *apc);
     if (!apc) return NULL;
     apc->fn = (void (WINAPI *)(void *, DWORD, DWORD))o->u.timer.apc; apc->arg = o->u.timer.apc_arg; apc->ft = filetime_now();
@@ -3157,7 +3157,7 @@ static bool timer_ran_down_locked(tt_object *o)
     tt_thread *t = o->u.timer.apc_thread;
     if (!t || !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) return false;
     tt_timer_state *s = tt_tms(o);
-    o->u.timer.apc_thread = NULL; o->u.timer.apc = NULL;
+    __atomic_store_n(&o->u.timer.apc_thread, (tt_thread *)NULL, __ATOMIC_RELAXED); o->u.timer.apc = NULL;
     if (s->gen != o->u.timer.apc_gen || !s->armed) return false;   /* set again since (maybe elsewhere): not its timer */
     s->armed = false;
     s->gen++;
@@ -3187,7 +3187,7 @@ void tt_timer_rundown(tt_thread *t)
             tt_thread *at = o->u.timer.apc_thread;
             if (at && (!t || at == t)) {
                 tt_timer_state *s = tt_tms(o);
-                o->u.timer.apc_thread = NULL; o->u.timer.apc = NULL;
+                __atomic_store_n(&o->u.timer.apc_thread, (tt_thread *)NULL, __ATOMIC_RELAXED); o->u.timer.apc = NULL;
                 if (s->gen == o->u.timer.apc_gen && s->armed) { s->armed = false; s->gen++; changed = true; }
                 timer_sched_locked(o);
             }
@@ -3246,7 +3246,7 @@ static void *timer_main(void *)
                 fired = true;   /* (notify: other processes' lists follow) */
             }
             else if (s->armed && s->due <= now) {   /* not re-armed, cancelled or fired elsewhere meanwhile */
-                s->signaled = true;
+                __atomic_store_n(&s->signaled, true, __ATOMIC_RELAXED);
                 s->fires++;
                 int64_t pns = o->u.timer.period_ns > 0 ? o->u.timer.period_ns : (s->period > 0 ? (int64_t)s->period * 1000000 : 0);
                 if (pns > 0) {   /* drift-free: from the previous due time */
@@ -3366,7 +3366,7 @@ static WINAPI BOOL tt_SetWaitableTimer(HANDLE h, const LONGLONG *due, LONG perio
     if (due_ft) timer_clock_watch();
     tt_obj_lock(o.get()); tt_shobj_lock(o.get());
     tt_timer_state *s = tt_tms(o.get());
-    s->signaled = false;   /* setting a timer resets it */
+    __atomic_store_n(&s->signaled, false, __ATOMIC_RELAXED);   /* setting a timer resets it */
     s->armed = true;
     s->gen++;
     s->due = when;
@@ -3376,7 +3376,7 @@ static WINAPI BOOL tt_SetWaitableTimer(HANDLE h, const LONGLONG *due, LONG perio
     o->u.timer.apc = cb; o->u.timer.apc_arg = arg;
     o->u.timer.apc_gen = s->gen; o->u.timer.fires_seen = s->fires;
     if (cb) tt_thread_pin(tt_current());   /* the timer's APC goes to it for as long as the timer lives */
-    o->u.timer.apc_thread = cb ? tt_current() : NULL;
+    __atomic_store_n(&o->u.timer.apc_thread, cb ? tt_current() : (tt_thread *)NULL, __ATOMIC_RELAXED);
     timer_sched_locked(o.get());
     if (due_ft && tt_clock_set_seq() != seq) {   /* set meanwhile: a handler may have missed it */
         s->due = tt_due_mono_ns(tt_due_100ns(due_ft, tt_timer_ft_now()), mono_ns());
@@ -3449,14 +3449,14 @@ void tt_timer2_set(tt_object *o, int64_t due, int64_t period_100ns)
     }
     tt_obj_lock(o); tt_shobj_lock(o);
     tt_timer_state *s = tt_tms(o);
-    s->signaled = false;
+    __atomic_store_n(&s->signaled, false, __ATOMIC_RELAXED);
     s->armed = true;
     s->gen++;
     s->due = when;
     s->due_ft = due_ft;
     s->period = period_ms;
     o->u.timer.period_ns = period_ns;
-    o->u.timer.apc = NULL; o->u.timer.apc_arg = NULL; o->u.timer.apc_thread = NULL;
+    o->u.timer.apc = NULL; o->u.timer.apc_arg = NULL; __atomic_store_n(&o->u.timer.apc_thread, (tt_thread *)NULL, __ATOMIC_RELAXED);
     o->u.timer.apc_gen = s->gen; o->u.timer.fires_seen = s->fires;
     timer_sched_locked(o);
     if (due_ft && tt_clock_set_seq() != seq) {
@@ -3890,10 +3890,10 @@ static WINAPI BOOL tt_TryEnterCriticalSection(CRITICAL_SECTION *cs)
 {
     if (__builtin_expect(!cs, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     DWORD tid = cur_tid();
-    if ((DWORD)(uintptr_t)cs->OwningThread == tid) { cs->RecursionCount++; return TRUE; }
+    if ((DWORD)(uintptr_t)__atomic_load_n(&cs->OwningThread, __ATOMIC_RELAXED) == tid) { __atomic_store_n(&cs->RecursionCount, cs->RecursionCount + 1, __ATOMIC_RELAXED); return TRUE; }
     uint32_t z = 0;
     if (!__atomic_compare_exchange_n(CS_FUTEX(cs), &z, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return FALSE;
-    cs->OwningThread = (HANDLE)(uintptr_t)tid; cs->RecursionCount = 1; cs->LockCount = 0;
+    __atomic_store_n(&cs->OwningThread, (HANDLE)(uintptr_t)tid, __ATOMIC_RELAXED); __atomic_store_n(&cs->RecursionCount, 1, __ATOMIC_RELAXED); cs->LockCount = 0;
     return TRUE;
 }
 
@@ -3938,18 +3938,20 @@ static WINAPI NTSTATUS tt_EnterCriticalSection(CRITICAL_SECTION *cs)
 {
     if (__builtin_expect(!cs, 0)) return 0;
     DWORD tid = cur_tid();
-    if ((DWORD)(uintptr_t)cs->OwningThread == tid) { cs->RecursionCount++; return 0; }
+    if ((DWORD)(uintptr_t)__atomic_load_n(&cs->OwningThread, __ATOMIC_RELAXED) == tid) { __atomic_store_n(&cs->RecursionCount, cs->RecursionCount + 1, __ATOMIC_RELAXED); return 0; }
     uint32_t c = 0;
     if (!__atomic_compare_exchange_n(CS_FUTEX(cs), &c, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) TT_COLD_CALL(cs_enter_slow, cs, 0);
-    cs->OwningThread = (HANDLE)(uintptr_t)tid; cs->RecursionCount = 1; cs->LockCount = 0;
+    __atomic_store_n(&cs->OwningThread, (HANDLE)(uintptr_t)tid, __ATOMIC_RELAXED); __atomic_store_n(&cs->RecursionCount, 1, __ATOMIC_RELAXED); cs->LockCount = 0;
     return 0;
 }
 
 static WINAPI NTSTATUS tt_LeaveCriticalSection(CRITICAL_SECTION *cs)
 {
     if (__builtin_expect(!cs, 0)) return 0;
-    if (--cs->RecursionCount > 0) return 0;
-    cs->OwningThread = 0; cs->LockCount = -1;
+    LONG rc = cs->RecursionCount - 1;
+    __atomic_store_n(&cs->RecursionCount, rc, __ATOMIC_RELAXED);
+    if (rc > 0) return 0;
+    __atomic_store_n(&cs->OwningThread, (HANDLE)0, __ATOMIC_RELAXED); cs->LockCount = -1;
     if (__atomic_exchange_n(CS_FUTEX(cs), 0, __ATOMIC_RELEASE) == 2) TT_COLD_CALL(cold_futex_wake_one, CS_FUTEX(cs), 0);
     return 0;
 }
@@ -4183,8 +4185,8 @@ static WINAPI BOOLEAN tt_TryAcquireSRWLockShared(SRWLOCK *l)
 
 /* the calling thread owns the section */
 static WINAPI BOOL tt_RtlIsCriticalSectionLockedByThread(CRITICAL_SECTION *cs)
-{ return cs && cs->RecursionCount > 0 && (DWORD)(uintptr_t)cs->OwningThread == cur_tid(); }
-static WINAPI BOOL tt_RtlIsCriticalSectionLocked(CRITICAL_SECTION *cs) { return cs && cs->RecursionCount > 0; }
+{ return cs && (DWORD)(uintptr_t)__atomic_load_n(&cs->OwningThread, __ATOMIC_RELAXED) == cur_tid() && __atomic_load_n(&cs->RecursionCount, __ATOMIC_RELAXED) > 0; }
+static WINAPI BOOL tt_RtlIsCriticalSectionLocked(CRITICAL_SECTION *cs) { return cs && __atomic_load_n(&cs->RecursionCount, __ATOMIC_RELAXED) > 0; }
 
 /* ------------------------------------------------------------------ Shared per-key FIFO waiter queues (CONDITION_VARIABLE & WaitOnAddress) */
 

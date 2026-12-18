@@ -1821,7 +1821,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
     {
         tt::ScopedLock l(children_lock);
         for (size_t i = 0; i < children.size(); )   /* drop children that have ended */
-            if (children[i]->u.process.exited) { tt_object_release(children[i]); children[i] = children.back(); children.pop_back(); } else i++;
+            if (__atomic_load_n(&children[i]->u.process.exited, __ATOMIC_ACQUIRE)) { tt_object_release(children[i]); children[i] = children.back(); children.pop_back(); } else i++;
         children.push_back(o);
     }
     HANDLE hproc = tt_handle_alloc_access(o, opt.proc_access);
@@ -2711,7 +2711,7 @@ void job_destroy(void *p)
     }
     if (j->port) tt_object_release(j->port);
     for (tt_object *o : j->procs) {
-        if ((j->limit_flags & 0x2000 /* KILL_ON_JOB_CLOSE */) && !o->u.process.exited)
+        if ((j->limit_flags & 0x2000 /* KILL_ON_JOB_CLOSE */) && !__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE))
             if ((!o->u.process.shared || tt_spawn_claim_exit(o->u.process.shared, 0)) && o->u.process.pidfd >= 0) pidfd_kill(o->u.process.pidfd, SIGKILL);
         tt_object_release(o);
     }
@@ -2755,7 +2755,7 @@ static void jobs_process_exited(tt_object *o, DWORD code)
         bool member = false; int alive = 0;
         for (size_t i = 0; i < j->procs.size(); )
             if (j->procs[i] == o) { member = true; j->procs[i] = j->procs.back(); j->procs.pop_back(); tt_object_release(o); }   /* the monitor holds another */
-            else { if (!j->procs[i]->u.process.exited) alive++; i++; }
+            else { if (!__atomic_load_n(&j->procs[i]->u.process.exited, __ATOMIC_ACQUIRE)) alive++; i++; }
         if (!member) continue;
         bool killed = false;   /* Win11: a member TerminateJobObject ended sends no EXIT_PROCESS, only ACTIVE_PROCESS_ZERO */
         for (size_t i = 0; i < j->term_kill.size(); i++)
@@ -3064,7 +3064,7 @@ void job_attach_locked(job *j, tt_object *o)
     tt_obj_unlock(o);
     if (gone) {   /* already gone: report it like the monitor would */
         job_post(j, JOB_MSG_EXIT_PROCESS, (ULONG_PTR)o->u.process.pid);
-        bool alive = false; for (tt_object *m : j->procs) if (!m->u.process.exited) alive = true;
+        bool alive = false; for (tt_object *m : j->procs) if (!__atomic_load_n(&m->u.process.exited, __ATOMIC_ACQUIRE)) alive = true;
         if (!alive && !j->has_self) job_post(j, JOB_MSG_ACTIVE_PROCESS_ZERO, 0);
         tt_object_release(o);
     }
@@ -3241,7 +3241,7 @@ NTSTATUS job_set(HANDLE jh, ULONG cls, const void *info, ULONG len)
         j->port = pr.release(); j->key = key;
         /* the processes already in the job are announced on the new port (Win11: JOB_OBJECT_MSG_NEW_PROCESS each) */
         if (j->has_self) job_post(j, JOB_MSG_NEW_PROCESS, (ULONG_PTR)getpid());
-        for (tt_object *o : j->procs) if (!o->u.process.exited) job_post(j, JOB_MSG_NEW_PROCESS, (ULONG_PTR)o->u.process.pid);
+        for (tt_object *o : j->procs) if (!__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE)) job_post(j, JOB_MSG_NEW_PROCESS, (ULONG_PTR)o->u.process.pid);
         return J_SUCCESS;
     }
     case 2: case 9: {   /* basic / extended limits: the flags are kept (KILL_ON_JOB_CLOSE acts) */
@@ -3499,13 +3499,13 @@ NTSTATUS job_terminate(HANDLE jh, UINT code)
         for (tt_object *o : procs) {
             __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
             /* once per member: jobs_process_exited takes one entry out, a second would dangle after the free */
-            if (!o->u.process.exited && std::find(j->term_kill.begin(), j->term_kill.end(), o) == j->term_kill.end())
+            if (!__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE) && std::find(j->term_kill.begin(), j->term_kill.end(), o) == j->term_kill.end())
                 j->term_kill.push_back(o);
         }
         self = j->has_self;
     }
     for (tt_object *o : procs) {
-        if (!o->u.process.exited && (!o->u.process.shared || tt_spawn_claim_exit(o->u.process.shared, code)) && o->u.process.pidfd >= 0)
+        if (!__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE) && (!o->u.process.shared || tt_spawn_claim_exit(o->u.process.shared, code)) && o->u.process.pidfd >= 0)
             pidfd_kill(o->u.process.pidfd, SIGKILL);   /* (claim fails: it ended first) */
         tt_object_release(o);
     }

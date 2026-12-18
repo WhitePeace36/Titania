@@ -60,12 +60,19 @@ static void modtab_update(tt_module *m, bool add)
     unsigned s = tt_modtab_seq;
     __atomic_store_n(&tt_modtab_seq, s + 1, __ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_RELEASE);
+    auto range_store = [](tt_modrange &dst, uintptr_t base, uintptr_t end, tt_module *mod) {
+        __atomic_store_n(&dst.base, base, __ATOMIC_RELAXED);
+        __atomic_store_n(&dst.end, end, __ATOMIC_RELAXED);
+        __atomic_store_n(&dst.mod, mod, __ATOMIC_RELAXED);
+    };
     if (add) {
-        memmove(&t->r[i + 1], &t->r[i], (n - i) * sizeof(tt_modrange));
-        t->r[i] = { b, b + m->size, m };
+        for (unsigned k = n; k > i; k--)
+            range_store(t->r[k], t->r[k - 1].base, t->r[k - 1].end, t->r[k - 1].mod);
+        range_store(t->r[i], b, b + m->size, m);
         __atomic_store_n(&t->n, n + 1, __ATOMIC_RELAXED);
     } else {
-        memmove(&t->r[i], &t->r[i + 1], (n - i - 1) * sizeof(tt_modrange));
+        for (unsigned k = i; k + 1 < n; k++)
+            range_store(t->r[k], t->r[k + 1].base, t->r[k + 1].end, t->r[k + 1].mod);
         __atomic_store_n(&t->n, n - 1, __ATOMIC_RELAXED);
     }
     __atomic_store_n(&tt_modtab_seq, s + 2, __ATOMIC_RELEASE);

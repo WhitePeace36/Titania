@@ -988,7 +988,7 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
         return 0;
     }
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
-    ov->InternalHigh = 0;
+    __atomic_store_n(&ov->InternalHigh, (ULONG_PTR)0, __ATOMIC_RELAXED);
     __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
     { tt::ScopedLock l(pend_lock); pend.push_back(p); }
     pthread_t th; pthread_attr_t a; pthread_attr_init(&a);
@@ -1033,7 +1033,7 @@ extern "C++" bool tt_async_accept(HANDLE h, tt_object *o, void *ovp, int listen_
     pending *p = new pending{ o, ov, NULL, 0, false, cfd, h, listen_fd };
     p->issuer = tt_issuer();
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
-    ov->InternalHigh = 0;
+    __atomic_store_n(&ov->InternalHigh, (ULONG_PTR)0, __ATOMIC_RELAXED);
     __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
     { tt::ScopedLock l(pend_lock); pend.push_back(p); }
     pthread_t th; pthread_attr_t a; pthread_attr_init(&a);
@@ -1436,7 +1436,7 @@ static bool ov_wait_handle(HANDLE h, OVERLAPPED_ *ov, DWORD *n, DWORD ms, BOOL a
     if (r == WAIT_FAILED) return true;   /* last error from the wait */
     if (r && !(compat && r == WAIT_TIMEOUT)) { tt_set_last_error(r); return true; }   /* WAIT_TIMEOUT, WAIT_IO_COMPLETION */
     if (__atomic_load_n(&ov->Internal, __ATOMIC_ACQUIRE) != ST_PENDING) return false;
-    *n = (DWORD)ov->InternalHigh;
+    *n = (DWORD)__atomic_load_n(&ov->InternalHigh, __ATOMIC_RELAXED);
     tt_set_last_error(997 /* ERROR_IO_PENDING */);
     *res = TRUE;
     return true;
@@ -1502,7 +1502,7 @@ static WINAPI __attribute__((noinline, cold)) TT_NOSP BOOL ov_wait_slow(HANDLE h
     }
     __atomic_sub_fetch(slot, 1, __ATOMIC_RELAXED);
     if (timed_out && !((uintptr_t)h & 1)) { tt_set_last_error(WAIT_TIMEOUT); return FALSE; }
-    *n = (DWORD)ov->InternalHigh;
+    *n = (DWORD)__atomic_load_n(&ov->InternalHigh, __ATOMIC_RELAXED);
     DWORD st = (DWORD)__atomic_load_n(&ov->Internal, __ATOMIC_ACQUIRE);
     if (st == ST_PENDING) { tt_set_last_error(997 /* ERROR_IO_PENDING */); return TRUE; }   /* the marked handle's timeout */
     if ((int32_t)st < 0) return ov_fail_status(st);
@@ -1520,7 +1520,7 @@ static inline __attribute__((always_inline)) BOOL ov_result(HANDLE h, OVERLAPPED
         if (!ms) { tt_set_last_error(996 /* ERROR_IO_INCOMPLETE */); return FALSE; }
         return ov_wait_slow(h, ov, n, ms, alertable);
     }
-    *n = (DWORD)ov->InternalHigh;
+    *n = (DWORD)__atomic_load_n(&ov->InternalHigh, __ATOMIC_RELAXED);
     DWORD st = (DWORD)cur;
     if (__builtin_expect((int32_t)st < 0, 0)) return ov_fail_status(st);
     tt_set_last_error(0);

@@ -604,9 +604,9 @@ static inline tt_window *window_get_inline(HWND h)
 {
     int i = hwnd_index(h);
     if (i < 0) return NULL;
-    tt_window *w = windows[i];
+    tt_window *w = __atomic_load_n(&windows[i], __ATOMIC_ACQUIRE);
     /* the generation must match too: a stale handle never reaches the window that reused its slot */
-    return (w && !w->destroyed && (uint32_t)(uintptr_t)w->hwnd == (uint32_t)(uintptr_t)h) ? w : NULL;
+    return (w && !__atomic_load_n(&w->destroyed, __ATOMIC_ACQUIRE) && (uint32_t)(uintptr_t)w->hwnd == (uint32_t)(uintptr_t)h) ? w : NULL;
 }
 #define tt_window_get(h) window_get_inline(h)
 extern "C" char __executable_start[], etext[];
@@ -831,7 +831,7 @@ template <class F> static tt_window *topmost_child(HWND parent, F take)
     tt_window *best = NULL;
     pthread_mutex_lock(&win_lock);
     FOR_WINDOWS(c) {
-        if (c->destroyed || (parent ? c->parent != parent : (c->parent || (tt_is_child(c)) || c->message_only))) continue;
+        if (__atomic_load_n(&c->destroyed, __ATOMIC_ACQUIRE) || (parent ? c->parent != parent : (c->parent || (tt_is_child(c)) || c->message_only))) continue;
         if ((!best || z_above(c, best)) && take(c)) best = c;
     }
     pthread_mutex_unlock(&win_lock);
