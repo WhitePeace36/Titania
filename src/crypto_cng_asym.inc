@@ -1079,7 +1079,7 @@ static WINAPI NTSTATUS_ tt_BCryptImportKey(void *alg, void *import_key, const WC
 static WINAPI NTSTATUS_ tt_BCryptDuplicateKey(void *key, void **out, BYTE *obj, ULONG cbobj, ULONG flags)
 {
     if (ref<cng_key> k{ key_get(key) }) {
-        if (!out) return ST_INVALID_PARAMETER;   /* dwFlags is reserved */
+        if (!out || !tt_mem_writable(out, sizeof *out)) return ST_INVALID_PARAMETER;   /* dwFlags is reserved */
         if (obj && cbobj < k->d->object_len) return ST_BUFFER_TOO_SMALL;
         key_lock l(k.get());
         cng_key *n = sym_key_new(k->alg, k->key.data(), (ULONG)k->key.size());
@@ -1098,7 +1098,8 @@ static WINAPI NTSTATUS_ tt_BCryptDuplicateKey(void *key, void **out, BYTE *obj, 
     }
     ref<cng_akey> a(akey_get(key));
     if (!a) return ST_INVALID_HANDLE;
-    if (!out) return ST_INVALID_PARAMETER;
+    if (!out || !tt_mem_writable(out, sizeof *out)) return ST_INVALID_PARAMETER;
+    tt::ScopedLock l(a->lock);
     cng_akey *n = new cng_akey();
     if (a->prov) obj_ref(a->prov);
     n->prov = a->prov; n->alg = a->alg; n->kind = a->kind; n->bits = a->bits; n->curve = a->curve; n->generic = a->generic;
@@ -1367,6 +1368,7 @@ static NTSTATUS_ sig_ctx(cng_akey *k, void *pad, ULONG cbhash, ULONG flags, EVP_
         const EVP_MD *md = md_of(h);
         if (!md) return ST_NOT_SUPPORTED;
         if (cbhash != (ULONG)EVP_MD_get_size(md)) return ST_INVALID_PARAMETER;
+        if (pi->salt > (ULONG)ec_bytes(k->bits)) return ST_INVALID_PARAMETER;
         return EVP_PKEY_CTX_set_rsa_padding(c, RSA_PKCS1_PSS_PADDING) > 0 && EVP_PKEY_CTX_set_signature_md(c, md) > 0 &&
                EVP_PKEY_CTX_set_rsa_mgf1_md(c, md) > 0 && EVP_PKEY_CTX_set_rsa_pss_saltlen(c, (int)pi->salt) > 0 ? ST_OK : ST_INVALID_PARAMETER;
     }

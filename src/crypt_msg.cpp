@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <openssl/pem.h>
 #include <openssl/pkcs7.h>
+#include <openssl/rsa.h>
 #include <openssl/ts.h>
 #include <openssl/x509v3.h>
 #include <fcntl.h>
@@ -767,32 +768,62 @@ bool pe_signature(Bytes f, size_t *dir, uint32_t *off, uint32_t *len, std::vecto
 bool pe_image_hash_any(Bytes f, const EVP_MD *md, std::vector<unsigned char> &out, bool require_sig)
 {
     if (!md) return false;
-    size_t dir = 0, cks = 0; uint32_t off = 0, len = 0;
-    if (pe_signature(f, &dir, &off, &len, nullptr)) {
-        if (!pe_sec_dir_offset(f, nullptr, &cks, nullptr)) return false;
-        EVP_MD_CTX *c = EVP_MD_CTX_new();
-        if (!c) return false;
-        EVP_DigestInit_ex(c, md, NULL);
-        EVP_DigestUpdate(c, f.data(), cks);
-        EVP_DigestUpdate(c, f.data() + cks + 4, dir - (cks + 4));
-        EVP_DigestUpdate(c, f.data() + dir + 8, off - (dir + 8));
-        if (f.size() - (size_t)off > (size_t)len) EVP_DigestUpdate(c, f.data() + (size_t)off + len, f.size() - (size_t)off - len);
-        unsigned char h[EVP_MAX_MD_SIZE]; unsigned hl = 0;
-        EVP_DigestFinal_ex(c, h, &hl);
-        EVP_MD_CTX_free(c);
-        out.assign(h, h + hl);
-        return true;
+    size_t pe = 0, dir = 0, cks = 0; uint32_t off = 0, len = 0;
+    bool has_sig = pe_signature(f, &dir, &off, &len, nullptr);
+    if (has_sig) {
+        if (!pe_sec_dir_offset(f, &pe, &cks, nullptr)) return false;
+    } else {
+        if (require_sig || !pe_sec_dir_offset(f, &pe, &cks, &dir)) return false;
     }
-    if (require_sig || !pe_sec_dir_offset(f, nullptr, &cks, &dir)) return false;
+    size_t tail_end = has_sig ? (size_t)off : f.size();
+    if (tail_end < dir + 8) return false;
     EVP_MD_CTX *c = EVP_MD_CTX_new();
     if (!c) return false;
     EVP_DigestInit_ex(c, md, NULL);
     EVP_DigestUpdate(c, f.data(), cks);
     EVP_DigestUpdate(c, f.data() + cks + 4, dir - (cks + 4));
-    EVP_DigestUpdate(c, f.data() + dir + 8, f.size() - (dir + 8));
-    if (size_t rem = f.size() & 7) {
-        static const unsigned char pad[7] = {};
-        EVP_DigestUpdate(c, pad, 8 - rem);
+
+    /* Microsoft PE Authenticode spec: hash [dir+8, SizeOfHeaders), then non-empty sections
+     * sorted by ascending PointerToRawData, then trailing bytes [sumOfBytesHashed, tail_end).
+     * Fall back cleanly to linear [dir+8, tail_end) on absent/malformed section headers. */
+    struct PeSec { size_t ptr, sz; };
+    std::vector<PeSec> secs;
+    size_t hdr_sz = (size_t)rd32(f, pe + 24 + 60); /* OptionalHeader.SizeOfHeaders */
+    uint16_t nsecs = rd16(f, pe + 6);
+    uint16_t opt_sz = rd16(f, pe + 20);
+    size_t sec_off = pe + 24 + (size_t)opt_sz;
+    bool use_sections = nsecs > 0 && hdr_sz >= dir + 8 && hdr_sz <= tail_end &&
+                        sec_off <= tail_end && (size_t)nsecs * 40u <= tail_end - sec_off;
+    if (use_sections) {
+        secs.reserve(nsecs);
+        for (uint16_t i = 0; i < nsecs; i++) {
+            size_t e = sec_off + (size_t)i * 40u;
+            size_t rsz = (size_t)rd32(f, e + 16);
+            size_t rptr = (size_t)rd32(f, e + 20);
+            if (!rsz) continue;
+            if (rptr > tail_end || rsz > tail_end - rptr) { use_sections = false; break; }
+            secs.push_back({ rptr, rsz });
+        }
+    }
+    if (use_sections) {
+        std::stable_sort(secs.begin(), secs.end(), [](const PeSec &a, const PeSec &b) { return a.ptr < b.ptr; });
+        EVP_DigestUpdate(c, f.data() + dir + 8, hdr_sz - (dir + 8));
+        size_t hashed = hdr_sz;
+        for (const PeSec &s : secs) {
+            EVP_DigestUpdate(c, f.data() + s.ptr, s.sz);
+            hashed += s.sz;
+        }
+        if (tail_end > hashed) EVP_DigestUpdate(c, f.data() + hashed, tail_end - hashed);
+    } else {
+        EVP_DigestUpdate(c, f.data() + dir + 8, tail_end - (dir + 8));
+    }
+    if (!has_sig) {
+        if (size_t rem = f.size() & 7) {
+            static const unsigned char pad[7] = {};
+            EVP_DigestUpdate(c, pad, 8 - rem);
+        }
+    } else if (f.size() - (size_t)off > (size_t)len) {
+        EVP_DigestUpdate(c, f.data() + (size_t)off + len, f.size() - (size_t)off - len);
     }
     unsigned char h[EVP_MAX_MD_SIZE]; unsigned hl = 0;
     EVP_DigestFinal_ex(c, h, &hl);
@@ -1012,11 +1043,11 @@ bool indirect_digest(const std::vector<unsigned char> &der, const EVP_MD **md, s
     const unsigned char *di_end = q + l;
     X509_ALGOR *alg = d2i_X509_ALGOR(NULL, &q, di_end - q);
     if (!alg) return false;
-    const ASN1_OBJECT *obj; X509_ALGOR_get0(&obj, NULL, NULL, alg);
-    const EVP_MD *dmd = EVP_get_digestbyobj(obj);
+    const ASN1_OBJECT *obj = nullptr; X509_ALGOR_get0(&obj, NULL, NULL, alg);
+    const EVP_MD *dmd = obj ? EVP_get_digestbyobj(obj) : nullptr;
     X509_ALGOR_free(alg);
     ASN1_OCTET_STRING *os = d2i_ASN1_OCTET_STRING(NULL, &q, di_end - q);
-    if (!os || !dmd) { ASN1_OCTET_STRING_free(os); return false; }
+    if (!os || !dmd || !ASN1_STRING_get0_data(os)) { ASN1_OCTET_STRING_free(os); return false; }
     if (md) *md = dmd;
     dig.assign(ASN1_STRING_get0_data(os), ASN1_STRING_get0_data(os) + asn1_len(os));
     ASN1_OCTET_STRING_free(os);
@@ -1030,31 +1061,102 @@ bool indirect_digest_der(const std::vector<unsigned char> &der, const EVP_MD **m
 }
 } // namespace cr
 namespace {
+/* Verify a SignerInfo signature over DER-encoded authenticated attributes, supporting both
+ * PKCS#1 v1.5 / ECDSA / DSA and RSASSA-PSS (decoding RSA_PSS_PARAMS from digest_enc_alg). */
+bool verify_signer_sig(const PKCS7_SIGNER_INFO *si, X509 *signer, const EVP_MD *md, const unsigned char *abuf, int alen)
+{
+    if (!si || !signer || !md || !abuf || alen <= 0 || !si->enc_digest) return false;
+    const unsigned char *sig = ASN1_STRING_get0_data(si->enc_digest);
+    int siglen = asn1_len(si->enc_digest);
+    if (!sig || siglen <= 0) return false;
+    EVP_PKEY *pk = X509_get0_pubkey(signer);
+    if (!pk) return false;
+    EVP_MD_CTX *c = EVP_MD_CTX_new();
+    if (!c) return false;
+    bool ok = false;
+    if (si->digest_enc_alg && si->digest_enc_alg->algorithm &&
+        OBJ_obj2nid(si->digest_enc_alg->algorithm) == NID_rsassaPss) {
+        const EVP_MD *pss_md = EVP_sha1(), *mgf1_md = EVP_sha1();
+        int salt_len = 20;
+        bool pss_ok = true;
+        if (si->digest_enc_alg->parameter) {
+            if (si->digest_enc_alg->parameter->type != V_ASN1_SEQUENCE || !si->digest_enc_alg->parameter->value.sequence) {
+                pss_ok = false;
+            } else {
+                const unsigned char *pp = ASN1_STRING_get0_data(si->digest_enc_alg->parameter->value.sequence);
+                long pl = asn1_len(si->digest_enc_alg->parameter->value.sequence);
+                RSA_PSS_PARAMS *pss = pp && pl > 0 ? d2i_RSA_PSS_PARAMS(nullptr, &pp, pl) : nullptr;
+                if (!pss) {
+                    pss_ok = false;
+                } else {
+                    if (pss->hashAlgorithm)
+                        pss_md = pss->hashAlgorithm->algorithm ? EVP_get_digestbyobj(pss->hashAlgorithm->algorithm) : nullptr;
+                    if (pss->maskGenAlgorithm) {
+                        if (!pss->maskGenAlgorithm->algorithm || OBJ_obj2nid(pss->maskGenAlgorithm->algorithm) != NID_mgf1) {
+                            pss_ok = false;
+                        } else if (pss->maskGenAlgorithm->parameter) {
+                            if (pss->maskGenAlgorithm->parameter->type != V_ASN1_SEQUENCE || !pss->maskGenAlgorithm->parameter->value.sequence) {
+                                pss_ok = false;
+                            } else {
+                                const unsigned char *mp = ASN1_STRING_get0_data(pss->maskGenAlgorithm->parameter->value.sequence);
+                                long ml = asn1_len(pss->maskGenAlgorithm->parameter->value.sequence);
+                                X509_ALGOR *malg = mp && ml > 0 ? d2i_X509_ALGOR(nullptr, &mp, ml) : nullptr;
+                                mgf1_md = (malg && malg->algorithm) ? EVP_get_digestbyobj(malg->algorithm) : nullptr;
+                                X509_ALGOR_free(malg);
+                            }
+                        }
+                    }
+                    if (pss->saltLength) {
+                        long sl = ASN1_INTEGER_get(pss->saltLength);
+                        if (sl < 0 || sl > 1024) pss_ok = false;
+                        else salt_len = (int)sl;
+                    }
+                    if (pss->trailerField && ASN1_INTEGER_get(pss->trailerField) != 1) pss_ok = false;
+                    RSA_PSS_PARAMS_free(pss);
+                }
+            }
+        }
+        EVP_PKEY_CTX *pctx = nullptr;
+        if (pss_ok && pss_md && mgf1_md &&
+            EVP_DigestVerifyInit(c, &pctx, pss_md, NULL, pk) == 1 && pctx &&
+            EVP_PKEY_CTX_set_rsa_padding(pctx, RSA_PKCS1_PSS_PADDING) > 0 &&
+            EVP_PKEY_CTX_set_rsa_mgf1_md(pctx, mgf1_md) > 0 &&
+            EVP_PKEY_CTX_set_rsa_pss_saltlen(pctx, salt_len) > 0) {
+            ok = EVP_DigestVerify(c, sig, (size_t)siglen, abuf, (size_t)alen) == 1;
+        }
+    } else {
+        ok = EVP_DigestVerifyInit(c, NULL, md, NULL, pk) == 1 &&
+             EVP_DigestVerify(c, sig, (size_t)siglen, abuf, (size_t)alen) == 1;
+    }
+    EVP_MD_CTX_free(c);
+    return ok;
+}
 /* the signer's checks: messageDigest over the content's value bytes, signature over the attributes */
 LONG verify_signer(PKCS7 *p7, const std::vector<unsigned char> &content, bool whole, X509 **signer_out)
 {
-    if (!p7 || !p7->d.sign) return (LONG)0x800B0100;
+    if (!p7 || !PKCS7_type_is_signed(p7) || !p7->d.sign) return (LONG)0x800B0100;
     STACK_OF(PKCS7_SIGNER_INFO) *sis = PKCS7_get_signer_info(p7);
     if (!sis || sk_PKCS7_SIGNER_INFO_num(sis) < 1) return (LONG)0x800B0100;   /* TRUST_E_NOSIGNATURE */
     PKCS7_SIGNER_INFO *si = sk_PKCS7_SIGNER_INFO_value(sis, 0);
+    if (!si || !si->issuer_and_serial || !si->issuer_and_serial->issuer || !si->issuer_and_serial->serial)
+        return (LONG)0x800B0100;
     X509 *signer = X509_find_by_issuer_and_serial(p7->d.sign->cert, si->issuer_and_serial->issuer, si->issuer_and_serial->serial);
     if (!signer) return (LONG)0x800B0100;
     if (signer_out) *signer_out = signer;
-    const EVP_MD *md = EVP_get_digestbyobj(si->digest_alg->algorithm);
-    if (!md) return (LONG)0x80096010;
+    const EVP_MD *md = (si->digest_alg && si->digest_alg->algorithm) ? EVP_get_digestbyobj(si->digest_alg->algorithm) : nullptr;
+    if (!md || !si->auth_attr || !si->enc_digest) return (LONG)0x80096010;
     /* the content's value: without the outer tag and length */
     const unsigned char *p = content.data(); long l = (long)content.size(); int tag, cls;
-    if (!whole && ASN1_get_object(&p, &l, &tag, &cls, (long)content.size()) & 0x80) return (LONG)0x80096010;
+    if (!whole && (ASN1_get_object(&p, &l, &tag, &cls, (long)content.size()) & 0x80)) return (LONG)0x80096010;
+    if (l < 0 || p < content.data() || (size_t)(p - content.data()) + (size_t)l > content.size()) return (LONG)0x80096010;
     unsigned char h[EVP_MAX_MD_SIZE]; unsigned hl = 0;
-    EVP_Digest(p, (size_t)l, h, &hl, md, NULL);
+    if (EVP_Digest(p, (size_t)l, h, &hl, md, NULL) != 1) return (LONG)0x80096010;
     const ASN1_OCTET_STRING *want = PKCS7_digest_from_attributes(si->auth_attr);
-    if (!want || (unsigned)asn1_len(want) != hl || memcmp(ASN1_STRING_get0_data(want), h, hl)) return (LONG)0x80096010;   /* TRUST_E_BAD_DIGEST */
+    if (!want || !ASN1_STRING_get0_data(want) || (unsigned)asn1_len(want) != hl || memcmp(ASN1_STRING_get0_data(want), h, hl))
+        return (LONG)0x80096010;   /* TRUST_E_BAD_DIGEST */
     unsigned char *abuf = NULL;
     int alen = ASN1_item_i2d((ASN1_VALUE *)si->auth_attr, &abuf, ASN1_ITEM_rptr(PKCS7_ATTR_VERIFY));
-    EVP_MD_CTX *c = EVP_MD_CTX_new();
-    int ok = c && alen > 0 && EVP_DigestVerifyInit(c, NULL, md, NULL, X509_get0_pubkey(signer)) == 1 &&
-             EVP_DigestVerify(c, ASN1_STRING_get0_data(si->enc_digest), (size_t)asn1_len(si->enc_digest), abuf, (size_t)alen) == 1;
-    EVP_MD_CTX_free(c);
+    bool ok = verify_signer_sig(si, signer, md, abuf, alen);
     OPENSSL_free(abuf);
     return ok ? 0 : (LONG)0x80096010;
 }
@@ -1173,7 +1275,7 @@ LONG chain_check(void *store, const CERT_CONTEXT *signer, const char *usage, uin
     typedef void (WINAPI *free_t)(const void *);
     const char *oids[] = { usage };
     struct { DWORD cbSize; struct { DWORD dwType; USAGE Usage; } RequestedUsage; } para; memset(&para, 0, sizeof para); para.cbSize = sizeof para;
-    para.RequestedUsage.Usage.cUsageIdentifier = 1; para.RequestedUsage.Usage.rgpszUsageIdentifier = (char **)oids;
+    if (usage) { para.RequestedUsage.Usage.cUsageIdentifier = 1; para.RequestedUsage.Usage.rgpszUsageIdentifier = (char **)oids; }
     FT t; memcpy(&t, &ts, sizeof t);
     if (ts) flags |= 0x200 /* CERT_CHAIN_TIMESTAMP_TIME */;
     const void *chain = nullptr;
@@ -1244,18 +1346,16 @@ LONG chain_verdict(X509 *signer, STACK_OF(X509) *certs, STACK_OF(X509_CRL) *crls
  * against the hash of `data` */
 bool signer_attrs_ok(PKCS7_SIGNER_INFO *si, X509 *x, const unsigned char *data, size_t n)
 {
+    if (!si || !x || !si->digest_alg || !si->digest_alg->algorithm || !si->auth_attr || !si->enc_digest) return false;
     const EVP_MD *md = EVP_get_digestbyobj(si->digest_alg->algorithm);
-    if (!md || !x || !si->auth_attr) return false;
+    if (!md) return false;
     unsigned char h[EVP_MAX_MD_SIZE]; unsigned hl = 0;
-    EVP_Digest(data, n, h, &hl, md, NULL);
+    if (EVP_Digest(data, n, h, &hl, md, NULL) != 1) return false;
     const ASN1_OCTET_STRING *want = PKCS7_digest_from_attributes(si->auth_attr);
-    if (!want || (unsigned)asn1_len(want) != hl || memcmp(ASN1_STRING_get0_data(want), h, hl)) return false;
+    if (!want || !ASN1_STRING_get0_data(want) || (unsigned)asn1_len(want) != hl || memcmp(ASN1_STRING_get0_data(want), h, hl)) return false;
     unsigned char *abuf = NULL;
     int alen = ASN1_item_i2d((ASN1_VALUE *)si->auth_attr, &abuf, ASN1_ITEM_rptr(PKCS7_ATTR_VERIFY));
-    EVP_MD_CTX *c = EVP_MD_CTX_new();
-    bool ok = alen > 0 && EVP_DigestVerifyInit(c, NULL, md, NULL, X509_get0_pubkey(x)) == 1 &&
-              EVP_DigestVerify(c, ASN1_STRING_get0_data(si->enc_digest), (size_t)asn1_len(si->enc_digest), abuf, (size_t)alen) == 1;
-    EVP_MD_CTX_free(c);
+    bool ok = verify_signer_sig(si, x, md, abuf, alen);
     OPENSSL_free(abuf);
     return ok;
 }
@@ -1284,30 +1384,39 @@ uint64_t asn1_time_ft(const ASN1_TIME *t)
  * either signed correctly by a certificate whose chain is trusted for time stamping */
 uint64_t timestamp_ft(PKCS7 *p7, DWORD flags)
 {
-    if (!p7 || !p7->d.sign) return 0;
+    if (!p7 || !PKCS7_type_is_signed(p7) || !p7->d.sign) return 0;
     STACK_OF(PKCS7_SIGNER_INFO) *sis = PKCS7_get_signer_info(p7);
     if (!sis || sk_PKCS7_SIGNER_INFO_num(sis) < 1) return 0;
     PKCS7_SIGNER_INFO *si = sk_PKCS7_SIGNER_INFO_value(sis, 0);
-    const unsigned char *sv = ASN1_STRING_get0_data(si->enc_digest); size_t sn = (size_t)asn1_len(si->enc_digest);
+    if (!si || !si->enc_digest) return 0;
+    const unsigned char *sv = ASN1_STRING_get0_data(si->enc_digest); int sn_i = asn1_len(si->enc_digest);
+    if (!sv || sn_i <= 0) return 0;
+    size_t sn = (size_t)sn_i;
     for (int i = 0; si->unauth_attr && i < sk_X509_ATTRIBUTE_num(si->unauth_attr); i++) {
         X509_ATTRIBUTE *a = sk_X509_ATTRIBUTE_value(si->unauth_attr, i);
-        char o[64]; OBJ_obj2txt(o, sizeof o, X509_ATTRIBUTE_get0_object(a), 1);
+        if (!a) continue;
+        const ASN1_OBJECT *aobj = X509_ATTRIBUTE_get0_object(a);
+        if (!aobj) continue;
+        char o[64]; OBJ_obj2txt(o, sizeof o, aobj, 1);
         const ASN1_TYPE *v = X509_ATTRIBUTE_get0_type(a, 0);
-        if (!v || v->type != V_ASN1_SEQUENCE) continue;
+        if (!v || v->type != V_ASN1_SEQUENCE || !v->value.sequence) continue;
         const unsigned char *p = ASN1_STRING_get0_data(v->value.sequence); long n = asn1_len(v->value.sequence);
+        if (!p || n <= 0) continue;
         uint64_t ft = 0;
         if (!strcmp(o, "1.3.6.1.4.1.311.3.3.1")) {
             std::vector<unsigned char> tst;
             PKCS7 *t = d2i_PKCS7(NULL, &p, n);
             bool whole = true; X509 *tsa = nullptr;
-            if (t && PKCS7_type_is_signed(t) && signed_content(t, tst, &whole) && whole && !verify_signer(t, tst, true, &tsa)) {
+            if (t && PKCS7_type_is_signed(t) && t->d.sign && signed_content(t, tst, &whole) && whole && !verify_signer(t, tst, true, &tsa)) {
                 const unsigned char *q = tst.data();
                 if (TS_TST_INFO *ti = d2i_TS_TST_INFO(NULL, &q, (long)tst.size())) {
                     TS_MSG_IMPRINT *mi = TS_TST_INFO_get_msg_imprint(ti);
-                    const EVP_MD *md = EVP_get_digestbyobj(TS_MSG_IMPRINT_get_algo(mi)->algorithm);
-                    ASN1_OCTET_STRING *want = TS_MSG_IMPRINT_get_msg(mi);
+                    X509_ALGOR *malg = mi ? TS_MSG_IMPRINT_get_algo(mi) : nullptr;
+                    const EVP_MD *md = (malg && malg->algorithm) ? EVP_get_digestbyobj(malg->algorithm) : nullptr;
+                    ASN1_OCTET_STRING *want = mi ? TS_MSG_IMPRINT_get_msg(mi) : nullptr;
                     unsigned char h[EVP_MAX_MD_SIZE]; unsigned hl = 0;
-                    if (md && EVP_Digest(sv, sn, h, &hl, md, NULL) && (unsigned)asn1_len(want) == hl && !memcmp(ASN1_STRING_get0_data(want), h, hl))
+                    if (md && want && ASN1_STRING_get0_data(want) && EVP_Digest(sv, sn, h, &hl, md, NULL) &&
+                        (unsigned)asn1_len(want) == hl && !memcmp(ASN1_STRING_get0_data(want), h, hl))
                         ft = asn1_time_ft(TS_TST_INFO_get_time(ti));
                     TS_TST_INFO_free(ti);
                 }
@@ -1316,7 +1425,9 @@ uint64_t timestamp_ft(PKCS7 *p7, DWORD flags)
             PKCS7_free(t);
         } else if (!strcmp(o, "1.2.840.113549.1.9.6")) {
             PKCS7_SIGNER_INFO *cs = d2i_PKCS7_SIGNER_INFO(NULL, &p, n);
-            X509 *x = cs ? X509_find_by_issuer_and_serial(p7->d.sign->cert, cs->issuer_and_serial->issuer, cs->issuer_and_serial->serial) : nullptr;
+            X509 *x = (cs && cs->issuer_and_serial && cs->issuer_and_serial->issuer && cs->issuer_and_serial->serial)
+                ? X509_find_by_issuer_and_serial(p7->d.sign->cert, cs->issuer_and_serial->issuer, cs->issuer_and_serial->serial)
+                : nullptr;
             if (x && tsa_eku_ok(x) && signer_attrs_ok(cs, x, sv, sn)) {
                 const ASN1_TYPE *st = PKCS7_get_signed_attribute(cs, NID_pkcs9_signingTime);
                 if (st && (st->type == V_ASN1_UTCTIME || st->type == V_ASN1_GENERALIZEDTIME)) ft = asn1_time_ft(st->value.utctime);
@@ -1389,15 +1500,19 @@ void extract_nested_sigs(const std::vector<unsigned char> &primary_sig, std::vec
             PKCS7_SIGNER_INFO *si = sk_PKCS7_SIGNER_INFO_value(sis, 0);
             for (int i = 0; si && si->unauth_attr && i < sk_X509_ATTRIBUTE_num(si->unauth_attr); i++) {
                 X509_ATTRIBUTE *a = sk_X509_ATTRIBUTE_value(si->unauth_attr, i);
+                if (!a) continue;
+                const ASN1_OBJECT *aobj = X509_ATTRIBUTE_get0_object(a);
+                if (!aobj) continue;
                 char o[64];
-                OBJ_obj2txt(o, sizeof o, X509_ATTRIBUTE_get0_object(a), 1);
+                OBJ_obj2txt(o, sizeof o, aobj, 1);
                 if (strcmp(o, "1.3.6.1.4.1.311.2.4.1")) continue;
                 int nval = X509_ATTRIBUTE_count(a);
                 for (int j = 0; j < nval && out.size() < 64; j++) {
                     const ASN1_TYPE *v = X509_ATTRIBUTE_get0_type(a, j);
-                    if (!v || v->type != V_ASN1_SEQUENCE) continue;
+                    if (!v || v->type != V_ASN1_SEQUENCE || !v->value.sequence) continue;
                     const unsigned char *p = ASN1_STRING_get0_data(v->value.sequence);
                     long n = asn1_len(v->value.sequence);
+                    if (!p || n <= 0) continue;
                     if (p && n > 0) {
                         if (p7msg *nm = msg_from_der(p, (size_t)n)) {
                             PKCS7_free(nm->p7);
@@ -1516,10 +1631,13 @@ LONG tt_authenticode_check_file(const char *unix_path, const unsigned char *cons
     std::vector<unsigned char> sig;
     file_signature(f, &sig);
     p7msg *m = msg_from_der(sig.data(), sig.size());
-    if (!m) return (LONG)0x8009200D;   /* CRYPT_E_BAD_MSG */
+    if (!m || !m->p7 || !PKCS7_type_is_signed(m->p7) || !m->p7->d.sign) { if (m) { PKCS7_free(m->p7); delete m; } return (LONG)0x8009200D; }
     STACK_OF(PKCS7_SIGNER_INFO) *sis = PKCS7_get_signer_info(m->p7);
-    PKCS7_SIGNER_INFO *si = sk_PKCS7_SIGNER_INFO_value(sis, 0);
-    X509 *signer = X509_find_by_issuer_and_serial(m->p7->d.sign->cert, si->issuer_and_serial->issuer, si->issuer_and_serial->serial);
+    PKCS7_SIGNER_INFO *si = (sis && sk_PKCS7_SIGNER_INFO_num(sis) >= 1) ? sk_PKCS7_SIGNER_INFO_value(sis, 0) : nullptr;
+    X509 *signer = (si && si->issuer_and_serial && si->issuer_and_serial->issuer && si->issuer_and_serial->serial)
+        ? X509_find_by_issuer_and_serial(m->p7->d.sign->cert, si->issuer_and_serial->issuer, si->issuer_and_serial->serial)
+        : nullptr;
+    if (!signer) { PKCS7_free(m->p7); delete m; return (LONG)0x800B0100; }
     X509_STORE *trust = X509_STORE_new();
     for (int i = 0; i < nroots; i++) {
         const unsigned char *p = roots[i];
@@ -1981,6 +2099,113 @@ wvt_state *wvt_make(HWND hwnd, Bytes f, void *data, const GUID *action,
     if (!f.empty()) file_signature(f, &sig);
     return wvt_make_from_sig(hwnd, sig, data, action, 1, verified_signer_der);
 }
+/* Build provider data directly from a CERT_CONTEXT (WTD_CHOICE_CERT). Takes ownership of extra_store if non-null. */
+wvt_state *wvt_make_from_cert(HWND hwnd, const CERT_CONTEXT *cert, void *extra_store, void *data,
+                              const GUID *action, uint64_t ts, DWORD cf)
+{
+    wvt_state *s = new wvt_state();
+    memset(&s->pd, 0, sizeof s->pd);
+    s->pd.cbStruct = (DWORD)(sizeof(PROV_DATA) + 2 * sizeof(void *));
+    s->pd.pWintrustData = data;
+    s->pd.hWndParent = hwnd;
+    s->pd.dwEncoding = 0x10001;
+    if (action && tt_mem_readable(action, sizeof s->action)) memcpy(&s->action, action, sizeof s->action);
+    s->pd.pgActionID = &s->action;
+    s->pd.cdwTrustStepErrors = 38; s->pd.padwTrustStepErrors = s->steps;
+    s->pd.dwSubjectChoice = 5 /* WTD_CHOICE_CERT */;
+    s->pd.sftSystemTime = ft_of(now_ft());
+    if (extra_store) {
+        void **stores = (void **)calloc(1, sizeof(void *));
+        if (stores) {
+            stores[0] = extra_store;
+            s->pd.chStores = 1;
+            s->pd.pahStores = stores;
+        } else {
+            store_close(extra_store);
+            extra_store = nullptr;
+        }
+    }
+    if (cert) {
+        PROV_SGNR *sgnr = (PROV_SGNR *)calloc(1, sizeof(PROV_SGNR));
+        if (sgnr) {
+            sgnr->cbStruct = sizeof *sgnr;
+            sgnr->sftVerifyAsOf = ts ? ft_of(ts) : s->pd.sftSystemTime;
+            typedef BOOL (WINAPI *chain_t)(void *, const CERT_CONTEXT *, const FT *, void *, const void *, DWORD, void *, const void **);
+            struct { DWORD cbSize; struct { DWORD dwType; USAGE Usage; } RequestedUsage; } para; memset(&para, 0, sizeof para); para.cbSize = sizeof para;
+            FT ft = ft_of(ts);
+            DWORD cflags = cf | (ts ? 0x200u /* CERT_CHAIN_TIMESTAMP_TIME */ : 0u);
+            const void *chain = nullptr;
+            auto get_chain = (chain_t)tt_builtin_lookup("crypt32", "CertGetCertificateChain");
+            if (get_chain && get_chain(nullptr, cert, ts ? &ft : nullptr, extra_store, &para, cflags, nullptr, &chain) && chain) {
+                s->chain = chain; sgnr->pChainContext = chain;
+                struct TS { DWORD e, i; };
+                struct EL { DWORD cbSize; const CERT_CONTEXT *c; TS ts; };
+                struct SC { DWORD cbSize; TS ts; DWORD n; EL **el; };
+                struct CC { DWORD cbSize; TS ts; DWORD n; SC **sc; };
+                const CC *cc = (const CC *)chain;
+                DWORD ncerts = cc->n ? cc->sc[0]->n : 0;
+                if (ncerts) {
+                    PROV_CERT *certs = (PROV_CERT *)calloc(ncerts, sizeof(PROV_CERT));
+                    if (certs) {
+                        typedef const CERT_CONTEXT *(WINAPI *dup_t)(const CERT_CONTEXT *);
+                        auto pdup = (dup_t)tt_builtin_lookup("crypt32", "CertDuplicateCertificateContext");
+                        for (DWORD i = 0; i < ncerts; i++) {
+                            const EL *el = cc->sc[0]->el[i];
+                            certs[i].cbStruct = sizeof certs[i];
+                            certs[i].pCert = pdup(el->c);
+                            certs[i].fSelfSigned = (el->ts.i & 0x8) != 0;
+                            certs[i].fTrustedRoot = certs[i].fSelfSigned && !(el->ts.e & 0x20);
+                            certs[i].fCommercial = TRUE;
+                            certs[i].dwConfidence = 0x30000000 | ((el->ts.e & 0x8) ? 0 : 0x10000000);
+                            certs[i].dwError = (el->ts.e & 0x1) ? 0x800B0101 : 0;
+                            certs[i].pChainElement = (void *)el;
+                        }
+                        sgnr->csCertChain = ncerts;
+                        sgnr->pasCertChain = certs;
+                    }
+                }
+            }
+            s->pd.csSigners = 1;
+            s->pd.pasSigners = sgnr;
+        }
+    }
+    tt::ScopedLock lk(wvt_lock);
+    if (!wvt_states) wvt_states = new std::vector<wvt_state *>();
+    wvt_states->push_back(s);
+    return s;
+}
+struct WINTRUST_CERT_INFO_ {
+    DWORD cbStruct;
+    const WCHAR *pcwszDisplayName;
+    const CERT_CONTEXT *psCertContext;
+    DWORD chStores;
+    void *const *pahStores;
+    DWORD dwFlags;
+    const FT *psftVerifyAsOf;
+};
+static_assert(sizeof(WINTRUST_CERT_INFO_) == (TT_64 ? 56 : 28), "WINTRUST_CERT_INFO ABI");
+void copy_store_into(void *dst, void *src)
+{
+    if (!dst || !src) return;
+    typedef const CERT_CONTEXT *(WINAPI *ecert_t)(void *, const CERT_CONTEXT *);
+    typedef BOOL (WINAPI *acert_t)(void *, DWORD, const BYTE *, DWORD, DWORD, const CERT_CONTEXT **);
+    typedef const CRL_CONTEXT *(WINAPI *ecrl_t)(void *, const CRL_CONTEXT *);
+    typedef BOOL (WINAPI *acrl_t)(void *, DWORD, const BYTE *, DWORD, DWORD, const CRL_CONTEXT **);
+    auto ecert = (ecert_t)tt_builtin_lookup("crypt32", "CertEnumCertificatesInStore");
+    auto acert = (acert_t)tt_builtin_lookup("crypt32", "CertAddEncodedCertificateToStore");
+    auto ecrl = (ecrl_t)tt_builtin_lookup("crypt32", "CertEnumCRLsInStore");
+    auto acrl = (acrl_t)tt_builtin_lookup("crypt32", "CertAddEncodedCRLToStore");
+    if (ecert && acert) {
+        const CERT_CONTEXT *c = nullptr;
+        while ((c = ecert(src, c)) != nullptr)
+            acert(dst, 1 /* X509_ASN_ENCODING */, c->pbCertEncoded, c->cbCertEncoded, 4 /* CERT_STORE_ADD_ALWAYS */, nullptr);
+    }
+    if (ecrl && acrl) {
+        const CRL_CONTEXT *r = nullptr;
+        while ((r = ecrl(src, r)) != nullptr)
+            acrl(dst, 1 /* X509_ASN_ENCODING */, r->pbCrlEncoded, r->cbCrlEncoded, 4 /* CERT_STORE_ADD_ALWAYS */, nullptr);
+    }
+}
 }
 static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data);
 /* TITANIA_DEBUG=1: every WinVerifyTrust call with its subject, action and answer (a protector that checks its own
@@ -2122,10 +2347,60 @@ static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
         }
         return finish(r, cat, true, &verified_signer_der);
     }
+    if (d->dwUnionChoice == 5 /* WTD_CHOICE_CERT */ && d->pChoice) {
+        WINTRUST_CERT_INFO_ *ci = (WINTRUST_CERT_INFO_ *)d->pChoice;
+        constexpr size_t MIN_CERT_INFO = offsetof(WINTRUST_CERT_INFO_, psCertContext) + sizeof(const CERT_CONTEXT *);
+        if (!tt_mem_readable(ci, sizeof(DWORD)) || ci->cbStruct < MIN_CERT_INFO ||
+            !tt_mem_readable(ci, std::min<size_t>(ci->cbStruct, sizeof *ci)))
+            return finish((LONG)0x80070057, kEmptyBytes, false, nullptr);
+        if (!ci->psCertContext || !tt_mem_readable(ci->psCertContext, sizeof(CERT_CONTEXT)) ||
+            !ci->psCertContext->pbCertEncoded || !ci->psCertContext->cbCertEncoded ||
+            !tt_mem_readable(ci->psCertContext->pbCertEncoded, ci->psCertContext->cbCertEncoded))
+            return finish((LONG)0x80070057, kEmptyBytes, false, nullptr);
+        void *extra_store = store_new_memory();
+        if (extra_store && ci->psCertContext->hCertStore)
+            copy_store_into(extra_store, ci->psCertContext->hCertStore);
+        if (ci->cbStruct >= offsetof(WINTRUST_CERT_INFO_, pahStores) + sizeof(void *) && ci->chStores) {
+            if (ci->chStores > 64 || !ci->pahStores ||
+                !tt_mem_readable(ci->pahStores, (size_t)ci->chStores * sizeof(void *))) {
+                if (extra_store) store_close(extra_store);
+                return finish((LONG)0x80070057, kEmptyBytes, false, nullptr);
+            }
+            for (DWORD i = 0; extra_store && i < ci->chStores; i++)
+                if (ci->pahStores[i]) copy_store_into(extra_store, ci->pahStores[i]);
+        }
+        uint64_t ts = 0;
+        if (ci->cbStruct >= sizeof(WINTRUST_CERT_INFO_) && ci->psftVerifyAsOf) {
+            if (!tt_mem_readable(ci->psftVerifyAsOf, sizeof(FT))) {
+                if (extra_store) store_close(extra_store);
+                return finish((LONG)0x80070057, kEmptyBytes, false, nullptr);
+            }
+            memcpy(&ts, ci->psftVerifyAsOf, sizeof ts);
+        }
+        static const GUID kGenericVerifyV2 = { 0x00AAC56Bu, 0xCD44u, 0x11D0u, { 0x8C, 0xC2, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE } };
+        static const GUID kDriverVerify = { 0xF750E6C3u, 0x38EEu, 0x11D1u, { 0x85, 0xE5, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE } };
+        const char *usage = nullptr;
+        if (action && tt_mem_readable(action, sizeof *action) &&
+            (!memcmp(action, &kGenericVerifyV2, sizeof *action) || !memcmp(action, &kDriverVerify, sizeof *action)))
+            usage = "1.3.6.1.5.5.7.3.3";
+        DWORD cf = ((d->dwProvFlags & 0x1000) ? 0x4u : 0u) |
+                   (d->fdwRevocationChecks == 1 /* WTD_REVOKE_WHOLECHAIN */ ? 0x40000000u : 0u);
+        LONG r = chain_check(extra_store, ci->psCertContext, usage, ts, cf);
+        if (d->dwStateAction == 1 /* WTD_STATEACTION_VERIFY */ &&
+            tt_mem_writable(&d->hWVTStateData, sizeof(d->hWVTStateData))) {
+            wvt_state *s = wvt_make_from_cert(hwnd, ci->psCertContext, extra_store, d, action, ts, cf);
+            extra_store = nullptr;   /* ownership transferred to wvt_state */
+            s->pd.dwFinalError = (DWORD)r;
+            d->hWVTStateData = s;
+        }
+        if (extra_store) store_close(extra_store);
+        tt_set_last_error((DWORD)r);
+        return r;
+    }
     if (d->dwUnionChoice < 1 || d->dwUnionChoice > 5)
         return finish(ERROR_INVALID_PARAMETER, kEmptyBytes, false, nullptr);
     if (d->dwUnionChoice != 1 /* WTD_CHOICE_FILE */ || !d->pChoice)
-        return finish((LONG)0x800B0100, kEmptyBytes, false, nullptr);   /* blobs, certs: not here */
+        return finish((LONG)0x800B0100, kEmptyBytes, false, nullptr);   /* blobs: not here */
     WINTRUST_FILE_INFO_ *fi = (WINTRUST_FILE_INFO_ *)d->pChoice;
     if (!tt_mem_readable(fi, offsetof(WINTRUST_FILE_INFO_, pgKnownSubject)))
         return finish((LONG)0x80070057, kEmptyBytes, false, nullptr);

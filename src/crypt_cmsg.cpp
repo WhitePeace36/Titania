@@ -143,9 +143,20 @@ bool pkey_sign(EVP_PKEY *k, const EVP_MD *md, const bytes &digest, bytes &sig)
 bool pkey_verify(EVP_PKEY *k, const EVP_MD *md, const bytes &digest, const bytes &sig)
 {
     EVP_PKEY_CTX *c = EVP_PKEY_CTX_new(k, NULL);
-    bool ok = c && EVP_PKEY_verify_init(c) == 1 && (EVP_PKEY_get_base_id(k) != EVP_PKEY_RSA || EVP_PKEY_CTX_set_rsa_padding(c, RSA_PKCS1_PADDING) == 1) &&
+    bool is_rsa = EVP_PKEY_get_base_id(k) == EVP_PKEY_RSA;
+    bool ok = c && EVP_PKEY_verify_init(c) == 1 && (!is_rsa || EVP_PKEY_CTX_set_rsa_padding(c, RSA_PKCS1_PADDING) == 1) &&
               EVP_PKEY_CTX_set_signature_md(c, md) == 1 && EVP_PKEY_verify(c, sig.data(), sig.size(), digest.data(), digest.size()) == 1;
     EVP_PKEY_CTX_free(c);
+    if (!ok && is_rsa) {
+        EVP_PKEY_CTX *pc = EVP_PKEY_CTX_new(k, NULL);
+        ok = pc && EVP_PKEY_verify_init(pc) == 1 &&
+             EVP_PKEY_CTX_set_rsa_padding(pc, RSA_PKCS1_PSS_PADDING) > 0 &&
+             EVP_PKEY_CTX_set_signature_md(pc, md) > 0 &&
+             EVP_PKEY_CTX_set_rsa_mgf1_md(pc, md) > 0 &&
+             EVP_PKEY_CTX_set_rsa_pss_saltlen(pc, RSA_PSS_SALTLEN_AUTO) > 0 &&
+             EVP_PKEY_verify(pc, sig.data(), sig.size(), digest.data(), digest.size()) == 1;
+        EVP_PKEY_CTX_free(pc);
+    }
     return ok;
 }
 /* ---- content encryption ---- */

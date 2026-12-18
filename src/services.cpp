@@ -1579,6 +1579,10 @@ static BOOL start_service(HANDLE h, const std::vector<std::string> &args)
     svc_handle s; view v;
     if (!service_of(h, s) || !view_of(s, v)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!service_has(s, 0x10 /* SERVICE_START */)) return FALSE;
+    if (s.builtin < 0) {
+        tt::ScopedLock lk(g_svc_lock);
+        if (g_marked_delete.count(lower(s.name))) { tt_set_last_error(ERROR_SERVICE_MARKED_FOR_DELETE); return FALSE; }
+    }
     if (s.builtin >= 0 && builtins[s.builtin].host) {   /* it really starts (Low: StartService("Schedule") only marked it) */
         if (host_running(s.builtin)) { tt_set_last_error(ERROR_SERVICE_ALREADY_RUNNING); return FALSE; }
         if (tt_service_demand_start(builtins[s.builtin].name, args, sched_running, true)) return TRUE;
@@ -1681,13 +1685,21 @@ DWORD control_right(DWORD code)
     if (code >= 128 && code <= 255) return 0x100;
     return 0;
 }
-static BOOL control(HANDLE h, DWORD code, DWORD *out, bool *filled = nullptr)
+static BOOL control(HANDLE h, DWORD code, DWORD *out, bool *filled = nullptr, bool with_pid = false)
 {
+    svc_handle s; view v;
     auto emit = [&](const status &st) {
-        if (out) fill_status(st, out);
+        if (out) {
+            fill_status(st, out);
+            if (with_pid) {
+                view tmp = v;
+                tmp.st = st;
+                out[7] = status_pid(tmp);
+                out[8] = 0;
+            }
+        }
         if (filled) *filled = true;
     };
-    svc_handle s; view v;
     if (!service_of(h, s) || !view_of(s, v)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     DWORD need = control_right(code);
     if (!need) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -1739,13 +1751,13 @@ static WINAPI BOOL tt_ControlService(HANDLE h, DWORD code, DWORD *st)
 static WINAPI BOOL tt_ControlServiceExW(HANDLE h, DWORD code, DWORD level, void *params)
 {
     if (level != 1) { tt_set_last_error(ERROR_INVALID_LEVEL_); return FALSE; }
-    if (!params || !tt_mem_writable(params, 2 * sizeof(void *) + 7 * sizeof(DWORD))) {
+    if (!params || !tt_mem_writable(params, 2 * sizeof(void *) + 9 * sizeof(DWORD))) {
         tt_set_last_error(ERROR_INVALID_ADDRESS_);
         return FALSE;
     }
-    DWORD st[7] = {};
+    DWORD st[9] = {};
     bool filled = false;
-    BOOL r = control(h, code, st, &filled);
+    BOOL r = control(h, code, st, &filled, true);
     if (filled) memcpy((BYTE *)params + 2 * sizeof(void *), st, sizeof st);   /* SERVICE_CONTROL_STATUS_REASON_PARAMS: ..., ServiceStatus (process form) */
     return r;
 }

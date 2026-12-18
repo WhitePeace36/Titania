@@ -720,6 +720,7 @@ BOOL calc_hash(const EVP_MD *md, HANDLE file, DWORD *len, BYTE *out, DWORD flags
     /* a cabinet without the signature reserve has no Authenticode digest: ERROR_BAD_FORMAT (Win11 26100) */
     if (is_cab_file(f) && !cab_image_hash(f, md, h)) return fail(11 /* ERROR_BAD_FORMAT */);
     if (h.empty()) h = file_hash_auth(f, md);
+    if (h.size() != need) return fail(ERROR_NOT_ENOUGH_MEMORY);
     memcpy(out, h.data(), need);
     *len = need;
     tt_set_last_error(0);
@@ -2322,7 +2323,7 @@ static WINAPI BOOL tt_CryptCATAdminPauseServiceForBackup(DWORD dwFlags, BOOL fRe
 }
 static WINAPI BOOL tt_CryptCATAdminAcquireContext(void **out, const GUID_ *subsystem, DWORD flags)
 {
-    if (!out || !tt_mem_readable(out, sizeof *out)) return fail(ERROR_INVALID_PARAMETER);
+    if (!out || !tt_mem_writable(out, sizeof *out)) return fail(ERROR_INVALID_PARAMETER);
     if (flags) return fail(ERROR_INVALID_PARAMETER);
     cat_admin *c = new (std::nothrow) cat_admin();
     if (!c) return fail(ERROR_NOT_ENOUGH_MEMORY);
@@ -2342,7 +2343,7 @@ static WINAPI BOOL tt_CryptCATAdminAcquireContext(void **out, const GUID_ *subsy
 static WINAPI BOOL tt_CryptCATAdminAcquireContext2(void **out, const GUID_ *subsystem, const WCHAR *alg, const void *policy, DWORD flags)
 {
     (void)policy;
-    if (!out || !tt_mem_readable(out, sizeof *out)) return fail(ERROR_INVALID_PARAMETER);
+    if (!out || !tt_mem_writable(out, sizeof *out)) return fail(ERROR_INVALID_PARAMETER);
     if (flags) return fail(ERROR_INVALID_PARAMETER);
     const EVP_MD *md = EVP_sha1();
     if (alg) {

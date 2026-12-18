@@ -312,10 +312,25 @@ static void WINAPI consumer_rec_cb(PEVENT_RECORD rec)
         memcpy(&rec_bin_val, rec->UserData, sizeof(ULONG));
     }
 }
+static HANDLE g_rt_stop_ev;
+typedef struct {
+    ULONG (WINAPI *stop_fn)(TRACEHANDLE, LPCWSTR, PEVENT_TRACE_PROPERTIES);
+    TRACEHANDLE sh;
+    EVENT_TRACE_PROPERTIES *props;
+    ULONG rc;
+} rt_stop_arg;
+static DWORD WINAPI rt_stop_thread(LPVOID p)
+{
+    rt_stop_arg *a = (rt_stop_arg *)p;
+    WaitForSingleObject(g_rt_stop_ev, 5000);
+    a->rc = a->stop_fn(a->sh, NULL, a->props);
+    return 0;
+}
 static ULONG WINAPI consumer_buf_cb(PEVENT_TRACE_LOGFILEW lf)
 {
     (void)lf;
     buf_cb_count++;
+    if (g_rt_stop_ev) SetEvent(g_rt_stop_ev);
     return TRUE;
 }
 
@@ -494,7 +509,13 @@ static void test_sessions_and_sechost(void)
     lf.Context = (void *)(uintptr_t)0xCAFE;
     TRACEHANDLE ch = pSecOpenW(&lf);
     CHECK(ch != INVALID_PROCESSTRACE_HANDLE);
+    g_rt_stop_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    rt_stop_arg sa1 = { pSecStopW, sh1, &q1.p, 999 };
+    HANDLE sth1 = CreateThread(NULL, 0, rt_stop_thread, &sa1, 0, NULL);
     CHECK(pSecProc(&ch, 1, NULL, NULL) == ERROR_SUCCESS);
+    CHECK(sth1 && WaitForSingleObject(sth1, 5000) == WAIT_OBJECT_0);
+    if (sth1) CloseHandle(sth1);
+    CloseHandle(g_rt_stop_ev); g_rt_stop_ev = NULL;
     CHECK(rec_count == 2 && rec_bin_seen == 1 && rec_str_seen == 1);
     CHECK(rec_bin_val == 0x55AA1234 && !wcscmp(rec_str_val, L"HelloETW"));
     CHECK(rec_ctx_seen == (void *)(uintptr_t)0xCAFE && buf_cb_count == 1);
@@ -502,7 +523,7 @@ static void test_sessions_and_sechost(void)
     CHECK(pSecClose(ch) == ERROR_INVALID_HANDLE);
 
     /* StopTraceW disables provider and clears session */
-    CHECK(pSecStopW(sh1, NULL, &q1.p) == ERROR_SUCCESS);
+    CHECK(sa1.rc == ERROR_SUCCESS);
     CHECK(sess_cb_count == 2 && sess_cb_ctl == EVENT_CONTROL_CODE_DISABLE_PROVIDER);
     CHECK(!EventEnabled(ph, &ed_ok));
     CHECK(pSecCtlW(sh1, NULL, &q1.p, EVENT_TRACE_CONTROL_QUERY) == ERROR_WMI_INSTANCE_NOT_FOUND);
@@ -733,12 +754,27 @@ static int h6_str_ok;
 static int h6_buf_calls;
 static ULONG h6_last_bufs_read;
 static int h6_buf_cancel;
+static HANDLE h6_buf_ev;
 static ULONG WINAPI h6_buf_cb(PEVENT_TRACE_LOGFILEW lf)
 {
     h6_buf_calls++;
     h6_last_bufs_read = lf->BuffersRead;
     if (lf->LoggerName && !wcscmp(lf->LoggerName, L"TitaniaH6Owned")) h6_str_ok = 1;
+    if (h6_buf_ev) SetEvent(h6_buf_ev);
     return h6_buf_cancel ? FALSE : TRUE;
+}
+typedef struct {
+    REGHANDLE rh;
+    EVENT_DESCRIPTOR ed;
+} h6_prod_arg;
+static DWORD WINAPI h6_prod_thread(LPVOID p)
+{
+    h6_prod_arg *a = (h6_prod_arg *)p;
+    EventWrite(a->rh, &a->ed, 0, NULL);
+    WaitForSingleObject(h6_buf_ev, 5000);
+    h6_buf_cancel = 1;
+    EventWrite(a->rh, &a->ed, 0, NULL);
+    return 0;
 }
 
 static int l3_trace_cb_hits;
@@ -746,6 +782,7 @@ static void WINAPI l3_guid_cb(PEVENT_TRACE ev)
 {
     (void)ev;
     l3_trace_cb_hits++;
+    if (g_rt_stop_ev) SetEvent(g_rt_stop_ev);
 }
 
 static int h5_trunc_ok;
@@ -756,6 +793,7 @@ static void WINAPI h5_trunc_cb(PEVENT_RECORD rec)
         size_t nw = rec->UserDataLength / sizeof(WCHAR);
         if (nw <= 32767 && ws[nw - 1] == 0 && ws[0] == L'A') h5_trunc_ok = 1;
     }
+    if (g_rt_stop_ev) SetEvent(g_rt_stop_ev);
 }
 
 static ULONG m5_a_flags, m5_a_level;
@@ -906,11 +944,17 @@ static void test_review_regressions(void)
         h5_trunc_ok = 0;
         TRACEHANDLE ch = OpenTraceW(&lf);
         CHECK(ch != INVALID_PROCESSTRACE_HANDLE);
+        g_rt_stop_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+        rt_stop_arg sa5 = { StopTraceW, sh, &sp.p, 999 };
+        HANDLE sth5 = CreateThread(NULL, 0, rt_stop_thread, &sa5, 0, NULL);
         CHECK(ProcessTrace(&ch, 1, NULL, NULL) == ERROR_SUCCESS);
+        CHECK(sth5 && WaitForSingleObject(sth5, 5000) == WAIT_OBJECT_0);
+        if (sth5) CloseHandle(sth5);
+        CloseHandle(g_rt_stop_ev); g_rt_stop_ev = NULL;
         CHECK(h5_trunc_ok == 1);
         CHECK(CloseTrace(ch) == ERROR_SUCCESS);
         CHECK(EventUnregister(rh) == ERROR_SUCCESS);
-        CHECK(StopTraceW(sh, NULL, &sp.p) == ERROR_SUCCESS);
+        CHECK(sa5.rc == ERROR_SUCCESS);
     }
 
     /* ---- H6 & L3: CloseTrace in callback (ERROR_CTX_CLOSE_PENDING), multi-handle pre-validation,
@@ -962,11 +1006,14 @@ static void test_review_regressions(void)
         ch = OpenTraceW(&lf);
         CHECK(ch != INVALID_PROCESSTRACE_HANDLE);
         wcscpy(stack_name, L"CLOBBERED2");
-        CHECK(ProcessTrace(&ch, 1, NULL, NULL) == ERROR_SUCCESS);
-        CHECK(h6_str_ok == 1 && h6_last_bufs_read == 1);
-        h6_buf_cancel = 1;
+        h6_buf_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+        h6_prod_arg pa = { rh, ed };
+        HANDLE pth = CreateThread(NULL, 0, h6_prod_thread, &pa, 0, NULL);
         CHECK(ProcessTrace(&ch, 1, NULL, NULL) == ERROR_CANCELLED);
-        CHECK(h6_last_bufs_read == 2);
+        CHECK(pth && WaitForSingleObject(pth, 5000) == WAIT_OBJECT_0);
+        if (pth) CloseHandle(pth);
+        CloseHandle(h6_buf_ev); h6_buf_ev = NULL;
+        CHECK(h6_str_ok == 1 && h6_last_bufs_read == 2);
         CHECK(CloseTrace(ch) == ERROR_SUCCESS);
 
         /* L3: SetTraceCallback dispatch in legacy EventCallback mode */
@@ -979,13 +1026,19 @@ static void test_review_regressions(void)
         ch = OpenTraceW(&lf_leg);
         CHECK(ch != INVALID_PROCESSTRACE_HANDLE);
         CHECK(EventWrite(rh, &ed, 0, NULL) == ERROR_SUCCESS);
+        g_rt_stop_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+        rt_stop_arg sa6 = { StopTraceW, sh, &sp.p, 999 };
+        HANDLE sth6 = CreateThread(NULL, 0, rt_stop_thread, &sa6, 0, NULL);
         CHECK(ProcessTrace(&ch, 1, NULL, NULL) == ERROR_SUCCESS);
+        CHECK(sth6 && WaitForSingleObject(sth6, 5000) == WAIT_OBJECT_0);
+        if (sth6) CloseHandle(sth6);
+        CloseHandle(g_rt_stop_ev); g_rt_stop_ev = NULL;
         CHECK(l3_trace_cb_hits == 1);
         CHECK(RemoveTraceCallback(&g6) == ERROR_SUCCESS);
         CHECK(CloseTrace(ch) == ERROR_SUCCESS);
 
         CHECK(EventUnregister(rh) == ERROR_SUCCESS);
-        CHECK(StopTraceW(sh, NULL, &sp.p) == ERROR_SUCCESS);
+        CHECK(sa6.rc == ERROR_SUCCESS);
     }
 
     /* ---- M4: EventAccessControl AddDACL preserves default ACEs + SACL allow/deny flags ---- */

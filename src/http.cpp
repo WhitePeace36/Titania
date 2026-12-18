@@ -788,12 +788,17 @@ size_t on_upload(char *p, size_t sz, size_t n, void *u)
 {
     tt_http_req *r = ((xfer *)u)->r;
     pthread_mutex_lock(&r->mu);
-    while (!r->cancel && r->up_pos == r->up.size() && r->up_sent < r->upload_total) pthread_cond_wait(&r->cv, &r->mu);
+    while (!r->cancel && r->up_pos == r->up.size() &&
+           (r->chunked_upload ? !r->upload_eof : r->up_sent < r->upload_total))
+        pthread_cond_wait(&r->cv, &r->mu);
     if (r->cancel) { pthread_mutex_unlock(&r->mu); return CURL_READFUNC_ABORT; }
     size_t k = r->up.size() - r->up_pos;
     if (k > sz * n) k = sz * n;
-    memcpy(p, r->up.data() + r->up_pos, k);
-    r->up_pos += k; r->up_sent += k;
+    if (k) {
+        memcpy(p, r->up.data() + r->up_pos, k);
+        r->up_pos += k; r->up_sent += k;
+        r->last_data_ms = now_ms();
+    }
     if (r->up_pos == r->up.size()) { r->up.clear(); r->up_pos = 0; }
     pthread_cond_broadcast(&r->cv);
     pthread_mutex_unlock(&r->mu);
@@ -1118,7 +1123,16 @@ void transfer_one(tt_http_req *r)
     if (cu_version >= 0x075000) { cu.easy_setopt(h, CURLOPT_PREREQFUNCTION, on_prereq); cu.easy_setopt(h, CURLOPT_PREREQDATA, &x); }
     if (!has_ua && !r->agent.empty()) cu.easy_setopt(h, CURLOPT_USERAGENT, r->agent.c_str());
     cu.easy_setopt(h, CURLOPT_FOLLOWLOCATION, r->follow ? 1L : 0L);
-    cu.easy_setopt(h, CURLOPT_MAXREDIRS, 30L);   /* WinINet/WinHTTP's limits are 10-30 */
+    cu.easy_setopt(h, CURLOPT_MAXREDIRS, r->max_redirects >= 0 ? r->max_redirects : 30L);   /* WinINet/WinHTTP's limits are 10-30 */
+    if (r->secure_protocols) {
+        long min_v = 0, max_v = 0;
+        DWORD sp = r->secure_protocols;
+        if (sp & 0x0080u) { if (!min_v) min_v = CURL_SSLVERSION_TLSv1_0; max_v = CURL_SSLVERSION_MAX_TLSv1_0; }
+        if (sp & 0x0200u) { if (!min_v) min_v = CURL_SSLVERSION_TLSv1_1; max_v = CURL_SSLVERSION_MAX_TLSv1_1; }
+        if (sp & 0x0800u) { if (!min_v) min_v = CURL_SSLVERSION_TLSv1_2; max_v = CURL_SSLVERSION_MAX_TLSv1_2; }
+        if (sp & 0x2000u) { if (!min_v) min_v = CURL_SSLVERSION_TLSv1_3; max_v = CURL_SSLVERSION_MAX_TLSv1_3; }
+        if (min_v) cu.easy_setopt(h, CURLOPT_SSLVERSION, min_v | max_v);
+    }
     cu.easy_setopt(h, CURLOPT_POSTREDIR, 0L);    /* 301/302 turn POST into GET, like browsers and WinINet */
     /* redirects stay on http(s); without https_to_http an https request is never sent on to plain http */
     cu.easy_setopt(h, CURLOPT_REDIR_PROTOCOLS_STR, !r->https_to_http && !strncasecmp(r->url.c_str(), "https:", 6) ? "https" : "http,https");
@@ -1159,9 +1173,9 @@ void transfer_one(tt_http_req *r)
     const std::string &m = r->method;
     std::string post_buf;
     if (m == "HEAD") cu.easy_setopt(h, CURLOPT_NOBODY, 1L);
-    else if (r->upload_total || m == "POST" || m == "PUT" || m == "PATCH") {
+    else if (r->chunked_upload || r->upload_total || m == "POST" || m == "PUT" || m == "PATCH") {
         pthread_mutex_lock(&r->mu);
-        bool full_in_mem = r->upload_total > 0 && r->up_pos == 0 && r->up.size() == r->upload_total;
+        bool full_in_mem = !r->chunked_upload && r->upload_total > 0 && r->up_pos == 0 && r->up.size() == r->upload_total;
         if (full_in_mem) {
             post_buf = std::move(r->up);
             r->up.clear();
@@ -1170,7 +1184,7 @@ void transfer_one(tt_http_req *r)
         }
         pthread_mutex_unlock(&r->mu);
         cu.easy_setopt(h, CURLOPT_POST, 1L);
-        cu.easy_setopt(h, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)r->upload_total);
+        if (!r->chunked_upload) cu.easy_setopt(h, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)r->upload_total);
         if (full_in_mem) {
             cu.easy_setopt(h, CURLOPT_POSTFIELDS, post_buf.data());
         } else {
@@ -1379,7 +1393,7 @@ bool tt_http_start(tt_http_req *r)
     unsigned tgen = ready ? ossl_sync_trust() : 0;
     pthread_mutex_lock(&r->mu);
     r->started = false; r->joined = false;
-    r->sent = r->send_go = r->headers_done = r->done = r->cancel = r->paused = r->timed_out = false;
+    r->sent = r->send_go = r->headers_done = r->done = r->cancel = r->paused = r->timed_out = r->upload_eof = false;
     r->err = TT_HTTP_OK; r->errtext.clear(); r->status = 0; r->status_text.clear(); r->raw.clear(); r->resp.clear();
     r->body.clear(); r->body_pos = 0; r->received = 0; r->up_sent = 0; r->last_data_ms = 0;
     r->effective_url = r->url; r->tls = tt_http_tls();

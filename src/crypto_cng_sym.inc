@@ -46,6 +46,7 @@ struct auth_chain {
     unsigned char ctr[16], tagmask[16];        /* CCM: counter block, E(A0) */
     unsigned char ks[16]; unsigned ks_off = 16;   /* CCM: the keystream block a partial chunk left over */
     std::vector<unsigned char> data, aad, nonce;  /* CCM: the payload so far (the CBC-MAC needs its length first) */
+    uint64_t aad_len = 0;                         /* total chained AAD bytes fed (GCM & CCM) */
     ~auth_chain() { if (c) EVP_CIPHER_CTX_free(c); OPENSSL_cleanse(data.data(), data.size()); OPENSSL_cleanse(ks, sizeof ks); }
 };
 constexpr size_t MAX_CHAINS = 64;              /* abandoned chains beyond this are dropped, least recently used first */
@@ -330,16 +331,20 @@ NTSTATUS_ check_auth_info(const cng_key *k, const auth_info *ai, bool enc, ULONG
     if ((ai->dwFlags & AUTH_IN_PROGRESS) && (!ai->pbMacContext || ai->cbMacContext < 8 || !tt_mem_readable(ai->pbMacContext, 8) || !tt_mem_writable((void *)ai, sizeof(auth_info)))) return ST_INVALID_PARAMETER;
     return ST_OK;
 }
-/* GCM / ChaCha20-Poly1305 through OpenSSL: c (with the key schedule) starts a message with a nonce and the AAD */
-bool aead_begin(EVP_CIPHER_CTX *c, bool enc, const auth_info *ai)
+/* GCM / ChaCha20-Poly1305 through OpenSSL: feed AAD chunk(s) and initialize nonce */
+bool aead_feed_aad(EVP_CIPHER_CTX *c, const BYTE *aad, ULONG len)
 {
-    if (EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_AEAD_SET_IVLEN, (int)ai->cbNonce, NULL) <= 0 || !EVP_CipherInit_ex(c, NULL, NULL, NULL, ai->pbNonce, enc)) return false;
-    for (ULONG o = 0; o < ai->cbAuthData;) {   /* EVP takes int lengths */
-        int chunk = (int)std::min(ai->cbAuthData - o, (ULONG)1 << 30), t;
-        if (!EVP_CipherUpdate(c, NULL, &t, ai->pbAuthData + o, chunk)) return false;
+    for (ULONG o = 0; o < len;) {   /* EVP takes int lengths */
+        int chunk = (int)std::min(len - o, (ULONG)1 << 30), t;
+        if (!EVP_CipherUpdate(c, NULL, &t, aad + o, chunk)) return false;
         o += (ULONG)chunk;
     }
     return true;
+}
+bool aead_begin(EVP_CIPHER_CTX *c, bool enc, const auth_info *ai)
+{
+    if (EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_AEAD_SET_IVLEN, (int)ai->cbNonce, NULL) <= 0 || !EVP_CipherInit_ex(c, NULL, NULL, NULL, ai->pbNonce, enc)) return false;
+    return aead_feed_aad(c, ai->pbAuthData, ai->cbAuthData);
 }
 NTSTATUS_ aead_finish(EVP_CIPHER_CTX *c, bool enc, auth_info *ai)
 {
@@ -378,7 +383,7 @@ void chains_clear(cng_key *k) { for (auto *c : k->chains) delete c; k->chains.cl
 auth_chain *chain_clone(const auth_chain *c)
 {
     auto *d = new auth_chain();
-    d->id = c->id; d->enc = c->enc; d->ks_off = c->ks_off; d->data = c->data; d->aad = c->aad; d->nonce = c->nonce;
+    d->id = c->id; d->enc = c->enc; d->ks_off = c->ks_off; d->data = c->data; d->aad = c->aad; d->nonce = c->nonce; d->aad_len = c->aad_len;
     memcpy(d->ctr, c->ctr, 16); memcpy(d->tagmask, c->tagmask, 16); memcpy(d->ks, c->ks, 16);
     if (c->c && (!(d->c = EVP_CIPHER_CTX_new()) || !EVP_CIPHER_CTX_copy(d->c, c->c))) { delete d; return nullptr; }
     return d;
@@ -427,9 +432,15 @@ NTSTATUS_ auth_crypt(cng_key *k, bool enc, const BYTE *in, ULONG cbin, auth_info
         } else {
             if (!cont) {
                 ch->nonce.assign(ai->pbNonce, ai->pbNonce + ai->cbNonce);
-                ch->aad.assign(ai->pbAuthData, ai->pbAuthData + ai->cbAuthData);
+                if (ai->cbAuthData) {
+                    ch->aad.assign(ai->pbAuthData, ai->pbAuthData + ai->cbAuthData);
+                    ch->aad_len = ai->cbAuthData;
+                }
                 ccm_ctr_block(ch->ctr, ai->pbNonce, ai->cbNonce, 0);
                 if (!ecb(k, true, ch->ctr, ch->tagmask, 16)) st = ST_INTERNAL_ERROR;
+            } else if (ai->cbAuthData && ai->cbData == 0) {
+                ch->aad.insert(ch->aad.end(), ai->pbAuthData, ai->pbAuthData + ai->cbAuthData);
+                ch->aad_len += ai->cbAuthData;
             }
             /* the length field has 15 - nonce bytes: 65535 bytes at most with a 13-byte nonce
              * (bug: longer messages were truncated in B0 and the counter wrapped) */
@@ -455,9 +466,14 @@ NTSTATUS_ auth_crypt(cng_key *k, bool enc, const BYTE *in, ULONG cbin, auth_info
         if (!cont && chained) {   /* a context of its own for the whole message */
             c = ch->c = EVP_CIPHER_CTX_new();
             if (!c || !ctx_setup(k, c, slot, enc) || !aead_begin(c, enc, ai)) st = ST_INVALID_PARAMETER;
+            else ch->aad_len = ai->cbAuthData;
         } else if (!cont) {   /* one call: the key's cached context keeps the key schedule, only the nonce changes */
             c = key_ctx(k, slot, enc);
             if (!c || !aead_begin(c, enc, ai)) st = ST_INVALID_PARAMETER;
+            else ch->aad_len = ai->cbAuthData;
+        } else if (ai->cbAuthData && ai->cbData == 0) {
+            if (!c || !aead_feed_aad(c, ai->pbAuthData, ai->cbAuthData)) st = ST_INTERNAL_ERROR;
+            else ch->aad_len += ai->cbAuthData;
         }
         if (!st && !run(c, in, out, cbin)) st = ST_INTERNAL_ERROR;
         if (!st && !chained) {
@@ -468,7 +484,7 @@ NTSTATUS_ auth_crypt(cng_key *k, bool enc, const BYTE *in, ULONG cbin, auth_info
     if (chained && !st) {
         if (!cont) memcpy(ai->pbMacContext, &ch->id, 8);
         ai->dwFlags |= AUTH_IN_PROGRESS;
-        ai->cbAAD = (ULONG)ch->aad.size(); ai->cbData += cbin;
+        ai->cbAAD = (ULONG)ch->aad_len; ai->cbData += cbin;
     } else {
         if (ch != &one) chain_drop(k, ch);
         if (ai->dwFlags & AUTH_IN_PROGRESS) ai->dwFlags &= ~AUTH_IN_PROGRESS;

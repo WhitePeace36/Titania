@@ -57,6 +57,9 @@ struct tt_http_req {
     long connect_ms = 60000, recv_ms = 0;                     /* 0: no limit */
     long total_ms = 0;                                        /* the whole transfer, redirects included; 0: no limit */
     uint64_t upload_total = 0;                                /* request body size (tt_http_write) */
+    bool chunked_upload = false;                              /* streaming upload without known Content-Length (Transfer-Encoding: chunked) */
+    long max_redirects = 30;                                  /* CURLOPT_MAXREDIRS */
+    DWORD secure_protocols = 0;                               /* WINHTTP_FLAG_SECURE_PROTOCOL_* (0: default) */
     size_t max_resp_hdr = 1u << 20;                           /* cap on raw response header bytes (1 MiB default) */
     bool want_tls = false;                                    /* capture the TLS peer (tt_http_tls_peer); off: no cost */
     bool hold_send = false;                                   /* connected: wait for tt_http_send_go before sending */
@@ -67,6 +70,7 @@ struct tt_http_req {
     bool started = false, joined = false;
     unsigned trust_gen = 0;                                   /* crypt32 trust generation captured at tt_http_start */
     bool sent = false, send_go = false, headers_done = false, done = false, cancel = false, paused = false, timed_out = false;
+    bool upload_eof = false;                                  /* chunked_upload: WinHttpReceiveResponse signaled end of request body */
     bool auth_wait = false;                                   /* a 401/407 libcurl may still answer: published at body or end */
     void *multi = nullptr;   /* the transfer's CURLM while it runs: a cancel wakes its poll at once (bug: closing an
                                 in-flight request blocked up to 1 s) */
@@ -96,6 +100,7 @@ inline bool tt_http_headers_done(tt_http_req *r) { pthread_mutex_lock(&r->mu); b
 inline bool tt_http_is_done(tt_http_req *r) { pthread_mutex_lock(&r->mu); bool d = r->done; pthread_mutex_unlock(&r->mu); return d; }
 inline bool tt_http_is_started(tt_http_req *r) { pthread_mutex_lock(&r->mu); bool s = r->started; pthread_mutex_unlock(&r->mu); return s; }
 inline long tt_http_status(tt_http_req *r) { pthread_mutex_lock(&r->mu); long s = r->status; pthread_mutex_unlock(&r->mu); return s; }
+inline void tt_http_end_upload(tt_http_req *r) { pthread_mutex_lock(&r->mu); r->upload_eof = true; pthread_cond_broadcast(&r->cv); pthread_mutex_unlock(&r->mu); }
 
 bool tt_http_available(void);                          /* libcurl could be loaded */
 bool tt_http_start(tt_http_req *r);                    /* false: TT_HTTP_NOLIB (r->err set) */

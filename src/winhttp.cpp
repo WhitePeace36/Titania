@@ -1132,6 +1132,8 @@ static bool start(whandle *h, const void *opt, DWORD optlen, DWORD total)
     pthread_mutex_unlock(&h->mu);
     r->follow = h->redirect_policy != 0 && !(h->disabled & 2);
     r->https_to_http = h->redirect_policy == 2;
+    r->max_redirects = (long)h->max_redirects;
+    r->secure_protocols = s ? s->secure_protocols : h->secure_protocols;
     r->cookies = !(h->disabled & 1);
     tt_http_apply_sec_flags(r, h->sec_flags);
     r->decompress = h->decompress != 0;
@@ -1153,7 +1155,12 @@ static bool start(whandle *h, const void *opt, DWORD optlen, DWORD total)
         r->hold_send = h->cb && (h->mask & 0x10 /* SENDING_REQUEST */);   /* tt_http_send_go once the callback returned */
         pthread_mutex_unlock(&h->mu);
     }
-    r->upload_total = total < optlen ? optlen : total;
+    bool has_chunked = false;
+    for (const auto &kv : r->headers)
+        if (!strcasecmp(kv.first.c_str(), "Transfer-Encoding") && strcasestr(kv.second.c_str(), "chunked"))
+            has_chunked = true;
+    r->chunked_upload = has_chunked && (total == 0 || total == 0xFFFFFFFFu /* WINHTTP_IGNORE_REQUEST_TOTAL_LENGTH */);
+    r->upload_total = r->chunked_upload ? optlen : (total < optlen ? optlen : total);
     r->up = std::move(up_copy);
     r->up_pos = 0;
     bool ok = tt_http_start(r);
@@ -1290,6 +1297,7 @@ static WINAPI BOOL tt_WinHttpReceiveResponse(void *r, void *reserved)
     if (!h->req || !tt_http_is_started(h->req) || __atomic_load_n(&h->send_failed, __ATOMIC_ACQUIRE)) {
         tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_STATE); return FALSE;
     }
+    tt_http_end_upload(h->req);
     if (!h->async) {
         notify(h.get(), 0x40 /* RECEIVING_RESPONSE */, nullptr, 0);
         if (!tt_http_wait_headers(h->req)) { tt_set_last_error(map_err(tt_http_get_err(h->req))); return FALSE; }

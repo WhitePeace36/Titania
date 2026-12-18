@@ -3651,3 +3651,17 @@ src/misc.cpp              ^(files|hid|compat|wave_1152_anticheat_wmi_net_input)\
 src/diskdev.cpp           ^(compat|fingerprint|wave_1152_anticheat_wmi_net_input)\b
 src/dinput.cpp            ^(dinput|keyboard|wave_1152_anticheat_wmi_net_input)\b
 src/ntdll_sysinfo.cpp     ^(ntdll|compat|wave_1152_anticheat_wmi_net_input)\b
+
+# wave_1153: Anti-Cheat Bug-Hunt Audit 3 fixes (Schannel/WinHTTP/WinTrust/BCrypt/ETW/SCM)
+tests/wave_1153_anticheat_tls_wintrust_etw_scm.c ^wave_1153_anticheat_tls_wintrust_etw_scm\b
+src/schannel.cpp          ^(schannel|wave_1153_anticheat_tls_wintrust_etw_scm)\b
+include/http.h            ^(winhttp|wininet|winhttpws|wave_1153_anticheat_tls_wintrust_etw_scm)\b
+src/http.cpp              ^(winhttp|wininet|winhttpws|wave_1153_anticheat_tls_wintrust_etw_scm)\b
+src/winhttp.cpp           ^(winhttp|winhttpws|wave_1153_anticheat_tls_wintrust_etw_scm)\b
+src/crypt_msg.cpp         ^(crypt32|authenticode|wintrust_cryptnet|wave_1153_anticheat_tls_wintrust_etw_scm)\b
+src/crypt_cmsg.cpp        ^(crypt32|wintrust_cryptnet|wave_1153_anticheat_tls_wintrust_etw_scm)\b
+src/crypto_cng_sym.inc    ^(bcrypt|wave_1153_anticheat_tls_wintrust_etw_scm)\b
+src/crypto_cng_asym.inc   ^(bcrypt|ncrypt|wave_1153_anticheat_tls_wintrust_etw_scm)\b
+src/etw.cpp               ^(etw|wave_1148_guardpage_faults|wave_1153_anticheat_tls_wintrust_etw_scm)\b
+src/services.cpp          ^(services|wave_1075_aion2_services_wmi|wave_1153_anticheat_tls_wintrust_etw_scm)\b
+src/wintrust_cat.cpp      ^(wintrust_cryptnet|authenticode|wave_1153_anticheat_tls_wintrust_etw_scm)\b

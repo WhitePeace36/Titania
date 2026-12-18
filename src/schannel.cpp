@@ -115,6 +115,8 @@ struct sch_cred {
     uint32_t slot_idx = UINT32_MAX;
     SecHandle handle = {};
     SSL_CTX *ssl_ctx = nullptr;
+    X509 *cert = nullptr;
+    EVP_PKEY *pkey = nullptr;
     unsigned raw_gen = 0, eff_gen = 0;
     bool manual = false, no_reconnect = false;
     int min_ver = 0, max_ver = 0;
@@ -434,6 +436,8 @@ static void cred_destroy(sch_cred *c)
 {
     if (!c) return;
     if (c->ssl_ctx) SSL_CTX_free(c->ssl_ctx);   /* reference-counted: live contexts keep it */
+    if (c->cert) X509_free(c->cert);
+    if (c->pkey) EVP_PKEY_free(c->pkey);
     explicit_bzero(c->nt_hash, sizeof c->nt_hash);
     delete c;
 }
@@ -642,11 +646,13 @@ size_t complete_records(const uint8_t *p, size_t n, size_t *need)
     return used;
 }
 /* the next record only */
-size_t first_record(const uint8_t *p, size_t n, size_t *need)
+size_t first_record(const uint8_t *p, size_t n, size_t *need, bool dtls = false)
 {
     *need = 0;
-    if (n < 5) { *need = 5 - n; return 0; }
-    size_t len = 5 + ((size_t)p[3] << 8 | p[4]);
+    size_t hlen = dtls ? 13 : 5;
+    if (n < hlen) { *need = hlen - n; return 0; }
+    size_t loff = dtls ? 11 : 3;
+    size_t len = hlen + ((size_t)p[loff] << 8 | p[loff + 1]);
     if (n < len) { *need = len - n; return 0; }
     return len;
 }
@@ -663,7 +669,7 @@ SECURITY_STATUS verify_error(SSL *ssl)
     default: return SEC_E_CERT_UNKNOWN;
     }
 }
-/* the TLS record's overhead for the negotiated cipher: header part and upper-bound trailer part */
+/* the TLS/DTLS record's overhead for the negotiated cipher: header part and upper-bound trailer part */
 void record_overhead(SSL *ssl, ULONG *hdr, ULONG *trl)
 {
     const SSL_CIPHER *c = SSL_get_current_cipher(ssl);
@@ -673,6 +679,7 @@ void record_overhead(SSL *ssl, ULONG *hdr, ULONG *trl)
         *trl = 17;   /* 16-byte AEAD tag + 1-byte inner content type */
         return;
     }
+    ULONG rec_hdr = (ver == DTLS1_VERSION || ver == DTLS1_2_VERSION || ver == DTLS1_BAD_VER) ? 13u : 5u;
     int cnid = c ? SSL_CIPHER_get_cipher_nid(c) : NID_undef;
     const EVP_CIPHER *ec = cnid != NID_undef ? EVP_get_cipherbynid(cnid) : nullptr;
     if (ec && EVP_CIPHER_get_mode(ec) == EVP_CIPH_CBC_MODE) {
@@ -681,20 +688,20 @@ void record_overhead(SSL *ssl, ULONG *hdr, ULONG *trl)
         int dnid = SSL_CIPHER_get_digest_nid(c);
         const EVP_MD *md = dnid != NID_undef ? EVP_get_digestbynid(dnid) : nullptr;
         ULONG mac = md ? (ULONG)EVP_MD_get_size(md) : 48;
-        *hdr = 5 + (ver >= TLS1_1_VERSION ? blk : 0);   /* TLS 1.1/1.2 CBC explicit IV */
-        *trl = mac + blk;                                /* MAC + block padding */
+        *hdr = rec_hdr + ((ver >= TLS1_1_VERSION || rec_hdr == 13u) ? blk : 0);   /* TLS 1.1/1.2 / DTLS CBC explicit IV */
+        *trl = mac + blk;                                                         /* MAC + block padding */
         return;
     }
     if (ec && !(EVP_CIPHER_get_flags(ec) & EVP_CIPH_FLAG_AEAD_CIPHER)) {
         int dnid = SSL_CIPHER_get_digest_nid(c);
         const EVP_MD *md = dnid != NID_undef ? EVP_get_digestbynid(dnid) : nullptr;
-        *hdr = 5;
+        *hdr = rec_hdr;
         *trl = md ? (ULONG)EVP_MD_get_size(md) : 20;
         return;
     }
     bool chacha = c && strstr(SSL_CIPHER_get_name(c), "CHACHA20");
-    *hdr = 5 + (chacha ? 0 : 8);   /* TLS 1.2 AES-GCM/CCM: explicit 8-byte nonce */
-    *trl = 16;                      /* AEAD tag */
+    *hdr = rec_hdr + (chacha ? 0 : 8);   /* TLS 1.2 / DTLS 1.2 AES-GCM/CCM: explicit 8-byte nonce */
+    *trl = 16;                            /* AEAD tag */
 }
 /* Tracked context-buffer allocator so FreeContextBuffer safely ignores double-frees & foreign pointers */
 static pthread_mutex_t ctx_buf_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -966,6 +973,7 @@ SECURITY_STATUS acquire(const std::string &package, ULONG use, void *auth, SecHa
     if (!(use & 3u)) return SEC_E_NO_CREDENTIALS;
     DWORD flags = 0, protocols = 0, cCreds = 0;
     const void *paCred = nullptr;
+    bool is_v5 = false;
     if (auth) {
         if (!tt_mem_readable(auth, sizeof(DWORD))) return SEC_E_UNKNOWN_CREDENTIALS;
         DWORD ver = 0;
@@ -982,14 +990,47 @@ SECURITY_STATUS acquire(const std::string &package, ULONG use, void *auth, SecHa
             memcpy(&protocols, p + off_prot, sizeof protocols);
             memcpy(&flags, p + off_prot + 16, sizeof flags);
         } else if (ver == 5 /* SCH_CREDENTIALS_VERSION */) {
-            /* dwVersion, dwCredFormat, cCreds, paCred, hRootStore, cMappers, aphMappers, dwSessionLifespan, dwFlags */
-            const uint8_t *p = (const uint8_t *)auth;
-            size_t ptr = sizeof(void *);
-            size_t off = 12 + (TT_64 ? 4 : 0) + ptr + ptr + 4 + (TT_64 ? 4 : 0) + ptr + 4;
-            if (!tt_mem_readable(p, off + 4)) return SEC_E_UNKNOWN_CREDENTIALS;
-            memcpy(&cCreds, p + 8, sizeof cCreds);
-            memcpy(&paCred, p + 12 + (TT_64 ? 4 : 0), sizeof paCred);
-            memcpy(&flags, p + off, sizeof flags);
+            struct TlsParams {
+                DWORD cAlpnIds;
+                const void *rgstrAlpnIds;
+                DWORD grbitDisabledProtocols;
+                DWORD cDisabledCrypto;
+                const void *pDisabledCrypto;
+                DWORD dwFlags;
+            };
+            struct SchCredV5 {
+                DWORD dwVersion, dwCredFormat, cCreds;
+                const void *paCred, *hRootStore;
+                DWORD cMappers;
+                const void *aphMappers;
+                DWORD dwSessionLifespan, dwFlags, cTlsParameters;
+                const TlsParams *pTlsParameters;
+            };
+            static_assert(sizeof(TlsParams) == (TT_64 ? 40 : 24), "TLS_PARAMETERS ABI");
+            static_assert(sizeof(SchCredV5) == (TT_64 ? 72 : 44), "SCH_CREDENTIALS ABI");
+            if (!tt_mem_readable(auth, sizeof(SchCredV5))) return SEC_E_UNKNOWN_CREDENTIALS;
+            SchCredV5 sc5{};
+            memcpy(&sc5, auth, sizeof sc5);
+            cCreds = sc5.cCreds;
+            paCred = sc5.paCred;
+            flags = sc5.dwFlags;
+            is_v5 = true;
+            if (sc5.cTlsParameters) {
+                if (sc5.cTlsParameters > 64 || !sc5.pTlsParameters ||
+                    !tt_mem_readable(sc5.pTlsParameters, (size_t)sc5.cTlsParameters * sizeof(TlsParams)))
+                    return SEC_E_UNKNOWN_CREDENTIALS;
+                DWORD disabled = 0xFFFFFFFFu;
+                for (DWORD i = 0; i < sc5.cTlsParameters; i++) {
+                    TlsParams tp{};
+                    memcpy(&tp, (const uint8_t *)sc5.pTlsParameters + (size_t)i * sizeof(TlsParams), sizeof tp);
+                    disabled &= tp.grbitDisabledProtocols;
+                }
+                DWORD tls_mask = (use & 1u)
+                    ? (SP_PROT_TLS1_0_SERVER | SP_PROT_TLS1_1_SERVER | SP_PROT_TLS1_2_SERVER | SP_PROT_TLS1_3_SERVER)
+                    : (SP_PROT_TLS1_0_CLIENT | SP_PROT_TLS1_1_CLIENT | SP_PROT_TLS1_2_CLIENT | SP_PROT_TLS1_3_CLIENT);
+                protocols = tls_mask & ~disabled;
+                if (!protocols) return SEC_E_ALGORITHM_MISMATCH;
+            }
         } else {
             return SEC_E_UNKNOWN_CREDENTIALS;
         }
@@ -1005,13 +1046,13 @@ SECURITY_STATUS acquire(const std::string &package, ULONG use, void *auth, SecHa
         if ((use & 2u) && !(protocols & (ALL_TLS_CLIENT | ALL_DTLS_CLIENT))) return SEC_E_ALGORITHM_MISMATCH;
         if ((use & 1u) && !(protocols & (ALL_TLS_SERVER | ALL_DTLS_SERVER))) return SEC_E_ALGORITHM_MISMATCH;
     }
-    X509 *srv_cert = nullptr;
-    EVP_PKEY *srv_pkey = nullptr;
+    X509 *cred_cert = nullptr;
+    EVP_PKEY *cred_pkey = nullptr;
     if (cCreds) {
-        SECURITY_STATUS cst = validate_schannel_certs(cCreds, paCred, (use & 1u) ? &srv_cert : nullptr, (use & 1u) ? &srv_pkey : nullptr);
+        SECURITY_STATUS cst = validate_schannel_certs(cCreds, paCred, &cred_cert, &cred_pkey);
         if (cst != SEC_E_OK) return cst;
     }
-    if (!out || !tt_mem_writable(out, sizeof(*out))) { X509_free(srv_cert); EVP_PKEY_free(srv_pkey); return SEC_E_INVALID_PARAMETER; }
+    if (!out || !tt_mem_writable(out, sizeof(*out))) { X509_free(cred_cert); EVP_PKEY_free(cred_pkey); return SEC_E_INVALID_PARAMETER; }
     sch_cred *c = new sch_cred;
     c->cred_use = use & 3u;
     c->is_server = (use & 1u) != 0;
@@ -1019,7 +1060,8 @@ SECURITY_STATUS acquire(const std::string &package, ULONG use, void *auth, SecHa
     c->enabled_protocols = protocols;
     c->manual = (flags & SCH_CRED_MANUAL_CRED_VALIDATION) != 0;
     c->no_reconnect = (flags & SCH_CRED_DISABLE_RECONNECTS) != 0;
-    c->min_ver = TLS1_VERSION; c->max_ver = TLS1_2_VERSION;
+    c->min_ver = TLS1_VERSION; c->max_ver = is_v5 ? TLS1_3_VERSION : TLS1_2_VERSION;
+    c->cert = cred_cert; c->pkey = cred_pkey;
     if (c->is_dtls) {
         if (c->is_server) pthread_once(&ssl_ex_once, init_ssl_ex);
         c->ssl_ctx = SSL_CTX_new(c->is_server ? DTLS_server_method() : DTLS_client_method());
@@ -1032,9 +1074,8 @@ SECURITY_STATUS acquire(const std::string &package, ULONG use, void *auth, SecHa
             SSL_CTX_set_options(c->ssl_ctx, SSL_OP_NO_QUERY_MTU);
             if (c->is_server) {
                 SSL_CTX_set_alpn_select_cb(c->ssl_ctx, alpn_select_cb, nullptr);
-                if ((srv_cert && SSL_CTX_use_certificate(c->ssl_ctx, srv_cert) != 1) ||
-                    (srv_pkey && SSL_CTX_use_PrivateKey(c->ssl_ctx, srv_pkey) != 1)) {
-                    X509_free(srv_cert); EVP_PKEY_free(srv_pkey);
+                if ((c->cert && SSL_CTX_use_certificate(c->ssl_ctx, c->cert) != 1) ||
+                    (c->pkey && SSL_CTX_use_PrivateKey(c->ssl_ctx, c->pkey) != 1)) {
                     cred_destroy(c);
                     return SEC_E_UNKNOWN_CREDENTIALS;
                 }
@@ -1062,9 +1103,8 @@ SECURITY_STATUS acquire(const std::string &package, ULONG use, void *auth, SecHa
             SSL_CTX_set_cipher_list(c->ssl_ctx, "DEFAULT:@SECLEVEL=0");
             SSL_CTX_set_options(c->ssl_ctx, SSL_OP_NO_RENEGOTIATION | SSL_OP_NO_COMPRESSION | SSL_OP_DONT_INSERT_EMPTY_FRAGMENTS);
             SSL_CTX_set_alpn_select_cb(c->ssl_ctx, alpn_select_cb, nullptr);
-            if ((srv_cert && SSL_CTX_use_certificate(c->ssl_ctx, srv_cert) != 1) ||
-                (srv_pkey && SSL_CTX_use_PrivateKey(c->ssl_ctx, srv_pkey) != 1)) {
-                X509_free(srv_cert); EVP_PKEY_free(srv_pkey);
+            if ((c->cert && SSL_CTX_use_certificate(c->ssl_ctx, c->cert) != 1) ||
+                (c->pkey && SSL_CTX_use_PrivateKey(c->ssl_ctx, c->pkey) != 1)) {
                 cred_destroy(c);
                 return SEC_E_UNKNOWN_CREDENTIALS;
             }
@@ -1080,9 +1120,7 @@ SECURITY_STATUS acquire(const std::string &package, ULONG use, void *auth, SecHa
         }
         c->ssl_ctx = get_shared_ssl_ctx(c->min_ver, c->max_ver, &c->raw_gen, &c->eff_gen);
     }
-    X509_free(srv_cert);
-    EVP_PKEY_free(srv_pkey);
-    if (!c->ssl_ctx) { delete c; return SEC_E_INTERNAL_ERROR; }
+    if (!c->ssl_ctx) { cred_destroy(c); return SEC_E_INTERNAL_ERROR; }
     SecHandle nh{};
     if (!cred_table.insert(c, &nh)) { cred_destroy(c); return SEC_E_INSUFFICIENT_MEMORY; }
     *out = nh;
@@ -1584,6 +1622,9 @@ static SECURITY_STATUS tls_server_accept(sch_cred *cr, ctx_ref &c, SecHandle *ct
         }
         SSL_set_bio(nc->ssl, nc->rb, nc->wb);
         SSL_set_accept_state(nc->ssl);
+        if (nc->is_dtls) SSL_set_mtu(nc->ssl, 1200);
+        if (req & 0x2u /* ASC_REQ_MUTUAL_AUTH */)
+            SSL_set_verify(nc->ssl, SSL_VERIFY_PEER, [](int, X509_STORE_CTX *) { return 1; });
         if (ssl_ex_idx >= 0) SSL_set_ex_data(nc->ssl, ssl_ex_idx, nc);
         extract_alpn_list(in, &nc->alpn_protos);
         if (newctx) {
@@ -1603,13 +1644,15 @@ static SECURITY_STATUS tls_server_accept(sch_cred *cr, ctx_ref &c, SecHandle *ct
         st = c->pending_st;
         extra = c->pending_extra;
     } else {
+        size_t used = 0;
         if (tin && tin->cbBuffer) {
             if (!tin->pvBuffer || tin->cbBuffer > (16u << 20) || !tt_mem_readable(tin->pvBuffer, tin->cbBuffer))
                 return SEC_E_INVALID_TOKEN;
             if (c->is_dtls) {
                 BIO_write(c->rb, tin->pvBuffer, (int)tin->cbBuffer);
             } else {
-                size_t need = 0, used = complete_records((const uint8_t *)tin->pvBuffer, tin->cbBuffer, &need);
+                size_t need = 0;
+                used = complete_records((const uint8_t *)tin->pvBuffer, tin->cbBuffer, &need);
                 if (!used) {
                     if (SecBuffer *s1 = slot1_writable(in); s1 && btype(*s1) == SECBUFFER_EMPTY) {
                         s1->BufferType = SECBUFFER_MISSING; s1->cbBuffer = (ULONG)need;
@@ -1624,6 +1667,13 @@ static SECURITY_STATUS tls_server_accept(sch_cred *cr, ctx_ref &c, SecHandle *ct
         int r = SSL_do_handshake(c->ssl);
         if (r == 1) {
             c->done = true;
+            if (!c->is_dtls) {
+                size_t rem = BIO_ctrl_pending(c->rb);
+                if (rem > 0 && rem <= used) {
+                    BIO_reset(c->rb);
+                    extra += rem;
+                }
+            }
             uint8_t exported[32] = {};
             if (SSL_export_keying_material(c->ssl, exported, sizeof exported, "EXPORTER-titania-sspi-sig", 25, nullptr, 0, 0) == 1)
                 memcpy(c->sign_key, exported, sizeof c->sign_key);
@@ -1964,7 +2014,7 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
         nc->min_ver = cr->min_ver; nc->max_ver = cr->max_ver;
         nc->is_dtls = cr->is_dtls;
         nc->manual = cr->manual || (req & ISC_REQ_MANUAL_CRED_VALIDATION);
-        nc->no_reconnect = cr->no_reconnect;
+        nc->no_reconnect = cr->no_reconnect || (cr->cert != nullptr);
         if (RAND_bytes(nc->sign_key, sizeof nc->sign_key) != 1) {
             explicit_bzero(nc->sign_key, sizeof nc->sign_key);
             pthread_mutex_destroy(&nc->lock);
@@ -1990,6 +2040,14 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
         }
         SSL_set_bio(nc->ssl, nc->rb, nc->wb);
         SSL_set_connect_state(nc->ssl);
+        if (cr->cert && cr->pkey &&
+            (SSL_use_certificate(nc->ssl, cr->cert) != 1 || SSL_use_PrivateKey(nc->ssl, cr->pkey) != 1)) {
+            SSL_free(nc->ssl);
+            explicit_bzero(nc->sign_key, sizeof nc->sign_key);
+            pthread_mutex_destroy(&nc->lock);
+            delete nc;
+            return SEC_E_UNKNOWN_CREDENTIALS;
+        }
         if (!nc->is_dtls && extract_alpn_list(in, &nc->alpn_protos) && !nc->alpn_protos.empty())
             SSL_set_alpn_protos(nc->ssl, nc->alpn_protos.data(), (unsigned int)nc->alpn_protos.size());
         if (nc->is_dtls) {
@@ -2053,13 +2111,15 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
             BIO_write(c->wb, pkt.data(), (int)pkt.size());
             st = SEC_I_CONTINUE_NEEDED;
         } else {
+            size_t used = 0;
             if (tin && tin->cbBuffer && tin->pvBuffer && !c->alert_pending) {
                 if (tin->cbBuffer > (16u << 20) || !tt_mem_readable(tin->pvBuffer, tin->cbBuffer))
                     return SEC_E_INVALID_TOKEN;
                 if (c->is_dtls) {
                     BIO_write(c->rb, tin->pvBuffer, (int)tin->cbBuffer);
                 } else {
-                    size_t need, used = complete_records((const uint8_t *)tin->pvBuffer, tin->cbBuffer, &need);
+                    size_t need;
+                    used = complete_records((const uint8_t *)tin->pvBuffer, tin->cbBuffer, &need);
                     if (!used) {
                         if (SecBuffer *s1 = slot1_writable(in); s1 && btype(*s1) == SECBUFFER_EMPTY) { s1->BufferType = SECBUFFER_MISSING; s1->cbBuffer = (ULONG)need; }
                         return SEC_E_INCOMPLETE_MESSAGE;
@@ -2084,6 +2144,13 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
                 if (r == 1) {
                     st = SEC_E_OK;
                     c->done = true;
+                    if (!c->is_dtls) {
+                        size_t rem = BIO_ctrl_pending(c->rb);
+                        if (rem > 0 && rem <= used) {
+                            BIO_reset(c->rb);
+                            extra += rem;
+                        }
+                    }
                     uint8_t exported[32] = {};
                     if (SSL_export_keying_material(c->ssl, exported, sizeof exported, "EXPORTER-titania-sspi-sig", 25, nullptr, 0, 0) == 1)
                         memcpy(c->sign_key, exported, sizeof c->sign_key);
@@ -2237,7 +2304,7 @@ SECURITY_STATUS decrypt(SecHandle *h, SecBufferDesc *d, ULONG seq, ULONG *qop)
     uint8_t *p = (uint8_t *)db->pvBuffer;
     size_t total = db->cbBuffer, need;
     if (total > 64u * 1024u * 1024u || (total && !tt_mem_readable(p, total))) return SEC_E_INVALID_TOKEN;
-    size_t len = first_record(p, total, &need);
+    size_t len = first_record(p, total, &need, c->is_dtls);
     if (!len) {
         for (ULONG i = 0; i < d->cBuffers; i++) if (btype(d->pBuffers[i]) == SECBUFFER_EMPTY) { d->pBuffers[i].BufferType = SECBUFFER_MISSING; d->pBuffers[i].cbBuffer = (ULONG)need; break; }
         return SEC_E_INCOMPLETE_MESSAGE;
@@ -2268,7 +2335,7 @@ SECURITY_STATUS decrypt(SecHandle *h, SecBufferDesc *d, ULONG seq, ULONG *qop)
     }
     if (st == SEC_E_OK && BIO_ctrl_pending(c->wb) > 0) st = SEC_I_RENEGOTIATE;
     /* in place, like Schannel: header, plaintext, trailer, then the bytes of the next records */
-    ULONG hdr = 5;
+    ULONG hdr = c->is_dtls ? 13u : 5u;
     if (got > len - hdr) got = len - hdr;
     memmove(p + hdr, plain, got);
     SecBuffer *b = d->pBuffers;
@@ -2308,6 +2375,26 @@ void *remote_cert(sch_ctx *c)
     OPENSSL_free(der);
     X509_free(leaf);
     if (close) close(store, 0);   /* the context keeps the store alive */
+    return ctx;
+}
+/* SECPKG_ATTR_LOCAL_CERT_CONTEXT: the local endpoint's certificate as a crypt32 context */
+void *local_cert(sch_ctx *c)
+{
+    typedef void *(WINAPI *open_fn)(const char *, DWORD, ULONG_PTR, DWORD, const void *);
+    typedef BOOL (WINAPI *add_fn)(void *, DWORD, const BYTE *, DWORD, DWORD, void **);
+    typedef BOOL (WINAPI *close_fn)(void *, DWORD);
+    static open_fn open = (open_fn)tt_builtin_lookup("crypt32", "CertOpenStore");
+    static add_fn add = (add_fn)tt_builtin_lookup("crypt32", "CertAddEncodedCertificateToStore");
+    static close_fn close = (close_fn)tt_builtin_lookup("crypt32", "CertCloseStore");
+    X509 *leaf = c->ssl ? SSL_get_certificate(c->ssl) : nullptr;
+    if (!leaf || !open || !add) return nullptr;
+    void *store = open((const char *)2 /* CERT_STORE_PROV_MEMORY */, 0, 0, 0, nullptr);
+    if (!store) return nullptr;
+    unsigned char *der = nullptr; int n = i2d_X509(leaf, &der);
+    void *ctx = nullptr;
+    if (n > 0) add(store, 0x10001, der, (DWORD)n, 4 /* CERT_STORE_ADD_ALWAYS */, &ctx);
+    OPENSSL_free(der);
+    if (close) close(store, 0);
     return ctx;
 }
 } // namespace
@@ -2406,7 +2493,13 @@ SECURITY_STATUS query_attr(SecHandle *h, ULONG attr, void *buf, bool wide)
             tt::ScopedLock l(c->lock);
             if (!c->done) return SEC_E_INVALID_HANDLE;
             int v = SSL_version(c->ssl);
-            ci.dwProtocol = v == TLS1_3_VERSION ? SP_PROT_TLS1_3_CLIENT : v == TLS1_2_VERSION ? SP_PROT_TLS1_2_CLIENT : v == TLS1_1_VERSION ? SP_PROT_TLS1_1_CLIENT : SP_PROT_TLS1_0_CLIENT;
+            bool srv = SSL_is_server(c->ssl) != 0;
+            ci.dwProtocol = v == TLS1_3_VERSION ? (srv ? SP_PROT_TLS1_3_SERVER : SP_PROT_TLS1_3_CLIENT)
+                          : v == TLS1_2_VERSION ? (srv ? SP_PROT_TLS1_2_SERVER : SP_PROT_TLS1_2_CLIENT)
+                          : v == TLS1_1_VERSION ? (srv ? SP_PROT_TLS1_1_SERVER : SP_PROT_TLS1_1_CLIENT)
+                          : v == DTLS1_2_VERSION ? (srv ? SP_PROT_DTLS1_2_SERVER : SP_PROT_DTLS1_2_CLIENT)
+                          : v == DTLS1_VERSION ? (srv ? SP_PROT_DTLS_SERVER : SP_PROT_DTLS_CLIENT)
+                          : (srv ? SP_PROT_TLS1_0_SERVER : SP_PROT_TLS1_0_CLIENT);
             const SSL_CIPHER *cp = SSL_get_current_cipher(c->ssl);
             int bits = cp ? SSL_CIPHER_get_bits(cp, nullptr) : 0;
             const char *name = cp ? SSL_CIPHER_get_name(cp) : "";
@@ -2420,10 +2513,11 @@ SECURITY_STATUS query_attr(SecHandle *h, ULONG attr, void *buf, bool wide)
         return SEC_E_OK;
     }
     case 0x53: case 0x54: {   /* SECPKG_ATTR_REMOTE_CERT_CONTEXT, LOCAL_CERT_CONTEXT */
+        if (!tt_mem_writable(buf, sizeof(void *))) return SEC_E_INVALID_PARAMETER;
         void *cert = nullptr;
-        if (attr != 0x54) {
+        {
             tt::ScopedLock l(c->lock);
-            cert = remote_cert(c.get());
+            cert = (attr == 0x54) ? local_cert(c.get()) : remote_cert(c.get());
         }
         memcpy(buf, &cert, sizeof cert);
         return cert ? SEC_E_OK : SEC_E_NO_CREDENTIALS;
