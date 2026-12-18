@@ -1473,7 +1473,7 @@ static WINAPI BOOL tt_CertVerifyCertificateChainPolicy(const char *policy, const
             if (!c->cChain || !c->rgpChain[0]->cElement ||
                 !is_ms_policy_root(c->rgpChain[0]->rgpElement[c->rgpChain[0]->cElement - 1]->pCertContext, app_root)) {
                 st->dwError = CERT_E_UNTRUSTEDROOT_; st->lChainIndex = 0; st->lElementIndex = c->cChain ? (LONG)c->rgpChain[0]->cElement - 1 : -1;
-            } else if (app_root) {
+            } else {
                 st->lChainIndex = 0; st->lElementIndex = 0;
             }
         }

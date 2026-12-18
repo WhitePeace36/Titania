@@ -441,6 +441,21 @@ static BSTR alloc_bstr_utf8(const std::string &s)
     return alloc_bstr(w);
 }
 
+static BSTR alloc_bstr_acp(const std::string &s)
+{
+    if (s.empty()) return tt_SysAllocStringLen(nullptr, 0);
+    auto mbtwc = lookup_fn<int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int)>("kernel32", "MultiByteToWideChar");
+    if (mbtwc) {
+        int n = mbtwc(0 /* CP_ACP */, 0, s.data(), (int)s.size(), nullptr, 0);
+        if (n > 0) {
+            std::u16string w((size_t)n, 0);
+            mbtwc(0, 0, s.data(), (int)s.size(), reinterpret_cast<WCHAR *>(w.data()), n);
+            return alloc_bstr(w);
+        }
+    }
+    return alloc_bstr_utf8(s);
+}
+
 static bool ascii_ieq(const std::u16string &a, const std::u16string &b)
 {
     if (a.size() != b.size()) return false;
@@ -1815,7 +1830,7 @@ public:
         if (!EOL || !tt_mem_writable(EOL, sizeof(VARIANT_BOOL))) return E_POINTER;
         pthread_mutex_lock(&mu_);
         if (closed_) { pthread_mutex_unlock(&mu_); return E_FAIL; }
-        if (mode_ != 1) { pthread_mutex_unlock(&mu_); *EOL = VARIANT_TRUE; return CTL_E_BADFILEMODE_; }
+        if (mode_ != 1) { pthread_mutex_unlock(&mu_); *EOL = VARIANT_FALSE; return CTL_E_BADFILEMODE_; }
         int c = peek_char_locked();
         *EOL = (c < 0 || c == '\r' || c == '\n') ? VARIANT_TRUE : VARIANT_FALSE;
         pthread_mutex_unlock(&mu_);
@@ -1854,7 +1869,7 @@ public:
             }
             pthread_mutex_unlock(&mu_);
             if (out.empty()) return CTL_E_ENDOFFILE_;
-            *Text = alloc_bstr_utf8(out);
+            *Text = alloc_bstr_acp(out);
             return *Text ? S_OK : E_OUTOFMEMORY;
         }
     }
@@ -1886,7 +1901,7 @@ public:
                 out.push_back((char)c);
             }
             pthread_mutex_unlock(&mu_);
-            *Text = alloc_bstr_utf8(out);
+            *Text = alloc_bstr_acp(out);
             return *Text ? S_OK : E_OUTOFMEMORY;
         }
     }
@@ -1909,7 +1924,7 @@ public:
             int c;
             while ((c = next_char_locked()) >= 0) out.push_back((char)c);
             pthread_mutex_unlock(&mu_);
-            *Text = alloc_bstr_utf8(out);
+            *Text = alloc_bstr_acp(out);
             return *Text ? S_OK : E_OUTOFMEMORY;
         }
     }
@@ -2029,14 +2044,6 @@ static std::u16string fso_get_file_name(const std::u16string &p)
     return p.substr(pos, n - pos);
 }
 
-static std::u16string fso_get_base_name(const std::u16string &p)
-{
-    std::u16string fn = fso_get_file_name(p);
-    size_t dot = fn.rfind(u'.');
-    if (dot != std::u16string::npos) return fn.substr(0, dot);
-    return fn;
-}
-
 static std::u16string fso_get_ext_name(const std::u16string &p)
 {
     std::u16string fn = fso_get_file_name(p);
@@ -2070,7 +2077,7 @@ static std::u16string fso_build_path(const std::u16string &base, const std::u16s
     bool bsep = is_sep(r.back());
     bool nsep = is_sep(name.front());
     if (bsep && nsep) r.append(name.substr(1));
-    else if (!bsep && !nsep) { r.push_back('\\'); r.append(name); }
+    else if (!bsep && !nsep && r.back() != ':') { r.push_back('\\'); r.append(name); }
     else r.append(name);
     return r;
 }
@@ -2100,7 +2107,9 @@ static HRESULT open_text_stream_file(const std::u16string &path, LONG io_mode, b
     auto ch = lookup_fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
     if (!cf) return E_FAIL;
 
-    DWORD access = (io_mode == 1) ? 0x80000000u /* GENERIC_READ */ : 0x40000000u /* GENERIC_WRITE */;
+    DWORD access = (io_mode == 1) ? 0x80000000u /* GENERIC_READ */
+                 : (io_mode == 8 && format == -2) ? 0xC0000000u /* GENERIC_READ | GENERIC_WRITE */
+                 : 0x40000000u /* GENERIC_WRITE */;
     DWORD share = 0x00000001u /* FILE_SHARE_READ */ | 0x00000002u /* FILE_SHARE_WRITE */;
     DWORD disp = 3; /* OPEN_EXISTING */
     if (io_mode == 2) disp = create ? 2 /* CREATE_ALWAYS */ : 5 /* TRUNCATE_EXISTING */;
@@ -2111,7 +2120,7 @@ static HRESULT open_text_stream_file(const std::u16string &path, LONG io_mode, b
     if (h == (HANDLE)(LONG_PTR)-1 || !h) return CTL_E_FILENOTFOUND_;
 
     bool unicode = (format == -1); /* TristateTrue */
-    if (io_mode == 1 && rf) {
+    if (io_mode == 1 && format != 0 && rf) {
         uint8_t bom[2] = {};
         DWORD got = 0;
         if (rf(h, bom, 2, &got, nullptr) && got == 2 && bom[0] == 0xFF && bom[1] == 0xFE) {
@@ -2121,6 +2130,11 @@ static HRESULT open_text_stream_file(const std::u16string &path, LONG io_mode, b
             sfp(h, 0, &zero, 0 /* FILE_BEGIN */);
         }
     } else if (io_mode == 8 && sfp) {
+        if (format == -2 && rf) {
+            uint8_t bom[2] = {};
+            DWORD got = 0;
+            if (rf(h, bom, 2, &got, nullptr) && got == 2 && bom[0] == 0xFF && bom[1] == 0xFE) unicode = true;
+        }
         int64_t pos = 0;
         sfp(h, 0, &pos, 2 /* FILE_END */);
         if (pos == 0 && unicode && wf) {
@@ -3307,7 +3321,8 @@ public:
         *pbstrResult = nullptr;
         std::u16string p, n;
         if (!safe_read_wstr(Path, &p, true) || !safe_read_wstr(Name, &n, true)) return E_INVALIDARG;
-        return alloc_bstr_or_null(fso_build_path(p, n), pbstrResult);
+        *pbstrResult = alloc_bstr(fso_build_path(p, n));
+        return *pbstrResult ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI GetDriveName(BSTR Path, BSTR *pbstrResult) override
     {
@@ -3339,7 +3354,11 @@ public:
         *pbstrResult = nullptr;
         std::u16string p;
         if (!safe_read_wstr(Path, &p, true)) return E_INVALIDARG;
-        return alloc_bstr_or_null(fso_get_base_name(p), pbstrResult);
+        std::u16string fn = fso_get_file_name(p);
+        if (fn.empty()) return S_OK;
+        size_t dot = fn.rfind(u'.');
+        *pbstrResult = alloc_bstr(dot != std::u16string::npos ? fn.substr(0, dot) : fn);
+        return *pbstrResult ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI GetExtensionName(BSTR Path, BSTR *pbstrResult) override
     {
@@ -3377,7 +3396,11 @@ public:
         if (!safe_read_wstr(DriveSpec, &d, true) || d.empty()) return S_OK;
         char16_t ch = d[0];
         if (ch >= 'a' && ch <= 'z') ch = (char16_t)(ch - 32);
-        if (ch < 'A' || ch > 'Z') return S_OK;
+        bool valid_spec = (ch >= 'A' && ch <= 'Z') &&
+                          (d.size() == 1 ||
+                           (d.size() == 2 && d[1] == ':') ||
+                           (d.size() == 3 && d[1] == ':' && is_sep(d[2])));
+        if (!valid_spec) return S_OK;
         auto gld = lookup_fn<DWORD (WINAPI *)()>("kernel32", "GetLogicalDrives");
         if (gld && (gld() & (1u << (ch - 'A')))) *pfExists = VARIANT_TRUE;
         return S_OK;

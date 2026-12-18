@@ -4140,3 +4140,11 @@ tests/wave_1205_game_diag_dumps.c ^wave_1205_game_diag_dumps\b
 src/loader.cpp            ^(wave_1205_game_diag_dumps|wave_1201_msgbox_caller_code)\b
 src/seh.cpp               ^(wave_1205_game_diag_dumps|wave_1100_arc_aoe3_callsite_diag)\b
 src/ntdll.cpp             ^wave_1205_game_diag_dumps\b
+
+# wave_1207: Wine/Win11 26100 P0 conformance crash fixes (dwrite:font, scrrun:filesystem, crypt32 MS root policy)
+tests/wave_1207_conf_p0_crashes.c ^wave_1207_conf_p0_crashes\b
+src/dwrite.h              ^(dwrite|dwrite2|dwrite3|wave_1186_dwrite_modern_100|wave_1207_conf_p0_crashes)\b
+src/dwrite.cpp            ^(dwrite|dwrite2|dwrite3|wave_1186_dwrite_modern_100|wave_1207_conf_p0_crashes)\b
+src/dwrite_fontset.cpp    ^(dwrite|dwrite2|dwrite3|wave_1186_dwrite_modern_100|wave_1207_conf_p0_crashes)\b
+src/p2_web_script_classes.cpp ^(p2_2_web_xml_script_486|wave_1207_conf_p0_crashes)\b
+src/crypt_chain.cpp       ^(crypt32|wave_1061_wine_conf_crypt32|wave_1207_conf_p0_crashes)\b

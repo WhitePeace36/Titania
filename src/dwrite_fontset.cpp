@@ -314,7 +314,8 @@ struct FontFaceReference final : tt::Com<FontFaceReference, IDWriteFontFaceRefer
     UINT32 WINAPI GetFontAxisValueCount() override { return (UINT32)axis_values.size(); }
     HRESULT WINAPI GetFontAxisValues(DWRITE_FONT_AXIS_VALUE_ *values, UINT32 num_values) override
     {
-        if ((num_values && !values) || num_values < axis_values.size()) return E_INVALIDARG;
+        if (num_values && !values) return E_INVALIDARG;
+        if (num_values < axis_values.size()) return (HRESULT)0x8007007A;   /* E_NOT_SUFFICIENT_BUFFER */
         size_t cb = 0;
         if (!axis_values.empty()) {
             if (!tt::checked_mul(axis_values.size(), sizeof(DWRITE_FONT_AXIS_VALUE_), &cb) || !tt_mem_writable(values, cb)) return E_INVALIDARG;
@@ -333,17 +334,41 @@ tt::ComPtr<FontFaceReference> as_font_face_ref(IDWriteFontFaceReference *r)
     return tt::ComPtr<FontFaceReference>(static_cast<FontFaceReference *>((IDWriteFontFaceReference *)p));
 }
 
+static bool axis_values_equal(const std::vector<DWRITE_FONT_AXIS_VALUE_> &a, const DWRITE_FONT_AXIS_VALUE_ *b, size_t bn)
+{
+    if (a.size() != bn) return false;
+    for (size_t i = 0; i < bn; i++) {
+        if (a[i].axisTag != b[i].axisTag || a[i].value != b[i].value) return false;
+    }
+    return true;
+}
+
 BOOL WINAPI FontFaceReference::Equals(IDWriteFontFaceReference *other)
 {
     if (!other) return FALSE;
     if (other == static_cast<IDWriteFontFaceReference *>(this)) return TRUE;
     if (auto o = as_font_face_ref(other)) {
         if (index != o->index || sims != o->sims) return FALSE;
+        if (!axis_values_equal(axis_values, o->axis_values.data(), o->axis_values.size())) return FALSE;
         if (!unix_path.empty() && !o->unix_path.empty()) return unix_path == o->unix_path ? TRUE : FALSE;
         auto fa = ensure_file(), fb = o->ensure_file();
         return dwrite_font_files_equal(fa.get(), fb.get()) ? TRUE : FALSE;
     }
     if (other->GetFontFaceIndex() != index || other->GetSimulations() != sims) return FALSE;
+    void *p1 = NULL;
+    if (other->QueryInterface(IID_IDWriteFontFaceReference1, &p1) == S_OK && p1) {
+        auto *r1 = static_cast<IDWriteFontFaceReference1 *>(p1);
+        UINT32 oc = r1->GetFontAxisValueCount();
+        bool aeq = (oc == axis_values.size());
+        if (aeq && oc) {
+            std::vector<DWRITE_FONT_AXIS_VALUE_> ov(oc);
+            aeq = !FAILED(r1->GetFontAxisValues(ov.data(), oc)) && axis_values_equal(axis_values, ov.data(), oc);
+        }
+        r1->Release();
+        if (!aeq) return FALSE;
+    } else if (!axis_values.empty()) {
+        return FALSE;
+    }
     IDWriteFontFile *of = NULL;
     if (FAILED(other->GetFontFile(&of)) || !of) return FALSE;
     auto fa = ensure_file();
@@ -1104,8 +1129,10 @@ tt::ComPtr<FontSet> as_font_set(IDWriteFontSet *fs)
 
 struct FontSetBuilder final : tt::Com<FontSetBuilder, IDWriteFontSetBuilder2> {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    tt::ComPtr<tt::IUnknown> factory;
     std::vector<std::shared_ptr<FontSetEntry>> entries;
 
+    explicit FontSetBuilder(tt::IUnknown *f = nullptr) : factory(f) { if (f) f->AddRef(); }
     ~FontSetBuilder() { pthread_mutex_destroy(&lock); }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -1432,24 +1459,24 @@ HRESULT dwrite_get_system_font_set2(IDWriteFontSet2 **out)
     return S_OK;
 }
 
-HRESULT dwrite_create_font_set_builder(IDWriteFontSetBuilder **out)
+HRESULT dwrite_create_font_set_builder(IDWriteFontSetBuilder **out, tt::IUnknown *factory)
 {
     if (!out) return E_INVALIDARG;
-    *out = new (std::nothrow) tt_dwrite_fontset::FontSetBuilder();
+    *out = new (std::nothrow) tt_dwrite_fontset::FontSetBuilder(factory);
     return *out ? S_OK : E_OUTOFMEMORY;
 }
 
-HRESULT dwrite_create_font_set_builder1(IDWriteFontSetBuilder1 **out)
+HRESULT dwrite_create_font_set_builder1(IDWriteFontSetBuilder1 **out, tt::IUnknown *factory)
 {
     if (!out) return E_INVALIDARG;
-    *out = new (std::nothrow) tt_dwrite_fontset::FontSetBuilder();
+    *out = new (std::nothrow) tt_dwrite_fontset::FontSetBuilder(factory);
     return *out ? S_OK : E_OUTOFMEMORY;
 }
 
-HRESULT dwrite_create_font_set_builder2(IDWriteFontSetBuilder2 **out)
+HRESULT dwrite_create_font_set_builder2(IDWriteFontSetBuilder2 **out, tt::IUnknown *factory)
 {
     if (!out) return E_INVALIDARG;
-    *out = new (std::nothrow) tt_dwrite_fontset::FontSetBuilder();
+    *out = new (std::nothrow) tt_dwrite_fontset::FontSetBuilder(factory);
     return *out ? S_OK : E_OUTOFMEMORY;
 }
 

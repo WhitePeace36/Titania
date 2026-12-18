@@ -1089,9 +1089,9 @@ HRESULT dwrite_create_font_set1_from_descs(const std::vector<DWriteFontDesc> &de
 HRESULT dwrite_get_system_font_set(IDWriteFontSet **out);
 HRESULT dwrite_get_system_font_set1(IDWriteFontSet1 **out);
 HRESULT dwrite_get_system_font_set2(IDWriteFontSet2 **out);
-HRESULT dwrite_create_font_set_builder(IDWriteFontSetBuilder **out);
-HRESULT dwrite_create_font_set_builder1(IDWriteFontSetBuilder1 **out);
-HRESULT dwrite_create_font_set_builder2(IDWriteFontSetBuilder2 **out);
+HRESULT dwrite_create_font_set_builder(IDWriteFontSetBuilder **out, tt::IUnknown *factory = nullptr);
+HRESULT dwrite_create_font_set_builder1(IDWriteFontSetBuilder1 **out, tt::IUnknown *factory = nullptr);
+HRESULT dwrite_create_font_set_builder2(IDWriteFontSetBuilder2 **out, tt::IUnknown *factory = nullptr);
 HRESULT dwrite_create_collection_from_font_set(IDWriteFontSet *fontset, IDWriteFontCollection1 **out,
     DWRITE_FONT_FAMILY_MODEL_ model = DWRITE_FONT_FAMILY_MODEL_WEIGHT_STRETCH_STYLE_);
 HRESULT dwrite_create_download_queue(IDWriteFontDownloadQueue **out);

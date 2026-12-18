@@ -286,15 +286,15 @@ static void test_factory5_containers_and_loaders(IDWriteFactory8 *f8)
     const void *real_ptr = NULL; void *real_ctx = NULL;
     CHECK(IDWriteFontFileStream_ReadFileFragment(sstream, &real_ptr, 0, real_sz, &real_ctx) == S_OK && real_ptr != NULL);
 
-    /* Unregistered InMemoryFontFileLoader fails */
+    /* Unregistered InMemoryFontFileLoader fails, yet Win11 26100 still retains slot 0 in GetFileCount */
     IDWriteFontFile *mem_file = (IDWriteFontFile *)BAD_PTR;
     CHECK(IDWriteInMemoryFontFileLoader_CreateInMemoryFontFileReference(mem_ldr, f0, real_ptr, (UINT32)real_sz, NULL, &mem_file) == E_INVALIDARG && mem_file == NULL);
-    CHECK(IDWriteInMemoryFontFileLoader_GetFileCount(mem_ldr) == 0);
+    CHECK(IDWriteInMemoryFontFileLoader_GetFileCount(mem_ldr) == 1);
 
     /* Register and create in-memory font file (copied mode, owner == NULL) */
     CHECK(IDWriteFactory_RegisterFontFileLoader(f0, (IDWriteFontFileLoader *)mem_ldr) == S_OK);
     CHECK(IDWriteInMemoryFontFileLoader_CreateInMemoryFontFileReference(mem_ldr, f0, real_ptr, (UINT32)real_sz, NULL, &mem_file) == S_OK && mem_file != NULL);
-    CHECK(IDWriteInMemoryFontFileLoader_GetFileCount(mem_ldr) == 1);
+    CHECK(IDWriteInMemoryFontFileLoader_GetFileCount(mem_ldr) == 2);
 
     BOOL sup = FALSE; DWRITE_FONT_FILE_TYPE ft = 0; DWRITE_FONT_FACE_TYPE fct = 0; UINT32 nfaces = 0;
     CHECK(IDWriteFontFile_Analyze(mem_file, &sup, &ft, &fct, &nfaces) == S_OK && sup && nfaces >= 1);
@@ -309,7 +309,7 @@ static void test_factory5_containers_and_loaders(IDWriteFactory8 *f8)
     IDWriteFontFile *owned_file = NULL;
     CHECK(IDWriteInMemoryFontFileLoader_CreateInMemoryFontFileReference(mem_ldr, f0, real_ptr, (UINT32)real_sz, &owner.iface, &owned_file) == S_OK && owned_file != NULL);
     CHECK(owner.refs == 2);
-    CHECK(IDWriteInMemoryFontFileLoader_GetFileCount(mem_ldr) == 2);
+    CHECK(IDWriteInMemoryFontFileLoader_GetFileCount(mem_ldr) == 3);
     IDWriteFontFile_Release(owned_file);
     CHECK(IDWriteFactory_UnregisterFontFileLoader(f0, (IDWriteFontFileLoader *)mem_ldr) == S_OK);
     IDWriteInMemoryFontFileLoader_Release(mem_ldr);
