@@ -507,7 +507,11 @@ void msg_close_handle(void *h)
 /* the stream callback; STATUS_ACCESS_VIOLATION without one (Windows faults on it) */
 bool emit(msg_t *m, const BYTE *d, size_t n, bool final)
 {
-    if (!m->si.pfnStreamOutput) { tt_set_last_error(STATUS_ACCESS_VIOLATION_); return false; }
+    if (!m->si.pfnStreamOutput || !tt_mem_readable((const void *)m->si.pfnStreamOutput, 1)) {
+        tt_set_last_error(STATUS_ACCESS_VIOLATION_);
+        return false;
+    }
+    tt::AppCall app;
     return m->si.pfnStreamOutput(m->si.pvArg, (BYTE *)d, (DWORD)n, final ? TRUE : FALSE);
 }
 bool emit(msg_t *m, const bytes &b, bool final) { return emit(m, b.data(), b.size(), final); }

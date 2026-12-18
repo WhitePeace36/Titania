@@ -2525,11 +2525,13 @@ static WINAPI HRESULT tt_CryptXmlEnumAlgorithmInfo(DWORD dwGroupId, DWORD dwFlag
                                                    PFN_CRYPT_XML_ENUM_ALGORITHM_INFO_ pfnEnumAlgInfo)
 {
     (void)dwFlags;
-    if (!pfnEnumAlgInfo) return HR_E_INVALIDARG;
+    if (!pfnEnumAlgInfo || !tt_mem_readable((const void *)pfnEnumAlgInfo, 1)) return HR_E_INVALIDARG;
     size_t count = sizeof(kAlgorithmInfoTable) / sizeof(kAlgorithmInfoTable[0]);
     for (size_t i = 0; i < count; i++) {
         if (dwGroupId != 0 && kAlgorithmInfoTable[i].dwGroupId != dwGroupId) continue;
-        if (!pfnEnumAlgInfo(&kAlgorithmInfoTable[i], pvArg)) break;
+        BOOL cont = FALSE;
+        { tt::AppCall app; cont = pfnEnumAlgInfo(&kAlgorithmInfoTable[i], pvArg); }
+        if (!cont) break;
     }
     return HR_S_OK;
 }
@@ -2897,7 +2899,8 @@ static WINAPI HRESULT tt_CryptXmlDigestReference(HCRYPTXML_ hReference, DWORD dw
     if (!tt_probe_read_range(pDataProviderIn, sizeof(*pDataProviderIn), &pst)) return HR_E_INVALIDARG;
     CRYPT_XML_DATA_PROVIDER_ dp{};
     memcpy(&dp, pDataProviderIn, sizeof(dp));
-    if (!dp.pfnRead) return HR_E_INVALIDARG;
+    if (!dp.pfnRead || !tt_mem_readable((const void *)dp.pfnRead, 1)) return HR_E_INVALIDARG;
+    if (dp.pfnClose && !tt_mem_readable((const void *)dp.pfnClose, 1)) return HR_E_INVALIDARG;
 
     HandleEntry e;
     if (!lookup_handle(hReference, e) || e.kind != HandleKind::Ref ||
@@ -2927,7 +2930,7 @@ static WINAPI HRESULT tt_CryptXmlDigestReference(HCRYPTXML_ hReference, DWORD dw
     HRESULT read_hr = HR_S_OK;
     for (;;) {
         ULONG got = 0;
-        read_hr = dp.pfnRead(dp.pvCallbackState, buf.data(), chunk_sz, &got);
+        { tt::AppCall app; read_hr = dp.pfnRead(dp.pvCallbackState, buf.data(), chunk_sz, &got); }
         if (read_hr < 0) break;
         if (got > chunk_sz) { read_hr = HR_E_INVALIDARG; break; }
         if (got > 0) {
@@ -2943,7 +2946,7 @@ static WINAPI HRESULT tt_CryptXmlDigestReference(HCRYPTXML_ hReference, DWORD dw
         }
         if (read_hr == HR_S_FALSE || got == 0) { read_hr = HR_S_OK; break; }
     }
-    if (dp.pfnClose) dp.pfnClose(dp.pvCallbackState);
+    if (dp.pfnClose) { tt::AppCall app; dp.pfnClose(dp.pvCallbackState); }
 
     if (read_hr < 0) {
         EVP_MD_CTX_free(ctx);
@@ -3246,7 +3249,7 @@ static WINAPI HRESULT tt_CryptXmlEncode(HCRYPTXML_ hCryptXml, CRYPT_XML_CHARSET_
                                         const CRYPT_XML_PROPERTY_ *rgProperty, ULONG cProperty,
                                         void *pvCallbackState, PFN_CRYPT_XML_WRITE_CALLBACK_ pfnWrite)
 {
-    if (!hCryptXml || !pfnWrite) return HR_E_INVALIDARG;
+    if (!hCryptXml || !pfnWrite || !tt_mem_readable((const void *)pfnWrite, 1)) return HR_E_INVALIDARG;
     if (cProperty > 0 && !rgProperty) return HR_E_INVALIDARG;
     NTSTATUS pst = 0;
     if (cProperty > 0) {
@@ -3338,6 +3341,7 @@ static WINAPI HRESULT tt_CryptXmlEncode(HCRYPTXML_ hCryptXml, CRYPT_XML_CHARSET_
     }
 
     /* Invoke guest write callback with NO locks held */
+    tt::AppCall app;
     return pfnWrite(pvCallbackState, out.data(), (ULONG)out.size());
 }
 

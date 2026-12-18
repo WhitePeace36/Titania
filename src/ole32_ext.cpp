@@ -2003,12 +2003,15 @@ public:
     HRESULT WINAPI Draw(DWORD aspect, LONG, void *, void *, HDC, HDC hdc, const RECT_ *bounds, const RECT_ *, BOOL (WINAPI *pfnContinue)(ULONG_PTR), ULONG_PTR dwContinue) override
     {
         if (!hdc || !bounds) return E_INVALIDARG;
+        if (pfnContinue && !tt_mem_readable((const void *)pfnContinue, 1)) return E_INVALIDARG;
         /* only a picture format draws: a cached CF_TEXT or other data leaves the view blank (Windows) */
         static const WORD drawable[] = { 3 /* CF_METAFILEPICT */, 14 /* CF_ENHMETAFILE */, 8 /* CF_DIB, CF_BITMAP */ };
         MedBox *found = nullptr;
         for (WORD cf : drawable) if ((found = ensure_slot_box(aspect, cf, nullptr))) break;
         if (!found) return OLE_E_BLANK_;
-        HRESULT hr = pfnContinue && !pfnContinue(dwContinue) ? E_ABORT_ : draw_medium(found->med, hdc, bounds);
+        BOOL cont = TRUE;
+        if (pfnContinue) { tt::AppCall app; cont = pfnContinue(dwContinue); }
+        HRESULT hr = !cont ? E_ABORT_ : draw_medium(found->med, hdc, bounds);
         found->release();
         return hr;
     }
@@ -2995,15 +2998,28 @@ struct SPV_ {
 };
 void pma_free(PMemoryAllocator_ *pma, void *p)
 {
-    IMemAllocVtbl_ *v = pma ? (IMemAllocVtbl_ *)pma->vtbl : nullptr;
-    if (v && v->Allocate) { if (v->Free) v->Free(pma, p); }
-    else co_free(p);
+    if (pma && tt_mem_readable(pma, sizeof(*pma)) && pma->vtbl && tt_mem_readable(pma->vtbl, sizeof(IMemAllocVtbl_))) {
+        IMemAllocVtbl_ *v = (IMemAllocVtbl_ *)pma->vtbl;
+        if (v->Allocate) {
+            if (v->Free && tt_mem_readable((const void *)v->Free, 1)) { tt::AppCall app; v->Free(pma, p); }
+            return;
+        }
+    }
+    co_free(p);
 }
 void *pma_alloc(PMemoryAllocator_ *pma, ULONG n)
 {
-    if (pma && pma->vtbl) {
-        IMemAllocVtbl_ *v = (IMemAllocVtbl_ *)pma->vtbl;
-        if (v->Allocate) return v->Allocate(pma, n ? n : 1);
+    if (pma) {
+        if (!tt_mem_readable(pma, sizeof(*pma))) return nullptr;
+        if (pma->vtbl) {
+            if (!tt_mem_readable(pma->vtbl, sizeof(IMemAllocVtbl_))) return nullptr;
+            IMemAllocVtbl_ *v = (IMemAllocVtbl_ *)pma->vtbl;
+            if (v->Allocate) {
+                if (!tt_mem_readable((const void *)v->Allocate, 1)) return nullptr;
+                tt::AppCall app;
+                return v->Allocate(pma, n ? n : 1);
+            }
+        }
     }
     return co_alloc(n ? n : 1);
 }
@@ -3903,23 +3919,37 @@ static WINAPI HRESULT tt_OleRegEnumFormatEtc(const GUID *clsid, DWORD dir, IEnum
 
 /* ================================================================== OLESTREAM <-> IStorage */
 
-static bool olestm_put_u32(OLESTREAM_ *s, DWORD v) { return s->lpstbl->Put(s, &v, 4) == 4; }
-static bool olestm_get_u32(OLESTREAM_ *s, DWORD *v) { return s->lpstbl->Get(s, v, 4) == 4; }
+static DWORD olestm_put(OLESTREAM_ *s, DWORD (WINAPI *put_fn)(void *, const void *, DWORD), const void *buf, DWORD n)
+{
+    tt::AppCall app;
+    return put_fn(s, buf, n);
+}
+static DWORD olestm_get(OLESTREAM_ *s, DWORD (WINAPI *get_fn)(void *, void *, DWORD), void *buf, DWORD n)
+{
+    tt::AppCall app;
+    return get_fn(s, buf, n);
+}
+static bool olestm_put_u32(OLESTREAM_ *s, DWORD (WINAPI *put_fn)(void *, const void *, DWORD), DWORD v) { return olestm_put(s, put_fn, &v, 4) == 4; }
+static bool olestm_get_u32(OLESTREAM_ *s, DWORD (WINAPI *get_fn)(void *, void *, DWORD), DWORD *v) { return olestm_get(s, get_fn, v, 4) == 4; }
 
 static WINAPI HRESULT tt_OleConvertIStorageToOLESTREAM(IStorage *stg, OLESTREAM_ *os)
 {
-    if (!stg || !os || !os->lpstbl || !os->lpstbl->Put) return E_INVALIDARG;
+    if (!stg || !os || !tt_mem_readable(os, sizeof(*os)) || !os->lpstbl ||
+        !tt_mem_readable(os->lpstbl, sizeof(*os->lpstbl)))
+        return E_INVALIDARG;
+    auto put_fn = os->lpstbl->Put;
+    if (!put_fn || !tt_mem_readable((const void *)put_fn, 1)) return E_INVALIDARG;
     GUID clsid = {};
     api<HRESULT (WINAPI *)(IStorage *, GUID *)>("ole32", "ReadClassStg")(stg, &clsid);
     /* Write OLE 1.0 header: version (0x00000501), format (OT_EMBEDDED=2), class string, topic, item, native data */
-    if (!olestm_put_u32(os, 0x00000501u) || !olestm_put_u32(os, 2u)) return (HRESULT)0x800401C1; /* CONVERT10_E_OLESTREAM_PUT */
+    if (!olestm_put_u32(os, put_fn, 0x00000501u) || !olestm_put_u32(os, put_fn, 2u)) return (HRESULT)0x800401C1; /* CONVERT10_E_OLESTREAM_PUT */
     char cls_str[40];
     snprintf(cls_str, sizeof cls_str, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
              clsid.d1, clsid.d2, clsid.d3, clsid.d4[0], clsid.d4[1], clsid.d4[2], clsid.d4[3],
              clsid.d4[4], clsid.d4[5], clsid.d4[6], clsid.d4[7]);
     DWORD clen = (DWORD)strlen(cls_str) + 1;
-    if (!olestm_put_u32(os, clen) || os->lpstbl->Put(os, cls_str, clen) != clen) return (HRESULT)0x800401C1;
-    if (!olestm_put_u32(os, 0) || !olestm_put_u32(os, 0)) return (HRESULT)0x800401C1; /* empty topic & item */
+    if (!olestm_put_u32(os, put_fn, clen) || olestm_put(os, put_fn, cls_str, clen) != clen) return (HRESULT)0x800401C1;
+    if (!olestm_put_u32(os, put_fn, 0) || !olestm_put_u32(os, put_fn, 0)) return (HRESULT)0x800401C1; /* empty topic & item */
     /* Try reading \1Ole10Native stream if present */
     IStream *nat = nullptr;
     WCHAR nat_name[] = { 1, 'O', 'l', 'e', '1', '0', 'N', 'a', 't', 'i', 'v', 'e', 0 };
@@ -3936,8 +3966,8 @@ static WINAPI HRESULT tt_OleConvertIStorageToOLESTREAM(IStorage *stg, OLESTREAM_
         nat->Release();
     }
     DWORD plen = (DWORD)payload.size();
-    if (!olestm_put_u32(os, plen)) return (HRESULT)0x800401C1;
-    if (plen && os->lpstbl->Put(os, payload.data(), plen) != plen) return (HRESULT)0x800401C1;
+    if (!olestm_put_u32(os, put_fn, plen)) return (HRESULT)0x800401C1;
+    if (plen && olestm_put(os, put_fn, payload.data(), plen) != plen) return (HRESULT)0x800401C1;
     return S_OK;
 }
 static WINAPI HRESULT tt_OleConvertIStorageToOLESTREAMEx(IStorage *stg, WORD cf, LONG w, LONG h, DWORD sz, STGMEDIUM_ *med, OLESTREAM_ *os)
@@ -3948,19 +3978,23 @@ static WINAPI HRESULT tt_OleConvertIStorageToOLESTREAMEx(IStorage *stg, WORD cf,
 static WINAPI HRESULT tt_OleConvertOLESTREAMToIStorage(OLESTREAM_ *os, IStorage *stg, const void *ptd)
 {
     (void)ptd;
-    if (!os || !os->lpstbl || !os->lpstbl->Get || !stg) return E_INVALIDARG;
+    if (!os || !tt_mem_readable(os, sizeof(*os)) || !os->lpstbl ||
+        !tt_mem_readable(os->lpstbl, sizeof(*os->lpstbl)) || !stg)
+        return E_INVALIDARG;
+    auto get_fn = os->lpstbl->Get;
+    if (!get_fn || !tt_mem_readable((const void *)get_fn, 1)) return E_INVALIDARG;
     DWORD ver = 0, fmt = 0, clen = 0, tlen = 0, ilen = 0, plen = 0;
-    if (!olestm_get_u32(os, &ver) || !olestm_get_u32(os, &fmt) || !olestm_get_u32(os, &clen) || clen > 1024)
+    if (!olestm_get_u32(os, get_fn, &ver) || !olestm_get_u32(os, get_fn, &fmt) || !olestm_get_u32(os, get_fn, &clen) || clen > 1024)
         return (HRESULT)0x800401C0; /* CONVERT10_E_OLESTREAM_GET */
     std::vector<char> cls(clen + 1, 0);
-    if (clen && os->lpstbl->Get(os, cls.data(), clen) != clen) return (HRESULT)0x800401C0;
-    if (!olestm_get_u32(os, &tlen) || tlen > 4096) return (HRESULT)0x800401C0;
-    if (tlen) { std::vector<char> skip(tlen); if (os->lpstbl->Get(os, skip.data(), tlen) != tlen) return (HRESULT)0x800401C0; }
-    if (!olestm_get_u32(os, &ilen) || ilen > 4096) return (HRESULT)0x800401C0;
-    if (ilen) { std::vector<char> skip(ilen); if (os->lpstbl->Get(os, skip.data(), ilen) != ilen) return (HRESULT)0x800401C0; }
-    if (!olestm_get_u32(os, &plen) || plen > (64u << 20)) return (HRESULT)0x800401C0;
+    if (clen && olestm_get(os, get_fn, cls.data(), clen) != clen) return (HRESULT)0x800401C0;
+    if (!olestm_get_u32(os, get_fn, &tlen) || tlen > 4096) return (HRESULT)0x800401C0;
+    if (tlen) { std::vector<char> skip(tlen); if (olestm_get(os, get_fn, skip.data(), tlen) != tlen) return (HRESULT)0x800401C0; }
+    if (!olestm_get_u32(os, get_fn, &ilen) || ilen > 4096) return (HRESULT)0x800401C0;
+    if (ilen) { std::vector<char> skip(ilen); if (olestm_get(os, get_fn, skip.data(), ilen) != ilen) return (HRESULT)0x800401C0; }
+    if (!olestm_get_u32(os, get_fn, &plen) || plen > (64u << 20)) return (HRESULT)0x800401C0;
     std::vector<uint8_t> payload(plen);
-    if (plen && os->lpstbl->Get(os, payload.data(), plen) != plen) return (HRESULT)0x800401C0;
+    if (plen && olestm_get(os, get_fn, payload.data(), plen) != plen) return (HRESULT)0x800401C0;
     GUID c = {};
     if (clen > 0) {
         WCHAR wcls[128] = {};
@@ -4596,8 +4630,14 @@ static void *um_alloc(const ULONG *flags, size_t n)
     if (flags && tt_mem_readable(flags, sizeof(USER_MARSHAL_CB_))) {
         USER_MARSHAL_CB_ cb;
         memcpy(&cb, flags, sizeof cb);
-        if (cb.Signature == 0x55535243u && cb.pStubMsg && tt_mem_readable(cb.pStubMsg, sizeof(MIDL_STUB_MESSAGE_)) && cb.pStubMsg->pfnAllocate)
-            return cb.pStubMsg->pfnAllocate(n);
+        if (cb.Signature == 0x55535243u && cb.pStubMsg && tt_mem_readable(cb.pStubMsg, sizeof(MIDL_STUB_MESSAGE_))) {
+            auto alloc_fn = cb.pStubMsg->pfnAllocate;
+            if (alloc_fn) {
+                if (!tt_mem_readable((const void *)alloc_fn, 1)) return nullptr;
+                tt::AppCall app;
+                return alloc_fn(n);
+            }
+        }
     }
     return co_alloc(n);
 }
@@ -4607,9 +4647,15 @@ static void um_free(const ULONG *flags, void *p)
     if (flags && tt_mem_readable(flags, sizeof(USER_MARSHAL_CB_))) {
         USER_MARSHAL_CB_ cb;
         memcpy(&cb, flags, sizeof cb);
-        if (cb.Signature == 0x55535243u && cb.pStubMsg && tt_mem_readable(cb.pStubMsg, sizeof(MIDL_STUB_MESSAGE_)) && cb.pStubMsg->pfnFree) {
-            cb.pStubMsg->pfnFree(p);
-            return;
+        if (cb.Signature == 0x55535243u && cb.pStubMsg && tt_mem_readable(cb.pStubMsg, sizeof(MIDL_STUB_MESSAGE_))) {
+            auto free_fn = cb.pStubMsg->pfnFree;
+            if (free_fn) {
+                if (tt_mem_readable((const void *)free_fn, 1)) {
+                    tt::AppCall app;
+                    free_fn(p);
+                }
+                return;
+            }
         }
     }
     co_free(p);

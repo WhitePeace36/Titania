@@ -40,8 +40,11 @@ namespace {
 bool verify_para_ok(const VERIFY_MESSAGE_PARA_ *p)
 {
     /* Windows accepts V1 (up to pvGetArg) and V2 (Win8+ CRYPT_VERIFY_MESSAGE_PARA_HAS_EXTRA_FIELDS with pStrongSignPara) */
-    return p && (p->cbSize == offsetof(VERIFY_MESSAGE_PARA_, pStrongSignPara) || p->cbSize == sizeof *p) &&
-           (p->dwMsgAndCertEncodingType & 0xFFFF0000) == 0x10000;
+    if (!p || !tt_mem_readable(p, sizeof(DWORD))) return false;
+    if (p->cbSize != offsetof(VERIFY_MESSAGE_PARA_, pStrongSignPara) && p->cbSize != sizeof *p) return false;
+    if (!tt_mem_readable(p, p->cbSize)) return false;
+    if (p->pfnGetSignerCertificate && !tt_mem_readable((const void *)p->pfnGetSignerCertificate, 1)) return false;
+    return (p->dwMsgAndCertEncodingType & 0xFFFF0000) == 0x10000;
 }
 /* the signer at index of a decoded message: its certificate (pfnGetSignerCertificate, or from the
  * message's certificates) and the signature */
@@ -56,9 +59,17 @@ BOOL verify_signer(const VERIFY_MESSAGE_PARA_ *para, DWORD index, void *h, const
     if (!param(h, 7, index, ci.data(), &l)) return FALSE;
     void *store = api<open_store_t>("CertOpenStore")((const char *)1 /* CERT_STORE_PROV_MSG */, para->dwMsgAndCertEncodingType, para->hCryptProv, 0, h);
     if (!store) return FALSE;
-    const CERT_CONTEXT *c = para->pfnGetSignerCertificate
-        ? para->pfnGetSignerCertificate(para->pvGetArg, para->dwMsgAndCertEncodingType, (CERT_INFO *)ci.data(), store)
-        : api<const CERT_CONTEXT *(WINAPI *)(void *, DWORD, const void *)>("CertGetSubjectCertificateFromStore")(store, 0x10001, ci.data());   /* any encoding type (as on Windows) */
+    const CERT_CONTEXT *c = nullptr;
+    if (para->pfnGetSignerCertificate) {
+        if (!tt_mem_readable((const void *)para->pfnGetSignerCertificate, 1)) {
+            api<close_store_t>("CertCloseStore")(store, 0);
+            return fail(E_INVALIDARG_);
+        }
+        tt::AppCall app;
+        c = para->pfnGetSignerCertificate(para->pvGetArg, para->dwMsgAndCertEncodingType, (CERT_INFO *)ci.data(), store);
+    } else {
+        c = api<const CERT_CONTEXT *(WINAPI *)(void *, DWORD, const void *)>("CertGetSubjectCertificateFromStore")(store, 0x10001, ci.data());   /* any encoding type (as on Windows) */
+    }
     api<close_store_t>("CertCloseStore")(store, 0);
     if (!c) return fail(E_NOT_FOUND_);
     /* signer index itself (bug: CMSG_CTRL_VERIFY_SIGNATURE took the first signer of that certificate) */

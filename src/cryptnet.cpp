@@ -110,8 +110,10 @@ __thread ThreadCancelState tls_cancel;
 
 bool is_cancelled()
 {
-    if (tls_cancel.installed && tls_cancel.pfn)
+    if (tls_cancel.installed && tls_cancel.pfn && tt_mem_readable((const void *)tls_cancel.pfn, 1)) {
+        tt::AppCall app;
         return tls_cancel.pfn(0, (void *)tls_cancel.arg) != FALSE;
+    }
     return false;
 }
 
@@ -873,7 +875,7 @@ static WINAPI BOOL tt_CryptRetrieveObjectByUrlA(const char *pszUrl, const char *
 
 static WINAPI BOOL tt_CryptInstallCancelRetrieval(PFN_CRYPT_CANCEL_RETRIEVAL_ pfnCancel, const void *pvArg, DWORD dwFlags, void *pvReserved)
 {
-    if (!pfnCancel || dwFlags || pvReserved) return fail(ERROR_INVALID_PARAMETER);
+    if (!pfnCancel || !tt_mem_readable((const void *)pfnCancel, 1) || dwFlags || pvReserved) return fail(ERROR_INVALID_PARAMETER);
     if (tls_cancel.installed) return fail(ERROR_ALREADY_EXISTS_);
     tls_cancel.installed = true;
     tls_cancel.pfn = pfnCancel;
@@ -1225,7 +1227,7 @@ static WINAPI void tt_CryptnetWlxLogoffEvent(void *pInfo)
 static WINAPI BOOL tt_I_CryptNetEnumUrlCacheEntry(DWORD dwFlags, void *pfnEnumCallback, void *pvArg, void *pvReserved)
 {
     (void)dwFlags; (void)pvArg; (void)pvReserved;
-    if (!pfnEnumCallback) return fail(ERROR_INVALID_PARAMETER);
+    if (!pfnEnumCallback || !tt_mem_readable(pfnEnumCallback, 1)) return fail(ERROR_INVALID_PARAMETER);
     return TRUE;
 }
 

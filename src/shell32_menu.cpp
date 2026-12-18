@@ -267,7 +267,17 @@ private:
     HRESULT ask(UINT msg, WPARAM w, LPARAM l)
     {
         if (!data_ && !items_.empty()) data_ = data_object(hwnd_);
-        return cb_fn_ ? cb_fn_(psf_, hwnd_, data_, msg, w, l) : cb_obj_->CallBack(psf_, hwnd_, data_, msg, w, l);
+        if (cb_fn_) {
+            if (!tt_mem_readable((const void *)cb_fn_, 1)) return E_INVALIDARG;
+            tt::AppCall app;
+            return cb_fn_(psf_, hwnd_, data_, msg, w, l);
+        }
+        if (!cb_obj_ || !tt_mem_readable(cb_obj_, sizeof(void *))) return E_INVALIDARG;
+        void *const *vtbl = *(void *const *const *)cb_obj_;
+        if (!vtbl || !tt_mem_readable(vtbl, 4 * sizeof(void *)) || !vtbl[3] || !tt_mem_readable(vtbl[3], 1))
+            return E_INVALIDARG;
+        tt::AppCall app;
+        return cb_obj_->CallBack(psf_, hwnd_, data_, msg, w, l);
     }
 
     std::vector<const void *> pointers() const
@@ -490,7 +500,16 @@ HRESULT make_menu(HWND hwnd, const void *folder, UINT n, const void **pidls, ISh
                   const GUID &riid, void **out)
 {
     if (psf && !tt_shell::can_read(psf, sizeof(void *))) return E_INVALIDARG;
-    if (cb && !tt_shell::can_read(cb, sizeof(void *))) return E_INVALIDARG;
+    if (fn && !tt_mem_readable((const void *)fn, 1)) return E_INVALIDARG;
+    if (cb) {
+        if (!tt_shell::can_read(cb, sizeof(void *))) return E_INVALIDARG;
+        void *const *vtbl = *(void *const *const *)cb;
+        if (!vtbl || !tt_mem_readable(vtbl, 4 * sizeof(void *)) ||
+            !vtbl[1] || !tt_mem_readable(vtbl[1], 1) ||
+            !vtbl[2] || !tt_mem_readable(vtbl[2], 1) ||
+            !vtbl[3] || !tt_mem_readable(vtbl[3], 1))
+            return E_INVALIDARG;
+    }
     Pidl dir = tt_shell::pidl_copy(folder);
     if (folder && dir.empty()) return E_INVALIDARG;
     size_t bytes = 0;

@@ -260,9 +260,15 @@ static void add_well_known_groups(std::vector<AuthzSidEntry> &groups)
 static bool populate_dynamic_groups(HANDLE hctx, AuthzClientCtx &ctx, PFN_AUTHZ_COMPUTE_DYNAMIC_GROUPS_ cb, void *dyn_arg)
 {
     if (!cb) return true;
+    if (!tt_mem_readable((const void *)cb, 1)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
     SID_AND_ATTRIBUTES_A_ *sa = nullptr, *rsa = nullptr;
     DWORD cnt = 0, rcnt = 0;
-    if (!cb(hctx, dyn_arg, &sa, &cnt, &rsa, &rcnt)) return false;
+    BOOL ok = FALSE;
+    { tt::AppCall app; ok = cb(hctx, dyn_arg, &sa, &cnt, &rsa, &rcnt); }
+    if (!ok) return false;
     if (sa && cnt > 0 && cnt <= 256 && tt_mem_readable(sa, cnt * sizeof(SID_AND_ATTRIBUTES_A_))) {
         for (DWORD i = 0; i < cnt; i++) {
             std::vector<BYTE> b;
@@ -315,6 +321,12 @@ static WINAPI BOOL tt_AuthzInitializeResourceManager(DWORD flags, PFN_AUTHZ_DYNA
     }
     std::u16string name;
     if (!read_wstr_u16(managername, name, 512)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if ((access_checker && !tt_mem_readable((const void *)access_checker, 1)) ||
+        (compute_dyn_groups && !tt_mem_readable((const void *)compute_dyn_groups, 1)) ||
+        (free_dyn_groups && !tt_mem_readable((const void *)free_dyn_groups, 1))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -528,9 +540,9 @@ static WINAPI BOOL tt_AuthzFreeContext(HANDLE client_context)
         p2 = it->second.dyn_restricted_ptr;
         st.ctxs.erase(it);
     }
-    if (free_cb) {
-        if (p1) free_cb(p1);
-        if (p2) free_cb(p2);
+    if (free_cb && tt_mem_readable((const void *)free_cb, 1)) {
+        if (p1) { tt::AppCall app; free_cb(p1); }
+        if (p2) { tt::AppCall app; free_cb(p2); }
     }
     return TRUE;
 }
@@ -648,9 +660,14 @@ static WINAPI BOOL tt_AuthzAccessCheck(DWORD flags, HANDLE client_context, AUTHZ
                 if (ace.Header.AceType == ACCESS_ALLOWED_CALLBACK_ACE_TYPE_ ||
                     ace.Header.AceType == ACCESS_DENIED_CALLBACK_ACE_TYPE_) {
                     if (!ctx_copy.access_check_cb) continue;
-                    BOOL applicable = FALSE;
-                    if (!ctx_copy.access_check_cb(client_context, ace_ptr, req.OptionalArguments, &applicable))
+                    if (!tt_mem_readable((const void *)ctx_copy.access_check_cb, 1)) {
+                        tt_set_last_error(ERROR_INVALID_PARAMETER);
                         return FALSE;
+                    }
+                    BOOL applicable = FALSE;
+                    BOOL cb_ok = FALSE;
+                    { tt::AppCall app; cb_ok = ctx_copy.access_check_cb(client_context, ace_ptr, req.OptionalArguments, &applicable); }
+                    if (!cb_ok) return FALSE;
                     if (!applicable) continue;
                 }
 

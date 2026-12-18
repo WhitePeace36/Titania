@@ -3879,3 +3879,14 @@ src/d3dkmt.cpp            ^(kmt_keyed_mutex_shm_506|wave_1170_core_vm_sync_loade
 src/actctx.cpp            ^(sxs|wave_1170_core_vm_sync_loader_fixes)\b
 src/user32_display.cpp    ^(display|dpi|wave_1170_core_vm_sync_loader_fixes)\b
 src/licensing.cpp         ^(licensing|wave_1170_core_vm_sync_loader_fixes)\b
+# wave_1176: Class 2 guest function-pointer callback probes + tt::AppCall (Pass 1)
+tests/wave_1176_callback_probe_appcall_1.c ^wave_1176_callback_probe_appcall_1\b
+src/p2_security_ext.cpp   ^wave_1176_callback_probe_appcall_1\b
+src/shell32_menu.cpp      ^wave_1176_callback_probe_appcall_1\b
+src/setupapi_inf.cpp      ^wave_1176_callback_probe_appcall_1\b
+src/crypt_asn1.cpp        ^wave_1176_callback_probe_appcall_1\b
+src/crypt_cmsg.cpp        ^wave_1176_callback_probe_appcall_1\b
+src/crypt_message.cpp     ^wave_1176_callback_probe_appcall_1\b
+src/cryptnet.cpp          ^wave_1176_callback_probe_appcall_1\b
+src/cryptxml.cpp          ^wave_1176_callback_probe_appcall_1\b
+src/ole32_ext.cpp         ^wave_1176_callback_probe_appcall_1\b
