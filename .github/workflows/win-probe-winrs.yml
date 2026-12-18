@@ -1,0 +1,208 @@
+# Upstream microsoft/windows-rs tests on real Windows 11 (windows-latest, 10.0.26100), x64 and x86 (Blueprint #23).
+# Builds curated headless crates/tests/ integration targets from pinned windows-rs tag 73 (windows 0.62.2) with
+# cargo for x86_64- and i686-pc-windows-msvc using +crt-static (/MT static CRT), opt-level=s, strip=symbols, thin LTO,
+# producing self-contained .exe files importing Windows system DLLs only. Exercises COM, WinRT (RoGetActivationFactory,
+# RoActivateInstance, HSTRING, IInspectable, Windows.Foundation.*, Collections, Storage.Streams, Data.Xml.Dom,
+# windows-future), BSTR/VARIANT/PROPVARIANT, #[implement]/#[interface]/marshaling/weak references, IErrorInfo/
+# IRestrictedErrorInfo/HRESULT/NTSTATUS, and x64/x86 Win32 ABI.
+# publish: everything under winrs/ in win-probe-results: winrs_win26100_<arch>.tsv, the exact binaries in
+# bin/<arch>/ (with VERSION.txt, Cargo.lock and SHA256SUMS) and the tail of each build log; sibling dirs stay untouched.
+# Titania replays the same binaries: tools/win_probe/replay_winrs.py titania RESULTS (see its docstring).
+# windows-rs and Rust are pinned below: update tag, commit, SHA-256 and toolchain on purpose together.
+name: win-probe-winrs
+on:
+  push:
+    branches:
+      - 'win-probe/windows-rs'
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  WINRS_TAG: '73'
+  WINRS_COMMIT: '65c0c07b5b88ac031cf56acddd9f892efee1634a'
+  WINRS_SHA256: 'cfcba6fce91907a4fbcfb009f606e0c6868ab8f88816b40c1d5f182e8b269493'
+  RUST_TOOLCHAIN: '1.99.1'
+
+jobs:
+  run:
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, x86]
+    name: windows-rs ${{ matrix.arch }}
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tools/win_probe
+      - name: replay_winrs.py selftest
+        run: python -I tools/win_probe/replay_winrs.py selftest
+
+      - name: build windows-rs tests (+crt-static)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:WINRS_TAG
+          $url = "https://github.com/microsoft/windows-rs/archive/refs/tags/$tag.tar.gz"
+          $dl = Join-Path $env:RUNNER_TEMP 'winrs-dl'
+          New-Item -ItemType Directory -Force -Path $dl, 'src' | Out-Null
+          $archive = Join-Path $dl "windows-rs-$tag.tar.gz"
+          curl.exe -fsSL --retry 3 --retry-delay 5 -o $archive $url
+          if ($LASTEXITCODE) { throw "download windows-rs $tag failed ($LASTEXITCODE)" }
+          $got = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($got -ne $env:WINRS_SHA256) { throw "windows-rs-$tag.tar.gz: SHA-256 $got, pinned $env:WINRS_SHA256" }
+          $tar = Join-Path $env:SystemRoot 'System32\tar.exe'
+          & $tar -xf $archive -C src
+          if ($LASTEXITCODE) { throw "extract windows-rs-$tag.tar.gz failed ($LASTEXITCODE)" }
+          $src = "src\windows-rs-$tag"
+          if (-not (Test-Path "$src\Cargo.toml")) { throw "missing $src\Cargo.toml" }
+
+          $triple = if ('${{ matrix.arch }}' -eq 'x64') { 'x86_64-pc-windows-msvc' } else { 'i686-pc-windows-msvc' }
+          rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal --target $triple
+          if ($LASTEXITCODE) { throw "rustup toolchain install $env:RUST_TOOLCHAIN failed" }
+          $env:RUSTUP_TOOLCHAIN = $env:RUST_TOOLCHAIN
+          $d = "out\winrs\bin\${{ matrix.arch }}"
+          New-Item -ItemType Directory -Force -Path $d | Out-Null
+          $log = "out\winrs\build_winrs_${{ matrix.arch }}.log"
+          $rustc = rustc -vV | Out-String
+          if ($LASTEXITCODE -or $rustc -notmatch "release: $([regex]::Escape($env:RUST_TOOLCHAIN))") {
+            throw "rustc is not $env:RUST_TOOLCHAIN`n$rustc"
+          }
+          Set-Content -Path $log -Value $rustc
+
+          # RUSTFLAGS overrides windows-rs/.cargo/config.toml's -D warnings and enables static CRT (/MT).
+          $env:RUSTFLAGS = '-C target-feature=+crt-static'
+          $env:CARGO_PROFILE_DEV_OPT_LEVEL = 's'
+          $env:CARGO_PROFILE_DEV_DEBUG = '0'
+          $env:CARGO_PROFILE_DEV_STRIP = 'symbols'
+          $env:CARGO_PROFILE_DEV_LTO = 'thin'
+          $env:CARGO_INCREMENTAL = '0'
+
+          cargo generate-lockfile --manifest-path "$src\Cargo.toml" 2>> $log
+          if ($LASTEXITCODE) { Get-Content $log -Tail 60; throw "cargo generate-lockfile failed" }
+
+          $pkgs = @(python -I tools/win_probe/replay_winrs.py packages)
+          if ($LASTEXITCODE -or -not $pkgs) { throw "replay_winrs.py packages failed" }
+          foreach ($pkg in $pkgs) {
+            $tests = @(python -I tools/win_probe/replay_winrs.py targets $pkg)
+            if ($LASTEXITCODE -or -not $tests) { throw "replay_winrs.py targets $pkg failed" }
+            $sel = $tests | ForEach-Object { '--test'; $_ }
+            cargo test --no-run --message-format=json --target $triple `
+              --manifest-path "$src\Cargo.toml" --locked -p $pkg @sel > "$pkg.json" 2>> $log
+            if ($LASTEXITCODE) { Get-Content $log -Tail 80; throw "cargo test --no-run ($pkg) failed" }
+            python -I tools/win_probe/replay_winrs.py collect $pkg "$pkg.json" $d
+            if ($LASTEXITCODE) { throw "replay_winrs.py collect $pkg failed" }
+          }
+          Copy-Item "$src\Cargo.lock" "$d\Cargo.lock"
+
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * `
+            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw "Visual Studio VC tools not found" }
+          $dumpbin = (Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -Last 1).FullName
+          $wantMach = if ('${{ matrix.arch }}' -eq 'x64') { 'machine \(x64\)' } else { 'machine \(x86\)' }
+          $all = ''
+          foreach ($exe in Get-ChildItem -Path $d -Filter *.exe | Sort-Object Name) {
+            $t = $exe.BaseName
+            $hdr = & $dumpbin /nologo /headers $exe.FullName | Select-String 'machine \(' | Out-String
+            if ($LASTEXITCODE -or $hdr -notmatch $wantMach) { throw "$t wrong arch:`n$hdr" }
+            $deps = & $dumpbin /nologo /dependents $exe.FullName | Out-String
+            if ($LASTEXITCODE -or $deps -notmatch '(?i)kernel32\.dll') { throw "dumpbin $t failed:`n$deps" }
+            if ($deps -match '(?i)vcruntime|msvcp|ucrtbase|api-ms-win-crt') { throw "$t is not /MT static:`n$deps" }
+            $dlls = [regex]::Matches($deps, '(?im)^\s+(\S+\.dll)\s*$') | ForEach-Object { $_.Groups[1].Value }
+            if (-not $dlls) { throw "dumpbin listed no DLLs for ${t}:`n$deps" }
+            $other = $dlls | Where-Object { $_ -notmatch '^(api|ext)-ms-' -and
+              -not (Test-Path (Join-Path $env:SystemRoot "System32\$_")) }
+            if ($other) { throw "$t imports non-System32 DLL(s): $($other -join ', ')`n$deps" }
+            $all += "=== $t`n$hdr$deps"
+          }
+          Add-Content -Path $log -Value "`n=== dumpbin ===`n$all"
+          $mb = (Get-ChildItem $d -Recurse -File | Measure-Object Length -Sum).Sum / 1MB
+          Add-Content -Path $log -Value ("bin/${{ matrix.arch }}: {0:N1} MB" -f $mb)
+          if ($mb -gt 25) { Write-Output ("::warning title=size::bin/${{ matrix.arch }} is {0:N1} MB (budget 25)" -f $mb) }
+          $prof = (Get-ChildItem env:CARGO_PROFILE_DEV_* | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' '
+          ("windows-rs tag $tag ($env:WINRS_COMMIT, sha256 $env:WINRS_SHA256), $triple, " +
+            "RUSTFLAGS=$env:RUSTFLAGS $prof, cargo test --no-run`n$rustc`n$all") |
+            Out-File -Encoding utf8 "$d\VERSION.txt"
+
+      - name: replay_winrs.py windows
+        run: python -I tools/win_probe/replay_winrs.py windows out/winrs/bin/${{ matrix.arch }} --out out/winrs/winrs_win26100_${{ matrix.arch }}.tsv --logs out/logs/${{ matrix.arch }} --jobs 4 --timeout 30 --batch-timeout 120
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: winrs-${{ matrix.arch }}
+          path: out/
+          retention-days: 14
+          if-no-files-found: ignore
+
+  publish:
+    needs: run
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # the group win-probe.yml's publish uses: both rewrite win-probe-results, one after the other
+    concurrency:
+      group: win-probe-publish
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: winrs-*
+          path: res
+          merge-multiple: true
+      - name: windows-rs results and binaries into win-probe-results
+        shell: bash
+        run: |
+          set -euo pipefail
+          # the merged tree in an index of its own (the checkout's stays as it is)
+          export GIT_INDEX_FILE="$RUNNER_TEMP/win-probe-winrs.index"
+          # another publish (a blueprint outside this concurrency group) may move the branch between our fetch and
+          # push: the lease then refuses and we merge onto the new tip again
+          for attempt in 1 2 3 4 5; do
+              rc=0; git ls-remote --exit-code origin refs/heads/win-probe-results >/dev/null || rc=$?
+              [ "$rc" = 0 ] || [ "$rc" = 2 ] || { echo "::error::git ls-remote failed ($rc)"; exit 1; }
+              tree="$RUNNER_TEMP/tree" base=
+              rm -rf "$tree" "$GIT_INDEX_FILE"
+              mkdir -p "$tree"
+              if [ "$rc" = 0 ]; then
+                  git fetch -q --depth=1 origin win-probe-results
+                  base=$(git rev-parse FETCH_HEAD)
+                  git archive "$base" | tar -x -C "$tree"
+              fi
+              dst="$tree/winrs"
+              mkdir -p "$dst/bin"
+              n=0
+              logs=0
+              for arch in x64 x86; do
+                  if [ -f "res/winrs/build_winrs_$arch.log" ]; then
+                      tail -n 120 "res/winrs/build_winrs_$arch.log" > "$dst/build_winrs_$arch.log"
+                      logs=$((logs + 1))
+                  fi
+                  tsv="res/winrs/winrs_win26100_$arch.tsv"
+                  # only an arch whose run wrote its TSV replaces its files; otherwise the last results stay
+                  [ -f "$tsv" ] && [ -f "res/winrs/bin/$arch/VERSION.txt" ] || continue
+                  rm -rf "${dst:?}/bin/$arch"
+                  cp -r "res/winrs/bin/$arch" "$dst/bin/"
+                  (cd "$dst/bin/$arch" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0r sha256sum > SHA256SUMS)
+                  cp "$tsv" "$dst/"
+                  echo "windows-rs $arch: $(grep -vc '^#' "$tsv") rows, $(du -sh "$dst/bin/$arch" | cut -f1)"
+                  n=$((n + 1))
+              done
+              [ "$n" -gt 0 ] || [ "$logs" -gt 0 ] || { echo "::warning title=publish::no windows-rs results"; exit 0; }
+              (cd "$tree" && git --git-dir="$GITHUB_WORKSPACE/.git" --work-tree=. add -A .)
+              new=$(git write-tree)
+              if [ -n "$base" ] && [ "$new" = "$(git rev-parse "$base^{tree}")" ]; then echo "no change"; exit 0; fi
+              commit=$(git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+                  commit-tree "$new" -m "win-probe windows-rs results for $GITHUB_SHA (run $GITHUB_RUN_ID)")
+              # the lease: never replace a tip someone pushed after our fetch (or create over one that appeared)
+              if git push --force-with-lease="refs/heads/win-probe-results:$base" origin "$commit:refs/heads/win-probe-results"; then
+                  exit 0
+              fi
+              echo "::warning title=publish::push attempt $attempt lost a race, retrying"
+              sleep $((attempt * 3))
+          done
+          echo "::error::git push failed 5 times"
+          exit 1
