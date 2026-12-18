@@ -29,12 +29,33 @@ class ComTextRange final : public IUIAutomationTextRange2_ {
     ITextRangeProvider2_ *prov2_ = nullptr;
     bool is_v8_ = false;
 public:
-    void addref_internal() { __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    bool try_addref()
+    {
+        LONG cur = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&refs_, &cur, cur + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
     {
+        ITextRangeProvider_ *old_p = nullptr;
+        ITextRangeProvider2_ *old_p2 = nullptr;
+        pthread_mutex_lock(&g_uia_lock);
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (r == 0) delete this;
+        if (r == 0) {
+            g_live_com_textranges.erase(this);
+            old_p = prov_; prov_ = nullptr;
+            old_p2 = prov2_; prov2_ = nullptr;
+        }
+        pthread_mutex_unlock(&g_uia_lock);
+        if (r == 0) {
+            if (old_p2) old_p2->Release();
+            if (old_p) old_p->Release();
+            delete this;
+        }
         return (ULONG)r;
     }
     ComTextRange(ITextRangeProvider_ *p, bool is_v8) : prov_(p), is_v8_(is_v8)
@@ -49,9 +70,6 @@ public:
     }
     ~ComTextRange()
     {
-        pthread_mutex_lock(&g_uia_lock);
-        g_live_com_textranges.erase(this);
-        pthread_mutex_unlock(&g_uia_lock);
         if (prov2_) prov2_->Release();
         if (prov_) prov_->Release();
     }
@@ -63,10 +81,8 @@ public:
         ComTextRange *held = nullptr;
         pthread_mutex_lock(&g_uia_lock);
         auto *cand = static_cast<ComTextRange *>(tr);
-        if (g_live_com_textranges.find(cand) != g_live_com_textranges.end() && cand->prov_) {
-            cand->addref_internal();
+        if (g_live_com_textranges.find(cand) != g_live_com_textranges.end() && cand->prov_ && cand->try_addref())
             held = cand;
-        }
         pthread_mutex_unlock(&g_uia_lock);
         if (!held) return nullptr;
         ITextRangeProvider_ *ret = held->prov_;
@@ -1530,19 +1546,22 @@ public:
     HRESULT WINAPI get_AllowSubstringMatch(BOOL *out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-        pthread_mutex_lock(&mu_); *out = allow_substr_; pthread_mutex_unlock(&mu_);
+        pthread_mutex_lock(&mu_); BOOL v = allow_substr_; pthread_mutex_unlock(&mu_);
+        *out = v;
         return S_OK;
     }
     HRESULT WINAPI get_CanCheckBaseClass(BOOL *out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-        pthread_mutex_lock(&mu_); *out = can_check_base_; pthread_mutex_unlock(&mu_);
+        pthread_mutex_lock(&mu_); BOOL v = can_check_base_; pthread_mutex_unlock(&mu_);
+        *out = v;
         return S_OK;
     }
     HRESULT WINAPI get_NeedsAdviseEvents(BOOL *out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-        pthread_mutex_lock(&mu_); *out = needs_advise_; pthread_mutex_unlock(&mu_);
+        pthread_mutex_lock(&mu_); BOOL v = needs_advise_; pthread_mutex_unlock(&mu_);
+        *out = v;
         return S_OK;
     }
     HRESULT WINAPI put_ClassName(const WCHAR *s) override
@@ -1695,7 +1714,8 @@ public:
     HRESULT WINAPI get_Count(UINT *count) override
     {
         if (!count || !tt_mem_writable(count, sizeof *count)) return E_POINTER;
-        pthread_mutex_lock(&mu_); *count = (UINT)entries_.size(); pthread_mutex_unlock(&mu_);
+        pthread_mutex_lock(&mu_); UINT n = (UINT)entries_.size(); pthread_mutex_unlock(&mu_);
+        *count = n;
         return S_OK;
     }
     HRESULT WINAPI GetTable(SAFEARRAY **table) override
@@ -1811,11 +1831,22 @@ public:
 class ComEventHandlerGroup final : public IUIAutomationEventHandlerGroup_ {
     LONG refs_ = 1;
 public:
-    void addref_internal() { __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    bool try_addref()
+    {
+        LONG cur = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&refs_, &cur, cur + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
     {
+        pthread_mutex_lock(&g_uia_lock);
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (r == 0) g_live_handler_groups.erase(this);
+        pthread_mutex_unlock(&g_uia_lock);
         if (r == 0) delete this;
         return (ULONG)r;
     }
@@ -1844,9 +1875,6 @@ public:
     }
     ~ComEventHandlerGroup()
     {
-        pthread_mutex_lock(&g_uia_lock);
-        g_live_handler_groups.erase(this);
-        pthread_mutex_unlock(&g_uia_lock);
         for (auto &x : ev_items) if (x.h) x.h->Release();
         for (auto &x : prop_items) if (x.h) x.h->Release();
         for (auto &x : struct_items) if (x.h) x.h->Release();
@@ -1862,10 +1890,8 @@ public:
         ComEventHandlerGroup *ret = nullptr;
         pthread_mutex_lock(&g_uia_lock);
         auto *cand = static_cast<ComEventHandlerGroup *>(g);
-        if (g_live_handler_groups.find(cand) != g_live_handler_groups.end()) {
-            cand->addref_internal();
+        if (g_live_handler_groups.find(cand) != g_live_handler_groups.end() && cand->try_addref())
             ret = cand;
-        }
         pthread_mutex_unlock(&g_uia_lock);
         return ret;
     }

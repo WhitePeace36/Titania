@@ -806,9 +806,18 @@ int main(void) {
 
         CHECK(VT(uia6, 71, HRESULT (STDMETHODCALLTYPE *)(void *, void *, void *))(uia6, el, grp) == S_OK, "IUIAutomation6::AddEventHandlerGroup");
 
-        if (pRaiseTE) CHECK(pRaiseTE(&g_mock_raw, 2, NULL) == S_OK, "UiaRaiseTextEditTextChangedEvent");
+        if (pRaiseTE) {
+            /* Non-matching TextEditChangeType (3 != 2) must be filtered out */
+            CHECK(pRaiseTE(&g_mock_raw, 3, NULL) == S_OK, "UiaRaiseTextEditTextChangedEvent mismatch");
+            CHECK(g_te_hits == 0, "TextEdit filter rejects mismatch (%d)", g_te_hits);
+            CHECK(pRaiseTE(&g_mock_raw, 2, NULL) == S_OK, "UiaRaiseTextEditTextChangedEvent");
+        }
         if (pRaiseChg) {
-            T_ChangeInfo ci; memset(&ci, 0, sizeof ci); ci.uiaId = 100;
+            /* Non-matching uiaId (999 != 100) must be filtered out */
+            T_ChangeInfo ci; memset(&ci, 0, sizeof ci); ci.uiaId = 999;
+            CHECK(pRaiseChg(&g_mock_raw, 1, &ci) == S_OK, "UiaRaiseChangesEvent mismatch");
+            CHECK(g_chg_hits == 0, "Changes filter rejects mismatch (%d)", g_chg_hits);
+            ci.uiaId = 100;
             CHECK(pRaiseChg(&g_mock_raw, 1, &ci) == S_OK, "UiaRaiseChangesEvent");
         }
         if (pRaiseNf) {

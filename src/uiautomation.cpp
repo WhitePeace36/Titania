@@ -2834,6 +2834,19 @@ void dispatch_uia_event(IRawElementProviderSimple_ *provider, int event_id, int 
         }
     }
 
+    /* Pre-copy change IDs and text-edit change type outside g_uia_lock so no guest pointer is read under lock. */
+    int raised_te_type = (args && args->Type == EvArgs_TextEditTextChanged)
+        ? reinterpret_cast<UiaTextEditTextChangedEventArgs_ *>(args)->TextEditChangeType : 0;
+    std::vector<int> raised_change_ids;
+    if (event_id == EVT_Changes && args && args->Type == EvArgs_Changes) {
+        auto *ca = reinterpret_cast<UiaChangesEventArgs_ *>(args);
+        if (ca->pUiaChanges && ca->EventIdCount > 0) {
+            int n = ca->EventIdCount > 1024 ? 1024 : ca->EventIdCount;
+            raised_change_ids.reserve((size_t)n);
+            for (int i = 0; i < n; ++i) raised_change_ids.push_back(ca->pUiaChanges[i].uiaId);
+        }
+    }
+
     std::vector<UiaEventSub *> targets;
     pthread_mutex_lock(&g_uia_lock);
     for (const auto &kv : g_events) {
@@ -2842,6 +2855,20 @@ void dispatch_uia_event(IRawElementProviderSimple_ *provider, int event_id, int 
         if (event_id == EVT_AutomationPropertyChanged && !sub->prop_ids.empty()) {
             if (std::find(sub->prop_ids.begin(), sub->prop_ids.end(), prop_id) == sub->prop_ids.end())
                 continue;
+        }
+        if (event_id == EVT_TextEdit_TextChanged && sub->textedit_change_type != 0 &&
+            raised_te_type != sub->textedit_change_type) {
+            continue;
+        }
+        if (event_id == EVT_Changes && !sub->change_types.empty()) {
+            bool matched_chg = false;
+            for (int cid : raised_change_ids) {
+                if (std::find(sub->change_types.begin(), sub->change_types.end(), cid) != sub->change_types.end()) {
+                    matched_chg = true;
+                    break;
+                }
+            }
+            if (!matched_chg) continue;
         }
         if (!sub->windows.empty()) {
             if (!prov_hwnd) continue;
