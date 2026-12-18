@@ -1,0 +1,217 @@
+# Upstream LLVM SupportTests on real Windows 11 (windows-latest, 10.0.26100), x64 and x86 (Blueprint #22).
+# Builds ONLY LLVMSupport + SupportTests (1,500+ GoogleTest cases) with CMake + Ninja + MSVC /MT static CRT
+# (CMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded, zero targets/tools/examples/benchmarks, no zlib/zstd/libxml2),
+# producing a single self-contained SupportTests.exe importing Windows system DLLs only. Exercises NTFS atomic
+# POSIX rename (ReplaceFileTest), \\?\ long/UNC paths & reparse points (Path/FileSystemTest), mmap
+# (MemoryBufferTest), JIT VirtualAlloc/FlushInstructionCache (MemoryTest), DbgHelp SEH/VEH stack unwind
+# (CrashRecoveryTest, SignalsTest), Job objects/pipes/CreateProcessW (ProgramTest, ProcessTest), and
+# LockFileEx (LockFileManagerTest, FileOutputBufferTest).
+# publish: everything under llvm/ in win-probe-results: llvm_win26100_<arch>.tsv, the exact SupportTests.exe in
+# bin/<arch>/ (with VERSION.txt and SHA256SUMS) and the tail of each build log; every other file there stays.
+# Titania replays the same binary: tools/win_probe/replay_llvm.py titania RESULTS (see its docstring).
+# LLVM is pinned below: update version and SHA-256 digests on purpose (results and binaries change together).
+name: win-probe-llvm
+on:
+  push:
+    branches:
+      - 'win-probe/llvm-support'
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  LLVM_VERSION: '20.1.8'
+  LLVM_TAG: 'llvmorg-20.1.8'
+  LLVM_SHA256: 'e1363888216b455184dbb8a74a347bf5612f56a3f982369e1cba6c7e0726cde1'
+  CMAKE_SHA256: '3319203cfd1172bbac50f06fa68e318af84dcb5d65353310c0586354069d6634'
+  THIRD_PARTY_SHA256: '9a4e452a8163732d417db067a89190fcda823cb3aa33199e834ac7c028923f4b'
+
+jobs:
+  run:
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, x86]
+    name: LLVM SupportTests ${{ matrix.arch }}
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tools/win_probe
+      - name: replay_llvm.py selftest
+        run: python -I tools/win_probe/replay_llvm.py selftest
+
+      - name: build LLVM SupportTests (/MT, Ninja)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $v = $env:LLVM_VERSION
+          $base = "https://github.com/llvm/llvm-project/releases/download/$env:LLVM_TAG"
+          $dl = Join-Path $env:RUNNER_TEMP 'llvm-dl'
+          New-Item -ItemType Directory -Force -Path $dl, 'src' | Out-Null
+          $tarballs = @(
+            @("cmake-$v.src.tar.xz", $env:CMAKE_SHA256, "cmake-$v.src", 'cmake', @()),
+            @("third-party-$v.src.tar.xz", $env:THIRD_PARTY_SHA256, "third-party-$v.src", 'third-party', @()),
+            @("llvm-$v.src.tar.xz", $env:LLVM_SHA256, "llvm-$v.src", 'llvm',
+              @("--exclude=llvm-$v.src/test/CodeGen*", "--exclude=llvm-$v.src/test/Transforms*",
+                "--exclude=llvm-$v.src/test/MC*"))
+          )
+          $tar = Join-Path $env:SystemRoot 'System32\tar.exe'
+          foreach ($item in $tarballs) {
+            $name, $want, $top, $dst, $excl = $item
+            $file = Join-Path $dl $name
+            curl.exe -fsSL --retry 3 --retry-delay 5 -o $file "$base/$name"
+            if ($LASTEXITCODE) { throw "download $name failed ($LASTEXITCODE)" }
+            $got = (Get-FileHash $file -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($got -ne $want) { throw "${name}: SHA-256 $got, pinned $want" }
+            & $tar -xf $file -C src @excl
+            if ($LASTEXITCODE) { throw "extract $name failed ($LASTEXITCODE)" }
+            Move-Item (Join-Path 'src' $top) (Join-Path 'src' $dst)
+          }
+
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * `
+            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw "Visual Studio VC tools not found" }
+          # vcvarsamd64_x86.bat uses the 64-bit host cl/link targeting x86 (avoids 32-bit linker OOM)
+          $vc = Join-Path $vs ("VC\Auxiliary\Build\" + $(if ('${{ matrix.arch }}' -eq 'x64') { 'vcvars64.bat' } else { 'vcvarsamd64_x86.bat' }))
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            $ninjaDir = Join-Path $vs 'Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja'
+            if (Test-Path (Join-Path $ninjaDir 'ninja.exe')) { $env:PATH = "$ninjaDir;$env:PATH" }
+          }
+
+          $d = "out\llvm\bin\${{ matrix.arch }}"
+          New-Item -ItemType Directory -Force -Path $d | Out-Null
+          $log = "out\llvm\build_llvm_${{ matrix.arch }}.log"
+          $buildCmd = @"
+          @echo off
+          call "$vc" >nul || exit /b 1
+          cmake -G Ninja -S src\llvm -B build ^
+            -DCMAKE_BUILD_TYPE=Release ^
+            -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded ^
+            -DLLVM_TARGETS_TO_BUILD="" ^
+            -DLLVM_INCLUDE_TOOLS=OFF ^
+            -DLLVM_BUILD_TOOLS=OFF ^
+            -DLLVM_INCLUDE_EXAMPLES=OFF ^
+            -DLLVM_INCLUDE_BENCHMARKS=OFF ^
+            -DLLVM_INCLUDE_DOCS=OFF ^
+            -DLLVM_INCLUDE_RUNTIMES=OFF ^
+            -DLLVM_INCLUDE_TESTS=ON ^
+            -DLLVM_BUILD_TESTS=OFF ^
+            -DLLVM_ENABLE_BINDINGS=OFF ^
+            -DLLVM_ENABLE_ZLIB=OFF ^
+            -DLLVM_ENABLE_ZSTD=OFF ^
+            -DLLVM_ENABLE_LIBXML2=OFF ^
+            -DLLVM_ENABLE_CURL=OFF ^
+            -DLLVM_ENABLE_DIA_SDK=OFF ^
+            -DLLVM_ENABLE_Z3_SOLVER=OFF ^
+            -DLLVM_APPEND_VC_REV=OFF || exit /b 1
+          ninja -C build SupportTests || exit /b 1
+          "@
+          Set-Content -Path build.cmd -Value $buildCmd -Encoding ascii
+          cmd /c "build.cmd 2>&1" | Tee-Object -FilePath $log
+          if ($LASTEXITCODE) { throw "LLVM SupportTests build failed ($LASTEXITCODE)" }
+
+          $built = 'build\unittests\Support\SupportTests.exe'
+          if (-not (Test-Path $built)) { throw "missing $built" }
+          $exe = "$d\SupportTests.exe"
+          Copy-Item $built $exe
+
+          $dumpbin = (Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -Last 1).FullName
+          $hdr = & $dumpbin /nologo /headers $exe | Select-String 'machine \(' | Out-String
+          $wantMach = if ('${{ matrix.arch }}' -eq 'x64') { 'machine \(x64\)' } else { 'machine \(x86\)' }
+          if ($hdr -notmatch $wantMach) { throw "SupportTests.exe wrong arch:`n$hdr" }
+          $deps = & $dumpbin /nologo /dependents $exe | Out-String
+          if ($LASTEXITCODE -or $deps -notmatch '(?i)kernel32\.dll') { throw "dumpbin SupportTests failed:`n$deps" }
+          if ($deps -match '(?i)vcruntime|msvcp|ucrtbase|api-ms-win-crt') { throw "SupportTests is not /MT static:`n$deps" }
+          $dlls = [regex]::Matches($deps, '(?im)^\s+(\S+\.dll)\s*$') | ForEach-Object { $_.Groups[1].Value }
+          if (-not $dlls) { throw "dumpbin listed no DLLs for SupportTests:`n$deps" }
+          $other = $dlls | Where-Object { $_ -notmatch '^(api|ext)-ms-' -and
+            -not (Test-Path (Join-Path $env:SystemRoot "System32\$_")) }
+          if ($other) { throw "SupportTests imports non-System32 DLL(s): $($other -join ', ')`n$deps" }
+
+          $mb = (Get-Item $exe).Length / 1MB
+          Add-Content -Path $log -Value ("`n=== dumpbin ===`n$hdr$deps`nbin/${{ matrix.arch }}: {0:N1} MB" -f $mb)
+          ("LLVM $v ($env:LLVM_TAG, llvm sha256 $env:LLVM_SHA256), CMake Ninja Release, MSVC /MT, ${{ matrix.arch }}`n" +
+            "$hdr$deps") | Out-File -Encoding utf8 "$d\VERSION.txt"
+
+      - name: replay_llvm.py windows
+        run: python -I tools/win_probe/replay_llvm.py windows out/llvm/bin/${{ matrix.arch }} --out out/llvm/llvm_win26100_${{ matrix.arch }}.tsv --logs out/logs/${{ matrix.arch }} --jobs 4 --timeout 30 --batch-timeout 180
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: llvm-${{ matrix.arch }}
+          path: out/
+          retention-days: 14
+          if-no-files-found: ignore
+
+  publish:
+    needs: run
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # the group win-probe.yml's publish uses: both rewrite win-probe-results, one after the other
+    concurrency:
+      group: win-probe-publish
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: llvm-*
+          path: res
+          merge-multiple: true
+      - name: LLVM SupportTests results and binaries into win-probe-results
+        shell: bash
+        run: |
+          set -euo pipefail
+          # the merged tree in an index of its own (the checkout's stays as it is)
+          export GIT_INDEX_FILE="$RUNNER_TEMP/win-probe-llvm.index"
+          # another publish (a blueprint outside this concurrency group) may move the branch between our fetch and
+          # push: the lease then refuses and we merge onto the new tip again
+          for attempt in 1 2 3 4 5; do
+              rc=0; git ls-remote --exit-code origin refs/heads/win-probe-results >/dev/null || rc=$?
+              [ "$rc" = 0 ] || [ "$rc" = 2 ] || { echo "::error::git ls-remote failed ($rc)"; exit 1; }
+              tree="$RUNNER_TEMP/tree" base=
+              rm -rf "$tree" "$GIT_INDEX_FILE"
+              mkdir -p "$tree"
+              if [ "$rc" = 0 ]; then
+                  git fetch -q --depth=1 origin win-probe-results
+                  base=$(git rev-parse FETCH_HEAD)
+                  git archive "$base" | tar -x -C "$tree"
+              fi
+              dst="$tree/llvm"
+              mkdir -p "$dst/bin"
+              n=0
+              logs=0
+              for arch in x64 x86; do
+                  if [ -f "res/llvm/build_llvm_$arch.log" ]; then
+                      tail -n 120 "res/llvm/build_llvm_$arch.log" > "$dst/build_llvm_$arch.log"
+                      logs=$((logs + 1))
+                  fi
+                  tsv="res/llvm/llvm_win26100_$arch.tsv"
+                  # only an arch whose run wrote its TSV replaces its files; otherwise the last results stay
+                  [ -f "$tsv" ] && [ -f "res/llvm/bin/$arch/VERSION.txt" ] || continue
+                  rm -rf "${dst:?}/bin/$arch"
+                  cp -r "res/llvm/bin/$arch" "$dst/bin/"
+                  (cd "$dst/bin/$arch" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0r sha256sum > SHA256SUMS)
+                  cp "$tsv" "$dst/"
+                  echo "LLVM SupportTests $arch: $(grep -vc '^#' "$tsv") rows, $(du -sh "$dst/bin/$arch" | cut -f1)"
+                  n=$((n + 1))
+              done
+              [ "$n" -gt 0 ] || [ "$logs" -gt 0 ] || { echo "::warning title=publish::no LLVM SupportTests results"; exit 0; }
+              (cd "$tree" && git --git-dir="$GITHUB_WORKSPACE/.git" --work-tree=. add -A .)
+              new=$(git write-tree)
+              if [ -n "$base" ] && [ "$new" = "$(git rev-parse "$base^{tree}")" ]; then echo "no change"; exit 0; fi
+              commit=$(git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+                  commit-tree "$new" -m "win-probe LLVM SupportTests results for $GITHUB_SHA (run $GITHUB_RUN_ID)")
+              # the lease: never replace a tip someone pushed after our fetch (or create over one that appeared)
+              if git push --force-with-lease="refs/heads/win-probe-results:$base" origin "$commit:refs/heads/win-probe-results"; then
+                  exit 0
+              fi
+              echo "::warning title=publish::push attempt $attempt lost a race, retrying"
+              sleep $((attempt * 3))
+          done
+          echo "::error::git push failed 5 times"
+          exit 1
