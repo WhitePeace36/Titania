@@ -150,6 +150,14 @@ struct IOleObject_ : tt::IUnknown {
     virtual HRESULT WINAPI Close(DWORD dwSaveOption) = 0;
 };
 
+struct ICreateErrorInfo_ : tt::IUnknown {
+    virtual HRESULT WINAPI SetGUID(const GUID *rguid) = 0;
+    virtual HRESULT WINAPI SetSource(const WCHAR *szSource) = 0;
+    virtual HRESULT WINAPI SetDescription(const WCHAR *szDescription) = 0;
+    virtual HRESULT WINAPI SetHelpFile(const WCHAR *szHelpFile) = 0;
+    virtual HRESULT WINAPI SetHelpContext(DWORD dwHelpContext) = 0;
+};
+
 } /* namespace tt_atl_com */
 
 namespace {
@@ -173,6 +181,40 @@ TT_GUID(IID_IOleClientSite_,          0x00000118, 0x0000, 0x0000, 0xC0, 0x00, 0x
 TT_GUID(IID_IAxWinHostWindow_,        0xB6EA2050, 0x048A, 0x11D1, 0x82, 0xB9, 0x00, 0xC0, 0x4F, 0xB9, 0x94, 0x2E);
 TT_GUID(CLSID_StdComponentCategoriesMgr_, 0x0002E005, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_ICatRegister_,            0x0002E012, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IErrorInfo_,              0x1CF2B120, 0x547D, 0x101B, 0x8E, 0x65, 0x08, 0x00, 0x2B, 0x2B, 0xD1, 0x19);
+
+struct TLIBATTR_ {
+    GUID  guid;
+    DWORD lcid;
+    int   syskind;
+    WORD  wMajorVerNum;
+    WORD  wMinorVerNum;
+    WORD  wLibFlags;
+};
+
+struct DEVMODEA_ {
+    char    dmDeviceName[32];
+    WORD    dmSpecVersion, dmDriverVersion, dmSize, dmDriverExtra;
+    DWORD   dmFields;
+    int16_t dmOrientation, dmPaperSize, dmPaperLength, dmPaperWidth, dmScale, dmCopies, dmDefaultSource, dmPrintQuality;
+    int16_t dmColor, dmDuplex, dmYResolution, dmTTOption, dmCollate;
+    char    dmFormName[32];
+    WORD    dmLogPixels;
+    DWORD   dmBitsPerPel, dmPelsWidth, dmPelsHeight, dmDisplayFlags, dmDisplayFrequency;
+    DWORD   dmICMMethod, dmICMIntent, dmMediaType, dmDitherType, dmReserved1, dmReserved2, dmPanningWidth, dmPanningHeight;
+};
+struct DEVMODEW_ {
+    WCHAR   dmDeviceName[32];
+    WORD    dmSpecVersion, dmDriverVersion, dmSize, dmDriverExtra;
+    DWORD   dmFields;
+    int16_t dmOrientation, dmPaperSize, dmPaperLength, dmPaperWidth, dmScale, dmCopies, dmDefaultSource, dmPrintQuality;
+    int16_t dmColor, dmDuplex, dmYResolution, dmTTOption, dmCollate;
+    WCHAR   dmFormName[32];
+    WORD    dmLogPixels;
+    DWORD   dmBitsPerPel, dmPelsWidth, dmPelsHeight, dmDisplayFlags, dmDisplayFrequency;
+    DWORD   dmICMMethod, dmICMIntent, dmMediaType, dmDitherType, dmReserved1, dmReserved2, dmPanningWidth, dmPanningHeight;
+};
+static_assert(sizeof(DEVMODEA_) == 156 && sizeof(DEVMODEW_) == 220, "DEVMODE layout");
 
 struct ATL_CS {
     void *DebugInfo;
@@ -1624,6 +1666,160 @@ static WINAPI HRESULT tt_AtlModuleRegisterTypeLib(ATL_MODULEW_ *pM, const WCHAR 
     return hr;
 }
 
+static WINAPI HRESULT tt_AtlModuleUnRegisterTypeLib(ATL_MODULEW_ *pM, const WCHAR *lpszIndex)
+{
+    if (!pM || !tt_mem_readable(pM, offsetof(ATL_MODULEW_, m_hInstTypeLib) + sizeof(HINSTANCE)))
+        return E_INVALIDARG;
+    WCHAR *bstr = nullptr;
+    ITypeLib_ *tl = nullptr;
+    HRESULT hr = tt_AtlModuleLoadTypeLib(pM, lpszIndex, &bstr, &tl);
+    if (hr < 0) return hr;
+    typedef HRESULT (WINAPI *urtl_t)(const GUID *, WORD, WORD, DWORD, int);
+    typedef void (WINAPI *sfs_t)(WCHAR *);
+    static void *urtl_s, *sfs_s;
+    auto urtl = (urtl_t)tt_cached_builtin(&urtl_s, "oleaut32", "UnRegisterTypeLib");
+    auto sfs = (sfs_t)tt_cached_builtin(&sfs_s, "oleaut32", "SysFreeString");
+    void *raw_attr = nullptr;
+    if (tl) {
+        hr = tl->GetLibAttr(&raw_attr);
+        if (hr >= 0 && raw_attr) {
+            const TLIBATTR_ *tla = (const TLIBATTR_ *)raw_attr;
+            hr = urtl ? urtl(&tla->guid, tla->wMajorVerNum, tla->wMinorVerNum, tla->lcid, tla->syskind) : E_FAIL;
+            tl->ReleaseTLibAttr(raw_attr);
+        }
+        tl->Release();
+    }
+    if (bstr && sfs) sfs(bstr);
+    return hr;
+}
+
+static WINAPI DEVMODEA_ *tt_AtlDevModeW2A(DEVMODEA_ *lpDevModeA, const DEVMODEW_ *lpDevModeW)
+{
+    if (!lpDevModeA || !lpDevModeW) return nullptr;
+    const size_t min_w = offsetof(DEVMODEW_, dmFields);
+    if (!tt_mem_readable(lpDevModeW, min_w)) return nullptr;
+    const WORD size_w = lpDevModeW->dmSize;
+    const WORD extra = lpDevModeW->dmDriverExtra;
+    if (size_w < min_w) return nullptr;
+    const size_t avail_w = std::min<size_t>(size_w, sizeof(DEVMODEW_));
+    if (!tt_mem_readable(lpDevModeW, avail_w)) return nullptr;
+    size_t src_end = 0;
+    if (!tt::checked_add((size_t)size_w, (size_t)extra, &src_end)) return nullptr;
+    if (extra && !tt_mem_readable((const BYTE *)lpDevModeW + size_w, extra)) return nullptr;
+    const size_t form_end_w = offsetof(DEVMODEW_, dmFormName) + sizeof(lpDevModeW->dmFormName);
+    const size_t size_a = avail_w >= form_end_w ? avail_w - 64 : avail_w - 32;
+    size_t dst_total = 0;
+    if (!tt::checked_add(size_a, (size_t)extra, &dst_total) || !tt_mem_writable(lpDevModeA, dst_total))
+        return nullptr;
+
+    typedef int (WINAPI *w2m_t)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *);
+    static void *w2m_s;
+    auto w2m = (w2m_t)tt_cached_builtin(&w2m_s, "kernel32", "WideCharToMultiByte");
+    auto conv_name = [&](const WCHAR *src, char *dst) {
+        size_t wlen = 0;
+        while (wlen < 32 && src[wlen]) wlen++;
+        if (wlen && w2m) {
+            int n = w2m(0 /* CP_ACP */, 0, src, (int)wlen, dst, 31, nullptr, nullptr);
+            dst[n > 0 && n < 32 ? n : (n >= 32 ? 31 : 0)] = '\0';
+        } else {
+            size_t n = std::min(wlen, (size_t)31);
+            for (size_t i = 0; i < n; i++) dst[i] = src[i] < 0x80 ? (char)src[i] : '?';
+            dst[n] = '\0';
+        }
+    };
+
+    memset(lpDevModeA, 0, size_a);
+    conv_name(lpDevModeW->dmDeviceName, lpDevModeA->dmDeviceName);
+    const size_t mid_len = std::min(avail_w, (size_t)offsetof(DEVMODEW_, dmFormName)) - offsetof(DEVMODEW_, dmSpecVersion);
+    memcpy(&lpDevModeA->dmSpecVersion, &lpDevModeW->dmSpecVersion, mid_len);
+    lpDevModeA->dmSize = (WORD)size_a;
+    lpDevModeA->dmDriverExtra = extra;
+    if (avail_w >= form_end_w) {
+        conv_name(lpDevModeW->dmFormName, lpDevModeA->dmFormName);
+        const size_t tail_len = avail_w - offsetof(DEVMODEW_, dmLogPixels);
+        if (tail_len)
+            memcpy(&lpDevModeA->dmLogPixels, &lpDevModeW->dmLogPixels, tail_len);
+    }
+    if (extra)
+        memcpy((BYTE *)lpDevModeA + size_a, (const BYTE *)lpDevModeW + size_w, extra);
+    return lpDevModeA;
+}
+
+static bool atl_copy_guest_wstr(const WCHAR *src, std::u16string &out, size_t max_chars = 4096)
+{
+    out.clear();
+    if (!src) return false;
+    for (size_t i = 0; i < max_chars; i++) {
+        if (!tt_mem_readable(src + i, sizeof(WCHAR))) return false;
+        WCHAR ch = src[i];
+        if (!ch) return true;
+        out.push_back((char16_t)ch);
+    }
+    return true;
+}
+
+static WINAPI HRESULT tt_AtlSetErrorInfo(const GUID *pclsid, const WCHAR *lpszDesc, DWORD dwHelpID,
+                                         const WCHAR *lpszHelpFile, const GUID *piid, HRESULT hRes, HINSTANCE hInst)
+{
+    typedef HRESULT (WINAPI *cei_t)(ICreateErrorInfo_ **);
+    typedef HRESULT (WINAPI *sei_t)(ULONG, tt::IUnknown *);
+    typedef HRESULT (WINAPI *pfc_t)(const GUID *, WCHAR **);
+    typedef void    (WINAPI *ctmf_t)(void *);
+    typedef int     (WINAPI *lsw_t)(HINSTANCE, UINT, WCHAR *, int);
+    typedef DWORD   (WINAPI *fmw_t)(DWORD, const void *, DWORD, DWORD, WCHAR *, DWORD, void *);
+    static void *cei_s, *sei_s, *pfc_s, *ctmf_s, *lsw_s, *fmw_s;
+    auto cei  = (cei_t)tt_cached_builtin(&cei_s, "oleaut32", "CreateErrorInfo");
+    auto sei  = (sei_t)tt_cached_builtin(&sei_s, "oleaut32", "SetErrorInfo");
+    auto pfc  = (pfc_t)tt_cached_builtin(&pfc_s, "ole32", "ProgIDFromCLSID");
+    auto ctmf = (ctmf_t)tt_cached_builtin(&ctmf_s, "ole32", "CoTaskMemFree");
+    auto lsw  = (lsw_t)tt_cached_builtin(&lsw_s, "user32", "LoadStringW");
+    auto fmw  = (fmw_t)tt_cached_builtin(&fmw_s, "kernel32", "FormatMessageW");
+
+    const HRESULT ret = (hRes == 0) ? DISP_E_EXCEPTION_ : hRes;
+    ICreateErrorInfo_ *pcei = nullptr;
+    if (!cei || cei(&pcei) < 0 || !pcei) return ret;
+
+    if (piid && tt_mem_readable(piid, sizeof(GUID)))
+        pcei->SetGUID(piid);
+
+    if (pclsid && tt_mem_readable(pclsid, sizeof(GUID)) && pfc) {
+        WCHAR *progid = nullptr;
+        if (pfc(pclsid, &progid) == S_OK && progid) {
+            pcei->SetSource(progid);
+            if (ctmf) ctmf(progid);
+        }
+    }
+
+    WCHAR buf[512] = {};
+    std::u16string desc_copy;
+    const WCHAR *desc = nullptr;
+    if (lpszDesc) {
+        if (((uintptr_t)lpszDesc >> 16) == 0) {
+            if (lsw && lsw(hInst, (UINT)(uintptr_t)lpszDesc, buf, 512) > 0) desc = buf;
+        } else if (atl_copy_guest_wstr(lpszDesc, desc_copy)) {
+            desc = (const WCHAR *)desc_copy.c_str();
+        }
+    } else if (hRes != 0 && fmw) {
+        DWORD n = fmw(0x1000u /* FORMAT_MESSAGE_FROM_SYSTEM */ | 0x200u /* FORMAT_MESSAGE_IGNORE_INSERTS */,
+                      nullptr, (DWORD)hRes, 0, buf, 512, nullptr);
+        if (n > 0) desc = buf;
+    }
+    if (desc) pcei->SetDescription(desc);
+
+    std::u16string help_copy;
+    if (lpszHelpFile && atl_copy_guest_wstr(lpszHelpFile, help_copy))
+        pcei->SetHelpFile((const WCHAR *)help_copy.c_str());
+    pcei->SetHelpContext(dwHelpID);
+
+    tt::IUnknown *pei = nullptr;
+    if (pcei->QueryInterface(IID_IErrorInfo_, (void **)&pei) == S_OK && pei) {
+        if (sei) sei(0, pei);
+        pei->Release();
+    }
+    pcei->Release();
+    return ret;
+}
+
 static WINAPI HRESULT tt_AtlModuleRegisterServer(ATL_MODULEW_ *pM, BOOL bRegTypeLib, const GUID *pCLSID)
 {
     if (!pM) return E_INVALIDARG;
@@ -1643,7 +1839,6 @@ static WINAPI HRESULT tt_AtlModuleRegisterServer(ATL_MODULEW_ *pM, BOOL bRegType
 
 static WINAPI HRESULT tt_AtlModuleUnregisterServerEx(ATL_MODULEW_ *pM, BOOL bUnRegTypeLib, const GUID *pCLSID)
 {
-    (void)bUnRegTypeLib;
     if (!pM) return E_INVALIDARG;
     if (pM->m_pObjMap) {
         for (ATL_OBJMAP_ENTRYW_ *e = pM->m_pObjMap; e->pclsid; e++) {
@@ -1656,6 +1851,7 @@ static WINAPI HRESULT tt_AtlModuleUnregisterServerEx(ATL_MODULEW_ *pM, BOOL bUnR
             }
         }
     }
+    if (bUnRegTypeLib) return tt_AtlModuleUnRegisterTypeLib(pM, nullptr);
     return S_OK;
 }
 
@@ -1965,12 +2161,13 @@ TT_EXPORTS("atl", atl,
     TT_X(AtlAdvise), TT_X(AtlUnadvise),
     TT_X(AtlFreeMarshalStream), TT_X(AtlMarshalPtrInProc), TT_X(AtlUnmarshalPtr),
     TT_X(AtlModuleGetClassObject), TT_X(AtlModuleInit), TT_X(AtlModuleRegisterClassObjects),
-    TT_X(AtlModuleRegisterServer), TT_X(AtlModuleRegisterTypeLib), TT_X(AtlModuleRevokeClassObjects),
+    TT_X(AtlModuleRegisterServer), TT_X(AtlModuleRegisterTypeLib), TT_X(AtlModuleUnRegisterTypeLib),
+    TT_X(AtlModuleRevokeClassObjects),
     TT_X(AtlModuleTerm), TT_X(AtlModuleUnregisterServer), TT_X(AtlModuleUnregisterServerEx),
     TT_X(AtlModuleUpdateRegistryFromResourceD), TT_X(AtlModuleAddTermFunc), TT_X(AtlModuleLoadTypeLib),
     TT_X(AtlModuleAddCreateWndData), TT_X(AtlModuleExtractCreateWndData),
     TT_X(AtlModuleRegisterWndClassInfoW), TT_X(AtlModuleRegisterWndClassInfoA),
-    TT_X(AtlWaitWithMessageLoop), TT_X(AtlCreateTargetDC),
+    TT_X(AtlWaitWithMessageLoop), TT_X(AtlCreateTargetDC), TT_X(AtlDevModeW2A), TT_X(AtlSetErrorInfo),
     TT_X(AtlHiMetricToPixel), TT_X(AtlPixelToHiMetric),
     TT_X(AtlComPtrAssign), TT_X(AtlComQIPtrAssign), TT_X(AtlInternalQueryInterface),
     TT_X(AtlGetVersion), TT_X(AtlRegisterClassCategoriesHelper), TT_X(AtlGetObjectSourceInterface),
@@ -1979,4 +2176,57 @@ TT_EXPORTS("atl", atl,
     TT_X(AtlAxWinInit), TT_X(AtlAxAttachControl), TT_X(AtlAxCreateControl), TT_X(AtlAxCreateControlEx),
     TT_X(AtlAxGetControl), TT_X(AtlAxGetHost),
     TT_X(AtlAxCreateDialogW), TT_X(AtlAxCreateDialogA),
-    TT_X(AtlAxDialogBoxW), TT_X(AtlAxDialogBoxA))
+    TT_X(AtlAxDialogBoxW), TT_X(AtlAxDialogBoxA),
+    /* Win11 26100 atl.dll ordinals (#1-#4, #10-#32, #34-#58) */
+    { "#1",  (void *)tt_atl_DllCanUnloadNow },
+    { "#2",  (void *)tt_atl_DllGetClassObject },
+    { "#3",  (void *)tt_atl_DllRegisterServer },
+    { "#4",  (void *)tt_atl_DllUnregisterServer },
+    { "#10", (void *)tt_AtlAdvise },
+    { "#11", (void *)tt_AtlUnadvise },
+    { "#12", (void *)tt_AtlFreeMarshalStream },
+    { "#13", (void *)tt_AtlMarshalPtrInProc },
+    { "#14", (void *)tt_AtlUnmarshalPtr },
+    { "#15", (void *)tt_AtlModuleGetClassObject },
+    { "#16", (void *)tt_AtlModuleInit },
+    { "#17", (void *)tt_AtlModuleRegisterClassObjects },
+    { "#18", (void *)tt_AtlModuleRegisterServer },
+    { "#19", (void *)tt_AtlModuleRegisterTypeLib },
+    { "#20", (void *)tt_AtlModuleRevokeClassObjects },
+    { "#21", (void *)tt_AtlModuleTerm },
+    { "#22", (void *)tt_AtlModuleUnregisterServer },
+    { "#23", (void *)tt_AtlModuleUpdateRegistryFromResourceD },
+    { "#24", (void *)tt_AtlWaitWithMessageLoop },
+    { "#25", (void *)tt_AtlSetErrorInfo },
+    { "#26", (void *)tt_AtlCreateTargetDC },
+    { "#27", (void *)tt_AtlHiMetricToPixel },
+    { "#28", (void *)tt_AtlPixelToHiMetric },
+    { "#29", (void *)tt_AtlDevModeW2A },
+    { "#30", (void *)tt_AtlComPtrAssign },
+    { "#31", (void *)tt_AtlComQIPtrAssign },
+    { "#32", (void *)tt_AtlInternalQueryInterface },
+    { "#34", (void *)tt_AtlGetVersion },
+    { "#35", (void *)tt_AtlAxDialogBoxW },
+    { "#36", (void *)tt_AtlAxDialogBoxA },
+    { "#37", (void *)tt_AtlAxCreateDialogW },
+    { "#38", (void *)tt_AtlAxCreateDialogA },
+    { "#39", (void *)tt_AtlAxCreateControl },
+    { "#40", (void *)tt_AtlAxCreateControlEx },
+    { "#41", (void *)tt_AtlAxAttachControl },
+    { "#42", (void *)tt_AtlAxWinInit },
+    { "#43", (void *)tt_AtlModuleAddCreateWndData },
+    { "#44", (void *)tt_AtlModuleExtractCreateWndData },
+    { "#45", (void *)tt_AtlModuleRegisterWndClassInfoW },
+    { "#46", (void *)tt_AtlModuleRegisterWndClassInfoA },
+    { "#47", (void *)tt_AtlAxGetControl },
+    { "#48", (void *)tt_AtlAxGetHost },
+    { "#49", (void *)tt_AtlRegisterClassCategoriesHelper },
+    { "#50", (void *)tt_AtlIPersistStreamInit_Load },
+    { "#51", (void *)tt_AtlIPersistStreamInit_Save },
+    { "#52", (void *)tt_AtlIPersistPropertyBag_Load },
+    { "#53", (void *)tt_AtlIPersistPropertyBag_Save },
+    { "#54", (void *)tt_AtlGetObjectSourceInterface },
+    { "#55", (void *)tt_AtlModuleUnRegisterTypeLib },
+    { "#56", (void *)tt_AtlModuleLoadTypeLib },
+    { "#57", (void *)tt_AtlModuleUnregisterServerEx },
+    { "#58", (void *)tt_AtlModuleAddTermFunc })

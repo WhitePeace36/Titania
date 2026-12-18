@@ -3417,14 +3417,88 @@ static WINAPI INT tt_VDMEnumTaskWOW(DWORD pid, void *fp, LPARAM lparam)
     return 0;
 }
 
+#pragma pack(push, 4)
+struct VDM_MODULEENTRY_ {
+    DWORD  dwSize;
+    char   szModule[10];
+    HANDLE hModule;
+    WORD   wcUsage;
+    char   szExePath[256];
+    WORD   wNext;
+};
+struct VDM_GLOBALENTRY_ {
+    DWORD  dwSize;
+    DWORD  dwAddress;
+    DWORD  dwBlockSize;
+    HANDLE hBlock;
+    WORD   wcLock;
+    WORD   wcPageLock;
+    WORD   wFlags;
+    BOOL   wHeapPresent;
+    HANDLE hOwner;
+    WORD   wType;
+    WORD   wData;
+    DWORD  dwNext;
+    DWORD  dwNextAlt;
+};
+#pragma pack(pop)
+
+static bool vdm_valid_process(HANDLE hProcess)
+{
+    if (!hProcess) return false;
+    typedef DWORD (WINAPI *gpid_t)(HANDLE);
+    static void *s;
+    auto fn = (gpid_t)tt_cached_builtin(&s, "kernel32", "GetProcessId");
+    return fn && fn(hProcess) != 0;
+}
+
+static bool vdm_valid_thread(HANDLE hThread)
+{
+    if (!hThread) return false;
+    typedef DWORD (WINAPI *gtid_t)(HANDLE);
+    static void *s;
+    auto fn = (gtid_t)tt_cached_builtin(&s, "kernel32", "GetThreadId");
+    return fn && fn(hThread) != 0;
+}
+
+static bool vdm_valid_pid(DWORD pid)
+{
+    if (pid == 0) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    typedef HANDLE (WINAPI *op_t)(DWORD, BOOL, DWORD);
+    typedef BOOL (WINAPI *ch_t)(HANDLE);
+    static void *s1, *s2;
+    auto pOp = (op_t)tt_cached_builtin(&s1, "kernel32", "OpenProcess");
+    auto pCh = (ch_t)tt_cached_builtin(&s2, "kernel32", "CloseHandle");
+    if (!pOp) return false;
+    HANDLE hp = pOp(0x1000u /* PROCESS_QUERY_LIMITED_INFORMATION */, FALSE, pid);
+    if (!hp) return false;
+    if (pCh) pCh(hp);
+    return true;
+}
+
 static WINAPI INT tt_VDMEnumTaskWOWEx(DWORD pid, void *fp, LPARAM lparam)
 {
-    (void)pid; (void)fp; (void)lparam;
+    (void)lparam;
+    if (pid == 0 || !fp || !tt_mem_readable(fp, 1)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if (!vdm_valid_pid(pid)) return 0;
     return 0;
 }
 
 static WINAPI BOOL tt_VDMBreakThread(HANDLE hProcess, HANDLE hThread)
-{ (void)hProcess; (void)hThread; tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+{
+    if (!vdm_valid_process(hProcess) || !vdm_valid_thread(hThread)) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
 static WINAPI BOOL tt_VDMDetectWOW(void)
 { return FALSE; }
 static WINAPI BOOL tt_VDMKillWOW(void)
@@ -3437,7 +3511,15 @@ static WINAPI BOOL tt_VDMGetModuleSelector(HANDLE hProcess, HANDLE hThread, UINT
     return FALSE;
 }
 static WINAPI ULONG tt_VDMGetPointer(HANDLE hProcess, HANDLE hThread, WORD wSel, DWORD dwOff, BOOL fProt)
-{ (void)hProcess; (void)hThread; (void)wSel; (void)dwOff; (void)fProt; tt_set_last_error(ERROR_NOT_SUPPORTED); return 0; }
+{
+    (void)wSel; (void)dwOff; (void)fProt;
+    if (!vdm_valid_process(hProcess) || (hThread && !vdm_valid_thread(hThread))) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return 0;
+}
 static WINAPI BOOL tt_VDMGetSelectorModule(HANDLE hProcess, HANDLE hThread, WORD wSel, UINT *lpSeg, char *lpModName, UINT nNameSize, char *lpModPath, UINT nPathSize)
 {
     (void)hProcess; (void)hThread; (void)wSel; (void)lpModName; (void)nNameSize; (void)lpModPath; (void)nPathSize;
@@ -3446,25 +3528,135 @@ static WINAPI BOOL tt_VDMGetSelectorModule(HANDLE hProcess, HANDLE hThread, WORD
     return FALSE;
 }
 static WINAPI BOOL tt_VDMGetThreadContext(HANDLE hThread, void *lpContext)
-{ (void)hThread; (void)lpContext; tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+{
+    if (!vdm_valid_thread(hThread)) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    if (!lpContext || !tt_mem_writable(lpContext, 204 /* sizeof(VDMCONTEXT) */)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
 static WINAPI BOOL tt_VDMSetThreadContext(HANDLE hThread, const void *lpContext)
-{ (void)hThread; (void)lpContext; tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+{
+    if (!vdm_valid_thread(hThread)) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    if (!lpContext || !tt_mem_readable(lpContext, 204 /* sizeof(VDMCONTEXT) */)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
 static WINAPI BOOL tt_VDMGetThreadSelectorEntry(HANDLE hProcess, HANDLE hThread, WORD wSel, void *lpSelEntry)
-{ (void)hProcess; (void)hThread; (void)wSel; (void)lpSelEntry; tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+{
+    (void)wSel;
+    if (!vdm_valid_process(hProcess) || !vdm_valid_thread(hThread)) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    if (!lpSelEntry || !tt_mem_writable(lpSelEntry, 8 /* sizeof(VDMLDT_ENTRY) */)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    memset(lpSelEntry, 0, 8);
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+static BOOL vdm_enum_global_validate(HANDLE hProcess, HANDLE hThread, void *lpGlobal, WORD wFlags, void *lpEventProc)
+{
+    if (!vdm_valid_process(hProcess) || !vdm_valid_thread(hThread)) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    if (!lpGlobal || !tt_mem_writable(lpGlobal, sizeof(VDM_GLOBALENTRY_)) || wFlags > 2 /* GLOBAL_FREE */
+        || (lpEventProc && !tt_mem_readable(lpEventProc, 1))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (((const VDM_GLOBALENTRY_ *)lpGlobal)->dwSize < sizeof(VDM_GLOBALENTRY_)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt_set_last_error(ERROR_NO_MORE_FILES);
+    return FALSE;
+}
 static WINAPI BOOL tt_VDMGlobalFirst(HANDLE hProcess, HANDLE hThread, void *lpGlobal, WORD wFlags, void *lpEventProc, void *lpData)
-{ (void)hProcess; (void)hThread; (void)lpGlobal; (void)wFlags; (void)lpEventProc; (void)lpData; tt_set_last_error(ERROR_NO_MORE_FILES); return FALSE; }
+{
+    (void)lpData;
+    return vdm_enum_global_validate(hProcess, hThread, lpGlobal, wFlags, lpEventProc);
+}
 static WINAPI BOOL tt_VDMGlobalNext(HANDLE hProcess, HANDLE hThread, void *lpGlobal, WORD wFlags, void *lpEventProc, void *lpData)
-{ (void)hProcess; (void)hThread; (void)lpGlobal; (void)wFlags; (void)lpEventProc; (void)lpData; tt_set_last_error(ERROR_NO_MORE_FILES); return FALSE; }
+{
+    (void)lpData;
+    return vdm_enum_global_validate(hProcess, hThread, lpGlobal, wFlags, lpEventProc);
+}
+static BOOL vdm_enum_module_validate(HANDLE hProcess, HANDLE hThread, void *lpMod, void *lpEventProc)
+{
+    if (!vdm_valid_process(hProcess) || !vdm_valid_thread(hThread)) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    if (!lpMod || !tt_mem_writable(lpMod, sizeof(VDM_MODULEENTRY_))
+        || (lpEventProc && !tt_mem_readable(lpEventProc, 1))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (((const VDM_MODULEENTRY_ *)lpMod)->dwSize < sizeof(VDM_MODULEENTRY_)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt_set_last_error(ERROR_NO_MORE_FILES);
+    return FALSE;
+}
 static WINAPI BOOL tt_VDMModuleFirst(HANDLE hProcess, HANDLE hThread, void *lpMod, void *lpEventProc, void *lpData)
-{ (void)hProcess; (void)hThread; (void)lpMod; (void)lpEventProc; (void)lpData; tt_set_last_error(ERROR_NO_MORE_FILES); return FALSE; }
+{
+    (void)lpData;
+    return vdm_enum_module_validate(hProcess, hThread, lpMod, lpEventProc);
+}
 static WINAPI BOOL tt_VDMModuleNext(HANDLE hProcess, HANDLE hThread, void *lpMod, void *lpEventProc, void *lpData)
-{ (void)hProcess; (void)hThread; (void)lpMod; (void)lpEventProc; (void)lpData; tt_set_last_error(ERROR_NO_MORE_FILES); return FALSE; }
+{
+    (void)lpData;
+    return vdm_enum_module_validate(hProcess, hThread, lpMod, lpEventProc);
+}
 static WINAPI BOOL tt_VDMProcessException(void *lpDebugEvent)
-{ (void)lpDebugEvent; return FALSE; }
+{
+    if (!lpDebugEvent || !tt_mem_readable(lpDebugEvent, 16)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    const DWORD *ev = (const DWORD *)lpDebugEvent;
+    /* DEBUG_EVENT: dwDebugEventCode (0), dwProcessId (1), dwThreadId (2), ExceptionCode (3) */
+    if (ev[0] == 1u /* EXCEPTION_DEBUG_EVENT */ && ev[3] == 0x40000005u /* STATUS_VDM_EVENT */)
+        tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
 static WINAPI BOOL tt_VDMStartTaskInWOW(DWORD pid, char *lpCmdLine, WORD wShow)
-{ (void)pid; (void)lpCmdLine; (void)wShow; tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+{
+    (void)wShow;
+    if (pid == 0 || !lpCmdLine || !tt_mem_readable(lpCmdLine, 1)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (!vdm_valid_pid(pid)) return FALSE;
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
 static WINAPI BOOL tt_VDMTerminateTaskWOW(DWORD pid, WORD htask)
-{ (void)pid; (void)htask; tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+{
+    if (pid == 0 || htask == 0) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (!vdm_valid_pid(pid)) return FALSE;
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
 
 TT_EXPORTS("vdmdbg", vdmdbg,
     TT_X(VDMBreakThread), TT_X(VDMDetectWOW), TT_X(VDMEnumProcessWOW),
