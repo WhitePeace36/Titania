@@ -505,7 +505,7 @@ static void d1_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
             if (SUCCEEDED(h1)) p_RtwqUnlockPlatform();
         }
         if (p_RtwqAllocateWorkQueue && p_RtwqUnlockWorkQueue) {
-            h2 = p_RtwqAllocateWorkQueue((a & 1u) ? 3u : 0u /* STANDARD/MULTITHREADED */, (a & 2u) ? &q : NULL);
+            h2 = p_RtwqAllocateWorkQueue((a & 1u) ? 4u : 0u /* STANDARD/MULTITHREADED */, (a & 2u) ? &q : NULL);
             if (SUCCEEDED(h2) && q) {
                 if (p_RtwqLockWorkQueue) {
                     h3 = p_RtwqLockWorkQueue(q);
@@ -541,24 +541,26 @@ static void d1_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
             }
             h_cr = p_RtwqCreateAsyncResult(NULL, use_cb, NULL, (a & 2u) ? NULL : &ar);
             if (SUCCEEDED(h_cr) && ar) {
-                if ((b & 3u) == 0 && p_RtwqInvokeCallback) {
-                    h_inv = p_RtwqInvokeCallback(ar);
-                    if (SUCCEEDED(h_inv) && use_cb && D1.cb.ev) {
-                        WaitForSingleObject(D1.cb.ev, 2000);
-                        inv_seen = (D1.cb.invoked > 0);
+                if (use_cb) {
+                    if ((b & 3u) == 0 && p_RtwqInvokeCallback) {
+                        h_inv = p_RtwqInvokeCallback(ar);
+                        if (SUCCEEDED(h_inv) && D1.cb.ev) {
+                            WaitForSingleObject(D1.cb.ev, 2000);
+                            inv_seen = (D1.cb.invoked > 0);
+                        }
+                    } else if ((b & 3u) == 1 && p_RtwqPutWorkItem && D1.q_id) {
+                        h_put = p_RtwqPutWorkItem(D1.q_id, 0, ar);
+                        if (SUCCEEDED(h_put) && D1.cb.ev) {
+                            WaitForSingleObject(D1.cb.ev, 2000);
+                            inv_seen = (D1.cb.invoked > 0);
+                        }
+                    } else if ((b & 3u) == 2 && p_RtwqScheduleWorkItem && p_RtwqCancelWorkItem) {
+                        h_sch = p_RtwqScheduleWorkItem(ar, -60000, &key);
+                        if (SUCCEEDED(h_sch) && key) h_can = p_RtwqCancelWorkItem(key);
+                    } else if (p_RtwqPutWaitingWorkItem && p_RtwqCancelWorkItem && ev) {
+                        h_wait = p_RtwqPutWaitingWorkItem(ev, 0, ar, &wkey);
+                        if (SUCCEEDED(h_wait) && wkey) h_can = p_RtwqCancelWorkItem(wkey);
                     }
-                } else if ((b & 3u) == 1 && p_RtwqPutWorkItem && D1.q_id) {
-                    h_put = p_RtwqPutWorkItem(D1.q_id, 0, ar);
-                    if (SUCCEEDED(h_put) && use_cb && D1.cb.ev) {
-                        WaitForSingleObject(D1.cb.ev, 2000);
-                        inv_seen = (D1.cb.invoked > 0);
-                    }
-                } else if ((b & 3u) == 2 && p_RtwqScheduleWorkItem && p_RtwqCancelWorkItem) {
-                    h_sch = p_RtwqScheduleWorkItem(ar, -60000, &key);
-                    if (SUCCEEDED(h_sch) && key) h_can = p_RtwqCancelWorkItem(key);
-                } else if (p_RtwqPutWaitingWorkItem && p_RtwqCancelWorkItem && ev) {
-                    h_wait = p_RtwqPutWaitingWorkItem(ev, 0, ar, &wkey);
-                    if (SUCCEEDED(h_wait) && wkey) h_can = p_RtwqCancelWorkItem(wkey);
                 }
                 IUnknown_Release((IUnknown *)ar);
             }
@@ -581,7 +583,7 @@ static void d1_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
         }
         if (D1.q_id) {
             if (p_RtwqSetDeadline && p_RtwqCancelDeadline) {
-                h_dl = p_RtwqSetDeadline(D1.q_id, 5000000LL, (b & 1u) ? &dreq : NULL);
+                h_dl = p_RtwqSetDeadline((b & 1u) ? D1.q_id : 0xDEADu, 5000000LL, &dreq);
                 if (SUCCEEDED(h_dl) && dreq) p_RtwqCancelDeadline(dreq);
             }
             if (p_RtwqSetDeadline2 && p_RtwqCancelDeadline) {
