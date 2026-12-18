@@ -3101,15 +3101,16 @@ extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *)
 
 HRESULT WINAPI Factory::CreateDevice1(tt::IUnknown *dxgi_device, ID2D1Device1 **out)
 {
-    FLock l(this);
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     if (!dxgi_device) {
-        /* Win11 26100 d2d1.dll dereferences dxgiDevice directly (STATUS_ACCESS_VIOLATION). */
+        /* Win11 26100 d2d1.dll dereferences dxgiDevice directly (STATUS_ACCESS_VIOLATION).
+         * Raise before acquiring FLock so guest SEH/VEH unwind cannot leak f->lock. */
         ULONG_PTR info[2] = { 0, 0 };
         tt_RaiseException(0xC0000005u, 0, 2, info);
         return E_INVALIDARG;
     }
+    FLock l(this);
     void *d = nullptr;
     if (!safe_com_vtable(dxgi_device) || FAILED(d3d::qi(dxgi_device, IID_ID3D11Device_, &d)) || !d) return E_INVALIDARG;
     Device *dev = nullptr;

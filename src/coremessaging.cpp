@@ -933,6 +933,7 @@ public:
             a->Release();
         }
         if (is_dedicated) cm_post_quit(0);
+        consume_shutdown_msg_ref();
         Release();
     }
 

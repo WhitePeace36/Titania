@@ -61,7 +61,11 @@ public:
     }
     HRESULT WINAPI Next(ULONG celt, IBackgroundCopyJob_ **rgelt, ULONG *pceltFetched) override
     {
-        if (celt > 0 && (!rgelt || !tt_mem_writable(rgelt, celt * sizeof(*rgelt)))) return E_POINTER;
+        if (celt > 0) {
+            size_t rbytes = 0;
+            if (!rgelt || !tt::checked_mul((size_t)celt, sizeof(*rgelt), &rbytes) || !tt_mem_writable(rgelt, rbytes))
+                return E_POINTER;
+        }
         if (pceltFetched && !tt_mem_writable(pceltFetched, sizeof(*pceltFetched))) return E_POINTER;
         if (celt != 1 && !pceltFetched) return E_INVALIDARG;
         if (pceltFetched) *pceltFetched = 0;

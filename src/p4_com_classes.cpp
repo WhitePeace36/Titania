@@ -2200,8 +2200,12 @@ public:
     HRESULT WINAPI get_Count(LONG *retval) override
     {
         if (!retval || !tt_mem_writable(retval, sizeof(*retval))) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        *retval = (LONG)items_.size();
+        LONG cnt = 0;
+        {
+            tt::ScopedLock l(lock_);
+            cnt = (LONG)items_.size();
+        }
+        *retval = cnt;
         return S_OK;
     }
     HRESULT WINAPI get_ReadOnly(VARIANT_BOOL *retval) override
@@ -2219,9 +2223,12 @@ public:
             if (!tt_safe_cwcsnlen(value, kMaxGuestStr, &len)) return E_POINTER;
             s.assign((const char16_t *)value, len);
         }
-        tt::ScopedLock l(lock_);
-        LONG idx = (LONG)items_.size();
-        items_.push_back(std::move(s));
+        LONG idx = 0;
+        {
+            tt::ScopedLock l(lock_);
+            idx = (LONG)items_.size();
+            items_.push_back(std::move(s));
+        }
         *retval = idx;
         return S_OK;
     }

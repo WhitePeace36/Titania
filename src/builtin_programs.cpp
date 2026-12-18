@@ -969,18 +969,23 @@ void tt_builtin_images_install(const char *prefix)
             if (!lstat(stale, &sst) && S_ISREG(sst.st_mode) && file_is_image(stale)) unlink(stale);
         }
     }
+    /* Remove retired/arch-specific Titania synthetic images left on upgraded prefixes. */
+    static const char *const retired_image_dlls[] = {
+        "synchronization.dll",
 #if TT_64
-    /* Remove stale x64 Titania images of 32-bit-only Win11 DLLs left by earlier prefixes */
-    static const char *const wow64_only_dlls[] = {
         "msscript.ocx", "dmime.dll", "dmstyle.dll", "dmband.dll", "dmcompos.dll", "dmscript.dll",
+        "olepro32.dll",
+#else
+        "qmgr.dll",
+        "wiaservc.dll",
+#endif
     };
-    for (const char *d : wow64_only_dlls) {
+    for (const char *r : retired_image_dlls) {
         char stale[4200];
-        snprintf(stale, sizeof stale, "%s/%s", sys, d);
+        snprintf(stale, sizeof stale, "%s/%s", sys, r);
         struct stat sst;
         if (!lstat(stale, &sst) && S_ISREG(sst.st_mode) && file_is_image(stale)) unlink(stale);
     }
-#endif
     char wbem[4200];
     snprintf(wbem, sizeof wbem, "%s/wbem", sys);
     mkdir(wbem, 0755);

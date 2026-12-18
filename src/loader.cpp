@@ -1594,8 +1594,6 @@ static const char *export_forwarder(const char *lname, const char *name, char *b
         if (shcore_shell32_name(name)) return join_str(buf, bufsz, "SHCORE.", name);
     } else if (!strcmp(lname, "icmp")) {
         return join_str(buf, bufsz, "IPHLPAPI.", name);
-    } else if (!strcmp(lname, "synchronization")) {
-        return join_str(buf, bufsz, "KERNELBASE.", name);
     } else if (!strcmp(lname, "imagehlp")) {
         for (tt_export_table *t = export_tables; t; t = t->next) {
             if (strcmp(t->dll, "imagehlp")) continue;

@@ -93,8 +93,11 @@ static void test_bits_and_arch_dlls(void)
         CHECK(((getjob_t)VSLOT(bits, 4))(bits, &kBogus, &job) == (HRESULT)0x80200001 && !job, "BITS GetJob(bogus)");
         CHECK(((enum_t)VSLOT(bits, 5))(bits, 0, &en) == S_OK && en != NULL, "BITS EnumJobs(0)");
         if (en) {
+            typedef HRESULT (STDMETHODCALLTYPE *next_t)(void *, ULONG, void **, ULONG *);
             ULONG cnt = 99;
+            void *dummy_job = NULL;
             CHECK(((cnt_t)VSLOT(en, 7))(en, &cnt) == S_OK && cnt == 0, "BITS EnumJobs GetCount");
+            CHECK(((next_t)VSLOT(en, 3))(en, 0x40000001u, &dummy_job, &cnt) == E_POINTER, "BITS EnumJobs Next overflow");
             IUnknown_Release((IUnknown *)en);
         }
         CHECK(((errd_t)VSLOT(bits, 6))(bits, (HRESULT)0x80200001, 0x0409, &desc) == S_OK && desc && desc[0], "BITS GetErrorDescription");
@@ -174,12 +177,22 @@ static void test_dcomp_d2d_dxva2(void)
         cd_t pCD = (cd_t)(void *)GetProcAddress(h_d2d, "D2D1CreateDevice");
         void *d = NULL;
         CHECK(pCD && pCD(NULL, NULL, &d) == E_INVALIDARG && !d, "D2D1CreateDevice(NULL) == E_INVALIDARG");
-        IUnknown *f8 = NULL;
+        IUnknown *f8 = NULL, *f8_mt = NULL;
         CHECK(pCF && pCF(0, &kIID_ID2D1F8, NULL, (void **)&f8) == S_OK && f8, "D2D1CreateFactory(Factory8)");
         if (f8) {
             void *dev7 = NULL;
             EXPECT_AV(((cd7_t)VSLOT(f8, 33))(f8, NULL, &dev7), "ID2D1Factory8::CreateDevice7(NULL)");
             IUnknown_Release(f8);
+        }
+        /* Multi-threaded factory: SEH/VEH unwind from CreateDevice7(NULL) must not deadlock FLock. */
+        CHECK(pCF && pCF(1, &kIID_ID2D1F8, NULL, (void **)&f8_mt) == S_OK && f8_mt, "D2D1CreateFactory(Factory8 MT)");
+        if (f8_mt) {
+            typedef HRESULT (STDMETHODCALLTYPE *chrt_t)(void *, const void *, const void *, void **);
+            void *dev7 = NULL, *rt = NULL;
+            EXPECT_AV(((cd7_t)VSLOT(f8_mt, 33))(f8_mt, NULL, &dev7), "ID2D1Factory8(MT)::CreateDevice7(NULL)");
+            CHECK(((chrt_t)VSLOT(f8_mt, 14))(f8_mt, NULL, NULL, &rt) == E_INVALIDARG && !rt,
+                  "ID2D1Factory8(MT) reusable after CreateDevice7(NULL) AV (no FLock deadlock)");
+            IUnknown_Release(f8_mt);
         }
         FreeLibrary(h_d2d);
     }
@@ -207,6 +220,8 @@ static void test_hnetcfg_shdocvw_dispex_actx(void)
         DISPID id = DISPID_UNKNOWN;
         CHECK(IDispatch_GetIDsOfNames(rule, &GUID_NULL, &nm, 1, LOCALE_USER_DEFAULT, &id) == S_OK && id != DISPID_UNKNOWN,
               "FwRule GetIDsOfNames(Name)");
+        CHECK(IDispatch_GetIDsOfNames(rule, &GUID_NULL, &nm, 0x40000001u, LOCALE_USER_DEFAULT, &id) == E_INVALIDARG,
+              "FwRule GetIDsOfNames(overflow)");
         VARIANT arg, res;
         VariantInit(&arg); VariantInit(&res);
         arg.vt = VT_BSTR; arg.bstrVal = SysAllocString(L"W1203Rule");

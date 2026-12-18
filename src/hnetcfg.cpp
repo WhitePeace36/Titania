@@ -1412,16 +1412,32 @@ public:
     {
         return qi(iid, out, { &IID_IDispatch_fw, &IID_INetFwRule, &IID_INetFwRule2, &IID_INetFwRule3 });
     }
-    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n) return E_POINTER; *n = 0; return S_OK; }
-    HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override { if (ti) *ti = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override
+    {
+        if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER;
+        *n = 0;
+        return S_OK;
+    }
+    HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override
+    {
+        if (ti) {
+            if (!tt_mem_writable(ti, sizeof(*ti))) return E_POINTER;
+            *ti = nullptr;
+        }
+        return E_NOTIMPL;
+    }
     HRESULT WINAPI GetIDsOfNames(const GUID &iid, WCHAR **names, UINT n, LCID, DISPID *ids) override
     {
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
         if (!(*piid == IID_NULL_fw)) return DISP_E_UNKNOWNINTERFACE;
-        if (n > 0 && (!names || !ids || !tt_mem_readable(names, (size_t)n * sizeof(*names)) ||
-                      !tt_mem_writable(ids, (size_t)n * sizeof(*ids))))
-            return E_INVALIDARG;
+        if (n > 0) {
+            size_t nbytes = 0, idbytes = 0;
+            if (!names || !ids ||
+                !tt::checked_mul((size_t)n, sizeof(*names), &nbytes) || !tt_mem_readable(names, nbytes) ||
+                !tt::checked_mul((size_t)n, sizeof(*ids), &idbytes) || !tt_mem_writable(ids, idbytes))
+                return E_INVALIDARG;
+        }
         static const struct { const char16_t *name; DISPID id; } kProps[] = {
             { u"Name", 1 }, { u"Description", 2 }, { u"ApplicationName", 3 }, { u"ServiceName", 4 },
             { u"Protocol", 5 }, { u"LocalPorts", 6 }, { u"RemotePorts", 7 }, { u"LocalAddresses", 8 },

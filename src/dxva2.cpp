@@ -915,7 +915,10 @@ extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *)
 
 static WINAPI HRESULT tt_DXVA2CreateVideoService(tt::IUnknown *dev, const GUID *iid, void **out)
 {
-    if (out) *out = nullptr;
+    if (out) {
+        if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+    }
     if (!dev) {
         /* Win11 26100 dxva2.dll dereferences pDD directly (STATUS_ACCESS_VIOLATION). */
         ULONG_PTR info[2] = { 0, 0 };
