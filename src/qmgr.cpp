@@ -85,22 +85,6 @@ static WINAPI void tt_qmgr_ServiceMain(DWORD argc, LPWSTR *argv)
     tt_qmgr::report_status(1 /* SERVICE_STOPPED */, 0, 0);
 }
 
-static WINAPI HRESULT tt_qmgr_DllRegisterServer(void) { return S_OK; }
-static WINAPI HRESULT tt_qmgr_DllUnregisterServer(void) { return S_OK; }
-static WINAPI HRESULT tt_qmgr_DllCanUnloadNow(void) { return S_FALSE; }
-
-static WINAPI HRESULT tt_qmgr_DllGetClassObject(const GUID *clsid, const GUID *riid, void **ppv)
-{
-    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
-    *ppv = nullptr;
-    if (!clsid || !riid || !tt_mem_readable(clsid, sizeof(*clsid)) || !tt_mem_readable(riid, sizeof(*riid)))
-        return E_INVALIDARG;
-    return (HRESULT)0x80040111u /* CLASS_E_CLASSNOTAVAILABLE */;
-}
-
+/* Win11 26100 qmgr.dll exports ServiceMain only (BITS svchost service). */
 TT_EXPORTS("qmgr", qmgr,
-    { "DllCanUnloadNow",     (void *)tt_qmgr_DllCanUnloadNow },
-    { "DllGetClassObject",   (void *)tt_qmgr_DllGetClassObject },
-    { "DllRegisterServer",   (void *)tt_qmgr_DllRegisterServer },
-    { "DllUnregisterServer", (void *)tt_qmgr_DllUnregisterServer },
     { "ServiceMain",         (void *)tt_qmgr_ServiceMain })

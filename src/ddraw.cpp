@@ -3855,8 +3855,18 @@ DirectDraw *to_ddraw_locked(void *p)
 }
 } // namespace
 
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
+
+static inline void dd_raise_av(ULONG_PTR rw, ULONG_PTR addr)
+{
+    ULONG_PTR info[2] = { rw, addr };
+    tt_RaiseException(0xC0000005u /* STATUS_ACCESS_VIOLATION */, 0, 2, info);
+}
+
 static HRESULT WINAPI tt_DDInternalLock(void *lpSurfLcl, void **lpBits)
 {
+    /* Win11 dereferences lpSurfLcl directly without a NULL check. */
+    if (!lpSurfLcl) { dd_raise_av(0, 0); return DDERR_INVALIDPARAMS; }
     if (lpBits) {
         if (!tt_mem_writable(lpBits, sizeof(void *))) return DDERR_INVALIDPARAMS;
         *lpBits = nullptr;
@@ -3877,6 +3887,7 @@ static HRESULT WINAPI tt_DDInternalLock(void *lpSurfLcl, void **lpBits)
 
 static HRESULT WINAPI tt_DDInternalUnlock(void *lpSurfLcl)
 {
+    if (!lpSurfLcl) { dd_raise_av(0, 0); return DDERR_INVALIDPARAMS; }
     Guard g;
     Surface *s = to_surface(lpSurfLcl);
     if (!s) return DDERR_INVALIDPARAMS;
@@ -3888,13 +3899,12 @@ static HRESULT WINAPI tt_DDInternalUnlock(void *lpSurfLcl)
 
 static HRESULT WINAPI tt_DSoundHelp(HWND hwnd, void *wndproc, DWORD pid)
 {
-    if (!hwnd) return DDERR_INVALIDPARAMS;
+    /* Win11 26100: invalid/NULL hwnd -> DDERR_NOHWND (0x88760239), NULL wndproc -> DDERR_INVALIDPARAMS. */
     w32_load();
-    if (w32.IsWindow && !w32.IsWindow(hwnd)) return DDERR_INVALIDPARAMS;
-    if (wndproc && !dd_code_ptr_ok(wndproc)) return DDERR_INVALIDPARAMS;
+    if (!hwnd || (w32.IsWindow && !w32.IsWindow(hwnd))) return DDERR_NOHWND;
+    if (!wndproc || !dd_code_ptr_ok(wndproc)) return DDERR_INVALIDPARAMS;
     Guard g;
-    if (wndproc) g_dsound_helpers[hwnd] = { wndproc, pid };
-    else g_dsound_helpers.erase(hwnd);
+    g_dsound_helpers[hwnd] = { wndproc, pid };
     return DD_OK;
 }
 
@@ -3902,7 +3912,8 @@ static HRESULT WINAPI tt_DSoundHelp(HWND hwnd, void *wndproc, DWORD pid)
 
 static HRESULT WINAPI tt_D3DMalloc(void **p_return, size_t size)
 {
-    if (!p_return || !tt_mem_writable(p_return, sizeof(void *))) return DDERR_INVALIDPARAMS;
+    /* Win11 x86 d3dim/d3dim700 return DDERR_OUTOFMEMORY (0x8007000E) for NULL out-pointer. */
+    if (!p_return || !tt_mem_writable(p_return, sizeof(void *))) return DDERR_OUTOFMEMORY;
     *p_return = nullptr;
     size_t alloc_sz = size ? size : 1;
     void *p = calloc(1, alloc_sz);
@@ -3956,6 +3967,7 @@ static HRESULT WINAPI tt_D3DRealloc(void **p_return, size_t size)
 
 static HRESULT WINAPI tt_d3dim_Direct3DCreate(void *lpDD, void **lplpD3D, void *pUnkOuter)
 {
+    if (!lpDD) { dd_raise_av(0, 0); return DDERR_INVALIDPARAMS; }
     if (pUnkOuter) return CLASS_E_NOAGGREGATION;
     if (!lplpD3D || !tt_mem_writable(lplpD3D, sizeof(void *))) return DDERR_INVALIDPARAMS;
     *lplpD3D = nullptr;
@@ -3992,9 +4004,10 @@ static HRESULT WINAPI tt_Direct3DCreateDevice(const GUID *rclsid, void *lpD3D, v
 {
     (void)lpD3D;
     if (pUnkOuter) return CLASS_E_NOAGGREGATION;
-    if (!lplpD3DDevice || !tt_mem_writable(lplpD3DDevice, sizeof(void *))) return DDERR_INVALIDPARAMS;
+    if (!rclsid || !lplpD3DDevice) { dd_raise_av(0, 0); return DDERR_INVALIDPARAMS; }
+    if (!tt_mem_writable(lplpD3DDevice, sizeof(void *))) return DDERR_INVALIDPARAMS;
     *lplpD3DDevice = nullptr;
-    if (!rclsid || !tt_mem_readable(rclsid, sizeof(GUID))) return DDERR_INVALIDPARAMS;
+    if (!tt_mem_readable(rclsid, sizeof(GUID))) return DDERR_INVALIDPARAMS;
     GUID clsid{};
     memcpy(&clsid, rclsid, sizeof(GUID));
     if (clsid != IID_IDirect3DHALDevice && clsid != IID_IDirect3DTnLHalDevice && clsid != IID_IDirect3DRGBDevice &&
@@ -4019,6 +4032,7 @@ static HRESULT WINAPI tt_Direct3DCreateTexture(void *lpD3D, void *lpDDS, void **
 {
     (void)lpD3D;
     if (pUnkOuter) return CLASS_E_NOAGGREGATION;
+    if (!lpDDS) { dd_raise_av(0, 0); return DDERR_INVALIDPARAMS; }
     if (!lplpD3DTexture || !tt_mem_writable(lplpD3DTexture, sizeof(void *))) return DDERR_INVALIDPARAMS;
     *lplpD3DTexture = nullptr;
     void *out_tex = nullptr;
@@ -4035,7 +4049,8 @@ static HRESULT WINAPI tt_Direct3DCreateTexture(void *lpD3D, void *lpDDS, void **
 
 static HRESULT WINAPI tt_Direct3DGetSWRastZPixFmts(void *pDDSD, DWORD *pdwCount)
 {
-    if (!pdwCount || !tt_mem_writable(pdwCount, sizeof(DWORD))) return DDERR_INVALIDPARAMS;
+    if (!pdwCount) { dd_raise_av(1, 0); return DDERR_INVALIDPARAMS; }
+    if (!tt_mem_writable(pdwCount, sizeof(DWORD))) return DDERR_INVALIDPARAMS;
     static const tt_ddraw_com::DDPIXELFORMAT kFmts[2] = {
         { sizeof(tt_ddraw_com::DDPIXELFORMAT), DDPF_ZBUFFER, 0, 16, 0, 0xFFFFu, 0, 0 },
         { sizeof(tt_ddraw_com::DDPIXELFORMAT), DDPF_ZBUFFER, 0, 32, 0, 0xFFFFFFFFu, 0, 0 },
@@ -4056,12 +4071,14 @@ static HRESULT WINAPI tt_Direct3DGetSWRastZPixFmts(void *pDDSD, DWORD *pdwCount)
 static HRESULT WINAPI tt_Direct3D_HALCleanUp(void *pHalCallbacks, DWORD dwPid)
 {
     (void)dwPid;
-    if (!pHalCallbacks || !tt_mem_readable(pHalCallbacks, sizeof(void *))) return DDERR_INVALIDPARAMS;
+    if (!pHalCallbacks) { dd_raise_av(0, 0); return DDERR_INVALIDPARAMS; }
+    if (!tt_mem_readable(pHalCallbacks, sizeof(void *))) return DDERR_INVALIDPARAMS;
     return DD_OK;
 }
 
 static HRESULT WINAPI tt_FlushD3DDevices(void *lpDDS)
 {
+    if (!lpDDS) { dd_raise_av(0, 0); return DDERR_INVALIDPARAMS; }
     Guard g;
     Surface *s = to_surface(lpDDS);
     if (!s) return DDERR_INVALIDPARAMS;
@@ -4077,6 +4094,7 @@ static HRESULT WINAPI tt_FlushD3DDevices2(void *lpDDS)
 static HRESULT WINAPI tt_PaletteAssociateNotify(void *lpPal, DWORD dwPaletteHandle, DWORD dwFlags, void *lpDDS)
 {
     (void)dwPaletteHandle; (void)dwFlags;
+    if (!lpDDS) { dd_raise_av(0, 0); return DDERR_INVALIDPARAMS; }
     Guard g;
     Surface *s = to_surface(lpDDS);
     if (!s) return DDERR_INVALIDPARAMS;
@@ -4092,6 +4110,7 @@ static HRESULT WINAPI tt_PaletteAssociateNotify(void *lpPal, DWORD dwPaletteHand
 static HRESULT WINAPI tt_PaletteUpdateNotify(void *lpPal, DWORD dwPaletteHandle, DWORD dwStart, DWORD dwCount, void *lpEntries)
 {
     (void)dwPaletteHandle;
+    if (!lpPal) { dd_raise_av(0, 0); return DDERR_INVALIDPARAMS; }
     if (dwStart > 256 || dwCount > 256 - dwStart) return DDERR_INVALIDPARAMS;
     tt_ddraw_com::PALETTEENTRY tmp[256];
     if (dwCount) {
@@ -4109,6 +4128,7 @@ static HRESULT WINAPI tt_PaletteUpdateNotify(void *lpPal, DWORD dwPaletteHandle,
 
 static HRESULT WINAPI tt_SurfaceFlipNotify(void *lpDDS)
 {
+    if (!lpDDS) { dd_raise_av(0, 0); return DDERR_INVALIDPARAMS; }
     Guard g;
     Surface *s = to_surface(lpDDS);
     if (!s) return DDERR_INVALIDPARAMS;
@@ -4119,6 +4139,7 @@ static HRESULT WINAPI tt_SurfaceFlipNotify(void *lpDDS)
 
 static HRESULT WINAPI tt_d3dim700_CreateTexture(void *lpDDS)
 {
+    if (!lpDDS) { dd_raise_av(0, 0); return DDERR_INVALIDPARAMS; }
     Guard g;
     Surface *s = to_surface(lpDDS);
     if (!s) return DDERR_INVALIDPARAMS;
@@ -4128,6 +4149,7 @@ static HRESULT WINAPI tt_d3dim700_CreateTexture(void *lpDDS)
 
 static HRESULT WINAPI tt_d3dim700_DestroyTexture(void *lpDDS)
 {
+    if (!lpDDS) { dd_raise_av(0, 0); return DDERR_INVALIDPARAMS; }
     Guard g;
     Surface *s = to_surface(lpDDS);
     if (!s) return DDERR_INVALIDPARAMS;
@@ -4139,6 +4161,7 @@ static HRESULT WINAPI tt_d3dim700_DestroyTexture(void *lpDDS)
 
 static HRESULT WINAPI tt_D3DTextureUpdate(void *lpDDS)
 {
+    if (!lpDDS) { dd_raise_av(0, 0); return DDERR_INVALIDPARAMS; }
     Guard g;
     Surface *s = to_surface(lpDDS);
     if (!s) return DDERR_INVALIDPARAMS;
@@ -4148,6 +4171,7 @@ static HRESULT WINAPI tt_D3DTextureUpdate(void *lpDDS)
 
 static HRESULT WINAPI tt_D3DBreakVBLock(void *lpDDS)
 {
+    if (!lpDDS) { dd_raise_av(0, 0); return DDERR_INVALIDPARAMS; }
     Guard g;
     Surface *s = to_surface(lpDDS);
     if (!s) return DDERR_INVALIDPARAMS;
@@ -4160,6 +4184,7 @@ static HRESULT WINAPI tt_D3DBreakVBLock(void *lpDDS)
 
 static HRESULT WINAPI tt_d3dim700_GetLOD(void *lpDDS, DWORD *lpdwLOD)
 {
+    if (!lpDDS) { dd_raise_av(0, 0); return DDERR_INVALIDPARAMS; }
     if (!lpdwLOD || !tt_mem_writable(lpdwLOD, sizeof(DWORD))) return DDERR_INVALIDPARAMS;
     DWORD lod = 0;
     {
@@ -4174,6 +4199,7 @@ static HRESULT WINAPI tt_d3dim700_GetLOD(void *lpDDS, DWORD *lpdwLOD)
 
 static HRESULT WINAPI tt_d3dim700_SetLOD(void *lpDDS, DWORD dwLOD)
 {
+    if (!lpDDS) { dd_raise_av(0, 0); return DDERR_INVALIDPARAMS; }
     Guard g;
     Surface *s = to_surface(lpDDS);
     if (!s) return DDERR_INVALIDPARAMS;
@@ -4184,6 +4210,7 @@ static HRESULT WINAPI tt_d3dim700_SetLOD(void *lpDDS, DWORD dwLOD)
 
 static HRESULT WINAPI tt_d3dim700_GetPriority(void *lpDDS, DWORD *lpdwPriority)
 {
+    if (!lpDDS) { dd_raise_av(0, 0); return DDERR_INVALIDPARAMS; }
     if (!lpdwPriority || !tt_mem_writable(lpdwPriority, sizeof(DWORD))) return DDERR_INVALIDPARAMS;
     DWORD prio = 0;
     {
@@ -4198,6 +4225,7 @@ static HRESULT WINAPI tt_d3dim700_GetPriority(void *lpDDS, DWORD *lpdwPriority)
 
 static HRESULT WINAPI tt_d3dim700_SetPriority(void *lpDDS, DWORD dwPriority)
 {
+    if (!lpDDS) { dd_raise_av(0, 0); return DDERR_INVALIDPARAMS; }
     Guard g;
     Surface *s = to_surface(lpDDS);
     if (!s) return DDERR_INVALIDPARAMS;

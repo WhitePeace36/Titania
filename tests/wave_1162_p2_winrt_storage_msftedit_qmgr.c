@@ -14,6 +14,31 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <setjmp.h>
+
+static volatile LONG g_veh_armed = 0;
+static volatile DWORD g_veh_code = 0;
+static jmp_buf g_veh_jb;
+
+static LONG CALLBACK wave1162_veh(EXCEPTION_POINTERS *ep)
+{
+    if (!g_veh_armed) return EXCEPTION_CONTINUE_SEARCH;
+    g_veh_armed = 0;
+    g_veh_code = ep->ExceptionRecord->ExceptionCode;
+    longjmp(g_veh_jb, 1);
+}
+
+#define EXPECT_AV(stmt, label) do { \
+    g_veh_code = 0; \
+    if (setjmp(g_veh_jb) == 0) { \
+        g_veh_armed = 1; \
+        stmt; \
+        g_veh_armed = 0; \
+        CHECK(0, "%s: expected STATUS_ACCESS_VIOLATION, did not fault", (label)); \
+    } else { \
+        CHECK(g_veh_code == EXCEPTION_ACCESS_VIOLATION, "%s: expected AV, got 0x%08lx", (label), (unsigned long)g_veh_code); \
+    } \
+} while (0)
 
 static int failures = 0;
 #define CHECK(cond, fmt, ...) do { \
@@ -57,13 +82,16 @@ static void test_audiostate(void)
     crcr_t pCreateRenRole = (crcr_t)(void *)GetProcAddress(h, "CreateRenderAudioStateMonitorForCategoryAndDeviceRole");
     crci_t pCreateRenId = (crci_t)(void *)GetProcAddress(h, "CreateRenderAudioStateMonitorForCategoryAndDeviceId");
 
-    CHECK(pCreateRender(NULL) == E_POINTER, "CreateRenderAudioStateMonitor(NULL) != E_POINTER");
-    CHECK(pCreateCapCat(99, (void **)0) == E_INVALIDARG || pCreateCapCat(99, (void **)0) == E_POINTER, "bad category");
+    /* Win11 26100 parity: NULL out faults with AV; out-of-range category/role and NULL device_id return S_OK; empty L"" -> E_OUTOFMEMORY. */
+    EXPECT_AV((void)pCreateRender(NULL), "CreateRenderAudioStateMonitor(NULL)");
     void *mon = NULL;
-    CHECK(pCreateCapCat(99, &mon) == E_INVALIDARG && mon == NULL, "invalid category should return E_INVALIDARG");
-    CHECK(pCreateRenRole(0, 99, &mon) == E_INVALIDARG && mon == NULL, "invalid role should return E_INVALIDARG");
-    CHECK(pCreateRenId(0, L"", &mon) == E_INVALIDARG && mon == NULL, "empty device id should return E_INVALIDARG");
-    CHECK(pCreateRenId(0, NULL, &mon) == E_POINTER && mon == NULL, "NULL device id should return E_POINTER");
+    CHECK(pCreateCapCat(99, &mon) == S_OK && mon != NULL, "category 99 should succeed on Win11");
+    if (mon) { ((ULONG (WINAPI *)(void *))(*(void ***)mon)[2])(mon); mon = NULL; }
+    CHECK(pCreateRenRole(0, 99, &mon) == S_OK && mon != NULL, "role 99 should succeed on Win11");
+    if (mon) { ((ULONG (WINAPI *)(void *))(*(void ***)mon)[2])(mon); mon = NULL; }
+    CHECK(pCreateRenId(0, L"", &mon) == E_OUTOFMEMORY && mon == NULL, "empty device id should return E_OUTOFMEMORY");
+    CHECK(pCreateRenId(0, NULL, &mon) == S_OK && mon != NULL, "NULL device id should return S_OK (default endpoint)");
+    if (mon) { ((ULONG (WINAPI *)(void *))(*(void ***)mon)[2])(mon); mon = NULL; }
 
     HRESULT hr = pCreateRender(&mon);
     CHECK(hr == S_OK && mon != NULL, "CreateRenderAudioStateMonitor failed: 0x%08lx", (unsigned long)hr);
@@ -88,6 +116,14 @@ static const GUID IID_ICoreInputSourceBase_t = { 0x9f488807, 0x4580, 0x4be8, { 0
 static const GUID IID_ICoreInputInterop_t    = { 0x40bfe3e3, 0xb75a, 0x4479, { 0xac,0x96, 0x47,0x53,0x65,0x74,0x9b,0xb8 } };
 static const GUID IID_Bogus_t                = { 0x11111111, 0x2222, 0x3333, { 0x44,0x55, 0x66,0x77,0x88,0x99,0xaa,0xbb } };
 
+static HRESULT WINAPI dummy_cw_qi(void *self, const GUID *riid, void **ppv)
+{
+    (void)self; (void)riid;
+    if (ppv) *ppv = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI dummy_cw_addref_rel(void *self) { (void)self; return 1; }
+
 static void test_windows_ui(void)
 {
     HMODULE h = LoadLibraryW(L"windows.ui.dll");
@@ -101,15 +137,26 @@ static void test_windows_ui(void)
     CHECK(pCreateInput != NULL && pCreateInputEx != NULL, "missing windows.ui CreateControlInput* exports");
     if (!pCreateInput || !pCreateInputEx) { FreeLibrary(h); return; }
 
+    /* Win11 26100 parity: desktop threads without a CoreWindow return E_UNEXPECTED from CreateControlInput;
+     * CreateControlInputEx(NULL, ...) returns E_POINTER without zeroing *ppv. */
     void *pv = (void *)(uintptr_t)0x1234;
     CHECK(pCreateInput(&IID_ICoreInputSourceBase_t, NULL) == E_POINTER, "CreateControlInput(NULL ppv) != E_POINTER");
-    CHECK(pCreateInput(NULL, &pv) == E_INVALIDARG && pv == NULL, "CreateControlInput(NULL riid) != E_INVALIDARG");
-    CHECK(pCreateInput(&IID_Bogus_t, &pv) == E_NOINTERFACE && pv == NULL, "CreateControlInput(bogus riid) != E_NOINTERFACE");
-    CHECK(pCreateInputEx(NULL, &IID_ICoreInputSourceBase_t, &pv) == E_INVALIDARG && pv == NULL, "CreateControlInputEx(NULL cw) != E_INVALIDARG");
+    CHECK(pCreateInput(NULL, &pv) == E_UNEXPECTED && pv == NULL, "CreateControlInput(NULL riid) != E_UNEXPECTED");
+    pv = (void *)(uintptr_t)0x1234;
+    CHECK(pCreateInput(&IID_Bogus_t, &pv) == E_UNEXPECTED && pv == NULL, "CreateControlInput(bogus riid) != E_UNEXPECTED");
+    pv = (void *)(uintptr_t)0x1234;
+    CHECK(pCreateInputEx(NULL, &IID_ICoreInputSourceBase_t, &pv) == E_POINTER && pv == (void *)(uintptr_t)0x1234,
+          "CreateControlInputEx(NULL cw) != E_POINTER / modified ppv");
+    pv = (void *)(uintptr_t)0x1234;
+    CHECK(pCreateInput(&IID_ICoreInputSourceBase_t, &pv) == E_UNEXPECTED && pv == NULL,
+          "CreateControlInput without CoreWindow != E_UNEXPECTED");
 
+    /* Valid CreateControlInputEx with a non-NULL CoreWindow IUnknown* still creates CoreComponentInputSource */
+    static void *dummy_vtbl[3] = { (void *)dummy_cw_qi, (void *)dummy_cw_addref_rel, (void *)dummy_cw_addref_rel };
+    void *dummy_cw = (void *)&dummy_vtbl;
     void *src = NULL;
-    HRESULT hr = pCreateInput(&IID_ICoreInputSourceBase_t, &src);
-    CHECK(hr == S_OK && src != NULL, "CreateControlInput failed: 0x%08lx", (unsigned long)hr);
+    HRESULT hr = pCreateInputEx((IUnknown *)&dummy_cw, &IID_ICoreInputSourceBase_t, &src);
+    CHECK(hr == S_OK && src != NULL, "CreateControlInputEx valid failed: 0x%08lx", (unsigned long)hr);
     if (src) {
         void **vt = *(void ***)src;
         uint8_t enabled = 0;
@@ -131,7 +178,7 @@ static void test_windows_ui(void)
 
         void *src2 = NULL;
         hr = pCreateInputEx((IUnknown *)src, &IID_ICoreInputSourceBase_t, &src2);
-        CHECK(hr == S_OK && src2 != NULL, "CreateControlInputEx valid failed: 0x%08lx", (unsigned long)hr);
+        CHECK(hr == S_OK && src2 != NULL, "CreateControlInputEx valid 2 failed: 0x%08lx", (unsigned long)hr);
         if (src2) ((ULONG (WINAPI *)(void *))(*(void ***)src2)[2])(src2);
 
         ((ULONG (WINAPI *)(void *))vt[2])(src);
@@ -182,21 +229,14 @@ static void test_qmgr(void)
     CHECK(h != NULL, "LoadLibraryW(qmgr.dll) failed: %lu", GetLastError());
     if (!h) return;
 
+    /* Win11 26100 qmgr.dll exports ServiceMain only (no DllRegisterServer/DllCanUnloadNow/DllGetClassObject). */
     typedef void (WINAPI *smain_t)(DWORD, LPWSTR *);
-    typedef HRESULT (WINAPI *reg_t)(void);
-    typedef HRESULT (WINAPI *gco_t)(const GUID *, const GUID *, void **);
     smain_t pServiceMain = (smain_t)(void *)GetProcAddress(h, "ServiceMain");
-    reg_t pReg = (reg_t)(void *)GetProcAddress(h, "DllRegisterServer");
-    reg_t pUnreg = (reg_t)(void *)GetProcAddress(h, "DllUnregisterServer");
-    reg_t pCanUnload = (reg_t)(void *)GetProcAddress(h, "DllCanUnloadNow");
-    gco_t pGco = (gco_t)(void *)GetProcAddress(h, "DllGetClassObject");
     CHECK(pServiceMain != NULL, "qmgr!ServiceMain missing");
-    CHECK(pReg && pReg() == S_OK, "qmgr!DllRegisterServer failed");
-    CHECK(pUnreg && pUnreg() == S_OK, "qmgr!DllUnregisterServer failed");
-    CHECK(pCanUnload && pCanUnload() == S_FALSE, "qmgr!DllCanUnloadNow != S_FALSE");
-    void *pv = (void *)(uintptr_t)1;
-    CHECK(pGco && pGco(&IID_Bogus_t, &IID_IUnknown, NULL) == E_POINTER, "qmgr!DllGetClassObject NULL ppv");
-    CHECK(pGco && pGco(&IID_Bogus_t, &IID_IUnknown, &pv) == CLASS_E_CLASSNOTAVAILABLE && pv == NULL, "qmgr!DllGetClassObject bogus CLSID");
+    CHECK(GetProcAddress(h, "DllRegisterServer") == NULL, "qmgr!DllRegisterServer should not be exported on Win11");
+    CHECK(GetProcAddress(h, "DllUnregisterServer") == NULL, "qmgr!DllUnregisterServer should not be exported on Win11");
+    CHECK(GetProcAddress(h, "DllCanUnloadNow") == NULL, "qmgr!DllCanUnloadNow should not be exported on Win11");
+    CHECK(GetProcAddress(h, "DllGetClassObject") == NULL, "qmgr!DllGetClassObject should not be exported on Win11");
     /* Calling ServiceMain outside SCM must return cleanly without hanging or crashing */
     if (pServiceMain) {
         pServiceMain(0, NULL);
@@ -360,15 +400,15 @@ static void test_windows_storage(void)
     CHECK(pDesktop && pDesktop(NULL, &IID_IShellFolder_t, &desk) == S_OK && desk != NULL, "CFSFolder_CreateFolder failed");
     if (desk) ((IUnknown *)desk)->lpVtbl->Release((IUnknown *)desk);
     ci3_t pArrCreate = (ci3_t)(void *)GetProcAddress(h, "CShellItemArray_CreateInstance");
-    typedef HRESULT (WINAPI *selstate_t)(void *, DWORD *);
+    typedef DWORD (WINAPI *selstate_t)(void *);
     selstate_t pSelState = (selstate_t)(void *)GetProcAddress(h, "GetSelectionStateFromItemArray");
     void *arrObj = NULL;
     CHECK(pArrCreate && pArrCreate(NULL, &IID_IShellItemArray_t, &arrObj) == S_OK && arrObj != NULL, "CShellItemArray_CreateInstance failed");
     if (arrObj) {
         void **avt = *(void ***)arrObj;
-        DWORD st = 99, cnt = 99;
+        DWORD cnt = 99;
         void *it0 = (void *)(uintptr_t)1, *en = NULL;
-        CHECK(pSelState && pSelState(arrObj, &st) == S_OK && st == 0, "GetSelectionStateFromItemArray(empty) != 0");
+        CHECK(pSelState && pSelState(arrObj) == 0, "GetSelectionStateFromItemArray(empty) != 0");
         CHECK(((HRESULT (WINAPI *)(void *, DWORD *))avt[7])(arrObj, &cnt) == S_OK && cnt == 0, "IShellItemArray::GetCount != 0");
         CHECK(((HRESULT (WINAPI *)(void *, DWORD, void **))avt[8])(arrObj, 0, &it0) == E_INVALIDARG && it0 == NULL, "IShellItemArray::GetItemAt(0) != E_INVALIDARG");
         CHECK(((HRESULT (WINAPI *)(void *, void **))avt[9])(arrObj, &en) == S_OK && en != NULL, "IShellItemArray::EnumItems failed");
@@ -589,6 +629,7 @@ static void test_windows_storage(void)
 
 int main(void)
 {
+    PVOID vh = AddVectoredExceptionHandler(1, wave1162_veh);
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     test_audiostate();
     test_windows_ui();
@@ -596,6 +637,7 @@ int main(void)
     test_qmgr();
     test_windows_storage();
     CoUninitialize();
+    if (vh) RemoveVectoredExceptionHandler(vh);
 
     if (failures == 0) {
         printf("WAVE_1162 OK\n");

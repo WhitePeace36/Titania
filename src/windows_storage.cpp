@@ -2628,8 +2628,18 @@ static WINAPI HRESULT tt_ws_GetSystemPersistedStorageItemListForUser(tt::IUnknow
     }
     return tt_ws_GetSystemPersistedStorageItemList(riid, ppv);
 }
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
+
+static inline void ws_raise_av(ULONG_PTR rw, ULONG_PTR addr)
+{
+    ULONG_PTR info[2] = { rw, addr };
+    tt_RaiseException(0xC0000005u /* STATUS_ACCESS_VIOLATION */, 0, 2, info);
+}
+
 static WINAPI HRESULT tt_ws_Storage_Internal_GetAccessListForPackage(const WCHAR *pszPkg, const GUID *riid, void **ppv)
 {
+    /* Win11 26100 dereferences NULL pszPkg directly. */
+    if (!pszPkg) { ws_raise_av(0, 0); return E_INVALIDARG; }
     if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
     *ppv = nullptr;
     std::u16string pkg;
@@ -2667,6 +2677,8 @@ static WINAPI HRESULT tt_ws_GrantWorkingDirectoryAccess_FullTrustCaller_ForPacka
 static WINAPI HRESULT tt_ws_QueryStorageAccess_FullTrustCaller_ForPackage(const WCHAR *pszPath, const WCHAR *pszPkg, DWORD dwFlags, BOOL *pfAccess)
 {
     (void)dwFlags;
+    /* Win11 26100 dereferences NULL pszPath / pszPkg directly. */
+    if (!pszPath || !pszPkg) { ws_raise_av(0, 0); return E_INVALIDARG; }
     if (!pfAccess || !tt_mem_writable(pfAccess, sizeof(*pfAccess))) return E_POINTER;
     *pfAccess = FALSE;
     std::u16string path, pkg;
@@ -3056,16 +3068,13 @@ static WINAPI BOOL tt_ws_CFSFolder_IsCommonItem(const void *pidl)
     }
     return FALSE;
 }
-static WINAPI HRESULT tt_ws_GetSelectionStateFromItemArray(tt_windows_storage::IShellItemArray_ws *psia, DWORD *pdwState)
+static WINAPI DWORD tt_ws_GetSelectionStateFromItemArray(tt_windows_storage::IShellItemArray_ws *psia)
 {
-    if (!pdwState || !tt_mem_writable(pdwState, sizeof(*pdwState))) return E_POINTER;
-    *pdwState = 0;
-    if (!psia || !tt_mem_readable(psia, sizeof(void *))) return E_INVALIDARG;
+    /* Win11 26100 returns SELECTION_STATE DWORD directly (0 = none, 4 = single item/folder), no out-param. */
+    if (!psia || !tt_mem_readable(psia, sizeof(void *))) return 0u;
     DWORD count = 0;
-    HRESULT hr = psia->GetCount(&count);
-    if (FAILED(hr)) return hr;
-    *pdwState = (count == 0) ? 0u : (count == 1 ? 1u : 2u);
-    return S_OK;
+    if (FAILED(psia->GetCount(&count)) || count == 0) return 0u;
+    return (count == 1) ? 4u : 2u;
 }
 static WINAPI HRESULT tt_ws_DetermineFolderDestinationParentAppID(tt::IUnknown *pItem, WCHAR **ppszAppID)
 {

@@ -14106,18 +14106,16 @@ TT_EXPORTS("windows.system.profile.systemmanufacturers", windows_system_profile_
 static WINAPI HRESULT tt_CreateControlInput(const GUID *riid, void **ppv)
 {
     if (!tt_winrt_ext::probe_out_ptr(ppv)) return E_POINTER;
-    if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
-    auto *obj = new (std::nothrow) tt_winrt_ext::CoreComponentInputSourceImpl(nullptr);
-    if (!obj) return E_OUTOFMEMORY;
-    HRESULT hr = obj->QueryInterface(*riid, ppv);
-    obj->Release();
-    return hr;
+    /* Win11 26100: desktop threads have no UWP CoreWindow attached -> E_UNEXPECTED before riid check. */
+    (void)riid;
+    return tt_winrt_ext::E_UNEXPECTED_;
 }
 
 static WINAPI HRESULT tt_CreateControlInputEx(tt::IUnknown *pCoreWindow, const GUID *riid, void **ppv)
 {
+    /* Win11 26100: NULL/unreadable pCoreWindow returns E_POINTER without touching *ppv. */
+    if (!pCoreWindow || !tt_mem_readable(pCoreWindow, sizeof(void *))) return E_POINTER;
     if (!tt_winrt_ext::probe_out_ptr(ppv)) return E_POINTER;
-    if (!pCoreWindow || !tt_mem_readable(pCoreWindow, sizeof(void *))) return E_INVALIDARG;
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
     auto *obj = new (std::nothrow) tt_winrt_ext::CoreComponentInputSourceImpl(pCoreWindow);
     if (!obj) return E_OUTOFMEMORY;

@@ -10,6 +10,8 @@
 #include <pthread.h>
 #include <vector>
 
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
+
 /* interfaces programs call on objects of ours: named namespace, not anonymous (GCC IPA devirtualization) */
 namespace tt_audiostate {
 
@@ -54,12 +56,14 @@ public:
     int WINAPI GetSoundLevel() override { return SOUND_LEVEL_FULL; }
 };
 
-/* AUDIO_STREAM_CATEGORY: Other (0) .. VoiceTyping (14); 1 and 2 are the deprecated media categories */
-bool category_ok(int category) { return category >= 0 && category <= 14; }
-
 HRESULT create(void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+    /* Win11 26100 dereferences out directly (*out = nullptr) without a NULL check. */
+    if (!out || !tt_mem_writable(out, sizeof *out)) {
+        ULONG_PTR info[2] = { 1, (ULONG_PTR)out };
+        tt_RaiseException(0xC0000005u /* STATUS_ACCESS_VIOLATION */, 0, 2, info);
+        return E_POINTER;
+    }
     *out = nullptr;
     AudioStateMonitor *m = new (std::nothrow) AudioStateMonitor();
     if (!m) return E_OUTOFMEMORY;
@@ -69,14 +73,22 @@ HRESULT create(void **out)
 
 HRESULT create_checked(int category, int role, const WCHAR *device_id, bool want_id, void **out)
 {
-    if (out && tt_mem_writable(out, sizeof *out)) *out = nullptr;
-    if (!category_ok(category) || role < 0 || role > 2 /* eConsole, eMultimedia, eCommunications */) return E_INVALIDARG;
-    if (want_id) {
-        /* shortcut: any non-empty id is taken; checking it against the endpoint list needs mmdevapi */
+    (void)category; (void)role;
+    if (!out || !tt_mem_writable(out, sizeof *out)) {
+        ULONG_PTR info[2] = { 1, (ULONG_PTR)out };
+        tt_RaiseException(0xC0000005u /* STATUS_ACCESS_VIOLATION */, 0, 2, info);
+        return E_POINTER;
+    }
+    *out = nullptr;
+    /* Win11 26100 accepts any category/role and NULL device_id (default endpoint), while empty L"" -> E_OUTOFMEMORY. */
+    if (want_id && device_id) {
         size_t len = 0;
-        if (!device_id) return E_POINTER;
-        if (!tt_safe_cwcsnlen(device_id, 4096, &len)) return E_POINTER;
-        if (!len) return E_INVALIDARG;
+        if (!tt_safe_cwcsnlen(device_id, 4096, &len)) {
+            ULONG_PTR info[2] = { 0, (ULONG_PTR)device_id };
+            tt_RaiseException(0xC0000005u /* STATUS_ACCESS_VIOLATION */, 0, 2, info);
+            return E_POINTER;
+        }
+        if (!len) return E_OUTOFMEMORY;
     }
     return create(out);
 }

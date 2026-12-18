@@ -415,7 +415,7 @@ static void test_d3dcompiler_d3d10(void)
         CHECK(pVer && pReg, "D3D10GetVersion & D3D10RegisterLayers resolve (%d)", i);
         if (pVer && pReg) {
             CHECK(pVer() != 0, "D3D10GetVersion non-zero (%d)", i);
-            CHECK(pReg() == S_OK, "D3D10RegisterLayers S_OK (%d)", i);
+            CHECK(pReg() == E_NOTIMPL, "D3D10RegisterLayers E_NOTIMPL on Win11 (%d)", i);
         }
     }
 }

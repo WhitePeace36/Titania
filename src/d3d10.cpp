@@ -2787,8 +2787,6 @@ static WINAPI HRESULT tt_D3D10GetInputAndOutputSignatureBlob(const void *d, SIZE
 { return d3d10_sig_blob("D3DGetInputAndOutputSignatureBlob", d, n, out); }
 static WINAPI HRESULT tt_D3D10GetShaderDebugInfo(const void *d, SIZE_T n, void **out) { return d3d10_sig_blob("D3DGetDebugInfo", d, n, out); }
 
-static int g_d3d10_layers_registered = 0;
-
 static WINAPI DWORD tt_D3D10GetVersion(void)
 {
     typedef DWORD (WINAPI *core_ver_t)(void);
@@ -2801,12 +2799,9 @@ static WINAPI HRESULT tt_D3D10RegisterLayers(void)
 {
     typedef HRESULT (WINAPI *core_reg_t)(void);
     auto fn = (core_reg_t)native("d3d10core.dll", "D3D10CoreRegisterLayers");
-    if (fn) {
-        HRESULT hr = fn();
-        if (hr != E_NOTIMPL) return hr;
-    }
-    __atomic_store_n(&g_d3d10_layers_registered, 1, __ATOMIC_RELEASE);
-    return S_OK;
+    if (fn) return fn();
+    /* Win11 26100 d3d10/d3d10_1 return E_NOTIMPL. */
+    return E_NOTIMPL;
 }
 
 TT_EXPORTS("d3d10", d3d10,

@@ -9,6 +9,31 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <setjmp.h>
+
+static volatile LONG g_veh_armed = 0;
+static volatile DWORD g_veh_code = 0;
+static jmp_buf g_veh_jb;
+
+static LONG CALLBACK wave1164_veh(EXCEPTION_POINTERS *ep)
+{
+    if (!g_veh_armed) return EXCEPTION_CONTINUE_SEARCH;
+    g_veh_armed = 0;
+    g_veh_code = ep->ExceptionRecord->ExceptionCode;
+    longjmp(g_veh_jb, 1);
+}
+
+#define EXPECT_AV(stmt, msg) do { \
+    g_veh_code = 0; \
+    if (setjmp(g_veh_jb) == 0) { \
+        g_veh_armed = 1; \
+        stmt; \
+        g_veh_armed = 0; \
+        CHECK(0, msg " (did not fault)"); \
+    } else { \
+        CHECK(g_veh_code == EXCEPTION_ACCESS_VIOLATION, msg); \
+    } \
+} while (0)
 
 static int g_pass = 0, g_fail = 0;
 
@@ -42,7 +67,9 @@ typedef struct {
 
 #define TT_DD_OK                 ((HRESULT)0)
 #define TT_DDERR_INVALIDPARAMS   ((HRESULT)0x80070057u)
+#define TT_DDERR_OUTOFMEMORY     ((HRESULT)0x8007000Eu)
 #define TT_DDERR_UNSUPPORTED     ((HRESULT)0x80004001u)
+#define TT_DDERR_NOHWND          ((HRESULT)0x88760239u)
 #define TT_DDERR_SURFACEBUSY     ((HRESULT)0x887601AEu)
 #define TT_DDERR_NOTLOCKED       ((HRESULT)0x88760248u)
 #define TT_DDSD_CAPS             0x00000001u
@@ -302,11 +329,11 @@ static void test_ddraw_d3dim_d3dim700(void)
     TT_IUnk *pal = NULL;
     CHECK(dd7->lpVtbl->CreatePalette(dd7, TT_DDPCAPS_8BIT, pe, (void **)&pal, NULL) == TT_DD_OK && pal != NULL, "CreatePalette");
 
-    /* ddraw: DDInternalLock / DDInternalUnlock / DSoundHelp */
+    /* ddraw: DDInternalLock / DDInternalUnlock / DSoundHelp (Win11 26100 parity) */
     void *bits = (void *)(uintptr_t)0x1;
-    CHECK(pIntLock(NULL, &bits) == TT_DDERR_INVALIDPARAMS && bits == NULL, "DDInternalLock NULL");
+    EXPECT_AV((void)pIntLock(NULL, &bits), "DDInternalLock NULL raises AV");
     CHECK(pIntLock((void *)(uintptr_t)0x10, &bits) == TT_DDERR_INVALIDPARAMS, "DDInternalLock bad ptr");
-    CHECK(pIntUnlock(NULL) == TT_DDERR_INVALIDPARAMS, "DDInternalUnlock NULL");
+    EXPECT_AV((void)pIntUnlock(NULL), "DDInternalUnlock NULL raises AV");
     if (surf) {
         CHECK(pIntLock(surf, &bits) == TT_DD_OK && bits != NULL, "DDInternalLock valid surface");
         CHECK(pIntLock(surf, &bits) == TT_DDERR_SURFACEBUSY, "DDInternalLock already locked");
@@ -314,12 +341,12 @@ static void test_ddraw_d3dim_d3dim700(void)
         CHECK(pIntUnlock(surf) == TT_DDERR_NOTLOCKED, "DDInternalUnlock not locked");
     }
 
-    CHECK(pDSoundHelp(NULL, NULL, 0) == TT_DDERR_INVALIDPARAMS, "DSoundHelp NULL hwnd");
+    CHECK(pDSoundHelp(NULL, NULL, 0) == TT_DDERR_NOHWND, "DSoundHelp NULL hwnd -> DDERR_NOHWND");
     HWND hwnd = CreateWindowExA(0, "STATIC", "ds_help", 0, 0, 0, 32, 32, NULL, NULL, GetModuleHandleA(NULL), NULL);
     CHECK(hwnd != NULL, "CreateWindowExA for DSoundHelp");
     if (hwnd) {
         CHECK(pDSoundHelp(hwnd, (void *)DefWindowProcA, GetCurrentProcessId()) == TT_DD_OK, "DSoundHelp register");
-        CHECK(pDSoundHelp(hwnd, NULL, 0) == TT_DD_OK, "DSoundHelp unregister");
+        CHECK(pDSoundHelp(hwnd, NULL, 0) == TT_DDERR_INVALIDPARAMS, "DSoundHelp NULL wndproc -> DDERR_INVALIDPARAMS");
         DestroyWindow(hwnd);
     }
 
@@ -344,7 +371,7 @@ static void test_ddraw_d3dim_d3dim700(void)
 
     if (pMalloc && pRealloc && pFree) {
         void *mem = NULL;
-        CHECK(pMalloc(NULL, 16) == TT_DDERR_INVALIDPARAMS, "D3DMalloc NULL out");
+        CHECK(pMalloc(NULL, 16) == TT_DDERR_OUTOFMEMORY, "D3DMalloc NULL out -> DDERR_OUTOFMEMORY");
         CHECK(pMalloc(&mem, 64) == TT_DD_OK && mem != NULL, "D3DMalloc 64");
         if (mem) {
             CHECK(((BYTE *)mem)[0] == 0 && ((BYTE *)mem)[63] == 0, "D3DMalloc zeroed");
@@ -361,7 +388,7 @@ static void test_ddraw_d3dim_d3dim700(void)
 
     if (pD3DCreate) {
         TT_IUnk *d3d1 = NULL;
-        CHECK(pD3DCreate(NULL, (void **)&d3d1, NULL) == TT_DDERR_INVALIDPARAMS, "d3dim Direct3DCreate NULL dd");
+        EXPECT_AV((void)pD3DCreate(NULL, (void **)&d3d1, NULL), "d3dim Direct3DCreate NULL dd AV");
         CHECK(pD3DCreate(dd7, (void **)&d3d1, (void *)1) == CLASS_E_NOAGGREGATION, "d3dim Direct3DCreate outer");
         CHECK(pD3DCreate(dd7, (void **)&d3d1, NULL) == TT_DD_OK && d3d1 != NULL, "d3dim Direct3DCreate valid");
         if (d3d1) d3d1->lpVtbl->Release(d3d1);
@@ -369,14 +396,14 @@ static void test_ddraw_d3dim_d3dim700(void)
 
     if (pD3DCreateDev && surf) {
         TT_IUnk *dev = NULL;
-        CHECK(pD3DCreateDev(NULL, NULL, surf, (void **)&dev, NULL) == TT_DDERR_INVALIDPARAMS, "Direct3DCreateDevice NULL clsid");
+        EXPECT_AV((void)pD3DCreateDev(NULL, NULL, surf, (void **)&dev, NULL), "Direct3DCreateDevice NULL clsid AV");
         CHECK(pD3DCreateDev(&kIID_IDirect3DHALDevice, NULL, surf, (void **)&dev, NULL) == TT_DD_OK && dev != NULL, "Direct3DCreateDevice valid");
         if (dev) dev->lpVtbl->Release(dev);
     }
 
     if (pD3DCreateTex && surf) {
         TT_IUnk *tex = NULL;
-        CHECK(pD3DCreateTex(NULL, NULL, (void **)&tex, NULL) == TT_DDERR_INVALIDPARAMS, "Direct3DCreateTexture NULL surf");
+        EXPECT_AV((void)pD3DCreateTex(NULL, NULL, (void **)&tex, NULL), "Direct3DCreateTexture NULL surf AV");
         CHECK(pD3DCreateTex(NULL, surf, (void **)&tex, NULL) == TT_DD_OK && tex != NULL, "Direct3DCreateTexture valid");
         if (tex) tex->lpVtbl->Release(tex);
     }
@@ -385,7 +412,7 @@ static void test_ddraw_d3dim_d3dim700(void)
         DWORD cnt = 0;
         TT_DDPIXELFORMAT zf[2];
         memset(zf, 0, sizeof(zf));
-        CHECK(pZPixFmts(NULL, NULL) == TT_DDERR_INVALIDPARAMS, "Direct3DGetSWRastZPixFmts NULL cnt");
+        EXPECT_AV((void)pZPixFmts(NULL, NULL), "Direct3DGetSWRastZPixFmts NULL cnt AV");
         CHECK(pZPixFmts(NULL, &cnt) == TT_DD_OK && cnt == 2, "Direct3DGetSWRastZPixFmts count");
         CHECK(pZPixFmts(zf, &cnt) == TT_DD_OK && cnt == 2 &&
               zf[0].dwFlags == TT_DDPF_ZBUFFER && zf[0].dwRGBBitCount == 16 &&
@@ -395,26 +422,29 @@ static void test_ddraw_d3dim_d3dim700(void)
 
     if (pHalClean) {
         void *cb = NULL;
-        CHECK(pHalClean(NULL, 0) == TT_DDERR_INVALIDPARAMS, "Direct3D_HALCleanUp NULL");
+        EXPECT_AV((void)pHalClean(NULL, 0), "Direct3D_HALCleanUp NULL AV");
         CHECK(pHalClean(&cb, GetCurrentProcessId()) == TT_DD_OK, "Direct3D_HALCleanUp valid");
     }
 
     if (pFlush && pFlush2 && surf) {
-        CHECK(pFlush(NULL) == TT_DDERR_INVALIDPARAMS && pFlush(surf) == TT_DD_OK, "FlushD3DDevices");
-        CHECK(pFlush2(NULL) == TT_DDERR_INVALIDPARAMS && pFlush2(surf) == TT_DD_OK, "FlushD3DDevices2");
+        EXPECT_AV((void)pFlush(NULL), "FlushD3DDevices NULL AV");
+        CHECK(pFlush(surf) == TT_DD_OK, "FlushD3DDevices valid");
+        EXPECT_AV((void)pFlush2(NULL), "FlushD3DDevices2 NULL AV");
+        CHECK(pFlush2(surf) == TT_DD_OK, "FlushD3DDevices2 valid");
     }
 
     if (pPalAssoc && pPalUpd && surf && pal) {
         PALETTEENTRY upd[2] = { { 1, 2, 3, 0 }, { 4, 5, 6, 0 } };
-        CHECK(pPalAssoc(NULL, 0, 0, NULL) == TT_DDERR_INVALIDPARAMS, "PaletteAssociateNotify NULL");
+        EXPECT_AV((void)pPalAssoc(NULL, 0, 0, NULL), "PaletteAssociateNotify NULL AV");
         CHECK(pPalAssoc(pal, 1, 0, surf) == TT_DD_OK, "PaletteAssociateNotify valid");
-        CHECK(pPalUpd(NULL, 0, 0, 1, upd) == TT_DDERR_INVALIDPARAMS, "PaletteUpdateNotify NULL pal");
+        EXPECT_AV((void)pPalUpd(NULL, 0, 0, 1, upd), "PaletteUpdateNotify NULL pal AV");
         CHECK(pPalUpd(pal, 1, 255, 4, upd) == TT_DDERR_INVALIDPARAMS, "PaletteUpdateNotify OOB");
         CHECK(pPalUpd(pal, 1, 0, 2, upd) == TT_DD_OK, "PaletteUpdateNotify valid");
     }
 
     if (pFlipNot && surf) {
-        CHECK(pFlipNot(NULL) == TT_DDERR_INVALIDPARAMS && pFlipNot(surf) == TT_DD_OK, "SurfaceFlipNotify");
+        EXPECT_AV((void)pFlipNot(NULL), "SurfaceFlipNotify NULL AV");
+        CHECK(pFlipNot(surf) == TT_DD_OK, "SurfaceFlipNotify valid");
     }
 
     /* d3dim700.dll (18 exports) */
@@ -450,17 +480,22 @@ static void test_ddraw_d3dim_d3dim700(void)
 
     if (surf && p7CreateTex && p7TexUpd && p7SetLOD && p7GetLOD && p7SetPrio && p7GetPrio && p7DestroyTex && p7BreakVB) {
         DWORD lod = 99, prio = 99;
-        CHECK(p7CreateTex(NULL) == TT_DDERR_INVALIDPARAMS && p7CreateTex(surf) == TT_DD_OK, "d3dim700 CreateTexture");
-        CHECK(p7TexUpd(NULL) == TT_DDERR_INVALIDPARAMS && p7TexUpd(surf) == TT_DD_OK, "d3dim700 D3DTextureUpdate");
-        CHECK(p7SetLOD(NULL, 1) == TT_DDERR_INVALIDPARAMS && p7SetLOD(surf, 3) == TT_DD_OK, "d3dim700 SetLOD");
+        EXPECT_AV((void)p7CreateTex(NULL), "d3dim700 CreateTexture NULL AV");
+        CHECK(p7CreateTex(surf) == TT_DD_OK, "d3dim700 CreateTexture valid");
+        EXPECT_AV((void)p7TexUpd(NULL), "d3dim700 D3DTextureUpdate NULL AV");
+        CHECK(p7TexUpd(surf) == TT_DD_OK, "d3dim700 D3DTextureUpdate valid");
+        EXPECT_AV((void)p7SetLOD(NULL, 1), "d3dim700 SetLOD NULL AV");
+        CHECK(p7SetLOD(surf, 3) == TT_DD_OK, "d3dim700 SetLOD valid");
         CHECK(p7GetLOD(surf, NULL) == TT_DDERR_INVALIDPARAMS && p7GetLOD(surf, &lod) == TT_DD_OK && lod == 3, "d3dim700 GetLOD");
-        CHECK(p7SetPrio(NULL, 1) == TT_DDERR_INVALIDPARAMS && p7SetPrio(surf, 7) == TT_DD_OK, "d3dim700 SetPriority");
+        EXPECT_AV((void)p7SetPrio(NULL, 1), "d3dim700 SetPriority NULL AV");
+        CHECK(p7SetPrio(surf, 7) == TT_DD_OK, "d3dim700 SetPriority valid");
         CHECK(p7GetPrio(surf, NULL) == TT_DDERR_INVALIDPARAMS && p7GetPrio(surf, &prio) == TT_DD_OK && prio == 7, "d3dim700 GetPriority");
-        CHECK(p7DestroyTex(NULL) == TT_DDERR_INVALIDPARAMS && p7DestroyTex(surf) == TT_DD_OK, "d3dim700 DestroyTexture");
+        EXPECT_AV((void)p7DestroyTex(NULL), "d3dim700 DestroyTexture NULL AV");
+        CHECK(p7DestroyTex(surf) == TT_DD_OK, "d3dim700 DestroyTexture valid");
         CHECK(p7GetLOD(surf, &lod) == TT_DD_OK && lod == 0 && p7GetPrio(surf, &prio) == TT_DD_OK && prio == 0, "DestroyTexture resets LOD/Priority");
 
         /* D3DBreakVBLock breaks active surface lock */
-        CHECK(p7BreakVB(NULL) == TT_DDERR_INVALIDPARAMS, "d3dim700 D3DBreakVBLock NULL");
+        EXPECT_AV((void)p7BreakVB(NULL), "d3dim700 D3DBreakVBLock NULL AV");
         CHECK(pIntLock(surf, &bits) == TT_DD_OK, "lock before D3DBreakVBLock");
         CHECK(p7BreakVB(surf) == TT_DD_OK, "d3dim700 D3DBreakVBLock valid");
         CHECK(pIntUnlock(surf) == TT_DDERR_NOTLOCKED, "D3DBreakVBLock cleared lock");
@@ -476,6 +511,7 @@ static void test_ddraw_d3dim_d3dim700(void)
 
 int main(void)
 {
+    PVOID vh = AddVectoredExceptionHandler(1, wave1164_veh);
     test_wininet();
     test_schannel();
     test_dplayx();
@@ -483,6 +519,7 @@ int main(void)
     test_wer();
     test_kernelbase_ds_and_crt_and_wmv_combase();
     test_ddraw_d3dim_d3dim700();
+    if (vh) RemoveVectoredExceptionHandler(vh);
     printf("wave_1164_p1_p2_final_tail: %d passed, %d failed\n", g_pass, g_fail);
     if (g_fail == 0) printf("WAVE_1164 OK\n");
     return g_fail ? 1 : 0;

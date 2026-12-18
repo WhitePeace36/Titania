@@ -2472,6 +2472,7 @@ run "wave_1175_host_free_validation_1 (Wave 1175: Class 1A/1B host free/delete/r
 run "wave_1177_callback_probe_free_2 (Wave 1177: Pass 2 Class 1A/2 callback probe + AppCall + wt_free safety across crypt32, crypt32_ext, ole32_ole1, wintrust_cat)" "WAVE_1177 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1177_callback_probe_free_2.exe
 run "wave_1179_s98_rpc_dbg_esent_pdh (Wave 1179: Win11 26100 sweep98 Domain 4 parity — dbghelp, pdh, esent, rpcrt4)" "WAVE_1179 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_HEADLESS=1 TITANIA_STRICT=1 ../titania wave_1179_s98_rpc_dbg_esent_pdh.exe
 run "wave_1174_p3_samlib_winbio_sec (Wave 1174: P3 samlib 65 exports, winbio 74 exports + ordinals 1-2, pstorec GetPStoreProvider/PStoreEnumProviders, ntdsapi free tracking, activeds SD round-trip)" "WAVE_1174 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1174_p3_samlib_winbio_sec.exe
+run "wave_1180_s98_winrt_storage_d3d (Wave 1180: Sweep98 D3+D5 Win11 26100 parity — d3d10, ddraw/d3dim/d3dim700, windows.storage, windows.media.mediacontrol, windows.ui, qmgr)" "WAVE_1180 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_BUNDLED=0 TITANIA_HEADLESS=1 TITANIA_STRICT=1 ../titania wave_1180_s98_winrt_storage_d3d.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
