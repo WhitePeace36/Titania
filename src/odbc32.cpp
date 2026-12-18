@@ -875,30 +875,31 @@ static void collect_drivers_from_registry(std::vector<std::pair<std::u16string, 
 {
     out.clear();
     HKEY hk = nullptr;
-    if (reg_open_w(HKEY_LOCAL_MACHINE_, u"SOFTWARE\\ODBC\\ODBCINST.INI\\ODBC Drivers", KEY_READ_, &hk) != ERROR_SUCCESS) return;
-    std::vector<std::pair<std::u16string, std::u16string>> names;
-    reg_enum_sz_values_w(hk, names);
-    reg_close(hk);
+    if (reg_open_w(HKEY_LOCAL_MACHINE_, u"SOFTWARE\\ODBC\\ODBCINST.INI\\ODBC Drivers", KEY_READ_, &hk) == ERROR_SUCCESS) {
+        std::vector<std::pair<std::u16string, std::u16string>> names;
+        reg_enum_sz_values_w(hk, names);
+        reg_close(hk);
 
-    for (const auto &entry : names) {
-        std::u16string sub = u"SOFTWARE\\ODBC\\ODBCINST.INI\\" + entry.first;
-        std::u16string attrs;
-        HKEY dhk = nullptr;
-        if (reg_open_w(HKEY_LOCAL_MACHINE_, sub.c_str(), KEY_READ_, &dhk) == ERROR_SUCCESS) {
-            std::vector<std::pair<std::u16string, std::u16string>> kvs;
-            reg_enum_sz_values_w(dhk, kvs);
-            reg_close(dhk);
-            for (const auto &kv : kvs) {
-                if (!kv.first.empty()) {
-                    attrs += kv.first;
-                    attrs.push_back(u'=');
-                    attrs += kv.second;
-                    attrs.push_back(u'\0');
+        for (const auto &entry : names) {
+            std::u16string sub = u"SOFTWARE\\ODBC\\ODBCINST.INI\\" + entry.first;
+            std::u16string attrs;
+            HKEY dhk = nullptr;
+            if (reg_open_w(HKEY_LOCAL_MACHINE_, sub.c_str(), KEY_READ_, &dhk) == ERROR_SUCCESS) {
+                std::vector<std::pair<std::u16string, std::u16string>> kvs;
+                reg_enum_sz_values_w(dhk, kvs);
+                reg_close(dhk);
+                for (const auto &kv : kvs) {
+                    if (!kv.first.empty()) {
+                        attrs += kv.first;
+                        attrs.push_back(u'=');
+                        attrs += kv.second;
+                        attrs.push_back(u'\0');
+                    }
                 }
             }
+            attrs.push_back(u'\0');
+            out.emplace_back(entry.first, std::move(attrs));
         }
-        attrs.push_back(u'\0');
-        out.emplace_back(entry.first, std::move(attrs));
     }
     if (out.empty()) {
         static const char16_t kDefAttrs[] = u"APILevel=2\0ConnectFunctions=YYY\0DriverODBCVer=03.50\0FileUsage=0\0SQLLevel=1\0";
