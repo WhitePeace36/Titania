@@ -1,0 +1,1 @@
+\\server\root\cimv2:Win32_LogicalDisk.DeviceID="C:",DriveType=3

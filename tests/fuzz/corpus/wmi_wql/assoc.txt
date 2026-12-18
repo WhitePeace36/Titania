@@ -1,0 +1,1 @@
+ASSOCIATORS OF {\\.\root\cimv2:Win32_Process.Handle="1234",Name='a\'b'} WHERE AssocClass=Win32_Foo ResultClass='Win32_Bar'

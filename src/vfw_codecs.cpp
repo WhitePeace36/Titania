@@ -251,6 +251,7 @@ static LRESULT fill_icinfo(LPARAM lp1, LPARAM lp2, DWORD fcc, DWORD flags,
 
 static bool rle8_decode(const uint8_t *src, size_t src_len, uint8_t *dst, uint32_t w, uint32_t h, size_t dst_stride)
 {
+    if (dst_stride < (size_t)w) return false;
     memset(dst, 0, dst_stride * h);
     uint32_t x = 0, y = 0;
     size_t pos = 0;
@@ -263,13 +264,14 @@ static bool rle8_decode(const uint8_t *src, size_t src_len, uint8_t *dst, uint32
             for (uint32_t i = 0; i < c0 && x < w; i++, x++) row[x] = c1;
         } else if (c1 == 0) {
             x = 0;
-            y++;
+            if (y < h) y++;
         } else if (c1 == 1) {
             break;
         } else if (c1 == 2) {
             if (pos + 2 > src_len) return false;
-            x += src[pos++];
-            y += src[pos++];
+            uint32_t dx = src[pos++], dy = src[pos++];
+            x = (dx <= w && x <= w - dx) ? (x + dx) : w;
+            y = (dy <= h && y <= h - dy) ? (y + dy) : h;
         } else {
             uint32_t count = c1;
             size_t padded = (count + 1u) & ~(size_t)1u;
@@ -286,6 +288,7 @@ static bool rle8_decode(const uint8_t *src, size_t src_len, uint8_t *dst, uint32
 
 static bool rle4_decode(const uint8_t *src, size_t src_len, uint8_t *dst, uint32_t w, uint32_t h, size_t dst_stride)
 {
+    if (dst_stride < ((size_t)w + 1u) / 2u) return false;
     memset(dst, 0, dst_stride * h);
     uint32_t x = 0, y = 0;
     size_t pos = 0;
@@ -302,13 +305,14 @@ static bool rle4_decode(const uint8_t *src, size_t src_len, uint8_t *dst, uint32
             uint8_t hi = (uint8_t)(c1 >> 4), lo = (uint8_t)(c1 & 0x0Fu);
             for (uint32_t i = 0; i < c0; i++, x++) put4(x, y, (i & 1u) ? lo : hi);
         } else if (c1 == 0) {
-            x = 0; y++;
+            x = 0; if (y < h) y++;
         } else if (c1 == 1) {
             break;
         } else if (c1 == 2) {
             if (pos + 2 > src_len) return false;
-            x += src[pos++];
-            y += src[pos++];
+            uint32_t dx = src[pos++], dy = src[pos++];
+            x = (dx <= w && x <= w - dx) ? (x + dx) : w;
+            y = (dy <= h && y <= h - dy) ? (y + dy) : h;
         } else {
             uint32_t count = c1;
             size_t bytes = (count + 1u) / 2u;
@@ -348,9 +352,15 @@ static LRESULT msrle_decompress_ok(const BITMAPINFOHEADER_ &in, const BITMAPINFO
 {
     uint32_t iw = 0, ih = 0;
     if (!dib_dims(in, &iw, &ih)) return ICERR_BADFORMAT_;
-    if (in.biCompression != BI_RLE8_ && in.biCompression != BI_RLE4_ && in.biCompression != BI_RGB_)
+    if (in.biCompression == BI_RLE8_) {
+        if (in.biBitCount != 8) return ICERR_BADFORMAT_;
+    } else if (in.biCompression == BI_RLE4_) {
+        if (in.biBitCount != 4) return ICERR_BADFORMAT_;
+    } else if (in.biCompression == BI_RGB_) {
+        if (in.biBitCount != 8 && in.biBitCount != 4) return ICERR_BADFORMAT_;
+    } else {
         return ICERR_BADFORMAT_;
-    if (in.biBitCount != 8 && in.biBitCount != 4) return ICERR_BADFORMAT_;
+    }
     if (!out) return ICERR_OK_;
     uint32_t ow = 0, oh = 0;
     if (!dib_dims(*out, &ow, &oh)) return ICERR_BADFORMAT_;
@@ -404,22 +414,26 @@ static LRESULT WINAPI tt_msrle32_DriverProc(DWORD_PTR id, HANDLE, UINT msg, LPAR
         BITMAPINFOHEADER_ in = {};
         if (!read_bih((const BITMAPINFOHEADER_ *)lp1, &in)) return ICERR_BADFORMAT_;
         if (msrle_decompress_ok(in, nullptr) != ICERR_OK_) return ICERR_BADFORMAT_;
-        DWORD colors = in.biClrUsed ? std::min<DWORD>(in.biClrUsed, 256u) : (1u << in.biBitCount);
+        DWORD max_colors = 1u << in.biBitCount;
+        DWORD colors = in.biClrUsed ? std::min<DWORD>(in.biClrUsed, max_colors) : max_colors;
         size_t total_hdr = sizeof(BITMAPINFOHEADER_) + (size_t)colors * 4u;
         if (!lp2) return (LRESULT)total_hdr;
         if (!tt_mem_writable((void *)lp2, sizeof(BITMAPINFOHEADER_))) return ICERR_BADPARAM_;
         BITMAPINFOHEADER_ out = in;
         out.biSize = sizeof(BITMAPINFOHEADER_);
         out.biCompression = BI_RGB_;
+        if (out.biClrUsed > max_colors) out.biClrUsed = max_colors;
         size_t img_bytes = 0;
         if (!dib_image_bytes(out, &img_bytes)) return ICERR_BADFORMAT_;
         out.biSizeImage = (DWORD)img_bytes;
-        memcpy((void *)lp2, &out, sizeof(out));
-        if (in.biSize <= 256u &&
+        bool valid_pal_hdr = (in.biSize == sizeof(BITMAPINFOHEADER_) || in.biSize == 52u ||
+                              in.biSize == 56u || in.biSize == 108u || in.biSize == 124u);
+        if (valid_pal_hdr &&
             tt_mem_readable((const uint8_t *)lp1 + in.biSize, (size_t)colors * 4u) &&
             tt_mem_writable((uint8_t *)lp2 + sizeof(out), (size_t)colors * 4u)) {
-            memcpy((uint8_t *)lp2 + sizeof(out), (const uint8_t *)lp1 + in.biSize, (size_t)colors * 4u);
+            memmove((uint8_t *)lp2 + sizeof(out), (const uint8_t *)lp1 + in.biSize, (size_t)colors * 4u);
         }
+        memcpy((void *)lp2, &out, sizeof(out));
         return ICERR_OK_;
     }
     case ICM_DECOMPRESS_BEGIN_:
@@ -477,6 +491,7 @@ static LRESULT WINAPI tt_msrle32_DriverProc(DWORD_PTR id, HANDLE, UINT msg, LPAR
         BITMAPINFOHEADER_ out = in;
         out.biSize = sizeof(BITMAPINFOHEADER_);
         out.biCompression = BI_RLE8_;
+        if (out.biClrUsed > 256u) out.biClrUsed = 256u;
         size_t img_bytes = 0;
         if (!dib_image_bytes(in, &img_bytes)) return ICERR_BADFORMAT_;
         uint64_t sz = (uint64_t)img_bytes * 2ull + (uint64_t)ih * 2ull + 4ull;

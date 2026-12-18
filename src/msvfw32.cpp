@@ -422,7 +422,7 @@ static uint32_t dib_color_count(const BITMAPINFOHEADER_ *bi)
         if (bi->biBitCount == 0) return 0;
         uint32_t max_c = 1u << bi->biBitCount;
         if (bi->biClrUsed == 0) return max_c;
-        return bi->biClrUsed > 256u ? 256u : bi->biClrUsed;
+        return bi->biClrUsed > max_c ? max_c : bi->biClrUsed;
     }
     if (bi->biClrUsed > 0 && bi->biClrUsed <= 256u) return bi->biClrUsed;
     return 0;
@@ -509,6 +509,7 @@ static bool convert_uncompressed_dib(const BITMAPINFOHEADER_ *biSrc, const void 
     uint32_t rmask = 0x7C00u, gmask = 0x03E0u, bmask = 0x001Fu;
     if (biSrc->biCompression == BI_BITFIELDS_) {
         const DWORD *masks = (const DWORD *)((const uint8_t *)biSrc + sizeof(BITMAPINFOHEADER_));
+        if (!tt_mem_readable(masks, 3u * sizeof(DWORD))) return false;
         rmask = masks[0]; gmask = masks[1]; bmask = masks[2];
     } else if (biSrc->biBitCount == 32) {
         rmask = 0x00FF0000u; gmask = 0x0000FF00u; bmask = 0x000000FFu;
@@ -869,18 +870,23 @@ static WINAPI LRESULT mrle_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM lp
         auto *biIn = (const BITMAPINFOHEADER_ *)lp1;
         auto *biOut = (BITMAPINFOHEADER_ *)lp2;
         uint32_t iw = 0, ih = 0;
-        if (!dib_dims(biIn, &iw, &ih)) return ICERR_BADFORMAT_;
+        bool in_td = false;
+        if (!dib_dims(biIn, &iw, &ih, &in_td)) return ICERR_BADFORMAT_;
         if (biIn->biCompression == BI_RGB_) {
             size_t img_sz = 0;
             if (!dib_image_bytes(biIn, &img_sz)) return ICERR_BADFORMAT_;
             size_t hdr_sz = dib_header_bytes(biIn);
+            if (!hdr_sz) return ICERR_BADFORMAT_;
             if (!biOut) return (LRESULT)hdr_sz;
-            memcpy(biOut, biIn, hdr_sz);
+            if (!tt_mem_readable(biIn, hdr_sz) || !tt_mem_writable(biOut, hdr_sz)) return ICERR_BADPARAM_;
+            memmove(biOut, biIn, hdr_sz);
             if (biIn->biBitCount >= 8) biOut->biHeight = (LONG)ih;
             biOut->biSizeImage = (DWORD)img_sz;
             return ICERR_OK_;
         }
-        if (biIn->biCompression != BI_RLE8_ && biIn->biCompression != BI_RLE4_) return ICERR_BADFORMAT_;
+        bool in_ok = !in_td && ((biIn->biCompression == BI_RLE8_ && biIn->biBitCount == 8) ||
+                                (biIn->biCompression == BI_RLE4_ && biIn->biBitCount == 4));
+        if (!in_ok) return ICERR_BADFORMAT_;
         if (!biOut) return (LRESULT)sizeof(BITMAPINFOHEADER_);
         if (!tt_mem_writable(biOut, sizeof(BITMAPINFOHEADER_))) return ICERR_BADPARAM_;
         size_t stride = 0;
@@ -957,7 +963,8 @@ static WINAPI LRESULT mrle_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM lp
         uint64_t max_rle = 2ull * (uint64_t)iw * (uint64_t)ih + 2ull * (uint64_t)ih + 4ull;
         if (!hdr_sz || max_rle > MAX_DIB_BYTES) return ICERR_BADFORMAT_;
         if (!biOut) return (LRESULT)hdr_sz;
-        memcpy(biOut, biIn, hdr_sz);
+        if (!tt_mem_readable(biIn, hdr_sz) || !tt_mem_writable(biOut, hdr_sz)) return ICERR_BADPARAM_;
+        memmove(biOut, biIn, hdr_sz);
         biOut->biHeight = (LONG)ih;
         biOut->biCompression = BI_RLE8_;
         biOut->biSizeImage = (DWORD)max_rle;

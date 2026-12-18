@@ -4,7 +4,7 @@
 #   tests/fuzz/run_fuzz.sh [SECONDS] [NAME...]   fuzzes (nice, CPUs 0-3) with the committed seeds
 FUZZ_BUILD := build-fuzz
 FUZZ_CXX   ?= clang++
-FUZZERS    := cab lzx msi_db msi_sql inf rtf lnk asn1 cmsg authenticode wic metafile registry pe zip dotnet usrmarshal security_sd dnsapi cursoricon version xml ws_xml http_url winhttp_pac wldap_ber cfb_esent typelib mscms_icc avi_mf asf
+FUZZERS    := cab lzx msi_db msi_sql inf rtf lnk asn1 cmsg authenticode wic metafile registry pe zip dotnet usrmarshal security_sd dnsapi cursoricon version xml ws_xml http_url winhttp_pac wldap_ber cfb_esent typelib mscms_icc avi_mf asf lzms_lzexpand d3dcompiler_dxbc schannel_ntlm msacm_codec mmio_riff vfw_codecs d2d1_svg d3drm_xfile regedit_file wmi_wql cabinet_compress dmusic_riff t2embed_eot
 FUZZ_PKGS  := libcrypto libpng zlib freetype2 fontconfig pixman-1 icu-uc libxml-2.0 wayland-client xkbcommon
 # -fno-sanitize=alignment: x86 loads need no alignment and the parsers read packed structures in place;
 # nonnull-attribute: memcpy(dst, NULL, 0) and the like (an empty vector's data()) are harmless (defined in C2y)
@@ -43,6 +43,19 @@ FUZZ_OBJS_typelib      := oleaut32 oleaut32_hash
 FUZZ_OBJS_mscms_icc    :=
 FUZZ_OBJS_avi_mf       :=
 FUZZ_OBJS_asf          := mfplat mfformat
+FUZZ_OBJS_lzms_lzexpand := lzms
+FUZZ_OBJS_d3dcompiler_dxbc := d3dcompiler
+FUZZ_OBJS_schannel_ntlm :=
+FUZZ_OBJS_msacm_codec  :=
+FUZZ_OBJS_mmio_riff    :=
+FUZZ_OBJS_vfw_codecs   :=
+FUZZ_OBJS_d2d1_svg     :=
+FUZZ_OBJS_d3drm_xfile  :=
+FUZZ_OBJS_regedit_file :=
+FUZZ_OBJS_wmi_wql      := wmiutils
+FUZZ_OBJS_cabinet_compress := cab lzx lzms
+FUZZ_OBJS_dmusic_riff  :=
+FUZZ_OBJS_t2embed_eot  :=
 # the loader references most of the runtime from code the harness never reaches (process start, Proton,
 # anti-cheat, redistributables): left unresolved, a call there would jump to 0 and show as a crash
 FUZZ_LDFLAGS_pe          := -Wl,--unresolved-symbols=ignore-all
@@ -63,6 +76,19 @@ FUZZ_LDFLAGS_typelib     := -Wl,--unresolved-symbols=ignore-all
 FUZZ_LDFLAGS_mscms_icc   := -Wl,--unresolved-symbols=ignore-all
 FUZZ_LDFLAGS_avi_mf      := -Wl,--unresolved-symbols=ignore-all
 FUZZ_LDFLAGS_asf         := -Wl,--unresolved-symbols=ignore-all
+FUZZ_LDFLAGS_lzms_lzexpand := -Wl,--unresolved-symbols=ignore-all
+FUZZ_LDFLAGS_d3dcompiler_dxbc := -Wl,--unresolved-symbols=ignore-all
+FUZZ_LDFLAGS_schannel_ntlm := -Wl,--unresolved-symbols=ignore-all -lssl
+FUZZ_LDFLAGS_msacm_codec := -Wl,--unresolved-symbols=ignore-all
+FUZZ_LDFLAGS_mmio_riff   := -Wl,--unresolved-symbols=ignore-all
+FUZZ_LDFLAGS_vfw_codecs  := -Wl,--unresolved-symbols=ignore-all
+FUZZ_LDFLAGS_d2d1_svg    := -Wl,--unresolved-symbols=ignore-all $(shell pkg-config --libs libxml-2.0 2>/dev/null)
+FUZZ_LDFLAGS_d3drm_xfile := -Wl,--unresolved-symbols=ignore-all
+FUZZ_LDFLAGS_regedit_file := -Wl,--unresolved-symbols=ignore-all
+FUZZ_LDFLAGS_wmi_wql     := -Wl,--unresolved-symbols=ignore-all
+FUZZ_LDFLAGS_cabinet_compress := -Wl,--unresolved-symbols=ignore-all
+FUZZ_LDFLAGS_dmusic_riff := -Wl,--unresolved-symbols=ignore-all
+FUZZ_LDFLAGS_t2embed_eot := -Wl,--unresolved-symbols=ignore-all
 # safe_util: tt_safe_strnlen and the other helpers of include/titania.h's inlines, in every harness
 fuzz_objs = $(patsubst %,$(FUZZ_BUILD)/obj/%.o,$(FUZZ_OBJS_$(1)) safe_util)
 

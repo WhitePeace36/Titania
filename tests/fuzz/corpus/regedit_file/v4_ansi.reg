@@ -1,0 +1,4 @@
+REGEDIT4
+[HKCU\Software\Test4]
+"s"=hex(2):61,62,63,00
+"d"=dword:deadbeef

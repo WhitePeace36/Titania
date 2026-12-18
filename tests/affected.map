@@ -3507,3 +3507,7 @@ src/oleaut32_ext.cpp      ^(typelib|oleaut32|wave_887|wave_1139_sweep93_esent_ms
 src/webservices.cpp       ^(webservices|wave_1139_sweep93_esent_mscms_tlb_ws)\b
 src/webservices_channel.cpp ^(webservices|wave_1139_sweep93_esent_mscms_tlb_ws)\b
 src/webservices_xml.cpp   ^(webservices|wave_1139_sweep93_esent_mscms_tlb_ws)\b
+# wave_1141: Wave 2 libFuzzer parser fixes (vfw_codecs + msvfw32 sibling)
+tests/wave_1141_fuzz_parsers_2.c ^wave_1141_fuzz_parsers_2\b
+src/vfw_codecs.cpp        ^(wave_1141_fuzz_parsers_2)\b
+src/msvfw32.cpp           ^(wave_1141_fuzz_parsers_2)\b
