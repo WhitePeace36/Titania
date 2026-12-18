@@ -713,7 +713,6 @@ extern void tt_pipe_transfer_done(tt_object *o);
 extern int tt_pipe_fd_acquire(tt_object *o);
 extern void tt_pipe_fd_release(tt_object *o);
 extern void tt_pipe_read_pend_begin(tt_object *o);
-extern void tt_pipe_read_progress(tt_object *o);
 extern void tt_pipe_read_pend_end(tt_object *o);
 struct PipePeerSync { tt_object *peer; uint32_t seq; };
 extern PipePeerSync tt_pipe_peer_sync_begin(tt_object *o);
@@ -766,10 +765,7 @@ bool nb_transfer(int fd, pending *p, DWORD *status, DWORD *bytes)
     if (p->o->type == TT_OBJ_FILE && p->o->u.file.pipe) {
         *bytes = p->done;
         bool fin = tt_pipe_nb_transfer(p->o, fd, p->buf, p->n, p->write, status, bytes);
-        if (!fin) {
-            if (!p->write && *bytes != p->done) tt_pipe_read_progress(p->o);
-            p->done = *bytes;
-        }
+        if (!fin) p->done = *bytes;
         return fin;
     }
     if (fd_is_socket(p->o, fd)) {

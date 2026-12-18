@@ -419,7 +419,8 @@ NTSTATUS recv_locked_body(tt_pipe *p, int fd, char *buf, DWORD n, DWORD *got)
     bool msg_mode = p->message && p->read_mode;
     if (p->left_size()) {
         size_t k = std::min<size_t>(p->left_size(), (size_t)(n - *got));
-        if (k && !tt_poke_copy(buf + *got, p->left.data() + p->loff, k)) return *got ? 0 : (NTSTATUS)0xC0000005;
+        if (k && !tt_poke_copy(buf + *got, p->left.data() + p->loff, k))
+            return (msg_mode || !*got) ? (NTSTATUS)0xC0000005 : 0;
         p->loff += k; *got += (DWORD)k;
         if (p->left_size()) return msg_mode ? ST_BUFFER_OVERFLOW : 0;
         p->left.clear(); p->loff = 0;
@@ -455,12 +456,25 @@ NTSTATUS recv_locked_body(tt_pipe *p, int fd, char *buf, DWORD n, DWORD *got)
             if (sz < 0 && errno == ECONNRESET && !reset_seen) { reset_seen = true; continue; }
             if (sz < 0 && errno == EAGAIN) return (p->nowait && *got) ? (msg_mode ? ST_BUFFER_OVERFLOW : 0) : ST_PENDING;
             if (sz < 0) { p->msg_rem = 0; return *got ? 0 : (errno == ECONNRESET || errno == EPIPE ? eof_status(p) : ST_IO_DEVICE_ERROR); }
-            if (sz == 0) { p->msg_rem = 0; return *got ? 0 : eof_status(p); }
+            if (sz == 0) {
+                struct pollfd pf = { fd, POLLIN | POLLRDHUP, 0 };
+                if (poll(&pf, 1, 0) == 1 && (pf.revents & (POLLRDHUP | POLLHUP))) {
+                    do sz = recv(fd, NULL, 0, MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT); while (sz < 0 && errno == EINTR);
+                    if (sz != 0) continue;
+                }
+                p->msg_rem = 0;
+                return *got ? 0 : eof_status(p);
+            }
             if ((size_t)sz <= (size_t)(n - *got)) {
                 ssize_t r;
                 do r = recv(fd, buf + *got, (size_t)sz, MSG_DONTWAIT); while (r < 0 && errno == EINTR);
                 if (r < 0 && errno == ECONNRESET && !reset_seen) { reset_seen = true; continue; }
-                if (r < 0) return *got ? 0 : errno == EFAULT ? (NTSTATUS)0xC0000005 : errno == EAGAIN ? ST_PENDING : (errno == ECONNRESET || errno == EPIPE ? eof_status(p) : ST_IO_DEVICE_ERROR);
+                if (r < 0) {
+                    if (errno == EAGAIN) return (p->nowait && *got) ? (msg_mode ? ST_BUFFER_OVERFLOW : 0) : ST_PENDING;
+                    if (errno == EFAULT) return (msg_mode || !*got) ? (NTSTATUS)0xC0000005 : 0;
+                    p->msg_rem = 0;
+                    return *got ? 0 : (errno == ECONNRESET || errno == EPIPE ? eof_status(p) : ST_IO_DEVICE_ERROR);
+                }
                 if (r == 0) { p->msg_rem = 0; return *got ? 0 : eof_status(p); }
                 *got += (DWORD)r;
                 p->msg_rem = p->msg_rem > (DWORD)r ? p->msg_rem - (DWORD)r : 0u;
@@ -475,14 +489,18 @@ NTSTATUS recv_locked_body(tt_pipe *p, int fd, char *buf, DWORD n, DWORD *got)
             ssize_t r;
             do r = recv(fd, tmp.data(), tmp.size(), MSG_DONTWAIT); while (r < 0 && errno == EINTR);
             if (r < 0 && errno == ECONNRESET && !reset_seen) { reset_seen = true; continue; }
-            if (r < 0) return *got ? 0 : errno == EAGAIN ? ST_PENDING : (errno == ECONNRESET || errno == EPIPE ? eof_status(p) : ST_IO_DEVICE_ERROR);
+            if (r < 0) {
+                if (errno == EAGAIN) return (p->nowait && *got) ? (msg_mode ? ST_BUFFER_OVERFLOW : 0) : ST_PENDING;
+                p->msg_rem = 0;
+                return *got ? 0 : (errno == ECONNRESET || errno == EPIPE ? eof_status(p) : ST_IO_DEVICE_ERROR);
+            }
             if (r == 0) { p->msg_rem = 0; return *got ? 0 : eof_status(p); }
             size_t k = std::min<size_t>(n - *got, (size_t)r);
             p->msg_rem = p->msg_rem > (DWORD)r ? p->msg_rem - (DWORD)r : 0u;
             if (k && !tt_poke_copy(buf + *got, tmp.data(), k)) {
                 p->left.assign(tmp.begin(), tmp.begin() + (ptrdiff_t)r);
                 p->loff = 0;
-                return *got ? 0 : (NTSTATUS)0xC0000005;
+                return (msg_mode || !*got) ? (NTSTATUS)0xC0000005 : 0;
             }
             *got += (DWORD)k;
             if ((size_t)r > k) {
@@ -523,7 +541,11 @@ NTSTATUS recv_locked_body(tt_pipe *p, int fd, char *buf, DWORD n, DWORD *got)
             ssize_t r;
             do r = recvmsg(fd, &mh, MSG_DONTWAIT); while (r < 0 && errno == EINTR);
             if (r < 0 && errno == ECONNRESET && !reset_seen) { reset_seen = true; continue; }
-            if (r < 0) return *got ? 0 : errno == EFAULT ? (NTSTATUS)0xC0000005 : errno == EAGAIN ? ST_PENDING : (errno == ECONNRESET || errno == EPIPE ? eof_status(p) : ST_IO_DEVICE_ERROR);
+            if (r < 0) {
+                if (errno == EFAULT) return (msg_mode || !*got) ? (NTSTATUS)0xC0000005 : 0;
+                if (errno == EAGAIN) return *got ? 0 : ST_PENDING;
+                return *got ? 0 : (errno == ECONNRESET || errno == EPIPE ? eof_status(p) : ST_IO_DEVICE_ERROR);
+            }
             if (r == 0) return *got ? 0 : eof_status(p);
             DWORD got_pay = (size_t)r > sizeof dhdr ? (DWORD)((size_t)r - sizeof dhdr) : 0u;
             *got += got_pay;
@@ -552,7 +574,7 @@ NTSTATUS recv_locked_body(tt_pipe *p, int fd, char *buf, DWORD n, DWORD *got)
         if (k && !tt_poke_copy(buf + *got, tmp.data(), k)) {
             p->left.assign(tmp.begin(), tmp.begin() + (ptrdiff_t)got_pay);
             p->loff = 0;
-            return *got ? 0 : (NTSTATUS)0xC0000005;
+            return (msg_mode || !*got) ? (NTSTATUS)0xC0000005 : 0;
         }
         *got += (DWORD)k;
         if (got_pay > k) {
@@ -709,6 +731,18 @@ NTSTATUS pipe_send(tt_pipe *p, int fd, const void *buf, DWORD n, bool block, DWO
 {
     if (client_dropped(p) || (owner && __atomic_load_n(&owner->u.file.fd, __ATOMIC_ACQUIRE) != fd)) return ST_PIPE_DISCONNECTED;
     if (!block && p->nowait && *done == 0 && n > nowait_room(p, fd)) return 0;
+    /* PIPE_NOWAIT multi-chunk message write: never emit a 4-byte framing header unless all chunks
+     * are guaranteed to fit in the socket send buffer without EAGAIN (otherwise a partial write
+     * leaves a dangling header that desynchronizes the peer's msg_rem framing). */
+    if (!block && p->nowait && *done == 0 && p->message && n > PIPE_MSG_CHUNK) {
+        int sb = 0, oq = 0; socklen_t sl = sizeof sb;
+        if (getsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sb, &sl) < 0) sb = 0;
+        if (ioctl(fd, SIOCOUTQ, &oq) < 0) oq = 0;
+        uint64_t nchunks = ((uint64_t)n + PIPE_MSG_CHUNK - 1u) / PIPE_MSG_CHUNK;
+        uint64_t need = (uint64_t)n + nchunks * 8192u + 4u;
+        uint64_t avail = sb > oq ? (uint64_t)(sb - oq) : 0;
+        if (nchunks > 256u || need > avail) return 0;
+    }
     const char *b = (const char *)buf;
     tt_sio_on on(sio_on && block ? owner : nullptr);
     tt::SyncIo sio(sio_on);
@@ -927,13 +961,6 @@ void tt_pipe_read_pend_begin(tt_object *o)
     tt::ScopedLock lk(g_pend_rd_lock);
     if (__atomic_add_fetch(&p->pend_reads, 1u, __ATOMIC_ACQ_REL) == 1u) g_pend_rd_objs.push_back(o);
     __atomic_add_fetch(&g_pend_rd_count, 1u, __ATOMIC_RELEASE);
-}
-void tt_pipe_read_progress(tt_object *o)
-{
-    if (!o || o->type != TT_OBJ_FILE || !o->u.file.pipe) return;
-    tt_pipe *p = o->u.file.pipe;
-    __atomic_add_fetch(&p->read_seq, 1u, __ATOMIC_RELEASE);
-    tt_futex_wake(&p->read_seq, INT32_MAX);
 }
 void tt_pipe_read_pend_end(tt_object *o)
 {

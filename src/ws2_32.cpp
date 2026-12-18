@@ -819,10 +819,17 @@ void tt_ws2::close_sock_fd(int fd, bool may_block)
 {
     if (fd < 0) return;
     /* Windows never blocks a new bind() without SO_REUSEADDR on a prior connection's TIME_WAIT.
-     * Linux copies sk_reuse into tw_reuse at close(), so mark the dying fd reusable here; live
-     * socket conflict checks stay intact in tt_bind. */
-    int one = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+     * Linux copies sk_reuse into tw_reuse at close(), so mark ONLY connected non-listening IPv4/IPv6
+     * TCP sockets reusable here (never mutating listening, unbound, or UDP sockets shared across processes). */
+    int stype = 0, dom = 0, listening = 0; socklen_t sl = sizeof stype;
+    sockaddr_storage peer; socklen_t pl = sizeof peer;
+    if (!getsockopt(fd, SOL_SOCKET, SO_TYPE, &stype, &sl) && stype == SOCK_STREAM &&
+        !getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &dom, &sl) && (dom == AF_INET || dom == AF_INET6) &&
+        !getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &sl) && !listening &&
+        !getpeername(fd, (sockaddr *)&peer, &pl)) {
+        int one = 1;
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    }
     if (!may_block || on_reactor_thread) {
         linger lg = {}; socklen_t l = sizeof lg;
         if (!getsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, &l) && lg.l_onoff && lg.l_linger) {

@@ -57,7 +57,34 @@ static void test_timewait_rebind(void)
     CHECK(bind(s3, (struct sockaddr *)&sa, sizeof sa) == SOCKET_ERROR && WSAGetLastError() == WSAEADDRINUSE,
           "s3 live conflict expected WSAEADDRINUSE got %d", WSAGetLastError());
     closesocket(s3);
-    closesocket(s2);
+
+    /* Closing a duplicated listening TCP or UDP socket must NOT mutate SO_REUSEADDR on the live dup. */
+    WSAPROTOCOL_INFOW pi;
+    if (WSADuplicateSocketW(s2, GetCurrentProcessId(), &pi) == 0) {
+        SOCKET s2_dup = WSASocketW(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, &pi, 0, WSA_FLAG_OVERLAPPED);
+        closesocket(s2);
+        s2 = INVALID_SOCKET;
+        if (s2_dup != INVALID_SOCKET) {
+            int ru2 = -1, rl2 = sizeof ru2;
+            CHECK(getsockopt(s2_dup, SOL_SOCKET, SO_REUSEADDR, (char *)&ru2, &rl2) == 0 && ru2 == 0,
+                  "duplicated listener SO_REUSEADDR must stay 0 after peer close (got %d)", ru2);
+            closesocket(s2_dup);
+        }
+    }
+    if (s2 != INVALID_SOCKET) closesocket(s2);
+    SOCKET u1 = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (u1 != INVALID_SOCKET && WSADuplicateSocketW(u1, GetCurrentProcessId(), &pi) == 0) {
+        SOCKET u2 = WSASocketW(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, &pi, 0, WSA_FLAG_OVERLAPPED);
+        closesocket(u1);
+        u1 = INVALID_SOCKET;
+        if (u2 != INVALID_SOCKET) {
+            int ru3 = -1, rl3 = sizeof ru3;
+            CHECK(getsockopt(u2, SOL_SOCKET, SO_REUSEADDR, (char *)&ru3, &rl3) == 0 && ru3 == 0,
+                  "duplicated UDP SO_REUSEADDR must stay 0 after peer close (got %d)", ru3);
+            closesocket(u2);
+        }
+    }
+    if (u1 != INVALID_SOCKET) closesocket(u1);
 }
 
 /* 2. CPython test_pipe_overlapped: write satisfies in-process peer's pending overlapped ReadFile */
@@ -101,6 +128,38 @@ static void test_pipe_overlapped_sync(void)
     }
     CloseHandle(ev1); CloseHandle(ev2);
     CloseHandle(h2); CloseHandle(h1);
+
+    /* Multi-chunk (>64 KiB) in-process message pipe write must also complete peer ov1 before returning. */
+    make_pipe_name(name, L"ov_sync_100k");
+    HANDLE m1 = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                                 PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
+                                 1, 131072, 131072, 0, NULL);
+    HANDLE m2 = CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+    if (m1 != INVALID_HANDLE_VALUE && m2 != INVALID_HANDLE_VALUE) {
+        const DWORD ksz = 100 * 1024;
+        char *tx = (char *)malloc(ksz), *rx = (char *)malloc(ksz);
+        HANDLE e1 = CreateEventW(NULL, TRUE, FALSE, NULL), e2 = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (tx && rx && e1 && e2) {
+            memset(tx, 'M', ksz); memset(rx, 0, ksz);
+            OVERLAPPED o1, o2;
+            memset(&o1, 0, sizeof o1); o1.hEvent = e1;
+            memset(&o2, 0, sizeof o2); o2.hEvent = e2;
+            DWORD nr = 0, nw = 0;
+            BOOL r1 = ReadFile(m1, rx, ksz, &nr, &o1);
+            CHECK(!r1 && GetLastError() == ERROR_IO_PENDING, "100K msg ReadFile pending");
+            BOOL r2 = WriteFile(m2, tx, ksz, &nw, &o2);
+            CHECK(r2 || GetLastError() == ERROR_IO_PENDING, "100K msg WriteFile");
+            CHECK(WaitForSingleObject(e2, 2000) == WAIT_OBJECT_0, "100K msg wait o2");
+            CHECK(HasOverlappedIoCompleted(&o1), "100K msg o1 must be completed when o2 finished");
+            CHECK(GetOverlappedResult(m1, &o1, &nr, FALSE) && nr == ksz && memcmp(tx, rx, ksz) == 0,
+                  "100K msg o1 result nr=%lu err=%lu", nr, GetLastError());
+        }
+        if (e1) CloseHandle(e1);
+        if (e2) CloseHandle(e2);
+        free(tx); free(rx);
+    }
+    if (m2 != INVALID_HANDLE_VALUE) CloseHandle(m2);
+    if (m1 != INVALID_HANDLE_VALUE) CloseHandle(m1);
 }
 
 /* 3. CPython test_stdin_broken_pipe: 4 MiB overlapped byte-mode pipe write must pend, not partial-succeed */
@@ -241,6 +300,33 @@ static void test_message_pipe_16mb(void)
     }
     free(tx); free(rx);
     CloseHandle(hC); CloseHandle(hS);
+
+    /* PIPE_TYPE_MESSAGE | PIPE_NOWAIT oversized write (>64 KiB, >socket buffer) must return 0 bytes
+     * without emitting a dangling 4-byte framing header that corrupts the next message. */
+    make_pipe_name(name, L"msg_nowait");
+    HANDLE ns = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX,
+                                 PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_NOWAIT,
+                                 1, 0, 0, 0, NULL);
+    HANDLE nc = CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    if (ns != INVALID_HANDLE_VALUE && nc != INVALID_HANDLE_VALUE) {
+        DWORD m = PIPE_READMODE_MESSAGE | PIPE_NOWAIT;
+        CHECK(SetNamedPipeHandleState(nc, &m, NULL, NULL), "nowait SetNamedPipeHandleState");
+        const DWORD huge = 32 * 1024 * 1024;
+        char *hbuf = (char *)malloc(huge);
+        if (hbuf) {
+            memset(hbuf, 'Z', huge);
+            DWORD nw = 99;
+            BOOL ok = WriteFile(nc, hbuf, huge, &nw, NULL);
+            CHECK(ok && nw == 0, "nowait 32 MiB message write expected TRUE/0B got ok=%d nw=%lu err=%lu", ok, nw, GetLastError());
+            free(hbuf);
+        }
+        DWORD nw2 = 0, nr2 = 0; char rb[16] = { 0 };
+        CHECK(WriteFile(nc, "ok", 2, &nw2, NULL) && nw2 == 2, "nowait follow-up write");
+        CHECK(ReadFile(ns, rb, sizeof rb, &nr2, NULL) && nr2 == 2 && memcmp(rb, "ok", 2) == 0,
+              "nowait follow-up read expected 'ok' got nr=%lu err=%lu", nr2, GetLastError());
+    }
+    if (nc != INVALID_HANDLE_VALUE) CloseHandle(nc);
+    if (ns != INVALID_HANDLE_VALUE) CloseHandle(ns);
 }
 
 /* 5. CPython test_sendfile_close_peer_in_the_middle_of_receiving: TransmitFile fails when peer closes */
